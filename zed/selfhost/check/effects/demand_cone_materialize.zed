@@ -1,0 +1,273 @@
+//! Causal site materialization, `@after(...)` target cone joining, and chain merging helpers split from
+//! `effects.demand_cone_own`.
+//!
+//! Mirrors: crates/zed-check/src/effects/demand_cone.rs
+
+import check.effects.demand_cone_keys.{dk_check_and_insert_slice, dk_checker_new};
+
+import check.effects.demand_cone_state.{
+  describe_effect_expr,
+  rs_alloc_site,
+  rs_build_trace,
+  rs_dk_slice,
+  rs_is_ancestor,
+  rs_merge_dk_spans,
+  rs_push_dk_hit,
+};
+
+import check.effects.demand_cone_types.{
+  ChainState,
+  DistinctKeyHit,
+  DkSpan,
+  ExprCone,
+  LocalBindSummary,
+  OwnEffectSpec,
+  ParHit,
+  RegionChecker,
+  SiteId,
+  expr_cone_empty,
+};
+
+import check.effects.par_bool_diag.{emit_concurrent_external_effect};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+/// Merges two causal `ChainState` values without emitting diagnostics.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [a]: First chain state.
+/// - [b]: Second chain state.
+/// - [fallback]: Fallback state when `a` and `b` are incomparable.
+///
+/// ## Returns
+/// Merged `ChainState`.
+rc_merge_chain_no_diag(
+  rc: RegionChecker,
+  a: ChainState,
+  b: ChainState,
+  fallback: ChainState,
+) -> ChainState = match a {
+  #empty -> b,
+  #conflicted -> #conflicted,
+  #ordered(s1) -> match b {
+    #empty -> a,
+    #conflicted -> #conflicted,
+    #ordered(s2) -> if rs_is_ancestor(rc.state, s1, s2) { #ordered(s2) } else if rs_is_ancestor(
+      rc.state,
+      s2,
+      s1,
+    ) { #ordered(s1) } else { fallback },
+  },
+};
+
+/// Advances causal predecessor [pred] across all `#distinctKeys` hits in [span].
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [pred]: Incoming `ChainState`.
+/// - [span]: `DkSpan`.
+///
+/// ## Returns
+/// Updated `ChainState`.
+rc_chain_pred_with_dk(rc: RegionChecker, pred: ChainState, span: DkSpan) -> ChainState {
+  hits = rs_dk_slice(rc.state, span);
+  loop i {
+    initial .p = pred;
+    while i < hits.len;
+    p' = match hits[i] { #outOfBounds -> p, h -> rc_merge_chain_no_diag(rc, p, #ordered(h.site), p) };
+  }.p
+}
+
+/// Advances causal predecessor [pred] across [cone]'s chain and `#distinctKeys` hits.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [pred]: Incoming `ChainState`.
+/// - [cone]: Expression cone.
+///
+/// ## Returns
+/// Updated `ChainState`.
+rc_chain_pred_with_cone(rc: RegionChecker, pred: ChainState, cone: ExprCone) -> ChainState {
+  p = rc_merge_chain_no_diag(rc, pred, cone.chain, pred);
+  rc_chain_pred_with_dk(rc, p, cone.dk_span)
+}
+
+/// Materializes an [OwnEffectSpec] into causal site allocations and updated [ExprCone].
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [eid]: Expression handle.
+/// - [spec]: Direct `OwnEffectSpec`.
+/// - [base0]: Underlying combined child `ExprCone`.
+/// - [pred]: Incoming causal `ChainState`.
+///
+/// ## Returns
+/// `(RegionChecker, ExprCone)`.
+rc_materialize_own_effect(
+  rc: RegionChecker,
+  eid: ExprId,
+  spec: OwnEffectSpec,
+  base0: ExprCone,
+  pred: ChainState,
+) -> (RegionChecker, ExprCone) {
+  span = match arena_expr_span(rc.ast, eid) { #none -> span_synthetic(), s -> s };
+  label = describe_effect_expr(rc.ast, rc.interner, eid, rc.effects);
+  match spec.distinct_key {
+    #none -> {
+      (st1, b1) = if spec.writes_external {
+        (s1, site) = rs_alloc_site(rc.state, span, #write, label, pred);
+        pw = match base0.par_write { #none -> ParHit(site:, via_local: #none), h -> h };
+        not_conf = match base0.chain { #conflicted -> false, _ -> true };
+        (ch, cvl) = if spec.writes_non_keypath && not_conf { (#ordered(site), #none) } else {
+          (base0.chain, base0.chain_via_local)
+        };
+        (s1, base0 with { par_write = pw, chain = ch, chain_via_local = cvl })
+      } else { (rc.state, base0) };
+      (st2, b2) = if spec.reads_order_dep {
+        (s2, site) = rs_alloc_site(st1, span, #orderDepRead, label, pred);
+        pr = match b1.par_order_dep_read { #none -> ParHit(site:, via_local: #none), h -> h };
+        not_conf = match b1.chain { #conflicted -> false, _ -> true };
+        (ch, cvl) = if not_conf && !spec.writes_non_keypath { (#ordered(site), #none) } else {
+          (b1.chain, b1.chain_via_local)
+        };
+        (s2, b1 with { par_order_dep_read = pr, chain = ch, chain_via_local = cvl })
+      } else { (st1, b1) };
+      (rc with { state = st2 }, b2)
+    },
+    dk -> {
+      (port_def, is_write, const_key) = dk;
+      kind = if is_write then #write else #orderDepRead;
+      dk_pred = rc_chain_pred_with_dk(rc, pred, base0.dk_span);
+      (st1, site) = rs_alloc_site(rc.state, span, kind, label, dk_pred);
+      b1 = if is_write {
+        base0 with { par_write = match base0.par_write { #none -> ParHit(site:, via_local: #none), h -> h } }
+      } else {
+        base0 with {
+          par_order_dep_read = match base0.par_order_dep_read {
+            #none -> ParHit(site:, via_local: #none),
+            h -> h,
+          },
+        }
+      };
+      (st2, hit_span) = rs_push_dk_hit(
+        st1,
+        DistinctKeyHit(port_def:, is_write:, const_key:, site:, via_local: #none),
+      );
+      (st3, merged_dk) = rs_merge_dk_spans(st2, b1.dk_span, hit_span);
+      (rc with { state = st3 }, b1 with { dk_span = merged_dk })
+    },
+  }
+}
+
+/// Emits a concurrent conflict between two `@after(...)` target locals.
+local emit_after_conflict(
+  rc: RegionChecker,
+  parent_span: Span,
+  s1: SiteId,
+  l1: int,
+  s2: SiteId,
+  l2: int,
+) -> RegionChecker {
+  sp1 = match rc.state.locals[l1] { #outOfBounds -> parent_span, loc -> loc.rhs_span };
+  sp2 = match rc.state.locals[l2] { #outOfBounds -> parent_span, loc -> loc.rhs_span };
+  t1 = rs_build_trace(rc.state, 0, sp1, s1, l1, rc.interner);
+  t2 = rs_build_trace(rc.state, 1, sp2, s2, l2, rc.interner);
+  rc with { env = emit_concurrent_external_effect(rc.env, rc.source, parent_span, t1, t2) }
+}
+
+/// Joins cones of `@after(x, y, ...)` target local bindings, diagnosing unordered conflicts among them.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [parent_span]: Annotated expression/statement span.
+/// - [targets]: Local binding indices referenced by `@after(...)`.
+///
+/// ## Returns
+/// `(RegionChecker, ExprCone)`.
+rc_join_after_targets_cone(rc: RegionChecker, parent_span: Span, targets: [int]) -> (
+  RegionChecker,
+  ExprCone,
+) {
+  res = loop i {
+    initial .c = rc;
+    initial .out = expr_cone_empty();
+    initial acc_site: (SiteId, int) | #none = #none;
+    initial dk_chk = dk_checker_new();
+    initial emitted_dk = false;
+    while i < targets.len;
+    lidx = targets[i] else #outOfBounds -> -1;
+    if lidx >= 0 && lidx < c.state.locals.len {
+      loc = c.state.locals[lidx]
+        else #outOfBounds -> LocalBindSummary(
+          name: SymId(raw: 0),
+          rhs_eid: 0,
+          rhs_span: span_synthetic(),
+          cone: expr_cone_empty(),
+          deps: [],
+        );
+      cone = loc.cone;
+      pw = match out.par_write { #none -> cone.par_write, h -> h };
+      pr = match out.par_order_dep_read { #none -> cone.par_order_dep_read, h -> h };
+      (c1, dk1, em1, dks1) = if cone.dk_span.len > 0 {
+        hits = rs_dk_slice(c.state, cone.dk_span);
+        (dk_n, conf) = if !emitted_dk {
+          dk_check_and_insert_slice(dk_chk, i, loc.rhs_eid, hits, c.state)
+        } else { (dk_chk, #none) };
+        (c0, em0) = match conf {
+          #none -> (c, emitted_dk),
+          cf -> {
+            la = match cf.first.hit.via_local { #none -> lidx, x -> x };
+            lb = match cf.second.hit.via_local { #none -> lidx, x -> x };
+            (emit_after_conflict(c, parent_span, cf.first.hit.site, la, cf.second.hit.site, lb), true)
+          },
+        };
+        (st1, md) = rs_merge_dk_spans(c0.state, out.dk_span, cone.dk_span);
+        (c0 with { state = st1 }, dk_n, em0, md)
+      } else { (c, dk_chk, emitted_dk, out.dk_span) };
+      o1 = out with { par_write = pw, par_order_dep_read = pr, dk_span = dks1 };
+      dk_chk' = dk1;
+      emitted_dk' = em1;
+      match cone.chain {
+        #empty -> {
+          c' = c1;
+          out' = o1;
+        },
+        #conflicted -> {
+          c' = c1;
+          out' = o1 with { chain = #conflicted };
+        },
+        #ordered(s2) -> match acc_site {
+          #none -> {
+            acc_site' = (s2, lidx);
+            cvl = match cone.chain_via_local { #none -> lidx, x -> x };
+            c' = c1;
+            out' = o1 with { chain = #ordered(s2), chain_via_local = cvl };
+          },
+          pair -> {
+            (s1, prev_lidx) = pair;
+            if rs_is_ancestor(c1.state, s1, s2) {
+              acc_site' = (s2, lidx);
+              cvl = match cone.chain_via_local { #none -> lidx, x -> x };
+              c' = c1;
+              out' = o1 with { chain = #ordered(s2), chain_via_local = cvl };
+            } else if !rs_is_ancestor(c1.state, s2, s1) {
+              c' = emit_after_conflict(c1, parent_span, s1, prev_lidx, s2, lidx);
+              out' = o1 with { chain = #conflicted };
+            } else {
+              c' = c1;
+              out' = o1;
+            };
+          },
+        },
+      };
+    };
+  };
+  (res.c, res.out)
+}

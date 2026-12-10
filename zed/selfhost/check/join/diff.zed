@@ -1,0 +1,272 @@
+//! Static typing for structural `diff` (`Symmetric`, `LeftOnly`, `RightOnly`, `AddedOrChanged`) with exact
+//! two-bound domain propagation, variant pruning, and order preservation.
+//!
+//! Mirrors: crates/zed-check/src/join/nway.rs
+
+import check.join.helpers.{
+  JoinAtomSyms,
+  is_empty_sound,
+  is_trivial_domain,
+  join_atom_syms_from_interner,
+  symmetric_diff_val_ty,
+  validate_binary_shapes,
+};
+
+import check.join.order.{propagate_diff_order};
+
+import check.join.policy.{DiffMode, JoinInput, diff_mode_hash_tag, write_join_type_id};
+
+import check.s3_core.coll_shape.{CollShape};
+
+import check.s3_core.order_types.{SeqOrderFact, seq_order_fact_digest};
+
+import diag.model.{DiagDoc};
+
+import hash.digest.{ContentAddress, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_bounded_morphism};
+
+import types.arena_finite.{is_finite_type};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+/// Content-addressed static plan for a structural `diff` operation.
+///
+/// ## Fields
+/// - [mode]: Diff direction/filter mode.
+/// - [guarantee]: Output guaranteed key domain `L'`.
+/// - [permission]: Output permitted key domain `U'`.
+/// - [val_ty]: Output entry value type.
+/// - [result_ty]: Full morphism result type.
+/// - [may_have_removed]: `true` iff `#removed` entries may occur.
+/// - [may_have_changed]: `true` iff `#changed` entries may occur.
+/// - [may_have_added]: `true` iff `#added` entries may occur.
+/// - [finite]: `true` iff output domain is statically finite.
+/// - [output_order]: Propagated output order fact.
+/// - [digest]: Framed BLAKE3-256 digest (`Domain::Cert`).
+struct DiffPlan {
+  mode: DiffMode,
+  guarantee: TypeId,
+  permission: TypeId,
+  val_ty: TypeId,
+  result_ty: TypeId,
+  may_have_removed: bool,
+  may_have_changed: bool,
+  may_have_added: bool,
+  finite: bool,
+  output_order: SeqOrderFact,
+  digest: ContentAddress,
+}
+
+/// Outcome of statically checking a structural `diff` operation.
+///
+/// ## Variants
+/// - [#checked]: Well-typed `(arena, DiffPlan)`.
+/// - [#rejected]: Diagnostic failure `(arena, DiagDoc)`.
+type DiffCheckOutcome = #checked(TypeArena, DiffPlan) | #rejected(TypeArena, DiagDoc);
+
+/// Internal computed diff bounds record.
+local struct DiffBounds {
+  guarantee: TypeId,
+  permission: TypeId,
+  val_ty: TypeId,
+  finite: bool,
+  may_have_removed: bool,
+  may_have_changed: bool,
+  may_have_added: bool,
+}
+
+/// Computes the framed BLAKE3-256 digest of a [DiffPlan].
+///
+/// ## Params
+/// - [p]: Diff plan.
+///
+/// ## Returns
+/// Framed 256-bit `ContentAddress`.
+hash_diff_plan(p: DiffPlan) -> ContentAddress {
+  h0 = hasher_new(#cert).write_str("zed.join.diff.v1").write_u8(diff_mode_hash_tag(p.mode));
+  h1 = write_join_type_id(write_join_type_id(h0, p.guarantee), p.permission);
+  h2 = write_join_type_id(write_join_type_id(h1, p.val_ty), p.result_ty);
+  h2
+    .write_u8(if p.may_have_removed then 1 else 0)
+    .write_u8(if p.may_have_changed then 1 else 0)
+    .write_u8(if p.may_have_added then 1 else 0)
+    .write_u8(if p.finite then 1 else 0)
+    .write_bytes(seq_order_fact_digest(p.output_order).as_bytes).finish
+}
+
+/// Recomputes and verifies `plan.digest`.
+///
+/// ## Params
+/// - [plan]: Diff plan.
+///
+/// ## Returns
+/// `true` iff digest matches.
+diff_plan_verify_digest(plan: DiffPlan) -> bool = digest_eq(hash_diff_plan(plan), plan.digest);
+
+/// Constructs `DiffBounds` from domain bounds and reachability flags.
+local mk_diff_bounds(
+  guarantee: TypeId,
+  permission: TypeId,
+  val_ty: TypeId,
+  finite: bool,
+  may_have_removed: bool,
+  may_have_changed: bool,
+  may_have_added: bool,
+) -> DiffBounds = DiffBounds(
+  guarantee:,
+  permission:,
+  val_ty:,
+  finite:,
+  may_have_removed:,
+  may_have_changed:,
+  may_have_added:,
+);
+
+/// Computes exact two-bound domain algebra and reachable variant flags for structural `diff`.
+local compute_diff_bounds(
+  arena: TypeArena,
+  syms: JoinAtomSyms,
+  sa: CollShape,
+  sb: CollShape,
+  mode: DiffMode,
+) -> (TypeArena, DiffBounds) {
+  r_pr = arena_diff(arena, sa.permission, sb.guarantee);
+  r_pb = arena_inter(r_pr.arena, [sa.permission, sb.permission]);
+  r_pa = arena_diff(r_pb.arena, sb.permission, sa.guarantee);
+  r_gr = arena_diff(r_pa.arena, sa.guarantee, sb.permission);
+  r_ga = arena_diff(r_gr.arena, sb.guarantee, sa.permission);
+  ar0 = r_ga.arena;
+  m_rem = match mode { #symmetric -> true, #leftOnly -> true, _ -> false } && !is_empty_sound(ar0, r_pr.id);
+  m_chg = match mode { #symmetric -> true, #addedOrChanged -> true, _ -> false }
+    && !is_empty_sound(ar0, r_pb.id);
+  m_add = match mode { #leftOnly -> false, _ -> true } && !is_empty_sound(ar0, r_pa.id);
+  match mode {
+    #symmetric -> {
+      rl = arena_union(ar0, [r_gr.id, r_ga.id]);
+      ru = arena_union(rl.arena, [sa.permission, sb.permission]);
+      rv = symmetric_diff_val_ty(ru.arena, syms, sa.val, sb.val, m_rem, m_chg, m_add);
+      fin = is_finite_type(rv.arena, ru.id) || sa.finite && sb.finite;
+      (rv.arena, mk_diff_bounds(rl.id, ru.id, rv.id, fin, m_rem, m_chg, m_add))
+    },
+    #leftOnly -> (
+      ar0,
+      mk_diff_bounds(
+        r_gr.id,
+        r_pr.id,
+        if m_rem then sa.val else ar0.never,
+        is_finite_type(ar0, r_pr.id) || sa.finite,
+        m_rem,
+        m_chg,
+        m_add,
+      ),
+    ),
+    #rightOnly -> (
+      ar0,
+      mk_diff_bounds(
+        r_ga.id,
+        r_pa.id,
+        if m_add then sb.val else ar0.never,
+        is_finite_type(ar0, r_pa.id) || sb.finite,
+        m_rem,
+        m_chg,
+        m_add,
+      ),
+    ),
+    #addedOrChanged -> (
+      ar0,
+      mk_diff_bounds(
+        r_ga.id,
+        sb.permission,
+        if m_add || m_chg then sb.val else ar0.never,
+        is_finite_type(ar0, sb.permission) || sb.finite,
+        m_rem,
+        m_chg,
+        m_add,
+      ),
+    ),
+  }
+}
+
+/// Statically checks `diff(old, new, mode)` with pre-interned [syms].
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [syms]: Pre-interned [JoinAtomSyms].
+/// - [old]: Previous collection [JoinInput].
+/// - [new_in]: Updated collection [JoinInput].
+/// - [mode]: Diff direction/filter mode.
+/// - [call_span]: Call source span.
+///
+/// ## Returns
+/// [DiffCheckOutcome].
+check_diff_with_syms(
+  arena: TypeArena,
+  interner: StringInterner,
+  syms: JoinAtomSyms,
+  old: JoinInput,
+  new_in: JoinInput,
+  mode: DiffMode,
+  call_span: Span,
+) -> DiffCheckOutcome {
+  match validate_binary_shapes(arena, interner, "diff", old, new_in, call_span) {
+    #err(ar, d) -> #rejected(ar, d),
+    #ok(ar0, sa, sb) -> {
+      (ar1, b) = compute_diff_bounds(ar0, syms, sa, sb, mode);
+      rm = arena_bounded_morphism(ar1, b.guarantee, b.permission, b.val_ty, b.finite);
+      output_trivial = is_trivial_domain(rm.arena, b.permission);
+      keyed_unique = !(sa.is_array && sb.is_array);
+      output_order = propagate_diff_order(mode, old.order, new_in.order, output_trivial, keyed_unique);
+      draft = DiffPlan(
+        mode:,
+        guarantee: b.guarantee,
+        permission: b.permission,
+        val_ty: b.val_ty,
+        result_ty: rm.id,
+        may_have_removed: b.may_have_removed,
+        may_have_changed: b.may_have_changed,
+        may_have_added: b.may_have_added,
+        finite: b.finite,
+        output_order:,
+        digest: seq_order_fact_digest(output_order),
+      );
+      #checked(rm.arena, draft with { digest = hash_diff_plan(draft) })
+    },
+  }
+}
+
+/// Statically checks `diff(old, new, mode)` with exact two-bound domain propagation, variant pruning, and
+/// order preservation.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [interner]: Active `StringInterner`.
+/// - [old]: Previous collection [JoinInput].
+/// - [new_in]: Updated collection [JoinInput].
+/// - [mode]: Diff mode.
+/// - [call_span]: Call source span.
+///
+/// ## Returns
+/// Pair `(updated_interner, DiffCheckOutcome)`.
+check_diff(
+  arena: TypeArena,
+  interner: StringInterner,
+  old: JoinInput,
+  new_in: JoinInput,
+  mode: DiffMode,
+  call_span: Span,
+) -> (StringInterner, DiffCheckOutcome) {
+  (it1, syms) = join_atom_syms_from_interner(interner);
+  (it1, check_diff_with_syms(arena, it1, syms, old, new_in, mode, call_span))
+}

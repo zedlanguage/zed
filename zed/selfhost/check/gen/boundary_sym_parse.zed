@@ -1,0 +1,297 @@
+//! Iterative symbolic endpoint and `IndexKey` symbolic interval extraction split from
+//! `check.gen.boundary_sym`.
+//!
+//! Mirrors: crates/zed-check/src/gen/boundary_sym.rs
+
+import check.gen.boundary_types.{SymAxisInterval, SymEndpoint, opt_sym_eq, sym_ep_const, sym_ep_shift};
+
+import check.s3_core.lit_eval.{parse_int_lexeme};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+/// Work op for iterative [extract_sym_endpoint_impl].
+local type EpOp = #eval(ExprId) | #neg | #add | #sub;
+
+/// Evaluates one `#eval(id)` step onto `(ops, vals, ok)`.
+local step_eval_ep(
+  arena: AstArena,
+  interner: StringInterner,
+  id: ExprId,
+  orest: [EpOp],
+  vals: [SymEndpoint],
+) -> ([EpOp], [SymEndpoint], bool) = match arena_expr(arena, id) {
+  #int(sym) -> match interner_resolve(interner, sym) {
+    #none -> (orest, vals, false),
+    txt -> match parse_int_lexeme(txt) {
+      #none -> (orest, vals, false),
+      v -> (orest, vals.push(sym_ep_const(v)), true),
+    },
+  },
+  #name(sym) -> (orest, vals.push(SymEndpoint(sym:, off: 0)), true),
+  #unary(u) -> match u.op {
+    #neg -> (orest.push(#neg).push(#eval(u.operand)), vals, true),
+    #not -> (orest, vals, false),
+  },
+  #binary(b) -> match b.op {
+    #add -> (orest.push(#add).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    #sub -> (orest.push(#sub).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    _ -> (orest, vals, false),
+  },
+  _ -> (orest, vals, false),
+};
+
+/// Iteratively extracts a `SymEndpoint` (`c`, `sym`, `sym + c`, `sym - c`, etc.).
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [root]: Expression handle.
+///
+/// ## Returns
+/// `SymEndpoint` or `#none`.
+extract_sym_endpoint_impl(arena: AstArena, interner: StringInterner, root: ExprId) -> SymEndpoint | #none {
+  eo: [EpOp] = [];
+  ev: [SymEndpoint] = [];
+  res = loop {
+    initial ops: [EpOp] = [#eval(root)];
+    initial .vals: [SymEndpoint] = [];
+    initial .ok = true;
+    while ok && ops.len > 0;
+    (orest, op) = ops.pop() else #empty -> (eo, #neg);
+    match op {
+      #eval(id) -> {
+        (o1, v1, ok1) = step_eval_ep(arena, interner, id, orest, vals);
+        ops' = o1;
+        vals' = v1;
+        ok' = ok1;
+      },
+      #neg -> {
+        (vr, v) = vals.pop() else #empty -> (ev, sym_ep_const(0));
+        ops' = orest;
+        match v.sym {
+          #none -> {
+            vals' = vr.push(sym_ep_const(0 - v.off));
+          },
+          _ -> {
+            ok' = false;
+          },
+        };
+      },
+      #add -> {
+        (v1, rhs) = vals.pop() else #empty -> (ev, sym_ep_const(0));
+        (v2, lhs) = v1.pop() else #empty -> (ev, sym_ep_const(0));
+        ops' = orest;
+        match lhs.sym {
+          #none -> {
+            vals' = v2.push(SymEndpoint(sym: rhs.sym, off: lhs.off + rhs.off));
+          },
+          ls -> match rhs.sym {
+            #none -> {
+              vals' = v2.push(SymEndpoint(sym: ls, off: lhs.off + rhs.off));
+            },
+            _ -> {
+              ok' = false;
+            },
+          },
+        };
+      },
+      #sub -> {
+        (v1, rhs) = vals.pop() else #empty -> (ev, sym_ep_const(0));
+        (v2, lhs) = v1.pop() else #empty -> (ev, sym_ep_const(0));
+        ops' = orest;
+        match rhs.sym {
+          #none -> {
+            vals' = v2.push(SymEndpoint(sym: lhs.sym, off: lhs.off - rhs.off));
+          },
+          _ -> {
+            ok' = false;
+          },
+        };
+      },
+    };
+  };
+  if res.ok && res.vals.len == 1 { res.vals[0] else #outOfBounds -> #none } else { #none }
+}
+
+/// Extracts an inclusive `SymAxisInterval` from an `IndexKey` (`expr` point or finite range).
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [key]: Index key.
+///
+/// ## Returns
+/// `SymAxisInterval` or `#none`.
+extract_index_key_sym_interval_impl(
+  arena: AstArena,
+  interner: StringInterner,
+  key: IndexKey,
+) -> SymAxisInterval | #none = match key {
+  #expr(e) -> match extract_sym_endpoint_impl(arena, interner, e.expr) {
+    #none -> #none,
+    pt -> SymAxisInterval(lo: pt, hi: pt),
+  },
+  #bound(b) -> match arena_expr(arena, b.iter) {
+    #range(r) -> match r.end {
+      #none -> #none,
+      end_e -> match extract_sym_endpoint_impl(arena, interner, r.start) {
+        #none -> #none,
+        lo -> match extract_sym_endpoint_impl(arena, interner, end_e) {
+          #none -> #none,
+          raw_hi -> {
+            hi = match r.kind { #below -> sym_ep_shift(raw_hi, -1), _ -> raw_hi };
+            SymAxisInterval(lo:, hi:)
+          },
+        },
+      },
+    },
+    _ -> #none,
+  },
+};
+
+/// Per-axis conjunction of symbolic lower and upper bounds.
+///
+/// ## Fields
+/// - [los]: Lower symbolic endpoints.
+/// - [his]: Upper symbolic endpoints.
+struct SymPieceAxis { los: [SymEndpoint], his: [SymEndpoint] }
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[SymEndpoint]`.
+local set_ep(xs: [SymEndpoint], idx: int, val: SymEndpoint) -> [SymEndpoint] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[SymPieceAxis]`.
+///
+/// ## Params
+/// - [xs]: Piece axes array.
+/// - [idx]: Index.
+/// - [val]: Replacement axis.
+///
+/// ## Returns
+/// Updated `[SymPieceAxis]`.
+set_pax(xs: [SymPieceAxis], idx: int, val: SymPieceAxis) -> [SymPieceAxis] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Tightens lower bound [ep] on [ax], returning `#none` if contradictory.
+///
+/// ## Params
+/// - [ax]: Piece axis.
+/// - [ep]: Lower endpoint.
+///
+/// ## Returns
+/// Tightened [SymPieceAxis] or `#none`.
+pax_add_lo(ax: SymPieceAxis, ep: SymEndpoint) -> SymPieceAxis | #none {
+  contra = loop i {
+    initial .hit = false;
+    while !hit && i < ax.his.len;
+    h = ax.his[i] else #outOfBounds -> sym_ep_const(0);
+    hit' = opt_sym_eq(h.sym, ep.sym) && ep.off > h.off;
+  }.hit;
+  if contra { #none } else {
+    found = loop i {
+      initial .idx = -1;
+      while idx < 0 && i < ax.los.len;
+      l = ax.los[i] else #outOfBounds -> sym_ep_const(0);
+      if opt_sym_eq(l.sym, ep.sym) {
+        idx' = i;
+      };
+    }.idx;
+    if found >= 0 {
+      cur = ax.los[found] else #outOfBounds -> ep;
+      best = if ep.off > cur.off then ep else cur;
+      ax with { los = set_ep(ax.los, found, best) }
+    } else { ax with { los = ax.los.push(ep) } }
+  }
+}
+
+/// Tightens upper bound [ep] on [ax], returning `#none` if contradictory.
+///
+/// ## Params
+/// - [ax]: Piece axis.
+/// - [ep]: Upper endpoint.
+///
+/// ## Returns
+/// Tightened [SymPieceAxis] or `#none`.
+pax_add_hi(ax: SymPieceAxis, ep: SymEndpoint) -> SymPieceAxis | #none {
+  contra = loop i {
+    initial .hit = false;
+    while !hit && i < ax.los.len;
+    l = ax.los[i] else #outOfBounds -> sym_ep_const(0);
+    hit' = opt_sym_eq(l.sym, ep.sym) && l.off > ep.off;
+  }.hit;
+  if contra { #none } else {
+    found = loop i {
+      initial .idx = -1;
+      while idx < 0 && i < ax.his.len;
+      h = ax.his[i] else #outOfBounds -> sym_ep_const(0);
+      if opt_sym_eq(h.sym, ep.sym) {
+        idx' = i;
+      };
+    }.idx;
+    if found >= 0 {
+      cur = ax.his[found] else #outOfBounds -> ep;
+      best = if ep.off < cur.off then ep else cur;
+      ax with { his = set_ep(ax.his, found, best) }
+    } else { ax with { his = ax.his.push(ep) } }
+  }
+}
+
+/// Returns `true` when [ax] is syntactically disjoint from [cut].
+local pax_disjoint(ax: SymPieceAxis, cut: SymAxisInterval) -> bool {
+  d1 = loop i {
+    initial .h = false;
+    while !h && i < ax.los.len;
+    l = ax.los[i] else #outOfBounds -> sym_ep_const(0);
+    h' = opt_sym_eq(l.sym, cut.hi.sym) && l.off > cut.hi.off;
+  }.h;
+  if d1 { true } else {
+    loop i {
+      initial .h = false;
+      while !h && i < ax.his.len;
+      hi = ax.his[i] else #outOfBounds -> sym_ep_const(0);
+      h' = opt_sym_eq(hi.sym, cut.lo.sym) && cut.lo.off > hi.off;
+    }.h
+  }
+}
+
+/// Subtracts symbolic box [cut] from [piece], appending surviving pieces onto [out].
+///
+/// ## Params
+/// - [piece]: Current residual piece.
+/// - [cut]: Symbolic boundary box to subtract.
+/// - [out]: Output piece accumulator.
+///
+/// ## Returns
+/// Updated `[[SymPieceAxis]]`.
+subtract_sym_box(piece: [SymPieceAxis], cut: [SymAxisInterval], out: [[SymPieceAxis]]) -> [[SymPieceAxis]] {
+  disj = loop d {
+    initial .h = false;
+    while !h && d < piece.len && d < cut.len;
+    ax = piece[d] else #outOfBounds -> SymPieceAxis(los: [], his: []);
+    c = cut[d] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+    h' = pax_disjoint(ax, c);
+  }.h;
+  if disj { out.push(piece) } else {
+    loop d {
+      initial rem = piece;
+      initial .acc = out;
+      while d < rem.len && d < cut.len;
+      ax = rem[d] else #outOfBounds -> SymPieceAxis(los: [], his: []);
+      c = cut[d] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+      a1 = match pax_add_hi(ax, sym_ep_shift(c.lo, -1)) { #none -> acc, la -> acc.push(set_pax(rem, d, la)) };
+      a2 = match pax_add_lo(ax, sym_ep_shift(c.hi, 1)) { #none -> a1, ra -> a1.push(set_pax(rem, d, ra)) };
+      acc' = a2;
+      ax1 = match pax_add_lo(ax, c.lo) { #none -> ax, a -> a };
+      ax2 = match pax_add_hi(ax1, c.hi) { #none -> ax1, a -> a };
+      rem' = set_pax(rem, d, ax2);
+    }.acc
+  }
+}

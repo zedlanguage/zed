@@ -1,0 +1,212 @@
+//! Unclassified Form 0 expression fallback for `check.block_check.post` (`design/03-02 §2.1`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/prepass.rs
+
+import check.block_check.dot_assign.{stmt_exposes_for_prepass, stmt_non_log_expr};
+
+import check.block_check.sinks.{
+  is_builtin_or_unresolved_callee,
+  is_builtin_void_sink_method,
+  is_builtin_write_sink_name,
+  is_prelude_def,
+};
+
+import check.block_check.types.{BlockTable};
+
+import check.s3_core.env.{
+  CheckEnv,
+  ResolvedView,
+  check_env_expr_ty,
+  rv_expr_resolution,
+  rv_overload_candidates,
+};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.dot_assign_arena.{arena_syntax_mode};
+
+import syntax.ast.gen_dot.{analyze_loop_syntax_ext};
+
+import syntax.ast.ids.{ExprId};
+
+/// Returns `true` when loop [eid] exposes at least one non-hidden generation variable or step local.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [eid]: Loop expression handle.
+///
+/// ## Returns
+/// `true` when loop exposes output fields.
+loop_has_exposed_outputs(ast: AstArena, interner: StringInterner, eid: ExprId) -> bool {
+  ext = analyze_loop_syntax_ext(ast, interner, eid);
+  summary = ext.summary;
+  is_dot = match arena_syntax_mode(ast) { #dotAssign -> true, #legacy -> false };
+  if is_dot {
+    ext.exposed_gen_vars.len > 0
+      || loop i {
+        initial .h = false;
+        while !h && i < summary.step_locals.len;
+        if match summary.step_locals[i] {
+          #outOfBounds -> false,
+          sl -> stmt_exposes_for_prepass(ast, interner, sl.stmt),
+        } {
+          h' = true;
+        };
+      }.h
+  } else {
+    lh = loop i {
+      initial .s: Set(int) = Set();
+      while i < summary.local_hidden.len;
+      s' = s.insert((summary.local_hidden[i] else #outOfBounds -> SymId(raw: -1)).raw);
+    }.s;
+    gv_exp = loop i {
+      initial .h = false;
+      while !h && i < summary.gen_vars.len;
+      if !lh.contains((summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1)).raw) {
+        h' = true;
+      };
+    }.h;
+    gv_exp
+      || loop i {
+        initial .h = false;
+        while !h && i < summary.step_locals.len;
+        if match summary.step_locals[i] { #outOfBounds -> false, sl -> !sl.is_local } {
+          h' = true;
+        };
+      }.h
+  }
+}
+
+/// Checks whether call callee [callee] is a known Form 0 empty definition or built-in void sink.
+local is_known_empty_call(
+  tbl: BlockTable,
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  callee: ExprId,
+) -> bool {
+  by_res = match rv_expr_resolution(resolved, callee) {
+    #resSingle(d) -> tbl.empty_defs.contains(d.raw),
+    #resOverload(oid) -> {
+      cs = rv_overload_candidates(resolved, oid);
+      cs.len > 0
+        && loop i {
+          initial .a = true;
+          while a && i < cs.len;
+          if !tbl.empty_defs.contains(cs[i] else #outOfBounds -> -1) {
+            a' = false;
+          };
+        }.a
+    },
+    _ -> false,
+  };
+  by_res
+    || is_builtin_or_unresolved_callee(resolved, callee)
+      && match arena_expr(ast, callee) {
+        #name(s) -> match interner_resolve(interner, s) {
+          #none -> false,
+          n -> is_builtin_write_sink_name(n) || n == "emit",
+        },
+        _ -> false,
+      }
+}
+
+/// Checks one popped expression [eid] during [is_unclassified_empty_expr].
+local step_unclassified_expr(
+  env: CheckEnv,
+  tbl: BlockTable,
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  eid: ExprId,
+  srest: [ExprId],
+  saw_block: bool,
+) -> ([ExprId], bool, bool) = match arena_expr(ast, eid) {
+  #block(b) -> {
+    s0 = match b.tail { #none -> srest, t -> srest.push(t) };
+    st_res = loop i {
+      initial .ss = s0;
+      initial .sok = true;
+      while sok && i < b.stmts.len;
+      sid = b.stmts[i] else #outOfBounds -> -1;
+      is_ret = match arena_stmt(ast, sid) { #return(_) -> true, _ -> false };
+      if stmt_exposes_for_prepass(ast, interner, sid) || is_ret {
+        sok' = false;
+      } else {
+        ss' = match stmt_non_log_expr(ast, interner, sid) { #none -> ss, e -> ss.push(e) };
+      };
+    };
+    (st_res.ss, true, st_res.sok)
+  },
+  #if(ie) -> {
+    w1 = srest.push(ie.then_branch);
+    (match ie.else_branch { #none -> w1, eb -> w1.push(eb) }, saw_block, true)
+  },
+  #match(m) -> if m.arms.len == 0 { (srest, saw_block, false) } else {
+    nw = loop i {
+      initial .w = srest;
+      while i < m.arms.len;
+      w' = match m.arms[i] { #outOfBounds -> w, a -> w.push(a.body) };
+    }.w;
+    (nw, saw_block, true)
+  },
+  #annotated(an) -> (srest.push(an.expr), saw_block, true),
+  #for(fr) -> (srest.push(fr.body), saw_block, true),
+  #loop(lp) -> if loop_has_exposed_outputs(ast, interner, eid) { (srest, saw_block, false) } else {
+    (srest.push(lp.body), saw_block, true)
+  },
+  #call(c) -> if is_known_empty_call(tbl, ast, resolved, interner, c.callee) {
+    sb = saw_block || match check_env_expr_ty(env, eid) { #none -> true, _ -> false };
+    (srest, sb, true)
+  } else { (srest, saw_block, false) },
+  #methodCall(mc) -> {
+    def_ok = match tbl.selected_calls.get(eid) {
+      #notFound -> is_builtin_void_sink_method(interner, mc.method),
+      d -> tbl.empty_defs.contains(d)
+        || is_prelude_def(resolved, DefId(raw: d)) && is_builtin_void_sink_method(interner, mc.method),
+    };
+    (srest, saw_block || def_ok, def_ok)
+  },
+  #mutMethodCall(_) -> (srest, true, true),
+  _ -> (srest, saw_block, false),
+};
+
+/// Strictly iterative Form-0 fallback for expressions not yet classified by `finish_uniform_block`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [ast]: Owning `AstArena`.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// `true` iff [root] is Form 0.
+is_unclassified_empty_expr(
+  env: CheckEnv,
+  tbl: BlockTable,
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  root: ExprId,
+) -> bool {
+  ei: [ExprId] = [];
+  st = loop {
+    initial stack: [ExprId] = [root];
+    initial .saw_block = false;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, eid) = stack.pop() else #empty -> (ei, -1);
+    (ns, nsb, nok) = step_unclassified_expr(env, tbl, ast, resolved, interner, eid, srest, saw_block);
+    stack' = ns;
+    saw_block' = nsb;
+    ok' = nok;
+  };
+  st.ok && st.saw_block
+}

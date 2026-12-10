@@ -1,0 +1,265 @@
+//! Form 2 closed-record synthesis and four-form block finalization helpers for `check.block_check.analyze`
+//! (`design/03-02 §2.1`, `design/03-05b`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/analyze.rs
+
+import check.block_check.diags.{BareExprInfo, UnmaskedBindingInfo, emit_multiple_bare_expressions};
+
+import check.block_check.dot_assign.{unwrap_annotated};
+
+import check.block_check.dot_diags.{emit_bare_with_exposed};
+
+import check.block_check.types.{BlockForm, BlockTable, EmptyBlockCheck, block_table_form};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import diag.text_util.{str_cmp_bytes};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{RecordField, TypeId};
+
+import types.arena_ops_inter.{arena_closed_record};
+
+/// Summary of statements and bare tail expressions scanned inside a block.
+///
+/// ## Fields
+/// - [exposed]: Exposed `(sym, stmt_span, ty, can_prepend_local)` entries.
+/// - [has_local_bind]: `true` when at least one private local binding exists.
+/// - [bare_exprs]: Bare (non-assignment) `(expr_id | #none, BareExprInfo, ty)` entries.
+/// - [has_loop_or_stream_effect]: `true` when containing loop/stream effects (`x' =`, `break;`, `emit`).
+struct BlockScan {
+  exposed: [(SymId, Span, TypeId, bool)],
+  has_local_bind: bool,
+  bare_exprs: [(ExprId | #none, BareExprInfo, TypeId)],
+  has_loop_or_stream_effect: bool,
+}
+
+/// Output of `finish_uniform_block`.
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [tbl]: Updated `BlockTable`.
+/// - [ty]: Resulting block `TypeId`.
+struct UniformBlockOut { env: CheckEnv, tbl: BlockTable, ty: TypeId }
+
+/// Sorts `(SymId, TypeId)` record fields by `(resolved_name, sym.raw)` in `$O(n \log n)$`.
+local sort_exposed_fields(interner: StringInterner, fields: [(SymId, TypeId)], def_ty: TypeId) -> [(
+  SymId,
+  TypeId,
+)] {
+  n = fields.len;
+  if n <= 1 { fields } else {
+    def_p = (SymId(raw: 0), def_ty);
+    loop {
+      initial .cur = fields;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [(SymId, TypeId)] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        merged = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> def_p);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> def_p);
+            i' = i + 1;
+          } else {
+            (sa, ta) = cur[i] else #outOfBounds -> def_p;
+            (sb, tb) = cur[j] else #outOfBounds -> def_p;
+            na = match interner_resolve(interner, sa) { #none -> "", s -> s };
+            nb = match interner_resolve(interner, sb) { #none -> "", s -> s };
+            c = str_cmp_bytes(na, nb);
+            if if c != 0 then c > 0 else sa.raw > sb.raw {
+              acc' = acc.push((sb, tb));
+              j' = j + 1;
+            } else {
+              acc' = acc.push((sa, ta));
+              i' = i + 1;
+            };
+          };
+        }.acc;
+        out' = merged;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Synthesizes a closed Form 2 structural record type and records `#exposedRecord` on [tbl].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [interner]: Shared `StringInterner`.
+/// - [block_id]: Block expression handle.
+/// - [exposed]: Exposed field tuples.
+///
+/// ## Returns
+/// [UniformBlockOut].
+synthesize_form2_record(
+  env: CheckEnv,
+  tbl: BlockTable,
+  interner: StringInterner,
+  block_id: ExprId,
+  exposed: [(SymId, Span, TypeId, bool)],
+) -> UniformBlockOut {
+  def_ex = (SymId(raw: 0), span_synthetic(), env.arena.any, false);
+  dedup = loop i {
+    initial .fs: [(SymId, TypeId)] = [];
+    initial seen: Map(int, int) = Map();
+    while i < exposed.len;
+    (sym, _, ty, _) = exposed[i] else #outOfBounds -> def_ex;
+    match seen.get(sym.raw) {
+      #notFound -> {
+        seen' = seen.set(sym.raw, fs.len);
+        fs' = fs.push((sym, ty));
+      },
+      idx -> {
+        fs' = if idx >= 0 && idx < fs.len then (fs.set(idx, (sym, ty)) else #outOfBounds -> []) else fs;
+      },
+    };
+  }.fs;
+  sorted = sort_exposed_fields(interner, dedup, env.arena.any);
+  names = loop i {
+    initial .out: [SymId] = [];
+    while i < sorted.len;
+    (s, _) = sorted[i] else #outOfBounds -> (SymId(raw: 0), env.arena.any);
+    out' = out.push(s);
+  }.out;
+  rfs = loop i {
+    initial .out: [RecordField] = [];
+    while i < sorted.len;
+    (s, t) = sorted[i] else #outOfBounds -> (SymId(raw: 0), env.arena.any);
+    out' = out.push(RecordField(name: s.raw, ty: t));
+  }.out;
+  rec = arena_closed_record(env.arena, rfs);
+  t1 = tbl with { block_forms = tbl.block_forms.set(block_id, #exposedRecord(names)) };
+  UniformBlockOut(env: env with { arena = rec.arena }, tbl: t1, ty: rec.id)
+}
+
+/// Classifies a block with no exposed bindings and at least one bare expression.
+local classify_bare_only_block(
+  e2: CheckEnv,
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  id: ExprId,
+  blk_div: bool,
+  scan: BlockScan,
+) -> UniformBlockOut = match scan.bare_exprs[0] {
+  #outOfBounds -> UniformBlockOut(
+    env: e2,
+    tbl: tbl with { block_forms = tbl.block_forms.set(id, #bareExpr) },
+    ty: if blk_div then e2.arena.never else e2.arena.unit,
+  ),
+  (bare_eid, _, bare_ty) -> {
+    ret_ty = if blk_div then e2.arena.never else bare_ty;
+    lifted: BlockForm | #none = match bare_eid {
+      #none -> #none,
+      be -> {
+        sub = unwrap_annotated(inputs.ast, be);
+        is_ctl = match arena_expr(inputs.ast, sub) {
+          #if(_) -> true,
+          #match(_) -> true,
+          #block(_) -> true,
+          _ -> false,
+        };
+        if is_ctl {
+          match block_table_form(tbl, sub) { #exposedRecord(fs) -> #exposedRecord(fs), _ -> #none }
+        } else { #none }
+      },
+    };
+    form: BlockForm = match lifted {
+      #none -> if scan.has_local_bind then #maskedBareExpr else #bareExpr,
+      lf -> lf,
+    };
+    UniformBlockOut(env: e2, tbl: tbl with { block_forms = tbl.block_forms.set(id, form) }, ty: ret_ty)
+  },
+};
+
+/// Classifies Form 0, Form 1, Form 2, or Form 3 after scanning [scan].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [id]: Block expression handle.
+/// - [blk_div]: `true` when block unconditionally diverges.
+/// - [scan]: Completed [BlockScan].
+///
+/// ## Returns
+/// [UniformBlockOut].
+classify_scanned_block(
+  env: CheckEnv,
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  id: ExprId,
+  blk_div: bool,
+  scan: BlockScan,
+) -> UniformBlockOut {
+  e2 = if scan.bare_exprs.len >= 2 {
+    match scan.bare_exprs[0] {
+      #outOfBounds -> env,
+      (_, b0, _) -> match scan.bare_exprs[1] {
+        #outOfBounds -> env,
+        (_, b1, _) -> emit_multiple_bare_expressions(env, inputs.source, b0, b1),
+      },
+    }
+  } else { env };
+  if scan.exposed.len > 0 && scan.bare_exprs.len > 0 {
+    def_ex = (SymId(raw: 0), span_synthetic(), e2.arena.any, false);
+    unmasked = loop i {
+      initial .out: [UnmaskedBindingInfo] = [];
+      while i < scan.exposed.len;
+      (nm, sp, _, cp) = scan.exposed[i] else #outOfBounds -> def_ex;
+      out' = out.push(UnmaskedBindingInfo(name: nm, stmt_span: sp, can_prepend_local: cp));
+    }.out;
+    match scan.bare_exprs[scan.bare_exprs.len - 1] {
+      #outOfBounds -> UniformBlockOut(
+        env: e2,
+        tbl: tbl with { block_forms = tbl.block_forms.set(id, #bareExpr) },
+        ty: e2.arena.unit,
+      ),
+      (_, last_info, last_ty) -> {
+        e3 = emit_bare_with_exposed(e2, inputs, unmasked, last_info);
+        UniformBlockOut(
+          env: e3,
+          tbl: tbl with { block_forms = tbl.block_forms.set(id, #bareExpr) },
+          ty: last_ty,
+        )
+      },
+    }
+  } else if scan.exposed.len > 0 {
+    synthesize_form2_record(e2, tbl, inputs.interner, id, scan.exposed)
+  } else if scan.bare_exprs.len == 0 {
+    sp = match arena_expr_span(inputs.ast, id) { #none -> span_synthetic(), s -> s };
+    chk = EmptyBlockCheck(
+      expr: id,
+      span: sp,
+      has_loop_or_stream_effect: scan.has_loop_or_stream_effect,
+      is_else_branch_with_if_end: #none,
+      is_main_body: false,
+    );
+    t2 = tbl with {
+      block_forms = tbl.block_forms.set(id, #empty),
+      deferred_empty_blocks = tbl.deferred_empty_blocks.set(id, chk),
+    };
+    UniformBlockOut(env: e2, tbl: t2, ty: if blk_div then e2.arena.never else e2.arena.unit)
+  } else { classify_bare_only_block(e2, tbl, inputs, id, blk_div, scan) }
+}

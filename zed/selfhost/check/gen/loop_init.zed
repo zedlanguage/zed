@@ -1,0 +1,446 @@
+//! `initial` scoping, outer-only RHS validation, and 1D boundary collision detection backing
+//! `check.gen.loop_check` (`design/03-04 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-check/src/gen/loop_init.rs
+
+import check.gen.boundary.{check_1d_boundary_collisions};
+
+import check.gen.boundary_expr.{extract_index_key_const_interval, push_expr_children};
+
+import check.gen.boundary_types.{Boundary1D, boundary_1d_point, boundary_1d_range};
+
+import check.gen.flow_types.{collect_inner_loop_shadows};
+
+import check.gen.types.{
+  E_GEN_BOUNDARY_COLLISION,
+  E_GEN_CARRY_FORWARD_KEYED,
+  E_GEN_INITIAL_SCOPE,
+  emit_gen_error,
+};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, rv_def, rv_expr_resolution};
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.gen.{LoopSyntaxSummary, primed_base_name};
+
+import syntax.ast.gen_keys.{InitTarget, init_target_is_keyed};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Builds the set of raw `SymId`s belonging to the loop itself (forbidden inside `initial` RHS).
+local build_init_forbidden_names(
+  arena: AstArena,
+  summary: LoopSyntaxSummary,
+  step_var: SymId | #none,
+  loop_name: SymId | #none,
+) -> Set(int) {
+  s0: Set(int) = match step_var { #none -> Set(), t -> Set().insert(t.raw) };
+  s1 = match loop_name { #none -> s0, ln -> s0.insert(ln.raw) };
+  s2 = loop i {
+    initial .s = s1;
+    while i < summary.gen_vars.len;
+    s' = s.insert((summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1)).raw);
+  }.s;
+  s3 = loop i {
+    initial .s = s2;
+    while i < summary.step_locals.len;
+    s' = match summary.step_locals[i] { #outOfBounds -> s, sl -> s.insert(sl.name.raw) };
+  }.s;
+  loop i {
+    initial .s = s3;
+    while i < summary.initials.len;
+    s' = match summary.initials[i] {
+      #outOfBounds -> s,
+      info -> match arena_stmt(arena, info.stmt) {
+        #initial(ini) -> match ini.target {
+          #typed(t) -> s.insert(t.name.raw),
+          #names(ns) -> loop j {
+            initial .ss = s;
+            while j < ns.len;
+            ss' = ss.insert((ns[j] else #outOfBounds -> SymId(raw: -1)).raw);
+          }.ss,
+          _ -> s,
+        },
+        _ -> s,
+      },
+    };
+  }.s
+}
+
+/// Extracts bound key names from a keyed `InitTarget`.
+local collect_init_target_bound_keys(target: InitTarget) -> [SymId] = match target {
+  #frameBoundary(fb) -> loop i {
+    initial .out: [SymId] = [];
+    while i < fb.keys.len;
+    out' = match fb.keys[i] { #outOfBounds -> out, #bound(b) -> out.push(b.name), #expr(_) -> out };
+  }.out,
+  #indexed(ix) -> loop i {
+    initial .out: [SymId] = [];
+    while i < ix.keys.len;
+    out' = match ix.keys[i] { #outOfBounds -> out, #bound(b) -> out.push(b.name), #expr(_) -> out };
+  }.out,
+  _ -> [],
+};
+
+/// Worklist item for checking `initial` RHS expressions read only outer-scope names.
+local type InitWalk = #expr(ExprId) | #pushShadow([SymId]) | #popShadow([SymId]);
+
+/// Checks one `Expr::Name(sym)` reference inside an `initial` RHS.
+local check_init_name_ref(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  eid: ExprId,
+  sym: SymId,
+  forbidden: Set(int),
+  loop_span: Span,
+  rhs_span: Span | #none,
+  espan: Span,
+) -> CheckEnv {
+  in_loop_def = match rv_expr_resolution(inputs.resolved, eid) {
+    #resSingle(def_id) -> match rv_def(inputs.resolved, def_id) {
+      #none -> false,
+      info -> {
+        in_loop = info.span.file.raw == loop_span.file.raw
+          && info.span.start.raw >= loop_span.start.raw
+          && info.span.end.raw <= loop_span.end.raw;
+        in_rhs = match rhs_span {
+          #none -> false,
+          rs -> info.span.file.raw == rs.file.raw
+            && info.span.start.raw >= rs.start.raw
+            && info.span.end.raw <= rs.end.raw,
+        };
+        in_loop && !in_rhs
+      },
+    },
+    #resError -> forbidden.contains(sym.raw),
+    #none -> forbidden.contains(sym.raw),
+    _ -> false,
+  };
+  is_pr = match primed_base_name(inputs.interner, sym) { #none -> false, _ -> true };
+  if in_loop_def || is_pr {
+    name = interner_resolve(inputs.interner, sym) else #none -> "?";
+    emit_gen_error(
+      env,
+      E_GEN_INITIAL_SCOPE,
+      espan,
+      "`initial` expression may only read outer-scope names; `" ++ name ++ "` belongs to the loop",
+    )
+  } else { env }
+}
+
+/// Applies shadow increment/decrement onto [m].
+local bump_init_shadow(m: Map(int, int), ns: [SymId], add: bool) -> Map(int, int) = loop i {
+  initial .sh = m;
+  while i < ns.len;
+  s = (ns[i] else #outOfBounds -> SymId(raw: -1)).raw;
+  cur = sh.get(s) else #notFound -> 0;
+  nxt = if add { cur + 1 } else if cur > 0 { cur - 1 } else { 0 };
+  sh' = sh.set(s, nxt);
+}.sh;
+
+/// Checks iteratively that an `initial` RHS expression reads only outer-scope names.
+local check_init_rhs_outer_only(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  root: ExprId,
+  forbidden: Set(int),
+  bound_keys: [SymId],
+  loop_span: Span,
+) -> CheckEnv {
+  rhs_span = arena_expr_span(inputs.ast, root);
+  sh0 = bump_init_shadow(Map(), bound_keys, true);
+  ei: [InitWalk] = [];
+  loop {
+    initial .e = env;
+    initial stack: [InitWalk] = [#expr(root)];
+    initial shadowed = sh0;
+    while stack.len > 0;
+    (srest, item) = stack.pop() else #empty -> (ei, #pushShadow([]));
+    match item {
+      #pushShadow(ns) -> {
+        shadowed' = bump_init_shadow(shadowed, ns, true);
+        stack' = srest;
+      },
+      #popShadow(ns) -> {
+        shadowed' = bump_init_shadow(shadowed, ns, false);
+        stack' = srest;
+      },
+      #expr(eid) -> match arena_expr(inputs.ast, eid) {
+        #none -> {
+          stack' = srest;
+        },
+        #name(sym) -> {
+          espan = match arena_expr_span(inputs.ast, eid) { #none -> loop_span, s -> s };
+          e' = if (shadowed.get(sym.raw) else #notFound -> 0) == 0 {
+            check_init_name_ref(e, inputs, eid, sym, forbidden, loop_span, rhs_span, espan)
+          } else { e };
+          stack' = srest;
+        },
+        #lambda(lam) -> {
+          ns = loop i {
+            initial .out: [SymId] = [];
+            while i < lam.params.len;
+            out' = match lam.params[i] { #outOfBounds -> out, p -> out.push(p.name) };
+          }.out;
+          s1 = srest.push(#popShadow(ns)).push(#expr(lam.body)).push(#pushShadow(ns));
+          stack' = loop {
+            initial i = lam.params.len;
+            initial .sk = s1;
+            while i > 0;
+            ni = i - 1;
+            sk' = match lam.params[ni] {
+              #outOfBounds -> sk,
+              p -> match p.default { #none -> sk, d -> sk.push(#expr(d)) },
+            };
+            i' = ni;
+          }.sk;
+        },
+        #loop(lp) -> {
+          ish = collect_inner_loop_shadows(inputs.ast, inputs.interner, eid, lp.step_var);
+          stack' = srest.push(#popShadow(ish)).push(#expr(lp.body)).push(#pushShadow(ish));
+        },
+        other -> {
+          kids = push_expr_children(inputs.ast, other, []);
+          stack' = loop i {
+            initial .sk = srest;
+            while i < kids.len;
+            sk' = sk.push(#expr(kids[i] else #outOfBounds -> 0));
+          }.sk;
+        },
+      },
+    };
+  }.e
+}
+
+/// Validates target update membership and records 1D boundary intervals + carryForward flags.
+local collect_initial_target_boundaries(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  gen_var_set: Set(int),
+  target: InitTarget,
+  carry_forward: bool,
+  span: Span,
+  bounds: Map(int, [Boundary1D]),
+  cf_vars: Set(int),
+) -> (CheckEnv, Map(int, [Boundary1D]), Set(int)) {
+  eb: [Boundary1D] = [];
+  check_upd = (e0: CheckEnv, sym: SymId) -> if !gen_var_set.contains(sym.raw) {
+    name = interner_resolve(inputs.interner, sym) else #none -> "?";
+    emit_gen_error(
+      e0,
+      E_GEN_INITIAL_SCOPE,
+      span,
+      "`initial` variable `" ++ name ++ "` is never updated by the loop body",
+    )
+  } else { e0 };
+  match target {
+    #typed(t) -> {
+      e1 = check_upd(env, t.name);
+      cur = bounds.get(t.name.raw) else #notFound -> eb;
+      b1 = bounds.set(t.name.raw, cur.push(boundary_1d_point(-1, span)));
+      cf1 = if carry_forward then cf_vars.insert(t.name.raw) else cf_vars;
+      (e1, b1, cf1)
+    },
+    #names(ns) -> {
+      res = loop i {
+        initial .e = env;
+        initial .b = bounds;
+        initial .cf = cf_vars;
+        while i < ns.len;
+        sym = ns[i] else #outOfBounds -> SymId(raw: -1);
+        e' = check_upd(e, sym);
+        cur = b.get(sym.raw) else #notFound -> eb;
+        b' = b.set(sym.raw, cur.push(boundary_1d_point(-1, span)));
+        cf' = if carry_forward then cf.insert(sym.raw) else cf;
+      };
+      (res.e, res.b, res.cf)
+    },
+    #frameBoundary(fb) -> {
+      e1 = check_upd(env, fb.field);
+      b1 = if fb.keys.len > 0 {
+        match fb.keys[0] {
+          #outOfBounds -> bounds,
+          k -> match extract_index_key_const_interval(inputs.ast, inputs.interner, k) {
+            #none -> bounds,
+            (lo, hi) -> {
+              cur = bounds.get(fb.field.raw) else #notFound -> eb;
+              bounds.set(fb.field.raw, cur.push(boundary_1d_range(lo, hi, span)))
+            },
+          },
+        }
+      } else { bounds };
+      (e1, b1, cf_vars)
+    },
+    #indexed(ix) -> {
+      e1 = check_upd(env, ix.name);
+      b1 = if ix.keys.len > 0 {
+        match ix.keys[0] {
+          #outOfBounds -> bounds,
+          k -> match extract_index_key_const_interval(inputs.ast, inputs.interner, k) {
+            #none -> bounds,
+            (lo, hi) -> {
+              cur = bounds.get(ix.name.raw) else #notFound -> eb;
+              bounds.set(ix.name.raw, cur.push(boundary_1d_range(lo, hi, span)))
+            },
+          },
+        }
+      } else { bounds };
+      (e1, b1, cf_vars)
+    },
+  }
+}
+
+/// Reports 1D duplicate boundary collisions across [bound_vars].
+local report_init_collisions(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  bound_vars: [SymId],
+  bounds_map: Map(int, [Boundary1D]),
+) -> CheckEnv {
+  eb: [Boundary1D] = [];
+  loop i {
+    initial .e = env;
+    initial seen: Set(int) = Set();
+    while i < bound_vars.len;
+    vsym = bound_vars[i] else #outOfBounds -> SymId(raw: -1);
+    if !seen.contains(vsym.raw) {
+      seen' = seen.insert(vsym.raw);
+      cols = check_1d_boundary_collisions(bounds_map.get(vsym.raw) else #notFound -> eb);
+      vname = interner_resolve(inputs.interner, vsym) else #none -> "?";
+      e' = loop j {
+        initial .ee = e;
+        while j < cols.len;
+        ee' = match cols[j] {
+          #outOfBounds -> ee,
+          col -> emit_gen_error(
+            ee,
+            E_GEN_BOUNDARY_COLLISION,
+            col.second_span,
+            "duplicate boundary definition for `"
+              ++ vname
+              ++ "` at frame index `"
+              ++ int_to_dec(col.witness)
+              ++ "`",
+          ),
+        };
+      }.ee;
+    };
+  }.e
+}
+
+/// Output of [validate_loop_initials].
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [init_stmts]: Collected `initial` statement handles.
+/// - [boundaries_by_var]: Declared 1D boundaries keyed by variable raw `SymId`.
+/// - [carry_forward_vars]: Set of raw `SymId`s carrying forward.
+struct ValidateInitialsOut {
+  env: CheckEnv,
+  init_stmts: [StmtId],
+  boundaries_by_var: Map(int, [Boundary1D]),
+  carry_forward_vars: Set(int),
+}
+
+/// Validates all `initial` statements in a `loop` body (scoping, update membership, `carryForward`, and
+/// collisions).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [summary]: Normalized `LoopSyntaxSummary`.
+/// - [step_var]: Optional explicit step index variable `t`.
+/// - [loop_name]: Optional enclosing loop binding name.
+/// - [loop_span]: Enclosing loop span.
+///
+/// ## Returns
+/// [ValidateInitialsOut].
+validate_loop_initials(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  summary: LoopSyntaxSummary,
+  step_var: SymId | #none,
+  loop_name: SymId | #none,
+  loop_span: Span,
+) -> ValidateInitialsOut {
+  forbidden = build_init_forbidden_names(inputs.ast, summary, step_var, loop_name);
+  gv_set = loop i {
+    initial .s: Set(int) = Set();
+    while i < summary.gen_vars.len;
+    s' = s.insert((summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1)).raw);
+  }.s;
+  res = loop i {
+    initial .e = env;
+    initial .stmts: [StmtId] = [];
+    initial .bounds: Map(int, [Boundary1D]) = Map();
+    initial .bound_vars: [SymId] = [];
+    initial .cf: Set(int) = Set();
+    while i < summary.initials.len;
+    (e', stmts', bounds', bound_vars', cf') = match summary.initials[i] {
+      #outOfBounds -> (e, stmts, bounds, bound_vars, cf),
+      info -> match arena_stmt(inputs.ast, info.stmt) {
+        #initial(ini) -> {
+          e0 = if ini.carry_forward && init_target_is_keyed(ini.target) {
+            emit_gen_error(
+              e,
+              E_GEN_CARRY_FORWARD_KEYED,
+              info.span,
+              "`with carryForward` is forbidden on keyed `initial` statements",
+            )
+          } else { e };
+          bkeys = collect_init_target_bound_keys(ini.target);
+          e1 = check_init_rhs_outer_only(e0, inputs, ini.value, forbidden, bkeys, loop_span);
+          (e2, b2, cf2) = collect_initial_target_boundaries(
+            e1,
+            inputs,
+            gv_set,
+            ini.target,
+            ini.carry_forward || info.carry_forward,
+            info.span,
+            bounds,
+            cf,
+          );
+          bv = match ini.target {
+            #typed(t) -> [t.name],
+            #names(ns) -> ns,
+            #frameBoundary(fb) -> [fb.field],
+            #indexed(ix) -> [ix.name],
+          };
+          (e2, stmts.push(info.stmt), b2, bound_vars ++ bv, cf2)
+        },
+        _ -> (e, stmts, bounds, bound_vars, cf),
+      },
+    };
+  };
+  env_f = report_init_collisions(res.e, inputs, res.bound_vars, res.bounds);
+  ValidateInitialsOut(
+    env: env_f,
+    init_stmts: res.stmts,
+    boundaries_by_var: res.bounds,
+    carry_forward_vars: res.cf,
+  )
+}
+
+/// Re-exports `collect_inner_loop_shadows` for callers importing `check.gen.loop_init`.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [loop_id]: Nested loop handle.
+/// - [step_var]: Optional step variable.
+///
+/// ## Returns
+/// Shadowed `[SymId]`.
+init_collect_inner_loop_shadows(
+  arena: AstArena,
+  interner: StringInterner,
+  loop_id: ExprId,
+  step_var: SymId | #none,
+) -> [SymId] = collect_inner_loop_shadows(arena, interner, loop_id, step_var);

@@ -1,0 +1,196 @@
+//! Multi-dimensional piecewise disjointness verification backing `check.gen.indexed_piecewise`:
+//! 1. `$O(d \cdot w \log w)` single-axis separation,
+//! 2. `$O(w \log^d w)` pure interval box sweep via `boundary_boxes.check_multi_dim_boundary_collisions`,
+//! 3. Bounded exact pairwise check (`w <= 64`) with `$O(w)` fail-closed `#assertEmpty`.
+//!
+//! Mirrors: crates/zed-check/src/gen/disjoint_md.rs
+
+import check.gen.boundary_boxes.{check_multi_dim_boundary_collisions};
+
+import check.gen.boundary_types.{DisjointnessProof, MultiDimBoundary, PiecewiseCollision, PiecewiseDomain};
+
+import check.gen.disjoint.{check_piecewise_disjointness};
+
+import span.types.{Span, span_synthetic};
+
+/// Maximum pieces for Tier-3 exact pairwise check before `$O(w)` fail-closed `#assertEmpty`.
+local PAIRWISE_CAP = 64;
+
+/// Extracts source span of a `PiecewiseDomain`.
+local piece_domain_span(d: PiecewiseDomain) -> Span = match d {
+  #interval(_, _, sp, _) -> sp,
+  #residue(_, _, _, _, sp, _) -> sp,
+  #symbolicSplit(_, _, _, _, sp, _) -> sp,
+  #arbitrary(sp, _) -> sp,
+};
+
+/// Tier-2 pure multi-dimensional interval box sweep, or `#none` if any axis is non-interval or armed.
+local try_check_pure_interval_boxes(pieces: [[PiecewiseDomain]], dims: int) -> DisjointnessProof | #none {
+  ep: [PiecewiseDomain] = [];
+  built = loop i {
+    initial .boxes: [MultiDimBoundary] = [];
+    initial .ok = true;
+    while ok && i < pieces.len;
+    piece = pieces[i] else #outOfBounds -> ep;
+    if piece.len != dims {
+      ok' = false;
+    } else {
+      b_res = loop ax {
+        initial .bounds: [(int, int)] = [];
+        initial .empty = false;
+        initial .sp = span_synthetic();
+        initial .bok = true;
+        while bok && ax < dims;
+        match piece[ax] {
+          #outOfBounds -> {
+            bok' = false;
+          },
+          #interval(lo, hi, s, arm) -> match arm {
+            #none -> {
+              if ax == 0 {
+                sp' = s;
+              };
+              if lo > hi {
+                empty' = true;
+              };
+              bounds' = bounds.push((lo, hi));
+            },
+            _ -> {
+              bok' = false;
+            },
+          },
+          _ -> {
+            bok' = false;
+          },
+        };
+      };
+      if !b_res.bok {
+        ok' = false;
+      } else if !b_res.empty {
+        boxes' = boxes.push(MultiDimBoundary(box_bounds: b_res.bounds, span: b_res.sp));
+      };
+    };
+  };
+  if !built.ok { #none } else {
+    cols = check_multi_dim_boundary_collisions(built.boxes);
+    if cols.len == 0 { #disjoint } else {
+      out = loop i {
+        initial .cs: [PiecewiseCollision] = [];
+        while i < cols.len;
+        cs' = match cols[i] {
+          #outOfBounds -> cs,
+          c -> {
+            w0: int | #none = if c.witness.len > 0 { c.witness[0] else #outOfBounds -> #none } else { #none };
+            cs.push(PiecewiseCollision(first_span: c.first_span, second_span: c.second_span, witness: w0))
+          },
+        };
+      }.cs;
+      #collision(out)
+    }
+  }
+}
+
+/// Tier-3 exact pairwise multi-dimensional disjointness check for `pieces.len <= 64`.
+local check_multi_dim_pairwise(pieces: [[PiecewiseDomain]]) -> DisjointnessProof {
+  ep: [PiecewiseDomain] = [];
+  res = loop i {
+    initial .cols: [PiecewiseCollision] = [];
+    initial .obs: [(Span, Span)] = [];
+    while i < pieces.len;
+    pi = pieces[i] else #outOfBounds -> ep;
+    sub = loop {
+      initial j = i + 1;
+      initial .c = cols;
+      initial .o = obs;
+      while j < pieces.len;
+      pj = pieces[j] else #outOfBounds -> ep;
+      dims = min(pi.len, pj.len);
+      ax_res = loop d {
+        initial .disj = false;
+        initial .fcol: PiecewiseCollision | #none = #none;
+        initial .fob: (Span, Span) | #none = #none;
+        while !disj && d < dims;
+        di = pi[d] else #outOfBounds -> #arbitrary(span_synthetic(), #none);
+        dj = pj[d] else #outOfBounds -> #arbitrary(span_synthetic(), #none);
+        match check_piecewise_disjointness([di, dj], false) {
+          #disjoint -> {
+            disj' = true;
+          },
+          #arbitratedByReducer -> {
+            disj' = true;
+          },
+          #collision(cs) -> if match fcol { #none -> true, _ -> false } && cs.len > 0 {
+            fcol' = cs[0] else #outOfBounds -> #none;
+          },
+          #requiresAssertEmpty(os) -> if match fob { #none -> true, _ -> false } && os.len > 0 {
+            fob' = os[0] else #outOfBounds -> #none;
+          },
+        };
+      };
+      if !ax_res.disj {
+        (c', o') = match ax_res.fcol {
+          #none -> match ax_res.fob { #none -> (c, o), ob -> (c, o.push(ob)) },
+          cl -> (c.push(cl), o),
+        };
+      };
+      j' = j + 1;
+    };
+    cols' = sub.c;
+    obs' = sub.o;
+  };
+  if res.cols.len > 0 { #collision(res.cols) } else if res.obs.len > 0 {
+    #requiresAssertEmpty(res.obs)
+  } else { #disjoint }
+}
+
+/// Checks multi-dimensional piecewise disjointness across all [pieces] of a family.
+///
+/// ## Params
+/// - [pieces]: Per-piece axis domain lists.
+///
+/// ## Returns
+/// `DisjointnessProof`.
+check_multi_dim_piecewise_disjointness(pieces: [[PiecewiseDomain]]) -> DisjointnessProof {
+  if pieces.len == 0 { #disjoint } else {
+    ep: [PiecewiseDomain] = [];
+    min_dims = loop i {
+      initial .md = (pieces[0] else #outOfBounds -> ep).len;
+      while i < pieces.len;
+      l = (pieces[i] else #outOfBounds -> ep).len;
+      md' = if l < md then l else md;
+    }.md;
+    if min_dims <= 0 { #disjoint } else {
+      // Tier 1: O(d * w log w) single-axis separation proves all pairs disjoint at once.
+      t1_disj = loop d {
+        initial .ok = false;
+        while !ok && d < min_dims;
+        axis_d = loop i {
+          initial .out: [PiecewiseDomain] = [];
+          while i < pieces.len;
+          p = pieces[i] else #outOfBounds -> ep;
+          out' = out.push(p[d] else #outOfBounds -> #arbitrary(span_synthetic(), #none));
+        }.out;
+        ok' = match check_piecewise_disjointness(axis_d, false) { #disjoint -> true, _ -> false };
+      }.ok;
+      if t1_disj { #disjoint } else {
+        match try_check_pure_interval_boxes(pieces, min_dims) {
+          #none -> if pieces.len > PAIRWISE_CAP {
+            p0 = pieces[0] else #outOfBounds -> ep;
+            s0 = piece_domain_span(p0[0] else #outOfBounds -> #arbitrary(span_synthetic(), #none));
+            obs = loop {
+              initial i = 1;
+              initial .out: [(Span, Span)] = [];
+              while i < pieces.len;
+              pi = pieces[i] else #outOfBounds -> ep;
+              si = piece_domain_span(pi[0] else #outOfBounds -> #arbitrary(span_synthetic(), #none));
+              out' = out.push((s0, si));
+              i' = i + 1;
+            }.out;
+            #requiresAssertEmpty(obs)
+          } else { check_multi_dim_pairwise(pieces) },
+          prf -> prf,
+        }
+      }
+    }
+  }
+}

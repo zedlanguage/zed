@@ -1,0 +1,398 @@
+//! Unified three-region binary join typing and two-bound domain propagation (`design/03-03 §3.5`,
+//! `design/04-01 §3.2`).
+//!
+//! Mirrors: crates/zed-check/src/join/domain.rs
+
+import check.join.diag.{diag_assert_empty_violated};
+
+import check.join.domain_plan.{Join3CheckOutcome, Join3DomainBounds, Join3Plan, hash_join3_plan};
+
+import check.join.helpers.{
+  JoinAtomSyms,
+  is_empty_sound,
+  is_subtype_sound,
+  is_trivial_domain,
+  join_atom_syms_from_interner,
+  validate_binary_shapes,
+  wrap_absence_with_syms,
+};
+
+import check.join.order.{propagate_binary_join_order};
+
+import check.join.policy.{
+  AbsenceTag,
+  Join3Policy,
+  JoinInput,
+  JoinRegion,
+  RegionPolicy,
+  RegionPresence,
+  join3_policy_classify,
+  region_policy_eq,
+  region_presence_eq,
+};
+
+import check.s3_core.coll_shape.{CollShape};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_atom, arena_atom_payload, arena_bounded_morphism, arena_tuple};
+
+import types.arena_finite.{is_finite_type};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+/// Intermediate effective region computation state.
+local struct EffectiveRegions {
+  guarantee: TypeId,
+  permission: TypeId,
+  p_left: TypeId,
+  p_both: TypeId,
+  p_right: TypeId,
+  g_left: TypeId,
+  g_both: TypeId,
+  g_right: TypeId,
+  needs_runtime_assert_empty: bool,
+}
+
+/// Outcome of computing effective regions.
+local type EffRegionsRes = #ok(TypeArena, EffectiveRegions) | #err(TypeArena, DiagDoc);
+
+/// Classifies static occupancy of a region from its possible and guaranteed key domains.
+local classify_presence(
+  arena: TypeArena,
+  possible: TypeId,
+  guaranteed: TypeId,
+) -> RegionPresence = if is_empty_sound(arena, possible) { #empty } else if !is_empty_sound(
+  arena,
+  guaranteed,
+) { #guaranteed } else { #maybe };
+
+/// Returns `true` when `#assertEmpty` on [raw_possible] cannot be discharged statically.
+local region_needs_runtime_check(
+  arena: TypeArena,
+  pol: RegionPolicy,
+  raw_possible: TypeId,
+) -> bool = region_policy_eq(pol, #assertEmpty) && !is_empty_sound(arena, raw_possible);
+
+/// Returns the first asserted-empty [JoinRegion] in [policy], defaulting to `#both`.
+local first_asserted_region(policy: Join3Policy) -> JoinRegion = if region_policy_eq(
+  policy.left_only,
+  #assertEmpty,
+) { #leftOnly } else if region_policy_eq(policy.both, #assertEmpty) { #both } else if region_policy_eq(
+  policy.right_only,
+  #assertEmpty,
+) { #rightOnly } else { #both };
+
+/// Tightens effective `(L_a, U_a, L_b, U_b)` bounds under any `#assertEmpty` assumptions in [policy].
+local refine_asserted_bounds(arena: TypeArena, sa: CollShape, sb: CollShape, policy: Join3Policy) -> (
+  TypeArena,
+  TypeId,
+  TypeId,
+  TypeId,
+  TypeId,
+) {
+  (a1, la1, ua1, lb1, ub1) = if region_policy_eq(policy.left_only, #assertEmpty) {
+    ru = arena_inter(arena, [sa.permission, sb.permission]);
+    rl = arena_union(ru.arena, [sb.guarantee, sa.guarantee]);
+    (rl.arena, sa.guarantee, ru.id, rl.id, sb.permission)
+  } else { (arena, sa.guarantee, sa.permission, sb.guarantee, sb.permission) };
+  (a2, la2, ua2, lb2, ub2) = if region_policy_eq(policy.right_only, #assertEmpty) {
+    ru = arena_inter(a1, [ua1, ub1]);
+    rl = arena_union(ru.arena, [la1, lb1]);
+    (rl.arena, rl.id, ua1, lb1, ru.id)
+  } else { (a1, la1, ua1, lb1, ub1) };
+  if region_policy_eq(policy.both, #assertEmpty) {
+    r1 = arena_diff(a2, ua2, lb2);
+    r2 = arena_diff(r1.arena, ub2, la2);
+    (r2.arena, la2, r1.id, lb2, r2.id)
+  } else { (a2, la2, ua2, lb2, ub2) }
+}
+
+/// Combines kept and dropped region permissions into output `(guarantee, permission)`.
+local combine_region_domains(
+  arena: TypeArena,
+  la_eff: TypeId,
+  lb_eff: TypeId,
+  p_left: TypeId,
+  p_both: TypeId,
+  p_right: TypeId,
+  policy: Join3Policy,
+) -> (TypeArena, TypeId, TypeId) {
+  pairs: [(RegionPolicy, TypeId)] = [
+    (policy.left_only, p_left),
+    (policy.both, p_both),
+    (policy.right_only, p_right),
+  ];
+  split = loop i {
+    initial .kept: [TypeId] = [];
+    initial .dropped: [TypeId] = [];
+    while i < pairs.len;
+    (pol, p) = pairs[i] else #outOfBounds -> (#drop, arena.never);
+    if region_policy_eq(pol, #keep) {
+      kept' = kept.push(p);
+    } else if region_policy_eq(pol, #drop) {
+      dropped' = dropped.push(p);
+    };
+  };
+  r_perm = arena_union(arena, split.kept);
+  r_lu = arena_union(r_perm.arena, [la_eff, lb_eff]);
+  r_du = arena_union(r_lu.arena, split.dropped);
+  r_guar = arena_diff(r_du.arena, r_lu.id, r_du.id);
+  (r_guar.arena, r_guar.id, r_perm.id)
+}
+
+/// Checks whether any `#assertEmpty` region has a statically guaranteed non-empty witness.
+local first_assert_violation(
+  arena: TypeArena,
+  policy: Join3Policy,
+  g_left: TypeId,
+  g_both: TypeId,
+  g_right: TypeId,
+) -> (JoinRegion, TypeId) | #none = if region_policy_eq(policy.left_only, #assertEmpty)
+  && !is_empty_sound(arena, g_left) { (#leftOnly, g_left) } else if region_policy_eq(
+  policy.both,
+  #assertEmpty,
+)
+  && !is_empty_sound(arena, g_both) { (#both, g_both) } else if region_policy_eq(
+  policy.right_only,
+  #assertEmpty,
+)
+  && !is_empty_sound(arena, g_right) { (#rightOnly, g_right) } else { #none };
+
+/// Computes possible region domain (`never` when `#assertEmpty`, else fallback [fn_res]).
+local eff_possible(pol: RegionPolicy, ar: TypeArena, fallback: TypeId) -> TypeId = if region_policy_eq(
+  pol,
+  #assertEmpty,
+) then ar.never else fallback;
+
+/// Computes effective regions and checks `#assertEmpty` consistency.
+local compute_effective_regions(
+  arena: TypeArena,
+  interner: StringInterner,
+  op_name: Utf8String,
+  sa: CollShape,
+  sb: CollShape,
+  policy: Join3Policy,
+  call_span: Span,
+) -> EffRegionsRes {
+  r_pl = arena_diff(arena, sa.permission, sb.guarantee);
+  r_pb = arena_inter(r_pl.arena, [sa.permission, sb.permission]);
+  r_pr = arena_diff(r_pb.arena, sb.permission, sa.guarantee);
+  r_gl = arena_diff(r_pr.arena, sa.guarantee, sb.permission);
+  r_gb = arena_inter(r_gl.arena, [sa.guarantee, sb.guarantee]);
+  r_gr = arena_diff(r_gb.arena, sb.guarantee, sa.permission);
+  ar0 = r_gr.arena;
+  match first_assert_violation(ar0, policy, r_gl.id, r_gb.id, r_gr.id) {
+    (reg, wit) -> #err(ar0, diag_assert_empty_violated(ar0, interner, op_name, reg, wit, call_span)),
+    #none -> {
+      (ar1, la_e, ua_e, lb_e, ub_e) = refine_asserted_bounds(ar0, sa, sb, policy);
+      d_l = arena_diff(ar1, ua_e, lb_e);
+      i_b = arena_inter(d_l.arena, [ua_e, ub_e]);
+      d_r = arena_diff(i_b.arena, ub_e, la_e);
+      p_left = eff_possible(policy.left_only, d_r.arena, d_l.id);
+      p_both = eff_possible(policy.both, d_r.arena, i_b.id);
+      p_right = eff_possible(policy.right_only, d_r.arena, d_r.id);
+      (ar5, guarantee, permission) = combine_region_domains(
+        d_r.arena,
+        la_e,
+        lb_e,
+        p_left,
+        p_both,
+        p_right,
+        policy,
+      );
+      if !is_subtype_sound(ar5, guarantee, permission) {
+        rex = arena_diff(ar5, guarantee, permission);
+        reg = first_asserted_region(policy);
+        #err(rex.arena, diag_assert_empty_violated(rex.arena, interner, op_name, reg, rex.id, call_span))
+      } else {
+        needs_ae = region_needs_runtime_check(ar5, policy.left_only, r_pl.id)
+          || region_needs_runtime_check(ar5, policy.both, r_pb.id)
+          || region_needs_runtime_check(ar5, policy.right_only, r_pr.id);
+        #ok(
+          ar5,
+          EffectiveRegions(
+            guarantee:,
+            permission:,
+            p_left:,
+            p_both:,
+            p_right:,
+            g_left: r_gl.id,
+            g_both: r_gb.id,
+            g_right: r_gr.id,
+            needs_runtime_assert_empty: needs_ae,
+          ),
+        )
+      }
+    },
+  }
+}
+
+/// Computes the entry value type and per-side absence tags for a binary 3-region join.
+local compute_join3_val_type(
+  arena: TypeArena,
+  syms: JoinAtomSyms,
+  va: TypeId,
+  vb: TypeId,
+  policy: Join3Policy,
+  pl: RegionPresence,
+  pb: RegionPresence,
+  pr: RegionPresence,
+) -> (TypeArena, TypeId, AbsenceTag, AbsenceTag) {
+  left_kept = region_policy_eq(policy.left_only, #keep) && !region_presence_eq(pl, #empty);
+  both_kept = region_policy_eq(policy.both, #keep) && !region_presence_eq(pb, #empty);
+  right_kept = region_policy_eq(policy.right_only, #keep) && !region_presence_eq(pr, #empty);
+  if region_policy_eq(policy.both, #keep) {
+    (ar1, va_slot, l_abs) = if right_kept { wrap_absence_with_syms(arena, syms, va) } else {
+      (arena, va, #omitted)
+    };
+    (ar2, vb_slot, r_abs) = if left_kept { wrap_absence_with_syms(ar1, syms, vb) } else {
+      (ar1, vb, #omitted)
+    };
+    if !left_kept && !both_kept && !right_kept { (ar2, ar2.never, #omitted, #omitted) } else {
+      rt = arena_tuple(ar2, [va_slot, vb_slot]);
+      (rt.arena, rt.id, l_abs, r_abs)
+    }
+  } else {
+    match (left_kept, right_kept) {
+      (true, false) -> (arena, va, #omitted, #omitted),
+      (false, true) -> (arena, vb, #omitted, #omitted),
+      (false, false) -> (arena, arena.never, #omitted, #omitted),
+      (true, true) -> if region_policy_eq(policy.both, #drop) {
+        rl = arena_atom_payload(arena, syms.left.raw, va);
+        rr = arena_atom_payload(rl.arena, syms.right.raw, vb);
+        ru = arena_union(rr.arena, [rl.id, rr.id]);
+        (ru.arena, ru.id, #omitted, #omitted)
+      } else {
+        ru = arena_union(arena, [va, vb]);
+        (ru.arena, ru.id, #omitted, #omitted)
+      },
+    }
+  }
+}
+
+/// Computes static finiteness of the join output domain.
+local compute_output_finite(
+  arena: TypeArena,
+  sa: CollShape,
+  sb: CollShape,
+  policy: Join3Policy,
+  permission: TypeId,
+) -> bool = if is_finite_type(arena, permission) { true } else {
+  uses_a = region_policy_eq(policy.left_only, #keep) || region_policy_eq(policy.both, #keep);
+  uses_b = region_policy_eq(policy.right_only, #keep) || region_policy_eq(policy.both, #keep);
+  if uses_a && uses_b {
+    if !region_policy_eq(policy.left_only, #keep) && !region_policy_eq(policy.right_only, #keep) {
+      sa.finite || sb.finite
+    } else { sa.finite && sb.finite }
+  } else if uses_a { sa.finite } else if uses_b { sb.finite } else { true }
+};
+
+/// Statically checks a binary three-region join using pre-interned [syms].
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [syms]: Pre-interned [JoinAtomSyms].
+/// - [left]: Left [JoinInput].
+/// - [right]: Right [JoinInput].
+/// - [policy]: Region policy triple.
+/// - [call_span]: Call source span.
+///
+/// ## Returns
+/// [Join3CheckOutcome] with checked plan or rejection diagnostic.
+check_binary_join3_with_syms(
+  arena: TypeArena,
+  interner: StringInterner,
+  syms: JoinAtomSyms,
+  left: JoinInput,
+  right: JoinInput,
+  policy: Join3Policy,
+  call_span: Span,
+) -> Join3CheckOutcome {
+  match validate_binary_shapes(arena, interner, "join", left, right, call_span) {
+    #err(ar, d) -> #rejected(ar, d),
+    #ok(ar0, sa, sb) -> match compute_effective_regions(ar0, interner, "join", sa, sb, policy, call_span) {
+      #err(ar, d) -> #rejected(ar, d),
+      #ok(ar1, eff) -> {
+        pl = classify_presence(ar1, eff.p_left, eff.g_left);
+        pb = classify_presence(ar1, eff.p_both, eff.g_both);
+        pr = classify_presence(ar1, eff.p_right, eff.g_right);
+        (ar2, val_ty, l_abs, r_abs) = compute_join3_val_type(ar1, syms, sa.val, sb.val, policy, pl, pb, pr);
+        finite = compute_output_finite(ar2, sa, sb, policy, eff.permission);
+        rm = arena_bounded_morphism(ar2, eff.guarantee, eff.permission, val_ty, finite);
+        (ar3, result_ty) = if eff.needs_runtime_assert_empty {
+          ra = arena_atom(rm.arena, syms.assert_empty.raw);
+          ru = arena_union(ra.arena, [rm.id, ra.id]);
+          (ru.arena, ru.id)
+        } else { (rm.arena, rm.id) };
+        bounds = Join3DomainBounds(
+          guarantee: eff.guarantee,
+          permission: eff.permission,
+          val_ty:,
+          result_ty:,
+          p_left: eff.p_left,
+          p_both: eff.p_both,
+          p_right: eff.p_right,
+          g_left: eff.g_left,
+          g_both: eff.g_both,
+          g_right: eff.g_right,
+          left_presence: pl,
+          both_presence: pb,
+          right_presence: pr,
+          needs_runtime_assert_empty: eff.needs_runtime_assert_empty,
+          finite:,
+          left_absence: l_abs,
+          right_absence: r_abs,
+        );
+        output_trivial = is_trivial_domain(ar3, bounds.permission);
+        keyed_unique = !(sa.is_array && sb.is_array);
+        output_order = propagate_binary_join_order(
+          policy,
+          left.order,
+          right.order,
+          output_trivial,
+          keyed_unique,
+        );
+        digest = hash_join3_plan(policy, bounds, output_order);
+        #checked(
+          ar3,
+          Join3Plan(kind: join3_policy_classify(policy), policy:, bounds:, output_order:, digest:),
+        )
+      },
+    },
+  }
+}
+
+/// Statically checks a binary three-region join `join(left, right, policy)` against `design/03-03 §3.5` and
+/// `design/04-01 §3.2`.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [interner]: Active `StringInterner` (returns updated interner).
+/// - [left]: Left [JoinInput].
+/// - [right]: Right [JoinInput].
+/// - [policy]: Region policy triple.
+/// - [call_span]: Call source span.
+///
+/// ## Returns
+/// Pair `(updated_interner, Join3CheckOutcome)`.
+check_binary_join3(
+  arena: TypeArena,
+  interner: StringInterner,
+  left: JoinInput,
+  right: JoinInput,
+  policy: Join3Policy,
+  call_span: Span,
+) -> (StringInterner, Join3CheckOutcome) {
+  (it1, syms) = join_atom_syms_from_interner(interner);
+  (it1, check_binary_join3_with_syms(arena, it1, syms, left, right, policy, call_span))
+}

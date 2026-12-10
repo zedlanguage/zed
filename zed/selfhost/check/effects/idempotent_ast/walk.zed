@@ -1,0 +1,335 @@
+//! Strictly `$O(|AST|)` iterative evaluation-order body walker and memoized read-taint tracker for
+//! `idempotentWrite` AST inference (`design/05-09 §2`).
+//!
+//! Mirrors: crates/zed-check/src/effects/idempotent_ast/walk.rs
+
+import check.effects.idempotent.{compose_effect_sequence};
+
+import check.effects.idempotent_ast.ops.{
+  IdempBodyCtx,
+  WalkState,
+  record_call_op,
+  record_method_op,
+  record_push_op,
+};
+
+import check.effects.idempotent_compose.{EffectOpNode, IdempotentWriteSummary};
+
+import check.effects.types.{et_expr_fact_summary};
+
+import check.effects.walk.{
+  is_primed_loop_push,
+  push_non_block_children,
+  push_stmt_body_exprs,
+  unwrap_decl_annots,
+};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Worklist item for iterative evaluation-order body walking.
+local type WalkItem = #enter(ExprId)
+  | #exit(ExprId)
+  | #bindTaint(StmtId)
+  | #recordPush(SymId | #none, ExprId, Span)
+  | #enterLoop
+  | #leaveLoop;
+
+/// Pushes an `IndexKey` expression onto [stack].
+local push_index_key_expr(key: IndexKey, stack: [WalkItem]) -> [WalkItem] = match key {
+  #bound(b) -> stack.push(#enter(b.iter)),
+  #expr(e) -> stack.push(#enter(e.expr)),
+};
+
+/// Schedules loop-enclosed indexed-definition keys, boundaries, and value onto [stack].
+local push_indexed_def_items(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  stack: [WalkItem],
+) -> [WalkItem] {
+  s1 = stack.push(#leaveLoop).push(#enter(value));
+  s2 = loop {
+    initial i = boundaries.len;
+    initial .sk = s1;
+    while i > 0;
+    ni = i - 1;
+    sk' = match boundaries[ni] {
+      #outOfBounds -> sk,
+      bd -> {
+        sk0 = sk.push(#enter(bd.value));
+        loop {
+          initial j = bd.keys.len;
+          initial .s = sk0;
+          while j > 0;
+          nj = j - 1;
+          s' = match bd.keys[nj] { #outOfBounds -> s, k -> push_index_key_expr(k, s) };
+          j' = nj;
+        }.s
+      },
+    };
+    i' = ni;
+  }.sk;
+  s3 = loop {
+    initial i = keys.len;
+    initial .sk = s2;
+    while i > 0;
+    ni = i - 1;
+    sk' = match keys[ni] { #outOfBounds -> sk, k -> push_index_key_expr(k, sk) };
+    i' = ni;
+  }.sk;
+  s3.push(#enterLoop)
+}
+
+/// Schedules a push statement's keys, value, and non-primed recording marker onto [stack].
+local push_push_walk_items(
+  ctx: IdempBodyCtx,
+  target: PushTarget,
+  value: ExprId,
+  stack: [WalkItem],
+) -> [WalkItem] {
+  s0 = if !is_primed_loop_push(target, ctx.interner) {
+    port_sym: SymId | #none = match target.port {
+      #none -> if target.path.len > 0 { target.path[target.path.len - 1] else #outOfBounds -> #none } else {
+        #none
+      },
+      p -> p,
+    };
+    sp = match arena_expr_span(ctx.ast, value) { #none -> span_synthetic(), s -> s };
+    stack.push(#recordPush(port_sym, value, sp))
+  } else { stack };
+  s1 = s0.push(#enter(value));
+  loop {
+    initial i = target.keys.len;
+    initial .sk = s1;
+    while i > 0;
+    ni = i - 1;
+    sk' = sk.push(#enter(target.keys[ni] else #outOfBounds -> 0));
+    i' = ni;
+  }.sk
+}
+
+/// Schedules statement [sid] in evaluation order onto [stack].
+local push_stmt_walk_items(
+  ctx: IdempBodyCtx,
+  sid: StmtId,
+  stack: [WalkItem],
+) -> [WalkItem] = match arena_stmt(ctx.ast, sid) {
+  #bind(b) -> stack.push(#bindTaint(sid)).push(#enter(b.value)),
+  #initial(i) -> stack.push(#bindTaint(sid)).push(#enter(i.value)),
+  #while(v) -> stack.push(#enter(v)),
+  #until(v) -> stack.push(#enter(v)),
+  #expr(v) -> stack.push(#enter(v)),
+  #indexedDef(id) -> push_indexed_def_items(id.keys, id.value, id.boundaries, stack),
+  #return(vs) -> loop {
+    initial i = vs.len;
+    initial .sk = stack;
+    while i > 0;
+    ni = i - 1;
+    sk' = sk.push(#enter(vs[ni] else #outOfBounds -> 0));
+    i' = ni;
+  }.sk,
+  #push(p) -> push_push_walk_items(ctx, p.target, p.value, stack),
+  #decl(raw_did) -> {
+    did = unwrap_decl_annots(ctx.ast, raw_did);
+    match arena_decl(ctx.ast, did) {
+      #bind(b) -> stack.push(#bindTaint(sid)).push(#enter(b.value)),
+      #push(p) -> push_push_walk_items(ctx, p.target, p.value, stack),
+      #indexedDef(id) -> push_indexed_def_items(id.keys, id.value, id.boundaries, stack),
+      _ -> {
+        sub = push_stmt_body_exprs(ctx.ast, sid, []);
+        loop {
+          initial i = sub.len;
+          initial .sk = stack;
+          while i > 0;
+          ni = i - 1;
+          sk' = sk.push(#enter(sub[ni] else #outOfBounds -> 0));
+          i' = ni;
+        }.sk
+      },
+    }
+  },
+  _ -> stack,
+};
+
+/// Expands expression [eid] in evaluation order onto [stack].
+local enter_expr(ctx: IdempBodyCtx, eid: ExprId, stack: [WalkItem]) -> [WalkItem] {
+  s0 = stack.push(#exit(eid));
+  match arena_expr(ctx.ast, eid) {
+    #none -> s0,
+    #lambda(_) -> s0,
+    #block(blk) -> {
+      s1 = match blk.tail { #none -> s0, t -> s0.push(#enter(t)) };
+      loop {
+        initial i = blk.stmts.len;
+        initial .sk = s1;
+        while i > 0;
+        ni = i - 1;
+        sk' = push_stmt_walk_items(ctx, blk.stmts[ni] else #outOfBounds -> 0, sk);
+        i' = ni;
+      }.sk
+    },
+    #loop(lp) -> s0.push(#leaveLoop).push(#enter(lp.body)).push(#enterLoop),
+    #for(ef) -> {
+      s1 = s0.push(#leaveLoop).push(#enter(ef.body));
+      s2 = match ef.guard { #none -> s1, g -> s1.push(#enter(g)) };
+      s3 = loop {
+        initial i = ef.gens.len;
+        initial .sk = s2;
+        while i > 1;
+        ni = i - 1;
+        sk' = match ef.gens[ni] { #outOfBounds -> sk, g -> sk.push(#enter(g.iter)) };
+        i' = ni;
+      }.sk;
+      s4 = s3.push(#enterLoop);
+      if ef.gens.len > 0 {
+        match ef.gens[0] { #outOfBounds -> s4, first -> s4.push(#enter(first.iter)) }
+      } else { s4 }
+    },
+    other -> {
+      kids = push_non_block_children(other, []);
+      loop {
+        initial i = kids.len;
+        initial .sk = s0;
+        while i > 0;
+        ni = i - 1;
+        sk' = sk.push(#enter(kids[ni] else #outOfBounds -> 0));
+        i' = ni;
+      }.sk
+    },
+  }
+}
+
+/// Propagates read taint through binding target names.
+local taint_targets(targets: [BindTarget], syms: Set(int)) -> Set(int) = loop i {
+  initial .s = syms;
+  while i < targets.len;
+  s' = match targets[i] { #outOfBounds -> s, #name(sym) -> s.insert(sym.raw), _ -> s };
+}.s;
+
+/// Applies binding read-taint propagation for statement [sid].
+local apply_stmt_bind_taint(ctx: IdempBodyCtx, sid: StmtId, state: WalkState) -> WalkState = match arena_stmt(
+  ctx.ast,
+  sid,
+) {
+  #bind(b) -> if state.tainted_exprs.contains(b.value) {
+    state with { tainted_syms = taint_targets(b.targets, state.tainted_syms) }
+  } else { state },
+  #initial(ini) -> if state.tainted_exprs.contains(ini.value) {
+    match ini.target {
+      #typed(t) -> state with { tainted_syms = state.tainted_syms.insert(t.name.raw) },
+      #names(ns) -> {
+        ts = loop i {
+          initial .s = state.tainted_syms;
+          while i < ns.len;
+          s' = s.insert((ns[i] else #outOfBounds -> SymId(raw: -1)).raw);
+        }.s;
+        state with { tainted_syms = ts }
+      },
+      _ -> state,
+    }
+  } else { state },
+  #decl(raw_did) -> {
+    did = unwrap_decl_annots(ctx.ast, raw_did);
+    match arena_decl(ctx.ast, did) {
+      #bind(b) -> if state.tainted_exprs.contains(b.value) {
+        state with { tainted_syms = taint_targets(b.targets, state.tainted_syms) }
+      } else { state },
+      _ -> state,
+    }
+  },
+  _ -> state,
+};
+
+/// Updates read taint and records call/method effect op on exiting [eid].
+local exit_expr(ctx: IdempBodyCtx, eid: ExprId, state: WalkState, ops: [EffectOpNode]) -> (
+  WalkState,
+  [EffectOpNode],
+) = match arena_expr(ctx.ast, eid) {
+  #none -> (state, ops),
+  expr -> {
+    t0 = et_expr_fact_summary(ctx.effects, eid).reads_order_dependent_external;
+    tainted = if t0 { true } else {
+      match expr {
+        #name(sym) -> state.tainted_syms.contains(sym.raw),
+        #block(blk) -> match blk.tail { #none -> false, t -> state.tainted_exprs.contains(t) },
+        #lambda(_) -> false,
+        other -> {
+          kids = push_non_block_children(other, []);
+          loop i {
+            initial .hit = false;
+            while i < kids.len && !hit;
+            hit' = state.tainted_exprs.contains(kids[i] else #outOfBounds -> 0);
+          }.hit
+        },
+      }
+    };
+    st1 = if tainted then state with { tainted_exprs = state.tainted_exprs.insert(eid) } else state;
+    ops1 = match expr {
+      #call(ec) -> record_call_op(ctx, eid, ec.callee, ec.args, st1, ops),
+      #methodCall(mc) -> record_method_op(ctx, eid, mc.receiver, mc.method, mc.args, false, st1, ops),
+      #mutMethodCall(mc) -> record_method_op(ctx, eid, mc.receiver, mc.method, mc.args, true, st1, ops),
+      _ -> ops,
+    };
+    (st1, ops1)
+  },
+};
+
+/// Runs the strictly `$O(|body|)` evaluation-order walker and composes the collected `EffectOpNode` sequence.
+///
+/// ## Params
+/// - [ctx]: Read-only `IdempBodyCtx`.
+/// - [body]: Root body expression.
+///
+/// ## Returns
+/// Composed `IdempotentWriteSummary`.
+analyze_body_ops(ctx: IdempBodyCtx, body: ExprId) -> IdempotentWriteSummary {
+  ew: [WalkItem] = [];
+  res = loop {
+    initial stack: [WalkItem] = [#enter(body)];
+    initial state = WalkState(tainted_syms: Set(), tainted_exprs: Set(), loop_depth: 0);
+    initial .ops: [EffectOpNode] = [];
+    while stack.len > 0;
+    (srest, item) = stack.pop() else #empty -> (ew, #leaveLoop);
+    match item {
+      #enter(eid) -> {
+        stack' = enter_expr(ctx, eid, srest);
+      },
+      #exit(eid) -> {
+        (st1, ops1) = exit_expr(ctx, eid, state, ops);
+        state' = st1;
+        ops' = ops1;
+        stack' = srest;
+      },
+      #bindTaint(sid) -> {
+        state' = apply_stmt_bind_taint(ctx, sid, state);
+        stack' = srest;
+      },
+      #recordPush(psym, val, sp) -> {
+        ops' = record_push_op(ctx, psym, val, sp, state, ops);
+        stack' = srest;
+      },
+      #enterLoop -> {
+        state' = state with { loop_depth = state.loop_depth + 1 };
+        stack' = srest;
+      },
+      #leaveLoop -> {
+        nd = if state.loop_depth > 0 then state.loop_depth - 1 else 0;
+        state' = state with { loop_depth = nd };
+        stack' = srest;
+      },
+    };
+  };
+  compose_effect_sequence(res.ops)
+}

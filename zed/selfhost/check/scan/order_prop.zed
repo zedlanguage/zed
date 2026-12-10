@@ -1,0 +1,192 @@
+//! Static `OrderRelation` preservation for monotonic prefix scans (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/scan/order_prop.rs
+
+import check.s3_core.order_types.{
+  OrderRelation,
+  SeqOrderFact,
+  order_key_identity,
+  order_rel_stable_asc,
+  order_rel_stable_desc,
+  order_rel_strict_asc,
+  order_rel_strict_desc,
+};
+
+import domains.bound.{Bound, bound_max, bound_min, bound_neg};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import zir.scan.{scan_scalar_carrier_is_exact};
+
+import zir.scan_plan.{AssociativeCombiner};
+
+import zir.scan_types.{ScanMonoidOp, ScanScalarCarrier, ScanSemiring};
+
+/// Static numeric-bound summary of the step increment or affine coefficients passed into
+/// [derive_scan_output_order].
+///
+/// ## Fields
+/// - [rhs_bounds]: Lower/upper integer bounds on `g(x)`, or `#none`.
+/// - [seed_bounds]: Lower/upper integer bounds on initial seed, or `#none`.
+/// - [affine_const_a]: Constant integer multiplier `a` for `a * acc + b(x)`, or `#none`.
+/// - [negated_rhs]: `true` when step computes `acc - g(x)`.
+/// - [has_atoms]: `true` when receiver, seed, or step can surface failure atoms.
+/// - [output_trivial]: `true` when output sequence length is statically `<= 1`.
+struct ScanOrderInputs {
+  rhs_bounds: (Bound, Bound) | #none,
+  seed_bounds: (Bound, Bound) | #none,
+  affine_const_a: int | #none,
+  negated_rhs: bool,
+  has_atoms: bool,
+  output_trivial: bool,
+}
+
+/// Default empty [ScanOrderInputs].
+///
+/// ## Returns
+/// Default unconstrained [ScanOrderInputs].
+scan_order_inputs_default() -> ScanOrderInputs = ScanOrderInputs(
+  rhs_bounds: #none,
+  seed_bounds: #none,
+  affine_const_a: #none,
+  negated_rhs: false,
+  has_atoms: false,
+  output_trivial: false,
+);
+
+/// Extracts exact integer `(lo, hi)` interval bounds for [root] if every value is an exact `int`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [root]: Candidate type handle.
+///
+/// ## Returns
+/// `(Bound, Bound)`, or `#none` when non-integer or empty.
+int_type_bounds(arena: TypeArena, root: TypeId) -> (Bound, Bound) | #none {
+  et: [TypeId] = [];
+  st = loop {
+    initial stack: [TypeId] = [root];
+    initial .lo: Bound | #none = #none;
+    initial .hi: Bound | #none = #none;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, ty) = stack.pop() else #empty -> (et, arena.never);
+    match arena_get(arena, ty) {
+      #int(dom) -> match dom.interval {
+        #empty -> {
+          ok' = false;
+          stack' = srest;
+        },
+        #range(iv_lo, iv_hi) -> {
+          stack' = srest;
+          lo' = match lo { #none -> iv_lo, prev -> bound_min(prev, iv_lo) };
+          hi' = match hi { #none -> iv_hi, prev -> bound_max(prev, iv_hi) };
+        },
+      },
+      #union(ms) -> if ms.len == 0 {
+        ok' = false;
+        stack' = srest;
+      } else {
+        stack' = srest.concat(ms);
+      },
+      _ -> {
+        ok' = false;
+        stack' = srest;
+      },
+    };
+  };
+  if !st.ok { #none } else {
+    match st.lo { #none -> #none, l -> match st.hi { #none -> #none, h -> (l, h) } }
+  }
+}
+
+/// Returns `true` iff finite [b] is `>= threshold`.
+local bound_ge_const(b: Bound, threshold: int) -> bool = match b { #finite(v) -> v >= threshold, _ -> false };
+
+/// Returns `true` iff finite [b] is `<= threshold`.
+local bound_le_const(b: Bound, threshold: int) -> bool = match b { #finite(v) -> v <= threshold, _ -> false };
+
+/// Derives output [OrderRelation] for a direct binary monoid prefix scan.
+local derive_direct_monoid_order(
+  op: ScanMonoidOp,
+  carrier: ScanScalarCarrier,
+  inputs: ScanOrderInputs,
+) -> OrderRelation | #none {
+  if !scan_scalar_carrier_is_exact(carrier) { #none } else {
+    id_k = order_key_identity();
+    match (op, carrier) {
+      (#add, #int) -> match inputs.rhs_bounds {
+        #none -> #none,
+        (raw_lo, raw_hi) -> {
+          (lo, hi) = if inputs.negated_rhs { (bound_neg(raw_hi), bound_neg(raw_lo)) } else {
+            (raw_lo, raw_hi)
+          };
+          if bound_ge_const(lo, 1) { order_rel_strict_asc(id_k) } else if bound_ge_const(lo, 0) {
+            order_rel_stable_asc(id_k)
+          } else if bound_le_const(hi, -1) { order_rel_strict_desc(id_k) } else if bound_le_const(hi, 0) {
+            order_rel_stable_desc(id_k)
+          } else { #none }
+        },
+      },
+      (#mul, #int) -> match (inputs.rhs_bounds, inputs.seed_bounds) {
+        ((rhs_lo, _), (seed_lo, _)) -> if bound_ge_const(seed_lo, 1) && bound_ge_const(rhs_lo, 2) {
+          order_rel_strict_asc(id_k)
+        } else if bound_ge_const(seed_lo, 0) && bound_ge_const(rhs_lo, 1) {
+          order_rel_stable_asc(id_k)
+        } else { #none },
+        _ -> #none,
+      },
+      (#max, #int) -> order_rel_stable_asc(id_k),
+      (#max, #rat) -> order_rel_stable_asc(id_k),
+      (#max, #bool) -> order_rel_stable_asc(id_k),
+      (#min, #int) -> order_rel_stable_desc(id_k),
+      (#min, #rat) -> order_rel_stable_desc(id_k),
+      (#min, #bool) -> order_rel_stable_desc(id_k),
+      (#or, #bool) -> order_rel_stable_asc(id_k),
+      (#and, #bool) -> order_rel_stable_desc(id_k),
+      _ -> #none,
+    }
+  }
+}
+
+/// Derives output [OrderRelation] for an exact `AddMul` affine prefix scan.
+local derive_affine_order(
+  semiring: ScanSemiring,
+  carrier: ScanScalarCarrier,
+  inputs: ScanOrderInputs,
+) -> OrderRelation | #none = match (semiring, carrier) {
+  (#addMul, #int) -> match (inputs.affine_const_a, inputs.rhs_bounds, inputs.seed_bounds) {
+    (a, (b_lo, _), (seed_lo, _)) -> if a >= 1 && bound_ge_const(seed_lo, 0) && bound_ge_const(b_lo, 0) {
+      id_k = order_key_identity();
+      if bound_ge_const(b_lo, 1) || a >= 2 && bound_ge_const(seed_lo, 1) { order_rel_strict_asc(id_k) } else {
+        order_rel_stable_asc(id_k)
+      }
+    } else { #none },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Derives the static output `SeqOrderFact` guaranteed by a prefix scan with [combiner] and [inputs].
+///
+/// ## Params
+/// - [combiner]: Synthesized `AssociativeCombiner`.
+/// - [inputs]: Numeric-bound metadata [ScanOrderInputs].
+///
+/// ## Returns
+/// Guaranteed output `SeqOrderFact`.
+derive_scan_output_order(combiner: AssociativeCombiner, inputs: ScanOrderInputs) -> SeqOrderFact {
+  if inputs.has_atoms { #unknown } else if inputs.output_trivial { #trivial } else {
+    match combiner {
+      #single(atom) -> {
+        rel = match atom {
+          #directMonoid(op, carrier) -> derive_direct_monoid_order(op, carrier, inputs),
+          #affineLinear(sr, carrier) -> derive_affine_order(sr, carrier, inputs),
+          _ -> #none,
+        };
+        match rel { #none -> #unknown, r -> #ordered(r) }
+      },
+      #tupled(_) -> #unknown,
+    }
+  }
+}

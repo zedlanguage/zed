@@ -1,0 +1,194 @@
+//! Iterative child-expression walker and identifier-mention predicate split from `check.gen.boundary_expr`.
+//!
+//! Mirrors: crates/zed-check/src/gen/boundary_expr.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Appends call argument value handles onto [stack].
+local push_call_vals(stack: [ExprId], args: [CallArg]) -> [ExprId] = loop i {
+  initial .sk = stack;
+  while i < args.len;
+  sk' = match args[i] { #outOfBounds -> sk, a -> match a.value { #none -> sk, v -> sk.push(v) } };
+}.sk;
+
+/// Appends index-key expressions onto [stack].
+local push_key_exprs(keys: [IndexKey], stack: [ExprId]) -> [ExprId] = loop i {
+  initial .sk = stack;
+  while i < keys.len;
+  sk' = match keys[i] { #outOfBounds -> sk, #bound(b) -> sk.push(b.iter), #expr(e) -> sk.push(e.expr) };
+}.sk;
+
+/// Appends indexed-definition keys, value, and boundary expressions onto [stack].
+local push_indexed_exprs(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  stack: [ExprId],
+) -> [ExprId] {
+  s1 = push_key_exprs(keys, stack).push(value);
+  loop i {
+    initial .sk = s1;
+    while i < boundaries.len;
+    sk' = match boundaries[i] { #outOfBounds -> sk, b -> push_key_exprs(b.keys, sk).push(b.value) };
+  }.sk
+}
+
+/// Appends direct statement expressions onto [stack].
+local push_stmt_exprs(arena: AstArena, sid: StmtId, stack: [ExprId]) -> [ExprId] = match arena_stmt(
+  arena,
+  sid,
+) {
+  #bind(b) -> stack.push(b.value),
+  #while(v) -> stack.push(v),
+  #until(v) -> stack.push(v),
+  #expr(v) -> stack.push(v),
+  #initial(i) -> stack.push(i.value),
+  #push(p) -> stack.push(p.value) ++ p.target.keys,
+  #indexedDef(id) -> push_indexed_exprs(id.keys, id.value, id.boundaries, stack),
+  #return(es) -> stack ++ es,
+  #decl(raw_did) -> {
+    cur = loop {
+      initial .d = raw_did;
+      initial done = false;
+      while !done;
+      match arena_decl(arena, d) {
+        #annotated(an) -> {
+          d' = an.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.d;
+    match arena_decl(arena, cur) {
+      #bind(b) -> stack.push(b.value),
+      #expr(v) -> stack.push(v),
+      #push(p) -> stack.push(p.value),
+      #indexedDef(id) -> push_indexed_exprs(id.keys, id.value, id.boundaries, stack),
+      _ -> stack,
+    }
+  },
+  _ -> stack,
+};
+
+/// Pushes direct child expressions of [expr] (including block statements, excluding nested Loop/Lambda).
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [expr]: AST `Expr` node.
+/// - [stack]: Destination worklist stack.
+///
+/// ## Returns
+/// Updated `[ExprId]`.
+push_expr_children_impl(arena: AstArena, expr: Expr, stack: [ExprId]) -> [ExprId] = match expr {
+  #unary(u) -> stack.push(u.operand),
+  #field(f) -> stack.push(f.receiver),
+  #safeField(f) -> stack.push(f.receiver),
+  #readFacet(rf) -> stack.push(rf.receiver),
+  #is(ei) -> stack.push(ei.expr),
+  #binary(b) -> stack.push(b.lhs).push(b.rhs),
+  #infixCall(ic) -> stack.push(ic.lhs).push(ic.rhs),
+  #index(ix) -> stack.push(ix.receiver).push(ix.index),
+  #range(r) -> match r.end { #none -> stack.push(r.start), e -> stack.push(r.start).push(e) },
+  #call(c) -> push_call_vals(stack.push(c.callee), c.args),
+  #methodCall(mc) -> push_call_vals(stack.push(mc.receiver), mc.args),
+  #mutMethodCall(mc) -> push_call_vals(stack.push(mc.receiver), mc.args),
+  #withFacet(wf) -> push_call_vals(stack.push(wf.base), wf.args),
+  #tuple(xs) -> stack ++ xs,
+  #array(xs) -> stack ++ xs,
+  #record(fs) -> loop i {
+    initial .sk = stack;
+    while i < fs.len;
+    sk' = match fs[i] { #outOfBounds -> sk, f -> match f.value { #none -> sk, v -> sk.push(v) } };
+  }.sk,
+  #if(ei) -> {
+    s1 = stack.push(ei.cond).push(ei.then_branch);
+    match ei.else_branch { #none -> s1, eb -> s1.push(eb) }
+  },
+  #match(em) -> loop i {
+    initial .sk = stack.push(em.scrutinee);
+    while i < em.arms.len;
+    sk' = match em.arms[i] {
+      #outOfBounds -> sk,
+      arm -> match arm.guard { #none -> sk, g -> sk.push(g) }.push(arm.body),
+    };
+  }.sk,
+  #else(ee) -> loop i {
+    initial .sk = stack.push(ee.expr);
+    while i < ee.arms.len;
+    sk' = match ee.arms[i] { #outOfBounds -> sk, a -> sk.push(a.body) };
+  }.sk,
+  #with(ew) -> loop i {
+    initial .sk = stack.push(ew.base);
+    while i < ew.updates.len;
+    sk' = match ew.updates[i] { #outOfBounds -> sk, u -> sk.push(u.value) };
+  }.sk,
+  #for(ef) -> {
+    s1 = loop i {
+      initial .sk = stack;
+      while i < ef.gens.len;
+      sk' = match ef.gens[i] { #outOfBounds -> sk, g -> sk.push(g.iter) };
+    }.sk;
+    match ef.guard { #none -> s1, g -> s1.push(g) }.push(ef.body)
+  },
+  #block(blk) -> {
+    s1 = match blk.tail { #none -> stack, t -> stack.push(t) };
+    loop i {
+      initial .sk = s1;
+      while i < blk.stmts.len;
+      sk' = push_stmt_exprs(arena, blk.stmts[i] else #outOfBounds -> 0, sk);
+    }.sk
+  },
+  #stringInterp(si) -> loop i {
+    initial .sk = stack;
+    while i < si.parts.len;
+    sk' = match si.parts[i] {
+      #outOfBounds -> sk,
+      p -> match p { #hole(h) -> sk.push(h), #literal(_) -> sk },
+    };
+  }.sk,
+  _ -> stack,
+};
+
+/// Iteratively checks whether [root] mentions identifier [target] anywhere inside it.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [root]: Expression handle.
+/// - [target]: Target symbol.
+///
+/// ## Returns
+/// `true` iff [target] occurs in [root].
+expr_mentions_sym_impl(arena: AstArena, root: ExprId, target: SymId) -> bool {
+  ee: [ExprId] = [];
+  loop {
+    initial stack: [ExprId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (srest, eid) = stack.pop() else #empty -> (ee, 0);
+    match arena_expr(arena, eid) {
+      #none -> {
+        stack' = srest;
+      },
+      #name(s) -> if s.raw == target.raw {
+        found' = true;
+        stack' = srest;
+      } else {
+        stack' = srest;
+      },
+      other -> {
+        stack' = push_expr_children_impl(arena, other, srest);
+      },
+    };
+  }.found
+}

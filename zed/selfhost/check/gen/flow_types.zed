@@ -1,0 +1,163 @@
+//! Shared intra-step dataflow scanner types (`LoopFlowAnalysis`, `CondFrame`, `FlowScanCtx`, `ScanTask`,
+//! `ReadOwner`) and inner-loop shadow collection backing `check.gen.{flow,flow_expr,loop_init}`.
+//!
+//! Mirrors: crates/zed-check/src/gen/flow.rs
+
+import check.gen.checkpoint.{BreakDagInput, break_dag_empty};
+
+import check.gen.dot_loop.{loop_summary};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_stmt};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Violation sites and dataflow facts extracted from one `loop` or `for` body.
+///
+/// ## Fields
+/// - [break_dag]: Input graph for `$O(b + v + e)` `U_k` checkpoint computation.
+/// - [binding_index]: Map `SymId.raw -> index` in `break_dag.bindings`.
+/// - [self_loop_reads]: Illegal reads of enclosing loop binding (`walk.x`, `walk`).
+/// - [illegal_primed_reads]: Reads of primed `x'` outside `until` guards.
+/// - [unprimed_loop_pushes]: Unprimed keyed pushes (`x[k] <- e`) inside a `loop`.
+/// - [while_guard_gen_reads]: Generation variables read inside a `while` guard.
+/// - [bare_gen_reads]: Bare generation variable reads `(sym, span)` in the body.
+/// - [cross_step_old_reads]: Generation variables read outside their own `x'` update.
+/// - [until_old_gen_reads]: Generation variables read bare inside `until`.
+/// - [lookback_fields]: `$O(1)` map `lookback_expr -> field_sym`.
+struct LoopFlowAnalysis {
+  break_dag: BreakDagInput,
+  binding_index: Map(int, int),
+  self_loop_reads: [Span],
+  illegal_primed_reads: [(SymId, Span)],
+  unprimed_loop_pushes: [(SymId, Span)],
+  while_guard_gen_reads: Set(int),
+  bare_gen_reads: [(SymId, Span)],
+  cross_step_old_reads: Set(int),
+  until_old_gen_reads: Set(int),
+  lookback_fields: Map(int, SymId),
+}
+
+/// Constructs an empty [LoopFlowAnalysis].
+///
+/// ## Returns
+/// Empty [LoopFlowAnalysis].
+loop_flow_new() -> LoopFlowAnalysis = LoopFlowAnalysis(
+  break_dag: break_dag_empty(),
+  binding_index: Map(),
+  self_loop_reads: [],
+  illegal_primed_reads: [],
+  unprimed_loop_pushes: [],
+  while_guard_gen_reads: Set(),
+  bare_gen_reads: [],
+  cross_step_old_reads: Set(),
+  until_old_gen_reads: Set(),
+  lookback_fields: Map(),
+);
+
+/// Active enclosing branch guard context for `break;` checkpoint construction.
+///
+/// ## Fields
+/// - [binds]: Step-local binding indices referenced in the guard.
+/// - [prior_breaks]: Break indices recorded in prior sibling/head conditions.
+/// - [cond_bind]: Optional direct boolean condition binding index.
+/// - [primed]: True when the guard directly read a primed variable.
+struct CondFrame { binds: [int], prior_breaks: [int], cond_bind: int | #none, primed: bool }
+
+/// Read-only context for iterative loop-body flow scanning.
+///
+/// ## Fields
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [gen_set]: Set of generation variable raw `SymId`s.
+/// - [loop_name]: Optional enclosing loop binding name.
+/// - [is_loop]: `true` for `loop`, `false` for `for`.
+struct FlowScanCtx {
+  arena: AstArena,
+  interner: StringInterner,
+  gen_set: Set(int),
+  loop_name: SymId | #none,
+  is_loop: bool,
+}
+
+/// Ownership category of the enclosing statement/expression being scanned.
+///
+/// ## Variants
+/// - [#stepLocal]: Top-level step-local binding index.
+/// - [#primedUpdate]: Primed update targeting optional base symbol.
+/// - [#whileGuard]: `while` guard expression.
+/// - [#untilGuard]: `until` guard expression.
+/// - [#general]: Other statement or tail expression.
+type ReadOwner = #stepLocal(int) | #primedUpdate(SymId | #none) | #whileGuard | #untilGuard | #general;
+
+/// Iterative worklist task for `check.gen.flow` and `check.gen.flow_expr`.
+///
+/// ## Variants
+/// - [#stmt]: Visit `(stmt_id, top_level)`.
+/// - [#expr]: Visit `(expr_id, owner, in_until)`.
+/// - [#beginHeadCond]: Push fresh head-condition break bucket.
+/// - [#pushCond]: Push [CondFrame].
+/// - [#popCond]: Pop [CondFrame].
+/// - [#pushNested]: Enter nested loop/for/lambda owner scope.
+/// - [#popNested]: Leave nested owner scope.
+/// - [#pushShadow]: Push shadowed variable names.
+/// - [#popShadow]: Pop shadowed variable names.
+type ScanTask = #stmt(StmtId, bool)
+  | #expr(ExprId, ReadOwner, bool)
+  | #beginHeadCond
+  | #pushCond(CondFrame)
+  | #popCond
+  | #pushNested(ReadOwner)
+  | #popNested
+  | #pushShadow([SymId])
+  | #popShadow([SymId]);
+
+/// Collects variable names introduced inside a nested `Expr::Loop` so outer scanners skip shadowed names.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [loop_id]: Nested `Expr::Loop` handle.
+/// - [step_var]: Optional explicit step variable of the nested loop.
+///
+/// ## Returns
+/// List of shadowed `SymId`s.
+collect_inner_loop_shadows(
+  arena: AstArena,
+  interner: StringInterner,
+  loop_id: ExprId,
+  step_var: SymId | #none,
+) -> [SymId] {
+  inner = loop_summary(arena, interner, loop_id);
+  n0: [SymId] = match step_var { #none -> [], s -> [s] };
+  n1 = n0 ++ inner.gen_vars;
+  n2 = loop i {
+    initial .out = n1;
+    while i < inner.step_locals.len;
+    out' = match inner.step_locals[i] { #outOfBounds -> out, sl -> out.push(sl.name) };
+  }.out;
+  n3 = loop i {
+    initial .out = n2;
+    while i < inner.gen_updates.len;
+    out' = match inner.gen_updates[i] { #outOfBounds -> out, u -> out.push(u.sym) };
+  }.out;
+  loop i {
+    initial .out = n3;
+    while i < inner.initials.len;
+    out' = match inner.initials[i] {
+      #outOfBounds -> out,
+      info -> match arena_stmt(arena, info.stmt) {
+        #initial(ini) -> match ini.target {
+          #typed(t) -> out.push(t.name),
+          #indexed(ix) -> out.push(ix.name),
+          #names(ns) -> out ++ ns,
+          #frameBoundary(fb) -> out.push(fb.field),
+        },
+        _ -> out,
+      },
+    };
+  }.out
+}

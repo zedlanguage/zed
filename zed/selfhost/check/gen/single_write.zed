@@ -1,0 +1,463 @@
+//! Path-sensitive single-mutation-per-iteration loop analysis (`R9-04`, `design/03-05b §3`): emits
+//! `E_DUPLICATE_NEXT_STATE_ASSIGN` and `W_REDUNDANT_SELF_NEXT_ASSIGN` across every live `loop` in a unit.
+//!
+//! Mirrors: crates/zed-check/src/gen/single_write.rs
+
+import check.effects.dead_types.{DeadBranchTable, dead_is_branch_dead};
+
+import check.effects.walk.{push_non_block_children};
+
+import check.gen.single_write.state.{LoopEntry};
+
+import check.gen.single_write.transfer.{check_loop};
+
+import check.gen.state.{GenTable};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_binder_def};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_item.{TestCase};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, InitTarget};
+
+import syntax.ast.gen_walk.{analyze_loop_syntax};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Iterative loop-discovery worklist task.
+local type DiscoverTask = #decl(DeclId)
+  | #stmt(StmtId)
+  | #expr(ExprId)
+  | #pushLoopScope([SymId])
+  | #popLoopScope(int)
+  | #pushCallableBarrier
+  | #popCallableBarrier;
+
+/// Pushes index-key expressions in reverse order onto [work].
+local push_keys_discover(keys: [IndexKey], work: [DiscoverTask]) -> [DiscoverTask] = loop {
+  initial i = keys.len;
+  initial .w = work;
+  while i > 0;
+  ni = i - 1;
+  w' = match keys[ni] {
+    #outOfBounds -> w,
+    #bound(b) -> w.push(#expr(b.iter)),
+    #expr(e) -> w.push(#expr(e.expr)),
+  };
+  i' = ni;
+}.w;
+
+/// Pushes indexed-definition keys, value, and boundaries onto [work].
+local push_indexed_discover(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  work: [DiscoverTask],
+) -> [DiscoverTask] {
+  w1 = loop {
+    initial i = boundaries.len;
+    initial .w = work;
+    while i > 0;
+    ni = i - 1;
+    w' = match boundaries[ni] { #outOfBounds -> w, b -> push_keys_discover(b.keys, w.push(#expr(b.value))) };
+    i' = ni;
+  }.w;
+  push_keys_discover(keys, w1.push(#expr(value)))
+}
+
+/// Schedules callable body, tests, and param defaults wrapped in a callable barrier.
+local push_callable_discover(
+  params: [Param],
+  body: ExprId,
+  tests: [TestCase],
+  work: [DiscoverTask],
+) -> [DiscoverTask] {
+  w0 = work.push(#popCallableBarrier);
+  w1 = loop {
+    initial i = tests.len;
+    initial .w = w0;
+    while i > 0;
+    ni = i - 1;
+    w' = match tests[ni] { #outOfBounds -> w, tc -> w.push(#expr(tc.expected)).push(#expr(tc.input)) };
+    i' = ni;
+  }.w;
+  w2 = w1.push(#expr(body));
+  w3 = loop {
+    initial i = params.len;
+    initial .w = w2;
+    while i > 0;
+    ni = i - 1;
+    w' = match params[ni] { #outOfBounds -> w, p -> match p.default { #none -> w, d -> w.push(#expr(d)) } };
+    i' = ni;
+  }.w;
+  w3.push(#pushCallableBarrier)
+}
+
+/// Schedules children of declaration [raw_did] onto [work].
+local push_decl_discover_tasks(ast: AstArena, raw_did: DeclId, work: [DiscoverTask]) -> [DiscoverTask] {
+  did = loop {
+    initial .d = raw_did;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, d) {
+      #annotated(an) -> {
+        d' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.d;
+  match arena_decl(ast, did) {
+    #none -> work,
+    #function(f) -> push_callable_discover(f.params, f.body, f.tests, work),
+    #method(m) -> push_callable_discover(m.params, m.body, m.tests, work),
+    #struct(sd) -> loop {
+      initial i = sd.fields.len;
+      initial .w = work;
+      while i > 0;
+      ni = i - 1;
+      w' = match sd.fields[ni] {
+        #outOfBounds -> w,
+        #typed(tf) -> match tf.default { #none -> w, d -> w.push(#expr(d)) },
+        #import(_) -> w,
+      };
+      i' = ni;
+    }.w,
+    #bind(b) -> work.push(#expr(b.value)),
+    #expr(v) -> work.push(#expr(v)),
+    #indexedDef(id) -> push_indexed_discover(id.keys, id.value, id.boundaries, work),
+    #push(p) -> {
+      w1 = work.push(#expr(p.value));
+      loop {
+        initial i = p.target.keys.len;
+        initial .w = w1;
+        while i > 0;
+        ni = i - 1;
+        w' = w.push(#expr(p.target.keys[ni] else #outOfBounds -> 0));
+        i' = ni;
+      }.w
+    },
+    _ -> work,
+  }
+}
+
+/// Schedules children of statement [sid] onto [work].
+local push_stmt_discover_tasks(
+  ast: AstArena,
+  sid: StmtId,
+  work: [DiscoverTask],
+) -> [DiscoverTask] = match arena_stmt(ast, sid) {
+  #none -> work,
+  #decl(did) -> work.push(#decl(did)),
+  #bind(b) -> work.push(#expr(b.value)),
+  #while(v) -> work.push(#expr(v)),
+  #until(v) -> work.push(#expr(v)),
+  #expr(v) -> work.push(#expr(v)),
+  #initial(ini) -> {
+    w1 = work.push(#expr(ini.value));
+    match ini.target {
+      #frameBoundary(fb) -> push_keys_discover(fb.keys, w1),
+      #indexed(ix) -> push_keys_discover(ix.keys, w1),
+      _ -> w1,
+    }
+  },
+  #indexedDef(id) -> push_indexed_discover(id.keys, id.value, id.boundaries, work),
+  #push(p) -> {
+    w1 = work.push(#expr(p.value));
+    loop {
+      initial i = p.target.keys.len;
+      initial .w = w1;
+      while i > 0;
+      ni = i - 1;
+      w' = w.push(#expr(p.target.keys[ni] else #outOfBounds -> 0));
+      i' = ni;
+    }.w
+  },
+  #emit(em) -> match em.target {
+    #none -> work.push(#expr(em.value)),
+    t -> {
+      w1 = work.push(#expr(em.value));
+      loop {
+        initial i = t.keys.len;
+        initial .w = w1;
+        while i > 0;
+        ni = i - 1;
+        w' = w.push(#expr(t.keys[ni] else #outOfBounds -> 0));
+        i' = ni;
+      }.w
+    },
+  },
+  #return(vs) -> loop {
+    initial i = vs.len;
+    initial .w = work;
+    while i > 0;
+    ni = i - 1;
+    w' = w.push(#expr(vs[ni] else #outOfBounds -> 0));
+    i' = ni;
+  }.w,
+  #break -> work,
+  #error -> work,
+};
+
+/// Builds a [LoopEntry] for discovered loop [loop_id] without capturing [active_outer] variables.
+local build_loop_entry(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  loop_id: ExprId,
+  body: ExprId,
+  active_outer: [SymId],
+) -> (LoopEntry, [SymId]) {
+  summary = analyze_loop_syntax(inputs.ast, inputs.interner, loop_id);
+  outer_set = loop i {
+    initial .s: Set(int) = Set();
+    while i < active_outer.len;
+    s' = s.insert((active_outer[i] else #outOfBounds -> SymId(raw: -1)).raw);
+  }.s;
+  p1 = loop i {
+    initial .own: Set(int) = Set();
+    initial .own_list: [SymId] = [];
+    initial .idefs: Map(int, DefId) = Map();
+    while i < summary.initials.len;
+    (own', own_list', idefs') = match summary.initials[i] {
+      #outOfBounds -> (own, own_list, idefs),
+      init -> match arena_stmt(inputs.ast, init.stmt) {
+        #initial(ini) -> {
+          syms: [SymId] = match ini.target {
+            #typed(t) -> [t.name],
+            #indexed(ix) -> [ix.name],
+            #names(ns) -> ns,
+            #frameBoundary(fb) -> [fb.field],
+          };
+          sub = loop j {
+            initial .ow = own;
+            initial .ol = own_list;
+            initial .id = idefs;
+            while j < syms.len;
+            sym = syms[j] else #outOfBounds -> SymId(raw: -1);
+            if !ow.contains(sym.raw) {
+              ow' = ow.insert(sym.raw);
+              ol' = ol.push(sym);
+            };
+            if !id.contains(sym.raw) {
+              id' = match check_env_binder_def(env, sym, init.span) { #none -> id, d -> id.set(sym.raw, d) };
+            };
+          };
+          (sub.ow, sub.ol, sub.id)
+        },
+        _ -> (own, own_list, idefs),
+      },
+    };
+  };
+  p2 = loop i {
+    initial .own = p1.own;
+    initial .own_list = p1.own_list;
+    while i < summary.gen_updates.len;
+    (own', own_list') = match summary.gen_updates[i] {
+      #outOfBounds -> (own, own_list),
+      upd -> {
+        key = match upd.base_sym { #none -> upd.sym, b -> b };
+        if !outer_set.contains(key.raw) && !own.contains(key.raw) {
+          (own.insert(key.raw), own_list.push(key))
+        } else { (own, own_list) }
+      },
+    };
+  };
+  (LoopEntry(body:, own_vars: p2.own, init_defs: p1.idefs), p2.own_list)
+}
+
+/// Schedules loop body discovery with `initial` statements checked in the outer scope before pushing
+/// `own_vars`.
+local schedule_loop_discover_children(
+  ast: AstArena,
+  body: ExprId,
+  own_vars: [SymId],
+  prev_outer_len: int,
+  work: [DiscoverTask],
+) -> [DiscoverTask] {
+  w0 = work.push(#popLoopScope(prev_outer_len));
+  match arena_expr(ast, body) {
+    #block(blk) -> {
+      w1 = match blk.tail { #none -> w0, t -> w0.push(#expr(t)) };
+      w2 = loop {
+        initial i = blk.stmts.len;
+        initial .w = w1;
+        while i > 0;
+        ni = i - 1;
+        sid = blk.stmts[ni] else #outOfBounds -> 0;
+        is_ini = match arena_stmt(ast, sid) { #initial(_) -> true, _ -> false };
+        w' = if !is_ini then w.push(#stmt(sid)) else w;
+        i' = ni;
+      }.w;
+      w3 = w2.push(#pushLoopScope(own_vars));
+      loop {
+        initial i = blk.stmts.len;
+        initial .w = w3;
+        while i > 0;
+        ni = i - 1;
+        sid = blk.stmts[ni] else #outOfBounds -> 0;
+        is_ini = match arena_stmt(ast, sid) { #initial(_) -> true, _ -> false };
+        w' = if is_ini then w.push(#stmt(sid)) else w;
+        i' = ni;
+      }.w
+    },
+    _ -> w0.push(#expr(body)).push(#pushLoopScope(own_vars)),
+  }
+}
+
+/// Handles one live `#expr(eid)` step during [discover_unit_loops].
+local step_discover_expr(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  eid: ExprId,
+  outer_stack: [SymId],
+  base: int,
+  wrest: [DiscoverTask],
+  out: [LoopEntry],
+) -> ([DiscoverTask], [LoopEntry]) = match arena_expr(inputs.ast, eid) {
+  #none -> (wrest, out),
+  #lambda(lam) -> {
+    w0 = wrest.push(#popCallableBarrier).push(#expr(lam.body));
+    w1 = loop {
+      initial i = lam.params.len;
+      initial .w = w0;
+      while i > 0;
+      ni = i - 1;
+      w' = match lam.params[ni] {
+        #outOfBounds -> w,
+        p -> match p.default { #none -> w, d -> w.push(#expr(d)) },
+      };
+      i' = ni;
+    }.w;
+    (w1.push(#pushCallableBarrier), out)
+  },
+  #loop(lp) -> {
+    active = outer_stack.slice(base, outer_stack.len);
+    (entry, pushed) = build_loop_entry(env, inputs, eid, lp.body, active);
+    w1 = schedule_loop_discover_children(inputs.ast, lp.body, pushed, outer_stack.len, wrest);
+    (w1, out.push(entry))
+  },
+  #block(blk) -> {
+    w0 = match blk.tail { #none -> wrest, t -> wrest.push(#expr(t)) };
+    w1 = loop {
+      initial i = blk.stmts.len;
+      initial .w = w0;
+      while i > 0;
+      ni = i - 1;
+      w' = w.push(#stmt(blk.stmts[ni] else #outOfBounds -> 0));
+      i' = ni;
+    }.w;
+    (w1, out)
+  },
+  other -> {
+    kids = push_non_block_children(other, []);
+    w1 = loop {
+      initial i = kids.len;
+      initial .w = wrest;
+      while i > 0;
+      ni = i - 1;
+      w' = w.push(#expr(kids[ni] else #outOfBounds -> 0));
+      i' = ni;
+    }.w;
+    (w1, out)
+  },
+};
+
+/// Iteratively discovers every live `Expr::Loop` across [top_decls] with exact owner-loop variable sets.
+local discover_unit_loops(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  inputs: CheckInputs,
+  top_decls: [DeclId],
+) -> [LoopEntry] {
+  init_w = loop {
+    initial i = top_decls.len;
+    initial .out: [DiscoverTask] = [];
+    while i > 0;
+    ni = i - 1;
+    out' = out.push(#decl(top_decls[ni] else #outOfBounds -> 0));
+    i' = ni;
+  }.out;
+  et: [DiscoverTask] = [];
+  ei: [int] = [];
+  loop {
+    initial work = init_w;
+    initial outer_stack: [SymId] = [];
+    initial callable_base: [int] = [0];
+    initial .out: [LoopEntry] = [];
+    while work.len > 0;
+    (wrest, task) = work.pop() else #empty -> (et, #popCallableBarrier);
+    match task {
+      #pushLoopScope(vars) -> {
+        outer_stack' = outer_stack ++ vars;
+        work' = wrest;
+      },
+      #popLoopScope(prev_len) -> {
+        outer_stack' = outer_stack.slice(0, min(prev_len, outer_stack.len));
+        work' = wrest;
+      },
+      #pushCallableBarrier -> {
+        callable_base' = callable_base.push(outer_stack.len);
+        work' = wrest;
+      },
+      #popCallableBarrier -> {
+        if callable_base.len > 1 {
+          (cb1, _) = callable_base.pop() else #empty -> (ei, 0);
+          callable_base' = cb1;
+        };
+        work' = wrest;
+      },
+      #decl(did) -> {
+        work' = push_decl_discover_tasks(inputs.ast, did, wrest);
+      },
+      #stmt(sid) -> {
+        work' = push_stmt_discover_tasks(inputs.ast, sid, wrest);
+      },
+      #expr(eid) -> if dead_is_branch_dead(dead, eid) {
+        work' = wrest;
+      } else {
+        base = if callable_base.len > 0 { callable_base[callable_base.len - 1] else #outOfBounds -> 0 } else {
+          0
+        };
+        (w1, o1) = step_discover_expr(env, inputs, eid, outer_stack, base, wrest, out);
+        work' = w1;
+        out' = o1;
+      },
+    };
+  }.out
+}
+
+/// Runs the single-mutation-per-iteration lattice over every live `loop` in [top_decls].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead]: Unit `DeadBranchTable`.
+/// - [gen_tbl]: Unit `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [top_decls]: Top-level declarations.
+///
+/// ## Returns
+/// Updated `CheckEnv` carrying any `E_DUPLICATE_NEXT_STATE_ASSIGN` / `W_REDUNDANT_SELF_NEXT_ASSIGN`.
+check_unit_single_write(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  top_decls: [DeclId],
+) -> CheckEnv {
+  loops = discover_unit_loops(env, dead, inputs, top_decls);
+  loop i {
+    initial .e = env;
+    while i < loops.len;
+    e' = match loops[i] { #outOfBounds -> e, entry -> check_loop(e, dead, gen_tbl, inputs, entry) };
+  }.e
+}

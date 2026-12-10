@@ -1,0 +1,226 @@
+//! Acyclic generation, `loop`, `for`-with-stops, `IndexedDef`, `U_k` break-checkpoint, Presburger `::len`,
+//! retention-window, push-mode disjointness, and single-write loop checking (`design/03-04 §4.1–§4.6`,
+//! `design/03-05b §3`).
+//!
+//! Mirrors: crates/zed-check/src/gen.rs
+
+import check.effects.dead_types.{DeadBranchTable};
+
+import check.gen.boundary.{
+  boundary_check_multi_dim_collisions,
+  check_1d_boundary_collisions,
+  check_1d_boundary_coverage,
+  check_multi_dim_boundaries,
+};
+
+import check.gen.checkpoint.{BreakDagInput, compute_break_checkpoints};
+
+import check.gen.disjoint.{check_piecewise_disjointness, check_piecewise_disjointness_paths};
+
+import check.gen.disjoint_ast.{extract_piecewise_domain, find_non_key_mut_calls};
+
+import check.gen.dot_loop.{loop_summary};
+
+import check.gen.facet_check.{
+  check_with_bound_facet,
+  finish_read_facet,
+  is_loop_facet_receiver,
+  validate_gen_stmt_scope,
+};
+
+import check.gen.for_check.{bind_for_gen_vars, collect_stop_lists, finalize_for_body};
+
+import check.gen.indexed_piecewise.{flush_scope_piecewise_families, materialize_dirty_family};
+
+import check.gen.indexed_top.{check_top_level_indexed_defs};
+
+import check.gen.loop_check.{finalize_loop_body, prepare_loop_init_state};
+
+import check.gen.must_assign.{analyze_must_assign};
+
+import check.gen.presburger.{synthesize_loop_step_count};
+
+import check.gen.retention.{infer_retention_windows, validate_bound_facet};
+
+import check.gen.single_write.{check_unit_single_write};
+
+import check.gen.state.{GenTable, gen_table_new};
+
+import check.gen.types.{GenLoopPlan, IndexedDefKey, IndexedDefPlan, indexed_def_key_pair};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_binder_def, rv_decl_def};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_count, arena_expr};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Records the enclosing binding name `sim` when checking `sim = loop { ... };`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [targets]: Binding targets.
+/// - [val_expr]: RHS expression handle.
+/// - [stmt_span]: Statement span.
+///
+/// ## Returns
+/// Updated `GenTable`.
+note_bound_loop(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  targets: [BindTarget],
+  val_expr: ExprId,
+  stmt_span: Span,
+) -> GenTable = if targets.len != 1 { gen_tbl } else {
+  match targets[0] {
+    #outOfBounds -> gen_tbl,
+    #name(sym) -> match arena_expr(inputs.ast, val_expr) {
+      #loop(_) -> {
+        lb1 = gen_tbl.loop_bindings.set(val_expr, sym);
+        ld1 = match check_env_binder_def(env, sym, stmt_span) {
+          #none -> gen_tbl.loop_def_plans,
+          d -> gen_tbl.loop_def_plans.set(d.raw, val_expr),
+        };
+        gen_tbl with { loop_bindings = lb1, loop_def_plans = ld1 }
+      },
+      _ -> gen_tbl,
+    },
+    _ -> gen_tbl,
+  }
+};
+
+/// Lazily indexes top-level `Decl::Bind { value: Expr::Loop { .. } }` loop binding names once per unit.
+///
+/// ## Params
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+///
+/// ## Returns
+/// Updated `GenTable`.
+ensure_top_loop_bindings_indexed(
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+) -> GenTable = if gen_tbl.decl_loops_indexed { gen_tbl } else {
+  n = arena_decl_count(inputs.ast);
+  loop raw {
+    initial .gt = gen_tbl with { decl_loops_indexed = true };
+    while raw < n;
+    gt' = match arena_decl(inputs.ast, raw) {
+      #bind(b) -> if b.targets.len == 1 {
+        match b.targets[0] {
+          #outOfBounds -> gt,
+          #name(sym) -> match arena_expr(inputs.ast, b.value) {
+            #loop(_) -> {
+              lb1 = if gt.loop_bindings.contains(b.value) { gt.loop_bindings } else {
+                gt.loop_bindings.set(b.value, sym)
+              };
+              ld1 = match rv_decl_def(inputs.resolved, raw) {
+                #none -> gt.loop_def_plans,
+                d -> if gt.loop_def_plans.contains(d.raw) { gt.loop_def_plans } else {
+                  gt.loop_def_plans.set(d.raw, b.value)
+                },
+              };
+              gt with { loop_bindings = lb1, loop_def_plans = ld1 }
+            },
+            _ -> gt,
+          },
+          _ -> gt,
+        }
+      } else { gt },
+      _ -> gt,
+    };
+  }.gt
+};
+
+/// Queries a checked `GenLoopPlan` for [expr] in [gen_tbl], or `#none`.
+///
+/// ## Params
+/// - [gen_tbl]: Active `GenTable`.
+/// - [expr]: Loop or `for` expression handle.
+///
+/// ## Returns
+/// `GenLoopPlan | #none`.
+gen_table_loop_plan(gen_tbl: GenTable, expr: ExprId) -> GenLoopPlan | #none = match gen_tbl.loops.get(expr) {
+  #notFound -> #none,
+  p -> p,
+};
+
+/// Queries a checked `IndexedDefPlan` for [key] in [gen_tbl], or `#none`.
+///
+/// ## Params
+/// - [gen_tbl]: Active `GenTable`.
+/// - [key]: `IndexedDefKey`.
+///
+/// ## Returns
+/// `IndexedDefPlan | #none`.
+gen_table_indexed_def_plan(gen_tbl: GenTable, key: IndexedDefKey) -> IndexedDefPlan
+  | #none = match gen_tbl.indexed_defs.get(indexed_def_key_pair(key)) { #notFound -> #none, p -> p };
+
+/// Runs unit-wide top-level `IndexedDef` and `single_write` generation passes on [top_decls].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead]: Unit `DeadBranchTable`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [top_decls]: Top-level unit declarations.
+///
+/// ## Returns
+/// `(CheckEnv, GenTable)`.
+check_unit_gen_passes(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  top_decls: [DeclId],
+) -> (CheckEnv, GenTable) {
+  gt0 = ensure_top_loop_bindings_indexed(gen_tbl, inputs);
+  (e1, gt1, _) = check_top_level_indexed_defs(env, gt0, inputs, top_decls);
+  e2 = check_unit_single_write(e1, dead, gt1, inputs, top_decls);
+  (e2, gt1)
+}
+
+/// Facade anchor verifying transitive reachability across all `check.gen.*` submodules.
+///
+/// ## Params
+/// - [inputs]: Read-only `CheckInputs`.
+///
+/// ## Returns
+/// Tuple of non-negative sanity metrics.
+gen_facade_touch(inputs: CheckInputs) -> int {
+  _ = (
+    gen_table_new,
+    prepare_loop_init_state,
+    finalize_loop_body,
+    bind_for_gen_vars,
+    collect_stop_lists,
+    finalize_for_body,
+    check_with_bound_facet,
+    finish_read_facet,
+    is_loop_facet_receiver,
+    validate_gen_stmt_scope,
+    flush_scope_piecewise_families,
+    materialize_dirty_family,
+    check_1d_boundary_collisions([]),
+    check_1d_boundary_coverage([], []),
+    check_multi_dim_boundaries([], []),
+    boundary_check_multi_dim_collisions([]),
+    compute_break_checkpoints(BreakDagInput(breaks: [], bindings: [])),
+    check_piecewise_disjointness([], false),
+    check_piecewise_disjointness_paths([], false),
+    extract_piecewise_domain,
+    find_non_key_mut_calls(inputs.ast, 0, []),
+    loop_summary(inputs.ast, inputs.interner, 0),
+    analyze_must_assign(inputs.ast, inputs.interner, 0),
+    synthesize_loop_step_count,
+    infer_retention_windows,
+    validate_bound_facet(inputs.ast, inputs.interner, [], span_synthetic()),
+  );
+  1
+}

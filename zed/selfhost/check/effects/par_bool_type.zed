@@ -1,0 +1,160 @@
+//! Type synthesis and symmetric constant pruning for N-ary `Expr::ParBool` (`&&&` / `|||`)
+//! (`design/03-02 §2.6`).
+//!
+//! Companion module split from `effects.par_bool_diag`.
+//!
+//! Mirrors: crates/zed-check/src/effects/par_bool_diag.rs
+
+import check.effects.dead_types.{DeadBranchTable, dead_clear_branch, dead_record_branch};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_set_expr_ty};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.expr_ops.{ParBoolOp};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Result of [finish_par_bool] threading updated `CheckEnv`, `DeadBranchTable`, and type stack.
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [dead]: Updated `DeadBranchTable`.
+/// - [vals]: Updated semantic `TypeId` stack.
+struct FinishParBoolOut { env: CheckEnv, dead: DeadBranchTable, vals: [TypeId] }
+
+/// Finalizes the semantic result type of a non-pruned `ParBool` expression.
+local finalize_par_bool_type(
+  arena: TypeArena,
+  any_never: bool,
+  can_absorb: bool,
+  all_identity: bool,
+  absorbing: TypeId,
+  identity: TypeId,
+  bubbled: TypeId,
+) -> (TypeArena, TypeId) {
+  if any_never && !can_absorb { (arena, bubbled) } else {
+    core = if any_never { absorbing } else if all_identity { identity } else { arena.bool_ty };
+    if bubbled.raw == arena.never.raw { (arena, core) } else {
+      r = arena_union(arena, [core, bubbled]);
+      (r.arena, r.id)
+    }
+  }
+}
+
+/// Prunes non-absorbing operands of a constant-folding `ParBool`.
+local prune_absorbing_par_bool(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  id: ExprId,
+  operands: [ExprId],
+  abs_i: int,
+  absorbing: TypeId,
+  base_vals: [TypeId],
+) -> FinishParBoolOut {
+  guard = operands[abs_i] else #outOfBounds -> 0;
+  d1 = loop i {
+    initial .dt = dead;
+    while i < operands.len;
+    opnd = operands[i] else #outOfBounds -> 0;
+    dt' = if i != abs_i then dead_record_branch(dt, opnd, #shortCircuitPruned, guard) else dt;
+  }.dt;
+  env2 = check_env_set_expr_ty(env, id, absorbing);
+  FinishParBoolOut(env: env2, dead: d1, vals: base_vals.push(absorbing))
+}
+
+/// Completes type synthesis and symmetric constant pruning for N-ary `Expr::ParBool` (`design/03-02 §2.6`).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead]: Active `DeadBranchTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [id]: `ParBool` expression handle.
+/// - [op]: Parallel boolean operator.
+/// - [operands]: Operand expression handles.
+/// - [span]: Enclosing expression span.
+/// - [vals]: Semantic type stack.
+///
+/// ## Returns
+/// [FinishParBoolOut].
+finish_par_bool(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  inputs: CheckInputs,
+  id: ExprId,
+  op: ParBoolOp,
+  operands: [ExprId],
+  span: Span,
+  vals: [TypeId],
+) -> FinishParBoolOut {
+  start = if vals.len >= operands.len then vals.len - operands.len else 0;
+  op_tys = vals.slice(start, vals.len);
+  base_vals = vals.slice(0, start);
+  (absorbing, identity) = match op {
+    #and -> (env.arena.bool_false, env.arena.bool_true),
+    #or -> (env.arena.bool_true, env.arena.bool_false),
+  };
+  st = loop idx {
+    initial .a = env.arena;
+    initial .abs_idx = -1;
+    initial .all_id = true;
+    initial .any_never = false;
+    initial .can_absorb = false;
+    initial .bubbled: [TypeId] = [];
+    while idx < operands.len && idx < op_tys.len;
+    ty = op_tys[idx] else #outOfBounds -> a.bool_ty;
+    ra = extract_atoms(a, ty);
+    rp = without_atoms(ra.arena, ty);
+    atoms = ra.id;
+    pure = rp.id;
+    a' = rp.arena;
+    if pure.raw == rp.arena.never.raw {
+      any_never' = true;
+      all_id' = false;
+    } else {
+      if pure.raw == absorbing.raw && atoms.raw == rp.arena.never.raw && abs_idx < 0 {
+        abs_idx' = idx;
+      };
+      if pure.raw != identity.raw {
+        all_id' = false;
+        can_absorb' = true;
+      };
+    };
+    if atoms.raw != rp.arena.never.raw {
+      bubbled' = bubbled.push(atoms);
+    };
+  };
+  _ = (inputs, span, arena_expr_span(inputs.ast, id));
+  env1 = env with { arena = st.a };
+  if st.abs_idx >= 0 {
+    prune_absorbing_par_bool(env1, dead, id, operands, st.abs_idx, absorbing, base_vals)
+  } else {
+    d1 = if !env1.unreachable {
+      loop i {
+        initial .dt = dead;
+        while i < operands.len;
+        dt' = dead_clear_branch(dt, operands[i] else #outOfBounds -> 0);
+      }.dt
+    } else { dead };
+    rb = arena_union(env1.arena, st.bubbled);
+    (a2, res) = finalize_par_bool_type(
+      rb.arena,
+      st.any_never,
+      st.can_absorb,
+      st.all_id,
+      absorbing,
+      identity,
+      rb.id,
+    );
+    env2 = check_env_set_expr_ty(env1 with { arena = a2 }, id, res);
+    FinishParBoolOut(env: env2, dead: d1, vals: base_vals.push(res))
+  }
+}

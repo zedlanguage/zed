@@ -1,0 +1,114 @@
+//! Form 0 value-position helpers for indexed definitions and boundary items (`design/03-02 §2.1`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/post/indexed.rs
+
+import span.types.{Span};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+/// Descriptor for one required value slot extracted from an indexed definition or boundary item.
+///
+/// ## Fields
+/// - [expr]: Expression handle that must produce a value.
+/// - [span]: Optional enclosing site span.
+/// - [label]: Plain-English context label for `E_EMPTY_BLOCK_VALUE`.
+struct IndexedValueSlot { expr: ExprId, span: Span | #none, label: Utf8String }
+
+/// Extracts the expression handle inside an `IndexKey`.
+local index_key_expr(key: IndexKey) -> ExprId = match key { #bound(b) -> b.iter, #expr(e) -> e.expr };
+
+/// Collects all required value slots from an indexed definition's value, keys, and boundary items.
+///
+/// ## Params
+/// - [keys]: Primary index keys.
+/// - [value]: Family element expression.
+/// - [boundaries]: Attached `with` boundary items.
+/// - [site_span]: Enclosing declaration or statement span.
+///
+/// ## Returns
+/// Ordered `[IndexedValueSlot]` list.
+collect_indexed_def_slots(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  site_span: Span | #none,
+) -> [IndexedValueSlot] {
+  s0: [IndexedValueSlot] = [
+    IndexedValueSlot(expr: value, span: site_span, label: "indexed definition requires a value"),
+  ];
+  s1 = loop i {
+    initial .acc = s0;
+    while i < keys.len;
+    acc' = match keys[i] {
+      #bound(b) -> acc.push(
+        IndexedValueSlot(expr: b.iter, span: b.span, label: "index domain requires a value"),
+      ),
+      #expr(e) -> acc.push(IndexedValueSlot(expr: e.expr, span: e.span, label: "index key requires a value")),
+      #outOfBounds -> acc,
+    };
+  }.acc;
+  loop i {
+    initial .acc = s1;
+    while i < boundaries.len;
+    acc' = match boundaries[i] {
+      #outOfBounds -> acc,
+      b -> {
+        a0 = acc.push(IndexedValueSlot(expr: b.value, span: b.span, label: "boundary item requires a value"));
+        loop k {
+          initial .aa = a0;
+          while k < b.keys.len;
+          aa' = match b.keys[k] {
+            #bound(bk) -> aa.push(
+              IndexedValueSlot(expr: bk.iter, span: bk.span, label: "index domain requires a value"),
+            ),
+            #expr(ek) -> aa.push(
+              IndexedValueSlot(expr: ek.expr, span: ek.span, label: "index key requires a value"),
+            ),
+            #outOfBounds -> aa,
+          };
+        }.aa
+      },
+    };
+  }.acc
+}
+
+/// Pushes all value, key, and boundary expressions of an indexed definition onto [expr_work].
+///
+/// ## Params
+/// - [keys]: Primary index keys.
+/// - [value]: Family element expression.
+/// - [boundaries]: Attached boundary items.
+/// - [expr_work]: Target expression stack.
+///
+/// ## Returns
+/// Extended `[ExprId]` stack.
+push_indexed_def_exprs(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  expr_work: [ExprId],
+) -> [ExprId] {
+  w0 = expr_work.push(value);
+  w1 = loop i {
+    initial .acc = w0;
+    while i < keys.len;
+    acc' = match keys[i] { #outOfBounds -> acc, k -> acc.push(index_key_expr(k)) };
+  }.acc;
+  loop i {
+    initial .acc = w1;
+    while i < boundaries.len;
+    acc' = match boundaries[i] {
+      #outOfBounds -> acc,
+      b -> {
+        a0 = acc.push(b.value);
+        loop k {
+          initial .aa = a0;
+          while k < b.keys.len;
+          aa' = match b.keys[k] { #outOfBounds -> aa, kk -> aa.push(index_key_expr(kk)) };
+        }.aa
+      },
+    };
+  }.acc
+}

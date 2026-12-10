@@ -1,0 +1,127 @@
+//! Binary three-region join plan types and framed BLAKE3-256 content addressing (`design/04-01 §3.2`).
+//!
+//! Mirrors: crates/zed-check/src/join/domain.rs
+
+import check.join.policy.{
+  AbsenceTag,
+  Join3Kind,
+  Join3Policy,
+  RegionPresence,
+  absence_tag_hash_tag,
+  region_presence_hash_tag,
+  write_join_policy,
+  write_join_type_id,
+};
+
+import check.s3_core.order_types.{SeqOrderFact, seq_order_fact_digest};
+
+import diag.model.{DiagDoc};
+
+import hash.digest.{ContentAddress, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Framed digest tag for binary 3-region join plans.
+JOIN3_PLAN_TAG = "zed.join.binary3.v1";
+
+/// Exact domain-algebra results produced by the unified 3-region join law.
+///
+/// ## Fields
+/// - [guarantee]: Output guaranteed key domain `L'`.
+/// - [permission]: Output permitted key domain `U'`.
+/// - [val_ty]: Output entry value type `V'`.
+/// - [result_ty]: Full result type (`Morphism(L', U', V', finite)` or `... | #assertEmpty`).
+/// - [p_left]: Possible keys in `LeftOnly`.
+/// - [p_both]: Possible keys in `Both`.
+/// - [p_right]: Possible keys in `RightOnly`.
+/// - [g_left]: Guaranteed keys in `LeftOnly`.
+/// - [g_both]: Guaranteed keys in `Both`.
+/// - [g_right]: Guaranteed keys in `RightOnly`.
+/// - [left_presence]: Static occupancy classification of `LeftOnly`.
+/// - [both_presence]: Static occupancy classification of `Both`.
+/// - [right_presence]: Static occupancy classification of `RightOnly`.
+/// - [needs_runtime_assert_empty]: `true` when at least one `#assertEmpty` needs runtime checking.
+/// - [finite]: `true` when output domain is statically guaranteed finite.
+/// - [left_absence]: Absence atom tag emitted for the left value slot.
+/// - [right_absence]: Absence atom tag emitted for the right value slot.
+struct Join3DomainBounds {
+  guarantee: TypeId,
+  permission: TypeId,
+  val_ty: TypeId,
+  result_ty: TypeId,
+  p_left: TypeId,
+  p_both: TypeId,
+  p_right: TypeId,
+  g_left: TypeId,
+  g_both: TypeId,
+  g_right: TypeId,
+  left_presence: RegionPresence,
+  both_presence: RegionPresence,
+  right_presence: RegionPresence,
+  needs_runtime_assert_empty: bool,
+  finite: bool,
+  left_absence: AbsenceTag,
+  right_absence: AbsenceTag,
+}
+
+/// Content-addressed static plan for a checked binary three-region join.
+///
+/// ## Fields
+/// - [kind]: Named join kind.
+/// - [policy]: Exact region policy triple.
+/// - [bounds]: Computed two-bound domain algebra and output types.
+/// - [output_order]: Propagated output sequence/collection order fact.
+/// - [digest]: Framed BLAKE3-256 digest (`Domain::Cert`) of this plan.
+struct Join3Plan {
+  kind: Join3Kind,
+  policy: Join3Policy,
+  bounds: Join3DomainBounds,
+  output_order: SeqOrderFact,
+  digest: ContentAddress,
+}
+
+/// Result of statically checking a binary three-region join.
+///
+/// ## Variants
+/// - [#checked]: Join is statically well-typed, carrying `(arena, Join3Plan)`.
+/// - [#rejected]: Join failed a static obligation, carrying `(arena, DiagDoc)`.
+type Join3CheckOutcome = #checked(TypeArena, Join3Plan) | #rejected(TypeArena, DiagDoc);
+
+/// Computes the framed BLAKE3-256 digest of a binary 3-region join plan.
+///
+/// ## Params
+/// - [policy]: Region policy triple.
+/// - [b]: Domain bounds.
+/// - [order]: Propagated output order fact.
+///
+/// ## Returns
+/// Framed 256-bit `ContentAddress`.
+hash_join3_plan(policy: Join3Policy, b: Join3DomainBounds, order: SeqOrderFact) -> ContentAddress {
+  h0 = write_join_policy(hasher_new(#cert).write_str(JOIN3_PLAN_TAG), policy);
+  h1 = write_join_type_id(write_join_type_id(write_join_type_id(h0, b.guarantee), b.permission), b.p_left);
+  h2 = write_join_type_id(write_join_type_id(write_join_type_id(h1, b.p_both), b.p_right), b.g_left);
+  h3 = write_join_type_id(write_join_type_id(write_join_type_id(h2, b.g_both), b.g_right), b.val_ty);
+  write_join_type_id(h3, b.result_ty)
+    .write_u8(region_presence_hash_tag(b.left_presence))
+    .write_u8(region_presence_hash_tag(b.both_presence))
+    .write_u8(region_presence_hash_tag(b.right_presence))
+    .write_u8(if b.needs_runtime_assert_empty then 1 else 0)
+    .write_u8(if b.finite then 1 else 0)
+    .write_u8(absence_tag_hash_tag(b.left_absence))
+    .write_u8(absence_tag_hash_tag(b.right_absence))
+    .write_bytes(seq_order_fact_digest(order).as_bytes).finish
+}
+
+/// Recomputes and verifies `plan.digest`.
+///
+/// ## Params
+/// - [plan]: Binary 3-region join plan.
+///
+/// ## Returns
+/// `true` iff digest matches.
+join3_plan_verify_digest(plan: Join3Plan) -> bool = digest_eq(
+  hash_join3_plan(plan.policy, plan.bounds, plan.output_order),
+  plan.digest,
+);

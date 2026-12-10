@@ -1,0 +1,153 @@
+//! Recursive union/struct `.fold` and regular parameterized `.map` type checking (`design/04-01 §5.3`,
+//! `R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold.rs
+
+import check.rec_fold.elab_shape.{build_rec_shape_graph, ordered_rec_call_sources};
+
+import check.rec_fold.fold.{check_rec_fold};
+
+import check.rec_fold.index.{ensure_rec_fold_indexed, resolve_receiver_target, split_receiver_atoms};
+
+import check.rec_fold.index_build.{RecFoldTable, decl_type_params, rec_fold_table_new};
+
+import check.rec_fold.map.{check_rec_map};
+
+import check.rec_fold.types.{
+  E_REC_FOLD_ALG_MISMATCH,
+  E_REC_FOLD_INELIGIBLE,
+  E_REC_FOLD_MISSING_MEMBER,
+  E_REC_MAP_INELIGIBLE,
+  split_loose_atoms,
+};
+
+import check.s3_core.coll_shape.{extract_collection_shape};
+
+import check.s3_core.env.{
+  CallSite,
+  CheckEnv,
+  CheckInputs,
+  ResolvedCallArg,
+  check_env_new,
+  resolved_view_empty,
+};
+
+import intern.interner.{interner_intern, interner_new, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_new};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_atom};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+/// Output of [try_check_rec_fold_or_map].
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [table]: Updated `RecFoldTable`.
+/// - [ty]: Result type, or `#none` when dispatch defers to plain collection methods.
+struct RecFoldDispatchOut { env: CheckEnv, table: RecFoldTable, ty: TypeId | #none }
+
+/// Attempts recursive `.fold` or regular parameterized `.map` dispatch on a UFCS method call.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Active `RecFoldTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [site]: Call site metadata.
+/// - [args]: Resolved arguments (index 0 is receiver).
+///
+/// ## Returns
+/// [RecFoldDispatchOut].
+try_check_rec_fold_or_map(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  site: CallSite,
+  args: [ResolvedCallArg],
+) -> RecFoldDispatchOut {
+  if args.len == 0 { RecFoldDispatchOut(env:, table:, ty: #none) } else {
+    match interner_resolve(inputs.interner, site.callee_name) {
+      #none -> RecFoldDispatchOut(env:, table:, ty: #none),
+      mname -> if mname != "fold" && mname != "map" { RecFoldDispatchOut(env:, table:, ty: #none) } else {
+        def_a = ResolvedCallArg(label: #none, ty: env.arena.never, span: site.span);
+        recv = args[0] else #outOfBounds -> def_a;
+        (ar0, prelim_pure, _) = split_loose_atoms(env.arena, recv.ty);
+        recv_expr: ExprId | #none = match arena_expr(inputs.ast, site.call_id) {
+          #methodCall(mc) -> mc.receiver,
+          _ -> #none,
+        };
+        cs = extract_collection_shape(ar0, prelim_pure);
+        e0 = env with { arena = cs.arena };
+        is_coll = match cs.shape { #none -> false, _ -> true }
+          || type_id_eq(prelim_pure, e0.arena.str_ty)
+          || type_id_eq(prelim_pure, e0.arena.bytes_ty);
+        defer_coll = if !is_coll { false } else if mname == "fold" { true } else {
+          has_named = loop i {
+            initial .h = false;
+            while !h && i + 1 < args.len;
+            if match args[i + 1] { #outOfBounds -> false, a -> match a.label { #none -> false, _ -> true } } {
+              h' = true;
+            };
+          }.h;
+          if !has_named { true } else {
+            t_chk = ensure_rec_fold_indexed(e0, table, inputs);
+            tgt = resolve_receiver_target(e0, t_chk, inputs, recv_expr, prelim_pure);
+            !match tgt.def_id {
+              #none -> false,
+              d -> match t_chk.index.decl_by_def.get(d.raw) {
+                #notFound -> false,
+                did -> decl_type_params(inputs.ast, did).len > 0,
+              },
+            }
+          }
+        };
+        if defer_coll { RecFoldDispatchOut(env: e0, table:, ty: #none) } else {
+          t1 = ensure_rec_fold_indexed(e0, table, inputs);
+          target = resolve_receiver_target(e0, t1, inputs, recv_expr, prelim_pure);
+          (ar1, pure_recv, recv_atoms) = split_receiver_atoms(e0.arena, t1, recv.ty, target);
+          e1 = e0 with { arena = ar1 };
+          if mname == "fold" {
+            r = check_rec_fold(e1, t1, inputs, site, target, args, recv_atoms, pure_recv);
+            RecFoldDispatchOut(env: r.env, table: r.table, ty: r.ty)
+          } else {
+            r = check_rec_map(e1, t1, inputs, site, target, args, recv_atoms, pure_recv);
+            RecFoldDispatchOut(env: r.env, table: r.table, ty: r.ty)
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Smoke summary proving every submodule of `check.rec_fold` links and executes cleanly.
+///
+/// ## Fields
+/// - [split_ok]: `true` when `split_loose_atoms` separates loose failure atoms cleanly.
+/// - [diag_count]: Number of exported `rec_fold` diagnostic codes (`4`).
+struct RecFoldFacadeSummary { split_ok: bool, diag_count: int }
+
+/// Runs a lightweight in-memory smoke pass across all `check.rec_fold` submodules.
+///
+/// ## Returns
+/// Populated [RecFoldFacadeSummary].
+rec_fold_facade_smoke() -> RecFoldFacadeSummary {
+  env = check_env_new();
+  (it1, s_err) = interner_intern(interner_new(), "err");
+  ra = arena_atom(env.arena, s_err.raw);
+  ru = arena_union(ra.arena, [ra.arena.int_ty, ra.id]);
+  (ar1, pure, atoms) = split_loose_atoms(ru.arena, ru.id);
+  split_ok = type_id_eq(pure, ar1.int_ty) && type_id_eq(atoms, ra.id);
+  inputs = CheckInputs(ast: arena_new(), resolved: resolved_view_empty(), interner: it1, source: #none);
+  tbl = rec_fold_table_new();
+  _ord = ordered_rec_call_sources(tbl, 0, 0, []);
+  (_e2, _g) = build_rec_shape_graph(env with { arena = ar1 }, tbl, inputs, 0, 0);
+  codes = [E_REC_FOLD_INELIGIBLE, E_REC_FOLD_MISSING_MEMBER, E_REC_FOLD_ALG_MISMATCH, E_REC_MAP_INELIGIBLE];
+  RecFoldFacadeSummary(split_ok:, diag_count: codes.len)
+}

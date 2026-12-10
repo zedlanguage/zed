@@ -1,0 +1,169 @@
+//! Validation and pairwise disjointness helpers for n-way relational joins (`R3-02b2/join-3reg`).
+//!
+//! Mirrors: crates/zed-check/src/join/nway.rs
+
+import check.join.diag.{diag_assert_empty_violated, diag_non_collection};
+
+import check.join.helpers.{check_key_carrier_compat, check_key_validity, is_empty_sound};
+
+import check.join.policy.{JoinInput};
+
+import check.s3_core.coll_shape.{CollShape, extract_collection_shape};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span, span_synthetic};
+
+import types.arena_node.{TypeArena};
+
+import types.arena_ops_inter.{arena_inter};
+
+/// Result of validating all n-way input shapes.
+///
+/// ## Variants
+/// - [#ok]: Validated `(arena, [CollShape])`.
+/// - [#err]: Diagnostic failure `(arena, DiagDoc)`.
+type NWayShapesRes = #ok(TypeArena, [CollShape]) | #err(TypeArena, DiagDoc);
+
+/// Returns a synthetic fallback `CollShape` for unreachable `#outOfBounds` arms.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+///
+/// ## Returns
+/// Dummy `CollShape`.
+dummy_coll_shape(arena: TypeArena) -> CollShape = CollShape(
+  guarantee: arena.never,
+  permission: arena.never,
+  val: arena.never,
+  finite: false,
+  is_array: false,
+  is_set: false,
+);
+
+/// Validates that all n-way inputs are joinable collections with valid, pairwise carrier-compatible keys.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [inputs]: Join operands.
+/// - [call_span]: Call source span.
+///
+/// ## Returns
+/// [NWayShapesRes].
+validate_nway_shapes(
+  arena: TypeArena,
+  interner: StringInterner,
+  inputs: [JoinInput],
+  call_span: Span,
+) -> NWayShapesRes {
+  def_in = JoinInput(ty: arena.never, order: #unknown, span: span_synthetic());
+  st = loop i {
+    initial .ar = arena;
+    initial .shapes: [CollShape] = [];
+    initial .err: DiagDoc | #none = #none;
+    while i < inputs.len && match err { #none -> true, _ -> false };
+    inp = inputs[i] else #outOfBounds -> def_in;
+    r = extract_collection_shape(ar, inp.ty);
+    ar' = r.arena;
+    match r.shape {
+      #none -> {
+        err' = diag_non_collection(r.arena, interner, "nwayJoin", inp.ty, inp.span);
+      },
+      sh -> match check_key_validity(r.arena, interner, "nwayJoin", sh.permission, inp.span) {
+        #none -> {
+          shapes' = shapes.push(sh);
+        },
+        d -> {
+          err' = d;
+        },
+      },
+    };
+  };
+  match st.err {
+    #none -> {
+      def_sh = dummy_coll_shape(st.ar);
+      compat_err = loop i {
+        initial .bad: DiagDoc | #none = #none;
+        while i < st.shapes.len && match bad { #none -> true, _ -> false };
+        si = st.shapes[i] else #outOfBounds -> def_sh;
+        spi = (inputs[i] else #outOfBounds -> def_in).span;
+        inner = loop {
+          initial j = i + 1;
+          initial .ibad: DiagDoc | #none = #none;
+          while j < st.shapes.len && match ibad { #none -> true, _ -> false };
+          sj = st.shapes[j] else #outOfBounds -> def_sh;
+          spj = (inputs[j] else #outOfBounds -> def_in).span;
+          chk = check_key_carrier_compat(
+            st.ar,
+            interner,
+            "nwayJoin",
+            si.permission,
+            spi,
+            sj.permission,
+            spj,
+            call_span,
+          );
+          if match chk { #none -> false, _ -> true } {
+            ibad' = chk;
+          };
+          j' = j + 1;
+        }.ibad;
+        bad' = inner;
+      }.bad;
+      match compat_err { #none -> #ok(st.ar, st.shapes), d -> #err(st.ar, d) }
+    },
+    d -> #err(st.ar, d),
+  }
+}
+
+/// Checks pairwise disjointness for `NWayJoinKind::DisjointUnion`.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [shapes]: Validated input shapes.
+/// - [call_span]: Call source span.
+///
+/// ## Returns
+/// Triple `(updated_arena, needs_runtime_assert_empty, error_or_none)`.
+check_nway_disjoint(arena: TypeArena, interner: StringInterner, shapes: [CollShape], call_span: Span) -> (
+  TypeArena,
+  bool,
+  DiagDoc | #none,
+) {
+  def_sh = dummy_coll_shape(arena);
+  res = loop i {
+    initial .ar = arena;
+    initial .needs_ae = false;
+    initial .err: DiagDoc | #none = #none;
+    while i < shapes.len && match err { #none -> true, _ -> false };
+    si = shapes[i] else #outOfBounds -> def_sh;
+    sub = loop {
+      initial j = i + 1;
+      initial .sar = ar;
+      initial .sae = needs_ae;
+      initial .serr: DiagDoc | #none = #none;
+      while j < shapes.len && match serr { #none -> true, _ -> false };
+      sj = shapes[j] else #outOfBounds -> def_sh;
+      rg = arena_inter(sar, [si.guarantee, sj.guarantee]);
+      if !is_empty_sound(rg.arena, rg.id) {
+        sar' = rg.arena;
+        serr' = diag_assert_empty_violated(rg.arena, interner, "disjointUnion", #both, rg.id, call_span);
+      } else {
+        rp = arena_inter(rg.arena, [si.permission, sj.permission]);
+        sar' = rp.arena;
+        if !is_empty_sound(rp.arena, rp.id) {
+          sae' = true;
+        };
+      };
+      j' = j + 1;
+    };
+    ar' = sub.sar;
+    needs_ae' = sub.sae;
+    err' = sub.serr;
+  };
+  (res.ar, res.needs_ae, res.err)
+}

@@ -1,0 +1,273 @@
+//! Per-unit `O(D + S)` declaration, type-parameter, and SCC index builder for `check.rec_fold.index`
+//! (`R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold/index.rs
+
+import check.rec_fold.types.{RecFoldPlan, RecMapPlan, TypeSccInfo};
+
+import check.s3_core.env.{CheckInputs, rv_decl_def};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_count, arena_stmt, arena_stmt_count, arena_stmt_span};
+
+import syntax.ast.decl_item.{TypeParamDecl};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeId};
+
+/// Lazily built `O(D + S)` lookup index over declarations, type parameters, variable AST annotations, and
+/// recursive SCC memberships within one compilation unit.
+///
+/// ## Fields
+/// - [indexed]: `true` once built.
+/// - [decl_by_def]: Map from raw `DefId` to `DeclId`.
+/// - [tparam_defs]: Map from `(sym_raw, span_start, span_end)` to `DefId`.
+/// - [var_ast_ty]: Map from raw `DefId` to declared AST `TypeId`.
+/// - [var_init_expr]: Map from raw `DefId` to initializer `ExprId`.
+/// - [fn_ret_ast_ty]: Map from raw `DefId` to function return AST `TypeId`.
+/// - [type_scc_by_def]: Map from raw `DefId` to SCC index in `type_sccs`.
+/// - [def_by_type_id]: Map from semantic `TypeId.raw` to owning `DefId`.
+struct UnitTypeIndex {
+  indexed: bool,
+  decl_by_def: Map(int, DeclId),
+  tparam_defs: Map((int, int, int), DefId),
+  var_ast_ty: Map(int, int),
+  var_init_expr: Map(int, ExprId),
+  fn_ret_ast_ty: Map(int, int),
+  type_scc_by_def: Map(int, int),
+  def_by_type_id: Map(int, DefId),
+}
+
+/// Per-unit table of checked recursive `.fold` and parameterized `.map` plans plus lazy [UnitTypeIndex].
+///
+/// ## Fields
+/// - [fold_plans]: Checked `RecFoldPlan`s keyed by raw `ExprId`.
+/// - [map_plans]: Checked `RecMapPlan`s keyed by raw `ExprId`.
+/// - [type_sccs]: Recursive type SCC summaries.
+/// - [lowered_aliases]: Map from raw `DefId` to lowered semantic `TypeId`.
+/// - [type_alias_by_name]: Map from symbol raw ID to `DefId`.
+/// - [struct_by_name]: Map from symbol raw ID to `DefId`.
+/// - [selected_calls]: Map from call `ExprId` to selected callee `DefId`.
+/// - [index]: Lazily built [UnitTypeIndex].
+struct RecFoldTable {
+  fold_plans: Map(int, RecFoldPlan),
+  map_plans: Map(int, RecMapPlan),
+  type_sccs: [TypeSccInfo],
+  lowered_aliases: Map(int, TypeId),
+  type_alias_by_name: Map(int, DefId),
+  struct_by_name: Map(int, DefId),
+  selected_calls: Map(int, DefId),
+  index: UnitTypeIndex,
+}
+
+/// Creates an empty unindexed [UnitTypeIndex].
+///
+/// ## Returns
+/// Empty [UnitTypeIndex].
+unit_type_index_empty() -> UnitTypeIndex = UnitTypeIndex(
+  indexed: false,
+  decl_by_def: Map(),
+  tparam_defs: Map(),
+  var_ast_ty: Map(),
+  var_init_expr: Map(),
+  fn_ret_ast_ty: Map(),
+  type_scc_by_def: Map(),
+  def_by_type_id: Map(),
+);
+
+/// Creates an empty [RecFoldTable].
+///
+/// ## Returns
+/// Empty [RecFoldTable].
+rec_fold_table_new() -> RecFoldTable = RecFoldTable(
+  fold_plans: Map(),
+  map_plans: Map(),
+  type_sccs: [],
+  lowered_aliases: Map(),
+  type_alias_by_name: Map(),
+  struct_by_name: Map(),
+  selected_calls: Map(),
+  index: unit_type_index_empty(),
+);
+
+/// Returns the declared type parameters of a `#typeAlias` or `#struct` declaration.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [decl_id]: Declaration handle.
+///
+/// ## Returns
+/// Formal `[TypeParamDecl]` array (empty otherwise).
+decl_type_params(ast: AstArena, decl_id: DeclId) -> [TypeParamDecl] {
+  empty_tp: [TypeParamDecl] = [];
+  match arena_decl(ast, decl_id) {
+    #typeAlias(t) -> t.type_params,
+    #struct(s) -> s.type_params,
+    _ -> empty_tp,
+  }
+}
+
+/// Returns the declared name symbol of a `#typeAlias` or `#struct` declaration.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [decl_id]: Declaration handle.
+///
+/// ## Returns
+/// Declared `SymId`, or `#none`.
+decl_name(ast: AstArena, decl_id: DeclId) -> SymId | #none = match arena_decl(ast, decl_id) {
+  #typeAlias(t) -> t.name,
+  #struct(s) -> s.name,
+  _ -> #none,
+};
+
+/// Finds a definition matching `(sym, span)` inside `inputs.resolved.defs`.
+local find_def_at(inputs: CheckInputs, sym: SymId, span: Span) -> DefId | #none {
+  defs = inputs.resolved.defs;
+  loop i {
+    initial .hit: DefId | #none = #none;
+    while i < defs.len && match hit { #none -> true, _ -> false };
+    match defs[i] {
+      #outOfBounds -> {
+        hit' = #none;
+      },
+      d -> if d.name.raw == sym.raw && d.span.start.raw == span.start.raw && d.span.end.raw == span.end.raw {
+        hit' = DefId(raw: i);
+      },
+    };
+  }.hit
+}
+
+/// Indexes parameter AST type annotations for one callable declaration.
+local index_callable_params(
+  idx: UnitTypeIndex,
+  inputs: CheckInputs,
+  raw: DeclId,
+  ret_ty: int | #none,
+  params: [Param],
+) -> UnitTypeIndex {
+  c1 = match ret_ty {
+    #none -> idx,
+    rt -> match rv_decl_def(inputs.resolved, raw) {
+      #none -> idx,
+      d -> idx with { fn_ret_ast_ty = idx.fn_ret_ast_ty.set(d.raw, rt) },
+    },
+  };
+  loop k {
+    initial .cc = c1;
+    while k < params.len;
+    cc' = match params[k] {
+      #outOfBounds -> cc,
+      p -> match p.ty {
+        #none -> cc,
+        at -> match find_def_at(inputs, p.name, p.span) {
+          #none -> cc,
+          pd -> cc with { var_ast_ty = cc.var_ast_ty.set(pd.raw, at) },
+        },
+      },
+    };
+  }.cc
+}
+
+/// Indexes all declarations (`type`, `struct`, `fn`, `method`, `bind`) into [idx].
+local index_decls(idx: UnitTypeIndex, inputs: CheckInputs) -> UnitTypeIndex {
+  n = arena_decl_count(inputs.ast);
+  loop raw {
+    initial .cur = idx;
+    while raw < n;
+    cur' = match arena_decl(inputs.ast, raw) {
+      #typeAlias(_) -> match rv_decl_def(inputs.resolved, raw) {
+        #none -> cur,
+        d -> cur with { decl_by_def = cur.decl_by_def.set(d.raw, raw) },
+      },
+      #struct(_) -> match rv_decl_def(inputs.resolved, raw) {
+        #none -> cur,
+        d -> cur with { decl_by_def = cur.decl_by_def.set(d.raw, raw) },
+      },
+      #function(f) -> index_callable_params(cur, inputs, raw, f.ret_ty, f.params),
+      #method(m) -> index_callable_params(cur, inputs, raw, m.ret_ty, m.params),
+      #bind(b) -> if b.targets.len == 1 {
+        match rv_decl_def(inputs.resolved, raw) {
+          #none -> cur,
+          d -> {
+            c1 = cur with { var_init_expr = cur.var_init_expr.set(d.raw, b.value) };
+            match b.ty { #none -> c1, at -> c1 with { var_ast_ty = c1.var_ast_ty.set(d.raw, at) } }
+          },
+        }
+      } else { cur },
+      _ -> cur,
+    };
+  }.cur
+}
+
+/// Builds the full `O(D + S)` [UnitTypeIndex] for [table] and [inputs].
+///
+/// ## Params
+/// - [table]: Active [RecFoldTable].
+/// - [inputs]: Unit `CheckInputs`.
+///
+/// ## Returns
+/// Updated [RecFoldTable] with `index.indexed == true`.
+build_unit_type_index(table: RecFoldTable, inputs: CheckInputs) -> RecFoldTable {
+  if table.index.indexed { table } else {
+    idx0 = index_decls(unit_type_index_empty() with { indexed = true }, inputs);
+    sc = arena_stmt_count(inputs.ast);
+    idx1 = loop sid {
+      initial .cur = idx0;
+      while sid < sc;
+      cur' = match arena_stmt(inputs.ast, sid) {
+        #bind(b) -> if b.targets.len == 1 {
+          sp = match arena_stmt_span(inputs.ast, sid) { #none -> span_synthetic(), s -> s };
+          match b.targets[0] {
+            #name(sym) -> match find_def_at(inputs, sym, sp) {
+              #none -> cur,
+              d -> {
+                c1 = cur with { var_init_expr = cur.var_init_expr.set(d.raw, b.value) };
+                match b.ty { #none -> c1, at -> c1 with { var_ast_ty = c1.var_ast_ty.set(d.raw, at) } }
+              },
+            },
+            _ -> cur,
+          }
+        } else { cur },
+        _ -> cur,
+      };
+    }.cur;
+    defs = inputs.resolved.defs;
+    idx2 = loop i {
+      initial .cur = idx1;
+      while i < defs.len;
+      cur' = match defs[i] {
+        #outOfBounds -> cur,
+        info -> match info.kind {
+          #dkTypeParam -> {
+            key = (info.name.raw, info.span.start.raw, info.span.end.raw);
+            cur with { tparam_defs = cur.tparam_defs.set(key, DefId(raw: i)) }
+          },
+          _ -> cur,
+        },
+      };
+    }.cur;
+    idx3 = loop si {
+      initial .cur = idx2;
+      while si < table.type_sccs.len;
+      cur' = match table.type_sccs[si] {
+        #outOfBounds -> cur,
+        scc -> loop mi {
+          initial .cc = cur;
+          while mi < scc.members.len;
+          m = scc.members[mi] else #outOfBounds -> DefId(raw: -1);
+          cc' = cc with { type_scc_by_def = cc.type_scc_by_def.set(m.raw, si) };
+        }.cc,
+      };
+    }.cur;
+    table with { index = idx3 }
+  }
+}

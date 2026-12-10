@@ -1,0 +1,386 @@
+//! Static typing for range-algebra join domains (`int[a..b]`, `Range(T)`) and interval overlap joins with
+//! static disjointness detection and exact interval-summary extraction (`R3-02b2/join-3reg`).
+//!
+//! Mirrors: crates/zed-check/src/join/range.rs
+
+import check.join.diag.{diag_incompatible_keys, diag_invalid_interval};
+
+import check.join.domain.{check_binary_join3};
+
+import check.join.domain_plan.{Join3Plan};
+
+import check.join.helpers.{check_key_validity, is_empty_sound};
+
+import check.join.order.{propagate_interval_join_order};
+
+import check.join.policy.{Join3Policy, JoinInput, write_join_type_id};
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import check.s3_core.order_types.{SeqOrderFact, seq_order_fact_digest};
+
+import diag.model.{DiagDoc};
+
+import domains.bound.{Bound, bound_ge, bound_le};
+
+import domains.interval.{Interval, iv_closed, iv_eq, iv_is_empty, iv_meet};
+
+import hash.digest.{ContentAddress, digest_eq};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+import types.carrier.{carrier_mask_intersects};
+
+import types.dnf.scalar_float.{float_set_is_empty};
+
+import types.dnf_compound.{compound_dnf_is_empty};
+
+import types.dnf_eval.{normalize_dnf};
+
+import types.int_set.{int_span_to_interval};
+
+/// Framed digest tag for interval overlap join plans.
+INTERVAL_OVERLAP_TAG = "zed.join.interval_overlap.v1";
+
+/// Static operand descriptor for an interval overlap join.
+///
+/// ## Fields
+/// - [lo_ty]: Static type of interval lower endpoints `lo`.
+/// - [hi_ty]: Static type of interval upper endpoints `hi`.
+/// - [val_ty]: Static value type carried by each interval entry.
+/// - [envelope]: Optional known bounding envelope `[min_lo, max_hi]`.
+/// - [order]: Static ordering of intervals by start key `lo`.
+/// - [span]: Source span of the operand expression.
+struct IntervalJoinInput {
+  lo_ty: TypeId,
+  hi_ty: TypeId,
+  val_ty: TypeId,
+  envelope: Interval | #none,
+  order: SeqOrderFact,
+  span: Span,
+}
+
+/// Content-addressed static plan for an interval overlap join.
+///
+/// ## Fields
+/// - [half_open]: `true` for half-open `[lo, hi)`, `false` for closed `[lo, hi]`.
+/// - [endpoint_ty]: Unified common endpoint key domain type.
+/// - [overlap_envelope]: Static bounding intersection envelope (when known).
+/// - [pair_val_ty]: Output entry value pair type `(V_a, V_b)`.
+/// - [provably_empty]: `true` iff static interval envelopes prove zero pairs overlap.
+/// - [output_order]: Propagated output start-key order fact.
+/// - [digest]: Framed BLAKE3-256 digest (`Domain::Cert`).
+struct IntervalOverlapPlan {
+  half_open: bool,
+  endpoint_ty: TypeId,
+  overlap_envelope: Interval | #none,
+  pair_val_ty: TypeId,
+  provably_empty: bool,
+  output_order: SeqOrderFact,
+  digest: ContentAddress,
+}
+
+/// Outcome of statically checking an interval overlap join.
+///
+/// ## Variants
+/// - [#checked]: Well-typed `(arena, IntervalOverlapPlan)`.
+/// - [#rejected]: Diagnostic failure `(arena, DiagDoc)`.
+type IntervalOverlapOutcome = #checked(TypeArena, IntervalOverlapPlan) | #rejected(TypeArena, DiagDoc);
+
+/// Range-algebra join result enriching a [Join3Plan] with exact disjoint integer interval decompositions.
+///
+/// ## Fields
+/// - [join_plan]: Underlying unified 3-region binary join plan.
+/// - [guarantee_intervals]: Exact disjoint ascending integer intervals covering `L'`.
+/// - [permission_intervals]: Exact disjoint ascending integer intervals covering `U'`.
+/// - [exact_contiguous_range]: `true` iff `L' == U'` is a single contiguous integer interval.
+struct RangeAlgebraJoinPlan {
+  join_plan: Join3Plan,
+  guarantee_intervals: [Interval] | #none,
+  permission_intervals: [Interval] | #none,
+  exact_contiguous_range: bool,
+}
+
+/// Outcome of checking a range-algebra three-region join.
+///
+/// ## Variants
+/// - [#checked]: Well-typed `(arena, RangeAlgebraJoinPlan)`.
+/// - [#rejected]: Diagnostic failure `(arena, DiagDoc)`.
+type RangeAlgebraOutcome = #checked(TypeArena, RangeAlgebraJoinPlan) | #rejected(TypeArena, DiagDoc);
+
+/// Encodes one extended integer [Bound] into framed [Hasher] [h].
+local write_bound(h: Hasher, b: Bound) -> Hasher = match b {
+  #negInf -> h.write_u8(0),
+  #finite(n) -> h.write_u8(1).write_str(int_to_dec(n)),
+  #posInf -> h.write_u8(2),
+};
+
+/// Encodes an optional [Interval] into framed [Hasher] [h].
+local write_opt_interval(h: Hasher, iv: Interval | #none) -> Hasher = match iv {
+  #none -> h.write_u8(0),
+  #empty -> h.write_u8(1),
+  #range(lo, hi) -> write_bound(write_bound(h.write_u8(2), lo), hi),
+};
+
+/// Computes the framed BLAKE3-256 digest of an [IntervalOverlapPlan].
+///
+/// ## Params
+/// - [p]: Interval overlap plan.
+///
+/// ## Returns
+/// Framed 256-bit `ContentAddress`.
+hash_interval_plan(p: IntervalOverlapPlan) -> ContentAddress {
+  h0 = hasher_new(#cert).write_str(INTERVAL_OVERLAP_TAG).write_u8(if p.half_open then 1 else 0);
+  h1 = write_join_type_id(write_join_type_id(h0, p.endpoint_ty), p.pair_val_ty);
+  h2 = write_opt_interval(h1, p.overlap_envelope);
+  h2
+    .write_u8(if p.provably_empty then 1 else 0)
+    .write_bytes(seq_order_fact_digest(p.output_order).as_bytes).finish
+}
+
+/// Recomputes and verifies `plan.digest`.
+///
+/// ## Params
+/// - [plan]: Interval overlap plan.
+///
+/// ## Returns
+/// `true` iff digest matches.
+interval_plan_verify_digest(plan: IntervalOverlapPlan) -> bool = digest_eq(
+  hash_interval_plan(plan),
+  plan.digest,
+);
+
+/// Validates lower and upper endpoint key types for one interval input.
+local validate_interval_endpoints(
+  arena: TypeArena,
+  interner: StringInterner,
+  op_name: Utf8String,
+  input: IntervalJoinInput,
+) -> DiagDoc | #none = match check_key_validity(arena, interner, op_name, input.lo_ty, input.span) {
+  #none -> match check_key_validity(arena, interner, op_name, input.hi_ty, input.span) {
+    #none -> if !type_id_eq(input.lo_ty, arena.never)
+      && !type_id_eq(input.hi_ty, arena.never)
+      && !carrier_mask_intersects(arena_carriers(arena, input.lo_ty), arena_carriers(arena, input.hi_ty)) {
+      diag_invalid_interval(arena, interner, input.lo_ty, input.hi_ty, input.span)
+    } else { #none },
+    d -> d,
+  },
+  d -> d,
+};
+
+/// Infers a bounding integer envelope from integer lower and upper endpoint types.
+local infer_int_envelope(arena: TypeArena, lo_ty: TypeId, hi_ty: TypeId) -> Interval
+  | #none = match arena_get(arena, lo_ty) {
+  #int(lo_dom) -> match arena_get(arena, hi_ty) {
+    #int(hi_dom) -> match (lo_dom.interval, hi_dom.interval) {
+      (#range(lo, _), #range(_, hi)) -> iv_closed(lo, hi),
+      _ -> #empty,
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Intersects two optional bounding envelopes under closed or half-open semantics.
+local intersect_envelopes(a: Interval | #none, b: Interval | #none, half_open: bool) -> (
+  Interval | #none,
+  bool,
+) = match a {
+  #none -> (#none, false),
+  ia -> match b {
+    #none -> (#none, false),
+    ib -> if half_open {
+      match ia {
+        #range(lo_a, hi_a) -> match ib {
+          #range(lo_b, hi_b) -> {
+            lo = if bound_ge(lo_a, lo_b) then lo_a else lo_b;
+            hi = if bound_le(hi_a, hi_b) then hi_a else hi_b;
+            empty = match lo { #finite(l) -> match hi { #finite(h) -> l >= h, _ -> false }, _ -> false };
+            if empty { (#empty, true) } else {
+              closed_hi = match hi { #finite(h) -> #finite(v: h - 1), other -> other };
+              (iv_closed(lo, closed_hi), false)
+            }
+          },
+          #empty -> (#empty, true),
+        },
+        #empty -> (#empty, true),
+      }
+    } else {
+      inter = iv_meet(ia, ib);
+      (inter, iv_is_empty(inter))
+    },
+  },
+};
+
+/// Statically checks an interval overlap join between [left] and [right].
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [left]: Left [IntervalJoinInput].
+/// - [right]: Right [IntervalJoinInput].
+/// - [half_open]: `true` for half-open `[lo, hi)`, `false` for closed `[lo, hi]`.
+/// - [call_span]: Call source span.
+///
+/// ## Returns
+/// [IntervalOverlapOutcome].
+check_interval_overlap_join(
+  arena: TypeArena,
+  interner: StringInterner,
+  left: IntervalJoinInput,
+  right: IntervalJoinInput,
+  half_open: bool,
+  call_span: Span,
+) -> IntervalOverlapOutcome {
+  op_name = "intervalOverlapJoin";
+  match validate_interval_endpoints(arena, interner, op_name, left) {
+    #none -> match validate_interval_endpoints(arena, interner, op_name, right) {
+      #none -> {
+        rl = arena_union(arena, [left.lo_ty, left.hi_ty]);
+        rr = arena_union(rl.arena, [right.lo_ty, right.hi_ty]);
+        ar0 = rr.arena;
+        if !type_id_eq(rl.id, ar0.never)
+          && !type_id_eq(rr.id, ar0.never)
+          && !carrier_mask_intersects(arena_carriers(ar0, rl.id), arena_carriers(ar0, rr.id)) {
+          #rejected(
+            ar0,
+            diag_incompatible_keys(ar0, interner, op_name, rl.id, left.span, rr.id, right.span, call_span),
+          )
+        } else {
+          l_env = match left.envelope { #none -> infer_int_envelope(ar0, left.lo_ty, left.hi_ty), e -> e };
+          r_env = match right.envelope { #none -> infer_int_envelope(ar0, right.lo_ty, right.hi_ty), e -> e };
+          (ov_env, env_disj) = intersect_envelopes(l_env, r_env, half_open);
+          provably_empty = env_disj || is_empty_sound(ar0, rl.id) || is_empty_sound(ar0, rr.id);
+          rep = arena_union(ar0, [rl.id, rr.id]);
+          (ar1, pair_val_ty) = if provably_empty { (rep.arena, rep.arena.never) } else {
+            rt = arena_tuple(rep.arena, [left.val_ty, right.val_ty]);
+            (rt.arena, rt.id)
+          };
+          output_order = propagate_interval_join_order(left.order, right.order, provably_empty);
+          draft = IntervalOverlapPlan(
+            half_open:,
+            endpoint_ty: rep.id,
+            overlap_envelope: ov_env,
+            pair_val_ty:,
+            provably_empty:,
+            output_order:,
+            digest: seq_order_fact_digest(output_order),
+          );
+          #checked(ar1, draft with { digest = hash_interval_plan(draft) })
+        }
+      },
+      d -> #rejected(arena, d),
+    },
+    d -> #rejected(arena, d),
+  }
+}
+
+/// Extracts exact canonical disjoint ascending integer intervals when [ty] is a pure integer-interval boolean
+/// combination.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Candidate domain type.
+///
+/// ## Returns
+/// Disjoint ascending `[Interval]` array, or `#none` when non-integer or congruence-refined.
+extract_int_intervals(arena: TypeArena, ty: TypeId) -> [Interval] | #none {
+  empty_ivs: [Interval] = [];
+  if is_empty_sound(arena, ty) { empty_ivs } else {
+    match normalize_dnf(arena, ty.raw) {
+      #refusal(_) -> #none,
+      #ok(dnf) -> {
+        only_int = !dnf.atoms.cofinite
+          && dnf.atoms.bare.len == 0
+          && dnf.atoms.payloads.len == 0
+          && dnf.bool_bits == 0
+          && !dnf.unit
+          && !dnf.rat
+          && !dnf.str_ty
+          && !dnf.bytes_ty
+          && float_set_is_empty(dnf.f16)
+          && float_set_is_empty(dnf.bf16)
+          && float_set_is_empty(dnf.f32)
+          && float_set_is_empty(dnf.f64)
+          && compound_dnf_is_empty(dnf.tuples)
+          && compound_dnf_is_empty(dnf.structs)
+          && compound_dnf_is_empty(dnf.arrays)
+          && compound_dnf_is_empty(dnf.sets)
+          && compound_dnf_is_empty(dnf.maps)
+          && compound_dnf_is_empty(dnf.ranges)
+          && compound_dnf_is_empty(dnf.fns);
+        if !only_int { #none } else {
+          match dnf.int_set {
+            #pure(spans) -> loop i {
+              initial .out: [Interval] = [];
+              while i < spans.len;
+              iv = match spans[i] { #outOfBounds -> #empty, sp -> int_span_to_interval(sp) };
+              out' = out.push(iv);
+            }.out,
+            #general(_) -> #none,
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Checks a binary three-region join and extracts exact integer range-algebra interval decompositions of `L'`
+/// and `U'` (`design/04-01 §3.2`).
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [interner]: Active `StringInterner`.
+/// - [left]: Left [JoinInput].
+/// - [right]: Right [JoinInput].
+/// - [policy]: Three-region policy triple.
+/// - [call_span]: Call source span.
+///
+/// ## Returns
+/// Pair `(updated_interner, RangeAlgebraOutcome)`.
+check_range_algebra_join(
+  arena: TypeArena,
+  interner: StringInterner,
+  left: JoinInput,
+  right: JoinInput,
+  policy: Join3Policy,
+  call_span: Span,
+) -> (StringInterner, RangeAlgebraOutcome) {
+  (it1, out) = check_binary_join3(arena, interner, left, right, policy, call_span);
+  res = match out {
+    #rejected(ar, d) -> #rejected(ar, d),
+    #checked(ar, join_plan) -> {
+      g_ivs = extract_int_intervals(ar, join_plan.bounds.guarantee);
+      p_ivs = extract_int_intervals(ar, join_plan.bounds.permission);
+      exact = match g_ivs {
+        #none -> false,
+        gs -> match p_ivs {
+          #none -> false,
+          ps -> if gs.len == 1 && ps.len == 1 {
+            iv_eq(gs[0] else #outOfBounds -> #empty, ps[0] else #outOfBounds -> #empty)
+          } else { false },
+        },
+      };
+      #checked(
+        ar,
+        RangeAlgebraJoinPlan(
+          join_plan:,
+          guarantee_intervals: g_ivs,
+          permission_intervals: p_ivs,
+          exact_contiguous_range: exact,
+        ),
+      )
+    },
+  };
+  (it1, res)
+}

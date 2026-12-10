@@ -1,0 +1,371 @@
+//! `$O(w \log w)` interval-vs-residue modular sweep (wide interval horizon + narrow modular segment tree),
+//! cross-modulus CRT checks, and bounded modulus-diversity guard (`design/03-04 §4.6`).
+//!
+//! Mirrors: crates/zed-check/src/gen/disjoint_mod.rs
+
+import check.gen.boundary_types.{ExclusiveArm, PiecewiseCollision};
+
+import check.gen.disjoint_crt.{first_congruent_in_range, gcd_i64, sweep_crt_sorted};
+
+import check.gen.disjoint_horizon.{
+  ResidueEntry,
+  arm_horizon_find_conflict,
+  arm_horizon_insert,
+  arm_horizon_new,
+};
+
+import check.gen.disjoint_mod_narrow.{NarrowPiece, sweep_narrow_intervals_vs_residues};
+
+import check.s3_core.lit_eval.{sort_ints};
+
+import domains.core_num.{floor_div};
+
+import span.types.{Span, span_synthetic};
+
+/// Maximum distinct residue moduli checked exactly before failing closed to `#assertEmpty`.
+MAX_DISTINCT_MODULI = 16;
+
+/// One interval writer tuple `(lo, hi, span, branch_path)`.
+///
+/// ## Fields
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+/// - [span]: Writer source span.
+/// - [path]: Ancestor branch-arm path.
+struct IntervalItem { lo: int, hi: int, span: Span, path: [ExclusiveArm] }
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[bool]`.
+local set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Sorts [xs] by `(lo, hi)` via iterative `$O(n \log n)` merge sort.
+local sort_res_by_lo_hi(xs: [ResidueEntry]) -> [ResidueEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    dflt = ResidueEntry(rem: 0, lo: 0, hi: 0, span: span_synthetic(), path: []);
+    loop {
+      initial .cur = xs;
+      initial w = 1;
+      while w < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [ResidueEntry] = [];
+        while start < n;
+        mid = min(start + w, n);
+        end = min(start + w * 2, n);
+        out' = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> dflt);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> dflt);
+            i' = i + 1;
+          } else {
+            a = cur[i] else #outOfBounds -> dflt;
+            b = cur[j] else #outOfBounds -> dflt;
+            if a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi {
+              acc' = acc.push(a);
+              i' = i + 1;
+            } else {
+              acc' = acc.push(b);
+              j' = j + 1;
+            };
+          };
+        }.acc;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Checks one pair of distinct moduli `(m1, e1s)` vs `(m2, e2s)` via CRT buckets.
+local check_modulus_pair(
+  m1: int,
+  e1s: [ResidueEntry],
+  m2: int,
+  e2s: [ResidueEntry],
+  collisions: [PiecewiseCollision],
+) -> [PiecewiseCollision] {
+  g = gcd_i64(m1, m2);
+  er: [ResidueEntry] = [];
+  by_g1 = loop i {
+    initial .m: Map(int, [ResidueEntry]) = Map();
+    while i < e1s.len;
+    m' = match e1s[i] {
+      #outOfBounds -> m,
+      e -> {
+        k = e.rem mod g else #divByZero -> 0;
+        m.set(k, (m.get(k) else #notFound -> er).push(e))
+      },
+    };
+  }.m;
+  g2_res = loop i {
+    initial .m: Map(int, [ResidueEntry]) = Map();
+    initial .keys: [int] = [];
+    while i < e2s.len;
+    (m', keys') = match e2s[i] {
+      #outOfBounds -> (m, keys),
+      e -> {
+        k = e.rem mod g else #divByZero -> 0;
+        if by_g1.contains(k) {
+          cur = m.get(k) else #notFound -> er;
+          ks1 = if cur.len == 0 then keys.push(k) else keys;
+          (m.set(k, cur.push(e)), ks1)
+        } else { (m, keys) }
+      },
+    };
+  };
+  g_keys = sort_ints(g2_res.keys);
+  loop i {
+    initial .cols = collisions;
+    while i < g_keys.len;
+    gk = g_keys[i] else #outOfBounds -> 0;
+    b1 = sort_res_by_lo_hi(by_g1.get(gk) else #notFound -> er);
+    b2 = sort_res_by_lo_hi(g2_res.m.get(gk) else #notFound -> er);
+    hits0 = loop k {
+      initial .h: [bool] = [];
+      while k < b2.len;
+      h' = h.push(false);
+    }.h;
+    (hits1, c1) = sweep_crt_sorted(m1, b1, m2, b2, false, hits0, cols);
+    (_, c2) = sweep_crt_sorted(m2, b2, m1, b1, true, hits1, c1);
+    cols' = c2;
+  }.cols
+}
+
+/// Checks all pairs of distinct moduli in [mods] for cross-modulus CRT collisions.
+local check_cross_modulus_residues(
+  mods: [int],
+  by_mod: Map(int, [ResidueEntry]),
+  collisions: [PiecewiseCollision],
+) -> [PiecewiseCollision] = if mods.len < 2 { collisions } else {
+  er: [ResidueEntry] = [];
+  loop i {
+    initial .cols = collisions;
+    while i < mods.len;
+    m1 = mods[i] else #outOfBounds -> 0;
+    e1s = by_mod.get(m1) else #notFound -> er;
+    cols' = loop {
+      initial j = i + 1;
+      initial .c = cols;
+      while j < mods.len;
+      m2 = mods[j] else #outOfBounds -> 0;
+      e2s = by_mod.get(m2) else #notFound -> er;
+      c' = check_modulus_pair(m1, e1s, m2, e2s, c);
+      j' = j + 1;
+    }.c;
+  }.cols
+};
+
+/// Emits `$O(w)` fail-closed `#assertEmpty` obligations when distinct moduli exceed [MAX_DISTINCT_MODULI].
+local emit_modulus_diversity_obligations(
+  intervals: [IntervalItem],
+  mods: [int],
+  by_mod: Map(int, [ResidueEntry]),
+  obligations: [(Span, Span)],
+) -> [(Span, Span)] {
+  iv_h = loop i {
+    initial .h = arm_horizon_new();
+    while i < intervals.len;
+    h' = match intervals[i] { #outOfBounds -> h, iv -> arm_horizon_insert(h, iv.path, 1, i, iv.span) };
+  }.h;
+  er: [ResidueEntry] = [];
+  loop mi {
+    initial .obs = obligations;
+    initial cross_mod = arm_horizon_new();
+    initial ridx = 0;
+    while mi < mods.len;
+    m = mods[mi] else #outOfBounds -> 0;
+    entries = by_mod.get(m) else #notFound -> er;
+    obs1 = loop j {
+      initial .oo = obs;
+      while j < entries.len;
+      oo' = match entries[j] {
+        #outOfBounds -> oo,
+        re -> {
+          o1 = match arm_horizon_find_conflict(cross_mod, 0, re.path) {
+            #none -> oo,
+            (_, sp1) -> oo.push((sp1, re.span)),
+          };
+          if intervals.len > 0 {
+            match arm_horizon_find_conflict(iv_h, 0, re.path) {
+              #none -> o1,
+              (_, sp1) -> o1.push((sp1, re.span)),
+            }
+          } else { o1 }
+        },
+      };
+    }.oo;
+    upd = loop j {
+      initial .cm = cross_mod;
+      initial .ri = ridx;
+      while j < entries.len;
+      (cm', ri') = match entries[j] {
+        #outOfBounds -> (cm, ri),
+        re -> (arm_horizon_insert(cm, re.path, 1, ri, re.span), ri + 1),
+      };
+    };
+    obs' = obs1;
+    cross_mod' = upd.cm;
+    ridx' = upd.ri;
+  }.obs
+}
+
+/// Phase 1 of wide interval sweep: wide intervals covering `re.lo`.
+local sweep_wide_phase1(
+  wide: [IntervalItem],
+  res_sorted: [ResidueEntry],
+  collisions: [PiecewiseCollision],
+) -> ([bool], [PiecewiseCollision]) {
+  hits0 = loop i {
+    initial .out: [bool] = [];
+    while i < res_sorted.len;
+    out' = out.push(false);
+  }.out;
+  dflt_iv = IntervalItem(lo: 0, hi: 0, span: span_synthetic(), path: []);
+  dflt_re = ResidueEntry(rem: 0, lo: 0, hi: 0, span: span_synthetic(), path: []);
+  p1 = loop ri {
+    initial .h = arm_horizon_new();
+    initial wi = 0;
+    initial .hits = hits0;
+    initial .cols = collisions;
+    while ri < res_sorted.len;
+    re = res_sorted[ri] else #outOfBounds -> dflt_re;
+    adv = loop {
+      initial .idx = wi;
+      initial .hz = h;
+      while idx < wide.len && (wide[idx] else #outOfBounds -> dflt_iv).lo <= re.lo;
+      w = wide[idx] else #outOfBounds -> dflt_iv;
+      hz' = arm_horizon_insert(hz, w.path, w.hi, idx, w.span);
+      idx' = idx + 1;
+    };
+    wi' = adv.idx;
+    h' = adv.hz;
+    (hits', cols') = match arm_horizon_find_conflict(adv.hz, re.lo, re.path) {
+      #none -> (hits, cols),
+      (_, sp1) -> (
+        set_bool(hits, ri, true),
+        cols.push(PiecewiseCollision(first_span: sp1, second_span: re.span, witness: re.lo)),
+      ),
+    };
+  };
+  (p1.hits, p1.cols)
+}
+
+/// Sweeps wide intervals (`width >= m`) against residue entries of modulus [m].
+local sweep_wide_intervals_vs_residues(
+  wide: [IntervalItem],
+  entries: [ResidueEntry],
+  m: int,
+  collisions: [PiecewiseCollision],
+) -> [PiecewiseCollision] {
+  res_sorted = sort_res_by_lo_hi(entries);
+  (hits1, cols1) = sweep_wide_phase1(wide, res_sorted, collisions);
+  dflt_iv = IntervalItem(lo: 0, hi: 0, span: span_synthetic(), path: []);
+  dflt_re = ResidueEntry(rem: 0, lo: 0, hi: 0, span: span_synthetic(), path: []);
+  loop wi {
+    initial .rh = arm_horizon_new();
+    initial ri = 0;
+    initial .cols = cols1;
+    while wi < wide.len;
+    iv = wide[wi] else #outOfBounds -> dflt_iv;
+    adv = loop {
+      initial .idx = ri;
+      initial .hz = rh;
+      while idx < res_sorted.len && (res_sorted[idx] else #outOfBounds -> dflt_re).lo < iv.lo;
+      if !(hits1[idx] else #outOfBounds -> false) {
+        re = res_sorted[idx] else #outOfBounds -> dflt_re;
+        hz' = arm_horizon_insert(hz, re.path, re.hi, idx, re.span);
+      };
+      idx' = idx + 1;
+    };
+    ri' = adv.idx;
+    rh' = adv.hz;
+    cols' = match arm_horizon_find_conflict(adv.hz, iv.lo, iv.path) {
+      #none -> cols,
+      pair -> {
+        (cand_ri, rspan) = pair;
+        re = res_sorted[cand_ri] else #outOfBounds -> dflt_re;
+        hi_cap = if iv.hi <= re.hi then iv.hi else re.hi;
+        wit = first_congruent_in_range(iv.lo, hi_cap, m, re.rem);
+        cols.push(PiecewiseCollision(first_span: iv.span, second_span: rspan, witness: wit))
+      },
+    };
+  }.cols
+}
+
+/// Appends one narrow interval (`width < m`) split into 1 or 2 residue pieces onto [narrow].
+local push_narrow_pieces(narrow: [NarrowPiece], iv: IntervalItem, iv_idx: int, m: int) -> [NarrowPiece] {
+  q_lo = floor_div(iv.lo, m) else #divByZero -> 0;
+  r_lo = iv.lo mod m else #divByZero -> 0;
+  q_hi = floor_div(iv.hi, m) else #divByZero -> 0;
+  r_hi = iv.hi mod m else #divByZero -> 0;
+  if r_lo <= r_hi {
+    narrow.push(NarrowPiece(q: q_lo, r_lo:, r_hi:, base_lo: iv.lo, span: iv.span, path: iv.path, iv_idx:))
+  } else {
+    n1 = narrow.push(
+      NarrowPiece(q: q_lo, r_lo:, r_hi: m - 1, base_lo: iv.lo, span: iv.span, path: iv.path, iv_idx:),
+    );
+    n1.push(
+      NarrowPiece(q: q_hi, r_lo: 0, r_hi:, base_lo: iv.hi - r_hi, span: iv.span, path: iv.path, iv_idx:),
+    )
+  }
+}
+
+/// Checks cross-modulus residues and interval-vs-residue disjointness under [MAX_DISTINCT_MODULI].
+///
+/// ## Params
+/// - [intervals]: Sorted interval writers.
+/// - [mods]: Sorted unique residue moduli.
+/// - [by_mod]: Map `modulus -> [ResidueEntry]`.
+/// - [collisions]: Accumulated static collisions.
+/// - [obligations]: Accumulated `#assertEmpty` obligations.
+///
+/// ## Returns
+/// `(collisions, obligations)`.
+check_residue_moduli_guarded(
+  intervals: [IntervalItem],
+  mods: [int],
+  by_mod: Map(int, [ResidueEntry]),
+  collisions: [PiecewiseCollision],
+  obligations: [(Span, Span)],
+) -> ([PiecewiseCollision], [(Span, Span)]) = if mods.len == 0 { (collisions, obligations) } else if mods.len
+  > MAX_DISTINCT_MODULI {
+  (collisions, emit_modulus_diversity_obligations(intervals, mods, by_mod, obligations))
+} else {
+  c1 = check_cross_modulus_residues(mods, by_mod, collisions);
+  if intervals.len == 0 { (c1, obligations) } else {
+    er: [ResidueEntry] = [];
+    c2 = loop mi {
+      initial .cols = c1;
+      while mi < mods.len;
+      m = mods[mi] else #outOfBounds -> 1;
+      entries = by_mod.get(m) else #notFound -> er;
+      split = loop iv_idx {
+        initial .wide: [IntervalItem] = [];
+        initial .narrow: [NarrowPiece] = [];
+        while iv_idx < intervals.len;
+        (wide', narrow') = match intervals[iv_idx] {
+          #outOfBounds -> (wide, narrow),
+          iv -> if iv.hi - iv.lo + 1 >= m { (wide.push(iv), narrow) } else {
+            (wide, push_narrow_pieces(narrow, iv, iv_idx, m))
+          },
+        };
+      };
+      ca = if split.wide.len > 0 { sweep_wide_intervals_vs_residues(split.wide, entries, m, cols) } else {
+        cols
+      };
+      cols' = if split.narrow.len > 0 {
+        sweep_narrow_intervals_vs_residues(intervals.len, split.narrow, entries, m, ca)
+      } else { ca };
+    }.cols;
+    (c2, obligations)
+  }
+};

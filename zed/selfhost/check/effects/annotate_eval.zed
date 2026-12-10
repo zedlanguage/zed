@@ -1,0 +1,252 @@
+//! Expression/call post-order evaluation helpers backing `effects.annotate`.
+//!
+//! Mirrors: crates/zed-check/src/effects/annotate.rs
+
+import check.effects.dead_types.{dead_is_branch_dead};
+
+import check.effects.direct.{is_hof_call_expr};
+
+import check.effects.direct_pure.{is_pure_hof_combinator};
+
+import check.effects.graph_types.{
+  GraphBuild,
+  SolvedNodes,
+  gb_match_arg_param_idx,
+  gb_resolve_call_callees,
+  gb_resolve_callable_targets,
+  gb_resolve_method_callees,
+};
+
+import check.effects.types.{
+  EffectTable,
+  ExternalEffects,
+  FactSummary,
+  eff_join,
+  eff_pure,
+  et_expr_effects,
+  et_expr_fact_summary,
+  fact_summary_empty,
+  fact_summary_join,
+};
+
+import intern.interner.{interner_resolve};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Result of bottom-up post-order evaluation for one expression.
+///
+/// ## Fields
+/// - [eff]: Live `ExternalEffects`.
+/// - [facts]: Live `FactSummary`.
+/// - [syn_write]: `true` when subtree syntactically contains an external write (even if pruned).
+/// - [pruned_eff]: `true` when subtree encloses a pruned syntactic external write.
+struct ExprEvalOut { eff: ExternalEffects, facts: FactSummary, syn_write: bool, pruned_eff: bool }
+
+/// Default pure [ExprEvalOut].
+///
+/// ## Returns
+/// Pure [ExprEvalOut].
+eval_out_default() -> ExprEvalOut = ExprEvalOut(
+  eff: eff_pure(),
+  facts: fact_summary_empty(),
+  syn_write: false,
+  pruned_eff: false,
+);
+
+/// Joins child expression [child]'s already-annotated effects into [out].
+///
+/// ## Params
+/// - [out]: Accumulated [ExprEvalOut].
+/// - [gb]: Active `GraphBuild`.
+/// - [child]: Child expression handle.
+/// - [table]: Partially filled `EffectTable`.
+/// - [syn_writes]: Expressions with syntactic external writes.
+/// - [pruned_effectful]: Expressions enclosing pruned writes.
+/// - [parent_dead]: Whether enclosing expression is statically dead.
+///
+/// ## Returns
+/// Updated [ExprEvalOut].
+join_child(
+  out: ExprEvalOut,
+  gb: GraphBuild,
+  child: ExprId,
+  table: EffectTable,
+  syn_writes: Set(int),
+  pruned_effectful: Set(int),
+  parent_dead: bool,
+) -> ExprEvalOut {
+  child_syn = syn_writes.contains(child);
+  sw = out.syn_write || child_syn;
+  if parent_dead { out with { syn_write = sw } } else {
+    pe = out.pruned_eff
+      || pruned_effectful.contains(child)
+      || dead_is_branch_dead(gb.dead, child) && child_syn;
+    ExprEvalOut(
+      eff: eff_join(out.eff, et_expr_effects(table, child)),
+      facts: fact_summary_join(out.facts, et_expr_fact_summary(table, child)),
+      syn_write: sw,
+      pruned_eff: pe,
+    )
+  }
+}
+
+/// Joins solved graph node [nid]'s effects into [out].
+///
+/// ## Params
+/// - [out]: Accumulated [ExprEvalOut].
+/// - [solved]: Solved SCC node tables.
+/// - [nid]: Target node index.
+/// - [parent_dead]: Whether enclosing expression is statically dead.
+///
+/// ## Returns
+/// Updated [ExprEvalOut].
+join_node(out: ExprEvalOut, solved: SolvedNodes, nid: int, parent_dead: bool) -> ExprEvalOut {
+  te = solved.effs[nid] else #outOfBounds -> eff_pure();
+  pw = solved.pruned_writes[nid] else #outOfBounds -> false;
+  sw = out.syn_write || te.writes_external || pw;
+  if parent_dead { out with { syn_write = sw } } else {
+    nf = solved.facts[nid] else #outOfBounds -> fact_summary_empty();
+    ExprEvalOut(
+      eff: eff_join(out.eff, te),
+      facts: fact_summary_join(out.facts, nf),
+      syn_write: sw,
+      pruned_eff: out.pruned_eff || pw,
+    )
+  }
+}
+
+/// Extracts `(out, args, offset, is_hof, targets)` for a call-like expression.
+local unpack_call_site(
+  gb: GraphBuild,
+  eid: ExprId,
+  expr: Expr,
+  table: EffectTable,
+  syn_writes: Set(int),
+  pruned_effectful: Set(int),
+  is_dead: bool,
+  out: ExprEvalOut,
+) -> (ExprEvalOut, [CallArg], int, bool, [int]) {
+  empty_args: [CallArg] = [];
+  match expr {
+    #call(ec) -> (
+      join_child(out, gb, ec.callee, table, syn_writes, pruned_effectful, is_dead),
+      ec.args,
+      0,
+      is_hof_call_expr(gb, ec.callee),
+      gb_resolve_call_callees(gb, eid, ec.callee),
+    ),
+    #methodCall(mc) -> {
+      hof = match interner_resolve(gb.interner, mc.method) { #none -> false, n -> is_pure_hof_combinator(n) };
+      (
+        join_child(out, gb, mc.receiver, table, syn_writes, pruned_effectful, is_dead),
+        mc.args,
+        1,
+        hof,
+        gb_resolve_method_callees(gb, eid, mc.method),
+      )
+    },
+    #mutMethodCall(mc) -> {
+      hof = match interner_resolve(gb.interner, mc.method) { #none -> false, n -> is_pure_hof_combinator(n) };
+      (
+        join_child(out, gb, mc.receiver, table, syn_writes, pruned_effectful, is_dead),
+        mc.args,
+        1,
+        hof,
+        gb_resolve_method_callees(gb, eid, mc.method),
+      )
+    },
+    #infixCall(ic) -> {
+      oa = join_child(out, gb, ic.lhs, table, syn_writes, pruned_effectful, is_dead);
+      ob = join_child(oa, gb, ic.rhs, table, syn_writes, pruned_effectful, is_dead);
+      (ob, empty_args, 0, false, gb_resolve_call_callees(gb, eid, #none))
+    },
+    _ -> (out, empty_args, 0, false, []),
+  }
+}
+
+/// Evaluates call, method-call, mutating method-call, or infix-call expression [eid].
+///
+/// ## Params
+/// - [gb]: Active `GraphBuild`.
+/// - [eid]: Call expression handle.
+/// - [expr]: AST `Expr` node.
+/// - [called_params]: Invoked `(node_id, param_idx)` set.
+/// - [solved]: Solved SCC node tables.
+/// - [table]: Partially filled `EffectTable`.
+/// - [syn_writes]: Syntactic write set.
+/// - [pruned_effectful]: Pruned-write expression set.
+/// - [is_dead]: Whether enclosing expression is dead.
+/// - [out]: Seed [ExprEvalOut].
+///
+/// ## Returns
+/// Updated [ExprEvalOut].
+eval_call_expr(
+  gb: GraphBuild,
+  eid: ExprId,
+  expr: Expr,
+  called_params: Set((int, int)),
+  solved: SolvedNodes,
+  table: EffectTable,
+  syn_writes: Set(int),
+  pruned_effectful: Set(int),
+  is_dead: bool,
+  out: ExprEvalOut,
+) -> ExprEvalOut {
+  (o0, args, offset, is_hof, targets) = unpack_call_site(
+    gb,
+    eid,
+    expr,
+    table,
+    syn_writes,
+    pruned_effectful,
+    is_dead,
+    out,
+  );
+  o1 = loop i {
+    initial .acc = o0;
+    while i < args.len;
+    acc' = match args[i] {
+      #outOfBounds -> acc,
+      a -> match a.value {
+        #none -> acc,
+        v -> join_child(acc, gb, v, table, syn_writes, pruned_effectful, is_dead),
+      },
+    };
+  }.acc;
+  o2 = loop i {
+    initial .acc = o1;
+    while i < targets.len;
+    acc' = join_node(acc, solved, targets[i] else #outOfBounds -> 0, is_dead);
+  }.acc;
+  loop pos {
+    initial .acc = o2;
+    while pos < args.len;
+    acc' = match args[pos] {
+      #outOfBounds -> acc,
+      arg -> match arg.value {
+        #none -> acc,
+        val -> {
+          invokes = is_hof
+            || loop j {
+              initial .h = false;
+              while j < targets.len && !h;
+              cn = targets[j] else #outOfBounds -> 0;
+              h' = called_params.contains((cn, gb_match_arg_param_idx(gb, cn, arg, pos + offset)));
+            }.h;
+          if !invokes { acc } else {
+            ats = gb_resolve_callable_targets(gb, val);
+            loop k {
+              initial .a2 = acc;
+              while k < ats.len;
+              a2' = join_node(a2, solved, ats[k] else #outOfBounds -> 0, is_dead);
+            }.a2
+          }
+        },
+      },
+    };
+  }.acc
+}

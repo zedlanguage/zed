@@ -1,0 +1,237 @@
+//! Presburger induction-variable comparison matching and exact constant closed-form evaluation split from
+//! `check.gen.presburger_break` (`design/03-04 §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/gen/presburger_break.rs
+
+import check.gen.boundary_expr.{extract_const_i64};
+
+import check.gen.types.{ClosedFormLen};
+
+import domains.core_num.{floor_div};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.gen.{is_primed_name, primed_base_name};
+
+import syntax.ast.ids.{ExprId};
+
+/// Affine induction variable tracked by Presburger synthesis: `initial var = a; var' = var + step`.
+///
+/// ## Fields
+/// - [start]: Initial value expression (or `#none` when starting at `0`).
+/// - [start_const]: Constant initial value when statically known.
+/// - [step]: Constant non-zero step (`> 0` ascending, `< 0` descending).
+struct InductionVar { start: ExprId | #none, start_const: int | #none, step: int }
+
+/// Evaluates the exact compile-time constant length of [cf], or `#none` when symbolic.
+///
+/// ## Params
+/// - [cf]: `ClosedFormLen`.
+///
+/// ## Returns
+/// Non-negative integer step count or `#none`.
+closed_form_exact_const(cf: ClosedFormLen) -> int | #none {
+  es: [ClosedFormLen] = [];
+  match cf {
+    #exactConst(c) -> c,
+    #maxZero(_, _) -> #none,
+    #domainLen(_) -> #none,
+    #affineCeilDiv(_, sc_opt, _, bc_opt, step, inc_adj, min_steps) -> if step == 0 { #none } else {
+      match sc_opt {
+        #none -> #none,
+        a -> match bc_opt {
+          #none -> #none,
+          b -> {
+            diff = if step > 0 then b - a + inc_adj else a - b + inc_adj;
+            abs_step = if step < 0 then 0 - step else step;
+            raw = if diff <= 0 { 0 } else { floor_div(diff + abs_step - 1, abs_step) else #divByZero -> 0 };
+            if raw >= min_steps then raw else min_steps
+          },
+        },
+      }
+    },
+    #minForms(items) -> {
+      st = loop {
+        initial stack = items;
+        initial .best: int | #none = #none;
+        initial .ok = true;
+        while ok && stack.len > 0;
+        (srest, item) = stack.pop() else #empty -> (es, #exactConst(0));
+        match item {
+          #minForms(sub) -> {
+            stack' = srest ++ sub;
+          },
+          leaf -> match closed_form_exact_const(leaf) {
+            #none -> {
+              ok' = false;
+              stack' = srest;
+            },
+            c -> {
+              best' = match best { #none -> c, p -> if c < p then c else p };
+              stack' = srest;
+            },
+          },
+        };
+      };
+      if st.ok then st.best else #none
+    },
+  }
+}
+
+/// Solves exact equality stop `var == bound_const` (or `var' == bound_const`).
+local match_exact_eq_stop(ind: InductionVar, is_primed_lhs: bool, bound_const: int | #none) -> ClosedFormLen
+  | #none = match ind.start_const {
+  #none -> #none,
+  a -> match bound_const {
+    #none -> #none,
+    b -> {
+      diff = b - a;
+      if !is_primed_lhs && diff == 0 { #exactConst(1) } else {
+        right_dir = ind.step > 0 && diff > 0 || ind.step < 0 && diff < 0;
+        if !right_dir { #none } else {
+          rem = diff mod ind.step else #divByZero -> 1;
+          if rem != 0 { #none } else {
+            steps = (diff div ind.step else #divByZero -> 0) + (if !is_primed_lhs then 1 else 0);
+            if steps >= 0 then #exactConst(steps) else #none
+          }
+        }
+      }
+    },
+  },
+};
+
+/// Matches a normalized Presburger stop comparison `(ind norm_op bound)`.
+///
+/// ## Params
+/// - [ind]: Matched [InductionVar].
+/// - [is_primed_lhs]: `true` when LHS was primed `var'`.
+/// - [bound_expr]: Loop-invariant bound expression.
+/// - [bound_const]: Constant bound value if statically known.
+/// - [norm_op]: Normalized comparison `BinOp`.
+/// - [stop_when_true]: `false` for `while`, `true` for `until`/`break`.
+///
+/// ## Returns
+/// `ClosedFormLen` or `#none`.
+match_presburger_stop_cmp(
+  ind: InductionVar,
+  is_primed_lhs: bool,
+  bound_expr: ExprId,
+  bound_const: int | #none,
+  norm_op: BinOp,
+  stop_when_true: bool,
+) -> ClosedFormLen | #none = if stop_when_true && match norm_op { #eq -> true, _ -> false } {
+  match_exact_eq_stop(ind, is_primed_lhs, bound_const)
+} else {
+  (valid_dir, inc_adj) = if !stop_when_true {
+    match norm_op {
+      #lt -> (ind.step > 0, 0),
+      #le -> (ind.step > 0, 1),
+      #gt -> (ind.step < 0, 0),
+      #ge -> (ind.step < 0, 1),
+      _ -> (false, 0),
+    }
+  } else {
+    match norm_op {
+      #ge -> (ind.step > 0, 0),
+      #gt -> (ind.step > 0, 1),
+      #le -> (ind.step < 0, 0),
+      #lt -> (ind.step < 0, 1),
+      _ -> (false, 0),
+    }
+  };
+  if !valid_dir { #none } else {
+    min_steps = if stop_when_true then 1 else 0;
+    abs_step = if ind.step < 0 then 0 - ind.step else ind.step;
+    adj = if stop_when_true && !is_primed_lhs then inc_adj + abs_step else inc_adj;
+    no_start = match ind.start { #none -> true, _ -> false };
+    start_is_zero = match ind.start_const { #none -> false, v -> v == 0 };
+    if !stop_when_true && no_start && start_is_zero && ind.step == 1 {
+      match bound_const { #none -> #maxZero(bound_expr, adj), bc -> #exactConst(max(bc + adj, 0)) }
+    } else {
+      form = #affineCeilDiv(ind.start, ind.start_const, bound_expr, bound_const, ind.step, adj, min_steps);
+      match closed_form_exact_const(form) { #none -> form, exact -> #exactConst(exact) }
+    }
+  }
+};
+
+/// Returns `(var_sym, is_primed)` when [eid] names an induction variable or its primed form.
+local match_induction_expr(
+  arena: AstArena,
+  interner: StringInterner,
+  eid: ExprId,
+  inductions: Map(int, InductionVar),
+) -> (SymId, bool) | #none = match arena_expr(arena, eid) {
+  #name(sym) -> if inductions.contains(sym.raw) { (sym, false) } else {
+    match is_primed_name(interner, sym) {
+      #none -> #none,
+      base -> if inductions.contains(base.raw) then (base, true) else #none,
+    }
+  },
+  _ -> #none,
+};
+
+/// Returns `true` when [eid] is a loop-invariant constant or outer variable name.
+local is_loop_invariant_bound(
+  arena: AstArena,
+  interner: StringInterner,
+  eid: ExprId,
+  non_invariant: Set(int),
+) -> bool = match extract_const_i64(arena, interner, eid) {
+  #none -> match arena_expr(arena, eid) {
+    #name(s) -> !non_invariant.contains(s.raw)
+      && match primed_base_name(interner, s) { #none -> true, _ -> false },
+    _ -> false,
+  },
+  _ -> true,
+};
+
+/// Matches `(var_sym, is_primed, bound_expr, normalized_op)` on a comparison `lhs op rhs`.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [op]: Comparison `BinOp`.
+/// - [lhs]: Left operand expression.
+/// - [rhs]: Right operand expression.
+/// - [inductions]: Map `SymId.raw -> InductionVar`.
+/// - [non_invariant]: Set of loop-local/state raw `SymId`s.
+///
+/// ## Returns
+/// Normalized comparison tuple or `#none`.
+match_cmp_var_bound(
+  arena: AstArena,
+  interner: StringInterner,
+  op: BinOp,
+  lhs: ExprId,
+  rhs: ExprId,
+  inductions: Map(int, InductionVar),
+  non_invariant: Set(int),
+) -> (SymId, bool, ExprId, BinOp) | #none {
+  flipped: BinOp | #none = match op {
+    #lt -> #gt,
+    #le -> #ge,
+    #gt -> #lt,
+    #ge -> #le,
+    #eq -> #eq,
+    #ne -> #ne,
+    _ -> #none,
+  };
+  match flipped {
+    #none -> #none,
+    fop -> match match_induction_expr(arena, interner, lhs, inductions) {
+      #none -> match match_induction_expr(arena, interner, rhs, inductions) {
+        #none -> #none,
+        (vsym, is_pr) -> if is_loop_invariant_bound(arena, interner, lhs, non_invariant) {
+          (vsym, is_pr, lhs, fop)
+        } else { #none },
+      },
+      (vsym, is_pr) -> if is_loop_invariant_bound(arena, interner, rhs, non_invariant) {
+        (vsym, is_pr, rhs, op)
+      } else { #none },
+    },
+  }
+}

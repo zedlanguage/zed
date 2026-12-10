@@ -1,0 +1,358 @@
+//! Strictly `$O(V + E)` iterative universal backward demand-cone effect-conflict checker
+//! (`E_CONCURRENT_EXTERNAL_EFFECT`) and cancellable parallel-boolean checker (`E_PAR_BOOL_WRITES_EXTERNAL`,
+//! `E_PAR_BOOL_ORDER_DEPENDENT_READ`) (`design/03-02 §2.6`, `design/03-06 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/effects/demand_cone.rs
+
+import check.effects.dead_types.{dead_is_branch_dead};
+
+import check.effects.demand_cone_collect.{rc_step_block_work};
+
+import check.effects.demand_cone_eval.{
+  rc_enter_name_expr,
+  rc_enter_unordered_expr,
+  rc_finish_annotated,
+  rc_finish_branches,
+  rc_finish_unordered,
+};
+
+import check.effects.demand_cone_materialize.{rc_chain_pred_with_cone, rc_join_after_targets_cone};
+
+import check.effects.demand_cone_par.{rc_finish_par_bool};
+
+import check.effects.demand_cone_roots.{collect_region_roots};
+
+import check.effects.demand_cone_state.{extract_after_local_targets};
+
+import check.effects.demand_cone_types.{
+  ChainState,
+  DStep,
+  ExprCone,
+  FinishBlockStep,
+  FinishParBoolStep,
+  RegionChecker,
+  expr_cone_empty,
+  expr_cone_is_empty,
+  region_state_new,
+};
+
+import check.effects.par_bool_diag.{emit_cryptosafe_full_scan_note};
+
+import check.effects.types.{EffectTable};
+
+import check.s3_core.env.{CheckEnv, ResolvedView};
+
+import intern.interner.{StringInterner};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_count, arena_expr_span};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{ParBoolOp};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Schedules a sequential-first expression (`cond` + branches, `lhs` + `rhs`, etc.).
+local schedule_seq_first(
+  first: ExprId,
+  rest: [ExprId],
+  after_pred: ChainState,
+  work: [DStep],
+) -> [DStep] = work.push(#afterSeqFirst(rest, after_pred)).push(#enterExpr(first, after_pred, []));
+
+/// Schedules a `ParBool` expression onto [work].
+local enter_par_bool(
+  rc: RegionChecker,
+  eid: ExprId,
+  op: ParBoolOp,
+  operands: [ExprId],
+  after_pred: ChainState,
+  forced_targets: [int],
+  work: [DStep],
+) -> [DStep] {
+  live = loop i {
+    initial .out: [(int, ExprId)] = [];
+    while i < operands.len;
+    opnd = operands[i] else #outOfBounds -> 0;
+    out' = if !dead_is_branch_dead(rc.effects.dead_branches, opnd) then out.push((i, opnd)) else out;
+  }.out;
+  pred_conf = match after_pred { #conflicted -> true, _ -> false };
+  w1 = work.push(
+    #finishParBool(
+      FinishParBoolStep(par_eid: eid, op:, live_operands: live, forced_targets:, pred_conflicted: pred_conf),
+    ),
+  );
+  loop {
+    initial i = live.len;
+    initial .w = w1;
+    while i > 0;
+    ni = i - 1;
+    (_, opnd) = live[ni] else #outOfBounds -> (0, 0);
+    w' = w.push(#enterExpr(opnd, after_pred, []));
+    i' = ni;
+  }.w
+}
+
+/// Schedules a block expression onto [work].
+local enter_block(
+  rc: RegionChecker,
+  eid: ExprId,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  after_pred: ChainState,
+  work: [DStep],
+) -> [DStep] {
+  has_tail = match tail { #none -> false, _ -> true };
+  w0 = work.push(
+    #finishBlock(
+      FinishBlockStep(
+        block_eid: eid,
+        has_tail:,
+        exposed_start: rc.exposed_binds.len,
+        stmt_eff_start: rc.block_stmt_effects.len,
+      ),
+    ),
+  );
+  w1: [DStep] = match tail { #none -> w0, t -> w0.push(#enterExpr(t, after_pred, [])) };
+  loop {
+    initial i = stmts.len;
+    initial .w: [DStep] = w1;
+    while i > 0;
+    ni = i - 1;
+    w' = w.push(#execBlockStmt(stmts[ni] else #outOfBounds -> 0, after_pred));
+    i' = ni;
+  }.w
+}
+
+/// Dispatches entering a live non-annotated non-lambda expression [eid].
+local dispatch_enter_expr(
+  rc: RegionChecker,
+  eid: ExprId,
+  expr: Expr,
+  pred: ChainState,
+  forced_targets: [int],
+  work: [DStep],
+  vals: [ExprCone],
+) -> (RegionChecker, [DStep], [ExprCone]) = match expr {
+  #parBool(pb) -> (rc, enter_par_bool(rc, eid, pb.op, pb.operands, pred, forced_targets, work), vals),
+  #block(blk) -> (rc, enter_block(rc, eid, blk.stmts, blk.tail, pred, work), vals),
+  #binary(b) -> match b.op {
+    #and -> (rc, schedule_seq_first(b.lhs, [b.rhs], pred, work), vals),
+    #or -> (rc, schedule_seq_first(b.lhs, [b.rhs], pred, work), vals),
+    _ -> rc_enter_unordered_expr(rc, eid, expr, pred, work, vals),
+  },
+  #if(ei) -> {
+    rest = match ei.else_branch { #none -> [ei.then_branch], eb -> [ei.then_branch, eb] };
+    (rc, schedule_seq_first(ei.cond, rest, pred, work), vals)
+  },
+  #match(em) -> {
+    rest = loop i {
+      initial .out: [ExprId] = [];
+      while i < em.arms.len;
+      out' = match em.arms[i] {
+        #outOfBounds -> out,
+        arm -> {
+          o1 = match arm.guard { #none -> out, g -> out.push(g) };
+          o1.push(arm.body)
+        },
+      };
+    }.out;
+    (rc, schedule_seq_first(em.scrutinee, rest, pred, work), vals)
+  },
+  #else(ee) -> {
+    rest = loop i {
+      initial .out: [ExprId] = [];
+      while i < ee.arms.len;
+      out' = match ee.arms[i] { #outOfBounds -> out, a -> out.push(a.body) };
+    }.out;
+    (rc, schedule_seq_first(ee.expr, rest, pred, work), vals)
+  },
+  #name(_) -> {
+    (rc1, v1) = rc_enter_name_expr(rc, eid, pred, vals);
+    (rc1, work, v1)
+  },
+  _ -> rc_enter_unordered_expr(rc, eid, expr, pred, work, vals),
+};
+
+/// Enters an expression [eid], handling dead branches, lambdas, and `@after(...)` annotations.
+local enter_expr(
+  rc: RegionChecker,
+  eid: ExprId,
+  pred: ChainState,
+  forced_targets: [int],
+  work: [DStep],
+  vals: [ExprCone],
+) -> (RegionChecker, [DStep], [ExprCone]) = if dead_is_branch_dead(rc.effects.dead_branches, eid) {
+  (rc, work, vals.push(expr_cone_empty()))
+} else {
+  match arena_expr(rc.ast, eid) {
+    #none -> (rc, work, vals.push(expr_cone_empty())),
+    #lambda(_) -> (rc, work, vals.push(expr_cone_empty())),
+    #annotated(an) -> {
+      span = match arena_expr_span(rc.ast, eid) { #none -> span_synthetic(), s -> s };
+      new_t = extract_after_local_targets(rc.resolved, rc.interner, an.annots, rc.state.local_by_def);
+      (rc1, after_cone) = rc_join_after_targets_cone(rc, span, new_t);
+      next_pred = rc_chain_pred_with_cone(rc1, pred, after_cone);
+      merged_ft = loop i {
+        initial .ft = forced_targets;
+        while i < new_t.len;
+        t = new_t[i] else #outOfBounds -> -1;
+        seen = loop j {
+          initial .h = false;
+          while j < ft.len && !h;
+          h' = (ft[j] else #outOfBounds -> -2) == t;
+        }.h;
+        ft' = if !seen then ft.push(t) else ft;
+      }.ft;
+      w1 = if !expr_cone_is_empty(after_cone) then work.push(#finishAnnotated(span, after_cone)) else work;
+      (rc1, w1.push(#enterExpr(an.expr, next_pred, merged_ft)), vals)
+    },
+    expr -> dispatch_enter_expr(rc, eid, expr, pred, forced_targets, work, vals),
+  }
+};
+
+/// Advances sequential predecessor after evaluating the first branch of a sequential construct.
+local after_seq_first(
+  rc: RegionChecker,
+  rest: [ExprId],
+  after_pred: ChainState,
+  work: [DStep],
+  vals: [ExprCone],
+) -> ([DStep], [ExprCone]) {
+  ec: [ExprCone] = [];
+  (vrest, first_cone) = vals.pop() else #empty -> (ec, expr_cone_empty());
+  next_pred = rc_chain_pred_with_cone(rc, after_pred, first_cone);
+  v1 = vrest.push(first_cone);
+  live = loop i {
+    initial .out: [ExprId] = [];
+    while i < rest.len;
+    e = rest[i] else #outOfBounds -> 0;
+    out' = if !dead_is_branch_dead(rc.effects.dead_branches, e) then out.push(e) else out;
+  }.out;
+  w1 = work.push(#finishBranches(live.len + 1));
+  w2 = loop {
+    initial i = live.len;
+    initial .w = w1;
+    while i > 0;
+    ni = i - 1;
+    w' = w.push(#enterExpr(live[ni] else #outOfBounds -> 0, next_pred, []));
+    i' = ni;
+  }.w;
+  (w2, v1)
+}
+
+/// Runs the iterative demand-cone worklist over a single callable/binding/lambda [root].
+local check_region_root(rc: RegionChecker, root: ExprId) -> RegionChecker {
+  ed: [DStep] = [];
+  loop {
+    initial .c = rc;
+    initial work: [DStep] = [#enterExpr(root, #empty, [])];
+    initial vals: [ExprCone] = [];
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ed, #finishBranches(0));
+    match step {
+      #enterExpr(eid, pred, ft) -> {
+        (c1, w1, v1) = enter_expr(c, eid, pred, ft, wrest, vals);
+        c' = c1;
+        work' = w1;
+        vals' = v1;
+      },
+      #finishAnnotated(sp, ac) -> {
+        (c1, v1) = rc_finish_annotated(c, sp, ac, vals);
+        c' = c1;
+        work' = wrest;
+        vals' = v1;
+      },
+      #finishUnordered(data) -> {
+        (c1, v1) = rc_finish_unordered(c, data, vals);
+        c' = c1;
+        work' = wrest;
+        vals' = v1;
+      },
+      #afterSeqFirst(rest, ap) -> {
+        (w1, v1) = after_seq_first(c, rest, ap, wrest, vals);
+        work' = w1;
+        vals' = v1;
+      },
+      #finishBranches(cnt) -> {
+        (c1, v1) = rc_finish_branches(c, cnt, vals);
+        c' = c1;
+        work' = wrest;
+        vals' = v1;
+      },
+      #finishParBool(data) -> {
+        (c1, v1) = rc_finish_par_bool(c, data, vals);
+        c' = c1;
+        work' = wrest;
+        vals' = v1;
+      },
+      other -> {
+        (c1, w1, v1) = rc_step_block_work(c, other, wrest, vals);
+        c' = c1;
+        work' = w1;
+        vals' = v1;
+      },
+    };
+  }.c
+}
+
+/// Runs the universal `$O(V + E)` backward demand-cone effect-conflict and cancellable `&&&`/`|||` checker.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [effects]: Finalized unit `EffectTable`.
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+/// - [source]: Optional raw source text for verified repairs.
+///
+/// ## Returns
+/// Updated `CheckEnv` carrying any emitted conflict/parallel-boolean/full-scan diagnostics.
+check_unit_demand_cones(
+  env: CheckEnv,
+  effects: EffectTable,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+  source: Utf8String | #none,
+) -> CheckEnv {
+  rr = collect_region_roots(ast, top_decls, resolved);
+  env1 = loop i {
+    initial .e = env;
+    while i < rr.roots.len;
+    root = rr.roots[i] else #outOfBounds -> 0;
+    rc0 = RegionChecker(
+      env: e,
+      effects:,
+      ast:,
+      resolved:,
+      interner:,
+      source:,
+      param0_by_def: rr.param0_by_def,
+      param0_by_method: rr.param0_by_method,
+      state: region_state_new(),
+      exposed_binds: [],
+      block_stmt_effects: [],
+    );
+    rc1 = check_region_root(rc0, root);
+    e' = rc1.env;
+  }.e;
+  n = arena_expr_count(ast);
+  loop raw {
+    initial .e = env1;
+    while raw < n;
+    e' = if effects.cryptosafe_full_scan_par_bools.contains(raw) {
+      match arena_expr(ast, raw) {
+        #parBool(pb) -> {
+          sp = match arena_expr_span(ast, raw) { #none -> span_synthetic(), s -> s };
+          emit_cryptosafe_full_scan_note(e, sp, pb.op)
+        },
+        _ -> e,
+      }
+    } else { e };
+  }.e
+}

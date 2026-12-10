@@ -1,0 +1,314 @@
+//! Receiver target resolution and loose-atom splitting backing recursive `.fold` and regular parameterized
+//! `.map` checking (`R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold/index.rs
+
+import check.rec_fold.index_build.{
+  RecFoldTable,
+  build_unit_type_index,
+  decl_name,
+  decl_type_params,
+  rec_fold_table_new,
+};
+
+import check.rec_fold.types.{RecMapPlan, split_loose_atoms};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, rv_expr_resolution, rv_type_resolution};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_expr, arena_ty};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops_union.{arena_union};
+
+import types.subtype.{is_subtype};
+
+/// Resolved recursive or parameterized declaration metadata for a method receiver.
+///
+/// ## Fields
+/// - [def_id]: Owning declaration `DefId`, or `#none`.
+/// - [name]: Declaration name symbol, or `#none`.
+/// - [scc_idx]: Index into `type_sccs`, or `#none`.
+/// - [concrete_args]: Instantiated `(param_name, semantic_ty)` pairs.
+/// - [from_map_expr]: Preceding `.map` expression handle when directly chained.
+struct ReceiverTarget {
+  def_id: DefId | #none,
+  name: SymId | #none,
+  scc_idx: int | #none,
+  concrete_args: [(SymId, TypeId)],
+  from_map_expr: ExprId | #none,
+}
+
+/// Ensures the lazy per-unit type/declaration index on [table] is populated.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Active `RecFoldTable`.
+/// - [inputs]: Unit `CheckInputs`.
+///
+/// ## Returns
+/// Indexed `RecFoldTable`.
+ensure_rec_fold_indexed(env: CheckEnv, table: RecFoldTable, inputs: CheckInputs) -> RecFoldTable {
+  _ = env;
+  build_unit_type_index(table, inputs)
+}
+
+/// Constructs a [ReceiverTarget] directly from a chained `RecMapPlan`.
+local target_from_map_plan(
+  table: RecFoldTable,
+  expr: ExprId,
+  mp: RecMapPlan,
+) -> ReceiverTarget = ReceiverTarget(
+  def_id: mp.target_def,
+  name: mp.target_name,
+  scc_idx: match table.index.type_scc_by_def.get(mp.target_def.raw) { #notFound -> #none, si -> si },
+  concrete_args: mp.output_type_args,
+  from_map_expr: expr,
+);
+
+/// Finds a user-defined `type` or `struct` declaration referenced by AST type [root].
+local find_user_decl_in_ast_ty(table: RecFoldTable, inputs: CheckInputs, root: int) -> (DefId, DeclId, int)
+  | #none {
+  ei: [int] = [];
+  loop {
+    initial stack: [int] = [root];
+    initial .hit: (DefId, DeclId, int) | #none = #none;
+    while match hit { #none -> true, _ -> false } && stack.len > 0;
+    (srest, tid) = stack.pop() else #empty -> (ei, -1);
+    found: (DefId, DeclId, int) | #none = match rv_type_resolution(inputs.resolved, tid) {
+      #resSingle(d) -> match table.index.decl_by_def.get(d.raw) {
+        #notFound -> #none,
+        decl -> (d, decl, tid),
+      },
+      _ -> #none,
+    };
+    match found {
+      #none -> {
+        stack' = match arena_ty(inputs.ast, tid) { #or(items) -> srest.concat(items), _ -> srest };
+      },
+      ans -> {
+        hit' = ans;
+        stack' = srest;
+      },
+    };
+  }.hit
+}
+
+/// Converts a resolved AST type annotation handle [at] into a [ReceiverTarget].
+local target_from_ast_ty(table: RecFoldTable, inputs: CheckInputs, at: int) -> ReceiverTarget
+  | #none = match find_user_decl_in_ast_ty(table, inputs, at) {
+  #none -> #none,
+  (td, did, _) -> ReceiverTarget(
+    def_id: td,
+    name: decl_name(inputs.ast, did),
+    scc_idx: match table.index.type_scc_by_def.get(td.raw) { #notFound -> #none, si -> si },
+    concrete_args: [],
+    from_map_expr: #none,
+  ),
+};
+
+/// Follows one single-resolved `#name` binding step for [resolve_from_annotated_expr].
+local step_name_receiver(table: RecFoldTable, inputs: CheckInputs, vd: DefId) -> (
+  ExprId | #none,
+  ReceiverTarget | #none,
+) {
+  init_opt: ExprId | #none = match table.index.var_init_expr.get(vd.raw) { #notFound -> #none, ie -> ie };
+  from_init: ReceiverTarget | #none = match init_opt {
+    #none -> #none,
+    ie -> match table.map_plans.get(ie) { #notFound -> #none, mp -> target_from_map_plan(table, ie, mp) },
+  };
+  match from_init {
+    #none -> match table.index.var_ast_ty.get(vd.raw) {
+      #notFound -> (init_opt, #none),
+      at -> (#none, target_from_ast_ty(table, inputs, at)),
+    },
+    tgt -> (#none, tgt),
+  }
+}
+
+/// Resolves receiver target metadata from expression annotations or chained `.map` plans.
+local resolve_from_annotated_expr(
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  recv_expr: ExprId,
+) -> ReceiverTarget | #none {
+  res = loop {
+    initial visited: Set(int) = Set();
+    initial cur = recv_expr;
+    initial .out: ReceiverTarget | #none = #none;
+    initial done = false;
+    while !done && !visited.contains(cur);
+    visited' = visited.insert(cur);
+    match table.map_plans.get(cur) {
+      #notFound -> match arena_expr(inputs.ast, cur) {
+        #block(b) -> match b.tail {
+          #none -> {
+            done' = true;
+          },
+          t -> {
+            cur' = t;
+          },
+        },
+        #name(_) -> match rv_expr_resolution(inputs.resolved, cur) {
+          #resSingle(vd) -> {
+            (nxt, tgt) = step_name_receiver(table, inputs, vd);
+            match tgt {
+              #none -> match nxt {
+                #none -> {
+                  done' = true;
+                },
+                ie -> {
+                  cur' = ie;
+                },
+              },
+              hit -> {
+                done' = true;
+                out' = hit;
+              },
+            };
+          },
+          _ -> {
+            done' = true;
+          },
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+      mp -> {
+        done' = true;
+        out' = target_from_map_plan(table, cur, mp);
+      },
+    };
+  };
+  res.out
+}
+
+/// Resolves the underlying `type`/`struct` declaration, SCC membership, and concrete type arguments of
+/// [recv_expr] / [pure_recv].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Indexed `RecFoldTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [recv_expr]: Optional receiver expression handle.
+/// - [pure_recv]: Pure (atom-stripped) receiver type.
+///
+/// ## Returns
+/// Resolved [ReceiverTarget].
+resolve_receiver_target(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  recv_expr: ExprId | #none,
+  pure_recv: TypeId,
+) -> ReceiverTarget {
+  from_expr: ReceiverTarget | #none = match recv_expr {
+    #none -> #none,
+    re -> resolve_from_annotated_expr(table, inputs, re),
+  };
+  match from_expr {
+    #none -> {
+      def_id: DefId | #none = match table.index.def_by_type_id.get(pure_recv.raw) {
+        #notFound -> match arena_get(env.arena, pure_recv) {
+          #mu(sym_raw, _) -> match sym_raw {
+            #none -> #none,
+            sr -> match table.type_alias_by_name.get(sr) {
+              #notFound -> match table.struct_by_name.get(sr) { #notFound -> #none, sd -> sd },
+              td -> td,
+            },
+          },
+          _ -> #none,
+        },
+        d -> d,
+      };
+      name: SymId | #none = match def_id {
+        #none -> match arena_get(env.arena, pure_recv) {
+          #mu(sr, _) -> match sr { #none -> #none, raw -> SymId(raw:) },
+          _ -> #none,
+        },
+        d -> match table.index.decl_by_def.get(d.raw) {
+          #notFound -> #none,
+          did -> decl_name(inputs.ast, did),
+        },
+      };
+      scc_idx: int | #none = match def_id {
+        #none -> #none,
+        d -> match table.index.type_scc_by_def.get(d.raw) { #notFound -> #none, si -> si },
+      };
+      ReceiverTarget(def_id:, name:, scc_idx:, concrete_args: [], from_map_expr: #none)
+    },
+    t -> t,
+  }
+}
+
+/// Splits loose failure atoms from [recv_ty] while preserving [target]'s data type intact.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [table]: Active `RecFoldTable`.
+/// - [recv_ty]: Full receiver type.
+/// - [target]: Resolved [ReceiverTarget].
+///
+/// ## Returns
+/// Triple `(updated_arena, pure_recv_ty, recv_atoms_ty)`.
+split_receiver_atoms(arena: TypeArena, table: RecFoldTable, recv_ty: TypeId, target: ReceiverTarget) -> (
+  TypeArena,
+  TypeId,
+  TypeId,
+) = match arena_get(arena, recv_ty) {
+  #mu(_, _) -> (arena, recv_ty, arena.never),
+  #union(items) -> {
+    decl_ty: TypeId | #none = match target.def_id {
+      #none -> #none,
+      d -> match table.lowered_aliases.get(d.raw) { #notFound -> #none, t -> t },
+    };
+    sp = loop i {
+      initial .data: [TypeId] = [];
+      initial .atoms: [TypeId] = [];
+      while i < items.len;
+      m = items[i] else #outOfBounds -> arena.never;
+      is_at = match arena_get(arena, m) {
+        #atom(_) -> true,
+        #atomPayload(_, _) -> true,
+        #anyAtom -> true,
+        _ -> false,
+      };
+      is_td = match decl_ty {
+        #none -> false,
+        dt -> match is_subtype(arena, m.raw, dt.raw) { #ok(b) -> b, #refusal(_) -> false },
+      };
+      if is_at && !is_td {
+        atoms' = atoms.push(m);
+      } else {
+        data' = data.push(m);
+      };
+    };
+    rd = arena_union(arena, sp.data);
+    ra = arena_union(rd.arena, sp.atoms);
+    (ra.arena, rd.id, ra.id)
+  },
+  _ -> {
+    decl_ty: TypeId | #none = match target.def_id {
+      #none -> #none,
+      d -> match table.lowered_aliases.get(d.raw) { #notFound -> #none, t -> t },
+    };
+    is_td = match decl_ty {
+      #none -> false,
+      dt -> match is_subtype(arena, recv_ty.raw, dt.raw) { #ok(b) -> b, #refusal(_) -> false },
+    };
+    if is_td then (arena, recv_ty, arena.never) else split_loose_atoms(arena, recv_ty)
+  },
+};
+
+/// Re-exported `rec_fold_table_new` convenience wrapper.
+///
+/// ## Returns
+/// Fresh empty `RecFoldTable`.
+empty_rec_fold_table() -> RecFoldTable = rec_fold_table_new();

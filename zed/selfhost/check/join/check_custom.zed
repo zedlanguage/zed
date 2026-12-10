@@ -1,0 +1,342 @@
+//! Surface call checking for custom `join3` handlers and bidirectional lambda parameter expectations
+//! (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/join/check.rs
+
+import check.join.check_nway.{check_both_handler, parse_region_policy_arg};
+
+import check.join.domain.{check_binary_join3_with_syms};
+
+import check.join.domain_plan.{Join3Plan};
+
+import check.join.helpers.{JoinAtomSyms, is_subtype_sound};
+
+import check.join.policy.{Join3Policy, JoinInput, join3_policy_new, region_policy_eq};
+
+import check.s3_core.coll_shape.{CollShape, extract_collection_shape, split_arg_atoms, wrap_atoms};
+
+import check.s3_core.diag_helpers.{expect_arity_diag, invalid_op_diag};
+
+import check.s3_core.env.{CallSite, CheckEnv, CheckInputs, ResolvedCallArg, check_env_push_diag};
+
+import check.s3_core.order_types.{order_table_set};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import types.arena_ctors.{arena_atom, arena_bounded_morphism, arena_func};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Output of checking a custom 5- or 8-argument `join3` call.
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [plan]: Checked `Join3Plan`, or `#none` on error.
+/// - [has_handlers]: `true` when 8-argument custom closures were supplied.
+/// - [ty]: Result `TypeId`.
+struct CustomJoin3Out { env: CheckEnv, plan: Join3Plan | #none, has_handlers: bool, ty: TypeId }
+
+/// Checks a unary or binary `join3` side callback `(v) -> R` or `(k, v) -> R`.
+local check_side_handler(
+  env: CheckEnv,
+  interner: StringInterner,
+  shape: CollShape,
+  handler: ResolvedCallArg,
+) -> (CheckEnv, TypeId, TypeId) {
+  r_fa = extract_atoms(env.arena, handler.ty);
+  r_pf = without_atoms(r_fa.arena, handler.ty);
+  env0 = env with { arena = r_pf.arena };
+  match arena_get(env0.arena, r_pf.id) {
+    #fnTy(params, ret) -> if params.len == 1 {
+      p0 = params[0] else #outOfBounds -> env0.arena.never;
+      if is_subtype_sound(env0.arena, shape.val, p0) { (env0, r_fa.id, ret) } else {
+        d = invalid_op_diag(
+          env0.arena,
+          interner,
+          handler.span,
+          "join3",
+          [shape.val, p0],
+          "`join3` side handler parameter type mismatch",
+        );
+        (check_env_push_diag(env0, d), r_fa.id, env0.arena.never)
+      }
+    } else if params.len == 2 {
+      p0 = params[0] else #outOfBounds -> env0.arena.never;
+      p1 = params[1] else #outOfBounds -> env0.arena.never;
+      if is_subtype_sound(env0.arena, shape.permission, p0) && is_subtype_sound(env0.arena, shape.val, p1) {
+        (env0, r_fa.id, ret)
+      } else {
+        d = invalid_op_diag(
+          env0.arena,
+          interner,
+          handler.span,
+          "join3",
+          [shape.permission, shape.val],
+          "`join3` side handler parameter type mismatch",
+        );
+        (check_env_push_diag(env0, d), r_fa.id, env0.arena.never)
+      }
+    } else {
+      d = invalid_op_diag(
+        env0.arena,
+        interner,
+        handler.span,
+        "join3",
+        [r_pf.id],
+        "`join3` side handler must be a 1- or 2-argument function",
+      );
+      (check_env_push_diag(env0, d), r_fa.id, env0.arena.never)
+    },
+    _ -> {
+      d = invalid_op_diag(
+        env0.arena,
+        interner,
+        handler.span,
+        "join3",
+        [r_pf.id],
+        "`join3` side handler must be a 1- or 2-argument function",
+      );
+      (check_env_push_diag(env0, d), r_fa.id, env0.arena.never)
+    },
+  }
+}
+
+/// Checks all 3 `(onL, onB, onR)` custom region handlers and returns `(env, val_ty, handler_atoms)`.
+local check_join3_handlers(
+  env: CheckEnv,
+  interner: StringInterner,
+  pol: Join3Policy,
+  sa: CollShape,
+  sb: CollShape,
+  h0: ResolvedCallArg,
+  h1: ResolvedCallArg,
+  h2: ResolvedCallArg,
+) -> (CheckEnv, TypeId, TypeId) {
+  ev0: [TypeId] = [];
+  (e1, v1, a1) = if region_policy_eq(pol.left_only, #keep) {
+    (ec, fa, ret) = check_side_handler(env, interner, sa, h0);
+    (ar_s, ra_ret, pv_ret) = split_arg_atoms(ec.arena, ret);
+    ru = arena_union(ar_s, [fa, ra_ret]);
+    (ec with { arena = ru.arena }, ev0.push(pv_ret), ev0.push(ru.id))
+  } else { (env, ev0, ev0) };
+  (e2, v2, a2) = if region_policy_eq(pol.both, #keep) {
+    bh = check_both_handler(e1, interner, sa, sb, h1);
+    (ar_s, ra_ret, pv_ret) = split_arg_atoms(bh.env.arena, bh.ret_ty);
+    ru = arena_union(ar_s, [bh.fn_atoms, ra_ret]);
+    (bh.env with { arena = ru.arena }, v1.push(pv_ret), a1.push(ru.id))
+  } else { (e1, v1, a1) };
+  (e3, v3, a3) = if region_policy_eq(pol.right_only, #keep) {
+    (ec, fa, ret) = check_side_handler(e2, interner, sb, h2);
+    (ar_s, ra_ret, pv_ret) = split_arg_atoms(ec.arena, ret);
+    ru = arena_union(ar_s, [fa, ra_ret]);
+    (ec with { arena = ru.arena }, v2.push(pv_ret), a2.push(ru.id))
+  } else { (e2, v2, a2) };
+  rv = arena_union(e3.arena, v3);
+  ra = arena_union(rv.arena, a3);
+  (e3 with { arena = ra.arena }, rv.id, ra.id)
+}
+
+/// Finishes an 8-argument `join3` call after the base 3-region plan succeeded.
+local finish_custom_join3_handlers(
+  e3: CheckEnv,
+  atoms: JoinAtomSyms,
+  interner: StringInterner,
+  site: CallSite,
+  pol: Join3Policy,
+  plan: Join3Plan,
+  ar3: TypeArena,
+  pl: TypeId,
+  pr: TypeId,
+  al: TypeId,
+  ar_at: TypeId,
+  args: [ResolvedCallArg],
+) -> CustomJoin3Out {
+  def_arg = ResolvedCallArg(label: #none, ty: ar3.never, span: site.span);
+  rsa = extract_collection_shape(ar3, pl);
+  rsb = extract_collection_shape(rsa.arena, pr);
+  match rsa.shape {
+    #none -> CustomJoin3Out(
+      env: e3 with { arena = rsb.arena },
+      plan: #none,
+      has_handlers: true,
+      ty: rsb.arena.never,
+    ),
+    sa -> match rsb.shape {
+      #none -> CustomJoin3Out(
+        env: e3 with { arena = rsb.arena },
+        plan: #none,
+        has_handlers: true,
+        ty: rsb.arena.never,
+      ),
+      sb -> {
+        h0 = args[5] else #outOfBounds -> def_arg;
+        h1 = args[6] else #outOfBounds -> def_arg;
+        h2 = args[7] else #outOfBounds -> def_arg;
+        (e4, val_ty, h_atoms) = check_join3_handlers(
+          e3 with { arena = rsb.arena },
+          interner,
+          pol,
+          sa,
+          sb,
+          h0,
+          h1,
+          h2,
+        );
+        rm = arena_bounded_morphism(
+          e4.arena,
+          plan.bounds.guarantee,
+          plan.bounds.permission,
+          val_ty,
+          plan.bounds.finite,
+        );
+        (ar_c, core) = if plan.bounds.needs_runtime_assert_empty {
+          rae = arena_atom(rm.arena, atoms.assert_empty.raw);
+          ruc = arena_union(rae.arena, [rm.id, rae.id]);
+          (ruc.arena, ruc.id)
+        } else { (rm.arena, rm.id) };
+        rall = arena_union(ar_c, [al, ar_at, h_atoms]);
+        rw = wrap_atoms(rall.arena, core, rall.id);
+        e5 = e4 with {
+          arena = rw.arena,
+          orders = order_table_set(e4.orders, site.call_id, plan.output_order),
+        };
+        CustomJoin3Out(env: e5, plan:, has_handlers: true, ty: rw.id)
+      },
+    },
+  }
+}
+
+/// Checks a 5- or 8-argument custom `join3` call.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [atoms]: Pre-interned `JoinAtomSyms`.
+/// - [interner]: Shared `StringInterner`.
+/// - [site]: Call site metadata.
+/// - [args]: Resolved arguments.
+///
+/// ## Returns
+/// [CustomJoin3Out].
+check_custom_join3_call(
+  env: CheckEnv,
+  atoms: JoinAtomSyms,
+  interner: StringInterner,
+  site: CallSite,
+  args: [ResolvedCallArg],
+) -> CustomJoin3Out {
+  if args.len != 5 && args.len != 8 {
+    e1 = check_env_push_diag(env, expect_arity_diag("join3", 5, args.len, site.span));
+    CustomJoin3Out(env: e1, plan: #none, has_handlers: false, ty: e1.arena.never)
+  } else {
+    def_arg = ResolvedCallArg(label: #none, ty: env.arena.never, span: site.span);
+    a0 = args[0] else #outOfBounds -> def_arg;
+    a1 = args[1] else #outOfBounds -> def_arg;
+    (e1, p_l) = parse_region_policy_arg(env, interner, args[2] else #outOfBounds -> def_arg);
+    (e2, p_b) = parse_region_policy_arg(e1, interner, args[3] else #outOfBounds -> def_arg);
+    (e3, p_r) = parse_region_policy_arg(e2, interner, args[4] else #outOfBounds -> def_arg);
+    pol = join3_policy_new(p_l, p_b, p_r);
+    (ar1, al, pl) = split_arg_atoms(e3.arena, a0.ty);
+    (ar2, ar_at, pr) = split_arg_atoms(ar1, a1.ty);
+    ji_l = JoinInput(ty: pl, order: #unknown, span: a0.span);
+    ji_r = JoinInput(ty: pr, order: #unknown, span: a1.span);
+    match check_binary_join3_with_syms(ar2, interner, atoms, ji_l, ji_r, pol, site.span) {
+      #rejected(ar3, d) -> {
+        e4 = check_env_push_diag(e3 with { arena = ar3 }, d);
+        CustomJoin3Out(env: e4, plan: #none, has_handlers: false, ty: e4.arena.never)
+      },
+      #checked(ar3, plan) -> if args.len == 5 {
+        ra = arena_union(ar3, [al, ar_at]);
+        rw = wrap_atoms(ra.arena, plan.bounds.result_ty, ra.id);
+        e4 = e3 with {
+          arena = rw.arena,
+          orders = order_table_set(e3.orders, site.call_id, plan.output_order),
+        };
+        CustomJoin3Out(env: e4, plan:, has_handlers: false, ty: rw.id)
+      } else {
+        finish_custom_join3_handlers(e3, atoms, interner, site, pol, plan, ar3, pl, pr, al, ar_at, args)
+      },
+    }
+  }
+}
+
+/// Returns lambda parameter count of call argument `args[idx]`, defaulting to [fallback].
+local arg_lambda_arity_or(
+  inputs: CheckInputs,
+  args: [CallArg],
+  idx: int,
+  fallback: int,
+) -> int = match args[idx] {
+  #outOfBounds -> fallback,
+  a -> match a.value {
+    #none -> fallback,
+    e -> match arena_expr(inputs.ast, e) { #lambda(lm) -> lm.params.len, _ -> fallback },
+  },
+};
+
+/// Computes bidirectional expected lambda parameter types for custom `join3` handlers.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [method_name]: Resolved method name string.
+/// - [recv_ty]: Optional receiver type (`#none` for free `join3` call).
+/// - [args]: Surface call arguments.
+///
+/// ## Returns
+/// Pair `(updated_env, expected_types | #none)`.
+expected_join_method_param_types(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  method_name: Utf8String,
+  recv_ty: TypeId | #none,
+  args: [CallArg],
+) -> (CheckEnv, [TypeId] | #none) {
+  if method_name != "join3" { (env, #none) } else {
+    off: int | #none = match recv_ty {
+      #none -> if args.len == 8 then 1 else #none,
+      _ -> if args.len == 7 then 0 else #none,
+    };
+    match off {
+      #none -> (env, #none),
+      o -> match recv_ty {
+        #none -> (env, #none),
+        lhs_ty -> {
+          rp = without_atoms(env.arena, lhs_ty);
+          cs = extract_collection_shape(rp.arena, rp.id);
+          match cs.shape {
+            #none -> (env with { arena = cs.arena }, #none),
+            sa -> {
+              ar0 = cs.arena;
+              any = ar0.any;
+              l_a = arg_lambda_arity_or(inputs, args, o + 4, 1);
+              b_a = arg_lambda_arity_or(inputs, args, o + 5, 2);
+              r_a = arg_lambda_arity_or(inputs, args, o + 6, 1);
+              r_on_l = arena_func(ar0, if l_a == 2 then [sa.permission, sa.val] else [sa.val], any);
+              r_on_b = arena_func(
+                r_on_l.arena,
+                if b_a == 3 then [sa.permission, sa.val, any] else [sa.val, any],
+                any,
+              );
+              r_on_r = arena_func(r_on_b.arena, if r_a == 2 then [any, any] else [any], any);
+              prefix = loop i {
+                initial .out: [TypeId] = [];
+                while i < o + 4;
+                out' = out.push(any);
+              }.out;
+              out = prefix.push(r_on_l.id).push(r_on_b.id).push(r_on_r.id);
+              (env with { arena = r_on_r.arena }, out)
+            },
+          }
+        },
+      },
+    }
+  }
+}

@@ -1,0 +1,366 @@
+//! `$O(w \log w)` piecewise and push-mode pairwise disjointness verification across sorted intervals, common-
+//! and cross-modulus residues, symbolic split domains, exclusive `if`/`match` arms, and `#assertEmpty`
+//! fallback (`design/03-04 §4.6`).
+//!
+//! Mirrors: crates/zed-check/src/gen/disjoint.rs
+
+import check.gen.boundary_types.{DisjointnessProof, ExclusiveArm, PiecewiseCollision, PiecewiseDomain};
+
+import check.gen.disjoint_cross.{check_symbolic_splits, check_symbolic_vs_residue};
+
+import check.gen.disjoint_horizon.{
+  ResidueEntry,
+  SymEntry,
+  arm_horizon_find_conflict,
+  arm_horizon_insert,
+  arm_horizon_new,
+};
+
+import check.gen.disjoint_mod.{IntervalItem, check_residue_moduli_guarded};
+
+import check.s3_core.lit_eval.{sort_dedup_ints};
+
+import span.types.{Span, span_synthetic};
+
+/// Signed 64-bit bounds matching Rust `i64::MIN` / `i64::MAX` defaults on unbounded residues.
+local I64_MAX = 9223372036854775807;
+
+/// Minimum signed 64-bit integer bound.
+local I64_MIN = -9223372036854775807 - 1;
+
+/// Piecewise or push-mode writer paired with its full enclosing ancestor `if`/`match` branch path.
+///
+/// ## Fields
+/// - [domain]: Target `PiecewiseDomain`.
+/// - [branch_path]: Enclosing ancestor branch-arm path (`[]` if unconditional).
+struct PiecewiseWriter { domain: PiecewiseDomain, branch_path: [ExclusiveArm] }
+
+/// Smallest integer `>= lo` congruent to `rem (mod modulus)`.
+local ceil_congruent(lo: int, rem: int, modulus: int) -> int {
+  r = rem mod modulus else #divByZero -> 0;
+  delta = (r - (lo mod modulus else #divByZero -> 0)) mod modulus else #divByZero -> 0;
+  lo + delta
+}
+
+/// Largest integer `<= hi` congruent to `rem (mod modulus)`.
+local floor_congruent(hi: int, rem: int, modulus: int) -> int {
+  r = rem mod modulus else #divByZero -> 0;
+  delta = ((hi mod modulus else #divByZero -> 0) - r) mod modulus else #divByZero -> 0;
+  hi - delta
+}
+
+/// Sorts `[IntervalItem]` by `(lo, hi)` via iterative `$O(n \log n)` merge sort (`RC=1` safe).
+local sort_intervals(xs: [IntervalItem]) -> [IntervalItem] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    dflt = IntervalItem(lo: 0, hi: 0, span: span_synthetic(), path: []);
+    sorted_in = loop {
+      initial i = 1;
+      initial .ok = true;
+      while ok && i < n;
+      a = xs[i - 1] else #outOfBounds -> dflt;
+      b = xs[i] else #outOfBounds -> dflt;
+      ok' = a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi;
+      i' = i + 1;
+    }.ok;
+    if sorted_in { xs } else {
+      loop {
+        initial .cur = xs;
+        initial w = 1;
+        while w < n;
+        nxt = loop {
+          initial .out: [IntervalItem] = [];
+          initial start = 0;
+          initial i = 0;
+          initial j = min(w, n);
+          initial mid = min(w, n);
+          initial end = min(w * 2, n);
+          while start < n;
+          if i < mid || j < end {
+            if i >= mid {
+              out' = out.push(cur[j] else #outOfBounds -> dflt);
+              j' = j + 1;
+            } else if j >= end {
+              out' = out.push(cur[i] else #outOfBounds -> dflt);
+              i' = i + 1;
+            } else {
+              a = cur[i] else #outOfBounds -> dflt;
+              b = cur[j] else #outOfBounds -> dflt;
+              if a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi {
+                out' = out.push(a);
+                i' = i + 1;
+              } else {
+                out' = out.push(b);
+                j' = j + 1;
+              };
+            };
+          } else {
+            ns = end;
+            start' = ns;
+            i' = ns;
+            mid' = min(ns + w, n);
+            j' = min(ns + w, n);
+            end' = min(ns + w * 2, n);
+          };
+        }.out;
+        cur' = nxt;
+        w' = w * 2;
+      }.cur
+    }
+  }
+}
+
+/// Sorts `[ResidueEntry]` by `(rem, lo, hi)` via iterative `$O(n \log n)` merge sort.
+local sort_res_by_rem(xs: [ResidueEntry]) -> [ResidueEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    dflt = ResidueEntry(rem: 0, lo: 0, hi: 0, span: span_synthetic(), path: []);
+    loop {
+      initial .cur = xs;
+      initial w = 1;
+      while w < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [ResidueEntry] = [];
+        while start < n;
+        mid = min(start + w, n);
+        end = min(start + w * 2, n);
+        out' = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> dflt);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> dflt);
+            i' = i + 1;
+          } else {
+            a = cur[i] else #outOfBounds -> dflt;
+            b = cur[j] else #outOfBounds -> dflt;
+            le = a.rem < b.rem || a.rem == b.rem && (a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi);
+            if le {
+              acc' = acc.push(a);
+              i' = i + 1;
+            } else {
+              acc' = acc.push(b);
+              j' = j + 1;
+            };
+          };
+        }.acc;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Sweeps sorted intervals for pairwise non-exclusive overlaps in `$O(w \log w)`.
+local sweep_intervals(intervals0: [IntervalItem], collisions: [PiecewiseCollision]) -> (
+  [IntervalItem],
+  [PiecewiseCollision],
+) = if intervals0.len < 2 { (intervals0, collisions) } else {
+  intervals = sort_intervals(intervals0);
+  dflt = IntervalItem(lo: 0, hi: 0, span: span_synthetic(), path: []);
+  iv0 = intervals[0] else #outOfBounds -> dflt;
+  cols = loop {
+    initial i = 1;
+    initial h = arm_horizon_insert(arm_horizon_new(), iv0.path, iv0.hi, 0, iv0.span);
+    initial .cs = collisions;
+    while i < intervals.len;
+    cur = intervals[i] else #outOfBounds -> dflt;
+    cs' = match arm_horizon_find_conflict(h, cur.lo, cur.path) {
+      #none -> cs,
+      (_, sp1) -> cs.push(PiecewiseCollision(first_span: sp1, second_span: cur.span, witness: cur.lo)),
+    };
+    h' = arm_horizon_insert(h, cur.path, cur.hi, i, cur.span);
+    i' = i + 1;
+  }.cs;
+  (intervals, cols)
+};
+
+/// Sweeps same-modulus residue buckets in `$O(w \log w)`.
+local sweep_residues(mods: [int], by_mod0: Map(int, [ResidueEntry]), collisions: [PiecewiseCollision]) -> (
+  Map(int, [ResidueEntry]),
+  [PiecewiseCollision],
+) {
+  er: [ResidueEntry] = [];
+  dflt = ResidueEntry(rem: 0, lo: 0, hi: 0, span: span_synthetic(), path: []);
+  res = loop mi {
+    initial .bm = by_mod0;
+    initial .cols = collisions;
+    while mi < mods.len;
+    m = mods[mi] else #outOfBounds -> 0;
+    entries0 = bm.get(m) else #notFound -> er;
+    if entries0.len >= 2 {
+      entries = sort_res_by_rem(entries0);
+      bm' = bm.set(m, entries);
+      e0 = entries[0] else #outOfBounds -> dflt;
+      cols' = loop {
+        initial i = 1;
+        initial cur_rem = e0.rem;
+        initial h = arm_horizon_insert(arm_horizon_new(), e0.path, e0.hi, 0, e0.span);
+        initial .cs = cols;
+        while i < entries.len;
+        cur = entries[i] else #outOfBounds -> dflt;
+        if cur.rem != cur_rem {
+          cur_rem' = cur.rem;
+          h' = arm_horizon_insert(arm_horizon_new(), cur.path, cur.hi, i, cur.span);
+        } else {
+          cs' = match arm_horizon_find_conflict(h, cur.lo, cur.path) {
+            #none -> cs,
+            (_, sp1) -> cs.push(PiecewiseCollision(first_span: sp1, second_span: cur.span, witness: cur.lo)),
+          };
+          h' = arm_horizon_insert(h, cur.path, cur.hi, i, cur.span);
+        };
+        i' = i + 1;
+      }.cs;
+    };
+  };
+  (res.bm, res.cols)
+}
+
+/// Collects `#assertEmpty` obligations between arbitrary writers and all other writer classes.
+local collect_arbitrary_obligations(
+  arbitraries: [(Span, [ExclusiveArm])],
+  intervals: [IntervalItem],
+  mods: [int],
+  residues: Map(int, [ResidueEntry]),
+  symbolics: [SymEntry],
+) -> [(Span, Span)] = if arbitraries.len == 0 { [] } else {
+  iv_h = loop i {
+    initial .h = arm_horizon_new();
+    while i < intervals.len;
+    h' = match intervals[i] { #outOfBounds -> h, iv -> arm_horizon_insert(h, iv.path, 1, i, iv.span) };
+  }.h;
+  er: [ResidueEntry] = [];
+  res_h = loop mi {
+    initial .h = arm_horizon_new();
+    initial ridx = 0;
+    while mi < mods.len;
+    entries = residues.get(mods[mi] else #outOfBounds -> 0) else #notFound -> er;
+    sub = loop j {
+      initial .hz = h;
+      initial .ri = ridx;
+      while j < entries.len;
+      (hz', ri') = match entries[j] {
+        #outOfBounds -> (hz, ri),
+        re -> (arm_horizon_insert(hz, re.path, 1, ri, re.span), ri + 1),
+      };
+    };
+    h' = sub.hz;
+    ridx' = sub.ri;
+  }.h;
+  sym_h = loop i {
+    initial .h = arm_horizon_new();
+    while i < symbolics.len;
+    h' = match symbolics[i] { #outOfBounds -> h, s -> arm_horizon_insert(h, s.path, 1, i, s.span) };
+  }.h;
+  loop i {
+    initial .out: [(Span, Span)] = [];
+    initial arb_h = arm_horizon_new();
+    while i < arbitraries.len;
+    (sa, pa) = arbitraries[i] else #outOfBounds -> (span_synthetic(), []);
+    o1 = match arm_horizon_find_conflict(arb_h, 0, pa) { #none -> out, (_, sp1) -> out.push((sp1, sa)) };
+    o2 = match arm_horizon_find_conflict(iv_h, 0, pa) { #none -> o1, (_, sp1) -> o1.push((sa, sp1)) };
+    o3 = match arm_horizon_find_conflict(res_h, 0, pa) { #none -> o2, (_, sp1) -> o2.push((sa, sp1)) };
+    out' = match arm_horizon_find_conflict(sym_h, 0, pa) { #none -> o3, (_, sp1) -> o3.push((sa, sp1)) };
+    arb_h' = arm_horizon_insert(arb_h, pa, 1, i, sa);
+  }.out
+};
+
+/// Verifies pairwise disjointness of `w` writers guarded by full ancestor branch paths in `$O(w \log w)`.
+///
+/// ## Params
+/// - [writers]: List of [PiecewiseWriter] records.
+/// - [has_reducer]: `true` when arbitrated by `with reducer(...)`.
+///
+/// ## Returns
+/// `DisjointnessProof`.
+check_piecewise_disjointness_paths(
+  writers: [PiecewiseWriter],
+  has_reducer: bool,
+) -> DisjointnessProof = if has_reducer { #arbitratedByReducer } else if writers.len < 2 { #disjoint } else {
+  er: [ResidueEntry] = [];
+  part = loop i {
+    initial .ivs: [IntervalItem] = [];
+    initial .res: Map(int, [ResidueEntry]) = Map();
+    initial .mod_keys: [int] = [];
+    initial .syms: [SymEntry] = [];
+    initial .arbs: [(Span, [ExclusiveArm])] = [];
+    while i < writers.len;
+    (ivs', res', mod_keys', syms', arbs') = match writers[i] {
+      #outOfBounds -> (ivs, res, mod_keys, syms, arbs),
+      w -> match w.domain {
+        #interval(lo, hi, sp, _) -> if lo <= hi {
+          (ivs.push(IntervalItem(lo:, hi:, span: sp, path: w.branch_path)), res, mod_keys, syms, arbs)
+        } else { (ivs, res, mod_keys, syms, arbs) },
+        #residue(modulus, rem, lo_opt, hi_opt, sp, _) -> if modulus > 0 {
+          nrem = rem mod modulus;
+          elo = match lo_opt { #none -> I64_MIN, v -> v };
+          ehi = match hi_opt { #none -> I64_MAX, v -> v };
+          first = ceil_congruent(elo, nrem, modulus);
+          last = floor_congruent(ehi, nrem, modulus);
+          if first <= last && first >= I64_MIN && last <= I64_MAX {
+            cur = res.get(modulus) else #notFound -> er;
+            mk1 = if cur.len == 0 then mod_keys.push(modulus) else mod_keys;
+            res1 = res.set(
+              modulus,
+              cur.push(ResidueEntry(rem: nrem, lo: first, hi: last, span: sp, path: w.branch_path)),
+            );
+            (ivs, res1, mk1, syms, arbs)
+          } else { (ivs, res, mod_keys, syms, arbs) }
+        } else { (ivs, res, mod_keys, syms, arbs.push((sp, w.branch_path))) },
+        #symbolicSplit(lo_sym, lo_off, hi_sym, hi_off, sp, _) -> (
+          ivs,
+          res,
+          mod_keys,
+          syms.push(SymEntry(lo_sym:, lo_off:, hi_sym:, hi_off:, span: sp, path: w.branch_path)),
+          arbs,
+        ),
+        #arbitrary(sp, _) -> (ivs, res, mod_keys, syms, arbs.push((sp, w.branch_path))),
+      },
+    };
+  };
+  mods = sort_dedup_ints(part.mod_keys);
+  (ivs_s, c1) = sweep_intervals(part.ivs, []);
+  (res_s, c2) = sweep_residues(mods, part.res, c1);
+  (c3, ob1) = check_residue_moduli_guarded(ivs_s, mods, res_s, c2, []);
+  c4 = check_symbolic_splits(part.syms, ivs_s, c3);
+  if c4.len > 0 { #collision(c4) } else {
+    ob2 = ob1 ++ collect_arbitrary_obligations(part.arbs, ivs_s, mods, res_s, part.syms);
+    ob3 = check_symbolic_vs_residue(part.syms, mods, res_s, ob2);
+    if ob3.len > 0 then #requiresAssertEmpty(ob3) else #disjoint
+  }
+};
+
+/// Verifies pairwise disjointness of `w` single-arm piecewise/push target domains in `$O(w \log w)`.
+///
+/// ## Params
+/// - [pieces]: List of `PiecewiseDomain` values.
+/// - [has_reducer]: `true` when arbitrated by `with reducer(...)`.
+///
+/// ## Returns
+/// `DisjointnessProof`.
+check_piecewise_disjointness(pieces: [PiecewiseDomain], has_reducer: bool) -> DisjointnessProof {
+  writers = loop i {
+    initial .out: [PiecewiseWriter] = [];
+    while i < pieces.len;
+    out' = match pieces[i] {
+      #outOfBounds -> out,
+      d -> {
+        arm: ExclusiveArm | #none = match d {
+          #interval(_, _, _, a) -> a,
+          #residue(_, _, _, _, _, a) -> a,
+          #symbolicSplit(_, _, _, _, _, a) -> a,
+          #arbitrary(_, a) -> a,
+        };
+        bp: [ExclusiveArm] = match arm { #none -> [], a -> [a] };
+        out.push(PiecewiseWriter(domain: d, branch_path: bp))
+      },
+    };
+  }.out;
+  check_piecewise_disjointness_paths(writers, has_reducer)
+}

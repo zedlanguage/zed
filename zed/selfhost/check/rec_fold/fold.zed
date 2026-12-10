@@ -1,0 +1,310 @@
+//! Structural recursive `.fold(alg)` and mutual `.fold(Expr: fe, Stmt: fs)` checking (`design/04-01 §5.3`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold/fold.rs
+
+import check.rec_fold.fold_match.{
+  ExtractedAlg,
+  MemberSlot,
+  collect_scc_members,
+  extract_all_algebras,
+  match_member_algebras,
+  sym_or,
+  verify_fold_eligibility,
+};
+
+import check.rec_fold.index.{ReceiverTarget};
+
+import check.rec_fold.index_build.{RecFoldTable};
+
+import check.rec_fold.layer.{compute_member_layer};
+
+import check.rec_fold.types.{
+  E_REC_FOLD_ALG_MISMATCH,
+  E_REC_FOLD_INELIGIBLE,
+  RecFoldMemberAlg,
+  RecFoldPlan,
+  union_with_atoms,
+};
+
+import check.s3_core.env.{CallSite, CheckEnv, CheckInputs, ResolvedCallArg, check_env_push_diag};
+
+import diag.model.{diag_error};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+import types.print.{format_type};
+
+import types.subtype.{is_subtype};
+
+/// Output of [check_rec_fold].
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [table]: Updated `RecFoldTable`.
+/// - [ty]: Final return type of `.fold(...)`.
+struct RecFoldOut { env: CheckEnv, table: RecFoldTable, ty: TypeId }
+
+/// Emits an `E_REC_FOLD_ALG_MISMATCH` diagnostic when an algebra does not accept its layer.
+local emit_alg_mismatch(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  member: MemberSlot,
+  layer_full: TypeId,
+  param_ty: TypeId,
+  span: Span,
+) -> CheckEnv {
+  mname = sym_or(inputs, member.name, "recursive type");
+  es = format_type(env.arena, inputs.interner, layer_full.raw);
+  fs = format_type(env.arena, inputs.interner, param_ty.raw);
+  msg = "`.fold` algebra for `"
+    ++ mname
+    ++ "` expects layer `"
+    ++ es
+    ++ "`, but algebra parameter accepts only `"
+    ++ fs
+    ++ "`";
+  check_env_push_diag(env, diag_error(E_REC_FOLD_ALG_MISMATCH, span, msg))
+}
+
+/// Extracts `(full_results, pure_results, member_defs)` arrays for layer verification.
+local collect_layer_inputs(arena_never: TypeId, members: [MemberSlot], extracted: [ExtractedAlg]) -> (
+  [TypeId],
+  [TypeId],
+  [DefId | #none],
+) {
+  full_res = loop i {
+    initial .out: [TypeId] = [];
+    while i < extracted.len;
+    out' = out.push(match extracted[i] { #outOfBounds -> arena_never, a -> a.ret_ty });
+  }.out;
+  pure_res = loop i {
+    initial .out: [TypeId] = [];
+    while i < extracted.len;
+    out' = out.push(match extracted[i] { #outOfBounds -> arena_never, a -> a.pure_ret_ty });
+  }.out;
+  mdefs = loop i {
+    initial .out: [DefId | #none] = [];
+    while i < members.len;
+    out' = out.push(match members[i] { #outOfBounds -> #none, m -> m.def_id });
+  }.out;
+  (full_res, pure_res, mdefs)
+}
+
+/// Verifies `layer(Member, R) <: alg_param_ty` for every SCC member and collects bubbled atoms.
+local verify_member_layers(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  target: ReceiverTarget,
+  members: [MemberSlot],
+  extracted: [ExtractedAlg],
+  call_args: [ResolvedCallArg],
+  recv_atoms: TypeId,
+  pure_recv: TypeId,
+) -> (CheckEnv, [RecFoldMemberAlg] | #none, [TypeId], bool) {
+  (full_res, pure_res, mdefs) = collect_layer_inputs(env.arena.never, members, extracted);
+  st = loop i {
+    initial .e = env;
+    initial .algs: [RecFoldMemberAlg] = [];
+    initial .all_at: [TypeId] = [recv_atoms];
+    initial .ret_at: [TypeId] = [];
+    initial .any_fail = !type_id_eq(recv_atoms, env.arena.never);
+    initial .any_pure = false;
+    initial .ok = true;
+    while ok && i < members.len;
+    m = members[i] else #outOfBounds -> MemberSlot(def_id: #none, name: #none);
+    match extracted[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      alg -> {
+        (e1, layer_full) = compute_member_layer(e, table, inputs, target, mdefs, i, full_res, pure_recv);
+        (e2, layer_pure) = compute_member_layer(e1, table, inputs, target, mdefs, i, pure_res, pure_recv);
+        acc_full = match is_subtype(e2.arena, layer_full.raw, alg.param_ty.raw) {
+          #ok(b) -> b,
+          #refusal(_) -> false,
+        };
+        acc_pure = !acc_full
+          && match is_subtype(e2.arena, layer_pure.raw, alg.param_ty.raw) {
+            #ok(b) -> b,
+            #refusal(_) -> false,
+          };
+        if !acc_full && !acc_pure {
+          asp = match call_args[alg.arg_idx] { #outOfBounds -> span_synthetic(), a -> a.span };
+          e' = emit_alg_mismatch(e2, inputs, m, layer_full, alg.param_ty, asp);
+          ok' = false;
+        } else {
+          e' = e2;
+          if acc_pure {
+            any_pure' = true;
+          };
+          if !type_id_eq(alg.alg_atoms, e2.arena.never) || !type_id_eq(alg.ret_atoms, e2.arena.never) {
+            any_fail' = true;
+          };
+          if !type_id_eq(alg.alg_atoms, e2.arena.never) {
+            all_at' = all_at.push(alg.alg_atoms);
+          };
+          if !type_id_eq(alg.ret_atoms, e2.arena.never) {
+            ret_at' = ret_at.push(alg.ret_atoms);
+          };
+          chosen = if acc_full then layer_full else layer_pure;
+          algs' = algs.push(
+            RecFoldMemberAlg(
+              def_id: m.def_id,
+              name: m.name,
+              layer_ty: chosen,
+              alg_param_ty: alg.param_ty,
+              result_ty: alg.ret_ty,
+            ),
+          );
+        };
+      },
+    };
+  };
+  final_atoms = if st.any_pure then st.all_at.concat(st.ret_at) else st.all_at;
+  if st.ok then (st.e, st.algs, final_atoms, st.any_fail) else (st.e, #none, final_atoms, st.any_fail)
+}
+
+/// Finds target slot index inside [members] for optional `target.def_id`.
+local find_target_slot(members: [MemberSlot], target_def: DefId | #none) -> int = match target_def {
+  #none -> 0,
+  td -> loop k {
+    initial .hit = 0;
+    initial found = false;
+    while !found && k < members.len;
+    is_m = match members[k] {
+      #outOfBounds -> false,
+      m -> match m.def_id { #none -> false, d -> d.raw == td.raw },
+    };
+    if is_m {
+      hit' = k;
+      found' = true;
+    };
+  }.hit,
+};
+
+/// Finalizes a checked `.fold` plan after algebra extraction succeeded.
+local finish_rec_fold(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  site: CallSite,
+  target: ReceiverTarget,
+  members: [MemberSlot],
+  extracted: [ExtractedAlg],
+  call_args: [ResolvedCallArg],
+  recv_atoms: TypeId,
+  pure_recv: TypeId,
+) -> RecFoldOut {
+  target_slot = find_target_slot(members, target.def_id);
+  (e3, malgs_opt, all_atoms, any_fail) = verify_member_layers(
+    env,
+    table,
+    inputs,
+    target,
+    members,
+    extracted,
+    call_args,
+    recv_atoms,
+    pure_recv,
+  );
+  match malgs_opt {
+    #none -> RecFoldOut(env: e3, table:, ty: recv_atoms),
+    member_algs -> {
+      target_ret = match extracted[target_slot] { #outOfBounds -> e3.arena.never, ex -> ex.ret_ty };
+      rb = arena_union(e3.arena, all_atoms);
+      (ar_f, final_ret) = union_with_atoms(rb.arena, target_ret, rb.id);
+      scc_members = loop i {
+        initial .out: [DefId] = [];
+        while i < members.len;
+        out' = match members[i] {
+          #outOfBounds -> out,
+          m -> match m.def_id { #none -> out, d -> out.push(d) },
+        };
+      }.out;
+      plan = RecFoldPlan(
+        target_def: target.def_id,
+        target_name: target.name,
+        scc_members:,
+        member_algs:,
+        result_ty: final_ret,
+        structurally_terminating: true,
+        parallel_independent_children: !any_fail,
+        fused_from_map: target.from_map_expr,
+        span: site.span,
+      );
+      t1 = table with { fold_plans = table.fold_plans.set(site.call_id, plan) };
+      RecFoldOut(env: e3 with { arena = ar_f }, table: t1, ty: final_ret)
+    },
+  }
+}
+
+/// Checks single or mutually recursive `.fold(...)` on a recursive receiver.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Indexed `RecFoldTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [site]: Call site metadata.
+/// - [target]: Resolved `ReceiverTarget`.
+/// - [args]: Resolved arguments (index 0 is receiver).
+/// - [recv_atoms]: Loose atoms stripped from receiver.
+/// - [pure_recv]: Pure receiver type.
+///
+/// ## Returns
+/// [RecFoldOut].
+check_rec_fold(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  site: CallSite,
+  target: ReceiverTarget,
+  args: [ResolvedCallArg],
+  recv_atoms: TypeId,
+  pure_recv: TypeId,
+) -> RecFoldOut {
+  match verify_fold_eligibility(env, table, inputs, target, pure_recv) {
+    #none -> {
+      members = collect_scc_members(table, inputs, target);
+      def_a = ResolvedCallArg(label: #none, ty: env.arena.never, span: site.span);
+      call_args = loop i {
+        initial .out: [ResolvedCallArg] = [];
+        while i + 1 < args.len;
+        out' = out.push(args[i + 1] else #outOfBounds -> def_a);
+      }.out;
+      (e1, matched_opt) = match_member_algebras(env, inputs, site.span, members, call_args);
+      match matched_opt {
+        #none -> RecFoldOut(env: e1, table:, ty: recv_atoms),
+        matched -> {
+          (e2, ext_opt) = extract_all_algebras(e1, inputs, members, call_args, matched);
+          match ext_opt {
+            #none -> RecFoldOut(env: e2, table:, ty: recv_atoms),
+            extracted -> finish_rec_fold(
+              e2,
+              table,
+              inputs,
+              site,
+              target,
+              members,
+              extracted,
+              call_args,
+              recv_atoms,
+              pure_recv,
+            ),
+          }
+        },
+      }
+    },
+    reason -> RecFoldOut(
+      env: check_env_push_diag(env, diag_error(E_REC_FOLD_INELIGIBLE, site.span, reason)),
+      table:,
+      ty: recv_atoms,
+    ),
+  }
+}

@@ -1,0 +1,372 @@
+//! Direct own-effect attribution (separating a node's own port/callee effect from effects inherited from
+//! arguments) for `effects.demand_cone`.
+//!
+//! Mirrors: crates/zed-check/src/effects/demand_cone_own.rs
+
+import check.effects.demand_cone_keys.{extract_const_key_sym};
+
+import check.effects.demand_cone_types.{OwnEffectSpec, RegionChecker};
+
+import check.effects.direct_pure.{
+  builtin_call_effect_detail,
+  is_builtin_or_unresolved_callee,
+  is_pure_hof_combinator,
+};
+
+import check.effects.types.{FactSummary, et_def_fact_summary, et_expr_fact_summary, et_lambda_fact_summary};
+
+import check.s3_core.env.{rv_def, rv_expr_resolution, rv_overload_candidates};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Extracts a constant key literal symbol from the 0th ordered or named key argument of [args].
+local extract_key_arg(
+  rc: RegionChecker,
+  callee_def: #none | #some(DefId),
+  method: #none | #some(SymId),
+  args: [CallArg],
+) -> SymId | #none = if args.len == 0 { #none } else {
+  match args[0] {
+    #outOfBounds -> #none,
+    first -> match first.label {
+      #none -> match first.value { #none -> #none, v -> extract_const_key_sym(rc.ast, v) },
+      _ -> {
+        p0: SymId | #none = match callee_def {
+          #none -> match method {
+            #none -> #none,
+            #some(m) -> rc.param0_by_method.get(m.raw) else #notFound -> #none,
+          },
+          #some(d) -> match rc.param0_by_def.get(d.raw) {
+            #notFound -> match method {
+              #none -> #none,
+              #some(m) -> rc.param0_by_method.get(m.raw) else #notFound -> #none,
+            },
+            s -> s,
+          },
+        };
+        match p0 {
+          #none -> #none,
+          kname -> loop i {
+            initial .found: SymId | #none = #none;
+            while i < args.len && match found { #none -> true, _ -> false };
+            found' = match args[i] {
+              #outOfBounds -> #none,
+              a -> match a.label {
+                #none -> #none,
+                lbl -> if lbl.raw == kname.raw {
+                  match a.value { #none -> #none, v -> extract_const_key_sym(rc.ast, v) }
+                } else { #none },
+              },
+            };
+          }.found,
+        }
+      },
+    },
+  }
+};
+
+/// Fallback built-in effect detail when callee is unresolved or prelude.
+local builtin_callee_fallback(rc: RegionChecker, ce: ExprId) -> (
+  bool,
+  bool,
+  bool,
+  DefId | #none,
+) = match arena_expr(rc.ast, ce) {
+  #name(sym) -> match interner_resolve(rc.interner, sym) {
+    #none -> (false, false, false, #none),
+    name -> {
+      d = builtin_call_effect_detail(name);
+      (d.effects.writes_external, d.writes_non_keypath, d.reads_order_dep, #none)
+    },
+  },
+  _ -> (false, false, false, #none),
+};
+
+/// Resolves direct callee effect summary `(writes, non_kp, order_dep, target_def)` for a call.
+local callee_target_effects(rc: RegionChecker, call_id: ExprId, callee: ExprId | #none) -> (
+  bool,
+  bool,
+  bool,
+  DefId | #none,
+) {
+  sel_non_prelude: DefId | #none = match rc.env.selected_calls.get(call_id) {
+    #notFound -> #none,
+    def_id -> match rv_def(rc.resolved, def_id) {
+      #none -> def_id,
+      info -> match info.kind { #dkPrelude(_) -> #none, _ -> def_id },
+    },
+  };
+  match sel_non_prelude {
+    #none -> match callee {
+      #none -> (false, false, false, #none),
+      ce -> match arena_expr(rc.ast, ce) {
+        #lambda(_) -> {
+          f = et_lambda_fact_summary(rc.effects, ce);
+          (f.effects.writes_external, f.writes_non_keypath_external, f.reads_order_dependent_external, #none)
+        },
+        _ -> match rv_expr_resolution(rc.resolved, ce) {
+          #resSingle(def_id) -> if !is_builtin_or_unresolved_callee(rc.resolved, ce) {
+            f = et_def_fact_summary(rc.effects, def_id);
+            (
+              f.effects.writes_external,
+              f.writes_non_keypath_external,
+              f.reads_order_dependent_external,
+              def_id,
+            )
+          } else { builtin_callee_fallback(rc, ce) },
+          #resOverload(set_id) -> {
+            cands = rv_overload_candidates(rc.resolved, set_id);
+            res = loop i {
+              initial .w = false;
+              initial .nk = false;
+              initial .od = false;
+              while i < cands.len;
+              f = et_def_fact_summary(rc.effects, DefId(raw: cands[i] else #outOfBounds -> -1));
+              w' = w || f.effects.writes_external;
+              nk' = nk || f.writes_non_keypath_external;
+              od' = od || f.reads_order_dependent_external;
+            };
+            (res.w, res.nk, res.od, #none)
+          },
+          _ -> builtin_callee_fallback(rc, ce),
+        },
+      },
+    },
+    def_id -> {
+      f = et_def_fact_summary(rc.effects, def_id);
+      (f.effects.writes_external, f.writes_non_keypath_external, f.reads_order_dependent_external, def_id)
+    },
+  }
+}
+
+/// Returns `true` when `(callee, method)` invokes a built-in pure HOF combinator.
+local is_hof_invocation(rc: RegionChecker, callee: ExprId | #none, method: #none | #some(SymId)) -> bool {
+  by_m = match method {
+    #none -> false,
+    #some(m) -> match interner_resolve(rc.interner, m) { #none -> false, n -> is_pure_hof_combinator(n) },
+  };
+  if by_m { true } else {
+    match callee {
+      #none -> false,
+      c -> match arena_expr(rc.ast, c) {
+        #name(s) -> is_builtin_or_unresolved_callee(rc.resolved, c)
+          && match interner_resolve(rc.interner, s) { #none -> false, n -> is_pure_hof_combinator(n) },
+        _ -> false,
+      },
+    }
+  }
+}
+
+/// Joins external effects of callback arguments passed to a pure HOF combinator.
+local hof_callback_effects(rc: RegionChecker, args: [CallArg]) -> (bool, bool, bool) {
+  res = loop i {
+    initial .w = false;
+    initial .nk = false;
+    initial .od = false;
+    while i < args.len;
+    (w', nk', od') = match args[i] {
+      #outOfBounds -> (w, nk, od),
+      arg -> match arg.value {
+        #none -> (w, nk, od),
+        v -> match arena_expr(rc.ast, v) {
+          #lambda(_) -> {
+            f = et_lambda_fact_summary(rc.effects, v);
+            (
+              w || f.effects.writes_external,
+              nk || f.writes_non_keypath_external,
+              od || f.reads_order_dependent_external,
+            )
+          },
+          _ -> match rv_expr_resolution(rc.resolved, v) {
+            #resSingle(d) -> {
+              f = et_def_fact_summary(rc.effects, d);
+              (
+                w || f.effects.writes_external,
+                nk || f.writes_non_keypath_external,
+                od || f.reads_order_dependent_external,
+              )
+            },
+            _ -> (w, nk, od),
+          },
+        },
+      },
+    };
+  };
+  (res.w, res.nk, res.od)
+}
+
+/// Computes own-effect spec for a call or method call.
+local call_own_effect(
+  rc: RegionChecker,
+  call_id: ExprId,
+  callee: ExprId | #none,
+  method: #none | #some(SymId),
+  args: [CallArg],
+) -> OwnEffectSpec | #none {
+  (w0, nk0, od0, target_def) = callee_target_effects(rc, call_id, callee);
+  (w, nk, od) = if is_hof_invocation(rc, callee, method) {
+    (hw, hnk, ho) = hof_callback_effects(rc, args);
+    (w0 || hw, nk0 || hnk, od0 || ho)
+  } else { (w0, nk0, od0) };
+  if !w && !od { #none } else {
+    dk: (DefId, bool, SymId | #none) | #none = match target_def {
+      #none -> #none,
+      def_id -> match rc.effects.port_commutes.get(def_id.raw) {
+        #distinctKeys -> (def_id, w, extract_key_arg(rc, #some(def_id), method, args)),
+        _ -> #none,
+      },
+    };
+    OwnEffectSpec(writes_external: w, writes_non_keypath: nk, reads_order_dep: od, distinct_key: dk)
+  }
+}
+
+/// Applies receiver port commutation facets to [spec].
+local apply_receiver_commute_policy(
+  rc: RegionChecker,
+  receiver: ExprId,
+  callee_def: #none | #some(DefId),
+  method: SymId,
+  args: [CallArg],
+  spec: OwnEffectSpec,
+) -> OwnEffectSpec = match rv_expr_resolution(rc.resolved, receiver) {
+  #resSingle(def_id) -> match rc.effects.port_commutes.get(def_id.raw) {
+    #notFound -> spec,
+    #all -> spec with { writes_non_keypath = false, reads_order_dep = false },
+    #keypath -> spec with { writes_non_keypath = false },
+    #interchangeable -> spec with { reads_order_dep = false },
+    #distinctKeys -> {
+      key = extract_key_arg(rc, callee_def, #some(method), args);
+      spec with { distinct_key = (def_id, spec.writes_external, key) }
+    },
+    #none -> spec,
+  },
+  _ -> spec,
+};
+
+/// Computes own-effect spec for a method or mutating-method call.
+local method_own_effect(
+  rc: RegionChecker,
+  call_id: ExprId,
+  receiver: ExprId,
+  method: SymId,
+  args: [CallArg],
+) -> OwnEffectSpec | #none {
+  callee_def: #none | #some(DefId) = match rc.env.selected_calls.get(call_id) {
+    #notFound -> #none,
+    d -> #some(d),
+  };
+  match call_own_effect(rc, call_id, #none, #some(method), args) {
+    #none -> {
+      fs = et_expr_fact_summary(rc.effects, call_id);
+      mname = interner_resolve(rc.interner, method) else #none -> "";
+      is_pw = mname == "set"
+        || mname == "put"
+        || mname == "insert"
+        || mname == "delete"
+        || mname == "remove"
+        || mname == "commit"
+        || mname == "rollback"
+        || mname == "write"
+        || mname == "push"
+        || mname == "send";
+      is_pr = mname == "read"
+        || mname == "get"
+        || mname == "load"
+        || mname == "storeRead"
+        || mname == "recv"
+        || mname == "next";
+      dw = is_pw && fs.effects.writes_external;
+      dr = is_pr && fs.reads_order_dependent_external;
+      if !dw && !dr { #none } else {
+        spec0 = OwnEffectSpec(
+          writes_external: dw,
+          writes_non_keypath: dw && fs.writes_non_keypath_external,
+          reads_order_dep: dr,
+          distinct_key: #none,
+        );
+        apply_receiver_commute_policy(rc, receiver, callee_def, method, args, spec0)
+      }
+    },
+    spec -> apply_receiver_commute_policy(rc, receiver, callee_def, method, args, spec),
+  }
+}
+
+/// Computes `#distinctKeys` attribution for an index/field/facet access on a port.
+local distinct_key_for_index_or_field(rc: RegionChecker, receiver: ExprId, expr: Expr) -> (
+  DefId,
+  bool,
+  SymId | #none,
+)
+  | #none = match rv_expr_resolution(rc.resolved, receiver) {
+  #resSingle(def_id) -> match rc.effects.port_commutes.get(def_id.raw) {
+    #distinctKeys -> {
+      key: SymId | #none = match expr { #index(ix) -> extract_const_key_sym(rc.ast, ix.index), _ -> #none };
+      (def_id, false, key)
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Computes own-effect attribution for field/facet/index access relative to receiver facts.
+local member_own_effect(rc: RegionChecker, fs: FactSummary, receiver: ExprId, expr: Expr) -> OwnEffectSpec
+  | #none {
+  rfs = et_expr_fact_summary(rc.effects, receiver);
+  nw = fs.effects.writes_external && !rfs.effects.writes_external;
+  nr = fs.reads_order_dependent_external && !rfs.reads_order_dependent_external;
+  if !nw && !nr { #none } else {
+    OwnEffectSpec(
+      writes_external: nw,
+      writes_non_keypath: fs.writes_non_keypath_external,
+      reads_order_dep: nr,
+      distinct_key: distinct_key_for_index_or_field(rc, receiver, expr),
+    )
+  }
+}
+
+/// Returns the direct own external-effect specification introduced by expression [eid], or `#none`.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `OwnEffectSpec | #none`.
+rc_direct_own_effect(rc: RegionChecker, eid: ExprId) -> OwnEffectSpec | #none = match arena_expr(
+  rc.ast,
+  eid,
+) {
+  #none -> #none,
+  expr -> {
+    fs = et_expr_fact_summary(rc.effects, eid);
+    if !fs.effects.writes_external && !fs.reads_order_dependent_external { #none } else {
+      match expr {
+        #call(ec) -> call_own_effect(rc, eid, ec.callee, #none, ec.args),
+        #methodCall(mc) -> method_own_effect(rc, eid, mc.receiver, mc.method, mc.args),
+        #mutMethodCall(mc) -> method_own_effect(rc, eid, mc.receiver, mc.method, mc.args),
+        #infixCall(_) -> call_own_effect(rc, eid, #none, #none, []),
+        #field(f) -> member_own_effect(rc, fs, f.receiver, expr),
+        #safeField(f) -> member_own_effect(rc, fs, f.receiver, expr),
+        #readFacet(rf) -> member_own_effect(rc, fs, rf.receiver, expr),
+        #index(ix) -> member_own_effect(rc, fs, ix.receiver, expr),
+        #name(_) -> OwnEffectSpec(
+          writes_external: fs.effects.writes_external,
+          writes_non_keypath: fs.writes_non_keypath_external,
+          reads_order_dep: fs.reads_order_dependent_external,
+          distinct_key: #none,
+        ),
+        _ -> #none,
+      }
+    }
+  },
+};

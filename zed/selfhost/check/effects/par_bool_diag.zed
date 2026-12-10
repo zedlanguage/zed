@@ -1,0 +1,365 @@
+//! Structured diagnostics and verified repairs for universal concurrent external-effect conflicts
+//! (`E_CONCURRENT_EXTERNAL_EFFECT`), cancellable parallel-boolean rejections (`E_PAR_BOOL_WRITES_EXTERNAL`,
+//! `E_PAR_BOOL_ORDER_DEPENDENT_READ`), and `@cryptosafe` full-scan notes (`design/03-02 §2.6`).
+//!
+//! Mirrors: crates/zed-check/src/effects/par_bool_diag.rs
+
+import check.s3_core.env.{CheckEnv, check_env_push_diag};
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import diag.model.{
+  DiagDoc,
+  diag_error,
+  diag_note,
+  diag_with_derivation_step,
+  diag_with_note,
+  diag_with_repair,
+  diag_with_secondary_label,
+};
+
+import diag.repair.{RepairOption, RepairSafety, repair_apply, repair_single, repair_with_safety};
+
+import span.source_file.{utf8_byte_slice};
+
+import span.types.{Span, span_eq, span_new};
+
+import syntax.ast.expr_ops.{ParBoolOp, par_bool_op_as_str, par_bool_op_seq_str};
+
+/// Classification of an external-effect site discovered along a backward demand cone.
+///
+/// ## Variants
+/// - [#write]: External write (`writesExternal`).
+/// - [#orderDepRead]: Order-dependent external read (`readsOrderDependentExternal`).
+type EffectSiteKind = #write | #orderDepRead;
+
+/// Plain-English noun for [kind].
+///
+/// ## Params
+/// - [kind]: Site classification.
+///
+/// ## Returns
+/// `"external write"` or `"order-dependent external read"`.
+effect_site_kind_noun(kind: EffectSiteKind) -> Utf8String = match kind {
+  #write -> "external write",
+  #orderDepRead -> "order-dependent external read",
+};
+
+/// One step in a rendered backward demand-cone trace chain.
+///
+/// ## Fields
+/// - [span]: Source span of this hop.
+/// - [desc]: Description of the intermediate binding or hop.
+struct TraceHop { span: Span, desc_s: Utf8String }
+
+/// Complete conflict report for one side of an unordered operand pair.
+///
+/// ## Fields
+/// - [operand_index]: 0-based operand index.
+/// - [operand_span]: Operand expression span.
+/// - [site_span]: Underlying effect site span.
+/// - [site_kind]: [EffectSiteKind].
+/// - [site_label]: Human-readable label of the effect site.
+/// - [binding_name]: Optional unforced binding name.
+/// - [binding_rhs_span]: Optional RHS span of the unforced binding.
+/// - [hops]: Intermediate [TraceHop] chain.
+struct OperandEffectTrace {
+  operand_index: int,
+  operand_span: Span,
+  site_span: Span,
+  site_kind: EffectSiteKind,
+  site_label: Utf8String,
+  binding_name: Utf8String | #none,
+  binding_rhs_span: Span | #none,
+  hops: [TraceHop],
+}
+
+/// Formats a backward demand-cone trace chain for diagnostic derivation steps.
+local format_trace_chain(trace: OperandEffectTrace) -> Utf8String {
+  mid = loop i {
+    initial .acc = "operand " ++ int_to_dec(trace.operand_index + 1);
+    while i < trace.hops.len;
+    acc' = match trace.hops[i] { #outOfBounds -> acc, hop -> acc ++ " -> " ++ hop.desc_s };
+  }.acc;
+  mid ++ " -> " ++ trace.site_label
+}
+
+/// Verifies a repair option against optional [source] via `diag.repair.repair_apply`.
+local verify_repair_opt(opt: RepairOption, source: Utf8String | #none, sp: Span) -> bool = match source {
+  #none -> true,
+  src -> match repair_apply(opt, src, sp.file) {
+    #fileMismatch(_, _) -> false,
+    #invertedSpan(_) -> false,
+    #outOfBounds(_, _) -> false,
+    #invalidCharBoundary(_) -> false,
+    #overlappingEdits(_, _) -> false,
+    _ -> true,
+  },
+};
+
+/// Attaches a verified `@after(binding_name)` insertion repair to [doc] when [target_span] is non-synthetic.
+local attach_after_repair(
+  doc: DiagDoc,
+  source: Utf8String | #none,
+  target_span: Span,
+  binding_name: Utf8String,
+  desc_s: Utf8String,
+  safety: RepairSafety,
+) -> DiagDoc = if target_span.is_synthetic { doc } else {
+  insert_at = span_new(target_span.file, target_span.start, target_span.start);
+  opt = repair_with_safety(repair_single(insert_at, "@after(" ++ binding_name ++ ") ", desc_s), safety);
+  if verify_repair_opt(opt, source, insert_at) then diag_with_repair(doc, opt) else doc
+};
+
+/// Replaces all non-overlapping occurrences of ASCII needle [pat] in [src] with [rep].
+local replace_str(src: Utf8String, pat: Utf8String, rep: Utf8String) -> (Utf8String, bool) {
+  n = src.byte_len;
+  pn = pat.byte_len;
+  if pn == 0 || n < pn { (src, false) } else {
+    st = loop {
+      initial i = 0;
+      initial .out = "";
+      initial .hit = false;
+      while i < n;
+      if i + pn <= n && (utf8_byte_slice(src, i, i + pn) else #none -> "") == pat {
+        out' = out ++ rep;
+        hit' = true;
+        i' = i + pn;
+      } else {
+        out' = out ++ (utf8_byte_slice(src, i, i + 1) else #none -> "");
+        i' = i + 1;
+      };
+    };
+    (st.out, st.hit)
+  }
+}
+
+/// Builds a verified replacement repair converting `&&&`/`|||` to `&&`/`||`.
+local build_sequential_bool_repair(src: Utf8String, span: Span, op: ParBoolOp) -> RepairOption | #none {
+  s0 = span.start.raw;
+  e0 = span.end.raw;
+  if s0 < 0 || e0 < s0 || e0 > src.byte_len { #none } else {
+    slice = utf8_byte_slice(src, s0, e0) else #none -> "";
+    (replaced, found) = replace_str(slice, par_bool_op_as_str(op), par_bool_op_seq_str(op));
+    if !found { #none } else {
+      desc_s = "replace parallel `"
+        ++ par_bool_op_as_str(op)
+        ++ "` with sequential `"
+        ++ par_bool_op_seq_str(op)
+        ++ "`";
+      repair_with_safety(repair_single(span, replaced, desc_s), #localControlOrFallback)
+    }
+  }
+}
+
+/// Emits `E_CONCURRENT_EXTERNAL_EFFECT` with both operand demand traces and optional `@after(...)` repair.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [source]: Optional raw source text.
+/// - [parent_span]: Enclosing unordered expression span.
+/// - [first]: First conflicting [OperandEffectTrace].
+/// - [second]: Second conflicting [OperandEffectTrace].
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_concurrent_external_effect(
+  env: CheckEnv,
+  source: Utf8String | #none,
+  parent_span: Span,
+  first: OperandEffectTrace,
+  second: OperandEffectTrace,
+) -> CheckEnv {
+  fn1 = effect_site_kind_noun(first.site_kind);
+  fn2 = effect_site_kind_noun(second.site_kind);
+  hl = "unordered operands reach conflicting external effects ("
+    ++ fn1
+    ++ " and "
+    ++ fn2
+    ++ ") without an ordering edge";
+  d0 = diag_error("E_CONCURRENT_EXTERNAL_EFFECT", parent_span, hl);
+  d1 = diag_with_secondary_label(
+    d0,
+    first.operand_span,
+    "operand "
+      ++ int_to_dec(first.operand_index + 1)
+      ++ " reaches "
+      ++ fn1
+      ++ " ("
+      ++ first.site_label
+      ++ ")",
+  );
+  d2 = diag_with_secondary_label(
+    d1,
+    second.operand_span,
+    "operand "
+      ++ int_to_dec(second.operand_index + 1)
+      ++ " reaches "
+      ++ fn2
+      ++ " ("
+      ++ second.site_label
+      ++ ")",
+  );
+  d3 = if !span_eq(first.site_span, first.operand_span) && !first.site_span.is_synthetic {
+    diag_with_secondary_label(d2, first.site_span, "first conflicting " ++ fn1 ++ " occurs here")
+  } else { d2 };
+  d4 = if !span_eq(second.site_span, second.operand_span) && !second.site_span.is_synthetic {
+    diag_with_secondary_label(d3, second.site_span, "second conflicting " ++ fn2 ++ " occurs here")
+  } else { d3 };
+  d5 = diag_with_derivation_step(
+    d4,
+    first.operand_span,
+    "operand " ++ int_to_dec(first.operand_index + 1) ++ " demand trace: " ++ format_trace_chain(first),
+  );
+  d6 = diag_with_derivation_step(
+    d5,
+    second.operand_span,
+    "operand " ++ int_to_dec(second.operand_index + 1) ++ " demand trace: " ++ format_trace_chain(second),
+  );
+  d7 = diag_with_note(
+    d6,
+    "Zed evaluates sibling operands and bindings without written-order guarantees; sequence conflicting"
+      ++ " external effects with `@after(...)`, value flow, or a commuting port facet (`#all`, `#keypath`,"
+      ++ " `#distinctKeys`)",
+  );
+  d8 = match first.binding_name {
+    #none -> d7,
+    first_name -> match second.binding_rhs_span {
+      #none -> d7,
+      rhs_span -> attach_after_repair(
+        d7,
+        source,
+        rhs_span,
+        first_name,
+        "sequence second binding after `" ++ first_name ++ "` with `@after(" ++ first_name ++ ")`",
+        #behaviorPreserving,
+      ),
+    },
+  };
+  check_env_push_diag(env, d8)
+}
+
+/// Formats the headline and explanatory note for a `ParBool` effect error.
+local par_bool_headline_and_note(is_write: bool, op_s: Utf8String, trace: OperandEffectTrace) -> (
+  Utf8String,
+  Utf8String,
+) {
+  idx_s = int_to_dec(trace.operand_index + 1);
+  hl = if is_write {
+    "`"
+      ++ op_s
+      ++ "` operand "
+      ++ idx_s
+      ++ " reaches external write ("
+      ++ trace.site_label
+      ++ ") which short-circuit cancellation could suppress or leave partial"
+  } else {
+    "`"
+      ++ op_s
+      ++ "` operand "
+      ++ idx_s
+      ++ " reaches order-dependent external read ("
+      ++ trace.site_label
+      ++ ") without an enclosing `@after(...)` barrier"
+  };
+  note = if is_write {
+    "cancellable `&&&`/`|||` may terminate any sibling mid-flight; external writes require sequential"
+      ++ " `&&`/`||` or pre-execution forced prior to the parallel boolean via `@after(...)`"
+  } else {
+    "under demand-driven evaluation, hoisting into an unforced earlier binding does not serialize lazy"
+      ++ " reads; concurrent branches or cancellation can pull from the port in a race-dependent order"
+  };
+  (hl, note)
+}
+
+/// Emits `E_PAR_BOOL_WRITES_EXTERNAL` or `E_PAR_BOOL_ORDER_DEPENDENT_READ` for a parallel boolean operand.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [source]: Optional raw source text.
+/// - [par_span]: Enclosing `&&&`/`|||` expression span.
+/// - [op]: Parallel boolean operator.
+/// - [trace]: Offending [OperandEffectTrace].
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_par_bool_effect_error(
+  env: CheckEnv,
+  source: Utf8String | #none,
+  par_span: Span,
+  op: ParBoolOp,
+  trace: OperandEffectTrace,
+) -> CheckEnv {
+  is_write = match trace.site_kind { #write -> true, #orderDepRead -> false };
+  code = if is_write then "E_PAR_BOOL_WRITES_EXTERNAL" else "E_PAR_BOOL_ORDER_DEPENDENT_READ";
+  op_s = par_bool_op_as_str(op);
+  (hl, note) = par_bool_headline_and_note(is_write, op_s, trace);
+  d0 = diag_error(code, trace.operand_span, hl);
+  d1 = diag_with_secondary_label(
+    d0,
+    par_span,
+    "parallel `" ++ op_s ++ "` expression may cancel sibling operands",
+  );
+  d2 = if !span_eq(trace.site_span, trace.operand_span) && !trace.site_span.is_synthetic {
+    diag_with_secondary_label(
+      d1,
+      trace.site_span,
+      "unforced " ++ effect_site_kind_noun(trace.site_kind) ++ " originates here",
+    )
+  } else { d1 };
+  d3 = if trace.hops.len > 0 {
+    match trace.hops[0] {
+      #outOfBounds -> d2,
+      hop -> if !span_eq(hop.span, trace.operand_span)
+        && !span_eq(hop.span, trace.site_span)
+        && !hop.span.is_synthetic {
+        diag_with_secondary_label(d2, hop.span, "reached via " ++ hop.desc_s)
+      } else { d2 },
+    }
+  } else { d2 };
+  d4 = diag_with_note(
+    diag_with_derivation_step(d3, trace.operand_span, "demand trace: " ++ format_trace_chain(trace)),
+    note,
+  );
+  d5 = match trace.binding_name {
+    #none -> d4,
+    bn -> attach_after_repair(
+      d4,
+      source,
+      par_span,
+      bn,
+      "pre-force `" ++ bn ++ "` prior to `" ++ op_s ++ "` using `@after(" ++ bn ++ ")`",
+      #localControlOrFallback,
+    ),
+  };
+  d6 = match source {
+    #none -> d5,
+    src -> if par_span.is_synthetic { d5 } else {
+      match build_sequential_bool_repair(src, par_span, op) {
+        #none -> d5,
+        opt -> if verify_repair_opt(opt, source, par_span) then diag_with_repair(d5, opt) else d5,
+      }
+    },
+  };
+  check_env_push_diag(env, d6)
+}
+
+/// Emits `N_CRYPTOSAFE_PAR_BOOL_FULL_SCAN` informational note for a `@cryptosafe` `ParBool`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [span]: Expression span.
+/// - [op]: Parallel boolean operator.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_cryptosafe_full_scan_note(env: CheckEnv, span: Span, op: ParBoolOp) -> CheckEnv {
+  hl = "`"
+    ++ par_bool_op_as_str(op)
+    ++ "` inside `@cryptosafe` depends on secret data and lowers to branch-free full evaluation";
+  d = diag_with_note(
+    diag_note("N_CRYPTOSAFE_PAR_BOOL_FULL_SCAN", span, hl),
+    "dynamic short-circuiting and cancellation are disabled to prevent secret-dependent timing leaks",
+  );
+  check_env_push_diag(env, d)
+}

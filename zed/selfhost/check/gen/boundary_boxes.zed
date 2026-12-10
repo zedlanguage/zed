@@ -1,0 +1,368 @@
+//! Iterative `$O(B \log^d B + C)` Zomorodian-Edelsbrunner segment-tree + 1D active-heap sweep for
+//! multi-dimensional boundary box collision detection (`design/03-04 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-check/src/gen/boundary_boxes.rs
+
+import check.gen.boundary_boxes_1d.{
+  box_axis,
+  record_pair,
+  sort_pairs_by_second,
+  sweep_1d_bipartite,
+  sweep_1d_self,
+};
+
+import check.gen.boundary_types.{MultiDimBoundary, MultiDimBoxCollision};
+
+import check.s3_core.lit_eval.{sort_dedup_ints};
+
+import span.types.{span_synthetic};
+
+/// Worklist task for iterative multi-dimensional box sweep.
+local type SweepTask = #selfSet([int], int) | #bipartite([int], [int], int);
+
+/// Returns `true` when boxes [a] and [b] overlap along all axes `start_axis..<dims`.
+local overlaps_from(boxes: [MultiDimBoundary], a: int, b: int, start_axis: int, dims: int) -> bool = loop {
+  initial r = start_axis;
+  initial .ok = true;
+  while ok && r < dims;
+  (alo, ahi) = box_axis(boxes, a, r);
+  (blo, bhi) = box_axis(boxes, b, r);
+  ok' = alo <= bhi && blo <= ahi;
+  r' = r + 1;
+}.ok;
+
+/// Splits [ids] into spanning vs proper-interior subsets relative to `[seg_lo, seg_hi]` on [axis].
+local split_span_proper(boxes: [MultiDimBoundary], ids: [int], axis: int, seg_lo: int, seg_hi: int) -> (
+  [int],
+  [int],
+) {
+  res = loop i {
+    initial .sp: [int] = [];
+    initial .pr: [int] = [];
+    while i < ids.len;
+    idx = ids[i] else #outOfBounds -> 0;
+    (blo, bhi) = box_axis(boxes, idx, axis);
+    if blo <= seg_lo && seg_hi <= bhi {
+      sp' = sp.push(idx);
+    } else if blo <= seg_hi && seg_lo <= bhi {
+      pr' = pr.push(idx);
+    };
+  };
+  (res.sp, res.pr)
+}
+
+/// Splits [ids] across midpoint [mc] on [axis].
+local split_mid(boxes: [MultiDimBoundary], ids: [int], axis: int, mc: int) -> ([int], [int]) {
+  res = loop i {
+    initial .l: [int] = [];
+    initial .r: [int] = [];
+    while i < ids.len;
+    idx = ids[i] else #outOfBounds -> 0;
+    (blo, bhi) = box_axis(boxes, idx, axis);
+    if blo < mc {
+      l' = l.push(idx);
+    };
+    if bhi >= mc {
+      r' = r.push(idx);
+    };
+  };
+  (res.l, res.r)
+}
+
+/// Builds sorted deduplicated elementary endpoint coordinates along [axis].
+local build_elem_coords(boxes: [MultiDimBoundary], axis: int, ids: [int]) -> [int] {
+  raw = loop i {
+    initial .out: [int] = [];
+    while i < ids.len;
+    (lo, hi) = box_axis(boxes, ids[i] else #outOfBounds -> 0, axis);
+    out' = out.push(lo).push(hi + 1);
+  }.out;
+  sort_dedup_ints(raw)
+}
+
+/// Returns `true` when every box in [ids] shares at least one coordinate on [axis].
+local all_overlap_on_axis(boxes: [MultiDimBoundary], ids: [int], axis: int) -> bool = if ids.len == 0 {
+  true
+} else {
+  (l0, h0) = box_axis(boxes, ids[0] else #outOfBounds -> 0, axis);
+  loop {
+    initial i = 1;
+    initial mx_lo = l0;
+    initial mn_hi = h0;
+    initial .ok = l0 <= h0;
+    while ok && i < ids.len;
+    (blo, bhi) = box_axis(boxes, ids[i] else #outOfBounds -> 0, axis);
+    nl = if blo > mx_lo then blo else mx_lo;
+    nh = if bhi < mn_hi then bhi else mn_hi;
+    mx_lo' = nl;
+    mn_hi' = nh;
+    ok' = nl <= nh;
+    i' = i + 1;
+  }.ok
+};
+
+/// Partitions a self-set across elementary segment-tree slabs along [axis].
+local partition_self_axis(
+  boxes: [MultiDimBoundary],
+  ids: [int],
+  axis: int,
+  work: [SweepTask],
+) -> [SweepTask] {
+  coords = build_elem_coords(boxes, axis, ids);
+  if coords.len < 2 { work } else {
+    es: [(int, int, [int])] = [];
+    loop {
+      initial seg_stack: [(int, int, [int])] = [(0, coords.len - 1, ids)];
+      initial .w = work;
+      while seg_stack.len > 0;
+      (srest, item) = seg_stack.pop() else #empty -> (es, (0, 0, []));
+      (l, r, cur_ids) = item;
+      if cur_ids.len < 2 || l >= r {
+        seg_stack' = srest;
+      } else if all_overlap_on_axis(boxes, cur_ids, axis) {
+        w' = w.push(#selfSet(cur_ids, axis + 1));
+        seg_stack' = srest;
+      } else {
+        clo = coords[l] else #outOfBounds -> 0;
+        chi = (coords[r] else #outOfBounds -> 1) - 1;
+        (sp, pr) = split_span_proper(boxes, cur_ids, axis, clo, chi);
+        w1 = if sp.len >= 2 then w.push(#selfSet(sp, axis + 1)) else w;
+        w2 = if sp.len > 0 && pr.len > 0 then w1.push(#bipartite(sp, pr, axis + 1)) else w1;
+        w' = w2;
+        if r - l > 1 && pr.len >= 2 {
+          mid = l + (r - l) div 2;
+          mc = coords[mid] else #outOfBounds -> 0;
+          (lsub, rsub) = split_mid(boxes, pr, axis, mc);
+          seg_stack' = srest.push((mid, r, rsub)).push((l, mid, lsub));
+        } else {
+          seg_stack' = srest;
+        };
+      };
+    }.w
+  }
+}
+
+/// Partitions a bipartite pair across elementary segment-tree slabs along [axis].
+local partition_bipartite_axis(
+  boxes: [MultiDimBoundary],
+  left: [int],
+  right: [int],
+  axis: int,
+  work: [SweepTask],
+) -> [SweepTask] {
+  coords = build_elem_coords(boxes, axis, left ++ right);
+  if coords.len < 2 { work } else {
+    es: [(int, int, [int], [int])] = [];
+    loop {
+      initial seg_stack: [(int, int, [int], [int])] = [(0, coords.len - 1, left, right)];
+      initial .w = work;
+      while seg_stack.len > 0;
+      (srest, item) = seg_stack.pop() else #empty -> (es, (0, 0, [], []));
+      (l, r, cl, cr) = item;
+      if cl.len == 0 || cr.len == 0 || l >= r {
+        seg_stack' = srest;
+      } else {
+        clo = coords[l] else #outOfBounds -> 0;
+        chi = (coords[r] else #outOfBounds -> 1) - 1;
+        (sl, pl) = split_span_proper(boxes, cl, axis, clo, chi);
+        (sr, pr) = split_span_proper(boxes, cr, axis, clo, chi);
+        w1 = if sl.len > 0 && sr.len > 0 then w.push(#bipartite(sl, sr, axis + 1)) else w;
+        w2 = if sl.len > 0 && pr.len > 0 then w1.push(#bipartite(sl, pr, axis + 1)) else w1;
+        w3 = if pl.len > 0 && sr.len > 0 then w2.push(#bipartite(pl, sr, axis + 1)) else w2;
+        w' = w3;
+        if r - l > 1 && pl.len > 0 && pr.len > 0 {
+          mid = l + (r - l) div 2;
+          mc = coords[mid] else #outOfBounds -> 0;
+          (ll, rl) = split_mid(boxes, pl, axis, mc);
+          (lr, rr) = split_mid(boxes, pr, axis, mc);
+          seg_stack' = srest.push((mid, r, rl, rr)).push((l, mid, ll, lr));
+        } else {
+          seg_stack' = srest;
+        };
+      };
+    }.w
+  }
+}
+
+/// Checks a small self-set (`len <= 8`) directly by pairwise overlap.
+local check_small_self(
+  boxes: [MultiDimBoundary],
+  ids: [int],
+  axis: int,
+  dims: int,
+  seen: Set((int, int)),
+  pairs: [(int, int)],
+) -> (Set((int, int)), [(int, int)]) {
+  sub = loop i {
+    initial .ss = seen;
+    initial .pp = pairs;
+    while i < ids.len;
+    bi = ids[i] else #outOfBounds -> 0;
+    sub2 = loop {
+      initial j = i + 1;
+      initial .s2 = ss;
+      initial .p2 = pp;
+      while j < ids.len;
+      bj = ids[j] else #outOfBounds -> 0;
+      if overlaps_from(boxes, bi, bj, axis, dims) {
+        (sn, pn) = record_pair(s2, p2, bi, bj);
+        s2' = sn;
+        p2' = pn;
+      };
+      j' = j + 1;
+    };
+    ss' = sub2.s2;
+    pp' = sub2.p2;
+  };
+  (sub.ss, sub.pp)
+}
+
+/// Checks a small bipartite pair (`left.len * right.len <= 16`) directly.
+local check_small_bipartite(
+  boxes: [MultiDimBoundary],
+  left: [int],
+  right: [int],
+  axis: int,
+  dims: int,
+  seen: Set((int, int)),
+  pairs: [(int, int)],
+) -> (Set((int, int)), [(int, int)]) {
+  sub = loop i {
+    initial .ss = seen;
+    initial .pp = pairs;
+    while i < left.len;
+    bi = left[i] else #outOfBounds -> 0;
+    sub2 = loop j {
+      initial .s2 = ss;
+      initial .p2 = pp;
+      while j < right.len;
+      bj = right[j] else #outOfBounds -> 0;
+      if bi != bj && overlaps_from(boxes, bi, bj, axis, dims) {
+        (sn, pn) = record_pair(s2, p2, bi, bj);
+        s2' = sn;
+        p2' = pn;
+      };
+    };
+    ss' = sub2.s2;
+    pp' = sub2.p2;
+  };
+  (sub.ss, sub.pp)
+}
+
+/// Runs the iterative segment-tree + 1D sweep over equal-dimensional [root_ids].
+local run_dim_sweep(
+  boxes: [MultiDimBoundary],
+  dims: int,
+  root_ids: [int],
+  seen: Set((int, int)),
+  pairs: [(int, int)],
+) -> (Set((int, int)), [(int, int)]) {
+  et: [SweepTask] = [];
+  res = loop {
+    initial work: [SweepTask] = [#selfSet(root_ids, 0)];
+    initial .s = seen;
+    initial .p = pairs;
+    while work.len > 0;
+    (wrest, task) = work.pop() else #empty -> (et, #selfSet([], 0));
+    match task {
+      #selfSet(ids, axis) -> if ids.len < 2 {
+        work' = wrest;
+      } else if ids.len <= 8 {
+        (s1, p1) = check_small_self(boxes, ids, axis, dims, s, p);
+        s' = s1;
+        p' = p1;
+        work' = wrest;
+      } else if axis + 1 >= dims {
+        (s1, p1) = sweep_1d_self(boxes, ids, axis, s, p);
+        s' = s1;
+        p' = p1;
+        work' = wrest;
+      } else {
+        work' = partition_self_axis(boxes, ids, axis, wrest);
+      },
+      #bipartite(left, right, axis) -> if left.len == 0 || right.len == 0 {
+        work' = wrest;
+      } else if left.len * right.len <= 16 {
+        (s1, p1) = check_small_bipartite(boxes, left, right, axis, dims, s, p);
+        s' = s1;
+        p' = p1;
+        work' = wrest;
+      } else if axis + 1 >= dims {
+        (s1, p1) = sweep_1d_bipartite(boxes, left, right, axis, s, p);
+        s' = s1;
+        p' = p1;
+        work' = wrest;
+      } else {
+        work' = partition_bipartite_axis(boxes, left, right, axis, wrest);
+      },
+    };
+  };
+  (res.s, res.p)
+}
+
+/// Detects overlapping pairs of equal-dimensional non-empty `MultiDimBoundary` boxes in `$O(B \log^d B + C)`.
+///
+/// ## Params
+/// - [boundaries]: Multi-dimensional boundary boxes.
+///
+/// ## Returns
+/// Deterministic list of `MultiDimBoxCollision` records.
+check_multi_dim_boundary_collisions(
+  boundaries: [MultiDimBoundary],
+) -> [MultiDimBoxCollision] = if boundaries.len < 2 { [] } else {
+  by_dim = loop idx {
+    initial .m: Map(int, [int]) = Map();
+    initial .dims_list: [int] = [];
+    while idx < boundaries.len;
+    (m', dims_list') = match boundaries[idx] {
+      #outOfBounds -> (m, dims_list),
+      b -> {
+        d = b.box_bounds.len;
+        empty = d == 0
+          || loop k {
+            initial .e = false;
+            while !e && k < d;
+            (lo, hi) = b.box_bounds[k] else #outOfBounds -> (1, 0);
+            e' = lo > hi;
+          }.e;
+        if !empty {
+          ei: [int] = [];
+          prev = m.get(d) else #notFound -> ei;
+          dl1 = if prev.len == 0 then dims_list.push(d) else dims_list;
+          (m.set(d, prev.push(idx)), dl1)
+        } else { (m, dims_list) }
+      },
+    };
+  };
+  swept = loop i {
+    initial .seen: Set((int, int)) = Set();
+    initial .pairs: [(int, int)] = [];
+    while i < by_dim.dims_list.len;
+    d = by_dim.dims_list[i] else #outOfBounds -> 0;
+    ei: [int] = [];
+    grp = by_dim.m.get(d) else #notFound -> ei;
+    if grp.len >= 2 {
+      (s1, p1) = run_dim_sweep(boundaries, d, grp, seen, pairs);
+      seen' = s1;
+      pairs' = p1;
+    };
+  };
+  sorted = sort_pairs_by_second(swept.pairs);
+  loop i {
+    initial .out: [MultiDimBoxCollision] = [];
+    while i < sorted.len;
+    (a, b) = sorted[i] else #outOfBounds -> (0, 0);
+    eb: [(int, int)] = [];
+    def_b = MultiDimBoundary(box_bounds: eb, span: span_synthetic());
+    ba: MultiDimBoundary = boundaries[a] else #outOfBounds -> def_b;
+    bb: MultiDimBoundary = boundaries[b] else #outOfBounds -> def_b;
+    wit = loop r {
+      initial .w: [int] = [];
+      while r < ba.box_bounds.len && r < bb.box_bounds.len;
+      (alo, _) = ba.box_bounds[r] else #outOfBounds -> (0, 0);
+      (blo, _) = bb.box_bounds[r] else #outOfBounds -> (0, 0);
+      w' = w.push(if alo >= blo then alo else blo);
+    }.w;
+    out' = out.push(MultiDimBoxCollision(first_span: ba.span, second_span: bb.span, witness: wit));
+  }.out
+};

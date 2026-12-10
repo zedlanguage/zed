@@ -1,0 +1,258 @@
+//! Iterative `O(V + E)` unused computed-value analysis (`R9-04`, `design/03-05b §4.4`): emits
+//! `W_UNUSED_VALUE` for computed local bindings and non-`Empty` expression statements with zero reachable
+//! consumers.
+//!
+//! Mirrors: crates/zed-check/src/block_check/unused_val.rs
+
+import check.block_check.post_slots.{BlockEffectSummary};
+
+import check.block_check.types.{BlockTable};
+
+import check.block_check.unused_val.collect.{
+  CollectCtx,
+  LoopFrame,
+  ROOT_NODE,
+  UnusedWork,
+  ctx_push_annots,
+  ctx_push_callable_parts,
+  ctx_push_expr,
+  ctx_push_index_keys,
+  ctx_push_struct_defaults,
+  unused_graph_new,
+};
+
+import check.block_check.unused_val.diag.{emit_unused_binder, emit_unused_expr_stmt};
+
+import check.block_check.unused_val.exprs.{step_expr};
+
+import check.block_check.unused_val.liveness.{compute_liveness};
+
+import check.block_check.unused_val.stmts.{handle_stmt};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_cmp, span_synthetic};
+
+import syntax.ast.{arena_decl};
+
+import syntax.ast.ids.{DeclId};
+
+/// Enqueues top-level declaration body expressions onto [ctx.work].
+local push_top_decl(ctx: CollectCtx, raw_did: DeclId) -> CollectCtx {
+  unw = loop {
+    initial .c = ctx;
+    initial .did = raw_did;
+    initial done = false;
+    while !done;
+    match arena_decl(c.inputs.ast, did) {
+      #annotated(an) -> {
+        c' = ctx_push_annots(c, an.annots, ROOT_NODE, 0);
+        did' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match arena_decl(unw.c.inputs.ast, unw.did) {
+    #function(f) -> ctx_push_callable_parts(unw.c, f.params, f.body, f.tests, ROOT_NODE, 0),
+    #method(m) -> ctx_push_callable_parts(unw.c, m.params, m.body, m.tests, ROOT_NODE, 0),
+    #bind(b) -> ctx_push_expr(unw.c, b.value, ROOT_NODE, 0),
+    #expr(e) -> ctx_push_expr(unw.c, e, ROOT_NODE, 0),
+    #indexedDef(ix) -> {
+      c1 = loop i {
+        initial .c = unw.c;
+        while i < ix.boundaries.len;
+        c' = match ix.boundaries[ix.boundaries.len - 1 - i] {
+          #outOfBounds -> c,
+          b -> ctx_push_index_keys(ctx_push_expr(c, b.value, ROOT_NODE, 0), b.keys, ROOT_NODE, 0),
+        };
+      }.c;
+      ctx_push_index_keys(ctx_push_expr(c1, ix.value, ROOT_NODE, 0), ix.keys, ROOT_NODE, 0)
+    },
+    #push(p) -> {
+      c1 = ctx_push_expr(unw.c, p.value, ROOT_NODE, 0);
+      loop i {
+        initial .c = c1;
+        while i < p.target.keys.len;
+        k = p.target.keys[p.target.keys.len - 1 - i] else #outOfBounds -> -1;
+        c' = ctx_push_expr(c, k, ROOT_NODE, 0);
+      }.c
+    },
+    #struct(s) -> ctx_push_struct_defaults(unw.c, s.fields, ROOT_NODE, 0),
+    _ -> unw.c,
+  }
+}
+
+/// Unwinds `ctx.scope_syms` back to [mark].
+local unwind_scope(ctx: CollectCtx, mark: int) -> CollectCtx {
+  eu: [(int, DefId | #none)] = [];
+  st = loop {
+    initial .syms = ctx.scope_syms;
+    initial .undo = ctx.scope_undo;
+    while undo.len > mark;
+    (urest, entry) = undo.pop() else #empty -> (eu, (-1, #none));
+    (sr, prev) = entry;
+    undo' = urest;
+    syms' = match prev { #none -> syms.remove(sr), d -> syms.set(sr, d) };
+  };
+  ctx with { scope_syms = st.syms, scope_undo = st.undo }
+}
+
+/// Sorts pending warning entries `(span, tag, idx)` deterministically in `$O(n \log n)$`.
+local sort_pending(xs: [(Span, int, int)]) -> [(Span, int, int)] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    def_p = (span_synthetic(), 0, 0);
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [(Span, int, int)] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        merged = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> def_p);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> def_p);
+            i' = i + 1;
+          } else {
+            (sa, ta, ia) = cur[i] else #outOfBounds -> def_p;
+            (sb, tb, ib) = cur[j] else #outOfBounds -> def_p;
+            c = span_cmp(sa, sb);
+            gt = if c != 0 { c > 0 } else if ta != tb { ta > tb } else { ia > ib };
+            if gt {
+              acc' = acc.push((sb, tb, ib));
+              j' = j + 1;
+            } else {
+              acc' = acc.push((sa, ta, ia));
+              i' = i + 1;
+            };
+          };
+        }.acc;
+        out' = merged;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Emits all sorted pending `W_UNUSED_VALUE` warnings onto `fin.env`.
+local emit_pending_unused(fin: CollectCtx, inputs: CheckInputs, live: [bool]) -> CheckEnv {
+  p0 = loop i {
+    initial .out: [(Span, int, int)] = [];
+    while i < fin.graph.binders.len;
+    out' = match fin.graph.binders[i] {
+      #outOfBounds -> out,
+      b -> if !(live[b.node] else #outOfBounds -> false) then out.push((b.stmt_span, 0, i)) else out,
+    };
+  }.out;
+  p1 = loop i {
+    initial .out = p0;
+    while i < fin.graph.expr_stmts.len;
+    out' = match fin.graph.expr_stmts[i] { #outOfBounds -> out, es -> out.push((es.stmt_span, 1, i)) };
+  }.out;
+  pending = sort_pending(p1);
+  loop i {
+    initial .e = fin.env;
+    while i < pending.len;
+    (_, tag, idx) = pending[i] else #outOfBounds -> (span_synthetic(), 0, -1);
+    e' = if tag == 0 {
+      match fin.graph.binders[idx] {
+        #outOfBounds -> e,
+        b -> {
+          upds: ([Span], bool) | #none = match fin.graph.loop_updates.get(b.def_id.raw) {
+            #notFound -> #none,
+            u -> u,
+          };
+          emit_unused_binder(e, inputs, b, upds)
+        },
+      }
+    } else {
+      match fin.graph.expr_stmts[idx] { #outOfBounds -> e, es -> emit_unused_expr_stmt(e, inputs, es) }
+    };
+  }.e
+}
+
+/// Runs the downstream-consumer `W_UNUSED_VALUE` analysis over every callable body in [top_decls].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [eff]: Unit `BlockEffectSummary`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [top_decls]: Top-level declaration handles.
+///
+/// ## Returns
+/// Updated `CheckEnv` with deterministically ordered `W_UNUSED_VALUE` diagnostics.
+check_unit_unused_values(
+  env: CheckEnv,
+  tbl: BlockTable,
+  eff: BlockEffectSummary,
+  inputs: CheckInputs,
+  top_decls: [DeclId],
+) -> CheckEnv {
+  ctx0 = CollectCtx(
+    env:,
+    tbl:,
+    eff:,
+    inputs:,
+    graph: unused_graph_new(),
+    work: [],
+    scope_syms: Map(),
+    scope_undo: [],
+    loops: [],
+    loop_def_vars: Map(),
+  );
+  ctx1 = loop i {
+    initial .c = ctx0;
+    while i < top_decls.len;
+    did = top_decls[top_decls.len - 1 - i] else #outOfBounds -> -1;
+    c' = push_top_decl(c, did);
+  }.c;
+  ew: [UnusedWork] = [];
+  elf: [LoopFrame] = [];
+  def_fr = LoopFrame(binding_sym: #none, binding_def: #none, vars: Map());
+  fin = loop {
+    initial .c = ctx1;
+    while c.work.len > 0;
+    (wrest, item) = c.work.pop() else #empty -> (ew, #popLoop);
+    c0 = c with { work = wrest };
+    c' = match item {
+      #expr(id, owner, depth, lbind) -> step_expr(c0, id, owner, depth, lbind),
+      #stmt(id, owner, depth, has_bare) -> handle_stmt(c0, id, owner, depth, has_bare),
+      #popScope(mark) -> unwind_scope(c0, mark),
+      #popLoop -> {
+        (lrest, fr) = c0.loops.pop() else #empty -> (elf, def_fr);
+        ldv = match fr.binding_def {
+          #none -> c0.loop_def_vars,
+          bd -> {
+            ks = fr.vars.keys();
+            m = loop k {
+              initial .mm: Map(int, int) = Map();
+              while k < ks.len;
+              sr = ks[k] else #outOfBounds -> -1;
+              mm' = match fr.vars.get(sr) { #notFound -> mm, (_, nd) -> mm.set(sr, nd) };
+            }.mm;
+            c0.loop_def_vars.set(bd.raw, m)
+          },
+        };
+        c0 with { loops = lrest, loop_def_vars = ldv }
+      },
+    };
+  }.c;
+  emit_pending_unused(fin, inputs, compute_liveness(fin.graph))
+}

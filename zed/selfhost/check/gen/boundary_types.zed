@@ -1,0 +1,204 @@
+//! Shared leaf boundary, symbolic-endpoint, and disjointness types backing `check.gen.*`.
+//!
+//! Mirrors: crates/zed-check/src/gen/boundary.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+/// Inclusive 1D integer boundary interval `[lo, hi]`.
+///
+/// ## Fields
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+/// - [span]: Source span of the boundary declaration.
+struct Boundary1D { lo: int, hi: int, span: Span }
+
+/// Creates a singleton point boundary `[point, point]`.
+///
+/// ## Params
+/// - [point]: Boundary integer point.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Singleton [Boundary1D].
+boundary_1d_point(point: int, span: Span) -> Boundary1D = Boundary1D(lo: point, hi: point, span:);
+
+/// Creates an inclusive interval boundary `[lo, hi]`.
+///
+/// ## Params
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Interval [Boundary1D].
+boundary_1d_range(lo: int, hi: int, span: Span) -> Boundary1D = Boundary1D(lo:, hi:, span:);
+
+/// Reason a negative-offset boundary read is required.
+///
+/// ## Variants
+/// - [#explicitRead]: Explicit negative self-read (`x`, `walk::frames[t - k].x`, `a[i - k]`).
+/// - [#whileGuardSentinel]: Implicit `-1` sentinel required by a `while` guard reading `x`.
+/// - [#zeroStepWhileSentinel]: Implicit `-1` sentinel required when a `while` loop may run 0 steps.
+/// - [#carryForwardSentinel]: Implicit `-1` sentinel required by `with carryForward` fallback.
+type BoundaryReadReason = #explicitRead
+  | #whileGuardSentinel
+  | #zeroStepWhileSentinel
+  | #carryForwardSentinel;
+
+/// Inclusive 1D range of negative indices `[lo, hi]` demanded by a self-read.
+///
+/// ## Fields
+/// - [lo]: Inclusive lower index required.
+/// - [hi]: Inclusive upper index required.
+/// - [span]: Source span of the demand.
+/// - [reason]: [BoundaryReadReason].
+struct SelfRead1D { lo: int, hi: int, span: Span, reason: BoundaryReadReason }
+
+/// Collision between two 1D boundary declarations overlapping at [witness].
+///
+/// ## Fields
+/// - [first_span]: First boundary span.
+/// - [second_span]: Second colliding boundary span.
+/// - [witness]: Concrete colliding index value.
+struct BoundaryCollision { first_span: Span, second_span: Span, witness: int }
+
+/// Uncovered 1D self-read alongside concrete uncovered index [witness].
+///
+/// ## Fields
+/// - [read]: Demanding [SelfRead1D].
+/// - [witness]: Uncovered index inside `[read.lo, read.hi]`.
+struct UncoveredRead1D { read: SelfRead1D, witness: int }
+
+/// Result of `$O((R + B) \log B)` 1D boundary coverage analysis.
+///
+/// ## Fields
+/// - [merged_boundaries]: Merged disjoint sorted `(lo, hi)` intervals.
+/// - [uncovered]: Every self-read not completely covered.
+struct BoundaryCoverageResult { merged_boundaries: [(int, int)], uncovered: [UncoveredRead1D] }
+
+/// Multi-dimensional affine self-read `p + offsets` over box [domain].
+///
+/// ## Fields
+/// - [domain]: Inclusive per-axis bounds `[(lo, hi)]`.
+/// - [offsets]: Constant per-axis offsets.
+/// - [span]: Read source span.
+struct MultiDimRead { domain: [(int, int)], offsets: [int], span: Span }
+
+/// Axis-aligned multi-dimensional boundary box.
+///
+/// ## Fields
+/// - [box_bounds]: Inclusive bounds per dimension.
+/// - [span]: Boundary source span.
+struct MultiDimBoundary { box_bounds: [(int, int)], span: Span }
+
+/// Outcome of a multi-dimensional `#assertEmpty` obligation.
+///
+/// ## Fields
+/// - [span]: Self-read source span.
+/// - [discharged]: `true` when UTVPI proved `phi(D) \ (D U B) == empty`.
+/// - [counterexample]: Concrete uncovered coordinate when `!discharged`.
+struct MultiDimObligation { span: Span, discharged: bool, counterexample: [int] | #none }
+
+/// Collision between two multi-dimensional boundary boxes overlapping at [witness].
+///
+/// ## Fields
+/// - [first_span]: Earlier boundary span.
+/// - [second_span]: Later colliding boundary span.
+/// - [witness]: Lexicographically smallest coordinate in the intersection box.
+struct MultiDimBoxCollision { first_span: Span, second_span: Span, witness: [int] }
+
+/// Symbolic or constant integer endpoint `sym + off` (`sym == #none` for pure constant `off`).
+///
+/// ## Fields
+/// - [sym]: Optional base symbol.
+/// - [off]: Signed integer additive offset.
+struct SymEndpoint { sym: SymId | #none, off: int }
+
+/// Creates a pure constant [SymEndpoint].
+///
+/// ## Params
+/// - [off]: Integer constant.
+///
+/// ## Returns
+/// Constant [SymEndpoint].
+sym_ep_const(off: int) -> SymEndpoint = SymEndpoint(sym: #none, off:);
+
+/// Shifts [ep] by [delta].
+///
+/// ## Params
+/// - [ep]: Endpoint to shift.
+/// - [delta]: Signed shift amount.
+///
+/// ## Returns
+/// Shifted [SymEndpoint].
+sym_ep_shift(ep: SymEndpoint, delta: int) -> SymEndpoint = SymEndpoint(sym: ep.sym, off: ep.off + delta);
+
+/// Returns `true` when two optional symbols are identical.
+///
+/// ## Params
+/// - [a]: Left optional symbol.
+/// - [b]: Right optional symbol.
+///
+/// ## Returns
+/// `true` iff both `#none` or equal `SymId.raw`.
+opt_sym_eq(a: SymId | #none, b: SymId | #none) -> bool = match a {
+  #none -> match b { #none -> true, _ -> false },
+  sa -> match b { #none -> false, sb -> sa.raw == sb.raw },
+};
+
+/// Inclusive 1D symbolic or constant interval `[lo, hi]`.
+///
+/// ## Fields
+/// - [lo]: Inclusive lower [SymEndpoint].
+/// - [hi]: Inclusive upper [SymEndpoint].
+struct SymAxisInterval { lo: SymEndpoint, hi: SymEndpoint }
+
+/// Returns `true` when [iv] has identical base symbol on `lo`/`hi` and `lo.off > hi.off`.
+///
+/// ## Params
+/// - [iv]: Symbolic interval.
+///
+/// ## Returns
+/// `true` when statically empty.
+sym_axis_is_empty(iv: SymAxisInterval) -> bool = opt_sym_eq(iv.lo.sym, iv.hi.sym) && iv.lo.off > iv.hi.off;
+
+/// Exclusive control-flow branch guard `(branch_id, arm_idx)`.
+///
+/// ## Fields
+/// - [branch_id]: Enclosing `if` or `match` expression id.
+/// - [arm_idx]: Arm index (`0` = then, `1` = else, or match arm index).
+struct ExclusiveArm { branch_id: int, arm_idx: int }
+
+/// Target domain descriptor of one piecewise equation or push-mode write.
+///
+/// ## Variants
+/// - [#interval]: Concrete inclusive integer interval `(lo, hi, span, arm)`.
+/// - [#residue]: Residue class `(modulus, rem, lo, hi, span, arm)`.
+/// - [#symbolicSplit]: Symbolic split interval `(lo_sym, lo_off, hi_sym, hi_off, span, arm)`.
+/// - [#arbitrary]: General domain requiring `#assertEmpty` `(span, arm)`.
+type PiecewiseDomain = #interval(int, int, Span, ExclusiveArm | #none)
+  | #residue(int, int, int | #none, int | #none, Span, ExclusiveArm | #none)
+  | #symbolicSplit(SymId | #none, int, SymId | #none, int, Span, ExclusiveArm | #none)
+  | #arbitrary(Span, ExclusiveArm | #none);
+
+/// Concrete collision between two overlapping piecewise writers.
+///
+/// ## Fields
+/// - [first_span]: First writer span.
+/// - [second_span]: Second colliding writer span.
+/// - [witness]: Optional concrete witness integer.
+struct PiecewiseCollision { first_span: Span, second_span: Span, witness: int | #none }
+
+/// Outcome of pairwise disjointness analysis across all writers to a family.
+///
+/// ## Variants
+/// - [#arbitratedByReducer]: Arbitrated by `with reducer(...)`.
+/// - [#disjoint]: Proved pairwise disjoint.
+/// - [#requiresAssertEmpty]: Needs `#assertEmpty` obligations `[(Span, Span)]`.
+/// - [#collision]: Static collisions `[PiecewiseCollision]`.
+type DisjointnessProof = #arbitratedByReducer
+  | #disjoint
+  | #requiresAssertEmpty([(Span, Span)])
+  | #collision([PiecewiseCollision]);

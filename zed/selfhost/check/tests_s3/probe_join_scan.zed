@@ -1,0 +1,84 @@
+//! Pure-Zed probe exercising `join`, `scan`, and `rec_fold` subsystems end-to-end.
+//!
+//! Mirrors: crates/zed-check/src/join.rs
+
+import check.join.diff.{check_diff, diff_plan_verify_digest};
+
+import check.join.domain.{check_binary_join3};
+
+import check.join.policy.{Join3Policy, JoinInput};
+
+import check.join.range.{IntervalJoinInput, check_interval_overlap_join, interval_plan_verify_digest};
+
+import check.rec_fold.types.{split_loose_atoms};
+
+import check.scan.carrier.{finite_state_cardinality, scalar_carrier_of_type};
+
+import domains.interval.{iv_from_i64};
+
+import intern.interner.{interner_new};
+
+import span.types.{span_synthetic};
+
+import types.arena_ctors.{arena_bounded_morphism, arena_int_interval};
+
+import types.arena_intern.{arena_new};
+
+/// Probes binary join3, structural diff, and interval overlap join plans + digest verification.
+///
+/// ## Returns
+/// Bitmask of passing join checks (`7` when all pass).
+probe_join_subsystem() -> int {
+  sp = span_synthetic();
+  it0 = interner_new();
+  a0 = arena_new();
+  rk1 = arena_int_interval(a0, iv_from_i64(0, 3));
+  rk2 = arena_int_interval(rk1.arena, iv_from_i64(2, 5));
+  rm1 = arena_bounded_morphism(rk2.arena, rk1.id, rk1.id, rk2.arena.int_ty, true);
+  rm2 = arena_bounded_morphism(rm1.arena, rk2.id, rk2.id, rm1.arena.str_ty, true);
+  j_in1 = JoinInput(ty: rm1.id, order: #unknown, span: sp);
+  j_in2 = JoinInput(ty: rm2.id, order: #unknown, span: sp);
+  pol = Join3Policy(left_only: #drop, both: #keep, right_only: #drop);
+  (it1, j3_out) = check_binary_join3(rm2.arena, it0, j_in1, j_in2, pol, sp);
+  (a1, ok1) = match j3_out {
+    #checked(ar, plan) -> (ar, match plan.bounds.both_presence { #empty -> false, _ -> true }),
+    #rejected(ar, _) -> (ar, false),
+  };
+  (it2, diff_out) = check_diff(a1, it1, j_in1, j_in2, #symmetric, sp);
+  (a2, ok2) = match diff_out {
+    #checked(ar, dplan) -> (
+      ar,
+      diff_plan_verify_digest(dplan) && dplan.may_have_removed && dplan.may_have_added,
+    ),
+    #rejected(ar, _) -> (ar, false),
+  };
+  iv_in = IntervalJoinInput(
+    lo_ty: a2.int_ty,
+    hi_ty: a2.int_ty,
+    val_ty: a2.str_ty,
+    envelope: iv_from_i64(0, 10),
+    order: #unknown,
+    span: sp,
+  );
+  iv_out = check_interval_overlap_join(a2, it2, iv_in, iv_in, true, sp);
+  ok3 = match iv_out {
+    #checked(_, iplan) -> interval_plan_verify_digest(iplan) && iplan.half_open,
+    #rejected(_, _) -> false,
+  };
+  (if ok1 then 1 else 0) + (if ok2 then 2 else 0) + (if ok3 then 4 else 0)
+}
+
+/// Probes `scan` carrier classification, finite-state cardinality, and `rec_fold` loose-atom splitting.
+///
+/// ## Returns
+/// Bitmask of passing scan/rec_fold checks (`7` when all pass).
+probe_scan_and_rec_fold() -> int {
+  a0 = arena_new();
+  sc = scalar_carrier_of_type(a0, a0.int_ty);
+  ok1 = match sc { #int -> true, _ -> false };
+  card = finite_state_cardinality(a0, a0.bool_ty);
+  ok2 = match card { 2 -> true, _ -> false };
+  (a1, pure_t, at_t) = split_loose_atoms(a0, a0.int_ty);
+  ok3 = pure_t.raw == a1.int_ty.raw && at_t.raw == a1.never.raw;
+  (if ok1 then 1 else 0) + (if ok2 then 2 else 0) + (if ok3 then 4 else 0)
+}

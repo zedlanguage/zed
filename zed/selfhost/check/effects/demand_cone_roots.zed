@@ -1,0 +1,171 @@
+//! Iterative region-root and 0th-parameter collection backing `effects.demand_cone` (`$O(|AST|)`).
+//!
+//! Mirrors: crates/zed-check/src/effects/demand_cone.rs
+
+import check.effects.walk.{push_non_block_children, push_stmt_body_exprs, unwrap_decl_annots};
+
+import check.s3_core.env.{ResolvedView, rv_decl_def};
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Collected region roots and 0th parameter lookup maps for `#distinctKeys` named-argument extraction.
+///
+/// ## Fields
+/// - [roots]: All callable/binding/lambda body root `ExprId`s.
+/// - [param0_by_def]: First parameter name per callable `DefId.raw`.
+/// - [param0_by_method]: Unique first parameter name per method `SymId.raw` (`#none` if ambiguous).
+struct RegionRootsOut {
+  roots: [ExprId],
+  param0_by_def: Map(int, SymId),
+  param0_by_method: Map(int, SymId | #none),
+}
+
+/// Pushes parameter defaults and body expression onto `(roots, expr_work)`.
+local push_params_and_body(params: [Param], body: ExprId, roots: [ExprId], expr_work: [ExprId]) -> (
+  [ExprId],
+  [ExprId],
+) {
+  sub = loop i {
+    initial .r = roots;
+    initial .e = expr_work;
+    while i < params.len;
+    (r', e') = match params[i] {
+      #outOfBounds -> (r, e),
+      p -> match p.default { #none -> (r, e), d -> (r.push(d), e.push(d)) },
+    };
+  };
+  (sub.r.push(body), sub.e.push(body))
+}
+
+/// Processes one declaration while collecting callable/binding/lambda roots and 0th parameter names.
+local push_decl_region_roots(
+  ast: AstArena,
+  resolved: ResolvedView,
+  outer_did: DeclId,
+  roots: [ExprId],
+  expr_work: [ExprId],
+  p0_def: Map(int, SymId),
+  p0_meth: Map(int, SymId | #none),
+) -> ([ExprId], [ExprId], Map(int, SymId), Map(int, SymId | #none)) {
+  did = unwrap_decl_annots(ast, outer_did);
+  match arena_decl(ast, did) {
+    #function(f) -> {
+      p0d = if f.params.len > 0 {
+        p0_sym = match f.params[0] { #outOfBounds -> SymId(raw: -1), p -> p.name };
+        d_opt = match rv_decl_def(resolved, outer_did) { #none -> rv_decl_def(resolved, did), d -> d };
+        match d_opt { #none -> p0_def, def_id -> p0_def.set(def_id.raw, p0_sym) }
+      } else { p0_def };
+      (r1, e1) = push_params_and_body(f.params, f.body, roots, expr_work);
+      (r1, e1, p0d, p0_meth)
+    },
+    #method(m) -> {
+      (p0d, p0m) = if m.params.len > 0 {
+        p0_sym = match m.params[0] { #outOfBounds -> SymId(raw: -1), p -> p.name };
+        d_opt = match rv_decl_def(resolved, outer_did) { #none -> rv_decl_def(resolved, did), d -> d };
+        p0d1 = match d_opt { #none -> p0_def, def_id -> p0_def.set(def_id.raw, p0_sym) };
+        p0m1 = match p0_meth.get(m.name.raw) {
+          #notFound -> p0_meth.set(m.name.raw, p0_sym),
+          prev -> match prev {
+            #none -> p0_meth,
+            ps -> if ps.raw == p0_sym.raw then p0_meth else p0_meth.set(m.name.raw, #none),
+          },
+        };
+        (p0d1, p0m1)
+      } else { (p0_def, p0_meth) };
+      (r1, e1) = push_params_and_body(m.params, m.body, roots, expr_work);
+      (r1, e1, p0d, p0m)
+    },
+    #bind(b) -> (roots.push(b.value), expr_work.push(b.value), p0_def, p0_meth),
+    #expr(v) -> (roots.push(v), expr_work.push(v), p0_def, p0_meth),
+    #indexedDef(id) -> (roots.push(id.value), expr_work.push(id.value), p0_def, p0_meth),
+    #push(p) -> (roots.push(p.value), expr_work.push(p.value), p0_def, p0_meth),
+    _ -> (roots, expr_work, p0_def, p0_meth),
+  }
+}
+
+/// Iteratively collects all callable/binding/lambda roots and 0th parameter maps in `$O(|AST|)`.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+///
+/// ## Returns
+/// [RegionRootsOut].
+collect_region_roots(ast: AstArena, top_decls: [DeclId], resolved: ResolvedView) -> RegionRootsOut {
+  init_dw = loop {
+    initial i = top_decls.len;
+    initial .out: [DeclId] = [];
+    while i > 0;
+    ni = i - 1;
+    out' = out.push(top_decls[ni] else #outOfBounds -> 0);
+    i' = ni;
+  }.out;
+  ed: [DeclId] = [];
+  ee: [ExprId] = [];
+  res = loop {
+    initial dw = init_dw;
+    initial ew: [ExprId] = [];
+    initial .roots: [ExprId] = [];
+    initial .p0_def: Map(int, SymId) = Map();
+    initial .p0_meth: Map(int, SymId | #none) = Map();
+    while dw.len > 0 || ew.len > 0;
+    if dw.len > 0 {
+      (drest, did) = dw.pop() else #empty -> (ed, 0);
+      (r1, e1, pd1, pm1) = push_decl_region_roots(ast, resolved, did, roots, ew, p0_def, p0_meth);
+      dw' = drest;
+      ew' = e1;
+      roots' = r1;
+      p0_def' = pd1;
+      p0_meth' = pm1;
+    } else {
+      (erest, eid) = ew.pop() else #empty -> (ee, 0);
+      match arena_expr(ast, eid) {
+        #none -> {
+          ew' = erest;
+        },
+        #lambda(lam) -> {
+          ew1 = loop i {
+            initial .e = erest;
+            while i < lam.params.len;
+            e' = match lam.params[i] {
+              #outOfBounds -> e,
+              p -> match p.default { #none -> e, d -> e.push(d) },
+            };
+          }.e;
+          roots' = roots.push(lam.body);
+          ew' = ew1.push(lam.body);
+        },
+        #block(blk) -> {
+          ew0 = match blk.tail { #none -> erest, t -> erest.push(t) };
+          sub = loop i {
+            initial .d = dw;
+            initial .e = ew0;
+            while i < blk.stmts.len;
+            sid = blk.stmts[i] else #outOfBounds -> 0;
+            match arena_stmt(ast, sid) {
+              #decl(did) -> {
+                d' = d.push(did);
+              },
+              _ -> {
+                e' = push_stmt_body_exprs(ast, sid, e);
+              },
+            };
+          };
+          dw' = sub.d;
+          ew' = sub.e;
+        },
+        other -> {
+          ew' = push_non_block_children(other, erest);
+        },
+      };
+    };
+  };
+  RegionRootsOut(roots: res.roots, param0_by_def: res.p0_def, param0_by_method: res.p0_meth)
+}

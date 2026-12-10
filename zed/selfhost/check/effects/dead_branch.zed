@@ -1,0 +1,350 @@
+//! Path-sensitive statically dead-branch helpers and `$O(|AST|)` dead-subtree expansion
+//! (`design/05-02 §2.5`).
+//!
+//! Mirrors: crates/zed-check/src/effects/dead_branch.rs
+
+import check.effects.cryptosafe.{UnpruneCryptoOut, unprune_cryptosafe_secret_branches};
+
+import check.effects.dead_types.{
+  DeadBranchEntry,
+  DeadBranchReason,
+  DeadBranchTable,
+  dead_clear_branch,
+  dead_record_branch,
+};
+
+import check.effects.walk.{push_non_block_children, push_stmt_body_exprs, unwrap_decl_annots};
+
+import check.s3_core.env.{CheckEnv, ResolvedView, check_env_expr_ty, classify_else_pat};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId};
+
+import types.arena_ctors.{arena_atom};
+
+import types.arena_node.{TypeId};
+
+import types.atoms.{atom_tags, extract_atoms, without_atoms};
+
+import types.subtype.{is_subtype};
+
+/// Result of dead-branch pruning queries returning updated `CheckEnv`, `DeadBranchTable`, and boolean flag.
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [dead]: Updated `DeadBranchTable`.
+/// - [is_dead]: `true` iff the branch was proved statically dead.
+struct PruneBranchOut { env: CheckEnv, dead: DeadBranchTable, is_dead: bool }
+
+/// Evaluates whether an `else` handler arm pattern is statically disjoint from [remaining_atoms].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [ast]: Owning `AstArena`.
+/// - [remaining_atoms]: Remaining unhandled failure-atom `TypeId`.
+/// - [pat]: Optional `else` arm pattern handle.
+///
+/// ## Returns
+/// `(CheckEnv, bool)` where `bool` is `true` iff the arm is statically dead.
+is_else_arm_dead(env: CheckEnv, ast: AstArena, remaining_atoms: TypeId, pat: PatId | #none) -> (
+  CheckEnv,
+  bool,
+) = match classify_else_pat(ast, pat) {
+  #catchAll(_) -> (env, remaining_atoms.raw == env.arena.never.raw),
+  #invalid(_) -> (env, false),
+  #tags(tags, _) -> if remaining_atoms.raw == env.arena.never.raw { (env, true) } else if remaining_atoms.raw
+    == env.arena.any_atom.raw { (env, false) } else {
+    present = atom_tags(env.arena, remaining_atoms);
+    res = loop i {
+      initial .a = env.arena;
+      initial .dead = true;
+      while i < tags.len && dead;
+      tag = (tags[i] else #outOfBounds -> SymId(raw: -1)).raw;
+      in_present = loop j {
+        initial .h = false;
+        while j < present.len && !h;
+        h' = (present[j] else #outOfBounds -> -2) == tag;
+      }.h;
+      if in_present {
+        dead' = false;
+      } else {
+        ra = arena_atom(a, tag);
+        a' = ra.arena;
+        sub = match is_subtype(ra.arena, ra.id.raw, remaining_atoms.raw) { #ok(b) -> b, #refusal(_) -> true };
+        if sub {
+          dead' = false;
+        };
+      };
+    };
+    (env with { arena = res.a }, res.dead)
+  },
+};
+
+/// Marks a pruned `if` `then` branch dead when narrowing or singleton polarity proves it unreachable.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead]: Active `DeadBranchTable`.
+/// - [branch]: `then` branch expression.
+/// - [cond]: Condition expression.
+/// - [prev_unreach]: Whether code before the `if` was already unreachable.
+/// - [pure_cond]: Atom-stripped condition type.
+/// - [cond_atoms]: Extracted failure-atom type of condition.
+///
+/// ## Returns
+/// [PruneBranchOut].
+record_pruned_if_branch(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  branch: ExprId,
+  cond: ExprId,
+  prev_unreach: bool,
+  pure_cond: TypeId,
+  cond_atoms: TypeId,
+) -> PruneBranchOut {
+  static_false = pure_cond.raw == env.arena.bool_false.raw
+    || pure_cond.raw == env.arena.never.raw && cond_atoms.raw != env.arena.never.raw;
+  is_dead = env.unreachable && !prev_unreach || static_false;
+  if is_dead {
+    PruneBranchOut(
+      env: env with { unreachable = true },
+      dead: dead_record_branch(dead, branch, #ifConditionPruned, cond),
+      is_dead: true,
+    )
+  } else if !env.unreachable {
+    PruneBranchOut(env:, dead: dead_clear_branch(dead, branch), is_dead: false)
+  } else { PruneBranchOut(env:, dead:, is_dead: false) }
+}
+
+/// Returns `(CheckEnv, bool)` where `bool` is `true` when [expr_id]'s synthesized type contradicts [pol].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [expr_id]: Condition expression.
+/// - [pol]: Expected boolean polarity (`true` or `false`).
+///
+/// ## Returns
+/// `(CheckEnv, bool)`.
+expr_type_contradicts_pol(env: CheckEnv, expr_id: ExprId, pol: bool) -> (
+  CheckEnv,
+  bool,
+) = match check_env_expr_ty(env, expr_id) {
+  #none -> (env, false),
+  ty -> if ty.raw == env.arena.bool_ty.raw { (env, false) } else {
+    (a1, pure) = if ty.raw == env.arena.bool_false.raw || ty.raw == env.arena.bool_true.raw {
+      (env.arena, ty)
+    } else {
+      r = without_atoms(env.arena, ty);
+      (r.arena, r.id)
+    };
+    if pol && pure.raw == a1.bool_false.raw || !pol && pure.raw == a1.bool_true.raw {
+      (env with { arena = a1 }, true)
+    } else if pure.raw == a1.never.raw && ty.raw != a1.never.raw {
+      ra = extract_atoms(a1, ty);
+      (env with { arena = ra.arena }, ra.id.raw != ra.arena.never.raw)
+    } else { (env with { arena = a1 }, false) }
+  },
+};
+
+/// Evaluates whether the `else` branch of `if (cond)` is statically dead and records/clears it.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead]: Active `DeadBranchTable`.
+/// - [else_br]: Optional `else` branch expression.
+/// - [cond]: Condition expression.
+/// - [prev_unreach]: Whether code before the `if` was already unreachable.
+///
+/// ## Returns
+/// [PruneBranchOut].
+record_pruned_if_else_branch(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  else_br: ExprId | #none,
+  cond: ExprId,
+  prev_unreach: bool,
+) -> PruneBranchOut {
+  cond_ty = match check_env_expr_ty(env, cond) { #none -> env.arena.bool_ty, t -> t };
+  (a1, static_true) = if cond_ty.raw == env.arena.bool_true.raw { (env.arena, true) } else if cond_ty.raw
+    == env.arena.bool_ty.raw { (env.arena, false) } else {
+    rp = without_atoms(env.arena, cond_ty);
+    if rp.id.raw == rp.arena.bool_true.raw { (rp.arena, true) } else if rp.id.raw == rp.arena.never.raw
+      && cond_ty.raw != rp.arena.never.raw {
+      ra = extract_atoms(rp.arena, cond_ty);
+      (ra.arena, ra.id.raw != ra.arena.never.raw)
+    } else { (rp.arena, false) }
+  };
+  env1 = env with { arena = a1 };
+  is_dead = env1.unreachable && !prev_unreach || static_true;
+  if is_dead {
+    d1 = match else_br { #none -> dead, eb -> dead_record_branch(dead, eb, #ifConditionPruned, cond) };
+    PruneBranchOut(env: env1 with { unreachable = true }, dead: d1, is_dead: true)
+  } else if !env1.unreachable {
+    d1 = match else_br { #none -> dead, eb -> dead_clear_branch(dead, eb) };
+    PruneBranchOut(env: env1, dead: d1, is_dead: false)
+  } else { PruneBranchOut(env: env1, dead:, is_dead: false) }
+}
+
+/// Pushes declaration body expressions tagged with [in_dead] onto [stack].
+local push_decl_exprs_flagged(ast: AstArena, raw_did: DeclId, in_dead: bool, stack: [(ExprId, bool)]) -> [(
+  ExprId,
+  bool,
+)] {
+  did = unwrap_decl_annots(ast, raw_did);
+  match arena_decl(ast, did) {
+    #function(f) -> {
+      s1 = loop i {
+        initial .sk = stack;
+        while i < f.params.len;
+        sk' = match f.params[i] {
+          #outOfBounds -> sk,
+          p -> match p.default { #none -> sk, d -> sk.push((d, in_dead)) },
+        };
+      }.sk;
+      s1.push((f.body, in_dead))
+    },
+    #method(m) -> {
+      s1 = loop i {
+        initial .sk = stack;
+        while i < m.params.len;
+        sk' = match m.params[i] {
+          #outOfBounds -> sk,
+          p -> match p.default { #none -> sk, d -> sk.push((d, in_dead)) },
+        };
+      }.sk;
+      s1.push((m.body, in_dead))
+    },
+    #bind(b) -> stack.push((b.value, in_dead)),
+    #expr(v) -> stack.push((v, in_dead)),
+    #indexedDef(id) -> stack.push((id.value, in_dead)),
+    #push(p) -> {
+      s1 = stack.push((p.value, in_dead));
+      loop i {
+        initial .sk = s1;
+        while i < p.target.keys.len;
+        sk' = sk.push((p.target.keys[i] else #outOfBounds -> 0, in_dead));
+      }.sk
+    },
+    _ -> stack,
+  }
+}
+
+/// Expands one expression's children with [now_dead] onto `(dw, ew)`.
+local push_expr_children_flagged(
+  ast: AstArena,
+  eid: ExprId,
+  now_dead: bool,
+  dw: [(DeclId, bool)],
+  ew: [(ExprId, bool)],
+) -> ([(DeclId, bool)], [(ExprId, bool)]) = match arena_expr(ast, eid) {
+  #none -> (dw, ew),
+  #lambda(lam) -> {
+    ew1 = loop i {
+      initial .sk = ew;
+      while i < lam.params.len;
+      sk' = match lam.params[i] {
+        #outOfBounds -> sk,
+        p -> match p.default { #none -> sk, d -> sk.push((d, now_dead)) },
+      };
+    }.sk;
+    (dw, ew1.push((lam.body, now_dead)))
+  },
+  #block(blk) -> {
+    ew0 = match blk.tail { #none -> ew, t -> ew.push((t, now_dead)) };
+    res = loop i {
+      initial .d = dw;
+      initial .e = ew0;
+      while i < blk.stmts.len;
+      sid = blk.stmts[i] else #outOfBounds -> 0;
+      match arena_stmt(ast, sid) {
+        #decl(did) -> {
+          d' = d.push((did, now_dead));
+        },
+        _ -> {
+          kids = push_stmt_body_exprs(ast, sid, []);
+          e' = loop j {
+            initial .ee1 = e;
+            while j < kids.len;
+            ee1' = ee1.push((kids[j] else #outOfBounds -> 0, now_dead));
+          }.ee1;
+        },
+      };
+    };
+    (res.d, res.e)
+  },
+  other -> {
+    kids = push_non_block_children(other, []);
+    ew1 = loop j {
+      initial .ee1 = ew;
+      while j < kids.len;
+      ee1' = ee1.push((kids[j] else #outOfBounds -> 0, now_dead));
+    }.ee1;
+    (dw, ew1)
+  },
+};
+
+/// Expands all surviving dead branch roots into `dead.dead_subtrees` iteratively in `$O(|AST|)`.
+local populate_dead_subtrees(ast: AstArena, top_decls: [DeclId], dead: DeadBranchTable) -> DeadBranchTable {
+  init_dw = loop {
+    initial i = top_decls.len;
+    initial .out: [(DeclId, bool)] = [];
+    while i > 0;
+    ni = i - 1;
+    out' = out.push((top_decls[ni] else #outOfBounds -> 0, false));
+    i' = ni;
+  }.out;
+  ed: [(DeclId, bool)] = [];
+  ee: [(ExprId, bool)] = [];
+  ds = loop {
+    initial dw = init_dw;
+    initial ew: [(ExprId, bool)] = [];
+    initial .sub: Set(int) = dead.dead_subtrees;
+    while dw.len > 0 || ew.len > 0;
+    if dw.len > 0 {
+      (drest, pair) = dw.pop() else #empty -> (ed, (0, false));
+      (did, in_dead) = pair;
+      dw' = drest;
+      ew' = push_decl_exprs_flagged(ast, did, in_dead, ew);
+    } else {
+      (erest, pair) = ew.pop() else #empty -> (ee, (0, false));
+      (eid, parent_dead) = pair;
+      now_dead = parent_dead || dead.entries.contains(eid);
+      sub' = if parent_dead then sub.insert(eid) else sub;
+      (dw1, ew1) = push_expr_children_flagged(ast, eid, now_dead, dw, erest);
+      dw' = dw1;
+      ew' = ew1;
+    };
+  }.sub;
+  dead with { dead_subtrees = ds }
+}
+
+/// Resolves `@cryptosafe` secret-condition exceptions and expands surviving dead roots into `dead_subtrees`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Unit top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+/// - [dead]: Mutable-by-value `DeadBranchTable`.
+///
+/// ## Returns
+/// [UnpruneCryptoOut] with finalized `DeadBranchTable` and `full_scan_par_bools`.
+finalize_dead_branches(
+  env: CheckEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+  dead: DeadBranchTable,
+) -> UnpruneCryptoOut {
+  cleared = dead with { dead_subtrees = Set(), pruned_effectful_exprs = Set() };
+  unp = unprune_cryptosafe_secret_branches(env, ast, top_decls, resolved, interner, cleared);
+  final_dead = if unp.dead.entries.len > 0 { populate_dead_subtrees(ast, top_decls, unp.dead) } else {
+    unp.dead
+  };
+  UnpruneCryptoOut(dead: final_dead, full_scan_par_bools: unp.full_scan_par_bools)
+}

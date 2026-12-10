@@ -1,0 +1,208 @@
+//! CRT residue witness solver and sorted cross-modulus residue sweep split from `check.gen.disjoint_horizon`.
+//!
+//! Mirrors: crates/zed-check/src/gen/disjoint_mod.rs
+
+import check.gen.boundary_types.{PiecewiseCollision};
+
+import check.gen.disjoint_horizon.{
+  ResidueEntry,
+  arm_horizon_find_conflict,
+  arm_horizon_insert,
+  arm_horizon_new,
+  branch_paths_exclusive,
+};
+
+import span.types.{span_synthetic};
+
+/// Positive Euclidean greatest common divisor (`>= 1`).
+///
+/// ## Params
+/// - [a]: First integer.
+/// - [b]: Second integer.
+///
+/// ## Returns
+/// `max(gcd(|a|, |b|), 1)`.
+gcd_i64(a: int, b: int) -> int {
+  x0 = if a < 0 then 0 - a else a;
+  y0 = if b < 0 then 0 - b else b;
+  g = loop {
+    initial .x = x0;
+    initial y = y0;
+    while y != 0;
+    r = x mod y else #divByZero -> 0;
+    x' = y;
+    y' = r;
+  }.x;
+  if g < 1 then 1 else g
+}
+
+/// Smallest integer `>= lo` and `<= hi` congruent to `rem (mod modulus)`, or `#none`.
+///
+/// ## Params
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+/// - [modulus]: Positive modulus.
+/// - [rem]: Target remainder.
+///
+/// ## Returns
+/// Witness integer or `#none`.
+first_congruent_in_range(lo: int, hi: int, modulus: int, rem: int) -> int | #none = if lo > hi
+  || modulus <= 0 { #none } else {
+  lo_r = lo mod modulus;
+  rem_r = rem mod modulus;
+  delta = (rem_r - lo_r) mod modulus;
+  cand = lo + delta;
+  if cand <= hi then cand else #none
+};
+
+/// Extended Euclidean algorithm returning `(gcd, s, t)` with `a*s + b*t == gcd`.
+local extended_gcd(a: int, b: int) -> (int, int, int) {
+  st = loop {
+    initial .or_ = a;
+    initial r = b;
+    initial .os = 1;
+    initial s = 0;
+    initial .ot = 0;
+    initial t = 1;
+    while r != 0;
+    q = or_ div r else #divByZero -> 0;
+    nr = or_ - q * r;
+    ns = os - q * s;
+    nt = ot - q * t;
+    or_' = r;
+    r' = nr;
+    os' = s;
+    s' = ns;
+    ot' = t;
+    t' = nt;
+  };
+  (st.or_, st.os, st.ot)
+}
+
+/// Checks CRT solvability of `x === r1 (mod m1) && x === r2 (mod m2)` inside `[lo, hi]`.
+///
+/// ## Params
+/// - [m1]: First modulus.
+/// - [r1]: First remainder.
+/// - [m2]: Second modulus.
+/// - [r2]: Second remainder.
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+///
+/// ## Returns
+/// `#found(witness)` if a witness exists in `[lo, hi]`, or `#none`.
+crt_witness_in_range(m1: int, r1: int, m2: int, r2: int, lo: int, hi: int) -> #found(int) | #none {
+  (g, s, _) = extended_gcd(m1, m2);
+  diff = r2 - r1;
+  if (diff mod g else #divByZero -> 1) != 0 { #none } else {
+    m2_red = m2 div g else #divByZero -> 1;
+    lcm = m1 * m2_red;
+    k = (diff div g else #divByZero -> 0) * s mod m2_red else #divByZero -> 0;
+    x0 = (r1 + m1 * k) mod lcm else #divByZero -> 0;
+    delta = (x0 - (lo mod lcm else #divByZero -> 0)) mod lcm else #divByZero -> 0;
+    cand = lo + delta;
+    if cand <= hi then #found(cand) else #none
+  }
+}
+
+/// Finds a concrete CRT collision match in `left[0..<limit]` against [er].
+local find_crt_match(
+  m_left: int,
+  left: [ResidueEntry],
+  m_right: int,
+  er: ResidueEntry,
+  cand_i: int,
+  limit: int,
+) -> (int, int) | #none {
+  dflt = ResidueEntry(rem: 0, lo: 0, hi: 0, span: span_synthetic(), path: []);
+  cand = left[cand_i] else #outOfBounds -> dflt;
+  lo = if cand.lo >= er.lo then cand.lo else er.lo;
+  hi = if cand.hi <= er.hi then cand.hi else er.hi;
+  match crt_witness_in_range(m_left, cand.rem, m_right, er.rem, lo, hi) {
+    #found(w) -> (cand_i, w),
+    #none -> loop j {
+      initial .f: (int, int) | #none = #none;
+      while j < limit && match f { #none -> true, _ -> false };
+      if j != cand_i {
+        el = left[j] else #outOfBounds -> dflt;
+        if el.hi >= er.lo && !branch_paths_exclusive(el.path, er.path) {
+          ilo = if el.lo >= er.lo then el.lo else er.lo;
+          ihi = if el.hi <= er.hi then el.hi else er.hi;
+          f' = match crt_witness_in_range(m_left, el.rem, m_right, er.rem, ilo, ihi) {
+            #found(w) -> (j, w),
+            #none -> #none,
+          };
+        };
+      };
+    }.f,
+  }
+}
+
+/// Sweeps sorted cross-modulus residue buckets `(left, right)`, appending any CRT collisions.
+///
+/// ## Params
+/// - [m_left]: Left modulus.
+/// - [left]: Sorted left `ResidueEntry` list.
+/// - [m_right]: Right modulus.
+/// - [right]: Sorted right `ResidueEntry` list.
+/// - [swapped]: True on reverse sweep pass.
+/// - [hit_e2]: Tracked hit flags for original right entries.
+/// - [collisions]: Accumulated collisions.
+///
+/// ## Returns
+/// `(hit_e2, collisions)`.
+sweep_crt_sorted(
+  m_left: int,
+  left: [ResidueEntry],
+  m_right: int,
+  right: [ResidueEntry],
+  swapped: bool,
+  hit_e2: [bool],
+  collisions: [PiecewiseCollision],
+) -> ([bool], [PiecewiseCollision]) {
+  dflt = ResidueEntry(rem: 0, lo: 0, hi: 0, span: span_synthetic(), path: []);
+  res = loop ri {
+    initial .h = arm_horizon_new();
+    initial li = 0;
+    initial .hits = hit_e2;
+    initial .cols = collisions;
+    while ri < right.len;
+    er = right[ri] else #outOfBounds -> dflt;
+    adv = loop {
+      initial .idx = li;
+      initial .hz = h;
+      while idx < left.len;
+      el = left[idx] else #outOfBounds -> dflt;
+      if el.lo < er.lo || !swapped && el.lo == er.lo {
+        if !swapped || !(hits[idx] else #outOfBounds -> false) {
+          hz' = arm_horizon_insert(hz, el.path, el.hi, idx, el.span);
+        };
+        idx' = idx + 1;
+      } else {
+        break;
+      };
+    };
+    li' = adv.idx;
+    h' = adv.hz;
+    (hits', cols') = match arm_horizon_find_conflict(adv.hz, er.lo, er.path) {
+      #none -> (hits, cols),
+      (pi, _) -> match find_crt_match(m_left, left, m_right, er, pi, adv.idx) {
+        #none -> (hits, cols),
+        fp -> {
+          (el_idx, w) = fp;
+          el = left[el_idx] else #outOfBounds -> dflt;
+          if swapped {
+            h1 = if el_idx >= 0 && el_idx < hits.len { hits.set(el_idx, true) else #outOfBounds -> [] } else {
+              hits
+            };
+            (h1, cols.push(PiecewiseCollision(first_span: er.span, second_span: el.span, witness: w)))
+          } else {
+            h1 = if ri >= 0 && ri < hits.len { hits.set(ri, true) else #outOfBounds -> [] } else { hits };
+            (h1, cols.push(PiecewiseCollision(first_span: el.span, second_span: er.span, witness: w)))
+          }
+        },
+      },
+    };
+  };
+  (res.hits, res.cols)
+}

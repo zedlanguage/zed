@@ -1,0 +1,302 @@
+//! Shared binding (`Stmt::Bind`, `Decl::Bind`) and indexed-definition handlers for `UnusedGraph`
+//! (`design/03-05b §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/unused_val/stmts.rs
+
+import check.block_check.unused_val.collect.{
+  CollectCtx,
+  ROOT_NODE,
+  ctx_bind_scope_sym,
+  ctx_lookup_loop_var,
+  ctx_push_expr,
+  ctx_push_index_keys,
+  is_underscore_name,
+  ug_add_edge,
+  ug_alloc_node,
+  ug_record_loop_update,
+  ug_set_def_depth,
+};
+
+import check.block_check.unused_val.diag.{BinderKind, BinderRecord, RecordFieldMeta};
+
+import check.s3_core.env.{CheckInputs};
+
+import intern.interner.{SymId, interner_get};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.dot_assign.{DotBindMeta, dot_bind_meta_target_exposed};
+
+import syntax.ast.gen.{primed_base_name};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+/// Finds `DefId` matching `(sym, span)` in `inputs.resolved.defs`.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [sym]: Bound symbol.
+/// - [span]: Binding span.
+///
+/// ## Returns
+/// Matching `DefId`, or `#none`.
+find_binder_def(inputs: CheckInputs, sym: SymId, span: Span) -> DefId | #none {
+  defs = inputs.resolved.defs;
+  loop i {
+    initial .hit: DefId | #none = #none;
+    while i < defs.len && match hit { #none -> true, _ -> false };
+    match defs[i] {
+      #outOfBounds -> {
+        hit' = #none;
+      },
+      d -> if d.name.raw == sym.raw && d.span.start.raw == span.start.raw && d.span.end.raw == span.end.raw {
+        hit' = DefId(raw: i);
+      },
+    };
+  }.hit
+}
+
+/// Maps `(meta, idx)` to a [BinderKind].
+local bind_kind_for(meta: DotBindMeta | #none, idx: int) -> BinderKind = match meta {
+  #none -> #plainBind(idx),
+  m -> match m.destruct {
+    #tuple(_) -> #tupleBind(idx),
+    #record(r) -> match r.fields[idx] {
+      #outOfBounds -> #plainBind(idx),
+      rf -> #recordBind(RecordFieldMeta(field: rf.field, renamed: rf.renamed, span: rf.span)),
+    },
+    #plain -> #plainBind(idx),
+  },
+};
+
+/// Handles one primed loop-state target `x' = ...` inside `handle_bind`.
+local handle_primed_target(
+  c: CollectCtx,
+  sym: SymId,
+  base_str: Utf8String,
+  single_target: bool,
+  stmt_span: Span,
+  owner: int,
+  depth: int,
+  rhs_node: int,
+) -> CollectCtx = if c.loops.len > 0 {
+  base_info = match interner_get(c.inputs.interner, base_str) {
+    #none -> #none,
+    bs -> ctx_lookup_loop_var(c, bs),
+  };
+  g2 = match base_info {
+    #none -> ug_add_edge(c.graph, owner, rhs_node),
+    (bd, bn) -> ug_record_loop_update(ug_add_edge(c.graph, bn, rhs_node), bd, stmt_span, single_target),
+  };
+  g3 = match find_binder_def(c.inputs, sym, stmt_span) {
+    #none -> g2,
+    pd -> {
+      (ga, pn) = ug_set_def_depth(g2, pd, depth);
+      ug_add_edge(ga, pn, rhs_node)
+    },
+  };
+  c with { graph = g3 }
+} else { c with { graph = ug_add_edge(c.graph, owner, rhs_node) } };
+
+/// Handles one non-primed named target inside `handle_bind`.
+local handle_named_bind_target(
+  c: CollectCtx,
+  sym: SymId,
+  idx: int,
+  total: int,
+  meta: DotBindMeta | #none,
+  stmt_span: Span,
+  decl_span: Span,
+  owner: int,
+  depth: int,
+  rhs_node: int,
+  has_bare: bool,
+  writes_ext: bool,
+) -> (CollectCtx, bool, (SymId, DefId | #none) | #none) {
+  def_opt = find_binder_def(c.inputs, sym, decl_span);
+  lb: (SymId, DefId | #none) | #none = if total == 1 then (sym, def_opt) else #none;
+  c1 = match def_opt { #none -> c, d -> ctx_bind_scope_sym(c, sym, d) };
+  exposed = match meta { #none -> false, m -> dot_bind_meta_target_exposed(m, idx) };
+  if exposed || is_underscore_name(c1.inputs.interner, sym) {
+    g_a = ug_add_edge(c1.graph, owner, rhs_node);
+    g_b = match def_opt {
+      #none -> g_a,
+      d -> {
+        (g2, dn) = ug_set_def_depth(g_a, d, depth);
+        ug_add_edge(ug_add_edge(g2, owner, dn), dn, rhs_node)
+      },
+    };
+    (c1 with { graph = g_b }, false, lb)
+  } else {
+    match def_opt {
+      #none -> (c1, false, lb),
+      d -> {
+        (g2, dn) = ug_set_def_depth(c1.graph, d, depth);
+        g3 = ug_add_edge(g2, dn, rhs_node);
+        rec = BinderRecord(
+          def_id: d,
+          node: dn,
+          sym:,
+          stmt_span:,
+          decl_span:,
+          total_targets: total,
+          kind: bind_kind_for(meta, idx),
+          block_has_bare_return: has_bare,
+          writes_external: writes_ext,
+        );
+        (c1 with { graph = g3 with { binders = g3.binders.push(rec) } }, true, lb)
+      },
+    }
+  }
+}
+
+/// Processes a `Stmt::Bind` or `Decl::Bind` into `ctx.graph`.
+///
+/// ## Params
+/// - [ctx]: Active `CollectCtx`.
+/// - [targets]: Binding LHS targets.
+/// - [meta]: Optional dot-assign metadata.
+/// - [value]: RHS expression handle.
+/// - [stmt_span]: Statement span.
+/// - [decl_span]: Declaration span.
+/// - [owner]: Consumer node ID.
+/// - [depth]: Lexical depth.
+/// - [has_bare]: `true` when enclosing block returns a bare expression.
+///
+/// ## Returns
+/// Updated `CollectCtx`.
+handle_bind(
+  ctx: CollectCtx,
+  targets: [BindTarget],
+  meta: DotBindMeta | #none,
+  value: ExprId,
+  stmt_span: Span,
+  decl_span: Span,
+  owner: int,
+  depth: int,
+  has_bare: bool,
+) -> CollectCtx {
+  (g0, rhs_node) = ug_alloc_node(ctx.graph, depth);
+  writes_ext = ctx.eff.expr_writes.contains(value);
+  g1 = if writes_ext then ug_add_edge(g0, ROOT_NODE, rhs_node) else g0;
+  st = loop i {
+    initial .c = ctx with { graph = g1 };
+    initial .has_warn = false;
+    initial .lbind: (SymId, DefId | #none) | #none = #none;
+    while i < targets.len;
+    (c', has_warn', lbind') = match targets[i] {
+      #outOfBounds -> (c, has_warn, lbind),
+      #wild -> (c with { graph = ug_add_edge(c.graph, owner, rhs_node) }, has_warn, lbind),
+      #name(sym) -> match primed_base_name(c.inputs.interner, sym) {
+        #none -> {
+          (c1, w1, lb1) = handle_named_bind_target(
+            c,
+            sym,
+            i,
+            targets.len,
+            meta,
+            stmt_span,
+            decl_span,
+            owner,
+            depth,
+            rhs_node,
+            has_bare,
+            writes_ext,
+          );
+          (c1, has_warn || w1, match lb1 { #none -> lbind, x -> x })
+        },
+        base_str -> (
+          handle_primed_target(c, sym, base_str, targets.len == 1, stmt_span, owner, depth, rhs_node),
+          has_warn,
+          lbind,
+        ),
+      },
+    };
+  };
+  g_fin = if st.has_warn {
+    st.c.graph with { scope_owners = st.c.graph.scope_owners.push((rhs_node, depth + 1)) }
+  } else { st.c.graph };
+  c_fin = st.c with { graph = g_fin };
+  c_fin with { work = c_fin.work.push(#expr(value, rhs_node, depth + 1, st.lbind)) }
+}
+
+/// Processes a local `Stmt::IndexedDef` or `Decl::IndexedDef` into `ctx.graph`.
+///
+/// ## Params
+/// - [ctx]: Active `CollectCtx`.
+/// - [name]: Family symbol.
+/// - [exposed]: `true` when dot-exposed.
+/// - [def_opt]: Optional `DefId`.
+/// - [keys]: Primary index keys.
+/// - [value]: Element expression handle.
+/// - [boundaries]: Attached boundary items.
+/// - [stmt_span]: Statement span.
+/// - [decl_span]: Declaration span.
+/// - [owner]: Consumer node ID.
+/// - [depth]: Lexical depth.
+/// - [has_bare]: `true` when enclosing block returns a bare expression.
+///
+/// ## Returns
+/// Updated `CollectCtx`.
+handle_indexed_def(
+  ctx: CollectCtx,
+  name: SymId,
+  exposed: bool,
+  def_opt: DefId | #none,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  stmt_span: Span,
+  decl_span: Span,
+  owner: int,
+  depth: int,
+  has_bare: bool,
+) -> CollectCtx {
+  (g0, rhs_node) = ug_alloc_node(ctx.graph, depth);
+  writes_ext = ctx.eff.expr_writes.contains(value);
+  g1 = if writes_ext then ug_add_edge(g0, ROOT_NODE, rhs_node) else g0;
+  c0 = ctx with { graph = g1 };
+  c1 = match def_opt {
+    #none -> c0,
+    d -> {
+      ca = ctx_bind_scope_sym(c0, name, d);
+      (g2, dn) = ug_set_def_depth(ca.graph, d, depth);
+      g3 = ug_add_edge(g2, dn, rhs_node);
+      if exposed || is_underscore_name(ca.inputs.interner, name) {
+        ca with { graph = ug_add_edge(g3, owner, dn) }
+      } else {
+        rec = BinderRecord(
+          def_id: d,
+          node: dn,
+          sym: name,
+          stmt_span:,
+          decl_span:,
+          total_targets: 1,
+          kind: #indexedDef,
+          block_has_bare_return: has_bare,
+          writes_external: writes_ext,
+        );
+        g4 = g3 with {
+          scope_owners = g3.scope_owners.push((rhs_node, depth + 1)),
+          binders = g3.binders.push(rec),
+        };
+        ca with { graph = g4 }
+      }
+    },
+  };
+  c2 = loop i {
+    initial .c = c1;
+    while i < boundaries.len;
+    c' = match boundaries[boundaries.len - 1 - i] {
+      #outOfBounds -> c,
+      b -> ctx_push_index_keys(ctx_push_expr(c, b.value, rhs_node, depth + 1), b.keys, rhs_node, depth + 1),
+    };
+  }.c;
+  ctx_push_index_keys(ctx_push_expr(c2, value, rhs_node, depth + 1), keys, rhs_node, depth + 1)
+}

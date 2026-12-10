@@ -1,0 +1,172 @@
+//! Static port direction, commutation policy, and type-facet port-spec extraction helpers for Shard 3 effect
+//! analysis (`zed/selfhost/check/s3_core/ports_types.zed`).
+//!
+//! Bridges `crates/zed-check/src/ports.rs` (`PortDirection`, `Commutes`) and
+//! `crates/zed-check/src/ports_consume/facets.rs` (`extract_port_spec_from_facets`).
+//!
+//! Mirrors: crates/zed-check/src/ports.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.side.{arena_type_facets};
+
+import syntax.ast.ty_pat.{TypeFacet};
+
+/// Direction of a capability port interaction (`design/03-06 §6.2`).
+///
+/// ## Variants
+/// - [#inStream]: Push input stream (`Stream(T)`).
+/// - [#pull]: Demand-driven pull port (`main::files`, `now()`, `m.env`).
+/// - [#outStream]: Streaming output sink (`m.stdout`, `m.stderr`, `log`).
+/// - [#store]: Persistent transactional/KV store (supports both reads and writes).
+type PortDirection = #inStream | #pull | #outStream | #store;
+
+/// Commutation facet declared on a port or foreign function (`design/03-06 §6.6`).
+///
+/// ## Variants
+/// - [#none]: Serial / non-commuting (default).
+/// - [#all]: Fully order-independent across all calls.
+/// - [#interchangeable]: Answers are interchangeable (recorded by keypath for replay).
+/// - [#keypath]: Commutes across distinct keypaths (streaming output sinks).
+/// - [#distinctKeys]: Commutes across statically proved distinct keys.
+type PortCommute = #none | #all | #interchangeable | #keypath | #distinctKeys;
+
+/// Parsed port specification extracted from `with ...` type facets on an AST type node.
+///
+/// ## Fields
+/// - [direction]: Inferred [PortDirection] when this type represents a port (`#none` otherwise).
+/// - [commutes]: Declared [PortCommute] facet.
+/// - [order_independent]: `true` when `with orderIndependent()` is present.
+/// - [idempotent_write]: `true` when `with idempotentWrite()` or `#idempotent` commit strength is declared.
+/// - [transactional]: `true` when `#transactional` commit strength is declared.
+/// - [has_must_consume]: `true` when `with mustConsume(...)` is present.
+struct PortFacetSpec {
+  direction: PortDirection | #none,
+  commutes: PortCommute,
+  order_independent: bool,
+  idempotent_write: bool,
+  transactional: bool,
+  has_must_consume: bool,
+}
+
+/// Default empty [PortFacetSpec] representing a non-port type with no special facets.
+///
+/// ## Returns
+/// Default non-port [PortFacetSpec].
+port_facet_spec_default() -> PortFacetSpec = PortFacetSpec(
+  direction: #none,
+  commutes: #none,
+  order_independent: false,
+  idempotent_write: false,
+  transactional: false,
+  has_must_consume: false,
+);
+
+/// Extracts the first `#atom` argument symbol name of a facet call, if present.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [args]: Facet call arguments.
+///
+/// ## Returns
+/// Atom name string, or `#none`.
+local first_atom_arg_name(ast: AstArena, interner: StringInterner, args: [CallArg]) -> Utf8String | #none {
+  if args.len == 0 { #none } else {
+    val_opt = match args[0] { #outOfBounds -> #none, a -> a.value };
+    match val_opt {
+      #none -> #none,
+      eid -> match arena_expr(ast, eid) { #atom(sym) -> interner_resolve(interner, sym), _ -> #none },
+    }
+  }
+}
+
+/// Maps a `#commutes` facet atom argument into [PortCommute].
+local parse_commute_atom(name: Utf8String | #none) -> PortCommute = match name {
+  #none -> #none,
+  s -> if s == "all" { #all } else if s == "interchangeable" { #interchangeable } else if s == "keypath" {
+    #keypath
+  } else if s == "distinctKeys" { #distinctKeys } else { #none },
+};
+
+/// Inspects an AST type's base name for built-in port types (`Stream`, `Files`, `MainArgs`, `Port`, `Store`).
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [ty_id]: AST `TypeId` handle.
+///
+/// ## Returns
+/// Inferred [PortDirection] or `#none`.
+extract_port_direction_from_type(ast: AstArena, interner: StringInterner, ty_id: int) -> PortDirection
+  | #none {
+  head_sym: SymId | #none = match arena_ty(ast, ty_id) {
+    #name(path) -> if path.len > 0 { path[path.len - 1] else #outOfBounds -> #none } else { #none },
+    #apply(ap) -> if ap.path.len > 0 { ap.path[ap.path.len - 1] else #outOfBounds -> #none } else { #none },
+    _ -> #none,
+  };
+  match head_sym {
+    #none -> #none,
+    sym -> match interner_resolve(interner, sym) {
+      #none -> #none,
+      name -> if name == "Stream" || name == "InStream" || name == "InPort" { #inStream } else if name
+        == "OutStream"
+        || name == "OutPort"
+        || name == "Sink" { #outStream } else if name == "Store" || name == "KvStore" { #store } else if name
+        == "Files"
+        || name == "MainArgs"
+        || name == "PullPort"
+        || name == "Clock"
+        || name == "Process"
+        || name == "Socket" { #pull } else { #none },
+    },
+  }
+}
+
+/// Extracts port direction, commutation, idempotency, and consumption specs from an AST type and its facets.
+///
+/// Mirrors `crates/zed-check/src/ports_consume/facets.rs::extract_port_spec_from_facets`.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [ty_id]: AST `TypeId` handle.
+///
+/// ## Returns
+/// Populated [PortFacetSpec].
+extract_port_spec_from_facets(ast: AstArena, interner: StringInterner, ty_id: int) -> PortFacetSpec {
+  base_dir = extract_port_direction_from_type(ast, interner, ty_id);
+  empty_f: [TypeFacet] = [];
+  facets = match arena_type_facets(ast, ty_id) { #none -> empty_f, fs -> fs };
+  loop i {
+    initial .spec = port_facet_spec_default() with { direction = base_dir };
+    while i < facets.len;
+    spec' = match facets[i] {
+      #outOfBounds -> spec,
+      tf -> match interner_resolve(interner, tf.facet) {
+        #none -> spec,
+        fname -> if fname == "store" { spec with { direction = #store } } else if fname == "port"
+          || fname == "inPort" { spec with { direction = #inStream } } else if fname == "outPort" {
+          spec with { direction = #outStream }
+        } else if fname == "commutes" {
+          spec with { commutes = parse_commute_atom(first_atom_arg_name(ast, interner, tf.args)) }
+        } else if fname == "orderIndependent" { spec with { order_independent = true } } else if fname
+          == "idempotentWrite"
+          || fname == "idempotent" { spec with { idempotent_write = true } } else if fname == "commit"
+          || fname == "commitStrength" {
+          arg_s = first_atom_arg_name(ast, interner, tf.args);
+          match arg_s {
+            #none -> spec,
+            s -> if s == "idempotent" { spec with { idempotent_write = true } } else if s == "transactional" {
+              spec with { transactional = true }
+            } else { spec },
+          }
+        } else if fname == "mustConsume" { spec with { has_must_consume = true } } else { spec },
+      },
+    };
+  }.spec
+}

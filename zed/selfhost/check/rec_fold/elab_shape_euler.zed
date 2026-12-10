@@ -1,0 +1,156 @@
+//! Pure tagged-atom `EulerMemberSpec` descriptor extraction for constant-stack `.fold` and `.map` lowering
+//! (`R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold/elab_shape_ast.rs
+
+import check.rec_fold.elab_shape_types.{RecMemberShape, ShapeNode};
+
+import check.rec_fold.index_build.{RecFoldTable, decl_name};
+
+import check.s3_core.env.{CheckInputs};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import zir.facts.{ZirType};
+
+import zir.rec.types.{EulerMemberSpec, EulerSlotKind, EulerVariantSpec, MappedParamSlot};
+
+/// Classifies one Euler variant's payload slots into `[EulerSlotKind]`.
+local classify_euler_slots(
+  nodes: [ShapeNode],
+  slots: [int],
+  tr_specs: [(SymId, ZirType, ZirType)] | #none,
+) -> [EulerSlotKind] | #none {
+  sres = loop k {
+    initial .es: [EulerSlotKind] = [];
+    initial .sok = true;
+    while sok && k < slots.len;
+    sid = slots[k] else #outOfBounds -> -1;
+    match nodes[sid] {
+      #passThrough -> {
+        es' = es.push(#scalarPayload(#unknown));
+      },
+      #memberRef(m) -> {
+        es' = es.push(#recursiveChild(m));
+      },
+      #mappedParam(idx) -> match tr_specs {
+        #none -> {
+          sok' = false;
+        },
+        trs -> match trs[idx] {
+          #outOfBounds -> {
+            sok' = false;
+          },
+          (param, src_ty, dst_ty) -> {
+            es' = es.push(#mappedParam(MappedParamSlot(param:, src_ty:, dst_ty:)));
+          },
+        },
+      },
+      _ -> {
+        sok' = false;
+      },
+    };
+  };
+  if sres.sok then sres.es else #none
+}
+
+/// Extracts Euler-tour variants from a pure tagged-atom union/atom shape node.
+local extract_euler_variants(
+  nodes: [ShapeNode],
+  root: int,
+  tr_specs: [(SymId, ZirType, ZirType)] | #none,
+) -> ([EulerVariantSpec], [bool]) | #none {
+  arm_ids: [int] | #none = match nodes[root] {
+    #atom(_, _) -> [root],
+    #union(arms) -> loop i {
+      initial .out: [int] = [];
+      while i < arms.len;
+      (_, id) = arms[i] else #outOfBounds -> (#defaultNonAtom, -1);
+      out' = out.push(id);
+    }.out,
+    _ -> #none,
+  };
+  match arm_ids {
+    #none -> #none,
+    aids -> {
+      st = loop i {
+        initial .vs: [EulerVariantSpec] = [];
+        initial .ms: [bool] = [];
+        initial .ok = true;
+        while ok && i < aids.len;
+        aid = aids[i] else #outOfBounds -> -1;
+        match nodes[aid] {
+          #atom(tag, slots) -> match classify_euler_slots(nodes, slots, tr_specs) {
+            #none -> {
+              ok' = false;
+            },
+            es -> {
+              ms' = ms.push(slots.len > 1);
+              vs' = vs.push(EulerVariantSpec(tag:, slots: es));
+            },
+          },
+          _ -> {
+            ok' = false;
+          },
+        };
+      };
+      if st.ok then (st.vs, st.ms) else #none
+    },
+  }
+}
+
+/// Extracts Euler-tour SCC member descriptors for pure tagged-atom fold or map.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [table]: Indexed `RecFoldTable`.
+/// - [scc_defs]: Ordered SCC member `DefId`s.
+/// - [nodes]: Shape node pool.
+/// - [members]: Member shapes.
+/// - [tr_specs]: Optional mapped-parameter specs for `.map`.
+///
+/// ## Returns
+/// Pair `([EulerMemberSpec], multi_slot_flags)`, or `#none`.
+extract_euler_scc(
+  inputs: CheckInputs,
+  table: RecFoldTable,
+  scc_defs: [DefId],
+  nodes: [ShapeNode],
+  members: [RecMemberShape],
+  tr_specs: [(SymId, ZirType, ZirType)] | #none,
+) -> ([EulerMemberSpec], [[bool]]) | #none {
+  st = loop i {
+    initial .out: [EulerMemberSpec] = [];
+    initial .multi: [[bool]] = [];
+    initial .ok = true;
+    while ok && i < scc_defs.len;
+    mdef = scc_defs[i] else #outOfBounds -> DefId(raw: -1);
+    match table.index.decl_by_def.get(mdef.raw) {
+      #notFound -> {
+        ok' = false;
+      },
+      did -> match members[i] {
+        #outOfBounds -> {
+          ok' = false;
+        },
+        mem -> match decl_name(inputs.ast, did) {
+          #none -> {
+            ok' = false;
+          },
+          name -> match extract_euler_variants(nodes, mem.root_node, tr_specs) {
+            #none -> {
+              ok' = false;
+            },
+            (variants, vm) -> {
+              out' = out.push(EulerMemberSpec(name:, variants:, result_ty: mem.result_ty));
+              multi' = multi.push(vm);
+            },
+          },
+        },
+      },
+    };
+  };
+  if st.ok then (st.out, st.multi) else #none
+}

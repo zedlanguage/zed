@@ -1,0 +1,292 @@
+//! Loop and `for` uniform four-form finalization helpers (`design/03-02 §2.1`, `design/03-04 §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/branches.rs
+
+import check.block_check.analyze.{scan_block_items};
+
+import check.block_check.diags.{UnmaskedBindingInfo, emit_multiple_bare_expressions};
+
+import check.block_check.dot_diags.{emit_bare_with_exposed};
+
+import check.block_check.types.{BlockForm, BlockTable, EmptyBlockCheck, block_table_is_empty};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import diag.text_util.{str_cmp_bytes};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_stmt, arena_stmt_span};
+
+import syntax.ast.gen.{InitialInfo, LoopSyntaxSummary};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+/// Input metadata for [finish_loop_uniform].
+///
+/// ## Fields
+/// - [id]: Loop expression handle.
+/// - [body]: Loop body block expression handle.
+/// - [span]: Loop source span.
+/// - [summary]: Structural `LoopSyntaxSummary`.
+/// - [body_ty]: Optional evaluated body type.
+/// - [guard_atoms]: Failure atoms bubbled from loop guards.
+struct LoopUniformInput {
+  id: ExprId,
+  body: ExprId,
+  span: Span,
+  summary: LoopSyntaxSummary,
+  body_ty: TypeId | #none,
+  guard_atoms: TypeId,
+}
+
+/// Output of [finish_loop_uniform].
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [tbl]: Updated `BlockTable`.
+/// - [frame_ty]: Optional overridden frame type (`#none` for Form 2 record loops).
+/// - [result_ty]: Optional overridden result type (`#none` for Form 2 record loops).
+struct LoopUniformOut { env: CheckEnv, tbl: BlockTable, frame_ty: TypeId | #none, result_ty: TypeId | #none }
+
+/// Indexes `initial` statement spans by initialized symbol raw ID.
+local index_initial_spans(ast: AstArena, initials: [InitialInfo]) -> Map(int, Span) = loop i {
+  initial .m: Map(int, Span) = Map();
+  while i < initials.len;
+  m' = match initials[i] {
+    #outOfBounds -> m,
+    init -> {
+      sp = match arena_stmt_span(ast, init.stmt) { #none -> init.span, s -> s };
+      match arena_stmt(ast, init.stmt) {
+        #initial(st) -> match st.target {
+          #typed(t) -> if m.contains(t.name.raw) then m else m.set(t.name.raw, sp),
+          #indexed(ix) -> if m.contains(ix.name.raw) then m else m.set(ix.name.raw, sp),
+          #names(ns) -> loop k {
+            initial .mm = m;
+            while k < ns.len;
+            nm = (ns[k] else #outOfBounds -> SymId(raw: -1)).raw;
+            mm' = if mm.contains(nm) then mm else mm.set(nm, sp);
+          }.mm,
+          #frameBoundary(fb) -> if m.contains(fb.field.raw) then m else m.set(fb.field.raw, sp),
+        },
+        _ -> m,
+      }
+    },
+  };
+}.m;
+
+/// Sorts and deduplicates symbols by `(resolved_name, sym.raw)`.
+local sort_dedup_field_syms(interner: StringInterner, syms: [SymId]) -> [SymId] {
+  n = syms.len;
+  if n <= 1 { syms } else {
+    sorted = loop {
+      initial .cur = syms;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [SymId] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        merged = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> SymId(raw: 0));
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> SymId(raw: 0));
+            i' = i + 1;
+          } else {
+            sa = cur[i] else #outOfBounds -> SymId(raw: 0);
+            sb = cur[j] else #outOfBounds -> SymId(raw: 0);
+            na = match interner_resolve(interner, sa) { #none -> "", s -> s };
+            nb = match interner_resolve(interner, sb) { #none -> "", s -> s };
+            c = str_cmp_bytes(na, nb);
+            if if c != 0 then c > 0 else sa.raw > sb.raw {
+              acc' = acc.push(sb);
+              j' = j + 1;
+            } else {
+              acc' = acc.push(sa);
+              i' = i + 1;
+            };
+          };
+        }.acc;
+        out' = merged;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur;
+    loop i {
+      initial .out: [SymId] = [];
+      while i < sorted.len;
+      s = sorted[i] else #outOfBounds -> SymId(raw: 0);
+      if out.len == 0 || (out[out.len - 1] else #outOfBounds -> SymId(raw: -1)).raw != s.raw {
+        out' = out.push(s);
+      };
+    }.out
+  }
+}
+
+/// Collects exposed generation variables and non-local step-locals for [loop_in].
+local collect_loop_exposed(
+  ast: AstArena,
+  loop_in: LoopUniformInput,
+  lh_set: Set(int),
+) -> [UnmaskedBindingInfo] {
+  init_spans = index_initial_spans(ast, loop_in.summary.initials);
+  exp0 = loop i {
+    initial .out: [UnmaskedBindingInfo] = [];
+    while i < loop_in.summary.gen_vars.len;
+    gv = loop_in.summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1);
+    if !lh_set.contains(gv.raw) {
+      sp = init_spans.get(gv.raw) else #notFound -> loop_in.span;
+      out' = out.push(UnmaskedBindingInfo(name: gv, stmt_span: sp, can_prepend_local: false));
+    };
+  }.out;
+  loop i {
+    initial .out = exp0;
+    while i < loop_in.summary.step_locals.len;
+    out' = match loop_in.summary.step_locals[i] {
+      #outOfBounds -> out,
+      sl -> if !sl.is_local {
+        out.push(UnmaskedBindingInfo(name: sl.name, stmt_span: sl.span, can_prepend_local: true))
+      } else { out },
+    };
+  }.out
+}
+
+/// Finalizes a Form 0 empty loop expression and schedules post-effect verification.
+local finalize_empty_loop(
+  env: CheckEnv,
+  tbl: BlockTable,
+  loop_in: LoopUniformInput,
+  body_loop_effect: bool,
+) -> LoopUniformOut {
+  has_break = loop i {
+    initial .h = false;
+    while !h && i < loop_in.summary.stops.len;
+    if match loop_in.summary.stops[i] { #outOfBounds -> false, st -> st.kind == #break } {
+      h' = true;
+    };
+  }.h;
+  has_eff = body_loop_effect || loop_in.summary.gen_updates.len > 0 || has_break;
+  chk = EmptyBlockCheck(
+    expr: loop_in.id,
+    span: loop_in.span,
+    has_loop_or_stream_effect: has_eff,
+    is_else_branch_with_if_end: #none,
+    is_main_body: false,
+  );
+  t2 = tbl with {
+    block_forms = tbl.block_forms.set(loop_in.id, #empty),
+    deferred_empty_blocks = tbl.deferred_empty_blocks.set(loop_in.id, chk),
+  };
+  (ar_f, res_ty) = if !type_id_eq(loop_in.guard_atoms, env.arena.never) {
+    ru = arena_union(env.arena, [env.arena.unit, loop_in.guard_atoms]);
+    (ru.arena, ru.id)
+  } else { (env.arena, env.arena.unit) };
+  LoopUniformOut(env: env with { arena = ar_f }, tbl: t2, frame_ty: ar_f.unit, result_ty: res_ty)
+}
+
+/// Applies the uniform four-form block rule to a converged `#loop` expression.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [loop_in]: [LoopUniformInput].
+///
+/// ## Returns
+/// [LoopUniformOut].
+finish_loop_uniform(
+  env: CheckEnv,
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  loop_in: LoopUniformInput,
+) -> LoopUniformOut {
+  lh_set = loop i {
+    initial .s: Set(int) = Set();
+    while i < loop_in.summary.local_hidden.len;
+    s' = s.insert((loop_in.summary.local_hidden[i] else #outOfBounds -> SymId(raw: -1)).raw);
+  }.s;
+  exposed = collect_loop_exposed(inputs.ast, loop_in, lh_set);
+  (e1, t1, scan) = scan_block_items(env, tbl, inputs, loop_in.body, loop_in.body_ty);
+  e2 = if scan.bare_exprs.len >= 2 {
+    match scan.bare_exprs[0] {
+      #outOfBounds -> e1,
+      (_, i0, _) -> match scan.bare_exprs[1] {
+        #outOfBounds -> e1,
+        (_, i1, _) -> emit_multiple_bare_expressions(e1, inputs.source, i0, i1),
+      },
+    }
+  } else { e1 };
+  if exposed.len > 0 && scan.bare_exprs.len > 0 {
+    e3 = match scan.bare_exprs[scan.bare_exprs.len - 1] {
+      #outOfBounds -> e2,
+      (_, last_info, _) -> emit_bare_with_exposed(e2, inputs, exposed, last_info),
+    };
+    LoopUniformOut(
+      env: e3,
+      tbl: t1 with { block_forms = t1.block_forms.set(loop_in.id, #bareExpr) },
+      frame_ty: #none,
+      result_ty: #none,
+    )
+  } else if exposed.len > 0 {
+    raw_names = loop i {
+      initial .out: [SymId] = [];
+      while i < exposed.len;
+      out' = match exposed[i] { #outOfBounds -> out, u -> out.push(u.name) };
+    }.out;
+    names = sort_dedup_field_syms(inputs.interner, raw_names);
+    LoopUniformOut(
+      env: e2,
+      tbl: t1 with { block_forms = t1.block_forms.set(loop_in.id, #exposedRecord(names)) },
+      frame_ty: #none,
+      result_ty: #none,
+    )
+  } else if scan.bare_exprs.len == 0 {
+    finalize_empty_loop(e2, t1, loop_in, scan.has_loop_or_stream_effect)
+  } else {
+    bare_ty = match scan.bare_exprs[0] { #outOfBounds -> e2.arena.unit, (_, _, bt) -> bt };
+    form: BlockForm = if scan.has_local_bind || lh_set.len > 0 then #maskedBareExpr else #bareExpr;
+    (ar_f, res_ty) = if !type_id_eq(loop_in.guard_atoms, e2.arena.never) {
+      ru = arena_union(e2.arena, [bare_ty, loop_in.guard_atoms]);
+      (ru.arena, ru.id)
+    } else { (e2.arena, bare_ty) };
+    LoopUniformOut(
+      env: e2 with { arena = ar_f },
+      tbl: t1 with { block_forms = t1.block_forms.set(loop_in.id, form) },
+      frame_ty: bare_ty,
+      result_ty: res_ty,
+    )
+  }
+}
+
+/// Applies the uniform four-form rule to a finished `#for` expression.
+///
+/// ## Params
+/// - [tbl]: Active `BlockTable`.
+/// - [for_id]: `for` expression handle.
+/// - [body_id]: `for` body block expression handle.
+/// - [unit_ty]: `arena.unit` type handle.
+/// - [result_ty]: Current inferred `for` result type.
+///
+/// ## Returns
+/// Pair `(updated_tbl, updated_result_ty)`.
+finish_for_uniform(tbl: BlockTable, for_id: ExprId, body_id: ExprId, unit_ty: TypeId, result_ty: TypeId) -> (
+  BlockTable,
+  TypeId,
+) = if block_table_is_empty(tbl, body_id) {
+  (tbl with { block_forms = tbl.block_forms.set(for_id, #empty) }, unit_ty)
+} else { (tbl with { block_forms = tbl.block_forms.set(for_id, #bareExpr) }, result_ty) };

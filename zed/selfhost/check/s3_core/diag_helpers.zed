@@ -1,0 +1,101 @@
+//! Diagnostic helper constructors shared across Shard 3 join, scan, recursive-fold, block, effect, and
+//! generation checkers (`zed/selfhost/check/s3_core/diag_helpers.zed`).
+//!
+//! Bridges `crates/zed-check/src/diag.rs` (`E_TYPE_MISMATCH`, `E_ARITY_MISMATCH`, `E_UNKNOWN_FIELD`,
+//! `invalid_op_diag`, `type_mismatch_diag`).
+//!
+//! Mirrors: crates/zed-check/src/failure.rs
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import diag.model.{DiagDoc, diag_error, diag_with_primary_label};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.print.{format_type};
+
+/// Diagnostic code for static type mismatches.
+E_TYPE_MISMATCH = "E_TYPE_MISMATCH";
+
+/// Diagnostic code for function or method call arity mismatches.
+E_ARITY_MISMATCH = "E_ARITY_MISMATCH";
+
+/// Diagnostic code for accessing an unknown structural record or struct field.
+E_UNKNOWN_FIELD = "E_UNKNOWN_FIELD";
+
+/// Builds a type mismatch error diagnostic at [span].
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [span]: Failure source span.
+/// - [expected]: Expected supertype.
+/// - [found]: Actual inferred type.
+/// - [context]: Plain-English context label.
+///
+/// ## Returns
+/// Structured [DiagDoc].
+type_mismatch_diag(
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  expected: TypeId,
+  found: TypeId,
+  context: Utf8String,
+) -> DiagDoc {
+  exp_s = format_type(arena, interner, expected.raw);
+  fnd_s = format_type(arena, interner, found.raw);
+  msg = context ++ ": expected `" ++ exp_s ++ "`, found `" ++ fnd_s ++ "`";
+  diag_with_primary_label(diag_error(E_TYPE_MISMATCH, span, msg), span, "found `" ++ fnd_s ++ "`")
+}
+
+/// Builds an invalid-operation error diagnostic at [span] listing operand types.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [span]: Failure source span.
+/// - [op_name]: Operation name.
+/// - [operands]: Operand types formatted in the label.
+/// - [detail]: Plain-English explanation.
+///
+/// ## Returns
+/// Structured [DiagDoc].
+invalid_op_diag(
+  arena: TypeArena,
+  interner: StringInterner,
+  span: Span,
+  op_name: Utf8String,
+  operands: [TypeId],
+  detail: Utf8String,
+) -> DiagDoc {
+  tys_str = loop i {
+    initial .acc = "";
+    while i < operands.len;
+    tid = operands[i] else #outOfBounds -> arena.never;
+    piece = format_type(arena, interner, tid.raw);
+    acc' = if i == 0 then piece else acc ++ ", " ++ piece;
+  }.acc;
+  headline = "`" ++ op_name ++ "`: " ++ detail;
+  lbl = if operands.len == 0 then detail else "operand types: `" ++ tys_str ++ "`";
+  diag_with_primary_label(diag_error(E_TYPE_MISMATCH, span, headline), span, lbl)
+}
+
+/// Builds an arity mismatch error diagnostic at [span].
+///
+/// ## Params
+/// - [op_name]: Operation or method name.
+/// - [expected]: Expected argument count.
+/// - [found]: Actual argument count.
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// Structured [DiagDoc].
+expect_arity_diag(op_name: Utf8String, expected: int, found: int, span: Span) -> DiagDoc {
+  msg = "`" ++ op_name ++ "` expects " ++ int_to_dec(expected) ++ " argument(s), found " ++ int_to_dec(found);
+  diag_with_primary_label(diag_error(E_ARITY_MISMATCH, span, msg), span, "arity mismatch")
+}

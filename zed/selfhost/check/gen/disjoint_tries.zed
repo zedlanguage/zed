@@ -1,0 +1,384 @@
+//! Flat-arena `$O(\text{depth})$` Pigeonhole witness tries (`DiagWitnessTrie` and `BridgeWitnessTrie`) split
+//! from `check.gen.disjoint_horizon`.
+//!
+//! Mirrors: crates/zed-check/src/gen/disjoint_horizon.rs
+
+import check.gen.boundary_types.{ExclusiveArm, opt_sym_eq};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+/// Pigeonhole diagonal witness trie node (`<= 3` leaf, `<= 8` branch entries).
+local struct DiagTNode {
+  leaf: [(SymId | #none, int, Span)],
+  branches: [(int, SymId | #none, int, Span)],
+  children: Map((int, int), int),
+}
+
+/// Empty [DiagTNode].
+local diag_tnode_new() -> DiagTNode = DiagTNode(leaf: [], branches: [], children: Map());
+
+/// Flat-arena `$O(\text{depth})$` Pigeonhole witness trie keyed by `SymId | #none`.
+///
+/// ## Fields
+/// - [nodes]: Flat node arena (root at `0`).
+struct DiagWitnessTrie { nodes: [DiagTNode] }
+
+/// Creates an empty [DiagWitnessTrie].
+///
+/// ## Returns
+/// Empty [DiagWitnessTrie].
+diag_trie_new() -> DiagWitnessTrie = DiagWitnessTrie(nodes: [diag_tnode_new()]);
+
+/// Updates `nodes[idx]` in place (`RC=1` safe).
+local set_dnode(xs: [DiagTNode], idx: int, val: DiagTNode) -> [DiagTNode] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Inserts `(sym, path, idx, span)` into [t] in `$O(\text{path.len})$`.
+///
+/// ## Params
+/// - [t]: Active [DiagWitnessTrie].
+/// - [sym]: Diagonal symbol (`#none` for constant).
+/// - [path]: Ancestor branch path.
+/// - [idx]: Writer index.
+/// - [span]: Writer span.
+///
+/// ## Returns
+/// Updated [DiagWitnessTrie].
+diag_trie_insert(
+  t: DiagWitnessTrie,
+  sym: SymId | #none,
+  path: [ExclusiveArm],
+  idx: int,
+  span: Span,
+) -> DiagWitnessTrie {
+  w = loop i {
+    initial .nodes = t.nodes;
+    initial .cur = 0;
+    while i < path.len;
+    ea = path[i] else #outOfBounds -> ExclusiveArm(branch_id: 0, arm_idx: 0);
+    nd0 = nodes[cur] else #outOfBounds -> diag_tnode_new();
+    nd1 = if nd0.branches.len < 8 {
+      cnts = loop j {
+        initial .dup = false;
+        initial .rc = 0;
+        initial .cc = 0;
+        while !dup && j < nd0.branches.len;
+        (b, s, _, _) = nd0.branches[j] else #outOfBounds -> (-1, #none, 0, span);
+        if b == ea.branch_id && opt_sym_eq(s, sym) {
+          dup' = true;
+        } else {
+          if b == ea.branch_id {
+            rc' = rc + 1;
+          };
+          if opt_sym_eq(s, sym) {
+            cc' = cc + 1;
+          };
+        };
+      };
+      if !cnts.dup && cnts.rc < 3 && cnts.cc < 2 {
+        nd0 with { branches = nd0.branches.push((ea.branch_id, sym, idx, span)) }
+      } else { nd0 }
+    } else { nd0 };
+    key = (ea.branch_id, ea.arm_idx);
+    match nd1.children.get(key) {
+      #notFound -> {
+        cid = nodes.len;
+        nd2 = nd1 with { children = nd1.children.set(key, cid) };
+        nodes' = set_dnode(nodes, cur, nd2).push(diag_tnode_new());
+        cur' = cid;
+      },
+      cid -> {
+        nodes' = set_dnode(nodes, cur, nd1);
+        cur' = cid;
+      },
+    };
+  };
+  lf = w.nodes[w.cur] else #outOfBounds -> diag_tnode_new();
+  has_s = loop j {
+    initial .h = false;
+    while !h && j < lf.leaf.len;
+    (s, _, _) = lf.leaf[j] else #outOfBounds -> (#none, 0, span);
+    h' = opt_sym_eq(s, sym);
+  }.h;
+  nf = if lf.leaf.len < 3 && !has_s {
+    set_dnode(w.nodes, w.cur, lf with { leaf = lf.leaf.push((sym, idx, span)) })
+  } else { w.nodes };
+  DiagWitnessTrie(nodes: nf)
+}
+
+/// Scans one `DiagTNode` for earliest entry matching exclusions `(excl_b, e1, e2)`.
+local scan_diag_node(
+  nd: DiagTNode,
+  excl_b: int | #none,
+  e1: SymId | #none,
+  e2: SymId | #none,
+  b0: (int, Span) | #none,
+) -> (int, Span) | #none {
+  b1 = loop j {
+    initial .b = b0;
+    while j < nd.leaf.len;
+    (s, ix, sp) = nd.leaf[j] else #outOfBounds -> (#none, 0, span_synthetic());
+    if !opt_sym_eq(s, e1) && !opt_sym_eq(s, e2) {
+      b' = match b { #none -> (ix, sp), (pi, ps) -> if ix < pi then (ix, sp) else (pi, ps) };
+    };
+  }.b;
+  loop j {
+    initial .b = b1;
+    while j < nd.branches.len;
+    (br, s, ix, sp) = nd.branches[j] else #outOfBounds -> (-1, #none, 0, span_synthetic());
+    br_ok = match excl_b { #none -> true, eb -> br != eb };
+    if br_ok && !opt_sym_eq(s, e1) && !opt_sym_eq(s, e2) {
+      b' = match b { #none -> (ix, sp), (pi, ps) -> if ix < pi then (ix, sp) else (pi, ps) };
+    };
+  }.b
+}
+
+/// Queries [t] for earliest non-exclusive witness whose symbol differs from [e1] and [e2].
+///
+/// ## Params
+/// - [t]: Active [DiagWitnessTrie].
+/// - [e1]: First excluded symbol.
+/// - [e2]: Second excluded symbol.
+/// - [path]: Query ancestor branch path.
+///
+/// ## Returns
+/// Earliest `(idx, Span)` or `#none`.
+diag_trie_find_excluding(t: DiagWitnessTrie, e1: SymId | #none, e2: SymId | #none, path: [ExclusiveArm]) -> (
+  int,
+  Span,
+)
+  | #none {
+  res = loop i {
+    initial .cur = 0;
+    initial .best: (int, Span) | #none = #none;
+    initial .ended = false;
+    while !ended && i < path.len;
+    ea = path[i] else #outOfBounds -> ExclusiveArm(branch_id: 0, arm_idx: 0);
+    nd = t.nodes[cur] else #outOfBounds -> diag_tnode_new();
+    best' = scan_diag_node(nd, ea.branch_id, e1, e2, best);
+    match nd.children.get((ea.branch_id, ea.arm_idx)) {
+      #notFound -> {
+        ended' = true;
+      },
+      nxt -> {
+        cur' = nxt;
+      },
+    };
+  };
+  if res.ended { res.best } else {
+    scan_diag_node(t.nodes[res.cur] else #outOfBounds -> diag_tnode_new(), #none, e1, e2, res.best)
+  }
+}
+
+/// Bridge Pigeonhole witness trie node (`<= 5` leaf, `<= 16` branch entries).
+local struct BridgeTNode {
+  leaf: [(SymId | #none, SymId | #none, int, Span)],
+  branches: [(int, SymId | #none, SymId | #none, int, Span)],
+  children: Map((int, int), int),
+}
+
+/// Empty [BridgeTNode].
+local bridge_tnode_new() -> BridgeTNode = BridgeTNode(leaf: [], branches: [], children: Map());
+
+/// Flat-arena `$O(\text{depth})$` Pigeonhole witness trie keyed by `(lo_sym, hi_sym)`.
+///
+/// ## Fields
+/// - [nodes]: Flat node arena (root at `0`).
+struct BridgeWitnessTrie { nodes: [BridgeTNode] }
+
+/// Creates an empty [BridgeWitnessTrie].
+///
+/// ## Returns
+/// Empty [BridgeWitnessTrie].
+bridge_trie_new() -> BridgeWitnessTrie = BridgeWitnessTrie(nodes: [bridge_tnode_new()]);
+
+/// Updates `nodes[idx]` in place (`RC=1` safe).
+local set_bnode(xs: [BridgeTNode], idx: int, val: BridgeTNode) -> [BridgeTNode] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Inserts one `(branch_id, lo, hi, idx, span)` entry into `nd0.branches` respecting Pigeonhole bounds.
+local insert_bridge_branch_entry(
+  nd0: BridgeTNode,
+  branch_id: int,
+  lo: SymId | #none,
+  hi: SymId | #none,
+  idx: int,
+  span: Span,
+) -> BridgeTNode = if nd0.branches.len >= 16 { nd0 } else {
+  cs = loop j {
+    initial .dup = false;
+    initial .bl = 0;
+    initial .bh = 0;
+    initial .lh = 0;
+    initial .bc = 0;
+    initial .lc = 0;
+    initial .hc = 0;
+    while !dup && j < nd0.branches.len;
+    (b, l, h, _, _) = nd0.branches[j] else #outOfBounds -> (-1, #none, #none, 0, span);
+    sb = b == branch_id;
+    sl = opt_sym_eq(l, lo);
+    sh = opt_sym_eq(h, hi);
+    if sb && sl && sh {
+      dup' = true;
+    } else {
+      if sb && sl {
+        bl' = bl + 1;
+      };
+      if sb && sh {
+        bh' = bh + 1;
+      };
+      if sl && sh {
+        lh' = lh + 1;
+      };
+      if sb {
+        bc' = bc + 1;
+      };
+      if sl {
+        lc' = lc + 1;
+      };
+      if sh {
+        hc' = hc + 1;
+      };
+    };
+  };
+  if !cs.dup && cs.bl < 2 && cs.bh < 2 && cs.lh < 2 && cs.bc < 5 && cs.lc < 5 && cs.hc < 5 {
+    nd0 with { branches = nd0.branches.push((branch_id, lo, hi, idx, span)) }
+  } else { nd0 }
+};
+
+/// Inserts `(lo, hi, path, idx, span)` into [t] in `$O(\text{path.len})$`.
+///
+/// ## Params
+/// - [t]: Active [BridgeWitnessTrie].
+/// - [lo]: Lower symbol.
+/// - [hi]: Upper symbol.
+/// - [path]: Ancestor branch path.
+/// - [idx]: Writer index.
+/// - [span]: Writer span.
+///
+/// ## Returns
+/// Updated [BridgeWitnessTrie].
+bridge_trie_insert(
+  t: BridgeWitnessTrie,
+  lo: SymId | #none,
+  hi: SymId | #none,
+  path: [ExclusiveArm],
+  idx: int,
+  span: Span,
+) -> BridgeWitnessTrie {
+  w = loop i {
+    initial .nodes = t.nodes;
+    initial .cur = 0;
+    while i < path.len;
+    ea = path[i] else #outOfBounds -> ExclusiveArm(branch_id: 0, arm_idx: 0);
+    nd0 = nodes[cur] else #outOfBounds -> bridge_tnode_new();
+    nd1 = insert_bridge_branch_entry(nd0, ea.branch_id, lo, hi, idx, span);
+    key = (ea.branch_id, ea.arm_idx);
+    match nd1.children.get(key) {
+      #notFound -> {
+        cid = nodes.len;
+        nd2 = nd1 with { children = nd1.children.set(key, cid) };
+        nodes' = set_bnode(nodes, cur, nd2).push(bridge_tnode_new());
+        cur' = cid;
+      },
+      cid -> {
+        nodes' = set_bnode(nodes, cur, nd1);
+        cur' = cid;
+      },
+    };
+  };
+  lf = w.nodes[w.cur] else #outOfBounds -> bridge_tnode_new();
+  nf = if lf.leaf.len < 5 {
+    cs = loop j {
+      initial .dup = false;
+      initial .lc = 0;
+      initial .hc = 0;
+      while !dup && j < lf.leaf.len;
+      (l, h, _, _) = lf.leaf[j] else #outOfBounds -> (#none, #none, 0, span);
+      sl = opt_sym_eq(l, lo);
+      sh = opt_sym_eq(h, hi);
+      if sl && sh {
+        dup' = true;
+      } else {
+        if sl {
+          lc' = lc + 1;
+        };
+        if sh {
+          hc' = hc + 1;
+        };
+      };
+    };
+    if !cs.dup && cs.lc < 2 && cs.hc < 2 {
+      set_bnode(w.nodes, w.cur, lf with { leaf = lf.leaf.push((lo, hi, idx, span)) })
+    } else { w.nodes }
+  } else { w.nodes };
+  BridgeWitnessTrie(nodes: nf)
+}
+
+/// Scans one `BridgeTNode` for earliest entry matching exclusions `(excl_b, el, eh)`.
+local scan_bridge_node(
+  nd: BridgeTNode,
+  excl_b: int | #none,
+  el: SymId | #none,
+  eh: SymId | #none,
+  b0: (int, Span) | #none,
+) -> (int, Span) | #none {
+  b1 = loop j {
+    initial .b = b0;
+    while j < nd.leaf.len;
+    (l, h, ix, sp) = nd.leaf[j] else #outOfBounds -> (#none, #none, 0, span_synthetic());
+    if !opt_sym_eq(l, el) && !opt_sym_eq(h, eh) {
+      b' = match b { #none -> (ix, sp), (pi, ps) -> if ix < pi then (ix, sp) else (pi, ps) };
+    };
+  }.b;
+  loop j {
+    initial .b = b1;
+    while j < nd.branches.len;
+    (br, l, h, ix, sp) = nd.branches[j] else #outOfBounds -> (-1, #none, #none, 0, span_synthetic());
+    br_ok = match excl_b { #none -> true, eb -> br != eb };
+    if br_ok && !opt_sym_eq(l, el) && !opt_sym_eq(h, eh) {
+      b' = match b { #none -> (ix, sp), (pi, ps) -> if ix < pi then (ix, sp) else (pi, ps) };
+    };
+  }.b
+}
+
+/// Queries [t] for earliest non-exclusive witness with `lo != el && hi != eh`.
+///
+/// ## Params
+/// - [t]: Active [BridgeWitnessTrie].
+/// - [el]: Excluded lower symbol.
+/// - [eh]: Excluded upper symbol.
+/// - [path]: Query ancestor branch path.
+///
+/// ## Returns
+/// Earliest `(idx, Span)` or `#none`.
+bridge_trie_find_excluding(
+  t: BridgeWitnessTrie,
+  el: SymId | #none,
+  eh: SymId | #none,
+  path: [ExclusiveArm],
+) -> (int, Span) | #none {
+  res = loop i {
+    initial .cur = 0;
+    initial .best: (int, Span) | #none = #none;
+    initial .ended = false;
+    while !ended && i < path.len;
+    ea = path[i] else #outOfBounds -> ExclusiveArm(branch_id: 0, arm_idx: 0);
+    nd = t.nodes[cur] else #outOfBounds -> bridge_tnode_new();
+    best' = scan_bridge_node(nd, ea.branch_id, el, eh, best);
+    match nd.children.get((ea.branch_id, ea.arm_idx)) {
+      #notFound -> {
+        ended' = true;
+      },
+      nxt -> {
+        cur' = nxt;
+      },
+    };
+  };
+  if res.ended { res.best } else {
+    scan_bridge_node(t.nodes[res.cur] else #outOfBounds -> bridge_tnode_new(), #none, el, eh, res.best)
+  }
+}

@@ -1,0 +1,494 @@
+//! Canonical `OrderRelation` and `SeqOrderFact` bounded lattice with framed BLAKE3 digests for Shard 3 join
+//! and scan checking (`zed/selfhost/check/s3_core/order_types.zed`).
+//!
+//! Bridges `crates/zed-check/src/order/lattice.rs` (`OrderDir`, `OrderKeyId`, `OrderRelation`,
+//! `SeqOrderFact`) with bit-for-bit matching framed `Domain::Cert` digests.
+//!
+//! Mirrors: crates/zed-check/src/order/lattice.rs
+
+import check.s3_core.lit_eval.{int_to_dec, str_strip_prefix};
+
+import hash.digest.{ContentAddress, digest_eq};
+
+import hash.hasher.{Hasher, hasher_new};
+
+/// Domain tag for canonical order key digests.
+ORDER_KEY_HASH_TAG = "zed.order.key.v1";
+
+/// Domain tag for canonical sequence order fact digests.
+ORDER_FACT_HASH_TAG = "zed.order.fact.v1";
+
+/// Direction of a total key order relation (`asc` or `desc`).
+///
+/// ## Variants
+/// - [#asc]: Non-decreasing (or strictly increasing when `strict == true`).
+/// - [#desc]: Non-increasing (or strictly decreasing when `strict == true`).
+type OrderDir = #asc | #desc;
+
+/// Returns the opposite ordering direction (`#asc` <-> `#desc`).
+///
+/// ## Params
+/// - [dir]: Input direction.
+///
+/// ## Returns
+/// Flipped [OrderDir].
+order_dir_flip(dir: OrderDir) -> OrderDir = match dir { #asc -> #desc, #desc -> #asc };
+
+/// Returns the canonical lowercase spelling (`"asc"` or `"desc"`).
+///
+/// ## Params
+/// - [dir]: Input direction.
+///
+/// ## Returns
+/// `"asc"` or `"desc"`.
+order_dir_as_str(dir: OrderDir) -> Utf8String = match dir { #asc -> "asc", #desc -> "desc" };
+
+/// Returns the wire hash discriminant (`1` for `#asc`, `2` for `#desc`).
+///
+/// ## Params
+/// - [dir]: Input direction.
+///
+/// ## Returns
+/// Hash discriminant byte.
+order_dir_hash_tag(dir: OrderDir) -> int = match dir { #asc -> 1, #desc -> 2 };
+
+/// Checks equality of two [OrderDir] values.
+///
+/// ## Params
+/// - [a]: Left direction.
+/// - [b]: Right direction.
+///
+/// ## Returns
+/// `true` iff both match.
+order_dir_eq(a: OrderDir, b: OrderDir) -> bool = order_dir_hash_tag(a) == order_dir_hash_tag(b);
+
+/// Computes the framed BLAKE3-256 digest of a canonical order key string under `Domain::Cert`.
+///
+/// ## Params
+/// - [canonical]: Normalized key description.
+///
+/// ## Returns
+/// 256-bit `ContentAddress`.
+hash_order_key(canonical: Utf8String) -> ContentAddress = hasher_new(#cert)
+  .write_str(ORDER_KEY_HASH_TAG)
+  .write_str(canonical).finish;
+
+/// Canonical, alpha-equivalent, interner-independent identifier for an order key extractor.
+///
+/// ## Fields
+/// - [canonical]: Structural description invariant to binder names.
+/// - [digest]: Framed BLAKE3-256 digest (`Domain::Cert`) of [canonical].
+struct OrderKeyId { canonical: Utf8String, digest: ContentAddress }
+
+/// Builds an [OrderKeyId] from its normalized structural description.
+///
+/// ## Params
+/// - [canonical]: Normalized key string.
+///
+/// ## Returns
+/// Content-addressed [OrderKeyId].
+order_key_from_canonical(canonical: Utf8String) -> OrderKeyId = OrderKeyId(
+  canonical:,
+  digest: hash_order_key(canonical),
+);
+
+/// Canonical identity key (`x -> x`).
+///
+/// ## Returns
+/// Identity [OrderKeyId].
+order_key_identity() -> OrderKeyId = order_key_from_canonical("id");
+
+/// Canonical dotted record/struct field projection (`x -> x.a.b`).
+///
+/// ## Params
+/// - [segments]: Field name segments.
+///
+/// ## Returns
+/// Field-path [OrderKeyId].
+order_key_field_path(segments: [Utf8String]) -> OrderKeyId {
+  if segments.len == 0 { order_key_identity() } else {
+    joined = loop i {
+      initial .acc = "";
+      while i < segments.len;
+      s = segments[i] else #outOfBounds -> "";
+      acc' = if i == 0 then s else acc ++ "." ++ s;
+    }.acc;
+    order_key_from_canonical("field:" ++ joined)
+  }
+}
+
+/// Canonical tuple index projection chain (`x -> x[0][1]`).
+///
+/// ## Params
+/// - [indices]: Zero-based tuple slot indices.
+///
+/// ## Returns
+/// Tuple-index [OrderKeyId].
+order_key_tuple_index(indices: [int]) -> OrderKeyId {
+  if indices.len == 0 { order_key_identity() } else {
+    joined = loop i {
+      initial .acc = "";
+      while i < indices.len;
+      n = int_to_dec(indices[i] else #outOfBounds -> 0);
+      acc' = if i == 0 then n else acc ++ "." ++ n;
+    }.acc;
+    order_key_from_canonical("tuple_idx:" ++ joined)
+  }
+}
+
+/// Canonical named key-extractor function (`sortBy(score)`).
+///
+/// ## Params
+/// - [name]: Function name.
+///
+/// ## Returns
+/// Named-function [OrderKeyId].
+order_key_named_fn(name: Utf8String) -> OrderKeyId = order_key_from_canonical("fn:" ++ name);
+
+/// Canonical composite lexicographic tuple key (`(k1, k2, ...)`).
+///
+/// ## Params
+/// - [parts]: Component [OrderKeyId]s.
+///
+/// ## Returns
+/// Composite [OrderKeyId].
+order_key_tuple_composite(parts: [OrderKeyId]) -> OrderKeyId {
+  def_k = order_key_identity();
+  joined = loop i {
+    initial .acc = "";
+    while i < parts.len;
+    c = (parts[i] else #outOfBounds -> def_k).canonical;
+    acc' = if i == 0 then c else acc ++ "," ++ c;
+  }.acc;
+  order_key_from_canonical("tuple:(" ++ joined ++ ")")
+}
+
+/// Checks exact equality of two [OrderKeyId] values.
+///
+/// ## Params
+/// - [a]: Left key ID.
+/// - [b]: Right key ID.
+///
+/// ## Returns
+/// `true` iff canonical descriptions and digests match.
+order_key_eq(a: OrderKeyId, b: OrderKeyId) -> bool = a.canonical == b.canonical
+  && digest_eq(a.digest, b.digest);
+
+/// Verifies that [k]'s cached digest matches `hash_order_key(k.canonical)`.
+///
+/// ## Params
+/// - [k]: Key ID to check.
+///
+/// ## Returns
+/// `true` iff digest matches.
+order_key_verify_digest(k: OrderKeyId) -> bool = digest_eq(hash_order_key(k.canonical), k.digest);
+
+/// Renders a surface lambda hint for diagnostics.
+///
+/// ## Params
+/// - [k]: Key ID.
+///
+/// ## Returns
+/// Human-readable surface hint.
+order_key_surface_hint(k: OrderKeyId) -> Utf8String {
+  if k.canonical == "id" { "x -> x" } else {
+    match str_strip_prefix(k.canonical, "field:") { #none -> "x -> x", rest -> "x -> x." ++ rest }
+  }
+}
+
+/// Static ordering relation proven on a sequence or ordered collection level.
+///
+/// ## Fields
+/// - [key_id]: Canonical key projection.
+/// - [dir]: Ordering direction (`#asc` or `#desc`).
+/// - [strict]: `true` when adjacent keys are strictly ordered.
+/// - [stable]: `true` when equal-key ties preserve source order.
+struct OrderRelation { key_id: OrderKeyId, dir: OrderDir, strict: bool, stable: bool }
+
+/// Constructs a strictly ascending, stably ordered [OrderRelation].
+///
+/// ## Params
+/// - [key_id]: Key projection.
+///
+/// ## Returns
+/// Strict ascending [OrderRelation].
+order_rel_strict_asc(key_id: OrderKeyId) -> OrderRelation = OrderRelation(
+  key_id:,
+  dir: #asc,
+  strict: true,
+  stable: true,
+);
+
+/// Constructs a strictly descending, stably ordered [OrderRelation].
+///
+/// ## Params
+/// - [key_id]: Key projection.
+///
+/// ## Returns
+/// Strict descending [OrderRelation].
+order_rel_strict_desc(key_id: OrderKeyId) -> OrderRelation = OrderRelation(
+  key_id:,
+  dir: #desc,
+  strict: true,
+  stable: true,
+);
+
+/// Constructs a non-strict ascending, stably ordered [OrderRelation].
+///
+/// ## Params
+/// - [key_id]: Key projection.
+///
+/// ## Returns
+/// Non-strict ascending [OrderRelation].
+order_rel_stable_asc(key_id: OrderKeyId) -> OrderRelation = OrderRelation(
+  key_id:,
+  dir: #asc,
+  strict: false,
+  stable: true,
+);
+
+/// Constructs a non-strict descending, stably ordered [OrderRelation].
+///
+/// ## Params
+/// - [key_id]: Key projection.
+///
+/// ## Returns
+/// Non-strict descending [OrderRelation].
+order_rel_stable_desc(key_id: OrderKeyId) -> OrderRelation = OrderRelation(
+  key_id:,
+  dir: #desc,
+  strict: false,
+  stable: true,
+);
+
+/// Returns the reversed [OrderRelation] (flips `dir`, keeps `strict`, keeps `stable` only when `strict`).
+///
+/// ## Params
+/// - [rel]: Input relation.
+///
+/// ## Returns
+/// Reversed [OrderRelation].
+order_rel_reversed(rel: OrderRelation) -> OrderRelation = OrderRelation(
+  key_id: rel.key_id,
+  dir: order_dir_flip(rel.dir),
+  strict: rel.strict,
+  stable: rel.strict,
+);
+
+/// Checks structural equality of two [OrderRelation] values.
+///
+/// ## Params
+/// - [a]: Left relation.
+/// - [b]: Right relation.
+///
+/// ## Returns
+/// `true` iff all fields match.
+order_rel_eq(a: OrderRelation, b: OrderRelation) -> bool = order_key_eq(a.key_id, b.key_id)
+  && order_dir_eq(a.dir, b.dir)
+  && a.strict == b.strict
+  && a.stable == b.stable;
+
+/// Partial order `a <= b` on relations (`a` is at least as precise as `b`).
+///
+/// ## Params
+/// - [a]: Left relation.
+/// - [b]: Right relation.
+///
+/// ## Returns
+/// `true` iff `a <= b`.
+order_rel_le(a: OrderRelation, b: OrderRelation) -> bool = order_key_eq(a.key_id, b.key_id)
+  && order_dir_eq(a.dir, b.dir)
+  && (a.strict || !b.strict)
+  && (a.stable || !b.stable);
+
+/// Complete bounded lattice tracking static sequence ordering knowledge.
+///
+/// ## Variants
+/// - [#trivial]: Lattice bottom (empty or singleton, `len <= 1`).
+/// - [#ordered]: Statically proved ordered under an [OrderRelation].
+/// - [#unknown]: Lattice top (no static ordering guarantee).
+type SeqOrderFact = #trivial | #ordered(OrderRelation) | #unknown;
+
+/// Checks exact equality of two [SeqOrderFact] values.
+///
+/// ## Params
+/// - [a]: Left fact.
+/// - [b]: Right fact.
+///
+/// ## Returns
+/// `true` iff both facts are structurally identical.
+seq_order_fact_eq(a: SeqOrderFact, b: SeqOrderFact) -> bool = match a {
+  #trivial -> match b { #trivial -> true, _ -> false },
+  #unknown -> match b { #unknown -> true, _ -> false },
+  #ordered(ra) -> match b { #ordered(rb) -> order_rel_eq(ra, rb), _ -> false },
+};
+
+/// Lattice partial order `a <= b` (`a` is at least as precise as `b`).
+///
+/// ## Params
+/// - [a]: Left fact.
+/// - [b]: Right fact.
+///
+/// ## Returns
+/// `true` iff `a <= b`.
+seq_order_fact_le(a: SeqOrderFact, b: SeqOrderFact) -> bool = match a {
+  #trivial -> true,
+  #unknown -> match b { #unknown -> true, _ -> false },
+  #ordered(ra) -> match b { #unknown -> true, #ordered(rb) -> order_rel_le(ra, rb), #trivial -> false },
+};
+
+/// Lattice least upper bound (`join`) across control-flow branches.
+///
+/// ## Params
+/// - [a]: First branch fact.
+/// - [b]: Second branch fact.
+///
+/// ## Returns
+/// Joined [SeqOrderFact].
+seq_order_fact_join(a: SeqOrderFact, b: SeqOrderFact) -> SeqOrderFact = match a {
+  #trivial -> b,
+  #unknown -> #unknown,
+  #ordered(ra) -> match b {
+    #trivial -> #ordered(ra),
+    #unknown -> #unknown,
+    #ordered(rb) -> if order_key_eq(ra.key_id, rb.key_id) && order_dir_eq(ra.dir, rb.dir) {
+      #ordered(
+        OrderRelation(
+          key_id: ra.key_id,
+          dir: ra.dir,
+          strict: ra.strict && rb.strict,
+          stable: ra.stable && rb.stable,
+        ),
+      )
+    } else { #unknown },
+  },
+};
+
+/// Lattice greatest lower bound (`meet`) combining two facts on the same sequence.
+///
+/// ## Params
+/// - [a]: First fact.
+/// - [b]: Second fact.
+///
+/// ## Returns
+/// Tightened [SeqOrderFact].
+seq_order_fact_meet(a: SeqOrderFact, b: SeqOrderFact) -> SeqOrderFact = match a {
+  #unknown -> b,
+  #trivial -> #trivial,
+  #ordered(ra) -> match b {
+    #unknown -> #ordered(ra),
+    #trivial -> #trivial,
+    #ordered(rb) -> if order_key_eq(ra.key_id, rb.key_id) && order_dir_eq(ra.dir, rb.dir) {
+      #ordered(
+        OrderRelation(
+          key_id: ra.key_id,
+          dir: ra.dir,
+          strict: ra.strict || rb.strict,
+          stable: ra.stable || rb.stable,
+        ),
+      )
+    } else { #trivial },
+  },
+};
+
+/// Reverses [fact] for `reverse`/`rev` operations.
+///
+/// ## Params
+/// - [fact]: Input sequence order fact.
+///
+/// ## Returns
+/// Reversed [SeqOrderFact].
+seq_order_fact_reverse(fact: SeqOrderFact) -> SeqOrderFact = match fact {
+  #trivial -> #trivial,
+  #unknown -> #unknown,
+  #ordered(r) -> #ordered(order_rel_reversed(r)),
+};
+
+/// Refines [fact] to `#trivial` when static length bounds prove `len <= 1`.
+///
+/// ## Params
+/// - [fact]: Input order fact.
+/// - [is_len_le_one]: `true` when sequence length is guaranteed `<= 1`.
+///
+/// ## Returns
+/// Refined [SeqOrderFact].
+seq_order_fact_refine_trivial(fact: SeqOrderFact, is_len_le_one: bool) -> SeqOrderFact = if is_len_le_one {
+  #trivial
+} else { fact };
+
+/// Writes [key] into framed [Hasher] [h] matching `order::lattice::write_order_key`.
+///
+/// ## Params
+/// - [h]: Active [Hasher].
+/// - [key]: Key ID to write.
+///
+/// ## Returns
+/// Updated [Hasher].
+write_order_key(h: Hasher, key: OrderKeyId) -> Hasher = h
+  .write_str(key.canonical)
+  .write_bytes(key.digest.as_bytes);
+
+/// Writes [fact] into framed [Hasher] [h] matching `order::lattice::write_order_fact`.
+///
+/// ## Params
+/// - [h]: Active [Hasher].
+/// - [fact]: Sequence order fact to write.
+///
+/// ## Returns
+/// Updated [Hasher].
+write_order_fact(h: Hasher, fact: SeqOrderFact) -> Hasher = match fact {
+  #trivial -> h.write_u8(0),
+  #unknown -> h.write_u8(1),
+  #ordered(rel) -> write_order_key(h.write_u8(2), rel.key_id)
+    .write_u8(order_dir_hash_tag(rel.dir))
+    .write_u8(if rel.strict then 1 else 0)
+    .write_u8(if rel.stable then 1 else 0),
+};
+
+/// Computes the framed BLAKE3-256 digest of [fact] under `Domain::Cert`.
+///
+/// ## Params
+/// - [fact]: Sequence order fact.
+///
+/// ## Returns
+/// 256-bit `ContentAddress`.
+seq_order_fact_digest(fact: SeqOrderFact) -> ContentAddress = write_order_fact(
+  hasher_new(#cert).write_str(ORDER_FACT_HASH_TAG),
+  fact,
+).finish;
+
+/// Per-unit order-fact table keyed by expression handle.
+///
+/// ## Fields
+/// - [expr_facts]: Map from raw `ExprId` to [SeqOrderFact].
+struct OrderTable { expr_facts: Map(int, SeqOrderFact) }
+
+/// Creates an empty [OrderTable].
+///
+/// ## Returns
+/// Empty order table.
+order_table_new() -> OrderTable = OrderTable(expr_facts: Map());
+
+/// Records [fact] for expression [expr_id] in [table].
+///
+/// ## Params
+/// - [table]: Active [OrderTable].
+/// - [expr_id]: Expression handle.
+/// - [fact]: Sequence order fact.
+///
+/// ## Returns
+/// Updated [OrderTable].
+order_table_set(table: OrderTable, expr_id: int, fact: SeqOrderFact) -> OrderTable = OrderTable(
+  expr_facts: table.expr_facts.set(expr_id, fact),
+);
+
+/// Queries the recorded [SeqOrderFact] for [expr_id] (`#unknown` if absent).
+///
+/// ## Params
+/// - [table]: Active [OrderTable].
+/// - [expr_id]: Expression handle.
+///
+/// ## Returns
+/// Recorded [SeqOrderFact] or `#unknown`.
+order_table_get(table: OrderTable, expr_id: int) -> SeqOrderFact = table.expr_facts.get(expr_id)
+  else #notFound -> #unknown;

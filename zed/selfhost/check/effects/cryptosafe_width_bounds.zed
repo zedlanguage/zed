@@ -1,0 +1,275 @@
+//! 128-bit integer magnitude bound lattice and bitwise/arithmetic transfer functions backing
+//! `effects.cryptosafe_width` (`design/04-04 §7.3`).
+//!
+//! Mirrors: crates/zed-check/src/effects/cryptosafe_width.rs
+
+import check.s3_core.env.{CheckEnv, check_env_def_ty};
+
+import check.s3_core.lit_eval.{eval_const_int};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId, arena_get};
+
+/// Maximum unsigned 128-bit integer magnitude (`2^128 - 1`).
+U128_MAX = 340282366920938463463374607431768211455;
+
+/// Abstract integer magnitude bound within 128 bits.
+///
+/// ## Variants
+/// - [#fin]: Proved `|v| <= mag` (`0 <= mag <= 2^128 - 1`) and `v >= 0` when `nonneg` is true.
+/// - [#top]: Magnitude not statically proved `< 2^128`.
+type IntBound = #fin(int, bool) | #top;
+
+/// Lattice join on [IntBound].
+///
+/// ## Params
+/// - [a]: Left bound.
+/// - [b]: Right bound.
+///
+/// ## Returns
+/// Joined [IntBound].
+ib_join(a: IntBound, b: IntBound) -> IntBound = match a {
+  #fin(ma, na) -> match b { #fin(mb, nb) -> #fin(if ma >= mb then ma else mb, na && nb), #top -> #top },
+  #top -> #top,
+};
+
+/// Lattice meet on [IntBound].
+///
+/// ## Params
+/// - [a]: Left bound.
+/// - [b]: Right bound.
+///
+/// ## Returns
+/// Tightest [IntBound].
+ib_meet(a: IntBound, b: IntBound) -> IntBound = match a {
+  #fin(ma, na) -> match b {
+    #fin(mb, nb) -> #fin(if ma <= mb then ma else mb, na || nb),
+    #top -> #fin(ma, na),
+  },
+  #top -> b,
+};
+
+/// Returns smallest `2^k - 1 >= m` for `0 <= m <= U128_MAX`.
+local bit_mask_cover(m: int) -> int = if m <= 0 { 0 } else {
+  p = loop {
+    initial .acc = 1;
+    while acc <= m;
+    acc' = acc * 2;
+  }.acc;
+  p - 1
+};
+
+/// Signed cover `bit_mask_cover(m) + 1` clamped to `U128_MAX`.
+local signed_bit_cover(m: int) -> IntBound {
+  v = bit_mask_cover(m) + 1;
+  if v <= U128_MAX then #fin(v, false) else #top
+}
+
+/// Computes `2^k` for `0 <= k < 128`.
+local pow2_small(k: int) -> int = loop i {
+  initial .p = 1;
+  while i < k;
+  p' = p * 2;
+}.p;
+
+/// Extracts a 128-bit magnitude bound from semantic `TypeId` [root] in [env].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [root]: Semantic `TypeId`.
+///
+/// ## Returns
+/// Inferred [IntBound].
+type_bound(env: CheckEnv, root: TypeId) -> IntBound {
+  et: [TypeId] = [];
+  st = loop {
+    initial stack: [TypeId] = [root];
+    initial .acc: IntBound | #none = #none;
+    while stack.len > 0;
+    (srest, tid) = stack.pop() else #empty -> (et, env.arena.never);
+    match arena_get(env.arena, tid) {
+      #int(dom) -> {
+        b: IntBound = match dom.interval {
+          #empty -> #fin(0, true),
+          #range(lo, hi) -> match lo {
+            #finite(lv) -> match hi {
+              #finite(hv) -> {
+                la = if lv < 0 then 0 - lv else lv;
+                ha = if hv < 0 then 0 - hv else hv;
+                mx = if la >= ha then la else ha;
+                if mx <= U128_MAX then #fin(mx, lv >= 0) else #top
+              },
+              _ -> #top,
+            },
+            _ -> #top,
+          },
+        };
+        acc' = match acc { #none -> b, cur -> ib_join(cur, b) };
+        stack' = srest;
+      },
+      #union(parts) -> {
+        stack' = loop i {
+          initial .ns = srest;
+          while i < parts.len;
+          p = parts[i] else #outOfBounds -> env.arena.never;
+          is_atom = match arena_get(env.arena, p) {
+            #atom(_) -> true,
+            #atomPayload(_, _) -> true,
+            _ -> false,
+          };
+          ns' = if !is_atom then ns.push(p) else ns;
+        }.ns;
+      },
+      _ -> {
+        acc' = #top;
+        stack' = srest;
+      },
+    };
+  };
+  match st.acc { #none -> #top, b -> b }
+}
+
+/// Extracts a 128-bit bound from a definition's recorded semantic type.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [def_id]: Definition handle.
+///
+/// ## Returns
+/// Inferred [IntBound].
+def_type_bound(env: CheckEnv, def_id: DefId) -> IntBound = match check_env_def_ty(env, def_id) {
+  #none -> #top,
+  t -> type_bound(env, t),
+};
+
+/// Evaluates binary arithmetic bound for `+` (`1`), `-` (`2`), `*` (`3`).
+///
+/// ## Params
+/// - [op_tag]: Operator tag.
+/// - [lhs]: Left [IntBound].
+/// - [rhs]: Right [IntBound].
+///
+/// ## Returns
+/// Resulting [IntBound].
+eval_bin_bound(op_tag: int, lhs: IntBound, rhs: IntBound) -> IntBound = match lhs {
+  #top -> #top,
+  #fin(a, na) -> match rhs {
+    #top -> #top,
+    #fin(b, nb) -> if op_tag == 1 {
+      s = a + b;
+      if s <= U128_MAX then #fin(s, na && nb) else #top
+    } else if op_tag == 2 {
+      s = a + b;
+      if s <= U128_MAX then #fin(s, false) else #top
+    } else if op_tag == 3 {
+      p = a * b;
+      if p <= U128_MAX then #fin(p, na && nb || p == 0) else #top
+    } else { #top },
+  },
+};
+
+/// Evaluates `bitAnd` bound.
+local eval_bit_and_bound(b0: IntBound, b1: IntBound) -> IntBound = match b0 {
+  #fin(m0, nn0) -> match b1 {
+    #fin(m1, nn1) -> if nn0 && nn1 { #fin(if m0 <= m1 then m0 else m1, true) } else if nn0 {
+      #fin(m0, true)
+    } else if nn1 { #fin(m1, true) } else { signed_bit_cover(if m0 >= m1 then m0 else m1) },
+    #top -> if nn0 then #fin(m0, true) else #top,
+  },
+  #top -> match b1 { #fin(m1, nn1) -> if nn1 then #fin(m1, true) else #top, #top -> #top },
+};
+
+/// Evaluates `shl` bound.
+local eval_shl_bound(
+  ast: AstArena,
+  interner: StringInterner,
+  b0: IntBound,
+  b1: IntBound,
+  a1: ExprId,
+) -> IntBound = match b0 {
+  #top -> #top,
+  #fin(mag, nn) -> {
+    k_opt: int | #none = match eval_const_int(ast, interner, a1) {
+      #none -> match b1 { #fin(s, nb1) -> if nb1 then s else #none, #top -> #none },
+      v -> v,
+    };
+    match k_opt {
+      #none -> #top,
+      k -> if k >= 0 && k < 128 {
+        shifted = mag * pow2_small(k);
+        if shifted <= U128_MAX then #fin(shifted, nn || mag == 0) else #top
+      } else { #top },
+    }
+  },
+};
+
+/// Evaluates `bitAnd`, `bitOr`, `bitXor`, `shr`, `shl` call bounds.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [memo]: Memoized expression bounds.
+/// - [callee]: Callee expression handle.
+/// - [args]: Call arguments.
+///
+/// ## Returns
+/// Resulting [IntBound].
+eval_call_bound(
+  ast: AstArena,
+  interner: StringInterner,
+  memo: Map(int, IntBound),
+  callee: ExprId,
+  args: [CallArg],
+) -> IntBound {
+  name_opt = match arena_expr(ast, callee) { #name(sym) -> interner_resolve(interner, sym), _ -> #none };
+  a0_opt: ExprId | #none = if args.len >= 1 { match args[0] { #outOfBounds -> #none, a -> a.value } } else {
+    #none
+  };
+  a1_opt: ExprId | #none = if args.len >= 2 { match args[1] { #outOfBounds -> #none, a -> a.value } } else {
+    #none
+  };
+  match name_opt {
+    #none -> #top,
+    name -> match a0_opt {
+      #none -> #top,
+      a0 -> match a1_opt {
+        #none -> #top,
+        a1 -> {
+          b0 = memo.get(a0) else #notFound -> #top;
+          b1 = memo.get(a1) else #notFound -> #top;
+          if name == "bitAnd" { eval_bit_and_bound(b0, b1) } else if name == "bitOr" || name == "bitXor" {
+            match b0 {
+              #fin(m0, nn0) -> match b1 {
+                #fin(m1, nn1) -> {
+                  mx = if m0 >= m1 then m0 else m1;
+                  if nn0 && nn1 then #fin(bit_mask_cover(mx), true) else signed_bit_cover(mx)
+                },
+                #top -> #top,
+              },
+              #top -> #top,
+            }
+          } else if name == "shr" {
+            match b0 {
+              #top -> #top,
+              #fin(mag, nn) -> match eval_const_int(ast, interner, a1) {
+                #none -> match b1 { #fin(_, nb1) -> if nb1 then #fin(mag, nn) else #top, #top -> #top },
+                k -> if k < 0 { #top } else if k >= 128 { #fin(0, nn) } else {
+                  #fin(mag div pow2_small(k) else #divByZero -> 0, nn)
+                },
+              },
+            }
+          } else if name == "shl" { eval_shl_bound(ast, interner, b0, b1, a1) } else { #top }
+        },
+      },
+    },
+  }
+}

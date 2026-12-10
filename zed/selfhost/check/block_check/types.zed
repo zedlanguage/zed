@@ -1,0 +1,260 @@
+//! Core four-form block classification types, `CheckConfig`, diagnostic code constants, and `BlockTable`
+//! (`design/03-02 §2.1`, `design/03-05b`).
+//!
+//! Mirrors: crates/zed-check/src/block_check.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.dot_assign_arena.{arena_syntax_mode};
+
+import syntax.ast.ids.{ExprId};
+
+/// Form 0 block or Form 0 conditional/call used in a value-requiring position.
+E_EMPTY_BLOCK_VALUE = "E_EMPTY_BLOCK_VALUE";
+
+/// Explicit Form 0 block lacks `writesExternal` or enclosing loop/stream effect.
+E_DEAD_EFFECTLESS_BLOCK = "E_DEAD_EFFECTLESS_BLOCK";
+
+/// Block contains two or more bare (non-assignment) expressions.
+E_MULTIPLE_BARE_EXPRESSIONS = "E_MULTIPLE_BARE_EXPRESSIONS";
+
+/// Block mixes non-`local` value bindings with a bare (non-assignment) expression.
+E_UNMASKED_BLOCK_BINDING = "E_UNMASKED_BLOCK_BINDING";
+
+/// Conditional (`if`/`else`, one-armed `if`, `match`) branches disagree on block shape.
+E_BRANCH_SHAPE_MISMATCH = "E_BRANCH_SHAPE_MISMATCH";
+
+/// Form 2 exposed-bindings branches disagree on their non-`local` field set.
+E_BRANCH_BINDING_MISMATCH = "E_BRANCH_BINDING_MISMATCH";
+
+/// Configuration for four-form block and syntax-mode checking.
+///
+/// ## Fields
+/// - [enforce_uniform_blocks]: Enforces normative Forms 0–3 block checking.
+/// - [dot_assign]: Selects `SyntaxMode::DotAssign` polarity (`R9-04`).
+struct CheckConfig { enforce_uniform_blocks: bool, dot_assign: bool }
+
+/// Default strict configuration enabling uniform four-form block checking (`Legacy` syntax mode).
+///
+/// ## Returns
+/// `CheckConfig(enforce_uniform_blocks: true, dot_assign: false)`.
+check_config_uniform() -> CheckConfig = CheckConfig(enforce_uniform_blocks: true, dot_assign: false);
+
+/// Uniform four-form checking under `DotAssign` polarity (`R9-04`).
+///
+/// ## Returns
+/// `CheckConfig(enforce_uniform_blocks: true, dot_assign: true)`.
+check_config_dot_assign() -> CheckConfig = CheckConfig(enforce_uniform_blocks: true, dot_assign: true);
+
+/// Returns the `SyntaxMode` selected by [cfg].
+///
+/// ## Params
+/// - [cfg]: Checker configuration.
+///
+/// ## Returns
+/// `#dotAssign` when `cfg.dot_assign`, else `#legacy`.
+check_config_syntax_mode(cfg: CheckConfig) -> SyntaxMode = if cfg.dot_assign then #dotAssign else #legacy;
+
+/// Returns `true` iff [ast] was parsed under `SyntaxMode::DotAssign` (`R9-04`).
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+///
+/// ## Returns
+/// `true` iff `arena_syntax_mode(ast) == #dotAssign`.
+dot_assign_active(ast: AstArena) -> bool = match arena_syntax_mode(ast) {
+  #dotAssign -> true,
+  #legacy -> false,
+};
+
+/// External value classification of a block or conditional expression under `design/03-02 §2.1`.
+///
+/// ## Variants
+/// - [#empty]: Form 0 — effect-only block producing no value.
+/// - [#bareExpr]: Form 1 — zero bindings + one bare expression.
+/// - [#exposedRecord]: Form 2 — closed structural record of sorted exposed field symbols.
+/// - [#maskedBareExpr]: Form 3 — local bindings + one bare expression.
+type BlockForm = #empty | #bareExpr | #exposedRecord([SymId]) | #maskedBareExpr;
+
+/// Coarse external shape compared across branches of `if`/`else` and `match`.
+///
+/// ## Variants
+/// - [#empty]: Form 0.
+/// - [#bareExpr]: Form 1 or Form 3.
+/// - [#exposedRecord]: Form 2.
+type BranchShape = #empty | #bareExpr | #exposedRecord;
+
+/// Human-readable description of [shape] used in `E_BRANCH_SHAPE_MISMATCH`.
+///
+/// ## Params
+/// - [shape]: Coarse branch shape.
+///
+/// ## Returns
+/// Descriptive text matching Rust `BranchShape::describe`.
+branch_shape_describe(shape: BranchShape) -> Utf8String = match shape {
+  #empty -> "functionally empty (Form 0)",
+  #bareExpr -> "a bare-expression value (Form 1/3)",
+  #exposedRecord -> "an exposed-bindings record (Form 2)",
+};
+
+/// Projects [form] onto its coarse [BranchShape].
+///
+/// ## Params
+/// - [form]: Classified [BlockForm].
+///
+/// ## Returns
+/// Coarse [BranchShape].
+block_form_branch_shape(form: BlockForm) -> BranchShape = match form {
+  #empty -> #empty,
+  #bareExpr -> #bareExpr,
+  #maskedBareExpr -> #bareExpr,
+  #exposedRecord(_) -> #exposedRecord,
+};
+
+/// Checks exact equality of two [BranchShape] values.
+///
+/// ## Params
+/// - [a]: Left shape.
+/// - [b]: Right shape.
+///
+/// ## Returns
+/// `true` iff both match.
+branch_shape_eq(a: BranchShape, b: BranchShape) -> bool = match (a, b) {
+  (#empty, #empty) -> true,
+  (#bareExpr, #bareExpr) -> true,
+  (#exposedRecord, #exposedRecord) -> true,
+  _ -> false,
+};
+
+/// Deferred post-effect validation record for an explicit Form 0 block.
+///
+/// ## Fields
+/// - [expr]: Expression handle of the Form 0 block or loop.
+/// - [span]: Source span covering the block.
+/// - [has_loop_or_stream_effect]: `true` when containing `break;`, `emit`, `x' =`, or `*.`.
+/// - [is_else_branch_with_if_end]: Span of `then` branch when this block is an `else` arm.
+/// - [is_main_body]: `true` when this block is the body of top-level `main`.
+struct EmptyBlockCheck {
+  expr: ExprId,
+  span: Span,
+  has_loop_or_stream_effect: bool,
+  is_else_branch_with_if_end: Span | #none,
+  is_main_body: bool,
+}
+
+/// Unit-wide four-form block classification table.
+///
+/// ## Fields
+/// - [block_forms]: Classified [BlockForm] keyed by raw `ExprId`.
+/// - [empty_defs]: Set of raw `DefId`s whose body is Form 0 (effect-only).
+/// - [deferred_empty_blocks]: Explicit Form 0 blocks pending post-effect verification.
+/// - [loop_body_exprs]: Set of raw `ExprId`s owned directly as a `loop` body.
+/// - [diverging_exprs]: Set of raw `ExprId`s that unconditionally diverge (`return`/`break`).
+/// - [dot_unbound_reported]: Set of raw `ExprId`s already diagnosed with `E_DOT_EXPOSED_UNBOUND_BLOCK`.
+/// - [record_destructs]: Projected field names keyed by `(file_raw, start_raw, end_raw)` of `Stmt::Bind`.
+/// - [selected_calls]: Map from call `ExprId` to selected callee raw `DefId`.
+struct BlockTable {
+  block_forms: Map(int, BlockForm),
+  empty_defs: Set(int),
+  deferred_empty_blocks: Map(int, EmptyBlockCheck),
+  loop_body_exprs: Set(int),
+  diverging_exprs: Set(int),
+  dot_unbound_reported: Set(int),
+  record_destructs: Map((int, int, int), [SymId]),
+  selected_calls: Map(int, int),
+}
+
+/// Creates an empty [BlockTable].
+///
+/// ## Returns
+/// Empty [BlockTable].
+block_table_new() -> BlockTable = BlockTable(
+  block_forms: Map(),
+  empty_defs: Set(),
+  deferred_empty_blocks: Map(),
+  loop_body_exprs: Set(),
+  diverging_exprs: Set(),
+  dot_unbound_reported: Set(),
+  record_destructs: Map(),
+  selected_calls: Map(),
+);
+
+/// Returns the classified [BlockForm] of [expr], if recorded.
+///
+/// ## Params
+/// - [tbl]: Active [BlockTable].
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// [BlockForm], or `#none`.
+block_table_form(tbl: BlockTable, expr: ExprId) -> BlockForm | #none = match tbl.block_forms.get(expr) {
+  #notFound -> #none,
+  f -> f,
+};
+
+/// Returns `true` iff [expr] is classified as Form 0 (`#empty`).
+///
+/// ## Params
+/// - [tbl]: Active [BlockTable].
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// `true` iff `#empty`.
+block_table_is_empty(tbl: BlockTable, expr: ExprId) -> bool = match tbl.block_forms.get(expr) {
+  #empty -> true,
+  _ -> false,
+};
+
+/// Strips `@annot` wrappers off [id] under `DotAssign` mode (identity otherwise).
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [id]: Expression handle.
+///
+/// ## Returns
+/// Unwrapped expression handle.
+unwrap_annotated_id(ast: AstArena, id: ExprId) -> ExprId = if !dot_assign_active(ast) { id } else {
+  loop {
+    initial .cur = id;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #annotated(an) -> {
+        cur' = an.expr;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur
+};
+
+/// Resolves the [BlockForm] of [expr] (unwrapping `@annot` under `DotAssign`; non-blocks default to
+/// `#bareExpr`).
+///
+/// ## Params
+/// - [tbl]: Active [BlockTable].
+/// - [ast]: Owning `AstArena`.
+/// - [expr]: Branch expression handle.
+///
+/// ## Returns
+/// Resolved [BlockForm].
+block_table_branch_form_in(tbl: BlockTable, ast: AstArena, expr: ExprId) -> BlockForm {
+  inner = unwrap_annotated_id(ast, expr);
+  match tbl.block_forms.get(inner) { #notFound -> #bareExpr, f -> f }
+}
+
+/// Encodes a `Span` into a map key `(file, start, end)`.
+///
+/// ## Params
+/// - [sp]: Source span.
+///
+/// ## Returns
+/// Triple `(file.raw, start.raw, end.raw)`.
+span_key(sp: Span) -> (int, int, int) = (sp.file.raw, sp.start.raw, sp.end.raw);

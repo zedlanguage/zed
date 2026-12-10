@@ -1,0 +1,252 @@
+//! Iterative unit-level AST inference for `idempotentWrite` (`design/05-09 §2`).
+//!
+//! Verifies `@idempotent` and `@foreign(idempotentWrite: true)` declarations in two linear passes, resolves
+//! calls and UFCS/overload sets fail-closed against verified `DefId` sets, tracks loop-enclosed writes, and
+//! detects read-modify-write dependencies in strictly `$O(|AST| + V + E)` time.
+//!
+//! Mirrors: crates/zed-check/src/effects/idempotent_ast.rs
+
+import check.effects.idempotent.{
+  idemp_summary_non_idempotent,
+  idemp_summary_pure,
+  idemp_summary_unknown_non_idempotent,
+};
+
+import check.effects.idempotent_ast.ops.{
+  IdempBodyCtx,
+  is_builtin_idempotent_write_name,
+  is_known_non_idempotent_write_name,
+};
+
+import check.effects.idempotent_ast.walk.{analyze_body_ops};
+
+import check.effects.idempotent_compose.{IdempotentWriteSummary};
+
+import check.effects.types.{EffectTable, et_def_effects};
+
+import check.s3_core.env.{ResolvedView, rv_decl_def};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Returns `true` when `@foreign(...)` arguments include `idempotentWrite: true` or `idempotent: true`.
+local foreign_args_mark_idempotent(
+  ast: AstArena,
+  args: [CallArg],
+  interner: StringInterner,
+) -> bool = loop i {
+  initial .hit = false;
+  while i < args.len && !hit;
+  hit' = match args[i] {
+    #outOfBounds -> false,
+    arg -> {
+      is_lbl = match arg.label {
+        #none -> false,
+        s -> match interner_resolve(interner, s) {
+          #none -> false,
+          l -> l == "idempotentWrite" || l == "idempotent",
+        },
+      };
+      is_true = match arg.value {
+        #none -> false,
+        v -> match arena_expr(ast, v) { #bool(b) -> b, _ -> false },
+      };
+      is_lbl && is_true
+    },
+  };
+}.hit;
+
+/// Parses `@idempotent`, `@idempotentWrite`, or `@foreign(idempotentWrite: true)` annotations.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [annots]: Declaration annotations.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `true` iff declaration carries an idempotent-write annotation.
+has_idempotent_write_annot(ast: AstArena, annots: [Annot], interner: StringInterner) -> bool = loop i {
+  initial .hit = false;
+  while i < annots.len && !hit;
+  hit' = match annots[i] {
+    #outOfBounds -> false,
+    an -> match interner_resolve(interner, an.name) {
+      #none -> false,
+      n -> if n == "idempotent" || n == "idempotentWrite" { true } else if n == "foreign" {
+        foreign_args_mark_idempotent(ast, an.args, interner)
+      } else { false },
+    },
+  };
+}.hit;
+
+/// Returns `true` when [annots] includes `@foreign`.
+local has_foreign_annot(annots: [Annot], interner: StringInterner) -> bool = loop i {
+  initial .hit = false;
+  while i < annots.len && !hit;
+  hit' = match annots[i] {
+    #outOfBounds -> false,
+    an -> match interner_resolve(interner, an.name) { #none -> false, n -> n == "foreign" },
+  };
+}.hit;
+
+/// One collected top-level declaration entry for two-pass idempotency verification.
+local struct TopFnEntry { def_id: DefId, body: ExprId | #none, is_decl_idemp: bool, is_foreign: bool }
+
+/// Pass 0 output collecting foreign/signature verified ids and all top-level entries.
+local struct TopDeclSets { verified_idempotent: Set(int), fn_entries: [TopFnEntry] }
+
+/// Collects `@idempotent` and `@foreign` metadata from all [top_decls].
+local collect_top_decl_idempotency(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+) -> TopDeclSets {
+  res = loop i {
+    initial .ver: Set(int) = Set();
+    initial .entries: [TopFnEntry] = [];
+    while i < top_decls.len;
+    raw_did = top_decls[i] else #outOfBounds -> 0;
+    unw = loop {
+      initial .did = raw_did;
+      initial .is_idemp = false;
+      initial .is_for = false;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, did) {
+        #annotated(an) -> {
+          is_idemp' = is_idemp || has_idempotent_write_annot(ast, an.annots, interner);
+          is_for' = is_for || has_foreign_annot(an.annots, interner);
+          did' = an.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    };
+    def_opt = match rv_decl_def(resolved, unw.did) { #none -> rv_decl_def(resolved, raw_did), d -> d };
+    (ver', entries') = match def_opt {
+      #none -> (ver, entries),
+      def_id -> {
+        body: ExprId | #none = match arena_decl(ast, unw.did) {
+          #function(f) -> f.body,
+          #method(m) -> m.body,
+          #bind(b) -> b.value,
+          _ -> #none,
+        };
+        no_body = match body { #none -> true, _ -> false };
+        ver1 = if unw.is_idemp && (unw.is_for || no_body) then ver.insert(def_id.raw) else ver;
+        (ver1, entries.push(TopFnEntry(def_id:, body:, is_decl_idemp: unw.is_idemp, is_foreign: unw.is_for)))
+      },
+    };
+  };
+  TopDeclSets(verified_idempotent: res.ver, fn_entries: res.entries)
+}
+
+/// Infers idempotency for a non-empty writing body, failing closed when no write op is recognized.
+local infer_non_empty_write_body(ctx: IdempBodyCtx, body: ExprId) -> IdempotentWriteSummary {
+  inferred = analyze_body_ops(ctx, body);
+  if !inferred.writes_external then idemp_summary_unknown_non_idempotent() else inferred
+}
+
+/// Runs strictly iterative `$O(|AST| + V + E)` unit-level `idempotentWrite` inference over [top_decls].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [effects]: Inferred `EffectTable`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Map `DefId.raw -> IdempotentWriteSummary`.
+analyze_unit_idempotent_writes(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  effects: EffectTable,
+  interner: StringInterner,
+) -> Map(int, IdempotentWriteSummary) {
+  sets0 = collect_top_decl_idempotency(ast, top_decls, resolved, interner);
+  ctx0 = IdempBodyCtx(ast:, resolved:, effects:, verified_idempotent: sets0.verified_idempotent, interner:);
+  pass1 = loop i {
+    initial .newly: [int] = [];
+    initial .failed: Map(int, IdempotentWriteSummary) = Map();
+    while i < sets0.fn_entries.len;
+    (newly', failed') = match sets0.fn_entries[i] {
+      #outOfBounds -> (newly, failed),
+      e -> if e.is_decl_idemp && !e.is_foreign {
+        match e.body {
+          #none -> (newly, failed),
+          body -> if et_def_effects(effects, e.def_id).writes_external {
+            inferred = infer_non_empty_write_body(ctx0, body);
+            if inferred.idempotent_write { (newly.push(e.def_id.raw), failed) } else {
+              (newly, failed.set(e.def_id.raw, inferred))
+            }
+          } else { (newly, failed) },
+        }
+      } else { (newly, failed) },
+    };
+  };
+  ver1 = loop i {
+    initial .v = sets0.verified_idempotent;
+    while i < pass1.newly.len;
+    v' = v.insert(pass1.newly[i] else #outOfBounds -> -1);
+  }.v;
+  ctx1 = ctx0 with { verified_idempotent = ver1 };
+  loop i {
+    initial .out: Map(int, IdempotentWriteSummary) = Map();
+    while i < sets0.fn_entries.len;
+    out' = match sets0.fn_entries[i] {
+      #outOfBounds -> out,
+      e -> {
+        eff = et_def_effects(effects, e.def_id);
+        summary = if !eff.writes_external { idemp_summary_pure() } else {
+          match pass1.failed.get(e.def_id.raw) {
+            #notFound -> if e.is_decl_idemp && ver1.contains(e.def_id.raw) {
+              IdempotentWriteSummary(
+                writes_external: true,
+                idempotent_write: true,
+                reason: #explicitIdempotentContract,
+              )
+            } else {
+              match e.body {
+                #none -> idemp_summary_non_idempotent("<extern>"),
+                body -> infer_non_empty_write_body(ctx1, body),
+              }
+            },
+            failed -> failed,
+          }
+        };
+        out.set(e.def_id.raw, summary)
+      },
+    };
+  }.out
+}
+
+/// Re-exports built-in idempotent write classifier from `effects.idempotent_ast.walk`.
+///
+/// ## Params
+/// - [name]: Operation name.
+///
+/// ## Returns
+/// `true` iff built-in idempotent write.
+ast_is_builtin_idempotent_write(name: Utf8String) -> bool = is_builtin_idempotent_write_name(name);
+
+/// Re-exports known non-idempotent write classifier from `effects.idempotent_ast.walk`.
+///
+/// ## Params
+/// - [name]: Operation name.
+///
+/// ## Returns
+/// `true` iff known non-idempotent write.
+ast_is_known_non_idempotent_write(name: Utf8String) -> bool = is_known_non_idempotent_write_name(name);

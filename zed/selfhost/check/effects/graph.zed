@@ -1,0 +1,278 @@
+//! Strictly `$O(|AST| + V + E)` iterative Tarjan-SCC transitive external-effect and unified fact-summary
+//! inference (`design/03-06 §6.1`, `design/04-04 §7`, `design/05-02 §2.5`).
+//!
+//! Mirrors: crates/zed-check/src/effects/graph.rs
+
+import check.effects.annotate.{annotate_all_expr_effects, stmt_push_is_keypath};
+
+import check.effects.collect.{collect_nodes_and_ports};
+
+import check.effects.collect_edges.{add_call_effect_edges};
+
+import check.effects.dead_branch.{finalize_dead_branches};
+
+import check.effects.dead_types.{DeadBranchTable};
+
+import check.effects.facts.{direct_expr_facts};
+
+import check.effects.facts_helpers.{stmt_direct_push_grant};
+
+import check.effects.graph_types.{GraphBuild, SolvedNodes, gb_new, gb_resolve_callable_targets};
+
+import check.effects.params.{compute_called_params};
+
+import check.effects.pruned_writes.{compute_pruned_writes};
+
+import check.effects.types.{
+  EffectTable,
+  ExternalEffects,
+  FactSummary,
+  eff_join,
+  eff_pure,
+  eff_writes,
+  fact_insert_grant,
+  fact_summary_empty,
+  fact_summary_join,
+};
+
+import check.effects.walk.{collect_live_body_items, stmt_is_non_primed_push};
+
+import check.s3_core.env.{CheckEnv, ResolvedView};
+
+import ds.graph.{
+  DiGraph,
+  DiGraphBuilder,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.id.{NodeId};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[ExternalEffects]`.
+local set_eff(xs: [ExternalEffects], idx: int, val: ExternalEffects) -> [ExternalEffects] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[FactSummary]`.
+local set_fact(xs: [FactSummary], idx: int, val: FactSummary) -> [FactSummary] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[[ExprId]]`.
+local set_roots(xs: [[ExprId]], idx: int, val: [ExprId]) -> [[ExprId]] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Result of scanning one live node body.
+local struct BodyScanOut {
+  eff: ExternalEffects,
+  facts: FactSummary,
+  dead_roots: [ExprId],
+  builder: DiGraphBuilder,
+}
+
+/// Scans one live callable body to gather direct effects, facts, dead roots, and SCC call edges.
+local scan_live_node_body(
+  gb: GraphBuild,
+  body: ExprId,
+  u: NodeId,
+  called_params: Set((int, int)),
+  direct_eff: ExternalEffects,
+  direct_facts: FactSummary,
+  builder: DiGraphBuilder,
+) -> BodyScanOut {
+  items = collect_live_body_items(gb.ast, gb.dead, body);
+  eres = loop i {
+    initial .eff = direct_eff;
+    initial .facts = direct_facts;
+    initial .b = builder;
+    while i < items.exprs.len;
+    eid = items.exprs[i] else #outOfBounds -> 0;
+    df = direct_expr_facts(gb, eid);
+    eff' = eff_join(eff, df.effects);
+    facts' = fact_summary_join(facts, df);
+    b' = add_call_effect_edges(gb, u, eid, called_params, b);
+  };
+  sres = loop i {
+    initial .pw = false;
+    initial .pnk = false;
+    initial .f = eres.facts;
+    while i < items.stmts.len;
+    sid = items.stmts[i] else #outOfBounds -> 0;
+    if stmt_is_non_primed_push(gb.ast, sid, gb.interner) {
+      pw' = true;
+      pnk' = pnk || !stmt_push_is_keypath(gb, sid);
+      f' = match stmt_direct_push_grant(gb.ast, sid, gb.interner) {
+        #none -> f,
+        g -> fact_insert_grant(f, g),
+      };
+    };
+  };
+  final_eff = if sres.pw then eff_join(eres.eff, eff_writes()) else eres.eff;
+  final_facts = sres.f with {
+    effects = eff_join(sres.f.effects, final_eff),
+    writes_non_keypath_external = sres.f.writes_non_keypath_external || sres.pw && sres.pnk,
+  };
+  BodyScanOut(eff: final_eff, facts: final_facts, dead_roots: items.dead_roots, builder: eres.b)
+}
+
+/// Propagates effects and unified facts across Tarjan SCC components in reverse topological order.
+local propagate_sccs(
+  gb: GraphBuild,
+  graph: DiGraph,
+  components: [[NodeId]],
+  init_effs: [ExternalEffects],
+  init_facts: [FactSummary],
+  dead_roots: [[ExprId]],
+  called_params: Set((int, int)),
+) -> SolvedNodes {
+  res = loop c_idx {
+    initial .effs = init_effs;
+    initial .facts = init_facts;
+    while c_idx < components.len;
+    comp: [NodeId] = components[c_idx] else #outOfBounds -> [];
+    joined = loop i {
+      initial .je = eff_pure();
+      initial .jf = fact_summary_empty();
+      while i < comp.len;
+      u = comp[i] else #outOfBounds -> NodeId(raw: 0);
+      je0 = eff_join(je, effs[u.raw] else #outOfBounds -> eff_pure());
+      jf0 = fact_summary_join(jf, facts[u.raw] else #outOfBounds -> fact_summary_empty());
+      succs = digraph_successors(graph, u);
+      sub = loop j {
+        initial .se = je0;
+        initial .sf = jf0;
+        while j < succs.len;
+        s = succs[j] else #outOfBounds -> NodeId(raw: 0);
+        se' = eff_join(se, effs[s.raw] else #outOfBounds -> eff_pure());
+        sf' = fact_summary_join(sf, facts[s.raw] else #outOfBounds -> fact_summary_empty());
+      };
+      je' = sub.se;
+      jf' = sub.sf;
+    };
+    jf_all = joined.jf with { effects = eff_join(joined.jf.effects, joined.je) };
+    upd = loop i {
+      initial .e = effs;
+      initial .f = facts;
+      while i < comp.len;
+      u = comp[i] else #outOfBounds -> NodeId(raw: 0);
+      is_san = match gb.nodes[u.raw] { #outOfBounds -> false, m -> m.is_sanitizer };
+      nf = if is_san then jf_all with { taints = [] } else jf_all;
+      e' = set_eff(e, u.raw, joined.je);
+      f' = set_fact(f, u.raw, nf);
+    };
+    effs' = upd.e;
+    facts' = upd.f;
+  };
+  pw = compute_pruned_writes(gb, graph, res.effs, dead_roots, called_params);
+  SolvedNodes(effs: res.effs, facts: res.facts, pruned_writes: pw)
+}
+
+/// Phase B: builds the live callable dependency graph and runs one iterative `tarjan_scc` fixpoint.
+local solve_effect_scc_graph(gb: GraphBuild, called_params: Set((int, int))) -> SolvedNodes {
+  n = gb.nodes.len;
+  init_effs = loop i {
+    initial .out: [ExternalEffects] = [];
+    while i < n;
+    out' = out.push(match gb.nodes[i] { #outOfBounds -> eff_pure(), m -> m.direct });
+  }.out;
+  init_facts = loop i {
+    initial .out: [FactSummary] = [];
+    while i < n;
+    out' = out.push(match gb.nodes[i] { #outOfBounds -> fact_summary_empty(), m -> m.direct_facts });
+  }.out;
+  empty_e: [ExprId] = [];
+  init_dr = loop i {
+    initial .out: [[ExprId]] = [];
+    while i < n;
+    out' = out.push(empty_e);
+  }.out;
+  built = loop nid {
+    initial .effs = init_effs;
+    initial .facts = init_facts;
+    initial .dr = init_dr;
+    initial .b = digraph_builder_with_nodes(n);
+    while nid < n;
+    (effs', facts', dr', b') = match gb.nodes[nid] {
+      #outOfBounds -> (effs, facts, dr, b),
+      meta -> match meta.body {
+        #none -> (effs, facts, dr, b),
+        body -> {
+          u = NodeId(raw: nid);
+          if meta.is_callable_alias {
+            targets = gb_resolve_callable_targets(gb, body);
+            b1 = loop j {
+              initial .bb = b;
+              while j < targets.len;
+              bb' = digraph_builder_add_edge(bb, u, NodeId(raw: targets[j] else #outOfBounds -> 0));
+            }.bb;
+            (effs, facts, dr, b1)
+          } else {
+            sc = scan_live_node_body(
+              gb,
+              body,
+              u,
+              called_params,
+              effs[nid] else #outOfBounds -> eff_pure(),
+              facts[nid] else #outOfBounds -> fact_summary_empty(),
+              b,
+            );
+            (
+              set_eff(effs, nid, sc.eff),
+              set_fact(facts, nid, sc.facts),
+              set_roots(dr, nid, sc.dead_roots),
+              sc.builder,
+            )
+          }
+        },
+      },
+    };
+  };
+  graph = digraph_builder_build(built.b);
+  sccs = tarjan_scc(graph);
+  propagate_sccs(gb, graph, sccs.components, built.effs, built.facts, built.dr, called_params)
+}
+
+/// Runs `$O(|AST| + V + E)` dead-branch finalization and transitive external-effect / fact inference.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead0]: Preliminary `DeadBranchTable` populated during type checking.
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Populated `EffectTable`.
+infer_unit_effects_graph(
+  env: CheckEnv,
+  dead0: DeadBranchTable,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+) -> EffectTable {
+  fin = finalize_dead_branches(env, ast, top_decls, resolved, interner, dead0);
+  gb0 = gb_new(env, ast, resolved, interner, fin.dead);
+  gb = collect_nodes_and_ports(gb0, top_decls);
+  called_params = compute_called_params(gb);
+  solved = solve_effect_scc_graph(gb, called_params);
+  (table, pruned_effectful) = annotate_all_expr_effects(gb, called_params, solved, top_decls);
+  dead_final = fin.dead with { pruned_effectful_exprs = pruned_effectful };
+  table with {
+    dead_branches = dead_final,
+    cryptosafe_full_scan_par_bools = fin.full_scan_par_bools,
+    port_commutes = gb.port_commutes,
+    port_commutes_by_name = gb.port_commutes_by_name,
+  }
+}

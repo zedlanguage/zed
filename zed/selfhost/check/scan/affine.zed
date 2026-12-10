@@ -1,0 +1,437 @@
+//! Iterative AST analysis for scalar direct monoids and exact semiring-affine recurrences (`AddMul`,
+//! `MaxAdd`, `MinAdd`, `MaxMin`, `OrAnd`, `R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/scan/affine.rs
+
+import check.s3_core.env.{CheckInputs};
+
+import check.scan.ast_util.{AccRef, LocalSubst, is_acc_ref, literal_int, resolve_alias};
+
+import check.scan.ast_walk.{expr_mentions_acc, extract_extremum_pair};
+
+import check.scan.types.{ScanRefusalReason};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.scan.{scan_scalar_carrier_is_exact};
+
+import zir.scan_types.{ScanMonoidOp, ScanScalarCarrier, ScanSemiring};
+
+import zir.scan_validate_laws.{is_valid_monoid_pair};
+
+/// Matched direct binary monoid recurrence `acc op g(x)`.
+///
+/// ## Fields
+/// - [op]: Matched `ScanMonoidOp`.
+/// - [rhs_expr]: Pure increment expression `g(x)`, or `#none`.
+/// - [negated_rhs]: `true` for `acc - g(x)`.
+struct DirectMonoidMatch { op: ScanMonoidOp, rhs_expr: ExprId | #none, negated_rhs: bool }
+
+/// Matched exact semiring-affine recurrence `s_i = a(x) otimes s_{i-1} oplus b(x)`.
+///
+/// ## Fields
+/// - [semiring]: Matched `ScanSemiring`.
+/// - [const_a]: Constant integer multiplier `a` when statically known.
+/// - [b_expr]: Pure additive term expression `b(x)`, or `#none`.
+struct AffineMatch { semiring: ScanSemiring, const_a: int | #none, b_expr: ExprId | #none }
+
+/// Outcome of `analyze_semiring_affine`.
+///
+/// ## Variants
+/// - [#matched]: Exact semiring-affine match.
+/// - [#none]: Expression did not match a semiring-affine form.
+/// - [#refusal]: Explicit refusal reason.
+type AffineOutcome = #matched(AffineMatch) | #none | #refusal(ScanRefusalReason);
+
+/// Abstract linear-expression summary `a * acc + b` during iterative AST evaluation.
+local struct LinEval {
+  has_acc: bool,
+  has_offset: bool,
+  const_coeff: int | #none,
+  const_val: int | #none,
+  b_expr: ExprId | #none,
+}
+
+/// Worklist step for iterative `analyze_add_mul_linear`.
+local type LinStep = #visit(ExprId) | #neg | #binary(BinOp) | #ifMerge;
+
+/// Splits an unordered pair `(a, b)` into `(acc_side, pure_side)` when exactly one side mentions [acc].
+local split_acc_pure_pair(
+  inputs: CheckInputs,
+  a: ExprId,
+  b: ExprId,
+  acc: AccRef,
+  subst: LocalSubst,
+  require_bare: bool,
+) -> (ExprId, ExprId) | #none {
+  a_is = if require_bare then is_acc_ref(inputs, a, acc) else expr_mentions_acc(inputs, a, acc, subst);
+  b_is = if require_bare then is_acc_ref(inputs, b, acc) else expr_mentions_acc(inputs, b, acc, subst);
+  if a_is && !expr_mentions_acc(inputs, b, acc, subst) { (a, b) } else if b_is
+    && !expr_mentions_acc(inputs, a, acc, subst) { (b, a) } else { #none }
+}
+
+/// Recognizes a binary operator direct monoid step.
+local recognize_binary_monoid(
+  inputs: CheckInputs,
+  op: BinOp,
+  lhs: ExprId,
+  rhs: ExprId,
+  acc: AccRef,
+  carrier: ScanScalarCarrier,
+  subst: LocalSubst,
+) -> DirectMonoidMatch | #none {
+  l = resolve_alias(inputs, lhs, subst);
+  r = resolve_alias(inputs, rhs, subst);
+  is_int_rat = match carrier { #int -> true, #rat -> true, _ -> false };
+  if op == #sub && is_acc_ref(inputs, l, acc) && !expr_mentions_acc(inputs, r, acc, subst) && is_int_rat {
+    DirectMonoidMatch(op: #add, rhs_expr: r, negated_rhs: true)
+  } else {
+    mop: ScanMonoidOp | #none = match op {
+      #add -> #add,
+      #mul -> #mul,
+      #and -> #and,
+      #or -> #or,
+      #ne -> match carrier { #bool -> #xor, _ -> #none },
+      #concat -> #concat,
+      _ -> #none,
+    };
+    match mop {
+      #none -> #none,
+      m -> if !is_valid_monoid_pair(m, carrier) { #none } else {
+        match m {
+          #concat -> if is_acc_ref(inputs, l, acc) && !expr_mentions_acc(inputs, r, acc, subst) {
+            DirectMonoidMatch(op: #concat, rhs_expr: r, negated_rhs: false)
+          } else { #none },
+          _ -> match split_acc_pure_pair(inputs, l, r, acc, subst, true) {
+            #none -> #none,
+            (_, pure_other) -> DirectMonoidMatch(op: m, rhs_expr: pure_other, negated_rhs: false),
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Attempts to recognize a direct binary monoid step `acc op g(x)` (or `acc - g(x)` on exact `int`/`rat`).
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [body]: Step body expression handle.
+/// - [acc]: Accumulator `AccRef`.
+/// - [carrier]: Scalar carrier.
+/// - [subst]: Active `LocalSubst`.
+///
+/// ## Returns
+/// [DirectMonoidMatch], or `#none`.
+recognize_direct_monoid(
+  inputs: CheckInputs,
+  body: ExprId,
+  acc: AccRef,
+  carrier: ScanScalarCarrier,
+  subst: LocalSubst,
+) -> DirectMonoidMatch | #none {
+  e = resolve_alias(inputs, body, subst);
+  ext = extract_extremum_pair(inputs, e, subst, scan_scalar_carrier_is_exact(carrier));
+  from_ext: DirectMonoidMatch | #none = match ext {
+    #none -> #none,
+    (op, a0, a1) -> if is_valid_monoid_pair(op, carrier) {
+      match split_acc_pure_pair(inputs, a0, a1, acc, subst, true) {
+        #none -> #none,
+        (_, pure_other) -> DirectMonoidMatch(op:, rhs_expr: pure_other, negated_rhs: false),
+      }
+    } else { #none },
+  };
+  match from_ext {
+    #none -> match arena_expr(inputs.ast, e) {
+      #binary(b) -> recognize_binary_monoid(inputs, b.op, b.lhs, b.rhs, acc, carrier, subst),
+      _ -> #none,
+    },
+    m -> m,
+  }
+}
+
+/// Combines two linear summaries across binary operator [op].
+local combine_linear_binary(op: BinOp, l: LinEval, r: LinEval) -> #ok(LinEval)
+  | #err(ScanRefusalReason) = match op {
+  #add -> #ok(
+    LinEval(
+      has_acc: l.has_acc || r.has_acc,
+      has_offset: l.has_offset || r.has_offset,
+      const_coeff: match l.const_coeff {
+        #none -> #none,
+        a -> match r.const_coeff { #none -> #none, b -> a + b },
+      },
+      const_val: #none,
+      b_expr: if l.has_acc && !r.has_acc && !l.has_offset { r.b_expr } else if r.has_acc
+        && !l.has_acc
+        && !r.has_offset { l.b_expr } else { #none },
+    ),
+  ),
+  #sub -> #ok(
+    LinEval(
+      has_acc: l.has_acc || r.has_acc,
+      has_offset: l.has_offset || r.has_offset,
+      const_coeff: match l.const_coeff {
+        #none -> #none,
+        a -> match r.const_coeff { #none -> #none, b -> a - b },
+      },
+      const_val: #none,
+      b_expr: if !l.has_acc && r.has_acc && !r.has_offset then l.b_expr else #none,
+    ),
+  ),
+  #mul -> if l.has_acc && r.has_acc { #err(#nonLinearRecurrence) } else {
+    (acc_v, pure_v) = if l.has_acc then (l, r) else (r, l);
+    coeff: int | #none = match acc_v.const_coeff {
+      #none -> #none,
+      a -> match pure_v.const_val { #none -> #none, b -> a * b },
+    };
+    #ok(
+      LinEval(
+        has_acc: true,
+        has_offset: acc_v.has_offset,
+        const_coeff: coeff,
+        const_val: #none,
+        b_expr: #none,
+      ),
+    )
+  },
+  #pow -> if r.has_acc || l.has_acc && match r.const_val { #none -> true, v -> v != 1 } {
+    #err(#nonLinearRecurrence)
+  } else { #ok(l) },
+  #div -> #err(#nonAssociativeOp),
+  #intDiv -> #err(#nonAssociativeOp),
+  #mod -> #err(#nonAssociativeOp),
+  _ -> #err(#opaqueAccTransform),
+};
+
+/// Expands one `#visit(raw)` step during [analyze_add_mul_linear].
+local step_linear_visit(
+  inputs: CheckInputs,
+  raw: ExprId,
+  acc: AccRef,
+  subst: LocalSubst,
+  wrest: [LinStep],
+  vals: [LinEval],
+) -> ([LinStep], [LinEval], ScanRefusalReason | #none) {
+  eid = resolve_alias(inputs, raw, subst);
+  if is_acc_ref(inputs, eid, acc) {
+    (
+      wrest,
+      vals.push(LinEval(has_acc: true, has_offset: false, const_coeff: 1, const_val: #none, b_expr: #none)),
+      #none,
+    )
+  } else if !expr_mentions_acc(inputs, eid, acc, subst) {
+    v = LinEval(
+      has_acc: false,
+      has_offset: true,
+      const_coeff: 0,
+      const_val: literal_int(inputs, eid),
+      b_expr: eid,
+    );
+    (wrest, vals.push(v), #none)
+  } else {
+    match arena_expr(inputs.ast, eid) {
+      #unary(u) -> match u.op {
+        #neg -> (wrest.push(#neg).push(#visit(u.operand)), vals, #none),
+        #not -> (wrest, vals, #opaqueAccTransform),
+      },
+      #binary(b) -> (wrest.push(#binary(b.op)).push(#visit(b.rhs)).push(#visit(b.lhs)), vals, #none),
+      #if(ie) -> match ie.else_branch {
+        #none -> (wrest, vals, #opaqueAccTransform),
+        eb -> if !expr_mentions_acc(inputs, ie.cond, acc, subst) {
+          (wrest.push(#ifMerge).push(#visit(eb)).push(#visit(ie.then_branch)), vals, #none)
+        } else { (wrest, vals, #opaqueAccTransform) },
+      },
+      _ -> (wrest, vals, #opaqueAccTransform),
+    }
+  }
+}
+
+/// Analyzes [root] as a degree-1 `(+, *)` affine recurrence iteratively.
+local analyze_add_mul_linear(
+  inputs: CheckInputs,
+  root: ExprId,
+  acc: AccRef,
+  subst: LocalSubst,
+) -> AffineOutcome {
+  def_le = LinEval(has_acc: false, has_offset: false, const_coeff: #none, const_val: #none, b_expr: #none);
+  es: [LinStep] = [];
+  el: [LinEval] = [];
+  st = loop {
+    initial work: [LinStep] = [#visit(root)];
+    initial .vals: [LinEval] = [];
+    initial .err: ScanRefusalReason | #none = #none;
+    while match err { #none -> true, _ -> false } && work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (es, #neg);
+    match step {
+      #neg -> {
+        (v1, v) = vals.pop() else #empty -> (el, def_le);
+        nc = match v.const_coeff { #none -> #none, c -> 0 - c };
+        nl = LinEval(
+          has_acc: v.has_acc,
+          has_offset: v.has_offset,
+          const_coeff: nc,
+          const_val: #none,
+          b_expr: #none,
+        );
+        vals' = v1.push(nl);
+        work' = wrest;
+      },
+      #binary(op) -> {
+        (v1, rv) = vals.pop() else #empty -> (el, def_le);
+        (v2, lv) = v1.pop() else #empty -> (el, def_le);
+        work' = wrest;
+        match combine_linear_binary(op, lv, rv) {
+          #err(r) -> {
+            err' = r;
+          },
+          #ok(le) -> {
+            vals' = v2.push(le);
+          },
+        };
+      },
+      #ifMerge -> {
+        (v1, elv) = vals.pop() else #empty -> (el, def_le);
+        (v2, thv) = v1.pop() else #empty -> (el, def_le);
+        work' = wrest;
+        vals' = v2.push(
+          LinEval(
+            has_acc: thv.has_acc || elv.has_acc,
+            has_offset: true,
+            const_coeff: #none,
+            const_val: #none,
+            b_expr: #none,
+          ),
+        );
+      },
+      #visit(raw) -> {
+        (nw, nv, nerr) = step_linear_visit(inputs, raw, acc, subst, wrest, vals);
+        work' = nw;
+        vals' = nv;
+        err' = nerr;
+      },
+    };
+  };
+  match st.err {
+    #none -> if st.vals.len == 0 { #refusal(#opaqueAccTransform) } else {
+      r = st.vals[st.vals.len - 1] else #outOfBounds -> def_le;
+      ca = if r.has_acc then r.const_coeff else 0;
+      #matched(AffineMatch(semiring: #addMul, const_a: ca, b_expr: r.b_expr))
+    },
+    r -> #refusal(r),
+  }
+}
+
+/// Recognizes tropical (`MaxAdd`/`MinAdd`) or bottleneck (`MaxMin`) affine recurrences.
+local recognize_tropical_or_bottleneck(
+  inputs: CheckInputs,
+  eid: ExprId,
+  acc: AccRef,
+  subst: LocalSubst,
+) -> AffineMatch | #none = match extract_extremum_pair(inputs, eid, subst, true) {
+  #none -> #none,
+  (outer_op, a0, a1) -> match split_acc_pure_pair(inputs, a0, a1, acc, subst, false) {
+    #none -> #none,
+    (acc_raw, other_side) -> {
+      acc_side = resolve_alias(inputs, acc_raw, subst);
+      trop: AffineMatch | #none = match arena_expr(inputs.ast, acc_side) {
+        #binary(b) -> if b.op == #add || b.op == #sub {
+          l = resolve_alias(inputs, b.lhs, subst);
+          r = resolve_alias(inputs, b.rhs, subst);
+          ok = if b.op == #add {
+            match split_acc_pure_pair(inputs, l, r, acc, subst, true) { #none -> false, _ -> true }
+          } else { is_acc_ref(inputs, l, acc) && !expr_mentions_acc(inputs, r, acc, subst) };
+          if ok {
+            sr: ScanSemiring = match outer_op { #max -> #maxAdd, _ -> #minAdd };
+            AffineMatch(semiring: sr, const_a: #none, b_expr: other_side)
+          } else { #none }
+        } else { #none },
+        _ -> #none,
+      };
+      match trop {
+        #none -> match extract_extremum_pair(inputs, acc_side, subst, true) {
+          #none -> #none,
+          (inner_op, b0, b1) -> if outer_op != inner_op
+            && match split_acc_pure_pair(inputs, b0, b1, acc, subst, true) { #none -> false, _ -> true } {
+            AffineMatch(semiring: #maxMin, const_a: #none, b_expr: other_side)
+          } else { #none },
+        },
+        m -> m,
+      }
+    },
+  },
+};
+
+/// Recognizes boolean (`OrAnd`) affine recurrences.
+local recognize_or_and_affine(inputs: CheckInputs, eid: ExprId, acc: AccRef, subst: LocalSubst) -> AffineMatch
+  | #none = match arena_expr(inputs.ast, eid) {
+  #binary(b) -> if b.op == #or || b.op == #and {
+    l = resolve_alias(inputs, b.lhs, subst);
+    r = resolve_alias(inputs, b.rhs, subst);
+    match split_acc_pure_pair(inputs, l, r, acc, subst, false) {
+      #none -> #none,
+      (acc_arm, pure_arm) -> match arena_expr(inputs.ast, acc_arm) {
+        #binary(ib) -> if ib.op == #and || ib.op == #or {
+          il = resolve_alias(inputs, ib.lhs, subst);
+          ir = resolve_alias(inputs, ib.rhs, subst);
+          match split_acc_pure_pair(inputs, il, ir, acc, subst, true) {
+            #none -> #none,
+            _ -> AffineMatch(semiring: #orAnd, const_a: #none, b_expr: pure_arm),
+          }
+        } else { #none },
+        _ -> #none,
+      },
+    }
+  } else { #none },
+  #if(ie) -> match ie.else_branch {
+    #none -> #none,
+    eb -> if !expr_mentions_acc(inputs, ie.cond, acc, subst) {
+      t = resolve_alias(inputs, ie.then_branch, subst);
+      e = resolve_alias(inputs, eb, subst);
+      match split_acc_pure_pair(inputs, t, e, acc, subst, true) {
+        #none -> #none,
+        _ -> AffineMatch(semiring: #orAnd, const_a: #none, b_expr: #none),
+      }
+    } else { #none },
+  },
+  _ -> #none,
+};
+
+/// Analyzes [body] as an exact semiring-affine recurrence over one of the 5 exact semirings.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [body]: Step body expression handle.
+/// - [acc]: Accumulator `AccRef`.
+/// - [carrier]: Scalar carrier.
+/// - [subst]: Active `LocalSubst`.
+///
+/// ## Returns
+/// [AffineOutcome].
+analyze_semiring_affine(
+  inputs: CheckInputs,
+  body: ExprId,
+  acc: AccRef,
+  carrier: ScanScalarCarrier,
+  subst: LocalSubst,
+) -> AffineOutcome {
+  if !scan_scalar_carrier_is_exact(carrier) { #refusal(#floatNonAssociative) } else {
+    e = resolve_alias(inputs, body, subst);
+    match carrier {
+      #bool -> match recognize_or_and_affine(inputs, e, acc, subst) { #none -> #none, m -> #matched(m) },
+      #int -> match recognize_tropical_or_bottleneck(inputs, e, acc, subst) {
+        #none -> analyze_add_mul_linear(inputs, e, acc, subst),
+        m -> #matched(m),
+      },
+      #rat -> match recognize_tropical_or_bottleneck(inputs, e, acc, subst) {
+        #none -> analyze_add_mul_linear(inputs, e, acc, subst),
+        m -> #matched(m),
+      },
+      _ -> #none,
+    }
+  }
+}

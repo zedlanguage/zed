@@ -1,0 +1,382 @@
+//! Shape-graph data types, iterative `TypeArena` `Mu`-body lowering, root atom tag collection, failure-atom
+//! abort classification, and pure tagged-atom `EulerMemberSpec` extraction (`R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold/elab_shape_ast.rs
+
+import check.rec_fold.types.{split_loose_atoms};
+
+import intern.interner.{SymId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import zir.facts.{ZirType};
+
+import zir.rec.types.{ZirRecFoldOp, ZirRecMapOp};
+
+/// Variant discriminant inside [ShapeNode].
+///
+/// ## Variants
+/// - [#atom]: Tagged atom variant `#tag`.
+/// - [#defaultNonAtom]: Catch-all non-atom branch.
+type VariantDisc = #atom(SymId) | #defaultNonAtom;
+
+/// Shape-graph node describing recursive child and mapped parameter positions in a declaration.
+///
+/// ## Variants
+/// - [#passThrough]: Untouched leaf payload.
+/// - [#memberRef]: Recursive child referencing SCC member index.
+/// - [#mappedParam]: Value-position mapped type parameter index.
+/// - [#atom]: Tagged atom constructor `(tag, slot_node_ids)`.
+/// - [#record]: Structural record fields `(field_sym, node_id)`.
+/// - [#tuple]: Fixed-arity tuple slot node IDs.
+/// - [#array]: Array element node ID.
+/// - [#mapVal]: Map value node ID.
+/// - [#union]: Tagged union arms `(VariantDisc, node_id)`.
+type ShapeNode = #passThrough
+  | #memberRef(int)
+  | #mappedParam(int)
+  | #atom(SymId, [int])
+  | #record([(SymId, int)])
+  | #tuple([int])
+  | #array(int)
+  | #mapVal(int)
+  | #union([(VariantDisc, int)]);
+
+/// Failure-atom abort check attached to a member or mapper callback.
+///
+/// ## Variants
+/// - [#anyAtom]: Any top-level atom signals an abort.
+/// - [#specificAtoms]: Only specific atom tag symbols signal an abort.
+type AbortAtomCheck = #anyAtom | #specificAtoms([SymId]);
+
+/// Shape descriptor for one member of a recursive SCC.
+///
+/// ## Fields
+/// - [root_node]: Index into `RecShapeGraph.nodes`.
+/// - [result_ty]: Contracted ZIR result type.
+/// - [abort_atoms]: Optional failure-atom abort filter.
+struct RecMemberShape { root_node: int, result_ty: ZirType, abort_atoms: AbortAtomCheck | #none }
+
+/// Complete shape graph produced for `.fold` or `.map` elaboration.
+///
+/// ## Fields
+/// - [is_fold]: `true` for `.fold`, `false` for `.map`.
+/// - [root_member]: Root SCC member index.
+/// - [members]: Per-member shapes.
+/// - [nodes]: Flat arena of [ShapeNode]s.
+/// - [mapper_aborts]: Per-mapper abort filters.
+/// - [recv_valid_atom_tags]: Valid root atom tags on the receiver.
+/// - [recv_has_loose_atoms]: `true` when receiver type includes loose failure atoms.
+/// - [pure_euler_fold]: Optional pure Euler-tour fold op + multi-slot flags.
+/// - [pure_euler_map]: Optional pure Euler-tour map op + multi-slot flags.
+struct RecShapeGraph {
+  is_fold: bool,
+  root_member: int,
+  members: [RecMemberShape],
+  nodes: [ShapeNode],
+  mapper_aborts: [AbortAtomCheck | #none],
+  recv_valid_atom_tags: [SymId],
+  recv_has_loose_atoms: bool,
+  pure_euler_fold: (ZirRecFoldOp, [[bool]]) | #none,
+  pure_euler_map: (ZirRecMapOp, [[bool]]) | #none,
+}
+
+/// Worklist frame for iterative [lower_type_node_shape].
+local type TyShapeStep = #visit(TypeId)
+  | #atom(SymId, int)
+  | #record([SymId])
+  | #tuple(int)
+  | #array
+  | #union([VariantDisc]);
+
+/// Appends [node] to [nodes], returning `(updated_nodes, node_id)`.
+///
+/// ## Params
+/// - [nodes]: Shape node pool.
+/// - [node]: Node to allocate.
+///
+/// ## Returns
+/// Pair `(updated_nodes, node_id)`.
+push_shape(nodes: [ShapeNode], node: ShapeNode) -> ([ShapeNode], int) = (nodes.push(node), nodes.len);
+
+/// Pops [n] integer node IDs in forward order from [vals].
+///
+/// ## Params
+/// - [vals]: Post-order value stack.
+/// - [n]: Number of children to pop.
+///
+/// ## Returns
+/// Pair `(remaining_stack, popped_in_order)`.
+pop_shape_ids(vals: [int], n: int) -> ([int], [int]) {
+  ei: [int] = [];
+  sp = loop i {
+    initial .cur = vals;
+    initial .rev: [int] = [];
+    while i < n && cur.len > 0;
+    (rest, v) = cur.pop() else #empty -> (ei, 0);
+    cur' = rest;
+    rev' = rev.push(v);
+  };
+  ordered = loop i {
+    initial .out: [int] = [];
+    while i < sp.rev.len;
+    out' = out.push(sp.rev[sp.rev.len - 1 - i] else #outOfBounds -> 0);
+  }.out;
+  (sp.cur, ordered)
+}
+
+/// Pushes `#visit(items[k])` in reverse order onto [work].
+local push_ty_visit_rev(work: [TyShapeStep], items: [TypeId], def_id: TypeId) -> [TyShapeStep] = loop i {
+  initial .w = work;
+  while i < items.len;
+  w' = w.push(#visit(items[items.len - 1 - i] else #outOfBounds -> def_id));
+}.w;
+
+/// Expands one `#visit(tid)` step during iterative [lower_type_node_shape].
+local step_ty_shape_visit(
+  arena: TypeArena,
+  tid: TypeId,
+  nodes: [ShapeNode],
+  wrest: [TyShapeStep],
+  vals: [int],
+) -> ([ShapeNode], [TyShapeStep], [int]) = match arena_get(arena, tid) {
+  #muVar(0) -> {
+    (n1, id) = push_shape(nodes, #memberRef(0));
+    (n1, wrest, vals.push(id))
+  },
+  #atom(tag) -> {
+    (n1, id) = push_shape(nodes, #atom(SymId(raw: tag), []));
+    (n1, wrest, vals.push(id))
+  },
+  #atomPayload(tag, payload) -> match arena_get(arena, payload) {
+    #tuple(ts) -> {
+      w1 = push_ty_visit_rev(wrest.push(#atom(SymId(raw: tag), ts.len)), ts, arena.never);
+      (nodes, w1, vals)
+    },
+    _ -> (nodes, wrest.push(#atom(SymId(raw: tag), 1)).push(#visit(payload)), vals),
+  },
+  #record(rt) -> {
+    fs = loop i {
+      initial .ns: [SymId] = [];
+      initial .ts: [TypeId] = [];
+      while i < rt.fields.len;
+      (n1, t1) = match rt.fields[i] {
+        #outOfBounds -> (ns, ts),
+        rf -> (ns.push(SymId(raw: rf.name)), ts.push(rf.ty)),
+      };
+      ns' = n1;
+      ts' = t1;
+    };
+    (nodes, push_ty_visit_rev(wrest.push(#record(fs.ns)), fs.ts, arena.never), vals)
+  },
+  #tuple(ts) -> (nodes, push_ty_visit_rev(wrest.push(#tuple(ts.len)), ts, arena.never), vals),
+  #array(el, _) -> (nodes, wrest.push(#array).push(#visit(el)), vals),
+  #union(items) -> {
+    discs = loop i {
+      initial .ds: [VariantDisc] = [];
+      while i < items.len;
+      it = items[i] else #outOfBounds -> arena.never;
+      d: VariantDisc = match arena_get(arena, it) {
+        #atom(t) -> #atom(SymId(raw: t)),
+        #atomPayload(t, _) -> #atom(SymId(raw: t)),
+        _ -> #defaultNonAtom,
+      };
+      ds' = ds.push(d);
+    }.ds;
+    (nodes, push_ty_visit_rev(wrest.push(#union(discs)), items, arena.never), vals)
+  },
+  _ -> {
+    (n1, id) = push_shape(nodes, #passThrough);
+    (n1, wrest, vals.push(id))
+  },
+};
+
+/// Lowers a semantic `TypeArena` `Mu` body iteratively into [ShapeNode]s.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [root_ty]: Body `TypeId` of `Mu`.
+/// - [nodes]: Incoming node arena.
+///
+/// ## Returns
+/// Pair `(updated_nodes, root_node_id)`.
+lower_type_node_shape(arena: TypeArena, root_ty: TypeId, nodes: [ShapeNode]) -> ([ShapeNode], int) {
+  ew: [TyShapeStep] = [];
+  ei: [int] = [];
+  res = loop {
+    initial .ns = nodes;
+    initial work: [TyShapeStep] = [#visit(root_ty)];
+    initial .vals: [int] = [];
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ew, #array);
+    match step {
+      #visit(tid) -> {
+        (ns1, nw, nv) = step_ty_shape_visit(arena, tid, ns, wrest, vals);
+        ns' = ns1;
+        work' = nw;
+        vals' = nv;
+      },
+      #atom(tag, n) -> {
+        (v1, slots) = pop_shape_ids(vals, n);
+        (ns1, id) = push_shape(ns, #atom(tag, slots));
+        ns' = ns1;
+        vals' = v1.push(id);
+        work' = wrest;
+      },
+      #record(names) -> {
+        (v1, cids) = pop_shape_ids(vals, names.len);
+        pairs = loop i {
+          initial .out: [(SymId, int)] = [];
+          while i < names.len;
+          out' = out.push((names[i] else #outOfBounds -> SymId(raw: 0), cids[i] else #outOfBounds -> 0));
+        }.out;
+        (ns1, id) = push_shape(ns, #record(pairs));
+        ns' = ns1;
+        vals' = v1.push(id);
+        work' = wrest;
+      },
+      #tuple(n) -> {
+        (v1, es) = pop_shape_ids(vals, n);
+        (ns1, id) = push_shape(ns, #tuple(es));
+        ns' = ns1;
+        vals' = v1.push(id);
+        work' = wrest;
+      },
+      #array -> {
+        (v1, el) = vals.pop() else #empty -> (ei, 0);
+        (ns1, id) = push_shape(ns, #array(el));
+        ns' = ns1;
+        vals' = v1.push(id);
+        work' = wrest;
+      },
+      #union(discs) -> {
+        (v1, cids) = pop_shape_ids(vals, discs.len);
+        arms = loop i {
+          initial .out: [(VariantDisc, int)] = [];
+          while i < discs.len;
+          out' = out.push((discs[i] else #outOfBounds -> #defaultNonAtom, cids[i] else #outOfBounds -> 0));
+        }.out;
+        (ns1, id) = push_shape(ns, #union(arms));
+        ns' = ns1;
+        vals' = v1.push(id);
+        work' = wrest;
+      },
+    };
+  };
+  (res.ns, res.vals[res.vals.len - 1] else #outOfBounds -> 0)
+}
+
+/// Collects unique root atom tags from [nodes] at [root_node].
+///
+/// ## Params
+/// - [nodes]: Shape node pool.
+/// - [root_node]: Root node index.
+///
+/// ## Returns
+/// Unique `[SymId]` array.
+collect_root_atom_tags(nodes: [ShapeNode], root_node: int) -> [SymId] = match nodes[root_node] {
+  #atom(tag, _) -> [tag],
+  #union(arms) -> loop i {
+    initial .tags: [SymId] = [];
+    initial seen: Set(int) = Set();
+    while i < arms.len;
+    (disc, _) = arms[i] else #outOfBounds -> (#defaultNonAtom, -1);
+    (s1, t1) = match disc {
+      #atom(t) -> if !seen.contains(t.raw) then (seen.insert(t.raw), tags.push(t)) else (seen, tags),
+      #defaultNonAtom -> (seen, tags),
+    };
+    seen' = s1;
+    tags' = t1;
+  }.tags,
+  _ -> [],
+};
+
+/// Returns `true` when [ty] transitively contains any atom node.
+local type_has_any_atom(arena: TypeArena, ty: TypeId) -> bool {
+  et: [TypeId] = [];
+  loop {
+    initial stack: [TypeId] = [ty];
+    initial seen: Set(int) = Set();
+    initial .hit = false;
+    while !hit && stack.len > 0;
+    (srest, cur) = stack.pop() else #empty -> (et, arena.never);
+    if seen.contains(cur.raw) {
+      stack' = srest;
+    } else {
+      seen' = seen.insert(cur.raw);
+      match arena_get(arena, cur) {
+        #atom(_) -> {
+          hit' = true;
+          stack' = srest;
+        },
+        #atomPayload(_, _) -> {
+          hit' = true;
+          stack' = srest;
+        },
+        #anyAtom -> {
+          hit' = true;
+          stack' = srest;
+        },
+        #mu(_, body) -> {
+          stack' = srest.push(body);
+        },
+        #union(xs) -> {
+          stack' = srest.concat(xs);
+        },
+        #inter(xs) -> {
+          stack' = srest.concat(xs);
+        },
+        _ -> {
+          stack' = srest;
+        },
+      };
+    };
+  }.hit
+}
+
+/// Classifies loose failure atoms in [full_ty] into an [AbortAtomCheck].
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [full_ty]: Member or callback result type.
+///
+/// ## Returns
+/// Pair `(updated_arena, AbortAtomCheck | #none)`.
+classify_abort_atoms(arena: TypeArena, full_ty: TypeId) -> (TypeArena, AbortAtomCheck | #none) {
+  (ar1, pure_ty, loose) = split_loose_atoms(arena, full_ty);
+  if type_id_eq(loose, ar1.never) { (ar1, #none) } else if !type_has_any_atom(ar1, pure_ty) {
+    (ar1, #anyAtom)
+  } else {
+    et: [TypeId] = [];
+    tags = loop {
+      initial stack: [TypeId] = [loose];
+      initial seen: Set(int) = Set();
+      initial .out: [SymId] = [];
+      while stack.len > 0;
+      (srest, cur) = stack.pop() else #empty -> (et, ar1.never);
+      match arena_get(ar1, cur) {
+        #atom(t) -> {
+          stack' = srest;
+          if !seen.contains(t) {
+            seen' = seen.insert(t);
+            out' = out.push(SymId(raw: t));
+          };
+        },
+        #atomPayload(t, _) -> {
+          stack' = srest;
+          if !seen.contains(t) {
+            seen' = seen.insert(t);
+            out' = out.push(SymId(raw: t));
+          };
+        },
+        #union(xs) -> {
+          stack' = srest.concat(xs);
+        },
+        _ -> {
+          stack' = srest;
+        },
+      };
+    }.out;
+    if tags.len == 0 then (ar1, #none) else (ar1, #specificAtoms(tags))
+  }
+}

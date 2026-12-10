@@ -1,0 +1,196 @@
+//! Strictly `$O(|AST|)` `@cryptosafe` secret-condition exception pass (`design/04-04 §7.2`,
+//! `design/05-02 §2.5(4)`).
+//!
+//! Mirrors: crates/zed-check/src/effects/cryptosafe.rs
+
+import check.effects.cryptosafe_bind.{CryptoCtx, CryptoScan, crypto_scan_new};
+
+import check.effects.cryptosafe_leak.{
+  E_CRYPTOSAFE_SECRET_INDEX,
+  E_CRYPTOSAFE_SECRET_LOOP,
+  check_cryptosafe_secret_leaks,
+};
+
+import check.effects.cryptosafe_prop.{propagate_secret_defs};
+
+import check.effects.cryptosafe_scan.{collect_cryptosafe_and_secrets, expr_depends_on_secret};
+
+import check.effects.cryptosafe_width.{E_CRYPTOSAFE_UNBOUNDED_INT, check_cryptosafe_int_width};
+
+import check.effects.dead_types.{DeadBranchTable, dead_clear_branch, dead_mark_constant_time_site};
+
+import check.s3_core.env.{CheckEnv, ResolvedView};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_count};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Result of [unprune_cryptosafe_secret_branches].
+///
+/// ## Fields
+/// - [dead]: Updated `DeadBranchTable` with secret-guarded `@cryptosafe` branches restored.
+/// - [full_scan_par_bools]: `@cryptosafe` `ParBool` expression ids requiring full-scan evaluation.
+struct UnpruneCryptoOut { dead: DeadBranchTable, full_scan_par_bools: Set(int) }
+
+/// Collects `@cryptosafe` `ParBool` nodes whose live operands depend on secret data.
+local collect_cryptosafe_full_scan_par_bools(
+  ast: AstArena,
+  resolved: ResolvedView,
+  scan: CryptoScan,
+  dead: DeadBranchTable,
+  memo: Map(int, bool),
+) -> Set(int) {
+  n = arena_expr_count(ast);
+  loop raw {
+    initial .mm = memo;
+    initial .fs: Set(int) = Set();
+    while raw < n;
+    if scan.cryptosafe_exprs.contains(raw) {
+      (mm', fs') = match arena_expr(ast, raw) {
+        #parBool(pb) -> {
+          fchk = loop i {
+            initial .m0 = mm;
+            initial .folded = false;
+            while i < pb.operands.len && !folded;
+            opnd = pb.operands[i] else #outOfBounds -> 0;
+            (m0', folded') = match dead.entries.get(opnd) {
+              #notFound -> (m0, folded),
+              entry -> match entry.guard_expr {
+                #none -> (m0, folded),
+                g -> {
+                  dep = expr_depends_on_secret(ast, resolved, scan, g, m0);
+                  (dep.memo, !dep.depends)
+                },
+              },
+            };
+          };
+          if fchk.folded { (fchk.m0, fs) } else {
+            schk = loop i {
+              initial .m1 = fchk.m0;
+              initial .any_sec = false;
+              while i < pb.operands.len && !any_sec;
+              opnd = pb.operands[i] else #outOfBounds -> 0;
+              dep = expr_depends_on_secret(ast, resolved, scan, opnd, m1);
+              m1' = dep.memo;
+              if dep.depends {
+                any_sec' = true;
+              };
+            };
+            (schk.m1, if schk.any_sec then fs.insert(raw) else fs)
+          }
+        },
+        _ -> (mm, fs),
+      };
+    };
+  }.fs
+}
+
+/// Removes dead-branch entries inside `@cryptosafe` scopes whose controlling guard depends on secret data,
+/// marks constant-time sites, and returns full-scan `ParBool` expression ids.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Unit top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+/// - [dead]: Active `DeadBranchTable`.
+///
+/// ## Returns
+/// [UnpruneCryptoOut].
+unprune_cryptosafe_secret_branches(
+  env: CheckEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+  dead: DeadBranchTable,
+) -> UnpruneCryptoOut {
+  ctx = CryptoCtx(env:, ast:, resolved:, interner:);
+  scan0 = collect_cryptosafe_and_secrets(ctx, top_decls, crypto_scan_new());
+  if scan0.cryptosafe_exprs.len == 0 && scan0.secret_defs.len == 0 && scan0.direct_secret_exprs.len == 0 {
+    UnpruneCryptoOut(dead:, full_scan_par_bools: Set())
+  } else {
+    scan = propagate_secret_defs(ast, resolved, scan0);
+    n = arena_expr_count(ast);
+    d0 = loop raw {
+      initial .dt = dead;
+      while raw < n;
+      dt' = if scan.cryptosafe_exprs.contains(raw) {
+        dt with { cryptosafe_exprs = dt.cryptosafe_exprs.insert(raw) }
+      } else { dt };
+    }.dt;
+    ct_res = loop i {
+      initial .dt = d0;
+      initial .mm: Map(int, bool) = Map();
+      while i < scan.ct_candidates.len;
+      (site, scrut) = scan.ct_candidates[i] else #outOfBounds -> (0, 0);
+      if scan.cryptosafe_exprs.contains(site) {
+        dt' = dead_mark_constant_time_site(dt, ast, site);
+      } else {
+        dep = expr_depends_on_secret(ast, resolved, scan, scrut, mm);
+        mm' = dep.memo;
+        if dep.depends {
+          dt' = dead_mark_constant_time_site(dt, ast, site);
+        };
+      };
+    };
+    if scan.cryptosafe_exprs.len == 0 { UnpruneCryptoOut(dead: ct_res.dt, full_scan_par_bools: Set()) } else {
+      unp = loop raw {
+        initial .dt = ct_res.dt;
+        initial .mm = ct_res.mm;
+        while raw < n;
+        if scan.cryptosafe_exprs.contains(raw) {
+          (mm', dt') = match dt.entries.get(raw) {
+            #notFound -> (mm, dt),
+            entry -> match entry.guard_expr {
+              #none -> (mm, dt),
+              g -> {
+                dep = expr_depends_on_secret(ast, resolved, scan, g, mm);
+                (dep.memo, if dep.depends then dead_clear_branch(dt, raw) else dt)
+              },
+            },
+          };
+        };
+      };
+      fs = collect_cryptosafe_full_scan_par_bools(ast, resolved, scan, unp.dt, unp.mm);
+      UnpruneCryptoOut(dead: unp.dt, full_scan_par_bools: fs)
+    }
+  }
+}
+
+/// Re-exports `@cryptosafe` diagnostic codes and passes for downstream callers.
+///
+/// ## Returns
+/// Tuple of the three permanent `@cryptosafe` error codes.
+cryptosafe_error_codes() -> (Utf8String, Utf8String, Utf8String) = (
+  E_CRYPTOSAFE_UNBOUNDED_INT,
+  E_CRYPTOSAFE_SECRET_INDEX,
+  E_CRYPTOSAFE_SECRET_LOOP,
+);
+
+/// Runs both `@cryptosafe` static width and secret-leak passes sequentially on [env].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead]: Finalized `DeadBranchTable`.
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Unit top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+run_cryptosafe_checks(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+) -> CheckEnv {
+  e1 = check_cryptosafe_int_width(env, ast, top_decls, resolved, interner);
+  check_cryptosafe_secret_leaks(e1, dead, ast, top_decls, resolved, interner)
+}

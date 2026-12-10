@@ -1,0 +1,134 @@
+//! Iterative direct local-binding dependency traversal helpers backing `effects.demand_cone_collect` and
+//! `effects.demand_cone_par`.
+//!
+//! Mirrors: crates/zed-check/src/effects/demand_cone_collect.rs
+
+import check.effects.dead_types.{dead_is_branch_dead};
+
+import check.effects.demand_cone_state.{extract_after_local_targets};
+
+import check.effects.types.{EffectTable};
+
+import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
+
+import check.s3_core.env.{ResolvedView, rv_expr_resolution};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Appends flat live children of [expr] (including block statements) onto [stack].
+local push_live_children_flat(ast: AstArena, expr: Expr, stack: [ExprId]) -> [ExprId] = match expr {
+  #block(blk) -> {
+    s1 = match blk.tail { #none -> stack, t -> stack.push(t) };
+    loop i {
+      initial .sk = s1;
+      while i < blk.stmts.len;
+      sk' = push_stmt_body_exprs(ast, blk.stmts[i] else #outOfBounds -> 0, sk);
+    }.sk
+  },
+  other -> push_non_block_children(other, stack),
+};
+
+/// Appends non-block children of [expr] tagged with [via_local] onto [stack].
+///
+/// ## Params
+/// - [expr]: AST `Expr` node.
+/// - [via_local]: Optional local binding index.
+/// - [stack]: Worklist stack.
+///
+/// ## Returns
+/// Updated `[(ExprId, int | #none)]`.
+push_live_children_with_via(expr: Expr, via_local: int | #none, stack: [(ExprId, int | #none)]) -> [(
+  ExprId,
+  int | #none,
+)] {
+  kids = push_non_block_children(expr, []);
+  loop i {
+    initial .sk = stack;
+    while i < kids.len;
+    sk' = sk.push((kids[i] else #outOfBounds -> 0, via_local));
+  }.sk
+}
+
+/// Collects direct local-binding dependencies (`data_deps U @after_deps`) referenced in live [rhs_eid].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+/// - [effects]: Unit `EffectTable`.
+/// - [local_by_def]: Active `DefId.raw -> local_idx` map.
+/// - [rhs_eid]: Binding RHS expression.
+/// - [seed]: Initial local indices (e.g. declaration `@after` targets).
+///
+/// ## Returns
+/// Deduplicated `[int]` dependency indices.
+collect_direct_local_deps(
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  effects: EffectTable,
+  local_by_def: Map(int, int),
+  rhs_eid: ExprId,
+  seed: [int],
+) -> [int] {
+  init_seen = loop i {
+    initial .s: Set(int) = Set();
+    while i < seed.len;
+    s' = s.insert(seed[i] else #outOfBounds -> -1);
+  }.s;
+  ee: [ExprId] = [];
+  loop {
+    initial stack: [ExprId] = [rhs_eid];
+    initial .out = seed;
+    initial seen = init_seen;
+    while stack.len > 0;
+    (srest, eid) = stack.pop() else #empty -> (ee, 0);
+    if dead_is_branch_dead(effects.dead_branches, eid) {
+      stack' = srest;
+    } else {
+      match arena_expr(ast, eid) {
+        #none -> {
+          stack' = srest;
+        },
+        #lambda(_) -> {
+          stack' = srest;
+        },
+        #name(_) -> {
+          stack' = srest;
+          (seen', out') = match rv_expr_resolution(resolved, eid) {
+            #resSingle(def_id) -> match local_by_def.get(def_id.raw) {
+              #notFound -> (seen, out),
+              lidx -> if !seen.contains(lidx) { (seen.insert(lidx), out.push(lidx)) } else { (seen, out) },
+            },
+            _ -> (seen, out),
+          };
+        },
+        #annotated(an) -> {
+          at = extract_after_local_targets(resolved, interner, an.annots, local_by_def);
+          sub = loop j {
+            initial .oo = out;
+            initial .ss = seen;
+            while j < at.len;
+            lidx = at[j] else #outOfBounds -> -1;
+            if !ss.contains(lidx) {
+              ss' = ss.insert(lidx);
+              oo' = oo.push(lidx);
+            };
+          };
+          out' = sub.oo;
+          seen' = sub.ss;
+          stack' = srest.push(an.expr);
+        },
+        other -> {
+          stack' = push_live_children_flat(ast, other, srest);
+        },
+      };
+    };
+  }.out
+}

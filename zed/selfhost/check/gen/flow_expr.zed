@@ -1,0 +1,414 @@
+//! Expression scanning helpers backing `check.gen.flow.analyze_loop_flow`.
+//!
+//! Mirrors: crates/zed-check/src/gen/flow_expr.rs
+
+import check.gen.boundary_expr.{push_expr_children};
+
+import check.gen.checkpoint.{BindingNodeInput};
+
+import check.gen.flow_types.{
+  CondFrame,
+  FlowScanCtx,
+  LoopFlowAnalysis,
+  ReadOwner,
+  ScanTask,
+  collect_inner_loop_shadows,
+};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.gen.{primed_base_name};
+
+import syntax.ast.ids.{ExprId};
+
+/// Updates `bindings[idx]` in place (`RC=1` safe).
+local set_binding(xs: [BindingNodeInput], idx: int, val: BindingNodeInput) -> [BindingNodeInput] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Collects `(binding_indices, reads_primed)` referenced anywhere in branch head expression [root].
+local collect_expr_binding_refs(
+  arena: AstArena,
+  interner: StringInterner,
+  root: ExprId,
+  binding_index: Map(int, int),
+) -> ([int], bool) {
+  ee: [ExprId] = [];
+  res = loop {
+    initial stack: [ExprId] = [root];
+    initial .binds: [int] = [];
+    initial .primed = false;
+    while stack.len > 0;
+    (srest, eid) = stack.pop() else #empty -> (ee, 0);
+    match arena_expr(arena, eid) {
+      #none -> {
+        stack' = srest;
+      },
+      #name(sym) -> {
+        primed' = primed || match primed_base_name(interner, sym) { #none -> false, _ -> true };
+        binds' = match binding_index.get(sym.raw) { #notFound -> binds, idx -> binds.push(idx) };
+        stack' = srest;
+      },
+      other -> {
+        stack' = push_expr_children(arena, other, srest);
+      },
+    };
+  };
+  (res.binds, res.primed)
+}
+
+/// Extracts direct boolean step-local condition binding index from `cond` or `!cond`.
+local extract_direct_cond_binding(arena: AstArena, cond: ExprId, binding_index: Map(int, int)) -> int
+  | #none = match arena_expr(arena, cond) {
+  #name(sym) -> match binding_index.get(sym.raw) { #notFound -> #none, idx -> idx },
+  #unary(u) -> match u.op {
+    #not -> match arena_expr(arena, u.operand) {
+      #name(sym) -> match binding_index.get(sym.raw) { #notFound -> #none, idx -> idx },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Records one identifier read [sym] under [owner] and [in_until].
+local record_name_read(
+  ctx: FlowScanCtx,
+  sym: SymId,
+  span: Span,
+  owner: ReadOwner,
+  in_until: bool,
+  out: LoopFlowAnalysis,
+) -> LoopFlowAnalysis {
+  is_loop_self = match ctx.loop_name { #none -> false, ln -> ln.raw == sym.raw };
+  if is_loop_self { out with { self_loop_reads = out.self_loop_reads.push(span) } } else {
+    is_pr = match primed_base_name(ctx.interner, sym) { #none -> false, _ -> true };
+    if is_pr {
+      if in_until { out } else {
+        o1 = out with { illegal_primed_reads = out.illegal_primed_reads.push((sym, span)) };
+        match owner {
+          #stepLocal(idx) -> match o1.break_dag.bindings[idx] {
+            #outOfBounds -> o1,
+            b -> o1 with {
+              break_dag = o1.break_dag with {
+                bindings = set_binding(o1.break_dag.bindings, idx, b with { reads_primed = true }),
+              },
+            },
+          },
+          _ -> o1,
+        }
+      }
+    } else {
+      o1 = match out.binding_index.get(sym.raw) {
+        #notFound -> out,
+        dep_idx -> match owner {
+          #stepLocal(owner_idx) -> if dep_idx != owner_idx {
+            match out.break_dag.bindings[owner_idx] {
+              #outOfBounds -> out,
+              b -> out with {
+                break_dag = out.break_dag with {
+                  bindings = set_binding(
+                    out.break_dag.bindings,
+                    owner_idx,
+                    b with { deps = b.deps.push(dep_idx) },
+                  ),
+                },
+              },
+            }
+          } else { out },
+          _ -> out,
+        },
+      };
+      if !ctx.gen_set.contains(sym.raw) { o1 } else {
+        o2 = o1 with { bare_gen_reads = o1.bare_gen_reads.push((sym, span)) };
+        match owner {
+          #whileGuard -> o2 with { while_guard_gen_reads = o2.while_guard_gen_reads.insert(sym.raw) },
+          #untilGuard -> o2 with {
+            until_old_gen_reads = o2.until_old_gen_reads.insert(sym.raw),
+            cross_step_old_reads = o2.cross_step_old_reads.insert(sym.raw),
+          },
+          #stepLocal(idx) -> {
+            bd1 = match o2.break_dag.bindings[idx] {
+              #outOfBounds -> o2.break_dag,
+              b -> o2.break_dag with {
+                bindings = set_binding(o2.break_dag.bindings, idx, b with { reads_gen_or_frames = true }),
+              },
+            };
+            o2 with { break_dag = bd1, cross_step_old_reads = o2.cross_step_old_reads.insert(sym.raw) }
+          },
+          #primedUpdate(tbase) -> {
+            same = match tbase { #none -> false, b -> b.raw == sym.raw };
+            if same then o2 else o2 with { cross_step_old_reads = o2.cross_step_old_reads.insert(sym.raw) }
+          },
+          #general -> o2 with { cross_step_old_reads = o2.cross_step_old_reads.insert(sym.raw) },
+        }
+      }
+    }
+  }
+}
+
+/// Schedules lambda defaults and nested shadowed body onto [tasks].
+local scan_lambda_expr(
+  params: [Param],
+  body: ExprId,
+  owner: ReadOwner,
+  in_until: bool,
+  tasks: [ScanTask],
+) -> [ScanTask] {
+  names = loop i {
+    initial .out: [SymId] = [];
+    while i < params.len;
+    out' = match params[i] { #outOfBounds -> out, p -> out.push(p.name) };
+  }.out;
+  t0 = tasks
+    .push(#popNested)
+    .push(#popShadow(names))
+    .push(#expr(body, owner, in_until))
+    .push(#pushShadow(names))
+    .push(#pushNested(owner));
+  loop {
+    initial i = params.len;
+    initial .ts = t0;
+    while i > 0;
+    ni = i - 1;
+    ts' = match params[ni] {
+      #outOfBounds -> ts,
+      p -> match p.default { #none -> ts, d -> ts.push(#expr(d, owner, in_until)) },
+    };
+    i' = ni;
+  }.ts
+}
+
+/// Schedules nested `for` generators, guard, and shadowed body onto [tasks].
+local scan_for_expr(
+  gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+  owner: ReadOwner,
+  in_until: bool,
+  tasks: [ScanTask],
+) -> [ScanTask] {
+  for_names = loop i {
+    initial .out: [SymId] = [];
+    while i < gens.len;
+    out' = match gens[i] {
+      #outOfBounds -> out,
+      g -> loop j {
+        initial .oo = out;
+        while j < g.binders.len;
+        oo' = match g.binders[j] { #outOfBounds -> oo, #name(s) -> oo.push(s), _ -> oo };
+      }.oo,
+    };
+  }.out;
+  t0 = tasks.push(#popNested).push(#popShadow(for_names)).push(#expr(body, owner, in_until));
+  t1 = match guard { #none -> t0, gd -> t0.push(#expr(gd, owner, in_until)) };
+  t2 = t1.push(#pushShadow(for_names)).push(#pushNested(owner));
+  loop {
+    initial i = gens.len;
+    initial .ts = t2;
+    while i > 0;
+    ni = i - 1;
+    ts' = match gens[ni] { #outOfBounds -> ts, g -> ts.push(#expr(g.iter, owner, in_until)) };
+    i' = ni;
+  }.ts
+}
+
+/// Schedules `if` or `match` condition/scrutinee and branch arms onto [tasks].
+local scan_branch_expr(
+  ctx: FlowScanCtx,
+  expr: Expr,
+  owner: ReadOwner,
+  in_until: bool,
+  tasks: [ScanTask],
+  out: LoopFlowAnalysis,
+) -> [ScanTask] {
+  head_opt: ExprId | #none = match expr { #if(ei) -> ei.cond, #match(em) -> em.scrutinee, _ -> #none };
+  match head_opt {
+    #none -> tasks,
+    head -> {
+      (binds, primed) = collect_expr_binding_refs(ctx.arena, ctx.interner, head, out.binding_index);
+      cond_bind = extract_direct_cond_binding(ctx.arena, head, out.binding_index);
+      head_frame = CondFrame(binds:, prior_breaks: [], cond_bind:, primed:);
+      t0 = tasks.push(#popCond);
+      t1 = match expr {
+        #if(ei) -> {
+          ta = match ei.else_branch { #none -> t0, eb -> t0.push(#expr(eb, owner, in_until)) };
+          ta.push(#expr(ei.then_branch, owner, in_until))
+        },
+        #match(em) -> loop {
+          initial i = em.arms.len;
+          initial .ts = t0;
+          while i > 0;
+          ni = i - 1;
+          ts' = match em.arms[ni] {
+            #outOfBounds -> ts,
+            arm -> match arm.guard {
+              #none -> ts.push(#expr(arm.body, owner, in_until)),
+              g -> {
+                (gb, gp) = collect_expr_binding_refs(ctx.arena, ctx.interner, g, out.binding_index);
+                gc = extract_direct_cond_binding(ctx.arena, g, out.binding_index);
+                gf = CondFrame(binds: gb, prior_breaks: [], cond_bind: gc, primed: gp);
+                ts
+                  .push(#popCond)
+                  .push(#expr(arm.body, owner, in_until))
+                  .push(#pushCond(gf))
+                  .push(#expr(g, owner, in_until))
+                  .push(#beginHeadCond)
+              },
+            },
+          };
+          i' = ni;
+        }.ts,
+        _ -> t0,
+      };
+      t1.push(#pushCond(head_frame)).push(#expr(head, owner, in_until)).push(#beginHeadCond)
+    },
+  }
+}
+
+/// Scans one expression [eid] for loop dataflow, returning updated `(tasks, out)`.
+///
+/// ## Params
+/// - [ctx]: Active `FlowScanCtx`.
+/// - [eid]: Expression handle.
+/// - [owner]: Active `ReadOwner`.
+/// - [in_until]: True when inside a top-level `until` guard.
+/// - [shadowed]: Shadow reference-count map.
+/// - [tasks]: Worklist stack.
+/// - [out]: Accumulated `LoopFlowAnalysis`.
+///
+/// ## Returns
+/// `(tasks, out)`. Handles `Expr::ReadFacet` for `::frames` self-reads.
+local scan_read_facet_expr(
+  ctx: FlowScanCtx,
+  receiver: ExprId,
+  facet: SymId,
+  owner: ReadOwner,
+  in_until: bool,
+  tasks: [ScanTask],
+  out: LoopFlowAnalysis,
+) -> ([ScanTask], LoopFlowAnalysis) {
+  is_self_frames = match interner_resolve(ctx.interner, facet) { #none -> false, n -> n == "frames" }
+    && match ctx.loop_name {
+      #none -> false,
+      ln -> match arena_expr(ctx.arena, receiver) { #name(s) -> s.raw == ln.raw, _ -> false },
+    };
+  if is_self_frames {
+    out1 = match owner {
+      #stepLocal(idx) -> match out.break_dag.bindings[idx] {
+        #outOfBounds -> out,
+        b -> out with {
+          break_dag = out.break_dag with {
+            bindings = set_binding(out.break_dag.bindings, idx, b with { reads_gen_or_frames = true }),
+          },
+        },
+      },
+      _ -> out,
+    };
+    (tasks, out1)
+  } else { (tasks.push(#expr(receiver, owner, in_until)), out) }
+}
+
+/// Scans one expression [eid] for loop intra-step flow facts.
+///
+/// ## Params
+/// - [ctx]: Immutable `FlowScanCtx`.
+/// - [eid]: Expression handle.
+/// - [owner]: Active `ReadOwner`.
+/// - [in_until]: Whether inside an `until` guard.
+/// - [shadowed]: Shadow reference-count map.
+/// - [tasks]: Active worklist.
+/// - [out]: Mutable `LoopFlowAnalysis` accumulator.
+///
+/// ## Returns
+/// `(tasks, out)`.
+scan_expr(
+  ctx: FlowScanCtx,
+  eid: ExprId,
+  owner: ReadOwner,
+  in_until: bool,
+  shadowed: Map(int, int),
+  tasks: [ScanTask],
+  out: LoopFlowAnalysis,
+) -> ([ScanTask], LoopFlowAnalysis) = match arena_expr(ctx.arena, eid) {
+  #none -> (tasks, out),
+  expr -> {
+    span = match arena_expr_span(ctx.arena, eid) { #none -> span_synthetic(), s -> s };
+    match expr {
+      #loop(lp) -> {
+        inner = collect_inner_loop_shadows(ctx.arena, ctx.interner, eid, lp.step_var);
+        t1 = tasks
+          .push(#popNested)
+          .push(#popShadow(inner))
+          .push(#expr(lp.body, owner, in_until))
+          .push(#pushShadow(inner))
+          .push(#pushNested(owner));
+        (t1, out)
+      },
+      #lambda(lam) -> (scan_lambda_expr(lam.params, lam.body, owner, in_until, tasks), out),
+      #readFacet(rf) -> scan_read_facet_expr(ctx, rf.receiver, rf.facet, owner, in_until, tasks, out),
+      #name(sym) -> if (shadowed.get(sym.raw) else #notFound -> 0) == 0 {
+        (tasks, record_name_read(ctx, sym, span, owner, in_until, out))
+      } else { (tasks, out) },
+      #field(f) -> scan_field_expr(ctx, f.receiver, f.field, span, owner, in_until, tasks, out),
+      #safeField(f) -> scan_field_expr(ctx, f.receiver, f.field, span, owner, in_until, tasks, out),
+      #block(blk) -> {
+        t0 = match blk.tail { #none -> tasks, t -> tasks.push(#expr(t, owner, in_until)) };
+        t1 = loop {
+          initial i = blk.stmts.len;
+          initial .ts = t0;
+          while i > 0;
+          ni = i - 1;
+          ts' = ts.push(#stmt(blk.stmts[ni] else #outOfBounds -> 0, false));
+          i' = ni;
+        }.ts;
+        (t1, out)
+      },
+      #if(_) -> (scan_branch_expr(ctx, expr, owner, in_until, tasks, out), out),
+      #match(_) -> (scan_branch_expr(ctx, expr, owner, in_until, tasks, out), out),
+      #for(ef) -> (scan_for_expr(ef.gens, ef.guard, ef.body, owner, in_until, tasks), out),
+      other -> {
+        kids = push_expr_children(ctx.arena, other, []);
+        t1 = loop {
+          initial i = kids.len;
+          initial .ts = tasks;
+          while i > 0;
+          ni = i - 1;
+          ts' = ts.push(#expr(kids[ni] else #outOfBounds -> 0, owner, in_until));
+          i' = ni;
+        }.ts;
+        (t1, out)
+      },
+    }
+  },
+};
+
+/// Handles `Expr::Field` and `Expr::SafeField` self-loop detection and lookback field recording.
+local scan_field_expr(
+  ctx: FlowScanCtx,
+  receiver: ExprId,
+  field: SymId,
+  span: Span,
+  owner: ReadOwner,
+  in_until: bool,
+  tasks: [ScanTask],
+  out: LoopFlowAnalysis,
+) -> ([ScanTask], LoopFlowAnalysis) {
+  is_self = match ctx.loop_name {
+    #none -> false,
+    ln -> match arena_expr(ctx.arena, receiver) { #name(s) -> s.raw == ln.raw, _ -> false },
+  };
+  if is_self { (tasks, out with { self_loop_reads = out.self_loop_reads.push(span) }) } else {
+    lf = if out.lookback_fields.contains(receiver) { out.lookback_fields } else {
+      out.lookback_fields.set(receiver, field)
+    };
+    (tasks.push(#expr(receiver, owner, in_until)), out with { lookback_fields = lf })
+  }
+}

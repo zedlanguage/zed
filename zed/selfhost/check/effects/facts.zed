@@ -1,0 +1,136 @@
+//! Unified path-sensitive compiler fact summaries (`FactSummary` / `EffectFact`) over live expressions
+//! (`design/04-04 §7`, `design/05-02 §2.5`).
+//!
+//! Mirrors: crates/zed-check/src/effects/facts.rs
+
+import check.effects.direct.{direct_expr_effect_detail};
+
+import check.effects.facts_helpers.{
+  extract_annot_facts,
+  extract_expr_with_facet_facts,
+  extract_type_facts,
+  record_facet_clause_facts,
+  stmt_direct_push_grant,
+};
+
+import check.effects.graph_types.{GraphBuild};
+
+import check.effects.port_policy.{DirectEffectDetail};
+
+import check.effects.types.{FactSummary, eff_is_pure, fact_insert_grant, fact_summary_join};
+
+import check.s3_core.env.{rv_expr_resolution};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{ExprId, StmtId, TypeId};
+
+/// Computes the direct (non-recursive) `FactSummary` contributed by a single live expression [eid].
+///
+/// ## Params
+/// - [gb]: Active `GraphBuild`.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// Direct `FactSummary`.
+direct_expr_facts(gb: GraphBuild, eid: ExprId) -> FactSummary {
+  detail = direct_expr_effect_detail(gb, eid);
+  eff = detail.effects;
+  base = FactSummary(
+    effects: eff,
+    reads_order_dependent_external: detail.reads_order_dep,
+    writes_non_keypath_external: detail.writes_non_keypath,
+    taints: [],
+    capability_grants: [],
+    facets: [],
+  );
+  match arena_expr(gb.ast, eid) {
+    #none -> base,
+    #withFacet(wf) -> record_facet_clause_facts(gb.ast, wf.facet, wf.args, gb.interner, base),
+    #name(sym) -> {
+      b1 = match rv_expr_resolution(gb.resolved, eid) {
+        #resSingle(def_id) -> match gb.def_var_facts.get(def_id.raw) {
+          #notFound -> base,
+          vf -> fact_summary_join(base, vf),
+        },
+        _ -> base,
+      };
+      if !eff_is_pure(eff) then fact_insert_grant(b1, sym) else b1
+    },
+    #call(c) -> if !eff_is_pure(eff) {
+      match arena_expr(gb.ast, c.callee) { #name(sym) -> fact_insert_grant(base, sym), _ -> base }
+    } else { base },
+    #methodCall(mc) -> if !eff_is_pure(eff) then fact_insert_grant(base, mc.method) else base,
+    #mutMethodCall(mc) -> if !eff_is_pure(eff) then fact_insert_grant(base, mc.method) else base,
+    #field(f) -> if !eff_is_pure(eff) then fact_insert_grant(base, f.field) else base,
+    #safeField(f) -> if !eff_is_pure(eff) then fact_insert_grant(base, f.field) else base,
+    #readFacet(rf) -> if !eff_is_pure(eff) then fact_insert_grant(base, rf.facet) else base,
+    #index(ix) -> if !eff_is_pure(eff) {
+      match arena_expr(gb.ast, ix.receiver) { #name(sym) -> fact_insert_grant(base, sym), _ -> base }
+    } else { base },
+    _ -> base,
+  }
+}
+
+/// Re-exports declaration annotation fact extraction from `effects.facts_helpers`.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [annots]: Declaration annotations.
+/// - [interner]: Shared `StringInterner`.
+/// - [foreign_detail]: Classified `@foreign` `DirectEffectDetail`.
+///
+/// ## Returns
+/// `(FactSummary, is_sanitizer)`.
+facts_extract_annot(
+  ast: AstArena,
+  annots: [Annot],
+  interner: StringInterner,
+  foreign_detail: DirectEffectDetail,
+) -> (FactSummary, bool) = extract_annot_facts(ast, annots, interner, foreign_detail);
+
+/// Re-exports type fact extraction from `effects.facts_helpers`.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [root]: Root AST `TypeId`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Extracted `FactSummary`.
+facts_extract_type(ast: AstArena, root: TypeId, interner: StringInterner) -> FactSummary = extract_type_facts(
+  ast,
+  root,
+  interner,
+);
+
+/// Re-exports expression `with facet` fact extraction from `effects.facts_helpers`.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [root]: Expression handle.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Extracted `FactSummary`.
+facts_extract_expr_with_facet(
+  ast: AstArena,
+  root: ExprId,
+  interner: StringInterner,
+) -> FactSummary = extract_expr_with_facet_facts(ast, root, interner);
+
+/// Re-exports push-statement capability grant extraction from `effects.facts_helpers`.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [sid]: Statement handle.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Grant `SymId` or `#none`.
+facts_stmt_direct_push_grant(ast: AstArena, sid: StmtId, interner: StringInterner) -> SymId
+  | #none = stmt_direct_push_grant(ast, sid, interner);

@@ -1,0 +1,400 @@
+//! Phase 0 of external-effect inference: single iterative AST walk collecting callable definitions, lambdas,
+//! callable aliases, `@foreign` annotations, scoped `PortSpec` bindings, and port-struct declarations.
+//!
+//! Mirrors: crates/zed-check/src/effects/collect.rs
+
+import check.effects.direct.{classify_ast_type_is_port_struct, extract_bound_port_direction};
+
+import check.effects.facts_helpers.{extract_annot_facts, extract_expr_with_facet_facts, extract_type_facts};
+
+import check.effects.graph_types.{GraphBuild, gb_intern_node, gb_register_params, set_node_meta};
+
+import check.effects.port_policy.{
+  PortCommuteFacet,
+  classify_foreign_annots,
+  extract_expr_port_policy,
+  extract_type_port_policy,
+  is_clock_name,
+};
+
+import check.effects.types.{
+  ExternalEffects,
+  FactSummary,
+  eff_join,
+  fact_summary_empty,
+  fact_summary_is_empty,
+  fact_summary_join,
+};
+
+import check.effects.walk.{push_non_block_children};
+
+import check.s3_core.env.{ResolvedView, check_env_binder_def, rv_decl_def, rv_expr_resolution};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{Annot, BindTarget};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+
+/// Registers a callable declaration node (`Function`, `Method`, or `Signature`) into [gb].
+local register_callable_node(
+  gb: GraphBuild,
+  decl_id: DeclId,
+  params: [Param],
+  body: ExprId | #none,
+  has_params: bool,
+  method_name: SymId | #none,
+  direct_eff: ExternalEffects,
+  annot_facts: FactSummary,
+  is_sanitizer: bool,
+  foreign_commute: PortCommuteFacet,
+) -> GraphBuild = match rv_decl_def(gb.resolved, decl_id) {
+  #none -> gb,
+  def_id -> {
+    (g1, nid) = gb_intern_node(gb, #def(def_id), body);
+    g2 = if has_params {
+      is_m = match method_name { #none -> false, _ -> true };
+      gb_register_params(g1, nid, params, is_m)
+    } else { g1 };
+    g3 = match method_name {
+      #none -> g2,
+      mname -> {
+        empty_i: [int] = [];
+        cur = g2.method_defs_by_name.get(mname.raw) else #notFound -> empty_i;
+        g2 with { method_defs_by_name = g2.method_defs_by_name.set(mname.raw, cur.push(nid)) }
+      },
+    };
+    g4 = match g3.nodes[nid] {
+      #outOfBounds -> g3,
+      m -> g3 with {
+        nodes = set_node_meta(
+          g3.nodes,
+          nid,
+          m with {
+            direct = eff_join(m.direct, direct_eff),
+            direct_facts = fact_summary_join(m.direct_facts, annot_facts),
+            is_sanitizer = m.is_sanitizer || is_sanitizer,
+          },
+        ),
+      },
+    };
+    match foreign_commute {
+      #none -> g4,
+      c -> g4 with { port_commutes = g4.port_commutes.set(def_id.raw, c) },
+    }
+  },
+};
+
+/// Returns `true` when [value] is a lambda or resolved identifier suitable as a callable alias.
+local is_callable_alias_rhs(ast: AstArena, resolved: ResolvedView, value: ExprId) -> bool = match arena_expr(
+  ast,
+  value,
+) {
+  #lambda(_) -> true,
+  #name(_) -> match rv_expr_resolution(resolved, value) {
+    #resSingle(_) -> true,
+    #resOverload(_) -> true,
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Records type/facet facts, port-struct vs pure-struct classification, and alias/value binding for 1 target.
+local record_single_bind_meta(
+  gb: GraphBuild,
+  def_id: DefId,
+  ty: TypeId | #none,
+  value: ExprId,
+  decl_def: DefId | #none,
+) -> GraphBuild {
+  g1 = match ty {
+    #none -> match arena_expr(gb.ast, value) {
+      #record(_) -> gb with { pure_struct_defs = gb.pure_struct_defs.insert(def_id.raw) },
+      _ -> gb,
+    },
+    ty_id -> {
+      tf = extract_type_facts(gb.ast, ty_id, gb.interner);
+      vf1 = if !fact_summary_is_empty(tf) {
+        prev = gb.def_var_facts.get(def_id.raw) else #notFound -> fact_summary_empty();
+        gb.def_var_facts.set(def_id.raw, fact_summary_join(prev, tf))
+      } else { gb.def_var_facts };
+      (ps1, pure1) = match classify_ast_type_is_port_struct(gb.ast, ty_id, gb.interner) {
+        #none -> (gb.port_struct_defs, gb.pure_struct_defs),
+        b -> if b { (gb.port_struct_defs.insert(def_id.raw), gb.pure_struct_defs) } else {
+          (gb.port_struct_defs, gb.pure_struct_defs.insert(def_id.raw))
+        },
+      };
+      gb with { def_var_facts = vf1, port_struct_defs = ps1, pure_struct_defs = pure1 }
+    },
+  };
+  wf = extract_expr_with_facet_facts(g1.ast, value, g1.interner);
+  g2 = if !fact_summary_is_empty(wf) {
+    prev = g1.def_var_facts.get(def_id.raw) else #notFound -> fact_summary_empty();
+    g1 with { def_var_facts = g1.def_var_facts.set(def_id.raw, fact_summary_join(prev, wf)) }
+  } else { g1 };
+  if is_callable_alias_rhs(g2.ast, g2.resolved, value) {
+    (g3, nid) = gb_intern_node(g2, #def(def_id), value);
+    match g3.nodes[nid] {
+      #outOfBounds -> g3,
+      m -> g3 with { nodes = set_node_meta(g3.nodes, nid, m with { is_callable_alias = true }) },
+    }
+  } else {
+    match decl_def { #none -> g2, _ -> g2 with { value_binds = g2.value_binds.push((def_id, value)) } }
+  }
+}
+
+/// Records scoped port direction/commutation policy, variable facts, struct kind, and callable aliases.
+local record_bind_port_or_alias(
+  gb: GraphBuild,
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+  decl_def: DefId | #none,
+  stmt_span: Span | #none,
+) -> GraphBuild = if targets.len == 0 { gb } else {
+  match targets[0] {
+    #outOfBounds -> gb,
+    #name(sym) -> {
+      d_opt = match decl_def {
+        #none -> match stmt_span { #none -> #none, sp -> check_env_binder_def(gb.env, sym, sp) },
+        d -> d,
+      };
+      match d_opt {
+        #none -> gb,
+        def_id -> {
+          name_clk = match interner_resolve(gb.interner, sym) { #none -> false, n -> is_clock_name(n) };
+          pd1 = match extract_bound_port_direction(gb.ast, value, gb.interner) {
+            #none -> gb.port_dirs,
+            dir -> gb.port_dirs.set(def_id.raw, dir),
+          };
+          epol = extract_expr_port_policy(gb.ast, value, gb.interner);
+          tpol = match ty {
+            #none -> epol with { order_indep = false, commute = #none, clock = false },
+            tid -> extract_type_port_policy(gb.ast, tid, gb.interner),
+          };
+          oi1 = if (epol.order_indep || tpol.order_indep) && !name_clk && !epol.clock && !tpol.clock {
+            gb.order_independent_ports.insert(def_id.raw)
+          } else { gb.order_independent_ports };
+          comm = match epol.commute { #none -> tpol.commute, c -> c };
+          has_comm = match comm { #none -> false, _ -> true };
+          pc1 = if has_comm then gb.port_commutes.set(def_id.raw, comm) else gb.port_commutes;
+          pcn1 = if has_comm then gb.port_commutes_by_name.set(sym.raw, comm) else gb.port_commutes_by_name;
+          g1 = gb with {
+            port_dirs = pd1,
+            order_independent_ports = oi1,
+            port_commutes = pc1,
+            port_commutes_by_name = pcn1,
+          };
+          if targets.len != 1 then g1 else record_single_bind_meta(g1, def_id, ty, value, decl_def)
+        },
+      }
+    },
+    _ -> gb,
+  }
+};
+
+/// Appends parameter default expressions and [body] onto [expr_work].
+local push_param_defaults_and_body(params: [Param], body: ExprId, expr_work: [ExprId]) -> [ExprId] {
+  ew1 = loop i {
+    initial .ew = expr_work;
+    while i < params.len;
+    ew' = match params[i] { #outOfBounds -> ew, p -> match p.default { #none -> ew, d -> ew.push(d) } };
+  }.ew;
+  ew1.push(body)
+}
+
+/// Processes a `#bind` declaration during Phase 0 node/port collection.
+local collect_bind_decl(
+  gb: GraphBuild,
+  did: DeclId,
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+  afacts: FactSummary,
+  expr_work: [ExprId],
+) -> (GraphBuild, [ExprId]) {
+  ddef = rv_decl_def(gb.resolved, did);
+  g1 = match ddef {
+    #none -> gb,
+    d -> if !fact_summary_is_empty(afacts) {
+      prev = gb.def_var_facts.get(d.raw) else #notFound -> fact_summary_empty();
+      gb with { def_var_facts = gb.def_var_facts.set(d.raw, fact_summary_join(prev, afacts)) }
+    } else { gb },
+  };
+  g2 = record_bind_port_or_alias(g1, targets, ty, value, ddef, arena_decl_span(gb.ast, did));
+  (g2, expr_work.push(value))
+}
+
+/// Processes one declaration during Phase 0 node/port collection.
+local collect_decl_node(gb: GraphBuild, raw_did: DeclId, expr_work: [ExprId]) -> (GraphBuild, [ExprId]) {
+  unw = loop {
+    initial .did = raw_did;
+    initial .annots: [Annot] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(gb.ast, did) {
+      #annotated(an) -> {
+        annots' = annots ++ an.annots;
+        did' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match arena_decl(gb.ast, unw.did) {
+    #none -> (gb, expr_work),
+    decl -> {
+      dname: SymId | #none = match decl {
+        #function(f) -> f.name,
+        #method(m) -> m.name,
+        #signature(s) -> s.name,
+        _ -> #none,
+      };
+      (f_det, f_comm) = classify_foreign_annots(gb.ast, unw.annots, dname, gb.interner);
+      (afacts, is_san) = extract_annot_facts(gb.ast, unw.annots, gb.interner, f_det);
+      match decl {
+        #function(f) -> (
+          register_callable_node(
+            gb,
+            unw.did,
+            f.params,
+            f.body,
+            true,
+            #none,
+            f_det.effects,
+            afacts,
+            is_san,
+            f_comm,
+          ),
+          push_param_defaults_and_body(f.params, f.body, expr_work),
+        ),
+        #method(m) -> (
+          register_callable_node(
+            gb,
+            unw.did,
+            m.params,
+            m.body,
+            true,
+            m.name,
+            f_det.effects,
+            afacts,
+            is_san,
+            f_comm,
+          ),
+          push_param_defaults_and_body(m.params, m.body, expr_work),
+        ),
+        #signature(_) -> (
+          register_callable_node(gb, unw.did, [], #none, false, #none, f_det.effects, afacts, is_san, f_comm),
+          expr_work,
+        ),
+        #bind(b) -> collect_bind_decl(gb, unw.did, b.targets, b.ty, b.value, afacts, expr_work),
+        #expr(e) -> (gb, expr_work.push(e)),
+        #push(p) -> (gb, expr_work.push(p.value)),
+        #indexedDef(id) -> (gb, expr_work.push(id.value)),
+        _ -> (gb, expr_work),
+      }
+    },
+  }
+}
+
+/// Processes one statement during Phase 0 node/port collection.
+local collect_stmt_nodes(gb: GraphBuild, sid: StmtId, decl_work: [DeclId], expr_work: [ExprId]) -> (
+  GraphBuild,
+  [DeclId],
+  [ExprId],
+) = match arena_stmt(gb.ast, sid) {
+  #none -> (gb, decl_work, expr_work),
+  #bind(b) -> {
+    g1 = record_bind_port_or_alias(gb, b.targets, b.ty, b.value, #none, arena_stmt_span(gb.ast, sid));
+    (g1, decl_work, expr_work.push(b.value))
+  },
+  #initial(i) -> (gb, decl_work, expr_work.push(i.value)),
+  #while(v) -> (gb, decl_work, expr_work.push(v)),
+  #until(v) -> (gb, decl_work, expr_work.push(v)),
+  #expr(v) -> (gb, decl_work, expr_work.push(v)),
+  #indexedDef(id) -> (gb, decl_work, expr_work.push(id.value)),
+  #push(p) -> (gb, decl_work, expr_work.push(p.value) ++ p.target.keys),
+  #emit(em) -> match em.target {
+    #none -> (gb, decl_work, expr_work.push(em.value)),
+    t -> (gb, decl_work, expr_work.push(em.value) ++ t.keys),
+  },
+  #return(vs) -> (gb, decl_work, expr_work ++ vs),
+  #decl(did) -> (gb, decl_work.push(did), expr_work),
+  #break -> (gb, decl_work, expr_work),
+  #error -> (gb, decl_work, expr_work),
+};
+
+/// Phase 0: iteratively collects every callable node, lambda, alias, and port policy across [top_decls].
+///
+/// ## Params
+/// - [gb]: Initial `GraphBuild`.
+/// - [top_decls]: Top-level unit declarations.
+///
+/// ## Returns
+/// Populated `GraphBuild`.
+collect_nodes_and_ports(gb: GraphBuild, top_decls: [DeclId]) -> GraphBuild {
+  init_dw = loop {
+    initial i = top_decls.len;
+    initial .out: [DeclId] = [];
+    while i > 0;
+    ni = i - 1;
+    out' = out.push(top_decls[ni] else #outOfBounds -> 0);
+    i' = ni;
+  }.out;
+  ed: [DeclId] = [];
+  ee: [ExprId] = [];
+  loop {
+    initial dw = init_dw;
+    initial ew: [ExprId] = [];
+    initial .g = gb;
+    while dw.len > 0 || ew.len > 0;
+    if dw.len > 0 {
+      (drest, did) = dw.pop() else #empty -> (ed, 0);
+      (g1, ew1) = collect_decl_node(g, did, ew);
+      g' = g1;
+      dw' = drest;
+      ew' = ew1;
+    } else {
+      (erest, eid) = ew.pop() else #empty -> (ee, 0);
+      match arena_expr(g.ast, eid) {
+        #none -> {
+          ew' = erest;
+        },
+        #lambda(lam) -> {
+          (g1, nid) = gb_intern_node(g, #lambda(eid), lam.body);
+          g2 = gb_register_params(g1, nid, lam.params, false);
+          g' = g2;
+          ew' = push_param_defaults_and_body(lam.params, lam.body, erest);
+        },
+        #block(blk) -> {
+          ew0 = match blk.tail { #none -> erest, t -> erest.push(t) };
+          res = loop i {
+            initial .gg = g;
+            initial .dd = dw;
+            initial .ee1 = ew0;
+            while i < blk.stmts.len;
+            (g1, d1, e1) = collect_stmt_nodes(gg, blk.stmts[i] else #outOfBounds -> 0, dd, ee1);
+            gg' = g1;
+            dd' = d1;
+            ee1' = e1;
+          };
+          g' = res.gg;
+          dw' = res.dd;
+          ew' = res.ee1;
+        },
+        other -> {
+          ew' = push_non_block_children(other, erest);
+        },
+      };
+    };
+  }.g
+}

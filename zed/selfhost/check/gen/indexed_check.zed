@@ -1,0 +1,303 @@
+//! Iterative checking for block-local and top-level `IndexedDef` families: key domain typing, non-injective
+//! `*.` rejection, boundary coverage, piecewise disjointness, and bounded morphism synthesis
+//! (`design/03-04 §4.1–§4.2, §4.6`, `design/04-01 §3.2`).
+//!
+//! Mirrors: crates/zed-check/src/gen/indexed_check.rs
+
+import check.gen.boundary_expr.{extract_const_range_interval};
+
+import check.gen.disjoint_mut.{find_non_injective_mut_calls};
+
+import check.gen.indexed_bounds.{check_indexed_def_boundaries};
+
+import check.gen.indexed_piecewise.{materialize_family_type, record_family_piece};
+
+import check.gen.loop_init_bind.{widen_carrier_type};
+
+import check.gen.state.{GenTable, IndexedDefState, encode_scope_key, gen_table_current_block};
+
+import check.gen.types.{
+  E_GEN_NON_DISJOINT_MUT,
+  E_GEN_NON_INJECTIVE_MUT_KEY,
+  IndexedDefPlan,
+  emit_gen_error,
+  emit_gen_error_with_note,
+  indexed_def_key_pair,
+};
+
+import check.gen.widen_update.{publish_family_morphism, synthesize_indexed_morphism};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_binder_def, check_env_def_ty};
+
+import domains.interval.{iv_from_i64};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_int_interval, arena_morphism};
+
+import types.arena_node.{TypeId};
+
+import types.arena_ops_union.{arena_union};
+
+/// Builds a preliminary `dims`-nested `int -> ... -> val_ty` morphism type.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dims]: Number of bracketed axes (`>= 1`).
+/// - [val_ty]: Seeded element value `TypeId`.
+///
+/// ## Returns
+/// `(CheckEnv, TypeId)`.
+prelim_morphism_type(env: CheckEnv, dims: int, val_ty: TypeId) -> (CheckEnv, TypeId) {
+  res = loop i {
+    initial .a = env.arena;
+    initial .cur = val_ty;
+    while i < dims;
+    r = arena_morphism(a, a.int_ty, cur, false);
+    a' = r.arena;
+    cur' = r.id;
+  };
+  (env with { arena = res.a }, res.cur)
+}
+
+/// Binds preliminary morphism type [prelim] onto prior and current `DefId`s for family [name].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [name]: Family name symbol.
+/// - [def_id]: Optional primary `DefId`.
+/// - [prelim]: Preliminary morphism `TypeId`.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+bind_indexed_prelim_defs(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  name: SymId,
+  def_id: DefId | #none,
+  prelim: TypeId,
+) -> CheckEnv {
+  scope_k = encode_scope_key(gen_table_current_block(gen_tbl));
+  e1 = match gen_tbl.family_types.get((scope_k, name.raw)) {
+    #notFound -> env,
+    info -> if info.defs.len > 0 {
+      d = info.defs[info.defs.len - 1] else #outOfBounds -> DefId(raw: -1);
+      env with { def_types = env.def_types.set(d.raw, prelim) }
+    } else { env },
+  };
+  match def_id { #none -> e1, d -> e1 with { def_types = e1.def_types.set(d.raw, prelim) } }
+}
+
+/// Binds quantified index key variables in [keys] to `int`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [keys]: Bracketed `IndexKey` list.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+bind_index_key_vars(env: CheckEnv, keys: [IndexKey]) -> CheckEnv = loop i {
+  initial .e = env;
+  while i < keys.len;
+  e' = match keys[i] {
+    #outOfBounds -> e,
+    #bound(b) -> match check_env_binder_def(e, b.name, b.span) {
+      #none -> e,
+      kdef -> e with { def_types = e.def_types.set(kdef.raw, e.arena.int_ty) },
+    },
+    #expr(_) -> e,
+  };
+}.e;
+
+/// Seeds `(base_val_ty, cur_val_ty)` from prior family pieces and boundary value types.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [name]: Family name symbol.
+/// - [boundary_tys]: Evaluated boundary RHS types.
+///
+/// ## Returns
+/// `(CheckEnv, GenTable, base_val_ty, cur_val_ty)`.
+seed_indexed_carriers(env: CheckEnv, gen_tbl: GenTable, name: SymId, boundary_tys: [TypeId]) -> (
+  CheckEnv,
+  GenTable,
+  TypeId,
+  TypeId,
+) {
+  scope_k = encode_scope_key(gen_table_current_block(gen_tbl));
+  (e1, gt1, mt_opt) = materialize_family_type(env, gen_tbl, (scope_k, name.raw), false);
+  _ = match mt_opt { #none -> 0, _ -> 1 };
+  p0: [TypeId] = match gt1.family_types.get((scope_k, name.raw)) {
+    #notFound -> boundary_tys,
+    info -> [info.val_ty] ++ boundary_tys,
+  };
+  (a1, base_val_ty) = if p0.len == 0 { (e1.arena, e1.arena.never) } else {
+    ru = arena_union(e1.arena, p0);
+    (ru.arena, ru.id)
+  };
+  (a2, cur_val_ty) = if base_val_ty.raw == a1.never.raw { (a1, a1.int_ty) } else {
+    widen_carrier_type(a1, base_val_ty)
+  };
+  (e1 with { arena = a2 }, gt1, base_val_ty, cur_val_ty)
+}
+
+/// Returns `true` when any bound key in [keys] may iterate over more than 1 point.
+local indexed_domain_may_exceed_one(
+  arena: AstArena,
+  interner: StringInterner,
+  keys: [IndexKey],
+) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < keys.len;
+  hit' = match keys[i] {
+    #outOfBounds -> false,
+    #bound(b) -> match extract_const_range_interval(arena, interner, b.iter) {
+      #none -> true,
+      (lo, hi) -> hi - lo >= 1,
+    },
+    #expr(_) -> false,
+  };
+}.hit;
+
+/// Reports non-key or non-injective `*.` mutating call violations inside an `IndexedDef`.
+local report_non_injective_mut_calls(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  value: ExprId,
+  bound_key_specs: [(SymId, DefId | #none, TypeId)],
+) -> CheckEnv {
+  viols = find_non_injective_mut_calls(env, inputs, value, bound_key_specs);
+  loop i {
+    initial .e = env;
+    while i < viols.len;
+    e' = match viols[i] {
+      #outOfBounds -> e,
+      v -> if v.unindexed {
+        emit_gen_error(
+          e,
+          E_GEN_NON_DISJOINT_MUT,
+          v.span,
+          "mutating `*.` call inside indexed definition does not depend on the loop key",
+        )
+      } else {
+        emit_gen_error_with_note(
+          e,
+          E_GEN_NON_INJECTIVE_MUT_KEY,
+          v.span,
+          "mutating `*.` call inside indexed definition has non-injective key map: " ++ v.reason,
+          "use an injective key map (identity, affine `a*i + b`, monotone, bit-swizzle, or `@injective`)"
+            ++ " or declare `with reducer(...)`",
+        )
+      },
+    };
+  }.e
+}
+
+/// Finalizes one checked `IndexedDef` (non-injective `*.`, boundaries, piecewise piece recording, bounded
+/// morphism publishing, and `IndexedDefPlan` registration).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [state]: Active `IndexedDefState`.
+/// - [b_tys]: Evaluated boundary RHS types.
+/// - [rhs_ty]: Evaluated equation RHS type.
+/// - [in_tx]: True when inside an outer speculative trial.
+///
+/// ## Returns
+/// `(CheckEnv, GenTable, IndexedDefPlan)`. Collects bound key specs `(sym, def_id, key_ty)` and symbols for
+/// [keys].
+local collect_bound_key_specs(env: CheckEnv, inputs: CheckInputs, keys: [IndexKey]) -> (
+  CheckEnv,
+  [(SymId, DefId | #none, TypeId)],
+  [SymId],
+) {
+  bks = loop i {
+    initial .a = env.arena;
+    initial .specs: [(SymId, DefId | #none, TypeId)] = [];
+    initial .syms: [SymId] = [];
+    while i < keys.len;
+    (a', specs', syms') = match keys[i] {
+      #outOfBounds -> (a, specs, syms),
+      #bound(b) -> {
+        kdef = check_env_binder_def(env, b.name, b.span);
+        (a1, kty) = match extract_const_range_interval(inputs.ast, inputs.interner, b.iter) {
+          #none -> {
+            dt = match kdef {
+              #none -> a.int_ty,
+              d -> match check_env_def_ty(env, d) { #none -> a.int_ty, t -> t },
+            };
+            (a, dt)
+          },
+          (lo, hi) -> if lo <= hi {
+            ri = arena_int_interval(a, iv_from_i64(lo, hi));
+            (ri.arena, ri.id)
+          } else { (a, a.int_ty) },
+        };
+        (a1, specs.push((b.name, kdef, kty)), syms.push(b.name))
+      },
+      #expr(_) -> (a, specs, syms),
+    };
+  };
+  (env with { arena = bks.a }, bks.specs, bks.syms)
+}
+
+/// Finalizes an `IndexedDef` once its boundaries and equation RHS have been checked.
+finalize_indexed_def_plan(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  state: IndexedDefState,
+  b_tys: [TypeId],
+  rhs_ty: TypeId,
+  in_tx: bool,
+) -> (CheckEnv, GenTable, IndexedDefPlan) {
+  (e0, specs, syms) = collect_bound_key_specs(env, inputs, state.keys);
+  e1 = if indexed_domain_may_exceed_one(inputs.ast, inputs.interner, state.keys) {
+    report_non_injective_mut_calls(e0, inputs, state.value, specs)
+  } else { e0 };
+  (e2, boundary_1d, multi_dim_obligations) = check_indexed_def_boundaries(e1, gen_tbl, inputs, state, syms);
+  (gt1, disjointness) = record_family_piece(e2, gen_tbl, inputs, state, in_tx);
+  rv = arena_union(e2.arena, [rhs_ty] ++ b_tys);
+  (e3, key_ty, piece_morph) = synthesize_indexed_morphism(
+    e2 with { arena = rv.arena },
+    inputs,
+    state.keys,
+    rv.id,
+  );
+  scope = gen_table_current_block(gt1);
+  (e4, gt2, morphism_ty) = publish_family_morphism(
+    e3,
+    gt1,
+    scope,
+    state.name,
+    state.def_id,
+    piece_morph,
+    rv.id,
+    in_tx,
+  );
+  plan = IndexedDefPlan(
+    name: state.name,
+    is_local: state.is_local,
+    dims: state.keys.len,
+    key_ty:,
+    value_ty: rv.id,
+    morphism_ty:,
+    boundary_1d:,
+    multi_dim_obligations:,
+    disjointness:,
+  );
+  gt3 = gt2 with { indexed_defs = gt2.indexed_defs.set(indexed_def_key_pair(state.key), plan) };
+  (e4, gt3, plan)
+}

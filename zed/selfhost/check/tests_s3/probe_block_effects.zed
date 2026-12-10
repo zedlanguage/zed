@@ -1,0 +1,81 @@
+//! Pure-Zed probe exercising Wave-0 commit `755139807` pure recursive/union record classification and
+//! `block_check` four-form uniform block classification + dead-block verification.
+//!
+//! Mirrors: crates/zed-check/src/block_check.rs
+
+import check.block_check.analyze.{finish_uniform_block};
+
+import check.block_check.post.{check_dead_effectless_blocks};
+
+import check.block_check.post_slots.{block_effect_summary_empty};
+
+import check.block_check.types.{block_table_new, dot_assign_active};
+
+import check.effects.direct_pure.{is_known_pure_record_type};
+
+import check.s3_core.env.{CheckInputs, check_env_new, resolved_view_empty};
+
+import intern.interner.{interner_new};
+
+import span.types.{span_synthetic};
+
+import syntax.ast as ast;
+
+import syntax.ast.dot_assign_arena.{arena_set_syntax_mode};
+
+import syntax.ast.expr.{ExprBlock};
+
+import types.arena_ctors.{arena_atom};
+
+import types.arena_intern.{arena_new};
+
+import types.arena_node.{RecordField, TypeId};
+
+import types.arena_ops_inter.{arena_closed_record};
+
+import types.arena_ops_union.{arena_union};
+
+import types.mu.{arena_mu, mu_var};
+
+/// Probes Wave-0 `755139807` `is_known_pure_record_type` over closed records, `#mu` records, and unions.
+///
+/// ## Returns
+/// Bitmask (`15` when all 4 assertions pass).
+probe_pure_record_wave0() -> int {
+  a0 = arena_new();
+  rr = arena_closed_record(a0, [RecordField(name: 1, ty: a0.int_ty)]);
+  ok_rec = is_known_pure_record_type(rr.arena, rr.id);
+  rv = mu_var(rr.arena, 0);
+  ra = arena_atom(rv.arena, 2);
+  rnext = arena_union(ra.arena, [TypeId(raw: rv.id), ra.id]);
+  rbody = arena_closed_record(
+    rnext.arena,
+    [RecordField(name: 1, ty: rnext.arena.int_ty), RecordField(name: 3, ty: rnext.id)],
+  );
+  (a_mu, ok_mu, mu_id) = match arena_mu(rbody.arena, false, 0, rbody.id.raw) {
+    #ok(at) -> (at.arena, is_known_pure_record_type(at.arena, TypeId(raw: at.id)), TypeId(raw: at.id)),
+    #err(_) -> (rbody.arena, false, rbody.arena.never),
+  };
+  ra2 = arena_atom(a_mu, 4);
+  ru = arena_union(ra2.arena, [mu_id, ra2.id]);
+  ok_u = is_known_pure_record_type(ru.arena, ru.id);
+  ok_int_false = !is_known_pure_record_type(ru.arena, ru.arena.int_ty);
+  (if ok_rec then 1 else 0)
+    + (if ok_mu then 2 else 0)
+    + (if ok_u then 4 else 0)
+    + (if ok_int_false then 8 else 0)
+}
+
+/// Probes `block_check` `DotAssign` mode, Form 0 empty-block classification, and dead-block diagnostics.
+///
+/// ## Returns
+/// `1` when all checks pass, `0` otherwise.
+probe_block_check_subsystem() -> int {
+  ar0 = arena_set_syntax_mode(ast.arena_new(), #dotAssign);
+  (ar1, blk_id) = ast.arena_alloc_expr(ar0, #block(ExprBlock(stmts: [], tail: #none)), span_synthetic());
+  inputs = CheckInputs(ast: ar1, resolved: resolved_view_empty(), interner: interner_new(), source: #none);
+  out = finish_uniform_block(check_env_new(), block_table_new(), inputs, blk_id, false, #none);
+  empty_form = match out.tbl.block_forms.get(blk_id) { #empty -> true, _ -> false };
+  env1 = check_dead_effectless_blocks(out.env, out.tbl, block_effect_summary_empty(), #none);
+  if dot_assign_active(ar1) && empty_form && env1.diags.items.len >= 1 then 1 else 0
+}

@@ -1,0 +1,367 @@
+//! Iterative `Expr::Loop` validation orchestrating `initial` checking, `while`/`until` guard typing,
+//! intra-step flow violations, must-assign, `U_k` checkpoints, static boundaries, Presburger `::len`,
+//! retention windows, and final `GenLoopPlan` synthesis (`design/03-04 §4.1–§4.4`).
+//!
+//! Mirrors: crates/zed-check/src/gen/loop_check.rs
+
+import check.gen.checkpoint.{check_break_checkpoint_acyclicity, compute_break_checkpoints};
+
+import check.gen.dot_loop.{loop_summary};
+
+import check.gen.flow.{analyze_loop_flow};
+
+import check.gen.flow_types.{LoopFlowAnalysis};
+
+import check.gen.loop_fixpoint.{compute_widened_loop_carriers, preconverge_loop_carriers};
+
+import check.gen.loop_init.{validate_loop_initials};
+
+import check.gen.loop_plan.{check_loop_static_boundaries};
+
+import check.gen.loop_plan_synth.{first_update_spans, synthesize_loop_plan};
+
+import check.gen.must_assign.{MustAssignResult, analyze_must_assign};
+
+import check.gen.presburger.{synthesize_loop_step_count};
+
+import check.gen.retention.{infer_retention_windows_typed};
+
+import check.gen.state.{GenTable, LoopBodyState, LoopInitState};
+
+import check.gen.types.{
+  E_GEN_GUARD_NOT_BOOL,
+  E_GEN_PRIMED_READ,
+  E_GEN_SELF_LOOP_FIELD,
+  E_GEN_UNPRIMED_LOOP_PUSH,
+  E_GEN_UNUPDATED_RECURRENCE,
+  GenLoopPlan,
+  GuardPlan,
+  GuardPos,
+  emit_gen_error,
+  emit_gen_error_with_note,
+};
+
+import check.gen.widen_update.{check_declared_gen_var_updates};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_set_expr_ty};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.gen.{LoopSyntaxSummary, primed_base_name};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.arena_node.{TypeId};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.subtype.{is_subtype};
+
+/// Validates a `while`/`until`/`where` guard pure type is `bool`, returning `(env, bubbled_atoms)`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [ty]: Synthesized guard `TypeId`.
+/// - [span]: Guard span.
+/// - [msg]: Error headline when not `bool`.
+///
+/// ## Returns
+/// `(CheckEnv, TypeId)` where `TypeId` holds extracted failure atoms (`never` if pure).
+validate_guard_bool(env: CheckEnv, ty: TypeId, span: Span, msg: Utf8String) -> (CheckEnv, TypeId) {
+  rp = without_atoms(env.arena, ty);
+  ra = extract_atoms(rp.arena, ty);
+  e1 = env with { arena = ra.arena };
+  ok = match is_subtype(e1.arena, rp.id.raw, e1.arena.bool_ty.raw) { #ok(b) -> b, #refusal(_) -> false };
+  e2 = if !ok then emit_gen_error(e1, E_GEN_GUARD_NOT_BOOL, span, msg) else e1;
+  (e2, ra.id)
+}
+
+/// Validates all `while` and `until` guards for a `loop` or `for`, collecting `GuardPlan`s and atoms.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [while_stops]: `(stmt, cond, span)` `while` stops.
+/// - [while_tys]: Synthesized `while` guard types.
+/// - [until_stops]: `(stmt, cond, span)` `until` stops.
+/// - [until_tys]: Synthesized `until` guard types.
+///
+/// ## Returns
+/// `(CheckEnv, [GuardPlan], bubbled_guard_atoms)`.
+check_loop_guards(
+  env: CheckEnv,
+  while_stops: [(StmtId, ExprId, Span)],
+  while_tys: [TypeId],
+  until_stops: [(StmtId, ExprId, Span)],
+  until_tys: [TypeId],
+) -> (CheckEnv, [GuardPlan], TypeId) {
+  check_side = (
+    e0: CheckEnv,
+    stops: [(StmtId, ExprId, Span)],
+    tys: [TypeId],
+    pos: GuardPos,
+    msg: Utf8String,
+    gs0: [GuardPlan],
+    at0: [TypeId],
+  ) -> loop i {
+    initial .e = e0;
+    initial .gs = gs0;
+    initial .ats = at0;
+    while i < stops.len && i < tys.len;
+    (stmt, cond, sp) = stops[i] else #outOfBounds -> (0, 0, span_synthetic());
+    ty = tys[i] else #outOfBounds -> e.arena.bool_ty;
+    (e1, atoms) = validate_guard_bool(e, ty, sp, msg);
+    e' = e1;
+    gs' = gs.push(GuardPlan(pos:, stmt:, cond:, bubbled_atoms: atoms));
+    if atoms.raw != e1.arena.never.raw {
+      ats' = ats.push(atoms);
+    };
+  };
+  r1 = check_side(env, while_stops, while_tys, #before, "`while` guard must be `bool`", [], []);
+  r2 = check_side(r1.e, until_stops, until_tys, #after, "`until` guard must be `bool`", r1.gs, r1.ats);
+  ru = arena_union(r2.e.arena, r2.ats);
+  (r2.e with { arena = ru.arena }, r2.gs, ru.id)
+}
+
+/// Emits intra-step flow violations (`E_GEN_SELF_LOOP_FIELD`, `E_GEN_PRIMED_READ`,
+/// `E_GEN_UNPRIMED_LOOP_PUSH`).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [flow]: Completed `LoopFlowAnalysis`.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_flow_diagnostics(env: CheckEnv, interner: StringInterner, flow: LoopFlowAnalysis) -> CheckEnv {
+  self_msg = "cannot read the enclosing loop's own binding inside its body; use `<loop>::frames[...]`";
+  e1 = loop i {
+    initial .e = env;
+    while i < flow.self_loop_reads.len;
+    e' = emit_gen_error(
+      e,
+      E_GEN_SELF_LOOP_FIELD,
+      flow.self_loop_reads[i] else #outOfBounds -> span_synthetic(),
+      self_msg,
+    );
+  }.e;
+  e2 = loop i {
+    initial .e = e1;
+    while i < flow.illegal_primed_reads.len;
+    (sym, sp) = flow.illegal_primed_reads[i] else #outOfBounds -> (SymId(raw: -1), span_synthetic());
+    name = interner_resolve(interner, sym) else #none -> "?";
+    e' = emit_gen_error(
+      e,
+      E_GEN_PRIMED_READ,
+      sp,
+      "primed variable `" ++ name ++ "` may only be read in `until` guards",
+    );
+  }.e;
+  loop i {
+    initial .e = e2;
+    while i < flow.unprimed_loop_pushes.len;
+    (sym, sp) = flow.unprimed_loop_pushes[i] else #outOfBounds -> (SymId(raw: -1), span_synthetic());
+    name = interner_resolve(interner, sym) else #none -> "?";
+    e' = emit_gen_error_with_note(
+      e,
+      E_GEN_UNPRIMED_LOOP_PUSH,
+      sp,
+      "unprimed keyed push `" ++ name ++ "[...] <- ...` inside a `loop`",
+      "write `" ++ name ++ "'[...] <- ...` to target the new generation frame",
+    );
+  }.e
+}
+
+/// Emits `E_GEN_UNUPDATED_RECURRENCE` for one un-updated variable.
+local emit_unupdated_var_diag(
+  env: CheckEnv,
+  name: Utf8String,
+  span: Span,
+) -> CheckEnv = emit_gen_error_with_note(
+  env,
+  E_GEN_UNUPDATED_RECURRENCE,
+  span,
+  "generation variable `" ++ name ++ "` is not updated on all non-breaking paths",
+  "add `with carryForward` on `initial " ++ name ++ " = ...;` or update `" ++ name ++ "'` on every path",
+);
+
+/// Verifies must-assign completeness and collects variables relying on implicit `carryForward` fallback.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [summary]: Normalized `LoopSyntaxSummary`.
+/// - [must_assign]: Completed `MustAssignResult`.
+/// - [carry_forward_vars]: Raw `SymId`s with carry-forward active.
+/// - [loop_span]: Enclosing loop span.
+///
+/// ## Returns
+/// `(CheckEnv, carry_fallback_raw_syms)`.
+check_must_assign_and_carry(
+  env: CheckEnv,
+  interner: StringInterner,
+  summary: LoopSyntaxSummary,
+  must_assign: MustAssignResult,
+  carry_forward_vars: Set(int),
+  loop_span: Span,
+) -> (CheckEnv, Set(int)) = if must_assign.always_exits { (env, Set()) } else {
+  upd_spans = first_update_spans(summary);
+  p1 = loop i {
+    initial .e = env;
+    initial .fb: Set(int) = Set();
+    while i < summary.gen_vars.len;
+    gv = summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1);
+    if !must_assign.definitely_updated.contains(gv.raw) {
+      if carry_forward_vars.contains(gv.raw) {
+        fb' = fb.insert(gv.raw);
+      } else {
+        name = interner_resolve(interner, gv) else #none -> "?";
+        sp = upd_spans.get(gv.raw) else #notFound -> loop_span;
+        e' = emit_unupdated_var_diag(e, name, sp);
+      };
+    };
+  };
+  e2 = loop i {
+    initial .e = p1.e;
+    initial seen: Set(int) = Set();
+    while i < summary.gen_updates.len;
+    (seen', e') = match summary.gen_updates[i] {
+      #outOfBounds -> (seen, e),
+      upd -> {
+        no_base = match upd.base_sym { #none -> true, _ -> false };
+        if no_base && !seen.contains(upd.sym.raw) && !must_assign.definitely_updated.contains(upd.sym.raw) {
+          name = primed_base_name(interner, upd.sym) else #none -> "?";
+          (seen.insert(upd.sym.raw), emit_unupdated_var_diag(e, name, upd.span))
+        } else { (seen, e) }
+      },
+    };
+  }.e;
+  (e2, p1.fb)
+};
+
+/// Enters Phase 1 of checking an `Expr::Loop`, validating all `initial` statements.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [id]: Loop expression handle.
+/// - [step_var]: Optional step variable `t`.
+/// - [body]: Loop body expression.
+/// - [span]: Loop span.
+///
+/// ## Returns
+/// `(CheckEnv, LoopInitState)`.
+prepare_loop_init_state(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  id: ExprId,
+  step_var: SymId | #none,
+  body: ExprId,
+  span: Span,
+) -> (CheckEnv, LoopInitState) {
+  summary = loop_summary(inputs.ast, inputs.interner, id);
+  loop_name: SymId | #none = match gen_tbl.loop_bindings.get(id) { #notFound -> #none, s -> s };
+  v = validate_loop_initials(env, inputs, summary, step_var, loop_name, span);
+  st = LoopInitState(
+    id:,
+    step_var:,
+    body:,
+    loop_name:,
+    span:,
+    summary:,
+    init_stmts: v.init_stmts,
+    boundaries_by_var: v.boundaries_by_var,
+    carry_forward_vars: v.carry_forward_vars,
+  );
+  (v.env, st)
+}
+
+/// Runs full Phase-3 loop analysis (SCC preconvergence, declared-update checks, guards, flow, checkpoints,
+/// must-assign, boundaries, Presburger `::len`, retention, and `GenLoopPlan` synthesis).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [state0]: Active `LoopBodyState`.
+/// - [while_tys]: Synthesized `while` guard types.
+/// - [until_tys]: Synthesized `until` guard types.
+///
+/// ## Returns
+/// `(CheckEnv, GenTable, GenLoopPlan)`.
+finalize_loop_body(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  state0: LoopBodyState,
+  while_tys: [TypeId],
+  until_tys: [TypeId],
+) -> (CheckEnv, GenTable, GenLoopPlan) {
+  pre = preconverge_loop_carriers(env, gen_tbl, inputs, state0);
+  (e0, _) = compute_widened_loop_carriers(pre.env, gen_tbl, inputs, pre.state);
+  e1 = check_declared_gen_var_updates(e0, inputs, pre.state);
+  (e2, guards, guard_atoms) = check_loop_guards(
+    e1,
+    pre.state.while_stops,
+    while_tys,
+    pre.state.until_stops,
+    until_tys,
+  );
+  flow = analyze_loop_flow(
+    inputs.ast,
+    inputs.interner,
+    pre.state.summary,
+    pre.state.body,
+    pre.state.loop_name,
+    true,
+  );
+  e3 = emit_flow_diagnostics(e2, inputs.interner, flow);
+  checkpoints = compute_break_checkpoints(flow.break_dag);
+  e4 = check_break_checkpoint_acyclicity(e3, checkpoints, flow.break_dag, pre.state.span);
+  must_assign = analyze_must_assign(inputs.ast, inputs.interner, pre.state.body);
+  step_count = synthesize_loop_step_count(
+    inputs.ast,
+    inputs.interner,
+    pre.state.summary,
+    pre.state.step_var,
+    pre.state.body,
+  );
+  (e5, cf_vars) = check_must_assign_and_carry(
+    e4,
+    inputs.interner,
+    pre.state.summary,
+    must_assign,
+    pre.state.carry_forward_vars,
+    pre.state.span,
+  );
+  e6 = check_loop_static_boundaries(e5, inputs, pre.state, flow, checkpoints, step_count, cf_vars);
+  retention = infer_retention_windows_typed(
+    e6,
+    inputs,
+    pre.state.summary,
+    flow,
+    pre.state.step_var,
+    pre.state.loop_name,
+    #none,
+  );
+  (e7, plan) = synthesize_loop_plan(
+    e6,
+    gen_tbl,
+    inputs,
+    pre.state,
+    guards,
+    guard_atoms,
+    checkpoints,
+    step_count,
+    cf_vars,
+    retention,
+  );
+  gt1 = gen_tbl with { loops = gen_tbl.loops.set(pre.state.id, plan) };
+  e8 = check_env_set_expr_ty(e7, pre.state.id, plan.result_ty);
+  (e8, gt1, plan)
+}

@@ -1,0 +1,399 @@
+//! Static boundary uniqueness, `$O((R + B) \log B)` 1D boundary coverage, and multi-dimensional
+//! `#assertEmpty` UTVPI checks for `loop` generations and `IndexedDef` families (`design/03-04 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-check/src/gen/boundary.rs
+
+import check.gen.boundary_boxes.{check_multi_dim_boundary_collisions};
+
+import check.gen.boundary_types.{
+  Boundary1D,
+  BoundaryCollision,
+  BoundaryCoverageResult,
+  MultiDimBoundary,
+  MultiDimBoxCollision,
+  MultiDimObligation,
+  MultiDimRead,
+  SelfRead1D,
+  UncoveredRead1D,
+};
+
+import domains.constraint.{VarId, utvpi_lower, utvpi_upper};
+
+import domains.utvpi.{utvpi_add, utvpi_new, utvpi_solve};
+
+import span.types.{span_synthetic};
+
+/// Sorts non-empty [Boundary1D] entries by `(lo, hi)` via iterative `$O(B \log B)` merge sort (`RC=1` safe).
+local sort_boundaries_1d(xs: [Boundary1D]) -> [Boundary1D] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    dflt = Boundary1D(lo: 0, hi: 0, span: span_synthetic());
+    sorted_in = loop {
+      initial i = 1;
+      initial .ok = true;
+      while ok && i < n;
+      a = xs[i - 1] else #outOfBounds -> dflt;
+      b = xs[i] else #outOfBounds -> dflt;
+      ok' = a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi;
+      i' = i + 1;
+    }.ok;
+    if sorted_in { xs } else {
+      loop {
+        initial .cur = xs;
+        initial w = 1;
+        while w < n;
+        nxt = loop {
+          initial .out: [Boundary1D] = [];
+          initial start = 0;
+          initial i = 0;
+          initial j = min(w, n);
+          initial mid = min(w, n);
+          initial end = min(w * 2, n);
+          while start < n;
+          if i < mid || j < end {
+            if i >= mid {
+              out' = out.push(cur[j] else #outOfBounds -> dflt);
+              j' = j + 1;
+            } else if j >= end {
+              out' = out.push(cur[i] else #outOfBounds -> dflt);
+              i' = i + 1;
+            } else {
+              a = cur[i] else #outOfBounds -> dflt;
+              b = cur[j] else #outOfBounds -> dflt;
+              if a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi {
+                out' = out.push(a);
+                i' = i + 1;
+              } else {
+                out' = out.push(b);
+                j' = j + 1;
+              };
+            };
+          } else {
+            ns = end;
+            start' = ns;
+            i' = ns;
+            mid' = min(ns + w, n);
+            j' = min(ns + w, n);
+            end' = min(ns + w * 2, n);
+          };
+        }.out;
+        cur' = nxt;
+        w' = w * 2;
+      }.cur
+    }
+  }
+}
+
+/// Checks a list of 1D boundary intervals for pairwise overlap in `$O(B \log B)` time.
+///
+/// ## Params
+/// - [boundaries]: 1D boundary declarations.
+///
+/// ## Returns
+/// Collisions detected in ascending `lo` order.
+check_1d_boundary_collisions(boundaries: [Boundary1D]) -> [BoundaryCollision] {
+  valid = loop i {
+    initial .out: [Boundary1D] = [];
+    while i < boundaries.len;
+    out' = match boundaries[i] { #outOfBounds -> out, b -> if b.lo <= b.hi then out.push(b) else out };
+  }.out;
+  if valid.len < 2 { [] } else {
+    sorted = sort_boundaries_1d(valid);
+    dflt = Boundary1D(lo: 0, hi: 0, span: span_synthetic());
+    first = sorted[0] else #outOfBounds -> dflt;
+    loop {
+      initial i = 1;
+      initial prev = first;
+      initial .cols: [BoundaryCollision] = [];
+      while i < sorted.len;
+      cur = sorted[i] else #outOfBounds -> dflt;
+      if cur.lo <= prev.hi {
+        cols' = cols.push(BoundaryCollision(first_span: prev.span, second_span: cur.span, witness: cur.lo));
+        if cur.hi > prev.hi {
+          prev' = prev with { hi = cur.hi, span = cur.span };
+        };
+      } else {
+        prev' = cur;
+      };
+      i' = i + 1;
+    }.cols
+  }
+}
+
+/// Merges sorted non-empty 1D boundary intervals into disjoint non-adjacent spans.
+local merge_1d_boundaries(boundaries: [Boundary1D]) -> [(int, int)] {
+  valid = loop i {
+    initial .out: [Boundary1D] = [];
+    while i < boundaries.len;
+    out' = match boundaries[i] { #outOfBounds -> out, b -> if b.lo <= b.hi then out.push(b) else out };
+  }.out;
+  if valid.len == 0 { [] } else {
+    sorted = sort_boundaries_1d(valid);
+    dflt = Boundary1D(lo: 0, hi: 0, span: span_synthetic());
+    f0 = sorted[0] else #outOfBounds -> dflt;
+    st = loop {
+      initial i = 1;
+      initial .clo = f0.lo;
+      initial .chi = f0.hi;
+      initial .out: [(int, int)] = [];
+      while i < sorted.len;
+      cur = sorted[i] else #outOfBounds -> dflt;
+      if cur.lo <= chi + 1 {
+        if cur.hi > chi {
+          chi' = cur.hi;
+        };
+      } else {
+        out' = out.push((clo, chi));
+        clo' = cur.lo;
+        chi' = cur.hi;
+      };
+      i' = i + 1;
+    };
+    st.out.push((st.clo, st.chi))
+  }
+}
+
+/// Binary-searches merged intervals for the first uncovered index in `[lo, hi]`, or `#none`.
+local first_uncovered_index(merged: [(int, int)], lo: int, hi: int) -> int | #none {
+  idx = loop {
+    initial .l = 0;
+    initial r = merged.len;
+    while l < r;
+    mid = l + (r - l) div 2;
+    mlo = match merged[mid] { #outOfBounds -> lo + 1, (m_lo, _) -> m_lo };
+    if mlo <= lo {
+      l' = mid + 1;
+    } else {
+      r' = mid;
+    };
+  }.l;
+  if idx == 0 { lo } else {
+    m_hi = match merged[idx - 1] { #outOfBounds -> lo - 1, (_, mh) -> mh };
+    if m_hi >= hi { #none } else if m_hi < lo { lo } else { m_hi + 1 }
+  }
+}
+
+/// Returns `true` when [reads] is already non-decreasing by `lo`.
+local reads_sorted_by_lo(reads: [SelfRead1D]) -> bool = loop {
+  initial i = 1;
+  initial .ok = true;
+  while ok && i < reads.len;
+  prev_lo = match reads[i - 1] { #outOfBounds -> 0, r -> r.lo };
+  cur_lo = match reads[i] { #outOfBounds -> 0, r -> r.lo };
+  ok' = prev_lo <= cur_lo;
+  i' = i + 1;
+}.ok;
+
+/// Two-pointer `$O(R + B)` coverage scan when [reads] is already sorted by `lo`.
+local scan_sorted_reads_1d(merged: [(int, int)], reads: [SelfRead1D]) -> [UncoveredRead1D] = loop i {
+  initial .out: [UncoveredRead1D] = [];
+  initial m_idx = 0;
+  while i < reads.len;
+  (m_idx', out') = match reads[i] {
+    #outOfBounds -> (m_idx, out),
+    rd -> if rd.lo > rd.hi { (m_idx, out) } else {
+      mi = loop {
+        initial .k = m_idx;
+        initial done = false;
+        while !done && k < merged.len;
+        m_hi = match merged[k] { #outOfBounds -> rd.lo - 1, (_, mh) -> mh };
+        if m_hi < rd.lo {
+          k' = k + 1;
+        } else {
+          done' = true;
+        };
+      }.k;
+      wit: int | #none = match merged[mi] {
+        #outOfBounds -> rd.lo,
+        (m_lo, m_hi) -> if m_lo > rd.lo { rd.lo } else if m_hi >= rd.hi { #none } else { m_hi + 1 },
+      };
+      (mi, match wit { #none -> out, w -> out.push(UncoveredRead1D(read: rd, witness: w)) })
+    },
+  };
+}.out;
+
+/// Verifies `R` 1D self-reads against `B` boundary intervals in strictly `$O((R + B) \log B)` time.
+///
+/// ## Params
+/// - [boundaries]: Declared 1D boundaries.
+/// - [reads]: Self-read demands.
+///
+/// ## Returns
+/// [BoundaryCoverageResult].
+check_1d_boundary_coverage(boundaries: [Boundary1D], reads: [SelfRead1D]) -> BoundaryCoverageResult {
+  merged = merge_1d_boundaries(boundaries);
+  unc = if reads.len > 1 && reads_sorted_by_lo(reads) { scan_sorted_reads_1d(merged, reads) } else {
+    loop i {
+      initial .out: [UncoveredRead1D] = [];
+      while i < reads.len;
+      out' = match reads[i] {
+        #outOfBounds -> out,
+        rd -> if rd.lo > rd.hi { out } else {
+          match first_uncovered_index(merged, rd.lo, rd.hi) {
+            #none -> out,
+            w -> out.push(UncoveredRead1D(read: rd, witness: w)),
+          }
+        },
+      };
+    }.out
+  };
+  BoundaryCoverageResult(merged_boundaries: merged, uncovered: unc)
+}
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[(int, int)]`.
+local set_pair(xs: [(int, int)], idx: int, val: (int, int)) -> [(int, int)] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Subtracts box [cut] from box [piece], appending residual boxes onto [out].
+local subtract_box(piece: [(int, int)], cut: [(int, int)], out: [[(int, int)]]) -> [[(int, int)]] {
+  ov = loop d {
+    initial .ok = true;
+    while ok && d < piece.len && d < cut.len;
+    (plo, phi) = piece[d] else #outOfBounds -> (1, 0);
+    (clo, chi) = cut[d] else #outOfBounds -> (1, 0);
+    ok' = plo <= chi && clo <= phi;
+  }.ok;
+  if !ov { out.push(piece) } else {
+    loop d {
+      initial rem = piece;
+      initial .acc = out;
+      initial done = false;
+      while !done && d < rem.len && d < cut.len;
+      (plo, phi) = rem[d] else #outOfBounds -> (1, 0);
+      (clo, chi) = cut[d] else #outOfBounds -> (1, 0);
+      a1 = if plo < clo then acc.push(set_pair(rem, d, (plo, clo - 1))) else acc;
+      a2 = if phi > chi then a1.push(set_pair(rem, d, (chi + 1, phi))) else a1;
+      acc' = a2;
+      mlo = if plo >= clo then plo else clo;
+      mhi = if phi <= chi then phi else chi;
+      if mlo > mhi {
+        done' = true;
+      } else {
+        rem' = set_pair(rem, d, (mlo, mhi));
+      };
+    }.acc
+  }
+}
+
+/// Checks satisfiability of axis-aligned box [bounds] via `domains.utvpi`.
+local solve_box_utvpi(bounds: [(int, int)]) -> [int] | #none {
+  built = loop idx {
+    initial .sv = utvpi_new(bounds.len);
+    initial .ok = true;
+    while ok && idx < bounds.len;
+    (lo, hi) = bounds[idx] else #outOfBounds -> (1, 0);
+    v = VarId(id: idx);
+    match utvpi_add(sv, utvpi_lower(v, lo)) {
+      #utAddErr(_) -> {
+        ok' = false;
+      },
+      #utAddOk(sv1) -> match utvpi_add(sv1, utvpi_upper(v, hi)) {
+        #utAddErr(_) -> {
+          ok' = false;
+        },
+        #utAddOk(sv2) -> {
+          sv' = sv2;
+        },
+      },
+    };
+  };
+  if !built.ok { #none } else {
+    match utvpi_solve(built.sv) {
+      #utSol(sol) -> match sol { #utSat(_, model) -> model, #utUnsat -> #none },
+      #utRefused(_) -> #none,
+    }
+  }
+}
+
+/// Finds an uncovered integer coordinate inside [target] relative to [boundaries], or `#none`.
+local find_uncovered_in_box(target: [(int, int)], boundaries: [MultiDimBoundary]) -> [int] | #none {
+  dims = target.len;
+  pending = loop bi {
+    initial .cur: [[(int, int)]] = [target];
+    while bi < boundaries.len && cur.len > 0;
+    cur' = match boundaries[bi] {
+      #outOfBounds -> cur,
+      b -> if b.box_bounds.len == dims {
+        loop pi {
+          initial .nxt: [[(int, int)]] = [];
+          while pi < cur.len;
+          eb: [(int, int)] = [];
+          nxt' = subtract_box(cur[pi] else #outOfBounds -> eb, b.box_bounds, nxt);
+        }.nxt
+      } else { cur },
+    };
+  }.cur;
+  loop i {
+    initial .wit: [int] | #none = #none;
+    while i < pending.len && match wit { #none -> true, _ -> false };
+    wit' = solve_box_utvpi(pending[i] else #outOfBounds -> []);
+  }.wit
+}
+
+/// Checks one multi-dimensional self-read against [boundaries].
+local check_single_multi_dim_read(boundaries: [MultiDimBoundary], read: MultiDimRead) -> MultiDimObligation {
+  dims = read.domain.len;
+  if dims == 0 || dims != read.offsets.len {
+    MultiDimObligation(span: read.span, discharged: false, counterexample: #none)
+  } else {
+    shifted = loop i {
+      initial .out: [(int, int)] = [];
+      while i < dims;
+      (lo, hi) = read.domain[i] else #outOfBounds -> (0, 0);
+      off = read.offsets[i] else #outOfBounds -> 0;
+      out' = out.push((lo + off, hi + off));
+    }.out;
+    chk = loop axis {
+      initial .wit: [int] | #none = #none;
+      while axis < dims && match wit { #none -> true, _ -> false };
+      (dlo, dhi) = read.domain[axis] else #outOfBounds -> (0, 0);
+      (slo, shi) = shifted[axis] else #outOfBounds -> (0, 0);
+      lo_hi = if shi <= dlo - 1 then shi else dlo - 1;
+      w1: [int] | #none = if slo <= lo_hi {
+        find_uncovered_in_box(set_pair(shifted, axis, (slo, lo_hi)), boundaries)
+      } else { #none };
+      wit' = match w1 {
+        #none -> {
+          hi_lo = if slo >= dhi + 1 then slo else dhi + 1;
+          if hi_lo <= shi { find_uncovered_in_box(set_pair(shifted, axis, (hi_lo, shi)), boundaries) } else {
+            #none
+          }
+        },
+        w -> w,
+      };
+    };
+    match chk.wit {
+      #none -> MultiDimObligation(span: read.span, discharged: true, counterexample: #none),
+      w -> MultiDimObligation(span: read.span, discharged: false, counterexample: w),
+    }
+  }
+}
+
+/// Checks multi-dimensional boundary obligations `phi(D) \ (D U B) == empty` via `UtvpiSolver`.
+///
+/// ## Params
+/// - [boundaries]: Multi-dimensional boundary boxes.
+/// - [reads]: Multi-dimensional self-read demands.
+///
+/// ## Returns
+/// `[MultiDimObligation]` in read order.
+check_multi_dim_boundaries(
+  boundaries: [MultiDimBoundary],
+  reads: [MultiDimRead],
+) -> [MultiDimObligation] = loop i {
+  initial .out: [MultiDimObligation] = [];
+  while i < reads.len;
+  out' = match reads[i] { #outOfBounds -> out, rd -> out.push(check_single_multi_dim_read(boundaries, rd)) };
+}.out;
+
+/// Re-exports `$O(B \log^d B + C)` multi-dimensional boundary collision check.
+///
+/// ## Params
+/// - [boundaries]: Multi-dimensional boundary boxes.
+///
+/// ## Returns
+/// `[MultiDimBoxCollision]`.
+boundary_check_multi_dim_collisions(
+  boundaries: [MultiDimBoundary],
+) -> [MultiDimBoxCollision] = check_multi_dim_boundary_collisions(boundaries);

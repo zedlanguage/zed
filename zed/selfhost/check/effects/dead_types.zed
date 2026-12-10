@@ -1,0 +1,200 @@
+//! Dead-branch table and constant-time site tracking types (`design/05-02 §2.5`).
+//!
+//! Leaf companion to `effects.types` and `effects.dead_branch`.
+//!
+//! Mirrors: crates/zed-check/src/effects/dead_branch.rs
+
+import syntax.ast.{AstArena, arena_expr, arena_pat};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+/// Static reason why a branch, handler, or short-circuit operand is unreachable (`design/05-02 §2.5`).
+///
+/// ## Variants
+/// - [#ifConditionPruned]: Pruned `if`/`else` branch.
+/// - [#matchArmUnreachable]: Unreachable `match` arm.
+/// - [#elseHandlerDisjoint]: Disjoint `else` failure-atom handler.
+/// - [#shortCircuitPruned]: Pruned short-circuit boolean operand.
+type DeadBranchReason = #ifConditionPruned
+  | #matchArmUnreachable
+  | #elseHandlerDisjoint
+  | #shortCircuitPruned;
+
+/// Recorded statically dead branch root and its controlling guard expression.
+///
+/// ## Fields
+/// - [branch]: Root AST expression handle of the dead branch.
+/// - [reason]: Static [DeadBranchReason].
+/// - [guard_expr]: Controlling condition, scrutinee, or base expression (`#none` if absent).
+struct DeadBranchEntry { branch: ExprId, reason: DeadBranchReason, guard_expr: ExprId | #none }
+
+/// Unit-wide table of statically dead branches and constant-time sites (`design/05-02 §2.5`).
+///
+/// ## Fields
+/// - [entries]: Dead branch root entries keyed by `ExprId`.
+/// - [dead_subtrees]: Expanded descendant expressions strictly inside dead branches.
+/// - [pruned_effectful_exprs]: Expressions enclosing pruned syntactic external writes.
+/// - [cryptosafe_exprs]: Expressions requiring branchless constant-time lowering.
+/// - [cryptosafe_pats]: Match patterns requiring branchless constant-time lowering.
+struct DeadBranchTable {
+  entries: Map(int, DeadBranchEntry),
+  dead_subtrees: Set(int),
+  pruned_effectful_exprs: Set(int),
+  cryptosafe_exprs: Set(int),
+  cryptosafe_pats: Set(int),
+}
+
+/// Creates an empty [DeadBranchTable].
+///
+/// ## Returns
+/// Empty [DeadBranchTable].
+dead_branch_table_new() -> DeadBranchTable = DeadBranchTable(
+  entries: Map(),
+  dead_subtrees: Set(),
+  pruned_effectful_exprs: Set(),
+  cryptosafe_exprs: Set(),
+  cryptosafe_pats: Set(),
+);
+
+/// Returns `true` when [expr] requires constant-time lowering.
+///
+/// ## Params
+/// - [tbl]: Active [DeadBranchTable].
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// `true` when constant-time lowering is required.
+dead_requires_constant_time(tbl: DeadBranchTable, expr: ExprId) -> bool = tbl.cryptosafe_exprs.contains(expr);
+
+/// Returns `true` when [pat] requires constant-time lowering.
+///
+/// ## Params
+/// - [tbl]: Active [DeadBranchTable].
+/// - [pat]: Pattern handle.
+///
+/// ## Returns
+/// `true` when constant-time lowering is required.
+dead_pat_requires_constant_time(tbl: DeadBranchTable, pat: PatId) -> bool = tbl.cryptosafe_pats.contains(pat);
+
+/// Marks [site] (and all match patterns under it) as requiring constant-time lowering.
+///
+/// ## Params
+/// - [tbl]: Active [DeadBranchTable].
+/// - [ast]: Owning `AstArena`.
+/// - [site]: Expression handle.
+///
+/// ## Returns
+/// Updated [DeadBranchTable].
+dead_mark_constant_time_site(tbl: DeadBranchTable, ast: AstArena, site: ExprId) -> DeadBranchTable {
+  ce1 = tbl.cryptosafe_exprs.insert(site);
+  cp1 = match arena_expr(ast, site) {
+    #match(m) -> {
+      init_pats = loop i {
+        initial .ps: [PatId] = [];
+        while i < m.arms.len;
+        ps' = match m.arms[i] { #outOfBounds -> ps, arm -> ps.push(arm.pat) };
+      }.ps;
+      ep: [PatId] = [];
+      loop {
+        initial stack = init_pats;
+        initial .cp = tbl.cryptosafe_pats;
+        while stack.len > 0;
+        (srest, pid) = stack.pop() else #empty -> (ep, 0);
+        if cp.contains(pid) {
+          stack' = srest;
+        } else {
+          cp' = cp.insert(pid);
+          stack' = match arena_pat(ast, pid) {
+            #or(sub) -> srest ++ sub,
+            #tuple(sub) -> srest ++ sub,
+            #list(pl) -> srest ++ pl.items,
+            #record(fs) -> loop j {
+              initial .ns = srest;
+              while j < fs.len;
+              ns' = match fs[j] { #outOfBounds -> ns, f -> match f.pat { #none -> ns, sp -> ns.push(sp) } };
+            }.ns,
+            #ctor(pc) -> loop j {
+              initial .ns = srest;
+              while j < pc.fields.len;
+              ns' = match pc.fields[j] {
+                #outOfBounds -> ns,
+                f -> match f.pat { #none -> ns, sp -> ns.push(sp) },
+              };
+            }.ns,
+            #atom(pa) -> {
+              s1 = srest ++ pa.ordered;
+              loop j {
+                initial .ns = s1;
+                while j < pa.fields.len;
+                ns' = match pa.fields[j] {
+                  #outOfBounds -> ns,
+                  f -> match f.pat { #none -> ns, sp -> ns.push(sp) },
+                };
+              }.ns
+            },
+            _ -> srest,
+          };
+        };
+      }.cp
+    },
+    _ -> tbl.cryptosafe_pats,
+  };
+  tbl with { cryptosafe_exprs = ce1, cryptosafe_pats = cp1 }
+}
+
+/// Records a statically dead branch root in [tbl].
+///
+/// ## Params
+/// - [tbl]: Active [DeadBranchTable].
+/// - [branch]: Dead branch root expression.
+/// - [reason]: Static [DeadBranchReason].
+/// - [guard_expr]: Optional controlling guard expression.
+///
+/// ## Returns
+/// Updated [DeadBranchTable].
+dead_record_branch(
+  tbl: DeadBranchTable,
+  branch: ExprId,
+  reason: DeadBranchReason,
+  guard_expr: ExprId | #none,
+) -> DeadBranchTable = if tbl.entries.contains(branch) { tbl } else {
+  tbl with { entries = tbl.entries.set(branch, DeadBranchEntry(branch:, reason:, guard_expr:)) }
+};
+
+/// Removes a previously recorded dead branch root from [tbl].
+///
+/// ## Params
+/// - [tbl]: Active [DeadBranchTable].
+/// - [branch]: Branch expression handle.
+///
+/// ## Returns
+/// Updated [DeadBranchTable].
+dead_clear_branch(tbl: DeadBranchTable, branch: ExprId) -> DeadBranchTable = tbl with {
+  entries = tbl.entries.remove(branch),
+};
+
+/// Returns `true` in `$O(1)` iff [expr] is a dead branch root or inside a dead subtree.
+///
+/// ## Params
+/// - [tbl]: Active [DeadBranchTable].
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// `true` iff statically dead.
+dead_is_branch_dead(tbl: DeadBranchTable, expr: ExprId) -> bool = tbl.entries.contains(expr)
+  || tbl.dead_subtrees.contains(expr);
+
+/// Returns recorded [DeadBranchReason] for dead root [expr], or `#none`.
+///
+/// ## Params
+/// - [tbl]: Active [DeadBranchTable].
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// Recorded [DeadBranchReason] or `#none`.
+dead_branch_reason(tbl: DeadBranchTable, expr: ExprId) -> DeadBranchReason | #none = match tbl.entries.get(
+  expr,
+) {
+  #notFound -> #none,
+  e -> e.reason,
+};

@@ -1,0 +1,350 @@
+//! Fold eligibility verification, SCC member algebra matching, and unary arrow signature extraction for
+//! `check.rec_fold.fold` (`design/04-01 §5.3`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold/fold.rs
+
+import check.rec_fold.index.{ReceiverTarget};
+
+import check.rec_fold.index_build.{RecFoldTable, decl_name};
+
+import check.rec_fold.types.{
+  E_REC_FOLD_ALG_MISMATCH,
+  E_REC_FOLD_MISSING_MEMBER,
+  collect_arrow_arms,
+  split_loose_atoms,
+};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, ResolvedCallArg, check_env_push_diag};
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import diag.model.{diag_error};
+
+import ds.id.{set_int};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeId, arena_mu_meta_of};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.mu_analysis.{is_fold_eligible};
+
+import types.print.{format_type};
+
+/// SCC member slot `(def_id, name)` used during fold checking.
+///
+/// ## Fields
+/// - [def_id]: Optional declaration `DefId`.
+/// - [name]: Optional member symbol name.
+struct MemberSlot { def_id: DefId | #none, name: SymId | #none }
+
+/// Extracted unary algebra signature for one SCC member.
+///
+/// ## Fields
+/// - [arg_idx]: Argument index in `call_args`.
+/// - [param_ty]: Accepted input layer supertype.
+/// - [ret_ty]: Full return type.
+/// - [pure_ret_ty]: Atom-stripped return type.
+/// - [alg_atoms]: Failure atoms on the algebra callable itself.
+/// - [ret_atoms]: Loose failure atoms in the return type.
+struct ExtractedAlg {
+  arg_idx: int,
+  param_ty: TypeId,
+  ret_ty: TypeId,
+  pure_ret_ty: TypeId,
+  alg_atoms: TypeId,
+  ret_atoms: TypeId,
+}
+
+/// Resolves an optional member symbol to display text (`fallback` when absent).
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [sym]: Optional symbol handle.
+/// - [fallback]: Default label when unresolved.
+///
+/// ## Returns
+/// Display string.
+sym_or(inputs: CheckInputs, sym: SymId | #none, fallback: Utf8String) -> Utf8String = match sym {
+  #none -> fallback,
+  s -> match interner_resolve(inputs.interner, s) { #none -> fallback, txt -> txt },
+};
+
+/// Verifies `.fold` value-position eligibility for [target] / [pure_recv].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Indexed `RecFoldTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [target]: Resolved `ReceiverTarget`.
+/// - [pure_recv]: Pure receiver type.
+///
+/// ## Returns
+/// Error reason string, or `#none` when eligible.
+verify_fold_eligibility(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  target: ReceiverTarget,
+  pure_recv: TypeId,
+) -> Utf8String | #none = match target.scc_idx {
+  #none -> if arena_mu_meta_of(env.arena, pure_recv).contains_mu {
+    if is_fold_eligible(env.arena, pure_recv.raw) { #none } else {
+      "recursive type is not eligible for `.fold`: recursive occurrences must appear in value positions"
+    }
+  } else {
+    ty_s = format_type(env.arena, inputs.interner, pure_recv.raw);
+    "type `" ++ ty_s ++ "` is not a regular recursive type eligible for `.fold`"
+  },
+  idx -> match table.type_sccs[idx] {
+    #outOfBounds -> #none,
+    scc -> if scc.fold_eligible { #none } else {
+      label = sym_or(inputs, target.name, "recursive type");
+      if scc.has_negative_occurrence {
+        "`" ++ label ++ "` is not eligible for `.fold`: recursive type appears in a negative position"
+      } else {
+        "`" ++ label ++ "` is not eligible for `.fold`: recursive occurrences must appear in value positions"
+      }
+    },
+  },
+};
+
+/// Collects SCC member slots in deterministic order.
+///
+/// ## Params
+/// - [table]: Indexed `RecFoldTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [target]: Resolved `ReceiverTarget`.
+///
+/// ## Returns
+/// Ordered `[MemberSlot]` array.
+collect_scc_members(
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  target: ReceiverTarget,
+) -> [MemberSlot] = match target.scc_idx {
+  #none -> [MemberSlot(def_id: target.def_id, name: target.name)],
+  idx -> match table.type_sccs[idx] {
+    #outOfBounds -> [MemberSlot(def_id: target.def_id, name: target.name)],
+    scc -> loop i {
+      initial .out: [MemberSlot] = [];
+      while i < scc.members.len;
+      md = scc.members[i] else #outOfBounds -> DefId(raw: -1);
+      nm: SymId | #none = match table.index.decl_by_def.get(md.raw) {
+        #notFound -> #none,
+        d -> decl_name(inputs.ast, d),
+      };
+      out' = out.push(MemberSlot(def_id: md, name: nm));
+    }.out,
+  },
+};
+
+/// Matches a single-member `.fold` algebra argument.
+local match_single_member(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  span: Span,
+  member: MemberSlot,
+  call_args: [ResolvedCallArg],
+) -> (CheckEnv, [int] | #none) {
+  mname = sym_or(inputs, member.name, "recursive type");
+  if call_args.len != 1 {
+    msg = "`.fold` on `" ++ mname ++ "` expects 1 algebra argument, found " ++ int_to_dec(call_args.len);
+    (check_env_push_diag(env, diag_error(E_REC_FOLD_MISSING_MEMBER, span, msg)), #none)
+  } else {
+    def_a = ResolvedCallArg(label: #none, ty: env.arena.never, span:);
+    a0 = call_args[0] else #outOfBounds -> def_a;
+    match a0.label {
+      #none -> (env, [0]),
+      lbl -> {
+        same = match member.name { #none -> false, mn -> mn.raw == lbl.raw };
+        if same { (env, [0]) } else {
+          lname = sym_or(inputs, lbl, "?");
+          msg = "`.fold` algebra label `" ++ lname ++ "` does not match recursive type `" ++ mname ++ "`";
+          (check_env_push_diag(env, diag_error(E_REC_FOLD_MISSING_MEMBER, a0.span, msg)), #none)
+        }
+      },
+    }
+  }
+}
+
+/// Matches named algebra arguments onto every SCC member slot.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [span]: Call source span.
+/// - [members]: Ordered SCC members.
+/// - [call_args]: Supplied algebra arguments.
+///
+/// ## Returns
+/// Pair `(updated_env, matched_arg_indices | #none)`. Validates all SCC members received an algebra
+/// assignment in [asg].
+local check_missing_member_algs(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  span: Span,
+  members: [MemberSlot],
+  asg: [int],
+) -> (CheckEnv, [int] | #none) {
+  miss = loop i {
+    initial .acc = "";
+    while i < members.len;
+    if (asg[i] else #outOfBounds -> -1) < 0 {
+      mn = match members[i] { #outOfBounds -> "?", m -> sym_or(inputs, m.name, "?") };
+      acc' = if acc.byte_len == 0 then mn else acc ++ ", " ++ mn;
+    };
+  }.acc;
+  if miss.byte_len > 0 {
+    msg = "mutually recursive `.fold` is missing algebra(s) for member(s): " ++ miss;
+    (check_env_push_diag(env, diag_error(E_REC_FOLD_MISSING_MEMBER, span, msg)), #none)
+  } else { (env, asg) }
+}
+
+/// Matches supplied `.fold` arguments to ordered SCC [members].
+match_member_algebras(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  span: Span,
+  members: [MemberSlot],
+  call_args: [ResolvedCallArg],
+) -> (CheckEnv, [int] | #none) = if members.len == 1 {
+  m0 = members[0] else #outOfBounds -> MemberSlot(def_id: #none, name: #none);
+  match_single_member(env, inputs, span, m0, call_args)
+} else {
+  init_asg = loop i {
+    initial .out: [int] = [];
+    while i < members.len;
+    out' = out.push(-1);
+  }.out;
+  def_a = ResolvedCallArg(label: #none, ty: env.arena.never, span:);
+  st = loop i {
+    initial .e = env;
+    initial .asg = init_asg;
+    initial .ok = true;
+    while ok && i < call_args.len;
+    arg = call_args[i] else #outOfBounds -> def_a;
+    match arg.label {
+      #none -> {
+        msg = "mutually recursive `.fold` requires one named algebra per SCC member";
+        e' = check_env_push_diag(e, diag_error(E_REC_FOLD_MISSING_MEMBER, arg.span, msg));
+        ok' = false;
+      },
+      lbl -> {
+        slot = loop k {
+          initial .hit = -1;
+          while hit < 0 && k < members.len;
+          m_ok = match members[k] {
+            #outOfBounds -> false,
+            m -> match m.name { #none -> false, mn -> mn.raw == lbl.raw },
+          };
+          if m_ok {
+            hit' = k;
+          };
+        }.hit;
+        if slot < 0 {
+          lname = sym_or(inputs, lbl, "?");
+          msg = "unknown recursive group member `" ++ lname ++ "` in `.fold`";
+          e' = check_env_push_diag(e, diag_error(E_REC_FOLD_MISSING_MEMBER, arg.span, msg));
+          ok' = false;
+        } else if (asg[slot] else #outOfBounds -> -1) >= 0 {
+          lname = sym_or(inputs, lbl, "?");
+          msg = "duplicate fold algebra supplied for recursive member `" ++ lname ++ "`";
+          e' = check_env_push_diag(e, diag_error(E_REC_FOLD_MISSING_MEMBER, arg.span, msg));
+          ok' = false;
+        } else {
+          asg' = set_int(asg, slot, i);
+        };
+      },
+    };
+  };
+  if !st.ok then (st.e, #none) else check_missing_member_algs(st.e, inputs, span, members, st.asg)
+};
+
+/// Extracts unary `(param_ty, ret_ty)` signatures for every matched algebra argument.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [members]: Ordered SCC members.
+/// - [call_args]: Supplied algebra arguments.
+/// - [matched]: Matched argument indices.
+///
+/// ## Returns
+/// Pair `(updated_env, [ExtractedAlg] | #none)`.
+extract_all_algebras(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  members: [MemberSlot],
+  call_args: [ResolvedCallArg],
+  matched: [int],
+) -> (CheckEnv, [ExtractedAlg] | #none) {
+  st = loop i {
+    initial .e = env;
+    initial .out: [ExtractedAlg] = [];
+    initial .ok = true;
+    while ok && i < members.len;
+    m = members[i] else #outOfBounds -> MemberSlot(def_id: #none, name: #none);
+    arg_idx = matched[i] else #outOfBounds -> 0;
+    match call_args[arg_idx] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      arg -> {
+        r_aa = extract_atoms(e.arena, arg.ty);
+        r_pa = without_atoms(r_aa.arena, arg.ty);
+        arms = collect_arrow_arms(r_pa.arena, r_pa.id);
+        ea: [TypeId] = [];
+        un = loop k {
+          initial .ps: [TypeId] = [];
+          initial .rs: [TypeId] = [];
+          while k < arms.len;
+          (aparams, aret) = arms[k] else #outOfBounds -> (ea, r_pa.arena.never);
+          if aparams.len == 1 {
+            ps' = ps.push(aparams[0] else #outOfBounds -> r_pa.arena.never);
+            rs' = rs.push(aret);
+          };
+        };
+        if un.ps.len == 0 {
+          mname = sym_or(inputs, m.name, "recursive type");
+          fs = format_type(r_pa.arena, inputs.interner, r_pa.id.raw);
+          msg = "`.fold` algebra for `"
+            ++ mname
+            ++ "` must be a unary function `layer("
+            ++ mname
+            ++ ", R) -> R`, found `"
+            ++ fs
+            ++ "`";
+          e' = check_env_push_diag(
+            e with { arena = r_pa.arena },
+            diag_error(E_REC_FOLD_ALG_MISMATCH, arg.span, msg),
+          );
+          ok' = false;
+        } else {
+          rp = arena_union(r_pa.arena, un.ps);
+          rr = arena_union(rp.arena, un.rs);
+          (ar1, pure_ret, ret_atoms) = split_loose_atoms(rr.arena, rr.id);
+          e' = e with { arena = ar1 };
+          out' = out.push(
+            ExtractedAlg(
+              arg_idx:,
+              param_ty: rp.id,
+              ret_ty: rr.id,
+              pure_ret_ty: pure_ret,
+              alg_atoms: r_aa.id,
+              ret_atoms:,
+            ),
+          );
+        };
+      },
+    };
+  };
+  if st.ok then (st.e, st.out) else (st.e, #none)
+}

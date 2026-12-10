@@ -1,0 +1,433 @@
+//! Iterative statement-level dependency graph construction backing `check.gen.loop_fixpoint`.
+//!
+//! Mirrors: crates/zed-check/src/gen/loop_fixpoint_deps.rs
+
+import check.gen.boundary_expr.{push_expr_children};
+
+import check.gen.state.{LoopBodyState};
+
+import check.s3_core.lit_eval.{sort_dedup_ints};
+
+import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{NodeId};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.gen.{is_primed_name};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Statement-level dependency graph for SCC-topological loop carrier pre-convergence.
+///
+/// ## Fields
+/// - [stmts]: Active top-level loop body statements.
+/// - [stmt_reads_gen]: Generation-variable indices read per statement.
+/// - [stmt_writes_gen]: Generation-variable indices written per statement.
+/// - [stmt_reads_local]: Step-local symbols read per statement.
+/// - [stmt_defs_local]: Step-local symbols defined per statement.
+/// - [stmt_has_lookback]: True when statement contains a `::frames` lookback.
+/// - [whole_frame_stmts]: Indices of statements containing `::frames` lookbacks.
+/// - [stmt_updates]: Indices into `summary.gen_updates` belonging to each statement.
+/// - [var_updates]: Indices into `summary.gen_updates` targeting each generation variable.
+/// - [local_def_stmt]: Map `SymId.raw -> defining_stmt_idx`.
+/// - [consumers_of_var]: Statement indices reading each generation variable.
+/// - [consumers_of_stmt]: Statement indices reading locals defined by each statement.
+struct LoopDepGraph {
+  stmts: [StmtId],
+  stmt_reads_gen: [[int]],
+  stmt_writes_gen: [[int]],
+  stmt_reads_local: [[SymId]],
+  stmt_defs_local: [[SymId]],
+  stmt_has_lookback: [bool],
+  whole_frame_stmts: [int],
+  stmt_updates: [[int]],
+  var_updates: [[int]],
+  local_def_stmt: Map(int, int),
+  consumers_of_var: [[int]],
+  consumers_of_stmt: [[int]],
+}
+
+/// Pushes [val] into bucket `xs[idx]` (`RC=1` safe) avoiding duplicates when [dedup] is true.
+local push_bucket(xs: [[int]], idx: int, val: int, dedup: bool) -> [[int]] = if idx >= 0 && idx < xs.len {
+  er: [int] = [];
+  row = xs[idx] else #outOfBounds -> er;
+  dup = dedup
+    && loop i {
+      initial .h = false;
+      while !h && i < row.len;
+      h' = (row[i] else #outOfBounds -> -1) == val;
+    }.h;
+  if dup then xs else (xs.set(idx, row.push(val)) else #outOfBounds -> [])
+} else { xs };
+
+/// Filters top-level statements eligible for SCC pre-convergence and indexes local definitions.
+local collect_active_stmts(ast: AstArena, interner: StringInterner, stmts: [StmtId]) -> (
+  [StmtId],
+  Map(int, int),
+  [[SymId]],
+)
+  | #none {
+  es: [SymId] = [];
+  res = loop i {
+    initial .act: [StmtId] = [];
+    initial .ldef: Map(int, int) = Map();
+    initial .sdefs: [[SymId]] = [];
+    initial .ok = true;
+    while ok && i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> 0;
+    (act', ldef', sdefs', ok') = match arena_stmt(ast, sid) {
+      #none -> (act, ldef, sdefs, false),
+      #initial(_) -> (act, ldef, sdefs, ok),
+      #while(_) -> (act, ldef, sdefs, ok),
+      #until(_) -> (act, ldef, sdefs, ok),
+      #break -> (act, ldef, sdefs, ok),
+      #error -> (act, ldef, sdefs, ok),
+      #decl(_) -> (act, ldef, sdefs, false),
+      #indexedDef(_) -> (act, ldef, sdefs, false),
+      #return(_) -> (act, ldef, sdefs, false),
+      #bind(b) -> {
+        s_idx = act.len;
+        sub = loop j {
+          initial .lm = ldef;
+          initial .ds: [SymId] = [];
+          while j < b.targets.len;
+          (lm', ds') = match b.targets[j] {
+            #outOfBounds -> (lm, ds),
+            #name(sym) -> match is_primed_name(interner, sym) {
+              #none -> (lm.set(sym.raw, s_idx), ds.push(sym)),
+              _ -> (lm, ds),
+            },
+            _ -> (lm, ds),
+          };
+        };
+        (act.push(sid), sub.lm, sdefs.push(sub.ds), ok)
+      },
+      #push(_) -> (act.push(sid), ldef, sdefs.push(es), ok),
+      #emit(_) -> (act.push(sid), ldef, sdefs.push(es), ok),
+      #expr(_) -> (act.push(sid), ldef, sdefs.push(es), ok),
+    };
+  };
+  if res.ok && res.act.len > 0 then (res.act, res.ldef, res.sdefs) else #none
+}
+
+/// Steps one statement inside [scan_stmt_deps].
+local step_scan_dep_stmt(ast: AstArena, sid: StmtId, ew: [ExprId]) -> ([ExprId], bool) = match arena_stmt(
+  ast,
+  sid,
+) {
+  #bind(b) -> (ew.push(b.value), true),
+  #expr(v) -> (ew.push(v), true),
+  #push(p) -> (ew.push(p.value) ++ p.target.keys, true),
+  #decl(_) -> (ew, false),
+  #indexedDef(_) -> (ew, false),
+  #return(_) -> (ew, false),
+  _ -> (ew, true),
+};
+
+/// Scans one top-level statement subtree for gen/local reads, lookbacks, and stmt/expr ownership.
+local scan_stmt_deps(
+  ast: AstArena,
+  interner: StringInterner,
+  root_sid: StmtId,
+  top_idx: int,
+  gen_idx: Map(int, int),
+  local_def_stmt: Map(int, int),
+  stmt_to_top: Map(int, int),
+  expr_to_top: Map(int, int),
+) -> ([int], [SymId], bool, Map(int, int), Map(int, int)) | #none {
+  es: [StmtId] = [];
+  ee: [ExprId] = [];
+  res = loop {
+    initial sw: [StmtId] = [root_sid];
+    initial ew: [ExprId] = [];
+    initial .rg: [int] = [];
+    initial .rl: [SymId] = [];
+    initial .lb = false;
+    initial seen_g: Set(int) = Set();
+    initial seen_l: Set(int) = Set();
+    initial .s2t = stmt_to_top;
+    initial .e2t = expr_to_top;
+    initial .ok = true;
+    while ok && (sw.len > 0 || ew.len > 0);
+    if sw.len > 0 {
+      (srest, sid) = sw.pop() else #empty -> (es, 0);
+      s2t' = s2t.set(sid, top_idx);
+      sw' = srest;
+      (ew1, ok1) = step_scan_dep_stmt(ast, sid, ew);
+      ew' = ew1;
+      ok' = ok1;
+    } else {
+      (erest, eid) = ew.pop() else #empty -> (ee, 0);
+      e2t' = e2t.set(eid, top_idx);
+      match arena_expr(ast, eid) {
+        #none -> {
+          ew' = erest;
+        },
+        #loop(_) -> {
+          ok' = false;
+          ew' = erest;
+        },
+        #name(sym) -> {
+          ew' = erest;
+          (seen_g', rg') = match gen_idx.get(sym.raw) {
+            #notFound -> (seen_g, rg),
+            vi -> if !seen_g.contains(vi) then (seen_g.insert(vi), rg.push(vi)) else (seen_g, rg),
+          };
+          if local_def_stmt.contains(sym.raw) && !seen_l.contains(sym.raw) {
+            seen_l' = seen_l.insert(sym.raw);
+            rl' = rl.push(sym);
+          };
+        },
+        #readFacet(rf) -> {
+          if match interner_resolve(interner, rf.facet) { #none -> false, n -> n == "frames" } {
+            lb' = true;
+          };
+          ew' = erest.push(rf.receiver);
+        },
+        #block(blk) -> {
+          ew' = match blk.tail { #none -> erest, t -> erest.push(t) };
+          sw' = sw ++ blk.stmts;
+        },
+        other -> {
+          ew' = push_expr_children(ast, other, erest);
+        },
+      };
+    };
+  };
+  if res.ok then (sort_dedup_ints(res.rg), res.rl, res.lb, res.s2t, res.e2t) else #none
+}
+
+/// Allocates [n] empty `[int]` buckets.
+local empty_buckets(n: int) -> [[int]] {
+  ei: [int] = [];
+  loop i {
+    initial .out: [[int]] = [];
+    while i < n;
+    out' = out.push(ei);
+  }.out
+}
+
+/// Maps `state.summary.gen_updates` onto statement/var ownership buckets.
+local map_dep_updates(
+  state: LoopBodyState,
+  n_stmts: int,
+  n_vars: int,
+  gen_idx: Map(int, int),
+  s2t: Map(int, int),
+  e2t: Map(int, int),
+) -> ([[int]], [[int]], [[int]]) | #none {
+  upds = loop u_idx {
+    initial .swg = empty_buckets(n_stmts);
+    initial .su = empty_buckets(n_stmts);
+    initial .vu = empty_buckets(n_vars);
+    initial .ok = true;
+    while ok && u_idx < state.summary.gen_updates.len;
+    (swg', su', vu', ok') = match state.summary.gen_updates[u_idx] {
+      #outOfBounds -> (swg, su, vu, ok),
+      upd -> {
+        top_opt: int | #none = match upd.stmt {
+          #none -> match upd.expr { #none -> #none, e -> match e2t.get(e) { #notFound -> #none, t -> t } },
+          s -> match s2t.get(s) {
+            #notFound -> match upd.expr {
+              #none -> #none,
+              e -> match e2t.get(e) { #notFound -> #none, t -> t },
+            },
+            t -> t,
+          },
+        };
+        match top_opt {
+          #none -> (swg, su, vu, false),
+          top -> {
+            su1 = push_bucket(su, top, u_idx, false);
+            match upd.base_sym {
+              #none -> (swg, su1, vu, ok),
+              base -> match gen_idx.get(base.raw) {
+                #notFound -> (swg, su1, vu, ok),
+                vi -> (push_bucket(swg, top, vi, true), su1, push_bucket(vu, vi, u_idx, false), ok),
+              },
+            }
+          },
+        }
+      },
+    };
+  };
+  if upds.ok then (upds.swg, upds.su, upds.vu) else #none
+}
+
+/// Builds reverse consumer adjacency lists `(consumers_of_var, consumers_of_stmt)`.
+local build_dep_consumers(
+  n_stmts: int,
+  n_vars: int,
+  rg: [[int]],
+  rl: [[SymId]],
+  local_def_stmt: Map(int, int),
+) -> ([[int]], [[int]]) {
+  ei: [int] = [];
+  esym: [SymId] = [];
+  cons = loop s_idx {
+    initial .cv = empty_buckets(n_vars);
+    initial .cs = empty_buckets(n_stmts);
+    while s_idx < n_stmts;
+    rgs = rg[s_idx] else #outOfBounds -> ei;
+    cv' = loop j {
+      initial .c = cv;
+      while j < rgs.len;
+      c' = push_bucket(c, rgs[j] else #outOfBounds -> -1, s_idx, false);
+    }.c;
+    rls = rl[s_idx] else #outOfBounds -> esym;
+    cs' = loop j {
+      initial .c = cs;
+      while j < rls.len;
+      lsym = rls[j] else #outOfBounds -> SymId(raw: -1);
+      c' = match local_def_stmt.get(lsym.raw) {
+        #notFound -> c,
+        def_s -> if def_s != s_idx then push_bucket(c, def_s, s_idx, true) else c,
+      };
+    }.c;
+  };
+  (cons.cv, cons.cs)
+}
+
+/// Builds the statement-level [LoopDepGraph] for [state], or `#none` when ineligible.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [state]: Active `LoopBodyState`.
+///
+/// ## Returns
+/// [LoopDepGraph] or `#none`.
+build_loop_dep_graph(ast: AstArena, interner: StringInterner, state: LoopBodyState) -> LoopDepGraph
+  | #none = match arena_expr(ast, state.body) {
+  #block(blk) -> match blk.tail {
+    #none -> match collect_active_stmts(ast, interner, blk.stmts) {
+      #none -> #none,
+      triple -> {
+        (active_stmts, local_def_stmt, stmt_defs_local) = triple;
+        n_stmts = active_stmts.len;
+        n_vars = state.summary.gen_vars.len;
+        gen_idx = loop i {
+          initial .m: Map(int, int) = Map();
+          while i < n_vars;
+          m' = m.set((state.summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1)).raw, i);
+        }.m;
+        scanned = loop s_idx {
+          initial .rg: [[int]] = [];
+          initial .rl: [[SymId]] = [];
+          initial .hlb: [bool] = [];
+          initial .wfs: [int] = [];
+          initial .s2t: Map(int, int) = Map();
+          initial .e2t: Map(int, int) = Map();
+          initial .ok = true;
+          while ok && s_idx < n_stmts;
+          sid = active_stmts[s_idx] else #outOfBounds -> 0;
+          match scan_stmt_deps(ast, interner, sid, s_idx, gen_idx, local_def_stmt, s2t, e2t) {
+            #none -> {
+              ok' = false;
+            },
+            res5 -> {
+              (g1, l1, lb1, st1, et1) = res5;
+              rg' = rg.push(g1);
+              rl' = rl.push(l1);
+              hlb' = hlb.push(lb1);
+              wfs' = if lb1 then wfs.push(s_idx) else wfs;
+              s2t' = st1;
+              e2t' = et1;
+            },
+          };
+        };
+        if !scanned.ok { #none } else {
+          match map_dep_updates(state, n_stmts, n_vars, gen_idx, scanned.s2t, scanned.e2t) {
+            #none -> #none,
+            u3 -> {
+              (swg, su, vu) = u3;
+              (cv, cs) = build_dep_consumers(n_stmts, n_vars, scanned.rg, scanned.rl, local_def_stmt);
+              LoopDepGraph(
+                stmts: active_stmts,
+                stmt_reads_gen: scanned.rg,
+                stmt_writes_gen: swg,
+                stmt_reads_local: scanned.rl,
+                stmt_defs_local:,
+                stmt_has_lookback: scanned.hlb,
+                whole_frame_stmts: scanned.wfs,
+                stmt_updates: su,
+                var_updates: vu,
+                local_def_stmt:,
+                consumers_of_var: cv,
+                consumers_of_stmt: cs,
+              )
+            },
+          }
+        }
+      },
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Builds the producer-first `DiGraph` over `(stmts | gen_vars | optional frame hub)` for Tarjan SCC.
+///
+/// ## Params
+/// - [dep]: Built [LoopDepGraph].
+/// - [state]: Active `LoopBodyState`.
+///
+/// ## Returns
+/// CSR `DiGraph`.
+build_scc_digraph(dep: LoopDepGraph, state: LoopBodyState) -> DiGraph {
+  n_stmts = dep.stmts.len;
+  n_vars = state.summary.gen_vars.len;
+  has_hub = dep.whole_frame_stmts.len > 0;
+  ei: [int] = [];
+  es: [SymId] = [];
+  b1 = loop s_idx {
+    initial .b = digraph_builder_with_nodes(n_stmts + n_vars + (if has_hub then 1 else 0));
+    while s_idx < n_stmts;
+    sn = NodeId(raw: s_idx);
+    rgs = dep.stmt_reads_gen[s_idx] else #outOfBounds -> ei;
+    ba = loop j {
+      initial .bb = b;
+      while j < rgs.len;
+      vi = rgs[j] else #outOfBounds -> 0;
+      bb' = digraph_builder_add_edge(bb, sn, NodeId(raw: n_stmts + vi));
+    }.bb;
+    rls = dep.stmt_reads_local[s_idx] else #outOfBounds -> es;
+    bb2 = loop j {
+      initial .bb = ba;
+      while j < rls.len;
+      lsym = rls[j] else #outOfBounds -> SymId(raw: -1);
+      bb' = match dep.local_def_stmt.get(lsym.raw) {
+        #notFound -> bb,
+        ds -> if ds != s_idx then digraph_builder_add_edge(bb, sn, NodeId(raw: ds)) else bb,
+      };
+    }.bb;
+    wgs = dep.stmt_writes_gen[s_idx] else #outOfBounds -> ei;
+    b' = loop j {
+      initial .bb = bb2;
+      while j < wgs.len;
+      vi = wgs[j] else #outOfBounds -> 0;
+      gv = state.summary.gen_vars[vi] else #outOfBounds -> SymId(raw: -1);
+      bb' = if !state.declared_var_tys.contains(gv.raw) {
+        digraph_builder_add_edge(bb, NodeId(raw: n_stmts + vi), sn)
+      } else { bb };
+    }.bb;
+  }.b;
+  b2 = if !has_hub { b1 } else {
+    hub = NodeId(raw: n_stmts + n_vars);
+    ba = loop vi {
+      initial .bb = b1;
+      while vi < n_vars;
+      bb' = digraph_builder_add_edge(bb, hub, NodeId(raw: n_stmts + vi));
+    }.bb;
+    loop j {
+      initial .bb = ba;
+      while j < dep.whole_frame_stmts.len;
+      s_idx = dep.whole_frame_stmts[j] else #outOfBounds -> 0;
+      bb' = digraph_builder_add_edge(bb, NodeId(raw: s_idx), hub);
+    }.bb
+  };
+  digraph_builder_build(b2)
+}

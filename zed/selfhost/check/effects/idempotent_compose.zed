@@ -1,0 +1,279 @@
+//! Fail-closed sequential `idempotentWrite` multi-write disjointness checker (`design/05-09 §2.2`).
+//!
+//! Companion helper module to `effects.idempotent`.
+//!
+//! Mirrors: crates/zed-check/src/effects/idempotent.rs
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import hash.digest.{Digest, digest_eq};
+
+import span.types.{Span, span_synthetic};
+
+/// Three-way algebraic effect classification for external writes (`design/05-09 §2.1`).
+///
+/// ## Variants
+/// - [#pure]: No external write (`0 == 1 == 2`).
+/// - [#idempotentWrite]: External write satisfying `0 != 1` and `1 == 2 == k` (`k >= 1`).
+/// - [#nonIdempotentWrite]: External write where `0 != 1 != 2` (default fail-closed class).
+type WriteIdempotency = #pure | #idempotentWrite | #nonIdempotentWrite;
+
+/// Structured explanation for why `idempotent_write` is `true` or `false`.
+///
+/// ## Variants
+/// - [#pureVacuous]: Zero external writes (`writesExternal == false`).
+/// - [#singleIdempotentCall]: Single `idempotentWrite == true` call with deterministic arguments.
+/// - [#resourceCloseDefault]: `ResourceSpec::close` hook (idempotent by default via `closed` latch).
+/// - [#disjointKeyIdempotentWrites]: Multiple idempotent writes targeting statically disjoint keys/ports.
+/// - [#explicitIdempotentContract]: Explicit verified `@idempotent` port contract.
+/// - [#nonIdempotentWriteCall]: Reaches a non-idempotent external write (`op_name`).
+/// - [#readModifyWriteSelfInterference]: Read-modify-write self-interference on `port`.
+/// - [#overlappingWriteOrderConflict]: Non-disjoint conflicting writes on `port`.
+/// - [#nonDeterministicArguments]: Idempotent op received non-deterministic arguments (`op_name`).
+/// - [#unknownConservativeDefault]: Fail-closed conservative default when no idempotency proof is present.
+type IdempotencyReason = #pureVacuous
+  | #singleIdempotentCall
+  | #resourceCloseDefault
+  | #disjointKeyIdempotentWrites
+  | #explicitIdempotentContract
+  | #nonIdempotentWriteCall(Utf8String)
+  | #readModifyWriteSelfInterference(Utf8String)
+  | #overlappingWriteOrderConflict(Utf8String)
+  | #nonDeterministicArguments(Utf8String)
+  | #unknownConservativeDefault;
+
+/// Compiler-inferred `idempotentWrite` effect summary (`design/05-09 §§2, 4.8`).
+///
+/// ## Fields
+/// - [writes_external]: `true` iff this expression or function mutates external state.
+/// - [idempotent_write]: `true` iff `1 == 2` (vacuously `true` when pure).
+/// - [reason]: Machine-readable [IdempotencyReason].
+struct IdempotentWriteSummary { writes_external: bool, idempotent_write: bool, reason: IdempotencyReason }
+
+/// Static descriptor for one external effect site in a sequential composition.
+///
+/// ## Fields
+/// - [op_name]: Operation label.
+/// - [port_id]: Stable port identifier grouping writes/reads to the same port.
+/// - [key_expr_id]: Optional statically resolved key identity.
+/// - [arg_digest]: Optional deterministic 32-byte digest of arguments.
+/// - [is_read]: `true` iff operation reads external state.
+/// - [is_order_independent_read]: `true` iff read is statically `orderIndependentRead`.
+/// - [is_write]: `true` iff operation mutates external state.
+/// - [op_idempotent_write]: `true` iff this individual write satisfies `idempotentWrite == true`.
+/// - [is_resource_close]: `true` iff this operation is `ResourceSpec::close`.
+/// - [args_depend_on_prior_read]: `true` iff arguments depend on a prior order-dependent read.
+/// - [args_deterministic]: `true` iff operation arguments are statically deterministic.
+/// - [has_distinct_keys_proof]: `true` iff `#distinctKeys` proves keys on this port do not alias.
+/// - [has_verified_idempotent_contract]: `true` iff an explicit verified `@idempotent` contract applies.
+/// - [span]: Source span of the operation site.
+struct EffectOpNode {
+  op_name: Utf8String,
+  port_id: int,
+  key_expr_id: int | #none,
+  arg_digest: Digest | #none,
+  is_read: bool,
+  is_order_independent_read: bool,
+  is_write: bool,
+  op_idempotent_write: bool,
+  is_resource_close: bool,
+  args_depend_on_prior_read: bool,
+  args_deterministic: bool,
+  has_distinct_keys_proof: bool,
+  has_verified_idempotent_contract: bool,
+  span: Span,
+}
+
+/// Per-port multi-write tracking record.
+local struct PortWriteState {
+  all_distinct_keys: bool,
+  first_key: int | #none,
+  first_op: Utf8String,
+  first_arg: Digest | #none,
+  multiple_distinct: bool,
+}
+
+/// Optional digest equality requiring both digests to be present and equal.
+local opt_digest_some_eq(a: Digest | #none, b: Digest | #none) -> bool = match a {
+  #none -> false,
+  da -> match b { #none -> false, db -> digest_eq(da, db) },
+};
+
+/// Optional integer equality.
+local opt_int_eq(a: int | #none, b: int | #none) -> bool = match a {
+  #none -> match b { #none -> true, _ -> false },
+  va -> match b { #none -> false, vb -> va == vb },
+};
+
+/// Builds a fail-closed overlapping-write conflict summary for [port_id].
+local overlapping_conflict(port_id: int) -> IdempotentWriteSummary = IdempotentWriteSummary(
+  writes_external: true,
+  idempotent_write: false,
+  reason: #overlappingWriteOrderConflict("port#" ++ int_to_dec(port_id)),
+);
+
+/// Returns `true` when [w] is an exact identical duplicate of the single recorded write [ps].
+local is_identical_single_dup(ps: PortWriteState, w: EffectOpNode) -> bool = !ps.multiple_distinct
+  && opt_int_eq(ps.first_key, w.key_expr_id)
+  && ps.first_op == w.op_name
+  && opt_digest_some_eq(ps.first_arg, w.arg_digest);
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[int]`.
+local set_int_at(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Flat `O(1)` open-addressed table mapping `(port_id, key_expr_id) -> ops_index` (`-1` = empty).
+local struct FlatKeyTab { ports: [int], keys: [int], vals: [int], mask: int }
+
+/// Allocates a [FlatKeyTab] sized to a power of two `>= max(4, n * 2)` (`load <= 0.5`).
+local flat_key_tab_new(n: int) -> FlatKeyTab {
+  cap = loop {
+    initial .c = 4;
+    while c < n * 2;
+    c' = c * 2;
+  }.c;
+  res = loop i {
+    initial .ps: [int] = [];
+    initial .ks: [int] = [];
+    initial .vs: [int] = [];
+    while i < cap;
+    ps' = ps.push(0);
+    ks' = ks.push(0);
+    vs' = vs.push(-1);
+  };
+  FlatKeyTab(ports: res.ps, keys: res.ks, vals: res.vs, mask: cap - 1)
+}
+
+/// Computes non-negative probe start slot for `(port_id, key_id)` modulo `mask + 1`.
+local flat_key_slot(port_id: int, key_id: int, mask: int) -> int {
+  h = bitXor(port_id * 2246822519, key_id * 2654435761);
+  bitAnd(bitXor(h, shr(h, 16)), mask)
+}
+
+/// Probes [tab] for `(port_id, key_id)`, returning `(slot, existing_op_idx_or_neg1)`.
+local flat_key_probe(tab: FlatKeyTab, port_id: int, key_id: int) -> (int, int) {
+  start = flat_key_slot(port_id, key_id, tab.mask);
+  st = loop step {
+    initial .slot = start;
+    initial .found = -1;
+    initial done = false;
+    while !done && step <= tab.mask;
+    cur = tab.vals[slot] else #outOfBounds -> -1;
+    if cur < 0 {
+      done' = true;
+    } else if (tab.ports[slot] else #outOfBounds -> 0) == port_id
+      && (tab.keys[slot] else #outOfBounds -> 0) == key_id {
+      found' = cur;
+      done' = true;
+    } else {
+      slot' = bitAnd(slot + 1, tab.mask);
+    };
+  };
+  (st.slot, st.found)
+}
+
+/// Inserts `(port_id, key_id) -> op_idx` at empty [slot] (`RC=1` in-place reuse).
+local flat_key_insert(
+  tab: FlatKeyTab,
+  slot: int,
+  port_id: int,
+  key_id: int,
+  op_idx: int,
+) -> FlatKeyTab = FlatKeyTab(
+  ports: set_int_at(tab.ports, slot, port_id),
+  keys: set_int_at(tab.keys, slot, key_id),
+  vals: set_int_at(tab.vals, slot, op_idx),
+  mask: tab.mask,
+);
+
+/// Empty fallback `EffectOpNode` hoisted outside loops.
+local dummy_effect_op() -> EffectOpNode = EffectOpNode(
+  op_name: "",
+  port_id: 0,
+  key_expr_id: #none,
+  arg_digest: #none,
+  is_read: false,
+  is_write: false,
+  is_order_independent_read: false,
+  op_idempotent_write: false,
+  args_deterministic: false,
+  args_depend_on_prior_read: false,
+  has_distinct_keys_proof: false,
+  has_verified_idempotent_contract: false,
+  is_resource_close: false,
+  span: span_synthetic(),
+);
+
+/// Checks multi-write disjointness across [write_indices] in `$O(|\text{write\_indices}|)`.
+///
+/// ## Params
+/// - [ops]: Full effect op sequence.
+/// - [write_indices]: Indices of write ops in [ops].
+///
+/// ## Returns
+/// Composed [IdempotentWriteSummary].
+check_multi_write_disjointness(ops: [EffectOpNode], write_indices: [int]) -> IdempotentWriteSummary {
+  dflt_op = dummy_effect_op();
+  st = loop i {
+    initial port_state: Map(int, PortWriteState) = Map();
+    initial seen_keys = flat_key_tab_new(write_indices.len);
+    initial .conflict: IdempotentWriteSummary | #none = #none;
+    while i < write_indices.len && match conflict { #none -> true, _ -> false };
+    wi = write_indices[i] else #outOfBounds -> 0;
+    if wi >= 0 && wi < ops.len {
+      w = ops[wi] else #outOfBounds -> dflt_op;
+      match port_state.get(w.port_id) {
+        #notFound -> {
+          dk = w.has_distinct_keys_proof && match w.key_expr_id { #none -> false, _ -> true };
+          seen_keys' = match w.key_expr_id {
+            #none -> seen_keys,
+            k -> if dk {
+              (sl, _) = flat_key_probe(seen_keys, w.port_id, k);
+              flat_key_insert(seen_keys, sl, w.port_id, k, wi)
+            } else { seen_keys },
+          };
+          port_state' = port_state.set(
+            w.port_id,
+            PortWriteState(
+              all_distinct_keys: dk,
+              first_key: w.key_expr_id,
+              first_op: w.op_name,
+              first_arg: w.arg_digest,
+              multiple_distinct: false,
+            ),
+          );
+        },
+        ps -> match w.key_expr_id {
+          #none -> if !is_identical_single_dup(ps, w) {
+            conflict' = overlapping_conflict(w.port_id);
+          },
+          k -> if ps.all_distinct_keys && w.has_distinct_keys_proof {
+            (sl, prev_wi) = flat_key_probe(seen_keys, w.port_id, k);
+            if prev_wi < 0 {
+              seen_keys' = flat_key_insert(seen_keys, sl, w.port_id, k, wi);
+              if !ps.multiple_distinct {
+                port_state' = port_state.set(w.port_id, ps with { multiple_distinct = true });
+              };
+            } else {
+              prev_op = ops[prev_wi] else #outOfBounds -> dflt_op;
+              if !(prev_op.op_name == w.op_name && opt_digest_some_eq(prev_op.arg_digest, w.arg_digest)) {
+                conflict' = overlapping_conflict(w.port_id);
+              };
+            };
+          } else if !is_identical_single_dup(ps, w) {
+            conflict' = overlapping_conflict(w.port_id);
+          },
+        },
+      };
+    };
+  };
+  match st.conflict {
+    #none -> IdempotentWriteSummary(
+      writes_external: true,
+      idempotent_write: true,
+      reason: #disjointKeyIdempotentWrites,
+    ),
+    c -> c,
+  }
+}

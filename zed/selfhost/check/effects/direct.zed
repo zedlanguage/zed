@@ -1,0 +1,392 @@
+//! Direct external-effect classification unified with `s3_core.ports_types` (`design/03-06 §6.1`), including
+//! Wave-0 commit `755139807` pure recursive/union record field-read checking.
+//!
+//! Mirrors: crates/zed-check/src/effects/direct.rs
+
+import check.effects.direct_pure.{
+  builtin_call_effect_detail,
+  is_builtin_or_unresolved_callee,
+  is_known_pure_record_type,
+  is_pure_hof_combinator,
+};
+
+import check.effects.graph_types.{GraphBuild, gb_classify_ast_type_is_port_struct};
+
+import check.effects.port_policy.{
+  DirectEffectDetail,
+  detail_pure,
+  detail_reads_order_dep,
+  detail_reads_order_indep,
+  detail_writes_non_keypath,
+  is_clock_name,
+};
+
+import check.effects.types.{ExternalEffects, eff_from_port_direction};
+
+import check.effects.walk.{is_primed_loop_push};
+
+import check.s3_core.env.{check_env_expr_ty, rv_def, rv_expr_resolution};
+
+import check.s3_core.ports_types.{PortDirection};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+/// Classifies an AST type annotation as external port struct (`true`), pure record (`false`), or `#none`.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [ty_id]: AST `TypeId`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `bool | #none`.
+classify_ast_type_is_port_struct(ast: AstArena, ty_id: TypeId, interner: StringInterner) -> bool
+  | #none = gb_classify_ast_type_is_port_struct(ast, ty_id, interner);
+
+/// Extracts declared `PortDirection` from an `Expr::WithFacet` chain (`store`, `inStream`, `pull`,
+/// `outStream`).
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [root]: Expression handle.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `PortDirection | #none`.
+extract_bound_port_direction(ast: AstArena, root: ExprId, interner: StringInterner) -> PortDirection
+  | #none = loop {
+  initial cur = root;
+  initial .found: PortDirection | #none = #none;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #withFacet(wf) -> {
+      d_opt: PortDirection | #none = match interner_resolve(interner, wf.facet) {
+        #none -> #none,
+        n -> if n == "store" { #store } else if n == "inStream" { #inStream } else if n == "pull" {
+          #pull
+        } else if n == "outStream" { #outStream } else { #none },
+      };
+      match d_opt {
+        #none -> {
+          cur' = wf.base;
+        },
+        d -> {
+          found' = d;
+          done' = true;
+        },
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.found;
+
+/// Re-exports primed loop-push detection from `effects.walk`.
+///
+/// ## Params
+/// - [target]: Push target AST node.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `true` iff primed loop-generation push.
+direct_is_primed_loop_push(target: PushTarget, interner: StringInterner) -> bool = is_primed_loop_push(
+  target,
+  interner,
+);
+
+/// Returns `true` when [callee] is a prelude/unresolved call to a pure HOF combinator.
+///
+/// ## Params
+/// - [gb]: Active `GraphBuild`.
+/// - [callee]: Callee expression handle.
+///
+/// ## Returns
+/// `true` iff pure HOF call expression.
+is_hof_call_expr(gb: GraphBuild, callee: ExprId) -> bool = match arena_expr(gb.ast, callee) {
+  #name(sym) -> is_builtin_or_unresolved_callee(gb.resolved, callee)
+    && match interner_resolve(gb.interner, sym) { #none -> false, n -> is_pure_hof_combinator(n) },
+  _ -> false,
+};
+
+/// Resolves `(DefId, PortDirection)` for expression [eid] if bound as a port.
+local expr_port_def_and_dir(gb: GraphBuild, eid: ExprId) -> (DefId, PortDirection)
+  | #none = match rv_expr_resolution(gb.resolved, eid) {
+  #resSingle(def_id) -> match gb.port_dirs.get(def_id.raw) { #notFound -> #none, dir -> (def_id, dir) },
+  _ -> #none,
+};
+
+/// Maps a bound port interaction into `DirectEffectDetail`.
+local port_interaction_detail(
+  gb: GraphBuild,
+  def_id: DefId,
+  dir: PortDirection,
+  is_write: bool,
+) -> DirectEffectDetail {
+  eff = eff_from_port_direction(dir, is_write);
+  commute = gb.port_commutes.get(def_id.raw) else #notFound -> #none;
+  is_clk = match rv_def(gb.resolved, def_id) {
+    #none -> false,
+    d -> match interner_resolve(gb.interner, d.name) { #none -> false, n -> is_clock_name(n) },
+  };
+  reads_od = eff.reads_external && (is_clk || !gb.order_independent_ports.contains(def_id.raw));
+  writes_nkp = eff.writes_external && match commute { #all -> false, #keypath -> false, _ -> true };
+  DirectEffectDetail(effects: eff, reads_order_dep: reads_od, writes_non_keypath: writes_nkp)
+}
+
+/// Direct external effects of a `receiver.method(...)` call on a scoped port/store.
+///
+/// ## Params
+/// - [gb]: Active `GraphBuild`.
+/// - [receiver]: Receiver expression handle.
+/// - [method]: Method name symbol.
+///
+/// ## Returns
+/// `DirectEffectDetail`.
+direct_method_detail(gb: GraphBuild, receiver: ExprId, method: SymId) -> DirectEffectDetail {
+  mname = interner_resolve(gb.interner, method) else #none -> "";
+  match expr_port_def_and_dir(gb, receiver) {
+    #none -> if is_builtin_or_unresolved_callee(gb.resolved, receiver) {
+      is_store_root = match arena_expr(gb.ast, receiver) {
+        #name(s) -> match interner_resolve(gb.interner, s) {
+          #none -> false,
+          n -> n == "store" || n == "db" || n == "fs",
+        },
+        _ -> false,
+      };
+      if !is_store_root { detail_pure() } else if mname == "commit"
+        || mname == "rollback"
+        || mname == "storeWrite"
+        || mname == "storeDelete"
+        || mname == "write" { detail_writes_non_keypath() } else if mname == "read"
+        || mname == "get"
+        || mname == "load"
+        || mname == "storeRead" { detail_reads_order_dep() } else { detail_pure() }
+    } else { detail_pure() },
+    pair -> {
+      (def_id, dir) = pair;
+      is_w = mname == "set"
+        || mname == "put"
+        || mname == "insert"
+        || mname == "delete"
+        || mname == "remove"
+        || mname == "commit"
+        || mname == "rollback"
+        || mname == "write"
+        || mname == "push"
+        || mname == "send";
+      port_interaction_detail(gb, def_id, dir, is_w)
+    },
+  }
+}
+
+/// Direct external read effects of a field access (`m.stdin`, `m.env`, `m.args`, etc.).
+///
+/// Preserves exact Wave-0 commit `755139807` semantics via `is_known_pure_record_type`.
+///
+/// ## Params
+/// - [gb]: Active `GraphBuild`.
+/// - [receiver]: Receiver expression handle.
+/// - [field]: Field name symbol.
+///
+/// ## Returns
+/// `DirectEffectDetail`.
+direct_field_read_detail(
+  gb: GraphBuild,
+  receiver: ExprId,
+  field: SymId,
+) -> DirectEffectDetail = match expr_port_def_and_dir(gb, receiver) {
+  #none -> {
+    fname = interner_resolve(gb.interner, field) else #none -> "";
+    is_port_field = fname == "stdin"
+      || fname == "env"
+      || fname == "signals"
+      || fname == "args"
+      || fname == "files"
+      || fname == "dir"
+      || fname == "clock";
+    if !is_port_field { detail_pure() } else {
+      detail = if fname == "args" || fname == "env" { detail_reads_order_indep() } else {
+        detail_reads_order_dep()
+      };
+      by_def: DirectEffectDetail | #none = match rv_expr_resolution(gb.resolved, receiver) {
+        #resSingle(def_id) -> if gb.port_struct_defs.contains(def_id.raw) {
+          detail
+        } else if gb.pure_struct_defs.contains(def_id.raw) { detail_pure() } else { #none },
+        _ -> #none,
+      };
+      match by_def {
+        #none -> match arena_expr(gb.ast, receiver) {
+          #record(_) -> detail_pure(),
+          _ -> match check_env_expr_ty(gb.env, receiver) {
+            #none -> detail,
+            rty -> if is_known_pure_record_type(gb.env.arena, rty) then detail_pure() else detail,
+          },
+        },
+        d -> d,
+      }
+    }
+  },
+  pair -> {
+    (def_id, dir) = pair;
+    port_interaction_detail(gb, def_id, dir, false)
+  },
+};
+
+/// Returns `true` when [receiver] chains back to an external root (`main`, `fs`, `m`, `store`, port struct).
+local is_external_root_receiver(gb: GraphBuild, receiver: ExprId) -> bool {
+  st = loop {
+    initial cur = receiver;
+    initial .out: bool | #none = #none;
+    while match out { #none -> true, _ -> false };
+    def_chk: bool | #none = match rv_expr_resolution(gb.resolved, cur) {
+      #resSingle(def_id) -> if gb.port_struct_defs.contains(def_id.raw) {
+        true
+      } else if gb.pure_struct_defs.contains(def_id.raw) { false } else { #none },
+      _ -> #none,
+    };
+    match def_chk {
+      #none -> match arena_expr(gb.ast, cur) {
+        #name(sym) -> {
+          ok = is_builtin_or_unresolved_callee(gb.resolved, cur)
+            && match interner_resolve(gb.interner, sym) {
+              #none -> false,
+              n -> n == "main" || n == "fs" || n == "m" || n == "store",
+            };
+          out' = ok;
+        },
+        #readFacet(rf) -> {
+          cur' = rf.receiver;
+        },
+        #field(f) -> {
+          cur' = f.receiver;
+        },
+        _ -> {
+          out' = false;
+        },
+      },
+      b -> {
+        out' = b;
+      },
+    };
+  };
+  match st.out { #none -> false, b -> b }
+}
+
+/// Direct external read effects of a facet read (`main::files`, `main::args`, `fs::dir`, etc.).
+///
+/// ## Params
+/// - [gb]: Active `GraphBuild`.
+/// - [receiver]: Receiver expression handle.
+/// - [facet]: Facet name symbol.
+///
+/// ## Returns
+/// `DirectEffectDetail`.
+direct_facet_read_detail(
+  gb: GraphBuild,
+  receiver: ExprId,
+  facet: SymId,
+) -> DirectEffectDetail = match expr_port_def_and_dir(gb, receiver) {
+  #none -> {
+    fname = interner_resolve(gb.interner, facet) else #none -> "";
+    is_ext = fname == "files"
+      || fname == "dir"
+      || fname == "args"
+      || fname == "bytes"
+      || fname == "env"
+      || fname == "stdin"
+      || fname == "clock";
+    if !is_ext || !is_external_root_receiver(gb, receiver) { detail_pure() } else if fname == "args"
+      || fname == "env" { detail_reads_order_indep() } else { detail_reads_order_dep() }
+  },
+  pair -> {
+    (def_id, dir) = pair;
+    port_interaction_detail(gb, def_id, dir, false)
+  },
+};
+
+/// Direct external read effects of reading a scoped bound port or indexing a port/store.
+///
+/// ## Params
+/// - [gb]: Active `GraphBuild`.
+/// - [expr_id]: Expression handle.
+///
+/// ## Returns
+/// `DirectEffectDetail`.
+direct_name_or_index_detail(gb: GraphBuild, expr_id: ExprId) -> DirectEffectDetail = match arena_expr(
+  gb.ast,
+  expr_id,
+) {
+  #name(_) -> match expr_port_def_and_dir(gb, expr_id) {
+    #none -> detail_pure(),
+    pair -> {
+      (def_id, dir) = pair;
+      match dir { #outStream -> detail_pure(), _ -> port_interaction_detail(gb, def_id, dir, false) }
+    },
+  },
+  #index(ix) -> match expr_port_def_and_dir(gb, ix.receiver) {
+    #none -> if is_builtin_or_unresolved_callee(gb.resolved, ix.receiver) {
+      match arena_expr(gb.ast, ix.receiver) {
+        #name(sym) -> match interner_resolve(gb.interner, sym) {
+          #none -> detail_pure(),
+          n -> if n == "env" { detail_reads_order_indep() } else if n == "fs" || n == "store" {
+            detail_reads_order_dep()
+          } else { detail_pure() },
+        },
+        _ -> detail_pure(),
+      }
+    } else { detail_pure() },
+    pair -> {
+      (def_id, dir) = pair;
+      match dir { #outStream -> detail_pure(), _ -> port_interaction_detail(gb, def_id, dir, false) }
+    },
+  },
+  _ -> detail_pure(),
+};
+
+/// Computes refined direct external-effect detail for a single expression [eid].
+///
+/// ## Params
+/// - [gb]: Active `GraphBuild`.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `DirectEffectDetail`.
+direct_expr_effect_detail(gb: GraphBuild, eid: ExprId) -> DirectEffectDetail = match arena_expr(gb.ast, eid) {
+  #call(c) -> match arena_expr(gb.ast, c.callee) {
+    #name(sym) -> if is_builtin_or_unresolved_callee(gb.resolved, c.callee) {
+      match interner_resolve(gb.interner, sym) { #none -> detail_pure(), n -> builtin_call_effect_detail(n) }
+    } else { detail_pure() },
+    _ -> detail_pure(),
+  },
+  #methodCall(mc) -> direct_method_detail(gb, mc.receiver, mc.method),
+  #mutMethodCall(mc) -> direct_method_detail(gb, mc.receiver, mc.method),
+  #field(f) -> direct_field_read_detail(gb, f.receiver, f.field),
+  #safeField(f) -> direct_field_read_detail(gb, f.receiver, f.field),
+  #readFacet(rf) -> direct_facet_read_detail(gb, rf.receiver, rf.facet),
+  #name(_) -> direct_name_or_index_detail(gb, eid),
+  #index(_) -> direct_name_or_index_detail(gb, eid),
+  _ -> detail_pure(),
+};
+
+/// Computes coarse direct `ExternalEffects` for a single expression [eid].
+///
+/// ## Params
+/// - [gb]: Active `GraphBuild`.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `ExternalEffects`.
+direct_expr_effect(gb: GraphBuild, eid: ExprId) -> ExternalEffects = direct_expr_effect_detail(
+  gb,
+  eid,
+).effects;

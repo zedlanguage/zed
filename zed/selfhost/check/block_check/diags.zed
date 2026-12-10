@@ -1,0 +1,482 @@
+//! Rich multi-line diagnostic builders and verified closed surface repairs for the six four-form block
+//! checker errors (`design/03-02 §2.1`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/diags.rs
+
+import check.block_check.types.{
+  BranchShape,
+  E_BRANCH_BINDING_MISMATCH,
+  E_BRANCH_SHAPE_MISMATCH,
+  E_DEAD_EFFECTLESS_BLOCK,
+  E_EMPTY_BLOCK_VALUE,
+  E_MULTIPLE_BARE_EXPRESSIONS,
+  E_UNMASKED_BLOCK_BINDING,
+  branch_shape_describe,
+};
+
+import check.s3_core.env.{CheckEnv, check_env_push_diag};
+
+import diag.model.{DiagDoc, Label, diag_error, diag_with_note, diag_with_repair, diag_with_secondary_label};
+
+import diag.repair.{RepairOption, TextEdit, repair_multi, repair_single, repair_with_safety};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_eq, span_new};
+
+/// Metadata for one unmasked/exposed binding conflicting with a bare return expression.
+///
+/// ## Fields
+/// - [name]: Bound symbol.
+/// - [stmt_span]: Statement byte span.
+/// - [can_prepend_local]: `true` when prepending `"local "` is syntactically valid.
+struct UnmaskedBindingInfo { name: SymId, stmt_span: Span, can_prepend_local: bool }
+
+/// Metadata for a bare (non-assignment) expression inside a block.
+///
+/// ## Fields
+/// - [expr_span]: Expression byte span.
+/// - [remove_span]: Full statement/tail removal span.
+/// - [can_prefix_discard]: `true` when prefixing `"_ = "` is syntactically valid.
+struct BareExprInfo { expr_span: Span, remove_span: Span, can_prefix_discard: bool }
+
+/// Sets the message of the primary label on [doc] (`labels[0]`).
+///
+/// ## Params
+/// - [doc]: Diagnostic document.
+/// - [msg]: Primary label text.
+///
+/// ## Returns
+/// Updated `DiagDoc`.
+set_primary_label(doc: DiagDoc, msg: Utf8String) -> DiagDoc = if doc.labels.len == 0 { doc } else {
+  match doc.labels[0] {
+    #outOfBounds -> doc,
+    first -> {
+      updated = Label(span: first.span, message: msg, primary: first.primary);
+      next_lbls = doc.labels.set(0, updated) else #outOfBounds -> [];
+      doc with { labels = next_lbls }
+    },
+  }
+};
+
+/// Appends [opt] onto [doc] when its first edit span is non-synthetic and within [source] bounds.
+///
+/// ## Params
+/// - [doc]: Target diagnostic.
+/// - [source]: Optional raw source text.
+/// - [opt]: Candidate repair option.
+///
+/// ## Returns
+/// Updated `DiagDoc`.
+push_verified_repair(
+  doc: DiagDoc,
+  source: Utf8String | #none,
+  opt: RepairOption,
+) -> DiagDoc = match opt.edits[0] {
+  #outOfBounds -> doc,
+  first -> if first.span.is_synthetic { doc } else {
+    bounds_ok = match source {
+      #none -> true,
+      src -> first.span.start.raw <= first.span.end.raw && first.span.end.raw <= src.byte_len,
+    };
+    if bounds_ok then diag_with_repair(doc, opt) else doc
+  },
+};
+
+/// Formats a comma-separated backticked symbol list.
+local fmt_bt_syms(interner: StringInterner, syms: [SymId]) -> Utf8String = loop i {
+  initial .acc = "";
+  while i < syms.len;
+  s = syms[i] else #outOfBounds -> SymId(raw: 0);
+  nm = match interner_resolve(interner, s) { #none -> "?", txt -> txt };
+  piece = "`" ++ nm ++ "`";
+  acc' = if i == 0 then piece else acc ++ ", " ++ piece;
+}.acc;
+
+/// Attaches `local ` and bare-expression removal repairs onto an `E_UNMASKED_BLOCK_BINDING` doc.
+local attach_unmasked_repairs(
+  d3: DiagDoc,
+  interner: StringInterner,
+  source: Utf8String | #none,
+  unmasked: [UnmaskedBindingInfo],
+  syms: [SymId],
+  bare: BareExprInfo,
+) -> DiagDoc {
+  can_all = loop i {
+    initial .ok = true;
+    while ok && i < unmasked.len;
+    ok_i = match unmasked[i] { #outOfBounds -> false, u -> u.can_prepend_local && !u.stmt_span.is_synthetic };
+    if !ok_i {
+      ok' = false;
+    };
+  }.ok;
+  d4 = if can_all {
+    edits = loop i {
+      initial .es: [TextEdit] = [];
+      initial seen: Set((int, int)) = Set();
+      while i < unmasked.len;
+      (es1, s1) = match unmasked[i] {
+        #outOfBounds -> (es, seen),
+        u -> {
+          k = (u.stmt_span.file.raw, u.stmt_span.start.raw);
+          if seen.contains(k) { (es, seen) } else {
+            ins = span_new(u.stmt_span.file, u.stmt_span.start, u.stmt_span.start);
+            (es.push(TextEdit(span: ins, replacement: "local ")), seen.insert(k))
+          }
+        },
+      };
+      es' = es1;
+      seen' = s1;
+    }.es;
+    desc_s = if edits.len == 1 { "mark " ++ fmt_bt_syms(interner, syms) ++ " as `local` (Form 3)" } else {
+      "mark all unmasked bindings as `local` (Form 3)"
+    };
+    push_verified_repair(d3, source, repair_with_safety(repair_multi(desc_s, edits), #behaviorPreserving))
+  } else { d3 };
+  if !bare.remove_span.is_synthetic {
+    rm_desc = "remove the bare (non-assignment) expression to return the exposed-bindings record (Form 2)";
+    push_verified_repair(
+      d4,
+      source,
+      repair_with_safety(repair_single(bare.remove_span, "", rm_desc), #apiChanging),
+    )
+  } else { d4 }
+}
+
+/// Emits `E_UNMASKED_BLOCK_BINDING` (legacy mode) with verified `local ` and bare-removal repairs.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [source]: Optional source text.
+/// - [unmasked]: Unmasked bindings.
+/// - [bare]: Conflicting bare expression info.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_unmasked_block_binding(
+  env: CheckEnv,
+  interner: StringInterner,
+  source: Utf8String | #none,
+  unmasked: [UnmaskedBindingInfo],
+  bare: BareExprInfo,
+) -> CheckEnv = match unmasked[0] {
+  #outOfBounds -> env,
+  first -> {
+    syms = loop i {
+      initial .out: [SymId] = [];
+      while i < unmasked.len;
+      out' = match unmasked[i] { #outOfBounds -> out, u -> out.push(u.name) };
+    }.out;
+    headline = if syms.len == 1 {
+      "binding "
+        ++ fmt_bt_syms(interner, syms)
+        ++ " must be declared `local` because this block includes a bare (non-assignment) expression"
+    } else {
+      "bindings "
+        ++ fmt_bt_syms(interner, syms)
+        ++ " must be declared `local` because this block includes a bare (non-assignment) expression"
+    };
+    note = "a block either returns its non-`local` bindings as a structural record (Form 2, with no bare "
+      ++ "expression) or returns one bare (non-assignment) expression with every helper binding marked "
+      ++ "`local` (Form 3)";
+    d0 = diag_error(E_UNMASKED_BLOCK_BINDING, first.stmt_span, headline);
+    d1 = diag_with_secondary_label(
+      d0,
+      bare.expr_span,
+      "bare (non-assignment) expression returned by this block — makes unmasked bindings unreachable",
+    );
+    d2 = set_primary_label(
+      diag_with_note(d1, note),
+      "unmasked binding — mark `local` or remove the bare (non-assignment) expression",
+    );
+    d3 = loop {
+      initial i = 1;
+      initial .d = d2;
+      while i < unmasked.len;
+      d' = match unmasked[i] {
+        #outOfBounds -> d,
+        ex -> diag_with_secondary_label(
+          d,
+          ex.stmt_span,
+          "also unmasked — must be marked `local` when a bare expression is present",
+        ),
+      };
+      i' = i + 1;
+    }.d;
+    check_env_push_diag(env, attach_unmasked_repairs(d3, interner, source, unmasked, syms, bare))
+  },
+};
+
+/// Emits `E_MULTIPLE_BARE_EXPRESSIONS` with verified `_ = ` and removal repairs.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [source]: Optional source text.
+/// - [first]: Earlier bare expression info.
+/// - [second]: Conflicting later bare expression info.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_multiple_bare_expressions(
+  env: CheckEnv,
+  source: Utf8String | #none,
+  first: BareExprInfo,
+  second: BareExprInfo,
+) -> CheckEnv {
+  note = "a block may contain at most one bare (non-assignment) expression; bind intermediate values with "
+    ++ "`local`, discard with `_ = ...;`, or remove the redundant expression";
+  d0 = diag_error(
+    E_MULTIPLE_BARE_EXPRESSIONS,
+    second.expr_span,
+    "block contains multiple bare (non-assignment) expressions; at most one is permitted",
+  );
+  d1 = diag_with_secondary_label(d0, first.expr_span, "first bare (non-assignment) expression in this block");
+  d2 = set_primary_label(diag_with_note(d1, note), "second bare (non-assignment) expression in this block");
+  d3 = if first.can_prefix_discard && !first.expr_span.is_synthetic {
+    ins = span_new(first.expr_span.file, first.expr_span.start, first.expr_span.start);
+    opt = repair_with_safety(
+      repair_single(ins, "_ = ", "explicitly discard the earlier expression with `_ = `"),
+      #behaviorPreserving,
+    );
+    push_verified_repair(d2, source, opt)
+  } else { d2 };
+  d4 = if !first.remove_span.is_synthetic {
+    opt = repair_with_safety(
+      repair_single(first.remove_span, "", "remove the earlier bare (non-assignment) expression"),
+      #localControlOrFallback,
+    );
+    push_verified_repair(d3, source, opt)
+  } else { d3 };
+  check_env_push_diag(env, d4)
+}
+
+/// Emits `E_EMPTY_BLOCK_VALUE` when a Form 0 block or call is placed in a value-consuming slot.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [source]: Optional source text.
+/// - [expr_span]: Span of the Form 0 expression.
+/// - [site_span]: Optional enclosing value-position span.
+/// - [site_label]: Secondary label text.
+/// - [strip_binding_prefix]: Optional prefix span to delete so an effectful statement stands alone.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_empty_block_value(
+  env: CheckEnv,
+  source: Utf8String | #none,
+  expr_span: Span,
+  site_span: Span | #none,
+  site_label: Utf8String,
+  strip_binding_prefix: Span | #none,
+) -> CheckEnv {
+  note = "Form 0 blocks have zero non-`local` bindings and no bare expression; expose bindings (Form 2), "
+    ++ "return a bare expression (Form 1/3), or run it as a statement";
+  d0 = diag_error(
+    E_EMPTY_BLOCK_VALUE,
+    expr_span,
+    "functionally empty block produces no value and cannot be used in a value position",
+  );
+  d1 = set_primary_label(diag_with_note(d0, note), "produces no value (Form 0 functionally empty block)");
+  d2 = match site_span {
+    #none -> d1,
+    sp -> if !span_eq(sp, expr_span) then diag_with_secondary_label(d1, sp, site_label) else d1,
+  };
+  d3 = match strip_binding_prefix {
+    #none -> d2,
+    ps -> if !ps.is_synthetic {
+      opt = repair_with_safety(
+        repair_single(ps, "", "execute this effectful Form 0 expression as a standalone statement"),
+        #behaviorPreserving,
+      );
+      push_verified_repair(d2, source, opt)
+    } else { d2 },
+  };
+  check_env_push_diag(env, d3)
+}
+
+/// Emits `E_DEAD_EFFECTLESS_BLOCK` for an explicit Form 0 block with no external write or loop/stream effect.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [source]: Optional source text.
+/// - [span]: Block span.
+/// - [reads_external]: `true` when block only reads external state.
+/// - [is_else_branch_with_if_end]: Optional `then` span for dead `else` removal repair.
+/// - [is_main_body]: `true` when block is the body of `main`.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_dead_effectless_block(
+  env: CheckEnv,
+  source: Utf8String | #none,
+  span: Span,
+  reads_external: bool,
+  is_else_branch_with_if_end: Span | #none,
+  is_main_body: bool,
+) -> CheckEnv {
+  headline = if reads_external {
+    "functionally empty block only reads external state (`readsExternal`) without writing (`writesExternal`) "
+      ++ "and has no observable effect"
+  } else {
+    "functionally empty block has no observable external write (`writesExternal`) or loop/stream effect"
+  };
+  note = "explicit Form 0 blocks must write to an external port (`writesExternal`), perform an enclosing "
+    ++ "loop/stream effect (`break;`, `emit`, `x' =`, `x*.m()`), expose bindings (Form 2), or evaluate a "
+    ++ "bare expression (Form 1/3)";
+  d0 = set_primary_label(
+    diag_with_note(diag_error(E_DEAD_EFFECTLESS_BLOCK, span, headline), note),
+    "dead effectless Form 0 block",
+  );
+  d1 = if is_main_body && !span.is_synthetic {
+    opt = repair_with_safety(
+      repair_single(span, "{ 0 }", "return explicit exit status `0` from `main`"),
+      #localControlOrFallback,
+    );
+    push_verified_repair(d0, source, opt)
+  } else {
+    match is_else_branch_with_if_end {
+      #none -> d0,
+      te -> if !te.is_synthetic
+        && !span.is_synthetic
+        && te.file.raw == span.file.raw
+        && te.end.raw <= span.end.raw {
+        dead_else = span_new(span.file, te.end, span.end);
+        opt = repair_with_safety(
+          repair_single(dead_else, "", "remove dead effectless `else` branch"),
+          #behaviorPreserving,
+        );
+        push_verified_repair(d0, source, opt)
+      } else { d0 },
+    }
+  };
+  check_env_push_diag(env, d1)
+}
+
+/// Emits `E_BRANCH_SHAPE_MISMATCH` for a one-armed `if` whose `then` branch is non-`Empty`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [if_span]: Span of the `if` expression.
+/// - [then_span]: Span of the `then` branch.
+/// - [then_shape]: Shape of the `then` branch.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_one_armed_if_shape_mismatch(
+  env: CheckEnv,
+  if_span: Span,
+  then_span: Span,
+  then_shape: BranchShape,
+) -> CheckEnv {
+  desc_s = branch_shape_describe(then_shape);
+  msg = "one-armed `if` without `else` requires a functionally empty `then` block, but `then` is " ++ desc_s;
+  d0 = diag_error(E_BRANCH_SHAPE_MISMATCH, then_span, msg);
+  d1 = diag_with_secondary_label(
+    d0,
+    if_span,
+    "omitted `else` behaves as an implicit empty Form 0 block `{}`",
+  );
+  d2 = diag_with_note(
+    d1,
+    "add an `else` branch with the matching block shape, or make `then` an effect-only Form 0 block",
+  );
+  check_env_push_diag(env, set_primary_label(d2, "`then` branch is " ++ desc_s))
+}
+
+/// Emits `E_BRANCH_SHAPE_MISMATCH` when reachable branches disagree on Form 0 / Form 1-3 / Form 2.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [ref_span]: Reference branch span.
+/// - [ref_shape]: Reference branch shape.
+/// - [other_span]: Conflicting branch span.
+/// - [other_shape]: Conflicting branch shape.
+/// - [kind]: Construct label (`"`if`/`else`"` or `"`match`"`).
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_branch_shape_mismatch(
+  env: CheckEnv,
+  ref_span: Span,
+  ref_shape: BranchShape,
+  other_span: Span,
+  other_shape: BranchShape,
+  kind: Utf8String,
+) -> CheckEnv {
+  rd = branch_shape_describe(ref_shape);
+  od = branch_shape_describe(other_shape);
+  msg = kind ++ " branches disagree on block shape: expected " ++ rd ++ ", found " ++ od;
+  note = "every reachable branch of an `if`/`else` or `match` must agree on its external block shape: all "
+    ++ "Form 0 (empty), all Form 1/3 (bare expression), or all Form 2 (exposed-bindings record)";
+  d0 = diag_error(E_BRANCH_SHAPE_MISMATCH, other_span, msg);
+  d1 = diag_with_secondary_label(d0, ref_span, "earlier branch is " ++ rd);
+  check_env_push_diag(env, set_primary_label(diag_with_note(d1, note), "this branch is " ++ od))
+}
+
+/// Emits `E_BRANCH_BINDING_MISMATCH` (legacy mode) when Form 2 branches expose different field sets.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [source]: Optional source text.
+/// - [ref_span]: Reference branch span.
+/// - [other_span]: Mismatched branch span.
+/// - [missing]: Fields missing from the mismatched branch.
+/// - [extra]: Extra fields exposed in the mismatched branch.
+/// - [extra_bind_spans]: Statement spans for [extra] bindings.
+/// - [kind]: Construct label.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_branch_binding_mismatch(
+  env: CheckEnv,
+  interner: StringInterner,
+  source: Utf8String | #none,
+  ref_span: Span,
+  other_span: Span,
+  missing: [SymId],
+  extra: [SymId],
+  extra_bind_spans: [Span],
+  kind: Utf8String,
+) -> CheckEnv {
+  detail = if missing.len > 0 && extra.len > 0 {
+    "missing " ++ fmt_bt_syms(interner, missing) ++ "; extra " ++ fmt_bt_syms(interner, extra)
+  } else if missing.len > 0 { "missing " ++ fmt_bt_syms(interner, missing) } else {
+    "extra " ++ fmt_bt_syms(interner, extra)
+  };
+  note = "every reachable Form 2 exposed-bindings branch must bind the exact same set of non-`local` names; "
+    ++ "mark branch-private helpers `local`";
+  d0 = diag_error(
+    E_BRANCH_BINDING_MISMATCH,
+    other_span,
+    kind ++ " Form 2 branches disagree on exposed bindings (" ++ detail ++ ")",
+  );
+  d1 = diag_with_secondary_label(d0, ref_span, "reference branch exposes a different binding set");
+  d2 = set_primary_label(diag_with_note(d1, note), "exposed bindings mismatch: " ++ detail);
+  d3 = if missing.len == 0 && extra.len > 0 && extra_bind_spans.len > 0 {
+    edits = loop i {
+      initial .es: [TextEdit] = [];
+      initial seen: Set((int, int)) = Set();
+      while i < extra_bind_spans.len;
+      (es1, s1) = match extra_bind_spans[i] {
+        #outOfBounds -> (es, seen),
+        sp -> {
+          k = (sp.file.raw, sp.start.raw);
+          if sp.is_synthetic || seen.contains(k) { (es, seen) } else {
+            ins = span_new(sp.file, sp.start, sp.start);
+            (es.push(TextEdit(span: ins, replacement: "local ")), seen.insert(k))
+          }
+        },
+      };
+      es' = es1;
+      seen' = s1;
+    }.es;
+    if edits.len > 0 {
+      desc_s = "mark extra binding(s) " ++ fmt_bt_syms(interner, extra) ++ " as `local`";
+      push_verified_repair(d2, source, repair_with_safety(repair_multi(desc_s, edits), #behaviorPreserving))
+    } else { d2 }
+  } else { d2 };
+  check_env_push_diag(env, d3)
+}

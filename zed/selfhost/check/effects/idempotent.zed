@@ -1,0 +1,352 @@
+//! First-class `idempotentWrite` effect fact and strictly `$O(|\text{ops}|)` fail-closed composition analyzer
+//! over external writes (`design/05-09 §2`).
+//!
+//! Mirrors: crates/zed-check/src/effects/idempotent.rs
+
+import check.effects.idempotent_compose.{
+  EffectOpNode,
+  IdempotencyReason,
+  IdempotentWriteSummary,
+  WriteIdempotency,
+  check_multi_write_disjointness,
+};
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import hash.digest.{digest_zero};
+
+import span.types.{Span, span_synthetic};
+
+/// Diagnostic code for `retry(...)` on a non-idempotent external write lacking an explicit key witness.
+E_NON_IDEMPOTENT_RETRY = "E_NON_IDEMPOTENT_RETRY";
+
+/// Diagnostic code for `hedge(...)` on a non-idempotent external write lacking an explicit key witness.
+E_NON_IDEMPOTENT_HEDGE = "E_NON_IDEMPOTENT_HEDGE";
+
+/// Diagnostic code when speculative execution attempts to include any external write (`0 != 1`).
+E_IDEMPOTENT_SPECULATION = "E_IDEMPOTENT_SPECULATION";
+
+/// Diagnostic code when unguarded hoisting moves an external write out of a potentially 0-trip loop.
+E_IDEMPOTENT_ZERO_TRIP_HOIST = "E_IDEMPOTENT_ZERO_TRIP_HOIST";
+
+/// Diagnostic code for concurrent non-commuting external writes on overlapping keys.
+E_IDEMPOTENT_CONCURRENT_CONFLICT = "E_CONCURRENT_EXTERNAL_EFFECT";
+
+/// Pure summary (`writes_external = false`, `idempotent_write = true`).
+///
+/// ## Returns
+/// Pure `IdempotentWriteSummary`.
+idemp_summary_pure() -> IdempotentWriteSummary = IdempotentWriteSummary(
+  writes_external: false,
+  idempotent_write: true,
+  reason: #pureVacuous,
+);
+
+/// Single idempotent external write summary.
+///
+/// ## Returns
+/// Single-call idempotent `IdempotentWriteSummary`.
+idemp_summary_single() -> IdempotentWriteSummary = IdempotentWriteSummary(
+  writes_external: true,
+  idempotent_write: true,
+  reason: #singleIdempotentCall,
+);
+
+/// Default `ResourceSpec::close` idempotent summary.
+///
+/// ## Returns
+/// Close-latch idempotent `IdempotentWriteSummary`.
+idemp_summary_resource_close() -> IdempotentWriteSummary = IdempotentWriteSummary(
+  writes_external: true,
+  idempotent_write: true,
+  reason: #resourceCloseDefault,
+);
+
+/// Fail-closed non-idempotent external write summary naming [op_name].
+///
+/// ## Params
+/// - [op_name]: Offending write operation label.
+///
+/// ## Returns
+/// Non-idempotent `IdempotentWriteSummary`.
+idemp_summary_non_idempotent(op_name: Utf8String) -> IdempotentWriteSummary = IdempotentWriteSummary(
+  writes_external: true,
+  idempotent_write: false,
+  reason: #nonIdempotentWriteCall(op_name),
+);
+
+/// Fail-closed conservative default when external writes lack an idempotency proof.
+///
+/// ## Returns
+/// Unknown non-idempotent `IdempotentWriteSummary`.
+idemp_summary_unknown_non_idempotent() -> IdempotentWriteSummary = IdempotentWriteSummary(
+  writes_external: true,
+  idempotent_write: false,
+  reason: #unknownConservativeDefault,
+);
+
+/// Three-way algebraic classification in `$O(1)` (zero allocation).
+///
+/// ## Params
+/// - [summary]: Inferred `IdempotentWriteSummary`.
+///
+/// ## Returns
+/// `WriteIdempotency` class.
+idemp_summary_classify(summary: IdempotentWriteSummary) -> WriteIdempotency = if !summary.writes_external {
+  #pure
+} else if summary.idempotent_write { #idempotentWrite } else { #nonIdempotentWrite };
+
+/// `$O(1)` retry/hedge admissibility (`design/05-09 §4.1`).
+///
+/// ## Params
+/// - [summary]: Inferred `IdempotentWriteSummary`.
+/// - [has_idempotency_key]: Whether caller supplied an explicit deduplicating key witness.
+///
+/// ## Returns
+/// `true` iff retry/hedge is sound.
+idemp_allows_retry_or_hedge(
+  summary: IdempotentWriteSummary,
+  has_idempotency_key: bool,
+) -> bool = !summary.writes_external || summary.idempotent_write || has_idempotency_key;
+
+/// `$O(1)` speculation admissibility: ALWAYS `false` when `writes_external == true` (`0 != 1`).
+///
+/// ## Params
+/// - [summary]: Inferred `IdempotentWriteSummary`.
+///
+/// ## Returns
+/// `true` iff pure (`!writes_external`).
+idemp_allows_speculation(summary: IdempotentWriteSummary) -> bool = !summary.writes_external;
+
+/// `$O(1)` DCE / Form-0 effectless predicate: ALWAYS `false` when `writes_external == true` (`1 != 0`).
+///
+/// ## Params
+/// - [summary]: Inferred `IdempotentWriteSummary`.
+///
+/// ## Returns
+/// `true` iff pure (`!writes_external`).
+idemp_is_dead_effectless(summary: IdempotentWriteSummary) -> bool = !summary.writes_external;
+
+/// `$O(1)` unguarded 0-trip loop hoisting admissibility (`0 != 1`).
+///
+/// ## Params
+/// - [summary]: Inferred `IdempotentWriteSummary`.
+///
+/// ## Returns
+/// `true` iff pure (`!writes_external`).
+idemp_allows_zero_trip_hoist(summary: IdempotentWriteSummary) -> bool = !summary.writes_external;
+
+/// Formats [reason] into a stable diagnostic label.
+///
+/// ## Params
+/// - [reason]: Structured `IdempotencyReason`.
+///
+/// ## Returns
+/// Stable string description.
+idemp_reason_label(reason: IdempotencyReason) -> Utf8String = match reason {
+  #pureVacuous -> "PureVacuous",
+  #singleIdempotentCall -> "SingleIdempotentCall",
+  #resourceCloseDefault -> "ResourceCloseDefault",
+  #disjointKeyIdempotentWrites -> "DisjointKeyIdempotentWrites",
+  #explicitIdempotentContract -> "ExplicitIdempotentContract",
+  #nonIdempotentWriteCall(op) -> "NonIdempotentWriteCall(" ++ op ++ ")",
+  #readModifyWriteSelfInterference(p) -> "ReadModifyWriteSelfInterference(" ++ p ++ ")",
+  #overlappingWriteOrderConflict(p) -> "OverlappingWriteOrderConflict(" ++ p ++ ")",
+  #nonDeterministicArguments(op) -> "NonDeterministicArguments(" ++ op ++ ")",
+  #unknownConservativeDefault -> "UnknownConservativeDefault",
+};
+
+/// Formats a deterministic `--remarks=effects` audit line (`design/05-09 §4.8`).
+///
+/// ## Params
+/// - [summary]: Inferred `IdempotentWriteSummary`.
+/// - [subject]: Item name.
+///
+/// ## Returns
+/// Formatted audit remark string.
+idemp_remark_line(summary: IdempotentWriteSummary, subject: Utf8String) -> Utf8String {
+  ws = if summary.writes_external then "true" else "false";
+  iw = if summary.idempotent_write then "true" else "false";
+  "remark[effects]: `"
+    ++ subject
+    ++ "` writesExternal="
+    ++ ws
+    ++ " idempotentWrite="
+    ++ iw
+    ++ " ("
+    ++ idemp_reason_label(summary.reason)
+    ++ ")"
+}
+
+/// Constructs a pure non-effectful `EffectOpNode`.
+///
+/// ## Params
+/// - [op_name]: Operation label.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Pure `EffectOpNode`.
+effect_op_pure(op_name: Utf8String, span: Span) -> EffectOpNode = EffectOpNode(
+  op_name:,
+  port_id: 0,
+  key_expr_id: #none,
+  arg_digest: #none,
+  is_read: false,
+  is_order_independent_read: false,
+  is_write: false,
+  op_idempotent_write: true,
+  is_resource_close: false,
+  args_depend_on_prior_read: false,
+  args_deterministic: true,
+  has_distinct_keys_proof: false,
+  has_verified_idempotent_contract: false,
+  span:,
+);
+
+/// Constructs a `ResourceSpec::close` `EffectOpNode` (idempotent by default).
+///
+/// ## Params
+/// - [port_id]: Resource port id.
+/// - [key_expr_id]: Optional key identity.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Resource-close `EffectOpNode`.
+effect_op_resource_close(port_id: int, key_expr_id: int | #none, span: Span) -> EffectOpNode = EffectOpNode(
+  op_name: "ResourceSpec::close",
+  port_id:,
+  key_expr_id:,
+  arg_digest: digest_zero(),
+  is_read: false,
+  is_order_independent_read: false,
+  is_write: true,
+  op_idempotent_write: true,
+  is_resource_close: true,
+  args_depend_on_prior_read: false,
+  args_deterministic: true,
+  has_distinct_keys_proof: true,
+  has_verified_idempotent_contract: false,
+  span:,
+);
+
+/// Constructs an external write `EffectOpNode`.
+///
+/// ## Params
+/// - [op_name]: Operation label.
+/// - [port_id]: Port id.
+/// - [key_expr_id]: Optional key identity.
+/// - [op_idempotent_write]: Whether this single write is idempotent.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// External write `EffectOpNode`.
+effect_op_write(
+  op_name: Utf8String,
+  port_id: int,
+  key_expr_id: int | #none,
+  op_idempotent_write: bool,
+  span: Span,
+) -> EffectOpNode = EffectOpNode(
+  op_name:,
+  port_id:,
+  key_expr_id:,
+  arg_digest: #none,
+  is_read: false,
+  is_order_independent_read: false,
+  is_write: true,
+  op_idempotent_write:,
+  is_resource_close: false,
+  args_depend_on_prior_read: false,
+  args_deterministic: true,
+  has_distinct_keys_proof: false,
+  has_verified_idempotent_contract: false,
+  span:,
+);
+
+/// Constructs an external read `EffectOpNode`.
+///
+/// ## Params
+/// - [op_name]: Operation label.
+/// - [port_id]: Port id.
+/// - [order_independent]: `true` iff `orderIndependentRead`.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// External read `EffectOpNode`.
+effect_op_read(
+  op_name: Utf8String,
+  port_id: int,
+  order_independent: bool,
+  span: Span,
+) -> EffectOpNode = EffectOpNode(
+  op_name:,
+  port_id:,
+  key_expr_id: #none,
+  arg_digest: #none,
+  is_read: true,
+  is_order_independent_read: order_independent,
+  is_write: false,
+  op_idempotent_write: true,
+  is_resource_close: false,
+  args_depend_on_prior_read: false,
+  args_deterministic: true,
+  has_distinct_keys_proof: false,
+  has_verified_idempotent_contract: false,
+  span:,
+);
+
+/// Fail-closed sequential `idempotentWrite` composition analyzer (`design/05-09 §2.2`), `$O(|\text{ops}|)`.
+///
+/// ## Params
+/// - [ops]: Ordered sequence of `EffectOpNode` descriptors.
+///
+/// ## Returns
+/// Composed `IdempotentWriteSummary`.
+compose_effect_sequence(ops: [EffectOpNode]) -> IdempotentWriteSummary {
+  st = loop idx {
+    initial .write_indices: [int] = [];
+    initial read_ports: Set(int) = Set();
+    initial .all_verified = true;
+    initial .early: IdempotentWriteSummary | #none = #none;
+    while idx < ops.len && match early { #none -> true, _ -> false };
+    op = ops[idx] else #outOfBounds -> effect_op_read("", 0, true, span_synthetic());
+    rp1 = if op.is_read && !op.is_order_independent_read { read_ports.insert(op.port_id) } else {
+      read_ports
+    };
+    read_ports' = rp1;
+    if op.is_write {
+      if !op.op_idempotent_write {
+        early' = idemp_summary_non_idempotent(op.op_name);
+      } else if !op.args_deterministic {
+        early' = IdempotentWriteSummary(
+          writes_external: true,
+          idempotent_write: false,
+          reason: #nonDeterministicArguments(op.op_name),
+        );
+      } else if op.args_depend_on_prior_read || rp1.contains(op.port_id) {
+        early' = IdempotentWriteSummary(
+          writes_external: true,
+          idempotent_write: false,
+          reason: #readModifyWriteSelfInterference("port#" ++ int_to_dec(op.port_id)),
+        );
+      } else {
+        all_verified' = all_verified && op.has_verified_idempotent_contract;
+        write_indices' = write_indices.push(idx);
+      };
+    };
+  };
+  match st.early {
+    #none -> if st.write_indices.len == 0 { idemp_summary_pure() } else if st.write_indices.len == 1 {
+      wi0 = st.write_indices[0] else #outOfBounds -> 0;
+      is_close = match ops[wi0] { #outOfBounds -> false, o -> o.is_resource_close };
+      if is_close then idemp_summary_resource_close() else idemp_summary_single()
+    } else if st.all_verified {
+      IdempotentWriteSummary(
+        writes_external: true,
+        idempotent_write: true,
+        reason: #explicitIdempotentContract,
+      )
+    } else { check_multi_write_disjointness(ops, st.write_indices) },
+    res -> res,
+  }
+}

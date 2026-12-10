@@ -1,0 +1,417 @@
+//! Multi-slot accumulator schema extraction, local destructuring alias collection, slot reference
+//! recognition, and cross-slot dependency tracing for prefix-scan tupling (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/scan/tupling.rs
+
+import check.s3_core.env.{CheckInputs, rv_expr_resolution};
+
+import check.scan.ast_util.{
+  AccRef,
+  LocalSubst,
+  find_binder_def,
+  is_acc_ref,
+  literal_int,
+  local_subst_lookup,
+  local_subst_new,
+  unwrap_trivial_block,
+};
+
+import check.scan.ast_walk.{push_expr_children_full};
+
+import check.scan.carrier.{scalar_carrier_of_type};
+
+import check.scan.types.{ScanRefusalReason};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import zir.scan_plan.{AssociativeCombiner, ScanIdentity};
+
+import zir.scan_types.{ScanScalarCarrier};
+
+/// Schema for one top-level accumulator slot in a tuple or record state.
+///
+/// ## Fields
+/// - [index]: Zero-based slot index.
+/// - [field]: Record field symbol when state is a record, else `#none`.
+/// - [ty]: Slot semantic `TypeId`.
+/// - [carrier]: Scalar carrier when slot is scalar/collection, else `#none`.
+struct SlotSchema { index: int, field: SymId | #none, ty: TypeId, carrier: ScanScalarCarrier | #none }
+
+/// Output of multi-accumulator tupling or coupled matrix synthesis.
+///
+/// ## Fields
+/// - [combiner]: Synthesized `AssociativeCombiner`.
+/// - [identity]: Synthesized `ScanIdentity`.
+/// - [exact_assoc]: `true` when bit-for-bit associative.
+/// - [commutative]: `true` when commutative.
+/// - [idempotent]: `true` when idempotent.
+/// - [rationale]: Human-readable rationale string.
+struct TupledSynthesis {
+  combiner: AssociativeCombiner,
+  identity: ScanIdentity,
+  exact_assoc: bool,
+  commutative: bool,
+  idempotent: bool,
+  rationale: Utf8String,
+}
+
+/// Outcome of multi-slot tupling or coupled matrix synthesis.
+///
+/// ## Variants
+/// - [#ok]: Synthesized [TupledSynthesis].
+/// - [#err]: Refusal reason.
+type TupledRes = #ok(TupledSynthesis) | #err(ScanRefusalReason);
+
+/// Maps local destructured bindings (`a, b = st;`) and pure locals to slots/exprs by resolved raw `DefId`.
+///
+/// ## Fields
+/// - [by_def]: Map from raw `DefId` to zero-based slot index.
+/// - [expr_subst]: Residual pure local expression substitutions.
+struct SlotAliases { by_def: Map(int, int), expr_subst: LocalSubst }
+
+/// Creates an empty [SlotAliases].
+///
+/// ## Returns
+/// Empty alias map.
+slot_aliases_new() -> SlotAliases = SlotAliases(by_def: Map(), expr_subst: local_subst_new());
+
+/// Looks up whether [eid] resolves to a known destructured slot binder.
+local slot_of_ident(aliases: SlotAliases, inputs: CheckInputs, eid: ExprId) -> int
+  | #none = match rv_expr_resolution(inputs.resolved, eid) {
+  #resSingle(d) -> match aliases.by_def.get(d.raw) { #notFound -> #none, idx -> idx },
+  _ -> #none,
+};
+
+/// Extracts a multi-slot schema (`>= 2` slots) from a tuple or structural record type.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [acc_ty]: Pure accumulator type.
+///
+/// ## Returns
+/// Multi-slot `[SlotSchema]`, or `#none` when scalar or `< 2` slots.
+extract_multi_slot_schema(arena: TypeArena, acc_ty: TypeId) -> [SlotSchema] | #none = match arena_get(
+  arena,
+  acc_ty,
+) {
+  #tuple(elems) -> if elems.len >= 2 {
+    loop i {
+      initial .out: [SlotSchema] = [];
+      while i < elems.len;
+      t = elems[i] else #outOfBounds -> arena.never;
+      out' = out.push(SlotSchema(index: i, field: #none, ty: t, carrier: scalar_carrier_of_type(arena, t)));
+    }.out
+  } else { #none },
+  #record(rec) -> if rec.fields.len >= 2 {
+    loop i {
+      initial .out: [SlotSchema] = [];
+      while i < rec.fields.len;
+      out' = match rec.fields[i] {
+        #outOfBounds -> out,
+        f -> out.push(
+          SlotSchema(
+            index: i,
+            field: SymId(raw: f.name),
+            ty: f.ty,
+            carrier: scalar_carrier_of_type(arena, f.ty),
+          ),
+        ),
+      };
+    }.out
+  } else { #none },
+  _ -> #none,
+};
+
+/// Recognizes whether [raw] directly refers to one slot of [acc] (alias, `acc[i]`, or `acc.field`).
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [raw]: Expression handle.
+/// - [acc]: Accumulator `AccRef`.
+/// - [slots]: Multi-slot schema.
+/// - [aliases]: Active [SlotAliases].
+///
+/// ## Returns
+/// Zero-based slot index, or `#none`.
+slot_ref_of_expr(
+  inputs: CheckInputs,
+  raw: ExprId,
+  acc: AccRef,
+  slots: [SlotSchema],
+  aliases: SlotAliases,
+) -> int | #none {
+  e = unwrap_trivial_block(inputs.ast, raw);
+  match slot_of_ident(aliases, inputs, e) {
+    #none -> match arena_expr(inputs.ast, e) {
+      #index(ix) -> if is_acc_ref(inputs, ix.receiver, acc) {
+        match literal_int(inputs, ix.index) {
+          #none -> #none,
+          n -> if n >= 0 && n < slots.len then n else #none,
+        }
+      } else { #none },
+      #field(f) -> if is_acc_ref(inputs, f.receiver, acc) {
+        loop i {
+          initial .hit: int | #none = #none;
+          while i < slots.len && match hit { #none -> true, _ -> false };
+          match slots[i] {
+            #outOfBounds -> {
+              hit' = #none;
+            },
+            s -> match s.field {
+              #none -> {
+                hit' = #none;
+              },
+              sf -> if sf.raw == f.field.raw {
+                hit' = s.index;
+              },
+            },
+          };
+        }.hit
+      } else { #none },
+      _ -> #none,
+    },
+    idx -> idx,
+  }
+}
+
+/// Collects all slot indices referenced directly or transitively by [root].
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [root]: Expression handle.
+/// - [acc]: Accumulator `AccRef`.
+/// - [slots]: Multi-slot schema.
+/// - [aliases]: Active [SlotAliases].
+///
+/// ## Returns
+/// Set of referenced slot indices.
+collect_slot_deps(
+  inputs: CheckInputs,
+  root: ExprId,
+  acc: AccRef,
+  slots: [SlotSchema],
+  aliases: SlotAliases,
+) -> Set(int) {
+  ei: [ExprId] = [];
+  loop {
+    initial .deps: Set(int) = Set();
+    initial visited: Set(int) = Set();
+    initial stack: [ExprId] = [root];
+    while stack.len > 0;
+    (srest, eid) = stack.pop() else #empty -> (ei, -1);
+    if visited.contains(eid) {
+      stack' = srest;
+    } else {
+      visited' = visited.insert(eid);
+      match slot_ref_of_expr(inputs, eid, acc, slots, aliases) {
+        #none -> if is_acc_ref(inputs, eid, acc) {
+          deps' = loop i {
+            initial .ds = deps;
+            while i < slots.len;
+            ds' = ds.insert(i);
+          }.ds;
+          stack' = srest;
+        } else {
+          match local_subst_lookup(aliases.expr_subst, inputs, eid) {
+            #none -> match arena_expr(inputs.ast, eid) {
+              #none -> {
+                stack' = srest;
+              },
+              ex -> {
+                stack' = push_expr_children_full(inputs.ast, ex, srest);
+              },
+            },
+            bound -> {
+              stack' = srest.push(bound);
+            },
+          };
+        },
+        slot_idx -> {
+          deps' = deps.insert(slot_idx);
+          stack' = srest;
+        },
+      };
+    };
+  }.deps
+}
+
+/// Peels leading block bindings, recording destructured slot aliases and pure local bindings.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [root]: Root body expression handle.
+/// - [acc]: Accumulator `AccRef`.
+/// - [slots]: Multi-slot schema.
+///
+/// ## Returns
+/// Pair `(tail_expr, SlotAliases)`.
+collect_slot_aliases(inputs: CheckInputs, root: ExprId, acc: AccRef, slots: [SlotSchema]) -> (
+  ExprId,
+  SlotAliases,
+) {
+  res = loop {
+    initial .cur = root;
+    initial .al = slot_aliases_new();
+    initial done = false;
+    while !done;
+    match arena_expr(inputs.ast, cur) {
+      #block(b) -> match b.tail {
+        #none -> {
+          done' = true;
+        },
+        t -> {
+          al1 = loop i {
+            initial .a = al;
+            while i < b.stmts.len;
+            sid = b.stmts[i] else #outOfBounds -> -1;
+            sp = match arena_stmt_span(inputs.ast, sid) { #none -> span_synthetic(), x -> x };
+            a' = match arena_stmt(inputs.ast, sid) {
+              #bind(bd) -> if bd.targets.len == slots.len && is_acc_ref(inputs, bd.value, acc) {
+                loop k {
+                  initial .aa = a;
+                  while k < bd.targets.len;
+                  aa' = match bd.targets[k] {
+                    #name(sym) -> {
+                      dr = find_binder_def(inputs, sym, sp);
+                      if dr >= 0 && dr != acc.def_id {
+                        SlotAliases(
+                          by_def: aa.by_def.set(dr, k),
+                          expr_subst: LocalSubst(by_def: aa.expr_subst.by_def.remove(dr)),
+                        )
+                      } else { aa }
+                    },
+                    _ -> aa,
+                  };
+                }.aa
+              } else if bd.targets.len == 1 {
+                match bd.targets[0] {
+                  #name(sym) -> {
+                    dr = find_binder_def(inputs, sym, sp);
+                    if dr >= 0 && dr != acc.def_id {
+                      match slot_ref_of_expr(inputs, bd.value, acc, slots, a) {
+                        #none -> SlotAliases(
+                          by_def: a.by_def.remove(dr),
+                          expr_subst: LocalSubst(by_def: a.expr_subst.by_def.set(dr, bd.value)),
+                        ),
+                        sidx -> SlotAliases(
+                          by_def: a.by_def.set(dr, sidx),
+                          expr_subst: LocalSubst(by_def: a.expr_subst.by_def.remove(dr)),
+                        ),
+                      }
+                    } else { a }
+                  },
+                  _ -> a,
+                }
+              } else { a },
+              _ -> a,
+            };
+          }.a;
+          al' = al1;
+          cur' = t;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (res.cur, res.al)
+}
+
+/// Sets `xs[idx]` to [val] in-place when in bounds (`RC=1` safe).
+local set_opt_expr(xs: [ExprId | #none], idx: int, val: ExprId | #none) -> [ExprId | #none] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Finds slot index matching record field symbol [name], or `-1`.
+local find_field_slot(slots: [SlotSchema], name: SymId) -> int = loop i {
+  initial .hit = -1;
+  while i < slots.len && hit < 0;
+  hit' = match slots[i] {
+    #outOfBounds -> -1,
+    s -> match s.field { #none -> -1, sf -> if sf.raw == name.raw then i else -1 },
+  };
+}.hit;
+
+/// Extracts per-slot result expressions from a tuple literal, record literal, or `acc with { ... }`.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [tail]: Tail expression of the step body.
+/// - [acc]: Accumulator `AccRef`.
+/// - [slots]: Multi-slot schema.
+///
+/// ## Returns
+/// Slot expression array, or `#none` when the tail is opaque.
+extract_slot_result_exprs(inputs: CheckInputs, tail: ExprId, acc: AccRef, slots: [SlotSchema]) -> [ExprId
+  | #none]
+  | #none {
+  e = unwrap_trivial_block(inputs.ast, tail);
+  init_none = loop i {
+    initial .out: [ExprId | #none] = [];
+    while i < slots.len;
+    out' = out.push(#none);
+  }.out;
+  match arena_expr(inputs.ast, e) {
+    #tuple(elems) -> if elems.len == slots.len {
+      loop i {
+        initial .out: [ExprId | #none] = [];
+        while i < elems.len;
+        out' = out.push(elems[i] else #outOfBounds -> #none);
+      }.out
+    } else { #none },
+    #record(fields) -> {
+      filled = loop i {
+        initial .out = init_none;
+        while i < fields.len;
+        out' = match fields[i] {
+          #outOfBounds -> out,
+          rf -> {
+            pos = find_field_slot(slots, rf.name);
+            if pos >= 0 then set_opt_expr(out, pos, rf.value) else out
+          },
+        };
+      }.out;
+      all_set = loop i {
+        initial .ok = true;
+        while i < filled.len && ok;
+        if match filled[i] { #none -> true, #outOfBounds -> true, _ -> false } {
+          ok' = false;
+        };
+      }.ok;
+      if all_set then filled else #none
+    },
+    #with(w) -> if is_acc_ref(inputs, w.base, acc) {
+      res = loop i {
+        initial .out = init_none;
+        initial .ok = true;
+        while i < w.updates.len && ok;
+        match w.updates[i] {
+          #outOfBounds -> {
+            ok' = false;
+          },
+          upd -> if upd.path.len != 1 {
+            ok' = false;
+          } else {
+            f0 = upd.path[0] else #outOfBounds -> SymId(raw: -1);
+            pos = find_field_slot(slots, f0);
+            if pos < 0 {
+              ok' = false;
+            } else {
+              out' = set_opt_expr(out, pos, upd.value);
+            };
+          },
+        };
+      };
+      if res.ok then res.out else #none
+    } else { #none },
+    _ -> #none,
+  }
+}

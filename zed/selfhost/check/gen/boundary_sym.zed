@@ -1,0 +1,414 @@
+//! Symbolic 1D and multi-dimensional UTVPI `#assertEmpty` boundary coverage and symbolic boundary-collision
+//! verification (`design/03-04 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-check/src/gen/boundary_sym.rs
+
+import check.gen.boundary_sym_parse.{
+  SymPieceAxis,
+  extract_index_key_sym_interval_impl,
+  extract_sym_endpoint_impl,
+  pax_add_hi,
+  pax_add_lo,
+  set_pax,
+  subtract_sym_box,
+};
+
+import check.gen.boundary_types.{
+  MultiDimObligation,
+  SymAxisInterval,
+  SymEndpoint,
+  sym_axis_is_empty,
+  sym_ep_const,
+  sym_ep_shift,
+};
+
+import domains.constraint.{VarId, utvpi_diff, utvpi_lower, utvpi_upper};
+
+import domains.utvpi.{UtvpiSolver, utvpi_add, utvpi_new, utvpi_solve};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+/// Multi-dimensional (or 1D symbolic) boundary box with `SymAxisInterval` bounds.
+///
+/// ## Fields
+/// - [axes]: Inclusive symbolic bounds per axis.
+/// - [span]: Boundary source span.
+struct SymBoundaryBox { axes: [SymAxisInterval], span: Span }
+
+/// Shifted target box demanded by a self-read over symbolic domain [domain].
+///
+/// ## Fields
+/// - [domain]: Domain box `D`.
+/// - [target]: Shifted target box `phi(D)`.
+/// - [span]: Read source span.
+struct SymReadDemand { domain: [SymAxisInterval], target: [SymAxisInterval], span: Span }
+
+/// Maps symbol [s] to UTVPI `VarId(dims + pos)`.
+local sym_var_id(dims: int, syms: [SymId], s: SymId) -> VarId {
+  pos = loop i {
+    initial .f = 0;
+    initial done = false;
+    while !done && i < syms.len;
+    if (syms[i] else #outOfBounds -> SymId(raw: -1)).raw == s.raw {
+      f' = i;
+      done' = true;
+    };
+  }.f;
+  VarId(id: dims + pos)
+}
+
+/// Adds one `y_var >= ep` or `y_var <= ep` UTVPI constraint to [solver].
+local add_bound_ep(
+  solver: UtvpiSolver,
+  y_var: VarId,
+  ep: SymEndpoint,
+  is_lower: bool,
+  dims: int,
+  syms: [SymId],
+) -> UtvpiSolver {
+  c = match ep.sym {
+    #none -> if is_lower then utvpi_lower(y_var, ep.off) else utvpi_upper(y_var, ep.off),
+    s -> if is_lower { utvpi_diff(sym_var_id(dims, syms, s), y_var, 0 - ep.off) } else {
+      utvpi_diff(y_var, sym_var_id(dims, syms, s), ep.off)
+    },
+  };
+  match utvpi_add(solver, c) { #utAddOk(s1) -> s1, #utAddErr(_) -> solver }
+}
+
+/// Adds non-emptiness constraint `iv.lo <= iv.hi` to [solver], returning `#none` if statically empty.
+local add_sym_iv_non_empty(solver: UtvpiSolver, iv: SymAxisInterval, dims: int, syms: [SymId]) -> UtvpiSolver
+  | #none {
+  diff = iv.hi.off - iv.lo.off;
+  match iv.lo.sym {
+    #none -> match iv.hi.sym {
+      #none -> if iv.lo.off <= iv.hi.off then solver else #none,
+      b -> match utvpi_add(solver, utvpi_lower(sym_var_id(dims, syms, b), iv.lo.off - iv.hi.off)) {
+        #utAddOk(s1) -> s1,
+        #utAddErr(_) -> solver,
+      },
+    },
+    a -> match iv.hi.sym {
+      #none -> match utvpi_add(solver, utvpi_upper(sym_var_id(dims, syms, a), diff)) {
+        #utAddOk(s1) -> s1,
+        #utAddErr(_) -> solver,
+      },
+      b -> if a.raw == b.raw { if iv.lo.off <= iv.hi.off then solver else #none } else {
+        match utvpi_add(solver, utvpi_diff(sym_var_id(dims, syms, a), sym_var_id(dims, syms, b), diff)) {
+          #utAddOk(s1) -> s1,
+          #utAddErr(_) -> solver,
+        }
+      },
+    },
+  }
+}
+
+/// Collects all unique symbolic parameter `SymId`s occurring in [piece] and [domain].
+local collect_piece_syms(piece: [SymPieceAxis], domain: [SymAxisInterval]) -> [SymId] {
+  p0 = loop i {
+    initial .ss: [SymId] = [];
+    initial .seen: Set(int) = Set();
+    while i < piece.len;
+    ee: [SymEndpoint] = [];
+    ax: SymPieceAxis = piece[i] else #outOfBounds -> SymPieceAxis(los: ee, his: ee);
+    eps = ax.los ++ ax.his;
+    sub = loop j {
+      initial .s1 = ss;
+      initial .se1 = seen;
+      while j < eps.len;
+      ep = eps[j] else #outOfBounds -> sym_ep_const(0);
+      (s1', se1') = match ep.sym {
+        #none -> (s1, se1),
+        sym -> if !se1.contains(sym.raw) then (s1.push(sym), se1.insert(sym.raw)) else (s1, se1),
+      };
+    };
+    ss' = sub.s1;
+    seen' = sub.se1;
+  };
+  loop i {
+    initial .ss = p0.ss;
+    initial seen = p0.seen;
+    while i < domain.len;
+    d_ax = domain[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+    (s1, se1) = match d_ax.lo.sym {
+      #none -> (ss, seen),
+      sym -> if !seen.contains(sym.raw) then (ss.push(sym), seen.insert(sym.raw)) else (ss, seen),
+    };
+    (s2, se2) = match d_ax.hi.sym {
+      #none -> (s1, se1),
+      sym -> if !se1.contains(sym.raw) then (s1.push(sym), se1.insert(sym.raw)) else (s1, se1),
+    };
+    ss' = s2;
+    seen' = se2;
+  }.ss
+}
+
+/// Solves a symbolic residual piece via `domains.utvpi` (`UtvpiSolver`), returning a concrete witness if SAT.
+local solve_sym_piece_utvpi(piece: [SymPieceAxis], domain: [SymAxisInterval]) -> [int] | #none {
+  dims = piece.len;
+  syms = collect_piece_syms(piece, domain);
+  s0 = loop axis {
+    initial .sv = utvpi_new(dims + syms.len);
+    while axis < dims;
+    y_var = VarId(id: axis);
+    ee: [SymEndpoint] = [];
+    ax: SymPieceAxis = piece[axis] else #outOfBounds -> SymPieceAxis(los: ee, his: ee);
+    sv1 = loop j {
+      initial .u = sv;
+      while j < ax.los.len;
+      u' = add_bound_ep(u, y_var, ax.los[j] else #outOfBounds -> sym_ep_const(0), true, dims, syms);
+    }.u;
+    sv' = loop j {
+      initial .u = sv1;
+      while j < ax.his.len;
+      u' = add_bound_ep(u, y_var, ax.his[j] else #outOfBounds -> sym_ep_const(0), false, dims, syms);
+    }.u;
+  }.sv;
+  s_fin = loop i {
+    initial .sv = s0;
+    initial .ok = true;
+    while ok && i < domain.len;
+    iv = domain[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+    match add_sym_iv_non_empty(sv, iv, dims, syms) {
+      #none -> {
+        ok' = false;
+      },
+      sn -> {
+        sv' = sn;
+      },
+    };
+  };
+  if !s_fin.ok { #none } else {
+    match utvpi_solve(s_fin.sv) {
+      #utSol(sol) -> match sol { #utSat(_, model) -> model.slice(0, dims), #utUnsat -> #none },
+      #utRefused(_) -> #none,
+    }
+  }
+}
+
+/// Checks if any point in [initial_p] remains uncovered by [boundaries] U [prior_pieces].
+local find_uncovered_sym_point(
+  initial_p: [SymPieceAxis],
+  domain: [SymAxisInterval],
+  boundaries: [SymBoundaryBox],
+  prior_pieces: [SymBoundaryBox],
+) -> [int] | #none {
+  dims = initial_p.len;
+  all_b = boundaries ++ prior_pieces;
+  cuts = loop i {
+    initial .out: [[SymAxisInterval]] = [];
+    while i < all_b.len;
+    out' = match all_b[i] {
+      #outOfBounds -> out,
+      c -> if c.axes.len == dims {
+        any_e = loop j {
+          initial .e = false;
+          while !e && j < c.axes.len;
+          e' = sym_axis_is_empty(
+            c.axes[j] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0)),
+          );
+        }.e;
+        if !any_e then out.push(c.axes) else out
+      } else { out },
+    };
+  }.out;
+  pending = loop ci {
+    initial .cur: [[SymPieceAxis]] = [initial_p];
+    while ci < cuts.len && cur.len > 0;
+    cut = cuts[ci] else #outOfBounds -> [];
+    cur' = loop pi {
+      initial .nxt: [[SymPieceAxis]] = [];
+      while pi < cur.len;
+      pc = cur[pi] else #outOfBounds -> [];
+      nxt' = if nxt.len >= 256 then nxt.push(pc) else subtract_sym_box(pc, cut, nxt);
+    }.nxt;
+  }.cur;
+  loop i {
+    initial .wit: [int] | #none = #none;
+    while i < pending.len && match wit { #none -> true, _ -> false };
+    wit' = solve_sym_piece_utvpi(pending[i] else #outOfBounds -> [], domain);
+  }.wit
+}
+
+/// Checks symbolic multi-dimensional read obligation `target \ (domain U boundaries U prior) == empty`.
+///
+/// ## Params
+/// - [boundaries]: Boundary boxes.
+/// - [prior_pieces]: Prior piecewise family boxes.
+/// - [read]: Symbolic [SymReadDemand].
+///
+/// ## Returns
+/// `MultiDimObligation`.
+check_sym_read_obligation(
+  boundaries: [SymBoundaryBox],
+  prior_pieces: [SymBoundaryBox],
+  read: SymReadDemand,
+) -> MultiDimObligation {
+  dims = read.domain.len;
+  if dims == 0 || dims != read.target.len {
+    MultiDimObligation(span: read.span, discharged: false, counterexample: #none)
+  } else {
+    base = loop i {
+      initial .out: [SymPieceAxis] = [];
+      while i < read.target.len;
+      iv = read.target[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+      out' = out.push(SymPieceAxis(los: [iv.lo], his: [iv.hi]));
+    }.out;
+    chk = loop axis {
+      initial .wit: [int] | #none = #none;
+      while axis < dims && match wit { #none -> true, _ -> false };
+      d_ax = read.domain[axis] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+      ax0 = base[axis] else #outOfBounds -> SymPieceAxis(los: [], his: []);
+      w1: [int] | #none = match pax_add_hi(ax0, sym_ep_shift(d_ax.lo, -1)) {
+        #none -> #none,
+        la -> find_uncovered_sym_point(set_pax(base, axis, la), read.domain, boundaries, prior_pieces),
+      };
+      wit' = match w1 {
+        #none -> match pax_add_lo(ax0, sym_ep_shift(d_ax.hi, 1)) {
+          #none -> #none,
+          ra -> find_uncovered_sym_point(set_pax(base, axis, ra), read.domain, boundaries, prior_pieces),
+        },
+        w -> w,
+      };
+    };
+    match chk.wit {
+      #none -> MultiDimObligation(span: read.span, discharged: true, counterexample: #none),
+      w -> MultiDimObligation(span: read.span, discharged: false, counterexample: w),
+    }
+  }
+}
+
+/// Returns a witness coordinate if symbolic boxes [a] and [b] can intersect.
+///
+/// ## Params
+/// - [a]: Left box axes.
+/// - [b]: Right box axes.
+///
+/// ## Returns
+/// Witness coordinate `[int]` or `#none`.
+check_sym_box_overlap(a: [SymAxisInterval], b: [SymAxisInterval]) -> [int] | #none = if a.len == 0
+  || a.len != b.len { #none } else {
+  inter = loop i {
+    initial .out: [SymPieceAxis] = [];
+    initial .ok = true;
+    while ok && i < a.len;
+    pa = a[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+    ca = b[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+    if sym_axis_is_empty(pa) || sym_axis_is_empty(ca) {
+      ok' = false;
+    } else {
+      ax0 = SymPieceAxis(los: [pa.lo], his: [pa.hi]);
+      match pax_add_lo(ax0, ca.lo) {
+        #none -> {
+          ok' = false;
+        },
+        ax1 -> match pax_add_hi(ax1, ca.hi) {
+          #none -> {
+            ok' = false;
+          },
+          ax2 -> {
+            out' = out.push(ax2);
+          },
+        },
+      };
+    };
+  };
+  if inter.ok then solve_sym_piece_utvpi(inter.out, []) else #none
+};
+
+/// Returns `true` when any axis in [axes] carries a symbolic endpoint.
+local has_sym_axis(axes: [SymAxisInterval]) -> bool = loop i {
+  initial .h = false;
+  while !h && i < axes.len;
+  a = axes[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+  ls = match a.lo.sym { #none -> false, _ -> true };
+  hs = match a.hi.sym { #none -> false, _ -> true };
+  h' = ls || hs;
+}.h;
+
+/// Checks whether any symbolic boundary box overlaps another boundary box.
+///
+/// ## Params
+/// - [boundaries]: List of [SymBoundaryBox]es.
+///
+/// ## Returns
+/// `[(Span, [int])]` colliding spans with witnesses.
+check_sym_boundary_collisions(boundaries: [SymBoundaryBox]) -> [(Span, [int])] {
+  any_sym = loop i {
+    initial .h = false;
+    while !h && i < boundaries.len;
+    h' = match boundaries[i] { #outOfBounds -> false, b -> has_sym_axis(b.axes) };
+  }.h;
+  if !any_sym { [] } else {
+    loop j {
+      initial .out: [(Span, [int])] = [];
+      while j < boundaries.len;
+      out' = match boundaries[j] {
+        #outOfBounds -> out,
+        cur -> {
+          cur_sym = has_sym_axis(cur.axes);
+          hit = loop i {
+            initial .w: [int] | #none = #none;
+            while i < j && match w { #none -> true, _ -> false };
+            w' = match boundaries[i] {
+              #outOfBounds -> w,
+              prev -> if cur_sym || has_sym_axis(prev.axes) {
+                check_sym_box_overlap(prev.axes, cur.axes)
+              } else { w },
+            };
+          }.w;
+          match hit { #none -> out, w -> out.push((cur.span, w)) }
+        },
+      };
+    }.out
+  }
+}
+
+/// Checks whether single-point [pt] (1D) is guaranteed covered by [boundaries] or [prior_pieces].
+///
+/// ## Params
+/// - [pt]: 1D `SymEndpoint`.
+/// - [boundaries]: Explicit boundaries.
+/// - [prior_pieces]: Prior piecewise domains.
+///
+/// ## Returns
+/// `true` iff covered.
+is_1d_sym_point_covered(
+  pt: SymEndpoint,
+  boundaries: [SymBoundaryBox],
+  prior_pieces: [SymBoundaryBox],
+) -> bool {
+  ax = SymPieceAxis(los: [pt], his: [pt]);
+  match find_uncovered_sym_point([ax], [], boundaries, prior_pieces) { #none -> true, _ -> false }
+}
+
+/// Iteratively extracts a `SymEndpoint` from [root].
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [root]: Expression handle.
+///
+/// ## Returns
+/// `SymEndpoint | #none`.
+extract_sym_endpoint(arena: AstArena, interner: StringInterner, root: ExprId) -> SymEndpoint
+  | #none = extract_sym_endpoint_impl(arena, interner, root);
+
+/// Extracts an inclusive `SymAxisInterval` from an `IndexKey`.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [key]: Index key.
+///
+/// ## Returns
+/// `SymAxisInterval | #none`.
+extract_index_key_sym_interval(arena: AstArena, interner: StringInterner, key: IndexKey) -> SymAxisInterval
+  | #none = extract_index_key_sym_interval_impl(arena, interner, key);

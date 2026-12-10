@@ -1,0 +1,103 @@
+//! Unordered sibling operand enumeration and member/index receiver extraction backing
+//! `effects.demand_cone_eval`.
+//!
+//! Mirrors: crates/zed-check/src/effects/demand_cone_eval.rs
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Returns the receiver expression for port member/method/index operations.
+///
+/// ## Params
+/// - [expr]: AST `Expr` node.
+///
+/// ## Returns
+/// Receiver `ExprId` or `#none`.
+receiver_of_member_or_index(expr: Expr) -> ExprId | #none = match expr {
+  #methodCall(mc) -> mc.receiver,
+  #mutMethodCall(mc) -> mc.receiver,
+  #field(f) -> f.receiver,
+  #safeField(f) -> f.receiver,
+  #readFacet(rf) -> rf.receiver,
+  #index(ix) -> ix.receiver,
+  _ -> #none,
+};
+
+/// Appends optional argument values from [args] onto [init].
+local push_call_arg_vals(init: [ExprId], args: [CallArg]) -> [ExprId] = loop i {
+  initial .out = init;
+  while i < args.len;
+  out' = match args[i] { #outOfBounds -> out, a -> match a.value { #none -> out, v -> out.push(v) } };
+}.out;
+
+/// Collects all unordered sibling operand expressions of [expr].
+///
+/// ## Params
+/// - [expr]: AST `Expr` node.
+///
+/// ## Returns
+/// Sibling operand `[ExprId]`.
+collect_unordered_operands(expr: Expr) -> [ExprId] = match expr {
+  #unary(u) -> [u.operand],
+  #is(ei) -> [ei.expr],
+  #field(f) -> [f.receiver],
+  #safeField(f) -> [f.receiver],
+  #readFacet(rf) -> [rf.receiver],
+  #loop(lp) -> [lp.body],
+  #binary(b) -> [b.lhs, b.rhs],
+  #infixCall(ic) -> [ic.lhs, ic.rhs],
+  #index(ix) -> [ix.receiver, ix.index],
+  #range(r) -> match r.end { #none -> [r.start], e -> [r.start, e] },
+  #call(ec) -> push_call_arg_vals([ec.callee], ec.args),
+  #methodCall(mc) -> push_call_arg_vals([mc.receiver], mc.args),
+  #mutMethodCall(mc) -> push_call_arg_vals([mc.receiver], mc.args),
+  #withFacet(wf) -> push_call_arg_vals([wf.base], wf.args),
+  #tuple(xs) -> xs,
+  #array(xs) -> xs,
+  #display(d) -> match d {
+    #empty -> [],
+    #set(xs) -> xs,
+    #map(es) -> loop i {
+      initial .out: [ExprId] = [];
+      while i < es.len;
+      out' = match es[i] {
+        #outOfBounds -> out,
+        p -> {
+          (k, v) = p;
+          out.push(k).push(v)
+        },
+      };
+    }.out,
+  },
+  #record(fs) -> loop i {
+    initial .out: [ExprId] = [];
+    while i < fs.len;
+    out' = match fs[i] { #outOfBounds -> out, f -> match f.value { #none -> out, v -> out.push(v) } };
+  }.out,
+  #with(ew) -> loop i {
+    initial .out: [ExprId] = [ew.base];
+    while i < ew.updates.len;
+    out' = match ew.updates[i] { #outOfBounds -> out, u -> out.push(u.value) };
+  }.out,
+  #stringInterp(si) -> loop i {
+    initial .out: [ExprId] = [];
+    while i < si.parts.len;
+    out' = match si.parts[i] {
+      #outOfBounds -> out,
+      p -> match p { #hole(h) -> out.push(h), #literal(_) -> out },
+    };
+  }.out,
+  #for(ef) -> {
+    o1 = loop i {
+      initial .out: [ExprId] = [];
+      while i < ef.gens.len;
+      out' = match ef.gens[i] { #outOfBounds -> out, g -> out.push(g.iter) };
+    }.out;
+    o2 = match ef.guard { #none -> o1, gd -> o1.push(gd) };
+    o2.push(ef.body)
+  },
+  _ -> [],
+};

@@ -1,0 +1,435 @@
+//! Iterative AST traversal helpers for external-effect collection, call-graph construction, and post-order
+//! expression annotation (`design/03-06 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/effects/walk.rs
+
+import check.effects.dead_types.{DeadBranchTable, dead_is_branch_dead};
+
+import check.s3_core.lit_eval.{str_ends_with};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Collected items discovered during an iterative live-body traversal.
+///
+/// ## Fields
+/// - [exprs]: Live expressions visited (excluding dead branches and lambda bodies).
+/// - [stmts]: Statements visited inside live blocks.
+/// - [dead_roots]: Root expressions of statically dead branches encountered.
+struct LiveBodyItems { exprs: [ExprId], stmts: [StmtId], dead_roots: [ExprId] }
+
+/// Collected items discovered during an iterative all-body traversal (including dead branches).
+///
+/// ## Fields
+/// - [exprs]: All expressions visited (stopping at lambdas).
+/// - [stmts]: All statements visited inside blocks.
+struct AllBodyItems { exprs: [ExprId], stmts: [StmtId] }
+
+/// Returns `true` when [target] is a primed loop-generation state push (`x'[i] <- v;`).
+///
+/// ## Params
+/// - [target]: Push target AST node.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `true` iff single-segment primed loop push.
+is_primed_loop_push(target: PushTarget, interner: StringInterner) -> bool {
+  no_port = match target.port { #none -> true, _ -> false };
+  if !no_port || target.path.len != 1 { false } else {
+    sym = target.path[0] else #outOfBounds -> SymId(raw: -1);
+    match interner_resolve(interner, sym) { #none -> false, name -> str_ends_with(name, "'") }
+  }
+}
+
+/// Appends optional `CallArg` value handles onto [out].
+local push_call_arg_vals(out: [ExprId], args: [CallArg]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < args.len;
+  acc' = match args[i] { #outOfBounds -> acc, a -> match a.value { #none -> acc, v -> acc.push(v) } };
+}.acc;
+
+/// Appends control-flow and call child expression handles of [expr] onto [out].
+local push_control_and_call_children(expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
+  #if(ei) -> {
+    o1 = out.push(ei.cond).push(ei.then_branch);
+    match ei.else_branch { #none -> o1, eb -> o1.push(eb) }
+  },
+  #else(ee) -> loop i {
+    initial .acc = out.push(ee.expr);
+    while i < ee.arms.len;
+    acc' = match ee.arms[i] { #outOfBounds -> acc, arm -> acc.push(arm.body) };
+  }.acc,
+  #match(em) -> loop i {
+    initial .acc = out.push(em.scrutinee);
+    while i < em.arms.len;
+    acc' = match em.arms[i] {
+      #outOfBounds -> acc,
+      arm -> {
+        a1 = match arm.guard { #none -> acc, g -> acc.push(g) };
+        a1.push(arm.body)
+      },
+    };
+  }.acc,
+  #call(ec) -> push_call_arg_vals(out.push(ec.callee), ec.args),
+  #methodCall(mc) -> push_call_arg_vals(out.push(mc.receiver), mc.args),
+  #mutMethodCall(mc) -> push_call_arg_vals(out.push(mc.receiver), mc.args),
+  #withFacet(wf) -> push_call_arg_vals(out.push(wf.base), wf.args),
+  #without(wo) -> match wo.args {
+    #none -> out.push(wo.base),
+    args -> push_call_arg_vals(out.push(wo.base), args),
+  },
+  #with(ew) -> loop i {
+    initial .acc = out.push(ew.base);
+    while i < ew.updates.len;
+    acc' = match ew.updates[i] { #outOfBounds -> acc, u -> acc.push(u.value) };
+  }.acc,
+  #for(ef) -> {
+    o1 = loop i {
+      initial .acc = out;
+      while i < ef.gens.len;
+      acc' = match ef.gens[i] { #outOfBounds -> acc, g -> acc.push(g.iter) };
+    }.acc;
+    o2 = match ef.guard { #none -> o1, gd -> o1.push(gd) };
+    o2.push(ef.body)
+  },
+  _ -> out,
+};
+
+/// Appends all direct non-block child expression handles of [expr] onto [out].
+///
+/// ## Params
+/// - [expr]: AST `Expr` node.
+/// - [out]: Destination expression buffer.
+///
+/// ## Returns
+/// Updated `[ExprId]`.
+push_non_block_children(expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
+  #unary(u) -> out.push(u.operand),
+  #annotated(a) -> out.push(a.expr),
+  #is(ei) -> out.push(ei.expr),
+  #field(f) -> out.push(f.receiver),
+  #safeField(f) -> out.push(f.receiver),
+  #readFacet(f) -> out.push(f.receiver),
+  #loop(l) -> out.push(l.body),
+  #binary(b) -> out.push(b.lhs).push(b.rhs),
+  #infixCall(ic) -> out.push(ic.lhs).push(ic.rhs),
+  #index(ix) -> out.push(ix.receiver).push(ix.index),
+  #range(r) -> {
+    o1 = out.push(r.start);
+    match r.end { #none -> o1, e -> o1.push(e) }
+  },
+  #tuple(xs) -> out ++ xs,
+  #array(xs) -> out ++ xs,
+  #parBool(pb) -> out ++ pb.operands,
+  #record(fs) -> loop i {
+    initial .acc = out;
+    while i < fs.len;
+    acc' = match fs[i] { #outOfBounds -> acc, f -> match f.value { #none -> acc, v -> acc.push(v) } };
+  }.acc,
+  #display(d) -> match d {
+    #empty -> out,
+    #set(xs) -> out ++ xs,
+    #map(es) -> loop i {
+      initial .acc = out;
+      while i < es.len;
+      acc' = match es[i] {
+        #outOfBounds -> acc,
+        pair -> {
+          (k, v) = pair;
+          acc.push(k).push(v)
+        },
+      };
+    }.acc,
+  },
+  #stringInterp(si) -> loop i {
+    initial .acc = out;
+    while i < si.parts.len;
+    acc' = match si.parts[i] {
+      #outOfBounds -> acc,
+      p -> match p { #hole(h) -> acc.push(h), #literal(_) -> acc },
+    };
+  }.acc,
+  _ -> push_control_and_call_children(expr, out),
+};
+
+/// Unwraps nested `#annotated` declaration wrappers to the inner `DeclId`.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [did]: Outer declaration handle.
+///
+/// ## Returns
+/// Inner unwrapped `DeclId`.
+unwrap_decl_annots(ast: AstArena, did: DeclId) -> DeclId = loop {
+  initial .cur = did;
+  initial done = false;
+  while !done;
+  match arena_decl(ast, cur) {
+    #annotated(an) -> {
+      cur' = an.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Appends direct body expression handles of statement [sid] onto [stack].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [sid]: Statement handle.
+/// - [stack]: Destination expression buffer.
+///
+/// ## Returns
+/// Updated `[ExprId]`.
+push_stmt_body_exprs(ast: AstArena, sid: StmtId, stack: [ExprId]) -> [ExprId] = match arena_stmt(ast, sid) {
+  #none -> stack,
+  #bind(b) -> stack.push(b.value),
+  #initial(i) -> stack.push(i.value),
+  #while(v) -> stack.push(v),
+  #until(v) -> stack.push(v),
+  #expr(v) -> stack.push(v),
+  #indexedDef(id) -> stack.push(id.value),
+  #push(p) -> stack.push(p.value) ++ p.target.keys,
+  #emit(em) -> match em.target { #none -> stack.push(em.value), t -> stack.push(em.value) ++ t.keys },
+  #return(vs) -> stack ++ vs,
+  #decl(raw_did) -> {
+    did = unwrap_decl_annots(ast, raw_did);
+    match arena_decl(ast, did) {
+      #bind(b) -> stack.push(b.value),
+      #expr(v) -> stack.push(v),
+      #indexedDef(id) -> stack.push(id.value),
+      #push(p) -> stack.push(p.value) ++ p.target.keys,
+      _ -> stack,
+    }
+  },
+  #break -> stack,
+  #error -> stack,
+};
+
+/// Returns `true` when statement [sid] is a non-primed external push or emit statement.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [sid]: Statement handle.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `true` iff non-primed external push/emit.
+stmt_is_non_primed_push(ast: AstArena, sid: StmtId, interner: StringInterner) -> bool = match arena_stmt(
+  ast,
+  sid,
+) {
+  #push(p) -> !is_primed_loop_push(p.target, interner),
+  #emit(em) -> match em.target { #none -> true, t -> !is_primed_loop_push(t, interner) },
+  #decl(raw_did) -> {
+    did = unwrap_decl_annots(ast, raw_did);
+    match arena_decl(ast, did) { #push(p) -> !is_primed_loop_push(p.target, interner), _ -> false }
+  },
+  _ -> false,
+};
+
+/// Appends top-level expression roots of declaration [did] for post-order annotation.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [did]: Declaration handle.
+/// - [out]: Destination expression buffer.
+///
+/// ## Returns
+/// Updated `[ExprId]`.
+push_decl_roots_for_annotation(ast: AstArena, did: DeclId, out: [ExprId]) -> [ExprId] {
+  inner = unwrap_decl_annots(ast, did);
+  match arena_decl(ast, inner) {
+    #function(f) -> {
+      o1 = loop i {
+        initial .acc = out;
+        while i < f.params.len;
+        acc' = match f.params[i] {
+          #outOfBounds -> acc,
+          p -> match p.default { #none -> acc, d -> acc.push(d) },
+        };
+      }.acc;
+      o1.push(f.body)
+    },
+    #method(m) -> {
+      o1 = loop i {
+        initial .acc = out;
+        while i < m.params.len;
+        acc' = match m.params[i] {
+          #outOfBounds -> acc,
+          p -> match p.default { #none -> acc, d -> acc.push(d) },
+        };
+      }.acc;
+      o1.push(m.body)
+    },
+    #bind(b) -> out.push(b.value),
+    #expr(v) -> out.push(v),
+    #indexedDef(id) -> out.push(id.value),
+    #push(p) -> out.push(p.value) ++ p.target.keys,
+    _ -> out,
+  }
+}
+
+/// Appends all direct children of [eid] onto post-order annotation [stack].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [eid]: Expression handle.
+/// - [stack]: Post-order `(ExprId, expanded)` work stack.
+///
+/// ## Returns
+/// Updated work stack.
+push_all_expr_children_for_annotation(ast: AstArena, eid: ExprId, stack: [(ExprId, bool)]) -> [(
+  ExprId,
+  bool,
+)] = match arena_expr(ast, eid) {
+  #none -> stack,
+  #lambda(lam) -> {
+    s1 = loop i {
+      initial .acc = stack;
+      while i < lam.params.len;
+      acc' = match lam.params[i] {
+        #outOfBounds -> acc,
+        p -> match p.default { #none -> acc, d -> acc.push((d, false)) },
+      };
+    }.acc;
+    s1.push((lam.body, false))
+  },
+  #block(blk) -> {
+    s1: [(ExprId, bool)] = match blk.tail { #none -> stack, t -> stack.push((t, false)) };
+    loop i {
+      initial .acc: [(ExprId, bool)] = s1;
+      while i < blk.stmts.len;
+      acc' = match blk.stmts[i] {
+        #outOfBounds -> acc,
+        sid -> {
+          kids = match arena_stmt(ast, sid) {
+            #decl(did) -> push_decl_roots_for_annotation(ast, did, []),
+            _ -> push_stmt_body_exprs(ast, sid, []),
+          };
+          loop j {
+            initial .a = acc;
+            while j < kids.len;
+            a' = a.push((kids[j] else #outOfBounds -> 0, false));
+          }.a
+        },
+      };
+    }.acc
+  },
+  other -> {
+    kids = push_non_block_children(other, []);
+    loop j {
+      initial .acc = stack;
+      while j < kids.len;
+      acc' = acc.push((kids[j] else #outOfBounds -> 0, false));
+    }.acc
+  },
+};
+
+/// Iteratively collects all live expressions, live statements, and dead roots under [root] (`$O(|body|)`).
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [dead]: Active `DeadBranchTable`.
+/// - [root]: Body root expression.
+///
+/// ## Returns
+/// [LiveBodyItems].
+collect_live_body_items(ast: AstArena, dead: DeadBranchTable, root: ExprId) -> LiveBodyItems {
+  ee: [ExprId] = [];
+  st = loop {
+    initial stack: [ExprId] = [root];
+    initial .exprs: [ExprId] = [];
+    initial .stmts: [StmtId] = [];
+    initial .dead_roots: [ExprId] = [];
+    while stack.len > 0;
+    (srest, eid) = stack.pop() else #empty -> (ee, 0);
+    if dead_is_branch_dead(dead, eid) {
+      dead_roots' = dead_roots.push(eid);
+      stack' = srest;
+    } else {
+      exprs' = exprs.push(eid);
+      match arena_expr(ast, eid) {
+        #none -> {
+          stack' = srest;
+        },
+        #lambda(_) -> {
+          stack' = srest;
+        },
+        #block(blk) -> {
+          s1 = match blk.tail { #none -> srest, t -> srest.push(t) };
+          blk_res = loop i {
+            initial .st_acc = stmts;
+            initial .sk_acc = s1;
+            while i < blk.stmts.len;
+            sid = blk.stmts[i] else #outOfBounds -> 0;
+            st_acc' = st_acc.push(sid);
+            sk_acc' = push_stmt_body_exprs(ast, sid, sk_acc);
+          };
+          stmts' = blk_res.st_acc;
+          stack' = blk_res.sk_acc;
+        },
+        other -> {
+          stack' = push_non_block_children(other, srest);
+        },
+      };
+    };
+  };
+  LiveBodyItems(exprs: st.exprs, stmts: st.stmts, dead_roots: st.dead_roots)
+}
+
+/// Iteratively collects all expressions and statements under [root] ignoring dead branches (`$O(|body|)`).
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [root]: Body root expression.
+///
+/// ## Returns
+/// [AllBodyItems].
+collect_all_body_items(ast: AstArena, root: ExprId) -> AllBodyItems {
+  ee: [ExprId] = [];
+  st = loop {
+    initial stack: [ExprId] = [root];
+    initial .exprs: [ExprId] = [];
+    initial .stmts: [StmtId] = [];
+    while stack.len > 0;
+    (srest, eid) = stack.pop() else #empty -> (ee, 0);
+    exprs' = exprs.push(eid);
+    match arena_expr(ast, eid) {
+      #none -> {
+        stack' = srest;
+      },
+      #lambda(_) -> {
+        stack' = srest;
+      },
+      #block(blk) -> {
+        s1 = match blk.tail { #none -> srest, t -> srest.push(t) };
+        blk_res = loop i {
+          initial .st_acc = stmts;
+          initial .sk_acc = s1;
+          while i < blk.stmts.len;
+          sid = blk.stmts[i] else #outOfBounds -> 0;
+          st_acc' = st_acc.push(sid);
+          sk_acc' = push_stmt_body_exprs(ast, sid, sk_acc);
+        };
+        stmts' = blk_res.st_acc;
+        stack' = blk_res.sk_acc;
+      },
+      other -> {
+        stack' = push_non_block_children(other, srest);
+      },
+    };
+  };
+  AllBodyItems(exprs: st.exprs, stmts: st.stmts)
+}

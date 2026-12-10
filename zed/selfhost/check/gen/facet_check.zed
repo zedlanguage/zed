@@ -1,0 +1,364 @@
+//! Iterative checking for `::len`, `::frames`, `with bound(n)`, `*.` mutating method calls, and
+//! generation-scoped block statements (`initial`, `while`, `until`, `break;`) (`design/03-04 §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/gen/facet_check.rs
+
+import check.gen.retention.{validate_bound_facet};
+
+import check.gen.state.{GenTable};
+
+import check.gen.types.{
+  E_GEN_BREAK_INVALID,
+  E_GEN_INITIAL_SCOPE,
+  E_GEN_INVALID_BOUND_FACET,
+  E_GEN_UNBOUNDED_FRAMES,
+  GenVarPlan,
+  emit_gen_error,
+  retention_max_frames,
+};
+
+import check.s3_core.env.{
+  CheckEnv,
+  CheckInputs,
+  check_env_binder_def,
+  check_env_set_expr_ty,
+  rv_expr_resolution,
+};
+
+import domains.interval.{iv_at_least, iv_from_i64};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr, arena_stmt};
+
+import syntax.ast.dot_assign_arena.{arena_stmt_ack_target};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.arena_ctors.{arena_bounded_morphism, arena_int_interval, arena_int_singleton, arena_morphism};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.subtype.{is_subtype};
+
+/// Resolves the loop expression handle owning [receiver] when [receiver] names a checked `loop`/`for`.
+///
+/// ## Params
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [receiver]: Facet receiver expression handle.
+///
+/// ## Returns
+/// Owning loop `ExprId` or `#none`.
+resolve_loop_plan_expr(gen_tbl: GenTable, inputs: CheckInputs, receiver: ExprId) -> ExprId
+  | #none = if gen_tbl.loops.contains(receiver) { receiver } else {
+  match rv_expr_resolution(inputs.resolved, receiver) {
+    #resSingle(def_id) -> match gen_tbl.loop_def_plans.get(def_id.raw) { #notFound -> #none, lid -> lid },
+    _ -> #none,
+  }
+};
+
+/// Returns `true` when [receiver] refers to a checked `loop`/`for` binding.
+///
+/// ## Params
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [receiver]: Receiver expression handle.
+///
+/// ## Returns
+/// `true` iff loop facet receiver.
+is_loop_facet_receiver(
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  receiver: ExprId,
+) -> bool = match resolve_loop_plan_expr(gen_tbl, inputs, receiver) { #none -> false, _ -> true };
+
+/// Synthesizes `sim::len` or `s::len` facet type.
+local finish_len_facet(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  id: ExprId,
+  loop_expr: ExprId | #none,
+  recv_ty: TypeId,
+) -> (CheckEnv, TypeId) {
+  (a1, ty) = match loop_expr {
+    #none -> {
+      rnn = arena_int_interval(env.arena, iv_at_least(0));
+      ra = extract_atoms(rnn.arena, recv_ty);
+      rp = without_atoms(ra.arena, recv_ty);
+      is_str = rp.id.raw != rp.arena.never.raw
+        && match is_subtype(rp.arena, rp.id.raw, rp.arena.str_ty.raw) { #ok(b) -> b, #refusal(_) -> false };
+      if is_str && ra.id.raw != rp.arena.never.raw {
+        ru = arena_union(rp.arena, [rnn.id, ra.id]);
+        (ru.arena, ru.id)
+      } else { (rp.arena, rnn.id) }
+    },
+    lid -> match gen_tbl.loops.get(lid) {
+      #notFound -> {
+        rnn = arena_int_interval(env.arena, iv_at_least(0));
+        (rnn.arena, rnn.id)
+      },
+      plan -> match plan.step_count.exact_const {
+        #none -> {
+          lo = if !plan.step_count.may_be_zero then 1 else 0;
+          ri = arena_int_interval(env.arena, iv_at_least(lo));
+          (ri.arena, ri.id)
+        },
+        c -> {
+          rs = arena_int_singleton(env.arena, c);
+          (rs.arena, rs.id)
+        },
+      },
+    },
+  };
+  (check_env_set_expr_ty(env with { arena = a1 }, id, ty), ty)
+}
+
+/// Computes exact domain interval `[max(0, exact_len - bound), exact_len - 1]` for bounded `::frames`.
+local frames_exact_domain(arena: TypeArena, exact_len: int, explicit_bound: int | #none) -> (
+  TypeArena,
+  TypeId,
+) {
+  lo = match explicit_bound { #none -> 0, b -> if exact_len > b then exact_len - b else 0 };
+  if exact_len <= 0 || lo >= exact_len { (arena, arena.never) } else {
+    ri = arena_int_interval(arena, iv_from_i64(lo, exact_len - 1));
+    (ri.arena, ri.id)
+  }
+}
+
+/// Synthesizes `sim::frames` and enforces the demanded-history rule (`E_GEN_UNBOUNDED_FRAMES`).
+local finish_frames_facet(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  id: ExprId,
+  loop_expr: ExprId | #none,
+  span: Span,
+) -> (CheckEnv, GenTable, TypeId) {
+  explicit_bound: int | #none = match gen_tbl.bounded_frames_exprs.get(id) { #notFound -> #none, b -> b };
+  match loop_expr {
+    #none -> {
+      rp = arena_int_interval(env.arena, iv_at_least(0));
+      rm = arena_bounded_morphism(rp.arena, rp.arena.never, rp.id, rp.arena.any_struct, false);
+      (check_env_set_expr_ty(env with { arena = rm.arena }, id, rm.id), gen_tbl, rm.id)
+    },
+    lid -> match gen_tbl.loops.get(lid) {
+      #notFound -> {
+        rp = arena_int_interval(env.arena, iv_at_least(0));
+        rm = arena_bounded_morphism(rp.arena, rp.arena.never, rp.id, rp.arena.any_struct, false);
+        (check_env_set_expr_ty(env with { arena = rm.arena }, id, rm.id), gen_tbl, rm.id)
+      },
+      plan -> {
+        no_eb = match explicit_bound { #none -> true, _ -> false };
+        need_err = !plan.step_count.has_upper_bound && no_eb;
+        gt1 = match explicit_bound {
+          #none -> gen_tbl,
+          n -> {
+            nb = match plan.demanded_bound { #none -> n, p -> if n > p then n else p };
+            gvs = loop i {
+              initial .out: [GenVarPlan] = [];
+              while i < plan.gen_vars.len;
+              out' = match plan.gen_vars[i] {
+                #outOfBounds -> out,
+                gv -> out.push(gv with { retention = retention_max_frames(gv.retention, n) }),
+              };
+            }.out;
+            gen_tbl with { loops = gen_tbl.loops.set(lid, plan with { demanded_bound = nb, gen_vars = gvs }) }
+          },
+        };
+        e1 = if need_err {
+          emit_gen_error(
+            env,
+            E_GEN_UNBOUNDED_FRAMES,
+            span,
+            "runtime `::frames` read on a loop with no proven upper step bound requires `with bound(n)`",
+          )
+        } else { env };
+        fin = plan.step_count.has_upper_bound || !no_eb;
+        (a1, ty) = match plan.step_count.exact_const {
+          #none -> {
+            rp = arena_int_interval(e1.arena, iv_at_least(0));
+            rm = arena_bounded_morphism(rp.arena, rp.arena.never, rp.id, plan.frame_ty, fin);
+            (rm.arena, rm.id)
+          },
+          n -> {
+            (a0, dom) = frames_exact_domain(e1.arena, n, explicit_bound);
+            rm = arena_bounded_morphism(a0, dom, dom, plan.frame_ty, true);
+            (rm.arena, rm.id)
+          },
+        };
+        (check_env_set_expr_ty(e1 with { arena = a1 }, id, ty), gt1, ty)
+      },
+    },
+  }
+}
+
+/// Finishes `Expr::ReadFacet` (`sim::len`, `sim::frames`, `::readsExternal`, `::writesExternal`).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [id]: `ReadFacet` expression handle.
+/// - [receiver]: Receiver expression handle.
+/// - [facet]: Facet name symbol.
+/// - [recv_ty]: Receiver semantic `TypeId` (ignored for intra-loop `self::frames`).
+/// - [skip_recv_pop]: True for intra-loop `self::frames`.
+/// - [span]: Facet expression span.
+///
+/// ## Returns
+/// `(CheckEnv, GenTable, TypeId)`.
+finish_read_facet(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  id: ExprId,
+  receiver: ExprId,
+  facet: SymId,
+  recv_ty: TypeId,
+  skip_recv_pop: bool,
+  span: Span,
+) -> (CheckEnv, GenTable, TypeId) = if skip_recv_pop {
+  frame_ty = match arena_expr(inputs.ast, receiver) {
+    #name(sym) -> loop {
+      initial i = gen_tbl.active_loops.len;
+      initial .ft = env.arena.any_struct;
+      initial done = false;
+      while !done && i > 0;
+      ni = i - 1;
+      (ft', done') = match gen_tbl.active_loops[ni] {
+        #outOfBounds -> (ft, done),
+        c -> match c.loop_name {
+          #none -> (ft, done),
+          ln -> if ln.raw == sym.raw then (c.frame_ty, true) else (ft, done),
+        },
+      };
+      i' = ni;
+    }.ft,
+    _ -> env.arena.any_struct,
+  };
+  rm = arena_morphism(env.arena, env.arena.int_ty, frame_ty, false);
+  (check_env_set_expr_ty(env with { arena = rm.arena }, id, rm.id), gen_tbl, rm.id)
+} else {
+  loop_expr = resolve_loop_plan_expr(gen_tbl, inputs, receiver);
+  fname = interner_resolve(inputs.interner, facet) else #none -> "";
+  if fname == "len" {
+    (e1, ty) = finish_len_facet(env, gen_tbl, id, loop_expr, recv_ty);
+    (e1, gen_tbl, ty)
+  } else if fname == "frames" { finish_frames_facet(env, gen_tbl, id, loop_expr, span) } else if fname
+    == "readsExternal"
+    || fname == "writesExternal" {
+    (check_env_set_expr_ty(env, id, env.arena.bool_ty), gen_tbl, env.arena.bool_ty)
+  } else { (check_env_set_expr_ty(env, id, env.arena.any), gen_tbl, env.arena.any) }
+};
+
+/// Validates `with bound(n)` on `Expr::WithFacet` and records the bound on [base].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [base]: Inner facet expression handle.
+/// - [facet]: Facet name symbol.
+/// - [args]: Facet arguments.
+/// - [span]: Expression span.
+///
+/// ## Returns
+/// `(CheckEnv, GenTable)`.
+check_with_bound_facet(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  base: ExprId,
+  facet: SymId,
+  args: [CallArg],
+  span: Span,
+) -> (CheckEnv, GenTable) = if (interner_resolve(inputs.interner, facet) else #none -> "") == "bound" {
+  match validate_bound_facet(inputs.ast, inputs.interner, args, span) {
+    #valid(n) -> (env, gen_tbl with { bounded_frames_exprs = gen_tbl.bounded_frames_exprs.set(base, n) }),
+    #invalid(msg, bad_sp) -> (
+      emit_gen_error(env, E_GEN_INVALID_BOUND_FACET, bad_sp, msg),
+      gen_tbl with { bounded_frames_exprs = gen_tbl.bounded_frames_exprs.set(base, 0) },
+    ),
+  }
+} else { (env, gen_tbl) };
+
+/// Validates generation-scoped block statement legality (`initial`, `while`, `until`, `break;`, ack target).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [callable_depth]: Current enclosing callable depth.
+/// - [sid]: Statement handle.
+/// - [span]: Statement span.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+validate_gen_stmt_scope(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  callable_depth: int,
+  sid: StmtId,
+  span: Span,
+) -> CheckEnv = match arena_stmt(inputs.ast, sid) {
+  #none -> env,
+  stmt -> {
+    active_opt = if gen_tbl.active_loops.len > 0 {
+      gen_tbl.active_loops[gen_tbl.active_loops.len - 1] else #outOfBounds -> #none
+    } else { #none };
+    in_same_call = match active_opt { #none -> false, c -> c.callable_depth == callable_depth };
+    in_loop_call = match active_opt { #none -> false, c -> c.is_loop && c.callable_depth == callable_depth };
+    match stmt {
+      #initial(_) -> if !in_loop_call {
+        emit_gen_error(
+          env,
+          E_GEN_INITIAL_SCOPE,
+          span,
+          "`initial` is only valid directly inside a `loop` body",
+        )
+      } else { env },
+      #while(_) -> if !in_same_call {
+        emit_gen_error(
+          env,
+          E_GEN_BREAK_INVALID,
+          span,
+          "`while` guard is only valid directly inside a `loop` or `for` body",
+        )
+      } else { env },
+      #until(_) -> if !in_same_call {
+        emit_gen_error(
+          env,
+          E_GEN_BREAK_INVALID,
+          span,
+          "`until` guard is only valid directly inside a `loop` or `for` body",
+        )
+      } else { env },
+      #break -> if !in_same_call {
+        emit_gen_error(
+          env,
+          E_GEN_BREAK_INVALID,
+          span,
+          "`break;` is only valid directly inside a `loop` or `for` (cannot cross a lambda or function"
+            ++ " boundary)",
+        )
+      } else { env },
+      #push(_) -> match arena_stmt_ack_target(inputs.ast, sid) {
+        #none -> env,
+        (ack_sym, _) -> match check_env_binder_def(env, ack_sym, span) {
+          #none -> env,
+          d -> env with { def_types = env.def_types.set(d.raw, env.arena.unit) },
+        },
+      },
+      _ -> env,
+    }
+  },
+};

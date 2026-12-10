@@ -1,0 +1,298 @@
+//! Tier-2 live-patch rewind eligibility oracle (`can_promote_idempotent_rewind`) and adjacent duplicate write
+//! coalescing planner (`plan_adjacent_write_coalescing`) (`design/05-09 §§4.3, 4.7`).
+//!
+//! Mirrors: crates/zed-check/src/effects/idempotent_plan.rs
+
+import check.effects.idempotent_compose.{EffectOpNode};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import span.source_file.{utf8_byte_slice};
+
+import span.types.{span_synthetic};
+
+/// External write trace record captured for an active frame during live patching (`design/05-09 §4.3`).
+///
+/// ## Fields
+/// - [port_op]: Canonical port operation name (e.g. `"kv.put"`, `"log.append"`).
+/// - [arg_digest]: BLAKE3 digest of evaluated arguments.
+/// - [idempotent_write]: Whether this write satisfies `idempotentWrite == true`.
+/// - [key_id]: Optional statically resolved key identity for multi-write disjointness.
+/// - [has_distinct_keys_proof]: `true` iff `#distinctKeys` proves keys on `port_op` do not alias.
+struct FrameWriteRecord {
+  port_op: Utf8String,
+  arg_digest: Digest,
+  idempotent_write: bool,
+  key_id: int | #none,
+  has_distinct_keys_proof: bool,
+}
+
+/// Reason why an active frame cannot promote from Tier 3 to Tier 2 rewind.
+///
+/// ## Variants
+/// - [#nonIdempotentWriteExecuted]: Executed a non-idempotent external write (`1 != 2`).
+/// - [#nonIdempotentExecutedPrefix]: Executed multi-write prefix is not composite-idempotent.
+/// - [#executedIdempotentWriteDeleted]: New version removed an already-executed idempotent write (`1 -> 0`).
+/// - [#argumentsChanged]: New version retained the port op but changed its evaluated arguments.
+/// - [#writeOrderChanged]: New version inserted/reordered writes before/within the executed prefix.
+type RewindRejectReason = #nonIdempotentWriteExecuted(Utf8String)
+  | #nonIdempotentExecutedPrefix(Utf8String)
+  | #executedIdempotentWriteDeleted(Utf8String)
+  | #argumentsChanged(Utf8String)
+  | #writeOrderChanged(Utf8String);
+
+/// Tier-2 vs Tier-3 live-patch rewind decision (`design/05-09 §4.3`).
+///
+/// ## Variants
+/// - [#tier2PureEntryRewindAndReplay]: Safe to rewind frame to entry and replay (`replayed_count`).
+/// - [#tier3EffectBoundaryDefer]: Fail closed: defer patch to next effect boundary (`reason`).
+type LivePatchTierDecision = #tier2PureEntryRewindAndReplay(int)
+  | #tier3EffectBoundaryDefer(RewindRejectReason);
+
+/// Per-port prefix state while verifying executed prefix idempotency.
+local struct PrefixOpState {
+  all_distinct_keys: bool,
+  first_op: Utf8String,
+  first_key: int | #none,
+  first_arg: Digest,
+  multiple_distinct: bool,
+}
+
+/// Extracts port prefix before the final `.` in [port_op] (or `""` when no `.` exists).
+local port_of(port_op: Utf8String) -> Utf8String {
+  n = port_op.byte_len;
+  dot_pos = loop {
+    initial i = n;
+    initial .found = -1;
+    while i > 0 && found < 0;
+    ni = i - 1;
+    if (port_op.byte_at(ni) else #outOfBounds -> 0) == 46 {
+      found' = ni;
+    };
+    i' = ni;
+  }.found;
+  if dot_pos < 0 then "" else (utf8_byte_slice(port_op, 0, dot_pos) else #none -> "")
+}
+
+/// Optional integer equality.
+local opt_int_eq(a: int | #none, b: int | #none) -> bool = match a {
+  #none -> match b { #none -> true, _ -> false },
+  va -> match b { #none -> false, vb -> va == vb },
+};
+
+/// Verifies that [executed_writes] is itself composite-idempotent in `$O(|\text{exec}|)`.
+local check_executed_prefix_idempotent(executed_writes: [FrameWriteRecord]) -> #ok
+  | #err(RewindRejectReason) {
+  st = loop i {
+    initial op_state: Map(Utf8String, PrefixOpState) = Map();
+    initial seen_keys: Map((Utf8String, int), (Utf8String, Digest)) = Map();
+    initial .err: RewindRejectReason | #none = #none;
+    while i < executed_writes.len && match err { #none -> true, _ -> false };
+    ew = executed_writes[i]
+      else #outOfBounds -> FrameWriteRecord(
+        port_op: "",
+        arg_digest: digest_zero(),
+        idempotent_write: true,
+        key_id: #none,
+        has_distinct_keys_proof: false,
+      );
+    if !ew.idempotent_write {
+      err' = #nonIdempotentWriteExecuted(ew.port_op);
+    } else {
+      port = port_of(ew.port_op);
+      match op_state.get(port) {
+        #notFound -> {
+          dk = ew.has_distinct_keys_proof && match ew.key_id { #none -> false, _ -> true };
+          seen_keys' = match ew.key_id {
+            #none -> seen_keys,
+            k -> if dk then seen_keys.set((port, k), (ew.port_op, ew.arg_digest)) else seen_keys,
+          };
+          op_state' = op_state.set(
+            port,
+            PrefixOpState(
+              all_distinct_keys: dk,
+              first_op: ew.port_op,
+              first_key: ew.key_id,
+              first_arg: ew.arg_digest,
+              multiple_distinct: false,
+            ),
+          );
+        },
+        ps -> match ew.key_id {
+          #none -> if ps.multiple_distinct
+            || ps.first_op != ew.port_op
+            || !opt_int_eq(ps.first_key, ew.key_id)
+            || !digest_eq(ps.first_arg, ew.arg_digest) {
+            err' = #nonIdempotentExecutedPrefix(ew.port_op);
+          },
+          k -> if ps.all_distinct_keys && ew.has_distinct_keys_proof {
+            match seen_keys.get((port, k)) {
+              #notFound -> {
+                seen_keys' = seen_keys.set((port, k), (ew.port_op, ew.arg_digest));
+                op_state' = op_state.set(port, ps with { multiple_distinct = true });
+              },
+              prev -> {
+                (pop, parg) = prev;
+                if pop != ew.port_op || !digest_eq(parg, ew.arg_digest) {
+                  err' = #nonIdempotentExecutedPrefix(ew.port_op);
+                };
+              },
+            };
+          } else if ps.multiple_distinct
+            || ps.first_op != ew.port_op
+            || !opt_int_eq(ps.first_key, ew.key_id)
+            || !digest_eq(ps.first_arg, ew.arg_digest) {
+            err' = #nonIdempotentExecutedPrefix(ew.port_op);
+          },
+        },
+      };
+    };
+  };
+  match st.err { #none -> #ok, r -> #err(r) }
+}
+
+/// Tier-2 live-patch rewind eligibility oracle (`design/05-09 §4.3`) in `$O(|\text{exec}| + |\text{new}|)`.
+///
+/// ## Params
+/// - [executed_writes]: Writes already performed by the active frame.
+/// - [new_version_writes]: Writes planned by the patched function version.
+///
+/// ## Returns
+/// [LivePatchTierDecision].
+can_promote_idempotent_rewind(
+  executed_writes: [FrameWriteRecord],
+  new_version_writes: [FrameWriteRecord],
+) -> LivePatchTierDecision = match check_executed_prefix_idempotent(executed_writes) {
+  #err(reason) -> #tier3EffectBoundaryDefer(reason),
+  #ok -> {
+    idx_tbl = loop i {
+      initial .by_op: Map(Utf8String, Set(Utf8String)) = Map();
+      initial .non_idemp: Set(Utf8String) = Set();
+      while i < new_version_writes.len;
+      (by_op', non_idemp') = match new_version_writes[i] {
+        #outOfBounds -> (by_op, non_idemp),
+        nw -> if nw.idempotent_write {
+          hex = nw.arg_digest.to_hex;
+          es: Set(Utf8String) = Set();
+          cur_set = by_op.get(nw.port_op) else #notFound -> es;
+          (by_op.set(nw.port_op, cur_set.insert(hex)), non_idemp)
+        } else { (by_op, non_idemp.insert(nw.port_op)) },
+      };
+    };
+    chk = loop idx {
+      initial .reject: RewindRejectReason | #none = #none;
+      while idx < executed_writes.len && match reject { #none -> true, _ -> false };
+      reject' = match executed_writes[idx] {
+        #outOfBounds -> reject,
+        ew -> {
+          exact = match new_version_writes[idx] {
+            #outOfBounds -> false,
+            nw -> nw.idempotent_write && nw.port_op == ew.port_op && digest_eq(nw.arg_digest, ew.arg_digest),
+          };
+          if !exact {
+            ew_hex = ew.arg_digest.to_hex;
+            match idx_tbl.by_op.get(ew.port_op) {
+              #notFound -> if idx_tbl.non_idemp.contains(ew.port_op) {
+                #nonIdempotentWriteExecuted(ew.port_op)
+              } else { #executedIdempotentWriteDeleted(ew.port_op) },
+              digs -> if digs.contains(ew_hex) { #writeOrderChanged(ew.port_op) } else {
+                #argumentsChanged(ew.port_op)
+              },
+            }
+          } else { reject }
+        },
+      };
+    };
+    match chk.reject {
+      #none -> #tier2PureEntryRewindAndReplay(executed_writes.len),
+      r -> #tier3EffectBoundaryDefer(r),
+    }
+  },
+};
+
+/// One step in a linear sequence audited for adjacent duplicate write coalescing.
+///
+/// ## Fields
+/// - [op]: Underlying `EffectOpNode` descriptor.
+/// - [arg_digest]: Deterministic 32-byte argument digest.
+/// - [is_barrier]: `true` iff this step acts as an external synchronization barrier.
+struct CoalesceStep { op: EffectOpNode, arg_digest: Digest, is_barrier: bool }
+
+/// Result of [plan_adjacent_write_coalescing].
+///
+/// ## Fields
+/// - [kept_indices]: Indices preserved in the coalesced schedule.
+/// - [coalesced_indices]: Indices of redundant duplicate idempotent writes removed (`1 == 2`).
+struct CoalescePlan { kept_indices: [int], coalesced_indices: [int] }
+
+/// Signature of the most recent coalescable write.
+local struct LastWriteSig { port_id: int, op_name: Utf8String, key_expr_id: int | #none, arg_digest: Digest }
+
+/// Linear `$O(N)` planner collapsing adjacent identical idempotent writes `w(x); w(x)` -> `w(x)`.
+///
+/// ## Params
+/// - [steps]: Ordered linear sequence of [CoalesceStep]s.
+///
+/// ## Returns
+/// [CoalescePlan] (never drops the first execution, `1 != 0`).
+plan_adjacent_write_coalescing(steps: [CoalesceStep]) -> CoalescePlan {
+  res = loop idx {
+    initial .kept: [int] = [];
+    initial .coalesced: [int] = [];
+    initial last_w: LastWriteSig | #none = #none;
+    while idx < steps.len;
+    step = steps[idx]
+      else #outOfBounds -> CoalesceStep(
+        op: EffectOpNode(
+          op_name: "",
+          port_id: 0,
+          key_expr_id: #none,
+          arg_digest: #none,
+          is_read: false,
+          is_write: false,
+          is_order_independent_read: false,
+          op_idempotent_write: false,
+          args_deterministic: false,
+          args_depend_on_prior_read: false,
+          has_distinct_keys_proof: false,
+          has_verified_idempotent_contract: false,
+          is_resource_close: false,
+          span: span_synthetic(),
+        ),
+        arg_digest: digest_zero(),
+        is_barrier: false,
+      );
+    if step.is_barrier || step.op.is_read && !step.op.is_order_independent_read {
+      last_w' = #none;
+      kept' = kept.push(idx);
+    } else if !step.op.is_write {
+      kept' = kept.push(idx);
+    } else {
+      elig = step.op.op_idempotent_write && step.op.args_deterministic && !step.op.args_depend_on_prior_read;
+      if !elig {
+        last_w' = #none;
+        kept' = kept.push(idx);
+      } else {
+        same = match last_w {
+          #none -> false,
+          lw -> lw.port_id == step.op.port_id
+            && lw.op_name == step.op.op_name
+            && opt_int_eq(lw.key_expr_id, step.op.key_expr_id)
+            && digest_eq(lw.arg_digest, step.arg_digest),
+        };
+        if same {
+          coalesced' = coalesced.push(idx);
+        } else {
+          last_w' = LastWriteSig(
+            port_id: step.op.port_id,
+            op_name: step.op.op_name,
+            key_expr_id: step.op.key_expr_id,
+            arg_digest: step.arg_digest,
+          );
+          kept' = kept.push(idx);
+        };
+      };
+    };
+  };
+  CoalescePlan(kept_indices: res.kept, coalesced_indices: res.coalesced)
+}

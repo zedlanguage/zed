@@ -1,0 +1,320 @@
+//! Static loop boundary coverage verification backing `check.gen.loop_check` (`design/03-04 §4.1–§4.4`).
+//!
+//! Mirrors: crates/zed-check/src/gen/loop_plan.rs
+
+import check.gen.boundary.{check_1d_boundary_coverage};
+
+import check.gen.boundary_expr.{classify_relative_offset_typed};
+
+import check.gen.boundary_types.{Boundary1D, SelfRead1D};
+
+import check.gen.flow_types.{LoopFlowAnalysis};
+
+import check.gen.state.{LoopBodyState};
+
+import check.gen.types.{
+  BreakCheckpointPlan,
+  E_GEN_FORWARD_READ,
+  E_GEN_MISSING_BOUNDARY,
+  E_GEN_SELF_CYCLE,
+  E_GEN_UNBOUNDED_LOOKBACK,
+  E_GEN_UNVERSIONED_SELF_READ,
+  StepCountPlan,
+  emit_gen_error,
+};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import check.s3_core.lit_eval.{int_to_dec, sort_dedup_ints};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.gen.{primed_base_name};
+
+import syntax.ast.ids.{ExprId};
+
+/// Appends [read] onto `reads_by_var[sym.raw]`.
+local push_var_read(m: Map(int, [SelfRead1D]), sym: SymId, read: SelfRead1D) -> Map(int, [SelfRead1D]) {
+  er: [SelfRead1D] = [];
+  m.set(sym.raw, (m.get(sym.raw) else #notFound -> er).push(read))
+}
+
+/// Appends lookback read demands onto `reads_by_var` for either one field or whole frame.
+local push_lookback_targets(
+  state: LoopBodyState,
+  flow: LoopFlowAnalysis,
+  lb_expr: ExprId,
+  lo: int,
+  hi: int,
+  span: Span,
+  reads_by_var: Map(int, [SelfRead1D]),
+  seen_whole: Set((int, int)),
+) -> (Map(int, [SelfRead1D]), Set((int, int))) = match flow.lookback_fields.get(lb_expr) {
+  #notFound -> if seen_whole.contains((lo, hi)) { (reads_by_var, seen_whole) } else {
+    rd = SelfRead1D(lo:, hi:, span:, reason: #explicitRead);
+    m1 = loop i {
+      initial .m = reads_by_var;
+      while i < state.summary.gen_vars.len;
+      m' = push_var_read(m, state.summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1), rd);
+    }.m;
+    m2 = loop i {
+      initial .m = m1;
+      while i < state.summary.step_locals.len;
+      m' = match state.summary.step_locals[i] {
+        #outOfBounds -> m,
+        sl -> if !sl.is_local then push_var_read(m, sl.name, rd) else m,
+      };
+    }.m;
+    (m2, seen_whole.insert((lo, hi)))
+  },
+  field -> (
+    push_var_read(reads_by_var, field, SelfRead1D(lo:, hi:, span:, reason: #explicitRead)),
+    seen_whole,
+  ),
+};
+
+/// Classifies one lookback index expression into `(lo, hi)` or emits a diagnostic.
+local classify_one_lookback(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  state: LoopBodyState,
+  idx_expr: ExprId,
+  span: Span,
+) -> (CheckEnv, (int, int) | #none) = match classify_relative_offset_typed(
+  env,
+  inputs,
+  idx_expr,
+  state.step_var,
+) {
+  #negativeLookback(k) -> (env, (0 - k, -1)),
+  #boundedDynamicLookback(u) -> (env, (0 - u, -1)),
+  #constant(c) -> if c < 0 { (env, (c, c)) } else {
+    (
+      emit_gen_error(
+        env,
+        E_GEN_FORWARD_READ,
+        span,
+        "intra-loop frame lookback must target a strictly prior step (`< t`)",
+      ),
+      #none,
+    )
+  },
+  #zeroOffset -> (
+    emit_gen_error(
+      env,
+      E_GEN_SELF_CYCLE,
+      span,
+      "same-step intra-loop frame read (`::frames[t]`) is forbidden",
+    ),
+    #none,
+  ),
+  #forwardRead(_) -> (
+    emit_gen_error(
+      env,
+      E_GEN_FORWARD_READ,
+      span,
+      "intra-loop frame lookback must target a strictly prior step (`< t`)",
+    ),
+    #none,
+  ),
+  #unrelated -> (
+    emit_gen_error(
+      env,
+      E_GEN_UNVERSIONED_SELF_READ,
+      span,
+      "unversioned dynamic frame lookback requires a proved `t - k` (`k : int[1..=W]`) offset",
+    ),
+    #none,
+  ),
+  #unboundedLookback -> (
+    emit_gen_error(
+      env,
+      E_GEN_UNBOUNDED_LOOKBACK,
+      span,
+      "unbounded data-dependent frame lookback requires `k : int[1..=W]`",
+    ),
+    #none,
+  ),
+};
+
+/// Collects explicit lookback reads (`walk::frames[t - k]`) and diagnoses invalid lookbacks.
+local collect_lookback_reads(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  state: LoopBodyState,
+  flow: LoopFlowAnalysis,
+  reads_by_var: Map(int, [SelfRead1D]),
+) -> (CheckEnv, Map(int, [SelfRead1D])) {
+  res = loop i {
+    initial .e = env;
+    initial .m = reads_by_var;
+    initial seen_whole: Set((int, int)) = Set();
+    while i < state.summary.frame_lookbacks.len;
+    (e', m', seen_whole') = match state.summary.frame_lookbacks[i] {
+      #outOfBounds -> (e, m, seen_whole),
+      lb -> {
+        ln_ok = match state.loop_name {
+          #none -> true,
+          ln -> match lb.loop_name { #none -> false, l -> l.raw == ln.raw },
+        };
+        if ln_ok {
+          match lb.index {
+            #none -> (
+              emit_gen_error(
+                e,
+                E_GEN_UNBOUNDED_LOOKBACK,
+                lb.span,
+                "intra-loop `::frames` access must directly index a static negative offset",
+              ),
+              m,
+              seen_whole,
+            ),
+            idx_expr -> {
+              (e1, rng_opt) = classify_one_lookback(e, inputs, state, idx_expr, lb.span);
+              match rng_opt {
+                #none -> (e1, m, seen_whole),
+                (rlo, rhi) -> {
+                  (m1, sw1) = push_lookback_targets(state, flow, lb.expr, rlo, rhi, lb.span, m, seen_whole);
+                  (e1, m1, sw1)
+                },
+              }
+            },
+          }
+        } else { (e, m, seen_whole) }
+      },
+    };
+  };
+  (res.e, res.m)
+}
+
+/// Checks each collected variable's reads against `state.boundaries_by_var` and zero-step uninterned updates.
+local report_missing_loop_boundaries(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  state: LoopBodyState,
+  read_vars: [int],
+  reads_map: Map(int, [SelfRead1D]),
+  local_hidden: Set(int),
+  may_exit_zero: bool,
+) -> CheckEnv {
+  eb: [Boundary1D] = [];
+  er: [SelfRead1D] = [];
+  e2 = loop i {
+    initial .e = env;
+    while i < read_vars.len;
+    vraw = read_vars[i] else #outOfBounds -> -1;
+    reads = reads_map.get(vraw) else #notFound -> er;
+    e' = if reads.len == 0 { e } else {
+      cov = check_1d_boundary_coverage(state.boundaries_by_var.get(vraw) else #notFound -> eb, reads);
+      if cov.uncovered.len > 0 {
+        match cov.uncovered[0] {
+          #outOfBounds -> e,
+          first -> {
+            name = interner_resolve(inputs.interner, SymId(raw: vraw)) else #none -> "?";
+            emit_gen_error(
+              e,
+              E_GEN_MISSING_BOUNDARY,
+              first.read.span,
+              "missing boundary for generation variable `"
+                ++ name
+                ++ "` at frame index `"
+                ++ int_to_dec(first.witness)
+                ++ "`",
+            )
+          },
+        }
+      } else { e }
+    };
+  }.e;
+  if !may_exit_zero { e2 } else {
+    loop i {
+      initial .e = e2;
+      initial seen: Set(int) = Set();
+      while i < state.summary.gen_updates.len;
+      (seen', e') = match state.summary.gen_updates[i] {
+        #outOfBounds -> (seen, e),
+        upd -> {
+          no_base = match upd.base_sym { #none -> true, _ -> false };
+          if no_base && !upd.is_local && !local_hidden.contains(upd.sym.raw) && !seen.contains(upd.sym.raw) {
+            name = primed_base_name(inputs.interner, upd.sym) else #none -> "?";
+            (
+              seen.insert(upd.sym.raw),
+              emit_gen_error(
+                e,
+                E_GEN_MISSING_BOUNDARY,
+                upd.span,
+                "missing boundary for generation variable `" ++ name ++ "` at frame index `-1`",
+              ),
+            )
+          } else { (seen, e) }
+        },
+      };
+    }.e
+  }
+}
+
+/// Verifies all explicit negative self-reads, lookbacks, and implicit distance-1 sentinels in a `loop`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [state]: Active `LoopBodyState`.
+/// - [flow]: Completed `LoopFlowAnalysis`.
+/// - [checkpoints]: Computed `BreakCheckpointPlan`.
+/// - [step_count]: Synthesized `StepCountPlan`.
+/// - [carry_fallback_vars]: Raw `SymId`s relying on carry-forward fallback.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+check_loop_static_boundaries(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  state: LoopBodyState,
+  flow: LoopFlowAnalysis,
+  checkpoints: BreakCheckpointPlan,
+  step_count: StepCountPlan,
+  carry_fallback_vars: Set(int),
+) -> CheckEnv {
+  r0 = loop i {
+    initial .m: Map(int, [SelfRead1D]) = Map();
+    initial .syms: [int] = [];
+    while i < flow.bare_gen_reads.len;
+    (sym, sp) = flow.bare_gen_reads[i] else #outOfBounds -> (SymId(raw: -1), state.span);
+    m' = push_var_read(m, sym, SelfRead1D(lo: -1, hi: -1, span: sp, reason: #explicitRead));
+    syms' = syms.push(sym.raw);
+  };
+  local_hidden = loop i {
+    initial .s: Set(int) = Set();
+    while i < state.summary.local_hidden.len;
+    s' = s.insert((state.summary.local_hidden[i] else #outOfBounds -> SymId(raw: -1)).raw);
+  }.s;
+  may_exit_zero = step_count.may_be_zero
+    || checkpoints.break_levels.len > 0 && match step_count.exact_const { #none -> true, c -> c <= 1 };
+  (e1, r1) = collect_lookback_reads(env, inputs, state, flow, r0.m);
+  r2 = loop i {
+    initial .m = r1;
+    initial .syms = r0.syms;
+    while i < state.summary.gen_vars.len;
+    gv = state.summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1);
+    m1 = if flow.while_guard_gen_reads.contains(gv.raw) {
+      push_var_read(m, gv, SelfRead1D(lo: -1, hi: -1, span: state.span, reason: #whileGuardSentinel))
+    } else { m };
+    m2 = if may_exit_zero && !local_hidden.contains(gv.raw) {
+      push_var_read(m1, gv, SelfRead1D(lo: -1, hi: -1, span: state.span, reason: #zeroStepWhileSentinel))
+    } else { m1 };
+    m3 = if carry_fallback_vars.contains(gv.raw) {
+      push_var_read(m2, gv, SelfRead1D(lo: -1, hi: -1, span: state.span, reason: #carryForwardSentinel))
+    } else { m2 };
+    m' = m3;
+    syms' = syms.push(gv.raw);
+  };
+  r3_syms = loop i {
+    initial .s = r2.syms;
+    while i < state.summary.step_locals.len;
+    s' = match state.summary.step_locals[i] { #outOfBounds -> s, sl -> s.push(sl.name.raw) };
+  }.s;
+  read_vars = sort_dedup_ints(r3_syms);
+  report_missing_loop_boundaries(e1, inputs, state, read_vars, r2.m, local_hidden, may_exit_zero)
+}

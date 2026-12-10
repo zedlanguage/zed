@@ -1,0 +1,439 @@
+//! Iterative expression visitor for `UnusedGraph`, handling dead-branch pruning, call overload selection,
+//! punned fields, mutating loop-state receivers, and `::frames` lookback reads (`design/03-05b §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/unused_val/exprs.rs
+
+import check.block_check.unused_val.collect.{
+  CollectCtx,
+  LoopFrame,
+  ctx_lookup_loop_var,
+  ctx_push_annots,
+  ctx_push_call_args,
+  ctx_push_expr,
+  ctx_record_resolution,
+  ug_add_def_edge,
+  ug_add_edge,
+};
+
+import check.block_check.unused_val.stmts.{
+  block_has_bare_return,
+  prebind_block_local_fns,
+  prebind_loop_initials,
+};
+
+import check.s3_core.env.{rv_expr_resolution};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Records selected call target or fallback AST expression resolution onto [owner].
+local record_selected_or_res(
+  ctx: CollectCtx,
+  id: ExprId,
+  owner: int,
+) -> CollectCtx = match ctx.tbl.selected_calls.get(id) {
+  #notFound -> match rv_expr_resolution(ctx.inputs.resolved, id) {
+    #none -> ctx,
+    res -> ctx_record_resolution(ctx, owner, res),
+  },
+  sel -> ctx with { graph = ug_add_def_edge(ctx.graph, ctx.inputs, owner, DefId(raw: sel)) },
+};
+
+/// Resolves a mutating receiver chain `grid[i].f*.m()` to its root loop variable if any.
+local mut_receiver_loop_var(ctx: CollectCtx, receiver: ExprId) -> (DefId, int) | #none = loop {
+  initial cur = receiver;
+  initial .out: (DefId, int) | #none = #none;
+  initial done = false;
+  while !done;
+  match arena_expr(ctx.inputs.ast, cur) {
+    #index(ix) -> {
+      cur' = ix.receiver;
+    },
+    #field(f) -> {
+      cur' = f.receiver;
+    },
+    #annotated(an) -> {
+      cur' = an.expr;
+    },
+    #name(sym) -> {
+      done' = true;
+      out' = match ctx_lookup_loop_var(ctx, sym) {
+        #none -> #none,
+        (def_id, node) -> match rv_expr_resolution(ctx.inputs.resolved, cur) {
+          #resSingle(d) -> if d.raw == def_id.raw then (def_id, node) else #none,
+          _ -> #none,
+        },
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.out;
+
+/// Pushes only index expressions along a mutating receiver chain (`grid[i][j]*.m()`).
+local push_receiver_indices_only(
+  ctx: CollectCtx,
+  receiver: ExprId,
+  owner: int,
+  depth: int,
+) -> CollectCtx = loop {
+  initial cur = receiver;
+  initial .c = ctx;
+  initial done = false;
+  while !done;
+  match arena_expr(c.inputs.ast, cur) {
+    #index(ix) -> {
+      c' = ctx_push_expr(c, ix.index, owner, depth);
+      cur' = ix.receiver;
+    },
+    #field(f) -> {
+      cur' = f.receiver;
+    },
+    #annotated(an) -> {
+      cur' = an.expr;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.c;
+
+/// Records a `::frames[t].field` lookback read edge from [owner] onto the loop variable node.
+local record_frames_field_read(
+  ctx: CollectCtx,
+  receiver: ExprId,
+  field: SymId,
+  owner: int,
+) -> CollectCtx = loop {
+  initial cur = receiver;
+  initial .c = ctx;
+  initial done = false;
+  while !done;
+  match arena_expr(c.inputs.ast, cur) {
+    #index(ix) -> {
+      cur' = ix.receiver;
+    },
+    #annotated(an) -> {
+      cur' = an.expr;
+    },
+    #readFacet(rf) -> {
+      done' = true;
+      is_frames = match interner_resolve(c.inputs.interner, rf.facet) { #none -> false, s -> s == "frames" };
+      if is_frames {
+        node_opt: int | #none = match rv_expr_resolution(c.inputs.resolved, rf.receiver) {
+          #resSingle(d) -> match c.loop_def_vars.get(d.raw) {
+            #notFound -> #none,
+            vars -> match vars.get(field.raw) { #notFound -> #none, nd -> nd },
+          },
+          _ -> #none,
+        };
+        node_opt2: int | #none = match node_opt {
+          #none -> match arena_expr(c.inputs.ast, rf.receiver) {
+            #name(lsym) -> loop i {
+              initial .h: int | #none = #none;
+              while i < c.loops.len && match h { #none -> true, _ -> false };
+              h' = match c.loops[c.loops.len - 1 - i] {
+                #outOfBounds -> #none,
+                fr -> match fr.binding_sym {
+                  #none -> #none,
+                  bs -> if bs.raw == lsym.raw {
+                    match fr.vars.get(field.raw) { #notFound -> #none, (_, nd) -> nd }
+                  } else { #none },
+                },
+              };
+            }.h,
+            _ -> #none,
+          },
+          nd -> nd,
+        };
+        c' = match node_opt2 { #none -> c, nd -> c with { graph = ug_add_edge(c.graph, owner, nd) } };
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.c;
+
+/// Pushes child expressions of simple leaf/compound forms onto [ctx.work].
+local push_simple_children(ctx: CollectCtx, expr: Expr, owner: int, depth: int) -> CollectCtx = match expr {
+  #unary(u) -> ctx_push_expr(ctx, u.operand, owner, depth),
+  #is(ix) -> ctx_push_expr(ctx, ix.expr, owner, depth),
+  #readFacet(rf) -> ctx_push_expr(ctx, rf.receiver, owner, depth),
+  #binary(b) -> ctx_push_expr(ctx_push_expr(ctx, b.rhs, owner, depth), b.lhs, owner, depth),
+  #index(ix) -> ctx_push_expr(ctx_push_expr(ctx, ix.index, owner, depth), ix.receiver, owner, depth),
+  #range(r) -> {
+    c1 = match r.end { #none -> ctx, e -> ctx_push_expr(ctx, e, owner, depth) };
+    ctx_push_expr(c1, r.start, owner, depth)
+  },
+  #tuple(xs) -> loop i {
+    initial .c = ctx;
+    while i < xs.len;
+    c' = ctx_push_expr(c, xs[xs.len - 1 - i] else #outOfBounds -> -1, owner, depth);
+  }.c,
+  #array(xs) -> loop i {
+    initial .c = ctx;
+    while i < xs.len;
+    c' = ctx_push_expr(c, xs[xs.len - 1 - i] else #outOfBounds -> -1, owner, depth);
+  }.c,
+  #parBool(pb) -> loop i {
+    initial .c = ctx;
+    while i < pb.operands.len;
+    c' = ctx_push_expr(c, pb.operands[pb.operands.len - 1 - i] else #outOfBounds -> -1, owner, depth);
+  }.c,
+  #display(disp) -> match disp {
+    #set(xs) -> loop i {
+      initial .c = ctx;
+      while i < xs.len;
+      c' = ctx_push_expr(c, xs[xs.len - 1 - i] else #outOfBounds -> -1, owner, depth);
+    }.c,
+    #map(es) -> loop i {
+      initial .c = ctx;
+      while i < es.len;
+      (k, v) = es[es.len - 1 - i] else #outOfBounds -> (-1, -1);
+      c' = ctx_push_expr(ctx_push_expr(c, v, owner, depth), k, owner, depth);
+    }.c,
+    #empty -> ctx,
+  },
+  #stringInterp(si) -> loop i {
+    initial .c = ctx;
+    while i < si.parts.len;
+    c' = match si.parts[si.parts.len - 1 - i] { #hole(h) -> ctx_push_expr(c, h, owner, depth), _ -> c };
+  }.c,
+  _ -> ctx,
+};
+
+/// Schedules `#match` and `#for` children onto [ctx.work].
+local step_match_or_for(ctx: CollectCtx, expr: Expr, owner: int, depth: int) -> CollectCtx = match expr {
+  #match(m) -> {
+    c1 = loop i {
+      initial .c = ctx;
+      while i < m.arms.len;
+      c' = match m.arms[m.arms.len - 1 - i] {
+        #outOfBounds -> c,
+        arm -> {
+          ca = ctx_push_expr(c, arm.body, owner, depth);
+          match arm.guard { #none -> ca, g -> ctx_push_expr(ca, g, owner, depth) }
+        },
+      };
+    }.c;
+    ctx_push_expr(c1, m.scrutinee, owner, depth)
+  },
+  #for(fr) -> {
+    c1 = ctx_push_expr(ctx, fr.body, owner, depth);
+    c2 = match fr.guard { #none -> c1, g -> ctx_push_expr(c1, g, owner, depth) };
+    loop i {
+      initial .c = c2;
+      while i < fr.gens.len;
+      c' = match fr.gens[fr.gens.len - 1 - i] {
+        #outOfBounds -> c,
+        g -> ctx_push_expr(c, g.iter, owner, depth),
+      };
+    }.c
+  },
+  _ -> ctx,
+};
+
+/// Schedules control-flow and modifier expression children onto [ctx.work].
+local step_expr_rest(
+  ctx: CollectCtx,
+  id: ExprId,
+  expr: Expr,
+  owner: int,
+  depth: int,
+  loop_bind: (SymId, DefId | #none) | #none,
+) -> CollectCtx = match expr {
+  #annotated(an) -> {
+    c1 = ctx with { work = ctx.work.push(#expr(an.expr, owner, depth, loop_bind)) };
+    ctx_push_annots(c1, an.annots, owner, depth)
+  },
+  #lambda(lm) -> {
+    c1 = ctx_push_expr(ctx, lm.body, owner, depth);
+    loop i {
+      initial .c = c1;
+      while i < lm.params.len;
+      c' = match lm.params[lm.params.len - 1 - i] {
+        #outOfBounds -> c,
+        p -> match p.default { #none -> c, d -> ctx_push_expr(c, d, owner, depth) },
+      };
+    }.c
+  },
+  #if(ie) -> {
+    c1 = match ie.else_branch { #none -> ctx, eb -> ctx_push_expr(ctx, eb, owner, depth) };
+    ctx_push_expr(ctx_push_expr(c1, ie.then_branch, owner, depth), ie.cond, owner, depth)
+  },
+  #match(_) -> step_match_or_for(ctx, expr, owner, depth),
+  #for(_) -> step_match_or_for(ctx, expr, owner, depth),
+  #else(el) -> {
+    c1 = loop i {
+      initial .c = ctx;
+      while i < el.arms.len;
+      c' = match el.arms[el.arms.len - 1 - i] {
+        #outOfBounds -> c,
+        arm -> ctx_push_expr(c, arm.body, owner, depth),
+      };
+    }.c;
+    ctx_push_expr(c1, el.expr, owner, depth)
+  },
+  #withFacet(wf) -> ctx_push_expr(ctx_push_call_args(ctx, id, wf.args, owner, depth), wf.base, owner, depth),
+  #without(wo) -> {
+    c1 = match wo.args { #none -> ctx, args -> ctx_push_call_args(ctx, id, args, owner, depth) };
+    ctx_push_expr(c1, wo.base, owner, depth)
+  },
+  #with(w) -> {
+    c1 = loop i {
+      initial .c = ctx;
+      while i < w.updates.len;
+      c' = match w.updates[w.updates.len - 1 - i] {
+        #outOfBounds -> c,
+        u -> ctx_push_expr(c, u.value, owner, depth),
+      };
+    }.c;
+    ctx_push_expr(c1, w.base, owner, depth)
+  },
+  _ -> push_simple_children(ctx, expr, owner, depth),
+};
+
+/// Schedules a `#block` expression's statements and tail under a tracked lexical scope.
+local step_block(
+  ctx: CollectCtx,
+  block_id: ExprId,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  owner: int,
+  depth: int,
+) -> CollectCtx {
+  mark = ctx.scope_undo.len;
+  c0 = prebind_block_local_fns(ctx, stmts);
+  has_bare = block_has_bare_return(c0.tbl, c0.inputs, block_id, stmts, tail);
+  c1: CollectCtx = c0 with { work = c0.work.push(#popScope(mark)) };
+  c2 = match tail { #none -> c1, t -> ctx_push_expr(c1, t, owner, depth) };
+  loop i {
+    initial .c: CollectCtx = c2;
+    while i < stmts.len;
+    sid = stmts[stmts.len - 1 - i] else #outOfBounds -> -1;
+    c' = c with { work = c.work.push(#stmt(sid, owner, depth, has_bare)) };
+  }.c
+}
+
+/// Visits a `#mutMethodCall` node, redirecting loop-state mutations to the loop variable node.
+local step_mut_method_call(
+  ctx: CollectCtx,
+  id: ExprId,
+  receiver: ExprId,
+  args: [CallArg],
+  owner: int,
+  depth: int,
+) -> CollectCtx {
+  lv = mut_receiver_loop_var(ctx, receiver);
+  call_owner = match lv {
+    #none -> owner,
+    (_, node) -> if !ctx.eff.expr_writes.contains(id) then node else owner,
+  };
+  c1 = ctx_push_call_args(record_selected_or_res(ctx, id, call_owner), id, args, call_owner, depth);
+  match lv {
+    #none -> ctx_push_expr(c1, receiver, call_owner, depth),
+    _ -> push_receiver_indices_only(c1, receiver, call_owner, depth),
+  }
+}
+
+/// Visits one live expression node and enqueues its child worklist items.
+///
+/// ## Params
+/// - [ctx]: Active `CollectCtx`.
+/// - [id]: Expression handle.
+/// - [owner]: Consumer node ID.
+/// - [depth]: Lexical depth.
+/// - [loop_bind]: Optional enclosing loop binding `(sym, def_id)`.
+///
+/// ## Returns
+/// Updated `CollectCtx`.
+step_expr(
+  ctx: CollectCtx,
+  id: ExprId,
+  owner: int,
+  depth: int,
+  loop_bind: (SymId, DefId | #none) | #none,
+) -> CollectCtx {
+  if ctx.eff.dead_branches.contains(id) { ctx } else {
+    match arena_expr(ctx.inputs.ast, id) {
+      #none -> ctx,
+      #name(_) -> match rv_expr_resolution(ctx.inputs.resolved, id) {
+        #none -> ctx,
+        res -> ctx_record_resolution(ctx, owner, res),
+      },
+      #block(b) -> step_block(ctx, id, b.stmts, b.tail, owner, depth),
+      #loop(lp) -> {
+        (bsym, bdef): (SymId | #none, DefId | #none) = match loop_bind {
+          #none -> (#none, #none),
+          (s, d) -> (s, d),
+        };
+        fr0 = LoopFrame(binding_sym: bsym, binding_def: bdef, vars: Map());
+        (c1, fr1) = prebind_loop_initials(ctx, lp.body, depth, fr0);
+        c2 = c1 with { loops = c1.loops.push(fr1), work = c1.work.push(#popLoop) };
+        ctx_push_expr(c2, lp.body, owner, depth)
+      },
+      #call(c) -> {
+        c1 = ctx_push_call_args(ctx, id, c.args, owner, depth);
+        is_name = match arena_expr(c1.inputs.ast, c.callee) { #name(_) -> true, _ -> false };
+        match c1.tbl.selected_calls.get(id) {
+          #notFound -> ctx_push_expr(c1, c.callee, owner, depth),
+          sel -> if is_name {
+            c1 with { graph = ug_add_def_edge(c1.graph, c1.inputs, owner, DefId(raw: sel)) }
+          } else { ctx_push_expr(c1, c.callee, owner, depth) },
+        }
+      },
+      #infixCall(ic) -> ctx_push_expr(
+        ctx_push_expr(record_selected_or_res(ctx, id, owner), ic.rhs, owner, depth),
+        ic.lhs,
+        owner,
+        depth,
+      ),
+      #methodCall(mc) -> {
+        c1 = ctx_push_call_args(record_selected_or_res(ctx, id, owner), id, mc.args, owner, depth);
+        ctx_push_expr(c1, mc.receiver, owner, depth)
+      },
+      #mutMethodCall(mc) -> step_mut_method_call(ctx, id, mc.receiver, mc.args, owner, depth),
+      #field(f) -> {
+        c1 = match rv_expr_resolution(ctx.inputs.resolved, id) {
+          #none -> ctx,
+          res -> ctx_record_resolution(ctx, owner, res),
+        };
+        ctx_push_expr(record_frames_field_read(c1, f.receiver, f.field, owner), f.receiver, owner, depth)
+      },
+      #safeField(f) -> {
+        c1 = match rv_expr_resolution(ctx.inputs.resolved, id) {
+          #none -> ctx,
+          res -> ctx_record_resolution(ctx, owner, res),
+        };
+        ctx_push_expr(record_frames_field_read(c1, f.receiver, f.field, owner), f.receiver, owner, depth)
+      },
+      #record(fs) -> loop i {
+        initial .c = ctx;
+        while i < fs.len;
+        idx = fs.len - 1 - i;
+        c' = match fs[idx] {
+          #outOfBounds -> c,
+          rf -> match rf.value {
+            #none -> match c.inputs.resolved.record_field_pun_res.get((id, idx)) {
+              #notFound -> c,
+              res -> ctx_record_resolution(c, owner, res),
+            },
+            v -> ctx_push_expr(c, v, owner, depth),
+          },
+        };
+      }.c,
+      other -> step_expr_rest(ctx, id, other, owner, depth, loop_bind),
+    }
+  }
+}

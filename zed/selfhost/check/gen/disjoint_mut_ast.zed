@@ -1,0 +1,446 @@
+//! Algebraic key-expression extraction, `KeyDomain` conversion, and pattern/statement binder extraction split
+//! from `check.gen.disjoint_mut`.
+//!
+//! Mirrors: crates/zed-check/src/gen/disjoint_mut.rs
+
+import check.gen.boundary_expr.{extract_const_i64};
+
+import check.s3_core.env.{CheckInputs};
+
+import domains.injective.types.{IntTerm, KeyDomain, KeyExpr, OptRat};
+
+import domains.product as prod_dom;
+
+import domains.shapes.ext_dom as ext_dom;
+
+import domains.shapes.ext_dom_int as ext_int;
+
+import domains.units.ext_rat.{rat_zero};
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId, PatId, StmtId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+/// Sentinel masked key symbol for shadowed wildcard/rebound binders.
+MASKED_KEY_SYM_AST = SymId(raw: -1);
+
+/// Converts a `domains.product.IntDomain` into `domains.shapes.ext_dom_int.IntDomain`.
+local convert_int_domain(dom: prod_dom.IntDomain) -> ext_int.IntDomain {
+  iv: ext_dom.Interval = match dom.interval {
+    #empty -> #empty,
+    #range(lo, hi) -> {
+      elo: ext_dom.Bound = match lo { #negInf -> #negInf, #posInf -> #posInf, #finite(v) -> #finite(v:) };
+      ehi: ext_dom.Bound = match hi { #negInf -> #negInf, #posInf -> #posInf, #finite(v) -> #finite(v:) };
+      #range(lo: elo, hi: ehi)
+    },
+  };
+  cg = ext_int.Congruence(residue: dom.congruence.residue, modulus: dom.congruence.modulus);
+  fin = match dom.finite {
+    #none -> ext_int.OptFiniteSet(has: false, elems: []),
+    #some(fs) -> ext_int.OptFiniteSet(has: true, elems: fs.elems),
+  };
+  ext_int.IntDomain(interval: iv, congruence: cg, finite: fin)
+}
+
+/// Work op for iterative `TypeId -> KeyDomain` conversion.
+local type DomOp = #eval(TypeId) | #mkTuple(int);
+
+/// Converts a semantic `TypeId` iteratively into an algebraic `KeyDomain`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [root]: Semantic `TypeId`.
+///
+/// ## Returns
+/// `KeyDomain`.
+type_to_key_domain(arena: TypeArena, root: TypeId) -> KeyDomain {
+  eo: [DomOp] = [];
+  res = loop {
+    initial ops: [DomOp] = [#eval(root)];
+    initial .vals: [KeyDomain] = [];
+    while ops.len > 0;
+    (orest, op) = ops.pop() else #empty -> (eo, #mkTuple(0));
+    match op {
+      #mkTuple(n) -> {
+        start = max(0, vals.len - n);
+        elems = vals.slice(start, vals.len);
+        vals' = vals.slice(0, start).push(#tupleDom(elems:));
+        ops' = orest;
+      },
+      #eval(ty) -> match arena_get(arena, ty) {
+        #int(dom) -> {
+          vals' = vals.push(#intDom(id: convert_int_domain(dom)));
+          ops' = orest;
+        },
+        #rat -> {
+          vals' = vals.push(#ratDom(singleton: OptRat(has: false, val: rat_zero())));
+          ops' = orest;
+        },
+        #bool -> {
+          vals' = vals.push(#finite(card: 2));
+          ops' = orest;
+        },
+        #boolLit(_) -> {
+          vals' = vals.push(#finite(card: 1));
+          ops' = orest;
+        },
+        #unit -> {
+          vals' = vals.push(#finite(card: 1));
+          ops' = orest;
+        },
+        #tuple(elems) -> {
+          o0 = orest.push(#mkTuple(elems.len));
+          ops' = loop {
+            initial i = elems.len;
+            initial .oo = o0;
+            while i > 0;
+            ni = i - 1;
+            oo' = oo.push(#eval(elems[ni] else #outOfBounds -> arena.never));
+            i' = ni;
+          }.oo;
+        },
+        _ -> {
+          vals' = vals.push(#unbounded);
+          ops' = orest;
+        },
+      },
+    };
+  };
+  res.vals[0] else #outOfBounds -> #unbounded
+}
+
+/// Collects index expressions along a `receiver[i][j]` chain in outer-to-inner order.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [receiver]: Outermost receiver expression.
+///
+/// ## Returns
+/// Ordered `[ExprId]` index list.
+collect_receiver_indices(arena: AstArena, receiver: ExprId) -> [ExprId] {
+  rev = loop {
+    initial cur = receiver;
+    initial .out: [ExprId] = [];
+    initial done = false;
+    while !done;
+    match arena_expr(arena, cur) {
+      #index(ix) -> {
+        out' = out.push(ix.index);
+        cur' = ix.receiver;
+      },
+      #field(f) -> {
+        cur' = f.receiver;
+      },
+      #safeField(f) -> {
+        cur' = f.receiver;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.out;
+  loop {
+    initial i = rev.len;
+    initial .out: [ExprId] = [];
+    while i > 0;
+    ni = i - 1;
+    out' = out.push(rev[ni] else #outOfBounds -> 0);
+    i' = ni;
+  }.out
+}
+
+/// Converts a `KeyExpr` into `(terms, offset)` if integer affine.
+local as_int_linear(e: KeyExpr) -> ([IntTerm], int) | #none = match e {
+  #constInt(n) -> ([], n),
+  #coord(c) -> ([IntTerm(coord: c, coeff: 1)], 0),
+  #intLinear(terms, offset) -> (terms, offset),
+  _ -> #none,
+};
+
+/// Scales an affine `KeyExpr` by constant integer [k].
+local scale_linear(e: KeyExpr, k: int) -> KeyExpr = match as_int_linear(e) {
+  #none -> #opaque(depends_on_value: false, depends_on_coords: []),
+  pair -> {
+    (terms, off) = pair;
+    scaled = loop i {
+      initial .out: [IntTerm] = [];
+      while i < terms.len;
+      out' = match terms[i] {
+        #outOfBounds -> out,
+        t -> out.push(IntTerm(coord: t.coord, coeff: t.coeff * k)),
+      };
+    }.out;
+    #intLinear(terms: scaled, offset: off * k)
+  },
+};
+
+/// Adds `l + sign * r` when both are integer affine.
+local combine_linear(l: KeyExpr, r: KeyExpr, sign: int) -> KeyExpr = match as_int_linear(l) {
+  #none -> #opaque(depends_on_value: false, depends_on_coords: []),
+  pl -> match as_int_linear(r) {
+    #none -> #opaque(depends_on_value: false, depends_on_coords: []),
+    pr -> {
+      (tl, ol) = pl;
+      (tr, or_) = pr;
+      sr = loop i {
+        initial .out = tl;
+        while i < tr.len;
+        out' = match tr[i] {
+          #outOfBounds -> out,
+          t -> out.push(IntTerm(coord: t.coord, coeff: t.coeff * sign)),
+        };
+      }.out;
+      #intLinear(terms: sr, offset: ol + or_ * sign)
+    },
+  },
+};
+
+/// Combines already-evaluated operand `KeyExpr`s [l] and [r] under binary operator [op].
+local combine_bin_key_expr(op: BinOp, l: KeyExpr, r: KeyExpr) -> KeyExpr = match op {
+  #add -> combine_linear(l, r, 1),
+  #sub -> combine_linear(l, r, -1),
+  #mul -> match l {
+    #constInt(a) -> scale_linear(r, a),
+    _ -> match r {
+      #constInt(b) -> scale_linear(l, b),
+      _ -> #opaque(depends_on_value: false, depends_on_coords: []),
+    },
+  },
+  #mod -> match r {
+    #constInt(m) -> if m > 0 { #modExpr(inner: l, modulus: m) } else {
+      #opaque(depends_on_value: false, depends_on_coords: [])
+    },
+    _ -> #opaque(depends_on_value: false, depends_on_coords: []),
+  },
+  #intDiv -> match r {
+    #constInt(d) -> if d > 0 { #divExpr(inner: l, divisor: d) } else {
+      #opaque(depends_on_value: false, depends_on_coords: [])
+    },
+    _ -> #opaque(depends_on_value: false, depends_on_coords: []),
+  },
+  _ -> #opaque(depends_on_value: false, depends_on_coords: []),
+};
+
+/// Work op for iterative [extract_index_key_expr].
+local type KeyOp = #eval(ExprId) | #bin(BinOp) | #mkTuple(int);
+
+/// Extracts an algebraic `KeyExpr` iteratively from an index expression [root] over active [key_syms].
+///
+/// ## Params
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [root]: Index expression handle.
+/// - [key_syms]: Active bound key symbols.
+/// - [shadowed]: Shadow reference-count map.
+///
+/// ## Returns
+/// Extracted `KeyExpr`.
+extract_index_key_expr(
+  inputs: CheckInputs,
+  root: ExprId,
+  key_syms: [SymId],
+  shadowed: Map(int, int),
+) -> KeyExpr {
+  op_empty = #opaque(depends_on_value: false, depends_on_coords: []);
+  eo: [KeyOp] = [];
+  ek: [KeyExpr] = [];
+  res = loop {
+    initial ops: [KeyOp] = [#eval(root)];
+    initial .vals: [KeyExpr] = [];
+    while ops.len > 0;
+    (orest, op) = ops.pop() else #empty -> (eo, #mkTuple(0));
+    match op {
+      #bin(bop) -> {
+        (v1, r) = vals.pop() else #empty -> (ek, op_empty);
+        (v2, l) = v1.pop() else #empty -> (ek, op_empty);
+        vals' = v2.push(combine_bin_key_expr(bop, l, r));
+        ops' = orest;
+      },
+      #mkTuple(n) -> {
+        start = max(0, vals.len - n);
+        elems = vals.slice(start, vals.len);
+        vals' = vals.slice(0, start).push(#tuple(elems:));
+        ops' = orest;
+      },
+      #eval(eid) -> match extract_const_i64(inputs.ast, inputs.interner, eid) {
+        #none -> match arena_expr(inputs.ast, eid) {
+          #name(sym) -> {
+            ke = if (shadowed.get(sym.raw) else #notFound -> 0) > 0 { op_empty } else {
+              pos = loop i {
+                initial .f = -1;
+                while f < 0 && i < key_syms.len;
+                if (key_syms[i] else #outOfBounds -> MASKED_KEY_SYM_AST).raw == sym.raw {
+                  f' = i;
+                };
+              }.f;
+              if pos >= 0 then #coord(c: pos) else op_empty
+            };
+            vals' = vals.push(ke);
+            ops' = orest;
+          },
+          #binary(b) -> {
+            ops' = orest.push(#bin(b.op)).push(#eval(b.rhs)).push(#eval(b.lhs));
+          },
+          #tuple(xs) -> {
+            o0 = orest.push(#mkTuple(xs.len));
+            ops' = loop {
+              initial i = xs.len;
+              initial .oo = o0;
+              while i > 0;
+              ni = i - 1;
+              oo' = oo.push(#eval(xs[ni] else #outOfBounds -> 0));
+              i' = ni;
+            }.oo;
+          },
+          _ -> {
+            vals' = vals.push(op_empty);
+            ops' = orest;
+          },
+        },
+        c -> {
+          vals' = vals.push(#constInt(n: c));
+          ops' = orest;
+        },
+      },
+    };
+  };
+  res.vals[0] else #outOfBounds -> op_empty
+}
+
+/// Pushes pattern-field binders/sub-patterns onto `(stack, out)`.
+local push_pat_fields(fields: [PatField], stack: [PatId], out: [SymId]) -> ([PatId], [SymId]) {
+  sub = loop i {
+    initial .sk = stack;
+    initial .oo = out;
+    while i < fields.len;
+    (sk', oo') = match fields[i] {
+      #outOfBounds -> (sk, oo),
+      f -> match f.pat { #none -> (sk, oo.push(f.name)), sp -> (sk.push(sp), oo) },
+    };
+  };
+  (sub.sk, sub.oo)
+}
+
+/// Collects bound variable names from a pattern iteratively.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [root]: Root pattern handle.
+///
+/// ## Returns
+/// Bound `[SymId]` list.
+collect_pat_binders(ast: AstArena, root: PatId) -> [SymId] {
+  ep: [PatId] = [];
+  loop {
+    initial stack: [PatId] = [root];
+    initial .out: [SymId] = [];
+    while stack.len > 0;
+    (srest, pid) = stack.pop() else #empty -> (ep, 0);
+    match arena_pat(ast, pid) {
+      #name(sym) -> {
+        out' = out.push(sym);
+        stack' = srest;
+      },
+      #is(pi) -> {
+        out' = match pi.binder { #none -> out, sym -> out.push(sym) };
+        stack' = srest;
+      },
+      #tuple(ps) -> {
+        stack' = srest ++ ps;
+      },
+      #or(ps) -> {
+        stack' = srest ++ ps;
+      },
+      #list(pl) -> {
+        out' = match pl.rest { #none -> out, s -> out.push(s) };
+        stack' = srest ++ pl.items;
+      },
+      #atom(pa) -> {
+        (sk1, oo1) = push_pat_fields(pa.fields, srest ++ pa.ordered, out);
+        stack' = sk1;
+        out' = oo1;
+      },
+      #ctor(pc) -> {
+        (sk1, oo1) = push_pat_fields(pc.fields, srest, out);
+        stack' = sk1;
+        out' = oo1;
+      },
+      #record(fs) -> {
+        (sk1, oo1) = push_pat_fields(fs, srest, out);
+        stack' = sk1;
+        out' = oo1;
+      },
+      _ -> {
+        stack' = srest;
+      },
+    };
+  }.out
+}
+
+/// Collects named binders from `[BindTarget]`.
+///
+/// ## Params
+/// - [targets]: Binding targets.
+///
+/// ## Returns
+/// Named `[SymId]` list.
+collect_bind_names(targets: [BindTarget]) -> [SymId] = loop i {
+  initial .out: [SymId] = [];
+  while i < targets.len;
+  out' = match targets[i] { #outOfBounds -> out, #name(s) -> out.push(s), _ -> out };
+}.out;
+
+/// Extracts `(exprs, binders)` for one statement inside a block.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [sid]: Statement handle.
+///
+/// ## Returns
+/// `(exprs, binders)`.
+collect_stmt_scan_parts(ast: AstArena, sid: StmtId) -> ([ExprId], [SymId]) = match arena_stmt(ast, sid) {
+  #bind(b) -> ([b.value], collect_bind_names(b.targets)),
+  #initial(i) -> {
+    bs: [SymId] = match i.target { #typed(t) -> [t.name], #names(ns) -> ns, _ -> [] };
+    ([i.value], bs)
+  },
+  #indexedDef(id) -> ([id.value], [id.name]),
+  #while(e) -> ([e], []),
+  #until(e) -> ([e], []),
+  #expr(e) -> ([e], []),
+  #push(p) -> ([p.value], []),
+  #return(es) -> (es, []),
+  #decl(raw_did) -> {
+    cur = loop {
+      initial .d = raw_did;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, d) {
+        #annotated(an) -> {
+          d' = an.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.d;
+    match arena_decl(ast, cur) {
+      #bind(b) -> ([b.value], collect_bind_names(b.targets)),
+      #indexedDef(id) -> ([id.value], [id.name]),
+      #function(f) -> ([], [f.name]),
+      #expr(e) -> ([e], []),
+      #push(p) -> ([p.value], []),
+      _ -> ([], []),
+    }
+  },
+  _ -> ([], []),
+};

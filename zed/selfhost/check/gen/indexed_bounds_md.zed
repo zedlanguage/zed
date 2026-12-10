@@ -1,0 +1,429 @@
+//! Multi-dimensional boundary coverage, hyperplane wavefront acyclicity, and `#assertEmpty` obligation
+//! checking backing `check.gen.indexed_bounds` (`design/03-04 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-check/src/gen/indexed_bounds_md.rs
+
+import check.gen.boundary.{check_multi_dim_boundaries};
+
+import check.gen.boundary_sym.{
+  SymBoundaryBox,
+  SymReadDemand,
+  check_sym_read_obligation,
+  extract_index_key_sym_interval,
+};
+
+import check.gen.boundary_types.{
+  MultiDimBoundary,
+  MultiDimObligation,
+  MultiDimRead,
+  SymAxisInterval,
+  SymEndpoint,
+  opt_sym_eq,
+  sym_axis_is_empty,
+  sym_ep_const,
+  sym_ep_shift,
+};
+
+import check.gen.hyperplane.{solve_hyperplane_wavefront};
+
+import check.gen.indexed_bounds_md_scan.{
+  AxisReadKind,
+  collect_md_boundaries,
+  piecewise_domain_to_sym_interval,
+  report_md_collisions,
+  scan_md_self_reads,
+};
+
+import check.gen.state.{GenTable, IndexedDefState, encode_scope_key, gen_table_current_block};
+
+import check.gen.types.{
+  E_GEN_FORWARD_READ,
+  E_GEN_MISSING_BOUNDARY,
+  E_GEN_SELF_CYCLE,
+  E_GEN_UNBOUNDED_LOOKBACK,
+  E_GEN_UNVERSIONED_SELF_READ,
+  emit_gen_error,
+};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+/// Causality outcome for one multi-dimensional self-read.
+local type MdCausal = #strictBoundary | #dependences([[int]]) | #rejected;
+
+/// Appends constant value [d] to every vector in [deps].
+local append_to_all(deps: [[int]], d: int) -> [[int]] = loop j {
+  initial .out: [[int]] = [];
+  while j < deps.len;
+  ei: [int] = [];
+  out' = out.push((deps[j] else #outOfBounds -> ei).push(d));
+}.out;
+
+/// Classifies one fixed endpoint coordinate against optional domain axis [d_iv].
+local classify_fixed_axis(env: CheckEnv, ep: SymEndpoint, d_iv: SymAxisInterval | #none, span: Span) -> (
+  CheckEnv,
+  bool,
+) {
+  outside = match d_iv {
+    #none -> false,
+    iv -> opt_sym_eq(ep.sym, iv.lo.sym) && ep.off < iv.lo.off
+      || opt_sym_eq(ep.sym, iv.hi.sym) && ep.off > iv.hi.off,
+  };
+  if outside { (env, true) } else {
+    is_c = match ep.sym { #none -> true, _ -> false }
+      || match d_iv { #none -> false, iv -> opt_sym_eq(ep.sym, iv.lo.sym) };
+    (code, msg) = if is_c {
+      (
+        E_GEN_FORWARD_READ,
+        "in-domain or forward fixed index in multi-dimensional indexed definition is forbidden",
+      )
+    } else {
+      (
+        E_GEN_UNVERSIONED_SELF_READ,
+        "unversioned symbolic index in multi-dimensional indexed definition is forbidden",
+      )
+    };
+    (emit_gen_error(env, code, span, msg), false)
+  }
+}
+
+/// Classifies multi-dimensional read causality into strict boundary, dependence vectors, or rejected.
+local classify_md_read_causality(
+  env: CheckEnv,
+  kinds: [AxisReadKind],
+  domain: [SymAxisInterval] | #none,
+  span: Span,
+) -> (CheckEnv, MdCausal) {
+  res = loop ax {
+    initial .e = env;
+    initial .strict_b = false;
+    initial .deps: [[int]] = [[]];
+    initial .rej = false;
+    while !rej && ax < kinds.len;
+    d_iv: SymAxisInterval | #none = match domain { #none -> #none, dm -> dm[ax] else #outOfBounds -> #none };
+    (e', strict_b', deps', rej') = match kinds[ax] {
+      #outOfBounds -> (e, strict_b, deps, rej),
+      #rel(off) -> (e, strict_b, append_to_all(deps, 0 - off), rej),
+      #boundedDyn(upper) -> if upper <= 1 { (e, strict_b, append_to_all(deps, 1), rej) } else if deps.len
+        <= 8 { (e, strict_b, append_to_all(deps, 1) ++ append_to_all(deps, upper), rej) } else {
+        (
+          emit_gen_error(
+            e,
+            E_GEN_UNBOUNDED_LOOKBACK,
+            span,
+            "multi-dimensional bounded dynamic lookback exceeds tractable wavefront corner budget",
+          ),
+          strict_b,
+          deps,
+          true,
+        )
+      },
+      #unversioned -> (
+        emit_gen_error(
+          e,
+          E_GEN_UNVERSIONED_SELF_READ,
+          span,
+          "unversioned dynamic index in multi-dimensional indexed definition is forbidden",
+        ),
+        strict_b,
+        deps,
+        true,
+      ),
+      #fixed(ep) -> {
+        (e1, ok_out) = classify_fixed_axis(e, ep, d_iv, span);
+        if ok_out then (e1, true, append_to_all(deps, 0), rej) else (e1, strict_b, deps, true)
+      },
+    };
+  };
+  if res.rej { (res.e, #rejected) } else if res.strict_b { (res.e, #strictBoundary) } else {
+    (res.e, #dependences(res.deps))
+  }
+}
+
+/// Evaluates one multi-dimensional boundary obligation using fast constant boxes or symbolic UTVPI.
+local evaluate_md_obligation(
+  domain: [SymAxisInterval],
+  kinds: [AxisReadKind],
+  span: Span,
+  const_bounds: [MultiDimBoundary],
+  sym_bounds: [SymBoundaryBox],
+  prior_sym: [SymBoundaryBox],
+) -> MultiDimObligation {
+  all_const_rel = prior_sym.len == 0
+    && const_bounds.len == sym_bounds.len
+    && loop i {
+      initial .ok = true;
+      while ok && i < domain.len;
+      d = domain[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+      ok' = match d.lo.sym { #none -> true, _ -> false } && match d.hi.sym { #none -> true, _ -> false };
+    }.ok
+    && loop i {
+      initial .ok = true;
+      while ok && i < kinds.len;
+      ok' = match kinds[i] { #rel(_) -> true, _ -> false };
+    }.ok;
+  if all_const_rel {
+    dom64 = loop i {
+      initial .out: [(int, int)] = [];
+      while i < domain.len;
+      d = domain[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+      out' = out.push((d.lo.off, d.hi.off));
+    }.out;
+    offs = loop i {
+      initial .out: [int] = [];
+      while i < kinds.len;
+      out' = out.push(match kinds[i] { #rel(o) -> o, _ -> 0 });
+    }.out;
+    res = check_multi_dim_boundaries(const_bounds, [MultiDimRead(domain: dom64, offsets: offs, span:)]);
+    res[0] else #outOfBounds -> MultiDimObligation(span:, discharged: false, counterexample: #none)
+  } else {
+    target = loop i {
+      initial .out: [SymAxisInterval] = [];
+      while i < domain.len && i < kinds.len;
+      d_iv = domain[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+      ax = match kinds[i] {
+        #outOfBounds -> d_iv,
+        #rel(off) -> SymAxisInterval(lo: sym_ep_shift(d_iv.lo, off), hi: sym_ep_shift(d_iv.hi, off)),
+        #boundedDyn(u) -> SymAxisInterval(lo: sym_ep_shift(d_iv.lo, 0 - u), hi: sym_ep_shift(d_iv.hi, -1)),
+        #fixed(ep) -> SymAxisInterval(lo: ep, hi: ep),
+        #unversioned -> d_iv,
+      };
+      out' = out.push(ax);
+    }.out;
+    check_sym_read_obligation(sym_bounds, prior_sym, SymReadDemand(domain:, target:, span:))
+  }
+}
+
+/// Collects prior multi-dimensional piecewise family boxes in the active block scope.
+local collect_prior_md_pieces(gen_tbl: GenTable, family: SymId, dims: int) -> [SymBoundaryBox] {
+  scope_k = encode_scope_key(gen_table_current_block(gen_tbl));
+  match gen_tbl.family_pieces.get((scope_k, family.raw)) {
+    #notFound -> [],
+    ps -> loop i {
+      initial .out: [SymBoundaryBox] = [];
+      while i < ps.len;
+      out' = match ps[i] {
+        #outOfBounds -> out,
+        p -> if p.axes.len == dims {
+          s = loop j {
+            initial .ax: [SymAxisInterval] = [];
+            initial .ok = true;
+            while ok && j < dims;
+            match p.axes[j] {
+              #outOfBounds -> {
+                ok' = false;
+              },
+              d -> match piecewise_domain_to_sym_interval(d) {
+                #none -> {
+                  ok' = false;
+                },
+                iv -> if !sym_axis_is_empty(iv) {
+                  ax' = ax.push(iv);
+                } else {
+                  ok' = false;
+                },
+              },
+            };
+          };
+          if s.ok then out.push(SymBoundaryBox(axes: s.ax, span: span_synthetic())) else out
+        } else { out },
+      };
+    }.out,
+  }
+}
+
+/// Checks wavefront acyclicity for dependence vectors [dvecs], emitting on cycle/infeasibility.
+local check_md_wavefront(env: CheckEnv, dims: int, dvecs: [[int]], dspans: [Span]) -> (
+  CheckEnv,
+  bool,
+) = if dvecs.len == 0 { (env, true) } else {
+  match solve_hyperplane_wavefront(dims, dvecs) {
+    #acyclic(_) -> (env, true),
+    #zeroSelfCycle(ri) -> {
+      sp = dspans[ri] else #outOfBounds -> span_synthetic();
+      (
+        emit_gen_error(
+          env,
+          E_GEN_SELF_CYCLE,
+          sp,
+          "zero-offset self-cycle in multi-dimensional indexed definition is forbidden",
+        ),
+        false,
+      )
+    },
+    #infeasible(cs) -> {
+      sp = if cs.len > 0 {
+        dspans[cs[cs.len - 1] else #outOfBounds -> 0] else #outOfBounds -> span_synthetic()
+      } else { dspans[0] else #outOfBounds -> span_synthetic() };
+      (
+        emit_gen_error(
+          env,
+          E_GEN_FORWARD_READ,
+          sp,
+          "no causal hyperplane wavefront exists for multi-dimensional self-reads",
+        ),
+        false,
+      )
+    },
+  }
+};
+
+/// Evaluates all valid multi-dimensional read obligations against boundaries + prior pieces.
+local emit_md_read_obligations(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  family: SymId,
+  valids: [([AxisReadKind], Span)],
+  full_dom: [SymAxisInterval] | #none,
+  const_bounds: [MultiDimBoundary],
+  sym_bounds: [SymBoundaryBox],
+  prior_sym: [SymBoundaryBox],
+  obs0: [MultiDimObligation],
+) -> (CheckEnv, [MultiDimObligation]) {
+  name = interner_resolve(inputs.interner, family) else #none -> "?";
+  fin = loop i {
+    initial .e = env;
+    initial .obs = obs0;
+    while i < valids.len;
+    (kinds, sp) = valids[i] else #outOfBounds -> ([], span_synthetic());
+    match full_dom {
+      #none -> {
+        e' = emit_gen_error(
+          e,
+          E_GEN_MISSING_BOUNDARY,
+          sp,
+          "multi-dimensional boundary for `" ++ name ++ "` leaves uncovered coordinate",
+        );
+        obs' = obs.push(MultiDimObligation(span: sp, discharged: false, counterexample: #none));
+      },
+      dm -> {
+        ob = evaluate_md_obligation(dm, kinds, sp, const_bounds, sym_bounds, prior_sym);
+        e' = if !ob.discharged {
+          emit_gen_error(
+            e,
+            E_GEN_MISSING_BOUNDARY,
+            ob.span,
+            "multi-dimensional boundary for `" ++ name ++ "` leaves uncovered coordinate",
+          )
+        } else { e };
+        obs' = obs.push(ob);
+      },
+    };
+  };
+  (fin.e, fin.obs)
+}
+
+/// Classifies all raw multi-dimensional self-reads into valid reads, dependence vectors, and empty-domain
+/// obligations.
+local classify_md_raw_reads(
+  env: CheckEnv,
+  raw_reads: [([AxisReadKind], Span)],
+  full_dom: [SymAxisInterval] | #none,
+  dom_empty: bool,
+) -> (CheckEnv, [MultiDimObligation], [[int]], [Span], [([AxisReadKind], Span)]) {
+  cls = loop i {
+    initial .e = env;
+    initial .obs: [MultiDimObligation] = [];
+    initial .dvecs: [[int]] = [];
+    initial .dspans: [Span] = [];
+    initial .valids: [([AxisReadKind], Span)] = [];
+    while i < raw_reads.len;
+    (kinds, sp) = raw_reads[i] else #outOfBounds -> ([], span_synthetic());
+    if dom_empty {
+      obs' = obs.push(MultiDimObligation(span: sp, discharged: true, counterexample: #none));
+    } else {
+      (en, mc) = classify_md_read_causality(e, kinds, full_dom, sp);
+      e' = en;
+      (valids', dvecs', dspans') = match mc {
+        #strictBoundary -> (valids.push((kinds, sp)), dvecs, dspans),
+        #dependences(vs) -> {
+          sub = loop j {
+            initial .dv = dvecs;
+            initial .ds = dspans;
+            while j < vs.len;
+            ei: [int] = [];
+            dv' = dv.push(vs[j] else #outOfBounds -> ei);
+            ds' = ds.push(sp);
+          };
+          (valids.push((kinds, sp)), sub.dv, sub.ds)
+        },
+        #rejected -> (valids, dvecs, dspans),
+      };
+    };
+  };
+  (cls.e, cls.obs, cls.dvecs, cls.dspans, cls.valids)
+}
+
+/// Checks multi-dimensional boundaries, hyperplane wavefront acyclicity, and `#assertEmpty` obligations.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [state]: Active `IndexedDefState`.
+/// - [bound_keys]: Bound induction variable symbols.
+///
+/// ## Returns
+/// `(CheckEnv, [MultiDimObligation])`.
+check_indexed_def_multi_dim(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  state: IndexedDefState,
+  bound_keys: [SymId],
+) -> (CheckEnv, [MultiDimObligation]) {
+  dims = state.keys.len;
+  dom_res = loop i {
+    initial .axes: [SymAxisInterval] = [];
+    initial .ok = true;
+    while ok && i < dims;
+    match state.keys[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      k -> match extract_index_key_sym_interval(inputs.ast, inputs.interner, k) {
+        #none -> {
+          ok' = false;
+        },
+        ax -> {
+          axes' = axes.push(ax);
+        },
+      },
+    };
+  };
+  full_dom: [SymAxisInterval] | #none = if dom_res.ok then dom_res.axes else #none;
+  (const_bounds, sym_bounds) = collect_md_boundaries(inputs, state, dims);
+  e1 = report_md_collisions(env, inputs, state.name, full_dom, const_bounds, sym_bounds);
+  if !state.self_recursive { (e1, []) } else {
+    prior_sym = collect_prior_md_pieces(gen_tbl, state.name, dims);
+    (e2, raw_reads) = scan_md_self_reads(e1, inputs, state.name, state.value, bound_keys, dims);
+    dom_empty = match full_dom {
+      #none -> false,
+      dm -> loop j {
+        initial .e = false;
+        while !e && j < dm.len;
+        e' = sym_axis_is_empty(
+          dm[j] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0)),
+        );
+      }.e,
+    };
+    (e3, obs0, dvecs, dspans, valids) = classify_md_raw_reads(e2, raw_reads, full_dom, dom_empty);
+    (e4, wf_ok) = check_md_wavefront(e3, dims, dvecs, dspans);
+    if !wf_ok { (e4, obs0) } else {
+      emit_md_read_obligations(
+        e4,
+        inputs,
+        state.name,
+        valids,
+        full_dom,
+        const_bounds,
+        sym_bounds,
+        prior_sym,
+        obs0,
+      )
+    }
+  }
+}

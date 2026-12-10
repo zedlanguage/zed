@@ -1,0 +1,453 @@
+//! Shared call-graph builder state and resolution helpers backing `effects.{direct,facts,params,collect}`.
+//!
+//! Extracted from `crates/zed-check/src/effects/graph.rs` to keep the `effects` graph strictly acyclic.
+//!
+//! Mirrors: crates/zed-check/src/effects/graph.rs
+
+import check.effects.dead_types.{DeadBranchTable};
+
+import check.effects.facts_helpers.{extract_type_facts};
+
+import check.effects.port_policy.{PortCommuteFacet, extract_type_port_policy, is_clock_name};
+
+import check.effects.types.{
+  ExternalEffects,
+  FactSummary,
+  eff_pure,
+  fact_summary_empty,
+  fact_summary_is_empty,
+  fact_summary_join,
+};
+
+import check.s3_core.env.{
+  CheckEnv,
+  ResolvedView,
+  check_env_binder_def,
+  rv_expr_resolution,
+  rv_overload_candidates,
+};
+
+import check.s3_core.ports_types.{PortDirection};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+/// Identifies a callable node in the effect inference graph.
+///
+/// ## Variants
+/// - [#def]: Named definition (`DefId`).
+/// - [#lambda]: Lambda expression (`ExprId`).
+type EffNodeKey = #def(DefId) | #lambda(ExprId);
+
+/// Metadata for one node in the effect call graph.
+///
+/// ## Fields
+/// - [key]: [EffNodeKey].
+/// - [body]: Optional body expression handle.
+/// - [params]: Formal parameters `(sym, opt_def_id)` (including synthetic receiver slot for methods).
+/// - [direct]: Direct `ExternalEffects`.
+/// - [direct_facts]: Direct `FactSummary`.
+/// - [is_sanitizer]: `true` when `@sanitizer` clears taints.
+/// - [is_callable_alias]: `true` for value bindings aliasing a callable (`cb = f`).
+struct NodeMeta {
+  key: EffNodeKey,
+  body: ExprId | #none,
+  params: [(SymId, DefId | #none)],
+  direct: ExternalEffects,
+  direct_facts: FactSummary,
+  is_sanitizer: bool,
+  is_callable_alias: bool,
+}
+
+/// Solved SCC propagation tables for every node in `GraphBuild.nodes`.
+///
+/// ## Fields
+/// - [effs]: Propagated `ExternalEffects` per node index.
+/// - [facts]: Propagated `FactSummary` per node index.
+/// - [pruned_writes]: Whether each node reaches an external write inside a pruned branch.
+struct SolvedNodes { effs: [ExternalEffects], facts: [FactSummary], pruned_writes: [bool] }
+
+/// Builder state accumulated across Phase 0..C of unit external-effect inference.
+///
+/// ## Fields
+/// - [env]: Read-only `CheckEnv`.
+/// - [ast]: Owning `AstArena`.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+/// - [dead]: Finalized `DeadBranchTable`.
+/// - [nodes]: Dense list of [NodeMeta].
+/// - [def_node_idx]: Map `DefId.raw -> node_idx`.
+/// - [lam_node_idx]: Map `ExprId -> node_idx`.
+/// - [param_owner]: Map `DefId.raw -> (node_idx, param_idx)`.
+/// - [port_dirs]: Scoped bound port directions keyed by `DefId.raw`.
+/// - [order_independent_ports]: Set of `DefId.raw` declared order-independent.
+/// - [port_commutes]: Per-`DefId.raw` commutation facet.
+/// - [port_commutes_by_name]: Per-`SymId.raw` commutation facet for push statements.
+/// - [port_struct_defs]: Set of `DefId.raw` typed as external port structs.
+/// - [pure_struct_defs]: Set of `DefId.raw` typed as pure user structs/records.
+/// - [def_var_facts]: Variable-level fact summaries keyed by `DefId.raw`.
+/// - [method_defs_by_name]: Method node indices grouped by method `SymId.raw`.
+/// - [value_binds]: Top-level non-callable value bindings `(DefId, ExprId)`.
+struct GraphBuild {
+  env: CheckEnv,
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  dead: DeadBranchTable,
+  nodes: [NodeMeta],
+  def_node_idx: Map(int, int),
+  lam_node_idx: Map(int, int),
+  param_owner: Map(int, (int, int)),
+  port_dirs: Map(int, PortDirection),
+  order_independent_ports: Set(int),
+  port_commutes: Map(int, PortCommuteFacet),
+  port_commutes_by_name: Map(int, PortCommuteFacet),
+  port_struct_defs: Set(int),
+  pure_struct_defs: Set(int),
+  def_var_facts: Map(int, FactSummary),
+  method_defs_by_name: Map(int, [int]),
+  value_binds: [(DefId, ExprId)],
+}
+
+/// Constructs an empty [GraphBuild].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [ast]: Owning `AstArena`.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+/// - [dead]: Finalized `DeadBranchTable`.
+///
+/// ## Returns
+/// Initialized [GraphBuild].
+gb_new(
+  env: CheckEnv,
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  dead: DeadBranchTable,
+) -> GraphBuild = GraphBuild(
+  env:,
+  ast:,
+  resolved:,
+  interner:,
+  dead:,
+  nodes: [],
+  def_node_idx: Map(),
+  lam_node_idx: Map(),
+  param_owner: Map(),
+  port_dirs: Map(),
+  order_independent_ports: Set(),
+  port_commutes: Map(),
+  port_commutes_by_name: Map(),
+  port_struct_defs: Set(),
+  pure_struct_defs: Set(),
+  def_var_facts: Map(),
+  method_defs_by_name: Map(),
+  value_binds: [],
+);
+
+/// Updates `nodes[idx]` in place via bounds-checked Perceus `RC=1` `.set`.
+///
+/// ## Params
+/// - [nodes]: Owned node array.
+/// - [idx]: Node index.
+/// - [val]: Replacement [NodeMeta].
+///
+/// ## Returns
+/// Updated `[NodeMeta]`.
+set_node_meta(nodes: [NodeMeta], idx: int, val: NodeMeta) -> [NodeMeta] = if idx >= 0 && idx < nodes.len {
+  nodes.set(idx, val) else #outOfBounds -> []
+} else { nodes };
+
+/// Looks up an existing node index for [key], or `#none`.
+///
+/// ## Params
+/// - [gb]: Active [GraphBuild].
+/// - [key]: Node key.
+///
+/// ## Returns
+/// Node index or `#none`.
+gb_lookup_node(gb: GraphBuild, key: EffNodeKey) -> int | #none = match key {
+  #def(d) -> match gb.def_node_idx.get(d.raw) { #notFound -> #none, id -> id },
+  #lambda(e) -> match gb.lam_node_idx.get(e) { #notFound -> #none, id -> id },
+};
+
+/// Interns [key] with optional [body] into [gb], returning `(GraphBuild, node_id)`.
+///
+/// ## Params
+/// - [gb]: Active [GraphBuild].
+/// - [key]: Node key.
+/// - [body]: Optional body expression handle.
+///
+/// ## Returns
+/// `(GraphBuild, node_id)`.
+gb_intern_node(gb: GraphBuild, key: EffNodeKey, body: ExprId | #none) -> (
+  GraphBuild,
+  int,
+) = match gb_lookup_node(gb, key) {
+  #none -> {
+    id = gb.nodes.len;
+    meta = NodeMeta(
+      key:,
+      body:,
+      params: [],
+      direct: eff_pure(),
+      direct_facts: fact_summary_empty(),
+      is_sanitizer: false,
+      is_callable_alias: false,
+    );
+    gb1 = match key {
+      #def(d) -> gb with { nodes = gb.nodes.push(meta), def_node_idx = gb.def_node_idx.set(d.raw, id) },
+      #lambda(e) -> gb with { nodes = gb.nodes.push(meta), lam_node_idx = gb.lam_node_idx.set(e, id) },
+    };
+    (gb1, id)
+  },
+  id -> match body {
+    #none -> (gb, id),
+    b -> match gb.nodes[id] {
+      #outOfBounds -> (gb, id),
+      m -> match m.body {
+        #none -> (gb with { nodes = set_node_meta(gb.nodes, id, m with { body = b }) }, id),
+        _ -> (gb, id),
+      },
+    },
+  },
+};
+
+/// Returns `true` when [name] is a built-in external port struct type name.
+local is_ext_port_struct_name(name: Utf8String) -> bool = name == "MainArgs"
+  || name == "Files"
+  || name == "Socket"
+  || name == "Env"
+  || name == "Stdio"
+  || name == "Process"
+  || name == "Clock"
+  || name == "Random"
+  || name == "Store"
+  || name == "Http";
+
+/// Classifies AST type [ty_id] as external port struct (`true`), pure record (`false`), or unknown (`#none`).
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [ty_id]: AST `TypeId`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `bool | #none`.
+gb_classify_ast_type_is_port_struct(ast: AstArena, ty_id: TypeId, interner: StringInterner) -> bool
+  | #none = match arena_ty(ast, ty_id) {
+  #name(path) -> if path.len > 0 {
+    s = path[path.len - 1] else #outOfBounds -> SymId(raw: -1);
+    match interner_resolve(interner, s) { #none -> #none, n -> is_ext_port_struct_name(n) }
+  } else { #none },
+  #apply(ap) -> if ap.path.len > 0 {
+    s = ap.path[ap.path.len - 1] else #outOfBounds -> SymId(raw: -1);
+    match interner_resolve(interner, s) { #none -> #none, n -> is_ext_port_struct_name(n) }
+  } else { #none },
+  #record(_) -> false,
+  _ -> #none,
+};
+
+/// Registers formal parameters of [node_id] into [gb] (type facts, port policies, and struct kinds).
+///
+/// ## Params
+/// - [gb]: Active [GraphBuild].
+/// - [node_id]: Target node index.
+/// - [params]: Parameter declarations.
+/// - [has_receiver]: `true` for methods (prepends synthetic receiver slot 0).
+///
+/// ## Returns
+/// Updated [GraphBuild].
+gb_register_params(gb: GraphBuild, node_id: int, params: [Param], has_receiver: bool) -> GraphBuild {
+  offset = if has_receiver then 1 else 0;
+  init_list: [(SymId, DefId | #none)] = if has_receiver then [(SymId(raw: -1), #none)] else [];
+  res = loop i {
+    initial .g = gb;
+    initial .list = init_list;
+    while i < params.len;
+    (g', list') = match params[i] {
+      #outOfBounds -> (g, list),
+      p -> {
+        pdef = check_env_binder_def(g.env, p.name, p.span);
+        idx = i + offset;
+        g_next = match pdef {
+          #none -> g,
+          d -> {
+            g1 = g with { param_owner = g.param_owner.set(d.raw, (node_id, idx)) };
+            match p.ty {
+              #none -> g1,
+              ty_id -> {
+                tf = extract_type_facts(g1.ast, ty_id, g1.interner);
+                vf1 = if !fact_summary_is_empty(tf) {
+                  prev = g1.def_var_facts.get(d.raw) else #notFound -> fact_summary_empty();
+                  g1.def_var_facts.set(d.raw, fact_summary_join(prev, tf))
+                } else { g1.def_var_facts };
+                pol = extract_type_port_policy(g1.ast, ty_id, g1.interner);
+                name_clk = match interner_resolve(g1.interner, p.name) {
+                  #none -> false,
+                  n -> is_clock_name(n),
+                };
+                oi1 = if pol.order_indep && !pol.clock && !name_clk {
+                  g1.order_independent_ports.insert(d.raw)
+                } else { g1.order_independent_ports };
+                has_comm = match pol.commute { #none -> false, _ -> true };
+                pc1 = if has_comm then g1.port_commutes.set(d.raw, pol.commute) else g1.port_commutes;
+                pcn1 = if has_comm { g1.port_commutes_by_name.set(p.name.raw, pol.commute) } else {
+                  g1.port_commutes_by_name
+                };
+                (ps1, pure1) = match gb_classify_ast_type_is_port_struct(g1.ast, ty_id, g1.interner) {
+                  #none -> (g1.port_struct_defs, g1.pure_struct_defs),
+                  b -> if b { (g1.port_struct_defs.insert(d.raw), g1.pure_struct_defs) } else {
+                    (g1.port_struct_defs, g1.pure_struct_defs.insert(d.raw))
+                  },
+                };
+                g1 with {
+                  def_var_facts = vf1,
+                  order_independent_ports = oi1,
+                  port_commutes = pc1,
+                  port_commutes_by_name = pcn1,
+                  port_struct_defs = ps1,
+                  pure_struct_defs = pure1,
+                }
+              },
+            }
+          },
+        };
+        (g_next, list.push((p.name, pdef)))
+      },
+    };
+  };
+  match res.g.nodes[node_id] {
+    #outOfBounds -> res.g,
+    m -> res.g with { nodes = set_node_meta(res.g.nodes, node_id, m with { params = res.list }) },
+  }
+}
+
+/// Resolves callable node targets for expression [expr_id] into `[int]`.
+///
+/// ## Params
+/// - [gb]: Active [GraphBuild].
+/// - [expr_id]: Expression handle.
+///
+/// ## Returns
+/// Matching node indices.
+gb_resolve_callable_targets(gb: GraphBuild, expr_id: ExprId) -> [int] = match arena_expr(gb.ast, expr_id) {
+  #lambda(_) -> match gb_lookup_node(gb, #lambda(expr_id)) { #none -> [], nid -> [nid] },
+  _ -> match rv_expr_resolution(gb.resolved, expr_id) {
+    #resSingle(def_id) -> match gb_lookup_node(gb, #def(def_id)) { #none -> [], nid -> [nid] },
+    #resOverload(set_id) -> {
+      cands = rv_overload_candidates(gb.resolved, set_id);
+      loop i {
+        initial .out: [int] = [];
+        while i < cands.len;
+        raw = cands[i] else #outOfBounds -> -1;
+        out' = match gb_lookup_node(gb, #def(DefId(raw:))) { #none -> out, nid -> out.push(nid) };
+      }.out
+    },
+    _ -> [],
+  },
+};
+
+/// Resolves callee node indices for a function/infix call [call_id].
+///
+/// ## Params
+/// - [gb]: Active [GraphBuild].
+/// - [call_id]: Call expression handle.
+/// - [callee_expr]: Optional callee expression handle.
+///
+/// ## Returns
+/// Matching node indices.
+gb_resolve_call_callees(
+  gb: GraphBuild,
+  call_id: ExprId,
+  callee_expr: ExprId | #none,
+) -> [int] = match gb.env.selected_calls.get(call_id) {
+  #notFound -> match callee_expr { #none -> [], ce -> gb_resolve_callable_targets(gb, ce) },
+  def_id -> match gb_lookup_node(gb, #def(def_id)) { #none -> [], nid -> [nid] },
+};
+
+/// Resolves callee node indices for a method call [call_id] named [method].
+///
+/// ## Params
+/// - [gb]: Active [GraphBuild].
+/// - [call_id]: Call expression handle.
+/// - [method]: Method name symbol.
+///
+/// ## Returns
+/// Matching node indices.
+gb_resolve_method_callees(
+  gb: GraphBuild,
+  call_id: ExprId,
+  method: SymId,
+) -> [int] = match gb.env.selected_calls.get(call_id) {
+  #notFound -> match gb.method_defs_by_name.get(method.raw) {
+    #notFound -> match gb.env.ufcs_by_name.get(method.raw) {
+      #notFound -> [],
+      ufcs -> loop i {
+        initial .out: [int] = [];
+        while i < ufcs.len;
+        d = ufcs[i] else #outOfBounds -> DefId(raw: -1);
+        out' = match gb_lookup_node(gb, #def(d)) { #none -> out, nid -> out.push(nid) };
+      }.out,
+    },
+    cands -> cands,
+  },
+  def_id -> match gb_lookup_node(gb, #def(def_id)) { #none -> [], nid -> [nid] },
+};
+
+/// Matches a call argument [arg] at ordered index [pos_idx] to a parameter index on [callee_node].
+///
+/// ## Params
+/// - [gb]: Active [GraphBuild].
+/// - [callee_node]: Callee node index.
+/// - [arg]: Call argument.
+/// - [pos_idx]: Ordered index (with receiver offset).
+///
+/// ## Returns
+/// Parameter index.
+gb_match_arg_param_idx(
+  gb: GraphBuild,
+  callee_node: int,
+  arg: CallArg,
+  pos_idx: int,
+) -> int = match arg.label {
+  #none -> pos_idx,
+  lbl -> match gb.nodes[callee_node] {
+    #outOfBounds -> pos_idx,
+    m -> loop i {
+      initial .found = pos_idx;
+      initial done = false;
+      while i < m.params.len && !done;
+      (pname, _) = m.params[i] else #outOfBounds -> (SymId(raw: -1), #none);
+      if pname.raw == lbl.raw {
+        found' = i;
+        done' = true;
+      };
+    }.found,
+  },
+};
+
+/// Returns `(owner_node_id, param_idx)` when [expr_id] resolves to a registered callable parameter.
+///
+/// ## Params
+/// - [gb]: Active [GraphBuild].
+/// - [expr_id]: Expression handle.
+///
+/// ## Returns
+/// `(node_id, param_idx)` or `#none`.
+gb_resolve_expr_param_owner(gb: GraphBuild, expr_id: ExprId) -> (int, int) | #none = match rv_expr_resolution(
+  gb.resolved,
+  expr_id,
+) {
+  #resSingle(def_id) -> match gb.param_owner.get(def_id.raw) { #notFound -> #none, p -> p },
+  _ -> #none,
+};

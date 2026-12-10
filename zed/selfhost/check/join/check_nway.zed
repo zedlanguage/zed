@@ -1,0 +1,313 @@
+//! Surface call checking for structural `diff`, n-way `joinN`/`zipN`, and `join3` both-region handlers
+//! (`R3-02b2`). Interval and range-algebra checking live in `check.join.check_range`.
+//!
+//! Mirrors: crates/zed-check/src/join/check_nway.rs
+
+import check.join.diff.{DiffPlan, check_diff_with_syms};
+
+import check.join.helpers.{JoinAtomSyms, is_subtype_sound};
+
+import check.join.nway.{NWayJoinPlan, check_nway_join_with_syms};
+
+import check.join.policy.{DiffMode, JoinInput, NWayJoinKind, RegionPolicy};
+
+import check.s3_core.coll_shape.{CollShape, split_arg_atoms, wrap_atoms};
+
+import check.s3_core.diag_helpers.{expect_arity_diag, invalid_op_diag};
+
+import check.s3_core.env.{CallSite, CheckEnv, ResolvedCallArg, check_env_push_diag};
+
+import check.s3_core.order_types.{order_table_set};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Result of checking a `join3` both-region callback handler `(env, fn_atoms, ret_ty)`.
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [fn_atoms]: Extracted handler failure atoms.
+/// - [ret_ty]: Handler return `TypeId`.
+struct BothHandlerOut { env: CheckEnv, fn_atoms: TypeId, ret_ty: TypeId }
+
+/// Result of checking a `diff` surface call.
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [plan]: Checked `DiffPlan`, or `#none` on rejection.
+/// - [ty]: Result `TypeId`.
+struct DiffCallOut { env: CheckEnv, plan: DiffPlan | #none, ty: TypeId }
+
+/// Result of checking an n-way `joinN`/`zipN` surface call.
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [plan]: Checked `NWayJoinPlan`, or `#none` on rejection.
+/// - [ty]: Result `TypeId`.
+struct NWayCallOut { env: CheckEnv, plan: NWayJoinPlan | #none, ty: TypeId }
+
+/// Resolves a singleton bare atom type to its string name, or `#none`.
+local atom_tag_name(arena: TypeArena, interner: StringInterner, ty: TypeId) -> Utf8String
+  | #none = match arena_get(arena, ty) {
+  #atom(sym_raw) -> interner_resolve(interner, SymId(raw: sym_raw)),
+  _ -> #none,
+};
+
+/// Parses a `#drop`, `#keep`, or `#assertEmpty` atom argument for `join3`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [arg]: Resolved call argument.
+///
+/// ## Returns
+/// Pair `(updated_env, RegionPolicy)`.
+parse_region_policy_arg(env: CheckEnv, interner: StringInterner, arg: ResolvedCallArg) -> (
+  CheckEnv,
+  RegionPolicy,
+) = match atom_tag_name(env.arena, interner, arg.ty) {
+  #none -> {
+    d = invalid_op_diag(
+      env.arena,
+      interner,
+      arg.span,
+      "join3",
+      [arg.ty],
+      "`join3` region policy must be `#drop`, `#keep`, or `#assertEmpty`",
+    );
+    (check_env_push_diag(env, d), #drop)
+  },
+  s -> if s == "drop" { (env, #drop) } else if s == "keep" { (env, #keep) } else if s == "assertEmpty" {
+    (env, #assertEmpty)
+  } else {
+    d = invalid_op_diag(
+      env.arena,
+      interner,
+      arg.span,
+      "join3",
+      [arg.ty],
+      "`join3` region policy must be `#drop`, `#keep`, or `#assertEmpty`",
+    );
+    (check_env_push_diag(env, d), #drop)
+  },
+};
+
+/// Parses a `#symmetric`, `#leftOnly`, `#rightOnly`, or `#addedOrChanged` atom argument for `diff`.
+local parse_diff_mode_arg(env: CheckEnv, interner: StringInterner, arg: ResolvedCallArg) -> (
+  CheckEnv,
+  DiffMode,
+) = match atom_tag_name(env.arena, interner, arg.ty) {
+  #none -> {
+    d = invalid_op_diag(
+      env.arena,
+      interner,
+      arg.span,
+      "diff",
+      [arg.ty],
+      "`diff` mode must be `#symmetric`, `#leftOnly`, `#rightOnly`, or `#addedOrChanged`",
+    );
+    (check_env_push_diag(env, d), #symmetric)
+  },
+  s -> if s == "symmetric" { (env, #symmetric) } else if s == "leftOnly" { (env, #leftOnly) } else if s
+    == "rightOnly" { (env, #rightOnly) } else if s == "addedOrChanged" { (env, #addedOrChanged) } else {
+    d = invalid_op_diag(
+      env.arena,
+      interner,
+      arg.span,
+      "diff",
+      [arg.ty],
+      "`diff` mode must be `#symmetric`, `#leftOnly`, `#rightOnly`, or `#addedOrChanged`",
+    );
+    (check_env_push_diag(env, d), #symmetric)
+  },
+};
+
+/// Type-checks the `both`-region handler closure for custom `join3`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [sa]: Left collection shape.
+/// - [sb]: Right collection shape.
+/// - [handler]: Resolved callback argument.
+///
+/// ## Returns
+/// [BothHandlerOut]. Emits the arity/kind mismatch diagnostic for `join3` both-region handlers.
+local bad_both_handler(
+  env0: CheckEnv,
+  interner: StringInterner,
+  span: Span,
+  fn_ty: TypeId,
+  fn_atoms: TypeId,
+) -> BothHandlerOut {
+  d = invalid_op_diag(
+    env0.arena,
+    interner,
+    span,
+    "join3",
+    [fn_ty],
+    "`join3` both-region handler must be a 2- or 3-argument function",
+  );
+  BothHandlerOut(env: check_env_push_diag(env0, d), fn_atoms:, ret_ty: env0.arena.never)
+}
+
+/// Checks the both-region handler argument for `join3`.
+check_both_handler(
+  env: CheckEnv,
+  interner: StringInterner,
+  sa: CollShape,
+  sb: CollShape,
+  handler: ResolvedCallArg,
+) -> BothHandlerOut {
+  r_fa = extract_atoms(env.arena, handler.ty);
+  r_pf = without_atoms(r_fa.arena, handler.ty);
+  r_key = arena_inter(r_pf.arena, [sa.permission, sb.permission]);
+  env0 = env with { arena = r_key.arena };
+  match arena_get(env0.arena, r_pf.id) {
+    #fnTy(params, ret) -> if params.len == 2 || params.len == 3 {
+      checks: [(TypeId, TypeId)] = if params.len == 2 {
+        [
+          (sa.val, params[0] else #outOfBounds -> env0.arena.never),
+          (sb.val, params[1] else #outOfBounds -> env0.arena.never),
+        ]
+      } else {
+        [
+          (r_key.id, params[0] else #outOfBounds -> env0.arena.never),
+          (sa.val, params[1] else #outOfBounds -> env0.arena.never),
+          (sb.val, params[2] else #outOfBounds -> env0.arena.never),
+        ]
+      };
+      bad = loop i {
+        initial .hit: (TypeId, TypeId) | #none = #none;
+        while i < checks.len && match hit { #none -> true, _ -> false };
+        (act, par) = checks[i] else #outOfBounds -> (env0.arena.never, env0.arena.never);
+        if !is_subtype_sound(env0.arena, act, par) {
+          hit' = (act, par);
+        };
+      }.hit;
+      match bad {
+        #none -> BothHandlerOut(env: env0, fn_atoms: r_fa.id, ret_ty: ret),
+        (act, par) -> {
+          d = invalid_op_diag(
+            env0.arena,
+            interner,
+            handler.span,
+            "join3",
+            [act, par],
+            "`join3` both-region handler parameter type mismatch",
+          );
+          BothHandlerOut(env: check_env_push_diag(env0, d), fn_atoms: r_fa.id, ret_ty: env0.arena.never)
+        },
+      }
+    } else { bad_both_handler(env0, interner, handler.span, r_pf.id, r_fa.id) },
+    _ -> bad_both_handler(env0, interner, handler.span, r_pf.id, r_fa.id),
+  }
+}
+
+/// Checks a surface `diff(old, new[, mode])` call.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [syms]: Pre-interned `JoinAtomSyms`.
+/// - [site]: Call site metadata.
+/// - [args]: Resolved call arguments.
+///
+/// ## Returns
+/// [DiffCallOut].
+check_diff_call(
+  env: CheckEnv,
+  interner: StringInterner,
+  syms: JoinAtomSyms,
+  site: CallSite,
+  args: [ResolvedCallArg],
+) -> DiffCallOut {
+  if args.len != 2 && args.len != 3 {
+    e1 = check_env_push_diag(env, expect_arity_diag("diff", 2, args.len, site.span));
+    DiffCallOut(env: e1, plan: #none, ty: e1.arena.never)
+  } else {
+    def_arg = ResolvedCallArg(label: #none, ty: env.arena.never, span: site.span);
+    a0 = args[0] else #outOfBounds -> def_arg;
+    a1 = args[1] else #outOfBounds -> def_arg;
+    (env0, mode) = if args.len == 3 {
+      parse_diff_mode_arg(env, interner, args[2] else #outOfBounds -> def_arg)
+    } else { (env, #symmetric) };
+    (ar1, al, pl) = split_arg_atoms(env0.arena, a0.ty);
+    (ar2, ar_at, pr) = split_arg_atoms(ar1, a1.ty);
+    ji_l = JoinInput(ty: pl, order: #unknown, span: a0.span);
+    ji_r = JoinInput(ty: pr, order: #unknown, span: a1.span);
+    match check_diff_with_syms(ar2, interner, syms, ji_l, ji_r, mode, site.span) {
+      #checked(ar3, plan) -> {
+        ra = arena_union(ar3, [al, ar_at]);
+        rw = wrap_atoms(ra.arena, plan.result_ty, ra.id);
+        env1 = env0 with {
+          arena = rw.arena,
+          orders = order_table_set(env0.orders, site.call_id, plan.output_order),
+        };
+        DiffCallOut(env: env1, plan:, ty: rw.id)
+      },
+      #rejected(ar3, d) -> {
+        env1 = check_env_push_diag(env0 with { arena = ar3 }, d);
+        DiffCallOut(env: env1, plan: #none, ty: env1.arena.never)
+      },
+    }
+  }
+}
+
+/// Checks a surface `joinN` / `zipN` call.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [syms]: Pre-interned `JoinAtomSyms`.
+/// - [site]: Call site metadata.
+/// - [kind]: N-way join kind.
+/// - [args]: Resolved call arguments.
+///
+/// ## Returns
+/// [NWayCallOut].
+check_nway_call(
+  env: CheckEnv,
+  interner: StringInterner,
+  syms: JoinAtomSyms,
+  site: CallSite,
+  kind: NWayJoinKind,
+  args: [ResolvedCallArg],
+) -> NWayCallOut {
+  def_arg = ResolvedCallArg(label: #none, ty: env.arena.never, span: site.span);
+  prep = loop i {
+    initial .ar = env.arena;
+    initial .j_in: [JoinInput] = [];
+    initial .ats: [TypeId] = [];
+    while i < args.len;
+    a = args[i] else #outOfBounds -> def_arg;
+    (ar1, at, pure) = split_arg_atoms(ar, a.ty);
+    ar' = ar1;
+    ats' = ats.push(at);
+    j_in' = j_in.push(JoinInput(ty: pure, order: #unknown, span: a.span));
+  };
+  match check_nway_join_with_syms(prep.ar, interner, syms, prep.j_in, kind, #flat, site.span) {
+    #checked(ar2, plan) -> {
+      ra = arena_union(ar2, prep.ats);
+      rw = wrap_atoms(ra.arena, plan.result_ty, ra.id);
+      env1 = env with {
+        arena = rw.arena,
+        orders = order_table_set(env.orders, site.call_id, plan.output_order),
+      };
+      NWayCallOut(env: env1, plan:, ty: rw.id)
+    },
+    #rejected(ar2, d) -> {
+      env1 = check_env_push_diag(env with { arena = ar2 }, d);
+      NWayCallOut(env: env1, plan: #none, ty: env1.arena.never)
+    },
+  }
+}

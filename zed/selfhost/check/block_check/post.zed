@@ -1,0 +1,188 @@
+//! Post-effect Form 0 validation enforcing `E_DEAD_EFFECTLESS_BLOCK`, `E_EMPTY_BLOCK_VALUE`, and the `main()`
+//! exit-0 rule (`design/03-02 §2.1`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/post.rs
+
+import check.block_check.ast_kids.{unwrap_decl_id};
+
+import check.block_check.diags.{emit_dead_effectless_block};
+
+import check.block_check.post_slots.{
+  BlockEffectSummary,
+  block_effect_summary_empty,
+  check_empty_block_value_positions,
+};
+
+import check.block_check.types.{BlockTable, EmptyBlockCheck, block_table_is_empty};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, rv_decl_def};
+
+import intern.interner.{interner_resolve};
+
+import span.types.{span_cmp, span_synthetic};
+
+import syntax.ast.{arena_decl};
+
+import syntax.ast.ids.{DeclId};
+
+/// Marks `is_main_body` on top-level `main` and records Form 0 callables in `tbl.empty_defs`.
+local mark_main_and_empty_defs(
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  top_decls: [DeclId],
+) -> BlockTable = loop i {
+  initial .t = tbl;
+  while i < top_decls.len;
+  did = unwrap_decl_id(inputs.ast, top_decls[i] else #outOfBounds -> -1);
+  t' = match arena_decl(inputs.ast, did) {
+    #function(f) -> {
+      t1 = match rv_decl_def(inputs.resolved, did) {
+        #none -> t,
+        d -> if block_table_is_empty(t, f.body) { t with { empty_defs = t.empty_defs.insert(d.raw) } } else {
+          t
+        },
+      };
+      is_main = match interner_resolve(inputs.interner, f.name) { #none -> false, n -> n == "main" };
+      if is_main {
+        match t1.deferred_empty_blocks.get(f.body) {
+          #notFound -> t1,
+          chk -> t1 with {
+            deferred_empty_blocks = t1.deferred_empty_blocks.set(f.body, chk with { is_main_body = true }),
+          },
+        }
+      } else { t1 }
+    },
+    #method(m) -> match rv_decl_def(inputs.resolved, did) {
+      #none -> t,
+      d -> if block_table_is_empty(t, m.body) { t with { empty_defs = t.empty_defs.insert(d.raw) } } else {
+        t
+      },
+    },
+    _ -> t,
+  };
+}.t;
+
+/// Sorts [EmptyBlockCheck] records deterministically by `(span, expr)`.
+local sort_empty_checks(checks: [EmptyBlockCheck]) -> [EmptyBlockCheck] {
+  n = checks.len;
+  if n <= 1 { checks } else {
+    def_c = EmptyBlockCheck(
+      expr: 0,
+      span: span_synthetic(),
+      has_loop_or_stream_effect: false,
+      is_else_branch_with_if_end: #none,
+      is_main_body: false,
+    );
+    loop {
+      initial .cur = checks;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [EmptyBlockCheck] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        merged = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> def_c);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> def_c);
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> def_c;
+            bj = cur[j] else #outOfBounds -> def_c;
+            c = span_cmp(ai.span, bj.span);
+            if if c != 0 then c > 0 else ai.expr > bj.expr {
+              acc' = acc.push(bj);
+              j' = j + 1;
+            } else {
+              acc' = acc.push(ai);
+              i' = i + 1;
+            };
+          };
+        }.acc;
+        out' = merged;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Emits `E_DEAD_EFFECTLESS_BLOCK` for every explicit Form 0 block lacking external writes or loop effects.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [eff]: Unit `BlockEffectSummary`.
+/// - [source]: Optional raw source text.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+check_dead_effectless_blocks(
+  env: CheckEnv,
+  tbl: BlockTable,
+  eff: BlockEffectSummary,
+  source: Utf8String | #none,
+) -> CheckEnv {
+  ks = tbl.deferred_empty_blocks.keys();
+  raw = loop i {
+    initial .out: [EmptyBlockCheck] = [];
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    out' = match tbl.deferred_empty_blocks.get(k) { #notFound -> out, chk -> out.push(chk) };
+  }.out;
+  checks = sort_empty_checks(raw);
+  loop i {
+    initial .e = env;
+    while i < checks.len;
+    e' = match checks[i] {
+      #outOfBounds -> e,
+      chk -> if eff.expr_writes.contains(chk.expr)
+        || chk.has_loop_or_stream_effect
+        || eff.pruned_effectful.contains(chk.expr) { e } else {
+        emit_dead_effectless_block(
+          e,
+          source,
+          chk.span,
+          eff.expr_reads.contains(chk.expr),
+          chk.is_else_branch_with_if_end,
+          chk.is_main_body,
+        )
+      },
+    };
+  }.e
+}
+
+/// Runs post-effect Form 0 validation across the whole unit (`E_DEAD_EFFECTLESS_BLOCK`,
+/// `E_EMPTY_BLOCK_VALUE`, `main()` exit-0).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [eff]: Unit `BlockEffectSummary`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [top_decls]: Top-level declaration handles.
+///
+/// ## Returns
+/// Pair `(updated_env, updated_tbl)`.
+verify_unit_uniform_blocks(
+  env: CheckEnv,
+  tbl: BlockTable,
+  eff: BlockEffectSummary,
+  inputs: CheckInputs,
+  top_decls: [DeclId],
+) -> (CheckEnv, BlockTable) {
+  _ = block_effect_summary_empty;
+  t1 = mark_main_and_empty_defs(tbl, inputs, top_decls);
+  e1 = check_dead_effectless_blocks(env, t1, eff, inputs.source);
+  e2 = check_empty_block_value_positions(e1, t1, eff, inputs, top_decls);
+  (e2, t1)
+}

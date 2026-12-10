@@ -1,0 +1,164 @@
+//! Core prefix-scan strategy, refusal, method-kind, and plan-table types (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/scan.rs, crates/zed-check/src/scan/synth.rs,
+//! crates/zed-check/src/scan/check.rs
+
+import check.s3_core.order_types.{SeqOrderFact};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.scan_plan.{ScanPlan};
+
+import zir.scan_types.{ScanDirection};
+
+/// Surface prefix-scan method spelling mapped to its `ScanDirection`.
+///
+/// ## Variants
+/// - [#scan]: `xs.scan(...)` — inclusive prefix scan.
+/// - [#scanLeft]: `xs.scanLeft(...)` — inclusive left-to-right prefix scan.
+/// - [#scanInclusive]: `xs.scanInclusive(...)` — explicit inclusive prefix scan.
+/// - [#scanExclusive]: `xs.scanExclusive(...)` — exclusive prefix scan (`y[0] = init`).
+type ScanMethodKind = #scan | #scanLeft | #scanInclusive | #scanExclusive;
+
+/// Returns the ZIR `ScanDirection` for [kind].
+///
+/// ## Params
+/// - [kind]: Scan method kind.
+///
+/// ## Returns
+/// `#inclusive` or `#exclusive`.
+scan_method_direction(kind: ScanMethodKind) -> ScanDirection = match kind {
+  #scanExclusive -> #exclusive,
+  _ -> #inclusive,
+};
+
+/// Returns the canonical surface method name for [kind].
+///
+/// ## Params
+/// - [kind]: Scan method kind.
+///
+/// ## Returns
+/// Canonical method spelling.
+scan_method_as_str(kind: ScanMethodKind) -> Utf8String = match kind {
+  #scan -> "scan",
+  #scanLeft -> "scanLeft",
+  #scanInclusive -> "scanInclusive",
+  #scanExclusive -> "scanExclusive",
+};
+
+/// Parses a surface method name into a [ScanMethodKind].
+///
+/// ## Params
+/// - [name]: Method name string.
+///
+/// ## Returns
+/// Matched [ScanMethodKind], or `#none`.
+parse_scan_method_name(name: Utf8String) -> ScanMethodKind | #none = if name == "scan" { #scan } else if name
+  == "scanLeft" { #scanLeft } else if name == "scanInclusive" { #scanInclusive } else if name
+  == "scanExclusive" { #scanExclusive } else { #none };
+
+/// Explicit execution strategy tag passed as the optional 3rd argument to `scan`.
+///
+/// ## Variants
+/// - [#parallel]: Demands exact Blelloch parallel lowering.
+/// - [#canonicalTree]: Deterministic balanced binary-tree scan (bit-identical floats).
+/// - [#sequential]: Strict left-to-right scan.
+type ScanStrategyOverride = #parallel | #canonicalTree | #sequential;
+
+/// Concrete reason why exact parallel Blelloch combiner synthesis could not discharge.
+///
+/// ## Variants
+/// - [#floatNonAssociative]: IEEE 754 floating-point `+`/`*` is non-associative under rounding.
+/// - [#nonLinearRecurrence]: Step recurrence has degree `>= 2` in accumulator.
+/// - [#nonLinearCoupling]: Multi-accumulator step couples distinct slots non-linearly.
+/// - [#nonAssociativeOp]: Step applies a non-associative operator (`div`, `mod`, `/`).
+/// - [#opaqueAccTransform]: Step applies an opaque function or non-affine control flow.
+/// - [#controlFlowInStep]: Step body contains early `return`, port `push`, local `decl`, or discarded stmt.
+/// - [#unliftedAtoms]: Failure atoms present in receiver, seed, or step callback.
+/// - [#unsupportedCarrier]: Accumulator carrier has no associative monoid representation.
+/// - [#missingIdentity]: 1-arg `scan` step has no finite canonical identity element.
+type ScanRefusalReason = #floatNonAssociative
+  | #nonLinearRecurrence
+  | #nonLinearCoupling
+  | #nonAssociativeOp
+  | #opaqueAccTransform
+  | #controlFlowInStep
+  | #unliftedAtoms
+  | #unsupportedCarrier
+  | #missingIdentity;
+
+/// Concise human-readable description matching `ScanRefusalReason::summary`.
+///
+/// ## Params
+/// - [reason]: Refusal reason variant.
+///
+/// ## Returns
+/// Summary text string.
+scan_refusal_summary(reason: ScanRefusalReason) -> Utf8String = match reason {
+  #floatNonAssociative -> "IEEE floating-point arithmetic is not associative",
+  #nonLinearRecurrence -> "recurrence has degree >= 2 in accumulator",
+  #nonLinearCoupling -> "multi-accumulator coupling is non-linear across slots",
+  #nonAssociativeOp -> "operator applied to accumulator is not associative",
+  #opaqueAccTransform -> "step applies an opaque or non-affine transform to accumulator",
+  #controlFlowInStep -> "step body contains control-flow or effectful statements",
+  #unliftedAtoms -> "failure atoms present in receiver, seed, or step callback",
+  #unsupportedCarrier -> "accumulator carrier has no associative monoid representation",
+  #missingIdentity -> "combiner lacks a finite canonical identity element",
+};
+
+/// Checked prefix-scan plan attaching the canonical content-addressed ZIR `ScanPlan`, propagated static
+/// output `SeqOrderFact`, and any algebraic refusal reason.
+///
+/// ## Fields
+/// - [plan]: Canonical content-addressed ZIR `ScanPlan`.
+/// - [output_order]: Derived static output `SeqOrderFact`.
+/// - [refusal]: Refusal reason when exact associative synthesis did not discharge.
+/// - [rationale]: Deterministic explanation of selected strategy or refusal.
+/// - [explicit_strategy]: `true` when caller supplied an explicit strategy atom.
+struct CheckedScanPlan {
+  plan: ScanPlan,
+  output_order: SeqOrderFact,
+  refusal: ScanRefusalReason | #none,
+  rationale: Utf8String,
+  explicit_strategy: bool,
+}
+
+/// Per-unit checked prefix-scan plan table keyed by raw `ExprId`.
+///
+/// ## Fields
+/// - [plans]: Map from raw `ExprId` to [CheckedScanPlan].
+struct ScanTable { plans: Map(int, CheckedScanPlan) }
+
+/// Creates an empty [ScanTable].
+///
+/// ## Returns
+/// Empty scan table.
+scan_table_new() -> ScanTable = ScanTable(plans: Map());
+
+/// Records [plan] for expression [expr_id] in [table].
+///
+/// ## Params
+/// - [table]: Active [ScanTable].
+/// - [expr_id]: Call expression handle.
+/// - [plan]: Checked scan plan.
+///
+/// ## Returns
+/// Updated [ScanTable].
+scan_table_record(table: ScanTable, expr_id: ExprId, plan: CheckedScanPlan) -> ScanTable = ScanTable(
+  plans: table.plans.set(expr_id, plan),
+);
+
+/// Queries the recorded [CheckedScanPlan] for [expr_id] in [table].
+///
+/// ## Params
+/// - [table]: Active [ScanTable].
+/// - [expr_id]: Call expression handle.
+///
+/// ## Returns
+/// [CheckedScanPlan], or `#none`.
+scan_table_plan(table: ScanTable, expr_id: ExprId) -> CheckedScanPlan | #none = match table.plans.get(
+  expr_id,
+) {
+  #notFound -> #none,
+  p -> p,
+};

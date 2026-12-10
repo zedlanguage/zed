@@ -1,0 +1,230 @@
+//! Static `OrderRelation` / `SeqOrderFact` preservation rules for ordered binary three-region joins, n-way
+//! joins, structural `diff`, and interval overlap joins (`R3-02b2/join-3reg`).
+//!
+//! Mirrors: crates/zed-check/src/join/order.rs
+
+import check.join.policy.{DiffMode, Join3Policy, NWayJoinKind, region_policy_eq};
+
+import check.s3_core.order_types.{
+  OrderKeyId,
+  OrderRelation,
+  SeqOrderFact,
+  order_dir_eq,
+  order_key_eq,
+  order_rel_strict_asc,
+  seq_order_fact_join,
+  seq_order_fact_refine_trivial,
+};
+
+/// Propagates order when one primary side supplies all output keys and a secondary side joins onto it.
+local propagate_one_sided_keep(
+  primary: SeqOrderFact,
+  secondary: SeqOrderFact,
+  keyed_unique: bool,
+) -> SeqOrderFact = match primary {
+  #trivial -> {
+    sec_strict = match secondary { #trivial -> true, #ordered(r) -> r.strict, #unknown -> false };
+    if keyed_unique || sec_strict { #trivial } else {
+      match secondary {
+        #ordered(rs) -> #ordered(
+          OrderRelation(key_id: rs.key_id, dir: rs.dir, strict: false, stable: rs.stable),
+        ),
+        _ -> #unknown,
+      }
+    }
+  },
+  #unknown -> #unknown,
+  #ordered(rp) -> {
+    sec_strict = match secondary { #trivial -> true, #ordered(r) -> r.strict, #unknown -> false };
+    strict = if keyed_unique then rp.strict else rp.strict && sec_strict;
+    #ordered(OrderRelation(key_id: rp.key_id, dir: rp.dir, strict:, stable: rp.stable))
+  },
+};
+
+/// Propagates order across an intersection (`Both`-only) join.
+local propagate_intersection_order(
+  order_a: SeqOrderFact,
+  order_b: SeqOrderFact,
+  keyed_unique: bool,
+) -> SeqOrderFact = match (order_a, order_b) {
+  (#trivial, _) -> if keyed_unique then #trivial else seq_order_fact_join(order_a, order_b),
+  (_, #trivial) -> if keyed_unique then #trivial else seq_order_fact_join(order_a, order_b),
+  (#ordered(a), #ordered(b)) -> if order_key_eq(a.key_id, b.key_id) && order_dir_eq(a.dir, b.dir) {
+    strict = if keyed_unique then a.strict || b.strict else a.strict && b.strict;
+    #ordered(OrderRelation(key_id: a.key_id, dir: a.dir, strict:, stable: a.stable && b.stable))
+  } else { #unknown },
+  _ -> #unknown,
+};
+
+/// Propagates order across a two-sided union (outer / disjoint-union / symmetric-diff) join.
+local propagate_union_order(
+  order_a: SeqOrderFact,
+  order_b: SeqOrderFact,
+  keyed_unique: bool,
+) -> SeqOrderFact = match (order_a, order_b) {
+  (#trivial, #ordered(r)) -> #ordered(
+    OrderRelation(key_id: r.key_id, dir: r.dir, strict: keyed_unique && r.strict, stable: r.stable),
+  ),
+  (#ordered(r), #trivial) -> #ordered(
+    OrderRelation(key_id: r.key_id, dir: r.dir, strict: keyed_unique && r.strict, stable: r.stable),
+  ),
+  (#ordered(a), #ordered(b)) -> if order_key_eq(a.key_id, b.key_id) && order_dir_eq(a.dir, b.dir) {
+    #ordered(
+      OrderRelation(
+        key_id: a.key_id,
+        dir: a.dir,
+        strict: keyed_unique && a.strict && b.strict,
+        stable: a.stable && b.stable,
+      ),
+    )
+  } else { #unknown },
+  _ -> #unknown,
+};
+
+/// Propagates [SeqOrderFact] across a binary three-region join.
+///
+/// ## Params
+/// - [policy]: Binary join policy triple.
+/// - [order_a]: Left operand order fact.
+/// - [order_b]: Right operand order fact.
+/// - [output_trivial]: `true` when output domain has `<= 1` inhabitant.
+/// - [keyed_unique]: `true` when keyed morphism entries have unique keys.
+///
+/// ## Returns
+/// Propagated output [SeqOrderFact].
+propagate_binary_join_order(
+  policy: Join3Policy,
+  order_a: SeqOrderFact,
+  order_b: SeqOrderFact,
+  output_trivial: bool,
+  keyed_unique: bool,
+) -> SeqOrderFact {
+  if output_trivial { #trivial } else {
+    kl = region_policy_eq(policy.left_only, #keep);
+    kb = region_policy_eq(policy.both, #keep);
+    kr = region_policy_eq(policy.right_only, #keep);
+    raw = match (kl, kb, kr) {
+      (false, false, false) -> #trivial,
+      (true, false, false) -> order_a,
+      (false, false, true) -> order_b,
+      (true, true, false) -> propagate_one_sided_keep(order_a, order_b, keyed_unique),
+      (false, true, true) -> propagate_one_sided_keep(order_b, order_a, keyed_unique),
+      (false, true, false) -> propagate_intersection_order(order_a, order_b, keyed_unique),
+      (true, _, true) -> propagate_union_order(order_a, order_b, keyed_unique),
+    };
+    seq_order_fact_refine_trivial(raw, output_trivial)
+  }
+}
+
+/// Propagates [SeqOrderFact] across an n-way relational join.
+///
+/// ## Params
+/// - [kind]: N-way join semantics.
+/// - [orders]: Per-input order facts.
+/// - [output_trivial]: `true` when output domain has `<= 1` inhabitant.
+/// - [keyed_unique]: `true` when keyed morphism entries have unique keys.
+///
+/// ## Returns
+/// Propagated output [SeqOrderFact].
+propagate_nway_join_order(
+  kind: NWayJoinKind,
+  orders: [SeqOrderFact],
+  output_trivial: bool,
+  keyed_unique: bool,
+) -> SeqOrderFact {
+  if output_trivial || orders.len == 0 { #trivial } else {
+    first = orders[0] else #outOfBounds -> #unknown;
+    raw = loop i {
+      initial .acc = first;
+      while i < orders.len;
+      if i > 0 {
+        cur = orders[i] else #outOfBounds -> #unknown;
+        acc' = match kind {
+          #leftOuter -> propagate_one_sided_keep(acc, cur, keyed_unique),
+          #inner -> propagate_intersection_order(acc, cur, keyed_unique),
+          #zip -> propagate_intersection_order(acc, cur, keyed_unique),
+          #fullOuter -> propagate_union_order(acc, cur, keyed_unique),
+          #disjointUnion -> propagate_union_order(acc, cur, keyed_unique),
+        };
+      };
+    }.acc;
+    seq_order_fact_refine_trivial(raw, output_trivial)
+  }
+}
+
+/// Propagates [SeqOrderFact] across a structural `diff` operation.
+///
+/// ## Params
+/// - [mode]: Diff direction/filter mode.
+/// - [order_old]: Old collection order fact.
+/// - [order_new]: New collection order fact.
+/// - [output_trivial]: `true` when output domain has `<= 1` inhabitant.
+/// - [keyed_unique]: `true` when keyed morphism entries have unique keys.
+///
+/// ## Returns
+/// Propagated output [SeqOrderFact].
+propagate_diff_order(
+  mode: DiffMode,
+  order_old: SeqOrderFact,
+  order_new: SeqOrderFact,
+  output_trivial: bool,
+  keyed_unique: bool,
+) -> SeqOrderFact {
+  if output_trivial { #trivial } else {
+    raw = match mode {
+      #leftOnly -> order_old,
+      #rightOnly -> order_new,
+      #addedOrChanged -> order_new,
+      #symmetric -> propagate_union_order(order_old, order_new, keyed_unique),
+    };
+    seq_order_fact_refine_trivial(raw, output_trivial)
+  }
+}
+
+/// Propagates [SeqOrderFact] across an interval overlap join.
+///
+/// ## Params
+/// - [order_a]: Left interval order fact.
+/// - [order_b]: Right interval order fact.
+/// - [output_trivial]: `true` when overlap output is provably empty or singleton.
+///
+/// ## Returns
+/// Propagated output [SeqOrderFact].
+propagate_interval_join_order(
+  order_a: SeqOrderFact,
+  order_b: SeqOrderFact,
+  output_trivial: bool,
+) -> SeqOrderFact {
+  if output_trivial { #trivial } else {
+    match (order_a, order_b) {
+      (#trivial, #trivial) -> #trivial,
+      (#trivial, #ordered(b)) -> match b.dir {
+        #asc -> #ordered(OrderRelation(key_id: b.key_id, dir: #asc, strict: false, stable: b.stable)),
+        #desc -> #unknown,
+      },
+      (#ordered(a), #trivial) -> match a.dir {
+        #asc -> #ordered(OrderRelation(key_id: a.key_id, dir: #asc, strict: a.strict, stable: a.stable)),
+        #desc -> #unknown,
+      },
+      (#ordered(a), #ordered(b)) -> match (a.dir, b.dir) {
+        (#asc, #asc) -> if order_key_eq(a.key_id, b.key_id) {
+          #ordered(OrderRelation(key_id: a.key_id, dir: #asc, strict: false, stable: a.stable && b.stable))
+        } else { #unknown },
+        _ -> #unknown,
+      },
+      _ -> #unknown,
+    }
+  }
+}
+
+/// Canonical PAM keyed order fact: strictly ascending along [key_id].
+///
+/// ## Params
+/// - [key_id]: Canonical key projection.
+/// - [output_trivial]: `true` when output domain has `<= 1` inhabitant.
+///
+/// ## Returns
+/// `#trivial` or strict ascending `#ordered`.
+canonical_keyed_order(key_id: OrderKeyId, output_trivial: bool) -> SeqOrderFact = if output_trivial {
+  #trivial
+} else { #ordered(order_rel_strict_asc(key_id)) };

@@ -1,0 +1,476 @@
+//! Deterministic `$O(b + v + e)` `U_k` break-checkpoint DAG solver (`design/03-04 §4.3`).
+//!
+//! Mirrors: crates/zed-check/src/gen/checkpoint.rs
+
+import check.gen.types.{
+  BreakCheckpointPlan,
+  CheckpointLevel,
+  E_GEN_BREAK_CHECKPOINT_CYCLE,
+  emit_gen_error_with_note,
+};
+
+import check.s3_core.env.{CheckEnv};
+
+import ds.graph.{
+  DiGraphBuilder,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.id.{NodeId, set_int};
+
+import ds.topo.{topo_sort};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{StmtId};
+
+/// Single `break;` node inside a step's intra-step break dependency DAG.
+///
+/// ## Fields
+/// - [stmt]: Statement handle of this `break;`.
+/// - [span]: Source span of this `break;`.
+/// - [direct_reach_bindings]: Binding indices directly referenced in this break's reach condition.
+/// - [direct_break_deps]: Indices of earlier breaks whose decision controls entering this break.
+/// - [cond_bindings]: Step-local binding indices directly tested as an enclosing `if` condition.
+/// - [direct_reads_primed]: True when this break's reach condition directly reads a primed name `x'`.
+struct BreakNodeInput {
+  stmt: StmtId,
+  span: Span,
+  direct_reach_bindings: [int],
+  direct_break_deps: [int],
+  cond_bindings: [int],
+  direct_reads_primed: bool,
+}
+
+/// Single top-level step binding node inside the intra-step dataflow DAG.
+///
+/// ## Fields
+/// - [name]: Binding symbol name.
+/// - [stmt]: Statement handle.
+/// - [deps]: Binding indices read directly by this binding's RHS.
+/// - [reads_gen_or_frames]: True when reading a generation variable or `::frames`.
+/// - [reads_primed]: True when reading a primed variable `x'`.
+struct BindingNodeInput {
+  name: SymId,
+  stmt: StmtId,
+  deps: [int],
+  reads_gen_or_frames: bool,
+  reads_primed: bool,
+}
+
+/// Complete intra-step dependency input for [compute_break_checkpoints].
+///
+/// ## Fields
+/// - [breaks]: All `break;` sites owned by the loop/for body.
+/// - [bindings]: All top-level step bindings in source order.
+struct BreakDagInput { breaks: [BreakNodeInput], bindings: [BindingNodeInput] }
+
+/// Constructs an empty [BreakDagInput].
+///
+/// ## Returns
+/// Empty [BreakDagInput].
+break_dag_empty() -> BreakDagInput = BreakDagInput(breaks: [], bindings: []);
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[int | #none]`.
+local set_opt_int(xs: [int | #none], idx: int, val: int | #none) -> [int | #none] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[bool]`.
+local set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Pushes [v] onto bucket `xs[idx]` (`RC=1` safe).
+local push_bucket(xs: [[int]], idx: int, v: int) -> [[int]] = if idx >= 0 && idx < xs.len {
+  er: [int] = [];
+  row = (xs[idx] else #outOfBounds -> er).push(v);
+  xs.set(idx, row) else #outOfBounds -> []
+} else { xs };
+
+/// Topologically sorts [bindings] via `ds.topo.topo_sort`.
+local topo_sort_bindings(bindings: [BindingNodeInput]) -> ([NodeId], bool) {
+  n = bindings.len;
+  built = loop u {
+    initial .b = digraph_builder_with_nodes(n);
+    initial .self_loop = false;
+    while u < n;
+    (b', self_loop') = match bindings[u] {
+      #outOfBounds -> (b, self_loop),
+      bind -> {
+        sub = loop j {
+          initial .bb = b;
+          initial .sl = self_loop;
+          while j < bind.deps.len;
+          d = bind.deps[j] else #outOfBounds -> -1;
+          if d == u {
+            sl' = true;
+          } else if d >= 0 && d < n {
+            bb' = digraph_builder_add_edge(bb, NodeId(raw: d), NodeId(raw: u));
+          };
+        };
+        (sub.bb, sub.sl)
+      },
+    };
+  };
+  g = digraph_builder_build(built.b);
+  match topo_sort(g) {
+    #ok(order) -> (order, !built.self_loop),
+    #cycle(_) -> {
+      fb = loop i {
+        initial .out: [NodeId] = [];
+        while i < n;
+        out' = out.push(NodeId(raw: i));
+      }.out;
+      (fb, false)
+    },
+  }
+}
+
+/// Computes key-only flags across [bindings] in topological [order].
+local compute_key_only_flags(bindings: [BindingNodeInput], order: [NodeId]) -> [bool] {
+  init_ko = loop i {
+    initial .out: [bool] = [];
+    while i < bindings.len;
+    out' = out.push(true);
+  }.out;
+  loop i {
+    initial .ko = init_ko;
+    while i < order.len;
+    u = (order[i] else #outOfBounds -> NodeId(raw: 0)).raw;
+    ko' = match bindings[u] {
+      #outOfBounds -> ko,
+      bind -> {
+        bad_dep = bind.reads_gen_or_frames
+          || loop j {
+            initial .h = false;
+            while !h && j < bind.deps.len;
+            d = bind.deps[j] else #outOfBounds -> -1;
+            h' = !(ko[d] else #outOfBounds -> true);
+          }.h;
+        if bad_dep then set_bool(ko, u, false) else ko
+      },
+    };
+  }.ko
+}
+
+/// Wires unified `(bindings | post-cond hubs | breaks)` DAG edges.
+local build_unified_dag(input: BreakDagInput) -> (DiGraphBuilder, bool) {
+  v = input.bindings.len;
+  b = input.breaks.len;
+  hub_base = v;
+  brk_base = v * 2;
+  total = brk_base + b;
+  p1 = loop u {
+    initial .gb = digraph_builder_with_nodes(total);
+    initial .sl = false;
+    while u < v;
+    (gb', sl') = match input.bindings[u] {
+      #outOfBounds -> (gb, sl),
+      bind -> {
+        sub = loop j {
+          initial .gg = gb;
+          initial .s0 = sl;
+          while j < bind.deps.len;
+          d = bind.deps[j] else #outOfBounds -> -1;
+          if d == u {
+            s0' = true;
+          } else if d >= 0 && d < v {
+            g1 = digraph_builder_add_edge(gg, NodeId(raw: d), NodeId(raw: u));
+            gg' = digraph_builder_add_edge(g1, NodeId(raw: hub_base + d), NodeId(raw: u));
+          };
+        };
+        (sub.gg, sub.s0)
+      },
+    };
+  };
+  p2 = loop idx {
+    initial .gb = p1.gb;
+    initial .sl = p1.sl;
+    while idx < b;
+    (gb', sl') = match input.breaks[idx] {
+      #outOfBounds -> (gb, sl),
+      brk -> {
+        bn = NodeId(raw: brk_base + idx);
+        s1 = loop j {
+          initial .gg = gb;
+          initial .s0 = sl;
+          while j < brk.direct_break_deps.len;
+          src = brk.direct_break_deps[j] else #outOfBounds -> -1;
+          if src == idx {
+            s0' = true;
+          } else if src >= 0 && src < b {
+            gg' = digraph_builder_add_edge(gg, NodeId(raw: brk_base + src), bn);
+          };
+        };
+        g2 = loop j {
+          initial .gg = s1.gg;
+          while j < brk.direct_reach_bindings.len;
+          rv = brk.direct_reach_bindings[j] else #outOfBounds -> -1;
+          gg' = if rv >= 0 && rv < v then digraph_builder_add_edge(gg, NodeId(raw: rv), bn) else gg;
+        }.gg;
+        g3 = loop j {
+          initial .gg = g2;
+          while j < brk.cond_bindings.len;
+          cv = brk.cond_bindings[j] else #outOfBounds -> -1;
+          gg' = if cv >= 0 && cv < v { digraph_builder_add_edge(gg, bn, NodeId(raw: hub_base + cv)) } else {
+            gg
+          };
+        }.gg;
+        (g3, s1.s0)
+      },
+    };
+  };
+  (p2.gb, p2.sl)
+}
+
+/// Computes 1-based break checkpoint levels in `$O(b + v + e)` via unified DAG longest-path.
+local compute_break_levels(input: BreakDagInput) -> ([int], int, bool) {
+  v = input.bindings.len;
+  b = input.breaks.len;
+  brk_base = v * 2;
+  total = brk_base + b;
+  (gb, has_self_loop) = build_unified_dag(input);
+  graph = digraph_builder_build(gb);
+  (order, acyclic) = match topo_sort(graph) {
+    #ok(ord) -> (ord, !has_self_loop),
+    #cycle(_) -> {
+      fb = loop i {
+        initial .out: [NodeId] = [];
+        while i < total;
+        out' = out.push(NodeId(raw: i));
+      }.out;
+      (fb, false)
+    },
+  };
+  init_lvl = loop i {
+    initial .out: [int] = [];
+    while i < total;
+    out' = out.push(if i >= brk_base then 1 else 0);
+  }.out;
+  solved = loop i {
+    initial .lvl = init_lvl;
+    initial .mx = 1;
+    while i < order.len;
+    u_node = order[i] else #outOfBounds -> NodeId(raw: 0);
+    cur = lvl[u_node.raw] else #outOfBounds -> 0;
+    succs = digraph_successors(graph, u_node);
+    sub = loop j {
+      initial .l = lvl;
+      initial .m = mx;
+      while j < succs.len;
+      s = (succs[j] else #outOfBounds -> NodeId(raw: 0)).raw;
+      cand = if s >= brk_base then cur + 1 else cur;
+      if cand > (l[s] else #outOfBounds -> 0) {
+        l' = set_int(l, s, cand);
+        if s >= brk_base && cand > m {
+          m' = cand;
+        };
+      };
+    };
+    lvl' = sub.l;
+    mx' = sub.m;
+  };
+  (solved.lvl.slice(brk_base, total), solved.mx, acyclic)
+}
+
+/// Propagates minimum checkpoint levels backward across [bindings] in reverse topological order.
+local propagate_binding_levels(input: BreakDagInput, break_levels: [int], bind_order: [NodeId]) -> (
+  [int | #none],
+  bool,
+) {
+  init_ml = loop i {
+    initial .out: [int | #none] = [];
+    while i < input.bindings.len;
+    out' = out.push(#none);
+  }.out;
+  seeded = loop bi {
+    initial .ml = init_ml;
+    initial .primed = false;
+    while bi < input.breaks.len;
+    (primed', ml') = match input.breaks[bi] {
+      #outOfBounds -> (primed, ml),
+      brk -> {
+        lvl = break_levels[bi] else #outOfBounds -> 1;
+        ml1 = loop j {
+          initial .m = ml;
+          while j < brk.direct_reach_bindings.len;
+          v = brk.direct_reach_bindings[j] else #outOfBounds -> -1;
+          m' = if v >= 0 && v < m.len {
+            next = match m[v] else #outOfBounds -> #none {
+              #none -> lvl,
+              prev -> if lvl < prev then lvl else prev,
+            };
+            set_opt_int(m, v, next)
+          } else { m };
+        }.m;
+        (primed || brk.direct_reads_primed, ml1)
+      },
+    };
+  };
+  prop = loop {
+    initial idx = bind_order.len;
+    initial .ml = seeded.ml;
+    initial .primed = seeded.primed;
+    while idx > 0;
+    ni = idx - 1;
+    u = (bind_order[ni] else #outOfBounds -> NodeId(raw: 0)).raw;
+    (primed', ml') = match ml[u] else #outOfBounds -> #none {
+      #none -> (primed, ml),
+      u_lvl -> match input.bindings[u] {
+        #outOfBounds -> (primed, ml),
+        bind -> {
+          ml1 = loop j {
+            initial .m = ml;
+            while j < bind.deps.len;
+            d = bind.deps[j] else #outOfBounds -> -1;
+            m' = if d >= 0 && d < m.len {
+              next = match m[d] else #outOfBounds -> #none {
+                #none -> u_lvl,
+                prev -> if u_lvl < prev then u_lvl else prev,
+              };
+              set_opt_int(m, d, next)
+            } else { m };
+          }.m;
+          (primed || bind.reads_primed, ml1)
+        },
+      },
+    };
+    idx' = ni;
+  };
+  (prop.ml, prop.primed)
+}
+
+/// Buckets breaks and new bindings by 1-based checkpoint level `1..=max_level`.
+local bucket_checkpoint_levels(
+  break_levels: [int],
+  binding_min_level: [int | #none],
+  max_level: int,
+) -> [CheckpointLevel] {
+  ei: [int] = [];
+  init_b = loop i {
+    initial .out: [[int]] = [];
+    while i < max_level;
+    out' = out.push(ei);
+  }.out;
+  lb = loop bi {
+    initial .b = init_b;
+    while bi < break_levels.len;
+    lvl = break_levels[bi] else #outOfBounds -> 0;
+    b' = if lvl >= 1 then push_bucket(b, lvl - 1, bi) else b;
+  }.b;
+  lv = loop vi {
+    initial .b = init_b;
+    while vi < binding_min_level.len;
+    b' = match binding_min_level[vi] else #outOfBounds -> #none {
+      #none -> b,
+      lvl -> if lvl >= 1 then push_bucket(b, lvl - 1, vi) else b,
+    };
+  }.b;
+  loop i {
+    initial .out: [CheckpointLevel] = [];
+    while i < max_level;
+    out' = out.push(
+      CheckpointLevel(
+        level: i + 1,
+        breaks: lb[i] else #outOfBounds -> ei,
+        new_bindings: lv[i] else #outOfBounds -> ei,
+      ),
+    );
+  }.out
+}
+
+/// Computes exact topological `U_k` checkpoint levels, disjoint delta closures, primed-closure isolation, and
+/// key-only step-local flags in `$O(b + v + e)` time.
+///
+/// ## Params
+/// - [input]: Intra-step [BreakDagInput].
+///
+/// ## Returns
+/// Deterministic `BreakCheckpointPlan`.
+compute_break_checkpoints(input: BreakDagInput) -> BreakCheckpointPlan {
+  (bind_order, bind_acyclic) = topo_sort_bindings(input.bindings);
+  key_only = compute_key_only_flags(input.bindings, bind_order);
+  if input.breaks.len == 0 {
+    nones = loop i {
+      initial .out: [int | #none] = [];
+      while i < input.bindings.len;
+      out' = out.push(#none);
+    }.out;
+    BreakCheckpointPlan(
+      break_levels: [],
+      binding_min_level: nones,
+      checkpoints: [],
+      primed_in_decision_closure: false,
+      acyclic: bind_acyclic,
+      key_only_bindings: key_only,
+    )
+  } else {
+    (break_levels, max_level, b_acyclic) = compute_break_levels(input);
+    (binding_min_level, primed_in_closure) = propagate_binding_levels(input, break_levels, bind_order);
+    checkpoints = bucket_checkpoint_levels(break_levels, binding_min_level, max_level);
+    BreakCheckpointPlan(
+      break_levels:,
+      binding_min_level:,
+      checkpoints:,
+      primed_in_decision_closure: primed_in_closure,
+      acyclic: bind_acyclic && b_acyclic,
+      key_only_bindings: key_only,
+    )
+  }
+}
+
+/// Enforces `plan.acyclic` and primed-closure isolation fail-closed for `loop` and `for` bodies.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [plan]: Computed `BreakCheckpointPlan`.
+/// - [dag]: Source [BreakDagInput].
+/// - [fallback_span]: Enclosing loop span.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+check_break_checkpoint_acyclicity(
+  env: CheckEnv,
+  plan: BreakCheckpointPlan,
+  dag: BreakDagInput,
+  fallback_span: Span,
+) -> CheckEnv {
+  e1 = if !plan.acyclic {
+    sp = if dag.breaks.len > 0 { match dag.breaks[0] { #outOfBounds -> fallback_span, b -> b.span } } else {
+      fallback_span
+    };
+    emit_gen_error_with_note(
+      env,
+      E_GEN_BREAK_CHECKPOINT_CYCLE,
+      sp,
+      "cyclic intra-step break-checkpoint dependency graph is forbidden",
+      "break the dependency cycle between step-local bindings and `break;` guards",
+    )
+  } else { env };
+  if plan.primed_in_decision_closure {
+    sp = loop i {
+      initial .f = fallback_span;
+      initial done = false;
+      while !done && i < dag.breaks.len;
+      (f', done') = match dag.breaks[i] {
+        #outOfBounds -> (f, done),
+        b -> if b.direct_reads_primed then (b.span, true) else (f, done),
+      };
+    }.f;
+    sp2 = if sp.start.raw == fallback_span.start.raw && dag.breaks.len > 0 {
+      match dag.breaks[0] { #outOfBounds -> fallback_span, b -> b.span }
+    } else { sp };
+    emit_gen_error_with_note(
+      e1,
+      E_GEN_BREAK_CHECKPOINT_CYCLE,
+      sp2,
+      "primed variable entered a `break;` checkpoint decision closure",
+      "move primed checks into `until` guards or read the previous-frame unprimed variable",
+    )
+  } else { e1 }
+}

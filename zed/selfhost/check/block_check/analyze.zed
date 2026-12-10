@@ -1,0 +1,370 @@
+//! Four-form block statement scanning and `finish_uniform_block` entry point (`design/03-02 §2.1`,
+//! `design/03-05b`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/analyze.rs
+
+import check.block_check.analyze_forms.{BlockScan, UniformBlockOut, classify_scanned_block};
+
+import check.block_check.diags.{BareExprInfo};
+
+import check.block_check.dot_assign.{report_diverging_exposed, report_unbound_stmt_expr};
+
+import check.block_check.dot_assign_flow.{block_always_diverges, expr_has_loop_or_stream_effect};
+
+import check.block_check.sinks.{is_statement_only_expr};
+
+import check.block_check.types.{BlockTable, dot_assign_active};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.dot_assign.{DotBindMeta, dot_bind_meta_target_exposed};
+
+import syntax.ast.dot_assign_arena.{
+  arena_decl_ack_target,
+  arena_decl_dot_meta,
+  arena_stmt_ack_target,
+  arena_stmt_dot_meta,
+  arena_stmt_target_exposed,
+};
+
+import syntax.ast.gen.{primed_base_name};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import types.arena_ctors.{arena_tuple};
+
+import types.arena_node.{TypeId};
+
+/// Looks up the inferred type of local binding `(sym, span)`, defaulting to `env.arena.any`.
+local lookup_local_binding_type(env: CheckEnv, inputs: CheckInputs, sym: SymId, span: Span) -> TypeId {
+  defs = inputs.resolved.defs;
+  hit = loop i {
+    initial .h = -1;
+    while h < 0 && i < defs.len;
+    match defs[i] {
+      #outOfBounds -> {
+        h' = -1;
+      },
+      d -> if d.name.raw == sym.raw && d.span.start.raw == span.start.raw && d.span.end.raw == span.end.raw {
+        h' = i;
+      },
+    };
+  }.h;
+  if hit >= 0 { env.def_types.get(hit) else #notFound -> env.arena.any } else { env.arena.any }
+}
+
+/// Scans bind targets of a `Stmt::Bind` or `Decl::Bind` into [scan].
+local scan_bind_targets(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  is_local: bool,
+  meta: DotBindMeta | #none,
+  targets: [BindTarget],
+  sspan: Span,
+  scan: BlockScan,
+) -> BlockScan = loop i {
+  initial .sc = scan;
+  while i < targets.len;
+  sc' = match targets[i] {
+    #outOfBounds -> sc,
+    #wild -> sc,
+    #name(sym) -> match primed_base_name(inputs.interner, sym) {
+      #none -> {
+        priv = match meta { #none -> is_local, m -> !dot_bind_meta_target_exposed(m, i) };
+        if priv { sc with { has_local_bind = true } } else {
+          ty = lookup_local_binding_type(env, inputs, sym, sspan);
+          sc with { exposed = sc.exposed.push((sym, sspan, ty, true)) }
+        }
+      },
+      _ -> sc with { has_loop_or_stream_effect = true },
+    },
+  };
+}.sc;
+
+/// Scans a single expression statement `e;`.
+local scan_expr_stmt(
+  env: CheckEnv,
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  e: ExprId,
+  sspan: Span,
+  scan: BlockScan,
+) -> (CheckEnv, BlockTable, BlockScan) {
+  (e1, t1, was_unb) = report_unbound_stmt_expr(env, tbl, inputs, e, sspan);
+  if was_unb { (e1, t1, scan) } else if is_statement_only_expr(t1, inputs, e) {
+    eff = scan.has_loop_or_stream_effect || expr_has_loop_or_stream_effect(t1, inputs, e);
+    (e1, t1, scan with { has_loop_or_stream_effect = eff })
+  } else {
+    esp = match arena_expr_span(inputs.ast, e) { #none -> sspan, sp -> sp };
+    ty = match check_env_expr_ty(e1, e) { #none -> e1.arena.unit, t -> t };
+    info = BareExprInfo(expr_span: esp, remove_span: sspan, can_prefix_discard: true);
+    (e1, t1, scan with { bare_exprs = scan.bare_exprs.push((e, info, ty)) })
+  }
+}
+
+/// Unwraps outer `@annot` layers on [raw_did], returning `(inner_did, has_log_annot)`.
+local unwrap_decl_log(inputs: CheckInputs, raw_did: DeclId) -> (DeclId, bool) {
+  unw = loop {
+    initial .did = raw_did;
+    initial .is_log = false;
+    initial done = false;
+    while !done;
+    match arena_decl(inputs.ast, did) {
+      #annotated(an) -> {
+        hit = loop i {
+          initial .h = false;
+          while !h && i < an.annots.len;
+          nm = match an.annots[i] {
+            #outOfBounds -> "",
+            a -> match interner_resolve(inputs.interner, a.name) { #none -> "", s -> s },
+          };
+          if nm == "log" {
+            h' = true;
+          };
+        }.h;
+        if hit {
+          is_log' = true;
+        };
+        did' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (unw.did, unw.is_log)
+}
+
+/// Scans a block-nested `Stmt::Decl(did)` into [scan].
+local scan_decl_stmt(
+  env: CheckEnv,
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  raw_did: DeclId,
+  sspan: Span,
+  scan: BlockScan,
+) -> (CheckEnv, BlockTable, BlockScan) {
+  (did, is_log) = unwrap_decl_log(inputs, raw_did);
+  dspan = match arena_decl_span(inputs.ast, did) { #none -> sspan, sp -> sp };
+  match arena_decl(inputs.ast, did) {
+    #bind(b) -> {
+      meta = arena_decl_dot_meta(inputs.ast, did);
+      sc1 = scan_bind_targets(env, inputs, b.is_local, meta, b.targets, dspan, scan);
+      eff = sc1.has_loop_or_stream_effect || expr_has_loop_or_stream_effect(tbl, inputs, b.value);
+      (env, tbl, sc1 with { has_loop_or_stream_effect = eff })
+    },
+    #expr(e) -> if is_log {
+      eff = scan.has_loop_or_stream_effect || expr_has_loop_or_stream_effect(tbl, inputs, e);
+      (env, tbl, scan with { has_loop_or_stream_effect = eff })
+    } else { scan_expr_stmt(env, tbl, inputs, e, sspan, scan) },
+    #indexedDef(ix) -> {
+      priv = if dot_assign_active(inputs.ast) {
+        match arena_decl_dot_meta(inputs.ast, did) { #none -> true, m -> !dot_bind_meta_target_exposed(m, 0) }
+      } else { ix.is_local };
+      if priv { (env, tbl, scan with { has_local_bind = true }) } else {
+        ty = lookup_local_binding_type(env, inputs, ix.name, dspan);
+        (env, tbl, scan with { exposed = scan.exposed.push((ix.name, dspan, ty, true)) })
+      }
+    },
+    #push(p) -> {
+      sc1 = if dot_assign_active(inputs.ast) {
+        match arena_decl_ack_target(inputs.ast, did) {
+          (sym, true) -> {
+            ty = lookup_local_binding_type(env, inputs, sym, dspan);
+            scan with { exposed = scan.exposed.push((sym, dspan, ty, true)) }
+          },
+          _ -> scan,
+        }
+      } else { scan };
+      primed = match p.target.path[0] {
+        #outOfBounds -> false,
+        s -> match primed_base_name(inputs.interner, s) { #none -> false, _ -> true },
+      };
+      (env, tbl, sc1 with { has_loop_or_stream_effect = sc1.has_loop_or_stream_effect || primed })
+    },
+    _ -> (env, tbl, scan),
+  }
+}
+
+/// Scans a single block statement into [scan].
+local scan_stmt(env: CheckEnv, tbl: BlockTable, inputs: CheckInputs, sid: StmtId, scan: BlockScan) -> (
+  CheckEnv,
+  BlockTable,
+  BlockScan,
+) {
+  sspan = match arena_stmt_span(inputs.ast, sid) { #none -> span_synthetic(), sp -> sp };
+  match arena_stmt(inputs.ast, sid) {
+    #bind(b) -> {
+      meta = arena_stmt_dot_meta(inputs.ast, sid);
+      sc1 = scan_bind_targets(env, inputs, b.is_local, meta, b.targets, sspan, scan);
+      eff = sc1.has_loop_or_stream_effect || expr_has_loop_or_stream_effect(tbl, inputs, b.value);
+      (env, tbl, sc1 with { has_loop_or_stream_effect = eff })
+    },
+    #indexedDef(ix) -> if dot_assign_active(inputs.ast) && !arena_stmt_target_exposed(inputs.ast, sid, 0) {
+      (env, tbl, scan with { has_local_bind = true })
+    } else {
+      ty = lookup_local_binding_type(env, inputs, ix.name, sspan);
+      (env, tbl, scan with { exposed = scan.exposed.push((ix.name, sspan, ty, true)) })
+    },
+    #return(vs) -> if vs.len == 0 {
+      info = BareExprInfo(expr_span: sspan, remove_span: sspan, can_prefix_discard: false);
+      (env, tbl, scan with { bare_exprs = scan.bare_exprs.push((#none, info, env.arena.unit)) })
+    } else if vs.len == 1 {
+      v0 = vs[0] else #outOfBounds -> -1;
+      sp = match arena_expr_span(inputs.ast, v0) { #none -> sspan, x -> x };
+      ty = match check_env_expr_ty(env, v0) { #none -> env.arena.unit, t -> t };
+      info = BareExprInfo(expr_span: sp, remove_span: sspan, can_prefix_discard: false);
+      (env, tbl, scan with { bare_exprs = scan.bare_exprs.push((v0, info, ty)) })
+    } else {
+      tys = loop k {
+        initial .out: [TypeId] = [];
+        while k < vs.len;
+        e = vs[k] else #outOfBounds -> -1;
+        out' = out.push(match check_env_expr_ty(env, e) { #none -> env.arena.any, t -> t });
+      }.out;
+      rt = arena_tuple(env.arena, tys);
+      info = BareExprInfo(expr_span: sspan, remove_span: sspan, can_prefix_discard: false);
+      sc_next = scan with { bare_exprs = scan.bare_exprs.push((#none, info, rt.id)) };
+      (env with { arena = rt.arena }, tbl, sc_next)
+    },
+    #expr(e) -> scan_expr_stmt(env, tbl, inputs, e, sspan, scan),
+    #push(p) -> {
+      sc1 = if dot_assign_active(inputs.ast) {
+        match arena_stmt_ack_target(inputs.ast, sid) {
+          (sym, true) -> {
+            ty = lookup_local_binding_type(env, inputs, sym, sspan);
+            scan with { exposed = scan.exposed.push((sym, sspan, ty, true)) }
+          },
+          _ -> scan,
+        }
+      } else { scan };
+      primed = match p.target.path[0] {
+        #outOfBounds -> false,
+        s -> match primed_base_name(inputs.interner, s) { #none -> false, _ -> true },
+      };
+      (env, tbl, sc1 with { has_loop_or_stream_effect = sc1.has_loop_or_stream_effect || primed })
+    },
+    #emit(_) -> (env, tbl, scan with { has_loop_or_stream_effect = true }),
+    #break -> (env, tbl, scan with { has_loop_or_stream_effect = true }),
+    #while(_) -> (env, tbl, scan with { has_loop_or_stream_effect = true }),
+    #until(_) -> (env, tbl, scan with { has_loop_or_stream_effect = true }),
+    #error -> (env, tbl, scan with { has_loop_or_stream_effect = true }),
+    #decl(did) -> scan_decl_stmt(env, tbl, inputs, did, sspan, scan),
+    _ -> (env, tbl, scan),
+  }
+}
+
+/// Scans all statements and optional tail of block [id].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [id]: Block expression handle.
+/// - [raw_tail_ty]: Optional pre-computed tail expression type.
+///
+/// ## Returns
+/// Triple `(updated_env, updated_tbl, BlockScan)`.
+scan_block_items(
+  env: CheckEnv,
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  id: ExprId,
+  raw_tail_ty: TypeId | #none,
+) -> (CheckEnv, BlockTable, BlockScan) {
+  empty_scan = BlockScan(
+    exposed: [],
+    has_local_bind: false,
+    bare_exprs: [],
+    has_loop_or_stream_effect: false,
+  );
+  match arena_expr(inputs.ast, id) {
+    #block(b) -> {
+      st = loop i {
+        initial .e = env;
+        initial .t = tbl;
+        initial .sc = empty_scan;
+        while i < b.stmts.len;
+        sid = b.stmts[i] else #outOfBounds -> -1;
+        (e1, t1, sc1) = scan_stmt(e, t, inputs, sid, sc);
+        e' = e1;
+        t' = t1;
+        sc' = sc1;
+      };
+      match b.tail {
+        #none -> (st.e, st.t, st.sc),
+        tl -> if is_statement_only_expr(st.t, inputs, tl) {
+          eff = st.sc.has_loop_or_stream_effect || expr_has_loop_or_stream_effect(st.t, inputs, tl);
+          (st.e, st.t, st.sc with { has_loop_or_stream_effect = eff })
+        } else {
+          sp = match arena_expr_span(inputs.ast, tl) { #none -> span_synthetic(), x -> x };
+          ty = match raw_tail_ty {
+            #none -> match check_env_expr_ty(st.e, tl) { #none -> st.e.arena.unit, tt -> tt },
+            rt -> rt,
+          };
+          info = BareExprInfo(expr_span: sp, remove_span: sp, can_prefix_discard: false);
+          (st.e, st.t, st.sc with { bare_exprs = st.sc.bare_exprs.push((tl, info, ty)) })
+        },
+      }
+    },
+    _ -> (env, tbl, empty_scan),
+  }
+}
+
+/// Classifies a checked `#block` expression under Forms 0–3, emits `E_MULTIPLE_BARE_EXPRESSIONS` /
+/// `E_UNMASKED_BLOCK_BINDING` / `E_BLOCK_BARE_WITH_EXPOSED`, synthesizes Form 2 closed records, and registers
+/// Form 0 blocks for post-effect verification.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [id]: Block expression handle.
+/// - [diverges]: `true` when block execution diverges.
+/// - [raw_tail_ty]: Optional evaluated tail type.
+///
+/// ## Returns
+/// `UniformBlockOut`.
+finish_uniform_block(
+  env: CheckEnv,
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  id: ExprId,
+  diverges: bool,
+  raw_tail_ty: TypeId | #none,
+) -> UniformBlockOut {
+  if tbl.loop_body_exprs.contains(id) {
+    (e1, t1, sc) = scan_block_items(env, tbl, inputs, id, #none);
+    fb = if diverges then e1.arena.never else e1.arena.unit;
+    ty = match raw_tail_ty {
+      #none -> if sc.bare_exprs.len == 1 {
+        match sc.bare_exprs[0] { #outOfBounds -> fb, (_, _, bt) -> bt }
+      } else { fb },
+      rt -> rt,
+    };
+    UniformBlockOut(env: e1, tbl: t1, ty:)
+  } else {
+    blk_div = block_always_diverges(tbl, inputs.ast, id, diverges);
+    t0 = if blk_div then tbl with { diverging_exprs = tbl.diverging_exprs.insert(id) } else tbl;
+    (e1, t1, scan) = scan_block_items(env, t0, inputs, id, raw_tail_ty);
+    if blk_div && scan.exposed.len > 0 && dot_assign_active(inputs.ast) {
+      def_ex = (SymId(raw: 0), span_synthetic(), e1.arena.any, false);
+      spans = loop i {
+        initial .out: [Span] = [];
+        while i < scan.exposed.len;
+        (_, sp, _, _) = scan.exposed[i] else #outOfBounds -> def_ex;
+        out' = out.push(sp);
+      }.out;
+      (e2, t2, ty) = report_diverging_exposed(e1, t1, inputs, id, spans);
+      UniformBlockOut(env: e2, tbl: t2, ty:)
+    } else { classify_scanned_block(e1, t1, inputs, id, blk_div, scan) }
+  }
+}

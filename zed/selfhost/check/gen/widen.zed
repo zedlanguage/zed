@@ -1,0 +1,350 @@
+//! Finite-height monotone carrier widening for `loop` generation variables and self-referencing `IndexedDef`
+//! families, plus iterative piecewise morphism domain merge (`design/03-04 §4.1–§4.2`, `04-01 §3.2`).
+//!
+//! Mirrors: crates/zed-check/src/gen/widen.rs
+
+import check.gen.loop_init_bind.{widen_carrier_type};
+
+import types.arena_ctors.{
+  arena_array,
+  arena_atom,
+  arena_atom_any_payload,
+  arena_bounded_morphism,
+  arena_morphism,
+  arena_range,
+  arena_set,
+};
+
+import types.arena_node.{ArenaId, TypeArena, TypeId, arena_carriers, arena_get};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.carrier.{
+  CarrierMask,
+  carrier_from_bit,
+  carrier_mask_contains,
+  carrier_mask_is_empty,
+  carrier_mask_union,
+};
+
+import types.subtype.{is_subtype};
+
+/// Compound container wrapper tag for round-0 structural joining.
+local type CompoundWrap = #set | #array | #range;
+
+/// Joins leaf morphism values, collapsing pure array unions `[A] | [B]` into `[A | B]`.
+local join_morphism_leaf(arena: TypeArena, lhs: TypeId, rhs: TypeId) -> (TypeArena, TypeId) {
+  et: [TypeId] = [];
+  st = loop {
+    initial stack: [TypeId] = [lhs, rhs];
+    initial .elems: [TypeId] = [];
+    initial .all_arr = true;
+    while all_arr && stack.len > 0;
+    (srest, ty) = stack.pop() else #empty -> (et, arena.never);
+    if ty.raw == arena.never.raw {
+      stack' = srest;
+    } else {
+      match arena_get(arena, ty) {
+        #union(items) -> {
+          stack' = srest ++ items;
+        },
+        #array(elem, _) -> {
+          elems' = elems.push(elem);
+          stack' = srest;
+        },
+        _ -> {
+          all_arr' = false;
+          stack' = srest;
+        },
+      };
+    };
+  };
+  if !st.all_arr {
+    r = arena_union(arena, [lhs, rhs]);
+    (r.arena, r.id)
+  } else if st.elems.len == 0 { (arena, arena.never) } else {
+    re = arena_union(arena, st.elems);
+    ra = arena_array(re.arena, re.id);
+    (ra.arena, ra.id)
+  }
+}
+
+/// Iteratively merges two disjoint piecewise morphism types `lhs U rhs` along their shared spine.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [lhs]: Left morphism `TypeId`.
+/// - [rhs]: Right morphism `TypeId`.
+///
+/// ## Returns
+/// `(TypeArena, TypeId)`.
+join_piecewise_morphism(arena: TypeArena, lhs: TypeId, rhs: TypeId) -> (TypeArena, TypeId) {
+  unw = loop {
+    initial .spine: [(TypeId, TypeId, bool, TypeId, TypeId, bool)] = [];
+    initial .cl = lhs;
+    initial .cr = rhs;
+    initial done = false;
+    while !done;
+    match arena_get(arena, cl) {
+      #morphism(g1, p1, v1, f1) -> match arena_get(arena, cr) {
+        #morphism(g2, p2, v2, f2) -> {
+          spine' = spine.push((g1, p1, f1, g2, p2, f2));
+          cl' = v1;
+          cr' = v2;
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (a0, leaf) = join_morphism_leaf(arena, unw.cl, unw.cr);
+  res = loop {
+    initial i = unw.spine.len;
+    initial .a = a0;
+    initial .acc = leaf;
+    while i > 0;
+    ni = i - 1;
+    (g1, p1, f1, g2, p2, f2) = unw.spine[ni]
+      else #outOfBounds -> (a.never, a.never, false, a.never, a.never, false);
+    rg = arena_union(a, [g1, g2]);
+    rp = arena_union(rg.arena, [p1, p2]);
+    rm = arena_bounded_morphism(rp.arena, rg.id, rp.id, acc, f1 && f2);
+    a' = rm.arena;
+    acc' = rm.id;
+    i' = ni;
+  };
+  (res.a, res.acc)
+}
+
+/// Structural round-0 join of two types preserving Set/Array/Range/Morphism wrappers.
+local join_pair_round0(arena: TypeArena, prev: TypeId, next: TypeId) -> (TypeArena, TypeId) {
+  unw = loop {
+    initial .wraps: [CompoundWrap] = [];
+    initial .cl = prev;
+    initial .cr = next;
+    initial done = false;
+    while !done;
+    match arena_get(arena, cl) {
+      #set(a) -> match arena_get(arena, cr) {
+        #set(b) -> {
+          wraps' = wraps.push(#set);
+          cl' = a;
+          cr' = b;
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+      #array(a, _) -> match arena_get(arena, cr) {
+        #array(b, _) -> {
+          wraps' = wraps.push(#array);
+          cl' = a;
+          cr' = b;
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+      #range(a, _) -> match arena_get(arena, cr) {
+        #range(b, _) -> {
+          wraps' = wraps.push(#range);
+          cl' = a;
+          cr' = b;
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  both_morph = match arena_get(arena, unw.cl) { #morphism(_, _, _, _) -> true, _ -> false }
+    && match arena_get(arena, unw.cr) { #morphism(_, _, _, _) -> true, _ -> false };
+  (a0, leaf0) = if both_morph { join_piecewise_morphism(arena, unw.cl, unw.cr) } else if unw.cl.raw
+    == arena.never.raw
+    || match is_subtype(arena, unw.cl.raw, unw.cr.raw) { #ok(b) -> b, #refusal(_) -> false } {
+    widen_carrier_type(arena, unw.cr)
+  } else if unw.cr.raw == arena.never.raw
+    || match is_subtype(arena, unw.cr.raw, unw.cl.raw) { #ok(b) -> b, #refusal(_) -> false } {
+    widen_carrier_type(arena, unw.cl)
+  } else {
+    ru = arena_union(arena, [unw.cl, unw.cr]);
+    widen_carrier_type(ru.arena, ru.id)
+  };
+  res = loop {
+    initial i = unw.wraps.len;
+    initial .a = a0;
+    initial .leaf = leaf0;
+    while i > 0;
+    ni = i - 1;
+    r = match unw.wraps[ni] {
+      #outOfBounds -> ArenaId(arena: a, id: leaf),
+      #set -> arena_set(a, leaf),
+      #array -> arena_array(a, leaf),
+      #range -> arena_range(a, leaf),
+    };
+    a' = r.arena;
+    leaf' = r.id;
+    i' = ni;
+  };
+  (res.a, res.leaf)
+}
+
+/// Joins [prev] with [next] (expanding union members on [next]).
+local join_compound_round0(arena: TypeArena, prev: TypeId, next: TypeId) -> (
+  TypeArena,
+  TypeId,
+) = match arena_get(arena, next) {
+  #union(members) -> {
+    res = loop i {
+      initial .a = arena;
+      initial .acc = prev;
+      while i < members.len;
+      m = members[i] else #outOfBounds -> a.never;
+      (a1, acc1) = join_pair_round0(a, acc, m);
+      a' = a1;
+      acc' = acc1;
+    };
+    (res.a, res.acc)
+  },
+  _ -> join_pair_round0(arena, prev, next),
+};
+
+/// Widens atom union by lifting atom payloads `#tag(T)` to `#tag(..)` in one step.
+local widen_atom_step_one(arena: TypeArena, prev: TypeId, next: TypeId) -> (TypeArena, TypeId) = if prev.raw
+  == arena.never.raw { (arena, next) } else if next.raw == arena.never.raw
+  || match is_subtype(arena, next.raw, prev.raw) { #ok(b) -> b, #refusal(_) -> false } {
+  (arena, prev)
+} else {
+  et: [TypeId] = [];
+  st = loop {
+    initial .a = arena;
+    initial stack: [TypeId] = [prev, next];
+    initial .parts: [TypeId] = [];
+    initial .any_a = false;
+    while !any_a && stack.len > 0;
+    (srest, id) = stack.pop() else #empty -> (et, a.never);
+    match arena_get(a, id) {
+      #union(items) -> {
+        stack' = srest ++ items;
+      },
+      #atom(sym) -> {
+        r = arena_atom(a, sym);
+        a' = r.arena;
+        parts' = parts.push(r.id);
+        stack' = srest;
+      },
+      #atomPayload(tag, _) -> {
+        r = arena_atom_any_payload(a, tag);
+        a' = r.arena;
+        parts' = parts.push(r.id);
+        stack' = srest;
+      },
+      #never -> {
+        stack' = srest;
+      },
+      #none -> {
+        stack' = srest;
+      },
+      _ -> {
+        any_a' = true;
+        stack' = srest;
+      },
+    };
+  };
+  if st.any_a { (st.a, st.a.any_atom) } else {
+    ru = arena_union(st.a, st.parts);
+    (ru.arena, ru.id)
+  }
+};
+
+/// Lifts every carrier bit present in [mask] to its top carrier type.
+local carrier_mask_top(arena: TypeArena, mask: CarrierMask) -> (TypeArena, TypeId) = if carrier_mask_is_empty(
+  mask,
+) { (arena, arena.never) } else {
+  res = loop bit {
+    initial .a = arena;
+    initial .parts: [TypeId] = [];
+    while bit < 18;
+    (a', parts') = match carrier_from_bit(bit) {
+      #none -> (a, parts),
+      c -> if carrier_mask_contains(mask, c) {
+        (a1, ty) = match c {
+          #unit -> (a, a.unit),
+          #bool -> (a, a.bool_ty),
+          #int -> (a, a.int_ty),
+          #rat -> (a, a.rat_ty),
+          #f16 -> (a, a.f16_ty),
+          #bf16 -> (a, a.bf16_ty),
+          #f32 -> (a, a.f32_ty),
+          #f64 -> (a, a.f64_ty),
+          #utf8String -> (a, a.str_ty),
+          #bytes -> (a, a.bytes_ty),
+          #struct -> (a, a.any_struct),
+          #array -> {
+            r = arena_array(a, a.any);
+            (r.arena, r.id)
+          },
+          #set -> {
+            r = arena_set(a, a.any);
+            (r.arena, r.id)
+          },
+          #map -> {
+            r = arena_morphism(a, a.any, a.any, true);
+            (r.arena, r.id)
+          },
+          #range -> {
+            r = arena_range(a, a.any);
+            (r.arena, r.id)
+          },
+          _ -> (a, a.any),
+        };
+        (a1, parts.push(ty))
+      } else { (a, parts) },
+    };
+  };
+  ru = arena_union(res.a, res.parts);
+  (ru.arena, ru.id)
+};
+
+/// Monotone finite-height carrier widening (`prev <: out && next <: out`, `<= 3` rounds).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [prev]: Previous carrier `TypeId`.
+/// - [next]: Newly discovered `TypeId`.
+/// - [round]: Widening round (`0..=3`).
+///
+/// ## Returns
+/// `(TypeArena, TypeId)`.
+widen_gen_carrier(arena: TypeArena, prev: TypeId, next: TypeId, round: int) -> (
+  TypeArena,
+  TypeId,
+) = if prev.raw == arena.never.raw { widen_carrier_type(arena, next) } else if match is_subtype(
+  arena,
+  next.raw,
+  prev.raw,
+) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+} { (arena, prev) } else if round <= 1 { join_compound_round0(arena, prev, next) } else if round >= 3 {
+  (arena, arena.any)
+} else {
+  rap = extract_atoms(arena, prev);
+  ran = extract_atoms(rap.arena, next);
+  rpp = without_atoms(ran.arena, prev);
+  rpn = without_atoms(rpp.arena, next);
+  cm = carrier_mask_union(arena_carriers(rpn.arena, rpp.id), arena_carriers(rpn.arena, rpn.id));
+  (a1, wp) = carrier_mask_top(rpn.arena, cm);
+  (a2, wa) = widen_atom_step_one(a1, rap.id, ran.id);
+  ru = arena_union(a2, [wp, wa]);
+  (ru.arena, ru.id)
+};

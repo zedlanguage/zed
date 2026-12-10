@@ -1,0 +1,245 @@
+//! Nested inner `loop` and `for` transfer handlers (owner-loop isolation, multi-trip rejection, single-trip
+//! inline transfer, and keyed `for` wave single-write accounting) (`design/03-05b §3.2(8)`).
+//!
+//! Mirrors: crates/zed-check/src/gen/single_write/nested.rs
+
+import check.gen.single_write.diag.{emit_duplicate_write};
+
+import check.gen.single_write.env.{
+  WriteDelta,
+  we_begin_branch,
+  we_finish_branch_join,
+  we_new,
+  we_record_multi_trip_conflict,
+  we_record_write,
+  we_rollback_arm,
+  we_snapshot_delta_since,
+};
+
+import check.gen.single_write.state.{InnerLoopFrame, LoopTransfer, NestedTask};
+
+import check.gen.single_write.trip.{collect_direct_initial_vars, for_trip_bound, loop_trip_bound};
+
+import check.gen.single_write.writes.{lt_finish_keyed_write, lt_record_whole_write};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+/// Updates `inner_frames[idx]` in place (`RC=1` safe).
+local set_inner(xs: [InnerLoopFrame], idx: int, val: InnerLoopFrame) -> [InnerLoopFrame] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Returns `true` when any enclosing `InnerLoopFrame` is `#multiTrip`.
+local in_multi_trip(frames: [InnerLoopFrame]) -> bool = loop i {
+  initial .h = false;
+  while !h && i < frames.len;
+  h' = match frames[i] { #multiTrip(_, _, _, _, _, _, _, _) -> true, _ -> false };
+}.h;
+
+/// Increments or decrements `shadow_counts` for [syms].
+local bump_shadows(sh: Map(int, int), syms: [SymId], add: bool) -> Map(int, int) = loop i {
+  initial .m = sh;
+  while i < syms.len;
+  s = (syms[i] else #outOfBounds -> SymId(raw: -1)).raw;
+  cur = m.get(s) else #notFound -> 0;
+  nxt = if add { cur + 1 } else if cur > 0 { cur - 1 } else { 0 };
+  m' = m.set(s, nxt);
+}.m;
+
+/// Pushes a `#multiTrip` or `#singleTrip` `InnerLoopFrame` onto [lt].
+local push_inner_loop_frame(
+  lt: LoopTransfer,
+  is_multi: bool,
+  is_for: bool,
+  may_be_zero: bool,
+  shadowed_here: [SymId],
+  span: Span,
+) -> LoopTransfer = if is_multi {
+  lt with {
+    cur = we_new(),
+    inner_frames = lt.inner_frames.push(
+      #multiTrip(is_for, shadowed_here, lt.cur, span, [], Set(), [], Set()),
+    ),
+  }
+} else {
+  (cur1, mark) = we_begin_branch(lt.cur);
+  lt with {
+    cur = cur1,
+    inner_frames = lt.inner_frames.push(#singleTrip(shadowed_here, mark, may_be_zero, [], [], Set(), span)),
+  }
+};
+
+/// Handles `Stmt::Break` inside the checked loop or an inner single-trip loop.
+///
+/// ## Params
+/// - [lt]: Active `LoopTransfer`.
+///
+/// ## Returns
+/// Updated `LoopTransfer`.
+lt_handle_break(lt: LoopTransfer) -> LoopTransfer {
+  lt1 = if lt.inner_frames.len > 0 {
+    idx = lt.inner_frames.len - 1;
+    match lt.inner_frames[idx] {
+      #singleTrip(sh, mark, mbz, bds, kw, ks, sp) -> match we_snapshot_delta_since(lt.cur, mark) {
+        #none -> lt,
+        snap -> lt with {
+          inner_frames = set_inner(
+            lt.inner_frames,
+            idx,
+            #singleTrip(sh, mark, mbz, bds.push(snap), kw, ks, sp),
+          ),
+        },
+      },
+      _ -> lt,
+    }
+  } else { lt };
+  lt1 with { cur = lt1.cur with { reachable = false } }
+}
+
+/// Enters nested `Expr::Loop` body after its `initial` RHSs evaluated.
+local after_inner_loop_inits(
+  lt: LoopTransfer,
+  inner_id: ExprId,
+  inner_body: ExprId,
+) -> LoopTransfer = if !lt.cur.reachable { lt } else {
+  (trip, may_be_zero) = loop_trip_bound(lt.env, lt.dead, lt.gen_tbl, inner_id);
+  match trip {
+    #zero -> lt,
+    _ -> {
+      raw_init = collect_direct_initial_vars(lt.inputs.ast, inner_body);
+      sh_here = loop i {
+        initial .out: [SymId] = [];
+        while i < raw_init.len;
+        v = raw_init[i] else #outOfBounds -> SymId(raw: -1);
+        out' = if lt.entry.own_vars.contains(v.raw) then out.push(v) else out;
+      }.out;
+      sh1 = bump_shadows(lt.shadow_counts, sh_here, true);
+      is_multi = match trip { #multi -> true, _ -> false };
+      sp = match arena_expr_span(lt.inputs.ast, inner_id) { #none -> span_synthetic(), s -> s };
+      lt1 = push_inner_loop_frame(lt with { shadow_counts = sh1 }, is_multi, false, may_be_zero, sh_here, sp);
+      lt1 with { work = lt1.work.push(#nested(#finishInnerLoop)).push(#evalExpr(inner_body, #none)) }
+    },
+  }
+};
+
+/// Enters nested `Expr::For` guard and body after generator iterators evaluated.
+local after_for_iters(
+  lt: LoopTransfer,
+  for_id: ExprId,
+  guard: ExprId | #none,
+  body: ExprId,
+) -> LoopTransfer = if !lt.cur.reachable { lt } else {
+  match arena_expr(lt.inputs.ast, for_id) {
+    #for(ef) -> {
+      (trip, may_be_zero) = for_trip_bound(lt.env, lt.dead, lt.gen_tbl, lt.inputs, for_id, ef.gens, guard);
+      match trip {
+        #zero -> lt,
+        _ -> {
+          is_multi = match trip { #multi -> true, _ -> false };
+          sp = match arena_expr_span(lt.inputs.ast, for_id) { #none -> span_synthetic(), s -> s };
+          lt1 = push_inner_loop_frame(lt, is_multi, true, may_be_zero, [], sp);
+          w1 = lt1.work.push(#nested(#finishInnerLoop)).push(#evalExpr(body, #none));
+          w2 = match guard { #none -> w1, gd -> w1.push(#evalExpr(gd, #none)) };
+          lt1 with { work = w2 }
+        },
+      }
+    },
+    _ -> lt,
+  }
+};
+
+/// Merges multi-trip inner loop write summaries back into the enclosing loop state.
+local merge_multi_trip_results(
+  lt: LoopTransfer,
+  span: Span,
+  whole_writes: [(SymId, Span)],
+  whole_seen: Set(int),
+  keyed_writes: [SymId],
+) -> LoopTransfer = if in_multi_trip(lt.inner_frames) {
+  lt1 = loop i {
+    initial .c = lt;
+    while i < whole_writes.len;
+    (var, sp) = whole_writes[i] else #outOfBounds -> (SymId(raw: -1), span);
+    c' = lt_record_whole_write(c, var, sp, #none, #innerLoopMultiTrip(span));
+  }.c;
+  loop i {
+    initial .c = lt1;
+    while i < keyed_writes.len;
+    var = keyed_writes[i] else #outOfBounds -> SymId(raw: -1);
+    c' = if !whole_seen.contains(var.raw) then lt_finish_keyed_write(c, var, span) else c;
+  }.c
+} else if !lt.cur.reachable { lt } else {
+  p1 = loop i {
+    initial .cur = lt.cur;
+    initial .e = lt.env;
+    while i < whole_writes.len;
+    (var, wsp) = whole_writes[i] else #outOfBounds -> (SymId(raw: -1), span);
+    (cur1, wit_opt) = we_record_multi_trip_conflict(cur, var, wsp, span);
+    cur' = cur1;
+    e' = match wit_opt { #none -> e, w -> emit_duplicate_write(e, lt.inputs, w) };
+  };
+  p2 = loop i {
+    initial .cur = p1.cur;
+    initial .e = p1.e;
+    while i < keyed_writes.len;
+    var = keyed_writes[i] else #outOfBounds -> SymId(raw: -1);
+    if !whole_seen.contains(var.raw) {
+      (cur1, wit_opt) = we_record_write(cur, var, span, #none, #sequential);
+      cur' = cur1;
+      e' = match wit_opt { #none -> e, w -> emit_duplicate_write(e, lt.inputs, w) };
+    };
+  };
+  lt with { cur = p2.cur, env = p2.e }
+};
+
+/// Closes the innermost `InnerLoopFrame` on exit from a nested `loop` or `for`.
+local finish_inner_loop(lt: LoopTransfer) -> LoopTransfer = if lt.inner_frames.len == 0 { lt } else {
+  ef: [InnerLoopFrame] = [];
+  es: [SymId] = [];
+  ed: [WriteDelta | #none] = [];
+  (irest, fr) = lt.inner_frames.pop()
+    else #empty -> (ef, #singleTrip(es, 0, false, ed, es, Set(), span_synthetic()));
+  lt0 = lt with { inner_frames = irest };
+  match fr {
+    #singleTrip(sh, mark, mbz, bds, kw, _, sp) -> {
+      sh1 = bump_shadows(lt0.shadow_counts, sh, false);
+      (cur1, fall) = we_rollback_arm(lt0.cur, mark);
+      empty_d: WriteDelta = [];
+      ex0: [WriteDelta | #none] = [fall] ++ bds;
+      ex1 = if mbz then ex0.push(empty_d) else ex0;
+      cur2 = we_finish_branch_join(cur1, ex1, #none);
+      lt1 = lt0 with { shadow_counts = sh1, cur = cur2 };
+      loop i {
+        initial .c = lt1;
+        while i < kw.len;
+        var = kw[i] else #outOfBounds -> SymId(raw: -1);
+        c' = if in_multi_trip(c.inner_frames) { lt_finish_keyed_write(c, var, sp) } else {
+          lt_record_whole_write(c, var, sp, #none, #sequential)
+        };
+      }.c
+    },
+    #multiTrip(_, sh, outer_cur, sp, ww, ws, kw, _) -> {
+      sh1 = bump_shadows(lt0.shadow_counts, sh, false);
+      merge_multi_trip_results(lt0 with { shadow_counts = sh1, cur = outer_cur }, sp, ww, ws, kw)
+    },
+  }
+};
+
+/// Dispatches one [NestedTask] for `check.gen.single_write.transfer`.
+///
+/// ## Params
+/// - [lt]: Active `LoopTransfer`.
+/// - [task]: `NestedTask`.
+///
+/// ## Returns
+/// Updated `LoopTransfer`.
+lt_step_nested(lt: LoopTransfer, task: NestedTask) -> LoopTransfer = match task {
+  #afterInnerLoopInits(iid, ibody) -> after_inner_loop_inits(lt, iid, ibody),
+  #afterForIters(fid, gd, body) -> after_for_iters(lt, fid, gd, body),
+  #finishInnerLoop -> finish_inner_loop(lt),
+};

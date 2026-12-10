@@ -1,0 +1,234 @@
+//! Call/method/push op-recording helpers and built-in write classifiers backing `effects.idempotent_ast.walk`
+//! (`design/05-09 §2`).
+//!
+//! Mirrors: crates/zed-check/src/effects/idempotent_ast.rs
+
+import check.effects.idempotent.{effect_op_read, effect_op_write};
+
+import check.effects.idempotent_compose.{EffectOpNode};
+
+import check.effects.types.{EffectTable, et_expr_effects, et_expr_fact_summary};
+
+import check.s3_core.env.{ResolvedView, rv_expr_resolution, rv_overload_candidates};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Shared read-only context passed into `idempotent_ast.walk.analyze_body_ops`.
+///
+/// ## Fields
+/// - [ast]: Owning `AstArena`.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [effects]: Inferred `EffectTable`.
+/// - [verified_idempotent]: Set of verified `@idempotent` raw `DefId`s.
+/// - [interner]: Shared `StringInterner`.
+struct IdempBodyCtx {
+  ast: AstArena,
+  resolved: ResolvedView,
+  effects: EffectTable,
+  verified_idempotent: Set(int),
+  interner: StringInterner,
+}
+
+/// Mutable-by-value read-taint and loop-depth state tracked during evaluation-order body walking.
+///
+/// ## Fields
+/// - [tainted_syms]: Variable symbol raw ids tainted by prior order-dependent reads.
+/// - [tainted_exprs]: Expression handles tainted by prior order-dependent reads.
+/// - [loop_depth]: Current enclosing loop/for/indexed-def nesting depth.
+struct WalkState { tainted_syms: Set(int), tainted_exprs: Set(int), loop_depth: int }
+
+/// Returns `true` iff [name] is a built-in idempotent write operation (`design/05-09 §2.1`).
+///
+/// ## Params
+/// - [name]: Operation name.
+///
+/// ## Returns
+/// `true` for known built-in idempotent writes.
+is_builtin_idempotent_write_name(name: Utf8String) -> bool = name == "close"
+  || name == "put"
+  || name == "writeAtomic"
+  || name == "mkdirAll"
+  || name == "removeIfExists"
+  || name == "upsert"
+  || name == "patch"
+  || name == "release";
+
+/// Returns `true` iff [name] is a known non-idempotent external write sink.
+///
+/// ## Params
+/// - [name]: Operation name.
+///
+/// ## Returns
+/// `true` for known non-idempotent writes.
+is_known_non_idempotent_write_name(name: Utf8String) -> bool = name == "append"
+  || name == "send"
+  || name == "debit"
+  || name == "increment"
+  || name == "print"
+  || name == "println"
+  || name == "eprint"
+  || name == "eprintln";
+
+/// Returns `true` when [cands] is non-empty and every candidate is in `ctx.verified_idempotent`.
+local all_cands_verified(ctx: IdempBodyCtx, cands: [int]) -> bool = if cands.len == 0 { false } else {
+  loop i {
+    initial .ok = true;
+    while i < cands.len && ok;
+    ok' = ctx.verified_idempotent.contains(cands[i] else #outOfBounds -> -1);
+  }.ok
+};
+
+/// Returns `true` iff every resolved target of [eid] belongs to `ctx.verified_idempotent`.
+local resolution_all_verified(ctx: IdempBodyCtx, eid: ExprId) -> bool = match rv_expr_resolution(
+  ctx.resolved,
+  eid,
+) {
+  #resSingle(d) -> ctx.verified_idempotent.contains(d.raw),
+  #resOverload(os) -> all_cands_verified(ctx, rv_overload_candidates(ctx.resolved, os)),
+  #resUfcs(u) -> all_cands_verified(ctx, rv_overload_candidates(ctx.resolved, u.candidates)),
+  _ -> false,
+};
+
+/// Returns `true` when any argument expression in [args] reads external state.
+local args_read_external(ctx: IdempBodyCtx, args: [CallArg]) -> bool = loop i {
+  initial .hit = false;
+  while i < args.len && !hit;
+  hit' = match args[i] {
+    #outOfBounds -> false,
+    a -> match a.value { #none -> false, v -> et_expr_effects(ctx.effects, v).reads_external },
+  };
+}.hit;
+
+/// Returns `true` when any argument expression in [args] is tainted by a prior order-dependent read.
+local args_tainted(state: WalkState, args: [CallArg]) -> bool = loop i {
+  initial .hit = false;
+  while i < args.len && !hit;
+  hit' = match args[i] {
+    #outOfBounds -> false,
+    a -> match a.value { #none -> false, v -> state.tainted_exprs.contains(v) },
+  };
+}.hit;
+
+/// Records a non-primed port push op onto [ops].
+///
+/// ## Params
+/// - [ctx]: Read-only [IdempBodyCtx].
+/// - [port_sym]: Optional port symbol.
+/// - [value]: Pushed value expression.
+/// - [span]: Source span.
+/// - [state]: Active [WalkState].
+/// - [ops]: Accumulated ops.
+///
+/// ## Returns
+/// Updated `[EffectOpNode]`.
+record_push_op(
+  ctx: IdempBodyCtx,
+  port_sym: SymId | #none,
+  value: ExprId,
+  span: Span,
+  state: WalkState,
+  ops: [EffectOpNode],
+) -> [EffectOpNode] {
+  name = match port_sym { #none -> "port", s -> interner_resolve(ctx.interner, s) else #none -> "port" };
+  port_id = match port_sym { #none -> 0, s -> s.raw };
+  node = effect_op_write(name, port_id, #none, false, span) with {
+    args_depend_on_prior_read = state.tainted_exprs.contains(value),
+  };
+  ops.push(node)
+}
+
+/// Records a function call op onto [ops].
+///
+/// ## Params
+/// - [ctx]: Read-only [IdempBodyCtx].
+/// - [call_eid]: Call expression handle.
+/// - [callee]: Callee expression handle.
+/// - [args]: Call arguments.
+/// - [state]: Active [WalkState].
+/// - [ops]: Accumulated ops.
+///
+/// ## Returns
+/// Updated `[EffectOpNode]`.
+record_call_op(
+  ctx: IdempBodyCtx,
+  call_eid: ExprId,
+  callee: ExprId,
+  args: [CallArg],
+  state: WalkState,
+  ops: [EffectOpNode],
+) -> [EffectOpNode] {
+  span = match arena_expr_span(ctx.ast, call_eid) { #none -> span_synthetic(), s -> s };
+  eff = et_expr_effects(ctx.effects, call_eid);
+  if !eff.writes_external {
+    if eff.reads_external {
+      od = et_expr_fact_summary(ctx.effects, call_eid).reads_order_dependent_external;
+      ops.push(effect_op_read("read", 0, !od, span))
+    } else { ops }
+  } else {
+    name = match arena_expr(ctx.ast, callee) {
+      #name(s) -> interner_resolve(ctx.interner, s) else #none -> "call",
+      _ -> "call",
+    };
+    is_idemp = state.loop_depth == 0 && resolution_all_verified(ctx, callee);
+    node = effect_op_write(name, 0, #none, is_idemp, span) with {
+      args_deterministic = !args_read_external(ctx, args),
+      args_depend_on_prior_read = args_tainted(state, args),
+    };
+    ops.push(node)
+  }
+}
+
+/// Records a method or mutating-method call op onto [ops].
+///
+/// ## Params
+/// - [ctx]: Read-only [IdempBodyCtx].
+/// - [call_eid]: Method call expression handle.
+/// - [receiver]: Receiver expression handle.
+/// - [method]: Method symbol.
+/// - [args]: Method call arguments.
+/// - [is_mut]: `true` for mutating method calls (`*.m`).
+/// - [state]: Active [WalkState].
+/// - [ops]: Accumulated ops.
+///
+/// ## Returns
+/// Updated `[EffectOpNode]`.
+record_method_op(
+  ctx: IdempBodyCtx,
+  call_eid: ExprId,
+  receiver: ExprId,
+  method: SymId,
+  args: [CallArg],
+  is_mut: bool,
+  state: WalkState,
+  ops: [EffectOpNode],
+) -> [EffectOpNode] {
+  span = match arena_expr_span(ctx.ast, call_eid) { #none -> span_synthetic(), s -> s };
+  eff = et_expr_effects(ctx.effects, call_eid);
+  mname = interner_resolve(ctx.interner, method) else #none -> "method";
+  dep_read = state.tainted_exprs.contains(receiver) || args_tainted(state, args);
+  if !eff.writes_external
+    && mname != "close"
+    && !is_builtin_idempotent_write_name(mname)
+    && !is_known_non_idempotent_write_name(mname) {
+    if eff.reads_external {
+      od = et_expr_fact_summary(ctx.effects, call_eid).reads_order_dependent_external;
+      ops.push(effect_op_read(mname, 0, !od, span))
+    } else { ops }
+  } else {
+    can_be_idemp = state.loop_depth == 0 && !is_mut && resolution_all_verified(ctx, call_eid);
+    recv_reads = et_expr_effects(ctx.effects, receiver).reads_external;
+    node = effect_op_write(mname, 0, #none, can_be_idemp, span) with {
+      args_deterministic = !(recv_reads || args_read_external(ctx, args)),
+      args_depend_on_prior_read = dep_read,
+    };
+    ops.push(node)
+  }
+}

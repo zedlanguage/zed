@@ -1,0 +1,233 @@
+//! Umbrella facade uniting the six ported analysis subsystems of `zed-check`: `join`, `scan`, `rec_fold`,
+//! `block_check`, `effects`, and `gen`.
+//!
+//! Mirrors: crates/zed-check/src/lib.rs
+
+import check.block_check.{BlockCheckFacadeSummary, block_check_facade_smoke};
+
+import check.effects.{
+  InferEffectsOut,
+  analyze_unit_effects,
+  def_idempotent_write,
+  effects_facade_summary,
+  infer_and_check_unit_effects,
+  infer_unit_effects,
+};
+
+import check.effects.dead_types.{DeadBranchTable, dead_branch_table_new};
+
+import check.effects.idempotent.{compose_effect_sequence, effect_op_read, effect_op_write, idemp_remark_line};
+
+import check.effects.idempotent_compose.{EffectOpNode, IdempotentWriteSummary};
+
+import check.effects.idempotent_ops.{
+  DceDecision,
+  LoopWritePlan,
+  ResiliencePolicyKind,
+  SpeculationKind,
+  certify_recovery_or_cleanup_sequence,
+  check_dce_cannot_elide_idempotent_write,
+  check_loop_hoist_eligibility,
+  check_retry_or_hedge_idempotency,
+  check_speculation_rejects_idempotent_write,
+};
+
+import check.effects.idempotent_plan.{
+  CoalescePlan,
+  CoalesceStep,
+  FrameWriteRecord,
+  LivePatchTierDecision,
+  can_promote_idempotent_rewind,
+  plan_adjacent_write_coalescing,
+};
+
+import check.gen.{
+  check_unit_gen_passes,
+  ensure_top_loop_bindings_indexed,
+  gen_facade_touch,
+  gen_table_indexed_def_plan,
+  gen_table_loop_plan,
+};
+
+import check.gen.boundary.{
+  boundary_check_multi_dim_collisions,
+  check_1d_boundary_collisions,
+  check_1d_boundary_coverage,
+  check_multi_dim_boundaries,
+};
+
+import check.gen.boundary_types.{
+  Boundary1D,
+  BoundaryCollision,
+  BoundaryCoverageResult,
+  DisjointnessProof,
+  MultiDimBoundary,
+  MultiDimBoxCollision,
+  MultiDimObligation,
+  MultiDimRead,
+  PiecewiseDomain,
+  SelfRead1D,
+};
+
+import check.gen.disjoint.{PiecewiseWriter, check_piecewise_disjointness, check_piecewise_disjointness_paths};
+
+import check.gen.hyperplane.{
+  HyperplaneOutcome,
+  SignedAxisStep,
+  solve_hyperplane_wavefront,
+  solve_signed_axis_schedule,
+};
+
+import check.gen.state.{GenTable, gen_table_new};
+
+import check.join.{JoinFacadeSummary, join_facade_smoke};
+
+import check.rec_fold.{RecFoldFacadeSummary, rec_fold_facade_smoke};
+
+import check.s3_core.env.{CheckInputs};
+
+import check.scan.{ScanFacadeSummary, scan_facade_smoke};
+
+import intern.interner.{interner_new};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import types.arena_intern.{arena_new};
+
+/// Consolidated smoke summary across all six subsystems imported by this facade.
+///
+/// ## Fields
+/// - [join_summary]: Result of `join_facade_smoke`.
+/// - [scan_summary]: Result of `scan_facade_smoke`.
+/// - [rec_fold_summary]: Result of `rec_fold_facade_smoke`.
+/// - [block_summary]: Result of `block_check_facade_smoke`.
+/// - [effects_ok]: `true` when pure/idempotent/speculation/rewind effect laws pass.
+/// - [gen_ok]: `true` when boundary/hyperplane/disjointness generation checks pass.
+struct CheckSubsystemsSummary {
+  join_summary: JoinFacadeSummary,
+  scan_summary: ScanFacadeSummary,
+  rec_fold_summary: RecFoldFacadeSummary,
+  block_summary: BlockCheckFacadeSummary,
+  effects_ok: bool,
+  gen_ok: bool,
+}
+
+/// Runs a fast structural smoke check across `effects` idempotency composition, speculation, and rewind.
+///
+/// ## Params
+/// - [sp]: Synthetic source span.
+///
+/// ## Returns
+/// `true` iff all core `effects` laws hold.
+check_effects_facade_smoke(sp: Span) -> bool {
+  w1 = effect_op_write("kv.put", 1, 10, true, sp);
+  sum = compose_effect_sequence([w1]);
+  spec_rej = match check_speculation_rejects_idempotent_write(sum, #parAnd, "kv.put", sp) {
+    #ok -> false,
+    #err(_) -> true,
+  };
+  dce_keep = match check_dce_cannot_elide_idempotent_write(sum) {
+    #keepEffectful -> true,
+    #elidePure -> false,
+  };
+  retry_ok = match check_retry_or_hedge_idempotency(sum, #retry, false, "kv.put", sp) {
+    #ok -> true,
+    #err(_) -> false,
+  };
+  hoist_keep = match check_loop_hoist_eligibility(sum, 0, true, false, true, "kv.put", sp) {
+    #ok(_) -> false,
+    #err(_) -> true,
+  };
+  rewind_ok = match can_promote_idempotent_rewind([], []) {
+    #tier2PureEntryRewindAndReplay(n) -> n == 0,
+    #tier3EffectBoundaryDefer(_) -> false,
+  };
+  coal = plan_adjacent_write_coalescing([]);
+  _ = idemp_remark_line(sum, "kv.put");
+  _ = effect_op_read("kv.get", 1, true, sp);
+  _ = match certify_recovery_or_cleanup_sequence(w1, w1, sp) { #ok(_) -> 1, #err(_) -> 0 };
+  sum.writes_external
+    && sum.idempotent_write
+    && spec_rej
+    && dce_keep
+    && retry_ok
+    && hoist_keep
+    && rewind_ok
+    && coal.kept_indices.len == 0
+}
+
+/// Runs a fast structural smoke check across `gen` boundary, hyperplane, and piecewise disjointness checkers.
+///
+/// ## Params
+/// - [sp]: Synthetic source span.
+///
+/// ## Returns
+/// `true` iff all core `gen` checks hold.
+check_gen_facade_smoke(sp: Span) -> bool {
+  b1 = Boundary1D(lo: 0, hi: 1, span: sp);
+  rd = SelfRead1D(lo: 0, hi: 1, span: sp, reason: #explicitRead);
+  cov = check_1d_boundary_coverage([b1], [rd]);
+  cols = check_1d_boundary_collisions([b1]);
+  md_cols = boundary_check_multi_dim_collisions([MultiDimBoundary(box_bounds: [(0, 1)], span: sp)]);
+  md_obs = check_multi_dim_boundaries(
+    [MultiDimBoundary(box_bounds: [(0, 0), (0, 2)], span: sp)],
+    [MultiDimRead(domain: [(1, 2), (0, 2)], offsets: [-1, 0], span: sp)],
+  );
+  wf_ok = match solve_hyperplane_wavefront(2, [[1, 0], [0, 1]]) { #acyclic(_) -> true, _ -> false };
+  sched_ok = match solve_signed_axis_schedule(2, [[1, 0], [0, 1]], []) { #none -> false, xs -> xs.len == 2 };
+  disj_ok = match check_piecewise_disjointness(
+    [#interval(0, 3, sp, #none), #interval(4, 7, sp, #none)],
+    false,
+  ) {
+    #disjoint -> true,
+    _ -> false,
+  };
+  pw = PiecewiseWriter(domain: #interval(0, 1, sp, #none), branch_path: []);
+  _ = match check_piecewise_disjointness_paths([pw], false) { #disjoint -> 1, _ -> 0 };
+  (_, _, gt0) = gen_table_new(arena_new(), interner_new());
+  _ = gt0;
+  cov.uncovered.len == 0
+    && cols.len == 0
+    && md_cols.len == 0
+    && md_obs.len == 1
+    && wf_ok
+    && sched_ok
+    && disj_ok
+}
+
+/// Executes consolidated smoke checks across `join`, `scan`, `rec_fold`, `block_check`, `effects`, and `gen`.
+///
+/// ## Params
+/// - [sp]: Synthetic source span.
+///
+/// ## Returns
+/// Populated [CheckSubsystemsSummary].
+check_subsystems_smoke(sp: Span) -> CheckSubsystemsSummary = CheckSubsystemsSummary(
+  join_summary: join_facade_smoke(),
+  scan_summary: scan_facade_smoke(),
+  rec_fold_summary: rec_fold_facade_smoke(),
+  block_summary: block_check_facade_smoke(),
+  effects_ok: check_effects_facade_smoke(sp),
+  gen_ok: check_gen_facade_smoke(sp),
+);
+
+/// Touches unit-level effects and gen entrypoints for full module graph reachability.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+///
+/// ## Returns
+/// Non-negative touch code.
+check_subsystems_touch(inputs: CheckInputs) -> int {
+  et = analyze_unit_effects(inputs.ast, [], inputs.resolved, inputs.interner);
+  (_, _, gt0) = gen_table_new(arena_new(), inputs.interner);
+  gt = ensure_top_loop_bindings_indexed(gt0, inputs);
+  _ = dead_branch_table_new();
+  _ = match gen_table_loop_plan(gt, 0) { #none -> 0, _ -> 1 };
+  _ = match gen_table_indexed_def_plan(gt, #stmt(0)) { #none -> 0, _ -> 1 };
+  _ = def_idempotent_write(et, DefId(raw: -1));
+  _ = effects_facade_summary(et, 0, DefId(raw: -1));
+  gen_facade_touch(inputs)
+}

@@ -1,0 +1,405 @@
+//! Core static join algebra types: 3-region policy catalog, n-way join shapes, structural diff modes, region
+//! presence lattice, and framed BLAKE3 hashing helpers (`design/03-03 §3.5`, `design/04-01 §3.2`).
+//!
+//! Mirrors: crates/zed-check/src/join/policy.rs
+
+import check.s3_core.order_types.{SeqOrderFact};
+
+import hash.hasher.{Hasher};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeId};
+
+/// Venn region discriminant of a binary three-region relational join.
+///
+/// ## Variants
+/// - [#leftOnly]: Keys present only in the left input (`dom(A) \ dom(B)`).
+/// - [#both]: Keys present in both inputs (`dom(A) & dom(B)`).
+/// - [#rightOnly]: Keys present only in the right input (`dom(B) \ dom(A)`).
+type JoinRegion = #leftOnly | #both | #rightOnly;
+
+/// Returns the human-readable name of [region].
+///
+/// ## Params
+/// - [region]: Venn region discriminant.
+///
+/// ## Returns
+/// Canonical label matching `JoinRegion::label`.
+join_region_label(region: JoinRegion) -> Utf8String = match region {
+  #leftOnly -> "left-only (dom(A) \\ dom(B))",
+  #both -> "both (dom(A) & dom(B))",
+  #rightOnly -> "right-only (dom(B) \\ dom(A))",
+};
+
+/// Handling policy for one Venn region in [Join3Policy].
+///
+/// ## Variants
+/// - [#keep]: Emit entries falling in this region.
+/// - [#drop]: Omit entries falling in this region.
+/// - [#assertEmpty]: Require this region to be empty.
+type RegionPolicy = #keep | #drop | #assertEmpty;
+
+/// Returns the framed wire hash discriminant of [pol] (`1`, `2`, or `3`).
+///
+/// ## Params
+/// - [pol]: Region policy.
+///
+/// ## Returns
+/// Wire discriminant byte.
+region_policy_hash_tag(pol: RegionPolicy) -> int = match pol { #keep -> 1, #drop -> 2, #assertEmpty -> 3 };
+
+/// Checks equality of two [RegionPolicy] values.
+///
+/// ## Params
+/// - [a]: Left policy.
+/// - [b]: Right policy.
+///
+/// ## Returns
+/// `true` iff both match.
+region_policy_eq(a: RegionPolicy, b: RegionPolicy) -> bool = region_policy_hash_tag(a)
+  == region_policy_hash_tag(b);
+
+/// Three-region relational join policy triple `(left_only, both, right_only)`.
+///
+/// ## Fields
+/// - [left_only]: Policy for `dom(A) \ dom(B)`.
+/// - [both]: Policy for `dom(A) & dom(B)`.
+/// - [right_only]: Policy for `dom(B) \ dom(A)`.
+struct Join3Policy { left_only: RegionPolicy, both: RegionPolicy, right_only: RegionPolicy }
+
+/// Named classification of all 15 meaningful three-region joins (`design/03-03 §3.5`).
+///
+/// ## Variants
+/// - [#inner]..[#disjointUnion]: The 15 meaningful named joins.
+/// - [#degenerate]: One of the 12 degenerate triples.
+type Join3Kind = #inner
+  | #zip
+  | #foreignKeyInner
+  | #rightForeignKeyInner
+  | #left
+  | #assertedLeft
+  | #right
+  | #assertedRight
+  | #outer
+  | #leftAnti
+  | #rightAnti
+  | #leftDiffSubset
+  | #rightDiffSubset
+  | #symmetricDiff
+  | #disjointUnion
+  | #degenerate;
+
+/// Constructs a [Join3Policy] from explicit region policies.
+///
+/// ## Params
+/// - [left_only]: Left-only region policy.
+/// - [both]: Shared-keys region policy.
+/// - [right_only]: Right-only region policy.
+///
+/// ## Returns
+/// Constructed [Join3Policy].
+join3_policy_new(
+  left_only: RegionPolicy,
+  both: RegionPolicy,
+  right_only: RegionPolicy,
+) -> Join3Policy = Join3Policy(left_only:, both:, right_only:);
+
+/// `(#drop, #keep, #drop)` — inner join.
+///
+/// ## Returns
+/// Inner-join [Join3Policy].
+join3_policy_inner() -> Join3Policy = Join3Policy(left_only: #drop, both: #keep, right_only: #drop);
+
+/// `(#assertEmpty, #keep, #assertEmpty)` — exact keyspace equality (`zip`).
+///
+/// ## Returns
+/// Zip [Join3Policy].
+join3_policy_zip() -> Join3Policy = Join3Policy(
+  left_only: #assertEmpty,
+  both: #keep,
+  right_only: #assertEmpty,
+);
+
+/// `(#assertEmpty, #keep, #drop)` — foreign-key inner join.
+///
+/// ## Returns
+/// Foreign-key inner [Join3Policy].
+join3_policy_fk_inner() -> Join3Policy = Join3Policy(left_only: #assertEmpty, both: #keep, right_only: #drop);
+
+/// `(#drop, #keep, #assertEmpty)` — right foreign-key inner join.
+///
+/// ## Returns
+/// Right foreign-key inner [Join3Policy].
+join3_policy_right_fk_inner() -> Join3Policy = Join3Policy(
+  left_only: #drop,
+  both: #keep,
+  right_only: #assertEmpty,
+);
+
+/// `(#keep, #keep, #drop)` — left outer join.
+///
+/// ## Returns
+/// Left-join [Join3Policy].
+join3_policy_left() -> Join3Policy = Join3Policy(left_only: #keep, both: #keep, right_only: #drop);
+
+/// `(#keep, #keep, #assertEmpty)` — asserted left join.
+///
+/// ## Returns
+/// Asserted left-join [Join3Policy].
+join3_policy_asserted_left() -> Join3Policy = Join3Policy(
+  left_only: #keep,
+  both: #keep,
+  right_only: #assertEmpty,
+);
+
+/// `(#drop, #keep, #keep)` — right outer join.
+///
+/// ## Returns
+/// Right-join [Join3Policy].
+join3_policy_right() -> Join3Policy = Join3Policy(left_only: #drop, both: #keep, right_only: #keep);
+
+/// `(#assertEmpty, #keep, #keep)` — asserted right join.
+///
+/// ## Returns
+/// Asserted right-join [Join3Policy].
+join3_policy_asserted_right() -> Join3Policy = Join3Policy(
+  left_only: #assertEmpty,
+  both: #keep,
+  right_only: #keep,
+);
+
+/// `(#keep, #keep, #keep)` — full outer join.
+///
+/// ## Returns
+/// Full outer-join [Join3Policy].
+join3_policy_outer() -> Join3Policy = Join3Policy(left_only: #keep, both: #keep, right_only: #keep);
+
+/// `(#keep, #drop, #drop)` — left anti-join.
+///
+/// ## Returns
+/// Left anti-join [Join3Policy].
+join3_policy_left_anti() -> Join3Policy = Join3Policy(left_only: #keep, both: #drop, right_only: #drop);
+
+/// `(#drop, #drop, #keep)` — right anti-join.
+///
+/// ## Returns
+/// Right anti-join [Join3Policy].
+join3_policy_right_anti() -> Join3Policy = Join3Policy(left_only: #drop, both: #drop, right_only: #keep);
+
+/// `(#keep, #drop, #assertEmpty)` — left subset difference.
+///
+/// ## Returns
+/// Left subset-difference [Join3Policy].
+join3_policy_left_diff_subset() -> Join3Policy = Join3Policy(
+  left_only: #keep,
+  both: #drop,
+  right_only: #assertEmpty,
+);
+
+/// `(#assertEmpty, #drop, #keep)` — right subset difference.
+///
+/// ## Returns
+/// Right subset-difference [Join3Policy].
+join3_policy_right_diff_subset() -> Join3Policy = Join3Policy(
+  left_only: #assertEmpty,
+  both: #drop,
+  right_only: #keep,
+);
+
+/// `(#keep, #drop, #keep)` — symmetric difference.
+///
+/// ## Returns
+/// Symmetric-difference [Join3Policy].
+join3_policy_symmetric_diff() -> Join3Policy = Join3Policy(left_only: #keep, both: #drop, right_only: #keep);
+
+/// `(#keep, #assertEmpty, #keep)` — disjoint union.
+///
+/// ## Returns
+/// Disjoint-union [Join3Policy].
+join3_policy_disjoint_union() -> Join3Policy = Join3Policy(
+  left_only: #keep,
+  both: #assertEmpty,
+  right_only: #keep,
+);
+
+/// Classifies [p] into one of the 15 meaningful named joins or `#degenerate`.
+///
+/// ## Params
+/// - [p]: Three-region policy triple.
+///
+/// ## Returns
+/// Named [Join3Kind].
+join3_policy_classify(p: Join3Policy) -> Join3Kind = match (p.left_only, p.both, p.right_only) {
+  (#drop, #keep, #drop) -> #inner,
+  (#assertEmpty, #keep, #assertEmpty) -> #zip,
+  (#assertEmpty, #keep, #drop) -> #foreignKeyInner,
+  (#drop, #keep, #assertEmpty) -> #rightForeignKeyInner,
+  (#keep, #keep, #drop) -> #left,
+  (#keep, #keep, #assertEmpty) -> #assertedLeft,
+  (#drop, #keep, #keep) -> #right,
+  (#assertEmpty, #keep, #keep) -> #assertedRight,
+  (#keep, #keep, #keep) -> #outer,
+  (#keep, #drop, #drop) -> #leftAnti,
+  (#drop, #drop, #keep) -> #rightAnti,
+  (#keep, #drop, #assertEmpty) -> #leftDiffSubset,
+  (#assertEmpty, #drop, #keep) -> #rightDiffSubset,
+  (#keep, #drop, #keep) -> #symmetricDiff,
+  (#keep, #assertEmpty, #keep) -> #disjointUnion,
+  _ -> #degenerate,
+};
+
+/// Static occupancy classification of a Venn region after domain reasoning.
+///
+/// ## Variants
+/// - [#empty]: Statically proved empty (`P_r == never`).
+/// - [#maybe]: May be empty or non-empty at runtime.
+/// - [#guaranteed]: Statically guaranteed non-empty (`G_r != never`).
+type RegionPresence = #empty | #maybe | #guaranteed;
+
+/// Returns the wire hash discriminant of [p] (`0`, `1`, or `2`).
+///
+/// ## Params
+/// - [p]: Region presence classification.
+///
+/// ## Returns
+/// Wire discriminant byte.
+region_presence_hash_tag(p: RegionPresence) -> int = match p { #empty -> 0, #maybe -> 1, #guaranteed -> 2 };
+
+/// Checks equality of two [RegionPresence] values.
+///
+/// ## Params
+/// - [a]: Left presence.
+/// - [b]: Right presence.
+///
+/// ## Returns
+/// `true` iff both match.
+region_presence_eq(a: RegionPresence, b: RegionPresence) -> bool = region_presence_hash_tag(a)
+  == region_presence_hash_tag(b);
+
+/// Absence marker used in outer joins when a side may lack a key.
+///
+/// ## Variants
+/// - [#omitted]: Outer absence eliminated statically.
+/// - [#noneAtom]: Standard `#none` absence atom.
+/// - [#notFoundAtom]: Outer `#notFound` atom when stored values already inhabit `#none`.
+type AbsenceTag = #omitted | #noneAtom | #notFoundAtom;
+
+/// Returns the wire hash discriminant of [tag] (`0`, `1`, or `2`).
+///
+/// ## Params
+/// - [tag]: Absence tag.
+///
+/// ## Returns
+/// Wire discriminant byte.
+absence_tag_hash_tag(tag: AbsenceTag) -> int = match tag {
+  #omitted -> 0,
+  #noneAtom -> 1,
+  #notFoundAtom -> 2,
+};
+
+/// N-way relational join semantics over `k >= 2` inputs.
+///
+/// ## Variants
+/// - [#inner]: Keys present in every input.
+/// - [#zip]: Exact keyspace equality across all inputs.
+/// - [#leftOuter]: All keys of input 0 with optional absence on inputs `1..k`.
+/// - [#fullOuter]: Union of all keys with optional absence on non-guaranteed inputs.
+/// - [#disjointUnion]: Pairwise disjoint union.
+type NWayJoinKind = #inner | #zip | #leftOuter | #fullOuter | #disjointUnion;
+
+/// Returns the wire hash discriminant of [kind] (`1..=5`).
+///
+/// ## Params
+/// - [kind]: N-way join kind.
+///
+/// ## Returns
+/// Wire discriminant byte.
+nway_join_kind_hash_tag(kind: NWayJoinKind) -> int = match kind {
+  #inner -> 1,
+  #zip -> 2,
+  #leftOuter -> 3,
+  #fullOuter -> 4,
+  #disjointUnion -> 5,
+};
+
+/// Tuple layout of an n-way join (`design/03-03 §3.5`).
+///
+/// ## Variants
+/// - [#flat]: Flat chain producing `(V_0, V_1, ..., V_{k-1})`.
+/// - [#nestedRight]: Right-parenthesized `(V_0, (V_1, V_2))`.
+type NWayJoinShape = #flat | #nestedRight;
+
+/// Returns the wire hash discriminant of [shape] (`1` or `2`).
+///
+/// ## Params
+/// - [shape]: Tuple layout shape.
+///
+/// ## Returns
+/// Wire discriminant byte.
+nway_join_shape_hash_tag(shape: NWayJoinShape) -> int = match shape { #flat -> 1, #nestedRight -> 2 };
+
+/// Direction / filter mode of a static `diff` operation.
+///
+/// ## Variants
+/// - [#symmetric]: Full delta (`#removed(Va) | #changed(Va, Vb) | #added(Vb)`).
+/// - [#leftOnly]: Removals only.
+/// - [#rightOnly]: Additions only.
+/// - [#addedOrChanged]: Upsert delta.
+type DiffMode = #symmetric | #leftOnly | #rightOnly | #addedOrChanged;
+
+/// Returns the wire hash discriminant of [mode] (`1..=4`).
+///
+/// ## Params
+/// - [mode]: Structural diff mode.
+///
+/// ## Returns
+/// Wire discriminant byte.
+diff_mode_hash_tag(mode: DiffMode) -> int = match mode {
+  #symmetric -> 1,
+  #leftOnly -> 2,
+  #rightOnly -> 3,
+  #addedOrChanged -> 4,
+};
+
+/// Static operand descriptor passed into join and diff checkers.
+///
+/// ## Fields
+/// - [ty]: Static type of the collection/morphism/range operand.
+/// - [order]: Statically proven sequence/collection order fact.
+/// - [span]: Source span of this operand expression.
+struct JoinInput { ty: TypeId, order: SeqOrderFact, span: Span }
+
+/// Constructs a [JoinInput] with explicit type, order fact, and span.
+///
+/// ## Params
+/// - [ty]: Static operand type.
+/// - [order]: Sequence order fact.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Constructed [JoinInput].
+join_input_new(ty: TypeId, order: SeqOrderFact, span: Span) -> JoinInput = JoinInput(ty:, order:, span:);
+
+/// Writes [p] into framed [Hasher] [h] matching `join::policy::write_policy`.
+///
+/// ## Params
+/// - [h]: Active [Hasher].
+/// - [p]: Three-region policy triple.
+///
+/// ## Returns
+/// Updated [Hasher].
+write_join_policy(h: Hasher, p: Join3Policy) -> Hasher = h
+  .write_u8(region_policy_hash_tag(p.left_only))
+  .write_u8(region_policy_hash_tag(p.both))
+  .write_u8(region_policy_hash_tag(p.right_only));
+
+/// Writes [ty] into framed [Hasher] [h] matching `join::policy::write_type_id`.
+///
+/// ## Params
+/// - [h]: Active [Hasher].
+/// - [ty]: Semantic `TypeId`.
+///
+/// ## Returns
+/// Updated [Hasher].
+write_join_type_id(h: Hasher, ty: TypeId) -> Hasher = h.write_u32(ty.raw);

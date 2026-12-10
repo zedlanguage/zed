@@ -1,0 +1,173 @@
+//! Shared non-block expression child pushers and declaration unwrapping helpers for `block_check`
+//! (`design/03-02 §2.1`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/prepass.rs, crates/zed-check/src/block_check/post.rs
+
+import syntax.ast.{AstArena, arena_decl, arena_stmt};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, RecordField};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Strips `@annot` wrappers off declaration handle [raw].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [raw]: Declaration handle.
+///
+/// ## Returns
+/// Unwrapped inner declaration handle.
+unwrap_decl_id(ast: AstArena, raw: DeclId) -> DeclId = loop {
+  initial .cur = raw;
+  initial done = false;
+  while !done;
+  match arena_decl(ast, cur) {
+    #annotated(an) -> {
+      cur' = an.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Appends non-punned call argument expressions onto [out].
+local push_call_arg_exprs(args: [CallArg], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < args.len;
+  acc' = match args[i] { #outOfBounds -> acc, a -> match a.value { #none -> acc, v -> acc.push(v) } };
+}.acc;
+
+/// Appends non-punned record literal field values onto [out].
+local push_rec_field_exprs(fs: [RecordField], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < fs.len;
+  acc' = match fs[i] { #outOfBounds -> acc, f -> match f.value { #none -> acc, v -> acc.push(v) } };
+}.acc;
+
+/// Pushes child expressions of any non-block expression [expr] onto [out].
+///
+/// ## Params
+/// - [expr]: Expression node.
+/// - [out]: Destination expression stack.
+///
+/// ## Returns
+/// Extended `[ExprId]` stack.
+push_non_block_exprs(expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
+  #unary(u) -> out.push(u.operand),
+  #binary(b) -> out.push(b.lhs).push(b.rhs),
+  #is(ix) -> out.push(ix.expr),
+  #range(r) -> match r.end { #none -> out.push(r.start), e -> out.push(r.start).push(e) },
+  #call(c) -> push_call_arg_exprs(c.args, out.push(c.callee)),
+  #infixCall(ic) -> out.push(ic.lhs).push(ic.rhs),
+  #methodCall(mc) -> push_call_arg_exprs(mc.args, out.push(mc.receiver)),
+  #mutMethodCall(mc) -> push_call_arg_exprs(mc.args, out.push(mc.receiver)),
+  #field(f) -> out.push(f.receiver),
+  #safeField(f) -> out.push(f.receiver),
+  #readFacet(f) -> out.push(f.receiver),
+  #index(ix) -> out.push(ix.receiver).push(ix.index),
+  #tuple(xs) -> out.concat(xs),
+  #array(xs) -> out.concat(xs),
+  #record(fs) -> push_rec_field_exprs(fs, out),
+  #if(ie) -> {
+    o0 = out.push(ie.cond).push(ie.then_branch);
+    match ie.else_branch { #none -> o0, eb -> o0.push(eb) }
+  },
+  #else(el) -> loop i {
+    initial .acc = out.push(el.expr);
+    while i < el.arms.len;
+    acc' = match el.arms[i] { #outOfBounds -> acc, a -> acc.push(a.body) };
+  }.acc,
+  #match(m) -> loop i {
+    initial .acc = out.push(m.scrutinee);
+    while i < m.arms.len;
+    acc' = match m.arms[i] {
+      #outOfBounds -> acc,
+      a -> match a.guard { #none -> acc.push(a.body), g -> acc.push(g).push(a.body) },
+    };
+  }.acc,
+  #with(w) -> loop i {
+    initial .acc = out.push(w.base);
+    while i < w.updates.len;
+    acc' = match w.updates[i] { #outOfBounds -> acc, u -> acc.push(u.value) };
+  }.acc,
+  #withFacet(wf) -> push_call_arg_exprs(wf.args, out.push(wf.base)),
+  #without(wo) -> out.push(wo.base),
+  #for(fr) -> {
+    o0 = loop i {
+      initial .acc = out;
+      while i < fr.gens.len;
+      acc' = match fr.gens[i] { #outOfBounds -> acc, g -> acc.push(g.iter) };
+    }.acc;
+    o1 = match fr.guard { #none -> o0, g -> o0.push(g) };
+    o1.push(fr.body)
+  },
+  #loop(lp) -> out.push(lp.body),
+  #parBool(pb) -> out.concat(pb.operands),
+  #annotated(an) -> out.push(an.expr),
+  _ -> out,
+};
+
+/// Pushes indexed-definition value, key, and boundary expressions onto [out].
+///
+/// ## Params
+/// - [keys]: Primary index keys.
+/// - [val]: Element expression handle.
+/// - [bounds]: Attached boundary items.
+/// - [out]: Target expression stack.
+///
+/// ## Returns
+/// Extended `[ExprId]` stack.
+push_indexed_exprs(keys: [IndexKey], val: ExprId, bounds: [BoundaryItem], out: [ExprId]) -> [ExprId] {
+  o0 = out.push(val);
+  o1 = loop i {
+    initial .acc = o0;
+    while i < keys.len;
+    acc' = match keys[i] { #bound(b) -> acc.push(b.iter), #expr(e) -> acc.push(e.expr), #outOfBounds -> acc };
+  }.acc;
+  loop i {
+    initial .acc = o1;
+    while i < bounds.len;
+    acc' = match bounds[i] {
+      #outOfBounds -> acc,
+      b -> {
+        a0 = acc.push(b.value);
+        loop k {
+          initial .aa = a0;
+          while k < b.keys.len;
+          aa' = match b.keys[k] {
+            #bound(bk) -> aa.push(bk.iter),
+            #expr(ek) -> aa.push(ek.expr),
+            #outOfBounds -> aa,
+          };
+        }.aa
+      },
+    };
+  }.acc
+}
+
+/// Pushes direct body expressions of statement [sid] onto [out].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [sid]: Statement handle.
+/// - [out]: Target expression stack.
+///
+/// ## Returns
+/// Extended `[ExprId]` stack.
+push_stmt_exprs(ast: AstArena, sid: StmtId, out: [ExprId]) -> [ExprId] = match arena_stmt(ast, sid) {
+  #bind(b) -> out.push(b.value),
+  #initial(it) -> out.push(it.value),
+  #while(e) -> out.push(e),
+  #until(e) -> out.push(e),
+  #indexedDef(ix) -> push_indexed_exprs(ix.keys, ix.value, ix.boundaries, out),
+  #return(vs) -> out.concat(vs),
+  #push(p) -> out.push(p.value).concat(p.target.keys),
+  #emit(em) -> match em.target { #none -> out.push(em.value), t -> out.push(em.value).concat(t.keys) },
+  #expr(e) -> out.push(e),
+  _ -> out,
+};

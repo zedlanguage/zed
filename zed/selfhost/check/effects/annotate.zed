@@ -1,0 +1,339 @@
+//! Phase C of external-effect and unified fact inference: strictly `$O(|AST|)` iterative post-order
+//! annotation populating `EffectTable` while tracking `pruned_effectful` blocks (`design/05-02 §2.5`).
+//!
+//! Mirrors: crates/zed-check/src/effects/annotate.rs
+
+import check.effects.annotate_eval.{ExprEvalOut, eval_call_expr, eval_out_default, join_child};
+
+import check.effects.dead_types.{dead_is_branch_dead};
+
+import check.effects.direct.{direct_expr_effect};
+
+import check.effects.facts.{direct_expr_facts};
+
+import check.effects.facts_helpers.{stmt_direct_push_grant};
+
+import check.effects.graph_types.{GraphBuild, SolvedNodes};
+
+import check.effects.port_policy.{is_builtin_keypath_push_target};
+
+import check.effects.types.{
+  EffectTable,
+  eff_join,
+  eff_pure,
+  eff_writes,
+  effect_table_new,
+  et_expr_effects,
+  et_expr_fact_summary,
+  fact_insert_grant,
+  fact_summary_empty,
+  fact_summary_is_empty,
+};
+
+import check.effects.walk.{
+  is_primed_loop_push,
+  push_all_expr_children_for_annotation,
+  push_decl_roots_for_annotation,
+  push_non_block_children,
+  unwrap_decl_annots,
+};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Returns `true` when push [target] commutes solely via `#keypath` or `#all`.
+///
+/// ## Params
+/// - [gb]: Active `GraphBuild`.
+/// - [target]: Push target AST node.
+///
+/// ## Returns
+/// `true` iff keypath-commuting push target.
+push_target_is_keypath(gb: GraphBuild, target: PushTarget) -> bool = if is_builtin_keypath_push_target(
+  target,
+  gb.interner,
+) { true } else {
+  no_port = match target.port { #none -> true, _ -> false };
+  if target.path.len == 1 && no_port {
+    sym = target.path[0] else #outOfBounds -> SymId(raw: -1);
+    match gb.port_commutes_by_name.get(sym.raw) { #all -> true, #keypath -> true, _ -> false }
+  } else { false }
+};
+
+/// Returns `true` when statement [sid] is a `#keypath`-commuting push statement.
+///
+/// ## Params
+/// - [gb]: Active `GraphBuild`.
+/// - [sid]: Statement handle.
+///
+/// ## Returns
+/// `true` iff keypath push statement.
+stmt_push_is_keypath(gb: GraphBuild, sid: StmtId) -> bool = match arena_stmt(gb.ast, sid) {
+  #push(p) -> push_target_is_keypath(gb, p.target),
+  #decl(raw_did) -> {
+    did = unwrap_decl_annots(gb.ast, raw_did);
+    match arena_decl(gb.ast, did) { #push(p) -> push_target_is_keypath(gb, p.target), _ -> false }
+  },
+  _ -> false,
+};
+
+/// Evaluates a push statement (`target <- value`) into [out].
+local record_push_stmt(
+  gb: GraphBuild,
+  sid: StmtId,
+  target: PushTarget,
+  value: ExprId,
+  table: EffectTable,
+  syn_writes: Set(int),
+  pruned_effectful: Set(int),
+  parent_dead: bool,
+  out: ExprEvalOut,
+) -> ExprEvalOut {
+  o0 = if !is_primed_loop_push(target, gb.interner) {
+    if parent_dead { out with { syn_write = true } } else {
+      wnk = out.facts.writes_non_keypath_external || !push_target_is_keypath(gb, target);
+      f1 = out.facts with {
+        effects = eff_join(out.facts.effects, eff_writes()),
+        writes_non_keypath_external = wnk,
+      };
+      f2 = match stmt_direct_push_grant(gb.ast, sid, gb.interner) {
+        #none -> f1,
+        g -> fact_insert_grant(f1, g),
+      };
+      out with { eff = eff_join(out.eff, eff_writes()), facts = f2, syn_write = true }
+    }
+  } else { out };
+  o1 = join_child(o0, gb, value, table, syn_writes, pruned_effectful, parent_dead);
+  loop i {
+    initial .acc = o1;
+    while i < target.keys.len;
+    k = target.keys[i] else #outOfBounds -> 0;
+    acc' = join_child(acc, gb, k, table, syn_writes, pruned_effectful, parent_dead);
+  }.acc
+}
+
+/// Evaluates one block statement [sid] into [out].
+local join_stmt_eval(
+  gb: GraphBuild,
+  sid: StmtId,
+  table: EffectTable,
+  syn_writes: Set(int),
+  pruned_effectful: Set(int),
+  parent_dead: bool,
+  out: ExprEvalOut,
+) -> ExprEvalOut = match arena_stmt(gb.ast, sid) {
+  #none -> out,
+  #bind(b) -> join_child(out, gb, b.value, table, syn_writes, pruned_effectful, parent_dead),
+  #initial(i) -> join_child(out, gb, i.value, table, syn_writes, pruned_effectful, parent_dead),
+  #while(v) -> join_child(out, gb, v, table, syn_writes, pruned_effectful, parent_dead),
+  #until(v) -> join_child(out, gb, v, table, syn_writes, pruned_effectful, parent_dead),
+  #expr(v) -> join_child(out, gb, v, table, syn_writes, pruned_effectful, parent_dead),
+  #indexedDef(id) -> join_child(out, gb, id.value, table, syn_writes, pruned_effectful, parent_dead),
+  #push(p) -> record_push_stmt(
+    gb,
+    sid,
+    p.target,
+    p.value,
+    table,
+    syn_writes,
+    pruned_effectful,
+    parent_dead,
+    out,
+  ),
+  #emit(em) -> match em.target {
+    #none -> {
+      o1 = out with { eff = out.eff with { writes_external = true } };
+      join_child(o1, gb, em.value, table, syn_writes, pruned_effectful, parent_dead)
+    },
+    t -> record_push_stmt(gb, sid, t, em.value, table, syn_writes, pruned_effectful, parent_dead, out),
+  },
+  #return(vs) -> loop i {
+    initial .acc = out;
+    while i < vs.len;
+    kid = vs[i] else #outOfBounds -> 0;
+    acc' = join_child(acc, gb, kid, table, syn_writes, pruned_effectful, parent_dead);
+  }.acc,
+  #decl(raw_did) -> {
+    did = unwrap_decl_annots(gb.ast, raw_did);
+    match arena_decl(gb.ast, did) {
+      #bind(b) -> join_child(out, gb, b.value, table, syn_writes, pruned_effectful, parent_dead),
+      #expr(v) -> join_child(out, gb, v, table, syn_writes, pruned_effectful, parent_dead),
+      #indexedDef(id) -> join_child(out, gb, id.value, table, syn_writes, pruned_effectful, parent_dead),
+      #push(p) -> record_push_stmt(
+        gb,
+        sid,
+        p.target,
+        p.value,
+        table,
+        syn_writes,
+        pruned_effectful,
+        parent_dead,
+        out,
+      ),
+      _ -> out,
+    }
+  },
+  #break -> out,
+  #error -> out,
+};
+
+/// Computes post-order evaluation result for one expression [eid].
+local compute_single_expr(
+  gb: GraphBuild,
+  eid: ExprId,
+  called_params: Set((int, int)),
+  solved: SolvedNodes,
+  table: EffectTable,
+  syn_writes: Set(int),
+  pruned_effectful: Set(int),
+) -> ExprEvalOut = match arena_expr(gb.ast, eid) {
+  #none -> eval_out_default(),
+  #lambda(_) -> eval_out_default(),
+  expr -> {
+    is_dead = dead_is_branch_dead(gb.dead, eid);
+    base = if is_dead {
+      eval_out_default() with { syn_write = direct_expr_effect(gb, eid).writes_external }
+    } else {
+      df = direct_expr_facts(gb, eid);
+      ExprEvalOut(eff: df.effects, facts: df, syn_write: df.effects.writes_external, pruned_eff: false)
+    };
+    is_call = match expr {
+      #call(_) -> true,
+      #methodCall(_) -> true,
+      #mutMethodCall(_) -> true,
+      #infixCall(_) -> true,
+      _ -> false,
+    };
+    res = if is_call {
+      eval_call_expr(gb, eid, expr, called_params, solved, table, syn_writes, pruned_effectful, is_dead, base)
+    } else {
+      match expr {
+        #block(blk) -> {
+          o1 = match blk.tail {
+            #none -> base,
+            t -> join_child(base, gb, t, table, syn_writes, pruned_effectful, is_dead),
+          };
+          loop i {
+            initial .acc = o1;
+            while i < blk.stmts.len;
+            sid = blk.stmts[i] else #outOfBounds -> 0;
+            acc' = join_stmt_eval(gb, sid, table, syn_writes, pruned_effectful, is_dead, acc);
+          }.acc
+        },
+        _ -> {
+          kids = push_non_block_children(expr, []);
+          loop i {
+            initial .acc = base;
+            while i < kids.len;
+            kid = kids[i] else #outOfBounds -> 0;
+            acc' = join_child(acc, gb, kid, table, syn_writes, pruned_effectful, is_dead);
+          }.acc
+        },
+      }
+    };
+    res with { facts = res.facts with { effects = eff_join(res.facts.effects, res.eff) } }
+  },
+};
+
+/// Seeds initial `EffectTable` entries from solved SCC node metadata.
+local seed_node_table(gb: GraphBuild, solved: SolvedNodes) -> EffectTable = loop nid {
+  initial .tbl = effect_table_new();
+  while nid < gb.nodes.len;
+  tbl' = match gb.nodes[nid] {
+    #outOfBounds -> tbl,
+    meta -> {
+      eff = solved.effs[nid] else #outOfBounds -> eff_pure();
+      facts = solved.facts[nid] else #outOfBounds -> fact_summary_empty();
+      has_f = !fact_summary_is_empty(facts);
+      match meta.key {
+        #def(d) -> tbl with {
+          def_effects = tbl.def_effects.set(d.raw, eff),
+          def_facts = if has_f then tbl.def_facts.set(d.raw, facts) else tbl.def_facts,
+        },
+        #lambda(e) -> tbl with {
+          lambda_effects = tbl.lambda_effects.set(e, eff),
+          lambda_facts = if has_f then tbl.lambda_facts.set(e, facts) else tbl.lambda_facts,
+        },
+      }
+    },
+  };
+}.tbl;
+
+/// Phase C: iteratively annotates every live expression, definition, and lambda into `EffectTable`.
+///
+/// ## Params
+/// - [gb]: Populated `GraphBuild`.
+/// - [called_params]: Invoked `(node_id, param_idx)` set.
+/// - [solved]: Solved SCC node tables.
+/// - [top_decls]: Unit top-level declarations.
+///
+/// ## Returns
+/// `(EffectTable, pruned_effectful_exprs)`.
+annotate_all_expr_effects(
+  gb: GraphBuild,
+  called_params: Set((int, int)),
+  solved: SolvedNodes,
+  top_decls: [DeclId],
+) -> (EffectTable, Set(int)) {
+  t0 = seed_node_table(gb, solved);
+  roots = loop i {
+    initial .out: [ExprId] = [];
+    while i < top_decls.len;
+    out' = push_decl_roots_for_annotation(gb.ast, top_decls[i] else #outOfBounds -> 0, out);
+  }.out;
+  init_stack = loop i {
+    initial .sk: [(ExprId, bool)] = [];
+    while i < roots.len;
+    sk' = sk.push((roots[i] else #outOfBounds -> 0, false));
+  }.sk;
+  es: [(ExprId, bool)] = [];
+  walked = loop {
+    initial stack = init_stack;
+    initial .tbl = t0;
+    initial .syn_w: Set(int) = Set();
+    initial .pruned_eff: Set(int) = Set();
+    while stack.len > 0;
+    (srest, pair) = stack.pop() else #empty -> (es, (0, false));
+    (eid, expanded) = pair;
+    if !expanded {
+      if tbl.expr_effects.contains(eid) {
+        stack' = srest;
+      } else {
+        stack' = push_all_expr_children_for_annotation(gb.ast, eid, srest.push((eid, true)));
+      };
+    } else {
+      out = compute_single_expr(gb, eid, called_params, solved, tbl, syn_w, pruned_eff);
+      syn_w' = if out.syn_write then syn_w.insert(eid) else syn_w;
+      if dead_is_branch_dead(gb.dead, eid) {
+        tbl' = tbl with { expr_effects = tbl.expr_effects.set(eid, eff_pure()) };
+        pruned_eff' = if out.syn_write then pruned_eff.insert(eid) else pruned_eff;
+      } else {
+        has_f = !fact_summary_is_empty(out.facts);
+        tbl' = tbl with {
+          expr_effects = tbl.expr_effects.set(eid, out.eff),
+          expr_facts = if has_f then tbl.expr_facts.set(eid, out.facts) else tbl.expr_facts,
+        };
+        pruned_eff' = if out.pruned_eff then pruned_eff.insert(eid) else pruned_eff;
+      };
+      stack' = srest;
+    };
+  };
+  t_final = loop i {
+    initial .tbl = walked.tbl;
+    while i < gb.value_binds.len;
+    (def_id, rhs) = gb.value_binds[i] else #outOfBounds -> (DefId(raw: 0), 0);
+    f = et_expr_fact_summary(tbl, rhs);
+    tbl' = tbl with {
+      def_effects = tbl.def_effects.set(def_id.raw, et_expr_effects(tbl, rhs)),
+      def_facts = if !fact_summary_is_empty(f) then tbl.def_facts.set(def_id.raw, f) else tbl.def_facts,
+    };
+  }.tbl;
+  (t_final, walked.pruned_eff)
+}

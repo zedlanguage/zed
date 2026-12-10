@@ -1,0 +1,325 @@
+//! Enforcement of `idempotentWrite` rejections (`0 != 1`, `design/05-09 §3`) and sound exploitations
+//! (`1 == 2`, `design/05-09 §4`).
+//!
+//! Mirrors: crates/zed-check/src/effects/idempotent_ops.rs
+
+import check.effects.idempotent.{
+  E_IDEMPOTENT_CONCURRENT_CONFLICT,
+  E_IDEMPOTENT_SPECULATION,
+  E_IDEMPOTENT_ZERO_TRIP_HOIST,
+  E_NON_IDEMPOTENT_HEDGE,
+  E_NON_IDEMPOTENT_RETRY,
+  compose_effect_sequence,
+  idemp_allows_retry_or_hedge,
+  idemp_allows_speculation,
+  idemp_is_dead_effectless,
+  idemp_reason_label,
+};
+
+import check.effects.idempotent_compose.{EffectOpNode, IdempotentWriteSummary};
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import check.s3_core.ports_types.{PortCommute};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import span.types.{Span, span_new};
+
+/// Speculative execution context where `0 -> 1` execution is unsound (`design/05-09 §3.1`).
+///
+/// ## Variants
+/// - [#speculativeSelect]: `JoinMode::SpeculativeSelect` branch arm.
+/// - [#parForkSpeculative]: Speculative `ParFork` lane.
+/// - [#parAnd]: Cancellable parallel conjunction (`&&&`).
+/// - [#parOr]: Cancellable parallel disjunction (`|||`).
+type SpeculationKind = #speculativeSelect | #parForkSpeculative | #parAnd | #parOr;
+
+/// Human-readable label for [kind].
+///
+/// ## Params
+/// - [kind]: Speculation kind.
+///
+/// ## Returns
+/// Diagnostic label text.
+speculation_kind_label(kind: SpeculationKind) -> Utf8String = match kind {
+  #speculativeSelect -> "SpeculativeSelect",
+  #parForkSpeculative -> "speculative ParFork",
+  #parAnd -> "&&&",
+  #parOr -> "|||",
+};
+
+/// Rejects ANY `writesExternal == true` operation inside speculative execution (including
+/// `idempotentWrite == true`, because `0 != 1`; `design/05-09 §3.1`).
+///
+/// ## Params
+/// - [summary]: Inferred `IdempotentWriteSummary`.
+/// - [kind]: Speculation context.
+/// - [op_name]: Operation name.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok` when pure, or `#err(DiagDoc)`.
+check_speculation_rejects_idempotent_write(
+  summary: IdempotentWriteSummary,
+  kind: SpeculationKind,
+  op_name: Utf8String,
+  span: Span,
+) -> #ok | #err(DiagDoc) = if idemp_allows_speculation(summary) { #ok } else {
+  note = if summary.idempotent_write {
+    "even though this write is `idempotentWrite == true` (1 == 2), speculative execution can turn 0"
+      ++ " executions into 1 (0 != 1)"
+  } else {
+    "external writes cannot execute speculatively because discarded branches must have zero observable"
+      ++ " side effects"
+  };
+  headline = "speculative `"
+    ++ speculation_kind_label(kind)
+    ++ "` cannot execute external write `"
+    ++ op_name
+    ++ "` (`0 != 1`)";
+  #err(diag_with_note(diag_error(E_IDEMPOTENT_SPECULATION, span, headline), note))
+};
+
+/// Dead-code elimination / Form-0 effectfulness decision (`design/05-09 §3.2`).
+///
+/// ## Variants
+/// - [#keepEffectful]: Mutates external state (`1 != 0`); MUST NOT be elided.
+/// - [#elidePure]: Pure (`writesExternal == false`); eligible for DCE.
+type DceDecision = #keepEffectful | #elidePure;
+
+/// Enforces `design/05-09 §3.2`: an `idempotentWrite == true` write MUST NOT be elided by DCE.
+///
+/// ## Params
+/// - [summary]: Inferred `IdempotentWriteSummary`.
+///
+/// ## Returns
+/// [DceDecision].
+check_dce_cannot_elide_idempotent_write(
+  summary: IdempotentWriteSummary,
+) -> DceDecision = if idemp_is_dead_effectless(summary) { #elidePure } else { #keepEffectful };
+
+/// Planned lowering for an external write inside a `Theta` loop (`design/05-09 §§3.3, 4.7`).
+///
+/// ## Variants
+/// - [#pureInvariant]: Pure operation.
+/// - [#coalesceToSingleWrite]: Proved `t_min >= 1`, idempotent, invariant args, no intervening conflict.
+/// - [#keepInLoop]: Keep write inside loop body.
+type LoopWritePlan = #pureInvariant | #coalesceToSingleWrite | #keepInLoop;
+
+/// Checks loop hoisting & write-coalescing legality (`design/05-09 §§3.3, 4.7`).
+///
+/// ## Params
+/// - [summary]: Inferred `IdempotentWriteSummary`.
+/// - [trip_min]: Minimum proven trip count.
+/// - [invariant_args]: `true` when write arguments are loop-invariant.
+/// - [has_intervening_conflict]: `true` when another operation conflicts inside the loop.
+/// - [request_unguarded_hoist]: `true` when caller requests unguarded hoisting.
+/// - [op_name]: Operation label.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok(LoopWritePlan)` or `#err(DiagDoc)`.
+check_loop_hoist_eligibility(
+  summary: IdempotentWriteSummary,
+  trip_min: int,
+  invariant_args: bool,
+  has_intervening_conflict: bool,
+  request_unguarded_hoist: bool,
+  op_name: Utf8String,
+  span: Span,
+) -> #ok(LoopWritePlan) | #err(DiagDoc) = if !summary.writes_external { #ok(#pureInvariant) } else if trip_min
+  == 0 {
+  if request_unguarded_hoist {
+    headline = "cannot hoist external write `"
+      ++ op_name
+      ++ "` out of potentially 0-trip loop (`t_min == 0`)";
+    note = "idempotency proves 1 == 2, not 0 == 1; prove `t_min >= 1` or guard the hoisted write with"
+      ++ " the loop entry predicate";
+    #err(diag_with_note(diag_error(E_IDEMPOTENT_ZERO_TRIP_HOIST, span, headline), note))
+  } else { #ok(#keepInLoop) }
+} else if summary.idempotent_write && invariant_args && !has_intervening_conflict {
+  #ok(#coalesceToSingleWrite)
+} else { #ok(#keepInLoop) };
+
+/// Descriptor for one side of an unordered concurrent external write pair.
+///
+/// ## Fields
+/// - [op_name]: Operation label.
+/// - [port_id]: Target port identifier.
+/// - [key_expr_id]: Optional statically resolved key identity.
+/// - [commutes]: Declared `PortCommute` class.
+/// - [idempotent_write]: Whether this write is individually `idempotentWrite == true`.
+struct ConcurrentWriteSite {
+  op_name: Utf8String,
+  port_id: int,
+  key_expr_id: int | #none,
+  commutes: PortCommute,
+  idempotent_write: bool,
+}
+
+/// Rejects overlapping non-commuting concurrent writes EVEN WHEN BOTH carry `idempotentWrite == true`.
+///
+/// ## Params
+/// - [first]: First concurrent write site.
+/// - [second]: Second concurrent write site.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok` when commuting/disjoint, or `#err(DiagDoc)`.
+check_concurrent_idempotent_writes(first: ConcurrentWriteSite, second: ConcurrentWriteSite, span: Span) -> #ok
+  | #err(DiagDoc) = if first.port_id != second.port_id { #ok } else {
+  c1 = match first.commutes { #all -> true, #keypath -> true, _ -> false };
+  c2 = match second.commutes { #all -> true, #keypath -> true, _ -> false };
+  if c1 && c2 { #ok } else {
+    dk1 = match first.commutes { #distinctKeys -> true, _ -> false };
+    dk2 = match second.commutes { #distinctKeys -> true, _ -> false };
+    disjoint = dk1
+      && dk2
+      && match first.key_expr_id {
+        #none -> false,
+        k1 -> match second.key_expr_id { #none -> false, k2 -> k1 != k2 },
+      };
+    if disjoint { #ok } else {
+      headline = "concurrent external writes `"
+        ++ first.op_name
+        ++ "` and `"
+        ++ second.op_name
+        ++ "` on port#"
+        ++ int_to_dec(first.port_id)
+        ++ " may overlap without `#distinctKeys` or commutativity";
+      note = "idempotency (`f(x); f(x) == f(x)`) does not imply commutativity (`f(x); f(y) == f(y);"
+        ++ " f(x)`); sequence with `@after(...)` or prove `#distinctKeys`";
+      #err(diag_with_note(diag_error(E_IDEMPOTENT_CONCURRENT_CONFLICT, span, headline), note))
+    }
+  }
+};
+
+/// Resilience combinator kind subject to `idempotentWrite` checking (`design/05-09 §4.1`).
+///
+/// ## Variants
+/// - [#retry]: `retry(n, backoff:)` policy.
+/// - [#hedge]: `hedge(timeout:)` tail-latency backup request policy.
+type ResiliencePolicyKind = #retry | #hedge;
+
+/// Diagnostic code emitted on non-idempotent rejection for [policy].
+///
+/// ## Params
+/// - [policy]: Resilience policy kind.
+///
+/// ## Returns
+/// Error code string.
+resilience_policy_error_code(policy: ResiliencePolicyKind) -> Utf8String = match policy {
+  #retry -> E_NON_IDEMPOTENT_RETRY,
+  #hedge -> E_NON_IDEMPOTENT_HEDGE,
+};
+
+/// Surface combinator name for [policy].
+///
+/// ## Params
+/// - [policy]: Resilience policy kind.
+///
+/// ## Returns
+/// `"retry"` or `"hedge"`.
+resilience_policy_label(policy: ResiliencePolicyKind) -> Utf8String = match policy {
+  #retry -> "retry",
+  #hedge -> "hedge",
+};
+
+/// Enforces `design/05-09 §4.1`: admits `retry`/`hedge` iff `!writes_external`, `idempotent_write`, or
+/// `has_idempotency_key`.
+///
+/// ## Params
+/// - [summary]: Inferred `IdempotentWriteSummary`.
+/// - [policy]: Resilience combinator kind.
+/// - [has_idempotency_key]: Whether an explicit deduplicating key witness is present.
+/// - [op_name]: Operation label.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok` when admitted, or `#err(DiagDoc)`.
+check_retry_or_hedge_idempotency(
+  summary: IdempotentWriteSummary,
+  policy: ResiliencePolicyKind,
+  has_idempotency_key: bool,
+  op_name: Utf8String,
+  span: Span,
+) -> #ok | #err(DiagDoc) = if idemp_allows_retry_or_hedge(summary, has_idempotency_key) { #ok } else {
+  insert_at = span_new(span.file, span.start, span.start);
+  headline = "`"
+    ++ resilience_policy_label(policy)
+    ++ "` refused on non-idempotent external write `"
+    ++ op_name
+    ++ "` (`"
+    ++ idemp_reason_label(summary.reason)
+    ++ "`)";
+  opt = repair_with_safety(
+    repair_single(
+      insert_at,
+      "with idempotencyKey(reqId) ",
+      "attach an explicit deduplicating idempotency-key witness",
+    ),
+    #localControlOrFallback,
+  );
+  d1 = diag_error(resilience_policy_error_code(policy), span, headline);
+  d2 = diag_with_note(
+    d1,
+    "supply an explicit idempotency-key witness or target an `@idempotent` port operation",
+  );
+  #err(diag_with_repair(d2, opt))
+};
+
+/// Static certificate proving a recovery or cleanup sequence duplicate-safe (`design/05-09 §4.1–§4.2`).
+///
+/// ## Fields
+/// - [op_name]: Certified operation label.
+/// - [via_close_latch]: `true` iff certified via `ResourceSpec::close` latch idempotency.
+struct RecoveryCert { op_name: Utf8String, via_close_latch: bool }
+
+/// Certifies an explicit error-recovery or multi-path cleanup sequence (`primary` -> `recovery`).
+///
+/// ## Params
+/// - [primary]: Primary effect operation descriptor.
+/// - [recovery]: Recovery/cleanup effect operation descriptor.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `#ok(RecoveryCert)` or `#err(DiagDoc)`.
+certify_recovery_or_cleanup_sequence(primary: EffectOpNode, recovery: EffectOpNode, span: Span) -> #ok(
+  RecoveryCert,
+)
+  | #err(DiagDoc) = if !primary.args_deterministic || !recovery.args_deterministic {
+  headline = "recovery sequence for `" ++ primary.op_name ++ "` requires deterministic arguments";
+  #err(
+    diag_with_note(
+      diag_error(E_NON_IDEMPOTENT_RETRY, span, headline),
+      "non-deterministic arguments can diverge on recovery replay",
+    ),
+  )
+} else {
+  composed = compose_effect_sequence([primary, recovery]);
+  if !composed.idempotent_write {
+    headline = "recovery sequence `"
+      ++ primary.op_name
+      ++ "` -> `"
+      ++ recovery.op_name
+      ++ "` is not composite-idempotent ("
+      ++ idemp_reason_label(composed.reason)
+      ++ ")";
+    #err(
+      diag_with_note(
+        diag_error(E_NON_IDEMPOTENT_RETRY, span, headline),
+        "error recovery and duplicate cleanup require composite `idempotentWrite == true`",
+      ),
+    )
+  } else {
+    #ok(
+      RecoveryCert(
+        op_name: primary.op_name,
+        via_close_latch: primary.is_resource_close || recovery.is_resource_close,
+      ),
+    )
+  }
+};

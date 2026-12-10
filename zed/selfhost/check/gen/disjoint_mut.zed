@@ -1,0 +1,334 @@
+//! Algebraic injectivity verification for keyed `*.` mutating writes inside `for` and `IndexedDef` bodies
+//! wired directly over `domains.injective.check_injective` (`design/03-04 §4.1`, `06-04 §4.3 #24`).
+//!
+//! Mirrors: crates/zed-check/src/gen/disjoint_mut.rs
+
+import check.gen.boundary_expr.{push_expr_children};
+
+import check.gen.disjoint_mut_ast.{
+  collect_bind_names,
+  collect_pat_binders,
+  collect_receiver_indices,
+  collect_stmt_scan_parts,
+  extract_index_key_expr,
+  type_to_key_domain,
+};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import domains.injective.{check_injective};
+
+import domains.injective.types.{KeyDomain, KeyExpr};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.arena_node.{TypeId};
+
+/// Sentinel masked key symbol for shadowed wildcard/rebound binders.
+MASKED_KEY_SYM = SymId(raw: -1);
+
+/// Sentinel masked key `DefId` for shadowed wildcard/rebound binders.
+MASKED_KEY_DEF = DefId(raw: -1);
+
+/// Violation emitted when a `*.` mutating call inside a `for`/`IndexedDef` fails algebraic injectivity.
+///
+/// ## Fields
+/// - [expr]: Expression handle of the colliding `*.` call.
+/// - [span]: Source span of the `*.` call.
+/// - [unindexed]: `true` when the receiver has no index expressions (`acc*.push(x)`).
+/// - [reason]: Human-readable collision/refusal summary.
+struct NonInjectiveMutViolation { expr: ExprId, span: Span, unindexed: bool, reason: Utf8String }
+
+/// Worklist task for iterative shadowing-aware mut-call scanning.
+local type MutScanTask = #expr(ExprId) | #pushShadow([SymId]) | #popShadow([SymId]);
+
+/// Checks one `*.` call's receiver index chain via `domains.injective.check_injective`.
+local check_mut_receiver(
+  inputs: CheckInputs,
+  key_syms: [SymId],
+  domains: [KeyDomain],
+  shadowed: Map(int, int),
+  call_eid: ExprId,
+  receiver: ExprId,
+) -> NonInjectiveMutViolation | #none {
+  span = match arena_expr_span(inputs.ast, call_eid) { #none -> span_synthetic(), s -> s };
+  indices = collect_receiver_indices(inputs.ast, receiver);
+  if key_syms.len == 0 || indices.len == 0 {
+    NonInjectiveMutViolation(
+      expr: call_eid,
+      span:,
+      unindexed: true,
+      reason: "mutating `*.` call does not index by the loop key",
+    )
+  } else {
+    kexpr = if indices.len == 1 {
+      extract_index_key_expr(inputs, indices[0] else #outOfBounds -> 0, key_syms, shadowed)
+    } else {
+      es = loop i {
+        initial .out: [KeyExpr] = [];
+        while i < indices.len;
+        out' = out.push(
+          extract_index_key_expr(inputs, indices[i] else #outOfBounds -> 0, key_syms, shadowed),
+        );
+      }.out;
+      #tuple(elems: es)
+    };
+    match check_injective(kexpr, domains) {
+      #proven(_) -> #none,
+      #collision(col) -> NonInjectiveMutViolation(
+        expr: call_eid,
+        span:,
+        unindexed: false,
+        reason: col.reason,
+      ),
+      #refused(refusal) -> NonInjectiveMutViolation(
+        expr: call_eid,
+        span:,
+        unindexed: false,
+        reason: refusal.reason,
+      ),
+    }
+  }
+}
+
+/// Applies shadow increment/decrement onto [shadowed].
+local apply_shadow(shadowed: Map(int, int), syms: [SymId], add: bool) -> Map(int, int) = loop i {
+  initial .sh = shadowed;
+  while i < syms.len;
+  s = (syms[i] else #outOfBounds -> MASKED_KEY_SYM).raw;
+  cur = sh.get(s) else #notFound -> 0;
+  nxt = if add { cur + 1 } else if cur > 0 { cur - 1 } else { 0 };
+  sh' = sh.set(s, nxt);
+}.sh;
+
+/// Pushes block statement/tail tasks with per-statement binder shadowing onto [tasks].
+local push_block_tasks(
+  ast: AstArena,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  tasks: [MutScanTask],
+) -> [MutScanTask] {
+  parts = loop i {
+    initial .all_b: [SymId] = [];
+    initial .ps: [([ExprId], [SymId])] = [];
+    while i < stmts.len;
+    (es, bs) = collect_stmt_scan_parts(ast, stmts[i] else #outOfBounds -> 0);
+    all_b' = all_b ++ bs;
+    ps' = ps.push((es, bs));
+  };
+  t1: [MutScanTask] = if parts.all_b.len > 0 then tasks.push(#popShadow(parts.all_b)) else tasks;
+  t2: [MutScanTask] = match tail { #none -> t1, t -> t1.push(#expr(t)) };
+  ee: [ExprId] = [];
+  esym: [SymId] = [];
+  loop {
+    initial i = parts.ps.len;
+    initial .ts: [MutScanTask] = t2;
+    while i > 0;
+    ni = i - 1;
+    (es, bs) = parts.ps[ni] else #outOfBounds -> (ee, esym);
+    t_a: [MutScanTask] = if bs.len > 0 then ts.push(#pushShadow(bs)) else ts;
+    ts' = loop {
+      initial j = es.len;
+      initial .tt: [MutScanTask] = t_a;
+      while j > 0;
+      nj = j - 1;
+      tt' = tt.push(#expr(es[nj] else #outOfBounds -> 0));
+      j' = nj;
+    }.tt;
+    i' = ni;
+  }.ts
+}
+
+/// Pushes nested `for` tasks with generator binder shadowing onto [tasks].
+local push_for_tasks(
+  gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+  tasks: [MutScanTask],
+) -> [MutScanTask] {
+  all_sh = loop i {
+    initial .out: [SymId] = [];
+    while i < gens.len;
+    out' = match gens[i] { #outOfBounds -> out, g -> out ++ collect_bind_names(g.binders) };
+  }.out;
+  t1 = if all_sh.len > 0 then tasks.push(#popShadow(all_sh)) else tasks;
+  t2 = t1.push(#expr(body));
+  t3 = match guard { #none -> t2, g -> t2.push(#expr(g)) };
+  loop {
+    initial i = gens.len;
+    initial .ts = t3;
+    while i > 0;
+    ni = i - 1;
+    ts' = match gens[ni] {
+      #outOfBounds -> ts,
+      g -> {
+        gsh = collect_bind_names(g.binders);
+        ta = if gsh.len > 0 then ts.push(#pushShadow(gsh)) else ts;
+        ta.push(#expr(g.iter))
+      },
+    };
+    i' = ni;
+  }.ts
+}
+
+/// Pushes `match` or `else` arm tasks with pattern binder shadowing onto [tasks].
+local push_match_else_tasks(
+  ast: AstArena,
+  eid: ExprId,
+  trest: [MutScanTask],
+) -> [MutScanTask] = match arena_expr(ast, eid) {
+  #match(em) -> {
+    t1 = loop {
+      initial i = em.arms.len;
+      initial .ts = trest;
+      while i > 0;
+      ni = i - 1;
+      ts' = match em.arms[ni] {
+        #outOfBounds -> ts,
+        arm -> {
+          bs = collect_pat_binders(ast, arm.pat);
+          ta = if bs.len > 0 then ts.push(#popShadow(bs)) else ts;
+          tb = ta.push(#expr(arm.body));
+          tc = match arm.guard { #none -> tb, g -> tb.push(#expr(g)) };
+          if bs.len > 0 then tc.push(#pushShadow(bs)) else tc
+        },
+      };
+      i' = ni;
+    }.ts;
+    t1.push(#expr(em.scrutinee))
+  },
+  #else(ee) -> {
+    t1 = loop {
+      initial i = ee.arms.len;
+      initial .ts = trest;
+      while i > 0;
+      ni = i - 1;
+      ts' = match ee.arms[ni] {
+        #outOfBounds -> ts,
+        arm -> {
+          esym: [SymId] = [];
+          bs = match arm.pat { #none -> esym, pid -> collect_pat_binders(ast, pid) };
+          ta: [MutScanTask] = if bs.len > 0 then ts.push(#popShadow(bs)) else ts;
+          tb: [MutScanTask] = ta.push(#expr(arm.body));
+          if bs.len > 0 then tb.push(#pushShadow(bs)) else tb
+        },
+      };
+      i' = ni;
+    }.ts;
+    t1.push(#expr(ee.expr))
+  },
+  _ -> trest,
+};
+
+/// Steps one expression task during iterative injectivity scanning.
+local step_mut_expr(
+  inputs: CheckInputs,
+  key_syms: [SymId],
+  domains: [KeyDomain],
+  shadowed: Map(int, int),
+  eid: ExprId,
+  trest: [MutScanTask],
+  viols: [NonInjectiveMutViolation],
+) -> ([MutScanTask], [NonInjectiveMutViolation]) = match arena_expr(inputs.ast, eid) {
+  #none -> (trest, viols),
+  #lambda(_) -> (trest, viols),
+  #loop(lp) -> (
+    match lp.step_var {
+      #none -> trest.push(#expr(lp.body)),
+      sv -> trest.push(#popShadow([sv])).push(#expr(lp.body)).push(#pushShadow([sv])),
+    },
+    viols,
+  ),
+  #mutMethodCall(mc) -> {
+    v1 = match check_mut_receiver(inputs, key_syms, domains, shadowed, eid, mc.receiver) {
+      #none -> viols,
+      v -> viols.push(v),
+    };
+    t1 = trest.push(#expr(mc.receiver));
+    t2 = loop i {
+      initial .ts = t1;
+      while i < mc.args.len;
+      ts' = match mc.args[i] {
+        #outOfBounds -> ts,
+        a -> match a.value { #none -> ts, v -> ts.push(#expr(v)) },
+      };
+    }.ts;
+    (t2, v1)
+  },
+  #block(blk) -> (push_block_tasks(inputs.ast, blk.stmts, blk.tail, trest), viols),
+  #for(ef) -> (push_for_tasks(ef.gens, ef.guard, ef.body, trest), viols),
+  #match(_) -> (push_match_else_tasks(inputs.ast, eid, trest), viols),
+  #else(_) -> (push_match_else_tasks(inputs.ast, eid, trest), viols),
+  other -> {
+    kids = push_expr_children(inputs.ast, other, []);
+    t1 = loop i {
+      initial .ts = trest;
+      while i < kids.len;
+      ts' = ts.push(#expr(kids[i] else #outOfBounds -> 0));
+    }.ts;
+    (t1, viols)
+  },
+};
+
+/// Iteratively inspects [body] for `*.` mutating calls, verifying algebraic injectivity over [key_params].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [body]: Loop or indexed-def body expression.
+/// - [key_params]: Bound `(sym, opt_def_id, key_ty)` parameters.
+///
+/// ## Returns
+/// List of [NonInjectiveMutViolation]s.
+find_non_injective_mut_calls(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  body: ExprId,
+  key_params: [(SymId, DefId | #none, TypeId)],
+) -> [NonInjectiveMutViolation] {
+  key_syms = loop i {
+    initial .out: [SymId] = [];
+    while i < key_params.len;
+    (s, _, _) = key_params[i] else #outOfBounds -> (MASKED_KEY_SYM, #none, env.arena.never);
+    out' = out.push(s);
+  }.out;
+  domains = loop i {
+    initial .out: [KeyDomain] = [];
+    while i < key_params.len;
+    (_, _, ty) = key_params[i] else #outOfBounds -> (MASKED_KEY_SYM, #none, env.arena.never);
+    out' = out.push(type_to_key_domain(env.arena, ty));
+  }.out;
+  et: [MutScanTask] = [];
+  loop {
+    initial tasks: [MutScanTask] = [#expr(body)];
+    initial shadowed: Map(int, int) = Map();
+    initial .viols: [NonInjectiveMutViolation] = [];
+    while tasks.len > 0;
+    (trest, task) = tasks.pop() else #empty -> (et, #pushShadow([]));
+    match task {
+      #pushShadow(syms) -> {
+        shadowed' = apply_shadow(shadowed, syms, true);
+        tasks' = trest;
+      },
+      #popShadow(syms) -> {
+        shadowed' = apply_shadow(shadowed, syms, false);
+        tasks' = trest;
+      },
+      #expr(eid) -> {
+        (t1, v1) = step_mut_expr(inputs, key_syms, domains, shadowed, eid, trest, viols);
+        tasks' = t1;
+        viols' = v1;
+      },
+    };
+  }.viols
+}

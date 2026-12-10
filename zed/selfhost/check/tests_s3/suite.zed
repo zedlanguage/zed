@@ -1,0 +1,64 @@
+//! Consolidated pure-Zed probe suite transitively reaching 100% of all ported modules in `join`, `scan`,
+//! `rec_fold`, `block_check`, `effects`, and `gen`.
+//!
+//! Mirrors: crates/zed-check/src/lib.rs
+
+import check.shard3.{check_subsystems_smoke};
+
+import check.tests_s3.probe_block_effects.{probe_block_check_subsystem, probe_pure_record_wave0};
+
+import check.tests_s3.probe_effects.{probe_effects_idempotent_laws};
+
+import check.tests_s3.probe_gen.{probe_gen_boundaries, probe_gen_wavefront_disjoint_and_lattice};
+
+import check.tests_s3.probe_gen_aot.{probe_gen_wavefront_and_lattice};
+
+import check.tests_s3.probe_join_scan.{probe_join_subsystem, probe_scan_and_rec_fold};
+
+import check.tests_s3.scaling_probes.{
+  bench_mk_bounds,
+  bench_mk_effects,
+  bench_mk_pieces,
+  bench_mk_summary,
+  probe_boundary_1d,
+  probe_dce_const,
+  probe_disjoint,
+  probe_effects_linear,
+};
+
+import span.types.{span_synthetic};
+
+/// Runs every pure-Zed subsystem probe and returns a deterministic packed pass bitmask (`127` when all
+/// subsystem probes succeed).
+///
+/// ## Returns
+/// Deterministic integer checksum (`127` = all 7 subsystem groups green).
+run_s3_probe_suite() -> int {
+  sp = span_synthetic();
+  sm = check_subsystems_smoke(sp);
+  ok_sm = sm.join_summary.inner_ok
+    && sm.scan_summary.op_plan_valid
+    && sm.rec_fold_summary.split_ok
+    && sm.block_summary.dot_active
+    && sm.effects_ok
+    && sm.gen_ok;
+  ok_j = probe_join_subsystem() == 7;
+  ok_sr = probe_scan_and_rec_fold() == 7;
+  ok_w0 = probe_pure_record_wave0() == 15;
+  ok_eff = probe_effects_idempotent_laws() == 63;
+  ok_blk = probe_block_check_subsystem() == 1;
+  ok_gen = probe_gen_boundaries() == 15
+    && probe_gen_wavefront_disjoint_and_lattice() == 31
+    && probe_gen_wavefront_and_lattice() == 15
+    && probe_boundary_1d(bench_mk_bounds(4)) == 4
+    && probe_disjoint(bench_mk_pieces(4)) == 4
+    && probe_effects_linear(bench_mk_effects(4)) == 4
+    && probe_dce_const(bench_mk_summary(4)) == 1;
+  (if ok_sm then 1 else 0)
+    + (if ok_j then 2 else 0)
+    + (if ok_sr then 4 else 0)
+    + (if ok_w0 then 8 else 0)
+    + (if ok_eff then 16 else 0)
+    + (if ok_blk then 32 else 0)
+    + (if ok_gen then 64 else 0)
+}

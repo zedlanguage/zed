@@ -1,0 +1,354 @@
+//! Synthesis result builders, canonical-tree homomorphism soundness enforcement, strategy selection, and plan
+//! finalization for `check.scan.synth` (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/scan/synth.rs
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import check.scan.carrier.{scalar_carrier_of_type};
+
+import check.scan.order_prop.{ScanOrderInputs, derive_scan_output_order, scan_order_inputs_default};
+
+import check.scan.types.{CheckedScanPlan, ScanRefusalReason, ScanStrategyOverride, scan_refusal_summary};
+
+import domains.bound.{Bound};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, type_id_eq};
+
+import zir.scan.{scan_plan_new};
+
+import zir.scan_plan.{AssociativeCombiner, ScanAlgebraicProof, ScanIdentity};
+
+import zir.scan_types.{
+  ScanDirection,
+  ScanExecutionStrategy,
+  ScanMonoidOp,
+  ScanScalarCarrier,
+  ScanSemiring,
+  scan_scalar_carrier_tag,
+};
+
+import zir.scan_validate_laws.{canonical_monoid_identity, is_exact_associative_monoid};
+
+/// Input context for `synthesize_scan_combiner`.
+///
+/// ## Fields
+/// - [direction]: Inclusive or exclusive prefix scan direction.
+/// - [acc_ty]: Pure (atom-stripped) accumulator type.
+/// - [elem_ty]: Pure (atom-stripped) element type.
+/// - [seed_ty]: Pure (atom-stripped) initial seed type.
+/// - [step_expr]: Step expression handle, or `#none`.
+/// - [has_atoms]: `true` when receiver, seed, or callback carries failure atoms.
+/// - [output_trivial]: `true` when output sequence length is statically `<= 1`.
+/// - [strategy_override]: Optional explicit strategy override.
+struct ScanSynthCtx {
+  direction: ScanDirection,
+  acc_ty: TypeId,
+  elem_ty: TypeId,
+  seed_ty: TypeId,
+  step_expr: ExprId | #none,
+  has_atoms: bool,
+  output_trivial: bool,
+  strategy_override: ScanStrategyOverride | #none,
+}
+
+/// Internal synthesis result passed into strategy selection and plan finalization.
+///
+/// ## Fields
+/// - [combiner]: Synthesized `AssociativeCombiner`.
+/// - [identity]: Synthesized `ScanIdentity`.
+/// - [exact_assoc]: `true` when bit-for-bit associative.
+/// - [direct_homomorphism]: `true` when step is a direct `acc op x` homomorphism.
+/// - [commutative]: `true` when commutative.
+/// - [idempotent]: `true` when idempotent.
+/// - [order_inputs]: Numeric-bound inputs for order propagation.
+/// - [refusal]: Concrete refusal reason if any.
+/// - [rationale]: Human-readable explanation.
+struct SynthResult {
+  combiner: AssociativeCombiner,
+  identity: ScanIdentity,
+  exact_assoc: bool,
+  direct_homomorphism: bool,
+  commutative: bool,
+  idempotent: bool,
+  order_inputs: ScanOrderInputs,
+  refusal: ScanRefusalReason | #none,
+  rationale: Utf8String,
+}
+
+/// Renders a `ScanScalarCarrier` matching Rust `Debug`.
+///
+/// ## Params
+/// - [c]: Scalar carrier.
+///
+/// ## Returns
+/// Canonical name string.
+carrier_name(c: ScanScalarCarrier) -> Utf8String = match c {
+  #int -> "Int",
+  #rat -> "Rat",
+  #bool -> "Bool",
+  #f64 -> "F64",
+  #f32 -> "F32",
+  #str -> "Str",
+  #bytes -> "Bytes",
+  #array -> "Array",
+};
+
+/// Renders a `ScanMonoidOp` matching Rust `Debug`.
+///
+/// ## Params
+/// - [op]: Monoid op.
+///
+/// ## Returns
+/// Canonical name string.
+monoid_op_name(op: ScanMonoidOp) -> Utf8String = match op {
+  #add -> "Add",
+  #mul -> "Mul",
+  #min -> "Min",
+  #max -> "Max",
+  #and -> "And",
+  #or -> "Or",
+  #xor -> "Xor",
+  #bitAnd -> "BitAnd",
+  #bitOr -> "BitOr",
+  #bitXor -> "BitXor",
+  #concat -> "Concat",
+};
+
+/// Renders a `ScanSemiring` matching Rust `Debug`.
+///
+/// ## Params
+/// - [sr]: Semiring.
+///
+/// ## Returns
+/// Canonical name string.
+semiring_dbg(sr: ScanSemiring) -> Utf8String = match sr {
+  #addMul -> "AddMul",
+  #maxAdd -> "MaxAdd",
+  #minAdd -> "MinAdd",
+  #maxMin -> "MaxMin",
+  #orAnd -> "OrAnd",
+};
+
+/// Returns `true` when [elem_ty] matches scalar [carrier] (or is `never`).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [elem_ty]: Element type.
+/// - [carrier]: Expected scalar carrier.
+///
+/// ## Returns
+/// `true` iff carriers match.
+same_scalar_carrier(arena: TypeArena, elem_ty: TypeId, carrier: ScanScalarCarrier) -> bool = type_id_eq(
+  elem_ty,
+  arena.never,
+)
+  || match scalar_carrier_of_type(arena, elem_ty) {
+    #none -> false,
+    c -> scan_scalar_carrier_tag(c) == scan_scalar_carrier_tag(carrier),
+  };
+
+/// Builds a sequential fallback [SynthResult].
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ctx]: Synthesis context.
+/// - [reason]: Refusal reason.
+/// - [rationale]: Explanation string.
+/// - [has_atoms]: `true` when atoms were detected.
+///
+/// ## Returns
+/// Fallback [SynthResult].
+fallback_result(
+  arena: TypeArena,
+  ctx: ScanSynthCtx,
+  reason: ScanRefusalReason,
+  rationale: Utf8String,
+  has_atoms: bool,
+) -> SynthResult {
+  carrier: ScanScalarCarrier = match scalar_carrier_of_type(arena, ctx.acc_ty) { #none -> #int, c -> c };
+  SynthResult(
+    combiner: #single(#sequentialFallback(carrier)),
+    identity: #noIdentity,
+    exact_assoc: false,
+    direct_homomorphism: false,
+    commutative: false,
+    idempotent: false,
+    order_inputs: scan_order_inputs_default() with {
+      has_atoms = has_atoms,
+      output_trivial = ctx.output_trivial,
+    },
+    refusal: reason,
+    rationale:,
+  )
+}
+
+/// Builds a `ScanFSM` [SynthResult] for a finite state space of size [states].
+///
+/// ## Params
+/// - [states]: State-space cardinality (`1..=64`).
+///
+/// ## Returns
+/// FSM [SynthResult].
+fsm_result(states: int) -> SynthResult = SynthResult(
+  combiner: #single(#finiteStateMap(states)),
+  identity: #fsmIdentity(states),
+  exact_assoc: true,
+  direct_homomorphism: false,
+  commutative: false,
+  idempotent: false,
+  order_inputs: scan_order_inputs_default(),
+  refusal: #none,
+  rationale: "lifted finite-state accumulator (|S| = " ++ int_to_dec(states) ++ ") to ScanFSM",
+);
+
+/// Builds a direct binary monoid [SynthResult].
+///
+/// ## Params
+/// - [op]: Binary monoid operator.
+/// - [carrier]: Scalar carrier.
+/// - [rhs_bounds]: Optional integer bounds of `g(x)`.
+/// - [negated_rhs]: `true` for `acc - g(x)`.
+/// - [direct_homomorphism]: `true` when step is direct `acc op x`.
+///
+/// ## Returns
+/// Direct-monoid [SynthResult].
+direct_monoid_result(
+  op: ScanMonoidOp,
+  carrier: ScanScalarCarrier,
+  rhs_bounds: (Bound, Bound) | #none,
+  negated_rhs: bool,
+  direct_homomorphism: bool,
+) -> SynthResult {
+  assoc = is_exact_associative_monoid(op, carrier);
+  idemp = match op {
+    #min -> true,
+    #max -> true,
+    #and -> true,
+    #or -> true,
+    #bitAnd -> true,
+    #bitOr -> true,
+    _ -> false,
+  };
+  rationale = if assoc {
+    "synthesized exact associative direct monoid " ++ monoid_op_name(op) ++ " over " ++ carrier_name(carrier)
+  } else {
+    "IEEE "
+      ++ carrier_name(carrier)
+      ++ " "
+      ++ monoid_op_name(op)
+      ++ " is non-associative; dispatching to canonical tree scan"
+  };
+  refusal: ScanRefusalReason | #none = if !assoc then #floatNonAssociative else #none;
+  SynthResult(
+    combiner: #single(#directMonoid(op, carrier)),
+    identity: canonical_monoid_identity(op, carrier),
+    exact_assoc: assoc,
+    direct_homomorphism:,
+    commutative: op != #concat,
+    idempotent: idemp,
+    order_inputs: scan_order_inputs_default() with { rhs_bounds = rhs_bounds, negated_rhs = negated_rhs },
+    refusal:,
+    rationale:,
+  )
+}
+
+/// Enforces canonical-tree homomorphism soundness before strategy selection.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ctx]: Synthesis context.
+/// - [res]: Raw [SynthResult].
+///
+/// ## Returns
+/// Soundness-checked [SynthResult].
+enforce_tree_soundness(arena: TypeArena, ctx: ScanSynthCtx, res: SynthResult) -> SynthResult {
+  is_fb = match res.combiner { #single(#sequentialFallback(_)) -> true, _ -> false };
+  if is_fb || res.direct_homomorphism { res } else if !res.exact_assoc {
+    r: ScanRefusalReason = match res.refusal { #none -> #floatNonAssociative, x -> x };
+    msg = scan_refusal_summary(r) ++ "; canonical tree scan requires direct `acc op x`";
+    fallback_result(arena, ctx, r, msg, ctx.has_atoms)
+  } else if match ctx.strategy_override { #canonicalTree -> true, _ -> false } {
+    fallback_result(
+      arena,
+      ctx,
+      #opaqueAccTransform,
+      "canonical tree scan requires direct homogeneous `acc op x`",
+      ctx.has_atoms,
+    )
+  } else { res }
+}
+
+/// Returns `true` iff [root] contains `#noIdentity` anywhere inside tuple slots.
+local identity_has_missing(root: ScanIdentity) -> bool {
+  ei: [ScanIdentity] = [];
+  loop {
+    initial stack: [ScanIdentity] = [root];
+    initial .hit = false;
+    while !hit && stack.len > 0;
+    (srest, id) = stack.pop() else #empty -> (ei, #intZero);
+    match id {
+      #noIdentity -> {
+        hit' = true;
+        stack' = srest;
+      },
+      #tuple(xs) -> {
+        stack' = srest.concat(xs);
+      },
+      _ -> {
+        stack' = srest;
+      },
+    };
+  }.hit
+}
+
+/// Selects final `ScanExecutionStrategy` from [res] and optional [ov].
+local select_strategy(res: SynthResult, ov: ScanStrategyOverride | #none) -> ScanExecutionStrategy {
+  is_fb = match res.combiner { #single(#sequentialFallback(_)) -> true, _ -> false };
+  can_tree = !is_fb && res.direct_homomorphism;
+  match ov {
+    #sequential -> #sequentialLeftToRight,
+    #canonicalTree -> if can_tree { #canonicalTreeScan } else if res.exact_assoc { #blellochParallel } else {
+      #sequentialLeftToRight
+    },
+    _ -> if res.exact_assoc { #blellochParallel } else if can_tree { #canonicalTreeScan } else {
+      #sequentialLeftToRight
+    },
+  }
+}
+
+/// Finalizes a [SynthResult] into a content-addressed `CheckedScanPlan`.
+///
+/// ## Params
+/// - [ctx]: Synthesis context.
+/// - [res]: Completed [SynthResult].
+///
+/// ## Returns
+/// Content-addressed `CheckedScanPlan`.
+finalize_scan_plan(ctx: ScanSynthCtx, res: SynthResult) -> CheckedScanPlan {
+  output_order = derive_scan_output_order(res.combiner, res.order_inputs);
+  (mono_nd, strict_inc) = match output_order {
+    #ordered(rel) -> match rel.dir { #asc -> (true, rel.strict), #desc -> (false, false) },
+    _ -> (false, false),
+  };
+  strategy = select_strategy(res, ctx.strategy_override);
+  laws = ScanAlgebraicProof(
+    associative: res.exact_assoc,
+    commutative: res.commutative,
+    idempotent: res.idempotent,
+    has_identity: !identity_has_missing(res.identity),
+    monotone_non_decreasing: mono_nd,
+    strictly_increasing: strict_inc,
+  );
+  plan = scan_plan_new(ctx.direction, res.combiner, strategy, res.identity, laws);
+  explicit = match ctx.strategy_override { #none -> false, _ -> true };
+  CheckedScanPlan(
+    plan:,
+    output_order:,
+    refusal: res.refusal,
+    rationale: res.rationale,
+    explicit_strategy: explicit,
+  )
+}

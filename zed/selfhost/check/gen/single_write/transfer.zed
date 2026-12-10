@@ -1,0 +1,326 @@
+//! Strictly iterative forward dataflow transfer over a single loop body (`design/03-05b §3.2`) enforcing the
+//! three-point write-count lattice and detecting redundant `x' = x;` self-assignments.
+//!
+//! Mirrors: crates/zed-check/src/gen/single_write/transfer.rs
+
+import check.effects.dead_types.{DeadBranchTable, dead_is_branch_dead};
+
+import check.effects.walk.{push_non_block_children};
+
+import check.gen.single_write.control.{lt_step_control};
+
+import check.gen.single_write.env.{we_new};
+
+import check.gen.single_write.nested.{lt_handle_break, lt_step_nested};
+
+import check.gen.single_write.state.{LoopEntry, LoopTransfer, SwTask};
+
+import check.gen.single_write.trip.{collect_direct_initial_exprs};
+
+import check.gen.single_write.writes.{
+  lt_finish_bind_write,
+  lt_finish_keyed_write,
+  lt_finish_mut_call,
+  lt_finish_push_write,
+  lt_schedule_bind_write,
+  lt_schedule_mut_call,
+  lt_schedule_push_write,
+};
+
+import check.gen.state.{GenTable};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_decl, arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.dot_assign.{DotBindMeta};
+
+import syntax.ast.dot_assign_arena.{arena_decl_dot_meta, arena_stmt_dot_meta};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Returns `true` when dot-metadata indicates a plain non-destructured binding.
+local is_plain_destruct(meta: DotBindMeta | #none) -> bool = match meta {
+  #none -> true,
+  m -> match m.destruct { #plain -> true, _ -> false },
+};
+
+/// Appends index-key expression evaluation tasks in reverse order onto [work].
+local push_index_keys(keys: [IndexKey], work: [SwTask]) -> [SwTask] = loop {
+  initial i = keys.len;
+  initial .w = work;
+  while i > 0;
+  ni = i - 1;
+  w' = match keys[ni] {
+    #outOfBounds -> w,
+    #bound(b) -> w.push(#evalExpr(b.iter, #none)),
+    #expr(e) -> w.push(#evalExpr(e.expr, #none)),
+  };
+  i' = ni;
+}.w;
+
+/// Schedules indexed-definition keys, value, and boundaries onto [work].
+local push_indexed_exprs(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  work: [SwTask],
+) -> [SwTask] {
+  w1 = loop {
+    initial i = boundaries.len;
+    initial .w = work;
+    while i > 0;
+    ni = i - 1;
+    w' = match boundaries[ni] {
+      #outOfBounds -> w,
+      b -> push_index_keys(b.keys, w.push(#evalExpr(b.value, #none))),
+    };
+    i' = ni;
+  }.w;
+  push_index_keys(keys, w1.push(#evalExpr(value, #none)))
+}
+
+/// Evaluates one statement [sid] inside the checked loop body.
+local eval_stmt(lt: LoopTransfer, sid: StmtId) -> LoopTransfer = if !lt.cur.reachable { lt } else {
+  match arena_stmt(lt.inputs.ast, sid) {
+    #none -> lt,
+    stmt -> {
+      span = match arena_stmt_span(lt.inputs.ast, sid) { #none -> span_synthetic(), s -> s };
+      match stmt {
+        #bind(b) -> lt_schedule_bind_write(
+          lt,
+          sid,
+          span,
+          b.targets,
+          b.value,
+          is_plain_destruct(arena_stmt_dot_meta(lt.inputs.ast, sid)),
+        ),
+        #push(p) -> lt_schedule_push_write(lt, sid, span, p.target, p.value),
+        #emit(em) -> match em.target {
+          #none -> lt with { work = lt.work.push(#evalExpr(em.value, #none)) },
+          t -> lt_schedule_push_write(lt, sid, span, t, em.value),
+        },
+        #indexedDef(id) -> lt with { work = push_indexed_exprs(id.keys, id.value, id.boundaries, lt.work) },
+        #while(c) -> lt with { work = lt.work.push(#evalExpr(c, #none)) },
+        #until(c) -> lt with { work = lt.work.push(#evalExpr(c, #none)) },
+        #break -> lt_handle_break(lt),
+        #return(vs) -> {
+          w0 = lt.work.push(#terminateReturn);
+          w1 = loop {
+            initial i = vs.len;
+            initial .w = w0;
+            while i > 0;
+            ni = i - 1;
+            w' = w.push(#evalExpr(vs[ni] else #outOfBounds -> 0, #none));
+            i' = ni;
+          }.w;
+          lt with { work = w1 }
+        },
+        #expr(e) -> lt with { work = lt.work.push(#evalExpr(e, sid)) },
+        #decl(did) -> lt with { work = lt.work.push(#evalDecl(did, sid)) },
+        #initial(_) -> lt,
+        #error -> lt,
+      }
+    },
+  }
+};
+
+/// Evaluates a block-local `Stmt::Decl` statement.
+local eval_decl(lt: LoopTransfer, raw_did: DeclId, sid: StmtId) -> LoopTransfer = if !lt.cur.reachable {
+  lt
+} else {
+  did = loop {
+    initial .d = raw_did;
+    initial done = false;
+    while !done;
+    match arena_decl(lt.inputs.ast, d) {
+      #annotated(an) -> {
+        d' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.d;
+  span = match arena_stmt_span(lt.inputs.ast, sid) { #none -> span_synthetic(), s -> s };
+  match arena_decl(lt.inputs.ast, did) {
+    #bind(b) -> lt_schedule_bind_write(
+      lt,
+      sid,
+      span,
+      b.targets,
+      b.value,
+      is_plain_destruct(arena_decl_dot_meta(lt.inputs.ast, did)),
+    ),
+    #push(p) -> lt_schedule_push_write(lt, sid, span, p.target, p.value),
+    #indexedDef(id) -> lt with { work = push_indexed_exprs(id.keys, id.value, id.boundaries, lt.work) },
+    #expr(e) -> lt with { work = lt.work.push(#evalExpr(e, sid)) },
+    _ -> lt,
+  }
+};
+
+/// Evaluates nested loops, `for`, `parBool`, `*.` calls, and general sequential children.
+local eval_loop_or_seq_expr(
+  lt: LoopTransfer,
+  id: ExprId,
+  expr: Expr,
+  stmt: StmtId | #none,
+) -> LoopTransfer = match expr {
+  #parBool(pb) -> {
+    w1 = loop {
+      initial i = pb.operands.len;
+      initial .w = lt.work;
+      while i > 0;
+      ni = i - 1;
+      opnd = pb.operands[ni] else #outOfBounds -> 0;
+      w' = if !dead_is_branch_dead(lt.dead, opnd) then w.push(#evalExpr(opnd, #none)) else w;
+      i' = ni;
+    }.w;
+    lt with { work = w1 }
+  },
+  #mutMethodCall(mc) -> lt_schedule_mut_call(lt, id, mc.receiver, mc.args, stmt),
+  #loop(lp) -> {
+    w0 = lt.work.push(#nested(#afterInnerLoopInits(id, lp.body)));
+    inits = collect_direct_initial_exprs(lt.inputs.ast, lp.body);
+    w1 = loop {
+      initial i = inits.len;
+      initial .w = w0;
+      while i > 0;
+      ni = i - 1;
+      w' = w.push(#evalExpr(inits[ni] else #outOfBounds -> 0, #none));
+      i' = ni;
+    }.w;
+    lt with { work = w1 }
+  },
+  #for(ef) -> {
+    w0 = lt.work.push(#nested(#afterForIters(id, ef.guard, ef.body)));
+    w1 = loop {
+      initial i = ef.gens.len;
+      initial .w = w0;
+      while i > 0;
+      ni = i - 1;
+      w' = match ef.gens[ni] { #outOfBounds -> w, g -> w.push(#evalExpr(g.iter, #none)) };
+      i' = ni;
+    }.w;
+    lt with { work = w1 }
+  },
+  #lambda(_) -> lt,
+  _ -> {
+    kids = push_non_block_children(expr, []);
+    w1 = loop {
+      initial i = kids.len;
+      initial .w = lt.work;
+      while i > 0;
+      ni = i - 1;
+      w' = w.push(#evalExpr(kids[ni] else #outOfBounds -> 0, #none));
+      i' = ni;
+    }.w;
+    lt with { work = w1 }
+  },
+};
+
+/// Evaluates one expression [id] inside the checked loop body.
+local eval_expr(lt: LoopTransfer, id: ExprId, stmt: StmtId | #none) -> LoopTransfer = if !lt.cur.reachable {
+  lt
+} else {
+  match arena_expr(lt.inputs.ast, id) {
+    #none -> lt,
+    expr -> match expr {
+      #block(blk) -> {
+        w0: [SwTask] = match blk.tail { #none -> lt.work, t -> lt.work.push(#evalExpr(t, #none)) };
+        w1 = loop {
+          initial i = blk.stmts.len;
+          initial .w: [SwTask] = w0;
+          while i > 0;
+          ni = i - 1;
+          w' = w.push(#evalStmt(blk.stmts[ni] else #outOfBounds -> 0));
+          i' = ni;
+        }.w;
+        lt with { work = w1 }
+      },
+      #if(ei) -> lt with {
+        work = lt.work
+          .push(#control(#afterIfCond(id, ei.cond, ei.then_branch, ei.else_branch)))
+          .push(#evalExpr(ei.cond, #none)),
+      },
+      #match(em) -> lt with {
+        work = lt.work.push(#control(#afterMatchScrut(id))).push(#evalExpr(em.scrutinee, #none)),
+      },
+      #else(ee) -> lt with {
+        work = lt.work.push(#control(#afterElseBase(id, ee.expr))).push(#evalExpr(ee.expr, #none)),
+      },
+      #binary(b) -> match b.op {
+        #and -> lt with {
+          work = lt.work.push(#control(#afterShortCircuitLhs(b.rhs))).push(#evalExpr(b.lhs, #none)),
+        },
+        #or -> lt with {
+          work = lt.work.push(#control(#afterShortCircuitLhs(b.rhs))).push(#evalExpr(b.lhs, #none)),
+        },
+        _ -> eval_loop_or_seq_expr(lt, id, expr, stmt),
+      },
+      _ -> eval_loop_or_seq_expr(lt, id, expr, stmt),
+    },
+  }
+};
+
+/// Runs the iterative single-mutation lattice over [entry], pushing diagnostics into `env`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead]: Unit `DeadBranchTable`.
+/// - [gen_tbl]: Unit `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [entry]: Discovered `LoopEntry`.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+check_loop(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  entry: LoopEntry,
+) -> CheckEnv = if entry.own_vars.len == 0 { env } else {
+  lt0 = LoopTransfer(
+    env:,
+    dead:,
+    gen_tbl:,
+    inputs:,
+    entry:,
+    cur: we_new(),
+    work: [#evalExpr(entry.body, #none)],
+    shadow_counts: Map(),
+    if_frames: [],
+    match_frames: [],
+    else_frames: [],
+    bind_frames: [],
+    push_frames: [],
+    inner_frames: [],
+  );
+  et: [SwTask] = [];
+  fin = loop {
+    initial .lt = lt0;
+    while lt.work.len > 0;
+    (wrest, task) = lt.work.pop() else #empty -> (et, #terminateReturn);
+    lt_s = lt with { work = wrest };
+    lt' = match task {
+      #evalExpr(id, sid) -> eval_expr(lt_s, id, sid),
+      #evalStmt(sid) -> eval_stmt(lt_s, sid),
+      #evalDecl(did, sid) -> eval_decl(lt_s, did, sid),
+      #terminateReturn -> lt_s with { cur = lt_s.cur with { reachable = false } },
+      #finishBindWrite -> lt_finish_bind_write(lt_s),
+      #finishPushWrite -> lt_finish_push_write(lt_s),
+      #finishKeyedPush(var, sp) -> lt_finish_keyed_write(lt_s, var, sp),
+      #finishMutCall(var, sp, sid, k, wu) -> lt_finish_mut_call(lt_s, var, sp, sid, k, wu),
+      #control(ct) -> lt_step_control(lt_s, ct),
+      #nested(nt) -> lt_step_nested(lt_s, nt),
+    };
+  }.lt;
+  fin.env
+};

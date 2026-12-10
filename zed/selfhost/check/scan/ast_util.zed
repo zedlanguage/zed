@@ -1,0 +1,282 @@
+//! Shared 100% iterative AST local-binding, alias resolution, and literal helpers for prefix-scan combiner
+//! synthesis (`R3-02b2`). Tree walkers live in `check.scan.ast_walk`.
+//!
+//! Mirrors: crates/zed-check/src/scan/ast_util.rs
+
+import check.s3_core.env.{CheckInputs, rv_def, rv_expr_resolution};
+
+import check.s3_core.lit_eval.{parse_int_lexeme};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.scan_types.{ScanMonoidOp};
+
+/// Identifier reference to the accumulator parameter of a scan step lambda.
+///
+/// ## Fields
+/// - [def_id]: Optional resolved `DefId` of the accumulator parameter (`-1` when absent).
+struct AccRef { def_id: int }
+
+/// Pure single-target `let`/`=` bindings collected from a block prefix, keyed by resolved raw `DefId`.
+///
+/// ## Fields
+/// - [by_def]: Map from raw `DefId` to bound initializer `ExprId`.
+struct LocalSubst { by_def: Map(int, ExprId) }
+
+/// Creates an empty [LocalSubst].
+///
+/// ## Returns
+/// Empty local-binding substitution map.
+local_subst_new() -> LocalSubst = LocalSubst(by_def: Map());
+
+/// Looks up [eid]'s single-resolved `DefId` in [subst].
+///
+/// ## Params
+/// - [subst]: Active [LocalSubst].
+/// - [inputs]: Unit `CheckInputs`.
+/// - [eid]: Candidate expression handle.
+///
+/// ## Returns
+/// Bound initializer `ExprId`, or `#none`.
+local_subst_lookup(subst: LocalSubst, inputs: CheckInputs, eid: ExprId) -> ExprId
+  | #none = match rv_expr_resolution(inputs.resolved, eid) {
+  #resSingle(d) -> match subst.by_def.get(d.raw) { #notFound -> #none, v -> v },
+  _ -> #none,
+};
+
+/// Unwraps nested blocks with zero statements to their tail expression.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [eid]: Root expression handle.
+///
+/// ## Returns
+/// Innermost non-trivial expression handle.
+unwrap_trivial_block(ast: AstArena, eid: ExprId) -> ExprId = loop {
+  initial .cur = eid;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #block(b) -> if b.stmts.len == 0 {
+      match b.tail {
+        #none -> {
+          done' = true;
+        },
+        t -> {
+          cur' = t;
+        },
+      };
+    } else {
+      done' = true;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Resolves chained pure local aliases iteratively (bounded to 32 steps).
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [eid]: Starting expression handle.
+/// - [subst]: Active [LocalSubst].
+///
+/// ## Returns
+/// Resolved target expression handle.
+resolve_alias(inputs: CheckInputs, eid: ExprId, subst: LocalSubst) -> ExprId = loop i {
+  initial .cur = eid;
+  initial done = false;
+  while i < 32 && !done;
+  u = unwrap_trivial_block(inputs.ast, cur);
+  match local_subst_lookup(subst, inputs, u) {
+    #none -> {
+      cur' = u;
+      done' = true;
+    },
+    nxt -> {
+      cur' = nxt;
+    },
+  };
+}.cur;
+
+/// Finds a definition in `inputs.resolved` matching `(sym, span)` for local binder lookup.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [sym]: Binder symbol.
+/// - [span]: Binder span.
+///
+/// ## Returns
+/// Raw `DefId`, or `-1` when not found.
+find_binder_def(inputs: CheckInputs, sym: SymId, span: Span) -> int {
+  defs = inputs.resolved.defs;
+  loop i {
+    initial .hit = -1;
+    while i < defs.len && hit < 0;
+    match defs[i] {
+      #outOfBounds -> {
+        hit' = -1;
+      },
+      d -> if d.name.raw == sym.raw && d.span.start.raw == span.start.raw && d.span.end.raw == span.end.raw {
+        hit' = i;
+      },
+    };
+  }.hit
+}
+
+/// Unwraps trivial single-tail blocks and collects pure local bindings into [subst].
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [root]: Root lambda body expression handle.
+/// - [acc]: Accumulator [AccRef].
+/// - [subst]: Incoming [LocalSubst].
+///
+/// ## Returns
+/// Pair `(tail_expr, updated_subst)`.
+peel_block_bindings(inputs: CheckInputs, root: ExprId, acc: AccRef, subst: LocalSubst) -> (
+  ExprId,
+  LocalSubst,
+) {
+  res = loop {
+    initial .cur = root;
+    initial .sub = subst;
+    initial done = false;
+    while !done;
+    match arena_expr(inputs.ast, cur) {
+      #block(b) -> match b.tail {
+        #none -> {
+          done' = true;
+        },
+        t -> {
+          sub1 = loop i {
+            initial .s = sub;
+            while i < b.stmts.len;
+            sid = b.stmts[i] else #outOfBounds -> -1;
+            sp = match arena_stmt_span(inputs.ast, sid) { #none -> span_synthetic(), x -> x };
+            s' = match arena_stmt(inputs.ast, sid) {
+              #bind(bd) -> if bd.targets.len == 1 {
+                match bd.targets[0] {
+                  #name(sym) -> {
+                    def_raw = find_binder_def(inputs, sym, sp);
+                    if def_raw >= 0 && def_raw != acc.def_id {
+                      LocalSubst(by_def: s.by_def.set(def_raw, bd.value))
+                    } else { s }
+                  },
+                  _ -> s,
+                }
+              } else { s },
+              _ -> s,
+            };
+          }.s;
+          sub' = sub1;
+          cur' = t;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (res.cur, res.sub)
+}
+
+/// Returns `true` iff [eid] directly refers to accumulator parameter [acc].
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [eid]: Expression handle.
+/// - [acc]: Accumulator [AccRef].
+///
+/// ## Returns
+/// `true` iff [eid] resolves to `acc.def_id`.
+is_acc_ref(inputs: CheckInputs, eid: ExprId, acc: AccRef) -> bool {
+  if acc.def_id < 0 { false } else {
+    e = unwrap_trivial_block(inputs.ast, eid);
+    match arena_expr(inputs.ast, e) {
+      #name(_) -> match rv_expr_resolution(inputs.resolved, e) {
+        #resSingle(d) -> d.raw == acc.def_id,
+        _ -> false,
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Recognizes unshadowed prelude `min` or `max` callees.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [callee]: Callee expression handle.
+///
+/// ## Returns
+/// `#min`, `#max`, or `#none`.
+extract_min_max_callee(inputs: CheckInputs, callee: ExprId) -> ScanMonoidOp | #none = match arena_expr(
+  inputs.ast,
+  callee,
+) {
+  #name(sym) -> {
+    is_pre = match rv_expr_resolution(inputs.resolved, callee) {
+      #resSingle(d) -> match rv_def(inputs.resolved, d) {
+        #none -> false,
+        info -> match info.kind { #dkPrelude(_) -> true, _ -> false },
+      },
+      _ -> false,
+    };
+    if !is_pre { #none } else {
+      match interner_resolve(inputs.interner, sym) {
+        #none -> #none,
+        s -> if s == "min" then #min else if s == "max" then #max else #none,
+      }
+    }
+  },
+  _ -> #none,
+};
+
+/// Parses a signed integer literal (including unary negation) iteratively.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [eid]: Root expression handle.
+///
+/// ## Returns
+/// Exact integer value, or `#none`.
+literal_int(inputs: CheckInputs, eid: ExprId) -> int | #none {
+  res = loop {
+    initial cur = eid;
+    initial neg = false;
+    initial .out: int | #none = #none;
+    initial done = false;
+    while !done;
+    u = unwrap_trivial_block(inputs.ast, cur);
+    match arena_expr(inputs.ast, u) {
+      #int(sym) -> {
+        done' = true;
+        out' = match interner_resolve(inputs.interner, sym) {
+          #none -> #none,
+          txt -> match parse_int_lexeme(txt) { #none -> #none, v -> if neg then 0 - v else v },
+        };
+      },
+      #unary(un) -> match un.op {
+        #neg -> {
+          neg' = !neg;
+          cur' = un.operand;
+        },
+        #not -> {
+          done' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  res.out
+}

@@ -1,0 +1,487 @@
+//! Structured `DiagDoc` builders and verified closed repairs for `E_DUPLICATE_NEXT_STATE_ASSIGN` and
+//! `W_REDUNDANT_SELF_NEXT_ASSIGN` (`design/03-05b §3.4`).
+//!
+//! Mirrors: crates/zed-check/src/gen/single_write/diag.rs
+
+import check.gen.single_write.lattice.{ConflictWitness, display_var_name};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_push_diag};
+
+import diag.dot_assign_repairs.{
+  E_DUPLICATE_NEXT_STATE_ASSIGN,
+  W_REDUNDANT_SELF_NEXT_ASSIGN,
+  repair_remove_redundant_self_next_assign,
+};
+
+import diag.model.{
+  DiagDoc,
+  Label,
+  diag_error,
+  diag_warning,
+  diag_with_derivation_step,
+  diag_with_note,
+  diag_with_repair,
+  diag_with_secondary_label,
+};
+
+import diag.repair.{RepairOption, TextEdit, repair_apply, repair_multi, repair_single, repair_with_safety};
+
+import intern.interner.{SymId};
+
+import span.source_file.{utf8_byte_slice};
+
+import span.types.{BytePos, Span, span_eq, span_new};
+
+import syntax.ast.{AstArena, arena_decl, arena_stmt};
+
+import syntax.ast.ids.{StmtId};
+
+/// Replaces the primary label message on [doc] when present.
+local set_primary_label(doc: DiagDoc, msg: Utf8String) -> DiagDoc = if doc.labels.len == 0 { doc } else {
+  match doc.labels[0] {
+    #outOfBounds -> doc,
+    l0 -> {
+      l1 = Label(span: l0.span, message: msg, primary: l0.primary);
+      ls = doc.labels.set(0, l1) else #outOfBounds -> doc.labels;
+      doc with { labels = ls }
+    },
+  }
+};
+
+/// Attaches [opt] onto [doc] only when non-synthetic and verified against optional [source].
+local push_verified_repair(
+  doc: DiagDoc,
+  source: Utf8String | #none,
+  opt: RepairOption,
+) -> DiagDoc = if opt.edits.len == 0 { doc } else {
+  match opt.edits[0] {
+    #outOfBounds -> doc,
+    e0 -> if e0.span.is_synthetic { doc } else {
+      ok = match source {
+        #none -> true,
+        src -> match repair_apply(opt, src, e0.span.file) {
+          #fileMismatch(_, _) -> false,
+          #invertedSpan(_) -> false,
+          #outOfBounds(_, _) -> false,
+          #invalidCharBoundary(_) -> false,
+          #overlappingEdits(_, _) -> false,
+          _ -> true,
+        },
+      };
+      if ok then diag_with_repair(doc, opt) else doc
+    },
+  }
+};
+
+/// Finds first byte offset of [needle] inside [haystack] starting at [from], or `-1`.
+local find_substr(haystack: Utf8String, needle: Utf8String, from: int) -> int {
+  n = haystack.byte_len;
+  m = needle.byte_len;
+  if m == 0 || from < 0 || from + m > n { -1 } else {
+    loop {
+      initial i = from;
+      initial .found = -1;
+      while found < 0 && i + m <= n;
+      if utf8_byte_slice(haystack, i, i + m) == needle {
+        found' = i;
+      };
+      i' = i + 1;
+    }.found
+  }
+}
+
+/// Returns `true` when statement [sid] is a single-target primed binding.
+local stmt_is_single_primed_bind(ast: AstArena, sid: StmtId) -> bool = match arena_stmt(ast, sid) {
+  #bind(b) -> b.targets.len == 1
+    && match b.targets[0] { #outOfBounds -> false, #name(_) -> true, _ -> false },
+  #decl(raw_did) -> {
+    cur = loop {
+      initial .d = raw_did;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, d) {
+        #annotated(an) -> {
+          d' = an.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.d;
+    match arena_decl(ast, cur) {
+      #bind(b) -> b.targets.len == 1
+        && match b.targets[0] { #outOfBounds -> false, #name(_) -> true, _ -> false },
+      _ -> false,
+    }
+  },
+  _ -> false,
+};
+
+/// Slices the LHS text before `=` within [span] of [source], returning `(lhs, span.start.raw)`.
+local lhs_slice(source: Utf8String | #none, span: Span) -> (Utf8String, int) | #none = match source {
+  #none -> #none,
+  src -> {
+    s0 = span.start.raw;
+    e0 = min(span.end.raw, src.byte_len);
+    if s0 < 0 || e0 <= s0 { #none } else {
+      text = utf8_byte_slice(src, s0, e0) else #none -> "";
+      eq = find_substr(text, "=", 0);
+      if eq < 0 then #none else (utf8_byte_slice(text, 0, eq) else #none -> "", s0)
+    }
+  },
+};
+
+/// Builds a repair converting `name' = ...` into `name_step = ...`.
+local repair_prime_to_local_step(
+  ast: AstArena,
+  source: Utf8String | #none,
+  stmt: StmtId | #none,
+  span: Span,
+  name: Utf8String,
+) -> RepairOption | #none = match stmt {
+  #none -> #none,
+  sid -> if !stmt_is_single_primed_bind(ast, sid) { #none } else {
+    match lhs_slice(source, span) {
+      #none -> #none,
+      pair -> {
+        (lhs, start) = pair;
+        needle = name ++ "'";
+        off = find_substr(lhs, needle, 0);
+        if off < 0 { #none } else {
+          ps = span_new(
+            span.file,
+            BytePos(raw: start + off + name.byte_len),
+            BytePos(raw: start + off + needle.byte_len),
+          );
+          repair_with_safety(
+            repair_single(
+              ps,
+              "_step",
+              "convert earlier `" ++ name ++ "'` assignment into a bare local helper `" ++ name ++ "_step`",
+            ),
+            #localControlOrFallback,
+          )
+        }
+      },
+    }
+  },
+};
+
+/// Builds a repair replacing the duplicate target in `x', x' = ...` with `_`.
+local repair_multi_target_dup(source: Utf8String | #none, span: Span, name: Utf8String) -> RepairOption
+  | #none = match lhs_slice(source, span) {
+  #none -> #none,
+  pair -> {
+    (lhs, start) = pair;
+    needle = name ++ "'";
+    off1 = find_substr(lhs, needle, 0);
+    if off1 < 0 { #none } else {
+      off2 = find_substr(lhs, needle, off1 + needle.byte_len);
+      if off2 < 0 { #none } else {
+        ds = span_new(span.file, BytePos(raw: start + off2), BytePos(raw: start + off2 + needle.byte_len));
+        repair_with_safety(
+          repair_single(ds, "_", "replace duplicate target `" ++ name ++ "'` with wildcard `_`"),
+          #localControlOrFallback,
+        )
+      }
+    }
+  },
+};
+
+/// Builds a multi-edit repair wrapping a trailing assignment after a one-armed `if` into `else { ... };`.
+local repair_wrap_trailing_in_else(
+  source: Utf8String | #none,
+  if_span: Span,
+  second_span: Span,
+  name: Utf8String,
+) -> RepairOption | #none = match source {
+  #none -> #none,
+  src -> {
+    if_s = if_span.start.raw;
+    if_e = if_span.end.raw;
+    sec_s = second_span.start.raw;
+    ok_range = if_span.file.raw == second_span.file.raw
+      && if_s >= 0
+      && if_e <= sec_s
+      && sec_s <= src.byte_len;
+    if !ok_range { #none } else {
+      ends_brace = if_e > if_s && (src.byte_at(if_e - 1) else #outOfBounds -> 0) == 125;
+      gap_ok = loop {
+        initial i = if_e;
+        initial .ok = ends_brace;
+        while ok && i < sec_s;
+        b = src.byte_at(i) else #outOfBounds -> 0;
+        ok' = b == 59 || b == 32 || b == 10 || b == 13 || b == 9;
+        i' = i + 1;
+      }.ok;
+      if !gap_ok { #none } else {
+        close_at = span_new(second_span.file, second_span.end, second_span.end);
+        edits = [
+          TextEdit(span: span_new(if_span.file, if_span.end, second_span.start), replacement: " else { "),
+          TextEdit(span: close_at, replacement: " };"),
+        ];
+        repair_with_safety(
+          repair_multi("move trailing `" ++ name ++ "'` assignment into an `else { ... }` branch", edits),
+          #localControlOrFallback,
+        )
+      }
+    }
+  },
+};
+
+/// Formats the shared secondary-label text for an earlier reachable assignment.
+local earlier_label(name: Utf8String) -> Utf8String = "earlier reachable assignment to `"
+  ++ name
+  ++ "'` in the same iteration";
+
+/// Attaches causal details for an `#innerLoopMultiTrip` conflict.
+local attach_inner_loop_cause(
+  doc: DiagDoc,
+  witness: ConflictWitness,
+  inner_sp: Span,
+  name: Utf8String,
+) -> DiagDoc {
+  d1 = if !span_eq(witness.first, witness.second) {
+    diag_with_secondary_label(doc, witness.first, earlier_label(name))
+  } else { doc };
+  d2 = diag_with_secondary_label(
+    d1,
+    inner_sp,
+    "inner loop may execute more than once per outer iteration, writing `" ++ name ++ "'` multiple times",
+  );
+  d3 = diag_with_derivation_step(
+    d2,
+    inner_sp,
+    "multi-trip inner loop writes outer loop state variable `" ++ name ++ "'` across inner iterations",
+  );
+  diag_with_note(
+    d3,
+    "cause: multi-trip inner loop writes outer state variable `"
+      ++ name
+      ++ "'`; accumulate inside an inner loop-local `initial acc = "
+      ++ name
+      ++ ";` returning `acc` and commit once in the outer loop",
+  )
+}
+
+/// Attaches causal secondary labels, derivation steps, and explanatory notes for [witness].
+local attach_cause_details(
+  doc: DiagDoc,
+  witness: ConflictWitness,
+  name: Utf8String,
+) -> DiagDoc = match witness.cause {
+  #sequential -> {
+    d1 = if !span_eq(witness.first, witness.second) {
+      diag_with_secondary_label(doc, witness.first, earlier_label(name))
+    } else { doc };
+    d2 = diag_with_derivation_step(
+      d1,
+      witness.first,
+      "sequential statements write `" ++ name ++ "'` more than once along the same path",
+    );
+    diag_with_note(
+      d2,
+      "cause: sequential statements assign `"
+        ++ name
+        ++ "'` more than once on one iteration path; compute intermediate steps in a bare local binding (`"
+        ++ name
+        ++ "_step = ...;`) and commit `"
+        ++ name
+        ++ "'` once",
+    )
+  },
+  #branchThenAfter -> {
+    d1 = diag_with_secondary_label(doc, witness.first, earlier_label(name));
+    d2 = diag_with_derivation_step(
+      d1,
+      witness.first,
+      "fall-through from an `if`/`match`/short-circuit branch reaches a second assignment to `"
+        ++ name
+        ++ "'`",
+    );
+    diag_with_note(
+      d2,
+      "cause: fall-through from a conditional branch reaches a trailing assignment to `"
+        ++ name
+        ++ "'`; place the trailing update in a mutually exclusive `else` arm or compute a local"
+        ++ " intermediate before a single `"
+        ++ name
+        ++ "' = ...;` commit",
+    )
+  },
+  #nestedExprAndStmt -> {
+    d1 = diag_with_secondary_label(doc, witness.first, earlier_label(name));
+    d2 = diag_with_derivation_step(
+      d1,
+      witness.first,
+      "an expression nested inside the right-hand side already assigns `"
+        ++ name
+        ++ "'` before the enclosing `"
+        ++ name
+        ++ "' = ...` commits",
+    );
+    diag_with_note(
+      d2,
+      "cause: right-hand side nested inside `"
+        ++ name
+        ++ "' = ...` also assigns `"
+        ++ name
+        ++ "'`; use a bare local inside the nested block and assign `"
+        ++ name
+        ++ "'` once",
+    )
+  },
+  #innerLoopMultiTrip(inner_sp) -> attach_inner_loop_cause(doc, witness, inner_sp, name),
+};
+
+/// Pushes an optional verified repair plus a fallback deletion repair when [stmt_opt] is present.
+local push_repair_and_delete(
+  doc: DiagDoc,
+  source: Utf8String | #none,
+  primary: #none | #some(RepairOption),
+  stmt_opt: StmtId | #none,
+  del_span: Span,
+  del_msg: Utf8String,
+) -> DiagDoc {
+  d1 = match primary { #none -> doc, #some(opt) -> push_verified_repair(doc, source, opt) };
+  match stmt_opt {
+    #none -> d1,
+    _ -> push_verified_repair(
+      d1,
+      source,
+      repair_with_safety(repair_single(del_span, "", del_msg), #localControlOrFallback),
+    ),
+  }
+}
+
+/// Attaches verified closed repairs appropriate to `witness.cause`.
+local attach_verified_repairs(
+  doc: DiagDoc,
+  inputs: CheckInputs,
+  witness: ConflictWitness,
+  name: Utf8String,
+) -> DiagDoc = match witness.cause {
+  #sequential -> if span_eq(witness.first, witness.second) {
+    match repair_multi_target_dup(inputs.source, witness.second, name) {
+      #none -> doc,
+      opt -> push_verified_repair(doc, inputs.source, opt),
+    }
+  } else {
+    prim_seq: #none | #some(RepairOption) = match repair_prime_to_local_step(
+      inputs.ast,
+      inputs.source,
+      witness.first_stmt,
+      witness.first,
+      name,
+    ) {
+      #none -> #none,
+      opt -> #some(opt),
+    };
+    push_repair_and_delete(
+      doc,
+      inputs.source,
+      prim_seq,
+      witness.first_stmt,
+      witness.first,
+      "remove the overwritten earlier assignment to `" ++ name ++ "'`",
+    )
+  },
+  #branchThenAfter -> {
+    prim: #none | #some(RepairOption) = match witness.branch_if_span {
+      #none -> #none,
+      if_sp -> match witness.second_stmt {
+        #none -> #none,
+        _ -> match repair_wrap_trailing_in_else(inputs.source, if_sp, witness.second, name) {
+          #none -> #none,
+          opt -> #some(opt),
+        },
+      },
+    };
+    push_repair_and_delete(
+      doc,
+      inputs.source,
+      prim,
+      witness.second_stmt,
+      witness.second,
+      "remove the trailing duplicate assignment to `" ++ name ++ "'`",
+    )
+  },
+  #nestedExprAndStmt -> {
+    d1 = match repair_prime_to_local_step(
+      inputs.ast,
+      inputs.source,
+      witness.first_stmt,
+      witness.first,
+      name,
+    ) {
+      #none -> doc,
+      opt -> push_verified_repair(doc, inputs.source, opt),
+    };
+    if !span_eq(witness.first, witness.second) {
+      push_repair_and_delete(
+        d1,
+        inputs.source,
+        #none,
+        witness.first_stmt,
+        witness.first,
+        "remove the inner assignment to `" ++ name ++ "'` inside the right-hand side",
+      )
+    } else { d1 }
+  },
+  #innerLoopMultiTrip(_) -> doc,
+};
+
+/// Emits `E_DUPLICATE_NEXT_STATE_ASSIGN` with primary/secondary labels, derivation, note, and verified
+/// repairs.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [witness]: Colliding `ConflictWitness`.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_duplicate_write(env: CheckEnv, inputs: CheckInputs, witness: ConflictWitness) -> CheckEnv {
+  name = display_var_name(inputs.interner, witness.var);
+  d0 = diag_error(
+    E_DUPLICATE_NEXT_STATE_ASSIGN,
+    witness.second,
+    "duplicate next-state assignment to `" ++ name ++ "'` in the same loop iteration",
+  );
+  d1 = set_primary_label(
+    d0,
+    "next-state variable `"
+      ++ name
+      ++ "'` may already be assigned on a reachable path in this loop iteration",
+  );
+  d2 = attach_cause_details(d1, witness, name);
+  d3 = attach_verified_repairs(d2, inputs, witness, name);
+  check_env_push_diag(env, d3)
+}
+
+/// Emits `W_REDUNDANT_SELF_NEXT_ASSIGN` on a no-op `x' = x;` statement with a verified deletion repair.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [var]: Redundantly self-assigned canonical variable symbol.
+/// - [stmt_span]: Statement span.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_redundant_self_assign(env: CheckEnv, inputs: CheckInputs, var: SymId, stmt_span: Span) -> CheckEnv {
+  name = display_var_name(inputs.interner, var);
+  msg = "redundant self-assignment `"
+    ++ name
+    ++ "' = "
+    ++ name
+    ++ "` has no effect; loop state variables carry forward automatically";
+  d0 = set_primary_label(diag_warning(W_REDUNDANT_SELF_NEXT_ASSIGN, stmt_span, msg), msg);
+  d1 = diag_with_note(
+    d0,
+    "any loop variable not assigned on a reachable branch implicitly carries forward its prior-iteration"
+      ++ " value; branch field-set equality applies only to dot-exposed `.field` bindings",
+  );
+  d2 = push_verified_repair(d1, inputs.source, repair_remove_redundant_self_next_assign(stmt_span, name));
+  check_env_push_diag(env, d2)
+}

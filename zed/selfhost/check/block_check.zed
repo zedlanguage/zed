@@ -1,0 +1,145 @@
+//! Uniform four-form block value & effect checking (`design/03-02 §2.1`, `design/03-04 §4.4`,
+//! `design/03-05b`, `design/03-06 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/block_check.rs
+
+import check.block_check.analyze.{finish_uniform_block};
+
+import check.block_check.branches.{check_if_uniform_branches, check_match_uniform_branches};
+
+import check.block_check.branches_loop.{finish_for_uniform, finish_loop_uniform};
+
+import check.block_check.destruct.{finish_bind_stmt, note_bind_stmt, note_decl_bind};
+
+import check.block_check.post.{verify_unit_uniform_blocks};
+
+import check.block_check.post_slots.{BlockEffectSummary, block_effect_summary_empty};
+
+import check.block_check.prepass.{precollect_empty_callables};
+
+import check.block_check.types.{
+  BlockForm,
+  BlockTable,
+  CheckConfig,
+  E_BRANCH_BINDING_MISMATCH,
+  E_BRANCH_SHAPE_MISMATCH,
+  E_DEAD_EFFECTLESS_BLOCK,
+  E_EMPTY_BLOCK_VALUE,
+  E_MULTIPLE_BARE_EXPRESSIONS,
+  E_UNMASKED_BLOCK_BINDING,
+  block_table_branch_form_in,
+  block_table_new,
+  check_config_dot_assign,
+  dot_assign_active,
+};
+
+import check.block_check.unused_val.{check_unit_unused_values};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_new, resolved_view_empty};
+
+import intern.interner.{interner_new};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_alloc_expr, arena_new};
+
+import syntax.ast.dot_assign_arena.{arena_set_syntax_mode};
+
+import syntax.ast.expr.{ExprBlock};
+
+import syntax.ast.ids.{ExprId};
+
+/// Validates uniform four-form branch rules on a DAG-split `#if` join node and propagates its classified
+/// `BlockForm` and diverging status onto every enclosing trivial wrapper block.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [if_expr]: `if` expression handle.
+/// - [then_branch]: `then` branch expression handle.
+/// - [else_branch]: Optional `else` branch expression handle.
+/// - [wrapper_blocks]: Enclosing trivial wrapper block handles.
+/// - [pruned]: `#none` if both reachable, `true` if `else` pruned, `false` if `then` pruned.
+///
+/// ## Returns
+/// Pair `(updated_env, updated_tbl)`.
+finalize_staged_if_uniform(
+  env: CheckEnv,
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  if_expr: ExprId,
+  then_branch: ExprId,
+  else_branch: ExprId | #none,
+  wrapper_blocks: [ExprId],
+  pruned: bool | #none,
+) -> (CheckEnv, BlockTable) {
+  then_unreach = match pruned { false -> true, _ -> false };
+  else_unreach = match pruned { true -> true, _ -> false };
+  (e1, t1) = check_if_uniform_branches(
+    env,
+    tbl,
+    inputs,
+    if_expr,
+    then_branch,
+    else_branch,
+    then_unreach,
+    else_unreach,
+  );
+  form = block_table_branch_form_in(t1, inputs.ast, if_expr);
+  is_div = t1.diverging_exprs.contains(if_expr);
+  t2 = loop i {
+    initial .t = t1;
+    while i < wrapper_blocks.len;
+    blk = wrapper_blocks[i] else #outOfBounds -> -1;
+    t_a = t with { block_forms = t.block_forms.set(blk, form) };
+    t' = if is_div then t_a with { diverging_exprs = t_a.diverging_exprs.insert(blk) } else t_a;
+  }.t;
+  (e1, t2)
+}
+
+/// Smoke summary proving every submodule of `check.block_check` links and executes cleanly.
+///
+/// ## Fields
+/// - [dot_active]: `true` when `DotAssign` mode is detected.
+/// - [empty_form]: `true` when an empty `{}` block classifies as Form 0 `#empty`.
+/// - [dead_diags]: Diagnostic count after post-effect dead-block verification (`1`).
+/// - [code_count]: Number of exported block-check diagnostic codes (`6`).
+struct BlockCheckFacadeSummary { dot_active: bool, empty_form: bool, dead_diags: int, code_count: int }
+
+/// Runs a lightweight in-memory smoke pass across all `check.block_check` submodules.
+///
+/// ## Returns
+/// Populated [BlockCheckFacadeSummary].
+block_check_facade_smoke() -> BlockCheckFacadeSummary {
+  ar0 = arena_set_syntax_mode(arena_new(), #dotAssign);
+  (ar1, blk_id) = arena_alloc_expr(ar0, #block(ExprBlock(stmts: [], tail: #none)), span_synthetic());
+  inputs = CheckInputs(ast: ar1, resolved: resolved_view_empty(), interner: interner_new(), source: #none);
+  env0 = check_env_new();
+  tbl0 = precollect_empty_callables(block_table_new(), ar1, [], inputs.resolved, inputs.interner);
+  out = finish_uniform_block(env0, tbl0, inputs, blk_id, false, #none);
+  empty_form = match out.tbl.block_forms.get(blk_id) { #empty -> true, _ -> false };
+  eff: BlockEffectSummary = block_effect_summary_empty();
+  (env1, tbl1) = verify_unit_uniform_blocks(out.env, out.tbl, eff, inputs, []);
+  env2 = check_unit_unused_values(env1, tbl1, eff, inputs, []);
+  (_env3, _tbl3) = check_match_uniform_branches(env2, tbl1, inputs, blk_id, []);
+  (_tbl4, _ft) = finish_for_uniform(_tbl3, blk_id, blk_id, env2.arena.unit, env2.arena.unit);
+  _tbl5 = note_bind_stmt(note_decl_bind(_tbl4, inputs, 0, span_synthetic()), inputs, 0, span_synthetic());
+  _env4 = finish_bind_stmt(env2, _tbl5, inputs, [], #none, blk_id, env2.arena.unit, span_synthetic());
+  _cfg: CheckConfig = check_config_dot_assign();
+  _fl = finish_loop_uniform;
+  codes = [
+    E_EMPTY_BLOCK_VALUE,
+    E_DEAD_EFFECTLESS_BLOCK,
+    E_MULTIPLE_BARE_EXPRESSIONS,
+    E_UNMASKED_BLOCK_BINDING,
+    E_BRANCH_SHAPE_MISMATCH,
+    E_BRANCH_BINDING_MISMATCH,
+  ];
+  BlockCheckFacadeSummary(
+    dot_active: dot_assign_active(ar1),
+    empty_form:,
+    dead_diags: env2.diags.items.len,
+    code_count: codes.len,
+  )
+}

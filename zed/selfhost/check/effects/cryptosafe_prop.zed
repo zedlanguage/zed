@@ -1,0 +1,158 @@
+//! `$O(|AST|)` binding secret-dependence propagation backing `effects.cryptosafe_scan`.
+//!
+//! Mirrors: crates/zed-check/src/effects/cryptosafe.rs
+
+import check.effects.cryptosafe_bind.{CryptoScan};
+
+import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
+
+import check.s3_core.env.{ResolvedView, rv_expr_resolution};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Appends non-lambda children of [eid] onto [out].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [eid]: Expression handle.
+/// - [out]: Destination expression stack.
+///
+/// ## Returns
+/// Updated `[ExprId]`.
+push_non_lambda_children(ast: AstArena, eid: ExprId, out: [ExprId]) -> [ExprId] = match arena_expr(ast, eid) {
+  #none -> out,
+  #lambda(_) -> out,
+  #block(blk) -> {
+    o1 = match blk.tail { #none -> out, t -> out.push(t) };
+    loop i {
+      initial .acc = o1;
+      while i < blk.stmts.len;
+      acc' = push_stmt_body_exprs(ast, blk.stmts[i] else #outOfBounds -> 0, acc);
+    }.acc
+  },
+  other -> push_non_block_children(other, out),
+};
+
+/// Inserts reverse edge `src -> dst` into `def_rev_deps`.
+local add_rev_dep(deps: Map(int, [DefId]), src: DefId, dst: DefId) -> Map(int, [DefId]) {
+  empty_d: [DefId] = [];
+  cur = deps.get(src.raw) else #notFound -> empty_d;
+  deps.set(src.raw, cur.push(dst))
+}
+
+/// Walks one binding RHS subtree to wire reverse dependencies into `(deps, sdefs, visited)`.
+local walk_rhs_rev_deps(
+  ast: AstArena,
+  resolved: ResolvedView,
+  scan: CryptoScan,
+  rhs_owners: Map(int, [DefId]),
+  def_id: DefId,
+  rhs: ExprId,
+  deps0: Map(int, [DefId]),
+  sdefs0: Set(int),
+  vis0: Set(int),
+) -> (Map(int, [DefId]), Set(int), Set(int)) {
+  empty_d: [DefId] = [];
+  ee: [ExprId] = [];
+  sub = loop {
+    initial stack: [ExprId] = [rhs];
+    initial .d = deps0;
+    initial .sd = sdefs0;
+    initial .vis = vis0;
+    while stack.len > 0;
+    (srest, eid) = stack.pop() else #empty -> (ee, 0);
+    inners = if eid != rhs then (rhs_owners.get(eid) else #notFound -> empty_d) else empty_d;
+    if inners.len > 0 {
+      d' = loop j {
+        initial .dd = d;
+        while j < inners.len;
+        dd' = add_rev_dep(dd, inners[j] else #outOfBounds -> def_id, def_id);
+      }.dd;
+      stack' = srest;
+    } else if vis.contains(eid) {
+      stack' = srest;
+    } else {
+      vis' = vis.insert(eid);
+      sd' = if scan.direct_secret_exprs.contains(eid) then sd.insert(def_id.raw) else sd;
+      d' = match rv_expr_resolution(resolved, eid) {
+        #resSingle(used) -> add_rev_dep(d, used, def_id),
+        _ -> d,
+      };
+      stack' = push_non_lambda_children(ast, eid, srest);
+    };
+  };
+  (sub.d, sub.sd, sub.vis)
+}
+
+/// Propagates secret dependence across bindings in strictly `$O(|AST|)` time.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [scan]: Populated `CryptoScan`.
+///
+/// ## Returns
+/// Updated `CryptoScan` with closed `secret_defs`.
+propagate_secret_defs(ast: AstArena, resolved: ResolvedView, scan: CryptoScan) -> CryptoScan {
+  empty_d: [DefId] = [];
+  rhs_owners = loop i {
+    initial .m: Map(int, [DefId]) = Map();
+    while i < scan.bind_rhss.len;
+    (def_id, rhs) = scan.bind_rhss[i] else #outOfBounds -> (DefId(raw: 0), 0);
+    cur = m.get(rhs) else #notFound -> empty_d;
+    m' = m.set(rhs, cur.push(def_id));
+  }.m;
+  built = loop i {
+    initial .deps = scan.def_rev_deps;
+    initial .sdefs = scan.secret_defs;
+    initial visited: Set(int) = Set();
+    while i < scan.bind_rhss.len;
+    (def_id, rhs) = scan.bind_rhss[i] else #outOfBounds -> (DefId(raw: 0), 0);
+    owners = rhs_owners.get(rhs) else #notFound -> empty_d;
+    owner0 = if owners.len > 0 then (owners[0] else #outOfBounds -> def_id) else def_id;
+    if owners.len > 0 && owner0.raw != def_id.raw {
+      deps' = add_rev_dep(deps, owner0, def_id);
+    } else {
+      (d1, sd1, vis1) = walk_rhs_rev_deps(ast, resolved, scan, rhs_owners, def_id, rhs, deps, sdefs, visited);
+      deps' = d1;
+      sdefs' = sd1;
+      visited' = vis1;
+    };
+  };
+  init_q = loop i {
+    initial .q: [DefId] = [];
+    while i < resolved.defs.len;
+    q' = if built.sdefs.contains(i) then q.push(DefId(raw: i)) else q;
+  }.q;
+  init_q2 = loop i {
+    initial .q = init_q;
+    while i < scan.bind_rhss.len;
+    (def_id, _) = scan.bind_rhss[i] else #outOfBounds -> (DefId(raw: 0), 0);
+    q' = if built.sdefs.contains(def_id.raw) then q.push(def_id) else q;
+  }.q;
+  ed: [DefId] = [];
+  final_sd = loop {
+    initial q = init_q2;
+    initial .sd = built.sdefs;
+    while q.len > 0;
+    (qrest, d) = q.pop() else #empty -> (ed, DefId(raw: 0));
+    outs = built.deps.get(d.raw) else #notFound -> empty_d;
+    step = loop j {
+      initial .s = sd;
+      initial .nq = qrest;
+      while j < outs.len;
+      dep = outs[j] else #outOfBounds -> DefId(raw: 0);
+      if !s.contains(dep.raw) {
+        s' = s.insert(dep.raw);
+        nq' = nq.push(dep);
+      };
+    };
+    sd' = step.s;
+    q' = step.nq;
+  }.sd;
+  scan with { def_rev_deps = built.deps, secret_defs = final_sd }
+}

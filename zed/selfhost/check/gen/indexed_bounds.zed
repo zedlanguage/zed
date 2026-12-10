@@ -1,0 +1,304 @@
+//! 1D and multi-dimensional boundary coverage, causality enforcement, and self-read extraction helpers
+//! backing `check.gen.indexed_check` (`design/03-04 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-check/src/gen/indexed_bounds.rs
+
+import check.gen.boundary.{check_1d_boundary_coverage};
+
+import check.gen.boundary_expr.{push_expr_children};
+
+import check.gen.boundary_sym.{
+  SymBoundaryBox,
+  SymReadDemand,
+  check_sym_read_obligation,
+  extract_index_key_sym_interval,
+  extract_sym_endpoint,
+};
+
+import check.gen.boundary_types.{
+  Boundary1D,
+  BoundaryCoverageResult,
+  MultiDimObligation,
+  SelfRead1D,
+  SymAxisInterval,
+  SymEndpoint,
+  boundary_1d_range,
+};
+
+import check.gen.indexed_bounds_1d.{
+  classify_1d_self_read,
+  collect_1d_boundaries,
+  report_1d_boundary_collisions,
+};
+
+import check.gen.indexed_bounds_md.{check_indexed_def_multi_dim};
+
+import check.gen.indexed_bounds_md_scan.{piecewise_domain_to_sym_interval};
+
+import check.gen.state.{GenTable, IndexedDefState, encode_scope_key, gen_table_current_block};
+
+import check.gen.types.{E_GEN_MISSING_BOUNDARY, E_GEN_UNBOUNDED_LOOKBACK, emit_gen_error};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+/// Extracts lower endpoint of an open range key `lo..`.
+local extract_open_range_lo(inputs: CheckInputs, key: IndexKey) -> SymEndpoint | #none = match key {
+  #bound(b) -> match arena_expr(inputs.ast, b.iter) {
+    #range(r) -> extract_sym_endpoint(inputs.ast, inputs.interner, r.start),
+    _ -> #none,
+  },
+  #expr(_) -> #none,
+};
+
+/// Collects prior 1D piecewise family boxes in the active block scope.
+local collect_prior_1d_pieces(gen_tbl: GenTable, family: SymId) -> ([Boundary1D], [SymBoundaryBox]) {
+  scope_k = encode_scope_key(gen_table_current_block(gen_tbl));
+  match gen_tbl.family_pieces.get((scope_k, family.raw)) {
+    #notFound -> ([], []),
+    ps -> {
+      r = loop i {
+        initial .pc: [Boundary1D] = [];
+        initial .psym: [SymBoundaryBox] = [];
+        while i < ps.len;
+        (pc', psym') = match ps[i] {
+          #outOfBounds -> (pc, psym),
+          p -> if p.axes.len == 1 {
+            match p.axes[0] {
+              #outOfBounds -> (pc, psym),
+              d -> match piecewise_domain_to_sym_interval(d) {
+                #none -> (pc, psym),
+                iv -> {
+                  both_c = match iv.lo.sym { #none -> true, _ -> false }
+                    && match iv.hi.sym { #none -> true, _ -> false };
+                  pc1 = if both_c {
+                    pc.push(boundary_1d_range(iv.lo.off, iv.hi.off, span_synthetic()))
+                  } else { pc };
+                  (pc1, psym.push(SymBoundaryBox(axes: [iv], span: span_synthetic())))
+                },
+              },
+            }
+          } else { (pc, psym) },
+        };
+      };
+      (r.pc, r.psym)
+    },
+  }
+}
+
+/// Returns `true` when every 1D box in [bs] has constant endpoints.
+local all_sym_boxes_const(bs: [SymBoundaryBox]) -> bool = loop i {
+  initial .ok = true;
+  while ok && i < bs.len;
+  ok' = match bs[i] {
+    #outOfBounds -> true,
+    b -> match b.axes[0] {
+      #outOfBounds -> true,
+      a -> match a.lo.sym { #none -> true, _ -> false } && match a.hi.sym { #none -> true, _ -> false },
+    },
+  };
+}.ok;
+
+/// Visits one expression during iterative 1D self-read scanning.
+local step_scan_1d_expr(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  family: SymId,
+  eid: ExprId,
+  idx_var: SymId | #none,
+  dom_iv: SymAxisInterval | #none,
+  dom_lo: SymEndpoint | #none,
+  use_const_fast: bool,
+  sym_bounds: [SymBoundaryBox],
+  prior_sym: [SymBoundaryBox],
+  srest: [ExprId],
+  cr: [SelfRead1D],
+  sd: [SymReadDemand],
+) -> (CheckEnv, [ExprId], [SelfRead1D], [SymReadDemand]) = match arena_expr(inputs.ast, eid) {
+  #none -> (env, srest, cr, sd),
+  expr -> {
+    sp = match arena_expr_span(inputs.ast, eid) { #none -> span_synthetic(), s -> s };
+    match expr {
+      #index(ix) -> {
+        is_fam = match arena_expr(inputs.ast, ix.receiver) { #name(s) -> s.raw == family.raw, _ -> false };
+        if is_fam {
+          (en, cr1, sd1) = classify_1d_self_read(
+            env,
+            inputs,
+            family,
+            ix.index,
+            idx_var,
+            dom_iv,
+            dom_lo,
+            use_const_fast,
+            sp,
+            sym_bounds,
+            prior_sym,
+            cr,
+            sd,
+          );
+          (en, srest.push(ix.index), cr1, sd1)
+        } else { (env, push_expr_children(inputs.ast, expr, srest), cr, sd) }
+      },
+      #name(s) -> if s.raw == family.raw {
+        (
+          emit_gen_error(
+            env,
+            E_GEN_UNBOUNDED_LOOKBACK,
+            sp,
+            "unindexed self-reference in indexed definition is forbidden",
+          ),
+          srest,
+          cr,
+          sd,
+        )
+      } else { (env, srest, cr, sd) },
+      _ -> (env, push_expr_children(inputs.ast, expr, srest), cr, sd),
+    }
+  },
+};
+
+/// Iteratively scans 1D self-reads inside [root], returning `(env, const_reads, sym_demands)`.
+local scan_1d_self_reads(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  family: SymId,
+  root: ExprId,
+  idx_var: SymId | #none,
+  dom_iv: SymAxisInterval | #none,
+  dom_lo: SymEndpoint | #none,
+  use_const_fast: bool,
+  sym_bounds: [SymBoundaryBox],
+  prior_sym: [SymBoundaryBox],
+) -> (CheckEnv, [SelfRead1D], [SymReadDemand]) {
+  ee: [ExprId] = [];
+  scan = loop {
+    initial .e = env;
+    initial stack: [ExprId] = [root];
+    initial .cr: [SelfRead1D] = [];
+    initial .sd: [SymReadDemand] = [];
+    while stack.len > 0;
+    (srest, eid) = stack.pop() else #empty -> (ee, 0);
+    (e1, s1, cr1, sd1) = step_scan_1d_expr(
+      e,
+      inputs,
+      family,
+      eid,
+      idx_var,
+      dom_iv,
+      dom_lo,
+      use_const_fast,
+      sym_bounds,
+      prior_sym,
+      srest,
+      cr,
+      sd,
+    );
+    e' = e1;
+    stack' = s1;
+    cr' = cr1;
+    sd' = sd1;
+  };
+  (scan.e, scan.cr, scan.sd)
+}
+
+/// Checks 1D (`$O((R + B) \log B)` + symbolic UTVPI) or multi-dimensional boundaries for [state].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [state]: Active `IndexedDefState`.
+/// - [bound_keys]: Bound induction variable symbols.
+///
+/// ## Returns
+/// `(CheckEnv, BoundaryCoverageResult | #none, [MultiDimObligation])`.
+check_indexed_def_boundaries(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  state: IndexedDefState,
+  bound_keys: [SymId],
+) -> (CheckEnv, BoundaryCoverageResult | #none, [MultiDimObligation]) = if state.keys.len >= 2 {
+  (e1, obs) = check_indexed_def_multi_dim(env, gen_tbl, inputs, state, bound_keys);
+  (e1, #none, obs)
+} else {
+  idx_var: SymId | #none = if bound_keys.len > 0 { bound_keys[0] else #outOfBounds -> #none } else { #none };
+  dom_iv: SymAxisInterval | #none = if state.keys.len > 0 {
+    match state.keys[0] {
+      #outOfBounds -> #none,
+      k -> extract_index_key_sym_interval(inputs.ast, inputs.interner, k),
+    }
+  } else { #none };
+  dom_lo: SymEndpoint | #none = match dom_iv {
+    #none -> if state.keys.len > 0 {
+      match state.keys[0] { #outOfBounds -> #none, k -> extract_open_range_lo(inputs, k) }
+    } else { #none },
+    iv -> iv.lo,
+  };
+  (const_bounds, sym_bounds) = collect_1d_boundaries(inputs, state);
+  e1 = report_1d_boundary_collisions(env, inputs, state.name, dom_iv, const_bounds, sym_bounds);
+  if !state.self_recursive { (e1, check_1d_boundary_coverage([], []), []) } else {
+    (prior_const, prior_sym) = collect_prior_1d_pieces(gen_tbl, state.name);
+    all_const = const_bounds ++ prior_const;
+    use_const_fast = match dom_iv { #none -> false, iv -> match iv.lo.sym { #none -> true, _ -> false } }
+      && all_sym_boxes_const(sym_bounds)
+      && all_sym_boxes_const(prior_sym);
+    (e_sc, cr, sd) = scan_1d_self_reads(
+      e1,
+      inputs,
+      state.name,
+      state.value,
+      idx_var,
+      dom_iv,
+      dom_lo,
+      use_const_fast,
+      sym_bounds,
+      prior_sym,
+    );
+    cov = check_1d_boundary_coverage(all_const, cr);
+    name = interner_resolve(inputs.interner, state.name) else #none -> "?";
+    e2 = if cov.uncovered.len > 0 {
+      match cov.uncovered[0] {
+        #outOfBounds -> e_sc,
+        f -> emit_gen_error(
+          e_sc,
+          E_GEN_MISSING_BOUNDARY,
+          f.read.span,
+          "missing boundary for `" ++ name ++ "` at index `" ++ int_to_dec(f.witness) ++ "`",
+        ),
+      }
+    } else { e_sc };
+    e3 = loop i {
+      initial .e = e2;
+      while i < sd.len;
+      e' = match sd[i] {
+        #outOfBounds -> e,
+        dem -> {
+          ob = check_sym_read_obligation(sym_bounds, prior_sym, dem);
+          if !ob.discharged {
+            w = match ob.counterexample { #none -> -1, v -> v[0] else #outOfBounds -> -1 };
+            emit_gen_error(
+              e,
+              E_GEN_MISSING_BOUNDARY,
+              ob.span,
+              "missing boundary for `" ++ name ++ "` at index `" ++ int_to_dec(w) ++ "`",
+            )
+          } else { e }
+        },
+      };
+    }.e;
+    (e3, cov, [])
+  }
+};

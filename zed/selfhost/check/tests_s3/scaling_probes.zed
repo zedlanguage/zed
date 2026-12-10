@@ -1,0 +1,165 @@
+//! Scaling benchmark probe entrypoints for `gen` (`check_1d_boundary_*`, `check_piecewise_disjointness`) and
+//! `effects` (`compose_effect_sequence`, `plan_adjacent_write_coalescing`, `check_dce_*`).
+//!
+//! Mirrors: crates/zed-check/src/gen/boundary.rs
+
+import check.effects.idempotent.{compose_effect_sequence, effect_op_write};
+
+import check.effects.idempotent_compose.{EffectOpNode, IdempotentWriteSummary};
+
+import check.effects.idempotent_ops.{check_dce_cannot_elide_idempotent_write};
+
+import check.effects.idempotent_plan.{CoalesceStep, plan_adjacent_write_coalescing};
+
+import check.gen.boundary.{check_1d_boundary_collisions, check_1d_boundary_coverage};
+
+import check.gen.boundary_types.{Boundary1D, PiecewiseDomain, SelfRead1D};
+
+import check.gen.disjoint.{check_piecewise_disjointness};
+
+import hash.digest.{digest_from_bytes};
+
+import span.types.{span_synthetic};
+
+/// Fixture holding `n` disjoint 1D boundary intervals and `n` covered self-reads.
+///
+/// ## Fields
+/// - [bounds]: Disjoint boundary intervals.
+/// - [reads]: Self-read intervals covered by [bounds].
+struct BoundaryFixture { bounds: [Boundary1D], reads: [SelfRead1D] }
+
+/// Builds a [BoundaryFixture] of size [n] outside the measured closure.
+///
+/// ## Params
+/// - [n]: Number of intervals.
+///
+/// ## Returns
+/// Populated [BoundaryFixture].
+bench_mk_bounds(n: int) -> BoundaryFixture {
+  sp = span_synthetic();
+  res = loop i {
+    initial .bs: [Boundary1D] = [];
+    initial .rs: [SelfRead1D] = [];
+    while i < n;
+    lo = i * 4;
+    bs' = bs.push(Boundary1D(lo:, hi: lo + 2, span: sp));
+    rs' = rs.push(SelfRead1D(lo:, hi: lo + 2, span: sp, reason: #explicitRead));
+  };
+  BoundaryFixture(bounds: res.bs, reads: res.rs)
+}
+
+/// Measures `check_1d_boundary_collisions` + `check_1d_boundary_coverage` on [f].
+///
+/// ## Params
+/// - [f]: Pre-built [BoundaryFixture].
+///
+/// ## Returns
+/// Number of clean intervals (`f.bounds.len`).
+probe_boundary_1d(f: BoundaryFixture) -> int {
+  cols = check_1d_boundary_collisions(f.bounds);
+  cov = check_1d_boundary_coverage(f.bounds, f.reads);
+  f.bounds.len - cols.len - cov.uncovered.len
+}
+
+/// Builds `n` disjoint interval writers outside the measured closure.
+///
+/// ## Params
+/// - [n]: Number of interval writers.
+///
+/// ## Returns
+/// Disjoint `[PiecewiseDomain]` array.
+bench_mk_pieces(n: int) -> [PiecewiseDomain] {
+  sp = span_synthetic();
+  loop i {
+    initial .out: [PiecewiseDomain] = [];
+    while i < n;
+    lo = i * 3;
+    out' = out.push(#interval(lo, lo + 1, sp, #none));
+  }.out
+}
+
+/// Measures `$O(n \log n)` `check_piecewise_disjointness` on [ps].
+///
+/// ## Params
+/// - [ps]: Pre-built disjoint `[PiecewiseDomain]` array.
+///
+/// ## Returns
+/// `ps.len` when disjoint, `-1` otherwise.
+probe_disjoint(ps: [PiecewiseDomain]) -> int = match check_piecewise_disjointness(ps, false) {
+  #disjoint -> ps.len,
+  _ -> -1,
+};
+
+/// Fixture holding `n` disjoint-key idempotent writes and coalescing steps.
+///
+/// ## Fields
+/// - [ops]: Effect op nodes.
+/// - [steps]: Coalescing steps.
+struct EffectFixture { ops: [EffectOpNode], steps: [CoalesceStep] }
+
+/// Builds an [EffectFixture] of size [n] outside the measured closure.
+///
+/// ## Params
+/// - [n]: Number of disjoint writes.
+///
+/// ## Returns
+/// Populated [EffectFixture].
+bench_mk_effects(n: int) -> EffectFixture {
+  sp = span_synthetic();
+  d0 = digest_from_bytes([1, 2, 3, 4]);
+  res = loop i {
+    initial .ops: [EffectOpNode] = [];
+    initial .steps: [CoalesceStep] = [];
+    while i < n;
+    w = effect_op_write("kv.put", 1, i + 1, true, sp) with {
+      arg_digest = d0,
+      has_distinct_keys_proof = true,
+    };
+    ops' = ops.push(w);
+    steps' = steps.push(CoalesceStep(op: w, arg_digest: d0, is_barrier: false));
+  };
+  EffectFixture(ops: res.ops, steps: res.steps)
+}
+
+/// Measures `$O(n)` `compose_effect_sequence` + `plan_adjacent_write_coalescing` on [f].
+///
+/// ## Params
+/// - [f]: Pre-built [EffectFixture].
+///
+/// ## Returns
+/// Count of processed coalescing steps when idempotent, `-1` otherwise.
+probe_effects_linear(f: EffectFixture) -> int {
+  sum = compose_effect_sequence(f.ops);
+  coal = plan_adjacent_write_coalescing(f.steps);
+  if sum.idempotent_write then coal.kept_indices.len + coal.coalesced_indices.len else -1
+}
+
+/// Builds an `IdempotentWriteSummary` from `n` disjoint writes outside the measured closure.
+///
+/// ## Params
+/// - [n]: Number of writes.
+///
+/// ## Returns
+/// Composed `IdempotentWriteSummary`.
+bench_mk_summary(n: int) -> IdempotentWriteSummary {
+  sp = span_synthetic();
+  ops = loop i {
+    initial .out: [EffectOpNode] = [];
+    while i < n;
+    w = effect_op_write("kv.put", 1, i + 1, true, sp) with { has_distinct_keys_proof = true };
+    out' = out.push(w);
+  }.out;
+  compose_effect_sequence(ops)
+}
+
+/// `O(1)` zero-allocation DCE decision probe on pre-computed [s].
+///
+/// ## Params
+/// - [s]: Pre-built `IdempotentWriteSummary`.
+///
+/// ## Returns
+/// `1` for `#keepEffectful`, `0` for `#elidePure`.
+probe_dce_const(s: IdempotentWriteSummary) -> int = match check_dce_cannot_elide_idempotent_write(s) {
+  #keepEffectful -> 1,
+  #elidePure -> 0,
+};

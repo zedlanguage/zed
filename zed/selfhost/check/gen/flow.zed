@@ -1,0 +1,481 @@
+//! Iterative intra-step dataflow scanner for `loop` and `for` bodies (`design/03-04 §4.1–§4.4`).
+//!
+//! Mirrors: crates/zed-check/src/gen/flow.rs
+
+import check.gen.checkpoint.{BindingNodeInput, BreakNodeInput};
+
+import check.gen.flow_expr.{scan_expr};
+
+import check.gen.flow_types.{CondFrame, FlowScanCtx, LoopFlowAnalysis, ReadOwner, ScanTask, loop_flow_new};
+
+import check.s3_core.lit_eval.{sort_dedup_ints};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen.{LoopSyntaxSummary, is_primed_name, primed_base_name};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Updates `xs[idx]` in place (`RC=1` safe) by pushing `v`.
+local push_last_bucket(xs: [[int]], v: int) -> [[int]] = if xs.len == 0 { xs } else {
+  idx = xs.len - 1;
+  er: [int] = [];
+  row = (xs[idx] else #outOfBounds -> er).push(v);
+  xs.set(idx, row) else #outOfBounds -> []
+};
+
+/// Applies shadow increment/decrement onto [shadowed].
+local apply_shadow_delta(shadowed: Map(int, int), names: [SymId], add: bool) -> Map(int, int) = loop i {
+  initial .sh = shadowed;
+  while i < names.len;
+  s = (names[i] else #outOfBounds -> SymId(raw: -1)).raw;
+  cur = sh.get(s) else #notFound -> 0;
+  nxt = if add { cur + 1 } else if cur > 0 { cur - 1 } else { 0 };
+  sh' = sh.set(s, nxt);
+}.sh;
+
+/// Classifies the ownership of a binding target list.
+local classify_bind_owner(
+  ctx: FlowScanCtx,
+  targets: [BindTarget],
+  top_level: bool,
+  binding_index: Map(int, int),
+) -> ReadOwner = if targets.len == 1 {
+  match targets[0] {
+    #outOfBounds -> #general,
+    #name(sym) -> match is_primed_name(ctx.interner, sym) {
+      #none -> match primed_base_name(ctx.interner, sym) {
+        #none -> if top_level {
+          match binding_index.get(sym.raw) { #notFound -> #general, idx -> #stepLocal(idx) }
+        } else { #general },
+        _ -> #primedUpdate(#none),
+      },
+      base -> #primedUpdate(base),
+    },
+    _ -> #general,
+  }
+} else { #general };
+
+/// Pushes an `IndexKey` scan task onto [tasks].
+local push_key_scan(key: IndexKey, owner: ReadOwner, tasks: [ScanTask]) -> [ScanTask] = match key {
+  #bound(b) -> tasks.push(#expr(b.iter, owner, false)),
+  #expr(e) -> tasks.push(#expr(e.expr, owner, false)),
+};
+
+/// Schedules an indexed definition's boundaries, value, and keys onto [tasks].
+local push_indexed_scan(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  owner: ReadOwner,
+  tasks: [ScanTask],
+) -> [ScanTask] {
+  t1 = loop {
+    initial i = boundaries.len;
+    initial .ts = tasks;
+    while i > 0;
+    ni = i - 1;
+    ts' = match boundaries[ni] {
+      #outOfBounds -> ts,
+      b -> {
+        ta = ts.push(#expr(b.value, owner, false));
+        loop {
+          initial j = b.keys.len;
+          initial .tt = ta;
+          while j > 0;
+          nj = j - 1;
+          tt' = match b.keys[nj] { #outOfBounds -> tt, k -> push_key_scan(k, owner, tt) };
+          j' = nj;
+        }.tt
+      },
+    };
+    i' = ni;
+  }.ts;
+  t2 = t1.push(#expr(value, owner, false));
+  loop {
+    initial i = keys.len;
+    initial .ts = t2;
+    while i > 0;
+    ni = i - 1;
+    ts' = match keys[ni] { #outOfBounds -> ts, k -> push_key_scan(k, owner, ts) };
+    i' = ni;
+  }.ts
+}
+
+/// Scans a push/emit-with-target statement, flagging unprimed keyed pushes inside `loop`.
+local scan_push_stmt(
+  ctx: FlowScanCtx,
+  target: PushTarget,
+  value: ExprId,
+  span: Span,
+  nested_owner: ReadOwner | #none,
+  tasks: [ScanTask],
+  out: LoopFlowAnalysis,
+) -> ([ScanTask], LoopFlowAnalysis) {
+  no_port = match target.port { #none -> true, _ -> false };
+  (owner, out1) = match nested_owner {
+    #none -> if target.path.len == 1 && no_port {
+      sym = target.path[0] else #outOfBounds -> SymId(raw: -1);
+      match is_primed_name(ctx.interner, sym) {
+        #none -> if ctx.is_loop
+          && target.keys.len > 0
+          && match primed_base_name(ctx.interner, sym) { #none -> true, _ -> false } {
+          (#general, out with { unprimed_loop_pushes = out.unprimed_loop_pushes.push((sym, span)) })
+        } else { (#general, out) },
+        base -> (#primedUpdate(base), out),
+      }
+    } else { (#general, out) },
+    no -> (no, out),
+  };
+  t1 = tasks.push(#expr(value, owner, false));
+  t2 = loop {
+    initial i = target.keys.len;
+    initial .ts = t1;
+    while i > 0;
+    ni = i - 1;
+    ts' = ts.push(#expr(target.keys[ni] else #outOfBounds -> 0, owner, false));
+    i' = ni;
+  }.ts;
+  (t2, out1)
+}
+
+/// Scans a block-local `Stmt::Decl` statement.
+local scan_local_decl(
+  ctx: FlowScanCtx,
+  raw_did: DeclId,
+  top_level: bool,
+  nested_owner: ReadOwner | #none,
+  tasks: [ScanTask],
+  out: LoopFlowAnalysis,
+) -> [ScanTask] {
+  did = loop {
+    initial .d = raw_did;
+    initial done = false;
+    while !done;
+    match arena_decl(ctx.arena, d) {
+      #annotated(an) -> {
+        d' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.d;
+  match arena_decl(ctx.arena, did) {
+    #bind(b) -> {
+      owner = match nested_owner {
+        #none -> classify_bind_owner(ctx, b.targets, top_level, out.binding_index),
+        no -> no,
+      };
+      tasks.push(#expr(b.value, owner, false))
+    },
+    #indexedDef(id) -> {
+      owner = match nested_owner {
+        #none -> classify_bind_owner(ctx, [#name(id.name)], top_level, out.binding_index),
+        no -> no,
+      };
+      push_indexed_scan(id.keys, id.value, id.boundaries, owner, tasks)
+    },
+    #expr(e) -> tasks.push(#expr(e, match nested_owner { #none -> #general, no -> no }, false)),
+    #push(p) -> tasks.push(#expr(p.value, match nested_owner { #none -> #general, no -> no }, false)),
+    _ -> tasks,
+  }
+}
+
+/// Records one `break;` node into `out.break_dag` and updates active depth/head buckets.
+local record_break_stmt(
+  sid: StmtId,
+  span: Span,
+  cond_stack: [CondFrame],
+  cond_breaks: [[int]],
+  head_breaks: [[int]],
+  out: LoopFlowAnalysis,
+) -> ([[int]], [[int]], LoopFlowAnalysis) {
+  b_idx = out.break_dag.breaks.len;
+  acc = loop i {
+    initial .rb: [int] = [];
+    initial .bd: [int] = [];
+    initial .cb: [int] = [];
+    initial .pr = false;
+    while i < cond_stack.len;
+    (rb', bd', cb', pr') = match cond_stack[i] {
+      #outOfBounds -> (rb, bd, cb, pr),
+      fr -> (
+        rb ++ fr.binds,
+        bd ++ fr.prior_breaks,
+        match fr.cond_bind { #none -> cb, c -> cb.push(c) },
+        pr || fr.primed,
+      ),
+    };
+  };
+  node = BreakNodeInput(
+    stmt: sid,
+    span:,
+    direct_reach_bindings: sort_dedup_ints(acc.rb),
+    direct_break_deps: sort_dedup_ints(acc.bd),
+    cond_bindings: sort_dedup_ints(acc.cb),
+    direct_reads_primed: acc.pr,
+  );
+  out1 = out with { break_dag = out.break_dag with { breaks = out.break_dag.breaks.push(node) } };
+  (push_last_bucket(cond_breaks, b_idx), push_last_bucket(head_breaks, b_idx), out1)
+}
+
+/// Pushes expression list [es] in reverse onto [tasks] under [owner].
+local push_owner_exprs(es: [ExprId], owner: ReadOwner, tasks: [ScanTask]) -> [ScanTask] = loop {
+  initial i = es.len;
+  initial .ts = tasks;
+  while i > 0;
+  ni = i - 1;
+  ts' = ts.push(#expr(es[ni] else #outOfBounds -> 0, owner, false));
+  i' = ni;
+}.ts;
+
+/// Scans one statement [sid] inside a loop body.
+local scan_stmt(
+  ctx: FlowScanCtx,
+  sid: StmtId,
+  top_level: bool,
+  nested_owner: ReadOwner | #none,
+  cond_stack: [CondFrame],
+  cond_breaks: [[int]],
+  head_breaks: [[int]],
+  tasks: [ScanTask],
+  out: LoopFlowAnalysis,
+) -> ([[int]], [[int]], [ScanTask], LoopFlowAnalysis) = match arena_stmt(ctx.arena, sid) {
+  #none -> (cond_breaks, head_breaks, tasks, out),
+  stmt -> {
+    span = match arena_stmt_span(ctx.arena, sid) { #none -> span_synthetic(), s -> s };
+    in_nested = match nested_owner { #none -> false, _ -> true };
+    gen_ow = match nested_owner { #none -> #general, no -> no };
+    match stmt {
+      #bind(b) -> {
+        owner = match nested_owner {
+          #none -> classify_bind_owner(ctx, b.targets, top_level, out.binding_index),
+          no -> no,
+        };
+        (cond_breaks, head_breaks, tasks.push(#expr(b.value, owner, false)), out)
+      },
+      #initial(ini) -> match nested_owner {
+        #none -> (cond_breaks, head_breaks, tasks, out),
+        no -> (cond_breaks, head_breaks, tasks.push(#expr(ini.value, no, false)), out),
+      },
+      #while(cond) -> (
+        cond_breaks,
+        head_breaks,
+        tasks.push(#expr(cond, match nested_owner { #none -> #whileGuard, no -> no }, false)),
+        out,
+      ),
+      #until(cond) -> (
+        cond_breaks,
+        head_breaks,
+        tasks.push(#expr(cond, match nested_owner { #none -> #untilGuard, no -> no }, !in_nested)),
+        out,
+      ),
+      #break -> if in_nested { (cond_breaks, head_breaks, tasks, out) } else {
+        (cb1, hb1, o1) = record_break_stmt(sid, span, cond_stack, cond_breaks, head_breaks, out);
+        (cb1, hb1, tasks, o1)
+      },
+      #push(p) -> {
+        (t1, o1) = scan_push_stmt(ctx, p.target, p.value, span, nested_owner, tasks, out);
+        (cond_breaks, head_breaks, t1, o1)
+      },
+      #emit(em) -> match em.target {
+        #none -> (cond_breaks, head_breaks, tasks.push(#expr(em.value, gen_ow, false)), out),
+        t -> {
+          (t1, o1) = scan_push_stmt(ctx, t, em.value, span, nested_owner, tasks, out);
+          (cond_breaks, head_breaks, t1, o1)
+        },
+      },
+      #indexedDef(id) -> {
+        owner = match nested_owner {
+          #none -> classify_bind_owner(ctx, [#name(id.name)], top_level, out.binding_index),
+          no -> no,
+        };
+        (cond_breaks, head_breaks, push_indexed_scan(id.keys, id.value, id.boundaries, owner, tasks), out)
+      },
+      #expr(e) -> (cond_breaks, head_breaks, tasks.push(#expr(e, gen_ow, false)), out),
+      #return(es) -> (cond_breaks, head_breaks, push_owner_exprs(es, gen_ow, tasks), out),
+      #decl(did) -> (
+        cond_breaks,
+        head_breaks,
+        scan_local_decl(ctx, did, top_level, nested_owner, tasks, out),
+        out,
+      ),
+      #error -> (cond_breaks, head_breaks, tasks, out),
+    }
+  },
+};
+
+/// Seeds initial `LoopFlowAnalysis`, `FlowScanCtx`, and root worklist tasks for [analyze_loop_flow].
+local seed_loop_flow(
+  arena: AstArena,
+  interner: StringInterner,
+  summary: LoopSyntaxSummary,
+  body: ExprId,
+  loop_name: SymId | #none,
+  is_loop: bool,
+) -> (FlowScanCtx, LoopFlowAnalysis, [ScanTask]) {
+  gen_set = loop i {
+    initial .s: Set(int) = Set();
+    while i < summary.gen_vars.len;
+    s' = s.insert((summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1)).raw);
+  }.s;
+  out0 = loop idx {
+    initial .o = loop_flow_new();
+    while idx < summary.step_locals.len;
+    o' = match summary.step_locals[idx] {
+      #outOfBounds -> o,
+      sl -> o with {
+        binding_index = o.binding_index.set(sl.name.raw, idx),
+        break_dag = o.break_dag with {
+          bindings = o.break_dag.bindings.push(
+            BindingNodeInput(
+              name: sl.name,
+              stmt: sl.stmt,
+              deps: [],
+              reads_gen_or_frames: false,
+              reads_primed: false,
+            ),
+          ),
+        },
+      },
+    };
+  }.o;
+  init_tasks: [ScanTask] = match arena_expr(arena, body) {
+    #none -> [],
+    #block(blk) -> {
+      t0: [ScanTask] = match blk.tail { #none -> [], t -> [#expr(t, #general, false)] };
+      loop {
+        initial i = blk.stmts.len;
+        initial .ts = t0;
+        while i > 0;
+        ni = i - 1;
+        ts' = ts.push(#stmt(blk.stmts[ni] else #outOfBounds -> 0, true));
+        i' = ni;
+      }.ts
+    },
+    _ -> [#expr(body, #general, false)],
+  };
+  (FlowScanCtx(arena:, interner:, gen_set:, loop_name:, is_loop:), out0, init_tasks)
+}
+
+/// Iteratively scans a `loop` or `for` body to construct `LoopFlowAnalysis`.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [summary]: Normalized `LoopSyntaxSummary`.
+/// - [body]: Loop body expression handle.
+/// - [loop_name]: Optional enclosing loop binding name.
+/// - [is_loop]: `true` for `loop`, `false` for `for`.
+///
+/// ## Returns
+/// Populated `LoopFlowAnalysis`. Merges popped `head_breaks` bucket into enclosing bucket and pushes [fr0]
+/// onto `cond_stack`.
+local push_cond_frame(
+  fr0: CondFrame,
+  cond_stack: [CondFrame],
+  cond_breaks: [[int]],
+  head_breaks: [[int]],
+) -> ([CondFrame], [[int]], [[int]]) {
+  eb: [[int]] = [];
+  ei: [int] = [];
+  pb0 = if cond_breaks.len > 0 { cond_breaks[cond_breaks.len - 1] else #outOfBounds -> ei } else { ei };
+  (hb1, hb_top) = head_breaks.pop() else #empty -> (eb, ei);
+  hb2 = if hb1.len > 0 && hb_top.len > 0 {
+    idx = hb1.len - 1;
+    hb1.set(idx, (hb1[idx] else #outOfBounds -> ei) ++ hb_top) else #outOfBounds -> []
+  } else { hb1 };
+  (cond_stack.push(fr0 with { prior_breaks = pb0 ++ hb_top }), cond_breaks.push(ei), hb2)
+}
+
+/// Iteratively scans a `loop` or `for` body to construct `LoopFlowAnalysis`.
+analyze_loop_flow(
+  arena: AstArena,
+  interner: StringInterner,
+  summary: LoopSyntaxSummary,
+  body: ExprId,
+  loop_name: SymId | #none,
+  is_loop: bool,
+) -> LoopFlowAnalysis {
+  (ctx, out0, init_tasks) = seed_loop_flow(arena, interner, summary, body, loop_name, is_loop);
+  et: [ScanTask] = [];
+  ef: [CondFrame] = [];
+  eb: [[int]] = [];
+  eo: [ReadOwner] = [];
+  ei: [int] = [];
+  dflt_cf = CondFrame(binds: [], prior_breaks: [], cond_bind: #none, primed: false);
+  loop {
+    initial tasks = init_tasks;
+    initial cond_stack: [CondFrame] = [];
+    initial cond_breaks: [[int]] = [];
+    initial head_breaks: [[int]] = [];
+    initial nested_owners: [ReadOwner] = [];
+    initial shadowed: Map(int, int) = Map();
+    initial .out = out0;
+    while tasks.len > 0;
+    (trest, task) = tasks.pop() else #empty -> (et, #popCond);
+    match task {
+      #beginHeadCond -> {
+        head_breaks' = head_breaks.push(ei);
+        tasks' = trest;
+      },
+      #pushCond(fr0) -> {
+        (cs1, cb1, hb1) = push_cond_frame(fr0, cond_stack, cond_breaks, head_breaks);
+        cond_stack' = cs1;
+        cond_breaks' = cb1;
+        head_breaks' = hb1;
+        tasks' = trest;
+      },
+      #popCond -> {
+        (cs1, _) = cond_stack.pop() else #empty -> (ef, dflt_cf);
+        (cb1, _) = cond_breaks.pop() else #empty -> (eb, ei);
+        cond_stack' = cs1;
+        cond_breaks' = cb1;
+        tasks' = trest;
+      },
+      #pushNested(ow) -> {
+        nested_owners' = nested_owners.push(ow);
+        tasks' = trest;
+      },
+      #popNested -> {
+        (no1, _) = nested_owners.pop() else #empty -> (eo, #general);
+        nested_owners' = no1;
+        tasks' = trest;
+      },
+      #pushShadow(ns) -> {
+        shadowed' = apply_shadow_delta(shadowed, ns, true);
+        tasks' = trest;
+      },
+      #popShadow(ns) -> {
+        shadowed' = apply_shadow_delta(shadowed, ns, false);
+        tasks' = trest;
+      },
+      #stmt(sid, tl) -> {
+        no: ReadOwner | #none = if nested_owners.len > 0 {
+          nested_owners[nested_owners.len - 1] else #outOfBounds -> #none
+        } else { #none };
+        (cb1, hb1, t1, o1) = scan_stmt(ctx, sid, tl, no, cond_stack, cond_breaks, head_breaks, trest, out);
+        cond_breaks' = cb1;
+        head_breaks' = hb1;
+        tasks' = t1;
+        out' = o1;
+      },
+      #expr(eid, ow, iu) -> {
+        (t1, o1) = scan_expr(ctx, eid, ow, iu, shadowed, trest, out);
+        tasks' = t1;
+        out' = o1;
+      },
+    };
+  }.out
+}

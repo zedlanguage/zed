@@ -1,0 +1,387 @@
+//! Iterative AST constant-integer, range-interval, and relative-offset classifiers backing
+//! `check.gen.boundary` and generation checkers (`design/03-04 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-check/src/gen/boundary_expr.rs
+
+import check.gen.boundary_walk.{expr_mentions_sym_impl, push_expr_children_impl};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
+
+import check.s3_core.lit_eval.{parse_int_lexeme};
+
+import domains.interval.{iv_hi, iv_lo};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+/// Classification of an index expression relative to a loop/family index variable.
+///
+/// ## Variants
+/// - [#negativeLookback]: Constant negative lookback `idx - k` (`k >= 1`).
+/// - [#boundedDynamicLookback]: Dynamic lookback `idx - k` with proved `k : int[1..=upper]`.
+/// - [#zeroOffset]: Same-step or zero-offset self-read `idx`.
+/// - [#forwardRead]: Forbidden forward self-read `idx + k` (`k >= 1`).
+/// - [#constant]: Constant absolute index (e.g. `0`, `-1`).
+/// - [#unboundedLookback]: Unbounded data-dependent offset.
+/// - [#unrelated]: Unrelated expression not mentioning the index variable.
+type RelativeOffset = #negativeLookback(int)
+  | #boundedDynamicLookback(int)
+  | #zeroOffset
+  | #forwardRead(int)
+  | #constant(int)
+  | #unboundedLookback
+  | #unrelated;
+
+/// Worklist op for iterative constant `i64` extraction.
+local type ConstEvalOp = #eval(ExprId) | #neg | #add | #sub;
+
+/// Signed 64-bit bounds for exact `i64` parity.
+local I64_MAX = 9223372036854775807;
+
+/// Minimum signed 64-bit integer bound.
+local I64_MIN = -9223372036854775807 - 1;
+
+/// Returns `true` when [v] fits in signed 64-bit range.
+local fits_i64(v: int) -> bool = v >= I64_MIN && v <= I64_MAX;
+
+/// Evaluates one `#eval(id)` step onto `(ops, vals, ok)`.
+local step_const_eval(
+  arena: AstArena,
+  interner: StringInterner,
+  id: ExprId,
+  orest: [ConstEvalOp],
+  vals: [int],
+) -> ([ConstEvalOp], [int], bool) = match arena_expr(arena, id) {
+  #int(sym) -> match interner_resolve(interner, sym) {
+    #none -> (orest, vals, false),
+    raw -> match parse_int_lexeme(raw) {
+      #none -> (orest, vals, false),
+      v -> if fits_i64(v) then (orest, vals.push(v), true) else (orest, vals, false),
+    },
+  },
+  #unary(u) -> match u.op {
+    #neg -> (orest.push(#neg).push(#eval(u.operand)), vals, true),
+    #not -> (orest, vals, false),
+  },
+  #binary(b) -> match b.op {
+    #add -> (orest.push(#add).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    #sub -> (orest.push(#sub).push(#eval(b.rhs)).push(#eval(b.lhs)), vals, true),
+    _ -> (orest, vals, false),
+  },
+  _ -> (orest, vals, false),
+};
+
+/// Extracts a compile-time constant signed 64-bit integer from literals, unary `-`, and `+`/`-` iteratively.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [root]: Expression handle.
+///
+/// ## Returns
+/// Exact `i64`-bounded integer or `#none`.
+extract_const_i64(arena: AstArena, interner: StringInterner, root: ExprId) -> int | #none {
+  eo: [ConstEvalOp] = [];
+  ei: [int] = [];
+  res = loop {
+    initial ops: [ConstEvalOp] = [#eval(root)];
+    initial .vals: [int] = [];
+    initial .ok = true;
+    while ok && ops.len > 0;
+    (orest, op) = ops.pop() else #empty -> (eo, #neg);
+    match op {
+      #eval(id) -> {
+        (o1, v1, ok1) = step_const_eval(arena, interner, id, orest, vals);
+        ops' = o1;
+        vals' = v1;
+        ok' = ok1;
+      },
+      #neg -> {
+        (vr, v) = vals.pop() else #empty -> (ei, 0);
+        nv = 0 - v;
+        ops' = orest;
+        if fits_i64(nv) {
+          vals' = vr.push(nv);
+        } else {
+          ok' = false;
+        };
+      },
+      #add -> {
+        (v1, rhs) = vals.pop() else #empty -> (ei, 0);
+        (v2, lhs) = v1.pop() else #empty -> (ei, 0);
+        s = lhs + rhs;
+        ops' = orest;
+        if fits_i64(s) {
+          vals' = v2.push(s);
+        } else {
+          ok' = false;
+        };
+      },
+      #sub -> {
+        (v1, rhs) = vals.pop() else #empty -> (ei, 0);
+        (v2, lhs) = v1.pop() else #empty -> (ei, 0);
+        d = lhs - rhs;
+        ops' = orest;
+        if fits_i64(d) {
+          vals' = v2.push(d);
+        } else {
+          ok' = false;
+        };
+      },
+    };
+  };
+  if res.ok && res.vals.len == 1 { res.vals[0] else #outOfBounds -> #none } else { #none }
+}
+
+/// Extracts a constant inclusive integer interval `(lo, hi)` from a `Range` expression.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [expr]: Range expression handle.
+///
+/// ## Returns
+/// `(lo, hi)` or `#none`.
+extract_const_range_interval(arena: AstArena, interner: StringInterner, expr: ExprId) -> (int, int)
+  | #none = match arena_expr(arena, expr) {
+  #range(r) -> match r.end {
+    #none -> #none,
+    end_e -> match extract_const_i64(arena, interner, r.start) {
+      #none -> #none,
+      lo -> match extract_const_i64(arena, interner, end_e) {
+        #none -> #none,
+        raw_hi -> match r.kind {
+          #below -> if fits_i64(raw_hi - 1) then (lo, raw_hi - 1) else #none,
+          #through -> (lo, raw_hi),
+          #open -> #none,
+        },
+      },
+    },
+  },
+  _ -> #none,
+};
+
+/// Extracts a constant inclusive 1D interval `(lo, hi)` from an `IndexKey`.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [key]: Index key.
+///
+/// ## Returns
+/// `(lo, hi)` or `#none`.
+extract_index_key_const_interval(arena: AstArena, interner: StringInterner, key: IndexKey) -> (int, int)
+  | #none = match key {
+  #expr(e) -> match extract_const_i64(arena, interner, e.expr) { #none -> #none, pt -> (pt, pt) },
+  #bound(b) -> extract_const_range_interval(arena, interner, b.iter),
+};
+
+/// Extracts a constant starting bound `lo` from an `IndexKey` even when upper bound is symbolic.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [key]: Index key.
+///
+/// ## Returns
+/// Constant lower bound or `#none`.
+extract_index_key_start_const(arena: AstArena, interner: StringInterner, key: IndexKey) -> int
+  | #none = match key {
+  #expr(e) -> extract_const_i64(arena, interner, e.expr),
+  #bound(b) -> match arena_expr(arena, b.iter) {
+    #range(r) -> extract_const_i64(arena, interner, r.start),
+    _ -> #none,
+  },
+};
+
+/// Pushes direct child expressions of [expr] onto [stack] (excluding nested Loop/Lambda).
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [expr]: AST `Expr` node.
+/// - [stack]: Destination worklist stack.
+///
+/// ## Returns
+/// Updated `[ExprId]`.
+push_expr_children(arena: AstArena, expr: Expr, stack: [ExprId]) -> [ExprId] = push_expr_children_impl(
+  arena,
+  expr,
+  stack,
+);
+
+/// Iteratively checks whether [root] mentions identifier [target] anywhere inside it.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [root]: Expression handle.
+/// - [target]: Target symbol.
+///
+/// ## Returns
+/// `true` iff [target] occurs in [root].
+expr_mentions_sym(arena: AstArena, root: ExprId, target: SymId) -> bool = expr_mentions_sym_impl(
+  arena,
+  root,
+  target,
+);
+
+/// Classifies `lhs + rhs` relative to [iv].
+local classify_add_offset(
+  arena: AstArena,
+  interner: StringInterner,
+  lhs: ExprId,
+  rhs: ExprId,
+  iv: SymId,
+) -> RelativeOffset {
+  lhs_is = match arena_expr(arena, lhs) { #name(s) -> s.raw == iv.raw, _ -> false };
+  rhs_is = match arena_expr(arena, rhs) { #name(s) -> s.raw == iv.raw, _ -> false };
+  off_opt = if lhs_is { extract_const_i64(arena, interner, rhs) } else if rhs_is {
+    extract_const_i64(arena, interner, lhs)
+  } else { #none };
+  match off_opt {
+    #none -> #unboundedLookback,
+    k -> if k > 0 { #forwardRead(k) } else if k == 0 { #zeroOffset } else { #negativeLookback(0 - k) },
+  }
+}
+
+/// Classifies an index expression [expr] relative to induction index [idx_var].
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [expr]: Index expression handle.
+/// - [idx_var]: Optional induction index symbol.
+///
+/// ## Returns
+/// Classified [RelativeOffset].
+classify_relative_offset(
+  arena: AstArena,
+  interner: StringInterner,
+  expr: ExprId,
+  idx_var: SymId | #none,
+) -> RelativeOffset = match extract_const_i64(arena, interner, expr) {
+  #none -> match idx_var {
+    #none -> #unboundedLookback,
+    iv -> match arena_expr(arena, expr) {
+      #name(sym) -> if sym.raw == iv.raw then #zeroOffset else #unrelated,
+      #binary(b) -> match b.op {
+        #sub -> {
+          lhs_is = match arena_expr(arena, b.lhs) { #name(s) -> s.raw == iv.raw, _ -> false };
+          if lhs_is {
+            match extract_const_i64(arena, interner, b.rhs) {
+              #none -> #unboundedLookback,
+              k -> if k > 0 { #negativeLookback(k) } else if k == 0 { #zeroOffset } else {
+                #forwardRead(0 - k)
+              },
+            }
+          } else if expr_mentions_sym(arena, expr, iv) { #unboundedLookback } else { #unrelated }
+        },
+        #add -> classify_add_offset(arena, interner, b.lhs, b.rhs, iv),
+        _ -> if expr_mentions_sym(arena, expr, iv) then #unboundedLookback else #unrelated,
+      },
+      _ -> if expr_mentions_sym(arena, expr, iv) then #unboundedLookback else #unrelated,
+    },
+  },
+  c -> #constant(c),
+};
+
+/// Returns finite upper bound `W >= 1` when semantic type [ty] is proved `int[1..=W]`.
+local proved_positive_bounded_upper(arena: TypeArena, ty: TypeId) -> int | #none {
+  et: [TypeId] = [];
+  st = loop {
+    initial stack: [TypeId] = [ty];
+    initial .max_hi: int | #none = #none;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, cur) = stack.pop() else #empty -> (et, arena.never);
+    match arena_get(arena, cur) {
+      #int(dom) -> {
+        iv = dom.interval;
+        match iv_lo(iv) {
+          #finite(lo) -> match iv_hi(iv) {
+            #finite(hi) -> if lo >= 1 && hi >= lo && fits_i64(lo) && fits_i64(hi) {
+              max_hi' = match max_hi { #none -> hi, m -> if hi > m then hi else m };
+              stack' = srest;
+            } else {
+              ok' = false;
+              stack' = srest;
+            },
+            _ -> {
+              ok' = false;
+              stack' = srest;
+            },
+          },
+          _ -> {
+            ok' = false;
+            stack' = srest;
+          },
+        };
+      },
+      #union(members) -> if members.len == 0 {
+        ok' = false;
+        stack' = srest;
+      } else {
+        stack' = srest ++ members;
+      },
+      #never -> {
+        stack' = srest;
+      },
+      _ -> {
+        ok' = false;
+        stack' = srest;
+      },
+    };
+  };
+  if st.ok then st.max_hi else #none
+}
+
+/// Type-aware relative offset classification recognizing `#boundedDynamicLookback(W)` when `k : int[1..=W]`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [expr]: Index expression handle.
+/// - [idx_var]: Optional induction index symbol.
+///
+/// ## Returns
+/// Refined [RelativeOffset].
+classify_relative_offset_typed(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  expr: ExprId,
+  idx_var: SymId | #none,
+) -> RelativeOffset {
+  base = classify_relative_offset(inputs.ast, inputs.interner, expr, idx_var);
+  match base {
+    #unboundedLookback -> match idx_var {
+      #none -> base,
+      iv -> match arena_expr(inputs.ast, expr) {
+        #binary(b) -> match b.op {
+          #sub -> {
+            lhs_is = match arena_expr(inputs.ast, b.lhs) { #name(s) -> s.raw == iv.raw, _ -> false };
+            if !lhs_is { base } else {
+              match check_env_expr_ty(env, b.rhs) {
+                #none -> base,
+                ty -> match proved_positive_bounded_upper(env.arena, ty) {
+                  #none -> base,
+                  upper -> #boundedDynamicLookback(upper),
+                },
+              }
+            }
+          },
+          _ -> base,
+        },
+        _ -> base,
+      },
+    },
+    _ -> base,
+  }
+}

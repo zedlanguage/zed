@@ -1,0 +1,165 @@
+//! Builtin void-sink and prelude-callable classification helpers shared by four-form block scanning
+//! (`design/03-02 §2.1`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/sinks.rs
+
+import check.block_check.types.{BlockTable, block_table_is_empty, unwrap_annotated_id};
+
+import check.s3_core.env.{CheckInputs, ResolvedView, rv_def, rv_expr_resolution, rv_overload_candidates};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Returns `true` when [name] is a built-in external write sink (`print`, `println`, `eprint`, `eprintln`,
+/// `write`, `log`, `panic`, `abort`).
+///
+/// ## Params
+/// - [name]: Callee name string.
+///
+/// ## Returns
+/// `true` for built-in write sinks.
+is_builtin_write_sink_name(name: Utf8String) -> bool = name == "print"
+  || name == "println"
+  || name == "eprint"
+  || name == "eprintln"
+  || name == "write"
+  || name == "writeFile"
+  || name == "appendFile"
+  || name == "removeFile"
+  || name == "createDir"
+  || name == "log"
+  || name == "logInfo"
+  || name == "logWarn"
+  || name == "logError";
+
+/// Returns `true` when [callee] resolves to a prelude builtin or is unresolved.
+///
+/// ## Params
+/// - [rv]: Unit `ResolvedView`.
+/// - [callee]: Callee expression handle.
+///
+/// ## Returns
+/// `true` when builtin/prelude or unresolved.
+is_builtin_or_unresolved_callee(rv: ResolvedView, callee: ExprId) -> bool = match rv_expr_resolution(
+  rv,
+  callee,
+) {
+  #none -> true,
+  #resError -> true,
+  #resSingle(d) -> is_prelude_def(rv, d),
+  #resOverload(oid) -> {
+    cands = rv_overload_candidates(rv, oid);
+    cands.len == 0
+      || loop i {
+        initial .ok = true;
+        while ok && i < cands.len;
+        if !is_prelude_def(rv, DefId(raw: cands[i] else #outOfBounds -> -1)) {
+          ok' = false;
+        };
+      }.ok
+  },
+  _ -> false,
+};
+
+/// Returns `true` when [def_id] is a standard prelude definition.
+///
+/// ## Params
+/// - [rv]: Unit `ResolvedView`.
+/// - [def_id]: Definition handle.
+///
+/// ## Returns
+/// `true` for `#dkPrelude`.
+is_prelude_def(rv: ResolvedView, def_id: DefId) -> bool = match rv_def(rv, def_id) {
+  #none -> false,
+  info -> match info.kind { #dkPrelude(_) -> true, _ -> false },
+};
+
+/// Returns `true` when [method] is a built-in void sink method (`send`, `emit`, or write sink).
+///
+/// ## Params
+/// - [interner]: Shared `StringInterner`.
+/// - [method]: Method symbol.
+///
+/// ## Returns
+/// `true` when void sink method.
+is_builtin_void_sink_method(interner: StringInterner, method: SymId) -> bool = match interner_resolve(
+  interner,
+  method,
+) {
+  #none -> false,
+  m -> is_builtin_write_sink_name(m) || m == "send" || m == "emit",
+};
+
+/// Returns `true` when [callee] is a built-in void sink free function call.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [callee]: Callee expression handle.
+///
+/// ## Returns
+/// `true` for built-in void sink calls.
+is_builtin_void_sink_call(inputs: CheckInputs, callee: ExprId) -> bool = match arena_expr(
+  inputs.ast,
+  callee,
+) {
+  #name(sym) -> is_builtin_or_unresolved_callee(inputs.resolved, callee)
+    && match interner_resolve(inputs.interner, sym) {
+      #none -> false,
+      n -> is_builtin_write_sink_name(n) || n == "emit",
+    },
+  _ -> false,
+};
+
+/// Returns `true` iff [eid] is a statement-only expression (Form 0 block/conditional/loop, `*.` call, or call
+/// to an empty/void-sink callable).
+///
+/// ## Params
+/// - [tbl]: Active `BlockTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `true` when statement-only.
+is_statement_only_expr(tbl: BlockTable, inputs: CheckInputs, eid: ExprId) -> bool {
+  inner = unwrap_annotated_id(inputs.ast, eid);
+  if block_table_is_empty(tbl, inner) { true } else {
+    match arena_expr(inputs.ast, inner) {
+      #mutMethodCall(_) -> true,
+      #call(c) -> match tbl.selected_calls.get(inner) {
+        #notFound -> match rv_expr_resolution(inputs.resolved, c.callee) {
+          #resSingle(d) -> tbl.empty_defs.contains(d.raw)
+            || is_prelude_def(inputs.resolved, d) && is_builtin_void_sink_call(inputs, c.callee),
+          #resOverload(oid) -> {
+            cands = rv_overload_candidates(inputs.resolved, oid);
+            cands.len > 0
+              && loop i {
+                initial .all_e = true;
+                while all_e && i < cands.len;
+                if !tbl.empty_defs.contains(cands[i] else #outOfBounds -> -1) {
+                  all_e' = false;
+                };
+              }.all_e
+          },
+          #none -> is_builtin_void_sink_call(inputs, c.callee),
+          #resError -> is_builtin_void_sink_call(inputs, c.callee),
+          _ -> false,
+        },
+        def_raw -> tbl.empty_defs.contains(def_raw)
+          || is_prelude_def(inputs.resolved, DefId(raw: def_raw))
+            && is_builtin_void_sink_call(inputs, c.callee),
+      },
+      #methodCall(mc) -> match tbl.selected_calls.get(inner) {
+        #notFound -> is_builtin_void_sink_method(inputs.interner, mc.method),
+        def_raw -> tbl.empty_defs.contains(def_raw)
+          || is_prelude_def(inputs.resolved, DefId(raw: def_raw))
+            && is_builtin_void_sink_method(inputs.interner, mc.method),
+      },
+      _ -> false,
+    }
+  }
+}

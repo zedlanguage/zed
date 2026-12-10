@@ -1,0 +1,124 @@
+//! Call-graph and HOF callback effect-edge wiring split from `effects.collect`.
+//!
+//! Mirrors: crates/zed-check/src/effects/collect.rs
+
+import check.effects.direct.{is_hof_call_expr};
+
+import check.effects.direct_pure.{is_pure_hof_combinator};
+
+import check.effects.graph_types.{
+  GraphBuild,
+  gb_match_arg_param_idx,
+  gb_resolve_call_callees,
+  gb_resolve_callable_targets,
+  gb_resolve_method_callees,
+};
+
+import ds.graph.{DiGraphBuilder, digraph_builder_add_edge};
+
+import ds.id.{NodeId};
+
+import intern.interner.{interner_resolve};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Wires call and invoked callback edges from [caller] into [builder].
+local wire_call_and_callbacks(
+  gb: GraphBuild,
+  caller: NodeId,
+  args: [CallArg],
+  pos_offset: int,
+  is_hof: bool,
+  callees: [int],
+  called_params: Set((int, int)),
+  builder: DiGraphBuilder,
+) -> DiGraphBuilder {
+  b1 = loop i {
+    initial .b = builder;
+    while i < callees.len;
+    t = callees[i] else #outOfBounds -> 0;
+    b' = digraph_builder_add_edge(b, caller, NodeId(raw: t));
+  }.b;
+  loop pos {
+    initial .b = b1;
+    while pos < args.len;
+    b' = match args[pos] {
+      #outOfBounds -> b,
+      arg -> match arg.value {
+        #none -> b,
+        val -> {
+          invokes = is_hof
+            || loop j {
+              initial .hit = false;
+              while j < callees.len && !hit;
+              cn = callees[j] else #outOfBounds -> 0;
+              pidx = gb_match_arg_param_idx(gb, cn, arg, pos + pos_offset);
+              hit' = called_params.contains((cn, pidx));
+            }.hit;
+          if !invokes { b } else {
+            ats = gb_resolve_callable_targets(gb, val);
+            loop k {
+              initial .bb = b;
+              while k < ats.len;
+              bb' = digraph_builder_add_edge(bb, caller, NodeId(raw: ats[k] else #outOfBounds -> 0));
+            }.bb
+          }
+        },
+      },
+    };
+  }.b
+}
+
+/// Adds call-graph edges from [caller] for expression [eid] into [builder].
+///
+/// ## Params
+/// - [gb]: Populated `GraphBuild`.
+/// - [caller]: Caller `NodeId`.
+/// - [eid]: Expression handle.
+/// - [called_params]: Invoked `(node_id, param_idx)` set from Phase A.
+/// - [builder]: Active `DiGraphBuilder`.
+///
+/// ## Returns
+/// Updated `DiGraphBuilder`.
+add_call_effect_edges(
+  gb: GraphBuild,
+  caller: NodeId,
+  eid: ExprId,
+  called_params: Set((int, int)),
+  builder: DiGraphBuilder,
+) -> DiGraphBuilder = match arena_expr(gb.ast, eid) {
+  #call(ec) -> {
+    targets = gb_resolve_call_callees(gb, eid, ec.callee);
+    is_hof = is_hof_call_expr(gb, ec.callee);
+    wire_call_and_callbacks(gb, caller, ec.args, 0, is_hof, targets, called_params, builder)
+  },
+  #methodCall(mc) -> {
+    targets = gb_resolve_method_callees(gb, eid, mc.method);
+    is_hof = match interner_resolve(gb.interner, mc.method) {
+      #none -> false,
+      n -> is_pure_hof_combinator(n),
+    };
+    wire_call_and_callbacks(gb, caller, mc.args, 1, is_hof, targets, called_params, builder)
+  },
+  #mutMethodCall(mc) -> {
+    targets = gb_resolve_method_callees(gb, eid, mc.method);
+    is_hof = match interner_resolve(gb.interner, mc.method) {
+      #none -> false,
+      n -> is_pure_hof_combinator(n),
+    };
+    wire_call_and_callbacks(gb, caller, mc.args, 1, is_hof, targets, called_params, builder)
+  },
+  #infixCall(_) -> {
+    targets = gb_resolve_call_callees(gb, eid, #none);
+    loop i {
+      initial .b = builder;
+      while i < targets.len;
+      b' = digraph_builder_add_edge(b, caller, NodeId(raw: targets[i] else #outOfBounds -> 0));
+    }.b
+  },
+  _ -> builder,
+};

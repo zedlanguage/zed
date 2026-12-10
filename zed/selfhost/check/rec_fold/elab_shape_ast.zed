@@ -1,0 +1,278 @@
+//! Iterative AST declaration and type shape lowering backing `check.rec_fold.elab_shape`
+//! (`R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold/elab_shape_ast.rs
+
+import check.rec_fold.elab_shape_types.{ShapeNode, VariantDisc, pop_shape_ids, push_shape};
+
+import check.rec_fold.index_build.{RecFoldTable, decl_type_params};
+
+import check.s3_core.env.{CheckInputs, rv_type_resolution};
+
+import intern.interner.{SymId, interner_resolve};
+
+import syntax.ast.{arena_decl, arena_ty};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.ast.ty_pat.{TypeArg};
+
+/// Iterative worklist frame for [lower_ast_type_shape].
+local type AstShapeStep = #visit(int)
+  | #atom(SymId, int)
+  | #tuple(int)
+  | #record([SymId])
+  | #array
+  | #mapVal
+  | #union(int);
+
+/// Collapses compound node to `#passThrough` when every child is `#passThrough`.
+local maybe_passthrough(nodes: [ShapeNode], subs: [int], node: ShapeNode) -> ([ShapeNode], int) {
+  all_pt = loop i {
+    initial .ok = true;
+    while ok && i < subs.len;
+    sid = subs[i] else #outOfBounds -> -1;
+    if !match nodes[sid] { #passThrough -> true, _ -> false } {
+      ok' = false;
+    };
+  }.ok;
+  push_shape(nodes, if all_pt then #passThrough else node)
+}
+
+/// Pushes `#visit(items[k])` in reverse order onto [work].
+local push_ast_visit_rev(work: [AstShapeStep], items: [int]) -> [AstShapeStep] = loop i {
+  initial .w = work;
+  while i < items.len;
+  w' = w.push(#visit(items[items.len - 1 - i] else #outOfBounds -> -1));
+}.w;
+
+/// Expands `#apply` node for [step_ast_shape_visit].
+local step_ast_apply(
+  inputs: CheckInputs,
+  path: [SymId],
+  args: [TypeArg],
+  nodes: [ShapeNode],
+  wrest: [AstShapeStep],
+  vals: [int],
+) -> ([ShapeNode], [AstShapeStep], [int]) {
+  head = if path.len == 1 {
+    match interner_resolve(inputs.interner, path[0] else #outOfBounds -> SymId(raw: 0)) {
+      #none -> "",
+      s -> s,
+    }
+  } else { "" };
+  if head == "Vec" && args.len == 1 {
+    at = match args[0] { #outOfBounds -> -1, a -> a.ty };
+    (nodes, wrest.push(#array).push(#visit(at)), vals)
+  } else if head == "Map" && args.len == 2 {
+    vt = match args[1] { #outOfBounds -> -1, a -> a.ty };
+    (nodes, wrest.push(#mapVal).push(#visit(vt)), vals)
+  } else {
+    (n1, id) = push_shape(nodes, #passThrough);
+    (n1, wrest, vals.push(id))
+  }
+}
+
+/// Expands one `#visit(tid)` node during iterative [lower_ast_type_shape].
+local step_ast_shape_visit(
+  inputs: CheckInputs,
+  tid: int,
+  member_map: Map(int, int),
+  param_map: Map(int, int),
+  nodes: [ShapeNode],
+  wrest: [AstShapeStep],
+  vals: [int],
+) -> ([ShapeNode], [AstShapeStep], [int]) {
+  res_hit: int | #none = match rv_type_resolution(inputs.resolved, tid) {
+    #resSingle(d) -> match member_map.get(d.raw) {
+      #notFound -> match param_map.get(d.raw) { #notFound -> #none, pidx -> -2 - pidx },
+      midx -> midx,
+    },
+    _ -> #none,
+  };
+  match res_hit {
+    #none -> match arena_ty(inputs.ast, tid) {
+      #atom(tag) -> {
+        (n1, id) = push_shape(nodes, #atom(tag, []));
+        (n1, wrest, vals.push(id))
+      },
+      #atomApply(ap) -> {
+        ts = loop i {
+          initial .out: [int] = [];
+          while i < ap.args.len;
+          out' = out.push(match ap.args[i] { #outOfBounds -> -1, a -> a.ty });
+        }.out;
+        (nodes, push_ast_visit_rev(wrest.push(#atom(ap.name, ts.len)), ts), vals)
+      },
+      #tuple(items) -> (nodes, push_ast_visit_rev(wrest.push(#tuple(items.len)), items), vals),
+      #record(fs) -> {
+        ns = loop i {
+          initial .out: [SymId] = [];
+          while i < fs.len;
+          out' = out.push(match fs[i] { #outOfBounds -> SymId(raw: 0), f -> f.name });
+        }.out;
+        ts = loop i {
+          initial .out: [int] = [];
+          while i < fs.len;
+          out' = out.push(match fs[i] { #outOfBounds -> -1, f -> f.ty });
+        }.out;
+        (nodes, push_ast_visit_rev(wrest.push(#record(ns)), ts), vals)
+      },
+      #array(el) -> (nodes, wrest.push(#array).push(#visit(el)), vals),
+      #apply(ap) -> step_ast_apply(inputs, ap.path, ap.args, nodes, wrest, vals),
+      #arrow(aw) -> if aw.partial && aw.params.len == 1 {
+        (nodes, wrest.push(#mapVal).push(#visit(aw.ret)), vals)
+      } else {
+        (n1, id) = push_shape(nodes, #passThrough);
+        (n1, wrest, vals.push(id))
+      },
+      #or(items) -> (nodes, push_ast_visit_rev(wrest.push(#union(items.len)), items), vals),
+      _ -> {
+        (n1, id) = push_shape(nodes, #passThrough);
+        (n1, wrest, vals.push(id))
+      },
+    },
+    code -> {
+      nd: ShapeNode = if code >= 0 then #memberRef(code) else #mappedParam(-2 - code);
+      (n1, id) = push_shape(nodes, nd);
+      (n1, wrest, vals.push(id))
+    },
+  }
+}
+
+/// Finishes one compound post-order step during iterative [lower_ast_type_shape].
+local finish_ast_shape_step(ns: [ShapeNode], step: AstShapeStep, vals: [int]) -> ([ShapeNode], [int]) {
+  ei: [int] = [];
+  match step {
+    #atom(tag, n) -> {
+      (v1, slots) = pop_shape_ids(vals, n);
+      (ns1, id) = push_shape(ns, #atom(tag, slots));
+      (ns1, v1.push(id))
+    },
+    #tuple(n) -> {
+      (v1, es) = pop_shape_ids(vals, n);
+      (ns1, id) = maybe_passthrough(ns, es, #tuple(es));
+      (ns1, v1.push(id))
+    },
+    #record(names) -> {
+      (v1, cids) = pop_shape_ids(vals, names.len);
+      pairs = loop i {
+        initial .out: [(SymId, int)] = [];
+        while i < names.len;
+        out' = out.push((names[i] else #outOfBounds -> SymId(raw: 0), cids[i] else #outOfBounds -> 0));
+      }.out;
+      (ns1, id) = maybe_passthrough(ns, cids, #record(pairs));
+      (ns1, v1.push(id))
+    },
+    #array -> {
+      (v1, el) = vals.pop() else #empty -> (ei, 0);
+      (ns1, id) = maybe_passthrough(ns, [el], #array(el));
+      (ns1, v1.push(id))
+    },
+    #mapVal -> {
+      (v1, vl) = vals.pop() else #empty -> (ei, 0);
+      (ns1, id) = maybe_passthrough(ns, [vl], #mapVal(vl));
+      (ns1, v1.push(id))
+    },
+    #union(n) -> {
+      (v1, cids) = pop_shape_ids(vals, n);
+      arms = loop i {
+        initial .out: [(VariantDisc, int)] = [];
+        while i < cids.len;
+        cid = cids[i] else #outOfBounds -> 0;
+        disc: VariantDisc = match ns[cid] { #atom(tag, _) -> #atom(tag), _ -> #defaultNonAtom };
+        out' = out.push((disc, cid));
+      }.out;
+      (ns1, id) = maybe_passthrough(ns, cids, #union(arms));
+      (ns1, v1.push(id))
+    },
+    #visit(_) -> (ns, vals),
+  }
+}
+
+/// Lowers an AST type node [root_tid] iteratively into [ShapeNode]s.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [table]: Indexed `RecFoldTable`.
+/// - [root_tid]: AST `TypeId`.
+/// - [member_map]: Map from SCC member raw `DefId` to member index.
+/// - [param_map]: Map from mapped parameter raw `DefId` to transform index.
+/// - [nodes]: Incoming node pool.
+///
+/// ## Returns
+/// Pair `(updated_nodes, root_node_id)`.
+lower_ast_type_shape(
+  inputs: CheckInputs,
+  table: RecFoldTable,
+  root_tid: int,
+  member_map: Map(int, int),
+  param_map: Map(int, int),
+  nodes: [ShapeNode],
+) -> ([ShapeNode], int) {
+  ew: [AstShapeStep] = [];
+  res = loop {
+    initial .ns = nodes;
+    initial work: [AstShapeStep] = [#visit(root_tid)];
+    initial .vals: [int] = [];
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ew, #array);
+    match step {
+      #visit(tid) -> {
+        (ns1, nw, nv) = step_ast_shape_visit(inputs, tid, member_map, param_map, ns, wrest, vals);
+        ns' = ns1;
+        work' = nw;
+        vals' = nv;
+      },
+      other -> {
+        (ns1, nv) = finish_ast_shape_step(ns, other, vals);
+        ns' = ns1;
+        vals' = nv;
+        work' = wrest;
+      },
+    };
+  };
+  _ = (table, decl_type_params);
+  (res.ns, res.vals[res.vals.len - 1] else #outOfBounds -> 0)
+}
+
+/// Lowers one declaration (`#typeAlias` or `#struct`) into a root `ShapeNode` handle.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [table]: Indexed `RecFoldTable`.
+/// - [decl_id]: Declaration handle.
+/// - [member_map]: Map from SCC member raw `DefId` to member index.
+/// - [param_map]: Map from mapped parameter raw `DefId` to transform index.
+/// - [nodes]: Incoming node pool.
+///
+/// ## Returns
+/// Pair `(updated_nodes, root_node_id)`.
+lower_decl_shape(
+  inputs: CheckInputs,
+  table: RecFoldTable,
+  decl_id: DeclId,
+  member_map: Map(int, int),
+  param_map: Map(int, int),
+  nodes: [ShapeNode],
+) -> ([ShapeNode], int) = match arena_decl(inputs.ast, decl_id) {
+  #typeAlias(t) -> lower_ast_type_shape(inputs, table, t.ty, member_map, param_map, nodes),
+  #struct(s) -> {
+    st = loop i {
+      initial .ns = nodes;
+      initial .fs: [(SymId, int)] = [];
+      while i < s.fields.len;
+      (ns1, f1) = match s.fields[i] {
+        #typed(tf) -> {
+          (n2, sid) = lower_ast_type_shape(inputs, table, tf.ty, member_map, param_map, ns);
+          (n2, fs.push((tf.name, sid)))
+        },
+        _ -> (ns, fs),
+      };
+      ns' = ns1;
+      fs' = f1;
+    };
+    push_shape(st.ns, #record(st.fs))
+  },
+  _ -> push_shape(nodes, #passThrough),
+};

@@ -1,0 +1,357 @@
+//! Branching control-flow transfer handlers (`if`, `match`, `else`, `&&`/`||`) for `check.gen.single_write`
+//! (`design/03-05b §3.2`).
+//!
+//! Mirrors: crates/zed-check/src/gen/single_write/control.rs
+
+import check.effects.dead_types.{dead_is_branch_dead};
+
+import check.gen.single_write.env.{
+  WriteDelta,
+  we_apply_delta,
+  we_begin_branch,
+  we_finish_branch_join,
+  we_join_delta_pair,
+  we_rollback_arm,
+};
+
+import check.gen.single_write.lattice.{expr_can_succeed_normally, is_cond_static_true};
+
+import check.gen.single_write.state.{ControlTask, ElseFrame, IfFrame, LoopTransfer, MatchFrame};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.dot_assign_arena.{arena_if_style};
+
+import syntax.ast.expr_ops.{MatchArm};
+
+import syntax.ast.ids.{ExprId};
+
+/// Updates `if_frames[idx]` in place (`RC=1` safe).
+local set_if_frame(xs: [IfFrame], idx: int, val: IfFrame) -> [IfFrame] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates `match_frames[idx]` in place (`RC=1` safe).
+local set_match_frame(xs: [MatchFrame], idx: int, val: MatchFrame) -> [MatchFrame] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Updates `else_frames[idx]` in place (`RC=1` safe).
+local set_else_frame(xs: [ElseFrame], idx: int, val: ElseFrame) -> [ElseFrame] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Dispatches `if` branches after evaluating condition [cond].
+local after_if_cond(
+  lt: LoopTransfer,
+  if_id: ExprId,
+  cond: ExprId,
+  then_branch: ExprId,
+  else_branch: ExprId | #none,
+) -> LoopTransfer = if !lt.cur.reachable { lt } else {
+  then_dead = dead_is_branch_dead(lt.dead, then_branch);
+  else_dead = match else_branch {
+    #none -> is_cond_static_true(lt.env, lt.dead, if_id, cond),
+    eb -> dead_is_branch_dead(lt.dead, eb),
+  };
+  if then_dead && else_dead { lt with { cur = lt.cur with { reachable = false } } } else if !then_dead
+    && else_dead { lt with { work = lt.work.push(#evalExpr(then_branch, #none)) } } else if then_dead
+    && !else_dead {
+    match else_branch { #none -> lt, eb -> lt with { work = lt.work.push(#evalExpr(eb, #none)) } }
+  } else {
+    (cur1, mark) = we_begin_branch(lt.cur);
+    match else_branch {
+      #none -> {
+        is_blk = match arena_if_style(lt.inputs.ast, if_id) { #block -> true, #thenElse -> false };
+        oas: Span | #none = if is_blk then arena_expr_span(lt.inputs.ast, if_id) else #none;
+        fr = IfFrame(mark:, then_delta: #none, one_armed_span: oas);
+        lt with {
+          cur = cur1,
+          if_frames = lt.if_frames.push(fr),
+          work = lt.work.push(#control(#ifJoin(true))).push(#evalExpr(then_branch, #none)),
+        }
+      },
+      eb -> {
+        fr = IfFrame(mark:, then_delta: #none, one_armed_span: #none);
+        lt with {
+          cur = cur1,
+          if_frames = lt.if_frames.push(fr),
+          work = lt.work
+            .push(#control(#ifJoin(false)))
+            .push(#evalExpr(eb, #none))
+            .push(#control(#ifSwitchToElse))
+            .push(#evalExpr(then_branch, #none)),
+        }
+      },
+    }
+  }
+};
+
+/// Saves `then` arm delta and resets reachability before entering `else`.
+local if_switch_to_else(lt: LoopTransfer) -> LoopTransfer = if lt.if_frames.len == 0 { lt } else {
+  idx = lt.if_frames.len - 1;
+  match lt.if_frames[idx] {
+    #outOfBounds -> lt,
+    fr -> {
+      (cur1, td) = we_rollback_arm(lt.cur, fr.mark);
+      lt with {
+        cur = cur1 with { reachable = true },
+        if_frames = set_if_frame(lt.if_frames, idx, fr with { then_delta = td }),
+      }
+    },
+  }
+};
+
+/// Joins completed `if` or short-circuit branch arms.
+local if_join(lt: LoopTransfer, one_armed: bool) -> LoopTransfer = if lt.if_frames.len == 0 { lt } else {
+  ei: [IfFrame] = [];
+  dflt_if = IfFrame(mark: 0, then_delta: #none, one_armed_span: #none);
+  (irest, fr) = lt.if_frames.pop() else #empty -> (ei, dflt_if);
+  (cur1, arm_delta) = we_rollback_arm(lt.cur, fr.mark);
+  empty_d: WriteDelta = [];
+  (deltas, sp) = if one_armed { ([arm_delta, empty_d], fr.one_armed_span) } else {
+    ([fr.then_delta, arm_delta], #none)
+  };
+  cur2 = we_finish_branch_join(cur1, deltas, sp);
+  lt with { cur = cur2, if_frames = irest }
+};
+
+/// Enters optional short-circuit RHS after LHS of `&&`/`||`.
+local after_short_circuit_lhs(lt: LoopTransfer, rhs: ExprId) -> LoopTransfer = if !lt.cur.reachable
+  || dead_is_branch_dead(lt.dead, rhs) { lt } else {
+  (cur1, mark) = we_begin_branch(lt.cur);
+  fr = IfFrame(mark:, then_delta: #none, one_armed_span: #none);
+  lt with {
+    cur = cur1,
+    if_frames = lt.if_frames.push(fr),
+    work = lt.work.push(#control(#ifJoin(true))).push(#evalExpr(rhs, #none)),
+  }
+};
+
+/// Opens a `MatchFrame` after evaluating the scrutinee of [match_id].
+local after_match_scrut(lt: LoopTransfer, match_id: ExprId) -> LoopTransfer = if !lt.cur.reachable {
+  lt
+} else {
+  match arena_expr(lt.inputs.ast, match_id) {
+    #match(em) -> if em.arms.len == 0 { lt } else {
+      (cur1, base_mark) = we_begin_branch(lt.cur);
+      fr = MatchFrame(arms: em.arms, arm_idx: 0, base_mark:, guard_accum: [], arm_deltas: []);
+      lt with {
+        cur = cur1,
+        match_frames = lt.match_frames.push(fr),
+        work = lt.work.push(#control(#matchStepArm)),
+      }
+    },
+    _ -> lt,
+  }
+};
+
+/// Advances to the next live `match` arm (or joins all arms when complete).
+local match_step_arm(lt: LoopTransfer) -> LoopTransfer = if lt.match_frames.len == 0 { lt } else {
+  em: [MatchFrame] = [];
+  ea: [MatchArm] = [];
+  eg: WriteDelta = [];
+  ed: [WriteDelta | #none] = [];
+  (mrest, fr) = lt.match_frames.pop()
+    else #empty -> (em, MatchFrame(arms: ea, arm_idx: 0, base_mark: 0, guard_accum: eg, arm_deltas: ed));
+  if fr.arm_idx >= fr.arms.len {
+    cur1 = we_finish_branch_join(lt.cur, fr.arm_deltas, #none);
+    lt with { cur = cur1, match_frames = mrest }
+  } else {
+    match fr.arms[fr.arm_idx] {
+      #outOfBounds -> lt with { match_frames = mrest },
+      arm -> {
+        live_guard: ExprId | #none = match arm.guard {
+          #none -> #none,
+          g -> if !dead_is_branch_dead(lt.dead, g) then g else #none,
+        };
+        match live_guard {
+          #none -> if !dead_is_branch_dead(lt.dead, arm.body) {
+            cur1 = we_apply_delta(lt.cur with { reachable = true }, fr.guard_accum);
+            lt with {
+              cur = cur1,
+              match_frames = mrest.push(fr),
+              work = lt.work.push(#control(#matchAfterBody)).push(#evalExpr(arm.body, #none)),
+            }
+          } else {
+            lt with {
+              match_frames = mrest.push(fr with { arm_idx = fr.arm_idx + 1 }),
+              work = lt.work.push(#control(#matchStepArm)),
+            }
+          },
+          g -> {
+            cur1 = we_apply_delta(lt.cur with { reachable = true }, fr.guard_accum);
+            lt with {
+              cur = cur1,
+              match_frames = mrest.push(fr),
+              work = lt.work.push(#control(#matchAfterGuard(arm.body))).push(#evalExpr(g, #none)),
+            }
+          },
+        }
+      },
+    }
+  }
+};
+
+/// Records guard write delta and enters arm [body] if live.
+local match_after_guard(lt: LoopTransfer, body: ExprId) -> LoopTransfer = if lt.match_frames.len == 0 {
+  lt with { work = lt.work.push(#control(#matchStepArm)) }
+} else {
+  idx = lt.match_frames.len - 1;
+  body_dead = dead_is_branch_dead(lt.dead, body);
+  match lt.match_frames[idx] {
+    #outOfBounds -> lt with { work = lt.work.push(#control(#matchStepArm)) },
+    fr -> {
+      (cur1, gd_opt) = we_rollback_arm(lt.cur, fr.base_mark);
+      ga1 = match gd_opt { #none -> fr.guard_accum, sg -> we_join_delta_pair(cur1, fr.guard_accum, sg) };
+      match gd_opt {
+        #none -> lt with {
+          cur = cur1,
+          match_frames = set_match_frame(
+            lt.match_frames,
+            idx,
+            fr with { guard_accum = ga1, arm_idx = fr.arm_idx + 1 },
+          ),
+          work = lt.work.push(#control(#matchStepArm)),
+        },
+        sg -> if !body_dead {
+          cur2 = we_apply_delta(cur1 with { reachable = true }, sg);
+          lt with {
+            cur = cur2,
+            match_frames = set_match_frame(lt.match_frames, idx, fr with { guard_accum = ga1 }),
+            work = lt.work.push(#control(#matchAfterBody)).push(#evalExpr(body, #none)),
+          }
+        } else {
+          lt with {
+            cur = cur1,
+            match_frames = set_match_frame(
+              lt.match_frames,
+              idx,
+              fr with { guard_accum = ga1, arm_idx = fr.arm_idx + 1 },
+            ),
+            work = lt.work.push(#control(#matchStepArm)),
+          }
+        },
+      }
+    },
+  }
+};
+
+/// Records completed match arm body delta and steps to the next arm.
+local match_after_body(lt: LoopTransfer) -> LoopTransfer = if lt.match_frames.len == 0 {
+  lt with { work = lt.work.push(#control(#matchStepArm)) }
+} else {
+  idx = lt.match_frames.len - 1;
+  match lt.match_frames[idx] {
+    #outOfBounds -> lt with { work = lt.work.push(#control(#matchStepArm)) },
+    fr -> {
+      (cur1, res) = we_rollback_arm(lt.cur, fr.base_mark);
+      lt with {
+        cur = cur1,
+        match_frames = set_match_frame(
+          lt.match_frames,
+          idx,
+          fr with { arm_deltas = fr.arm_deltas.push(res), arm_idx = fr.arm_idx + 1 },
+        ),
+        work = lt.work.push(#control(#matchStepArm)),
+      }
+    },
+  }
+};
+
+/// Opens an `ElseFrame` after evaluating the base expression of [else_id].
+local after_else_base(
+  lt: LoopTransfer,
+  else_id: ExprId,
+  base: ExprId,
+) -> LoopTransfer = if !lt.cur.reachable { lt } else {
+  match arena_expr(lt.inputs.ast, else_id) {
+    #else(ee) -> {
+      bodies = loop i {
+        initial .out: [ExprId] = [];
+        while i < ee.arms.len;
+        out' = match ee.arms[i] {
+          #outOfBounds -> out,
+          a -> if !dead_is_branch_dead(lt.dead, a.body) then out.push(a.body) else out,
+        };
+      }.out;
+      empty_d: WriteDelta = [];
+      init_deltas: [WriteDelta | #none] = if expr_can_succeed_normally(lt.env, base) { [empty_d] } else {
+        []
+      };
+      (cur1, base_mark) = we_begin_branch(lt.cur);
+      fr = ElseFrame(bodies:, arm_idx: 0, base_mark:, arm_deltas: init_deltas);
+      lt with {
+        cur = cur1,
+        else_frames = lt.else_frames.push(fr),
+        work = lt.work.push(#control(#elseStepArm)),
+      }
+    },
+    _ -> lt,
+  }
+};
+
+/// Dispatches the next `else` handler arm (or joins all arms when complete).
+local else_step_arm(lt: LoopTransfer) -> LoopTransfer = if lt.else_frames.len == 0 { lt } else {
+  ee: [ElseFrame] = [];
+  eb: [ExprId] = [];
+  ed: [WriteDelta | #none] = [];
+  (erest, fr) = lt.else_frames.pop()
+    else #empty -> (ee, ElseFrame(bodies: eb, arm_idx: 0, base_mark: 0, arm_deltas: ed));
+  if fr.arm_idx >= fr.bodies.len {
+    cur1 = we_finish_branch_join(lt.cur, fr.arm_deltas, #none);
+    lt with { cur = cur1, else_frames = erest }
+  } else {
+    b = fr.bodies[fr.arm_idx] else #outOfBounds -> 0;
+    lt with {
+      cur = lt.cur with { reachable = true },
+      else_frames = erest.push(fr),
+      work = lt.work.push(#control(#elseAfterArm)).push(#evalExpr(b, #none)),
+    }
+  }
+};
+
+/// Records completed `else` arm delta and advances to the next arm.
+local else_after_arm(lt: LoopTransfer) -> LoopTransfer = if lt.else_frames.len == 0 {
+  lt with { work = lt.work.push(#control(#elseStepArm)) }
+} else {
+  idx = lt.else_frames.len - 1;
+  match lt.else_frames[idx] {
+    #outOfBounds -> lt with { work = lt.work.push(#control(#elseStepArm)) },
+    fr -> {
+      (cur1, res) = we_rollback_arm(lt.cur, fr.base_mark);
+      lt with {
+        cur = cur1,
+        else_frames = set_else_frame(
+          lt.else_frames,
+          idx,
+          fr with { arm_deltas = fr.arm_deltas.push(res), arm_idx = fr.arm_idx + 1 },
+        ),
+        work = lt.work.push(#control(#elseStepArm)),
+      }
+    },
+  }
+};
+
+/// Dispatches one [ControlTask] for `check.gen.single_write.transfer`.
+///
+/// ## Params
+/// - [lt]: Active `LoopTransfer`.
+/// - [task]: `ControlTask`.
+///
+/// ## Returns
+/// Updated `LoopTransfer`.
+lt_step_control(lt: LoopTransfer, task: ControlTask) -> LoopTransfer = match task {
+  #afterIfCond(if_id, cond, tb, eb) -> after_if_cond(lt, if_id, cond, tb, eb),
+  #ifSwitchToElse -> if_switch_to_else(lt),
+  #ifJoin(oa) -> if_join(lt, oa),
+  #afterShortCircuitLhs(rhs) -> after_short_circuit_lhs(lt, rhs),
+  #afterMatchScrut(mid) -> after_match_scrut(lt, mid),
+  #matchStepArm -> match_step_arm(lt),
+  #matchAfterGuard(body) -> match_after_guard(lt, body),
+  #matchAfterBody -> match_after_body(lt),
+  #afterElseBase(eid, base) -> after_else_base(lt, eid, base),
+  #elseStepArm -> else_step_arm(lt),
+  #elseAfterArm -> else_after_arm(lt),
+};

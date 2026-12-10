@@ -1,0 +1,299 @@
+//! Compiler-inferred transitive external-effect facts (`::readsExternal`, `::writesExternal`,
+//! `::idempotentWrite`), path-sensitive `FactSummary` / `DeadBranchTable`, `@cryptosafe` static checks, and
+//! universal `$O(V + E)` backward demand-cone effect-conflict verification (`design/03-06 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/effects.rs
+
+import check.effects.cryptosafe.{cryptosafe_error_codes, run_cryptosafe_checks};
+
+import check.effects.dead_branch.{
+  PruneBranchOut,
+  expr_type_contradicts_pol,
+  is_else_arm_dead,
+  record_pruned_if_branch,
+  record_pruned_if_else_branch,
+};
+
+import check.effects.dead_types.{
+  DeadBranchEntry,
+  DeadBranchReason,
+  DeadBranchTable,
+  dead_branch_reason,
+  dead_branch_table_new,
+  dead_is_branch_dead,
+};
+
+import check.effects.demand_cone.{check_unit_demand_cones};
+
+import check.effects.direct_pure.{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
+
+import check.effects.graph.{infer_unit_effects_graph};
+
+import check.effects.idempotent.{compose_effect_sequence};
+
+import check.effects.idempotent_ast.{analyze_unit_idempotent_writes};
+
+import check.effects.idempotent_compose.{IdempotencyReason, IdempotentWriteSummary, WriteIdempotency};
+
+import check.effects.par_bool_type.{FinishParBoolOut, finish_par_bool};
+
+import check.effects.types.{
+  EffectFact,
+  EffectTable,
+  ExternalEffects,
+  FactSummary,
+  et_def_effects,
+  et_def_fact_summary,
+  et_def_idempotency_summary,
+  et_expr_effects,
+  et_expr_fact_summary,
+  et_lambda_effects,
+  et_lambda_fact_summary,
+};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, ResolvedView, check_env_new};
+
+import intern.interner.{StringInterner};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.expr_ops.{ParBoolOp};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeId};
+
+/// Combined output of [infer_unit_effects] carrying updated `CheckEnv` and finalized `EffectTable`.
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv` (with `@cryptosafe` width/leak diagnostics appended).
+/// - [effects]: Finalized unit `EffectTable` (including `def_idempotency`).
+struct InferEffectsOut { env: CheckEnv, effects: EffectTable }
+
+/// Runs unit-wide external-effect SCC inference, `idempotentWrite` AST inference, and `@cryptosafe` checks.
+///
+/// Mirrors `crates/zed-check/src/effects.rs::infer_unit_effects`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead0]: Preliminary `DeadBranchTable` populated during type checking.
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// [InferEffectsOut].
+infer_unit_effects(
+  env: CheckEnv,
+  dead0: DeadBranchTable,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+) -> InferEffectsOut {
+  t0 = infer_unit_effects_graph(env, dead0, ast, top_decls, resolved, interner);
+  idemp = analyze_unit_idempotent_writes(ast, top_decls, resolved, t0, interner);
+  effects = t0 with { def_idempotency = idemp };
+  env1 = run_cryptosafe_checks(env, effects.dead_branches, ast, top_decls, resolved, interner);
+  InferEffectsOut(env: env1, effects:)
+}
+
+/// Runs standalone `$O(|AST| + V + E)` external-effect inference on a parsed and resolved unit.
+///
+/// Mirrors `crates/zed-check/src/effects.rs::analyze_unit_effects`.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Populated `EffectTable`.
+analyze_unit_effects(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+) -> EffectTable {
+  env = check_env_new();
+  infer_unit_effects(env, dead_branch_table_new(), ast, top_decls, resolved, interner).effects
+}
+
+/// Runs inference followed by universal backward demand-cone conflict checking on [top_decls].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead0]: Preliminary `DeadBranchTable`.
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+/// - [source]: Optional raw source text.
+///
+/// ## Returns
+/// [InferEffectsOut] with demand-cone diagnostics appended to `env`.
+infer_and_check_unit_effects(
+  env: CheckEnv,
+  dead0: DeadBranchTable,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+  source: Utf8String | #none,
+) -> InferEffectsOut {
+  inf = infer_unit_effects(env, dead0, ast, top_decls, resolved, interner);
+  env2 = check_unit_demand_cones(inf.env, inf.effects, ast, top_decls, resolved, interner, source);
+  InferEffectsOut(env: env2, effects: inf.effects)
+}
+
+/// Returns `true` in `$O(1)` iff [expr] performs only order-independent external reads.
+///
+/// ## Params
+/// - [table]: Unit `EffectTable`.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// `true` iff order-independent read only.
+expr_is_order_independent_read(table: EffectTable, expr: ExprId) -> bool {
+  f = et_expr_fact_summary(table, expr);
+  f.effects.reads_external && !f.reads_order_dependent_external && !f.effects.writes_external
+}
+
+/// Returns `true` in `$O(1)` iff [def_id] performs only order-independent external reads.
+///
+/// ## Params
+/// - [table]: Unit `EffectTable`.
+/// - [def_id]: Definition handle.
+///
+/// ## Returns
+/// `true` iff order-independent read only.
+def_is_order_independent_read(table: EffectTable, def_id: DefId) -> bool {
+  f = et_def_fact_summary(table, def_id);
+  f.effects.reads_external && !f.reads_order_dependent_external && !f.effects.writes_external
+}
+
+/// Returns `def::idempotentWrite` in `$O(1)`.
+///
+/// ## Params
+/// - [table]: Unit `EffectTable`.
+/// - [def_id]: Definition handle.
+///
+/// ## Returns
+/// `true` iff `def_id` satisfies `idempotentWrite`.
+def_idempotent_write(table: EffectTable, def_id: DefId) -> bool = et_def_idempotency_summary(
+  table,
+  def_id,
+).idempotent_write;
+
+/// Queries `expr::is_branch_dead` in `$O(1)`.
+///
+/// ## Params
+/// - [table]: Unit `EffectTable`.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// `true` iff statically dead.
+table_is_branch_dead(table: EffectTable, expr: ExprId) -> bool = dead_is_branch_dead(
+  table.dead_branches,
+  expr,
+);
+
+/// Queries recorded `DeadBranchReason` for dead root [expr], or `#none`.
+///
+/// ## Params
+/// - [table]: Unit `EffectTable`.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// `DeadBranchReason | #none`.
+table_dead_branch_reason(table: EffectTable, expr: ExprId) -> DeadBranchReason | #none = dead_branch_reason(
+  table.dead_branches,
+  expr,
+);
+
+/// Re-exports `effects` diagnostic/helper facade so downstream callers have a single import point.
+///
+/// ## Params
+/// - [table]: Unit `EffectTable`.
+/// - [expr]: Expression handle.
+/// - [def_id]: Definition handle.
+///
+/// ## Returns
+/// Tuple `(expr_eff, def_eff, lambda_eff, crypto_codes)`.
+effects_facade_summary(table: EffectTable, expr: ExprId, def_id: DefId) -> (
+  ExternalEffects,
+  ExternalEffects,
+  ExternalEffects,
+  (Utf8String, Utf8String, Utf8String),
+) = (
+  et_expr_effects(table, expr),
+  et_def_effects(table, def_id),
+  et_lambda_effects(table, expr),
+  cryptosafe_error_codes(),
+);
+
+/// Facade entry delegating to `par_bool_diag.finish_par_bool`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead]: Active `DeadBranchTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [id]: `ParBool` expression handle.
+/// - [op]: Parallel boolean operator.
+/// - [operands]: Operand handles.
+/// - [span]: Expression span.
+/// - [vals]: Semantic `TypeId` stack.
+///
+/// ## Returns
+/// `FinishParBoolOut`.
+effects_finish_par_bool(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  inputs: CheckInputs,
+  id: ExprId,
+  op: ParBoolOp,
+  operands: [ExprId],
+  span: Span,
+  vals: [TypeId],
+) -> FinishParBoolOut = finish_par_bool(env, dead, inputs, id, op, operands, span, vals);
+
+/// Re-exports branch-pruning and builtin classification helpers from `effects`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead]: Active `DeadBranchTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [branch]: Branch expression handle.
+/// - [cond]: Guard expression handle.
+/// - [prev_unreach]: Prior reachability flag.
+/// - [pure_cond]: Pure condition type.
+/// - [cond_atoms]: Condition atom type.
+///
+/// ## Returns
+/// `PruneBranchOut`.
+effects_record_pruned_if(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  inputs: CheckInputs,
+  branch: ExprId,
+  cond: ExprId,
+  prev_unreach: bool,
+  pure_cond: TypeId,
+  cond_atoms: TypeId,
+) -> PruneBranchOut {
+  _ = (
+    is_builtin_write_sink_name("print"),
+    is_builtin_or_unresolved_callee(inputs.resolved, cond),
+    expr_type_contradicts_pol(env, cond, true),
+    is_else_arm_dead(env, inputs.ast, cond_atoms, #none),
+    record_pruned_if_else_branch(env, dead, #none, cond, prev_unreach),
+    compose_effect_sequence([]),
+  );
+  record_pruned_if_branch(env, dead, branch, cond, prev_unreach, pure_cond, cond_atoms)
+}

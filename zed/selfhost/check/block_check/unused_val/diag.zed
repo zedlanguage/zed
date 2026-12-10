@@ -1,0 +1,377 @@
+//! Structured `W_UNUSED_VALUE` diagnostics, binder metadata records, and verified closed repair menus
+//! (`design/03-05b §4.4(4)`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/unused_val/diag.rs
+
+import check.block_check.diags.{push_verified_repair, set_primary_label};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_push_diag};
+
+import diag.dot_assign_repairs.{W_UNUSED_VALUE, repair_discard_unused_expr, repair_insert_leading_dot};
+
+import diag.model.{DiagDoc, diag_warning};
+
+import diag.repair.{TextEdit, repair_multi, repair_single, repair_with_safety};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.source_file.{utf8_byte_slice};
+
+import span.types.{BytePos, Span, span_new};
+
+import syntax.ast.ids.{ExprId};
+
+/// Record-destructuring field metadata copied from `RecDestructField` for repair generation.
+///
+/// ## Fields
+/// - [field]: Projected field symbol.
+/// - [renamed]: `true` when written `field: local_name`.
+/// - [span]: Field binder span.
+struct RecordFieldMeta { field: SymId, renamed: bool, span: Span }
+
+/// Surface syntactic category of a tracked block-local binding.
+///
+/// ## Variants
+/// - [#plainBind]: Plain `x = e;` or comma multi-bind `a, b = e;` with target index.
+/// - [#tupleBind]: Parenthesized tuple destructuring `(a, b) = e;` with target index.
+/// - [#recordBind]: Record destructuring `{ a, b } = e;`.
+/// - [#initial]: Private loop state initializer `initial x = e;` with target index.
+/// - [#indexedDef]: Local indexed family `dp[i in 0..<n] = e;`.
+/// - [#localFn]: Nested local helper function.
+type BinderKind = #plainBind(int)
+  | #tupleBind(int)
+  | #recordBind(RecordFieldMeta)
+  | #initial(int)
+  | #indexedDef
+  | #localFn;
+
+/// Tracked block-local binding candidate for `W_UNUSED_VALUE`.
+///
+/// ## Fields
+/// - [def_id]: Definition handle.
+/// - [node]: Dependency graph vertex index.
+/// - [sym]: Bound symbol name.
+/// - [stmt_span]: Enclosing statement span.
+/// - [decl_span]: Inner declaration span.
+/// - [total_targets]: Total targets in the binding LHS.
+/// - [kind]: Syntactic [BinderKind].
+/// - [block_has_bare_return]: `true` when enclosing block returns a bare expression.
+/// - [writes_external]: `true` when RHS writes to an external port.
+struct BinderRecord {
+  def_id: DefId,
+  node: int,
+  sym: SymId,
+  stmt_span: Span,
+  decl_span: Span,
+  total_targets: int,
+  kind: BinderKind,
+  block_has_bare_return: bool,
+  writes_external: bool,
+}
+
+/// Semicolon-terminated non-`Empty` expression statement candidate for `W_UNUSED_VALUE`.
+///
+/// ## Fields
+/// - [expr_id]: Expression handle.
+/// - [stmt_span]: Full statement span including `;`.
+/// - [expr_span]: Expression span.
+/// - [writes_external]: `true` when expression writes to an external port.
+struct ExprStmtRecord { expr_id: ExprId, stmt_span: Span, expr_span: Span, writes_external: bool }
+
+/// Returns `true` for ASCII whitespace bytes.
+local is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+
+/// Skips ASCII whitespace starting at [pos] in [text].
+local skip_ws(text: Utf8String, pos: int) -> int = loop {
+  initial .p = pos;
+  while p < text.byte_len && is_ws(text.byte_at(p) else #outOfBounds -> 0);
+  p' = p + 1;
+}.p;
+
+/// Locates the exact byte span of [name] inside a record-destructuring field binder.
+local locate_record_field_binder(src: Utf8String, field: RecordFieldMeta, name: Utf8String) -> Span | #none {
+  start = field.span.start.raw;
+  end = min(field.span.end.raw, src.byte_len);
+  if start < 0 || start >= end { #none } else {
+    text = utf8_byte_slice(src, start, end);
+    s0 = if field.renamed {
+      colon = loop i {
+        initial .h = -1;
+        while h < 0 && i < text.byte_len;
+        if (text.byte_at(i) else #outOfBounds -> 0) == 58 {
+          h' = i;
+        };
+      }.h;
+      if colon >= 0 then colon + 1 else 0
+    } else { 0 };
+    off = skip_ws(text, s0);
+    abs_s = start + off;
+    abs_e = abs_s + name.byte_len;
+    if abs_e <= src.byte_len && utf8_byte_slice(src, abs_s, abs_e) == name {
+      span_new(field.span.file, BytePos(raw: abs_s), BytePos(raw: abs_e))
+    } else { #none }
+  }
+}
+
+/// Locates the exact byte span of [name] at the `target_idx`-th target of a binding LHS.
+local locate_nth_target(
+  src: Utf8String,
+  span: Span,
+  target_idx: int,
+  name: Utf8String,
+  strip_parens: bool,
+  strip_initial: bool,
+) -> Span | #none {
+  start = span.start.raw;
+  end = min(span.end.raw, src.byte_len);
+  if start < 0 || start >= end { #none } else {
+    text = utf8_byte_slice(src, start, end);
+    p0 = skip_ws(text, 0);
+    p1 = if strip_initial && p0 + 7 <= text.byte_len && utf8_byte_slice(text, p0, p0 + 7) == "initial" {
+      skip_ws(text, p0 + 7)
+    } else if strip_initial { -1 } else { p0 };
+    if p1 < 0 { #none } else {
+      p2 = if strip_parens && (text.byte_at(p1) else #outOfBounds -> 0) == 40 then p1 + 1 else p1;
+      loop {
+        initial pos = p2;
+        initial cur_idx = 0;
+        initial .out: Span | #none = #none;
+        initial done = false;
+        while !done && pos < text.byte_len;
+        q = skip_ws(text, pos);
+        if cur_idx == target_idx {
+          done' = true;
+          abs_s = start + q;
+          abs_e = abs_s + name.byte_len;
+          if abs_e <= src.byte_len && utf8_byte_slice(src, abs_s, abs_e) == name {
+            out' = span_new(span.file, BytePos(raw: abs_s), BytePos(raw: abs_e));
+          };
+        } else {
+          nxt = loop {
+            initial .r = q;
+            while r < text.byte_len
+              && (text.byte_at(r) else #outOfBounds -> 0) != 44
+              && (text.byte_at(r) else #outOfBounds -> 0) != 61;
+            r' = r + 1;
+          }.r;
+          if (text.byte_at(nxt) else #outOfBounds -> 0) == 44 {
+            pos' = nxt + 1;
+            cur_idx' = cur_idx + 1;
+          } else {
+            done' = true;
+          };
+        };
+      }.out
+    }
+  }
+}
+
+/// Locates the exact byte span of [name] inside [binder]'s declaration LHS.
+///
+/// ## Params
+/// - [src]: Raw unit source text.
+/// - [binder]: Unused [BinderRecord].
+/// - [name]: Resolved identifier name.
+///
+/// ## Returns
+/// Exact identifier `Span`, or `#none`.
+locate_binder_name_span(src: Utf8String, binder: BinderRecord, name: Utf8String) -> Span
+  | #none = match binder.kind {
+  #recordBind(f) -> locate_record_field_binder(src, f, name),
+  #plainBind(idx) -> locate_nth_target(src, binder.decl_span, idx, name, false, false),
+  #tupleBind(idx) -> locate_nth_target(src, binder.decl_span, idx, name, true, false),
+  #initial(idx) -> locate_nth_target(src, binder.decl_span, idx, name, false, true),
+  _ -> locate_nth_target(src, binder.decl_span, 0, name, false, false),
+};
+
+/// Attaches verified removal or `_` discard repairs for an unused pure local binder.
+local add_remove_or_discard_repair(
+  doc: DiagDoc,
+  inputs: CheckInputs,
+  binder: BinderRecord,
+  name: Utf8String,
+  name_span: Span,
+  loop_updates: ([Span], bool) | #none,
+) -> DiagDoc {
+  if binder.writes_external { doc } else if binder.total_targets > 1 {
+    opt = match binder.kind {
+      #recordBind(f) -> if !f.renamed {
+        fnm = match interner_resolve(inputs.interner, f.field) { #none -> name, s -> s };
+        repair_with_safety(
+          repair_single(
+            name_span,
+            fnm ++ ": _",
+            "discard unused destructured field `" ++ name ++ "` with `_`",
+          ),
+          #behaviorPreserving,
+        )
+      } else {
+        repair_with_safety(
+          repair_single(name_span, "_", "discard unused destructured element `" ++ name ++ "` with `_`"),
+          #behaviorPreserving,
+        )
+      },
+      _ -> repair_with_safety(
+        repair_single(name_span, "_", "discard unused destructured element `" ++ name ++ "` with `_`"),
+        #behaviorPreserving,
+      ),
+    };
+    push_verified_repair(doc, inputs.source, opt)
+  } else {
+    match loop_updates {
+      (upd_spans, has_multi) -> if has_multi { doc } else if upd_spans.len > 0 {
+        es0: [TextEdit] = [TextEdit(span: binder.stmt_span, replacement: "")];
+        edits = loop i {
+          initial .acc = es0;
+          while i < upd_spans.len;
+          acc' = match upd_spans[i] {
+            #outOfBounds -> acc,
+            sp -> acc.push(TextEdit(span: sp, replacement: "")),
+          };
+        }.acc;
+        opt = repair_with_safety(
+          repair_multi("remove unused loop variable `" ++ name ++ "` and its updates", edits),
+          #behaviorPreserving,
+        );
+        push_verified_repair(doc, inputs.source, opt)
+      } else {
+        rm = repair_with_safety(
+          repair_single(binder.stmt_span, "", "remove unused binding `" ++ name ++ "`"),
+          #behaviorPreserving,
+        );
+        push_verified_repair(doc, inputs.source, rm)
+      },
+      #none -> {
+        rm = repair_with_safety(
+          repair_single(binder.stmt_span, "", "remove unused binding `" ++ name ++ "`"),
+          #behaviorPreserving,
+        );
+        push_verified_repair(doc, inputs.source, rm)
+      },
+    }
+  }
+}
+
+/// Emits `W_UNUSED_VALUE` with verified closed repairs for an unused local binder.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [binder]: Unused [BinderRecord].
+/// - [loop_updates]: Optional dead update spans `(single_update_spans, has_multi_target)`.
+///
+/// ## Returns
+/// Updated `CheckEnv`. Attaches expose/underscore-rename/remove repairs when [sp] locates the binder
+/// identifier.
+local add_located_binder_repairs(
+  d1: DiagDoc,
+  inputs: CheckInputs,
+  binder: BinderRecord,
+  name: Utf8String,
+  sp: Span,
+  loop_updates: ([Span], bool) | #none,
+) -> DiagDoc {
+  ns = span_new(sp.file, sp.start, sp.start);
+  can_expose = !binder.block_has_bare_return && !match binder.kind { #localFn -> true, _ -> false };
+  d2 = if can_expose {
+    dot = repair_insert_leading_dot(
+      ns,
+      "expose `" ++ name ++ "` as a dot-prefixed block field `." ++ name ++ "`",
+      #apiChanging,
+    );
+    push_verified_repair(d1, inputs.source, dot)
+  } else { d1 };
+  has_dead_upd = match loop_updates { #none -> false, (us, multi) -> us.len > 0 || multi };
+  d3 = if !has_dead_upd {
+    ren = match binder.kind {
+      #recordBind(f) -> if !f.renamed {
+        fnm = match interner_resolve(inputs.interner, f.field) { #none -> name, s -> s };
+        repair_with_safety(
+          repair_single(
+            sp,
+            fnm ++ ": _" ++ name,
+            "rename unused binding `" ++ name ++ "` to `_" ++ name ++ "`",
+          ),
+          #behaviorPreserving,
+        )
+      } else {
+        repair_with_safety(
+          repair_single(ns, "_", "prefix `" ++ name ++ "` with `_` to mark it intentionally unused"),
+          #behaviorPreserving,
+        )
+      },
+      _ -> repair_with_safety(
+        repair_single(ns, "_", "prefix `" ++ name ++ "` with `_` to mark it intentionally unused"),
+        #behaviorPreserving,
+      ),
+    };
+    push_verified_repair(d2, inputs.source, ren)
+  } else { d2 };
+  add_remove_or_discard_repair(d3, inputs, binder, name, sp, loop_updates)
+}
+
+/// Emits `W_UNUSED_VALUE` for an unused block-local binder.
+emit_unused_binder(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  binder: BinderRecord,
+  loop_updates: ([Span], bool) | #none,
+) -> CheckEnv {
+  name = match interner_resolve(inputs.interner, binder.sym) { #none -> "?", s -> s };
+  name_span: Span | #none = match inputs.source {
+    #none -> #none,
+    src -> locate_binder_name_span(src, binder, name),
+  };
+  primary = match name_span { #none -> binder.stmt_span, sp -> sp };
+  kind_label = match binder.kind {
+    #initial(_) -> "loop state variable",
+    #indexedDef -> "local indexed family",
+    #localFn -> "local function",
+    _ -> "local binding",
+  };
+  d0 = diag_warning(
+    W_UNUSED_VALUE,
+    primary,
+    "unused " ++ kind_label ++ " `" ++ name ++ "` has no reachable consumer",
+  );
+  d1 = set_primary_label(d0, "computed value `" ++ name ++ "` is never read or exposed");
+  d_fin = match name_span {
+    #none -> if !binder.writes_external
+      && binder.total_targets == 1
+      && !match binder.kind { #initial(_) -> true, _ -> false } {
+      rm = repair_with_safety(
+        repair_single(binder.stmt_span, "", "remove unused " ++ kind_label ++ " `" ++ name ++ "`"),
+        #behaviorPreserving,
+      );
+      push_verified_repair(d1, inputs.source, rm)
+    } else { d1 },
+    sp -> add_located_binder_repairs(d1, inputs, binder, name, sp, loop_updates),
+  };
+  check_env_push_diag(env, d_fin)
+}
+
+/// Emits `W_UNUSED_VALUE` with verified closed repairs for a discarded non-`Empty` expression statement.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [stmt]: Unused [ExprStmtRecord].
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_unused_expr_stmt(env: CheckEnv, inputs: CheckInputs, stmt: ExprStmtRecord) -> CheckEnv {
+  d0 = diag_warning(W_UNUSED_VALUE, stmt.expr_span, "computed expression statement value is unused");
+  d1 = set_primary_label(d0, "this expression produces a non-`Empty` value that is discarded");
+  es = span_new(stmt.expr_span.file, stmt.expr_span.start, stmt.expr_span.start);
+  d2 = push_verified_repair(d1, inputs.source, repair_discard_unused_expr(es));
+  d3 = if !stmt.writes_external {
+    rm = repair_with_safety(
+      repair_single(stmt.stmt_span, "", "remove unused pure expression statement"),
+      #behaviorPreserving,
+    );
+    push_verified_repair(d2, inputs.source, rm)
+  } else { d2 };
+  check_env_push_diag(env, d3)
+}

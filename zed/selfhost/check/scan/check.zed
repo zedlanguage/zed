@@ -1,0 +1,422 @@
+//! Surface method checking (`scan`, `scanLeft`, `scanInclusive`, `scanExclusive`), bidirectional
+//! accumulator-lambda expectations, strategy-tag enforcement, and `OrderTable` / `ScanTable` registration
+//! (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/scan/check.rs
+
+import check.s3_core.coll_shape.{
+  array_len_bounds,
+  extract_call_arg_exprs,
+  extract_collection_shape,
+  preserve_array_len_type,
+  wrap_atoms,
+};
+
+import check.s3_core.diag_helpers.{E_ARITY_MISMATCH};
+
+import check.s3_core.env.{CallSite, CheckEnv, CheckInputs, ResolvedCallArg, check_env_push_diag};
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import check.s3_core.order_types.{order_table_set};
+
+import check.scan.carrier.{allowed_fsm_atoms_of_acc, is_pure_bare_atom_set};
+
+import check.scan.carrier_widen.{choose_plan_acc_type, compute_output_elem_type, widen_scan_acc_type};
+
+import check.scan.check_peek.{peek_init_acc_type, scan_body_has_failure_atoms};
+
+import check.scan.check_ty.{StepCheckReq, check_scan_step, parse_strategy_arg};
+
+import check.scan.diag.{missing_identity_diag, non_associative_strategy_diag, unlifted_atoms_diag};
+
+import check.scan.synth.{synthesize_scan_combiner};
+
+import check.scan.synth_helpers.{ScanSynthCtx};
+
+import check.scan.types.{
+  CheckedScanPlan,
+  ScanMethodKind,
+  ScanRefusalReason,
+  ScanStrategyOverride,
+  ScanTable,
+  parse_scan_method_name,
+  scan_method_as_str,
+  scan_method_direction,
+  scan_table_record,
+};
+
+import diag.model.{diag_error};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_func};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import zir.scan_plan.{ScanIdentity};
+
+/// Output of `try_check_scan_method`.
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [table]: Updated `ScanTable`.
+/// - [ty]: Inferred scan output array type, or `#none` when not a scan method.
+struct ScanDispatchOut { env: CheckEnv, table: ScanTable, ty: TypeId | #none }
+
+/// Parsed surface scan call arguments.
+local struct ParsedScanArgs {
+  is_one_arg: bool,
+  init_arg: ResolvedCallArg | #none,
+  step_arg: ResolvedCallArg,
+  step_expr: ExprId | #none,
+  strategy_override: ScanStrategyOverride | #none,
+  strategy_span: Span | #none,
+}
+
+/// Resolved seed and step types for a scan call.
+local struct ResolvedScanStep {
+  env: CheckEnv,
+  pure_elem: TypeId,
+  raw_seed_ty: TypeId,
+  pure_step_ret: TypeId,
+  plan_acc_ty: TypeId,
+  atoms: TypeId,
+  body_fail_atoms: bool,
+}
+
+/// Returns `true` iff [root] provides a finite initial seed directly in the state carrier.
+///
+/// ## Params
+/// - [root]: Synthesized `ScanIdentity`.
+///
+/// ## Returns
+/// `true` for scalar/collection/tuple state identities; `false` for `#noIdentity`, affine, matrix, or FSM.
+has_state_carrier_identity(root: ScanIdentity) -> bool {
+  ei: [ScanIdentity] = [];
+  loop {
+    initial stack: [ScanIdentity] = [root];
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, id) = stack.pop() else #empty -> (ei, #intZero);
+    match id {
+      #noIdentity -> {
+        ok' = false;
+        stack' = srest;
+      },
+      #affineIdentity(_) -> {
+        ok' = false;
+        stack' = srest;
+      },
+      #matrixIdentity(_, _) -> {
+        ok' = false;
+        stack' = srest;
+      },
+      #fsmIdentity(_) -> {
+        ok' = false;
+        stack' = srest;
+      },
+      #tuple(xs) -> {
+        stack' = srest.concat(xs);
+      },
+      _ -> {
+        stack' = srest;
+      },
+    };
+  }.ok
+}
+
+/// Computes bidirectional expected parameter types for prefix-scan methods.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [method]: Method symbol handle.
+/// - [recv_ty]: Optional receiver type.
+/// - [args]: Surface call arguments.
+///
+/// ## Returns
+/// Pair `(updated_env, expected_types | #none)`.
+expected_scan_method_param_types(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  method: SymId,
+  recv_ty: TypeId | #none,
+  args: [CallArg],
+) -> (CheckEnv, [TypeId] | #none) = match interner_resolve(inputs.interner, method) {
+  #none -> (env, #none),
+  mname -> match recv_ty {
+    #none -> (env, #none),
+    rty -> match parse_scan_method_name(mname) {
+      #none -> (env, #none),
+      _ -> {
+        rp = without_atoms(env.arena, rty);
+        cs = extract_collection_shape(rp.arena, rp.id);
+        match cs.shape {
+          #none -> (env with { arena = cs.arena }, #none),
+          shape -> {
+            e0 = env with { arena = cs.arena };
+            if args.len == 1 {
+              rw = widen_scan_acc_type(e0.arena, shape.val, true);
+              rf = arena_func(rw.arena, [rw.id, shape.val], rw.arena.any);
+              (e0 with { arena = rf.arena }, [rf.id])
+            } else if args.len == 2 || args.len == 3 {
+              a0_val = match args[0] { #outOfBounds -> #none, a -> a.value };
+              (e1, acc_ty) = match a0_val {
+                #none -> (e0, e0.arena.any),
+                ex -> peek_init_acc_type(e0, inputs, ex, shape.val),
+              };
+              rf = arena_func(e1.arena, [acc_ty, shape.val], e1.arena.any);
+              any = rf.arena.any;
+              out = if args.len == 2 then [any, rf.id] else [any, rf.id, any];
+              (e1 with { arena = rf.arena }, out)
+            } else { (e0, #none) }
+          },
+        }
+      },
+    },
+  },
+};
+
+/// Validates scan arity (`1..=3`) and splits `(init, step, strategy)`.
+local parse_scan_call_args(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  kind: ScanMethodKind,
+  site: CallSite,
+  rest: [ResolvedCallArg],
+) -> (CheckEnv, ParsedScanArgs | #none) {
+  if rest.len == 0 || rest.len > 3 {
+    msg = "`" ++ scan_method_as_str(kind) ++ "` expects 1 to 3 arguments, found " ++ int_to_dec(rest.len);
+    out: (CheckEnv, ParsedScanArgs | #none) = (
+      check_env_push_diag(env, diag_error(E_ARITY_MISMATCH, site.span, msg)),
+      #none,
+    );
+    out
+  } else {
+    (recv_opt, arg_exprs) = extract_call_arg_exprs(inputs.ast, site.call_id);
+    _ = match recv_opt { #none -> 0, r -> r };
+    def_arg = ResolvedCallArg(label: #none, ty: env.arena.never, span: site.span);
+    is_one = rest.len == 1;
+    init_arg: ResolvedCallArg | #none = if is_one then #none else (rest[0] else #outOfBounds -> def_arg);
+    step_arg = if is_one { rest[0] else #outOfBounds -> def_arg } else {
+      rest[1] else #outOfBounds -> def_arg
+    };
+    step_idx = if is_one then 0 else 1;
+    step_expr: ExprId | #none = arg_exprs[step_idx] else #outOfBounds -> #none;
+    st = if rest.len == 3 {
+      sa = rest[2] else #outOfBounds -> def_arg;
+      (es, so) = parse_strategy_arg(env, inputs, sa);
+      .e1 = es;
+      .strat: ScanStrategyOverride | #none = so;
+      .strat_sp: Span | #none = sa.span;
+    } else {
+      .e1 = env;
+      .strat: ScanStrategyOverride | #none = #none;
+      .strat_sp: Span | #none = #none;
+    };
+    (
+      st.e1,
+      ParsedScanArgs(
+        is_one_arg: is_one,
+        init_arg:,
+        step_arg:,
+        step_expr:,
+        strategy_override: st.strat,
+        strategy_span: st.strat_sp,
+      ),
+    )
+  }
+}
+
+/// Resolves seed/step types and checks Unlifted-Carrier failure atoms inside the step body.
+local resolve_seed_and_step(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  kind: ScanMethodKind,
+  elem_ty: TypeId,
+  parsed: ParsedScanArgs,
+) -> ResolvedScanStep {
+  r_ea = extract_atoms(env.arena, elem_ty);
+  r_pe = without_atoms(r_ea.arena, elem_ty);
+  (ar0, seed_atoms, raw_seed_ty, is_fsm_seed) = match parsed.init_arg {
+    #none -> (r_pe.arena, r_pe.arena.never, r_pe.id, false),
+    a -> if is_pure_bare_atom_set(r_pe.arena, a.ty) { (r_pe.arena, r_pe.arena.never, a.ty, true) } else {
+      rsa = extract_atoms(r_pe.arena, a.ty);
+      rsw = without_atoms(rsa.arena, a.ty);
+      (rsw.arena, rsa.id, rsw.id, false)
+    },
+  };
+  r_acc = widen_scan_acc_type(ar0, raw_seed_ty, parsed.is_one_arg);
+  st = check_scan_step(
+    env with { arena = r_acc.arena },
+    inputs,
+    StepCheckReq(
+      kind:,
+      raw_seed_ty:,
+      acc_ty: r_acc.id,
+      elem_ty:,
+      step_arg: parsed.step_arg,
+      step_expr: parsed.step_expr,
+    ),
+  );
+  is_fsm_ret = is_fsm_seed && is_pure_bare_atom_set(st.env.arena, st.ret_ty);
+  (ar1, ret_atoms, pure_step_ret) = if is_fsm_ret { (st.env.arena, st.env.arena.never, st.ret_ty) } else {
+    rra = extract_atoms(st.env.arena, st.ret_ty);
+    rrw = without_atoms(rra.arena, st.ret_ty);
+    (rrw.arena, rra.id, rrw.id)
+  };
+  r_plan = choose_plan_acc_type(ar1, raw_seed_ty, pure_step_ret, r_acc.id);
+  (ar2, allowed_fsm) = allowed_fsm_atoms_of_acc(r_plan.arena, r_plan.id);
+  (e1, body_fail_atoms) = match parsed.step_expr {
+    #none -> (st.env with { arena = ar2 }, false),
+    se -> scan_body_has_failure_atoms(st.env with { arena = ar2 }, inputs.ast, se, allowed_fsm),
+  };
+  r_atoms = arena_union(e1.arena, [r_ea.id, seed_atoms, st.fn_atoms, ret_atoms]);
+  ResolvedScanStep(
+    env: e1 with { arena = r_atoms.arena },
+    pure_elem: r_pe.id,
+    raw_seed_ty:,
+    pure_step_ret:,
+    plan_acc_ty: r_plan.id,
+    atoms: r_atoms.id,
+    body_fail_atoms:,
+  )
+}
+
+/// Emits scan refusal diagnostics (`E_SCAN_MISSING_IDENTITY`, `E_SCAN_UNLIFTED_ATOMS`,
+/// `E_SCAN_NON_ASSOCIATIVE`) when required.
+local emit_scan_diagnostics(
+  env: CheckEnv,
+  checked: CheckedScanPlan,
+  call_span: Span,
+  parsed: ParsedScanArgs,
+  has_atoms: bool,
+) -> CheckEnv {
+  e0 = if parsed.is_one_arg && !has_state_carrier_identity(checked.plan.identity) {
+    check_env_push_diag(env, missing_identity_diag(call_span, parsed.step_arg.span, checked.rationale))
+  } else { env };
+  sspan = match parsed.strategy_span { #none -> call_span, sp -> sp };
+  is_fb = match checked.plan.combiner { #single(#sequentialFallback(_)) -> true, _ -> false };
+  is_par = match checked.plan.strategy { #blellochParallel -> true, _ -> false };
+  match parsed.strategy_override {
+    #parallel -> if !is_par {
+      is_unlifted = has_atoms || match checked.refusal { #unliftedAtoms -> true, _ -> false };
+      d = if is_unlifted { unlifted_atoms_diag(call_span, sspan, checked.rationale) } else {
+        refusal: ScanRefusalReason = match checked.refusal { #none -> #opaqueAccTransform, r -> r };
+        non_associative_strategy_diag(call_span, sspan, refusal, checked.rationale, !is_fb)
+      };
+      check_env_push_diag(e0, d)
+    } else { e0 },
+    #canonicalTree -> if is_fb {
+      refusal: ScanRefusalReason = match checked.refusal { #none -> #opaqueAccTransform, r -> r };
+      check_env_push_diag(
+        e0,
+        non_associative_strategy_diag(call_span, sspan, refusal, checked.rationale, false),
+      )
+    } else { e0 },
+    _ -> e0,
+  }
+}
+
+/// Checks a built-in prefix-scan method call (`scan`, `scanLeft`, `scanInclusive`, `scanExclusive`).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Active `ScanTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [site]: Call site metadata.
+/// - [args]: Resolved arguments (index 0 is receiver).
+///
+/// ## Returns
+/// [ScanDispatchOut].
+try_check_scan_method(
+  env: CheckEnv,
+  table: ScanTable,
+  inputs: CheckInputs,
+  site: CallSite,
+  args: [ResolvedCallArg],
+) -> ScanDispatchOut {
+  if args.len == 0 { ScanDispatchOut(env:, table:, ty: #none) } else {
+    match interner_resolve(inputs.interner, site.callee_name) {
+      #none -> ScanDispatchOut(env:, table:, ty: #none),
+      mname -> match parse_scan_method_name(mname) {
+        #none -> ScanDispatchOut(env:, table:, ty: #none),
+        kind -> {
+          def_arg = ResolvedCallArg(label: #none, ty: env.arena.never, span: site.span);
+          recv = args[0] else #outOfBounds -> def_arg;
+          ra_r = extract_atoms(env.arena, recv.ty);
+          rp_r = without_atoms(ra_r.arena, recv.ty);
+          cs = extract_collection_shape(rp_r.arena, rp_r.id);
+          match cs.shape {
+            #none -> ScanDispatchOut(env: env with { arena = cs.arena }, table:, ty: #none),
+            shape -> {
+              e0 = env with { arena = cs.arena };
+              rest = loop i {
+                initial .out: [ResolvedCallArg] = [];
+                while i + 1 < args.len;
+                out' = out.push(args[i + 1] else #outOfBounds -> def_arg);
+              }.out;
+              (e1, parsed_opt) = parse_scan_call_args(e0, inputs, kind, site, rest);
+              match parsed_opt {
+                #none -> {
+                  ra = arena_array(e1.arena, shape.val);
+                  ScanDispatchOut(env: e1 with { arena = ra.arena }, table:, ty: ra.id)
+                },
+                parsed -> {
+                  rs = resolve_seed_and_step(e1, inputs, kind, shape.val, parsed);
+                  r_all = arena_union(rs.env.arena, [ra_r.id, rs.atoms]);
+                  e2 = rs.env with { arena = r_all.arena };
+                  has_atoms = !type_id_eq(r_all.id, e2.arena.never) || rs.body_fail_atoms;
+                  output_trivial = match array_len_bounds(e2.arena, rp_r.id) {
+                    #none -> false,
+                    (_, hi_opt) -> match hi_opt { #none -> false, hi -> hi <= 1 },
+                  };
+                  checked = synthesize_scan_combiner(
+                    e2,
+                    inputs,
+                    ScanSynthCtx(
+                      direction: scan_method_direction(kind),
+                      acc_ty: rs.plan_acc_ty,
+                      elem_ty: rs.pure_elem,
+                      seed_ty: rs.raw_seed_ty,
+                      step_expr: parsed.step_expr,
+                      has_atoms:,
+                      output_trivial:,
+                      strategy_override: parsed.strategy_override,
+                    ),
+                  );
+                  e3 = emit_scan_diagnostics(e2, checked, site.span, parsed, has_atoms);
+                  t1 = scan_table_record(table, site.call_id, checked);
+                  r_el = compute_output_elem_type(
+                    e3.arena,
+                    scan_method_direction(kind),
+                    rs.raw_seed_ty,
+                    rs.pure_step_ret,
+                  );
+                  r_arr = preserve_array_len_type(r_el.arena, rp_r.id, r_el.id);
+                  rw = wrap_atoms(r_arr.arena, r_arr.id, r_all.id);
+                  e4 = e3 with {
+                    arena = rw.arena,
+                    orders = order_table_set(e3.orders, site.call_id, checked.output_order),
+                  };
+                  ScanDispatchOut(env: e4, table: t1, ty: rw.id)
+                },
+              }
+            },
+          }
+        },
+      },
+    }
+  }
+}

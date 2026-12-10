@@ -1,0 +1,426 @@
+//! Strictly `O(|AST| + V + E)` SCC pre-pass discovering Form 0 (functionally empty) callables before body
+//! checking (`design/03-02 §2.1`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/prepass.rs
+
+import check.block_check.ast_kids.{push_indexed_exprs, push_non_block_exprs, push_stmt_exprs, unwrap_decl_id};
+
+import check.block_check.dot_assign.{stmt_exposes_for_prepass, stmt_non_log_expr, unwrap_annotated};
+
+import check.block_check.prepass_unclassified.{loop_has_exposed_outputs};
+
+import check.block_check.sinks.{
+  is_builtin_or_unresolved_callee,
+  is_builtin_void_sink_method,
+  is_builtin_write_sink_name,
+};
+
+import check.block_check.types.{BlockTable};
+
+import check.s3_core.env.{ResolvedView, rv_decl_def, rv_expr_resolution, rv_overload_candidates};
+
+import ds.graph.{
+  DiGraphBuilder,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.id.{NodeId, fill_bools, set_bool};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Candidate callable index built in one `O(|AST|)` pass.
+local struct PrepassIndex {
+  candidates: [(DefId, ExprId)],
+  def_to_idx: Map(int, int),
+  method_defs_by_name: Map(int, [int]),
+}
+
+/// Pushes parameter default expressions onto [ework].
+local push_param_defaults(params: [Param], ework: [ExprId]) -> [ExprId] = loop k {
+  initial .w = ework;
+  while k < params.len;
+  w' = match params[k] { #outOfBounds -> w, p -> match p.default { #none -> w, d -> w.push(d) } };
+}.w;
+
+/// Collects one declaration candidate and pushes its body/default expressions onto [ework].
+local step_decl_candidate(
+  ast: AstArena,
+  resolved: ResolvedView,
+  raw_did: DeclId,
+  idx: PrepassIndex,
+  ework: [ExprId],
+) -> (PrepassIndex, [ExprId]) {
+  ei: [int] = [];
+  did = unwrap_decl_id(ast, raw_did);
+  match arena_decl(ast, did) {
+    #function(f) -> {
+      idx1 = match rv_decl_def(resolved, did) {
+        #none -> idx,
+        d -> {
+          ci = idx.candidates.len;
+          idx with {
+            candidates = idx.candidates.push((d, f.body)),
+            def_to_idx = idx.def_to_idx.set(d.raw, ci),
+          }
+        },
+      };
+      (idx1, push_param_defaults(f.params, ework).push(f.body))
+    },
+    #method(m) -> {
+      idx1 = match rv_decl_def(resolved, did) {
+        #none -> idx,
+        d -> {
+          ci = idx.candidates.len;
+          prev = idx.method_defs_by_name.get(m.name.raw) else #notFound -> ei;
+          idx with {
+            candidates = idx.candidates.push((d, m.body)),
+            def_to_idx = idx.def_to_idx.set(d.raw, ci),
+            method_defs_by_name = idx.method_defs_by_name.set(m.name.raw, prev.push(ci)),
+          }
+        },
+      };
+      (idx1, push_param_defaults(m.params, ework).push(m.body))
+    },
+    #bind(b) -> (idx, ework.push(b.value)),
+    #expr(e) -> (idx, ework.push(e)),
+    #indexedDef(ix) -> (idx, push_indexed_exprs(ix.keys, ix.value, ix.boundaries, ework)),
+    #push(p) -> (idx, ework.push(p.value).concat(p.target.keys)),
+    _ -> (idx, ework),
+  }
+}
+
+/// Collects all top-level and nested callable candidates in `O(|AST|)`.
+local collect_callable_candidates(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+) -> PrepassIndex {
+  ei: [int] = [];
+  loop {
+    initial dwork: [DeclId] = top_decls;
+    initial ework: [ExprId] = [];
+    initial .idx = PrepassIndex(candidates: [], def_to_idx: Map(), method_defs_by_name: Map());
+    while dwork.len > 0 || ework.len > 0;
+    if dwork.len > 0 {
+      (dr, raw_did) = dwork.pop() else #empty -> (ei, -1);
+      (idx1, ew1) = step_decl_candidate(ast, resolved, raw_did, idx, ework);
+      dwork' = dr;
+      idx' = idx1;
+      ework' = ew1;
+    } else {
+      (er, eid) = ework.pop() else #empty -> (ei, -1);
+      match arena_expr(ast, eid) {
+        #lambda(lm) -> {
+          ework' = push_param_defaults(lm.params, er).push(lm.body);
+        },
+        #block(b) -> {
+          ew0 = match b.tail { #none -> er, t -> er.push(t) };
+          blk = loop k {
+            initial .dw = dwork;
+            initial .ew = ew0;
+            while k < b.stmts.len;
+            sid = b.stmts[k] else #outOfBounds -> -1;
+            (dw1, ew1) = match arena_stmt(ast, sid) {
+              #decl(d) -> (dw.push(d), ew),
+              _ -> (dw, push_stmt_exprs(ast, sid, ew)),
+            };
+            dw' = dw1;
+            ew' = ew1;
+          };
+          dwork' = blk.dw;
+          ework' = blk.ew;
+        },
+        #none -> {
+          ework' = er;
+        },
+        ex -> {
+          ework' = push_non_block_exprs(ex, er);
+        },
+      };
+    };
+  }.idx
+}
+
+/// Checks whether a `#call` callee stays Form 0 and records call edges onto [g].
+local check_call_stmt_dep(
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  idx: PrepassIndex,
+  owner: NodeId,
+  callee: ExprId,
+  g: DiGraphBuilder,
+) -> (bool, DiGraphBuilder) {
+  is_sink = match arena_expr(ast, callee) {
+    #name(s) -> match interner_resolve(interner, s) {
+      #none -> false,
+      n -> is_builtin_write_sink_name(n) || n == "emit",
+    },
+    _ -> false,
+  };
+  match rv_expr_resolution(resolved, callee) {
+    #resSingle(d) -> match idx.def_to_idx.get(d.raw) {
+      #notFound -> (is_builtin_or_unresolved_callee(resolved, callee) && is_sink, g),
+      dst -> (true, digraph_builder_add_edge(g, owner, NodeId(raw: dst))),
+    },
+    #resOverload(oid) -> {
+      cands = rv_overload_candidates(resolved, oid);
+      all_in = cands.len > 0
+        && loop i {
+          initial .ok = true;
+          while ok && i < cands.len;
+          if !idx.def_to_idx.contains(cands[i] else #outOfBounds -> -1) {
+            ok' = false;
+          };
+        }.ok;
+      if !all_in { (false, g) } else {
+        g1 = loop i {
+          initial .gg = g;
+          while i < cands.len;
+          d = cands[i] else #outOfBounds -> -1;
+          gg' = match idx.def_to_idx.get(d) {
+            #notFound -> gg,
+            dst -> digraph_builder_add_edge(gg, owner, NodeId(raw: dst)),
+          };
+        }.gg;
+        (true, g1)
+      }
+    },
+    _ -> (is_sink, g),
+  }
+}
+
+/// Checks whether statement-position expression [eid] stays Form 0 and records call edges onto [g].
+local check_stmt_only_dep(
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  idx: PrepassIndex,
+  owner: NodeId,
+  eid: ExprId,
+  stack: [ExprId],
+  g: DiGraphBuilder,
+) -> (bool, [ExprId], DiGraphBuilder) {
+  inner = unwrap_annotated(ast, eid);
+  match arena_expr(ast, inner) {
+    #block(_) -> (true, stack.push(inner), g),
+    #if(_) -> (true, stack.push(inner), g),
+    #match(_) -> (true, stack.push(inner), g),
+    #for(_) -> (true, stack.push(inner), g),
+    #loop(_) -> (true, stack.push(inner), g),
+    #mutMethodCall(_) -> (true, stack, g),
+    #call(c) -> {
+      (ok, g1) = check_call_stmt_dep(ast, resolved, interner, idx, owner, c.callee, g);
+      (ok, stack, g1)
+    },
+    #methodCall(mc) -> match idx.method_defs_by_name.get(mc.method.raw) {
+      #notFound -> (is_builtin_void_sink_method(interner, mc.method), stack, g),
+      cands -> if cands.len > 0 {
+        g1 = loop i {
+          initial .gg = g;
+          while i < cands.len;
+          dst = cands[i] else #outOfBounds -> -1;
+          gg' = digraph_builder_add_edge(gg, owner, NodeId(raw: dst));
+        }.gg;
+        (true, stack, g1)
+      } else { (is_builtin_void_sink_method(interner, mc.method), stack, g) },
+    },
+    _ -> (false, stack, g),
+  }
+}
+
+/// Scans block statements for Form 0 compliance inside `scan_empty_candidate_body`.
+local scan_empty_block_stmts(
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  idx: PrepassIndex,
+  owner: NodeId,
+  stmts: [StmtId],
+  s1: [ExprId],
+  g1: DiGraphBuilder,
+) -> (bool, [ExprId], DiGraphBuilder) {
+  res_s = loop i {
+    initial .ss = s1;
+    initial .gg = g1;
+    initial .sok = true;
+    while sok && i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> -1;
+    is_ret = match arena_stmt(ast, sid) { #return(_) -> true, _ -> false };
+    if stmt_exposes_for_prepass(ast, interner, sid) || is_ret {
+      sok' = false;
+    } else {
+      (dok, ss1, gg1) = match stmt_non_log_expr(ast, interner, sid) {
+        #none -> (true, ss, gg),
+        e -> check_stmt_only_dep(ast, resolved, interner, idx, owner, e, ss, gg),
+      };
+      sok' = dok;
+      ss' = ss1;
+      gg' = gg1;
+    };
+  };
+  (res_s.sok, res_s.ss, res_s.gg)
+}
+
+/// Scans candidate callable body [root] and adds call-graph edges onto [g].
+local scan_empty_candidate_body(
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  idx: PrepassIndex,
+  owner: NodeId,
+  root: ExprId,
+  g: DiGraphBuilder,
+) -> (bool, DiGraphBuilder) {
+  ei: [ExprId] = [];
+  st = loop {
+    initial stack: [ExprId] = [root];
+    initial .gb = g;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, eid) = stack.pop() else #empty -> (ei, -1);
+    match arena_expr(ast, eid) {
+      #block(b) -> {
+        (t_ok, s1, g1) = match b.tail {
+          #none -> (true, srest, gb),
+          tl -> check_stmt_only_dep(ast, resolved, interner, idx, owner, tl, srest, gb),
+        };
+        if !t_ok {
+          ok' = false;
+          stack' = s1;
+          gb' = g1;
+        } else {
+          (sok, ss1, gg1) = scan_empty_block_stmts(ast, resolved, interner, idx, owner, b.stmts, s1, g1);
+          ok' = sok;
+          stack' = ss1;
+          gb' = gg1;
+        };
+      },
+      #if(ie) -> {
+        w1 = srest.push(ie.then_branch);
+        stack' = match ie.else_branch { #none -> w1, eb -> w1.push(eb) };
+      },
+      #match(m) -> if m.arms.len == 0 {
+        ok' = false;
+        stack' = srest;
+      } else {
+        stack' = loop i {
+          initial .w = srest;
+          while i < m.arms.len;
+          w' = match m.arms[i] { #outOfBounds -> w, a -> w.push(a.body) };
+        }.w;
+      },
+      #annotated(an) -> {
+        stack' = srest.push(an.expr);
+      },
+      #for(fr) -> {
+        stack' = srest.push(fr.body);
+      },
+      #loop(lp) -> if loop_has_exposed_outputs(ast, interner, eid) {
+        ok' = false;
+        stack' = srest;
+      } else {
+        stack' = srest.push(lp.body);
+      },
+      _ -> {
+        ok' = false;
+        stack' = srest;
+      },
+    };
+  };
+  (st.ok, st.gb)
+}
+
+/// Marks every top-level and nested function/method whose body is Form 0 in `tbl.empty_defs` in
+/// `O(|AST| + V + E)` via Tarjan SCC.
+///
+/// ## Params
+/// - [tbl]: Active `BlockTable`.
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Updated `BlockTable`.
+precollect_empty_callables(
+  tbl: BlockTable,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+) -> BlockTable {
+  idx = collect_callable_candidates(ast, top_decls, resolved);
+  n = idx.candidates.len;
+  if n == 0 { tbl } else {
+    scan = loop i {
+      initial .non_empty = fill_bools(n, false);
+      initial .gb = digraph_builder_with_nodes(n);
+      while i < n;
+      (_, body) = idx.candidates[i] else #outOfBounds -> (DefId(raw: -1), -1);
+      (is_empty_ok, gb1) = scan_empty_candidate_body(ast, resolved, interner, idx, NodeId(raw: i), body, gb);
+      gb' = gb1;
+      if !is_empty_ok {
+        non_empty' = set_bool(non_empty, i, true);
+      };
+    };
+    graph = digraph_builder_build(scan.gb);
+    sccs = tarjan_scc(graph);
+    propagated = loop ci {
+      initial .ne = scan.non_empty;
+      while ci < sccs.components.len;
+      comp: [NodeId] = sccs.components[ci] else #outOfBounds -> [];
+      any_ne = loop k {
+        initial .hit = false;
+        while !hit && k < comp.len;
+        u = comp[k] else #outOfBounds -> NodeId(raw: 0);
+        if ne[u.raw] else #outOfBounds -> false {
+          hit' = true;
+        } else {
+          succs = digraph_successors(graph, u);
+          s_hit = loop j {
+            initial .sh = false;
+            while !sh && j < succs.len;
+            v = succs[j] else #outOfBounds -> NodeId(raw: 0);
+            if ne[v.raw] else #outOfBounds -> false {
+              sh' = true;
+            };
+          }.sh;
+          if s_hit {
+            hit' = true;
+          };
+        };
+      }.hit;
+      if any_ne {
+        ne' = loop k {
+          initial .n2 = ne;
+          while k < comp.len;
+          u = comp[k] else #outOfBounds -> NodeId(raw: 0);
+          n2' = set_bool(n2, u.raw, true);
+        }.n2;
+      };
+    }.ne;
+    edefs = loop i {
+      initial .s = tbl.empty_defs;
+      while i < n;
+      if !(propagated[i] else #outOfBounds -> true) {
+        (def_id, _) = idx.candidates[i] else #outOfBounds -> (DefId(raw: -1), -1);
+        s' = s.insert(def_id.raw);
+      };
+    }.s;
+    tbl with { empty_defs = edefs }
+  }
+}

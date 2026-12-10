@@ -1,0 +1,365 @@
+//! Multi-dimensional boundary collection, collision reporting, and self-read scanning split from
+//! `check.gen.indexed_bounds_md`.
+//!
+//! Mirrors: crates/zed-check/src/gen/indexed_bounds_md.rs
+
+import check.gen.boundary_boxes.{check_multi_dim_boundary_collisions};
+
+import check.gen.boundary_expr.{
+  classify_relative_offset_typed,
+  extract_index_key_const_interval,
+  push_expr_children,
+};
+
+import check.gen.boundary_sym.{
+  SymBoundaryBox,
+  check_sym_boundary_collisions,
+  check_sym_box_overlap,
+  extract_index_key_sym_interval,
+  extract_sym_endpoint,
+};
+
+import check.gen.boundary_types.{
+  MultiDimBoundary,
+  PiecewiseDomain,
+  SymAxisInterval,
+  SymEndpoint,
+  sym_axis_is_empty,
+  sym_ep_const,
+};
+
+import check.gen.state.{IndexedDefState};
+
+import check.gen.types.{E_GEN_BOUNDARY_COLLISION, E_GEN_UNBOUNDED_LOOKBACK, emit_gen_error};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+/// Per-axis classification of a multi-dimensional self-read index expression.
+///
+/// ## Variants
+/// - [#rel]: Constant relative offset `i + off`.
+/// - [#boundedDyn]: Dynamic bounded lookback `i - k` with `k : int[1..=upper]`.
+/// - [#fixed]: Fixed symbolic or constant coordinate.
+/// - [#unversioned]: Unversioned dynamic index.
+type AxisReadKind = #rel(int) | #boundedDyn(int) | #fixed(SymEndpoint) | #unversioned;
+
+/// Converts an unguarded interval or symbolic-split `PiecewiseDomain` to a `SymAxisInterval`.
+///
+/// ## Params
+/// - [dom]: `PiecewiseDomain`.
+///
+/// ## Returns
+/// `SymAxisInterval | #none`.
+piecewise_domain_to_sym_interval(dom: PiecewiseDomain) -> SymAxisInterval | #none = match dom {
+  #interval(lo, hi, _, arm) -> match arm {
+    #none -> if lo <= hi then SymAxisInterval(lo: sym_ep_const(lo), hi: sym_ep_const(hi)) else #none,
+    _ -> #none,
+  },
+  #symbolicSplit(lo_sym, lo_off, hi_sym, hi_off, _, arm) -> match arm {
+    #none -> SymAxisInterval(
+      lo: SymEndpoint(sym: lo_sym, off: lo_off),
+      hi: SymEndpoint(sym: hi_sym, off: hi_off),
+    ),
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Matches a nested `dims`-deep family index expression `family[i_0]...[i_{d-1}]`.
+local match_nested_family_index(arena: AstArena, root: ExprId, family: SymId, dims: int) -> ([ExprId], Span)
+  | #none = match arena_expr_span(arena, root) {
+  #none -> #none,
+  span -> {
+    st = loop k {
+      initial .cur = root;
+      initial .rev: [ExprId] = [];
+      initial .ok = true;
+      while ok && k < dims;
+      match arena_expr(arena, cur) {
+        #index(ix) -> {
+          rev' = rev.push(ix.index);
+          cur' = ix.receiver;
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+    if !st.ok { #none } else {
+      is_fam = match arena_expr(arena, st.cur) { #name(s) -> s.raw == family.raw, _ -> false };
+      if !is_fam { #none } else {
+        fwd = loop {
+          initial i = st.rev.len;
+          initial .out: [ExprId] = [];
+          while i > 0;
+          ni = i - 1;
+          out' = out.push(st.rev[ni] else #outOfBounds -> 0);
+          i' = ni;
+        }.out;
+        (fwd, span)
+      }
+    }
+  },
+};
+
+/// Collects constant and symbolic multi-dimensional boundaries from [state].
+///
+/// ## Params
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [state]: Active `IndexedDefState`.
+/// - [dims]: Dimension count.
+///
+/// ## Returns
+/// `(const_bounds, sym_bounds)`.
+collect_md_boundaries(inputs: CheckInputs, state: IndexedDefState, dims: int) -> (
+  [MultiDimBoundary],
+  [SymBoundaryBox],
+) {
+  res = loop i {
+    initial .cb: [MultiDimBoundary] = [];
+    initial .sb: [SymBoundaryBox] = [];
+    while i < state.boundaries.len;
+    (cb', sb') = match state.boundaries[i] {
+      #outOfBounds -> (cb, sb),
+      b -> if b.keys.len == dims {
+        c_res = loop j {
+          initial .bs: [(int, int)] = [];
+          initial .ok = true;
+          while ok && j < dims;
+          match b.keys[j] {
+            #outOfBounds -> {
+              ok' = false;
+            },
+            k -> match extract_index_key_const_interval(inputs.ast, inputs.interner, k) {
+              #none -> {
+                ok' = false;
+              },
+              (lo, hi) -> if lo <= hi {
+                bs' = bs.push((lo, hi));
+              } else {
+                ok' = false;
+              },
+            },
+          };
+        };
+        cb1 = if c_res.ok then cb.push(MultiDimBoundary(box_bounds: c_res.bs, span: b.span)) else cb;
+        s_res = loop j {
+          initial .axes: [SymAxisInterval] = [];
+          initial .ok = true;
+          while ok && j < dims;
+          match b.keys[j] {
+            #outOfBounds -> {
+              ok' = false;
+            },
+            k -> match extract_index_key_sym_interval(inputs.ast, inputs.interner, k) {
+              #none -> {
+                ok' = false;
+              },
+              ax -> if !sym_axis_is_empty(ax) {
+                axes' = axes.push(ax);
+              } else {
+                ok' = false;
+              },
+            },
+          };
+        };
+        sb1 = if s_res.ok then sb.push(SymBoundaryBox(axes: s_res.axes, span: b.span)) else sb;
+        (cb1, sb1)
+      } else { (cb, sb) },
+    };
+  };
+  (res.cb, res.sb)
+}
+
+/// Reports multi-dimensional boundary collisions and domain overlaps.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [family]: Family symbol.
+/// - [full_dom]: Optional full symbolic domain axes.
+/// - [const_bounds]: Constant boundary boxes.
+/// - [sym_bounds]: Symbolic boundary boxes.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+report_md_collisions(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  family: SymId,
+  full_dom: [SymAxisInterval] | #none,
+  const_bounds: [MultiDimBoundary],
+  sym_bounds: [SymBoundaryBox],
+) -> CheckEnv {
+  name = interner_resolve(inputs.interner, family) else #none -> "?";
+  c1 = check_multi_dim_boundary_collisions(const_bounds);
+  e1 = loop i {
+    initial .e = env;
+    while i < c1.len;
+    e' = match c1[i] {
+      #outOfBounds -> e,
+      col -> emit_gen_error(
+        e,
+        E_GEN_BOUNDARY_COLLISION,
+        col.second_span,
+        "duplicate multi-dimensional boundary for `" ++ name ++ "`",
+      ),
+    };
+  }.e;
+  c2 = check_sym_boundary_collisions(sym_bounds);
+  e2 = loop i {
+    initial .e = e1;
+    while i < c2.len;
+    (sp, _) = c2[i] else #outOfBounds -> (span_synthetic(), []);
+    e' = emit_gen_error(
+      e,
+      E_GEN_BOUNDARY_COLLISION,
+      sp,
+      "duplicate multi-dimensional boundary for `" ++ name ++ "`",
+    );
+  }.e;
+  match full_dom {
+    #none -> e2,
+    dom -> loop i {
+      initial .e = e2;
+      while i < sym_bounds.len;
+      e' = match sym_bounds[i] {
+        #outOfBounds -> e,
+        b -> match check_sym_box_overlap(dom, b.axes) {
+          #none -> e,
+          _ -> emit_gen_error(
+            e,
+            E_GEN_BOUNDARY_COLLISION,
+            b.span,
+            "multi-dimensional boundary for `" ++ name ++ "` overlaps main domain",
+          ),
+        },
+      };
+    }.e,
+  }
+}
+
+/// Classifies one matched `dims`-axis family read into `(kinds, has_unbounded, next_stack)`.
+local classify_md_indices(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  indices: [ExprId],
+  bound_keys: [SymId],
+  srest: [ExprId],
+) -> ([AxisReadKind], bool, [ExprId]) {
+  sub = loop ax {
+    initial .ks: [AxisReadKind] = [];
+    initial .unb = false;
+    initial .sk = srest;
+    while ax < indices.len;
+    ie = indices[ax] else #outOfBounds -> 0;
+    sk' = sk.push(ie);
+    iv: SymId | #none = if ax < bound_keys.len { bound_keys[ax] else #outOfBounds -> #none } else { #none };
+    match classify_relative_offset_typed(env, inputs, ie, iv) {
+      #negativeLookback(k) -> {
+        ks' = ks.push(#rel(0 - k));
+      },
+      #boundedDynamicLookback(u) -> {
+        ks' = ks.push(#boundedDyn(u));
+      },
+      #zeroOffset -> {
+        ks' = ks.push(#rel(0));
+      },
+      #forwardRead(k) -> {
+        ks' = ks.push(#rel(k));
+      },
+      #constant(c) -> {
+        ks' = ks.push(#fixed(sym_ep_const(c)));
+      },
+      #unrelated -> {
+        ku: AxisReadKind = match extract_sym_endpoint(inputs.ast, inputs.interner, ie) {
+          #none -> #unversioned,
+          ep -> #fixed(ep),
+        };
+        ks' = ks.push(ku);
+      },
+      #unboundedLookback -> {
+        unb' = true;
+      },
+    };
+  };
+  (sub.ks, sub.unb, sub.sk)
+}
+
+/// Scans multi-dimensional self-reads of [family] inside [root].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [family]: Family symbol.
+/// - [root]: RHS expression handle.
+/// - [bound_keys]: Bound induction variable symbols.
+/// - [dims]: Dimension count.
+///
+/// ## Returns
+/// `(CheckEnv, [([AxisReadKind], Span)])`.
+scan_md_self_reads(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  family: SymId,
+  root: ExprId,
+  bound_keys: [SymId],
+  dims: int,
+) -> (CheckEnv, [([AxisReadKind], Span)]) {
+  ee: [ExprId] = [];
+  res = loop {
+    initial .e = env;
+    initial stack: [ExprId] = [root];
+    initial .out: [([AxisReadKind], Span)] = [];
+    while stack.len > 0;
+    (srest, eid) = stack.pop() else #empty -> (ee, 0);
+    match arena_expr(inputs.ast, eid) {
+      #none -> {
+        stack' = srest;
+      },
+      expr -> match match_nested_family_index(inputs.ast, eid, family, dims) {
+        #none -> match expr {
+          #name(s) -> if s.raw == family.raw {
+            sp = match arena_expr_span(inputs.ast, eid) { #none -> span_synthetic(), x -> x };
+            e' = emit_gen_error(
+              e,
+              E_GEN_UNBOUNDED_LOOKBACK,
+              sp,
+              "partially indexed or bare self-reference in multi-dimensional indexed definition is forbidden",
+            );
+            stack' = srest;
+          } else {
+            stack' = srest;
+          },
+          _ -> {
+            stack' = push_expr_children(inputs.ast, expr, srest);
+          },
+        },
+        pair -> {
+          (indices, span) = pair;
+          (ks, unb, sk1) = classify_md_indices(e, inputs, indices, bound_keys, srest);
+          stack' = sk1;
+          if unb {
+            e' = emit_gen_error(
+              e,
+              E_GEN_UNBOUNDED_LOOKBACK,
+              span,
+              "unbounded data-dependent lookback in multi-dimensional indexed definition is forbidden",
+            );
+          } else {
+            out' = out.push((ks, span));
+          };
+        },
+      },
+    };
+  };
+  (res.e, res.out)
+}

@@ -1,0 +1,101 @@
+//! Standalone pure-Zed probe exercising `effects` `idempotentWrite` laws (`0 != 1` vs `1 == 2`), speculation,
+//! DCE, loop hoisting, concurrency, retry/hedge, recovery, Tier-2 rewind, and coalescing.
+//!
+//! Mirrors: crates/zed-check/src/effects/idempotent.rs
+
+import check.effects.direct_pure.{is_builtin_write_sink_name};
+
+import check.effects.idempotent.{compose_effect_sequence, effect_op_read, effect_op_write};
+
+import check.effects.idempotent_ops.{
+  ConcurrentWriteSite,
+  certify_recovery_or_cleanup_sequence,
+  check_concurrent_idempotent_writes,
+  check_dce_cannot_elide_idempotent_write,
+  check_loop_hoist_eligibility,
+  check_retry_or_hedge_idempotency,
+  check_speculation_rejects_idempotent_write,
+};
+
+import check.effects.idempotent_plan.{
+  CoalesceStep,
+  FrameWriteRecord,
+  can_promote_idempotent_rewind,
+  plan_adjacent_write_coalescing,
+};
+
+import hash.digest.{digest_from_bytes};
+
+import span.types.{span_synthetic};
+
+/// Probes `idempotentWrite` composition (`0 != 1`, `1 == 2`), RMW rejection, speculation, rewind, and
+/// adjacent duplicate write coalescing.
+///
+/// ## Returns
+/// Bitmask (`63` when all 6 assertions pass).
+probe_effects_idempotent_laws() -> int {
+  sp = span_synthetic();
+  d1 = digest_from_bytes([1, 2, 3, 4]);
+  d2 = digest_from_bytes([5, 6, 7, 8]);
+  w1 = effect_op_write("kv.put", 1, 10, true, sp) with { arg_digest = d1, has_distinct_keys_proof = true };
+  w2 = effect_op_write("kv.put", 1, 20, true, sp) with { arg_digest = d2, has_distinct_keys_proof = true };
+  w_non = effect_op_write("log.append", 2, #none, false, sp);
+  r1 = effect_op_read("kv.get", 1, false, sp);
+  w_rmw = effect_op_write("kv.put", 1, 10, true, sp) with { args_depend_on_prior_read = true };
+  s_disj = compose_effect_sequence([w1, w2]);
+  s_rmw = compose_effect_sequence([r1, w_rmw]);
+  s_non = compose_effect_sequence([w_non]);
+  ok1 = s_disj.idempotent_write && !s_rmw.idempotent_write && !s_non.idempotent_write;
+  ok2 = match check_speculation_rejects_idempotent_write(s_disj, #parAnd, "kv.put", sp) {
+    #ok -> false,
+    #err(_) -> true,
+  }
+    && match check_dce_cannot_elide_idempotent_write(s_disj) { #keepEffectful -> true, #elidePure -> false };
+  ok3 = match check_loop_hoist_eligibility(s_disj, 1, true, false, false, "kv.put", sp) {
+    #ok(#coalesceToSingleWrite) -> true,
+    _ -> false,
+  }
+    && match check_loop_hoist_eligibility(s_disj, 0, true, false, true, "kv.put", sp) {
+      #ok(_) -> false,
+      #err(_) -> true,
+    };
+  c_a = ConcurrentWriteSite(
+    op_name: "kv.put",
+    port_id: 1,
+    key_expr_id: 10,
+    idempotent_write: true,
+    commutes: #none,
+  );
+  ok4 = match check_concurrent_idempotent_writes(c_a, c_a, sp) { #ok -> false, #err(_) -> true }
+    && match check_retry_or_hedge_idempotency(s_non, #retry, false, "log.append", sp) {
+      #ok -> false,
+      #err(_) -> true,
+    }
+    && match certify_recovery_or_cleanup_sequence(w1, w1, sp) { #ok(_) -> true, #err(_) -> false };
+  fw1 = FrameWriteRecord(
+    port_op: "kv.put",
+    arg_digest: d1,
+    idempotent_write: true,
+    key_id: 10,
+    has_distinct_keys_proof: true,
+  );
+  ok5 = match can_promote_idempotent_rewind([fw1], [fw1]) {
+    #tier2PureEntryRewindAndReplay(n) -> n == 1,
+    #tier3EffectBoundaryDefer(_) -> false,
+  };
+  coal = plan_adjacent_write_coalescing(
+    [
+      CoalesceStep(op: w1, arg_digest: d1, is_barrier: false),
+      CoalesceStep(op: w1, arg_digest: d1, is_barrier: false),
+    ],
+  );
+  ok6 = coal.kept_indices.len == 1
+    && coal.coalesced_indices.len == 1
+    && is_builtin_write_sink_name("println");
+  (if ok1 then 1 else 0)
+    + (if ok2 then 2 else 0)
+    + (if ok3 then 4 else 0)
+    + (if ok4 then 8 else 0)
+    + (if ok5 then 16 else 0)
+    + (if ok6 then 32 else 0)
+}

@@ -1,0 +1,340 @@
+//! Final `GenLoopPlan` + record type synthesis and generation-variable type folding split from
+//! `check.gen.loop_plan` (`design/03-04 §4.1–§4.4`).
+//!
+//! Mirrors: crates/zed-check/src/gen/loop_plan.rs
+
+import check.gen.boundary_expr.{extract_index_key_const_interval};
+
+import check.gen.state.{GenTable, LoopBodyState};
+
+import check.gen.types.{
+  BreakCheckpointPlan,
+  GenLoopPlan,
+  GenVarPlan,
+  GuardPlan,
+  RetentionWindow,
+  StepCountPlan,
+  StepLocalPlan,
+  checkpoint_in_level,
+  step_count_is_static,
+};
+
+import check.gen.widen_update.{resolve_gen_update_type};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_binder_def, check_env_def_ty};
+
+import domains.interval.{iv_from_i64};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.gen.{LoopSyntaxSummary};
+
+import syntax.ast.gen_keys.{InitTarget};
+
+import types.arena_ctors.{arena_int_interval};
+
+import types.arena_node.{RecordField, TypeArena, TypeId};
+
+import types.arena_ops_inter.{arena_closed_record};
+
+import types.arena_ops_union.{arena_union};
+
+import types.subtype.{is_subtype};
+
+/// Folds generation-variable type parts using subtype subsumption before unioning.
+local fold_gen_var_parts(arena: TypeArena, parts: [TypeId]) -> (TypeArena, TypeId) = if parts.len == 0 {
+  (arena, arena.any)
+} else {
+  res = loop {
+    initial i = 1;
+    initial .a = arena;
+    initial .acc = parts[0] else #outOfBounds -> arena.any;
+    while i < parts.len;
+    p = parts[i] else #outOfBounds -> a.never;
+    p_sub = match is_subtype(a, p.raw, acc.raw) { #ok(b) -> b, #refusal(_) -> false };
+    if !p_sub {
+      acc_sub = match is_subtype(a, acc.raw, p.raw) { #ok(b) -> b, #refusal(_) -> false };
+      if acc_sub {
+        acc' = p;
+      } else {
+        ru = arena_union(a, [acc, p]);
+        a' = ru.arena;
+        acc' = ru.id;
+      };
+    };
+    i' = i + 1;
+  };
+  (res.a, res.acc)
+};
+
+/// Collects post-step semantic types for all generation variables in `$O(G + U)` time.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [state]: Active `LoopBodyState`.
+///
+/// ## Returns
+/// `(CheckEnv, Map(int, TypeId))`.
+collect_all_gen_var_types(env: CheckEnv, gen_tbl: GenTable, inputs: CheckInputs, state: LoopBodyState) -> (
+  CheckEnv,
+  Map(int, TypeId),
+) {
+  et: [TypeId] = [];
+  seeded = loop i {
+    initial .out: Map(int, TypeId) = Map();
+    initial .parts: Map(int, [TypeId]) = Map();
+    while i < state.summary.gen_vars.len;
+    gv = state.summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1);
+    (out', parts') = match state.declared_var_tys.get(gv.raw) {
+      #notFound -> match state.init_var_tys.get(gv.raw) {
+        #notFound -> (out, parts),
+        ity -> (out, parts.set(gv.raw, [ity])),
+      },
+      (dty, _) -> (out.set(gv.raw, dty), parts),
+    };
+  };
+  collected = loop i {
+    initial .e = env;
+    initial .parts = seeded.parts;
+    while i < state.summary.gen_updates.len;
+    (e', parts') = match state.summary.gen_updates[i] {
+      #outOfBounds -> (e, parts),
+      upd -> match upd.base_sym {
+        #none -> (e, parts),
+        gv -> if !state.declared_var_tys.contains(gv.raw) {
+          (e1, uty_opt) = resolve_gen_update_type(e, gen_tbl, inputs, upd);
+          p1 = match uty_opt {
+            #none -> parts,
+            uty -> {
+              cur = parts.get(gv.raw) else #notFound -> et;
+              parts.set(gv.raw, cur.push(uty))
+            },
+          };
+          (e1, p1)
+        } else { (e, parts) },
+      },
+    };
+  };
+  fin = loop i {
+    initial .a = collected.e.arena;
+    initial .out = seeded.out;
+    while i < state.summary.gen_vars.len;
+    gv = state.summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1);
+    if !out.contains(gv.raw) {
+      ps = collected.parts.get(gv.raw) else #notFound -> et;
+      (a1, ty) = fold_gen_var_parts(a, ps);
+      a' = a1;
+      out' = out.set(gv.raw, ty);
+    };
+  };
+  (collected.e with { arena = fin.a }, fin.out)
+}
+
+/// Maps each generation variable raw `SymId` to its first update span.
+///
+/// ## Params
+/// - [summary]: Normalized `LoopSyntaxSummary`.
+///
+/// ## Returns
+/// Map `SymId.raw -> Span`.
+first_update_spans(summary: LoopSyntaxSummary) -> Map(int, Span) = loop i {
+  initial .m: Map(int, Span) = Map();
+  while i < summary.gen_updates.len;
+  m' = match summary.gen_updates[i] {
+    #outOfBounds -> m,
+    upd -> match upd.base_sym { #none -> m, gv -> if m.contains(gv.raw) then m else m.set(gv.raw, upd.span) },
+  };
+}.m;
+
+/// Binds quantified index key binders on a keyed `initial` target.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [target]: `InitTarget`.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+bind_initial_target_key_binders(env: CheckEnv, inputs: CheckInputs, target: InitTarget) -> CheckEnv {
+  ek: [IndexKey] = [];
+  keys: [IndexKey] = match target { #frameBoundary(fb) -> fb.keys, #indexed(ix) -> ix.keys, _ -> ek };
+  loop i {
+    initial .e = env;
+    while i < keys.len;
+    e' = match keys[i] {
+      #outOfBounds -> e,
+      #bound(b) -> match check_env_binder_def(e, b.name, b.span) {
+        #none -> e,
+        def_id -> {
+          (a1, kty) = match extract_index_key_const_interval(inputs.ast, inputs.interner, #bound(b)) {
+            #none -> (e.arena, e.arena.int_ty),
+            (lo, hi) -> if lo <= hi {
+              ri = arena_int_interval(e.arena, iv_from_i64(lo, hi));
+              (ri.arena, ri.id)
+            } else { (e.arena, e.arena.never) },
+          };
+          e with { arena = a1, def_types = e.def_types.set(def_id.raw, kty) }
+        },
+      },
+      #expr(_) -> e,
+    };
+  }.e
+}
+
+/// Builds `StepLocalPlan` entries and appends exposed step-local fields onto `(ff, rf)`.
+local build_step_local_plans(
+  e1: CheckEnv,
+  gen_tbl: GenTable,
+  state: LoopBodyState,
+  checkpoints: BreakCheckpointPlan,
+  step_count: StepCountPlan,
+  ff0: [RecordField],
+  rf0: [RecordField],
+) -> (TypeArena, [StepLocalPlan], [RecordField], [RecordField]) {
+  has_breaks = checkpoints.break_levels.len > 0;
+  counted = step_count_is_static(step_count);
+  slp = loop idx {
+    initial .a = e1.arena;
+    initial .out: [StepLocalPlan] = [];
+    initial .ff = ff0;
+    initial .rf = rf0;
+    while idx < state.summary.step_locals.len;
+    (a', out', ff', rf') = match state.summary.step_locals[idx] {
+      #outOfBounds -> (a, out, ff, rf),
+      sl -> {
+        base_ty = match check_env_binder_def(e1, sl.name, sl.span) {
+          #none -> a.any,
+          d -> match check_env_def_ty(e1, d) { #none -> a.any, t -> t },
+        };
+        in_u1 = !has_breaks || checkpoint_in_level(checkpoints, idx, 1);
+        (a1, frame_ty) = if has_breaks && !in_u1 {
+          ru = arena_union(a, [base_ty, gen_tbl.skipped_by_break_ty]);
+          (ru.arena, ru.id)
+        } else { (a, base_ty) };
+        (a2, result_ty) = if step_count.may_be_zero {
+          ru = arena_union(a1, [frame_ty, gen_tbl.out_of_bounds_ty]);
+          (ru.arena, ru.id)
+        } else { (a1, frame_ty) };
+        ko = checkpoints.key_only_bindings[idx] else #outOfBounds -> false;
+        out1 = out.push(
+          StepLocalPlan(
+            name: sl.name,
+            base_ty:,
+            frame_ty:,
+            result_ty:,
+            is_local: sl.is_local,
+            in_u1:,
+            key_only: ko,
+            parallel_fam_eligible: ko && counted,
+          ),
+        );
+        if !sl.is_local {
+          (
+            a2,
+            out1,
+            ff.push(RecordField(name: sl.name.raw, ty: frame_ty)),
+            rf.push(RecordField(name: sl.name.raw, ty: result_ty)),
+          )
+        } else { (a2, out1, ff, rf) }
+      },
+    };
+  };
+  (slp.a, slp.out, slp.ff, slp.rf)
+}
+
+/// Synthesizes the complete `GenLoopPlan`, `Frame` record type, and final post-loop result type.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [state]: Active `LoopBodyState`.
+/// - [guards]: Checked guard plans.
+/// - [guard_atoms]: Bubbled guard failure atoms.
+/// - [checkpoints]: Computed `BreakCheckpointPlan`.
+/// - [step_count]: Synthesized `StepCountPlan`.
+/// - [carry_fallback_vars]: Raw `SymId`s using carry-forward fallback.
+/// - [retention]: Inferred retention window map.
+///
+/// ## Returns
+/// `(CheckEnv, GenLoopPlan)`.
+synthesize_loop_plan(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  state: LoopBodyState,
+  guards: [GuardPlan],
+  guard_atoms: TypeId,
+  checkpoints: BreakCheckpointPlan,
+  step_count: StepCountPlan,
+  carry_fallback_vars: Set(int),
+  retention: Map(int, RetentionWindow),
+) -> (CheckEnv, GenLoopPlan) {
+  (e1, var_tys) = collect_all_gen_var_types(env, gen_tbl, inputs, state);
+  local_hidden = loop i {
+    initial .s: Set(int) = Set();
+    while i < state.summary.local_hidden.len;
+    s' = s.insert((state.summary.local_hidden[i] else #outOfBounds -> SymId(raw: -1)).raw);
+  }.s;
+  gvp = loop i {
+    initial .out: [GenVarPlan] = [];
+    initial .ff: [RecordField] = [];
+    initial .rf: [RecordField] = [];
+    while i < state.summary.gen_vars.len;
+    gv = state.summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1);
+    ty = var_tys.get(gv.raw) else #notFound -> e1.arena.any;
+    loc = local_hidden.contains(gv.raw);
+    ret_w = retention.get(gv.raw) else #notFound -> #inPlaceZero;
+    out' = out.push(
+      GenVarPlan(
+        name: gv,
+        ty:,
+        is_local: loc,
+        carry_forward: state.carry_forward_vars.contains(gv.raw),
+        uses_carry_forward_fallback: carry_fallback_vars.contains(gv.raw),
+        retention: ret_w,
+      ),
+    );
+    if !loc {
+      ff' = ff.push(RecordField(name: gv.raw, ty:));
+      rf' = rf.push(RecordField(name: gv.raw, ty:));
+    };
+  };
+  (a0, sl_plans, ff_all, rf_all) = build_step_local_plans(
+    e1,
+    gen_tbl,
+    state,
+    checkpoints,
+    step_count,
+    gvp.ff,
+    gvp.rf,
+  );
+  r_frame = arena_closed_record(a0, ff_all);
+  r_base = arena_closed_record(r_frame.arena, rf_all);
+  (a_fin, res_ty) = if guard_atoms.raw != r_base.arena.never.raw {
+    ru = arena_union(r_base.arena, [r_base.id, guard_atoms]);
+    (ru.arena, ru.id)
+  } else { (r_base.arena, r_base.id) };
+  plan = GenLoopPlan(
+    expr: state.id,
+    is_loop: true,
+    step_var: state.step_var,
+    loop_name: state.loop_name,
+    gen_vars: gvp.out,
+    step_locals: sl_plans,
+    guards:,
+    checkpoints:,
+    step_count:,
+    frame_ty: r_frame.id,
+    result_ty: res_ty,
+    demanded_bound: #none,
+    guard_atoms:,
+  );
+  (e1 with { arena = a_fin }, plan)
+}

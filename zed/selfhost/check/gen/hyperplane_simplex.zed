@@ -1,0 +1,262 @@
+//! Exact rational Phase-I Simplex solver (Bland's rule) for `d >= 3` hyperplane wavefront separation backing
+//! `check.gen.hyperplane`.
+//!
+//! Mirrors: crates/zed-check/src/gen/hyperplane_simplex.rs
+
+import domains.core_num.{int_gcd};
+
+import domains.core_rat.{
+  Rat,
+  rat_cmp,
+  rat_div,
+  rat_from_int,
+  rat_is_negative,
+  rat_is_zero,
+  rat_mul,
+  rat_neg,
+  rat_one,
+  rat_sub,
+  rat_zero,
+};
+
+import ds.id.{set_int};
+
+/// Signed 64-bit bounds for exact `i64` normal witness checks.
+local I64_MAX = 9223372036854775807;
+
+/// Minimum signed 64-bit integer bound.
+local I64_MIN = -9223372036854775807 - 1;
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[Rat]`.
+local set_rat(xs: [Rat], idx: int, val: Rat) -> [Rat] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates `tab[r]` in place (`RC=1` safe) for `[[Rat]]`.
+local set_row(tab: [[Rat]], r: int, row: [Rat]) -> [[Rat]] = if r >= 0 && r < tab.len {
+  tab.set(r, row) else #outOfBounds -> []
+} else { tab };
+
+/// Reads `tab[r][c]` with zero fallback.
+local get_cell(tab: [[Rat]], r: int, c: int) -> Rat {
+  er: [Rat] = [];
+  row = tab[r] else #outOfBounds -> er;
+  row[c] else #outOfBounds -> rat_zero()
+}
+
+/// Returns `true` when rational [r] is strictly positive (`r.num > 0`).
+local rat_is_pos(r: Rat) -> bool = r.num > 0;
+
+/// Builds the initial Phase-I Simplex tableau for [dims] and normalized [rays].
+local build_tableau(dims: int, rays: [[int]]) -> ([[Rat]], [int]) {
+  n_vars = 2 * dims + 1;
+  t_col = 2 * dims;
+  m_rows = rays.len + 2;
+  total_cols = n_vars + m_rows;
+  rhs_col = total_cols;
+  zero_row = loop c {
+    initial .out: [Rat] = [];
+    while c < total_cols + 1;
+    out' = out.push(rat_zero());
+  }.out;
+  t0 = loop r {
+    initial .out: [[Rat]] = [];
+    while r < m_rows + 1;
+    out' = out.push(zero_row);
+  }.out;
+  basis = loop i {
+    initial .out: [int] = [];
+    while i < m_rows;
+    out' = out.push(n_vars + i);
+  }.out;
+  ei: [int] = [];
+  t1 = loop k {
+    initial .tab = t0;
+    while k < rays.len;
+    ray = rays[k] else #outOfBounds -> ei;
+    row0 = tab[k] else #outOfBounds -> zero_row;
+    row1 = loop j {
+      initial .rw = row0;
+      while j < ray.len;
+      r = rat_from_int(ray[j] else #outOfBounds -> 0);
+      rw1 = set_rat(rw, j, rat_neg(r));
+      rw' = set_rat(rw1, dims + j, r);
+    }.rw;
+    row2 = set_rat(set_rat(row1, t_col, rat_one()), n_vars + k, rat_one());
+    tab' = set_row(tab, k, row2);
+  }.tab;
+  norm_row = rays.len;
+  nr0 = t1[norm_row] else #outOfBounds -> zero_row;
+  nr1 = loop c {
+    initial .rw = nr0;
+    while c < 2 * dims;
+    rw' = set_rat(rw, c, rat_one());
+  }.rw;
+  nr2 = set_rat(set_rat(nr1, n_vars + norm_row, rat_one()), rhs_col, rat_one());
+  t2 = set_row(t1, norm_row, nr2);
+  t_row = rays.len + 1;
+  tr0 = t2[t_row] else #outOfBounds -> zero_row;
+  tr1 = set_rat(set_rat(set_rat(tr0, t_col, rat_one()), n_vars + t_row, rat_one()), rhs_col, rat_one());
+  t3 = set_row(t2, t_row, tr1);
+  obj0 = t3[m_rows] else #outOfBounds -> zero_row;
+  t4 = set_row(t3, m_rows, set_rat(obj0, t_col, rat_neg(rat_one())));
+  (t4, basis)
+}
+
+/// Performs one exact rational Gauss-Jordan pivot at `(leave, enter)`.
+local pivot_tableau(tab: [[Rat]], leave: int, enter: int) -> [[Rat]] {
+  er: [Rat] = [];
+  piv = get_cell(tab, leave, enter);
+  lrow0 = tab[leave] else #outOfBounds -> er;
+  cols = lrow0.len;
+  lrow1 = loop c {
+    initial .rw = lrow0;
+    while c < cols;
+    cell = rw[c] else #outOfBounds -> rat_zero();
+    rw' = if !rat_is_zero(cell) {
+      match rat_div(cell, piv) { #divByZero -> rw, q -> set_rat(rw, c, q) }
+    } else { rw };
+  }.rw;
+  tab1 = set_row(tab, leave, lrow1);
+  loop r {
+    initial .tb = tab1;
+    while r < tb.len;
+    tb' = if r == leave || rat_is_zero(get_cell(tb, r, enter)) { tb } else {
+      factor = get_cell(tb, r, enter);
+      row0 = tb[r] else #outOfBounds -> er;
+      row1 = loop c {
+        initial .rw = row0;
+        while c < cols;
+        lc = lrow1[c] else #outOfBounds -> rat_zero();
+        rc = rw[c] else #outOfBounds -> rat_zero();
+        rw' = set_rat(rw, c, rat_sub(rc, rat_mul(factor, lc)));
+      }.rw;
+      set_row(tb, r, row1)
+    };
+  }.tb
+}
+
+/// Picks Bland's rule leaving row for entering column [enter], or `-1` if unbounded.
+local pick_leave_row(tab: [[Rat]], basis: [int], m_rows: int, rhs_col: int, enter: int) -> int {
+  st = loop r {
+    initial .best_r = -1;
+    initial best_rat = rat_zero();
+    while r < m_rows;
+    a_re = get_cell(tab, r, enter);
+    if rat_is_pos(a_re) {
+      (best_r', best_rat') = match rat_div(get_cell(tab, r, rhs_col), a_re) {
+        #divByZero -> (best_r, best_rat),
+        ratio -> {
+          replace = if best_r < 0 { true } else {
+            match rat_cmp(ratio, best_rat) {
+              #lt -> true,
+              #eq -> (basis[r] else #outOfBounds -> 0) < (basis[best_r] else #outOfBounds -> 0),
+              #gt -> false,
+            }
+          };
+          if replace then (r, ratio) else (best_r, best_rat)
+        },
+      };
+    };
+  };
+  st.best_r
+}
+
+/// Scales rational vector [rats] to a primitive integer normal vector fitting in `i64`.
+local scale_rats_to_int_normal(rats: [Rat]) -> [int] | #none {
+  lcm_den = loop i {
+    initial .acc = 1;
+    while i < rats.len;
+    d = (rats[i] else #outOfBounds -> rat_one()).den;
+    g = int_gcd(acc, d);
+    acc' = (acc div g else #divByZero -> acc) * d;
+  }.acc;
+  sc = loop i {
+    initial .vals: [int] = [];
+    initial .g = 0;
+    while i < rats.len;
+    r = rats[i] else #outOfBounds -> rat_zero();
+    mult = lcm_den div r.den else #divByZero -> 1;
+    v = r.num * mult;
+    av = if v < 0 then 0 - v else v;
+    vals' = vals.push(v);
+    g' = int_gcd(g, av);
+  };
+  if sc.g == 0 { #none } else {
+    res = loop i {
+      initial .out: [int] = [];
+      initial .ok = true;
+      while ok && i < sc.vals.len;
+      q = (sc.vals[i] else #outOfBounds -> 0) div sc.g else #divByZero -> 0;
+      if q >= I64_MIN && q <= I64_MAX {
+        out' = out.push(q);
+      } else {
+        ok' = false;
+      };
+    };
+    if res.ok then res.out else #none
+  }
+}
+
+/// Exact rational Simplex LP solver for `max t` s.t. `n . r_k - t >= 0`, `sum |n_j| <= 1`, `0 <= t <= 1`.
+///
+/// ## Params
+/// - [dims]: Dimension `d >= 1`.
+/// - [rays]: Deduplicated nonzero dependence rays.
+///
+/// ## Returns
+/// Primitive integer normal vector `[int]`, or `#none` when infeasible.
+solve_simplex_nd(dims: int, rays: [[int]]) -> [int] | #none {
+  n_vars = 2 * dims + 1;
+  m_rows = rays.len + 2;
+  total_cols = n_vars + m_rows;
+  rhs_col = total_cols;
+  (tab0, basis0) = build_tableau(dims, rays);
+  max_pivots = max((m_rows + total_cols) * 64, 256);
+  solved = loop iter {
+    initial .tab = tab0;
+    initial .basis = basis0;
+    initial .done = false;
+    initial .failed = false;
+    while !done && !failed && iter < max_pivots;
+    enter = loop c {
+      initial .found = -1;
+      while c < total_cols && found < 0;
+      if rat_is_negative(get_cell(tab, m_rows, c)) {
+        found' = c;
+      };
+    }.found;
+    if enter < 0 {
+      done' = true;
+    } else {
+      leave = pick_leave_row(tab, basis, m_rows, rhs_col, enter);
+      if leave < 0 {
+        failed' = true;
+      } else {
+        tab' = pivot_tableau(tab, leave, enter);
+        basis' = set_int(basis, leave, enter);
+      };
+    };
+  };
+  if solved.failed || !rat_is_pos(get_cell(solved.tab, m_rows, rhs_col)) { #none } else {
+    vals0 = loop i {
+      initial .out: [Rat] = [];
+      while i < n_vars;
+      out' = out.push(rat_zero());
+    }.out;
+    vals = loop r {
+      initial .v = vals0;
+      while r < solved.basis.len;
+      b_col = solved.basis[r] else #outOfBounds -> -1;
+      v' = if b_col >= 0 && b_col < n_vars { set_rat(v, b_col, get_cell(solved.tab, r, rhs_col)) } else { v };
+    }.v;
+    n_rats = loop j {
+      initial .out: [Rat] = [];
+      while j < dims;
+      pj = vals[j] else #outOfBounds -> rat_zero();
+      qj = vals[dims + j] else #outOfBounds -> rat_zero();
+      out' = out.push(rat_sub(pj, qj));
+    }.out;
+    scale_rats_to_int_normal(n_rats)
+  }
+}

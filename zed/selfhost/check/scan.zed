@@ -1,0 +1,74 @@
+//! Static prefix-scan typing (`scan`, `scanLeft`, `scanInclusive`, `scanExclusive`), automatic
+//! semiring-affine recurrence & multi-accumulator tupling synthesis, `ScanFSM` finite-state combiner lifting,
+//! monotonic `OrderRelation` preservation, and structured refusal diagnostics (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/scan.rs
+
+import check.s3_core.env.{CheckInputs, check_env_new, resolved_view_empty};
+
+import check.scan.carrier.{finite_state_cardinality, scalar_carrier_of_type};
+
+import check.scan.check.{expected_scan_method_param_types, has_state_carrier_identity, try_check_scan_method};
+
+import check.scan.diag.{E_SCAN_MISSING_IDENTITY, E_SCAN_NON_ASSOCIATIVE, E_SCAN_UNLIFTED_ATOMS};
+
+import check.scan.order_prop.{ScanOrderInputs, derive_scan_output_order, scan_order_inputs_default};
+
+import check.scan.synth.{synthesize_scan_combiner};
+
+import check.scan.synth_helpers.{ScanSynthCtx};
+
+import check.scan.types.{
+  CheckedScanPlan,
+  ScanMethodKind,
+  ScanRefusalReason,
+  ScanStrategyOverride,
+  ScanTable,
+  parse_scan_method_name,
+  scan_table_new,
+};
+
+import intern.interner.{interner_new};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_alloc_expr, arena_new};
+
+import zir.scan.{scan_plan_verify_digest};
+
+/// Smoke summary proving every submodule of `check.scan` links and executes cleanly.
+///
+/// ## Fields
+/// - [op_plan_valid]: `true` when `(+)` over `int` synthesizes a verified `ScanPlan`.
+/// - [bool_states]: Exact `ScanFSM` cardinality of `bool` (`2`).
+/// - [diag_count]: Number of exported scan diagnostic codes (`3`).
+struct ScanFacadeSummary { op_plan_valid: bool, bool_states: int, diag_count: int }
+
+/// Runs a lightweight in-memory smoke pass across all `check.scan` submodules.
+///
+/// ## Returns
+/// Populated [ScanFacadeSummary].
+scan_facade_smoke() -> ScanFacadeSummary {
+  env = check_env_new();
+  (ast1, op_eid) = arena_alloc_expr(arena_new(), #opFunc(#add), span_synthetic());
+  inputs = CheckInputs(ast: ast1, resolved: resolved_view_empty(), interner: interner_new(), source: #none);
+  ctx = ScanSynthCtx(
+    direction: #inclusive,
+    acc_ty: env.arena.int_ty,
+    elem_ty: env.arena.int_ty,
+    seed_ty: env.arena.int_ty,
+    step_expr: op_eid,
+    has_atoms: false,
+    output_trivial: false,
+    strategy_override: #none,
+  );
+  checked = synthesize_scan_combiner(env, inputs, ctx);
+  op_plan_valid = scan_plan_verify_digest(checked.plan) && has_state_carrier_identity(checked.plan.identity);
+  bool_states = match finite_state_cardinality(env.arena, env.arena.bool_ty) { #none -> 0, n -> n };
+  _carrier = scalar_carrier_of_type(env.arena, env.arena.int_ty);
+  _ord = derive_scan_output_order(checked.plan.combiner, scan_order_inputs_default());
+  _kind = parse_scan_method_name("scan");
+  _tbl = scan_table_new();
+  codes = [E_SCAN_NON_ASSOCIATIVE, E_SCAN_MISSING_IDENTITY, E_SCAN_UNLIFTED_ATOMS];
+  ScanFacadeSummary(op_plan_valid:, bool_states:, diag_count: codes.len)
+}

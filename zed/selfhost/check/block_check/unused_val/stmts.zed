@@ -1,0 +1,450 @@
+//! Block-statement dispatch (`Stmt::Initial`, `Stmt::While`, `Stmt::Return`, etc.) and loop `initial`
+//! pre-binding for `UnusedGraph` (`design/03-05b §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/unused_val/stmts.rs
+
+import check.block_check.dot_assign.{unwrap_annotated};
+
+import check.block_check.sinks.{is_statement_only_expr};
+
+import check.block_check.types.{BlockTable, block_table_form};
+
+import check.block_check.unused_val.collect.{
+  CollectCtx,
+  LoopFrame,
+  ROOT_NODE,
+  ctx_bind_scope_sym,
+  ctx_lookup_loop_var,
+  ctx_push_expr,
+  ctx_push_index_keys,
+  is_underscore_name,
+  ug_add_edge,
+  ug_alloc_node,
+  ug_set_def_depth,
+};
+
+import check.block_check.unused_val.bind.{find_binder_def, handle_bind, handle_indexed_def};
+
+import check.block_check.unused_val.decls.{check_unused_expr_stmt, handle_push, handle_stmt_decl};
+
+import check.block_check.unused_val.diag.{BinderRecord};
+
+import check.s3_core.env.{CheckInputs, rv_decl_def, rv_def};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_eq, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.dot_assign.{DotBindMeta, dot_bind_meta_target_exposed};
+
+import syntax.ast.dot_assign_arena.{arena_stmt_ack_target, arena_stmt_dot_meta, arena_stmt_target_exposed};
+
+import syntax.ast.gen_keys.{IndexKey, InitTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Pre-binds same-block `Decl::Function` names into `ctx.scope_syms`.
+///
+/// ## Params
+/// - [ctx]: Active `CollectCtx`.
+/// - [stmts]: Block statements.
+///
+/// ## Returns
+/// Updated `CollectCtx`.
+prebind_block_local_fns(ctx: CollectCtx, stmts: [StmtId]) -> CollectCtx = loop i {
+  initial .c = ctx;
+  while i < stmts.len;
+  sid = stmts[i] else #outOfBounds -> -1;
+  c' = match arena_stmt(c.inputs.ast, sid) {
+    #decl(raw) -> {
+      did = loop {
+        initial .d = raw;
+        initial done = false;
+        while !done;
+        match arena_decl(c.inputs.ast, d) {
+          #annotated(an) -> {
+            d' = an.decl;
+          },
+          _ -> {
+            done' = true;
+          },
+        };
+      }.d;
+      match arena_decl(c.inputs.ast, did) {
+        #function(f) -> match rv_decl_def(c.inputs.resolved, did) {
+          #none -> c,
+          def_id -> ctx_bind_scope_sym(c, f.name, def_id),
+        },
+        _ -> c,
+      }
+    },
+    _ -> c,
+  };
+}.c;
+
+/// Registers one `initial` variable slot into [frame] and `ctx.graph`.
+local register_loop_var_slot(ctx: CollectCtx, frame: LoopFrame, name: SymId, sspan: Span, depth: int) -> (
+  CollectCtx,
+  LoopFrame,
+) = match find_binder_def(ctx.inputs, name, sspan) {
+  #none -> (ctx, frame),
+  def_id -> {
+    (g1, node) = ug_set_def_depth(ctx.graph, def_id, depth);
+    (ctx with { graph = g1 }, frame with { vars = frame.vars.set(name.raw, (def_id, node)) })
+  },
+};
+
+/// Pre-scans direct `Stmt::Initial` declarations in a loop body into [frame].
+///
+/// ## Params
+/// - [ctx]: Active `CollectCtx`.
+/// - [body]: Loop body expression handle.
+/// - [depth]: Lexical depth.
+/// - [frame]: Incoming `LoopFrame`.
+///
+/// ## Returns
+/// Pair `(updated_ctx, populated_frame)`.
+prebind_loop_initials(ctx: CollectCtx, body: ExprId, depth: int, frame: LoopFrame) -> (
+  CollectCtx,
+  LoopFrame,
+) {
+  unw = unwrap_annotated(ctx.inputs.ast, body);
+  match arena_expr(ctx.inputs.ast, unw) {
+    #block(b) -> {
+      st = loop i {
+        initial .c = ctx;
+        initial .fr = frame;
+        while i < b.stmts.len;
+        sid = b.stmts[i] else #outOfBounds -> -1;
+        sspan = match arena_stmt_span(c.inputs.ast, sid) { #none -> span_synthetic(), s -> s };
+        (c1, f1) = match arena_stmt(c.inputs.ast, sid) {
+          #initial(it) -> match it.target {
+            #typed(t) -> register_loop_var_slot(c, fr, t.name, sspan, depth),
+            #names(ns) -> {
+              sub = loop k {
+                initial .cc = c;
+                initial .ff = fr;
+                while k < ns.len;
+                nm = ns[k] else #outOfBounds -> SymId(raw: -1);
+                (cc1, ff1) = register_loop_var_slot(cc, ff, nm, sspan, depth);
+                cc' = cc1;
+                ff' = ff1;
+              };
+              (sub.cc, sub.ff)
+            },
+            #indexed(ix) -> if fr.vars.contains(ix.name.raw) { (c, fr) } else {
+              register_loop_var_slot(c, fr, ix.name, sspan, depth)
+            },
+            #frameBoundary(_) -> (c, fr),
+          },
+          _ -> (c, fr),
+        };
+        c' = c1;
+        fr' = f1;
+      };
+      (st.c, st.fr)
+    },
+    _ -> (ctx, frame),
+  }
+}
+
+/// Checks whether a block-nested declaration is a non-`@log`, non-statement-only `Decl::Expr`.
+local decl_is_bare_expr(tbl: BlockTable, inputs: CheckInputs, raw: DeclId) -> bool {
+  unw = loop {
+    initial .did = raw;
+    initial .is_log = false;
+    initial done = false;
+    while !done;
+    match arena_decl(inputs.ast, did) {
+      #annotated(an) -> {
+        hit = loop i {
+          initial .h = false;
+          while !h && i < an.annots.len;
+          nm = match an.annots[i] {
+            #outOfBounds -> "",
+            a -> match interner_resolve(inputs.interner, a.name) { #none -> "", s -> s },
+          };
+          if nm == "log" {
+            h' = true;
+          };
+        }.h;
+        if hit {
+          is_log' = true;
+        };
+        did' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  !unw.is_log
+    && match arena_decl(inputs.ast, unw.did) {
+      #expr(e) -> !is_statement_only_expr(tbl, inputs, e) && !tbl.diverging_exprs.contains(e),
+      _ -> false,
+    }
+}
+
+/// Returns `true` iff block [block_id] has a bare return expression.
+///
+/// ## Params
+/// - [tbl]: Active `BlockTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [block_id]: Block expression handle.
+/// - [stmts]: Block statements.
+/// - [tail]: Optional tail expression handle.
+///
+/// ## Returns
+/// `true` when block returns a bare expression.
+block_has_bare_return(
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  block_id: ExprId,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+) -> bool {
+  form_bare = match block_table_form(tbl, block_id) {
+    #bareExpr -> true,
+    #maskedBareExpr -> true,
+    _ -> false,
+  };
+  tail_bare = match tail {
+    #none -> false,
+    t -> !is_statement_only_expr(tbl, inputs, t) && !tbl.diverging_exprs.contains(t),
+  };
+  form_bare
+    || tail_bare
+    || loop i {
+      initial .hit = false;
+      while !hit && i < stmts.len;
+      sid = stmts[i] else #outOfBounds -> -1;
+      b = match arena_stmt(inputs.ast, sid) {
+        #return(_) -> true,
+        #expr(e) -> !is_statement_only_expr(tbl, inputs, e) && !tbl.diverging_exprs.contains(e),
+        #decl(d) -> decl_is_bare_expr(tbl, inputs, d),
+        _ -> false,
+      };
+      if b {
+        hit' = true;
+      };
+    }.hit
+}
+
+/// Registers one `initial` target binder in `ctx.graph`.
+local register_initial_binder(
+  ctx: CollectCtx,
+  name: SymId,
+  idx: int,
+  total: int,
+  exposed: bool,
+  stmt_span: Span,
+  writes_external: bool,
+  has_bare: bool,
+  owner: int,
+  depth: int,
+  rhs_node: int,
+) -> (CollectCtx, bool) = match find_binder_def(ctx.inputs, name, stmt_span) {
+  #none -> (ctx with { graph = ug_add_edge(ctx.graph, owner, rhs_node) }, false),
+  def_id -> {
+    c1 = ctx_bind_scope_sym(ctx, name, def_id);
+    (g1, dn) = ug_set_def_depth(c1.graph, def_id, depth);
+    g2 = ug_add_edge(g1, dn, rhs_node);
+    if exposed || is_underscore_name(c1.inputs.interner, name) {
+      (c1 with { graph = ug_add_edge(g2, owner, dn) }, false)
+    } else {
+      rec = BinderRecord(
+        def_id:,
+        node: dn,
+        sym: name,
+        stmt_span:,
+        decl_span: stmt_span,
+        total_targets: total,
+        kind: #initial(idx),
+        block_has_bare_return: has_bare,
+        writes_external:,
+      );
+      (c1 with { graph = g2 with { binders = g2.binders.push(rec) } }, true)
+    }
+  },
+};
+
+/// Handles an `#indexed` initial target inside `handle_initial`.
+local handle_indexed_initial(
+  c0: CollectCtx,
+  name: SymId,
+  keys: [IndexKey],
+  exposed: bool,
+  stmt_span: Span,
+  wext: bool,
+  has_bare: bool,
+  owner: int,
+  depth: int,
+  rhs_node: int,
+) -> (CollectCtx, bool) {
+  ca = ctx_push_index_keys(c0, keys, rhs_node, depth + 1);
+  is_pri = match ctx_lookup_loop_var(ca, name) {
+    #none -> false,
+    (d, _) -> match rv_def(ca.inputs.resolved, d) { #none -> false, info -> span_eq(info.span, stmt_span) },
+  };
+  if is_pri {
+    register_initial_binder(ca, name, 0, 1, exposed, stmt_span, wext, has_bare, owner, depth, rhs_node)
+  } else {
+    tn = match ctx_lookup_loop_var(ca, name) { #none -> owner, (_, n) -> n };
+    (ca with { graph = ug_add_edge(ca.graph, tn, rhs_node) }, false)
+  }
+}
+
+/// Registers all names in an `#names` `initial` target.
+local register_initial_names(
+  c0: CollectCtx,
+  ns: [SymId],
+  meta: DotBindMeta | #none,
+  stmt_span: Span,
+  wext: bool,
+  has_bare: bool,
+  owner: int,
+  depth: int,
+  rhs_node: int,
+) -> (CollectCtx, bool) {
+  st = loop i {
+    initial .c = c0;
+    initial .hw = false;
+    while i < ns.len;
+    nm = ns[i] else #outOfBounds -> SymId(raw: -1);
+    exp = match meta { #none -> false, m -> dot_bind_meta_target_exposed(m, i) };
+    (c_n, w_n) = register_initial_binder(
+      c,
+      nm,
+      i,
+      ns.len,
+      exp,
+      stmt_span,
+      wext,
+      has_bare,
+      owner,
+      depth,
+      rhs_node,
+    );
+    c' = c_n;
+    hw' = hw || w_n;
+  };
+  (st.c, st.hw)
+}
+
+/// Handles a loop `Stmt::Initial` statement.
+local handle_initial(
+  ctx: CollectCtx,
+  target: InitTarget,
+  meta: DotBindMeta | #none,
+  value: ExprId,
+  stmt_span: Span,
+  owner: int,
+  depth: int,
+  has_bare: bool,
+) -> CollectCtx {
+  (g0, rhs_node) = ug_alloc_node(ctx.graph, depth);
+  wext = ctx.eff.expr_writes.contains(value);
+  g1 = if wext then ug_add_edge(g0, ROOT_NODE, rhs_node) else g0;
+  c0 = ctx with { graph = g1 };
+  exp0 = match meta { #none -> false, m -> dot_bind_meta_target_exposed(m, 0) };
+  (c1, has_warn) = match target {
+    #typed(t) -> register_initial_binder(
+      c0,
+      t.name,
+      0,
+      1,
+      exp0,
+      stmt_span,
+      wext,
+      has_bare,
+      owner,
+      depth,
+      rhs_node,
+    ),
+    #names(ns) -> register_initial_names(c0, ns, meta, stmt_span, wext, has_bare, owner, depth, rhs_node),
+    #indexed(ix) -> handle_indexed_initial(
+      c0,
+      ix.name,
+      ix.keys,
+      exp0,
+      stmt_span,
+      wext,
+      has_bare,
+      owner,
+      depth,
+      rhs_node,
+    ),
+    #frameBoundary(fb) -> {
+      ca = ctx_push_index_keys(c0, fb.keys, rhs_node, depth + 1);
+      tn = match ctx_lookup_loop_var(ca, fb.field) { #none -> owner, (_, n) -> n };
+      (ca with { graph = ug_add_edge(ca.graph, tn, rhs_node) }, false)
+    },
+  };
+  c2 = if has_warn {
+    c1 with { graph = c1.graph with { scope_owners = c1.graph.scope_owners.push((rhs_node, depth + 1)) } }
+  } else { c1 };
+  ctx_push_expr(c2, value, rhs_node, depth + 1)
+}
+
+/// Processes a single block statement in source order.
+///
+/// ## Params
+/// - [ctx]: Active `CollectCtx`.
+/// - [sid]: Statement handle.
+/// - [owner]: Consumer node ID.
+/// - [depth]: Lexical depth.
+/// - [has_bare]: `true` when enclosing block returns a bare expression.
+///
+/// ## Returns
+/// Updated `CollectCtx`.
+handle_stmt(ctx: CollectCtx, sid: StmtId, owner: int, depth: int, has_bare: bool) -> CollectCtx {
+  sspan = match arena_stmt_span(ctx.inputs.ast, sid) { #none -> span_synthetic(), s -> s };
+  match arena_stmt(ctx.inputs.ast, sid) {
+    #bind(b) -> {
+      meta = arena_stmt_dot_meta(ctx.inputs.ast, sid);
+      handle_bind(ctx, b.targets, meta, b.value, sspan, sspan, owner, depth, has_bare)
+    },
+    #initial(it) -> {
+      meta = arena_stmt_dot_meta(ctx.inputs.ast, sid);
+      handle_initial(ctx, it.target, meta, it.value, sspan, owner, depth, has_bare)
+    },
+    #indexedDef(ix) -> {
+      exposed = arena_stmt_target_exposed(ctx.inputs.ast, sid, 0);
+      def_opt = find_binder_def(ctx.inputs, ix.name, sspan);
+      handle_indexed_def(
+        ctx,
+        ix.name,
+        exposed,
+        def_opt,
+        ix.keys,
+        ix.value,
+        ix.boundaries,
+        sspan,
+        sspan,
+        owner,
+        depth,
+        has_bare,
+      )
+    },
+    #push(p) -> {
+      ack = arena_stmt_ack_target(ctx.inputs.ast, sid);
+      handle_push(ctx, p.target, p.value, ack, sspan, sspan, owner, depth, has_bare)
+    },
+    #emit(em) -> match em.target {
+      #none -> ctx_push_expr(ctx, em.value, ROOT_NODE, depth),
+      t -> handle_push(ctx, t, em.value, #none, sspan, sspan, owner, depth, has_bare),
+    },
+    #while(c) -> ctx_push_expr(ctx, c, owner, depth),
+    #until(c) -> ctx_push_expr(ctx, c, owner, depth),
+    #return(es) -> loop i {
+      initial .c = ctx;
+      while i < es.len;
+      c' = ctx_push_expr(c, es[es.len - 1 - i] else #outOfBounds -> -1, owner, depth);
+    }.c,
+    #expr(e) -> ctx_push_expr(check_unused_expr_stmt(ctx, e, sspan), e, owner, depth),
+    #decl(did) -> handle_stmt_decl(ctx, did, sspan, owner, depth, has_bare),
+    _ -> ctx,
+  }
+}

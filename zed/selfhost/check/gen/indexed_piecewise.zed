@@ -1,0 +1,428 @@
+//! Deferred block-exit / unit-exit piecewise family disjointness verification and batched `$O(w \log w)`
+//! morphism materialization backing `check.gen.indexed_check` (`design/03-04 §4.6`).
+//!
+//! Mirrors: crates/zed-check/src/gen/indexed_piecewise.rs
+
+import check.gen.boundary_types.{DisjointnessProof, PiecewiseDomain};
+
+import check.gen.disjoint.{check_piecewise_disjointness};
+
+import check.gen.disjoint_ast.{extract_piecewise_domain};
+
+import check.gen.disjoint_md.{check_multi_dim_piecewise_disjointness};
+
+import check.gen.state.{
+  FamilyPieceEntry,
+  FamilyScopeKey,
+  GenTable,
+  IndexedDefState,
+  encode_scope_key,
+  gen_table_current_block,
+};
+
+import check.gen.types.{
+  E_GEN_PIECEWISE_COLLISION,
+  E_GEN_UNPROVED_DISJOINTNESS,
+  emit_gen_error,
+  emit_gen_error_with_note,
+  indexed_def_key_pair,
+};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
+
+import domains.interval.{iv_hi, iv_lo};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.gen_keys.{IndexKey, index_key_span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_bounded_morphism};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops_union.{arena_union};
+
+/// Extracts a `PiecewiseDomain` for [key], refining arbitrary expressions via inferred `int[lo..=hi]` types.
+local extract_piecewise_domain_with_env(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  key: IndexKey,
+) -> PiecewiseDomain {
+  raw = extract_piecewise_domain(inputs.ast, inputs.interner, key, #none);
+  match raw {
+    #arbitrary(span, _) -> {
+      eid = match key { #expr(e) -> e.expr, #bound(b) -> b.iter };
+      match check_env_expr_ty(env, eid) {
+        #none -> raw,
+        t -> match arena_get(env.arena, t) {
+          #int(dom) -> match iv_lo(dom.interval) {
+            #finite(lo) -> match iv_hi(dom.interval) {
+              #finite(hi) -> if lo <= hi then #interval(lo, hi, span, #none) else raw,
+              _ -> raw,
+            },
+            _ -> raw,
+          },
+          _ -> raw,
+        },
+      }
+    },
+    _ -> raw,
+  }
+}
+
+/// Records one checked piecewise equation into its enclosing lexical scope in `$O(1)`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [state]: Active `IndexedDefState`.
+/// - [in_tx]: True when inside a speculative widening trial.
+///
+/// ## Returns
+/// `(GenTable, DisjointnessProof)`.
+record_family_piece(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  state: IndexedDefState,
+  in_tx: bool,
+) -> (GenTable, DisjointnessProof) {
+  axes = loop i {
+    initial .out: [PiecewiseDomain] = [];
+    while i < state.keys.len;
+    out' = match state.keys[i] {
+      #outOfBounds -> out,
+      k -> out.push(extract_piecewise_domain_with_env(env, inputs, k)),
+    };
+  }.out;
+  has_reducer = match arena_expr(inputs.ast, state.value) {
+    #withFacet(wf) -> match interner_resolve(inputs.interner, wf.facet) {
+      #none -> false,
+      s -> s == "reducer",
+    },
+    _ -> false,
+  };
+  scope_k = encode_scope_key(gen_table_current_block(gen_tbl));
+  key: FamilyScopeKey = (scope_k, state.name.raw);
+  ef: [FamilyPieceEntry] = [];
+  prev = gen_tbl.family_pieces.get(key) else #notFound -> ef;
+  pushed_scope = prev.len == 0;
+  fp1 = gen_tbl.family_pieces.set(key, prev.push(FamilyPieceEntry(def_key: state.key, axes:, has_reducer:)));
+  es: [SymId] = [];
+  sf1 = if pushed_scope {
+    gen_tbl.scope_families.set(
+      scope_k,
+      (gen_tbl.scope_families.get(scope_k) else #notFound -> es).push(state.name),
+    )
+  } else { gen_tbl.scope_families };
+  tl1 = if in_tx { gen_tbl.trial_log.push(#popFamilyPiece(key, pushed_scope)) } else { gen_tbl.trial_log };
+  prf: DisjointnessProof = if has_reducer then #arbitratedByReducer else #disjoint;
+  (gen_tbl with { family_pieces = fp1, scope_families = sf1, trial_log = tl1 }, prf)
+}
+
+/// Unions deduplicated `[TypeId]` items in `$O(n)`.
+local union_dedup(arena: TypeArena, items: [TypeId]) -> (TypeArena, TypeId) {
+  uniq = loop i {
+    initial seen: Set(int) = Set();
+    initial .out: [TypeId] = [];
+    while i < items.len;
+    tid = items[i] else #outOfBounds -> arena.never;
+    if !seen.contains(tid.raw) {
+      seen' = seen.insert(tid.raw);
+      out' = out.push(tid);
+    };
+  }.out;
+  r = arena_union(arena, uniq);
+  (r.arena, r.id)
+}
+
+/// Batched `$O(w \log w)` join across multiple piecewise morphism types along their shared axis spine.
+local join_piecewise_morphisms_batch(arena: TypeArena, morphs: [TypeId]) -> (TypeArena, TypeId) {
+  peeled = loop {
+    initial .cur = morphs;
+    initial .ax_g: [[TypeId]] = [];
+    initial .ax_p: [[TypeId]] = [];
+    initial .ax_f: [bool] = [];
+    initial done = false;
+    while !done && cur.len > 0;
+    step = loop i {
+      initial .gs: [TypeId] = [];
+      initial .ps: [TypeId] = [];
+      initial .ns: [TypeId] = [];
+      initial .fin = true;
+      initial .ok = true;
+      while ok && i < cur.len;
+      tid = cur[i] else #outOfBounds -> arena.never;
+      match arena_get(arena, tid) {
+        #morphism(g, p, v, f) -> {
+          gs' = gs.push(g);
+          ps' = ps.push(p);
+          ns' = ns.push(v);
+          fin' = fin && f;
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+    if !step.ok {
+      done' = true;
+    } else {
+      ax_g' = ax_g.push(step.gs);
+      ax_p' = ax_p.push(step.ps);
+      ax_f' = ax_f.push(step.fin);
+      cur' = step.ns;
+    };
+  };
+  (a0, leaf) = union_dedup(arena, peeled.cur);
+  res = loop {
+    initial ax = peeled.ax_g.len;
+    initial .a = a0;
+    initial .acc = leaf;
+    while ax > 0;
+    na = ax - 1;
+    (a1, g) = union_dedup(a, peeled.ax_g[na] else #outOfBounds -> []);
+    (a2, p) = union_dedup(a1, peeled.ax_p[na] else #outOfBounds -> []);
+    rm = arena_bounded_morphism(a2, g, p, acc, peeled.ax_f[na] else #outOfBounds -> false);
+    a' = rm.arena;
+    acc' = rm.id;
+    ax' = na;
+  };
+  (res.a, res.acc)
+}
+
+/// Materializes the exact batched joined piecewise morphism type for [key] if dirty.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [key]: `FamilyScopeKey`.
+/// - [in_tx]: True when inside a speculative trial.
+///
+/// ## Returns
+/// `(CheckEnv, GenTable, TypeId | #none)`.
+materialize_family_type(env: CheckEnv, gen_tbl: GenTable, key: FamilyScopeKey, in_tx: bool) -> (
+  CheckEnv,
+  GenTable,
+  TypeId | #none,
+) {
+  gt0 = gen_tbl with { dirty_families = gen_tbl.dirty_families.remove(key) };
+  match gt0.family_types.get(key) {
+    #notFound -> (env, gt0, #none),
+    info -> if !info.dirty { (env, gt0, info.morph_ty) } else {
+      (a1, jmorph) = join_piecewise_morphisms_batch(env.arena, info.piece_morphs);
+      (a2, jval) = union_dedup(a1, info.piece_vals);
+      ninfo = if !in_tx {
+        info with {
+          morph_ty = jmorph,
+          val_ty = jval,
+          dirty = false,
+          piece_morphs = [jmorph],
+          piece_vals = [jval],
+        }
+      } else { info with { morph_ty = jmorph, val_ty = jval, dirty = false } };
+      gt1 = gt0 with { family_types = gt0.family_types.set(key, ninfo) };
+      e1 = env with { arena = a2 };
+      e2 = if info.defs.len > 0 {
+        last_d = info.defs[info.defs.len - 1] else #outOfBounds -> DefId(raw: -1);
+        e1 with { def_types = e1.def_types.set(last_d.raw, jmorph) }
+      } else { e1 };
+      (e2, gt1, jmorph)
+    },
+  }
+}
+
+/// Materializes a pending dirty piecewise family type for [sym] in the innermost enclosing scope.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [sym]: Family name symbol.
+///
+/// ## Returns
+/// `(CheckEnv, GenTable)`.
+materialize_dirty_family(env: CheckEnv, gen_tbl: GenTable, sym: SymId) -> (CheckEnv, GenTable) {
+  found: FamilyScopeKey | #none = loop {
+    initial i = gen_tbl.block_stack.len;
+    initial .hit: FamilyScopeKey | #none = #none;
+    while i > 0 && match hit { #none -> true, _ -> false };
+    ni = i - 1;
+    sc = gen_tbl.block_stack[ni] else #outOfBounds -> -1;
+    if gen_tbl.dirty_families.contains((sc, sym.raw)) {
+      hit' = (sc, sym.raw);
+    };
+    i' = ni;
+  }.hit;
+  target: FamilyScopeKey | #none = match found {
+    #none -> if gen_tbl.dirty_families.contains((-1, sym.raw)) then (-1, sym.raw) else #none,
+    k -> k,
+  };
+  match target {
+    #none -> (env, gen_tbl),
+    k -> {
+      (e1, gt1, mt_opt) = materialize_family_type(env, gen_tbl, k, false);
+      _ = match mt_opt { #none -> 0, _ -> 1 };
+      (e1, gt1)
+    },
+  }
+}
+
+/// Emits collision or unproved-disjointness diagnostics for one family.
+local emit_family_disjointness_diags(
+  env: CheckEnv,
+  fname: Utf8String,
+  prf: DisjointnessProof,
+) -> CheckEnv = match prf {
+  #collision(cols) -> loop i {
+    initial .e = env;
+    initial seen: Set((int, int, int)) = Set();
+    while i < cols.len;
+    (seen', e') = match cols[i] {
+      #outOfBounds -> (seen, e),
+      c -> {
+        sk = (c.second_span.file.raw, c.second_span.start.raw, c.second_span.end.raw);
+        if !seen.contains(sk) {
+          (
+            seen.insert(sk),
+            emit_gen_error(
+              e,
+              E_GEN_PIECEWISE_COLLISION,
+              c.second_span,
+              "overlapping piecewise domains for family `" ++ fname ++ "`",
+            ),
+          )
+        } else { (seen, e) }
+      },
+    };
+  }.e,
+  #requiresAssertEmpty(obs) -> loop i {
+    initial .e = env;
+    initial seen: Set((int, int, int)) = Set();
+    while i < obs.len;
+    (_, sp) = obs[i] else #outOfBounds -> (span_synthetic(), span_synthetic());
+    sk = (sp.file.raw, sp.start.raw, sp.end.raw);
+    if !seen.contains(sk) {
+      seen' = seen.insert(sk);
+      e' = emit_gen_error_with_note(
+        e,
+        E_GEN_UNPROVED_DISJOINTNESS,
+        sp,
+        "cannot statically prove piecewise domains disjoint for family `" ++ fname ++ "`",
+        "add `#assertEmpty`, refine the piecewise key domains to statically disjoint intervals/residues,"
+          ++ " or declare `with reducer(...)`",
+      );
+    };
+  }.e,
+  _ -> env,
+};
+
+/// Flushes deferred piecewise family disjointness checks once at scope exit (`#none` = top level).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [scope]: Closing block id (`#none` for top level).
+///
+/// ## Returns
+/// `(CheckEnv, GenTable)`. Computes the piecewise disjointness proof for one multi-piece family [entries].
+local prove_family_entries_disjoint(entries: [FamilyPieceEntry]) -> DisjointnessProof {
+  any_red = loop j {
+    initial .h = false;
+    while !h && j < entries.len;
+    h' = match entries[j] { #outOfBounds -> false, en -> en.has_reducer };
+  }.h;
+  all_1d = loop j {
+    initial .ok = true;
+    while ok && j < entries.len;
+    ok' = match entries[j] { #outOfBounds -> false, en -> en.axes.len == 1 };
+  }.ok;
+  if any_red { #arbitratedByReducer } else if all_1d {
+    flat = loop j {
+      initial .out: [PiecewiseDomain] = [];
+      while j < entries.len;
+      out' = match entries[j] {
+        #outOfBounds -> out,
+        en -> match en.axes[0] { #outOfBounds -> out, d -> out.push(d) },
+      };
+    }.out;
+    check_piecewise_disjointness(flat, false)
+  } else {
+    multi = loop j {
+      initial .out: [[PiecewiseDomain]] = [];
+      while j < entries.len;
+      out' = match entries[j] { #outOfBounds -> out, en -> out.push(en.axes) };
+    }.out;
+    check_multi_dim_piecewise_disjointness(multi)
+  }
+}
+
+/// Flushes all piecewise indexed families declared in [scope] once the block closes.
+flush_scope_piecewise_families(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  scope: ExprId | #none,
+) -> (CheckEnv, GenTable) {
+  scope_k = encode_scope_key(scope);
+  match gen_tbl.scope_families.get(scope_k) {
+    #notFound -> (env, gen_tbl),
+    names -> {
+      gt0 = gen_tbl with { scope_families = gen_tbl.scope_families.remove(scope_k) };
+      ef: [FamilyPieceEntry] = [];
+      res = loop i {
+        initial .e = env;
+        initial .gt = gt0;
+        while i < names.len;
+        name = names[i] else #outOfBounds -> SymId(raw: -1);
+        key = (scope_k, name.raw);
+        entries = gt.family_pieces.get(key) else #notFound -> ef;
+        if entries.len >= 2 {
+          prf = prove_family_entries_disjoint(entries);
+          fname = interner_resolve(inputs.interner, name) else #none -> "?";
+          e1 = emit_family_disjointness_diags(e, fname, prf);
+          (e2, gt1, mty_opt) = materialize_family_type(e1, gt, key, false);
+          id_map = loop j {
+            initial .m = gt1.indexed_defs;
+            while j < entries.len;
+            m' = match entries[j] {
+              #outOfBounds -> m,
+              en -> {
+                kp = indexed_def_key_pair(en.def_key);
+                match m.get(kp) {
+                  #notFound -> m,
+                  pl -> {
+                    p1 = pl with { disjointness = prf };
+                    p2 = match mty_opt { #none -> p1, mt -> p1 with { morphism_ty = mt } };
+                    m.set(kp, p2)
+                  },
+                }
+              },
+            };
+          }.m;
+          e3 = match gt1.family_types.get(key) {
+            #notFound -> e2,
+            info -> loop j {
+              initial .ee = e2;
+              while j < info.defs.len;
+              d = info.defs[j] else #outOfBounds -> DefId(raw: -1);
+              ee' = ee with { def_types = ee.def_types.set(d.raw, info.morph_ty) };
+            }.ee,
+          };
+          e' = e3;
+          gt' = gt1 with { indexed_defs = id_map };
+        };
+      };
+      (res.e, res.gt)
+    },
+  }
+}

@@ -1,0 +1,316 @@
+//! Core leaf types for backward demand-cone effect-conflict checking (`design/03-02 §2.6`, `03-06 §6.1`).
+//!
+//! Companion data-type module to `effects.demand_cone_state`.
+//!
+//! Mirrors: crates/zed-check/src/effects/demand_cone.rs
+
+import check.effects.par_bool_diag.{EffectSiteKind};
+
+import check.effects.types.{EffectTable};
+
+import check.s3_core.env.{CheckEnv, ResolvedView};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.expr_ops.{ParBoolOp};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Dense identifier for one direct external-effect site inside a checked body.
+///
+/// ## Fields
+/// - [raw]: Zero-based site index into `RegionState.sites`.
+struct SiteId { raw: int }
+
+/// Compact causal-order summary of non-commuting external effect sites in a backward demand cone.
+///
+/// ## Variants
+/// - [#empty]: Zero non-commuting external effect sites in this cone.
+/// - [#ordered]: All non-commuting sites form a total causal chain ending at `SiteId`.
+/// - [#conflicted]: An internal unordered conflict has already been reported.
+type ChainState = #empty | #ordered(SiteId) | #conflicted;
+
+/// First unforced external-effect witness reachable from an expression or local binding (`$O(1)`).
+///
+/// ## Fields
+/// - [site]: Effect site identifier.
+/// - [via_local]: Local binding index through which this site was reached, if hoisted.
+struct ParHit { site: SiteId, via_local: int | #none }
+
+/// `#distinctKeys` port access summary carried by an expression.
+///
+/// ## Fields
+/// - [port_def]: Target port `DefId`.
+/// - [is_write]: `true` for writes, `false` for reads.
+/// - [const_key]: Optional statically constant key symbol.
+/// - [site]: Causal `SiteId`.
+/// - [via_local]: Optional local binding index.
+struct DistinctKeyHit {
+  port_def: DefId,
+  is_write: bool,
+  const_key: SymId | #none,
+  site: SiteId,
+  via_local: int | #none,
+}
+
+/// Compact slice handle into `RegionState.dk_hits`.
+///
+/// ## Fields
+/// - [start]: Start index.
+/// - [len]: Element count.
+struct DkSpan { start: int, len: int }
+
+/// Empty [DkSpan].
+///
+/// ## Returns
+/// Zero-length [DkSpan].
+dk_span_empty() -> DkSpan = DkSpan(start: 0, len: 0);
+
+/// Bottom-up `$O(1)`-sized demand-cone summary produced for every live expression.
+///
+/// ## Fields
+/// - [chain]: Causal [ChainState].
+/// - [chain_via_local]: Local binding index through which [chain] was reached.
+/// - [par_write]: First external write witness for `&&&`/`|||`.
+/// - [par_order_dep_read]: First order-dependent read witness for `&&&`/`|||`.
+/// - [dk_span]: Slice of `#distinctKeys` hits.
+struct ExprCone {
+  chain: ChainState,
+  chain_via_local: int | #none,
+  par_write: ParHit | #none,
+  par_order_dep_read: ParHit | #none,
+  dk_span: DkSpan,
+}
+
+/// Empty pure [ExprCone].
+///
+/// ## Returns
+/// Empty [ExprCone].
+expr_cone_empty() -> ExprCone = ExprCone(
+  chain: #empty,
+  chain_via_local: #none,
+  par_write: #none,
+  par_order_dep_read: #none,
+  dk_span: dk_span_empty(),
+);
+
+/// Returns `true` when [c] carries zero external effect witnesses.
+///
+/// ## Params
+/// - [c]: Expression cone.
+///
+/// ## Returns
+/// `true` iff completely empty.
+expr_cone_is_empty(c: ExprCone) -> bool {
+  c_empty = match c.chain { #empty -> true, _ -> false };
+  pw_none = match c.par_write { #none -> true, _ -> false };
+  pr_none = match c.par_order_dep_read { #none -> true, _ -> false };
+  c_empty && pw_none && pr_none && c.dk_span.len == 0
+}
+
+/// Direct own external-effect attribution introduced by an AST expression.
+///
+/// ## Fields
+/// - [writes_external]: `true` when this node introduces an external write.
+/// - [writes_non_keypath]: `true` when write does not commute solely via `#keypath`.
+/// - [reads_order_dep]: `true` when this node introduces an order-dependent external read.
+/// - [distinct_key]: Optional `(port_def, is_write, const_key)` for `#distinctKeys` ports.
+struct OwnEffectSpec {
+  writes_external: bool,
+  writes_non_keypath: bool,
+  reads_order_dep: bool,
+  distinct_key: (DefId, bool, SymId | #none) | #none,
+}
+
+/// Worklist step payload for finalizing unordered sibling operands.
+///
+/// ## Fields
+/// - [parent_eid]: Enclosing unordered expression.
+/// - [operands]: Evaluated child operand handles.
+/// - [own]: Optional direct [OwnEffectSpec].
+/// - [pred]: Incoming causal [ChainState].
+struct FinishUnorderedStep {
+  parent_eid: ExprId,
+  operands: [ExprId],
+  own: OwnEffectSpec | #none,
+  pred: ChainState,
+}
+
+/// Worklist payload for finalizing an `Expr::ParBool`.
+///
+/// ## Fields
+/// - [par_eid]: `ParBool` expression handle.
+/// - [op]: Parallel boolean operator.
+/// - [live_operands]: Live `(operand_index, expr_id)` pairs.
+/// - [forced_targets]: Local indices forced by enclosing `@after(...)`.
+/// - [pred_conflicted]: Whether incoming causal predecessor was already conflicted.
+struct FinishParBoolStep {
+  par_eid: ExprId,
+  op: ParBoolOp,
+  live_operands: [(int, ExprId)],
+  forced_targets: [int],
+  pred_conflicted: bool,
+}
+
+/// Worklist payload for finalizing a block binding statement.
+///
+/// ## Fields
+/// - [def_ids]: Bound `(DefId, SymId)` targets.
+/// - [rhs_eid]: RHS expression handle.
+/// - [rhs_span]: RHS expression span.
+/// - [after_targets]: `@after(...)` local target indices on this declaration.
+/// - [exposed]: `true` for Form-2 exposed bindings.
+struct FinishBindStep {
+  def_ids: [(DefId, SymId)],
+  rhs_eid: ExprId,
+  rhs_span: Span,
+  after_targets: [int],
+  exposed: bool,
+}
+
+/// Worklist payload for finalizing a port push statement.
+///
+/// ## Fields
+/// - [val_eid]: Pushed value expression handle.
+/// - [span]: Statement span.
+/// - [keypath_only]: `true` when push commutes via `#keypath`/`#all`.
+/// - [key_count]: Number of pushed child cones (`target.keys.len + 1`).
+/// - [after_cone]: Joined `@after(...)` cone.
+/// - [pred]: Incoming causal predecessor.
+struct FinishPushStep {
+  val_eid: ExprId,
+  span: Span,
+  keypath_only: bool,
+  key_count: int,
+  after_cone: ExprCone,
+  pred: ChainState,
+}
+
+/// Worklist payload for finalizing a block expression.
+///
+/// ## Fields
+/// - [block_eid]: Block expression handle.
+/// - [has_tail]: `true` when block carries a trailing expression.
+/// - [exposed_start]: Saved length of `exposed_binds`.
+/// - [stmt_eff_start]: Saved length of `block_stmt_effects`.
+struct FinishBlockStep { block_eid: ExprId, has_tail: bool, exposed_start: int, stmt_eff_start: int }
+
+/// Iterative worklist step for `effects.demand_cone`.
+///
+/// ## Variants
+/// - [#enterExpr]: Visit `(eid, pred, forced_targets)`.
+/// - [#finishAnnotated]: Merge `@after` cone with annotated inner expression.
+/// - [#finishUnordered]: Combine unordered sibling operands.
+/// - [#afterSeqFirst]: Advance sequential predecessor after first branch.
+/// - [#finishBranches]: Join branch cones.
+/// - [#finishParBool]: Verify cancellable `&&&`/`|||` operands.
+/// - [#execBlockStmt]: Schedule one block statement.
+/// - [#finishBindStmt]: Register bound local cones.
+/// - [#finishPushStmt]: Record external push site.
+/// - [#recordBlockStmt]: Record standalone statement cone.
+/// - [#finishBlock]: Combine block exposed/statement/tail cones.
+type DStep = #enterExpr(ExprId, ChainState, [int])
+  | #finishAnnotated(Span, ExprCone)
+  | #finishUnordered(FinishUnorderedStep)
+  | #afterSeqFirst([ExprId], ChainState)
+  | #finishBranches(int)
+  | #finishParBool(FinishParBoolStep)
+  | #execBlockStmt(StmtId, ChainState)
+  | #finishBindStmt(FinishBindStep)
+  | #finishPushStmt(FinishPushStep)
+  | #recordBlockStmt(ExprId)
+  | #finishBlock(FinishBlockStep);
+
+/// Metadata for a single direct external-effect occurrence in the active body.
+///
+/// ## Fields
+/// - [span]: Source span.
+/// - [kind]: Write or order-dependent read.
+/// - [label]: Human-readable label.
+/// - [chain_id]: Chain identifier in the causal forest.
+/// - [chain_pos]: Position along [chain_id].
+struct EffectSite { span: Span, kind: EffectSiteKind, label: Utf8String, chain_id: int, chain_pos: int }
+
+/// Memoized summary of one local binding declared inside the active body.
+///
+/// ## Fields
+/// - [name]: Local binding symbol.
+/// - [rhs_eid]: RHS expression handle.
+/// - [rhs_span]: RHS source span.
+/// - [cone]: Memoized [ExprCone].
+/// - [deps]: Direct data-flow + `@after(...)` local-binding dependency indices.
+struct LocalBindSummary { name: SymId, rhs_eid: ExprId, rhs_span: Span, cone: ExprCone, deps: [int] }
+
+/// Forest of causal chains plus memoized local-binding summaries for one checked body.
+///
+/// ## Fields
+/// - [sites]: Allocated [EffectSite] nodes.
+/// - [chain_tails]: Current tail `SiteId` for each causal chain.
+/// - [chain_parent_site]: Optional parent `SiteId` from which each chain forked.
+/// - [locals]: Registered [LocalBindSummary] records.
+/// - [local_by_def]: Map `DefId.raw -> local_idx`.
+/// - [dk_hits]: Flat arena of [DistinctKeyHit] records.
+/// - [forced_stamp]: Stamp array marking `@after`-forced locals.
+/// - [visit_stamp]: Stamp array preventing duplicate DFS visits.
+/// - [cur_stamp]: Monotonic stamp counter.
+struct RegionState {
+  sites: [EffectSite],
+  chain_tails: [SiteId],
+  chain_parent_site: [SiteId | #none],
+  locals: [LocalBindSummary],
+  local_by_def: Map(int, int),
+  dk_hits: [DistinctKeyHit],
+  forced_stamp: [int],
+  visit_stamp: [int],
+  cur_stamp: int,
+}
+
+/// Creates a fresh empty [RegionState].
+///
+/// ## Returns
+/// Empty [RegionState].
+region_state_new() -> RegionState = RegionState(
+  sites: [],
+  chain_tails: [],
+  chain_parent_site: [],
+  locals: [],
+  local_by_def: Map(),
+  dk_hits: [],
+  forced_stamp: [],
+  visit_stamp: [],
+  cur_stamp: 0,
+);
+
+/// Complete per-region checker state threaded by value across `demand_cone*`.
+///
+/// ## Fields
+/// - [env]: Active `CheckEnv`.
+/// - [effects]: Finalized unit `EffectTable`.
+/// - [ast]: Owning `AstArena`.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+/// - [source]: Optional raw source text.
+/// - [param0_by_def]: First parameter name per callable `DefId.raw`.
+/// - [param0_by_method]: Unique first parameter name per method `SymId.raw` (`#none` if ambiguous).
+/// - [state]: Active [RegionState].
+/// - [exposed_binds]: Stack of Form-2 exposed binding cones.
+/// - [block_stmt_effects]: Stack of block statement effect cones.
+struct RegionChecker {
+  env: CheckEnv,
+  effects: EffectTable,
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  source: Utf8String | #none,
+  param0_by_def: Map(int, SymId),
+  param0_by_method: Map(int, SymId | #none),
+  state: RegionState,
+  exposed_binds: [(ExprId, ExprCone)],
+  block_stmt_effects: [(ExprId, ExprCone)],
+}

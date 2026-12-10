@@ -1,0 +1,320 @@
+//! AST domain extraction (`IndexKey -> PiecewiseDomain`) and non-key-dependent `*.` mutating call
+//! verification inside `for` and `IndexedDef` bodies (`design/03-04 §4.1, §4.6`).
+//!
+//! Mirrors: crates/zed-check/src/gen/disjoint_ast.rs
+
+import check.gen.boundary_expr.{
+  expr_mentions_sym,
+  extract_const_i64,
+  extract_const_range_interval,
+  push_expr_children,
+};
+
+import check.gen.boundary_types.{ExclusiveArm, PiecewiseDomain};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.gen_keys.{IndexKey, index_key_span};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Violation emitted when a `*.` mutating call does not depend on any bound loop key (`§4.1`).
+///
+/// ## Fields
+/// - [expr]: Expression handle of the colliding `*.` call.
+/// - [span]: Source span of the `*.` call.
+struct NonKeyMutViolation { expr: ExprId, span: Span }
+
+/// Extracts `(sym | #none, const_offset)` from `c`, `sym`, `sym + c`, or `sym - c`.
+local extract_sym_offset(arena: AstArena, interner: StringInterner, expr: ExprId) -> (SymId | #none, int)
+  | #none = match extract_const_i64(arena, interner, expr) {
+  #none -> match arena_expr(arena, expr) {
+    #name(s) -> (s, 0),
+    #binary(b) -> match b.op {
+      #add -> match arena_expr(arena, b.lhs) {
+        #name(s) -> match extract_const_i64(arena, interner, b.rhs) { #none -> #none, c -> (s, c) },
+        _ -> #none,
+      },
+      #sub -> match arena_expr(arena, b.lhs) {
+        #name(s) -> match extract_const_i64(arena, interner, b.rhs) { #none -> #none, c -> (s, 0 - c) },
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+  c -> (#none, c),
+};
+
+/// Extracts a symbolic range split (`0..<warm`, `warm..<n`, etc.).
+local extract_symbolic_range(
+  arena: AstArena,
+  interner: StringInterner,
+  iter: ExprId,
+  span: Span,
+  arm: ExclusiveArm | #none,
+) -> PiecewiseDomain | #none = match arena_expr(arena, iter) {
+  #range(r) -> match r.end {
+    #none -> #none,
+    end_e -> match extract_sym_offset(arena, interner, r.start) {
+      #none -> #none,
+      lo_p -> match extract_sym_offset(arena, interner, end_e) {
+        #none -> #none,
+        hi_p -> {
+          (lo_sym, lo_off) = lo_p;
+          (hi_sym, raw_hi) = hi_p;
+          match r.kind {
+            #below -> #symbolicSplit(lo_sym, lo_off, hi_sym, raw_hi - 1, span, arm),
+            #through -> #symbolicSplit(lo_sym, lo_off, hi_sym, raw_hi, span, arm),
+            #open -> #none,
+          }
+        },
+      },
+    },
+  },
+  _ -> #none,
+};
+
+/// Extracts modulus `>= 2` from `m * i` or `i * m`.
+local extract_mul_modulus(arena: AstArena, interner: StringInterner, lhs: ExprId, rhs: ExprId) -> int
+  | #none {
+  m_opt = match extract_const_i64(arena, interner, lhs) {
+    #none -> extract_const_i64(arena, interner, rhs),
+    v -> v,
+  };
+  match m_opt { #none -> #none, m -> if m >= 2 then m else #none }
+}
+
+/// Extracts `(modulus, rem)` from affine residue patterns `m * i`, `m * i + r`, `m * i - r`.
+local extract_affine_residue(arena: AstArena, interner: StringInterner, expr: ExprId) -> (int, int)
+  | #none = match arena_expr(arena, expr) {
+  #binary(b) -> match b.op {
+    #mul -> match extract_mul_modulus(arena, interner, b.lhs, b.rhs) { #none -> #none, m -> (m, 0) },
+    #add -> match arena_expr(arena, b.lhs) {
+      #binary(mb) -> match mb.op {
+        #mul -> match extract_mul_modulus(arena, interner, mb.lhs, mb.rhs) {
+          #none -> #none,
+          m -> match extract_const_i64(arena, interner, b.rhs) {
+            #none -> #none,
+            d -> (m, d mod m else #divByZero -> 0),
+          },
+        },
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+    #sub -> match arena_expr(arena, b.lhs) {
+      #binary(mb) -> match mb.op {
+        #mul -> match extract_mul_modulus(arena, interner, mb.lhs, mb.rhs) {
+          #none -> #none,
+          m -> match extract_const_i64(arena, interner, b.rhs) {
+            #none -> #none,
+            d -> (m, (0 - d) mod m else #divByZero -> 0),
+          },
+        },
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Extracts a `PiecewiseDomain` from a single `IndexKey` (interval, residue, symbolic split, or arbitrary).
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [key]: Index key.
+/// - [arm]: Optional enclosing `ExclusiveArm`.
+///
+/// ## Returns
+/// Extracted `PiecewiseDomain`.
+extract_piecewise_domain(
+  arena: AstArena,
+  interner: StringInterner,
+  key: IndexKey,
+  arm: ExclusiveArm | #none,
+) -> PiecewiseDomain {
+  span = index_key_span(key);
+  match key {
+    #expr(e) -> match extract_const_i64(arena, interner, e.expr) {
+      #none -> match extract_affine_residue(arena, interner, e.expr) {
+        #none -> #arbitrary(span, arm),
+        pair -> {
+          (m, r) = pair;
+          #residue(m, r, #none, #none, span, arm)
+        },
+      },
+      pt -> #interval(pt, pt, span, arm),
+    },
+    #bound(b) -> match extract_const_range_interval(arena, interner, b.iter) {
+      #none -> match extract_symbolic_range(arena, interner, b.iter, span, arm) {
+        #none -> #arbitrary(span, arm),
+        ss -> ss,
+      },
+      pair -> {
+        (lo, hi) = pair;
+        #interval(lo, hi, span, arm)
+      },
+    },
+  }
+}
+
+/// Returns `true` when any index along [receiver]'s chain mentions a symbol in [keys].
+local receiver_depends_on_any_key(arena: AstArena, receiver: ExprId, keys: [SymId]) -> bool = loop {
+  initial cur = receiver;
+  initial .found = false;
+  initial done = false;
+  while !done;
+  match arena_expr(arena, cur) {
+    #index(ix) -> {
+      hit = loop i {
+        initial .h = false;
+        while !h && i < keys.len;
+        h' = expr_mentions_sym(arena, ix.index, keys[i] else #outOfBounds -> SymId(raw: -1));
+      }.h;
+      if hit {
+        found' = true;
+        done' = true;
+      } else {
+        cur' = ix.receiver;
+      };
+    },
+    #field(f) -> {
+      cur' = f.receiver;
+    },
+    #safeField(f) -> {
+      cur' = f.receiver;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.found;
+
+/// Pushes child expressions of statement [sid] for non-key mutation scanning.
+local push_stmt_exprs_for_mut_scan(
+  ast: AstArena,
+  sid: StmtId,
+  stack: [ExprId],
+) -> [ExprId] = match arena_stmt(ast, sid) {
+  #bind(b) -> stack.push(b.value),
+  #while(v) -> stack.push(v),
+  #until(v) -> stack.push(v),
+  #expr(v) -> stack.push(v),
+  #push(p) -> stack.push(p.value),
+  #initial(i) -> stack.push(i.value),
+  #indexedDef(id) -> stack.push(id.value),
+  #return(es) -> stack ++ es,
+  #decl(raw_did) -> {
+    cur = loop {
+      initial .d = raw_did;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, d) {
+        #annotated(an) -> {
+          d' = an.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.d;
+    match arena_decl(ast, cur) {
+      #bind(b) -> stack.push(b.value),
+      #expr(v) -> stack.push(v),
+      #push(p) -> stack.push(p.value),
+      #indexedDef(id) -> stack.push(id.value),
+      _ -> stack,
+    }
+  },
+  _ -> stack,
+};
+
+/// Iteratively inspects [body] for `*.` mutating calls whose receiver does not index by any key in
+/// [bound_keys].
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [body]: Loop or indexed-def body expression.
+/// - [bound_keys]: Bound key symbols.
+///
+/// ## Returns
+/// `[NonKeyMutViolation]`.
+find_non_key_mut_calls(
+  arena: AstArena,
+  body: ExprId,
+  bound_keys: [SymId],
+) -> [NonKeyMutViolation] = if bound_keys.len == 0 { [] } else {
+  es: [(ExprId, [SymId])] = [];
+  ek: [SymId] = [];
+  loop {
+    initial stack: [(ExprId, [SymId])] = [(body, bound_keys)];
+    initial .viols: [NonKeyMutViolation] = [];
+    while stack.len > 0;
+    (srest, pair) = stack.pop() else #empty -> (es, (0, ek));
+    (eid, active) = pair;
+    match arena_expr(arena, eid) {
+      #none -> {
+        stack' = srest;
+      },
+      #lambda(_) -> {
+        stack' = srest;
+      },
+      #loop(lp) -> {
+        inner = match lp.step_var {
+          #none -> active,
+          sv -> loop i {
+            initial .out: [SymId] = [];
+            while i < active.len;
+            s = active[i] else #outOfBounds -> SymId(raw: -1);
+            out' = if s.raw == sv.raw then out else out.push(s);
+          }.out,
+        };
+        stack' = srest.push((lp.body, inner));
+      },
+      #mutMethodCall(mc) -> {
+        if !receiver_depends_on_any_key(arena, mc.receiver, active) {
+          sp = match arena_expr_span(arena, eid) { #none -> span_synthetic(), s -> s };
+          viols' = viols.push(NonKeyMutViolation(expr: eid, span: sp));
+        };
+        s1 = loop i {
+          initial .sk = srest;
+          while i < mc.args.len;
+          sk' = match mc.args[i] {
+            #outOfBounds -> sk,
+            a -> match a.value { #none -> sk, v -> sk.push((v, active)) },
+          };
+        }.sk;
+        stack' = s1.push((mc.receiver, active));
+      },
+      #block(blk) -> {
+        c0: [ExprId] = match blk.tail { #none -> [], t -> [t] };
+        kids = loop i {
+          initial .cs = c0;
+          while i < blk.stmts.len;
+          cs' = push_stmt_exprs_for_mut_scan(arena, blk.stmts[i] else #outOfBounds -> 0, cs);
+        }.cs;
+        stack' = loop i {
+          initial .sk = srest;
+          while i < kids.len;
+          sk' = sk.push((kids[i] else #outOfBounds -> 0, active));
+        }.sk;
+      },
+      other -> {
+        kids = push_expr_children(arena, other, []);
+        stack' = loop i {
+          initial .sk = srest;
+          while i < kids.len;
+          sk' = sk.push((kids[i] else #outOfBounds -> 0, active));
+        }.sk;
+      },
+    };
+  }.viols
+};

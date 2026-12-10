@@ -1,0 +1,227 @@
+//! `$O(\text{depth})$`-query ancestor branch-path trie horizon (`ArmHorizon`) and exclusive branch-path
+//! predicate backing `check.gen.disjoint` (`design/03-04 §4.6`).
+//!
+//! Mirrors: crates/zed-check/src/gen/disjoint_horizon.rs
+
+import check.gen.boundary_types.{ExclusiveArm};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+/// Normalized residue writer entry with snapped inclusive `[lo, hi]` endpoints.
+///
+/// ## Fields
+/// - [rem]: Normalized remainder in `0..<modulus`.
+/// - [lo]: Snapped inclusive lower bound congruent to [rem].
+/// - [hi]: Snapped inclusive upper bound congruent to [rem].
+/// - [span]: Writer source span.
+/// - [path]: Ancestor branch-arm path.
+struct ResidueEntry { rem: int, lo: int, hi: int, span: Span, path: [ExclusiveArm] }
+
+/// Symbolic split writer entry `[lo_sym + lo_off, hi_sym + hi_off]`.
+///
+/// ## Fields
+/// - [lo_sym]: Lower base symbol (`#none` for constant).
+/// - [lo_off]: Lower additive offset.
+/// - [hi_sym]: Upper base symbol (`#none` for constant).
+/// - [hi_off]: Upper additive offset.
+/// - [span]: Writer source span.
+/// - [path]: Ancestor branch-arm path.
+struct SymEntry {
+  lo_sym: SymId | #none,
+  lo_off: int,
+  hi_sym: SymId | #none,
+  hi_off: int,
+  span: Span,
+  path: [ExclusiveArm],
+}
+
+/// Returns `true` iff ancestor branch paths [a] and [b] share ANY enclosing `branch_id` with differing
+/// `arm_idx` (`design/03-04 §4.6`).
+///
+/// ## Params
+/// - [a]: First branch path.
+/// - [b]: Second branch path.
+///
+/// ## Returns
+/// `true` iff mutually exclusive.
+branch_paths_exclusive(a: [ExclusiveArm], b: [ExclusiveArm]) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < a.len;
+  x = a[i] else #outOfBounds -> ExclusiveArm(branch_id: -1, arm_idx: 0);
+  hit' = loop j {
+    initial .h = false;
+    while !h && j < b.len;
+    y = b[j] else #outOfBounds -> ExclusiveArm(branch_id: -2, arm_idx: 0);
+    h' = x.branch_id == y.branch_id && x.arm_idx != y.arm_idx;
+  }.h;
+}.hit;
+
+/// Single flat-arena node of [ArmHorizon].
+local struct HorizonNode {
+  unarmed: (int, int, Span) | #none,
+  children: Map((int, int), int),
+  top1: (int, int, int, Span) | #none,
+  top2: (int, int, int, Span) | #none,
+}
+
+/// Empty [HorizonNode].
+local horizon_node_new() -> HorizonNode = HorizonNode(
+  unarmed: #none,
+  children: Map(),
+  top1: #none,
+  top2: #none,
+);
+
+/// Flat-arena branch-path prefix trie tracking maximum `val` with `$O(\text{path.len})$` conflict queries.
+///
+/// ## Fields
+/// - [nodes]: Flat node arena (root at index `0`).
+struct ArmHorizon { nodes: [HorizonNode] }
+
+/// Creates an empty [ArmHorizon].
+///
+/// ## Returns
+/// Initialized [ArmHorizon] with root node `0`.
+arm_horizon_new() -> ArmHorizon = ArmHorizon(nodes: [horizon_node_new()]);
+
+/// Updates `nodes[idx]` in place (`RC=1` safe).
+local set_hnode(xs: [HorizonNode], idx: int, val: HorizonNode) -> [HorizonNode] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Updates `(top1, top2)` branch maxima on [node].
+local update_branch_tops(
+  node: HorizonNode,
+  branch_id: int,
+  val: int,
+  idx: int,
+  span: Span,
+) -> HorizonNode = match node.top1 {
+  #none -> node with { top1 = (branch_id, val, idx, span) },
+  t1 -> {
+    (b1, v1, i1, s1) = t1;
+    if b1 == branch_id {
+      if val > v1 then node with { top1 = (branch_id, val, idx, span) } else node
+    } else if val > v1 { node with { top1 = (branch_id, val, idx, span), top2 = (b1, v1, i1, s1) } } else {
+      rep2 = match node.top2 {
+        #none -> true,
+        t2 -> {
+          (_, v2, _, _) = t2;
+          val > v2
+        },
+      };
+      if rep2 then node with { top2 = (branch_id, val, idx, span) } else node
+    }
+  },
+};
+
+/// Inserts `(path, val, idx, span)` into [h] in `$O(\text{path.len})$`.
+///
+/// ## Params
+/// - [h]: Active [ArmHorizon].
+/// - [path]: Ancestor branch path.
+/// - [val]: Horizon metric value.
+/// - [idx]: Entry index (tie-breaker).
+/// - [span]: Entry span.
+///
+/// ## Returns
+/// Updated [ArmHorizon].
+arm_horizon_insert(h: ArmHorizon, path: [ExclusiveArm], val: int, idx: int, span: Span) -> ArmHorizon {
+  walked = loop i {
+    initial .nodes = h.nodes;
+    initial .cur = 0;
+    while i < path.len;
+    ea = path[i] else #outOfBounds -> ExclusiveArm(branch_id: 0, arm_idx: 0);
+    nd0 = nodes[cur] else #outOfBounds -> horizon_node_new();
+    nd1 = update_branch_tops(nd0, ea.branch_id, val, idx, span);
+    key = (ea.branch_id, ea.arm_idx);
+    match nd1.children.get(key) {
+      #notFound -> {
+        child_id = nodes.len;
+        nd2 = nd1 with { children = nd1.children.set(key, child_id) };
+        nodes' = set_hnode(nodes, cur, nd2).push(horizon_node_new());
+        cur' = child_id;
+      },
+      child_id -> {
+        nodes' = set_hnode(nodes, cur, nd1);
+        cur' = child_id;
+      },
+    };
+  };
+  leaf = walked.nodes[walked.cur] else #outOfBounds -> horizon_node_new();
+  upd = match leaf.unarmed {
+    #none -> true,
+    u -> {
+      (v, _, _) = u;
+      val > v
+    },
+  };
+  nodes_f = if upd { set_hnode(walked.nodes, walked.cur, leaf with { unarmed = (val, idx, span) }) } else {
+    walked.nodes
+  };
+  ArmHorizon(nodes: nodes_f)
+}
+
+/// Considers candidate `(val, idx, span)` against `(min_val, best)`.
+local consider_cand(best: (int, Span) | #none, min_val: int, cand: (int, int, Span)) -> (int, Span) | #none {
+  (cv, ci, csp) = cand;
+  if cv < min_val { best } else {
+    match best { #none -> (ci, csp), (pi, ps) -> if ci < pi then (ci, csp) else (pi, ps) }
+  }
+}
+
+/// Queries [h] for the earliest entry non-exclusive with [path] having `val >= min_val`.
+///
+/// ## Params
+/// - [h]: Active [ArmHorizon].
+/// - [min_val]: Minimum metric threshold.
+/// - [path]: Query ancestor branch path.
+///
+/// ## Returns
+/// Earliest `(idx, Span)` or `#none`.
+arm_horizon_find_conflict(h: ArmHorizon, min_val: int, path: [ExclusiveArm]) -> (int, Span) | #none {
+  res = loop i {
+    initial .cur = 0;
+    initial .best: (int, Span) | #none = #none;
+    initial .ended_early = false;
+    while !ended_early && i < path.len;
+    ea = path[i] else #outOfBounds -> ExclusiveArm(branch_id: 0, arm_idx: 0);
+    nd = h.nodes[cur] else #outOfBounds -> horizon_node_new();
+    b1 = match nd.unarmed { #none -> best, u -> consider_cand(best, min_val, u) };
+    b2 = match nd.top1 {
+      #none -> b1,
+      t1 -> {
+        (bid, v, ix, sp) = t1;
+        if bid != ea.branch_id then consider_cand(b1, min_val, (v, ix, sp)) else b1
+      },
+    };
+    b3 = match nd.top2 {
+      #none -> b2,
+      t2 -> {
+        (bid, v, ix, sp) = t2;
+        if bid != ea.branch_id then consider_cand(b2, min_val, (v, ix, sp)) else b2
+      },
+    };
+    best' = b3;
+    match nd.children.get((ea.branch_id, ea.arm_idx)) {
+      #notFound -> {
+        ended_early' = true;
+      },
+      nxt -> {
+        cur' = nxt;
+      },
+    };
+  };
+  if res.ended_early { res.best } else {
+    nd = h.nodes[res.cur] else #outOfBounds -> horizon_node_new();
+    b1 = match nd.unarmed { #none -> res.best, u -> consider_cand(res.best, min_val, u) };
+    match nd.top1 {
+      #none -> b1,
+      t1 -> {
+        (_, v, ix, sp) = t1;
+        consider_cand(b1, min_val, (v, ix, sp))
+      },
+    }
+  }
+}

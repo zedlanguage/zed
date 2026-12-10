@@ -1,0 +1,165 @@
+//! Structured 4-part prefix-scan refusal diagnostics with concrete surface repair options
+//! (`E_SCAN_NON_ASSOCIATIVE`, `E_SCAN_MISSING_IDENTITY`, `E_SCAN_UNLIFTED_ATOMS`, `R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/scan/diag.rs
+
+import check.scan.types.{ScanRefusalReason, scan_refusal_summary};
+
+import diag.model.{DiagCode, DiagDoc, derivation_step_new, label_primary, label_secondary};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import span.types.{Span, span_new};
+
+/// Stable diagnostic code: caller requested `#parallel` (or `#canonicalTree` on an opaque recurrence) but the
+/// scan step is not statically proven associative.
+E_SCAN_NON_ASSOCIATIVE = "E_SCAN_NON_ASSOCIATIVE";
+
+/// Stable diagnostic code: 1-argument `scan(op)` invoked with an operator or combiner that has no finite
+/// canonical identity element.
+E_SCAN_MISSING_IDENTITY = "E_SCAN_MISSING_IDENTITY";
+
+/// Stable diagnostic code: caller requested `#parallel` on a scan whose receiver, seed, or step callback
+/// surfaces failure atoms (violating the Unlifted-Carrier Rule).
+E_SCAN_UNLIFTED_ATOMS = "E_SCAN_UNLIFTED_ATOMS";
+
+/// Builds a single-edit `#localControlOrFallback` `RepairOption`.
+local local_repair(
+  span: Span,
+  replacement: Utf8String,
+  description: Utf8String,
+) -> RepairOption = RepairOption(
+  description:,
+  edits: [TextEdit(span:, replacement:)],
+  safety: #localControlOrFallback,
+);
+
+/// Builds a structured diagnostic when an explicit `#parallel` or `#canonicalTree` strategy cannot be
+/// discharged for a scan recurrence.
+///
+/// ## Params
+/// - [call_span]: Span of the scan call.
+/// - [strategy_span]: Span of the strategy atom argument.
+/// - [refusal]: Concrete refusal reason.
+/// - [rationale]: Detailed synthesis explanation.
+/// - [allow_canonical_tree]: `true` when `#canonicalTree` is a legal repair option.
+///
+/// ## Returns
+/// Structured error `DiagDoc`.
+non_associative_strategy_diag(
+  call_span: Span,
+  strategy_span: Span,
+  refusal: ScanRefusalReason,
+  rationale: Utf8String,
+  allow_canonical_tree: bool,
+) -> DiagDoc {
+  headline = "prefix scan cannot discharge requested parallel strategy: " ++ scan_refusal_summary(refusal);
+  r0: [RepairOption] = [];
+  r1 = if allow_canonical_tree {
+    r0.push(
+      local_repair(
+        strategy_span,
+        "#canonicalTree",
+        "use deterministic `#canonicalTree` balanced binary-tree scan",
+      ),
+    )
+  } else { r0 };
+  repairs = r1.push(
+    local_repair(strategy_span, "#sequential", "switch to strict left-to-right `#sequential` scan"),
+  );
+  note = "Blelloch parallel scans require an exact bit-for-bit associative combiner (direct monoid, exact "
+    ++ "semiring-affine, coupled linear matrix, or finite-state transition table).";
+  DiagDoc(
+    code: DiagCode(raw: E_SCAN_NON_ASSOCIATIVE),
+    severity: #error,
+    headline:,
+    labels: [
+      label_primary(strategy_span, "strategy cannot be proven bit-for-bit associative"),
+      label_secondary(call_span, "scan recurrence analyzed here"),
+    ],
+    derivation: [
+      derivation_step_new(call_span, "synthesizing associative combiner for prefix scan step"),
+      derivation_step_new(strategy_span, rationale),
+    ],
+    notes: [note],
+    repairs:,
+    active_constraints: [],
+    target_blocker: #none,
+  )
+}
+
+/// Builds a structured diagnostic when 1-argument `xs.scan(step)` has no finite canonical identity element.
+///
+/// ## Params
+/// - [call_span]: Span of the scan call.
+/// - [step_span]: Span of the step argument.
+/// - [op_desc]: Combiner description.
+///
+/// ## Returns
+/// Structured error `DiagDoc`.
+missing_identity_diag(call_span: Span, step_span: Span, op_desc: Utf8String) -> DiagDoc {
+  headline = "1-argument `scan` requires a monoid with a finite identity element, but `"
+    ++ op_desc
+    ++ "` has none";
+  ins_span = span_new(step_span.file, step_span.start, step_span.start);
+  DiagDoc(
+    code: DiagCode(raw: E_SCAN_MISSING_IDENTITY),
+    severity: #error,
+    headline:,
+    labels: [
+      label_primary(step_span, "no finite identity element for this step combiner"),
+      label_secondary(call_span, "supply an explicit initial accumulator seed"),
+    ],
+    derivation: [
+      derivation_step_new(call_span, "checking 1-argument scan for canonical monoid identity"),
+      derivation_step_new(
+        step_span,
+        "combiner `" ++ op_desc ++ "` has no finite state-carrier identity element",
+      ),
+    ],
+    notes: ["Use the 2-argument form `xs.scan(init, step)` to provide an explicit initial seed."],
+    repairs: [
+      local_repair(ins_span, "init, ", "pass an explicit initial accumulator value before the step function"),
+    ],
+    active_constraints: [],
+    target_blocker: #none,
+  )
+}
+
+/// Builds a structured diagnostic when `#parallel` is requested on a scan whose input, seed, or step callback
+/// may produce failure atoms.
+///
+/// ## Params
+/// - [call_span]: Span of the scan call.
+/// - [strategy_span]: Span of the `#parallel` argument.
+/// - [origin]: Plain-English origin of the failure atoms.
+///
+/// ## Returns
+/// Structured error `DiagDoc`.
+unlifted_atoms_diag(call_span: Span, strategy_span: Span, origin: Utf8String) -> DiagDoc {
+  note = "Parallel Blelloch lowering requires a pure atom-free carrier. Handle failure atoms with `else` "
+    ++ "first or pass `#sequential`.";
+  DiagDoc(
+    code: DiagCode(raw: E_SCAN_UNLIFTED_ATOMS),
+    severity: #error,
+    headline: "prefix scan with `#parallel` violates the Unlifted-Carrier Rule: " ++ origin,
+    labels: [
+      label_primary(strategy_span, "`#parallel` forbidden when failure atoms may occur"),
+      label_secondary(call_span, "handle failure atoms before scanning or use `#sequential`"),
+    ],
+    derivation: [
+      derivation_step_new(call_span, "enforcing Unlifted-Carrier Rule for parallel prefix scan"),
+      derivation_step_new(strategy_span, origin),
+    ],
+    notes: [note],
+    repairs: [
+      local_repair(
+        strategy_span,
+        "#sequential",
+        "switch to `#sequential` to preserve left-to-right failure ordering",
+      ),
+    ],
+    active_constraints: [],
+    target_blocker: #none,
+  )
+}

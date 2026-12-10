@@ -1,0 +1,258 @@
+//! Bridge-vs-bridge and opposing-bridge sweep helpers split from `check.gen.disjoint_cross`.
+//!
+//! Mirrors: crates/zed-check/src/gen/disjoint_cross.rs
+
+import check.gen.boundary_types.{PiecewiseCollision};
+
+import check.gen.disjoint_horizon.{SymEntry, arm_horizon_find_conflict, arm_horizon_insert, arm_horizon_new};
+
+import check.gen.disjoint_tries.{
+  bridge_trie_find_excluding,
+  bridge_trie_insert,
+  bridge_trie_new,
+  diag_trie_find_excluding,
+  diag_trie_insert,
+  diag_trie_new,
+};
+
+import check.s3_core.lit_eval.{sort_dedup_ints};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+/// Indexed symbolic or concrete interval item for deterministic collision ordering.
+///
+/// ## Fields
+/// - [e]: `SymEntry`.
+/// - [is_iv]: `true` for concrete intervals embedded at `lo_sym == hi_sym == #none`.
+/// - [idx]: Original writer index.
+struct IndexedSym { e: SymEntry, is_iv: bool, idx: int }
+
+/// Encodes `SymId | #none` into an ordered integer key (`-1` for `#none`, `sym.raw` for `SymId`).
+///
+/// ## Params
+/// - [s]: Optional symbol.
+///
+/// ## Returns
+/// Canonical integer sort key.
+sym_key(s: SymId | #none) -> int = match s { #none -> -1, id -> id.raw };
+
+/// Appends an ordered collision `(first_span, second_span)` by original writer index.
+///
+/// ## Params
+/// - [a_idx]: First index.
+/// - [a_span]: First span.
+/// - [b_idx]: Second index.
+/// - [b_span]: Second span.
+/// - [collisions]: Accumulated collisions.
+///
+/// ## Returns
+/// Updated `[PiecewiseCollision]`.
+push_ordered_collision(
+  a_idx: int,
+  a_span: Span,
+  b_idx: int,
+  b_span: Span,
+  collisions: [PiecewiseCollision],
+) -> [PiecewiseCollision] {
+  (fs, ss) = if a_idx <= b_idx then (a_span, b_span) else (b_span, a_span);
+  collisions.push(PiecewiseCollision(first_span: fs, second_span: ss, witness: #none))
+}
+
+/// Comparison predicate for [sort_indexed_syms].
+local indexed_sym_le(a: IndexedSym, b: IndexedSym, mode: int) -> bool = if mode == 0 {
+  if a.e.lo_off != b.e.lo_off { a.e.lo_off < b.e.lo_off } else if a.e.hi_off != b.e.hi_off {
+    a.e.hi_off < b.e.hi_off
+  } else { a.idx <= b.idx }
+} else if mode == 1 { a.e.hi_off < b.e.hi_off || a.e.hi_off == b.e.hi_off && a.idx <= b.idx } else if mode
+  == 2 { a.e.hi_off > b.e.hi_off || a.e.hi_off == b.e.hi_off && a.idx <= b.idx } else {
+  a.e.lo_off > b.e.lo_off || a.e.lo_off == b.e.lo_off && a.idx <= b.idx
+};
+
+/// Sorts `[IndexedSym]` according to mode `0=(lo,hi,idx)`, `1=(hi,idx)`, `2=(-hi,idx)`, `3=(-lo,idx)`.
+///
+/// ## Params
+/// - [xs]: Unsorted `[IndexedSym]`.
+/// - [mode]: Order mode `0..=3`.
+///
+/// ## Returns
+/// Sorted `[IndexedSym]`.
+sort_indexed_syms(xs: [IndexedSym], mode: int) -> [IndexedSym] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    dflt = IndexedSym(
+      e: SymEntry(lo_sym: #none, lo_off: 0, hi_sym: #none, hi_off: 0, span: span_synthetic(), path: []),
+      is_iv: false,
+      idx: 0,
+    );
+    loop {
+      initial .cur = xs;
+      initial w = 1;
+      while w < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [IndexedSym] = [];
+        while start < n;
+        mid = min(start + w, n);
+        end = min(start + w * 2, n);
+        out' = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> dflt);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> dflt);
+            i' = i + 1;
+          } else {
+            a = cur[i] else #outOfBounds -> dflt;
+            b = cur[j] else #outOfBounds -> dflt;
+            if indexed_sym_le(a, b, mode) {
+              acc' = acc.push(a);
+              i' = i + 1;
+            } else {
+              acc' = acc.push(b);
+              j' = j + 1;
+            };
+          };
+        }.acc;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Sweeps opposing `(u, v)` vs `(v, u)` bridge pairs in `$O(w \log w)`.
+local sweep_opposing_bridges(
+  bridges: [IndexedSym],
+  collisions: [PiecewiseCollision],
+) -> [PiecewiseCollision] {
+  ei: [IndexedSym] = [];
+  dflt = IndexedSym(
+    e: SymEntry(lo_sym: #none, lo_off: 0, hi_sym: #none, hi_off: 0, span: span_synthetic(), path: []),
+    is_iv: false,
+    idx: 0,
+  );
+  dirs = loop i {
+    initial .m: Map((int, int), [IndexedSym]) = Map();
+    initial .keys: [(int, int)] = [];
+    while i < bridges.len;
+    b = bridges[i] else #outOfBounds -> dflt;
+    k = (sym_key(b.e.lo_sym), sym_key(b.e.hi_sym));
+    cur = m.get(k) else #notFound -> ei;
+    if cur.len == 0 {
+      keys' = keys.push(k);
+    };
+    m' = m.set(k, cur.push(b));
+  };
+  loop i {
+    initial .c = collisions;
+    while i < dirs.keys.len;
+    (u, v) = dirs.keys[i] else #outOfBounds -> (0, 0);
+    if u < v && dirs.m.contains((v, u)) {
+      ls = sort_indexed_syms(dirs.m.get((u, v)) else #notFound -> ei, 2);
+      rs = sort_indexed_syms(dirs.m.get((v, u)) else #notFound -> ei, 3);
+      c' = loop j {
+        initial .cc = c;
+        initial h = arm_horizon_new();
+        initial li = 0;
+        while j < rs.len;
+        b = rs[j] else #outOfBounds -> dflt;
+        adv = loop {
+          initial .idx = li;
+          initial .hz = h;
+          while idx < ls.len && (ls[idx] else #outOfBounds -> dflt).e.hi_off >= b.e.lo_off;
+          a = ls[idx] else #outOfBounds -> dflt;
+          hz' = arm_horizon_insert(hz, a.e.path, 0 - a.e.lo_off, a.idx, a.e.span);
+          idx' = idx + 1;
+        };
+        li' = adv.idx;
+        h' = adv.hz;
+        cc' = match arm_horizon_find_conflict(adv.hz, 0 - b.e.hi_off, b.e.path) {
+          #none -> cc,
+          (pi, ps) -> push_ordered_collision(pi, ps, b.idx, b.e.span, cc),
+        };
+      }.cc;
+    };
+  }.c
+}
+
+/// Sweeps bridge-vs-bridge pairs (general trie, non-opposing cuts, and opposing bridge pairs).
+///
+/// ## Params
+/// - [bridges]: Bridge `[IndexedSym]` list.
+/// - [collisions]: Accumulated collisions.
+///
+/// ## Returns
+/// Updated `[PiecewiseCollision]`.
+sweep_bridge_vs_bridge(
+  bridges: [IndexedSym],
+  collisions: [PiecewiseCollision],
+) -> [PiecewiseCollision] = if bridges.len < 2 { collisions } else {
+  ei: [IndexedSym] = [];
+  dflt = IndexedSym(
+    e: SymEntry(lo_sym: #none, lo_off: 0, hi_sym: #none, hi_off: 0, span: span_synthetic(), path: []),
+    is_iv: false,
+    idx: 0,
+  );
+  c0 = loop i {
+    initial .c = collisions;
+    initial tr = bridge_trie_new();
+    while i < bridges.len;
+    b = bridges[i] else #outOfBounds -> dflt;
+    c' = match bridge_trie_find_excluding(tr, b.e.hi_sym, b.e.lo_sym, b.e.path) {
+      #none -> c,
+      (pi, ps) -> push_ordered_collision(pi, ps, b.idx, b.e.span, c),
+    };
+    tr' = bridge_trie_insert(tr, b.e.lo_sym, b.e.hi_sym, b.e.path, b.idx, b.e.span);
+  }.c;
+  cuts = loop i {
+    initial .ls: Map(int, [IndexedSym]) = Map();
+    initial .rs: Map(int, [IndexedSym]) = Map();
+    initial .keys: [int] = [];
+    while i < bridges.len;
+    b = bridges[i] else #outOfBounds -> dflt;
+    hk = sym_key(b.e.hi_sym);
+    lk = sym_key(b.e.lo_sym);
+    ls' = ls.set(hk, (ls.get(hk) else #notFound -> ei).push(b));
+    rs' = rs.set(lk, (rs.get(lk) else #notFound -> ei).push(b));
+    keys' = keys.push(hk);
+  };
+  cut_keys = sort_dedup_ints(cuts.keys);
+  c1 = loop ki {
+    initial .c = c0;
+    while ki < cut_keys.len;
+    s = cut_keys[ki] else #outOfBounds -> -1;
+    if cuts.rs.contains(s) {
+      ls = sort_indexed_syms(cuts.ls.get(s) else #notFound -> ei, 2);
+      rs = sort_indexed_syms(cuts.rs.get(s) else #notFound -> ei, 3);
+      c' = loop i {
+        initial .cc = c;
+        initial tr = diag_trie_new();
+        initial li = 0;
+        while i < rs.len;
+        b = rs[i] else #outOfBounds -> dflt;
+        adv = loop {
+          initial .idx = li;
+          initial .tt = tr;
+          while idx < ls.len && (ls[idx] else #outOfBounds -> dflt).e.hi_off >= b.e.lo_off;
+          a = ls[idx] else #outOfBounds -> dflt;
+          tt' = diag_trie_insert(tt, a.e.lo_sym, a.e.path, a.idx, a.e.span);
+          idx' = idx + 1;
+        };
+        li' = adv.idx;
+        tr' = adv.tt;
+        cc' = match diag_trie_find_excluding(adv.tt, b.e.hi_sym, b.e.hi_sym, b.e.path) {
+          #none -> cc,
+          (pi, ps) -> push_ordered_collision(pi, ps, b.idx, b.e.span, cc),
+        };
+      }.cc;
+    };
+  }.c;
+  sweep_opposing_bridges(bridges, c1)
+};

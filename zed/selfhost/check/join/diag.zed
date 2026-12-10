@@ -1,0 +1,252 @@
+//! Structured 4-part `DiagDoc` diagnostics for relational joins, `diff`, and range-algebra join domain checks
+//! (`R3-02b2/join-3reg`).
+//!
+//! Mirrors: crates/zed-check/src/join/diag.rs
+
+import check.join.policy.{JoinRegion, join_region_label};
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import diag.model.{
+  DiagDoc,
+  diag_error,
+  diag_with_derivation_step,
+  diag_with_note,
+  diag_with_primary_label,
+  diag_with_secondary_label,
+};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.coll.key_valid.{KeyValidity};
+
+import types.float_domain.{FloatKind};
+
+import types.print.{format_type};
+
+/// Join operand is not a collection, morphism, array, set, or range type.
+E_JOIN_NON_COLLECTION = "E_JOIN_NON_COLLECTION";
+
+/// Join key domain contains an unorderable carrier (`NaN`-bearing float or function).
+E_JOIN_INVALID_KEY = "E_JOIN_INVALID_KEY";
+
+/// Join operands have incompatible (disjoint-carrier) key types.
+E_JOIN_INCOMPATIBLE_KEYS = "E_JOIN_INCOMPATIBLE_KEYS";
+
+/// A `#assertEmpty` region is statically guaranteed non-empty (always fails).
+E_JOIN_ASSERT_EMPTY_VIOLATED = "E_JOIN_ASSERT_EMPTY_VIOLATED";
+
+/// N-way join requires at least two input relations.
+E_JOIN_NWAY_TOO_FEW = "E_JOIN_NWAY_TOO_FEW";
+
+/// Range-algebra overlap join operand has an invalid or unordered endpoint key type.
+E_JOIN_INVALID_INTERVAL = "E_JOIN_INVALID_INTERVAL";
+
+/// Renders a [FloatKind] matching Rust `Debug` formatting (`"F16"`, `"Bf16"`, `"F32"`, `"F64"`).
+local float_kind_debug(kind: FloatKind) -> Utf8String = match kind {
+  #f16 -> "F16",
+  #bf16 -> "Bf16",
+  #f32 -> "F32",
+  #f64 -> "F64",
+};
+
+/// Builds a diagnostic when a join operand is not a collection or morphism.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [op_name]: Join operation name.
+/// - [ty]: Offending operand type.
+/// - [span]: Operand span.
+///
+/// ## Returns
+/// Structured error [DiagDoc].
+diag_non_collection(
+  arena: TypeArena,
+  interner: StringInterner,
+  op_name: Utf8String,
+  ty: TypeId,
+  span: Span,
+) -> DiagDoc {
+  ty_s = format_type(arena, interner, ty.raw);
+  headline = "`" ++ op_name ++ "` requires a collection, map, array, set, or range; found `" ++ ty_s ++ "`";
+  note = "joins operate on morphisms (`L .. U -> V`), maps (`Map(K, V)`), arrays (`[T]`), "
+    ++ "sets (`Set(T)`), and ranges (`Range(T)`).";
+  d0 = diag_error(E_JOIN_NON_COLLECTION, span, headline);
+  d1 = diag_with_primary_label(d0, span, "type `" ++ ty_s ++ "` is not joinable");
+  diag_with_note(d1, note)
+}
+
+/// Builds a diagnostic when a join key type fails `is_valid_key_type`.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [op_name]: Join operation name.
+/// - [key_ty]: Invalid key type.
+/// - [validity]: Key-validity failure classification.
+/// - [span]: Operand span.
+///
+/// ## Returns
+/// Structured error [DiagDoc].
+diag_invalid_key(
+  arena: TypeArena,
+  interner: StringInterner,
+  op_name: Utf8String,
+  key_ty: TypeId,
+  validity: KeyValidity,
+  span: Span,
+) -> DiagDoc {
+  key_s = format_type(arena, interner, key_ty.raw);
+  reason = match validity {
+    #mayContainNan(kind) -> "key domain `"
+      ++ key_s
+      ++ "` may contain `"
+      ++ float_kind_debug(kind)
+      ++ "` NaN, which lacks canonical equality",
+    _ -> "key domain `" ++ key_s ++ "` contains a first-class function or open universal carrier",
+  };
+  headline = "invalid join key type in `" ++ op_name ++ "`: " ++ reason;
+  note = "narrow floating-point keys to exclude `NaN` (`f64 & !NaN`) or project an orderable "
+    ++ "key via `.rekey(...)`.";
+  d0 = diag_error(E_JOIN_INVALID_KEY, span, headline);
+  d1 = diag_with_primary_label(d0, span, "invalid key type `" ++ key_s ++ "`");
+  diag_with_note(d1, note)
+}
+
+/// Builds a diagnostic when two join operands have disjoint key carriers.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [op_name]: Join operation name.
+/// - [left_key]: Left key domain type.
+/// - [left_span]: Left operand span.
+/// - [right_key]: Right key domain type.
+/// - [right_span]: Right operand span.
+/// - [call_span]: Enclosing join call span.
+///
+/// ## Returns
+/// Structured error [DiagDoc].
+diag_incompatible_keys(
+  arena: TypeArena,
+  interner: StringInterner,
+  op_name: Utf8String,
+  left_key: TypeId,
+  left_span: Span,
+  right_key: TypeId,
+  right_span: Span,
+  call_span: Span,
+) -> DiagDoc {
+  ls = format_type(arena, interner, left_key.raw);
+  rs = format_type(arena, interner, right_key.raw);
+  headline = "incompatible join key types in `"
+    ++ op_name
+    ++ "`: `"
+    ++ ls
+    ++ "` vs `"
+    ++ rs
+    ++ "` share no value carrier";
+  d0 = diag_error(E_JOIN_INCOMPATIBLE_KEYS, call_span, headline);
+  d1 = diag_with_primary_label(d0, call_span, "join key types have disjoint carriers");
+  d2 = diag_with_secondary_label(d1, left_span, "left key domain `" ++ ls ++ "`");
+  d3 = diag_with_secondary_label(d2, right_span, "right key domain `" ++ rs ++ "`");
+  d4 = diag_with_derivation_step(d3, left_span, "left operand permits keys in `" ++ ls ++ "`");
+  d5 = diag_with_derivation_step(d4, right_span, "right operand permits keys in `" ++ rs ++ "`");
+  diag_with_note(d5, "rekey one side into a common key type with `.rekey(...)` before joining.")
+}
+
+/// Builds a diagnostic when a `#assertEmpty` region is statically guaranteed non-empty.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [op_name]: Join operation name.
+/// - [region]: Violated Venn [JoinRegion].
+/// - [witness_domain]: Guaranteed non-empty witness domain type.
+/// - [call_span]: Join call span.
+///
+/// ## Returns
+/// Structured error [DiagDoc].
+diag_assert_empty_violated(
+  arena: TypeArena,
+  interner: StringInterner,
+  op_name: Utf8String,
+  region: JoinRegion,
+  witness_domain: TypeId,
+  call_span: Span,
+) -> DiagDoc {
+  dom_s = format_type(arena, interner, witness_domain.raw);
+  rl = join_region_label(region);
+  headline = "`"
+    ++ op_name
+    ++ "` `#assertEmpty` on "
+    ++ rl
+    ++ " is statically violated: keys in `"
+    ++ dom_s
+    ++ "` are guaranteed present";
+  note = "relax `#assertEmpty` to `#keep` or `#drop`, or narrow the input key domains so the "
+    ++ "forbidden region is empty.";
+  d0 = diag_error(E_JOIN_ASSERT_EMPTY_VIOLATED, call_span, headline);
+  lbl = "region " ++ rl ++ " is guaranteed to contain `" ++ dom_s ++ "`";
+  d1 = diag_with_primary_label(d0, call_span, lbl);
+  d2 = diag_with_derivation_step(
+    d1,
+    call_span,
+    "unified 3-region join law derives non-empty guaranteed witness `" ++ dom_s ++ "`",
+  );
+  diag_with_note(d2, note)
+}
+
+/// Builds a diagnostic when `check_nway_join` receives fewer than 2 inputs.
+///
+/// ## Params
+/// - [count]: Actual input count.
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// Structured error [DiagDoc].
+diag_nway_too_few(count: int, span: Span) -> DiagDoc {
+  headline = "n-way join requires at least 2 input relations; received " ++ int_to_dec(count);
+  diag_with_primary_label(
+    diag_error(E_JOIN_NWAY_TOO_FEW, span, headline),
+    span,
+    "expected at least two join inputs",
+  )
+}
+
+/// Builds a diagnostic when a range-algebra overlap join operand has invalid endpoints.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [lo_ty]: Lower endpoint type.
+/// - [hi_ty]: Upper endpoint type.
+/// - [span]: Operand source span.
+///
+/// ## Returns
+/// Structured error [DiagDoc].
+diag_invalid_interval(
+  arena: TypeArena,
+  interner: StringInterner,
+  lo_ty: TypeId,
+  hi_ty: TypeId,
+  span: Span,
+) -> DiagDoc {
+  ls = format_type(arena, interner, lo_ty.raw);
+  hs = format_type(arena, interner, hi_ty.raw);
+  headline = "interval overlap join requires compatible ordered endpoint types; found `["
+    ++ ls
+    ++ " .. "
+    ++ hs
+    ++ "]`";
+  diag_with_primary_label(
+    diag_error(E_JOIN_INVALID_INTERVAL, span, headline),
+    span,
+    "incompatible or unorderable interval bounds",
+  )
+}

@@ -1,0 +1,401 @@
+//! Coupled multi-variable linear and tropical recurrence lifting to homogeneous semiring matrix prefix scans
+//! (`AtomicCombiner::MatrixAffine`, `R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/scan/matrix.rs
+
+import check.s3_core.env.{CheckInputs};
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import check.scan.ast_util.{AccRef, resolve_alias};
+
+import check.scan.ast_walk.{extract_extremum_pair};
+
+import check.scan.tupling_ops.{
+  SlotAliases,
+  SlotSchema,
+  TupledRes,
+  TupledSynthesis,
+  collect_slot_deps,
+  slot_ref_of_expr,
+};
+
+import check.scan.types.{ScanRefusalReason};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.scan.{scan_scalar_carrier_is_exact};
+
+import zir.scan_types.{
+  ScanMonoidOp,
+  ScanScalarCarrier,
+  ScanSemiring,
+  scan_scalar_carrier_tag,
+  scan_semiring_tag,
+};
+
+import zir.scan_validate_laws.{is_valid_semiring_carrier};
+
+import zir.scan_validate_types.{MAX_MATRIX_DIM};
+
+/// Outcome of vector-linearity classification over a single semiring.
+///
+/// ## Variants
+/// - [#some]: Matched exact `ScanSemiring`.
+/// - [#none]: Expression is not vector-linear over any supported semiring.
+/// - [#err]: Explicit refusal reason (bilinear coupling or non-associative op).
+type VecSemiringRes = #some(ScanSemiring) | #none | #err(ScanRefusalReason);
+
+/// Worklist step for iterative `check_add_mul_vector_linear`.
+local type VecLinStep = #visit(ExprId) | #binary(BinOp);
+
+/// Applies binary operator linearity check on `(l, r)`.
+local step_vec_bin(op: BinOp, l: bool, r: bool) -> #ok(bool) | #err(ScanRefusalReason) = match op {
+  #add -> #ok(l || r),
+  #sub -> #ok(l || r),
+  #mul -> if l && r then #err(#nonLinearCoupling) else #ok(l || r),
+  #div -> #err(#nonAssociativeOp),
+  #intDiv -> #err(#nonAssociativeOp),
+  #mod -> #err(#nonAssociativeOp),
+  #pow -> #err(#nonLinearRecurrence),
+  _ -> #ok(false),
+};
+
+/// Checks whether [root] is vector-linear in [slots] over `(+, *)`.
+local check_add_mul_vector_linear(
+  inputs: CheckInputs,
+  root: ExprId,
+  acc: AccRef,
+  slots: [SlotSchema],
+  aliases: SlotAliases,
+) -> bool | ScanRefusalReason {
+  es: [VecLinStep] = [];
+  eb: [bool] = [];
+  st = loop {
+    initial work: [VecLinStep] = [#visit(root)];
+    initial .has_slot: [bool] = [];
+    initial .abort: bool | ScanRefusalReason | #none = #none;
+    while match abort { #none -> true, _ -> false } && work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (es, #visit(-1));
+    match step {
+      #binary(op) -> {
+        (h1, r) = has_slot.pop() else #empty -> (eb, true);
+        (h2, l) = h1.pop() else #empty -> (eb, true);
+        work' = wrest;
+        match step_vec_bin(op, l, r) {
+          #ok(b) -> if b || op == #add || op == #sub || op == #mul {
+            has_slot' = h2.push(b);
+          } else {
+            abort' = false;
+          },
+          #err(refusal) -> {
+            abort' = refusal;
+          },
+        };
+      },
+      #visit(raw) -> {
+        eid = resolve_alias(inputs, raw, aliases.expr_subst);
+        if match slot_ref_of_expr(inputs, eid, acc, slots, aliases) { #none -> false, _ -> true } {
+          work' = wrest;
+          has_slot' = has_slot.push(true);
+        } else if collect_slot_deps(inputs, eid, acc, slots, aliases).len == 0 {
+          work' = wrest;
+          has_slot' = has_slot.push(false);
+        } else {
+          match arena_expr(inputs.ast, eid) {
+            #unary(u) -> match u.op {
+              #neg -> {
+                work' = wrest.push(#visit(u.operand));
+              },
+              #not -> {
+                work' = wrest;
+                abort' = false;
+              },
+            },
+            #binary(b) -> {
+              work' = wrest.push(#binary(b.op)).push(#visit(b.rhs)).push(#visit(b.lhs));
+            },
+            _ -> {
+              work' = wrest;
+              abort' = false;
+            },
+          };
+        };
+      },
+    };
+  };
+  match st.abort { #none -> st.has_slot.len > 0, ans -> ans }
+}
+
+/// Checks whether [root] is vector-linear in [slots] over a tropical semiring (`max`/`+` or `min`/`+`).
+local check_tropical_vector_linear(
+  inputs: CheckInputs,
+  root: ExprId,
+  acc: AccRef,
+  slots: [SlotSchema],
+  ext_op: ScanMonoidOp,
+  aliases: SlotAliases,
+) -> bool {
+  ei: [ExprId] = [];
+  st = loop {
+    initial stack: [ExprId] = [root];
+    initial .saw_ext = false;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, raw) = stack.pop() else #empty -> (ei, -1);
+    eid = resolve_alias(inputs, raw, aliases.expr_subst);
+    is_leaf = match slot_ref_of_expr(inputs, eid, acc, slots, aliases) { #none -> false, _ -> true }
+      || collect_slot_deps(inputs, eid, acc, slots, aliases).len == 0;
+    if is_leaf {
+      stack' = srest;
+    } else {
+      match extract_extremum_pair(inputs, eid, aliases.expr_subst, true) {
+        (op, a0, a1) -> if op == ext_op {
+          saw_ext' = true;
+          stack' = srest.push(a0).push(a1);
+        } else {
+          ok' = false;
+          stack' = srest;
+        },
+        #none -> match arena_expr(inputs.ast, eid) {
+          #binary(b) -> if b.op == #add || b.op == #sub {
+            l_pure = collect_slot_deps(inputs, b.lhs, acc, slots, aliases).len == 0;
+            r_pure = collect_slot_deps(inputs, b.rhs, acc, slots, aliases).len == 0;
+            if r_pure {
+              stack' = srest.push(b.lhs);
+            } else if l_pure && b.op == #add {
+              stack' = srest.push(b.rhs);
+            } else {
+              ok' = false;
+              stack' = srest;
+            };
+          } else {
+            ok' = false;
+            stack' = srest;
+          },
+          _ -> {
+            ok' = false;
+            stack' = srest;
+          },
+        },
+      };
+    };
+  };
+  st.ok && st.saw_ext
+}
+
+/// Checks whether [root] is vector-linear in [slots] over the boolean `(||, &&)` semiring.
+local check_bool_vector_linear(
+  inputs: CheckInputs,
+  root: ExprId,
+  acc: AccRef,
+  slots: [SlotSchema],
+  aliases: SlotAliases,
+) -> bool {
+  ei: [ExprId] = [];
+  loop {
+    initial stack: [ExprId] = [root];
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, raw) = stack.pop() else #empty -> (ei, -1);
+    eid = resolve_alias(inputs, raw, aliases.expr_subst);
+    is_leaf = match slot_ref_of_expr(inputs, eid, acc, slots, aliases) { #none -> false, _ -> true }
+      || collect_slot_deps(inputs, eid, acc, slots, aliases).len == 0;
+    if is_leaf {
+      stack' = srest;
+    } else {
+      match arena_expr(inputs.ast, eid) {
+        #binary(b) -> if b.op == #or {
+          stack' = srest.push(b.lhs).push(b.rhs);
+        } else if b.op == #and {
+          l_pure = collect_slot_deps(inputs, b.lhs, acc, slots, aliases).len == 0;
+          r_pure = collect_slot_deps(inputs, b.rhs, acc, slots, aliases).len == 0;
+          if l_pure {
+            stack' = srest.push(b.rhs);
+          } else if r_pure {
+            stack' = srest.push(b.lhs);
+          } else {
+            ok' = false;
+            stack' = srest;
+          };
+        } else {
+          ok' = false;
+          stack' = srest;
+        },
+        _ -> {
+          ok' = false;
+          stack' = srest;
+        },
+      };
+    };
+  }.ok
+}
+
+/// Classifies vector linearity over numeric `(int`/`rat`) carriers.
+local classify_numeric_semiring(
+  inputs: CheckInputs,
+  root: ExprId,
+  acc: AccRef,
+  slots: [SlotSchema],
+  aliases: SlotAliases,
+) -> VecSemiringRes {
+  if check_tropical_vector_linear(inputs, root, acc, slots, #max, aliases) {
+    #some(#maxAdd)
+  } else if check_tropical_vector_linear(inputs, root, acc, slots, #min, aliases) { #some(#minAdd) } else {
+    match check_add_mul_vector_linear(inputs, root, acc, slots, aliases) {
+      true -> #some(#addMul),
+      false -> #none,
+      r -> #err(r),
+    }
+  }
+}
+
+/// Classifies whether [root] is vector-linear in [slots] over one exact semiring.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [root]: Slot expression handle.
+/// - [acc]: Accumulator `AccRef`.
+/// - [slots]: Multi-slot schema.
+/// - [carrier]: Common scalar carrier.
+/// - [aliases]: Active `SlotAliases`.
+///
+/// ## Returns
+/// [VecSemiringRes].
+classify_vector_expr_semiring(
+  inputs: CheckInputs,
+  root: ExprId,
+  acc: AccRef,
+  slots: [SlotSchema],
+  carrier: ScanScalarCarrier,
+  aliases: SlotAliases,
+) -> VecSemiringRes = match carrier {
+  #bool -> if check_bool_vector_linear(inputs, root, acc, slots, aliases) then #some(#orAnd) else #none,
+  #int -> classify_numeric_semiring(inputs, root, acc, slots, aliases),
+  #rat -> classify_numeric_semiring(inputs, root, acc, slots, aliases),
+  _ -> #none,
+};
+
+/// Finds the single common exact semiring across all non-trivial coupled slot expressions.
+local infer_coupled_semiring(
+  inputs: CheckInputs,
+  acc: AccRef,
+  slots: [SlotSchema],
+  slot_exprs: [ExprId | #none],
+  common_carrier: ScanScalarCarrier,
+  aliases: SlotAliases,
+) -> VecSemiringRes {
+  st = loop i {
+    initial .chosen: ScanSemiring | #none = #none;
+    initial .err: ScanRefusalReason | #none = #none;
+    while i < slot_exprs.len && match err { #none -> true, _ -> false };
+    raw_opt: ExprId | #none = slot_exprs[i] else #outOfBounds -> #none;
+    (nc, ne) = match raw_opt {
+      #none -> (chosen, err),
+      raw -> {
+        eid = resolve_alias(inputs, raw, aliases.expr_subst);
+        trivial = match slot_ref_of_expr(inputs, eid, acc, slots, aliases) { #none -> false, _ -> true }
+          || collect_slot_deps(inputs, eid, acc, slots, aliases).len == 0;
+        if trivial { (chosen, err) } else {
+          match classify_vector_expr_semiring(inputs, eid, acc, slots, common_carrier, aliases) {
+            #err(r) -> (chosen, r),
+            #none -> (chosen, #nonLinearCoupling),
+            #some(sr) -> match chosen {
+              #none -> (sr, err),
+              prev -> if scan_semiring_tag(prev) != scan_semiring_tag(sr) {
+                (chosen, #nonLinearCoupling)
+              } else { (chosen, err) },
+            },
+          }
+        }
+      },
+    };
+    chosen' = nc;
+    err' = ne;
+  };
+  match st.err { #none -> match st.chosen { #none -> #none, sr -> #some(sr) }, r -> #err(r) }
+}
+
+/// Formats a `ScanSemiring` name matching Rust `Debug`.
+local semiring_name(sr: ScanSemiring) -> Utf8String = match sr {
+  #addMul -> "AddMul",
+  #maxAdd -> "MaxAdd",
+  #minAdd -> "MinAdd",
+  #maxMin -> "MaxMin",
+  #orAnd -> "OrAnd",
+};
+
+/// Lifts a coupled multi-slot recurrence into an exact `(dim + 1) x (dim + 1)` homogeneous `MatrixAffine`
+/// combiner, rejecting bilinear/non-linear coupling soundly.
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [acc]: Accumulator `AccRef`.
+/// - [slots]: Multi-slot schema.
+/// - [slot_exprs]: Per-slot result expressions.
+/// - [aliases]: Active `SlotAliases`.
+///
+/// ## Returns
+/// `TupledRes`.
+synthesize_coupled_matrix(
+  inputs: CheckInputs,
+  acc: AccRef,
+  slots: [SlotSchema],
+  slot_exprs: [ExprId | #none],
+  aliases: SlotAliases,
+) -> TupledRes {
+  if slots.len == 0 || slots.len > MAX_MATRIX_DIM { #err(#opaqueAccTransform) } else {
+    c0_opt: ScanScalarCarrier | #none = match slots[0] { #outOfBounds -> #none, s -> s.carrier };
+    match c0_opt {
+      #none -> #err(#unsupportedCarrier),
+      common_carrier -> if !scan_scalar_carrier_is_exact(common_carrier) { #err(#floatNonAssociative) } else {
+        same_all = loop i {
+          initial .ok = true;
+          while i < slots.len && ok;
+          c_ok = match slots[i] {
+            #outOfBounds -> false,
+            s -> match s.carrier {
+              #none -> false,
+              c -> scan_scalar_carrier_tag(c) == scan_scalar_carrier_tag(common_carrier),
+            },
+          };
+          if !c_ok {
+            ok' = false;
+          };
+        }.ok;
+        if !same_all { #err(#unsupportedCarrier) } else {
+          match infer_coupled_semiring(inputs, acc, slots, slot_exprs, common_carrier, aliases) {
+            #err(r) -> #err(r),
+            res -> {
+              semiring: ScanSemiring = match res {
+                #some(sr) -> sr,
+                _ -> match common_carrier { #bool -> #orAnd, _ -> #addMul },
+              };
+              if !is_valid_semiring_carrier(semiring, common_carrier) { #err(#unsupportedCarrier) } else {
+                dim = slots.len;
+                #ok(
+                  TupledSynthesis(
+                    combiner: #single(#matrixAffine(semiring, common_carrier, dim)),
+                    identity: #matrixIdentity(dim, semiring),
+                    exact_assoc: true,
+                    commutative: false,
+                    idempotent: false,
+                    rationale: "lifted coupled "
+                      ++ int_to_dec(dim)
+                      ++ "-variable recurrence to "
+                      ++ semiring_name(semiring)
+                      ++ " homogeneous matrix prefix scan",
+                  ),
+                )
+              }
+            },
+          }
+        }
+      },
+    }
+  }
+}

@@ -1,0 +1,393 @@
+//! Static 128-bit integer width verification inside `@cryptosafe` scopes (`design/04-04 §7.3`).
+//!
+//! Secret-dependent `int` operations inside `@cryptosafe` functions or blocks whose magnitude is not
+//! statically proved `< 2^128` fail closed with [E_CRYPTOSAFE_UNBOUNDED_INT]. Strictly iterative `$O(|AST|)`
+//! post-order bound propagation.
+//!
+//! Mirrors: crates/zed-check/src/effects/cryptosafe_width.rs
+
+import check.effects.cryptosafe_bind.{CryptoCtx, CryptoScan, crypto_scan_new};
+
+import check.effects.cryptosafe_prop.{propagate_secret_defs};
+
+import check.effects.cryptosafe_scan.{collect_cryptosafe_and_secrets, expr_depends_on_secret};
+
+import check.effects.cryptosafe_width_bounds.{
+  IntBound,
+  U128_MAX,
+  def_type_bound,
+  eval_bin_bound,
+  eval_call_bound,
+  ib_join,
+  ib_meet,
+  type_bound,
+};
+
+import check.s3_core.env.{CheckEnv, ResolvedView, check_env_expr_ty, check_env_push_diag, rv_expr_resolution};
+
+import check.s3_core.lit_eval.{eval_const_int};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_count, arena_expr_span};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{arena_get};
+
+/// Permanent diagnostic code for unbounded secret-dependent `@cryptosafe` `int` ops (`design/04-04 §7.3`).
+E_CRYPTOSAFE_UNBOUNDED_INT = "E_CRYPTOSAFE_UNBOUNDED_INT";
+
+/// Returns `true` when [eid] is a checked integer arithmetic or bitwise operation.
+local is_checked_int_op(ast: AstArena, interner: StringInterner, eid: ExprId) -> bool = match arena_expr(
+  ast,
+  eid,
+) {
+  #binary(b) -> match b.op {
+    #add -> true,
+    #sub -> true,
+    #mul -> true,
+    #div -> true,
+    #intDiv -> true,
+    #mod -> true,
+    #pow -> true,
+    _ -> false,
+  },
+  #unary(u) -> match u.op { #neg -> true, #not -> false },
+  #call(c) -> match arena_expr(ast, c.callee) {
+    #name(sym) -> match interner_resolve(interner, sym) {
+      #none -> false,
+      s -> s == "bitAnd" || s == "bitOr" || s == "bitXor" || s == "shl" || s == "shr",
+    },
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Returns `true` when [eid]'s inferred type contains an integer carrier (or is untyped).
+local expr_is_int_carrier(env: CheckEnv, eid: ExprId) -> bool = match check_env_expr_ty(env, eid) {
+  #none -> true,
+  tid -> match arena_get(env.arena, tid) {
+    #int(_) -> true,
+    #union(parts) -> loop i {
+      initial .hit = false;
+      while i < parts.len && !hit;
+      p = parts[i] else #outOfBounds -> env.arena.never;
+      hit' = match arena_get(env.arena, p) { #int(_) -> true, _ -> false };
+    }.hit,
+    _ -> false,
+  },
+};
+
+/// Appends child expression handles relevant to width bound evaluation.
+local push_bound_children(ast: AstArena, eid: ExprId, out: [ExprId]) -> [ExprId] = match arena_expr(
+  ast,
+  eid,
+) {
+  #block(blk) -> match blk.tail { #none -> out, t -> out.push(t) },
+  #if(ei) -> {
+    o1 = out.push(ei.then_branch);
+    match ei.else_branch { #none -> o1, eb -> o1.push(eb) }
+  },
+  #match(em) -> loop i {
+    initial .acc = out;
+    while i < em.arms.len;
+    acc' = match em.arms[i] { #outOfBounds -> acc, a -> acc.push(a.body) };
+  }.acc,
+  #else(ee) -> loop i {
+    initial .acc = out.push(ee.expr);
+    while i < ee.arms.len;
+    acc' = match ee.arms[i] { #outOfBounds -> acc, a -> acc.push(a.body) };
+  }.acc,
+  #unary(u) -> out.push(u.operand),
+  #annotated(an) -> out.push(an.expr),
+  #withFacet(wf) -> out.push(wf.base),
+  #binary(b) -> out.push(b.lhs).push(b.rhs),
+  #call(c) -> loop i {
+    initial .acc = out;
+    while i < c.args.len;
+    acc' = match c.args[i] { #outOfBounds -> acc, a -> match a.value { #none -> acc, v -> acc.push(v) } };
+  }.acc,
+  _ -> out,
+};
+
+/// Computes single-node `IntBound` for [eid] assuming children are already memoized.
+local compute_expr_bound(
+  ctx: CryptoCtx,
+  def_bounds: Map(int, IntBound),
+  memo: Map(int, IntBound),
+  eid: ExprId,
+) -> IntBound {
+  ty_b = match check_env_expr_ty(ctx.env, eid) { #none -> #top, t -> type_bound(ctx.env, t) };
+  raw: IntBound = match arena_expr(ctx.ast, eid) {
+    #int(_) -> match eval_const_int(ctx.ast, ctx.interner, eid) {
+      #none -> #top,
+      v -> {
+        mag = if v < 0 then 0 - v else v;
+        if mag <= U128_MAX then #fin(mag, v >= 0) else #top
+      },
+    },
+    #name(_) -> match rv_expr_resolution(ctx.resolved, eid) {
+      #resSingle(d) -> def_bounds.get(d.raw) else #notFound -> def_type_bound(ctx.env, d),
+      _ -> #top,
+    },
+    #unary(u) -> match u.op {
+      #neg -> match memo.get(u.operand) else #notFound -> #top { #fin(m, _) -> #fin(m, false), #top -> #top },
+      #not -> #top,
+    },
+    #binary(b) -> {
+      tag = match b.op { #add -> 1, #sub -> 2, #mul -> 3, _ -> 0 };
+      eval_bin_bound(tag, memo.get(b.lhs) else #notFound -> #top, memo.get(b.rhs) else #notFound -> #top)
+    },
+    #call(c) -> eval_call_bound(ctx.ast, ctx.interner, memo, c.callee, c.args),
+    #block(blk) -> match blk.tail { #none -> #top, t -> memo.get(t) else #notFound -> #top },
+    #if(ei) -> {
+      tb = memo.get(ei.then_branch) else #notFound -> #top;
+      match ei.else_branch { #none -> tb, eb -> ib_join(tb, memo.get(eb) else #notFound -> #top) }
+    },
+    #match(em) -> if em.arms.len == 0 { #top } else {
+      a0 = match em.arms[0] { #outOfBounds -> 0, arm -> arm.body };
+      loop {
+        initial i = 1;
+        initial .acc = memo.get(a0) else #notFound -> #top;
+        while i < em.arms.len;
+        b = match em.arms[i] { #outOfBounds -> #top, arm -> memo.get(arm.body) else #notFound -> #top };
+        acc' = ib_join(acc, b);
+        i' = i + 1;
+      }.acc
+    },
+    #else(ee) -> loop i {
+      initial .acc = memo.get(ee.expr) else #notFound -> #top;
+      while i < ee.arms.len;
+      b = match ee.arms[i] { #outOfBounds -> #top, arm -> memo.get(arm.body) else #notFound -> #top };
+      acc' = ib_join(acc, b);
+    }.acc,
+    #annotated(an) -> memo.get(an.expr) else #notFound -> #top,
+    #withFacet(wf) -> memo.get(wf.base) else #notFound -> #top,
+    _ -> #top,
+  };
+  is_top = match raw { #top -> true, #fin(_, _) -> false };
+  if is_top && is_checked_int_op(ctx.ast, ctx.interner, eid) then #top else ib_meet(raw, ty_b)
+}
+
+/// Iterative work step for [eval_root_bounds].
+local type WidthStep = #visit(ExprId) | #finish(ExprId) | #finishDef(DefId, ExprId);
+
+/// Evaluates bounds iteratively starting from [root].
+local eval_root_bounds(
+  ctx: CryptoCtx,
+  bind_map: Map(int, ExprId),
+  def_bounds: Map(int, IntBound),
+  memo: Map(int, IntBound),
+  root: ExprId,
+) -> (Map(int, IntBound), Map(int, IntBound)) = if memo.contains(root) { (def_bounds, memo) } else {
+  es: [WidthStep] = [];
+  res = loop {
+    initial stack: [WidthStep] = [#visit(root)];
+    initial active: Set(int) = Set();
+    initial .db = def_bounds;
+    initial .mm = memo;
+    while stack.len > 0;
+    (srest, step) = stack.pop() else #empty -> (es, #finish(0));
+    match step {
+      #visit(eid) -> if mm.contains(eid) {
+        stack' = srest;
+      } else {
+        s1 = srest.push(#finish(eid));
+        ref_def: (DefId, ExprId) | #none = match arena_expr(ctx.ast, eid) {
+          #name(_) -> match rv_expr_resolution(ctx.resolved, eid) {
+            #resSingle(d) -> if !db.contains(d.raw) && !active.contains(d.raw) {
+              match bind_map.get(d.raw) { #notFound -> #none, rhs -> (d, rhs) }
+            } else { #none },
+            _ -> #none,
+          },
+          _ -> #none,
+        };
+        match ref_def {
+          #none -> {
+            kids = push_bound_children(ctx.ast, eid, []);
+            stack' = loop i {
+              initial .ns = s1;
+              while i < kids.len;
+              k = kids[i] else #outOfBounds -> 0;
+              ns' = if !mm.contains(k) then ns.push(#visit(k)) else ns;
+            }.ns;
+          },
+          pair -> {
+            (d, rhs) = pair;
+            active' = active.insert(d.raw);
+            stack' = s1.push(#finishDef(d, rhs)).push(#visit(rhs));
+          },
+        };
+      },
+      #finishDef(def_id, rhs) -> {
+        active' = active.remove(def_id.raw);
+        rhs_b = mm.get(rhs) else #notFound -> #top;
+        db' = db.set(def_id.raw, ib_meet(rhs_b, def_type_bound(ctx.env, def_id)));
+        stack' = srest;
+      },
+      #finish(eid) -> {
+        mm' = mm.set(eid, compute_expr_bound(ctx, db, mm, eid));
+        stack' = srest;
+      },
+    };
+  };
+  (res.db, res.mm)
+};
+
+/// Merges two adjacent span-sorted runs in `$O(\text{end} - \text{start})`.
+local merge_span_runs(
+  ast: AstArena,
+  cur: [ExprId],
+  out: [ExprId],
+  start: int,
+  mid: int,
+  end: int,
+) -> [ExprId] = loop {
+  initial i = start;
+  initial j = mid;
+  initial .acc = out;
+  while i < mid || j < end;
+  if i >= mid {
+    acc' = acc.push(cur[j] else #outOfBounds -> 0);
+    j' = j + 1;
+  } else if j >= end {
+    acc' = acc.push(cur[i] else #outOfBounds -> 0);
+    i' = i + 1;
+  } else {
+    ei = cur[i] else #outOfBounds -> 0;
+    ej = cur[j] else #outOfBounds -> 0;
+    (li, si) = match arena_expr_span(ast, ei) {
+      #none -> (0, 0),
+      s -> (if s.end.raw > s.start.raw then s.end.raw - s.start.raw else 0, s.start.raw),
+    };
+    (lj, sj) = match arena_expr_span(ast, ej) {
+      #none -> (0, 0),
+      s -> (if s.end.raw > s.start.raw then s.end.raw - s.start.raw else 0, s.start.raw),
+    };
+    if li < lj || li == lj && (si < sj || si == sj && ei <= ej) {
+      acc' = acc.push(ei);
+      i' = i + 1;
+    } else {
+      acc' = acc.push(ej);
+      j' = j + 1;
+    };
+  };
+}.acc;
+
+/// Sorts expressions by `(span_len, span_start, expr_id)` in `$O(n \log n)`.
+local sort_exprs_by_span(ast: AstArena, eids: [ExprId]) -> [ExprId] {
+  n = eids.len;
+  if n <= 1 { eids } else {
+    loop {
+      initial .cur = eids;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [ExprId] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        out' = merge_span_runs(ast, cur, out, start, mid, end);
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Collects outermost offending secret-dependent unbounded integer expression spans.
+local collect_offender_spans(
+  ctx: CryptoCtx,
+  scan: CryptoScan,
+  expr_bounds: Map(int, IntBound),
+  ordered: [ExprId],
+) -> [Span] = loop i {
+  initial sec_memo: Map(int, bool) = Map();
+  initial reported: Set(int) = Set();
+  initial .out: [Span] = [];
+  while i < ordered.len;
+  eid = ordered[i] else #outOfBounds -> 0;
+  if is_checked_int_op(ctx.ast, ctx.interner, eid) && expr_is_int_carrier(ctx.env, eid) {
+    is_top = match expr_bounds.get(eid) { #notFound -> false, #top -> true, #fin(_, _) -> false };
+    if is_top {
+      dep = expr_depends_on_secret(ctx.ast, ctx.resolved, scan, eid, sec_memo);
+      sec_memo' = dep.memo;
+      if dep.depends {
+        kids = push_bound_children(ctx.ast, eid, []);
+        child_hit = loop j {
+          initial .h = false;
+          while j < kids.len && !h;
+          h' = reported.contains(kids[j] else #outOfBounds -> 0);
+        }.h;
+        reported' = reported.insert(eid);
+        if !child_hit {
+          sp = match arena_expr_span(ctx.ast, eid) { #none -> span_synthetic(), s -> s };
+          out' = out.push(sp);
+        };
+      };
+    };
+  };
+}.out;
+
+/// Checks every `@cryptosafe` scope in [top_decls] for unbounded secret-dependent `int` ops.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Unit top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+check_cryptosafe_int_width(
+  env: CheckEnv,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+) -> CheckEnv {
+  ctx = CryptoCtx(env:, ast:, resolved:, interner:);
+  scan0 = collect_cryptosafe_and_secrets(ctx, top_decls, crypto_scan_new());
+  if scan0.cryptosafe_exprs.len == 0 { env } else {
+    scan = propagate_secret_defs(ast, resolved, scan0);
+    bind_map = loop i {
+      initial .m: Map(int, ExprId) = Map();
+      while i < scan.bind_rhss.len;
+      (def_id, rhs) = scan.bind_rhss[i] else #outOfBounds -> (DefId(raw: 0), 0);
+      m' = if !scan.loop_defs.contains(def_id.raw) then m.set(def_id.raw, rhs) else m;
+    }.m;
+    cs_list = loop raw {
+      initial .out: [ExprId] = [];
+      while raw < arena_expr_count(ast);
+      out' = if scan.cryptosafe_exprs.contains(raw) then out.push(raw) else out;
+    }.out;
+    ordered = sort_exprs_by_span(ast, cs_list);
+    eval_res = loop i {
+      initial .db: Map(int, IntBound) = Map();
+      initial .mm: Map(int, IntBound) = Map();
+      while i < ordered.len;
+      (db1, mm1) = eval_root_bounds(ctx, bind_map, db, mm, ordered[i] else #outOfBounds -> 0);
+      db' = db1;
+      mm' = mm1;
+    };
+    spans = collect_offender_spans(ctx, scan, eval_res.mm, ordered);
+    msg = "secret-dependent `int` operation inside `@cryptosafe` is not statically proved to fit within"
+      ++ " 128 bits";
+    loop i {
+      initial .e = env;
+      while i < spans.len;
+      sp = spans[i] else #outOfBounds -> span_synthetic();
+      e' = check_env_push_diag(e, diag_error(E_CRYPTOSAFE_UNBOUNDED_INT, sp, msg));
+    }.e
+  }
+}

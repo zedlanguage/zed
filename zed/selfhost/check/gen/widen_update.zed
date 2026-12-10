@@ -1,0 +1,425 @@
+//! Indexed morphism synthesis, family publishing, and generation-update type resolution split from
+//! `check.gen.widen`.
+//!
+//! Mirrors: crates/zed-check/src/gen/widen.rs
+
+import check.gen.boundary_expr.{extract_const_i64, extract_index_key_const_interval};
+
+import check.gen.state.{FamilyScopeKey, FamilyTypeInfo, GenTable, LoopBodyState, encode_scope_key};
+
+import check.gen.types.{indexed_def_key_pair};
+
+import check.s3_core.diag_helpers.{type_mismatch_diag};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty, check_env_push_diag};
+
+import domains.interval.{iv_at_least, iv_from_i64};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen.{GenVarUpdate};
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_ctors.{arena_bounded_morphism, arena_int_interval, arena_map};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.atoms.{without_atoms};
+
+import types.subtype.{is_subtype};
+
+import types.union_project.{project_tuple_elem};
+
+/// Classifies one `IndexedDef` key axis into `(arena, guarantee, permission, finite)`.
+local classify_indexed_axis(arena: TypeArena, inputs: CheckInputs, key: IndexKey) -> (
+  TypeArena,
+  TypeId,
+  TypeId,
+  bool,
+) = match extract_index_key_const_interval(inputs.ast, inputs.interner, key) {
+  #none -> {
+    expr_id = match key { #bound(b) -> b.iter, #expr(e) -> e.expr };
+    match arena_expr(inputs.ast, expr_id) {
+      #range(r) -> {
+        (a1, perm) = match extract_const_i64(inputs.ast, inputs.interner, r.start) {
+          #none -> (arena, arena.int_ty),
+          lo -> {
+            ri = arena_int_interval(arena, iv_at_least(lo));
+            (ri.arena, ri.id)
+          },
+        };
+        fin = match r.kind { #open -> false, _ -> true };
+        (a1, a1.never, perm, fin)
+      },
+      _ -> (arena, arena.never, arena.int_ty, false),
+    }
+  },
+  pair -> {
+    (lo, hi) = pair;
+    if lo <= hi {
+      ri = arena_int_interval(arena, iv_from_i64(lo, hi));
+      (ri.arena, ri.id, ri.id, true)
+    } else { (arena, arena.never, arena.never, true) }
+  },
+};
+
+/// Synthesizes nested `(guarantee .. permission) -> val` morphism for `IndexedDef`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [keys]: Bracketed index keys.
+/// - [val_ty]: Element value `TypeId`.
+///
+/// ## Returns
+/// `(CheckEnv, outer_key_ty, morphism_ty)`.
+synthesize_indexed_morphism(env: CheckEnv, inputs: CheckInputs, keys: [IndexKey], val_ty: TypeId) -> (
+  CheckEnv,
+  TypeId,
+  TypeId,
+) {
+  ax_res = loop i {
+    initial .a = env.arena;
+    initial .axes: [(TypeId, TypeId, bool)] = [];
+    while i < keys.len;
+    (a', axes') = match keys[i] {
+      #outOfBounds -> (a, axes),
+      k -> {
+        (a1, g, p, fin) = classify_indexed_axis(a, inputs, k);
+        (a1, axes.push((g, p, fin)))
+      },
+    };
+  };
+  outer = if ax_res.axes.len > 0 {
+    (g0, p0, _) = ax_res.axes[0] else #outOfBounds -> (ax_res.a.never, ax_res.a.int_ty, false);
+    if g0.raw != ax_res.a.never.raw then g0 else p0
+  } else { ax_res.a.int_ty };
+  built = loop {
+    initial i = ax_res.axes.len;
+    initial .a = ax_res.a;
+    initial .cur = val_ty;
+    while i > 0;
+    ni = i - 1;
+    (g, p, fin) = ax_res.axes[ni] else #outOfBounds -> (a.never, a.int_ty, false);
+    rm = arena_bounded_morphism(a, g, p, cur, fin);
+    a' = rm.arena;
+    cur' = rm.id;
+    i' = ni;
+  };
+  (env with { arena = built.a }, outer, built.cur)
+}
+
+/// Records `piece_morph` and `piece_val` into `GenTable.family_types` in `$O(1)` per piece.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [scope]: Enclosing block id (`#none` at top level).
+/// - [name]: Family name symbol.
+/// - [def_id]: Optional primary `DefId`.
+/// - [piece_morph]: Piece morphism `TypeId`.
+/// - [piece_val]: Piece element `TypeId`.
+/// - [in_tx]: True when inside a speculative widening trial.
+///
+/// ## Returns
+/// `(CheckEnv, GenTable, current_morphism_ty)`.
+publish_family_morphism(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  scope: ExprId | #none,
+  name: SymId,
+  def_id: DefId | #none,
+  piece_morph: TypeId,
+  piece_val: TypeId,
+  in_tx: bool,
+) -> (CheckEnv, GenTable, TypeId) {
+  key: FamilyScopeKey = (encode_scope_key(scope), name.raw);
+  (tbl1, had_prev, pushed_def, cur_morph) = match gen_tbl.family_types.get(key) {
+    #notFound -> {
+      defs: [DefId] = match def_id { #none -> [], d -> [d] };
+      info = FamilyTypeInfo(
+        defs:,
+        piece_morphs: [piece_morph],
+        piece_vals: [piece_val],
+        morph_ty: piece_morph,
+        val_ty: piece_val,
+        dirty: false,
+      );
+      (gen_tbl with { family_types = gen_tbl.family_types.set(key, info) }, false, defs.len > 0, piece_morph)
+    },
+    info -> {
+      (defs1, pd) = match def_id {
+        #none -> (info.defs, false),
+        d -> if info.defs.len > 0
+          && (info.defs[info.defs.len - 1] else #outOfBounds -> DefId(raw: -1)).raw == d.raw {
+          (info.defs, false)
+        } else { (info.defs.push(d), true) },
+      };
+      ninfo = info with {
+        defs = defs1,
+        piece_morphs = info.piece_morphs.push(piece_morph),
+        piece_vals = info.piece_vals.push(piece_val),
+        dirty = true,
+      };
+      t1 = gen_tbl with {
+        family_types = gen_tbl.family_types.set(key, ninfo),
+        dirty_families = gen_tbl.dirty_families.insert(key),
+      };
+      (t1, true, pd, info.morph_ty)
+    },
+  };
+  tbl2 = if in_tx {
+    tbl1 with { trial_log = tbl1.trial_log.push(#restoreFamilyType(key, had_prev, pushed_def)) }
+  } else { tbl1 };
+  env1 = match def_id { #none -> env, d -> env with { def_types = env.def_types.set(d.raw, cur_morph) } };
+  (env1, tbl2, cur_morph)
+}
+
+/// Peels nested `#annotated` wrappers off a declaration handle.
+local peel_annot_decl(ast: AstArena, cur: DeclId) -> DeclId = loop {
+  initial .d = cur;
+  initial done = false;
+  while !done;
+  match arena_decl(ast, d) {
+    #annotated(an) -> {
+      d' = an.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.d;
+
+/// Resolves `(opt_expr_id, rhs_ty, arity, target_idx)` for a binding update statement.
+local bind_update_source(env: CheckEnv, targets: [BindTarget], value: ExprId, sym: SymId) -> (
+  ExprId | #none,
+  TypeId,
+  int,
+  int,
+)
+  | #none = match check_env_expr_ty(env, value) {
+  #none -> #none,
+  ty -> {
+    idx = loop i {
+      initial .f = 0;
+      initial done = false;
+      while !done && i < targets.len;
+      (f', done') = match targets[i] {
+        #outOfBounds -> (f, done),
+        #name(s) -> if s.raw == sym.raw then (i, true) else (f, done),
+        _ -> (f, done),
+      };
+    }.f;
+    (value, ty, targets.len, idx)
+  },
+};
+
+/// Resolves the RHS expression, type, arity, and slot index of generation update [upd].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [upd]: `GenVarUpdate` site.
+///
+/// ## Returns
+/// `(opt_expr_id, ty, arity, idx)` or `#none`.
+resolve_gen_update_source(env: CheckEnv, inputs: CheckInputs, upd: GenVarUpdate) -> (
+  ExprId | #none,
+  TypeId,
+  int,
+  int,
+)
+  | #none = match upd.stmt {
+  #none -> #none,
+  sid -> match arena_stmt(inputs.ast, sid) {
+    #bind(b) -> bind_update_source(env, b.targets, b.value, upd.sym),
+    #push(p) -> if p.target.keys.len == 0 {
+      match check_env_expr_ty(env, p.value) { #none -> #none, ty -> (p.value, ty, 1, 0) }
+    } else { #none },
+    #decl(did) -> match arena_decl(inputs.ast, peel_annot_decl(inputs.ast, did)) {
+      #bind(b) -> bind_update_source(env, b.targets, b.value, upd.sym),
+      #push(p) -> if p.target.keys.len == 0 {
+        match check_env_expr_ty(env, p.value) { #none -> #none, ty -> (p.value, ty, 1, 0) }
+      } else { #none },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+};
+
+/// Resolves a primed binding, unkeyed push, or primed indexed-def update type.
+local resolve_primed_bind_or_indexed(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  upd: GenVarUpdate,
+) -> (CheckEnv, TypeId | #none) = match resolve_gen_update_source(env, inputs, upd) {
+  #none -> match upd.stmt {
+    #none -> (env, #none),
+    sid -> match arena_stmt(inputs.ast, sid) {
+      #indexedDef(_) -> match gen_tbl.indexed_defs.get(indexed_def_key_pair(#stmt(sid))) {
+        #notFound -> (env, #none),
+        p -> (env, p.morphism_ty),
+      },
+      #decl(did) -> match gen_tbl.indexed_defs.get(
+        indexed_def_key_pair(#decl(peel_annot_decl(inputs.ast, did))),
+      ) {
+        #notFound -> (env, #none),
+        p -> (env, p.morphism_ty),
+      },
+      _ -> (env, #none),
+    },
+  },
+  quad -> {
+    (e_opt, rhs_ty, arity, idx) = quad;
+    _ = match e_opt { #none -> 0, x -> x };
+    if arity > 1 {
+      rp = without_atoms(env.arena, rhs_ty);
+      proj = project_tuple_elem(rp.arena, rp.id.raw, arity, idx);
+      (env with { arena = proj.arena }, TypeId(raw: proj.id))
+    } else { (env, rhs_ty) }
+  },
+};
+
+/// Resolves a keyed primed push `x'[k1][k2] <- val` into nested `Map` types.
+local resolve_keyed_push_type(env: CheckEnv, inputs: CheckInputs, upd: GenVarUpdate) -> (
+  CheckEnv,
+  TypeId | #none,
+) = match upd.stmt {
+  #none -> (env, #none),
+  sid -> {
+    pair_opt = match arena_stmt(inputs.ast, sid) {
+      #push(p) -> (p.target.keys, p.value),
+      #decl(did) -> match arena_decl(inputs.ast, peel_annot_decl(inputs.ast, did)) {
+        #push(p) -> (p.target.keys, p.value),
+        _ -> #none,
+      },
+      _ -> #none,
+    };
+    match pair_opt {
+      #none -> (env, #none),
+      pair -> {
+        (keys, val_id) = pair;
+        match check_env_expr_ty(env, val_id) {
+          #none -> (env, #none),
+          vty -> {
+            res = loop {
+              initial i = keys.len;
+              initial .a = env.arena;
+              initial .cur = vty;
+              while i > 0;
+              ni = i - 1;
+              k_ty = match check_env_expr_ty(env, keys[ni] else #outOfBounds -> 0) {
+                #none -> a.int_ty,
+                kt -> kt,
+              };
+              rm = arena_map(a, k_ty, cur);
+              a' = rm.arena;
+              cur' = rm.id;
+              i' = ni;
+            };
+            (env with { arena = res.a }, res.cur)
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Resolves the inferred semantic `TypeId` written by generation update [upd].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [upd]: `GenVarUpdate` site.
+///
+/// ## Returns
+/// `(CheckEnv, TypeId | #none)`.
+resolve_gen_update_type(env: CheckEnv, gen_tbl: GenTable, inputs: CheckInputs, upd: GenVarUpdate) -> (
+  CheckEnv,
+  TypeId | #none,
+) = match upd.kind {
+  #primedBind -> resolve_primed_bind_or_indexed(env, gen_tbl, inputs, upd),
+  #primedPush -> resolve_primed_bind_or_indexed(env, gen_tbl, inputs, upd),
+  #primedKeyedPush -> resolve_keyed_push_type(env, inputs, upd),
+  #mutMethodCall -> match upd.expr {
+    #none -> (env, #none),
+    eid -> match arena_expr(inputs.ast, eid) {
+      #mutMethodCall(mc) -> match arena_expr(inputs.ast, mc.receiver) {
+        #name(_) -> (env, check_env_expr_ty(env, eid)),
+        _ -> (env, #none),
+      },
+      _ -> (env, #none),
+    },
+  },
+};
+
+/// Validates all primed updates against declared `initial x: T = ...;` annotations in [state].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [state]: Active `LoopBodyState`.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+check_declared_gen_var_updates(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  state: LoopBodyState,
+) -> CheckEnv = loop i {
+  initial .e = env;
+  while i < state.summary.gen_updates.len;
+  e' = match state.summary.gen_updates[i] {
+    #outOfBounds -> e,
+    upd -> match upd.base_sym {
+      #none -> e,
+      gv -> match state.declared_var_tys.get(gv.raw) {
+        #notFound -> e,
+        dpair -> {
+          (expected, sp_opt) = dpair;
+          _ = match sp_opt { #none -> 0, _ -> 1 };
+          match resolve_gen_update_source(e, inputs, upd) {
+            #none -> e,
+            quad -> {
+              (expr_id, raw_ty, arity, idx) = quad;
+              (e1, actual) = if arity > 1 {
+                rp = without_atoms(e.arena, raw_ty);
+                proj = project_tuple_elem(rp.arena, rp.id.raw, arity, idx);
+                (e with { arena = proj.arena }, TypeId(raw: proj.id))
+              } else { (e, raw_ty) };
+              ok = match is_subtype(e1.arena, actual.raw, expected.raw) { #ok(b) -> b, #refusal(_) -> false };
+              if ok { e1 } else {
+                sp = match expr_id {
+                  #none -> upd.span,
+                  eid -> match arena_expr_span(inputs.ast, eid) { #none -> upd.span, s -> s },
+                };
+                check_env_push_diag(
+                  e1,
+                  type_mismatch_diag(
+                    e1.arena,
+                    inputs.interner,
+                    sp,
+                    expected,
+                    actual,
+                    "generation variable update type mismatch",
+                  ),
+                )
+              }
+            },
+          }
+        },
+      },
+    },
+  };
+}.e;

@@ -1,0 +1,406 @@
+//! Iterative block-statement scheduling and finalization helpers backing `effects.demand_cone`.
+//!
+//! Mirrors: crates/zed-check/src/effects/demand_cone_collect.rs
+
+import check.effects.demand_cone_deps.{collect_direct_local_deps};
+
+import check.effects.demand_cone_eval.{rc_combine_unordered_cones};
+
+import check.effects.demand_cone_materialize.{rc_chain_pred_with_cone, rc_join_after_targets_cone};
+
+import check.effects.demand_cone_state.{
+  extract_after_local_targets,
+  rs_alloc_site,
+  rs_merge_dk_spans,
+  rs_register_local,
+};
+
+import check.effects.demand_cone_types.{
+  ChainState,
+  DStep,
+  ExprCone,
+  FinishBindStep,
+  FinishBlockStep,
+  FinishPushStep,
+  ParHit,
+  RegionChecker,
+  expr_cone_empty,
+  expr_cone_is_empty,
+};
+
+import check.effects.port_policy.{is_builtin_keypath_push_target};
+
+import check.effects.walk.{is_primed_loop_push};
+
+import check.s3_core.env.{check_env_binder_def};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_expr_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{Annot, BindTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Schedules a binding statement onto [work].
+local schedule_bind(
+  rc: RegionChecker,
+  targets: [BindTarget],
+  value: ExprId,
+  stmt_span: Span,
+  is_local: bool,
+  decl_annots: [Annot],
+  pred: ChainState,
+  work: [DStep],
+) -> (RegionChecker, [DStep]) {
+  decl_targets = extract_after_local_targets(rc.resolved, rc.interner, decl_annots, rc.state.local_by_def);
+  (rc1, after_cone) = rc_join_after_targets_cone(rc, stmt_span, decl_targets);
+  next_pred = rc_chain_pred_with_cone(rc1, pred, after_cone);
+  def_ids = loop i {
+    initial .out: [(DefId, SymId)] = [];
+    while i < targets.len;
+    out' = match targets[i] {
+      #outOfBounds -> out,
+      #name(sym) -> match check_env_binder_def(rc1.env, sym, stmt_span) {
+        #none -> out,
+        d -> out.push((d, sym)),
+      },
+      _ -> out,
+    };
+  }.out;
+  rhs_span = match arena_expr_span(rc1.ast, value) { #none -> stmt_span, s -> s };
+  w1 = work.push(
+    #finishBindStmt(
+      FinishBindStep(def_ids:, rhs_eid: value, rhs_span:, after_targets: decl_targets, exposed: !is_local),
+    ),
+  );
+  w2 = if !expr_cone_is_empty(after_cone) then w1.push(#finishAnnotated(stmt_span, after_cone)) else w1;
+  (rc1, w2.push(#enterExpr(value, next_pred, decl_targets)))
+}
+
+/// Schedules a push or emit-with-target statement onto [work].
+local schedule_push(
+  rc: RegionChecker,
+  target: PushTarget,
+  value: ExprId,
+  span: Span,
+  decl_annots: [Annot],
+  pred: ChainState,
+  work: [DStep],
+) -> (RegionChecker, [DStep]) = if is_primed_loop_push(target, rc.interner) {
+  (rc, work.push(#recordBlockStmt(value)).push(#enterExpr(value, pred, [])))
+} else {
+  after_targets = extract_after_local_targets(rc.resolved, rc.interner, decl_annots, rc.state.local_by_def);
+  (rc1, after_cone) = rc_join_after_targets_cone(rc, span, after_targets);
+  after_pred = rc_chain_pred_with_cone(rc1, pred, after_cone);
+  by_name_kp = if target.path.len > 0 {
+    sym = target.path[0] else #outOfBounds -> SymId(raw: -1);
+    match rc1.effects.port_commutes_by_name.get(sym.raw) { #all -> true, #keypath -> true, _ -> false }
+  } else { false };
+  kp_only = is_builtin_keypath_push_target(target, rc1.interner) || by_name_kp;
+  w1 = work.push(
+    #finishPushStmt(
+      FinishPushStep(
+        val_eid: value,
+        span:,
+        keypath_only: kp_only,
+        key_count: target.keys.len + 1,
+        after_cone:,
+        pred:,
+      ),
+    ),
+  );
+  w2 = loop {
+    initial i = target.keys.len;
+    initial .w = w1;
+    while i > 0;
+    ni = i - 1;
+    w' = w.push(#enterExpr(target.keys[ni] else #outOfBounds -> 0, pred, []));
+    i' = ni;
+  }.w;
+  (rc1, w2.push(#enterExpr(value, after_pred, after_targets)))
+};
+
+/// Schedules an annotated declaration expression inside a block.
+local schedule_annotated_block_expr(
+  rc: RegionChecker,
+  e: ExprId,
+  dspan: Span,
+  annots: [Annot],
+  pred: ChainState,
+  work: [DStep],
+) -> (RegionChecker, [DStep]) {
+  targets = extract_after_local_targets(rc.resolved, rc.interner, annots, rc.state.local_by_def);
+  (rc1, after_cone) = rc_join_after_targets_cone(rc, dspan, targets);
+  next_pred = rc_chain_pred_with_cone(rc1, pred, after_cone);
+  w1 = work.push(#recordBlockStmt(e));
+  w2 = if !expr_cone_is_empty(after_cone) then w1.push(#finishAnnotated(dspan, after_cone)) else w1;
+  (rc1, w2.push(#enterExpr(e, next_pred, targets)))
+}
+
+/// Schedules a block-local `Stmt::Decl` onto [work].
+local exec_local_decl(
+  rc: RegionChecker,
+  raw_did: DeclId,
+  stmt_span: Span,
+  pred: ChainState,
+  work: [DStep],
+) -> (RegionChecker, [DStep]) {
+  unw = loop {
+    initial .did = raw_did;
+    initial .annots: [Annot] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(rc.ast, did) {
+      #annotated(an) -> {
+        annots' = annots ++ an.annots;
+        did' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  dspan = match arena_decl_span(rc.ast, unw.did) { #none -> stmt_span, s -> s };
+  match arena_decl(rc.ast, unw.did) {
+    #bind(b) -> schedule_bind(rc, b.targets, b.value, dspan, b.is_local, unw.annots, pred, work),
+    #push(p) -> schedule_push(rc, p.target, p.value, dspan, unw.annots, pred, work),
+    #expr(e) -> schedule_annotated_block_expr(rc, e, dspan, unw.annots, pred, work),
+    #indexedDef(id) -> schedule_annotated_block_expr(rc, id.value, dspan, unw.annots, pred, work),
+    _ -> (rc, work),
+  }
+}
+
+/// Schedules one block statement [sid] onto [work].
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [sid]: Statement handle.
+/// - [pred]: Incoming causal `ChainState`.
+/// - [work]: Worklist stack.
+///
+/// ## Returns
+/// `(RegionChecker, [DStep])`.
+rc_exec_block_stmt(rc: RegionChecker, sid: StmtId, pred: ChainState, work: [DStep]) -> (
+  RegionChecker,
+  [DStep],
+) = match arena_stmt(rc.ast, sid) {
+  #none -> (rc, work),
+  stmt -> {
+    stmt_span = match arena_stmt_span(rc.ast, sid) { #none -> span_synthetic(), s -> s };
+    match stmt {
+      #bind(b) -> schedule_bind(rc, b.targets, b.value, stmt_span, b.is_local, [], pred, work),
+      #decl(did) -> exec_local_decl(rc, did, stmt_span, pred, work),
+      #push(p) -> schedule_push(rc, p.target, p.value, stmt_span, [], pred, work),
+      #emit(em) -> match em.target {
+        #none -> (rc, work.push(#recordBlockStmt(em.value)).push(#enterExpr(em.value, pred, []))),
+        t -> schedule_push(rc, t, em.value, stmt_span, [], pred, work),
+      },
+      #expr(e) -> (rc, work.push(#recordBlockStmt(e)).push(#enterExpr(e, pred, []))),
+      #initial(i) -> (rc, work.push(#recordBlockStmt(i.value)).push(#enterExpr(i.value, pred, []))),
+      #while(e) -> (rc, work.push(#recordBlockStmt(e)).push(#enterExpr(e, pred, []))),
+      #until(e) -> (rc, work.push(#recordBlockStmt(e)).push(#enterExpr(e, pred, []))),
+      #indexedDef(id) -> (rc, work.push(#recordBlockStmt(id.value)).push(#enterExpr(id.value, pred, []))),
+      #return(vs) -> {
+        w1 = loop {
+          initial i = vs.len;
+          initial .w = work;
+          while i > 0;
+          ni = i - 1;
+          v = vs[ni] else #outOfBounds -> 0;
+          w' = w.push(#recordBlockStmt(v)).push(#enterExpr(v, pred, []));
+          i' = ni;
+        }.w;
+        (rc, w1)
+      },
+      #break -> (rc, work),
+      #error -> (rc, work),
+    }
+  },
+};
+
+/// Finalizes a push statement, merging key/value cones and allocating a write site.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [data]: `FinishPushStep` payload.
+/// - [vals]: Bottom-up `ExprCone` stack.
+///
+/// ## Returns
+/// `(RegionChecker, [ExprCone])`.
+rc_finish_push_stmt(rc: RegionChecker, data: FinishPushStep, vals: [ExprCone]) -> (
+  RegionChecker,
+  [ExprCone],
+) {
+  start = if vals.len >= data.key_count then vals.len - data.key_count else 0;
+  cones = vals.slice(start, vals.len);
+  base_vals = vals.slice(0, start);
+  init_chain = rc_chain_pred_with_cone(rc, data.pred, data.after_cone);
+  merged = loop i {
+    initial .c = rc;
+    initial .out = data.after_cone;
+    initial .ch = init_chain;
+    while i < cones.len;
+    cn = cones[i] else #outOfBounds -> expr_cone_empty();
+    pw = match out.par_write { #none -> cn.par_write, h -> h };
+    pr = match out.par_order_dep_read { #none -> cn.par_order_dep_read, h -> h };
+    (st1, dk_m) = rs_merge_dk_spans(c.state, out.dk_span, cn.dk_span);
+    c1 = c with { state = st1 };
+    ch' = rc_chain_pred_with_cone(c1, ch, cn);
+    out' = out with { par_write = pw, par_order_dep_read = pr, dk_span = dk_m };
+    c' = c1;
+  };
+  (st2, site) = rs_alloc_site(merged.c.state, data.span, #write, "port push `<-`", merged.ch);
+  pw2 = match merged.out.par_write { #none -> ParHit(site:, via_local: #none), h -> h };
+  final_ch = if data.keypath_only then merged.ch else #ordered(site);
+  out_final = merged.out with { par_write = pw2, chain = final_ch };
+  rc2 = merged.c with {
+    state = st2,
+    block_stmt_effects = merged.c.block_stmt_effects.push((data.val_eid, out_final)),
+  };
+  (rc2, base_vals)
+}
+
+/// Finalizes a binding statement, registering local summaries and Form-2 exposed cones.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [data]: `FinishBindStep` payload.
+/// - [vals]: Bottom-up `ExprCone` stack.
+///
+/// ## Returns
+/// `(RegionChecker, [ExprCone])`.
+rc_finish_bind_stmt(rc: RegionChecker, data: FinishBindStep, vals: [ExprCone]) -> (
+  RegionChecker,
+  [ExprCone],
+) {
+  ec: [ExprCone] = [];
+  (vrest, cone) = vals.pop() else #empty -> (ec, expr_cone_empty());
+  if data.def_ids.len == 0 {
+    rc1 = if !expr_cone_is_empty(cone) {
+      rc with { block_stmt_effects = rc.block_stmt_effects.push((data.rhs_eid, cone)) }
+    } else { rc };
+    (rc1, vrest)
+  } else {
+    deps = collect_direct_local_deps(
+      rc.ast,
+      rc.resolved,
+      rc.interner,
+      rc.effects,
+      rc.state.local_by_def,
+      data.rhs_eid,
+      data.after_targets,
+    );
+    rc1 = loop i {
+      initial .c = rc;
+      while i < data.def_ids.len;
+      (def_id, sym) = data.def_ids[i] else #outOfBounds -> (DefId(raw: 0), SymId(raw: 0));
+      (st1, lidx) = rs_register_local(c.state, def_id, sym, data.rhs_eid, data.rhs_span, cone, deps);
+      exp1 = if data.exposed {
+        lc = match st1.locals[lidx] { #outOfBounds -> cone, loc -> loc.cone };
+        c.exposed_binds.push((data.rhs_eid, lc))
+      } else { c.exposed_binds };
+      c' = c with { state = st1, exposed_binds = exp1 };
+    }.c;
+    (rc1, vrest)
+  }
+}
+
+/// Finalizes a block expression by combining statement, exposed-binding, and tail cones unordered.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [data]: `FinishBlockStep` payload.
+/// - [vals]: Bottom-up `ExprCone` stack.
+///
+/// ## Returns
+/// `(RegionChecker, [ExprCone])`.
+rc_finish_block(rc: RegionChecker, data: FinishBlockStep, vals: [ExprCone]) -> (RegionChecker, [ExprCone]) {
+  exposed = rc.exposed_binds.slice(data.exposed_start, rc.exposed_binds.len);
+  stmt_effs = rc.block_stmt_effects.slice(data.stmt_eff_start, rc.block_stmt_effects.len);
+  rc0 = rc with {
+    exposed_binds = rc.exposed_binds.slice(0, data.exposed_start),
+    block_stmt_effects = rc.block_stmt_effects.slice(0, data.stmt_eff_start),
+  };
+  items0 = loop i {
+    initial .acc = stmt_effs;
+    while i < exposed.len;
+    (e, cn) = exposed[i] else #outOfBounds -> (0, expr_cone_empty());
+    acc' = if !expr_cone_is_empty(cn) then acc.push((e, cn)) else acc;
+  }.acc;
+  ec: [ExprCone] = [];
+  (vbase, items1, fast_tail) = if data.has_tail {
+    (vr, tc) = vals.pop() else #empty -> (ec, expr_cone_empty());
+    if items0.len == 0 { (vr, items0, tc) } else if !expr_cone_is_empty(tc) {
+      (vr, items0.push((data.block_eid, tc)), #none)
+    } else { (vr, items0, #none) }
+  } else { (vals, items0, #none) };
+  match fast_tail {
+    #none -> if items1.len == 0 { (rc0, vbase.push(expr_cone_empty())) } else {
+      bspan = match arena_expr_span(rc0.ast, data.block_eid) { #none -> span_synthetic(), s -> s };
+      op_ids = loop i {
+        initial .out: [ExprId] = [];
+        while i < items1.len;
+        (e, _) = items1[i] else #outOfBounds -> (0, expr_cone_empty());
+        out' = out.push(e);
+      }.out;
+      op_cones = loop i {
+        initial .out: [ExprCone] = [];
+        while i < items1.len;
+        (_, cn) = items1[i] else #outOfBounds -> (0, expr_cone_empty());
+        out' = out.push(cn);
+      }.out;
+      (rc1, combined) = rc_combine_unordered_cones(rc0, bspan, op_ids, op_cones);
+      (rc1, vbase.push(combined))
+    },
+    tc -> (rc0, vbase.push(tc)),
+  }
+}
+
+/// Dispatches block-related `DStep` items for `effects.demand_cone`.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [step]: Block `DStep`.
+/// - [work]: Worklist stack.
+/// - [vals]: Bottom-up `ExprCone` stack.
+///
+/// ## Returns
+/// `(RegionChecker, [DStep], [ExprCone])`.
+rc_step_block_work(rc: RegionChecker, step: DStep, work: [DStep], vals: [ExprCone]) -> (
+  RegionChecker,
+  [DStep],
+  [ExprCone],
+) = match step {
+  #execBlockStmt(sid, pred) -> {
+    (rc1, w1) = rc_exec_block_stmt(rc, sid, pred, work);
+    (rc1, w1, vals)
+  },
+  #finishBindStmt(data) -> {
+    (rc1, v1) = rc_finish_bind_stmt(rc, data, vals);
+    (rc1, work, v1)
+  },
+  #finishPushStmt(data) -> {
+    (rc1, v1) = rc_finish_push_stmt(rc, data, vals);
+    (rc1, work, v1)
+  },
+  #recordBlockStmt(eid) -> {
+    ec: [ExprCone] = [];
+    (vr, cone) = vals.pop() else #empty -> (ec, expr_cone_empty());
+    rc1 = if !expr_cone_is_empty(cone) {
+      rc with { block_stmt_effects = rc.block_stmt_effects.push((eid, cone)) }
+    } else { rc };
+    (rc1, work, vr)
+  },
+  #finishBlock(data) -> {
+    (rc1, v1) = rc_finish_block(rc, data, vals);
+    (rc1, work, v1)
+  },
+  _ -> (rc, work, vals),
+};

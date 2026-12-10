@@ -1,0 +1,145 @@
+//! Diverging-block and loop/stream-effect reachability queries for `check.block_check` (`design/03-02 §2.1`,
+//! `design/03-05b`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/branches.rs, crates/zed-check/src/block_check/dot_assign.rs
+
+import check.block_check.ast_kids.{unwrap_decl_id};
+
+import check.block_check.sinks.{is_builtin_or_unresolved_callee};
+
+import check.block_check.types.{BlockTable, unwrap_annotated_id};
+
+import check.s3_core.env.{CheckInputs};
+
+import intern.interner.{interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Extracts the direct expression evaluated by [sid] (`#expr`, `#bind`, or `@annot`-wrapped decl).
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [sid]: Statement handle.
+///
+/// ## Returns
+/// Direct expression handle, or `#none`.
+stmt_direct_expr(ast: AstArena, sid: StmtId) -> ExprId | #none = match arena_stmt(ast, sid) {
+  #expr(e) -> e,
+  #bind(b) -> b.value,
+  #decl(did) -> match arena_decl(ast, unwrap_decl_id(ast, did)) {
+    #expr(e) -> e,
+    #bind(b) -> b.value,
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Returns `true` in `O(|direct stmts|)` iff block [id] unconditionally diverges.
+///
+/// ## Params
+/// - [tbl]: Active `BlockTable`.
+/// - [ast]: Owning `AstArena`.
+/// - [id]: Block expression handle.
+/// - [diverges]: Explicit divergence flag from type checking.
+///
+/// ## Returns
+/// `true` when block unconditionally diverges.
+block_always_diverges(tbl: BlockTable, ast: AstArena, id: ExprId, diverges: bool) -> bool {
+  if diverges { true } else {
+    match arena_expr(ast, id) {
+      #block(b) -> {
+        tail_div = match b.tail {
+          #none -> false,
+          t -> tbl.diverging_exprs.contains(unwrap_annotated_id(ast, t)),
+        };
+        tail_div
+          || loop i {
+            initial .hit = false;
+            while !hit && i < b.stmts.len;
+            sid = b.stmts[i] else #outOfBounds -> -1;
+            d = match stmt_direct_expr(ast, sid) {
+              #none -> false,
+              e -> tbl.diverging_exprs.contains(unwrap_annotated_id(ast, e)),
+            };
+            if d {
+              hit' = true;
+            };
+          }.hit
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Returns `true` when [eid] transitively performs a loop or stream effect (`*.`, `emit`, or deferred).
+///
+/// ## Params
+/// - [tbl]: Active `BlockTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [eid]: Root expression handle.
+///
+/// ## Returns
+/// `true` iff loop/stream effect is reachable.
+expr_has_loop_or_stream_effect(tbl: BlockTable, inputs: CheckInputs, eid: ExprId) -> bool {
+  ei: [ExprId] = [];
+  loop {
+    initial stack: [ExprId] = [eid];
+    initial .hit = false;
+    while !hit && stack.len > 0;
+    (srest, cur) = stack.pop() else #empty -> (ei, -1);
+    def_eff = match tbl.deferred_empty_blocks.get(cur) {
+      #notFound -> false,
+      chk -> chk.has_loop_or_stream_effect,
+    };
+    if def_eff {
+      hit' = true;
+      stack' = srest;
+    } else {
+      match arena_expr(inputs.ast, cur) {
+        #mutMethodCall(_) -> {
+          hit' = true;
+          stack' = srest;
+        },
+        #call(c) -> {
+          stack' = srest;
+          is_emit = is_builtin_or_unresolved_callee(inputs.resolved, c.callee)
+            && match arena_expr(inputs.ast, c.callee) {
+              #name(s) -> match interner_resolve(inputs.interner, s) { #none -> false, n -> n == "emit" },
+              _ -> false,
+            };
+          if is_emit {
+            hit' = true;
+          };
+        },
+        #methodCall(mc) -> {
+          stack' = srest;
+          if match interner_resolve(inputs.interner, mc.method) { #none -> false, n -> n == "emit" } {
+            hit' = true;
+          };
+        },
+        #if(ie) -> {
+          w1 = srest.push(ie.then_branch);
+          stack' = match ie.else_branch { #none -> w1, eb -> w1.push(eb) };
+        },
+        #match(m) -> {
+          stack' = loop i {
+            initial .w = srest;
+            while i < m.arms.len;
+            w' = match m.arms[i] { #outOfBounds -> w, a -> w.push(a.body) };
+          }.w;
+        },
+        #for(fr) -> {
+          stack' = srest.push(fr.body);
+        },
+        #loop(lp) -> {
+          stack' = srest.push(lp.body);
+        },
+        _ -> {
+          stack' = srest;
+        },
+      };
+    };
+  }.hit
+}

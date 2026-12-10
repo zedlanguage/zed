@@ -1,0 +1,294 @@
+//! Leaf declaration-, type-, facet-, and push-statement fact-extraction helpers for `effects.facts`,
+//! `effects.collect`, and `effects.cryptosafe_bind` (`design/04-04 §7`, `design/05-02 §2.5`).
+//!
+//! Extracted from `crates/zed-check/src/effects/facts.rs` to keep the `effects` dependency graph acyclic.
+//!
+//! Mirrors: crates/zed-check/src/effects/facts.rs
+
+import check.effects.port_policy.{DirectEffectDetail};
+
+import check.effects.types.{
+  FactSummary,
+  eff_is_pure,
+  fact_insert_facet,
+  fact_insert_grant,
+  fact_insert_taint,
+  fact_summary_empty,
+};
+
+import check.effects.walk.{is_primed_loop_push, unwrap_decl_annots};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId, StmtId, TypeId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import syntax.ast.ty_pat.{Type, TypeFacet};
+
+/// Returns `true` when [name] is a recognized facet annotation name.
+local is_known_facet_annot(name: Utf8String) -> bool = name == "units"
+  || name == "assumedUnits"
+  || name == "cost"
+  || name == "order"
+  || name == "layout"
+  || name == "noalloc"
+  || name == "preallocated"
+  || name == "stack"
+  || name == "fused"
+  || name == "memoized"
+  || name == "precision"
+  || name == "inexact"
+  || name == "mustConsume"
+  || name == "bits"
+  || name == "endian"
+  || name == "reducer"
+  || name == "names";
+
+/// Collects atom/name/string argument symbols from [args], falling back to `[fallback]` if none found.
+local extract_arg_syms_or_fallback(ast: AstArena, args: [CallArg], fallback: SymId) -> [SymId] {
+  found = loop i {
+    initial .out: [SymId] = [];
+    while i < args.len;
+    out' = match args[i] {
+      #outOfBounds -> out,
+      arg -> match arg.value {
+        #none -> out,
+        v -> match arena_expr(ast, v) {
+          #atom(s) -> out.push(s),
+          #name(s) -> out.push(s),
+          #string(s) -> out.push(s),
+          _ -> out,
+        },
+      },
+    };
+  }.out;
+  if found.len == 0 then [fallback] else found
+}
+
+/// Inserts taint symbols [syms] into [summary].
+local insert_taints(summary: FactSummary, syms: [SymId]) -> FactSummary = loop i {
+  initial .s = summary;
+  while i < syms.len;
+  s' = fact_insert_taint(s, syms[i] else #outOfBounds -> SymId(raw: 0));
+}.s;
+
+/// Inserts capability-grant symbols [syms] into [summary].
+local insert_grants(summary: FactSummary, syms: [SymId]) -> FactSummary = loop i {
+  initial .s = summary;
+  while i < syms.len;
+  s' = fact_insert_grant(s, syms[i] else #outOfBounds -> SymId(raw: 0));
+}.s;
+
+/// Records taint, capability-grant, and facet facts from one `with facet(args)` clause.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [facet]: Facet name symbol.
+/// - [args]: Facet arguments.
+/// - [interner]: Shared `StringInterner`.
+/// - [out]: Existing `FactSummary`.
+///
+/// ## Returns
+/// Updated `FactSummary`.
+record_facet_clause_facts(
+  ast: AstArena,
+  facet: SymId,
+  args: [CallArg],
+  interner: StringInterner,
+  out: FactSummary,
+) -> FactSummary {
+  f1 = fact_insert_facet(out, facet);
+  match interner_resolve(interner, facet) {
+    #none -> f1,
+    name -> if name == "taint" {
+      insert_taints(f1, extract_arg_syms_or_fallback(ast, args, facet))
+    } else if name == "secret" { fact_insert_taint(f1, facet) } else if name == "grants"
+      || name == "capability"
+      || name == "cap" { insert_grants(f1, extract_arg_syms_or_fallback(ast, args, facet)) } else if name
+      == "store"
+      || name == "inStream"
+      || name == "outStream"
+      || name == "pull" { fact_insert_grant(f1, facet) } else { f1 },
+  }
+}
+
+/// Extracts direct declaration-level `(FactSummary, is_sanitizer)` from declaration annotations.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [annots]: Declaration annotations.
+/// - [interner]: Shared `StringInterner`.
+/// - [foreign_detail]: Classified `@foreign` `DirectEffectDetail`.
+///
+/// ## Returns
+/// `(FactSummary, is_sanitizer)` pair.
+extract_annot_facts(
+  ast: AstArena,
+  annots: [Annot],
+  interner: StringInterner,
+  foreign_detail: DirectEffectDetail,
+) -> (FactSummary, bool) {
+  init_s = FactSummary(
+    effects: foreign_detail.effects,
+    reads_order_dependent_external: foreign_detail.reads_order_dep,
+    writes_non_keypath_external: foreign_detail.writes_non_keypath,
+    taints: [],
+    capability_grants: [],
+    facets: [],
+  );
+  res = loop i {
+    initial .s = init_s;
+    initial .is_san = false;
+    while i < annots.len;
+    (s', is_san') = match annots[i] {
+      #outOfBounds -> (s, is_san),
+      an -> match interner_resolve(interner, an.name) {
+        #none -> (s, is_san),
+        name -> if name == "foreign" && !eff_is_pure(foreign_detail.effects) {
+          (fact_insert_grant(s, an.name), is_san)
+        } else if name == "sanitizer" { (s, true) } else if name == "grants"
+          || name == "capability"
+          || name == "cap" {
+          (insert_grants(s, extract_arg_syms_or_fallback(ast, an.args, an.name)), is_san)
+        } else if name == "taint" {
+          s1 = fact_insert_facet(s, an.name);
+          (insert_taints(s1, extract_arg_syms_or_fallback(ast, an.args, an.name)), is_san)
+        } else if name == "secret" {
+          (fact_insert_taint(fact_insert_facet(s, an.name), an.name), is_san)
+        } else if is_known_facet_annot(name) { (fact_insert_facet(s, an.name), is_san) } else { (s, is_san) },
+      },
+    };
+  };
+  (res.s, res.is_san)
+}
+
+/// Pushes child AST `TypeId`s of [ty] onto [stack].
+///
+/// ## Params
+/// - [ty]: AST `Type` node.
+/// - [stack]: Destination type-handle stack.
+///
+/// ## Returns
+/// Updated `[TypeId]`.
+push_ast_type_children(ty: Type, stack: [TypeId]) -> [TypeId] = match ty {
+  #tuple(xs) -> stack ++ xs,
+  #and(xs) -> stack ++ xs,
+  #or(xs) -> stack ++ xs,
+  #diff(d) -> stack.push(d.base).push(d.without_ty),
+  #array(elem) -> stack.push(elem),
+  #not(elem) -> stack.push(elem),
+  #range(r) -> stack.push(r.base),
+  #record(fields) -> loop i {
+    initial .acc = stack;
+    while i < fields.len;
+    acc' = match fields[i] { #outOfBounds -> acc, f -> acc.push(f.ty) };
+  }.acc,
+  #apply(ap) -> loop i {
+    initial .acc = stack;
+    while i < ap.args.len;
+    acc' = match ap.args[i] { #outOfBounds -> acc, a -> acc.push(a.ty) };
+  }.acc,
+  #atomApply(ap) -> loop i {
+    initial .acc = stack;
+    while i < ap.args.len;
+    acc' = match ap.args[i] { #outOfBounds -> acc, a -> acc.push(a.ty) };
+  }.acc,
+  _ -> stack,
+};
+
+/// Iteratively extracts all taint, capability-grant, and facet facts attached to AST type [root].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [root]: Root AST `TypeId`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Extracted `FactSummary`.
+extract_type_facts(ast: AstArena, root: TypeId, interner: StringInterner) -> FactSummary {
+  et: [TypeId] = [];
+  ef: [TypeFacet] = [];
+  loop {
+    initial stack: [TypeId] = [root];
+    initial .out = fact_summary_empty();
+    while stack.len > 0;
+    (srest, tid) = stack.pop() else #empty -> (et, 0);
+    facets = match arena_type_facets(ast, tid) { #none -> ef, fs -> fs };
+    out1 = loop i {
+      initial .acc = out;
+      while i < facets.len;
+      acc' = match facets[i] {
+        #outOfBounds -> acc,
+        f -> record_facet_clause_facts(ast, f.facet, f.args, interner, acc),
+      };
+    }.acc;
+    out' = out1;
+    stack' = match arena_ty(ast, tid) { #none -> srest, ty -> push_ast_type_children(ty, srest) };
+  }.out
+}
+
+/// Extracts taint, capability-grant, and facet facts from outer `Expr::WithFacet` chains on [root].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [root]: Expression handle.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Extracted `FactSummary`.
+extract_expr_with_facet_facts(ast: AstArena, root: ExprId, interner: StringInterner) -> FactSummary = loop {
+  initial cur = root;
+  initial .out = fact_summary_empty();
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #withFacet(wf) -> {
+      out' = record_facet_clause_facts(ast, wf.facet, wf.args, interner, out);
+      cur' = wf.base;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.out;
+
+/// Returns the capability-grant symbol for a non-primed external port push statement [sid], or `#none`.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [sid]: Statement handle.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Grant `SymId` or `#none`.
+stmt_direct_push_grant(ast: AstArena, sid: StmtId, interner: StringInterner) -> SymId | #none {
+  tgt_opt = match arena_stmt(ast, sid) {
+    #push(p) -> if !is_primed_loop_push(p.target, interner) then p.target else #none,
+    #emit(em) -> match em.target {
+      #none -> #none,
+      t -> if !is_primed_loop_push(t, interner) then t else #none,
+    },
+    #decl(raw_did) -> {
+      did = unwrap_decl_annots(ast, raw_did);
+      match arena_decl(ast, did) {
+        #push(p) -> if !is_primed_loop_push(p.target, interner) then p.target else #none,
+        _ -> #none,
+      }
+    },
+    _ -> #none,
+  };
+  match tgt_opt {
+    #none -> #none,
+    t -> match t.port {
+      #none -> if t.path.len > 0 { t.path[t.path.len - 1] else #outOfBounds -> #none } else { #none },
+      p -> p,
+    },
+  }
+}

@@ -1,0 +1,189 @@
+//! Static trip-count upper-bound queries and direct `initial` extraction for nested `loop` and `for`
+//! constructs (`design/03-05b §3.2(8)`).
+//!
+//! Mirrors: crates/zed-check/src/gen/single_write/trip.rs
+
+import check.effects.dead_types.{DeadBranchTable};
+
+import check.gen.boundary_expr.{extract_const_range_interval};
+
+import check.gen.single_write.lattice.{is_cond_static_false, is_cond_static_true};
+
+import check.gen.state.{GenTable};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+/// Static upper bound classification for a nested `loop` or `for`.
+///
+/// ## Variants
+/// - [#zero]: Statically proved 0 iterations (dead loop body).
+/// - [#one]: Statically proved at most 1 iteration.
+/// - [#multi]: More than 1 iteration, or statically unknown / unbounded.
+type TripBound = #zero | #one | #multi;
+
+/// Collects initial-bound variable names directly declared in a loop body block.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [body]: Loop body expression handle.
+///
+/// ## Returns
+/// Bound `[SymId]` list.
+collect_direct_initial_vars(ast: AstArena, body: ExprId) -> [SymId] = match arena_expr(ast, body) {
+  #block(blk) -> loop i {
+    initial .out: [SymId] = [];
+    while i < blk.stmts.len;
+    out' = match arena_stmt(ast, blk.stmts[i] else #outOfBounds -> 0) {
+      #initial(ini) -> match ini.target {
+        #typed(t) -> out.push(t.name),
+        #indexed(ix) -> out.push(ix.name),
+        #names(ns) -> out ++ ns,
+        #frameBoundary(fb) -> out.push(fb.field),
+      },
+      _ -> out,
+    };
+  }.out,
+  _ -> [],
+};
+
+/// Collects all expression children (index keys and RHS values) of `Stmt::Initial` directly in [body].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [body]: Loop body expression handle.
+///
+/// ## Returns
+/// Ordered `[ExprId]` list.
+collect_direct_initial_exprs(ast: AstArena, body: ExprId) -> [ExprId] = match arena_expr(ast, body) {
+  #block(blk) -> loop i {
+    initial .out: [ExprId] = [];
+    while i < blk.stmts.len;
+    out' = match arena_stmt(ast, blk.stmts[i] else #outOfBounds -> 0) {
+      #initial(ini) -> {
+        ek: [IndexKey] = [];
+        ks: [IndexKey] = match ini.target { #frameBoundary(fb) -> fb.keys, #indexed(ix) -> ix.keys, _ -> ek };
+        o1 = loop j {
+          initial .oo = out;
+          while j < ks.len;
+          oo' = match ks[j] { #outOfBounds -> oo, #bound(b) -> oo.push(b.iter), #expr(e) -> oo.push(e.expr) };
+        }.oo;
+        o1.push(ini.value)
+      },
+      _ -> out,
+    };
+  }.out,
+  _ -> [],
+};
+
+/// Determines the static upper trip-count bound `(TripBound, may_be_zero)` for a nested `Expr::Loop`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead]: Unit `DeadBranchTable`.
+/// - [gen_tbl]: Unit `GenTable`.
+/// - [loop_id]: Nested loop expression handle.
+///
+/// ## Returns
+/// `(TripBound, may_be_zero)`.
+loop_trip_bound(env: CheckEnv, dead: DeadBranchTable, gen_tbl: GenTable, loop_id: ExprId) -> (
+  TripBound,
+  bool,
+) = match gen_tbl.loops.get(loop_id) {
+  #notFound -> (#multi, true),
+  plan -> match plan.step_count.exact_const {
+    #none -> {
+      static_false = loop i {
+        initial .hit = false;
+        while !hit && i < plan.guards.len;
+        hit' = match plan.guards[i] {
+          #outOfBounds -> false,
+          g -> match g.pos { #before -> true, #after -> false }
+            && is_cond_static_false(env, dead, loop_id, g.cond),
+        };
+      }.hit;
+      if static_false then (#zero, true) else (#multi, true)
+    },
+    c -> if c == 0 { (#zero, true) } else if c == 1 { (#one, plan.step_count.may_be_zero) } else {
+      (#multi, plan.step_count.may_be_zero)
+    },
+  },
+};
+
+/// Returns static exact iteration count for one generator iterator expression, or `#none`.
+local static_iter_len(ast: AstArena, interner: StringInterner, iter: ExprId) -> int
+  | #none = match extract_const_range_interval(ast, interner, iter) {
+  #none -> match arena_expr(ast, iter) { #array(xs) -> xs.len, _ -> #none },
+  (lo, hi) -> if hi < lo then 0 else hi - lo + 1,
+};
+
+/// Determines the static upper trip-count bound `(TripBound, may_be_zero)` for a nested `Expr::For`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [dead]: Unit `DeadBranchTable`.
+/// - [gen_tbl]: Unit `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [for_id]: Nested `for` expression handle.
+/// - [gens]: Generator clauses.
+/// - [guard]: Optional `where` guard.
+///
+/// ## Returns
+/// `(TripBound, may_be_zero)`.
+for_trip_bound(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  for_id: ExprId,
+  gens: [ForGen],
+  guard: ExprId | #none,
+) -> (TripBound, bool) {
+  guard_false = match guard { #none -> false, gd -> is_cond_static_false(env, dead, for_id, gd) };
+  if guard_false { (#zero, true) } else {
+    by_plan: (TripBound, bool) | #none = match gen_tbl.loops.get(for_id) {
+      #notFound -> #none,
+      plan -> match plan.step_count.exact_const {
+        #none -> #none,
+        c -> if c == 0 { (#zero, true) } else if c == 1 { (#one, plan.step_count.may_be_zero) } else {
+          (#multi, plan.step_count.may_be_zero)
+        },
+      },
+    };
+    match by_plan {
+      #none -> {
+        st = loop i {
+          initial .prod = 1;
+          initial .known = true;
+          initial .zero = false;
+          while !zero && i < gens.len;
+          (prod', known', zero') = match gens[i] {
+            #outOfBounds -> (prod, known, zero),
+            g -> match static_iter_len(inputs.ast, inputs.interner, g.iter) {
+              #none -> (prod, false, zero),
+              n -> if n == 0 { (prod, known, true) } else if known { (prod * n, true, zero) } else {
+                (prod, false, zero)
+              },
+            },
+          };
+        };
+        if st.zero { (#zero, true) } else if !st.known { (#multi, true) } else {
+          if st.prod == 1 {
+            skip = match guard { #none -> false, gd -> !is_cond_static_true(env, dead, for_id, gd) };
+            (#one, skip)
+          } else { (#multi, true) }
+        }
+      },
+      res -> res,
+    }
+  }
+}

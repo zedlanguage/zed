@@ -1,0 +1,426 @@
+//! Shared AST-substituted body lowering for `.fold` `layer(Member, R)` and `.map` canonical
+//! `Name(Y1, ..., Yn)` type synthesis (`R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold/layer.rs
+
+import check.rec_fold.index.{ReceiverTarget};
+
+import check.rec_fold.index_build.{RecFoldTable, decl_type_params};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, rv_type_resolution};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_decl, arena_ty};
+
+import syntax.ast.ids.{DeclId};
+
+import types.arena_ctors.{
+  arena_array,
+  arena_atom,
+  arena_atom_payload,
+  arena_func,
+  arena_map,
+  arena_set,
+  arena_tuple,
+};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
+
+import types.arena_ops_inter.{arena_inter, arena_record};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+import types.mu_subst.{substitute_mu_var};
+
+/// Iterative worklist frame for [lower_ast_type_with_subst].
+local type LowerTyStep = #visit(int)
+  | #tuple(int)
+  | #union(int)
+  | #inter(int)
+  | #diff
+  | #array
+  | #set
+  | #map
+  | #atomPay(int, int)
+  | #record([int])
+  | #arrow(int);
+
+/// Pops [n] `TypeId`s in forward order from [vals].
+local pop_lower_types(vals: [TypeId], n: int, def_id: TypeId) -> ([TypeId], [TypeId]) {
+  et: [TypeId] = [];
+  sp = loop i {
+    initial .cur = vals;
+    initial .rev: [TypeId] = [];
+    while i < n && cur.len > 0;
+    (rest, v) = cur.pop() else #empty -> (et, def_id);
+    cur' = rest;
+    rev' = rev.push(v);
+  };
+  ordered = loop i {
+    initial .out: [TypeId] = [];
+    while i < sp.rev.len;
+    out' = out.push(sp.rev[sp.rev.len - 1 - i] else #outOfBounds -> def_id);
+  }.out;
+  (sp.cur, ordered)
+}
+
+/// Pushes `#visit(items[k])` in reverse order onto [work].
+local push_visit_rev(work: [LowerTyStep], items: [int]) -> [LowerTyStep] = loop i {
+  initial .w = work;
+  while i < items.len;
+  w' = w.push(#visit(items[items.len - 1 - i] else #outOfBounds -> -1));
+}.w;
+
+/// Resolves a primitive builtin type name (`int`, `bool`, `f64`, `Utf8String`, `Bytes`, etc.).
+local lower_builtin_name(ar: TypeArena, name: Utf8String) -> TypeId = if name == "int" {
+  ar.int_ty
+} else if name == "bool" { ar.bool_ty } else if name == "rat" { ar.rat_ty } else if name == "f64" {
+  ar.f64_ty
+} else if name == "f32" { ar.f32_ty } else if name == "f16" { ar.f16_ty } else if name == "bf16" {
+  ar.bf16_ty
+} else if name == "Utf8String" || name == "String" { ar.str_ty } else if name == "Bytes" {
+  ar.bytes_ty
+} else if name == "never" { ar.never } else { ar.any };
+
+/// Resolves single-segment path head name, or `""`.
+local single_head_name(inputs: CheckInputs, path: [SymId]) -> Utf8String = if path.len == 1 {
+  match interner_resolve(inputs.interner, path[0] else #outOfBounds -> SymId(raw: 0)) { #none -> "", s -> s }
+} else { "" };
+
+/// Expands one `#visit(tid)` node during [lower_ast_type_with_subst].
+local step_visit_ast_ty(
+  ar: TypeArena,
+  inputs: CheckInputs,
+  tid: int,
+  subst: Map(int, TypeId),
+  wrest: [LowerTyStep],
+  vals: [TypeId],
+) -> (TypeArena, [LowerTyStep], [TypeId]) {
+  sub_hit: TypeId | #none = match rv_type_resolution(inputs.resolved, tid) {
+    #resSingle(d) -> match subst.get(d.raw) { #notFound -> #none, t -> t },
+    _ -> #none,
+  };
+  match sub_hit {
+    #none -> match arena_ty(inputs.ast, tid) {
+      #name(path) -> (ar, wrest, vals.push(lower_builtin_name(ar, single_head_name(inputs, path)))),
+      #atom(sym) -> {
+        r = arena_atom(ar, sym.raw);
+        (r.arena, wrest, vals.push(r.id))
+      },
+      #atomApply(ap) -> {
+        atys = loop i {
+          initial .out: [int] = [];
+          while i < ap.args.len;
+          out' = out.push(match ap.args[i] { #outOfBounds -> -1, a -> a.ty });
+        }.out;
+        (ar, push_visit_rev(wrest.push(#atomPay(ap.name.raw, atys.len)), atys), vals)
+      },
+      #anyAtom -> (ar, wrest, vals.push(ar.any_atom)),
+      #tuple(xs) -> (ar, push_visit_rev(wrest.push(#tuple(xs.len)), xs), vals),
+      #or(xs) -> (ar, push_visit_rev(wrest.push(#union(xs.len)), xs), vals),
+      #and(xs) -> (ar, push_visit_rev(wrest.push(#inter(xs.len)), xs), vals),
+      #diff(d) -> (ar, wrest.push(#diff).push(#visit(d.without_ty)).push(#visit(d.base)), vals),
+      #array(el) -> (ar, wrest.push(#array).push(#visit(el)), vals),
+      #record(fs) -> {
+        ns = loop i {
+          initial .out: [int] = [];
+          while i < fs.len;
+          out' = out.push(match fs[i] { #outOfBounds -> 0, f -> f.name.raw });
+        }.out;
+        ts = loop i {
+          initial .out: [int] = [];
+          while i < fs.len;
+          out' = out.push(match fs[i] { #outOfBounds -> -1, f -> f.ty });
+        }.out;
+        (ar, push_visit_rev(wrest.push(#record(ns)), ts), vals)
+      },
+      #apply(ap) -> {
+        head = single_head_name(inputs, ap.path);
+        if head == "Vec" && ap.args.len == 1 {
+          t0 = match ap.args[0] { #outOfBounds -> -1, a -> a.ty };
+          (ar, wrest.push(#array).push(#visit(t0)), vals)
+        } else if head == "Set" && ap.args.len == 1 {
+          t0 = match ap.args[0] { #outOfBounds -> -1, a -> a.ty };
+          (ar, wrest.push(#set).push(#visit(t0)), vals)
+        } else if head == "Map" && ap.args.len == 2 {
+          t0 = match ap.args[0] { #outOfBounds -> -1, a -> a.ty };
+          t1 = match ap.args[1] { #outOfBounds -> -1, a -> a.ty };
+          (ar, wrest.push(#map).push(#visit(t1)).push(#visit(t0)), vals)
+        } else { (ar, wrest, vals.push(ar.any)) }
+      },
+      #arrow(aw) -> {
+        pts = loop i {
+          initial .out: [int] = [];
+          while i < aw.params.len;
+          out' = out.push(match aw.params[i] { #outOfBounds -> -1, p -> p.ty });
+        }.out;
+        (ar, push_visit_rev(wrest.push(#arrow(pts.len)).push(#visit(aw.ret)), pts), vals)
+      },
+      _ -> (ar, wrest, vals.push(ar.any)),
+    },
+    t -> (ar, wrest, vals.push(t)),
+  }
+}
+
+/// Completes one compound post-order step during [lower_ast_type_with_subst].
+local finish_lower_step(ar: TypeArena, step: LowerTyStep, vals: [TypeId]) -> (TypeArena, [TypeId]) {
+  et: [TypeId] = [];
+  match step {
+    #tuple(n) -> {
+      (v1, es) = pop_lower_types(vals, n, ar.any);
+      r = arena_tuple(ar, es);
+      (r.arena, v1.push(r.id))
+    },
+    #union(n) -> {
+      (v1, es) = pop_lower_types(vals, n, ar.any);
+      r = arena_union(ar, es);
+      (r.arena, v1.push(r.id))
+    },
+    #inter(n) -> {
+      (v1, es) = pop_lower_types(vals, n, ar.any);
+      r = arena_inter(ar, es);
+      (r.arena, v1.push(r.id))
+    },
+    #diff -> {
+      (v1, rhs) = vals.pop() else #empty -> (et, ar.never);
+      (v2, lhs) = v1.pop() else #empty -> (et, ar.any);
+      r = arena_diff(ar, lhs, rhs);
+      (r.arena, v2.push(r.id))
+    },
+    #array -> {
+      (v1, el) = vals.pop() else #empty -> (et, ar.any);
+      r = arena_array(ar, el);
+      (r.arena, v1.push(r.id))
+    },
+    #set -> {
+      (v1, el) = vals.pop() else #empty -> (et, ar.any);
+      r = arena_set(ar, el);
+      (r.arena, v1.push(r.id))
+    },
+    #map -> {
+      (v1, val_t) = vals.pop() else #empty -> (et, ar.any);
+      (v2, key_t) = v1.pop() else #empty -> (et, ar.any);
+      r = arena_map(ar, key_t, val_t);
+      (r.arena, v2.push(r.id))
+    },
+    #atomPay(tag, n) -> {
+      (v1, es) = pop_lower_types(vals, n, ar.any);
+      (ar1, pay) = if es.len == 1 { (ar, es[0] else #outOfBounds -> ar.any) } else {
+        rt = arena_tuple(ar, es);
+        (rt.arena, rt.id)
+      };
+      r = arena_atom_payload(ar1, tag, pay);
+      (r.arena, v1.push(r.id))
+    },
+    #record(names) -> {
+      (v1, fvals) = pop_lower_types(vals, names.len, ar.any);
+      rfs = loop i {
+        initial .out: [RecordField] = [];
+        while i < names.len;
+        nf = RecordField(name: names[i] else #outOfBounds -> 0, ty: fvals[i] else #outOfBounds -> ar.any);
+        out' = out.push(nf);
+      }.out;
+      r = arena_record(ar, rfs);
+      (r.arena, v1.push(r.id))
+    },
+    #arrow(n) -> {
+      (v1, ret) = vals.pop() else #empty -> (et, ar.any);
+      (v2, ps) = pop_lower_types(v1, n, ar.any);
+      r = arena_func(ar, ps, ret);
+      (r.arena, v2.push(r.id))
+    },
+    #visit(_) -> (ar, vals),
+  }
+}
+
+/// Lowers one AST type [root] under explicit `DefId.raw -> TypeId` substitution [subst] iteratively.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [root]: Root AST `TypeId`.
+/// - [subst]: Map from raw `DefId` to replacement semantic `TypeId`.
+///
+/// ## Returns
+/// Pair `(updated_arena, lowered_TypeId)`.
+lower_ast_type_with_subst(arena: TypeArena, inputs: CheckInputs, root: int, subst: Map(int, TypeId)) -> (
+  TypeArena,
+  TypeId,
+) {
+  ew: [LowerTyStep] = [];
+  res = loop {
+    initial .ar = arena;
+    initial work: [LowerTyStep] = [#visit(root)];
+    initial .vals: [TypeId] = [];
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ew, #array);
+    match step {
+      #visit(tid) -> {
+        (ar1, nw, nv) = step_visit_ast_ty(ar, inputs, tid, subst, wrest, vals);
+        ar' = ar1;
+        work' = nw;
+        vals' = nv;
+      },
+      other -> {
+        (ar1, nv) = finish_lower_step(ar, other, vals);
+        ar' = ar1;
+        vals' = nv;
+        work' = wrest;
+      },
+    };
+  };
+  ans = if res.vals.len > 0 { res.vals[res.vals.len - 1] else #outOfBounds -> res.ar.any } else {
+    res.ar.any
+  };
+  (res.ar, ans)
+}
+
+/// Inserts concrete instantiated type arguments for [decl_id]'s formal type parameters into [subst].
+///
+/// ## Params
+/// - [table]: Indexed `RecFoldTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [decl_id]: Declaration handle.
+/// - [concrete_args]: Instantiated `(param_name, TypeId)` pairs.
+/// - [subst]: Substitution map to extend.
+///
+/// ## Returns
+/// Updated substitution map.
+insert_concrete_tparam_subst(
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  decl_id: DeclId,
+  concrete_args: [(SymId, TypeId)],
+  subst: Map(int, TypeId),
+) -> Map(int, TypeId) {
+  if concrete_args.len == 0 { subst } else {
+    tparams = decl_type_params(inputs.ast, decl_id);
+    loop i {
+      initial .acc = subst;
+      while i < tparams.len;
+      acc' = match tparams[i] {
+        #outOfBounds -> acc,
+        tp -> {
+          found: TypeId | #none = loop k {
+            initial .hit: TypeId | #none = #none;
+            while k < concrete_args.len && match hit { #none -> true, _ -> false };
+            (cn, ct) = concrete_args[k] else #outOfBounds -> (SymId(raw: -1), TypeId(raw: 0));
+            if cn.raw == tp.name.raw {
+              hit' = ct;
+            };
+          }.hit;
+          match found {
+            #none -> acc,
+            cty -> {
+              key = (tp.name.raw, tp.span.start.raw, tp.span.end.raw);
+              match table.index.tparam_defs.get(key) { #notFound -> acc, pdef -> acc.set(pdef.raw, cty) }
+            },
+          }
+        },
+      };
+    }.acc
+  }
+}
+
+/// Lowers one `#typeAlias` or `#struct` declaration body under explicit `DefId.raw -> TypeId` substitution.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [decl_id]: Declaration handle.
+/// - [subst]: Substitution map.
+///
+/// ## Returns
+/// Pair `(updated_arena, lowered_ty_or_none)`.
+lower_decl_body_with_subst(
+  arena: TypeArena,
+  inputs: CheckInputs,
+  decl_id: DeclId,
+  subst: Map(int, TypeId),
+) -> (TypeArena, TypeId | #none) = match arena_decl(inputs.ast, decl_id) {
+  #typeAlias(t) -> {
+    (ar1, ty) = lower_ast_type_with_subst(arena, inputs, t.ty, subst);
+    (ar1, ty)
+  },
+  #struct(s) -> {
+    st = loop i {
+      initial .ar = arena;
+      initial .rfs: [RecordField] = [];
+      while i < s.fields.len;
+      (ar1, rfs1) = match s.fields[i] {
+        #typed(tf) -> {
+          (a2, fty) = lower_ast_type_with_subst(ar, inputs, tf.ty, subst);
+          (a2, rfs.push(RecordField(name: tf.name.raw, ty: fty)))
+        },
+        _ -> (ar, rfs),
+      };
+      ar' = ar1;
+      rfs' = rfs1;
+    };
+    r = arena_record(st.ar, st.rfs);
+    (r.arena, r.id)
+  },
+  _ -> (arena, #none),
+};
+
+/// Computes `layer(Member, R_0..R_{k-1})` for one SCC member of `.fold`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Indexed `RecFoldTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [target]: Resolved `ReceiverTarget`.
+/// - [member_defs]: SCC member `DefId`s (parallel to [results]).
+/// - [member_idx]: Index of the member whose layer is being computed.
+/// - [results]: Contracted result types for each SCC member.
+/// - [pure_recv]: Pure receiver type.
+///
+/// ## Returns
+/// Pair `(updated_env, layer_ty)`.
+compute_member_layer(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  target: ReceiverTarget,
+  member_defs: [DefId | #none],
+  member_idx: int,
+  results: [TypeId],
+  pure_recv: TypeId,
+) -> (CheckEnv, TypeId) {
+  if member_defs.len == 1 && target.concrete_args.len == 0 {
+    match arena_get(env.arena, pure_recv) {
+      #mu(_, body) -> {
+        r0 = results[0] else #outOfBounds -> pure_recv;
+        match substitute_mu_var(env.arena, body.raw, 0, r0.raw) {
+          #refusal(_) -> (env, pure_recv),
+          at -> (env with { arena = at.arena }, TypeId(raw: at.id)),
+        }
+      },
+      _ -> (env, pure_recv),
+    }
+  } else {
+    mdef_opt: DefId | #none = member_defs[member_idx] else #outOfBounds -> #none;
+    match mdef_opt {
+      #none -> (env, pure_recv),
+      def_id -> match table.index.decl_by_def.get(def_id.raw) {
+        #notFound -> (env, pure_recv),
+        decl_id -> {
+          sub0 = loop i {
+            initial .m: Map(int, TypeId) = Map();
+            while i < member_defs.len && i < results.len;
+            md: DefId | #none = member_defs[i] else #outOfBounds -> #none;
+            rt = results[i] else #outOfBounds -> pure_recv;
+            m' = match md { #none -> m, d -> m.set(d.raw, rt) };
+          }.m;
+          sub1 = insert_concrete_tparam_subst(table, inputs, decl_id, target.concrete_args, sub0);
+          (ar1, lty) = lower_decl_body_with_subst(env.arena, inputs, decl_id, sub1);
+          ans = match lty { #none -> pure_recv, t -> t };
+          (env with { arena = ar1 }, ans)
+        },
+      },
+    }
+  }
+}

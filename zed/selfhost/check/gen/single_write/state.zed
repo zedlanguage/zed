@@ -1,0 +1,200 @@
+//! Shared state, frame, and task types for the iterative `single_write` forward dataflow engine
+//! (`design/03-05b §3.2`), breaking mutual dependencies between `transfer`, `control`, `nested`, and
+//! `writes`.
+//!
+//! Mirrors: crates/zed-check/src/gen/single_write.rs
+
+import check.effects.dead_types.{DeadBranchTable};
+
+import check.gen.single_write.env.{WriteDelta, WriteEnv};
+
+import check.gen.state.{GenTable};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{MatchArm};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Discovered live `Expr::Loop` together with its owned loop-carried variables.
+///
+/// ## Fields
+/// - [body]: Loop body expression handle.
+/// - [own_vars]: Owned generation variable raw `SymId`s (excluding outer-loop vars).
+/// - [init_defs]: Map `SymId.raw -> DefId` for `initial`-bound variables.
+struct LoopEntry { body: ExprId, own_vars: Set(int), init_defs: Map(int, DefId) }
+
+/// Pending binding write continuation frame.
+///
+/// ## Fields
+/// - [stmt_id]: Statement handle.
+/// - [stmt_span]: Statement span.
+/// - [targets]: `(var, was_unwritten_before_rhs)` pairs.
+/// - [self_assign]: Optional `(var, rhs)` candidate for `W_REDUNDANT_SELF_NEXT_ASSIGN`.
+struct BindWriteFrame {
+  stmt_id: StmtId,
+  stmt_span: Span,
+  targets: [(SymId, bool)],
+  self_assign: (SymId, ExprId) | #none,
+}
+
+/// Pending unkeyed push write continuation frame.
+///
+/// ## Fields
+/// - [var]: Target variable symbol.
+/// - [stmt_id]: Statement handle.
+/// - [stmt_span]: Statement span.
+/// - [was_unwritten]: True if [var] was unwritten before RHS evaluation.
+struct PushWriteFrame { var: SymId, stmt_id: StmtId, stmt_span: Span, was_unwritten: bool }
+
+/// Pending `if` / short-circuit branch frame.
+///
+/// ## Fields
+/// - [mark]: Saved `WriteEnv` trail mark.
+/// - [then_delta]: Extracted `then` arm delta.
+/// - [one_armed_span]: Enclosing one-armed braced `if` span when present.
+struct IfFrame { mark: int, then_delta: WriteDelta | #none, one_armed_span: Span | #none }
+
+/// Pending `match` branch frame.
+///
+/// ## Fields
+/// - [arms]: Match arms.
+/// - [arm_idx]: Current arm index.
+/// - [base_mark]: Saved pre-match trail mark.
+/// - [guard_accum]: Cumulative guard write delta across earlier arms.
+/// - [arm_deltas]: Per-arm final deltas.
+struct MatchFrame {
+  arms: [MatchArm],
+  arm_idx: int,
+  base_mark: int,
+  guard_accum: WriteDelta,
+  arm_deltas: [WriteDelta | #none],
+}
+
+/// Pending `else` failure-handler branch frame.
+///
+/// ## Fields
+/// - [bodies]: Live `else` arm body expression handles.
+/// - [arm_idx]: Current arm index.
+/// - [base_mark]: Saved pre-else trail mark.
+/// - [arm_deltas]: Per-arm final deltas (including normal-success empty delta if base can succeed).
+struct ElseFrame { bodies: [ExprId], arm_idx: int, base_mark: int, arm_deltas: [WriteDelta | #none] }
+
+/// Active nested inner `loop` or `for` frame.
+///
+/// ## Variants
+/// - [#singleTrip]: Single-trip inline transfer frame.
+/// - [#multiTrip]: Multi-trip isolated frame rejecting repeated whole writes.
+type InnerLoopFrame = #singleTrip([SymId], int, bool, [WriteDelta | #none], [SymId], Set(int), Span)
+  | #multiTrip(bool, [SymId], WriteEnv, Span, [(SymId, Span)], Set(int), [SymId], Set(int));
+
+/// Control-flow continuation sub-task.
+///
+/// ## Variants
+/// - [#afterIfCond]: Dispatch branches after evaluating `if` condition.
+/// - [#ifSwitchToElse]: Roll back `then` arm and enter `else`.
+/// - [#ifJoin]: Join `if` arms (`one_armed`).
+/// - [#afterShortCircuitLhs]: Enter optional `rhs` of `&&`/`||`.
+/// - [#afterMatchScrut]: Open `MatchFrame` after scrutinee.
+/// - [#matchStepArm]: Dispatch next `match` arm.
+/// - [#matchAfterGuard]: Roll back guard and schedule arm body.
+/// - [#matchAfterBody]: Record arm body delta.
+/// - [#afterElseBase]: Open `ElseFrame` after base expression.
+/// - [#elseStepArm]: Dispatch next `else` arm.
+/// - [#elseAfterArm]: Record `else` arm delta.
+type ControlTask = #afterIfCond(ExprId, ExprId, ExprId, ExprId | #none)
+  | #ifSwitchToElse
+  | #ifJoin(bool)
+  | #afterShortCircuitLhs(ExprId)
+  | #afterMatchScrut(ExprId)
+  | #matchStepArm
+  | #matchAfterGuard(ExprId)
+  | #matchAfterBody
+  | #afterElseBase(ExprId, ExprId)
+  | #elseStepArm
+  | #elseAfterArm;
+
+/// Nested-loop continuation sub-task.
+///
+/// ## Variants
+/// - [#afterInnerLoopInits]: Enter nested `loop` body after its `initial` RHSs.
+/// - [#afterForIters]: Enter nested `for` guard/body after generator iterators.
+/// - [#finishInnerLoop]: Close active `InnerLoopFrame`.
+type NestedTask = #afterInnerLoopInits(ExprId, ExprId)
+  | #afterForIters(ExprId, ExprId | #none, ExprId)
+  | #finishInnerLoop;
+
+/// Top-level iterative worklist task for `LoopTransfer`.
+///
+/// ## Variants
+/// - [#evalExpr]: Evaluate expression `(eid, opt_enclosing_stmt)`.
+/// - [#evalStmt]: Evaluate statement.
+/// - [#evalDecl]: Evaluate local declaration `(did, sid)`.
+/// - [#terminateReturn]: Mark path unreachable after `return`.
+/// - [#finishBindWrite]: Commit binding writes.
+/// - [#finishPushWrite]: Commit unkeyed push write.
+/// - [#finishKeyedPush]: Record keyed push write.
+/// - [#finishMutCall]: Record `*.` mutating call write.
+/// - [#control]: Dispatch [ControlTask].
+/// - [#nested]: Dispatch [NestedTask].
+type SwTask = #evalExpr(ExprId, StmtId | #none)
+  | #evalStmt(StmtId)
+  | #evalDecl(DeclId, StmtId)
+  | #terminateReturn
+  | #finishBindWrite
+  | #finishPushWrite
+  | #finishKeyedPush(SymId, Span)
+  | #finishMutCall(SymId, Span, StmtId | #none, bool, bool)
+  | #control(ControlTask)
+  | #nested(NestedTask);
+
+/// Full value-threaded state of the iterative `single_write` engine over one [LoopEntry].
+///
+/// ## Fields
+/// - [env]: Active `CheckEnv`.
+/// - [dead]: Unit `DeadBranchTable`.
+/// - [gen_tbl]: Unit `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [entry]: Checked [LoopEntry].
+/// - [cur]: Active `WriteEnv`.
+/// - [work]: Worklist stack.
+/// - [shadow_counts]: Inner-loop shadow reference counts.
+/// - [if_frames]: Active `IfFrame` stack.
+/// - [match_frames]: Active `MatchFrame` stack.
+/// - [else_frames]: Active `ElseFrame` stack.
+/// - [bind_frames]: Active `BindWriteFrame` stack.
+/// - [push_frames]: Active `PushWriteFrame` stack.
+/// - [inner_frames]: Active `InnerLoopFrame` stack.
+struct LoopTransfer {
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  entry: LoopEntry,
+  cur: WriteEnv,
+  work: [SwTask],
+  shadow_counts: Map(int, int),
+  if_frames: [IfFrame],
+  match_frames: [MatchFrame],
+  else_frames: [ElseFrame],
+  bind_frames: [BindWriteFrame],
+  push_frames: [PushWriteFrame],
+  inner_frames: [InnerLoopFrame],
+}
+
+/// Returns `true` when [var] is owned by `lt.entry` and unshadowed by nested inner loops.
+///
+/// ## Params
+/// - [lt]: Active [LoopTransfer].
+/// - [var]: Candidate variable symbol.
+///
+/// ## Returns
+/// `true` iff active owned variable.
+lt_is_active_var(lt: LoopTransfer, var: SymId) -> bool = lt.entry.own_vars.contains(var.raw)
+  && (lt.shadow_counts.get(var.raw) else #notFound -> 0) == 0;

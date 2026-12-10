@@ -1,0 +1,232 @@
+//! Carrier widening, preliminary frame record construction, and `initial` target binding split from
+//! `check.gen.loop_init`.
+//!
+//! Mirrors: crates/zed-check/src/gen/loop_init.rs
+
+import check.s3_core.diag_helpers.{type_mismatch_diag};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_binder_def, check_env_push_diag};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.gen.{LoopSyntaxSummary};
+
+import syntax.ast.gen_keys.{InitTarget};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
+
+import types.arena_ops_inter.{arena_closed_record};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{without_atoms};
+
+import types.subtype.{is_subtype};
+
+import types.union_project.{project_tuple_elem};
+
+/// Widens a single scalar literal/singleton type (`int[0..=0]`, `true`, `1.5`) to its scalar carrier.
+local widen_scalar_leaf(arena: TypeArena, ty: TypeId) -> TypeId = match arena_get(arena, ty) {
+  #int(_) -> arena.int_ty,
+  #float(fd) -> match fd.kind {
+    #f16 -> arena.f16_ty,
+    #bf16 -> arena.bf16_ty,
+    #f32 -> arena.f32_ty,
+    #f64 -> arena.f64_ty,
+  },
+  #boolLit(_) -> arena.bool_ty,
+  _ -> ty,
+};
+
+/// Widens literal/singleton scalar types (`0`, `1.5`, `true`) to their general scalar carriers.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Input `TypeId`.
+///
+/// ## Returns
+/// `(TypeArena, TypeId)`.
+widen_carrier_type(arena: TypeArena, ty: TypeId) -> (TypeArena, TypeId) = match arena_get(arena, ty) {
+  #union(members) -> {
+    ws = loop i {
+      initial .out: [TypeId] = [];
+      while i < members.len;
+      m = members[i] else #outOfBounds -> arena.never;
+      out' = out.push(widen_scalar_leaf(arena, m));
+    }.out;
+    r = arena_union(arena, ws);
+    (r.arena, r.id)
+  },
+  _ -> (arena, widen_scalar_leaf(arena, ty)),
+};
+
+/// Builds a preliminary frame record type for intra-loop `walk::frames[...]` reads.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [loop_name]: Optional enclosing loop binding name.
+/// - [summary]: Normalized `LoopSyntaxSummary`.
+/// - [init_var_tys]: Seeded carrier types keyed by `SymId.raw`.
+///
+/// ## Returns
+/// `(TypeArena, TypeId)`.
+build_prelim_frame_ty(
+  arena: TypeArena,
+  loop_name: SymId | #none,
+  summary: LoopSyntaxSummary,
+  init_var_tys: Map(int, TypeId),
+) -> (TypeArena, TypeId) = match loop_name {
+  #none -> (arena, arena.any_struct),
+  _ -> {
+    hidden = loop i {
+      initial .s: Set(int) = Set();
+      while i < summary.local_hidden.len;
+      s' = s.insert((summary.local_hidden[i] else #outOfBounds -> SymId(raw: -1)).raw);
+    }.s;
+    fields = loop i {
+      initial .fs: [RecordField] = [];
+      while i < summary.gen_vars.len;
+      sym = summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1);
+      fs' = if !hidden.contains(sym.raw) {
+        ty = init_var_tys.get(sym.raw) else #notFound -> arena.any;
+        fs.push(RecordField(name: sym.raw, ty:))
+      } else { fs };
+    }.fs;
+    r = arena_closed_record(arena, fields);
+    (r.arena, r.id)
+  },
+};
+
+/// Initial binding tables accumulated by [bind_initial_target_types].
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [init_var_tys]: Seeded semantic types per raw `SymId`.
+/// - [declared_var_tys]: Declared annotated `(ty, opt_span)` per raw `SymId`.
+/// - [var_defs]: Bound `DefId`s per raw `SymId`.
+struct InitBindOut {
+  env: CheckEnv,
+  init_var_tys: Map(int, TypeId),
+  declared_var_tys: Map(int, (TypeId, Span | #none)),
+  var_defs: Map(int, [DefId]),
+}
+
+/// Appends [def_id] onto `var_defs[sym.raw]` if not already present.
+local push_var_def(var_defs: Map(int, [DefId]), sym: SymId, def_id: DefId) -> Map(int, [DefId]) {
+  ed: [DefId] = [];
+  cur = var_defs.get(sym.raw) else #notFound -> ed;
+  has = loop i {
+    initial .h = false;
+    while !h && i < cur.len;
+    h' = (cur[i] else #outOfBounds -> DefId(raw: -1)).raw == def_id.raw;
+  }.h;
+  if has then var_defs else var_defs.set(sym.raw, cur.push(def_id))
+}
+
+/// Binds one untyped `initial` name list (`initial x = e` or `initial a, b = (e1, e2)`).
+local bind_initial_names(st: InitBindOut, ns: [SymId], rhs_ty: TypeId, sspan: Span) -> InitBindOut = if ns.len
+  == 1 {
+  name = ns[0] else #outOfBounds -> SymId(raw: -1);
+  (a1, wid) = widen_carrier_type(st.env.arena, rhs_ty);
+  e1 = st.env with { arena = a1 };
+  (e2, vd1) = match check_env_binder_def(e1, name, sspan) {
+    #none -> (e1, st.var_defs),
+    d -> (e1 with { def_types = e1.def_types.set(d.raw, wid) }, push_var_def(st.var_defs, name, d)),
+  };
+  st with { env = e2, init_var_tys = st.init_var_tys.set(name.raw, wid), var_defs = vd1 }
+} else {
+  rp = without_atoms(st.env.arena, rhs_ty);
+  loop i {
+    initial .cur = st with { env = st.env with { arena = rp.arena } };
+    while i < ns.len;
+    name = ns[i] else #outOfBounds -> SymId(raw: -1);
+    proj = project_tuple_elem(cur.env.arena, rp.id.raw, ns.len, i);
+    (a2, sub) = widen_carrier_type(proj.arena, TypeId(raw: proj.id));
+    e1 = cur.env with { arena = a2 };
+    (e2, vd1) = match check_env_binder_def(e1, name, sspan) {
+      #none -> (e1, cur.var_defs),
+      d -> (e1 with { def_types = e1.def_types.set(d.raw, sub) }, push_var_def(cur.var_defs, name, d)),
+    };
+    cur' = cur with { env = e2, init_var_tys = cur.init_var_tys.set(name.raw, sub), var_defs = vd1 };
+  }.cur
+};
+
+/// Binds initial generation-variable types from an evaluated `initial` RHS type.
+///
+/// ## Params
+/// - [st]: Current [InitBindOut].
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [target]: `InitTarget`.
+/// - [rhs_ty]: Evaluated RHS semantic `TypeId`.
+/// - [expected_opt]: Lowered declared type when `#typed`, else `#none`.
+/// - [val_expr]: RHS expression handle.
+/// - [sspan]: Statement span.
+///
+/// ## Returns
+/// Updated [InitBindOut].
+bind_initial_target_types(
+  st: InitBindOut,
+  inputs: CheckInputs,
+  target: InitTarget,
+  rhs_ty: TypeId,
+  expected_opt: TypeId | #none,
+  val_expr: ExprId,
+  sspan: Span,
+) -> InitBindOut = match target {
+  #typed(t) -> {
+    exp = match expected_opt { #none -> rhs_ty, et -> et };
+    ok = match is_subtype(st.env.arena, rhs_ty.raw, exp.raw) { #ok(b) -> b, #refusal(_) -> false };
+    vspan = match arena_expr_span(inputs.ast, val_expr) { #none -> sspan, s -> s };
+    e1 = if !ok {
+      check_env_push_diag(
+        st.env,
+        type_mismatch_diag(st.env.arena, inputs.interner, vspan, exp, rhs_ty, "`initial` type mismatch"),
+      )
+    } else { st.env };
+    (e2, vd1) = match check_env_binder_def(e1, t.name, sspan) {
+      #none -> (e1, st.var_defs),
+      d -> (e1 with { def_types = e1.def_types.set(d.raw, exp) }, push_var_def(st.var_defs, t.name, d)),
+    };
+    InitBindOut(
+      env: e2,
+      init_var_tys: st.init_var_tys.set(t.name.raw, exp),
+      declared_var_tys: st.declared_var_tys.set(t.name.raw, (exp, #none)),
+      var_defs: vd1,
+    )
+  },
+  #names(ns) -> bind_initial_names(st, ns, rhs_ty, sspan),
+  #frameBoundary(fb) -> {
+    (a1, wid) = widen_carrier_type(st.env.arena, rhs_ty);
+    vd1 = match check_env_binder_def(st.env, fb.field, sspan) {
+      #none -> st.var_defs,
+      d -> push_var_def(st.var_defs, fb.field, d),
+    };
+    (a2, joined) = match st.init_var_tys.get(fb.field.raw) {
+      #notFound -> (a1, wid),
+      prev -> {
+        ru = arena_union(a1, [prev, wid]);
+        (ru.arena, ru.id)
+      },
+    };
+    st with {
+      env = st.env with { arena = a2 },
+      init_var_tys = st.init_var_tys.set(fb.field.raw, joined),
+      var_defs = vd1,
+    }
+  },
+  #indexed(ix) -> {
+    vd1 = match check_env_binder_def(st.env, ix.name, sspan) {
+      #none -> st.var_defs,
+      d -> push_var_def(st.var_defs, ix.name, d),
+    };
+    st with { var_defs = vd1 }
+  },
+};

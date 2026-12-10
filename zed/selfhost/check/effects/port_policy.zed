@@ -1,0 +1,400 @@
+//! Order-independence and commutation policy classification for external ports, built-in capabilities, and
+//! `@foreign` declarations (`design/03-06 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/effects/port_policy.rs
+
+import check.effects.types.{ExternalEffects, eff_pure, eff_read_write, eff_reads, eff_writes};
+
+import check.s3_core.ports_types.{PortCommute};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import syntax.ast.ty_pat.{TypeFacet};
+
+/// Alias matching Rust `PortCommuteFacet`.
+type PortCommuteFacet = PortCommute;
+
+/// Refined external-effect classification distinguishing order-dependent reads and `#keypath` writes.
+///
+/// ## Fields
+/// - [effects]: Coarse two-bit `readsExternal` / `writesExternal` lattice value.
+/// - [reads_order_dep]: `true` iff read depends on evaluation order.
+/// - [writes_non_keypath]: `true` iff write does not commute solely via `#keypath`.
+struct DirectEffectDetail { effects: ExternalEffects, reads_order_dep: bool, writes_non_keypath: bool }
+
+/// Pure [DirectEffectDetail].
+///
+/// ## Returns
+/// Pure detail.
+detail_pure() -> DirectEffectDetail = DirectEffectDetail(
+  effects: eff_pure(),
+  reads_order_dep: false,
+  writes_non_keypath: false,
+);
+
+/// Order-independent external read detail.
+///
+/// ## Returns
+/// Order-independent read detail.
+detail_reads_order_indep() -> DirectEffectDetail = DirectEffectDetail(
+  effects: eff_reads(),
+  reads_order_dep: false,
+  writes_non_keypath: false,
+);
+
+/// Order-dependent external read detail.
+///
+/// ## Returns
+/// Order-dependent read detail.
+detail_reads_order_dep() -> DirectEffectDetail = DirectEffectDetail(
+  effects: eff_reads(),
+  reads_order_dep: true,
+  writes_non_keypath: false,
+);
+
+/// `#keypath`-commuting external write detail.
+///
+/// ## Returns
+/// Keypath write detail.
+detail_writes_keypath() -> DirectEffectDetail = DirectEffectDetail(
+  effects: eff_writes(),
+  reads_order_dep: false,
+  writes_non_keypath: false,
+);
+
+/// Non-keypath external write detail.
+///
+/// ## Returns
+/// Non-keypath write detail.
+detail_writes_non_keypath() -> DirectEffectDetail = DirectEffectDetail(
+  effects: eff_writes(),
+  reads_order_dep: false,
+  writes_non_keypath: true,
+);
+
+/// Order-dependent read + non-keypath write detail.
+///
+/// ## Returns
+/// Read-write detail.
+detail_read_write() -> DirectEffectDetail = DirectEffectDetail(
+  effects: eff_read_write(),
+  reads_order_dep: true,
+  writes_non_keypath: true,
+);
+
+/// Returns `true` when [name] refers to a clock/time source (ALWAYS order-dependent).
+///
+/// ## Params
+/// - [name]: Identifier text.
+///
+/// ## Returns
+/// `true` iff [name] is a clock source.
+is_clock_name(name: Utf8String) -> bool = name == "now"
+  || name == "wallTime"
+  || name == "systemZone"
+  || name == "clock"
+  || name == "monoTime"
+  || name == "instant"
+  || name == "Clock";
+
+/// Returns `true` when [name] is a `#keypath`-commuting stdout/stderr/log sink.
+///
+/// ## Params
+/// - [name]: Built-in function name.
+///
+/// ## Returns
+/// `true` for `print`/`println`/`eprint`/`eprintln`.
+is_keypath_builtin_write_name(name: Utf8String) -> bool = name == "print"
+  || name == "println"
+  || name == "eprint"
+  || name == "eprintln";
+
+/// Returns `true` when [target] pushes to a built-in `#keypath` stream (`stdout`, `stderr`, `log`).
+///
+/// ## Params
+/// - [target]: Push target AST node.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `true` iff built-in keypath push target.
+is_builtin_keypath_push_target(target: PushTarget, interner: StringInterner) -> bool {
+  leaf: SymId | #none = match target.port {
+    #none -> if target.path.len > 0 { target.path[target.path.len - 1] else #outOfBounds -> #none } else {
+      #none
+    },
+    p -> p,
+  };
+  match leaf {
+    #none -> false,
+    sym -> match interner_resolve(interner, sym) {
+      #none -> false,
+      n -> n == "stdout" || n == "stderr" || n == "log",
+    },
+  }
+}
+
+/// Extracted port policy tuple `(order_independent, commute, is_clock)`.
+///
+/// ## Fields
+/// - [order_indep]: `true` when order-independent read is declared and not a clock.
+/// - [commute]: Parsed [PortCommuteFacet].
+/// - [clock]: `true` when clock semantics apply.
+struct PortPolicy { order_indep: bool, commute: PortCommuteFacet, clock: bool }
+
+/// Parses `#all` / `#interchangeable` / `#keypath` / `#distinctKeys` / `#none` from an expression.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [expr_id]: Argument expression handle.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Parsed [PortCommuteFacet] or `#none`.
+local parse_commute_expr(ast: AstArena, expr_id: ExprId, interner: StringInterner) -> PortCommuteFacet
+  | #none {
+  sym_opt: SymId | #none = match arena_expr(ast, expr_id) { #atom(s) -> s, #name(s) -> s, _ -> #none };
+  match sym_opt {
+    #none -> #none,
+    sym -> match interner_resolve(interner, sym) {
+      #none -> #none,
+      s -> if s == "all" { #all } else if s == "interchangeable" { #interchangeable } else if s == "keypath" {
+        #keypath
+      } else if s == "distinctKeys" { #distinctKeys } else if s == "none" { #none } else { #none },
+    },
+  }
+}
+
+/// Parses a commutation atom argument from the first element of [args].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [args]: Facet/annotation arguments.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Parsed [PortCommuteFacet] or `#none`.
+parse_commute_arg(ast: AstArena, args: [CallArg], interner: StringInterner) -> PortCommuteFacet
+  | #none = if args.len == 0 { #none } else {
+  match args[0] {
+    #outOfBounds -> #none,
+    a -> match a.value { #none -> #none, eid -> parse_commute_expr(ast, eid, interner) },
+  }
+};
+
+/// Updates [pol] with one facet clause `(facet, args)`.
+local apply_facet_policy(
+  ast: AstArena,
+  facet: SymId,
+  args: [CallArg],
+  interner: StringInterner,
+  pol: PortPolicy,
+) -> PortPolicy = match interner_resolve(interner, facet) {
+  #none -> pol,
+  name -> if name == "orderIndependent" { pol with { order_indep = true } } else if name == "clock" {
+    pol with { clock = true }
+  } else if name == "commutes" {
+    c = parse_commute_arg(ast, args, interner);
+    oi = pol.order_indep || match c { #all -> true, #interchangeable -> true, _ -> false };
+    pol with { commute = c, order_indep = oi }
+  } else { pol },
+};
+
+/// Extracts [PortPolicy] from an expression's outer `Expr::WithFacet` chain.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [root]: Expression handle.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Extracted [PortPolicy] (clocks override `order_indep` to `false`).
+extract_expr_port_policy(ast: AstArena, root: ExprId, interner: StringInterner) -> PortPolicy {
+  st = loop {
+    initial .cur = root;
+    initial .pol = PortPolicy(order_indep: false, commute: #none, clock: false);
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #withFacet(wf) -> {
+        pol' = apply_facet_policy(ast, wf.facet, wf.args, interner, pol);
+        cur' = wf.base;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  clk = st.pol.clock
+    || match arena_expr(ast, st.cur) {
+      #name(s) -> match interner_resolve(interner, s) { #none -> false, n -> is_clock_name(n) },
+      _ -> false,
+    };
+  PortPolicy(order_indep: st.pol.order_indep && !clk, commute: st.pol.commute, clock: clk)
+}
+
+/// Extracts [PortPolicy] from an AST type's attached `with ...` facets and base type name.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [ty_id]: AST `TypeId`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Extracted [PortPolicy].
+extract_type_port_policy(ast: AstArena, ty_id: TypeId, interner: StringInterner) -> PortPolicy {
+  base_clk = match arena_ty(ast, ty_id) {
+    #name(path) -> if path.len > 0 {
+      s = path[path.len - 1] else #outOfBounds -> SymId(raw: -1);
+      match interner_resolve(interner, s) { #none -> false, n -> is_clock_name(n) }
+    } else { false },
+    #apply(ap) -> if ap.path.len > 0 {
+      s = ap.path[ap.path.len - 1] else #outOfBounds -> SymId(raw: -1);
+      match interner_resolve(interner, s) { #none -> false, n -> is_clock_name(n) }
+    } else { false },
+    _ -> false,
+  };
+  ef: [TypeFacet] = [];
+  facets = match arena_type_facets(ast, ty_id) { #none -> ef, fs -> fs };
+  pol = loop i {
+    initial .p = PortPolicy(order_indep: false, commute: #none, clock: base_clk);
+    while i < facets.len;
+    p' = match facets[i] { #outOfBounds -> p, tf -> apply_facet_policy(ast, tf.facet, tf.args, interner, p) };
+  }.p;
+  pol with { order_indep = pol.order_indep && !pol.clock }
+}
+
+/// Accumulator for `@foreign` declaration flags.
+local struct ForeignFlags {
+  is_foreign: bool,
+  is_pure: bool,
+  reads_explicit: bool,
+  writes_explicit: bool,
+  writes_false: bool,
+  order_indep: bool,
+  commute: PortCommuteFacet,
+}
+
+/// Applies named arguments inside `@foreign(...)` to [flags].
+local apply_foreign_args(
+  ast: AstArena,
+  args: [CallArg],
+  interner: StringInterner,
+  flags: ForeignFlags,
+) -> ForeignFlags = loop i {
+  initial .fl = flags;
+  while i < args.len;
+  fl' = match args[i] {
+    #outOfBounds -> fl,
+    arg -> {
+      lbl = match arg.label { #none -> #none, s -> interner_resolve(interner, s) };
+      is_true = match arg.value {
+        #none -> false,
+        v -> match arena_expr(ast, v) { #bool(b) -> b, _ -> false },
+      };
+      is_false = match arg.value {
+        #none -> false,
+        v -> match arena_expr(ast, v) { #bool(b) -> !b, _ -> false },
+      };
+      match lbl {
+        #none -> fl,
+        l -> if l == "pure" && is_true { fl with { is_pure = true } } else if (l == "readOnly"
+          || l == "readsExternal")
+          && is_true { fl with { reads_explicit = true } } else if l == "writesExternal" && is_false {
+          fl with { writes_false = true }
+        } else if l == "writesExternal" && is_true { fl with { writes_explicit = true } } else if l
+          == "orderIndependent"
+          && is_true { fl with { order_indep = true } } else if l == "commutes" {
+          match arg.value {
+            #none -> fl,
+            v -> {
+              c = parse_commute_expr(ast, v, interner);
+              oi = fl.order_indep || match c { #all -> true, #interchangeable -> true, _ -> false };
+              fl with { commute = c, order_indep = oi }
+            },
+          }
+        } else { fl },
+      }
+    },
+  };
+}.fl;
+
+/// Classifies `@foreign` declaration annotations into `(DirectEffectDetail, PortCommuteFacet)`.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [annots]: Declaration annotations.
+/// - [decl_name]: Optional declaration name symbol.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `(DirectEffectDetail, PortCommuteFacet)` pair.
+classify_foreign_annots(
+  ast: AstArena,
+  annots: [Annot],
+  decl_name: SymId | #none,
+  interner: StringInterner,
+) -> (DirectEffectDetail, PortCommuteFacet) {
+  clk = match decl_name {
+    #none -> false,
+    s -> match interner_resolve(interner, s) { #none -> false, n -> is_clock_name(n) },
+  };
+  fl = loop i {
+    initial .f = ForeignFlags(
+      is_foreign: false,
+      is_pure: false,
+      reads_explicit: false,
+      writes_explicit: false,
+      writes_false: false,
+      order_indep: false,
+      commute: #none,
+    );
+    while i < annots.len;
+    f' = match annots[i] {
+      #outOfBounds -> f,
+      an -> match interner_resolve(interner, an.name) {
+        #none -> f,
+        name -> if name == "foreign" {
+          apply_foreign_args(ast, an.args, interner, f with { is_foreign = true })
+        } else if name == "pure" { f with { is_pure = true } } else if name == "orderIndependent" {
+          f with { order_indep = true }
+        } else if name == "commutes" {
+          c = parse_commute_arg(ast, an.args, interner);
+          oi = f.order_indep || match c { #all -> true, #interchangeable -> true, _ -> false };
+          f with { commute = c, order_indep = oi }
+        } else { f },
+      },
+    };
+  }.f;
+  if !fl.is_foreign || fl.is_pure { (detail_pure(), fl.commute) } else if (fl.reads_explicit
+    || fl.writes_false)
+    && !fl.writes_explicit {
+    d = if fl.order_indep && !clk then detail_reads_order_indep() else detail_reads_order_dep();
+    (d, fl.commute)
+  } else {
+    wnk = match fl.commute { #all -> false, #keypath -> false, _ -> true };
+    if fl.writes_explicit && !fl.reads_explicit {
+      (DirectEffectDetail(effects: eff_writes(), reads_order_dep: false, writes_non_keypath: wnk), fl.commute)
+    } else {
+      (
+        DirectEffectDetail(
+          effects: eff_read_write(),
+          reads_order_dep: clk || !fl.order_indep,
+          writes_non_keypath: wnk,
+        ),
+        fl.commute,
+      )
+    }
+  }
+}

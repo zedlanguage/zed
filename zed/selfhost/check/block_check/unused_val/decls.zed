@@ -1,0 +1,306 @@
+//! Nested block-declaration handlers, port/generation push statements, and non-`Empty` expression-statement
+//! checks for `UnusedGraph` (`design/03-05b §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/unused_val/decls.rs
+
+import check.block_check.dot_assign.{unwrap_annotated};
+
+import check.block_check.sinks.{is_statement_only_expr};
+
+import check.block_check.unused_val.bind.{find_binder_def, handle_bind, handle_indexed_def};
+
+import check.block_check.unused_val.collect.{
+  CollectCtx,
+  ROOT_NODE,
+  ctx_bind_scope_sym,
+  ctx_lookup_loop_var,
+  ctx_push_annots,
+  ctx_push_callable_parts,
+  ctx_push_expr,
+  ctx_push_struct_defaults,
+  is_underscore_name,
+  ug_add_def_edge,
+  ug_add_edge,
+  ug_alloc_node,
+  ug_record_loop_update,
+  ug_set_def_depth,
+};
+
+import check.block_check.unused_val.diag.{BinderRecord, ExprStmtRecord};
+
+import check.s3_core.env.{check_env_expr_ty, rv_decl_def};
+
+import intern.interner.{SymId, interner_get, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_expr_span};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_item.{DeclFunction};
+
+import syntax.ast.dot_assign.{dot_bind_meta_target_exposed};
+
+import syntax.ast.dot_assign_arena.{arena_decl_ack_target, arena_decl_dot_meta};
+
+import syntax.ast.gen.{primed_base_name};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{type_id_eq};
+
+/// Records [expr_id] as an unused expression statement when it is live, non-statement-only, and typed as
+/// non-`Empty` (neither `()` nor `never`).
+///
+/// ## Params
+/// - [ctx]: Active `CollectCtx`.
+/// - [expr_id]: Expression handle.
+/// - [stmt_span]: Full statement span.
+///
+/// ## Returns
+/// Updated `CollectCtx`.
+check_unused_expr_stmt(ctx: CollectCtx, expr_id: ExprId, stmt_span: Span) -> CollectCtx {
+  unw = unwrap_annotated(ctx.inputs.ast, expr_id);
+  skip = ctx.eff.dead_branches.contains(expr_id)
+    || ctx.eff.dead_branches.contains(unw)
+    || ctx.tbl.dot_unbound_reported.contains(unw)
+    || ctx.tbl.dot_unbound_reported.contains(expr_id)
+    || ctx.tbl.diverging_exprs.contains(unw)
+    || match arena_expr(ctx.inputs.ast, unw) { #none -> true, #error -> true, _ -> false }
+    || is_statement_only_expr(ctx.tbl, ctx.inputs, unw);
+  if skip { ctx } else {
+    match check_env_expr_ty(ctx.env, unw) {
+      #none -> ctx,
+      ty -> if type_id_eq(ty, ctx.env.arena.unit) || type_id_eq(ty, ctx.env.arena.never) { ctx } else {
+        esp = match arena_expr_span(ctx.inputs.ast, expr_id) { #none -> stmt_span, s -> s };
+        rec = ExprStmtRecord(
+          expr_id:,
+          stmt_span:,
+          expr_span: esp,
+          writes_external: ctx.eff.expr_writes.contains(expr_id),
+        );
+        ctx with { graph = ctx.graph with { expr_stmts = ctx.graph.expr_stmts.push(rec) } }
+      },
+    }
+  }
+}
+
+/// Processes a `Stmt::Push`, `Decl::Push`, or `Stmt::Emit` target push into `ctx.graph`.
+///
+/// ## Params
+/// - [ctx]: Active `CollectCtx`.
+/// - [target]: Push target.
+/// - [value]: Pushed expression handle.
+/// - [ack]: Optional `(ack_sym, exposed)` target.
+/// - [stmt_span]: Statement span.
+/// - [decl_span]: Declaration span.
+/// - [owner]: Consumer node ID.
+/// - [depth]: Lexical depth.
+/// - [has_bare]: `true` when enclosing block returns a bare expression.
+///
+/// ## Returns
+/// Updated `CollectCtx`.
+handle_push(
+  ctx: CollectCtx,
+  target: PushTarget,
+  value: ExprId,
+  ack: (SymId, bool) | #none,
+  stmt_span: Span,
+  decl_span: Span,
+  owner: int,
+  depth: int,
+  has_bare: bool,
+) -> CollectCtx {
+  no_port = match target.port { #none -> true, _ -> false };
+  primed_base: Utf8String | #none = if no_port && target.path.len == 1 {
+    match target.path[0] { #outOfBounds -> #none, s -> primed_base_name(ctx.inputs.interner, s) }
+  } else { #none };
+  match primed_base {
+    #none -> {
+      c0 = match target.path[0] {
+        #outOfBounds -> ctx,
+        root_sym -> match ctx.scope_syms.get(root_sym.raw) {
+          #notFound -> ctx,
+          rd -> ctx with { graph = ug_add_def_edge(ctx.graph, ctx.inputs, ROOT_NODE, rd) },
+        },
+      };
+      c1 = match ack {
+        (sym, false) -> if !is_underscore_name(c0.inputs.interner, sym) {
+          match find_binder_def(c0.inputs, sym, decl_span) {
+            #none -> c0,
+            d -> {
+              ca = ctx_bind_scope_sym(c0, sym, d);
+              (g1, dn) = ug_set_def_depth(ca.graph, d, depth);
+              rec = BinderRecord(
+                def_id: d,
+                node: dn,
+                sym:,
+                stmt_span:,
+                decl_span:,
+                total_targets: 1,
+                kind: #plainBind(0),
+                block_has_bare_return: has_bare,
+                writes_external: true,
+              );
+              ca with { graph = g1 with { binders = g1.binders.push(rec) } }
+            },
+          }
+        } else { c0 },
+        _ -> c0,
+      };
+      c2 = ctx_push_expr(c1, value, ROOT_NODE, depth);
+      loop i {
+        initial .c = c2;
+        while i < target.keys.len;
+        k = target.keys[target.keys.len - 1 - i] else #outOfBounds -> -1;
+        c' = ctx_push_expr(c, k, ROOT_NODE, depth);
+      }.c
+    },
+    base_str -> if ctx.loops.len > 0 {
+      (g0, rhs_node) = ug_alloc_node(ctx.graph, depth);
+      (g1, target_owner) = match interner_get(ctx.inputs.interner, base_str) {
+        #none -> (g0, owner),
+        bs -> match ctx_lookup_loop_var(ctx, bs) {
+          #none -> (g0, owner),
+          (bd, bn) -> (ug_record_loop_update(g0, bd, stmt_span, true), bn),
+        },
+      };
+      g2 = ug_add_edge(g1, target_owner, rhs_node);
+      g3 = if ctx.eff.expr_writes.contains(value) then ug_add_edge(g2, ROOT_NODE, rhs_node) else g2;
+      c1 = ctx_push_expr(ctx with { graph = g3 }, value, rhs_node, depth + 1);
+      loop i {
+        initial .c = c1;
+        while i < target.keys.len;
+        k = target.keys[target.keys.len - 1 - i] else #outOfBounds -> -1;
+        c' = ctx_push_expr(c, k, rhs_node, depth + 1);
+      }.c
+    } else { ctx_push_expr(ctx, value, ROOT_NODE, depth) },
+  }
+}
+
+/// Registers a block-nested local function declaration and schedules its body.
+local handle_local_fn_decl(
+  c: CollectCtx,
+  did: DeclId,
+  f: DeclFunction,
+  stmt_span: Span,
+  dspan: Span,
+  owner: int,
+  depth: int,
+) -> CollectCtx {
+  (c1, fn_owner) = match rv_decl_def(c.inputs.resolved, did) {
+    #none -> (c, owner),
+    d -> if is_underscore_name(c.inputs.interner, f.name) {
+      (g1, fn_n) = ug_set_def_depth(c.graph, d, depth);
+      (c with { graph = ug_add_edge(g1, owner, fn_n) }, fn_n)
+    } else {
+      (g1, fn_n) = ug_set_def_depth(c.graph, d, depth);
+      rec = BinderRecord(
+        def_id: d,
+        node: fn_n,
+        sym: f.name,
+        stmt_span:,
+        decl_span: dspan,
+        total_targets: 1,
+        kind: #localFn,
+        block_has_bare_return: true,
+        writes_external: false,
+      );
+      g2 = g1 with { binders = g1.binders.push(rec), scope_owners = g1.scope_owners.push((fn_n, depth + 1)) };
+      (c with { graph = g2 }, fn_n)
+    },
+  };
+  ctx_push_callable_parts(c1, f.params, f.body, f.tests, fn_owner, depth + 1)
+}
+
+/// Processes a block-nested `Stmt::Decl(did)` (unwrapping `@annot` wrappers).
+///
+/// ## Params
+/// - [ctx]: Active `CollectCtx`.
+/// - [raw_did]: Declaration handle.
+/// - [stmt_span]: Statement span.
+/// - [owner]: Consumer node ID.
+/// - [depth]: Lexical depth.
+/// - [has_bare]: `true` when enclosing block returns a bare expression.
+///
+/// ## Returns
+/// Updated `CollectCtx`.
+handle_stmt_decl(
+  ctx: CollectCtx,
+  raw_did: DeclId,
+  stmt_span: Span,
+  owner: int,
+  depth: int,
+  has_bare: bool,
+) -> CollectCtx {
+  unw = loop {
+    initial .c = ctx;
+    initial .did = raw_did;
+    initial .is_log = false;
+    initial done = false;
+    while !done;
+    match arena_decl(c.inputs.ast, did) {
+      #annotated(an) -> {
+        hit = loop i {
+          initial .h = false;
+          while !h && i < an.annots.len;
+          nm = match an.annots[i] {
+            #outOfBounds -> "",
+            a -> match interner_resolve(c.inputs.interner, a.name) { #none -> "", s -> s },
+          };
+          if nm == "log" {
+            h' = true;
+          };
+        }.h;
+        if hit {
+          is_log' = true;
+        };
+        c' = ctx_push_annots(c, an.annots, owner, depth);
+        did' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  dspan = match arena_decl_span(unw.c.inputs.ast, unw.did) { #none -> stmt_span, s -> s };
+  match arena_decl(unw.c.inputs.ast, unw.did) {
+    #bind(b) -> {
+      meta = arena_decl_dot_meta(unw.c.inputs.ast, unw.did);
+      handle_bind(unw.c, b.targets, meta, b.value, stmt_span, dspan, owner, depth, has_bare)
+    },
+    #indexedDef(ix) -> {
+      exposed = match arena_decl_dot_meta(unw.c.inputs.ast, unw.did) {
+        #none -> false,
+        m -> dot_bind_meta_target_exposed(m, 0),
+      };
+      def_opt = find_binder_def(unw.c.inputs, ix.name, dspan);
+      handle_indexed_def(
+        unw.c,
+        ix.name,
+        exposed,
+        def_opt,
+        ix.keys,
+        ix.value,
+        ix.boundaries,
+        stmt_span,
+        dspan,
+        owner,
+        depth,
+        has_bare,
+      )
+    },
+    #function(f) -> handle_local_fn_decl(unw.c, unw.did, f, stmt_span, dspan, owner, depth),
+    #expr(e) -> {
+      c1 = if !unw.is_log then check_unused_expr_stmt(unw.c, e, stmt_span) else unw.c;
+      ctx_push_expr(c1, e, owner, depth)
+    },
+    #push(p) -> {
+      ack = arena_decl_ack_target(unw.c.inputs.ast, unw.did);
+      handle_push(unw.c, p.target, p.value, ack, stmt_span, dspan, owner, depth, has_bare)
+    },
+    #struct(s) -> ctx_push_struct_defaults(unw.c, s.fields, owner, depth),
+    _ -> unw.c,
+  }
+}

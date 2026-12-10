@@ -1,0 +1,387 @@
+//! Static typing for n-way relational joins (`Inner`, `Zip`, `LeftOuter`, `FullOuter`, `DisjointUnion`, flat
+//! chains vs parenthesized tuples) and structural `diff` (`Symmetric`, `LeftOnly`, `RightOnly`,
+//! `AddedOrChanged`).
+//!
+//! Mirrors: crates/zed-check/src/join/nway.rs
+
+import check.join.diag.{diag_assert_empty_violated, diag_nway_too_few};
+
+import check.join.helpers.{
+  JoinAtomSyms,
+  is_subtype_sound,
+  is_trivial_domain,
+  join_atom_syms_from_interner,
+  wrap_absence_with_syms,
+};
+
+import check.join.nway_validate.{check_nway_disjoint, dummy_coll_shape, validate_nway_shapes};
+
+import check.join.order.{propagate_nway_join_order};
+
+import check.join.policy.{
+  AbsenceTag,
+  JoinInput,
+  NWayJoinKind,
+  NWayJoinShape,
+  absence_tag_hash_tag,
+  nway_join_kind_hash_tag,
+  nway_join_shape_hash_tag,
+  write_join_type_id,
+};
+
+import check.s3_core.coll_shape.{CollShape};
+
+import check.s3_core.order_types.{SeqOrderFact, seq_order_fact_digest};
+
+import diag.model.{DiagDoc};
+
+import hash.digest.{ContentAddress, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_atom, arena_bounded_morphism, arena_tuple};
+
+import types.arena_finite.{is_finite_type};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+/// Content-addressed static plan for an n-way relational join over `k >= 2` inputs.
+///
+/// ## Fields
+/// - [kind]: N-way join semantics.
+/// - [shape]: Flat vs nested tuple layout.
+/// - [guarantee]: Output guaranteed key domain `L'`.
+/// - [permission]: Output permitted key domain `U'`.
+/// - [val_ty]: Output entry value type `V'`.
+/// - [result_ty]: Full result type (including `| #assertEmpty` when needed).
+/// - [slot_absences]: Per-input absence tags.
+/// - [needs_runtime_assert_empty]: `true` when `#assertEmpty` requires a runtime check.
+/// - [finite]: `true` when output domain is statically finite.
+/// - [output_order]: Propagated output order fact.
+/// - [digest]: Framed BLAKE3-256 digest (`Domain::Cert`).
+struct NWayJoinPlan {
+  kind: NWayJoinKind,
+  shape: NWayJoinShape,
+  guarantee: TypeId,
+  permission: TypeId,
+  val_ty: TypeId,
+  result_ty: TypeId,
+  slot_absences: [AbsenceTag],
+  needs_runtime_assert_empty: bool,
+  finite: bool,
+  output_order: SeqOrderFact,
+  digest: ContentAddress,
+}
+
+/// Outcome of statically checking an n-way relational join.
+///
+/// ## Variants
+/// - [#checked]: Well-typed `(arena, NWayJoinPlan)`.
+/// - [#rejected]: Diagnostic failure `(arena, DiagDoc)`.
+type NWayCheckOutcome = #checked(TypeArena, NWayJoinPlan) | #rejected(TypeArena, DiagDoc);
+
+/// Internal result of computing n-way join domains `(L', U', needs_ae)`.
+local type NWayDomainsRes = #ok(TypeArena, TypeId, TypeId, bool) | #err(TypeArena, DiagDoc);
+
+/// Computes the framed BLAKE3-256 digest of an [NWayJoinPlan].
+///
+/// ## Params
+/// - [p]: N-way join plan.
+///
+/// ## Returns
+/// Framed 256-bit `ContentAddress`.
+hash_nway_plan(p: NWayJoinPlan) -> ContentAddress {
+  h0 = hasher_new(#cert)
+    .write_str("zed.join.nway.v1")
+    .write_u8(nway_join_kind_hash_tag(p.kind))
+    .write_u8(nway_join_shape_hash_tag(p.shape));
+  h1 = write_join_type_id(write_join_type_id(h0, p.guarantee), p.permission);
+  h2 = write_join_type_id(write_join_type_id(h1, p.val_ty), p.result_ty).write_u64(p.slot_absences.len);
+  h3 = loop i {
+    initial .acc = h2;
+    while i < p.slot_absences.len;
+    tag = p.slot_absences[i] else #outOfBounds -> #omitted;
+    acc' = acc.write_u8(absence_tag_hash_tag(tag));
+  }.acc;
+  h3
+    .write_u8(if p.needs_runtime_assert_empty then 1 else 0)
+    .write_u8(if p.finite then 1 else 0)
+    .write_bytes(seq_order_fact_digest(p.output_order).as_bytes).finish
+}
+
+/// Recomputes and verifies `plan.digest`.
+///
+/// ## Params
+/// - [plan]: N-way join plan.
+///
+/// ## Returns
+/// `true` iff digest matches.
+nway_plan_verify_digest(plan: NWayJoinPlan) -> bool = digest_eq(hash_nway_plan(plan), plan.digest);
+
+/// Computes `(L', U', needs_ae)` for an n-way join.
+local compute_nway_domains(
+  arena: TypeArena,
+  interner: StringInterner,
+  shapes: [CollShape],
+  kind: NWayJoinKind,
+  call_span: Span,
+) -> NWayDomainsRes {
+  def_sh = dummy_coll_shape(arena);
+  gs = loop i {
+    initial .out: [TypeId] = [];
+    while i < shapes.len;
+    out' = out.push((shapes[i] else #outOfBounds -> def_sh).guarantee);
+  }.out;
+  ps = loop i {
+    initial .out: [TypeId] = [];
+    while i < shapes.len;
+    out' = out.push((shapes[i] else #outOfBounds -> def_sh).permission);
+  }.out;
+  match kind {
+    #inner -> {
+      rl = arena_inter(arena, gs);
+      ru = arena_inter(rl.arena, ps);
+      #ok(ru.arena, rl.id, ru.id, false)
+    },
+    #zip -> {
+      rlu = arena_union(arena, gs);
+      rui = arena_inter(rlu.arena, ps);
+      if !is_subtype_sound(rui.arena, rlu.id, rui.id) {
+        rw = arena_diff(rui.arena, rlu.id, rui.id);
+        #err(rw.arena, diag_assert_empty_violated(rw.arena, interner, "zip", #leftOnly, rw.id, call_span))
+      } else {
+        ruu = arena_union(rui.arena, ps);
+        rli = arena_inter(ruu.arena, gs);
+        #ok(rli.arena, rlu.id, rui.id, !is_subtype_sound(rli.arena, ruu.id, rli.id))
+      }
+    },
+    #leftOuter -> {
+      s0 = shapes[0] else #outOfBounds -> def_sh;
+      #ok(arena, s0.guarantee, s0.permission, false)
+    },
+    #fullOuter -> {
+      rl = arena_union(arena, gs);
+      ru = arena_union(rl.arena, ps);
+      #ok(ru.arena, rl.id, ru.id, false)
+    },
+    #disjointUnion -> {
+      (ar1, needs_ae, err) = check_nway_disjoint(arena, interner, shapes, call_span);
+      match err {
+        #none -> {
+          rl = arena_union(ar1, gs);
+          ru = arena_union(rl.arena, ps);
+          #ok(ru.arena, rl.id, ru.id, needs_ae)
+        },
+        d -> #err(ar1, d),
+      }
+    },
+  }
+}
+
+/// Computes entry value type and per-slot absence tags for an n-way join.
+local compute_nway_val_type(
+  arena: TypeArena,
+  syms: JoinAtomSyms,
+  shapes: [CollShape],
+  kind: NWayJoinKind,
+  shape: NWayJoinShape,
+  out_permission: TypeId,
+) -> (TypeArena, TypeId, [AbsenceTag]) {
+  def_sh = dummy_coll_shape(arena);
+  match kind {
+    #disjointUnion -> {
+      vals = loop i {
+        initial .out: [TypeId] = [];
+        while i < shapes.len;
+        out' = out.push((shapes[i] else #outOfBounds -> def_sh).val);
+      }.out;
+      abs = loop i {
+        initial .out: [AbsenceTag] = [];
+        while i < shapes.len;
+        out' = out.push(#omitted);
+      }.out;
+      ru = arena_union(arena, vals);
+      (ru.arena, ru.id, abs)
+    },
+    _ -> {
+      st = loop i {
+        initial .ar = arena;
+        initial .slots: [TypeId] = [];
+        initial .abs: [AbsenceTag] = [];
+        while i < shapes.len;
+        s = shapes[i] else #outOfBounds -> def_sh;
+        may_abs = match kind {
+          #leftOuter -> i > 0 && !is_subtype_sound(ar, out_permission, s.guarantee),
+          #fullOuter -> !is_subtype_sound(ar, out_permission, s.guarantee),
+          _ -> false,
+        };
+        if may_abs {
+          (ar1, wrapped, tag) = wrap_absence_with_syms(ar, syms, s.val);
+          ar' = ar1;
+          slots' = slots.push(wrapped);
+          abs' = abs.push(tag);
+        } else {
+          slots' = slots.push(s.val);
+          abs' = abs.push(#omitted);
+        };
+      };
+      match shape {
+        #flat -> {
+          rt = arena_tuple(st.ar, st.slots);
+          (rt.arena, rt.id, st.abs)
+        },
+        #nestedRight -> {
+          last = st.slots[st.slots.len - 1] else #outOfBounds -> st.ar.never;
+          folded = loop {
+            initial idx = st.slots.len - 2;
+            initial .ar = st.ar;
+            initial .acc = last;
+            while idx >= 0;
+            cur = st.slots[idx] else #outOfBounds -> ar.never;
+            rt = arena_tuple(ar, [cur, acc]);
+            ar' = rt.arena;
+            acc' = rt.id;
+            idx' = idx - 1;
+          };
+          (folded.ar, folded.acc, st.abs)
+        },
+      }
+    },
+  }
+}
+
+/// Computes static finiteness of an n-way join output.
+local compute_nway_finite(
+  arena: TypeArena,
+  shapes: [CollShape],
+  kind: NWayJoinKind,
+  permission: TypeId,
+) -> bool {
+  if is_finite_type(arena, permission) { true } else {
+    def_sh = dummy_coll_shape(arena);
+    any_fin = loop i {
+      initial .hit = false;
+      while i < shapes.len && !hit;
+      if (shapes[i] else #outOfBounds -> def_sh).finite {
+        hit' = true;
+      };
+    }.hit;
+    all_fin = loop i {
+      initial .ok = true;
+      while i < shapes.len && ok;
+      if !(shapes[i] else #outOfBounds -> def_sh).finite {
+        ok' = false;
+      };
+    }.ok;
+    match kind {
+      #leftOuter -> (shapes[0] else #outOfBounds -> def_sh).finite,
+      #inner -> any_fin,
+      #zip -> any_fin,
+      _ -> all_fin,
+    }
+  }
+}
+
+/// Statically checks an n-way join over [inputs] (`len >= 2`) with pre-interned [syms].
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [syms]: Pre-interned [JoinAtomSyms].
+/// - [inputs]: Join operands (`len >= 2`).
+/// - [kind]: N-way join kind.
+/// - [shape]: Tuple layout shape.
+/// - [call_span]: Call source span.
+///
+/// ## Returns
+/// [NWayCheckOutcome].
+check_nway_join_with_syms(
+  arena: TypeArena,
+  interner: StringInterner,
+  syms: JoinAtomSyms,
+  inputs: [JoinInput],
+  kind: NWayJoinKind,
+  shape: NWayJoinShape,
+  call_span: Span,
+) -> NWayCheckOutcome {
+  if inputs.len < 2 { #rejected(arena, diag_nway_too_few(inputs.len, call_span)) } else {
+    match validate_nway_shapes(arena, interner, inputs, call_span) {
+      #err(ar, d) -> #rejected(ar, d),
+      #ok(ar0, shapes) -> match compute_nway_domains(ar0, interner, shapes, kind, call_span) {
+        #err(ar, d) -> #rejected(ar, d),
+        #ok(ar1, guarantee, permission, needs_ae) -> {
+          (ar2, val_ty, slot_absences) = compute_nway_val_type(ar1, syms, shapes, kind, shape, permission);
+          finite = compute_nway_finite(ar2, shapes, kind, permission);
+          rm = arena_bounded_morphism(ar2, guarantee, permission, val_ty, finite);
+          (ar3, result_ty) = if needs_ae {
+            ra = arena_atom(rm.arena, syms.assert_empty.raw);
+            ru = arena_union(ra.arena, [rm.id, ra.id]);
+            (ru.arena, ru.id)
+          } else { (rm.arena, rm.id) };
+          orders = loop i {
+            initial .out: [SeqOrderFact] = [];
+            while i < inputs.len;
+            ord = match inputs[i] { #outOfBounds -> #unknown, inp -> inp.order };
+            out' = out.push(ord);
+          }.out;
+          all_arr = loop i {
+            initial .ok = true;
+            while i < shapes.len && ok;
+            ia = match shapes[i] { #outOfBounds -> false, s -> s.is_array };
+            if !ia {
+              ok' = false;
+            };
+          }.ok;
+          output_trivial = is_trivial_domain(ar3, permission);
+          output_order = propagate_nway_join_order(kind, orders, output_trivial, !all_arr);
+          draft = NWayJoinPlan(
+            kind:,
+            shape:,
+            guarantee:,
+            permission:,
+            val_ty:,
+            result_ty:,
+            slot_absences:,
+            needs_runtime_assert_empty: needs_ae,
+            finite:,
+            output_order:,
+            digest: seq_order_fact_digest(output_order),
+          );
+          #checked(ar3, draft with { digest = hash_nway_plan(draft) })
+        },
+      },
+    }
+  }
+}
+
+/// Statically checks an n-way join over [inputs] (`len >= 2`).
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [interner]: Active `StringInterner`.
+/// - [inputs]: Join operands.
+/// - [kind]: N-way join kind.
+/// - [shape]: Tuple layout shape.
+/// - [call_span]: Call source span.
+///
+/// ## Returns
+/// Pair `(updated_interner, NWayCheckOutcome)`.
+check_nway_join(
+  arena: TypeArena,
+  interner: StringInterner,
+  inputs: [JoinInput],
+  kind: NWayJoinKind,
+  shape: NWayJoinShape,
+  call_span: Span,
+) -> (StringInterner, NWayCheckOutcome) {
+  (it1, syms) = join_atom_syms_from_interner(interner);
+  (it1, check_nway_join_with_syms(arena, it1, syms, inputs, kind, shape, call_span))
+}

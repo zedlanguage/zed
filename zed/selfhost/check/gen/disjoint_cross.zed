@@ -1,0 +1,315 @@
+//! Threshold-free `$O(w \log w)` symbolic split pairwise disjointness and symbolic-vs-residue obligation
+//! helpers backing `check.gen.disjoint` (`design/03-04 §4.6`).
+//!
+//! Mirrors: crates/zed-check/src/gen/disjoint_cross.rs
+
+import check.gen.boundary_types.{PiecewiseCollision, opt_sym_eq};
+
+import check.gen.disjoint_cross_bridge.{
+  IndexedSym,
+  push_ordered_collision,
+  sort_indexed_syms,
+  sweep_bridge_vs_bridge,
+  sym_key,
+};
+
+import check.gen.disjoint_horizon.{
+  ResidueEntry,
+  SymEntry,
+  arm_horizon_find_conflict,
+  arm_horizon_insert,
+  arm_horizon_new,
+};
+
+import check.gen.disjoint_mod.{IntervalItem};
+
+import check.gen.disjoint_tries.{diag_trie_find_excluding, diag_trie_insert, diag_trie_new};
+
+import check.s3_core.lit_eval.{sort_dedup_ints};
+
+import span.types.{Span, span_synthetic};
+
+/// Sweeps all diagonal (`lo_sym == hi_sym`) groups in `$O(w \log w)`, returning sorted map and collisions.
+local sweep_diagonal_groups(
+  keys: [int],
+  diags0: Map(int, [IndexedSym]),
+  collisions: [PiecewiseCollision],
+) -> (Map(int, [IndexedSym]), [PiecewiseCollision]) {
+  ei: [IndexedSym] = [];
+  res = loop ki {
+    initial .diags = diags0;
+    initial .cols = collisions;
+    initial cross_diag = arm_horizon_new();
+    while ki < keys.len;
+    k = keys[ki] else #outOfBounds -> -1;
+    grp = sort_indexed_syms(diags.get(k) else #notFound -> ei, 0);
+    diags' = diags.set(k, grp);
+    g_res = loop i {
+      initial .c = cols;
+      initial sym_h = arm_horizon_new();
+      initial iv_h = arm_horizon_new();
+      while i < grp.len;
+      (c', iv_h', sym_h') = match grp[i] {
+        #outOfBounds -> (c, iv_h, sym_h),
+        cur -> {
+          c1 = match arm_horizon_find_conflict(cross_diag, 0, cur.e.path) {
+            #none -> c,
+            (pi, ps) -> push_ordered_collision(pi, ps, cur.idx, cur.e.span, c),
+          };
+          c2 = match arm_horizon_find_conflict(sym_h, cur.e.lo_off, cur.e.path) {
+            #none -> if !cur.is_iv {
+              match arm_horizon_find_conflict(iv_h, cur.e.lo_off, cur.e.path) {
+                #none -> c1,
+                (pi, ps) -> push_ordered_collision(pi, ps, cur.idx, cur.e.span, c1),
+              }
+            } else { c1 },
+            (pi, ps) -> push_ordered_collision(pi, ps, cur.idx, cur.e.span, c1),
+          };
+          if cur.is_iv {
+            (c2, arm_horizon_insert(iv_h, cur.e.path, cur.e.hi_off, cur.idx, cur.e.span), sym_h)
+          } else { (c2, iv_h, arm_horizon_insert(sym_h, cur.e.path, cur.e.hi_off, cur.idx, cur.e.span)) }
+        },
+      };
+    };
+    cols' = g_res.c;
+    cross_diag' = loop i {
+      initial .cd = cross_diag;
+      while i < grp.len;
+      cd' = match grp[i] {
+        #outOfBounds -> cd,
+        cur -> arm_horizon_insert(cd, cur.e.path, 1, cur.idx, cur.e.span),
+      };
+    }.cd;
+  };
+  (res.diags, res.cols)
+}
+
+/// Sweeps bridge intervals matching one diagonal key [k] (`by_hi` and `by_lo`).
+local sweep_bridge_diag_key(
+  d_grp: [IndexedSym],
+  b_hi_raw: [IndexedSym],
+  b_lo_raw: [IndexedSym],
+  collisions: [PiecewiseCollision],
+) -> [PiecewiseCollision] {
+  dflt = IndexedSym(
+    e: SymEntry(lo_sym: #none, lo_off: 0, hi_sym: #none, hi_off: 0, span: span_synthetic(), path: []),
+    is_iv: false,
+    idx: 0,
+  );
+  b_hi = sort_indexed_syms(b_hi_raw, 1);
+  c1 = loop i {
+    initial .c = collisions;
+    initial h = arm_horizon_new();
+    initial di = 0;
+    while i < b_hi.len;
+    b = b_hi[i] else #outOfBounds -> dflt;
+    adv = loop {
+      initial .idx = di;
+      initial .hz = h;
+      while idx < d_grp.len && (d_grp[idx] else #outOfBounds -> dflt).e.lo_off <= b.e.hi_off;
+      d = d_grp[idx] else #outOfBounds -> dflt;
+      hz' = arm_horizon_insert(hz, d.e.path, 1, d.idx, d.e.span);
+      idx' = idx + 1;
+    };
+    di' = adv.idx;
+    h' = adv.hz;
+    c' = match arm_horizon_find_conflict(adv.hz, 0, b.e.path) {
+      #none -> c,
+      (pi, ps) -> push_ordered_collision(pi, ps, b.idx, b.e.span, c),
+    };
+  }.c;
+  b_lo = sort_indexed_syms(b_lo_raw, 3);
+  ds = sort_indexed_syms(d_grp, 2);
+  loop i {
+    initial .c = c1;
+    initial h = arm_horizon_new();
+    initial di = 0;
+    while i < b_lo.len;
+    b = b_lo[i] else #outOfBounds -> dflt;
+    adv = loop {
+      initial .idx = di;
+      initial .hz = h;
+      while idx < ds.len && (ds[idx] else #outOfBounds -> dflt).e.hi_off >= b.e.lo_off;
+      d = ds[idx] else #outOfBounds -> dflt;
+      hz' = arm_horizon_insert(hz, d.e.path, 1, d.idx, d.e.span);
+      idx' = idx + 1;
+    };
+    di' = adv.idx;
+    h' = adv.hz;
+    c' = match arm_horizon_find_conflict(adv.hz, 0, b.e.path) {
+      #none -> c,
+      (pi, ps) -> push_ordered_collision(pi, ps, b.idx, b.e.span, c),
+    };
+  }.c
+}
+
+/// Sweeps bridge intervals against diagonal groups (`lo_sym == hi_sym`) in `$O(w \log w)`.
+local sweep_bridge_vs_diagonal(
+  bridges: [IndexedSym],
+  keys: [int],
+  diags: Map(int, [IndexedSym]),
+  collisions: [PiecewiseCollision],
+) -> [PiecewiseCollision] = if keys.len == 0 { collisions } else {
+  ei: [IndexedSym] = [];
+  dtrie = loop ki {
+    initial .tr = diag_trie_new();
+    while ki < keys.len;
+    grp = diags.get(keys[ki] else #outOfBounds -> -1) else #notFound -> ei;
+    tr' = loop j {
+      initial .tt = tr;
+      while j < grp.len;
+      tt' = match grp[j] {
+        #outOfBounds -> tt,
+        d -> diag_trie_insert(tt, d.e.lo_sym, d.e.path, d.idx, d.e.span),
+      };
+    }.tt;
+  }.tr;
+  part = loop i {
+    initial .cols = collisions;
+    initial .by_hi: Map(int, [IndexedSym]) = Map();
+    initial .by_lo: Map(int, [IndexedSym]) = Map();
+    while i < bridges.len;
+    (cols', by_hi', by_lo') = match bridges[i] {
+      #outOfBounds -> (cols, by_hi, by_lo),
+      b -> {
+        cols1 = match diag_trie_find_excluding(dtrie, b.e.lo_sym, b.e.hi_sym, b.e.path) {
+          #none -> cols,
+          (pi, ps) -> push_ordered_collision(pi, ps, b.idx, b.e.span, cols),
+        };
+        hk = sym_key(b.e.hi_sym);
+        lk = sym_key(b.e.lo_sym);
+        (
+          cols1,
+          by_hi.set(hk, (by_hi.get(hk) else #notFound -> ei).push(b)),
+          by_lo.set(lk, (by_lo.get(lk) else #notFound -> ei).push(b)),
+        )
+      },
+    };
+  };
+  loop ki {
+    initial .cols = part.cols;
+    while ki < keys.len;
+    k = keys[ki] else #outOfBounds -> -1;
+    d_grp = diags.get(k) else #notFound -> ei;
+    cols' = sweep_bridge_diag_key(
+      d_grp,
+      part.by_hi.get(k) else #notFound -> ei,
+      part.by_lo.get(k) else #notFound -> ei,
+      cols,
+    );
+  }.cols
+};
+
+/// Threshold-free `$O(w \log w)` symbolic split pairwise disjointness check.
+///
+/// ## Params
+/// - [symbolics]: Symbolic split entries.
+/// - [intervals]: Concrete interval items.
+/// - [collisions]: Accumulated collisions.
+///
+/// ## Returns
+/// Updated `[PiecewiseCollision]`.
+check_symbolic_splits(
+  symbolics: [SymEntry],
+  intervals: [IntervalItem],
+  collisions: [PiecewiseCollision],
+) -> [PiecewiseCollision] = if symbolics.len == 0 { collisions } else {
+  ei: [IndexedSym] = [];
+  p1 = loop i {
+    initial .diags: Map(int, [IndexedSym]) = Map();
+    initial .dkeys: [int] = [];
+    initial .bridges: [IndexedSym] = [];
+    initial .next_idx = 0;
+    while i < symbolics.len;
+    (diags', dkeys', bridges', next_idx') = match symbolics[i] {
+      #outOfBounds -> (diags, dkeys, bridges, next_idx),
+      s -> if !(opt_sym_eq(s.lo_sym, s.hi_sym) && s.lo_off > s.hi_off) {
+        item = IndexedSym(e: s, is_iv: false, idx: next_idx);
+        if opt_sym_eq(s.lo_sym, s.hi_sym) {
+          k = sym_key(s.lo_sym);
+          cur = diags.get(k) else #notFound -> ei;
+          dk1 = if cur.len == 0 then dkeys.push(k) else dkeys;
+          (diags.set(k, cur.push(item)), dk1, bridges, next_idx + 1)
+        } else { (diags, dkeys, bridges.push(item), next_idx + 1) }
+      } else { (diags, dkeys, bridges, next_idx) },
+    };
+  };
+  p2 = loop i {
+    initial .diags = p1.diags;
+    initial .dkeys = p1.dkeys;
+    initial .next_idx = p1.next_idx;
+    while i < intervals.len;
+    (diags', dkeys', next_idx') = match intervals[i] {
+      #outOfBounds -> (diags, dkeys, next_idx),
+      iv -> if iv.lo <= iv.hi {
+        item = IndexedSym(
+          e: SymEntry(
+            lo_sym: #none,
+            lo_off: iv.lo,
+            hi_sym: #none,
+            hi_off: iv.hi,
+            span: iv.span,
+            path: iv.path,
+          ),
+          is_iv: true,
+          idx: next_idx,
+        );
+        cur = diags.get(-1) else #notFound -> ei;
+        dk1 = if cur.len == 0 then dkeys.push(-1) else dkeys;
+        (diags.set(-1, cur.push(item)), dk1, next_idx + 1)
+      } else { (diags, dkeys, next_idx) },
+    };
+  };
+  keys = sort_dedup_ints(p2.dkeys);
+  (diags_s, c1) = sweep_diagonal_groups(keys, p2.diags, collisions);
+  if p1.bridges.len == 0 { c1 } else {
+    c2 = sweep_bridge_vs_diagonal(p1.bridges, keys, diags_s, c1);
+    sweep_bridge_vs_bridge(p1.bridges, c2)
+  }
+};
+
+/// Records `#assertEmpty` obligations between non-exclusive symbolic splits and residue entries.
+///
+/// ## Params
+/// - [symbolics]: Symbolic split entries.
+/// - [mods]: Sorted unique residue moduli.
+/// - [by_mod]: Map `modulus -> [ResidueEntry]`.
+/// - [obligations]: Accumulated obligations.
+///
+/// ## Returns
+/// Updated `[(Span, Span)]`.
+check_symbolic_vs_residue(
+  symbolics: [SymEntry],
+  mods: [int],
+  by_mod: Map(int, [ResidueEntry]),
+  obligations: [(Span, Span)],
+) -> [(Span, Span)] = if symbolics.len == 0 || mods.len == 0 { obligations } else {
+  er: [ResidueEntry] = [];
+  rh = loop mi {
+    initial .h = arm_horizon_new();
+    initial ridx = 0;
+    while mi < mods.len;
+    entries = by_mod.get(mods[mi] else #outOfBounds -> 0) else #notFound -> er;
+    sub = loop j {
+      initial .hz = h;
+      initial .ri = ridx;
+      while j < entries.len;
+      (hz', ri') = match entries[j] {
+        #outOfBounds -> (hz, ri),
+        re -> (arm_horizon_insert(hz, re.path, 1, ri, re.span), ri + 1),
+      };
+    };
+    h' = sub.hz;
+    ridx' = sub.ri;
+  }.h;
+  loop i {
+    initial .obs = obligations;
+    while i < symbolics.len;
+    obs' = match symbolics[i] {
+      #outOfBounds -> obs,
+      s -> if opt_sym_eq(s.lo_sym, s.hi_sym) && s.lo_off > s.hi_off { obs } else {
+        match arm_horizon_find_conflict(rh, 0, s.path) { #none -> obs, (_, ps) -> obs.push((s.span, ps)) }
+      },
+    };
+  }.obs
+};

@@ -1,0 +1,488 @@
+//! General `d`-dimensional hyperplane wavefront acyclicity solver for multi-dimensional `IndexedDef`
+//! recurrences (`design/03-04 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-check/src/gen/hyperplane.rs
+
+import check.gen.hyperplane_simplex.{solve_simplex_nd};
+
+import domains.core_num.{int_gcd};
+
+/// Signed 64-bit bounds for primitive normal extraction.
+local I64_MAX = 9223372036854775807;
+
+/// Minimum signed 64-bit integer bound.
+local I64_MIN = -9223372036854775807 - 1;
+
+/// Certified integer hyperplane wavefront normal `n` satisfying `n . d_k >= 1` for every dependence vector.
+///
+/// ## Fields
+/// - [normal]: Primitive integer normal vector.
+struct HyperplaneWitness { normal: [int] }
+
+/// Exact outcome of `d`-dimensional hyperplane wavefront acyclicity analysis.
+///
+/// ## Variants
+/// - [#acyclic]: Certified acyclic under [HyperplaneWitness].
+/// - [#zeroSelfCycle]: Direct zero-offset self-cycle at `read_idx`.
+/// - [#infeasible]: Cyclic recurrence witnessing conflicting `conflict_reads`.
+type HyperplaneOutcome = #acyclic(HyperplaneWitness) | #zeroSelfCycle(int) | #infeasible([int]);
+
+/// One loop level in a certified signed-axis nested-loop wavefront schedule.
+///
+/// ## Fields
+/// - [axis]: Source axis index in `0..<dims`.
+/// - [descending]: `false` for ascending `lo..=hi`; `true` for descending `hi..=lo`.
+struct SignedAxisStep { axis: int, descending: bool }
+
+/// Exact dot product `a . b` in arbitrary-precision `int`.
+local dot_vec(a: [int], b: [int]) -> int = loop i {
+  initial .acc = 0;
+  while i < a.len && i < b.len;
+  acc' = acc + (a[i] else #outOfBounds -> 0) * (b[i] else #outOfBounds -> 0);
+}.acc;
+
+/// Verifies `n . d_k >= 1` for every dependence vector in [deps].
+///
+/// ## Params
+/// - [normal]: Candidate normal vector.
+/// - [deps]: Dependence vectors.
+///
+/// ## Returns
+/// `true` iff every vector has strictly positive dot product with [normal].
+verify_normal(normal: [int], deps: [[int]]) -> bool = loop i {
+  initial .ok = true;
+  while ok && i < deps.len;
+  d = deps[i] else #outOfBounds -> [];
+  ok' = d.len == normal.len && dot_vec(normal, d) >= 1;
+}.ok;
+
+/// 2D cross product `a.0 * b.1 - a.1 * b.0`.
+local cross2(ax: int, ay: int, bx: int, by: int) -> int = ax * by - ay * bx;
+
+/// 2D dot product `a.0 * b.0 + a.1 * b.1`.
+local dot2(ax: int, ay: int, bx: int, by: int) -> int = ax * bx + ay * by;
+
+/// Solves 1D wavefront acyclicity in `$O(m)`.
+local solve_1d(deps: [[int]]) -> HyperplaneOutcome {
+  res = loop i {
+    initial .first_pos = -1;
+    initial .first_neg = -1;
+    initial .conflict: [int] | #none = #none;
+    while i < deps.len && match conflict { #none -> true, _ -> false };
+    d: [int] = deps[i] else #outOfBounds -> [];
+    v = d[0] else #outOfBounds -> 0;
+    fp = if v > 0 && first_pos < 0 then i else first_pos;
+    fn_ = if v < 0 && first_neg < 0 then i else first_neg;
+    first_pos' = fp;
+    first_neg' = fn_;
+    if fp >= 0 && fn_ >= 0 {
+      conflict' = [fp, fn_];
+    };
+  };
+  match res.conflict {
+    #none -> #acyclic(HyperplaneWitness(normal: [if res.first_pos >= 0 then 1 else -1])),
+    cs -> #infeasible(cs),
+  }
+}
+
+/// Extracts a primitive 2D integer normal separating extreme rays `(ux, uy)` and `(vx, vy)`.
+local extract_2d_normal(
+  ux: int,
+  uy: int,
+  vx: int,
+  vy: int,
+  u_idx: int,
+  v_idx: int,
+  deps: [[int]],
+) -> HyperplaneOutcome {
+  canon = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)];
+  hit = loop i {
+    initial .found: [int] | #none = #none;
+    while i < canon.len && match found { #none -> true, _ -> false };
+    (nx, ny) = canon[i] else #outOfBounds -> (0, 0);
+    if dot2(nx, ny, ux, uy) > 0 && dot2(nx, ny, vx, vy) > 0 && verify_normal([nx, ny], deps) {
+      found' = [nx, ny];
+    };
+  }.found;
+  match hit {
+    #none -> {
+      (rx, ry) = if cross2(ux, uy, vx, vy) > 0 then (vy - uy, ux - vx) else (ux, uy);
+      g = max(int_gcd(if rx < 0 then 0 - rx else rx, if ry < 0 then 0 - ry else ry), 1);
+      nx = rx div g;
+      ny = ry div g;
+      if nx >= I64_MIN && nx <= I64_MAX && ny >= I64_MIN && ny <= I64_MAX && verify_normal([nx, ny], deps) {
+        #acyclic(HyperplaneWitness(normal: [nx, ny]))
+      } else { #infeasible([u_idx, v_idx]) }
+    },
+    n -> #acyclic(HyperplaneWitness(normal: n)),
+  }
+}
+
+/// Exact `$O(m)` 2D open-half-plane cone intersection.
+local solve_2d(deps: [[int]]) -> HyperplaneOutcome {
+  ei: [int] = [];
+  d0 = deps[0] else #outOfBounds -> ei;
+  x0 = d0[0] else #outOfBounds -> 0;
+  y0 = d0[1] else #outOfBounds -> 0;
+  res = loop {
+    initial i = 1;
+    initial .ux = x0;
+    initial .uy = y0;
+    initial .u_idx = 0;
+    initial .vx = x0;
+    initial .vy = y0;
+    initial .v_idx = 0;
+    initial .conflict: [int] | #none = #none;
+    while i < deps.len && match conflict { #none -> true, _ -> false };
+    dv = deps[i] else #outOfBounds -> ei;
+    dx = dv[0] else #outOfBounds -> 0;
+    dy = dv[1] else #outOfBounds -> 0;
+    c_ud = cross2(ux, uy, dx, dy);
+    c_dv = cross2(dx, dy, vx, vy);
+    c_uv = cross2(ux, uy, vx, vy);
+    anti_u = c_ud == 0 && dot2(ux, uy, dx, dy) < 0;
+    anti_v = c_dv == 0 && dot2(vx, vy, dx, dy) < 0;
+    if anti_u || anti_v {
+      conflict' = [if anti_u then u_idx else v_idx, i];
+    } else if c_uv == 0 {
+      if c_ud > 0 {
+        vx' = dx;
+        vy' = dy;
+        v_idx' = i;
+      } else if c_ud < 0 {
+        ux' = dx;
+        uy' = dy;
+        u_idx' = i;
+      };
+    } else if !(c_ud >= 0 && c_dv >= 0) {
+      if c_ud < 0 && c_dv > 0 {
+        ux' = dx;
+        uy' = dy;
+        u_idx' = i;
+      } else if c_dv < 0 && c_ud > 0 {
+        vx' = dx;
+        vy' = dy;
+        v_idx' = i;
+      } else {
+        conflict' = [u_idx, v_idx, i];
+      };
+    };
+    i' = i + 1;
+  };
+  match res.conflict {
+    #none -> extract_2d_normal(res.ux, res.uy, res.vx, res.vy, res.u_idx, res.v_idx, deps),
+    cs -> #infeasible(cs),
+  }
+}
+
+/// Tries canonical axis, all-ones, and normalized-sum normals before invoking Simplex.
+local try_canonical_nd_normals(dims: int, deps: [[int]]) -> HyperplaneWitness | #none {
+  axis_hit = loop ax {
+    initial .found: [int] | #none = #none;
+    while ax < dims && match found { #none -> true, _ -> false };
+    p = loop j {
+      initial .v: [int] = [];
+      while j < dims;
+      v' = v.push(if j == ax then 1 else 0);
+    }.v;
+    if verify_normal(p, deps) {
+      found' = p;
+    } else {
+      n = loop j {
+        initial .v: [int] = [];
+        while j < dims;
+        v' = v.push(if j == ax then -1 else 0);
+      }.v;
+      if verify_normal(n, deps) {
+        found' = n;
+      };
+    };
+  }.found;
+  match axis_hit {
+    #none -> {
+      ones = for _ in 0..<dims { 1 };
+      if verify_normal(ones, deps) { HyperplaneWitness(normal: ones) } else {
+        nones = for _ in 0..<dims { -1 };
+        if verify_normal(nones, deps) { HyperplaneWitness(normal: nones) } else {
+          sums = loop ax {
+            initial .out: [int] = [];
+            while ax < dims;
+            s = loop k {
+              initial .acc = 0;
+              while k < deps.len;
+              d: [int] = deps[k] else #outOfBounds -> [];
+              acc' = acc + (d[ax] else #outOfBounds -> 0);
+            }.acc;
+            out' = out.push(s);
+          }.out;
+          g = loop ax {
+            initial .acc = 0;
+            while ax < dims;
+            v = sums[ax] else #outOfBounds -> 0;
+            acc' = int_gcd(acc, if v < 0 then 0 - v else v);
+          }.acc;
+          if g <= 0 { #none } else {
+            cand = loop ax {
+              initial .out: [int] = [];
+              initial .ok = true;
+              while ok && ax < dims;
+              q = (sums[ax] else #outOfBounds -> 0) div g;
+              if q >= I64_MIN && q <= I64_MAX {
+                out' = out.push(q);
+              } else {
+                ok' = false;
+              };
+            };
+            if cand.ok && verify_normal(cand.out, deps) { HyperplaneWitness(normal: cand.out) } else { #none }
+          }
+        }
+      }
+    },
+    n -> HyperplaneWitness(normal: n),
+  }
+}
+
+/// Normalizes and deduplicates dependence rays for Phase-I Simplex.
+local deduplicate_normalized_rays(deps: [[int]]) -> [[int]] {
+  loop i {
+    initial seen: Set([int]) = Set();
+    initial .out: [[int]] = [];
+    while i < deps.len;
+    d: [int] = deps[i] else #outOfBounds -> [];
+    g = max(
+      loop j {
+        initial .acc = 0;
+        while j < d.len;
+        v = d[j] else #outOfBounds -> 0;
+        acc' = int_gcd(acc, if v < 0 then 0 - v else v);
+      }.acc,
+      1,
+    );
+    ray = loop j {
+      initial .r: [int] = [];
+      while j < d.len;
+      r' = r.push((d[j] else #outOfBounds -> 0) div g);
+    }.r;
+    if !seen.contains(ray) {
+      seen' = seen.insert(ray);
+      out' = out.push(ray);
+    };
+  }.out
+}
+
+/// Solves `exists n in Z^d : forall k, n . d_k >= 1` fail-closed for [dims]-dimensional [deps].
+///
+/// ## Params
+/// - [dims]: Dimension `d`.
+/// - [deps]: Dependence vectors `d_k = p - p_src`.
+///
+/// ## Returns
+/// Exact [HyperplaneOutcome].
+solve_hyperplane_wavefront(dims: int, deps: [[int]]) -> HyperplaneOutcome = if dims <= 0 {
+  #infeasible([])
+} else if deps.len == 0 {
+  n1 = loop j {
+    initial .out: [int] = [];
+    while j < dims;
+    out' = out.push(1);
+  }.out;
+  #acyclic(HyperplaneWitness(normal: n1))
+} else {
+  chk = loop i {
+    initial .bad: HyperplaneOutcome | #none = #none;
+    while i < deps.len && match bad { #none -> true, _ -> false };
+    d: [int] = deps[i] else #outOfBounds -> [];
+    if d.len != dims {
+      bad' = #infeasible([i]);
+    } else {
+      all_zero = loop j {
+        initial .z = true;
+        while z && j < d.len;
+        z' = (d[j] else #outOfBounds -> 1) == 0;
+      }.z;
+      if all_zero {
+        bad' = #zeroSelfCycle(i);
+      };
+    };
+  };
+  match chk.bad {
+    #none -> if dims == 1 { solve_1d(deps) } else if dims == 2 { solve_2d(deps) } else {
+      match try_canonical_nd_normals(dims, deps) {
+        #none -> {
+          rays = deduplicate_normalized_rays(deps);
+          infeas = () -> #infeasible(
+            loop k {
+              initial .out: [int] = [];
+              while k < min(deps.len, dims + 1);
+              out' = out.push(k);
+            }.out,
+          );
+          match solve_simplex_nd(dims, rays) {
+            #none -> infeas(),
+            n -> if verify_normal(n, deps) then #acyclic(HyperplaneWitness(normal: n)) else infeas(),
+          }
+        },
+        w -> #acyclic(w),
+      }
+    },
+    res -> res,
+  }
+};
+
+/// Returns `true` when axis [ax] is unused and all prerequisites in [must_precede] are already used.
+local can_pick_axis(ax: int, used: [bool], must_precede: [(int, int)]) -> bool = !(used[ax]
+  else #outOfBounds -> true)
+  && loop i {
+    initial .ok = true;
+    while ok && i < must_precede.len;
+    (a, b) = must_precede[i] else #outOfBounds -> (0, -1);
+    ok' = b != ax || (used[a] else #outOfBounds -> false);
+  }.ok;
+
+/// Picks the first signed axis resolving at least one active dependence vector.
+local pick_resolving_axis(
+  dims: int,
+  deps: [[int]],
+  active: [int],
+  used: [bool],
+  must_precede: [(int, int)],
+) -> (int, bool) | #none = loop pass {
+  initial .found: (int, bool) | #none = #none;
+  while pass < 2 && match found { #none -> true, _ -> false };
+  desc_s = pass == 1;
+  sign = if desc_s then -1 else 1;
+  found' = loop ax {
+    initial .hit: (int, bool) | #none = #none;
+    while ax < dims && match hit { #none -> true, _ -> false };
+    if can_pick_axis(ax, used, must_precede) {
+      chk = loop k {
+        initial .all_nn = true;
+        initial .any_pos = false;
+        while all_nn && k < active.len;
+        idx = active[k] else #outOfBounds -> 0;
+        d: [int] = deps[idx] else #outOfBounds -> [];
+        sv = sign * (d[ax] else #outOfBounds -> 0);
+        if sv < 0 {
+          all_nn' = false;
+        } else if sv > 0 {
+          any_pos' = true;
+        };
+      };
+      if chk.all_nn && chk.any_pos {
+        hit' = (ax, desc_s);
+      };
+    };
+  }.hit;
+}.found;
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[bool]`.
+local set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Computes an exact `$O(d^2 \cdot m)` signed-axis nested-loop wavefront schedule respecting [must_precede].
+///
+/// ## Params
+/// - [dims]: Number of axes.
+/// - [deps]: Dependence vectors.
+/// - [must_precede]: `(outer, inner)` binder precedence constraints.
+///
+/// ## Returns
+/// Ordered `[SignedAxisStep]`, or `#none` on cycles or oblique cones. Picks the next unblocked axis when
+/// active dependences remain (`#none` if oblique/cyclic).
+local pick_next_schedule_axis(
+  dims: int,
+  deps: [[int]],
+  active: [int],
+  used: [bool],
+  must_precede: [(int, int)],
+) -> (int, bool) | #none = if active.len == 0 {
+  ax = loop a {
+    initial .f = -1;
+    while a < dims && f < 0;
+    if can_pick_axis(a, used, must_precede) {
+      f' = a;
+    };
+  }.f;
+  if ax >= 0 then (ax, false) else #none
+} else {
+  match pick_resolving_axis(dims, deps, active, used, must_precede) {
+    #none -> {
+      unb = loop ax {
+        initial .f = -1;
+        while ax < dims && f < 0;
+        if can_pick_axis(ax, used, must_precede) {
+          all_z = loop k {
+            initial .z = true;
+            while z && k < active.len;
+            d: [int] = deps[active[k] else #outOfBounds -> 0] else #outOfBounds -> [];
+            z' = (d[ax] else #outOfBounds -> 1) == 0;
+          }.z;
+          has_out = loop k {
+            initial .h = false;
+            while !h && k < must_precede.len;
+            (a, _) = must_precede[k] else #outOfBounds -> (-1, -1);
+            h' = a == ax;
+          }.h;
+          if all_z && has_out {
+            f' = ax;
+          };
+        };
+      }.f;
+      if unb >= 0 then (unb, false) else #none
+    },
+    hit -> hit,
+  }
+};
+
+/// Computes a signed lexicographic axis schedule for [deps] under precedence constraints.
+solve_signed_axis_schedule(dims: int, deps: [[int]], must_precede: [(int, int)]) -> [SignedAxisStep] | #none {
+  invalid = dims <= 0
+    || loop i {
+      initial .bad = false;
+      while !bad && i < deps.len;
+      d: [int] = deps[i] else #outOfBounds -> [];
+      az = loop j {
+        initial .z = true;
+        while z && j < d.len;
+        z' = (d[j] else #outOfBounds -> 1) == 0;
+      }.z;
+      bad' = d.len != dims || az;
+    }.bad;
+  if invalid { #none } else {
+    used0 = loop i {
+      initial .u: [bool] = [];
+      while i < dims;
+      u' = u.push(false);
+    }.u;
+    act0 = loop i {
+      initial .a: [int] = [];
+      while i < deps.len;
+      a' = a.push(i);
+    }.a;
+    res = loop {
+      initial used = used0;
+      initial active = act0;
+      initial .out: [SignedAxisStep] = [];
+      initial .ok = true;
+      while ok && out.len < dims;
+      match pick_next_schedule_axis(dims, deps, active, used, must_precede) {
+        #none -> {
+          ok' = false;
+        },
+        (ax, descending) -> {
+          used' = set_bool(used, ax, true);
+          out' = out.push(SignedAxisStep(axis: ax, descending:));
+          active' = loop k {
+            initial .na: [int] = [];
+            while k < active.len;
+            idx = active[k] else #outOfBounds -> 0;
+            d: [int] = deps[idx] else #outOfBounds -> [];
+            na' = if (d[ax] else #outOfBounds -> 1) == 0 then na.push(idx) else na;
+          }.na;
+        },
+      };
+    };
+    if res.ok then res.out else #none
+  }
+}

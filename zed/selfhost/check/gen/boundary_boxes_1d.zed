@@ -1,0 +1,387 @@
+//! 1D active-heap self/bipartite sweeps and `$O(n \log n)` sorting helpers split from
+//! `check.gen.boundary_boxes`.
+//!
+//! Mirrors: crates/zed-check/src/gen/boundary_boxes.rs
+
+import check.gen.boundary_types.{MultiDimBoundary};
+
+/// Reads inclusive `(lo, hi)` of `boxes[idx]` along [axis].
+///
+/// ## Params
+/// - [boxes]: Multi-dimensional boundary boxes.
+/// - [idx]: Box index.
+/// - [axis]: Axis index.
+///
+/// ## Returns
+/// `(lo, hi)` pair.
+box_axis(boxes: [MultiDimBoundary], idx: int, axis: int) -> (int, int) = match boxes[idx] {
+  #outOfBounds -> (1, 0),
+  b -> b.box_bounds[axis] else #outOfBounds -> (1, 0),
+};
+
+/// Records normalized ordered pair `(min(a,b), max(a,b))` if unseen.
+///
+/// ## Params
+/// - [seen]: Seen ordered pair set.
+/// - [pairs]: Accumulated pair list.
+/// - [a]: First box index.
+/// - [b]: Second box index.
+///
+/// ## Returns
+/// `(seen, pairs)`.
+record_pair(seen: Set((int, int)), pairs: [(int, int)], a: int, b: int) -> (
+  Set((int, int)),
+  [(int, int)],
+) = if a == b { (seen, pairs) } else {
+  ord = if a < b then (a, b) else (b, a);
+  if seen.contains(ord) { (seen, pairs) } else { (seen.insert(ord), pairs.push(ord)) }
+};
+
+/// Binary min-heap push on `(hi, idx)` tuples (`RC=1` safe).
+local heap_push(heap: [(int, int)], item: (int, int)) -> [(int, int)] {
+  ep: [(int, int)] = [];
+  h0: [(int, int)] = heap.push(item);
+  loop {
+    initial .h: [(int, int)] = h0;
+    initial idx = h0.len - 1;
+    while idx > 0;
+    p = (idx - 1) div 2;
+    pv = h[p] else #outOfBounds -> (0, 0);
+    cv = h[idx] else #outOfBounds -> (0, 0);
+    (ph, pi) = pv;
+    (ch, ci) = cv;
+    if ch < ph || ch == ph && ci < pi {
+      h1: [(int, int)] = if idx >= 0 && idx < h.len then (h.set(idx, pv) else #outOfBounds -> ep) else h;
+      h' = if p >= 0 && p < h1.len then (h1.set(p, cv) else #outOfBounds -> ep) else h1;
+      idx' = p;
+    } else {
+      idx' = 0;
+    };
+  }.h
+}
+
+/// Binary min-heap pop on `(hi, idx)` tuples (`RC=1` safe).
+local heap_pop(heap: [(int, int)]) -> [(int, int)] {
+  ep: [(int, int)] = [];
+  (rest, last) = heap.pop() else #empty -> (ep, (0, 0));
+  if rest.len == 0 { [] } else {
+    h0: [(int, int)] = rest.set(0, last) else #outOfBounds -> ep;
+    n = h0.len;
+    loop {
+      initial .h: [(int, int)] = h0;
+      initial idx = 0;
+      initial done = false;
+      while !done;
+      l = idx * 2 + 1;
+      if l >= n {
+        done' = true;
+      } else {
+        r = l + 1;
+        lv = h[l] else #outOfBounds -> (0, 0);
+        rv = if r < n then (h[r] else #outOfBounds -> (0, 0)) else lv;
+        (lh, li) = lv;
+        (rh, ri) = rv;
+        sm = if r < n && (rh < lh || rh == lh && ri < li) then r else l;
+        sv = h[sm] else #outOfBounds -> (0, 0);
+        cv = h[idx] else #outOfBounds -> (0, 0);
+        (sh, si) = sv;
+        (ch, ci) = cv;
+        if sh < ch || sh == ch && si < ci {
+          h1: [(int, int)] = if idx >= 0 && idx < h.len then (h.set(idx, sv) else #outOfBounds -> ep) else h;
+          h' = if sm >= 0 && sm < h1.len then (h1.set(sm, cv) else #outOfBounds -> ep) else h1;
+          idx' = sm;
+        } else {
+          done' = true;
+        };
+      };
+    }.h
+  }
+}
+
+/// Sorts box indices by `(lo, hi)` along [axis] via iterative `$O(n \log n)` merge sort.
+local sort_ids_by_axis(boxes: [MultiDimBoundary], ids: [int], axis: int) -> [int] {
+  n = ids.len;
+  if n <= 1 { ids } else {
+    loop {
+      initial .cur = ids;
+      initial w = 1;
+      while w < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [int] = [];
+        while start < n;
+        mid = min(start + w, n);
+        end = min(start + w * 2, n);
+        out' = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> 0);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> 0);
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> 0;
+            bj = cur[j] else #outOfBounds -> 0;
+            (al, ah) = box_axis(boxes, ai, axis);
+            (bl, bh) = box_axis(boxes, bj, axis);
+            if al < bl || al == bl && ah <= bh {
+              acc' = acc.push(ai);
+              i' = i + 1;
+            } else {
+              acc' = acc.push(bj);
+              j' = j + 1;
+            };
+          };
+        }.acc;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// 1D active-heap self sweep along [axis].
+///
+/// ## Params
+/// - [boxes]: Boundary boxes.
+/// - [ids0]: Candidate box indices.
+/// - [axis]: Sweep axis.
+/// - [seen]: Seen pair set.
+/// - [pairs]: Accumulated colliding pairs.
+///
+/// ## Returns
+/// `(seen, pairs)`.
+sweep_1d_self(
+  boxes: [MultiDimBoundary],
+  ids0: [int],
+  axis: int,
+  seen: Set((int, int)),
+  pairs: [(int, int)],
+) -> (Set((int, int)), [(int, int)]) {
+  ids = sort_ids_by_axis(boxes, ids0, axis);
+  res = loop i {
+    initial .s = seen;
+    initial .p = pairs;
+    initial active: [(int, int)] = [];
+    while i < ids.len;
+    idx = ids[i] else #outOfBounds -> 0;
+    (lo, hi) = box_axis(boxes, idx, axis);
+    act1 = loop {
+      initial .a = active;
+      initial done = false;
+      while !done && a.len > 0;
+      (top_hi, _) = a[0] else #outOfBounds -> (lo, 0);
+      if top_hi < lo {
+        a' = heap_pop(a);
+      } else {
+        done' = true;
+      };
+    }.a;
+    rec = loop j {
+      initial .ss = s;
+      initial .pp = p;
+      while j < act1.len;
+      (_, prev) = act1[j] else #outOfBounds -> (0, idx);
+      (ss1, pp1) = record_pair(ss, pp, prev, idx);
+      ss' = ss1;
+      pp' = pp1;
+    };
+    s' = rec.ss;
+    p' = rec.pp;
+    active' = heap_push(act1, (hi, idx));
+  };
+  (res.s, res.p)
+}
+
+/// Sorts bipartite 1D sweep events `(lo, side, hi, idx)` in `$O(n \log n)`.
+local sort_bip_events(ev: [(int, int, int, int)]) -> [(int, int, int, int)] {
+  n = ev.len;
+  if n <= 1 { ev } else {
+    loop {
+      initial .cur = ev;
+      initial w = 1;
+      while w < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [(int, int, int, int)] = [];
+        while start < n;
+        mid = min(start + w, n);
+        end = min(start + w * 2, n);
+        out' = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> (0, 0, 0, 0));
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> (0, 0, 0, 0));
+            i' = i + 1;
+          } else {
+            ei = cur[i] else #outOfBounds -> (0, 0, 0, 0);
+            ej = cur[j] else #outOfBounds -> (0, 0, 0, 0);
+            (il, is_, _, _) = ei;
+            (jl, js_, _, _) = ej;
+            if il < jl || il == jl && is_ <= js_ {
+              acc' = acc.push(ei);
+              i' = i + 1;
+            } else {
+              acc' = acc.push(ej);
+              j' = j + 1;
+            };
+          };
+        }.acc;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// 1D active-heap bipartite sweep along [axis].
+///
+/// ## Params
+/// - [boxes]: Boundary boxes.
+/// - [left]: Left box indices.
+/// - [right]: Right box indices.
+/// - [axis]: Sweep axis.
+/// - [seen]: Seen pair set.
+/// - [pairs]: Accumulated colliding pairs.
+///
+/// ## Returns
+/// `(seen, pairs)`. Pops expired `(hi, idx)` entries (`hi < lo`) from active min-heap [heap].
+local pop_expired(heap: [(int, int)], lo: int) -> [(int, int)] = loop {
+  initial .a = heap;
+  initial done = false;
+  while !done && a.len > 0;
+  (top_hi, _) = a[0] else #outOfBounds -> (lo, 0);
+  if top_hi < lo {
+    a' = heap_pop(a);
+  } else {
+    done' = true;
+  };
+}.a;
+
+/// Performs 1D bipartite sweep between [left] and [right] on [axis].
+sweep_1d_bipartite(
+  boxes: [MultiDimBoundary],
+  left: [int],
+  right: [int],
+  axis: int,
+  seen: Set((int, int)),
+  pairs: [(int, int)],
+) -> (Set((int, int)), [(int, int)]) {
+  ev0 = loop i {
+    initial .out: [(int, int, int, int)] = [];
+    while i < left.len;
+    idx = left[i] else #outOfBounds -> 0;
+    (lo, hi) = box_axis(boxes, idx, axis);
+    out' = out.push((lo, 0, hi, idx));
+  }.out;
+  ev1 = loop i {
+    initial .out = ev0;
+    while i < right.len;
+    idx = right[i] else #outOfBounds -> 0;
+    (lo, hi) = box_axis(boxes, idx, axis);
+    out' = out.push((lo, 1, hi, idx));
+  }.out;
+  events = sort_bip_events(ev1);
+  res = loop i {
+    initial .s = seen;
+    initial .p = pairs;
+    initial act_l: [(int, int)] = [];
+    initial act_r: [(int, int)] = [];
+    while i < events.len;
+    (lo, side, hi, idx) = events[i] else #outOfBounds -> (0, 0, 0, 0);
+    al1 = pop_expired(act_l, lo);
+    ar1 = pop_expired(act_r, lo);
+    if side == 0 {
+      rec = loop j {
+        initial .ss = s;
+        initial .pp = p;
+        while j < ar1.len;
+        (_, r_id) = ar1[j] else #outOfBounds -> (0, idx);
+        (ss1, pp1) = record_pair(ss, pp, idx, r_id);
+        ss' = ss1;
+        pp' = pp1;
+      };
+      s' = rec.ss;
+      p' = rec.pp;
+      act_l' = heap_push(al1, (hi, idx));
+      act_r' = ar1;
+    } else {
+      rec = loop j {
+        initial .ss = s;
+        initial .pp = p;
+        while j < al1.len;
+        (_, l_id) = al1[j] else #outOfBounds -> (0, idx);
+        (ss1, pp1) = record_pair(ss, pp, l_id, idx);
+        ss' = ss1;
+        pp' = pp1;
+      };
+      s' = rec.ss;
+      p' = rec.pp;
+      act_l' = al1;
+      act_r' = heap_push(ar1, (hi, idx));
+    };
+  };
+  (res.s, res.p)
+}
+
+/// Sorts collision pairs by `(second_idx, first_idx)` in `$O(n \log n)`.
+///
+/// ## Params
+/// - [ps]: Unsorted pairs.
+///
+/// ## Returns
+/// Sorted pairs.
+sort_pairs_by_second(ps: [(int, int)]) -> [(int, int)] {
+  n = ps.len;
+  if n <= 1 { ps } else {
+    loop {
+      initial .cur = ps;
+      initial w = 1;
+      while w < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [(int, int)] = [];
+        while start < n;
+        mid = min(start + w, n);
+        end = min(start + w * 2, n);
+        out' = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> (0, 0));
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> (0, 0));
+            i' = i + 1;
+          } else {
+            (a1, b1) = cur[i] else #outOfBounds -> (0, 0);
+            (a2, b2) = cur[j] else #outOfBounds -> (0, 0);
+            if b1 < b2 || b1 == b2 && a1 <= a2 {
+              acc' = acc.push((a1, b1));
+              i' = i + 1;
+            } else {
+              acc' = acc.push((a2, b2));
+              j' = j + 1;
+            };
+          };
+        }.acc;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      w' = w * 2;
+    }.cur
+  }
+}

@@ -1,0 +1,147 @@
+//! Pure-Zed probe exercising `gen` boundary coverage, Zomorodian-Edelsbrunner multi-dim box collisions,
+//! symbolic UTVPI `#assertEmpty`, hyperplane wavefront simplex, `$O(w \log w)` piecewise disjointness, break
+//! checkpoints, and single-write lattice.
+//!
+//! Mirrors: crates/zed-check/src/gen.rs
+
+import check.gen.boundary.{
+  boundary_check_multi_dim_collisions,
+  check_1d_boundary_collisions,
+  check_1d_boundary_coverage,
+  check_multi_dim_boundaries,
+};
+
+import check.gen.boundary_sym.{SymBoundaryBox, SymReadDemand, check_sym_read_obligation};
+
+import check.gen.boundary_types.{
+  Boundary1D,
+  ExclusiveArm,
+  MultiDimBoundary,
+  MultiDimRead,
+  SelfRead1D,
+  SymAxisInterval,
+  SymEndpoint,
+  sym_ep_const,
+};
+
+import check.gen.checkpoint.{BindingNodeInput, BreakDagInput, BreakNodeInput, compute_break_checkpoints};
+
+import check.gen.disjoint.{PiecewiseWriter, check_piecewise_disjointness, check_piecewise_disjointness_paths};
+
+import check.gen.hyperplane.{solve_hyperplane_wavefront, solve_signed_axis_schedule, verify_normal};
+
+import check.gen.single_write.lattice.{next_write_state};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+/// Probes 1D boundaries, multi-dim boxes, and symbolic UTVPI `#assertEmpty` coverage.
+///
+/// ## Returns
+/// Bitmask (`15` when all 4 assertions pass).
+probe_gen_boundaries() -> int {
+  sp = span_synthetic();
+  c1 = check_1d_boundary_collisions([Boundary1D(lo: 0, hi: 2, span: sp), Boundary1D(lo: 2, hi: 4, span: sp)]);
+  cov = check_1d_boundary_coverage(
+    [Boundary1D(lo: -2, hi: -1, span: sp)],
+    [SelfRead1D(lo: -3, hi: -1, span: sp, reason: #explicitRead)],
+  );
+  ok1 = c1.len == 1 && cov.uncovered.len == 1;
+  mb = [
+    MultiDimBoundary(box_bounds: [(0, 2), (0, 2)], span: sp),
+    MultiDimBoundary(box_bounds: [(2, 4), (1, 3)], span: sp),
+  ];
+  ok2 = boundary_check_multi_dim_collisions(mb).len == 1;
+  obs = check_multi_dim_boundaries(
+    [MultiDimBoundary(box_bounds: [(0, 0), (0, 4)], span: sp)],
+    [MultiDimRead(domain: [(1, 4), (0, 4)], offsets: [-1, 0], span: sp)],
+  );
+  ok3 = obs.len == 1 && match obs[0] { #outOfBounds -> false, ob -> ob.discharged };
+  n_sym = SymId(raw: 1);
+  dom = [SymAxisInterval(lo: sym_ep_const(1), hi: SymEndpoint(sym: n_sym, off: 0))];
+  tgt = [SymAxisInterval(lo: sym_ep_const(0), hi: SymEndpoint(sym: n_sym, off: -1))];
+  bnd = [SymBoundaryBox(axes: [SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0))], span: sp)];
+  sob = check_sym_read_obligation(bnd, [], SymReadDemand(domain: dom, target: tgt, span: sp));
+  ok4 = sob.discharged;
+  (if ok1 then 1 else 0) + (if ok2 then 2 else 0) + (if ok3 then 4 else 0) + (if ok4 then 8 else 0)
+}
+
+/// Probes hyperplane wavefront solver, signed-axis schedule, piecewise disjointness, checkpoints, and
+/// single-write lattice.
+///
+/// ## Returns
+/// Bitmask (`31` when all 5 assertions pass).
+probe_gen_wavefront_disjoint_and_lattice() -> int {
+  sp = span_synthetic();
+  wf_ok = match solve_hyperplane_wavefront(3, [[1, -1, 0], [0, 1, -1], [0, 0, 1]]) {
+    #acyclic(w) -> verify_normal(w.normal, [[1, -1, 0], [0, 1, -1], [0, 0, 1]]),
+    _ -> false,
+  };
+  cyc_ok = match solve_hyperplane_wavefront(2, [[1, -1], [-1, 1]]) { #infeasible(_) -> true, _ -> false };
+  sched_ok = match solve_signed_axis_schedule(2, [[0, 1], [1, 0]], [(0, 1)]) {
+    #none -> false,
+    xs -> xs.len == 2,
+  };
+  ok1 = wf_ok && cyc_ok && sched_ok;
+  d_res = check_piecewise_disjointness(
+    [#residue(2, 0, 0, 10, sp, #none), #residue(2, 1, 0, 10, sp, #none)],
+    false,
+  );
+  d_crt = check_piecewise_disjointness(
+    [#residue(2, 1, 0, 12, sp, #none), #residue(3, 2, 0, 12, sp, #none)],
+    false,
+  );
+  ok2 = match d_res { #disjoint -> true, _ -> false }
+    && match d_crt { #collision(cs) -> cs.len >= 1, _ -> false };
+  w_a = PiecewiseWriter(
+    domain: #interval(0, 5, sp, #none),
+    branch_path: [ExclusiveArm(branch_id: 1, arm_idx: 0)],
+  );
+  w_b = PiecewiseWriter(
+    domain: #interval(0, 5, sp, #none),
+    branch_path: [ExclusiveArm(branch_id: 1, arm_idx: 1)],
+  );
+  ok3 = match check_piecewise_disjointness_paths([w_a, w_b], false) { #disjoint -> true, _ -> false };
+  dag = BreakDagInput(
+    breaks: [
+      BreakNodeInput(
+        stmt: 1,
+        span: sp,
+        direct_reach_bindings: [0],
+        direct_break_deps: [],
+        cond_bindings: [],
+        direct_reads_primed: false,
+      ),
+    ],
+    bindings: [
+      BindingNodeInput(
+        name: SymId(raw: 1),
+        stmt: 0,
+        deps: [],
+        reads_gen_or_frames: false,
+        reads_primed: false,
+      ),
+    ],
+  );
+  cp = compute_break_checkpoints(dag);
+  ok4 = cp.break_levels.len == 1 && cp.acyclic;
+  ok5 = match next_write_state(#none, SymId(raw: 1), sp, 1, #sequential) {
+    #none -> false,
+    (st1, wit1) -> match wit1 {
+      #none -> match next_write_state(st1, SymId(raw: 1), sp, 2, #sequential) {
+        #none -> false,
+        (st2, wit2) -> {
+          _ = match st2 { #writtenOnce(_) -> 1, #conflict(_) -> 2 };
+          match wit2 { #none -> false, _ -> true }
+        },
+      },
+      _ -> false,
+    },
+  };
+  (if ok1 then 1 else 0)
+    + (if ok2 then 2 else 0)
+    + (if ok3 then 4 else 0)
+    + (if ok4 then 8 else 0)
+    + (if ok5 then 16 else 0)
+}

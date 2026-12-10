@@ -1,0 +1,287 @@
+//! Carrier classification, `ScanFSM` finite state-space cardinality counting, and pure bare-atom state-set
+//! recognition (`R3-02b2`). Accumulator widening lives in `check.scan.carrier_widen`.
+//!
+//! Mirrors: crates/zed-check/src/scan/carrier.rs
+
+import domains.finite_set.{fs_len};
+
+import domains.interval.{iv_as_singleton};
+
+import domains.product.{IntDomain, idom_contains};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops_union.{arena_union};
+
+import zir.scan_types.{ScanScalarCarrier, scan_scalar_carrier_tag};
+
+import zir.scan_validate_types.{MAX_FSM_STATES};
+
+/// Worklist step for iterative [finite_state_cardinality].
+local type CardStep = #visit(TypeId) | #sum(int) | #prod(int);
+
+/// Maps a pure semantic `TypeId` to its ZIR `ScanScalarCarrier`, if scalar/collection.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Pure type handle.
+///
+/// ## Returns
+/// Matching `ScanScalarCarrier`, or `#none`.
+scalar_carrier_of_type(arena: TypeArena, ty: TypeId) -> ScanScalarCarrier | #none {
+  et: [TypeId] = [];
+  st = loop {
+    initial stack: [TypeId] = [ty];
+    initial .found: ScanScalarCarrier | #none = #none;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, cur) = stack.pop() else #empty -> (et, arena.never);
+    match arena_get(arena, cur) {
+      #union(members) -> if members.len == 0 {
+        ok' = false;
+        stack' = srest;
+      } else {
+        stack' = srest.concat(members);
+      },
+      node -> {
+        stack' = srest;
+        c: ScanScalarCarrier | #none = match node {
+          #int(_) -> #int,
+          #rat -> #rat,
+          #bool -> #bool,
+          #boolLit(_) -> #bool,
+          #float(fd) -> match fd.kind { #f64 -> #f64, #f32 -> #f32, _ -> #none },
+          #utf8String -> #str,
+          #bytes -> #bytes,
+          #array(_, _) -> #array,
+          _ -> #none,
+        };
+        match (c, found) {
+          (#none, _) -> {
+            ok' = false;
+          },
+          (nc, #none) -> {
+            found' = nc;
+          },
+          (nc, prev) -> if scan_scalar_carrier_tag(nc) != scan_scalar_carrier_tag(prev) {
+            ok' = false;
+          },
+        };
+      },
+    };
+  };
+  if st.ok then st.found else #none
+}
+
+/// Counts exact integer members of [dom] when `1 <= |dom| <= MAX_FSM_STATES`.
+local int_domain_cardinality(dom: IntDomain) -> int | #none = match dom.finite {
+  #some(set) -> {
+    n = fs_len(set);
+    if n >= 1 && n <= MAX_FSM_STATES then n else #none
+  },
+  #none -> match dom.interval {
+    #range(#finite(lo), #finite(hi)) -> if hi - lo + 1 > MAX_FSM_STATES || hi < lo { #none } else {
+      n = loop {
+        initial cur = lo;
+        initial .cnt = 0;
+        while cur <= hi;
+        if idom_contains(dom, cur) {
+          cnt' = cnt + 1;
+        };
+        cur' = cur + 1;
+      }.cnt;
+      if n >= 1 && n <= MAX_FSM_STATES then n else #none
+    },
+    _ -> #none,
+  },
+};
+
+/// Pops [n] counts from [counts] and combines them by sum (`is_prod == false`) or product.
+local reduce_counts(counts: [int], n: int, is_prod: bool) -> ([int], int) {
+  ei: [int] = [];
+  st = loop i {
+    initial .cs = counts;
+    initial .acc = if is_prod then 1 else 0;
+    while i < n && cs.len > 0;
+    (rest, v) = cs.pop() else #empty -> (ei, 0);
+    cs' = rest;
+    next_acc = if is_prod then acc * v else acc + v;
+    acc' = if next_acc > MAX_FSM_STATES + 1 then MAX_FSM_STATES + 1 else next_acc;
+  };
+  (st.cs, st.acc)
+}
+
+/// Pushes `#visit(m)` in reverse order onto [work].
+local push_card_rev(work: [CardStep], items: [TypeId], def_id: TypeId) -> [CardStep] = loop i {
+  initial .acc = work;
+  while i < items.len;
+  acc' = acc.push(#visit(items[items.len - 1 - i] else #outOfBounds -> def_id));
+}.acc;
+
+/// Expands one `#visit(tid)` node during [finite_state_cardinality].
+local step_card_visit(arena: TypeArena, tid: TypeId, wrest: [CardStep], counts: [int]) -> (
+  [CardStep],
+  [int],
+  bool,
+) = match arena_get(arena, tid) {
+  #unit -> (wrest, counts.push(1), true),
+  #boolLit(_) -> (wrest, counts.push(1), true),
+  #atom(_) -> (wrest, counts.push(1), true),
+  #bool -> (wrest, counts.push(2), true),
+  #int(dom) -> match int_domain_cardinality(dom) {
+    #none -> (wrest, counts, false),
+    c -> (wrest, counts.push(c), true),
+  },
+  #union(ms) -> if ms.len == 0 { (wrest, counts, false) } else {
+    (push_card_rev(wrest.push(#sum(ms.len)), ms, arena.never), counts, true)
+  },
+  #tuple(es) -> if es.len == 0 { (wrest, counts, false) } else {
+    (push_card_rev(wrest.push(#prod(es.len)), es, arena.never), counts, true)
+  },
+  #record(rec) -> if rec.open || rec.fields.len == 0 { (wrest, counts, false) } else {
+    ftys = loop k {
+      initial .out: [TypeId] = [];
+      while k < rec.fields.len;
+      out' = out.push(match rec.fields[k] { #outOfBounds -> arena.never, f -> f.ty });
+    }.out;
+    (push_card_rev(wrest.push(#prod(ftys.len)), ftys, arena.never), counts, true)
+  },
+  _ -> (wrest, counts, false),
+};
+
+/// Computes exact finite state-space cardinality `|S|` for `ScanFSM` lifting (`1 <= |S| <= 64`).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [root]: Accumulator state `TypeId`.
+///
+/// ## Returns
+/// Exact cardinality in `1..=64`, or `#none` when infinite, empty, open, or `> 64`.
+finite_state_cardinality(arena: TypeArena, root: TypeId) -> int | #none {
+  ew: [CardStep] = [];
+  res = loop {
+    initial work: [CardStep] = [#visit(root)];
+    initial .counts: [int] = [];
+    initial .ok = true;
+    while ok && work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ew, #sum(0));
+    match step {
+      #sum(n) -> {
+        (c1, total) = reduce_counts(counts, n, false);
+        work' = wrest;
+        if total > MAX_FSM_STATES {
+          ok' = false;
+        } else {
+          counts' = c1.push(total);
+        };
+      },
+      #prod(n) -> {
+        (c1, prod) = reduce_counts(counts, n, true);
+        work' = wrest;
+        if prod > MAX_FSM_STATES {
+          ok' = false;
+        } else {
+          counts' = c1.push(prod);
+        };
+      },
+      #visit(tid) -> {
+        (nw, nc, nok) = step_card_visit(arena, tid, wrest, counts);
+        work' = nw;
+        counts' = nc;
+        ok' = nok;
+      },
+    };
+  };
+  if !res.ok || res.counts.len == 0 { #none } else {
+    tot = res.counts[res.counts.len - 1] else #outOfBounds -> 0;
+    if tot >= 1 && tot <= MAX_FSM_STATES then tot else #none
+  }
+}
+
+/// Returns `true` iff [root] is a closed finite union of bare atoms (`#a` or `#a | #b`) with `1..=64` arms.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [root]: Candidate type.
+///
+/// ## Returns
+/// `true` iff pure finite bare-atom set.
+is_pure_bare_atom_set(arena: TypeArena, root: TypeId) -> bool {
+  et: [TypeId] = [];
+  st = loop {
+    initial stack: [TypeId] = [root];
+    initial .cnt = 0;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (srest, tid) = stack.pop() else #empty -> (et, arena.never);
+    match arena_get(arena, tid) {
+      #atom(_) -> {
+        stack' = srest;
+        if cnt + 1 > MAX_FSM_STATES {
+          ok' = false;
+        } else {
+          cnt' = cnt + 1;
+        };
+      },
+      #union(ms) -> if ms.len == 0 {
+        stack' = srest;
+        ok' = false;
+      } else {
+        stack' = srest.concat(ms);
+      },
+      _ -> {
+        stack' = srest;
+        ok' = false;
+      },
+    };
+  };
+  st.ok && st.cnt >= 1
+}
+
+/// Returns `true` iff [dom] contains exactly one integer value.
+///
+/// ## Params
+/// - [dom]: Reduced `IntDomain`.
+///
+/// ## Returns
+/// `true` iff singleton.
+is_int_singleton(dom: IntDomain) -> bool = match dom.finite {
+  #some(set) -> fs_len(set) == 1,
+  #none -> match iv_as_singleton(dom.interval) { #none -> false, _ -> true },
+};
+
+/// Collects pure bare-atom state types embedded in [acc_ty] (at root, tuple slots, or record fields).
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [acc_ty]: Accumulator state type.
+///
+/// ## Returns
+/// Pair `(updated_arena, allowed_atoms_or_none)`.
+allowed_fsm_atoms_of_acc(arena: TypeArena, acc_ty: TypeId) -> (TypeArena, TypeId | #none) {
+  if is_pure_bare_atom_set(arena, acc_ty) { (arena, acc_ty) } else {
+    parts: [TypeId] = match arena_get(arena, acc_ty) {
+      #tuple(elems) -> loop i {
+        initial .out: [TypeId] = [];
+        while i < elems.len;
+        e = elems[i] else #outOfBounds -> arena.never;
+        if is_pure_bare_atom_set(arena, e) {
+          out' = out.push(e);
+        };
+      }.out,
+      #record(rec) -> loop i {
+        initial .out: [TypeId] = [];
+        while i < rec.fields.len;
+        ft = match rec.fields[i] { #outOfBounds -> arena.never, f -> f.ty };
+        if is_pure_bare_atom_set(arena, ft) {
+          out' = out.push(ft);
+        };
+      }.out,
+      _ -> [],
+    };
+    if parts.len == 0 { (arena, #none) } else {
+      ru = arena_union(arena, parts);
+      (ru.arena, ru.id)
+    }
+  }
+}

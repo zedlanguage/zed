@@ -1,0 +1,303 @@
+//! Normalized collection shape extraction, atom wrapping/splitting, and array-length preservation helpers
+//! shared by Shard 3 join, scan, and recursive-fold checkers (`zed/selfhost/check/s3_core/coll_shape.zed`).
+//!
+//! Bridges `crates/zed-check/src/remap.rs` (`CollShape`, `join_morphism_union`, `extract_collection_shape`,
+//! `wrap_atoms`) and `crates/zed-check/src/order/check_helpers.rs` (`array_len_bounds`).
+//!
+//! Mirrors: crates/zed-check/src/record.rs
+
+import domains.bound.{Bound};
+
+import domains.interval.{Interval, iv_as_singleton, iv_at_least, iv_closed};
+
+import domains.product.{IntDomain};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_array_len, arena_bounded_morphism, arena_int_interval};
+
+import types.arena_node.{ArenaId, TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Normalized collection/morphism shape extracted from a receiver type.
+///
+/// ## Fields
+/// - [guarantee]: Statically guaranteed present key domain `L`.
+/// - [permission]: Statically permitted key domain `U`.
+/// - [val]: Entry value type `V`.
+/// - [finite]: Whether the key domain is statically guaranteed finite.
+/// - [is_array]: `true` when receiver is a contiguous `[T]` array.
+/// - [is_set]: `true` when receiver is a `Set(T)` self-map.
+struct CollShape {
+  guarantee: TypeId,
+  permission: TypeId,
+  val: TypeId,
+  finite: bool,
+  is_array: bool,
+  is_set: bool,
+}
+
+/// Output of [extract_collection_shape] threading the updated `TypeArena`.
+///
+/// ## Fields
+/// - [arena]: Updated `TypeArena`.
+/// - [shape]: Extracted [CollShape], or `#none` when not a collection type.
+struct CollShapeOut { arena: TypeArena, shape: CollShape | #none }
+
+/// Joins a union of bounded morphisms into a single sound bounded morphism
+/// `(inter(L_i) .. union(U_i)) -> union(V_i)`.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [ty]: Candidate union type.
+///
+/// ## Returns
+/// Updated `TypeArena` and joined morphism `TypeId` (or `#none` when not a morphism union).
+join_morphism_union(arena: TypeArena, ty: TypeId) -> (TypeArena, TypeId | #none) = match arena_get(
+  arena,
+  ty,
+) {
+  #union(members) -> if members.len == 0 { (arena, #none) } else {
+    st = loop i {
+      initial .gs: [TypeId] = [];
+      initial .ps: [TypeId] = [];
+      initial .vs: [TypeId] = [];
+      initial .fin = true;
+      initial .ok = true;
+      while ok && i < members.len;
+      m = members[i] else #outOfBounds -> arena.never;
+      match arena_get(arena, m) {
+        #morphism(g, p, v, f) -> {
+          gs' = gs.push(g);
+          ps' = ps.push(p);
+          vs' = vs.push(v);
+          fin' = fin && f;
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+    if !st.ok { (arena, #none) } else {
+      r1 = arena_inter(arena, st.gs);
+      r2 = arena_union(r1.arena, st.ps);
+      r3 = arena_union(r2.arena, st.vs);
+      r4 = arena_bounded_morphism(r3.arena, r1.id, r2.id, r3.id, st.fin);
+      (r4.arena, r4.id)
+    }
+  },
+  _ -> (arena, #none),
+};
+
+/// Extracts array bounds for `extract_collection_shape`.
+local extract_array_shape(arena: TypeArena, elem: TypeId, len_opt: IntDomain | #none) -> CollShapeOut {
+  sing: int | #none = match len_opt { #none -> #none, dom -> iv_as_singleton(dom.interval) };
+  match sing {
+    #none -> {
+      r = arena_int_interval(arena, iv_at_least(0));
+      CollShapeOut(
+        arena: r.arena,
+        shape: CollShape(
+          guarantee: r.arena.never,
+          permission: r.id,
+          val: elem,
+          finite: true,
+          is_array: true,
+          is_set: false,
+        ),
+      )
+    },
+    n -> if n == 0 {
+      CollShapeOut(
+        arena:,
+        shape: CollShape(
+          guarantee: arena.never,
+          permission: arena.never,
+          val: elem,
+          finite: true,
+          is_array: true,
+          is_set: false,
+        ),
+      )
+    } else if n > 0 {
+      r = arena_int_interval(arena, iv_closed(#finite(v: 0), #finite(v: n - 1)));
+      CollShapeOut(
+        arena: r.arena,
+        shape: CollShape(
+          guarantee: r.id,
+          permission: r.id,
+          val: elem,
+          finite: true,
+          is_array: true,
+          is_set: false,
+        ),
+      )
+    } else {
+      r = arena_int_interval(arena, iv_at_least(0));
+      CollShapeOut(
+        arena: r.arena,
+        shape: CollShape(
+          guarantee: r.arena.never,
+          permission: r.id,
+          val: elem,
+          finite: true,
+          is_array: true,
+          is_set: false,
+        ),
+      )
+    },
+  }
+}
+
+/// Extracts normalized morphism bounds `(L, U, V, finite)` from `Array`, `Map`/`Morphism`, `Set`, or `Range`.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [ty]: Pure collection receiver type.
+///
+/// ## Returns
+/// [CollShapeOut] containing updated arena and optional [CollShape].
+extract_collection_shape(arena: TypeArena, ty: TypeId) -> CollShapeOut {
+  (ar0, joined) = join_morphism_union(arena, ty);
+  norm = match joined { #none -> ty, j -> j };
+  match arena_get(ar0, norm) {
+    #morphism(g, p, v, finite) -> CollShapeOut(
+      arena: ar0,
+      shape: CollShape(guarantee: g, permission: p, val: v, finite:, is_array: false, is_set: false),
+    ),
+    #array(elem, len_opt) -> extract_array_shape(ar0, elem, len_opt),
+    #set(elem) -> CollShapeOut(
+      arena: ar0,
+      shape: CollShape(
+        guarantee: ar0.never,
+        permission: elem,
+        val: elem,
+        finite: true,
+        is_array: false,
+        is_set: true,
+      ),
+    ),
+    #range(elem, finite) -> CollShapeOut(
+      arena: ar0,
+      shape: CollShape(
+        guarantee: ar0.never,
+        permission: elem,
+        val: elem,
+        finite:,
+        is_array: false,
+        is_set: false,
+      ),
+    ),
+    _ -> CollShapeOut(arena: ar0, shape: #none),
+  }
+}
+
+/// Unions [core] with failure [atoms] when [atoms] is not `never`.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [core]: Core result type.
+/// - [atoms]: Bubbled failure atom union (`arena.never` if none).
+///
+/// ## Returns
+/// Updated `ArenaId`.
+wrap_atoms(arena: TypeArena, core: TypeId, atoms: TypeId) -> ArenaId = if type_id_eq(atoms, arena.never) {
+  ArenaId(arena:, id: core)
+} else { arena_union(arena, [core, atoms]) };
+
+/// Splits an argument type into `(updated_arena, atoms_ty, pure_ty)`.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [ty]: Argument type.
+///
+/// ## Returns
+/// Triple `(arena, atoms_ty, pure_ty)`.
+split_arg_atoms(arena: TypeArena, ty: TypeId) -> (TypeArena, TypeId, TypeId) {
+  a = extract_atoms(arena, ty);
+  p = without_atoms(a.arena, ty);
+  (p.arena, a.id, p.id)
+}
+
+/// Extracts `(min_len, max_len)` bounds of an array type when known.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Candidate array type.
+///
+/// ## Returns
+/// `(min_len, max_len | #none)`, or `#none` when [ty] is not an `#array`.
+array_len_bounds(arena: TypeArena, ty: TypeId) -> (int, int | #none) | #none = match arena_get(arena, ty) {
+  #array(_, len_opt) -> match len_opt {
+    #none -> (0, #none),
+    dom -> match dom.interval {
+      #empty -> (0, 0),
+      #range(lo, hi) -> {
+        min_l = match lo { #finite(v) -> if v < 0 then 0 else v, _ -> 0 };
+        max_l: int | #none = match hi { #finite(v) -> v, _ -> #none };
+        (min_l, max_l)
+      },
+    },
+  },
+  _ -> #none,
+};
+
+/// Builds `[out_elem]` preserving any length domain recorded on `#array` type [src_ty].
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [src_ty]: Source collection type.
+/// - [out_elem]: Output element type.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+preserve_array_len_type(arena: TypeArena, src_ty: TypeId, out_elem: TypeId) -> ArenaId = match arena_get(
+  arena,
+  src_ty,
+) {
+  #array(_, len_opt) -> match len_opt {
+    #none -> arena_array(arena, out_elem),
+    dom -> arena_array_len(arena, out_elem, dom),
+  },
+  _ -> arena_array(arena, out_elem),
+};
+
+/// Extracts `(receiver_opt, trailing_arg_exprs)` aligned with a call or method-call AST node.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [call_id]: Call or method-call expression handle.
+///
+/// ## Returns
+/// Pair `(receiver | #none, [ExprId | #none])`.
+extract_call_arg_exprs(ast: AstArena, call_id: ExprId) -> (
+  ExprId | #none,
+  [ExprId | #none],
+) = match arena_expr(ast, call_id) {
+  #methodCall(mc) -> {
+    rest = loop i {
+      initial .out: [ExprId | #none] = [];
+      while i < mc.args.len;
+      val = match mc.args[i] { #outOfBounds -> #none, a -> a.value };
+      out' = out.push(val);
+    }.out;
+    (mc.receiver, rest)
+  },
+  #call(c) -> {
+    rest = loop i {
+      initial .out: [ExprId | #none] = [];
+      while i < c.args.len;
+      val = match c.args[i] { #outOfBounds -> #none, a -> a.value };
+      out' = out.push(val);
+    }.out;
+    (#none, rest)
+  },
+  _ -> (#none, []),
+};

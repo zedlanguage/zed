@@ -1,0 +1,74 @@
+//! Iterative `O(V + E)` two-pass liveness solver for `UnusedGraph` (`design/03-05b §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/unused_val.rs
+
+import check.block_check.unused_val.collect.{ROOT_NODE, UnusedGraph};
+
+import ds.id.{fill_bools, set_bool};
+
+/// Drains iterative DFS reachability from [stack] respecting `decl_depth[v] >= min_depth`.
+local drain_reachable(
+  edges: [[int]],
+  decl_depth: [int],
+  min_depth: int,
+  live: [bool],
+  stack: [int],
+) -> [bool] {
+  ei: [int] = [];
+  loop {
+    initial .lv = live;
+    initial stk = stack;
+    while stk.len > 0;
+    (srest, u) = stk.pop() else #empty -> (ei, -1);
+    adj = edges[u] else #outOfBounds -> ei;
+    step = loop i {
+      initial .l2 = lv;
+      initial .st2 = srest;
+      while i < adj.len;
+      v = adj[i] else #outOfBounds -> -1;
+      if v >= 0 && v < l2.len && (decl_depth[v] else #outOfBounds -> 0) >= min_depth {
+        if !(l2[v] else #outOfBounds -> true) {
+          l2' = set_bool(l2, v, true);
+          st2' = st2.push(v);
+        };
+      };
+    };
+    lv' = step.l2;
+    stk' = step.st2;
+  }.lv
+}
+
+/// Computes live nodes in strictly `O(V + E)` iterative passes (global reachability from `ROOT_NODE` plus
+/// dead-scope-owner inner silencing).
+///
+/// ## Params
+/// - [g]: Completed `UnusedGraph`.
+///
+/// ## Returns
+/// Dense `[bool]` liveness table indexed by graph node ID.
+compute_liveness(g: UnusedGraph) -> [bool] {
+  live0 = set_bool(fill_bools(g.edges.len, false), ROOT_NODE, true);
+  live1 = drain_reachable(g.edges, g.decl_depth, 0, live0, [ROOT_NODE]);
+  ei: [int] = [];
+  loop i {
+    initial .lv = live1;
+    while i < g.scope_owners.len;
+    (owner, body_depth) = g.scope_owners[i] else #outOfBounds -> (-1, 0);
+    if owner >= 0 && !(lv[owner] else #outOfBounds -> true) {
+      adj = g.edges[owner] else #outOfBounds -> ei;
+      seed = loop k {
+        initial .l2 = lv;
+        initial .st: [int] = [];
+        while k < adj.len;
+        v = adj[k] else #outOfBounds -> -1;
+        if v >= 0 && v < l2.len && (g.decl_depth[v] else #outOfBounds -> 0) >= body_depth {
+          if !(l2[v] else #outOfBounds -> true) {
+            l2' = set_bool(l2, v, true);
+            st' = st.push(v);
+          };
+        };
+      };
+      lv' = drain_reachable(g.edges, g.decl_depth, body_depth, seed.l2, seed.st);
+    };
+  }.lv
+}

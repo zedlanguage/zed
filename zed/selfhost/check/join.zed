@@ -1,0 +1,124 @@
+//! Static typing, unified two-bound domain algebra (`design/04-01 §3.2`), n-way relational join plans,
+//! structural `diff` typing, range-algebra & interval overlap join domains, `OrderRelation` preservation, and
+//! structured diagnostics (`R3-02b2/join-3reg`).
+//!
+//! Mirrors: crates/zed-check/src/join.rs
+
+import check.join.check.{
+  CheckedJoinPlan,
+  JoinTable,
+  is_builtin_join_fn_name,
+  join_table_new,
+  named_binary_join_policy,
+  try_check_join_callee,
+  try_check_join_method,
+};
+
+import check.join.check_custom.{expected_join_method_param_types};
+
+import check.join.check_range.{RangeAlgebraOp};
+
+import check.join.diag.{
+  E_JOIN_ASSERT_EMPTY_VIOLATED,
+  E_JOIN_INCOMPATIBLE_KEYS,
+  E_JOIN_INVALID_INTERVAL,
+  E_JOIN_INVALID_KEY,
+  E_JOIN_NON_COLLECTION,
+  E_JOIN_NWAY_TOO_FEW,
+};
+
+import check.join.diff.{DiffCheckOutcome, DiffPlan, check_diff};
+
+import check.join.domain.{check_binary_join3};
+
+import check.join.domain_plan.{Join3CheckOutcome, Join3DomainBounds, Join3Plan};
+
+import check.join.nway.{NWayCheckOutcome, NWayJoinPlan, check_nway_join};
+
+import check.join.order.{
+  canonical_keyed_order,
+  propagate_binary_join_order,
+  propagate_diff_order,
+  propagate_interval_join_order,
+  propagate_nway_join_order,
+};
+
+import check.join.policy.{
+  AbsenceTag,
+  DiffMode,
+  Join3Kind,
+  Join3Policy,
+  JoinInput,
+  JoinRegion,
+  NWayJoinKind,
+  NWayJoinShape,
+  RegionPolicy,
+  RegionPresence,
+  join3_policy_inner,
+  join3_policy_outer,
+  join3_policy_zip,
+};
+
+import check.join.range.{
+  IntervalJoinInput,
+  IntervalOverlapOutcome,
+  IntervalOverlapPlan,
+  RangeAlgebraJoinPlan,
+  RangeAlgebraOutcome,
+  check_interval_overlap_join,
+  check_range_algebra_join,
+  extract_int_intervals,
+};
+
+import check.s3_core.order_types.{order_key_identity};
+
+import intern.interner.{interner_new};
+
+import span.types.{span_synthetic};
+
+import types.arena.{ty_arena_new};
+
+import types.arena_ctors.{arena_map};
+
+/// Smoke summary proving every submodule of `check.join` links and executes cleanly.
+///
+/// ## Fields
+/// - [inner_ok]: `true` when binary inner join check succeeds.
+/// - [nway_ok]: `true` when n-way inner join check succeeds.
+/// - [diff_ok]: `true` when structural diff check succeeds.
+/// - [range_ok]: `true` when range-algebra extraction succeeds.
+/// - [diag_count]: Number of exported join diagnostic codes (`6`).
+struct JoinFacadeSummary { inner_ok: bool, nway_ok: bool, diff_ok: bool, range_ok: bool, diag_count: int }
+
+/// Runs a lightweight in-memory smoke pass across all `check.join` submodules.
+///
+/// ## Returns
+/// Populated [JoinFacadeSummary].
+join_facade_smoke() -> JoinFacadeSummary {
+  ar0 = ty_arena_new();
+  it0 = interner_new();
+  sp = span_synthetic();
+  rm = arena_map(ar0, ar0.int_ty, ar0.int_ty);
+  ji = JoinInput(ty: rm.id, order: canonical_keyed_order(order_key_identity(), false), span: sp);
+  (it1, j_out) = check_binary_join3(rm.arena, it0, ji, ji, join3_policy_inner(), sp);
+  (ar1, inner_ok) = match j_out { #checked(a, _) -> (a, true), #rejected(a, _) -> (a, false) };
+  (it2, n_out) = check_nway_join(ar1, it1, [ji, ji], #inner, #flat, sp);
+  (ar2, nway_ok) = match n_out { #checked(a, _) -> (a, true), #rejected(a, _) -> (a, false) };
+  (it3, d_out) = check_diff(ar2, it2, ji, ji, #symmetric, sp);
+  (ar3, diff_ok) = match d_out { #checked(a, _) -> (a, true), #rejected(a, _) -> (a, false) };
+  (_it4, r_out) = check_range_algebra_join(ar3, it3, ji, ji, join3_policy_outer(), sp);
+  range_ok = match r_out { #checked(_, _) -> true, #rejected(_, _) -> false };
+  _codes = [
+    E_JOIN_NON_COLLECTION,
+    E_JOIN_INVALID_KEY,
+    E_JOIN_INCOMPATIBLE_KEYS,
+    E_JOIN_ASSERT_EMPTY_VIOLATED,
+    E_JOIN_NWAY_TOO_FEW,
+    E_JOIN_INVALID_INTERVAL,
+  ];
+  _p = join3_policy_zip();
+  _ok_fn = is_builtin_join_fn_name("joinN");
+  _pol = named_binary_join_policy("join");
+  (_it5, _jt) = join_table_new(interner_new());
+  JoinFacadeSummary(inner_ok:, nway_ok:, diff_ok:, range_ok:, diag_count: _codes.len)
+}

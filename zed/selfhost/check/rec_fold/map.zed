@@ -1,0 +1,288 @@
+//! Regular parameterized `.map(Param: f, ...)` checking (`design/04-01 §5.3`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold/map.rs
+
+import check.rec_fold.index.{ReceiverTarget};
+
+import check.rec_fold.index_build.{RecFoldTable};
+
+import check.rec_fold.map_check.{
+  MatchedMapArg,
+  check_single_map_cb,
+  match_named_map_args,
+  resolve_parameterized_decl,
+  synthesize_mapped_type,
+};
+
+import check.rec_fold.types.{FunctorLawFlags, RecMapParamTransform, RecMapPlan, union_with_atoms};
+
+import check.rec_fold.value_pos.{MappedParamRef, check_mapped_params_value_positions};
+
+import check.s3_core.env.{CallSite, CheckEnv, CheckInputs, ResolvedCallArg};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.decl_item.{TypeParamDecl};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+/// Output of [check_rec_map].
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [table]: Updated `RecFoldTable`.
+/// - [ty]: Final result type of `.map(...)`.
+struct RecMapOut { env: CheckEnv, table: RecFoldTable, ty: TypeId }
+
+/// Evaluates all matched named `.map` callbacks and collects output transforms and failure atoms.
+local eval_all_map_callbacks(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  site: CallSite,
+  target: ReceiverTarget,
+  call_args: [ResolvedCallArg],
+  matched: [MatchedMapArg],
+  recv_atoms: TypeId,
+) -> (CheckEnv, [RecMapParamTransform], Map(int, TypeId), [TypeId], bool, bool) {
+  def_a = ResolvedCallArg(label: #none, ty: env.arena.never, span: site.span);
+  arg_exprs: [ExprId | #none] = match arena_expr(inputs.ast, site.call_id) {
+    #methodCall(mc) -> loop i {
+      initial .out: [ExprId | #none] = [];
+      while i < mc.args.len;
+      out' = out.push(match mc.args[i] { #outOfBounds -> #none, a -> a.value });
+    }.out,
+    _ -> [],
+  };
+  cb = loop i {
+    initial .e = env;
+    initial .trs: [RecMapParamTransform] = [];
+    initial .by_p: Map(int, TypeId) = Map();
+    initial .atoms: [TypeId] = [recv_atoms];
+    initial .any_at = false;
+    initial .ok = true;
+    while ok && i < matched.len;
+    match matched[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      m -> {
+        a = call_args[m.arg_idx] else #outOfBounds -> def_a;
+        ae: ExprId | #none = arg_exprs[m.arg_idx] else #outOfBounds -> #none;
+        (ec, res_opt) = check_single_map_cb(e, inputs, target, m, a, ae);
+        e' = ec;
+        match res_opt {
+          #none -> {
+            ok' = false;
+          },
+          (tr, fn_at) -> {
+            if !type_id_eq(fn_at, ec.arena.never) {
+              any_at' = true;
+              atoms' = atoms.push(fn_at);
+            };
+            by_p' = by_p.set(m.param_decl.name.raw, tr.dst_ty);
+            trs' = trs.push(tr);
+          },
+        };
+      },
+    };
+  };
+  (cb.e, cb.trs, cb.by_p, cb.atoms, cb.any_at, cb.ok)
+}
+
+/// Builds output `(param_name, TypeId)` instantiation pairs for every declared type parameter.
+local collect_out_type_args(
+  env: CheckEnv,
+  target: ReceiverTarget,
+  tparams: [TypeParamDecl],
+  by_p: Map(int, TypeId),
+) -> [(SymId, TypeId)] = loop i {
+  initial .out: [(SymId, TypeId)] = [];
+  while i < tparams.len;
+  out' = match tparams[i] {
+    #outOfBounds -> out,
+    tp -> {
+      ty = match by_p.get(tp.name.raw) {
+        #notFound -> loop k {
+          initial .h = env.arena.any;
+          initial found = false;
+          while !found && k < target.concrete_args.len;
+          (cn, ct) = target.concrete_args[k] else #outOfBounds -> (SymId(raw: -1), env.arena.any);
+          if cn.raw == tp.name.raw {
+            h' = ct;
+            found' = true;
+          };
+        }.h,
+        t -> t,
+      };
+      out.push((tp.name, ty))
+    },
+  };
+}.out;
+
+/// Computes automatic functor identity, composition, and map-fold fusion law flags.
+local build_functor_laws(
+  table: RecFoldTable,
+  target: ReceiverTarget,
+  target_def: DefId,
+  trs: [RecMapParamTransform],
+  any_at: bool,
+) -> FunctorLawFlags {
+  all_id = loop i {
+    initial .ok = true;
+    while ok && i < trs.len;
+    if !match trs[i] { #outOfBounds -> false, t -> t.is_identity } {
+      ok' = false;
+    };
+  }.ok;
+  fold_elig = match target.scc_idx {
+    #none -> false,
+    si -> match table.type_sccs[si] { #outOfBounds -> false, s -> s.fold_eligible },
+  };
+  comp_from: ExprId | #none = match target.from_map_expr {
+    #none -> #none,
+    prev -> match table.map_plans.get(prev) {
+      #notFound -> #none,
+      pp -> if pp.target_def.raw == target_def.raw then prev else #none,
+    },
+  };
+  FunctorLawFlags(
+    identity_preserving: !any_at && all_id,
+    composed_from_map: comp_from,
+    map_fold_fusion_ready: fold_elig && !any_at,
+  )
+}
+
+/// Synthesizes final mapped type and records `RecMapPlan` in [table].
+local finish_rec_map(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  site: CallSite,
+  target: ReceiverTarget,
+  target_def: DefId,
+  decl_id: DeclId,
+  target_name: SymId,
+  tparams: [TypeParamDecl],
+  call_args: [ResolvedCallArg],
+  matched: [MatchedMapArg],
+  recv_atoms: TypeId,
+) -> RecMapOut {
+  (e3, trs, by_p, atoms, any_at, ok) = eval_all_map_callbacks(
+    env,
+    inputs,
+    site,
+    target,
+    call_args,
+    matched,
+    recv_atoms,
+  );
+  if !ok { RecMapOut(env: e3, table:, ty: recv_atoms) } else {
+    out_args = collect_out_type_args(e3, target, tparams, by_p);
+    (e4, syn_opt) = synthesize_mapped_type(e3, table, inputs, target, target_def, decl_id, out_args);
+    match syn_opt {
+      #none -> RecMapOut(env: e4, table:, ty: recv_atoms),
+      transformed -> {
+        rb = arena_union(e4.arena, atoms);
+        (ar_f, final_ret) = union_with_atoms(rb.arena, transformed, rb.id);
+        laws = build_functor_laws(table, target, target_def, trs, any_at);
+        plan = RecMapPlan(
+          target_def:,
+          target_name:,
+          is_recursive: match target.scc_idx { #none -> false, _ -> true },
+          transforms: trs,
+          output_type_args: out_args,
+          result_ty: final_ret,
+          laws:,
+          span: site.span,
+        );
+        t1 = table with { map_plans = table.map_plans.set(site.call_id, plan) };
+        RecMapOut(env: e4 with { arena = ar_f }, table: t1, ty: final_ret)
+      },
+    }
+  }
+}
+
+/// Checks regular parameterized `.map(Param: f, ...)` on a user `type`/`struct`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Indexed `RecFoldTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [site]: Call site metadata.
+/// - [target]: Resolved `ReceiverTarget`.
+/// - [args]: Resolved arguments (index 0 is receiver).
+/// - [recv_atoms]: Loose atoms stripped from receiver.
+/// - [pure_recv]: Pure receiver type.
+///
+/// ## Returns
+/// [RecMapOut].
+check_rec_map(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  site: CallSite,
+  target: ReceiverTarget,
+  args: [ResolvedCallArg],
+  recv_atoms: TypeId,
+  pure_recv: TypeId,
+) -> RecMapOut {
+  (e0, decl_opt) = resolve_parameterized_decl(env, table, inputs, target, pure_recv, site.span);
+  match decl_opt {
+    #none -> RecMapOut(env: e0, table:, ty: recv_atoms),
+    (target_def, decl_id, target_name, tparams) -> {
+      def_a = ResolvedCallArg(label: #none, ty: e0.arena.never, span: site.span);
+      call_args = loop i {
+        initial .out: [ResolvedCallArg] = [];
+        while i + 1 < args.len;
+        out' = out.push(args[i + 1] else #outOfBounds -> def_a);
+      }.out;
+      (e1, matched_opt) = match_named_map_args(e0, table, inputs, site.span, target_name, tparams, call_args);
+      match matched_opt {
+        #none -> RecMapOut(env: e1, table:, ty: recv_atoms),
+        matched -> {
+          prefs = loop i {
+            initial .out: [MappedParamRef] = [];
+            while i < matched.len;
+            out' = match matched[i] {
+              #outOfBounds -> out,
+              m -> out.push(MappedParamRef(param_decl: m.param_decl, param_def: m.param_def)),
+            };
+          }.out;
+          (e2, vp_ok) = check_mapped_params_value_positions(
+            e1,
+            table,
+            inputs,
+            target,
+            target_def,
+            decl_id,
+            prefs,
+          );
+          if !vp_ok { RecMapOut(env: e2, table:, ty: recv_atoms) } else {
+            finish_rec_map(
+              e2,
+              table,
+              inputs,
+              site,
+              target,
+              target_def,
+              decl_id,
+              target_name,
+              tparams,
+              call_args,
+              matched,
+              recv_atoms,
+            )
+          }
+        },
+      }
+    },
+  }
+}

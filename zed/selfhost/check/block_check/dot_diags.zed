@@ -1,0 +1,397 @@
+//! Rich diagnostics and verified closed repairs for default-local / dot-exposed (`R9-04`) block errors:
+//! `E_BLOCK_BARE_WITH_EXPOSED`, `E_BRANCH_EXPOSED_MISMATCH`, and `E_DOT_EXPOSED_UNBOUND_BLOCK`.
+//!
+//! Mirrors: crates/zed-check/src/block_check/dot_diags.rs
+
+import check.block_check.diags.{
+  BareExprInfo,
+  UnmaskedBindingInfo,
+  emit_unmasked_block_binding,
+  push_verified_repair,
+  set_primary_label,
+};
+
+import check.block_check.types.{dot_assign_active};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_push_diag};
+
+import diag.dot_assign_repairs.{
+  E_BLOCK_BARE_WITH_EXPOSED,
+  E_BRANCH_EXPOSED_MISMATCH,
+  E_DOT_EXPOSED_UNBOUND_BLOCK,
+};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_secondary_label};
+
+import diag.repair.{RepairOption, RepairSafety, TextEdit, repair_multi, repair_single, repair_with_safety};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.source_file.{utf8_byte_slice};
+
+import span.types.{BytePos, Span, span_new};
+
+/// Returns `true` for ASCII whitespace bytes.
+local is_ascii_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+
+/// Returns `true` for ASCII alphabetic bytes.
+local is_ascii_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+
+/// Returns `true` for ASCII alphanumeric bytes.
+local is_ascii_alnum(b: int) -> bool = is_ascii_alpha(b) || b >= 48 && b <= 57;
+
+/// Finds the offset of the top-level `=` separator inside a binding statement slice.
+local lhs_eq_offset(text: Utf8String) -> int {
+  n = text.byte_len;
+  res = loop i {
+    initial depth = 0;
+    initial .hit = n;
+    while i < n && hit == n;
+    b = text.byte_at(i) else #outOfBounds -> 0;
+    if b == 40 || b == 91 || b == 123 {
+      depth' = depth + 1;
+    } else if b == 41 || b == 93 || b == 125 {
+      depth' = depth - 1;
+    } else if b == 61 && depth <= 0 {
+      prev = if i == 0 then 32 else (text.byte_at(i - 1) else #outOfBounds -> 32);
+      nxt = text.byte_at(i + 1) else #outOfBounds -> 32;
+      bad_prev = prev == 61 || prev == 33 || prev == 60 || prev == 62;
+      bad_nxt = nxt == 61 || nxt == 62;
+      if !bad_prev && !bad_nxt {
+        hit' = i;
+      };
+    };
+  };
+  res.hit
+}
+
+/// Returns `true` when `.` at byte offset [dot] follows a binder start (`^`, `(`, `{`, `,`, `:`, `initial`).
+local dot_follows_binder_start(text: Utf8String, dot: int) -> bool {
+  j = loop {
+    initial .pos = dot;
+    while pos > 0 && is_ascii_ws(text.byte_at(pos - 1) else #outOfBounds -> 0);
+    pos' = pos - 1;
+  }.pos;
+  if j == 0 { true } else {
+    pb = text.byte_at(j - 1) else #outOfBounds -> 0;
+    if pb == 40 || pb == 123 || pb == 44 || pb == 58 { true } else if j >= 7 {
+      (utf8_byte_slice(text, j - 7, j) else #none -> "") == "initial"
+    } else { false }
+  }
+}
+
+/// Computes single-byte deletions of every binder-exposure `.` in the LHS of the statement at [stmt_span].
+///
+/// ## Params
+/// - [source]: Raw unit source text.
+/// - [stmt_span]: Statement byte span.
+///
+/// ## Returns
+/// Ordered `[TextEdit]` deletions.
+strip_dot_edits(source: Utf8String, stmt_span: Span) -> [TextEdit] {
+  start = stmt_span.start.raw;
+  end = min(stmt_span.end.raw, source.byte_len);
+  if start < 0 || start >= end { [] } else {
+    text = utf8_byte_slice(source, start, end) else #none -> "";
+    lhs_end = lhs_eq_offset(text);
+    loop i {
+      initial .edits: [TextEdit] = [];
+      while i < lhs_end;
+      b = text.byte_at(i) else #outOfBounds -> 0;
+      if b == 46 && dot_follows_binder_start(text, i) {
+        nxt = text.byte_at(i + 1) else #outOfBounds -> 32;
+        nxt2 = text.byte_at(i + 2) else #outOfBounds -> 32;
+        is_wild = nxt == 95 && !is_ascii_alnum(nxt2);
+        is_target = is_ascii_alpha(nxt) || nxt == 95 || nxt == 40 || nxt == 123;
+        if !is_wild && is_target {
+          pos = start + i;
+          sp = span_new(stmt_span.file, BytePos(raw: pos), BytePos(raw: pos + 1));
+          edits' = edits.push(TextEdit(span: sp, replacement: ""));
+        };
+      };
+    }.edits
+  }
+}
+
+/// Builds a verified multi-edit repair stripping every exposure `.` across [spans].
+local strip_dots_repair(
+  source: Utf8String | #none,
+  spans: [Span],
+  desc_s: Utf8String,
+  safety: RepairSafety,
+) -> RepairOption | #none = match source {
+  #none -> #none,
+  src -> {
+    edits = loop i {
+      initial .out: [TextEdit] = [];
+      while i < spans.len;
+      out' = match spans[i] {
+        #outOfBounds -> out,
+        sp -> if sp.is_synthetic then out else out.concat(strip_dot_edits(src, sp)),
+      };
+    }.out;
+    if edits.len == 0 then #none else repair_with_safety(repair_multi(desc_s, edits), safety)
+  },
+};
+
+/// Formats dot-exposed symbol names `` `.a`, `.b` ``.
+local fmt_dot_names(interner: StringInterner, syms: [SymId]) -> Utf8String = loop i {
+  initial .acc = "";
+  while i < syms.len;
+  s = syms[i] else #outOfBounds -> SymId(raw: 0);
+  nm = match interner_resolve(interner, s) { #none -> "?", txt -> txt };
+  piece = "`." ++ nm ++ "`";
+  acc' = if i == 0 then piece else acc ++ ", " ++ piece;
+}.acc;
+
+/// Emits `E_BLOCK_BARE_WITH_EXPOSED` under `DotAssign` mode (or legacy `E_UNMASKED_BLOCK_BINDING`).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [exposed]: Exposed bindings in the block.
+/// - [bare]: Conflicting bare return expression info.
+///
+/// ## Returns
+/// Updated `CheckEnv`. Attaches strip-dot and bare-expr-removal verified repairs for
+/// `E_BLOCK_BARE_WITH_EXPOSED`.
+local attach_bare_with_exposed_repairs(
+  d3: DiagDoc,
+  inputs: CheckInputs,
+  spans: [Span],
+  bare: BareExprInfo,
+) -> DiagDoc {
+  d4 = match strip_dots_repair(
+    inputs.source,
+    spans,
+    "strip the leading `.` so every binding is block-local (Form 3)",
+    #behaviorPreserving,
+  ) {
+    #none -> d3,
+    opt -> push_verified_repair(d3, inputs.source, opt),
+  };
+  if !bare.remove_span.is_synthetic {
+    rm = repair_with_safety(
+      repair_single(
+        bare.remove_span,
+        "",
+        "remove the bare expression to return the exposed-field record (Form 2)",
+      ),
+      #apiChanging,
+    );
+    push_verified_repair(d4, inputs.source, rm)
+  } else { d4 }
+}
+
+/// Emits `E_BLOCK_BARE_WITH_EXPOSED` (DotAssign) or legacy `E_UNMASKED_BLOCK_BINDING`.
+emit_bare_with_exposed(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  exposed: [UnmaskedBindingInfo],
+  bare: BareExprInfo,
+) -> CheckEnv = if !dot_assign_active(inputs.ast) {
+  emit_unmasked_block_binding(env, inputs.interner, inputs.source, exposed, bare)
+} else {
+  match exposed[0] {
+    #outOfBounds -> env,
+    first -> {
+      ns = loop i {
+        initial .names: [SymId] = [];
+        initial .spans: [Span] = [];
+        while i < exposed.len;
+        (names', spans') = match exposed[i] {
+          #outOfBounds -> (names, spans),
+          u -> (names.push(u.name), spans.push(u.stmt_span)),
+        };
+      };
+      msg = "dot-exposed binding "
+        ++ fmt_dot_names(inputs.interner, ns.names)
+        ++ " is not allowed in a block with a bare return expression";
+      note = "a block either exposes `.field` bindings as a closed record (Form 2, no bare expression) or "
+        ++ "returns one bare expression with only block-local bindings (Form 3)";
+      d0 = diag_error(E_BLOCK_BARE_WITH_EXPOSED, first.stmt_span, msg);
+      d1 = diag_with_secondary_label(
+        d0,
+        bare.expr_span,
+        "bare (non-assignment) expression returned by this block — makes exposed record fields unreachable",
+      );
+      d2 = set_primary_label(
+        diag_with_note(d1, note),
+        "dot-exposed binding is not allowed in a block with a bare return expression",
+      );
+      d3 = loop {
+        initial i = 1;
+        initial .d = d2;
+        while i < exposed.len;
+        d' = match exposed[i] {
+          #outOfBounds -> d,
+          ex -> diag_with_secondary_label(d, ex.stmt_span, "also dot-exposed in this block"),
+        };
+        i' = i + 1;
+      }.d;
+      check_env_push_diag(env, attach_bare_with_exposed_repairs(d3, inputs, ns.spans, bare))
+    },
+  }
+};
+
+/// Emits hard error `E_DOT_EXPOSED_UNBOUND_BLOCK` for dot-exposed bindings inside an unbound/discarded block.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [binding_spans]: Statement spans of exposed bindings.
+/// - [construct]: Enclosing construct span.
+/// - [context]: Construct label.
+/// - [bindable]: `true` when prefixing `res = ` is a valid repair.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_dot_exposed_unbound(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  binding_spans: [Span],
+  construct: Span,
+  context: Utf8String,
+  bindable: bool,
+) -> CheckEnv {
+  primary = binding_spans[0] else #outOfBounds -> construct;
+  note = "`.x = ...;` is only valid inside a block whose record value is bound or consumed (e.g. "
+    ++ "`r = { .x = 1; };`); write a bare `x = ...;` for a block-local helper";
+  d0 = diag_error(
+    E_DOT_EXPOSED_UNBOUND_BLOCK,
+    primary,
+    "dot-exposed binding inside a " ++ context ++ " has no receiving value",
+  );
+  d1 = diag_with_secondary_label(
+    d0,
+    construct,
+    "this " ++ context ++ " is never bound or consumed — its exposed record is discarded",
+  );
+  d2 = set_primary_label(diag_with_note(d1, note), "dot-exposed binding has no receiving value");
+  d3 = loop {
+    initial i = 1;
+    initial .d = d2;
+    while i < binding_spans.len;
+    d' = match binding_spans[i] {
+      #outOfBounds -> d,
+      sp -> diag_with_secondary_label(d, sp, "also dot-exposed here"),
+    };
+    i' = i + 1;
+  }.d;
+  d4 = match strip_dots_repair(
+    inputs.source,
+    binding_spans,
+    "strip the leading `.` to make the binding block-local",
+    #behaviorPreserving,
+  ) {
+    #none -> d3,
+    opt -> push_verified_repair(d3, inputs.source, opt),
+  };
+  d5 = if bindable && !construct.is_synthetic {
+    at = span_new(construct.file, construct.start, construct.start);
+    opt = repair_with_safety(
+      repair_single(at, "res = ", "bind the exposed record to a value (`res = ...;`)"),
+      #apiChanging,
+    );
+    push_verified_repair(d4, inputs.source, opt)
+  } else { d4 };
+  check_env_push_diag(env, d5)
+}
+
+/// Emits `E_BRANCH_EXPOSED_MISMATCH` for branches exposing different field sets.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [ref_span]: Reference branch span.
+/// - [other_span]: Conflicting branch span.
+/// - [missing]: Missing field symbols.
+/// - [extra]: Extra field symbols.
+/// - [extra_bind_spans]: Binding spans for [extra] fields.
+/// - [kind]: Construct label.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_branch_exposed_mismatch(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  ref_span: Span,
+  other_span: Span,
+  missing: [SymId],
+  extra: [SymId],
+  extra_bind_spans: [Span],
+  kind: Utf8String,
+) -> CheckEnv {
+  detail = if missing.len > 0 && extra.len > 0 {
+    "missing "
+      ++ fmt_dot_names(inputs.interner, missing)
+      ++ "; extra "
+      ++ fmt_dot_names(inputs.interner, extra)
+  } else if missing.len > 0 { "missing " ++ fmt_dot_names(inputs.interner, missing) } else {
+    "extra " ++ fmt_dot_names(inputs.interner, extra)
+  };
+  note = "every reachable branch of a Form 2 conditional must expose exactly the same `.field` set; "
+    ++ "outer-scope `x' = ...` updates never participate";
+  d0 = diag_error(
+    E_BRANCH_EXPOSED_MISMATCH,
+    other_span,
+    kind ++ " branches expose different dot-exposed field sets (" ++ detail ++ ")",
+  );
+  d1 = diag_with_secondary_label(d0, ref_span, "reference exposed field set comes from this branch");
+  d2 = set_primary_label(
+    diag_with_note(d1, note),
+    "this branch exposes a different field set (" ++ detail ++ ")",
+  );
+  d3 = if missing.len == 0 {
+    match strip_dots_repair(
+      inputs.source,
+      extra_bind_spans,
+      "strip the leading `.` on the extra exposed bindings",
+      #localControlOrFallback,
+    ) {
+      #none -> d2,
+      opt -> push_verified_repair(d2, inputs.source, opt),
+    }
+  } else { d2 };
+  check_env_push_diag(env, d3)
+}
+
+/// Emits `E_BRANCH_EXPOSED_MISMATCH` for a one-armed `if c { .x = ...; }`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [if_span]: Span of the `if`.
+/// - [then_span]: Span of the `then` branch.
+/// - [fields]: Exposed field symbols on `then`.
+/// - [bind_spans]: Statement spans for [fields].
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_one_armed_exposed_mismatch(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  if_span: Span,
+  then_span: Span,
+  fields: [SymId],
+  bind_spans: [Span],
+) -> CheckEnv {
+  msg = "one-armed `if` exposes "
+    ++ fmt_dot_names(inputs.interner, fields)
+    ++ " on `then`, but the omitted `else` exposes no fields";
+  note = "add an `else` branch exposing the same `.field` set, or strip the leading `.` so the `then` "
+    ++ "branch is effect-only";
+  d0 = diag_error(E_BRANCH_EXPOSED_MISMATCH, then_span, msg);
+  d1 = diag_with_secondary_label(d0, if_span, "omitted `else` behaves as an implicit empty block `{}`");
+  d2 = set_primary_label(diag_with_note(d1, note), "`then` branch exposes fields the implicit `else` lacks");
+  d3 = match strip_dots_repair(
+    inputs.source,
+    bind_spans,
+    "strip the leading `.` on the `then` branch bindings",
+    #localControlOrFallback,
+  ) {
+    #none -> d2,
+    opt -> push_verified_repair(d2, inputs.source, opt),
+  };
+  check_env_push_diag(env, d3)
+}

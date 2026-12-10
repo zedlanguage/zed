@@ -1,0 +1,357 @@
+//! Surface call checking for interval overlap `intervalJoin` and canonical range-algebra joins (`rangeUnion`,
+//! `rangeIntersect`, `rangeDiff`) (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/join/check_nway.rs
+
+import check.join.diag.{diag_incompatible_keys, diag_invalid_interval};
+
+import check.join.helpers.{check_key_validity, is_subtype_sound};
+
+import check.join.range.{IntervalJoinInput, IntervalOverlapPlan, check_interval_overlap_join};
+
+import check.s3_core.coll_shape.{extract_collection_shape, split_arg_atoms, wrap_atoms};
+
+import check.s3_core.diag_helpers.{expect_arity_diag, invalid_op_diag};
+
+import check.s3_core.env.{CallSite, CheckEnv, ResolvedCallArg, check_env_push_diag};
+
+import check.s3_core.order_types.{order_table_set};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_array, arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+import types.carrier.{carrier_mask_intersects};
+
+import types.union_project.{project_tuple_elem};
+
+/// Canonical range-algebra operation mode (`rangeUnion`, `rangeIntersect`, `rangeDiff`).
+///
+/// ## Variants
+/// - [#union]: Coalesced union of half-open intervals.
+/// - [#intersect]: Exact intersection of half-open intervals.
+/// - [#diff]: Exact set difference `a \ b` of half-open intervals.
+type RangeAlgebraOp = #union | #intersect | #diff;
+
+/// Result of checking an `intervalJoin` surface call.
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [plan]: Checked [IntervalOverlapPlan], or `#none` on rejection.
+/// - [ty]: Result `TypeId`.
+struct IntervalCallOut { env: CheckEnv, plan: IntervalOverlapPlan | #none, ty: TypeId }
+
+/// Result of checking a range-algebra surface call.
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [endpoint_ty]: Unified endpoint `TypeId`, or `#none` on rejection.
+/// - [ty]: Result `TypeId`.
+struct RangeAlgCallOut { env: CheckEnv, endpoint_ty: TypeId | #none, ty: TypeId }
+
+/// Resolves a singleton bare atom type to its string name, or `#none`.
+local atom_name(arena: TypeArena, interner: StringInterner, ty: TypeId) -> Utf8String
+  | #none = match arena_get(arena, ty) {
+  #atom(sym_raw) -> interner_resolve(interner, SymId(raw: sym_raw)),
+  _ -> #none,
+};
+
+/// Parses `#halfOpen` vs `#closed` for `intervalJoin`.
+local parse_overlap_kind_arg(env: CheckEnv, interner: StringInterner, arg: ResolvedCallArg) -> (
+  CheckEnv,
+  bool,
+) = match atom_name(env.arena, interner, arg.ty) {
+  #none -> {
+    d = invalid_op_diag(
+      env.arena,
+      interner,
+      arg.span,
+      "intervalJoin",
+      [arg.ty],
+      "`intervalJoin` mode must be `#closed` or `#halfOpen`",
+    );
+    (check_env_push_diag(env, d), false)
+  },
+  s -> if s == "halfOpen" { (env, true) } else if s == "closed" { (env, false) } else {
+    d = invalid_op_diag(
+      env.arena,
+      interner,
+      arg.span,
+      "intervalJoin",
+      [arg.ty],
+      "`intervalJoin` mode must be `#closed` or `#halfOpen`",
+    );
+    (check_env_push_diag(env, d), false)
+  },
+};
+
+/// Extracts an [IntervalJoinInput] from a collection of `(lo, hi, value)` 3-tuples.
+local extract_interval_triple(arena: TypeArena, coll_ty: TypeId, span: Span) -> (
+  TypeArena,
+  IntervalJoinInput | #none,
+) {
+  r = extract_collection_shape(arena, coll_ty);
+  match r.shape {
+    #none -> (r.arena, #none),
+    sh -> if type_id_eq(sh.val, r.arena.never) {
+      (
+        r.arena,
+        IntervalJoinInput(
+          lo_ty: r.arena.never,
+          hi_ty: r.arena.never,
+          val_ty: r.arena.never,
+          envelope: #none,
+          order: #trivial,
+          span:,
+        ),
+      )
+    } else {
+      rt = arena_tuple(r.arena, [r.arena.any, r.arena.any, r.arena.any]);
+      if !is_subtype_sound(rt.arena, sh.val, rt.id) { (rt.arena, #none) } else {
+        p0 = project_tuple_elem(rt.arena, sh.val.raw, 3, 0);
+        p1 = project_tuple_elem(p0.arena, sh.val.raw, 3, 1);
+        p2 = project_tuple_elem(p1.arena, sh.val.raw, 3, 2);
+        (
+          p2.arena,
+          IntervalJoinInput(
+            lo_ty: TypeId(raw: p0.id),
+            hi_ty: TypeId(raw: p1.id),
+            val_ty: TypeId(raw: p2.id),
+            envelope: #none,
+            order: #unknown,
+            span:,
+          ),
+        )
+      }
+    },
+  }
+}
+
+/// Checks a surface `intervalJoin(left, right[, mode])` call.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [site]: Call site metadata.
+/// - [args]: Resolved call arguments.
+///
+/// ## Returns
+/// [IntervalCallOut].
+check_interval_call(
+  env: CheckEnv,
+  interner: StringInterner,
+  site: CallSite,
+  args: [ResolvedCallArg],
+) -> IntervalCallOut {
+  if args.len != 2 && args.len != 3 {
+    e1 = check_env_push_diag(env, expect_arity_diag("intervalJoin", 2, args.len, site.span));
+    IntervalCallOut(env: e1, plan: #none, ty: e1.arena.never)
+  } else {
+    def_arg = ResolvedCallArg(label: #none, ty: env.arena.never, span: site.span);
+    a0 = args[0] else #outOfBounds -> def_arg;
+    a1 = args[1] else #outOfBounds -> def_arg;
+    (env0, half_open) = if args.len == 3 {
+      parse_overlap_kind_arg(env, interner, args[2] else #outOfBounds -> def_arg)
+    } else { (env, false) };
+    (ar1, al, pl) = split_arg_atoms(env0.arena, a0.ty);
+    (ar2, ar_at, pr) = split_arg_atoms(ar1, a1.ty);
+    (ar3, il_opt) = extract_interval_triple(ar2, pl, a0.span);
+    (ar4, ir_opt) = extract_interval_triple(ar3, pr, a1.span);
+    match il_opt {
+      #none -> {
+        d = invalid_op_diag(
+          ar4,
+          interner,
+          site.span,
+          "intervalJoin",
+          [pl, pr],
+          "`intervalJoin` expects sequences of `(lo, hi, value)` 3-tuples",
+        );
+        e1 = check_env_push_diag(env0 with { arena = ar4 }, d);
+        IntervalCallOut(env: e1, plan: #none, ty: e1.arena.never)
+      },
+      il -> match ir_opt {
+        #none -> {
+          d = invalid_op_diag(
+            ar4,
+            interner,
+            site.span,
+            "intervalJoin",
+            [pl, pr],
+            "`intervalJoin` expects sequences of `(lo, hi, value)` 3-tuples",
+          );
+          e1 = check_env_push_diag(env0 with { arena = ar4 }, d);
+          IntervalCallOut(env: e1, plan: #none, ty: e1.arena.never)
+        },
+        ir -> match check_interval_overlap_join(ar4, interner, il, ir, half_open, site.span) {
+          #checked(ar5, plan) -> {
+            ro = arena_array(ar5, plan.pair_val_ty);
+            ra = arena_union(ro.arena, [al, ar_at]);
+            rw = wrap_atoms(ra.arena, ro.id, ra.id);
+            env1 = env0 with {
+              arena = rw.arena,
+              orders = order_table_set(env0.orders, site.call_id, plan.output_order),
+            };
+            IntervalCallOut(env: env1, plan:, ty: rw.id)
+          },
+          #rejected(ar5, d) -> {
+            e1 = check_env_push_diag(env0 with { arena = ar5 }, d);
+            IntervalCallOut(env: e1, plan: #none, ty: e1.arena.never)
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Extracts `(lo_ty, hi_ty)` from a sequence of `(lo, hi)` 2-tuples.
+local extract_range_pair(arena: TypeArena, coll_ty: TypeId) -> (TypeArena, (TypeId, TypeId) | #none) {
+  r = extract_collection_shape(arena, coll_ty);
+  match r.shape {
+    #none -> (r.arena, #none),
+    sh -> if type_id_eq(sh.val, r.arena.never) { (r.arena, (r.arena.never, r.arena.never)) } else {
+      rt = arena_tuple(r.arena, [r.arena.any, r.arena.any]);
+      if !is_subtype_sound(rt.arena, sh.val, rt.id) { (rt.arena, #none) } else {
+        p0 = project_tuple_elem(rt.arena, sh.val.raw, 2, 0);
+        p1 = project_tuple_elem(p0.arena, sh.val.raw, 2, 1);
+        (p1.arena, (TypeId(raw: p0.id), TypeId(raw: p1.id)))
+      }
+    },
+  }
+}
+
+/// Validates endpoint key validity and carrier compatibility for range-algebra joins.
+local validate_range_endpoints(
+  arena: TypeArena,
+  interner: StringInterner,
+  lo_a: TypeId,
+  hi_a: TypeId,
+  sp_a: Span,
+  lo_b: TypeId,
+  hi_b: TypeId,
+  sp_b: Span,
+  span: Span,
+) -> (TypeArena, TypeId | #none, DiagDoc | #none) {
+  c1 = check_key_validity(arena, interner, "rangeAlgebra", lo_a, sp_a);
+  c2 = match c1 { #none -> check_key_validity(arena, interner, "rangeAlgebra", hi_a, sp_a), d -> d };
+  c3 = match c2 { #none -> check_key_validity(arena, interner, "rangeAlgebra", lo_b, sp_b), d -> d };
+  c4 = match c3 { #none -> check_key_validity(arena, interner, "rangeAlgebra", hi_b, sp_b), d -> d };
+  c5 = match c4 {
+    #none -> if !type_id_eq(lo_a, arena.never)
+      && !type_id_eq(hi_a, arena.never)
+      && !carrier_mask_intersects(arena_carriers(arena, lo_a), arena_carriers(arena, hi_a)) {
+      diag_invalid_interval(arena, interner, lo_a, hi_a, sp_a)
+    } else if !type_id_eq(lo_b, arena.never)
+      && !type_id_eq(hi_b, arena.never)
+      && !carrier_mask_intersects(arena_carriers(arena, lo_b), arena_carriers(arena, hi_b)) {
+      diag_invalid_interval(arena, interner, lo_b, hi_b, sp_b)
+    } else { #none },
+    d -> d,
+  };
+  match c5 {
+    #none -> {
+      rl = arena_union(arena, [lo_a, hi_a]);
+      rr = arena_union(rl.arena, [lo_b, hi_b]);
+      if !type_id_eq(rl.id, rr.arena.never)
+        && !type_id_eq(rr.id, rr.arena.never)
+        && !carrier_mask_intersects(arena_carriers(rr.arena, rl.id), arena_carriers(rr.arena, rr.id)) {
+        d = diag_incompatible_keys(rr.arena, interner, "rangeAlgebra", rl.id, sp_a, rr.id, sp_b, span);
+        (rr.arena, #none, d)
+      } else {
+        rep = arena_union(rr.arena, [rl.id, rr.id]);
+        (rep.arena, rep.id, #none)
+      }
+    },
+    d -> (arena, #none, d),
+  }
+}
+
+/// Checks a surface `rangeUnion` / `rangeIntersect` / `rangeDiff` call.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [site]: Call site metadata.
+/// - [op]: Selected [RangeAlgebraOp].
+/// - [args]: Resolved call arguments.
+///
+/// ## Returns
+/// [RangeAlgCallOut].
+check_range_alg_call(
+  env: CheckEnv,
+  interner: StringInterner,
+  site: CallSite,
+  op: RangeAlgebraOp,
+  args: [ResolvedCallArg],
+) -> RangeAlgCallOut {
+  _ = match op { #union -> 0, #intersect -> 1, #diff -> 2 };
+  if args.len != 2 {
+    e1 = check_env_push_diag(env, expect_arity_diag("rangeAlgebra", 2, args.len, site.span));
+    RangeAlgCallOut(env: e1, endpoint_ty: #none, ty: e1.arena.never)
+  } else {
+    def_arg = ResolvedCallArg(label: #none, ty: env.arena.never, span: site.span);
+    a0 = args[0] else #outOfBounds -> def_arg;
+    a1 = args[1] else #outOfBounds -> def_arg;
+    (ar1, al, pl) = split_arg_atoms(env.arena, a0.ty);
+    (ar2, ar_at, pr) = split_arg_atoms(ar1, a1.ty);
+    (ar3, p0) = extract_range_pair(ar2, pl);
+    (ar4, p1) = extract_range_pair(ar3, pr);
+    bad_pair = invalid_op_diag(
+      ar4,
+      interner,
+      site.span,
+      "rangeAlgebra",
+      [pl, pr],
+      "range-algebra joins expect sequences of `(lo, hi)` 2-tuples",
+    );
+    match p0 {
+      #none -> {
+        e1 = check_env_push_diag(env with { arena = ar4 }, bad_pair);
+        RangeAlgCallOut(env: e1, endpoint_ty: #none, ty: e1.arena.never)
+      },
+      (lo_a, hi_a) -> match p1 {
+        #none -> {
+          e1 = check_env_push_diag(env with { arena = ar4 }, bad_pair);
+          RangeAlgCallOut(env: e1, endpoint_ty: #none, ty: e1.arena.never)
+        },
+        (lo_b, hi_b) -> {
+          (ar5, ep_opt, err) = validate_range_endpoints(
+            ar4,
+            interner,
+            lo_a,
+            hi_a,
+            a0.span,
+            lo_b,
+            hi_b,
+            a1.span,
+            site.span,
+          );
+          match err {
+            #none -> match ep_opt {
+              #none -> RangeAlgCallOut(env: env with { arena = ar5 }, endpoint_ty: #none, ty: ar5.never),
+              ep -> {
+                rpair = arena_tuple(ar5, [ep, ep]);
+                rarr = arena_array(rpair.arena, rpair.id);
+                ra = arena_union(rarr.arena, [al, ar_at]);
+                rw = wrap_atoms(ra.arena, rarr.id, ra.id);
+                RangeAlgCallOut(env: env with { arena = rw.arena }, endpoint_ty: ep, ty: rw.id)
+              },
+            },
+            doc -> {
+              e1 = check_env_push_diag(env with { arena = ar5 }, doc);
+              RangeAlgCallOut(env: e1, endpoint_ty: #none, ty: e1.arena.never)
+            },
+          }
+        },
+      },
+    }
+  }
+}

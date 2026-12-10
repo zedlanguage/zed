@@ -1,0 +1,499 @@
+//! Iterative `$O(V + E)` Presburger `break;` reach-condition extraction (`design/03-04 §4.4`) backing
+//! `check.gen.presburger`.
+//!
+//! Mirrors: crates/zed-check/src/gen/presburger_break.rs
+
+import check.gen.boundary_expr.{extract_const_i64, push_expr_children};
+
+import check.gen.presburger_cmp.{
+  InductionVar,
+  closed_form_exact_const,
+  match_cmp_var_bound,
+  match_presburger_stop_cmp,
+};
+
+import check.gen.types.{ClosedFormLen};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Negates a comparison operator when inside an `else` or `!` clause.
+local negate_cmp_op(op: BinOp) -> BinOp | #none = match op {
+  #lt -> #ge,
+  #le -> #gt,
+  #gt -> #le,
+  #ge -> #lt,
+  #ne -> #eq,
+  _ -> #none,
+};
+
+/// Work step for iterative boolean-predicate break-condition evaluation.
+local type PredStep = #eval(ExprId, bool) | #combOr | #combAnd;
+
+/// Evaluates one leaf comparison predicate for a `break;` reach clause.
+local eval_leaf_break_cmp(
+  arena: AstArena,
+  interner: StringInterner,
+  op: BinOp,
+  lhs: ExprId,
+  rhs: ExprId,
+  negated: bool,
+  inductions: Map(int, InductionVar),
+  non_invariant: Set(int),
+) -> (ClosedFormLen, bool) | #none = match match_cmp_var_bound(
+  arena,
+  interner,
+  op,
+  lhs,
+  rhs,
+  inductions,
+  non_invariant,
+) {
+  #none -> #none,
+  quad -> {
+    (var_sym, is_primed, bound_expr, raw_op) = quad;
+    if is_primed { #none } else {
+      pos_opt: BinOp | #none = if negated then negate_cmp_op(raw_op) else raw_op;
+      match pos_opt {
+        #none -> #none,
+        pos_op -> match inductions.get(var_sym.raw) {
+          #notFound -> #none,
+          ind -> {
+            bc = extract_const_i64(arena, interner, bound_expr);
+            match match_presburger_stop_cmp(ind, false, bound_expr, bc, pos_op, true) {
+              #none -> #none,
+              cf -> (cf, match pos_op { #eq -> false, _ -> true }),
+            }
+          },
+        },
+      }
+    }
+  },
+};
+
+/// Unwraps leading unary `!` negations off condition [c0].
+local peel_not(arena: AstArena, c0: ExprId, n0: bool) -> (ExprId, bool) {
+  u = loop {
+    initial .c = c0;
+    initial .neg = n0;
+    initial done = false;
+    while !done;
+    match arena_expr(arena, c) {
+      #unary(un) -> match un.op {
+        #not -> {
+          c' = un.operand;
+          neg' = !neg;
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (u.c, u.neg)
+}
+
+/// Combines two monotone break-condition closed forms across `&&`.
+local combine_break_and(lp: (ClosedFormLen, bool), rp: (ClosedFormLen, bool)) -> (ClosedFormLen, bool)
+  | #none {
+  (lcf, lmon) = lp;
+  (rcf, rmon) = rp;
+  if !lmon || !rmon { #none } else {
+    match closed_form_exact_const(lcf) {
+      #none -> #none,
+      lc -> match closed_form_exact_const(rcf) {
+        #none -> #none,
+        rc -> (#exactConst(if lc >= rc then lc else rc), true),
+      },
+    }
+  }
+}
+
+/// Evaluates an arbitrary boolean combination of affine break predicates iteratively.
+local eval_break_pred(
+  arena: AstArena,
+  interner: StringInterner,
+  root_cond: ExprId,
+  root_neg: bool,
+  inductions: Map(int, InductionVar),
+  non_invariant: Set(int),
+) -> (ClosedFormLen, bool) | #none {
+  es: [PredStep] = [];
+  ev: [(ClosedFormLen, bool)] = [];
+  res = loop {
+    initial steps: [PredStep] = [#eval(root_cond, root_neg)];
+    initial .vals: [(ClosedFormLen, bool)] = [];
+    initial .ok = true;
+    while ok && steps.len > 0;
+    (srest, step) = steps.pop() else #empty -> (es, #combOr);
+    match step {
+      #combOr -> {
+        (v1, rp) = vals.pop() else #empty -> (ev, (#exactConst(0), false));
+        (v2, lp) = v1.pop() else #empty -> (ev, (#exactConst(0), false));
+        (rcf, rmon) = rp;
+        (lcf, lmon) = lp;
+        vals' = v2.push((#minForms([lcf, rcf]), lmon && rmon));
+        steps' = srest;
+      },
+      #combAnd -> {
+        (v1, rp) = vals.pop() else #empty -> (ev, (#exactConst(0), false));
+        (v2, lp) = v1.pop() else #empty -> (ev, (#exactConst(0), false));
+        steps' = srest;
+        (ok', vals') = match combine_break_and(lp, rp) {
+          #none -> (false, v2),
+          merged -> (ok, v2.push(merged)),
+        };
+      },
+      #eval(c0, n0) -> {
+        (c, neg) = peel_not(arena, c0, n0);
+        match arena_expr(arena, c) {
+          #binary(b) -> {
+            is_or = match b.op { #or -> true, _ -> false };
+            is_and = match b.op { #and -> true, _ -> false };
+            if is_or && !neg || is_and && neg {
+              steps' = srest.push(#combOr).push(#eval(b.rhs, neg)).push(#eval(b.lhs, neg));
+            } else if is_and && !neg || is_or && neg {
+              steps' = srest.push(#combAnd).push(#eval(b.rhs, neg)).push(#eval(b.lhs, neg));
+            } else {
+              steps' = srest;
+              match eval_leaf_break_cmp(arena, interner, b.op, b.lhs, b.rhs, neg, inductions, non_invariant) {
+                #none -> {
+                  ok' = false;
+                },
+                p -> {
+                  vals' = vals.push(p);
+                },
+              };
+            };
+          },
+          _ -> {
+            ok' = false;
+            steps' = srest;
+          },
+        };
+      },
+    };
+  };
+  if res.ok && res.vals.len == 1 { res.vals[0] else #outOfBounds -> #none } else { #none }
+}
+
+/// Active path-condition clause guarding a `break;` statement.
+local type ReachClause = #pred(ExprId, bool) | #opaque;
+
+/// Iterative walk task for collecting `break;` reach-condition closed forms.
+local type BreakWalk = #stmt(StmtId) | #expr(ExprId) | #pushClause(ReachClause) | #popClause;
+
+/// Evaluates conjunction of enclosing reach clauses for one `break;` site.
+local eval_reach_clauses(
+  arena: AstArena,
+  interner: StringInterner,
+  clauses: [ReachClause],
+  inductions: Map(int, InductionVar),
+  non_invariant: Set(int),
+) -> ClosedFormLen | #none = if clauses.len == 0 { #exactConst(1) } else if clauses.len == 1 {
+  match clauses[0] {
+    #outOfBounds -> #none,
+    #opaque -> #none,
+    #pred(c, neg) -> match eval_break_pred(arena, interner, c, neg, inductions, non_invariant) {
+      #none -> #none,
+      (cf, _) -> cf,
+    },
+  }
+} else {
+  res = loop i {
+    initial .mx = 1;
+    initial .ok = true;
+    while ok && i < clauses.len;
+    match clauses[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      #opaque -> {
+        ok' = false;
+      },
+      #pred(c, neg) -> match eval_break_pred(arena, interner, c, neg, inductions, non_invariant) {
+        #none -> {
+          ok' = false;
+        },
+        (cf, is_mono) -> if !is_mono {
+          ok' = false;
+        } else {
+          match closed_form_exact_const(cf) {
+            #none -> {
+              ok' = false;
+            },
+            v -> if v > mx {
+              mx' = v;
+            },
+          };
+        },
+      },
+    };
+  };
+  if res.ok then #exactConst(res.mx) else #none
+};
+
+/// Schedules expression [eid] for break-reach scanning.
+local visit_break_expr(arena: AstArena, eid: ExprId, work: [BreakWalk]) -> [BreakWalk] = match arena_expr(
+  arena,
+  eid,
+) {
+  #none -> work,
+  #loop(_) -> work,
+  #for(_) -> work,
+  #lambda(_) -> work,
+  #block(blk) -> {
+    w1 = match blk.tail { #none -> work, t -> work.push(#expr(t)) };
+    loop {
+      initial i = blk.stmts.len;
+      initial .w = w1;
+      while i > 0;
+      ni = i - 1;
+      w' = w.push(#stmt(blk.stmts[ni] else #outOfBounds -> 0));
+      i' = ni;
+    }.w
+  },
+  #if(ei) -> {
+    w1: [BreakWalk] = match ei.else_branch {
+      #none -> work,
+      eb -> work.push(#popClause).push(#expr(eb)).push(#pushClause(#pred(ei.cond, true))),
+    };
+    w1
+      .push(#popClause)
+      .push(#expr(ei.then_branch))
+      .push(#pushClause(#pred(ei.cond, false)))
+      .push(#expr(ei.cond))
+  },
+  #match(em) -> {
+    w1 = loop {
+      initial i = em.arms.len;
+      initial .w = work;
+      while i > 0;
+      ni = i - 1;
+      w' = match em.arms[ni] {
+        #outOfBounds -> w,
+        arm -> {
+          wa = w.push(#popClause).push(#expr(arm.body));
+          wb = match arm.guard { #none -> wa, g -> wa.push(#expr(g)) };
+          wb.push(#pushClause(#opaque))
+        },
+      };
+      i' = ni;
+    }.w;
+    w1.push(#expr(em.scrutinee))
+  },
+  #else(ee) -> {
+    w1 = loop {
+      initial i = ee.arms.len;
+      initial .w = work;
+      while i > 0;
+      ni = i - 1;
+      w' = match ee.arms[ni] {
+        #outOfBounds -> w,
+        arm -> w.push(#popClause).push(#expr(arm.body)).push(#pushClause(#opaque)),
+      };
+      i' = ni;
+    }.w;
+    w1.push(#expr(ee.expr))
+  },
+  other -> {
+    kids = push_expr_children(arena, other, []);
+    if kids.len == 0 { work } else {
+      w1 = work.push(#popClause);
+      w2 = loop {
+        initial i = kids.len;
+        initial .w = w1;
+        while i > 0;
+        ni = i - 1;
+        w' = w.push(#expr(kids[ni] else #outOfBounds -> 0));
+        i' = ni;
+      }.w;
+      w2.push(#pushClause(#opaque))
+    }
+  },
+};
+
+/// Processes one statement [sid] during break-reach collection.
+local visit_break_stmt(
+  arena: AstArena,
+  interner: StringInterner,
+  sid: StmtId,
+  clauses: [ReachClause],
+  inductions: Map(int, InductionVar),
+  non_invariant: Set(int),
+  wrest: [BreakWalk],
+  out: Map(int, ClosedFormLen | #none),
+  has_ret: bool,
+) -> ([BreakWalk], Map(int, ClosedFormLen | #none), bool) = match arena_stmt(arena, sid) {
+  #break -> (
+    wrest,
+    out.set(sid, eval_reach_clauses(arena, interner, clauses, inductions, non_invariant)),
+    has_ret,
+  ),
+  #return(vs) -> {
+    w1 = loop {
+      initial i = vs.len;
+      initial .w = wrest;
+      while i > 0;
+      ni = i - 1;
+      w' = w.push(#expr(vs[ni] else #outOfBounds -> 0));
+      i' = ni;
+    }.w;
+    (w1, out, true)
+  },
+  #bind(b) -> (wrest.push(#expr(b.value)), out, has_ret),
+  #push(p) -> (wrest.push(#expr(p.value)), out, has_ret),
+  #expr(e) -> (wrest.push(#expr(e)), out, has_ret),
+  #decl(raw_did) -> {
+    did = loop {
+      initial .d = raw_did;
+      initial done = false;
+      while !done;
+      match arena_decl(arena, d) {
+        #annotated(an) -> {
+          d' = an.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.d;
+    w1 = match arena_decl(arena, did) {
+      #bind(b) -> wrest.push(#expr(b.value)),
+      #push(p) -> wrest.push(#expr(p.value)),
+      #expr(e) -> wrest.push(#expr(e)),
+      _ -> wrest,
+    };
+    (w1, out, has_ret)
+  },
+  _ -> (wrest, out, has_ret),
+};
+
+/// Scans [body] iteratively (`$O(V + E)`) to synthesize closed-form Presburger step counts for `break;`.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [body]: Loop body expression handle.
+/// - [inductions]: Map `SymId.raw -> InductionVar`.
+/// - [non_invariant]: Set of loop-bound raw `SymId`s.
+///
+/// ## Returns
+/// `(Map(StmtId, ClosedFormLen | #none), has_return)`.
+collect_break_step_forms(
+  arena: AstArena,
+  interner: StringInterner,
+  body: ExprId,
+  inductions: Map(int, InductionVar),
+  non_invariant: Set(int),
+) -> (Map(int, ClosedFormLen | #none), bool) {
+  init_work: [BreakWalk] = match arena_expr(arena, body) {
+    #block(blk) -> {
+      w0: [BreakWalk] = match blk.tail { #none -> [], t -> [#expr(t)] };
+      loop {
+        initial i = blk.stmts.len;
+        initial .w = w0;
+        while i > 0;
+        ni = i - 1;
+        w' = w.push(#stmt(blk.stmts[ni] else #outOfBounds -> 0));
+        i' = ni;
+      }.w
+    },
+    _ -> [],
+  };
+  ew: [BreakWalk] = [];
+  ec: [ReachClause] = [];
+  res = loop {
+    initial work = init_work;
+    initial clauses: [ReachClause] = [];
+    initial .out: Map(int, ClosedFormLen | #none) = Map();
+    initial .has_ret = false;
+    while work.len > 0;
+    (wrest, task) = work.pop() else #empty -> (ew, #popClause);
+    match task {
+      #pushClause(c) -> {
+        clauses' = clauses.push(c);
+        work' = wrest;
+      },
+      #popClause -> {
+        (crest, _) = clauses.pop() else #empty -> (ec, #opaque);
+        clauses' = crest;
+        work' = wrest;
+      },
+      #expr(eid) -> {
+        work' = visit_break_expr(arena, eid, wrest);
+      },
+      #stmt(sid) -> {
+        (w1, o1, hr1) = visit_break_stmt(
+          arena,
+          interner,
+          sid,
+          clauses,
+          inductions,
+          non_invariant,
+          wrest,
+          out,
+          has_ret,
+        );
+        work' = w1;
+        out' = o1;
+        has_ret' = hr1;
+      },
+    };
+  };
+  (res.out, res.has_ret)
+}
+
+/// Returns `true` if [body] contains any direct `return` statement outside nested loops/lambdas.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [body]: Loop body expression.
+///
+/// ## Returns
+/// `true` iff a `return` statement appears in [body].
+body_has_return(arena: AstArena, body: ExprId) -> bool {
+  ee: [ExprId] = [];
+  loop {
+    initial stack: [ExprId] = [body];
+    initial .found = false;
+    while !found && stack.len > 0;
+    (srest, eid) = stack.pop() else #empty -> (ee, 0);
+    match arena_expr(arena, eid) {
+      #none -> {
+        stack' = srest;
+      },
+      #loop(_) -> {
+        stack' = srest;
+      },
+      #lambda(_) -> {
+        stack' = srest;
+      },
+      #block(blk) -> {
+        has_r = loop i {
+          initial .h = false;
+          while !h && i < blk.stmts.len;
+          sid = blk.stmts[i] else #outOfBounds -> 0;
+          h' = match arena_stmt(arena, sid) { #return(_) -> true, _ -> false };
+        }.h;
+        if has_r {
+          found' = true;
+          stack' = srest;
+        } else {
+          stack' = push_expr_children(arena, #block(blk), srest);
+        };
+      },
+      other -> {
+        stack' = push_expr_children(arena, other, srest);
+      },
+    };
+  }.found
+}

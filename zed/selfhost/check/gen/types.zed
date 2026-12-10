@@ -1,0 +1,366 @@
+//! Core generation-checking diagnostic codes, checkpoint/step-count/retention/plan types, and diagnostic
+//! emitters backing `check.gen.*` (`design/03-04 §4.1–§4.6`).
+//!
+//! Mirrors: crates/zed-check/src/gen.rs
+
+import check.gen.boundary_types.{BoundaryCoverageResult, DisjointnessProof, MultiDimObligation};
+
+import check.s3_core.env.{CheckEnv, check_env_push_diag};
+
+import diag.model.{diag_error, diag_with_note};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import types.arena_node.{TypeId};
+
+/// Illegal field/value read of enclosing loop's own binding inside its body (`walk.x`).
+E_GEN_SELF_LOOP_FIELD = "E_GEN_SELF_LOOP_FIELD";
+
+/// Reading a primed variable `x'` inside a loop step outside `until`.
+E_GEN_PRIMED_READ = "E_GEN_PRIMED_READ";
+
+/// Unprimed keyed push `x[k] <- e` inside a `loop`.
+E_GEN_UNPRIMED_LOOP_PUSH = "E_GEN_UNPRIMED_LOOP_PUSH";
+
+/// Invalid `initial` scope, un-updated `initial` target, or `initial` reading loop-local names.
+E_GEN_INITIAL_SCOPE = "E_GEN_INITIAL_SCOPE";
+
+/// `with carryForward` placed on a keyed `initial` statement.
+E_GEN_CARRY_FORWARD_KEYED = "E_GEN_CARRY_FORWARD_KEYED";
+
+/// Duplicate or overlapping `(variable, negative frame index)` boundary.
+E_GEN_BOUNDARY_COLLISION = "E_GEN_BOUNDARY_COLLISION";
+
+/// Recurrence generation variable left un-updated on a non-breaking path.
+E_GEN_UNUPDATED_RECURRENCE = "E_GEN_UNUPDATED_RECURRENCE";
+
+/// Non-key-dependent `*.` mutating call inside a `for` or `IndexedDef`.
+E_GEN_NON_DISJOINT_MUT = "E_GEN_NON_DISJOINT_MUT";
+
+/// Negative-offset self-read or implicit sentinel not covered by boundaries.
+E_GEN_MISSING_BOUNDARY = "E_GEN_MISSING_BOUNDARY";
+
+/// Forbidden forward self-read (`frames[t + k]` or `a[i + k]`).
+E_GEN_FORWARD_READ = "E_GEN_FORWARD_READ";
+
+/// Unbounded data-dependent lookback (`x[i - k[i]]`).
+E_GEN_UNBOUNDED_LOOKBACK = "E_GEN_UNBOUNDED_LOOKBACK";
+
+/// `while` or `until` guard pure type is not `bool`.
+E_GEN_GUARD_NOT_BOOL = "E_GEN_GUARD_NOT_BOOL";
+
+/// `break;`, `while`, or `until` outside `loop`/`for` or across a lambda/fn.
+E_GEN_BREAK_INVALID = "E_GEN_BREAK_INVALID";
+
+/// Runtime `sim::frames` read on a loop without a proven step bound or `with bound(n)`.
+E_GEN_UNBOUNDED_FRAMES = "E_GEN_UNBOUNDED_FRAMES";
+
+/// Invalid `with bound(n)` facet argument.
+E_GEN_INVALID_BOUND_FACET = "E_GEN_INVALID_BOUND_FACET";
+
+/// Overlapping domains across piecewise `IndexedDef` or push-mode writers.
+E_GEN_PIECEWISE_COLLISION = "E_GEN_PIECEWISE_COLLISION";
+
+/// Same-index zero-offset self-cycle (`a[i] = a[i]`, `frames[t]`).
+E_GEN_SELF_CYCLE = "E_GEN_SELF_CYCLE";
+
+/// Unversioned dynamic self-read not statically proved strictly prior.
+E_GEN_UNVERSIONED_SELF_READ = "E_GEN_UNVERSIONED_SELF_READ";
+
+/// Cyclic intra-step break-checkpoint DAG or primed variable entering a break decision closure.
+E_GEN_BREAK_CHECKPOINT_CYCLE = "E_GEN_BREAK_CHECKPOINT_CYCLE";
+
+/// Piecewise writer domains could not be statically proved disjoint without `with reducer(...)`.
+E_GEN_UNPROVED_DISJOINTNESS = "E_GEN_UNPROVED_DISJOINTNESS";
+
+/// Keyed `*.` mutating call uses a non-injective or unverified index expression.
+E_GEN_NON_INJECTIVE_MUT_KEY = "E_GEN_NON_INJECTIVE_MUT_KEY";
+
+/// Execution timing of a loop stop guard (`design/03-04 §4.3`).
+///
+/// ## Variants
+/// - [#before]: Pre-step `while` guard.
+/// - [#after]: Post-step `until` guard.
+type GuardPos = #before | #after;
+
+/// Checked metadata for a single `while` or `until` guard.
+///
+/// ## Fields
+/// - [pos]: [GuardPos].
+/// - [stmt]: Statement handle.
+/// - [cond]: Guard condition expression.
+/// - [bubbled_atoms]: Extracted failure atoms (`never` if pure).
+struct GuardPlan { pos: GuardPos, stmt: StmtId, cond: ExprId, bubbled_atoms: TypeId }
+
+/// Inferred physical retention window for a single generation variable (`§4.6`).
+///
+/// ## Variants
+/// - [#inPlaceZero]: Static zero-copy Perceus in-place overwrite.
+/// - [#fixed]: Fixed ring-buffer window of `k >= 1` historical frames.
+type RetentionWindow = #inPlaceZero | #fixed(int);
+
+/// Returns numeric frame count (`0` for `#inPlaceZero`, `k` for `#fixed(k)`).
+///
+/// ## Params
+/// - [w]: Retention window.
+///
+/// ## Returns
+/// Non-negative frame count.
+retention_frames(w: RetentionWindow) -> int = match w { #inPlaceZero -> 0, #fixed(k) -> k };
+
+/// Raises [w] to cover at least [needed] historical frames.
+///
+/// ## Params
+/// - [w]: Current retention window.
+/// - [needed]: Minimum required frames.
+///
+/// ## Returns
+/// Raised [RetentionWindow].
+retention_max_frames(w: RetentionWindow, needed: int) -> RetentionWindow {
+  cur = retention_frames(w);
+  best = if needed > cur then needed else cur;
+  if best <= 0 then #inPlaceZero else #fixed(best)
+}
+
+/// One phased checkpoint barrier `level >= 1` in `U_1 <= ... <= U_m`.
+///
+/// ## Fields
+/// - [level]: 1-based checkpoint barrier level.
+/// - [breaks]: Indices into `BreakDagInput.breaks`.
+/// - [new_bindings]: Indices into `BreakDagInput.bindings` entering `U_level \ U_{level - 1}`.
+struct CheckpointLevel { level: int, breaks: [int], new_bindings: [int] }
+
+/// Complete `$O(b + v + e)` deterministic `U_k` break-checkpoint plan (`§4.3`).
+///
+/// ## Fields
+/// - [break_levels]: Per-break 1-based topological level.
+/// - [binding_min_level]: Per-binding earliest checkpoint level (`#none` if outside every `U_k`).
+/// - [checkpoints]: Ordered checkpoint barriers `1..=max_level`.
+/// - [primed_in_decision_closure]: True iff any primed update entered a break's decision closure.
+/// - [acyclic]: True iff the break dependency graph was acyclic.
+/// - [key_only_bindings]: Per-binding flag (`true` iff depends only on `t` and outer scope).
+struct BreakCheckpointPlan {
+  break_levels: [int],
+  binding_min_level: [int | #none],
+  checkpoints: [CheckpointLevel],
+  primed_in_decision_closure: bool,
+  acyclic: bool,
+  key_only_bindings: [bool],
+}
+
+/// Returns `true` when [binding_idx] belongs to `U_level` (`$O(1)`).
+///
+/// ## Params
+/// - [plan]: Checkpoint plan.
+/// - [binding_idx]: Step-local binding index.
+/// - [level]: 1-based checkpoint level.
+///
+/// ## Returns
+/// `true` iff in `U_level`.
+checkpoint_in_level(
+  plan: BreakCheckpointPlan,
+  binding_idx: int,
+  level: int,
+) -> bool = match plan.binding_min_level[binding_idx] else #outOfBounds -> #none {
+  #none -> false,
+  min_lvl -> min_lvl <= level,
+};
+
+/// Closed-form Presburger piecewise-linear expression for `sim::len` (`§4.4`).
+///
+/// ## Variants
+/// - [#exactConst]: Known exact compile-time step count `c >= 0`.
+/// - [#maxZero]: `max(bound + delta, 0)`.
+/// - [#affineCeilDiv]: Affine induction ceiling division.
+/// - [#domainLen]: Exact length of stop-free `for` generator domain.
+/// - [#minForms]: Minimum of multiple Presburger-bounded stop conditions.
+type ClosedFormLen = #exactConst(int)
+  | #maxZero(ExprId, int)
+  | #affineCeilDiv(ExprId | #none, int | #none, ExprId, int | #none, int, int, int)
+  | #domainLen(ExprId)
+  | #minForms([ClosedFormLen]);
+
+/// Classification of a loop's or `for`'s step count (`§4.4`).
+///
+/// ## Variants
+/// - [#presburger]: Statically counted via Presburger quantifier elimination.
+/// - [#runtimeTested]: Non-Presburger or unguarded stop requiring runtime testing.
+type StepCountKind = #presburger(ClosedFormLen) | #runtimeTested;
+
+/// Complete synthesized step-count plan for a `loop` or `for` expression.
+///
+/// ## Fields
+/// - [kind]: [StepCountKind].
+/// - [has_upper_bound]: True when statically upper-bounded.
+/// - [may_be_zero]: True when `sim::len` may be `0`.
+/// - [exact_const]: Exact constant step count when statically known.
+struct StepCountPlan {
+  kind: StepCountKind,
+  has_upper_bound: bool,
+  may_be_zero: bool,
+  exact_const: int | #none,
+}
+
+/// Returns `true` when [plan] is statically counted via Presburger synthesis.
+///
+/// ## Params
+/// - [plan]: Step-count plan.
+///
+/// ## Returns
+/// `true` iff `#presburger(_)`.
+step_count_is_static(plan: StepCountPlan) -> bool = match plan.kind {
+  #presburger(_) -> true,
+  #runtimeTested -> false,
+};
+
+/// Checked plan for a single generation variable inside a `loop`.
+///
+/// ## Fields
+/// - [name]: Unprimed base symbol.
+/// - [ty]: Committed semantic `TypeId`.
+/// - [is_local]: Hidden from frames/result via `local` / default-local.
+/// - [carry_forward]: Declared `with carryForward` (or default under `DotAssign`).
+/// - [uses_carry_forward_fallback]: Implicit `x' = x` fallback synthesized.
+/// - [retention]: Inferred [RetentionWindow].
+struct GenVarPlan {
+  name: SymId,
+  ty: TypeId,
+  is_local: bool,
+  carry_forward: bool,
+  uses_carry_forward_fallback: bool,
+  retention: RetentionWindow,
+}
+
+/// Checked plan for a single top-level step-local binding inside a `loop`.
+///
+/// ## Fields
+/// - [name]: Binding symbol.
+/// - [base_ty]: Base binding `TypeId`.
+/// - [frame_ty]: Frame field `TypeId` (`T` or `T | #skippedByBreak`).
+/// - [result_ty]: Post-loop result field `TypeId`.
+/// - [is_local]: Hidden from frames/result.
+/// - [in_u1]: Inside checkpoint closure `U_1`.
+/// - [key_only]: Depends only on `t` and outer scope.
+/// - [parallel_fam_eligible]: `key_only && statically_counted`.
+struct StepLocalPlan {
+  name: SymId,
+  base_ty: TypeId,
+  frame_ty: TypeId,
+  result_ty: TypeId,
+  is_local: bool,
+  in_u1: bool,
+  key_only: bool,
+  parallel_fam_eligible: bool,
+}
+
+/// Complete checked plan for a `loop` or `for` expression.
+///
+/// ## Fields
+/// - [expr]: Expression handle of the `loop` or `for`.
+/// - [is_loop]: `true` for `Expr::Loop`, `false` for `Expr::For`.
+/// - [step_var]: Optional explicit step index symbol.
+/// - [loop_name]: Optional enclosing binding name.
+/// - [gen_vars]: Generation variable plans in first-seen order.
+/// - [step_locals]: Step-local plans in source order.
+/// - [guards]: Checked `while`/`until` guard plans.
+/// - [checkpoints]: `U_k` break-checkpoint plan.
+/// - [step_count]: Presburger or runtime step-count plan.
+/// - [frame_ty]: Synthesized frame record type.
+/// - [result_ty]: Synthesized post-loop result type.
+/// - [demanded_bound]: Explicit `with bound(n)` demanded by external `::frames` reads.
+/// - [guard_atoms]: Bubbled guard failure atoms (`never` if pure).
+struct GenLoopPlan {
+  expr: ExprId,
+  is_loop: bool,
+  step_var: SymId | #none,
+  loop_name: SymId | #none,
+  gen_vars: [GenVarPlan],
+  step_locals: [StepLocalPlan],
+  guards: [GuardPlan],
+  checkpoints: BreakCheckpointPlan,
+  step_count: StepCountPlan,
+  frame_ty: TypeId,
+  result_ty: TypeId,
+  demanded_bound: int | #none,
+  guard_atoms: TypeId,
+}
+
+/// Stable handle keying a checked [IndexedDefPlan].
+///
+/// ## Variants
+/// - [#stmt]: Block- or loop-local `Stmt::IndexedDef`.
+/// - [#decl]: Top-level or annotated `Decl::IndexedDef`.
+type IndexedDefKey = #stmt(StmtId) | #decl(DeclId);
+
+/// Canonical map key encoding for [IndexedDefKey]: `(tag, raw_id)`.
+///
+/// ## Params
+/// - [k]: Indexed-def key.
+///
+/// ## Returns
+/// `(0, sid)` or `(1, did)`.
+indexed_def_key_pair(k: IndexedDefKey) -> (int, int) = match k { #stmt(s) -> (0, s), #decl(d) -> (1, d) };
+
+/// Complete checked plan for an `IndexedDef` family equation.
+///
+/// ## Fields
+/// - [name]: Family name symbol.
+/// - [is_local]: True when declared `local`.
+/// - [dims]: Dimensionality (number of bracketed index keys).
+/// - [key_ty]: Synthesized key domain type.
+/// - [value_ty]: Synthesized element value type.
+/// - [morphism_ty]: Synthesized bounded morphism type.
+/// - [boundary_1d]: 1D boundary coverage outcome (when `dims == 1`).
+/// - [multi_dim_obligations]: Multi-dimensional `#assertEmpty` obligations (when `dims >= 2`).
+/// - [disjointness]: Pairwise disjointness proof across all pieces.
+struct IndexedDefPlan {
+  name: SymId,
+  is_local: bool,
+  dims: int,
+  key_ty: TypeId,
+  value_ty: TypeId,
+  morphism_ty: TypeId,
+  boundary_1d: BoundaryCoverageResult | #none,
+  multi_dim_obligations: [MultiDimObligation],
+  disjointness: DisjointnessProof,
+}
+
+/// Appends a generation error diagnostic onto [env].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [code]: Diagnostic code string.
+/// - [span]: Error span.
+/// - [msg]: Error headline.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_gen_error(
+  env: CheckEnv,
+  code: Utf8String,
+  span: Span,
+  msg: Utf8String,
+) -> CheckEnv = check_env_push_diag(env, diag_error(code, span, msg));
+
+/// Appends a generation error diagnostic with an explanatory note onto [env].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [code]: Diagnostic code string.
+/// - [span]: Error span.
+/// - [msg]: Error headline.
+/// - [note]: Explanatory note.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+emit_gen_error_with_note(
+  env: CheckEnv,
+  code: Utf8String,
+  span: Span,
+  msg: Utf8String,
+  note: Utf8String,
+) -> CheckEnv = check_env_push_diag(env, diag_with_note(diag_error(code, span, msg), note));

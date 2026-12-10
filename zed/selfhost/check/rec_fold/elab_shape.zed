@@ -1,0 +1,433 @@
+//! Shared AST/type structural shape descriptors and plan extraction for `.fold` and `.map` elaboration
+//! (`R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold/elab_shape.rs
+
+import check.rec_fold.elab_shape_ast.{lower_decl_shape};
+
+import check.rec_fold.elab_shape_euler.{extract_euler_scc};
+
+import check.rec_fold.elab_shape_map.{build_map_graph, rec_to_zir_ty};
+
+import check.rec_fold.elab_shape_types.{
+  AbortAtomCheck,
+  RecMemberShape,
+  RecShapeGraph,
+  ShapeNode,
+  classify_abort_atoms,
+  collect_root_atom_tags,
+  lower_type_node_shape,
+};
+
+import check.rec_fold.index_build.{RecFoldTable};
+
+import check.rec_fold.types.{RecFoldPlan, split_loose_atoms};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.subtype.{is_subtype};
+
+import zir.rec.types.{ZirRecFoldOp};
+
+/// Source of one ordered call argument for recursive `.fold`/`.map` elaboration.
+///
+/// ## Variants
+/// - [#expr]: Explicit expression handle.
+/// - [#pun]: Punned identifier `(sym, span)`.
+type ArgSource = #expr(ExprId) | #pun(SymId, Span);
+
+/// Converts one `CallArg` into an [ArgSource].
+local arg_to_source(a: CallArg) -> ArgSource = match a.value {
+  #none -> #pun(match a.label { #none -> SymId(raw: 0), s -> s }, a.span),
+  v -> #expr(v),
+};
+
+/// Orders `.fold` or `.map` call arguments to match `plan.scc_members` or `plan.transforms`, prepending
+/// [receiver] at index `0`.
+///
+/// ## Params
+/// - [table]: Unit `RecFoldTable`.
+/// - [call_id]: Method call expression handle.
+/// - [receiver]: Receiver expression handle.
+/// - [args]: Surface call arguments.
+///
+/// ## Returns
+/// Ordered `[ArgSource]` list.
+ordered_rec_call_sources(
+  table: RecFoldTable,
+  call_id: ExprId,
+  receiver: ExprId,
+  args: [CallArg],
+) -> [ArgSource] {
+  base: [ArgSource] = [#expr(receiver)];
+  match table.fold_plans.get(call_id) {
+    #notFound -> match table.map_plans.get(call_id) {
+      #notFound -> base,
+      mplan -> loop i {
+        initial .out = base;
+        while i < mplan.transforms.len;
+        out' = match mplan.transforms[i] {
+          #outOfBounds -> out,
+          tr -> {
+            hit = loop k {
+              initial .f: ArgSource | #none = #none;
+              while k < args.len && match f { #none -> true, _ -> false };
+              f' = match args[k] {
+                #outOfBounds -> #none,
+                a -> match a.label {
+                  #none -> #none,
+                  l -> if l.raw == tr.param_name.raw then arg_to_source(a) else #none,
+                },
+              };
+            }.f;
+            match hit { #none -> out, s -> out.push(s) }
+          },
+        };
+      }.out,
+    },
+    fplan -> if fplan.member_algs.len <= 1 {
+      match args[0] { #outOfBounds -> base, a0 -> base.push(arg_to_source(a0)) }
+    } else {
+      loop i {
+        initial .out = base;
+        while i < fplan.member_algs.len;
+        out' = match fplan.member_algs[i] {
+          #outOfBounds -> out,
+          malg -> {
+            hit = loop k {
+              initial .f: ArgSource | #none = #none;
+              while k < args.len && match f { #none -> true, _ -> false };
+              f' = match args[k] {
+                #outOfBounds -> #none,
+                a -> match (a.label, malg.name) {
+                  (l, mn) -> if l.raw == mn.raw then arg_to_source(a) else #none,
+                  _ -> #none,
+                },
+              };
+            }.f;
+            match hit { #none -> out, s -> out.push(s) }
+          },
+        };
+      }.out
+    },
+  }
+}
+
+/// Checks whether [param_ty] accepts failure [atoms] iteratively.
+local type_accepts_atoms(arena: TypeArena, param_ty: TypeId, atoms: TypeId) -> bool {
+  et: [TypeId] = [];
+  loop {
+    initial stack: [TypeId] = [param_ty];
+    initial .hit = false;
+    while !hit && stack.len > 0;
+    (srest, cur) = stack.pop() else #empty -> (et, arena.never);
+    match arena_get(arena, cur) {
+      #atomPayload(_, pay) -> {
+        stack' = srest;
+        if match is_subtype(arena, atoms.raw, pay.raw) { #ok(b) -> b, #refusal(_) -> false } {
+          hit' = true;
+        };
+      },
+      #union(arms) -> {
+        stack' = srest.concat(arms);
+      },
+      #record(rt) -> {
+        stack' = srest;
+        found = loop i {
+          initial .ok = false;
+          while !ok && i < rt.fields.len;
+          ft = match rt.fields[i] { #outOfBounds -> arena.never, f -> f.ty };
+          if match is_subtype(arena, atoms.raw, ft.raw) { #ok(b) -> b, #refusal(_) -> false } {
+            ok' = true;
+          };
+        }.ok;
+        if found {
+          hit' = true;
+        };
+      },
+      #tuple(ts) -> {
+        stack' = srest;
+        found = loop i {
+          initial .ok = false;
+          while !ok && i < ts.len;
+          t = ts[i] else #outOfBounds -> arena.never;
+          if match is_subtype(arena, atoms.raw, t.raw) { #ok(b) -> b, #refusal(_) -> false } {
+            ok' = true;
+          };
+        }.ok;
+        if found {
+          hit' = true;
+        };
+      },
+      _ -> {
+        stack' = srest;
+      },
+    };
+  }.hit
+}
+
+/// Returns `true` when member [idx] in [plan] needs an explicit abort-atom check.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [plan]: Checked `RecFoldPlan`.
+/// - [idx]: SCC member index.
+///
+/// ## Returns
+/// Pair `(updated_arena, needs_abort)`.
+member_abort_needed(arena: TypeArena, plan: RecFoldPlan, idx: int) -> (
+  TypeArena,
+  bool,
+) = match plan.member_algs[idx] {
+  #outOfBounds -> (arena, false),
+  m -> {
+    (ar1, _, ratoms) = split_loose_atoms(arena, m.result_ty);
+    if type_id_eq(ratoms, ar1.never) { (ar1, false) } else {
+      (ar2, _, res_atoms) = split_loose_atoms(ar1, plan.result_ty);
+      sub = match is_subtype(ar2, ratoms.raw, res_atoms.raw) { #ok(b) -> b, #refusal(_) -> false };
+      if !sub { (ar2, false) } else {
+        any_reject = loop i {
+          initial .hit = false;
+          while !hit && i < plan.member_algs.len;
+          pt = match plan.member_algs[i] { #outOfBounds -> ar2.any, o -> o.alg_param_ty };
+          if !type_accepts_atoms(ar2, pt, ratoms) {
+            hit' = true;
+          };
+        }.hit;
+        (ar2, any_reject)
+      }
+    }
+  },
+};
+
+/// Builds a `RecShapeGraph` for an anonymous `Mu` recursive `.fold`.
+local build_anonymous_mu_fold_graph(env: CheckEnv, receiver: ExprId, plan: RecFoldPlan) -> (
+  CheckEnv,
+  RecShapeGraph | #none,
+) = match check_env_expr_ty(env, receiver) {
+  #none -> (env, #none),
+  recv_ty -> match plan.member_algs[0] {
+    #outOfBounds -> (env, #none),
+    malg -> {
+      (ar1, pure_recv, recv_atoms) = split_loose_atoms(env.arena, recv_ty);
+      match arena_get(ar1, pure_recv) {
+        #mu(_, body) -> {
+          (nodes, root_node) = lower_type_node_shape(ar1, body, []);
+          (ar2, need) = member_abort_needed(ar1, plan, 0);
+          ab_st = if need {
+            (a, b) = classify_abort_atoms(ar2, malg.result_ty);
+            .ar = a;
+            .ab: AbortAtomCheck | #none = b;
+          } else {
+            .ar = ar2;
+            .ab: AbortAtomCheck | #none = #none;
+          };
+          valid_tags = collect_root_atom_tags(nodes, root_node);
+          graph = RecShapeGraph(
+            is_fold: true,
+            root_member: 0,
+            members: [
+              RecMemberShape(
+                root_node:,
+                result_ty: rec_to_zir_ty(ab_st.ar, malg.result_ty),
+                abort_atoms: ab_st.ab,
+              ),
+            ],
+            nodes:,
+            mapper_aborts: [],
+            recv_valid_atom_tags: valid_tags,
+            recv_has_loose_atoms: !type_id_eq(recv_atoms, ab_st.ar.never),
+            pure_euler_fold: #none,
+            pure_euler_map: #none,
+          );
+          (env with { arena = ab_st.ar }, graph)
+        },
+        _ -> (env with { arena = ar1 }, #none),
+      }
+    },
+  },
+};
+
+/// Finalizes a named fold graph with receiver loose-atom classification and optional pure Euler op.
+local finish_fold_graph(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  receiver: ExprId,
+  plan: RecFoldPlan,
+  scc_defs: [DefId],
+  root_member: int,
+  ar_in: TypeArena,
+  ns: [ShapeNode],
+  mems: [RecMemberShape],
+) -> (CheckEnv, RecShapeGraph) {
+  rn = match mems[root_member] { #outOfBounds -> 0, m -> m.root_node };
+  valid_tags = collect_root_atom_tags(ns, rn);
+  (ar_r, has_loose) = match check_env_expr_ty(env, receiver) {
+    #none -> (ar_in, false),
+    rt -> {
+      (a2, _, la) = split_loose_atoms(ar_in, rt);
+      (a2, !type_id_eq(la, a2.never))
+    },
+  };
+  no_abort = loop i {
+    initial .ok = true;
+    while ok && i < mems.len;
+    has_ab = match mems[i] { #outOfBounds -> true, m -> match m.abort_atoms { #none -> false, _ -> true } };
+    if has_ab {
+      ok' = false;
+    };
+  }.ok;
+  pure_ef: (ZirRecFoldOp, [[bool]]) | #none = if no_abort {
+    match extract_euler_scc(inputs, table, scc_defs, ns, mems, #none) {
+      #none -> #none,
+      (em, multi) -> (
+        ZirRecFoldOp(
+          root_member:,
+          members: em,
+          parallel_independent_children: plan.parallel_independent_children,
+          fused_map_params: [],
+        ),
+        multi,
+      ),
+    }
+  } else { #none };
+  graph = RecShapeGraph(
+    is_fold: true,
+    root_member:,
+    members: mems,
+    nodes: ns,
+    mapper_aborts: [],
+    recv_valid_atom_tags: valid_tags,
+    recv_has_loose_atoms: has_loose,
+    pure_euler_fold: pure_ef,
+    pure_euler_map: #none,
+  );
+  (env with { arena = ar_r }, graph)
+}
+
+/// Finds the SCC index of optional target `DefId` inside [scc_defs].
+local find_root_member(scc_defs: [DefId], target_def: DefId | #none) -> int = match target_def {
+  #none -> 0,
+  td -> loop i {
+    initial .h = 0;
+    initial found = false;
+    while !found && i < scc_defs.len;
+    if (scc_defs[i] else #outOfBounds -> DefId(raw: -1)).raw == td.raw {
+      h' = i;
+      found' = true;
+    };
+  }.h,
+};
+
+/// Builds a `RecShapeGraph` for a named recursive `.fold` plan.
+local build_fold_graph(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  receiver: ExprId,
+  plan: RecFoldPlan,
+) -> (CheckEnv, RecShapeGraph | #none) {
+  scc_defs: [DefId] = if plan.scc_members.len > 0 { plan.scc_members } else {
+    match plan.target_def { #none -> [], d -> [d] }
+  };
+  if scc_defs.len == 0 { build_anonymous_mu_fold_graph(env, receiver, plan) } else {
+    root_member = find_root_member(scc_defs, plan.target_def);
+    mmap = loop i {
+      initial .m: Map(int, int) = Map();
+      while i < scc_defs.len;
+      m' = m.set((scc_defs[i] else #outOfBounds -> DefId(raw: -1)).raw, i);
+    }.m;
+    pmap: Map(int, int) = Map();
+    built = loop i {
+      initial .ar = env.arena;
+      initial .ns: [ShapeNode] = [];
+      initial .mems: [RecMemberShape] = [];
+      initial .ok = true;
+      while ok && i < scc_defs.len;
+      md = scc_defs[i] else #outOfBounds -> DefId(raw: -1);
+      match table.index.decl_by_def.get(md.raw) {
+        #notFound -> {
+          ok' = false;
+        },
+        did -> match plan.member_algs[i] {
+          #outOfBounds -> {
+            ok' = false;
+          },
+          malg -> {
+            (ns1, rnode) = lower_decl_shape(inputs, table, did, mmap, pmap, ns);
+            (ar1, need) = member_abort_needed(ar, plan, i);
+            ab_st = if need {
+              (a, b) = classify_abort_atoms(ar1, malg.result_ty);
+              .ar = a;
+              .ab: AbortAtomCheck | #none = b;
+            } else {
+              .ar = ar1;
+              .ab: AbortAtomCheck | #none = #none;
+            };
+            ar' = ab_st.ar;
+            ns' = ns1;
+            mems' = mems.push(
+              RecMemberShape(
+                root_node: rnode,
+                result_ty: rec_to_zir_ty(ab_st.ar, malg.result_ty),
+                abort_atoms: ab_st.ab,
+              ),
+            );
+          },
+        },
+      };
+    };
+    if !built.ok { (env with { arena = built.ar }, #none) } else {
+      finish_fold_graph(
+        env,
+        table,
+        inputs,
+        receiver,
+        plan,
+        scc_defs,
+        root_member,
+        built.ar,
+        built.ns,
+        built.mems,
+      )
+    }
+  }
+}
+
+/// Builds a `RecShapeGraph` for checked `.fold` or `.map` call expression [call_id].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Unit `RecFoldTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [call_id]: Call expression handle.
+/// - [receiver]: Receiver expression handle.
+///
+/// ## Returns
+/// Pair `(updated_env, RecShapeGraph | #none)`.
+build_rec_shape_graph(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  call_id: ExprId,
+  receiver: ExprId,
+) -> (CheckEnv, RecShapeGraph | #none) = match table.fold_plans.get(call_id) {
+  #notFound -> match table.map_plans.get(call_id) {
+    #notFound -> (env, #none),
+    mplan -> build_map_graph(env, table, inputs, call_id, receiver, mplan),
+  },
+  fplan -> build_fold_graph(env, table, inputs, receiver, fplan),
+};

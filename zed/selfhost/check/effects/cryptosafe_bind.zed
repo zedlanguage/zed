@@ -1,0 +1,444 @@
+//! Binding, pattern, initializer, annotation, and AST-type secret-taint helpers for `@cryptosafe`
+//! (`design/04-04 §7.2`, `design/05-02 §2.5(4)`).
+//!
+//! Mirrors: crates/zed-check/src/effects/cryptosafe_bind.rs
+
+import check.effects.facts_helpers.{push_ast_type_children};
+
+import check.s3_core.env.{CheckEnv, ResolvedView, check_env_binder_def, rv_pat_resolution};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.source_file.{utf8_byte_slice};
+
+import span.types.{Span, span_new, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_pat_span, arena_ty};
+
+import syntax.ast.decl_annot.{Annot, BindTarget};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.gen_keys.{InitTarget};
+
+import syntax.ast.ids.{ExprId, PatId, TypeId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import syntax.ast.ty_pat.{PatField, TypeFacet};
+
+/// Read-only context shared across `@cryptosafe` secret-scanning passes.
+///
+/// ## Fields
+/// - [env]: Active `CheckEnv`.
+/// - [ast]: Owning `AstArena`.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+struct CryptoCtx { env: CheckEnv, ast: AstArena, resolved: ResolvedView, interner: StringInterner }
+
+/// Accumulated `@cryptosafe` regions, secret definitions, direct secret expressions, and CT sites.
+///
+/// ## Fields
+/// - [cryptosafe_exprs]: Expressions inside `@cryptosafe` scopes.
+/// - [secret_defs]: Secret-tainted raw `DefId`s.
+/// - [direct_secret_exprs]: Expressions directly carrying `with secret` / `with taint(#secret)`.
+/// - [def_rev_deps]: Reverse dependency edges `used_def -> [dependent_def]`.
+/// - [bind_rhss]: `(def_id, rhs_expr)` pairs for binding propagation.
+/// - [loop_defs]: Loop-state raw `DefId`s excluded from straight-line width propagation.
+/// - [ct_candidates]: `(site_expr, scrutinee_expr)` pairs eligible for branchless CT marking.
+struct CryptoScan {
+  cryptosafe_exprs: Set(int),
+  secret_defs: Set(int),
+  direct_secret_exprs: Set(int),
+  def_rev_deps: Map(int, [DefId]),
+  bind_rhss: [(DefId, ExprId)],
+  loop_defs: Set(int),
+  ct_candidates: [(ExprId, ExprId)],
+}
+
+/// Creates a fresh empty [CryptoScan].
+///
+/// ## Returns
+/// Empty [CryptoScan].
+crypto_scan_new() -> CryptoScan = CryptoScan(
+  cryptosafe_exprs: Set(),
+  secret_defs: Set(),
+  direct_secret_exprs: Set(),
+  def_rev_deps: Map(),
+  bind_rhss: [],
+  loop_defs: Set(),
+  ct_candidates: [],
+);
+
+/// Strips matching leading and trailing `"` quote bytes from [raw].
+local trim_quotes(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  lo = loop {
+    initial .i = 0;
+    while i < n && (raw.byte_at(i) else #outOfBounds -> 0) == 34;
+    i' = i + 1;
+  }.i;
+  hi = loop {
+    initial .j = n;
+    while j > lo && (raw.byte_at(j - 1) else #outOfBounds -> 0) == 34;
+    j' = j - 1;
+  }.j;
+  utf8_byte_slice(raw, lo, hi) else #none -> ""
+}
+
+/// Returns `true` when annotation list [annots] contains an annotation named [target].
+///
+/// ## Params
+/// - [annots]: Annotation list.
+/// - [interner]: Shared `StringInterner`.
+/// - [target]: Expected annotation name.
+///
+/// ## Returns
+/// `true` iff present.
+annots_have_name(annots: [Annot], interner: StringInterner, target: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < annots.len && !found;
+  found' = match annots[i] {
+    #outOfBounds -> false,
+    a -> match interner_resolve(interner, a.name) { #none -> false, s -> s == target },
+  };
+}.found;
+
+/// Returns `true` when facet call `facet(args)` marks `#secret` taint.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [facet]: Facet name symbol.
+/// - [args]: Facet arguments.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `true` iff secret-tainting facet.
+facet_call_is_secret(
+  ast: AstArena,
+  facet: SymId,
+  args: [CallArg],
+  interner: StringInterner,
+) -> bool = match interner_resolve(interner, facet) {
+  #none -> false,
+  name -> if name == "secret" { true } else if name == "taint" {
+    loop i {
+      initial .hit = false;
+      while i < args.len && !hit;
+      hit' = match args[i] {
+        #outOfBounds -> false,
+        arg -> match arg.value {
+          #none -> false,
+          v -> match arena_expr(ast, v) {
+            #atom(s) -> match interner_resolve(interner, s) { #none -> false, t -> t == "secret" },
+            #name(s) -> match interner_resolve(interner, s) { #none -> false, t -> t == "secret" },
+            #string(s) -> match interner_resolve(interner, s) {
+              #none -> false,
+              raw -> trim_quotes(raw) == "secret",
+            },
+            _ -> false,
+          },
+        },
+      };
+    }.hit
+  } else { false },
+};
+
+/// Returns `true` when any annotation in [annots] marks secret taint.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [annots]: Annotation list.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `true` iff any annotation carries secret taint.
+annots_have_secret(ast: AstArena, annots: [Annot], interner: StringInterner) -> bool = loop i {
+  initial .hit = false;
+  while i < annots.len && !hit;
+  hit' = match annots[i] { #outOfBounds -> false, a -> facet_call_is_secret(ast, a.name, a.args, interner) };
+}.hit;
+
+/// Iteratively checks whether AST type [root] carries a secret taint facet.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [root]: AST `TypeId`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `true` iff any reachable type facet is secret.
+ast_type_has_secret(ast: AstArena, root: TypeId, interner: StringInterner) -> bool {
+  et: [TypeId] = [];
+  ef: [TypeFacet] = [];
+  loop {
+    initial stack: [TypeId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (srest, tid) = stack.pop() else #empty -> (et, 0);
+    facets = match arena_type_facets(ast, tid) { #none -> ef, fs -> fs };
+    has_sec = loop i {
+      initial .h = false;
+      while i < facets.len && !h;
+      h' = match facets[i] {
+        #outOfBounds -> false,
+        f -> facet_call_is_secret(ast, f.facet, f.args, interner),
+      };
+    }.h;
+    if has_sec {
+      found' = true;
+      stack' = srest;
+    } else {
+      stack' = match arena_ty(ast, tid) {
+        #none -> srest,
+        #arrow(ar) -> srest.push(ar.ret),
+        other -> push_ast_type_children(other, srest),
+      };
+    };
+  }.found
+}
+
+/// Scans parameter types for secret taint and appends default expressions onto [expr_work].
+///
+/// ## Params
+/// - [ctx]: Active [CryptoCtx].
+/// - [params]: Parameter declarations.
+/// - [in_cs]: Whether currently inside `@cryptosafe`.
+/// - [scan]: Active [CryptoScan].
+/// - [expr_work]: Expression worklist.
+///
+/// ## Returns
+/// `(CryptoScan, [(ExprId, bool)])`.
+scan_params_crypto(
+  ctx: CryptoCtx,
+  params: [Param],
+  in_cs: bool,
+  scan: CryptoScan,
+  expr_work: [(ExprId, bool)],
+) -> (CryptoScan, [(ExprId, bool)]) {
+  st = loop i {
+    initial .sc = scan;
+    initial .ew = expr_work;
+    while i < params.len;
+    (sc', ew') = match params[i] {
+      #outOfBounds -> (sc, ew),
+      p -> {
+        sc1 = match p.ty {
+          #none -> sc,
+          tid -> if ast_type_has_secret(ctx.ast, tid, ctx.interner) {
+            match check_env_binder_def(ctx.env, p.name, p.span) {
+              #none -> sc,
+              pdef -> sc with { secret_defs = sc.secret_defs.insert(pdef.raw) },
+            }
+          } else { sc },
+        };
+        ew1 = match p.default { #none -> ew, d -> ew.push((d, in_cs)) };
+        (sc1, ew1)
+      },
+    };
+  };
+  (st.sc, st.ew)
+}
+
+/// Records secret type annotations and `(def_id, value)` dependencies for binding [targets].
+///
+/// ## Params
+/// - [ctx]: Active [CryptoCtx].
+/// - [targets]: Binding targets.
+/// - [ty]: Optional declared AST type.
+/// - [value]: RHS expression.
+/// - [decl_def]: Optional declaration `DefId`.
+/// - [span]: Optional binding span.
+/// - [scan]: Active [CryptoScan].
+///
+/// ## Returns
+/// Updated [CryptoScan].
+record_bind_secret(
+  ctx: CryptoCtx,
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+  decl_def: DefId | #none,
+  span: Span | #none,
+  scan: CryptoScan,
+) -> CryptoScan {
+  type_is_secret = match ty { #none -> false, tid -> ast_type_has_secret(ctx.ast, tid, ctx.interner) };
+  loop idx {
+    initial .sc = scan;
+    while idx < targets.len;
+    sc' = match targets[idx] {
+      #outOfBounds -> sc,
+      #name(sym) -> {
+        d_opt = if idx == 0 && targets.len == 1 && match decl_def { #none -> false, _ -> true } {
+          decl_def
+        } else { match span { #none -> #none, sp -> check_env_binder_def(ctx.env, sym, sp) } };
+        match d_opt {
+          #none -> sc,
+          def_id -> {
+            sd = if type_is_secret then sc.secret_defs.insert(def_id.raw) else sc.secret_defs;
+            sc with { secret_defs = sd, bind_rhss = sc.bind_rhss.push((def_id, value)) }
+          },
+        }
+      },
+      _ -> sc,
+    };
+  }.sc
+}
+
+/// Appends one `(def_id, value)` binding dependency if `(sym, sp)` resolves in `ctx.env`.
+local push_binder_rhs(
+  ctx: CryptoCtx,
+  sym: SymId,
+  sp: Span,
+  value: ExprId,
+  scan: CryptoScan,
+) -> CryptoScan = match check_env_binder_def(ctx.env, sym, sp) {
+  #none -> scan,
+  def_id -> scan with { bind_rhss = scan.bind_rhss.push((def_id, value)) },
+};
+
+/// Records secret type/value dependencies for loop `initial` target [target].
+///
+/// ## Params
+/// - [ctx]: Active [CryptoCtx].
+/// - [target]: Loop initializer target.
+/// - [value]: Initializer RHS expression.
+/// - [span]: Optional statement span.
+/// - [scan]: Active [CryptoScan].
+///
+/// ## Returns
+/// Updated [CryptoScan].
+record_init_secret(
+  ctx: CryptoCtx,
+  target: InitTarget,
+  value: ExprId,
+  span: Span | #none,
+  scan: CryptoScan,
+) -> CryptoScan = match span {
+  #none -> scan,
+  sp -> match target {
+    #typed(t) -> {
+      sc1 = if ast_type_has_secret(ctx.ast, t.ty, ctx.interner) {
+        match check_env_binder_def(ctx.env, t.name, sp) {
+          #none -> scan,
+          d -> scan with { secret_defs = scan.secret_defs.insert(d.raw) },
+        }
+      } else { scan };
+      push_binder_rhs(ctx, t.name, sp, value, sc1)
+    },
+    #names(syms) -> loop i {
+      initial .sc = scan;
+      while i < syms.len;
+      sc' = push_binder_rhs(ctx, syms[i] else #outOfBounds -> SymId(raw: -1), sp, value, sc);
+    }.sc,
+    #indexed(ix) -> push_binder_rhs(ctx, ix.name, sp, value, scan),
+    #frameBoundary(_) -> scan,
+  },
+};
+
+/// Collects pattern-field binders into [stack] and [scan].
+local collect_pat_field_binds(
+  ctx: CryptoCtx,
+  fields: [PatField],
+  source_expr: ExprId,
+  stack: [PatId],
+  scan: CryptoScan,
+) -> ([PatId], CryptoScan) {
+  st = loop i {
+    initial .sk = stack;
+    initial .sc = scan;
+    while i < fields.len;
+    (sk', sc') = match fields[i] {
+      #outOfBounds -> (sk, sc),
+      f -> match f.pat {
+        #none -> (sk, push_binder_rhs(ctx, f.name, f.span, source_expr, sc)),
+        sub -> (sk.push(sub), sc),
+      },
+    };
+  };
+  (st.sk, st.sc)
+}
+
+/// Iteratively collects all pattern bindings under [root_pat] depending on [source_expr].
+///
+/// ## Params
+/// - [ctx]: Active [CryptoCtx].
+/// - [root_pat]: Root pattern handle.
+/// - [source_expr]: Scrutinee or base expression handle.
+/// - [scan]: Active [CryptoScan].
+///
+/// ## Returns
+/// Updated [CryptoScan].
+collect_pat_secret_binds(
+  ctx: CryptoCtx,
+  root_pat: PatId,
+  source_expr: ExprId,
+  scan: CryptoScan,
+) -> CryptoScan {
+  ep: [PatId] = [];
+  loop {
+    initial stack: [PatId] = [root_pat];
+    initial .sc = scan;
+    while stack.len > 0;
+    (srest, pid) = stack.pop() else #empty -> (ep, 0);
+    match arena_pat(ctx.ast, pid) {
+      #none -> {
+        stack' = srest;
+      },
+      #name(_) -> {
+        stack' = srest;
+        sc' = match rv_pat_resolution(ctx.resolved, pid) {
+          #resSingle(def_id) -> sc with { bind_rhss = sc.bind_rhss.push((def_id, source_expr)) },
+          _ -> sc,
+        };
+      },
+      #is(pi) -> {
+        stack' = srest;
+        sc' = match pi.binder {
+          #none -> sc,
+          _ -> match rv_pat_resolution(ctx.resolved, pid) {
+            #resSingle(def_id) -> sc with { bind_rhss = sc.bind_rhss.push((def_id, source_expr)) },
+            _ -> sc,
+          },
+        };
+      },
+      #atom(pa) -> {
+        (sk1, sc1) = collect_pat_field_binds(ctx, pa.fields, source_expr, srest, sc);
+        stack' = sk1 ++ pa.ordered;
+        sc' = sc1;
+      },
+      #record(fs) -> {
+        (sk1, sc1) = collect_pat_field_binds(ctx, fs, source_expr, srest, sc);
+        stack' = sk1;
+        sc' = sc1;
+      },
+      #ctor(pc) -> {
+        (sk1, sc1) = collect_pat_field_binds(ctx, pc.fields, source_expr, srest, sc);
+        stack' = sk1;
+        sc' = sc1;
+      },
+      #list(pl) -> {
+        sc' = match pl.rest {
+          #none -> sc,
+          sym -> {
+            sp = match arena_pat_span(ctx.ast, pid) { #none -> span_synthetic(), s -> s };
+            rest_sp = if pl.items.len == 0 then sp else span_new(sp.file, sp.end, sp.end);
+            push_binder_rhs(ctx, sym, rest_sp, source_expr, sc)
+          },
+        };
+        stack' = srest ++ pl.items;
+      },
+      #tuple(items) -> {
+        stack' = srest ++ items;
+      },
+      #or(items) -> {
+        stack' = srest ++ items;
+      },
+      _ -> {
+        stack' = srest;
+      },
+    };
+  }.sc
+}

@@ -1,0 +1,459 @@
+//! Flat `O(V + E)` dependency graph, `CollectCtx` traversal state, and iterative two-pass liveness solver for
+//! `W_UNUSED_VALUE` (`design/03-05b §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/block_check/unused_val/collect.rs
+
+import check.block_check.post_slots.{BlockEffectSummary};
+
+import check.block_check.types.{BlockTable};
+
+import check.block_check.unused_val.diag.{BinderRecord, ExprStmtRecord};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, rv_def, rv_overload_candidates};
+
+import check.s3_core.lit_eval.{str_starts_with};
+
+import ds.id.{set_int};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId, Resolution};
+
+import span.types.{Span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{StructField, TestCase};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Sink node representing observable external consumers (returns, exposures, writes, guards, discards).
+ROOT_NODE = 0;
+
+/// Flat `O(V + E)` directed dependency graph (`consumer -> dependency`).
+///
+/// ## Fields
+/// - [edges]: Adjacency list per node.
+/// - [decl_depth]: Lexical nesting depth per node.
+/// - [scope_owners]: Registered `(owner_node, body_depth)` pairs for dead-owner inner silencing.
+/// - [def_nodes]: Map from raw `DefId` to graph node index.
+/// - [binders]: Tracked local binder records.
+/// - [expr_stmts]: Tracked unused expression statement records.
+/// - [loop_updates]: Dead loop update spans `(spans, has_multi)` keyed by loop-state raw `DefId`.
+struct UnusedGraph {
+  edges: [[int]],
+  decl_depth: [int],
+  scope_owners: [(int, int)],
+  def_nodes: Map(int, int),
+  binders: [BinderRecord],
+  expr_stmts: [ExprStmtRecord],
+  loop_updates: Map(int, ([Span], bool)),
+}
+
+/// Active enclosing `loop` frame mapping generation-variable raw symbol IDs to `(DefId, node)`.
+///
+/// ## Fields
+/// - [binding_sym]: Optional enclosing loop binding symbol (`sim` in `sim = loop { ... }`).
+/// - [binding_def]: Optional enclosing loop binding `DefId`.
+/// - [vars]: Map from base variable raw `SymId` to `(DefId, graph_node)`.
+struct LoopFrame { binding_sym: SymId | #none, binding_def: DefId | #none, vars: Map(int, (DefId, int)) }
+
+/// Worklist item for strictly iterative traversal (zero native recursion).
+///
+/// ## Variants
+/// - [#expr]: Visit expression `(id, owner, depth, loop_bind)`.
+/// - [#stmt]: Visit statement `(id, owner, depth, block_has_bare_return)`.
+/// - [#popScope]: Unwind lexical scope stack back to `undo_mark`.
+/// - [#popLoop]: Pop innermost [LoopFrame].
+type UnusedWork = #expr(ExprId, int, int, (SymId, DefId | #none) | #none)
+  | #stmt(StmtId, int, int, bool)
+  | #popScope(int)
+  | #popLoop;
+
+/// Mutable traversal state threaded across worklist steps.
+///
+/// ## Fields
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [eff]: Unit `BlockEffectSummary`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [graph]: Accumulating [UnusedGraph].
+/// - [work]: LIFO [UnusedWork] stack.
+/// - [scope_syms]: Active lexical map from `SymId.raw` to `DefId`.
+/// - [scope_undo]: Undo log for `scope_syms`.
+/// - [loops]: Active enclosing [LoopFrame] stack.
+/// - [loop_def_vars]: Completed loop variable maps keyed by loop binding raw `DefId`.
+struct CollectCtx {
+  env: CheckEnv,
+  tbl: BlockTable,
+  eff: BlockEffectSummary,
+  inputs: CheckInputs,
+  graph: UnusedGraph,
+  work: [UnusedWork],
+  scope_syms: Map(int, DefId),
+  scope_undo: [(int, DefId | #none)],
+  loops: [LoopFrame],
+  loop_def_vars: Map(int, Map(int, int)),
+}
+
+/// Returns `true` when [sym] starts with `_` (exempt from unused-value warnings).
+///
+/// ## Params
+/// - [interner]: Shared `StringInterner`.
+/// - [sym]: Symbol handle.
+///
+/// ## Returns
+/// `true` when name begins with `_`.
+is_underscore_name(interner: StringInterner, sym: SymId) -> bool = match interner_resolve(interner, sym) {
+  #none -> false,
+  s -> str_starts_with(s, "_"),
+};
+
+/// Creates a fresh [UnusedGraph] containing only `ROOT_NODE = 0`.
+///
+/// ## Returns
+/// Initialized [UnusedGraph].
+unused_graph_new() -> UnusedGraph {
+  e0: [int] = [];
+  UnusedGraph(
+    edges: [e0],
+    decl_depth: [0],
+    scope_owners: [],
+    def_nodes: Map(),
+    binders: [],
+    expr_stmts: [],
+    loop_updates: Map(),
+  )
+}
+
+/// Allocates a new dependency node at lexical [depth].
+///
+/// ## Params
+/// - [g]: Active [UnusedGraph].
+/// - [depth]: Lexical nesting depth.
+///
+/// ## Returns
+/// Pair `(updated_graph, new_node_id)`.
+ug_alloc_node(g: UnusedGraph, depth: int) -> (UnusedGraph, int) {
+  id = g.edges.len;
+  empty_adj: [int] = [];
+  (g with { edges = g.edges.push(empty_adj), decl_depth = g.decl_depth.push(depth) }, id)
+}
+
+/// Returns existing or freshly allocated node ID for [def_id].
+///
+/// ## Params
+/// - [g]: Active [UnusedGraph].
+/// - [def_id]: Definition handle.
+/// - [depth]: Initial lexical depth when newly allocated.
+///
+/// ## Returns
+/// Pair `(updated_graph, node_id)`.
+ug_node_for_def(g: UnusedGraph, def_id: DefId, depth: int) -> (UnusedGraph, int) = match g.def_nodes.get(
+  def_id.raw,
+) {
+  #notFound -> {
+    (g1, id) = ug_alloc_node(g, depth);
+    (g1 with { def_nodes = g1.def_nodes.set(def_id.raw, id) }, id)
+  },
+  existing -> (g, existing),
+};
+
+/// Sets the lexical declaration depth of [def_id]'s graph node to [depth].
+///
+/// ## Params
+/// - [g]: Active [UnusedGraph].
+/// - [def_id]: Definition handle.
+/// - [depth]: Lexical depth.
+///
+/// ## Returns
+/// Pair `(updated_graph, node_id)`.
+ug_set_def_depth(g: UnusedGraph, def_id: DefId, depth: int) -> (UnusedGraph, int) {
+  (g1, id) = ug_node_for_def(g, def_id, depth);
+  (g1 with { decl_depth = set_int(g1.decl_depth, id, depth) }, id)
+}
+
+/// Adds directed dependency edge `consumer -> dependency` in `RC=1` in-place style.
+///
+/// ## Params
+/// - [g]: Active [UnusedGraph].
+/// - [consumer]: Consumer node ID.
+/// - [dependency]: Dependency node ID.
+///
+/// ## Returns
+/// Updated [UnusedGraph].
+ug_add_edge(g: UnusedGraph, consumer: int, dependency: int) -> UnusedGraph = if consumer == dependency
+  || consumer < 0
+  || consumer >= g.edges.len { g } else {
+  ei: [int] = [];
+  cur = g.edges[consumer] else #outOfBounds -> ei;
+  upd = cur.push(dependency);
+  nxt = g.edges.set(consumer, upd) else #outOfBounds -> [];
+  g with { edges = nxt }
+};
+
+/// Adds edge from [consumer] to local non-prelude [def_id].
+///
+/// ## Params
+/// - [g]: Active [UnusedGraph].
+/// - [inputs]: Unit `CheckInputs`.
+/// - [consumer]: Consumer node ID.
+/// - [def_id]: Referenced definition handle.
+///
+/// ## Returns
+/// Updated [UnusedGraph].
+ug_add_def_edge(
+  g: UnusedGraph,
+  inputs: CheckInputs,
+  consumer: int,
+  def_id: DefId,
+) -> UnusedGraph = match rv_def(inputs.resolved, def_id) {
+  #none -> g,
+  info -> if info.is_top || match info.kind { #dkPrelude(_) -> true, _ -> false } { g } else {
+    (g1, dep) = ug_node_for_def(g, def_id, 0);
+    ug_add_edge(g1, consumer, dep)
+  },
+};
+
+/// Records a dead loop-variable update span for [base_def].
+///
+/// ## Params
+/// - [g]: Active [UnusedGraph].
+/// - [base_def]: Base loop-state `DefId`.
+/// - [stmt_span]: Update statement span.
+/// - [single_target]: `true` when update targets only [base_def].
+///
+/// ## Returns
+/// Updated [UnusedGraph].
+ug_record_loop_update(g: UnusedGraph, base_def: DefId, stmt_span: Span, single_target: bool) -> UnusedGraph {
+  es: [Span] = [];
+  (prev_spans, prev_multi) = g.loop_updates.get(base_def.raw) else #notFound -> (es, false);
+  next_val = if single_target then (prev_spans.push(stmt_span), prev_multi) else (prev_spans, true);
+  g with { loop_updates = g.loop_updates.set(base_def.raw, next_val) }
+}
+
+/// Pushes an expression onto [ctx.work].
+///
+/// ## Params
+/// - [ctx]: Active [CollectCtx].
+/// - [id]: Expression handle.
+/// - [owner]: Consumer node ID.
+/// - [depth]: Lexical depth.
+///
+/// ## Returns
+/// Updated [CollectCtx].
+ctx_push_expr(ctx: CollectCtx, id: ExprId, owner: int, depth: int) -> CollectCtx = ctx with {
+  work = ctx.work.push(#expr(id, owner, depth, #none)),
+};
+
+/// Pushes callable parameter defaults, body, and inline tests onto [ctx.work].
+///
+/// ## Params
+/// - [ctx]: Active [CollectCtx].
+/// - [params]: Formal parameters.
+/// - [body]: Body expression handle.
+/// - [tests]: Inline test cases.
+/// - [owner]: Consumer node ID.
+/// - [depth]: Lexical depth.
+///
+/// ## Returns
+/// Updated [CollectCtx].
+ctx_push_callable_parts(
+  ctx: CollectCtx,
+  params: [Param],
+  body: ExprId,
+  tests: [TestCase],
+  owner: int,
+  depth: int,
+) -> CollectCtx {
+  c1 = loop i {
+    initial .c = ctx;
+    while i < tests.len;
+    c' = match tests[tests.len - 1 - i] {
+      #outOfBounds -> c,
+      tc -> ctx_push_expr(ctx_push_expr(c, tc.expected, owner, depth), tc.input, owner, depth),
+    };
+  }.c;
+  c2 = ctx_push_expr(c1, body, owner, depth);
+  loop i {
+    initial .c = c2;
+    while i < params.len;
+    c' = match params[params.len - 1 - i] {
+      #outOfBounds -> c,
+      p -> match p.default { #none -> c, d -> ctx_push_expr(c, d, owner, depth) },
+    };
+  }.c
+}
+
+/// Pushes struct field default expressions onto [ctx.work].
+///
+/// ## Params
+/// - [ctx]: Active [CollectCtx].
+/// - [fields]: Struct fields.
+/// - [owner]: Consumer node ID.
+/// - [depth]: Lexical depth.
+///
+/// ## Returns
+/// Updated [CollectCtx].
+ctx_push_struct_defaults(
+  ctx: CollectCtx,
+  fields: [StructField],
+  owner: int,
+  depth: int,
+) -> CollectCtx = loop i {
+  initial .c = ctx;
+  while i < fields.len;
+  c' = match fields[fields.len - 1 - i] {
+    #typed(tf) -> match tf.default { #none -> c, d -> ctx_push_expr(c, d, owner, depth) },
+    _ -> c,
+  };
+}.c;
+
+/// Pushes annotation arguments onto [ctx.work].
+///
+/// ## Params
+/// - [ctx]: Active [CollectCtx].
+/// - [annots]: Leading annotations.
+/// - [owner]: Consumer node ID.
+/// - [depth]: Lexical depth.
+///
+/// ## Returns
+/// Updated [CollectCtx].
+ctx_push_annots(ctx: CollectCtx, annots: [Annot], owner: int, depth: int) -> CollectCtx = loop i {
+  initial .c = ctx;
+  while i < annots.len;
+  c' = match annots[annots.len - 1 - i] {
+    #outOfBounds -> c,
+    a -> loop k {
+      initial .cc = c;
+      while k < a.args.len;
+      cc' = match a.args[a.args.len - 1 - k] {
+        #outOfBounds -> cc,
+        arg -> match arg.value { #none -> cc, v -> ctx_push_expr(cc, v, owner, depth) },
+      };
+    }.cc,
+  };
+}.c;
+
+/// Pushes index key expressions onto [ctx.work].
+///
+/// ## Params
+/// - [ctx]: Active [CollectCtx].
+/// - [keys]: Index keys.
+/// - [owner]: Consumer node ID.
+/// - [depth]: Lexical depth.
+///
+/// ## Returns
+/// Updated [CollectCtx].
+ctx_push_index_keys(ctx: CollectCtx, keys: [IndexKey], owner: int, depth: int) -> CollectCtx = loop i {
+  initial .c = ctx;
+  while i < keys.len;
+  c' = match keys[keys.len - 1 - i] {
+    #bound(b) -> ctx_push_expr(c, b.iter, owner, depth),
+    #expr(e) -> ctx_push_expr(c, e.expr, owner, depth),
+    #outOfBounds -> c,
+  };
+}.c;
+
+/// Records dependency edges from [owner] onto every definition referenced by [res].
+///
+/// ## Params
+/// - [ctx]: Active [CollectCtx].
+/// - [owner]: Consumer node ID.
+/// - [res]: Resolved reference.
+///
+/// ## Returns
+/// Updated [CollectCtx].
+ctx_record_resolution(ctx: CollectCtx, owner: int, res: Resolution) -> CollectCtx = match res {
+  #resSingle(d) -> ctx with { graph = ug_add_def_edge(ctx.graph, ctx.inputs, owner, d) },
+  #resOverload(oid) -> {
+    cs = rv_overload_candidates(ctx.inputs.resolved, oid);
+    g1 = loop i {
+      initial .g = ctx.graph;
+      while i < cs.len;
+      g' = ug_add_def_edge(g, ctx.inputs, owner, DefId(raw: cs[i] else #outOfBounds -> -1));
+    }.g;
+    ctx with { graph = g1 }
+  },
+  #resUfcs(u) -> {
+    cs = rv_overload_candidates(ctx.inputs.resolved, u.candidates);
+    g1 = loop i {
+      initial .g = ctx.graph;
+      while i < cs.len;
+      g' = ug_add_def_edge(g, ctx.inputs, owner, DefId(raw: cs[i] else #outOfBounds -> -1));
+    }.g;
+    ctx with { graph = g1 }
+  },
+  _ -> ctx,
+};
+
+/// Pushes call arguments (resolving punned call args) onto [ctx.work].
+///
+/// ## Params
+/// - [ctx]: Active [CollectCtx].
+/// - [call_id]: Call expression handle.
+/// - [args]: Call arguments.
+/// - [owner]: Consumer node ID.
+/// - [depth]: Lexical depth.
+///
+/// ## Returns
+/// Updated [CollectCtx].
+ctx_push_call_args(
+  ctx: CollectCtx,
+  call_id: ExprId,
+  args: [CallArg],
+  owner: int,
+  depth: int,
+) -> CollectCtx = loop i {
+  initial .c = ctx;
+  while i < args.len;
+  idx = args.len - 1 - i;
+  c' = match args[idx] {
+    #outOfBounds -> c,
+    arg -> match arg.value {
+      #none -> match c.inputs.resolved.call_arg_pun_res.get((call_id, idx)) {
+        #notFound -> c,
+        res -> ctx_record_resolution(c, owner, res),
+      },
+      v -> ctx_push_expr(c, v, owner, depth),
+    },
+  };
+}.c;
+
+/// Binds [sym] to [def_id] in `ctx.scope_syms` with an undo entry.
+///
+/// ## Params
+/// - [ctx]: Active [CollectCtx].
+/// - [sym]: Symbol handle.
+/// - [def_id]: Bound `DefId`.
+///
+/// ## Returns
+/// Updated [CollectCtx].
+ctx_bind_scope_sym(ctx: CollectCtx, sym: SymId, def_id: DefId) -> CollectCtx {
+  prev: DefId | #none = match ctx.scope_syms.get(sym.raw) { #notFound -> #none, d -> d };
+  ctx with {
+    scope_syms = ctx.scope_syms.set(sym.raw, def_id),
+    scope_undo = ctx.scope_undo.push((sym.raw, prev)),
+  }
+}
+
+/// Looks up [base_sym] across active enclosing loop frames (innermost first).
+///
+/// ## Params
+/// - [ctx]: Active [CollectCtx].
+/// - [base_sym]: Unprimed loop-variable symbol.
+///
+/// ## Returns
+/// `(DefId, node_id)`, or `#none`.
+ctx_lookup_loop_var(ctx: CollectCtx, base_sym: SymId) -> (DefId, int) | #none = loop i {
+  initial .hit: (DefId, int) | #none = #none;
+  while i < ctx.loops.len && match hit { #none -> true, _ -> false };
+  hit' = match ctx.loops[ctx.loops.len - 1 - i] {
+    #outOfBounds -> #none,
+    fr -> match fr.vars.get(base_sym.raw) { #notFound -> #none, pair -> pair },
+  };
+}.hit;

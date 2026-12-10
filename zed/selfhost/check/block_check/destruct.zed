@@ -1,0 +1,226 @@
+//! Default-local / dot-exposed (`R9-04`) block binding typing: records record-destructuring shapes
+//! (`{ a, b: x } = r;`, `.{ a, b } = r;`, `{ .a, b } = r;`) and binds each target to its projected field.
+//!
+//! Mirrors: crates/zed-check/src/block_check/destruct.rs
+
+import check.block_check.types.{BlockTable, span_key};
+
+import check.s3_core.diag_helpers.{E_UNKNOWN_FIELD, type_mismatch_diag};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_push_diag};
+
+import diag.model.{diag_error};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.dot_assign_arena.{arena_decl_dot_meta, arena_stmt_dot_meta};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import types.arena_node.{TypeId};
+
+import types.atoms.{without_atoms};
+
+import types.record_ops.{record_field_type};
+
+import types.subtype.{is_subtype};
+
+import types.union_project.{project_tuple_elem};
+
+/// Pre-binding hook for `#bind` statements: records projected field names for record destructuring.
+///
+/// ## Params
+/// - [tbl]: Active `BlockTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [sid]: Statement handle.
+/// - [span]: Statement span.
+///
+/// ## Returns
+/// Updated `BlockTable`.
+note_bind_stmt(
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  sid: StmtId,
+  span: Span,
+) -> BlockTable = match arena_stmt_dot_meta(inputs.ast, sid) {
+  #none -> tbl,
+  meta -> match meta.destruct {
+    #record(r) -> {
+      names = loop i {
+        initial .out: [SymId] = [];
+        while i < r.fields.len;
+        out' = match r.fields[i] { #outOfBounds -> out, f -> out.push(f.field) };
+      }.out;
+      tbl with { record_destructs = tbl.record_destructs.set(span_key(span), names) }
+    },
+    _ -> tbl,
+  },
+};
+
+/// Pre-binding hook for block-level `Decl::Bind` (e.g. `@checked { a, b } = r;`).
+///
+/// ## Params
+/// - [tbl]: Active `BlockTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [decl_id]: Declaration handle.
+/// - [dspan]: Declaration span.
+///
+/// ## Returns
+/// Updated `BlockTable`.
+note_decl_bind(
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  decl_id: DeclId,
+  dspan: Span,
+) -> BlockTable = match arena_decl_dot_meta(inputs.ast, decl_id) {
+  #none -> tbl,
+  meta -> match meta.destruct {
+    #record(r) -> {
+      names = loop i {
+        initial .out: [SymId] = [];
+        while i < r.fields.len;
+        out' = match r.fields[i] { #outOfBounds -> out, f -> out.push(f.field) };
+      }.out;
+      tbl with { record_destructs = tbl.record_destructs.set(span_key(dspan), names) }
+    },
+    _ -> tbl,
+  },
+};
+
+/// Finds the `DefId.raw` matching `(sym, span)` inside `inputs.resolved.defs`, or `-1`.
+local find_binder_def_raw(inputs: CheckInputs, sym: SymId, span: Span) -> int {
+  defs = inputs.resolved.defs;
+  loop i {
+    initial .hit = -1;
+    while hit < 0 && i < defs.len;
+    match defs[i] {
+      #outOfBounds -> {
+        hit' = -1;
+      },
+      d -> if d.name.raw == sym.raw && d.span.start.raw == span.start.raw && d.span.end.raw == span.end.raw {
+        hit' = i;
+      },
+    };
+  }.hit
+}
+
+/// Projects each field in [fields] from record type [ty] and binds corresponding [targets].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [targets]: Binding targets aligned with [fields].
+/// - [fields]: Record field names.
+/// - [ty]: RHS expression type.
+/// - [span]: Binding statement span.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+bind_record_targets(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  targets: [BindTarget],
+  fields: [SymId],
+  ty: TypeId,
+  span: Span,
+) -> CheckEnv {
+  rp = without_atoms(env.arena, ty);
+  e0 = env with { arena = rp.arena };
+  n = min(targets.len, fields.len);
+  loop i {
+    initial .e = e0;
+    while i < n;
+    field = fields[i] else #outOfBounds -> SymId(raw: 0);
+    r_ft = record_field_type(e.arena, rp.id, field.raw);
+    e1 = e with { arena = r_ft.arena };
+    e' = match r_ft.ty {
+      #none -> {
+        fname = match interner_resolve(inputs.interner, field) { #none -> "?", s -> s };
+        msg = "record destructuring reads field `" ++ fname ++ "`, which is not guaranteed present";
+        check_env_push_diag(e1, diag_error(E_UNKNOWN_FIELD, span, msg))
+      },
+      fty -> match targets[i] {
+        #name(sym) -> {
+          dr = find_binder_def_raw(inputs, sym, span);
+          if dr >= 0 then e1 with { def_types = e1.def_types.set(dr, fty) } else e1
+        },
+        _ -> e1,
+      },
+    };
+  }.e
+}
+
+/// Finishes a checked block binding: validates optional type annotation and binds record, tuple, or plain
+/// targets.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [targets]: Bound targets.
+/// - [ann_ty]: Optional declared `(expected_ty, ann_span)`.
+/// - [val_expr]: Initializer expression handle.
+/// - [val_ty]: Inferred initializer type.
+/// - [stmt_span]: Binding statement span.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+finish_bind_stmt(
+  env: CheckEnv,
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  targets: [BindTarget],
+  ann_ty: (TypeId, Span) | #none,
+  val_expr: ExprId,
+  val_ty: TypeId,
+  stmt_span: Span,
+) -> CheckEnv {
+  (e1, eff_ty) = match ann_ty {
+    #none -> (env, val_ty),
+    (exp, _) -> {
+      vspan = match arena_expr_span(inputs.ast, val_expr) { #none -> stmt_span, sp -> sp };
+      sub_ok = match is_subtype(env.arena, val_ty.raw, exp.raw) { #ok(b) -> b, #refusal(_) -> false };
+      e_chk = if sub_ok { env } else {
+        check_env_push_diag(
+          env,
+          type_mismatch_diag(env.arena, inputs.interner, vspan, exp, val_ty, "binding type mismatch"),
+        )
+      };
+      (e_chk, exp)
+    },
+  };
+  match tbl.record_destructs.get(span_key(stmt_span)) {
+    #notFound -> if targets.len == 1 {
+      match targets[0] {
+        #name(sym) -> {
+          dr = find_binder_def_raw(inputs, sym, stmt_span);
+          if dr >= 0 then e1 with { def_types = e1.def_types.set(dr, eff_ty) } else e1
+        },
+        _ -> e1,
+      }
+    } else {
+      loop i {
+        initial .e = e1;
+        while i < targets.len;
+        p = project_tuple_elem(e.arena, eff_ty.raw, targets.len, i);
+        e_next = e with { arena = p.arena };
+        e' = match targets[i] {
+          #name(sym) -> {
+            dr = find_binder_def_raw(inputs, sym, stmt_span);
+            if dr >= 0 { e_next with { def_types = e_next.def_types.set(dr, TypeId(raw: p.id)) } } else {
+              e_next
+            }
+          },
+          _ -> e_next,
+        };
+      }.e
+    },
+    fields -> bind_record_targets(e1, inputs, targets, fields, eff_ty, stmt_span),
+  }
+}

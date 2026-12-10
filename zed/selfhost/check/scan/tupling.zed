@@ -1,0 +1,393 @@
+//! Automatic multi-accumulator tupling (`AssociativeCombiner::Tupled`) for tuple and record scan
+//! accumulators, delegating coupled multi-slot recurrences to `check.scan.matrix` (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/scan/tupling.rs
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import check.scan.ast_util.{AccRef, resolve_alias};
+
+import check.scan.ast_walk.{extract_extremum_pair};
+
+import check.scan.carrier.{finite_state_cardinality};
+
+import check.scan.matrix.{classify_vector_expr_semiring, synthesize_coupled_matrix};
+
+import check.scan.tupling_ops.{
+  SlotAliases,
+  SlotSchema,
+  TupledRes,
+  TupledSynthesis,
+  collect_slot_aliases,
+  collect_slot_deps,
+  extract_slot_result_exprs,
+  slot_ref_of_expr,
+};
+
+import check.scan.types.{ScanRefusalReason};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena};
+
+import zir.scan.{scan_scalar_carrier_is_exact};
+
+import zir.scan_plan.{AtomicCombiner, ScanCombineSlot, ScanIdentity};
+
+import zir.scan_types.{ScanMonoidOp, ScanScalarCarrier};
+
+import zir.scan_validate_laws.{canonical_monoid_identity, is_exact_associative_monoid, is_valid_monoid_pair};
+
+/// Result of classifying one independent accumulator slot.
+local struct SlotClass {
+  combiner: AtomicCombiner,
+  identity: ScanIdentity,
+  assoc: bool,
+  comm: bool,
+  idemp: bool,
+}
+
+/// Returns `true` when [op] is idempotent.
+local is_idempotent_op(op: ScanMonoidOp) -> bool = match op {
+  #min -> true,
+  #max -> true,
+  #and -> true,
+  #or -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  _ -> false,
+};
+
+/// Recognizes a direct binary monoid update on a single independent slot.
+local detect_slot_direct_monoid(
+  inputs: CheckInputs,
+  eid: ExprId,
+  acc: AccRef,
+  slots: [SlotSchema],
+  slot_idx: int,
+  carrier: ScanScalarCarrier,
+  aliases: SlotAliases,
+) -> ScanMonoidOp | #none {
+  from_bin: ScanMonoidOp | #none = match arena_expr(inputs.ast, eid) {
+    #binary(b) -> {
+      l_self = match slot_ref_of_expr(inputs, b.lhs, acc, slots, aliases) {
+        #none -> false,
+        k -> k == slot_idx,
+      };
+      r_self = match slot_ref_of_expr(inputs, b.rhs, acc, slots, aliases) {
+        #none -> false,
+        k -> k == slot_idx,
+      };
+      l_pure = collect_slot_deps(inputs, b.lhs, acc, slots, aliases).len == 0;
+      r_pure = collect_slot_deps(inputs, b.rhs, acc, slots, aliases).len == 0;
+      is_ir = match carrier { #int -> true, #rat -> true, _ -> false };
+      if b.op == #sub && l_self && r_pure && is_ir { #add } else {
+        mop: ScanMonoidOp | #none = match b.op {
+          #add -> #add,
+          #mul -> #mul,
+          #and -> #and,
+          #or -> #or,
+          #concat -> #concat,
+          _ -> #none,
+        };
+        match mop {
+          #none -> #none,
+          m -> if is_valid_monoid_pair(m, carrier) && (l_self && r_pure || r_self && l_pure && m != #concat) {
+            m
+          } else { #none },
+        }
+      }
+    },
+    _ -> #none,
+  };
+  match from_bin {
+    #none -> match extract_extremum_pair(
+      inputs,
+      eid,
+      aliases.expr_subst,
+      scan_scalar_carrier_is_exact(carrier),
+    ) {
+      #none -> #none,
+      (mop, a0, a1) -> if !is_valid_monoid_pair(mop, carrier) { #none } else {
+        s0 = match slot_ref_of_expr(inputs, a0, acc, slots, aliases) { #none -> false, k -> k == slot_idx };
+        s1 = match slot_ref_of_expr(inputs, a1, acc, slots, aliases) { #none -> false, k -> k == slot_idx };
+        p0 = collect_slot_deps(inputs, a0, acc, slots, aliases).len == 0;
+        p1 = collect_slot_deps(inputs, a1, acc, slots, aliases).len == 0;
+        if s0 && p1 || s1 && p0 then mop else #none
+      },
+    },
+    m -> m,
+  }
+}
+
+/// Synthesizes an identity-like combiner for a record slot omitted from `acc with { ... }`.
+local unchanged_slot_combiner(carrier: ScanScalarCarrier) -> #ok(SlotClass)
+  | #err(ScanRefusalReason) = match carrier {
+  #int -> #ok(
+    SlotClass(
+      combiner: #directMonoid(#add, #int),
+      identity: canonical_monoid_identity(#add, #int),
+      assoc: true,
+      comm: true,
+      idemp: false,
+    ),
+  ),
+  #rat -> #ok(
+    SlotClass(
+      combiner: #directMonoid(#add, #rat),
+      identity: canonical_monoid_identity(#add, #rat),
+      assoc: true,
+      comm: true,
+      idemp: false,
+    ),
+  ),
+  #bool -> #ok(
+    SlotClass(
+      combiner: #directMonoid(#or, #bool),
+      identity: canonical_monoid_identity(#or, #bool),
+      assoc: true,
+      comm: true,
+      idemp: true,
+    ),
+  ),
+  #str -> #ok(
+    SlotClass(
+      combiner: #directMonoid(#concat, #str),
+      identity: canonical_monoid_identity(#concat, #str),
+      assoc: true,
+      comm: false,
+      idemp: false,
+    ),
+  ),
+  #bytes -> #ok(
+    SlotClass(
+      combiner: #directMonoid(#concat, #bytes),
+      identity: canonical_monoid_identity(#concat, #bytes),
+      assoc: true,
+      comm: false,
+      idemp: false,
+    ),
+  ),
+  #array -> #ok(
+    SlotClass(
+      combiner: #directMonoid(#concat, #array),
+      identity: canonical_monoid_identity(#concat, #array),
+      assoc: true,
+      comm: false,
+      idemp: false,
+    ),
+  ),
+  _ -> #err(#floatNonAssociative),
+};
+
+/// Classifies one independent slot's update expression into an atomic combiner.
+local classify_single_slot(
+  arena: TypeArena,
+  inputs: CheckInputs,
+  raw: ExprId,
+  acc: AccRef,
+  slots: [SlotSchema],
+  schema: SlotSchema,
+  carrier: ScanScalarCarrier,
+  aliases: SlotAliases,
+) -> #ok(SlotClass) | #err(ScanRefusalReason) {
+  eid = resolve_alias(inputs, raw, aliases.expr_subst);
+  match detect_slot_direct_monoid(inputs, eid, acc, slots, schema.index, carrier, aliases) {
+    #none -> if !scan_scalar_carrier_is_exact(carrier) { #err(#floatNonAssociative) } else {
+      match classify_vector_expr_semiring(inputs, eid, acc, slots, carrier, aliases) {
+        #some(sr) -> #ok(
+          SlotClass(
+            combiner: #affineLinear(sr, carrier),
+            identity: #affineIdentity(sr),
+            assoc: true,
+            comm: false,
+            idemp: false,
+          ),
+        ),
+        other -> {
+          vec_err: ScanRefusalReason = match other { #err(r) -> r, _ -> #opaqueAccTransform };
+          match finite_state_cardinality(arena, schema.ty) {
+            #none -> #err(vec_err),
+            states -> #ok(
+              SlotClass(
+                combiner: #finiteStateMap(states),
+                identity: #fsmIdentity(states),
+                assoc: true,
+                comm: false,
+                idemp: false,
+              ),
+            ),
+          }
+        },
+      }
+    },
+    op -> #ok(
+      SlotClass(
+        combiner: #directMonoid(op, carrier),
+        identity: canonical_monoid_identity(op, carrier),
+        assoc: is_exact_associative_monoid(op, carrier),
+        comm: op != #concat,
+        idemp: is_idempotent_op(op),
+      ),
+    ),
+  }
+}
+
+/// Synthesized independent slot payload.
+local struct IndepSlotOut { slot: ScanCombineSlot, assoc: bool, comm: bool, idemp: bool }
+
+/// Synthesizes one slot entry for `synthesize_independent_tupled`.
+local build_independent_slot(
+  arena: TypeArena,
+  inputs: CheckInputs,
+  acc: AccRef,
+  slots: [SlotSchema],
+  schema: SlotSchema,
+  expr_opt: ExprId | #none,
+  aliases: SlotAliases,
+) -> #ok(IndepSlotOut) | #err(ScanRefusalReason) = match schema.carrier {
+  #none -> match finite_state_cardinality(arena, schema.ty) {
+    #none -> #err(#unsupportedCarrier),
+    states -> #ok(
+      IndepSlotOut(
+        slot: ScanCombineSlot(
+          slot_index: schema.index,
+          carrier: #int,
+          combiner: #finiteStateMap(states),
+          identity: #fsmIdentity(states),
+          depends_on_slots: [],
+        ),
+        assoc: true,
+        comm: false,
+        idemp: false,
+      ),
+    ),
+  },
+  carrier -> {
+    cls = match expr_opt {
+      #none -> unchanged_slot_combiner(carrier),
+      eid -> classify_single_slot(arena, inputs, eid, acc, slots, schema, carrier, aliases),
+    };
+    match cls {
+      #err(r) -> #err(r),
+      #ok(sc) -> #ok(
+        IndepSlotOut(
+          slot: ScanCombineSlot(
+            slot_index: schema.index,
+            carrier:,
+            combiner: sc.combiner,
+            identity: sc.identity,
+            depends_on_slots: [],
+          ),
+          assoc: sc.assoc,
+          comm: sc.comm,
+          idemp: sc.idemp,
+        ),
+      ),
+    }
+  },
+};
+
+/// Synthesizes an independent multi-slot `Tupled` product monoid.
+local synthesize_independent_tupled(
+  arena: TypeArena,
+  inputs: CheckInputs,
+  acc: AccRef,
+  slots: [SlotSchema],
+  slot_exprs: [ExprId | #none],
+  aliases: SlotAliases,
+) -> TupledRes {
+  def_s = SlotSchema(index: 0, field: #none, ty: arena.never, carrier: #none);
+  st = loop i {
+    initial .out_slots: [ScanCombineSlot] = [];
+    initial .out_ids: [ScanIdentity] = [];
+    initial .all_assoc = true;
+    initial .all_comm = true;
+    initial .all_idemp = true;
+    initial .err: ScanRefusalReason | #none = #none;
+    while i < slots.len && match err { #none -> true, _ -> false };
+    schema = slots[i] else #outOfBounds -> def_s;
+    eopt: ExprId | #none = slot_exprs[i] else #outOfBounds -> #none;
+    match build_independent_slot(arena, inputs, acc, slots, schema, eopt, aliases) {
+      #err(r) -> {
+        err' = r;
+      },
+      #ok(iso) -> {
+        all_assoc' = all_assoc && iso.assoc;
+        all_comm' = all_comm && iso.comm;
+        all_idemp' = all_idemp && iso.idemp;
+        out_ids' = out_ids.push(iso.slot.identity);
+        out_slots' = out_slots.push(iso.slot);
+      },
+    };
+  };
+  match st.err {
+    #none -> #ok(
+      TupledSynthesis(
+        combiner: #tupled(st.out_slots),
+        identity: #tuple(st.out_ids),
+        exact_assoc: st.all_assoc,
+        commutative: st.all_comm,
+        idempotent: st.all_idemp,
+        rationale: "synthesized independent " ++ int_to_dec(slots.len) ++ "-slot tupled product monoid",
+      ),
+    ),
+    r -> #err(r),
+  }
+}
+
+/// Synthesizes either an independent `Tupled` product monoid or a coupled `MatrixAffine` combiner.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [body]: Step lambda body expression handle.
+/// - [acc]: Accumulator `AccRef`.
+/// - [slots]: Multi-slot schema.
+///
+/// ## Returns
+/// `TupledRes`.
+synthesize_tupled_or_matrix(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  body: ExprId,
+  acc: AccRef,
+  slots: [SlotSchema],
+) -> TupledRes {
+  (tail, aliases) = collect_slot_aliases(inputs, body, acc, slots);
+  match extract_slot_result_exprs(inputs, tail, acc, slots) {
+    #none -> #err(#opaqueAccTransform),
+    slot_exprs -> {
+      cross_deps = loop i {
+        initial .found = false;
+        while i < slot_exprs.len && !found;
+        se = slot_exprs[i] else #outOfBounds -> #none;
+        match se {
+          #none -> {
+            found' = false;
+          },
+          eid -> {
+            deps = collect_slot_deps(inputs, eid, acc, slots, aliases);
+            has_other = loop k {
+              initial .hit = false;
+              while k < slots.len && !hit;
+              if k != i && deps.contains(k) {
+                hit' = true;
+              };
+            }.hit;
+            if has_other {
+              found' = true;
+            };
+          },
+        };
+      }.found;
+      if !cross_deps {
+        synthesize_independent_tupled(env.arena, inputs, acc, slots, slot_exprs, aliases)
+      } else { synthesize_coupled_matrix(inputs, acc, slots, slot_exprs, aliases) }
+    },
+  }
+}

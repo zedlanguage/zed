@@ -1,0 +1,232 @@
+//! Core recursive `.fold` and regular parameterized `.map` plan types, diagnostic codes, loose-atom
+//! splitting, and arrow-arm extraction (`design/04-01 §5.3`, `R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold.rs
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Stable diagnostic code: `.fold` receiver is not a value-position regular recursive type.
+E_REC_FOLD_INELIGIBLE = "E_REC_FOLD_INELIGIBLE";
+
+/// Stable diagnostic code: missing, duplicate, unlabeled, or unknown SCC member algebra on `.fold`.
+E_REC_FOLD_MISSING_MEMBER = "E_REC_FOLD_MISSING_MEMBER";
+
+/// Stable diagnostic code: `.fold` algebra does not accept `layer(Name, R) -> R`.
+E_REC_FOLD_ALG_MISMATCH = "E_REC_FOLD_ALG_MISMATCH";
+
+/// Stable diagnostic code: `.map` target or mapped type parameter violates regular value-position rules.
+E_REC_MAP_INELIGIBLE = "E_REC_MAP_INELIGIBLE";
+
+/// Summary metadata for one recursive type SCC (`crates/zed-check/src/rec.rs` boundary).
+///
+/// ## Fields
+/// - [members]: Sorted `DefId`s of all members in the SCC.
+/// - [fold_eligible]: `true` when all recursive occurrences lie strictly in value positions.
+/// - [has_negative_occurrence]: `true` when a contravariant recursive occurrence exists.
+struct TypeSccInfo { members: [DefId], fold_eligible: bool, has_negative_occurrence: bool }
+
+/// Checked algebra metadata for one member of a recursive `.fold` group.
+///
+/// ## Fields
+/// - [def_id]: Definition handle of the recursive type or struct member (if named).
+/// - [name]: Member declaration name (if named).
+/// - [layer_ty]: Substituted one-step functor layer `layer(Member, R_0..R_{k-1})`.
+/// - [alg_param_ty]: Accepted parameter domain of the supplied algebra callable.
+/// - [result_ty]: Inferred contracted result type `R_i` for this member.
+struct RecFoldMemberAlg {
+  def_id: DefId | #none,
+  name: SymId | #none,
+  layer_ty: TypeId,
+  alg_param_ty: TypeId,
+  result_ty: TypeId,
+}
+
+/// Checked metadata recorded for a recursive `.fold` call expression.
+///
+/// ## Fields
+/// - [target_def]: Target recursive type or struct definition handle.
+/// - [target_name]: Target declaration name.
+/// - [scc_members]: Sorted `DefId`s of all members in the recursive type SCC.
+/// - [member_algs]: Per-member checked layer and algebra types in SCC order.
+/// - [result_ty]: Final return type of this `.fold` expression (including bubbled atoms).
+/// - [structurally_terminating]: Always `true` for accepted structural `.fold`.
+/// - [parallel_independent_children]: `true` when independent recursive children may run in parallel.
+/// - [fused_from_map]: Preceding `.map` expression handle when eligible for map-fold fusion.
+/// - [span]: Source span of the `.fold` call expression.
+struct RecFoldPlan {
+  target_def: DefId | #none,
+  target_name: SymId | #none,
+  scc_members: [DefId],
+  member_algs: [RecFoldMemberAlg],
+  result_ty: TypeId,
+  structurally_terminating: bool,
+  parallel_independent_children: bool,
+  fused_from_map: ExprId | #none,
+  span: Span,
+}
+
+/// Per-parameter functor transform metadata recorded for a regular `.map` call.
+///
+/// ## Fields
+/// - [param_name]: Declared type parameter name (always passed by label to `.map`).
+/// - [param_def]: Resolver `DefId` of the formal type parameter.
+/// - [src_ty]: Source element type entering the mapping function.
+/// - [dst_ty]: Target element type produced by the mapping function (atoms stripped).
+/// - [is_identity]: `true` when callback is syntactically `(x) -> x`.
+struct RecMapParamTransform {
+  param_name: SymId,
+  param_def: DefId | #none,
+  src_ty: TypeId,
+  dst_ty: TypeId,
+  is_identity: bool,
+}
+
+/// Automatic functor law flags recorded on a checked regular `.map` call.
+///
+/// ## Fields
+/// - [identity_preserving]: `true` when every mapped callback is identity with zero atoms.
+/// - [composed_from_map]: Preceding `.map` expression on the same declaration when composable.
+/// - [map_fold_fusion_ready]: `true` when mapped declaration is fold-eligible and pure.
+struct FunctorLawFlags {
+  identity_preserving: bool,
+  composed_from_map: ExprId | #none,
+  map_fold_fusion_ready: bool,
+}
+
+/// Checked metadata recorded for a regular parameterized `.map` call expression.
+///
+/// ## Fields
+/// - [target_def]: Parameterized `type` or `struct` declaration `DefId`.
+/// - [target_name]: Declaration name symbol.
+/// - [is_recursive]: `true` when target declaration belongs to a cyclic recursive type SCC.
+/// - [transforms]: Checked per-parameter transforms in call argument order.
+/// - [output_type_args]: Concrete `(param_name, output_ty)` instantiation for all declared type params.
+/// - [result_ty]: Synthesized canonical transformed type (including bubbled atoms).
+/// - [laws]: Automatic functor identity, composition, and map-fold fusion law flags.
+/// - [span]: Source span of the `.map` call expression.
+struct RecMapPlan {
+  target_def: DefId,
+  target_name: SymId,
+  is_recursive: bool,
+  transforms: [RecMapParamTransform],
+  output_type_args: [(SymId, TypeId)],
+  result_ty: TypeId,
+  laws: FunctorLawFlags,
+  span: Span,
+}
+
+/// Splits top-level loose failure atoms from [ty] while preserving closed `TypeNode::Mu` recursive tagged
+/// unions intact as data values.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [ty]: Semantic type handle.
+///
+/// ## Returns
+/// Triple `(updated_arena, pure_data_ty, loose_atoms_ty)`.
+split_loose_atoms(arena: TypeArena, ty: TypeId) -> (TypeArena, TypeId, TypeId) = match arena_get(arena, ty) {
+  #mu(_, _) -> (arena, ty, arena.never),
+  #union(items) -> {
+    has_mu = loop i {
+      initial .hit = false;
+      while !hit && i < items.len;
+      m = items[i] else #outOfBounds -> arena.never;
+      if match arena_get(arena, m) { #mu(_, _) -> true, _ -> false } {
+        hit' = true;
+      };
+    }.hit;
+    if has_mu {
+      sp = loop i {
+        initial .data: [TypeId] = [];
+        initial .atoms: [TypeId] = [];
+        while i < items.len;
+        m = items[i] else #outOfBounds -> arena.never;
+        is_at = match arena_get(arena, m) {
+          #atom(_) -> true,
+          #atomPayload(_, _) -> true,
+          #anyAtom -> true,
+          _ -> false,
+        };
+        if is_at {
+          atoms' = atoms.push(m);
+        } else {
+          data' = data.push(m);
+        };
+      };
+      rd = arena_union(arena, sp.data);
+      ra = arena_union(rd.arena, sp.atoms);
+      (ra.arena, rd.id, ra.id)
+    } else {
+      rw = without_atoms(arena, ty);
+      re = extract_atoms(rw.arena, ty);
+      (re.arena, rw.id, re.id)
+    }
+  },
+  _ -> {
+    rw = without_atoms(arena, ty);
+    re = extract_atoms(rw.arena, ty);
+    (re.arena, rw.id, re.id)
+  },
+};
+
+/// Collects all callable arrow arms `(params, ret)` from [ty] (flattening intersections/unions iteratively).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Pure callable type handle.
+///
+/// ## Returns
+/// Array of `([param_tys], ret_ty)` arms.
+collect_arrow_arms(arena: TypeArena, ty: TypeId) -> [([TypeId], TypeId)] {
+  et: [TypeId] = [];
+  loop {
+    initial stack: [TypeId] = [ty];
+    initial .out: [([TypeId], TypeId)] = [];
+    while stack.len > 0;
+    (srest, cur) = stack.pop() else #empty -> (et, arena.never);
+    match arena_get(arena, cur) {
+      #fnTy(params, ret) -> {
+        stack' = srest;
+        out' = out.push((params, ret));
+      },
+      #inter(ms) -> {
+        stack' = srest.concat(ms);
+      },
+      #union(ms) -> {
+        stack' = srest.concat(ms);
+      },
+      _ -> {
+        stack' = srest;
+      },
+    };
+  }.out
+}
+
+/// Unions [core] with [atoms] when [atoms] is not `never`.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [core]: Result type.
+/// - [atoms]: Bubbled failure atoms.
+///
+/// ## Returns
+/// Pair `(updated_arena, final_ty)`.
+union_with_atoms(arena: TypeArena, core: TypeId, atoms: TypeId) -> (TypeArena, TypeId) = if type_id_eq(
+  atoms,
+  arena.never,
+) { (arena, core) } else {
+  r = arena_union(arena, [core, atoms]);
+  (r.arena, r.id)
+};

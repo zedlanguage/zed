@@ -1,0 +1,384 @@
+//! 1D boundary collection, collision reporting, and self-read classification split from
+//! `check.gen.indexed_bounds`.
+//!
+//! Mirrors: crates/zed-check/src/gen/indexed_bounds.rs
+
+import check.gen.boundary.{check_1d_boundary_collisions};
+
+import check.gen.boundary_expr.{classify_relative_offset_typed, extract_index_key_const_interval};
+
+import check.gen.boundary_sym.{
+  SymBoundaryBox,
+  SymReadDemand,
+  check_sym_boundary_collisions,
+  check_sym_box_overlap,
+  extract_index_key_sym_interval,
+  extract_sym_endpoint,
+  is_1d_sym_point_covered,
+};
+
+import check.gen.boundary_types.{
+  Boundary1D,
+  SelfRead1D,
+  SymAxisInterval,
+  SymEndpoint,
+  boundary_1d_range,
+  opt_sym_eq,
+  sym_axis_is_empty,
+  sym_ep_const,
+  sym_ep_shift,
+};
+
+import check.gen.state.{IndexedDefState};
+
+import check.gen.types.{
+  E_GEN_BOUNDARY_COLLISION,
+  E_GEN_FORWARD_READ,
+  E_GEN_MISSING_BOUNDARY,
+  E_GEN_SELF_CYCLE,
+  E_GEN_UNBOUNDED_LOOKBACK,
+  E_GEN_UNVERSIONED_SELF_READ,
+  emit_gen_error,
+};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import check.s3_core.lit_eval.{int_to_dec};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.ids.{ExprId};
+
+/// Collects constant and symbolic 1D boundaries from [state].
+///
+/// ## Params
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [state]: Active `IndexedDefState`.
+///
+/// ## Returns
+/// `(const_bounds, sym_bounds)`.
+collect_1d_boundaries(inputs: CheckInputs, state: IndexedDefState) -> ([Boundary1D], [SymBoundaryBox]) {
+  res = loop i {
+    initial .cb: [Boundary1D] = [];
+    initial .sb: [SymBoundaryBox] = [];
+    while i < state.boundaries.len;
+    (cb', sb') = match state.boundaries[i] {
+      #outOfBounds -> (cb, sb),
+      b -> if b.keys.len > 0 {
+        match b.keys[0] {
+          #outOfBounds -> (cb, sb),
+          k -> {
+            cb1 = match extract_index_key_const_interval(inputs.ast, inputs.interner, k) {
+              #none -> cb,
+              (lo, hi) -> cb.push(boundary_1d_range(lo, hi, b.span)),
+            };
+            sb1 = match extract_index_key_sym_interval(inputs.ast, inputs.interner, k) {
+              #none -> sb,
+              iv -> sb.push(SymBoundaryBox(axes: [iv], span: b.span)),
+            };
+            (cb1, sb1)
+          },
+        }
+      } else { (cb, sb) },
+    };
+  };
+  (res.cb, res.sb)
+}
+
+/// Reports 1D boundary collisions and overlaps with the main domain.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [family]: Family symbol.
+/// - [dom_iv]: Optional domain `SymAxisInterval`.
+/// - [const_bounds]: Constant 1D boundaries.
+/// - [sym_bounds]: Symbolic 1D boundaries.
+///
+/// ## Returns
+/// Updated `CheckEnv`.
+report_1d_boundary_collisions(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  family: SymId,
+  dom_iv: SymAxisInterval | #none,
+  const_bounds: [Boundary1D],
+  sym_bounds: [SymBoundaryBox],
+) -> CheckEnv {
+  name = interner_resolve(inputs.interner, family) else #none -> "?";
+  c1 = check_1d_boundary_collisions(const_bounds);
+  e1 = loop i {
+    initial .e = env;
+    while i < c1.len;
+    e' = match c1[i] {
+      #outOfBounds -> e,
+      col -> emit_gen_error(
+        e,
+        E_GEN_BOUNDARY_COLLISION,
+        col.second_span,
+        "duplicate boundary entry for `" ++ name ++ "` at index `" ++ int_to_dec(col.witness) ++ "`",
+      ),
+    };
+  }.e;
+  c2 = check_sym_boundary_collisions(sym_bounds);
+  ei: [int] = [];
+  e2 = loop i {
+    initial .e = e1;
+    while i < c2.len;
+    (sp, wit) = c2[i] else #outOfBounds -> (span_synthetic(), ei);
+    w = wit[0] else #outOfBounds -> 0;
+    e' = emit_gen_error(
+      e,
+      E_GEN_BOUNDARY_COLLISION,
+      sp,
+      "duplicate boundary entry for `" ++ name ++ "` at index `" ++ int_to_dec(w) ++ "`",
+    );
+  }.e;
+  match dom_iv {
+    #none -> e2,
+    d_iv -> loop i {
+      initial .e = e2;
+      while i < sym_bounds.len;
+      e' = match sym_bounds[i] {
+        #outOfBounds -> e,
+        b -> match check_sym_box_overlap([d_iv], b.axes) {
+          #none -> e,
+          wit -> {
+            w = wit[0] else #outOfBounds -> 0;
+            emit_gen_error(
+              e,
+              E_GEN_BOUNDARY_COLLISION,
+              b.span,
+              "boundary entry for `" ++ name ++ "` overlaps main domain at index `" ++ int_to_dec(w) ++ "`",
+            )
+          },
+        },
+      };
+    }.e,
+  }
+}
+
+/// Pushes one 1D lookback demand (either constant fast-path or symbolic UTVPI demand).
+local push_1d_lookback_demand(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  family: SymId,
+  dom_iv: SymAxisInterval | #none,
+  use_const_fast: bool,
+  span: Span,
+  k: int,
+  is_dyn: bool,
+  const_reads: [SelfRead1D],
+  sym_demands: [SymReadDemand],
+) -> (CheckEnv, [SelfRead1D], [SymReadDemand]) = match dom_iv {
+  #none -> {
+    name = interner_resolve(inputs.interner, family) else #none -> "?";
+    (
+      emit_gen_error(
+        env,
+        E_GEN_MISSING_BOUNDARY,
+        span,
+        "missing boundary for `" ++ name ++ "` at index `-1`",
+      ),
+      const_reads,
+      sym_demands,
+    )
+  },
+  iv -> if sym_axis_is_empty(iv) { (env, const_reads, sym_demands) } else if use_const_fast {
+    lo64 = iv.lo.off;
+    req_lo = lo64 - k;
+    hi_is_sym = match iv.hi.sym { #none -> false, _ -> true };
+    req_hi = if is_dyn || hi_is_sym { lo64 - 1 } else { min(iv.hi.off - k, lo64 - 1) };
+    cr1 = if req_lo <= req_hi {
+      const_reads.push(SelfRead1D(lo: req_lo, hi: req_hi, span:, reason: #explicitRead))
+    } else { const_reads };
+    (env, cr1, sym_demands)
+  } else {
+    target_hi = if is_dyn then sym_ep_shift(iv.hi, -1) else sym_ep_shift(iv.hi, 0 - k);
+    sd1 = sym_demands.push(
+      SymReadDemand(
+        domain: [iv],
+        target: [SymAxisInterval(lo: sym_ep_shift(iv.lo, 0 - k), hi: target_hi)],
+        span:,
+      ),
+    );
+    (env, const_reads, sd1)
+  },
+};
+
+/// Classifies a constant absolute 1D self-read `family[c]`.
+local classify_1d_const_read(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  family: SymId,
+  c: int,
+  dom_iv: SymAxisInterval | #none,
+  dom_lo: SymEndpoint | #none,
+  span: Span,
+  sym_bounds: [SymBoundaryBox],
+  prior_sym: [SymBoundaryBox],
+) -> CheckEnv {
+  ep = sym_ep_const(c);
+  match dom_lo {
+    #none -> emit_gen_error(
+      env,
+      E_GEN_FORWARD_READ,
+      span,
+      "constant self-read at index `" ++ int_to_dec(c) ++ "` without proved strictly prior domain",
+    ),
+    lo -> {
+      lo_c = match lo.sym { #none -> true, _ -> false };
+      outside = lo_c && c < lo.off
+        || match dom_iv {
+          #none -> false,
+          iv -> match iv.hi.sym { #none -> true, _ -> false } && c > iv.hi.off,
+        };
+      if outside {
+        if !is_1d_sym_point_covered(ep, sym_bounds, prior_sym) {
+          name = interner_resolve(inputs.interner, family) else #none -> "?";
+          emit_gen_error(
+            env,
+            E_GEN_MISSING_BOUNDARY,
+            span,
+            "missing boundary for `" ++ name ++ "` at index `" ++ int_to_dec(c) ++ "`",
+          )
+        } else { env }
+      } else {
+        emit_gen_error(
+          env,
+          E_GEN_FORWARD_READ,
+          span,
+          "in-domain or forward constant self-read in indexed definition is forbidden",
+        )
+      }
+    },
+  }
+}
+
+/// Classifies an unrelated symbolic/dynamic 1D self-read `family[index]`.
+local classify_1d_unrelated_read(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  family: SymId,
+  index: ExprId,
+  dom_lo: SymEndpoint | #none,
+  span: Span,
+  sym_bounds: [SymBoundaryBox],
+  prior_sym: [SymBoundaryBox],
+) -> CheckEnv {
+  unv = "unversioned dynamic self-read in indexed definition is forbidden";
+  match extract_sym_endpoint(inputs.ast, inputs.interner, index) {
+    #none -> emit_gen_error(env, E_GEN_UNVERSIONED_SELF_READ, span, unv),
+    ep -> match dom_lo {
+      #none -> emit_gen_error(env, E_GEN_UNVERSIONED_SELF_READ, span, unv),
+      lo -> if opt_sym_eq(ep.sym, lo.sym) && ep.off < lo.off {
+        if !is_1d_sym_point_covered(ep, sym_bounds, prior_sym) {
+          name = interner_resolve(inputs.interner, family) else #none -> "?";
+          emit_gen_error(
+            env,
+            E_GEN_MISSING_BOUNDARY,
+            span,
+            "missing boundary for `" ++ name ++ "` at index `" ++ int_to_dec(ep.off) ++ "`",
+          )
+        } else { env }
+      } else { emit_gen_error(env, E_GEN_UNVERSIONED_SELF_READ, span, unv) },
+    },
+  }
+}
+
+/// Classifies a single 1D self-read `family[index]` inside an `IndexedDef`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [family]: Family symbol.
+/// - [index]: Index expression handle.
+/// - [idx_var]: Induction variable symbol.
+/// - [dom_iv]: Optional domain `SymAxisInterval`.
+/// - [dom_lo]: Optional lower domain `SymEndpoint`.
+/// - [use_const_fast]: True when constant fast-path applies.
+/// - [span]: Read span.
+/// - [sym_bounds]: Symbolic boundaries.
+/// - [prior_sym]: Prior piecewise symbolic boundaries.
+/// - [const_reads]: Accumulated constant reads.
+/// - [sym_demands]: Accumulated symbolic demands.
+///
+/// ## Returns
+/// `(CheckEnv, [SelfRead1D], [SymReadDemand])`.
+classify_1d_self_read(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  family: SymId,
+  index: ExprId,
+  idx_var: SymId | #none,
+  dom_iv: SymAxisInterval | #none,
+  dom_lo: SymEndpoint | #none,
+  use_const_fast: bool,
+  span: Span,
+  sym_bounds: [SymBoundaryBox],
+  prior_sym: [SymBoundaryBox],
+  const_reads: [SelfRead1D],
+  sym_demands: [SymReadDemand],
+) -> (CheckEnv, [SelfRead1D], [SymReadDemand]) = match classify_relative_offset_typed(
+  env,
+  inputs,
+  index,
+  idx_var,
+) {
+  #zeroOffset -> (
+    emit_gen_error(env, E_GEN_SELF_CYCLE, span, "same-index self-cycle in indexed definition is forbidden"),
+    const_reads,
+    sym_demands,
+  ),
+  #forwardRead(_) -> (
+    emit_gen_error(env, E_GEN_FORWARD_READ, span, "forward self-read in indexed definition is forbidden"),
+    const_reads,
+    sym_demands,
+  ),
+  #unboundedLookback -> (
+    emit_gen_error(
+      env,
+      E_GEN_UNBOUNDED_LOOKBACK,
+      span,
+      "unbounded data-dependent lookback in indexed definition is forbidden",
+    ),
+    const_reads,
+    sym_demands,
+  ),
+  #negativeLookback(k) -> push_1d_lookback_demand(
+    env,
+    inputs,
+    family,
+    dom_iv,
+    use_const_fast,
+    span,
+    k,
+    false,
+    const_reads,
+    sym_demands,
+  ),
+  #boundedDynamicLookback(u) -> push_1d_lookback_demand(
+    env,
+    inputs,
+    family,
+    dom_iv,
+    use_const_fast,
+    span,
+    u,
+    true,
+    const_reads,
+    sym_demands,
+  ),
+  #constant(c) -> (
+    classify_1d_const_read(env, inputs, family, c, dom_iv, dom_lo, span, sym_bounds, prior_sym),
+    const_reads,
+    sym_demands,
+  ),
+  #unrelated -> (
+    classify_1d_unrelated_read(env, inputs, family, index, dom_lo, span, sym_bounds, prior_sym),
+    const_reads,
+    sym_demands,
+  ),
+};

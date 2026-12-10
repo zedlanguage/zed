@@ -1,0 +1,411 @@
+//! Surface method & function checking for 3-region binary joins and custom `join3` (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/join/check.rs
+
+import check.join.check_custom.{check_custom_join3_call};
+
+import check.join.check_nway.{check_diff_call, check_nway_call};
+
+import check.join.check_range.{RangeAlgebraOp, check_interval_call, check_range_alg_call};
+
+import check.join.diff.{DiffPlan};
+
+import check.join.domain.{check_binary_join3_with_syms};
+
+import check.join.domain_plan.{Join3Plan};
+
+import check.join.helpers.{JoinAtomSyms, join_atom_syms_from_interner};
+
+import check.join.nway.{NWayJoinPlan};
+
+import check.join.policy.{
+  Join3Policy,
+  JoinInput,
+  join3_policy_asserted_left,
+  join3_policy_asserted_right,
+  join3_policy_disjoint_union,
+  join3_policy_fk_inner,
+  join3_policy_inner,
+  join3_policy_left,
+  join3_policy_left_anti,
+  join3_policy_left_diff_subset,
+  join3_policy_outer,
+  join3_policy_right,
+  join3_policy_right_anti,
+  join3_policy_right_diff_subset,
+  join3_policy_right_fk_inner,
+  join3_policy_symmetric_diff,
+  join3_policy_zip,
+};
+
+import check.join.range.{IntervalOverlapPlan};
+
+import check.s3_core.coll_shape.{extract_collection_shape, split_arg_atoms, wrap_atoms};
+
+import check.s3_core.diag_helpers.{expect_arity_diag};
+
+import check.s3_core.env.{
+  CallSite,
+  CheckEnv,
+  CheckInputs,
+  ResolvedCallArg,
+  check_env_mark_builtin,
+  check_env_push_diag,
+};
+
+import check.s3_core.order_types.{order_table_set};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_bounded_morphism};
+
+import types.arena_node.{TypeId, arena_get};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{without_atoms};
+
+/// Payload of `#binary3` in [CheckedJoinPlan].
+///
+/// ## Fields
+/// - [plan]: Underlying two-bound 3-region plan.
+/// - [left_semi]: `true` for `leftSemiJoin`.
+/// - [has_handlers]: `true` when custom `(onL, onB, onR)` closures were supplied.
+struct CheckedBinary3 { plan: Join3Plan, left_semi: bool, has_handlers: bool }
+
+/// Payload of `#rangeAlgebra` in [CheckedJoinPlan].
+///
+/// ## Fields
+/// - [op]: Selected algebra operation.
+/// - [endpoint_ty]: Unified endpoint key type.
+struct CheckedRangeAlgebra { op: RangeAlgebraOp, endpoint_ty: TypeId }
+
+/// Checked static join plan recorded per expression for ZIR and kernel lowering.
+///
+/// ## Variants
+/// - [#binary3]: Binary 3-region relational join.
+/// - [#diff]: Structural persistent `diff`.
+/// - [#nway]: N-way relational join.
+/// - [#intervalOverlap]: Interval overlap join.
+/// - [#rangeAlgebra]: Range-algebra operation.
+type CheckedJoinPlan = #binary3(CheckedBinary3)
+  | #diff(DiffPlan)
+  | #nway(NWayJoinPlan)
+  | #intervalOverlap(IntervalOverlapPlan)
+  | #rangeAlgebra(CheckedRangeAlgebra);
+
+/// Per-unit checked join plan table.
+///
+/// ## Fields
+/// - [atoms]: Pre-interned `JoinAtomSyms`.
+/// - [plans]: Map from raw `ExprId` to [CheckedJoinPlan].
+struct JoinTable { atoms: JoinAtomSyms, plans: Map(int, CheckedJoinPlan) }
+
+/// Result of surface join dispatch returning updated environment, table, and optional checked type.
+///
+/// ## Fields
+/// - [env]: Updated `CheckEnv`.
+/// - [table]: Updated [JoinTable].
+/// - [ty]: Inferred result `TypeId`, or `#none` when the call is not a join operation.
+struct JoinDispatchOut { env: CheckEnv, table: JoinTable, ty: TypeId | #none }
+
+/// Creates a fresh [JoinTable] pre-interning all join atom symbols.
+///
+/// ## Params
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// Pair `(updated_interner, JoinTable)`.
+join_table_new(interner: StringInterner) -> (StringInterner, JoinTable) {
+  (it1, atoms) = join_atom_syms_from_interner(interner);
+  (it1, JoinTable(atoms:, plans: Map()))
+}
+
+/// Records [plan] for expression [expr_id] in [table].
+///
+/// ## Params
+/// - [table]: Active [JoinTable].
+/// - [expr_id]: Call expression handle.
+/// - [plan]: Checked join plan.
+///
+/// ## Returns
+/// Updated [JoinTable].
+join_table_record(table: JoinTable, expr_id: ExprId, plan: CheckedJoinPlan) -> JoinTable = table with {
+  plans = table.plans.set(expr_id, plan),
+};
+
+/// Looks up the recorded [CheckedJoinPlan] for [expr_id] in [table].
+///
+/// ## Params
+/// - [table]: Active [JoinTable].
+/// - [expr_id]: Expression handle.
+///
+/// ## Returns
+/// [CheckedJoinPlan], or `#none`.
+join_table_plan(table: JoinTable, expr_id: ExprId) -> CheckedJoinPlan | #none = match table.plans.get(
+  expr_id,
+) {
+  #notFound -> #none,
+  p -> p,
+};
+
+/// Returns `true` when [name] is a built-in free join function name.
+///
+/// ## Params
+/// - [name]: Callee name string.
+///
+/// ## Returns
+/// `true` for the 8 built-in free join functions.
+is_builtin_join_fn_name(name: Utf8String) -> bool = name == "joinN"
+  || name == "zipN"
+  || name == "intervalJoin"
+  || name == "rangeUnion"
+  || name == "rangeIntersect"
+  || name == "rangeDiff"
+  || name == "join3"
+  || name == "diff";
+
+/// Resolves a named binary join method name to `(Join3Policy, left_semi)`.
+///
+/// ## Params
+/// - [name]: Method name string.
+///
+/// ## Returns
+/// `(Join3Policy, bool)` or `#none`.
+named_binary_join_policy(name: Utf8String) -> (Join3Policy, bool) | #none = if name == "join"
+  || name == "innerJoin" { (join3_policy_inner(), false) } else if name == "zip" {
+  (join3_policy_zip(), false)
+} else if name == "foreignKeyJoin" { (join3_policy_fk_inner(), false) } else if name
+  == "rightForeignKeyJoin" { (join3_policy_right_fk_inner(), false) } else if name == "leftJoin" {
+  (join3_policy_left(), false)
+} else if name == "assertedLeftJoin" { (join3_policy_asserted_left(), false) } else if name == "rightJoin" {
+  (join3_policy_right(), false)
+} else if name == "assertedRightJoin" { (join3_policy_asserted_right(), false) } else if name == "outerJoin" {
+  (join3_policy_outer(), false)
+} else if name == "leftAntiJoin" { (join3_policy_left_anti(), false) } else if name == "rightAntiJoin" {
+  (join3_policy_right_anti(), false)
+} else if name == "leftDiffSubset" { (join3_policy_left_diff_subset(), false) } else if name
+  == "rightDiffSubset" { (join3_policy_right_diff_subset(), false) } else if name == "symmetricDiff" {
+  (join3_policy_symmetric_diff(), false)
+} else if name == "disjointUnion" { (join3_policy_disjoint_union(), false) } else if name == "leftSemiJoin" {
+  (join3_policy_inner(), true)
+} else { #none };
+
+/// Checks a binary join pair `(lhs, rhs)` under [policy] and [left_semi].
+local check_binary_join_pair(
+  env: CheckEnv,
+  table: JoinTable,
+  interner: StringInterner,
+  site: CallSite,
+  lhs: ResolvedCallArg,
+  rhs: ResolvedCallArg,
+  policy: Join3Policy,
+  left_semi: bool,
+) -> (CheckEnv, JoinTable, TypeId) {
+  (ar1, al, pl) = split_arg_atoms(env.arena, lhs.ty);
+  (ar2, ar_at, pr) = split_arg_atoms(ar1, rhs.ty);
+  ji_l = JoinInput(ty: pl, order: #unknown, span: lhs.span);
+  ji_r = JoinInput(ty: pr, order: #unknown, span: rhs.span);
+  match check_binary_join3_with_syms(ar2, interner, table.atoms, ji_l, ji_r, policy, site.span) {
+    #checked(ar3, plan) -> {
+      (ar4, res_ty) = if left_semi {
+        rs = extract_collection_shape(ar3, pl);
+        match rs.shape {
+          #none -> (rs.arena, plan.bounds.result_ty),
+          sa -> {
+            rm = arena_bounded_morphism(
+              rs.arena,
+              plan.bounds.guarantee,
+              plan.bounds.permission,
+              sa.val,
+              plan.bounds.finite,
+            );
+            (rm.arena, rm.id)
+          },
+        }
+      } else { (ar3, plan.bounds.result_ty) };
+      ra = arena_union(ar4, [al, ar_at]);
+      rw = wrap_atoms(ra.arena, res_ty, ra.id);
+      env1 = env with {
+        arena = rw.arena,
+        orders = order_table_set(env.orders, site.call_id, plan.output_order),
+      };
+      b3 = CheckedBinary3(plan:, left_semi:, has_handlers: false);
+      t1 = join_table_record(table, site.call_id, #binary3(b3));
+      (env1, t1, rw.id)
+    },
+    #rejected(ar3, d) -> {
+      e1 = check_env_push_diag(env with { arena = ar3 }, d);
+      (e1, table, e1.arena.never)
+    },
+  }
+}
+
+/// Checks built-in join free function calls (`joinN`, `zipN`, `intervalJoin`, `rangeUnion`, `rangeIntersect`,
+/// `rangeDiff`, `join3`, `diff`).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Active [JoinTable].
+/// - [inputs]: Unit `CheckInputs`.
+/// - [site]: Call site metadata.
+/// - [cname]: Callee name string.
+/// - [callee_span]: Callee span.
+/// - [args]: Resolved arguments.
+///
+/// ## Returns
+/// [JoinDispatchOut].
+try_check_join_callee(
+  env: CheckEnv,
+  table: JoinTable,
+  inputs: CheckInputs,
+  site: CallSite,
+  cname: Utf8String,
+  callee_span: Span,
+  args: [ResolvedCallArg],
+) -> JoinDispatchOut {
+  if !is_builtin_join_fn_name(cname) { JoinDispatchOut(env:, table:, ty: #none) } else {
+    e0 = check_env_mark_builtin(check_env_mark_builtin(env, callee_span), site.span);
+    if cname == "joinN" {
+      r = check_nway_call(e0, inputs.interner, table.atoms, site, #inner, args);
+      t1 = match r.plan { #none -> table, p -> join_table_record(table, site.call_id, #nway(p)) };
+      JoinDispatchOut(env: r.env, table: t1, ty: r.ty)
+    } else if cname == "zipN" {
+      r = check_nway_call(e0, inputs.interner, table.atoms, site, #zip, args);
+      t1 = match r.plan { #none -> table, p -> join_table_record(table, site.call_id, #nway(p)) };
+      JoinDispatchOut(env: r.env, table: t1, ty: r.ty)
+    } else if cname == "intervalJoin" {
+      r = check_interval_call(e0, inputs.interner, site, args);
+      t1 = match r.plan { #none -> table, p -> join_table_record(table, site.call_id, #intervalOverlap(p)) };
+      JoinDispatchOut(env: r.env, table: t1, ty: r.ty)
+    } else if cname == "rangeUnion" || cname == "rangeIntersect" || cname == "rangeDiff" {
+      op: RangeAlgebraOp = if cname == "rangeUnion" { #union } else if cname == "rangeIntersect" {
+        #intersect
+      } else { #diff };
+      r = check_range_alg_call(e0, inputs.interner, site, op, args);
+      t1 = match r.endpoint_ty {
+        #none -> table,
+        ep -> {
+          ra_p = CheckedRangeAlgebra(op:, endpoint_ty: ep);
+          join_table_record(table, site.call_id, #rangeAlgebra(ra_p))
+        },
+      };
+      JoinDispatchOut(env: r.env, table: t1, ty: r.ty)
+    } else if cname == "join3" {
+      r = check_custom_join3_call(e0, table.atoms, inputs.interner, site, args);
+      t1 = match r.plan {
+        #none -> table,
+        p -> join_table_record(
+          table,
+          site.call_id,
+          #binary3(CheckedBinary3(plan: p, left_semi: false, has_handlers: r.has_handlers)),
+        ),
+      };
+      JoinDispatchOut(env: r.env, table: t1, ty: r.ty)
+    } else {
+      r = check_diff_call(e0, inputs.interner, table.atoms, site, args);
+      t1 = match r.plan { #none -> table, p -> join_table_record(table, site.call_id, #diff(p)) };
+      JoinDispatchOut(env: r.env, table: t1, ty: r.ty)
+    }
+  }
+}
+
+/// Dispatches a named binary join UFCS method after validating its receiver shape.
+local dispatch_named_join_method(
+  e0: CheckEnv,
+  table: JoinTable,
+  inputs: CheckInputs,
+  site: CallSite,
+  mname: Utf8String,
+  recv: ResolvedCallArg,
+  pure_recv: TypeId,
+  args: [ResolvedCallArg],
+) -> JoinDispatchOut = match named_binary_join_policy(mname) {
+  #none -> JoinDispatchOut(env: e0, table:, ty: #none),
+  (pol, left_semi) -> {
+    cs = extract_collection_shape(e0.arena, pure_recv);
+    match cs.shape {
+      #none -> JoinDispatchOut(env: e0 with { arena = cs.arena }, table:, ty: #none),
+      _ -> {
+        e1 = check_env_mark_builtin(e0 with { arena = cs.arena }, site.span);
+        if args.len != 2 {
+          e2 = check_env_push_diag(e1, expect_arity_diag(mname, 1, args.len - 1, site.span));
+          JoinDispatchOut(env: e2, table:, ty: e2.arena.never)
+        } else {
+          def_arg = ResolvedCallArg(label: #none, ty: e1.arena.never, span: site.span);
+          a1 = args[1] else #outOfBounds -> def_arg;
+          (e2, t1, ty) = check_binary_join_pair(e1, table, inputs.interner, site, recv, a1, pol, left_semi);
+          JoinDispatchOut(env: e2, table: t1, ty:)
+        }
+      },
+    }
+  },
+};
+
+/// Checks built-in relational join & `diff` UFCS methods on collections.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Active [JoinTable].
+/// - [inputs]: Unit `CheckInputs`.
+/// - [site]: Call site metadata.
+/// - [args]: Resolved arguments (index 0 is receiver).
+///
+/// ## Returns
+/// [JoinDispatchOut].
+try_check_join_method(
+  env: CheckEnv,
+  table: JoinTable,
+  inputs: CheckInputs,
+  site: CallSite,
+  args: [ResolvedCallArg],
+) -> JoinDispatchOut {
+  if args.len == 0 { JoinDispatchOut(env:, table:, ty: #none) } else {
+    match interner_resolve(inputs.interner, site.callee_name) {
+      #none -> JoinDispatchOut(env:, table:, ty: #none),
+      mname -> {
+        def_arg = ResolvedCallArg(label: #none, ty: env.arena.never, span: site.span);
+        recv = args[0] else #outOfBounds -> def_arg;
+        rp = without_atoms(env.arena, recv.ty);
+        e0 = env with { arena = rp.arena };
+        if mname == "diff" {
+          is_set_2 = args.len == 2 && match arena_get(e0.arena, rp.id) { #set(_) -> true, _ -> false };
+          if is_set_2 { JoinDispatchOut(env: e0, table:, ty: #none) } else {
+            cs = extract_collection_shape(e0.arena, rp.id);
+            match cs.shape {
+              #none -> JoinDispatchOut(env: e0 with { arena = cs.arena }, table:, ty: #none),
+              _ -> {
+                e1 = check_env_mark_builtin(e0 with { arena = cs.arena }, site.span);
+                r = check_diff_call(e1, inputs.interner, table.atoms, site, args);
+                t1 = match r.plan { #none -> table, p -> join_table_record(table, site.call_id, #diff(p)) };
+                JoinDispatchOut(env: r.env, table: t1, ty: r.ty)
+              },
+            }
+          }
+        } else if mname == "join3" {
+          cs = extract_collection_shape(e0.arena, rp.id);
+          match cs.shape {
+            #none -> JoinDispatchOut(env: e0 with { arena = cs.arena }, table:, ty: #none),
+            _ -> {
+              e1 = check_env_mark_builtin(e0 with { arena = cs.arena }, site.span);
+              r = check_custom_join3_call(e1, table.atoms, inputs.interner, site, args);
+              t1 = match r.plan {
+                #none -> table,
+                p -> join_table_record(
+                  table,
+                  site.call_id,
+                  #binary3(CheckedBinary3(plan: p, left_semi: false, has_handlers: r.has_handlers)),
+                ),
+              };
+              JoinDispatchOut(env: r.env, table: t1, ty: r.ty)
+            },
+          }
+        } else { dispatch_named_join_method(e0, table, inputs, site, mname, recv, rp.id, args) }
+      },
+    }
+  }
+}

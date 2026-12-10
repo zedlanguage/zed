@@ -1,0 +1,324 @@
+//! Iterative non-breaking-path must-assign analysis for generation variables (`design/03-04 §4.1`).
+//!
+//! Mirrors: crates/zed-check/src/gen/must_assign.rs
+
+import check.gen.boundary_expr.{extract_const_range_interval};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.gen.{extract_mut_root_var, is_primed_name, primed_base_name};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Result of iterative must-assign analysis over all non-breaking step paths (`§4.1`).
+///
+/// ## Fields
+/// - [definitely_updated]: Raw `SymId`s guaranteed updated on every non-breaking path.
+/// - [always_exits]: True when the entire body unconditionally terminates via `break;` or `return`.
+struct MustAssignResult { definitely_updated: Set(int), always_exits: bool }
+
+/// Internal per-subtree must-assign abstract state.
+local struct MustState { definitely_updated: Set(int), always_exits: bool, may_break_inner: bool }
+
+/// Default empty [MustState].
+local must_state_default() -> MustState = MustState(
+  definitely_updated: Set(),
+  always_exits: false,
+  may_break_inner: false,
+);
+
+/// Worklist task for iterative must-assign analysis.
+local type MustTask = #evalExpr(ExprId)
+  | #evalStmt(StmtId)
+  | #evalDecl(DeclId)
+  | #pushFixed(MustState)
+  | #joinSeq(int)
+  | #joinArms(int, bool)
+  | #enterFor
+  | #finishFor;
+
+/// Returns `true` when a `for` loop is statically guaranteed to execute at least one iteration.
+local for_is_statically_non_empty(
+  arena: AstArena,
+  interner: StringInterner,
+  gens: [ForGen],
+  guard: ExprId | #none,
+) -> bool = match guard {
+  #none -> if gens.len == 0 { false } else {
+    loop i {
+      initial .ok = true;
+      while ok && i < gens.len;
+      ok' = match gens[i] {
+        #outOfBounds -> false,
+        g -> match extract_const_range_interval(arena, interner, g.iter) {
+          #none -> match arena_expr(arena, g.iter) { #array(xs) -> xs.len > 0, _ -> false },
+          pair -> {
+            (lo, hi) = pair;
+            lo <= hi
+          },
+        },
+      };
+    }.ok
+  },
+  _ -> false,
+};
+
+/// Collects primed target variable raw ids for one binding target list.
+local primed_bind_must_result(interner: StringInterner, targets: [BindTarget]) -> MustState {
+  s = loop i {
+    initial .acc: Set(int) = Set();
+    while i < targets.len;
+    acc' = match targets[i] {
+      #outOfBounds -> acc,
+      #name(sym) -> match is_primed_name(interner, sym) {
+        #none -> match primed_base_name(interner, sym) { #none -> acc, _ -> acc.insert(sym.raw) },
+        base -> acc.insert(base.raw),
+      },
+      _ -> acc,
+    };
+  }.acc;
+  MustState(definitely_updated: s, always_exits: false, may_break_inner: false)
+}
+
+/// Collects primed target variable raw id for a single symbol.
+local primed_single_must_result(interner: StringInterner, sym: SymId) -> MustState {
+  s: Set(int) = match is_primed_name(interner, sym) {
+    #none -> match primed_base_name(interner, sym) { #none -> Set(), _ -> Set().insert(sym.raw) },
+    base -> Set().insert(base.raw),
+  };
+  MustState(definitely_updated: s, always_exits: false, may_break_inner: false)
+}
+
+/// Merges sequential must-assign states, stopping after an unconditionally exiting step.
+local merge_seq_must_assign(items: [MustState]) -> MustState {
+  st = loop i {
+    initial .du: Set(int) = Set();
+    initial .ex = false;
+    initial .mbi = false;
+    while !ex && i < items.len;
+    (mbi', du', ex') = match items[i] {
+      #outOfBounds -> (mbi, du, ex),
+      item -> (mbi || item.may_break_inner, du.union(item.definitely_updated), ex || item.always_exits),
+    };
+  };
+  MustState(definitely_updated: st.du, always_exits: st.ex, may_break_inner: st.mbi)
+}
+
+/// Merges mutually exclusive branch arms (`if`/`match`), ignoring unconditionally exiting arms.
+local merge_arms_must_assign(arms: [MustState], has_else: bool) -> MustState {
+  mbi = loop i {
+    initial .h = false;
+    while !h && i < arms.len;
+    h' = match arms[i] { #outOfBounds -> false, a -> a.may_break_inner };
+  }.h;
+  if !has_else { must_state_default() with { may_break_inner = mbi } } else {
+    non_ex = loop i {
+      initial .out: [Set(int)] = [];
+      while i < arms.len;
+      out' = match arms[i] {
+        #outOfBounds -> out,
+        a -> if !a.always_exits then out.push(a.definitely_updated) else out,
+      };
+    }.out;
+    if non_ex.len == 0 {
+      MustState(definitely_updated: Set(), always_exits: true, may_break_inner: mbi)
+    } else {
+      es: Set(int) = Set();
+      inter = loop {
+        initial i = 1;
+        initial .acc: Set(int) = non_ex[0] else #outOfBounds -> es;
+        while i < non_ex.len;
+        acc' = acc.inter(non_ex[i] else #outOfBounds -> es);
+        i' = i + 1;
+      }.acc;
+      MustState(definitely_updated: inter, always_exits: false, may_break_inner: mbi)
+    }
+  }
+}
+
+/// Expands one expression into must-assign worklist tasks/results.
+local step_must_expr(
+  arena: AstArena,
+  interner: StringInterner,
+  eid: ExprId,
+  tasks: [MustTask],
+  results: [MustState],
+) -> ([MustTask], [MustState]) = match arena_expr(arena, eid) {
+  #block(blk) -> {
+    has_tail = match blk.tail { #none -> 0, _ -> 1 };
+    t0 = tasks.push(#joinSeq(blk.stmts.len + has_tail));
+    t1 = match blk.tail { #none -> t0, t -> t0.push(#evalExpr(t)) };
+    t2 = loop {
+      initial i = blk.stmts.len;
+      initial .ts = t1;
+      while i > 0;
+      ni = i - 1;
+      ts' = ts.push(#evalStmt(blk.stmts[ni] else #outOfBounds -> 0));
+      i' = ni;
+    }.ts;
+    (t2, results)
+  },
+  #if(ei) -> {
+    has_else = match ei.else_branch { #none -> false, _ -> true };
+    t0 = tasks.push(#joinArms(if has_else then 2 else 1, has_else));
+    t1 = match ei.else_branch { #none -> t0, eb -> t0.push(#evalExpr(eb)) };
+    (t1.push(#evalExpr(ei.then_branch)), results)
+  },
+  #match(em) -> {
+    t0 = tasks.push(#joinArms(em.arms.len, em.arms.len > 0));
+    t1 = loop {
+      initial i = em.arms.len;
+      initial .ts = t0;
+      while i > 0;
+      ni = i - 1;
+      ts' = match em.arms[ni] { #outOfBounds -> ts, a -> ts.push(#evalExpr(a.body)) };
+      i' = ni;
+    }.ts;
+    (t1, results)
+  },
+  #mutMethodCall(mc) -> {
+    s: Set(int) = match extract_mut_root_var(arena, mc.receiver) { #none -> Set(), r -> Set().insert(r.raw) };
+    (tasks, results.push(MustState(definitely_updated: s, always_exits: false, may_break_inner: false)))
+  },
+  #for(ef) -> if for_is_statically_non_empty(arena, interner, ef.gens, ef.guard) {
+    (tasks.push(#finishFor).push(#evalExpr(ef.body)).push(#enterFor), results)
+  } else { (tasks, results.push(must_state_default())) },
+  _ -> (tasks, results.push(must_state_default())),
+};
+
+/// Expands one statement into must-assign worklist tasks/results.
+local step_must_stmt(
+  arena: AstArena,
+  interner: StringInterner,
+  sid: StmtId,
+  in_for: bool,
+  tasks: [MustTask],
+  results: [MustState],
+) -> ([MustTask], [MustState]) = match arena_stmt(arena, sid) {
+  #break -> (
+    tasks,
+    results.push(MustState(definitely_updated: Set(), always_exits: true, may_break_inner: in_for)),
+  ),
+  #while(_) -> (
+    tasks,
+    results.push(MustState(definitely_updated: Set(), always_exits: false, may_break_inner: in_for)),
+  ),
+  #return(_) -> (
+    tasks,
+    results.push(MustState(definitely_updated: Set(), always_exits: true, may_break_inner: false)),
+  ),
+  #bind(b) -> {
+    lhs = primed_bind_must_result(interner, b.targets);
+    (tasks.push(#joinSeq(2)).push(#pushFixed(lhs)).push(#evalExpr(b.value)), results)
+  },
+  #indexedDef(id) -> {
+    lhs = primed_single_must_result(interner, id.name);
+    (tasks.push(#joinSeq(2)).push(#pushFixed(lhs)).push(#evalExpr(id.value)), results)
+  },
+  #push(p) -> {
+    no_port = match p.target.port { #none -> true, _ -> false };
+    if p.target.path.len == 1 && no_port {
+      lhs = primed_single_must_result(interner, p.target.path[0] else #outOfBounds -> SymId(raw: -1));
+      (tasks.push(#joinSeq(2)).push(#pushFixed(lhs)).push(#evalExpr(p.value)), results)
+    } else { (tasks, results.push(must_state_default())) }
+  },
+  #expr(e) -> (tasks.push(#evalExpr(e)), results),
+  #decl(did) -> (tasks.push(#evalDecl(did)), results),
+  _ -> (tasks, results.push(must_state_default())),
+};
+
+/// Expands one nested declaration into must-assign worklist tasks/results.
+local step_must_decl(
+  arena: AstArena,
+  interner: StringInterner,
+  did: DeclId,
+  tasks: [MustTask],
+  results: [MustState],
+) -> ([MustTask], [MustState]) = match arena_decl(arena, did) {
+  #bind(b) -> {
+    lhs = primed_bind_must_result(interner, b.targets);
+    (tasks.push(#joinSeq(2)).push(#pushFixed(lhs)).push(#evalExpr(b.value)), results)
+  },
+  #indexedDef(id) -> {
+    lhs = primed_single_must_result(interner, id.name);
+    (tasks.push(#joinSeq(2)).push(#pushFixed(lhs)).push(#evalExpr(id.value)), results)
+  },
+  #expr(e) -> (tasks.push(#evalExpr(e)), results),
+  #annotated(an) -> (tasks.push(#evalDecl(an.decl)), results),
+  _ -> (tasks, results.push(must_state_default())),
+};
+
+/// Iteratively computes which generation variables are guaranteed updated on every non-breaking path.
+///
+/// ## Params
+/// - [arena]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [body]: Loop body expression handle.
+///
+/// ## Returns
+/// [MustAssignResult].
+analyze_must_assign(arena: AstArena, interner: StringInterner, body: ExprId) -> MustAssignResult {
+  et: [MustTask] = [];
+  er: [MustState] = [];
+  st = loop {
+    initial tasks: [MustTask] = [#evalExpr(body)];
+    initial .results: [MustState] = [];
+    initial for_depth = 0;
+    while tasks.len > 0;
+    (trest, task) = tasks.pop() else #empty -> (et, #enterFor);
+    match task {
+      #enterFor -> {
+        for_depth' = for_depth + 1;
+        tasks' = trest;
+      },
+      #finishFor -> {
+        for_depth' = if for_depth > 0 then for_depth - 1 else 0;
+        (rrest, top) = results.pop() else #empty -> (er, must_state_default());
+        out = if top.may_break_inner { must_state_default() } else { top with { may_break_inner = false } };
+        results' = rrest.push(out);
+        tasks' = trest;
+      },
+      #evalExpr(eid) -> {
+        (t1, r1) = step_must_expr(arena, interner, eid, trest, results);
+        tasks' = t1;
+        results' = r1;
+      },
+      #evalStmt(sid) -> {
+        (t1, r1) = step_must_stmt(arena, interner, sid, for_depth > 0, trest, results);
+        tasks' = t1;
+        results' = r1;
+      },
+      #evalDecl(did) -> {
+        (t1, r1) = step_must_decl(arena, interner, did, trest, results);
+        tasks' = t1;
+        results' = r1;
+      },
+      #pushFixed(ms) -> {
+        results' = results.push(ms);
+        tasks' = trest;
+      },
+      #joinSeq(cnt) -> {
+        start = if results.len >= cnt then results.len - cnt else 0;
+        items = results.slice(start, results.len);
+        results' = results.slice(0, start).push(merge_seq_must_assign(items));
+        tasks' = trest;
+      },
+      #joinArms(cnt, has_else) -> {
+        start = if results.len >= cnt then results.len - cnt else 0;
+        arms = results.slice(start, results.len);
+        results' = results.slice(0, start).push(merge_arms_must_assign(arms, has_else));
+        tasks' = trest;
+      },
+    };
+  };
+  fin = if st.results.len > 0 {
+    st.results[st.results.len - 1] else #outOfBounds -> must_state_default()
+  } else { must_state_default() };
+  MustAssignResult(definitely_updated: fin.definitely_updated, always_exits: fin.always_exits)
+}

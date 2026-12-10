@@ -1,0 +1,264 @@
+//! Order-independent `$O(|AST| + V + E)` propagation of syntactic external writes across statically pruned
+//! branches (`design/05-02 §2.5(4)`).
+//!
+//! Mirrors: crates/zed-check/src/effects/pruned_writes.rs
+
+import check.effects.direct.{direct_expr_effect, is_hof_call_expr};
+
+import check.effects.direct_pure.{is_pure_hof_combinator};
+
+import check.effects.graph_types.{
+  GraphBuild,
+  gb_match_arg_param_idx,
+  gb_resolve_call_callees,
+  gb_resolve_callable_targets,
+  gb_resolve_method_callees,
+};
+
+import check.effects.types.{ExternalEffects, eff_pure};
+
+import check.effects.walk.{collect_all_body_items, stmt_is_non_primed_push};
+
+import ds.graph.{DiGraph, digraph_successors};
+
+import ds.id.{NodeId};
+
+import intern.interner.{interner_resolve};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Updates `xs[idx]` in place (`RC=1` safe) for `[bool]`.
+local set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Pushes [caller] onto reverse adjacency list `rev[callee]` (`RC=1` safe).
+local push_rev(rev: [[int]], callee: int, caller: int) -> [[int]] = if callee >= 0 && callee < rev.len {
+  er: [int] = [];
+  row = (rev[callee] else #outOfBounds -> er).push(caller);
+  rev.set(callee, row) else #outOfBounds -> []
+} else { rev };
+
+/// Checks whether call site [eid] targets any solved writing node and collects called nodes.
+local scan_call_write_targets(
+  gb: GraphBuild,
+  eid: ExprId,
+  solved_effs: [ExternalEffects],
+  called_params: Set((int, int)),
+  called_nodes: [int],
+) -> (bool, [int]) = match arena_expr(gb.ast, eid) {
+  #call(ec) -> scan_call_args_writes(
+    gb,
+    gb_resolve_call_callees(gb, eid, ec.callee),
+    ec.args,
+    0,
+    is_hof_call_expr(gb, ec.callee),
+    solved_effs,
+    called_params,
+    called_nodes,
+  ),
+  #methodCall(mc) -> {
+    hof = match interner_resolve(gb.interner, mc.method) { #none -> false, n -> is_pure_hof_combinator(n) };
+    scan_call_args_writes(
+      gb,
+      gb_resolve_method_callees(gb, eid, mc.method),
+      mc.args,
+      1,
+      hof,
+      solved_effs,
+      called_params,
+      called_nodes,
+    )
+  },
+  #mutMethodCall(mc) -> {
+    hof = match interner_resolve(gb.interner, mc.method) { #none -> false, n -> is_pure_hof_combinator(n) };
+    scan_call_args_writes(
+      gb,
+      gb_resolve_method_callees(gb, eid, mc.method),
+      mc.args,
+      1,
+      hof,
+      solved_effs,
+      called_params,
+      called_nodes,
+    )
+  },
+  #infixCall(_) -> {
+    targets = gb_resolve_call_callees(gb, eid, #none);
+    w = loop i {
+      initial .hit = false;
+      while i < targets.len && !hit;
+      t = targets[i] else #outOfBounds -> 0;
+      hit' = (solved_effs[t] else #outOfBounds -> eff_pure()).writes_external;
+    }.hit;
+    (w, called_nodes ++ targets)
+  },
+  _ -> (false, called_nodes),
+};
+
+/// Inspects resolved callees and invoked callback arguments for writes.
+local scan_call_args_writes(
+  gb: GraphBuild,
+  targets: [int],
+  args: [CallArg],
+  offset: int,
+  is_hof: bool,
+  solved_effs: [ExternalEffects],
+  called_params: Set((int, int)),
+  called_nodes: [int],
+) -> (bool, [int]) {
+  w0 = loop i {
+    initial .hit = false;
+    while i < targets.len && !hit;
+    t = targets[i] else #outOfBounds -> 0;
+    hit' = (solved_effs[t] else #outOfBounds -> eff_pure()).writes_external;
+  }.hit;
+  res = loop pos {
+    initial .w = w0;
+    initial .cn = called_nodes ++ targets;
+    while pos < args.len;
+    (w', cn') = match args[pos] {
+      #outOfBounds -> (w, cn),
+      arg -> match arg.value {
+        #none -> (w, cn),
+        val -> {
+          invokes = is_hof
+            || loop j {
+              initial .h = false;
+              while j < targets.len && !h;
+              t = targets[j] else #outOfBounds -> 0;
+              h' = called_params.contains((t, gb_match_arg_param_idx(gb, t, arg, pos + offset)));
+            }.h;
+          if invokes {
+            ats = gb_resolve_callable_targets(gb, val);
+            w1 = loop k {
+              initial .h = w;
+              while k < ats.len && !h;
+              at = ats[k] else #outOfBounds -> 0;
+              h' = (solved_effs[at] else #outOfBounds -> eff_pure()).writes_external;
+            }.h;
+            (w1, cn ++ ats)
+          } else { (w, cn) }
+        },
+      },
+    };
+  };
+  (res.w, res.cn)
+}
+
+/// Scans one dead branch subtree [root] for direct/push/called external writes.
+local scan_dead_subtree_writes(
+  gb: GraphBuild,
+  root: ExprId,
+  solved_effs: [ExternalEffects],
+  called_params: Set((int, int)),
+) -> (bool, [int]) {
+  items = collect_all_body_items(gb.ast, root);
+  eres = loop i {
+    initial .found = false;
+    initial .cn: [int] = [];
+    while i < items.exprs.len;
+    eid = items.exprs[i] else #outOfBounds -> 0;
+    f0 = found || direct_expr_effect(gb, eid).writes_external;
+    (cw, cn1) = scan_call_write_targets(gb, eid, solved_effs, called_params, cn);
+    found' = f0 || cw;
+    cn' = cn1;
+  };
+  sfound = if eres.found { true } else {
+    loop i {
+      initial .hit = false;
+      while i < items.stmts.len && !hit;
+      hit' = stmt_is_non_primed_push(gb.ast, items.stmts[i] else #outOfBounds -> 0, gb.interner);
+    }.hit
+  };
+  (sfound, eres.cn)
+}
+
+/// Computes for every node whether its body syntactically reaches an external write through a pruned branch.
+///
+/// ## Params
+/// - [gb]: Populated `GraphBuild`.
+/// - [graph]: Live call `DiGraph`.
+/// - [effs]: Solved `ExternalEffects` per node.
+/// - [dead_roots]: Dead root expressions per node.
+/// - [called_params]: Invoked `(node_id, param_idx)` set.
+///
+/// ## Returns
+/// Boolean flag per node index.
+compute_pruned_writes(
+  gb: GraphBuild,
+  graph: DiGraph,
+  effs: [ExternalEffects],
+  dead_roots: [[ExprId]],
+  called_params: Set((int, int)),
+) -> [bool] {
+  n = gb.nodes.len;
+  init_pw = loop i {
+    initial .out: [bool] = [];
+    while i < n;
+    out' = out.push(false);
+  }.out;
+  empty_row: [int] = [];
+  init_rev = loop i {
+    initial .out: [[int]] = [];
+    while i < n;
+    out' = out.push(empty_row);
+  }.out;
+  seeded = loop u_idx {
+    initial .pw = init_pw;
+    initial .rev = init_rev;
+    while u_idx < n;
+    succs = digraph_successors(graph, NodeId(raw: u_idx));
+    rev1 = loop j {
+      initial .r = rev;
+      while j < succs.len;
+      s = (succs[j] else #outOfBounds -> NodeId(raw: 0)).raw;
+      r' = push_rev(r, s, u_idx);
+    }.r;
+    roots: [ExprId] = dead_roots[u_idx] else #outOfBounds -> [];
+    sub = loop j {
+      initial .p = pw;
+      initial .r = rev1;
+      while j < roots.len;
+      d = roots[j] else #outOfBounds -> 0;
+      (hit, cn) = scan_dead_subtree_writes(gb, d, effs, called_params);
+      p' = if hit then set_bool(p, u_idx, true) else p;
+      r' = loop k {
+        initial .rr = r;
+        while k < cn.len;
+        rr' = push_rev(rr, cn[k] else #outOfBounds -> -1, u_idx);
+      }.rr;
+    };
+    pw' = sub.p;
+    rev' = sub.r;
+  };
+  init_q = loop i {
+    initial .q: [int] = [];
+    while i < n;
+    q' = if seeded.pw[i] else #outOfBounds -> false then q.push(i) else q;
+  }.q;
+  ei: [int] = [];
+  loop {
+    initial q = init_q;
+    initial .pw = seeded.pw;
+    while q.len > 0;
+    (qrest, v) = q.pop() else #empty -> (ei, 0);
+    callers = seeded.rev[v] else #outOfBounds -> ei;
+    step = loop j {
+      initial .p = pw;
+      initial .nq = qrest;
+      while j < callers.len;
+      caller = callers[j] else #outOfBounds -> -1;
+      if caller >= 0 && !(p[caller] else #outOfBounds -> true) {
+        p' = set_bool(p, caller, true);
+        nq' = nq.push(caller);
+      };
+    };
+    pw' = step.p;
+    q' = step.nq;
+  }.pw
+}

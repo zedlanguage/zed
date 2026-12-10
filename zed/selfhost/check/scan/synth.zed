@@ -1,0 +1,269 @@
+//! Top-level associative combiner synthesizer orchestrating direct monoids, semiring-affine recurrences,
+//! multi-accumulator tupling, coupled matrix scans, `ScanFSM` finite-state transition tables, float canonical
+//! trees, and Unlifted-Carrier Rule enforcement (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/scan/synth.rs
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
+
+import check.scan.affine.{analyze_semiring_affine, recognize_direct_monoid};
+
+import check.scan.ast_util.{
+  AccRef,
+  extract_min_max_callee,
+  find_binder_def,
+  is_acc_ref,
+  local_subst_new,
+  peel_block_bindings,
+  resolve_alias,
+};
+
+import check.scan.ast_walk.{contains_control_or_discarded_stmt};
+
+import check.scan.carrier.{finite_state_cardinality, scalar_carrier_of_type};
+
+import check.scan.order_prop.{int_type_bounds, scan_order_inputs_default};
+
+import check.scan.synth_helpers.{
+  ScanSynthCtx,
+  SynthResult,
+  carrier_name,
+  direct_monoid_result,
+  enforce_tree_soundness,
+  fallback_result,
+  finalize_scan_plan,
+  fsm_result,
+  same_scalar_carrier,
+  semiring_dbg,
+};
+
+import check.scan.tupling.{synthesize_tupled_or_matrix};
+
+import check.scan.tupling_ops.{extract_multi_slot_schema};
+
+import check.scan.types.{CheckedScanPlan, ScanRefusalReason, scan_refusal_summary};
+
+import domains.bound.{Bound};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{BinOp, Param, bin_op_as_str};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.scan_types.{ScanMonoidOp};
+
+import zir.scan_validate_laws.{is_valid_monoid_pair};
+
+/// Synthesizes combiner for an operator function step `(+)`, `(*)`, etc.
+local synth_op_func(env: CheckEnv, ctx: ScanSynthCtx, op: BinOp) -> SynthResult {
+  match scalar_carrier_of_type(env.arena, ctx.acc_ty) {
+    #none -> fallback_result(
+      env.arena,
+      ctx,
+      #unsupportedCarrier,
+      "operator function applied to unsupported accumulator carrier",
+      false,
+    ),
+    carrier -> {
+      mop: ScanMonoidOp | #none = match op {
+        #add -> #add,
+        #mul -> #mul,
+        #and -> #and,
+        #or -> #or,
+        #concat -> #concat,
+        _ -> #none,
+      };
+      bad_msg = "operator `"
+        ++ bin_op_as_str(op)
+        ++ "` is not a valid scan monoid over "
+        ++ carrier_name(carrier);
+      match mop {
+        #none -> fallback_result(env.arena, ctx, #nonAssociativeOp, bad_msg, false),
+        m -> if !is_valid_monoid_pair(m, carrier) {
+          fallback_result(env.arena, ctx, #nonAssociativeOp, bad_msg, false)
+        } else {
+          direct_hom = same_scalar_carrier(env.arena, ctx.elem_ty, carrier);
+          bounds = int_type_bounds(env.arena, ctx.elem_ty);
+          direct_monoid_result(m, carrier, bounds, false, direct_hom)
+        },
+      }
+    },
+  }
+}
+
+/// Synthesizes combiner for a scalar 2-argument lambda body.
+local synth_scalar_lambda(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  ctx: ScanSynthCtx,
+  acc_ref: AccRef,
+  elem_ref: AccRef,
+  body: ExprId,
+) -> SynthResult {
+  (tail, subst) = peel_block_bindings(inputs, body, acc_ref, local_subst_new());
+  (done_res, fail_r): (SynthResult | #none, ScanRefusalReason) = match scalar_carrier_of_type(
+    env.arena,
+    ctx.acc_ty,
+  ) {
+    #none -> (#none, #unsupportedCarrier),
+    carrier -> match recognize_direct_monoid(inputs, tail, acc_ref, carrier, subst) {
+      #none -> match analyze_semiring_affine(inputs, tail, acc_ref, carrier, subst) {
+        #matched(am) -> {
+          b_bounds: (Bound, Bound) | #none = match am.b_expr {
+            #none -> #none,
+            be -> match check_env_expr_ty(env, be) { #none -> #none, t -> int_type_bounds(env.arena, t) },
+          };
+          r = SynthResult(
+            combiner: #single(#affineLinear(am.semiring, carrier)),
+            identity: #affineIdentity(am.semiring),
+            exact_assoc: true,
+            direct_homomorphism: false,
+            commutative: false,
+            idempotent: false,
+            order_inputs: scan_order_inputs_default() with {
+              rhs_bounds = b_bounds,
+              affine_const_a = am.const_a,
+            },
+            refusal: #none,
+            rationale: "synthesized exact "
+              ++ semiring_dbg(am.semiring)
+              ++ " semiring-affine pair-composition monoid over "
+              ++ carrier_name(carrier),
+          );
+          (r, #opaqueAccTransform)
+        },
+        #none -> (#none, #opaqueAccTransform),
+        #refusal(rr) -> (#none, rr),
+      },
+      dm -> {
+        rhs_b: (Bound, Bound) | #none = match dm.rhs_expr {
+          #none -> #none,
+          re -> match check_env_expr_ty(env, re) { #none -> #none, t -> int_type_bounds(env.arena, t) },
+        };
+        rhs_is_elem = match dm.rhs_expr {
+          #none -> false,
+          re -> is_acc_ref(inputs, resolve_alias(inputs, re, subst), elem_ref),
+        };
+        dh = same_scalar_carrier(env.arena, ctx.elem_ty, carrier) && !dm.negated_rhs && rhs_is_elem;
+        (direct_monoid_result(dm.op, carrier, rhs_b, dm.negated_rhs, dh), #opaqueAccTransform)
+      },
+    },
+  };
+  match done_res {
+    #none -> match finite_state_cardinality(env.arena, ctx.acc_ty) {
+      #none -> fallback_result(env.arena, ctx, fail_r, scan_refusal_summary(fail_r), false),
+      states -> fsm_result(states),
+    },
+    res -> res,
+  }
+}
+
+/// Synthesizes combiner for a 2-argument lambda step.
+local synth_lambda_step(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  ctx: ScanSynthCtx,
+  acc_param: Param,
+  elem_param: Param,
+  body: ExprId,
+) -> SynthResult {
+  if contains_control_or_discarded_stmt(inputs.ast, body) {
+    fallback_result(
+      env.arena,
+      ctx,
+      #controlFlowInStep,
+      "step lambda contains early return, push, nested decl, or discarded statement",
+      false,
+    )
+  } else {
+    acc_ref = AccRef(def_id: find_binder_def(inputs, acc_param.name, acc_param.span));
+    match extract_multi_slot_schema(env.arena, ctx.acc_ty) {
+      #none -> {
+        elem_ref = AccRef(def_id: find_binder_def(inputs, elem_param.name, elem_param.span));
+        synth_scalar_lambda(env, inputs, ctx, acc_ref, elem_ref, body)
+      },
+      slots -> match synthesize_tupled_or_matrix(env, inputs, body, acc_ref, slots) {
+        #ok(tup) -> SynthResult(
+          combiner: tup.combiner,
+          identity: tup.identity,
+          exact_assoc: tup.exact_assoc,
+          direct_homomorphism: false,
+          commutative: tup.commutative,
+          idempotent: tup.idempotent,
+          order_inputs: scan_order_inputs_default(),
+          refusal: if !tup.exact_assoc then #floatNonAssociative else #none,
+          rationale: tup.rationale,
+        ),
+        #err(r) -> match finite_state_cardinality(env.arena, ctx.acc_ty) {
+          #none -> fallback_result(env.arena, ctx, r, scan_refusal_summary(r), false),
+          states -> fsm_result(states),
+        },
+      },
+    }
+  }
+}
+
+/// Synthesizes combiner for a named step function (recognizing unshadowed prelude `min`/`max`).
+local synth_named_step(env: CheckEnv, inputs: CheckInputs, ctx: ScanSynthCtx, se: ExprId) -> SynthResult {
+  opaque_msg = "named function step is opaque to static associative combiner synthesis";
+  match extract_min_max_callee(inputs, se) {
+    #none -> fallback_result(env.arena, ctx, #opaqueAccTransform, opaque_msg, false),
+    mop -> match scalar_carrier_of_type(env.arena, ctx.acc_ty) {
+      #none -> fallback_result(env.arena, ctx, #opaqueAccTransform, opaque_msg, false),
+      carrier -> if is_valid_monoid_pair(mop, carrier) {
+        dh = same_scalar_carrier(env.arena, ctx.elem_ty, carrier);
+        direct_monoid_result(mop, carrier, int_type_bounds(env.arena, ctx.elem_ty), false, dh)
+      } else { fallback_result(env.arena, ctx, #opaqueAccTransform, opaque_msg, false) },
+    },
+  }
+}
+
+/// Synthesizes a validated `CheckedScanPlan` for a prefix scan call.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [ctx]: Synthesis context `ScanSynthCtx`.
+///
+/// ## Returns
+/// Content-addressed `CheckedScanPlan`.
+synthesize_scan_combiner(env: CheckEnv, inputs: CheckInputs, ctx: ScanSynthCtx) -> CheckedScanPlan {
+  if ctx.has_atoms {
+    msg = "Unlifted-Carrier Rule: failure atoms present in scan input, seed, or step body";
+    r0 = fallback_result(env.arena, ctx, #unliftedAtoms, msg, true);
+    r1 = r0 with {
+      order_inputs = r0.order_inputs with { seed_bounds = int_type_bounds(env.arena, ctx.seed_ty) },
+    };
+    finalize_scan_plan(ctx, r1)
+  } else {
+    opaque_step = "step expression is not an analyzable 2-argument lambda, operator, or prelude monoid";
+    raw = match ctx.step_expr {
+      #none -> fallback_result(env.arena, ctx, #opaqueAccTransform, "missing step expression", false),
+      se -> match arena_expr(inputs.ast, se) {
+        #opFunc(op) -> synth_op_func(env, ctx, op),
+        #name(_) -> synth_named_step(env, inputs, ctx, se),
+        #lambda(lm) -> if lm.params.len == 2 {
+          def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+          p0 = lm.params[0] else #outOfBounds -> def_p;
+          p1 = lm.params[1] else #outOfBounds -> def_p;
+          synth_lambda_step(env, inputs, ctx, p0, p1, lm.body)
+        } else { fallback_result(env.arena, ctx, #opaqueAccTransform, opaque_step, false) },
+        _ -> fallback_result(env.arena, ctx, #opaqueAccTransform, opaque_step, false),
+      },
+    };
+    enforced = enforce_tree_soundness(env.arena, ctx, raw);
+    final_res = enforced with {
+      order_inputs = enforced.order_inputs with {
+        has_atoms = false,
+        output_trivial = ctx.output_trivial,
+        seed_bounds = int_type_bounds(env.arena, ctx.seed_ty),
+      },
+    };
+    finalize_scan_plan(ctx, final_res)
+  }
+}

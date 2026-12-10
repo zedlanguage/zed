@@ -1,0 +1,186 @@
+//! Default-local / dot-exposed (`R9-04`) polarity fixups for loop syntax summaries: generation variables are
+//! exposed only via `initial .x` (or a top-level `.x' = ...;` on an `initial`-free `until` loop), step locals
+//! are exposed per binding target, and non-keyed generation variables carry forward automatically.
+//!
+//! Mirrors: crates/zed-check/src/gen/dot_loop.rs
+
+import check.block_check.types.{dot_assign_active};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.dot_assign.{DotBindMeta, dot_bind_meta_target_exposed};
+
+import syntax.ast.dot_assign_arena.{arena_decl_dot_meta, arena_stmt_dot_meta, arena_stmt_exposed_names};
+
+import syntax.ast.gen.{GenVarUpdate, InitialInfo, LoopSyntaxSummary, StepLocalInfo};
+
+import syntax.ast.gen_keys.{init_target_is_keyed};
+
+import syntax.ast.gen_walk.{analyze_loop_syntax};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Returns `true` when [targets] binds [name] as a dot-exposed target according to [meta].
+local target_exposed(targets: [BindTarget], meta: DotBindMeta | #none, name: SymId) -> bool = match meta {
+  #none -> false,
+  m -> loop i {
+    initial .hit = false;
+    while i < targets.len && !hit;
+    hit' = match targets[i] {
+      #outOfBounds -> false,
+      #name(s) -> s.raw == name.raw && dot_bind_meta_target_exposed(m, i),
+      _ -> false,
+    };
+  }.hit,
+};
+
+/// Returns `true` iff statement [sid] binds [name] as a dot-exposed target.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [sid]: Statement handle.
+/// - [name]: Target symbol.
+///
+/// ## Returns
+/// `true` iff dot-exposed.
+stmt_binds_exposed(ast: AstArena, sid: StmtId, name: SymId) -> bool = match arena_stmt(ast, sid) {
+  #bind(b) -> target_exposed(b.targets, arena_stmt_dot_meta(ast, sid), name),
+  #decl(raw_did) -> {
+    cur = loop {
+      initial .d = raw_did;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, d) {
+        #annotated(an) -> {
+          d' = an.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.d;
+    match arena_decl(ast, cur) {
+      #bind(b) -> target_exposed(b.targets, arena_decl_dot_meta(ast, cur), name),
+      _ -> false,
+    }
+  },
+  _ -> false,
+};
+
+/// Collects generation variables exposed via `initial .x` or a top-level dot-exposed primed binding.
+local exposed_gen_vars(ast: AstArena, summary: LoopSyntaxSummary) -> Set(int) {
+  s0 = loop i {
+    initial .exp: Set(int) = Set();
+    while i < summary.initials.len;
+    exp' = match summary.initials[i] {
+      #outOfBounds -> exp,
+      init -> {
+        names = arena_stmt_exposed_names(ast, init.stmt);
+        loop j {
+          initial .e = exp;
+          while j < names.len;
+          e' = e.insert((names[j] else #outOfBounds -> SymId(raw: -1)).raw);
+        }.e
+      },
+    };
+  }.exp;
+  loop i {
+    initial .exp = s0;
+    while i < summary.gen_updates.len;
+    exp' = match summary.gen_updates[i] {
+      #outOfBounds -> exp,
+      upd -> {
+        is_pb = match upd.kind { #primedBind -> true, _ -> false };
+        if upd.top_level && is_pb {
+          match upd.stmt {
+            #none -> exp,
+            sid -> if stmt_binds_exposed(ast, sid, upd.sym) {
+              base = match upd.base_sym { #none -> upd.sym, b -> b };
+              exp.insert(base.raw)
+            } else { exp },
+          }
+        } else { exp }
+      },
+    };
+  }.exp
+}
+
+/// Rewrites `is_local`, `local_hidden`, and `carry_forward` flags to `DotAssign` default-local polarity.
+local apply_dot_assign_polarity(ast: AstArena, summary: LoopSyntaxSummary) -> LoopSyntaxSummary {
+  exposed = exposed_gen_vars(ast, summary);
+  updates = loop i {
+    initial .out: [GenVarUpdate] = [];
+    while i < summary.gen_updates.len;
+    out' = match summary.gen_updates[i] {
+      #outOfBounds -> out,
+      upd -> {
+        base = match upd.base_sym { #none -> upd.sym, b -> b };
+        out.push(upd with { is_local = !exposed.contains(base.raw) })
+      },
+    };
+  }.out;
+  hid0 = loop i {
+    initial .hset: Set(int) = Set();
+    initial .hord: [SymId] = [];
+    while i < summary.gen_vars.len;
+    gv = summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1);
+    if !exposed.contains(gv.raw) && !hset.contains(gv.raw) {
+      hset' = hset.insert(gv.raw);
+      hord' = hord.push(gv);
+    };
+  };
+  sl_res = loop i {
+    initial .sls: [StepLocalInfo] = [];
+    initial .hset = hid0.hset;
+    initial .hord = hid0.hord;
+    while i < summary.step_locals.len;
+    (sls', hset', hord') = match summary.step_locals[i] {
+      #outOfBounds -> (sls, hset, hord),
+      sl -> {
+        loc = !stmt_binds_exposed(ast, sl.stmt, sl.name);
+        sls1 = sls.push(sl with { is_local = loc });
+        if loc && !hset.contains(sl.name.raw) { (sls1, hset.insert(sl.name.raw), hord.push(sl.name)) } else {
+          (sls1, hset, hord)
+        }
+      },
+    };
+  };
+  inits = loop i {
+    initial .out: [InitialInfo] = [];
+    while i < summary.initials.len;
+    out' = match summary.initials[i] {
+      #outOfBounds -> out,
+      info -> {
+        cf = match arena_stmt(ast, info.stmt) {
+          #initial(ini) -> if !init_target_is_keyed(ini.target) then true else info.carry_forward,
+          _ -> info.carry_forward,
+        };
+        out.push(info with { carry_forward = cf })
+      },
+    };
+  }.out;
+  summary with {
+    gen_updates = updates,
+    step_locals = sl_res.sls,
+    local_hidden = sl_res.hord,
+    initials = inits,
+  }
+}
+
+/// Analyzes [loop_expr] and applies `DotAssign` default-local polarity when active.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [loop_expr]: `Expr::Loop` or `Expr::For` handle.
+///
+/// ## Returns
+/// Normalized `LoopSyntaxSummary`.
+loop_summary(ast: AstArena, interner: StringInterner, loop_expr: ExprId) -> LoopSyntaxSummary {
+  summary = analyze_loop_syntax(ast, interner, loop_expr);
+  if dot_assign_active(ast) then apply_dot_assign_polarity(ast, summary) else summary
+}

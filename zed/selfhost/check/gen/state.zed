@@ -1,0 +1,380 @@
+//! Internal iterative worklist state records and per-unit `GenTable` storage with undo-log rollback backing
+//! `check.gen.*`.
+//!
+//! Mirrors: crates/zed-check/src/gen/state.rs
+
+import check.gen.boundary_types.{Boundary1D, PiecewiseDomain};
+
+import check.gen.types.{GenLoopPlan, IndexedDefKey, IndexedDefPlan};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.gen.{LoopSyntaxSummary};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.arena_ctors.{arena_atom};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Active enclosing loop context maintained iteratively on `GenTable.active_loops`.
+///
+/// ## Fields
+/// - [is_loop]: `true` for `loop`, `false` for `for`.
+/// - [loop_name]: Optional enclosing binding symbol.
+/// - [callable_depth]: Enclosing callable nesting depth.
+/// - [frame_ty]: Preliminary or converged frame record type.
+struct ActiveLoopCtx { is_loop: bool, loop_name: SymId | #none, callable_depth: int, frame_ty: TypeId }
+
+/// Phase-1 `Expr::Loop` state across initial-expression evaluation.
+///
+/// ## Fields
+/// - [id]: Loop expression handle.
+/// - [step_var]: Optional step index variable `t`.
+/// - [body]: Loop body expression.
+/// - [loop_name]: Optional enclosing binding name.
+/// - [span]: Loop span.
+/// - [summary]: Normalized `LoopSyntaxSummary`.
+/// - [init_stmts]: Collected `initial` statements.
+/// - [boundaries_by_var]: Declared 1D boundaries keyed by variable raw `SymId`.
+/// - [carry_forward_vars]: Raw `SymId`s declared `with carryForward`.
+struct LoopInitState {
+  id: ExprId,
+  step_var: SymId | #none,
+  body: ExprId,
+  loop_name: SymId | #none,
+  span: Span,
+  summary: LoopSyntaxSummary,
+  init_stmts: [StmtId],
+  boundaries_by_var: Map(int, [Boundary1D]),
+  carry_forward_vars: Set(int),
+}
+
+/// Phase-2/3 `Expr::Loop` state across speculative carrier-widening trials.
+///
+/// ## Fields
+/// - [id]: Loop expression handle.
+/// - [step_var]: Optional step index variable `t`.
+/// - [body]: Loop body expression.
+/// - [loop_name]: Optional enclosing binding name.
+/// - [span]: Loop span.
+/// - [summary]: Normalized `LoopSyntaxSummary`.
+/// - [boundaries_by_var]: Declared 1D boundaries per variable raw `SymId`.
+/// - [carry_forward_vars]: Raw `SymId`s carrying forward.
+/// - [init_var_tys]: Initial semantic types per variable raw `SymId`.
+/// - [declared_var_tys]: Declared annotated `(ty, opt_span)` per variable raw `SymId`.
+/// - [var_defs]: Bound `DefId`s per variable raw `SymId`.
+/// - [cur_carriers]: Active carrier `TypeId` per variable raw `SymId`.
+/// - [while_stops]: Collected `(stmt, cond, span)` `while` stops.
+/// - [until_stops]: Collected `(stmt, cond, span)` `until` stops.
+/// - [gen_log_mark]: Saved undo-log length before speculative trial.
+/// - [round]: Current carrier-widening round (`0..=3`).
+struct LoopBodyState {
+  id: ExprId,
+  step_var: SymId | #none,
+  body: ExprId,
+  loop_name: SymId | #none,
+  span: Span,
+  summary: LoopSyntaxSummary,
+  boundaries_by_var: Map(int, [Boundary1D]),
+  carry_forward_vars: Set(int),
+  init_var_tys: Map(int, TypeId),
+  declared_var_tys: Map(int, (TypeId, Span | #none)),
+  var_defs: Map(int, [DefId]),
+  cur_carriers: Map(int, TypeId),
+  while_stops: [(StmtId, ExprId, Span)],
+  until_stops: [(StmtId, ExprId, Span)],
+  gen_log_mark: int,
+  round: int,
+}
+
+/// Phase-1 `Expr::For` state across generator iterator evaluation.
+///
+/// ## Fields
+/// - [id]: `for` expression handle.
+/// - [gens]: Generator clauses.
+/// - [guard]: Optional `where` guard.
+/// - [body]: Body expression.
+/// - [span]: `for` span.
+/// - [summary]: Normalized `LoopSyntaxSummary`.
+struct ForInitState {
+  id: ExprId,
+  gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+  span: Span,
+  summary: LoopSyntaxSummary,
+}
+
+/// Phase-2/3 `Expr::For` state across body and stop evaluation.
+///
+/// ## Fields
+/// - [id]: `for` expression handle.
+/// - [single_gen_iter]: Sole generator iterator expression if `gens.len == 1`.
+/// - [bound_keys]: Bound `(sym, opt_def_id, key_ty)` list.
+/// - [domain_may_exceed_one]: True when generator domain may have cardinality `> 1`.
+/// - [guard]: Optional `where` guard.
+/// - [body]: Body expression.
+/// - [span]: `for` span.
+/// - [summary]: Normalized `LoopSyntaxSummary`.
+/// - [while_stops]: `while` stops.
+/// - [until_stops]: `until` stops.
+struct ForBodyState {
+  id: ExprId,
+  single_gen_iter: ExprId | #none,
+  bound_keys: [(SymId, DefId | #none, TypeId)],
+  domain_may_exceed_one: bool,
+  guard: ExprId | #none,
+  body: ExprId,
+  span: Span,
+  summary: LoopSyntaxSummary,
+  while_stops: [(StmtId, ExprId, Span)],
+  until_stops: [(StmtId, ExprId, Span)],
+}
+
+/// Iterative state for checking one `IndexedDef` family equation.
+///
+/// ## Fields
+/// - [key]: Stable `IndexedDefKey`.
+/// - [name]: Family name symbol.
+/// - [is_local]: True when marked `local`.
+/// - [keys]: Bracketed index keys.
+/// - [value]: RHS value expression.
+/// - [boundaries]: `with` boundary items.
+/// - [def_id]: Optional primary `DefId`.
+/// - [boundary_val_count]: Number of boundary values pushed.
+/// - [self_recursive]: True when RHS mentions [name].
+/// - [base_val_ty]: Seeded union of prior and boundary value types.
+/// - [cur_val_ty]: Current carrier value type across widening rounds.
+/// - [gen_log_mark]: Saved undo-log length before speculative trial.
+/// - [round]: Current widening round (`0..=3`).
+struct IndexedDefState {
+  key: IndexedDefKey,
+  name: SymId,
+  is_local: bool,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  def_id: DefId | #none,
+  boundary_val_count: int,
+  self_recursive: bool,
+  base_val_ty: TypeId,
+  cur_val_ty: TypeId,
+  gen_log_mark: int,
+  round: int,
+}
+
+/// Scope-qualified piecewise family key `(scope_block_or_neg1, family_sym_raw)`.
+type FamilyScopeKey = (int, int);
+
+/// Encodes optional enclosing block id (`-1` for top level, `blk` for block scope).
+///
+/// ## Params
+/// - [scope]: Optional enclosing block `ExprId`.
+///
+/// ## Returns
+/// Canonical scope integer key.
+encode_scope_key(scope: ExprId | #none) -> int = match scope { #none -> -1, blk -> blk };
+
+/// One piecewise equation registered inside an enclosing lexical scope.
+///
+/// ## Fields
+/// - [def_key]: Stable `IndexedDefKey`.
+/// - [axes]: Per-dimension `PiecewiseDomain` list.
+/// - [has_reducer]: True when arbitrated by `with reducer(...)`.
+struct FamilyPieceEntry { def_key: IndexedDefKey, axes: [PiecewiseDomain], has_reducer: bool }
+
+/// Published batched piecewise family morphism metadata for `(scope, name)`.
+///
+/// ## Fields
+/// - [defs]: Associated `DefId`s updated when materialized.
+/// - [piece_morphs]: Per-piece morphism `TypeId`s.
+/// - [piece_vals]: Per-piece value `TypeId`s.
+/// - [morph_ty]: Materialized combined morphism `TypeId`.
+/// - [val_ty]: Materialized combined value `TypeId`.
+/// - [dirty]: `true` when batched morphism join is pending.
+struct FamilyTypeInfo {
+  defs: [DefId],
+  piece_morphs: [TypeId],
+  piece_vals: [TypeId],
+  morph_ty: TypeId,
+  val_ty: TypeId,
+  dirty: bool,
+}
+
+/// Undo-log entry rolled back when a speculative carrier-widening trial restarts.
+///
+/// ## Variants
+/// - [#popFamilyPiece]: Pop one appended `FamilyPieceEntry` (and scope name if `pushed_scope`).
+/// - [#restoreFamilyType]: Restore/pop one appended `FamilyTypeInfo` piece.
+type GenUndo = #popFamilyPiece(FamilyScopeKey, bool) | #restoreFamilyType(FamilyScopeKey, bool, bool);
+
+/// Per-unit storage of checked generation loop plans, indexed-definition plans, and piecewise tables.
+///
+/// ## Fields
+/// - [loops]: Checked `GenLoopPlan` keyed by `ExprId`.
+/// - [indexed_defs]: Checked `IndexedDefPlan` keyed by `(tag, raw_id)`.
+/// - [skipped_by_break_ty]: Pre-interned `#skippedByBreak` atom `TypeId`.
+/// - [out_of_bounds_ty]: Pre-interned `#outOfBounds` atom `TypeId`.
+/// - [loop_bindings]: Map `loop_expr -> binding_sym`.
+/// - [loop_def_plans]: Map `DefId.raw -> loop_expr`.
+/// - [bounded_frames_exprs]: Active `with bound(n)` map `base_expr -> bound`.
+/// - [family_pieces]: Active piecewise domains per `(scope, family_sym_raw)`.
+/// - [scope_families]: Ordered family names awaiting scope-exit disjointness check per scope.
+/// - [family_types]: Published family morphism info per `(scope, family_sym_raw)`.
+/// - [dirty_families]: Pending dirty `(scope, family_sym_raw)` keys.
+/// - [trial_log]: Speculative trial undo log.
+/// - [block_stack]: Active lexical `Expr::Block` nesting stack.
+/// - [decl_loops_indexed]: Lazy flag indicating top-level `Decl::Bind` loops were indexed.
+/// - [active_loops]: Enclosing active `loop`/`for` context stack.
+struct GenTable {
+  loops: Map(int, GenLoopPlan),
+  indexed_defs: Map((int, int), IndexedDefPlan),
+  skipped_by_break_ty: TypeId,
+  out_of_bounds_ty: TypeId,
+  loop_bindings: Map(int, SymId),
+  loop_def_plans: Map(int, ExprId),
+  bounded_frames_exprs: Map(int, int),
+  family_pieces: Map(FamilyScopeKey, [FamilyPieceEntry]),
+  scope_families: Map(int, [SymId]),
+  family_types: Map(FamilyScopeKey, FamilyTypeInfo),
+  dirty_families: Set(FamilyScopeKey),
+  trial_log: [GenUndo],
+  block_stack: [ExprId],
+  decl_loops_indexed: bool,
+  active_loops: [ActiveLoopCtx],
+}
+
+/// Creates an empty [GenTable] with pre-interned `#skippedByBreak` and `#outOfBounds` atom types.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `(TypeArena, StringInterner, GenTable)`.
+gen_table_new(arena: TypeArena, interner: StringInterner) -> (TypeArena, StringInterner, GenTable) {
+  (int1, sk_sym) = interner_intern(interner, "skippedByBreak");
+  (int2, oob_sym) = interner_intern(int1, "outOfBounds");
+  r1 = arena_atom(arena, sk_sym.raw);
+  r2 = arena_atom(r1.arena, oob_sym.raw);
+  tbl = GenTable(
+    loops: Map(),
+    indexed_defs: Map(),
+    skipped_by_break_ty: r1.id,
+    out_of_bounds_ty: r2.id,
+    loop_bindings: Map(),
+    loop_def_plans: Map(),
+    bounded_frames_exprs: Map(),
+    family_pieces: Map(),
+    scope_families: Map(),
+    family_types: Map(),
+    dirty_families: Set(),
+    trial_log: [],
+    block_stack: [],
+    decl_loops_indexed: false,
+    active_loops: [],
+  );
+  (r2.arena, int2, tbl)
+}
+
+/// Returns the innermost active lexical block id, or `#none` at top level.
+///
+/// ## Params
+/// - [tbl]: Active [GenTable].
+///
+/// ## Returns
+/// Current `ExprId | #none`.
+gen_table_current_block(tbl: GenTable) -> ExprId | #none = if tbl.block_stack.len > 0 {
+  tbl.block_stack[tbl.block_stack.len - 1] else #outOfBounds -> #none
+} else { #none };
+
+/// Rolls back `family_pieces` / `scope_families` / `family_types` undo entries back to [mark].
+///
+/// ## Params
+/// - [tbl]: Active [GenTable].
+/// - [mark]: Saved `tbl.trial_log.len` mark.
+///
+/// ## Returns
+/// Rolled-back [GenTable].
+gen_table_rollback_trial_log(tbl: GenTable, mark: int) -> GenTable {
+  kept_log = tbl.trial_log.slice(0, min(mark, tbl.trial_log.len));
+  rolled = loop {
+    initial idx = tbl.trial_log.len;
+    initial .t = tbl with { trial_log = kept_log };
+    while idx > mark;
+    ni = idx - 1;
+    t' = match tbl.trial_log[ni] {
+      #outOfBounds -> t,
+      #popFamilyPiece(key, pushed_scope) -> {
+        (scope_k, _) = key;
+        fp1 = match t.family_pieces.get(key) {
+          #notFound -> t.family_pieces,
+          list -> if list.len <= 1 { t.family_pieces.remove(key) } else {
+            t.family_pieces.set(key, list.slice(0, list.len - 1))
+          },
+        };
+        sf1 = if pushed_scope {
+          match t.scope_families.get(scope_k) {
+            #notFound -> t.scope_families,
+            ns -> if ns.len <= 1 { t.scope_families.remove(scope_k) } else {
+              t.scope_families.set(scope_k, ns.slice(0, ns.len - 1))
+            },
+          }
+        } else { t.scope_families };
+        t with { family_pieces = fp1, scope_families = sf1 }
+      },
+      #restoreFamilyType(key, had_prev, pushed_def) -> if !had_prev {
+        t with { family_types = t.family_types.remove(key), dirty_families = t.dirty_families.remove(key) }
+      } else {
+        match t.family_types.get(key) {
+          #notFound -> t,
+          info -> {
+            et: [TypeId] = [];
+            pm: [TypeId] = if info.piece_morphs.len > 0 {
+              info.piece_morphs.slice(0, info.piece_morphs.len - 1)
+            } else { et };
+            pv: [TypeId] = if info.piece_vals.len > 0 {
+              info.piece_vals.slice(0, info.piece_vals.len - 1)
+            } else { et };
+            ds = if pushed_def && info.defs.len > 0 { info.defs.slice(0, info.defs.len - 1) } else {
+              info.defs
+            };
+            if pm.len == 1 && pv.len >= 1 {
+              m0 = pm[0] else #outOfBounds -> info.morph_ty;
+              v0 = pv[0] else #outOfBounds -> info.val_ty;
+              ninfo = FamilyTypeInfo(
+                defs: ds,
+                piece_morphs: pm,
+                piece_vals: pv,
+                morph_ty: m0,
+                val_ty: v0,
+                dirty: false,
+              );
+              t with {
+                family_types = t.family_types.set(key, ninfo),
+                dirty_families = t.dirty_families.remove(key),
+              }
+            } else {
+              ninfo = info with { defs = ds, piece_morphs = pm, piece_vals = pv, dirty = true };
+              t with {
+                family_types = t.family_types.set(key, ninfo),
+                dirty_families = t.dirty_families.insert(key),
+              }
+            }
+          },
+        }
+      },
+    };
+    idx' = ni;
+  }.t;
+  rolled
+}

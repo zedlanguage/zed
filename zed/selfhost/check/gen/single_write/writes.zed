@@ -1,0 +1,377 @@
+//! Whole-variable write scheduling, keyed-write accounting, and redundant `x' = x;` self-assignment detection
+//! for `check.gen.single_write` (`design/03-05b §3.1(4), §3.2(1–2)`).
+//!
+//! Mirrors: crates/zed-check/src/gen/single_write/writes.rs
+
+import check.gen.single_write.diag.{emit_duplicate_write, emit_redundant_self_assign};
+
+import check.gen.single_write.env.{we_contains, we_record_write};
+
+import check.gen.single_write.lattice.{ConflictCause, canonical_primed_sym, mut_receiver_info};
+
+import check.gen.single_write.state.{
+  BindWriteFrame,
+  InnerLoopFrame,
+  LoopTransfer,
+  PushWriteFrame,
+  lt_is_active_var,
+};
+
+import check.s3_core.env.{rv_expr_resolution};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span, arena_stmt_span};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Updates `inner_frames[idx]` in place (`RC=1` safe).
+local set_inner(xs: [InnerLoopFrame], idx: int, val: InnerLoopFrame) -> [InnerLoopFrame] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Finds innermost `#multiTrip` frame index, or `-1`.
+local find_multi_trip_idx(frames: [InnerLoopFrame]) -> int = loop {
+  initial i = frames.len;
+  initial .found = -1;
+  while found < 0 && i > 0;
+  ni = i - 1;
+  found' = match frames[ni] { #multiTrip(_, _, _, _, _, _, _, _) -> ni, _ -> found };
+  i' = ni;
+}.found;
+
+/// Returns `true` when [root_sym] at [root_expr] resolves to the active loop-carried variable.
+local is_tracked_mut_target(
+  lt: LoopTransfer,
+  root_sym: SymId,
+  root_expr: ExprId,
+) -> bool = if !lt_is_active_var(lt, root_sym) { false } else {
+  match lt.entry.init_defs.get(root_sym.raw) {
+    #notFound -> true,
+    loop_def -> match rv_expr_resolution(lt.inputs.resolved, root_expr) {
+      #resSingle(res_def) -> res_def.raw == loop_def.raw,
+      _ -> true,
+    },
+  }
+};
+
+/// Records one whole-variable write into active multi-trip frame or `lt.cur`, emitting on collision.
+///
+/// ## Params
+/// - [lt]: Active `LoopTransfer`.
+/// - [var]: Target variable symbol.
+/// - [span]: Write span.
+/// - [stmt]: Optional enclosing statement handle.
+/// - [cause]: Conflict cause.
+///
+/// ## Returns
+/// Updated `LoopTransfer`.
+lt_record_whole_write(
+  lt: LoopTransfer,
+  var: SymId,
+  span: Span,
+  stmt: StmtId | #none,
+  cause: ConflictCause,
+) -> LoopTransfer {
+  mt_idx = find_multi_trip_idx(lt.inner_frames);
+  if mt_idx >= 0 {
+    frames1 = match lt.inner_frames[mt_idx] {
+      #multiTrip(is_for, sh, oc, sp, ww, ws, kw, ks) -> {
+        (ww1, ws1) = if !ws.contains(var.raw) { (ww.push((var, span)), ws.insert(var.raw)) } else {
+          (ww, ws)
+        };
+        set_inner(lt.inner_frames, mt_idx, #multiTrip(is_for, sh, oc, sp, ww1, ws1, kw, ks))
+      },
+      _ -> lt.inner_frames,
+    };
+    (cur1, wit0) = we_record_write(lt.cur, var, span, stmt, cause);
+    _ = match wit0 { #none -> 0, _ -> 1 };
+    lt with { inner_frames = frames1, cur = cur1 }
+  } else {
+    (cur1, wit_opt) = we_record_write(lt.cur, var, span, stmt, cause);
+    e1 = match wit_opt { #none -> lt.env, wit -> emit_duplicate_write(lt.env, lt.inputs, wit) };
+    lt with { env = e1, cur = cur1 }
+  }
+}
+
+/// Accounts for one keyed write (`x'[k] <- v` or `x[i]*.m()`) inside an enclosing inner loop/for frame.
+///
+/// ## Params
+/// - [lt]: Active `LoopTransfer`.
+/// - [var]: Target variable symbol.
+/// - [span]: Write span.
+///
+/// ## Returns
+/// Updated `LoopTransfer`.
+lt_finish_keyed_write(lt: LoopTransfer, var: SymId, span: Span) -> LoopTransfer = if !lt.cur.reachable
+  || !lt_is_active_var(lt, var)
+  || lt.inner_frames.len == 0 { lt } else {
+  last_i = lt.inner_frames.len - 1;
+  frames1 = match lt.inner_frames[last_i] {
+    #singleTrip(sh, mk, mbz, bd, kw, ks, sp) -> if !ks.contains(var.raw) {
+      set_inner(lt.inner_frames, last_i, #singleTrip(sh, mk, mbz, bd, kw.push(var), ks.insert(var.raw), sp))
+    } else { lt.inner_frames },
+    #multiTrip(is_for, sh, oc, sp, ww, ws, kw, ks) -> if is_for {
+      if !ks.contains(var.raw) {
+        set_inner(
+          lt.inner_frames,
+          last_i,
+          #multiTrip(true, sh, oc, sp, ww, ws, kw.push(var), ks.insert(var.raw)),
+        )
+      } else { lt.inner_frames }
+    } else if !ws.contains(var.raw) {
+      set_inner(
+        lt.inner_frames,
+        last_i,
+        #multiTrip(false, sh, oc, sp, ww.push((var, span)), ws.insert(var.raw), kw, ks),
+      )
+    } else { lt.inner_frames },
+    _ -> lt.inner_frames,
+  };
+  lt with { inner_frames = frames1 }
+};
+
+/// Schedules RHS evaluation and pending commit for a binding statement.
+///
+/// ## Params
+/// - [lt]: Active `LoopTransfer`.
+/// - [stmt_id]: Statement handle.
+/// - [stmt_span]: Statement span.
+/// - [targets]: Binding targets.
+/// - [value]: RHS expression handle.
+/// - [is_plain]: True for plain `x' = rhs` binding (eligible for redundant self-assign check).
+///
+/// ## Returns
+/// Updated `LoopTransfer`.
+lt_schedule_bind_write(
+  lt: LoopTransfer,
+  stmt_id: StmtId,
+  stmt_span: Span,
+  targets: [BindTarget],
+  value: ExprId,
+  is_plain: bool,
+) -> LoopTransfer = if !lt.cur.reachable { lt } else {
+  tracked = loop i {
+    initial .out: [(SymId, bool)] = [];
+    while i < targets.len;
+    out' = match targets[i] {
+      #outOfBounds -> out,
+      #name(sym) -> match canonical_primed_sym(lt.inputs.interner, sym) {
+        #none -> out,
+        var -> if lt_is_active_var(lt, var) then out.push((var, !we_contains(lt.cur, var))) else out,
+      },
+      _ -> out,
+    };
+  }.out;
+  if tracked.len == 0 { lt with { work = lt.work.push(#evalExpr(value, #none)) } } else {
+    sa: (SymId, ExprId) | #none = if is_plain && targets.len == 1 && tracked.len == 1 {
+      (v0, _) = tracked[0] else #outOfBounds -> (SymId(raw: -1), false);
+      (v0, value)
+    } else { #none };
+    fr = BindWriteFrame(stmt_id:, stmt_span:, targets: tracked, self_assign: sa);
+    lt with {
+      bind_frames = lt.bind_frames.push(fr),
+      work = lt.work.push(#finishBindWrite).push(#evalExpr(value, #none)),
+    }
+  }
+};
+
+/// Checks if plain `x' = x;` references the exact same unshadowed loop-carried binding.
+local check_self_assign(
+  lt: LoopTransfer,
+  var: SymId,
+  rhs: ExprId,
+  stmt_span: Span,
+) -> LoopTransfer = match lt.entry.init_defs.get(var.raw) {
+  #notFound -> lt,
+  loop_def -> match arena_expr(lt.inputs.ast, rhs) {
+    #name(rhs_sym) -> if rhs_sym.raw == var.raw {
+      match rv_expr_resolution(lt.inputs.resolved, rhs) {
+        #resSingle(def_id) -> if def_id.raw == loop_def.raw {
+          lt with { env = emit_redundant_self_assign(lt.env, lt.inputs, var, stmt_span) }
+        } else { lt },
+        _ -> lt,
+      }
+    } else { lt },
+    _ -> lt,
+  },
+};
+
+/// Commits the pending [BindWriteFrame] after RHS evaluation completes.
+///
+/// ## Params
+/// - [lt]: Active `LoopTransfer`.
+///
+/// ## Returns
+/// Updated `LoopTransfer`.
+lt_finish_bind_write(lt: LoopTransfer) -> LoopTransfer = if lt.bind_frames.len == 0 { lt } else {
+  et: [(SymId, bool)] = [];
+  bf0 = BindWriteFrame(stmt_id: 0, stmt_span: span_synthetic(), targets: et, self_assign: #none);
+  eb: [BindWriteFrame] = [];
+  (brest, fr) = lt.bind_frames.pop() else #empty -> (eb, bf0);
+  lt0 = lt with { bind_frames = brest };
+  if !lt0.cur.reachable { lt0 } else {
+    lt1 = match fr.self_assign { #none -> lt0, (sv, srhs) -> check_self_assign(lt0, sv, srhs, fr.stmt_span) };
+    rhs_wrote = loop i {
+      initial .out: [bool] = [];
+      while i < fr.targets.len;
+      (var, was_unw) = fr.targets[i] else #outOfBounds -> (SymId(raw: -1), false);
+      out' = out.push(was_unw && we_contains(lt1.cur, var));
+    }.out;
+    loop i {
+      initial .cur_lt = lt1;
+      while i < fr.targets.len;
+      (var, _) = fr.targets[i] else #outOfBounds -> (SymId(raw: -1), false);
+      nested = rhs_wrote[i] else #outOfBounds -> false;
+      cause: ConflictCause = if nested then #nestedExprAndStmt else #sequential;
+      cur_lt' = lt_record_whole_write(cur_lt, var, fr.stmt_span, fr.stmt_id, cause);
+    }.cur_lt
+  }
+};
+
+/// Schedules key/value evaluation and write commit for a push statement.
+///
+/// ## Params
+/// - [lt]: Active `LoopTransfer`.
+/// - [stmt_id]: Statement handle.
+/// - [stmt_span]: Statement span.
+/// - [target]: Push target.
+/// - [value]: Pushed value expression.
+///
+/// ## Returns
+/// Updated `LoopTransfer`.
+lt_schedule_push_write(
+  lt: LoopTransfer,
+  stmt_id: StmtId,
+  stmt_span: Span,
+  target: PushTarget,
+  value: ExprId,
+) -> LoopTransfer {
+  no_port = match target.port { #none -> true, _ -> false };
+  tracked: SymId | #none = if target.path.len == 1 && no_port {
+    match canonical_primed_sym(lt.inputs.interner, target.path[0] else #outOfBounds -> SymId(raw: -1)) {
+      #none -> #none,
+      v -> if lt_is_active_var(lt, v) then v else #none,
+    }
+  } else { #none };
+  lt1 = match tracked {
+    #none -> lt,
+    var -> if target.keys.len == 0 {
+      was_unw = lt.cur.reachable && !we_contains(lt.cur, var);
+      lt with {
+        push_frames = lt.push_frames.push(PushWriteFrame(var:, stmt_id:, stmt_span:, was_unwritten: was_unw)),
+        work = lt.work.push(#finishPushWrite),
+      }
+    } else { lt with { work = lt.work.push(#finishKeyedPush(var, stmt_span)) } },
+  };
+  w1 = lt1.work.push(#evalExpr(value, #none));
+  w2 = loop {
+    initial i = target.keys.len;
+    initial .w = w1;
+    while i > 0;
+    ni = i - 1;
+    w' = w.push(#evalExpr(target.keys[ni] else #outOfBounds -> 0, #none));
+    i' = ni;
+  }.w;
+  lt1 with { work = w2 }
+}
+
+/// Commits the pending [PushWriteFrame] after pushed RHS evaluation completes.
+///
+/// ## Params
+/// - [lt]: Active `LoopTransfer`.
+///
+/// ## Returns
+/// Updated `LoopTransfer`.
+lt_finish_push_write(lt: LoopTransfer) -> LoopTransfer = if lt.push_frames.len == 0 { lt } else {
+  pf0 = PushWriteFrame(var: SymId(raw: -1), stmt_id: 0, stmt_span: span_synthetic(), was_unwritten: false);
+  ep: [PushWriteFrame] = [];
+  (prest, fr) = lt.push_frames.pop() else #empty -> (ep, pf0);
+  lt0 = lt with { push_frames = prest };
+  if !lt0.cur.reachable { lt0 } else {
+    nested = fr.was_unwritten && we_contains(lt0.cur, fr.var);
+    cause: ConflictCause = if nested then #nestedExprAndStmt else #sequential;
+    lt_record_whole_write(lt0, fr.var, fr.stmt_span, fr.stmt_id, cause)
+  }
+};
+
+/// Schedules receiver/args evaluation and commit for a `*.` mutating method call.
+///
+/// ## Params
+/// - [lt]: Active `LoopTransfer`.
+/// - [id]: Call expression handle.
+/// - [receiver]: Receiver expression handle.
+/// - [args]: Call arguments.
+/// - [stmt]: Optional enclosing statement handle.
+///
+/// ## Returns
+/// Updated `LoopTransfer`.
+lt_schedule_mut_call(
+  lt: LoopTransfer,
+  id: ExprId,
+  receiver: ExprId,
+  args: [CallArg],
+  stmt: StmtId | #none,
+) -> LoopTransfer {
+  span = match stmt {
+    #none -> match arena_expr_span(lt.inputs.ast, id) { #none -> span_synthetic(), s -> s },
+    sid -> match arena_stmt_span(lt.inputs.ast, sid) {
+      #none -> match arena_expr_span(lt.inputs.ast, id) { #none -> span_synthetic(), s -> s },
+      s -> s,
+    },
+  };
+  w0 = match mut_receiver_info(lt.inputs.ast, receiver) {
+    #none -> lt.work,
+    triple -> {
+      (rsym, rexpr, keyed) = triple;
+      if is_tracked_mut_target(lt, rsym, rexpr) {
+        was_unw = lt.cur.reachable && !we_contains(lt.cur, rsym);
+        lt.work.push(#finishMutCall(rsym, span, stmt, keyed, was_unw))
+      } else { lt.work }
+    },
+  };
+  w1 = loop {
+    initial i = args.len;
+    initial .w = w0;
+    while i > 0;
+    ni = i - 1;
+    w' = match args[ni] {
+      #outOfBounds -> w,
+      a -> match a.value { #none -> w, v -> w.push(#evalExpr(v, #none)) },
+    };
+    i' = ni;
+  }.w;
+  lt with { work = w1.push(#evalExpr(receiver, #none)) }
+}
+
+/// Commits a `*.` mutating method call write after receiver and arguments evaluate.
+///
+/// ## Params
+/// - [lt]: Active `LoopTransfer`.
+/// - [var]: Target variable symbol.
+/// - [span]: Write span.
+/// - [stmt]: Optional enclosing statement handle.
+/// - [keyed]: True when receiver indexes into [var].
+/// - [was_unwritten]: True if [var] was unwritten prior to evaluating args.
+///
+/// ## Returns
+/// Updated `LoopTransfer`.
+lt_finish_mut_call(
+  lt: LoopTransfer,
+  var: SymId,
+  span: Span,
+  stmt: StmtId | #none,
+  keyed: bool,
+  was_unwritten: bool,
+) -> LoopTransfer = if !lt.cur.reachable { lt } else if keyed { lt_finish_keyed_write(lt, var, span) } else {
+  nested = was_unwritten && we_contains(lt.cur, var);
+  cause: ConflictCause = if nested then #nestedExprAndStmt else #sequential;
+  lt_record_whole_write(lt, var, span, stmt, cause)
+};

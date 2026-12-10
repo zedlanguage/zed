@@ -1,0 +1,251 @@
+//! Failure-atom body scanning and bidirectional initial-accumulator peeking for prefix scans (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/scan/check_ty.rs
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
+
+import check.s3_core.lit_eval.{str_ends_with};
+
+import check.scan.ast_walk.{push_expr_children_full};
+
+import intern.interner.{interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_atom, arena_tuple};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops_inter.{arena_record};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{extract_atoms};
+
+import types.subtype.{is_subtype};
+
+/// Iterative worklist frame for [peek_init_acc_type].
+local type PeekStep = #visit(ExprId) | #packTuple(int) | #packRecord([int]) | #packArray(int);
+
+/// Sound subtyping test returning `false` on refusal.
+local subtype_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(
+  arena,
+  sub.raw,
+  sup.raw,
+) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Scans a lambda body iteratively for any non-FSM failure atoms (`Unlifted-Carrier Rule`).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [ast]: Owning `AstArena`.
+/// - [step_expr]: Step lambda expression handle.
+/// - [allowed_fsm_atoms]: Allowed bare-atom state union, or `#none`.
+///
+/// ## Returns
+/// Pair `(updated_env, has_failure_atoms)`.
+scan_body_has_failure_atoms(
+  env: CheckEnv,
+  ast: AstArena,
+  step_expr: ExprId,
+  allowed_fsm_atoms: TypeId | #none,
+) -> (CheckEnv, bool) = match arena_expr(ast, step_expr) {
+  #lambda(lm) -> {
+    ei: [ExprId] = [];
+    st = loop {
+      initial .ar = env.arena;
+      initial stack: [ExprId] = [lm.body];
+      initial .found = false;
+      while !found && stack.len > 0;
+      (srest, eid) = stack.pop() else #empty -> (ei, -1);
+      (ar1, bad) = match check_env_expr_ty(env, eid) {
+        #none -> (ar, false),
+        ty -> {
+          ra = extract_atoms(ar, ty);
+          if !type_id_eq(ra.id, ra.arena.never) {
+            allowed = match allowed_fsm_atoms { #none -> false, fsm_ty -> subtype_ok(ra.arena, ty, fsm_ty) };
+            (ra.arena, !allowed)
+          } else { (ra.arena, false) }
+        },
+      };
+      ar' = ar1;
+      if bad {
+        found' = true;
+        stack' = srest;
+      } else {
+        stack' = match arena_expr(ast, eid) {
+          #none -> srest,
+          #block(b) -> {
+            s0 = match b.tail { #none -> srest, t -> srest.push(t) };
+            loop i {
+              initial .acc = s0;
+              while i < b.stmts.len;
+              sid = b.stmts[i] else #outOfBounds -> -1;
+              acc' = match arena_stmt(ast, sid) {
+                #bind(bd) -> acc.push(bd.value),
+                #expr(e) -> acc.push(e),
+                #push(ps) -> acc.push(ps.value),
+                #return(es) -> acc.concat(es),
+                _ -> acc,
+              };
+            }.acc
+          },
+          ex -> push_expr_children_full(ast, ex, srest),
+        };
+      };
+    };
+    (env with { arena = st.ar }, st.found)
+  },
+  _ -> (env, false),
+};
+
+/// Pops [n] `TypeId`s in forward order from [vals].
+local pop_peek_types(vals: [TypeId], n: int, def_id: TypeId) -> ([TypeId], [TypeId]) {
+  et: [TypeId] = [];
+  sp = loop i {
+    initial .cur = vals;
+    initial .rev: [TypeId] = [];
+    while i < n && cur.len > 0;
+    (rest, v) = cur.pop() else #empty -> (et, def_id);
+    cur' = rest;
+    rev' = rev.push(v);
+  };
+  ordered = loop i {
+    initial .out: [TypeId] = [];
+    while i < sp.rev.len;
+    out' = out.push(sp.rev[sp.rev.len - 1 - i] else #outOfBounds -> def_id);
+  }.out;
+  (sp.cur, ordered)
+}
+
+/// Visits one seed expression during [peek_init_acc_type].
+local step_peek_visit(
+  ar: TypeArena,
+  inputs: CheckInputs,
+  eid: ExprId,
+  elem_ty: TypeId,
+  wrest: [PeekStep],
+  vals: [TypeId],
+) -> (TypeArena, [PeekStep], [TypeId]) = match arena_expr(inputs.ast, eid) {
+  #unary(u) -> (ar, wrest.push(#visit(u.operand)), vals),
+  #int(_) -> (ar, wrest, vals.push(ar.int_ty)),
+  #rat(_) -> (ar, wrest, vals.push(ar.rat_ty)),
+  #float(sym) -> {
+    is_f32 = match interner_resolve(inputs.interner, sym) { #none -> false, s -> str_ends_with(s, "f32") };
+    (ar, wrest, vals.push(if is_f32 then ar.f32_ty else ar.f64_ty))
+  },
+  #bool(_) -> (ar, wrest, vals.push(ar.bool_ty)),
+  #string(_) -> (ar, wrest, vals.push(ar.str_ty)),
+  #stringInterp(_) -> (ar, wrest, vals.push(ar.str_ty)),
+  #atom(sym) -> {
+    ra = arena_atom(ar, sym.raw);
+    (ra.arena, wrest, vals.push(ra.id))
+  },
+  #array(elems) -> if elems.len == 0 {
+    inner = match arena_get(ar, elem_ty) { #array(el, _) -> el, _ -> ar.never };
+    ra = arena_array(ar, inner);
+    (ra.arena, wrest, vals.push(ra.id))
+  } else {
+    nw = loop i {
+      initial .w = wrest.push(#packArray(elems.len));
+      while i < elems.len;
+      w' = w.push(#visit(elems[elems.len - 1 - i] else #outOfBounds -> -1));
+    }.w;
+    (ar, nw, vals)
+  },
+  #tuple(elems) -> {
+    nw = loop i {
+      initial .w = wrest.push(#packTuple(elems.len));
+      while i < elems.len;
+      w' = w.push(#visit(elems[elems.len - 1 - i] else #outOfBounds -> -1));
+    }.w;
+    (ar, nw, vals)
+  },
+  #record(fields) -> {
+    col = loop i {
+      initial .ns: [int] = [];
+      initial .es: [ExprId] = [];
+      while i < fields.len;
+      (n1, e1) = match fields[i] {
+        #outOfBounds -> (ns, es),
+        rf -> match rf.value { #none -> (ns, es), v -> (ns.push(rf.name.raw), es.push(v)) },
+      };
+      ns' = n1;
+      es' = e1;
+    };
+    nw = loop i {
+      initial .w = wrest.push(#packRecord(col.ns));
+      while i < col.es.len;
+      w' = w.push(#visit(col.es[col.es.len - 1 - i] else #outOfBounds -> -1));
+    }.w;
+    (ar, nw, vals)
+  },
+  _ -> (ar, wrest, vals.push(ar.any)),
+};
+
+/// Peeks the static accumulator type of an initial seed expression for bidirectional lambda typing.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [root]: Seed expression handle.
+/// - [elem_ty]: Element type of receiver collection.
+///
+/// ## Returns
+/// Pair `(updated_env, peeked_acc_ty)`.
+peek_init_acc_type(env: CheckEnv, inputs: CheckInputs, root: ExprId, elem_ty: TypeId) -> (CheckEnv, TypeId) {
+  ew: [PeekStep] = [];
+  res = loop {
+    initial .ar = env.arena;
+    initial work: [PeekStep] = [#visit(root)];
+    initial .vals: [TypeId] = [];
+    while work.len > 0;
+    (wrest, step) = work.pop() else #empty -> (ew, #packArray(0));
+    match step {
+      #packTuple(n) -> {
+        (v1, es) = pop_peek_types(vals, n, ar.any);
+        rt = arena_tuple(ar, es);
+        ar' = rt.arena;
+        vals' = v1.push(rt.id);
+        work' = wrest;
+      },
+      #packRecord(names) -> {
+        (v1, fvals) = pop_peek_types(vals, names.len, ar.any);
+        rfs = loop i {
+          initial .out: [RecordField] = [];
+          while i < names.len;
+          out' = out.push(
+            RecordField(name: names[i] else #outOfBounds -> 0, ty: fvals[i] else #outOfBounds -> ar.any),
+          );
+        }.out;
+        rr = arena_record(ar, rfs);
+        ar' = rr.arena;
+        vals' = v1.push(rr.id);
+        work' = wrest;
+      },
+      #packArray(n) -> {
+        (v1, es) = pop_peek_types(vals, n, ar.any);
+        ru = arena_union(ar, es);
+        ra = arena_array(ru.arena, ru.id);
+        ar' = ra.arena;
+        vals' = v1.push(ra.id);
+        work' = wrest;
+      },
+      #visit(eid) -> {
+        (ar1, nw, nv) = step_peek_visit(ar, inputs, eid, elem_ty, wrest, vals);
+        ar' = ar1;
+        work' = nw;
+        vals' = nv;
+      },
+    };
+  };
+  ans = if res.vals.len > 0 { res.vals[res.vals.len - 1] else #outOfBounds -> res.ar.any } else {
+    res.ar.any
+  };
+  (env with { arena = res.ar }, ans)
+}

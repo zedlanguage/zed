@@ -1,0 +1,465 @@
+//! Iterative zero-recursion `Expr::For`-with-stops checking, non-key-dependent / non-injective `*.` mutation
+//! rejection, and `U_k` checkpoint computation (`design/03-04 §4.1, §4.4`).
+//!
+//! Mirrors: crates/zed-check/src/gen/for_check.rs
+
+import check.gen.boundary_expr.{extract_const_range_interval};
+
+import check.gen.checkpoint.{check_break_checkpoint_acyclicity, compute_break_checkpoints};
+
+import check.gen.disjoint_mut.{MASKED_KEY_DEF, MASKED_KEY_SYM, find_non_injective_mut_calls};
+
+import check.gen.dot_loop.{loop_summary};
+
+import check.gen.flow.{analyze_loop_flow};
+
+import check.gen.loop_check.{check_loop_guards, validate_guard_bool};
+
+import check.gen.state.{ForBodyState, GenTable};
+
+import check.gen.types.{
+  E_GEN_NON_DISJOINT_MUT,
+  E_GEN_NON_INJECTIVE_MUT_KEY,
+  GenLoopPlan,
+  StepCountPlan,
+  emit_gen_error,
+  emit_gen_error_with_note,
+};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_binder_def, check_env_set_expr_ty};
+
+import domains.interval.{iv_at_least, iv_from_i64};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.gen.{LoopSyntaxSummary};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.arena_ctors.{arena_array, arena_int_interval};
+
+import types.arena_node.{ArenaId, TypeArena, TypeId, arena_get};
+
+import types.arena_ops_union.{arena_union};
+
+import types.atoms.{without_atoms};
+
+/// Extracts `(while_stops, until_stops)` tuples from a `LoopSyntaxSummary`.
+///
+/// ## Params
+/// - [summary]: Normalized `LoopSyntaxSummary`.
+///
+/// ## Returns
+/// `(while_stops, until_stops)`.
+collect_stop_lists(summary: LoopSyntaxSummary) -> ([(StmtId, ExprId, Span)], [(StmtId, ExprId, Span)]) {
+  res = loop i {
+    initial .ws: [(StmtId, ExprId, Span)] = [];
+    initial .us: [(StmtId, ExprId, Span)] = [];
+    while i < summary.stops.len;
+    (ws', us') = match summary.stops[i] {
+      #outOfBounds -> (ws, us),
+      st -> match st.cond {
+        #none -> (ws, us),
+        cond -> match st.kind {
+          #while -> (ws.push((st.stmt, cond, st.span)), us),
+          #until -> (ws, us.push((st.stmt, cond, st.span))),
+          #break -> (ws, us),
+        },
+      },
+    };
+  };
+  (res.ws, res.us)
+}
+
+/// Returns `true` when [iter] may yield more than 1 element.
+local domain_expr_may_exceed_one(
+  arena: AstArena,
+  interner: StringInterner,
+  iter: ExprId,
+) -> bool = match extract_const_range_interval(arena, interner, iter) {
+  #none -> match arena_expr(arena, iter) { #array(xs) -> xs.len > 1, _ -> true },
+  (lo, hi) -> hi - lo >= 1,
+};
+
+/// Extracts element value `TypeId` from a single-binder `for x in iter` iterator type.
+local iter_value_type(arena: TypeArena, raw_ty: TypeId) -> (TypeArena, TypeId) {
+  et: [TypeId] = [];
+  st = loop {
+    initial .a = arena;
+    initial stack: [TypeId] = [raw_ty];
+    initial .parts: [TypeId] = [];
+    initial .any_hit = false;
+    while !any_hit && stack.len > 0;
+    (srest, cur) = stack.pop() else #empty -> (et, a.never);
+    match arena_get(a, cur) {
+      #array(elem, _) -> {
+        parts' = parts.push(elem);
+        stack' = srest;
+      },
+      #set(elem) -> {
+        parts' = parts.push(elem);
+        stack' = srest;
+      },
+      #range(elem, _) -> {
+        parts' = parts.push(elem);
+        stack' = srest;
+      },
+      #morphism(_, _, val, _) -> {
+        parts' = parts.push(val);
+        stack' = srest;
+      },
+      #bytes -> {
+        ri = arena_int_interval(a, iv_from_i64(0, 255));
+        a' = ri.arena;
+        parts' = parts.push(ri.id);
+        stack' = srest;
+      },
+      #union(ms) -> {
+        stack' = srest ++ ms;
+      },
+      #any -> {
+        any_hit' = true;
+        stack' = srest;
+      },
+      #never -> {
+        stack' = srest;
+      },
+      _ -> {
+        parts' = parts.push(a.int_ty);
+        stack' = srest;
+      },
+    };
+  };
+  if st.any_hit { (st.a, st.a.any) } else if st.parts.len == 0 { (st.a, st.a.never) } else {
+    ru = arena_union(st.a, st.parts);
+    (ru.arena, ru.id)
+  }
+}
+
+/// Peels one `(key_ty, next_val_ty)` layer for multi-binder `k -> v in iter`.
+local peel_iter_key_value(arena: TypeArena, raw_ty: TypeId) -> (TypeArena, TypeId, TypeId) {
+  r_nn = arena_int_interval(arena, iv_at_least(0));
+  et: [TypeId] = [];
+  st = loop {
+    initial .a = r_nn.arena;
+    initial stack: [TypeId] = [raw_ty];
+    initial .ks: [TypeId] = [];
+    initial .vs: [TypeId] = [];
+    initial .any_hit = false;
+    while !any_hit && stack.len > 0;
+    (srest, cur) = stack.pop() else #empty -> (et, a.never);
+    match arena_get(a, cur) {
+      #morphism(_, perm, val, _) -> {
+        ks' = ks.push(perm);
+        vs' = vs.push(val);
+        stack' = srest;
+      },
+      #array(elem, _) -> {
+        ks' = ks.push(r_nn.id);
+        vs' = vs.push(elem);
+        stack' = srest;
+      },
+      #range(elem, _) -> {
+        ks' = ks.push(r_nn.id);
+        vs' = vs.push(elem);
+        stack' = srest;
+      },
+      #set(elem) -> {
+        ks' = ks.push(elem);
+        vs' = vs.push(elem);
+        stack' = srest;
+      },
+      #bytes -> {
+        ri = arena_int_interval(a, iv_from_i64(0, 255));
+        a' = ri.arena;
+        ks' = ks.push(r_nn.id);
+        vs' = vs.push(ri.id);
+        stack' = srest;
+      },
+      #union(ms) -> {
+        stack' = srest ++ ms;
+      },
+      #any -> {
+        any_hit' = true;
+        stack' = srest;
+      },
+      #never -> {
+        stack' = srest;
+      },
+      _ -> {
+        ks' = ks.push(a.int_ty);
+        vs' = vs.push(a.int_ty);
+        stack' = srest;
+      },
+    };
+  };
+  if st.any_hit { (st.a, st.a.any, st.a.any) } else {
+    rk = if st.ks.len == 0 { ArenaId(arena: st.a, id: st.a.never) } else { arena_union(st.a, st.ks) };
+    rv = if st.vs.len == 0 { ArenaId(arena: rk.arena, id: rk.arena.never) } else {
+      arena_union(rk.arena, st.vs)
+    };
+    (rv.arena, rk.id, rv.id)
+  }
+}
+
+/// Computes binder slot types for a `for` generator clause with [binder_count] binders.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [iter_ty]: Synthesized iterator `TypeId`.
+/// - [binder_count]: Number of arrow-separated binders (`k -> v`).
+///
+/// ## Returns
+/// `(TypeArena, [TypeId])`.
+for_binder_types(arena: TypeArena, iter_ty: TypeId, binder_count: int) -> (
+  TypeArena,
+  [TypeId],
+) = if binder_count <= 0 { (arena, []) } else {
+  rp = without_atoms(arena, iter_ty);
+  if binder_count == 1 {
+    (a1, vty) = iter_value_type(rp.arena, rp.id);
+    (a1, [vty])
+  } else {
+    res = loop i {
+      initial .a = rp.arena;
+      initial .cur = rp.id;
+      initial .out: [TypeId] = [];
+      while i < binder_count - 1;
+      (a1, kt, nxt) = peel_iter_key_value(a, cur);
+      a' = a1;
+      cur' = nxt;
+      out' = out.push(kt);
+    };
+    (res.a, res.out.push(res.cur))
+  }
+};
+
+/// Binds generator variables for `Expr::For`, returning `(env, bound_keys, domain_may_exceed_one)`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [gens]: Generator clauses.
+/// - [iter_tys]: Synthesized iterator `TypeId`s.
+///
+/// ## Returns
+/// `(CheckEnv, [(SymId, DefId | #none, TypeId)], bool)`.
+bind_for_gen_vars(env: CheckEnv, inputs: CheckInputs, gens: [ForGen], iter_tys: [TypeId]) -> (
+  CheckEnv,
+  [(SymId, DefId | #none, TypeId)],
+  bool,
+) {
+  res = loop i {
+    initial .e = env;
+    initial .bkeys: [(SymId, DefId | #none, TypeId)] = [];
+    initial .gt1 = false;
+    while i < gens.len && i < iter_tys.len;
+    (e', bkeys', gt1') = match gens[i] {
+      #outOfBounds -> (e, bkeys, gt1),
+      g -> {
+        ity = iter_tys[i] else #outOfBounds -> e.arena.any;
+        gt1_n = gt1 || domain_expr_may_exceed_one(inputs.ast, inputs.interner, g.iter);
+        (a1, slot_tys) = for_binder_types(e.arena, ity, g.binders.len);
+        ct_st = if g.binders.len == 1 {
+          match extract_const_range_interval(inputs.ast, inputs.interner, g.iter) {
+            #none -> {
+              .ar = a1;
+              .ct: TypeId | #none = #none;
+            },
+            (lo, hi) -> if lo <= hi {
+              ri = arena_int_interval(a1, iv_from_i64(lo, hi));
+              .ar = ri.arena;
+              .ct: TypeId | #none = ri.id;
+            } else {
+              .ar = a1;
+              .ct: TypeId | #none = #none;
+            },
+          }
+        } else {
+          .ar = a1;
+          .ct: TypeId | #none = #none;
+        };
+        sub = loop j {
+          initial .ee = e with { arena = ct_st.ar };
+          initial .bk = bkeys;
+          while j < g.binders.len && j < slot_tys.len;
+          bty = slot_tys[j] else #outOfBounds -> ee.arena.any;
+          eff_ty = match ct_st.ct { #none -> bty, ct -> ct };
+          (ee', bk') = match g.binders[j] {
+            #outOfBounds -> (ee, bk),
+            #name(sym) -> {
+              def_id = check_env_binder_def(ee, sym, g.span);
+              ee1 = match def_id { #none -> ee, d -> ee with { def_types = ee.def_types.set(d.raw, bty) } };
+              (ee1, bk.push((sym, def_id, eff_ty)))
+            },
+            #wild -> (ee, bk.push((MASKED_KEY_SYM, MASKED_KEY_DEF, eff_ty))),
+          };
+        };
+        (sub.ee, sub.bk, gt1_n)
+      },
+    };
+  };
+  (res.e, res.bkeys, res.gt1)
+}
+
+/// Builds static or runtime-tested `StepCountPlan` for a checked `for` expression.
+local build_for_step_count(inputs: CheckInputs, state: ForBodyState) -> StepCountPlan {
+  no_guard = match state.guard { #none -> true, _ -> false };
+  if state.summary.stops.len == 0 && no_guard {
+    match state.single_gen_iter {
+      #none -> StepCountPlan(
+        kind: #runtimeTested,
+        has_upper_bound: true,
+        may_be_zero: true,
+        exact_const: #none,
+      ),
+      iter -> match extract_const_range_interval(inputs.ast, inputs.interner, iter) {
+        #none -> match arena_expr(inputs.ast, iter) {
+          #array(items) -> StepCountPlan(
+            kind: #presburger(#exactConst(items.len)),
+            has_upper_bound: true,
+            may_be_zero: items.len == 0,
+            exact_const: items.len,
+          ),
+          _ -> StepCountPlan(
+            kind: #presburger(#domainLen(iter)),
+            has_upper_bound: true,
+            may_be_zero: true,
+            exact_const: #none,
+          ),
+        },
+        pair -> {
+          (lo, hi) = pair;
+          if hi < lo {
+            StepCountPlan(
+              kind: #presburger(#exactConst(0)),
+              has_upper_bound: true,
+              may_be_zero: true,
+              exact_const: 0,
+            )
+          } else {
+            len = hi - lo + 1;
+            StepCountPlan(
+              kind: #presburger(#exactConst(len)),
+              has_upper_bound: true,
+              may_be_zero: len == 0,
+              exact_const: len,
+            )
+          }
+        },
+      },
+    }
+  } else { StepCountPlan(kind: #runtimeTested, has_upper_bound: true, may_be_zero: true, exact_const: #none) }
+}
+
+/// Completes checking of an `Expr::For`, checking guards, non-injective `*.`, checkpoints, and plan.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [gen_tbl]: Active `GenTable`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [state]: Active `ForBodyState`.
+/// - [body_ty]: Synthesized body `TypeId`.
+/// - [where_ty]: Optional synthesized `where` guard `TypeId`.
+/// - [while_tys]: Synthesized `while` guard types.
+/// - [until_tys]: Synthesized `until` guard types.
+///
+/// ## Returns
+/// `(CheckEnv, GenTable, GenLoopPlan)`. Reports any non-injective or unindexed `*.` calls inside a
+/// multi-iteration `for` body.
+local report_for_mut_violations(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  state: ForBodyState,
+) -> CheckEnv = if !state.domain_may_exceed_one { env } else {
+  viols = find_non_injective_mut_calls(env, inputs, state.body, state.bound_keys);
+  loop i {
+    initial .e = env;
+    while i < viols.len;
+    e' = match viols[i] {
+      #outOfBounds -> e,
+      v -> if v.unindexed {
+        emit_gen_error(
+          e,
+          E_GEN_NON_DISJOINT_MUT,
+          v.span,
+          "mutating `*.` call inside `for` does not depend on the loop key (concurrent write collision)",
+        )
+      } else {
+        emit_gen_error_with_note(
+          e,
+          E_GEN_NON_INJECTIVE_MUT_KEY,
+          v.span,
+          "mutating `*.` call inside `for` has non-injective key map: " ++ v.reason,
+          "use an injective key map (identity, affine `a*i + b`, monotone, bit-swizzle, or `@injective`)"
+            ++ " or declare `with reducer(...)`",
+        )
+      },
+    };
+  }.e
+};
+
+/// Finalizes a `for` body after typing, verifying guards, disjoint `*.`, checkpoints, and `GenLoopPlan`.
+finalize_for_body(
+  env: CheckEnv,
+  gen_tbl: GenTable,
+  inputs: CheckInputs,
+  state: ForBodyState,
+  body_ty: TypeId,
+  where_ty: TypeId | #none,
+  while_tys: [TypeId],
+  until_tys: [TypeId],
+) -> (CheckEnv, GenTable, GenLoopPlan) {
+  (e1, guards, ga0) = check_loop_guards(env, state.while_stops, while_tys, state.until_stops, until_tys);
+  (e2, guard_atoms) = match where_ty {
+    #none -> (e1, ga0),
+    wt -> {
+      wspan = match state.guard {
+        #none -> state.span,
+        g -> match arena_expr_span(inputs.ast, g) { #none -> state.span, s -> s },
+      };
+      (ea, wa) = validate_guard_bool(e1, wt, wspan, "`for` `where` guard must be `bool`");
+      if wa.raw != ea.arena.never.raw {
+        ru = arena_union(ea.arena, [ga0, wa]);
+        (ea with { arena = ru.arena }, ru.id)
+      } else { (ea, ga0) }
+    },
+  };
+  e3 = report_for_mut_violations(e2, inputs, state);
+  flow = analyze_loop_flow(inputs.ast, inputs.interner, state.summary, state.body, #none, false);
+  checkpoints = compute_break_checkpoints(flow.break_dag);
+  e4 = check_break_checkpoint_acyclicity(e3, checkpoints, flow.break_dag, state.span);
+  ra = arena_array(e4.arena, body_ty);
+  (a_fin, result_ty) = if guard_atoms.raw != ra.arena.never.raw {
+    ru = arena_union(ra.arena, [ra.id, guard_atoms]);
+    (ru.arena, ru.id)
+  } else { (ra.arena, ra.id) };
+  step_count = build_for_step_count(inputs, state);
+  plan = GenLoopPlan(
+    expr: state.id,
+    is_loop: false,
+    step_var: #none,
+    loop_name: #none,
+    gen_vars: [],
+    step_locals: [],
+    guards:,
+    checkpoints:,
+    step_count:,
+    frame_ty: body_ty,
+    result_ty:,
+    demanded_bound: #none,
+    guard_atoms:,
+  );
+  _ = loop_summary(inputs.ast, inputs.interner, state.id);
+  e5 = check_env_set_expr_ty(e4 with { arena = a_fin }, state.id, result_ty);
+  gt1 = gen_tbl with { loops = gen_tbl.loops.set(state.id, plan) };
+  (e5, gt1, plan)
+}

@@ -1,0 +1,446 @@
+//! Iterative `O(V + E)` value-position occurrence analysis for regular parameterized `.map(Param: f, ...)`
+//! eligibility (`design/04-01 §5.3`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold/value_pos.rs
+
+import check.rec_fold.index.{ReceiverTarget};
+
+import check.rec_fold.index_build.{RecFoldTable, decl_name, decl_type_params};
+
+import check.rec_fold.layer.{lower_ast_type_with_subst};
+
+import check.rec_fold.types.{E_REC_MAP_INELIGIBLE};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_push_diag, rv_type_resolution};
+
+import diag.model.{diag_error};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_decl, arena_ty};
+
+import syntax.ast.decl_item.{TypeParamDecl};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.ast.ty_pat.{TypeArg};
+
+import types.arena_finite.{is_finite_type};
+
+import types.arena_node.{TypeId};
+
+/// Verified `(param_decl, param_def)` pair targeted by a named `.map` callback.
+///
+/// ## Fields
+/// - [param_decl]: Formal type parameter AST declaration.
+/// - [param_def]: Resolved `DefId` of the formal type parameter, or `#none`.
+struct MappedParamRef { param_decl: TypeParamDecl, param_def: DefId | #none }
+
+/// Pushes child AST type handles of [tid] onto [work].
+local push_ast_ty_children(inputs: CheckInputs, tid: int, work: [int]) -> [int] = match arena_ty(
+  inputs.ast,
+  tid,
+) {
+  #apply(ap) -> loop i {
+    initial .w = work;
+    while i < ap.args.len;
+    w' = match ap.args[i] { #outOfBounds -> w, a -> w.push(a.ty) };
+  }.w,
+  #atomApply(ap) -> loop i {
+    initial .w = work;
+    while i < ap.args.len;
+    w' = match ap.args[i] { #outOfBounds -> w, a -> w.push(a.ty) };
+  }.w,
+  #range(r) -> work.push(r.base),
+  #array(b) -> work.push(b),
+  #not(b) -> work.push(b),
+  #tuple(xs) -> work.concat(xs),
+  #and(xs) -> work.concat(xs),
+  #or(xs) -> work.concat(xs),
+  #record(fs) -> loop i {
+    initial .w = work;
+    while i < fs.len;
+    w' = match fs[i] { #outOfBounds -> w, f -> w.push(f.ty) };
+  }.w,
+  #diff(d) -> work.push(d.base).push(d.without_ty),
+  #arrow(aw) -> {
+    w0 = loop i {
+      initial .w = work;
+      while i < aw.params.len;
+      w' = match aw.params[i] { #outOfBounds -> w, p -> w.push(p.ty) };
+    }.w;
+    w0.push(aw.ret)
+  },
+  _ -> work,
+};
+
+/// Returns `true` iff any AST type node under [root] resolves to a `DefId` in [tracked_defs].
+///
+/// ## Params
+/// - [inputs]: Unit `CheckInputs`.
+/// - [root]: Root AST `TypeId`.
+/// - [tracked_defs]: Set of tracked parameter raw `DefId`s.
+///
+/// ## Returns
+/// `true` iff a tracked parameter occurs in [root].
+subtree_mentions_any(inputs: CheckInputs, root: int, tracked_defs: Set(int)) -> bool {
+  ei: [int] = [];
+  loop {
+    initial stack: [int] = [root];
+    initial .hit = false;
+    while !hit && stack.len > 0;
+    (srest, tid) = stack.pop() else #empty -> (ei, -1);
+    matched = match rv_type_resolution(inputs.resolved, tid) {
+      #resSingle(d) -> tracked_defs.contains(d.raw),
+      _ -> false,
+    };
+    if matched {
+      hit' = true;
+      stack' = srest;
+    } else {
+      stack' = push_ast_ty_children(inputs, tid, srest);
+    };
+  }.hit
+}
+
+/// Checks uniform regularity when a recursive SCC member is applied inside the SCC body.
+local check_recursive_apply_uniform(
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  callee_def: DefId,
+  args: [TypeArg],
+  param_name: SymId,
+  tracked_defs: Set(int),
+) -> bool {
+  empty_tp: [TypeParamDecl] = [];
+  tparams = match table.index.decl_by_def.get(callee_def.raw) {
+    #notFound -> empty_tp,
+    d -> decl_type_params(inputs.ast, d),
+  };
+  callee_has = loop i {
+    initial .hit = false;
+    while !hit && i < tparams.len;
+    if match tparams[i] { #outOfBounds -> false, tp -> tp.name.raw == param_name.raw } {
+      hit' = true;
+    };
+  }.hit;
+  st = loop i {
+    initial next_pos = 0;
+    initial .bound_same = false;
+    initial .ok = true;
+    while ok && i < args.len;
+    match args[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      arg -> {
+        (slot, np1): (int | #none, int) = match arg.name {
+          #none -> (if next_pos < tparams.len then next_pos else #none, next_pos + 1),
+          lbl -> {
+            pos = loop k {
+              initial .h: int | #none = #none;
+              while k < tparams.len && match h { #none -> true, _ -> false };
+              if match tparams[k] { #outOfBounds -> false, tp -> tp.name.raw == lbl.raw } {
+                h' = k;
+              };
+            }.h;
+            (pos, next_pos)
+          },
+        };
+        next_pos' = np1;
+        is_same = match slot {
+          #none -> false,
+          idx -> match tparams[idx] { #outOfBounds -> false, tp -> tp.name.raw == param_name.raw },
+        };
+        if is_same {
+          bare = match rv_type_resolution(inputs.resolved, arg.ty) {
+            #resSingle(d) -> tracked_defs.contains(d.raw),
+            _ -> false,
+          };
+          if !bare {
+            ok' = false;
+          } else {
+            bound_same' = true;
+          };
+        } else if subtree_mentions_any(inputs, arg.ty, tracked_defs) {
+          ok' = false;
+        };
+      },
+    };
+  };
+  st.ok && (!callee_has || st.bound_same)
+}
+
+/// Checks value-position legality for one `#apply` AST type node.
+local check_apply_value_pos(
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  tid: int,
+  path: [SymId],
+  args: [TypeArg],
+  scc_set: Set(int),
+  param_name: SymId,
+  tracked_defs: Set(int),
+  work: [int],
+) -> (bool, [int]) {
+  is_rec: DefId | #none = match rv_type_resolution(inputs.resolved, tid) {
+    #resSingle(d) -> if scc_set.contains(d.raw) then d else #none,
+    _ -> #none,
+  };
+  match is_rec {
+    #none -> {
+      head = if path.len == 1 {
+        match interner_resolve(inputs.interner, path[0] else #outOfBounds -> SymId(raw: 0)) {
+          #none -> "",
+          s -> s,
+        }
+      } else { "" };
+      if head == "Vec" && args.len == 1 {
+        t0 = match args[0] { #outOfBounds -> -1, a -> a.ty };
+        (true, work.push(t0))
+      } else if head == "Map" && args.len == 2 {
+        k0 = match args[0] { #outOfBounds -> -1, a -> a.ty };
+        v0 = match args[1] { #outOfBounds -> -1, a -> a.ty };
+        if subtree_mentions_any(inputs, k0, tracked_defs) { (false, work) } else { (true, work.push(v0)) }
+      } else if head == "Set" || head == "Range" {
+        (!subtree_mentions_any(inputs, tid, tracked_defs), work)
+      } else {
+        any_m = loop i {
+          initial .hit = false;
+          while !hit && i < args.len;
+          at = match args[i] { #outOfBounds -> -1, a -> a.ty };
+          if subtree_mentions_any(inputs, at, tracked_defs) {
+            hit' = true;
+          };
+        }.hit;
+        (!any_m, work)
+      }
+    },
+    cd -> (check_recursive_apply_uniform(table, inputs, cd, args, param_name, tracked_defs), work),
+  }
+}
+
+/// Checks one AST type node [tid] for strictly positive value-position occurrence.
+local step_value_position_node(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  tid: int,
+  scc_set: Set(int),
+  param_name: SymId,
+  tracked_defs: Set(int),
+  wrest: [int],
+) -> (bool, [int]) {
+  empty_sub: Map(int, TypeId) = Map();
+  match arena_ty(inputs.ast, tid) {
+    #or(xs) -> (true, wrest.concat(xs)),
+    #tuple(xs) -> (true, wrest.concat(xs)),
+    #record(fs) -> (
+      true,
+      loop k {
+        initial .w = wrest;
+        while k < fs.len;
+        w' = match fs[k] { #outOfBounds -> w, f -> w.push(f.ty) };
+      }.w,
+    ),
+    #atomApply(ap) -> (
+      true,
+      loop k {
+        initial .w = wrest;
+        while k < ap.args.len;
+        w' = match ap.args[k] { #outOfBounds -> w, a -> w.push(a.ty) };
+      }.w,
+    ),
+    #array(el) -> (true, wrest.push(el)),
+    #apply(ap) -> check_apply_value_pos(
+      table,
+      inputs,
+      tid,
+      ap.path,
+      ap.args,
+      scc_set,
+      param_name,
+      tracked_defs,
+      wrest,
+    ),
+    #arrow(aw) -> {
+      p_hit = loop k {
+        initial .h = false;
+        while !h && k < aw.params.len;
+        pt = match aw.params[k] { #outOfBounds -> -1, p -> p.ty };
+        if subtree_mentions_any(inputs, pt, tracked_defs) {
+          h' = true;
+        };
+      }.h;
+      if p_hit { (false, wrest) } else if !aw.partial || aw.params.len != 1 {
+        (!subtree_mentions_any(inputs, aw.ret, tracked_defs), wrest)
+      } else {
+        p0 = match aw.params[0] { #outOfBounds -> -1, p -> p.ty };
+        (ar_tmp, kty) = lower_ast_type_with_subst(env.arena, inputs, p0, empty_sub);
+        if is_finite_type(ar_tmp, kty) { (true, wrest.push(aw.ret)) } else {
+          (!subtree_mentions_any(inputs, aw.ret, tracked_defs), wrest)
+        }
+      }
+    },
+    #not(_) -> (!subtree_mentions_any(inputs, tid, tracked_defs), wrest),
+    #diff(_) -> (!subtree_mentions_any(inputs, tid, tracked_defs), wrest),
+    #and(_) -> (!subtree_mentions_any(inputs, tid, tracked_defs), wrest),
+    #range(_) -> (!subtree_mentions_any(inputs, tid, tracked_defs), wrest),
+    _ -> (true, wrest),
+  }
+}
+
+/// Checks value-position legality across all declarations in [scc_defs] for one tracked parameter.
+local all_decls_strictly_value_position(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  scc_defs: [DefId],
+  primary_decl: DeclId,
+  scc_set: Set(int),
+  param_name: SymId,
+  tracked_defs: Set(int),
+) -> bool {
+  dids0 = loop i {
+    initial .out: [DeclId] = [];
+    while i < scc_defs.len;
+    d = scc_defs[i] else #outOfBounds -> DefId(raw: -1);
+    out' = match table.index.decl_by_def.get(d.raw) { #notFound -> out, did -> out.push(did) };
+  }.out;
+  decls: [DeclId] = if dids0.len == 0 then [primary_decl] else dids0;
+  init_work = loop i {
+    initial .w: [int] = [];
+    while i < decls.len;
+    did = decls[i] else #outOfBounds -> -1;
+    w' = match arena_decl(inputs.ast, did) {
+      #typeAlias(t) -> w.push(t.ty),
+      #struct(s) -> loop k {
+        initial .ww = w;
+        while k < s.fields.len;
+        ww' = match s.fields[k] { #typed(tf) -> ww.push(tf.ty), _ -> ww };
+      }.ww,
+      _ -> w,
+    };
+  }.w;
+  ei: [int] = [];
+  loop {
+    initial work = init_work;
+    initial visited: Set(int) = Set();
+    initial .ok = true;
+    while ok && work.len > 0;
+    (wrest, tid) = work.pop() else #empty -> (ei, -1);
+    if visited.contains(tid) {
+      work' = wrest;
+    } else {
+      visited' = visited.insert(tid);
+      (step_ok, nw) = step_value_position_node(
+        env,
+        table,
+        inputs,
+        tid,
+        scc_set,
+        param_name,
+        tracked_defs,
+        wrest,
+      );
+      ok' = step_ok;
+      work' = nw;
+    };
+  }.ok
+}
+
+/// Checks that every mapped type parameter occurs exclusively in strictly positive value positions across
+/// [decl_id] and its cyclic type SCC.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Indexed `RecFoldTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [target]: Resolved `ReceiverTarget`.
+/// - [target_def]: Owning declaration `DefId`.
+/// - [decl_id]: Declaration handle.
+/// - [mapped]: Mapped parameter references.
+///
+/// ## Returns
+/// Pair `(updated_env, all_ok)`.
+check_mapped_params_value_positions(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  target: ReceiverTarget,
+  target_def: DefId,
+  decl_id: DeclId,
+  mapped: [MappedParamRef],
+) -> (CheckEnv, bool) {
+  scc_defs: [DefId] = match target.scc_idx {
+    #none -> [target_def],
+    idx -> match table.type_sccs[idx] { #outOfBounds -> [target_def], s -> s.members },
+  };
+  scc_set = loop i {
+    initial .s: Set(int) = Set();
+    while i < scc_defs.len;
+    s' = s.insert((scc_defs[i] else #outOfBounds -> DefId(raw: -1)).raw);
+  }.s;
+  st = loop i {
+    initial .e = env;
+    initial .ok = true;
+    while ok && i < mapped.len;
+    match mapped[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      m -> {
+        t0: Set(int) = match m.param_def { #none -> Set(), pd -> Set().insert(pd.raw) };
+        tracked = loop si {
+          initial .ts = t0;
+          while si < scc_defs.len;
+          md = scc_defs[si] else #outOfBounds -> DefId(raw: -1);
+          ts' = match table.index.decl_by_def.get(md.raw) {
+            #notFound -> ts,
+            mdecl -> {
+              tps = decl_type_params(inputs.ast, mdecl);
+              loop k {
+                initial .tt = ts;
+                while k < tps.len;
+                tt' = match tps[k] {
+                  #outOfBounds -> tt,
+                  tp -> if tp.name.raw == m.param_decl.name.raw {
+                    key = (tp.name.raw, tp.span.start.raw, tp.span.end.raw);
+                    match table.index.tparam_defs.get(key) { #notFound -> tt, pd -> tt.insert(pd.raw) }
+                  } else { tt },
+                };
+              }.tt
+            },
+          };
+        }.ts;
+        if !all_decls_strictly_value_position(
+          e,
+          table,
+          inputs,
+          scc_defs,
+          decl_id,
+          scc_set,
+          m.param_decl.name,
+          tracked,
+        ) {
+          pname = match interner_resolve(inputs.interner, m.param_decl.name) { #none -> "?", s -> s };
+          dname = match decl_name(inputs.ast, decl_id) {
+            #none -> "?",
+            sym -> match interner_resolve(inputs.interner, sym) { #none -> "?", s -> s },
+          };
+          msg = "type parameter `"
+            ++ pname
+            ++ "` of `"
+            ++ dname
+            ++ "` occurs in a non-value position (key, set, function parameter, or complement) and cannot be "
+            ++ "mapped with `.map`";
+          e' = check_env_push_diag(e, diag_error(E_REC_MAP_INELIGIBLE, m.param_decl.span, msg));
+          ok' = false;
+        };
+      },
+    };
+  };
+  (st.e, st.ok)
+}

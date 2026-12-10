@@ -1,0 +1,249 @@
+//! Multi-access `#distinctKeys` causal-frontier commutation checker backing `effects.demand_cone`
+//! (`design/03-06 §6.6`).
+//!
+//! Mirrors: crates/zed-check/src/effects/demand_cone_keys.rs
+
+import check.effects.demand_cone_state.{rs_is_ancestor};
+
+import check.effects.demand_cone_types.{DistinctKeyHit, RegionState, SiteId};
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Operand entry `(operand_idx, operand_eid, hit)` recorded by [DistinctKeyChecker].
+///
+/// ## Fields
+/// - [op_idx]: 0-based operand index.
+/// - [op_eid]: Operand expression handle.
+/// - [hit]: Underlying `DistinctKeyHit`.
+struct DistinctKeyEntry { op_idx: int, op_eid: ExprId, hit: DistinctKeyHit }
+
+/// Conflicting pair returned by [dk_check_and_insert_slice].
+///
+/// ## Fields
+/// - [first]: Earlier conflicting [DistinctKeyEntry].
+/// - [second]: Newly checked conflicting [DistinctKeyEntry].
+struct DistinctKeyConflict { first: DistinctKeyEntry, second: DistinctKeyEntry }
+
+/// Per-port causal read/write frontier buckets.
+local struct PortKeyTracker {
+  write_frontier: [DistinctKeyEntry],
+  read_frontier: [DistinctKeyEntry],
+  unknown_writes: [DistinctKeyEntry],
+  unknown_reads: [DistinctKeyEntry],
+  key_writes: Map(int, [DistinctKeyEntry]),
+  key_reads: Map(int, [DistinctKeyEntry]),
+}
+
+/// Empty [PortKeyTracker].
+local port_key_tracker_new() -> PortKeyTracker = PortKeyTracker(
+  write_frontier: [],
+  read_frontier: [],
+  unknown_writes: [],
+  unknown_reads: [],
+  key_writes: Map(),
+  key_reads: Map(),
+);
+
+/// Tracks `#distinctKeys` causal frontiers per port across unordered operands (`design/03-06 §6.6`).
+///
+/// ## Fields
+/// - [by_port]: Per-port `DefId.raw -> PortKeyTracker` map.
+struct DistinctKeyChecker { by_port: Map(int, PortKeyTracker) }
+
+/// Constructs an empty [DistinctKeyChecker].
+///
+/// ## Returns
+/// Empty [DistinctKeyChecker].
+dk_checker_new() -> DistinctKeyChecker = DistinctKeyChecker(by_port: Map());
+
+/// Returns `true` when [a] and [b] are causally ordered in either direction.
+local ordered_pair(state: RegionState, a: SiteId, b: SiteId) -> bool = rs_is_ancestor(state, a, b)
+  || rs_is_ancestor(state, b, a);
+
+/// Finds the first entry in [frontier] unordered with [site], or `#none`.
+local first_unordered(frontier: [DistinctKeyEntry], site: SiteId, state: RegionState) -> DistinctKeyEntry
+  | #none = loop i {
+  initial .found: DistinctKeyEntry | #none = #none;
+  while i < frontier.len && match found { #none -> true, _ -> false };
+  found' = match frontier[i] {
+    #outOfBounds -> #none,
+    e -> if !ordered_pair(state, e.hit.site, site) then e else #none,
+  };
+}.found;
+
+/// Inserts [item] into causal frontier [frontier], keeping only causally maximal sites.
+local push_frontier(
+  frontier: [DistinctKeyEntry],
+  item: DistinctKeyEntry,
+  state: RegionState,
+) -> [DistinctKeyEntry] {
+  site = item.hit.site;
+  dominated = loop i {
+    initial .h = false;
+    while i < frontier.len && !h;
+    h' = match frontier[i] { #outOfBounds -> false, e -> rs_is_ancestor(state, site, e.hit.site) };
+  }.h;
+  if dominated { frontier } else {
+    kept = loop i {
+      initial .out: [DistinctKeyEntry] = [];
+      while i < frontier.len;
+      out' = match frontier[i] {
+        #outOfBounds -> out,
+        e -> if rs_is_ancestor(state, e.hit.site, site) then out else out.push(e),
+      };
+    }.out;
+    kept.push(item)
+  }
+}
+
+/// Checks [hit] against prior entries in [checker] for causal conflicts.
+local find_conflict(checker: DistinctKeyChecker, hit: DistinctKeyHit, state: RegionState) -> DistinctKeyEntry
+  | #none = match checker.by_port.get(hit.port_def.raw) {
+  #notFound -> #none,
+  entry -> {
+    empty_e: [DistinctKeyEntry] = [];
+    if hit.is_write {
+      p0 = match first_unordered(entry.unknown_writes, hit.site, state) {
+        #none -> first_unordered(entry.unknown_reads, hit.site, state),
+        p -> p,
+      };
+      match p0 {
+        #none -> match hit.const_key {
+          #none -> match first_unordered(entry.write_frontier, hit.site, state) {
+            #none -> first_unordered(entry.read_frontier, hit.site, state),
+            p -> p,
+          },
+          k -> {
+            kw = entry.key_writes.get(k.raw) else #notFound -> empty_e;
+            match first_unordered(kw, hit.site, state) {
+              #none -> {
+                kr = entry.key_reads.get(k.raw) else #notFound -> empty_e;
+                first_unordered(kr, hit.site, state)
+              },
+              p -> p,
+            }
+          },
+        },
+        p -> p,
+      }
+    } else {
+      match first_unordered(entry.unknown_writes, hit.site, state) {
+        #none -> match hit.const_key {
+          #none -> first_unordered(entry.write_frontier, hit.site, state),
+          k -> {
+            kw = entry.key_writes.get(k.raw) else #notFound -> empty_e;
+            first_unordered(kw, hit.site, state)
+          },
+        },
+        p -> p,
+      }
+    }
+  },
+};
+
+/// Inserts [item] into per-port frontiers in [checker].
+local insert_hit(
+  checker: DistinctKeyChecker,
+  item: DistinctKeyEntry,
+  state: RegionState,
+) -> DistinctKeyChecker {
+  hit = item.hit;
+  entry = checker.by_port.get(hit.port_def.raw) else #notFound -> port_key_tracker_new();
+  empty_e: [DistinctKeyEntry] = [];
+  next_entry = if hit.is_write {
+    wf = push_frontier(entry.write_frontier, item, state);
+    match hit.const_key {
+      #none -> entry with {
+        write_frontier = wf,
+        unknown_writes = push_frontier(entry.unknown_writes, item, state),
+      },
+      k -> {
+        cur = entry.key_writes.get(k.raw) else #notFound -> empty_e;
+        entry with {
+          write_frontier = wf,
+          key_writes = entry.key_writes.set(k.raw, push_frontier(cur, item, state)),
+        }
+      },
+    }
+  } else {
+    rf = push_frontier(entry.read_frontier, item, state);
+    match hit.const_key {
+      #none -> entry with {
+        read_frontier = rf,
+        unknown_reads = push_frontier(entry.unknown_reads, item, state),
+      },
+      k -> {
+        cur = entry.key_reads.get(k.raw) else #notFound -> empty_e;
+        entry with {
+          read_frontier = rf,
+          key_reads = entry.key_reads.set(k.raw, push_frontier(cur, item, state)),
+        }
+      },
+    }
+  };
+  checker with { by_port = checker.by_port.set(hit.port_def.raw, next_entry) }
+}
+
+/// Checks all `#distinctKeys` [hits] of operand `(op_idx, op_eid)` against prior operands, then inserts them.
+///
+/// ## Params
+/// - [checker]: Active [DistinctKeyChecker].
+/// - [op_idx]: Operand index.
+/// - [op_eid]: Operand expression handle.
+/// - [hits]: Operand's `DistinctKeyHit` slice.
+/// - [state]: Active `RegionState`.
+///
+/// ## Returns
+/// `(DistinctKeyChecker, DistinctKeyConflict | #none)`.
+dk_check_and_insert_slice(
+  checker: DistinctKeyChecker,
+  op_idx: int,
+  op_eid: ExprId,
+  hits: [DistinctKeyHit],
+  state: RegionState,
+) -> (DistinctKeyChecker, DistinctKeyConflict | #none) {
+  chk = loop i {
+    initial .conf: DistinctKeyConflict | #none = #none;
+    while i < hits.len && match conf { #none -> true, _ -> false };
+    conf' = match hits[i] {
+      #outOfBounds -> #none,
+      hit -> match find_conflict(checker, hit, state) {
+        #none -> #none,
+        prev -> DistinctKeyConflict(first: prev, second: DistinctKeyEntry(op_idx:, op_eid:, hit:)),
+      },
+    };
+  };
+  match chk.conf {
+    #none -> {
+      next = loop i {
+        initial .c = checker;
+        while i < hits.len;
+        c' = match hits[i] {
+          #outOfBounds -> c,
+          hit -> insert_hit(c, DistinctKeyEntry(op_idx:, op_eid:, hit:), state),
+        };
+      }.c;
+      (next, #none)
+    },
+    c -> (checker, c),
+  }
+}
+
+/// Extracts a statically constant key literal symbol from a key argument expression [eid].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [eid]: Key argument expression handle.
+///
+/// ## Returns
+/// Constant literal `SymId`, or `#none`.
+extract_const_key_sym(ast: AstArena, eid: ExprId) -> SymId | #none = match arena_expr(ast, eid) {
+  #string(s) -> s,
+  #int(s) -> s,
+  #atom(s) -> s,
+  _ -> #none,
+};

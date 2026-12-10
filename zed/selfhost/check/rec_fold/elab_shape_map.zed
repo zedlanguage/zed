@@ -1,0 +1,303 @@
+//! Regular parameterized `.map` shape-graph builder for `check.rec_fold.elab_shape` (`R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-check/src/rec_fold/elab_shape.rs
+
+import check.rec_fold.elab_shape_ast.{lower_decl_shape};
+
+import check.rec_fold.elab_shape_euler.{extract_euler_scc};
+
+import check.rec_fold.elab_shape_types.{
+  AbortAtomCheck,
+  RecMemberShape,
+  RecShapeGraph,
+  ShapeNode,
+  classify_abort_atoms,
+  collect_root_atom_tags,
+};
+
+import check.rec_fold.index_build.{RecFoldTable, decl_type_params};
+
+import check.rec_fold.types.{RecMapPlan, collect_arrow_arms, split_loose_atoms};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_expr_ty};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+import zir.facts.{ZirType};
+
+import zir.rec.types.{ZirRecMapOp};
+
+/// Maps a semantic `TypeId` onto coarse `ZirType` for Euler-tour metadata.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Semantic type handle.
+///
+/// ## Returns
+/// Coarse `ZirType`.
+rec_to_zir_ty(arena: TypeArena, ty: TypeId) -> ZirType = match arena_get(arena, ty) {
+  #int(_) -> #int,
+  #bool -> #bool,
+  #boolLit(_) -> #bool,
+  #utf8String -> #str,
+  #bytes -> #bytes,
+  #unit -> #unit,
+  _ -> #unknown,
+};
+
+/// Collects mapped type-parameter `DefId.raw -> transform_idx` across all SCC members.
+local collect_map_param_map(
+  inputs: CheckInputs,
+  table: RecFoldTable,
+  scc_defs: [DefId],
+  plan: RecMapPlan,
+) -> Map(int, int) = loop i {
+  initial .m: Map(int, int) = Map();
+  while i < plan.transforms.len;
+  m' = match plan.transforms[i] {
+    #outOfBounds -> m,
+    tr -> {
+      m0 = match tr.param_def { #none -> m, pd -> m.set(pd.raw, i) };
+      loop si {
+        initial .mm = m0;
+        while si < scc_defs.len;
+        md = scc_defs[si] else #outOfBounds -> DefId(raw: -1);
+        mm' = match table.index.decl_by_def.get(md.raw) {
+          #notFound -> mm,
+          mdecl -> {
+            tps = decl_type_params(inputs.ast, mdecl);
+            loop k {
+              initial .m2 = mm;
+              while k < tps.len;
+              m2' = match tps[k] {
+                #outOfBounds -> m2,
+                tp -> if tp.name.raw == tr.param_name.raw {
+                  key = (tp.name.raw, tp.span.start.raw, tp.span.end.raw);
+                  match table.index.tparam_defs.get(key) { #notFound -> m2, pd -> m2.set(pd.raw, i) }
+                } else { m2 },
+              };
+            }.m2
+          },
+        };
+      }.mm
+    },
+  };
+}.m;
+
+/// Extracts per-mapper callback `AbortAtomCheck` filters.
+local extract_mapper_aborts(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  ar0: TypeArena,
+  call_id: ExprId,
+  plan: RecMapPlan,
+) -> (TypeArena, [AbortAtomCheck | #none]) {
+  cargs: [CallArg] = match arena_expr(inputs.ast, call_id) { #methodCall(mc) -> mc.args, _ -> [] };
+  st = loop i {
+    initial .ar = ar0;
+    initial .ab: [AbortAtomCheck | #none] = [];
+    while i < plan.transforms.len;
+    (ar1, chk) = match plan.transforms[i] {
+      #outOfBounds -> (ar, #none),
+      tr -> {
+        aex = loop k {
+          initial .h: ExprId | #none = #none;
+          while k < cargs.len && match h { #none -> true, _ -> false };
+          h' = match cargs[k] {
+            #outOfBounds -> #none,
+            a -> match a.label { #none -> #none, l -> if l.raw == tr.param_name.raw then a.value else #none },
+          };
+        }.h;
+        match aex {
+          #none -> (ar, #none),
+          ae -> match check_env_expr_ty(env, ae) {
+            #none -> (ar, #none),
+            ft -> {
+              arms = collect_arrow_arms(ar, ft);
+              rs = loop k {
+                initial .out: [TypeId] = [];
+                while k < arms.len;
+                (_, r) = arms[k] else #outOfBounds -> ([], ar.never);
+                out' = out.push(r);
+              }.out;
+              ru = arena_union(ar, rs);
+              classify_abort_atoms(ru.arena, ru.id)
+            },
+          },
+        }
+      },
+    };
+    ar' = ar1;
+    ab' = ab.push(chk);
+  };
+  (st.ar, st.ab)
+}
+
+/// Builds an optional pure Euler-tour `ZirRecMapOp` when the mapped SCC is recursive and abort-free.
+local build_pure_euler_map(
+  inputs: CheckInputs,
+  table: RecFoldTable,
+  ar: TypeArena,
+  scc_defs: [DefId],
+  plan: RecMapPlan,
+  root_member: int,
+  no_cb_ab: bool,
+  nodes: [ShapeNode],
+  members: [RecMemberShape],
+) -> (ZirRecMapOp, [[bool]]) | #none {
+  if !plan.is_recursive || !no_cb_ab { #none } else {
+    tr_specs = loop i {
+      initial .out: [(SymId, ZirType, ZirType)] = [];
+      while i < plan.transforms.len;
+      out' = match plan.transforms[i] {
+        #outOfBounds -> out,
+        t -> out.push((t.param_name, rec_to_zir_ty(ar, t.src_ty), rec_to_zir_ty(ar, t.dst_ty))),
+      };
+    }.out;
+    match extract_euler_scc(inputs, table, scc_defs, nodes, members, tr_specs) {
+      #none -> #none,
+      (em, multi) -> {
+        mp = loop i {
+          initial .out: [SymId] = [];
+          while i < plan.transforms.len;
+          out' = match plan.transforms[i] { #outOfBounds -> out, t -> out.push(t.param_name) };
+        }.out;
+        op = ZirRecMapOp(root_member:, members: em, mapped_params: mp, parallel_independent_children: true);
+        (op, multi)
+      },
+    }
+  }
+}
+
+/// Builds member shapes for `.map` across all SCC members.
+local build_map_members(
+  inputs: CheckInputs,
+  table: RecFoldTable,
+  scc_defs: [DefId],
+  root_member: int,
+  root_z: ZirType,
+  mmap: Map(int, int),
+  pmap: Map(int, int),
+) -> ([ShapeNode], [RecMemberShape], bool) {
+  built = loop i {
+    initial .ns: [ShapeNode] = [];
+    initial .mems: [RecMemberShape] = [];
+    initial .ok = true;
+    while ok && i < scc_defs.len;
+    md = scc_defs[i] else #outOfBounds -> DefId(raw: -1);
+    match table.index.decl_by_def.get(md.raw) {
+      #notFound -> {
+        ok' = false;
+      },
+      did -> {
+        (ns1, rnode) = lower_decl_shape(inputs, table, did, mmap, pmap, ns);
+        ns' = ns1;
+        mems' = mems.push(
+          RecMemberShape(
+            root_node: rnode,
+            result_ty: if i == root_member then root_z else #unknown,
+            abort_atoms: #none,
+          ),
+        );
+      },
+    };
+  };
+  (built.ns, built.mems, built.ok)
+}
+
+/// Builds a [RecShapeGraph] for a regular parameterized `.map` plan.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [table]: Unit `RecFoldTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [call_id]: Call expression handle.
+/// - [receiver]: Receiver expression handle.
+/// - [plan]: Checked `RecMapPlan`.
+///
+/// ## Returns
+/// Pair `(updated_env, RecShapeGraph | #none)`.
+build_map_graph(
+  env: CheckEnv,
+  table: RecFoldTable,
+  inputs: CheckInputs,
+  call_id: ExprId,
+  receiver: ExprId,
+  plan: RecMapPlan,
+) -> (CheckEnv, RecShapeGraph | #none) {
+  scc_defs: [DefId] = match table.index.type_scc_by_def.get(plan.target_def.raw) {
+    #notFound -> [plan.target_def],
+    si -> match table.type_sccs[si] { #outOfBounds -> [plan.target_def], s -> s.members },
+  };
+  root_member = loop i {
+    initial .h = 0;
+    initial found = false;
+    while !found && i < scc_defs.len;
+    if (scc_defs[i] else #outOfBounds -> DefId(raw: -1)).raw == plan.target_def.raw {
+      h' = i;
+      found' = true;
+    };
+  }.h;
+  mmap: Map(int, int) = if plan.is_recursive {
+    loop i {
+      initial .m: Map(int, int) = Map();
+      while i < scc_defs.len;
+      m' = m.set((scc_defs[i] else #outOfBounds -> DefId(raw: -1)).raw, i);
+    }.m
+  } else { Map() };
+  pmap = collect_map_param_map(inputs, table, scc_defs, plan);
+  (ar0, pure_res, _) = split_loose_atoms(env.arena, plan.result_ty);
+  (ns, mems, ok) = build_map_members(
+    inputs,
+    table,
+    scc_defs,
+    root_member,
+    rec_to_zir_ty(ar0, pure_res),
+    mmap,
+    pmap,
+  );
+  if !ok { (env with { arena = ar0 }, #none) } else {
+    (ar1, ab) = extract_mapper_aborts(env, inputs, ar0, call_id, plan);
+    rn = match mems[root_member] { #outOfBounds -> 0, m -> m.root_node };
+    valid_tags = collect_root_atom_tags(ns, rn);
+    (ar_r, has_loose) = match check_env_expr_ty(env, receiver) {
+      #none -> (ar1, false),
+      rt -> {
+        (a2, _, la) = split_loose_atoms(ar1, rt);
+        (a2, !type_id_eq(la, a2.never))
+      },
+    };
+    no_cb_ab = loop i {
+      initial .all_ok = true;
+      while all_ok && i < ab.len;
+      if match ab[i] { #none -> false, #outOfBounds -> false, _ -> true } {
+        all_ok' = false;
+      };
+    }.all_ok;
+    pure_em = build_pure_euler_map(inputs, table, ar_r, scc_defs, plan, root_member, no_cb_ab, ns, mems);
+    graph = RecShapeGraph(
+      is_fold: false,
+      root_member:,
+      members: mems,
+      nodes: ns,
+      mapper_aborts: ab,
+      recv_valid_atom_tags: valid_tags,
+      recv_has_loose_atoms: has_loose,
+      pure_euler_fold: #none,
+      pure_euler_map: pure_em,
+    );
+    (env with { arena = ar_r }, graph)
+  }
+}

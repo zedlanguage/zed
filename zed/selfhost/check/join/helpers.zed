@@ -1,0 +1,313 @@
+//! Shared validation, absence-atom wrapping, and sound emptiness/subtyping helpers used across binary, n-way,
+//! diff, and range-algebra join checkers.
+//!
+//! Mirrors: crates/zed-check/src/join/helpers.rs
+
+import check.join.diag.{diag_incompatible_keys, diag_invalid_key, diag_non_collection};
+
+import check.join.policy.{AbsenceTag, JoinInput};
+
+import check.s3_core.coll_shape.{CollShape, extract_collection_shape};
+
+import diag.model.{DiagDoc};
+
+import domains.interval.{iv_as_singleton};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_atom, arena_atom_payload, arena_tuple};
+
+import types.arena_node.{ArenaId, TypeArena, TypeId, arena_carriers, arena_get, type_id_eq};
+
+import types.arena_ops_union.{arena_union};
+
+import types.carrier.{carrier_mask_intersects};
+
+import types.coll.key_valid.{is_valid_key_type};
+
+import types.empty.{is_empty};
+
+import types.subtype.{is_disjoint, is_subtype};
+
+/// Pre-interned atom symbols required by static join and diff checkers.
+///
+/// ## Fields
+/// - [assert_empty]: `#assertEmpty` symbol.
+/// - [none]: `#none` symbol.
+/// - [not_found]: `#notFound` symbol.
+/// - [left]: `#left` symbol.
+/// - [right]: `#right` symbol.
+/// - [removed]: `#removed` symbol.
+/// - [changed]: `#changed` symbol.
+/// - [added]: `#added` symbol.
+struct JoinAtomSyms {
+  assert_empty: SymId,
+  none: SymId,
+  not_found: SymId,
+  left: SymId,
+  right: SymId,
+  removed: SymId,
+  changed: SymId,
+  added: SymId,
+}
+
+/// Interns all 8 join atom symbols into [interner], returning `(updated_interner, JoinAtomSyms)`.
+///
+/// ## Params
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// Updated interner and populated [JoinAtomSyms].
+join_atom_syms_from_interner(interner: StringInterner) -> (StringInterner, JoinAtomSyms) {
+  (it1, assert_empty) = interner_intern(interner, "assertEmpty");
+  (it2, none) = interner_intern(it1, "none");
+  (it3, not_found) = interner_intern(it2, "notFound");
+  (it4, left) = interner_intern(it3, "left");
+  (it5, right) = interner_intern(it4, "right");
+  (it6, removed) = interner_intern(it5, "removed");
+  (it7, changed) = interner_intern(it6, "changed");
+  (it8, added) = interner_intern(it7, "added");
+  (it8, JoinAtomSyms(assert_empty:, none:, not_found:, left:, right:, removed:, changed:, added:))
+}
+
+/// Outcome of validating two binary join operands.
+///
+/// ## Variants
+/// - [#ok]: Validated `(arena, left_shape, right_shape)`.
+/// - [#err]: Diagnostic failure `(arena, DiagDoc)`.
+type BinaryShapeRes = #ok(TypeArena, CollShape, CollShape) | #err(TypeArena, DiagDoc);
+
+/// Validates that [key_ty] is a valid join key type, returning `#none` on success or a [DiagDoc] on failure.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [op_name]: Join operation name.
+/// - [key_ty]: Candidate key type.
+/// - [span]: Operand source span.
+///
+/// ## Returns
+/// `#none` when valid, or error [DiagDoc].
+check_key_validity(
+  arena: TypeArena,
+  interner: StringInterner,
+  op_name: Utf8String,
+  key_ty: TypeId,
+  span: Span,
+) -> DiagDoc | #none {
+  validity = is_valid_key_type(arena, key_ty.raw);
+  match validity { #valid -> #none, bad -> diag_invalid_key(arena, interner, op_name, key_ty, bad, span) }
+}
+
+/// Validates that two join key domains share at least one runtime carrier (unless either is `never`).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [op_name]: Join operation name.
+/// - [ka]: Left key domain type.
+/// - [sp_a]: Left operand span.
+/// - [kb]: Right key domain type.
+/// - [sp_b]: Right operand span.
+/// - [call_span]: Call site span.
+///
+/// ## Returns
+/// `#none` when compatible, or error [DiagDoc].
+check_key_carrier_compat(
+  arena: TypeArena,
+  interner: StringInterner,
+  op_name: Utf8String,
+  ka: TypeId,
+  sp_a: Span,
+  kb: TypeId,
+  sp_b: Span,
+  call_span: Span,
+) -> DiagDoc | #none {
+  if type_id_eq(ka, arena.never) || type_id_eq(kb, arena.never) { #none } else if !carrier_mask_intersects(
+    arena_carriers(arena, ka),
+    arena_carriers(arena, kb),
+  ) { diag_incompatible_keys(arena, interner, op_name, ka, sp_a, kb, sp_b, call_span) } else { #none }
+}
+
+/// Validates that both binary operands are joinable collections with valid, carrier-compatible keys.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [op_name]: Join operation name.
+/// - [left]: Left [JoinInput].
+/// - [right]: Right [JoinInput].
+/// - [call_span]: Enclosing call span.
+///
+/// ## Returns
+/// [BinaryShapeRes] carrying extracted shapes or a rejection diagnostic.
+validate_binary_shapes(
+  arena: TypeArena,
+  interner: StringInterner,
+  op_name: Utf8String,
+  left: JoinInput,
+  right: JoinInput,
+  call_span: Span,
+) -> BinaryShapeRes {
+  ra = extract_collection_shape(arena, left.ty);
+  match ra.shape {
+    #none -> #err(ra.arena, diag_non_collection(ra.arena, interner, op_name, left.ty, left.span)),
+    sa -> {
+      rb = extract_collection_shape(ra.arena, right.ty);
+      match rb.shape {
+        #none -> #err(rb.arena, diag_non_collection(rb.arena, interner, op_name, right.ty, right.span)),
+        sb -> match check_key_validity(rb.arena, interner, op_name, sa.permission, left.span) {
+          #none -> match check_key_validity(rb.arena, interner, op_name, sb.permission, right.span) {
+            #none -> match check_key_carrier_compat(
+              rb.arena,
+              interner,
+              op_name,
+              sa.permission,
+              left.span,
+              sb.permission,
+              right.span,
+              call_span,
+            ) {
+              #none -> #ok(rb.arena, sa, sb),
+              d -> #err(rb.arena, d),
+            },
+            d -> #err(rb.arena, d),
+          },
+          d -> #err(rb.arena, d),
+        },
+      }
+    },
+  }
+}
+
+/// Sound emptiness check returning `false` on solver refusal.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Candidate type.
+///
+/// ## Returns
+/// `true` iff provably empty.
+is_empty_sound(arena: TypeArena, ty: TypeId) -> bool = match is_empty(arena, ty.raw) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Sound subtyping check returning `false` on solver refusal.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [sub]: Candidate subtype.
+/// - [sup]: Candidate supertype.
+///
+/// ## Returns
+/// `true` iff provably `sub <: sup`.
+is_subtype_sound(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(
+  arena,
+  sub.raw,
+  sup.raw,
+) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Sound disjointness check returning `false` on solver refusal.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [a]: Left type.
+/// - [b]: Right type.
+///
+/// ## Returns
+/// `true` iff provably disjoint.
+is_disjoint_sound(arena: TypeArena, a: TypeId, b: TypeId) -> bool = match is_disjoint(arena, a.raw, b.raw) {
+  #ok(ans) -> ans,
+  #refusal(_) -> false,
+};
+
+/// Returns `true` when [ty] is statically proved to have `<= 1` inhabitant.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Domain type.
+///
+/// ## Returns
+/// `true` iff empty or singleton.
+is_trivial_domain(arena: TypeArena, ty: TypeId) -> bool {
+  if is_empty_sound(arena, ty) { true } else {
+    match arena_get(arena, ty) {
+      #unit -> true,
+      #boolLit(_) -> true,
+      #atom(_) -> true,
+      #int(dom) -> match iv_as_singleton(dom.interval) { #none -> false, _ -> true },
+      _ -> false,
+    }
+  }
+}
+
+/// Wraps [val_ty] with `#none` (or `#notFound` when [val_ty] already inhabits `#none`).
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [syms]: Pre-interned [JoinAtomSyms].
+/// - [val_ty]: Base entry value type.
+///
+/// ## Returns
+/// Triple `(updated_arena, wrapped_ty, AbsenceTag)`.
+wrap_absence_with_syms(arena: TypeArena, syms: JoinAtomSyms, val_ty: TypeId) -> (
+  TypeArena,
+  TypeId,
+  AbsenceTag,
+) {
+  r_none = arena_atom(arena, syms.none.raw);
+  stored_has_none = !is_disjoint_sound(r_none.arena, val_ty, r_none.id);
+  if stored_has_none {
+    r_nf = arena_atom(r_none.arena, syms.not_found.raw);
+    r_u = arena_union(r_nf.arena, [val_ty, r_nf.id]);
+    (r_u.arena, r_u.id, #notFoundAtom)
+  } else {
+    r_u = arena_union(r_none.arena, [val_ty, r_none.id]);
+    (r_u.arena, r_u.id, #noneAtom)
+  }
+}
+
+/// Builds the symmetric structural `diff` entry value union pruning unreachable variants.
+///
+/// ## Params
+/// - [arena]: Active `TypeArena`.
+/// - [syms]: Pre-interned [JoinAtomSyms].
+/// - [sa_val]: Old entry value type.
+/// - [sb_val]: New entry value type.
+/// - [may_have_removed]: Whether `#removed` is reachable.
+/// - [may_have_changed]: Whether `#changed` is reachable.
+/// - [may_have_added]: Whether `#added` is reachable.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+symmetric_diff_val_ty(
+  arena: TypeArena,
+  syms: JoinAtomSyms,
+  sa_val: TypeId,
+  sb_val: TypeId,
+  may_have_removed: bool,
+  may_have_changed: bool,
+  may_have_added: bool,
+) -> ArenaId {
+  v0: [TypeId] = [];
+  (ar1, v1) = if may_have_removed {
+    r = arena_atom_payload(arena, syms.removed.raw, sa_val);
+    (r.arena, v0.push(r.id))
+  } else { (arena, v0) };
+  (ar2, v2) = if may_have_changed {
+    rp = arena_tuple(ar1, [sa_val, sb_val]);
+    rc = arena_atom_payload(rp.arena, syms.changed.raw, rp.id);
+    (rc.arena, v1.push(rc.id))
+  } else { (ar1, v1) };
+  (ar3, v3) = if may_have_added {
+    ra = arena_atom_payload(ar2, syms.added.raw, sb_val);
+    (ra.arena, v2.push(ra.id))
+  } else { (ar2, v2) };
+  arena_union(ar3, v3)
+}

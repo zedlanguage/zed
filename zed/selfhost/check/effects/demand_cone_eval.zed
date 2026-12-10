@@ -1,0 +1,485 @@
+//! Unordered-operand conflict detection, sequential branch joining, and name/annotated/unordered step
+//! evaluation backing `effects.demand_cone`.
+//!
+//! Mirrors: crates/zed-check/src/effects/demand_cone_eval.rs
+
+import check.effects.demand_cone_keys.{dk_check_and_insert_slice, dk_checker_new};
+
+import check.effects.demand_cone_materialize.{rc_chain_pred_with_cone, rc_materialize_own_effect};
+
+import check.effects.demand_cone_operands.{collect_unordered_operands, receiver_of_member_or_index};
+
+import check.effects.demand_cone_own.{rc_direct_own_effect};
+
+import check.effects.demand_cone_state.{
+  rs_alloc_site,
+  rs_build_trace,
+  rs_dk_slice,
+  rs_is_ancestor,
+  rs_lca_site,
+  rs_merge_dk_spans,
+};
+
+import check.effects.demand_cone_types.{
+  ChainState,
+  DStep,
+  EffectSite,
+  ExprCone,
+  FinishUnorderedStep,
+  RegionChecker,
+  SiteId,
+  expr_cone_empty,
+};
+
+import check.effects.par_bool_diag.{emit_concurrent_external_effect};
+
+import check.s3_core.env.{rv_expr_resolution};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Emits a span conflict diagnostic between two unordered causal sites.
+local emit_span_conflict(
+  rc: RegionChecker,
+  parent_span: Span,
+  i1: int,
+  sp1: Span,
+  s1: SiteId,
+  v1: int | #none,
+  i2: int,
+  sp2: Span,
+  s2: SiteId,
+  v2: int | #none,
+) -> RegionChecker {
+  t1 = rs_build_trace(rc.state, i1, sp1, s1, v1, rc.interner);
+  t2 = rs_build_trace(rc.state, i2, sp2, s2, v2, rc.interner);
+  rc with { env = emit_concurrent_external_effect(rc.env, rc.source, parent_span, t1, t2) }
+}
+
+/// Emits a conflict diagnostic between two unordered sibling operand expressions.
+local emit_pair_conflict(
+  rc: RegionChecker,
+  parent_span: Span,
+  i1: int,
+  e1: ExprId,
+  s1: SiteId,
+  v1: int | #none,
+  i2: int,
+  e2: ExprId,
+  s2: SiteId,
+  v2: int | #none,
+) -> RegionChecker {
+  sp1 = match arena_expr_span(rc.ast, e1) { #none -> parent_span, s -> s };
+  sp2 = match arena_expr_span(rc.ast, e2) { #none -> parent_span, s -> s };
+  emit_span_conflict(rc, parent_span, i1, sp1, s1, v1, i2, sp2, s2, v2)
+}
+
+/// Evaluates an `Expr::Name` by pulling its memoized local cone and optional own port-read effect.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [eid]: Name expression handle.
+/// - [pred]: Incoming causal `ChainState`.
+/// - [vals]: Bottom-up `ExprCone` stack.
+///
+/// ## Returns
+/// `(RegionChecker, [ExprCone])`.
+rc_enter_name_expr(rc: RegionChecker, eid: ExprId, pred: ChainState, vals: [ExprCone]) -> (
+  RegionChecker,
+  [ExprCone],
+) {
+  base = match rv_expr_resolution(rc.resolved, eid) {
+    #resSingle(def_id) -> match rc.state.local_by_def.get(def_id.raw) {
+      #notFound -> expr_cone_empty(),
+      lidx -> match rc.state.locals[lidx] { #outOfBounds -> expr_cone_empty(), loc -> loc.cone },
+    },
+    _ -> expr_cone_empty(),
+  };
+  match rc_direct_own_effect(rc, eid) {
+    #none -> (rc, vals.push(base)),
+    spec -> {
+      eff_pred = rc_chain_pred_with_cone(rc, pred, base);
+      (rc1, out) = rc_materialize_own_effect(rc, eid, spec, base, eff_pred);
+      (rc1, vals.push(out))
+    },
+  }
+}
+
+/// Merges `@after(...)` and inner causal chains into `{ rc, ch, cvl }`.
+local merge_annotated_chains(rc1: RegionChecker, span: Span, after_cone: ExprCone, inner: ExprCone) {
+  match after_cone.chain {
+    #empty -> {
+      .rc = rc1;
+      .ch: ChainState = inner.chain;
+      .cvl: int | #none = inner.chain_via_local;
+    },
+    #conflicted -> {
+      .rc = rc1;
+      .ch: ChainState = #conflicted;
+      .cvl: int | #none = #none;
+    },
+    #ordered(s1) -> match inner.chain {
+      #empty -> {
+        .rc = rc1;
+        .ch: ChainState = after_cone.chain;
+        .cvl: int | #none = after_cone.chain_via_local;
+      },
+      #conflicted -> {
+        .rc = rc1;
+        .ch: ChainState = #conflicted;
+        .cvl: int | #none = #none;
+      },
+      #ordered(s2) -> if rs_is_ancestor(rc1.state, s1, s2) {
+        .rc = rc1;
+        .ch: ChainState = #ordered(s2);
+        .cvl: int | #none = inner.chain_via_local;
+      } else if rs_is_ancestor(rc1.state, s2, s1) {
+        .rc = rc1;
+        .ch: ChainState = #ordered(s1);
+        .cvl: int | #none = after_cone.chain_via_local;
+      } else {
+        rc_err = emit_span_conflict(
+          rc1,
+          span,
+          0,
+          span,
+          s1,
+          after_cone.chain_via_local,
+          1,
+          span,
+          s2,
+          inner.chain_via_local,
+        );
+        .rc = rc_err;
+        .ch: ChainState = #conflicted;
+        .cvl: int | #none = #none;
+      },
+    },
+  }
+}
+
+/// Finalizes an `@after(...)` annotated expression by merging [after_cone] with the inner cone.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [span]: Annotated expression span.
+/// - [after_cone]: Joined `@after(...)` cone.
+/// - [vals]: Bottom-up `ExprCone` stack.
+///
+/// ## Returns
+/// `(RegionChecker, [ExprCone])`.
+rc_finish_annotated(rc: RegionChecker, span: Span, after_cone: ExprCone, vals: [ExprCone]) -> (
+  RegionChecker,
+  [ExprCone],
+) {
+  ec: [ExprCone] = [];
+  (vrest, inner) = vals.pop() else #empty -> (ec, expr_cone_empty());
+  (st1, dk_m) = rs_merge_dk_spans(rc.state, after_cone.dk_span, inner.dk_span);
+  rc0 = rc with { state = st1 };
+  rc1 = if after_cone.dk_span.len > 0 && inner.dk_span.len > 0 {
+    a_hits = rs_dk_slice(rc0.state, after_cone.dk_span);
+    b_hits = rs_dk_slice(rc0.state, inner.dk_span);
+    (dk1, conf0) = dk_check_and_insert_slice(dk_checker_new(), 0, 0, a_hits, rc0.state);
+    _ = match conf0 { #none -> 0, _ -> 1 };
+    (_, conf) = dk_check_and_insert_slice(dk1, 1, 0, b_hits, rc0.state);
+    match conf {
+      #none -> rc0,
+      cf -> emit_span_conflict(
+        rc0,
+        span,
+        0,
+        span,
+        cf.first.hit.site,
+        cf.first.hit.via_local,
+        1,
+        span,
+        cf.second.hit.site,
+        cf.second.hit.via_local,
+      ),
+    }
+  } else { rc0 };
+  pw = match inner.par_write { #none -> after_cone.par_write, h -> h };
+  pr = match inner.par_order_dep_read { #none -> after_cone.par_order_dep_read, h -> h };
+  ch_st = merge_annotated_chains(rc1, span, after_cone, inner);
+  out = ExprCone(
+    chain: ch_st.ch,
+    chain_via_local: ch_st.cvl,
+    par_write: pw,
+    par_order_dep_read: pr,
+    dk_span: dk_m,
+  );
+  (ch_st.rc, vrest.push(out))
+}
+
+/// Schedules an unordered expression [eid] onto [work] (or materializes directly when leaf).
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [eid]: Expression handle.
+/// - [expr]: AST `Expr` node.
+/// - [pred]: Incoming causal `ChainState`.
+/// - [work]: Worklist stack.
+/// - [vals]: Bottom-up `ExprCone` stack.
+///
+/// ## Returns
+/// `(RegionChecker, [DStep], [ExprCone])`.
+rc_enter_unordered_expr(
+  rc: RegionChecker,
+  eid: ExprId,
+  expr: Expr,
+  pred: ChainState,
+  work: [DStep],
+  vals: [ExprCone],
+) -> (RegionChecker, [DStep], [ExprCone]) {
+  ops0 = collect_unordered_operands(expr);
+  own = rc_direct_own_effect(rc, eid);
+  drop_first = match own {
+    #none -> false,
+    _ -> match receiver_of_member_or_index(expr) {
+      #none -> false,
+      recv -> ops0.len > 0
+        && (ops0[0] else #outOfBounds -> -1) == recv
+        && match arena_expr(rc.ast, recv) { #name(_) -> true, _ -> false }
+        && match rc_direct_own_effect(rc, recv) { #none -> false, _ -> true },
+    },
+  };
+  operands = if drop_first then ops0.slice(1, ops0.len) else ops0;
+  if operands.len == 0 {
+    match own {
+      #none -> (rc, work, vals.push(expr_cone_empty())),
+      spec -> {
+        (rc1, cone) = rc_materialize_own_effect(rc, eid, spec, expr_cone_empty(), pred);
+        (rc1, work, vals.push(cone))
+      },
+    }
+  } else {
+    w1 = work.push(#finishUnordered(FinishUnorderedStep(parent_eid: eid, operands:, own:, pred:)));
+    w2 = loop {
+      initial i = operands.len;
+      initial .w = w1;
+      while i > 0;
+      ni = i - 1;
+      w' = w.push(#enterExpr(operands[ni] else #outOfBounds -> 0, pred, []));
+      i' = ni;
+    }.w;
+    (rc, w2, vals)
+  }
+}
+
+/// Merges one sibling chain into accumulator `(rc, out, acc_idx, acc_via)`.
+local merge_unordered_chain(
+  rc: RegionChecker,
+  parent_span: Span,
+  operands: [ExprId],
+  i: int,
+  op_eid: ExprId,
+  cone: ExprCone,
+  out: ExprCone,
+  acc_idx: int,
+  acc_via: int | #none,
+) -> (RegionChecker, ExprCone, int, int | #none) = match out.chain {
+  #empty -> (
+    rc,
+    out with { chain = cone.chain, chain_via_local = cone.chain_via_local },
+    i,
+    cone.chain_via_local,
+  ),
+  #conflicted -> (rc, out with { chain = #conflicted }, acc_idx, acc_via),
+  #ordered(s1) -> match cone.chain {
+    #empty -> (rc, out, acc_idx, acc_via),
+    #conflicted -> (rc, out with { chain = #conflicted }, acc_idx, acc_via),
+    #ordered(s2) -> if rs_is_ancestor(rc.state, s1, s2) {
+      (rc, out with { chain = #ordered(s2), chain_via_local = cone.chain_via_local }, i, cone.chain_via_local)
+    } else if !rs_is_ancestor(rc.state, s2, s1) {
+      acc_eid = operands[acc_idx] else #outOfBounds -> 0;
+      rc_err = emit_pair_conflict(
+        rc,
+        parent_span,
+        acc_idx,
+        acc_eid,
+        s1,
+        acc_via,
+        i,
+        op_eid,
+        s2,
+        cone.chain_via_local,
+      );
+      (rc_err, out with { chain = #conflicted }, acc_idx, acc_via)
+    } else { (rc, out, acc_idx, acc_via) },
+  },
+};
+
+/// Combines unordered sibling [cones] for [operands], diagnosing incomparable chains and `#distinctKeys`
+/// conflicts.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [parent_span]: Enclosing expression span.
+/// - [operands]: Sibling operand expression handles.
+/// - [cones]: Evaluated sibling `ExprCone`s.
+///
+/// ## Returns
+/// `(RegionChecker, ExprCone)`.
+rc_combine_unordered_cones(rc: RegionChecker, parent_span: Span, operands: [ExprId], cones: [ExprCone]) -> (
+  RegionChecker,
+  ExprCone,
+) {
+  res = loop i {
+    initial .c = rc;
+    initial .out = expr_cone_empty();
+    initial acc_idx = 0;
+    initial acc_via: int | #none = #none;
+    initial dk_chk = dk_checker_new();
+    initial emitted_dk = false;
+    while i < operands.len && i < cones.len;
+    op_eid = operands[i] else #outOfBounds -> 0;
+    cone = cones[i] else #outOfBounds -> expr_cone_empty();
+    pw = match out.par_write { #none -> cone.par_write, h -> h };
+    pr = match out.par_order_dep_read { #none -> cone.par_order_dep_read, h -> h };
+    (c1, dk1, em1, dks1) = if cone.dk_span.len > 0 {
+      hits = rs_dk_slice(c.state, cone.dk_span);
+      (dk_n, conf) = if !emitted_dk { dk_check_and_insert_slice(dk_chk, i, op_eid, hits, c.state) } else {
+        (dk_chk, #none)
+      };
+      (c0, em0) = match conf {
+        #none -> (c, emitted_dk),
+        cf -> (
+          emit_pair_conflict(
+            c,
+            parent_span,
+            cf.first.op_idx,
+            cf.first.op_eid,
+            cf.first.hit.site,
+            cf.first.hit.via_local,
+            cf.second.op_idx,
+            cf.second.op_eid,
+            cf.second.hit.site,
+            cf.second.hit.via_local,
+          ),
+          true,
+        ),
+      };
+      (st1, md) = rs_merge_dk_spans(c0.state, out.dk_span, cone.dk_span);
+      (c0 with { state = st1 }, dk_n, em0, md)
+    } else { (c, dk_chk, emitted_dk, out.dk_span) };
+    o1 = out with { par_write = pw, par_order_dep_read = pr, dk_span = dks1 };
+    (c2, o2, ai2, av2) = merge_unordered_chain(
+      c1,
+      parent_span,
+      operands,
+      i,
+      op_eid,
+      cone,
+      o1,
+      acc_idx,
+      acc_via,
+    );
+    c' = c2;
+    out' = o2;
+    acc_idx' = ai2;
+    acc_via' = av2;
+    dk_chk' = dk1;
+    emitted_dk' = em1;
+  };
+  (res.c, res.out)
+}
+
+/// Finalizes an unordered expression step, then materializes its optional own effect.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [step]: `FinishUnorderedStep` payload.
+/// - [vals]: Bottom-up `ExprCone` stack.
+///
+/// ## Returns
+/// `(RegionChecker, [ExprCone])`.
+rc_finish_unordered(rc: RegionChecker, step: FinishUnorderedStep, vals: [ExprCone]) -> (
+  RegionChecker,
+  [ExprCone],
+) {
+  start = if vals.len >= step.operands.len then vals.len - step.operands.len else 0;
+  slice = vals.slice(start, vals.len);
+  base_vals = vals.slice(0, start);
+  pspan = match arena_expr_span(rc.ast, step.parent_eid) { #none -> span_synthetic(), s -> s };
+  (rc1, combined) = rc_combine_unordered_cones(rc, pspan, step.operands, slice);
+  eff_pred = rc_chain_pred_with_cone(rc1, step.pred, combined);
+  match step.own {
+    #none -> (rc1, base_vals.push(combined)),
+    spec -> {
+      (rc2, out) = rc_materialize_own_effect(rc1, step.parent_eid, spec, combined, eff_pred);
+      (rc2, base_vals.push(out))
+    },
+  }
+}
+
+/// Joins [count] sequential/exclusive branch cones on [vals] via LCA site joins.
+///
+/// ## Params
+/// - [rc]: Active `RegionChecker`.
+/// - [count]: Number of branch cones to join.
+/// - [vals]: Bottom-up `ExprCone` stack.
+///
+/// ## Returns
+/// `(RegionChecker, [ExprCone])`.
+rc_finish_branches(rc: RegionChecker, count: int, vals: [ExprCone]) -> (RegionChecker, [ExprCone]) {
+  start = if vals.len >= count then vals.len - count else 0;
+  items = vals.slice(start, vals.len);
+  base_vals = vals.slice(0, start);
+  res = loop i {
+    initial .c = rc;
+    initial .out = expr_cone_empty();
+    while i < items.len;
+    cone = items[i] else #outOfBounds -> expr_cone_empty();
+    pw = match out.par_write { #none -> cone.par_write, h -> h };
+    pr = match out.par_order_dep_read { #none -> cone.par_order_dep_read, h -> h };
+    (st1, dk_m) = rs_merge_dk_spans(c.state, out.dk_span, cone.dk_span);
+    c1 = c with { state = st1 };
+    o1 = out with { par_write = pw, par_order_dep_read = pr, dk_span = dk_m };
+    match o1.chain {
+      #empty -> {
+        c' = c1;
+        out' = o1 with { chain = cone.chain, chain_via_local = cone.chain_via_local };
+      },
+      #conflicted -> {
+        c' = c1;
+        out' = o1 with { chain = #conflicted };
+      },
+      #ordered(s1) -> match cone.chain {
+        #empty -> {
+          c' = c1;
+          out' = o1;
+        },
+        #conflicted -> {
+          c' = c1;
+          out' = o1 with { chain = #conflicted };
+        },
+        #ordered(s2) -> if rs_is_ancestor(c1.state, s1, s2) {
+          c' = c1;
+          out' = o1 with { chain = #ordered(s2), chain_via_local = cone.chain_via_local };
+        } else if !rs_is_ancestor(c1.state, s2, s1) {
+          lca: ChainState = match rs_lca_site(c1.state, s1, s2) { #none -> #empty, s -> #ordered(s) };
+          info = c1.state.sites[s2.raw]
+            else #outOfBounds -> EffectSite(
+              span: span_synthetic(),
+              kind: #write,
+              label: "external effect",
+              chain_id: 0,
+              chain_pos: 0,
+            );
+          (st2, join) = rs_alloc_site(c1.state, info.span, info.kind, info.label, lca);
+          c' = c1 with { state = st2 };
+          out' = o1 with { chain = #ordered(join), chain_via_local = cone.chain_via_local };
+        } else {
+          c' = c1;
+          out' = o1;
+        },
+      },
+    };
+  };
+  (res.c, base_vals.push(res.out))
+}
