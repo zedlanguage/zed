@@ -1,0 +1,444 @@
+//! Canonical x86-64 machine instruction IR (`X64Inst`) and opcode/register/condition-code constants for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Every instruction variant is designed for exact canonical shortest-encoding
+//! round-trip verification (`decode(encode(inst)) == inst`).
+
+// --- 1. Physical Register Indices (`0..=15`) ---
+
+/// GPR `rax` (`0`).
+REG_RAX = 0;
+
+/// GPR `rcx` (`1`).
+REG_RCX = 1;
+
+/// GPR `rdx` (`2`).
+REG_RDX = 2;
+
+/// GPR `rbx` (`3`, callee-saved).
+REG_RBX = 3;
+
+/// GPR `rsp` (`4`, stack pointer).
+REG_RSP = 4;
+
+/// GPR `rbp` (`5`, frame pointer).
+REG_RBP = 5;
+
+/// GPR `rsi` (`6`, SysV arg 1).
+REG_RSI = 6;
+
+/// GPR `rdi` (`7`, SysV arg 0).
+REG_RDI = 7;
+
+/// GPR `r8` (`8`, SysV arg 4).
+REG_R8 = 8;
+
+/// GPR `r9` (`9`, SysV arg 5).
+REG_R9 = 9;
+
+/// GPR `r10` (`10`, reserved scratch / cycle breaker).
+REG_R10 = 10;
+
+/// GPR `r11` (`11`, reserved scratch / indirect call target).
+REG_R11 = 11;
+
+/// GPR `r12` (`12`, callee-saved).
+REG_R12 = 12;
+
+/// GPR `r13` (`13`, callee-saved).
+REG_R13 = 13;
+
+/// GPR `r14` (`14`, callee-saved).
+REG_R14 = 14;
+
+/// GPR `r15` (`15`, callee-saved).
+REG_R15 = 15;
+
+// --- 2. Condition Code Constants (`0..=15`) ---
+
+/// Condition code `O` (overflow, `0`).
+CC_O = 0;
+
+/// Condition code `NO` (not overflow, `1`).
+CC_NO = 1;
+
+/// Condition code `B` (unsigned below / FP `<`, `2`).
+CC_B = 2;
+
+/// Condition code `AE` (unsigned above-or-equal / FP `>=`, `3`).
+CC_AE = 3;
+
+/// Condition code `E` (equal, `4`).
+CC_E = 4;
+
+/// Condition code `NE` (not equal, `5`).
+CC_NE = 5;
+
+/// Condition code `BE` (unsigned below-or-equal / FP `<=`, `6`).
+CC_BE = 6;
+
+/// Condition code `A` (unsigned above / FP `>`, `7`).
+CC_A = 7;
+
+/// Condition code `S` (sign negative, `8`).
+CC_S = 8;
+
+/// Condition code `NS` (non-negative, `9`).
+CC_NS = 9;
+
+/// Condition code `P` (parity / FP unordered NaN, `10`).
+CC_P = 10;
+
+/// Condition code `NP` (no parity / FP ordered, `11`).
+CC_NP = 11;
+
+/// Condition code `L` (signed less, `12`).
+CC_L = 12;
+
+/// Condition code `GE` (signed greater-or-equal, `13`).
+CC_GE = 13;
+
+/// Condition code `LE` (signed less-or-equal, `14`).
+CC_LE = 14;
+
+/// Condition code `G` (signed greater, `15`).
+CC_G = 15;
+
+// --- 3. Canonical Machine Opcode Tags (`0..=69`) ---
+
+/// `add r64, r64`.
+OP_ADD_RR = 0;
+
+/// `sub r64, r64`.
+OP_SUB_RR = 1;
+
+/// `imul r64, r64`.
+OP_IMUL_RR = 2;
+
+/// `and r64, r64`.
+OP_AND_RR = 3;
+
+/// `or r64, r64`.
+OP_OR_RR = 4;
+
+/// `xor r64, r64`.
+OP_XOR_RR = 5;
+
+/// `cmp r64, r64`.
+OP_CMP_RR = 6;
+
+/// `test r64, r64`.
+OP_TEST_RR = 7;
+
+/// `mov r64, r64`.
+OP_MOV_RR = 8;
+
+/// `add r64, imm8/imm32`.
+OP_ADD_RI = 9;
+
+/// `sub r64, imm8/imm32`.
+OP_SUB_RI = 10;
+
+/// `cmp r64, imm8/imm32`.
+OP_CMP_RI = 11;
+
+/// `and r64, imm8/imm32`.
+OP_AND_RI = 12;
+
+/// `xor r64, imm8/imm32`.
+OP_XOR_RI = 13;
+
+/// `neg r64`.
+OP_NEG_R = 14;
+
+/// `cqo` (sign-extend `rax` into `rdx:rax`).
+OP_CQO = 15;
+
+/// `idiv r64` (signed divide `rdx:rax` by `src`).
+OP_IDIV_R = 16;
+
+/// `shl r64, cl`.
+OP_SHL_CL = 17;
+
+/// `sar r64, cl`.
+OP_SAR_CL = 18;
+
+/// `shr r64, cl`.
+OP_SHR_CL = 19;
+
+/// `shl r64, imm8`.
+OP_SHL_RI = 20;
+
+/// `sar r64, imm8`.
+OP_SAR_RI = 21;
+
+/// `shr r64, imm8`.
+OP_SHR_RI = 22;
+
+/// `movabs r64, imm64`.
+OP_MOVABS = 23;
+
+/// `mov r64, sign_ext(imm32)`.
+OP_MOV_RI32 = 24;
+
+/// `mov eax, imm32` (compact trap code load).
+OP_MOV_EAX_IMM32 = 25;
+
+/// `setcc r8`.
+OP_SETCC = 26;
+
+/// `movzx r64, r8`.
+OP_MOVZX_R64_R8 = 27;
+
+/// `cmovcc r64, r64`.
+OP_CMOVCC = 28;
+
+/// `push r64`.
+OP_PUSH_R = 29;
+
+/// `pop r64`.
+OP_POP_R = 30;
+
+/// `mov r64, [base + disp]`.
+OP_LOAD_MEM = 31;
+
+/// `mov [base + disp], r64`.
+OP_STORE_MEM = 32;
+
+/// `mov qword ptr [base + disp], 0`.
+OP_STORE_ZERO_MEM = 33;
+
+/// `lea r64, [base + disp]`.
+OP_LEA_MEM = 34;
+
+/// `lea r64, [rip + disp32]`.
+OP_LEA_RIP = 35;
+
+/// `mov r64, [base + index*(1<<scale) + disp]`.
+OP_LOAD_SIB = 36;
+
+/// `addsd xmm, xmm`.
+OP_ADDSD = 37;
+
+/// `subsd xmm, xmm`.
+OP_SUBSD = 38;
+
+/// `mulsd xmm, xmm`.
+OP_MULSD = 39;
+
+/// `divsd xmm, xmm`.
+OP_DIVSD = 40;
+
+/// `sqrtsd xmm, xmm`.
+OP_SQRTSD = 41;
+
+/// `ucomisd xmm, xmm`.
+OP_UCOMISD = 42;
+
+/// `cvtsi2sd xmm, r64`.
+OP_CVTSI2SD = 43;
+
+/// `cvttsd2si r64, xmm`.
+OP_CVTTSD2SI = 44;
+
+/// `movq xmm, r64`.
+OP_MOVQ_XMM_GPR = 45;
+
+/// `movq r64, xmm`.
+OP_MOVQ_GPR_XMM = 46;
+
+/// `movsd xmm, xmm`.
+OP_MOVSD_RR = 47;
+
+/// `movsd xmm, [base + disp]`.
+OP_MOVSD_LOAD = 48;
+
+/// `movsd [base + disp], xmm`.
+OP_MOVSD_STORE = 49;
+
+/// `movsd xmm, [rip + disp32]`.
+OP_MOVSD_RIP = 50;
+
+/// `xorpd xmm, xmm`.
+OP_XORPD = 51;
+
+/// `popcnt r64, r64` (`v2+`).
+OP_POPCNT = 52;
+
+/// `lzcnt r64, r64` (`v3+`).
+OP_LZCNT = 53;
+
+/// `tzcnt r64, r64` (`v3+`).
+OP_TZCNT = 54;
+
+/// `pclmulqdq xmm, xmm, imm8` (`v2+`).
+OP_PCLMULQDQ = 55;
+
+/// `pshufb xmm, xmm` (`v2+`, `SSSE3`).
+OP_PSHUFB = 56;
+
+/// `vxorpd xmm, xmm, xmm` (2-byte or 3-byte VEX, `AVX`).
+OP_VXORPD = 57;
+
+/// `vfmadd213sd xmm, xmm, xmm` (3-byte VEX, `v3+` `FMA`).
+OP_VFMADD213SD = 58;
+
+/// `vgf2p8affineqb xmm, xmm, xmm, imm8` (4-byte EVEX 128-bit, `AVX512VL + GFNI`).
+OP_VGF2P8AFFINEQB = 59;
+
+/// `vpermb xmm, xmm, xmm` (4-byte EVEX 128-bit, `AVX512VL + AVX512VBMI`).
+OP_VPERMB = 60;
+
+/// `vpdpbusd zmm, zmm, zmm` (4-byte EVEX 512-bit, `v4+` `AVX512VNNI`).
+OP_VPDPBUSD_ZMM = 61;
+
+/// `jmp rel32`.
+OP_JMP_REL32 = 62;
+
+/// `jcc rel32`.
+OP_JCC_REL32 = 63;
+
+/// `call rel32`.
+OP_CALL_REL32 = 64;
+
+/// `call r64`.
+OP_CALL_REG = 65;
+
+/// `jmp r64`.
+OP_JMP_REG = 66;
+
+/// `ret`.
+OP_RET = 67;
+
+/// `ud2`.
+OP_UD2 = 68;
+
+/// `nop`.
+OP_NOP = 69;
+
+// --- 4. Canonical Instruction Struct & Constructors ---
+
+/// Canonical decoded/encodable x86-64 machine instruction.
+///
+/// ## Fields
+/// - [op]: Opcode tag in `0..=69`.
+/// - [dst]: Destination register (`0..=15`), or memory base for stores (`0` when unused).
+/// - [src]: Source register (`0..=15`), or memory base for loads (`0` when unused).
+/// - [src2]: Second source register (`0..=15`) for VEX/EVEX or SIB index (`0` when unused).
+/// - [scale]: SIB scale shift in `0..=3` (`0` when unused).
+/// - [cc]: Condition code in `0..=15` (`0` when unused).
+/// - [disp]: Signed displacement (`disp8`/`disp32`/`rel32`, `0` when unused).
+/// - [imm]: Immediate value (`imm8`/`imm32`/`imm64`, `0` when unused).
+struct X64Inst { op: int, dst: int, src: int, src2: int, scale: int, cc: int, disp: int, imm: int }
+
+/// Constructs an [X64Inst] with all fields specified explicitly.
+///
+/// ## Params
+/// - [op]: Opcode tag.
+/// - [dst]: Destination / base register.
+/// - [src]: First source / base register.
+/// - [src2]: Second source / SIB index register.
+/// - [scale]: SIB scale shift (`0..=3`).
+/// - [cc]: Condition code (`0..=15`).
+/// - [disp]: Signed displacement.
+/// - [imm]: Immediate value.
+///
+/// ## Returns
+/// Populated [X64Inst].
+mk_inst(
+  op: int,
+  dst: int,
+  src: int,
+  src2: int,
+  scale: int,
+  cc: int,
+  disp: int,
+  imm: int,
+) -> X64Inst = X64Inst(op:, dst:, src:, src2:, scale:, cc:, disp:, imm:);
+
+/// Constructs a 2-operand register-register [X64Inst].
+///
+/// ## Params
+/// - [op]: Opcode tag.
+/// - [dst]: Destination register (`0..=15`).
+/// - [src]: Source register (`0..=15`).
+///
+/// ## Returns
+/// Populated [X64Inst].
+inst_rr(op: int, dst: int, src: int) -> X64Inst = X64Inst(
+  op:,
+  dst:,
+  src:,
+  src2: 0,
+  scale: 0,
+  cc: 0,
+  disp: 0,
+  imm: 0,
+);
+
+/// Constructs a register-immediate [X64Inst].
+///
+/// ## Params
+/// - [op]: Opcode tag.
+/// - [dst]: Target register (`0..=15`).
+/// - [imm]: Immediate operand.
+///
+/// ## Returns
+/// Populated [X64Inst].
+inst_ri(op: int, dst: int, imm: int) -> X64Inst = X64Inst(
+  op:,
+  dst:,
+  src: 0,
+  src2: 0,
+  scale: 0,
+  cc: 0,
+  disp: 0,
+  imm:,
+);
+
+/// Constructs a zero-operand [X64Inst] (`cqo`, `ret`, `ud2`, `nop`).
+///
+/// ## Params
+/// - [op]: Opcode tag.
+///
+/// ## Returns
+/// Populated [X64Inst].
+inst_zero(op: int) -> X64Inst = X64Inst(op:, dst: 0, src: 0, src2: 0, scale: 0, cc: 0, disp: 0, imm: 0);
+
+/// Constructs a memory `[base + disp]` load/store/lea [X64Inst].
+///
+/// ## Params
+/// - [op]: Opcode tag.
+/// - [dst]: Destination register (or base for stores).
+/// - [src]: Base register (or value for stores).
+/// - [disp]: Signed byte displacement.
+///
+/// ## Returns
+/// Populated [X64Inst].
+inst_mem(op: int, dst: int, src: int, disp: int) -> X64Inst = X64Inst(
+  op:,
+  dst:,
+  src:,
+  src2: 0,
+  scale: 0,
+  cc: 0,
+  disp:,
+  imm: 0,
+);
+
+/// Checks exact structural equality of two [X64Inst] values.
+///
+/// ## Params
+/// - [a]: First instruction.
+/// - [b]: Second instruction.
+///
+/// ## Returns
+/// `true` iff every field of [a] equals the corresponding field of [b].
+x64_inst_eq(a: X64Inst, b: X64Inst) -> bool = a.op == b.op
+  && a.dst == b.dst
+  && a.src == b.src
+  && a.src2 == b.src2
+  && a.scale == b.scale
+  && a.cc == b.cc
+  && a.disp == b.disp
+  && a.imm == b.imm;

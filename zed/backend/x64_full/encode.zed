@@ -1,0 +1,275 @@
+//! Algorithmic computed x86-64 machine-code encoder (`NoCompiler`-style, `docs/FUTURE_TODO.md §2`).
+//!
+//! Computes REX (`W/R/X/B`), ModRM, SIB, and canonical shortest `disp8`/`disp32` / `imm8`/`imm32` directly
+//! from operand widths and register indices — zero hardcoded per-opcode REX tables. Delegates SSE2/VEX/EVEX
+//! encoding to `encode_simd.zed`. Pure module (`PortCaps = []`).
+
+import bytes_util.{fits_i32, fits_i8, push_u32, push_u64};
+
+import encode_simd.{calc_modrm_rr, emit_modrm_mem, enc_simd_ext, enc_sse2, push_opt_rex, reg_ok};
+
+import inst.{
+  OP_ADDSD,
+  OP_ADD_RI,
+  OP_ADD_RR,
+  OP_AND_RI,
+  OP_AND_RR,
+  OP_CALL_REG,
+  OP_CALL_REL32,
+  OP_CMOVCC,
+  OP_CMP_RI,
+  OP_CMP_RR,
+  OP_CQO,
+  OP_IDIV_R,
+  OP_IMUL_RR,
+  OP_JCC_REL32,
+  OP_JMP_REG,
+  OP_JMP_REL32,
+  OP_LEA_MEM,
+  OP_LEA_RIP,
+  OP_LOAD_MEM,
+  OP_LOAD_SIB,
+  OP_MOVABS,
+  OP_MOVZX_R64_R8,
+  OP_MOV_EAX_IMM32,
+  OP_MOV_RI32,
+  OP_MOV_RR,
+  OP_NEG_R,
+  OP_NOP,
+  OP_OR_RR,
+  OP_POPCNT,
+  OP_POP_R,
+  OP_PUSH_R,
+  OP_RET,
+  OP_SAR_CL,
+  OP_SAR_RI,
+  OP_SETCC,
+  OP_SHL_CL,
+  OP_SHL_RI,
+  OP_SHR_CL,
+  OP_SHR_RI,
+  OP_STORE_MEM,
+  OP_STORE_ZERO_MEM,
+  OP_SUB_RI,
+  OP_SUB_RR,
+  OP_TEST_RR,
+  OP_UD2,
+  OP_VPDPBUSD_ZMM,
+  OP_XORPD,
+  OP_XOR_RI,
+  OP_XOR_RR,
+  X64Inst,
+};
+
+local emit_modrm_sib(buf: [int], reg: int, base: int, index: int, scale: int, disp: int) -> [int] {
+  reg3 = bitAnd(reg, 7);
+  base3 = bitAnd(base, 7);
+  idx3 = bitAnd(index, 7);
+  sib = scale * 64 + idx3 * 8 + base3;
+  if disp == 0 && base3 != 5 { buf.push(reg3 * 8 + 4).push(sib) } else if fits_i8(disp) {
+    buf.push(64 + reg3 * 8 + 4).push(sib).push(bitAnd(disp, 255))
+  } else { push_u32(buf.push(128 + reg3 * 8 + 4).push(sib), disp) }
+}
+
+local enc_gpr_rr(buf: [int], i: X64Inst) -> [int] | #invalidInst {
+  if !reg_ok(i.dst) || !reg_ok(i.src) { #invalidInst } else if i.op == OP_IMUL_RR {
+    push_opt_rex(buf, 1, i.dst, 0, i.src, true).push(15).push(175).push(calc_modrm_rr(i.dst, i.src))
+  } else {
+    opc = if i.op == OP_ADD_RR then 1 else if i.op == OP_SUB_RR then 41 else if i.op
+      == OP_AND_RR then 33 else if i.op == OP_OR_RR then 9 else if i.op == OP_XOR_RR then 49 else if i.op
+      == OP_CMP_RR then 57 else if i.op == OP_TEST_RR then 133 else 137;
+    push_opt_rex(buf, 1, i.src, 0, i.dst, true).push(opc).push(calc_modrm_rr(i.src, i.dst))
+  }
+}
+
+local enc_gpr_ri(buf: [int], i: X64Inst) -> [int] | #invalidInst {
+  if !reg_ok(i.dst) || !fits_i32(i.imm) { #invalidInst } else {
+    ext = if i.op == OP_ADD_RI then 0 else if i.op == OP_SUB_RI then 5 else if i.op
+      == OP_CMP_RI then 7 else if i.op == OP_AND_RI then 4 else 6;
+    b0 = push_opt_rex(buf, 1, 0, 0, i.dst, true);
+    if fits_i8(i.imm) { b0.push(131).push(calc_modrm_rr(ext, i.dst)).push(bitAnd(i.imm, 255)) } else {
+      push_u32(b0.push(129).push(calc_modrm_rr(ext, i.dst)), i.imm)
+    }
+  }
+}
+
+local enc_gpr_unary_shift(buf: [int], i: X64Inst) -> [int] | #invalidInst {
+  op = i.op;
+  if op == OP_CQO { buf.push(72).push(153) } else if op == OP_NEG_R {
+    if !reg_ok(i.dst) then #invalidInst else push_opt_rex(buf, 1, 0, 0, i.dst, true)
+      .push(247)
+      .push(calc_modrm_rr(3, i.dst))
+  } else if op == OP_IDIV_R {
+    if !reg_ok(i.src) then #invalidInst else push_opt_rex(buf, 1, 0, 0, i.src, true)
+      .push(247)
+      .push(calc_modrm_rr(7, i.src))
+  } else if op >= OP_SHL_CL && op <= OP_SHR_CL {
+    ext = if op == OP_SHL_CL then 4 else if op == OP_SAR_CL then 7 else 5;
+    if !reg_ok(i.dst) then #invalidInst else push_opt_rex(buf, 1, 0, 0, i.dst, true)
+      .push(211)
+      .push(calc_modrm_rr(ext, i.dst))
+  } else if op >= OP_SHL_RI && op <= OP_SHR_RI {
+    ext = if op == OP_SHL_RI then 4 else if op == OP_SAR_RI then 7 else 5;
+    if !reg_ok(i.dst) || i.imm < 0 || i.imm > 63 then #invalidInst else push_opt_rex(
+      buf,
+      1,
+      0,
+      0,
+      i.dst,
+      true,
+    )
+      .push(193)
+      .push(calc_modrm_rr(ext, i.dst))
+      .push(i.imm)
+  } else { #invalidInst }
+}
+
+local enc_gpr_mov_cond(buf: [int], i: X64Inst) -> [int] | #invalidInst {
+  op = i.op;
+  if op == OP_MOVABS {
+    if !reg_ok(i.dst) then #invalidInst else push_u64(
+      push_opt_rex(buf, 1, 0, 0, i.dst, true).push(184 + bitAnd(i.dst, 7)),
+      i.imm,
+    )
+  } else if op == OP_MOV_RI32 {
+    if !reg_ok(i.dst) || !fits_i32(i.imm) then #invalidInst else push_u32(
+      push_opt_rex(buf, 1, 0, 0, i.dst, true).push(199).push(calc_modrm_rr(0, i.dst)),
+      i.imm,
+    )
+  } else if op == OP_MOV_EAX_IMM32 {
+    if i.dst != 0 || !fits_i32(i.imm) then #invalidInst else push_u32(buf.push(184), i.imm)
+  } else if op == OP_SETCC {
+    if !reg_ok(i.dst) || i.cc < 0 || i.cc > 15 then #invalidInst else push_opt_rex(
+      buf,
+      0,
+      0,
+      0,
+      i.dst,
+      i.dst >= 4,
+    )
+      .push(15)
+      .push(144 + i.cc)
+      .push(calc_modrm_rr(0, i.dst))
+  } else if op == OP_MOVZX_R64_R8 {
+    if !reg_ok(i.dst) || !reg_ok(i.src) then #invalidInst else push_opt_rex(buf, 1, i.dst, 0, i.src, true)
+      .push(15)
+      .push(182)
+      .push(calc_modrm_rr(i.dst, i.src))
+  } else if op == OP_CMOVCC {
+    if !reg_ok(i.dst) || !reg_ok(i.src) || i.cc < 0 || i.cc > 15 then #invalidInst else push_opt_rex(
+      buf,
+      1,
+      i.dst,
+      0,
+      i.src,
+      true,
+    )
+      .push(15)
+      .push(64 + i.cc)
+      .push(calc_modrm_rr(i.dst, i.src))
+  } else { #invalidInst }
+}
+
+local enc_mem_ops(buf: [int], i: X64Inst) -> [int] | #invalidInst {
+  op = i.op;
+  if op == OP_PUSH_R {
+    if !reg_ok(i.src) then #invalidInst else push_opt_rex(buf, 0, 0, 0, i.src, false).push(
+      80 + bitAnd(i.src, 7),
+    )
+  } else if op == OP_POP_R {
+    if !reg_ok(i.dst) then #invalidInst else push_opt_rex(buf, 0, 0, 0, i.dst, false).push(
+      88 + bitAnd(i.dst, 7),
+    )
+  } else if op == OP_LOAD_MEM || op == OP_LEA_MEM {
+    opc = if op == OP_LOAD_MEM then 139 else 141;
+    if !reg_ok(i.dst) || !reg_ok(i.src) || !fits_i32(i.disp) then #invalidInst else emit_modrm_mem(
+      push_opt_rex(buf, 1, i.dst, 0, i.src, true).push(opc),
+      i.dst,
+      i.src,
+      i.disp,
+    )
+  } else if op == OP_STORE_MEM {
+    if !reg_ok(i.dst) || !reg_ok(i.src) || !fits_i32(i.disp) then #invalidInst else emit_modrm_mem(
+      push_opt_rex(buf, 1, i.src, 0, i.dst, true).push(137),
+      i.src,
+      i.dst,
+      i.disp,
+    )
+  } else if op == OP_STORE_ZERO_MEM {
+    if !reg_ok(i.dst) || !fits_i32(i.disp) then #invalidInst else push_u32(
+      emit_modrm_mem(push_opt_rex(buf, 1, 0, 0, i.dst, true).push(199), 0, i.dst, i.disp),
+      0,
+    )
+  } else if op == OP_LEA_RIP {
+    if !reg_ok(i.dst) || !fits_i32(i.disp) then #invalidInst else push_u32(
+      push_opt_rex(buf, 1, i.dst, 0, 0, true).push(141).push(bitAnd(i.dst, 7) * 8 + 5),
+      i.disp,
+    )
+  } else if op == OP_LOAD_SIB {
+    bad = !reg_ok(i.dst)
+      || !reg_ok(i.src)
+      || !reg_ok(i.src2)
+      || i.src2 == 4
+      || i.scale < 0
+      || i.scale > 3
+      || !fits_i32(i.disp);
+    if bad then #invalidInst else emit_modrm_sib(
+      push_opt_rex(buf, 1, i.dst, i.src2, i.src, true).push(139),
+      i.dst,
+      i.src,
+      i.src2,
+      i.scale,
+      i.disp,
+    )
+  } else { #invalidInst }
+}
+
+local enc_ctrl_ops(buf: [int], i: X64Inst) -> [int] | #invalidInst {
+  op = i.op;
+  if op == OP_JMP_REL32 {
+    if !fits_i32(i.disp) then #invalidInst else push_u32(buf.push(233), i.disp)
+  } else if op == OP_JCC_REL32 {
+    if i.cc < 0 || i.cc > 15 || !fits_i32(i.disp) then #invalidInst else push_u32(
+      buf.push(15).push(128 + i.cc),
+      i.disp,
+    )
+  } else if op == OP_CALL_REL32 {
+    if !fits_i32(i.disp) then #invalidInst else push_u32(buf.push(232), i.disp)
+  } else if op == OP_CALL_REG || op == OP_JMP_REG {
+    ext = if op == OP_CALL_REG then 2 else 4;
+    if !reg_ok(i.src) then #invalidInst else push_opt_rex(buf, 0, 0, 0, i.src, false)
+      .push(255)
+      .push(calc_modrm_rr(ext, i.src))
+  } else if op == OP_RET { buf.push(195) } else if op == OP_UD2 { buf.push(15).push(11) } else if op
+    == OP_NOP { buf.push(144) } else { #invalidInst }
+}
+
+/// Appends the canonical shortest x86-64 byte encoding of [inst] onto [buf].
+///
+/// ## Params
+/// - [buf]: Owned output byte buffer.
+/// - [inst]: Instruction to encode.
+///
+/// ## Returns
+/// Extended byte buffer, or `#invalidInst` on invalid opcode/operand/range.
+encode_inst_into(buf: [int], inst: X64Inst) -> [int] | #invalidInst {
+  op = inst.op;
+  if op >= OP_ADD_RR && op <= OP_MOV_RR { enc_gpr_rr(buf, inst) } else if op >= OP_ADD_RI && op <= OP_XOR_RI {
+    enc_gpr_ri(buf, inst)
+  } else if op >= OP_NEG_R && op <= OP_SHR_RI { enc_gpr_unary_shift(buf, inst) } else if op >= OP_MOVABS
+    && op <= OP_CMOVCC { enc_gpr_mov_cond(buf, inst) } else if op >= OP_PUSH_R && op <= OP_LOAD_SIB {
+    enc_mem_ops(buf, inst)
+  } else if op >= OP_ADDSD && op <= OP_XORPD { enc_sse2(buf, inst) } else if op >= OP_POPCNT
+    && op <= OP_VPDPBUSD_ZMM { enc_simd_ext(buf, inst) } else if op >= OP_JMP_REL32 && op <= OP_NOP {
+    enc_ctrl_ops(buf, inst)
+  } else { #invalidInst }
+}
+
+/// Encodes a single `X64Inst` into a fresh canonical byte array.
+///
+/// ## Params
+/// - [inst]: Instruction to encode.
+///
+/// ## Returns
+/// Encoded machine bytes, or `#invalidInst` on invalid operands.
+encode_inst(inst: X64Inst) -> [int] | #invalidInst = encode_inst_into([], inst);

@@ -1,0 +1,265 @@
+//! Canonical 70-opcode instruction showcase and `decode(encode(inst)) == inst` round-trip self-test for
+//! `zed/backend/x64_full/` (`docs/FUTURE_TODO.md §2`).
+//!
+//! Pure module (`PortCaps = []`). Exercises all 70 opcodes (`0..=69`), extended registers (`r8..r15`,
+//! `xmm8..xmm15`), `rsp`/`rbp`/`r12`/`r13` ModRM/SIB encodings, shortest `disp8`/`disp32`, 2/3-byte VEX
+//! (`AVX`/`FMA`), and 4-byte EVEX (`AVX512VL`/`VBMI`/`GFNI`/`VNNI`).
+
+import decode.{decode_inst, decode_stream};
+
+import encode.{encode_inst, encode_inst_into};
+
+import inst.{
+  CC_E,
+  CC_G,
+  CC_L,
+  CC_NE,
+  OP_ADDSD,
+  OP_ADD_RI,
+  OP_ADD_RR,
+  OP_AND_RI,
+  OP_AND_RR,
+  OP_CALL_REG,
+  OP_CALL_REL32,
+  OP_CMOVCC,
+  OP_CMP_RI,
+  OP_CMP_RR,
+  OP_CQO,
+  OP_CVTSI2SD,
+  OP_CVTTSD2SI,
+  OP_DIVSD,
+  OP_IDIV_R,
+  OP_IMUL_RR,
+  OP_JCC_REL32,
+  OP_JMP_REG,
+  OP_JMP_REL32,
+  OP_LEA_MEM,
+  OP_LEA_RIP,
+  OP_LOAD_MEM,
+  OP_LOAD_SIB,
+  OP_LZCNT,
+  OP_MOVABS,
+  OP_MOVQ_GPR_XMM,
+  OP_MOVQ_XMM_GPR,
+  OP_MOVSD_LOAD,
+  OP_MOVSD_RIP,
+  OP_MOVSD_RR,
+  OP_MOVSD_STORE,
+  OP_MOVZX_R64_R8,
+  OP_MOV_EAX_IMM32,
+  OP_MOV_RI32,
+  OP_MOV_RR,
+  OP_MULSD,
+  OP_NEG_R,
+  OP_NOP,
+  OP_OR_RR,
+  OP_PCLMULQDQ,
+  OP_POPCNT,
+  OP_POP_R,
+  OP_PSHUFB,
+  OP_PUSH_R,
+  OP_RET,
+  OP_SAR_CL,
+  OP_SAR_RI,
+  OP_SETCC,
+  OP_SHL_CL,
+  OP_SHL_RI,
+  OP_SHR_CL,
+  OP_SHR_RI,
+  OP_SQRTSD,
+  OP_STORE_MEM,
+  OP_STORE_ZERO_MEM,
+  OP_SUBSD,
+  OP_SUB_RI,
+  OP_SUB_RR,
+  OP_TEST_RR,
+  OP_TZCNT,
+  OP_UCOMISD,
+  OP_UD2,
+  OP_VFMADD213SD,
+  OP_VGF2P8AFFINEQB,
+  OP_VPDPBUSD_ZMM,
+  OP_VPERMB,
+  OP_VXORPD,
+  OP_XORPD,
+  OP_XOR_RI,
+  OP_XOR_RR,
+  X64Inst,
+  inst_mem,
+  inst_ri,
+  inst_rr,
+  inst_zero,
+  mk_inst,
+  x64_inst_eq,
+};
+
+/// Checks canonical round-trip `decode_inst(encode_inst(inst), 0) == (inst, len)` for one instruction.
+///
+/// ## Params
+/// - [inst]: Instruction to round-trip test.
+///
+/// ## Returns
+/// `true` iff encoding succeeds and decoding consumes all bytes yielding an identical `X64Inst`.
+check_inst_roundtrip(inst: X64Inst) -> bool = match encode_inst(inst) {
+  #invalidInst -> false,
+  bytes -> match decode_inst(bytes, 0) {
+    #decodeError -> false,
+    dec -> dec.next_off == bytes.len && x64_inst_eq(dec.inst, inst),
+  },
+};
+
+/// Returns canonical GPR ALU, shift, conditional, stack, and memory/SIB instruction samples.
+local gpr_mem_samples() -> [X64Inst] = [
+  inst_rr(OP_ADD_RR, 0, 10),
+  inst_rr(OP_SUB_RR, 12, 3),
+  inst_rr(OP_IMUL_RR, 15, 7),
+  inst_rr(OP_AND_RR, 6, 14),
+  inst_rr(OP_OR_RR, 8, 9),
+  inst_rr(OP_XOR_RR, 11, 11),
+  inst_rr(OP_CMP_RR, 7, 13),
+  inst_rr(OP_TEST_RR, 10, 10),
+  inst_rr(OP_MOV_RR, 5, 4),
+  inst_ri(OP_ADD_RI, 4, 32),
+  inst_ri(OP_SUB_RI, 4, 256),
+  inst_ri(OP_CMP_RI, 10, -1),
+  inst_ri(OP_AND_RI, 0, 1023),
+  inst_ri(OP_XOR_RI, 9, -42),
+  mk_inst(OP_NEG_R, 14, 0, 0, 0, 0, 0, 0),
+  inst_zero(OP_CQO),
+  mk_inst(OP_IDIV_R, 0, 10, 0, 0, 0, 0, 0),
+  mk_inst(OP_SHL_CL, 0, 0, 0, 0, 0, 0, 0),
+  mk_inst(OP_SAR_CL, 12, 0, 0, 0, 0, 0, 0),
+  mk_inst(OP_SHR_CL, 7, 0, 0, 0, 0, 0, 0),
+  inst_ri(OP_SHL_RI, 3, 5),
+  inst_ri(OP_SAR_RI, 11, 13),
+  inst_ri(OP_SHR_RI, 8, 63),
+  inst_ri(OP_MOVABS, 11, 1234567890123456789),
+  inst_ri(OP_MOV_RI32, 13, -777777),
+  inst_ri(OP_MOV_EAX_IMM32, 0, 101),
+  mk_inst(OP_SETCC, 0, 0, 0, 0, CC_E, 0, 0),
+  mk_inst(OP_SETCC, 7, 0, 0, 0, CC_L, 0, 0),
+  mk_inst(OP_SETCC, 12, 0, 0, 0, CC_G, 0, 0),
+  inst_rr(OP_MOVZX_R64_R8, 0, 7),
+  mk_inst(OP_CMOVCC, 0, 11, 0, 0, CC_NE, 0, 0),
+  mk_inst(OP_PUSH_R, 0, 5, 0, 0, 0, 0, 0),
+  mk_inst(OP_PUSH_R, 0, 12, 0, 0, 0, 0, 0),
+  mk_inst(OP_POP_R, 3, 0, 0, 0, 0, 0, 0),
+  mk_inst(OP_POP_R, 15, 0, 0, 0, 0, 0, 0),
+  inst_mem(OP_LOAD_MEM, 0, 5, -16),
+  inst_mem(OP_LOAD_MEM, 10, 4, 0),
+  inst_mem(OP_LOAD_MEM, 14, 12, 300),
+  inst_mem(OP_LOAD_MEM, 1, 13, 0),
+  inst_mem(OP_STORE_MEM, 5, 11, -24),
+  inst_mem(OP_STORE_MEM, 4, 7, 16),
+  inst_mem(OP_STORE_ZERO_MEM, 5, 0, -32),
+  inst_mem(OP_LEA_MEM, 7, 5, -128),
+  inst_mem(OP_LEA_RIP, 10, 0, 64),
+  mk_inst(OP_LOAD_SIB, 0, 10, 11, 3, 0, 0, 0),
+  mk_inst(OP_LOAD_SIB, 14, 13, 12, 2, 0, 16, 0),
+];
+
+/// Returns canonical SSE2, `v2+`/`v3+`/`v4+` SIMD/VEX/EVEX, and control-flow instruction samples.
+local simd_ctrl_samples() -> [X64Inst] = [
+  inst_rr(OP_ADDSD, 0, 14),
+  inst_rr(OP_SUBSD, 15, 1),
+  inst_rr(OP_MULSD, 2, 3),
+  inst_rr(OP_DIVSD, 13, 14),
+  inst_rr(OP_SQRTSD, 0, 15),
+  inst_rr(OP_UCOMISD, 14, 15),
+  inst_rr(OP_CVTSI2SD, 14, 10),
+  inst_rr(OP_CVTTSD2SI, 0, 14),
+  inst_rr(OP_MOVQ_XMM_GPR, 14, 10),
+  inst_rr(OP_MOVQ_GPR_XMM, 0, 14),
+  inst_rr(OP_MOVSD_RR, 15, 0),
+  inst_mem(OP_MOVSD_LOAD, 14, 5, -40),
+  inst_mem(OP_MOVSD_STORE, 4, 14, 8),
+  inst_mem(OP_MOVSD_RIP, 14, 0, 128),
+  inst_rr(OP_XORPD, 15, 15),
+  inst_rr(OP_POPCNT, 0, 10),
+  inst_rr(OP_LZCNT, 11, 7),
+  inst_rr(OP_TZCNT, 12, 13),
+  mk_inst(OP_PCLMULQDQ, 1, 10, 0, 0, 0, 0, 17),
+  inst_rr(OP_PSHUFB, 2, 9),
+  mk_inst(OP_VXORPD, 1, 2, 3, 0, 0, 0, 0),
+  mk_inst(OP_VXORPD, 10, 11, 12, 0, 0, 0, 0),
+  mk_inst(OP_VFMADD213SD, 13, 14, 15, 0, 0, 0, 0),
+  mk_inst(OP_VGF2P8AFFINEQB, 1, 2, 9, 0, 0, 0, 27),
+  mk_inst(OP_VPERMB, 3, 4, 11, 0, 0, 0, 0),
+  mk_inst(OP_VPDPBUSD_ZMM, 5, 6, 12, 0, 0, 0, 0),
+  mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 24, 0),
+  mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, -12, 0),
+  mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, -4, 0),
+  mk_inst(OP_CALL_REG, 0, 11, 0, 0, 0, 0, 0),
+  mk_inst(OP_JMP_REG, 0, 11, 0, 0, 0, 0, 0),
+  inst_zero(OP_RET),
+  inst_zero(OP_UD2),
+  inst_zero(OP_NOP),
+];
+
+/// Returns 80 canonical instructions covering all 70 opcodes (`0..=69`) and edge-case registers.
+///
+/// ## Returns
+/// Array of canonical `X64Inst`s exercising every encoder and decoder path.
+all_opcode_samples() -> [X64Inst] {
+  tail = simd_ctrl_samples();
+  empty = inst_zero(OP_NOP);
+  loop i {
+    initial .out = gpr_mem_samples();
+    while i < tail.len;
+    out' = out.push(tail[i] else #outOfBounds -> empty);
+  }.out
+}
+
+/// Verifies `decode(encode(inst)) == inst` across all 80 canonical samples in [all_opcode_samples].
+///
+/// ## Returns
+/// Number of passing instructions (`80` on 100% round-trip bijectivity).
+verify_all_opcodes_roundtrip() -> int {
+  samples = all_opcode_samples();
+  empty = inst_zero(OP_NOP);
+  loop i {
+    initial .passed = 0;
+    while i < samples.len;
+    inst = samples[i] else #outOfBounds -> empty;
+    if check_inst_roundtrip(inst) {
+      passed' = passed + 1;
+    };
+  }.passed
+}
+
+/// Encodes all 80 canonical showcase instructions consecutively into one flat byte buffer.
+///
+/// ## Returns
+/// Concatenated encoded bytes for external `llvm-mc` / `objdump` and single-bit-flip testing.
+encode_all_opcode_samples() -> [int] {
+  samples = all_opcode_samples();
+  empty = inst_zero(OP_NOP);
+  loop i {
+    initial .b: [int] = [];
+    while i < samples.len;
+    inst = samples[i] else #outOfBounds -> empty;
+    b' = encode_inst_into(b, inst) else #invalidInst -> b;
+  }.b
+}
+
+/// `O(N)` encode + decode round-trip benchmark over [n] diverse canonical instructions.
+///
+/// ## Params
+/// - [n]: Number of instructions to encode and decode.
+///
+/// ## Returns
+/// Total decoded instruction count (`== n` on full round-trip match, else `-1`).
+bench_encode_decode(n: int) -> int {
+  samples = all_opcode_samples();
+  slen = samples.len;
+  empty = inst_zero(OP_NOP);
+  if slen <= 0 { -1 } else {
+    buf = loop i {
+      initial .b: [int] = [];
+      while i < n;
+      inst = samples[i mod slen] else #outOfBounds -> empty;
+      b' = encode_inst_into(b, inst) else #invalidInst -> b;
+    }.b;
+    match decode_stream(buf) { #decodeError -> -1, decoded -> if decoded.len == n then decoded.len else -1 }
+  }
+}

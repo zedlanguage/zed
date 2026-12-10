@@ -1,0 +1,300 @@
+//! End-to-end Pure-Zed x86-64 native backend driver, CFG scaling workload, and 4-way differential parity
+//! self-check entrypoint (`zed/backend/x64_full/`).
+//!
+//! Pure module (`PortCaps = []`). Composes `isa_tiers`, `samples`, `ir`, `regalloc`, `lower`, `elf64`, and
+//! `mop_verify` into one self-certifying native codegen pipeline.
+
+import bytes_util.{gi};
+
+import elf64.{Elf64Input, compose_units, elf64_emit_object};
+
+import inst.{CC_G};
+
+import ir.{
+  IR_ADD,
+  IR_BLOCK_PARAM,
+  IR_BR_IF,
+  IR_CMP,
+  IR_CONST_I64,
+  IR_JMP,
+  IR_PARAM,
+  IR_RET,
+  IR_SELECT,
+  IR_SUB,
+  IR_WIPE,
+  IrFunc,
+  TY_I64,
+};
+
+import ir_validate.{ir_build_block_map, ir_validate};
+
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK, TIER_V4_PLUS_MASK, isa_o1_tier_doit_probe};
+
+import lower.{UnitImage, lower_plan};
+
+import mop_verify.{VerifyReport, verify_machine_code};
+
+import regalloc.{regalloc_fn};
+
+import samples.{verify_all_opcodes_roundtrip};
+
+// --- 1. Certified Compile-and-Verify Wrapper ---
+
+/// Compiles one complete Low-ZIR CFG [fn] into a Patchable `UnitImage` via validation, `O(n log n)` linear
+/// scan register allocation, 2-pass instruction selection, and intra-function branch label patching.
+///
+/// ## Params
+/// - [fn]: Low-ZIR CFG function.
+/// - [max_callee]: Callee-saved GPR cap (`0..=5`).
+/// - [max_caller]: Caller-saved GPR cap (`0..=4`).
+/// - [max_xmm]: XMM register cap (`0..=13`).
+///
+/// ## Returns
+/// Emitted Patchable `UnitImage` or fail-closed `#invalidIr` / `#cryptoViolation`.
+compile_ir_func(fn: IrFunc, max_callee: int, max_caller: int, max_xmm: int) -> UnitImage
+  | #invalidIr
+  | #cryptoViolation {
+  match ir_validate(fn) {
+    #invalidIr -> #invalidIr,
+    #cryptoViolation -> #cryptoViolation,
+    _taint -> match ir_build_block_map(fn) {
+      #invalidIr -> #invalidIr,
+      vblk -> lower_plan(fn, vblk, regalloc_fn(fn, vblk, max_callee, max_caller, max_xmm)),
+    },
+  }
+}
+
+/// Certified result combining a Patchable `UnitImage` with its decoded-byte `VerifyReport`.
+///
+/// ## Fields
+/// - [unit]: Emitted Patchable `UnitImage`.
+/// - [report]: Independent post-decode `Meets` + `@cryptosafe` CT `VerifyReport`.
+struct CertifiedUnit { unit: UnitImage, report: VerifyReport }
+
+/// Compiles [fn] and immediately re-verifies the emitted `.text` bytes via `mop_verify`.
+///
+/// ## Params
+/// - [fn]: Low-ZIR CFG function.
+/// - [max_callee]: Callee-saved GPR cap (`0..=5`).
+/// - [max_caller]: Caller-saved GPR cap (`0..=4`).
+/// - [max_xmm]: XMM register cap (`0..=13`).
+/// - [init_sec_gpr]: 16-bit incoming `#secret` GPR bitmask for `mop_verify`.
+/// - [init_sec_xmm]: 16-bit incoming `#secret` XMM bitmask for `mop_verify`.
+///
+/// ## Returns
+/// [CertifiedUnit] or fail-closed error atom.
+compile_and_verify_fn(
+  fn: IrFunc,
+  max_callee: int,
+  max_caller: int,
+  max_xmm: int,
+  init_sec_gpr: int,
+  init_sec_xmm: int,
+) -> CertifiedUnit
+  | #invalidIr
+  | #cryptoViolation
+  | #decodeError
+  | #isaViolation
+  | #meetsViolation
+  | #ctViolation {
+  match compile_ir_func(fn, max_callee, max_caller, max_xmm) {
+    #invalidIr -> #invalidIr,
+    #cryptoViolation -> #cryptoViolation,
+    unit -> match verify_machine_code(
+      unit.code,
+      unit.reloc_offs,
+      unit.host_features,
+      unit.cryptosafe,
+      init_sec_gpr,
+      init_sec_xmm,
+    ) {
+      #decodeError -> #decodeError,
+      #isaViolation -> #isaViolation,
+      #meetsViolation -> #meetsViolation,
+      #ctViolation -> #ctViolation,
+      report -> CertifiedUnit(unit:, report:),
+    },
+  }
+}
+
+// --- 2. Multi-Block CFG Hardware-PMU Scaling Workload (`1x -> 8x`) ---
+
+/// Builds a synthetic `n`-block CFG (`n >= 4`) with block-parameter phi moves and ALU ops for `O(n log n)`
+/// regalloc + lowering + `mop_verify` + ELF64 PMU scaling benchmarks.
+local build_scaling_cfg(n_blocks: int) -> IrFunc {
+  nb = if n_blocks < 4 then 4 else n_blocks;
+  st = loop b {
+    initial .bs: [int] = [];
+    initial .bl: [int] = [];
+    initial .ops: [int] = [];
+    initial .tys: [int] = [];
+    initial .a0: [int] = [];
+    initial .a1: [int] = [];
+    initial .a2: [int] = [];
+    initial .imm: [int] = [];
+    initial .sec: [int] = [];
+    initial .pd: [int] = [];
+    initial .ps: [int] = [];
+    while b < nb;
+    base = ops.len;
+    if b == 0 {
+      bs' = bs.push(base);
+      bl' = bl.push(4);
+      ops' = ops.push(IR_PARAM).push(IR_PARAM).push(IR_ADD).push(IR_JMP);
+      tys' = tys.push(TY_I64).push(TY_I64).push(TY_I64).push(TY_I64);
+      a0' = a0.push(0).push(0).push(0).push(1);
+      a1' = a1.push(0).push(0).push(1).push(pd.len);
+      a2' = a2.push(0).push(0).push(0).push(1);
+      imm' = imm.push(0).push(1).push(0).push(0);
+      sec' = sec.push(0).push(0).push(0).push(0);
+      pd' = pd.push(4);
+      ps' = ps.push(2);
+    } else if b + 1 < nb {
+      nxt_bp = base + 4;
+      bs' = bs.push(base);
+      bl' = bl.push(4);
+      alu = if bitAnd(b, 1) == 0 then IR_ADD else IR_SUB;
+      ops' = ops.push(IR_BLOCK_PARAM).push(alu).push(IR_CMP).push(IR_JMP);
+      tys' = tys.push(TY_I64).push(TY_I64).push(TY_I64).push(TY_I64);
+      a0' = a0.push(0).push(base).push(base + 1).push(b + 1);
+      a1' = a1.push(0).push(1).push(0).push(pd.len);
+      a2' = a2.push(0).push(0).push(CC_G).push(1);
+      imm' = imm.push(0).push(0).push(0).push(0);
+      sec' = sec.push(0).push(0).push(0).push(0);
+      pd' = pd.push(nxt_bp);
+      ps' = ps.push(base + 1);
+    } else {
+      bs' = bs.push(base);
+      bl' = bl.push(2);
+      ops' = ops.push(IR_BLOCK_PARAM).push(IR_RET);
+      tys' = tys.push(TY_I64).push(TY_I64);
+      a0' = a0.push(0).push(base);
+      a1' = a1.push(0).push(0);
+      a2' = a2.push(0).push(0);
+      imm' = imm.push(0).push(0);
+      sec' = sec.push(0).push(0);
+    };
+  };
+  IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: nb,
+    block_start: st.bs,
+    block_len: st.bl,
+    ops: st.ops,
+    types: st.tys,
+    a0: st.a0,
+    a1: st.a1,
+    a2: st.a2,
+    imm: st.imm,
+    secret: st.sec,
+    call_args: [],
+    phi_dsts: st.pd,
+    phi_srcs: st.ps,
+  )
+}
+
+/// Runs `O(n log n)` CFG regalloc + lowering + `mop_verify` + ELF64 `.o` emission over [n] blocks.
+///
+/// ## Params
+/// - [n]: Basic block count (`>= 4`).
+///
+/// ## Returns
+/// Emitted ELF64 `.o` byte length on full verification, or negative error code on failure.
+bench_cfg_compile_elf(n: int) -> int {
+  fn = build_scaling_cfg(n);
+  match compile_and_verify_fn(fn, 5, 4, 13, 0, 0) {
+    #invalidIr -> -1,
+    #cryptoViolation -> -2,
+    #decodeError -> -3,
+    #isaViolation -> -4,
+    #meetsViolation -> -5,
+    #ctViolation -> -6,
+    cert -> {
+      comp = compose_units([cert.unit]);
+      inp = Elf64Input(
+        code: comp.code,
+        rodata: [],
+        fn_offs: comp.fn_offs,
+        fn_lens: comp.fn_lens,
+        fn_names: ["zed_scale_fn"],
+        ext_names: [],
+        ro_sym_names: [],
+        ro_sym_offs: [],
+        ro_sym_lens: [],
+        reloc_offs: comp.reloc_offs,
+        reloc_kinds: comp.reloc_kinds,
+        reloc_syms: comp.reloc_syms,
+        reloc_addends: comp.reloc_addends,
+      );
+      match elf64_emit_object(inp) { #elfError -> -7, elf -> elf.len }
+    },
+  }
+}
+
+// --- 3. Self-Check Entrypoint (4-Way Differential Parity Target) ---
+
+/// Runs deterministic end-to-end self-check across 80-sample round-trip encode/decode, CFG compile+verify,
+/// `@cryptosafe` branchless `cmovne`, ELF64 emission, and ISA tier selection.
+///
+/// ## Returns
+/// Deterministic positive checksum verifying all subsystems.
+x64_full_self_check() -> int {
+  rt_ok = verify_all_opcodes_roundtrip();
+  elf_len = bench_cfg_compile_elf(8);
+  ct_fn = IrFunc(
+    cryptosafe: true,
+    host_features: TIER_V3_PLUS_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [6],
+    ops: [IR_PARAM, IR_PARAM, IR_PARAM, IR_SELECT, IR_WIPE, IR_RET],
+    types: [TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64],
+    a0: [0, 0, 0, 0, 0, 3],
+    a1: [0, 0, 0, 1, 0, 0],
+    a2: [0, 0, 0, 2, 0, 0],
+    imm: [0, 1, 2, 0, 0, 0],
+    secret: [1, 1, 1, 0, 0, 0],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+  );
+  ct_ok = match compile_and_verify_fn(ct_fn, 5, 4, 13, 196, 0) {
+    #invalidIr -> 0,
+    #cryptoViolation -> 0,
+    #decodeError -> 0,
+    #isaViolation -> 0,
+    #meetsViolation -> 0,
+    #ctViolation -> 0,
+    c -> if c.report.cmov_count == 1
+      && c.report.branch_count == 0
+      && c.report.idiv_count == 0
+      && c.report.wipe_count >= 1 then 1 else 0,
+  };
+  bad_ct = IrFunc(
+    cryptosafe: true,
+    host_features: TIER_V4_PLUS_MASK,
+    num_blocks: 2,
+    block_start: [0, 2],
+    block_len: [2, 2],
+    ops: [IR_PARAM, IR_BR_IF, IR_CONST_I64, IR_RET],
+    types: [TY_I64, TY_I64, TY_I64, TY_I64],
+    a0: [0, 0, 0, 2],
+    a1: [0, 1, 0, 0],
+    a2: [0, 1, 0, 0],
+    imm: [0, 0, 42, 0],
+    secret: [1, 0, 0, 0],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+  );
+  rej_ok = match compile_ir_func(bad_ct, 5, 4, 13) { #cryptoViolation -> 1, _ -> 0 };
+  tier_p = isa_o1_tier_doit_probe(4);
+  rt_ok * 100000 + ct_ok * 10000 + rej_ok * 1000 + (if elf_len > 256 then 100 else 0) + gi([tier_p], 0, 0)
+}
+
+/// Standalone self-check entry point for 4-way differential parity (`zed-kernel == JIT == AOT`).
+///
+/// ## Returns
+/// Deterministic self-check digest from [x64_full_self_check].
+main() -> int = x64_full_self_check();

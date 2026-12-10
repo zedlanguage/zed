@@ -1,0 +1,315 @@
+//! Flat-arena Low-ZIR CFG representation (`IrFunc`), value type tags, and opcode predicates for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Models multi-block SSA with block parameters (`Gamma` branches, `Theta`
+//! loops, `f64`, multi-function & tail calls, closures, `.rodata` LUTs, and 16-byte `Word`).
+
+// --- 1. Value Type Tags (`0..=2`) ---
+
+/// 64-bit integer / boolean / address value allocated in a GPR (`0`).
+TY_I64 = 0;
+
+/// IEEE-754 64-bit scalar floating-point value allocated in an XMM register (`1`).
+TY_F64 = 1;
+
+/// 64-bit pointer or 16-byte `Word` tag/payload half allocated in a GPR (`2`).
+TY_WORD_PTR = 2;
+
+// --- 2. Low-ZIR CFG Opcode Constants (`0..=47`) ---
+
+/// Materialize 64-bit integer constant `imm`.
+IR_CONST_I64 = 0;
+
+/// Materialize 64-bit float constant from raw IEEE-754 bits `imm`.
+IR_CONST_F64 = 1;
+
+/// Incoming SysV AMD64 function parameter index `imm` (block 0 only).
+IR_PARAM = 2;
+
+/// SSA block parameter receiving parallel-copy values on incoming `IR_JMP` edges.
+IR_BLOCK_PARAM = 3;
+
+/// Integer addition `a0 + a1`.
+IR_ADD = 4;
+
+/// Integer subtraction `a0 - a1`.
+IR_SUB = 5;
+
+/// Signed integer multiplication `a0 * a1`.
+IR_MUL = 6;
+
+/// Guarded signed integer division `a0 / a1` (rejected in `@cryptosafe`).
+IR_DIV = 7;
+
+/// Guarded signed integer remainder `a0 % a1` (rejected in `@cryptosafe`).
+IR_MOD = 8;
+
+/// Bitwise AND `a0 & a1`.
+IR_AND = 9;
+
+/// Bitwise OR `a0 | a1`.
+IR_OR = 10;
+
+/// Bitwise XOR `a0 ^ a1`.
+IR_XOR = 11;
+
+/// Two's-complement negation `-a0`.
+IR_NEG = 12;
+
+/// Logical left shift `a0 << (a1 & 63)`.
+IR_SHL = 13;
+
+/// Arithmetic right shift `a0 >>s (a1 & 63)`.
+IR_SAR = 14;
+
+/// Logical right shift `a0 >>u (a1 & 63)`.
+IR_SHR = 15;
+
+/// Integer comparison `cmp(a0, a1)` under condition code `a2` yielding `0` or `1`.
+IR_CMP = 16;
+
+/// Branchless constant-time select `a0 != 0 ? a1 : a2` (`cmovne`, DOIT-safe).
+IR_SELECT = 17;
+
+/// Scalar IEEE-754 `f64` addition `a0 + a1`.
+IR_FADD = 18;
+
+/// Scalar IEEE-754 `f64` subtraction `a0 - a1`.
+IR_FSUB = 19;
+
+/// Scalar IEEE-754 `f64` multiplication `a0 * a1`.
+IR_FMUL = 20;
+
+/// Scalar IEEE-754 `f64` division `a0 / a1`.
+IR_FDIV = 21;
+
+/// Scalar IEEE-754 `f64` square root `sqrt(a0)`.
+IR_FSQRT = 22;
+
+/// Scalar IEEE-754 `f64` comparison `ucomisd(a0, a1)` under `a2` yielding `TY_I64` `0/1`.
+IR_FCMP = 23;
+
+/// Convert signed `i64` `a0` to `f64` (`cvtsi2sd`).
+IR_I2F = 24;
+
+/// Convert `f64` `a0` to signed `i64` truncating toward zero (`cvttsd2si`).
+IR_F2I = 25;
+
+/// Fused multiply-add `a0 * a1 + a2` (`vfmadd213sd` when `AVX+FMA`, else `mulsd + addsd`).
+IR_FMA = 26;
+
+/// Hardware 64-bit population count (`popcnt`, requires `FEAT_POPCNT`).
+IR_POPCNT = 27;
+
+/// Hardware 64-bit leading zero count (`lzcnt`, requires `FEAT_LZCNT`).
+IR_LZCNT = 28;
+
+/// Hardware 64-bit trailing zero count (`tzcnt`, requires `FEAT_BMI1`).
+IR_TZCNT = 29;
+
+/// Load 64-bit integer from `[a0 + imm]`.
+IR_LOAD_I64 = 30;
+
+/// Store 64-bit integer `a1` into `[a0 + imm]` (effect-only, non-value).
+IR_STORE_I64 = 31;
+
+/// Compute RIP-relative `.rodata` pointer at offset `imm` (`R_X86_64_PC32`).
+IR_RODATA_ADDR = 32;
+
+/// Load `f64` constant from `.rodata` offset `imm` (`movsd xmm, [rip + disp32]`).
+IR_RODATA_F64 = 33;
+
+/// Indexed 64-bit lookup table load `rodata_u64[imm][a0]` via `lea rip` + `mov [r10 + idx*8]`.
+IR_RODATA_LUT_LOAD = 34;
+
+/// Load 64-bit absolute symbol address `imm` (`movabs` + `R_X86_64_64`).
+IR_SYM_ADDR_ABS64 = 35;
+
+/// Load RIP-relative symbol address `imm` (`lea rip` + `R_X86_64_PC32`).
+IR_SYM_ADDR_PC32 = 36;
+
+/// Direct SysV AMD64 call to symbol `a0` with `call_args[a1 .. a1 + a2]`.
+IR_CALL = 37;
+
+/// Indirect / closure SysV AMD64 call to pointer `a0` with `call_args[a1 .. a1 + a2]`.
+IR_CALL_INDIRECT = 38;
+
+/// Direct SysV AMD64 call returning 16-byte `Word` (`rax:rdx`); captures `rax` tag.
+IR_CALL_WORD = 39;
+
+/// Captures `rdx` payload half from immediately preceding `IR_CALL_WORD` `a0`.
+IR_WORD_HI = 40;
+
+/// Explicit non-elidable `@cryptosafe` wipe of vreg `a0` and scratch registers.
+IR_WIPE = 41;
+
+/// Unconditional branch to block `a0` with parallel block-param moves `phi[a1 .. a1 + a2]`.
+IR_JMP = 42;
+
+/// Conditional branch: if `a0 != 0` jump to block `a1`, else block `a2`.
+IR_BR_IF = 43;
+
+/// Return scalar value `a0` (`rax` for GPR, `xmm0` for `f64`).
+IR_RET = 44;
+
+/// Return 16-byte `Word` (`rax = a0`, `rdx = a1`).
+IR_RET_WORD = 45;
+
+/// Direct SysV AMD64 tail call to symbol `a0` (`jmp rel32`, `O(1)` stack frame).
+IR_TAIL_CALL = 46;
+
+/// Indirect / closure SysV AMD64 tail call to pointer `a0` (`jmp r11`, `O(1)` stack frame).
+IR_TAIL_CALL_INDIRECT = 47;
+
+// --- 3. Flat-Arena CFG Struct & Opcode Predicates ---
+
+/// Flat-arena SSA CFG function for `zed/backend/x64_full/`.
+///
+/// ## Fields
+/// - [cryptosafe]: Enables strict Intel DOIT + branchless/cache-oblivious/wipe enforcement.
+/// - [host_features]: Active x86-64 ISA capability bitmask from `isa_tiers.zed`.
+/// - [num_blocks]: Number of basic blocks (`>= 1`).
+/// - [block_start]: Starting instruction index for each block `0..<num_blocks`.
+/// - [block_len]: Instruction count for each block `0..<num_blocks`.
+/// - [ops]: Opcode array (`0..=47`), length `N`.
+/// - [types]: Value type array (`0..=2`), length `N`.
+/// - [a0]: First operand array, length `N`.
+/// - [a1]: Second operand array, length `N`.
+/// - [a2]: Third operand array, length `N`.
+/// - [imm]: Immediate / raw bits / offset / symbol array, length `N`.
+/// - [secret]: Initial `#secret` taint flags (`0` or `1`), length `N`.
+/// - [call_args]: Flattened argument vreg pool for calls and tail calls.
+/// - [phi_dsts]: Flattened destination `IR_BLOCK_PARAM` vreg IDs for `IR_JMP` edges.
+/// - [phi_srcs]: Flattened source vreg IDs for `IR_JMP` edges.
+struct IrFunc {
+  cryptosafe: bool,
+  host_features: int,
+  num_blocks: int,
+  block_start: [int],
+  block_len: [int],
+  ops: [int],
+  types: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  secret: [int],
+  call_args: [int],
+  phi_dsts: [int],
+  phi_srcs: [int],
+}
+
+/// Returns `true` iff [op] is a valid Low-ZIR opcode in `0..=47`.
+///
+/// ## Params
+/// - [op]: Opcode tag.
+///
+/// ## Returns
+/// `true` iff `0 <= op <= 47`.
+ir_op_valid(op: int) -> bool = op >= IR_CONST_I64 && op <= IR_TAIL_CALL_INDIRECT;
+
+/// Returns `true` iff [op] is a basic-block terminator (`IR_JMP..IR_TAIL_CALL_INDIRECT`).
+///
+/// ## Params
+/// - [op]: Opcode tag.
+///
+/// ## Returns
+/// `true` iff [op] terminates a basic block.
+ir_is_term(op: int) -> bool = op >= IR_JMP && op <= IR_TAIL_CALL_INDIRECT;
+
+/// Returns `true` iff [op] produces a register-allocatable SSA value.
+///
+/// ## Params
+/// - [op]: Opcode tag.
+///
+/// ## Returns
+/// `true` iff [op] defines an SSA virtual register.
+ir_produces_val(op: int) -> bool = op != IR_STORE_I64 && op != IR_WIPE && !ir_is_term(op);
+
+/// Returns `true` iff [op] is a non-tail function call clobbering caller-saved registers.
+///
+/// ## Params
+/// - [op]: Opcode tag.
+///
+/// ## Returns
+/// `true` iff [op] is `IR_CALL`, `IR_CALL_INDIRECT`, or `IR_CALL_WORD`.
+ir_is_call(op: int) -> bool = op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_CALL_WORD;
+
+/// Returns `true` iff [op] consumes `a0` as a source SSA vreg ID.
+///
+/// ## Params
+/// - [op]: Opcode tag.
+///
+/// ## Returns
+/// `true` iff `a0` holds a source vreg ID.
+ir_uses_a0(op: int) -> bool = op >= IR_ADD && op <= IR_STORE_I64
+  || op == IR_RODATA_LUT_LOAD
+  || op == IR_CALL_INDIRECT
+  || op == IR_WORD_HI
+  || op == IR_WIPE
+  || op == IR_BR_IF
+  || op == IR_RET
+  || op == IR_RET_WORD
+  || op == IR_TAIL_CALL_INDIRECT;
+
+/// Returns `true` iff [op] consumes `a1` as a source SSA vreg ID.
+///
+/// ## Params
+/// - [op]: Opcode tag.
+///
+/// ## Returns
+/// `true` iff `a1` holds a source vreg ID.
+ir_uses_a1(op: int) -> bool = op >= IR_ADD && op <= IR_XOR
+  || op >= IR_SHL && op <= IR_FDIV
+  || op == IR_FCMP
+  || op == IR_FMA
+  || op == IR_STORE_I64
+  || op == IR_RET_WORD;
+
+/// Returns `true` iff [op] consumes `a2` as a source SSA vreg ID.
+///
+/// ## Params
+/// - [op]: Opcode tag.
+///
+/// ## Returns
+/// `true` iff `a2` holds a source vreg ID.
+ir_uses_a2(op: int) -> bool = op == IR_SELECT || op == IR_FMA;
+
+/// Returns `true` iff [op] consumes `call_args[a1 .. a1 + a2]`.
+///
+/// ## Params
+/// - [op]: Opcode tag.
+///
+/// ## Returns
+/// `true` iff [op] passes arguments from `call_args`.
+ir_uses_call_args(op: int) -> bool = ir_is_call(op) || op == IR_TAIL_CALL || op == IR_TAIL_CALL_INDIRECT;
+
+/// Maps SysV AMD64 integer argument index `0..=5` to GPR (`rdi, rsi, rdx, rcx, r8, r9`).
+///
+/// ## Params
+/// - [idx]: Integer argument index (`0..=5`).
+///
+/// ## Returns
+/// Physical GPR index, or `-1` for stack-passed arguments (`idx >= 6`).
+ra_sysv_gpr_arg(idx: int) -> int = if idx == 0 then 7 else if idx == 1 then 6 else if idx
+  == 2 then 2 else if idx == 3 then 1 else if idx == 4 then 8 else if idx == 5 then 9 else -1;
+
+/// Register allocation plan and SysV AMD64 stack-frame layout for one `IrFunc`.
+///
+/// ## Fields
+/// - [vreg_reg]: Assigned physical GPR/XMM (`0..=15`), or `-1` if spilled / non-value.
+/// - [vreg_spill]: Assigned spill slot index (`>= 0`), or `-1` if in register / non-value.
+/// - [callee_regs]: Ordered list of used callee-saved physical GPRs to save/restore in prologue.
+/// - [callee_count]: Number of pushed callee-saved GPRs (`callee_regs.len`).
+/// - [spill_slots]: Total 8-byte stack spill slots allocated.
+/// - [max_out_stack]: Maximum outgoing stack-argument slots needed at any call site.
+/// - [sub_rsp]: Exact `sub rsp, sub_rsp` frame allocation keeping `(callee_count*8 + sub_rsp) % 16 == 0`.
+struct RegAllocPlan {
+  vreg_reg: [int],
+  vreg_spill: [int],
+  callee_regs: [int],
+  callee_count: int,
+  spill_slots: int,
+  max_out_stack: int,
+  sub_rsp: int,
+}

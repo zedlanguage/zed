@@ -1,0 +1,212 @@
+//! `RC=1` in-place array helpers and little-endian integer encoding/decoding primitives for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Bounds-checking before `.set` with `else #outOfBounds -> []` guarantees
+//! unique ownership (`RC=1`) and `O(1)` Perceus in-place buffer reuse.
+
+/// Safe indexed read from `xs` with fallback [def] on `#outOfBounds`.
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [idx]: Element index.
+/// - [def]: Fallback value when out of bounds.
+///
+/// ## Returns
+/// `xs[idx]` when in bounds, otherwise [def].
+gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// `RC=1` in-place integer array update (bounds-checked before `.set` to prevent `RC=2` copy).
+///
+/// ## Params
+/// - [xs]: Owned array to update.
+/// - [idx]: Target index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated array when in bounds, else [xs] unchanged.
+si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Allocates an array of [n] copies of [val] in `O(n)`.
+///
+/// ## Params
+/// - [n]: Desired element count.
+/// - [val]: Initial element value.
+///
+/// ## Returns
+/// Array of length `max(n, 0)` filled with [val].
+fill_ints(n: int, val: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(val);
+}.out;
+
+/// Appends all elements of [src] onto [dst] in `O(src.len)`.
+///
+/// ## Params
+/// - [dst]: Destination array.
+/// - [src]: Source array to append.
+///
+/// ## Returns
+/// Concatenated array.
+append_ints(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(gi(src, i, 0));
+}.out;
+
+/// Appends [count] zero bytes onto [buf] in `O(count)`.
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [count]: Number of zero bytes to append.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_zeros(buf: [int], count: int) -> [int] = loop i {
+  initial .out = buf;
+  while i < count;
+  out' = out.push(0);
+}.out;
+
+/// Pushes a 16-bit little-endian integer onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [v]: Integer value.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_u16(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+
+/// Pushes a 32-bit little-endian integer onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [v]: Integer value.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_u32(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
+
+/// Pushes a 64-bit little-endian two's-complement integer onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [v]: Signed or unsigned 64-bit integer value.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_u64(buf: [int], v: int) -> [int] = push_u32(push_u32(buf, v), shr(v, 32));
+
+/// Overwrites 4 little-endian bytes at [off] in [buf] with [v] in-place (`RC=1`).
+///
+/// ## Params
+/// - [buf]: Owned byte buffer.
+/// - [off]: Byte offset of the 32-bit word.
+/// - [v]: Replacement 32-bit value.
+///
+/// ## Returns
+/// Patched byte buffer.
+patch_i32(buf: [int], off: int, v: int) -> [int] {
+  b0 = si(buf, off, bitAnd(v, 255));
+  b1 = si(b0, off + 1, bitAnd(shr(v, 8), 255));
+  b2 = si(b1, off + 2, bitAnd(shr(v, 16), 255));
+  si(b2, off + 3, bitAnd(shr(v, 24), 255))
+}
+
+/// Overwrites 8 little-endian bytes at [off] in [buf] with [v] in-place (`RC=1`).
+///
+/// ## Params
+/// - [buf]: Owned byte buffer.
+/// - [off]: Byte offset of the 64-bit word.
+/// - [v]: Replacement 64-bit value.
+///
+/// ## Returns
+/// Patched byte buffer.
+patch_i64(buf: [int], off: int, v: int) -> [int] = patch_i32(patch_i32(buf, off, v), off + 4, shr(v, 32));
+
+/// Sign-extends an unsigned byte (`0..=255`) to signed `i8` (`-128..=127`).
+///
+/// ## Params
+/// - [b]: Byte in `0..=255`.
+///
+/// ## Returns
+/// Signed integer in `-128..=127`.
+sign_extend_8(b: int) -> int = if b >= 128 then b - 256 else b;
+
+/// Reads a signed 32-bit little-endian integer at [off] in [buf].
+///
+/// ## Params
+/// - [buf]: Source byte buffer.
+/// - [off]: Start byte offset.
+///
+/// ## Returns
+/// Signed 32-bit integer in `[-2^31, 2^31 - 1]`.
+read_i32_le(buf: [int], off: int) -> int {
+  b0 = gi(buf, off, 0);
+  b1 = gi(buf, off + 1, 0);
+  b2 = gi(buf, off + 2, 0);
+  b3 = gi(buf, off + 3, 0);
+  u = b0 + shl(b1, 8) + shl(b2, 16) + shl(b3, 24);
+  if b3 >= 128 then u - 4294967296 else u
+}
+
+/// Reads a signed 64-bit little-endian integer at [off] in [buf] without BigInt promotion.
+///
+/// ## Params
+/// - [buf]: Source byte buffer.
+/// - [off]: Start byte offset.
+///
+/// ## Returns
+/// Exact signed 64-bit integer in `[-2^63, 2^63 - 1]`.
+read_i64_le(buf: [int], off: int) -> int {
+  b0 = gi(buf, off, 0);
+  b1 = gi(buf, off + 1, 0);
+  b2 = gi(buf, off + 2, 0);
+  b3 = gi(buf, off + 3, 0);
+  b4 = gi(buf, off + 4, 0);
+  b5 = gi(buf, off + 5, 0);
+  b6 = gi(buf, off + 6, 0);
+  b7 = gi(buf, off + 7, 0);
+  lo = b0 + shl(b1, 8) + shl(b2, 16) + shl(b3, 24);
+  hi_u = b4 + shl(b5, 8) + shl(b6, 16) + shl(b7, 24);
+  hi_s = if b7 >= 128 then hi_u - 4294967296 else hi_u;
+  hi_s * 4294967296 + lo
+}
+
+/// Returns `true` iff [v] fits in signed 8-bit integer range `[-128, 127]`.
+///
+/// ## Params
+/// - [v]: Integer to check.
+///
+/// ## Returns
+/// `true` iff `-128 <= v <= 127`.
+fits_i8(v: int) -> bool = v >= -128 && v <= 127;
+
+/// Returns `true` iff [v] fits in signed 32-bit integer range `[-2^31, 2^31 - 1]`.
+///
+/// ## Params
+/// - [v]: Integer to check.
+///
+/// ## Returns
+/// `true` iff `-2147483648 <= v <= 2147483647`.
+fits_i32(v: int) -> bool = v >= -2147483648 && v <= 2147483647;
+
+/// Computes alignment padding needed to advance [len] to a multiple of [align] (power of 2).
+///
+/// ## Params
+/// - [len]: Current byte offset or length.
+/// - [align]: Positive power-of-2 alignment (e.g. `8` or `16`).
+///
+/// ## Returns
+/// Padding bytes in `0..<align`.
+align_pad(len: int, align: int) -> int {
+  rem = bitAnd(len, align - 1);
+  if rem == 0 then 0 else align - rem
+}

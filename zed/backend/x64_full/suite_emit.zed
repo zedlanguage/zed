@@ -1,0 +1,291 @@
+//! Multi-function native ELF64 suite emitter, Patchable `UnitImage` hot-patch tests, and fail-closed IR +
+//! post-decode `mop_verify` negative tests for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Compiles and verifies all 14 showcase functions in `suite_ir.zed` into one
+//! linkable ELF64 `.o` object file for live Linux x86-64 hardware execution.
+
+import bytes_util.{gi, push_u64, read_i32_le, read_i64_le};
+
+import elf64.{Elf64Input, compose_units, elf64_emit_object, unit_patch_abs64, unit_patch_rel32};
+
+import encode.{encode_inst_into};
+
+import inst.{
+  CC_NE,
+  OP_IDIV_R,
+  OP_JCC_REL32,
+  OP_LOAD_MEM,
+  OP_MOV_RR,
+  OP_POP_R,
+  OP_PUSH_R,
+  OP_RET,
+  OP_STORE_MEM,
+  OP_SUB_RI,
+  OP_VFMADD213SD,
+  REG_R10,
+  REG_RAX,
+  REG_RBP,
+  REG_RDI,
+  REG_RSP,
+  inst_mem,
+  inst_ri,
+  inst_rr,
+  inst_zero,
+  mk_inst,
+};
+
+import ir.{IR_BR_IF, IR_CONST_I64, IR_DIV, IR_FSQRT, IR_PARAM, IR_RET, IR_RODATA_LUT_LOAD, IrFunc, TY_F64};
+
+import isa_tiers.{TIER_BASELINE_MASK};
+
+import lower.{UnitImage};
+
+import mop_verify.{verify_machine_code};
+
+import pipeline.{compile_and_verify_fn, compile_ir_func};
+
+import suite_ir.{ir_caller8, ir_classify, ir_collatz, ir_fact, ir_fib, ir_hypot_cmp, ir_sum8};
+
+import suite_ir_ext.{
+  ir_apply_closure,
+  ir_crypto_select,
+  ir_lut_lookup,
+  ir_parity_tail,
+  ir_rt_pipeline,
+  ir_tail_sum,
+};
+
+/// Constructs an empty fallback `UnitImage` when compilation or verification fails.
+local empty_unit() -> UnitImage = UnitImage(
+  code: [],
+  reloc_offs: [],
+  reloc_kinds: [],
+  reloc_syms: [],
+  reloc_addends: [],
+  callee_count: 0,
+  spill_slots: 0,
+  sub_rsp: 0,
+  cryptosafe: false,
+  host_features: 0,
+);
+
+/// Compiles and verifies [fn] via `compile_and_verify_fn`, returning its `UnitImage` or empty on error.
+local unwrap_cert(fn: IrFunc, mc: int, mclr: int, mx: int, sg: int) -> UnitImage {
+  res = compile_and_verify_fn(fn, mc, mclr, mx, sg, 0);
+  match res {
+    #invalidIr -> empty_unit(),
+    #cryptoViolation -> empty_unit(),
+    #decodeError -> empty_unit(),
+    #isaViolation -> empty_unit(),
+    #meetsViolation -> empty_unit(),
+    #ctViolation -> empty_unit(),
+    cert -> cert.unit,
+  }
+}
+
+/// Emits one linkable multi-function ELF64 `.o` covering all 14 verified native x86-64 functions plus
+/// `.rodata` (`f64(0.5)` and an 8-entry `i64` LUT) and external `zed_rt_*` symbols.
+///
+/// ## Returns
+/// Complete ELF64 `.o` byte vector, or `[]` on error.
+emit_full_suite_elf64() -> [int] {
+  u0 = unwrap_cert(ir_classify(), 5, 4, 13, 0);
+  u1 = unwrap_cert(ir_fact(), 5, 4, 13, 0);
+  u2 = unwrap_cert(ir_fib(), 5, 4, 13, 0);
+  u3 = unwrap_cert(ir_collatz(), 5, 4, 13, 0);
+  u4 = unwrap_cert(ir_hypot_cmp(), 5, 4, 13, 0);
+  u5 = unwrap_cert(ir_sum8(), 5, 4, 13, 0);
+  u6 = unwrap_cert(ir_caller8(), 5, 4, 13, 0);
+  u7 = unwrap_cert(ir_tail_sum(), 5, 4, 13, 0);
+  u8 = unwrap_cert(ir_parity_tail(true), 5, 4, 13, 0);
+  u9 = unwrap_cert(ir_parity_tail(false), 5, 4, 13, 0);
+  u10 = unwrap_cert(ir_apply_closure(), 5, 4, 13, 0);
+  u11 = unwrap_cert(ir_rt_pipeline(), 5, 4, 13, 0);
+  u12 = unwrap_cert(ir_lut_lookup(), 5, 4, 13, 0);
+  // Force spilling on `@cryptosafe` (`max_callee = 1`, `max_caller = 0`) to prove stack wipe!
+  u13 = unwrap_cert(ir_crypto_select(), 1, 0, 0, 196);
+  comp = compose_units([u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13]);
+  r0 = push_u64([], 4602678819172646912);
+  r1 = push_u64(push_u64(push_u64(push_u64(r0, 11), 22), 33), 44);
+  rodata = push_u64(push_u64(push_u64(push_u64(r1, 55), 66), 77), 88);
+  inp = Elf64Input(
+    code: comp.code,
+    rodata:,
+    fn_offs: comp.fn_offs,
+    fn_lens: comp.fn_lens,
+    fn_names: [
+      "zed_classify",
+      "zed_fact",
+      "zed_fib",
+      "zed_collatz",
+      "zed_hypot_cmp",
+      "zed_sum8",
+      "zed_caller8",
+      "zed_tail_sum",
+      "zed_even_tail",
+      "zed_odd_tail",
+      "zed_apply_closure",
+      "zed_rt_pipeline",
+      "zed_lut_lookup",
+      "zed_crypto_select",
+    ],
+    ext_names: ["zed_rt_alloc_pair", "zed_rt_rc_inc", "zed_rt_rc_dec"],
+    ro_sym_names: ["zed_ro_half", "zed_ro_lut8"],
+    ro_sym_offs: [0, 8],
+    ro_sym_lens: [8, 64],
+    reloc_offs: comp.reloc_offs,
+    reloc_kinds: comp.reloc_kinds,
+    reloc_syms: comp.reloc_syms,
+    reloc_addends: comp.reloc_addends,
+  );
+  elf64_emit_object(inp) else #elfError -> []
+}
+
+/// Helper verifying that a single-block `@cryptosafe` IR fails closed with `#cryptoViolation`.
+local check_ct_reject(
+  nb: int,
+  bs: [int],
+  bl: [int],
+  ops: [int],
+  types: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  secret: [int],
+) -> int = match compile_ir_func(
+  IrFunc(
+    cryptosafe: true,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: nb,
+    block_start: bs,
+    block_len: bl,
+    ops:,
+    types:,
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    secret:,
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+  ),
+  5,
+  4,
+  13,
+) {
+  #cryptoViolation -> 1,
+  _ -> 0,
+};
+
+/// Checks IR-level `@cryptosafe` rejections (`idiv`, secret branch, secret LUT, secret `f64`).
+local verify_ir_crypto_rejections() -> int {
+  bad_div = check_ct_reject(
+    1,
+    [0],
+    [4],
+    [IR_PARAM, IR_PARAM, IR_DIV, IR_RET],
+    [0, 0, 0, 0],
+    [0, 0, 0, 2],
+    [0, 0, 1, 0],
+    [0, 0, 0, 0],
+    [0, 1, 0, 0],
+    [1, 1, 0, 0],
+  );
+  bad_br = check_ct_reject(
+    2,
+    [0, 2],
+    [2, 2],
+    [IR_PARAM, IR_BR_IF, IR_CONST_I64, IR_RET],
+    [0, 0, 0, 0],
+    [0, 0, 0, 2],
+    [0, 1, 0, 0],
+    [0, 1, 0, 0],
+    [0, 0, 1, 0],
+    [1, 0, 0, 0],
+  );
+  bad_lut = check_ct_reject(
+    1,
+    [0],
+    [3],
+    [IR_PARAM, IR_RODATA_LUT_LOAD, IR_RET],
+    [0, 0, 0],
+    [0, 0, 1],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 8, 0],
+    [1, 0, 0],
+  );
+  bad_fp = check_ct_reject(
+    1,
+    [0],
+    [3],
+    [IR_PARAM, IR_FSQRT, IR_RET],
+    [TY_F64, TY_F64, TY_F64],
+    [0, 0, 1],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [1, 0, 0],
+  );
+  bad_div + bad_br + bad_lut + bad_fp
+}
+
+/// Checks post-decode `mop_verify` independent fail-closed rejections on raw hand-crafted bytes.
+local verify_mop_post_decode_rejections() -> int {
+  raw_idiv0 = encode_inst_into([], mk_inst(OP_IDIV_R, 0, REG_R10, 0, 0, 0, 0, 0)) else #invalidInst -> [];
+  raw_idiv = encode_inst_into(raw_idiv0, inst_zero(OP_RET)) else #invalidInst -> [];
+  bad_div = match verify_machine_code(raw_idiv, [], TIER_BASELINE_MASK, false, 0, 0) {
+    #meetsViolation -> 1,
+    _ -> 0,
+  };
+  raw_sl0 = encode_inst_into([], inst_mem(OP_LOAD_MEM, REG_RAX, REG_RDI, 0)) else #invalidInst -> [];
+  raw_sl = encode_inst_into(raw_sl0, inst_zero(OP_RET)) else #invalidInst -> [];
+  bad_sec = match verify_machine_code(raw_sl, [], TIER_BASELINE_MASK, true, 128, 0) {
+    #ctViolation -> 1,
+    _ -> 0,
+  };
+  rw0 = encode_inst_into([], mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0)) else #invalidInst -> [];
+  rw1 = encode_inst_into(rw0, inst_rr(OP_MOV_RR, REG_RBP, REG_RSP)) else #invalidInst -> [];
+  rw2 = encode_inst_into(rw1, inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8)) else #invalidInst -> [];
+  rw3 = encode_inst_into(rw2, mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0)) else #invalidInst -> [];
+  rw4 = encode_inst_into(rw3, inst_zero(OP_RET)) else #invalidInst -> [];
+  bad_wipe = match verify_machine_code(rw4, [], TIER_BASELINE_MASK, true, 128, 0) {
+    #ctViolation -> 1,
+    _ -> 0,
+  };
+  rf0 = encode_inst_into([], mk_inst(OP_VFMADD213SD, 0, 1, 2, 0, 0, 0, 0)) else #invalidInst -> [];
+  rf1 = encode_inst_into(rf0, inst_zero(OP_RET)) else #invalidInst -> [];
+  bad_isa = match verify_machine_code(rf1, [], TIER_BASELINE_MASK, false, 0, 0) {
+    #isaViolation -> 1,
+    _ -> 0,
+  };
+  ru0 = encode_inst_into([], inst_ri(OP_SUB_RI, REG_RSP, 16)) else #invalidInst -> [];
+  ru1 = encode_inst_into(ru0, inst_zero(OP_RET)) else #invalidInst -> [];
+  bad_bal = match verify_machine_code(ru1, [], TIER_BASELINE_MASK, false, 0, 0) {
+    #meetsViolation -> 1,
+    _ -> 0,
+  };
+  rj0 = encode_inst_into([], mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0)) else #invalidInst -> [];
+  rj1 = encode_inst_into(rj0, inst_zero(OP_RET)) else #invalidInst -> [];
+  bad_jcc = match verify_machine_code(rj1, [], TIER_BASELINE_MASK, true, 0, 0) { #ctViolation -> 1, _ -> 0 };
+  bad_div + bad_sec + bad_wipe + bad_isa + bad_bal + bad_jcc
+}
+
+/// Verifies `UnitImage` hot-patching (`rel32` + `abs64`) and all 10 fail-closed negative checks.
+///
+/// ## Returns
+/// `13` when every hot-patch and fail-closed rejection passes.
+verify_patch_and_fail_closed() -> int {
+  u10 = unwrap_cert(ir_apply_closure(), 5, 4, 13, 0);
+  ro0 = gi(u10.reloc_offs, 0, -1);
+  p64 = unit_patch_abs64(u10.code, ro0, 1122334455667788) else #patchError -> [];
+  ok_p64 = if p64.len == u10.code.len && read_i64_le(p64, ro0) == 1122334455667788 then 1 else 0;
+  u7 = unwrap_cert(ir_tail_sum(), 5, 4, 13, 0);
+  ro7 = gi(u7.reloc_offs, 0, -1);
+  p32 = unit_patch_rel32(u7.code, ro7, 128, -4) else #patchError -> [];
+  ok_p32 = if p32.len == u7.code.len && read_i32_le(p32, ro7) == 128 - ro7 - 4 then 1 else 0;
+  bad_p32 = match unit_patch_rel32(u7.code, ro7, 3000000000, -4) { #patchError -> 1, _ -> 0 };
+  ok_p64 + ok_p32 + bad_p32 + verify_ir_crypto_rejections() + verify_mop_post_decode_rejections()
+}

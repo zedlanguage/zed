@@ -1,0 +1,334 @@
+//! Integer ALU, guarded `idiv`, scalar `f64`/FMA, constant materialization, and `@cryptosafe` epilogue
+//! wipe/scrub helpers for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Every byte is emitted strictly via `par_copy.emit1`.
+
+import bytes_util.{fits_i32, gi, patch_i32};
+
+import inst.{
+  CC_A,
+  CC_AE,
+  CC_B,
+  CC_BE,
+  CC_E,
+  CC_G,
+  CC_GE,
+  CC_L,
+  CC_LE,
+  CC_NE,
+  CC_NP,
+  CC_P,
+  OP_ADDSD,
+  OP_ADD_RI,
+  OP_ADD_RR,
+  OP_AND_RR,
+  OP_CMOVCC,
+  OP_CMP_RI,
+  OP_CMP_RR,
+  OP_CQO,
+  OP_CVTSI2SD,
+  OP_CVTTSD2SI,
+  OP_DIVSD,
+  OP_IDIV_R,
+  OP_IMUL_RR,
+  OP_JCC_REL32,
+  OP_LZCNT,
+  OP_MOVABS,
+  OP_MOVQ_XMM_GPR,
+  OP_MOVZX_R64_R8,
+  OP_MOV_EAX_IMM32,
+  OP_MOV_RI32,
+  OP_MULSD,
+  OP_NEG_R,
+  OP_OR_RR,
+  OP_POPCNT,
+  OP_POP_R,
+  OP_SAR_CL,
+  OP_SETCC,
+  OP_SHL_CL,
+  OP_SHR_CL,
+  OP_SQRTSD,
+  OP_STORE_ZERO_MEM,
+  OP_SUBSD,
+  OP_SUB_RR,
+  OP_TEST_RR,
+  OP_TZCNT,
+  OP_UCOMISD,
+  OP_UD2,
+  OP_VFMADD213SD,
+  OP_XORPD,
+  OP_XOR_RR,
+  REG_R10,
+  REG_R11,
+  REG_R8,
+  REG_R9,
+  REG_RAX,
+  REG_RBP,
+  REG_RCX,
+  REG_RDI,
+  REG_RDX,
+  REG_RSI,
+  REG_RSP,
+  inst_mem,
+  inst_ri,
+  inst_rr,
+  inst_zero,
+  mk_inst,
+};
+
+import ir.{
+  IR_ADD,
+  IR_AND,
+  IR_CMP,
+  IR_DIV,
+  IR_F2I,
+  IR_FADD,
+  IR_FCMP,
+  IR_FDIV,
+  IR_FMA,
+  IR_FMUL,
+  IR_FSQRT,
+  IR_FSUB,
+  IR_I2F,
+  IR_LZCNT,
+  IR_MOD,
+  IR_MUL,
+  IR_NEG,
+  IR_OR,
+  IR_POPCNT,
+  IR_SAR,
+  IR_SELECT,
+  IR_SHL,
+  IR_SHR,
+  IR_SUB,
+  IR_TZCNT,
+  IR_XOR,
+  RegAllocPlan,
+};
+
+import isa_tiers.{FEAT_AVX, FEAT_FMA, isa_has_features};
+
+import par_copy.{emit1, load_gpr, load_xmm, spill_disp, store_gpr, store_xmm};
+
+/// Emits signed `idiv` trap guard (`r10 == 0` -> `eax=101; ud2`, `i64::MIN / -1` -> `eax=102; ud2`).
+local emit_div_guard(buf: [int]) -> [int] {
+  b0 = emit1(buf, inst_rr(OP_TEST_RR, REG_R10, REG_R10));
+  b1 = emit1(b0, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
+  j1_off = b1.len - 4;
+  b2 = emit1(emit1(b1, inst_ri(OP_MOV_EAX_IMM32, 0, 101)), inst_zero(OP_UD2));
+  b3 = patch_i32(b2, j1_off, b2.len - (j1_off + 4));
+  b4 = emit1(b3, inst_ri(OP_CMP_RI, REG_R10, -1));
+  b5 = emit1(b4, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
+  j2_off = b5.len - 4;
+  b6 = emit1(b5, inst_ri(OP_MOVABS, REG_R11, -9223372036854775807 - 1));
+  b7 = emit1(b6, inst_rr(OP_CMP_RR, REG_RAX, REG_R11));
+  b8 = emit1(b7, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
+  j3_off = b8.len - 4;
+  b9 = emit1(emit1(b8, inst_ri(OP_MOV_EAX_IMM32, 0, 102)), inst_zero(OP_UD2));
+  b10 = patch_i32(b9, j3_off, b9.len - (j3_off + 4));
+  patch_i32(b10, j2_off, b10.len - (j2_off + 4))
+}
+
+/// Lowers integer ALU, shifts, comparisons, `IR_SELECT`, and bitmanip intrinsics into x86-64 bytes.
+///
+/// ## Params
+/// - [buf]: Output code buffer.
+/// - [ra]: Register allocation plan.
+/// - [i]: Destination vreg index.
+/// - [op]: Low-ZIR opcode.
+/// - [u0]: First source vreg.
+/// - [u1]: Second source vreg.
+/// - [u2]: Third source vreg or condition code.
+///
+/// ## Returns
+/// Extended code buffer.
+lower_int_op(buf: [int], ra: RegAllocPlan, i: int, op: int, u0: int, u1: int, u2: int) -> [int] {
+  if op == IR_NEG {
+    b1 = emit1(load_gpr(buf, ra, u0, REG_RAX), mk_inst(OP_NEG_R, REG_RAX, 0, 0, 0, 0, 0, 0));
+    store_gpr(b1, ra, i, REG_RAX)
+  } else if op == IR_POPCNT || op == IR_LZCNT || op == IR_TZCNT {
+    mop = if op == IR_POPCNT then OP_POPCNT else if op == IR_LZCNT then OP_LZCNT else OP_TZCNT;
+    store_gpr(emit1(load_gpr(buf, ra, u0, REG_R10), inst_rr(mop, REG_RAX, REG_R10)), ra, i, REG_RAX)
+  } else if op == IR_DIV || op == IR_MOD {
+    b1 = emit_div_guard(load_gpr(load_gpr(buf, ra, u0, REG_RAX), ra, u1, REG_R10));
+    b2 = emit1(emit1(b1, inst_zero(OP_CQO)), mk_inst(OP_IDIV_R, 0, REG_R10, 0, 0, 0, 0, 0));
+    store_gpr(b2, ra, i, if op == IR_DIV then REG_RAX else REG_RDX)
+  } else if op == IR_SHL || op == IR_SAR || op == IR_SHR {
+    b1 = load_gpr(load_gpr(buf, ra, u0, REG_RAX), ra, u1, REG_RCX);
+    mop = if op == IR_SHL then OP_SHL_CL else if op == IR_SAR then OP_SAR_CL else OP_SHR_CL;
+    store_gpr(emit1(b1, mk_inst(mop, REG_RAX, 0, 0, 0, 0, 0, 0)), ra, i, REG_RAX)
+  } else if op == IR_CMP {
+    b1 = load_gpr(load_gpr(buf, ra, u0, REG_R10), ra, u1, REG_R11);
+    b2 = emit1(b1, inst_rr(OP_CMP_RR, REG_R10, REG_R11));
+    b3 = emit1(b2, mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, u2, 0, 0));
+    store_gpr(emit1(b3, inst_rr(OP_MOVZX_R64_R8, REG_RAX, REG_RAX)), ra, i, REG_RAX)
+  } else if op == IR_SELECT {
+    b1 = load_gpr(load_gpr(load_gpr(buf, ra, u2, REG_RAX), ra, u0, REG_R10), ra, u1, REG_R11);
+    b2 = emit1(b1, inst_rr(OP_TEST_RR, REG_R10, REG_R10));
+    b3 = emit1(b2, mk_inst(OP_CMOVCC, REG_RAX, REG_R11, 0, 0, CC_NE, 0, 0));
+    store_gpr(b3, ra, i, REG_RAX)
+  } else {
+    b1 = load_gpr(load_gpr(buf, ra, u0, REG_RAX), ra, u1, REG_R10);
+    mop = if op == IR_ADD then OP_ADD_RR else if op == IR_SUB then OP_SUB_RR else if op
+      == IR_MUL then OP_IMUL_RR else if op == IR_AND then OP_AND_RR else if op
+      == IR_OR then OP_OR_RR else OP_XOR_RR;
+    store_gpr(emit1(b1, inst_rr(mop, REG_RAX, REG_R10)), ra, i, REG_RAX)
+  }
+}
+
+/// Lowers NaN-safe scalar `f64` comparisons (`ucomisd` + `setcc`/`movzx`).
+local lower_fcmp(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, cc: int) -> [int] {
+  b1 = load_xmm(load_xmm(buf, ra, u0, 14), ra, u1, 15);
+  if cc == CC_L || cc == CC_B || cc == CC_LE || cc == CC_BE {
+    fc = if cc == CC_L || cc == CC_B then CC_A else CC_AE;
+    b2 = emit1(b1, inst_rr(OP_UCOMISD, 15, 14));
+    b3 = emit1(b2, mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, fc, 0, 0));
+    store_gpr(emit1(b3, inst_rr(OP_MOVZX_R64_R8, REG_RAX, REG_RAX)), ra, i, REG_RAX)
+  } else if cc == CC_G || cc == CC_A || cc == CC_GE || cc == CC_AE {
+    fc = if cc == CC_G || cc == CC_A then CC_A else CC_AE;
+    b2 = emit1(b1, inst_rr(OP_UCOMISD, 14, 15));
+    b3 = emit1(b2, mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, fc, 0, 0));
+    store_gpr(emit1(b3, inst_rr(OP_MOVZX_R64_R8, REG_RAX, REG_RAX)), ra, i, REG_RAX)
+  } else if cc == CC_E {
+    b2 = emit1(b1, inst_rr(OP_UCOMISD, 14, 15));
+    b3 = emit1(
+      emit1(b2, mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, CC_NP, 0, 0)),
+      mk_inst(OP_SETCC, REG_RCX, 0, 0, 0, CC_E, 0, 0),
+    );
+    b4 = emit1(
+      emit1(b3, inst_rr(OP_MOVZX_R64_R8, REG_RAX, REG_RAX)),
+      inst_rr(OP_MOVZX_R64_R8, REG_RCX, REG_RCX),
+    );
+    store_gpr(emit1(b4, inst_rr(OP_AND_RR, REG_RAX, REG_RCX)), ra, i, REG_RAX)
+  } else {
+    b2 = emit1(b1, inst_rr(OP_UCOMISD, 14, 15));
+    b3 = emit1(
+      emit1(b2, mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, CC_P, 0, 0)),
+      mk_inst(OP_SETCC, REG_RCX, 0, 0, 0, CC_NE, 0, 0),
+    );
+    b4 = emit1(
+      emit1(b3, inst_rr(OP_MOVZX_R64_R8, REG_RAX, REG_RAX)),
+      inst_rr(OP_MOVZX_R64_R8, REG_RCX, REG_RCX),
+    );
+    store_gpr(emit1(b4, inst_rr(OP_OR_RR, REG_RAX, REG_RCX)), ra, i, REG_RAX)
+  }
+}
+
+/// Lowers scalar `f64` arithmetic, `sqrtsd`, `ucomisd`, conversions, and tier-gated `fma`.
+///
+/// ## Params
+/// - [buf]: Output code buffer.
+/// - [ra]: Register allocation plan.
+/// - [host_features]: Active ISA feature mask.
+/// - [i]: Destination vreg index.
+/// - [op]: Low-ZIR `f64` opcode (`IR_FADD..IR_FMA`).
+/// - [u0]: First source vreg.
+/// - [u1]: Second source vreg.
+/// - [u2]: Third source vreg or comparison condition code.
+///
+/// ## Returns
+/// Extended code buffer.
+lower_f64_op(
+  buf: [int],
+  ra: RegAllocPlan,
+  host_features: int,
+  i: int,
+  op: int,
+  u0: int,
+  u1: int,
+  u2: int,
+) -> [int] {
+  if op == IR_FSQRT {
+    b1 = emit1(load_xmm(buf, ra, u0, 14), inst_rr(OP_SQRTSD, 14, 14));
+    store_xmm(b1, ra, i, 14)
+  } else if op == IR_I2F {
+    b1 = emit1(load_gpr(buf, ra, u0, REG_R10), inst_rr(OP_CVTSI2SD, 14, REG_R10));
+    store_xmm(b1, ra, i, 14)
+  } else if op == IR_F2I {
+    b1 = emit1(load_xmm(buf, ra, u0, 14), inst_rr(OP_CVTTSD2SI, REG_RAX, 14));
+    store_gpr(b1, ra, i, REG_RAX)
+  } else if op == IR_FCMP { lower_fcmp(buf, ra, i, u0, u1, u2) } else if op == IR_FMA {
+    b1 = load_xmm(load_xmm(load_xmm(buf, ra, u0, 13), ra, u1, 14), ra, u2, 15);
+    b2 = if isa_has_features(host_features, bitOr(FEAT_AVX, FEAT_FMA)) {
+      emit1(b1, mk_inst(OP_VFMADD213SD, 13, 14, 15, 0, 0, 0, 0))
+    } else { emit1(emit1(b1, inst_rr(OP_MULSD, 13, 14)), inst_rr(OP_ADDSD, 13, 15)) };
+    store_xmm(b2, ra, i, 13)
+  } else {
+    b1 = load_xmm(load_xmm(buf, ra, u0, 14), ra, u1, 15);
+    mop = if op == IR_FADD then OP_ADDSD else if op == IR_FSUB then OP_SUBSD else if op
+      == IR_FMUL then OP_MULSD else OP_DIVSD;
+    store_xmm(emit1(b1, inst_rr(mop, 14, 15)), ra, i, 14)
+  }
+}
+
+/// Loads a 64-bit integer constant [im] using shortest canonical `mov r64, imm32` or `movabs`.
+///
+/// ## Params
+/// - [buf]: Output code buffer.
+/// - [dst]: Target physical GPR.
+/// - [im]: Signed 64-bit constant.
+///
+/// ## Returns
+/// Extended code buffer.
+emit_const_gpr(buf: [int], dst: int, im: int) -> [int] = if fits_i32(im) {
+  emit1(buf, inst_ri(OP_MOV_RI32, dst, im))
+} else { emit1(buf, inst_ri(OP_MOVABS, dst, im)) };
+
+/// Materializes an `f64` constant from its raw IEEE-754 64-bit integer bits [bits] into `xmm14`.
+///
+/// ## Params
+/// - [buf]: Output code buffer.
+/// - [ra]: Register allocation plan.
+/// - [i]: Destination `f64` vreg index.
+/// - [bits]: Raw 64-bit IEEE-754 bit pattern.
+///
+/// ## Returns
+/// Extended code buffer.
+emit_const_f64(buf: [int], ra: RegAllocPlan, i: int, bits: int) -> [int] {
+  b1 = emit1(emit_const_gpr(buf, REG_R10, bits), inst_rr(OP_MOVQ_XMM_GPR, 14, REG_R10));
+  store_xmm(b1, ra, i, 14)
+}
+
+/// Emits `@cryptosafe` spill-slot zeroing and register scrubbing + SysV AMD64 frame teardown.
+///
+/// ## Params
+/// - [buf]: Output code buffer.
+/// - [ra]: Register allocation plan.
+/// - [cryptosafe]: When `true`, zeroes all spill slots and caller-saved/scratch registers.
+/// - [preserve_rdx]: When `true`, leaves `rdx` intact for 16-byte `Word` returns.
+/// - [preserve_args]: When `true`, leaves SysV argument registers intact for tail calls.
+///
+/// ## Returns
+/// Extended code buffer ending immediately before `ret` or tail `jmp`.
+emit_epilogue_teardown(
+  buf: [int],
+  ra: RegAllocPlan,
+  cryptosafe: bool,
+  preserve_rdx: bool,
+  preserve_args: bool,
+) -> [int] {
+  b_sp = if cryptosafe {
+    loop s {
+      initial .b = buf;
+      while s < ra.spill_slots;
+      b' = emit1(b, inst_mem(OP_STORE_ZERO_MEM, REG_RBP, 0, spill_disp(ra, s)));
+    }.b
+  } else { buf };
+  b_sc = if cryptosafe && !preserve_args {
+    s1 = emit1(emit1(b_sp, inst_rr(OP_XOR_RR, REG_RDI, REG_RDI)), inst_rr(OP_XOR_RR, REG_RSI, REG_RSI));
+    s2 = emit1(s1, inst_rr(OP_XOR_RR, REG_RCX, REG_RCX));
+    s3 = if preserve_rdx then s2 else emit1(s2, inst_rr(OP_XOR_RR, REG_RDX, REG_RDX));
+    s4 = emit1(emit1(s3, inst_rr(OP_XOR_RR, REG_R8, REG_R8)), inst_rr(OP_XOR_RR, REG_R9, REG_R9));
+    s5 = emit1(emit1(s4, inst_rr(OP_XOR_RR, REG_R10, REG_R10)), inst_rr(OP_XOR_RR, REG_R11, REG_R11));
+    emit1(emit1(s5, inst_rr(OP_XORPD, 14, 14)), inst_rr(OP_XORPD, 15, 15))
+  } else { b_sp };
+  b_sp2 = if ra.sub_rsp > 0 { emit1(b_sc, inst_ri(OP_ADD_RI, REG_RSP, ra.sub_rsp)) } else { b_sc };
+  b_pop = loop r {
+    initial .b = b_sp2;
+    while r < ra.callee_count;
+    reg = gi(ra.callee_regs, ra.callee_count - 1 - r, 0);
+    b1 = if cryptosafe then emit1(b, inst_rr(OP_XOR_RR, reg, reg)) else b;
+    b' = emit1(b1, mk_inst(OP_POP_R, reg, 0, 0, 0, 0, 0, 0));
+  }.b;
+  emit1(b_pop, mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0))
+}

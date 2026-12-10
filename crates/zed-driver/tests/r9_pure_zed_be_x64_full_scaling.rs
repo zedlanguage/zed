@@ -1,0 +1,320 @@
+//! Hardware-PMU `1x -> 8x` dual-metric scaling benchmarks (`RetiredInstructions`
+//! and `CountingAllocator`) and negative controls for the full Pure-Zed x86-64
+//! native backend (`zed/backend/x64_full/`, `R9-02c/pure-zed-be`).
+
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::error::Error;
+use std::fs;
+use std::hint::black_box;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zed_benchkit::{
+    BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
+    ScalingReport, WorkExpectation, WorkMetric, check_scaling,
+};
+use zed_codegen::{JitConfig, JitModule, OptLevel};
+use zed_driver::SyntaxMode::DotAssign;
+use zed_driver::{
+    CompileConfig, CompiledUnit, DiagFormat, PackageConfig, compile_source_with_mode,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics,
+};
+use zed_intern::SymId;
+use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
+
+type TestRes = Result<(), Box<dyn Error>>;
+
+const O1_CAP: f64 = 1.5;
+const LINEAR_WORK_CAP: f64 = if cfg!(debug_assertions) {
+    HARD_LIMIT_RATIO
+} else {
+    PREFERRED_RATIO
+};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "zed_r9_x64_full_scale_{tag}_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(fs::canonicalize(&dir)?))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct CompiledBackendJit {
+    unit: CompiledUnit,
+    jit: JitModule,
+}
+
+impl CompiledBackendJit {
+    fn build(driver_src: &str) -> Result<Self, Box<dyn Error>> {
+        let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../zed/backend/x64_full");
+        let tmp = TempDirGuard::new("driver")?;
+        fs::copy(
+            src_dir.join("zed.manifest"),
+            tmp.path().join("zed.manifest"),
+        )?;
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&src_dir)? {
+            let p = entry?.path();
+            if p.extension().is_some_and(|e| e == "zed") {
+                files.push(p);
+            }
+        }
+        files.sort();
+        for p in files {
+            let name = p.file_name().ok_or("missing file name")?;
+            fs::copy(&p, tmp.path().join(name))?;
+        }
+        let entry = tmp.path().join("_bench_driver.zed");
+        fs::write(&entry, driver_src)?;
+
+        let pkg_cfg = PackageConfig {
+            syntax_mode: DotAssign,
+            ..PackageConfig::default()
+        };
+        let ws = load_workspace_from_file(&entry, &pkg_cfg)?;
+        assert!(
+            !ws.has_errors(),
+            "workspace errors:\n{}",
+            render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
+        );
+        let linked = link_workspace_to_source(&ws);
+        let unit = compile_source_with_mode(
+            "x64_full_scaling.zed",
+            &linked,
+            CompileConfig::default(),
+            DotAssign,
+        )?;
+        assert!(
+            !unit.has_errors() && unit.diagnostics.warning_count() == 0,
+            "compile diagnostics:\n{}",
+            unit.render_diagnostics(DiagFormat::Plain)
+        );
+        let res = unit.residual().ok_or("missing residual ZIR")?;
+        let jit = JitModule::compile(
+            &res.residual_module,
+            &res.residual_rc_plan,
+            JitConfig {
+                atoms: unit.atoms,
+                opt_level: OptLevel::Speed,
+                ..JitConfig::default()
+            },
+        )?;
+        Ok(Self { unit, jit })
+    }
+
+    fn sym(&self, fn_name: &str) -> Result<SymId, Box<dyn Error>> {
+        self.unit
+            .interner
+            .get(fn_name)
+            .ok_or_else(|| format!("missing symbol `{fn_name}`").into())
+    }
+}
+
+struct BenchFixture {
+    ctx: RefCell<RtContext>,
+    arg: OwnedWord,
+}
+
+impl BenchFixture {
+    fn new(n: usize) -> Self {
+        Self {
+            ctx: RefCell::new(RtContext::new(DEFAULT_STACK_LIMIT)),
+            arg: OwnedWord::int(n as i64),
+        }
+    }
+}
+
+fn invoke_int(jit: &JitModule, sym: SymId, fx: &BenchFixture, min_val: i64) -> u64 {
+    let mut ctx = fx.ctx.borrow_mut();
+    let refs = [&fx.arg];
+    let res = jit.call_by_name_owned(sym, &mut ctx, &refs);
+    assert!(res.is_ok(), "JIT bench call failed");
+    if let Ok(out) = res {
+        let val = out
+            .as_ref(&ctx.heap)
+            .ok()
+            .and_then(|w| w.as_word().as_int())
+            .unwrap_or(i64::MIN);
+        assert!(
+            val >= min_val,
+            "unexpected benchmark return {val} < {min_val}"
+        );
+        let rel = ctx.heap.release(out);
+        assert!(rel.is_ok(), "heap release failed");
+        let live = ctx.heap.live_objects();
+        assert_eq!(live, 0, "heap leak during PMU scaling");
+        black_box(val as u64 ^ live)
+    } else {
+        u64::MAX
+    }
+}
+
+fn assert_report(
+    report: &ScalingReport,
+    bytes: BytesExpectation,
+    max_work: f64,
+    max_bytes: f64,
+) -> TestRes {
+    assert_eq!(report.metric, WorkMetric::RetiredInstructions);
+    eprintln!(
+        "[r9_pure_zed_be_x64_full_scaling] {} ({:?}): work={:.2}x ({} -> {}), bytes={:?} ({} -> {} B)",
+        report.name,
+        report.metric,
+        report.work_ratio,
+        report.work_small,
+        report.work_large,
+        report.bytes_ratio,
+        report.bytes_small,
+        report.bytes_large,
+    );
+    report.assert_bytes(bytes)?;
+    assert!(
+        report.work_ratio <= max_work,
+        "work ratio {:.2}x > {max_work:.2}x in `{}`",
+        report.work_ratio,
+        report.name
+    );
+    if let Some(br) = report.bytes_ratio {
+        assert!(
+            br <= max_bytes,
+            "bytes ratio {:.2}x > {max_bytes:.2}x in `{}`",
+            br,
+            report.name
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn r9_pure_zed_be_x64_full_pmu_scaling_and_negative_controls() -> TestRes {
+    let driver = r#"
+import isa_tiers.{isa_o1_tier_doit_probe};
+import pipeline.{bench_cfg_compile_elf};
+import samples.{bench_encode_decode};
+
+run_enc_dec(n: int) -> int = bench_encode_decode(n);
+run_cfg_elf(n: int) -> int = bench_cfg_compile_elf(n);
+run_o1_tier(n: int) -> int = isa_o1_tier_doit_probe(n);
+main() -> int = run_enc_dec(16) + run_cfg_elf(8) + run_o1_tier(3);
+"#;
+    let be = CompiledBackendJit::build(driver)?;
+
+    // (a) Computed x86-64 encode + canonical shortest decode `1x -> 8x` (`256 -> 2048` insts).
+    let sym_enc_dec = be.sym("run_enc_dec")?;
+    let r_enc_dec = check_scaling(
+        "x64_full_encode_decode_256_to_2048",
+        256,
+        3,
+        BenchFixture::new,
+        |fx| invoke_int(&be.jit, sym_enc_dec, fx, 256),
+    )?;
+    r_enc_dec.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    assert_report(
+        &r_enc_dec,
+        BytesExpectation::MustAllocate,
+        LINEAR_WORK_CAP,
+        PREFERRED_RATIO,
+    )?;
+
+    // (b) CFG linear-scan regalloc + lowering + `mop_verify` + ELF64 `.o` emission (`32 -> 256` blocks).
+    let sym_cfg_elf = be.sym("run_cfg_elf")?;
+    let r_cfg_elf = check_scaling(
+        "x64_full_cfg_regalloc_lower_verify_elf64_32_to_256",
+        32,
+        3,
+        BenchFixture::new,
+        |fx| invoke_int(&be.jit, sym_cfg_elf, fx, 256),
+    )?;
+    r_cfg_elf.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    assert_report(
+        &r_cfg_elf,
+        BytesExpectation::MustAllocate,
+        LINEAR_WORK_CAP,
+        PREFERRED_RATIO,
+    )?;
+
+    // (c) O(1) zero-allocation Lemire ISA tier + DOIT lookup (`1050 -> 8400`, 256 calls/sample).
+    let sym_o1 = be.sym("run_o1_tier")?;
+    let r_o1 = check_scaling(
+        "x64_full_o1_isa_tier_doit_1050_to_8400",
+        1_050,
+        3,
+        BenchFixture::new,
+        |fx| {
+            let mut acc = 0u64;
+            for _ in 0..256 {
+                acc = acc.wrapping_add(invoke_int(&be.jit, sym_o1, fx, 0));
+            }
+            black_box(acc)
+        },
+    )?;
+    assert_report(&r_o1, BytesExpectation::ExpectZero, O1_CAP, O1_CAP)?;
+
+    // (d) Negative controls: prove quadratic work and unexpected allocations are caught.
+    let quad_err = check_scaling(
+        "x64_full_neg_ctrl_quadratic",
+        96,
+        3,
+        |n| (0..n as u64).collect::<Vec<u64>>(),
+        |xs| {
+            let mut acc = 0u64;
+            for &a in xs {
+                for &b in xs {
+                    acc = acc.wrapping_add(black_box(a).wrapping_mul(b));
+                }
+            }
+            black_box(acc)
+        },
+    );
+    match quad_err {
+        Err(BenchError::WorkLimitExceeded { ratio, .. }) => {
+            assert!(
+                ratio >= HARD_LIMIT_RATIO,
+                "expected >= {HARD_LIMIT_RATIO}x, got {ratio:.2}x"
+            );
+            eprintln!(
+                "[r9_pure_zed_be_x64_full_scaling] negative_control_quadratic rejected: {ratio:.2}x"
+            );
+        }
+        other => return Err(format!("expected WorkLimitExceeded, got {other:?}").into()),
+    }
+
+    assert!(
+        matches!(
+            r_enc_dec.assert_bytes(BytesExpectation::ExpectZero),
+            Err(BenchError::UnexpectedAllocation { .. })
+        ),
+        "allocating encode/decode workload must fail ExpectZero"
+    );
+    assert!(
+        matches!(
+            r_cfg_elf.assert_bytes(BytesExpectation::ExpectZero),
+            Err(BenchError::UnexpectedAllocation { .. })
+        ),
+        "allocating CFG/ELF64 compile workload must fail ExpectZero"
+    );
+    Ok(())
+}

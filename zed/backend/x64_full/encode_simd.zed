@@ -1,0 +1,233 @@
+//! Algorithmic SSE2, bitmanip (`v2+`/`v3+`), 2/3-byte VEX (`AVX`/`FMA`), and 4-byte EVEX (`v4+`) x86-64
+//! encoders for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Shared with `encode.zed` so every encoding file stays compact (`<= 350`
+//! LOC) and every helper computes REX/VEX/EVEX/ModRM algorithmically.
+
+import bytes_util.{fits_i32, fits_i8, push_u32};
+
+import inst.{
+  OP_ADDSD,
+  OP_CVTSI2SD,
+  OP_CVTTSD2SI,
+  OP_DIVSD,
+  OP_LZCNT,
+  OP_MOVQ_GPR_XMM,
+  OP_MOVQ_XMM_GPR,
+  OP_MOVSD_LOAD,
+  OP_MOVSD_RIP,
+  OP_MOVSD_RR,
+  OP_MOVSD_STORE,
+  OP_MULSD,
+  OP_PCLMULQDQ,
+  OP_POPCNT,
+  OP_PSHUFB,
+  OP_SQRTSD,
+  OP_SUBSD,
+  OP_TZCNT,
+  OP_UCOMISD,
+  OP_VFMADD213SD,
+  OP_VGF2P8AFFINEQB,
+  OP_VPDPBUSD_ZMM,
+  OP_VPERMB,
+  OP_VXORPD,
+  OP_XORPD,
+  X64Inst,
+};
+
+/// Returns `true` iff [r] is a valid x86-64 register index in `0..=15`.
+///
+/// ## Params
+/// - [r]: Candidate register number.
+///
+/// ## Returns
+/// `true` iff `0 <= r <= 15`.
+reg_ok(r: int) -> bool = r >= 0 && r <= 15;
+
+/// Computes the x86-64 REX prefix byte `0x40 | (w<<3) | (r<<2) | (x<<1) | b`.
+///
+/// ## Params
+/// - [w]: 64-bit operand-size override bit (`0` or `1`).
+/// - [r]: ModRM `reg` extension bit (`0` or `1`).
+/// - [x]: SIB `index` extension bit (`0` or `1`).
+/// - [b]: ModRM `rm` / SIB `base` / opcode `rd` extension bit (`0` or `1`).
+///
+/// ## Returns
+/// Computed REX prefix byte in `0x40..=0x4F`.
+calc_rex(w: int, r: int, x: int, b: int) -> int = 64 + w * 8 + r * 4 + x * 2 + b;
+
+/// Computes a register-register ModRM byte (`mod=11`, `reg`, `rm`).
+///
+/// ## Params
+/// - [reg]: Register field (`0..=15`, uses low 3 bits).
+/// - [rm]: R/M register field (`0..=15`, uses low 3 bits).
+///
+/// ## Returns
+/// ModRM byte in `0xC0..=0xFF`.
+calc_modrm_rr(reg: int, rm: int) -> int = 192 + bitAnd(reg, 7) * 8 + bitAnd(rm, 7);
+
+/// Conditionally appends a computed REX byte iff required or [force] is `true`.
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [w]: 64-bit width bit.
+/// - [reg]: ModRM `reg` register (`0..=15`).
+/// - [idx]: SIB `index` register (`0..=15`).
+/// - [rm]: ModRM `rm` / base register (`0..=15`).
+/// - [force]: Emit REX even if all bits are zero (e.g. `spl/bpl/sil/dil`).
+///
+/// ## Returns
+/// Extended byte buffer.
+push_opt_rex(buf: [int], w: int, reg: int, idx: int, rm: int, force: bool) -> [int] {
+  r = shr(reg, 3);
+  x = shr(idx, 3);
+  b = shr(rm, 3);
+  if force || w != 0 || r != 0 || x != 0 || b != 0 then buf.push(calc_rex(w, r, x, b)) else buf
+}
+
+/// Emits shortest canonical ModRM + optional SIB + `disp8`/`disp32` for `[base + disp]`.
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [reg]: ModRM `reg` register or opcode extension (`0..=15`).
+/// - [base]: Memory base GPR (`0..=15`).
+/// - [disp]: Signed 32-bit displacement.
+///
+/// ## Returns
+/// Extended byte buffer.
+emit_modrm_mem(buf: [int], reg: int, base: int, disp: int) -> [int] {
+  reg3 = bitAnd(reg, 7);
+  base3 = bitAnd(base, 7);
+  need_sib = base3 == 4;
+  if disp == 0 && base3 != 5 {
+    b0 = buf.push(reg3 * 8 + base3);
+    if need_sib then b0.push(36) else b0
+  } else if fits_i8(disp) {
+    b0 = buf.push(64 + reg3 * 8 + base3);
+    b1 = if need_sib then b0.push(36) else b0;
+    b1.push(bitAnd(disp, 255))
+  } else {
+    b0 = buf.push(128 + reg3 * 8 + base3);
+    b1 = if need_sib then b0.push(36) else b0;
+    push_u32(b1, disp)
+  }
+}
+
+/// Emits shortest canonical 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix.
+local emit_vex(buf: [int], reg: int, vvvv: int, rm: int, map: int, w: int, l: int, pp: int) -> [int] {
+  r_inv = 1 - shr(reg, 3);
+  b_inv = 1 - shr(rm, 3);
+  v_inv = 15 - bitAnd(vvvv, 15);
+  if map == 1 && w == 0 && b_inv == 1 { buf.push(197).push(r_inv * 128 + v_inv * 8 + l * 4 + pp) } else {
+    p1 = r_inv * 128 + 64 + b_inv * 32 + map;
+    p2 = w * 128 + v_inv * 8 + l * 4 + pp;
+    buf.push(196).push(p1).push(p2)
+  }
+}
+
+/// Emits canonical 4-byte (`0x62`) EVEX prefix (`z=0, b=0, aaa=0`, `0..=15`).
+local emit_evex(buf: [int], reg: int, vvvv: int, rm: int, mmm: int, w: int, pp: int, ll: int) -> [int] {
+  r_inv = 1 - shr(reg, 3);
+  b_inv = 1 - shr(rm, 3);
+  v_inv = 15 - bitAnd(vvvv, 15);
+  p0 = r_inv * 128 + 64 + b_inv * 32 + 16 + mmm;
+  p1 = w * 128 + v_inv * 8 + 4 + pp;
+  p2 = ll * 32 + 8;
+  buf.push(98).push(p0).push(p1).push(p2)
+}
+
+/// Encodes SSE2 scalar `f64` instructions (`OP_ADDSD..OP_XORPD`).
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [i]: Canonical `X64Inst`.
+///
+/// ## Returns
+/// Extended buffer, or `#invalidInst` on invalid operands.
+enc_sse2(buf: [int], i: X64Inst) -> [int] | #invalidInst {
+  op = i.op;
+  if !reg_ok(i.dst) || !reg_ok(i.src) { #invalidInst } else if op >= OP_ADDSD && op <= OP_SQRTSD {
+    opc = if op == OP_ADDSD then 88 else if op == OP_SUBSD then 92 else if op == OP_MULSD then 89 else if op
+      == OP_DIVSD then 94 else 81;
+    push_opt_rex(buf.push(242), 0, i.dst, 0, i.src, false)
+      .push(15)
+      .push(opc)
+      .push(calc_modrm_rr(i.dst, i.src))
+  } else if op == OP_UCOMISD || op == OP_XORPD {
+    opc = if op == OP_UCOMISD then 46 else 87;
+    push_opt_rex(buf.push(102), 0, i.dst, 0, i.src, false)
+      .push(15)
+      .push(opc)
+      .push(calc_modrm_rr(i.dst, i.src))
+  } else if op == OP_CVTSI2SD || op == OP_CVTTSD2SI {
+    opc = if op == OP_CVTSI2SD then 42 else 44;
+    push_opt_rex(buf.push(242), 1, i.dst, 0, i.src, true).push(15).push(opc).push(calc_modrm_rr(i.dst, i.src))
+  } else if op == OP_MOVQ_XMM_GPR {
+    push_opt_rex(buf.push(102), 1, i.dst, 0, i.src, true).push(15).push(110).push(calc_modrm_rr(i.dst, i.src))
+  } else if op == OP_MOVQ_GPR_XMM {
+    push_opt_rex(buf.push(102), 1, i.src, 0, i.dst, true).push(15).push(126).push(calc_modrm_rr(i.src, i.dst))
+  } else if op == OP_MOVSD_RR {
+    push_opt_rex(buf.push(242), 0, i.dst, 0, i.src, false).push(15).push(16).push(calc_modrm_rr(i.dst, i.src))
+  } else if op == OP_MOVSD_LOAD {
+    if !fits_i32(i.disp) then #invalidInst else emit_modrm_mem(
+      push_opt_rex(buf.push(242), 0, i.dst, 0, i.src, false).push(15).push(16),
+      i.dst,
+      i.src,
+      i.disp,
+    )
+  } else if op == OP_MOVSD_STORE {
+    if !fits_i32(i.disp) then #invalidInst else emit_modrm_mem(
+      push_opt_rex(buf.push(242), 0, i.src, 0, i.dst, false).push(15).push(17),
+      i.src,
+      i.dst,
+      i.disp,
+    )
+  } else if op == OP_MOVSD_RIP {
+    if !fits_i32(i.disp) then #invalidInst else push_u32(
+      push_opt_rex(buf.push(242), 0, i.dst, 0, 0, false).push(15).push(16).push(bitAnd(i.dst, 7) * 8 + 5),
+      i.disp,
+    )
+  } else { #invalidInst }
+}
+
+/// Encodes `v2+`/`v3+`/`v4+` bitmanip, PCLMULQDQ, SSSE3, VEX, and EVEX instructions.
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [i]: Canonical `X64Inst`.
+///
+/// ## Returns
+/// Extended buffer, or `#invalidInst` on invalid operands.
+enc_simd_ext(buf: [int], i: X64Inst) -> [int] | #invalidInst {
+  op = i.op;
+  if !reg_ok(i.dst) || !reg_ok(i.src) { #invalidInst } else if op >= OP_POPCNT && op <= OP_TZCNT {
+    opc = if op == OP_POPCNT then 184 else if op == OP_LZCNT then 189 else 188;
+    push_opt_rex(buf.push(243), 1, i.dst, 0, i.src, true).push(15).push(opc).push(calc_modrm_rr(i.dst, i.src))
+  } else if op == OP_PCLMULQDQ {
+    if i.imm < 0 || i.imm > 255 then #invalidInst else push_opt_rex(buf.push(102), 0, i.dst, 0, i.src, false)
+      .push(15)
+      .push(58)
+      .push(68)
+      .push(calc_modrm_rr(i.dst, i.src))
+      .push(i.imm)
+  } else if op == OP_PSHUFB {
+    push_opt_rex(buf.push(102), 0, i.dst, 0, i.src, false)
+      .push(15)
+      .push(56)
+      .push(0)
+      .push(calc_modrm_rr(i.dst, i.src))
+  } else if !reg_ok(i.src2) { #invalidInst } else if op == OP_VXORPD {
+    emit_vex(buf, i.dst, i.src, i.src2, 1, 0, 0, 1).push(87).push(calc_modrm_rr(i.dst, i.src2))
+  } else if op == OP_VFMADD213SD {
+    emit_vex(buf, i.dst, i.src, i.src2, 2, 1, 0, 1).push(169).push(calc_modrm_rr(i.dst, i.src2))
+  } else if op == OP_VGF2P8AFFINEQB {
+    if i.imm < 0 || i.imm > 255 then #invalidInst else emit_evex(buf, i.dst, i.src, i.src2, 3, 1, 1, 0)
+      .push(206)
+      .push(calc_modrm_rr(i.dst, i.src2))
+      .push(i.imm)
+  } else if op == OP_VPERMB {
+    emit_evex(buf, i.dst, i.src, i.src2, 2, 0, 1, 0).push(141).push(calc_modrm_rr(i.dst, i.src2))
+  } else if op == OP_VPDPBUSD_ZMM {
+    emit_evex(buf, i.dst, i.src, i.src2, 2, 0, 1, 2).push(80).push(calc_modrm_rr(i.dst, i.src2))
+  } else { #invalidInst }
+}

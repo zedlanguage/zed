@@ -1,0 +1,301 @@
+//! `O(k log k)` parallel-copy cycle-breaking emitter (`r10`/`xmm15` scratch, `r11`/`xmm14` mem-to-mem temp)
+//! and vreg load/store primitives for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Handles register-to-register, register-to-memory, memory-to-register, and
+//! memory-to-memory parallel moves (incoming parameters, `Theta`/`Gamma` block-parameter phi edges, and SysV
+//! AMD64 call argument marshaling).
+
+import bytes_util.{fill_ints, gi, si};
+
+import encode.{encode_inst_into};
+
+import inst.{
+  OP_LOAD_MEM,
+  OP_MOVSD_LOAD,
+  OP_MOVSD_RR,
+  OP_MOVSD_STORE,
+  OP_MOV_RR,
+  OP_STORE_MEM,
+  REG_R10,
+  REG_R11,
+  REG_RBP,
+  X64Inst,
+  inst_mem,
+  inst_rr,
+};
+
+import ir.{RegAllocPlan};
+
+/// Encodes one canonical `X64Inst` into [buf].
+///
+/// ## Params
+/// - [buf]: Owned output byte buffer.
+/// - [i]: Canonical `X64Inst`.
+///
+/// ## Returns
+/// Extended machine-code byte buffer.
+emit1(buf: [int], i: X64Inst) -> [int] = encode_inst_into(buf, i) else #invalidInst -> buf;
+
+/// Computes the signed `rbp` byte displacement for spill slot [slot] (`>= 0`).
+///
+/// ## Params
+/// - [ra]: Function register allocation plan.
+/// - [slot]: Zero-based spill slot index.
+///
+/// ## Returns
+/// Negative `rbp`-relative displacement `-8 * (ra.callee_count + slot + 1)`.
+spill_disp(ra: RegAllocPlan, slot: int) -> int = -8 * (ra.callee_count + slot + 1);
+
+/// Encodes an SSA vreg [vid] into a dense parallel-copy location ID (`0..15` reg, `16+slot` spill).
+///
+/// ## Params
+/// - [ra]: Register allocation plan.
+/// - [vid]: Virtual register ID.
+///
+/// ## Returns
+/// Dense location ID (`0..15` physical register, `16 + slot` spill slot).
+vreg_loc_id(ra: RegAllocPlan, vid: int) -> int {
+  r = gi(ra.vreg_reg, vid, -1);
+  if r >= 0 then r else 16 + gi(ra.vreg_spill, vid, 0)
+}
+
+/// Converts a dense location ID (`>= 16`) to its signed `rbp` displacement (spill or incoming arg).
+local loc_rbp_disp(ra: RegAllocPlan, loc_id: int) -> int {
+  idx = loc_id - 16;
+  if idx < ra.spill_slots then spill_disp(ra, idx) else 16 + (idx - ra.spill_slots) * 8
+}
+
+/// Loads GPR vreg [vid] into physical register [dst_reg] (`0..=15`).
+///
+/// ## Params
+/// - [buf]: Output code buffer.
+/// - [ra]: Register allocation plan.
+/// - [vid]: Source GPR virtual register.
+/// - [dst_reg]: Target physical GPR (`0..=15`).
+///
+/// ## Returns
+/// Extended code buffer.
+load_gpr(buf: [int], ra: RegAllocPlan, vid: int, dst_reg: int) -> [int] {
+  r = gi(ra.vreg_reg, vid, -1);
+  if r >= 0 { if r == dst_reg then buf else emit1(buf, inst_rr(OP_MOV_RR, dst_reg, r)) } else {
+    emit1(buf, inst_mem(OP_LOAD_MEM, dst_reg, REG_RBP, spill_disp(ra, gi(ra.vreg_spill, vid, 0))))
+  }
+}
+
+/// Stores physical GPR [src_reg] into GPR vreg [vid]'s assigned register or spill slot.
+///
+/// ## Params
+/// - [buf]: Output code buffer.
+/// - [ra]: Register allocation plan.
+/// - [vid]: Destination GPR virtual register.
+/// - [src_reg]: Source physical GPR (`0..=15`).
+///
+/// ## Returns
+/// Extended code buffer.
+store_gpr(buf: [int], ra: RegAllocPlan, vid: int, src_reg: int) -> [int] {
+  r = gi(ra.vreg_reg, vid, -1);
+  if r >= 0 { if r == src_reg then buf else emit1(buf, inst_rr(OP_MOV_RR, r, src_reg)) } else {
+    emit1(buf, inst_mem(OP_STORE_MEM, REG_RBP, src_reg, spill_disp(ra, gi(ra.vreg_spill, vid, 0))))
+  }
+}
+
+/// Loads XMM (`f64`) vreg [vid] into physical register [dst_xmm] (`0..=15`).
+///
+/// ## Params
+/// - [buf]: Output code buffer.
+/// - [ra]: Register allocation plan.
+/// - [vid]: Source `f64` virtual register.
+/// - [dst_xmm]: Target physical XMM register (`0..=15`).
+///
+/// ## Returns
+/// Extended code buffer.
+load_xmm(buf: [int], ra: RegAllocPlan, vid: int, dst_xmm: int) -> [int] {
+  r = gi(ra.vreg_reg, vid, -1);
+  if r >= 0 { if r == dst_xmm then buf else emit1(buf, inst_rr(OP_MOVSD_RR, dst_xmm, r)) } else {
+    emit1(buf, inst_mem(OP_MOVSD_LOAD, dst_xmm, REG_RBP, spill_disp(ra, gi(ra.vreg_spill, vid, 0))))
+  }
+}
+
+/// Stores physical XMM [src_xmm] into `f64` vreg [vid]'s assigned register or spill slot.
+///
+/// ## Params
+/// - [buf]: Output code buffer.
+/// - [ra]: Register allocation plan.
+/// - [vid]: Destination `f64` virtual register.
+/// - [src_xmm]: Source physical XMM register (`0..=15`).
+///
+/// ## Returns
+/// Extended code buffer.
+store_xmm(buf: [int], ra: RegAllocPlan, vid: int, src_xmm: int) -> [int] {
+  r = gi(ra.vreg_reg, vid, -1);
+  if r >= 0 { if r == src_xmm then buf else emit1(buf, inst_rr(OP_MOVSD_RR, r, src_xmm)) } else {
+    emit1(buf, inst_mem(OP_MOVSD_STORE, REG_RBP, src_xmm, spill_disp(ra, gi(ra.vreg_spill, vid, 0))))
+  }
+}
+
+/// Emits a single move `dst_id <- src_id` (using `r11` / `xmm14` for mem-to-mem moves).
+local emit_loc_move(buf: [int], ra: RegAllocPlan, dst_id: int, src_id: int, is_xmm: bool) -> [int] {
+  if dst_id == src_id { buf } else if !is_xmm {
+    if dst_id < 16 && src_id < 16 { emit1(buf, inst_rr(OP_MOV_RR, dst_id, src_id)) } else if dst_id < 16 {
+      emit1(buf, inst_mem(OP_LOAD_MEM, dst_id, REG_RBP, loc_rbp_disp(ra, src_id)))
+    } else if src_id < 16 {
+      emit1(buf, inst_mem(OP_STORE_MEM, REG_RBP, src_id, loc_rbp_disp(ra, dst_id)))
+    } else {
+      b1 = emit1(buf, inst_mem(OP_LOAD_MEM, REG_R11, REG_RBP, loc_rbp_disp(ra, src_id)));
+      emit1(b1, inst_mem(OP_STORE_MEM, REG_RBP, REG_R11, loc_rbp_disp(ra, dst_id)))
+    }
+  } else {
+    if dst_id < 16 && src_id < 16 { emit1(buf, inst_rr(OP_MOVSD_RR, dst_id, src_id)) } else if dst_id < 16 {
+      emit1(buf, inst_mem(OP_MOVSD_LOAD, dst_id, REG_RBP, loc_rbp_disp(ra, src_id)))
+    } else if src_id < 16 {
+      emit1(buf, inst_mem(OP_MOVSD_STORE, REG_RBP, src_id, loc_rbp_disp(ra, dst_id)))
+    } else {
+      b1 = emit1(buf, inst_mem(OP_MOVSD_LOAD, 14, REG_RBP, loc_rbp_disp(ra, src_id)));
+      emit1(b1, inst_mem(OP_MOVSD_STORE, REG_RBP, 14, loc_rbp_disp(ra, dst_id)))
+    }
+  }
+}
+
+/// Mutable state for iterative parallel-copy scheduling.
+local struct ParCopySt { buf: [int], done: [int], in_use: [int], ready: [int], rem: int }
+
+/// Drains all acyclic ready moves in [st] whose destination has `in_use == 0`.
+local drain_ready(
+  st: ParCopySt,
+  ra: RegAllocPlan,
+  dsts: [int],
+  srcs: [int],
+  writer: Map(int, int),
+  is_xmm: bool,
+) -> ParCopySt {
+  res = loop {
+    initial .b = st.buf;
+    initial .dn = st.done;
+    initial .iu = st.in_use;
+    initial .rdy = st.ready;
+    initial head = 0;
+    initial .rm = st.rem;
+    while head < rdy.len;
+    m = gi(rdy, head, -1);
+    head' = head + 1;
+    if m >= 0 && gi(dn, m, 1) == 0 {
+      s_loc = gi(srcs, m, 0);
+      b' = emit_loc_move(b, ra, gi(dsts, m, 0), s_loc, is_xmm);
+      dn' = si(dn, m, 1);
+      rm' = rm - 1;
+      w = writer.get(s_loc) else #notFound -> -1;
+      if w >= 0 && gi(dn, w, 1) == 0 {
+        nv = gi(iu, w, 1) - 1;
+        iu' = si(iu, w, nv);
+        if nv == 0 {
+          rdy' = rdy.push(w);
+        };
+      };
+    };
+  };
+  ParCopySt(buf: res.b, done: res.dn, in_use: res.iu, ready: res.rdy, rem: res.rm)
+}
+
+/// Breaks one pure cycle starting at undone move [m0] via scratch (`r10` / `xmm15`).
+local break_cycle(
+  st: ParCopySt,
+  ra: RegAllocPlan,
+  dsts: [int],
+  srcs: [int],
+  writer: Map(int, int),
+  m0: int,
+  is_xmm: bool,
+) -> ParCopySt {
+  scratch = if is_xmm then 15 else REG_R10;
+  saved_loc = gi(dsts, m0, 0);
+  b0 = emit_loc_move(st.buf, ra, scratch, saved_loc, is_xmm);
+  res = loop {
+    initial .b = b0;
+    initial .dn = st.done;
+    initial .rm = st.rem;
+    initial cur = m0;
+    initial active = true;
+    while active;
+    d_loc = gi(dsts, cur, 0);
+    s_loc = gi(srcs, cur, 0);
+    dn' = si(dn, cur, 1);
+    rm' = rm - 1;
+    if s_loc == saved_loc {
+      b' = emit_loc_move(b, ra, d_loc, scratch, is_xmm);
+      active' = false;
+    } else {
+      b' = emit_loc_move(b, ra, d_loc, s_loc, is_xmm);
+      nxt = writer.get(s_loc) else #notFound -> -1;
+      if nxt < 0 || gi(dn, nxt, 1) != 0 {
+        active' = false;
+      } else {
+        cur' = nxt;
+      };
+    };
+  };
+  st with { buf = res.b, done = res.dn, rem = res.rm }
+}
+
+/// Emits simultaneous parallel copies `dsts[j] <- srcs[j]` in `O(k log k)` using `r10`/`xmm15` to break
+/// cycles and `r11`/`xmm14` for mem-to-mem transfers.
+///
+/// ## Params
+/// - [buf]: Output code buffer.
+/// - [ra]: Register allocation plan.
+/// - [dsts]: Distinct destination location IDs (`0..15` reg, `>= 16` rbp slot).
+/// - [srcs]: Source location IDs matching [dsts] in length.
+/// - [is_xmm]: `true` for XMM (`f64`) moves, `false` for GPR moves.
+///
+/// ## Returns
+/// Extended code buffer.
+emit_par_copy(buf: [int], ra: RegAllocPlan, dsts: [int], srcs: [int], is_xmm: bool) -> [int] {
+  k = dsts.len;
+  if k == 0 { buf } else if k == 1 { emit_loc_move(buf, ra, gi(dsts, 0, 0), gi(srcs, 0, 0), is_xmm) } else {
+    w_res = loop j {
+      initial .wm: Map(int, int) = Map();
+      initial .dn = fill_ints(k, 0);
+      initial .rm = k;
+      while j < k;
+      d = gi(dsts, j, 0);
+      s = gi(srcs, j, 0);
+      if d == s {
+        dn' = si(dn, j, 1);
+        rm' = rm - 1;
+      } else {
+        wm' = wm.set(d, j);
+      };
+    };
+    iu0 = loop j {
+      initial .iu = fill_ints(k, 0);
+      while j < k;
+      if gi(w_res.dn, j, 0) == 0 {
+        w = w_res.wm.get(gi(srcs, j, 0)) else #notFound -> -1;
+        if w >= 0 {
+          iu' = si(iu, w, gi(iu, w, 0) + 1);
+        };
+      };
+    }.iu;
+    rdy0 = loop j {
+      initial .r: [int] = [];
+      while j < k;
+      if gi(w_res.dn, j, 0) == 0 && gi(iu0, j, 0) == 0 {
+        r' = r.push(j);
+      };
+    }.r;
+    st0 = drain_ready(
+      ParCopySt(buf:, done: w_res.dn, in_use: iu0, ready: rdy0, rem: w_res.rm),
+      ra,
+      dsts,
+      srcs,
+      w_res.wm,
+      is_xmm,
+    );
+    loop cursor {
+      initial .st = st0;
+      while cursor < k && st.rem > 0;
+      if gi(st.done, cursor, 1) == 0 {
+        st' = break_cycle(st, ra, dsts, srcs, w_res.wm, cursor, is_xmm);
+      };
+    }.st.buf
+  }
+}

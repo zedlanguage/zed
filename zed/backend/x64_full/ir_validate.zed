@@ -1,0 +1,300 @@
+//! Fail-closed structural validation, linear `#secret` taint propagation, and `@cryptosafe`
+//! DOIT/cache/branch-oblivious enforcement for `IrFunc` in `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Validates block layout, SSA value references, phi edge types, tail-call
+//! SysV register limits, Lemire ISA feature gates, and `#secret` flow.
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+
+import ir.{
+  IR_BLOCK_PARAM,
+  IR_BR_IF,
+  IR_CALL_INDIRECT,
+  IR_CALL_WORD,
+  IR_CMP,
+  IR_DIV,
+  IR_FADD,
+  IR_FCMP,
+  IR_FMA,
+  IR_JMP,
+  IR_LOAD_I64,
+  IR_LZCNT,
+  IR_MOD,
+  IR_PARAM,
+  IR_POPCNT,
+  IR_RODATA_LUT_LOAD,
+  IR_STORE_I64,
+  IR_TAIL_CALL,
+  IR_TAIL_CALL_INDIRECT,
+  IR_TZCNT,
+  IR_WORD_HI,
+  IrFunc,
+  TY_F64,
+  TY_I64,
+  TY_WORD_PTR,
+  ir_is_term,
+  ir_op_valid,
+  ir_produces_val,
+  ir_uses_a0,
+  ir_uses_a1,
+  ir_uses_a2,
+  ir_uses_call_args,
+};
+
+import isa_tiers.{FEAT_BMI1, FEAT_LZCNT, FEAT_POPCNT, isa_has_features};
+
+/// State returned by one `#secret` taint propagation pass or phi-slice update.
+///
+/// ## Fields
+/// - [taint]: Updated per-instruction taint bit vector.
+/// - [changed]: `true` iff any vreg transitioned from `0` to `1`.
+struct PropStep { taint: [int], changed: bool }
+
+/// Marks instructions in `[bs, bs + bl)` with block index [b] and checks terminator placement.
+local ir_fill_block(fn: IrFunc, vblk: [int], b: int, bs: int, bl: int) -> [int] | #invalidIr {
+  res = loop k {
+    initial .vm = vblk;
+    initial .ok = true;
+    while k < bl && ok;
+    idx = bs + k;
+    op = gi(fn.ops, idx, -1);
+    is_last = k + 1 == bl;
+    bad_t = is_last && !ir_is_term(op) || !is_last && ir_is_term(op);
+    if !ir_op_valid(op) || bad_t || op == IR_PARAM && b != 0 {
+      ok' = false;
+    } else {
+      vm' = si(vm, idx, b);
+    };
+  };
+  if res.ok then res.vm else #invalidIr
+}
+
+/// Computes exact `O(N)` block ownership array `vreg_block[i] = b` for every instruction `i`.
+///
+/// ## Params
+/// - [fn]: Candidate `IrFunc`.
+///
+/// ## Returns
+/// Array mapping instruction index to block index, or `#invalidIr` if block ranges are malformed.
+ir_build_block_map(fn: IrFunc) -> [int] | #invalidIr {
+  n = fn.ops.len;
+  nb = fn.num_blocks;
+  if nb <= 0 || n <= 0 || fn.block_start.len != nb || fn.block_len.len != nb { #invalidIr } else {
+    st = loop b {
+      initial .cur = 0;
+      initial .ok = true;
+      initial .vblk = fill_ints(n, 0);
+      while b < nb && ok;
+      bs = gi(fn.block_start, b, -1);
+      bl = gi(fn.block_len, b, -1);
+      step = if bs != cur || bl <= 0 || bs + bl > n { #invalidIr } else {
+        ir_fill_block(fn, vblk, b, bs, bl)
+      };
+      match step {
+        #invalidIr -> {
+          ok' = false;
+        },
+        next_vm -> {
+          vblk' = next_vm;
+          cur' = bs + bl;
+        },
+      };
+    };
+    if st.ok && st.cur == n then st.vblk else #invalidIr
+  }
+}
+
+/// Validates a `call_args[start .. start + len]` slice and tail-call register-arity limit.
+local ir_check_call_slice(fn: IrFunc, start: int, len: int, is_tail: bool) -> bool {
+  n = fn.ops.len;
+  if start < 0 || len < 0 || start + len > fn.call_args.len { false } else {
+    cs = loop k {
+      initial .ok = true;
+      initial .gprs = 0;
+      initial .xmms = 0;
+      while k < len && ok;
+      av = gi(fn.call_args, start + k, -1);
+      bad = av < 0 || av >= n || !ir_produces_val(gi(fn.ops, av, -1));
+      is_f64 = !bad && gi(fn.types, av, TY_I64) == TY_F64;
+      if bad {
+        ok' = false;
+      };
+      xmms' = xmms + (if is_f64 then 1 else 0);
+      gprs' = gprs + (if !bad && !is_f64 then 1 else 0);
+    };
+    cs.ok && (!is_tail || cs.gprs <= 6 && cs.xmms <= 8)
+  }
+}
+
+/// Validates `IR_JMP` target block [tgt] and parallel phi edge slice `[start .. start + len)`.
+local ir_check_jmp_slice(fn: IrFunc, vblk: [int], tgt: int, start: int, len: int) -> bool {
+  n = fn.ops.len;
+  nb = fn.num_blocks;
+  if tgt < 0
+    || tgt >= nb
+    || start < 0
+    || len < 0
+    || start + len > fn.phi_dsts.len
+    || start + len > fn.phi_srcs.len { false } else {
+    loop k {
+      initial .ok = true;
+      while k < len && ok;
+      dv = gi(fn.phi_dsts, start + k, -1);
+      sv = gi(fn.phi_srcs, start + k, -1);
+      d_ok = dv >= 0 && dv < n && gi(fn.ops, dv, -1) == IR_BLOCK_PARAM && gi(vblk, dv, -1) == tgt;
+      s_ok = sv >= 0 && sv < n && ir_produces_val(gi(fn.ops, sv, -1));
+      ty_ok = (gi(fn.types, dv, 0) == TY_F64) == (gi(fn.types, sv, 0) == TY_F64);
+      if !d_ok || !s_ok || !ty_ok {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Validates operands, call slices, phi edges, tail-call arity, and ISA feature gates.
+local ir_check_operands(fn: IrFunc, vblk: [int]) -> bool {
+  n = fn.ops.len;
+  nb = fn.num_blocks;
+  loop i {
+    initial .ok = true;
+    while i < n && ok;
+    op = gi(fn.ops, i, -1);
+    ty = gi(fn.types, i, -1);
+    u0 = gi(fn.a0, i, -1);
+    u1 = gi(fn.a1, i, -1);
+    u2 = gi(fn.a2, i, -1);
+    im = gi(fn.imm, i, 0);
+    s = gi(fn.secret, i, -1);
+    bad_ty = ty < TY_I64 || ty > TY_WORD_PTR || s != 0 && s != 1;
+    bad_a0 = ir_uses_a0(op) && (u0 < 0 || u0 >= n || !ir_produces_val(gi(fn.ops, u0, -1)));
+    bad_a1 = ir_uses_a1(op) && (u1 < 0 || u1 >= n || !ir_produces_val(gi(fn.ops, u1, -1)));
+    bad_a2 = ir_uses_a2(op) && (u2 < 0 || u2 >= n || !ir_produces_val(gi(fn.ops, u2, -1)));
+    bad_wh = op == IR_WORD_HI && (u0 != i - 1 || gi(fn.ops, u0, -1) != IR_CALL_WORD);
+    bad_cc = (op == IR_CMP || op == IR_FCMP) && (u2 < 0 || u2 > 15);
+    bad_disp = (op == IR_LOAD_I64 || op == IR_STORE_I64) && !fits_i32(im);
+    bad_feat = op == IR_POPCNT && !isa_has_features(fn.host_features, FEAT_POPCNT)
+      || op == IR_LZCNT && !isa_has_features(fn.host_features, FEAT_LZCNT)
+      || op == IR_TZCNT && !isa_has_features(fn.host_features, FEAT_BMI1);
+    bad_br = op == IR_BR_IF && (u1 < 0 || u1 >= nb || u2 < 0 || u2 >= nb);
+    is_tail = op == IR_TAIL_CALL || op == IR_TAIL_CALL_INDIRECT;
+    bad_ca = ir_uses_call_args(op) && !ir_check_call_slice(fn, u1, u2, is_tail);
+    bad_jmp = op == IR_JMP && !ir_check_jmp_slice(fn, vblk, u0, u1, u2);
+    if bad_ty
+      || bad_a0
+      || bad_a1
+      || bad_a2
+      || bad_wh
+      || bad_cc
+      || bad_disp
+      || bad_feat
+      || bad_br
+      || bad_ca
+      || bad_jmp {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Propagates `#secret` taint across one `IR_JMP` phi slice `[ps .. ps + pl)`.
+local ir_prop_jmp_slice(fn: IrFunc, taint: [int], ps: int, pl: int) -> PropStep {
+  res = loop k {
+    initial .pt = taint;
+    initial .ch = false;
+    while k < pl;
+    dv = gi(fn.phi_dsts, ps + k, 0);
+    sv = gi(fn.phi_srcs, ps + k, 0);
+    if gi(pt, sv, 0) != 0 && gi(pt, dv, 0) == 0 {
+      pt' = si(pt, dv, 1);
+      ch' = true;
+    };
+  };
+  PropStep(taint: res.pt, changed: res.ch)
+}
+
+/// Performs one full linear sweep propagating `#secret` taint through all instructions and phis.
+local ir_prop_sweep(fn: IrFunc, taint: [int]) -> PropStep {
+  n = fn.ops.len;
+  step = loop i {
+    initial .t = taint;
+    initial .ch = false;
+    while i < n;
+    op = gi(fn.ops, i, 0);
+    cur = gi(t, i, 0);
+    s0 = ir_uses_a0(op) && gi(t, gi(fn.a0, i, 0), 0) != 0;
+    s1 = ir_uses_a1(op) && gi(t, gi(fn.a1, i, 0), 0) != 0;
+    s2 = ir_uses_a2(op) && gi(t, gi(fn.a2, i, 0), 0) != 0;
+    if op == IR_JMP {
+      ps = ir_prop_jmp_slice(fn, t, gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+      t' = ps.taint;
+      ch' = ch || ps.changed;
+    } else if cur == 0 && ir_produces_val(op) && (s0 || s1 || s2) {
+      t' = si(t, i, 1);
+      ch' = true;
+    };
+  };
+  PropStep(taint: step.t, changed: step.ch)
+}
+
+/// Propagates `#secret` taint across value edges and `IR_JMP` phi edges in linear `O(N)` sweeps.
+///
+/// ## Params
+/// - [fn]: Validated `IrFunc`.
+///
+/// ## Returns
+/// Taint bit vector (`0` public, `1` `#secret`) of length `fn.ops.len`.
+ir_propagate_secret(fn: IrFunc) -> [int] = loop pass {
+  initial .taint = fn.secret;
+  initial .changed = true;
+  while pass < 4 && changed;
+  ps = ir_prop_sweep(fn, taint);
+  taint' = ps.taint;
+  changed' = ps.changed;
+}.taint;
+
+/// Validates strict `@cryptosafe` DOIT & cache/branch-oblivious rules against propagated [taint].
+local ir_check_cryptosafe(fn: IrFunc, taint: [int]) -> bool {
+  n = fn.ops.len;
+  loop i {
+    initial .ok = true;
+    while i < n && ok;
+    op = gi(fn.ops, i, 0);
+    t0 = ir_uses_a0(op) && gi(taint, gi(fn.a0, i, 0), 0) != 0;
+    t1 = ir_uses_a1(op) && gi(taint, gi(fn.a1, i, 0), 0) != 0;
+    t2 = ir_uses_a2(op) && gi(taint, gi(fn.a2, i, 0), 0) != 0;
+    bad_div = op == IR_DIV || op == IR_MOD;
+    bad_br = op == IR_BR_IF && t0;
+    bad_mem = (op == IR_LOAD_I64 || op == IR_STORE_I64 || op == IR_RODATA_LUT_LOAD) && t0;
+    bad_fp = op >= IR_FADD && op <= IR_FMA && (t0 || t1 || t2);
+    bad_ind = (op == IR_CALL_INDIRECT || op == IR_TAIL_CALL_INDIRECT) && t0;
+    if bad_div || bad_br || bad_mem || bad_fp || bad_ind {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Validates [fn] structure, operand types, ISA feature gates, and `@cryptosafe` security rules.
+///
+/// ## Params
+/// - [fn]: Candidate `IrFunc`.
+///
+/// ## Returns
+/// Propagated `#secret` taint vector on success, or `#invalidIr` / `#cryptoViolation` fail-closed.
+ir_validate(fn: IrFunc) -> [int] | #invalidIr | #cryptoViolation {
+  n = fn.ops.len;
+  lens_ok = fn.types.len == n
+    && fn.a0.len == n
+    && fn.a1.len == n
+    && fn.a2.len == n
+    && fn.imm.len == n
+    && fn.secret.len == n
+    && fn.phi_dsts.len == fn.phi_srcs.len;
+  if !lens_ok { #invalidIr } else {
+    match ir_build_block_map(fn) {
+      #invalidIr -> #invalidIr,
+      vblk -> if !ir_check_operands(fn, vblk) { #invalidIr } else {
+        taint = ir_propagate_secret(fn);
+        if fn.cryptosafe && !ir_check_cryptosafe(fn, taint) then #cryptoViolation else taint
+      },
+    }
+  }
+}

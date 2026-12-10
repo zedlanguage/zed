@@ -1,0 +1,204 @@
+//! `O(n log n)` live-interval analysis, `O(log B)` segment-tree loop-backedge lifetime extension, and
+//! `O(log C)` call-crossing binary search for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Consumed by `regalloc.zed`.
+
+import bytes_util.{fill_ints, gi, si};
+
+import ir.{
+  IR_BLOCK_PARAM,
+  IR_JMP,
+  IR_PARAM,
+  IrFunc,
+  TY_F64,
+  ir_is_call,
+  ir_produces_val,
+  ir_uses_a0,
+  ir_uses_a1,
+  ir_uses_a2,
+  ir_uses_call_args,
+};
+
+/// Live-interval summary produced prior to linear-scan register allocation.
+///
+/// ## Fields
+/// - [end_pos]: Last-use / loop-extended program position for each instruction `0..<N`.
+/// - [crosses_call]: `1` iff the vreg's live range spans a non-tail function call, else `0`.
+/// - [max_out_stack]: Maximum outgoing stack-argument slots required at any call site.
+struct LiveInfo { end_pos: [int], crosses_call: [int], max_out_stack: int }
+
+/// Builds an iterative max segment tree of size `2 * nb` over [arr] in `O(nb)`.
+local seg_build(arr: [int], nb: int) -> [int] {
+  t0 = fill_ints(nb * 2, -1);
+  t1 = loop i {
+    initial .t = t0;
+    while i < nb;
+    t' = si(t, nb + i, gi(arr, i, -1));
+  }.t;
+  loop k {
+    initial .t = t1;
+    initial idx = nb - 1;
+    while idx >= 1;
+    lv = gi(t, idx * 2, -1);
+    rv = gi(t, idx * 2 + 1, -1);
+    t' = si(t, idx, if lv >= rv then lv else rv);
+    idx' = idx - 1;
+  }.t
+}
+
+/// Queries `max_{k in [lo, hi]} arr[k]` on segment tree [tree] of width [nb] in `O(log nb)`.
+local seg_query_max(tree: [int], nb: int, lo: int, hi: int) -> int {
+  if lo > hi || nb <= 0 { -1 } else {
+    loop {
+      initial l = nb + (if lo < 0 then 0 else lo);
+      initial r = nb + (if hi >= nb then nb - 1 else hi);
+      initial .ans = -1;
+      while l <= r;
+      vl = if bitAnd(l, 1) == 1 then gi(tree, l, -1) else -1;
+      vr = if bitAnd(r, 1) == 0 then gi(tree, r, -1) else -1;
+      m1 = if vl > ans then vl else ans;
+      ans' = if vr > m1 then vr else m1;
+      l' = shr(l + (if bitAnd(l, 1) == 1 then 1 else 0), 1);
+      r' = shr(r - (if bitAnd(r, 1) == 0 then 1 else 0), 1);
+    }.ans
+  }
+}
+
+/// Returns `true` iff sorted [calls] contains any index strictly inside `(start_pos, end_pos)`.
+local has_call_in_range(calls: [int], start_pos: int, end_pos: int) -> bool {
+  if calls.len == 0 || end_pos <= start_pos + 1 { false } else {
+    res = loop {
+      initial .lo = 0;
+      initial hi = calls.len;
+      while lo < hi;
+      mid = shr(lo + hi, 1);
+      if gi(calls, mid, 0) <= start_pos {
+        lo' = mid + 1;
+      } else {
+        hi' = mid;
+      };
+    };
+    res.lo < calls.len && gi(calls, res.lo, 0) < end_pos
+  }
+}
+
+/// Extends `end_pos` for all `call_args` of instruction [i] and returns outgoing stack slot count.
+local scan_call_uses(fn: IrFunc, end_pos: [int], i: int, start: int, len: int) -> ([int], int) {
+  res = loop k {
+    initial .ep = end_pos;
+    initial .gprs = 0;
+    initial .xmms = 0;
+    while k < len;
+    av = gi(fn.call_args, start + k, 0);
+    cur = gi(ep, av, av);
+    ep' = if i > cur then si(ep, av, i) else ep;
+    is_f64 = gi(fn.types, av, 0) == TY_F64;
+    xmms' = xmms + (if is_f64 then 1 else 0);
+    gprs' = gprs + (if is_f64 then 0 else 1);
+  };
+  ov_g = if res.gprs > 6 then res.gprs - 6 else 0;
+  ov_x = if res.xmms > 8 then res.xmms - 8 else 0;
+  (res.ep, ov_g + ov_x)
+}
+
+/// Extends `end_pos` for all `phi_srcs` and `phi_dsts` on `IR_JMP` instruction [i].
+local scan_phi_uses(fn: IrFunc, end_pos: [int], i: int, start: int, len: int) -> [int] = loop k {
+  initial .ep = end_pos;
+  while k < len;
+  sv = gi(fn.phi_srcs, start + k, 0);
+  dv = gi(fn.phi_dsts, start + k, 0);
+  e1 = if i > gi(ep, sv, sv) then si(ep, sv, i) else ep;
+  ep' = if i > gi(e1, dv, dv) then si(e1, dv, i) else e1;
+}.ep;
+
+/// Extends `end_pos` of all `IR_PARAM`/`IR_BLOCK_PARAM` instructions inside one block `[bs, bs+bl)`.
+local extend_block_params(fn: IrFunc, end_pos: [int], bs: int, bl: int) -> [int] {
+  last_p = loop k {
+    initial .lp = bs - 1;
+    while k < bl;
+    op = gi(fn.ops, bs + k, -1);
+    if op == IR_PARAM || op == IR_BLOCK_PARAM {
+      lp' = bs + k;
+    };
+  }.lp;
+  if last_p <= bs { end_pos } else {
+    loop k {
+      initial .e2 = end_pos;
+      while bs + k <= last_p;
+      idx = bs + k;
+      op = gi(fn.ops, idx, -1);
+      if (op == IR_PARAM || op == IR_BLOCK_PARAM) && last_p > gi(e2, idx, idx) {
+        e2' = si(e2, idx, last_p);
+      };
+    }.e2
+  }
+}
+
+/// Ensures simultaneous `IR_PARAM`s (block 0) and `IR_BLOCK_PARAM`s stay mutually live at entry.
+local extend_entry_params(fn: IrFunc, end_pos: [int]) -> [int] = loop b {
+  initial .ep = end_pos;
+  while b < fn.num_blocks;
+  ep' = extend_block_params(fn, ep, gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+}.ep;
+
+/// Computes exact `O(n log n)` live intervals, loop extensions, call crossings, and stack arg needs.
+///
+/// ## Params
+/// - [fn]: Validated `IrFunc`.
+/// - [vblk]: Block ownership map from `ir_build_block_map`.
+///
+/// ## Returns
+/// Populated [LiveInfo].
+compute_liveness(fn: IrFunc, vblk: [int]) -> LiveInfo {
+  n = fn.ops.len;
+  nb = fn.num_blocks;
+  ep0 = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+  }.out;
+  pass1 = loop i {
+    initial .ep = ep0;
+    initial .calls: [int] = [];
+    initial .hdr_end = fill_ints(nb, -1);
+    initial .max_stk = 0;
+    while i < n;
+    op = gi(fn.ops, i, 0);
+    u0 = gi(fn.a0, i, 0);
+    u1 = gi(fn.a1, i, 0);
+    u2 = gi(fn.a2, i, 0);
+    e1 = if ir_uses_a0(op) && i > gi(ep, u0, u0) then si(ep, u0, i) else ep;
+    e2 = if ir_uses_a1(op) && i > gi(e1, u1, u1) then si(e1, u1, i) else e1;
+    e3 = if ir_uses_a2(op) && i > gi(e2, u2, u2) then si(e2, u2, i) else e2;
+    e4, stk = if ir_uses_call_args(op) { scan_call_uses(fn, e3, i, u1, u2) } else { (e3, 0) };
+    ep' = if op == IR_JMP { scan_phi_uses(fn, e4, i, u1, u2) } else { e4 };
+    if ir_is_call(op) {
+      calls' = calls.push(i);
+    };
+    if ir_is_call(op) && stk > max_stk {
+      max_stk' = stk;
+    };
+    if op == IR_JMP && u0 <= gi(vblk, i, 0) && i > gi(hdr_end, u0, -1) {
+      hdr_end' = si(hdr_end, u0, i);
+    };
+  };
+  ep_par = extend_entry_params(fn, pass1.ep);
+  tree = seg_build(pass1.hdr_end, nb);
+  final_res = loop i {
+    initial .ep = ep_par;
+    initial .cc = fill_ints(n, 0);
+    while i < n;
+    op = gi(fn.ops, i, 0);
+    cur_end = gi(ep, i, i);
+    db = gi(vblk, i, 0);
+    eb = gi(vblk, cur_end, db);
+    q_lo = if op == IR_BLOCK_PARAM then db else db + 1;
+    loop_ext = seg_query_max(tree, nb, q_lo, eb);
+    best_end = if loop_ext > cur_end then loop_ext else cur_end;
+    ep' = if best_end > cur_end then si(ep, i, best_end) else ep;
+    if ir_produces_val(op) && has_call_in_range(pass1.calls, i, best_end) {
+      cc' = si(cc, i, 1);
+    };
+  };
+  LiveInfo(end_pos: final_res.ep, crosses_call: final_res.cc, max_out_stack: pass1.max_stk)
+}

@@ -1,0 +1,5 @@
+// Package manifest for the full Pure-Zed x86-64 native backend (`zed/backend/x64_full/`).
+// Pure compiler backend modules declare zero ambient host capabilities (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";

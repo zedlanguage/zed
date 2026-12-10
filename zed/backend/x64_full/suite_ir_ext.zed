@@ -1,0 +1,195 @@
+//! Reference Low-ZIR CFG test programs (Part 2: self & mutual `O(1)` tail recursion, closures, `zed_rt_*`
+//! 16-byte `Word` RC ABI, `.rodata` LUT indexing, and `@cryptosafe` constant-time select) for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Consumed by `suite_emit.zed`.
+
+import inst.{CC_E, CC_LE};
+
+import ir.{
+  IR_ADD,
+  IR_BR_IF,
+  IR_CALL,
+  IR_CALL_INDIRECT,
+  IR_CALL_WORD,
+  IR_CMP,
+  IR_CONST_I64,
+  IR_LOAD_I64,
+  IR_PARAM,
+  IR_RET,
+  IR_RET_WORD,
+  IR_RODATA_LUT_LOAD,
+  IR_SELECT,
+  IR_STORE_I64,
+  IR_SUB,
+  IR_SYM_ADDR_ABS64,
+  IR_TAIL_CALL,
+  IR_WIPE,
+  IR_WORD_HI,
+  IrFunc,
+  TY_I64,
+  TY_WORD_PTR,
+};
+
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+
+/// `zed_tail_sum(n, acc)`: self tail-recursion via `IR_TAIL_CALL` (`jmp rel32`, `O(1)` stack).
+///
+/// ## Returns
+/// Low-ZIR `IrFunc` computing `acc + n*(n+1)/2` in constant stack space.
+ir_tail_sum() -> IrFunc = IrFunc(
+  cryptosafe: false,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 3,
+  block_start: [0, 5, 6],
+  block_len: [5, 1, 4],
+  ops: [
+    IR_PARAM,
+    IR_PARAM,
+    IR_CONST_I64,
+    IR_CMP,
+    IR_BR_IF,
+    IR_RET,
+    IR_CONST_I64,
+    IR_SUB,
+    IR_ADD,
+    IR_TAIL_CALL,
+  ],
+  types: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  a0: [0, 0, 0, 0, 3, 1, 0, 0, 1, 7],
+  a1: [0, 0, 0, 2, 1, 0, 0, 6, 0, 0],
+  a2: [0, 0, 0, CC_LE, 2, 0, 0, 0, 0, 2],
+  imm: [0, 1, 0, 0, 0, 0, 1, 0, 0, 0],
+  secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  call_args: [7, 8],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// Mutual tail-recursion `zed_even_tail(n)` (`is_even = true`) / `zed_odd_tail(n)` (`false`).
+///
+/// ## Params
+/// - [is_even]: Selects even (`sym 8 -> 9`) or odd (`sym 9 -> 8`) parity function.
+///
+/// ## Returns
+/// Low-ZIR `IrFunc` executing mutual tail calls in `O(1)` stack space.
+ir_parity_tail(is_even: bool) -> IrFunc = IrFunc(
+  cryptosafe: false,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 3,
+  block_start: [0, 4, 6],
+  block_len: [4, 2, 3],
+  ops: [IR_PARAM, IR_CONST_I64, IR_CMP, IR_BR_IF, IR_CONST_I64, IR_RET, IR_CONST_I64, IR_SUB, IR_TAIL_CALL],
+  types: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+  a0: [0, 0, 0, 2, 0, 4, 0, 0, if is_even then 9 else 8],
+  a1: [0, 0, 1, 1, 0, 0, 0, 6, 0],
+  a2: [0, 0, CC_E, 2, 0, 0, 0, 0, 1],
+  imm: [0, 0, 0, 0, if is_even then 1 else 0, 0, 1, 0, 0],
+  secret: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+  call_args: [7],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// `zed_apply_closure(x)`: loads `zed_classify` via `R_X86_64_64` and invokes it via `call r11`.
+///
+/// ## Returns
+/// Low-ZIR `IrFunc` exercising indirect closure calls and 64-bit symbol relocations.
+ir_apply_closure() -> IrFunc = IrFunc(
+  cryptosafe: false,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 1,
+  block_start: [0],
+  block_len: [4],
+  ops: [IR_PARAM, IR_SYM_ADDR_ABS64, IR_CALL_INDIRECT, IR_RET],
+  types: [TY_I64, TY_WORD_PTR, TY_I64, TY_I64],
+  a0: [0, 0, 1, 2],
+  a1: [0, 0, 0, 0],
+  a2: [0, 0, 1, 0],
+  imm: [0, 0, 0, 0],
+  secret: [0, 0, 0, 0],
+  call_args: [0],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// `zed_rt_pipeline(val)`: Perceus `zed_rt_*` C-ABI calls, struct load/store, and `rax:rdx` `Word`.
+///
+/// ## Returns
+/// Low-ZIR `IrFunc` exercising `IR_CALL_WORD`, `IR_WORD_HI`, `IR_LOAD_I64`, `IR_STORE_I64`, `IR_RET_WORD`.
+ir_rt_pipeline() -> IrFunc = IrFunc(
+  cryptosafe: false,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 1,
+  block_start: [0],
+  block_len: [14],
+  ops: [
+    IR_PARAM,
+    IR_CONST_I64,
+    IR_ADD,
+    IR_CALL_WORD,
+    IR_WORD_HI,
+    IR_CALL,
+    IR_LOAD_I64,
+    IR_LOAD_I64,
+    IR_ADD,
+    IR_STORE_I64,
+    IR_CALL,
+    IR_CALL,
+    IR_ADD,
+    IR_RET_WORD,
+  ],
+  types: [0, 0, 0, 0, TY_WORD_PTR, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  a0: [0, 0, 0, 14, 3, 15, 4, 4, 6, 4, 16, 16, 3, 12],
+  a1: [0, 0, 1, 0, 0, 2, 0, 0, 7, 8, 3, 4, 5, 8],
+  a2: [0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0],
+  imm: [0, 10, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0],
+  secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  call_args: [0, 2, 4, 4, 4],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// `zed_lut_lookup(idx)`: loads 64-bit entry from `.rodata` offset `8` via `R_X86_64_PC32` + SIB.
+///
+/// ## Returns
+/// Low-ZIR `IrFunc` indexing an 8-element `.rodata` lookup table.
+ir_lut_lookup() -> IrFunc = IrFunc(
+  cryptosafe: false,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 1,
+  block_start: [0],
+  block_len: [3],
+  ops: [IR_PARAM, IR_RODATA_LUT_LOAD, IR_RET],
+  types: [0, 0, 0],
+  a0: [0, 0, 1],
+  a1: [0, 0, 0],
+  a2: [0, 0, 0],
+  imm: [0, 8, 0],
+  secret: [0, 0, 0],
+  call_args: [],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// `zed_crypto_select(cond, t, f)`: `@cryptosafe` branchless `cmovne` + spill zero-wipe + scrub.
+///
+/// ## Returns
+/// Low-ZIR `IrFunc` certified under strict Intel DOIT + 1-bit `#secret` CT verification.
+ir_crypto_select() -> IrFunc = IrFunc(
+  cryptosafe: true,
+  host_features: TIER_V3_PLUS_MASK,
+  num_blocks: 1,
+  block_start: [0],
+  block_len: [7],
+  ops: [IR_PARAM, IR_PARAM, IR_PARAM, IR_SELECT, IR_WIPE, IR_WIPE, IR_RET],
+  types: [0, 0, 0, 0, 0, 0, 0],
+  a0: [0, 0, 0, 0, 0, 1, 3],
+  a1: [0, 0, 0, 1, 0, 0, 0],
+  a2: [0, 0, 0, 2, 0, 0, 0],
+  imm: [0, 1, 2, 0, 0, 0, 0],
+  secret: [1, 1, 1, 0, 0, 0, 0],
+  call_args: [],
+  phi_dsts: [],
+  phi_srcs: [],
+);
