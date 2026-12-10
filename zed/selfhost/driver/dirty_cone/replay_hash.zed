@@ -1,0 +1,88 @@
+//! Framed BLAKE3 wave/eviction record hashing and list equality helpers backing `driver.dirty_cone.replay`.
+//!
+//! Mirrors: crates/zed-driver/src/dirty_cone/replay.rs
+
+import driver.dirty_cone.{ConeNodeId, cone_node_id};
+
+import driver.dirty_cone.graph.{fh_write_addr, fh_write_u32, fh_write_u64};
+
+import rt.memo.{FactAddr, fact_addr_eq, fact_addr_zero};
+
+import rt.memo.hasher.{FactHasher, fact_domain_custom, fact_hasher_finish, fact_hasher_new};
+
+/// Computes chained BLAKE3 digest for one eviction record (bit-identical to Rust).
+compute_eviction_record_digest(
+  prev_tip: FactAddr,
+  g_dig: FactAddr,
+  after_wave_count: int,
+  min_epoch: int,
+  evicted_count: int,
+) -> FactAddr {
+  h0 = fact_hasher_new(fact_domain_custom("zed.dirty_cone.eviction_record.v1"));
+  h1 = fh_write_u64(
+    fh_write_u64(
+      fh_write_u64(fh_write_addr(fh_write_addr(h0, prev_tip), g_dig), after_wave_count),
+      min_epoch,
+    ),
+    evicted_count,
+  );
+  fact_hasher_finish(h1)
+}
+
+/// Computes chained BLAKE3 digest for one wave record (bit-identical to Rust).
+compute_wave_record_digest(
+  prev_tip: FactAddr,
+  g_dig: FactAddr,
+  epoch: int,
+  input_digests: [(ConeNodeId, FactAddr)],
+  evaluated_nodes: [ConeNodeId],
+  cutoff_nodes: [ConeNodeId],
+  calm_barriers_fired: [ConeNodeId],
+  output_digests: [(ConeNodeId, FactAddr)],
+) -> FactAddr {
+  h0 = fact_hasher_new(fact_domain_custom("zed.dirty_cone.wave_record.v1"));
+  h1 = fh_write_u64(fh_write_addr(fh_write_addr(h0, prev_tip), g_dig), epoch);
+  h2 = write_node_addr_list(h1, input_digests);
+  h3 = write_node_list(h2, evaluated_nodes);
+  h4 = write_node_list(h3, cutoff_nodes);
+  h5 = write_node_list(h4, calm_barriers_fired);
+  fact_hasher_finish(write_node_addr_list(h5, output_digests))
+}
+
+/// Writes a length-prefixed list of [ConeNodeId]s into [h].
+local write_node_list(h: FactHasher, nodes: [ConeNodeId]) -> FactHasher = loop i {
+  initial .cur = fh_write_u64(h, nodes.len);
+  while i < nodes.len;
+  id = nodes[i] else #outOfBounds -> cone_node_id(0);
+  cur' = fh_write_u32(cur, id.raw);
+}.cur;
+
+/// Writes a length-prefixed list of `(ConeNodeId, FactAddr)` pairs into [h].
+local write_node_addr_list(h: FactHasher, pairs: [(ConeNodeId, FactAddr)]) -> FactHasher = loop i {
+  initial .cur = fh_write_u64(h, pairs.len);
+  while i < pairs.len;
+  (id, addr) = pairs[i] else #outOfBounds -> (cone_node_id(0), fact_addr_zero());
+  cur' = fh_write_addr(fh_write_u32(cur, id.raw), addr);
+}.cur;
+
+/// Exact structural equality for `[ConeNodeId]`.
+node_list_eq(a: [ConeNodeId], b: [ConeNodeId]) -> bool = a.len == b.len
+  && loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if (a[i] else #outOfBounds -> cone_node_id(-1)).raw != (b[i] else #outOfBounds -> cone_node_id(-2)).raw {
+      ok' = false;
+    };
+  }.ok;
+
+/// Exact structural equality for `[(ConeNodeId, FactAddr)]`.
+node_addr_list_eq(a: [(ConeNodeId, FactAddr)], b: [(ConeNodeId, FactAddr)]) -> bool = a.len == b.len
+  && loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    (ai, ad) = a[i] else #outOfBounds -> (cone_node_id(-1), fact_addr_zero());
+    (bi, bd) = b[i] else #outOfBounds -> (cone_node_id(-2), fact_addr_zero());
+    if ai.raw != bi.raw || !fact_addr_eq(ad, bd) {
+      ok' = false;
+    };
+  }.ok;

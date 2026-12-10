@@ -1,0 +1,417 @@
+//! Array, record, bytes, string, and atom primitive evaluators backing `driver.live_eval.interp_prim`.
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/interp_prim.rs
+
+import driver.live_eval.cap.{LiveEvalError};
+
+import driver.live_eval.interp_cast_str.{
+  LiveAtomVal,
+  LiveAtoms,
+  LiveRecField,
+  LiveVal,
+  live_val_atom,
+  live_val_is_atom,
+};
+
+import driver.s1_core.text.{dec_str};
+
+import zir.ir_ops.{PrimOp};
+
+/// Checks [needed] bytes against [remaining] memory budget.
+check_prim_mem(needed: int, remaining: int) -> #ok | #err(LiveEvalError) = if needed > remaining {
+  #err(
+    #evalLimitExceeded(
+      "primitive allocation of "
+        ++ dec_str(needed)
+        ++ " bytes exceeds remaining memory limit "
+        ++ dec_str(remaining),
+    ),
+  )
+} else { #ok };
+
+/// Evaluates `ArrayLen`, `ArrayGet`, `ArrayPush`, `ArrayPop`, `ArraySet`.
+eval_array_prim(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, rem: int) -> #ok(LiveVal)
+  | #err(LiveEvalError) = match op {
+  #arrayLen -> if args.len != 1 { #err(#runtimeError("ArrayLen expects 1 operand")) } else {
+    v = args[0] else #outOfBounds -> #vUnit;
+    match v {
+      #vAtom(_) -> #ok(v),
+      #vTuple(xs) -> #ok(#vInt(xs.len)),
+      _ -> #err(#runtimeError("ArrayLen expects array")),
+    }
+  },
+  #arrayGet -> if args.len != 2 { #err(#runtimeError("ArrayGet expects 2 operands")) } else {
+    a = args[0] else #outOfBounds -> #vUnit;
+    b = args[1] else #outOfBounds -> #vUnit;
+    if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(b) { #ok(b) } else {
+      match a {
+        #vTuple(xs) -> match b {
+          #vInt(i) -> if i >= 0 && i < xs.len { #ok(xs[i] else #outOfBounds -> #vUnit) } else {
+            #ok(live_val_atom(atoms.out_of_bounds))
+          },
+          _ -> #err(#runtimeError("ArrayGet expects int index")),
+        },
+        _ -> #err(#runtimeError("ArrayGet expects array")),
+      }
+    }
+  },
+  #arrayPush -> if args.len != 2 { #err(#runtimeError("ArrayPush expects 2 operands")) } else {
+    a = args[0] else #outOfBounds -> #vUnit;
+    elem = args[1] else #outOfBounds -> #vUnit;
+    match a {
+      #vAtom(_) -> #ok(a),
+      #vTuple(xs) -> match check_prim_mem((xs.len + 1) * 24, rem) {
+        #err(e) -> #err(e),
+        #ok -> #ok(#vTuple(xs.push(elem))),
+      },
+      _ -> #err(#runtimeError("ArrayPush expects array")),
+    }
+  },
+  #arrayPop -> if args.len != 1 { #err(#runtimeError("ArrayPop expects 1 operand")) } else {
+    a = args[0] else #outOfBounds -> #vUnit;
+    match a {
+      #vAtom(_) -> #ok(a),
+      #vTuple(xs) -> match xs.pop() {
+        #empty -> #ok(live_val_atom(atoms.empty)),
+        (rest, last) -> #ok(#vTuple([#vTuple(rest), last])),
+      },
+      _ -> #err(#runtimeError("ArrayPop expects array")),
+    }
+  },
+  #arraySet -> if args.len != 3 { #err(#runtimeError("ArraySet expects 3 operands")) } else {
+    a = args[0] else #outOfBounds -> #vUnit;
+    iv = args[1] else #outOfBounds -> #vUnit;
+    val = args[2] else #outOfBounds -> #vUnit;
+    if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(iv) { #ok(iv) } else {
+      match a {
+        #vTuple(xs) -> match iv {
+          #vInt(i) -> if i < 0 || i >= xs.len { #ok(live_val_atom(atoms.out_of_bounds)) } else {
+            match check_prim_mem(xs.len * 24, rem) {
+              #err(e) -> #err(e),
+              #ok -> #ok(#vTuple(xs.set(i, val) else #outOfBounds -> [])),
+            }
+          },
+          _ -> #err(#runtimeError("ArraySet expects int index")),
+        },
+        _ -> #err(#runtimeError("ArraySet expects array")),
+      }
+    }
+  },
+  _ -> #err(#runtimeError("invalid array prim")),
+};
+
+/// Evaluates `RecordMake`, `RecordGet`, and `RecordWith`.
+eval_record_prim(op: PrimOp, args: [LiveVal], rem: int) -> #ok(LiveVal) | #err(LiveEvalError) = match op {
+  #recordMake -> if args.len mod 2 != 0 {
+    #err(#runtimeError("RecordMake expects even operand count"))
+  } else {
+    match check_prim_mem(args.len div 2 * 32, rem) {
+      #err(e) -> #err(e),
+      #ok -> {
+        st = loop i {
+          initial .fs: [LiveRecField] = [];
+          initial .bad = false;
+          while i * 2 + 1 < args.len && !bad;
+          kv = args[i * 2] else #outOfBounds -> #vUnit;
+          vv = args[i * 2 + 1] else #outOfBounds -> #vUnit;
+          match kv {
+            #vAtom(av) -> {
+              fs' = upsert_rec_field(fs, av.name.raw, vv);
+            },
+            _ -> {
+              bad' = true;
+            },
+          };
+        };
+        if st.bad then #err(#runtimeError("RecordMake key must be atom")) else #ok(#vRecord(st.fs))
+      },
+    }
+  },
+  #recordGet(sym) -> if args.len != 1 { #err(#runtimeError("RecordGet expects 1 operand")) } else {
+    rec = args[0] else #outOfBounds -> #vUnit;
+    match rec {
+      #vAtom(_) -> #ok(rec),
+      #vRecord(fs) -> match lookup_rec_field(fs, sym.raw) {
+        #none -> #err(#runtimeError("missing record field sym#" ++ dec_str(sym.raw))),
+        v -> #ok(v),
+      },
+      _ -> #err(#runtimeError("RecordGet expects record")),
+    }
+  },
+  #recordWith(sym) -> if args.len != 2 { #err(#runtimeError("RecordWith expects 2 operands")) } else {
+    rec = args[0] else #outOfBounds -> #vUnit;
+    val = args[1] else #outOfBounds -> #vUnit;
+    match rec {
+      #vAtom(_) -> #ok(rec),
+      #vRecord(fs) -> match check_prim_mem((fs.len + 1) * 32, rem) {
+        #err(e) -> #err(e),
+        #ok -> #ok(#vRecord(upsert_rec_field(fs, sym.raw, val))),
+      },
+      _ -> #err(#runtimeError("RecordWith expects record")),
+    }
+  },
+  _ -> #err(#runtimeError("invalid record prim")),
+};
+
+/// Updates or inserts a field in [fs] keeping `RC=1`.
+local upsert_rec_field(fs: [LiveRecField], sym_raw: int, val: LiveVal) -> [LiveRecField] {
+  def_f = LiveRecField(sym_raw: -1, val: #vUnit);
+  hit = loop i {
+    initial .idx = -1;
+    while i < fs.len && idx < 0;
+    if (fs[i] else #outOfBounds -> def_f).sym_raw == sym_raw {
+      idx' = i;
+    };
+  }.idx;
+  if hit >= 0 && hit < fs.len { fs.set(hit, LiveRecField(sym_raw:, val:)) else #outOfBounds -> [] } else {
+    fs.push(LiveRecField(sym_raw:, val:))
+  }
+}
+
+/// Looks up [sym_raw] in [fs].
+local lookup_rec_field(fs: [LiveRecField], sym_raw: int) -> LiveVal | #none {
+  def_f = LiveRecField(sym_raw: -1, val: #vUnit);
+  hit = loop i {
+    initial .idx = -1;
+    while i < fs.len && idx < 0;
+    if (fs[i] else #outOfBounds -> def_f).sym_raw == sym_raw {
+      idx' = i;
+    };
+  }.idx;
+  if hit < 0 then #none else (fs[hit] else #outOfBounds -> def_f).val
+}
+
+/// Evaluates `BytesMake`, `BytesLen`, `BytesGet`, and `BytesConcat`.
+eval_bytes_prim(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, rem: int) -> #ok(LiveVal)
+  | #err(LiveEvalError) = match op {
+  #bytesMake -> match check_prim_mem(args.len, rem) {
+    #err(e) -> #err(e),
+    #ok -> {
+      st = loop i {
+        initial .out: [int] = [];
+        initial .early: LiveVal | #none = #none;
+        initial .bad = false;
+        while i < args.len && early is #none && !bad;
+        el = args[i] else #outOfBounds -> #vUnit;
+        match el {
+          #vAtom(_) -> {
+            early' = el;
+          },
+          #vInt(n) -> if n < 0 || n > 255 {
+            early' = live_val_atom(atoms.invalid);
+          } else {
+            out' = out.push(n);
+          },
+          _ -> {
+            bad' = true;
+          },
+        };
+      };
+      if st.bad { #err(#runtimeError("BytesMake expects int bytes")) } else {
+        match st.early { #none -> #ok(#vBytes(st.out)), a -> #ok(a) }
+      }
+    },
+  },
+  #bytesLen -> if args.len != 1 { #err(#runtimeError("BytesLen expects 1 operand")) } else {
+    v = args[0] else #outOfBounds -> #vUnit;
+    match v {
+      #vAtom(_) -> #ok(v),
+      #vBytes(raw) -> #ok(#vInt(raw.len)),
+      _ -> #err(#runtimeError("BytesLen expects bytes")),
+    }
+  },
+  #bytesGet -> if args.len != 2 { #err(#runtimeError("BytesGet expects 2 operands")) } else {
+    a = args[0] else #outOfBounds -> #vUnit;
+    b = args[1] else #outOfBounds -> #vUnit;
+    if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(b) { #ok(b) } else {
+      match a {
+        #vBytes(raw) -> match b {
+          #vInt(i) -> if i >= 0 && i < raw.len { #ok(#vInt(raw[i] else #outOfBounds -> 0)) } else {
+            #ok(live_val_atom(atoms.out_of_bounds))
+          },
+          _ -> #err(#runtimeError("BytesGet expects int index")),
+        },
+        _ -> #err(#runtimeError("BytesGet expects bytes")),
+      }
+    }
+  },
+  #bytesConcat -> if args.len != 2 { #err(#runtimeError("BytesConcat expects 2 operands")) } else {
+    a = args[0] else #outOfBounds -> #vUnit;
+    b = args[1] else #outOfBounds -> #vUnit;
+    if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(b) { #ok(b) } else {
+      match a {
+        #vBytes(lhs) -> match b {
+          #vBytes(rhs) -> match check_prim_mem(lhs.len + rhs.len, rem) {
+            #err(e) -> #err(e),
+            #ok -> #ok(#vBytes(lhs.concat(rhs))),
+          },
+          _ -> #err(#runtimeError("BytesConcat expects bytes")),
+        },
+        _ -> #err(#runtimeError("BytesConcat expects bytes")),
+      }
+    }
+  },
+  _ -> #err(#runtimeError("invalid bytes prim")),
+};
+
+/// Evaluates `StrFromCodepoint`, `StrLen`, `StrByteLen`, `StrByteAt`, `StrCharAt`, `StrSlice`, `StrBytes`,
+/// and `StrFromBytes`.
+eval_str_prim(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, rem: int) -> #ok(LiveVal)
+  | #err(LiveEvalError) = match op {
+  #strFromCodepoint -> if args.len != 1 { #err(#runtimeError("StrFromCodepoint expects 1 operand")) } else {
+    v = args[0] else #outOfBounds -> #vUnit;
+    match v {
+      #vAtom(_) -> #ok(v),
+      #vInt(cp) -> if cp >= 0 && cp <= 55295 || cp >= 57344 && cp <= 1114111 {
+        #ok(#vStr(from_codepoint(cp)))
+      } else { #ok(live_val_atom(atoms.invalid)) },
+      _ -> #err(#runtimeError("StrFromCodepoint expects int")),
+    }
+  },
+  #strLen -> if args.len != 1 { #err(#runtimeError("StrLen expects 1 operand")) } else {
+    v = args[0] else #outOfBounds -> #vUnit;
+    match v {
+      #vAtom(_) -> #ok(v),
+      #vStr(s) -> #ok(#vInt(s.len)),
+      _ -> #err(#runtimeError("StrLen expects Utf8String")),
+    }
+  },
+  #strByteLen -> if args.len != 1 { #err(#runtimeError("StrByteLen expects 1 operand")) } else {
+    v = args[0] else #outOfBounds -> #vUnit;
+    match v {
+      #vAtom(_) -> #ok(v),
+      #vStr(s) -> #ok(#vInt(s.byte_len)),
+      _ -> #err(#runtimeError("StrByteLen expects Utf8String")),
+    }
+  },
+  #strByteAt -> if args.len != 2 { #err(#runtimeError("StrByteAt expects 2 operands")) } else {
+    a = args[0] else #outOfBounds -> #vUnit;
+    b = args[1] else #outOfBounds -> #vUnit;
+    if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(b) { #ok(b) } else {
+      match a {
+        #vStr(s) -> match b {
+          #vInt(i) -> match s.byte_at(i) {
+            #outOfBounds -> #ok(live_val_atom(atoms.out_of_bounds)),
+            bv -> #ok(#vInt(bv)),
+          },
+          _ -> #err(#runtimeError("StrByteAt expects int index")),
+        },
+        _ -> #err(#runtimeError("StrByteAt expects Utf8String")),
+      }
+    }
+  },
+  #strCharAt -> if args.len != 2 { #err(#runtimeError("StrCharAt expects 2 operands")) } else {
+    a = args[0] else #outOfBounds -> #vUnit;
+    b = args[1] else #outOfBounds -> #vUnit;
+    if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(b) { #ok(b) } else {
+      match a {
+        #vStr(s) -> match b {
+          #vInt(i) -> match s.char_at(i) {
+            #outOfBounds -> #ok(live_val_atom(atoms.out_of_bounds)),
+            ch -> #ok(#vStr(ch)),
+          },
+          _ -> #err(#runtimeError("StrCharAt expects int index")),
+        },
+        _ -> #err(#runtimeError("StrCharAt expects Utf8String")),
+      }
+    }
+  },
+  _ -> eval_str_slice_bytes_prim(op, args, atoms, rem),
+};
+
+/// Evaluates `StrSlice`, `StrBytes`, and `StrFromBytes`.
+local eval_str_slice_bytes_prim(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, rem: int) -> #ok(LiveVal)
+  | #err(LiveEvalError) = match op {
+  #strSlice -> if args.len != 3 { #err(#runtimeError("StrSlice expects 3 operands")) } else {
+    a = args[0] else #outOfBounds -> #vUnit;
+    lo_v = args[1] else #outOfBounds -> #vUnit;
+    hi_v = args[2] else #outOfBounds -> #vUnit;
+    if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(lo_v) { #ok(lo_v) } else if live_val_is_atom(
+      hi_v,
+    ) { #ok(hi_v) } else {
+      match a {
+        #vStr(s) -> match lo_v {
+          #vInt(lo) -> match hi_v {
+            #vInt(hi) -> match check_prim_mem(s.byte_len, rem) {
+              #err(e) -> #err(e),
+              #ok -> #ok(#vStr(s.slice(lo, hi))),
+            },
+            _ -> #err(#runtimeError("StrSlice end expects int")),
+          },
+          _ -> #err(#runtimeError("StrSlice start expects int")),
+        },
+        _ -> #err(#runtimeError("StrSlice expects Utf8String")),
+      }
+    }
+  },
+  #strBytes -> if args.len != 1 { #err(#runtimeError("StrBytes expects 1 operand")) } else {
+    v = args[0] else #outOfBounds -> #vUnit;
+    match v {
+      #vAtom(_) -> #ok(v),
+      #vStr(s) -> match check_prim_mem(s.byte_len, rem) {
+        #err(e) -> #err(e),
+        #ok -> {
+          bs = s.bytes();
+          arr = loop i {
+            initial .acc: [int] = [];
+            while i < bs.len;
+            acc' = acc.push(bs[i] else #outOfBounds -> 0);
+          }.acc;
+          #ok(#vBytes(arr))
+        },
+      },
+      _ -> #err(#runtimeError("StrBytes expects Utf8String")),
+    }
+  },
+  #strFromBytes -> if args.len != 1 { #err(#runtimeError("StrFromBytes expects 1 operand")) } else {
+    v = args[0] else #outOfBounds -> #vUnit;
+    match v {
+      #vAtom(_) -> #ok(v),
+      #vBytes(raw) -> match check_prim_mem(raw.len, rem) {
+        #err(e) -> #err(e),
+        #ok -> {
+          st = loop i {
+            initial .acc = "";
+            initial .bad = false;
+            while i < raw.len && !bad;
+            b = raw[i] else #outOfBounds -> -1;
+            if b >= 0 && b <= 127 {
+              acc' = acc ++ from_codepoint(b);
+            } else {
+              bad' = true;
+            };
+          };
+          if st.bad then #ok(live_val_atom(atoms.bad_encoding)) else #ok(#vStr(st.acc))
+        },
+      },
+      _ -> #err(#runtimeError("StrFromBytes expects Bytes")),
+    }
+  },
+  _ -> #err(#runtimeError("invalid string prim")),
+};
+
+/// Evaluates `AtomWrap`, `AtomTag`, `AtomPayload`, `AtomIs`, and `IsAnyAtom`.
+eval_atom_prim(op: PrimOp, args: [LiveVal]) -> #ok(LiveVal) | #err(LiveEvalError) = match op {
+  #atomWrap(sym) -> #ok(#vAtom(LiveAtomVal(name: sym, payload: args))),
+  #atomTag -> if args.len != 1 { #err(#runtimeError("AtomTag expects 1 operand")) } else {
+    match args[0] {
+      #vAtom(av) -> #ok(live_val_atom(av.name)),
+      _ -> #err(#runtimeError("AtomTag expects atom")),
+    }
+  },
+  #atomPayload -> if args.len != 1 { #err(#runtimeError("AtomPayload expects 1 operand")) } else {
+    match args[0] {
+      #vAtom(av) -> if av.payload.len == 0 { #ok(#vUnit) } else if av.payload.len == 1 {
+        #ok(av.payload[0] else #outOfBounds -> #vUnit)
+      } else { #ok(#vTuple(av.payload)) },
+      _ -> #err(#runtimeError("AtomPayload expects atom")),
+    }
+  },
+  #atomIs(sym) -> if args.len != 1 { #err(#runtimeError("AtomIs expects 1 operand")) } else {
+    match args[0] { #vAtom(av) -> #ok(#vBool(av.name.raw == sym.raw)), _ -> #ok(#vBool(false)) }
+  },
+  #isAnyAtom -> if args.len != 1 { #err(#runtimeError("IsAnyAtom expects 1 operand")) } else {
+    #ok(#vBool(live_val_is_atom(args[0] else #outOfBounds -> #vUnit)))
+  },
+  _ -> #err(#runtimeError("invalid atom prim")),
+};

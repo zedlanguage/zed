@@ -1,0 +1,156 @@
+//! Zed-default code fence auto-formatting and lexer-driven HTML syntax highlighting (`R9-04c` `ZedDoc`).
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/code_fmt.rs
+
+import driver.s1_core.text.{
+  bytes_find_byte_from,
+  str_find_sub_from,
+  str_slice_byte,
+  str_trim,
+  str_trim_end_nl,
+  xml_escape,
+};
+
+import intern.interner.{interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.format.{format_expr_with_mode};
+
+import syntax.format.canon.{format_source_canonical_with_mode};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.parser.{parse_expr_with_mode};
+
+import syntax.token.{TokenKind};
+
+/// Formats a Zed documentation code fence using Zed's canonical formatter, falling back to expression
+/// formatting or verbatim text for partial snippets.
+///
+/// Mirrors `doc_site::code_fmt::format_zed_fence_code`.
+format_zed_fence_code(code: Utf8String, mode: SyntaxMode) -> Utf8String {
+  trimmed = str_trim(code);
+  if trimmed.byte_len == 0 { "" } else {
+    match format_source_canonical_with_mode(file_id_new(0), code, mode) {
+      #parseFailed(_) -> fallback_format_expr(code, trimmed, mode),
+      #reparseFailed(_) -> fallback_format_expr(code, trimmed, mode),
+      #astMismatch(_) -> fallback_format_expr(code, trimmed, mode),
+      #commentRelocated(_) -> fallback_format_expr(code, trimmed, mode),
+      out -> str_trim_end_nl(out.formatted),
+    }
+  }
+}
+
+/// Attempts expression-only formatting before falling back to verbatim text.
+local fallback_format_expr(code: Utf8String, trimmed: Utf8String, mode: SyntaxMode) -> Utf8String {
+  (it, arena, expr_id, errors) = parse_expr_with_mode(file_id_new(0), trimmed, interner_new(), mode);
+  if errors.len == 0 then format_expr_with_mode(arena, it, expr_id, mode) else str_trim_end_nl(code)
+}
+
+/// Highlights Zed source code into `<span class="zed-*">` HTML markup using `syntax.lexer.lex_recovering`,
+/// preserving comments and whitespace verbatim.
+///
+/// Mirrors `doc_site::code_fmt::highlight_zed_code`.
+highlight_zed_code(code: Utf8String, _mode: SyntaxMode) -> Utf8String {
+  (_, lexed) = lex_recovering(file_id_new(0), code, interner_new());
+  clen = code.byte_len;
+  st = loop i {
+    initial .out = "";
+    initial .cursor = 0;
+    initial done = false;
+    while i < lexed.tokens.len && !done;
+    match lexed.tokens[i] {
+      #outOfBounds -> {
+        done' = true;
+      },
+      tok -> if tok.kind is #eof {
+        done' = true;
+      } else {
+        s0 = tok.span.start.raw;
+        e0 = tok.span.end.raw;
+        start = if s0 < clen then s0 else clen;
+        end = if e0 < clen then e0 else clen;
+        o1 = if start > cursor then out ++ render_gap_comments(str_slice_byte(code, cursor, start)) else out;
+        if end > start {
+          slice = str_slice_byte(code, start, end);
+          out' = match token_css_class(tok.kind, slice) {
+            #none -> o1 ++ xml_escape(slice),
+            cls -> o1 ++ "<span class=\"" ++ cls ++ "\">" ++ xml_escape(slice) ++ "</span>",
+          };
+          cursor' = end;
+        } else {
+          out' = o1;
+        };
+      },
+    };
+  };
+  if st.cursor < clen { st.out ++ render_gap_comments(str_slice_byte(code, st.cursor, clen)) } else { st.out }
+}
+
+/// Maps [kind] and token [text] to a `zed-*` CSS highlight class, or `#none`.
+local token_css_class(kind: TokenKind, text: Utf8String) -> Utf8String | #none = match kind {
+  #kw(_) -> "zed-kw",
+  #annot(_) -> "zed-kw",
+  #atom(_) -> "zed-atom",
+  #wildAtom -> "zed-atom",
+  #stringLit -> "zed-str",
+  #intLit -> "zed-num",
+  #ratLit -> "zed-num",
+  #floatLit -> "zed-num",
+  #ident(_) -> if is_type_like_ident(text) then "zed-ty" else #none,
+  _ -> #none,
+};
+
+/// Returns `true` for primitive or uppercase-initial type identifiers.
+local is_type_like_ident(name: Utf8String) -> bool {
+  prim = match name {
+    "int" -> true,
+    "i8" -> true,
+    "i16" -> true,
+    "i32" -> true,
+    "i64" -> true,
+    "u8" -> true,
+    "u16" -> true,
+    "u32" -> true,
+    "u64" -> true,
+    "f16" -> true,
+    "bf16" -> true,
+    "f32" -> true,
+    "f64" -> true,
+    "rat" -> true,
+    "bool" -> true,
+    "Utf8String" -> true,
+    "Byte" -> true,
+    "MainArgs" -> true,
+    _ -> false,
+  };
+  if prim { true } else if name.byte_len > 0 {
+    b0 = name.byte_at(0) else #outOfBounds -> 0;
+    b0 >= 65 && b0 <= 90
+  } else { false }
+}
+
+/// Renders whitespace and `//` line comments inside a lexer gap.
+local render_gap_comments(gap: Utf8String) -> Utf8String {
+  loop {
+    initial rest = gap;
+    initial .out = "";
+    while rest.byte_len > 0;
+    pos = str_find_sub_from(rest, "//", 0);
+    if pos < 0 {
+      out' = out ++ xml_escape(rest);
+      rest' = "";
+    } else {
+      o1 = if pos > 0 then out ++ xml_escape(str_slice_byte(rest, 0, pos)) else out;
+      after = str_slice_byte(rest, pos, rest.byte_len);
+      nl = bytes_find_byte_from(after.bytes(), 10, 0);
+      end = if nl < 0 then after.byte_len else nl;
+      cmt = str_slice_byte(after, 0, end);
+      out' = o1 ++ "<span class=\"zed-cmt\">" ++ xml_escape(cmt) ++ "</span>";
+      rest' = str_slice_byte(after, end, after.byte_len);
+    };
+  }.out
+}

@@ -1,0 +1,484 @@
+//! Lexical cross-link resolver (`[sym]`, `[param]`, `[field]`, `[#atom]`, `[Point.dist]`, `[Point::x]`,
+//! `[mod.sym]`, `[pkg.mod.sym]`), bounded Levenshtein closest-match suggestions, and path-safe HTML anchor
+//! generation (`R9-04c` `ZedDoc`).
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/links.rs
+
+import driver.doc_site.extract.{
+  DocImport,
+  DocItem,
+  DocItemKind,
+  DocModule,
+  doc_item_kind_as_str,
+  doc_item_sentinel,
+  doc_module_sentinel,
+};
+
+import driver.doc_site.parse_doc.{DocField};
+
+import driver.s1_core.sort.{sort_dedup_strs};
+
+import driver.s1_core.text.{
+  bytes_rfind_byte,
+  bytes_slice_str,
+  is_ascii_alnum,
+  str_cmp,
+  str_join,
+  str_split_once,
+  str_starts_with,
+  str_strip_prefix,
+  str_trim,
+};
+
+import ds.id.{fill_ints, set_int};
+
+import syntax.lexer.scanner.{utf8_char_at};
+
+/// Indexed symbol target in [LinkIndex].
+///
+/// Mirrors `doc_site::links::SymbolEntry`.
+struct SymbolEntry {
+  pkg: Utf8String,
+  mod_path: Utf8String,
+  kind: DocItemKind,
+  qualified_name: Utf8String,
+  href_from_module: Utf8String,
+  anchor: Utf8String,
+  signature: Utf8String,
+}
+
+/// Resolution outcome for a `[name]` or `[label][Target]` cross-link.
+///
+/// Mirrors `doc_site::links::ResolvedLink`.
+type ResolvedLink = #linkParam(Utf8String, Utf8String)
+  | #linkTypeParam(Utf8String, Utf8String)
+  | #linkField(Utf8String, Utf8String)
+  | #linkAtom(Utf8String)
+  | #linkItem(Utf8String, DocItemKind)
+  | #linkModule(Utf8String)
+  | #linkUnresolved(Utf8String | #none);
+
+/// Scope context for lexical cross-link resolution.
+///
+/// Mirrors `doc_site::links::LinkContext`.
+struct LinkContext { module: DocModule, item: DocItem | #none }
+
+/// Deterministic `O(1)` symbol and module cross-link index over a documentation workspace.
+///
+/// Mirrors `doc_site::links::LinkIndex`.
+struct LinkIndex {
+  exact: Map(Utf8String, SymbolEntry),
+  modules: Map(Utf8String, Utf8String),
+  all_names: [Utf8String],
+}
+
+/// Builds a complete cross-link index in `O(N log N)` time.
+///
+/// Mirrors `LinkIndex::build`.
+link_index_build(modules: [DocModule]) -> LinkIndex {
+  def_m = doc_module_sentinel();
+  st = loop mi {
+    initial .exact: Map(Utf8String, SymbolEntry) = Map();
+    initial .mod_map: Map(Utf8String, Utf8String) = Map();
+    initial .names: [Utf8String] = [];
+    while mi < modules.len;
+    m = modules[mi] else #outOfBounds -> def_m;
+    mod_href = module_rel_href(m.pkg, m.mod_path);
+    pkg_mod = m.pkg ++ "." ++ m.mod_path;
+    mm1 = mod_map.set(pkg_mod, mod_href);
+    mm2 = if mm1.contains(m.mod_path) then mm1 else mm1.set(m.mod_path, mod_href);
+    last_seg = last_dot_seg(m.mod_path);
+    mm3 = if last_seg.byte_len > 0 && !mm2.contains(last_seg) then mm2.set(last_seg, mod_href) else mm2;
+    ns0 = names.push(m.mod_path);
+    ist = insert_module_items(m, mod_href, exact, ns0);
+    (ex2, ns2) = ist;
+    exact' = ex2;
+    mod_map' = mm3;
+    names' = ns2;
+  };
+  LinkIndex(exact: st.exact, modules: st.mod_map, all_names: sort_dedup_strs(st.names))
+}
+
+/// Inserts all items and fields of [m] into `(exact, names)`.
+local insert_module_items(
+  m: DocModule,
+  mod_href: Utf8String,
+  exact0: Map(Utf8String, SymbolEntry),
+  names0: [Utf8String],
+) -> (Map(Utf8String, SymbolEntry), [Utf8String]) {
+  def_it = doc_item_sentinel();
+  def_f = DocField(name: "", ty: "", default: #none, is_local: false, doc_lines: []);
+  st = loop ii {
+    initial .ex = exact0;
+    initial .ns = names0;
+    while ii < m.items.len;
+    item = m.items[ii] else #outOfBounds -> def_it;
+    anchor = item_anchor_id(item);
+    entry = SymbolEntry(
+      pkg: m.pkg,
+      mod_path: m.mod_path,
+      kind: item.kind,
+      qualified_name: item.qualified_name,
+      href_from_module: mod_href ++ "#" ++ anchor,
+      anchor:,
+      signature: item.signature,
+    );
+    lkey = m.pkg ++ "::" ++ m.mod_path ++ "::" ++ item.qualified_name;
+    mq = m.mod_path ++ "." ++ item.qualified_name;
+    pq = m.pkg ++ "." ++ m.mod_path ++ "." ++ item.qualified_name;
+    e1 = ex.set(lkey, entry);
+    e2 = if e1.contains(mq) then e1 else e1.set(mq, entry);
+    e3 = e2.set(pq, entry);
+    n1 = ns.push(item.qualified_name).push(mq).push(pq);
+    fst = loop fi {
+      initial .fex = e3;
+      initial .fns = n1;
+      while fi < item.fields.len;
+      f = item.fields[fi] else #outOfBounds -> def_f;
+      fa = field_anchor_id(item, f.name);
+      fq = item.name ++ "::" ++ f.name;
+      fent = SymbolEntry(
+        pkg: m.pkg,
+        mod_path: m.mod_path,
+        kind: item.kind,
+        qualified_name: fq,
+        href_from_module: mod_href ++ "#" ++ fa,
+        anchor: fa,
+        signature: f.name ++ ": " ++ f.ty,
+      );
+      fkl = m.pkg ++ "::" ++ m.mod_path ++ "::" ++ fq;
+      fkm = m.mod_path ++ "." ++ fq;
+      fkp = m.pkg ++ "." ++ m.mod_path ++ "." ++ fq;
+      fe1 = fex.set(fkl, fent);
+      fe2 = if fe1.contains(fkm) then fe1 else fe1.set(fkm, fent);
+      fex' = fe2.set(fkp, fent);
+      fns' = fns.push(fq);
+    };
+    ex' = fst.fex;
+    ns' = fst.fns;
+  };
+  (st.ex, st.ns)
+}
+
+/// Zero-allocation exact `O(1)` lookup by pre-qualified key (`"mod.sym"` or `"pkg.mod.sym"`).
+///
+/// Mirrors `LinkIndex::lookup_exact`.
+link_index_lookup_exact(idx: LinkIndex, key: Utf8String) -> SymbolEntry | #none = match idx.exact.get(key) {
+  #notFound -> #none,
+  e -> e,
+};
+
+/// `O(1)` lookup of a symbol's canonical signature in [ctx].
+///
+/// Mirrors `LinkIndex::lookup_signature`.
+link_index_lookup_signature(idx: LinkIndex, ctx: LinkContext, target: Utf8String) -> Utf8String | #none {
+  t = str_trim(target);
+  match resolve_same_module(idx, ctx.module, t) {
+    #none -> match resolve_via_imports(idx, ctx.module, t) {
+      #none -> match idx.exact.get(t) { #notFound -> #none, e -> e.signature },
+      e -> e.signature,
+    },
+    e -> e.signature,
+  }
+}
+
+/// Resolves [target] in exact lexical precedence: own params/tparams/fields -> `#atom` -> same-module ->
+/// imports -> workspace-qualified item -> module page -> `#linkUnresolved(suggestion)`.
+///
+/// Mirrors `LinkIndex::resolve_link`.
+link_index_resolve(idx: LinkIndex, ctx: LinkContext, target: Utf8String) -> ResolvedLink {
+  t = str_trim(target);
+  own: ResolvedLink | #none = match ctx.item {
+    #none -> #none,
+    item -> if str_list_contains(item.params, t) {
+      #linkParam(t, "#" ++ param_anchor_id(item, t))
+    } else if str_list_contains(item.type_params, t) {
+      #linkTypeParam(t, "#" ++ tparam_anchor_id(item, t))
+    } else if field_list_contains(item.fields, t) { #linkField(t, "#" ++ field_anchor_id(item, t)) } else {
+      #none
+    },
+  };
+  match own {
+    #none -> if str_starts_with(t, "#") && t.byte_len > 1 { #linkAtom(t) } else {
+      match resolve_same_module(idx, ctx.module, t) {
+        #none -> match resolve_via_imports(idx, ctx.module, t) {
+          #none -> match idx.exact.get(t) {
+            #notFound -> match idx.modules.get(t) {
+              #notFound -> #linkUnresolved(closest_suggestion(idx, ctx, t)),
+              href -> #linkModule(href),
+            },
+            e -> #linkItem(e.href_from_module, e.kind),
+          },
+          e -> #linkItem(e.href_from_module, e.kind),
+        },
+        e -> #linkItem("#" ++ e.anchor, e.kind),
+      }
+    },
+    found -> found,
+  }
+}
+
+/// Resolves [target] within the same module [m].
+local resolve_same_module(idx: LinkIndex, m: DocModule, target: Utf8String) -> SymbolEntry | #none {
+  key = m.pkg ++ "::" ++ m.mod_path ++ "::" ++ target;
+  match idx.exact.get(key) { #notFound -> #none, e -> e }
+}
+
+/// Resolves [target] through [m.imports] (selective imports, unit aliases, and last-segment prefixes).
+local resolve_via_imports(idx: LinkIndex, m: DocModule, target: Utf8String) -> SymbolEntry | #none {
+  base_sym = match str_split_once(target, "::") {
+    #none -> match str_split_once(target, ".") { #none -> target, (b, _) -> b },
+    (b, _) -> b,
+  };
+  empty_s: [Utf8String] = [];
+  def_imp: DocImport = DocImport(path: empty_s, alias: #none, selective: empty_s);
+  loop i {
+    initial .hit: SymbolEntry | #none = #none;
+    while i < m.imports.len && hit is #none;
+    imp: DocImport = m.imports[i] else #outOfBounds -> def_imp;
+    mod_dotted = str_join(imp.path, ".");
+    h1: SymbolEntry | #none = if str_list_contains(imp.selective, target)
+      || str_list_contains(imp.selective, base_sym) {
+      match idx.exact.get(mod_dotted ++ "." ++ target) { #notFound -> #none, e -> e }
+    } else { #none };
+    h2: SymbolEntry | #none = match h1 {
+      #none -> match imp.alias {
+        #none -> #none,
+        al -> match strip_qual_prefix(target, al) {
+          #none -> #none,
+          rest -> match idx.exact.get(mod_dotted ++ "." ++ rest) { #notFound -> #none, e -> e },
+        },
+      },
+      found -> found,
+    };
+    h3: SymbolEntry | #none = match h2 {
+      #none -> if imp.path.len > 0 {
+        last = imp.path[imp.path.len - 1] else #outOfBounds -> "";
+        match strip_qual_prefix(target, last) {
+          #none -> #none,
+          rest -> match idx.exact.get(mod_dotted ++ "." ++ rest) { #notFound -> #none, e -> e },
+        }
+      } else { #none },
+      found -> found,
+    };
+    hit' = h3;
+  }.hit
+}
+
+/// Strips `prefix.` from [target] when present.
+local strip_qual_prefix(target: Utf8String, prefix: Utf8String) -> Utf8String | #none {
+  match str_strip_prefix(target, prefix) { #none -> #none, r -> str_strip_prefix(r, ".") }
+}
+
+/// Computes deterministic closest-match symbol suggestion within edit distance `<= 3`.
+local closest_suggestion(idx: LinkIndex, ctx: LinkContext, target: Utf8String) -> Utf8String | #none {
+  b0: #none | #some((int, Utf8String)) = match ctx.item {
+    #none -> #none,
+    item -> {
+      b1 = consider_strs(target, item.params, #none);
+      b2 = consider_strs(target, item.type_params, b1);
+      fnames = loop fi {
+        initial .acc: [Utf8String] = [];
+        while fi < item.fields.len;
+        acc' = match item.fields[fi] { #outOfBounds -> acc, f -> acc.push(f.name) };
+      }.acc;
+      consider_strs(target, fnames, b2)
+    },
+  };
+  mod_names = loop mi {
+    initial .acc: [Utf8String] = [];
+    while mi < ctx.module.items.len;
+    acc' = match ctx.module.items[mi] { #outOfBounds -> acc, it -> acc.push(it.qualified_name) };
+  }.acc;
+  b_mod = consider_strs(target, mod_names, b0);
+  b_all = consider_strs(target, idx.all_names, b_mod);
+  match b_all {
+    #none -> #none,
+    #some(pair) -> {
+      (_, s) = pair;
+      s
+    },
+  }
+}
+
+/// Updates best `(dist, name)` across candidate strings in [cands].
+consider_strs(target: Utf8String, cands: [Utf8String], best0: #none | #some((int, Utf8String))) -> #none
+  | #some((int, Utf8String)) = loop i {
+  initial .best = best0;
+  while i < cands.len;
+  cand = cands[i] else #outOfBounds -> "";
+  best' = match bounded_levenshtein(target, cand, 3) {
+    #none -> best,
+    dist -> match best {
+      #none -> #some((dist, cand)),
+      #some(pair) -> {
+        (bd, bc) = pair;
+        if dist < bd || dist == bd && str_cmp(cand, bc) < 0 then #some((dist, cand)) else #some((bd, bc))
+      },
+    },
+  };
+}.best;
+
+/// Decodes a UTF-8 string into Unicode scalar codepoints for Levenshtein distance.
+local decode_chars(s: Utf8String) -> [int] {
+  bs = s.bytes();
+  loop {
+    initial i = 0;
+    initial .out: [int] = [];
+    while i < bs.len;
+    (cp, clen) = utf8_char_at(bs, i);
+    step = if clen > 0 then clen else 1;
+    out' = out.push(cp);
+    i' = i + step;
+  }.out
+}
+
+/// Computes Levenshtein edit distance if `<= max_dist`, returning `#none` early otherwise.
+///
+/// Mirrors `doc_site::links::bounded_levenshtein`.
+bounded_levenshtein(a: Utf8String, b: Utf8String, max_dist: int) -> int | #none {
+  ac = decode_chars(a);
+  bc = decode_chars(b);
+  diff = if ac.len >= bc.len then ac.len - bc.len else bc.len - ac.len;
+  if diff > max_dist { #none } else {
+    prev0 = loop j {
+      initial .acc: [int] = [];
+      while j <= bc.len;
+      acc' = acc.push(j);
+    }.acc;
+    st = loop i {
+      initial .prev = prev0;
+      initial .aborted = false;
+      while i < ac.len && !aborted;
+      ca = ac[i] else #outOfBounds -> 0;
+      row = loop j {
+        initial .curr = set_int(fill_ints(bc.len + 1, 0), 0, i + 1);
+        initial .rmin = i + 1;
+        while j < bc.len;
+        cb = bc[j] else #outOfBounds -> 0;
+        cost = if ca != cb then 1 else 0;
+        del = (prev[j + 1] else #outOfBounds -> 0) + 1;
+        ins = (curr[j] else #outOfBounds -> 0) + 1;
+        sub = (prev[j] else #outOfBounds -> 0) + cost;
+        m1 = if del < ins then del else ins;
+        val = if m1 < sub then m1 else sub;
+        curr' = set_int(curr, j + 1, val);
+        if val < rmin {
+          rmin' = val;
+        };
+      };
+      if row.rmin > max_dist {
+        aborted' = true;
+      } else {
+        prev' = row.curr;
+      };
+    };
+    if st.aborted { #none } else {
+      dist = st.prev[bc.len] else #outOfBounds -> max_dist + 1;
+      if dist <= max_dist then dist else #none
+    }
+  }
+}
+
+/// Relative href from `modules/<pkg>/<mod>.html` to `modules/<target_pkg>/<target_mod>.html`.
+///
+/// Mirrors `doc_site::links::module_rel_href`.
+module_rel_href(pkg: Utf8String, mod_path: Utf8String) -> Utf8String = "../"
+  ++ safe_path_segment(pkg)
+  ++ "/"
+  ++ safe_path_segment(mod_path)
+  ++ ".html";
+
+/// Relative href from `index.html` to `modules/<pkg>/<mod>.html`.
+///
+/// Mirrors `doc_site::links::module_href_from_root`.
+module_href_from_root(pkg: Utf8String, mod_path: Utf8String) -> Utf8String = "modules/"
+  ++ safe_path_segment(pkg)
+  ++ "/"
+  ++ safe_path_segment(mod_path)
+  ++ ".html";
+
+/// HTML element id for a documented declaration card.
+///
+/// Mirrors `doc_site::links::item_anchor_id`.
+item_anchor_id(item: DocItem) -> Utf8String = "item-"
+  ++ doc_item_kind_as_str(item.kind)
+  ++ "-"
+  ++ slugify(item.qualified_name);
+
+/// HTML element id for a parameter row inside an item card.
+param_anchor_id(item: DocItem, param: Utf8String) -> Utf8String = item_anchor_id(item)
+  ++ "-param-"
+  ++ slugify(param);
+
+/// HTML element id for a type-parameter row inside an item card.
+tparam_anchor_id(item: DocItem, tparam: Utf8String) -> Utf8String = item_anchor_id(item)
+  ++ "-tparam-"
+  ++ slugify(tparam);
+
+/// HTML element id for a struct/interface field row inside an item card.
+field_anchor_id(item: DocItem, field: Utf8String) -> Utf8String = item_anchor_id(item)
+  ++ "-field-"
+  ++ slugify(field);
+
+/// Path-safe single directory or filename segment: ASCII `[A-Za-z0-9_.-]`, no `..`, no leading/trailing `.`.
+///
+/// Mirrors `doc_site::links::safe_path_segment`.
+safe_path_segment(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  raw = loop {
+    initial i = 0;
+    initial .out = "";
+    initial prev_dot = false;
+    while i < bs.len;
+    (cp, clen) = utf8_char_at(bs, i);
+    step = if clen > 0 then clen else 1;
+    if cp == 46 {
+      if out.byte_len > 0 && !prev_dot {
+        out' = out ++ ".";
+        prev_dot' = true;
+      };
+    } else {
+      mapped = if is_ascii_alnum(cp) || cp == 95 || cp == 45 then bytes_slice_str(bs, i, i + step) else "-";
+      out' = out ++ mapped;
+      prev_dot' = false;
+    };
+    i' = i + step;
+  }.out;
+  rbs = raw.bytes();
+  end = loop {
+    initial .j = rbs.len;
+    while j > 0 && (rbs[j - 1] else #outOfBounds -> 0) == 46;
+    j' = j - 1;
+  }.j;
+  if end == 0 then "item" else bytes_slice_str(rbs, 0, end)
+}
+
+/// Deterministic ASCII slug suitable for HTML anchors.
+slugify(s: Utf8String) -> Utf8String = safe_path_segment(s);
+
+/// Returns last dot-delimited segment of [s].
+local last_dot_seg(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  pos = bytes_rfind_byte(bs, 46);
+  if pos < 0 then s else bytes_slice_str(bs, pos + 1, bs.len)
+}
+
+/// Linear check for string membership in small declaration lists.
+local str_list_contains(xs: [Utf8String], target: Utf8String) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  if (xs[i] else #outOfBounds -> "") == target {
+    hit' = true;
+  };
+}.hit;
+
+/// Linear check for field name membership in a struct/interface field list.
+local field_list_contains(xs: [DocField], target: Utf8String) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  matched = match xs[i] { #outOfBounds -> false, f -> f.name == target };
+  if matched {
+    hit' = true;
+  };
+}.hit;

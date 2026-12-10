@@ -1,0 +1,208 @@
+//! Package-wide atomic semantic edit staging, virtual overlay planning, sibling import discovery, and
+//! multi-alias update coordination (`PortCaps = []`).
+//!
+//! Mirrors: crates/zed-driver/src/agent_edit_ws.rs
+
+import driver.agent_edit_ops.{plan_rename, plan_replace_decl};
+
+import driver.agent_edit_param.{EditPlanCtx, plan_add_param, select_decl_for_edit};
+
+import driver.agent_edit_sel.{SibCaptureCheck, verify_sibling_rename_capture_resolved};
+
+import driver.agent_edit_sib.{SiblingPlanCtx, plan_sibling_add_param, plan_sibling_rename};
+
+import driver.agent_handles.{DeclEntry, decl_entry_sentinel, unwrap_annotated};
+
+import driver.s1_core.error.{DriverError, rt_err};
+
+import driver.s1_core.sort.{ByteEdit, apply_edits_tracked, apply_non_overlapping_edits};
+
+import driver.s1_core.text.{str_join, str_split_once};
+
+import intern.interner.{SymId, interner_new, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{arena_decl};
+
+import syntax.format.canon.{format_source_canonical_with_mode};
+
+import syntax.parser.{parse_module};
+
+/// Checked semantic edit operation applied to a canonical `.zed` unit.
+///
+/// Mirrors `agent_edit::EditOp`.
+struct ReplaceDeclOp { name: Utf8String, body: Utf8String }
+
+/// Rename operation payload (`old -> new_name`).
+struct RenameOp { old: Utf8String, new_name: Utf8String }
+
+/// Add-parameter operation payload.
+struct AddParamOp {
+  func: Utf8String,
+  param_name: Utf8String,
+  param_type: Utf8String,
+  default_expr: Utf8String,
+}
+
+/// Discriminated union of semantic edit operations.
+type EditOp = #replaceDecl(ReplaceDeclOp) | #rename(RenameOp) | #addParam(AddParamOp);
+
+/// Plans local unit byte edits for [op] against [ctx].
+///
+/// Mirrors `agent_edit_ws::plan_local_unit_edits`.
+plan_local_unit_edits(ctx: EditPlanCtx, op: EditOp) -> #ok((Utf8String, [ByteEdit]))
+  | #err(DriverError) = match op {
+  #replaceDecl(r) -> match plan_replace_decl(ctx.decls, r.name, r.body, ctx.source.byte_len) {
+    #err(e) -> #err(e),
+    #ok(eds) -> #ok(("replace-decl", eds)),
+  },
+  #rename(rn) -> match plan_rename(ctx, rn.old, rn.new_name) {
+    #err(e) -> #err(e),
+    #ok(pair) -> {
+      (eds, _sites) = pair;
+      #ok(("rename", eds))
+    },
+  },
+  #addParam(ap) -> match plan_add_param(ctx, ap.func, ap.param_name, ap.param_type, ap.default_expr) {
+    #err(e) -> #err(e),
+    #ok(eds) -> #ok(("add-param", eds)),
+  },
+};
+
+/// Extracts all imported dotted module paths from raw Zed source text (`PortCaps = []`).
+///
+/// Mirrors `agent_edit_ws::sibling_import_paths`.
+extract_import_dotted_paths(source: Utf8String) -> [Utf8String] {
+  (interner, parsed) = parse_module(file_id_new(0), source, interner_new());
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < parsed.top_decls.len;
+    raw_id = parsed.top_decls[i] else #outOfBounds -> 0;
+    inner = unwrap_annotated(parsed.arena, raw_id);
+    out' = match arena_decl(parsed.arena, inner) {
+      #import(imp) -> {
+        segs = loop k {
+          initial .ps: [Utf8String] = [];
+          while k < imp.path.len;
+          ps' = ps.push(interner_resolve_or_empty(interner, imp.path[k] else #outOfBounds -> SymId(raw: 0)));
+        }.ps;
+        out.push(str_join(segs, "."))
+      },
+      _ -> out,
+    };
+  }.out
+}
+
+/// Identifies virtual sibling units in [pkg_files] (keyed by path -> source) that import [target_dotted].
+///
+/// Mirrors `agent_edit_ws::find_importing_siblings`.
+find_importing_siblings_mem(
+  pkg_paths: [Utf8String],
+  pkg_sources: Map(Utf8String, Utf8String),
+  target_path: Utf8String,
+  target_dotted: Utf8String,
+) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  while i < pkg_paths.len;
+  p = pkg_paths[i] else #outOfBounds -> "";
+  if p != target_path {
+    src = pkg_sources.get(p) else #notFound -> "";
+    imps = extract_import_dotted_paths(src);
+    hit = loop j {
+      initial .found = false;
+      while j < imps.len && !found;
+      if (imps[j] else #outOfBounds -> "") == target_dotted {
+        found' = true;
+      };
+    }.found;
+    if hit {
+      out' = out.push(p);
+    };
+  };
+}.out;
+
+/// Stages canonical formatted sibling rewrite overlays for [op] in memory (`PortCaps = []`).
+///
+/// Mirrors `agent_edit_ws::stage_multi_alias_sibling_updates`.
+stage_sibling_overlay(
+  sib_label: Utf8String,
+  sctx: SiblingPlanCtx,
+  target_dotted: Utf8String,
+  target_decls: [DeclEntry],
+  op: EditOp,
+  overlays: Map(Utf8String, Utf8String),
+) -> #ok((int, Map(Utf8String, Utf8String))) | #err(DriverError) = match op {
+  #replaceDecl(_) -> #ok((0, overlays)),
+  #rename(rn) -> {
+    bare = match str_split_once(rn.old, ".") { #none -> rn.old, (_, m) -> m };
+    def_e = decl_entry_sentinel();
+    is_pub = loop i {
+      initial .ok = false;
+      while i < target_decls.len && !ok;
+      d = target_decls[i] else #outOfBounds -> def_e;
+      if !d.is_local && (d.name == rn.old || d.name == bare) {
+        ok' = true;
+      };
+    }.ok;
+    if !is_pub { #ok((0, overlays)) } else {
+      eds = plan_sibling_rename(sctx, target_dotted, rn.old, rn.new_name);
+      if eds.len == 0 { #ok((0, overlays)) } else {
+        (rewritten, runs) = apply_edits_tracked(sctx.sib_source, eds);
+        chk = SibCaptureCheck(
+          sib_label:,
+          target_dotted:,
+          old: rn.old,
+          new_name: rn.new_name,
+          rewritten:,
+          edits: eds,
+          runs:,
+        );
+        match verify_sibling_rename_capture_resolved(
+          chk,
+          sctx.sib_arena,
+          sctx.expr_res,
+          sctx.type_res,
+          sctx.pat_res,
+          sctx.overloads,
+          sctx.interner,
+          Set(),
+        ) {
+          #err(e) -> #err(e),
+          #ok -> format_and_stage_sibling(sib_label, rewritten, eds.len, overlays),
+        }
+      }
+    }
+  },
+  #addParam(ap) -> match select_decl_for_edit(target_decls, ap.func) {
+    #err(e) -> #err(e),
+    #ok(entry) -> if entry.is_local { #ok((0, overlays)) } else {
+      dspan: (int, int) | #none = (entry.span.start.raw, entry.span.end.raw);
+      match plan_sibling_add_param(sctx, entry.name, dspan, ap.default_expr) {
+        #err(e) -> #err(e),
+        #ok(eds) -> if eds.len == 0 { #ok((0, overlays)) } else {
+          rewritten = apply_non_overlapping_edits(sctx.sib_source, eds);
+          format_and_stage_sibling(sib_label, rewritten, eds.len, overlays)
+        },
+      }
+    },
+  },
+};
+
+/// Formats [rewritten] canonically in `#dotAssign` mode and records it in [overlays].
+local format_and_stage_sibling(
+  sib_label: Utf8String,
+  rewritten: Utf8String,
+  edit_count: int,
+  overlays: Map(Utf8String, Utf8String),
+) -> #ok((int, Map(Utf8String, Utf8String))) | #err(DriverError) = match format_source_canonical_with_mode(
+  file_id_new(0),
+  rewritten,
+  #dotAssign,
+) {
+  #parseFailed(_) -> #err(rt_err("sibling format parse failed for `" ++ sib_label ++ "`")),
+  #reparseFailed(_) -> #err(rt_err("sibling format reparse failed for `" ++ sib_label ++ "`")),
+  #astMismatch(_) -> #err(rt_err("sibling format AST mismatch for `" ++ sib_label ++ "`")),
+  #commentRelocated(_) -> #err(rt_err("sibling format comment drift for `" ++ sib_label ++ "`")),
+  out -> #ok((edit_count, overlays.set(sib_label, out.formatted))),
+};

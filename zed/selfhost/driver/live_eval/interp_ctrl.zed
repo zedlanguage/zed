@@ -1,0 +1,223 @@
+//! Control-flow evaluation helpers (`Gamma`, `Theta`, `Apply`, `ElseHandle`, `ParBool`), frame descriptors,
+//! and constant decoding backing the canonical iterative ZIR interpreter (`driver.live_eval.interp`).
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/interp_ctrl.rs
+
+import driver.live_eval.cap.{LiveEvalError};
+
+import driver.live_eval.interp_cast_str.{LiveVal, live_val_atom};
+
+import driver.s1_core.text.{dec_str};
+
+import ds.id.{fill_ints, set_int};
+
+import num.float.{CanonF64, f32_bits_to_f64, f64_to_bits};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, ParBoolOp};
+
+/// Continuation state for flat N-ary `#parBool` evaluation.
+///
+/// Mirrors `live_eval::interp::ParBoolState`.
+struct ParBoolState {
+  op: ParBoolOp,
+  full_scan: bool,
+  branches: [RegionId],
+  next_idx: int,
+  fwd: [LiveVal],
+  acc_bool: bool,
+  first_atom: #none | #some(LiveVal),
+  parent_outs: [ValueId],
+}
+
+/// Continuation kind for one [InterpFrame] on the interpreter stack.
+///
+/// Mirrors `live_eval::interp::FrameKind`.
+type FrameKind = #root
+  | #writeOutputs([ValueId])
+  | #thetaStep(RegionId, [ValueId])
+  | #elseBody([ElseArm], #none | #some(RegionId), [LiveVal], [ValueId])
+  | #parBoolStep(ParBoolState);
+
+/// Single activation frame on the strictly iterative ZIR interpreter heap stack.
+///
+/// Mirrors `live_eval::interp::InterpFrame`.
+struct InterpFrame {
+  region: RegionId,
+  cursor: int,
+  locals: int ->? LiveVal,
+  kind: FrameKind,
+  is_call: bool,
+  charged: int,
+}
+
+/// Decodes a ZIR [ConstVal] literal into a concrete [LiveVal].
+///
+/// Mirrors `live_eval::interp_ctrl::const_to_value`.
+const_to_live_val(cv: ConstVal) -> LiveVal = match cv {
+  #unit -> #vUnit,
+  #bool(b) -> #vBool(b),
+  #int(i) -> #vInt(i),
+  #rat(r) -> #vRat(r),
+  #f64(f) -> #vF64(f),
+  #f32(f) -> #vF64(CanonF64(bits: f64_to_bits(f32_bits_to_f64(f.bits)))),
+  #str(s) -> #vStr(s),
+  #bytes(bs) -> #vBytes(bs),
+  #atom(sym) -> live_val_atom(sym),
+};
+
+/// Selects a `Gamma` branch index (`0..<count`) from boolean or integer selector [sel].
+///
+/// Mirrors `live_eval::interp_ctrl::select_gamma_branch`.
+select_gamma_branch(sel: LiveVal, count: int) -> #ok(int) | #err(LiveEvalError) = match sel {
+  #vBool(b) -> if count == 2 then #ok(if b then 1 else 0) else #err(
+    #runtimeError("Gamma bool selector requires 2 branches"),
+  ),
+  #vInt(n) -> if n >= 0 && n < count then #ok(n) else #err(
+    #runtimeError("Gamma branch index out of range for " ++ dec_str(count) ++ " branch(es)"),
+  ),
+  _ -> #err(#runtimeError("Gamma selector was neither bool nor integer index")),
+};
+
+/// Returns the identity boolean of a [ParBoolOp] (`true` for `#and`, `false` for `#or`).
+par_bool_identity(op: ParBoolOp) -> bool = match op { #and -> true, #or -> false };
+
+/// Returns the absorbing boolean of a [ParBoolOp] (`false` for `#and`, `true` for `#or`).
+par_bool_absorbing(op: ParBoolOp) -> bool = match op { #and -> false, #or -> true };
+
+/// Inserts [val] into [locals] for the first output handle in [outs] (if any).
+///
+/// Mirrors `live_eval::interp_ctrl::bind_first_out`.
+bind_first_out(locals: int ->? LiveVal, outs: [ValueId], val: LiveVal) -> int ->? LiveVal = if outs.len > 0 {
+  locals.set(outs[0] else #outOfBounds -> 0, val)
+} else { locals };
+
+/// Inserts [val] into [locals] for every output handle in [outs].
+///
+/// Mirrors `live_eval::interp_ctrl::bind_all_outs`.
+bind_all_outs(locals: int ->? LiveVal, outs: [ValueId], val: LiveVal) -> int ->? LiveVal = loop i {
+  initial .m = locals;
+  while i < outs.len;
+  m' = m.set(outs[i] else #outOfBounds -> 0, val);
+}.m;
+
+/// Finds the handler region matching failure atom [atom_raw] across [arms] or [default_arm].
+find_else_handler(arms: [ElseArm], default_arm: #none | #some(RegionId), atom_raw: int) -> #none
+  | #some(RegionId) {
+  hit = loop i {
+    initial .found: #none | #some(RegionId) = #none;
+    while i < arms.len && found is #none;
+    found' = match arms[i] {
+      #outOfBounds -> found,
+      arm -> if arm.atom.raw == atom_raw then #some(arm.handler) else found,
+    };
+  }.found;
+  match hit { #none -> default_arm, h -> h }
+}
+
+/// Appends deduplicated inter-region capture edges into `(indeg, esrc, edst)` in `O(e)`.
+topo_append_capture_edges(
+  region: RegionId,
+  n: int,
+  capture_edges: [(NodeId, NodeId)],
+  pos_by_node: [int],
+  owner_by_node: [int],
+  indeg0: [int],
+  esrc0: [int],
+  edst0: [int],
+) -> ([int], [int], [int]) {
+  seen0 = loop i {
+    initial .s: Set((int, int)) = Set();
+    while i < esrc0.len;
+    s' = s.insert((esrc0[i] else #outOfBounds -> -1, edst0[i] else #outOfBounds -> -1));
+  }.s;
+  st = loop i {
+    initial .ind = indeg0;
+    initial .es = esrc0;
+    initial .ed = edst0;
+    initial .seen = seen0;
+    while i < capture_edges.len;
+    (sn, dn) = capture_edges[i] else #outOfBounds -> (-1, -1);
+    if sn >= 0
+      && sn < owner_by_node.len
+      && dn >= 0
+      && dn < owner_by_node.len
+      && (owner_by_node[sn] else #outOfBounds -> -1) == region
+      && (owner_by_node[dn] else #outOfBounds -> -1) == region {
+      si = pos_by_node[sn] else #outOfBounds -> -1;
+      di = pos_by_node[dn] else #outOfBounds -> -1;
+      if si >= 0 && si < n && di >= 0 && di < n && si != di && !seen.contains((si, di)) {
+        seen' = seen.insert((si, di));
+        es' = es.push(si);
+        ed' = ed.push(di);
+        ind' = set_int(ind, di, (ind[di] else #outOfBounds -> 0) + 1);
+      };
+    };
+  };
+  (st.ind, st.es, st.ed)
+}
+
+/// Packs flat edge arrays `(esrc, edst)` into flat CSR `(offsets, targets)` in `O(n + e)`.
+topo_pack_csr_edges(n: int, esrc: [int], edst: [int]) -> ([int], [int]) {
+  counts = loop i {
+    initial .c = fill_ints(n + 1, 0);
+    while i < esrc.len;
+    slot = (esrc[i] else #outOfBounds -> 0) + 1;
+    c' = set_int(c, slot, (c[slot] else #outOfBounds -> 0) + 1);
+  }.c;
+  offsets = loop i {
+    initial .o = counts;
+    while i < n;
+    o' = set_int(o, i + 1, (o[i + 1] else #outOfBounds -> 0) + (o[i] else #outOfBounds -> 0));
+  }.o;
+  targets = loop i {
+    initial .cur = offsets;
+    initial .tgt = fill_ints(esrc.len, 0);
+    while i < esrc.len;
+    s = esrc[i] else #outOfBounds -> 0;
+    pos = cur[s] else #outOfBounds -> 0;
+    tgt' = set_int(tgt, pos, edst[i] else #outOfBounds -> 0);
+    cur' = set_int(cur, s, pos + 1);
+  }.tgt;
+  (offsets, targets)
+}
+
+/// Runs Kahn FIFO topological sort on flat CSR `(indeg0, offsets, targets)`, falling back to [nodes] on
+/// cycle.
+topo_run_kahn_csr(nodes: [NodeId], indeg0: [int], offsets: [int], targets: [int]) -> [NodeId] {
+  n = nodes.len;
+  ready0 = loop i {
+    initial .q: [int] = [];
+    while i < n;
+    if (indeg0[i] else #outOfBounds -> 0) == 0 {
+      q' = q.push(i);
+    };
+  }.q;
+  out = loop {
+    initial .ind = indeg0;
+    initial .q = ready0;
+    initial head = 0;
+    initial .acc: [NodeId] = [];
+    while head < q.len;
+    u = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    acc' = acc.push(nodes[u] else #outOfBounds -> 0);
+    lo = offsets[u] else #outOfBounds -> 0;
+    hi = offsets[u + 1] else #outOfBounds -> 0;
+    st = loop k {
+      initial .ci = ind;
+      initial .cq = q;
+      while lo + k < hi;
+      v = targets[lo + k] else #outOfBounds -> 0;
+      nv = (ci[v] else #outOfBounds -> 1) - 1;
+      ci' = set_int(ci, v, nv);
+      if nv == 0 {
+        cq' = cq.push(v);
+      };
+    };
+    ind' = st.ci;
+    q' = st.cq;
+  }.acc;
+  if out.len == n then out else nodes
+}

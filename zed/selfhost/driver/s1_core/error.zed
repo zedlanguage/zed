@@ -1,0 +1,153 @@
+//! Core driver error union, backend selector, and check/run summary records for `zed/selfhost/driver/`.
+//!
+//! Pure boundary data model shared across the Shard 1 driver modules (`PortCaps = []`).
+
+import diag.model.{DiagDoc};
+
+import ds.id.{int_to_str};
+
+import hash.digest.{ContentAddress};
+
+import verify.grade.{Grade};
+
+/// Execution backend selected for `zedc run`.
+///
+/// Mirrors `zed_driver::RunBackend`.
+///
+/// ## Variants
+/// - `#jit`: Compile and run natively via JIT.
+/// - `#interpreter`: Execute through the reference kernel interpreter.
+type RunBackend = #jit | #interpreter;
+
+/// Compilation failure payload carrying error count and rendered diagnostics.
+///
+/// ## Fields
+/// - [error_count]: Number of emitted error diagnostics.
+/// - [rendered]: Rendered plain-text diagnostic report.
+struct CompileFailedInfo { error_count: int, rendered: Utf8String }
+
+/// Differential oracle mismatch payload between two execution tiers.
+///
+/// ## Fields
+/// - [stage]: Comparison stage identifier.
+/// - [expected]: Expected canonical value or invariant.
+/// - [actual]: Observed value.
+struct OracleMismatchInfo { stage: Utf8String, expected: Utf8String, actual: Utf8String }
+
+/// Pipeline error aggregated cleanly from lower compiler layers.
+///
+/// Mirrors `zed_driver::DriverError`.
+///
+/// ## Variants
+/// - `#syntax`: Lexical or syntax error message.
+/// - `#stage`: Interleaved staging or elaboration error message.
+/// - `#opt`: Optimization pass error message.
+/// - `#verify`: Independent certificate verification error message.
+/// - `#codegen`: Native code generation or linking error message.
+/// - `#kernel`: Reference kernel evaluation error message.
+/// - `#port`: Runtime port or replay log verification error message.
+/// - `#runtime`: Runtime heap, handle, or value conversion error message.
+/// - `#io`: Virtual or host I/O error message.
+/// - `#compileFailed`: Front-end diagnostic failure ([CompileFailedInfo]).
+/// - `#missingEntry`: Compiled unit lacked a runnable entry function (`main`).
+/// - `#heapLeak`: Native execution left `live_objects > 0` unreleased Perceus RC objects.
+/// - `#oracleMismatch`: Differential oracle divergence ([OracleMismatchInfo]).
+type DriverError = #syntax(Utf8String)
+  | #stage(Utf8String)
+  | #opt(Utf8String)
+  | #verify(Utf8String)
+  | #codegen(Utf8String)
+  | #kernel(Utf8String)
+  | #port(Utf8String)
+  | #runtime(Utf8String)
+  | #io(Utf8String)
+  | #compileFailed(CompileFailedInfo)
+  | #missingEntry
+  | #heapLeak(int)
+  | #oracleMismatch(OracleMismatchInfo);
+
+/// Constructs a `#runtime` [DriverError].
+///
+/// Mirrors `zed_driver::rt_err`.
+///
+/// ## Params
+/// - [msg]: Error message.
+///
+/// ## Returns
+/// `#runtime(msg)`.
+rt_err(msg: Utf8String) -> DriverError = #runtime(msg);
+
+/// Constructs an `#io` [DriverError].
+///
+/// Mirrors `zed_driver::io_err`.
+///
+/// ## Params
+/// - [msg]: Error message.
+///
+/// ## Returns
+/// `#io(msg)`.
+io_err(msg: Utf8String) -> DriverError = #io(msg);
+
+/// Formats a [DriverError] as a deterministic human-readable diagnostic string.
+///
+/// ## Params
+/// - [err]: Driver error to format.
+///
+/// ## Returns
+/// Rendered error message matching Rust `Display for DriverError`.
+driver_error_display(err: DriverError) -> Utf8String = match err {
+  #syntax(m) -> "syntax error: " ++ m,
+  #stage(m) -> "staging error: " ++ m,
+  #opt(m) -> "optimization error: " ++ m,
+  #verify(m) -> "certificate verification failed: " ++ m,
+  #codegen(m) -> "codegen error: " ++ m,
+  #kernel(m) -> "kernel error: " ++ m,
+  #port(m) -> "port/replay error: " ++ m,
+  #runtime(m) -> "runtime error: " ++ m,
+  #io(m) -> "I/O error: " ++ m,
+  #compileFailed(c) -> "compilation failed with "
+    ++ int_to_str(c.error_count)
+    ++ " error(s):\n"
+    ++ c.rendered,
+  #missingEntry -> "compiled module has no entry function",
+  #heapLeak(n) -> "runtime RC heap leak detected (" ++ int_to_str(n) ++ " live object(s))",
+  #oracleMismatch(o) -> "differential oracle mismatch at "
+    ++ o.stage
+    ++ ": expected `"
+    ++ o.expected
+    ++ "`, got `"
+    ++ o.actual
+    ++ "`",
+};
+
+/// Summary produced by checking a source unit.
+///
+/// Mirrors `zed_driver::CheckSummary`.
+///
+/// ## Fields
+/// - [token_count]: Number of tokens scanned (excluding EOF).
+/// - [diagnostics]: Diagnostics emitted during checking.
+struct CheckSummary { token_count: int, diagnostics: [DiagDoc] }
+
+/// Summary produced by optimizing, verifying, and executing a ZIR graph.
+///
+/// Mirrors `zed_driver::RunSummary`.
+///
+/// ## Fields
+/// - [address]: Content address of the verified ZIR graph.
+/// - [grade]: Verification grade returned by `verify`.
+/// - [result]: Integer result returned by execution.
+struct RunSummary { address: ContentAddress, grade: Grade, result: int }
+
+/// Checks that a runtime heap live-object count is zero, returning `#heapLeak` otherwise.
+///
+/// Mirrors `zed_driver::check_zero_leaks`.
+///
+/// ## Params
+/// - [live_objects]: Observed live object count.
+///
+/// ## Returns
+/// `0` when balanced, or `#heapLeak(live_objects)`.
+check_zero_leaks_count(live_objects: int) -> int | DriverError = if live_objects != 0 then #heapLeak(
+  live_objects,
+) else 0;

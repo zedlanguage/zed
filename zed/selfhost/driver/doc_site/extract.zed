@@ -1,0 +1,451 @@
+//! Per-module `ZedDoc` declaration and module-comment extractor (`R9-04c`).
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/extract.rs
+
+import driver.doc_site.extract_sig.{
+  DocLaw,
+  SigFmtCtx,
+  collect_failure_atoms,
+  compute_line_starts,
+  extract_interface_members,
+  extract_module_doc_lines,
+  extract_preceding_doc_lines,
+  extract_struct_fields,
+  extract_type_param_names,
+  format_fn_sig,
+  format_nominal_sig,
+  line_index_for_byte,
+};
+
+import driver.doc_site.parse_doc.{
+  DocField,
+  ParsedDoc,
+  merge_inline_field_docs,
+  parse_zed_doc,
+  parsed_doc_empty,
+};
+
+import driver.s1_core.error.{CompileFailedInfo, DriverError};
+
+import driver.s1_core.text.{dec_str, str_split_lines};
+
+import intern.interner.{StringInterner, SymId, interner_new, interner_resolve, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.decl_item.{Decl, ImportKind, TypeParamDecl};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, TypeId};
+
+import syntax.format.{format_type};
+
+import syntax.parser.{parse_module_with_mode};
+
+/// Configuration for `ZedDoc` extraction, verification, and static site generation.
+///
+/// Mirrors `doc_site::DocSiteConfig`.
+struct DocSiteConfig { syntax_mode: SyntaxMode, document_private: bool, strict_links: bool }
+
+/// Default [DocSiteConfig] (`#legacy`, private excluded, non-strict links).
+doc_site_config_default() -> DocSiteConfig = DocSiteConfig(
+  syntax_mode: #legacy,
+  document_private: false,
+  strict_links: false,
+);
+
+/// Kind of documented Zed declaration.
+///
+/// Mirrors `doc_site::DocItemKind`.
+type DocItemKind = #docFn | #docMethod | #docStruct | #docInterface | #docTypeAlias;
+
+/// Short lowercase display keyword matching `zedc doc` output contracts.
+///
+/// Mirrors `DocItemKind::as_str`.
+doc_item_kind_as_str(kind: DocItemKind) -> Utf8String = match kind {
+  #docFn -> "fn",
+  #docMethod -> "method",
+  #docStruct -> "struct",
+  #docInterface -> "interface",
+  #docTypeAlias -> "type",
+};
+
+/// Extracted `import` statement recorded for cross-link resolution.
+///
+/// Mirrors `doc_site::DocImport`.
+struct DocImport { path: [Utf8String], alias: Utf8String | #none, selective: [Utf8String] }
+
+/// One documented top-level declaration inside a [DocModule].
+///
+/// Mirrors `doc_site::DocItem`.
+struct DocItem {
+  kind: DocItemKind,
+  name: Utf8String,
+  receiver: Utf8String | #none,
+  qualified_name: Utf8String,
+  is_local: bool,
+  signature: Utf8String,
+  params: [Utf8String],
+  type_params: [Utf8String],
+  fields: [DocField],
+  laws: [DocLaw],
+  failure_atoms: [Utf8String],
+  line: int,
+  raw_doc_lines: [Utf8String],
+  doc: ParsedDoc,
+}
+
+/// Sentinel [DocItem] for unreachable array-index fallbacks.
+doc_item_sentinel() -> DocItem = DocItem(
+  kind: #docFn,
+  name: "",
+  receiver: #none,
+  qualified_name: "",
+  is_local: false,
+  signature: "",
+  params: [],
+  type_params: [],
+  fields: [],
+  laws: [],
+  failure_atoms: [],
+  line: 1,
+  raw_doc_lines: [],
+  doc: parsed_doc_empty(),
+);
+
+/// One extracted `.zed` module ready for linking, verification, or HTML rendering.
+///
+/// Mirrors `doc_site::DocModule`.
+struct DocModule {
+  pkg: Utf8String,
+  mod_path: Utf8String,
+  rel_path: Utf8String,
+  source: Utf8String,
+  module_doc: ParsedDoc,
+  imports: [DocImport],
+  items: [DocItem],
+}
+
+/// Sentinel [DocModule] for unreachable array-index fallbacks.
+doc_module_sentinel() -> DocModule = DocModule(
+  pkg: "",
+  mod_path: "",
+  rel_path: "",
+  source: "",
+  module_doc: parsed_doc_empty(),
+  imports: [],
+  items: [],
+);
+
+/// Internal unpacked declaration components before attaching source line and parsed docs.
+local struct DeclParts {
+  kind: DocItemKind,
+  name: Utf8String,
+  receiver: Utf8String | #none,
+  is_local: bool,
+  signature: Utf8String,
+  params: [Utf8String],
+  type_params: [Utf8String],
+  fields: [DocField],
+  laws: [DocLaw],
+  failure_atoms: [Utf8String],
+}
+
+/// Parses and extracts structured documentation from a single `.zed` source string.
+///
+/// Mirrors `doc_site::extract::extract_doc_module_source`.
+extract_doc_module_source(
+  pkg: Utf8String,
+  mod_path: Utf8String,
+  rel_path: Utf8String,
+  source: Utf8String,
+  config: DocSiteConfig,
+) -> #ok(DocModule) | #err(DriverError) {
+  (interner, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), config.syntax_mode);
+  if parsed.errors.len > 0 {
+    #err(
+      #compileFailed(
+        CompileFailedInfo(
+          error_count: parsed.errors.len,
+          rendered: "parse failed in `" ++ rel_path ++ "` (" ++ dec_str(parsed.errors.len) ++ " error(s))",
+        ),
+      ),
+    )
+  } else {
+    lines = str_split_lines(source);
+    line_starts = compute_line_starts(source);
+    module_doc = parse_zed_doc(extract_module_doc_lines(lines));
+    st = loop i {
+      initial .imports: [DocImport] = [];
+      initial .items: [DocItem] = [];
+      while i < parsed.top_decls.len;
+      raw_id = parsed.top_decls[i] else #outOfBounds -> 0;
+      if !has_doc_hidden(parsed.arena, raw_id, interner) {
+        inner = unwrap_annotated_doc(parsed.arena, raw_id);
+        match arena_decl(parsed.arena, inner) {
+          #import(imp) -> {
+            imports' = imports.push(extract_import(imp.path, imp.kind, interner));
+          },
+          _ -> {
+            items' = match extract_decl_item(
+              lines,
+              line_starts,
+              parsed.arena,
+              raw_id,
+              inner,
+              interner,
+              config,
+            ) {
+              #none -> items,
+              it -> items.push(it),
+            };
+          },
+        };
+      };
+    };
+    #ok(DocModule(pkg:, mod_path:, rel_path:, source:, module_doc:, imports: st.imports, items: st.items))
+  }
+}
+
+/// Converts a parsed `#import` declaration into [DocImport].
+local extract_import(path: [SymId], kind: ImportKind, interner: StringInterner) -> DocImport {
+  segs = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < path.len;
+    acc' = acc.push(interner_resolve_or_empty(interner, path[i] else #outOfBounds -> SymId(raw: 0)));
+  }.acc;
+  match kind {
+    #unit(u) -> {
+      al: Utf8String | #none = match u.alias { #none -> #none, a -> interner_resolve_or_empty(interner, a) };
+      DocImport(path: segs, alias: al, selective: [])
+    },
+    #selective(sel) -> {
+      ns = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < sel.names.len;
+        acc' = acc.push(interner_resolve_or_empty(interner, sel.names[i] else #outOfBounds -> SymId(raw: 0)));
+      }.acc;
+      DocImport(path: segs, alias: #none, selective: ns)
+    },
+  }
+}
+
+/// Builds [DeclParts] for a function or method.
+local build_callable_parts(
+  kind: DocItemKind,
+  is_local: bool,
+  receiver: #none | #some(SymId),
+  name: SymId,
+  params: [Param],
+  ret_ty: TypeId | #none,
+  ctx: SigFmtCtx,
+) -> DeclParts {
+  recv_opt: #none | #some(Utf8String) = match receiver {
+    #none -> #none,
+    #some(r) -> #some(interner_resolve_or_empty(ctx.interner, r)),
+  };
+  recv: Utf8String | #none = match recv_opt { #none -> #none, #some(s) -> s };
+  n = interner_resolve_or_empty(ctx.interner, name);
+  sig = format_fn_sig(is_local, recv_opt, n, params, ret_ty, ctx);
+  pnames = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < params.len;
+    acc' = match params[i] {
+      #outOfBounds -> acc,
+      p -> acc.push(interner_resolve_or_empty(ctx.interner, p.name)),
+    };
+  }.acc;
+  DeclParts(
+    kind:,
+    name: n,
+    receiver: recv,
+    is_local:,
+    signature: sig,
+    params: pnames,
+    type_params: [],
+    fields: [],
+    laws: [],
+    failure_atoms: collect_failure_atoms(ret_ty, ctx.ast, ctx.interner),
+  )
+}
+
+/// Builds [DeclParts] for a struct, interface, or type alias.
+local build_nominal_parts(
+  kind: DocItemKind,
+  kw: Utf8String,
+  is_local: bool,
+  name: SymId,
+  tps: [TypeParamDecl],
+  fields: [DocField],
+  laws: [DocLaw],
+  rhs_ty: TypeId | #none,
+  ctx: SigFmtCtx,
+) -> DeclParts {
+  n = interner_resolve_or_empty(ctx.interner, name);
+  head = format_nominal_sig(is_local, kw, n, tps, ctx.interner);
+  signature = match rhs_ty { #none -> head, tid -> head ++ " = " ++ format_type(ctx.ast, ctx.interner, tid) };
+  DeclParts(
+    kind:,
+    name: n,
+    receiver: #none,
+    is_local:,
+    signature:,
+    params: [],
+    type_params: extract_type_param_names(tps, ctx.interner),
+    fields:,
+    laws:,
+    failure_atoms: collect_failure_atoms(rhs_ty, ctx.ast, ctx.interner),
+  )
+}
+
+/// Classifies a top-level declaration into [DeclParts], or `#none` for non-documented decls.
+local classify_decl_parts(
+  lines: [Utf8String],
+  line_starts: [int],
+  ast: AstArena,
+  decl: Decl,
+  interner: StringInterner,
+  config: DocSiteConfig,
+) -> DeclParts | #none {
+  ctx = SigFmtCtx(ast:, interner:, mode: config.syntax_mode, document_private: config.document_private);
+  match decl {
+    #function(f) -> build_callable_parts(#docFn, f.is_local, #none, f.name, f.params, f.ret_ty, ctx),
+    #method(m) -> build_callable_parts(
+      #docMethod,
+      m.is_local,
+      #some(m.receiver),
+      m.name,
+      m.params,
+      m.ret_ty,
+      ctx,
+    ),
+    #struct(s) -> build_nominal_parts(
+      #docStruct,
+      "struct",
+      s.is_local,
+      s.name,
+      s.type_params,
+      extract_struct_fields(lines, line_starts, s.fields, ctx),
+      [],
+      #none,
+      ctx,
+    ),
+    #interface(iface) -> {
+      (flds, laws) = extract_interface_members(lines, line_starts, iface.members, ctx);
+      build_nominal_parts(
+        #docInterface,
+        "interface",
+        iface.is_local,
+        iface.name,
+        iface.type_params,
+        flds,
+        laws,
+        #none,
+        ctx,
+      )
+    },
+    #typeAlias(t) -> build_nominal_parts(
+      #docTypeAlias,
+      "type",
+      t.is_local,
+      t.name,
+      t.type_params,
+      [],
+      [],
+      t.ty,
+      ctx,
+    ),
+    _ -> #none,
+  }
+}
+
+/// Extracts one documented [DocItem] from declaration `(raw_id, inner_id)`.
+local extract_decl_item(
+  lines: [Utf8String],
+  line_starts: [int],
+  ast: AstArena,
+  raw_id: DeclId,
+  inner_id: DeclId,
+  interner: StringInterner,
+  config: DocSiteConfig,
+) -> DocItem | #none = match arena_decl(ast, inner_id) {
+  #none -> #none,
+  decl -> match classify_decl_parts(lines, line_starts, ast, decl, interner, config) {
+    #none -> #none,
+    p -> if p.is_local && !config.document_private { #none } else {
+      qname = match p.receiver { #none -> p.name, r -> r ++ "." ++ p.name };
+      bstart = match arena_decl_span(ast, raw_id) { #none -> 0, sp -> sp.start.raw };
+      line = line_index_for_byte(line_starts, bstart) + 1;
+      raw_doc_lines = extract_preceding_doc_lines(line_starts, lines, bstart);
+      doc = merge_inline_field_docs(parse_zed_doc(raw_doc_lines), p.fields);
+      DocItem(
+        kind: p.kind,
+        name: p.name,
+        receiver: p.receiver,
+        qualified_name: qname,
+        is_local: p.is_local,
+        signature: p.signature,
+        params: p.params,
+        type_params: p.type_params,
+        fields: p.fields,
+        laws: p.laws,
+        failure_atoms: p.failure_atoms,
+        line:,
+        raw_doc_lines:,
+        doc:,
+      )
+    },
+  },
+};
+
+/// Returns `true` when [id] is annotated with `@docHidden`.
+local has_doc_hidden(ast: AstArena, id: DeclId, interner: StringInterner) -> bool = loop {
+  initial cur = id;
+  initial .hidden = false;
+  initial done = false;
+  while !done;
+  match arena_decl(ast, cur) {
+    #annotated(an) -> {
+      found = loop i {
+        initial .hit = false;
+        while i < an.annots.len && !hit;
+        is_hidden = match an.annots[i] {
+          #outOfBounds -> false,
+          a -> interner_resolve(interner, a.name) == "docHidden",
+        };
+        if is_hidden {
+          hit' = true;
+        };
+      }.hit;
+      if found {
+        hidden' = true;
+        done' = true;
+      } else {
+        cur' = an.decl;
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.hidden;
+
+/// Unwraps `#annotated` wrappers iteratively.
+local unwrap_annotated_doc(ast: AstArena, id: DeclId) -> DeclId = loop {
+  initial .cur = id;
+  initial done = false;
+  while !done;
+  match arena_decl(ast, cur) {
+    #annotated(an) -> {
+      cur' = an.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;

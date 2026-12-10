@@ -1,0 +1,223 @@
+//! Declaration description, signature formatting, and interface-detail serialization backing
+//! `driver.agent_handles`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_handles.rs
+
+import driver.s1_core.text.{dec_str, str_join};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.decl_item.{Decl, ImportKind, StructField, TypeParamDecl};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, TypeId};
+
+import syntax.format.{format_expr, format_type};
+
+/// Extracts `(kind, name, is_local, signature)` for one unwrapped declaration.
+///
+/// Mirrors `agent_handles::describe_decl`.
+describe_decl(arena: AstArena, decl_id: DeclId, interner: StringInterner) -> (
+  Utf8String,
+  Utf8String,
+  bool,
+  Utf8String,
+) = match arena_decl(arena, decl_id) {
+  #none -> ("error", "<error>", false, "<error>"),
+  #function(f) -> {
+    n = interner_resolve_or_empty(interner, f.name);
+    ("function", n, f.is_local, format_fn_sig(f.is_local, #none, n, f.params, f.ret_ty, arena, interner))
+  },
+  #method(m) -> {
+    r = interner_resolve_or_empty(interner, m.receiver);
+    nm = interner_resolve_or_empty(interner, m.name);
+    full = r ++ "." ++ nm;
+    ("method", full, m.is_local, format_fn_sig(m.is_local, #some(r), nm, m.params, m.ret_ty, arena, interner))
+  },
+  #struct(s) -> {
+    n = interner_resolve_or_empty(interner, s.name);
+    tp = format_type_params(s.type_params, interner);
+    vis = if s.is_local then "local " else "";
+    ("struct", n, s.is_local, vis ++ "struct " ++ n ++ tp)
+  },
+  #typeAlias(t) -> {
+    n = interner_resolve_or_empty(interner, t.name);
+    tp = format_type_params(t.type_params, interner);
+    vis = if t.is_local then "local " else "";
+    rhs = format_type(arena, interner, t.ty);
+    ("type", n, t.is_local, vis ++ "type " ++ n ++ tp ++ " = " ++ rhs)
+  },
+  other -> describe_misc_decl(other, arena, interner),
+};
+
+/// Describes non-callable/non-nominal declarations.
+local describe_misc_decl(decl: Decl, arena: AstArena, interner: StringInterner) -> (
+  Utf8String,
+  Utf8String,
+  bool,
+  Utf8String,
+) = match decl {
+  #bind(b) -> {
+    names = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < b.targets.len;
+      tgt = b.targets[i] else #outOfBounds -> #wild;
+      nm = match tgt { #name(s) -> interner_resolve_or_empty(interner, s), #wild -> "_" };
+      acc' = acc.push(nm);
+    }.acc;
+    joined = str_join(names, ", ");
+    vis = if b.is_local then "local " else "";
+    sig = match b.ty {
+      #none -> vis ++ joined,
+      tid -> vis ++ joined ++ ": " ++ format_type(arena, interner, tid),
+    };
+    ("bind", joined, b.is_local, sig)
+  },
+  #signature(s) -> {
+    n = interner_resolve_or_empty(interner, s.name);
+    vis = if s.is_local then "local " else "";
+    ("signature", n, s.is_local, vis ++ n ++ ": " ++ format_type(arena, interner, s.ty))
+  },
+  #import(imp) -> describe_import(imp.path, imp.kind, interner),
+  #push(_) -> ("push", "<push>", true, "push"),
+  #unitAnnot(a) -> {
+    n = interner_resolve_or_empty(interner, a.name);
+    ("annot", "@" ++ n, true, "@" ++ n)
+  },
+  #expr(_) -> ("expr", "<expr>", true, "<expr>"),
+  _ -> ("error", "<error>", true, "<error>"),
+};
+
+/// Formats an import declaration into `("import", joined_path, true, sig)`.
+local describe_import(path: [SymId], kind: ImportKind, interner: StringInterner) -> (
+  Utf8String,
+  Utf8String,
+  bool,
+  Utf8String,
+) {
+  segs = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < path.len;
+    acc' = acc.push(interner_resolve_or_empty(interner, path[i] else #outOfBounds -> SymId(raw: 0)));
+  }.acc;
+  joined = str_join(segs, ".");
+  sig = match kind {
+    #unit(u) -> match u.alias {
+      #none -> "import " ++ joined,
+      a -> "import " ++ joined ++ " as " ++ interner_resolve_or_empty(interner, a),
+    },
+    #selective(sel) -> {
+      ns = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < sel.names.len;
+        s = sel.names[i] else #outOfBounds -> SymId(raw: 0);
+        acc' = acc.push(interner_resolve_or_empty(interner, s));
+      }.acc;
+      "import " ++ joined ++ ".{" ++ str_join(ns, ", ") ++ "}"
+    },
+  };
+  ("import", joined, true, sig)
+}
+
+/// Formats generic type parameters `(A, B)`.
+local format_type_params(params: [TypeParamDecl], interner: StringInterner) -> Utf8String {
+  if params.len == 0 { "" } else {
+    names = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < params.len;
+      p = params[i] else #outOfBounds -> TypeParamDecl(name: SymId(raw: 0), span: span_synthetic());
+      acc' = acc.push(interner_resolve_or_empty(interner, p.name));
+    }.acc;
+    "(" ++ str_join(names, ", ") ++ ")"
+  }
+}
+
+/// Formats a function or method signature without its body.
+local format_fn_sig(
+  is_local: bool,
+  receiver: #none | #some(Utf8String),
+  name: Utf8String,
+  params: [Param],
+  ret_ty: TypeId | #none,
+  arena: AstArena,
+  interner: StringInterner,
+) -> Utf8String {
+  vis = if is_local then "local " else "";
+  recv = match receiver { #none -> "", #some(r) -> r ++ "." };
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  ps = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    pn = interner_resolve_or_empty(interner, p.name);
+    seg = match p.ty { #none -> pn, tid -> pn ++ ": " ++ format_type(arena, interner, tid) };
+    acc' = acc.push(seg);
+  }.acc;
+  ret = match ret_ty { #none -> "", rt -> " -> " ++ format_type(arena, interner, rt) };
+  vis ++ recv ++ name ++ "(" ++ str_join(ps, ", ") ++ ")" ++ ret
+}
+
+/// Formats struct fields or callable defaults appended into the interface fingerprint.
+///
+/// Mirrors `agent_handles::format_decl_interface_detail`.
+format_decl_interface_detail(arena: AstArena, decl_id: DeclId, interner: StringInterner) -> Utf8String {
+  match arena_decl(arena, decl_id) {
+    #struct(s) -> format_struct_fields_iface(arena, s.fields, interner),
+    #function(f) -> format_param_defaults_iface(arena, f.params, interner),
+    #method(m) -> format_param_defaults_iface(arena, m.params, interner),
+    _ -> "",
+  }
+}
+
+/// Formats callable parameter default expressions for interface fingerprinting.
+local format_param_defaults_iface(arena: AstArena, params: [Param], interner: StringInterner) -> Utf8String {
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .out = "";
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    out' = match p.default {
+      #none -> out,
+      e -> out ++ "|d" ++ dec_str(i) ++ "=" ++ format_expr(arena, interner, e),
+    };
+  }.out
+}
+
+/// Formats struct fields for interface fingerprinting.
+local format_struct_fields_iface(
+  arena: AstArena,
+  fields: [StructField],
+  interner: StringInterner,
+) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < fields.len;
+    seg = match fields[i] {
+      #outOfBounds -> "",
+      #typed(tf) -> {
+        vis = if tf.is_local then "local " else "";
+        base = vis
+          ++ interner_resolve_or_empty(interner, tf.name)
+          ++ ":"
+          ++ format_type(arena, interner, tf.ty);
+        match tf.default { #none -> base, d -> base ++ "=" ++ format_expr(arena, interner, d) }
+      },
+      #import(im) -> {
+        segs = loop j {
+          initial .p: [Utf8String] = [];
+          while j < im.path.len;
+          s = im.path[j] else #outOfBounds -> SymId(raw: 0);
+          p' = p.push(interner_resolve_or_empty(interner, s));
+        }.p;
+        "import " ++ str_join(segs, ".")
+      },
+    };
+    acc' = acc.push(seg);
+  }.acc;
+  "{" ++ str_join(parts, ";") ++ "}"
+}

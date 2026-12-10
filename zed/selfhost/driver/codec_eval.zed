@@ -1,0 +1,140 @@
+//! Adapter between materialized kernel values and exact runtime codec implementations (`rt.codec_hex`,
+//! `rt.codec_base64`, and bounded numeric/structured values).
+//!
+//! Mirrors: crates/zed-driver/src/codec_eval.rs
+
+import num.float.{CanonF64};
+
+import num.int.{Int, int_from_zed};
+
+import rt.codec_base64.{decode_base64, encode_base64};
+
+import rt.codec_bin_core.{BinCodecError};
+
+import rt.codec_hex.{decode_hex, encode_hex};
+
+import rt.heap.{heap_new};
+
+/// Materialized codec value mirroring `zed_rt::codec_value::CodecValue` (`depth <= 3`).
+///
+/// ## Variants
+/// - `#cInt`: Bounded integer (`|v| <= u64::MAX`).
+/// - `#cFloat`: Canonical IEEE-754 `f64`.
+/// - `#cBytes`: Raw byte sequence (`0..=255`).
+/// - `#cText`: UTF-8 string.
+/// - `#cList`: Homogeneous sequence.
+/// - `#cTuple`: Fixed-arity record/tuple payload.
+type CodecVal = #cInt(int)
+  | #cFloat(CanonF64)
+  | #cBytes([int])
+  | #cText(Utf8String)
+  | #cList([CodecVal])
+  | #cTuple([CodecVal]);
+
+/// Structured codec failure payload matching `#badEncoding(at, layer, why)`.
+///
+/// ## Fields
+/// - [at]: Byte offset where decoding failed.
+/// - [layer]: Codec layer identifier (`"hex"`, `"base64"`, `"utf8"`, ...).
+/// - [why]: Human-readable failure reason.
+struct CodecFail { at: int, layer: Utf8String, why: Utf8String }
+
+/// Outcome of [apply_codec_op].
+type CodecEvalOutcome = #ok(CodecVal) | #invalid | #badEncoding(CodecFail);
+
+/// Validates whether `(op, param)` is a supported runtime codec opcode pair.
+///
+/// Mirrors `zed_rt::codec_value::valid_param`.
+codec_valid_param(op: int, param: int) -> bool {
+  abs_op = if op < 0 then 0 - op else op;
+  abs_op >= 1 && abs_op <= 40 && param >= 0 && param <= 64
+}
+
+/// Checks whether integer [v] fits within the codec `|v| <= u64::MAX` magnitude bound.
+///
+/// Mirrors the `u64::MAX` guard inside `codec_eval::read`.
+codec_int_in_bounds(v: int) -> bool {
+  mag = if v < 0 then 0 - v else v;
+  mag <= 18446744073709551615
+}
+
+/// Converts ASCII byte array `[int]` to `Utf8String`.
+local ascii_bytes_to_str(bs: [int]) -> Utf8String = loop i {
+  initial .acc = "";
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> 0;
+  ch = if b >= 0 && b <= 127 then from_codepoint(b) else "?";
+  acc' = acc ++ ch;
+}.acc;
+
+/// Converts `Utf8String` into raw `[int]` byte values (`0..=255`).
+local str_to_byte_arr(s: Utf8String) -> [int] {
+  bs = s.bytes();
+  loop i {
+    initial .acc: [int] = [];
+    while i < bs.len;
+    acc' = acc.push(bs[i] else #outOfBounds -> 0);
+  }.acc
+}
+
+/// Translates [BinCodecError] into [CodecFail].
+local bin_err_to_fail(err: BinCodecError) -> CodecFail = match err {
+  #binBadEncoding(e) -> CodecFail(at: e.at, layer: e.layer, why: e.why),
+  #binTruncated(e) -> CodecFail(at: e.at, layer: e.layer, why: "truncated input"),
+  #binFrameTooLarge(e) -> CodecFail(at: e.at, layer: e.layer, why: "frame too large"),
+  #binBudgetExceeded(e) -> CodecFail(at: e.at, layer: e.layer, why: "budget exceeded"),
+  #binInvalidConfig(e) -> CodecFail(at: 0, layer: e.layer, why: e.why),
+};
+
+/// Evaluates pure hex, base64, and bounded-value codec operations in pure Zed (`PortCaps = []`).
+///
+/// Mirrors `codec_eval::apply` (`1` = hex encode, `-1` = hex decode, `2` = base64 encode, `-2` = base64
+/// decode).
+apply_codec_op(op: int, param: int, val: CodecVal) -> CodecEvalOutcome {
+  if !codec_valid_param(op, param) { #invalid } else if op == 1 {
+    match val {
+      #cBytes(bs) -> {
+        (enc, _) = encode_hex(bs, []);
+        #ok(#cText(ascii_bytes_to_str(enc)))
+      },
+      _ -> #invalid,
+    }
+  } else if op == -1 {
+    match val {
+      #cText(s) -> match decode_hex(str_to_byte_arr(s), 0, false, heap_new(), []) {
+        #binBadEncoding(e) -> #badEncoding(bin_err_to_fail(#binBadEncoding(e))),
+        #binTruncated(e) -> #badEncoding(bin_err_to_fail(#binTruncated(e))),
+        #binFrameTooLarge(e) -> #badEncoding(bin_err_to_fail(#binFrameTooLarge(e))),
+        #binBudgetExceeded(e) -> #badEncoding(bin_err_to_fail(#binBudgetExceeded(e))),
+        #binInvalidConfig(e) -> #badEncoding(bin_err_to_fail(#binInvalidConfig(e))),
+        (dec, _) -> #ok(#cBytes(dec)),
+      },
+      _ -> #invalid,
+    }
+  } else if op == 2 {
+    match val {
+      #cBytes(bs) -> {
+        (enc, _) = encode_base64(bs, []);
+        #ok(#cText(ascii_bytes_to_str(enc)))
+      },
+      _ -> #invalid,
+    }
+  } else if op == -2 {
+    match val {
+      #cText(s) -> match decode_base64(str_to_byte_arr(s), 0, false, heap_new(), []) {
+        #binBadEncoding(e) -> #badEncoding(bin_err_to_fail(#binBadEncoding(e))),
+        #binTruncated(e) -> #badEncoding(bin_err_to_fail(#binTruncated(e))),
+        #binFrameTooLarge(e) -> #badEncoding(bin_err_to_fail(#binFrameTooLarge(e))),
+        #binBudgetExceeded(e) -> #badEncoding(bin_err_to_fail(#binBudgetExceeded(e))),
+        #binInvalidConfig(e) -> #badEncoding(bin_err_to_fail(#binInvalidConfig(e))),
+        (dec, _) -> #ok(#cBytes(dec)),
+      },
+      _ -> #invalid,
+    }
+  } else {
+    match val { #cInt(n) -> if codec_int_in_bounds(n) then #ok(#cInt(n)) else #invalid, other -> #ok(other) }
+  }
+}
+
+/// Converts a bounded [CodecVal] integer into `num.int.Int`.
+codec_int_to_num(n: int) -> Int = int_from_zed(n);

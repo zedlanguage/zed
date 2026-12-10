@@ -1,0 +1,161 @@
+//! Incremental dependency-cone invalidation, glitch-free rank-ordered wave propagation, Adapton/BSalaC early
+//! cutoff, `TraceOrderCert` version-rank enforcement, and deterministic wave-boundary replay (`R5-02b`).
+//!
+//! Mirrors: crates/zed-driver/src/dirty_cone.rs
+
+import hash.digest.{Digest};
+
+import rt.memo.{FactAddr, fact_addr_zero};
+
+import verify.grade.{Grade};
+
+import verify.trace_order_types.{check_version_rank_order};
+
+import zir.ddg_rank.{VersionRank, version_rank_new};
+
+import zir.ir_ids.{ValueId};
+
+/// Dense zero-based node handle inside a `DirtyConeGraph`.
+///
+/// Mirrors `dirty_cone::ConeNodeId`.
+///
+/// ## Fields
+/// - [raw]: Zero-based dense node index (`0..node_count`).
+struct ConeNodeId { raw: int }
+
+/// Constructs a [ConeNodeId].
+cone_node_id(raw: int) -> ConeNodeId = ConeNodeId(raw:);
+
+/// Evaluation barrier classification of a node in a `DirtyConeGraph`.
+///
+/// Mirrors `dirty_cone::NodeMode`.
+///
+/// ## Variants
+/// - `#monotone`: Pure/monotone operator scheduled immediately once dirty predecessors settle.
+/// - `#calmBarrier`: Non-monotone CALM barrier firing strictly after all lower-rank predecessors settle.
+type NodeMode = #monotone | #calmBarrier;
+
+/// Static specification of one node in a `DirtyConeGraph`.
+///
+/// Mirrors `dirty_cone::ConeNodeSpec`.
+struct ConeNodeSpec {
+  id: ConeNodeId,
+  fact_addr: FactAddr,
+  rank: VersionRank,
+  mode: NodeMode,
+  zir_value: #none | #some(ValueId),
+}
+
+/// Sentinel [ConeNodeSpec] for unreachable array-index fallbacks.
+cone_node_spec_sentinel() -> ConeNodeSpec = ConeNodeSpec(
+  id: ConeNodeId(raw: 0),
+  fact_addr: fact_addr_zero(),
+  rank: version_rank_new(0, 0),
+  mode: #monotone,
+  zir_value: #none,
+);
+
+/// Directed data dependency edge `src -> dst` in a `DirtyConeGraph`.
+///
+/// Mirrors `dirty_cone::ConeEdgeSpec`.
+struct ConeEdgeSpec { src: ConeNodeId, dst: ConeNodeId }
+
+/// Deterministic report produced by one wave commit in `DirtyConeEngine`.
+///
+/// Mirrors `dirty_cone::WaveReport`.
+struct WaveReport {
+  epoch: int,
+  dirty_cone_size: int,
+  evaluated_nodes: [ConeNodeId],
+  cutoff_nodes: [ConeNodeId],
+  calm_barriers_fired: [ConeNodeId],
+  input_digests: [(ConeNodeId, FactAddr)],
+  output_digests: [(ConeNodeId, FactAddr)],
+}
+
+/// Cumulative deterministic statistics for a `DirtyConeEngine`.
+///
+/// Mirrors `dirty_cone::DirtyConeStats`.
+struct DirtyConeStats {
+  node_count: int,
+  edge_count: int,
+  wave_count: int,
+  total_evaluated: int,
+  total_cutoffs: int,
+  total_calm_barriers: int,
+  last_epoch: #none | #some(int),
+  certified_grade: #none | #some(Grade),
+  cert_digest: #none | #some(Digest),
+}
+
+/// Payload for `#outOfBoundsNode` in [DirtyConeError].
+struct ConeOobErr { id: ConeNodeId, node_count: int }
+
+/// Payload for `#duplicateFactAddr` in [DirtyConeError].
+struct ConeDupAddrErr { first: ConeNodeId, second: ConeNodeId }
+
+/// Payload for `#duplicateEdge` in [DirtyConeError].
+struct ConeEdgeErr { src: ConeNodeId, dst: ConeNodeId }
+
+/// Payload for `#rankViolation` in [DirtyConeError].
+struct ConeRankErr { src: ConeNodeId, src_rank: VersionRank, dst: ConeNodeId, dst_rank: VersionRank }
+
+/// Payload for `#nonMonotonicEpoch` in [DirtyConeError].
+struct ConeEpochErr { last_epoch: int, given_epoch: int }
+
+/// Payload for `#certRankMismatch` in [DirtyConeError].
+struct ConeCertRankErr { id: ConeNodeId, expected: VersionRank, found: #none | #some(VersionRank) }
+
+/// Payload for `#evalFailed` in [DirtyConeError].
+struct ConeEvalErr { id: ConeNodeId, detail: Utf8String }
+
+/// Payload for `#replayDivergence` in [DirtyConeError].
+struct ConeReplayErr { wave_index: int, epoch: int, detail: Utf8String }
+
+/// Fail-closed errors returned by `DirtyConeGraph`, `DirtyConeEngine`, and `DirtyConeReplayLog`.
+///
+/// Mirrors `dirty_cone::DirtyConeError`.
+type DirtyConeError = #duplicateNode(ConeNodeId)
+  | #outOfBoundsNode(ConeOobErr)
+  | #duplicateFactAddr(ConeDupAddrErr)
+  | #selfEdge(ConeNodeId)
+  | #duplicateEdge(ConeEdgeErr)
+  | #rankViolation(ConeRankErr)
+  | #nonMonotonicEpoch(ConeEpochErr)
+  | #deltaTargetsDerivedNode(ConeNodeId)
+  | #duplicateDelta(ConeNodeId)
+  | #missingInputValue(ConeNodeId)
+  | #traceOrder(Utf8String)
+  | #certRankMismatch(ConeCertRankErr)
+  | #memo(Utf8String)
+  | #evalFailed(ConeEvalErr)
+  | #replayDivergence(ConeReplayErr);
+
+/// `O(1)` zero-allocation lexicographic [VersionRank] strict precedence check delegating directly to
+/// `verify.trace_order_types.check_version_rank_order`.
+///
+/// Mirrors `dirty_cone::check_edge_version_rank`.
+check_edge_version_rank(src: VersionRank, dst: VersionRank) -> bool = check_version_rank_order(src, dst);
+
+/// Zero-allocation `O(|E|)` check verifying every edge in [edges] obeys strict lexicographic [VersionRank]
+/// precedence against dense [nodes] (`nodes[i].id == ConeNodeId(i)`).
+///
+/// Mirrors `dirty_cone::check_all_ranks_consistent`.
+check_all_ranks_consistent(nodes: [ConeNodeSpec], edges: [ConeEdgeSpec]) -> bool {
+  def_n = cone_node_spec_sentinel();
+  def_e = ConeEdgeSpec(src: ConeNodeId(raw: 0), dst: ConeNodeId(raw: 0));
+  loop i {
+    initial .ok = true;
+    while i < edges.len && ok;
+    e = edges[i] else #outOfBounds -> def_e;
+    if e.src.raw < 0 || e.src.raw >= nodes.len || e.dst.raw < 0 || e.dst.raw >= nodes.len {
+      ok' = false;
+    } else {
+      sn = nodes[e.src.raw] else #outOfBounds -> def_n;
+      dn = nodes[e.dst.raw] else #outOfBounds -> def_n;
+      if !check_edge_version_rank(sn.rank, dn.rank) {
+        ok' = false;
+      };
+    };
+  }.ok
+}

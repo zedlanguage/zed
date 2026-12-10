@@ -1,0 +1,482 @@
+//! Production `O(V + E)` compiler emitter populating canonical α-invariant `ValueDdgRank` tables
+//! (`ZirModule.ddg_ranks`) and assembling module-bound `TraceOrderCert` certificates across DDG Tiers 1-3.
+//!
+//! Mirrors: crates/zed-driver/src/ddg_emit.rs
+
+import driver.ddg_emit_rec.{collect_verified_rec_certs};
+
+import driver.s1_core.error.{DriverError, rt_err};
+
+import driver.s1_core.types.{RecEffectsTable};
+
+import ds.id.{fill_bools, set_bool};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{span_synthetic};
+
+import verify.trace_order.{trace_order_new_cert, verify_trace_order_cert};
+
+import verify.trace_order_types.{TraceOrderCert, TraceOrderReport};
+
+import zir.ddg_rank.{DdgEdgeRank, OptValueId, ValueDdgRank, VersionRank, version_rank_new};
+
+import zir.error_show.{zir_error_show};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  RegionKind,
+  ZirModule,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+/// Parameter source descriptor `(parent_node_id, input_offset, param_offset)`.
+local struct ParamSource { parent_node: NodeId, in_off: int, p_off: int }
+
+/// Iterative worklist frame for topological DDG rank emission.
+local type EmitWork = #enterRegion(RegionId, #none | #some(ParamSource))
+  | #visitNode(NodeId, RegionKind)
+  | #finishNode(NodeId, RegionKind);
+
+/// Mutable-by-value state threaded across the `O(V + E)` DDG rank sweep.
+local struct EmitState {
+  next_step: int,
+  rank_by_val: [VersionRank | #none],
+  seen: [bool],
+  ranks: [ValueDdgRank],
+}
+
+/// Output of [emit_module_ddg_ranks] / [emit_module_ddg_ranks_with_effects].
+struct DdgEmitOutput { module: ZirModule, cert: TraceOrderCert }
+
+/// Populates `module.ddg_ranks` in a single `O(V + E)` iterative topological sweep and builds a module-bound
+/// [TraceOrderCert] without attached recursion effects.
+///
+/// Mirrors `ddg_emit::emit_module_ddg_ranks`.
+emit_module_ddg_ranks(module: ZirModule, interner: StringInterner) -> #ok(DdgEmitOutput)
+  | #err(DriverError) = emit_module_ddg_ranks_with_effects(module, #none, interner);
+
+/// Populates `module.ddg_ranks` in `O(V + E)` and builds a module-bound [TraceOrderCert], attaching verified
+/// callee-first termination certificates from [rec_effects] for every recursive SCC in [module].
+///
+/// Mirrors `ddg_emit::emit_module_ddg_ranks_with_effects`.
+emit_module_ddg_ranks_with_effects(
+  module: ZirModule,
+  rec_effects: #none | #some(RecEffectsTable),
+  interner: StringInterner,
+) -> #ok(DdgEmitOutput) | #err(DriverError) {
+  empty_map: int ->? int = Map();
+  (term_certs, rec_func_scc) = match rec_effects {
+    #none -> ([], empty_map),
+    #some(fx) -> {
+      sel = collect_verified_rec_certs(module, fx, interner);
+      (sel.certs, sel.rec_func_scc)
+    },
+  };
+  updated = populate_topological_ddg_ranks(module, rec_func_scc);
+  match alpha_hash_module(updated, interner) {
+    #err(e) -> #err(rt_err(zir_error_show(e))),
+    alpha -> {
+      cert = trace_order_new_cert(alpha, [], [], term_certs);
+      #ok(DdgEmitOutput(module: updated, cert:))
+    },
+  }
+}
+
+/// Independently verifies [cert] against [module] via `verify.trace_order`.
+///
+/// Mirrors `ddg_emit::verify_compiled_trace_order`.
+verify_module_trace_order(module: ZirModule, cert: TraceOrderCert, interner: StringInterner) -> #ok(
+  TraceOrderReport,
+)
+  | #err(DriverError) = match verify_trace_order_cert(module, cert, interner) {
+  #ok(rep) -> #ok(rep),
+  #err(_) -> #err(rt_err("TraceOrderCert verification failed")),
+};
+
+/// Sets `rank_by_val[idx] = #some_v` keeping `RC=1` in-place reuse.
+local set_rank_opt(xs: [VersionRank | #none], idx: int, v: VersionRank) -> [VersionRank | #none] = if idx >= 0
+  && idx < xs.len { xs.set(idx, v) else #outOfBounds -> [] } else { xs };
+
+/// Runs the `O(V + E)` iterative topological sweep populating `module.ddg_ranks`.
+local populate_topological_ddg_ranks(module: ZirModule, rec_func_scc: int ->? int) -> ZirModule {
+  val_count = module.values.len;
+  ranks0: [VersionRank | #none] = loop i {
+    initial .acc: [VersionRank | #none] = [];
+    while i < val_count;
+    acc' = acc.push(#none);
+  }.acc;
+  st0 = EmitState(next_step: 0, rank_by_val: ranks0, seen: fill_bools(val_count, false), ranks: []);
+  def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+  fin = loop fid {
+    initial .st = st0;
+    while fid < module.funcs.len;
+    func = module.funcs[fid] else #outOfBounds -> def_f;
+    st' = emit_func_ranks(module, func.body, rec_func_scc, st with { next_step = 0 });
+  }.st;
+  module with { ddg_ranks = fin.ranks }
+}
+
+/// Emits topological DDG ranks for one function body region.
+local emit_func_ranks(
+  module: ZirModule,
+  body: RegionId,
+  rec_func_scc: int ->? int,
+  st0: EmitState,
+) -> EmitState {
+  loop {
+    initial .st = st0;
+    initial stk: [EmitWork] = [#enterRegion(body, #none)];
+    while stk.len > 0;
+    popped = stk.pop();
+    match popped {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, item) -> match item {
+        #enterRegion(rid, psrc) -> {
+          res = emit_region_entry(module, rid, psrc, st, rest);
+          (st2, stk2) = res;
+          st' = st2;
+          stk' = stk2;
+        },
+        #visitNode(nid, rk) -> {
+          stk' = push_node_children(module, nid, rk, rest);
+        },
+        #finishNode(nid, rk) -> {
+          st' = emit_node_outputs(module, nid, rk, rec_func_scc, st);
+          stk' = rest;
+        },
+      },
+    };
+  }.st
+}
+
+/// Emits ranks for parameters of [rid] and pushes its nodes in reverse onto [stk].
+local emit_region_entry(
+  module: ZirModule,
+  rid: RegionId,
+  psrc: #none | #some(ParamSource),
+  st0: EmitState,
+  stk0: [EmitWork],
+) -> (EmitState, [EmitWork]) {
+  if rid < 0 || rid >= module.regions.len { (st0, stk0) } else {
+    empty_ints: [int] = [];
+    def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+    reg: Region = module.regions[rid] else #outOfBounds -> def_r;
+    rk = reg.kind;
+    param_edge: DdgEdgeRank = if is_branch_region(rk) then #tier2BranchInduced else #tier1Static;
+    st1 = loop p_idx {
+      initial .st = st0;
+      while p_idx < reg.params.len;
+      vid = reg.params[p_idx] else #outOfBounds -> -1;
+      already = if vid < 0 || vid >= st.seen.len then true else (st.seen[vid] else #outOfBounds -> true);
+      if !already {
+        src_opt = resolve_param_source(module, psrc, p_idx, st.rank_by_val);
+        vr = version_rank_new(0, st.next_step);
+        st' = EmitState(
+          next_step: st.next_step + 1,
+          rank_by_val: set_rank_opt(st.rank_by_val, vid, vr),
+          seen: set_bool(st.seen, vid, true),
+          ranks: st.ranks.push(
+            ValueDdgRank(value: vid, source: src_opt, edge_rank: param_edge, version_rank: vr),
+          ),
+        );
+      };
+    }.st;
+    stk1 = loop {
+      initial i = reg.nodes.len - 1;
+      initial .s = stk0;
+      while i >= 0;
+      nid = reg.nodes[i] else #outOfBounds -> 0;
+      s' = s.push(#visitNode(nid, rk));
+      i' = i - 1;
+    }.s;
+    (st1, stk1)
+  }
+}
+
+/// Resolves the upstream [OptValueId] feeding region parameter [p_idx] if ranked.
+local resolve_param_source(
+  module: ZirModule,
+  psrc: #none | #some(ParamSource),
+  p_idx: int,
+  rank_by_val: [VersionRank | #none],
+) -> OptValueId = match psrc {
+  #none -> #none,
+  #some(ps) -> {
+    slot = p_idx - ps.p_off;
+    if slot < 0 { #none } else {
+      match zir_node_inputs(module, ps.parent_node) {
+        #none -> #none,
+        #some(ins) -> {
+          in_idx = ps.in_off + slot;
+          if in_idx < 0 || in_idx >= ins.len { #none } else {
+            inp = ins[in_idx] else #outOfBounds -> -1;
+            if inp < 0 || inp >= rank_by_val.len { #none } else {
+              match rank_by_val[inp] { #outOfBounds -> #none, #none -> #none, _ -> #some(inp) }
+            }
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Pushes `#finishNode` followed by child region entries in reverse order onto [stk0].
+local push_node_children(module: ZirModule, nid: NodeId, rk: RegionKind, stk0: [EmitWork]) -> [EmitWork] {
+  stk1 = stk0.push(#finishNode(nid, rk));
+  if nid < 0 || nid >= module.nodes.len { stk1 } else {
+    def_n = Node(
+      region: 0,
+      kind: #returnNode,
+      inputs: IdSpan(start: 0, len: 0),
+      outputs: IdSpan(start: 0, len: 0),
+    );
+    nd = module.nodes[nid] else #outOfBounds -> def_n;
+    match nd.kind {
+      #gamma(brs) -> match zir_region_pool_slice(module, brs) {
+        #none -> stk1,
+        #some(xs) -> push_regions_rev(xs, ParamSource(parent_node: nid, in_off: 1, p_off: 0), stk1),
+      },
+      #parBool(_, _, brs) -> match zir_region_pool_slice(module, brs) {
+        #none -> stk1,
+        #some(xs) -> push_regions_rev(xs, ParamSource(parent_node: nid, in_off: 0, p_off: 0), stk1),
+      },
+      #theta(body) -> stk1.push(
+        #enterRegion(body, #some(ParamSource(parent_node: nid, in_off: 0, p_off: 0))),
+      ),
+      #lambda(body, pc, _) -> stk1.push(
+        #enterRegion(body, #some(ParamSource(parent_node: nid, in_off: 0, p_off: pc))),
+      ),
+      #elseHandle(body, arms, def_arm) -> {
+        ps_h = ParamSource(parent_node: nid, in_off: 0, p_off: 1);
+        s1: [EmitWork] = match def_arm {
+          #none -> stk1,
+          #some(dr) -> stk1.push(#enterRegion(dr, #some(ps_h))),
+        };
+        s2: [EmitWork] = match zir_else_arms(module, arms) {
+          #none -> s1,
+          #some(xs) -> loop {
+            initial i = xs.len - 1;
+            initial .cur = s1;
+            while i >= 0;
+            cur' = match xs[i] { #outOfBounds -> cur, a -> cur.push(#enterRegion(a.handler, #some(ps_h))) };
+            i' = i - 1;
+          }.cur,
+        };
+        s2.push(#enterRegion(body, #some(ParamSource(parent_node: nid, in_off: 0, p_off: 0))))
+      },
+      _ -> stk1,
+    }
+  }
+}
+
+/// Pushes regions in [xs] in reverse order onto [stk].
+local push_regions_rev(xs: [RegionId], ps: ParamSource, stk: [EmitWork]) -> [EmitWork] = loop {
+  initial i = xs.len - 1;
+  initial .cur = stk;
+  while i >= 0;
+  r = xs[i] else #outOfBounds -> 0;
+  cur' = cur.push(#enterRegion(r, #some(ps)));
+  i' = i - 1;
+}.cur;
+
+/// Emits ranks for all outputs of node [nid].
+local emit_node_outputs(
+  module: ZirModule,
+  nid: NodeId,
+  rk: RegionKind,
+  rec_func_scc: int ->? int,
+  st0: EmitState,
+) -> EmitState {
+  if nid < 0 || nid >= module.nodes.len { st0 } else {
+    def_n = Node(
+      region: 0,
+      kind: #returnNode,
+      inputs: IdSpan(start: 0, len: 0),
+      outputs: IdSpan(start: 0, len: 0),
+    );
+    nd = module.nodes[nid] else #outOfBounds -> def_n;
+    empty_vids: [ValueId] = [];
+    inputs: [ValueId] = match zir_node_inputs(module, nid) { #none -> empty_vids, #some(xs) -> xs };
+    outputs: [ValueId] = match zir_node_outputs(module, nid) { #none -> empty_vids, #some(xs) -> xs };
+    if outputs.len == 0 { st0 } else {
+      max_dep = latest_dependency(module, nd.kind, inputs, st0.rank_by_val);
+      cls = classify_node_edge(nd.kind, rk, inputs, max_dep, rec_func_scc, st0.rank_by_val);
+      (edge_rank, src_opt) = cls;
+      loop i {
+        initial .st = st0;
+        while i < outputs.len;
+        ov = outputs[i] else #outOfBounds -> -1;
+        already = if ov < 0 || ov >= st.seen.len then true else (st.seen[ov] else #outOfBounds -> true);
+        if !already {
+          vr = version_rank_new(0, st.next_step);
+          st' = EmitState(
+            next_step: st.next_step + 1,
+            rank_by_val: set_rank_opt(st.rank_by_val, ov, vr),
+            seen: set_bool(st.seen, ov, true),
+            ranks: st.ranks.push(ValueDdgRank(value: ov, source: src_opt, edge_rank:, version_rank: vr)),
+          );
+        };
+      }.st
+    }
+  }
+}
+
+/// Compares `(r1, v1) > (r2, v2)` lexicographically.
+local dep_gt(r1: VersionRank, v1: int, r2: VersionRank, v2: int) -> bool = r1.epoch > r2.epoch
+  || r1.epoch == r2.epoch && r1.step > r2.step
+  || r1.epoch == r2.epoch && r1.step == r2.step && v1 > v2;
+
+/// Updates optional best `(VersionRank, ValueId)` across [vids].
+local absorb_vals(
+  vids: [ValueId],
+  rank_by_val: [VersionRank | #none],
+  best0: #none | #some((VersionRank, ValueId)),
+) -> #none | #some((VersionRank, ValueId)) = loop i {
+  initial .best = best0;
+  while i < vids.len;
+  v = vids[i] else #outOfBounds -> -1;
+  if v >= 0 && v < rank_by_val.len {
+    best' = match rank_by_val[v] {
+      #outOfBounds -> best,
+      #none -> best,
+      r -> match best {
+        #none -> #some((r, v)),
+        #some(pair) -> {
+          (br, bv) = pair;
+          if dep_gt(r, v, br, bv) then #some((r, v)) else #some((br, bv))
+        },
+      },
+    };
+  };
+}.best;
+
+/// Absorbs result values of region [rid] into [best0].
+local absorb_region(
+  module: ZirModule,
+  rid: RegionId,
+  rank_by_val: [VersionRank | #none],
+  best0: #none | #some((VersionRank, ValueId)),
+) -> #none | #some((VersionRank, ValueId)) = if rid < 0 || rid >= module.regions.len { best0 } else {
+  empty_ints: [int] = [];
+  def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+  reg: Region = module.regions[rid] else #outOfBounds -> def_r;
+  absorb_vals(reg.results, rank_by_val, best0)
+};
+
+/// Computes the maximum-rank dependency feeding a node and its nested regions.
+local latest_dependency(
+  module: ZirModule,
+  kind: NodeKind,
+  inputs: [ValueId],
+  rank_by_val: [VersionRank | #none],
+) -> #none | #some((VersionRank, ValueId)) {
+  b0 = absorb_vals(inputs, rank_by_val, #none);
+  match kind {
+    #gamma(brs) -> match zir_region_pool_slice(module, brs) {
+      #none -> b0,
+      #some(xs) -> absorb_regions(module, xs, rank_by_val, b0),
+    },
+    #parBool(_, _, brs) -> match zir_region_pool_slice(module, brs) {
+      #none -> b0,
+      #some(xs) -> absorb_regions(module, xs, rank_by_val, b0),
+    },
+    #theta(body) -> absorb_region(module, body, rank_by_val, b0),
+    #elseHandle(body, arms, def_arm) -> {
+      b1 = absorb_region(module, body, rank_by_val, b0);
+      b2 = match zir_else_arms(module, arms) {
+        #none -> b1,
+        #some(xs) -> loop i {
+          initial .cur = b1;
+          while i < xs.len;
+          cur' = match xs[i] { #outOfBounds -> cur, a -> absorb_region(module, a.handler, rank_by_val, cur) };
+        }.cur,
+      };
+      match def_arm { #none -> b2, #some(dr) -> absorb_region(module, dr, rank_by_val, b2) }
+    },
+    _ -> b0,
+  }
+}
+
+/// Absorbs result values across all regions in [rids].
+local absorb_regions(
+  module: ZirModule,
+  rids: [RegionId],
+  rank_by_val: [VersionRank | #none],
+  b0: #none | #some((VersionRank, ValueId)),
+) -> #none | #some((VersionRank, ValueId)) = loop i {
+  initial .cur = b0;
+  while i < rids.len;
+  cur' = absorb_region(module, rids[i] else #outOfBounds -> -1, rank_by_val, cur);
+}.cur;
+
+/// Classifies the [DdgEdgeRank] and source [OptValueId] for node outputs.
+local classify_node_edge(
+  kind: NodeKind,
+  rk: RegionKind,
+  inputs: [ValueId],
+  max_dep: #none | #some((VersionRank, ValueId)),
+  rec_func_scc: int ->? int,
+  rank_by_val: [VersionRank | #none],
+) -> (DdgEdgeRank, OptValueId) {
+  dep_val: OptValueId = match max_dep {
+    #none -> #none,
+    #some(pair) -> {
+      (_, v) = pair;
+      #some(v)
+    },
+  };
+  match kind {
+    #apply(#direct(callee)) -> if rec_func_scc.contains(callee) {
+      scc_id = rec_func_scc.get(callee) else #notFound -> 0;
+      (#tier3RecCall(scc_id), dep_val)
+    } else if is_branch_region(rk) { (#tier2BranchInduced, dep_val) } else { (#tier1Static, dep_val) },
+    #prim(op) -> {
+      is_read = match op {
+        #arrayGet -> true,
+        #mapGet -> true,
+        #bytesGet -> true,
+        #rangeGet -> true,
+        #strCharAt -> true,
+        #strByteAt -> true,
+        _ -> false,
+      };
+      if is_read && inputs.len > 0 {
+        cv = inputs[0] else #outOfBounds -> -1;
+        if cv >= 0 && cv < rank_by_val.len {
+          match rank_by_val[cv] {
+            #outOfBounds -> (#tier1Static, dep_val),
+            #none -> (#tier1Static, dep_val),
+            cr -> (#tier2VersionedRead(cr.epoch), #some(cv)),
+          }
+        } else { (#tier1Static, dep_val) }
+      } else if is_branch_region(rk) { (#tier2BranchInduced, dep_val) } else { (#tier1Static, dep_val) }
+    },
+    #gamma(_) -> (#tier2BranchInduced, dep_val),
+    #elseHandle(_, _, _) -> (#tier2BranchInduced, dep_val),
+    #parBool(_, _, _) -> (#tier2BranchInduced, dep_val),
+    _ -> if is_branch_region(rk) then (#tier2BranchInduced, dep_val) else (#tier1Static, dep_val),
+  }
+}
+
+/// Returns `true` for branch-induced region kinds.
+local is_branch_region(kind: RegionKind) -> bool = match kind {
+  #gammaBranch -> true,
+  #elseBody -> true,
+  #elseHandler -> true,
+  #parBoolBranch -> true,
+  _ -> false,
+};

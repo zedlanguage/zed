@@ -1,0 +1,470 @@
+//! Pure-Zed offline LaTeX-to-HTML5-MathML renderer (`R9-04c` `ZedDoc`).
+//!
+//! Strictly iterative frame-stack parser with bounded depth (`MAX_LATEX_DEPTH = 32`) producing byte-identical
+//! HTML5 `<math xmlns="http://www.w3.org/1998/Math/MathML">` output to Rust `doc_site::latex`.
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/latex.rs
+
+import driver.doc_site.latex_ops.{
+  LxFrame,
+  emit_to_top,
+  finish_left_right,
+  is_stop_tok,
+  map_blackboard,
+  max_latex_depth,
+  read_delim_tok,
+  read_raw_group,
+  render_mtable,
+};
+
+import driver.doc_site.latex_tables.{
+  LatexTok,
+  env_delimiters,
+  is_named_func,
+  lookup_accent,
+  lookup_big_operator,
+  lookup_delimiter,
+  lookup_greek,
+  lookup_mathvariant,
+  lookup_operator,
+  lookup_space,
+  tokenize_latex,
+};
+
+import driver.s1_core.text.{xml_escape};
+
+/// Renders a LaTeX math expression into an HTML5 `<math>` MathML element.
+///
+/// Mirrors `doc_site::latex::render_latex_to_mathml`.
+render_latex_to_mathml(latex: Utf8String, display: bool) -> Utf8String {
+  toks = tokenize_latex(latex);
+  body = parse_latex_iter(toks, display);
+  mode = if display then "block" else "inline";
+  "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\""
+    ++ mode
+    ++ "\"><mrow>"
+    ++ body
+    ++ "</mrow></math>"
+}
+
+/// Runs the strictly iterative LaTeX-to-MathML frame machine.
+local parse_latex_iter(toks: [LatexTok], display: bool) -> Utf8String {
+  st = loop {
+    initial stk: [LxFrame] = [LxFrame(kind: #seq(#eof), depth: 0, buf: "")];
+    initial pos = 0;
+    initial .out = "";
+    while stk.len > 0;
+    popped = stk.pop();
+    match popped {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, fr) -> {
+        step_res = step_frame(toks, display, rest, fr, pos);
+        (stk2, pos2, root_done) = step_res;
+        stk' = stk2;
+        pos' = pos2;
+        if root_done.byte_len > 0 {
+          out' = root_done;
+        };
+      },
+    };
+  };
+  st.out
+}
+
+/// Executes one step of frame [fr] at token index [pos].
+local step_frame(toks: [LatexTok], display: bool, rest: [LxFrame], fr: LxFrame, pos: int) -> (
+  [LxFrame],
+  int,
+  Utf8String,
+) = match fr.kind {
+  #seq(stop) -> if fr.depth > max_latex_depth() || is_stop_tok(toks, pos, stop) {
+    (s2, rdone) = emit_to_top(rest, fr.buf);
+    (s2, pos, rdone)
+  } else { dispatch_atom(toks, display, rest.push(fr), pos, fr.depth, true) },
+  #group -> {
+    p2 = if pos < toks.len && (toks[pos] else #outOfBounds -> #lBrace) == #rBrace then pos + 1 else pos;
+    (s2, rdone) = emit_to_top(rest, "<mrow>" ++ fr.buf ++ "</mrow>");
+    (s2, p2, rdone)
+  },
+  #arg -> {
+    p2 = if pos < toks.len && (toks[pos] else #outOfBounds -> #lBrace) == #rBrace then pos + 1 else pos;
+    (s2, rdone) = emit_to_top(rest, fr.buf);
+    (s2, p2, rdone)
+  },
+  #scriptBase(uo) -> step_script_after_base(toks, display, rest, fr.buf, uo, fr.depth, pos),
+  #scriptSub(base, uo) -> step_script_after_sub(toks, display, rest, base, uo, fr.buf, fr.depth, pos),
+  #scriptSup(base, uo, sub_opt) -> step_script_after_sup(
+    toks,
+    display,
+    rest,
+    base,
+    uo,
+    sub_opt,
+    fr.buf,
+    fr.depth,
+    pos,
+  ),
+  #scriptSupThenSub(base, uo, hi) -> {
+    tag = if uo then "munderover" else "msubsup";
+    chunk = "<"
+      ++ tag
+      ++ ">"
+      ++ base
+      ++ "<mrow>"
+      ++ fr.buf
+      ++ "</mrow><mrow>"
+      ++ hi
+      ++ "</mrow></"
+      ++ tag
+      ++ ">";
+    (s2, rdone) = emit_to_top(rest, chunk);
+    (s2, pos, rdone)
+  },
+  _ -> step_macro_frame(toks, display, rest, fr, pos),
+};
+
+/// Completes macro, delimiter, and matrix environment frames.
+local step_macro_frame(toks: [LatexTok], display: bool, rest: [LxFrame], fr: LxFrame, pos: int) -> (
+  [LxFrame],
+  int,
+  Utf8String,
+) = match fr.kind {
+  #fracNum -> {
+    s1 = rest.push(LxFrame(kind: #fracDen(fr.buf), depth: fr.depth, buf: ""));
+    start_arg(toks, display, s1, pos, fr.depth + 1)
+  },
+  #fracDen(num) -> {
+    chunk = "<mfrac><mrow>" ++ num ++ "</mrow><mrow>" ++ fr.buf ++ "</mrow></mfrac>";
+    (s2, rdone) = emit_to_top(rest, chunk);
+    (s2, pos, rdone)
+  },
+  #binomTop -> {
+    s1 = rest.push(LxFrame(kind: #binomBot(fr.buf), depth: fr.depth, buf: ""));
+    start_arg(toks, display, s1, pos, fr.depth + 1)
+  },
+  #binomBot(top) -> {
+    chunk = "<mrow><mo>(</mo><mfrac linethickness=\"0\"><mrow>"
+      ++ top
+      ++ "</mrow><mrow>"
+      ++ fr.buf
+      ++ "</mrow></mfrac><mo>)</mo></mrow>";
+    (s2, rdone) = emit_to_top(rest, chunk);
+    (s2, pos, rdone)
+  },
+  #sqrtIdx -> {
+    p2 = if pos < toks.len && (toks[pos] else #outOfBounds -> #lBrace) == #rBracket then pos + 1 else pos;
+    s1 = rest.push(LxFrame(kind: #sqrtBody(fr.buf), depth: fr.depth, buf: ""));
+    start_arg(toks, display, s1, p2, fr.depth + 1)
+  },
+  #sqrtBody(idx_opt) -> {
+    chunk = match idx_opt {
+      #none -> "<msqrt>" ++ fr.buf ++ "</msqrt>",
+      n -> "<mroot><mrow>" ++ fr.buf ++ "</mrow><mrow>" ++ n ++ "</mrow></mroot>",
+    };
+    (s2, rdone) = emit_to_top(rest, chunk);
+    (s2, pos, rdone)
+  },
+  #accentArg(glyph, is_under, stretchy) -> {
+    tag = if is_under then "munder" else "mover";
+    st = if stretchy then "true" else "false";
+    chunk = "<"
+      ++ tag
+      ++ " accent=\"true\"><mrow>"
+      ++ fr.buf
+      ++ "</mrow><mo stretchy=\""
+      ++ st
+      ++ "\">"
+      ++ glyph
+      ++ "</mo></"
+      ++ tag
+      ++ ">";
+    (s2, rdone) = emit_to_top(rest, chunk);
+    (s2, pos, rdone)
+  },
+  #leftRight(open) -> finish_left_right(toks, rest, open, fr.buf, pos),
+  #envCell(open, close, rows, cur_row) -> step_env_cell(
+    toks,
+    display,
+    rest,
+    open,
+    close,
+    rows,
+    cur_row,
+    fr,
+    pos,
+  ),
+  _ -> (rest, pos, ""),
+};
+
+/// Advances script suffix parsing right after parsing a scripted base atom.
+local step_script_after_base(
+  toks: [LatexTok],
+  display: bool,
+  rest: [LxFrame],
+  base: Utf8String,
+  uo: bool,
+  depth: int,
+  pos: int,
+) -> ([LxFrame], int, Utf8String) {
+  if pos < toks.len && (toks[pos] else #outOfBounds -> #rBrace) == #under {
+    s1 = rest.push(LxFrame(kind: #scriptSub(base, uo), depth:, buf: ""));
+    start_arg(toks, display, s1, pos + 1, depth + 1)
+  } else if pos < toks.len && (toks[pos] else #outOfBounds -> #rBrace) == #caret {
+    s1 = rest.push(LxFrame(kind: #scriptSup(base, uo, #none), depth:, buf: ""));
+    start_arg(toks, display, s1, pos + 1, depth + 1)
+  } else {
+    (s2, rdone) = emit_to_top(rest, base);
+    (s2, pos, rdone)
+  }
+}
+
+/// Handles post-subscript state (checks for optional following `^sup`).
+local step_script_after_sub(
+  toks: [LatexTok],
+  display: bool,
+  rest: [LxFrame],
+  base: Utf8String,
+  uo: bool,
+  lo: Utf8String,
+  depth: int,
+  pos: int,
+) -> ([LxFrame], int, Utf8String) {
+  if pos < toks.len && (toks[pos] else #outOfBounds -> #rBrace) == #caret {
+    s1 = rest.push(LxFrame(kind: #scriptSup(base, uo, #some(lo)), depth:, buf: ""));
+    start_arg(toks, display, s1, pos + 1, depth + 1)
+  } else {
+    tag = if uo then "munder" else "msub";
+    chunk = "<" ++ tag ++ ">" ++ base ++ "<mrow>" ++ lo ++ "</mrow></" ++ tag ++ ">";
+    (s2, rdone) = emit_to_top(rest, chunk);
+    (s2, pos, rdone)
+  }
+}
+
+/// Handles post-superscript state (checks for optional following `_sub` when no sub yet).
+local step_script_after_sup(
+  toks: [LatexTok],
+  display: bool,
+  rest: [LxFrame],
+  base: Utf8String,
+  uo: bool,
+  sub_opt: #none | #some(Utf8String),
+  hi: Utf8String,
+  depth: int,
+  pos: int,
+) -> ([LxFrame], int, Utf8String) = match sub_opt {
+  #none -> if pos < toks.len && (toks[pos] else #outOfBounds -> #rBrace) == #under {
+    s1 = rest.push(LxFrame(kind: #scriptSupThenSub(base, uo, hi), depth:, buf: ""));
+    start_arg(toks, display, s1, pos + 1, depth + 1)
+  } else {
+    tag = if uo then "mover" else "msup";
+    chunk = "<" ++ tag ++ ">" ++ base ++ "<mrow>" ++ hi ++ "</mrow></" ++ tag ++ ">";
+    (s2, rdone) = emit_to_top(rest, chunk);
+    (s2, pos, rdone)
+  },
+  #some(lo) -> {
+    tag = if uo then "munderover" else "msubsup";
+    chunk = "<" ++ tag ++ ">" ++ base ++ "<mrow>" ++ lo ++ "</mrow><mrow>" ++ hi ++ "</mrow></" ++ tag ++ ">";
+    (s2, rdone) = emit_to_top(rest, chunk);
+    (s2, pos, rdone)
+  },
+};
+
+/// Begins parsing one argument (`{seq}` or single unscripted atom) pushing onto [stk].
+local start_arg(toks: [LatexTok], display: bool, stk: [LxFrame], pos: int, depth: int) -> (
+  [LxFrame],
+  int,
+  Utf8String,
+) {
+  if pos >= toks.len || depth > max_latex_depth() { (stk, pos, "") } else {
+    t = toks[pos] else #outOfBounds -> #rBrace;
+    if t == #lBrace {
+      s1 = stk.push(LxFrame(kind: #arg, depth:, buf: "")).push(LxFrame(kind: #seq(#rBrace), depth:, buf: ""));
+      (s1, pos + 1, "")
+    } else { dispatch_atom(toks, display, stk, pos, depth, false) }
+  }
+}
+
+/// Dispatches one atom at [pos], optionally wrapping in `#scriptBase` when [allow_scripts] is `true`.
+local dispatch_atom(
+  toks: [LatexTok],
+  display: bool,
+  stk0: [LxFrame],
+  pos: int,
+  depth: int,
+  allow_scripts: bool,
+) -> ([LxFrame], int, Utf8String) {
+  if pos >= toks.len || depth > max_latex_depth() { (stk0, pos, "") } else {
+    tok = toks[pos] else #outOfBounds -> #rBrace;
+    p1 = pos + 1;
+    stk: [LxFrame] = if allow_scripts then stk0.push(
+      LxFrame(kind: #scriptBase(false), depth:, buf: ""),
+    ) else stk0;
+    ndep = depth + 1;
+    match tok {
+      #lBrace -> {
+        s1 = stk
+          .push(LxFrame(kind: #group, depth: ndep, buf: ""))
+          .push(LxFrame(kind: #seq(#rBrace), depth: ndep, buf: ""));
+        (s1, p1, "")
+      },
+      #rBrace -> (stk, p1, ""),
+      #amp -> (stk, p1, ""),
+      #rowBreak -> (stk, p1, ""),
+      #caret -> (stk, p1, ""),
+      #under -> (stk, p1, ""),
+      #lBracket -> finish_simple_atom(stk, "<mo>[</mo>", p1),
+      #rBracket -> finish_simple_atom(stk, "<mo>]</mo>", p1),
+      #number(n) -> finish_simple_atom(stk, "<mn>" ++ xml_escape(n) ++ "</mn>", p1),
+      #letter(c) -> finish_simple_atom(stk, "<mi>" ++ xml_escape(c) ++ "</mi>", p1),
+      #sym(c) -> {
+        glyph = if c == "-" then "−" else c;
+        finish_simple_atom(stk, "<mo>" ++ xml_escape(glyph) ++ "</mo>", p1)
+      },
+      #cmd(cmd) -> dispatch_command(toks, display, stk0, cmd, p1, depth, allow_scripts),
+    }
+  }
+}
+
+/// Emits a simple atom chunk onto [stk].
+local finish_simple_atom(stk: [LxFrame], chunk: Utf8String, next_p: int) -> ([LxFrame], int, Utf8String) {
+  (s2, rdone) = emit_to_top(stk, chunk);
+  (s2, next_p, rdone)
+}
+
+/// Dispatches a LaTeX `\cmd` token.
+local dispatch_command(
+  toks: [LatexTok],
+  display: bool,
+  stk0: [LxFrame],
+  cmd: Utf8String,
+  p1: int,
+  depth: int,
+  allow_scripts: bool,
+) -> ([LxFrame], int, Utf8String) {
+  ndep = depth + 1;
+  match lookup_big_operator(cmd) {
+    #none -> {
+      stk: [LxFrame] = if allow_scripts then stk0.push(
+        LxFrame(kind: #scriptBase(false), depth:, buf: ""),
+      ) else stk0;
+      if cmd == "frac" || cmd == "dfrac" || cmd == "tfrac" {
+        start_arg(toks, display, stk.push(LxFrame(kind: #fracNum, depth:, buf: "")), p1, ndep)
+      } else if cmd == "binom" || cmd == "dbinom" {
+        start_arg(toks, display, stk.push(LxFrame(kind: #binomTop, depth:, buf: "")), p1, ndep)
+      } else if cmd == "sqrt" {
+        if p1 < toks.len && (toks[p1] else #outOfBounds -> #rBrace) == #lBracket {
+          s1 = stk
+            .push(LxFrame(kind: #sqrtIdx, depth:, buf: ""))
+            .push(LxFrame(kind: #seq(#rBracket), depth: ndep, buf: ""));
+          (s1, p1 + 1, "")
+        } else {
+          start_arg(toks, display, stk.push(LxFrame(kind: #sqrtBody(#none), depth:, buf: "")), p1, ndep)
+        }
+      } else if cmd == "left" {
+        (p2, open) = read_delim_tok(toks, p1);
+        s1 = stk
+          .push(LxFrame(kind: #leftRight(open), depth:, buf: ""))
+          .push(LxFrame(kind: #seq(#rightDelim), depth: ndep, buf: ""));
+        (s1, p2, "")
+      } else if cmd == "begin" {
+        (p2, env_name) = read_raw_group(toks, p1);
+        (open, close) = match env_delimiters(env_name) { #none -> ("", ""), d -> d };
+        s1 = stk.push(LxFrame(kind: #envCell(open, close, [], []), depth: ndep, buf: ""));
+        (s1, p2, "")
+      } else if cmd == "text" || cmd == "textrm" || cmd == "mbox" {
+        (p2, raw) = read_raw_group(toks, p1);
+        finish_simple_atom(stk, "<mtext>" ++ xml_escape(raw) ++ "</mtext>", p2)
+      } else if cmd == "operatorname" {
+        (p2, raw) = read_raw_group(toks, p1);
+        finish_simple_atom(stk, "<mo>" ++ xml_escape(raw) ++ "</mo>", p2)
+      } else { dispatch_simple_cmd(toks, display, stk, cmd, p1, depth) }
+    },
+    (glyph, limits) -> {
+      uo = limits && display;
+      stk: [LxFrame] = if allow_scripts then stk0.push(
+        LxFrame(kind: #scriptBase(uo), depth:, buf: ""),
+      ) else stk0;
+      finish_simple_atom(stk, "<mo largeop=\"true\">" ++ xml_escape(glyph) ++ "</mo>", p1)
+    },
+  }
+}
+
+/// Dispatches font, accent, space, Greek, named-func, operator, delimiter, and fallback commands.
+local dispatch_simple_cmd(
+  toks: [LatexTok],
+  display: bool,
+  stk: [LxFrame],
+  cmd: Utf8String,
+  p1: int,
+  depth: int,
+) -> ([LxFrame], int, Utf8String) = match lookup_mathvariant(cmd) {
+  #none -> match lookup_accent(cmd) {
+    #none -> match lookup_space(cmd) {
+      #none -> match lookup_greek(cmd) {
+        #none -> if is_named_func(cmd) {
+          finish_simple_atom(stk, "<mi mathvariant=\"normal\">" ++ cmd ++ "</mi>", p1)
+        } else {
+          match lookup_operator(cmd) {
+            #none -> match lookup_delimiter(cmd) {
+              #none -> finish_simple_atom(stk, "<mi>\\" ++ xml_escape(cmd) ++ "</mi>", p1),
+              d -> finish_simple_atom(stk, "<mo>" ++ xml_escape(d) ++ "</mo>", p1),
+            },
+            op -> finish_simple_atom(stk, "<mo>" ++ xml_escape(op) ++ "</mo>", p1),
+          }
+        },
+        g -> finish_simple_atom(stk, "<mi>" ++ g ++ "</mi>", p1),
+      },
+      w -> finish_simple_atom(stk, "<mspace width=\"" ++ w ++ "\"/>", p1),
+    },
+    (glyph, is_under, stretchy) -> start_arg(
+      toks,
+      display,
+      stk.push(LxFrame(kind: #accentArg(glyph, is_under, stretchy), depth:, buf: "")),
+      p1,
+      depth + 1,
+    ),
+  },
+  variant -> {
+    (p2, raw) = read_raw_group(toks, p1);
+    chunk = if cmd == "mathbb" {
+      "<mi mathvariant=\"double-struck\">" ++ map_blackboard(raw) ++ "</mi>"
+    } else { "<mi mathvariant=\"" ++ variant ++ "\">" ++ xml_escape(raw) ++ "</mi>" };
+    finish_simple_atom(stk, chunk, p2)
+  },
+};
+
+/// Steps one cell or row break inside `\begin{env}...\end{env}`.
+local step_env_cell(
+  toks: [LatexTok],
+  display: bool,
+  rest: [LxFrame],
+  open: Utf8String,
+  close: Utf8String,
+  rows: [[Utf8String]],
+  cur_row: [Utf8String],
+  fr: LxFrame,
+  pos: int,
+) -> ([LxFrame], int, Utf8String) {
+  if pos >= toks.len || (toks[pos] else #outOfBounds -> #rBrace) == #cmd("end") {
+    p2 = if pos < toks.len {
+      (pn, _) = read_raw_group(toks, pos + 1);
+      pn
+    } else { pos };
+    all_rows = rows.push(cur_row.push(fr.buf));
+    tbl = render_mtable(open, close, all_rows);
+    (s2, rdone) = emit_to_top(rest, tbl);
+    (s2, p2, rdone)
+  } else {
+    tok = toks[pos] else #outOfBounds -> #rBrace;
+    if tok == #amp {
+      nf = LxFrame(kind: #envCell(open, close, rows, cur_row.push(fr.buf)), depth: fr.depth, buf: "");
+      (rest.push(nf), pos + 1, "")
+    } else if tok == #rowBreak {
+      next_rows = rows.push(cur_row.push(fr.buf));
+      nf = LxFrame(kind: #envCell(open, close, next_rows, []), depth: fr.depth, buf: "");
+      (rest.push(nf), pos + 1, "")
+    } else { dispatch_atom(toks, display, rest.push(fr), pos, fr.depth, true) }
+  }
+}

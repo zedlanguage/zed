@@ -1,0 +1,261 @@
+//! Artifact size breakdown and reachability retention attribution (`zedc size`) supporting both ELF64
+//! executables/objects and ZIR-attributed relocatable object images.
+//!
+//! Mirrors: crates/zed-driver/src/agent_size.rs
+
+import driver.agent_elf.{ElfInspect, ElfSymEntry, inspect_elf64};
+
+import driver.agent_size_chains.{compute_zir_retention_chains, infer_runtime_helper_reasons};
+
+import driver.agent_size_fmt.{SizeItem, SizeReport, render_size_report_impl, sort_size_items};
+
+import driver.s1_core.error.{DriverError};
+
+import driver.s1_core.text.{
+  dec_str,
+  parse_uint_ascii,
+  str_contains,
+  str_starts_with,
+  str_strip_prefix,
+  str_strip_suffix,
+};
+
+import driver.s1_core.types.{max_standalone_aot_bytes, prelude_mangle_prefix};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{span_synthetic};
+
+import zir.ir.{FuncDef, ZirModule};
+
+/// Inspects an already-emitted ELF64 executable or `.o` object image.
+///
+/// Mirrors `agent_size::size_elf_bytes`.
+size_elf_bytes(label: Utf8String, bytes: [int]) -> #ok(SizeReport) | #err(DriverError) = match inspect_elf64(
+  bytes,
+) {
+  #err(e) -> #err(e),
+  #ok(elf) -> #ok(report_from_elf_only(label, elf)),
+};
+
+/// Combines an emitted AOT object's [ElfInspect] with its compiled [ZirModule] to produce per-function byte
+/// sizes and shortest-path ZIR retention chains.
+///
+/// Mirrors `agent_size::size_compiled_unit`.
+size_from_object_and_zir(
+  file_name: Utf8String,
+  elf: ElfInspect,
+  module: ZirModule,
+  interner: StringInterner,
+) -> SizeReport {
+  chains = compute_zir_retention_chains(module, interner);
+  rt_pair = infer_runtime_helper_reasons(module, interner, chains);
+  (rt_reasons, rt_keys) = rt_pair;
+  def_sym = ElfSymEntry(name: "", size: 0, sym_type: 0, section: "");
+  st = loop i {
+    initial .items: [SizeItem] = [];
+    initial .prelude_count = 0;
+    while i < elf.defined.len;
+    sym = elf.defined[i] else #outOfBounds -> def_sym;
+    keep = sym.size > 0 || str_starts_with(sym.name, "zed_") || sym.name == "main";
+    if keep {
+      item = classify_object_sym(sym.name, sym.size, module, interner, chains);
+      items' = items.push(item);
+      if item.category == "prelude_fn" {
+        prelude_count' = prelude_count + 1;
+      };
+    };
+  };
+  with_undef = loop i {
+    initial .acc = st.items;
+    while i < elf.undefined.len;
+    undef = elf.undefined[i] else #outOfBounds -> "";
+    if str_starts_with(undef, "zed_") {
+      reason = rt_reasons.get(undef) else #notFound -> "entry -> runtime import `" ++ undef ++ "`";
+      acc' = acc.push(
+        SizeItem(
+          symbol: undef,
+          display_name: undef,
+          category: "runtime_helper",
+          bytes: 0,
+          retention_reason: reason,
+        ),
+      );
+    };
+  }.acc;
+  hints = build_source_size_hints(st.prelude_count, rt_keys);
+  SizeReport(
+    target: file_name,
+    input_kind: "zed_source_object",
+    total_bytes: elf.total_bytes,
+    text_bytes: elf.text_bytes,
+    rodata_bytes: elf.rodata_bytes,
+    data_bytes: elf.data_bytes,
+    debug_bytes: elf.debug_bytes,
+    within_1mb_budget: elf.total_bytes < max_standalone_aot_bytes(),
+    items: sort_size_items(with_undef),
+    hints:,
+  )
+}
+
+/// Builds actionable size-reduction hints for a compiled `.zed` object.
+local build_source_size_hints(prelude_count: int, rt_keys: [Utf8String]) -> [Utf8String] {
+  h0: [Utf8String] = if prelude_count > 0 then [
+    dec_str(prelude_count)
+      ++ " demand-linked prelude helper(s) retained; unused prelude items are already elided",
+  ] else [];
+  has_num = loop i {
+    initial .found = false;
+    while i < rt_keys.len && !found;
+    k = rt_keys[i] else #outOfBounds -> "";
+    if str_contains(k, "bigint") || str_contains(k, "rat") {
+      found' = true;
+    };
+  }.found;
+  h1 = if has_num then h0.push(
+    "exact arbitrary-precision numeric helpers retained; bound hot integers to i64 domains where possible",
+  ) else h0;
+  if h1.len == 0 then ["minimal standalone footprint; strip debug sections with `zedc build --strip`"] else h1
+}
+
+/// Builds a [SizeReport] from an ELF-only image (executable or `.o`).
+local report_from_elf_only(label: Utf8String, elf: ElfInspect) -> SizeReport {
+  def_sym = ElfSymEntry(name: "", size: 0, sym_type: 0, section: "");
+  lim = if elf.defined.len < 64 then elf.defined.len else 64;
+  items0 = loop i {
+    initial .acc: [SizeItem] = [];
+    while i < lim;
+    sym = elf.defined[i] else #outOfBounds -> def_sym;
+    if sym.size > 0 {
+      cls = classify_binary_sym(sym.name, sym.section);
+      (cat, reason) = cls;
+      acc' = acc.push(
+        SizeItem(
+          symbol: sym.name,
+          display_name: sym.name,
+          category: cat,
+          bytes: sym.size,
+          retention_reason: reason,
+        ),
+      );
+    };
+  }.acc;
+  items = if items0.len == 0 && elf.defined.len == 0 then [
+    SizeItem(
+      symbol: "<stripped>",
+      display_name: "<stripped>",
+      category: "other",
+      bytes: elf.text_bytes,
+      retention_reason: "stripped executable (rebuild without --strip for per-symbol attribution)",
+    ),
+  ] else items0;
+  h0: [Utf8String] = if elf.debug_bytes > 0 then [
+    dec_str(elf.debug_bytes)
+      ++ " bytes of DWARF debug sections present; pass `--strip` to strip release binaries",
+  ] else [];
+  hints = if elf.total_bytes >= max_standalone_aot_bytes() then h0.push(
+    "binary exceeds 1 MiB target budget; inspect top retained helpers",
+  ) else h0;
+  SizeReport(
+    target: label,
+    input_kind: "elf_binary",
+    total_bytes: elf.total_bytes,
+    text_bytes: elf.text_bytes,
+    rodata_bytes: elf.rodata_bytes,
+    data_bytes: elf.data_bytes,
+    debug_bytes: elf.debug_bytes,
+    within_1mb_budget: elf.total_bytes < max_standalone_aot_bytes(),
+    items:,
+    hints:,
+  )
+}
+
+/// Classifies an ELF binary symbol into `(category, retention_reason)`.
+///
+/// Mirrors `agent_size::classify_binary_sym`.
+classify_binary_sym(name: Utf8String, section: Utf8String) -> (Utf8String, Utf8String) = if name == "main"
+  || str_starts_with(name, "zed_entry_")
+  || name == "zed_aot_run" {
+  ("entry_shim", "binary entry point `" ++ name ++ "` (" ++ section ++ ")")
+} else if str_starts_with(name, "zed_rt_") || str_starts_with(name, "zed_jit_") {
+  ("runtime_helper", "linked runtime helper `" ++ name ++ "`")
+} else if str_starts_with(name, "zed_fn_") { ("user_fn", "compiled Zed function `" ++ name ++ "`") } else {
+  ("other", "retained section `" ++ section ++ "` symbol `" ++ name ++ "`")
+};
+
+/// Classifies one relocatable object symbol using ZIR metadata and retention chains.
+///
+/// Mirrors `agent_size::classify_object_sym`.
+classify_object_sym(
+  sym_name: Utf8String,
+  size: int,
+  module: ZirModule,
+  interner: StringInterner,
+  chains: int ->? Utf8String,
+) -> SizeItem {
+  if sym_name == "main" {
+    SizeItem(
+      symbol: sym_name,
+      display_name: "main (AOT shim)",
+      category: "entry_shim",
+      bytes: size,
+      retention_reason: "exported C entrypoint calling zed_aot_run",
+    )
+  } else {
+    rest_opt = match str_strip_prefix(sym_name, "zed_fn_") {
+      #none -> str_strip_prefix(sym_name, "zed_entry_"),
+      r -> r,
+    };
+    match rest_opt {
+      #none -> SizeItem(
+        symbol: sym_name,
+        display_name: sym_name,
+        category: "other",
+        bytes: size,
+        retention_reason: "object data/metadata symbol `" ++ sym_name ++ "`",
+      ),
+      rest -> {
+        pair = match str_strip_suffix(rest, "_rest") { #none -> (rest, false), id -> (id, true) };
+        (raw_id, is_restitute) = pair;
+        match parse_uint_ascii(raw_id) {
+          #none -> SizeItem(
+            symbol: sym_name,
+            display_name: sym_name,
+            category: "other",
+            bytes: size,
+            retention_reason: "object data/metadata symbol `" ++ sym_name ++ "`",
+          ),
+          fid -> if fid < 0 || fid >= module.funcs.len {
+            SizeItem(
+              symbol: sym_name,
+              display_name: sym_name,
+              category: "other",
+              bytes: size,
+              retention_reason: "object data/metadata symbol `" ++ sym_name ++ "`",
+            )
+          } else {
+            def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+            fdef = module.funcs[fid] else #outOfBounds -> def_f;
+            fn_name = interner_resolve_or_empty(interner, fdef.name);
+            is_wrap = str_starts_with(sym_name, "zed_entry_");
+            category = if is_wrap then "entry_shim" else if str_starts_with(
+              fn_name,
+              prelude_mangle_prefix(),
+            ) then "prelude_fn" else "user_fn";
+            display_name = if is_wrap { fn_name ++ " (wrapper)" } else if is_restitute {
+              fn_name ++ " (restitute)"
+            } else { fn_name };
+            base_reason = chains.get(fid) else #notFound -> "compiled function `" ++ fn_name ++ "`";
+            reason = if is_restitute then base_reason ++ " (restitution companion)" else base_reason;
+            SizeItem(symbol: sym_name, display_name:, category:, bytes: size, retention_reason: reason)
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Renders a [SizeReport] in concise plain text or deterministic RFC 8259 JSON.
+///
+/// Mirrors `agent_size::render_size_report`.
+render_size_report(report: SizeReport, json: bool) -> Utf8String = render_size_report_impl(report, json);

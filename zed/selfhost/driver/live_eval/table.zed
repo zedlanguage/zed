@@ -1,0 +1,462 @@
+//! W^X epoch-reclaimed [LiveCodeTable] operations: dynamic function add/replace/remove, `O(1)` slot lookup,
+//! handle dispatch, and adaptive break-even tier promotion (`design/05-08 §2.1`).
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/table.rs
+
+import driver.live_eval.cap.{
+  ExecutionTier,
+  FnSlotId,
+  LiveArityErr,
+  LiveEvalError,
+  LivePatchCap,
+  LiveStaleErr,
+  LiveTableConfig,
+  WxPageId,
+  fn_slot_id,
+  live_patch_cap_validate_mutation,
+  live_table_config_effective_threshold,
+  wx_page_id,
+};
+
+import driver.live_eval.interp.{eval_zir_artifact_with_topo};
+
+import driver.live_eval.interp_cast_str.{LiveVal};
+
+import driver.live_eval.interp_topo.{compute_module_topo_orders};
+
+import driver.live_eval.table.promote.{
+  LiveCodeTable,
+  LiveFnSlot,
+  RetiredCodePage,
+  min_stage_limits,
+  resolve_effective_tier,
+  table_alloc_page_id,
+  table_try_promote_slot,
+};
+
+import driver.live_eval.types.{LiveSlotSnapshot, VerifiedZirArtifact};
+
+import driver.live_eval.verify.{reverify_artifact_for_cap};
+
+import driver.live_eval.wx_page.{
+  LiveFnHandle,
+  WxCodePage,
+  wx_page_compile_from_artifact,
+  wx_page_invoke_i64,
+  wx_page_invoke_values,
+};
+
+import driver.s1_core.text.{dec_str};
+
+import hash.digest.{digest_eq};
+
+/// Creates an empty [LiveCodeTable] configured by [config].
+///
+/// Mirrors `LiveCodeTable::new`.
+live_table_new(config: LiveTableConfig) -> LiveCodeTable = LiveCodeTable(
+  slots: [],
+  next_page_id: 1,
+  resident_pages: Set(),
+  revoked_grants: Set(),
+  current_epoch: 0,
+  pinned_epochs: Map(),
+  pinned_epoch_keys: [],
+  retired_pages: [],
+  retired_head: 0,
+  retired_page_count: 0,
+  reclaimed_pages: 0,
+  promotions: 0,
+  promotion_failures: 0,
+  config:,
+  force_promote_fail: false,
+);
+
+/// Revokes [grant_id] inside [table] so cloned capability copies fail closed.
+///
+/// Mirrors `LiveCodeTable::revoke_grant`.
+live_table_revoke_grant(table: LiveCodeTable, grant_id: int) -> LiveCodeTable = table with {
+  revoked_grants = table.revoked_grants.insert(grant_id),
+};
+
+/// Verifies [cap] has not been revoked inside [table].
+local check_cap_not_revoked(table: LiveCodeTable, cap: LivePatchCap) -> #ok | #err(LiveEvalError) {
+  if table.revoked_grants.contains(cap.grant_id) || table.revoked_grants.contains(cap.eval_cap.grant_id) {
+    #err(#capDenied("capability grant #" ++ dec_str(cap.grant_id) ++ " was revoked in table"))
+  } else { #ok }
+}
+
+/// Dynamically registers a verified function in [initial_tier] and returns `(updated_table, FnSlotId)`.
+///
+/// Mirrors `LiveCodeTable::live_add_fn`.
+live_add_fn(
+  table: LiveCodeTable,
+  cap: LivePatchCap,
+  artifact: VerifiedZirArtifact,
+  initial_tier: ExecutionTier,
+) -> #ok((LiveCodeTable, FnSlotId)) | #err(LiveEvalError) = match add_slot_inner(
+  table,
+  cap,
+  artifact,
+  initial_tier,
+) {
+  #err(e) -> #err(e),
+  #ok(res) -> {
+    (t2, slot, pg_opt) = res;
+    _ = match pg_opt { #none -> 0, #some(_) -> 1 };
+    #ok((t2, slot))
+  },
+};
+
+/// Compiles and registers a verified function directly into a sealed W^X `#nativeCodePage`, returning a
+/// [LiveFnHandle].
+///
+/// Mirrors `LiveCodeTable::add_native_with_handle`.
+live_add_native_with_handle(table: LiveCodeTable, cap: LivePatchCap, artifact: VerifiedZirArtifact) -> #ok(
+  (LiveCodeTable, LiveFnHandle),
+)
+  | #err(LiveEvalError) {
+  sig_hash = artifact.sig_hash;
+  alpha_hash = artifact.alpha_hash;
+  epoch = table.current_epoch;
+  match add_slot_inner(table, cap, artifact, #nativeCodePage) {
+    #err(e) -> #err(e),
+    #ok(res) -> {
+      (t2, slot, pid_opt) = res;
+      pid = match pid_opt { #none -> wx_page_id(0), #some(p) -> p };
+      #ok(
+        (
+          t2,
+          LiveFnHandle(
+            slot:,
+            version: 1,
+            page_id: pid,
+            sig_hash:,
+            alpha_hash:,
+            tier: #nativeCodePage,
+            epoch:,
+          ),
+        ),
+      )
+    },
+  }
+}
+
+/// Core slot insertion verifying capability, invariants, and tier rules.
+local add_slot_inner(
+  table: LiveCodeTable,
+  cap: LivePatchCap,
+  artifact: VerifiedZirArtifact,
+  initial_tier: ExecutionTier,
+) -> #ok((LiveCodeTable, FnSlotId, #none | #some(WxPageId))) | #err(LiveEvalError) {
+  match check_cap_not_revoked(table, cap) {
+    #err(e) -> #err(e),
+    #ok -> match live_patch_cap_validate_mutation(cap) {
+      #err(e) -> #err(e),
+      #ok -> match reverify_artifact_for_cap(cap.eval_cap, artifact) {
+        #err(e) -> #err(e),
+        #ok -> match resolve_effective_tier(artifact, initial_tier, cap) {
+          #err(e) -> #err(e),
+          #ok(eff_tier) -> {
+            slot_id = fn_slot_id(table.slots.len);
+            epoch = table.current_epoch;
+            topo = compute_module_topo_orders(artifact.module);
+            limits = min_stage_limits(table.config.eval_limits, cap.eval_cap.max_limits);
+            (t1, pid_opt, page_opt) = match eff_tier {
+              #interpretedZir -> (table, #none, #none),
+              #nativeCodePage -> {
+                (ta, pid) = table_alloc_page_id(table);
+                pg = wx_page_compile_from_artifact(
+                  pid,
+                  artifact,
+                  ta.config.opt_level,
+                  ta.config.enable_proof_opts,
+                  ta.config.stack_limit,
+                  epoch,
+                );
+                tb = ta with { resident_pages = ta.resident_pages.insert(pid.raw) };
+                (tb, #some(pid), #some(pg))
+              },
+            };
+            new_slot = LiveFnSlot(
+              version: 1,
+              sig_hash: artifact.sig_hash,
+              alpha_hash: artifact.alpha_hash,
+              tier: eff_tier,
+              zir_handle: artifact,
+              topo:,
+              limits:,
+              code_page: page_opt,
+              epoch:,
+              invocations: 0,
+              jit_threshold: live_table_config_effective_threshold(t1.config),
+              allow_native_promotion: cap.allow_native_codegen,
+              removed: false,
+            );
+            #ok((t1 with { slots = t1.slots.push(new_slot) }, slot_id, pid_opt))
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Atomically replaces [slot] with a freshly verified version and moves the superseded code page into the
+/// QSBR epoch retirement queue (`O(1)`).
+///
+/// Mirrors `LiveCodeTable::live_replace_fn`.
+live_replace_fn(
+  table: LiveCodeTable,
+  cap: LivePatchCap,
+  slot: FnSlotId,
+  artifact: VerifiedZirArtifact,
+  target_tier: #none | #some(ExecutionTier),
+) -> #ok((LiveCodeTable, int)) | #err(LiveEvalError) = match check_cap_not_revoked(table, cap) {
+  #err(e) -> #err(e),
+  #ok -> match live_patch_cap_validate_mutation(cap) {
+    #err(e) -> #err(e),
+    #ok -> if slot.raw < 0 || slot.raw >= table.slots.len { #err(#slotNotFound(slot)) } else {
+      match table.slots[slot.raw] {
+        #outOfBounds -> #err(#slotNotFound(slot)),
+        cur_entry -> if cur_entry.removed { #err(#fnRemoved(slot)) } else {
+          match reverify_artifact_for_cap(cap.eval_cap, artifact) {
+            #err(e) -> #err(e),
+            #ok -> {
+              req_t = match target_tier { #none -> cur_entry.tier, #some(t) -> t };
+              match resolve_effective_tier(artifact, req_t, cap) {
+                #err(e) -> #err(e),
+                #ok(next_tier) -> {
+                  next_ep = table.current_epoch + 1;
+                  (t1, next_page) = match next_tier {
+                    #interpretedZir -> (table, #none),
+                    #nativeCodePage -> {
+                      (ta, pid) = table_alloc_page_id(table);
+                      pg = wx_page_compile_from_artifact(
+                        pid,
+                        artifact,
+                        ta.config.opt_level,
+                        ta.config.enable_proof_opts,
+                        ta.config.stack_limit,
+                        next_ep,
+                      );
+                      tb = ta with { resident_pages = ta.resident_pages.insert(pid.raw) };
+                      (tb, #some(pg))
+                    },
+                  };
+                  new_ver = cur_entry.version + 1;
+                  upd_slot = LiveFnSlot(
+                    version: new_ver,
+                    sig_hash: artifact.sig_hash,
+                    alpha_hash: artifact.alpha_hash,
+                    tier: next_tier,
+                    zir_handle: artifact,
+                    topo: compute_module_topo_orders(artifact.module),
+                    limits: min_stage_limits(t1.config.eval_limits, cap.eval_cap.max_limits),
+                    code_page: next_page,
+                    epoch: next_ep,
+                    invocations: 0,
+                    jit_threshold: cur_entry.jit_threshold,
+                    allow_native_promotion: cap.allow_native_codegen,
+                    removed: false,
+                  );
+                  slots1 = t1.slots.set(slot.raw, upd_slot) else #outOfBounds -> [];
+                  ret_inc = match cur_entry.code_page { #none -> 0, #some(_) -> 1 };
+                  ret_item = RetiredCodePage(retire_epoch: next_ep, page: cur_entry.code_page);
+                  t2 = t1 with {
+                    slots = slots1,
+                    current_epoch = next_ep,
+                    retired_page_count = t1.retired_page_count + ret_inc,
+                    retired_pages = t1.retired_pages.push(ret_item),
+                  };
+                  #ok((t2, new_ver))
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  },
+};
+
+/// Tombstones [slot] (`#fnRemoved` on subsequent calls) and queues its W^X code page for epoch reclamation.
+///
+/// Mirrors `LiveCodeTable::live_remove_fn`.
+live_remove_fn(table: LiveCodeTable, cap: LivePatchCap, slot: FnSlotId) -> #ok(LiveCodeTable)
+  | #err(LiveEvalError) = match check_cap_not_revoked(table, cap) {
+  #err(e) -> #err(e),
+  #ok -> match live_patch_cap_validate_mutation(cap) {
+    #err(e) -> #err(e),
+    #ok -> if slot.raw < 0 || slot.raw >= table.slots.len { #err(#slotNotFound(slot)) } else {
+      match table.slots[slot.raw] {
+        #outOfBounds -> #err(#slotNotFound(slot)),
+        entry -> if entry.removed { #err(#fnRemoved(slot)) } else {
+          next_ep = table.current_epoch + 1;
+          upd = entry with { removed = true, epoch = next_ep, code_page = #none };
+          slots1 = table.slots.set(slot.raw, upd) else #outOfBounds -> [];
+          (ret_cnt, ret_q) = match entry.code_page {
+            #none -> (table.retired_page_count, table.retired_pages),
+            #some(_) -> (
+              table.retired_page_count + 1,
+              table.retired_pages.push(RetiredCodePage(retire_epoch: next_ep, page: entry.code_page)),
+            ),
+          };
+          #ok(
+            table with {
+              slots = slots1,
+              current_epoch = next_ep,
+              retired_page_count = ret_cnt,
+              retired_pages = ret_q,
+            },
+          )
+        },
+      }
+    },
+  },
+};
+
+/// Invokes [slot] in `O(1)` slot lookup time, automatically promoting `#interpretedZir -> #nativeCodePage`
+/// once invocations reach $N_{\text{jit}}^*$.
+///
+/// Mirrors `LiveCodeTable::live_invoke`.
+live_invoke(table: LiveCodeTable, slot: FnSlotId, args: [LiveVal]) -> #ok((LiveCodeTable, LiveVal))
+  | #err(LiveEvalError) {
+  idx = slot.raw;
+  if idx < 0 || idx >= table.slots.len { #err(#slotNotFound(slot)) } else {
+    match table.slots[idx] {
+      #outOfBounds -> #err(#slotNotFound(slot)),
+      entry0 -> if entry0.removed { #err(#fnRemoved(slot)) } else if args.len
+        != entry0.zir_handle.param_count {
+        #err(#arityMismatch(LiveArityErr(expected: entry0.zir_handle.param_count, got: args.len)))
+      } else {
+        inv = entry0.invocations + 1;
+        entry1 = entry0 with { invocations = inv };
+        empty_slots: [LiveFnSlot] = [];
+        next_slots: [LiveFnSlot] = table.slots.set(idx, entry1) else #outOfBounds -> empty_slots;
+        t1 = table with { slots = next_slots };
+        needs_prom = entry1.allow_native_promotion
+          && entry1.tier == #interpretedZir
+          && inv >= entry1.jit_threshold;
+        (t2, _) = if needs_prom then table_try_promote_slot(t1, idx) else (t1, false);
+        match t2.slots[idx] {
+          #outOfBounds -> #err(#slotNotFound(slot)),
+          entry -> match entry.code_page {
+            #some(pg) -> if entry.tier == #nativeCodePage {
+              match wx_page_invoke_values(pg, args) { #err(e) -> #err(e), #ok(v) -> #ok((t2, v)) }
+            } else { invoke_slot_interp(t2, entry, args) },
+            #none -> invoke_slot_interp(t2, entry, args),
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Evaluates [entry] through the M3 interpreter while rejecting `#secret`/`@cryptosafe`.
+local invoke_slot_interp(table: LiveCodeTable, entry: LiveFnSlot, args: [LiveVal]) -> #ok(
+  (LiveCodeTable, LiveVal),
+)
+  | #err(LiveEvalError) = if entry.zir_handle.uses_secret_or_cryptosafe {
+  #err(#capDenied("constant-time: interpreted tier forbidden for #secret/@cryptosafe"))
+} else {
+  match eval_zir_artifact_with_topo(
+    entry.zir_handle,
+    entry.topo,
+    args,
+    entry.limits,
+    table.config.stack_limit,
+  ) {
+    #err(e) -> #err(e),
+    #ok(v) -> #ok((table, v)),
+  }
+};
+
+/// Validates [handle] against its slot's active version and signature and returns its resident [WxCodePage].
+local require_handle_page(table: LiveCodeTable, handle: LiveFnHandle) -> #ok(WxCodePage)
+  | #err(LiveEvalError) {
+  idx = handle.slot.raw;
+  if idx < 0 || idx >= table.slots.len { #err(#slotNotFound(handle.slot)) } else {
+    match table.slots[idx] {
+      #outOfBounds -> #err(#slotNotFound(handle.slot)),
+      entry -> if entry.removed { #err(#fnRemoved(handle.slot)) } else if !digest_eq(
+        handle.sig_hash,
+        entry.sig_hash,
+      )
+        || handle.version != entry.version {
+        #err(
+          #staleHandle(
+            LiveStaleErr(slot: handle.slot, handle_version: handle.version, current_version: entry.version),
+          ),
+        )
+      } else {
+        match entry.code_page {
+          #none -> #err(#runtimeError("slot is not compiled to NativeCodePage")),
+          #some(pg) -> #ok(pg),
+        }
+      },
+    }
+  }
+}
+
+/// Invokes a previously returned [LiveFnHandle] directly against its active sealed W^X code page in `O(1)`.
+///
+/// Mirrors `LiveCodeTable::invoke_handle`.
+live_invoke_handle(table: LiveCodeTable, handle: LiveFnHandle, args: [LiveVal]) -> #ok(LiveVal)
+  | #err(LiveEvalError) = match require_handle_page(table, handle) {
+  #err(e) -> #err(e),
+  #ok(pg) -> wx_page_invoke_values(pg, args),
+};
+
+/// Scalar `i64 -> i64` invocation on a [LiveFnHandle].
+live_invoke_handle_i64(table: LiveCodeTable, handle: LiveFnHandle, arg: int) -> #ok(int)
+  | #err(LiveEvalError) = match require_handle_page(table, handle) {
+  #err(e) -> #err(e),
+  #ok(pg) -> wx_page_invoke_i64(pg, arg),
+};
+
+/// Returns an `O(1)` immutable [LiveSlotSnapshot] of [slot]'s metadata.
+///
+/// Mirrors `LiveCodeTable::slot_snapshot`.
+live_slot_snapshot(table: LiveCodeTable, slot: FnSlotId) -> #ok(LiveSlotSnapshot) | #err(LiveEvalError) {
+  if slot.raw < 0 || slot.raw >= table.slots.len { #err(#slotNotFound(slot)) } else {
+    match table.slots[slot.raw] {
+      #outOfBounds -> #err(#slotNotFound(slot)),
+      entry -> #ok(
+        LiveSlotSnapshot(
+          slot:,
+          version: entry.version,
+          sig_hash: entry.sig_hash,
+          alpha_hash: entry.alpha_hash,
+          tier: entry.tier,
+          epoch: entry.epoch,
+          invocations: entry.invocations,
+          jit_threshold: entry.jit_threshold,
+          removed: entry.removed,
+        ),
+      ),
+    }
+  }
+}
+
+/// Returns the active [WxPageId] of [slot] when compiled to `#nativeCodePage`.
+///
+/// Mirrors `LiveCodeTable::slot_page_id`.
+live_slot_page_id(table: LiveCodeTable, slot: FnSlotId) -> #none | #some(WxPageId) = if slot.raw < 0
+  || slot.raw >= table.slots.len { #none } else {
+  match table.slots[slot.raw] {
+    #outOfBounds -> #none,
+    entry -> match entry.code_page { #none -> #none, #some(pg) -> #some(pg.page_id) },
+  }
+};
+
+/// Returns `true` iff [page_id] is still resident (active or queued awaiting QSBR epoch drain).
+///
+/// Mirrors `LiveCodeTable::is_page_resident`.
+live_is_page_resident(table: LiveCodeTable, page_id: WxPageId) -> bool = table.resident_pages.contains(
+  page_id.raw,
+);
+
+/// Zero-allocation `O(1)` lookup returning slot [slot_raw]'s monotonic version, or `-1` if out of bounds.
+live_slot_version_raw(table: LiveCodeTable, slot_raw: int) -> int = match table.slots[slot_raw] {
+  #outOfBounds -> -1,
+  entry -> entry.version,
+};

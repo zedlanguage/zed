@@ -1,0 +1,380 @@
+//! Span-planning helpers for `--add-param` on functions and methods, updating direct calls, UFCS method
+//! calls, and zero-argument UFCS field calls.
+//!
+//! Mirrors: crates/zed-driver/src/agent_edit_param.rs
+
+import driver.agent_ast_walk.{collect_decl_exprs_iter};
+
+import driver.agent_handles.{DeclEntry, decl_entry_sentinel, resolve_handle, unwrap_annotated};
+
+import driver.s1_core.error.{DriverError, rt_err};
+
+import driver.s1_core.sort.{ByteEdit, push_valid_edit};
+
+import driver.s1_core.text.{
+  bytes_find_byte_from,
+  bytes_rfind_byte,
+  find_ident_offset,
+  is_valid_zed_ident,
+  str_join,
+  str_slice_byte,
+  str_starts_with,
+  str_trim,
+  str_trim_start,
+};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.model.{DefInfo, OverloadSet, Resolution};
+
+import span.types.{Span, byte_pos_new, span_new, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId};
+
+/// Selected call resolution state for an expression during local/workspace edit planning.
+///
+/// Mirrors `agent_edit_ops::SelectedCallState`.
+type SelectedCallState = #localDef(int) | #externalDef | #unresolvedDef;
+
+/// Shared immutable edit-planning context over one unit.
+///
+/// Mirrors `agent_edit_ops::EditPlanCtx`.
+struct EditPlanCtx {
+  source: Utf8String,
+  arena: AstArena,
+  decls: [DeclEntry],
+  defs: [DefInfo],
+  overloads: [OverloadSet],
+  decl_defs: int ->? int,
+  expr_res: int ->? Resolution,
+  type_res: int ->? Resolution,
+  pat_res: int ->? Resolution,
+  selected_calls: int ->? int,
+  ws_selected: Map((int, int), int | #none),
+  callee_call_spans: Map(int, (int, int)),
+  interner: StringInterner,
+}
+
+/// Resolves [SelectedCallState] for expression [eid] against workspace or local selected-call tables.
+ctx_selected_call_state(ctx: EditPlanCtx, eid: ExprId) -> SelectedCallState {
+  key: (int, int) | #none = match ctx.callee_call_spans.get(eid) {
+    #notFound -> match arena_expr_span(ctx.arena, eid) { #none -> #none, sp -> (sp.start.raw, sp.end.raw) },
+    k -> k,
+  };
+  ws_hit: SelectedCallState | #none = match key {
+    #none -> #none,
+    k -> match ctx.ws_selected.get(k) { #notFound -> #none, #none -> #externalDef, id -> #localDef(id) },
+  };
+  match ws_hit {
+    #none -> match ctx.selected_calls.get(eid) { #notFound -> #unresolvedDef, id -> #localDef(id) },
+    st -> st,
+  }
+}
+
+/// Selects a single declaration by `#handle` or exact name, failing on missing or overloaded names.
+///
+/// Mirrors `agent_edit_ops::select_decl_for_edit`.
+select_decl_for_edit(decls: [DeclEntry], selector: Utf8String) -> #ok(DeclEntry) | #err(DriverError) {
+  trimmed = str_trim(selector);
+  if str_starts_with(trimmed, "#") { resolve_handle(decls, trimmed) } else {
+    def_e = decl_entry_sentinel();
+    hits = loop i {
+      initial .acc: [DeclEntry] = [];
+      while i < decls.len;
+      d = decls[i] else #outOfBounds -> def_e;
+      if d.name == trimmed {
+        acc' = acc.push(d);
+      };
+    }.acc;
+    if hits.len == 1 { #ok(hits[0] else #outOfBounds -> def_e) } else if hits.len == 0 {
+      #err(rt_err("declaration `" ++ trimmed ++ "` not found"))
+    } else {
+      hs = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < hits.len;
+        acc' = acc.push((hits[i] else #outOfBounds -> def_e).short_handle);
+      }.acc;
+      #err(rt_err("declaration `" ++ trimmed ++ "` is overloaded; specify handle: " ++ str_join(hs, ", ")))
+    }
+  }
+}
+
+/// Finds the byte span of identifier [ident] inside [sp] of [source].
+///
+/// Mirrors `agent_edit_ops::find_ident_span_in`.
+find_ident_span_in(source: Utf8String, sp: Span, ident: Utf8String) -> (int, int) | #none {
+  s = sp.start.raw;
+  e = sp.end.raw;
+  if sp.is_synthetic || e > source.byte_len || s >= e { #none } else {
+    slice = str_slice_byte(source, s, e);
+    match find_ident_offset(slice, ident) { #none -> #none, rel -> (s + rel, s + rel + ident.byte_len) }
+  }
+}
+
+/// Finds the byte span of a method identifier after `.` inside [sp] of [source].
+///
+/// Mirrors `agent_edit_ops::find_method_def_ident_span`.
+find_method_def_ident_span(source: Utf8String, sp: Span, method: Utf8String) -> (int, int) | #none {
+  s = sp.start.raw;
+  e = sp.end.raw;
+  if sp.is_synthetic || e > source.byte_len || s >= e { #none } else {
+    slice = str_slice_byte(source, s, e);
+    dot = bytes_find_byte_from(slice.bytes(), 46, 0);
+    if dot < 0 { #none } else {
+      tail = str_slice_byte(slice, dot + 1, slice.byte_len);
+      match find_ident_offset(tail, method) {
+        #none -> #none,
+        rel -> {
+          st = s + dot + 1 + rel;
+          (st, st + method.byte_len)
+        },
+      }
+    }
+  }
+}
+
+/// Finds the last `)` byte offset inside [sp] of [source].
+///
+/// Mirrors `agent_edit_param::find_closing_paren`.
+find_closing_paren(source: Utf8String, sp: Span) -> int | #none {
+  s = sp.start.raw;
+  e = if sp.end.raw < source.byte_len then sp.end.raw else source.byte_len;
+  if s < 0 || e <= s { #none } else {
+    slice = str_slice_byte(source, s, e);
+    rel = bytes_rfind_byte(slice.bytes(), 41);
+    if rel < 0 then #none else s + rel
+  }
+}
+
+/// Finds the closing `)` of a callable's parameter list.
+///
+/// Mirrors `agent_edit_param::find_param_list_close`.
+find_param_list_close(source: Utf8String, decl_span: Span, fn_name: Utf8String, params: [Param]) -> #ok(int)
+  | #err(DriverError) {
+  start = decl_span.start.raw;
+  end = if decl_span.end.raw < source.byte_len then decl_span.end.raw else source.byte_len;
+  if start < 0 || end < start { #err(rt_err("invalid span for `" ++ fn_name ++ "`")) } else {
+    slice = str_slice_byte(source, start, end);
+    search_from = if params.len > 0 {
+      def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+      last = params[params.len - 1] else #outOfBounds -> def_p;
+      if last.span.end.raw >= start then last.span.end.raw - start else 0
+    } else { match find_ident_offset(slice, fn_name) { #none -> 0, rel -> rel + fn_name.byte_len } };
+    if search_from > slice.byte_len { #err(rt_err("invalid span for `" ++ fn_name ++ "`")) } else {
+      tail = str_slice_byte(slice, search_from, slice.byte_len);
+      rel_close = bytes_find_byte_from(tail.bytes(), 41, 0);
+      if rel_close < 0 then #err(rt_err("missing `)` in `" ++ fn_name ++ "`")) else #ok(
+        start + search_from + rel_close,
+      )
+    }
+  }
+}
+
+/// Plans byte edits for `--add-param` on [func], updating the signature and every resolved call site.
+///
+/// Mirrors `agent_edit_param::plan_add_param`.
+plan_add_param(
+  ctx: EditPlanCtx,
+  func: Utf8String,
+  param_name: Utf8String,
+  param_type: Utf8String,
+  default_expr: Utf8String,
+) -> #ok([ByteEdit]) | #err(DriverError) {
+  if !is_valid_zed_ident(param_name) {
+    #err(rt_err("invalid parameter name `" ++ param_name ++ "`"))
+  } else if str_trim(default_expr).byte_len == 0 { #err(rt_err("default expression cannot be empty")) } else {
+    match select_decl_for_edit(ctx.decls, func) {
+      #err(e) -> #err(e),
+      #ok(target_decl) -> {
+        inner = unwrap_annotated(ctx.arena, target_decl.decl_id);
+        match extract_callable_info(ctx.arena, inner) {
+          #none -> #err(rt_err("`" ++ target_decl.name ++ "` is not a function or method declaration")),
+          (fn_sym, params, is_method) -> {
+            dup = has_param_name(params, ctx.interner, param_name);
+            if dup {
+              #err(
+                rt_err("function `" ++ target_decl.name ++ "` already has parameter `" ++ param_name ++ "`"),
+              )
+            } else {
+              match ctx.decl_defs.get(inner) {
+                #notFound -> #err(rt_err("unresolved `" ++ func ++ "`")),
+                fn_def -> {
+                  fn_str = interner_resolve_or_empty(ctx.interner, fn_sym);
+                  isp = match arena_decl_span(ctx.arena, inner) { #none -> target_decl.span, s -> s };
+                  match plan_param_insert(
+                    ctx.source,
+                    isp,
+                    fn_str,
+                    params,
+                    is_method,
+                    param_name,
+                    param_type,
+                  ) {
+                    #err(e) -> #err(e),
+                    #ok(ins_pair) -> {
+                      (pos, text) = ins_pair;
+                      ed0 = push_valid_edit(ctx.source, pos, pos, text, []);
+                      append_call_site_defaults(ctx, fn_def, default_expr, ed0)
+                    },
+                  }
+                },
+              }
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Extracts `(name_sym, params, is_method)` when declaration [id] is a function or method.
+local extract_callable_info(arena: AstArena, id: int) -> (SymId, [Param], bool) | #none {
+  match arena_decl(arena, id) {
+    #function(f) -> (f.name, f.params, false),
+    #method(m) -> (m.name, m.params, true),
+    _ -> #none,
+  }
+}
+
+/// Returns `true` when [params] already contains [param_name].
+local has_param_name(params: [Param], interner: StringInterner, param_name: Utf8String) -> bool {
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .hit = false;
+    while i < params.len && !hit;
+    p = params[i] else #outOfBounds -> def_p;
+    if interner_resolve_or_empty(interner, p.name) == param_name {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Computes `(insert_pos, insert_text)` for appending `param_name: param_type` to a declaration.
+local plan_param_insert(
+  source: Utf8String,
+  decl_span: Span,
+  fn_name: Utf8String,
+  params: [Param],
+  is_method: bool,
+  param_name: Utf8String,
+  param_type: Utf8String,
+) -> #ok((int, Utf8String)) | #err(DriverError) {
+  if is_method && params.len == 0 {
+    match find_method_def_ident_span(source, decl_span, fn_name) {
+      #none -> plan_param_insert_parens(source, decl_span, fn_name, params, param_name, param_type),
+      (ns, ne) -> {
+        hi = if decl_span.end.raw < source.byte_len then decl_span.end.raw else source.byte_len;
+        after = str_trim_start(str_slice_byte(source, ne, hi));
+        if !str_starts_with(after, "(") { #ok((ne, "(" ++ param_name ++ ": " ++ param_type ++ ")")) } else {
+          sub = span_new(decl_span.file, byte_pos_new(ns), decl_span.end);
+          match find_param_list_close(source, sub, fn_name, params) {
+            #err(e) -> #err(e),
+            #ok(close) -> #ok((close, param_name ++ ": " ++ param_type)),
+          }
+        }
+      },
+    }
+  } else { plan_param_insert_parens(source, decl_span, fn_name, params, param_name, param_type) }
+}
+
+/// Plans insertion inside an existing `(...)` parameter list.
+local plan_param_insert_parens(
+  source: Utf8String,
+  decl_span: Span,
+  fn_name: Utf8String,
+  params: [Param],
+  param_name: Utf8String,
+  param_type: Utf8String,
+) -> #ok((int, Utf8String)) | #err(DriverError) = match find_param_list_close(
+  source,
+  decl_span,
+  fn_name,
+  params,
+) {
+  #err(e) -> #err(e),
+  #ok(close) -> {
+    ins = if params.len == 0 { param_name ++ ": " ++ param_type } else {
+      ", " ++ param_name ++ ": " ++ param_type
+    };
+    #ok((close, ins))
+  },
+};
+
+/// Appends [default_expr] at every resolved direct, UFCS method, and UFCS zero-arg field call site.
+local append_call_site_defaults(
+  ctx: EditPlanCtx,
+  fn_def: int,
+  default_expr: Utf8String,
+  edits0: [ByteEdit],
+) -> #ok([ByteEdit]) | #err(DriverError) {
+  trimmed = str_trim(default_expr);
+  def_e = decl_entry_sentinel();
+  st = loop di {
+    initial .edits = edits0;
+    initial .err: DriverError | #none = #none;
+    while di < ctx.decls.len && err is #none;
+    d = ctx.decls[di] else #outOfBounds -> def_e;
+    exprs = collect_decl_exprs_iter(ctx.arena, d.decl_id);
+    est = loop ei {
+      initial .cur = edits;
+      initial .eerr: DriverError | #none = #none;
+      while ei < exprs.len && eerr is #none;
+      eid = exprs[ei] else #outOfBounds -> 0;
+      sel = ctx_selected_call_state(ctx, eid);
+      (cur', eerr') = match arena_expr(ctx.arena, eid) {
+        #call(c) -> {
+          matched = match sel {
+            #localDef(id) -> id == fn_def,
+            #externalDef -> false,
+            #unresolvedDef -> match ctx.expr_res.get(c.callee) {
+              #resSingle(id) -> id.raw == fn_def,
+              _ -> false,
+            },
+          };
+          if matched {
+            (push_call_paren_default(ctx.source, ctx.arena, eid, c.args.len == 0, trimmed, cur), eerr)
+          } else { (cur, eerr) }
+        },
+        #methodCall(m) -> if sel == #localDef(fn_def) {
+          (push_call_paren_default(ctx.source, ctx.arena, eid, m.args.len == 0, trimmed, cur), eerr)
+        } else { (cur, eerr) },
+        #field(_) -> if sel == #localDef(fn_def) {
+          match arena_expr_span(ctx.arena, eid) {
+            #none -> (cur, eerr),
+            sp -> (push_valid_edit(ctx.source, sp.end.raw, sp.end.raw, "(" ++ trimmed ++ ")", cur), eerr),
+          }
+        } else { (cur, eerr) },
+        #infixCall(_) -> if sel == #localDef(fn_def) {
+          (cur, rt_err("cannot add a parameter to a function invoked with infix `~op~` syntax"))
+        } else { (cur, eerr) },
+        _ -> (cur, eerr),
+      };
+    };
+    edits' = est.cur;
+    err' = est.eerr;
+  };
+  match st.err { #none -> #ok(st.edits), e -> #err(e) }
+}
+
+/// Inserts [trimmed] before the closing `)` of expression [eid].
+local push_call_paren_default(
+  source: Utf8String,
+  arena: AstArena,
+  eid: ExprId,
+  empty_args: bool,
+  trimmed: Utf8String,
+  edits: [ByteEdit],
+) -> [ByteEdit] = match arena_expr_span(arena, eid) {
+  #none -> edits,
+  sp -> match find_closing_paren(source, sp) {
+    #none -> edits,
+    close -> {
+      arg = if empty_args then trimmed else ", " ++ trimmed;
+      push_valid_edit(source, close, close, arg, edits)
+    },
+  },
+};

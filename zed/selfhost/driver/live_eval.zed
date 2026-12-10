@@ -1,0 +1,107 @@
+//! Inverse-Futamura compiler-as-interpreter, dynamic W^X code splicing, and reactive live runtime evolution
+//! (`R9-00b/eval-splice-core`, `design/05-08`).
+//!
+//! Unifies external/binary ZIR verification, Mode M3 iterative ZIR interpretation, and Mode M4 W^X
+//! `LiveCodeTable` splicing in pure Zed (`PortCaps = []`).
+//!
+//! Mirrors: crates/zed-driver/src/live_eval.rs
+
+import driver.live_eval.cap.{EvalCap, LiveEvalError, LivePatchCap};
+
+import driver.live_eval.interp.{eval_zir_artifact};
+
+import driver.live_eval.interp_cast_str.{LiveVal};
+
+import driver.live_eval.table.{live_add_native_with_handle, live_invoke_handle, live_invoke_handle_i64};
+
+import driver.live_eval.table.promote.{LiveCodeTable};
+
+import driver.live_eval.types.{VerifiedZirArtifact};
+
+import driver.live_eval.verify.{build_binary_artifact, build_external_artifact, reverify_artifact_for_cap};
+
+import driver.live_eval.wx_page.{LiveFnHandle};
+
+import driver.s1_core.types.{InputTaint, default_stack_limit};
+
+import intern.interner.{StringInterner};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.rc_model.{ModuleRcPlan};
+
+/// Verifies an externally constructed, `mix`-specialized, or runtime-assembled [ZirModule] fail-closed before
+/// interpretation or W^X splicing.
+///
+/// Mirrors `live_eval::verify_external_zir`.
+verify_external_zir(
+  cap: EvalCap,
+  module: ZirModule,
+  rc_plan: #none | #some(ModuleRcPlan),
+  cert: #none | #some(TraceOrderCert),
+  interner: StringInterner,
+  entry_func: #none | #some(FuncId),
+  source_taint: InputTaint,
+) -> #ok(VerifiedZirArtifact) | #err(LiveEvalError) = build_external_artifact(
+  cap,
+  module,
+  rc_plan,
+  cert,
+  interner,
+  entry_func,
+  source_taint,
+);
+
+/// Decodes a `ZEDLIVE`-enveloped binary ZIR payload and verifies it fail-closed.
+///
+/// Mirrors `live_eval::verify_zir_binary`.
+verify_zir_binary(
+  cap: EvalCap,
+  bytes: [int],
+  interner: StringInterner,
+  cert: #none | #some(TraceOrderCert),
+  source_taint: InputTaint,
+) -> #ok(VerifiedZirArtifact) | #err(LiveEvalError) = build_binary_artifact(
+  cap,
+  bytes,
+  interner,
+  cert,
+  source_taint,
+);
+
+/// Mode M3 (Interpret ZIR): re-verifies [zir] against [cap] and evaluates its canonical `ZirModule` directly
+/// via the iterative kernel-semantic evaluator without native codegen.
+///
+/// Mirrors `live_eval::interpret_zir`.
+interpret_zir(cap: EvalCap, zir: VerifiedZirArtifact, args: [LiveVal]) -> #ok(LiveVal)
+  | #err(LiveEvalError) = match reverify_artifact_for_cap(cap, zir) {
+  #err(e) -> #err(e),
+  #ok -> if zir.uses_secret_or_cryptosafe {
+    #err(#capDenied("constant-time: interpreted tier forbidden for #secret/@cryptosafe"))
+  } else { eval_zir_artifact(zir, args, cap.max_limits, default_stack_limit()) },
+};
+
+/// Mode M4 (Compile ZIR -> Native): verifies [zir] against [cap], seals it into a W^X code page, splices it
+/// into [table], and returns `(updated_table, LiveFnHandle)`.
+///
+/// Mirrors `live_eval::compile_zir_to_native`.
+compile_zir_to_native(cap: LivePatchCap, zir: VerifiedZirArtifact, table: LiveCodeTable) -> #ok(
+  (LiveCodeTable, LiveFnHandle),
+)
+  | #err(LiveEvalError) = live_add_native_with_handle(table, cap, zir);
+
+/// Executes a spliced native [LiveFnHandle] in [table] with [args].
+///
+/// Mirrors `live_eval::run_native_handle`.
+run_native_handle(table: LiveCodeTable, handle: LiveFnHandle, args: [LiveVal]) -> #ok(LiveVal)
+  | #err(LiveEvalError) = live_invoke_handle(table, handle, args);
+
+/// Scalar `i64 -> i64` execution on a spliced [LiveFnHandle].
+///
+/// Mirrors `live_eval::run_native_handle_i64_zero_alloc`.
+run_native_handle_i64(table: LiveCodeTable, handle: LiveFnHandle, arg: int) -> #ok(int)
+  | #err(LiveEvalError) = live_invoke_handle_i64(table, handle, arg);

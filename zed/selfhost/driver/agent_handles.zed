@@ -1,0 +1,356 @@
+//! Canonical top-level declaration indexing, `O(n log n)` shortest-unique-prefix BLAKE3 structural handles
+//! (`#a3f1`), and per-declaration interface fingerprints.
+//!
+//! Mirrors: crates/zed-driver/src/agent_handles.rs
+
+import driver.agent_handles_fmt.{describe_decl, format_decl_interface_detail};
+
+import driver.agent_json.{hash_framed_str};
+
+import driver.s1_core.error.{DriverError, rt_err};
+
+import driver.s1_core.sort.{sort_str_idx, sort_strs};
+
+import driver.s1_core.text.{
+  dec_str,
+  is_ascii_hex,
+  str_join,
+  str_slice_byte,
+  str_starts_with,
+  str_strip_prefix,
+  str_to_lower_ascii,
+  str_trim,
+};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import span.source_file.{SourceFile};
+
+import span.types.{Span, byte_pos_new, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.format.{format_module};
+
+/// Minimum lowercase hex prefix length displayed for structural handles (`#a3f1`).
+///
+/// Mirrors `agent_handles::MIN_HANDLE_HEX_LEN`.
+min_handle_hex_len() -> int = 4;
+
+/// Structural summary and content-addressed identity for one top-level declaration.
+///
+/// Mirrors `agent_handles::DeclEntry`.
+struct DeclEntry {
+  decl_id: DeclId,
+  kind: Utf8String,
+  name: Utf8String,
+  is_local: bool,
+  span: Span,
+  line_start: int,
+  line_end: int,
+  signature: Utf8String,
+  doc_first_line: Utf8String | #none,
+  full_hash: Utf8String,
+  short_handle: Utf8String,
+  interface_fingerprint: Utf8String,
+}
+
+/// Returns a sentinel [DeclEntry] for unreachable array-index fallbacks.
+decl_entry_sentinel() -> DeclEntry = DeclEntry(
+  decl_id: 0,
+  kind: "",
+  name: "",
+  is_local: false,
+  span: span_synthetic(),
+  line_start: 1,
+  line_end: 1,
+  signature: "",
+  doc_first_line: #none,
+  full_hash: "",
+  short_handle: "",
+  interface_fingerprint: "",
+);
+
+/// Unwraps outer `#annotated` declaration wrappers to reach the inner declaration id.
+///
+/// Mirrors `agent_handles::unwrap_annotated`.
+unwrap_annotated(arena: AstArena, id: DeclId) -> DeclId {
+  loop {
+    initial cur = id;
+    initial done = false;
+    while !done;
+    match arena_decl(arena, cur) {
+      #annotated(ann) -> {
+        cur' = ann.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+    cur
+  }
+}
+
+/// Extracts all top-level user declarations within [user_byte_len] and assigns deterministic `O(n log n)`
+/// shortest-unique-prefix BLAKE3 handles.
+///
+/// Mirrors `agent_handles::extract_decl_entries`.
+extract_decl_entries(
+  arena: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+  file: SourceFile,
+  user_byte_len: int,
+) -> [DeclEntry] {
+  raw_lines = split_source_lines(file.text);
+  entries = loop ordinal {
+    initial .acc: [DeclEntry] = [];
+    while ordinal < top_decls.len;
+    decl_id = top_decls[ordinal] else #outOfBounds -> 0;
+    sp = match arena_decl_span(arena, decl_id) { #none -> span_synthetic(), s -> s };
+    if sp.is_synthetic || sp.start.raw < user_byte_len {
+      inner = unwrap_annotated(arena, decl_id);
+      desc_tup = describe_decl(arena, inner, interner);
+      (kind, name, is_local, signature) = desc_tup;
+      lr = span_line_range(file, sp);
+      (line_start, line_end) = lr;
+      doc_first_line = preceding_doc_line(raw_lines, line_start);
+      canonical = format_module(arena, interner, [decl_id]);
+      full_hash = hash_decl_payload(kind, name, ordinal, canonical);
+      iface_detail = format_decl_interface_detail(arena, inner, interner);
+      vis_s = if is_local then "true" else "false";
+      iface_payload = kind ++ ":" ++ vis_s ++ ":" ++ name ++ ":" ++ signature ++ iface_detail;
+      interface_fingerprint = hash_framed_str(#ast, "iface", iface_payload).to_hex;
+      acc' = acc.push(
+        DeclEntry(
+          decl_id:,
+          kind:,
+          name:,
+          is_local:,
+          span: sp,
+          line_start:,
+          line_end:,
+          signature:,
+          doc_first_line:,
+          full_hash:,
+          short_handle: "",
+          interface_fingerprint:,
+        ),
+      );
+    };
+  }.acc;
+  assign_shortest_unique_handles(entries)
+}
+
+/// Computes the shortest unique `#<hex>` prefix (`>= 4` hex digits) for every entry in `O(n log n)` time.
+///
+/// Mirrors `agent_handles::assign_shortest_unique_handles`.
+assign_shortest_unique_handles(entries: [DeclEntry]) -> [DeclEntry] {
+  n = entries.len;
+  if n == 0 { entries } else {
+    def_e = decl_entry_sentinel();
+    pairs = loop i {
+      initial .acc: [(Utf8String, int)] = [];
+      while i < n;
+      e = entries[i] else #outOfBounds -> def_e;
+      acc' = acc.push((e.full_hash, i));
+    }.acc;
+    sorted = sort_str_idx(pairs);
+    loop pos {
+      initial .out = entries;
+      while pos < n;
+      cur_p = sorted[pos] else #outOfBounds -> ("", 0);
+      (cur_h, cur_idx) = cur_p;
+      prev_lcp = if pos > 0 {
+        prev_p = sorted[pos - 1] else #outOfBounds -> ("", 0);
+        (prev_h, _) = prev_p;
+        hex_lcp(prev_h, cur_h)
+      } else { 0 };
+      next_lcp = if pos + 1 < n {
+        next_p = sorted[pos + 1] else #outOfBounds -> ("", 0);
+        (next_h, _) = next_p;
+        hex_lcp(cur_h, next_h)
+      } else { 0 };
+      max_lcp = if prev_lcp > next_lcp then prev_lcp else next_lcp;
+      need0 = max_lcp + 1;
+      need1 = if need0 < min_handle_hex_len() then min_handle_hex_len() else need0;
+      need = if need1 < cur_h.byte_len then need1 else cur_h.byte_len;
+      handle = "#" ++ str_slice_byte(cur_h, 0, need);
+      if cur_idx >= 0 && cur_idx < out.len {
+        cur_e = out[cur_idx] else #outOfBounds -> def_e;
+        out' = out.set(cur_idx, cur_e with { short_handle = handle }) else #outOfBounds -> [];
+      };
+    }.out
+  }
+}
+
+/// Computes a deterministic combined BLAKE3 interface fingerprint over all exported declarations.
+///
+/// Mirrors `agent_handles::module_interface_fingerprint`.
+module_interface_fingerprint(entries: [DeclEntry]) -> Utf8String {
+  def_e = decl_entry_sentinel();
+  keys = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    if !e.is_local && e.kind != "import" && e.kind != "expr" {
+      acc' = acc.push(e.kind ++ "\u{0}" ++ e.name ++ "\u{0}" ++ e.interface_fingerprint);
+    };
+  }.acc;
+  sorted = sort_strs(keys);
+  h0 = hasher_new(#module).write_str("module_interface_v1").write_u64(sorted.len);
+  h1 = loop i {
+    initial .cur = h0;
+    while i < sorted.len;
+    row = sorted[i] else #outOfBounds -> "";
+    (k, rest) = split_nul(row);
+    (nm, fp) = split_nul(rest);
+    cur' = cur.write_str(k).write_str(nm).write_str(fp);
+  }.cur;
+  h1.finish.to_hex
+}
+
+/// Resolves a short or full handle (`#a3f1` or `a3f1`) against [entries].
+///
+/// Mirrors `agent_handles::resolve_handle`.
+resolve_handle(entries: [DeclEntry], raw: Utf8String) -> #ok(DeclEntry) | #err(DriverError) {
+  t = str_trim(raw);
+  stripped = match str_strip_prefix(t, "#") { #none -> t, r -> r };
+  prefix = str_to_lower_ascii(stripped);
+  pb = prefix.bytes();
+  valid_hex = pb.len > 0
+    && loop i {
+      initial .ok = true;
+      while i < pb.len && ok;
+      if !is_ascii_hex(pb[i] else #outOfBounds -> 0) {
+        ok' = false;
+      };
+    }.ok;
+  if !valid_hex {
+    #err(rt_err("invalid handle `" ++ raw ++ "`: expected hexadecimal prefix such as `#a3f1`"))
+  } else {
+    def_e = decl_entry_sentinel();
+    hits = loop i {
+      initial .acc: [DeclEntry] = [];
+      while i < entries.len;
+      e = entries[i] else #outOfBounds -> def_e;
+      if str_starts_with(e.full_hash, prefix) {
+        acc' = acc.push(e);
+      };
+    }.acc;
+    if hits.len == 1 { #ok(hits[0] else #outOfBounds -> def_e) } else if hits.len == 0 {
+      #err(rt_err("no declaration matches handle `#" ++ prefix ++ "`"))
+    } else {
+      cands = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < hits.len;
+        h = hits[i] else #outOfBounds -> def_e;
+        acc' = acc.push(h.short_handle);
+      }.acc;
+      #err(
+        rt_err(
+          "ambiguous handle `#"
+            ++ prefix
+            ++ "` matches "
+            ++ dec_str(hits.len)
+            ++ " declarations: "
+            ++ str_join(cands, ", "),
+        ),
+      )
+    }
+  }
+}
+
+/// Splits [s] at the first NUL byte into `(left, right)`.
+local split_nul(s: Utf8String) -> (Utf8String, Utf8String) {
+  bs = s.bytes();
+  pos = loop {
+    initial .i = 0;
+    while i < bs.len && (bs[i] else #outOfBounds -> 0) != 0;
+    i' = i + 1;
+  }.i;
+  if pos >= bs.len then (s, "") else (str_slice_byte(s, 0, pos), str_slice_byte(s, pos + 1, bs.len))
+}
+
+/// Splits source text on LF (stripping optional CR) for preceding-doc inspection.
+local split_source_lines(text: Utf8String) -> [Utf8String] {
+  bs = text.bytes();
+  st = loop {
+    initial i = 0;
+    initial .start = 0;
+    initial .out: [Utf8String] = [];
+    while i < bs.len;
+    if (bs[i] else #outOfBounds -> 0) == 10 {
+      end = if i > start && (bs[i - 1] else #outOfBounds -> 0) == 13 then i - 1 else i;
+      out' = out.push(str_slice_byte(text, start, end));
+      start' = i + 1;
+    };
+    i' = i + 1;
+  };
+  if st.start < bs.len then st.out.push(str_slice_byte(text, st.start, bs.len)) else st.out
+}
+
+/// Hashes one declaration payload matching `hash_decl_payload`.
+local hash_decl_payload(
+  kind: Utf8String,
+  name: Utf8String,
+  ordinal: int,
+  canonical: Utf8String,
+) -> Utf8String = hasher_new(#ast)
+  .write_str("decl_handle_v1")
+  .write_str(kind)
+  .write_str(name)
+  .write_u64(ordinal)
+  .write_str(canonical).finish.to_hex;
+
+/// Computes longest common prefix byte length of two hex strings.
+local hex_lcp(a: Utf8String, b: Utf8String) -> int {
+  ab = a.bytes();
+  bb = b.bytes();
+  lim = if ab.len < bb.len then ab.len else bb.len;
+  loop {
+    initial .i = 0;
+    while i < lim && (ab[i] else #outOfBounds -> -1) == (bb[i] else #outOfBounds -> -2);
+    i' = i + 1;
+  }.i
+}
+
+/// Resolves `(line_start, line_end)` 1-based line bounds for [sp] in [file].
+local span_line_range(file: SourceFile, sp: Span) -> (int, int) = if sp.is_synthetic { (1, 1) } else {
+  slc = file.line_col(sp.start);
+  ep = if sp.end.raw > sp.start.raw then byte_pos_new(sp.end.raw - 1) else sp.end;
+  elc = file.line_col(ep);
+  (slc.line, elc.line)
+};
+
+/// Returns the first `///` doc line immediately preceding 1-based [line_start].
+local preceding_doc_line(lines: [Utf8String], line_start: int) -> Utf8String | #none {
+  if line_start <= 1 { #none } else {
+    st = loop {
+      initial idx = line_start - 2;
+      initial .first: Utf8String | #none = #none;
+      initial done = false;
+      while !done && idx >= 0 && idx < lines.len;
+      raw = lines[idx] else #outOfBounds -> "";
+      trimmed = str_trim(raw);
+      match str_strip_prefix(trimmed, "///") {
+        #none -> {
+          done' = true;
+        },
+        doc -> {
+          first' = str_trim(doc);
+          if idx == 0 {
+            done' = true;
+          } else {
+            idx' = idx - 1;
+          };
+        },
+      };
+    };
+    match st.first { #none -> #none, s -> if s.byte_len == 0 then #none else s }
+  }
+}

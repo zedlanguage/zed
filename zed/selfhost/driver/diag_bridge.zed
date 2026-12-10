@@ -1,0 +1,310 @@
+//! Lossless conversion from syntax, resolution, type-checking, and staging diagnostics into canonical
+//! `diag.model.DiagDoc` / `diag.bag.DiagBag` values and renderers.
+//!
+//! Mirrors: crates/zed-driver/src/diag_bridge.rs
+
+import diag.bag.{DiagBag, diag_bag_new, diag_bag_push, diag_bag_sort_and_dedup};
+
+import diag.model.{
+  DiagDoc,
+  Label,
+  Severity,
+  diag_code_new,
+  diag_error,
+  diag_with_note,
+  diag_with_repair,
+  diag_with_secondary_label,
+};
+
+import diag.render_json.{render_json_batch};
+
+import diag.render_text.{render_ansi_batch, render_plain_batch};
+
+import diag.repair.{RepairOption, RepairSafety, TextEdit, repair_multi, repair_single, repair_with_safety};
+
+import driver.s1_core.text.{dec_str, str_join};
+
+import intern.interner.{StringInterner, interner_resolve, sym_id};
+
+import resolve.model.{Namespace, TypoSuggestion};
+
+import resolve.model_err.{ResolveError, resolve_error_span};
+
+import span.source.{SourceMap};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.diag.{SyntaxDiag, SyntaxEdit, SyntaxLabel, SyntaxRepair, SyntaxRepairSafety};
+
+import syntax.diag_convert.{syntax_errors_to_diags};
+
+import syntax.error.{SyntaxError};
+
+/// Diagnostic rendering output format for `zedc check` and IDE/agent tooling.
+///
+/// Mirrors `diag_bridge::DiagFormat`.
+type DiagFormat = #plain | #ansi | #json;
+
+/// Refused compile-time dependency cycle witness mirroring `zed_stage::CycleWitness`.
+///
+/// ## Fields
+/// - [once_node]: Node ID of the refused `Once` barrier.
+/// - [cycle_nodes]: Ordered cycle node IDs witnessing the cycle.
+struct CycleWitness { once_node: int, cycle_nodes: [int] }
+
+/// Renders a diagnostic batch against [sources] in the requested [DiagFormat].
+///
+/// Mirrors `diag_bridge::render_diagnostics`.
+render_diagnostics(diags: [DiagDoc], sources: SourceMap, format: DiagFormat) -> Utf8String = match format {
+  #plain -> render_plain_batch(diags, sources),
+  #ansi -> render_ansi_batch(diags, sources),
+  #json -> render_json_batch(diags, sources),
+};
+
+/// Collects and canonically sorts all syntax, resolution, type-checking, and staging cycle diagnostics into
+/// one [DiagBag].
+///
+/// Mirrors `diag_bridge::collect_unit_diagnostics`.
+collect_unit_diagnostics(
+  syntax_errors: [SyntaxError],
+  resolve_errors: [ResolveError],
+  type_diags: [DiagDoc],
+  refused_cycles: [CycleWitness],
+  interner: StringInterner,
+) -> DiagBag {
+  b1 = push_docs(diag_bag_new(), syntax_errors_to_docs(syntax_errors));
+  b2 = push_docs(b1, resolve_errors_to_docs(resolve_errors, interner));
+  b3 = push_docs(b2, type_diags);
+  b4 = push_docs(b3, cycle_witnesses_to_docs(refused_cycles));
+  diag_bag_sort_and_dedup(b4)
+}
+
+/// Appends every diagnostic in [docs] into [bag].
+local push_docs(bag: DiagBag, docs: [DiagDoc]) -> DiagBag = loop i {
+  initial .cur = bag;
+  while i < docs.len;
+  cur' = match docs[i] { #outOfBounds -> cur, d -> diag_bag_push(cur, d) };
+}.cur;
+
+/// Converts [SyntaxError]s into structured [DiagDoc]s preserving verified repairs.
+///
+/// Mirrors `diag_bridge::syntax_errors_to_docs`.
+syntax_errors_to_docs(errors: [SyntaxError]) -> [DiagDoc] {
+  diags = syntax_errors_to_diags(errors);
+  loop i {
+    initial .out: [DiagDoc] = [];
+    while i < diags.len;
+    out' = match diags[i] { #outOfBounds -> out, d -> out.push(syntax_diag_to_doc(d)) };
+  }.out
+}
+
+/// Converts a single [SyntaxDiag] into a canonical [DiagDoc].
+local syntax_diag_to_doc(d: SyntaxDiag) -> DiagDoc {
+  sev: Severity = match d.severity { #error -> #error, #warning -> #warning, #note -> #note };
+  def_l = SyntaxLabel(span: span_synthetic(), message: "", primary: false);
+  labels = loop i {
+    initial .acc: [Label] = [];
+    while i < d.labels.len;
+    lbl = d.labels[i] else #outOfBounds -> def_l;
+    acc' = acc.push(Label(span: lbl.span, message: lbl.message, primary: lbl.primary));
+  }.acc;
+  empty_edits: [SyntaxEdit] = [];
+  def_r: SyntaxRepair = SyntaxRepair(title: "", edits: empty_edits, safety: #formatOnly);
+  def_e = SyntaxEdit(span: span_synthetic(), replacement: "");
+  repairs = loop i {
+    initial .acc: [RepairOption] = [];
+    while i < d.repairs.len;
+    rep: SyntaxRepair = d.repairs[i] else #outOfBounds -> def_r;
+    eds = loop j {
+      initial .ea: [TextEdit] = [];
+      while j < rep.edits.len;
+      ed = rep.edits[j] else #outOfBounds -> def_e;
+      ea' = ea.push(TextEdit(span: ed.span, replacement: ed.replacement));
+    }.ea;
+    acc' = acc.push(repair_with_safety(repair_multi(rep.title, eds), map_syntax_safety(rep.safety)));
+  }.acc;
+  DiagDoc(
+    code: diag_code_new(d.code),
+    severity: sev,
+    headline: d.headline,
+    labels:,
+    derivation: [],
+    notes: d.notes,
+    repairs:,
+    active_constraints: [],
+    target_blocker: #none,
+  )
+}
+
+/// Maps every one of the 7 [SyntaxRepairSafety] tiers to [RepairSafety].
+///
+/// Mirrors `diag_bridge::map_syntax_safety`.
+map_syntax_safety(safety: SyntaxRepairSafety) -> RepairSafety = match safety {
+  #formatOnly -> #formatOnly,
+  #behaviorPreserving -> #behaviorPreserving,
+  #localControlOrFallback -> #localControlOrFallback,
+  #apiChanging -> #apiChanging,
+  #capabilityOrTargetChanging -> #capabilityOrTargetChanging,
+  #precisionOrOrderRelaxing -> #precisionOrOrderRelaxing,
+  #proofWaiver -> #proofWaiver,
+};
+
+/// Converts [ResolveError]s into structured [DiagDoc]s with resolved names and typo repairs.
+///
+/// Mirrors `diag_bridge::resolve_errors_to_docs`.
+resolve_errors_to_docs(errors: [ResolveError], interner: StringInterner) -> [DiagDoc] = loop i {
+  initial .out: [DiagDoc] = [];
+  while i < errors.len;
+  out' = match errors[i] { #outOfBounds -> out, err -> out.push(resolve_error_to_doc(err, interner)) };
+}.out;
+
+/// Resolves symbol [raw_sym] or returns `"<unknown>"`.
+local sym_str(interner: StringInterner, raw_sym: int) -> Utf8String = match interner_resolve(
+  interner,
+  sym_id(raw_sym),
+) {
+  #none -> "<unknown>",
+  s -> s,
+};
+
+/// Formats a [Namespace] label matching Rust `Display for Namespace`.
+local ns_str(ns: Namespace) -> Utf8String = match ns {
+  #nsValue -> "value",
+  #nsType -> "type",
+  #nsUnit -> "unit",
+};
+
+/// Attaches typo suggestion notes and single-edit repair options to [doc].
+local push_typo_repairs(
+  doc: DiagDoc,
+  sp: Span,
+  suggestions: [TypoSuggestion],
+  interner: StringInterner,
+) -> DiagDoc = loop i {
+  initial .cur = doc;
+  while i < suggestions.len;
+  cur' = match suggestions[i] {
+    #outOfBounds -> cur,
+    sug -> {
+      text = sym_str(interner, sug.name.raw);
+      c1 = diag_with_note(cur, "did you mean `" ++ text ++ "`?");
+      if !sp.is_synthetic {
+        diag_with_repair(c1, repair_single(sp, text, "replace with `" ++ text ++ "`"))
+      } else { c1 }
+    },
+  };
+}.cur;
+
+/// Converts one [ResolveError] into a structured [DiagDoc].
+local resolve_error_to_doc(err: ResolveError, interner: StringInterner) -> DiagDoc = match err {
+  #errUnresolvedName(e) -> {
+    n = sym_str(interner, e.name.raw);
+    base = diag_error("E_RES_UNRESOLVED", e.span, "unresolved " ++ ns_str(e.namespace) ++ " `" ++ n ++ "`");
+    push_typo_repairs(base, e.span, e.suggestions, interner)
+  },
+  #errDuplicateDef(e) -> {
+    n = sym_str(interner, e.name.raw);
+    msg = "duplicate " ++ ns_str(e.namespace) ++ " definition `" ++ n ++ "`";
+    diag_with_secondary_label(
+      diag_error("E_RES_DUPLICATE", e.second, msg),
+      e.first,
+      "`" ++ n ++ "` first defined here",
+    )
+  },
+  #errAmbiguousName(e) -> {
+    n = sym_str(interner, e.name.raw);
+    diag_error(
+      "E_RES_AMBIGUOUS",
+      e.span,
+      "ambiguous name `" ++ n ++ "` (" ++ dec_str(e.candidates.len) ++ " candidates)",
+    )
+  },
+  #errInvalidThis(sp) -> diag_error("E_RES_INVALID_THIS", sp, "`this` may only be used inside a method body"),
+  #errUnusedBinding(e) -> {
+    n = sym_str(interner, e.name.raw);
+    note_txt = "every block or local binding must be read at least once (Invariant 18); "
+      ++ "discard intentionally with `_ = ...` or prefix with `_`";
+    diag_with_note(diag_error("E_RES_UNUSED_BINDING", e.span, "unused binding `" ++ n ++ "`"), note_txt)
+  },
+  other -> resolve_unit_error_to_doc(other, interner),
+};
+
+/// Converts unit/import/capability/scope [ResolveError] variants into a [DiagDoc].
+local resolve_unit_error_to_doc(err: ResolveError, interner: StringInterner) -> DiagDoc = match err {
+  #errPrivateItem(e) -> {
+    n = sym_str(interner, e.name.raw);
+    u = sym_str(interner, e.unit.raw);
+    msg = "item `" ++ n ++ "` in unit `" ++ u ++ "` is `local` and cannot be imported";
+    diag_error("E_RES_PRIVATE", e.span, msg)
+  },
+  #errUnknownUnit(e) -> {
+    segs = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < e.path.len;
+      acc' = match e.path[i] { #outOfBounds -> acc, s -> acc.push(sym_str(interner, s.raw)) };
+    }.acc;
+    diag_error("E_RES_UNKNOWN_UNIT", e.span, "unknown imported unit `" ++ str_join(segs, ".") ++ "`")
+  },
+  #errUnknownImportItem(e) -> {
+    u = sym_str(interner, e.unit.raw);
+    it = sym_str(interner, e.item.raw);
+    msg = "unit `" ++ u ++ "` has no exported item `" ++ it ++ "`";
+    base = diag_error("E_RES_UNKNOWN_ITEM", e.span, msg);
+    push_typo_repairs(base, e.span, e.suggestions, interner)
+  },
+  #errUnitImportCycle(e) -> {
+    segs = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < e.names.len;
+      acc' = match e.names[i] { #outOfBounds -> acc, s -> acc.push(sym_str(interner, s.raw)) };
+    }.acc;
+    diag_error("E_RES_CYCLE", span_synthetic(), "cyclic unit imports: " ++ str_join(segs, " -> "))
+  },
+  #errMissingCapability(e) -> {
+    cap = sym_str(interner, e.capability.raw);
+    diag_error("E_RES_CAPABILITY", e.span, "missing required capability `" ++ cap ++ "`")
+  },
+  #errDuplicateBinding(s) -> diag_error(
+    "E_RES_SCOPE",
+    span_synthetic(),
+    "duplicate binding (`" ++ sym_str(interner, s.raw) ++ "`)",
+  ),
+  #errUnboundName(s) -> diag_error(
+    "E_RES_SCOPE",
+    span_synthetic(),
+    "unbound name (`" ++ sym_str(interner, s.raw) ++ "`)",
+  ),
+  #errImportCycle(s) -> diag_error(
+    "E_RES_SCOPE",
+    span_synthetic(),
+    "import cycle (`" ++ sym_str(interner, s.raw) ++ "`)",
+  ),
+  _ -> diag_error("E_RES_OTHER", resolve_error_span(err), "resolution error"),
+};
+
+/// Converts refused compilation-DAG `Once` cycle witnesses into [DiagDoc]s.
+///
+/// Mirrors `diag_bridge::cycle_witnesses_to_docs`.
+cycle_witnesses_to_docs(cycles: [CycleWitness]) -> [DiagDoc] {
+  empty_nodes: [int] = [];
+  def_c: CycleWitness = CycleWitness(once_node: 0, cycle_nodes: empty_nodes);
+  loop i {
+    initial .out: [DiagDoc] = [];
+    while i < cycles.len;
+    cw: CycleWitness = cycles[i] else #outOfBounds -> def_c;
+    parts = loop j {
+      initial .acc: [Utf8String] = [];
+      while j < cw.cycle_nodes.len;
+      acc' = acc.push("node#" ++ dec_str(cw.cycle_nodes[j] else #outOfBounds -> 0));
+    }.acc;
+    msg = "cyclic compile-time dependency through node#"
+      ++ dec_str(cw.once_node)
+      ++ ": "
+      ++ str_join(parts, " -> ");
+    doc = diag_with_note(
+      diag_error("E_STAGE_CYCLE", span_synthetic(), msg),
+      "break the cycle across compile-time evaluated definitions or add an explicit type annotation",
+    );
+    out' = out.push(doc);
+  }.out
+}

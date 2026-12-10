@@ -1,0 +1,349 @@
+//! Shared Shard 1 configuration, staging, span-mapping, and telemetry boundary structs (`PortCaps = []`).
+//!
+//! Provides exact pure-Zed mirrors of configuration and cross-layer summary types consumed across Shard 1
+//! driver modules (`agent_*`, `ddg_emit`, `dirty_cone`, `doc_site`, `format_tree`, `interleave_rt`,
+//! `intrinsics_driver`, `live_eval`).
+
+import hash.digest.{Digest, digest_zero};
+
+import span.types.{FileId, Span, byte_pos_new, file_id_new, span_new, span_synthetic};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import verify.termination.{TerminationCert};
+
+/// Backend optimization level mirroring `zed_codegen::OptLevel`.
+///
+/// ## Variants
+/// - `#none`: Unoptimized codegen.
+/// - `#fast`: Fast debug/dev compilation.
+/// - `#speed`: Maximum runtime throughput.
+/// - `#speedAndSize`: Size-conscious speed optimization.
+type OptLevel = #none | #fast | #speed | #speedAndSize;
+
+/// Middle-end optimization level mirroring `zed_driver::MiddleEndLevel`.
+///
+/// ## Variants
+/// - `#off`: Skip middle-end algebraic optimization.
+/// - `#standard`: Standard verified algebraic rewrites.
+/// - `#aggressive`: Full e-graph and fusion passes.
+type MiddleEndLevel = #off | #standard | #aggressive;
+
+/// Security taint classification mirroring `zed_stage::rt_compile::InputTaint`.
+///
+/// ## Variants
+/// - `#clean`: Trusted input.
+/// - `#untrusted`: Untrusted external input (`#untrusted > #clean`).
+type InputTaint = #clean | #untrusted;
+
+/// Returns the upper taint bound of [a] and [b] (`#untrusted` dominates `#clean`).
+///
+/// ## Params
+/// - [a]: First taint level.
+/// - [b]: Second taint level.
+///
+/// ## Returns
+/// Joined [InputTaint].
+input_taint_max(a: InputTaint, b: InputTaint) -> InputTaint = if a == #untrusted
+  || b == #untrusted then #untrusted else #clean;
+
+/// Metered compile-time / interpreter work and memory budget mirroring `zed_stage::StageLimits`.
+///
+/// ## Fields
+/// - [work_limit]: Maximum abstract evaluation steps (`> 0`).
+/// - [mem_limit_bytes]: Maximum abstract heap allocation bytes (`> 0`).
+struct StageLimits { work_limit: int, mem_limit_bytes: int }
+
+/// Default staging work and memory limits (`1_000_000` steps, `64 MiB`).
+///
+/// ## Returns
+/// Default [StageLimits].
+stage_limits_default() -> StageLimits = StageLimits(work_limit: 1000000, mem_limit_bytes: 67108864);
+
+/// Maximum standalone stripped AOT ELF size budget (`1 MiB = 1_048_576` bytes).
+///
+/// Mirrors `zed_driver::MAX_STANDALONE_AOT_BYTES`.
+///
+/// ## Returns
+/// `1048576`.
+max_standalone_aot_bytes() -> int = 1048576;
+
+/// Default recursion stack depth limit mirroring `zed_rt::DEFAULT_STACK_LIMIT`.
+///
+/// ## Returns
+/// `1024`.
+default_stack_limit() -> int = 1024;
+
+/// Embedded standard prelude mangling prefix mirroring `PRELUDE_MANGLE_PREFIX`.
+///
+/// ## Returns
+/// `"__zed_pre_"`.
+prelude_mangle_prefix() -> Utf8String = "__zed_pre_";
+
+/// Pipeline compilation configuration mirroring `zed_driver::CompileConfig`.
+///
+/// ## Fields
+/// - [use_prelude]: Link demand-loaded embedded standard prelude.
+/// - [stage_limits]: Metered partial-evaluation limits.
+/// - [middle_end]: Middle-end optimization level.
+/// - [syntax_mode]: Surface syntax polarity (`#legacy` or `#dotAssign`).
+struct CompileConfig {
+  use_prelude: bool,
+  stage_limits: StageLimits,
+  middle_end: MiddleEndLevel,
+  syntax_mode: SyntaxMode,
+}
+
+/// Default [CompileConfig].
+///
+/// ## Returns
+/// Default compilation configuration.
+compile_config_default() -> CompileConfig = CompileConfig(
+  use_prelude: true,
+  stage_limits: stage_limits_default(),
+  middle_end: #standard,
+  syntax_mode: #dotAssign,
+);
+
+/// Result of canonical formatting mirroring `zed_driver::FormatOutput`.
+///
+/// ## Fields
+/// - [formatted]: Canonically formatted Zed source.
+/// - [changed]: `true` when `formatted != original`.
+struct FormatOutput { formatted: Utf8String, changed: bool }
+
+/// Single linked-to-original span mapping segment mirroring `unit_link_map::LinkedSpanMap` entry.
+///
+/// ## Fields
+/// - [linked_start]: Inclusive byte start in linked source.
+/// - [linked_end]: Exclusive byte end in linked source.
+/// - [orig_file]: Original source [FileId].
+/// - [orig_start]: Inclusive byte start in original source.
+/// - [orig_end]: Exclusive byte end in original source.
+struct LinkedSpanEntry {
+  linked_start: int,
+  linked_end: int,
+  orig_file: FileId,
+  orig_start: int,
+  orig_end: int,
+}
+
+/// Sorted span mapping table translating linked workspace spans back to original file spans.
+///
+/// ## Fields
+/// - [entries]: Non-overlapping entries sorted by `linked_start`.
+struct LinkedSpanMap { entries: [LinkedSpanEntry] }
+
+/// Maps a linked [Span] back to its original `(file, start, end)` span via `O(log n)` binary search.
+///
+/// ## Params
+/// - [lmap]: Sorted [LinkedSpanMap].
+/// - [sp]: Span inside the linked workspace source.
+///
+/// ## Returns
+/// Remapped original [Span], or `#none` when outside every user entry.
+linked_span_remap(lmap: LinkedSpanMap, sp: Span) -> Span | #none {
+  n = lmap.entries.len;
+  if n == 0 || sp.file.raw == 4294967295 { #none } else {
+    def_e = LinkedSpanEntry(
+      linked_start: 0,
+      linked_end: 0,
+      orig_file: file_id_new(0),
+      orig_start: 0,
+      orig_end: 0,
+    );
+    lo = loop {
+      initial .l = 0;
+      initial .r = n;
+      while l < r;
+      mid = (l + r) div 2;
+      e = lmap.entries[mid] else #outOfBounds -> def_e;
+      if e.linked_end <= sp.start.raw {
+        l' = mid + 1;
+      } else {
+        r' = mid;
+      };
+    }.l;
+    if lo >= n { #none } else {
+      e = lmap.entries[lo] else #outOfBounds -> def_e;
+      if sp.start.raw >= e.linked_start && sp.end.raw <= e.linked_end {
+        delta_s = sp.start.raw - e.linked_start;
+        delta_e = sp.end.raw - e.linked_start;
+        ns = e.orig_start + delta_s;
+        ne = if e.orig_start + delta_e <= e.orig_end then e.orig_start + delta_e else e.orig_end;
+        span_new(e.orig_file, byte_pos_new(ns), byte_pos_new(ne))
+      } else { #none }
+    }
+  }
+}
+
+/// Maps [sp] via [lmap], falling back to `span_synthetic()` when unmapped.
+///
+/// ## Params
+/// - [lmap]: Sorted [LinkedSpanMap].
+/// - [sp]: Span inside linked source.
+///
+/// ## Returns
+/// Original [Span] or synthetic sentinel.
+linked_span_map_or_synth(lmap: LinkedSpanMap, sp: Span) -> Span = match linked_span_remap(lmap, sp) {
+  #none -> span_synthetic(),
+  mapped -> mapped,
+};
+
+/// Single recursive SCC summary entry in [RecEffectsTable].
+///
+/// ## Fields
+/// - [has_report]: `true` when termination verification report succeeded.
+/// - [cert]: Optional verified [TerminationCert].
+struct RecEffectScc { has_report: bool, cert: #none | #some(TerminationCert) }
+
+/// Recursive call-graph SCC effects table passed into `ddg_emit`.
+///
+/// ## Fields
+/// - [sccs]: SCC entries in callee-first order.
+struct RecEffectsTable { sccs: [RecEffectScc] }
+
+/// Canonical specialization identifier mirroring `zed_stage::spec_dedup::CanonicalSpecId`.
+///
+/// ## Variants
+/// - `#base`: Base definition ID.
+/// - `#shared`: Shared specialization ID.
+type CanonicalSpecId = #base(int) | #shared(int);
+
+/// Condensed SCC node in a fact dependency cone (`zed_stage::fact_wave::FactConeNode`).
+///
+/// ## Fields
+/// - [scc_id]: Dense SCC identifier (`0..N`).
+/// - [rank]: Topological rank strictly increasing along edges.
+/// - [digest]: Canonical BLAKE3 digest of this SCC's settled facts.
+/// - [members]: Member specialization IDs.
+struct FactConeNode { scc_id: int, rank: int, digest: Digest, members: [CanonicalSpecId] }
+
+/// Directed edge between two condensed fact-cone SCCs.
+///
+/// ## Fields
+/// - [src]: Upstream SCC identifier.
+/// - [dst]: Downstream SCC identifier.
+struct FactConeEdge { src: int, dst: int }
+
+/// Acyclic condensed fact-cone topology exported by `FactWaveCache`.
+///
+/// ## Fields
+/// - [nodes]: Dense SCC nodes.
+/// - [edges]: Directed inter-SCC edges.
+struct FactConeTopology { nodes: [FactConeNode], edges: [FactConeEdge] }
+
+/// Unit source descriptor for parallel interleaved compilation (`zed_stage::interleave::UnitSource`).
+///
+/// ## Fields
+/// - [unit_id]: Stable canonical unit identifier.
+/// - [file_id]: Source [FileId].
+/// - [name]: Logical unit name.
+/// - [source]: UTF-8 Zed source text.
+struct UnitSource { unit_id: int, file_id: FileId, name: Utf8String, source: Utf8String }
+
+/// Tree-shake shrinkage statistics mirroring `zed_zir::TreeShakeStats`.
+///
+/// ## Fields
+/// - [funcs_before]: Function count prior to tree-shaking.
+/// - [funcs_after]: Function count after tree-shaking.
+/// - [funcs_removed]: Removed unreachable functions.
+/// - [regions_removed]: Removed unreachable regions.
+/// - [nodes_removed]: Removed unreachable nodes.
+/// - [func_remap]: Old `FuncId -> #none | #some(new_fid)` map.
+struct TreeShakeStats {
+  funcs_before: int,
+  funcs_after: int,
+  funcs_removed: int,
+  regions_removed: int,
+  nodes_removed: int,
+  func_remap: [#none | #some(int)],
+}
+
+/// Empty [TreeShakeStats].
+///
+/// ## Returns
+/// Zeroed [TreeShakeStats].
+tree_shake_stats_empty() -> TreeShakeStats = TreeShakeStats(
+  funcs_before: 0,
+  funcs_after: 0,
+  funcs_removed: 0,
+  regions_removed: 0,
+  nodes_removed: 0,
+  func_remap: [],
+);
+
+/// Staging report for intrinsic pruning and multi-tier specialization.
+///
+/// Mirrors `zed_stage::IntrinsicStageReport`.
+///
+/// ## Fields
+/// - [queries_pruned]: Number of `target::has_intrinsic` queries folded statically.
+/// - [dead_arms_removed]: Number of statically dead branches pruned.
+/// - [tier_variants_emitted]: Number of specialized per-tier variants generated.
+/// - [fallbacks_retained]: Number of baseline fallback bodies retained.
+/// - [tree_shake]: Composed [TreeShakeStats].
+struct IntrinsicStageReport {
+  queries_pruned: int,
+  dead_arms_removed: int,
+  tier_variants_emitted: int,
+  fallbacks_retained: int,
+  tree_shake: TreeShakeStats,
+}
+
+/// Default empty [IntrinsicStageReport].
+///
+/// ## Returns
+/// Zeroed [IntrinsicStageReport].
+intrinsic_stage_report_default() -> IntrinsicStageReport = IntrinsicStageReport(
+  queries_pruned: 0,
+  dead_arms_removed: 0,
+  tier_variants_emitted: 0,
+  fallbacks_retained: 0,
+  tree_shake: tree_shake_stats_empty(),
+);
+
+/// Per-tier SIMD vectorization plan mirroring `zed_opt::TierVectorPlan`.
+///
+/// ## Fields
+/// - [tier_name]: Canonical CPU tier name.
+/// - [vector_width_bits]: Vector width in bits (`64`, `128`, `256`, `512`).
+/// - [lanes]: Number of vector lanes for the active element kind.
+/// - [cryptosafe_masked]: `true` when `@cryptosafe` requires branchless masked vector ops.
+struct TierVectorPlan { tier_name: Utf8String, vector_width_bits: int, lanes: int, cryptosafe_masked: bool }
+
+/// Inspection summary for one compiled function mirroring `zed_codegen::FuncCodegenInfo`.
+///
+/// ## Fields
+/// - [name]: Surface function name.
+/// - [code_bytes]: Emitted machine code size in bytes.
+/// - [ir_text]: Lowered CLIF or native disassembly text.
+struct FuncCodegenInfo { name: Utf8String, code_bytes: int, ir_text: Utf8String }
+
+/// Interleaved DAG schedule summary mirroring `InterleaveScheduleMetrics`.
+///
+/// ## Fields
+/// - [unit_count]: Number of scheduled units.
+/// - [wave_batches]: Number of parallel `Once` wave batches executed.
+/// - [max_check_executions]: Maximum checks per node (`<= 1`).
+/// - [refused_cycle_count]: Count of Wait-SCC `Once` cycles refused.
+/// - [canonical_digest]: BLAKE3 digest committing to schedule order.
+struct InterleaveScheduleMetrics {
+  unit_count: int,
+  wave_batches: int,
+  max_check_executions: int,
+  refused_cycle_count: int,
+  canonical_digest: Digest,
+}
+
+/// Default empty [InterleaveScheduleMetrics].
+///
+/// ## Returns
+/// Zeroed [InterleaveScheduleMetrics].
+interleave_schedule_metrics_empty() -> InterleaveScheduleMetrics = InterleaveScheduleMetrics(
+  unit_count: 0,
+  wave_batches: 0,
+  max_check_executions: 0,
+  refused_cycle_count: 0,
+  canonical_digest: digest_zero(),
+);

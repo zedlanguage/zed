@@ -1,0 +1,460 @@
+//! Stateless single-shot agent check snapshot (`zedc dev`) returning diagnostics, declaration outline,
+//! resolved symbols, exported types, and BLAKE3 interface fingerprints in one invocation.
+//!
+//! Mirrors: crates/zed-driver/src/agent_dev.rs
+
+import diag.bag.{DiagBag, diag_bag_error_count, diag_bag_warning_count};
+
+import driver.agent_handles.{
+  DeclEntry,
+  decl_entry_sentinel,
+  extract_decl_entries,
+  module_interface_fingerprint,
+};
+
+import driver.agent_json.{
+  JsonWriter,
+  hash_source_hex,
+  json_begin_field_arr,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_bool,
+  json_field_int,
+  json_field_opt_str,
+  json_field_raw,
+  json_field_str,
+  json_finish,
+  json_writer_new,
+};
+
+import driver.diag_bridge.{render_diagnostics};
+
+import driver.s1_core.error.{DriverError, io_err, rt_err};
+
+import driver.s1_core.text.{dec_str, str_cmp, str_slice_byte, str_trim_end_nl};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty, sym_id};
+
+import resolve.model.{DefInfo, DefKind};
+
+import span.source.{source_map_get, source_map_new};
+
+import span.source_file.{SourceFile};
+
+import syntax.parser.{parse_module};
+
+/// One top-level declaration entry enriched with its checked semantic type.
+///
+/// Mirrors `agent_dev::DevDeclSummary`.
+struct DevDeclSummary { decl: DeclEntry, inferred_type: Utf8String | #none }
+
+/// One resolved user symbol returned by `zedc dev`.
+///
+/// Mirrors `agent_dev::DevSymbol`.
+struct DevSymbol {
+  name: Utf8String,
+  kind: Utf8String,
+  exported: bool,
+  inferred_type: Utf8String | #none,
+  line: int,
+  col: int,
+}
+
+/// Complete single-shot snapshot returned by [build_dev_snapshot].
+///
+/// Mirrors `agent_dev::DevSnapshot`.
+struct DevSnapshot {
+  file: Utf8String,
+  unit_hash: Utf8String,
+  interface_fingerprint: Utf8String,
+  prelude_hash: Utf8String,
+  prelude_used: bool,
+  max_check_executions: int,
+  error_count: int,
+  warning_count: int,
+  diagnostics_plain: Utf8String,
+  diagnostics_json: Utf8String,
+  outline: [DevDeclSummary],
+  symbols: [DevSymbol],
+}
+
+/// Maps a [DefKind] variant to its canonical `zedc dev` string tag.
+///
+/// Mirrors `agent_dev::def_kind_str`.
+def_kind_str(kind: DefKind) -> Utf8String = match kind {
+  #dkValue -> "value",
+  #dkFunc -> "function",
+  #dkMethod(_) -> "method",
+  #dkStruct -> "struct",
+  #dkField(_) -> "field",
+  #dkType -> "type",
+  #dkTypeParam -> "type_param",
+  #dkParam -> "param",
+  #dkLocal -> "local",
+  #dkImport(_) -> "import",
+  #dkPrelude(_) -> "prelude",
+};
+
+/// Projects a stateless [DevSnapshot] from source text, resolved definitions, type strings, and diagnostics.
+///
+/// Mirrors `agent_dev::dev_snapshot_source`.
+build_dev_snapshot(
+  file_name: Utf8String,
+  source: Utf8String,
+  defs: [DefInfo],
+  def_types: int ->? Utf8String,
+  decl_def_map: int ->? int,
+  diags: DiagBag,
+  prelude_hash: Utf8String,
+  prelude_used: bool,
+  max_check_executions: int,
+) -> #ok(DevSnapshot) | #err(DriverError) = match source_map_new().add_file(file_name, source) {
+  #fileTooLarge(_, _) -> #err(io_err("source file too large")),
+  #tooManyFiles -> #err(io_err("too many source files")),
+  (sources, file_id) -> {
+    (interner, parsed) = parse_module(file_id, source, interner_new());
+    match source_map_get(sources, file_id) {
+      #none -> #err(rt_err("missing source file entry")),
+      sf -> {
+        decls = extract_decl_entries(parsed.arena, parsed.top_decls, interner, sf, source.byte_len);
+        iface = module_interface_fingerprint(decls);
+        def_e = decl_entry_sentinel();
+        outline = loop i {
+          initial .acc: [DevDeclSummary] = [];
+          while i < decls.len;
+          d = decls[i] else #outOfBounds -> def_e;
+          ty: Utf8String | #none = match decl_def_map.get(d.decl_id) {
+            #notFound -> #none,
+            did -> match def_types.get(did) { #notFound -> #none, t -> t },
+          };
+          acc' = acc.push(DevDeclSummary(decl: d, inferred_type: ty));
+        }.acc;
+        symbols = collect_dev_symbols(defs, def_types, interner, sf, source.byte_len);
+        #ok(
+          DevSnapshot(
+            file: file_name,
+            unit_hash: hash_source_hex(source),
+            interface_fingerprint: iface,
+            prelude_hash:,
+            prelude_used:,
+            max_check_executions:,
+            error_count: diag_bag_error_count(diags),
+            warning_count: diag_bag_warning_count(diags),
+            diagnostics_plain: render_diagnostics(diags.items, sources, #plain),
+            diagnostics_json: render_diagnostics(diags.items, sources, #json),
+            outline:,
+            symbols:,
+          ),
+        )
+      },
+    }
+  },
+};
+
+/// Builds a lightweight parse-only [DevSnapshot] directly from source text when full checker tables are
+/// absent (`PortCaps = []`).
+dev_snapshot_parse_only(
+  file_name: Utf8String,
+  source: Utf8String,
+  diags: DiagBag,
+  prelude_hash: Utf8String,
+) -> #ok(DevSnapshot) | #err(DriverError) {
+  empty_defs: [DefInfo] = [];
+  empty_types: int ->? Utf8String = Map();
+  empty_decl_map: int ->? int = Map();
+  build_dev_snapshot(
+    file_name,
+    source,
+    empty_defs,
+    empty_types,
+    empty_decl_map,
+    diags,
+    prelude_hash,
+    false,
+    1,
+  )
+}
+
+/// Collects and canonically sorts user [DevSymbol] entries by `(line, col, name)`.
+local collect_dev_symbols(
+  defs: [DefInfo],
+  def_types: int ->? Utf8String,
+  interner: StringInterner,
+  sf: SourceFile,
+  user_len: int,
+) -> [DevSymbol] {
+  raw = loop i {
+    initial .acc: [DevSymbol] = [];
+    while i < defs.len;
+    acc' = match defs[i] {
+      #outOfBounds -> acc,
+      info -> if !info.span.is_synthetic && info.span.start.raw < user_len {
+        lc = sf.line_col(info.span.start);
+        ty: Utf8String | #none = match def_types.get(i) { #notFound -> #none, t -> t };
+        acc.push(
+          DevSymbol(
+            name: interner_resolve_or_empty(interner, sym_id(info.name.raw)),
+            kind: def_kind_str(info.kind),
+            exported: info.visibility == #visPublic && info.is_top,
+            inferred_type: ty,
+            line: lc.line,
+            col: lc.col,
+          ),
+        )
+      } else { acc },
+    };
+  }.acc;
+  sort_dev_symbols(raw)
+}
+
+/// Compares two [DevSymbol] records by `(line, col, name)`.
+local dev_sym_le(a: DevSymbol, b: DevSymbol) -> bool {
+  if a.line != b.line { a.line < b.line } else if a.col != b.col { a.col < b.col } else {
+    str_cmp(a.name, b.name) <= 0
+  }
+}
+
+/// Merges two sorted [DevSymbol] arrays.
+local merge_dev_syms(a: [DevSymbol], b: [DevSymbol]) -> [DevSymbol] {
+  def_s = DevSymbol(name: "", kind: "", exported: false, inferred_type: #none, line: 0, col: 0);
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial out: [DevSymbol] = [];
+    while i < a.len || j < b.len;
+    if i >= a.len {
+      out' = out.push(b[j] else #outOfBounds -> def_s);
+      j' = j + 1;
+    } else if j >= b.len {
+      out' = out.push(a[i] else #outOfBounds -> def_s);
+      i' = i + 1;
+    } else {
+      ae = a[i] else #outOfBounds -> def_s;
+      be = b[j] else #outOfBounds -> def_s;
+      if dev_sym_le(ae, be) {
+        out' = out.push(ae);
+        i' = i + 1;
+      } else {
+        out' = out.push(be);
+        j' = j + 1;
+      };
+    };
+    out
+  }
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort for [DevSymbol].
+local sort_dev_symbols(xs: [DevSymbol]) -> [DevSymbol] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [DevSymbol] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        acc' = acc.concat(merge_dev_syms(cur.slice(lo, mid), cur.slice(mid, hi)));
+        lo' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+      cur
+    }
+  }
+}
+
+/// Renders a [DevSnapshot] in concise plain text or deterministic RFC 8259 JSON.
+///
+/// Mirrors `agent_dev::render_dev_snapshot`.
+render_dev_snapshot(snap: DevSnapshot, json: bool) -> Utf8String {
+  if !json { render_dev_plain(snap) } else {
+    w0 = json_field_raw(
+      json_field_int(
+        json_field_int(
+          json_field_int(
+            json_field_bool(
+              json_field_str(
+                json_field_str(
+                  json_field_str(
+                    json_field_str(
+                      json_field_str(json_begin_obj(json_writer_new(1024)), "schema", "zedc.dev.v1"),
+                      "file",
+                      snap.file,
+                    ),
+                    "unit_hash",
+                    snap.unit_hash,
+                  ),
+                  "interface_fingerprint",
+                  snap.interface_fingerprint,
+                ),
+                "prelude_hash",
+                snap.prelude_hash,
+              ),
+              "prelude_used",
+              snap.prelude_used,
+            ),
+            "max_check_executions",
+            snap.max_check_executions,
+          ),
+          "error_count",
+          snap.error_count,
+        ),
+        "warning_count",
+        snap.warning_count,
+      ),
+      "diagnostics",
+      snap.diagnostics_json,
+    );
+    w1 = write_dev_outline_and_exports(w0, snap.outline);
+    w2 = write_dev_symbols_json(w1, snap.symbols);
+    json_finish(json_end_obj(w2))
+  }
+}
+
+/// Writes `"outline":[...]` and `"exports":[...]` arrays into [w].
+local write_dev_outline_and_exports(w: JsonWriter, outline: [DevDeclSummary]) -> JsonWriter {
+  def_d = DevDeclSummary(decl: decl_entry_sentinel(), inferred_type: #none);
+  w1 = loop i {
+    initial .cur = json_begin_field_arr(w, "outline");
+    while i < outline.len;
+    cur' = write_dev_decl(cur, outline[i] else #outOfBounds -> def_d);
+  }.cur;
+  w2 = loop i {
+    initial .cur = json_begin_field_arr(json_end_arr(w1), "exports");
+    while i < outline.len;
+    item = outline[i] else #outOfBounds -> def_d;
+    if !item.decl.is_local {
+      cur' = json_end_obj(
+        json_field_str(
+          json_field_opt_str(
+            json_field_str(
+              json_field_str(
+                json_field_str(json_begin_obj(cur), "handle", item.decl.short_handle),
+                "kind",
+                item.decl.kind,
+              ),
+              "name",
+              item.decl.name,
+            ),
+            "type",
+            item.inferred_type,
+          ),
+          "interface_fingerprint",
+          item.decl.interface_fingerprint,
+        ),
+      );
+    };
+  }.cur;
+  json_end_arr(w2)
+}
+
+/// Writes `"symbols":[...]` array into [w].
+local write_dev_symbols_json(w: JsonWriter, symbols: [DevSymbol]) -> JsonWriter {
+  def_s = DevSymbol(name: "", kind: "", exported: false, inferred_type: #none, line: 0, col: 0);
+  w1 = loop i {
+    initial .cur = json_begin_field_arr(w, "symbols");
+    while i < symbols.len;
+    sym = symbols[i] else #outOfBounds -> def_s;
+    cur' = json_end_obj(
+      json_field_int(
+        json_field_int(
+          json_field_opt_str(
+            json_field_bool(
+              json_field_str(json_field_str(json_begin_obj(cur), "name", sym.name), "kind", sym.kind),
+              "exported",
+              sym.exported,
+            ),
+            "type",
+            sym.inferred_type,
+          ),
+          "line",
+          sym.line,
+        ),
+        "col",
+        sym.col,
+      ),
+    );
+  }.cur;
+  json_end_arr(w1)
+}
+
+/// Writes one [DevDeclSummary] JSON object.
+local write_dev_decl(w: JsonWriter, item: DevDeclSummary) -> JsonWriter {
+  d = item.decl;
+  w1 = json_field_str(
+    json_field_str(
+      json_field_str(json_field_str(json_begin_obj(w), "handle", d.short_handle), "hash", d.full_hash),
+      "interface_fingerprint",
+      d.interface_fingerprint,
+    ),
+    "kind",
+    d.kind,
+  );
+  w2 = json_field_int(
+    json_field_int(
+      json_field_bool(json_field_str(w1, "name", d.name), "local", d.is_local),
+      "line_start",
+      d.line_start,
+    ),
+    "line_end",
+    d.line_end,
+  );
+  json_end_obj(
+    json_field_opt_str(
+      json_field_opt_str(json_field_str(w2, "signature", d.signature), "type", item.inferred_type),
+      "doc",
+      d.doc_first_line,
+    ),
+  )
+}
+
+/// Renders a [DevSnapshot] in plain text.
+local render_dev_plain(snap: DevSnapshot) -> Utf8String {
+  ul = if snap.unit_hash.byte_len < 12 then snap.unit_hash.byte_len else 12;
+  il = if snap.interface_fingerprint.byte_len < 12 then snap.interface_fingerprint.byte_len else 12;
+  hdr = "dev "
+    ++ snap.file
+    ++ " (hash="
+    ++ str_slice_byte(snap.unit_hash, 0, ul)
+    ++ ", iface="
+    ++ str_slice_byte(snap.interface_fingerprint, 0, il)
+    ++ ", errors="
+    ++ dec_str(snap.error_count)
+    ++ ", warnings="
+    ++ dec_str(snap.warning_count)
+    ++ ", decls="
+    ++ dec_str(snap.outline.len)
+    ++ ", symbols="
+    ++ dec_str(snap.symbols.len)
+    ++ ")\n";
+  def_d = DevDeclSummary(decl: decl_entry_sentinel(), inferred_type: #none);
+  s1 = loop i {
+    initial .out = hdr;
+    while i < snap.outline.len;
+    item = snap.outline[i] else #outOfBounds -> def_d;
+    d = item.decl;
+    ty_suf = match item.inferred_type { #none -> "", t -> " :: " ++ t };
+    out' = out
+      ++ "  "
+      ++ d.short_handle
+      ++ " L"
+      ++ dec_str(d.line_start)
+      ++ "-L"
+      ++ dec_str(d.line_end)
+      ++ " ["
+      ++ d.kind
+      ++ "] "
+      ++ d.signature
+      ++ ty_suf
+      ++ "\n";
+  }.out;
+  s2 = if snap.diagnostics_plain.byte_len > 0 { s1 ++ str_trim_end_nl(snap.diagnostics_plain) ++ "\n" } else {
+    s1
+  };
+  str_trim_end_nl(s2)
+}

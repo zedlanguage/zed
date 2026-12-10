@@ -1,0 +1,172 @@
+//! Incremental early-cutoff bridge connecting `FactConeTopology` directly into `DirtyConeEngine`
+//! (`design/05-02 §2.10, §4.5`).
+//!
+//! Mirrors: crates/zed-driver/src/interleave_rt/dirty_bridge.rs
+
+import driver.dirty_cone.{
+  ConeEdgeSpec,
+  ConeNodeId,
+  ConeNodeSpec,
+  ConeOobErr,
+  DirtyConeError,
+  DirtyConeStats,
+  WaveReport,
+  cone_node_id,
+};
+
+import driver.dirty_cone.engine.{
+  DirtyConeEngine,
+  dirty_cone_engine_new,
+  engine_commit_wave,
+  engine_release_all,
+};
+
+import driver.dirty_cone.graph.{dirty_cone_graph_new, fh_write_u32, fh_write_u64, fh_write_u8};
+
+import driver.s1_core.types.{CanonicalSpecId, FactConeEdge, FactConeNode, FactConeTopology};
+
+import ds.id.{fill_bools, set_bool};
+
+import hash.digest.{digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import rt.memo.{FactAddr, fact_addr_u64_prefix};
+
+import rt.memo.hasher.{FactDomain, fact_hasher_finish, fact_hasher_new};
+
+import zir.ddg_rank.{version_rank_new};
+
+/// Bridges an acyclic condensed [FactConeTopology] into a [DirtyConeEngine] with Adapton/BSalaC early cutoff
+/// and deterministic teardown.
+///
+/// Mirrors `interleave_rt::InterleavedDirtyBridge`.
+struct InterleavedDirtyBridge { engine: DirtyConeEngine, input_nodes: [(ConeNodeId, int)], node_count: int }
+
+/// Builds a validated [InterleavedDirtyBridge] directly from a condensed acyclic [FactConeTopology].
+///
+/// Mirrors `InterleavedDirtyBridge::from_topology`.
+dirty_bridge_from_topology(topology: FactConeTopology) -> #ok(InterleavedDirtyBridge) | #err(DirtyConeError) {
+  n = topology.nodes.len;
+  def_fn = FactConeNode(scc_id: 0, rank: 0, digest: digest_zero(), members: []);
+  nodes0 = loop i {
+    initial .acc: [ConeNodeSpec] = [];
+    while i < n;
+    nd = topology.nodes[i] else #outOfBounds -> def_fn;
+    acc' = acc.push(
+      ConeNodeSpec(
+        id: cone_node_id(nd.scc_id),
+        fact_addr: hash_scc_fact_addr(0, nd.scc_id, nd.members),
+        rank: version_rank_new(1, nd.rank),
+        mode: #monotone,
+        zir_value: #none,
+      ),
+    );
+  }.acc;
+  def_fe = FactConeEdge(src: 0, dst: 0);
+  est = loop i {
+    initial .has_in = fill_bools(n, false);
+    initial .edges: [ConeEdgeSpec] = [];
+    while i < topology.edges.len;
+    e = topology.edges[i] else #outOfBounds -> def_fe;
+    has_in' = if e.dst >= 0 && e.dst < n then set_bool(has_in, e.dst, true) else has_in;
+    edges' = edges.push(ConeEdgeSpec(src: cone_node_id(e.src), dst: cone_node_id(e.dst)));
+  };
+  fst = loop idx {
+    initial .nodes = nodes0;
+    initial .edges = est.edges;
+    initial .inputs: [(ConeNodeId, int)] = [];
+    while idx < n;
+    nd = topology.nodes[idx] else #outOfBounds -> def_fn;
+    if !(est.has_in[idx] else #outOfBounds -> false) {
+      inputs' = inputs.push((cone_node_id(nd.scc_id), idx));
+    } else {
+      fid = cone_node_id(nodes.len);
+      nodes' = nodes.push(
+        ConeNodeSpec(
+          id: fid,
+          fact_addr: hash_scc_fact_addr(1, nd.scc_id, nd.members),
+          rank: version_rank_new(0, 0),
+          mode: #monotone,
+          zir_value: #none,
+        ),
+      );
+      edges' = edges.push(ConeEdgeSpec(src: fid, dst: cone_node_id(nd.scc_id)));
+      inputs' = inputs.push((fid, idx));
+    };
+  };
+  match dirty_cone_graph_new(fst.nodes, fst.edges) {
+    #err(e) -> #err(e),
+    #ok(g) -> #ok(
+      InterleavedDirtyBridge(engine: dirty_cone_engine_new(g), input_nodes: fst.inputs, node_count: n),
+    ),
+  }
+}
+
+/// Returns cumulative [DirtyConeStats] across all committed fact waves.
+///
+/// Mirrors `InterleavedDirtyBridge::stats`.
+dirty_bridge_stats(bridge: InterleavedDirtyBridge) -> DirtyConeStats = bridge.engine.stats;
+
+/// Commits one monotonic fact-topology wave ([epoch]) into the backing [DirtyConeEngine].
+///
+/// Mirrors `InterleavedDirtyBridge::commit_topology_wave`.
+dirty_bridge_commit_wave(bridge: InterleavedDirtyBridge, epoch: int, topology: FactConeTopology) -> #ok(
+  (InterleavedDirtyBridge, WaveReport),
+)
+  | #err(DirtyConeError) {
+  if topology.nodes.len != bridge.node_count {
+    #err(#outOfBoundsNode(ConeOobErr(id: cone_node_id(topology.nodes.len), node_count: bridge.node_count)))
+  } else {
+    def_fn = FactConeNode(scc_id: 0, rank: 0, digest: digest_zero(), members: []);
+    deltas = loop i {
+      initial .acc: [(ConeNodeId, int)] = [];
+      while i < bridge.input_nodes.len;
+      (in_id, scc_idx) = bridge.input_nodes[i] else #outOfBounds -> (cone_node_id(0), 0);
+      dig = (topology.nodes[scc_idx] else #outOfBounds -> def_fn).digest;
+      val = fact_addr_u64_prefix(FactAddr(bytes: dig.as_bytes));
+      acc' = acc.push((in_id, val));
+    }.acc;
+    eval_fn = (node_id: ConeNodeId, preds: [int]) -> {
+      local_dig = (topology.nodes[node_id.raw] else #outOfBounds -> def_fn).digest;
+      h0 = hasher_new(#zir).write_digest(local_dig);
+      h1 = loop pi {
+        initial .h = h0;
+        while pi < preds.len;
+        h' = h.write_u64(preds[pi] else #outOfBounds -> 0);
+      }.h;
+      #ok(fact_addr_u64_prefix(FactAddr(bytes: h1.finish.as_bytes)))
+    };
+    match engine_commit_wave(bridge.engine, epoch, deltas, eval_fn) {
+      #err(e) -> #err(e),
+      #ok(res) -> {
+        (eng2, rep) = res;
+        #ok((bridge with { engine = eng2 }, rep))
+      },
+    }
+  }
+}
+
+/// Reclaims every cached fact entry on [bridge].
+///
+/// Mirrors `InterleavedDirtyBridge::release_all`.
+dirty_bridge_release_all(bridge: InterleavedDirtyBridge) -> (InterleavedDirtyBridge, int) {
+  (eng2, released) = engine_release_all(bridge.engine);
+  (bridge with { engine = eng2 }, released)
+}
+
+/// Computes the framed BLAKE3 `FactAddr` for one condensed SCC role `(role_tag, scc_id, members)`.
+local hash_scc_fact_addr(role_tag: int, scc_id: int, members: [CanonicalSpecId]) -> FactAddr {
+  h0 = fact_hasher_new(FactDomain(kind: 2, custom_tag: ""));
+  h1 = fh_write_u64(fh_write_u32(fh_write_u8(h0, role_tag), scc_id), members.len);
+  h2 = loop i {
+    initial .h = h1;
+    while i < members.len;
+    h' = match members[i] {
+      #outOfBounds -> h,
+      #base(d) -> fh_write_u32(fh_write_u8(h, 0), d),
+      #shared(s) -> fh_write_u32(fh_write_u8(h, 1), s),
+    };
+  }.h;
+  fact_hasher_finish(h2)
+}

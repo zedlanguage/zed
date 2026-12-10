@@ -1,0 +1,324 @@
+//! Workspace-aware multi-unit query execution, unit-mangle stripping, and linked span projection backing
+//! `driver.agent_query`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_query_ws.rs
+
+import driver.agent_handles.{DeclEntry, resolve_handle};
+
+import driver.agent_json.{hash_source_hex};
+
+import driver.agent_query.{resolution_matches_defs};
+
+import driver.agent_query_render.{
+  QueryHit,
+  QueryMode,
+  QueryOutput,
+  enclosing_decl_name,
+  expr_name,
+  pat_name,
+  sort_hits,
+  type_name,
+};
+
+import driver.s1_core.error.{DriverError};
+
+import driver.s1_core.text.{
+  is_ascii_digit,
+  str_slice_byte,
+  str_split_lines,
+  str_split_once,
+  str_strip_prefix,
+  str_trim,
+};
+
+import driver.s1_core.types.{LinkedSpanMap, linked_span_map_or_synth};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+
+import resolve.model.{DefInfo, OverloadSet, Resolution};
+
+import span.source_file.{SourceFile};
+
+import span.types.{FileId, Span};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat_span, arena_type_span};
+
+/// Multi-unit linked workspace query context (`PortCaps = []`).
+struct WsQueryEnv {
+  arena: AstArena,
+  defs: [DefInfo],
+  overloads: [OverloadSet],
+  expr_res: int ->? Resolution,
+  type_res: int ->? Resolution,
+  pat_res: int ->? Resolution,
+  selected_calls: int ->? int,
+  interner: StringInterner,
+  span_map: LinkedSpanMap,
+  entry_fid: FileId,
+  entry_sf: SourceFile,
+  raw_lines: [Utf8String],
+  decls: [DeclEntry],
+}
+
+/// Strips compiler multi-unit mangling prefix `__zed_u<N>_pub_` or `__zed_u<N>_loc_` from [raw].
+///
+/// Mirrors `agent_query_ws::strip_unit_mangle`.
+strip_unit_mangle(raw: Utf8String) -> Utf8String = match str_strip_prefix(raw, "__zed_u") {
+  #none -> raw,
+  rest -> {
+    bs = rest.bytes();
+    digits = loop {
+      initial .i = 0;
+      while i < bs.len && is_ascii_digit(bs[i] else #outOfBounds -> 0);
+      i' = i + 1;
+    }.i;
+    after = str_slice_byte(rest, digits, bs.len);
+    match str_strip_prefix(after, "_pub_") {
+      #none -> match str_strip_prefix(after, "_loc_") { #none -> raw, s -> s },
+      s -> s,
+    }
+  },
+};
+
+/// Finds all linked definitions matching [name] (either raw or after [strip_unit_mangle]).
+///
+/// Mirrors `agent_query_ws::find_linked_defs_by_name`.
+find_linked_defs_by_name(defs: [DefInfo], interner: StringInterner, name: Utf8String) -> Set(int) {
+  mparts = str_split_once(name, ".");
+  loop i {
+    initial .out: Set(int) = Set();
+    while i < defs.len;
+    out' = match defs[i] {
+      #outOfBounds -> out,
+      info -> {
+        raw = interner_resolve_or_empty(interner, sym_id(info.name.raw));
+        unm = strip_unit_mangle(raw);
+        matched = match mparts {
+          #none -> raw == name || unm == name,
+          (rq, mq) -> match info.kind {
+            #dkMethod(recv) -> strip_unit_mangle(interner_resolve_or_empty(interner, sym_id(recv.raw))) == rq
+              && unm == mq,
+            _ -> false,
+          },
+        };
+        if matched then out.insert(i) else out
+      },
+    };
+  }.out
+}
+
+/// Executes [mode] over a linked multi-unit [WsQueryEnv], mapping all linked spans back to `entry_fid`.
+///
+/// Mirrors `agent_query_ws::query_workspace_file` (pure in-memory core).
+query_workspace_env(label: Utf8String, source: Utf8String, wenv: WsQueryEnv, mode: QueryMode) -> #ok(
+  QueryOutput,
+)
+  | #err(DriverError) = match mode {
+  #handle(raw) -> match resolve_handle(wenv.decls, raw) {
+    #err(e) -> #err(e),
+    #ok(entry) -> {
+      idx = if entry.line_start > 0 then entry.line_start - 1 else 0;
+      snip = str_trim(wenv.raw_lines[idx] else #outOfBounds -> "");
+      hit = QueryHit(
+        kind: "handle",
+        name: entry.name,
+        enclosing_decl: entry.name,
+        line: entry.line_start,
+        col: 1,
+        span_start: entry.span.start.raw,
+        span_end: entry.span.end.raw,
+        snippet: snip,
+      );
+      #ok(
+        QueryOutput(
+          file: label,
+          unit_hash: hash_source_hex(source),
+          mode: "handle",
+          target: raw,
+          matched_decl: entry,
+          hits: [hit],
+        ),
+      )
+    },
+  },
+  #refs(name) -> {
+    targets = find_linked_defs_by_name(wenv.defs, wenv.interner, name);
+    #ok(
+      QueryOutput(
+        file: label,
+        unit_hash: hash_source_hex(source),
+        mode: "refs",
+        target: name,
+        matched_decl: #none,
+        hits: collect_ws_ref_hits(wenv, targets),
+      ),
+    )
+  },
+  #calls(name) -> {
+    targets = find_linked_defs_by_name(wenv.defs, wenv.interner, name);
+    #ok(
+      QueryOutput(
+        file: label,
+        unit_hash: hash_source_hex(source),
+        mode: "calls",
+        target: name,
+        matched_decl: #none,
+        hits: collect_ws_ref_hits(wenv, targets),
+      ),
+    )
+  },
+  #usesPort(port) -> #ok(
+    QueryOutput(
+      file: label,
+      unit_hash: hash_source_hex(source),
+      mode: "uses-port",
+      target: port,
+      matched_decl: #none,
+      hits: [],
+    ),
+  ),
+};
+
+/// Collects mapped def/expr/type/pat reference hits inside `wenv.entry_fid`.
+local collect_ws_ref_hits(wenv: WsQueryEnv, targets: Set(int)) -> [QueryHit] {
+  st1 = loop i {
+    initial .hits: [QueryHit] = [];
+    initial .seen: Set((int, int, Utf8String)) = Set();
+    while i < wenv.defs.len;
+    if targets.contains(i) {
+      (hits', seen') = match wenv.defs[i] {
+        #outOfBounds -> (hits, seen),
+        info -> {
+          raw_n = interner_resolve_or_empty(wenv.interner, sym_id(info.name.raw));
+          push_ws_mapped(wenv, hits, seen, "def", raw_n, info.span)
+        },
+      };
+    };
+  };
+  st2 = loop eid {
+    initial .hits = st1.hits;
+    initial .seen = st1.seen;
+    while eid < wenv.arena.exprs.len;
+    (hits', seen') = match wenv.expr_res.get(eid) {
+      #notFound -> (hits, seen),
+      res -> {
+        matched = match arena_expr(wenv.arena, eid) {
+          #field(_) -> match wenv.selected_calls.get(eid) { #notFound -> false, s -> targets.contains(s) },
+          #safeField(_) -> match wenv.selected_calls.get(eid) {
+            #notFound -> false,
+            s -> targets.contains(s),
+          },
+          #methodCall(_) -> match wenv.selected_calls.get(eid) {
+            #notFound -> resolution_matches_defs(res, wenv.overloads, targets),
+            s -> targets.contains(s),
+          },
+          #infixCall(_) -> match wenv.selected_calls.get(eid) {
+            #notFound -> resolution_matches_defs(res, wenv.overloads, targets),
+            s -> targets.contains(s),
+          },
+          _ -> resolution_matches_defs(res, wenv.overloads, targets),
+        };
+        if matched {
+          match arena_expr_span(wenv.arena, eid) {
+            #none -> (hits, seen),
+            raw_sp -> push_ws_mapped(
+              wenv,
+              hits,
+              seen,
+              "expr_ref",
+              expr_name(wenv.arena, eid, wenv.interner),
+              raw_sp,
+            ),
+          }
+        } else { (hits, seen) }
+      },
+    };
+  };
+  st3 = collect_ws_type_pat_hits(wenv, targets, st2.hits, st2.seen);
+  sort_hits(st3)
+}
+
+/// Collects mapped type and pattern reference hits inside `wenv.entry_fid`.
+local collect_ws_type_pat_hits(
+  wenv: WsQueryEnv,
+  targets: Set(int),
+  hits0: [QueryHit],
+  seen0: Set((int, int, Utf8String)),
+) -> [QueryHit] {
+  st1 = loop tid {
+    initial .hits = hits0;
+    initial .seen = seen0;
+    while tid < wenv.arena.types.len;
+    (hits', seen') = match wenv.type_res.get(tid) {
+      #notFound -> (hits, seen),
+      res -> if resolution_matches_defs(res, wenv.overloads, targets) {
+        match arena_type_span(wenv.arena, tid) {
+          #none -> (hits, seen),
+          raw_sp -> push_ws_mapped(
+            wenv,
+            hits,
+            seen,
+            "type_ref",
+            type_name(wenv.arena, tid, wenv.interner),
+            raw_sp,
+          ),
+        }
+      } else { (hits, seen) },
+    };
+  };
+  loop pid {
+    initial .hits = st1.hits;
+    initial .seen = st1.seen;
+    while pid < wenv.arena.pats.len;
+    (hits', seen') = match wenv.pat_res.get(pid) {
+      #notFound -> (hits, seen),
+      res -> if resolution_matches_defs(res, wenv.overloads, targets) {
+        match arena_pat_span(wenv.arena, pid) {
+          #none -> (hits, seen),
+          raw_sp -> push_ws_mapped(
+            wenv,
+            hits,
+            seen,
+            "pat_ref",
+            pat_name(wenv.arena, pid, wenv.interner),
+            raw_sp,
+          ),
+        }
+      } else { (hits, seen) },
+    };
+  }.hits
+}
+
+/// Remaps [raw_sp] to `wenv.entry_fid` and appends a deduplicated [QueryHit] if in the entry unit.
+local push_ws_mapped(
+  wenv: WsQueryEnv,
+  hits: [QueryHit],
+  seen: Set((int, int, Utf8String)),
+  kind: Utf8String,
+  raw_name: Utf8String,
+  raw_sp: Span,
+) -> ([QueryHit], Set((int, int, Utf8String))) {
+  sp = linked_span_map_or_synth(wenv.span_map, raw_sp);
+  if sp.file.raw != wenv.entry_fid.raw || sp.is_synthetic { (hits, seen) } else {
+    key = (sp.start.raw, sp.end.raw, kind);
+    if seen.contains(key) { (hits, seen) } else {
+      lc = wenv.entry_sf.line_col(sp.start);
+      idx = if lc.line > 0 then lc.line - 1 else 0;
+      snip = str_trim(wenv.raw_lines[idx] else #outOfBounds -> "");
+      h = QueryHit(
+        kind:,
+        name: strip_unit_mangle(raw_name),
+        enclosing_decl: enclosing_decl_name(wenv.decls, sp),
+        line: lc.line,
+        col: lc.col,
+        span_start: sp.start.raw,
+        span_end: sp.end.raw,
+        snippet: snip,
+      );
+      (hits.push(h), seen.insert(key))
+    }
+  }
+}
+
+/// Helper splitting [source] into lines for constructing a [WsQueryEnv].
+ws_query_split_lines(source: Utf8String) -> [Utf8String] = str_split_lines(source);

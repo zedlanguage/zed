@@ -1,0 +1,274 @@
+//! `O(N)` bracket/paren/backtick lookup tables and inline code/math/directive/delimiter scanners backing
+//! `driver.doc_site.md_inline`.
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/md_inline.rs
+
+import driver.s1_core.text.{
+  bytes_slice_str,
+  is_ascii_alnum,
+  is_ascii_digit,
+  is_ascii_ws,
+  str_contains,
+  str_split_once,
+  str_trim,
+};
+
+import ds.id.{fill_bools};
+
+/// Lazily populated `O(N)` lookup tables preventing quadratic re-scans on unmatched delimiters.
+struct InlineIndex {
+  brackets_built: bool,
+  bracket_close: int ->? int,
+  paren_close: int ->? int,
+  ticks_built: bool,
+  tick_runs: int ->? [int],
+  rbrace_fail_until: int,
+  no_delim: [bool],
+}
+
+/// Creates an empty [InlineIndex].
+inline_index_new() -> InlineIndex = InlineIndex(
+  brackets_built: false,
+  bracket_close: Map(),
+  paren_close: Map(),
+  ticks_built: false,
+  tick_runs: Map(),
+  rbrace_fail_until: 0,
+  no_delim: fill_bools(5, false),
+);
+
+/// Returns `true` for ASCII punctuation bytes matching Rust `u8::is_ascii_punctuation`.
+is_ascii_punct(b: int) -> bool = b >= 33 && b <= 47
+  || b >= 58 && b <= 64
+  || b >= 91 && b <= 96
+  || b >= 123 && b <= 126;
+
+/// Ensures bracket and paren match tables are built on [idx] in `O(N)`.
+ensure_brackets(idx: InlineIndex, bs: Bytes) -> InlineIndex {
+  if idx.brackets_built { idx } else {
+    st = loop {
+      initial i = 0;
+      initial b_stk: [int] = [];
+      initial p_stk: [int] = [];
+      initial .bc: int ->? int = Map();
+      initial .pc: int ->? int = Map();
+      while i < bs.len;
+      b = bs[i] else #outOfBounds -> 0;
+      if b == 92 {
+        i' = i + 2;
+      } else {
+        if b == 91 {
+          b_stk' = b_stk.push(i);
+        } else if b == 93 {
+          (b_stk', bc') = match b_stk.pop() { #empty -> (b_stk, bc), (br, op) -> (br, bc.set(op, i)) };
+        } else if b == 40 {
+          p_stk' = p_stk.push(i);
+        } else if b == 41 {
+          (p_stk', pc') = match p_stk.pop() { #empty -> (p_stk, pc), (pr, op) -> (pr, pc.set(op, i)) };
+        } else if b == 10 {
+          p_stk' = [];
+        };
+        i' = i + 1;
+      };
+    };
+    idx with { brackets_built = true, bracket_close = st.bc, paren_close = st.pc }
+  }
+}
+
+/// Ensures backtick run position lists are built on [idx] in `O(N)`.
+local ensure_ticks(idx: InlineIndex, bs: Bytes) -> InlineIndex {
+  if idx.ticks_built { idx } else {
+    empty_ints: [int] = [];
+    runs = loop {
+      initial i = 0;
+      initial .tr: int ->? [int] = Map();
+      while i < bs.len;
+      if (bs[i] else #outOfBounds -> 0) == 96 {
+        start = i;
+        end = loop {
+          initial .p = i;
+          while p < bs.len && (bs[p] else #outOfBounds -> 0) == 96;
+          p' = p + 1;
+        }.p;
+        w = end - start;
+        prev = tr.get(w) else #notFound -> empty_ints;
+        tr' = tr.set(w, prev.push(start));
+        i' = end;
+      } else {
+        i' = i + 1;
+      };
+    }.tr;
+    idx with { ticks_built = true, tick_runs = runs }
+  }
+}
+
+/// Binary searches for the next backtick run of exact length [ticks] strictly after [start].
+local next_tick_match(idx0: InlineIndex, bs: Bytes, start: int, ticks: int) -> (InlineIndex, int | #none) {
+  idx = ensure_ticks(idx0, bs);
+  empty_ints: [int] = [];
+  if !idx.tick_runs.contains(ticks) { (idx, #none) } else {
+    ps = idx.tick_runs.get(ticks) else #notFound -> empty_ints;
+    pos = loop {
+      initial .l = 0;
+      initial .r = ps.len;
+      while l < r;
+      mid = (l + r) div 2;
+      if (ps[mid] else #outOfBounds -> 0) <= start {
+        l' = mid + 1;
+      } else {
+        r' = mid;
+      };
+    }.l;
+    if pos < ps.len then (idx, ps[pos] else #outOfBounds -> #none) else (idx, #none)
+  }
+}
+
+/// Attempts to scan a `` `code` `` span at [start].
+try_code_span(bs: Bytes, start: int, idx0: InlineIndex) -> (InlineIndex, (Utf8String, int) | #none) {
+  ticks = loop {
+    initial .t = 0;
+    while start + t < bs.len && (bs[start + t] else #outOfBounds -> 0) == 96;
+    t' = t + 1;
+  }.t;
+  (idx1, close_opt) = next_tick_match(idx0, bs, start, ticks);
+  match close_opt {
+    #none -> (idx1, #none),
+    close -> {
+      raw_lo = start + ticks;
+      has_non_sp = loop k {
+        initial .found = false;
+        while raw_lo + k < close && !found;
+        if (bs[raw_lo + k] else #outOfBounds -> 0) != 32 {
+          found' = true;
+        };
+      }.found;
+      trim_pad = close - raw_lo >= 2
+        && (bs[raw_lo] else #outOfBounds -> 0) == 32
+        && (bs[close - 1] else #outOfBounds -> 0) == 32
+        && has_non_sp;
+      code = if trim_pad { bytes_slice_str(bs, raw_lo + 1, close - 1) } else {
+        bytes_slice_str(bs, raw_lo, close)
+      };
+      (idx1, (code, close + ticks))
+    },
+  }
+}
+
+/// Attempts to scan inline `$...$` LaTeX math, rejecting currency spans like `$5 and $10`.
+try_inline_math(bs: Bytes, start: int) -> (Utf8String, int) | #none {
+  if start + 1 >= bs.len { #none } else {
+    first = bs[start + 1] else #outOfBounds -> 0;
+    if first == 36 || is_ascii_ws(first) { #none } else {
+      st = loop {
+        initial j = start + 1;
+        initial .hit = -1;
+        initial done = false;
+        while !done && j < bs.len;
+        c = bs[j] else #outOfBounds -> 0;
+        if c == 92 {
+          j' = if j + 2 < bs.len then j + 2 else bs.len;
+        } else if c == 10 || c == 96 {
+          done' = true;
+        } else if c == 36 {
+          prev = bs[j - 1] else #outOfBounds -> 0;
+          nxt = if j + 1 < bs.len then (bs[j + 1] else #outOfBounds -> 0) else 0;
+          bad_edge = nxt == 36 || prev == 32 || prev == 9 || is_ascii_digit(nxt);
+          inner = bytes_slice_str(bs, start + 1, j);
+          if !bad_edge && !looks_like_currency(inner) {
+            hit' = j;
+          };
+          done' = true;
+        } else {
+          j' = j + 1;
+        };
+      };
+      if st.hit < 0 then #none else (bytes_slice_str(bs, start + 1, st.hit), st.hit + 1)
+    }
+  }
+}
+
+/// Returns `true` when [inner] looks like a currency phrase (`5 and 10`, `5, 10`).
+local looks_like_currency(inner: Utf8String) -> bool {
+  bs = inner.bytes();
+  if bs.len == 0 || !is_ascii_digit(bs[0] else #outOfBounds -> 0) { false } else {
+    p = loop {
+      initial .i = 0;
+      while i < bs.len
+        && (is_ascii_digit(bs[i] else #outOfBounds -> 0) || (bs[i] else #outOfBounds -> 0) == 46);
+      i' = i + 1;
+    }.i;
+    comma_sp = p + 1 < bs.len
+      && (bs[p] else #outOfBounds -> 0) == 44
+      && (bs[p + 1] else #outOfBounds -> 0) == 32;
+    comma_sp || str_contains(inner, " and ") || str_contains(inner, " or ") || str_contains(inner, " to ")
+  }
+}
+
+/// Attempts to scan `{@tag arg}` inline directive.
+try_directive(bs: Bytes, start: int, idx0: InlineIndex) -> (
+  InlineIndex,
+  (Utf8String, Utf8String, int) | #none,
+) {
+  if start < idx0.rbrace_fail_until { (idx0, #none) } else {
+    st = loop {
+      initial j = start + 2;
+      initial .found = -1;
+      initial .fail_to = idx0.rbrace_fail_until;
+      initial done = false;
+      while !done && j < bs.len;
+      c = bs[j] else #outOfBounds -> 0;
+      if c == 125 {
+        found' = j;
+        done' = true;
+      } else if c == 10 {
+        fail_to' = j + 1;
+        done' = true;
+      } else {
+        j' = j + 1;
+      };
+    };
+    if st.found < 0 {
+      ft = if st.fail_to > idx0.rbrace_fail_until then st.fail_to else bs.len;
+      (idx0 with { rbrace_fail_until = ft }, #none)
+    } else {
+      body = str_trim(bytes_slice_str(bs, start + 2, st.found));
+      if body.byte_len == 0 { (idx0, #none) } else {
+        (tag, arg) = match str_split_once(body, " ") { #none -> (body, ""), (t, a) -> (t, str_trim(a)) };
+        (idx0, (tag, arg, st.found + 1))
+      }
+    }
+  }
+}
+
+/// Scans forward for a valid closing emphasis/strong/strikethrough delimiter.
+scan_delim_close(bs: Bytes, inner_start: int, delim: int, doubled: bool, width: int, idx0: InlineIndex) -> (
+  InlineIndex,
+  int | #none,
+) {
+  st = loop {
+    initial j = inner_start;
+    initial .idx = idx0;
+    initial .hit = -1;
+    while j + width <= bs.len && hit < 0;
+    c = bs[j] else #outOfBounds -> 0;
+    if c == 92 {
+      j' = j + 2;
+    } else if c == 96 {
+      (idx2, code_opt) = try_code_span(bs, j, idx);
+      idx' = idx2;
+      j' = match code_opt { #none -> j + 1, (_, next_i) -> next_i };
+    } else {
+      matches_close = if doubled { c == delim && (bs[j + 1] else #outOfBounds -> 0) == delim } else {
+        c == delim && (j + 1 >= bs.len || (bs[j + 1] else #outOfBounds -> 0) != delim)
+      };
+      prev_ok = j > inner_start && !is_ascii_ws(bs[j - 1] else #outOfBounds -> 0);
+      after_ok = !(delim == 95 && j + width < bs.len && is_ascii_alnum(bs[j + width] else #outOfBounds -> 0));
+      if matches_close && prev_ok && after_ok {
+        hit' = j;
+      } else {
+        j' = j + 1;
+      };
+    };
+  };
+  if st.hit < 0 then (st.idx, #none) else (st.idx, st.hit)
+}

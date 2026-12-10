@@ -1,0 +1,246 @@
+//! Checked atomic semantic edit engine (`zedc edit`) over sole canonical `.zed` source files with fail-closed
+//! `--expect-hash` precondition checking, canonical `CanonFmt` emission, and structured JSON / plain-text
+//! rendering.
+//!
+//! Mirrors: crates/zed-driver/src/agent_edit.rs
+
+import driver.agent_edit_param.{EditPlanCtx};
+
+import driver.agent_edit_ws.{EditOp, plan_local_unit_edits};
+
+import driver.agent_handles.{extract_decl_entries};
+
+import driver.agent_json.{
+  hash_source_hex,
+  json_begin_obj,
+  json_end_obj,
+  json_field_bool,
+  json_field_int,
+  json_field_raw,
+  json_field_str,
+  json_finish,
+  json_writer_new,
+};
+
+import driver.s1_core.error.{DriverError, io_err, rt_err};
+
+import driver.s1_core.sort.{apply_non_overlapping_edits};
+
+import driver.s1_core.text.{
+  dec_str,
+  is_valid_zed_ident,
+  str_slice_byte,
+  str_split_once,
+  str_to_lower_ascii,
+  str_trim,
+  str_trim_end_nl,
+};
+
+import intern.interner.{interner_new};
+
+import span.source.{source_map_get, source_map_new};
+
+import span.types.{file_id_new};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.format.canon.{format_source_canonical_with_mode};
+
+import syntax.parser.{parse_module_with_mode};
+
+/// Options governing [edit_source_with_ctx] and [edit_source_replace_decl].
+///
+/// Mirrors `agent_edit::EditOptions`.
+struct EditOptions { expect_hash: Utf8String, op: EditOp, dry_run: bool, force: bool }
+
+/// Structured result of an atomic semantic edit.
+///
+/// Mirrors `agent_edit::EditOutput`.
+struct EditOutput {
+  file: Utf8String,
+  old_hash: Utf8String,
+  new_hash: Utf8String,
+  op: Utf8String,
+  edits_applied: int,
+  written: bool,
+  dry_run: bool,
+  error_count: int,
+  warning_count: int,
+  formatted: Utf8String,
+  diagnostics_json: Utf8String,
+}
+
+/// Parses `name:Type` into `(param_name, param_type)` with validation.
+///
+/// Mirrors `agent_edit::parse_param_spec`.
+parse_param_spec(spec: Utf8String) -> #ok((Utf8String, Utf8String)) | #err(DriverError) {
+  match str_split_once(spec, ":") {
+    #none -> #err(rt_err("invalid parameter spec `" ++ spec ++ "`: expected `<name>:<Type>`")),
+    (raw_name, raw_ty) -> {
+      name = str_trim(raw_name);
+      ty = str_trim(raw_ty);
+      if !is_valid_zed_ident(name) {
+        #err(rt_err("invalid parameter name `" ++ name ++ "`"))
+      } else if ty.byte_len == 0 { #err(rt_err("missing parameter type in `" ++ spec ++ "`")) } else {
+        #ok((name, ty))
+      }
+    },
+  }
+}
+
+/// Executes a hash-guarded, canonically formatted semantic edit in memory over [source] using [ctx].
+///
+/// Mirrors `agent_edit::edit_source`.
+edit_source_with_ctx(
+  file_name: Utf8String,
+  source: Utf8String,
+  ctx: EditPlanCtx,
+  opts: EditOptions,
+  mode: SyntaxMode,
+) -> #ok(EditOutput) | #err(DriverError) {
+  old_hash = hash_source_hex(source);
+  expected = str_to_lower_ascii(str_trim(opts.expect_hash));
+  if old_hash != expected {
+    #err(rt_err("hash mismatch for `" ++ file_name ++ "`: expected " ++ expected ++ ", actual " ++ old_hash))
+  } else {
+    match plan_local_unit_edits(ctx, opts.op) {
+      #err(e) -> #err(e),
+      #ok(plan) -> {
+        (op_tag, edits) = plan;
+        rewritten = apply_non_overlapping_edits(source, edits);
+        match format_source_canonical_with_mode(file_id_new(0), rewritten, mode) {
+          #parseFailed(_) -> #err(rt_err("post-edit parse failed for `" ++ file_name ++ "`")),
+          #reparseFailed(_) -> #err(rt_err("post-edit reparse failed for `" ++ file_name ++ "`")),
+          #astMismatch(_) -> #err(rt_err("post-edit AST mismatch for `" ++ file_name ++ "`")),
+          #commentRelocated(_) -> #err(rt_err("post-edit comment relocation in `" ++ file_name ++ "`")),
+          fmt -> #ok(
+            EditOutput(
+              file: file_name,
+              old_hash:,
+              new_hash: hash_source_hex(fmt.formatted),
+              op: op_tag,
+              edits_applied: edits.len,
+              written: false,
+              dry_run: opts.dry_run,
+              error_count: 0,
+              warning_count: 0,
+              formatted: fmt.formatted,
+              diagnostics_json: "[]",
+            ),
+          ),
+        }
+      },
+    }
+  }
+}
+
+/// Standalone hash-guarded semantic `replace-decl` over raw [source] without external resolver state.
+edit_source_standalone(file_name: Utf8String, source: Utf8String, opts: EditOptions, mode: SyntaxMode) -> #ok(
+  EditOutput,
+)
+  | #err(DriverError) = match source_map_new().add_file(file_name, source) {
+  #fileTooLarge(_, _) -> #err(io_err("source file too large")),
+  #tooManyFiles -> #err(io_err("too many source files")),
+  (sources, fid) -> {
+    (interner, parsed) = parse_module_with_mode(fid, source, interner_new(), mode);
+    match source_map_get(sources, fid) {
+      #none -> #err(rt_err("missing source file entry")),
+      sf -> {
+        decls = extract_decl_entries(parsed.arena, parsed.top_decls, interner, sf, source.byte_len);
+        ctx = EditPlanCtx(
+          source:,
+          arena: parsed.arena,
+          decls:,
+          defs: [],
+          overloads: [],
+          decl_defs: Map(),
+          expr_res: Map(),
+          type_res: Map(),
+          pat_res: Map(),
+          selected_calls: Map(),
+          ws_selected: Map(),
+          callee_call_spans: Map(),
+          interner:,
+        );
+        edit_source_with_ctx(file_name, source, ctx, opts, mode)
+      },
+    }
+  },
+};
+
+/// Renders an [EditOutput] in concise plain text or deterministic RFC 8259 JSON.
+///
+/// Mirrors `agent_edit::render_edit`.
+render_edit(out: EditOutput, json: bool) -> Utf8String {
+  if !json {
+    status = if out.dry_run then "dry-run" else if out.written then "written" else "checked";
+    ol = if out.old_hash.byte_len < 12 then out.old_hash.byte_len else 12;
+    nl = if out.new_hash.byte_len < 12 then out.new_hash.byte_len else 12;
+    hdr = "edit "
+      ++ out.file
+      ++ " ("
+      ++ status
+      ++ ", op="
+      ++ out.op
+      ++ ", edits="
+      ++ dec_str(out.edits_applied)
+      ++ ", hash="
+      ++ str_slice_byte(out.old_hash, 0, ol)
+      ++ "->"
+      ++ str_slice_byte(out.new_hash, 0, nl)
+      ++ ", errors="
+      ++ dec_str(out.error_count)
+      ++ ", warnings="
+      ++ dec_str(out.warning_count)
+      ++ ")\n";
+    body = if out.dry_run then hdr ++ out.formatted else hdr;
+    str_trim_end_nl(body)
+  } else {
+    w0 = json_field_str(
+      json_field_raw(
+        json_field_int(
+          json_field_int(
+            json_field_bool(
+              json_field_bool(
+                json_field_int(
+                  json_field_str(
+                    json_field_str(
+                      json_field_str(
+                        json_field_str(
+                          json_field_str(json_begin_obj(json_writer_new(512)), "schema", "zedc.edit.v1"),
+                          "file",
+                          out.file,
+                        ),
+                        "op",
+                        out.op,
+                      ),
+                      "old_hash",
+                      out.old_hash,
+                    ),
+                    "new_hash",
+                    out.new_hash,
+                  ),
+                  "edits_applied",
+                  out.edits_applied,
+                ),
+                "written",
+                out.written,
+              ),
+              "dry_run",
+              out.dry_run,
+            ),
+            "error_count",
+            out.error_count,
+          ),
+          "warning_count",
+          out.warning_count,
+        ),
+        "diagnostics",
+        out.diagnostics_json,
+      ),
+      "formatted",
+      out.formatted,
+    );
+    json_finish(json_end_obj(w0))
+  }
+}

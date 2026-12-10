@@ -1,0 +1,367 @@
+//! Eviction-aware dirty-cone queuing and lazy backward-closure maintenance (`evicted_nodes`,
+//! `evicted_derived_preds`, `evicted_ancestors_gen`, and `evicted_succs`) for `DirtyConeEngine`.
+//!
+//! Mirrors: crates/zed-driver/src/dirty_cone/evict.rs
+
+import driver.dirty_cone.{ConeNodeId, cone_node_id, cone_node_spec_sentinel};
+
+import driver.dirty_cone.graph.{DirtyConeGraph, graph_preds, graph_succs};
+
+import driver.dirty_cone.stage.{QueueItem, WaveCtx, wave_queue_push};
+
+import ds.id.{fill_ints, set_bool, set_int};
+
+/// Bookkeeping state for lazily cached eviction backward-closure tracking.
+///
+/// Mirrors `dirty_cone::evict::EvictState`.
+struct EvictState {
+  evicted_nodes: Set(int),
+  evict_gen: int,
+  evicted_ancestors_gen: [int],
+  evicted_ancestors_dirty: bool,
+  evicted_succs: int ->? [ConeNodeId],
+  evicted_succs_live: [int],
+  evicted_derived_preds: [int],
+}
+
+/// Initializes an empty [EvictState] for [node_count] graph nodes.
+evict_state_new(node_count: int) -> EvictState = EvictState(
+  evicted_nodes: Set(),
+  evict_gen: 0,
+  evicted_ancestors_gen: fill_ints(node_count, 0),
+  evicted_ancestors_dirty: false,
+  evicted_succs: Map(),
+  evicted_succs_live: fill_ints(node_count, 0),
+  evicted_derived_preds: fill_ints(node_count, 0),
+);
+
+/// Clears all eviction tracking state on full teardown (`release_all`).
+///
+/// Mirrors `DirtyConeEngine::clear_eviction_tracking`.
+evict_state_clear(ev: EvictState) -> EvictState {
+  n = ev.evicted_ancestors_gen.len;
+  EvictState(
+    evicted_nodes: Set(),
+    evict_gen: ev.evict_gen + 1,
+    evicted_ancestors_gen: ev.evicted_ancestors_gen,
+    evicted_ancestors_dirty: false,
+    evicted_succs: Map(),
+    evicted_succs_live: fill_ints(n, 0),
+    evicted_derived_preds: fill_ints(n, 0),
+  )
+}
+
+/// Returns `true` iff [id] is an eviction seed (evicted itself or direct successor of an evicted derived
+/// node) in `O(1)`.
+evict_is_seed(ev: EvictState, id: ConeNodeId) -> bool = ev.evicted_nodes.contains(id.raw)
+  || (ev.evicted_derived_preds[id.raw] else #outOfBounds -> 0) != 0;
+
+/// Records newly evicted nodes after `evict_older_than` removes entries from the cache.
+///
+/// Mirrors `DirtyConeEngine::sync_evicted_after_evict`.
+evict_sync_missing(
+  ev0: EvictState,
+  g: DirtyConeGraph,
+  initialized: [bool],
+  cached_present: [bool],
+) -> EvictState {
+  prev_len = ev0.evicted_nodes.len;
+  st = loop idx {
+    initial .ev = ev0;
+    while idx < g.nodes.len;
+    is_init = initialized[idx] else #outOfBounds -> false;
+    has_val = cached_present[idx] else #outOfBounds -> false;
+    if is_init && !has_val && !ev.evicted_nodes.contains(idx) {
+      id = cone_node_id(idx);
+      ev1 = ev with { evicted_nodes = ev.evicted_nodes.insert(idx) };
+      dp = if graph_preds(g, id).len > 0 {
+        succs = graph_succs(g, id);
+        loop si {
+          initial .cur = ev1.evicted_derived_preds;
+          while si < succs.len;
+          s_id = (succs[si] else #outOfBounds -> cone_node_id(0)).raw;
+          cur' = set_int(cur, s_id, (cur[s_id] else #outOfBounds -> 0) + 1);
+        }.cur
+      } else { ev1.evicted_derived_preds };
+      ev' = ev1 with { evicted_derived_preds = dp };
+    };
+  }.ev;
+  if st.evicted_nodes.len != prev_len then st with { evicted_ancestors_dirty = true } else st
+}
+
+/// Removes [id] from `evicted_nodes` on restore and incrementally prunes `evicted_ancestors`.
+///
+/// Mirrors `DirtyConeEngine::mark_restored_node`.
+evict_mark_restored(ev0: EvictState, g: DirtyConeGraph, id: ConeNodeId) -> EvictState {
+  if !ev0.evicted_nodes.contains(id.raw) { ev0 } else {
+    derived = graph_preds(g, id).len > 0;
+    dp = if derived {
+      succs = graph_succs(g, id);
+      loop si {
+        initial .cur = ev0.evicted_derived_preds;
+        while si < succs.len;
+        s_id = (succs[si] else #outOfBounds -> cone_node_id(0)).raw;
+        prev = cur[s_id] else #outOfBounds -> 0;
+        cur' = set_int(cur, s_id, if prev > 0 then prev - 1 else 0);
+      }.cur
+    } else { ev0.evicted_derived_preds };
+    ev1 = ev0 with { evicted_nodes = ev0.evicted_nodes.remove(id.raw), evicted_derived_preds = dp };
+    if ev1.evicted_ancestors_dirty { ev1 } else {
+      cur_gen = ev1.evict_gen;
+      w0: [ConeNodeId] = if derived then [id].concat(graph_succs(g, id)) else [id];
+      loop {
+        initial .ev = ev1;
+        initial work = w0;
+        while work.len > 0;
+        popped = work.pop();
+        match popped {
+          #empty -> {
+            work' = [];
+          },
+          (rest, node) -> {
+            idx = node.raw;
+            skip = (ev.evicted_ancestors_gen[idx] else #outOfBounds -> 0) != cur_gen
+              || (ev.evicted_succs_live[idx] else #outOfBounds -> 0) != 0
+              || evict_is_seed(ev, node);
+            if skip {
+              work' = rest;
+            } else {
+              ev_a = ev with { evicted_ancestors_gen = set_int(ev.evicted_ancestors_gen, idx, cur_gen - 1) };
+              preds = graph_preds(g, node);
+              pst = loop pi {
+                initial .cev = ev_a;
+                initial .cw = rest;
+                while pi < preds.len;
+                pred = preds[pi] else #outOfBounds -> cone_node_id(0);
+                prev_l = cev.evicted_succs_live[pred.raw] else #outOfBounds -> 0;
+                live = if prev_l > 0 then prev_l - 1 else 0;
+                live_arr = set_int(cev.evicted_succs_live, pred.raw, live);
+                if live == 0 {
+                  cev' = cev with {
+                    evicted_succs_live = live_arr,
+                    evicted_succs = cev.evicted_succs.remove(pred.raw),
+                  };
+                  cw' = cw.push(pred);
+                } else {
+                  empty_ns: [ConeNodeId] = [];
+                  old_list = cev.evicted_succs.get(pred.raw) else #notFound -> empty_ns;
+                  es = if old_list.len > 2 * live {
+                    compacted = loop li {
+                      initial .acc: [ConeNodeId] = [];
+                      while li < old_list.len;
+                      cnd = old_list[li] else #outOfBounds -> cone_node_id(0);
+                      if (cev.evicted_ancestors_gen[cnd.raw] else #outOfBounds -> 0) == cur_gen {
+                        acc' = acc.push(cnd);
+                      };
+                    }.acc;
+                    cev.evicted_succs.set(pred.raw, compacted)
+                  } else { cev.evicted_succs };
+                  cev' = cev with { evicted_succs_live = live_arr, evicted_succs = es };
+                };
+              };
+              ev' = pst.cev;
+              work' = pst.cw;
+            };
+          },
+        };
+      }.ev
+    }
+  }
+}
+
+/// Rebuilds the backward closure `evicted_ancestors` and sparse forward map `evicted_succs` from
+/// `evicted_nodes`.
+///
+/// Mirrors `DirtyConeEngine::rebuild_evicted_ancestors`.
+evict_rebuild_ancestors(ev0: EvictState, g: DirtyConeGraph) -> EvictState {
+  n = g.nodes.len;
+  cur_gen = ev0.evict_gen + 1;
+  seed = loop idx {
+    initial .gen_arr = ev0.evicted_ancestors_gen;
+    initial .work: [ConeNodeId] = [];
+    while idx < n;
+    if ev0.evicted_nodes.contains(idx) {
+      ev_id = cone_node_id(idx);
+      (g1, w1) = if (gen_arr[idx] else #outOfBounds -> 0) != cur_gen {
+        (set_int(gen_arr, idx, cur_gen), work.push(ev_id))
+      } else { (gen_arr, work) };
+      if graph_preds(g, ev_id).len > 0 {
+        succs = graph_succs(g, ev_id);
+        sstep = loop si {
+          initial .ga = g1;
+          initial .wk = w1;
+          while si < succs.len;
+          sc = succs[si] else #outOfBounds -> cone_node_id(0);
+          if (ga[sc.raw] else #outOfBounds -> 0) != cur_gen {
+            ga' = set_int(ga, sc.raw, cur_gen);
+            wk' = wk.push(sc);
+          };
+        };
+        gen_arr' = sstep.ga;
+        work' = sstep.wk;
+      } else {
+        gen_arr' = g1;
+        work' = w1;
+      };
+    };
+  };
+  empty_ns: [ConeNodeId] = [];
+  fin = loop {
+    initial .ga = seed.gen_arr;
+    initial .es: int ->? [ConeNodeId] = Map();
+    initial .live = fill_ints(n, 0);
+    initial work = seed.work;
+    while work.len > 0;
+    popped = work.pop();
+    match popped {
+      #empty -> {
+        work' = [];
+      },
+      (rest, node) -> {
+        preds = graph_preds(g, node);
+        pst = loop pi {
+          initial .cga = ga;
+          initial .ces = es;
+          initial .cl = live;
+          initial .cw = rest;
+          while pi < preds.len;
+          pred = preds[pi] else #outOfBounds -> cone_node_id(0);
+          prev_list = ces.get(pred.raw) else #notFound -> empty_ns;
+          ces' = ces.set(pred.raw, prev_list.push(node));
+          cl' = set_int(cl, pred.raw, (cl[pred.raw] else #outOfBounds -> 0) + 1);
+          if (cga[pred.raw] else #outOfBounds -> 0) != cur_gen {
+            cga' = set_int(cga, pred.raw, cur_gen);
+            cw' = cw.push(pred);
+          };
+        };
+        ga' = pst.cga;
+        es' = pst.ces;
+        live' = pst.cl;
+        work' = pst.cw;
+      },
+    };
+  };
+  EvictState(
+    evicted_nodes: ev0.evicted_nodes,
+    evict_gen: cur_gen,
+    evicted_ancestors_gen: fin.ga,
+    evicted_ancestors_dirty: false,
+    evicted_succs: fin.es,
+    evicted_succs_live: fin.live,
+    evicted_derived_preds: ev0.evicted_derived_preds,
+  )
+}
+
+/// Enqueues direct forward successors of [src] into `ctx.heap_q` and updates `propagate_stamp` and
+/// `queued_stamp`.
+///
+/// Mirrors `DirtyConeEngine::enqueue_succs`.
+evict_enqueue_succs(
+  g: DirtyConeGraph,
+  src: ConeNodeId,
+  prop_stamp: [int],
+  queued_stamp: [int],
+  ctx: WaveCtx,
+) -> ([int], [int], WaveCtx) {
+  succs = graph_succs(g, src);
+  def_n = cone_node_spec_sentinel();
+  st = loop i {
+    initial .ps = prop_stamp;
+    initial .qs = queued_stamp;
+    initial .c = ctx;
+    while i < succs.len;
+    dst = succs[i] else #outOfBounds -> cone_node_id(0);
+    ps' = set_int(ps, dst.raw, c.stamp);
+    if (qs[dst.raw] else #outOfBounds -> 0) != c.stamp {
+      qs' = set_int(qs, dst.raw, c.stamp);
+      rk = (g.nodes[dst.raw] else #outOfBounds -> def_n).rank;
+      c' = c with { heap_q = wave_queue_push(c.heap_q, QueueItem(rank: rk, id: dst)) };
+    };
+  };
+  (st.ps, st.qs, st.c)
+}
+
+/// Iteratively checks whether recomputing [start] requires any un-staged, un-cached graph input root.
+///
+/// Mirrors `DirtyConeEngine::find_missing_input_root`.
+evict_find_missing_input_root(
+  g: DirtyConeGraph,
+  start: ConeNodeId,
+  stamp: int,
+  staged_stamp: [int],
+  cached_present: [bool],
+) -> ConeNodeId | #none {
+  st = loop {
+    initial stk: [(ConeNodeId, bool)] = [(start, false)];
+    initial .memo: int ->? ConeNodeId | #none = Map();
+    while stk.len > 0;
+    popped = stk.pop();
+    match popped {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, pair) -> {
+        (node, expanded) = pair;
+        if memo.contains(node.raw) {
+          stk' = rest;
+        } else {
+          missing = (staged_stamp[node.raw] else #outOfBounds -> 0) != stamp
+            && !(cached_present[node.raw] else #outOfBounds -> false);
+          if !missing {
+            memo' = memo.set(node.raw, #none);
+            stk' = rest;
+          } else {
+            preds = graph_preds(g, node);
+            if preds.len == 0 {
+              memo' = memo.set(node.raw, node);
+              stk' = rest;
+            } else if !expanded {
+              s1 = rest.push((node, true));
+              stk' = loop {
+                initial pi = preds.len - 1;
+                initial .s = s1;
+                while pi >= 0;
+                p = preds[pi] else #outOfBounds -> cone_node_id(0);
+                if !memo.contains(p.raw) {
+                  s' = s.push((p, false));
+                };
+                pi' = pi - 1;
+              }.s;
+            } else {
+              hit = loop pi {
+                initial .found: ConeNodeId | #none = #none;
+                while pi < preds.len && found is #none;
+                p = preds[pi] else #outOfBounds -> cone_node_id(0);
+                found' = memo.get(p.raw) else #notFound -> #none;
+              }.found;
+              memo' = memo.set(node.raw, hit);
+              stk' = rest;
+            };
+          };
+        };
+      },
+    };
+  };
+  st.memo.get(start.raw) else #notFound -> #none
+}
+
+/// Clears every live cache bit whose `last_accessed_epoch < min_epoch` and returns `(next_present, removed)`.
+evict_sweep_older_epochs(
+  node_count: int,
+  cached_present: [bool],
+  cached_last_epoch: [int],
+  min_epoch: int,
+) -> ([bool], int) {
+  st = loop idx {
+    initial .pres = cached_present;
+    initial .removed = 0;
+    while idx < node_count;
+    is_pres = pres[idx] else #outOfBounds -> false;
+    last_ep = cached_last_epoch[idx] else #outOfBounds -> 0;
+    if is_pres && last_ep < min_epoch {
+      pres' = set_bool(pres, idx, false);
+      removed' = removed + 1;
+    };
+  };
+  (st.pres, st.removed)
+}

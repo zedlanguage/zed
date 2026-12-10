@@ -1,0 +1,118 @@
+//! Shard 1 umbrella entry point for the pure-Zed `zed/selfhost/driver/` port (`agent_*`, `codec_eval`,
+//! `ddg_emit*`, `diag_bridge`, `dirty_cone/*`, `doc_site/*`, `format_tree`, `interleave_rt/*`,
+//! `intrinsics_driver`, `driver_lib`, `live_eval/*`).
+//!
+//! Pure umbrella module with `PortCaps = []` avoiding any conflict with Shard 2.
+
+import driver.agent_dev.{render_dev_snapshot};
+
+import driver.agent_edit.{parse_param_spec};
+
+import driver.agent_elf.{is_elf_magic};
+
+import driver.agent_explain.{explain_rule};
+
+import driver.agent_handles.{min_handle_hex_len};
+
+import driver.agent_json.{hash_source_hex};
+
+import driver.agent_mem.{rc_op_counts_zero};
+
+import driver.agent_query.{query_source_parsed};
+
+import driver.agent_size.{classify_binary_sym};
+
+import driver.agent_targets.{seven_targets};
+
+import driver.agent_view.{default_around_radius};
+
+import driver.codec_eval.{codec_valid_param};
+
+import driver.ddg_emit.{emit_module_ddg_ranks};
+
+import driver.diag_bridge.{map_syntax_safety};
+
+import driver.dirty_cone.{check_edge_version_rank};
+
+import driver.doc_site.{doc_workspace_from_modules};
+
+import driver.doc_site.latex.{render_latex_to_mathml};
+
+import driver.driver_lib.{check_source_summary};
+
+import driver.format_tree.{filter_discover_zed_paths};
+
+import driver.interleave_rt.{heartbeat_cone_runner_new};
+
+import driver.intrinsics_driver.{parse_cpu_tiers_flag};
+
+import driver.live_eval.{verify_zir_binary};
+
+import driver.live_eval.cap.{live_table_config_default};
+
+import driver.live_eval.table.{live_table_new};
+
+import driver.s1_core.error.{check_zero_leaks_count};
+
+import driver.s1_core.sort.{sort_strs};
+
+import driver.s1_core.text.{xml_escape};
+
+import driver.s1_core.types.{stage_limits_default};
+
+import intern.interner.{interner_new};
+
+import zir.ddg_rank.{version_rank_new};
+
+import zir.ir.{zir_module_new};
+
+/// Lightweight self-check confirming every Shard 1 driver subsystem links and executes cleanly.
+///
+/// ## Returns
+/// `1` when all Shard 1 subsystem checks succeed, else `0`.
+shard1_smoke() -> int {
+  h_ok = hash_source_hex("main() -> int = 1;\n").byte_len == 64;
+  elf_ok = is_elf_magic([127, 69, 76, 70]) && !is_elf_magic([0, 0, 0, 0]);
+  exp_ok = match explain_rule("list", false) { #ok(s) -> s.byte_len > 0, #err(_) -> false };
+  tgt_ok = seven_targets().len == 7 && min_handle_hex_len() == 4 && default_around_radius() == 10;
+  mem_ok = rc_op_counts_zero().dup == 0 && codec_valid_param(1, 0);
+  (cat, _) = classify_binary_sym("main", ".text");
+  sym_ok = cat == "entry_shim" && map_syntax_safety(#formatOnly) == #formatOnly;
+  ed_ok = match parse_param_spec("x: int") { #ok(_) -> true, #err(_) -> false };
+  q_ok = match query_source_parsed("m.zed", "f() -> int = 1;\n", #usesPort("stdout")) {
+    #ok(qo) -> qo.hits.len == 0,
+    #err(_) -> false,
+  };
+  ddg_ok = match emit_module_ddg_ranks(zir_module_new(), interner_new()) { #ok(_) -> true, #err(_) -> false };
+  dc_ok = check_edge_version_rank(version_rank_new(0, 0), version_rank_new(0, 1));
+  doc_ok = doc_workspace_from_modules([]).modules.len == 0
+    && render_latex_to_mathml("x^2", false).byte_len > 0;
+  ft_ok = filter_discover_zed_paths(["b.zed", "a.zed", ".git/c.zed"]).len == 2;
+  lib_ok = match check_source_summary("f() -> int = 1;\n") { #ok(_) -> true, #err(_) -> false };
+  il_ok = match heartbeat_cone_runner_new(2) { #ok(r) -> r.worker_count == 2, #err(_) -> false };
+  tier_ok = match parse_cpu_tiers_flag("baseline") { #ok(ts) -> ts.len == 1, #err(_) -> false };
+  tbl_ok = live_table_new(live_table_config_default()).slots.len == 0;
+  _dev = render_dev_snapshot;
+  _vz = verify_zir_binary;
+  core_ok = match check_zero_leaks_count(0) { 0 -> true, _ -> false }
+    && sort_strs(["b", "a"]).len == 2
+    && xml_escape("<a>") == "&lt;a&gt;"
+    && stage_limits_default().work_limit > 0;
+  if h_ok
+    && elf_ok
+    && exp_ok
+    && tgt_ok
+    && mem_ok
+    && sym_ok
+    && ed_ok
+    && q_ok
+    && ddg_ok
+    && dc_ok
+    && doc_ok
+    && ft_ok
+    && lib_ok
+    && il_ok
+    && tier_ok
+    && tbl_ok
+    && core_ok then 1 else 0
+}

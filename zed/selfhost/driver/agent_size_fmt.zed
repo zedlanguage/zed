@@ -1,0 +1,253 @@
+//! Sorting and plain-text / RFC 8259 JSON rendering helpers backing `driver.agent_size`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_size.rs
+
+import driver.agent_json.{
+  JsonWriter,
+  json_begin_field_arr,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_bool,
+  json_field_int,
+  json_field_str,
+  json_finish,
+  json_str_val,
+  json_writer_new,
+};
+
+import driver.s1_core.text.{dec_str, str_cmp, str_pad_left, str_pad_right, str_trim_end_nl};
+
+import driver.s1_core.types.{max_standalone_aot_bytes};
+
+/// One attributed function, prelude helper, or runtime helper symbol in a size report.
+///
+/// Mirrors `agent_size::SizeItem`.
+struct SizeItem {
+  symbol: Utf8String,
+  display_name: Utf8String,
+  category: Utf8String,
+  bytes: int,
+  retention_reason: Utf8String,
+}
+
+/// Complete size and retention report produced by `zedc size`.
+///
+/// Mirrors `agent_size::SizeReport`.
+struct SizeReport {
+  target: Utf8String,
+  input_kind: Utf8String,
+  total_bytes: int,
+  text_bytes: int,
+  rodata_bytes: int,
+  data_bytes: int,
+  debug_bytes: int,
+  within_1mb_budget: bool,
+  items: [SizeItem],
+  hints: [Utf8String],
+}
+
+/// Compares two [SizeItem]s by `(bytes desc, category asc, display_name asc)`.
+local size_item_le(a: SizeItem, b: SizeItem) -> bool {
+  if a.bytes != b.bytes { a.bytes > b.bytes } else {
+    c1 = str_cmp(a.category, b.category);
+    if c1 != 0 then c1 < 0 else str_cmp(a.display_name, b.display_name) <= 0
+  }
+}
+
+/// Merges two sorted [SizeItem] slices.
+local merge_size_items(a: [SizeItem], b: [SizeItem]) -> [SizeItem] {
+  def_it = SizeItem(symbol: "", display_name: "", category: "", bytes: 0, retention_reason: "");
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial out: [SizeItem] = [];
+    while i < a.len || j < b.len;
+    if i >= a.len {
+      out' = out.push(b[j] else #outOfBounds -> def_it);
+      j' = j + 1;
+    } else if j >= b.len {
+      out' = out.push(a[i] else #outOfBounds -> def_it);
+      i' = i + 1;
+    } else {
+      ae = a[i] else #outOfBounds -> def_it;
+      be = b[j] else #outOfBounds -> def_it;
+      if size_item_le(ae, be) {
+        out' = out.push(ae);
+        i' = i + 1;
+      } else {
+        out' = out.push(be);
+        j' = j + 1;
+      };
+    };
+    out
+  }
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort for [SizeItem] arrays.
+sort_size_items(xs: [SizeItem]) -> [SizeItem] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [SizeItem] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        acc' = acc.concat(merge_size_items(cur.slice(lo, mid), cur.slice(mid, hi)));
+        lo' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+      cur
+    }
+  }
+}
+
+/// Writes `"items":[...]` and `"retentionReasons":[...]` JSON arrays into [w].
+local write_size_items_json(w: JsonWriter, items: [SizeItem]) -> JsonWriter {
+  def_it = SizeItem(symbol: "", display_name: "", category: "", bytes: 0, retention_reason: "");
+  w1 = loop i {
+    initial .cur = json_begin_field_arr(w, "items");
+    while i < items.len;
+    it = items[i] else #outOfBounds -> def_it;
+    cur' = json_end_obj(
+      json_field_str(
+        json_field_int(
+          json_field_str(
+            json_field_str(
+              json_field_str(json_begin_obj(cur), "symbol", it.symbol),
+              "display_name",
+              it.display_name,
+            ),
+            "category",
+            it.category,
+          ),
+          "bytes",
+          it.bytes,
+        ),
+        "retention_reason",
+        it.retention_reason,
+      ),
+    );
+  }.cur;
+  w2 = loop i {
+    initial .cur = json_begin_field_arr(json_end_arr(w1), "retentionReasons");
+    while i < items.len;
+    it = items[i] else #outOfBounds -> def_it;
+    cur' = json_end_obj(
+      json_field_str(
+        json_field_int(
+          json_field_str(
+            json_field_str(json_begin_obj(cur), "symbol", it.display_name),
+            "category",
+            it.category,
+          ),
+          "bytes",
+          it.bytes,
+        ),
+        "reason",
+        it.retention_reason,
+      ),
+    );
+  }.cur;
+  json_end_arr(w2)
+}
+
+/// Renders a [SizeReport] in concise plain text or deterministic RFC 8259 JSON.
+render_size_report_impl(report: SizeReport, json: bool) -> Utf8String {
+  if !json { render_size_plain(report) } else {
+    w0 = json_field_bool(
+      json_field_int(
+        json_field_int(
+          json_field_int(
+            json_field_int(
+              json_field_int(
+                json_field_int(
+                  json_field_str(
+                    json_field_str(
+                      json_field_str(json_begin_obj(json_writer_new(512)), "schema", "zedc.size.v1"),
+                      "target",
+                      report.target,
+                    ),
+                    "input_kind",
+                    report.input_kind,
+                  ),
+                  "total_bytes",
+                  report.total_bytes,
+                ),
+                "text_bytes",
+                report.text_bytes,
+              ),
+              "rodata_bytes",
+              report.rodata_bytes,
+            ),
+            "data_bytes",
+            report.data_bytes,
+          ),
+          "debug_bytes",
+          report.debug_bytes,
+        ),
+        "budget_bytes",
+        max_standalone_aot_bytes(),
+      ),
+      "within_1mb_budget",
+      report.within_1mb_budget,
+    );
+    w1 = write_size_items_json(w0, report.items);
+    w2 = loop i {
+      initial .cur = json_begin_field_arr(w1, "hints");
+      while i < report.hints.len;
+      cur' = json_str_val(cur, report.hints[i] else #outOfBounds -> "");
+    }.cur;
+    json_finish(json_end_obj(json_end_arr(w2)))
+  }
+}
+
+/// Renders a [SizeReport] in plain text.
+local render_size_plain(report: SizeReport) -> Utf8String {
+  bud = if report.within_1mb_budget then "true" else "false";
+  hdr = "size "
+    ++ report.target
+    ++ " ("
+    ++ report.input_kind
+    ++ ", total="
+    ++ dec_str(report.total_bytes)
+    ++ " B, text="
+    ++ dec_str(report.text_bytes)
+    ++ " B, rodata="
+    ++ dec_str(report.rodata_bytes)
+    ++ " B, data="
+    ++ dec_str(report.data_bytes)
+    ++ " B, debug="
+    ++ dec_str(report.debug_bytes)
+    ++ " B, <1MB="
+    ++ bud
+    ++ ")\n";
+  def_it = SizeItem(symbol: "", display_name: "", category: "", bytes: 0, retention_reason: "");
+  s1 = loop i {
+    initial .out = hdr;
+    while i < report.items.len;
+    it = report.items[i] else #outOfBounds -> def_it;
+    row = "  "
+      ++ str_pad_left(dec_str(it.bytes), 8)
+      ++ " B  ["
+      ++ str_pad_right(it.category, 14)
+      ++ "] "
+      ++ str_pad_right(it.display_name, 24)
+      ++ " <- "
+      ++ it.retention_reason
+      ++ "\n";
+    out' = out ++ row;
+  }.out;
+  s2 = loop i {
+    initial .out = s1;
+    while i < report.hints.len;
+    out' = out ++ "  hint: " ++ (report.hints[i] else #outOfBounds -> "") ++ "\n";
+  }.out;
+  str_trim_end_nl(s2)
+}

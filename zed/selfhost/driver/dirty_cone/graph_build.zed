@@ -1,0 +1,285 @@
+//! Dense-node validation, edge sorting, CSR construction, and rank sorting helpers backing
+//! `driver.dirty_cone.graph`.
+//!
+//! Mirrors: crates/zed-driver/src/dirty_cone/graph.rs
+
+import driver.dirty_cone.{
+  ConeDupAddrErr,
+  ConeEdgeErr,
+  ConeEdgeSpec,
+  ConeNodeId,
+  ConeNodeSpec,
+  ConeOobErr,
+  ConeRankErr,
+  DirtyConeError,
+  check_edge_version_rank,
+  cone_node_id,
+  cone_node_spec_sentinel,
+};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import rt.memo.{fact_addr_eq};
+
+import zir.ddg_rank.{ValueDdgRank, version_rank_new};
+
+/// Validates dense `0..N` node IDs and unique `FactAddr` keys in `O(N)`.
+validate_dense_nodes(nodes: [ConeNodeSpec]) -> #ok([ConeNodeSpec]) | #err(DirtyConeError) {
+  n = nodes.len;
+  def_n = cone_node_spec_sentinel();
+  init_dense = loop i {
+    initial .acc: [ConeNodeSpec] = [];
+    while i < n;
+    acc' = acc.push(def_n);
+  }.acc;
+  st = loop i {
+    initial .dense = init_dense;
+    initial .present = fill_bools(n, false);
+    initial .err: DirtyConeError | #none = #none;
+    while i < n && err is #none;
+    spec = nodes[i] else #outOfBounds -> def_n;
+    idx = spec.id.raw;
+    if idx < 0 || idx >= n {
+      err' = #outOfBoundsNode(ConeOobErr(id: spec.id, node_count: n));
+    } else if present[idx] else #outOfBounds -> false {
+      err' = #duplicateNode(spec.id);
+    } else {
+      dense' = dense.set(idx, spec) else #outOfBounds -> [];
+      present' = set_bool(present, idx, true);
+    };
+  };
+  match st.err { #none -> check_unique_fact_addrs(st.dense), e -> #err(e) }
+}
+
+/// Checks uniqueness of `FactAddr` across all dense nodes in `O(N)`.
+local check_unique_fact_addrs(dense: [ConeNodeSpec]) -> #ok([ConeNodeSpec]) | #err(DirtyConeError) {
+  def_n = cone_node_spec_sentinel();
+  dup_err = loop i {
+    initial .seen: Map([int], ConeNodeId) = Map();
+    initial .err: DirtyConeError | #none = #none;
+    while i < dense.len && err is #none;
+    nd = dense[i] else #outOfBounds -> def_n;
+    if seen.contains(nd.fact_addr.bytes) {
+      first = seen.get(nd.fact_addr.bytes) else #notFound -> cone_node_id(0);
+      if fact_addr_eq((dense[first.raw] else #outOfBounds -> def_n).fact_addr, nd.fact_addr) {
+        err' = #duplicateFactAddr(ConeDupAddrErr(first:, second: nd.id));
+      };
+    } else {
+      seen' = seen.set(nd.fact_addr.bytes, nd.id);
+    };
+  }.err;
+  match dup_err { #none -> #ok(dense), e -> #err(e) }
+}
+
+/// Validates edge bounds, self-edges, strict `VersionRank` order, and deduplication in `O(E log E)`.
+validate_and_sort_edges(nodes: [ConeNodeSpec], edges: [ConeEdgeSpec]) -> #ok([ConeEdgeSpec])
+  | #err(DirtyConeError) {
+  n = nodes.len;
+  def_n = cone_node_spec_sentinel();
+  def_e = ConeEdgeSpec(src: cone_node_id(0), dst: cone_node_id(0));
+  v_err = loop i {
+    initial .err: DirtyConeError | #none = #none;
+    while i < edges.len && err is #none;
+    e = edges[i] else #outOfBounds -> def_e;
+    if e.src.raw < 0 || e.src.raw >= n {
+      err' = #outOfBoundsNode(ConeOobErr(id: e.src, node_count: n));
+    } else if e.dst.raw < 0 || e.dst.raw >= n {
+      err' = #outOfBoundsNode(ConeOobErr(id: e.dst, node_count: n));
+    } else if e.src.raw == e.dst.raw {
+      err' = #selfEdge(e.src);
+    } else {
+      sr = (nodes[e.src.raw] else #outOfBounds -> def_n).rank;
+      dr = (nodes[e.dst.raw] else #outOfBounds -> def_n).rank;
+      if !check_edge_version_rank(sr, dr) {
+        err' = #rankViolation(ConeRankErr(src: e.src, src_rank: sr, dst: e.dst, dst_rank: dr));
+      };
+    };
+  }.err;
+  match v_err {
+    #none -> {
+      sorted = sort_edges_by_src(edges);
+      dup = loop i {
+        initial .err: DirtyConeError | #none = #none;
+        while i + 1 < sorted.len && err is #none;
+        a = sorted[i] else #outOfBounds -> def_e;
+        b = sorted[i + 1] else #outOfBounds -> def_e;
+        if a.src.raw == b.src.raw && a.dst.raw == b.dst.raw {
+          err' = #duplicateEdge(ConeEdgeErr(src: a.src, dst: a.dst));
+        };
+      }.err;
+      match dup { #none -> #ok(sorted), e -> #err(e) }
+    },
+    e -> #err(e),
+  }
+}
+
+/// Bottom-up merge sort of [ConeEdgeSpec] by `(src, dst)` (`by_src = true`) or `(dst, src)`.
+local sort_edges_key(xs: [ConeEdgeSpec], by_src: bool) -> [ConeEdgeSpec] {
+  n = xs.len;
+  def_e = ConeEdgeSpec(src: cone_node_id(0), dst: cone_node_id(0));
+  if n <= 1 { xs } else {
+    loop {
+      initial cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [ConeEdgeSpec] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        a = cur.slice(lo, mid);
+        b = cur.slice(mid, hi);
+        merged = loop {
+          initial i = 0;
+          initial j = 0;
+          initial out: [ConeEdgeSpec] = [];
+          while i < a.len || j < b.len;
+          if i >= a.len {
+            out' = out.push(b[j] else #outOfBounds -> def_e);
+            j' = j + 1;
+          } else if j >= b.len {
+            out' = out.push(a[i] else #outOfBounds -> def_e);
+            i' = i + 1;
+          } else {
+            ae = a[i] else #outOfBounds -> def_e;
+            be = b[j] else #outOfBounds -> def_e;
+            le = if by_src {
+              ae.src.raw < be.src.raw || ae.src.raw == be.src.raw && ae.dst.raw <= be.dst.raw
+            } else { ae.dst.raw < be.dst.raw || ae.dst.raw == be.dst.raw && ae.src.raw <= be.src.raw };
+            if le {
+              out' = out.push(ae);
+              i' = i + 1;
+            } else {
+              out' = out.push(be);
+              j' = j + 1;
+            };
+          };
+          out
+        };
+        acc' = acc.concat(merged);
+        lo' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+      cur
+    }
+  }
+}
+
+/// Sorts edges by `(src, dst)`.
+sort_edges_by_src(xs: [ConeEdgeSpec]) -> [ConeEdgeSpec] = sort_edges_key(xs, true);
+
+/// Sorts edges by `(dst, src)`.
+sort_edges_by_dst(xs: [ConeEdgeSpec]) -> [ConeEdgeSpec] = sort_edges_key(xs, false);
+
+/// Builds forward CSR `(offsets, targets)` from edges sorted by `(src, dst)`.
+build_csr_succ(n: int, sorted: [ConeEdgeSpec]) -> ([int], [ConeNodeId]) {
+  def_e = ConeEdgeSpec(src: cone_node_id(0), dst: cone_node_id(0));
+  counts = loop i {
+    initial .off = fill_ints(n + 1, 0);
+    while i < sorted.len;
+    e = sorted[i] else #outOfBounds -> def_e;
+    slot = e.src.raw + 1;
+    off' = set_int(off, slot, (off[slot] else #outOfBounds -> 0) + 1);
+  }.off;
+  offsets = loop i {
+    initial .off = counts;
+    while i < n;
+    prev = off[i] else #outOfBounds -> 0;
+    cur = off[i + 1] else #outOfBounds -> 0;
+    off' = set_int(off, i + 1, cur + prev);
+  }.off;
+  targets = loop i {
+    initial .acc: [ConeNodeId] = [];
+    while i < sorted.len;
+    acc' = acc.push((sorted[i] else #outOfBounds -> def_e).dst);
+  }.acc;
+  (offsets, targets)
+}
+
+/// Builds backward CSR `(offsets, targets)` from edges sorted by `(dst, src)`.
+build_csr_pred(n: int, sorted: [ConeEdgeSpec]) -> ([int], [ConeNodeId]) {
+  def_e = ConeEdgeSpec(src: cone_node_id(0), dst: cone_node_id(0));
+  counts = loop i {
+    initial .off = fill_ints(n + 1, 0);
+    while i < sorted.len;
+    e = sorted[i] else #outOfBounds -> def_e;
+    slot = e.dst.raw + 1;
+    off' = set_int(off, slot, (off[slot] else #outOfBounds -> 0) + 1);
+  }.off;
+  offsets = loop i {
+    initial .off = counts;
+    while i < n;
+    prev = off[i] else #outOfBounds -> 0;
+    cur = off[i + 1] else #outOfBounds -> 0;
+    off' = set_int(off, i + 1, cur + prev);
+  }.off;
+  targets = loop i {
+    initial .acc: [ConeNodeId] = [];
+    while i < sorted.len;
+    acc' = acc.push((sorted[i] else #outOfBounds -> def_e).src);
+  }.acc;
+  (offsets, targets)
+}
+
+/// Sorts [ValueDdgRank] entries by `(epoch, step, value)`.
+sort_ddg_ranks(xs: [ValueDdgRank]) -> [ValueDdgRank] {
+  n = xs.len;
+  def_dr = ValueDdgRank(
+    value: 0,
+    source: #none,
+    edge_rank: #tier1Static,
+    version_rank: version_rank_new(0, 0),
+  );
+  if n <= 1 { xs } else {
+    loop {
+      initial cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [ValueDdgRank] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        a = cur.slice(lo, mid);
+        b = cur.slice(mid, hi);
+        merged = loop {
+          initial i = 0;
+          initial j = 0;
+          initial out: [ValueDdgRank] = [];
+          while i < a.len || j < b.len;
+          if i >= a.len {
+            out' = out.push(b[j] else #outOfBounds -> def_dr);
+            j' = j + 1;
+          } else if j >= b.len {
+            out' = out.push(a[i] else #outOfBounds -> def_dr);
+            i' = i + 1;
+          } else {
+            ae = a[i] else #outOfBounds -> def_dr;
+            be = b[j] else #outOfBounds -> def_dr;
+            le = ae.version_rank.epoch < be.version_rank.epoch
+              || ae.version_rank.epoch == be.version_rank.epoch && ae.version_rank.step < be.version_rank.step
+              || ae.version_rank.epoch == be.version_rank.epoch
+                && ae.version_rank.step == be.version_rank.step
+                && ae.value <= be.value;
+            if le {
+              out' = out.push(ae);
+              i' = i + 1;
+            } else {
+              out' = out.push(be);
+              j' = j + 1;
+            };
+          };
+          out
+        };
+        acc' = acc.concat(merged);
+        lo' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+      cur
+    }
+  }
+}

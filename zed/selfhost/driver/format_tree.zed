@@ -1,0 +1,248 @@
+//! Recursive source-tree formatting, per-file failure isolation, fail-closed structural AST equality
+//! verification, and deterministic summary reporting (`R9-01b/canon-fmt`, `design/02-03 §7`).
+//!
+//! Mirrors: crates/zed-driver/src/format_tree.rs
+
+import driver.diag_bridge.{render_diagnostics, syntax_errors_to_docs};
+
+import driver.s1_core.error.{CompileFailedInfo, DriverError, io_err};
+
+import driver.s1_core.sort.{sort_strs};
+
+import driver.s1_core.text.{dec_str, str_ends_with, str_starts_with};
+
+import driver.s1_core.types.{FormatOutput};
+
+import span.source.{SourceMap, source_map_new};
+
+import span.types.{file_id_new};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.format.canon.{format_source_canonical_with_mode, verify_formatted_ast_equality};
+
+import syntax.format.canon_error.{CanonicalFormatError, canonical_format_error_display};
+
+/// Per-file outcome produced by [format_tree_entries].
+///
+/// Mirrors `format_tree::FormatFileStatus`.
+type FormatFileStatus = #formatted | #unchanged | #needsFormat | #failed(Utf8String);
+
+/// Outcome record for one `.zed` file visited during tree formatting.
+///
+/// Mirrors `format_tree::FormatFileOutcome`.
+struct FormatFileOutcome { path: Utf8String, status: FormatFileStatus, output_text: Utf8String }
+
+/// Summary report returned by [format_tree_entries].
+///
+/// Mirrors `format_tree::FormatTreeReport`.
+struct FormatTreeReport {
+  files: [FormatFileOutcome],
+  formatted: int,
+  unchanged: int,
+  needs_format: int,
+  failed: int,
+}
+
+/// Returns `true` when every visited file succeeded (and, in [check] mode, zero files required formatting).
+///
+/// Mirrors `FormatTreeReport::is_clean`.
+format_tree_is_clean(rep: FormatTreeReport, check: bool) -> bool = rep.failed == 0
+  && (!check || rep.needs_format == 0);
+
+/// Renders a deterministic human-readable report suitable for CLI stdout/stderr.
+///
+/// Mirrors `FormatTreeReport::render_summary`.
+format_tree_render_summary(rep: FormatTreeReport, check: bool) -> Utf8String {
+  def_o = FormatFileOutcome(path: "", status: #unchanged, output_text: "");
+  lines = loop i {
+    initial .out = "";
+    while i < rep.files.len;
+    item = rep.files[i] else #outOfBounds -> def_o;
+    out' = match item.status {
+      #formatted -> out ++ "formatted " ++ item.path ++ "\n",
+      #needsFormat -> out ++ "needs format " ++ item.path ++ "\n",
+      #failed(msg) -> out ++ "error " ++ item.path ++ ": " ++ msg ++ "\n",
+      #unchanged -> out,
+    };
+  }.out;
+  if check {
+    lines
+      ++ "checked "
+      ++ dec_str(rep.files.len)
+      ++ " file(s): "
+      ++ dec_str(rep.unchanged)
+      ++ " formatted, "
+      ++ dec_str(rep.needs_format)
+      ++ " need formatting, "
+      ++ dec_str(rep.failed)
+      ++ " failed"
+  } else {
+    lines
+      ++ "processed "
+      ++ dec_str(rep.files.len)
+      ++ " file(s): "
+      ++ dec_str(rep.formatted)
+      ++ " formatted, "
+      ++ dec_str(rep.unchanged)
+      ++ " unchanged, "
+      ++ dec_str(rep.failed)
+      ++ " failed"
+  }
+}
+
+/// Formats [source] using the non-configurable 110-column canonical Zed formatter with lossless comment
+/// trivia preservation and fail-closed structural AST equality verification.
+///
+/// Mirrors `format_tree::format_source_verified`.
+format_source_verified(file_name: Utf8String, source: Utf8String, mode: SyntaxMode) -> #ok(FormatOutput)
+  | #err(DriverError) = match source_map_new().add_file(file_name, source) {
+  #fileTooLarge(_, _) -> #err(io_err("source file too large")),
+  #tooManyFiles -> #err(io_err("too many source files")),
+  (sources, fid) -> match format_source_canonical_with_mode(fid, source, mode) {
+    #parseFailed(errs) -> #err(map_canonical_format_error(file_name, sources, #parseFailed(errs))),
+    #reparseFailed(p) -> #err(map_canonical_format_error(file_name, sources, #reparseFailed(p))),
+    #astMismatch(m) -> #err(map_canonical_format_error(file_name, sources, #astMismatch(m))),
+    #commentRelocated(c) -> #err(map_canonical_format_error(file_name, sources, #commentRelocated(c))),
+    out -> #ok(FormatOutput(formatted: out.formatted, changed: out.changed)),
+  },
+};
+
+/// Maps a [CanonicalFormatError] into a structured `#compileFailed` [DriverError].
+local map_canonical_format_error(
+  file_name: Utf8String,
+  sources: SourceMap,
+  err: CanonicalFormatError,
+) -> DriverError = match err {
+  #parseFailed(errors) -> {
+    docs = syntax_errors_to_docs(errors);
+    rendered = render_diagnostics(docs, sources, #plain);
+    #compileFailed(CompileFailedInfo(error_count: docs.len, rendered:))
+  },
+  other -> #compileFailed(
+    CompileFailedInfo(error_count: 1, rendered: file_name ++ ": " ++ canonical_format_error_display(other)),
+  ),
+};
+
+/// Returns `true` when directory [name] should be skipped (`.`-hidden, `build`, or `target`).
+///
+/// Mirrors `format_tree::should_skip_dir`.
+should_skip_dir_name(name: Utf8String) -> bool = str_starts_with(name, ".")
+  || name == "build"
+  || name == "target";
+
+/// Returns `true` when path [p] ends with `.zed`.
+///
+/// Mirrors `format_tree::is_zed_source_file`.
+is_zed_source_path(p: Utf8String) -> bool = str_ends_with(p, ".zed");
+
+/// Filters and lexicographically sorts candidate `.zed` paths skipping hidden/`build`/`target` segments.
+///
+/// Pure in-memory equivalent of `format_tree::discover_zed_files` (`PortCaps = []`).
+filter_discover_zed_paths(paths: [Utf8String]) -> [Utf8String] {
+  kept = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < paths.len;
+    p = paths[i] else #outOfBounds -> "";
+    if is_zed_source_path(p) && !path_has_skipped_segment(p) {
+      acc' = acc.push(p);
+    };
+  }.acc;
+  sort_strs(kept)
+}
+
+/// Checks if any slash-delimited directory segment of [path] is hidden, `build`, or `target`.
+local path_has_skipped_segment(path: Utf8String) -> bool {
+  segs = path.split("/");
+  if segs.len <= 1 { false } else {
+    loop i {
+      initial .skip = false;
+      while i < segs.len - 1 && !skip;
+      seg = segs[i] else #outOfBounds -> "";
+      if seg.byte_len > 0 && should_skip_dir_name(seg) {
+        skip' = true;
+      };
+    }.skip
+  }
+}
+
+/// Formats an in-memory map of `(path -> source)` `.zed` files with per-file failure isolation and
+/// fail-closed AST equality checks (`PortCaps = []`).
+///
+/// Mirrors `format_tree::format_path`.
+format_tree_entries(
+  paths: [Utf8String],
+  sources: Map(Utf8String, Utf8String),
+  check: bool,
+  mode: SyntaxMode,
+) -> FormatTreeReport {
+  ordered = filter_discover_zed_paths(paths);
+  st = loop i {
+    initial .files: [FormatFileOutcome] = [];
+    initial .formatted = 0;
+    initial .unchanged = 0;
+    initial .needs_format = 0;
+    initial .failed = 0;
+    while i < ordered.len;
+    p = ordered[i] else #outOfBounds -> "";
+    src = sources.get(p) else #notFound -> "";
+    outcome = format_one_entry(p, src, check, mode);
+    files' = files.push(outcome);
+    match outcome.status {
+      #formatted -> {
+        formatted' = formatted + 1;
+      },
+      #unchanged -> {
+        unchanged' = unchanged + 1;
+      },
+      #needsFormat -> {
+        needs_format' = needs_format + 1;
+      },
+      #failed(_) -> {
+        failed' = failed + 1;
+      },
+    };
+  };
+  FormatTreeReport(
+    files: st.files,
+    formatted: st.formatted,
+    unchanged: st.unchanged,
+    needs_format: st.needs_format,
+    failed: st.failed,
+  )
+}
+
+/// Formats one file entry with optional post-check equality verification.
+local format_one_entry(
+  path: Utf8String,
+  source: Utf8String,
+  check: bool,
+  mode: SyntaxMode,
+) -> FormatFileOutcome = match format_source_verified(path, source, mode) {
+  #err(e) -> FormatFileOutcome(path:, status: #failed(format_err_msg(e)), output_text: source),
+  #ok(out) -> if check {
+    st: FormatFileStatus = if out.changed then #needsFormat else #unchanged;
+    FormatFileOutcome(path:, status: st, output_text: out.formatted)
+  } else if !out.changed { FormatFileOutcome(path:, status: #unchanged, output_text: source) } else {
+    FormatFileOutcome(path:, status: #formatted, output_text: out.formatted)
+  },
+};
+
+/// Verifies fail-closed structural AST equality between [original] and [formatted].
+verify_pair_ast_equality(original: Utf8String, formatted: Utf8String) -> #ok | #err(Utf8String) {
+  match verify_formatted_ast_equality(file_id_new(0), original, formatted) {
+    #ok -> #ok,
+    #parseFailed(e) -> #err(canonical_format_error_display(#parseFailed(e))),
+    #reparseFailed(e) -> #err(canonical_format_error_display(#reparseFailed(e))),
+    #astMismatch(e) -> #err(canonical_format_error_display(#astMismatch(e))),
+    #commentRelocated(e) -> #err(canonical_format_error_display(#commentRelocated(e))),
+  }
+}
+
+/// Extracts compact error text from [DriverError].
+local format_err_msg(err: DriverError) -> Utf8String = match err {
+  #compileFailed(c) -> c.rendered,
+  #io(m) -> m,
+  #runtime(m) -> m,
+  _ -> "format error",
+};

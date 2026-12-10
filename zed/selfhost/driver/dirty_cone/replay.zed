@@ -1,0 +1,433 @@
+//! Deterministic hash-chained wave-boundary replay log and tamper-evident replay verifier for
+//! `DirtyConeEngine` (`design/05-05 §5.2–§5.3`).
+//!
+//! Mirrors: crates/zed-driver/src/dirty_cone/replay.rs
+
+import driver.dirty_cone.{ConeNodeId, ConeReplayErr, DirtyConeError, WaveReport};
+
+import driver.dirty_cone.engine.{ConeEvalFn, DirtyConeEngine, engine_commit_wave, engine_evict_older_than};
+
+import driver.dirty_cone.graph.{DirtyConeGraph, cone_graph_digest};
+
+import driver.dirty_cone.replay_hash.{
+  compute_eviction_record_digest,
+  compute_wave_record_digest,
+  node_addr_list_eq,
+  node_list_eq,
+};
+
+import driver.s1_core.text.{dec_str};
+
+import rt.memo.{FactAddr, fact_addr_eq, fact_addr_zero};
+
+/// Single wave-boundary record stored in a [DirtyConeReplayLog].
+///
+/// Mirrors `dirty_cone::DirtyConeWaveRecord`.
+struct DirtyConeWaveRecord {
+  epoch: int,
+  input_digests: [(ConeNodeId, FactAddr)],
+  evaluated_nodes: [ConeNodeId],
+  cutoff_nodes: [ConeNodeId],
+  calm_barriers_fired: [ConeNodeId],
+  output_digests: [(ConeNodeId, FactAddr)],
+  record_digest: FactAddr,
+}
+
+/// Epoch eviction event recorded in a [DirtyConeReplayLog] at a specific wave boundary.
+///
+/// Mirrors `dirty_cone::DirtyConeEvictionRecord`.
+struct DirtyConeEvictionRecord {
+  after_wave_count: int,
+  min_epoch: int,
+  evicted_count: int,
+  record_digest: FactAddr,
+}
+
+/// Summary returned after verifying a complete deterministic wave replay.
+///
+/// Mirrors `dirty_cone::ReplayVerifyReport`.
+struct ReplayVerifyReport {
+  waves_replayed: int,
+  total_evaluated: int,
+  total_cutoffs: int,
+  chain_tip: FactAddr,
+}
+
+/// Tamper-evident hash-chained wave-boundary replay log bound to one `graph_digest`.
+///
+/// Mirrors `dirty_cone::DirtyConeReplayLog`.
+struct DirtyConeReplayLog {
+  graph_digest: FactAddr,
+  chain_tip: FactAddr,
+  records: [DirtyConeWaveRecord],
+  evictions: [DirtyConeEvictionRecord],
+}
+
+/// One wave input batch `(epoch, deltas)` supplied to [replay_log_and_verify].
+struct ReplayWaveInput { epoch: int, deltas: [(ConeNodeId, int)] }
+
+/// Creates an empty [DirtyConeReplayLog] bound to [graph].
+///
+/// Mirrors `DirtyConeReplayLog::new`.
+replay_log_new(graph: DirtyConeGraph) -> DirtyConeReplayLog {
+  gd = cone_graph_digest(graph);
+  DirtyConeReplayLog(graph_digest: gd, chain_tip: gd, records: [], evictions: [])
+}
+
+/// Appends a committed [WaveReport] and advances the BLAKE3 hash chain.
+///
+/// Mirrors `DirtyConeReplayLog::record_wave`.
+replay_log_record_wave(log: DirtyConeReplayLog, report: WaveReport) -> (DirtyConeReplayLog, FactAddr) {
+  dig = compute_wave_record_digest(
+    log.chain_tip,
+    log.graph_digest,
+    report.epoch,
+    report.input_digests,
+    report.evaluated_nodes,
+    report.cutoff_nodes,
+    report.calm_barriers_fired,
+    report.output_digests,
+  );
+  rec = DirtyConeWaveRecord(
+    epoch: report.epoch,
+    input_digests: report.input_digests,
+    evaluated_nodes: report.evaluated_nodes,
+    cutoff_nodes: report.cutoff_nodes,
+    calm_barriers_fired: report.calm_barriers_fired,
+    output_digests: report.output_digests,
+    record_digest: dig,
+  );
+  (log with { records = log.records.push(rec), chain_tip = dig }, dig)
+}
+
+/// Appends an epoch eviction event at the current wave boundary and advances the BLAKE3 hash chain.
+///
+/// Mirrors `DirtyConeReplayLog::record_eviction`.
+replay_log_record_eviction(log: DirtyConeReplayLog, min_epoch: int, evicted_count: int) -> (
+  DirtyConeReplayLog,
+  FactAddr,
+) {
+  awc = log.records.len;
+  dig = compute_eviction_record_digest(log.chain_tip, log.graph_digest, awc, min_epoch, evicted_count);
+  ev = DirtyConeEvictionRecord(after_wave_count: awc, min_epoch:, evicted_count:, record_digest: dig);
+  (log with { evictions = log.evictions.push(ev), chain_tip = dig }, dig)
+}
+
+/// Verifies internal monotonic epochs, eviction ordering, and the end-to-end BLAKE3 hash chain.
+///
+/// Mirrors `DirtyConeReplayLog::verify_chain`.
+replay_log_verify_chain(log: DirtyConeReplayLog) -> #ok(FactAddr) | #err(DirtyConeError) {
+  def_ev = DirtyConeEvictionRecord(
+    after_wave_count: 0,
+    min_epoch: 0,
+    evicted_count: 0,
+    record_digest: fact_addr_zero(),
+  );
+  ev_ord_err = loop i {
+    initial prev_after = 0;
+    initial .err: DirtyConeError | #none = #none;
+    while i < log.evictions.len && err is #none;
+    ev = log.evictions[i] else #outOfBounds -> def_ev;
+    if ev.after_wave_count < prev_after || ev.after_wave_count > log.records.len {
+      err' = #replayDivergence(
+        ConeReplayErr(
+          wave_index: ev.after_wave_count,
+          epoch: ev.min_epoch,
+          detail: "eviction record wave boundary out of order",
+        ),
+      );
+    } else {
+      prev_after' = ev.after_wave_count;
+    };
+  }.err;
+  match ev_ord_err { #none -> verify_chain_records(log), e -> #err(e) }
+}
+
+/// Walks all wave and eviction records recomputing the BLAKE3 chain tip.
+local verify_chain_records(log: DirtyConeReplayLog) -> #ok(FactAddr) | #err(DirtyConeError) {
+  def_rec = DirtyConeWaveRecord(
+    epoch: 0,
+    input_digests: [],
+    evaluated_nodes: [],
+    cutoff_nodes: [],
+    calm_barriers_fired: [],
+    output_digests: [],
+    record_digest: fact_addr_zero(),
+  );
+  st = loop idx {
+    initial .tip = log.graph_digest;
+    initial .prev_ep: #none | #some(int) = #none;
+    initial .ev_idx = 0;
+    initial .err: DirtyConeError | #none = #none;
+    while idx < log.records.len && err is #none;
+    match verify_evictions_at(log, idx, tip, ev_idx) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(ev_res) -> {
+        (tip1, ev_idx1) = ev_res;
+        rec = log.records[idx] else #outOfBounds -> def_rec;
+        non_mono = match prev_ep { #none -> false, #some(p) -> rec.epoch <= p };
+        if non_mono {
+          err' = #replayDivergence(
+            ConeReplayErr(
+              wave_index: idx,
+              epoch: rec.epoch,
+              detail: "non-monotonic recorded epoch " ++ dec_str(rec.epoch),
+            ),
+          );
+        } else {
+          exp = compute_wave_record_digest(
+            tip1,
+            log.graph_digest,
+            rec.epoch,
+            rec.input_digests,
+            rec.evaluated_nodes,
+            rec.cutoff_nodes,
+            rec.calm_barriers_fired,
+            rec.output_digests,
+          );
+          if !fact_addr_eq(exp, rec.record_digest) {
+            err' = #replayDivergence(
+              ConeReplayErr(wave_index: idx, epoch: rec.epoch, detail: "wave record digest tamper detected"),
+            );
+          } else {
+            tip' = exp;
+            prev_ep' = #some(rec.epoch);
+            ev_idx' = ev_idx1;
+          };
+        };
+      },
+    };
+  };
+  match st.err {
+    #none -> match verify_evictions_at(log, log.records.len, st.tip, st.ev_idx) {
+      #err(e) -> #err(e),
+      #ok(fin_res) -> {
+        (tip_fin, _) = fin_res;
+        #ok(tip_fin)
+      },
+    },
+    e -> #err(e),
+  }
+}
+
+/// Verifies all eviction records pinned to [wave_boundary].
+local verify_evictions_at(log: DirtyConeReplayLog, wave_boundary: int, tip0: FactAddr, ev_idx0: int) -> #ok(
+  (FactAddr, int),
+)
+  | #err(DirtyConeError) {
+  def_ev = DirtyConeEvictionRecord(
+    after_wave_count: 0,
+    min_epoch: 0,
+    evicted_count: 0,
+    record_digest: fact_addr_zero(),
+  );
+  st = loop {
+    initial .tip = tip0;
+    initial .idx = ev_idx0;
+    initial .err: DirtyConeError | #none = #none;
+    initial done = false;
+    while !done && idx < log.evictions.len && err is #none;
+    ev = log.evictions[idx] else #outOfBounds -> def_ev;
+    if ev.after_wave_count != wave_boundary {
+      done' = true;
+    } else {
+      exp = compute_eviction_record_digest(
+        tip,
+        log.graph_digest,
+        ev.after_wave_count,
+        ev.min_epoch,
+        ev.evicted_count,
+      );
+      if !fact_addr_eq(exp, ev.record_digest) {
+        err' = #replayDivergence(
+          ConeReplayErr(
+            wave_index: wave_boundary,
+            epoch: ev.min_epoch,
+            detail: "eviction record digest tamper detected",
+          ),
+        );
+      } else {
+        tip' = exp;
+        idx' = idx + 1;
+      };
+    };
+  };
+  match st.err { #none -> #ok((st.tip, st.idx)), e -> #err(e) }
+}
+
+/// Verifies that a replayed [WaveReport] matches recorded wave [wave_index] bit-for-bit.
+///
+/// Mirrors `DirtyConeReplayLog::verify_wave_match`.
+replay_log_verify_wave_match(log: DirtyConeReplayLog, wave_index: int, report: WaveReport) -> #ok
+  | #err(DirtyConeError) {
+  if wave_index < 0 || wave_index >= log.records.len {
+    #err(
+      #replayDivergence(
+        ConeReplayErr(
+          wave_index:,
+          epoch: report.epoch,
+          detail: "replayed wave index exceeds recorded log length",
+        ),
+      ),
+    )
+  } else {
+    def_rec = DirtyConeWaveRecord(
+      epoch: 0,
+      input_digests: [],
+      evaluated_nodes: [],
+      cutoff_nodes: [],
+      calm_barriers_fired: [],
+      output_digests: [],
+      record_digest: fact_addr_zero(),
+    );
+    rec = log.records[wave_index] else #outOfBounds -> def_rec;
+    if rec.epoch != report.epoch {
+      #err(#replayDivergence(ConeReplayErr(wave_index:, epoch: report.epoch, detail: "epoch mismatch")))
+    } else if !node_addr_list_eq(rec.input_digests, report.input_digests) {
+      #err(
+        #replayDivergence(
+          ConeReplayErr(wave_index:, epoch: report.epoch, detail: "input digest stream diverged"),
+        ),
+      )
+    } else if !node_list_eq(rec.evaluated_nodes, report.evaluated_nodes)
+      || !node_list_eq(rec.cutoff_nodes, report.cutoff_nodes)
+      || !node_list_eq(rec.calm_barriers_fired, report.calm_barriers_fired) {
+      #err(
+        #replayDivergence(
+          ConeReplayErr(
+            wave_index:,
+            epoch: report.epoch,
+            detail: "dirty-cone schedule or cutoff trace diverged",
+          ),
+        ),
+      )
+    } else if !node_addr_list_eq(rec.output_digests, report.output_digests) {
+      #err(
+        #replayDivergence(
+          ConeReplayErr(wave_index:, epoch: report.epoch, detail: "output digest stream diverged"),
+        ),
+      )
+    } else { #ok }
+  }
+}
+
+/// Replays [wave_inputs] on a fresh [engine], checking graph-digest binding, hash-chain integrity, and
+/// bit-identical wave-boundary outcomes.
+///
+/// Mirrors `DirtyConeReplayLog::replay_and_verify`.
+replay_log_and_verify(
+  log: DirtyConeReplayLog,
+  engine: DirtyConeEngine,
+  wave_inputs: [ReplayWaveInput],
+  eval_fn: ConeEvalFn,
+) -> #ok((DirtyConeEngine, ReplayVerifyReport)) | #err(DirtyConeError) = match replay_log_verify_chain(log) {
+  #err(e) -> #err(e),
+  #ok(_) -> if !fact_addr_eq(cone_graph_digest(engine.graph), log.graph_digest) {
+    #err(
+      #replayDivergence(
+        ConeReplayErr(wave_index: 0, epoch: 0, detail: "target graph digest does not match replay log"),
+      ),
+    )
+  } else if wave_inputs.len != log.records.len {
+    #err(
+      #replayDivergence(ConeReplayErr(wave_index: wave_inputs.len, epoch: 0, detail: "wave count mismatch")),
+    )
+  } else {
+    def_in = ReplayWaveInput(epoch: 0, deltas: []);
+    st = loop wi {
+      initial .eng = engine;
+      initial .ev_idx = 0;
+      initial .tot_eval = 0;
+      initial .tot_cut = 0;
+      initial .err: DirtyConeError | #none = #none;
+      while wi < wave_inputs.len && err is #none;
+      match replay_evictions_at(log, eng, wi, ev_idx) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(ev_pair) -> {
+          (eng1, ev_idx1) = ev_pair;
+          inp = wave_inputs[wi] else #outOfBounds -> def_in;
+          match engine_commit_wave(eng1, inp.epoch, inp.deltas, eval_fn) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok(w_pair) -> {
+              (eng2, rep) = w_pair;
+              match replay_log_verify_wave_match(log, wi, rep) {
+                #err(e) -> {
+                  err' = e;
+                },
+                #ok -> {
+                  eng' = eng2;
+                  ev_idx' = ev_idx1;
+                  tot_eval' = tot_eval + rep.evaluated_nodes.len;
+                  tot_cut' = tot_cut + rep.cutoff_nodes.len;
+                },
+              };
+            },
+          };
+        },
+      };
+    };
+    match st.err {
+      #none -> match replay_evictions_at(log, st.eng, log.records.len, st.ev_idx) {
+        #err(e) -> #err(e),
+        #ok(fin_pair) -> {
+          (eng_fin, _) = fin_pair;
+          #ok(
+            (
+              eng_fin,
+              ReplayVerifyReport(
+                waves_replayed: log.records.len,
+                total_evaluated: st.tot_eval,
+                total_cutoffs: st.tot_cut,
+                chain_tip: log.chain_tip,
+              ),
+            ),
+          )
+        },
+      },
+      e -> #err(e),
+    }
+  },
+};
+
+/// Replays recorded evictions at [wave_boundary] on [eng0].
+local replay_evictions_at(
+  log: DirtyConeReplayLog,
+  eng0: DirtyConeEngine,
+  wave_boundary: int,
+  ev_idx0: int,
+) -> #ok((DirtyConeEngine, int)) | #err(DirtyConeError) {
+  def_ev = DirtyConeEvictionRecord(
+    after_wave_count: 0,
+    min_epoch: 0,
+    evicted_count: 0,
+    record_digest: fact_addr_zero(),
+  );
+  st = loop {
+    initial .eng = eng0;
+    initial .idx = ev_idx0;
+    initial .err: DirtyConeError | #none = #none;
+    initial done = false;
+    while !done && idx < log.evictions.len && err is #none;
+    ev = log.evictions[idx] else #outOfBounds -> def_ev;
+    if ev.after_wave_count != wave_boundary {
+      done' = true;
+    } else {
+      (eng1, actual) = engine_evict_older_than(eng, ev.min_epoch);
+      if actual != ev.evicted_count {
+        err' = #replayDivergence(
+          ConeReplayErr(wave_index: wave_boundary, epoch: ev.min_epoch, detail: "eviction count mismatch"),
+        );
+      } else {
+        eng' = eng1;
+        idx' = idx + 1;
+      };
+    };
+  };
+  match st.err { #none -> #ok((st.eng, st.idx)), e -> #err(e) }
+}

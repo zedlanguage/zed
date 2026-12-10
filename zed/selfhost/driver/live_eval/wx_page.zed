@@ -1,0 +1,281 @@
+//! Sealed immutable W^X [WxCodePage] descriptor, iterative `LiveVal`-vs-`ZirType` argument validator, and
+//! copyable [LiveFnHandle] (`design/05-08 §2.1`, pure Zed with `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/wx_page.rs
+
+import driver.live_eval.cap.{ExecutionTier, FnSlotId, LiveArityErr, LiveEvalError, WxPageId};
+
+import driver.live_eval.interp.{eval_zir_artifact_with_topo};
+
+import driver.live_eval.interp_cast_str.{LiveRecField, LiveVal};
+
+import driver.live_eval.interp_topo.{compute_module_topo_orders};
+
+import driver.live_eval.types.{VerifiedZirArtifact};
+
+import driver.s1_core.text.{dec_str};
+
+import driver.s1_core.types.{OptLevel, StageLimits, stage_limits_default};
+
+import hash.digest.{Digest};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{FuncDef, Region, zir_edge_fact};
+
+import zir.ir_ids.{FuncId, NodeId};
+
+/// Sealed immutable W^X native executable code page descriptor owning verified artifact metadata and
+/// precomputed per-region topological schedules (`PortCaps = []`).
+///
+/// Mirrors `live_eval::WxCodePage`.
+struct WxCodePage {
+  page_id: WxPageId,
+  artifact: VerifiedZirArtifact,
+  topo: [[NodeId]],
+  entry_func: FuncId,
+  param_count: int,
+  param_types: [ZirType],
+  sig_hash: Digest,
+  alpha_hash: Digest,
+  epoch: int,
+  stack_limit: int,
+  eval_limits: StageLimits,
+}
+
+/// Lightweight handle identifying a verified native function spliced into a `LiveCodeTable`.
+///
+/// Mirrors `live_eval::LiveFnHandle`.
+struct LiveFnHandle {
+  slot: FnSlotId,
+  version: int,
+  page_id: WxPageId,
+  sig_hash: Digest,
+  alpha_hash: Digest,
+  tier: ExecutionTier,
+  epoch: int,
+}
+
+/// Seals a verified [VerifiedZirArtifact] into an immutable [WxCodePage] descriptor.
+///
+/// Mirrors `WxCodePage::compile_from_artifact`.
+wx_page_compile_from_artifact(
+  page_id: WxPageId,
+  artifact: VerifiedZirArtifact,
+  _opt_level: OptLevel,
+  _enable_proof_opts: bool,
+  stack_limit: int,
+  epoch: int,
+) -> WxCodePage {
+  def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+  empty_ints: [int] = [];
+  def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+  param_types: [ZirType] = if artifact.entry_func >= 0 && artifact.entry_func < artifact.module.funcs.len {
+    fdef = artifact.module.funcs[artifact.entry_func] else #outOfBounds -> def_f;
+    if fdef.body >= 0 && fdef.body < artifact.module.regions.len {
+      reg: Region = artifact.module.regions[fdef.body] else #outOfBounds -> def_r;
+      loop i {
+        initial .acc: [ZirType] = [];
+        while i < reg.params.len;
+        vid = reg.params[i] else #outOfBounds -> -1;
+        ty: ZirType = match zir_edge_fact(artifact.module, vid) { #none -> #unknown, #some(ef) -> ef.ty };
+        acc' = acc.push(ty);
+      }.acc
+    } else { [] }
+  } else { [] };
+  WxCodePage(
+    page_id:,
+    artifact:,
+    topo: compute_module_topo_orders(artifact.module),
+    entry_func: artifact.entry_func,
+    param_count: artifact.param_count,
+    param_types:,
+    sig_hash: artifact.sig_hash,
+    alpha_hash: artifact.alpha_hash,
+    epoch:,
+    stack_limit:,
+    eval_limits: stage_limits_default(),
+  )
+}
+
+/// Invokes [page] with [args], validating arity and every parameter's [ZirType] fail-closed.
+///
+/// Mirrors `WxCodePage::invoke_values`.
+wx_page_invoke_values(page: WxCodePage, args: [LiveVal]) -> #ok(LiveVal) | #err(LiveEvalError) {
+  if args.len != page.param_count {
+    #err(#arityMismatch(LiveArityErr(expected: page.param_count, got: args.len)))
+  } else {
+    n = if args.len < page.param_types.len then args.len else page.param_types.len;
+    bad_idx = loop i {
+      initial .bad = -1;
+      while i < n && bad < 0;
+      arg = args[i] else #outOfBounds -> #vUnit;
+      exp = page.param_types[i] else #outOfBounds -> #unknown;
+      if !value_matches_zir_type(arg, exp) {
+        bad' = i;
+      };
+    }.bad;
+    if bad_idx >= 0 { #err(#runtimeError("argument " ++ dec_str(bad_idx) ++ " type mismatch")) } else {
+      eval_zir_artifact_with_topo(page.artifact, page.topo, args, page.eval_limits, page.stack_limit)
+    }
+  }
+}
+
+/// Scalar `int -> int` fast path on a sealed [WxCodePage].
+///
+/// Mirrors `WxCodePage::invoke_i64_zero_alloc`.
+wx_page_invoke_i64(page: WxCodePage, arg: int) -> #ok(int) | #err(LiveEvalError) {
+  if page.param_count != 1 { #err(#arityMismatch(LiveArityErr(expected: page.param_count, got: 1))) } else {
+    match wx_page_invoke_values(page, [#vInt(arg)]) {
+      #err(e) -> #err(e),
+      #ok(v) -> match v {
+        #vInt(n) -> #ok(n),
+        _ -> #err(#runtimeError("native fast path returned non-i64 value")),
+      },
+    }
+  }
+}
+
+/// Checks whether concrete [root_val] inhabits [root_ty] iteratively (supporting union backtracking with zero
+/// native recursion).
+///
+/// Mirrors `live_eval::wx_page::value_matches_zir_type`.
+value_matches_zir_type(root_val: LiveVal, root_ty: ZirType) -> bool {
+  loop {
+    initial choices: [[(LiveVal, ZirType)]] = [[(root_val, root_ty)]];
+    initial .matched = false;
+    while choices.len > 0 && !matched;
+    match choices.pop() {
+      #empty -> {
+        choices' = [];
+      },
+      (rest_choices, work0) -> {
+        step = run_type_branch(work0, rest_choices);
+        (ok_b, next_choices) = step;
+        if ok_b {
+          matched' = true;
+        } else {
+          choices' = next_choices;
+        };
+      },
+    };
+  }.matched
+}
+
+/// Evaluates one branch worklist of `(LiveVal, ZirType)` obligations, pushing union alternatives onto
+/// [choices0].
+local run_type_branch(work0: [(LiveVal, ZirType)], choices0: [[(LiveVal, ZirType)]]) -> (
+  bool,
+  [[(LiveVal, ZirType)]],
+) {
+  st = loop {
+    initial work = work0;
+    initial .choices = choices0;
+    initial .ok = true;
+    initial .branched = false;
+    while work.len > 0 && ok && !branched;
+    match work.pop() {
+      #empty -> {
+        work' = [];
+      },
+      (rest, pair) -> {
+        (val, ty) = pair;
+        match ty {
+          #unknown -> {
+            work' = rest;
+          },
+          #state(_) -> {
+            work' = rest;
+          },
+          #union(alts) -> {
+            choices' = loop ai {
+              initial .cs = choices;
+              while ai < alts.len;
+              alt = alts[ai] else #outOfBounds -> #unknown;
+              cs' = cs.push(rest.push((val, alt)));
+            }.cs;
+            branched' = true;
+          },
+          _ -> match match_non_union_step(val, ty, rest) {
+            #none -> {
+              ok' = false;
+            },
+            next_w -> {
+              work' = next_w;
+            },
+          },
+        };
+      },
+    };
+  };
+  (st.ok && !st.branched, st.choices)
+}
+
+/// Matches a single non-union `(val, ty)` pair and pushes child obligations onto [rest], or returns `#none`.
+local match_non_union_step(val: LiveVal, ty: ZirType, rest: [(LiveVal, ZirType)]) -> [(LiveVal, ZirType)]
+  | #none = match val {
+  #vUnit -> if ty is #unit then rest else #none,
+  #vBool(_) -> if ty is #bool then rest else #none,
+  #vInt(_) -> if ty is #int then rest else #none,
+  #vRat(_) -> if ty is #rat then rest else #none,
+  #vF64(_) -> if ty is #f64 || ty is #f32 then rest else #none,
+  #vStr(_) -> if ty is #str then rest else #none,
+  #vBytes(_) -> if ty is #bytes then rest else #none,
+  #vClosure(_) -> match ty { #func(_, _) -> rest, _ -> #none },
+  #vAtom(av) -> match ty {
+    #atomAny -> rest,
+    #atomSym(exp) -> if exp.raw == av.name.raw then rest else #none,
+    _ -> #none,
+  },
+  #vTuple(xs) -> match ty {
+    #array(elem) -> loop i {
+      initial .w = rest;
+      while i < xs.len;
+      w' = w.push((xs[i] else #outOfBounds -> #vUnit, elem));
+    }.w,
+    #tuple(ts) -> if xs.len != ts.len { #none } else {
+      loop i {
+        initial .w = rest;
+        while i < xs.len;
+        w' = w.push((xs[i] else #outOfBounds -> #vUnit, ts[i] else #outOfBounds -> #unknown));
+      }.w
+    },
+    _ -> #none,
+  },
+  #vRecord(fs) -> match ty {
+    #record(ets) -> if fs.len != ets.len { #none } else {
+      def_f = LiveRecField(sym_raw: -1, val: #vUnit);
+      st = loop i {
+        initial .w = rest;
+        initial .ok = true;
+        while i < ets.len && ok;
+        match ets[i] {
+          #outOfBounds -> {
+            ok' = false;
+          },
+          rf -> {
+            hit = loop j {
+              initial .idx = -1;
+              while j < fs.len && idx < 0;
+              if (fs[j] else #outOfBounds -> def_f).sym_raw == rf.field.raw {
+                idx' = j;
+              };
+            }.idx;
+            if hit < 0 {
+              ok' = false;
+            } else {
+              fv = (fs[hit] else #outOfBounds -> def_f).val;
+              w' = w.push((fv, rf.ty));
+            };
+          },
+        };
+      };
+      if st.ok then st.w else #none
+    },
+    _ -> #none,
+  },
+};

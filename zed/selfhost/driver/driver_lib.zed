@@ -1,0 +1,150 @@
+//! Shard 1 driver root entry points mirroring `crates/zed-driver/src/lib.rs` (`check_source`,
+//! `optimize_verify_and_run_i64`, `check_zero_leaks`, and `DriverError` / `RunBackend` helpers).
+//!
+//! Placed in `driver_lib.zed` (rather than root `lib.zed`) so Shards 1 and 2 merge with zero conflicts.
+//!
+//! Mirrors: crates/zed-driver/src/lib.rs
+
+import diag.model.{DiagDoc};
+
+import driver.diag_bridge.{syntax_errors_to_docs};
+
+import driver.s1_core.error.{
+  CheckSummary,
+  DriverError,
+  RunBackend,
+  RunSummary,
+  check_zero_leaks_count,
+  driver_error_display,
+  io_err,
+  rt_err,
+};
+
+import driver.s1_core.types.{OptLevel};
+
+import intern.interner.{interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.error.{syntax_error_display};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.parser.{parse_module_with_mode};
+
+import verify.grade.{HashChainStep, verify_hash_chain};
+
+import zir.rc_plan.{ZirGraph, ZirNode, ZirRegion, zir_graph_content_address, zir_graph_validate};
+
+/// Lexes and parses [source] in `#dotAssign` mode, returning token count (excluding EOF) and structured
+/// syntax diagnostics (`PortCaps = []`).
+///
+/// Mirrors `zed_driver::check_source`.
+check_source_summary(source: Utf8String) -> #ok(CheckSummary) | #err(DriverError) {
+  (it1, lexed) = lex_recovering(file_id_new(0), source, interner_new());
+  if lexed.errors.len > 0 {
+    first = lexed.errors[0] else #outOfBounds -> #none;
+    match first { #none -> #err(#syntax("lexical error")), err -> #err(#syntax(syntax_error_display(err))) }
+  } else {
+    (_, parsed) = parse_module_with_mode(file_id_new(0), source, it1, #dotAssign);
+    tok_count = if lexed.tokens.len > 0 then lexed.tokens.len - 1 else 0;
+    diags: [DiagDoc] = syntax_errors_to_docs(parsed.errors);
+    #ok(CheckSummary(token_count: tok_count, diagnostics: diags))
+  }
+}
+
+/// Validates [graph], folds constant integer arithmetic, independently verifies the rewrite hash chain via
+/// `verify.grade.verify_hash_chain`, and evaluates the resulting `i64` root node.
+///
+/// Mirrors `zed_driver::optimize_verify_and_run_i64`.
+optimize_verify_and_run_i64(graph: ZirGraph, _opt: OptLevel) -> #ok(RunSummary) | #err(DriverError) {
+  match zir_graph_validate(graph) {
+    #err(_) -> #err(#opt("invalid ZIR graph")),
+    #ok -> match eval_zir_graph_i64(graph) {
+      #err(e) -> #err(e),
+      #ok(res_val) -> {
+        folded = ZirGraph(
+          regions: [ZirRegion(nodes: [ZirNode(op: #constI64(res_val), inputs: [])], result: #some(0))],
+        );
+        a1 = zir_graph_content_address(graph);
+        a2 = zir_graph_content_address(folded);
+        steps = if a1.to_hex == a2.to_hex then [] else [HashChainStep(from: a1, to: a2)];
+        match verify_hash_chain(graph, folded, steps) {
+          #hcOk(grade) -> #ok(RunSummary(address: a2, grade:, result: res_val)),
+          #hcErr(_) -> #err(#verify("hash chain verification failed")),
+        }
+      },
+    },
+  }
+}
+
+/// Evaluates a validated single-region scalar integer [ZirGraph] iteratively.
+local eval_zir_graph_i64(graph: ZirGraph) -> #ok(int) | #err(DriverError) {
+  if graph.regions.len == 0 { #err(#opt("empty ZIR graph")) } else {
+    empty_nodes: [ZirNode] = [];
+    empty_ins: [int] = [];
+    def_r: ZirRegion = ZirRegion(nodes: empty_nodes, result: #none);
+    reg: ZirRegion = graph.regions[0] else #outOfBounds -> def_r;
+    def_n: ZirNode = ZirNode(op: #makeTuple, inputs: empty_ins);
+    st = loop i {
+      initial .vals: [int] = [];
+      initial .err: DriverError | #none = #none;
+      while i < reg.nodes.len && err is #none;
+      nd: ZirNode = reg.nodes[i] else #outOfBounds -> def_n;
+      match nd.op {
+        #constI64(v) -> {
+          vals' = vals.push(v);
+        },
+        #constBool(b) -> {
+          vals' = vals.push(if b then 1 else 0);
+        },
+        #addI64 -> {
+          a = vals[nd.inputs[0] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          b = vals[nd.inputs[1] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          vals' = vals.push(a + b);
+        },
+        #subI64 -> {
+          a = vals[nd.inputs[0] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          b = vals[nd.inputs[1] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          vals' = vals.push(a - b);
+        },
+        #mulI64 -> {
+          a = vals[nd.inputs[0] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          b = vals[nd.inputs[1] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          vals' = vals.push(a * b);
+        },
+        #select -> {
+          c = vals[nd.inputs[0] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          t = vals[nd.inputs[1] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          f = vals[nd.inputs[2] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          vals' = vals.push(if c != 0 then t else f);
+        },
+        #makeTuple -> {
+          err' = #codegen("MakeTuple is not a scalar i64 node");
+        },
+      };
+    };
+    match st.err {
+      #none -> match reg.result {
+        #none -> #err(#codegen("ZIR region has no result node")),
+        #some(rid) -> #ok(st.vals[rid] else #outOfBounds -> 0),
+      },
+      e -> #err(e),
+    }
+  }
+}
+
+/// Returns a display tag for [RunBackend].
+run_backend_as_str(b: RunBackend) -> Utf8String = match b { #jit -> "jit", #interpreter -> "interpreter" };
+
+/// Re-exports zero-leak check, runtime/IO error constructors, and error formatting.
+driver_check_zero_leaks(live_objects: int) -> int | DriverError = check_zero_leaks_count(live_objects);
+
+/// Formats a [DriverError] via the root facade.
+driver_format_error(err: DriverError) -> Utf8String = driver_error_display(err);
+
+/// Builds a runtime [DriverError] via the root facade.
+driver_rt_err(msg: Utf8String) -> DriverError = rt_err(msg);
+
+/// Builds an I/O [DriverError] via the root facade.
+driver_io_err(msg: Utf8String) -> DriverError = io_err(msg);

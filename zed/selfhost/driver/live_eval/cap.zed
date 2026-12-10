@@ -1,0 +1,311 @@
+//! Explicit capability tokens (`EvalCap`, `LivePatchCap`), multi-axis [ReactivityProfile], [LiveTableConfig],
+//! [FnSlotId], [WxPageId], [ExecutionTier], [EpochPin], and fail-closed [LiveEvalError]
+//! (`design/05-08 §§1–2`, `design/05-07 §3.1`).
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/cap.rs
+
+import driver.s1_core.text.{dec_str, str_trim};
+
+import driver.s1_core.types.{InputTaint, OptLevel, StageLimits, default_stack_limit, stage_limits_default};
+
+/// Stable logical slot identifier in `LiveCodeTable`.
+///
+/// Mirrors `live_eval::FnSlotId`.
+struct FnSlotId { raw: int }
+
+/// Constructs a [FnSlotId].
+fn_slot_id(raw: int) -> FnSlotId = FnSlotId(raw:);
+
+/// Unique monotonic identifier assigned to each immutable W^X `WxCodePage`.
+///
+/// Mirrors `live_eval::WxPageId`.
+struct WxPageId { raw: int }
+
+/// Constructs a [WxPageId].
+wx_page_id(raw: int) -> WxPageId = WxPageId(raw:);
+
+/// Active execution tier for a function registered in `LiveCodeTable`.
+///
+/// Mirrors `live_eval::ExecutionTier`.
+type ExecutionTier = #interpretedZir | #nativeCodePage;
+
+/// Explicit QSBR epoch pin handle preventing premature reclamation of retired W^X code pages.
+///
+/// Mirrors `live_eval::EpochPin`.
+struct EpochPin { epoch: int }
+
+/// Named multi-axis reactivity tradeoff profile (`design/05-07 §3.1`, `05-08` Rule 2).
+///
+/// Mirrors `live_eval::ReactivityProfile`.
+type ReactivityProfile = #tiny | #balanced | #throughput | #playground;
+
+/// Returns the default break-even invocation threshold $N_{\text{jit}}^*$ for [p].
+///
+/// Mirrors `ReactivityProfile::default_jit_threshold`.
+profile_default_jit_threshold(p: ReactivityProfile) -> int = match p {
+  #tiny -> 32,
+  #balanced -> 8,
+  #throughput -> 2,
+  #playground -> 4,
+};
+
+/// Returns the profile-weighted native break-even invocation count.
+///
+/// Mirrors `ReactivityProfile::break_even_threshold`.
+profile_break_even_threshold(
+  p: ReactivityProfile,
+  codegen_cost: int,
+  interp_cost: int,
+  native_cost: int,
+) -> int {
+  if interp_cost <= native_cost { 9223372036854775807 } else {
+    weight = match p { #tiny -> 4, #balanced -> 2, #throughput -> 1, #playground -> 1 };
+    savings = interp_cost - native_cost;
+    weighted = codegen_cost * weight;
+    thresh = (weighted + savings - 1) div savings else #divByZero -> 1;
+    if thresh <= 0 then 1 else thresh
+  }
+}
+
+/// Returns the backend optimization level matched to [p].
+///
+/// Mirrors `ReactivityProfile::default_opt_level`.
+profile_default_opt_level(p: ReactivityProfile) -> OptLevel = match p {
+  #tiny -> #fast,
+  #playground -> #fast,
+  #balanced -> #speed,
+  #throughput -> #speed,
+};
+
+/// Configuration for `LiveCodeTable`.
+///
+/// Mirrors `live_eval::LiveTableConfig`.
+struct LiveTableConfig {
+  profile: ReactivityProfile,
+  jit_threshold_override: #none | #some(int),
+  opt_level: OptLevel,
+  enable_proof_opts: bool,
+  stack_limit: int,
+  eval_limits: StageLimits,
+}
+
+/// Constructs a [LiveTableConfig] derived from [profile].
+///
+/// Mirrors `LiveTableConfig::for_profile`.
+live_table_config_for_profile(profile: ReactivityProfile) -> LiveTableConfig = LiveTableConfig(
+  profile:,
+  jit_threshold_override: #none,
+  opt_level: profile_default_opt_level(profile),
+  enable_proof_opts: true,
+  stack_limit: default_stack_limit(),
+  eval_limits: stage_limits_default(),
+);
+
+/// Default balanced [LiveTableConfig].
+live_table_config_default() -> LiveTableConfig = live_table_config_for_profile(#balanced);
+
+/// Overrides the automatic native promotion threshold $N_{\text{jit}}^*$ on [cfg].
+live_table_config_with_jit_threshold(cfg: LiveTableConfig, threshold: int) -> LiveTableConfig {
+  t = if threshold <= 0 then 1 else threshold;
+  cfg with { jit_threshold_override = #some(t) }
+}
+
+/// Resolves the effective promotion threshold $N_{\text{jit}}^*$ for [cfg].
+live_table_config_effective_threshold(cfg: LiveTableConfig) -> int = match cfg.jit_threshold_override {
+  #some(t) -> if t > 0 then t else profile_default_jit_threshold(cfg.profile),
+  #none -> profile_default_jit_threshold(cfg.profile),
+};
+
+/// Payload for `#compileFailed` in [LiveEvalError].
+struct LiveCompileErr { error_count: int, rendered: Utf8String }
+
+/// Payload for `#arityMismatch` in [LiveEvalError].
+struct LiveArityErr { expected: int, got: int }
+
+/// Payload for `#staleHandle` in [LiveEvalError].
+struct LiveStaleErr { slot: FnSlotId, handle_version: int, current_version: int }
+
+/// Fail-closed error union for all Inverse-Futamura evaluation and live splicing APIs.
+///
+/// Mirrors `live_eval::LiveEvalError`.
+type LiveEvalError = #capDenied(Utf8String)
+  | #invalidZir(Utf8String)
+  | #compileFailed(LiveCompileErr)
+  | #fnRemoved(FnSlotId)
+  | #slotNotFound(FnSlotId)
+  | #arityMismatch(LiveArityErr)
+  | #evalLimitExceeded(Utf8String)
+  | #codegenFailed(Utf8String)
+  | #runtimeError(Utf8String)
+  | #heapLeak(int)
+  | #staleHandle(LiveStaleErr);
+
+/// Returns the canonical Zed failure atom tag for [err].
+///
+/// Mirrors `LiveEvalError::failure_atom`.
+live_eval_error_atom(err: LiveEvalError) -> Utf8String = match err {
+  #capDenied(_) -> "#capDenied",
+  #invalidZir(_) -> "#invalidZir",
+  #compileFailed(_) -> "#compileFailed",
+  #fnRemoved(_) -> "#fnRemoved",
+  #slotNotFound(_) -> "#fnNotFound",
+  #arityMismatch(_) -> "#arityMismatch",
+  #evalLimitExceeded(_) -> "#evalLimitExceeded",
+  #codegenFailed(_) -> "#codegenFailed",
+  #runtimeError(_) -> "#runtimeError",
+  #heapLeak(_) -> "#heapLeak",
+  #staleHandle(_) -> "#staleHandle",
+};
+
+/// Explicit capability token authorizing pure source/ZIR compilation and interpretation (`design/05-08`).
+///
+/// Mirrors `live_eval::EvalCap`.
+struct EvalCap {
+  grant_id: int,
+  issuer: Utf8String,
+  max_limits: StageLimits,
+  allowed_ports: Set(Utf8String),
+  allow_secret_access: bool,
+  source_taint: InputTaint,
+  revoked: bool,
+}
+
+/// Creates a clean, pure [EvalCap] with zero external port grants.
+///
+/// Mirrors `EvalCap::pure`.
+eval_cap_pure(grant_id: int, issuer: Utf8String) -> EvalCap = EvalCap(
+  grant_id:,
+  issuer:,
+  max_limits: stage_limits_default(),
+  allowed_ports: Set(),
+  allow_secret_access: false,
+  source_taint: #clean,
+  revoked: false,
+);
+
+/// Updates `max_limits` on [cap].
+eval_cap_with_limits(cap: EvalCap, limits: StageLimits) -> EvalCap = cap with { max_limits = limits };
+
+/// Grants access to a named external port on [cap].
+eval_cap_with_port(cap: EvalCap, port: Utf8String) -> EvalCap = cap with {
+  allowed_ports = cap.allowed_ports.insert(port),
+};
+
+/// Configures `#secret` / `@cryptosafe` execution access on [cap].
+eval_cap_with_secret_access(cap: EvalCap, allow: bool) -> EvalCap = cap with { allow_secret_access = allow };
+
+/// Sets security taint classification on [cap].
+eval_cap_with_source_taint(cap: EvalCap, taint: InputTaint) -> EvalCap = cap with { source_taint = taint };
+
+/// Permanently revokes [cap].
+eval_cap_revoke(cap: EvalCap) -> EvalCap = cap with { revoked = true };
+
+/// Checks that issuer string is non-empty and free of ASCII control bytes.
+local valid_issuer(issuer: Utf8String) -> bool {
+  if str_trim(issuer).byte_len == 0 { false } else {
+    bs = issuer.bytes();
+    loop i {
+      initial .ok = true;
+      while i < bs.len && ok;
+      b = bs[i] else #outOfBounds -> 0;
+      if b < 32 || b == 127 {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Validates that [cap] is active, well-formed, and covers [requested] limits.
+///
+/// Mirrors `EvalCap::validate`.
+eval_cap_validate(cap: EvalCap, requested: StageLimits) -> #ok | #err(LiveEvalError) {
+  if cap.revoked {
+    #err(#capDenied("EvalCap #" ++ dec_str(cap.grant_id) ++ " has been revoked"))
+  } else if !valid_issuer(cap.issuer) {
+    #err(#capDenied("EvalCap issuer must be non-empty without control bytes"))
+  } else if requested.work_limit <= 0 || requested.mem_limit_bytes <= 0 {
+    #err(#capDenied("requested StageLimits must be non-zero"))
+  } else if requested.work_limit > cap.max_limits.work_limit
+    || requested.mem_limit_bytes > cap.max_limits.mem_limit_bytes {
+    #err(#capDenied("requested StageLimits exceed EvalCap ceiling"))
+  } else { #ok }
+}
+
+/// Explicit capability token authorizing native W^X codegen and live `LiveCodeTable` splicing/mutation.
+///
+/// Mirrors `live_eval::LivePatchCap`.
+struct LivePatchCap {
+  grant_id: int,
+  issuer: Utf8String,
+  eval_cap: EvalCap,
+  allow_native_codegen: bool,
+  allow_table_mutation: bool,
+  revoked: bool,
+}
+
+/// Creates an active full [LivePatchCap] backed by a clean pure [EvalCap].
+///
+/// Mirrors `LivePatchCap::new`.
+live_patch_cap_new(grant_id: int, issuer: Utf8String) -> LivePatchCap = LivePatchCap(
+  grant_id:,
+  issuer:,
+  eval_cap: eval_cap_pure(grant_id, issuer),
+  allow_native_codegen: true,
+  allow_table_mutation: true,
+  revoked: false,
+);
+
+/// Replaces the embedded [EvalCap] on [cap].
+live_patch_cap_with_eval(cap: LivePatchCap, eval_cap: EvalCap) -> LivePatchCap = cap with {
+  eval_cap = eval_cap,
+};
+
+/// Enables or disables native W^X codegen authorization on [cap].
+live_patch_cap_with_native(cap: LivePatchCap, allow: bool) -> LivePatchCap = cap with {
+  allow_native_codegen = allow,
+};
+
+/// Enables or disables `LiveCodeTable` slot mutation authorization on [cap].
+live_patch_cap_with_mutation(cap: LivePatchCap, allow: bool) -> LivePatchCap = cap with {
+  allow_table_mutation = allow,
+};
+
+/// Permanently revokes [cap].
+live_patch_cap_revoke(cap: LivePatchCap) -> LivePatchCap = cap with { revoked = true };
+
+/// Checks base revocation and issuer invariants on [cap].
+local validate_patch_base(cap: LivePatchCap) -> #ok | #err(LiveEvalError) = if cap.revoked {
+  #err(#capDenied("LivePatchCap #" ++ dec_str(cap.grant_id) ++ " has been revoked"))
+} else if !valid_issuer(cap.issuer) {
+  #err(#capDenied("LivePatchCap issuer must be non-empty without control bytes"))
+} else { #ok };
+
+/// Verifies authority to compile ZIR into sealed W^X native pages.
+///
+/// Mirrors `LivePatchCap::validate_native`.
+live_patch_cap_validate_native(cap: LivePatchCap) -> #ok | #err(LiveEvalError) = match validate_patch_base(
+  cap,
+) {
+  #err(e) -> #err(e),
+  #ok -> match eval_cap_validate(cap.eval_cap, cap.eval_cap.max_limits) {
+    #err(e) -> #err(e),
+    #ok -> if !cap.allow_native_codegen then #err(
+      #capDenied("LivePatchCap does not grant native codegen authority"),
+    ) else #ok,
+  },
+};
+
+/// Verifies authority to mutate `LiveCodeTable` slots.
+///
+/// Mirrors `LivePatchCap::validate_table_mutation`.
+live_patch_cap_validate_mutation(cap: LivePatchCap) -> #ok | #err(LiveEvalError) = match validate_patch_base(
+  cap,
+) {
+  #err(e) -> #err(e),
+  #ok -> match eval_cap_validate(cap.eval_cap, cap.eval_cap.max_limits) {
+    #err(e) -> #err(e),
+    #ok -> if !cap.allow_table_mutation then #err(
+      #capDenied("LivePatchCap does not grant LiveCodeTable mutation authority"),
+    ) else #ok,
+  },
+};

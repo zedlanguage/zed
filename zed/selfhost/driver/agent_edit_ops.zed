@@ -1,0 +1,332 @@
+//! Span-planning helpers for `driver.agent_edit` (`replace-decl`, capture-safe `rename`, and UFCS/method
+//! `add-param` with resolved call-site updates).
+//!
+//! Mirrors: crates/zed-driver/src/agent_edit_ops.rs
+
+import driver.agent_ast_walk.{collect_decl_exprs_iter};
+
+import driver.agent_edit_param.{
+  EditPlanCtx,
+  ctx_selected_call_state,
+  find_ident_span_in,
+  find_method_def_ident_span,
+  select_decl_for_edit,
+};
+
+import driver.agent_edit_verify.{
+  RenameSite,
+  check_pre_rename_top_collision,
+  expr_ident_span_exact,
+  last_path_ident_span,
+};
+
+import driver.agent_handles.{DeclEntry, decl_entry_sentinel, unwrap_annotated};
+
+import driver.agent_query.{find_defs_by_name, resolution_matches_defs};
+
+import driver.s1_core.error.{DriverError, rt_err};
+
+import driver.s1_core.sort.{ByteEdit, push_valid_edit};
+
+import driver.s1_core.text.{
+  bytes_find_byte_from,
+  find_ident_offset,
+  is_valid_zed_ident,
+  str_slice_byte,
+  str_split_once,
+  str_trim,
+};
+
+import intern.interner.{interner_resolve_or_empty};
+
+import resolve.model.{Resolution};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_pat_span, arena_type_span};
+
+import syntax.ast.ids.{ExprId};
+
+/// Plans a single declaration-replacement byte edit for [selector].
+///
+/// Mirrors `agent_edit_ops::plan_replace_decl`.
+plan_replace_decl(decls: [DeclEntry], selector: Utf8String, body: Utf8String, source_len: int) -> #ok(
+  [ByteEdit],
+)
+  | #err(DriverError) = match select_decl_for_edit(decls, selector) {
+  #err(e) -> #err(e),
+  #ok(target) -> if target.span.is_synthetic || target.span.end.raw > source_len {
+    #err(rt_err("invalid span `" ++ selector ++ "`"))
+  } else {
+    trimmed = str_trim(body);
+    if trimmed.byte_len == 0 { #err(rt_err("replacement declaration body cannot be empty")) } else {
+      #ok([ByteEdit(start: target.span.start.raw, end: target.span.end.raw, replacement: trimmed)])
+    }
+  },
+};
+
+/// Plans capture-safe rename edits for [old] -> [new_name] across definitions, expressions, types, patterns,
+/// and punned method/record sites.
+///
+/// Mirrors `agent_edit_ops::plan_rename`.
+plan_rename(ctx: EditPlanCtx, old: Utf8String, new_name: Utf8String) -> #ok(([ByteEdit], [RenameSite]))
+  | #err(DriverError) = match validate_rename_names(old, new_name) {
+  #err(e) -> #err(e),
+  #ok(old_ident) -> {
+    targets = find_defs_by_name(ctx.defs, ctx.interner, old, ctx.source.byte_len);
+    if targets.len == 0 { #err(rt_err("symbol `" ++ old ++ "` not found in unit")) } else {
+      match check_pre_rename_top_collision(ctx.defs, ctx.interner, targets, old, new_name) {
+        #err(e) -> #err(e),
+        #ok -> {
+          s1 = collect_def_rename_edits(ctx, targets, old_ident, new_name, [], [], Set());
+          (ed1, st1, seen1) = s1;
+          s2 = collect_ref_rename_edits(ctx, targets, old_ident, new_name, ed1, st1, seen1);
+          (ed2, st2, _) = s2;
+          if ed2.len == 0 then #err(rt_err("no occurrences of `" ++ old ++ "`")) else #ok((ed2, st2))
+        },
+      }
+    }
+  },
+};
+
+/// Validates [old] (`ident` or `Type.method`) and [new_name] identifier syntax and distinctness.
+local validate_rename_names(old: Utf8String, new_name: Utf8String) -> #ok(Utf8String) | #err(DriverError) {
+  old_res: #ok(Utf8String) | #err(DriverError) = match str_split_once(old, ".") {
+    #none -> if is_valid_zed_ident(old) { #ok(old) } else {
+      #err(rt_err("invalid source name `" ++ old ++ "`"))
+    },
+    (recv, meth) -> if is_valid_zed_ident(recv) && is_valid_zed_ident(meth) then #ok(meth) else #err(
+      rt_err("invalid source name `" ++ old ++ "`"),
+    ),
+  };
+  match old_res {
+    #err(e) -> #err(e),
+    #ok(old_ident) -> if !is_valid_zed_ident(new_name) {
+      #err(rt_err("invalid target name `" ++ new_name ++ "`"))
+    } else if old_ident == new_name {
+      #err(rt_err("rename target `" ++ new_name ++ "` matches existing name"))
+    } else { #ok(old_ident) },
+  }
+}
+
+/// Collects definition-site rename edits for [targets].
+local collect_def_rename_edits(
+  ctx: EditPlanCtx,
+  targets: Set(int),
+  old_ident: Utf8String,
+  new_name: Utf8String,
+  edits0: [ByteEdit],
+  sites0: [RenameSite],
+  seen0: Set((int, int)),
+) -> ([ByteEdit], [RenameSite], Set((int, int))) {
+  st = loop i {
+    initial .edits = edits0;
+    initial .sites = sites0;
+    initial .seen = seen0;
+    while i < ctx.defs.len;
+    if targets.contains(i) {
+      (edits', sites', seen') = match ctx.defs[i] {
+        #outOfBounds -> (edits, sites, seen),
+        info -> {
+          sp_opt = match info.kind {
+            #dkMethod(_) -> find_method_def_ident_span(ctx.source, info.span, old_ident),
+            _ -> find_ident_span_in(ctx.source, info.span, old_ident),
+          };
+          match sp_opt {
+            #none -> (edits, sites, seen),
+            (s, e) -> if !seen.contains((s, e)) {
+              (
+                push_valid_edit(ctx.source, s, e, new_name, edits),
+                sites.push(RenameSite(start: s, end: e, is_def: true, is_pun: false)),
+                seen.insert((s, e)),
+              )
+            } else { (edits, sites, seen) },
+          }
+        },
+      };
+    };
+  };
+  (st.edits, st.sites, st.seen)
+}
+
+/// Collects expression, type, pattern, and receiver-method reference rename edits for [targets].
+local collect_ref_rename_edits(
+  ctx: EditPlanCtx,
+  targets: Set(int),
+  old_ident: Utf8String,
+  new_name: Utf8String,
+  edits0: [ByteEdit],
+  sites0: [RenameSite],
+  seen0: Set((int, int)),
+) -> ([ByteEdit], [RenameSite], Set((int, int))) {
+  st1 = loop eid {
+    initial .edits = edits0;
+    initial .sites = sites0;
+    initial .seen = seen0;
+    while eid < ctx.arena.exprs.len;
+    (edits', sites', seen') = match ctx.expr_res.get(eid) {
+      #notFound -> (edits, sites, seen),
+      res -> if expr_ref_matches_targets(ctx, eid, res, targets) {
+        match expr_ident_span_exact(ctx.source, ctx.arena, eid, ctx.interner, old_ident) {
+          #none -> (edits, sites, seen),
+          (s, e) -> if !seen.contains((s, e)) {
+            (
+              push_valid_edit(ctx.source, s, e, new_name, edits),
+              sites.push(RenameSite(start: s, end: e, is_def: false, is_pun: false)),
+              seen.insert((s, e)),
+            )
+          } else { (edits, sites, seen) },
+        }
+      } else { (edits, sites, seen) },
+    };
+  };
+  s_rec = collect_method_receiver_renames(ctx, targets, old_ident, new_name, st1.edits, st1.sites, st1.seen);
+  (ed_r, st_r, seen_r) = s_rec;
+  collect_type_pat_rename_edits(ctx, targets, old_ident, new_name, ed_r, st_r, seen_r)
+}
+
+/// Collects type and pattern reference rename edits.
+local collect_type_pat_rename_edits(
+  ctx: EditPlanCtx,
+  targets: Set(int),
+  old_ident: Utf8String,
+  new_name: Utf8String,
+  edits0: [ByteEdit],
+  sites0: [RenameSite],
+  seen0: Set((int, int)),
+) -> ([ByteEdit], [RenameSite], Set((int, int))) {
+  st1 = loop tid {
+    initial .edits = edits0;
+    initial .sites = sites0;
+    initial .seen = seen0;
+    while tid < ctx.arena.types.len;
+    (edits', sites', seen') = match ctx.type_res.get(tid) {
+      #notFound -> (edits, sites, seen),
+      res -> if resolution_matches_defs(res, ctx.overloads, targets) {
+        match arena_type_span(ctx.arena, tid) {
+          #none -> (edits, sites, seen),
+          sp -> match last_path_ident_span(ctx.source, sp.start.raw, sp.end.raw, old_ident) {
+            #none -> (edits, sites, seen),
+            (s, e) -> if !seen.contains((s, e)) {
+              (
+                push_valid_edit(ctx.source, s, e, new_name, edits),
+                sites.push(RenameSite(start: s, end: e, is_def: false, is_pun: false)),
+                seen.insert((s, e)),
+              )
+            } else { (edits, sites, seen) },
+          },
+        }
+      } else { (edits, sites, seen) },
+    };
+  };
+  st2 = loop pid {
+    initial .edits = st1.edits;
+    initial .sites = st1.sites;
+    initial .seen = st1.seen;
+    while pid < ctx.arena.pats.len;
+    (edits', sites', seen') = match ctx.pat_res.get(pid) {
+      #notFound -> (edits, sites, seen),
+      res -> if resolution_matches_defs(res, ctx.overloads, targets) {
+        match arena_pat_span(ctx.arena, pid) {
+          #none -> (edits, sites, seen),
+          sp -> match last_path_ident_span(ctx.source, sp.start.raw, sp.end.raw, old_ident) {
+            #none -> (edits, sites, seen),
+            (s, e) -> if !seen.contains((s, e)) {
+              (
+                push_valid_edit(ctx.source, s, e, new_name, edits),
+                sites.push(RenameSite(start: s, end: e, is_def: false, is_pun: false)),
+                seen.insert((s, e)),
+              )
+            } else { (edits, sites, seen) },
+          },
+        }
+      } else { (edits, sites, seen) },
+    };
+  };
+  (st2.edits, st2.sites, st2.seen)
+}
+
+/// Checks whether expression [eid] with resolution [res] refers to [targets].
+local expr_ref_matches_targets(ctx: EditPlanCtx, eid: ExprId, res: Resolution, targets: Set(int)) -> bool {
+  sel = ctx_selected_call_state(ctx, eid);
+  match arena_expr(ctx.arena, eid) {
+    #field(f) -> match ctx.expr_res.get(f.receiver) {
+      #resUnitQual(_) -> resolution_matches_defs(res, ctx.overloads, targets),
+      _ -> match sel { #localDef(id) -> targets.contains(id), _ -> false },
+    },
+    #safeField(f) -> match ctx.expr_res.get(f.receiver) {
+      #resUnitQual(_) -> resolution_matches_defs(res, ctx.overloads, targets),
+      _ -> match sel { #localDef(id) -> targets.contains(id), _ -> false },
+    },
+    _ -> match sel {
+      #localDef(id) -> targets.contains(id),
+      #externalDef -> false,
+      #unresolvedDef -> resolution_matches_defs(res, ctx.overloads, targets),
+    },
+  }
+}
+
+/// Renames method receiver prefixes (`OldType.m`) when renaming a struct or type alias.
+local collect_method_receiver_renames(
+  ctx: EditPlanCtx,
+  targets: Set(int),
+  old_ident: Utf8String,
+  new_name: Utf8String,
+  edits0: [ByteEdit],
+  sites0: [RenameSite],
+  seen0: Set((int, int)),
+) -> ([ByteEdit], [RenameSite], Set((int, int))) {
+  renaming_type = loop i {
+    initial .hit = false;
+    while i < ctx.defs.len && !hit;
+    if targets.contains(i) {
+      is_ty = match ctx.defs[i] {
+        #outOfBounds -> false,
+        info -> info.kind is #dkStruct || info.kind is #dkType,
+      };
+      if is_ty {
+        hit' = true;
+      };
+    };
+  }.hit;
+  if !renaming_type { (edits0, sites0, seen0) } else {
+    def_e = decl_entry_sentinel();
+    st = loop di {
+      initial .edits = edits0;
+      initial .sites = sites0;
+      initial .seen = seen0;
+      while di < ctx.decls.len;
+      d = ctx.decls[di] else #outOfBounds -> def_e;
+      inner = unwrap_annotated(ctx.arena, d.decl_id);
+      _exprs = collect_decl_exprs_iter(ctx.arena, d.decl_id);
+      (edits', sites', seen') = match arena_decl(ctx.arena, inner) {
+        #method(m) -> if interner_resolve_or_empty(ctx.interner, m.receiver) == old_ident {
+          match arena_decl_span(ctx.arena, inner) {
+            #none -> (edits, sites, seen),
+            sp -> {
+              slice = str_slice_byte(ctx.source, sp.start.raw, sp.end.raw);
+              dot = bytes_find_byte_from(slice.bytes(), 46, 0);
+              if dot > 0 {
+                head = str_slice_byte(slice, 0, dot);
+                match find_ident_offset(head, old_ident) {
+                  #none -> (edits, sites, seen),
+                  rel -> {
+                    s = sp.start.raw + rel;
+                    e = s + old_ident.byte_len;
+                    if !seen.contains((s, e)) {
+                      (
+                        push_valid_edit(ctx.source, s, e, new_name, edits),
+                        sites.push(RenameSite(start: s, end: e, is_def: false, is_pun: false)),
+                        seen.insert((s, e)),
+                      )
+                    } else { (edits, sites, seen) }
+                  },
+                }
+              } else { (edits, sites, seen) }
+            },
+          }
+        } else { (edits, sites, seen) },
+        _ -> (edits, sites, seen),
+      };
+    };
+    (st.edits, st.sites, st.seen)
+  }
+}

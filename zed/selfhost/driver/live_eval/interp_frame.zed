@@ -1,0 +1,295 @@
+//! Iterative frame-stack management, lexical value lookup, parent output binding, and control continuation
+//! completion backing `driver.live_eval.interp`.
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/interp.rs
+
+import driver.live_eval.cap.{LiveEvalError};
+
+import driver.live_eval.interp_cast_str.{LiveVal};
+
+import driver.live_eval.interp_ctrl.{
+  FrameKind,
+  InterpFrame,
+  ParBoolState,
+  bind_all_outs,
+  bind_first_out,
+  find_else_handler,
+  par_bool_absorbing,
+};
+
+import driver.live_eval.interp_prim.{estimate_live_val_bytes};
+
+import driver.s1_core.text.{dec_str};
+
+import driver.s1_core.types.{StageLimits};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Mutable-by-value state of the iterative ZIR virtual machine.
+struct VmState { stack: [InterpFrame], call_depth: int, work_used: int, mem_used: int, final_val: LiveVal }
+
+/// Pushes a new activation frame for [region] with parameter bindings [args], charging work and memory.
+vm_push_frame(
+  module: ZirModule,
+  vm: VmState,
+  limits: StageLimits,
+  region: RegionId,
+  args: [LiveVal],
+  kind: FrameKind,
+  is_call: bool,
+) -> #ok(VmState) | #err(LiveEvalError) {
+  if region < 0 || region >= module.regions.len {
+    #err(#invalidZir("missing region r" ++ dec_str(region)))
+  } else {
+    nw = vm.work_used + 1;
+    if nw > limits.work_limit {
+      #err(#evalLimitExceeded("work limit " ++ dec_str(limits.work_limit) ++ " exceeded"))
+    } else {
+      fbytes = loop i {
+        initial .tot = 64;
+        while i < args.len;
+        tot' = tot + estimate_live_val_bytes(args[i] else #outOfBounds -> #vUnit);
+      }.tot;
+      nm = vm.mem_used + fbytes;
+      if nm > limits.mem_limit_bytes {
+        #err(#evalLimitExceeded("memory limit " ++ dec_str(limits.mem_limit_bytes) ++ " bytes exceeded"))
+      } else {
+        empty_ints: [int] = [];
+        def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+        reg: Region = module.regions[region] else #outOfBounds -> def_r;
+        n = if reg.params.len < args.len then reg.params.len else args.len;
+        locs = loop i {
+          initial .m: int ->? LiveVal = Map();
+          while i < n;
+          pvid = reg.params[i] else #outOfBounds -> 0;
+          m' = m.set(pvid, args[i] else #outOfBounds -> #vUnit);
+        }.m;
+        fr = InterpFrame(region:, cursor: 0, locals: locs, kind:, is_call:, charged: fbytes);
+        cd = if is_call then vm.call_depth + 1 else vm.call_depth;
+        #ok(vm with { stack = vm.stack.push(fr), call_depth = cd, work_used = nw, mem_used = nm })
+      }
+    }
+  }
+}
+
+/// Charges value bytes to `(vm, fr)` and binds `outs[0] = val`.
+charge_and_bind(vm: VmState, limits: StageLimits, fr: InterpFrame, outs: [ValueId], val: LiveVal) -> #ok(
+  VmState,
+)
+  | #err(LiveEvalError) {
+  bytes = estimate_live_val_bytes(val);
+  nm = vm.mem_used + bytes;
+  if nm > limits.mem_limit_bytes {
+    #err(#evalLimitExceeded("memory limit " ++ dec_str(limits.mem_limit_bytes) ++ " bytes exceeded"))
+  } else {
+    fr1 = fr with { locals = bind_first_out(fr.locals, outs, val), charged = fr.charged + bytes };
+    #ok(vm with { stack = vm.stack.push(fr1), mem_used = nm })
+  }
+}
+
+/// Finishes an exited frame according to its [FrameKind].
+vm_finish_frame(
+  module: ZirModule,
+  limits: StageLimits,
+  vm: VmState,
+  kind: FrameKind,
+  results: [LiveVal],
+) -> #ok(VmState) | #err(LiveEvalError) = match kind {
+  #root -> {
+    fv = if results.len > 0 then (results[0] else #outOfBounds -> #vUnit) else #vUnit;
+    #ok(vm with { final_val = fv })
+  },
+  #writeOutputs(parent_outs) -> bind_parent_outs(vm, limits, parent_outs, results),
+  #thetaStep(body, parent_outs) -> if results.len == 0 {
+    #err(#invalidZir("Theta body yielded empty result tuple"))
+  } else {
+    cond = results[0] else #outOfBounds -> #vUnit;
+    next_carried = results.slice(1, results.len);
+    match cond {
+      #vAtom(_) -> bind_parent_all_outs(vm, limits, parent_outs, cond),
+      #vBool(true) -> vm_push_frame(
+        module,
+        vm,
+        limits,
+        body,
+        next_carried,
+        #thetaStep(body, parent_outs),
+        false,
+      ),
+      #vBool(false) -> bind_parent_outs(vm, limits, parent_outs, next_carried),
+      _ -> #err(#runtimeError("Theta condition was neither bool nor failure atom")),
+    }
+  },
+  #elseBody(arms, def_arm, fwd, parent_outs) -> match results[0] {
+    #vAtom(av) -> match find_else_handler(arms, def_arm, av.name.raw) {
+      #none -> bind_parent_outs(vm, limits, parent_outs, results),
+      #some(hrid) -> vm_push_frame(
+        module,
+        vm,
+        limits,
+        hrid,
+        [#vAtom(av)].concat(fwd),
+        #writeOutputs(parent_outs),
+        false,
+      ),
+    },
+    _ -> bind_parent_outs(vm, limits, parent_outs, results),
+  },
+  #parBoolStep(st) -> vm_finish_par_bool(module, limits, vm, st, results),
+};
+
+/// Advances flat N-ary `#parBool` evaluation across branch results.
+local vm_finish_par_bool(
+  module: ZirModule,
+  limits: StageLimits,
+  vm: VmState,
+  st: ParBoolState,
+  results: [LiveVal],
+) -> #ok(VmState) | #err(LiveEvalError) {
+  if results.len == 0 { #err(#invalidZir("ParBool branch produced no result")) } else {
+    val = results[0] else #outOfBounds -> #vUnit;
+    absorbing = par_bool_absorbing(st.op);
+    match val {
+      #vBool(b) -> {
+        acc2 = match st.op { #and -> st.acc_bool && b, #or -> st.acc_bool || b };
+        if !st.full_scan && b == absorbing {
+          bind_parent_outs(vm, limits, st.parent_outs, [#vBool(absorbing)])
+        } else { advance_par_bool(module, limits, vm, st with { acc_bool = acc2 }) }
+      },
+      #vAtom(_) -> if !st.full_scan { bind_parent_outs(vm, limits, st.parent_outs, [val]) } else {
+        fa2: #none | #some(LiveVal) = match st.first_atom { #none -> #some(val), x -> x };
+        advance_par_bool(module, limits, vm, st with { first_atom = fa2 })
+      },
+      _ -> #err(#runtimeError("ParBool branch returned non-bool non-atom value")),
+    }
+  }
+}
+
+/// Pushes the next `#parBool` branch or completes with the accumulated result.
+local advance_par_bool(module: ZirModule, limits: StageLimits, vm: VmState, st: ParBoolState) -> #ok(VmState)
+  | #err(LiveEvalError) = if st.next_idx < st.branches.len {
+  nxt_br = st.branches[st.next_idx] else #outOfBounds -> 0;
+  vm_push_frame(
+    module,
+    vm,
+    limits,
+    nxt_br,
+    st.fwd,
+    #parBoolStep(st with { next_idx = st.next_idx + 1 }),
+    false,
+  )
+} else {
+  out = match st.first_atom { #none -> #vBool(st.acc_bool), #some(a) -> a };
+  bind_parent_outs(vm, limits, st.parent_outs, [out])
+};
+
+/// Looks up [vid] in [fr.locals] or enclosing non-call lexical ancestor frames on [stack].
+lookup_val(stack: [InterpFrame], fr: InterpFrame, vid: ValueId) -> #ok(LiveVal) | #err(LiveEvalError) {
+  if fr.locals.contains(vid) { #ok(fr.locals.get(vid) else #notFound -> #vUnit) } else if fr.is_call {
+    #err(#invalidZir("unbound SSA value v" ++ dec_str(vid)))
+  } else {
+    st = loop {
+      initial i = stack.len - 1;
+      initial .found: #none | #some(LiveVal) = #none;
+      initial stop = false;
+      while !stop && i >= 0;
+      match stack[i] {
+        #outOfBounds -> {
+          stop' = true;
+        },
+        anc -> if anc.locals.contains(vid) {
+          found' = #some(anc.locals.get(vid) else #notFound -> #vUnit);
+          stop' = true;
+        } else if anc.is_call {
+          stop' = true;
+        } else {
+          i' = i - 1;
+        },
+      };
+    };
+    match st.found { #none -> #err(#invalidZir("unbound SSA value v" ++ dec_str(vid))), #some(v) -> #ok(v) }
+  }
+}
+
+/// Resolves all [ids] in [fr] / [stack].
+collect_vals(stack: [InterpFrame], fr: InterpFrame, ids: [ValueId]) -> #ok([LiveVal]) | #err(LiveEvalError) {
+  st = loop i {
+    initial .out: [LiveVal] = [];
+    initial .err: LiveEvalError | #none = #none;
+    while i < ids.len && err is #none;
+    match lookup_val(stack, fr, ids[i] else #outOfBounds -> -1) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(v) -> {
+        out' = out.push(v);
+      },
+    };
+  };
+  match st.err { #none -> #ok(st.out), e -> #err(e) }
+}
+
+/// Collects region result values for exiting frame [fr].
+collect_region_results(module: ZirModule, stack: [InterpFrame], fr: InterpFrame) -> #ok([LiveVal])
+  | #err(LiveEvalError) {
+  if fr.region < 0 || fr.region >= module.regions.len { #ok([]) } else {
+    def_r = Region(kind: #function, params: [], nodes: [], results: []);
+    reg = module.regions[fr.region] else #outOfBounds -> def_r;
+    collect_vals(stack, fr, reg.results)
+  }
+}
+
+/// Binds zipped `(parent_outs, results)` into the parent frame on top of `vm.stack`.
+local bind_parent_outs(vm: VmState, limits: StageLimits, parent_outs: [ValueId], results: [LiveVal]) -> #ok(
+  VmState,
+)
+  | #err(LiveEvalError) {
+  n = if parent_outs.len < results.len then parent_outs.len else results.len;
+  added = loop i {
+    initial .b = 0;
+    while i < n;
+    b' = b + estimate_live_val_bytes(results[i] else #outOfBounds -> #vUnit);
+  }.b;
+  nm = vm.mem_used + added;
+  if nm > limits.mem_limit_bytes {
+    #err(#evalLimitExceeded("memory limit " ++ dec_str(limits.mem_limit_bytes) ++ " bytes exceeded"))
+  } else {
+    match vm.stack.pop() {
+      #empty -> #ok(vm with { mem_used = nm }),
+      (rest, par) -> {
+        locs = loop i {
+          initial .m = par.locals;
+          while i < n;
+          m' = m.set(parent_outs[i] else #outOfBounds -> 0, results[i] else #outOfBounds -> #vUnit);
+        }.m;
+        par1 = par with { locals = locs, charged = par.charged + added };
+        #ok(vm with { stack = rest.push(par1), mem_used = nm })
+      },
+    }
+  }
+}
+
+/// Binds every handle in [parent_outs] to [val] inside the parent frame.
+local bind_parent_all_outs(vm: VmState, limits: StageLimits, parent_outs: [ValueId], val: LiveVal) -> #ok(
+  VmState,
+)
+  | #err(LiveEvalError) {
+  added = estimate_live_val_bytes(val) * parent_outs.len;
+  nm = vm.mem_used + added;
+  if nm > limits.mem_limit_bytes {
+    #err(#evalLimitExceeded("memory limit " ++ dec_str(limits.mem_limit_bytes) ++ " bytes exceeded"))
+  } else {
+    match vm.stack.pop() {
+      #empty -> #ok(vm with { mem_used = nm }),
+      (rest, par) -> {
+        par1 = par with {
+          locals = bind_all_outs(par.locals, parent_outs, val),
+          charged = par.charged + added,
+        };
+        #ok(vm with { stack = rest.push(par1), mem_used = nm })
+      },
+    }
+  }
+}

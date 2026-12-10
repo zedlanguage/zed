@@ -1,0 +1,158 @@
+//! Structured `ZedDoc` format, CommonMark + offline LaTeX-to-MathML renderer, checked cross-link resolver,
+//! and whole-codebase deterministic static HTML documentation site compiler (`zedc doc`, `R9-04c`).
+//!
+//! Mirrors: crates/zed-driver/src/doc_site.rs
+
+import driver.doc_site.discover.{DiscoveredSource, discover_doc_sources_mem};
+
+import driver.doc_site.extract.{DocModule, DocSiteConfig, doc_module_sentinel, extract_doc_module_source};
+
+import driver.doc_site.links.{LinkIndex, link_index_build};
+
+import driver.doc_site.render.{DocBuildReport, build_doc_site_in_memory};
+
+import driver.doc_site.verify.{DocTestReport, verify_doc_modules_static};
+
+import driver.s1_core.error.{DriverError};
+
+import driver.s1_core.text.{str_cmp};
+
+/// Complete extracted documentation workspace with pre-built `O(1)` cross-link index.
+///
+/// Mirrors `doc_site::DocWorkspace`.
+struct DocWorkspace { modules: [DocModule], index: LinkIndex }
+
+/// Builds a [DocWorkspace] from an already-extracted array of [DocModule]s sorted by
+/// `(pkg, mod_path, rel_path)`.
+///
+/// Mirrors `DocWorkspace::from_modules`.
+doc_workspace_from_modules(modules: [DocModule]) -> DocWorkspace {
+  sorted = sort_doc_modules(modules);
+  DocWorkspace(modules: sorted, index: link_index_build(sorted))
+}
+
+/// Returns total number of documented declarations across all modules in [ws].
+///
+/// Mirrors `DocWorkspace::total_items`.
+doc_workspace_total_items(ws: DocWorkspace) -> int {
+  def_m = doc_module_sentinel();
+  loop i {
+    initial .tot = 0;
+    while i < ws.modules.len;
+    tot' = tot + (ws.modules[i] else #outOfBounds -> def_m).items.len;
+  }.tot
+}
+
+/// Discovers and extracts a complete [DocWorkspace] from an in-memory file tree (`PortCaps = []`).
+///
+/// Mirrors `doc_site::extract_doc_workspace`.
+extract_doc_workspace_mem(
+  root_name: Utf8String,
+  file_paths: [Utf8String],
+  file_contents: Map(Utf8String, Utf8String),
+  config: DocSiteConfig,
+) -> #ok(DocWorkspace) | #err(DriverError) {
+  sources = discover_doc_sources_mem(root_name, file_paths, file_contents);
+  def_d = DiscoveredSource(pkg: "", mod_path: "", rel_path: "", source: "");
+  st = loop i {
+    initial .mods: [DocModule] = [];
+    initial .err: DriverError | #none = #none;
+    while i < sources.len && err is #none;
+    s = sources[i] else #outOfBounds -> def_d;
+    match extract_doc_module_source(s.pkg, s.mod_path, s.rel_path, s.source, config) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(m) -> {
+        mods' = mods.push(m);
+      },
+    };
+  };
+  match st.err { #none -> #ok(doc_workspace_from_modules(st.mods)), e -> #err(e) }
+}
+
+/// Discovers, extracts, and renders a complete deterministic static HTML documentation site in memory.
+///
+/// Mirrors `doc_site::build_doc_site`.
+build_doc_site_mem(
+  root_name: Utf8String,
+  file_paths: [Utf8String],
+  file_contents: Map(Utf8String, Utf8String),
+  out_dir: Utf8String,
+  config: DocSiteConfig,
+) -> #ok(DocBuildReport) | #err(DriverError) = match extract_doc_workspace_mem(
+  root_name,
+  file_paths,
+  file_contents,
+  config,
+) {
+  #err(e) -> #err(e),
+  #ok(ws) -> build_doc_site_in_memory(ws.modules, ws.index, out_dir, config),
+};
+
+/// Verifies cross-links, sections, directives, and code fences on [ws].
+///
+/// Mirrors `doc_site::verify_doc_workspace`.
+verify_doc_workspace_mem(ws: DocWorkspace, config: DocSiteConfig) -> DocTestReport {
+  verify_doc_modules_static(ws.modules, ws.index, config.syntax_mode)
+}
+
+/// Compares two [DocModule] records by `(pkg, mod_path, rel_path)`.
+local doc_mod_le(a: DocModule, b: DocModule) -> bool {
+  c1 = str_cmp(a.pkg, b.pkg);
+  if c1 != 0 { c1 < 0 } else {
+    c2 = str_cmp(a.mod_path, b.mod_path);
+    if c2 != 0 then c2 < 0 else str_cmp(a.rel_path, b.rel_path) <= 0
+  }
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort for [DocModule].
+local sort_doc_modules(xs: [DocModule]) -> [DocModule] {
+  n = xs.len;
+  def_m = doc_module_sentinel();
+  if n <= 1 { xs } else {
+    loop {
+      initial cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [DocModule] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        a = cur.slice(lo, mid);
+        b = cur.slice(mid, hi);
+        merged = loop {
+          initial i = 0;
+          initial j = 0;
+          initial out: [DocModule] = [];
+          while i < a.len || j < b.len;
+          if i >= a.len {
+            out' = out.push(b[j] else #outOfBounds -> def_m);
+            j' = j + 1;
+          } else if j >= b.len {
+            out' = out.push(a[i] else #outOfBounds -> def_m);
+            i' = i + 1;
+          } else {
+            ae = a[i] else #outOfBounds -> def_m;
+            be = b[j] else #outOfBounds -> def_m;
+            if doc_mod_le(ae, be) {
+              out' = out.push(ae);
+              i' = i + 1;
+            } else {
+              out' = out.push(be);
+              j' = j + 1;
+            };
+          };
+          out
+        };
+        acc' = acc.concat(merged);
+        lo' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+      cur
+    }
+  }
+}

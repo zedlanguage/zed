@@ -1,0 +1,391 @@
+//! Sibling-unit edit planners backing package-wide `--rename` and `--add-param` in `driver.agent_edit_ws`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_edit_sib.rs
+
+import driver.agent_ast_walk.{collect_decl_exprs_iter};
+
+import driver.agent_edit_param.{find_closing_paren};
+
+import driver.agent_edit_sel.{
+  OrigDefSpan,
+  build_callee_call_spans,
+  collect_target_spans,
+  filter_targets_by_span,
+  find_exported_unit_defs,
+  spans_match_orig,
+  ws_res_matches,
+};
+
+import driver.agent_edit_verify.{expr_ident_span_exact, last_path_ident_span};
+
+import driver.agent_handles.{unwrap_annotated};
+
+import driver.s1_core.error.{DriverError, rt_err};
+
+import driver.s1_core.sort.{ByteEdit, push_valid_edit};
+
+import driver.s1_core.text.{
+  bytes_find_byte_from,
+  find_ident_offset,
+  str_join,
+  str_slice_byte,
+  str_split_once,
+  str_trim,
+};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.model.{DefInfo, OverloadSet, Resolution, UnitId};
+
+import span.types.{FileId, Span};
+
+import syntax.ast.{
+  AstArena,
+  arena_decl,
+  arena_decl_span,
+  arena_expr,
+  arena_expr_span,
+  arena_pat_span,
+  arena_type_span,
+};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Pre-resolved sibling-unit planning context (`PortCaps = []`).
+struct SiblingPlanCtx {
+  sib_source: Utf8String,
+  sib_arena: AstArena,
+  sib_top_decls: [DeclId],
+  expr_res: int ->? Resolution,
+  type_res: int ->? Resolution,
+  pat_res: int ->? Resolution,
+  defs: [DefInfo],
+  overloads: [OverloadSet],
+  interner: StringInterner,
+  target_uid: UnitId,
+  target_fid: FileId,
+  selected_map: Map((int, int), OrigDefSpan | #none),
+}
+
+/// Plans rename edits inside one sibling unit importing [target_dotted].
+///
+/// Mirrors `agent_edit_sib::plan_sibling_rename`.
+plan_sibling_rename(
+  sctx: SiblingPlanCtx,
+  target_dotted: Utf8String,
+  old: Utf8String,
+  new_name: Utf8String,
+) -> [ByteEdit] {
+  targets = find_exported_unit_defs(sctx.defs, sctx.interner, sctx.target_uid, old);
+  if targets.len == 0 { [] } else {
+    old_ident = match str_split_once(old, ".") { #none -> old, (_, m) -> m };
+    target_spans = collect_target_spans(sctx.defs, sctx.target_fid, targets);
+    callee_spans = build_callee_call_spans(sctx.sib_arena);
+    s1 = collect_selective_import_renames(sctx, target_dotted, old_ident, new_name, [], Set());
+    (ed1, seen1) = s1;
+    collect_sibling_ref_renames(sctx, targets, target_spans, callee_spans, old_ident, new_name, ed1, seen1)
+  }
+}
+
+/// Plans `--add-param` call-site default insertions inside one sibling unit importing [target_dotted].
+///
+/// Mirrors `agent_edit_sib::plan_sibling_add_param`.
+plan_sibling_add_param(
+  sctx: SiblingPlanCtx,
+  func_name: Utf8String,
+  target_decl_span: (int, int) | #none,
+  default_expr: Utf8String,
+) -> #ok([ByteEdit]) | #err(DriverError) {
+  targets0 = find_exported_unit_defs(sctx.defs, sctx.interner, sctx.target_uid, func_name);
+  targets = match target_decl_span {
+    #none -> targets0,
+    (ds, de) -> filter_targets_by_span(targets0, sctx.defs, sctx.target_fid, ds, de),
+  };
+  if targets.len == 0 { #ok([]) } else {
+    target_spans = collect_target_spans(sctx.defs, sctx.target_fid, targets);
+    trimmed = str_trim(default_expr);
+    st = loop di {
+      initial .edits: [ByteEdit] = [];
+      initial .err: DriverError | #none = #none;
+      while di < sctx.sib_top_decls.len && err is #none;
+      raw_id = sctx.sib_top_decls[di] else #outOfBounds -> 0;
+      exprs = collect_decl_exprs_iter(sctx.sib_arena, raw_id);
+      est = loop ei {
+        initial .cur = edits;
+        initial .eerr: DriverError | #none = #none;
+        while ei < exprs.len && eerr is #none;
+        eid = exprs[ei] else #outOfBounds -> 0;
+        match plan_sib_call_default(sctx, targets, target_spans, eid, trimmed, cur) {
+          #err(e) -> {
+            eerr' = e;
+          },
+          #ok(next_ed) -> {
+            cur' = next_ed;
+          },
+        };
+      };
+      edits' = est.cur;
+      err' = est.eerr;
+    };
+    match st.err { #none -> #ok(st.edits), e -> #err(e) }
+  }
+}
+
+/// Checks if `sctx.selected_map[key]` matches any span in [target_spans].
+local selected_matches_targets(sctx: SiblingPlanCtx, target_spans: [OrigDefSpan], key: (int, int)) -> bool
+  | #none = match sctx.selected_map.get(key) {
+  #notFound -> #none,
+  #none -> false,
+  sel -> loop i {
+    initial .hit = false;
+    while i < target_spans.len && !hit;
+    is_hit = match target_spans[i] { #outOfBounds -> false, t -> spans_match_orig(sel, t) };
+    if is_hit {
+      hit' = true;
+    };
+  }.hit,
+};
+
+/// Rewrites selective import list items matching [old_ident] for [target_dotted].
+local collect_selective_import_renames(
+  sctx: SiblingPlanCtx,
+  target_dotted: Utf8String,
+  old_ident: Utf8String,
+  new_name: Utf8String,
+  edits0: [ByteEdit],
+  seen0: Set((int, int)),
+) -> ([ByteEdit], Set((int, int))) {
+  st = loop di {
+    initial .edits = edits0;
+    initial .seen = seen0;
+    while di < sctx.sib_top_decls.len;
+    raw_id = sctx.sib_top_decls[di] else #outOfBounds -> 0;
+    id = unwrap_annotated(sctx.sib_arena, raw_id);
+    (edits', seen') = match arena_decl(sctx.sib_arena, id) {
+      #import(imp) -> match imp.kind {
+        #selective(sel) -> {
+          segs = loop k {
+            initial .ps: [Utf8String] = [];
+            while k < imp.path.len;
+            sym = imp.path[k] else #outOfBounds -> SymId(raw: 0);
+            ps' = ps.push(interner_resolve_or_empty(sctx.interner, sym));
+          }.ps;
+          has_name = loop k {
+            initial .ok = false;
+            while k < sel.names.len && !ok;
+            sym = sel.names[k] else #outOfBounds -> SymId(raw: 0);
+            if interner_resolve_or_empty(sctx.interner, sym) == old_ident {
+              ok' = true;
+            };
+          }.ok;
+          if str_join(segs, ".") == target_dotted && has_name {
+            match arena_decl_span(sctx.sib_arena, id) {
+              #none -> (edits, seen),
+              sp -> {
+                sl = str_slice_byte(sctx.sib_source, sp.start.raw, sp.end.raw);
+                br = bytes_find_byte_from(sl.bytes(), 123, 0);
+                if br >= 0 {
+                  tail = str_slice_byte(sl, br, sl.byte_len);
+                  match find_ident_offset(tail, old_ident) {
+                    #none -> (edits, seen),
+                    rel -> {
+                      s = sp.start.raw + br + rel;
+                      e = s + old_ident.byte_len;
+                      if !seen.contains((s, e)) {
+                        (push_valid_edit(sctx.sib_source, s, e, new_name, edits), seen.insert((s, e)))
+                      } else { (edits, seen) }
+                    },
+                  }
+                } else { (edits, seen) }
+              },
+            }
+          } else { (edits, seen) }
+        },
+        _ -> (edits, seen),
+      },
+      _ -> (edits, seen),
+    };
+  };
+  (st.edits, st.seen)
+}
+
+/// Rewrites expression, type, and pattern references in the sibling unit targeting [targets].
+local collect_sibling_ref_renames(
+  sctx: SiblingPlanCtx,
+  targets: Set(int),
+  target_spans: [OrigDefSpan],
+  callee_spans: Map(int, (int, int)),
+  old_ident: Utf8String,
+  new_name: Utf8String,
+  edits0: [ByteEdit],
+  seen0: Set((int, int)),
+) -> [ByteEdit] {
+  st1 = loop eid {
+    initial .edits = edits0;
+    initial .seen = seen0;
+    while eid < sctx.sib_arena.exprs.len;
+    (edits', seen') = match sctx.expr_res.get(eid) {
+      #notFound -> (edits, seen),
+      res -> if sib_expr_targets(sctx, targets, target_spans, callee_spans, eid, res) {
+        match expr_ident_span_exact(sctx.sib_source, sctx.sib_arena, eid, sctx.interner, old_ident) {
+          #none -> (edits, seen),
+          (s, e) -> if !seen.contains((s, e)) {
+            (push_valid_edit(sctx.sib_source, s, e, new_name, edits), seen.insert((s, e)))
+          } else { (edits, seen) },
+        }
+      } else { (edits, seen) },
+    };
+  };
+  st2 = loop tid {
+    initial .edits = st1.edits;
+    initial .seen = st1.seen;
+    while tid < sctx.sib_arena.types.len;
+    (edits', seen') = match sctx.type_res.get(tid) {
+      #notFound -> (edits, seen),
+      res -> if ws_res_matches(res, sctx.overloads, targets) {
+        match arena_type_span(sctx.sib_arena, tid) {
+          #none -> (edits, seen),
+          sp -> match last_path_ident_span(sctx.sib_source, sp.start.raw, sp.end.raw, old_ident) {
+            #none -> (edits, seen),
+            (s, e) -> if !seen.contains((s, e)) {
+              (push_valid_edit(sctx.sib_source, s, e, new_name, edits), seen.insert((s, e)))
+            } else { (edits, seen) },
+          },
+        }
+      } else { (edits, seen) },
+    };
+  };
+  loop pid {
+    initial .edits = st2.edits;
+    initial .seen = st2.seen;
+    while pid < sctx.sib_arena.pats.len;
+    (edits', seen') = match sctx.pat_res.get(pid) {
+      #notFound -> (edits, seen),
+      res -> if ws_res_matches(res, sctx.overloads, targets) {
+        match arena_pat_span(sctx.sib_arena, pid) {
+          #none -> (edits, seen),
+          sp -> match last_path_ident_span(sctx.sib_source, sp.start.raw, sp.end.raw, old_ident) {
+            #none -> (edits, seen),
+            (s, e) -> if !seen.contains((s, e)) {
+              (push_valid_edit(sctx.sib_source, s, e, new_name, edits), seen.insert((s, e)))
+            } else { (edits, seen) },
+          },
+        }
+      } else { (edits, seen) },
+    };
+  }.edits
+}
+
+/// Checks whether sibling expression [eid] refers to [targets].
+local sib_expr_targets(
+  sctx: SiblingPlanCtx,
+  targets: Set(int),
+  target_spans: [OrigDefSpan],
+  callee_spans: Map(int, (int, int)),
+  eid: ExprId,
+  res: Resolution,
+) -> bool {
+  key: (int, int) | #none = match callee_spans.get(eid) {
+    #notFound -> match arena_expr_span(sctx.sib_arena, eid) {
+      #none -> #none,
+      sp -> (sp.start.raw, sp.end.raw),
+    },
+    k -> k,
+  };
+  match arena_expr(sctx.sib_arena, eid) {
+    #field(f) -> check_sib_field_target(sctx, targets, target_spans, f.receiver, key, res),
+    #safeField(f) -> check_sib_field_target(sctx, targets, target_spans, f.receiver, key, res),
+    _ -> match key {
+      #none -> ws_res_matches(res, sctx.overloads, targets),
+      k -> match selected_matches_targets(sctx, target_spans, k) {
+        #none -> ws_res_matches(res, sctx.overloads, targets),
+        m -> m,
+      },
+    },
+  }
+}
+
+/// Checks field or unit-qualified reference targeting in a sibling unit.
+local check_sib_field_target(
+  sctx: SiblingPlanCtx,
+  targets: Set(int),
+  target_spans: [OrigDefSpan],
+  receiver: ExprId,
+  key: (int, int) | #none,
+  res: Resolution,
+) -> bool {
+  is_uqual = match sctx.expr_res.get(receiver) {
+    #resUnitQual(uid) -> uid.raw == sctx.target_uid.raw,
+    _ -> false,
+  };
+  if is_uqual { ws_res_matches(res, sctx.overloads, targets) } else {
+    sel_ok = match key {
+      #none -> false,
+      k -> match selected_matches_targets(sctx, target_spans, k) { #none -> false, b -> b },
+    };
+    sel_ok && ws_res_matches(res, sctx.overloads, targets)
+  }
+}
+
+/// Appends default argument at sibling call expression [eid].
+local plan_sib_call_default(
+  sctx: SiblingPlanCtx,
+  targets: Set(int),
+  target_spans: [OrigDefSpan],
+  eid: ExprId,
+  trimmed: Utf8String,
+  edits: [ByteEdit],
+) -> #ok([ByteEdit]) | #err(DriverError) = match arena_expr_span(sctx.sib_arena, eid) {
+  #none -> #ok(edits),
+  sp -> {
+    key = (sp.start.raw, sp.end.raw);
+    match arena_expr(sctx.sib_arena, eid) {
+      #call(c) -> {
+        matched = match selected_matches_targets(sctx, target_spans, key) {
+          #none -> match sctx.expr_res.get(c.callee) {
+            #resSingle(id) -> targets.contains(id.raw),
+            _ -> false,
+          },
+          m -> m,
+        };
+        if matched { #ok(push_paren_default(sctx.sib_source, sp, c.args.len == 0, trimmed, edits)) } else {
+          #ok(edits)
+        }
+      },
+      #methodCall(m) -> if selected_matches_targets(sctx, target_spans, key) == true then #ok(
+        push_paren_default(sctx.sib_source, sp, m.args.len == 0, trimmed, edits),
+      ) else #ok(edits),
+      #field(_) -> if selected_matches_targets(sctx, target_spans, key) == true then #ok(
+        push_valid_edit(sctx.sib_source, sp.end.raw, sp.end.raw, "(" ++ trimmed ++ ")", edits),
+      ) else #ok(edits),
+      #infixCall(_) -> {
+        matched = match selected_matches_targets(sctx, target_spans, key) {
+          #none -> match sctx.expr_res.get(eid) {
+            #notFound -> false,
+            r -> ws_res_matches(r, sctx.overloads, targets),
+          },
+          m -> m,
+        };
+        if matched then #err(
+          rt_err("cannot add a parameter to a function invoked with infix `~op~` syntax"),
+        ) else #ok(edits)
+      },
+      _ -> #ok(edits),
+    }
+  },
+};
+
+/// Inserts [trimmed] before the closing `)` of [sp].
+local push_paren_default(
+  src: Utf8String,
+  sp: Span,
+  args_empty: bool,
+  trimmed: Utf8String,
+  edits: [ByteEdit],
+) -> [ByteEdit] = match find_closing_paren(src, sp) {
+  #none -> edits,
+  close -> {
+    arg = if args_empty then trimmed else ", " ++ trimmed;
+    push_valid_edit(src, close, close, arg, edits)
+  },
+};

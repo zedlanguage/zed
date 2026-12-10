@@ -1,0 +1,312 @@
+//! Plain-text and RFC 8259 JSON rendering for `driver.agent_mem`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_mem.rs
+
+import driver.agent_json.{
+  JsonWriter,
+  json_begin_field_arr,
+  json_begin_field_obj,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_bool,
+  json_field_int,
+  json_field_str,
+  json_finish,
+  json_writer_new,
+};
+
+import driver.s1_core.text.{dec_str, str_pad_right, str_trim_end_nl};
+
+/// Tallied Perceus RC and reuse operations for one function or module.
+///
+/// Mirrors `agent_mem::RcOpCounts`.
+struct RcOpCounts {
+  dup: int,
+  drop: int,
+  try_reuse: int,
+  restitute: int,
+  dismantle_take: int,
+  drop_residual: int,
+}
+
+/// Zeroed [RcOpCounts].
+rc_op_counts_zero_base() -> RcOpCounts = RcOpCounts(
+  dup: 0,
+  drop: 0,
+  try_reuse: 0,
+  restitute: 0,
+  dismantle_take: 0,
+  drop_residual: 0,
+);
+
+/// Value representation breakdown from `ZirModule.edge_facts`.
+///
+/// Mirrors `agent_mem::ReprCounts`.
+struct ReprCounts { total: int, unboxed_scalar: int, heap_rc: int, mixed: int }
+
+/// Zeroed [ReprCounts].
+repr_counts_zero_base() -> ReprCounts = ReprCounts(total: 0, unboxed_scalar: 0, heap_rc: 0, mixed: 0);
+
+/// Static alias-class breakdown from `ModuleRcPlan.inferred_alias`.
+///
+/// Mirrors `agent_mem::AliasCounts`.
+struct AliasCounts { unique: int, shared: int, borrowed: int, region: int, unknown: int }
+
+/// Zeroed [AliasCounts].
+alias_counts_zero_base() -> AliasCounts = AliasCounts(
+  unique: 0,
+  shared: 0,
+  borrowed: 0,
+  region: 0,
+  unknown: 0,
+);
+
+/// Per-function RC and representation projection.
+///
+/// Mirrors `agent_mem::FuncMemSummary`.
+struct FuncMemSummary {
+  func_id: int,
+  name: Utf8String,
+  exported: bool,
+  is_entry: bool,
+  is_prelude: bool,
+  region_count: int,
+  owned_params: int,
+  borrowed_params: int,
+  reprs: ReprCounts,
+  aliases: AliasCounts,
+  rc_ops: RcOpCounts,
+}
+
+/// Complete module-level memory and Perceus RC plan projection.
+///
+/// Mirrors `agent_mem::MemReport`.
+struct MemReport {
+  file: Utf8String,
+  unit_hash: Utf8String,
+  func_count: int,
+  total_reprs: ReprCounts,
+  total_aliases: AliasCounts,
+  total_rc_ops: RcOpCounts,
+  functions: [FuncMemSummary],
+}
+
+/// Renders a [MemReport] in concise plain text or deterministic RFC 8259 JSON.
+///
+/// Mirrors `agent_mem::render_mem_report`.
+render_mem_report_impl(report: MemReport, json: bool) -> Utf8String {
+  if !json { render_mem_plain(report) } else {
+    w0 = json_field_int(
+      json_field_str(
+        json_field_str(
+          json_field_str(json_begin_obj(json_writer_new(512)), "schema", "zedc.mem.v1"),
+          "file",
+          report.file,
+        ),
+        "unit_hash",
+        report.unit_hash,
+      ),
+      "func_count",
+      report.func_count,
+    );
+    w1 = write_rc_obj(
+      write_alias_obj(write_repr_obj(w0, "values", report.total_reprs), "aliases", report.total_aliases),
+      "rc_ops",
+      report.total_rc_ops,
+    );
+    def_f = FuncMemSummary(
+      func_id: 0,
+      name: "",
+      exported: false,
+      is_entry: false,
+      is_prelude: false,
+      region_count: 0,
+      owned_params: 0,
+      borrowed_params: 0,
+      reprs: repr_counts_zero_base(),
+      aliases: alias_counts_zero_base(),
+      rc_ops: rc_op_counts_zero_base(),
+    );
+    w2 = loop i {
+      initial .cur = json_begin_field_arr(w1, "functions");
+      while i < report.functions.len;
+      cur' = write_func_mem_json(cur, report.functions[i] else #outOfBounds -> def_f);
+    }.cur;
+    json_finish(json_end_obj(json_end_arr(w2)))
+  }
+}
+
+/// Renders a [MemReport] in plain text.
+local render_mem_plain(report: MemReport) -> Utf8String {
+  r = report.total_reprs;
+  rc = report.total_rc_ops;
+  hdr = "mem "
+    ++ report.file
+    ++ " (funcs="
+    ++ dec_str(report.func_count)
+    ++ ", values="
+    ++ dec_str(r.total)
+    ++ " [unboxed="
+    ++ dec_str(r.unboxed_scalar)
+    ++ ", heap_rc="
+    ++ dec_str(r.heap_rc)
+    ++ ", mixed="
+    ++ dec_str(r.mixed)
+    ++ "], rc=[dup="
+    ++ dec_str(rc.dup)
+    ++ ", drop="
+    ++ dec_str(rc.drop)
+    ++ ", reuse="
+    ++ dec_str(rc.try_reuse)
+    ++ ", restitute="
+    ++ dec_str(rc.restitute)
+    ++ ", dismantle="
+    ++ dec_str(rc.dismantle_take)
+    ++ ", drop_residual="
+    ++ dec_str(rc.drop_residual)
+    ++ "])\n";
+  def_f = FuncMemSummary(
+    func_id: 0,
+    name: "",
+    exported: false,
+    is_entry: false,
+    is_prelude: false,
+    region_count: 0,
+    owned_params: 0,
+    borrowed_params: 0,
+    reprs: repr_counts_zero_base(),
+    aliases: alias_counts_zero_base(),
+    rc_ops: rc_op_counts_zero_base(),
+  );
+  body = loop i {
+    initial .out = hdr;
+    while i < report.functions.len;
+    f = report.functions[i] else #outOfBounds -> def_f;
+    tag = if f.is_entry { "entry" } else if f.is_prelude { "prelude" } else if f.exported { "pub" } else {
+      "local"
+    };
+    row = "  "
+      ++ str_pad_right(f.name, 20)
+      ++ " ["
+      ++ str_pad_right(tag, 7)
+      ++ "] params(own="
+      ++ dec_str(f.owned_params)
+      ++ ", bor="
+      ++ dec_str(f.borrowed_params)
+      ++ ") vals(unbox="
+      ++ dec_str(f.reprs.unboxed_scalar)
+      ++ ", rc="
+      ++ dec_str(f.reprs.heap_rc)
+      ++ ", mix="
+      ++ dec_str(f.reprs.mixed)
+      ++ ") ops(dup="
+      ++ dec_str(f.rc_ops.dup)
+      ++ ", drop="
+      ++ dec_str(f.rc_ops.drop)
+      ++ ", reuse="
+      ++ dec_str(f.rc_ops.try_reuse)
+      ++ ", rest="
+      ++ dec_str(f.rc_ops.restitute)
+      ++ ", dism="
+      ++ dec_str(f.rc_ops.dismantle_take)
+      ++ ", resdrop="
+      ++ dec_str(f.rc_ops.drop_residual)
+      ++ ")\n";
+    out' = out ++ row;
+  }.out;
+  str_trim_end_nl(body)
+}
+
+/// Writes one [FuncMemSummary] JSON object.
+local write_func_mem_json(w: JsonWriter, f: FuncMemSummary) -> JsonWriter {
+  w1 = json_field_int(
+    json_field_bool(
+      json_field_bool(
+        json_field_bool(
+          json_field_str(json_field_int(json_begin_obj(w), "func_id", f.func_id), "name", f.name),
+          "exported",
+          f.exported,
+        ),
+        "is_entry",
+        f.is_entry,
+      ),
+      "is_prelude",
+      f.is_prelude,
+    ),
+    "region_count",
+    f.region_count,
+  );
+  w2 = json_end_obj(
+    json_field_int(
+      json_field_int(
+        json_field_int(json_begin_field_obj(w1, "params"), "total", f.owned_params + f.borrowed_params),
+        "owned",
+        f.owned_params,
+      ),
+      "borrowed",
+      f.borrowed_params,
+    ),
+  );
+  w3 = write_rc_obj(
+    write_alias_obj(write_repr_obj(w2, "values", f.reprs), "aliases", f.aliases),
+    "rc_ops",
+    f.rc_ops,
+  );
+  json_end_obj(w3)
+}
+
+/// Writes a [ReprCounts] JSON object under [key].
+local write_repr_obj(w: JsonWriter, key: Utf8String, r: ReprCounts) -> JsonWriter = json_end_obj(
+  json_field_int(
+    json_field_int(
+      json_field_int(
+        json_field_int(json_begin_field_obj(w, key), "total", r.total),
+        "unboxed_scalar",
+        r.unboxed_scalar,
+      ),
+      "heap_rc",
+      r.heap_rc,
+    ),
+    "mixed",
+    r.mixed,
+  ),
+);
+
+/// Writes an [AliasCounts] JSON object under [key].
+local write_alias_obj(w: JsonWriter, key: Utf8String, a: AliasCounts) -> JsonWriter = json_end_obj(
+  json_field_int(
+    json_field_int(
+      json_field_int(
+        json_field_int(json_field_int(json_begin_field_obj(w, key), "unique", a.unique), "shared", a.shared),
+        "borrowed",
+        a.borrowed,
+      ),
+      "region",
+      a.region,
+    ),
+    "unknown",
+    a.unknown,
+  ),
+);
+
+/// Writes an [RcOpCounts] JSON object under [key].
+local write_rc_obj(w: JsonWriter, key: Utf8String, rc: RcOpCounts) -> JsonWriter = json_end_obj(
+  json_field_int(
+    json_field_int(
+      json_field_int(
+        json_field_int(
+          json_field_int(json_field_int(json_begin_field_obj(w, key), "dup", rc.dup), "drop", rc.drop),
+          "try_reuse",
+          rc.try_reuse,
+        ),
+        "restitute",
+        rc.restitute,
+      ),
+      "dismantle_take",
+      rc.dismantle_take,
+    ),
+    "drop_residual",
+    rc.drop_residual,
+  ),
+);

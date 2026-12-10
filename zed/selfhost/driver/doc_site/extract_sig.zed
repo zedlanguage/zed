@@ -1,0 +1,352 @@
+//! Canonical signature formatting, field/law extraction, failure-atom collection, and `///`/`//!`
+//! comment-line helpers for `doc_site.extract` (`R9-04c` `ZedDoc`).
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/extract_sig.rs
+
+import driver.doc_site.parse_doc.{DocField, ParsedDoc, parse_zed_doc};
+
+import driver.s1_core.text.{str_join, str_starts_with, str_strip_prefix, str_trim, str_trim_start};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_ty};
+
+import syntax.ast.decl_item.{InterfaceMember, StructField, TypeParamDecl};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{TypeId};
+
+import syntax.format.{format_expr_with_mode, format_type};
+
+/// Extracted algebraic `law` member inside an `interface`.
+///
+/// Mirrors `doc_site::extract::DocLaw`.
+struct DocLaw { name: Utf8String, signature: Utf8String, doc_lines: [Utf8String], doc: ParsedDoc }
+
+/// Context passed to signature and member extractors.
+///
+/// Mirrors `doc_site::extract_sig::SigFmtCtx`.
+struct SigFmtCtx { ast: AstArena, interner: StringInterner, mode: SyntaxMode, document_private: bool }
+
+/// Formats a callable signature (`[local ] [Recv.]name(p: T = d) -> Ret`).
+///
+/// Mirrors `extract_sig::format_fn_sig`.
+format_fn_sig(
+  is_local: bool,
+  receiver: #none | #some(Utf8String),
+  name: Utf8String,
+  params: [Param],
+  ret_ty: TypeId | #none,
+  ctx: SigFmtCtx,
+) -> Utf8String {
+  vis = if is_local then "local " else "";
+  recv = match receiver { #none -> "", #some(r) -> r ++ "." };
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  ps = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    pn = interner_resolve_or_empty(ctx.interner, p.name);
+    s1 = match p.ty { #none -> pn, tid -> pn ++ ": " ++ format_type(ctx.ast, ctx.interner, tid) };
+    s2 = match p.default {
+      #none -> s1,
+      def_e -> s1 ++ " = " ++ format_expr_with_mode(ctx.ast, ctx.interner, def_e, ctx.mode),
+    };
+    acc' = acc.push(s2);
+  }.acc;
+  ret = match ret_ty { #none -> "", rt -> " -> " ++ format_type(ctx.ast, ctx.interner, rt) };
+  vis ++ recv ++ name ++ "(" ++ str_join(ps, ", ") ++ ")" ++ ret
+}
+
+/// Formats a nominal declaration header (`[local ]kw name[(T1, T2)]`).
+///
+/// Mirrors `extract_sig::format_nominal_sig`.
+format_nominal_sig(
+  is_local: bool,
+  kw: Utf8String,
+  name: Utf8String,
+  type_params: [TypeParamDecl],
+  interner: StringInterner,
+) -> Utf8String {
+  vis = if is_local then "local " else "";
+  tps = extract_type_param_names(type_params, interner);
+  tp_str = if tps.len == 0 then "" else "(" ++ str_join(tps, ", ") ++ ")";
+  vis ++ kw ++ " " ++ name ++ tp_str
+}
+
+/// Extracts declared type parameter names.
+///
+/// Mirrors `extract_sig::extract_type_param_names`.
+extract_type_param_names(tps: [TypeParamDecl], interner: StringInterner) -> [Utf8String] {
+  def_tp = TypeParamDecl(name: SymId(raw: 0), span: span_synthetic());
+  loop i {
+    initial .acc: [Utf8String] = [];
+    while i < tps.len;
+    tp = tps[i] else #outOfBounds -> def_tp;
+    acc' = acc.push(interner_resolve_or_empty(interner, tp.name));
+  }.acc
+}
+
+/// Extracts visible struct fields with inline preceding `///` doc lines.
+///
+/// Mirrors `extract_sig::extract_struct_fields`.
+extract_struct_fields(
+  lines: [Utf8String],
+  line_starts: [int],
+  fields: [StructField],
+  ctx: SigFmtCtx,
+) -> [DocField] = loop i {
+  initial .out: [DocField] = [];
+  while i < fields.len;
+  out' = match fields[i] {
+    #typed(tf) -> if !tf.is_local || ctx.document_private {
+      def_opt: Utf8String | #none = match tf.default {
+        #none -> #none,
+        e -> format_expr_with_mode(ctx.ast, ctx.interner, e, ctx.mode),
+      };
+      out.push(
+        DocField(
+          name: interner_resolve_or_empty(ctx.interner, tf.name),
+          ty: format_type(ctx.ast, ctx.interner, tf.ty),
+          default: def_opt,
+          is_local: tf.is_local,
+          doc_lines: extract_preceding_doc_lines(line_starts, lines, tf.span.start.raw),
+        ),
+      )
+    } else { out },
+    _ -> out,
+  };
+}.out;
+
+/// Extracts fields and algebraic `law` members from an `interface` declaration.
+///
+/// Mirrors `extract_sig::extract_interface_members`.
+extract_interface_members(
+  lines: [Utf8String],
+  line_starts: [int],
+  members: [InterfaceMember],
+  ctx: SigFmtCtx,
+) -> ([DocField], [DocLaw]) {
+  st = loop i {
+    initial .flds: [DocField] = [];
+    initial .laws: [DocLaw] = [];
+    while i < members.len;
+    mem_opt = members[i];
+    flds' = match mem_opt {
+      #field(f) -> flds.push(
+        DocField(
+          name: interner_resolve_or_empty(ctx.interner, f.name),
+          ty: format_type(ctx.ast, ctx.interner, f.ty),
+          default: #none,
+          is_local: false,
+          doc_lines: extract_preceding_doc_lines(line_starts, lines, f.span.start.raw),
+        ),
+      ),
+      _ -> flds,
+    };
+    laws' = match mem_opt {
+      #law(lw) -> {
+        lname = interner_resolve_or_empty(ctx.interner, lw.name);
+        header = format_fn_sig(false, #none, lname, lw.params, #none, ctx);
+        body_s = format_expr_with_mode(ctx.ast, ctx.interner, lw.body, ctx.mode);
+        dlines = extract_preceding_doc_lines(line_starts, lines, lw.span.start.raw);
+        laws.push(
+          DocLaw(
+            name: lname,
+            signature: "law " ++ header ++ " = " ++ body_s,
+            doc_lines: dlines,
+            doc: parse_zed_doc(dlines),
+          ),
+        )
+      },
+      _ -> laws,
+    };
+  };
+  (st.flds, st.laws)
+}
+
+/// Collects unique `#atom` failure atoms occurring in [ret_ty] iteratively.
+///
+/// Mirrors `extract_sig::collect_failure_atoms`.
+collect_failure_atoms(ret_ty: TypeId | #none, ast: AstArena, interner: StringInterner) -> [Utf8String] {
+  match ret_ty {
+    #none -> [],
+    root -> loop {
+      initial stk: [TypeId] = [root];
+      initial .out: [Utf8String] = [];
+      initial seen: Set(Utf8String) = Set();
+      while stk.len > 0;
+      match stk.pop() {
+        #empty -> {
+          stk' = [];
+        },
+        (rest, tid) -> match arena_ty(ast, tid) {
+          #atom(s) -> {
+            atom = "#" ++ interner_resolve_or_empty(interner, s);
+            if !seen.contains(atom) {
+              out' = out.push(atom);
+              seen' = seen.insert(atom);
+            };
+            stk' = rest;
+          },
+          #atomApply(ap) -> {
+            atom = "#" ++ interner_resolve_or_empty(interner, ap.name);
+            if !seen.contains(atom) {
+              out' = out.push(atom);
+              seen' = seen.insert(atom);
+            };
+            stk' = rest;
+          },
+          #or(items) -> {
+            stk' = push_tids_rev(rest, items);
+          },
+          #and(items) -> {
+            stk' = push_tids_rev(rest, items);
+          },
+          _ -> {
+            stk' = rest;
+          },
+        },
+      };
+    }.out,
+  }
+}
+
+/// Pushes [items] in reverse onto [stk].
+local push_tids_rev(stk: [TypeId], items: [TypeId]) -> [TypeId] = loop {
+  initial i = items.len - 1;
+  initial .s = stk;
+  while i >= 0;
+  s' = s.push(items[i] else #outOfBounds -> 0);
+  i' = i - 1;
+}.s;
+
+/// Computes zero-based starting byte offsets of every line in [source].
+///
+/// Mirrors `extract_sig::compute_line_starts`.
+compute_line_starts(source: Utf8String) -> [int] {
+  bs = source.bytes();
+  loop i {
+    initial .starts: [int] = [0];
+    while i < bs.len;
+    if (bs[i] else #outOfBounds -> 0) == 10 {
+      starts' = starts.push(i + 1);
+    };
+  }.starts
+}
+
+/// Maps [byte_start] to its zero-based line index via `O(log L)` binary search.
+///
+/// Mirrors `extract_sig::line_index_for_byte`.
+line_index_for_byte(line_starts: [int], byte_start: int) -> int {
+  p = loop {
+    initial .l = 0;
+    initial .r = line_starts.len;
+    while l < r;
+    mid = (l + r) div 2;
+    if (line_starts[mid] else #outOfBounds -> 0) <= byte_start {
+      l' = mid + 1;
+    } else {
+      r' = mid;
+    };
+  }.l;
+  if p > 0 then p - 1 else 0
+}
+
+/// Strips doc prefix (`"//!"` or `"///"`) and at most one following space.
+local strip_doc_prefix(line: Utf8String, prefix: Utf8String) -> Utf8String | #none {
+  tr = str_trim_start(line);
+  match str_strip_prefix(tr, prefix) {
+    #none -> #none,
+    rest -> match str_strip_prefix(rest, " ") { #none -> rest, r -> r },
+  }
+}
+
+/// Extracts leading module-level `//!` lines (or blank-line-separated top-of-file `///` lines).
+///
+/// Mirrors `extract_sig::extract_module_doc_lines`.
+extract_module_doc_lines(lines: [Utf8String]) -> [Utf8String] {
+  i0 = loop {
+    initial .i = 0;
+    while i < lines.len && str_trim(lines[i] else #outOfBounds -> "").byte_len == 0;
+    i' = i + 1;
+  }.i;
+  if i0 >= lines.len { [] } else {
+    first = str_trim_start(lines[i0] else #outOfBounds -> "");
+    if str_starts_with(first, "//!") {
+      loop {
+        initial i = i0;
+        initial .out: [Utf8String] = [];
+        initial done = false;
+        while !done && i < lines.len;
+        match strip_doc_prefix(lines[i] else #outOfBounds -> "", "//!") {
+          #none -> {
+            done' = true;
+          },
+          rest -> {
+            out' = out.push(rest);
+            i' = i + 1;
+          },
+        };
+      }.out
+    } else if str_starts_with(first, "///") {
+      st = loop {
+        initial .i = i0;
+        initial .out: [Utf8String] = [];
+        initial done = false;
+        while !done && i < lines.len;
+        match strip_doc_prefix(lines[i] else #outOfBounds -> "", "///") {
+          #none -> {
+            done' = true;
+          },
+          rest -> {
+            out' = out.push(rest);
+            i' = i + 1;
+          },
+        };
+      };
+      if st.i >= lines.len || str_trim(lines[st.i] else #outOfBounds -> "").byte_len == 0 { st.out } else {
+        []
+      }
+    } else { [] }
+  }
+}
+
+/// Extracts contiguous `///` doc lines immediately preceding [byte_start] (skipping `@annot` lines).
+///
+/// Mirrors `extract_sig::extract_preceding_doc_lines`.
+extract_preceding_doc_lines(line_starts: [int], lines: [Utf8String], byte_start: int) -> [Utf8String] {
+  lidx = line_index_for_byte(line_starts, byte_start);
+  rev = loop {
+    initial cur = lidx;
+    initial .acc: [Utf8String] = [];
+    initial done = false;
+    while !done && cur > 0;
+    prev_i = cur - 1;
+    line = lines[prev_i] else #outOfBounds -> "";
+    tr = str_trim_start(line);
+    match strip_doc_prefix(line, "///") {
+      #none -> if str_starts_with(tr, "@") {
+        cur' = prev_i;
+      } else {
+        done' = true;
+      },
+      rest -> {
+        acc' = acc.push(rest);
+        cur' = prev_i;
+      },
+    };
+  }.acc;
+  loop {
+    initial i = rev.len - 1;
+    initial .out: [Utf8String] = [];
+    while i >= 0;
+    out' = out.push(rev[i] else #outOfBounds -> "");
+    i' = i - 1;
+  }.out
+}

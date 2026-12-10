@@ -1,0 +1,311 @@
+//! Pure-Zed differential probes covering `agent_*`, `codec_eval`, `ddg_emit*`, `diag_bridge`, `format_tree`,
+//! `intrinsics_driver`, `driver_lib`, and `shard1`.
+
+import diag.bag.{diag_bag_new};
+
+import driver.agent_ast_walk.{collect_decl_exprs_iter};
+
+import driver.agent_dev.{dev_snapshot_parse_only, render_dev_snapshot};
+
+import driver.agent_edit.{EditOptions, edit_source_standalone, parse_param_spec, render_edit};
+
+import driver.agent_edit_ops.{plan_replace_decl};
+
+import driver.agent_edit_param.{find_closing_paren};
+
+import driver.agent_edit_sel.{OrigDefSpan, build_callee_call_spans, spans_match_orig};
+
+import driver.agent_edit_sib.{SiblingPlanCtx, plan_sibling_rename};
+
+import driver.agent_edit_verify.{last_path_ident_span, map_orig_span};
+
+import driver.agent_edit_ws.{ReplaceDeclOp, extract_import_dotted_paths, find_importing_siblings_mem};
+
+import driver.agent_elf.{inspect_elf64, is_elf_magic, verify_standalone_aot_hygiene_bytes};
+
+import driver.agent_explain.{explain_rule, fix_plan_from_bag, parse_max_safety, render_rule_catalog};
+
+import driver.agent_handles.{extract_decl_entries, module_interface_fingerprint};
+
+import driver.agent_json.{
+  hash_source_hex,
+  json_begin_field_arr,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_bool,
+  json_field_int,
+  json_field_opt_str,
+  json_field_str,
+  json_finish,
+  json_str_val,
+  json_writer_new,
+};
+
+import driver.agent_mem.{project_module_rc_plan, render_mem_report};
+
+import driver.agent_query.{find_defs_by_name, query_source_parsed};
+
+import driver.agent_query_render.{render_query};
+
+import driver.agent_query_ws.{strip_unit_mangle};
+
+import driver.agent_size.{render_size_report, size_elf_bytes};
+
+import driver.agent_size_chains.{compute_zir_retention_chains};
+
+import driver.agent_targets.{render_target_blocker, render_targets_report, validate_target_with_toolchain};
+
+import driver.agent_targets_data.{ToolchainReadiness};
+
+import driver.agent_view.{ViewOptions, render_view, view_source};
+
+import driver.codec_eval.{apply_codec_op, codec_int_to_num};
+
+import driver.ddg_emit.{emit_module_ddg_ranks, verify_module_trace_order};
+
+import driver.ddg_emit_rec.{find_recursive_funcs};
+
+import driver.diag_bridge.{CycleWitness, cycle_witnesses_to_docs, render_diagnostics};
+
+import driver.driver_lib.{check_source_summary, optimize_verify_and_run_i64, run_backend_as_str};
+
+import driver.format_tree.{format_tree_entries, format_tree_is_clean, format_tree_render_summary};
+
+import driver.intrinsics_driver.{filter_host_executable_tiers, parse_cpu_tiers_flag, plan_multi_tier_module};
+
+import driver.s1_core.text.{dec_str};
+
+import intern.interner.{interner_new};
+
+import resolve.model.{UnitId};
+
+import span.source.{source_map_new};
+
+import span.types.{file_id_new, span_synthetic};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zir.ir.{zir_module_new};
+
+import zir.rc_model.{module_rc_plan_empty};
+
+import zir.rc_plan.{ZirGraph, ZirNode, ZirRegion};
+
+/// Exercises `agent_json` hashing and RFC 8259 JSON serialization for Rust-vs-Zed differential parity.
+probe_agent_json(source: Utf8String, label: Utf8String, text: Utf8String, n: int) -> Utf8String {
+  h = hash_source_hex(source);
+  w0 = json_field_int(
+    json_field_bool(
+      json_field_opt_str(
+        json_field_str(json_field_str(json_begin_obj(json_writer_new(128)), "hash", h), "label", label),
+        "opt",
+        #none,
+      ),
+      "ok",
+      true,
+    ),
+    "count",
+    n,
+  );
+  w1 = json_end_arr(json_str_val(json_begin_field_arr(w0, "items"), text));
+  json_finish(json_end_obj(w1))
+}
+
+/// Inspects raw ELF64 bytes and returns a compact summary string for Rust-vs-Zed differential parity.
+probe_agent_elf(bytes: [int]) -> Utf8String = match inspect_elf64(bytes) {
+  #err(_) -> "err",
+  #ok(elf) -> {
+    defs = loop i {
+      initial .acc = "";
+      while i < elf.defined.len;
+      acc' = match elf.defined[i] {
+        #outOfBounds -> acc,
+        s -> {
+          seg = s.name ++ ":" ++ dec_str(s.size) ++ "@" ++ s.section;
+          if i == 0 then seg else acc ++ "," ++ seg
+        },
+      };
+    }.acc;
+    "ok|"
+      ++ dec_str(elf.total_bytes)
+      ++ "|"
+      ++ dec_str(elf.text_bytes)
+      ++ "|"
+      ++ dec_str(elf.rodata_bytes)
+      ++ "|"
+      ++ dec_str(elf.data_bytes)
+      ++ "|"
+      ++ dec_str(elf.debug_bytes)
+      ++ "|"
+      ++ defs
+  },
+};
+
+/// Checks `agent_view`, `agent_edit`, `agent_query`, `agent_dev`, `agent_targets`, and `agent_explain`.
+local probe_agent_surface(src: Utf8String) -> int {
+  v_ok = match view_source("m.zed", src, ViewOptions(mode: #outline, handles: true)) {
+    #ok(vo) -> render_view(vo, true).byte_len > 0 && vo.decls.len == 2,
+    #err(_) -> false,
+  };
+  h = hash_source_hex(src);
+  ed_ok = match edit_source_standalone(
+    "m.zed",
+    src,
+    EditOptions(
+      expect_hash: h,
+      op: #replaceDecl(ReplaceDeclOp(name: "f", body: "f(x: int) -> int = x + 2;")),
+      dry_run: true,
+      force: false,
+    ),
+    #dotAssign,
+  ) {
+    #ok(eo) -> render_edit(eo, true).byte_len > 0 && eo.edits_applied == 1,
+    #err(_) -> false,
+  };
+  q_ok = match query_source_parsed("m.zed", src, #usesPort("stdout")) {
+    #ok(qo) -> render_query(qo, true).byte_len > 0,
+    #err(_) -> false,
+  };
+  dev_ok = match dev_snapshot_parse_only("m.zed", src, diag_bag_new(), h) {
+    #ok(ds) -> render_dev_snapshot(ds, false).byte_len > 0,
+    #err(_) -> false,
+  };
+  tc = ToolchainReadiness(
+    host_arch: "x86_64",
+    host_os: "linux",
+    active_linker: "cc",
+    lld: false,
+    mold: false,
+    cc: true,
+    wasm_ld: false,
+    mlir_opt: false,
+    verilator: false,
+  );
+  tgt_ok = render_targets_report(tc, true).byte_len > 0
+    && match validate_target_with_toolchain("hdl", #none, tc) {
+      #err(b) -> render_target_blocker(b, true).byte_len > 0,
+      #ok(_) -> false,
+    };
+  exp_ok = render_rule_catalog(false).byte_len > 0
+    && match explain_rule("E_UNHANDLED_FAILURE", true) { #ok(_) -> true, #err(_) -> false }
+    && match parse_max_safety("format-only") { #ok(_) -> true, #err(_) -> false }
+    && fix_plan_from_bag(diag_bag_new(), source_map_new(), #formatOnly, false).error_count == 0;
+  (if v_ok then 0 else 1)
+    + (if ed_ok then 0 else 2)
+    + (if q_ok then 0 else 4)
+    + (if dev_ok then 0 else 8)
+    + (if tgt_ok then 0 else 16)
+    + (if exp_ok then 0 else 32)
+}
+
+/// Exercises `agent_explain`, `agent_targets`, `agent_view`, `agent_edit*`, `agent_query*`, `agent_mem`,
+/// `agent_size*`, `agent_dev`, `codec_eval`, `ddg_emit*`, `diag_bridge`, `format_tree`, `intrinsics_driver`,
+/// and `driver_lib` transitively.
+probe_agent_and_core_all() -> int {
+  src = "f(x: int) -> int = x + 1;\n\nmain() -> int = f(41);\n";
+  surf_mask = probe_agent_surface(src);
+  surf_ok = surf_mask == 0;
+  hex_ok = match apply_codec_op(1, 0, #cBytes([171, 205])) { #ok(#cText(t)) -> t == "abcd", _ -> false };
+  _ = codec_int_to_num(7);
+  z_empty = zir_module_new();
+  mem_ok = render_mem_report(
+    project_module_rc_plan("m.zed", src, z_empty, module_rc_plan_empty(), interner_new()),
+    true,
+  ).byte_len
+    > 0;
+  _ch = compute_zir_retention_chains(z_empty, interner_new());
+  _rf = find_recursive_funcs(z_empty);
+  ddg_ok = match emit_module_ddg_ranks(z_empty, interner_new()) {
+    #ok(o) -> match verify_module_trace_order(o.module, o.cert, interner_new()) {
+      #ok(_) -> true,
+      #err(_) -> false,
+    },
+    #err(_) -> false,
+  };
+  diag_ok = render_diagnostics(
+    cycle_witnesses_to_docs([CycleWitness(once_node: 0, cycle_nodes: [0, 1])]),
+    source_map_new(),
+    #plain,
+  ).byte_len
+    > 0;
+  g = ZirGraph(
+    regions: [
+      ZirRegion(
+        nodes: [
+          ZirNode(op: #constI64(20), inputs: []),
+          ZirNode(op: #constI64(22), inputs: []),
+          ZirNode(op: #addI64, inputs: [0, 1]),
+        ],
+        result: #some(2),
+      ),
+    ],
+  );
+  lib_ok = match optimize_verify_and_run_i64(g, #fast) { #ok(rs) -> rs.result == 42, #err(_) -> false }
+    && run_backend_as_str(#jit) == "jit"
+    && match check_source_summary(src) { #ok(_) -> true, #err(_) -> false };
+  ft_map: Map(Utf8String, Utf8String) = Map();
+  ft_rep = format_tree_entries(["a.zed"], ft_map.set("a.zed", src), true, #dotAssign);
+  ft_ok = format_tree_is_clean(ft_rep, true) && format_tree_render_summary(ft_rep, true).byte_len > 0;
+  ti_ok = match parse_cpu_tiers_flag("baseline") {
+    #ok(ts) -> plan_multi_tier_module(z_empty, ts, 1).tiers.len == 1
+      && filter_host_executable_tiers(ts, 1).len == 1,
+    #err(_) -> false,
+  };
+  aux_ok = probe_agent_edit_helpers(src);
+  fail_mask = surf_mask
+    + (if hex_ok then 0 else 64)
+    + (if mem_ok then 0 else 128)
+    + (if ddg_ok then 0 else 256)
+    + (if diag_ok then 0 else 512)
+    + (if lib_ok then 0 else 1024)
+    + (if ft_ok then 0 else 2048)
+    + (if ti_ok then 0 else 4096)
+    + (if aux_ok then 0 else 8192);
+  if surf_ok && hex_ok && mem_ok && ddg_ok && diag_ok && lib_ok && ft_ok && ti_ok && aux_ok { 1 } else {
+    0 - fail_mask
+  }
+}
+
+/// Exercises helper entry points across `agent_ast_walk`, `agent_edit_*`, `agent_query_ws`, `agent_size`,
+/// `agent_elf`, and `agent_handles`.
+local probe_agent_edit_helpers(src: Utf8String) -> bool {
+  (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+  exprs = collect_decl_exprs_iter(parsed.arena, parsed.top_decls[0] else #outOfBounds -> 0);
+  _ = build_callee_call_spans(parsed.arena);
+  _ = find_defs_by_name([], it, "f", src.byte_len);
+  sp_ok = spans_match_orig(
+    OrigDefSpan(file: file_id_new(0), start: 0, end: 10),
+    OrigDefSpan(file: file_id_new(0), start: 2, end: 8),
+  );
+  _ = last_path_ident_span("a.b.Foo(1)", 0, 10, "Foo") is not #none;
+  _ = map_orig_span([], 1, 5);
+  _ = find_closing_paren("f(1)", span_synthetic()) is not #none;
+  _ = match plan_replace_decl([], "f", "f() = 1;", 0) { #ok(_) -> true, #err(_) -> false };
+  sib_ctx = SiblingPlanCtx(
+    sib_source: src,
+    sib_arena: parsed.arena,
+    sib_top_decls: parsed.top_decls,
+    expr_res: Map(),
+    type_res: Map(),
+    pat_res: Map(),
+    defs: [],
+    overloads: [],
+    interner: it,
+    target_uid: UnitId(raw: 0),
+    target_fid: file_id_new(0),
+    selected_map: Map(),
+  );
+  _ = plan_sibling_rename(sib_ctx, "a", "f", "g");
+  _ = extract_import_dotted_paths("import a.b.{f};\n");
+  _ = find_importing_siblings_mem([], Map(), "a.zed", "a");
+  _ = match parse_param_spec("a: int") { #ok(_) -> true, #err(_) -> false };
+  _ = strip_unit_mangle("__zed_u0_pub_foo");
+  _ = match size_elf_bytes("bad", [0, 1, 2]) { #ok(_) -> true, #err(_) -> false };
+  _ = render_size_report;
+  _ = is_elf_magic([127, 69, 76, 70]);
+  _ = match verify_standalone_aot_hygiene_bytes([0], [0], [], false) { #ok -> true, #err(_) -> false };
+  _ = extract_decl_entries;
+  _ = module_interface_fingerprint([]);
+  exprs.len > 0 && sp_ok
+}

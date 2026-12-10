@@ -1,0 +1,443 @@
+//! Strictly iterative, metered canonical ZIR interpreter (`M1` / `M3`) executing verified `ZirModule` graphs
+//! directly with zero native codegen and exact `zed-kernel` semantics (`design/05-08 §1`).
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/interp.rs
+
+import driver.live_eval.cap.{LiveArityErr, LiveEvalError};
+
+import driver.live_eval.interp_cast_str.{
+  LiveAtoms,
+  LiveClosureVal,
+  LiveVal,
+  live_atoms_from_interner,
+  live_val_atom,
+  live_val_is_atom,
+};
+
+import driver.live_eval.interp_ctrl.{
+  InterpFrame,
+  ParBoolState,
+  bind_all_outs,
+  bind_first_out,
+  const_to_live_val,
+  par_bool_identity,
+  select_gamma_branch,
+};
+
+import driver.live_eval.interp_frame.{
+  VmState,
+  charge_and_bind,
+  collect_region_results,
+  collect_vals,
+  lookup_val,
+  vm_finish_frame,
+  vm_push_frame,
+};
+
+import driver.live_eval.interp_prim.{eval_zir_prim};
+
+import driver.live_eval.interp_topo.{compute_module_topo_orders, interp_supports_module};
+
+import driver.live_eval.types.{VerifiedZirArtifact};
+
+import driver.s1_core.text.{dec_str};
+
+import driver.s1_core.types.{StageLimits};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ZirModule,
+  zir_const_val,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ApplyTarget, IdSpan, NodeKind, ParBoolOp};
+
+/// Evaluates `artifact.entry_func` directly on its canonical `ZirModule` without native codegen.
+///
+/// Mirrors `live_eval::interp::eval_zir_artifact`.
+eval_zir_artifact(
+  artifact: VerifiedZirArtifact,
+  args: [LiveVal],
+  limits: StageLimits,
+  stack_limit: int,
+) -> #ok(LiveVal) | #err(LiveEvalError) = match interp_supports_module(artifact.module) {
+  #err(e) -> #err(e),
+  #ok -> if args.len != artifact.param_count {
+    #err(#arityMismatch(LiveArityErr(expected: artifact.param_count, got: args.len)))
+  } else {
+    topo = compute_module_topo_orders(artifact.module);
+    eval_zir_artifact_with_topo(artifact, topo, args, limits, stack_limit)
+  },
+};
+
+/// Evaluates `artifact.entry_func` reusing precomputed per-region topological orders (`O(1)` dispatch).
+///
+/// Mirrors `live_eval::interp::eval_zir_artifact_with_topo`.
+eval_zir_artifact_with_topo(
+  artifact: VerifiedZirArtifact,
+  topo: [[NodeId]],
+  args: [LiveVal],
+  limits: StageLimits,
+  stack_limit: int,
+) -> #ok(LiveVal) | #err(LiveEvalError) {
+  if args.len != artifact.param_count {
+    #err(#arityMismatch(LiveArityErr(expected: artifact.param_count, got: args.len)))
+  } else {
+    (_, atoms) = live_atoms_from_interner(artifact.interner);
+    eval_zir_func_with_topo(artifact.module, topo, artifact.entry_func, args, atoms, limits, stack_limit)
+  }
+}
+
+/// Evaluates function [func] of [module] using precomputed [topo_orders] under strict [limits] and
+/// [stack_limit].
+///
+/// Mirrors `live_eval::interp::eval_zir_func_with_topo`.
+eval_zir_func_with_topo(
+  module: ZirModule,
+  topo_orders: [[NodeId]],
+  func: FuncId,
+  args: [LiveVal],
+  atoms: LiveAtoms,
+  limits: StageLimits,
+  stack_limit: int,
+) -> #ok(LiveVal) | #err(LiveEvalError) {
+  if func < 0 || func >= module.funcs.len {
+    #err(#invalidZir("function f" ++ dec_str(func) ++ " missing"))
+  } else {
+    def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+    fdef = module.funcs[func] else #outOfBounds -> def_f;
+    vm0 = VmState(stack: [], call_depth: 1, work_used: 0, mem_used: 0, final_val: #vUnit);
+    match vm_push_frame(module, vm0, limits, fdef.body, args, #root, false) {
+      #err(e) -> #err(e),
+      #ok(vm1) -> vm_run(module, topo_orders, atoms, limits, stack_limit, vm1),
+    }
+  }
+}
+
+/// Runs the strictly iterative interpreter loop until the frame stack empties or a limit/error fires.
+local vm_run(
+  module: ZirModule,
+  topo: [[NodeId]],
+  atoms: LiveAtoms,
+  limits: StageLimits,
+  stack_limit: int,
+  vm0: VmState,
+) -> #ok(LiveVal) | #err(LiveEvalError) {
+  empty_nids: [NodeId] = [];
+  st = loop {
+    initial .vm = vm0;
+    initial .err: LiveEvalError | #none = #none;
+    while vm.stack.len > 0 && err is #none;
+    match vm.stack.pop() {
+      #empty -> {
+        vm' = vm with { stack = [] };
+      },
+      (rest, fr) -> {
+        vm_popped = vm with { stack = rest };
+        order: [NodeId] = topo[fr.region] else #outOfBounds -> empty_nids;
+        if fr.cursor < order.len {
+          next_w = vm_popped.work_used + 1;
+          if next_w > limits.work_limit {
+            err' = #evalLimitExceeded("work limit " ++ dec_str(limits.work_limit) ++ " exceeded");
+          } else {
+            nid = order[fr.cursor] else #outOfBounds -> 0;
+            fr1 = fr with { cursor = fr.cursor + 1 };
+            vm_w = vm_popped with { work_used = next_w };
+            match vm_step_node(module, atoms, limits, stack_limit, vm_w, fr1, nid) {
+              #err(e) -> {
+                err' = e;
+              },
+              #ok(vm2) -> {
+                vm' = vm2;
+              },
+            };
+          };
+        } else {
+          match collect_region_results(module, vm_popped.stack, fr) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok(results) -> {
+              m_rem = if vm_popped.mem_used >= fr.charged then vm_popped.mem_used - fr.charged else 0;
+              cd = if fr.is_call && vm_popped.call_depth > 0 { vm_popped.call_depth - 1 } else {
+                vm_popped.call_depth
+              };
+              vm_ex = vm_popped with { mem_used = m_rem, call_depth = cd };
+              match vm_finish_frame(module, limits, vm_ex, fr.kind, results) {
+                #err(e) -> {
+                  err' = e;
+                },
+                #ok(vm2) -> {
+                  vm' = vm2;
+                },
+              };
+            },
+          };
+        };
+      },
+    };
+  };
+  match st.err {
+    #none -> match st.vm.final_val {
+      #vClosure(_) -> #err(#runtimeError("cannot return bare closure value across live Value boundary")),
+      val -> #ok(val),
+    },
+    e -> #err(e),
+  }
+}
+
+/// Executes one RVSDG node [nid] inside active frame [fr].
+local vm_step_node(
+  module: ZirModule,
+  atoms: LiveAtoms,
+  limits: StageLimits,
+  stack_limit: int,
+  vm: VmState,
+  fr: InterpFrame,
+  nid: NodeId,
+) -> #ok(VmState) | #err(LiveEvalError) {
+  if nid < 0 || nid >= module.nodes.len { #err(#invalidZir("missing node n" ++ dec_str(nid))) } else {
+    def_n = Node(
+      region: 0,
+      kind: #returnNode,
+      inputs: IdSpan(start: 0, len: 0),
+      outputs: IdSpan(start: 0, len: 0),
+    );
+    nd = module.nodes[nid] else #outOfBounds -> def_n;
+    ins = match zir_node_inputs(module, nid) { #none -> [], #some(xs) -> xs };
+    outs = match zir_node_outputs(module, nid) { #none -> [], #some(xs) -> xs };
+    match nd.kind {
+      #constVal(cid) -> match zir_const_val(module, cid) {
+        #none -> #err(#invalidZir("missing const c" ++ dec_str(cid))),
+        #some(cv) -> charge_and_bind(vm, limits, fr, outs, const_to_live_val(cv)),
+      },
+      #loadParam(index) -> {
+        empty_ints: [int] = [];
+        def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+        reg: Region = module.regions[fr.region] else #outOfBounds -> def_r;
+        if index < 0 || index >= reg.params.len { #err(#invalidZir("LoadParam index out of bounds")) } else {
+          pvid = reg.params[index] else #outOfBounds -> 0;
+          match lookup_val(vm.stack, fr, pvid) {
+            #err(e) -> #err(e),
+            #ok(val) -> #ok(
+              vm with { stack = vm.stack.push(fr with { locals = bind_first_out(fr.locals, outs, val) }) },
+            ),
+          }
+        }
+      },
+      #returnNode -> #ok(vm with { stack = vm.stack.push(fr) }),
+      #lambda(body, _, _) -> match collect_vals(vm.stack, fr, ins) {
+        #err(e) -> #err(e),
+        #ok(env) -> charge_and_bind(vm, limits, fr, outs, #vClosure(LiveClosureVal(body:, env:))),
+      },
+      #prim(op) -> match collect_vals(vm.stack, fr, ins) {
+        #err(e) -> #err(e),
+        #ok(arg_vals) -> {
+          rem = if limits.mem_limit_bytes >= vm.mem_used then limits.mem_limit_bytes - vm.mem_used else 0;
+          match eval_zir_prim(op, arg_vals, atoms, rem) {
+            #err(e) -> #err(e),
+            #ok(out) -> charge_and_bind(vm, limits, fr, outs, out),
+          }
+        },
+      },
+      other -> vm_step_ctrl(module, atoms, limits, stack_limit, vm, fr, other, ins, outs),
+    }
+  }
+}
+
+/// Executes structured control-flow nodes (`Gamma`, `Theta`, `Apply`, `ElseHandle`, `ParBool`).
+local vm_step_ctrl(
+  module: ZirModule,
+  atoms: LiveAtoms,
+  limits: StageLimits,
+  stack_limit: int,
+  vm: VmState,
+  fr: InterpFrame,
+  kind: NodeKind,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> #ok(VmState) | #err(LiveEvalError) = match collect_vals(vm.stack, fr, ins) {
+  #err(e) -> #err(e),
+  #ok(arg_vals) -> match kind {
+    #gamma(branches) -> vm_step_gamma(module, limits, vm, fr, branches, arg_vals, outs),
+    #theta(body) -> vm_push_frame(
+      module,
+      vm with { stack = vm.stack.push(fr) },
+      limits,
+      body,
+      arg_vals,
+      #thetaStep(body, outs),
+      false,
+    ),
+    #apply(target) -> vm_step_apply(module, atoms, limits, stack_limit, vm, fr, target, arg_vals, outs),
+    #elseHandle(body, arms_sp, def_arm) -> {
+      arms = match zir_else_arms(module, arms_sp) { #none -> [], #some(xs) -> xs };
+      vm_push_frame(
+        module,
+        vm with { stack = vm.stack.push(fr) },
+        limits,
+        body,
+        arg_vals,
+        #elseBody(arms, def_arm, arg_vals, outs),
+        false,
+      )
+    },
+    #parBool(op, full_scan, branches) -> vm_step_par_bool(
+      module,
+      limits,
+      vm,
+      fr,
+      op,
+      full_scan,
+      branches,
+      arg_vals,
+      outs,
+    ),
+    _ -> #err(#runtimeError("unsupported control node in live ZIR interpreter")),
+  },
+};
+
+/// Executes `#gamma` branch selection with failure-atom propagation.
+local vm_step_gamma(
+  module: ZirModule,
+  limits: StageLimits,
+  vm: VmState,
+  fr: InterpFrame,
+  branches: IdSpan,
+  arg_vals: [LiveVal],
+  outs: [ValueId],
+) -> #ok(VmState) | #err(LiveEvalError) {
+  empty_rids: [RegionId] = [];
+  br_ids: [RegionId] = match zir_region_pool_slice(module, branches) { #none -> empty_rids, #some(xs) -> xs };
+  if arg_vals.len == 0 { #err(#invalidZir("Gamma missing selector operand")) } else {
+    sel = arg_vals[0] else #outOfBounds -> #vUnit;
+    if live_val_is_atom(sel) {
+      fr1 = fr with { locals = bind_all_outs(fr.locals, outs, sel) };
+      #ok(vm with { stack = vm.stack.push(fr1) })
+    } else {
+      match select_gamma_branch(sel, br_ids.len) {
+        #err(e) -> #err(e),
+        #ok(idx) -> {
+          br = br_ids[idx] else #outOfBounds -> 0;
+          vm_push_frame(
+            module,
+            vm with { stack = vm.stack.push(fr) },
+            limits,
+            br,
+            arg_vals.slice(1, arg_vals.len),
+            #writeOutputs(outs),
+            false,
+          )
+        },
+      }
+    }
+  }
+}
+
+/// Initiates N-ary `#parBool` evaluation on its first branch.
+local vm_step_par_bool(
+  module: ZirModule,
+  limits: StageLimits,
+  vm: VmState,
+  fr: InterpFrame,
+  op: ParBoolOp,
+  full_scan: bool,
+  branches: IdSpan,
+  arg_vals: [LiveVal],
+  outs: [ValueId],
+) -> #ok(VmState) | #err(LiveEvalError) {
+  empty_rids: [RegionId] = [];
+  br_ids: [RegionId] = match zir_region_pool_slice(module, branches) { #none -> empty_rids, #some(xs) -> xs };
+  if br_ids.len == 0 { #err(#invalidZir("ParBool missing branches")) } else {
+    first_br = br_ids[0] else #outOfBounds -> 0;
+    pbs = ParBoolState(
+      op:,
+      full_scan:,
+      branches: br_ids,
+      next_idx: 1,
+      fwd: arg_vals,
+      acc_bool: par_bool_identity(op),
+      first_atom: #none,
+      parent_outs: outs,
+    );
+    vm_push_frame(
+      module,
+      vm with { stack = vm.stack.push(fr) },
+      limits,
+      first_br,
+      arg_vals,
+      #parBoolStep(pbs),
+      false,
+    )
+  }
+}
+
+/// Executes direct or indirect closure `#apply`, emitting `#stackOverflow` when `call_depth >= stack_limit`.
+local vm_step_apply(
+  module: ZirModule,
+  atoms: LiveAtoms,
+  limits: StageLimits,
+  stack_limit: int,
+  vm: VmState,
+  fr: InterpFrame,
+  target: ApplyTarget,
+  arg_vals: [LiveVal],
+  outs: [ValueId],
+) -> #ok(VmState) | #err(LiveEvalError) {
+  if vm.call_depth >= stack_limit {
+    fr1 = fr with { locals = bind_all_outs(fr.locals, outs, live_val_atom(atoms.stack_overflow)) };
+    #ok(vm with { stack = vm.stack.push(fr1) })
+  } else {
+    match target {
+      #direct(callee) -> if callee < 0 || callee >= module.funcs.len {
+        #err(#invalidZir("direct call target f" ++ dec_str(callee) ++ " missing"))
+      } else {
+        def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+        fdef = module.funcs[callee] else #outOfBounds -> def_f;
+        vm_push_frame(
+          module,
+          vm with { stack = vm.stack.push(fr) },
+          limits,
+          fdef.body,
+          arg_vals,
+          #writeOutputs(outs),
+          true,
+        )
+      },
+      #indirect -> if arg_vals.len == 0 { #err(#invalidZir("indirect Apply missing closure operand")) } else {
+        callee_v = arg_vals[0] else #outOfBounds -> #vUnit;
+        match callee_v {
+          #vAtom(_) -> {
+            fr1 = fr with { locals = bind_all_outs(fr.locals, outs, callee_v) };
+            #ok(vm with { stack = vm.stack.push(fr1) })
+          },
+          #vClosure(cl) -> {
+            combined = arg_vals.slice(1, arg_vals.len).concat(cl.env);
+            vm_push_frame(
+              module,
+              vm with { stack = vm.stack.push(fr) },
+              limits,
+              cl.body,
+              combined,
+              #writeOutputs(outs),
+              true,
+            )
+          },
+          _ -> #err(#runtimeError("indirect Apply operand is not a closure")),
+        }
+      },
+    }
+  }
+}

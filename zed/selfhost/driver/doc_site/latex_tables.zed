@@ -1,0 +1,397 @@
+//! Data-driven lookup tables and strictly linear `O(N)` tokenizer for offline LaTeX-to-MathML rendering
+//! (`R9-04c` `ZedDoc`).
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/latex_tables.rs
+
+import driver.s1_core.text.{bytes_slice_str, is_ascii_alpha, is_ascii_digit, is_ascii_ws, xml_escape};
+
+import syntax.lexer.scanner.{utf8_char_at};
+
+/// Token emitted by [tokenize_latex].
+///
+/// Mirrors `doc_site::latex_tables::Tok`.
+type LatexTok = #cmd(Utf8String)
+  | #lBrace
+  | #rBrace
+  | #lBracket
+  | #rBracket
+  | #caret
+  | #under
+  | #amp
+  | #rowBreak
+  | #number(Utf8String)
+  | #letter(Utf8String)
+  | #sym(Utf8String);
+
+/// Maps standard LaTeX Greek letter commands (without leading `\`) to Unicode glyphs.
+///
+/// Mirrors `latex_tables::lookup_greek`.
+lookup_greek(cmd: Utf8String) -> Utf8String | #none = match cmd {
+  "Delta" -> "Δ",
+  "Gamma" -> "Γ",
+  "Lambda" -> "Λ",
+  "Omega" -> "Ω",
+  "Phi" -> "Φ",
+  "Pi" -> "Π",
+  "Psi" -> "Ψ",
+  "Sigma" -> "Σ",
+  "Theta" -> "Θ",
+  "Upsilon" -> "Υ",
+  "Xi" -> "Ξ",
+  "alpha" -> "α",
+  "beta" -> "β",
+  "chi" -> "χ",
+  "delta" -> "δ",
+  "ell" -> "ℓ",
+  "epsilon" -> "ϵ",
+  "eta" -> "η",
+  "gamma" -> "γ",
+  "iota" -> "ι",
+  "kappa" -> "κ",
+  "lambda" -> "λ",
+  "mu" -> "μ",
+  "nu" -> "ν",
+  "omega" -> "ω",
+  "phi" -> "ϕ",
+  "pi" -> "π",
+  "psi" -> "ψ",
+  "rho" -> "ρ",
+  "sigma" -> "σ",
+  "tau" -> "τ",
+  "theta" -> "θ",
+  "upsilon" -> "υ",
+  "varepsilon" -> "ε",
+  "varphi" -> "φ",
+  "varpi" -> "ϖ",
+  "varrho" -> "ϱ",
+  "varsigma" -> "ς",
+  "vartheta" -> "ϑ",
+  "xi" -> "ξ",
+  "zeta" -> "ζ",
+  _ -> #none,
+};
+
+/// Maps LaTeX big operators supporting `\munderover` limits to `(glyph, movable_limits)`.
+///
+/// Mirrors `latex_tables::lookup_big_operator`.
+lookup_big_operator(cmd: Utf8String) -> (Utf8String, bool) | #none = match cmd {
+  "bigcap" -> ("⋂", true),
+  "bigcup" -> ("⋃", true),
+  "inf" -> ("inf", true),
+  "int" -> ("∫", false),
+  "lim" -> ("lim", true),
+  "max" -> ("max", true),
+  "min" -> ("min", true),
+  "oint" -> ("∮", false),
+  "prod" -> ("∏", true),
+  "sum" -> ("∑", true),
+  "sup" -> ("sup", true),
+  _ -> #none,
+};
+
+/// Returns `true` for standard named function operators (`\sin`, `\log`, ...).
+///
+/// Mirrors `latex_tables::is_named_func`.
+is_named_func(cmd: Utf8String) -> bool = match cmd {
+  "Pr" -> true,
+  "arccos" -> true,
+  "arcsin" -> true,
+  "arctan" -> true,
+  "arg" -> true,
+  "cos" -> true,
+  "cosh" -> true,
+  "cot" -> true,
+  "csc" -> true,
+  "deg" -> true,
+  "det" -> true,
+  "dim" -> true,
+  "exp" -> true,
+  "gcd" -> true,
+  "ker" -> true,
+  "ln" -> true,
+  "log" -> true,
+  "sec" -> true,
+  "sin" -> true,
+  "sinh" -> true,
+  "tan" -> true,
+  "tanh" -> true,
+  _ -> false,
+};
+
+/// Maps LaTeX operators, relations, arrows, logic symbols, and punctuation to Unicode.
+///
+/// Mirrors `latex_tables::lookup_operator`.
+lookup_operator(cmd: Utf8String) -> Utf8String | #none = match cmd {
+  "#" -> "#",
+  "$" -> "$",
+  "%" -> "%",
+  "&" -> "&",
+  "Leftarrow" -> "⇐",
+  "Leftrightarrow" -> "⇔",
+  "Rightarrow" -> "⇒",
+  "_" -> "_",
+  "angle" -> "∠",
+  "approx" -> "≈",
+  "bot" -> "⊥",
+  "cap" -> "∩",
+  "cdot" -> "⋅",
+  "cdots" -> "⋯",
+  "circ" -> "∘",
+  "cong" -> "≅",
+  "cup" -> "∪",
+  "ddots" -> "⋱",
+  "div" -> "÷",
+  "dots" -> "…",
+  "emptyset" -> "∅",
+  "equiv" -> "≡",
+  "exists" -> "∃",
+  "forall" -> "∀",
+  "ge" -> "≥",
+  "geq" -> "≥",
+  "gets" -> "←",
+  "iff" -> "⇔",
+  "in" -> "∈",
+  "infty" -> "∞",
+  "land" -> "∧",
+  "ldots" -> "…",
+  "le" -> "≤",
+  "leftarrow" -> "←",
+  "leftrightarrow" -> "↔",
+  "leq" -> "≤",
+  "lnot" -> "¬",
+  "lor" -> "∨",
+  "mapsto" -> "↦",
+  "mid" -> "∣",
+  "mp" -> "∓",
+  "nabla" -> "∇",
+  "ne" -> "≠",
+  "neg" -> "¬",
+  "neq" -> "≠",
+  "ni" -> "∋",
+  "notin" -> "∉",
+  "oplus" -> "⊕",
+  "otimes" -> "⊗",
+  "parallel" -> "∥",
+  "partial" -> "∂",
+  "perp" -> "⊥",
+  "pm" -> "±",
+  "propto" -> "∝",
+  "rightarrow" -> "→",
+  "setminus" -> "∖",
+  "sim" -> "∼",
+  "simeq" -> "≃",
+  "subset" -> "⊂",
+  "subseteq" -> "⊆",
+  "supset" -> "⊃",
+  "supseteq" -> "⊇",
+  "times" -> "×",
+  "to" -> "→",
+  "top" -> "⊤",
+  "varnothing" -> "∅",
+  "vdots" -> "⋮",
+  "vee" -> "∨",
+  "wedge" -> "∧",
+  "{" -> "{",
+  "|" -> "‖",
+  "}" -> "}",
+  _ -> #none,
+};
+
+/// Maps LaTeX delimiter commands (without leading `\`) to Unicode delimiter glyphs.
+///
+/// Mirrors `latex_tables::lookup_delimiter`.
+lookup_delimiter(cmd: Utf8String) -> Utf8String | #none = match cmd {
+  "Vert" -> "‖",
+  "backslash" -> "\\",
+  "langle" -> "⟨",
+  "lbrace" -> "{",
+  "lceil" -> "⌈",
+  "lfloor" -> "⌊",
+  "rangle" -> "⟩",
+  "rbrace" -> "}",
+  "rceil" -> "⌉",
+  "rfloor" -> "⌋",
+  "vert" -> "|",
+  "{" -> "{",
+  "|" -> "‖",
+  "}" -> "}",
+  _ -> #none,
+};
+
+/// Maps LaTeX accent commands (without leading `\`) to `(glyph, is_under, stretchy)`.
+///
+/// Mirrors `latex_tables::lookup_accent`.
+lookup_accent(cmd: Utf8String) -> (Utf8String, bool, bool) | #none = match cmd {
+  "bar" -> ("¯", false, false),
+  "ddot" -> ("¨", false, false),
+  "dot" -> ("˙", false, false),
+  "hat" -> ("^", false, false),
+  "overline" -> ("¯", false, true),
+  "tilde" -> ("~", false, false),
+  "underline" -> ("_", true, true),
+  "vec" -> ("→", false, false),
+  "widehat" -> ("^", false, true),
+  "widetilde" -> ("~", false, true),
+  _ -> #none,
+};
+
+/// Maps LaTeX font commands (without leading `\`) to MathML `mathvariant` values.
+///
+/// Mirrors `latex_tables::lookup_mathvariant`.
+lookup_mathvariant(cmd: Utf8String) -> Utf8String | #none = match cmd {
+  "mathbb" -> "double-struck",
+  "mathbf" -> "bold",
+  "mathcal" -> "script",
+  "mathit" -> "italic",
+  "mathrm" -> "normal",
+  "mathtt" -> "monospace",
+  _ -> #none,
+};
+
+/// Maps ASCII uppercase letters under `\mathbb` to Unicode blackboard-bold glyphs.
+///
+/// Mirrors `latex_tables::blackboard_char`.
+blackboard_char(ch: Utf8String) -> Utf8String | #none = match ch {
+  "C" -> "ℂ",
+  "H" -> "ℍ",
+  "N" -> "ℕ",
+  "P" -> "ℙ",
+  "Q" -> "ℚ",
+  "R" -> "ℝ",
+  "Z" -> "ℤ",
+  _ -> #none,
+};
+
+/// Maps LaTeX spacing commands to MathML `<mspace width="..."/>` widths.
+///
+/// Mirrors `latex_tables::lookup_space`.
+lookup_space(cmd: Utf8String) -> Utf8String | #none = match cmd {
+  " " -> "0.25em",
+  "!" -> "-0.167em",
+  "," -> "0.167em",
+  ":" -> "0.222em",
+  ";" -> "0.278em",
+  "qquad" -> "2em",
+  "quad" -> "1em",
+  _ -> #none,
+};
+
+/// Maps supported `\begin{env}...\end{env}` matrix/cases environments to `(open, close)`.
+///
+/// Mirrors `latex_tables::env_delimiters`.
+env_delimiters(env: Utf8String) -> (Utf8String, Utf8String) | #none = match env {
+  "Bmatrix" -> ("{", "}"),
+  "Vmatrix" -> ("‖", "‖"),
+  "align" -> ("", ""),
+  "align*" -> ("", ""),
+  "aligned" -> ("", ""),
+  "bmatrix" -> ("[", "]"),
+  "cases" -> ("{", ""),
+  "gathered" -> ("", ""),
+  "matrix" -> ("", ""),
+  "pmatrix" -> ("(", ")"),
+  "vmatrix" -> ("|", "|"),
+  _ -> #none,
+};
+
+/// Escapes HTML/XML special characters (`&`, `<`, `>`, `"`, `'`).
+///
+/// Mirrors `latex_tables::push_xml_escaped`.
+push_xml_escaped(out: Utf8String, s: Utf8String) -> Utf8String = out ++ xml_escape(s);
+
+/// Returns `true` when Unicode scalar [cp] is an ASCII or Latin/Greek/letter alphabetic scalar.
+local is_math_letter(cp: int) -> bool = is_ascii_alpha(cp)
+  || cp >= 192 && cp <= 687
+  || cp >= 880 && cp <= 1023
+  || cp >= 1024 && cp <= 1279;
+
+/// Tokenizes a LaTeX math string in strictly `O(N)` single-pass linear time.
+///
+/// Mirrors `latex_tables::tokenize_latex`.
+tokenize_latex(src: Utf8String) -> [LatexTok] {
+  bs = src.bytes();
+  n = bs.len;
+  loop {
+    initial i = 0;
+    initial .out: [LatexTok] = [];
+    while i < n;
+    b = bs[i] else #outOfBounds -> 0;
+    if is_ascii_ws(b) {
+      i' = i + 1;
+    } else if b == 92 {
+      nxt = i + 1;
+      if nxt >= n {
+        i' = nxt;
+      } else if (bs[nxt] else #outOfBounds -> 0) == 92 {
+        out' = out.push(#rowBreak);
+        i' = nxt + 1;
+      } else if is_ascii_alpha(bs[nxt] else #outOfBounds -> 0) {
+        end = loop {
+          initial .p = nxt;
+          while p < n && is_ascii_alpha(bs[p] else #outOfBounds -> 0);
+          p' = p + 1;
+        }.p;
+        out' = out.push(#cmd(bytes_slice_str(bs, nxt, end)));
+        i' = end;
+      } else {
+        (_, clen) = utf8_char_at(bs, nxt);
+        step = if clen > 0 then clen else 1;
+        out' = out.push(#cmd(bytes_slice_str(bs, nxt, nxt + step)));
+        i' = nxt + step;
+      };
+    } else if b == 123 {
+      out' = out.push(#lBrace);
+      i' = i + 1;
+    } else if b == 125 {
+      out' = out.push(#rBrace);
+      i' = i + 1;
+    } else if b == 91 {
+      out' = out.push(#lBracket);
+      i' = i + 1;
+    } else if b == 93 {
+      out' = out.push(#rBracket);
+      i' = i + 1;
+    } else if b == 94 {
+      out' = out.push(#caret);
+      i' = i + 1;
+    } else if b == 95 {
+      out' = out.push(#under);
+      i' = i + 1;
+    } else if b == 38 {
+      out' = out.push(#amp);
+      i' = i + 1;
+    } else if is_ascii_digit(b) {
+      end = loop {
+        initial .p = i;
+        while p < n && (is_ascii_digit(bs[p] else #outOfBounds -> 0) || (bs[p] else #outOfBounds -> 0) == 46);
+        p' = p + 1;
+      }.p;
+      out' = out.push(#number(bytes_slice_str(bs, i, end)));
+      i' = end;
+    } else {
+      (cp, clen) = utf8_char_at(bs, i);
+      step = if clen > 0 then clen else 1;
+      ch_s = bytes_slice_str(bs, i, i + step);
+      out' = out.push(if is_math_letter(cp) then #letter(ch_s) else #sym(ch_s));
+      i' = i + step;
+    };
+  }.out
+}
+
+/// Converts a raw [LatexTok] to plain text inside `\text{...}` or font macros.
+///
+/// Mirrors `latex_tables::push_tok_text`.
+tok_plain_text(tok: LatexTok) -> Utf8String = match tok {
+  #cmd(c) -> match lookup_greek(c) { #none -> match lookup_operator(c) { #none -> c, op -> op }, g -> g },
+  #number(n) -> n,
+  #letter(c) -> c,
+  #sym(c) -> c,
+  #lBracket -> "[",
+  #rBracket -> "]",
+  #caret -> "^",
+  #under -> "_",
+  #amp -> "&",
+  #rowBreak -> "\\\\",
+  #lBrace -> "",
+  #rBrace -> "",
+};

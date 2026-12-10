@@ -1,0 +1,159 @@
+//! Shared frame types, raw-group/delimiter readers, blackboard mapping, and `<mtable>` rendering backing
+//! `driver.doc_site.latex`.
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/latex.rs
+
+import driver.doc_site.latex_tables.{LatexTok, blackboard_char, lookup_delimiter, tok_plain_text};
+
+import driver.s1_core.text.{bytes_slice_str, xml_escape};
+
+import syntax.lexer.scanner.{utf8_char_at};
+
+/// Maximum LaTeX nesting depth matching `MAX_LATEX_DEPTH`.
+max_latex_depth() -> int = 32;
+
+/// Sequence stop sentinel kind.
+type StopKind = #eof | #rBrace | #rBracket | #rightDelim | #endEnv;
+
+/// Iterative frame kind controlling MathML assembly on frame exit.
+type LxFrameKind = #seq(StopKind)
+  | #group
+  | #arg
+  | #scriptBase(bool)
+  | #scriptSub(Utf8String, bool)
+  | #scriptSup(Utf8String, bool, #none | #some(Utf8String))
+  | #scriptSupThenSub(Utf8String, bool, Utf8String)
+  | #fracNum
+  | #fracDen(Utf8String)
+  | #binomTop
+  | #binomBot(Utf8String)
+  | #sqrtIdx
+  | #sqrtBody(Utf8String | #none)
+  | #accentArg(Utf8String, bool, bool)
+  | #leftRight(Utf8String)
+  | #envCell(Utf8String, Utf8String, [[Utf8String]], [Utf8String]);
+
+/// Explicit heap stack frame for zero-recursion LaTeX parsing.
+struct LxFrame { kind: LxFrameKind, depth: int, buf: Utf8String }
+
+/// Returns `true` when token at [pos] triggers [stop].
+is_stop_tok(toks: [LatexTok], pos: int, stop: StopKind) -> bool {
+  if pos >= toks.len { true } else {
+    tok = toks[pos] else #outOfBounds -> #rBrace;
+    match stop {
+      #eof -> false,
+      #rBrace -> tok == #rBrace,
+      #rBracket -> tok == #rBracket,
+      #rightDelim -> tok == #cmd("right"),
+      #endEnv -> tok == #cmd("end"),
+    }
+  }
+}
+
+/// Reads raw group text `{ ... }` (or a single token) matching `Parser::parse_raw_group_text`.
+read_raw_group(toks: [LatexTok], pos0: int) -> (int, Utf8String) {
+  if pos0 >= toks.len { (pos0, "") } else {
+    first = toks[pos0] else #outOfBounds -> #rBrace;
+    if first != #lBrace { (pos0 + 1, tok_plain_text(first)) } else {
+      st = loop {
+        initial .p = pos0 + 1;
+        initial nest = 1;
+        initial .text = "";
+        while p < toks.len && nest > 0;
+        t = toks[p] else #outOfBounds -> #rBrace;
+        p' = p + 1;
+        match t {
+          #lBrace -> {
+            nest' = nest + 1;
+            text' = text ++ "{";
+          },
+          #rBrace -> {
+            nest' = nest - 1;
+            if nest - 1 > 0 {
+              text' = text ++ "}";
+            };
+          },
+          other -> {
+            text' = text ++ tok_plain_text(other);
+          },
+        };
+      };
+      (st.p, st.text)
+    }
+  }
+}
+
+/// Reads one delimiter token after `\left` or `\right`.
+read_delim_tok(toks: [LatexTok], pos0: int) -> (int, Utf8String) {
+  if pos0 >= toks.len { (pos0, "") } else {
+    t = toks[pos0] else #outOfBounds -> #rBrace;
+    d = match t {
+      #sym(c) -> if c == "." then "" else c,
+      #lBracket -> "[",
+      #rBracket -> "]",
+      #cmd(c) -> match lookup_delimiter(c) { #none -> c, s -> s },
+      other -> tok_plain_text(other),
+    };
+    (pos0 + 1, d)
+  }
+}
+
+/// Appends [chunk] onto the top frame of [stk], or sets root result when empty.
+emit_to_top(stk: [LxFrame], chunk: Utf8String) -> ([LxFrame], Utf8String) = match stk.pop() {
+  #empty -> ([], chunk),
+  (rest, top) -> (rest.push(top with { buf = top.buf ++ chunk }), ""),
+};
+
+/// Maps `\mathbb` payload letters to Unicode blackboard-bold glyphs.
+map_blackboard(raw: Utf8String) -> Utf8String {
+  bs = raw.bytes();
+  loop {
+    initial i = 0;
+    initial .acc = "";
+    while i < bs.len;
+    (_, clen) = utf8_char_at(bs, i);
+    step = if clen > 0 then clen else 1;
+    ch = bytes_slice_str(bs, i, i + step);
+    mapped = match blackboard_char(ch) { #none -> ch, bb -> bb };
+    acc' = acc ++ xml_escape(mapped);
+    i' = i + step;
+  }.acc
+}
+
+/// Finishes a `\left ... \right` stretchy delimiter pair.
+finish_left_right(toks: [LatexTok], rest: [LxFrame], open: Utf8String, inner: Utf8String, pos: int) -> (
+  [LxFrame],
+  int,
+  Utf8String,
+) {
+  (p2, close) = if pos < toks.len && (toks[pos] else #outOfBounds -> #rBrace) == #cmd("right") {
+    read_delim_tok(toks, pos + 1)
+  } else { (pos, "") };
+  o_tag = if open.byte_len > 0 then "<mo stretchy=\"true\">" ++ xml_escape(open) ++ "</mo>" else "";
+  c_tag = if close.byte_len > 0 then "<mo stretchy=\"true\">" ++ xml_escape(close) ++ "</mo>" else "";
+  (s2, rdone) = emit_to_top(rest, "<mrow>" ++ o_tag ++ inner ++ c_tag ++ "</mrow>");
+  (s2, p2, rdone)
+}
+
+/// Renders an `<mtable>` wrapped in optional stretchy open/close delimiters.
+render_mtable(open: Utf8String, close: Utf8String, rows: [[Utf8String]]) -> Utf8String {
+  o_tag = if open.byte_len > 0 then "<mo stretchy=\"true\">" ++ xml_escape(open) ++ "</mo>" else "";
+  c_tag = if close.byte_len > 0 then "<mo stretchy=\"true\">" ++ xml_escape(close) ++ "</mo>" else "";
+  empty_row: [Utf8String] = [];
+  body = loop ri {
+    initial .acc = "";
+    while ri < rows.len;
+    row = rows[ri] else #outOfBounds -> empty_row;
+    skip = row.len == 1 && (row[0] else #outOfBounds -> "").byte_len == 0;
+    if !skip {
+      cells = loop ci {
+        initial .cs = "";
+        while ci < row.len;
+        cell = row[ci] else #outOfBounds -> "";
+        cs' = cs ++ "<mtd><mrow>" ++ cell ++ "</mrow></mtd>";
+      }.cs;
+      acc' = acc ++ "<mtr>" ++ cells ++ "</mtr>";
+    };
+  }.acc;
+  "<mrow>" ++ o_tag ++ "<mtable>" ++ body ++ "</mtable>" ++ c_tag ++ "</mrow>"
+}

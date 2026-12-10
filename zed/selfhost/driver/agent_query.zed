@@ -1,0 +1,329 @@
+//! Iterative AST/resolver/checker structural query engine (`zedc query`) supporting `--refs`, `--calls`,
+//! `--uses-port`, and `--handle` over canonical `.zed`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_query.rs
+
+import driver.agent_handles.{DeclEntry, extract_decl_entries, resolve_handle};
+
+import driver.agent_json.{hash_source_hex};
+
+import driver.agent_query_render.{
+  QueryHit,
+  QueryMode,
+  QueryOutput,
+  enclosing_decl_name,
+  expr_name,
+  pat_name,
+  sort_hits,
+  type_name,
+};
+
+import driver.agent_query_scan.{
+  QueryEnv,
+  collect_call_hits_scan,
+  collect_port_hits_scan,
+  is_user_span_q,
+  push_query_hit,
+};
+
+import driver.s1_core.error.{DriverError, io_err, rt_err};
+
+import driver.s1_core.text.{str_split_lines, str_split_once, str_trim};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty, sym_id};
+
+import resolve.model.{DefInfo, OverloadSet, Resolution};
+
+import span.source.{source_map_get, source_map_new};
+
+import syntax.ast.{arena_expr, arena_expr_span, arena_pat_span, arena_type_span};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.parser.{parse_module};
+
+/// Executes a resolved structural query against canonical `.zed` [source] using pre-resolved tables.
+///
+/// Mirrors `agent_query::query_source`.
+query_source_with_env(file_name: Utf8String, source: Utf8String, env: QueryEnv, mode: QueryMode) -> #ok(
+  QueryOutput,
+)
+  | #err(DriverError) = match run_query_mode(env, mode) {
+  #err(e) -> #err(e),
+  #ok(res) -> {
+    (mode_tag, target, matched_decl, hits) = res;
+    #ok(
+      QueryOutput(
+        file: file_name,
+        unit_hash: hash_source_hex(source),
+        mode: mode_tag,
+        target:,
+        matched_decl:,
+        hits:,
+      ),
+    )
+  },
+};
+
+/// Executes a parse-only `--handle` or `--uses-port` query directly on raw [source].
+query_source_parsed(file_name: Utf8String, source: Utf8String, mode: QueryMode) -> #ok(QueryOutput)
+  | #err(DriverError) = match source_map_new().add_file(file_name, source) {
+  #fileTooLarge(_, _) -> #err(io_err("source file too large")),
+  #tooManyFiles -> #err(io_err("too many source files")),
+  (sources, file_id) -> {
+    (interner, parsed) = parse_module(file_id, source, interner_new());
+    match source_map_get(sources, file_id) {
+      #none -> #err(rt_err("missing source file entry")),
+      sf -> {
+        decls = extract_decl_entries(parsed.arena, parsed.top_decls, interner, sf, source.byte_len);
+        raw_lines = str_split_lines(source);
+        env = QueryEnv(
+          arena: parsed.arena,
+          decls:,
+          defs: [],
+          overloads: [],
+          decl_defs: Map(),
+          expr_res: Map(),
+          type_res: Map(),
+          pat_res: Map(),
+          selected_calls: Map(),
+          expr_is_concrete: Map(),
+          interner:,
+          sf:,
+          raw_lines:,
+          user_len: source.byte_len,
+        );
+        query_source_with_env(file_name, source, env, mode)
+      },
+    }
+  },
+};
+
+/// Dispatches [mode] against [env].
+local run_query_mode(env: QueryEnv, mode: QueryMode) -> #ok(
+  (Utf8String, Utf8String, DeclEntry | #none, [QueryHit]),
+)
+  | #err(DriverError) = match mode {
+  #handle(raw) -> match resolve_handle(env.decls, raw) {
+    #err(e) -> #err(e),
+    #ok(entry) -> {
+      idx = if entry.line_start > 0 then entry.line_start - 1 else 0;
+      snip = str_trim(env.raw_lines[idx] else #outOfBounds -> "");
+      hit = QueryHit(
+        kind: "handle",
+        name: entry.name,
+        enclosing_decl: entry.name,
+        line: entry.line_start,
+        col: 1,
+        span_start: entry.span.start.raw,
+        span_end: entry.span.end.raw,
+        snippet: snip,
+      );
+      #ok(("handle", raw, entry, [hit]))
+    },
+  },
+  #refs(name) -> {
+    targets = find_defs_by_name(env.defs, env.interner, name, env.user_len);
+    #ok(("refs", name, #none, collect_ref_hits(env, targets)))
+  },
+  #calls(name) -> {
+    targets = find_defs_by_name(env.defs, env.interner, name, env.user_len);
+    #ok(("calls", name, #none, collect_call_hits_scan(env, name, targets)))
+  },
+  #usesPort(port) -> #ok(("uses-port", port, #none, collect_port_hits_scan(env, port))),
+};
+
+/// Finds all user definitions matching [name] (`foo` or `Type.method`), preferring top-level definitions.
+///
+/// Mirrors `agent_query::find_defs_by_name`.
+find_defs_by_name(defs: [DefInfo], interner: StringInterner, name: Utf8String, user_byte_len: int) -> Set(
+  int,
+) {
+  mparts = str_split_once(name, ".");
+  st = loop i {
+    initial .top: Set(int) = Set();
+    initial .locs: Set(int) = Set();
+    while i < defs.len;
+    (top', locs') = match defs[i] {
+      #outOfBounds -> (top, locs),
+      info -> {
+        in_user = info.span.is_synthetic || info.span.start.raw < user_byte_len;
+        if in_user {
+          rname = interner_resolve_or_empty(interner, sym_id(info.name.raw));
+          matched = match mparts {
+            #none -> rname == name,
+            (rq, mq) -> match info.kind {
+              #dkMethod(recv) -> interner_resolve_or_empty(interner, sym_id(recv.raw)) == rq && rname == mq,
+              _ -> false,
+            },
+          };
+          if matched { if info.is_top then (top.insert(i), locs) else (top, locs.insert(i)) } else {
+            (top, locs)
+          }
+        } else { (top, locs) }
+      },
+    };
+  };
+  if st.top.len == 0 then st.locs else st.top
+}
+
+/// Returns `true` when [res] resolves to any `DefId` in [targets].
+///
+/// Mirrors `agent_query::resolution_matches_defs`.
+resolution_matches_defs(res: Resolution, overloads: [OverloadSet], targets: Set(int)) -> bool = match res {
+  #resSingle(id) -> targets.contains(id.raw),
+  #resOverload(os_id) -> overload_matches_targets(overloads, os_id.raw, targets),
+  #resUfcs(u) -> overload_matches_targets(overloads, u.candidates.raw, targets),
+  _ -> false,
+};
+
+/// Checks if any candidate in overload set [os_idx] lies in [targets].
+local overload_matches_targets(overloads: [OverloadSet], os_idx: int, targets: Set(int)) -> bool {
+  match overloads[os_idx] {
+    #outOfBounds -> false,
+    os -> loop i {
+      initial .hit = false;
+      while i < os.candidates.defs.len && !hit;
+      if targets.contains(os.candidates.defs[i] else #outOfBounds -> -1) {
+        hit' = true;
+      };
+    }.hit,
+  }
+}
+
+/// Collects all `def`, `expr_ref`, `type_ref`, and `pat_ref` hits for [targets].
+local collect_ref_hits(env: QueryEnv, targets: Set(int)) -> [QueryHit] {
+  s0 = collect_def_hits(env, targets, [], Set());
+  (h1, seen1) = s0;
+  s1 = collect_expr_ref_hits(env, targets, h1, seen1);
+  (h2, seen2) = s1;
+  s2 = collect_type_pat_ref_hits(env, targets, h2, seen2);
+  (h3, _) = s2;
+  sort_hits(h3)
+}
+
+/// Collects definition site hits for [targets].
+local collect_def_hits(
+  env: QueryEnv,
+  targets: Set(int),
+  hits0: [QueryHit],
+  seen0: Set((int, int, Utf8String)),
+) -> ([QueryHit], Set((int, int, Utf8String))) {
+  st = loop i {
+    initial .hits = hits0;
+    initial .seen = seen0;
+    while i < env.defs.len;
+    if targets.contains(i) {
+      (hits', seen') = match env.defs[i] {
+        #outOfBounds -> (hits, seen),
+        info -> if is_user_span_q(info.span, env.user_len) {
+          nm = interner_resolve_or_empty(env.interner, sym_id(info.name.raw));
+          enc = enclosing_decl_name(env.decls, info.span);
+          push_query_hit(env, hits, seen, "def", nm, enc, info.span)
+        } else { (hits, seen) },
+      };
+    };
+  };
+  (st.hits, st.seen)
+}
+
+/// Collects expression reference hits for [targets].
+local collect_expr_ref_hits(
+  env: QueryEnv,
+  targets: Set(int),
+  hits0: [QueryHit],
+  seen0: Set((int, int, Utf8String)),
+) -> ([QueryHit], Set((int, int, Utf8String))) {
+  st = loop eid {
+    initial .hits = hits0;
+    initial .seen = seen0;
+    while eid < env.arena.exprs.len;
+    (hits', seen') = match env.expr_res.get(eid) {
+      #notFound -> (hits, seen),
+      res -> if expr_ref_hit_matches(env, eid, res, targets) {
+        match arena_expr_span(env.arena, eid) {
+          #none -> (hits, seen),
+          sp -> if is_user_span_q(sp, env.user_len) {
+            nm = expr_name(env.arena, eid, env.interner);
+            enc = enclosing_decl_name(env.decls, sp);
+            push_query_hit(env, hits, seen, "expr_ref", nm, enc, sp)
+          } else { (hits, seen) },
+        }
+      } else { (hits, seen) },
+    };
+  };
+  (st.hits, st.seen)
+}
+
+/// Collects type and pattern reference hits for [targets].
+local collect_type_pat_ref_hits(
+  env: QueryEnv,
+  targets: Set(int),
+  hits0: [QueryHit],
+  seen0: Set((int, int, Utf8String)),
+) -> ([QueryHit], Set((int, int, Utf8String))) {
+  st1 = loop tid {
+    initial .hits = hits0;
+    initial .seen = seen0;
+    while tid < env.arena.types.len;
+    (hits', seen') = match env.type_res.get(tid) {
+      #notFound -> (hits, seen),
+      res -> if resolution_matches_defs(res, env.overloads, targets) {
+        match arena_type_span(env.arena, tid) {
+          #none -> (hits, seen),
+          sp -> if is_user_span_q(sp, env.user_len) {
+            nm = type_name(env.arena, tid, env.interner);
+            enc = enclosing_decl_name(env.decls, sp);
+            push_query_hit(env, hits, seen, "type_ref", nm, enc, sp)
+          } else { (hits, seen) },
+        }
+      } else { (hits, seen) },
+    };
+  };
+  st2 = loop pid {
+    initial .hits = st1.hits;
+    initial .seen = st1.seen;
+    while pid < env.arena.pats.len;
+    (hits', seen') = match env.pat_res.get(pid) {
+      #notFound -> (hits, seen),
+      res -> if resolution_matches_defs(res, env.overloads, targets) {
+        match arena_pat_span(env.arena, pid) {
+          #none -> (hits, seen),
+          sp -> if is_user_span_q(sp, env.user_len) {
+            nm = pat_name(env.arena, pid, env.interner);
+            enc = enclosing_decl_name(env.decls, sp);
+            push_query_hit(env, hits, seen, "pat_ref", nm, enc, sp)
+          } else { (hits, seen) },
+        }
+      } else { (hits, seen) },
+    };
+  };
+  (st2.hits, st2.seen)
+}
+
+/// Checks whether expression reference [eid] with resolution [res] matches [targets].
+local expr_ref_hit_matches(env: QueryEnv, eid: ExprId, res: Resolution, targets: Set(int)) -> bool {
+  match arena_expr(env.arena, eid) {
+    #field(f) -> match env.expr_res.get(f.receiver) {
+      #resUnitQual(_) -> resolution_matches_defs(res, env.overloads, targets),
+      _ -> match env.selected_calls.get(eid) { #notFound -> false, sel -> targets.contains(sel) },
+    },
+    #safeField(f) -> match env.expr_res.get(f.receiver) {
+      #resUnitQual(_) -> resolution_matches_defs(res, env.overloads, targets),
+      _ -> match env.selected_calls.get(eid) { #notFound -> false, sel -> targets.contains(sel) },
+    },
+    #methodCall(_) -> match env.selected_calls.get(eid) {
+      #notFound -> resolution_matches_defs(res, env.overloads, targets),
+      sel -> targets.contains(sel),
+    },
+    #infixCall(_) -> match env.selected_calls.get(eid) {
+      #notFound -> resolution_matches_defs(res, env.overloads, targets),
+      sel -> targets.contains(sel),
+    },
+    #call(_) -> match env.selected_calls.get(eid) {
+      #notFound -> resolution_matches_defs(res, env.overloads, targets),
+      sel -> targets.contains(sel),
+    },
+    _ -> resolution_matches_defs(res, env.overloads, targets),
+  }
+}

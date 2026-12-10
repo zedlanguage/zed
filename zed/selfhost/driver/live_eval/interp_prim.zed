@@ -1,0 +1,390 @@
+//! Canonical ZIR primitive evaluator implementing exact integer, IEEE-754 `f64`, rational, comparison,
+//! bitwise, tuple/array, record, bytes, string, cast, and atom operations with metered memory checks
+//! (`design/05-08` Rule 1).
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/interp_prim.rs
+
+import driver.live_eval.cap.{LiveEvalError};
+
+import driver.live_eval.interp_cast_str.{
+  LiveAtoms,
+  LiveVal,
+  live_val_atom,
+  live_val_eq,
+  live_val_is_atom,
+  try_eval_cast_or_str_ext,
+};
+
+import driver.live_eval.interp_prim_coll.{
+  check_prim_mem,
+  eval_array_prim,
+  eval_atom_prim,
+  eval_bytes_prim,
+  eval_record_prim,
+  eval_str_prim,
+};
+
+import num.float.{CanonF64, canon_f64_get, f64_to_bits};
+
+import num.rat.{Rat, rat_add, rat_cmp, rat_div, rat_mul, rat_neg, rat_sub};
+
+import zir.ir_ops.{PrimOp};
+
+/// Maximum permitted shift distance matching `MAX_SHIFT_BITS`.
+local max_shift_bits() -> int = 1048576;
+
+/// Estimates deterministic memory bytes held by [val] iteratively for `StageLimits.mem_limit_bytes`.
+///
+/// Mirrors `live_eval::interp_prim::estimate_value_bytes`.
+estimate_live_val_bytes(val: LiveVal) -> int = loop {
+  initial stk: [LiveVal] = [val];
+  initial .total = 0;
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      stk' = [];
+    },
+    (rest, cur) -> match cur {
+      #vUnit -> {
+        total' = total + 16;
+        stk' = rest;
+      },
+      #vBool(_) -> {
+        total' = total + 16;
+        stk' = rest;
+      },
+      #vF64(_) -> {
+        total' = total + 16;
+        stk' = rest;
+      },
+      #vInt(_) -> {
+        total' = total + 24;
+        stk' = rest;
+      },
+      #vRat(_) -> {
+        total' = total + 48;
+        stk' = rest;
+      },
+      #vStr(s) -> {
+        total' = total + 24 + s.byte_len;
+        stk' = rest;
+      },
+      #vBytes(raw) -> {
+        total' = total + 24 + raw.len;
+        stk' = rest;
+      },
+      #vTuple(xs) -> {
+        total' = total + 24 + xs.len * 8;
+        stk' = rest.concat(xs);
+      },
+      #vRecord(fs) -> {
+        total' = total + 32 + fs.len * 16;
+        stk' = loop i {
+          initial .s = rest;
+          while i < fs.len;
+          s' = match fs[i] { #outOfBounds -> s, rf -> s.push(rf.val) };
+        }.s;
+      },
+      #vAtom(av) -> {
+        total' = total + 24 + av.payload.len * 8;
+        stk' = rest.concat(av.payload);
+      },
+      #vClosure(cl) -> {
+        total' = total + 32 + cl.env.len * 8;
+        stk' = rest.concat(cl.env);
+      },
+    },
+  };
+}.total;
+
+/// Evaluates one ZIR [PrimOp] over concrete [LiveVal] operands under exact `zed-kernel` semantics.
+///
+/// Mirrors `live_eval::interp_prim::eval_zir_prim`.
+eval_zir_prim(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, remaining_mem: int) -> #ok(LiveVal)
+  | #err(LiveEvalError) = match try_eval_cast_or_str_ext(op, args, atoms, remaining_mem) {
+  #some(res) -> res,
+  #none -> match op {
+    #add -> eval_arith_bin(op, args, atoms, remaining_mem),
+    #sub -> eval_arith_bin(op, args, atoms, remaining_mem),
+    #mul -> eval_arith_bin(op, args, atoms, remaining_mem),
+    #div -> eval_arith_bin(op, args, atoms, remaining_mem),
+    #mod -> eval_arith_bin(op, args, atoms, remaining_mem),
+    #pow -> eval_arith_bin(op, args, atoms, remaining_mem),
+    #neg -> eval_unary_arith(op, args),
+    #abs -> eval_unary_arith(op, args),
+    #eq -> eval_cmp_prim(op, args),
+    #ne -> eval_cmp_prim(op, args),
+    #lt -> eval_cmp_prim(op, args),
+    #le -> eval_cmp_prim(op, args),
+    #gt -> eval_cmp_prim(op, args),
+    #ge -> eval_cmp_prim(op, args),
+    #and -> eval_bool_prim(op, args),
+    #or -> eval_bool_prim(op, args),
+    #not -> eval_bool_prim(op, args),
+    #xor -> eval_bool_prim(op, args),
+    #bitAnd -> eval_bit_prim(op, args, atoms, remaining_mem),
+    #bitOr -> eval_bit_prim(op, args, atoms, remaining_mem),
+    #bitXor -> eval_bit_prim(op, args, atoms, remaining_mem),
+    #bitNot -> eval_bit_prim(op, args, atoms, remaining_mem),
+    #shl -> eval_bit_prim(op, args, atoms, remaining_mem),
+    #shr -> eval_bit_prim(op, args, atoms, remaining_mem),
+    #tupleMake -> eval_make_tuple(args, remaining_mem),
+    #arrayMake -> eval_make_tuple(args, remaining_mem),
+    #tupleGet(idx) -> eval_tuple_get(args, idx, atoms),
+    #arrayLen -> eval_array_prim(op, args, atoms, remaining_mem),
+    #arrayGet -> eval_array_prim(op, args, atoms, remaining_mem),
+    #arrayPush -> eval_array_prim(op, args, atoms, remaining_mem),
+    #arrayPop -> eval_array_prim(op, args, atoms, remaining_mem),
+    #arraySet -> eval_array_prim(op, args, atoms, remaining_mem),
+    #recordMake -> eval_record_prim(op, args, remaining_mem),
+    #recordGet(_) -> eval_record_prim(op, args, remaining_mem),
+    #recordWith(_) -> eval_record_prim(op, args, remaining_mem),
+    #bytesMake -> eval_bytes_prim(op, args, atoms, remaining_mem),
+    #bytesLen -> eval_bytes_prim(op, args, atoms, remaining_mem),
+    #bytesGet -> eval_bytes_prim(op, args, atoms, remaining_mem),
+    #bytesConcat -> eval_bytes_prim(op, args, atoms, remaining_mem),
+    #strFromCodepoint -> eval_str_prim(op, args, atoms, remaining_mem),
+    #strCharAt -> eval_str_prim(op, args, atoms, remaining_mem),
+    #strSlice -> eval_str_prim(op, args, atoms, remaining_mem),
+    #strByteAt -> eval_str_prim(op, args, atoms, remaining_mem),
+    #strLen -> eval_str_prim(op, args, atoms, remaining_mem),
+    #strByteLen -> eval_str_prim(op, args, atoms, remaining_mem),
+    #strBytes -> eval_str_prim(op, args, atoms, remaining_mem),
+    #strFromBytes -> eval_str_prim(op, args, atoms, remaining_mem),
+    #atomWrap(_) -> eval_atom_prim(op, args),
+    #atomTag -> eval_atom_prim(op, args),
+    #atomPayload -> eval_atom_prim(op, args),
+    #atomIs(_) -> eval_atom_prim(op, args),
+    #isAnyAtom -> eval_atom_prim(op, args),
+    _ -> #err(#runtimeError("unsupported ZIR primitive in live interpreter")),
+  },
+};
+
+/// Evaluates binary arithmetic and string concatenation primitives.
+local eval_arith_bin(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, rem: int) -> #ok(LiveVal)
+  | #err(LiveEvalError) {
+  if args.len != 2 { #err(#runtimeError("binary arithmetic expects 2 operands")) } else {
+    a = args[0] else #outOfBounds -> #vUnit;
+    b = args[1] else #outOfBounds -> #vUnit;
+    if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(b) { #ok(b) } else {
+      match a {
+        #vStr(sa) -> match b {
+          #vStr(sb) -> if op is #add {
+            match check_prim_mem(sa.byte_len + sb.byte_len, rem) {
+              #err(e) -> #err(e),
+              #ok -> #ok(#vStr(sa ++ sb)),
+            }
+          } else { #err(#runtimeError("invalid string arithmetic op")) },
+          _ -> #err(#runtimeError("mismatched string operand")),
+        },
+        #vInt(ia) -> match b {
+          #vInt(ib) -> eval_int_bin(op, ia, ib, atoms),
+          _ -> #err(#runtimeError("mismatched integer operand")),
+        },
+        #vF64(fa) -> match b {
+          #vF64(fb) -> eval_f64_bin(op, fa, fb),
+          _ -> #err(#runtimeError("mismatched float operand")),
+        },
+        #vRat(ra) -> match b {
+          #vRat(rb) -> eval_rat_bin(op, ra, rb, atoms),
+          _ -> #err(#runtimeError("mismatched rat operand")),
+        },
+        _ -> #err(#runtimeError("invalid arithmetic operand")),
+      }
+    }
+  }
+}
+
+/// Evaluates exact integer binary arithmetic (`+`, `-`, `*`, `div`, `mod`, `^`).
+local eval_int_bin(op: PrimOp, a: int, b: int, atoms: LiveAtoms) -> #ok(LiveVal)
+  | #err(LiveEvalError) = match op {
+  #add -> #ok(#vInt(a + b)),
+  #sub -> #ok(#vInt(a - b)),
+  #mul -> #ok(#vInt(a * b)),
+  #div -> if b == 0 { #ok(live_val_atom(atoms.div_by_zero)) } else { #ok(#vInt(a div b)) },
+  #mod -> if b <= 0 then #ok(live_val_atom(atoms.div_by_zero)) else #ok(#vInt(a mod b)),
+  #pow -> if b < 0 { #ok(live_val_atom(atoms.invalid)) } else {
+    res = loop {
+      initial base = a;
+      initial exp = b;
+      initial .acc = 1;
+      while exp > 0;
+      if bitAnd(exp, 1) != 0 {
+        acc' = acc * base;
+      };
+      base' = base * base;
+      exp' = shr(exp, 1);
+    }.acc;
+    #ok(#vInt(res))
+  },
+  _ -> #err(#runtimeError("invalid integer binary op")),
+};
+
+/// Evaluates IEEE-754 `f64` binary arithmetic.
+local eval_f64_bin(op: PrimOp, fa: CanonF64, fb: CanonF64) -> #ok(LiveVal) | #err(LiveEvalError) {
+  a = canon_f64_get(fa);
+  b = canon_f64_get(fb);
+  match op {
+    #add -> #ok(#vF64(CanonF64(bits: f64_to_bits(a + b)))),
+    #sub -> #ok(#vF64(CanonF64(bits: f64_to_bits(a - b)))),
+    #mul -> #ok(#vF64(CanonF64(bits: f64_to_bits(a * b)))),
+    #div -> #ok(#vF64(CanonF64(bits: f64_to_bits(a / b)))),
+    _ -> #err(#runtimeError("unsupported f64 binary op")),
+  }
+}
+
+/// Evaluates exact rational binary arithmetic.
+local eval_rat_bin(op: PrimOp, ra: Rat, rb: Rat, atoms: LiveAtoms) -> #ok(LiveVal)
+  | #err(LiveEvalError) = match op {
+  #add -> #ok(#vRat(rat_add(ra, rb))),
+  #sub -> #ok(#vRat(rat_sub(ra, rb))),
+  #mul -> #ok(#vRat(rat_mul(ra, rb))),
+  #div -> match rat_div(ra, rb) {
+    #divByZero -> #ok(live_val_atom(atoms.div_by_zero)),
+    #nonPositiveModulus -> #ok(live_val_atom(atoms.invalid)),
+    #negativeExponent -> #ok(live_val_atom(atoms.invalid)),
+    #negativeRoot -> #ok(live_val_atom(atoms.invalid)),
+    #nonPositiveDegree -> #ok(live_val_atom(atoms.invalid)),
+    #exponentOverflow(_) -> #ok(live_val_atom(atoms.invalid)),
+    #modulusOverflow(_) -> #ok(live_val_atom(atoms.invalid)),
+    #invalidFloat -> #ok(live_val_atom(atoms.invalid)),
+    q -> #ok(#vRat(q)),
+  },
+  _ -> #err(#runtimeError("unsupported rat binary op")),
+};
+
+/// Evaluates unary `#neg` and `#abs`.
+local eval_unary_arith(op: PrimOp, args: [LiveVal]) -> #ok(LiveVal) | #err(LiveEvalError) {
+  if args.len != 1 { #err(#runtimeError("unary arithmetic expects 1 operand")) } else {
+    v = args[0] else #outOfBounds -> #vUnit;
+    match v {
+      #vAtom(_) -> #ok(v),
+      #vInt(n) -> #ok(#vInt(if op is #neg then 0 - n else if n < 0 then 0 - n else n)),
+      #vF64(f) -> {
+        x = canon_f64_get(f);
+        out = if op is #neg then -x else if x < 0.0 then -x else x;
+        #ok(#vF64(CanonF64(bits: f64_to_bits(out))))
+      },
+      #vRat(r) -> if op is #neg then #ok(#vRat(rat_neg(r))) else #ok(#vRat(r)),
+      _ -> #err(#runtimeError("invalid unary arithmetic operand")),
+    }
+  }
+}
+
+/// Evaluates equality and ordering comparisons.
+local eval_cmp_prim(op: PrimOp, args: [LiveVal]) -> #ok(LiveVal) | #err(LiveEvalError) {
+  if args.len != 2 { #err(#runtimeError("comparison expects 2 operands")) } else {
+    a = args[0] else #outOfBounds -> #vUnit;
+    b = args[1] else #outOfBounds -> #vUnit;
+    if live_val_is_atom(a) && !(op is #eq) && !(op is #ne) { #ok(a) } else if live_val_is_atom(b)
+      && !(op is #eq)
+      && !(op is #ne) { #ok(b) } else if op is #eq { #ok(#vBool(live_val_eq(a, b))) } else if op is #ne {
+      #ok(#vBool(!live_val_eq(a, b)))
+    } else {
+      ord: int | #none = match a {
+        #vInt(ia) -> match b { #vInt(ib) -> if ia < ib then -1 else if ia > ib then 1 else 0, _ -> #none },
+        #vF64(fa) -> match b {
+          #vF64(fb) -> {
+            x = canon_f64_get(fa);
+            y = canon_f64_get(fb);
+            if x < y then -1 else if x > y then 1 else 0
+          },
+          _ -> #none,
+        },
+        #vRat(ra) -> match b {
+          #vRat(rb) -> match rat_cmp(ra, rb) { #lt -> -1, #eq -> 0, #gt -> 1 },
+          _ -> #none,
+        },
+        _ -> #none,
+      };
+      match ord {
+        #none -> #err(#runtimeError("incomparable operands")),
+        c -> #ok(#vBool(match op { #lt -> c < 0, #le -> c <= 0, #gt -> c > 0, #ge -> c >= 0, _ -> false })),
+      }
+    }
+  }
+}
+
+/// Evaluates boolean `#and`, `#or`, `#not`, and `#xor`.
+local eval_bool_prim(op: PrimOp, args: [LiveVal]) -> #ok(LiveVal) | #err(LiveEvalError) = if op is #not {
+  if args.len != 1 { #err(#runtimeError("Not expects 1 operand")) } else {
+    v = args[0] else #outOfBounds -> #vUnit;
+    match v {
+      #vAtom(_) -> #ok(v),
+      #vBool(b) -> #ok(#vBool(!b)),
+      _ -> #err(#runtimeError("Not expects bool")),
+    }
+  }
+} else if args.len != 2 { #err(#runtimeError("boolean op expects 2 operands")) } else {
+  a = args[0] else #outOfBounds -> #vUnit;
+  b = args[1] else #outOfBounds -> #vUnit;
+  if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(b) { #ok(b) } else {
+    match a {
+      #vBool(x) -> match b {
+        #vBool(y) -> #ok(#vBool(match op { #and -> x && y, #or -> x || y, #xor -> x != y, _ -> false })),
+        _ -> #err(#runtimeError("boolean op expects bool")),
+      },
+      _ -> #err(#runtimeError("boolean op expects bool")),
+    }
+  }
+};
+
+/// Evaluates bitwise `&`, `|`, `^`, `~`, `shl`, and `shr`.
+local eval_bit_prim(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, rem: int) -> #ok(LiveVal)
+  | #err(LiveEvalError) = if op is #bitNot {
+  if args.len != 1 { #err(#runtimeError("BitNot expects 1 operand")) } else {
+    v = args[0] else #outOfBounds -> #vUnit;
+    match v {
+      #vAtom(_) -> #ok(v),
+      #vInt(n) -> #ok(#vInt(-1 - n)),
+      _ -> #err(#runtimeError("BitNot expects int")),
+    }
+  }
+} else if args.len != 2 { #err(#runtimeError("bitwise op expects 2 operands")) } else {
+  a = args[0] else #outOfBounds -> #vUnit;
+  b = args[1] else #outOfBounds -> #vUnit;
+  if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(b) { #ok(b) } else {
+    match a {
+      #vInt(lhs) -> match b {
+        #vInt(rhs) -> match op {
+          #bitAnd -> #ok(#vInt(bitAnd(lhs, rhs))),
+          #bitOr -> #ok(#vInt(bitOr(lhs, rhs))),
+          #bitXor -> #ok(#vInt(bitXor(lhs, rhs))),
+          #shl -> if rhs < 0 || rhs > max_shift_bits() { #ok(live_val_atom(atoms.invalid)) } else {
+            need = if lhs == 0 then 0 else rhs div 8 + 16;
+            match check_prim_mem(need, rem) { #err(e) -> #err(e), #ok -> #ok(#vInt(shl(lhs, rhs))) }
+          },
+          #shr -> if rhs < 0 || rhs > max_shift_bits() { #ok(live_val_atom(atoms.invalid)) } else {
+            #ok(#vInt(shr(lhs, rhs)))
+          },
+          _ -> #err(#runtimeError("invalid bitwise op")),
+        },
+        _ -> #err(#runtimeError("bitwise op expects int")),
+      },
+      _ -> #err(#runtimeError("bitwise op expects int")),
+    }
+  }
+};
+
+/// Evaluates `TupleMake` / `ArrayMake`.
+local eval_make_tuple(args: [LiveVal], rem: int) -> #ok(LiveVal) | #err(LiveEvalError) = match check_prim_mem(
+  args.len * 24,
+  rem,
+) {
+  #err(e) -> #err(e),
+  #ok -> #ok(#vTuple(args)),
+};
+
+/// Evaluates `TupleGet(idx)`.
+local eval_tuple_get(args: [LiveVal], idx: int, atoms: LiveAtoms) -> #ok(LiveVal) | #err(LiveEvalError) {
+  if args.len != 1 { #err(#runtimeError("TupleGet expects 1 operand")) } else {
+    tup = args[0] else #outOfBounds -> #vUnit;
+    match tup {
+      #vAtom(_) -> #ok(tup),
+      #vTuple(xs) -> if idx >= 0 && idx < xs.len { #ok(xs[idx] else #outOfBounds -> #vUnit) } else {
+        #ok(live_val_atom(atoms.out_of_bounds))
+      },
+      _ -> #err(#runtimeError("TupleGet expects tuple")),
+    }
+  }
+}

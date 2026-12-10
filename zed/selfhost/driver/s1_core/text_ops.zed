@@ -1,0 +1,174 @@
+//! Lower-level byte-scanning, case folding, line splitting, decimal/hex formatting, identifier boundary, and
+//! XML escaping helpers backing `driver.s1_core.text`.
+//!
+//! Pure, strictly iterative (`O(n)`), zero ambient capabilities (`PortCaps = []`).
+
+import ds.id.{int_to_str};
+
+/// Extracts exact UTF-8 byte range `[lo, hi)` from [bs] into a `Utf8String`.
+bytes_slice_str_impl(bs: Bytes, lo: int, hi: int) -> Utf8String = if lo < 0 || hi <= lo || hi > bs.len {
+  ""
+} else { str_from_bytes(bs.slice(lo, hi)) else #badEncoding -> "" };
+
+/// Finds the first byte offset of [needle] in [hay] starting at [from_pos], or `-1`.
+str_find_sub_from_impl(hay: Utf8String, needle: Utf8String, from_pos: int) -> int {
+  hb = hay.bytes();
+  nb = needle.bytes();
+  nlen = nb.len;
+  start = if from_pos < 0 then 0 else from_pos;
+  if nlen == 0 { if start <= hb.len then start else -1 } else if start + nlen > hb.len { -1 } else {
+    first = nb[0] else #outOfBounds -> -1;
+    limit = hb.len - nlen;
+    loop {
+      initial i = start;
+      initial .found = -1;
+      while i <= limit && found < 0;
+      if (hb[i] else #outOfBounds -> -2) == first {
+        eq = loop k {
+          initial .ok = true;
+          while k < nlen && ok;
+          if (hb[i + k] else #outOfBounds -> -1) != (nb[k] else #outOfBounds -> -2) {
+            ok' = false;
+          };
+        }.ok;
+        if eq {
+          found' = i;
+        };
+      };
+      i' = i + 1;
+    }.found
+  }
+}
+
+/// Converts ASCII uppercase letters in [s] to lowercase.
+str_to_lower_ascii_impl(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  st = loop {
+    initial i = 0;
+    initial .start = 0;
+    initial .acc = "";
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    if b >= 65 && b <= 90 {
+      low = b + 32;
+      ch = if low >= 97 && low <= 122 then from_codepoint(low) else "";
+      acc' = acc ++ bytes_slice_str_impl(bs, start, i) ++ ch;
+      start' = i + 1;
+    };
+    i' = i + 1;
+  };
+  st.acc ++ bytes_slice_str_impl(bs, st.start, bs.len)
+}
+
+/// Splits [s] into lines stripping trailing `\n` and `\r\n`, matching Rust `str::lines`.
+str_split_lines_impl(s: Utf8String) -> [Utf8String] {
+  bs = s.bytes();
+  n = bs.len;
+  if n == 0 { [] } else {
+    st = loop {
+      initial i = 0;
+      initial .start = 0;
+      initial .out: [Utf8String] = [];
+      while i < n;
+      if (bs[i] else #outOfBounds -> 0) == 10 {
+        end = if i > start && (bs[i - 1] else #outOfBounds -> 0) == 13 then i - 1 else i;
+        out' = out.push(bytes_slice_str_impl(bs, start, end));
+        start' = i + 1;
+      };
+      i' = i + 1;
+    };
+    if st.start < n {
+      end = if (bs[n - 1] else #outOfBounds -> 0) == 13 then n - 1 else n;
+      st.out.push(bytes_slice_str_impl(bs, st.start, end))
+    } else { st.out }
+  }
+}
+
+/// Parses a non-negative ASCII base-10 integer, or returns `#none`.
+parse_uint_ascii_impl(s: Utf8String) -> int | #none {
+  bs = s.bytes();
+  if bs.len == 0 { #none } else {
+    st = loop i {
+      initial .ok = true;
+      initial .acc = 0;
+      while i < bs.len && ok;
+      b = bs[i] else #outOfBounds -> 0;
+      if b < 48 || b > 57 {
+        ok' = false;
+      } else {
+        acc' = acc * 10 + (b - 48);
+      };
+    };
+    if st.ok then st.acc else #none
+  }
+}
+
+/// Returns `true` iff byte [b] is a valid Zed identifier continuation byte (`[A-Za-z0-9_']`).
+local ident_cont_b(b: int) -> bool = b >= 65 && b <= 90
+  || b >= 97 && b <= 122
+  || b >= 48 && b <= 57
+  || b == 95
+  || b == 39;
+
+/// Finds the first standalone identifier occurrence of [ident] in [slice].
+find_ident_offset_impl(slice: Utf8String, ident: Utf8String) -> int | #none {
+  ilen = ident.byte_len;
+  sb = slice.bytes();
+  if ilen == 0 || sb.len < ilen { #none } else {
+    res = loop {
+      initial pos = 0;
+      initial .hit = -1;
+      while pos + ilen <= sb.len && hit < 0;
+      found = str_find_sub_from_impl(slice, ident, pos);
+      if found < 0 {
+        pos' = sb.len;
+      } else {
+        left_ok = found == 0 || !ident_cont_b(sb[found - 1] else #outOfBounds -> 0);
+        end = found + ilen;
+        right_ok = end >= sb.len || !ident_cont_b(sb[end] else #outOfBounds -> 0);
+        if left_ok && right_ok {
+          hit' = found;
+        } else {
+          pos' = found + 1;
+        };
+      };
+    }.hit;
+    if res < 0 then #none else res
+  }
+}
+
+/// Escapes HTML/XML special characters (`&`, `<`, `>`, `"`, `'`) in [s] in `O(n)` time.
+xml_escape_impl(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  st = loop {
+    initial i = 0;
+    initial .start = 0;
+    initial .acc = "";
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    rep = if b == 38 { "&amp;" } else if b == 60 { "&lt;" } else if b == 62 { "&gt;" } else if b == 34 {
+      "&quot;"
+    } else if b == 39 { "&#39;" } else { "" };
+    if rep.byte_len > 0 {
+      acc' = acc ++ bytes_slice_str_impl(bs, start, i) ++ rep;
+      start' = i + 1;
+    };
+    i' = i + 1;
+  };
+  st.acc ++ bytes_slice_str_impl(bs, st.start, bs.len)
+}
+
+/// Formats integer [n] as a canonical decimal string.
+dec_str_impl(n: int) -> Utf8String = int_to_str(n);
+
+/// Formats a nibble `0..=15` as a single lowercase hex character with statically narrowed scalar domain.
+local hex_nibble_char(n: int) -> Utf8String = if n >= 0 && n <= 15 {
+  from_codepoint(if n < 10 then 48 + n else 87 + n)
+} else { "0" };
+
+/// Formats a byte `0..=255` as two lowercase hex digits.
+hex_byte_lower_impl(b: int) -> Utf8String {
+  hi = bitAnd(shr(b, 4), 15);
+  lo = bitAnd(b, 15);
+  hex_nibble_char(hi) ++ hex_nibble_char(lo)
+}

@@ -1,0 +1,169 @@
+//! Verified ZIR artifact, BLAKE3-authenticated `ZEDLIVE` binary envelope, and read-only [LiveSlotSnapshot] /
+//! [LiveTableStats] telemetry records (`design/05-08`).
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/types.rs
+
+import driver.live_eval.cap.{ExecutionTier, FnSlotId, LiveEvalError};
+
+import driver.s1_core.text.{dec_str};
+
+import driver.s1_core.types.{InputTaint};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.codec_bin.{encode_binary};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.rc_model.{ModuleRcPlan};
+
+/// Magic 7-byte header prefix `b"ZEDLIVE"` (`[90, 69, 68, 76, 73, 86, 69]`).
+live_bin_magic() -> [int] = [90, 69, 68, 76, 73, 86, 69];
+
+/// Envelope format version (`1`).
+live_bin_version() -> int = 1;
+
+/// Fixed envelope header byte length (`44 = 7 + 1 + 1 + 3 + 32`).
+live_bin_header_len() -> int = 44;
+
+/// Envelope security bit: artifact uses `#secret` or `@cryptosafe`.
+flag_uses_secret() -> int = 1;
+
+/// Envelope security bit: artifact carries `#untrusted` taint.
+flag_untrusted() -> int = 2;
+
+/// Domain separation prefix matching `DOM_LIVE_EVAL_ENV`.
+local dom_live_eval_env() -> Utf8String = "zed.driver.live_eval.env.v1";
+
+/// Computes the 32-byte BLAKE3 authentication digest over `(version, flags, raw_zir)` matching Rust
+/// `compute_envelope_digest` bit-for-bit.
+///
+/// Mirrors `live_eval::types::compute_envelope_digest`.
+compute_envelope_digest(flags: int, raw_zir: [int]) -> [int] = hasher_new(#zir)
+  .write_raw_bytes(dom_live_eval_env().bytes())
+  .write_u8(live_bin_version())
+  .write_u8(flags)
+  .write_u64(raw_zir.len)
+  .write_bytes(raw_zir).finish.as_bytes;
+
+/// Decoded payload of an authenticated `ZEDLIVE` binary envelope.
+struct LiveEnvelopePayload { raw_zir: [int], uses_secret: bool, taint: InputTaint }
+
+/// Validates and unwraps a `ZEDLIVE` binary envelope fail-closed.
+///
+/// Mirrors `live_eval::types::unwrap_live_binary_envelope`.
+unwrap_live_binary_envelope(bytes: [int]) -> #ok(LiveEnvelopePayload) | #err(LiveEvalError) {
+  magic = live_bin_magic();
+  has_magic = bytes.len >= magic.len
+    && loop i {
+      initial .ok = true;
+      while i < magic.len && ok;
+      if (bytes[i] else #outOfBounds -> -1) != (magic[i] else #outOfBounds -> -2) {
+        ok' = false;
+      };
+    }.ok;
+  if !has_magic { #err(#invalidZir("missing ZEDLIVE envelope")) } else if bytes.len < live_bin_header_len() {
+    #err(#invalidZir("truncated live-eval binary envelope"))
+  } else {
+    ver = bytes[7] else #outOfBounds -> 0;
+    if ver != live_bin_version() {
+      #err(#invalidZir("unsupported live-eval binary envelope version " ++ dec_str(ver)))
+    } else {
+      flags = bytes[8] else #outOfBounds -> 0;
+      bad_flags = bitAnd(flags, 252) != 0
+        || (bytes[9] else #outOfBounds -> 1) != 0
+        || (bytes[10] else #outOfBounds -> 1) != 0
+        || (bytes[11] else #outOfBounds -> 1) != 0;
+      if bad_flags { #err(#invalidZir("invalid live-eval binary envelope flags or reserved bytes")) } else {
+        raw_zir = bytes.slice(live_bin_header_len(), bytes.len);
+        expected = compute_envelope_digest(flags, raw_zir);
+        dig_ok = loop i {
+          initial .ok = true;
+          while i < 32 && ok;
+          if (expected[i] else #outOfBounds -> -1) != (bytes[12 + i] else #outOfBounds -> -2) {
+            ok' = false;
+          };
+        }.ok;
+        if !dig_ok { #err(#invalidZir("live-eval binary envelope BLAKE3 digest mismatch")) } else {
+          uses_secret = bitAnd(flags, flag_uses_secret()) != 0;
+          taint: InputTaint = if bitAnd(flags, flag_untrusted()) != 0 then #untrusted else #clean;
+          #ok(LiveEnvelopePayload(raw_zir:, uses_secret:, taint:))
+        }
+      }
+    }
+  }
+}
+
+/// Verified, content-addressed, RC-balanced, `TraceOrderCert`-certified `ZirModule` artifact shared across
+/// all four Inverse-Futamura execution modes.
+///
+/// Mirrors `live_eval::VerifiedZirArtifact`.
+struct VerifiedZirArtifact {
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  trace_order_cert: TraceOrderCert,
+  interner: StringInterner,
+  entry_func: FuncId,
+  entry_name: Utf8String,
+  param_count: int,
+  sig_hash: Digest,
+  alpha_hash: Digest,
+  used_ports: [Utf8String],
+  uses_secret_or_cryptosafe: bool,
+  source_taint: InputTaint,
+}
+
+/// Encodes [artifact] wrapped in a versioned, BLAKE3-authenticated `ZEDLIVE` binary envelope preserving
+/// `@cryptosafe`/`#secret` and `#untrusted` metadata.
+///
+/// Mirrors `VerifiedZirArtifact::to_binary_bytes`.
+artifact_to_binary_bytes(artifact: VerifiedZirArtifact) -> #ok([int]) | #err(LiveEvalError) {
+  match encode_binary(artifact.module, artifact.interner) {
+    #err(_) -> #err(#invalidZir("failed to encode ZIR binary")),
+    raw_zir -> {
+      f0 = if artifact.uses_secret_or_cryptosafe then flag_uses_secret() else 0;
+      flags = if artifact.source_taint == #untrusted then bitOr(f0, flag_untrusted()) else f0;
+      digest = compute_envelope_digest(flags, raw_zir);
+      hdr = live_bin_magic().push(live_bin_version()).push(flags).push(0).push(0).push(0);
+      #ok(hdr.concat(digest).concat(raw_zir))
+    },
+  }
+}
+
+/// Immutable read-only metadata snapshot of a `LiveCodeTable` slot.
+///
+/// Mirrors `live_eval::LiveSlotSnapshot`.
+struct LiveSlotSnapshot {
+  slot: FnSlotId,
+  version: int,
+  sig_hash: Digest,
+  alpha_hash: Digest,
+  tier: ExecutionTier,
+  epoch: int,
+  invocations: int,
+  jit_threshold: int,
+  removed: bool,
+}
+
+/// Aggregate telemetry counters for `LiveCodeTable`.
+///
+/// Mirrors `live_eval::LiveTableStats`.
+struct LiveTableStats {
+  active_slots: int,
+  removed_slots: int,
+  live_code_pages: int,
+  retired_code_pages: int,
+  reclaimed_code_pages: int,
+  promotions: int,
+  promotion_failures: int,
+  current_epoch: int,
+  active_epoch_pins: int,
+}

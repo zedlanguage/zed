@@ -1,0 +1,198 @@
+//! Canonical BLAKE3 signature hashing over an entry function's parameter types, result types, purity, port
+//! effects, and security scope (`design/05-08 §2.1`).
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/sig_hash.rs
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{FuncDef, Region, ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+/// Domain prefix matching `DOM_LIVE_EVAL_SIG`.
+local dom_live_eval_sig() -> Utf8String = "zed.driver.live_eval.sig.v1";
+
+/// Computes a deterministic, interning-order-independent BLAKE3 signature hash for [entry] in [module],
+/// matching Rust `compute_entry_sig_hash` bit-for-bit.
+///
+/// Mirrors `live_eval::sig_hash::compute_entry_sig_hash`.
+compute_entry_sig_hash(
+  module: ZirModule,
+  entry: FuncId,
+  used_ports_sorted: [Utf8String],
+  uses_secret: bool,
+  interner: StringInterner,
+) -> Digest {
+  h0 = hasher_new(#zir)
+    .write_raw_bytes(dom_live_eval_sig().bytes())
+    .write_u8(if uses_secret then 1 else 0)
+    .write_u64(used_ports_sorted.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < used_ports_sorted.len;
+    h' = write_sig_str(h, used_ports_sorted[i] else #outOfBounds -> "");
+  }.h;
+  h2 = if entry >= 0 && entry < module.funcs.len {
+    def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+    fdef = module.funcs[entry] else #outOfBounds -> def_f;
+    if fdef.body >= 0 && fdef.body < module.regions.len {
+      empty_ints: [int] = [];
+      def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+      reg: Region = module.regions[fdef.body] else #outOfBounds -> def_r;
+      hp = loop i {
+        initial .h = h1.write_u64(reg.params.len);
+        while i < reg.params.len;
+        h' = hash_edge_sig(h, module, reg.params[i] else #outOfBounds -> -1, interner);
+      }.h;
+      loop i {
+        initial .h = hp.write_u64(reg.results.len);
+        while i < reg.results.len;
+        h' = hash_edge_sig(h, module, reg.results[i] else #outOfBounds -> -1, interner);
+      }.h
+    } else { h1 }
+  } else { h1 };
+  h2.finish
+}
+
+/// Writes one `EdgeFact` purity tag and iterative `ZirType` encoding into [h].
+local hash_edge_sig(
+  h: FramedHasher,
+  module: ZirModule,
+  vid: ValueId,
+  interner: StringInterner,
+) -> FramedHasher = match zir_edge_fact(module, vid) {
+  #none -> h.write_u8(255),
+  #some(fact) -> {
+    ptag = match fact.purity { #pure -> 0, #readOnly -> 1, #impure -> 2 };
+    hash_zir_type_iter(h.write_u8(ptag), fact.ty, interner)
+  },
+};
+
+/// Iteratively hashes a [ZirType] tree matching `hash_zir_type_iter` byte-for-byte.
+local hash_zir_type_iter(h0: FramedHasher, root: ZirType, interner: StringInterner) -> FramedHasher {
+  loop {
+    initial .h = h0;
+    initial stk: [ZirType] = [root];
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, ty) -> {
+        h1 = h.write_u8(zir_type_discriminant(ty));
+        match ty {
+          #atomSym(s) -> {
+            h' = write_sig_str(h1, resolve_or_empty(interner, s));
+            stk' = rest;
+          },
+          #state(s) -> {
+            h' = write_sig_str(h1, resolve_or_empty(interner, s));
+            stk' = rest;
+          },
+          #tuple(xs) -> {
+            h' = h1.write_u64(xs.len);
+            stk' = push_tys_rev(rest, xs);
+          },
+          #union(xs) -> {
+            h' = h1.write_u64(xs.len);
+            stk' = push_tys_rev(rest, xs);
+          },
+          #record(fields) -> {
+            st = loop {
+              initial i = fields.len - 1;
+              initial .ch = h1.write_u64(fields.len);
+              initial .cs = rest;
+              while i >= 0;
+              (ch', cs') = match fields[i] {
+                #outOfBounds -> (ch, cs),
+                rf -> (write_sig_str(ch, resolve_or_empty(interner, rf.field)), cs.push(rf.ty)),
+              };
+              i' = i - 1;
+            };
+            h' = st.ch;
+            stk' = st.cs;
+          },
+          #array(inner) -> {
+            h' = h1;
+            stk' = rest.push(inner);
+          },
+          #set(inner) -> {
+            h' = h1;
+            stk' = rest.push(inner);
+          },
+          #range(inner) -> {
+            h' = h1;
+            stk' = rest.push(inner);
+          },
+          #map(k, v) -> {
+            h' = h1;
+            stk' = rest.push(v).push(k);
+          },
+          #func(params, results) -> {
+            h' = h1.write_u64(params.len).write_u64(results.len);
+            stk' = push_tys_rev(push_tys_rev(rest, results), params);
+          },
+          _ -> {
+            h' = h1;
+            stk' = rest;
+          },
+        };
+      },
+    };
+  }.h
+}
+
+/// Pushes [xs] in reverse order onto [stk].
+local push_tys_rev(stk: [ZirType], xs: [ZirType]) -> [ZirType] = loop {
+  initial i = xs.len - 1;
+  initial .s = stk;
+  while i >= 0;
+  s' = s.push(xs[i] else #outOfBounds -> #unknown);
+  i' = i - 1;
+}.s;
+
+/// Maps [ZirType] to its exact Rust `zir_type_discriminant` tag (`0..=18`).
+local zir_type_discriminant(ty: ZirType) -> int = match ty {
+  #unknown -> 0,
+  #unit -> 1,
+  #bool -> 2,
+  #int -> 3,
+  #rat -> 4,
+  #f64 -> 5,
+  #f32 -> 6,
+  #str -> 7,
+  #bytes -> 8,
+  #atomAny -> 9,
+  #atomSym(_) -> 9,
+  #state(_) -> 10,
+  #tuple(_) -> 11,
+  #record(_) -> 12,
+  #array(_) -> 13,
+  #map(_, _) -> 14,
+  #set(_) -> 15,
+  #range(_) -> 16,
+  #func(_, _) -> 17,
+  #union(_) -> 18,
+};
+
+/// Resolves [s] or returns `""`.
+local resolve_or_empty(interner: StringInterner, s: SymId) -> Utf8String = match interner_resolve(
+  interner,
+  s,
+) {
+  #none -> "",
+  txt -> txt,
+};
+
+/// Writes length-prefixed UTF-8 bytes matching `sig_hash::write_str`.
+local write_sig_str(h: FramedHasher, s: Utf8String) -> FramedHasher = h
+  .write_u64(s.byte_len)
+  .write_raw_bytes(s.bytes());

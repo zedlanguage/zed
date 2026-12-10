@@ -1,0 +1,218 @@
+//! Authoritative 7-target capability matrix and 4-backend tables backing `driver.agent_targets`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_targets.rs
+
+/// Port-kind support matrix row for one compilation target (`design/05-04 §5`).
+///
+/// Mirrors `agent_targets::TargetPortMatrix`.
+struct TargetPortMatrix {
+  stdio: Utf8String,
+  fs: Utf8String,
+  clock: Utf8String,
+  net: Utf8String,
+  process_signals: Utf8String,
+  foreign_c_abi: Utf8String,
+  gpu_buffer: Utf8String,
+  fifo_pin_mmio: Utf8String,
+}
+
+/// Authoritative specification row for one of Zed's 7 compilation targets.
+///
+/// Mirrors `agent_targets::TargetSpec`.
+struct TargetSpec {
+  id: Utf8String,
+  atom: Utf8String,
+  default_backend: Utf8String,
+  lifecycle: Utf8String,
+  required_mode: Utf8String | #none,
+  ports: TargetPortMatrix,
+}
+
+/// Lifecycle status of one compiler backend.
+///
+/// Mirrors `agent_targets::BackendSpec`.
+struct BackendSpec { id: Utf8String, lifecycle: Utf8String, role: Utf8String }
+
+/// Host toolchain availability snapshot (`PortCaps = []`, supplied explicitly by host or test).
+///
+/// Mirrors `agent_targets::ToolchainReadiness`.
+struct ToolchainReadiness {
+  host_arch: Utf8String,
+  host_os: Utf8String,
+  active_linker: Utf8String,
+  lld: bool,
+  mold: bool,
+  cc: bool,
+  wasm_ld: bool,
+  mlir_opt: bool,
+  verilator: bool,
+}
+
+/// Builds the first 4 entries (`cpu`, `wasm`, `gpu`, `cluster`) of the 7-target matrix.
+local targets_head() -> [TargetSpec] = [
+  TargetSpec(
+    id: "cpu",
+    atom: "#cpu",
+    default_backend: "cranelift",
+    lifecycle: "release",
+    required_mode: #none,
+    ports: TargetPortMatrix(
+      stdio: "Native",
+      fs: "Native",
+      clock: "Native",
+      net: "Native",
+      process_signals: "Native",
+      foreign_c_abi: "Native + Isolate",
+      gpu_buffer: "Host Dispatch",
+      fifo_pin_mmio: "Reject",
+    ),
+  ),
+  TargetSpec(
+    id: "wasm",
+    atom: "#wasm",
+    default_backend: "wami",
+    lifecycle: "release",
+    required_mode: #none,
+    ports: TargetPortMatrix(
+      stdio: "WASI",
+      fs: "WASI Cap",
+      clock: "WASI",
+      net: "WASI Sockets",
+      process_signals: "Reject",
+      foreign_c_abi: "Wasm Imports",
+      gpu_buffer: "WebGPU",
+      fifo_pin_mmio: "Reject",
+    ),
+  ),
+  TargetSpec(
+    id: "gpu",
+    atom: "#gpu",
+    default_backend: "mlir-llvm",
+    lifecycle: "release",
+    required_mode: "pure-data-parallel",
+    ports: TargetPortMatrix(
+      stdio: "Reject",
+      fs: "Reject",
+      clock: "Reject",
+      net: "Reject",
+      process_signals: "Reject",
+      foreign_c_abi: "Device Intrinsics",
+      gpu_buffer: "Native",
+      fifo_pin_mmio: "Reject",
+    ),
+  ),
+  TargetSpec(
+    id: "cluster",
+    atom: "#cluster",
+    default_backend: "cranelift",
+    lifecycle: "planned",
+    required_mode: "calm-partitioned",
+    ports: TargetPortMatrix(
+      stdio: "Coordinator / Bridged",
+      fs: "Partitioned / Bridged",
+      clock: "Logical Epoch + Wall",
+      net: "Native + Auto-RPC",
+      process_signals: "Cluster Supervisor",
+      foreign_c_abi: "Per-Node Native",
+      gpu_buffer: "Per-Node GPU",
+      fifo_pin_mmio: "Reject",
+    ),
+  ),
+];
+
+/// Builds the remaining 3 entries (`hdl`, `c-library`, `mcu`) of the 7-target matrix.
+local targets_tail() -> [TargetSpec] = [
+  TargetSpec(
+    id: "hdl",
+    atom: "#hdl",
+    default_backend: "mlir-llvm",
+    lifecycle: "planned",
+    required_mode: "--total + @preallocated",
+    ports: TargetPortMatrix(
+      stdio: "Reject",
+      fs: "Reject",
+      clock: "Cycle Counter",
+      net: "Reject",
+      process_signals: "Reject",
+      foreign_c_abi: "Reject",
+      gpu_buffer: "Reject",
+      fifo_pin_mmio: "Native SDF Pin",
+    ),
+  ),
+  TargetSpec(
+    id: "c-library",
+    atom: "#c_library",
+    default_backend: "cranelift",
+    lifecycle: "planned",
+    required_mode: "--c-library",
+    ports: TargetPortMatrix(
+      stdio: "Host Callback",
+      fs: "Capability Arg",
+      clock: "Native",
+      net: "Capability Arg",
+      process_signals: "Reject",
+      foreign_c_abi: "Native",
+      gpu_buffer: "Host Dispatch",
+      fifo_pin_mmio: "Reject",
+    ),
+  ),
+  TargetSpec(
+    id: "mcu",
+    atom: "#mcu",
+    default_backend: "mlir-llvm",
+    lifecycle: "planned",
+    required_mode: "--total + @preallocated + @stack",
+    ports: TargetPortMatrix(
+      stdio: "UART / Serial",
+      fs: "Flash / SD Driver",
+      clock: "Hardware Timer",
+      net: "lwIP / Driver",
+      process_signals: "Reset / Watchdog",
+      foreign_c_abi: "Bare-Metal MMIO / C",
+      gpu_buffer: "Reject",
+      fifo_pin_mmio: "Native MMIO",
+    ),
+  ),
+];
+
+/// Authoritative 7-target matrix from `design/05-04 §5`.
+seven_targets_table() -> [TargetSpec] = targets_head().concat(targets_tail());
+
+/// Authoritative 4-backend table (`design/05-04 §3`).
+backend_specs_table() -> [BackendSpec] = [
+  BackendSpec(
+    id: "cranelift",
+    lifecycle: "release",
+    role: "SSA native JIT and AOT ELF backend (x86_64/aarch64/riscv64)",
+  ),
+  BackendSpec(
+    id: "pure-zed",
+    lifecycle: "planned",
+    role: "Self-hosted linear-scan backend with direct ELF/Mach-O/PE emission",
+  ),
+  BackendSpec(
+    id: "mlir-llvm",
+    lifecycle: "release",
+    role: "Optimizing HPC SIMD, GPU PTX/SPIR-V, HDL, and MCU lowering path",
+  ),
+  BackendSpec(id: "wami", lifecycle: "release", role: "Direct structured RVSDG-to-WebAssembly emitter"),
+];
+
+/// Sentinel [TargetSpec] for unreachable bounds fallbacks.
+dummy_target_spec() -> TargetSpec = TargetSpec(
+  id: "",
+  atom: "",
+  default_backend: "",
+  lifecycle: "",
+  required_mode: #none,
+  ports: TargetPortMatrix(
+    stdio: "",
+    fs: "",
+    clock: "",
+    net: "",
+    process_signals: "",
+    foreign_c_abi: "",
+    gpu_buffer: "",
+    fifo_pin_mmio: "",
+  ),
+);

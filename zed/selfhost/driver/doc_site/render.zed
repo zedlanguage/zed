@@ -1,0 +1,494 @@
+//! Whole-codebase deterministic static HTML documentation site builder (`zedc doc --out <dir>`) (`R9-04c`
+//! `ZedDoc`, pure in-memory virtual site emitter with `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/render.rs
+
+import driver.doc_site.assets.{build_search_index_json, search_js, style_css};
+
+import driver.doc_site.code_fmt.{highlight_zed_code};
+
+import driver.doc_site.extract.{
+  DocItem,
+  DocItemKind,
+  DocModule,
+  DocSiteConfig,
+  doc_item_kind_as_str,
+  doc_item_sentinel,
+  doc_module_sentinel,
+};
+
+import driver.doc_site.extract_sig.{DocLaw};
+
+import driver.doc_site.links.{
+  LinkContext,
+  LinkIndex,
+  field_anchor_id,
+  item_anchor_id,
+  module_href_from_root,
+  param_anchor_id,
+  safe_path_segment,
+  tparam_anchor_id,
+};
+
+import driver.doc_site.markdown_ops.{MdBlock};
+
+import driver.doc_site.parse_doc.{DocEntry, DocField, DocSections};
+
+import driver.doc_site.render_html.{HtmlRenderCtx, render_blocks_html, render_inlines_html};
+
+import driver.doc_site.verify.{DocIssue, format_doc_issue, validate_workspace_links_and_sections};
+
+import driver.s1_core.error.{CompileFailedInfo, DriverError};
+
+import driver.s1_core.sort.{sort_dedup_strs};
+
+import driver.s1_core.text.{dec_str, str_join, xml_escape};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+/// Outcome report returned by [build_doc_site_in_memory] containing every emitted virtual file.
+///
+/// Mirrors `doc_site::DocBuildReport`.
+struct DocBuildReport {
+  out_dir: Utf8String,
+  modules: int,
+  items: int,
+  files_written: [Utf8String],
+  file_contents: Map(Utf8String, Utf8String),
+  link_warnings: [DocIssue],
+}
+
+/// Entry table chip style.
+local type EntryStyle = #stParam | #stTypeParam | #stField | #stAtom | #stPlain;
+
+/// Builds a complete deterministic offline HTML site in memory from [modules] and [index] (`PortCaps = []`).
+///
+/// Mirrors `doc_site::render::build_doc_site_from_workspace`.
+build_doc_site_in_memory(
+  modules: [DocModule],
+  index: LinkIndex,
+  out_dir: Utf8String,
+  config: DocSiteConfig,
+) -> #ok(DocBuildReport) | #err(DriverError) {
+  (_, issues) = validate_workspace_links_and_sections(modules, index);
+  if config.strict_links && issues.len > 0 {
+    msgs = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < issues.len;
+      acc' = match issues[i] { #outOfBounds -> acc, iss -> acc.push(format_doc_issue(iss)) };
+    }.acc;
+    #err(#compileFailed(CompileFailedInfo(error_count: issues.len, rendered: str_join(msgs, "\n"))))
+  } else {
+    p_css = out_dir ++ "/assets/style.css";
+    p_js = out_dir ++ "/assets/search.js";
+    p_idx = out_dir ++ "/assets/search_index.json";
+    p_home = out_dir ++ "/index.html";
+    m0: Map(Utf8String, Utf8String) = Map();
+    m1 = m0
+      .set(p_css, style_css())
+      .set(p_js, search_js())
+      .set(p_idx, build_search_index_json(modules))
+      .set(p_home, render_index_page(modules));
+    files0 = [p_css, p_js, p_idx, p_home];
+    def_m = doc_module_sentinel();
+    st = loop i {
+      initial .files = files0;
+      initial .contents = m1;
+      initial .tot_items = 0;
+      while i < modules.len;
+      m = modules[i] else #outOfBounds -> def_m;
+      page_path = out_dir
+        ++ "/modules/"
+        ++ safe_path_segment(m.pkg)
+        ++ "/"
+        ++ safe_path_segment(m.mod_path)
+        ++ ".html";
+      page_html = render_module_page(index, m, config.syntax_mode);
+      files' = files.push(page_path);
+      contents' = contents.set(page_path, page_html);
+      tot_items' = tot_items + m.items.len;
+    };
+    #ok(
+      DocBuildReport(
+        out_dir:,
+        modules: modules.len,
+        items: st.tot_items,
+        files_written: st.files,
+        file_contents: st.contents,
+        link_warnings: issues,
+      ),
+    )
+  }
+}
+
+/// Renders the workspace root `index.html` page deterministically.
+///
+/// Mirrors `doc_site::render::render_index_page`.
+render_index_page(modules: [DocModule]) -> Utf8String {
+  def_m = doc_module_sentinel();
+  st = loop i {
+    initial .pkg_names: [Utf8String] = [];
+    initial .tot = 0;
+    while i < modules.len;
+    m = modules[i] else #outOfBounds -> def_m;
+    pkg_names' = pkg_names.push(m.pkg);
+    tot' = tot + m.items.len;
+  };
+  pkgs = sort_dedup_strs(st.pkg_names);
+  head = page_head("Zed Documentation", "")
+    ++ "<div class=\"layout\"><aside class=\"sidebar\">\n"
+    ++ sidebar_search();
+  nav = loop pi {
+    initial .acc = head;
+    while pi < pkgs.len;
+    pkg = pkgs[pi] else #outOfBounds -> "";
+    lis = loop mi {
+      initial .l = "";
+      while mi < modules.len;
+      m = modules[mi] else #outOfBounds -> def_m;
+      if m.pkg == pkg {
+        href = module_href_from_root(m.pkg, m.mod_path);
+        l' = l ++ "<li><a href=\"" ++ xml_escape(href) ++ "\">" ++ xml_escape(m.mod_path) ++ "</a></li>\n";
+      };
+    }.l;
+    acc' = acc ++ "<h2>" ++ xml_escape(pkg) ++ "</h2><ul>\n" ++ lis ++ "</ul>\n";
+  }.acc;
+  intro = nav
+    ++ "</aside><main class=\"content\">\n<h1>Zed Documentation</h1>\n<p>"
+    ++ dec_str(pkgs.len)
+    ++ " package(s), "
+    ++ dec_str(modules.len)
+    ++ " module(s), "
+    ++ dec_str(st.tot)
+    ++ " item(s).</p>\n";
+  body = loop pi {
+    initial .acc = intro;
+    while pi < pkgs.len;
+    pkg = pkgs[pi] else #outOfBounds -> "";
+    rows = loop mi {
+      initial .r = "";
+      while mi < modules.len;
+      m = modules[mi] else #outOfBounds -> def_m;
+      if m.pkg == pkg {
+        href = module_href_from_root(m.pkg, m.mod_path);
+        r' = r
+          ++ "<tr><td><a href=\""
+          ++ xml_escape(href)
+          ++ "\">"
+          ++ xml_escape(m.mod_path)
+          ++ "</a></td><td>"
+          ++ dec_str(m.items.len)
+          ++ "</td><td>"
+          ++ xml_escape(m.module_doc.summary_text)
+          ++ "</td></tr>\n";
+      };
+    }.r;
+    acc' = acc
+      ++ "<section class=\"item-card\"><h2>Package "
+      ++ xml_escape(pkg)
+      ++ "</h2>\n<table class=\"doc-table\"><thead><tr><th>Module</th><th>Items</th><th>Summary</th></tr>"
+      ++ "</thead><tbody>\n"
+      ++ rows
+      ++ "</tbody></table></section>\n";
+  }.acc;
+  body ++ "</main></div>\n<script src=\"assets/search.js\"></script>\n</body></html>\n"
+}
+
+/// Renders a single module HTML page (`modules/<pkg>/<mod>.html`) in strictly `O(module_items)` time.
+///
+/// Mirrors `doc_site::render::render_module_page`.
+render_module_page(index: LinkIndex, m: DocModule, mode: SyntaxMode) -> Utf8String {
+  title = m.pkg ++ "." ++ m.mod_path ++ " — Zed Docs";
+  h0 = page_head(title, "../../")
+    ++ "<div class=\"layout\"><aside class=\"sidebar\">\n"
+    ++ "<p><a href=\"../../index.html\">← Workspace Index</a></p>\n"
+    ++ sidebar_search()
+    ++ module_sidebar_toc(m)
+    ++ "</aside><main class=\"content\">\n<h1>Module "
+    ++ xml_escape(m.pkg)
+    ++ "."
+    ++ xml_escape(m.mod_path)
+    ++ "</h1>\n";
+  mod_ctx = HtmlRenderCtx(index:, link_ctx: LinkContext(module: m, item: #none), mode:);
+  h1 = if m.module_doc.summary.len > 0 {
+    h0 ++ "<p class=\"doc-summary\">" ++ render_inlines_html(m.module_doc.summary, mod_ctx) ++ "</p>\n"
+  } else { h0 };
+  h2 = h1
+    ++ render_blocks_html(m.module_doc.body, mod_ctx)
+    ++ render_doc_sections(#none, m.module_doc.sections, mod_ctx)
+    ++ render_module_items(index, m, mode);
+  h2 ++ "</main></div>\n<script src=\"../../assets/search.js\"></script>\n</body></html>\n"
+}
+
+/// Renders HTML5 document `<head>` and opening `<body>`.
+local page_head(title: Utf8String, root_prefix: Utf8String) -> Utf8String = "<!DOCTYPE html>\n"
+  ++ "<html lang=\"en\"><head><meta charset=\"utf-8\"/>\n"
+  ++ "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>"
+  ++ xml_escape(title)
+  ++ "</title>\n<link rel=\"stylesheet\" href=\""
+  ++ root_prefix
+  ++ "assets/style.css\"/>\n</head><body data-root=\""
+  ++ root_prefix
+  ++ "\">\n";
+
+/// Renders sidebar instant search input and result list.
+local sidebar_search() -> Utf8String = "<input id=\"zed-search\" class=\"search-box\" type=\"search\" "
+  ++ "place"
+  ++ "holder=\"Search symbols...\"/>\n<ul id=\"zed-search-results\" class=\"search-results\"></ul>\n";
+
+/// Renders on-page table of contents for [m].
+local module_sidebar_toc(m: DocModule) -> Utf8String {
+  if m.items.len == 0 { "" } else {
+    def_it = doc_item_sentinel();
+    rows = loop i {
+      initial .acc = "<h2>On This Page</h2><ul>\n";
+      while i < m.items.len;
+      it = m.items[i] else #outOfBounds -> def_it;
+      anchor = item_anchor_id(it);
+      acc' = acc
+        ++ "<li><span class=\"badge\">"
+        ++ doc_item_kind_as_str(it.kind)
+        ++ "</span><a href=\"#"
+        ++ anchor
+        ++ "\">"
+        ++ xml_escape(it.qualified_name)
+        ++ "</a></li>\n";
+    }.acc;
+    rows ++ "</ul>\n"
+  }
+}
+
+/// Renders all grouped item sections of [m] (`Structs`, `Interfaces`, `Type Aliases`, `Functions`,
+/// `Methods`).
+local render_module_items(index: LinkIndex, m: DocModule, mode: SyntaxMode) -> Utf8String {
+  def_it = doc_item_sentinel();
+  struct_names = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < m.items.len;
+    it = m.items[i] else #outOfBounds -> def_it;
+    if it.kind == #docStruct {
+      s' = s.insert(it.name);
+    };
+  }.s;
+  groups: [(Utf8String, DocItemKind)] = [
+    ("Structs", #docStruct),
+    ("Interfaces", #docInterface),
+    ("Type Aliases", #docTypeAlias),
+    ("Functions", #docFn),
+    ("Methods", #docMethod),
+  ];
+  loop gi {
+    initial .out = "";
+    while gi < groups.len;
+    (heading, kind) = groups[gi] else #outOfBounds -> ("", #docFn);
+    grp = loop i {
+      initial .acc: [DocItem] = [];
+      while i < m.items.len;
+      it = m.items[i] else #outOfBounds -> def_it;
+      attached_method = kind == #docMethod
+        && match it.receiver { #none -> false, r -> struct_names.contains(r) };
+      if it.kind == kind && !attached_method {
+        acc' = acc.push(it);
+      };
+    }.acc;
+    if grp.len > 0 {
+      cards = loop ci {
+        initial .c = "<h2>" ++ heading ++ "</h2>\n";
+        while ci < grp.len;
+        it = grp[ci] else #outOfBounds -> def_it;
+        meths: [DocItem] = if kind == #docStruct then collect_struct_methods(m.items, it.name) else [];
+        c' = c ++ render_item_card(index, m, it, meths, mode);
+      }.c;
+      out' = out ++ cards;
+    };
+  }.out
+}
+
+/// Collects methods attached to struct [struct_name].
+local collect_struct_methods(items: [DocItem], struct_name: Utf8String) -> [DocItem] {
+  def_it = doc_item_sentinel();
+  loop i {
+    initial .acc: [DocItem] = [];
+    while i < items.len;
+    it = items[i] else #outOfBounds -> def_it;
+    is_m = it.kind == #docMethod && match it.receiver { #none -> false, r -> r == struct_name };
+    if is_m {
+      acc' = acc.push(it);
+    };
+  }.acc
+}
+
+/// Renders one `<article class="item-card">` plus any attached struct method cards.
+local render_item_card(
+  index: LinkIndex,
+  m: DocModule,
+  item: DocItem,
+  methods: [DocItem],
+  mode: SyntaxMode,
+) -> Utf8String {
+  core = render_single_item_body(index, m, item, mode);
+  if methods.len == 0 { core ++ "</article>\n" } else {
+    def_it = doc_item_sentinel();
+    mhtml = loop i {
+      initial .acc = "<h3>Methods</h3>\n";
+      while i < methods.len;
+      meth = methods[i] else #outOfBounds -> def_it;
+      acc' = acc ++ render_single_item_body(index, m, meth, mode) ++ "</article>\n";
+    }.acc;
+    core ++ mhtml ++ "</article>\n"
+  }
+}
+
+/// Renders the opening `<article>` tag and body sections for a single [DocItem].
+local render_single_item_body(index: LinkIndex, m: DocModule, item: DocItem, mode: SyntaxMode) -> Utf8String {
+  ctx = HtmlRenderCtx(index:, link_ctx: LinkContext(module: m, item:), mode:);
+  anchor = item_anchor_id(item);
+  hl_sig = highlight_zed_code(item.signature, mode);
+  h0 = "<article class=\"item-card\" id=\""
+    ++ anchor
+    ++ "\">\n<pre class=\"item-sig\"><code>"
+    ++ hl_sig
+    ++ "</code></pre>\n";
+  h1 = if item.doc.summary.len > 0 {
+    h0 ++ "<p class=\"doc-summary\">" ++ render_inlines_html(item.doc.summary, ctx) ++ "</p>\n"
+  } else { h0 };
+  h1
+    ++ render_blocks_html(item.doc.body, ctx)
+    ++ render_declared_fields_table(item, ctx)
+    ++ render_doc_sections(#some(item), item.doc.sections, ctx)
+    ++ render_interface_laws(item, ctx)
+}
+
+/// Renders the declared fields table for structs and interfaces.
+local render_declared_fields_table(item: DocItem, ctx: HtmlRenderCtx) -> Utf8String {
+  if item.fields.len == 0 { "" } else {
+    def_e = DocEntry(name: "", description: [], extra_blocks: []);
+    fmap = loop i {
+      initial .m: Map(Utf8String, DocEntry) = Map();
+      while i < item.doc.sections.fields.len;
+      e = item.doc.sections.fields[i] else #outOfBounds -> def_e;
+      m' = m.set(e.name, e);
+    }.m;
+    def_f = DocField(name: "", ty: "", default: #none, is_local: false, doc_lines: []);
+    rows = loop i {
+      initial .acc = "<h4>Fields</h4>\n<table class=\"doc-table\"><thead><tr><th>Field</th><th>Type</th>"
+        ++ "<th>Description</th></tr></thead><tbody>\n";
+      while i < item.fields.len;
+      f = item.fields[i] else #outOfBounds -> def_f;
+      fid = field_anchor_id(item, f.name);
+      ty_hl = highlight_zed_code(f.ty, ctx.mode);
+      loc_badge = if f.is_local then " <span class=\"badge\">local</span>" else "";
+      def_html = match f.default { #none -> "", d -> " = <code>" ++ xml_escape(d) ++ "</code>" };
+      desc_html = if fmap.contains(f.name) {
+        ent = fmap.get(f.name) else #notFound -> def_e;
+        render_inlines_html(ent.description, ctx) ++ render_blocks_html(ent.extra_blocks, ctx)
+      } else { "" };
+      acc' = acc
+        ++ "<tr id=\""
+        ++ fid
+        ++ "\"><td><span class=\"chip field-chip\">"
+        ++ xml_escape(f.name)
+        ++ "</span>"
+        ++ loc_badge
+        ++ "</td><td><code>"
+        ++ ty_hl
+        ++ "</code>"
+        ++ def_html
+        ++ "</td><td>"
+        ++ desc_html
+        ++ "</td></tr>\n";
+    }.acc;
+    rows ++ "</tbody></table>\n"
+  }
+}
+
+/// Renders algebraic interface laws for [item].
+local render_interface_laws(item: DocItem, ctx: HtmlRenderCtx) -> Utf8String {
+  if item.laws.len == 0 { "" } else {
+    def_law = DocLaw(name: "", signature: "", doc_lines: [], doc: item.doc);
+    loop i {
+      initial .acc = "<h4>Interface Laws</h4>\n";
+      while i < item.laws.len;
+      lw = item.laws[i] else #outOfBounds -> def_law;
+      hl = highlight_zed_code(lw.signature, ctx.mode);
+      s = if lw.doc.summary.len > 0 { "<p>" ++ render_inlines_html(lw.doc.summary, ctx) ++ "</p>\n" } else {
+        ""
+      };
+      acc' = acc
+        ++ "<pre class=\"item-sig\"><code>"
+        ++ hl
+        ++ "</code></pre>\n"
+        ++ s
+        ++ render_blocks_html(lw.doc.body, ctx);
+    }.acc
+  }
+}
+
+/// Renders all populated structured sections of [sec].
+local render_doc_sections(item: #none | #some(DocItem), sec: DocSections, ctx: HtmlRenderCtx) -> Utf8String {
+  show_sec_fields = match item { #none -> true, #some(it) -> it.fields.len == 0 };
+  render_entry_table("Type Parameters", sec.type_params, item, #stTypeParam, ctx)
+    ++ render_entry_table("Parameters", sec.params, item, #stParam, ctx)
+    ++ (if show_sec_fields then render_entry_table("Fields", sec.fields, item, #stField, ctx) else "")
+    ++ render_entry_table("Variants", sec.variants, item, #stPlain, ctx)
+    ++ render_block_section("Returns", sec.returns, ctx)
+    ++ render_entry_table("Failure Atoms", sec.fails, item, #stAtom, ctx)
+    ++ render_block_section("Invariants", sec.invariants, ctx)
+    ++ render_block_section("Laws", sec.laws, ctx)
+    ++ render_block_section("Examples", sec.examples, ctx)
+    ++ render_block_section("Notes", sec.notes, ctx)
+}
+
+/// Renders a two-column Name/Description table for [entries].
+local render_entry_table(
+  title: Utf8String,
+  entries: [DocEntry],
+  item: #none | #some(DocItem),
+  style: EntryStyle,
+  ctx: HtmlRenderCtx,
+) -> Utf8String {
+  if entries.len == 0 { "" } else {
+    chip = match style {
+      #stParam -> "chip param-chip",
+      #stTypeParam -> "chip tparam-chip",
+      #stField -> "chip field-chip",
+      #stAtom -> "chip atom-pill",
+      #stPlain -> "chip",
+    };
+    def_e = DocEntry(name: "", description: [], extra_blocks: []);
+    rows = loop i {
+      initial .acc = "<h4>"
+        ++ title
+        ++ "</h4>\n<table class=\"doc-table\"><thead><tr><th>Name</th><th>Description</th></tr>"
+        ++ "</thead><tbody>\n";
+      while i < entries.len;
+      e = entries[i] else #outOfBounds -> def_e;
+      row_id: Utf8String | #none = match item {
+        #none -> #none,
+        #some(it) -> match style {
+          #stParam -> param_anchor_id(it, e.name),
+          #stTypeParam -> tparam_anchor_id(it, e.name),
+          #stField -> field_anchor_id(it, e.name),
+          _ -> #none,
+        },
+      };
+      tr_open = match row_id { #none -> "<tr>", rid -> "<tr id=\"" ++ rid ++ "\">" };
+      acc' = acc
+        ++ tr_open
+        ++ "<td><span class=\""
+        ++ chip
+        ++ "\">"
+        ++ xml_escape(e.name)
+        ++ "</span></td><td>"
+        ++ render_inlines_html(e.description, ctx)
+        ++ render_blocks_html(e.extra_blocks, ctx)
+        ++ "</td></tr>\n";
+    }.acc;
+    rows ++ "</tbody></table>\n"
+  }
+}
+
+/// Renders a block-only section (`Returns`, `Invariants`, `Laws`, `Examples`, `Notes`).
+local render_block_section(title: Utf8String, blocks: [MdBlock], ctx: HtmlRenderCtx) -> Utf8String {
+  if blocks.len == 0 then "" else "<h4>" ++ title ++ "</h4>\n" ++ render_blocks_html(blocks, ctx)
+}

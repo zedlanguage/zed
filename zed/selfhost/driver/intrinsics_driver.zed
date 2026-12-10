@@ -1,0 +1,276 @@
+//! Target-overridable intrinsics and multi-target `--cpu-tiers` driver planning, tree-shake composition,
+//! vector-width derivation, and cross-tier parity verification (`R9-04b/target-intrinsics-rust`,
+//! `design/05-04 §5b.3–§5b.5`).
+//!
+//! Mirrors: crates/zed-driver/src/intrinsics_driver.rs
+
+import driver.s1_core.error.{DriverError, OracleMismatchInfo, rt_err};
+
+import driver.s1_core.types.{
+  IntrinsicStageReport,
+  TierVectorPlan,
+  TreeShakeStats,
+  intrinsic_stage_report_default,
+};
+
+import zir.intrinsics_tiers.{
+  CpuTierSpec,
+  TargetArch,
+  cpu_tier_from_host_mask,
+  cpu_tier_parse_tier_list,
+  target_arch_host,
+};
+
+import zir.ir.{Node, ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+/// Verified JIT and stripped AOT execution results for one runtime CPU tier.
+///
+/// Mirrors `intrinsics_driver::TierParityEntry`.
+struct TierParityEntry {
+  tier_name: Utf8String,
+  tier_mask: int,
+  jit_canonical: Utf8String,
+  aot_canonical: Utf8String,
+  jit_live_objects: int,
+}
+
+/// Complete 4-way and multi-tier differential parity report.
+///
+/// Mirrors `intrinsics_driver::MultiTierOracleReport`.
+struct MultiTierOracleReport {
+  kernel_canonical: Utf8String,
+  pre_pe_jit_canonical: Utf8String,
+  post_pe_jit_canonical: Utf8String,
+  aot_canonical: Utf8String,
+  aot_elf_bytes: int,
+  tier_results: [TierParityEntry],
+  stage_report: IntrinsicStageReport,
+  vector_plans: [TierVectorPlan],
+}
+
+/// Result of planning multi-target `--cpu-tiers` compilation for a [ZirModule].
+///
+/// Mirrors `intrinsics_driver::MultiTierCompileOutput`.
+struct MultiTierPlanOutput {
+  tiers: [CpuTierSpec],
+  has_target_queries: bool,
+  stage_report: IntrinsicStageReport,
+  vector_plans: [TierVectorPlan],
+}
+
+/// Parses a CLI `--cpu-tiers` specification (`"baseline,v3"`, `"multi"`, etc.) for the host [TargetArch].
+///
+/// Mirrors `intrinsics_driver::parse_cpu_tiers_flag`.
+parse_cpu_tiers_flag(spec: Utf8String) -> #ok([CpuTierSpec]) | #err(DriverError) = parse_cpu_tiers_for_arch(
+  spec,
+  target_arch_host(),
+);
+
+/// Parses a CLI `--cpu-tiers` specification for an explicit [TargetArch].
+parse_cpu_tiers_for_arch(spec: Utf8String, arch: TargetArch) -> #ok([CpuTierSpec])
+  | #err(DriverError) = match cpu_tier_parse_tier_list(spec, arch) {
+  #err(msg) -> #err(rt_err(msg)),
+  tiers -> #ok(tiers),
+};
+
+/// Returns `true` when [zir] contains any `#targetHasIntrinsic` query node.
+///
+/// Mirrors `intrinsics_driver::module_has_target_query`.
+module_has_target_query(zir: ZirModule) -> bool {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop i {
+    initial .hit = false;
+    while i < zir.nodes.len && !hit;
+    nd = zir.nodes[i] else #outOfBounds -> def_n;
+    is_thi = match nd.kind { #prim(#targetHasIntrinsic(_)) -> true, _ -> false };
+    if is_thi {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Composes two sequential [TreeShakeStats] passes (`first` followed by `second`) preserving exact function
+/// remapping chains.
+///
+/// Mirrors `intrinsics_driver::compose_intrinsic_shake_stats`.
+compose_intrinsic_shake_stats(first: TreeShakeStats, second: TreeShakeStats) -> TreeShakeStats {
+  remap = loop i {
+    initial .acc: [#none | #some(int)] = [];
+    while i < first.func_remap.len;
+    slot = first.func_remap[i] else #outOfBounds -> #none;
+    mapped: #none | #some(int) = match slot {
+      #none -> #none,
+      #some(mid) -> if mid >= 0 && mid < second.func_remap.len then (second.func_remap[mid]
+        else #outOfBounds -> #none) else #none,
+    };
+    acc' = acc.push(mapped);
+  }.acc;
+  TreeShakeStats(
+    funcs_before: first.funcs_before,
+    funcs_after: second.funcs_after,
+    funcs_removed: first.funcs_removed + second.funcs_removed,
+    regions_removed: first.regions_removed + second.regions_removed,
+    nodes_removed: first.nodes_removed + second.nodes_removed,
+    func_remap: remap,
+  )
+}
+
+/// Derives per-tier SIMD [TierVectorPlan] records for [tiers] over 64-bit integer lanes (`elem_bits = 64`),
+/// honoring `@cryptosafe` masking when `zir.cryptosafe_funcs` is non-empty.
+///
+/// Mirrors `intrinsics_driver::stage_and_plan_tiers` vectorization planning.
+plan_tier_vectors(zir: ZirModule, tiers: [CpuTierSpec], elem_bits: int) -> [TierVectorPlan] {
+  has_cs = zir.cryptosafe_funcs.len > 0;
+  eb = if elem_bits > 0 then elem_bits else 64;
+  def_t = cpu_tier_from_host_mask(target_arch_host(), 0);
+  loop i {
+    initial .out: [TierVectorPlan] = [];
+    while i < tiers.len;
+    t = tiers[i] else #outOfBounds -> def_t;
+    lanes0 = t.vector_width_bits div eb;
+    lanes = if lanes0 < 1 then 1 else lanes0;
+    out' = out.push(
+      TierVectorPlan(
+        tier_name: t.name,
+        vector_width_bits: t.vector_width_bits,
+        lanes:,
+        cryptosafe_masked: has_cs,
+      ),
+    );
+  }.out
+}
+
+/// Plans multi-tier intrinsic staging and vectorization for [zir] given explicit [tiers] and [host_mask].
+///
+/// Mirrors `intrinsics_driver::compile_source_with_cpu_tiers` pure planning stage.
+plan_multi_tier_module(zir: ZirModule, tiers: [CpuTierSpec], host_mask: int) -> MultiTierPlanOutput {
+  eff_tiers = if tiers.len == 0 then [cpu_tier_from_host_mask(target_arch_host(), host_mask)] else tiers;
+  has_q = module_has_target_query(zir);
+  vplans = plan_tier_vectors(zir, eff_tiers, 64);
+  rep = intrinsic_stage_report_default() with {
+    fallbacks_retained = zir.intrinsics.len,
+    tier_variants_emitted = if eff_tiers.len > 1 then zir.intrinsics.len * eff_tiers.len else 0,
+  };
+  MultiTierPlanOutput(tiers: eff_tiers, has_target_queries: has_q, stage_report: rep, vector_plans: vplans)
+}
+
+/// Filters [tiers] to those executable on a host advertising [host_mask]
+/// (`(host_mask & req_mask) == req_mask`).
+///
+/// Mirrors the host-capability check inside `intrinsics_driver::verify_tier_parity_entries`.
+filter_host_executable_tiers(tiers: [CpuTierSpec], host_mask: int) -> [CpuTierSpec] {
+  def_t = cpu_tier_from_host_mask(target_arch_host(), 0);
+  loop i {
+    initial .out: [CpuTierSpec] = [];
+    while i < tiers.len;
+    t = tiers[i] else #outOfBounds -> def_t;
+    if bitAnd(host_mask, t.req_mask) == t.req_mask {
+      out' = out.push(t);
+    };
+  }.out
+}
+
+/// Validates all per-tier parity rows against [kernel_canonical].
+local check_tier_parity_rows(tier_results: [TierParityEntry], kernel_canonical: Utf8String) -> DriverError
+  | #none {
+  def_e = TierParityEntry(
+    tier_name: "",
+    tier_mask: 0,
+    jit_canonical: "",
+    aot_canonical: "",
+    jit_live_objects: 0,
+  );
+  loop i {
+    initial .err: DriverError | #none = #none;
+    while i < tier_results.len && err is #none;
+    tr = tier_results[i] else #outOfBounds -> def_e;
+    if tr.jit_canonical != kernel_canonical {
+      err' = #oracleMismatch(
+        OracleMismatchInfo(
+          stage: "multi-tier JIT vs kernel",
+          expected: kernel_canonical,
+          actual: tr.jit_canonical,
+        ),
+      );
+    } else if tr.aot_canonical != kernel_canonical {
+      err' = #oracleMismatch(
+        OracleMismatchInfo(
+          stage: "multi-tier AOT vs kernel",
+          expected: kernel_canonical,
+          actual: tr.aot_canonical,
+        ),
+      );
+    } else if tr.jit_live_objects != 0 {
+      err' = #heapLeak(tr.jit_live_objects);
+    };
+  }.err
+}
+
+/// Verifies bit-identical 4-way and per-tier parity across canonical execution outputs.
+///
+/// Mirrors `intrinsics_driver::verify_multi_tier_differential` verification checks.
+verify_multi_tier_parity_outputs(
+  kernel_canonical: Utf8String,
+  pre_pe_jit_canonical: Utf8String,
+  post_pe_jit_canonical: Utf8String,
+  aot_canonical: Utf8String,
+  aot_elf_bytes: int,
+  tier_results: [TierParityEntry],
+  stage_report: IntrinsicStageReport,
+  vector_plans: [TierVectorPlan],
+) -> #ok(MultiTierOracleReport) | #err(DriverError) {
+  if pre_pe_jit_canonical != kernel_canonical {
+    #err(
+      #oracleMismatch(
+        OracleMismatchInfo(
+          stage: "Pre-PE JIT vs kernel",
+          expected: kernel_canonical,
+          actual: pre_pe_jit_canonical,
+        ),
+      ),
+    )
+  } else if post_pe_jit_canonical != kernel_canonical {
+    #err(
+      #oracleMismatch(
+        OracleMismatchInfo(
+          stage: "Post-PE JIT vs kernel",
+          expected: kernel_canonical,
+          actual: post_pe_jit_canonical,
+        ),
+      ),
+    )
+  } else if aot_canonical != kernel_canonical {
+    #err(
+      #oracleMismatch(
+        OracleMismatchInfo(
+          stage: "stripped AOT ELF vs kernel",
+          expected: kernel_canonical,
+          actual: aot_canonical,
+        ),
+      ),
+    )
+  } else {
+    match check_tier_parity_rows(tier_results, kernel_canonical) {
+      #none -> #ok(
+        MultiTierOracleReport(
+          kernel_canonical:,
+          pre_pe_jit_canonical:,
+          post_pe_jit_canonical:,
+          aot_canonical:,
+          aot_elf_bytes:,
+          tier_results:,
+          stage_report:,
+          vector_plans:,
+        ),
+      ),
+      e -> #err(e),
+    }
+  }
+}

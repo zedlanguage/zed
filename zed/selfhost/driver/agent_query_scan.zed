@@ -1,0 +1,252 @@
+//! Iterative call-site and port-use scan walkers backing `driver.agent_query`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_query.rs
+
+import driver.agent_ast_walk.{
+  WalkItem,
+  collect_decl_exprs_iter,
+  push_decl_children,
+  push_expr_children,
+  push_stmt_children,
+};
+
+import driver.agent_handles.{DeclEntry, decl_entry_sentinel, unwrap_annotated};
+
+import driver.agent_query_render.{QueryHit, expr_matches_port_sem, expr_name, push_target_matches, sort_hits};
+
+import driver.s1_core.text.{str_trim};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+
+import resolve.model.{DefInfo, OverloadSet, Resolution};
+
+import span.source_file.{SourceFile};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{
+  AstArena,
+  arena_decl,
+  arena_decl_span,
+  arena_expr,
+  arena_expr_span,
+  arena_stmt,
+  arena_stmt_span,
+};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Pre-resolved query context passed across structural query scans.
+struct QueryEnv {
+  arena: AstArena,
+  decls: [DeclEntry],
+  defs: [DefInfo],
+  overloads: [OverloadSet],
+  decl_defs: int ->? int,
+  expr_res: int ->? Resolution,
+  type_res: int ->? Resolution,
+  pat_res: int ->? Resolution,
+  selected_calls: int ->? int,
+  expr_is_concrete: int ->? bool,
+  interner: StringInterner,
+  sf: SourceFile,
+  raw_lines: [Utf8String],
+  user_len: int,
+}
+
+/// Returns `true` when [sp] lies within the user source prefix `[0, user_len)`.
+is_user_span_q(sp: Span, user_len: int) -> bool = !sp.is_synthetic && sp.start.raw < user_len;
+
+/// Deduplicates and appends one [QueryHit] at [sp].
+push_query_hit(
+  env: QueryEnv,
+  hits: [QueryHit],
+  seen: Set((int, int, Utf8String)),
+  kind: Utf8String,
+  name: Utf8String,
+  enclosing_decl: Utf8String | #none,
+  sp: Span,
+) -> ([QueryHit], Set((int, int, Utf8String))) {
+  key = (sp.start.raw, sp.end.raw, kind);
+  if seen.contains(key) { (hits, seen) } else {
+    lc = env.sf.line_col(sp.start);
+    idx = if lc.line > 0 then lc.line - 1 else 0;
+    snip = str_trim(env.raw_lines[idx] else #outOfBounds -> "");
+    h = QueryHit(
+      kind:,
+      name:,
+      enclosing_decl:,
+      line: lc.line,
+      col: lc.col,
+      span_start: sp.start.raw,
+      span_end: sp.end.raw,
+      snippet: snip,
+    );
+    (hits.push(h), seen.insert(key))
+  }
+}
+
+/// Collects incoming and outgoing call hits for [target_name] / [targets].
+collect_call_hits_scan(env: QueryEnv, target_name: Utf8String, targets: Set(int)) -> [QueryHit] {
+  def_e = decl_entry_sentinel();
+  st = loop di {
+    initial .hits: [QueryHit] = [];
+    initial .seen: Set((int, int, Utf8String)) = Set();
+    while di < env.decls.len;
+    d = env.decls[di] else #outOfBounds -> def_e;
+    exprs = collect_decl_exprs_iter(env.arena, d.decl_id);
+    inner = unwrap_annotated(env.arena, d.decl_id);
+    in_target = d.name == target_name
+      || match env.decl_defs.get(inner) { #notFound -> false, id -> targets.contains(id) };
+    est = loop ei {
+      initial .eh = hits;
+      initial .es = seen;
+      while ei < exprs.len;
+      eid = exprs[ei] else #outOfBounds -> 0;
+      (eh', es') = match arena_expr_span(env.arena, eid) {
+        #none -> (eh, es),
+        sp -> if is_user_span_q(sp, env.user_len) {
+          match resolve_call_site(env, eid) {
+            #none -> (eh, es),
+            (cname, cdef) -> {
+              hits_target = match cdef { #none -> cname == target_name, cd -> targets.contains(cd) };
+              (h1, s1) = if hits_target {
+                push_query_hit(env, eh, es, "incoming_call", cname, d.name, sp)
+              } else { (eh, es) };
+              if in_target { push_query_hit(env, h1, s1, "outgoing_call", cname, d.name, sp) } else {
+                (h1, s1)
+              }
+            },
+          }
+        } else { (eh, es) },
+      };
+    };
+    hits' = est.eh;
+    seen' = est.es;
+  };
+  sort_hits(st.hits)
+}
+
+/// Resolves callee name and optional `DefId` at call expression [eid].
+local resolve_call_site(env: QueryEnv, eid: ExprId) -> (Utf8String, int | #none) | #none {
+  selected: int | #none = match env.selected_calls.get(eid) { #notFound -> #none, id -> id };
+  match arena_expr(env.arena, eid) {
+    #call(c) -> {
+      def_id = match selected {
+        #none -> match env.expr_res.get(c.callee) { #resSingle(id) -> id.raw, _ -> #none },
+        s -> s,
+      };
+      nm = match def_id {
+        #none -> expr_name(env.arena, c.callee, env.interner),
+        d -> match env.defs[d] {
+          #outOfBounds -> expr_name(env.arena, c.callee, env.interner),
+          info -> interner_resolve_or_empty(env.interner, sym_id(info.name.raw)),
+        },
+      };
+      (nm, def_id)
+    },
+    #methodCall(m) -> (interner_resolve_or_empty(env.interner, m.method), selected),
+    #infixCall(ix) -> (interner_resolve_or_empty(env.interner, ix.op), selected),
+    #field(f) -> match selected {
+      #none -> #none,
+      sel -> {
+        nm = match env.defs[sel] {
+          #outOfBounds -> interner_resolve_or_empty(env.interner, f.field),
+          info -> interner_resolve_or_empty(env.interner, sym_id(info.name.raw)),
+        };
+        (nm, sel)
+      },
+    },
+    _ -> #none,
+  }
+}
+
+/// Collects all `port_push` and `port_ref` hits for [port] iteratively.
+collect_port_hits_scan(env: QueryEnv, port: Utf8String) -> [QueryHit] {
+  def_e = decl_entry_sentinel();
+  st = loop di {
+    initial .hits: [QueryHit] = [];
+    initial .seen: Set((int, int, Utf8String)) = Set();
+    while di < env.decls.len;
+    d = env.decls[di] else #outOfBounds -> def_e;
+    wst = walk_decl_ports(env, d.decl_id, d.name, port, hits, seen);
+    (nh, ns) = wst;
+    hits' = nh;
+    seen' = ns;
+  };
+  sort_hits(st.hits)
+}
+
+/// Walks one declaration iteratively collecting port push/read hits.
+local walk_decl_ports(
+  env: QueryEnv,
+  decl_id: DeclId,
+  decl_name: Utf8String,
+  port: Utf8String,
+  hits0: [QueryHit],
+  seen0: Set((int, int, Utf8String)),
+) -> ([QueryHit], Set((int, int, Utf8String))) {
+  st = loop {
+    initial work: [WalkItem] = [#decl(decl_id)];
+    initial .hits = hits0;
+    initial .seen = seen0;
+    while work.len > 0;
+    popped = work.pop();
+    match popped {
+      #empty -> {
+        work' = [];
+      },
+      (rest, item) -> match item {
+        #decl(did) -> match arena_decl(env.arena, did) {
+          #push(p) -> {
+            sp = match arena_decl_span(env.arena, did) { #none -> span_synthetic(), s -> s };
+            if push_target_matches(p.target, env.interner, port) && is_user_span_q(sp, env.user_len) {
+              nxt = push_query_hit(env, hits, seen, "port_push", port, decl_name, sp);
+              (nh, ns) = nxt;
+              hits' = nh;
+              seen' = ns;
+            };
+            work' = rest.push(#expr(p.value));
+          },
+          _ -> {
+            work' = push_decl_children(env.arena, did, rest);
+          },
+        },
+        #stmt(sid) -> match arena_stmt(env.arena, sid) {
+          #push(p) -> {
+            sp = match arena_stmt_span(env.arena, sid) { #none -> span_synthetic(), s -> s };
+            if push_target_matches(p.target, env.interner, port) && is_user_span_q(sp, env.user_len) {
+              nxt = push_query_hit(env, hits, seen, "port_push", port, decl_name, sp);
+              (nh, ns) = nxt;
+              hits' = nh;
+              seen' = ns;
+            };
+            work' = rest.push(#expr(p.value));
+          },
+          _ -> {
+            work' = push_stmt_children(env.arena, sid, rest);
+          },
+        },
+        #expr(eid) -> {
+          (hits', seen') = match arena_expr_span(env.arena, eid) {
+            #none -> (hits, seen),
+            sp -> if is_user_span_q(sp, env.user_len)
+              && expr_matches_port_sem(
+                env.arena,
+                decl_id,
+                env.expr_res,
+                env.defs,
+                env.selected_calls,
+                env.expr_is_concrete,
+                env.interner,
+                eid,
+                port,
+              ) { push_query_hit(env, hits, seen, "port_ref", port, decl_name, sp) } else { (hits, seen) },
+          };
+          work' = push_expr_children(env.arena, eid, rest);
+        },
+      },
+    };
+  };
+  (st.hits, st.seen)
+}

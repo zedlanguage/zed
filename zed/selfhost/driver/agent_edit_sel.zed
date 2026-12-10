@@ -1,0 +1,322 @@
+//! Workspace selected-call remapping, originating-span matching, and sibling capture-safety checks shared by
+//! package-local editing (`driver.agent_edit_ws`) and sibling propagation (`driver.agent_edit_sib`).
+//!
+//! Mirrors: crates/zed-driver/src/agent_edit_sel.rs
+
+import driver.agent_edit_verify.{
+  expr_ident_span_exact,
+  last_path_ident_span,
+  map_orig_span,
+  pat_last_matches,
+  type_last_matches,
+};
+
+import driver.s1_core.error.{DriverError, rt_err};
+
+import driver.s1_core.sort.{AppliedRun, ByteEdit};
+
+import driver.s1_core.text.{str_split_once};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+
+import resolve.model.{DefInfo, OverloadSet, Resolution, UnitId};
+
+import span.types.{FileId};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat_span, arena_type_span};
+
+/// Exact originating source identity `(file, start, end)` of a user-unit definition.
+///
+/// Mirrors `agent_edit_sel::OrigDefSpan`.
+struct OrigDefSpan { file: FileId, start: int, end: int }
+
+/// Returns `true` when [a] and [b] lie in the same unit file and either span equals or encloses the other.
+///
+/// Mirrors `agent_edit_sel::spans_match_orig`.
+spans_match_orig(a: OrigDefSpan, b: OrigDefSpan) -> bool = a.file.raw == b.file.raw
+  && (a.start <= b.start && b.end <= a.end || b.start <= a.start && a.end <= b.end);
+
+/// Builds a map from each `#call`'s `callee` `ExprId` to the enclosing call expression's `(start, end)` span
+/// in `O(E)`.
+///
+/// Mirrors `agent_edit_sel::build_callee_call_spans`.
+build_callee_call_spans(arena: AstArena) -> Map(int, (int, int)) {
+  loop idx {
+    initial .out: Map(int, (int, int)) = Map();
+    while idx < arena.exprs.len;
+    out' = match arena_expr(arena, idx) {
+      #call(c) -> match arena_expr_span(arena, idx) {
+        #none -> out,
+        sp -> if !sp.is_synthetic then out.set(c.callee, (sp.start.raw, sp.end.raw)) else out,
+      },
+      _ -> out,
+    };
+  }.out
+}
+
+/// Filters [targets] to definitions in [target_fid] whose originating span matches `(ds, de)`.
+///
+/// Mirrors `agent_edit_sel::filter_targets_by_span`.
+filter_targets_by_span(targets: Set(int), defs: [DefInfo], target_fid: FileId, ds: int, de: int) -> Set(int) {
+  wanted = OrigDefSpan(file: target_fid, start: ds, end: de);
+  loop i {
+    initial .out: Set(int) = Set();
+    while i < defs.len;
+    if targets.contains(i) {
+      out' = match defs[i] {
+        #outOfBounds -> out,
+        info -> if !info.span.is_synthetic {
+          cand = OrigDefSpan(file: target_fid, start: info.span.start.raw, end: info.span.end.raw);
+          if spans_match_orig(cand, wanted) then out.insert(i) else out
+        } else { out },
+      };
+    };
+  }.out
+}
+
+/// Collects originating [OrigDefSpan]s for all non-synthetic definitions in [targets].
+///
+/// Mirrors `agent_edit_sel::collect_target_spans`.
+collect_target_spans(defs: [DefInfo], target_fid: FileId, targets: Set(int)) -> [OrigDefSpan] = loop i {
+  initial .out: [OrigDefSpan] = [];
+  while i < defs.len;
+  if targets.contains(i) {
+    out' = match defs[i] {
+      #outOfBounds -> out,
+      info -> if !info.span.is_synthetic {
+        out.push(OrigDefSpan(file: target_fid, start: info.span.start.raw, end: info.span.end.raw))
+      } else { out },
+    };
+  };
+}.out;
+
+/// Finds all top-level definitions belonging to unit [uid] matching [selector] (`foo` or `Type.method`).
+///
+/// Mirrors `agent_edit_sel::find_exported_unit_defs`.
+find_exported_unit_defs(defs: [DefInfo], interner: StringInterner, uid: UnitId, selector: Utf8String) -> Set(
+  int,
+) {
+  mparts = str_split_once(selector, ".");
+  loop i {
+    initial .out: Set(int) = Set();
+    while i < defs.len;
+    out' = match defs[i] {
+      #outOfBounds -> out,
+      info -> if info.unit.raw == uid.raw && info.is_top {
+        nm = interner_resolve_or_empty(interner, sym_id(info.name.raw));
+        matched = match mparts {
+          #none -> nm == selector,
+          (rq, mq) -> match info.kind {
+            #dkMethod(recv) -> interner_resolve_or_empty(interner, sym_id(recv.raw)) == rq && nm == mq,
+            _ -> false,
+          },
+        };
+        if matched then out.insert(i) else out
+      } else { out },
+    };
+  }.out
+}
+
+/// Checks whether workspace resolution [res] matches any candidate in [targets].
+///
+/// Mirrors `agent_edit_sel::ws_res_matches`.
+ws_res_matches(res: Resolution, overloads: [OverloadSet], targets: Set(int)) -> bool = match res {
+  #resSingle(id) -> targets.contains(id.raw),
+  #resOverload(os) -> ws_overload_matches(overloads, os.raw, targets),
+  #resUfcs(u) -> ws_overload_matches(overloads, u.candidates.raw, targets),
+  _ -> false,
+};
+
+/// Checks overload candidates in `overloads[os_idx]` against [targets].
+local ws_overload_matches(overloads: [OverloadSet], os_idx: int, targets: Set(int)) -> bool {
+  match overloads[os_idx] {
+    #outOfBounds -> false,
+    os -> loop i {
+      initial .hit = false;
+      while i < os.candidates.defs.len && !hit;
+      if targets.contains(os.candidates.defs[i] else #outOfBounds -> -1) {
+        hit' = true;
+      };
+    }.hit,
+  }
+}
+
+/// Input descriptor for sibling capture verification.
+///
+/// Mirrors `agent_edit_sel::SibCaptureCheck`.
+struct SibCaptureCheck {
+  sib_label: Utf8String,
+  target_dotted: Utf8String,
+  old: Utf8String,
+  new_name: Utf8String,
+  rewritten: Utf8String,
+  edits: [ByteEdit],
+  runs: [AppliedRun],
+}
+
+/// Verifies both forward and reverse capture safety on a pre-resolved rewritten sibling unit.
+///
+/// Mirrors `agent_edit_sel::verify_sibling_rename_capture`.
+verify_sibling_rename_capture_resolved(
+  chk: SibCaptureCheck,
+  arena: AstArena,
+  expr_res: int ->? Resolution,
+  type_res: int ->? Resolution,
+  pat_res: int ->? Resolution,
+  overloads: [OverloadSet],
+  interner: StringInterner,
+  new_targets: Set(int),
+) -> #ok | #err(DriverError) {
+  def_e = ByteEdit(start: 0, end: 0, replacement: "");
+  sites = loop i {
+    initial .s: Set((int, int)) = Set();
+    while i < chk.edits.len;
+    ed = chk.edits[i] else #outOfBounds -> def_e;
+    (ns, ne) = map_orig_span(chk.runs, ed.start, ed.end);
+    key = if ed.start == ed.end {
+      lo = if ne >= chk.new_name.byte_len then ne - chk.new_name.byte_len else 0;
+      (lo, ne)
+    } else { (ns, ne) };
+    s' = s.insert(key);
+  }.s;
+  match check_sib_expr_capture(chk, arena, expr_res, overloads, interner, new_targets, sites) {
+    #err(e) -> #err(e),
+    #ok -> check_sib_type_pat_capture(chk, arena, type_res, pat_res, overloads, interner, new_targets, sites),
+  }
+}
+
+/// Verifies expression forward and reverse capture in a rewritten sibling.
+local check_sib_expr_capture(
+  chk: SibCaptureCheck,
+  arena: AstArena,
+  expr_res: int ->? Resolution,
+  overloads: [OverloadSet],
+  interner: StringInterner,
+  new_targets: Set(int),
+  sites: Set((int, int)),
+) -> #ok | #err(DriverError) {
+  st = loop idx {
+    initial .err: DriverError | #none = #none;
+    while idx < arena.exprs.len && err is #none;
+    step_err: DriverError | #none = match expr_res.get(idx) {
+      #notFound -> #none,
+      res -> match expr_ident_span_exact(chk.rewritten, arena, idx, interner, chk.new_name) {
+        #none -> #none,
+        site -> if sites.contains(site) {
+          if !ws_res_matches(res, overloads, new_targets) {
+            rt_err(
+              "rename `"
+                ++ chk.old
+                ++ "` -> `"
+                ++ chk.new_name
+                ++ "` would be captured in `"
+                ++ chk.sib_label
+                ++ "`",
+            )
+          } else { #none }
+        } else {
+          is_field = match arena_expr(arena, idx) { #field(_) -> true, #safeField(_) -> true, _ -> false };
+          is_single = match res { #resSingle(_) -> true, _ -> false };
+          if (!is_field || is_single) && ws_res_matches(res, overloads, new_targets) {
+            rt_err(
+              "rename `"
+                ++ chk.old
+                ++ "` -> `"
+                ++ chk.new_name
+                ++ "` would capture an existing reference to `"
+                ++ chk.new_name
+                ++ "` in `"
+                ++ chk.sib_label
+                ++ "`",
+            )
+          } else { #none }
+        },
+      },
+    };
+    if step_err is not #none {
+      err' = step_err;
+    };
+  };
+  match st.err { #none -> #ok, e -> #err(e) }
+}
+
+/// Verifies type and pattern reverse capture in a rewritten sibling.
+local check_sib_type_pat_capture(
+  chk: SibCaptureCheck,
+  arena: AstArena,
+  type_res: int ->? Resolution,
+  pat_res: int ->? Resolution,
+  overloads: [OverloadSet],
+  interner: StringInterner,
+  new_targets: Set(int),
+  sites: Set((int, int)),
+) -> #ok | #err(DriverError) {
+  err1 = loop tid {
+    initial .err: DriverError | #none = #none;
+    while tid < arena.types.len && err is #none;
+    step_err: DriverError | #none = match type_res.get(tid) {
+      #notFound -> #none,
+      res -> match arena_type_span(arena, tid) {
+        #none -> #none,
+        sp -> if type_last_matches(arena, tid, interner, chk.new_name) {
+          match last_path_ident_span(chk.rewritten, sp.start.raw, sp.end.raw, chk.new_name) {
+            #none -> #none,
+            site -> if !sites.contains(site) && ws_res_matches(res, overloads, new_targets) {
+              rt_err(
+                "rename `"
+                  ++ chk.old
+                  ++ "` -> `"
+                  ++ chk.new_name
+                  ++ "` would capture an existing type `"
+                  ++ chk.new_name
+                  ++ "` in `"
+                  ++ chk.sib_label
+                  ++ "`",
+              )
+            } else { #none },
+          }
+        } else { #none },
+      },
+    };
+    if step_err is not #none {
+      err' = step_err;
+    };
+  }.err;
+  match err1 {
+    #none -> {
+      err2 = loop pid {
+        initial .err: DriverError | #none = #none;
+        while pid < arena.pats.len && err is #none;
+        step_err: DriverError | #none = match pat_res.get(pid) {
+          #notFound -> #none,
+          res -> match arena_pat_span(arena, pid) {
+            #none -> #none,
+            sp -> if pat_last_matches(arena, pid, interner, chk.new_name) {
+              match last_path_ident_span(chk.rewritten, sp.start.raw, sp.end.raw, chk.new_name) {
+                #none -> #none,
+                site -> if !sites.contains(site) && ws_res_matches(res, overloads, new_targets) {
+                  rt_err(
+                    "rename `"
+                      ++ chk.old
+                      ++ "` -> `"
+                      ++ chk.new_name
+                      ++ "` would capture an existing pattern `"
+                      ++ chk.new_name
+                      ++ "` in `"
+                      ++ chk.sib_label
+                      ++ "`",
+                  )
+                } else { #none },
+              }
+            } else { #none },
+          },
+        };
+        if step_err is not #none {
+          err' = step_err;
+        };
+      }.err;
+      match err2 { #none -> #ok, e -> #err(e) }
+    },
+    e -> #err(e),
+  }
+}

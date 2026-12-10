@@ -1,0 +1,274 @@
+//! Break-even tier selection, slot-limit clamping, QSBR epoch pinning/drain, and fail-safe native W^X
+//! promotion helpers for `LiveCodeTable`.
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/table/promote.rs
+
+import driver.live_eval.cap.{
+  EpochPin,
+  ExecutionTier,
+  LiveEvalError,
+  LivePatchCap,
+  LiveTableConfig,
+  WxPageId,
+  live_patch_cap_validate_native,
+  wx_page_id,
+};
+
+import driver.live_eval.interp_topo.{interp_supports_module};
+
+import driver.live_eval.types.{LiveTableStats, VerifiedZirArtifact};
+
+import driver.live_eval.wx_page.{WxCodePage, wx_page_compile_from_artifact};
+
+import driver.s1_core.types.{StageLimits};
+
+import hash.digest.{Digest};
+
+import zir.ir_ids.{NodeId};
+
+/// One live function slot owned by [LiveCodeTable].
+struct LiveFnSlot {
+  version: int,
+  sig_hash: Digest,
+  alpha_hash: Digest,
+  tier: ExecutionTier,
+  zir_handle: VerifiedZirArtifact,
+  topo: [[NodeId]],
+  limits: StageLimits,
+  code_page: #none | #some(WxCodePage),
+  epoch: int,
+  invocations: int,
+  jit_threshold: int,
+  allow_native_promotion: bool,
+  removed: bool,
+}
+
+/// One superseded W^X code page awaiting safe QSBR epoch reclamation.
+struct RetiredCodePage { retire_epoch: int, page: #none | #some(WxCodePage) }
+
+/// Indirect `FnSlotId` function table owning immutable W^X [WxCodePage]s with strict QSBR epoch reclamation,
+/// dynamic add/replace/remove, and adaptive `InterpretedZir -> NativeCodePage` tier promotion
+/// (`design/05-08 §2.1`).
+///
+/// Mirrors `live_eval::LiveCodeTable`.
+struct LiveCodeTable {
+  slots: [LiveFnSlot],
+  next_page_id: int,
+  resident_pages: Set(int),
+  revoked_grants: Set(int),
+  current_epoch: int,
+  pinned_epochs: int ->? int,
+  pinned_epoch_keys: [int],
+  retired_pages: [RetiredCodePage],
+  retired_head: int,
+  retired_page_count: int,
+  reclaimed_pages: int,
+  promotions: int,
+  promotion_failures: int,
+  config: LiveTableConfig,
+  force_promote_fail: bool,
+}
+
+/// Returns the element-wise minimum of two [StageLimits].
+///
+/// Mirrors `live_eval::table::promote::min_stage_limits`.
+min_stage_limits(a: StageLimits, b: StageLimits) -> StageLimits = StageLimits(
+  work_limit: if a.work_limit < b.work_limit then a.work_limit else b.work_limit,
+  mem_limit_bytes: if a.mem_limit_bytes < b.mem_limit_bytes then a.mem_limit_bytes else b.mem_limit_bytes,
+);
+
+/// Resolves the effective [ExecutionTier] for [artifact] under [cap]: `#secret`/`@cryptosafe` MUST execute
+/// natively; modules unsupported by M3 auto-promote when [cap] grants native codegen.
+///
+/// Mirrors `live_eval::table::promote::resolve_effective_tier`.
+resolve_effective_tier(artifact: VerifiedZirArtifact, requested: ExecutionTier, cap: LivePatchCap) -> #ok(
+  ExecutionTier,
+)
+  | #err(LiveEvalError) {
+  if artifact.uses_secret_or_cryptosafe || requested == #nativeCodePage {
+    match live_patch_cap_validate_native(cap) { #err(e) -> #err(e), #ok -> #ok(#nativeCodePage) }
+  } else {
+    match interp_supports_module(artifact.module) {
+      #ok -> #ok(#interpretedZir),
+      #err(e) -> if cap.allow_native_codegen {
+        match live_patch_cap_validate_native(cap) { #err(ce) -> #err(ce), #ok -> #ok(#nativeCodePage) }
+      } else { #err(e) },
+    }
+  }
+}
+
+/// Allocates the next monotonic [WxPageId] on [table].
+table_alloc_page_id(table: LiveCodeTable) -> (LiveCodeTable, WxPageId) {
+  pid = wx_page_id(table.next_page_id);
+  (table with { next_page_id = table.next_page_id + 1 }, pid)
+}
+
+/// Attempts to promote slot [idx] from `#interpretedZir` to `#nativeCodePage`.
+///
+/// Mirrors `LiveCodeTable::try_promote_slot`.
+table_try_promote_slot(table: LiveCodeTable, idx: int) -> (LiveCodeTable, bool) {
+  if idx < 0 || idx >= table.slots.len { (table, false) } else {
+    match table.slots[idx] {
+      #outOfBounds -> (table, false),
+      slot -> if table.force_promote_fail {
+        s1 = slot with { allow_native_promotion = false };
+        slots1 = table.slots.set(idx, s1) else #outOfBounds -> [];
+        (table with { slots = slots1, promotion_failures = table.promotion_failures + 1 }, false)
+      } else {
+        (t1, pid) = table_alloc_page_id(table);
+        page = wx_page_compile_from_artifact(
+          pid,
+          slot.zir_handle,
+          t1.config.opt_level,
+          t1.config.enable_proof_opts,
+          t1.config.stack_limit,
+          t1.current_epoch,
+        );
+        s1 = slot with { code_page = #some(page), tier = #nativeCodePage };
+        slots1 = t1.slots.set(idx, s1) else #outOfBounds -> [];
+        t2 = t1 with {
+          slots = slots1,
+          resident_pages = t1.resident_pages.insert(pid.raw),
+          promotions = t1.promotions + 1,
+        };
+        (t2, true)
+      },
+    }
+  }
+}
+
+/// Pins the current table epoch so in-flight readers keep older W^X pages alive.
+///
+/// Mirrors `LiveCodeTable::pin_epoch`.
+table_pin_epoch(table: LiveCodeTable) -> (LiveCodeTable, EpochPin) {
+  ep = table.current_epoch;
+  prev = table.pinned_epochs.get(ep) else #notFound -> 0;
+  ks = if prev == 0 then table.pinned_epoch_keys.push(ep) else table.pinned_epoch_keys;
+  t1 = table with { pinned_epochs = table.pinned_epochs.set(ep, prev + 1), pinned_epoch_keys = ks };
+  (t1, EpochPin(epoch: ep))
+}
+
+/// Releases a previously acquired [EpochPin], returning `(updated_table, matched)`.
+///
+/// Mirrors `LiveCodeTable::unpin_epoch`.
+table_unpin_epoch(table: LiveCodeTable, pin: EpochPin) -> (LiveCodeTable, bool) {
+  if !table.pinned_epochs.contains(pin.epoch) { (table, false) } else {
+    c = table.pinned_epochs.get(pin.epoch) else #notFound -> 0;
+    if c <= 1 {
+      m1 = table.pinned_epochs.remove(pin.epoch);
+      ks1 = loop i {
+        initial .acc: [int] = [];
+        while i < table.pinned_epoch_keys.len;
+        k = table.pinned_epoch_keys[i] else #outOfBounds -> -1;
+        if k != pin.epoch {
+          acc' = acc.push(k);
+        };
+      }.acc;
+      (table with { pinned_epochs = m1, pinned_epoch_keys = ks1 }, true)
+    } else { (table with { pinned_epochs = table.pinned_epochs.set(pin.epoch, c - 1) }, true) }
+  }
+}
+
+/// Finds the minimum active pinned epoch across `table.pinned_epoch_keys`, or `#none`.
+local min_pinned_epoch(table: LiveCodeTable) -> #none | #some(int) {
+  if table.pinned_epoch_keys.len == 0 { #none } else {
+    first = table.pinned_epoch_keys[0] else #outOfBounds -> 0;
+    m = loop i {
+      initial .best = first;
+      while i < table.pinned_epoch_keys.len;
+      ep = table.pinned_epoch_keys[i] else #outOfBounds -> first;
+      if ep < best {
+        best' = ep;
+      };
+    }.best;
+    #some(m)
+  }
+}
+
+/// Drains and drops all retired W^X code pages safe with respect to all active [EpochPin]s.
+///
+/// Mirrors `LiveCodeTable::drain_epochs`.
+table_drain_epochs(table: LiveCodeTable) -> (LiveCodeTable, int) {
+  min_pin = min_pinned_epoch(table);
+  st = loop {
+    initial .head = table.retired_head;
+    initial .res = table.resident_pages;
+    initial .ret_cnt = table.retired_page_count;
+    initial .reclaimed = table.reclaimed_pages;
+    initial .drained = 0;
+    initial done = false;
+    while !done && head < table.retired_pages.len;
+    match table.retired_pages[head] {
+      #outOfBounds -> {
+        done' = true;
+      },
+      front -> {
+        safe = match min_pin { #none -> true, #some(me) -> front.retire_epoch <= me };
+        if !safe {
+          done' = true;
+        } else {
+          head' = head + 1;
+          (res', ret_cnt', drained', reclaimed') = match front.page {
+            #none -> (res, ret_cnt, drained, reclaimed),
+            #some(pg) -> (
+              res.remove(pg.page_id.raw),
+              if ret_cnt > 0 then ret_cnt - 1 else 0,
+              drained + 1,
+              reclaimed + 1,
+            ),
+          };
+        };
+      },
+    };
+  };
+  (ret_q, ret_h) = if st.head >= table.retired_pages.len { ([], 0) } else if st.head > 64
+    && st.head * 2 >= table.retired_pages.len {
+    (table.retired_pages.slice(st.head, table.retired_pages.len), 0)
+  } else { (table.retired_pages, st.head) };
+  t1 = table with {
+    resident_pages = st.res,
+    retired_pages = ret_q,
+    retired_head = ret_h,
+    retired_page_count = st.ret_cnt,
+    reclaimed_pages = st.reclaimed,
+  };
+  (t1, st.drained)
+}
+
+/// Returns aggregate [LiveTableStats] telemetry across all slots and epochs.
+///
+/// Mirrors `LiveCodeTable::stats`.
+table_stats(table: LiveCodeTable) -> LiveTableStats {
+  st = loop i {
+    initial .active = 0;
+    initial .removed = 0;
+    initial .live_pages = 0;
+    while i < table.slots.len;
+    (active', removed', live_pages') = match table.slots[i] {
+      #outOfBounds -> (active, removed, live_pages),
+      sl -> {
+        a1 = if sl.removed then active else active + 1;
+        r1 = if sl.removed then removed + 1 else removed;
+        lp1 = match sl.code_page { #none -> live_pages, #some(_) -> live_pages + 1 };
+        (a1, r1, lp1)
+      },
+    };
+  };
+  pins = loop i {
+    initial .tot = 0;
+    while i < table.pinned_epoch_keys.len;
+    k = table.pinned_epoch_keys[i] else #outOfBounds -> -1;
+    tot' = tot + (table.pinned_epochs.get(k) else #notFound -> 0);
+  }.tot;
+  LiveTableStats(
+    active_slots: st.active,
+    removed_slots: st.removed,
+    live_code_pages: st.live_pages,
+    retired_code_pages: table.retired_page_count,
+    reclaimed_code_pages: table.reclaimed_pages,
+    promotions: table.promotions,
+    promotion_failures: table.promotion_failures,
+    current_epoch: table.current_epoch,
+    active_epoch_pins: pins,
+  )
+}

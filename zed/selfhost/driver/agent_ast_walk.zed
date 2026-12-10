@@ -1,0 +1,296 @@
+//! Iterative, zero-recursion AST traversal helpers shared by `agent_query` and `agent_edit`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_ast_walk.rs
+
+import driver.agent_handles.{unwrap_annotated};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_item.{TestCase};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Worklist item for iterative traversal of [AstArena] nodes.
+///
+/// Mirrors `agent_ast_walk::WalkItem`.
+///
+/// ## Variants
+/// - `#decl`: Declaration handle.
+/// - `#stmt`: Statement handle.
+/// - `#expr`: Expression handle.
+type WalkItem = #decl(DeclId) | #stmt(StmtId) | #expr(ExprId);
+
+/// Collects every [ExprId] reachable from [root] using an explicit heap stack (`O(V + E)`).
+///
+/// Mirrors `agent_ast_walk::collect_decl_exprs_iter`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [root]: Starting declaration handle.
+///
+/// ## Returns
+/// All reachable expression handles in iterative DFS order.
+collect_decl_exprs_iter(arena: AstArena, root: DeclId) -> [ExprId] {
+  loop {
+    initial stack: [WalkItem] = [#decl(root)];
+    initial .out: [ExprId] = [];
+    while stack.len > 0;
+    popped = stack.pop();
+    match popped {
+      #empty -> {
+        stack' = [];
+      },
+      (rest, item) -> match item {
+        #decl(did) -> {
+          stack' = push_decl_children(arena, did, rest);
+        },
+        #stmt(sid) -> {
+          stack' = push_stmt_children(arena, sid, rest);
+        },
+        #expr(eid) -> {
+          out' = out.push(eid);
+          stack' = push_expr_children(arena, eid, rest);
+        },
+      },
+    };
+  }.out
+}
+
+/// Pushes all immediate child work items of declaration [did] onto [stack].
+///
+/// Mirrors `agent_ast_walk::push_decl_children`.
+push_decl_children(arena: AstArena, did: DeclId, stack: [WalkItem]) -> [WalkItem] {
+  inner = unwrap_annotated(arena, did);
+  match arena_decl(arena, inner) {
+    #function(f) -> push_callable_children(f.params, f.body, f.tests, stack),
+    #method(m) -> push_callable_children(m.params, m.body, m.tests, stack),
+    #bind(b) -> stack.push(#expr(b.value)),
+    #expr(e) -> stack.push(#expr(e)),
+    #push(p) -> push_expr_ids(p.target.keys, stack).push(#expr(p.value)),
+    #indexedDef(ix) -> push_indexed_def_children(ix.keys, ix.value, ix.boundaries, stack),
+    #struct(s) -> loop i {
+      initial .st = stack;
+      while i < s.fields.len;
+      st' = match s.fields[i] {
+        #outOfBounds -> st,
+        #typed(tf) -> match tf.default { #none -> st, d -> st.push(#expr(d)) },
+        #import(_) -> st,
+      };
+    }.st,
+    _ -> stack,
+  }
+}
+
+/// Pushes default param expressions, body, and inline `test` cases for a function or method.
+local push_callable_children(
+  params: [Param],
+  body: ExprId,
+  tests: [TestCase],
+  stack: [WalkItem],
+) -> [WalkItem] {
+  s1 = loop i {
+    initial .st = stack;
+    while i < params.len;
+    st' = match params[i] {
+      #outOfBounds -> st,
+      p -> match p.default { #none -> st, d -> st.push(#expr(d)) },
+    };
+  }.st;
+  s2 = s1.push(#expr(body));
+  loop i {
+    initial .st = s2;
+    while i < tests.len;
+    st' = match tests[i] { #outOfBounds -> st, t -> st.push(#expr(t.input)).push(#expr(t.expected)) };
+  }.st
+}
+
+/// Appends `#expr(id)` for every handle in [ids].
+local push_expr_ids(ids: [ExprId], stack: [WalkItem]) -> [WalkItem] = loop i {
+  initial .st = stack;
+  while i < ids.len;
+  st' = st.push(#expr(ids[i] else #outOfBounds -> 0));
+}.st;
+
+/// Pushes expressions embedded in [keys].
+local push_index_keys(keys: [IndexKey], stack: [WalkItem]) -> [WalkItem] = loop i {
+  initial .st = stack;
+  while i < keys.len;
+  st' = match keys[i] {
+    #outOfBounds -> st,
+    #bound(b) -> st.push(#expr(b.iter)),
+    #expr(e) -> st.push(#expr(e.expr)),
+  };
+}.st;
+
+/// Pushes keys, body value, and boundary expressions for an indexed definition.
+local push_indexed_def_children(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  stack: [WalkItem],
+) -> [WalkItem] {
+  s1 = push_index_keys(keys, stack).push(#expr(value));
+  loop i {
+    initial .st = s1;
+    while i < boundaries.len;
+    st' = match boundaries[i] { #outOfBounds -> st, b -> push_index_keys(b.keys, st).push(#expr(b.value)) };
+  }.st
+}
+
+/// Pushes all immediate child work items of statement [sid] onto [stack].
+///
+/// Mirrors `agent_ast_walk::push_stmt_children`.
+push_stmt_children(arena: AstArena, sid: StmtId, stack: [WalkItem]) -> [WalkItem] = match arena_stmt(
+  arena,
+  sid,
+) {
+  #bind(b) -> stack.push(#expr(b.value)),
+  #while(e) -> stack.push(#expr(e)),
+  #until(e) -> stack.push(#expr(e)),
+  #expr(e) -> stack.push(#expr(e)),
+  #emit(em) -> match em.target {
+    #none -> stack.push(#expr(em.value)),
+    t -> push_expr_ids(t.keys, stack).push(#expr(em.value)),
+  },
+  #initial(init) -> {
+    s1 = match init.target {
+      #frameBoundary(fb) -> push_index_keys(fb.keys, stack),
+      #indexed(ix) -> push_index_keys(ix.keys, stack),
+      _ -> stack,
+    };
+    s1.push(#expr(init.value))
+  },
+  #indexedDef(ix) -> push_indexed_def_children(ix.keys, ix.value, ix.boundaries, stack),
+  #push(p) -> push_expr_ids(p.target.keys, stack).push(#expr(p.value)),
+  #return(vals) -> push_expr_ids(vals, stack),
+  #decl(did) -> stack.push(#decl(did)),
+  _ -> stack,
+};
+
+/// Pushes all immediate child work items of expression [eid] onto [stack].
+///
+/// Mirrors `agent_ast_walk::push_expr_children`.
+push_expr_children(arena: AstArena, eid: ExprId, stack: [WalkItem]) -> [WalkItem] = match arena_expr(
+  arena,
+  eid,
+) {
+  #none -> stack,
+  #unary(u) -> stack.push(#expr(u.operand)),
+  #is(x) -> stack.push(#expr(x.expr)),
+  #binary(b) -> stack.push(#expr(b.lhs)).push(#expr(b.rhs)),
+  #infixCall(c) -> stack.push(#expr(c.lhs)).push(#expr(c.rhs)),
+  #range(r) -> {
+    s1 = stack.push(#expr(r.start));
+    match r.end { #none -> s1, e -> s1.push(#expr(e)) }
+  },
+  #call(c) -> push_call_args(c.args, stack.push(#expr(c.callee))),
+  #methodCall(m) -> push_call_args(m.args, stack.push(#expr(m.receiver))),
+  #mutMethodCall(m) -> push_call_args(m.args, stack.push(#expr(m.receiver))),
+  #withFacet(wf) -> push_call_args(wf.args, stack.push(#expr(wf.base))),
+  #without(wo) -> {
+    s1 = stack.push(#expr(wo.base));
+    match wo.args { #none -> s1, args -> push_call_args(args, s1) }
+  },
+  #field(f) -> stack.push(#expr(f.receiver)),
+  #safeField(f) -> stack.push(#expr(f.receiver)),
+  #readFacet(f) -> stack.push(#expr(f.receiver)),
+  #index(ix) -> stack.push(#expr(ix.receiver)).push(#expr(ix.index)),
+  #tuple(items) -> push_expr_ids(items, stack),
+  #array(items) -> push_expr_ids(items, stack),
+  #stringInterp(si) -> loop i {
+    initial .st = stack;
+    while i < si.parts.len;
+    st' = match si.parts[i] { #outOfBounds -> st, #hole(h) -> st.push(#expr(h)), _ -> st };
+  }.st,
+  #display(d) -> match d {
+    #empty -> stack,
+    #set(items) -> push_expr_ids(items, stack),
+    #map(entries) -> loop i {
+      initial .st = stack;
+      while i < entries.len;
+      (k, v) = entries[i] else #outOfBounds -> (0, 0);
+      st' = st.push(#expr(k)).push(#expr(v));
+    }.st,
+  },
+  #record(fields) -> loop i {
+    initial .st = stack;
+    while i < fields.len;
+    st' = match fields[i] { #outOfBounds -> st, f -> match f.value { #none -> st, v -> st.push(#expr(v)) } };
+  }.st,
+  other -> push_ctrl_expr_children(other, stack),
+};
+
+/// Pushes argument value expressions from [args].
+local push_call_args(args: [CallArg], stack: [WalkItem]) -> [WalkItem] = loop i {
+  initial .st = stack;
+  while i < args.len;
+  st' = match args[i] { #outOfBounds -> st, a -> match a.value { #none -> st, v -> st.push(#expr(v)) } };
+}.st;
+
+/// Pushes child items for control-flow expressions (`block`, `lambda`, `if`, `else`, `match`, `with`, `for`,
+/// `loop`, `parBool`, `annotated`).
+local push_ctrl_expr_children(expr: Expr, stack: [WalkItem]) -> [WalkItem] = match expr {
+  #block(b) -> {
+    s1 = loop i {
+      initial .st = stack;
+      while i < b.stmts.len;
+      st' = st.push(#stmt(b.stmts[i] else #outOfBounds -> 0));
+    }.st;
+    match b.tail { #none -> s1, t -> s1.push(#expr(t)) }
+  },
+  #lambda(l) -> {
+    s1 = loop i {
+      initial .st = stack;
+      while i < l.params.len;
+      st' = match l.params[i] {
+        #outOfBounds -> st,
+        p -> match p.default { #none -> st, d -> st.push(#expr(d)) },
+      };
+    }.st;
+    s1.push(#expr(l.body))
+  },
+  #if(ix) -> {
+    s1 = stack.push(#expr(ix.cond)).push(#expr(ix.then_branch));
+    match ix.else_branch { #none -> s1, eb -> s1.push(#expr(eb)) }
+  },
+  #else(el) -> loop i {
+    initial .st = stack.push(#expr(el.expr));
+    while i < el.arms.len;
+    st' = match el.arms[i] { #outOfBounds -> st, a -> st.push(#expr(a.body)) };
+  }.st,
+  #match(m) -> loop i {
+    initial .st = stack.push(#expr(m.scrutinee));
+    while i < m.arms.len;
+    st' = match m.arms[i] {
+      #outOfBounds -> st,
+      a -> {
+        s1 = match a.guard { #none -> st, g -> st.push(#expr(g)) };
+        s1.push(#expr(a.body))
+      },
+    };
+  }.st,
+  #with(w) -> loop i {
+    initial .st = stack.push(#expr(w.base));
+    while i < w.updates.len;
+    st' = match w.updates[i] { #outOfBounds -> st, u -> st.push(#expr(u.value)) };
+  }.st,
+  #for(f) -> {
+    s1 = loop i {
+      initial .st = stack;
+      while i < f.gens.len;
+      st' = match f.gens[i] { #outOfBounds -> st, g -> st.push(#expr(g.iter)) };
+    }.st;
+    s2 = match f.guard { #none -> s1, g -> s1.push(#expr(g)) };
+    s2.push(#expr(f.body))
+  },
+  #loop(lp) -> stack.push(#expr(lp.body)),
+  #parBool(pb) -> push_expr_ids(pb.operands, stack),
+  #annotated(an) -> stack.push(#expr(an.expr)),
+  _ -> stack,
+};

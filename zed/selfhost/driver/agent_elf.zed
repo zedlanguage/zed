@@ -1,0 +1,455 @@
+//! Safe, zero-dependency ELF64 little-endian section and symbol-table reader backing `zedc size`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_elf.rs
+
+import driver.s1_core.error.{DriverError, rt_err};
+
+import driver.s1_core.sort.{sort_dedup_strs};
+
+import driver.s1_core.text.{str_cmp, str_starts_with};
+
+import driver.s1_core.types.{max_standalone_aot_bytes};
+
+/// Single defined symbol extracted from an ELF64 `.symtab` or `.dynsym` table.
+///
+/// Mirrors `agent_elf::ElfSymEntry`.
+///
+/// ## Fields
+/// - [name]: Raw symbol name.
+/// - [size]: Symbol size in bytes (`st_size`).
+/// - [sym_type]: ELF symbol type nibble (`STT_FUNC == 2`, `STT_OBJECT == 1`, etc.).
+/// - [section]: Owning section name, if available.
+struct ElfSymEntry { name: Utf8String, size: int, sym_type: int, section: Utf8String }
+
+/// Section-level and symbol-level summary extracted from an ELF64 image.
+///
+/// Mirrors `agent_elf::ElfInspect`.
+///
+/// ## Fields
+/// - [total_bytes]: Total file size in bytes.
+/// - [text_bytes]: Bytes across executable `.text*` sections.
+/// - [rodata_bytes]: Bytes across read-only alloc sections (`.rodata*`).
+/// - [data_bytes]: Bytes across writable alloc data sections (`.data*`, `.got*`).
+/// - [debug_bytes]: Bytes across DWARF `.debug_*` sections.
+/// - [defined]: Defined non-empty symbols sorted by `(size desc, name asc, section asc)`.
+/// - [undefined]: Sorted deduplicated undefined imported symbol names (`SHN_UNDEF`).
+struct ElfInspect {
+  total_bytes: int,
+  text_bytes: int,
+  rodata_bytes: int,
+  data_bytes: int,
+  debug_bytes: int,
+  defined: [ElfSymEntry],
+  undefined: [Utf8String],
+}
+
+/// Parsed 64-byte ELF64 section header entry.
+local struct SectionHdr {
+  name_off: int,
+  sh_type: int,
+  flags: int,
+  offset: int,
+  size: int,
+  link: int,
+  entsize: int,
+}
+
+/// Returns `true` when [bytes] begins with the 4-byte `\x7fELF` magic header.
+///
+/// Mirrors `agent_elf::is_elf_magic`.
+///
+/// ## Params
+/// - [bytes]: Raw image bytes (`0..=255` each).
+///
+/// ## Returns
+/// `true` iff `bytes[0..4] == [127, 69, 76, 70]`.
+is_elf_magic(bytes: [int]) -> bool = bytes.len >= 4
+  && (bytes[0] else #outOfBounds -> 0) == 127
+  && (bytes[1] else #outOfBounds -> 0) == 69
+  && (bytes[2] else #outOfBounds -> 0) == 76
+  && (bytes[3] else #outOfBounds -> 0) == 70;
+
+/// Reads a little-endian unsigned 16-bit integer from [bs] at [off].
+local le_u16(bs: [int], off: int) -> int {
+  b0 = bs[off] else #outOfBounds -> 0;
+  b1 = bs[off + 1] else #outOfBounds -> 0;
+  b0 + shl(b1, 8)
+}
+
+/// Reads a little-endian unsigned 32-bit integer from [bs] at [off].
+local le_u32(bs: [int], off: int) -> int {
+  b0 = bs[off] else #outOfBounds -> 0;
+  b1 = bs[off + 1] else #outOfBounds -> 0;
+  b2 = bs[off + 2] else #outOfBounds -> 0;
+  b3 = bs[off + 3] else #outOfBounds -> 0;
+  b0 + shl(b1, 8) + shl(b2, 16) + shl(b3, 24)
+}
+
+/// Reads a little-endian unsigned 64-bit integer from [bs] at [off].
+local le_u64(bs: [int], off: int) -> int = le_u32(bs, off) + shl(le_u32(bs, off + 4), 32);
+
+/// Returns the standard malformed-ELF error.
+local elf_err() -> DriverError = rt_err("malformed or truncated ELF64 image");
+
+/// Validates that section [sec] lies wholly inside [bytes] and returns `(offset, end)` or `#none`.
+local section_range(bytes: [int], sec: SectionHdr) -> (int, int) | #none = if sec.offset < 0
+  || sec.size < 0
+  || sec.offset + sec.size > bytes.len then #none else (sec.offset, sec.offset + sec.size);
+
+/// Reads a NUL-terminated UTF-8 string from `[tab_lo..tab_hi)` inside [bytes] starting at relative [off].
+local read_cstr(bytes: [int], tab_lo: int, tab_hi: int, off: int) -> Utf8String {
+  start = tab_lo + off;
+  if off < 0 || start >= tab_hi { "" } else {
+    end = loop {
+      initial .p = start;
+      while p < tab_hi && (bytes[p] else #outOfBounds -> 0) != 0;
+      p' = p + 1;
+    }.p;
+    if end <= start { "" } else {
+      raw_bs = bytes.slice(start, end);
+      loop i {
+        initial acc = "";
+        while i < raw_bs.len;
+        b = raw_bs[i] else #outOfBounds -> 0;
+        ch = if b >= 0 && b <= 127 then from_codepoint(b) else "?";
+        acc' = acc ++ ch;
+        acc
+      }
+    }
+  }
+}
+
+/// Parses `shnum` ELF64 section headers starting at [shoff] with stride [shentsize].
+local parse_section_headers(bytes: [int], shoff: int, shentsize: int, shnum: int) -> #ok([SectionHdr])
+  | #err(DriverError) {
+  total = shnum * shentsize;
+  if shoff < 0 || total < 0 || shoff + total > bytes.len { #err(elf_err()) } else {
+    hdrs = loop idx {
+      initial out: [SectionHdr] = [];
+      while idx < shnum;
+      base = shoff + idx * shentsize;
+      hdr = SectionHdr(
+        name_off: le_u32(bytes, base),
+        sh_type: le_u32(bytes, base + 4),
+        flags: le_u64(bytes, base + 8),
+        offset: le_u64(bytes, base + 24),
+        size: le_u64(bytes, base + 32),
+        link: le_u32(bytes, base + 40),
+        entsize: le_u64(bytes, base + 56),
+      );
+      out' = out.push(hdr);
+      out
+    };
+    #ok(hdrs)
+  }
+}
+
+/// Parses one `.symtab` or `.dynsym` section, updating `(defined_map, defined_keys, undefined)`.
+local parse_symtab(
+  bytes: [int],
+  sec: SectionHdr,
+  sections: [SectionHdr],
+  sec_names: [Utf8String],
+  def_map: Map((Utf8String, Utf8String, int), int),
+  def_keys: [(Utf8String, Utf8String, int)],
+  undef_in: [Utf8String],
+) -> #ok((Map((Utf8String, Utf8String, int), int), [(Utf8String, Utf8String, int)], [Utf8String]))
+  | #err(DriverError) {
+  def_sec = SectionHdr(name_off: 0, sh_type: 0, flags: 0, offset: 0, size: 0, link: 0, entsize: 0);
+  match section_range(bytes, sec) {
+    #none -> #err(elf_err()),
+    (tab_lo, tab_hi) -> if sec.link < 0 || sec.link >= sections.len { #err(elf_err()) } else {
+      str_sec = sections[sec.link] else #outOfBounds -> def_sec;
+      match section_range(bytes, str_sec) {
+        #none -> #err(elf_err()),
+        (str_lo, str_hi) -> {
+          stride = if sec.entsize == 0 then 24 else sec.entsize;
+          tlen = tab_hi - tab_lo;
+          if stride < 24 || tlen mod stride != 0 { #err(elf_err()) } else {
+            count = tlen div stride;
+            st = loop i {
+              initial .dm = def_map;
+              initial .dk = def_keys;
+              initial .ud = undef_in;
+              while i < count;
+              base = tab_lo + i * stride;
+              st_name = le_u32(bytes, base);
+              st_info = bytes[base + 4] else #outOfBounds -> 0;
+              st_shndx = le_u16(bytes, base + 6);
+              st_size = le_u64(bytes, base + 16);
+              nm = read_cstr(bytes, str_lo, str_hi, st_name);
+              if nm.byte_len > 0 {
+                if st_shndx == 0 {
+                  ud' = ud.push(nm);
+                } else {
+                  sname = sec_names[st_shndx] else #outOfBounds -> "";
+                  key = (nm, sname, bitAnd(st_info, 15));
+                  if dm.contains(key) {
+                    prev = dm.get(key) else #notFound -> 0;
+                    if st_size > prev {
+                      dm' = dm.set(key, st_size);
+                    };
+                  } else {
+                    dm' = dm.set(key, st_size);
+                    dk' = dk.push(key);
+                  };
+                };
+              };
+            };
+            #ok((st.dm, st.dk, st.ud))
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Compares two [ElfSymEntry] records by `(size desc, name asc, section asc)`.
+local sym_entry_le(a: ElfSymEntry, b: ElfSymEntry) -> bool {
+  if a.size != b.size { a.size > b.size } else {
+    c1 = str_cmp(a.name, b.name);
+    if c1 != 0 then c1 < 0 else str_cmp(a.section, b.section) <= 0
+  }
+}
+
+/// Merges two sorted [ElfSymEntry] slices in `O(a.len + b.len)`.
+local merge_syms(a: [ElfSymEntry], b: [ElfSymEntry]) -> [ElfSymEntry] {
+  def_s = ElfSymEntry(name: "", size: 0, sym_type: 0, section: "");
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial out: [ElfSymEntry] = [];
+    while i < a.len || j < b.len;
+    if i >= a.len {
+      out' = out.push(b[j] else #outOfBounds -> def_s);
+      j' = j + 1;
+    } else if j >= b.len {
+      out' = out.push(a[i] else #outOfBounds -> def_s);
+      i' = i + 1;
+    } else {
+      ae = a[i] else #outOfBounds -> def_s;
+      be = b[j] else #outOfBounds -> def_s;
+      if sym_entry_le(ae, be) {
+        out' = out.push(ae);
+        i' = i + 1;
+      } else {
+        out' = out.push(be);
+        j' = j + 1;
+      };
+    };
+    out
+  }
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort for [ElfSymEntry].
+local sort_syms(xs: [ElfSymEntry]) -> [ElfSymEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [ElfSymEntry] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        acc' = acc.concat(merge_syms(cur.slice(lo, mid), cur.slice(mid, hi)));
+        lo' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+      cur
+    }
+  }
+}
+
+/// Aggregates section byte totals and symbol tables across all validated [sections].
+local collect_elf_sections_and_syms(bytes: [int], sections: [SectionHdr], sec_names: [Utf8String]) -> #ok(
+  ElfInspect,
+)
+  | #err(DriverError) {
+  def_sec = SectionHdr(name_off: 0, sh_type: 0, flags: 0, offset: 0, size: 0, link: 0, entsize: 0);
+  st = loop idx {
+    initial .text_b = 0;
+    initial .rodata_b = 0;
+    initial .data_b = 0;
+    initial .debug_b = 0;
+    initial .dm: Map((Utf8String, Utf8String, int), int) = Map();
+    initial .dk: [(Utf8String, Utf8String, int)] = [];
+    initial .ud: [Utf8String] = [];
+    initial .err: DriverError | #none = #none;
+    while idx < sections.len && err is #none;
+    sec = sections[idx] else #outOfBounds -> def_sec;
+    nm = sec_names[idx] else #outOfBounds -> "";
+    if str_starts_with(nm, ".debug_") {
+      debug_b' = debug_b + sec.size;
+    } else if sec.sh_type != 8 && bitAnd(sec.flags, 2) != 0 {
+      if bitAnd(sec.flags, 4) != 0 {
+        text_b' = text_b + sec.size;
+      } else if bitAnd(sec.flags, 1) != 0 {
+        data_b' = data_b + sec.size;
+      } else {
+        rodata_b' = rodata_b + sec.size;
+      };
+    };
+    if sec.sh_type == 2 || sec.sh_type == 11 {
+      match parse_symtab(bytes, sec, sections, sec_names, dm, dk, ud) {
+        #ok(res) -> {
+          (dm2, dk2, ud2) = res;
+          dm' = dm2;
+          dk' = dk2;
+          ud' = ud2;
+        },
+        #err(e) -> {
+          err' = e;
+        },
+      };
+    };
+  };
+  match st.err {
+    #none -> {
+      raw_defs = loop i {
+        initial .acc: [ElfSymEntry] = [];
+        while i < st.dk.len;
+        k = st.dk[i] else #outOfBounds -> ("", "", 0);
+        (nm, sec_nm, stype) = k;
+        sz = st.dm.get(k) else #notFound -> 0;
+        acc' = acc.push(ElfSymEntry(name: nm, size: sz, sym_type: stype, section: sec_nm));
+      }.acc;
+      #ok(
+        ElfInspect(
+          total_bytes: bytes.len,
+          text_bytes: st.text_b,
+          rodata_bytes: st.rodata_b,
+          data_bytes: st.data_b,
+          debug_bytes: st.debug_b,
+          defined: sort_syms(raw_defs),
+          undefined: sort_dedup_strs(st.ud),
+        ),
+      )
+    },
+    e -> #err(e),
+  }
+}
+
+/// Parses an ELF64 little-endian relocatable object or executable cleanly in pure Zed.
+///
+/// Mirrors `agent_elf::inspect_elf64`.
+///
+/// ## Params
+/// - [bytes]: Raw ELF64 image bytes (`0..=255` each).
+///
+/// ## Returns
+/// `#ok(ElfInspect)` or `#err(DriverError)` on malformed/truncated inputs.
+inspect_elf64(bytes: [int]) -> #ok(ElfInspect) | #err(DriverError) {
+  if bytes.len < 64 || !is_elf_magic(bytes) {
+    #err(rt_err("input is not a valid ELF file"))
+  } else if (bytes[4] else #outOfBounds -> 0) != 2 || (bytes[5] else #outOfBounds -> 0) != 1 {
+    #err(rt_err("only little-endian ELF64 images are supported"))
+  } else {
+    shoff = le_u64(bytes, 40);
+    shentsize = le_u16(bytes, 58);
+    shnum = le_u16(bytes, 60);
+    shstrndx = le_u16(bytes, 62);
+    if shentsize < 64 && shnum > 0 { #err(rt_err("truncated ELF64 section header entry")) } else {
+      match parse_section_headers(bytes, shoff, shentsize, shnum) {
+        #ok(sections) -> finish_elf64(bytes, sections, shnum, shstrndx),
+        #err(e) -> #err(e),
+      }
+    }
+  }
+}
+
+/// Validates all section slices, resolves section names, and collects symbols.
+local finish_elf64(bytes: [int], sections: [SectionHdr], shnum: int, shstrndx: int) -> #ok(ElfInspect)
+  | #err(DriverError) {
+  def_sec = SectionHdr(name_off: 0, sh_type: 0, flags: 0, offset: 0, size: 0, link: 0, entsize: 0);
+  bounds_ok = loop i {
+    initial .ok = true;
+    while i < sections.len && ok;
+    sec = sections[i] else #outOfBounds -> def_sec;
+    if sec.sh_type != 8 && sec.size > 0 {
+      if section_range(bytes, sec) is #none {
+        ok' = false;
+      };
+    };
+  }.ok;
+  if !bounds_ok { #err(elf_err()) } else {
+    str_rng: (int, int) | #none = if shstrndx == 0 || shnum == 0 { (0, 0) } else if shstrndx >= sections.len {
+      #none
+    } else { section_range(bytes, sections[shstrndx] else #outOfBounds -> def_sec) };
+    match str_rng {
+      #none -> #err(elf_err()),
+      (slo, shi) -> {
+        sec_names = loop i {
+          initial .acc: [Utf8String] = [];
+          while i < sections.len;
+          sec = sections[i] else #outOfBounds -> def_sec;
+          acc' = acc.push(read_cstr(bytes, slo, shi, sec.name_off));
+        }.acc;
+        collect_elf_sections_and_syms(bytes, sections, sec_names)
+      },
+    }
+  }
+}
+
+/// Verifies standalone AOT ELF hygiene against a symbol denylist and optional 1 MiB budget.
+///
+/// Mirrors `agent_elf::verify_standalone_aot_hygiene` on in-memory byte images (`PortCaps = []`).
+///
+/// ## Params
+/// - [obj_bytes]: Relocatable object bytes.
+/// - [linked_bytes]: Final linked standalone binary bytes.
+/// - [denylist]: Forbidden compiler/kernel symbol substrings.
+/// - [enforce_1mb_budget]: When `true`, enforces `linked_bytes.len < MAX_STANDALONE_AOT_BYTES`.
+///
+/// ## Returns
+/// `#ok` when clean, or `#err(DriverError)` on violation.
+verify_standalone_aot_hygiene_bytes(
+  obj_bytes: [int],
+  linked_bytes: [int],
+  denylist: [Utf8String],
+  enforce_1mb_budget: bool,
+) -> #ok | #err(DriverError) = match check_elf_denylist(obj_bytes, denylist, #none) {
+  #ok -> {
+    max_sz: int | #none = if enforce_1mb_budget then max_standalone_aot_bytes() - 1 else #none;
+    check_elf_denylist(linked_bytes, denylist, max_sz)
+  },
+  #err(e) -> #err(e),
+};
+
+/// Inspects an ELF64 image and fails closed if any symbol matches [denylist] or size exceeds [max_bytes].
+local check_elf_denylist(bytes: [int], denylist: [Utf8String], max_bytes: int | #none) -> #ok
+  | #err(DriverError) = match inspect_elf64(bytes) {
+  #err(e) -> #err(e),
+  #ok(elf) -> {
+    over = match max_bytes { #none -> false, lim -> elf.total_bytes > lim };
+    if over { #err(rt_err("standalone ELF exceeds size budget")) } else {
+      bad = find_denied_symbol(elf.defined, denylist);
+      match bad { #none -> #ok, sym -> #err(rt_err("forbidden compiler symbol in standalone ELF: " ++ sym)) }
+    }
+  },
+};
+
+/// Returns the first defined symbol matching any prefix/substring in [denylist], or `#none`.
+local find_denied_symbol(syms: [ElfSymEntry], denylist: [Utf8String]) -> Utf8String | #none {
+  def_s = ElfSymEntry(name: "", size: 0, sym_type: 0, section: "");
+  loop i {
+    initial .hit: Utf8String | #none = #none;
+    while i < syms.len && hit == #none;
+    s = syms[i] else #outOfBounds -> def_s;
+    matched = loop j {
+      initial .found = false;
+      while j < denylist.len && !found;
+      d = denylist[j] else #outOfBounds -> "";
+      if str_starts_with(s.name, d) {
+        found' = true;
+      };
+    }.found;
+    if matched {
+      hit' = s.name;
+    };
+  }.hit
+}

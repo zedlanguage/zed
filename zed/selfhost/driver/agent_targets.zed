@@ -1,0 +1,363 @@
+//! Authoritative 7-target capability matrix validation, host toolchain checks, and no-silent-fallback
+//! [TargetBlocker] enforcement (`design/05-04 §5`, `zedc targets`).
+//!
+//! Mirrors: crates/zed-driver/src/agent_targets.rs
+
+import diag.model.{target_blocker_to_diag};
+
+import diag.render_json.{render_json};
+
+import diag.render_text.{render_plain};
+
+import diag.target_blocker.{TargetBlocker, target_blocker_new, target_blocker_with_required_mode};
+
+import driver.agent_json.{
+  JsonWriter,
+  json_begin_field_arr,
+  json_begin_field_obj,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_bool,
+  json_field_opt_str,
+  json_field_str,
+  json_finish,
+  json_writer_new,
+};
+
+import driver.agent_targets_data.{
+  BackendSpec,
+  TargetSpec,
+  ToolchainReadiness,
+  backend_specs_table,
+  dummy_target_spec,
+  seven_targets_table,
+};
+
+import driver.s1_core.text.{
+  bytes_slice_str,
+  str_eq_ignore_ascii,
+  str_pad_right,
+  str_strip_prefix,
+  str_trim,
+  str_trim_end_nl,
+};
+
+import span.source.{source_map_new};
+
+import span.types.{span_synthetic};
+
+/// Authoritative 7-target matrix from `design/05-04 §5`.
+///
+/// Mirrors `agent_targets::SEVEN_TARGETS`.
+seven_targets() -> [TargetSpec] = seven_targets_table();
+
+/// Authoritative 4-backend table (`design/05-04 §3`).
+///
+/// Mirrors `agent_targets::BACKEND_SPECS`.
+backend_specs() -> [BackendSpec] = backend_specs_table();
+
+/// Replaces every `_` byte in [s] with `-`.
+local replace_underscore_dash(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  st = loop {
+    initial i = 0;
+    initial .start = 0;
+    initial .acc = "";
+    while i < bs.len;
+    if (bs[i] else #outOfBounds -> 0) == 95 {
+      acc' = acc ++ bytes_slice_str(bs, start, i) ++ "-";
+      start' = i + 1;
+    };
+    i' = i + 1;
+  };
+  st.acc ++ bytes_slice_str(bs, st.start, bs.len)
+}
+
+/// Looks up one of the 7 canonical targets by slug or atom (`cpu`, `#cpu`, `c_library`, `c-library`).
+///
+/// Mirrors `agent_targets::find_target_spec`.
+find_target_spec(raw: Utf8String) -> TargetSpec | #none {
+  trimmed = str_trim(raw);
+  no_hash = match str_strip_prefix(trimmed, "#") { #none -> trimmed, rest -> rest };
+  norm = replace_underscore_dash(no_hash);
+  ts = seven_targets();
+  def_t = dummy_target_spec();
+  idx = loop i {
+    initial .hit = -1;
+    while i < ts.len && hit < 0;
+    t = ts[i] else #outOfBounds -> def_t;
+    if str_eq_ignore_ascii(t.id, norm) {
+      hit' = i;
+    };
+  }.hit;
+  if idx < 0 then #none else (ts[idx] else #outOfBounds -> #none)
+}
+
+/// Finds a backend specification by case-insensitive slug.
+local find_backend_spec(chosen: Utf8String) -> BackendSpec | #none {
+  bs = backend_specs();
+  def_b = BackendSpec(id: "", lifecycle: "", role: "");
+  idx = loop i {
+    initial .hit = -1;
+    while i < bs.len && hit < 0;
+    b = bs[i] else #outOfBounds -> def_b;
+    if str_eq_ignore_ascii(b.id, chosen) {
+      hit' = i;
+    };
+  }.hit;
+  if idx < 0 then #none else (bs[idx] else #outOfBounds -> #none)
+}
+
+/// Attaches [req_mode] to [blocker] when present.
+local attach_required_mode(blocker: TargetBlocker, req_mode: Utf8String | #none) -> TargetBlocker {
+  match req_mode { #none -> blocker, req -> target_blocker_with_required_mode(blocker, req) }
+}
+
+/// Validates an explicit `(target, backend)` request against an explicit [ToolchainReadiness] snapshot under
+/// the no-silent-fallback contract.
+///
+/// Mirrors `agent_targets::validate_target_with_toolchain`.
+validate_target_with_toolchain(
+  target: Utf8String,
+  backend: #none | #some(Utf8String),
+  tc: ToolchainReadiness,
+) -> #ok(TargetSpec) | #err(TargetBlocker) = match find_target_spec(target) {
+  #none -> #err(
+    target_blocker_new(
+      target,
+      match backend { #none -> "auto", #some(b) -> b },
+      #targetSelection,
+      "unknown target `" ++ target ++ "` (expected cpu, wasm, gpu, cluster, hdl, c-library, mcu)",
+    ),
+  ),
+  spec -> {
+    chosen = match backend { #none -> spec.default_backend, #some(b) -> b };
+    match find_backend_spec(chosen) {
+      #none -> #err(
+        target_blocker_new(
+          spec.atom,
+          chosen,
+          #backendSelection,
+          "unknown backend `" ++ chosen ++ "` (expected cranelift, pure-zed, mlir-llvm, wami)",
+        ),
+      ),
+      bspec -> if bspec.lifecycle != "release" {
+        #err(
+          attach_required_mode(
+            target_blocker_new(
+              spec.atom,
+              bspec.id,
+              #backendSelection,
+              "backend `" ++ bspec.id ++ "` lifecycle is `" ++ bspec.lifecycle ++ "`",
+            ),
+            spec.required_mode,
+          ),
+        )
+      } else if spec.lifecycle != "release" {
+        #err(
+          attach_required_mode(
+            target_blocker_new(
+              spec.atom,
+              bspec.id,
+              #buildability,
+              "target `" ++ spec.id ++ "` (" ++ spec.atom ++ ") lifecycle is `" ++ spec.lifecycle ++ "`",
+            ),
+            spec.required_mode,
+          ),
+        )
+      } else if bspec.id != spec.default_backend && !(spec.id == "cpu" && bspec.id == "mlir-llvm") {
+        #err(
+          target_blocker_new(
+            spec.atom,
+            bspec.id,
+            #backendSelection,
+            "target " ++ spec.id ++ " requires backend " ++ spec.default_backend,
+          ),
+        )
+      } else { check_host_tools(spec, bspec, tc) },
+    }
+  },
+};
+
+/// Verifies host linker / compiler tool availability for `(spec, bspec)`.
+local check_host_tools(spec: TargetSpec, bspec: BackendSpec, tc: ToolchainReadiness) -> #ok(TargetSpec)
+  | #err(TargetBlocker) = if spec.id == "cpu" && !tc.cc {
+  #err(target_blocker_new(spec.atom, bspec.id, #toolchain, "native C linker driver (`cc`) not found on PATH"))
+} else if spec.id == "cpu" && bspec.id == "mlir-llvm" && !tc.mlir_opt {
+  #err(target_blocker_new(spec.atom, bspec.id, #toolchain, "mlir-opt not found on PATH"))
+} else { #ok(spec) };
+
+/// Renders a [TargetBlocker] via canonical `diag` plain text or RFC 8259 JSON.
+///
+/// Mirrors `agent_targets::render_target_blocker`.
+render_target_blocker(blocker: TargetBlocker, json: bool) -> Utf8String {
+  sources = source_map_new();
+  diag_doc = target_blocker_to_diag(blocker, span_synthetic());
+  if json then render_json(diag_doc, sources) else str_trim_end_nl(render_plain(diag_doc, sources))
+}
+
+/// Renders the 7-target capability matrix, backend lifecycles, and [tc] toolchain readiness.
+///
+/// Mirrors `agent_targets::render_targets_report`.
+render_targets_report(tc: ToolchainReadiness, json: bool) -> Utf8String {
+  if !json { render_targets_plain(tc) } else {
+    w0 = json_field_bool(
+      json_field_str(json_begin_obj(json_writer_new(2048)), "schema", "zedc.targets.v1"),
+      "no_silent_fallback",
+      true,
+    );
+    w1 = write_toolchain_json(w0, tc);
+    w2 = write_backends_json(w1, backend_specs());
+    w3 = write_targets_json(w2, seven_targets());
+    json_finish(json_end_obj(w3))
+  }
+}
+
+/// Writes the `"toolchain":{...}` JSON object.
+local write_toolchain_json(w: JsonWriter, tc: ToolchainReadiness) -> JsonWriter {
+  w1 = json_field_str(
+    json_field_str(
+      json_field_str(json_begin_field_obj(w, "toolchain"), "host_arch", tc.host_arch),
+      "host_os",
+      tc.host_os,
+    ),
+    "active_linker",
+    tc.active_linker,
+  );
+  w2 = json_field_bool(json_field_bool(json_field_bool(w1, "lld", tc.lld), "mold", tc.mold), "cc", tc.cc);
+  w3 = json_field_bool(
+    json_field_bool(json_field_bool(w2, "wasm_ld", tc.wasm_ld), "mlir_opt", tc.mlir_opt),
+    "verilator",
+    tc.verilator,
+  );
+  json_end_obj(w3)
+}
+
+/// Writes the `"backends":[...]` JSON array.
+local write_backends_json(w: JsonWriter, bs: [BackendSpec]) -> JsonWriter {
+  def_b = BackendSpec(id: "", lifecycle: "", role: "");
+  w1 = loop i {
+    initial .cur = json_begin_field_arr(w, "backends");
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> def_b;
+    cur' = json_end_obj(
+      json_field_str(
+        json_field_str(json_field_str(json_begin_obj(cur), "id", b.id), "lifecycle", b.lifecycle),
+        "role",
+        b.role,
+      ),
+    );
+  }.cur;
+  json_end_arr(w1)
+}
+
+/// Writes the `"targets":[...]` JSON array.
+local write_targets_json(w: JsonWriter, ts: [TargetSpec]) -> JsonWriter {
+  def_t = dummy_target_spec();
+  w1 = loop i {
+    initial .cur = json_begin_field_arr(w, "targets");
+    while i < ts.len;
+    t = ts[i] else #outOfBounds -> def_t;
+    c1 = json_field_opt_str(
+      json_field_str(
+        json_field_str(
+          json_field_str(json_field_str(json_begin_obj(cur), "id", t.id), "atom", t.atom),
+          "default_backend",
+          t.default_backend,
+        ),
+        "lifecycle",
+        t.lifecycle,
+      ),
+      "required_mode",
+      t.required_mode,
+    );
+    p1 = json_field_str(
+      json_field_str(
+        json_field_str(
+          json_field_str(json_begin_field_obj(c1, "ports"), "stdio", t.ports.stdio),
+          "fs",
+          t.ports.fs,
+        ),
+        "clock",
+        t.ports.clock,
+      ),
+      "net",
+      t.ports.net,
+    );
+    p2 = json_field_str(
+      json_field_str(
+        json_field_str(
+          json_field_str(p1, "process_signals", t.ports.process_signals),
+          "foreign_c_abi",
+          t.ports.foreign_c_abi,
+        ),
+        "gpu_buffer",
+        t.ports.gpu_buffer,
+      ),
+      "fifo_pin_mmio",
+      t.ports.fifo_pin_mmio,
+    );
+    cur' = json_end_obj(json_end_obj(p2));
+  }.cur;
+  json_end_arr(w1)
+}
+
+/// Formats a bool as `"true"` or `"false"`.
+local bstr(b: bool) -> Utf8String = if b then "true" else "false";
+
+/// Renders the plain-text 7-target capability matrix.
+local render_targets_plain(tc: ToolchainReadiness) -> Utf8String {
+  hdr = "targets (host="
+    ++ tc.host_arch
+    ++ "-"
+    ++ tc.host_os
+    ++ ", linker="
+    ++ tc.active_linker
+    ++ ", lld="
+    ++ bstr(tc.lld)
+    ++ ", cc="
+    ++ bstr(tc.cc)
+    ++ ", mold="
+    ++ bstr(tc.mold)
+    ++ ", wasm-ld="
+    ++ bstr(tc.wasm_ld)
+    ++ ", mlir-opt="
+    ++ bstr(tc.mlir_opt)
+    ++ ", verilator="
+    ++ bstr(tc.verilator)
+    ++ ")\n";
+  ts = seven_targets();
+  def_t = dummy_target_spec();
+  body = loop i {
+    initial .out = hdr;
+    while i < ts.len;
+    t = ts[i] else #outOfBounds -> def_t;
+    req = match t.required_mode { #none -> "default", r -> r };
+    line = "  "
+      ++ str_pad_right(t.id, 10)
+      ++ " "
+      ++ str_pad_right(t.atom, 10)
+      ++ " lifecycle="
+      ++ str_pad_right(t.lifecycle, 8)
+      ++ " backend="
+      ++ str_pad_right(t.default_backend, 10)
+      ++ " mode="
+      ++ str_pad_right(req, 26)
+      ++ " stdio="
+      ++ t.ports.stdio
+      ++ " fs="
+      ++ t.ports.fs
+      ++ " net="
+      ++ t.ports.net
+      ++ " foreign="
+      ++ t.ports.foreign_c_abi
+      ++ " gpu="
+      ++ t.ports.gpu_buffer
+      ++ " mmio="
+      ++ t.ports.fifo_pin_mmio
+      ++ "\n";
+    out' = out ++ line;
+  }.out;
+  str_trim_end_nl(body)
+}

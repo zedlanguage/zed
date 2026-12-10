@@ -1,0 +1,391 @@
+//! Inline CommonMark, inline LaTeX `$...$`, checked `[sym]`/`[label][Target]` cross-links, and `{@directive}`
+//! parser (`R9-04c` `ZedDoc`).
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/md_inline.rs
+
+import driver.doc_site.md_inline_scan.{
+  InlineIndex,
+  ensure_brackets,
+  inline_index_new,
+  is_ascii_punct,
+  scan_delim_close,
+  try_code_span,
+  try_directive,
+  try_inline_math,
+};
+
+import driver.s1_core.text.{
+  bytes_slice_str,
+  is_ascii_alnum,
+  is_ascii_alpha,
+  is_ascii_ws,
+  str_contains,
+  str_strip_prefix,
+  str_trim,
+};
+
+import ds.id.{set_bool};
+
+import syntax.lexer.scanner.{utf8_char_at};
+
+/// Payload of `#link` in [MdInline].
+struct MdLinkData { label: [MdInline], url: Utf8String }
+
+/// Payload of `#crossLink` in [MdInline].
+struct MdCrossLinkData { label: Utf8String, target: Utf8String }
+
+/// Payload of `#directive` in [MdInline].
+struct MdDirectiveData { tag: Utf8String, arg: Utf8String }
+
+/// Inline Markdown AST node mirroring `doc_site::MdInline`.
+type MdInline = #text(Utf8String)
+  | #code(Utf8String)
+  | #mathInline(Utf8String)
+  | #emph([MdInline])
+  | #strong([MdInline])
+  | #strike([MdInline])
+  | #link(MdLinkData)
+  | #crossLink(MdCrossLinkData)
+  | #directive(MdDirectiveData)
+  | #softBreak
+  | #hardBreak;
+
+/// Frame kind for iterative inline parsing.
+local type InlFrameKind = #root | #emph | #strong | #strike | #link(Utf8String);
+
+/// Iterative frame on the inline parser stack.
+local struct InlFrame {
+  kind: InlFrameKind,
+  src: Utf8String,
+  bs: Bytes,
+  pos: int,
+  depth: int,
+  idx: InlineIndex,
+  buf: Utf8String,
+  out: [MdInline],
+}
+
+/// Maximum inline nesting depth matching `MAX_INLINE_DEPTH`.
+local max_inline_depth() -> int = 12;
+
+/// Returns `true` when [s] has the lexical syntax of a Zed symbol, member, qualified path, or failure-atom
+/// cross-link (`foo`, `Point.dist`, `Point::x`, `pkg.mod.sym`, `#outOfBounds`).
+///
+/// Mirrors `doc_site::links::is_valid_cross_link_target`.
+is_valid_cross_link_target(s: Utf8String) -> bool {
+  body = match str_strip_prefix(s, "#") { #none -> s, rest -> rest };
+  bs = body.bytes();
+  if bs.len == 0 { false } else {
+    b0 = bs[0] else #outOfBounds -> 0;
+    if !is_ascii_alpha(b0) && b0 != 95 { false } else {
+      loop {
+        initial i = 1;
+        initial .ok = true;
+        while i < bs.len && ok;
+        b = bs[i] else #outOfBounds -> 0;
+        if is_ascii_alnum(b) || b == 95 || b == 39 {
+          i' = i + 1;
+        } else if b == 46 {
+          nxt = if i + 1 < bs.len then (bs[i + 1] else #outOfBounds -> 0) else 0;
+          if is_ascii_alpha(nxt) || nxt == 95 {
+            i' = i + 1;
+          } else {
+            ok' = false;
+          };
+        } else if b == 58 && i + 1 < bs.len && (bs[i + 1] else #outOfBounds -> 0) == 58 {
+          nxt = if i + 2 < bs.len then (bs[i + 2] else #outOfBounds -> 0) else 0;
+          if is_ascii_alpha(nxt) || nxt == 95 {
+            i' = i + 2;
+          } else {
+            ok' = false;
+          };
+        } else {
+          ok' = false;
+        };
+      }.ok
+    }
+  }
+}
+
+/// Parses a Markdown inline string into [MdInline] nodes in strictly `O(N)` iterative time.
+///
+/// Mirrors `doc_site::md_inline::parse_inlines`.
+parse_inlines(src: Utf8String) -> [MdInline] {
+  init = InlFrame(
+    kind: #root,
+    src:,
+    bs: src.bytes(),
+    pos: 0,
+    depth: 0,
+    idx: inline_index_new(),
+    buf: "",
+    out: [],
+  );
+  st = loop {
+    initial stk: [InlFrame] = [init];
+    initial .result: [MdInline] = [];
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, fr) -> if fr.depth > max_inline_depth() {
+        done_nodes: [MdInline] = [#text(fr.src)];
+        (stk2, root_out) = finish_inl_frame(rest, fr.kind, done_nodes);
+        stk' = stk2;
+        if stk2.len == 0 {
+          result' = root_out;
+        };
+      } else if fr.pos >= fr.bs.len {
+        done_nodes = if fr.buf.byte_len > 0 then fr.out.push(#text(fr.buf)) else fr.out;
+        (stk2, root_out) = finish_inl_frame(rest, fr.kind, done_nodes);
+        stk' = stk2;
+        if stk2.len == 0 {
+          result' = root_out;
+        };
+      } else {
+        stk' = step_inline_frame(rest, fr);
+      },
+    };
+  };
+  st.result
+}
+
+/// Wraps completed child nodes and attaches them onto the parent frame (or returns root result).
+local finish_inl_frame(rest: [InlFrame], kind: InlFrameKind, nodes: [MdInline]) -> (
+  [InlFrame],
+  [MdInline],
+) = match kind {
+  #root -> ([], nodes),
+  _ -> {
+    wrapped: MdInline = match kind {
+      #emph -> #emph(nodes),
+      #strong -> #strong(nodes),
+      #strike -> #strike(nodes),
+      #link(url) -> #link(MdLinkData(label: nodes, url:)),
+    };
+    match rest.pop() {
+      #empty -> ([], [wrapped]),
+      (r2, par) -> (r2.push(par with { out = par.out.push(wrapped) }), []),
+    }
+  },
+};
+
+/// Extracts plain unformatted text from an inline slice iteratively.
+///
+/// Mirrors `doc_site::md_inline::inlines_plain_text`.
+inlines_plain_text(inlines: [MdInline]) -> Utf8String {
+  init_stk: [[MdInline]] = [inlines];
+  empty_inls: [MdInline] = [];
+  empty_ints: [int] = [];
+  loop {
+    initial stk = init_stk;
+    initial cur_idx: [int] = [0];
+    initial .out = "";
+    while stk.len > 0;
+    top_n = stk.len - 1;
+    slice: [MdInline] = stk[top_n] else #outOfBounds -> empty_inls;
+    i = cur_idx[top_n] else #outOfBounds -> 0;
+    if i >= slice.len {
+      stk' = stk.slice(0, top_n);
+      cur_idx' = cur_idx.slice(0, top_n);
+    } else {
+      node = slice[i] else #outOfBounds -> #softBreak;
+      ci1: [int] = if top_n >= 0 && top_n < cur_idx.len then (cur_idx.set(top_n, i + 1)
+        else #outOfBounds -> empty_ints) else cur_idx;
+      match node {
+        #text(s) -> {
+          out' = out ++ s;
+          cur_idx' = ci1;
+        },
+        #code(s) -> {
+          out' = out ++ s;
+          cur_idx' = ci1;
+        },
+        #mathInline(s) -> {
+          out' = out ++ s;
+          cur_idx' = ci1;
+        },
+        #emph(c) -> {
+          stk' = stk.push(c);
+          cur_idx' = ci1.push(0);
+        },
+        #strong(c) -> {
+          stk' = stk.push(c);
+          cur_idx' = ci1.push(0);
+        },
+        #strike(c) -> {
+          stk' = stk.push(c);
+          cur_idx' = ci1.push(0);
+        },
+        #link(lk) -> {
+          stk' = stk.push(lk.label);
+          cur_idx' = ci1.push(0);
+        },
+        #crossLink(cl) -> {
+          out' = out ++ cl.label;
+          cur_idx' = ci1;
+        },
+        #directive(d) -> {
+          suf = if d.arg.byte_len > 0 then " " ++ d.arg else "";
+          out' = out ++ "{@" ++ d.tag ++ suf ++ "}";
+          cur_idx' = ci1;
+        },
+        #softBreak -> {
+          out' = out ++ " ";
+          cur_idx' = ci1;
+        },
+        #hardBreak -> {
+          out' = out ++ " ";
+          cur_idx' = ci1;
+        },
+      };
+    };
+  }.out
+}
+
+/// Flushes buffered text and appends [node] to [fr].
+local push_inline_node(fr: InlFrame, node: MdInline, next_pos: int) -> InlFrame {
+  o1: [MdInline] = if fr.buf.byte_len > 0 then fr.out.push(#text(fr.buf)) else fr.out;
+  fr with { pos = next_pos, buf = "", out = o1.push(node) }
+}
+
+/// Advances one byte/construct in inline frame [fr].
+local step_inline_frame(rest: [InlFrame], fr: InlFrame) -> [InlFrame] {
+  i = fr.pos;
+  b = fr.bs[i] else #outOfBounds -> 0;
+  if b == 92 {
+    nxt = if i + 1 < fr.bs.len then (fr.bs[i + 1] else #outOfBounds -> 0) else -1;
+    if nxt == 10 { rest.push(push_inline_node(fr, #hardBreak, i + 2)) } else if nxt >= 0
+      && is_ascii_punct(nxt) {
+      ch = bytes_slice_str(fr.bs, i + 1, i + 2);
+      rest.push(fr with { pos = i + 2, buf = fr.buf ++ ch })
+    } else { rest.push(fr with { pos = i + 1, buf = fr.buf ++ "\\" }) }
+  } else if b == 10 { rest.push(push_inline_node(fr, #softBreak, i + 1)) } else if b == 96 {
+    (idx2, code_opt) = try_code_span(fr.bs, i, fr.idx);
+    fr1 = fr with { idx = idx2 };
+    match code_opt {
+      #none -> {
+        end = loop {
+          initial .p = i;
+          while p < fr.bs.len && (fr.bs[p] else #outOfBounds -> 0) == 96;
+          p' = p + 1;
+        }.p;
+        rest.push(fr1 with { pos = end, buf = fr1.buf ++ bytes_slice_str(fr.bs, i, end) })
+      },
+      (code, next_i) -> rest.push(push_inline_node(fr1, #code(code), next_i)),
+    }
+  } else if b == 36 {
+    match try_inline_math(fr.bs, i) {
+      #none -> rest.push(fr with { pos = i + 1, buf = fr.buf ++ "$" }),
+      (m, next_i) -> rest.push(push_inline_node(fr, #mathInline(m), next_i)),
+    }
+  } else if b == 123 && i + 1 < fr.bs.len && (fr.bs[i + 1] else #outOfBounds -> 0) == 64 {
+    (idx2, dir_opt) = try_directive(fr.bs, i, fr.idx);
+    fr1 = fr with { idx = idx2 };
+    match dir_opt {
+      #none -> rest.push(fr1 with { pos = i + 1, buf = fr1.buf ++ "{" }),
+      (tag, arg, next_i) -> rest.push(push_inline_node(fr1, #directive(MdDirectiveData(tag:, arg:)), next_i)),
+    }
+  } else if b == 91 { step_bracket_link(rest, fr) } else if b == 42 || b == 95 || b == 126 {
+    step_delim_span(rest, fr, b)
+  } else if b == 32
+    && i + 2 < fr.bs.len
+    && (fr.bs[i + 1] else #outOfBounds -> 0) == 32
+    && (fr.bs[i + 2] else #outOfBounds -> 0) == 10 {
+    rest.push(push_inline_node(fr, #hardBreak, i + 3))
+  } else {
+    (_, clen) = utf8_char_at(fr.bs, i);
+    step = if clen > 0 then clen else 1;
+    rest.push(fr with { pos = i + step, buf = fr.buf ++ bytes_slice_str(fr.bs, i, i + step) })
+  }
+}
+
+/// Steps `[label](url)`, `[label][Target]`, or shorthand `[target]`.
+local step_bracket_link(rest: [InlFrame], fr0: InlFrame) -> [InlFrame] {
+  i = fr0.pos;
+  idx1 = ensure_brackets(fr0.idx, fr0.bs);
+  fr = fr0 with { idx = idx1 };
+  if !idx1.bracket_close.contains(i) { rest.push(fr with { pos = i + 1, buf = fr.buf ++ "[" }) } else {
+    close = idx1.bracket_close.get(i) else #notFound -> i;
+    label_raw = bytes_slice_str(fr.bs, i + 1, close);
+    if label_raw.byte_len == 0 || str_contains(label_raw, "\n") {
+      rest.push(fr with { pos = i + 1, buf = fr.buf ++ "[" })
+    } else if close + 1 < fr.bs.len
+      && (fr.bs[close + 1] else #outOfBounds -> 0) == 40
+      && idx1.paren_close.contains(close + 1) {
+      pend = idx1.paren_close.get(close + 1) else #notFound -> close + 1;
+      url = str_trim(bytes_slice_str(fr.bs, close + 2, pend));
+      o1 = if fr.buf.byte_len > 0 then fr.out.push(#text(fr.buf)) else fr.out;
+      parent = fr with { pos = pend + 1, buf = "", out = o1 };
+      child = InlFrame(
+        kind: #link(url),
+        src: label_raw,
+        bs: label_raw.bytes(),
+        pos: 0,
+        depth: fr.depth + 1,
+        idx: inline_index_new(),
+        buf: "",
+        out: [],
+      );
+      rest.push(parent).push(child)
+    } else if close + 1 < fr.bs.len
+      && (fr.bs[close + 1] else #outOfBounds -> 0) == 91
+      && idx1.bracket_close.contains(close + 1) {
+      tend = idx1.bracket_close.get(close + 1) else #notFound -> close + 1;
+      target = str_trim(bytes_slice_str(fr.bs, close + 2, tend));
+      if target.byte_len > 0 && !str_contains(target, "\n") {
+        rest.push(push_inline_node(fr, #crossLink(MdCrossLinkData(label: label_raw, target:)), tend + 1))
+      } else { rest.push(fr with { pos = i + 1, buf = fr.buf ++ "[" }) }
+    } else if is_valid_cross_link_target(label_raw) {
+      rest.push(
+        push_inline_node(fr, #crossLink(MdCrossLinkData(label: label_raw, target: label_raw)), close + 1),
+      )
+    } else { rest.push(fr with { pos = i + 1, buf = fr.buf ++ "[" }) }
+  }
+}
+
+/// Steps `*em*`, `**strong**`, `_em_`, `__strong__`, and `~~strike~~` spans.
+local step_delim_span(rest: [InlFrame], fr: InlFrame, delim: int) -> [InlFrame] {
+  start = fr.pos;
+  doubled = start + 1 < fr.bs.len && (fr.bs[start + 1] else #outOfBounds -> 0) == delim;
+  slot = if delim == 42 { if doubled then 1 else 0 } else if delim == 95 { if doubled then 3 else 2 } else {
+    4
+  };
+  width = if doubled then 2 else 1;
+  inner_start = start + width;
+  lit_ch = bytes_slice_str(fr.bs, start, start + 1);
+  bad_open = delim == 126 && !doubled
+    || delim == 95 && start > 0 && is_ascii_alnum(fr.bs[start - 1] else #outOfBounds -> 0)
+    || (fr.idx.no_delim[slot] else #outOfBounds -> false)
+    || inner_start >= fr.bs.len
+    || is_ascii_ws(fr.bs[inner_start] else #outOfBounds -> 0);
+  if bad_open { rest.push(fr with { pos = start + 1, buf = fr.buf ++ lit_ch }) } else {
+    scan = scan_delim_close(fr.bs, inner_start, delim, doubled, width, fr.idx);
+    (idx2, close_opt) = scan;
+    fr1 = fr with { idx = idx2 };
+    match close_opt {
+      #none -> {
+        idx3 = idx2 with { no_delim = set_bool(idx2.no_delim, slot, true) };
+        rest.push(fr1 with { idx = idx3, pos = start + 1, buf = fr1.buf ++ lit_ch })
+      },
+      close -> {
+        inner = bytes_slice_str(fr.bs, inner_start, close);
+        kind: InlFrameKind = if delim == 126 then #strike else if doubled then #strong else #emph;
+        o1 = if fr1.buf.byte_len > 0 then fr1.out.push(#text(fr1.buf)) else fr1.out;
+        parent = fr1 with { pos = close + width, buf = "", out = o1 };
+        child = InlFrame(
+          kind:,
+          src: inner,
+          bs: inner.bytes(),
+          pos: 0,
+          depth: fr1.depth + 1,
+          idx: inline_index_new(),
+          buf: "",
+          out: [],
+        );
+        rest.push(parent).push(child)
+      },
+    }
+  }
+}

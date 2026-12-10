@@ -1,0 +1,266 @@
+//! Deterministic whole-codebase `.zed` file and `zed.manifest` package discovery for `zedc doc` (`R9-04c`
+//! `ZedDoc`, pure in-memory path/manifest model with `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/discover.rs
+
+import driver.s1_core.text.{
+  bytes_rfind_byte,
+  bytes_slice_str,
+  is_ascii_alnum,
+  str_cmp,
+  str_ends_with,
+  str_join,
+  str_split_lines,
+  str_starts_with,
+  str_strip_prefix,
+  str_strip_suffix,
+  str_trim,
+  str_trim_start,
+};
+
+import resolve.manifest.{parse_manifest};
+
+import span.types.{file_id_new};
+
+import syntax.lexer.scanner.{utf8_char_at};
+
+/// Discovered `.zed` module entry with package and dotted module path.
+///
+/// Mirrors `doc_site::discover::DiscoveredSource`.
+struct DiscoveredSource { pkg: Utf8String, mod_path: Utf8String, rel_path: Utf8String, source: Utf8String }
+
+/// Discovers and groups in-memory `.zed` files under virtual [root_name] using nearest `zed.manifest` entries
+/// in deterministic `(pkg, mod_path, rel_path)` order (`PortCaps = []`).
+///
+/// Mirrors `doc_site::discover::discover_doc_sources`.
+discover_doc_sources_mem(
+  root_name: Utf8String,
+  file_paths: [Utf8String],
+  file_contents: Map(Utf8String, Utf8String),
+) -> [DiscoveredSource] {
+  manifests = loop i {
+    initial .m: Map(Utf8String, Utf8String) = Map();
+    while i < file_paths.len;
+    p = file_paths[i] else #outOfBounds -> "";
+    if p == "zed.manifest" || str_ends_with(p, "/zed.manifest") {
+      dir = parent_dir(p);
+      txt = file_contents.get(p) else #notFound -> "";
+      nm = parse_manifest_pkg_name(txt, if dir.byte_len == 0 then root_name else dir);
+      m' = m.set(dir, nm);
+    };
+  }.m;
+  fallback_pkg = if manifests.contains("") {
+    manifests.get("") else #notFound -> sanitize_segment(root_name)
+  } else { sanitize_segment(root_name) };
+  raw = loop i {
+    initial .out: [DiscoveredSource] = [];
+    while i < file_paths.len;
+    p = file_paths[i] else #outOfBounds -> "";
+    if str_ends_with(p, ".zed") && !has_skipped_dir_seg(p) {
+      (pkg, base) = nearest_manifest_for(p, manifests, fallback_pkg);
+      rel_in_pkg = if base.byte_len == 0 { p } else {
+        match str_strip_prefix(p, base ++ "/") { #none -> p, r -> r }
+      };
+      mod_path = compute_mod_path_rel(rel_in_pkg);
+      src = file_contents.get(p) else #notFound -> "";
+      out' = out.push(DiscoveredSource(pkg:, mod_path:, rel_path: p, source: src));
+    };
+  }.out;
+  sort_discovered(raw)
+}
+
+/// Extracts package name from `zed.manifest` text (`package = ...`, `name = ...`, `cprefix`, or fallback).
+///
+/// Mirrors `discover::read_manifest_pkg_name`.
+parse_manifest_pkg_name(text: Utf8String, fallback_dir: Utf8String) -> Utf8String {
+  lines = str_split_lines(text);
+  direct = loop i {
+    initial .hit: Utf8String | #none = #none;
+    while i < lines.len && hit is #none;
+    tr = str_trim(lines[i] else #outOfBounds -> "");
+    after_k: Utf8String | #none = match str_strip_prefix(tr, "package") {
+      #none -> str_strip_prefix(tr, "name"),
+      r -> r,
+    };
+    found: Utf8String | #none = match after_k {
+      #none -> #none,
+      rk -> match str_strip_prefix(str_trim_start(rk), "=") {
+        #none -> #none,
+        raw -> {
+          c0 = str_trim(raw);
+          c1 = match str_strip_suffix(c0, ";") { #none -> c0, r -> r };
+          c2 = strip_quotes(str_trim(c1));
+          if c2.byte_len > 0 then sanitize_segment(c2) else #none
+        },
+      },
+    };
+    if found is not #none {
+      hit' = found;
+    };
+  }.hit;
+  match direct {
+    #none -> match parse_manifest(file_id_new(0), text) {
+      #manifestOk(mf) -> {
+        cp = str_trim(mf.cprefix);
+        if mf.has_cprefix && cp.byte_len > 0 then sanitize_segment(cp) else default_pkg_name(fallback_dir)
+      },
+      _ -> default_pkg_name(fallback_dir),
+    },
+    nm -> nm,
+  }
+}
+
+/// Computes canonical dotted module path from a package-relative `.zed` path.
+///
+/// Mirrors `discover::compute_mod_path`.
+compute_mod_path_rel(rel: Utf8String) -> Utf8String {
+  parts = rel.split("/");
+  segs = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < parts.len;
+    comp = parts[i] else #outOfBounds -> "";
+    tr = match str_strip_suffix(comp, ".zed") { #none -> comp, s -> s };
+    if tr.byte_len > 0 && tr != "." && tr != "src" {
+      acc' = acc.push(sanitize_segment(tr));
+    };
+  }.acc;
+  if segs.len == 0 then "main" else str_join(segs, ".")
+}
+
+/// Sanitizes a single path or package segment to `[A-Za-z0-9_-]`.
+///
+/// Mirrors `discover::sanitize_segment`.
+sanitize_segment(raw: Utf8String) -> Utf8String {
+  bs = raw.bytes();
+  out = loop {
+    initial i = 0;
+    initial .acc = "";
+    while i < bs.len;
+    (cp, clen) = utf8_char_at(bs, i);
+    step = if clen > 0 then clen else 1;
+    ch = if is_ascii_alnum(cp) || cp == 95 || cp == 45 then bytes_slice_str(bs, i, i + step) else "_";
+    acc' = acc ++ ch;
+    i' = i + step;
+  }.acc;
+  if out.byte_len == 0 then "mod" else out
+}
+
+/// Derives a sanitized default package name from directory path [dir].
+local default_pkg_name(dir: Utf8String) -> Utf8String {
+  bs = dir.bytes();
+  pos = bytes_rfind_byte(bs, 47);
+  stem = if pos < 0 then dir else bytes_slice_str(bs, pos + 1, bs.len);
+  if stem.byte_len == 0 then "root" else sanitize_segment(stem)
+}
+
+/// Strips surrounding `"` characters from [s].
+local strip_quotes(s: Utf8String) -> Utf8String {
+  s1 = match str_strip_prefix(s, "\"") { #none -> s, r -> r };
+  s2 = match str_strip_suffix(s1, "\"") { #none -> s1, r -> r };
+  str_trim(s2)
+}
+
+/// Returns parent directory prefix (or `""` for root-level files).
+local parent_dir(path: Utf8String) -> Utf8String {
+  bs = path.bytes();
+  pos = bytes_rfind_byte(bs, 47);
+  if pos < 0 then "" else bytes_slice_str(bs, 0, pos)
+}
+
+/// Returns `true` if any directory segment of [path] is hidden, `build`, or `target`.
+local has_skipped_dir_seg(path: Utf8String) -> bool {
+  segs = path.split("/");
+  if segs.len <= 1 { false } else {
+    loop i {
+      initial .skip = false;
+      while i < segs.len - 1 && !skip;
+      seg = segs[i] else #outOfBounds -> "";
+      if str_starts_with(seg, ".") || seg == "build" || seg == "target" {
+        skip' = true;
+      };
+    }.skip
+  }
+}
+
+/// Finds nearest enclosing manifest directory for [file_path].
+local nearest_manifest_for(
+  file_path: Utf8String,
+  manifests: Map(Utf8String, Utf8String),
+  fallback_pkg: Utf8String,
+) -> (Utf8String, Utf8String) {
+  st = loop {
+    initial cur = parent_dir(file_path);
+    initial .hit: (Utf8String, Utf8String) | #none = #none;
+    initial done = false;
+    while !done;
+    if manifests.contains(cur) {
+      hit' = (manifests.get(cur) else #notFound -> fallback_pkg, cur);
+      done' = true;
+    } else if cur.byte_len == 0 {
+      done' = true;
+    } else {
+      cur' = parent_dir(cur);
+    };
+  };
+  match st.hit { #none -> (fallback_pkg, ""), pair -> pair }
+}
+
+/// Compares two [DiscoveredSource] records by `(pkg, mod_path, rel_path)`.
+local disc_le(a: DiscoveredSource, b: DiscoveredSource) -> bool {
+  c1 = str_cmp(a.pkg, b.pkg);
+  if c1 != 0 { c1 < 0 } else {
+    c2 = str_cmp(a.mod_path, b.mod_path);
+    if c2 != 0 then c2 < 0 else str_cmp(a.rel_path, b.rel_path) <= 0
+  }
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort for [DiscoveredSource].
+local sort_discovered(xs: [DiscoveredSource]) -> [DiscoveredSource] {
+  n = xs.len;
+  def_d = DiscoveredSource(pkg: "", mod_path: "", rel_path: "", source: "");
+  if n <= 1 { xs } else {
+    loop {
+      initial cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [DiscoveredSource] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        a = cur.slice(lo, mid);
+        b = cur.slice(mid, hi);
+        merged = loop {
+          initial i = 0;
+          initial j = 0;
+          initial out: [DiscoveredSource] = [];
+          while i < a.len || j < b.len;
+          if i >= a.len {
+            out' = out.push(b[j] else #outOfBounds -> def_d);
+            j' = j + 1;
+          } else if j >= b.len {
+            out' = out.push(a[i] else #outOfBounds -> def_d);
+            i' = i + 1;
+          } else {
+            ae = a[i] else #outOfBounds -> def_d;
+            be = b[j] else #outOfBounds -> def_d;
+            if disc_le(ae, be) {
+              out' = out.push(ae);
+              i' = i + 1;
+            } else {
+              out' = out.push(be);
+              j' = j + 1;
+            };
+          };
+          out
+        };
+        acc' = acc.concat(merged);
+        lo' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+      cur
+    }
+  }
+}

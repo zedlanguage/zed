@@ -1,0 +1,287 @@
+//! Pure-Zed differential & scaling probes covering `dirty_cone/*` and `interleave_rt/*`.
+
+import driver.dirty_cone.{
+  ConeEdgeSpec,
+  ConeNodeId,
+  ConeNodeSpec,
+  check_all_ranks_consistent,
+  check_edge_version_rank,
+  cone_node_id,
+};
+
+import driver.dirty_cone.engine.{
+  dirty_cone_engine_new,
+  engine_commit_wave,
+  engine_evict_older_than,
+  engine_get_value,
+  engine_release_all,
+  engine_snapshot_outputs,
+};
+
+import driver.dirty_cone.evict.{evict_state_new};
+
+import driver.dirty_cone.graph.{
+  DirtyConeGraph,
+  cone_graph_digest,
+  dirty_cone_graph_new,
+  fh_write_u64,
+  graph_check_pair_rank_raw,
+  graph_verify_all_edge_ranks,
+};
+
+import driver.dirty_cone.replay.{
+  ReplayWaveInput,
+  replay_log_and_verify,
+  replay_log_new,
+  replay_log_record_eviction,
+  replay_log_record_wave,
+  replay_log_verify_chain,
+};
+
+import driver.dirty_cone.stage.{precheck_arena_budget};
+
+import driver.interleave_rt.{
+  compile_units_interleaved_parallel,
+  heartbeat_cone_runner_new,
+  interleave_config_default,
+};
+
+import driver.interleave_rt.dirty_bridge.{
+  dirty_bridge_commit_wave,
+  dirty_bridge_from_topology,
+  dirty_bridge_release_all,
+  dirty_bridge_stats,
+};
+
+import driver.s1_core.text.{dec_str};
+
+import driver.s1_core.types.{FactConeEdge, FactConeNode, FactConeTopology, UnitSource};
+
+import hash.digest.{digest_from_bytes};
+
+import hash.hasher.{hasher_new};
+
+import rt.memo.{FactAddr, memo_limits_unbounded};
+
+import rt.memo.hasher.{FactDomain, fact_hasher_finish, fact_hasher_new};
+
+import span.types.{file_id_new};
+
+import zir.ddg_rank.{version_rank_new};
+
+/// Computes deterministic [FactAddr] for integer node index [idx].
+local node_addr(idx: int) -> FactAddr = fact_hasher_finish(
+  fh_write_u64(fact_hasher_new(FactDomain(kind: 2, custom_tag: "")), idx + 1),
+);
+
+/// Builds a linear chain `0 -> 1 -> ... -> n - 1` [DirtyConeGraph] of size [n] (`n >= 2`).
+build_chain_graph(n: int) -> DirtyConeGraph | #none {
+  nodes = loop i {
+    initial .acc: [ConeNodeSpec] = [];
+    while i < n;
+    acc' = acc.push(
+      ConeNodeSpec(
+        id: cone_node_id(i),
+        fact_addr: node_addr(i),
+        rank: version_rank_new(0, i),
+        mode: #monotone,
+        zir_value: #none,
+      ),
+    );
+  }.acc;
+  edges = loop i {
+    initial .acc: [ConeEdgeSpec] = [];
+    while i + 1 < n;
+    acc' = acc.push(ConeEdgeSpec(src: cone_node_id(i), dst: cone_node_id(i + 1)));
+  }.acc;
+  match dirty_cone_graph_new(nodes, edges) { #err(_) -> #none, #ok(g) -> g }
+}
+
+/// Builds the 4-node diamond `0 -> 1(clamp)`, `0 -> 2(+1)`, `{1, 2} -> 3(sum)` test graph.
+local build_diamond_graph() -> DirtyConeGraph | #none {
+  nodes = [
+    ConeNodeSpec(
+      id: cone_node_id(0),
+      fact_addr: node_addr(0),
+      rank: version_rank_new(0, 0),
+      mode: #monotone,
+      zir_value: #none,
+    ),
+    ConeNodeSpec(
+      id: cone_node_id(1),
+      fact_addr: node_addr(1),
+      rank: version_rank_new(0, 1),
+      mode: #monotone,
+      zir_value: #none,
+    ),
+    ConeNodeSpec(
+      id: cone_node_id(2),
+      fact_addr: node_addr(2),
+      rank: version_rank_new(0, 2),
+      mode: #monotone,
+      zir_value: #none,
+    ),
+    ConeNodeSpec(
+      id: cone_node_id(3),
+      fact_addr: node_addr(3),
+      rank: version_rank_new(0, 3),
+      mode: #calmBarrier,
+      zir_value: #none,
+    ),
+  ];
+  edges = [
+    ConeEdgeSpec(src: cone_node_id(0), dst: cone_node_id(1)),
+    ConeEdgeSpec(src: cone_node_id(0), dst: cone_node_id(2)),
+    ConeEdgeSpec(src: cone_node_id(1), dst: cone_node_id(3)),
+    ConeEdgeSpec(src: cone_node_id(2), dst: cone_node_id(3)),
+  ];
+  if !check_all_ranks_consistent(nodes, edges) { #none } else {
+    match dirty_cone_graph_new(nodes, edges) { #err(_) -> #none, #ok(g) -> g }
+  }
+}
+
+/// Runs a 2-wave + eviction + replay dirty-cone scenario returning a canonical summary string for Rust-vs-Zed
+/// differential parity (`graph_digest`, evaluated counts, cutoff counts, eviction count, final sink value).
+probe_dirty_cone_parity(v1: int, v2: int) -> Utf8String = match build_diamond_graph() {
+  #none -> "graph_err",
+  g -> {
+    gd_hex = digest_from_bytes(cone_graph_digest(g).bytes).to_hex;
+    eval_fn = (nid: ConeNodeId, preds: [int]) -> {
+      s = loop i {
+        initial .tot = 0;
+        while i < preds.len;
+        tot' = tot + (preds[i] else #outOfBounds -> 0);
+      }.tot;
+      if nid.raw == 1 {
+        clamped = if s < 0 then 0 else if s > 10 then 10 else s;
+        #ok(clamped)
+      } else if nid.raw == 2 { #ok(s + 1) } else { #ok(s) }
+    };
+    e0 = dirty_cone_engine_new(g);
+    log0 = replay_log_new(g);
+    match engine_commit_wave(e0, 1, [(cone_node_id(0), v1)], eval_fn) {
+      #err(_) -> "w1_err",
+      #ok(p1) -> {
+        (e1, r1) = p1;
+        (log1, _) = replay_log_record_wave(log0, r1);
+        match engine_commit_wave(e1, 2, [(cone_node_id(0), v2)], eval_fn) {
+          #err(_) -> "w2_err",
+          #ok(p2) -> {
+            (e2, r2) = p2;
+            (log2, _) = replay_log_record_wave(log1, r2);
+            (e3, ev_cnt) = engine_evict_older_than(e2, 2);
+            (log3, _) = replay_log_record_eviction(log2, 2, ev_cnt);
+            rep_ok = match replay_log_verify_chain(log3) {
+              #err(_) -> false,
+              #ok(_) -> match replay_log_and_verify(
+                log3,
+                dirty_cone_engine_new(g),
+                [
+                  ReplayWaveInput(epoch: 1, deltas: [(cone_node_id(0), v1)]),
+                  ReplayWaveInput(epoch: 2, deltas: [(cone_node_id(0), v2)]),
+                ],
+                eval_fn,
+              ) {
+                #ok(_) -> true,
+                #err(_) -> false,
+              },
+            };
+            sink_val = match engine_get_value(e3, cone_node_id(3)) {
+              #ok(#some(vp)) -> {
+                (v, _) = vp;
+                v
+              },
+              _ -> -999,
+            };
+            _snaps = engine_snapshot_outputs(e3);
+            (_, rel) = engine_release_all(e3);
+            _ = evict_state_new(4);
+            _ = match precheck_arena_budget(0, 0, memo_limits_unbounded(), 1) { #ok -> 1, #err(_) -> 0 };
+            gd_hex
+              ++ "|"
+              ++ dec_str(r1.evaluated_nodes.len)
+              ++ "|"
+              ++ dec_str(r2.evaluated_nodes.len)
+              ++ "|"
+              ++ dec_str(r2.cutoff_nodes.len)
+              ++ "|"
+              ++ dec_str(ev_cnt)
+              ++ "|"
+              ++ dec_str(sink_val)
+              ++ "|"
+              ++ dec_str(rel)
+              ++ "|"
+              ++ (if rep_ok then "rep_ok" else "rep_bad")
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Scaling probe: builds a chain of length [n] and commits one full propagation wave (`O(n log n)`).
+probe_dirty_cone_chain_scale(n: int) -> int = match build_chain_graph(n) {
+  #none -> -1,
+  g -> {
+    eval_fn = (_id: ConeNodeId, preds: [int]) -> #ok((preds[0] else #outOfBounds -> 0) + 1);
+    eng = dirty_cone_engine_new(g);
+    match engine_commit_wave(eng, 1, [(cone_node_id(0), 1)], eval_fn) {
+      #err(_) -> -1,
+      #ok(res) -> {
+        (_, rep) = res;
+        rep.evaluated_nodes.len
+      },
+    }
+  },
+};
+
+/// `O(1)` zero-allocation rank check scaling probe on pre-built [DirtyConeGraph].
+probe_dirty_cone_rank_o1(g: DirtyConeGraph | #none, n: int) -> int = match g {
+  #none -> -1,
+  gr -> if graph_check_pair_rank_raw(gr, 0, n - 1) then 1 else 0,
+};
+
+/// Exercises `interleave_rt` and `interleave_rt.dirty_bridge` end-to-end.
+probe_interleave_rt() -> int {
+  u0 = UnitSource(unit_id: 0, file_id: file_id_new(0), name: "a.zed", source: "a() -> int = 1;\n");
+  u1 = UnitSource(unit_id: 1, file_id: file_id_new(1), name: "b.zed", source: "b() -> int = 2;\n");
+  cfg = interleave_config_default();
+  ok_ws = match heartbeat_cone_runner_new(2) {
+    #err(_) -> false,
+    #ok(r2) -> match heartbeat_cone_runner_new(1) {
+      #err(_) -> false,
+      #ok(r1) -> match compile_units_interleaved_parallel([u1, u0], [(0, 1)], cfg, r1) {
+        #err(_) -> false,
+        #ok(rep1) -> match compile_units_interleaved_parallel([u0, u1], [(0, 1)], cfg, r2) {
+          #err(_) -> false,
+          #ok(rep2) -> rep1.workspace_digest.to_hex == rep2.workspace_digest.to_hex
+            && rep1.schedule.wave_batches == 2,
+        },
+      },
+    },
+  };
+  d0 = hasher_new(#zir).write_u32(1).finish;
+  d1 = hasher_new(#zir).write_u32(2).finish;
+  topo = FactConeTopology(
+    nodes: [
+      FactConeNode(scc_id: 0, rank: 0, digest: d0, members: [#base(0)]),
+      FactConeNode(scc_id: 1, rank: 1, digest: d1, members: [#base(1)]),
+    ],
+    edges: [FactConeEdge(src: 0, dst: 1)],
+  );
+  ok_br = match dirty_bridge_from_topology(topo) {
+    #err(_) -> false,
+    #ok(b0) -> match dirty_bridge_commit_wave(b0, 1, topo) {
+      #err(_) -> false,
+      #ok(p1) -> {
+        (b1, _) = p1;
+        st = dirty_bridge_stats(b1);
+        (_, rel) = dirty_bridge_release_all(b1);
+        st.wave_count == 1 && rel > 0
+      },
+    },
+  };
+  ok_rank = check_edge_version_rank(version_rank_new(0, 0), version_rank_new(0, 1))
+    && match build_chain_graph(3) { #none -> false, g -> graph_verify_all_edge_ranks(g) };
+  if ok_ws && ok_br && ok_rank then 1 else 0
+}

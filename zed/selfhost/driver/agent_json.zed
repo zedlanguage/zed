@@ -1,0 +1,235 @@
+//! Deterministic zero-dependency RFC 8259 JSON builder and canonical source hashing shared by all `zedc`
+//! agent-facing CLI subcommands (`R3-02h/diag-cli-agent`).
+//!
+//! Mirrors: crates/zed-driver/src/agent_json.rs
+
+import driver.s1_core.text.{bytes_slice_str, dec_str, hex_u16_lower};
+
+import ds.id.{set_bool};
+
+import hash.digest.{Digest};
+
+import hash.domain.{Domain};
+
+import hash.hasher.{hasher_new};
+
+/// Computes the canonical framed BLAKE3 digest of raw `.zed` source bytes.
+///
+/// Mirrors `agent_json::hash_source`.
+///
+/// ## Params
+/// - [source]: Raw `.zed` source text.
+///
+/// ## Returns
+/// Framed `Domain::Source` BLAKE3-256 [Digest].
+hash_source(source: Utf8String) -> Digest = hasher_new(#source).write_raw_bytes(source.bytes()).finish;
+
+/// Computes the lowercase 64-character BLAKE3 hex digest of raw `.zed` source text.
+///
+/// Mirrors `agent_json::hash_source_hex`.
+///
+/// ## Params
+/// - [source]: Raw `.zed` source text.
+///
+/// ## Returns
+/// 64-character lowercase hexadecimal digest.
+hash_source_hex(source: Utf8String) -> Utf8String = hash_source(source).to_hex;
+
+/// Computes a framed BLAKE3 digest for a single AST or interface payload under [domain].
+///
+/// Mirrors `agent_json::hash_framed_str`.
+///
+/// ## Params
+/// - [domain]: Framing domain tag.
+/// - [tag]: Structural sub-tag.
+/// - [payload]: Payload string.
+///
+/// ## Returns
+/// Framed BLAKE3-256 [Digest].
+hash_framed_str(domain: Domain, tag: Utf8String, payload: Utf8String) -> Digest = hasher_new(domain)
+  .write_str(tag)
+  .write_str(payload).finish;
+
+/// Formats [text] as a quoted, RFC 8259 escaped JSON string literal.
+///
+/// Mirrors `agent_json::write_json_str`.
+///
+/// ## Params
+/// - [text]: Raw UTF-8 string.
+///
+/// ## Returns
+/// Quoted JSON string literal.
+encode_json_str(text: Utf8String) -> Utf8String {
+  bs = text.bytes();
+  st = loop {
+    initial i = 0;
+    initial .start = 0;
+    initial .acc = "\"";
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    esc = if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 8 { "\\b" } else if b == 12 {
+      "\\f"
+    } else if b == 10 { "\\n" } else if b == 13 { "\\r" } else if b == 9 { "\\t" } else if b < 32 {
+      "\\u" ++ hex_u16_lower(b)
+    } else { "" };
+    if esc.byte_len > 0 {
+      acc' = acc ++ bytes_slice_str(bs, start, i) ++ esc;
+      start' = i + 1;
+    };
+    i' = i + 1;
+  };
+  st.acc ++ bytes_slice_str(bs, st.start, bs.len) ++ "\""
+}
+
+/// Minimal deterministic JSON object/array writer with exact key ordering.
+///
+/// Mirrors `agent_json::JsonWriter`.
+///
+/// ## Fields
+/// - [buf]: Accumulated UTF-8 JSON output.
+/// - [need_comma]: Nesting stack tracking whether the next element requires a leading `,`.
+struct JsonWriter { buf: Utf8String, need_comma: [bool] }
+
+/// Creates an empty [JsonWriter].
+///
+/// Mirrors `JsonWriter::with_capacity`.
+///
+/// ## Params
+/// - [capacity]: Ignored capacity hint retained for 1-to-1 signature parity.
+///
+/// ## Returns
+/// Empty [JsonWriter].
+json_writer_new(capacity: int) -> JsonWriter {
+  _ = capacity;
+  JsonWriter(buf: "", need_comma: [])
+}
+
+/// Consumes [w] and returns the completed JSON string.
+///
+/// Mirrors `JsonWriter::finish`.
+///
+/// ## Params
+/// - [w]: Completed writer.
+///
+/// ## Returns
+/// Rendered RFC 8259 JSON text.
+json_finish(w: JsonWriter) -> Utf8String = w.buf;
+
+/// Emits a separating comma when required by the active container frame.
+local emit_elem_sep(w: JsonWriter) -> JsonWriter {
+  n = w.need_comma.len;
+  if n == 0 { w } else {
+    top = w.need_comma[n - 1] else #outOfBounds -> false;
+    if top { w with { buf = w.buf ++ "," } } else {
+      w with { need_comma = set_bool(w.need_comma, n - 1, true) }
+    }
+  }
+}
+
+/// Opens a JSON object `{`.
+///
+/// Mirrors `JsonWriter::begin_obj`.
+json_begin_obj(w: JsonWriter) -> JsonWriter {
+  w1 = emit_elem_sep(w);
+  w1 with { buf = w1.buf ++ "{", need_comma = w1.need_comma.push(false) }
+}
+
+/// Closes a JSON object `}`.
+///
+/// Mirrors `JsonWriter::end_obj`.
+json_end_obj(w: JsonWriter) -> JsonWriter {
+  nc = match w.need_comma.pop() { #empty -> [], (rest, _) -> rest };
+  w with { buf = w.buf ++ "}", need_comma = nc }
+}
+
+/// Opens a JSON array `[`.
+///
+/// Mirrors `JsonWriter::begin_arr`.
+json_begin_arr(w: JsonWriter) -> JsonWriter {
+  w1 = emit_elem_sep(w);
+  w1 with { buf = w1.buf ++ "[", need_comma = w1.need_comma.push(false) }
+}
+
+/// Closes a JSON array `]`.
+///
+/// Mirrors `JsonWriter::end_arr`.
+json_end_arr(w: JsonWriter) -> JsonWriter {
+  nc = match w.need_comma.pop() { #empty -> [], (rest, _) -> rest };
+  w with { buf = w.buf ++ "]", need_comma = nc }
+}
+
+/// Writes an object field key followed by `:`.
+///
+/// Mirrors `JsonWriter::key`.
+json_key(w: JsonWriter, name: Utf8String) -> JsonWriter {
+  w1 = emit_elem_sep(w);
+  n = w1.need_comma.len;
+  nc = if n > 0 then set_bool(w1.need_comma, n - 1, false) else w1.need_comma;
+  w1 with { buf = w1.buf ++ encode_json_str(name) ++ ":", need_comma = nc }
+}
+
+/// Writes a standalone JSON string element.
+///
+/// Mirrors `JsonWriter::str_val`.
+json_str_val(w: JsonWriter, value: Utf8String) -> JsonWriter {
+  w1 = emit_elem_sep(w);
+  w1 with { buf = w1.buf ++ encode_json_str(value) }
+}
+
+/// Writes a pre-validated raw JSON literal.
+///
+/// Mirrors `JsonWriter::raw_val`.
+json_raw_val(w: JsonWriter, raw_json: Utf8String) -> JsonWriter {
+  w1 = emit_elem_sep(w);
+  w1 with { buf = w1.buf ++ raw_json }
+}
+
+/// Writes `"name":"value"`.
+///
+/// Mirrors `JsonWriter::field_str`.
+json_field_str(w: JsonWriter, name: Utf8String, value: Utf8String) -> JsonWriter = json_str_val(
+  json_key(w, name),
+  value,
+);
+
+/// Writes `"name":"value"` or `"name":null`.
+///
+/// Mirrors `JsonWriter::field_opt_str`.
+json_field_opt_str(w: JsonWriter, name: Utf8String, value: Utf8String | #none) -> JsonWriter {
+  w1 = json_key(w, name);
+  match value { #none -> json_raw_val(w1, "null"), v -> json_str_val(w1, v) }
+}
+
+/// Writes `"name":<int>`.
+///
+/// Mirrors `JsonWriter::field_u64` and `JsonWriter::field_usize`.
+json_field_int(w: JsonWriter, name: Utf8String, value: int) -> JsonWriter = json_raw_val(
+  json_key(w, name),
+  dec_str(value),
+);
+
+/// Writes `"name":true` or `"name":false`.
+///
+/// Mirrors `JsonWriter::field_bool`.
+json_field_bool(w: JsonWriter, name: Utf8String, value: bool) -> JsonWriter = json_raw_val(
+  json_key(w, name),
+  if value then "true" else "false",
+);
+
+/// Writes `"name":<raw_json>`.
+///
+/// Mirrors `JsonWriter::field_raw`.
+json_field_raw(w: JsonWriter, name: Utf8String, raw_json: Utf8String) -> JsonWriter = json_raw_val(
+  json_key(w, name),
+  raw_json,
+);
+
+/// Opens an object field value `"name":{`.
+///
+/// Mirrors `JsonWriter::begin_field_obj`.
+json_begin_field_obj(w: JsonWriter, name: Utf8String) -> JsonWriter = json_begin_obj(json_key(w, name));
+
+/// Opens an array field value `"name":[`.
+///
+/// Mirrors `JsonWriter::begin_field_arr`.
+json_begin_field_arr(w: JsonWriter, name: Utf8String) -> JsonWriter = json_begin_arr(json_key(w, name));

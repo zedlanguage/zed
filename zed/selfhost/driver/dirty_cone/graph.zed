@@ -1,0 +1,395 @@
+//! Validated CSR dependency graph and fail-closed `TraceOrderCert` binding for `DirtyConeEngine`.
+//!
+//! Mirrors: crates/zed-driver/src/dirty_cone/graph.rs
+
+import driver.dirty_cone.{
+  ConeCertRankErr,
+  ConeEdgeSpec,
+  ConeNodeId,
+  ConeNodeSpec,
+  DirtyConeError,
+  check_edge_version_rank,
+  cone_node_id,
+  cone_node_spec_sentinel,
+};
+
+import driver.dirty_cone.graph_build.{
+  build_csr_pred,
+  build_csr_succ,
+  sort_ddg_ranks,
+  sort_edges_by_dst,
+  validate_and_sort_edges,
+  validate_dense_nodes,
+};
+
+import intern.interner.{StringInterner};
+
+import rt.memo.{FactAddr};
+
+import rt.memo.framing.{framing_tags, push_le_bytes};
+
+import rt.memo.hasher.{
+  FactDomain,
+  FactHasher,
+  fact_domain_custom,
+  fact_hasher_finish,
+  fact_hasher_new,
+  fact_hasher_write_bytes,
+};
+
+import verify.trace_order.{verify_trace_order_cert};
+
+import verify.trace_order_types.{TraceOrderCert, TraceOrderReport};
+
+import zir.ddg_rank.{ValueDdgRank, VersionRank, version_rank_new};
+
+import zir.ir.{ZirModule};
+
+/// Immutable validated incremental dependency DAG with strict lexicographic [VersionRank] ordering on every
+/// edge and optional [TraceOrderReport] certification.
+///
+/// Mirrors `dirty_cone::DirtyConeGraph`.
+struct DirtyConeGraph {
+  nodes: [ConeNodeSpec],
+  succ_offsets: [int],
+  succ_targets: [ConeNodeId],
+  pred_offsets: [int],
+  pred_targets: [ConeNodeId],
+  sinks: [ConeNodeId],
+  certified_report: #none | #some(TraceOrderReport),
+}
+
+/// Framed `FactHasher` `write_u8` helper matching Rust `FactHasher::write_u8`.
+fh_write_u8(h: FactHasher, v: int) -> FactHasher {
+  ft = framing_tags();
+  h with { buf = h.buf.push(ft.u8_tag).push(bitAnd(v, 255)) }
+}
+
+/// Framed `FactHasher` `write_bool` helper matching Rust `FactHasher::write_bool`.
+fh_write_bool(h: FactHasher, v: bool) -> FactHasher {
+  ft = framing_tags();
+  h with { buf = h.buf.push(ft.bool_tag).push(if v then 1 else 0) }
+}
+
+/// Framed `FactHasher` `write_u32` helper matching Rust `FactHasher::write_u32`.
+fh_write_u32(h: FactHasher, v: int) -> FactHasher {
+  ft = framing_tags();
+  h with { buf = push_le_bytes(h.buf.push(ft.u32_tag), bitAnd(v, 4294967295), 4) }
+}
+
+/// Framed `FactHasher` `write_u64` helper matching Rust `FactHasher::write_u64`.
+fh_write_u64(h: FactHasher, v: int) -> FactHasher {
+  ft = framing_tags();
+  h with { buf = push_le_bytes(h.buf.push(ft.u64_tag), v, 8) }
+}
+
+/// Framed `FactHasher` `write_addr` helper matching Rust `FactHasher::write_addr`.
+fh_write_addr(h: FactHasher, addr: FactAddr) -> FactHasher {
+  ft = framing_tags();
+  h with { buf = h.buf.push(ft.digest_tag).concat(addr.bytes) }
+}
+
+/// Builds and validates a [DirtyConeGraph] from dense node and edge specs (`O(V log V + E log E)`).
+///
+/// Mirrors `DirtyConeGraph::new`.
+dirty_cone_graph_new(nodes: [ConeNodeSpec], edges: [ConeEdgeSpec]) -> #ok(DirtyConeGraph)
+  | #err(DirtyConeError) = match validate_dense_nodes(nodes) {
+  #err(e) -> #err(e),
+  #ok(dense_nodes) -> {
+    n = dense_nodes.len;
+    match validate_and_sort_edges(dense_nodes, edges) {
+      #err(e) -> #err(e),
+      #ok(by_src) -> {
+        succ_csr = build_csr_succ(n, by_src);
+        (succ_offsets, succ_targets) = succ_csr;
+        by_dst = sort_edges_by_dst(by_src);
+        pred_csr = build_csr_pred(n, by_dst);
+        (pred_offsets, pred_targets) = pred_csr;
+        sinks = loop idx {
+          initial .acc: [ConeNodeId] = [];
+          while idx < n;
+          lo = succ_offsets[idx] else #outOfBounds -> 0;
+          hi = succ_offsets[idx + 1] else #outOfBounds -> 0;
+          if lo == hi {
+            acc' = acc.push(cone_node_id(idx));
+          };
+        }.acc;
+        #ok(
+          DirtyConeGraph(
+            nodes: dense_nodes,
+            succ_offsets:,
+            succ_targets:,
+            pred_offsets:,
+            pred_targets:,
+            sinks:,
+            certified_report: #none,
+          ),
+        )
+      },
+    }
+  },
+};
+
+/// Independently verifies [cert] against [module] and constructs a certified [DirtyConeGraph].
+///
+/// Mirrors `DirtyConeGraph::from_certified_zir`.
+dirty_cone_graph_from_certified_zir(module: ZirModule, cert: TraceOrderCert, interner: StringInterner) -> #ok(
+  DirtyConeGraph,
+)
+  | #err(DirtyConeError) = match verify_trace_order_cert(module, cert, interner) {
+  #err(_) -> #err(#traceOrder("TraceOrderCert verification failed")),
+  #ok(report) -> {
+    ranked = sort_ddg_ranks(module.ddg_ranks);
+    def_dr = ValueDdgRank(
+      value: 0,
+      source: #none,
+      edge_rank: #tier1Static,
+      version_rank: version_rank_new(0, 0),
+    );
+    alpha_bs = report.module_alpha_hash.as_bytes;
+    st = loop idx {
+      initial .v2n: int ->? ConeNodeId = Map();
+      initial .nodes: [ConeNodeSpec] = [];
+      while idx < ranked.len;
+      entry = ranked[idx] else #outOfBounds -> def_dr;
+      id = cone_node_id(idx);
+      h0 = fact_hasher_new(FactDomain(kind: 2, custom_tag: ""));
+      h1 = fh_write_u64(
+        fh_write_u64(
+          fh_write_u32(fact_hasher_write_bytes(h0, alpha_bs), entry.value),
+          entry.version_rank.epoch,
+        ),
+        entry.version_rank.step,
+      );
+      v2n' = v2n.set(entry.value, id);
+      nodes' = nodes.push(
+        ConeNodeSpec(
+          id:,
+          fact_addr: fact_hasher_finish(h1),
+          rank: entry.version_rank,
+          mode: #monotone,
+          zir_value: #some(entry.value),
+        ),
+      );
+    };
+    edges = loop idx {
+      initial .acc: [ConeEdgeSpec] = [];
+      while idx < ranked.len;
+      entry = ranked[idx] else #outOfBounds -> def_dr;
+      edge_opt: ConeEdgeSpec | #none = match entry.source {
+        #none -> #none,
+        #some(sv) -> if st.v2n.contains(sv) && st.v2n.contains(entry.value) {
+          src = st.v2n.get(sv) else #notFound -> cone_node_id(0);
+          dst = st.v2n.get(entry.value) else #notFound -> cone_node_id(0);
+          ConeEdgeSpec(src:, dst:)
+        } else { #none },
+      };
+      if edge_opt is not #none {
+        acc' = acc.push(edge_opt);
+      };
+    }.acc;
+    match dirty_cone_graph_new(st.nodes, edges) {
+      #err(e) -> #err(e),
+      #ok(g) -> #ok(g with { certified_report = #some(report) }),
+    }
+  },
+};
+
+/// Independently verifies [cert] against [module] and binds it to [g].
+///
+/// Mirrors `DirtyConeGraph::attach_trace_order_cert`.
+graph_attach_trace_order_cert(
+  g: DirtyConeGraph,
+  module: ZirModule,
+  cert: TraceOrderCert,
+  interner: StringInterner,
+) -> #ok((DirtyConeGraph, TraceOrderReport)) | #err(DirtyConeError) = match verify_trace_order_cert(
+  module,
+  cert,
+  interner,
+) {
+  #err(_) -> #err(#traceOrder("TraceOrderCert verification failed")),
+  #ok(report) -> {
+    def_dr = ValueDdgRank(
+      value: 0,
+      source: #none,
+      edge_rank: #tier1Static,
+      version_rank: version_rank_new(0, 0),
+    );
+    zir_ranks = loop i {
+      initial .m: int ->? VersionRank = Map();
+      while i < module.ddg_ranks.len;
+      e = module.ddg_ranks[i] else #outOfBounds -> def_dr;
+      m' = m.set(e.value, e.version_rank);
+    }.m;
+    def_n = cone_node_spec_sentinel();
+    nst = loop i {
+      initial .z2n: int ->? ConeNodeId = Map();
+      initial .err: DirtyConeError | #none = #none;
+      while i < g.nodes.len && err is #none;
+      nd = g.nodes[i] else #outOfBounds -> def_n;
+      match nd.zir_value {
+        #none -> {
+          err' = #certRankMismatch(ConeCertRankErr(id: nd.id, expected: nd.rank, found: #none));
+        },
+        #some(vid) -> if !zir_ranks.contains(vid) {
+          err' = #certRankMismatch(ConeCertRankErr(id: nd.id, expected: nd.rank, found: #none));
+        } else {
+          found = zir_ranks.get(vid) else #notFound -> version_rank_new(0, 0);
+          if found.epoch != nd.rank.epoch || found.step != nd.rank.step || z2n.contains(vid) {
+            err' = #certRankMismatch(ConeCertRankErr(id: nd.id, expected: nd.rank, found: #some(found)));
+          } else {
+            z2n' = z2n.set(vid, nd.id);
+          };
+        },
+      };
+    };
+    match nst.err {
+      #none -> {
+        edge_err = loop i {
+          initial .err: DirtyConeError | #none = #none;
+          while i < module.ddg_ranks.len && err is #none;
+          e = module.ddg_ranks[i] else #outOfBounds -> def_dr;
+          step_err: DirtyConeError | #none = match e.source {
+            #none -> #none,
+            #some(sv) -> if zir_ranks.contains(sv) && nst.z2n.contains(e.value) {
+              v = nst.z2n.get(e.value) else #notFound -> cone_node_id(0);
+              edge_ok = if nst.z2n.contains(sv) {
+                u = nst.z2n.get(sv) else #notFound -> cone_node_id(0);
+                sorted_has_node(graph_succs(g, u), v)
+              } else { false };
+              if !edge_ok {
+                vn = g.nodes[v.raw] else #outOfBounds -> def_n;
+                #certRankMismatch(ConeCertRankErr(id: v, expected: vn.rank, found: #some(e.version_rank)))
+              } else { #none }
+            } else { #none },
+          };
+          if step_err is not #none {
+            err' = step_err;
+          };
+        }.err;
+        match edge_err { #none -> #ok((g with { certified_report = #some(report) }, report)), e -> #err(e) }
+      },
+      e -> #err(e),
+    }
+  },
+};
+
+/// Returns direct outgoing successors of [id] in `O(deg_out)`.
+graph_succs(g: DirtyConeGraph, id: ConeNodeId) -> [ConeNodeId] {
+  if id.raw < 0 || id.raw >= g.nodes.len { [] } else {
+    lo = g.succ_offsets[id.raw] else #outOfBounds -> 0;
+    hi = g.succ_offsets[id.raw + 1] else #outOfBounds -> 0;
+    g.succ_targets.slice(lo, hi)
+  }
+}
+
+/// Returns direct incoming predecessors of [id] in `O(deg_in)`.
+graph_preds(g: DirtyConeGraph, id: ConeNodeId) -> [ConeNodeId] {
+  if id.raw < 0 || id.raw >= g.nodes.len { [] } else {
+    lo = g.pred_offsets[id.raw] else #outOfBounds -> 0;
+    hi = g.pred_offsets[id.raw + 1] else #outOfBounds -> 0;
+    g.pred_targets.slice(lo, hi)
+  }
+}
+
+/// Returns `true` iff [id] is a sink node (`out_degree == 0`).
+graph_is_sink(g: DirtyConeGraph, id: ConeNodeId) -> bool = id.raw >= 0
+  && id.raw < g.nodes.len
+  && (g.succ_offsets[id.raw] else #outOfBounds -> 0) == (g.succ_offsets[id.raw + 1] else #outOfBounds -> 1);
+
+/// Returns `true` iff [id] has zero incoming predecessors (an input root).
+graph_is_input(g: DirtyConeGraph, id: ConeNodeId) -> bool = id.raw >= 0
+  && id.raw < g.nodes.len
+  && (g.pred_offsets[id.raw] else #outOfBounds -> 0) == (g.pred_offsets[id.raw + 1] else #outOfBounds -> 1);
+
+/// `O(1)` zero-allocation version-rank check by raw dense indices in [g].
+graph_check_pair_rank_raw(g: DirtyConeGraph, src_raw: int, dst_raw: int) -> bool = match g.nodes[src_raw] {
+  #outOfBounds -> false,
+  s -> match g.nodes[dst_raw] { #outOfBounds -> false, d -> check_edge_version_rank(s.rank, d.rank) },
+};
+
+/// `O(1)` zero-allocation version-rank check between two nodes in [g].
+graph_check_pair_rank(
+  g: DirtyConeGraph,
+  src: ConeNodeId,
+  dst: ConeNodeId,
+) -> bool = graph_check_pair_rank_raw(g, src.raw, dst.raw);
+
+/// Zero-allocation `O(V + E)` check verifying every CSR edge obeys strict [VersionRank] precedence.
+graph_verify_all_edge_ranks(g: DirtyConeGraph) -> bool {
+  def_n = cone_node_spec_sentinel();
+  loop src_idx {
+    initial .ok = true;
+    while src_idx < g.nodes.len && ok;
+    sr = (g.nodes[src_idx] else #outOfBounds -> def_n).rank;
+    lo = g.succ_offsets[src_idx] else #outOfBounds -> 0;
+    hi = g.succ_offsets[src_idx + 1] else #outOfBounds -> 0;
+    ok' = loop k {
+      initial .rok = true;
+      while lo + k < hi && rok;
+      dst_id = g.succ_targets[lo + k] else #outOfBounds -> cone_node_id(0);
+      dr = (g.nodes[dst_id.raw] else #outOfBounds -> def_n).rank;
+      if !check_edge_version_rank(sr, dr) {
+        rok' = false;
+      };
+    }.rok;
+  }.ok
+}
+
+/// Computes a deterministic framed BLAKE3 digest over the full graph topology, node `FactAddr`s,
+/// `VersionRank`s, modes, and attached cert digest.
+///
+/// Mirrors `DirtyConeGraph::graph_digest`.
+cone_graph_digest(g: DirtyConeGraph) -> FactAddr {
+  h0 = fh_write_u64(fact_hasher_new(fact_domain_custom("zed.dirty_cone.graph.v1")), g.nodes.len);
+  def_n = cone_node_spec_sentinel();
+  h1 = loop i {
+    initial .h = h0;
+    while i < g.nodes.len;
+    nd = g.nodes[i] else #outOfBounds -> def_n;
+    mtag = match nd.mode { #monotone -> 0, #calmBarrier -> 1 };
+    h' = fh_write_u8(
+      fh_write_u64(
+        fh_write_u64(fh_write_addr(fh_write_u32(h, nd.id.raw), nd.fact_addr), nd.rank.epoch),
+        nd.rank.step,
+      ),
+      mtag,
+    );
+  }.h;
+  h2 = fh_write_u64(h1, g.succ_targets.len);
+  h3 = loop src_idx {
+    initial .h = h2;
+    while src_idx < g.nodes.len;
+    lo = g.succ_offsets[src_idx] else #outOfBounds -> 0;
+    hi = g.succ_offsets[src_idx + 1] else #outOfBounds -> 0;
+    h' = loop k {
+      initial .ch = h;
+      while lo + k < hi;
+      dst = g.succ_targets[lo + k] else #outOfBounds -> cone_node_id(0);
+      ch' = fh_write_u32(fh_write_u32(ch, src_idx), dst.raw);
+    }.ch;
+  }.h;
+  h4 = match g.certified_report {
+    #none -> fh_write_bool(h3, false),
+    #some(rep) -> fact_hasher_write_bytes(fh_write_bool(h3, true), rep.cert_digest.as_bytes),
+  };
+  fact_hasher_finish(h4)
+}
+
+/// Binary searches sorted [xs] for [target].
+local sorted_has_node(xs: [ConeNodeId], target: ConeNodeId) -> bool {
+  lo = loop {
+    initial .l = 0;
+    initial .r = xs.len;
+    while l < r;
+    mid = (l + r) div 2;
+    v = (xs[mid] else #outOfBounds -> cone_node_id(-1)).raw;
+    if v < target.raw {
+      l' = mid + 1;
+    } else {
+      r' = mid;
+    };
+  }.l;
+  lo < xs.len && (xs[lo] else #outOfBounds -> cone_node_id(-1)).raw == target.raw
+}

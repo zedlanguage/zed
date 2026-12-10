@@ -1,0 +1,344 @@
+//! HTML5 serialization of CommonMark blocks, inlines, checked cross-links, LaTeX MathML equations, and
+//! Zed-formatted/highlighted code fences (`R9-04c` `ZedDoc`).
+//!
+//! Strictly iterative (zero native recursion).
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/render_html.rs
+
+import driver.doc_site.code_fmt.{format_zed_fence_code, highlight_zed_code};
+
+import driver.doc_site.latex.{render_latex_to_mathml};
+
+import driver.doc_site.links.{LinkContext, LinkIndex, link_index_lookup_signature, link_index_resolve};
+
+import driver.doc_site.markdown_ops.{MdBlock, TableAlign};
+
+import driver.doc_site.md_inline.{MdInline};
+
+import driver.s1_core.text.{
+  bytes_slice_str,
+  dec_str,
+  is_ascii_ws,
+  str_contains,
+  str_starts_with,
+  str_to_lower_ascii,
+  str_trim,
+  xml_escape,
+};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+/// Context for rendering Markdown AST nodes inside a module or item card.
+///
+/// Mirrors `doc_site::render_html::HtmlRenderCtx`.
+struct HtmlRenderCtx { index: LinkIndex, link_ctx: LinkContext, mode: SyntaxMode }
+
+/// Explicit iterative render task for block-level HTML serialization.
+local type BlkRenderTask = #html(Utf8String) | #blk(MdBlock);
+
+/// Explicit iterative render task for inline HTML serialization.
+local type InlRenderTask = #html(Utf8String) | #inl(MdInline);
+
+/// Renders a slice of [MdBlock] nodes to HTML iteratively.
+///
+/// Mirrors `doc_site::render_html::render_blocks_html`.
+render_blocks_html(blocks: [MdBlock], ctx: HtmlRenderCtx) -> Utf8String {
+  init = push_blks_rev([], blocks);
+  loop {
+    initial stk = init;
+    initial .out = "";
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, task) -> match task {
+        #html(s) -> {
+          out' = out ++ s;
+          stk' = rest;
+        },
+        #blk(b) -> match b {
+          #heading(h) -> {
+            lv = if h.level < 1 then 1 else if h.level > 6 then 6 else h.level;
+            tag = dec_str(lv);
+            out' = out ++ "<h" ++ tag ++ ">" ++ render_inlines_html(h.text, ctx) ++ "</h" ++ tag ++ ">\n";
+            stk' = rest;
+          },
+          #paragraph(inls) -> {
+            out' = out ++ "<p>" ++ render_inlines_html(inls, ctx) ++ "</p>\n";
+            stk' = rest;
+          },
+          #codeBlock(cb) -> {
+            out' = out ++ render_code_block_html(cb.lang, cb.flags, cb.code, ctx.mode);
+            stk' = rest;
+          },
+          #mathBlock(lx) -> {
+            out' = out ++ "<div class=\"math-block\">" ++ render_latex_to_mathml(lx, true) ++ "</div>\n";
+            stk' = rest;
+          },
+          #list(ls) -> {
+            open_tag = if ls.ordered {
+              if ls.start == 1 then "<ol>\n" else "<ol start=\"" ++ dec_str(ls.start) ++ "\">\n"
+            } else { "<ul>\n" };
+            close_tag = if ls.ordered then "</ol>\n" else "</ul>\n";
+            s1 = rest.push(#html(close_tag));
+            s2 = loop {
+              initial k = ls.items.len - 1;
+              initial .s = s1;
+              while k >= 0;
+              item_blks = ls.items[k] else #outOfBounds -> [];
+              s' = push_blks_rev(s.push(#html("</li>\n")), item_blks).push(#html("<li>"));
+              k' = k - 1;
+            }.s;
+            out' = out ++ open_tag;
+            stk' = s2;
+          },
+          #blockQuote(inner) -> {
+            out' = out ++ "<blockquote>\n";
+            stk' = push_blks_rev(rest.push(#html("</blockquote>\n")), inner);
+          },
+          #table(tb) -> {
+            out' = out ++ render_table_html(tb.headers, tb.alignments, tb.rows, ctx);
+            stk' = rest;
+          },
+          #thematicBreak -> {
+            out' = out ++ "<hr/>\n";
+            stk' = rest;
+          },
+        },
+      },
+    };
+  }.out
+}
+
+/// Pushes [blocks] in reverse order onto [stk].
+local push_blks_rev(stk: [BlkRenderTask], blocks: [MdBlock]) -> [BlkRenderTask] = loop {
+  initial i = blocks.len - 1;
+  initial .s = stk;
+  while i >= 0;
+  s' = s.push(#blk(blocks[i] else #outOfBounds -> #thematicBreak));
+  i' = i - 1;
+}.s;
+
+/// Renders a code block with Zed formatting & syntax highlighting when `lang` is `"zed"` or empty.
+local render_code_block_html(
+  lang: Utf8String,
+  flags: [Utf8String],
+  code: Utf8String,
+  mode: SyntaxMode,
+) -> Utf8String {
+  is_zed = lang.byte_len == 0 || lang == "zed";
+  is_pseudo = loop i {
+    initial .hit = false;
+    while i < flags.len && !hit;
+    if (flags[i] else #outOfBounds -> "") == "pseudo" {
+      hit' = true;
+    };
+  }.hit;
+  if is_zed {
+    disp = if !is_pseudo && !str_contains(code, "✗") then format_zed_fence_code(code, mode) else code;
+    hl = highlight_zed_code(disp, mode);
+    "<pre class=\"code-block lang-zed\"><code>" ++ hl ++ "</code></pre>\n"
+  } else {
+    "<pre class=\"code-block lang-"
+      ++ xml_escape(lang)
+      ++ "\"><code>"
+      ++ xml_escape(code)
+      ++ "</code></pre>\n"
+  }
+}
+
+/// Renders a GFM Markdown table to HTML.
+local render_table_html(
+  headers: [[MdInline]],
+  alignments: [TableAlign],
+  rows: [[[MdInline]]],
+  ctx: HtmlRenderCtx,
+) -> Utf8String {
+  h_cells = loop i {
+    initial .acc = "<table><thead><tr>";
+    while i < headers.len;
+    al = alignments[i] else #outOfBounds -> #alignNone;
+    cell = headers[i] else #outOfBounds -> [];
+    acc' = acc ++ open_cell_tag("th", al) ++ render_inlines_html(cell, ctx) ++ "</th>";
+  }.acc;
+  empty_inls: [MdInline] = [];
+  empty_row: [[MdInline]] = [];
+  body = loop ri {
+    initial .acc = h_cells ++ "</tr></thead><tbody>\n";
+    while ri < rows.len;
+    row: [[MdInline]] = rows[ri] else #outOfBounds -> empty_row;
+    r_html = loop ci {
+      initial .rc = "<tr>";
+      while ci < row.len;
+      al = alignments[ci] else #outOfBounds -> #alignNone;
+      cell: [MdInline] = row[ci] else #outOfBounds -> empty_inls;
+      rc' = rc ++ open_cell_tag("td", al) ++ render_inlines_html(cell, ctx) ++ "</td>";
+    }.rc;
+    acc' = acc ++ r_html ++ "</tr>\n";
+  }.acc;
+  body ++ "</tbody></table>\n"
+}
+
+/// Opens a `<th>` or `<td>` tag with optional alignment style.
+local open_cell_tag(tag: Utf8String, align: TableAlign) -> Utf8String = match align {
+  #alignNone -> "<" ++ tag ++ ">",
+  #alignLeft -> "<" ++ tag ++ " style=\"text-align:left\">",
+  #alignCenter -> "<" ++ tag ++ " style=\"text-align:center\">",
+  #alignRight -> "<" ++ tag ++ " style=\"text-align:right\">",
+};
+
+/// Renders a slice of [MdInline] nodes to HTML iteratively.
+///
+/// Mirrors `doc_site::render_html::render_inlines_html`.
+render_inlines_html(inlines: [MdInline], ctx: HtmlRenderCtx) -> Utf8String {
+  init = push_inls_rev([], inlines);
+  loop {
+    initial stk = init;
+    initial .out = "";
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, task) -> match task {
+        #html(s) -> {
+          out' = out ++ s;
+          stk' = rest;
+        },
+        #inl(node) -> match node {
+          #text(s) -> {
+            out' = out ++ xml_escape(s);
+            stk' = rest;
+          },
+          #code(s) -> {
+            out' = out ++ "<code>" ++ xml_escape(s) ++ "</code>";
+            stk' = rest;
+          },
+          #mathInline(lx) -> {
+            out' = out ++ render_latex_to_mathml(lx, false);
+            stk' = rest;
+          },
+          #emph(c) -> {
+            out' = out ++ "<em>";
+            stk' = push_inls_rev(rest.push(#html("</em>")), c);
+          },
+          #strong(c) -> {
+            out' = out ++ "<strong>";
+            stk' = push_inls_rev(rest.push(#html("</strong>")), c);
+          },
+          #strike(c) -> {
+            out' = out ++ "<del>";
+            stk' = push_inls_rev(rest.push(#html("</del>")), c);
+          },
+          #link(lk) -> {
+            safe = sanitize_link_url(lk.url);
+            out' = out ++ "<a href=\"" ++ xml_escape(safe) ++ "\">";
+            stk' = push_inls_rev(rest.push(#html("</a>")), lk.label);
+          },
+          #crossLink(cl) -> {
+            out' = out ++ render_cross_link_html(cl.label, cl.target, ctx);
+            stk' = rest;
+          },
+          #directive(d) -> {
+            out' = out ++ render_directive_html(d.tag, d.arg, ctx);
+            stk' = rest;
+          },
+          #softBreak -> {
+            out' = out ++ "\n";
+            stk' = rest;
+          },
+          #hardBreak -> {
+            out' = out ++ "<br/>\n";
+            stk' = rest;
+          },
+        },
+      },
+    };
+  }.out
+}
+
+/// Pushes [inlines] in reverse order onto [stk].
+local push_inls_rev(stk: [InlRenderTask], inlines: [MdInline]) -> [InlRenderTask] = loop {
+  initial i = inlines.len - 1;
+  initial .s = stk;
+  while i >= 0;
+  s' = s.push(#inl(inlines[i] else #outOfBounds -> #softBreak));
+  i' = i - 1;
+}.s;
+
+/// Renders a checked cross-link pill or anchor.
+local render_cross_link_html(label: Utf8String, target: Utf8String, ctx: HtmlRenderCtx) -> Utf8String {
+  match link_index_resolve(ctx.index, ctx.link_ctx, target) {
+    #linkParam(_, href) -> emit_chip_link("chip param-chip", href, label),
+    #linkTypeParam(_, href) -> emit_chip_link("chip tparam-chip", href, label),
+    #linkField(_, href) -> emit_chip_link("chip field-chip", href, label),
+    #linkAtom(_) -> "<span class=\"chip atom-pill\">" ++ xml_escape(label) ++ "</span>",
+    #linkItem(href, _) -> emit_chip_link("sym-link", href, label),
+    #linkModule(href) -> emit_chip_link("sym-link", href, label),
+    #linkUnresolved(_) -> "<span class=\"unresolved-link\" title=\"unresolved symbol\">"
+      ++ xml_escape(label)
+      ++ "</span>",
+  }
+}
+
+/// Formats an `<a class="...">` link element.
+local emit_chip_link(cls: Utf8String, href: Utf8String, label: Utf8String) -> Utf8String = "<a class=\""
+  ++ cls
+  ++ "\" href=\""
+  ++ xml_escape(href)
+  ++ "\">"
+  ++ xml_escape(label)
+  ++ "</a>";
+
+/// Renders a legacy `{@link}`, `{@sig}`, `{@type}`, or `{@eval}` inline directive.
+local render_directive_html(tag: Utf8String, arg: Utf8String, ctx: HtmlRenderCtx) -> Utf8String {
+  if tag == "link" { render_cross_link_html(arg, arg, ctx) } else if tag == "sig" || tag == "type" {
+    sig = match link_index_lookup_signature(ctx.index, ctx.link_ctx, arg) { #none -> arg, s -> s };
+    "<code class=\"inline-sig\">" ++ highlight_zed_code(sig, ctx.mode) ++ "</code>"
+  } else if tag == "eval" { "<code class=\"inline-eval\">" ++ xml_escape(arg) ++ "</code>" } else {
+    "<code>" ++ xml_escape(arg) ++ "</code>"
+  }
+}
+
+/// Returns a safe HTML `href` value, blocking XSS schemes (`javascript:`, `vbscript:`, `data:`, `//`).
+///
+/// Mirrors `doc_site::render_html::sanitize_link_url`.
+sanitize_link_url(raw: Utf8String) -> Utf8String {
+  trimmed = str_trim(raw);
+  if is_safe_link_url(trimmed) then trimmed else "#"
+}
+
+/// Validates [raw] URL against XSS scheme/control-byte obfuscation rules.
+local is_safe_link_url(raw: Utf8String) -> bool {
+  bs = raw.bytes();
+  cleaned = loop i {
+    initial .acc = "";
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    if !is_ascii_ws(b) && b >= 32 && b != 127 {
+      acc' = acc ++ bytes_slice_str(bs, i, i + 1);
+    };
+  }.acc;
+  if cleaned.byte_len == 0 || str_starts_with(cleaned, "//") { false } else if str_starts_with(cleaned, "#")
+    || str_starts_with(cleaned, "/")
+    || str_starts_with(cleaned, "./")
+    || str_starts_with(cleaned, "../") { true } else {
+    lower = str_to_lower_ascii(cleaned);
+    if str_starts_with(lower, "https://")
+      || str_starts_with(lower, "http://")
+      || str_starts_with(lower, "mailto:") { true } else {
+      lb = lower.bytes();
+      stop = loop i {
+        initial .p = lb.len;
+        while i < lb.len && p == lb.len;
+        b = lb[i] else #outOfBounds -> 0;
+        if b == 47 || b == 63 || b == 35 {
+          p' = i;
+        };
+      }.p;
+      prefix = bytes_slice_str(lb, 0, stop);
+      !str_contains(prefix, ":")
+    }
+  }
+}

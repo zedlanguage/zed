@@ -1,0 +1,498 @@
+//! Structured `ZedDoc` comment parser (`R9-04c` `ZedDoc`).
+//!
+//! Splits CommonMark documentation blocks into summary, extended body, recognized structured sections
+//! (`## Type Params`, `## Params`, `## Fields`, `## Variants`, `## Returns`, `## Fails`, `## Invariants`,
+//! `## Laws`, `## Examples`, `## Notes`), code fences, legacy `{@...}` directives, and `[sym]` cross-links.
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/parse_doc.rs
+
+import driver.doc_site.markdown.{parse_commonmark};
+
+import driver.doc_site.markdown_ops.{MdBlock};
+
+import driver.doc_site.md_inline.{MdInline, inlines_plain_text, parse_inlines};
+
+import driver.s1_core.text.{
+  str_find_sub_from,
+  str_join,
+  str_slice_byte,
+  str_split_once,
+  str_strip_prefix,
+  str_to_lower_ascii,
+  str_trim,
+  str_trim_start,
+};
+
+/// Extracted struct or interface field metadata shared with `doc_site.extract`.
+///
+/// Mirrors `doc_site::extract::DocField`.
+struct DocField {
+  name: Utf8String,
+  ty: Utf8String,
+  default: Utf8String | #none,
+  is_local: bool,
+  doc_lines: [Utf8String],
+}
+
+/// One structured bullet definition `- [name]: description`.
+///
+/// Mirrors `doc_site::parse_doc::DocEntry`.
+struct DocEntry { name: Utf8String, description: [MdInline], extra_blocks: [MdBlock] }
+
+/// Legacy inline directive `{@link sym}` / `{@sig sym}` / `{@type T}` / `{@source sym}` / `{@eval expr}`.
+///
+/// Mirrors `doc_site::parse_doc::DocDirective`.
+struct DocDirective { tag: Utf8String, arg: Utf8String }
+
+/// Extracted fenced code block from a `ZedDoc` comment.
+///
+/// Mirrors `doc_site::parse_doc::CodeFenceSpec`.
+struct CodeFenceSpec { lang: Utf8String, flags: [Utf8String], code: Utf8String }
+
+/// Returns `true` when [f] defaults to or explicitly specifies Zed.
+fence_is_zed(f: CodeFenceSpec) -> bool = f.lang.byte_len == 0 || f.lang == "zed";
+
+/// Returns `true` when [f] carries modifier flag [flag].
+local fence_has_flag(f: CodeFenceSpec, flag: Utf8String) -> bool = loop i {
+  initial .hit = false;
+  while i < f.flags.len && !hit;
+  if (f.flags[i] else #outOfBounds -> "") == flag {
+    hit' = true;
+  };
+}.hit;
+
+/// Returns `true` when [f] is marked `pseudo`.
+fence_is_pseudo(f: CodeFenceSpec) -> bool = fence_has_flag(f, "pseudo");
+
+/// Returns `true` when [f] is marked `no-run`.
+fence_is_no_run(f: CodeFenceSpec) -> bool = fence_has_flag(f, "no-run");
+
+/// Recognized structured sections in a `ZedDoc` comment.
+///
+/// Mirrors `doc_site::parse_doc::DocSections`.
+struct DocSections {
+  type_params: [DocEntry],
+  params: [DocEntry],
+  fields: [DocEntry],
+  variants: [DocEntry],
+  returns: [MdBlock],
+  fails: [DocEntry],
+  invariants: [MdBlock],
+  laws: [MdBlock],
+  examples: [MdBlock],
+  notes: [MdBlock],
+}
+
+/// Empty [DocSections].
+doc_sections_empty() -> DocSections = DocSections(
+  type_params: [],
+  params: [],
+  fields: [],
+  variants: [],
+  returns: [],
+  fails: [],
+  invariants: [],
+  laws: [],
+  examples: [],
+  notes: [],
+);
+
+/// Complete parsed representation of a declaration or module `ZedDoc` comment.
+///
+/// Mirrors `doc_site::parse_doc::ParsedDoc`.
+struct ParsedDoc {
+  summary: [MdInline],
+  summary_text: Utf8String,
+  body: [MdBlock],
+  sections: DocSections,
+  code_fences: [CodeFenceSpec],
+  directives: [DocDirective],
+  unclosed_directives: [Utf8String],
+  cross_links: [Utf8String],
+}
+
+/// Empty [ParsedDoc].
+parsed_doc_empty() -> ParsedDoc = ParsedDoc(
+  summary: [],
+  summary_text: "",
+  body: [],
+  sections: doc_sections_empty(),
+  code_fences: [],
+  directives: [],
+  unclosed_directives: [],
+  cross_links: [],
+);
+
+/// Recognized level-2 `## Section` category.
+local type SectionKind = #secTypeParams
+  | #secParams
+  | #secFields
+  | #secVariants
+  | #secReturns
+  | #secFails
+  | #secInvariants
+  | #secLaws
+  | #secExamples
+  | #secNotes;
+
+/// Classifies a level-2 heading title into [SectionKind] or `#none`.
+local classify_section(title: Utf8String) -> SectionKind | #none = match str_to_lower_ascii(str_trim(title)) {
+  "type params" -> #secTypeParams,
+  "type parameters" -> #secTypeParams,
+  "params" -> #secParams,
+  "parameters" -> #secParams,
+  "fields" -> #secFields,
+  "variants" -> #secVariants,
+  "returns" -> #secReturns,
+  "return" -> #secReturns,
+  "fails" -> #secFails,
+  "errors" -> #secFails,
+  "invariants" -> #secInvariants,
+  "invariant" -> #secInvariants,
+  "laws" -> #secLaws,
+  "law" -> #secLaws,
+  "example" -> #secExamples,
+  "examples" -> #secExamples,
+  "notes" -> #secNotes,
+  "note" -> #secNotes,
+  _ -> #none,
+};
+
+/// Parses raw doc comment lines (with leading `///`/`//!` already stripped) into a structured [ParsedDoc].
+///
+/// Mirrors `doc_site::parse_doc::parse_zed_doc`.
+parse_zed_doc(lines: [Utf8String]) -> ParsedDoc {
+  if lines.len == 0 { parsed_doc_empty() } else {
+    joined = str_join(lines, "\n");
+    blocks = parse_commonmark(joined);
+    doc0 = collect_block_metadata(blocks, parsed_doc_empty());
+    st = loop i {
+      initial .doc = doc0;
+      initial active: SectionKind | #none = #none;
+      while i < blocks.len;
+      blk = blocks[i] else #outOfBounds -> #thematicBreak;
+      new_sec: SectionKind | #none = match blk {
+        #heading(h) -> if h.level == 2 then classify_section(h.plain) else #none,
+        _ -> #none,
+      };
+      match new_sec {
+        #none -> match active {
+          #none -> match blk {
+            #paragraph(inls) -> if doc.summary.len == 0 && doc.body.len == 0 {
+              doc' = doc with { summary = inls, summary_text = inlines_plain_text(inls) };
+            } else {
+              doc' = doc with { body = doc.body.push(blk) };
+            },
+            _ -> {
+              doc' = doc with { body = doc.body.push(blk) };
+            },
+          },
+          sec -> {
+            doc' = doc with { sections = push_section_block(doc.sections, sec, blk) };
+          },
+        },
+        sec -> {
+          active' = sec;
+        },
+      };
+    };
+    st.doc
+  }
+}
+
+/// Merges inline `///` docs attached to struct/interface fields into `doc.sections.fields` and appends their
+/// fences/directives/links for checking.
+///
+/// Mirrors `doc_site::parse_doc::merge_inline_field_docs`.
+merge_inline_field_docs(doc0: ParsedDoc, fields: [DocField]) -> ParsedDoc {
+  def_e = DocEntry(name: "", description: [], extra_blocks: []);
+  existing0 = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < doc0.sections.fields.len;
+    s' = s.insert((doc0.sections.fields[i] else #outOfBounds -> def_e).name);
+  }.s;
+  def_f = DocField(name: "", ty: "", default: #none, is_local: false, doc_lines: []);
+  st = loop i {
+    initial .doc = doc0;
+    initial .existing = existing0;
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> def_f;
+    if f.doc_lines.len > 0 {
+      parsed = parse_zed_doc(f.doc_lines);
+      d1 = doc with {
+        code_fences = doc.code_fences.concat(parsed.code_fences),
+        directives = doc.directives.concat(parsed.directives),
+        unclosed_directives = doc.unclosed_directives.concat(parsed.unclosed_directives),
+        cross_links = doc.cross_links.concat(parsed.cross_links),
+      };
+      if existing.contains(f.name) {
+        doc' = d1;
+      } else {
+        ent = DocEntry(name: f.name, description: parsed.summary, extra_blocks: parsed.body);
+        doc' = d1 with { sections = d1.sections with { fields = d1.sections.fields.push(ent) } };
+        existing' = existing.insert(f.name);
+      };
+    };
+  };
+  st.doc
+}
+
+/// Routes [blk] into the active [DocSections] slot.
+local push_section_block(sec: DocSections, kind: SectionKind, blk: MdBlock) -> DocSections = match kind {
+  #secTypeParams -> sec with { type_params = extract_entries_into(sec.type_params, blk) },
+  #secParams -> sec with { params = extract_entries_into(sec.params, blk) },
+  #secFields -> sec with { fields = extract_entries_into(sec.fields, blk) },
+  #secVariants -> sec with { variants = extract_entries_into(sec.variants, blk) },
+  #secFails -> sec with { fails = extract_entries_into(sec.fails, blk) },
+  #secReturns -> sec with { returns = sec.returns.push(blk) },
+  #secInvariants -> sec with { invariants = sec.invariants.push(blk) },
+  #secLaws -> sec with { laws = sec.laws.push(blk) },
+  #secExamples -> sec with { examples = sec.examples.push(blk) },
+  #secNotes -> sec with { notes = sec.notes.push(blk) },
+};
+
+/// Extracts bullet entries from a `#list` block into [dst].
+local extract_entries_into(dst: [DocEntry], blk: MdBlock) -> [DocEntry] = match blk {
+  #list(ls) -> {
+    empty_blks: [MdBlock] = [];
+    loop i {
+      initial .out = dst;
+      while i < ls.items.len;
+      item_blks: [MdBlock] = ls.items[i] else #outOfBounds -> empty_blks;
+      out' = match parse_bullet_entry(item_blks) { #none -> out, ent -> out.push(ent) };
+    }.out
+  },
+  _ -> dst,
+};
+
+/// Parses `- [name]: desc`, ``- `name`: desc``, or `- name: desc` into a [DocEntry].
+local parse_bullet_entry(blocks: [MdBlock]) -> DocEntry | #none {
+  if blocks.len == 0 { #none } else {
+    first = blocks[0] else #outOfBounds -> #thematicBreak;
+    extra = blocks.slice(1, blocks.len);
+    match first {
+      #paragraph(inlines) -> if inlines.len == 0 { #none } else {
+        head = inlines[0] else #outOfBounds -> #softBreak;
+        rest = inlines.slice(1, inlines.len);
+        match head {
+          #crossLink(cl) -> DocEntry(
+            name: cl.target,
+            description: strip_leading_colon(rest),
+            extra_blocks: extra,
+          ),
+          #code(c) -> DocEntry(
+            name: str_trim(c),
+            description: strip_leading_colon(rest),
+            extra_blocks: extra,
+          ),
+          _ -> match str_split_once(inlines_plain_text(inlines), ":") {
+            #none -> #none,
+            (lhs, rhs) -> {
+              nm = trim_entry_name(str_trim(lhs));
+              if nm.byte_len == 0 then #none else DocEntry(
+                name: nm,
+                description: parse_inlines(str_trim(rhs)),
+                extra_blocks: extra,
+              )
+            },
+          },
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Trims surrounding `[`, `]`, and `` ` `` delimiters from an unparsed bullet name.
+local trim_entry_name(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  lo = loop {
+    initial .i = 0;
+    while i < bs.len
+      && ((bs[i] else #outOfBounds -> 0) == 91
+        || (bs[i] else #outOfBounds -> 0) == 93
+        || (bs[i] else #outOfBounds -> 0) == 96);
+    i' = i + 1;
+  }.i;
+  hi = loop {
+    initial .j = bs.len;
+    while j > lo
+      && ((bs[j - 1] else #outOfBounds -> 0) == 91
+        || (bs[j - 1] else #outOfBounds -> 0) == 93
+        || (bs[j - 1] else #outOfBounds -> 0) == 96);
+    j' = j - 1;
+  }.j;
+  str_slice_byte(s, lo, hi)
+}
+
+/// Strips leading `:` or `-` separator from the first `#text` inline in [inlines].
+local strip_leading_colon(inlines: [MdInline]) -> [MdInline] {
+  if inlines.len == 0 { inlines } else {
+    match inlines[0] {
+      #text(t) -> {
+        tr = str_trim_start(t);
+        after0 = match str_strip_prefix(tr, ":") {
+          #none -> match str_strip_prefix(tr, "-") { #none -> tr, r -> r },
+          r -> r,
+        };
+        after = str_trim_start(after0);
+        if after.byte_len == 0 { inlines.slice(1, inlines.len) } else {
+          inlines.set(0, #text(after)) else #outOfBounds -> []
+        }
+      },
+      _ -> inlines,
+    }
+  }
+}
+
+/// Iteratively collects all code fences, `{@...}` directives, unclosed directives, and `[sym]` cross-links.
+local collect_block_metadata(blocks: [MdBlock], doc0: ParsedDoc) -> ParsedDoc {
+  init_stk: [[MdBlock]] = [blocks];
+  empty_blks: [MdBlock] = [];
+  empty_inls: [MdInline] = [];
+  empty_row: [[MdInline]] = [];
+  empty_ints: [int] = [];
+  loop {
+    initial stk = init_stk;
+    initial cur_idx: [int] = [0];
+    initial .doc = doc0;
+    while stk.len > 0;
+    top = stk.len - 1;
+    sl: [MdBlock] = stk[top] else #outOfBounds -> empty_blks;
+    i = cur_idx[top] else #outOfBounds -> 0;
+    if i >= sl.len {
+      stk' = stk.slice(0, top);
+      cur_idx' = cur_idx.slice(0, top);
+    } else {
+      blk = sl[i] else #outOfBounds -> #thematicBreak;
+      ci1: [int] = if top >= 0 && top < cur_idx.len then (cur_idx.set(top, i + 1)
+        else #outOfBounds -> empty_ints) else cur_idx;
+      match blk {
+        #heading(h) -> {
+          doc' = collect_inline_metadata(h.text, doc);
+          cur_idx' = ci1;
+        },
+        #paragraph(inls) -> {
+          doc' = collect_inline_metadata(inls, doc);
+          cur_idx' = ci1;
+        },
+        #codeBlock(cb) -> {
+          doc' = doc with {
+            code_fences = doc.code_fences.push(CodeFenceSpec(lang: cb.lang, flags: cb.flags, code: cb.code)),
+          };
+          cur_idx' = ci1;
+        },
+        #list(ls) -> {
+          (s2, c2) = push_block_lists_rev(stk, ci1, ls.items);
+          stk' = s2;
+          cur_idx' = c2;
+        },
+        #blockQuote(inner) -> {
+          stk' = stk.push(inner);
+          cur_idx' = ci1.push(0);
+        },
+        #table(tb) -> {
+          d1 = loop hi {
+            initial .d = doc;
+            while hi < tb.headers.len;
+            d' = collect_inline_metadata(tb.headers[hi] else #outOfBounds -> empty_inls, d);
+          }.d;
+          d2 = loop ri {
+            initial .d = d1;
+            while ri < tb.rows.len;
+            row: [[MdInline]] = tb.rows[ri] else #outOfBounds -> empty_row;
+            d' = loop ci {
+              initial .dr = d;
+              while ci < row.len;
+              dr' = collect_inline_metadata(row[ci] else #outOfBounds -> empty_inls, dr);
+            }.dr;
+          }.d;
+          doc' = d2;
+          cur_idx' = ci1;
+        },
+        _ -> {
+          cur_idx' = ci1;
+        },
+      };
+    };
+  }.doc
+}
+
+/// Pushes child block arrays in reverse order onto `(stk, cur_idx)` so traversal stays in document order.
+local push_block_lists_rev(stk0: [[MdBlock]], ci0: [int], lists: [[MdBlock]]) -> ([[MdBlock]], [int]) {
+  empty_blks: [MdBlock] = [];
+  st = loop {
+    initial k = lists.len - 1;
+    initial .s = stk0;
+    initial .c = ci0;
+    while k >= 0;
+    s' = s.push(lists[k] else #outOfBounds -> empty_blks);
+    c' = c.push(0);
+    k' = k - 1;
+  };
+  (st.s, st.c)
+}
+
+/// Iteratively collects directives, unclosed `{@` snippets, and cross-link targets from [inlines].
+local collect_inline_metadata(inlines: [MdInline], doc0: ParsedDoc) -> ParsedDoc {
+  init_stk: [[MdInline]] = [inlines];
+  empty_inls: [MdInline] = [];
+  empty_ints: [int] = [];
+  loop {
+    initial stk = init_stk;
+    initial cur_idx: [int] = [0];
+    initial .doc = doc0;
+    while stk.len > 0;
+    top = stk.len - 1;
+    sl: [MdInline] = stk[top] else #outOfBounds -> empty_inls;
+    i = cur_idx[top] else #outOfBounds -> 0;
+    if i >= sl.len {
+      stk' = stk.slice(0, top);
+      cur_idx' = cur_idx.slice(0, top);
+    } else {
+      node = sl[i] else #outOfBounds -> #softBreak;
+      ci1: [int] = if top >= 0 && top < cur_idx.len then (cur_idx.set(top, i + 1)
+        else #outOfBounds -> empty_ints) else cur_idx;
+      match node {
+        #text(s) -> {
+          pos = str_find_sub_from(s, "{@", 0);
+          if pos >= 0 {
+            doc' = doc with {
+              unclosed_directives = doc.unclosed_directives.push(
+                str_trim(str_slice_byte(s, pos, s.byte_len)),
+              ),
+            };
+          };
+          cur_idx' = ci1;
+        },
+        #emph(c) -> {
+          stk' = stk.push(c);
+          cur_idx' = ci1.push(0);
+        },
+        #strong(c) -> {
+          stk' = stk.push(c);
+          cur_idx' = ci1.push(0);
+        },
+        #strike(c) -> {
+          stk' = stk.push(c);
+          cur_idx' = ci1.push(0);
+        },
+        #link(lk) -> {
+          stk' = stk.push(lk.label);
+          cur_idx' = ci1.push(0);
+        },
+        #crossLink(cl) -> {
+          doc' = doc with { cross_links = doc.cross_links.push(cl.target) };
+          cur_idx' = ci1;
+        },
+        #directive(d) -> {
+          doc' = doc with { directives = doc.directives.push(DocDirective(tag: d.tag, arg: d.arg)) };
+          cur_idx' = ci1;
+        },
+        _ -> {
+          cur_idx' = ci1;
+        },
+      };
+    };
+  }.doc
+}

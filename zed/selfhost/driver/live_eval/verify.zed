@@ -1,0 +1,378 @@
+//! Mandatory pre-splice verification, capability-grant containment, security isolation, and verified ZIR
+//! artifact construction (`design/05-08` Rule 3).
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/verify.rs
+
+import driver.ddg_emit.{emit_module_ddg_ranks};
+
+import driver.live_eval.cap.{EvalCap, LiveEvalError, eval_cap_validate};
+
+import driver.live_eval.sig_hash.{compute_entry_sig_hash};
+
+import driver.live_eval.types.{VerifiedZirArtifact, unwrap_live_binary_envelope};
+
+import driver.s1_core.sort.{sort_dedup_strs};
+
+import driver.s1_core.text.{dec_str, str_starts_with};
+
+import driver.s1_core.types.{InputTaint, input_taint_max, prelude_mangle_prefix};
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import verify.trace_order.{verify_trace_order_cert};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.codec_bin.{decode_binary};
+
+import driver.live_eval.verify_norm.{module_has_cryptosafe_marker, normalize_par_bool_ddg_ranks};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.validate.{validate_module};
+
+/// Verifies an externally constructed, `mix`-specialized, or runtime-assembled [ZirModule] fail-closed before
+/// interpretation or W^X splicing.
+///
+/// Mirrors `live_eval::verify::build_external_artifact`.
+build_external_artifact(
+  cap: EvalCap,
+  module: ZirModule,
+  rc_plan_opt: #none | #some(ModuleRcPlan),
+  cert_opt: #none | #some(TraceOrderCert),
+  interner: StringInterner,
+  entry_opt: #none | #some(FuncId),
+  source_taint: InputTaint,
+) -> #ok(VerifiedZirArtifact) | #err(LiveEvalError) = build_external_artifact_inner(
+  cap,
+  module,
+  rc_plan_opt,
+  cert_opt,
+  interner,
+  entry_opt,
+  source_taint,
+  false,
+);
+
+/// Internal builder preserving envelope security metadata across binary decode round-trips.
+local build_external_artifact_inner(
+  cap: EvalCap,
+  module0: ZirModule,
+  rc_plan_opt: #none | #some(ModuleRcPlan),
+  cert_opt: #none | #some(TraceOrderCert),
+  interner: StringInterner,
+  entry_opt: #none | #some(FuncId),
+  source_taint: InputTaint,
+  envelope_uses_secret: bool,
+) -> #ok(VerifiedZirArtifact) | #err(LiveEvalError) = match eval_cap_validate(cap, cap.max_limits) {
+  #err(e) -> #err(e),
+  #ok -> match validate_module(module0) {
+    #err(_) -> #err(#invalidZir("validate_module failed")),
+    #ok -> {
+      plan_res: #ok(ModuleRcPlan) | #err(LiveEvalError) = match rc_plan_opt {
+        #some(p) -> #ok(p),
+        #none -> match plan_module_rc(module0) {
+          #err(_) -> #err(#invalidZir("plan_module_rc failed")),
+          #ok(p) -> #ok(p),
+        },
+      };
+      match plan_res {
+        #err(e) -> #err(e),
+        #ok(plan) -> {
+          mod_cert_res: #ok((ZirModule, TraceOrderCert)) | #err(LiveEvalError) = match cert_opt {
+            #some(c) -> #ok((module0, c)),
+            #none -> match emit_module_ddg_ranks(module0, interner) {
+              #err(_) -> #err(#invalidZir("emit_module_ddg_ranks failed")),
+              #ok(em) -> normalize_par_bool_ddg_ranks(em.module, em.cert, interner),
+            },
+          };
+          match mod_cert_res {
+            #err(e) -> #err(e),
+            #ok(mc) -> {
+              (module, cert) = mc;
+              fid_res: #ok(FuncId) | #err(LiveEvalError) = match entry_opt {
+                #some(f) -> if f >= 0 && f < module.funcs.len then #ok(f) else #err(
+                  #invalidZir("entry function f" ++ dec_str(f) ++ " out of bounds"),
+                ),
+                #none -> select_entry_func(module, interner, #none),
+              };
+              match fid_res {
+                #err(e) -> #err(e),
+                #ok(fid) -> {
+                  uses_secret = envelope_uses_secret || module_has_cryptosafe_marker(module);
+                  eff_taint = input_taint_max(cap.source_taint, source_taint);
+                  finalize_verified_artifact(cap, module, plan, cert, interner, fid, uses_secret, eff_taint)
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  },
+};
+
+/// Decodes an authenticated `ZEDLIVE` binary envelope and verifies it fail-closed.
+///
+/// Mirrors `live_eval::verify::build_binary_artifact`.
+build_binary_artifact(
+  cap: EvalCap,
+  bytes: [int],
+  interner0: StringInterner,
+  cert_opt: #none | #some(TraceOrderCert),
+  source_taint: InputTaint,
+) -> #ok(VerifiedZirArtifact) | #err(LiveEvalError) = match unwrap_live_binary_envelope(bytes) {
+  #err(e) -> #err(e),
+  #ok(env) -> match decode_binary(env.raw_zir, interner0) {
+    #err(_) -> #err(#invalidZir("binary ZIR decode failed")),
+    (interner1, module) -> build_external_artifact_inner(
+      cap,
+      module,
+      #none,
+      cert_opt,
+      interner1,
+      #none,
+      input_taint_max(source_taint, env.taint),
+      env.uses_secret,
+    ),
+  },
+};
+
+/// Re-verifies a [VerifiedZirArtifact] against [cap] (`validate_module`, `verify_rc_balance`,
+/// `verify_trace_order_cert`, port grant containment, and taint/secret isolation).
+///
+/// Mirrors `live_eval::verify::reverify_artifact_for_cap`.
+reverify_artifact_for_cap(cap: EvalCap, artifact: VerifiedZirArtifact) -> #ok
+  | #err(LiveEvalError) = match eval_cap_validate(cap, cap.max_limits) {
+  #err(e) -> #err(e),
+  #ok -> match verify_module_invariants(
+    cap,
+    artifact.module,
+    artifact.rc_plan,
+    artifact.trace_order_cert,
+    artifact.interner,
+    artifact.uses_secret_or_cryptosafe,
+    artifact.source_taint,
+  ) {
+    #err(e) -> #err(e),
+    #ok(res) -> {
+      (actual_alpha, used_ports) = res;
+      if !digest_eq(actual_alpha, artifact.alpha_hash) {
+        #err(#invalidZir("artifact alpha_hash does not match canonical ZIR digest"))
+      } else if used_ports != artifact.used_ports { #err(#invalidZir("artifact used_ports mismatch")) } else {
+        #ok
+      }
+    },
+  },
+};
+
+/// Consolidates verified ZIR, RC plan, cert, entry metadata, and security flags into a [VerifiedZirArtifact].
+local finalize_verified_artifact(
+  cap: EvalCap,
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  cert: TraceOrderCert,
+  interner: StringInterner,
+  entry_func: FuncId,
+  uses_secret: bool,
+  source_taint: InputTaint,
+) -> #ok(VerifiedZirArtifact) | #err(LiveEvalError) = match verify_module_invariants(
+  cap,
+  module,
+  rc_plan,
+  cert,
+  interner,
+  uses_secret,
+  source_taint,
+) {
+  #err(e) -> #err(e),
+  #ok(res) -> {
+    (alpha_hash, used_ports) = res;
+    if entry_func < 0 || entry_func >= module.funcs.len {
+      #err(#invalidZir("missing entry function f" ++ dec_str(entry_func)))
+    } else {
+      def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+      def_r = Region(kind: #function, params: [], nodes: [], results: []);
+      fdef = module.funcs[entry_func] else #outOfBounds -> def_f;
+      entry_name = match interner_resolve(interner, fdef.name) { #none -> "<anon>", s -> s };
+      param_count = if fdef.body >= 0 && fdef.body < module.regions.len {
+        (module.regions[fdef.body] else #outOfBounds -> def_r).params.len
+      } else { 0 };
+      sig_hash = compute_entry_sig_hash(module, entry_func, used_ports, uses_secret, interner);
+      #ok(
+        VerifiedZirArtifact(
+          module:,
+          rc_plan:,
+          trace_order_cert: cert,
+          interner:,
+          entry_func:,
+          entry_name:,
+          param_count:,
+          sig_hash:,
+          alpha_hash:,
+          used_ports:,
+          uses_secret_or_cryptosafe: uses_secret,
+          source_taint:,
+        ),
+      )
+    }
+  },
+};
+
+/// Enforces `validate_module`, security/port containment, `verify_rc_balance`, `verify_trace_order_cert`, and
+/// `alpha_hash_module`.
+local verify_module_invariants(
+  cap: EvalCap,
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  cert: TraceOrderCert,
+  interner: StringInterner,
+  uses_secret: bool,
+  artifact_taint: InputTaint,
+) -> #ok((Digest, [Utf8String])) | #err(LiveEvalError) = match validate_module(module) {
+  #err(_) -> #err(#invalidZir("validate_module failed")),
+  #ok -> {
+    used_ports = collect_used_ports(module, interner);
+    match enforce_security_and_grants(cap, used_ports, uses_secret, artifact_taint) {
+      #err(e) -> #err(e),
+      #ok -> match verify_rc_balance(module, rc_plan) {
+        #err(_) -> #err(#invalidZir("verify_rc_balance failed")),
+        #ok -> match verify_trace_order_cert(module, cert, interner) {
+          #err(_) -> #err(#invalidZir("verify_trace_order_cert failed")),
+          #ok(_) -> match alpha_hash_module(module, interner) {
+            #err(_) -> #err(#invalidZir("alpha_hash_module failed")),
+            alpha -> #ok((alpha, used_ports)),
+          },
+        },
+      },
+    }
+  },
+};
+
+/// Enforces `#untrusted` / `#secret` isolation and port grant containment (`grants(Z) <= grants(cap)`).
+///
+/// Mirrors `live_eval::verify::enforce_security_and_grants`.
+enforce_security_and_grants(
+  cap: EvalCap,
+  used_ports: [Utf8String],
+  uses_secret: bool,
+  artifact_taint: InputTaint,
+) -> #ok | #err(LiveEvalError) {
+  eff = input_taint_max(cap.source_taint, artifact_taint);
+  if eff == #untrusted && uses_secret {
+    #err(#capDenied("#untrusted source/ZIR is forbidden from accessing #secret or @cryptosafe"))
+  } else if uses_secret && !cap.allow_secret_access {
+    #err(#capDenied("EvalCap does not authorize #secret or @cryptosafe execution"))
+  } else if eff == #untrusted && used_ports.len > 0 {
+    #err(#capDenied("#untrusted source/ZIR is forbidden from performing port I/O"))
+  } else {
+    missing = loop i {
+      initial .bad: Utf8String | #none = #none;
+      while i < used_ports.len && bad == #none;
+      p = used_ports[i] else #outOfBounds -> "";
+      if !cap.allowed_ports.contains(p) {
+        bad' = p;
+      };
+    }.bad;
+    match missing { #none -> #ok, p -> #err(#capDenied("port `" ++ p ++ "` is not granted by EvalCap")) }
+  }
+}
+
+/// Selects the callable entry function by explicit name, `module.entry`, `"main"`, or last non-prelude func.
+///
+/// Mirrors `live_eval::verify::select_entry_func`.
+select_entry_func(module: ZirModule, interner: StringInterner, entry_name: Utf8String | #none) -> #ok(FuncId)
+  | #err(LiveEvalError) {
+  def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+  match entry_name {
+    #none -> match module.entry {
+      #some(fid) -> if fid >= 0 && fid < module.funcs.len then #ok(fid) else find_fallback_entry(
+        module,
+        interner,
+      ),
+      #none -> find_fallback_entry(module, interner),
+    },
+    nm -> {
+      hit = loop i {
+        initial .found = -1;
+        while i < module.funcs.len && found < 0;
+        f = module.funcs[i] else #outOfBounds -> def_f;
+        if interner_resolve(interner, f.name) == nm {
+          found' = i;
+        };
+      }.found;
+      if hit < 0 then #err(#invalidZir("entry function `" ++ nm ++ "` not found in ZIR module")) else #ok(hit)
+    },
+  }
+}
+
+/// Finds `"main"` or the last non-prelude function in [module].
+local find_fallback_entry(module: ZirModule, interner: StringInterner) -> #ok(FuncId) | #err(LiveEvalError) {
+  def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+  main_hit = loop i {
+    initial .found = -1;
+    while i < module.funcs.len && found < 0;
+    f = module.funcs[i] else #outOfBounds -> def_f;
+    if interner_resolve(interner, f.name) == "main" {
+      found' = i;
+    };
+  }.found;
+  if main_hit >= 0 { #ok(main_hit) } else {
+    last_user = loop {
+      initial i = module.funcs.len - 1;
+      initial .found = -1;
+      while i >= 0 && found < 0;
+      f = module.funcs[i] else #outOfBounds -> def_f;
+      is_pre = match interner_resolve(interner, f.name) {
+        #none -> false,
+        nm -> str_starts_with(nm, prelude_mangle_prefix()),
+      };
+      if !is_pre {
+        found' = i;
+      };
+      i' = i - 1;
+    }.found;
+    if last_user >= 0 then #ok(last_user) else #err(
+      #invalidZir("ZIR module contains no callable entry function"),
+    )
+  }
+}
+
+/// Collects sorted deduplicated external port names referenced by `#portCall` nodes.
+collect_used_ports(module: ZirModule, interner: StringInterner) -> [Utf8String] {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  raw = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < module.nodes.len;
+    nd = module.nodes[i] else #outOfBounds -> def_n;
+    acc' = match nd.kind {
+      #portCall(port, _) -> {
+        nm = match interner_resolve(interner, port) { #none -> "port#" ++ dec_str(port.raw), s -> s };
+        acc.push(nm)
+      },
+      _ -> acc,
+    };
+  }.acc;
+  sort_dedup_strs(raw)
+}

@@ -1,0 +1,125 @@
+//! Cryptosafe marker inspection and `ParBool` DDG rank normalization helpers backing
+//! `driver.live_eval.verify`.
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/verify.rs
+
+import driver.live_eval.cap.{LiveEvalError};
+
+import intern.interner.{StringInterner};
+
+import verify.trace_order.{trace_order_new_cert};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.ddg_rank.{ValueDdgRank};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+/// Returns `true` when [module] carries `@cryptosafe` full-scan `ParBool`, `ParFork`, or padded `Theta`
+/// markers.
+///
+/// Mirrors `live_eval::verify::module_has_cryptosafe_marker`.
+module_has_cryptosafe_marker(module: ZirModule) -> bool {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  has_pb = loop i {
+    initial .hit = false;
+    while i < module.nodes.len && !hit;
+    nd = module.nodes[i] else #outOfBounds -> def_n;
+    is_fs = match nd.kind { #parBool(_, full_scan, _) -> full_scan, _ -> false };
+    if is_fs {
+      hit' = true;
+    };
+  }.hit;
+  has_pf = loop i {
+    initial .hit = false;
+    while i < module.par_fork_plans.len && !hit;
+    is_cs = match module.par_fork_plans[i] { #outOfBounds -> false, p -> p.cryptosafe };
+    if is_cs {
+      hit' = true;
+    };
+  }.hit;
+  has_th = loop i {
+    initial .hit = false;
+    while i < module.theta_plans.len && !hit;
+    is_pad = match module.theta_plans[i] {
+      #outOfBounds -> false,
+      p -> p.key_only_split.cryptosafe_padded_bound is not #none,
+    };
+    if is_pad {
+      hit' = true;
+    };
+  }.hit;
+  has_pb || has_pf || has_th || module.cryptosafe_funcs.len > 0
+}
+
+/// Normalizes `Tier2BranchInduced` ranks on `#parBool` branch values to `#tier1Static` and refreshes [cert].
+///
+/// Mirrors `live_eval::verify::normalize_par_bool_ddg_ranks`.
+normalize_par_bool_ddg_ranks(module: ZirModule, cert: TraceOrderCert, interner: StringInterner) -> #ok(
+  (ZirModule, TraceOrderCert),
+)
+  | #err(LiveEvalError) {
+  def_vd = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+  empty_ints: [int] = [];
+  def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  st = loop i {
+    initial .ranks: [ValueDdgRank] = [];
+    initial .changed = false;
+    while i < module.ddg_ranks.len;
+    (ranks', changed') = match module.ddg_ranks[i] {
+      #outOfBounds -> (ranks, changed),
+      ent -> if ent.edge_rank is #tier2BranchInduced {
+        is_pb = if ent.value >= 0 && ent.value < module.values.len {
+          vd = module.values[ent.value] else #outOfBounds -> def_vd;
+          in_pb = vd.region >= 0
+            && vd.region < module.regions.len
+            && (module.regions[vd.region] else #outOfBounds -> def_r).kind == #parBoolBranch;
+          from_pb = match vd.origin {
+            #nodeOutput(nid, _) -> if nid >= 0 && nid < module.nodes.len {
+              match (module.nodes[nid] else #outOfBounds -> def_n).kind {
+                #parBool(_, _, _) -> true,
+                _ -> false,
+              }
+            } else { false },
+            _ -> false,
+          };
+          in_pb || from_pb
+        } else { false };
+        if is_pb then (ranks.push(ent with { edge_rank = #tier1Static }), true) else (
+          ranks.push(ent),
+          changed,
+        )
+      } else { (ranks.push(ent), changed) },
+    };
+  };
+  if !st.changed { #ok((module, cert)) } else {
+    m2 = module with { ddg_ranks = st.ranks };
+    match alpha_hash_module(m2, interner) {
+      #err(_) -> #err(#invalidZir("alpha_hash_module failed after ParBool normalization")),
+      alpha -> {
+        c2 = trace_order_new_cert(
+          alpha,
+          cert.disjoint_witnesses,
+          cert.hyperplane_witnesses,
+          cert.termination_certs,
+        );
+        #ok((m2, c2))
+      },
+    }
+  }
+}

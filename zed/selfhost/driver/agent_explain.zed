@@ -1,0 +1,215 @@
+//! Offline diagnostic rule lookup (`zedc explain`) and non-mutating repair-plan projection
+//! (`zedc check --fix-plan [--max-safety <tier>] [--json]`) wired directly to `diag`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_explain.rs
+
+import diag.bag.{DiagBag, diag_bag_error_count, diag_bag_warning_count};
+
+import diag.diag_catalog.{all_rules, lookup_rule, render_all_rules_json};
+
+import diag.diag_catalog_types.{RuleExplain, rule_explain_render_json, rule_explain_render_plain};
+
+import diag.fix_plan.{
+  DiagnosticFixPlan,
+  fix_plan_from_diagnostics,
+  fix_plan_render_json,
+  fix_plan_render_plain,
+};
+
+import diag.model.{DiagCode, DiagDoc, diag_code_new, severity_as_str};
+
+import diag.repair.{RepairSafety, repair_safety_all, repair_safety_as_str, repair_safety_parse};
+
+import driver.s1_core.error.{DriverError, rt_err};
+
+import driver.s1_core.text.{dec_str, str_eq_ignore_ascii, str_join, str_pad_right, str_trim_end_nl};
+
+import span.source.{SourceMap};
+
+/// Looks up a single permanent diagnostic rule code offline (`O(log R)`) and renders it in plain text or
+/// deterministic RFC 8259 JSON.
+///
+/// Mirrors `agent_explain::explain_rule`.
+///
+/// ## Params
+/// - [rule_id]: Rule identifier (`E_DIV_BY_ZERO`, `all`, or `list`).
+/// - [json]: Emit RFC 8259 JSON when `true`, else concise plain text.
+///
+/// ## Returns
+/// Rendered rule explanation, or [DriverError] for unknown codes.
+explain_rule(rule_id: Utf8String, json: bool) -> #ok(Utf8String) | #err(DriverError) {
+  if str_eq_ignore_ascii(rule_id, "all") || str_eq_ignore_ascii(rule_id, "list") {
+    #ok(render_rule_catalog(json))
+  } else {
+    match lookup_rule(rule_id) {
+      #none -> #err(
+        rt_err(
+          "unknown diagnostic rule `"
+            ++ rule_id
+            ++ "`; run `zedc explain list` to inspect all "
+            ++ dec_str(all_rules().len)
+            ++ " rules",
+        ),
+      ),
+      rule -> #ok(
+        if json then rule_explain_render_json(rule) else str_trim_end_nl(rule_explain_render_plain(rule)),
+      ),
+    }
+  }
+}
+
+/// Renders the entire offline diagnostic rule catalog in plain text or JSON.
+///
+/// Mirrors `agent_explain::render_rule_catalog`.
+///
+/// ## Params
+/// - [json]: Emit JSON array when `true`, else tabular plain text.
+///
+/// ## Returns
+/// Rendered catalog string.
+render_rule_catalog(json: bool) -> Utf8String {
+  if json { render_all_rules_json() } else {
+    rules = all_rules();
+    hdr = "zedc diagnostic rules (" ++ dec_str(rules.len) ++ " rules):\n";
+    def_r = RuleExplain(
+      code: "",
+      title: "",
+      severity: #error,
+      summary: "",
+      spec_ref: "",
+      bad_example: "",
+      good_example: "",
+      typical_safety: #behaviorPreserving,
+    );
+    body = loop i {
+      initial .out = hdr;
+      while i < rules.len;
+      r = rules[i] else #outOfBounds -> def_r;
+      line = "  "
+        ++ str_pad_right(r.code, 32)
+        ++ " ["
+        ++ str_pad_right(severity_as_str(r.severity), 7)
+        ++ "] ("
+        ++ str_pad_right(repair_safety_as_str(r.typical_safety), 26)
+        ++ ") "
+        ++ r.title
+        ++ "\n";
+      out' = out ++ line;
+    }.out;
+    str_trim_end_nl(body)
+  }
+}
+
+/// Parses a CLI `--max-safety` tier string into [RepairSafety].
+///
+/// Mirrors `agent_explain::parse_max_safety`.
+///
+/// ## Params
+/// - [raw]: Safety tier name.
+///
+/// ## Returns
+/// Parsed [RepairSafety], or [DriverError] listing all valid tiers.
+parse_max_safety(raw: Utf8String) -> #ok(RepairSafety) | #err(DriverError) = match repair_safety_parse(raw) {
+  #none -> {
+    all = repair_safety_all();
+    names = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < all.len;
+      t = all[i] else #outOfBounds -> #formatOnly;
+      acc' = acc.push(repair_safety_as_str(t));
+    }.acc;
+    #err(rt_err("invalid repair safety tier `" ++ raw ++ "`; expected one of: " ++ str_join(names, ", ")))
+  },
+  tier -> #ok(tier),
+};
+
+/// Result of projecting a non-applying repair plan over a compiled unit or workspace.
+///
+/// Mirrors `agent_explain::FixPlanReport`.
+///
+/// ## Fields
+/// - [plan]: Projected non-mutating [DiagnosticFixPlan].
+/// - [error_count]: Number of error diagnostics observed.
+/// - [warning_count]: Number of warning diagnostics observed.
+/// - [rendered]: Rendered plain-text or JSON fix plan output.
+struct FixPlanReport { plan: DiagnosticFixPlan, error_count: int, warning_count: int, rendered: Utf8String }
+
+/// Projects a non-mutating [DiagnosticFixPlan] directly from a diagnostic bag and source map.
+///
+/// Mirrors `agent_explain::fix_plan_source` and `agent_explain::fix_plan_workspace`.
+///
+/// ## Params
+/// - [bag]: Diagnostic bag collected for the unit or workspace.
+/// - [sources]: Source map for rendering line/column spans.
+/// - [max_safety]: Maximum [RepairSafety] tier admitted into the plan.
+/// - [json]: Emit JSON when `true`, else plain text.
+///
+/// ## Returns
+/// Completed [FixPlanReport].
+fix_plan_from_bag(bag: DiagBag, sources: SourceMap, max_safety: RepairSafety, json: bool) -> FixPlanReport {
+  plan = fix_plan_from_diagnostics(bag.items, max_safety);
+  rendered = render_fix_plan(plan, sources, json);
+  FixPlanReport(
+    plan:,
+    error_count: diag_bag_error_count(bag),
+    warning_count: diag_bag_warning_count(bag),
+    rendered:,
+  )
+}
+
+/// Projects a non-mutating [DiagnosticFixPlan] directly from raw [DiagDoc] entries.
+///
+/// ## Params
+/// - [diags]: Diagnostic documents.
+/// - [sources]: Source map.
+/// - [max_safety]: Maximum safety tier.
+/// - [json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// Completed [FixPlanReport].
+fix_plan_from_docs(
+  diags: [DiagDoc],
+  sources: SourceMap,
+  max_safety: RepairSafety,
+  json: bool,
+) -> FixPlanReport {
+  plan = fix_plan_from_diagnostics(diags, max_safety);
+  st = loop i {
+    initial .errs = 0;
+    initial .warns = 0;
+    while i < diags.len;
+    d = diags[i]
+      else #outOfBounds -> DiagDoc(
+        code: diag_code_sentinel(),
+        severity: #note,
+        headline: "",
+        labels: [],
+        derivation: [],
+        notes: [],
+        repairs: [],
+        active_constraints: [],
+        target_blocker: #none,
+      );
+    if d.severity == #error {
+      errs' = errs + 1;
+    } else if d.severity == #warning {
+      warns' = warns + 1;
+    };
+  };
+  FixPlanReport(
+    plan:,
+    error_count: st.errs,
+    warning_count: st.warns,
+    rendered: render_fix_plan(plan, sources, json),
+  )
+}
+
+/// Sentinel empty diagnostic code for unreachable array-index fallbacks.
+local diag_code_sentinel() -> DiagCode = diag_code_new("");
+
+/// Renders [plan] in JSON or trimmed plain text.
+local render_fix_plan(plan: DiagnosticFixPlan, sources: SourceMap, json: bool) -> Utf8String {
+  if json { fix_plan_render_json(plan, sources) } else {
+    str_trim_end_nl(fix_plan_render_plain(plan, sources))
+  }
+}

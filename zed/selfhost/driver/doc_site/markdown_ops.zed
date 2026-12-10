@@ -1,0 +1,445 @@
+//! CommonMark block-element scanners (fenced code, display math, thematic breaks, ATX headings, blockquotes,
+//! GFM tables, lists, and paragraphs) backing `driver.doc_site.markdown`.
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/markdown.rs
+
+import driver.doc_site.md_inline.{MdInline, inlines_plain_text, parse_inlines};
+
+import driver.s1_core.text.{
+  is_ascii_digit,
+  parse_uint_ascii,
+  str_contains,
+  str_slice_byte,
+  str_starts_with,
+  str_strip_prefix,
+  str_strip_suffix,
+  str_to_lower_ascii,
+  str_trim,
+  str_trim_start,
+};
+
+/// Column alignment in a GFM Markdown table.
+///
+/// Mirrors `doc_site::markdown::TableAlign`.
+type TableAlign = #alignNone | #alignLeft | #alignCenter | #alignRight;
+
+/// Payload of `#heading` in [MdBlock].
+struct MdHeadingData { level: int, text: [MdInline], plain: Utf8String }
+
+/// Payload of `#codeBlock` in [MdBlock].
+struct MdCodeBlockData { lang: Utf8String, flags: [Utf8String], code: Utf8String }
+
+/// Payload of `#list` in [MdBlock].
+struct MdListData { ordered: bool, start: int, items: [[MdBlock]] }
+
+/// Payload of `#table` in [MdBlock].
+struct MdTableData { headers: [[MdInline]], alignments: [TableAlign], rows: [[[MdInline]]] }
+
+/// Block-level CommonMark + GFM + LaTeX AST node.
+///
+/// Mirrors `doc_site::MdBlock`.
+type MdBlock = #heading(MdHeadingData)
+  | #paragraph([MdInline])
+  | #codeBlock(MdCodeBlockData)
+  | #mathBlock(Utf8String)
+  | #list(MdListData)
+  | #blockQuote([MdBlock])
+  | #table(MdTableData)
+  | #thematicBreak;
+
+/// Detected Markdown list item marker.
+struct ListMarker { indent: int, ordered: bool, start: int, content_col: int }
+
+/// Counts leading repetitions of ASCII byte [ch_b] in [s].
+count_leading_byte(s: Utf8String, ch_b: int) -> int {
+  bs = s.bytes();
+  loop {
+    initial .i = 0;
+    while i < bs.len && (bs[i] else #outOfBounds -> 0) == ch_b;
+    i' = i + 1;
+  }.i
+}
+
+/// Attempts to parse a fenced code block starting at [start].
+try_fenced_code(lines: [Utf8String], start: int) -> (MdBlock, int) | #none {
+  trimmed = str_trim_start(lines[start] else #outOfBounds -> "");
+  fence_b = if str_starts_with(trimmed, "```") { 96 } else if str_starts_with(trimmed, "~~~") { 126 } else {
+    0
+  };
+  if fence_b == 0 { #none } else {
+    flen = count_leading_byte(trimmed, fence_b);
+    info = str_trim(str_slice_byte(trimmed, flen, trimmed.byte_len));
+    (lang, flags) = parse_fence_info(info);
+    st = loop {
+      initial .j = start + 1;
+      initial .code = "";
+      initial done = false;
+      while !done && j < lines.len;
+      cur_line = lines[j] else #outOfBounds -> "";
+      lt = str_trim(cur_line);
+      clen = count_leading_byte(lt, fence_b);
+      if clen >= flen && str_trim(str_slice_byte(lt, clen, lt.byte_len)).byte_len == 0 {
+        j' = j + 1;
+        done' = true;
+      } else {
+        code' = if code.byte_len == 0 then cur_line else code ++ "\n" ++ cur_line;
+        j' = j + 1;
+      };
+    };
+    (#codeBlock(MdCodeBlockData(lang:, flags:, code: st.code)), st.j)
+  }
+}
+
+/// Parses code fence info string (`"zed,no-run"` / `""` -> `("zed", [])`).
+local parse_fence_info(info: Utf8String) -> (Utf8String, [Utf8String]) {
+  if info.byte_len == 0 { ("zed", []) } else {
+    bs = info.bytes();
+    parts = loop {
+      initial i = 0;
+      initial .acc: [Utf8String] = [];
+      while i < bs.len;
+      b = bs[i] else #outOfBounds -> 0;
+      if b == 44 || b == 32 || b == 9 {
+        i' = i + 1;
+      } else {
+        end = loop {
+          initial .p = i;
+          while p < bs.len
+            && (bs[p] else #outOfBounds -> 0) != 44
+            && (bs[p] else #outOfBounds -> 0) != 32
+            && (bs[p] else #outOfBounds -> 0) != 9;
+          p' = p + 1;
+        }.p;
+        acc' = acc.push(str_to_lower_ascii(str_slice_byte(info, i, end)));
+        i' = end;
+      };
+    }.acc;
+    if parts.len == 0 { ("zed", []) } else {
+      first = parts[0] else #outOfBounds -> "zed";
+      rest = parts.slice(1, parts.len);
+      if first == "no-run" || first == "pseudo" { ("zed", parts) } else { (first, rest) }
+    }
+  }
+}
+
+/// Attempts to parse a display math `$$...$$` block starting at [start].
+try_display_math(lines: [Utf8String], start: int) -> (MdBlock, int) | #none {
+  trimmed = str_trim(lines[start] else #outOfBounds -> "");
+  match str_strip_prefix(trimmed, "$$") {
+    #none -> #none,
+    after -> match str_strip_suffix(after, "$$") {
+      #none -> {
+        init_b = str_trim(after);
+        st = loop {
+          initial .j = start + 1;
+          initial .body = init_b;
+          initial done = false;
+          while !done && j < lines.len;
+          cur_line = lines[j] else #outOfBounds -> "";
+          lt = str_trim(cur_line);
+          match str_strip_suffix(lt, "$$") {
+            #none -> {
+              body' = if body.byte_len == 0 then cur_line else body ++ "\n" ++ cur_line;
+              j' = j + 1;
+            },
+            before -> {
+              bt = str_trim(before);
+              if bt.byte_len > 0 {
+                body' = if body.byte_len == 0 then bt else body ++ "\n" ++ bt;
+              };
+              j' = j + 1;
+              done' = true;
+            },
+          };
+        };
+        (#mathBlock(st.body), st.j)
+      },
+      inline_body -> if after.byte_len >= 2 then (#mathBlock(str_trim(inline_body)), start + 1) else (
+        #mathBlock(""),
+        start + 1,
+      ),
+    },
+  }
+}
+
+/// Returns `true` for CommonMark thematic break (`---`, `***`, `___`).
+is_thematic_break(trimmed: Utf8String) -> bool {
+  bs = trimmed.bytes();
+  st = loop i {
+    initial .marker = 0;
+    initial .count = 0;
+    initial .ok = true;
+    while i < bs.len && ok;
+    b = bs[i] else #outOfBounds -> 0;
+    if b != 32 && b != 9 {
+      if b == 45 || b == 42 || b == 95 {
+        if marker == 0 {
+          marker' = b;
+          count' = count + 1;
+        } else if marker == b {
+          count' = count + 1;
+        } else {
+          ok' = false;
+        };
+      } else {
+        ok' = false;
+      };
+    };
+  };
+  st.ok && st.count >= 3
+}
+
+/// Attempts to parse an ATX heading (`#`..`######`).
+try_atx_heading(trimmed: Utf8String) -> MdBlock | #none {
+  level = count_leading_byte(trimmed, 35);
+  if level < 1 || level > 6 { #none } else {
+    rest = str_slice_byte(trimmed, level, trimmed.byte_len);
+    rb = rest.bytes();
+    if rb.len > 0 && (rb[0] else #outOfBounds -> 0) != 32 && (rb[0] else #outOfBounds -> 0) != 9 {
+      #none
+    } else {
+      t1 = str_trim(rest);
+      end_no_hash = loop {
+        initial .p = t1.byte_len;
+        while p > 0 && (t1.byte_at(p - 1) else #outOfBounds -> 0) == 35;
+        p' = p - 1;
+      }.p;
+      content = str_trim(str_slice_byte(t1, 0, end_no_hash));
+      text = parse_inlines(content);
+      plain = inlines_plain_text(text);
+      #heading(MdHeadingData(level:, text:, plain:))
+    }
+  }
+}
+
+/// Collects contiguous `>` blockquote lines stripping one leading `>` and optional space.
+collect_blockquote_lines(lines: [Utf8String], start: int) -> ([Utf8String], int) {
+  st = loop {
+    initial .j = start;
+    initial .acc: [Utf8String] = [];
+    initial done = false;
+    while !done && j < lines.len;
+    tr = str_trim_start(lines[j] else #outOfBounds -> "");
+    match str_strip_prefix(tr, ">") {
+      #none -> {
+        done' = true;
+      },
+      rest -> {
+        inner = match str_strip_prefix(rest, " ") { #none -> rest, s -> s };
+        acc' = acc.push(inner);
+        j' = j + 1;
+      },
+    };
+  };
+  (st.acc, st.j)
+}
+
+/// Attempts to parse a GFM pipe table starting at [start].
+try_gfm_table(lines: [Utf8String], start: int) -> (MdBlock, int) | #none {
+  if start + 1 >= lines.len { #none } else {
+    hdr_line = str_trim(lines[start] else #outOfBounds -> "");
+    sep_line = str_trim(lines[start + 1] else #outOfBounds -> "");
+    if !str_contains(hdr_line, "|") || !str_contains(sep_line, "|") { #none } else {
+      match parse_table_delimiter_row(sep_line) {
+        #none -> #none,
+        aligns -> {
+          hdr_cells = split_table_cells(hdr_line);
+          if hdr_cells.len == 0 || hdr_cells.len != aligns.len { #none } else {
+            headers = loop i {
+              initial .acc: [[MdInline]] = [];
+              while i < hdr_cells.len;
+              acc' = acc.push(parse_inlines(hdr_cells[i] else #outOfBounds -> ""));
+            }.acc;
+            col_n = headers.len;
+            st = loop {
+              initial .j = start + 2;
+              initial .rows: [[[MdInline]]] = [];
+              initial done = false;
+              while !done && j < lines.len;
+              rt = str_trim(lines[j] else #outOfBounds -> "");
+              if rt.byte_len == 0 || !str_contains(rt, "|") {
+                done' = true;
+              } else {
+                raw_c = split_table_cells(rt);
+                cells = loop ci {
+                  initial .ca: [[MdInline]] = [];
+                  while ci < col_n;
+                  cell_s = if ci < raw_c.len then (raw_c[ci] else #outOfBounds -> "") else "";
+                  ca' = ca.push(if ci < raw_c.len then parse_inlines(cell_s) else []);
+                }.ca;
+                rows' = rows.push(cells);
+                j' = j + 1;
+              };
+            };
+            (#table(MdTableData(headers:, alignments: aligns, rows: st.rows)), st.j)
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Parses a GFM table alignment separator row (`:---`, `:---:`, `---:`, `---`).
+local parse_table_delimiter_row(line: Utf8String) -> [TableAlign] | #none {
+  cells = split_table_cells(line);
+  if cells.len == 0 { #none } else {
+    st = loop i {
+      initial .ok = true;
+      initial .out: [TableAlign] = [];
+      while i < cells.len && ok;
+      cell = cells[i] else #outOfBounds -> "";
+      left = str_starts_with(cell, ":");
+      right = cell.byte_len > 0 && (cell.byte_at(cell.byte_len - 1) else #outOfBounds -> 0) == 58;
+      lo = if left then 1 else 0;
+      hi0 = if right && cell.byte_len > lo then cell.byte_len - 1 else cell.byte_len;
+      core = str_slice_byte(cell, lo, hi0);
+      cb = core.bytes();
+      all_dash = cb.len > 0
+        && loop k {
+          initial .dok = true;
+          while k < cb.len && dok;
+          if (cb[k] else #outOfBounds -> 0) != 45 {
+            dok' = false;
+          };
+        }.dok;
+      if !all_dash {
+        ok' = false;
+      } else {
+        a: TableAlign = if left && right { #alignCenter } else if left { #alignLeft } else if right {
+          #alignRight
+        } else { #alignNone };
+        out' = out.push(a);
+      };
+    };
+    if st.ok then st.out else #none
+  }
+}
+
+/// Splits a pipe-delimited GFM table row into trimmed cell texts.
+local split_table_cells(line: Utf8String) -> [Utf8String] {
+  t0 = str_trim(line);
+  t1 = match str_strip_prefix(t0, "|") { #none -> t0, r -> r };
+  t2 = match str_strip_suffix(t1, "|") { #none -> t1, r -> r };
+  raw = t2.split("|");
+  loop i {
+    initial .acc: [Utf8String] = [];
+    while i < raw.len;
+    acc' = acc.push(str_trim(raw[i] else #outOfBounds -> ""));
+  }.acc
+}
+
+/// Detects an unordered (`- `, `* `, `+ `) or ordered (`1. `, `1) `) list marker on [line].
+detect_list_marker(line: Utf8String) -> ListMarker | #none {
+  indent = count_leading_byte(line, 32);
+  rest = str_slice_byte(line, indent, line.byte_len);
+  bs = rest.bytes();
+  if bs.len >= 2
+    && ((bs[0] else #outOfBounds -> 0) == 45
+      || (bs[0] else #outOfBounds -> 0) == 42
+      || (bs[0] else #outOfBounds -> 0) == 43)
+    && ((bs[1] else #outOfBounds -> 0) == 32 || (bs[1] else #outOfBounds -> 0) == 9) {
+    ListMarker(indent:, ordered: false, start: 1, content_col: indent + 2)
+  } else {
+    digits = loop {
+      initial .d = 0;
+      while d < bs.len && is_ascii_digit(bs[d] else #outOfBounds -> 0);
+      d' = d + 1;
+    }.d;
+    if digits > 0
+      && digits <= 9
+      && digits + 1 < bs.len
+      && ((bs[digits] else #outOfBounds -> 0) == 46 || (bs[digits] else #outOfBounds -> 0) == 41)
+      && ((bs[digits + 1] else #outOfBounds -> 0) == 32 || (bs[digits + 1] else #outOfBounds -> 0) == 9) {
+      st_num = match parse_uint_ascii(str_slice_byte(rest, 0, digits)) { #none -> 1, n -> n };
+      ListMarker(indent:, ordered: true, start: st_num, content_col: indent + digits + 2)
+    } else { #none }
+  }
+}
+
+/// Collects raw line slices for each contiguous list item matching [first_m].
+collect_list_items(lines: [Utf8String], start: int, first_m: ListMarker) -> ([[Utf8String]], int) {
+  st = loop {
+    initial .j = start;
+    initial .items: [[Utf8String]] = [];
+    initial done = false;
+    while !done && j < lines.len;
+    cur = lines[j] else #outOfBounds -> "";
+    match detect_list_marker(cur) {
+      #none -> {
+        done' = true;
+      },
+      m -> if m.indent != first_m.indent || m.ordered != first_m.ordered {
+        done' = true;
+      } else {
+        col = if m.content_col < cur.byte_len then m.content_col else cur.byte_len;
+        ist = loop {
+          initial .k = j + 1;
+          initial .ilines: [Utf8String] = [str_slice_byte(cur, col, cur.byte_len)];
+          initial idone = false;
+          while !idone && k < lines.len;
+          l = lines[k] else #outOfBounds -> "";
+          if str_trim(l).byte_len == 0 {
+            has_more = k + 1 < lines.len
+              && count_leading_byte(lines[k + 1] else #outOfBounds -> "", 32) >= m.content_col;
+            if has_more {
+              ilines' = ilines.push("");
+              k' = k + 1;
+            } else {
+              idone' = true;
+            };
+          } else {
+            li = count_leading_byte(l, 32);
+            if li >= m.content_col {
+              c2 = if m.content_col < l.byte_len then m.content_col else l.byte_len;
+              ilines' = ilines.push(str_slice_byte(l, c2, l.byte_len));
+              k' = k + 1;
+            } else if detect_list_marker(l) is not #none
+              || starts_new_block(lines, k)
+              || li <= first_m.indent {
+              idone' = true;
+            } else {
+              ilines' = ilines.push(str_trim_start(l));
+              k' = k + 1;
+            };
+          };
+        };
+        items' = items.push(ist.ilines);
+        j' = ist.k;
+      },
+    };
+  };
+  (st.items, st.j)
+}
+
+/// Returns `true` when `lines[idx]` starts a non-paragraph block construct.
+starts_new_block(lines: [Utf8String], idx: int) -> bool {
+  t = str_trim(lines[idx] else #outOfBounds -> "");
+  str_starts_with(t, "```")
+    || str_starts_with(t, "~~~")
+    || str_starts_with(t, "$$")
+    || str_starts_with(t, ">")
+    || is_thematic_break(t)
+    || try_atx_heading(t) is not #none
+    || try_gfm_table(lines, idx) is not #none
+}
+
+/// Parses a paragraph block starting at [start].
+parse_paragraph(lines: [Utf8String], start: int) -> (MdBlock, int) {
+  st = loop {
+    initial .j = start;
+    initial .text = "";
+    initial done = false;
+    while !done && j < lines.len;
+    line = lines[j] else #outOfBounds -> "";
+    if str_trim(line).byte_len == 0 {
+      done' = true;
+    } else if j > start && (starts_new_block(lines, j) || detect_list_marker(line) is not #none) {
+      done' = true;
+    } else {
+      t = str_trim_start(line);
+      text' = if text.byte_len == 0 then t else text ++ "\n" ++ t;
+      j' = j + 1;
+    };
+  };
+  (#paragraph(parse_inlines(st.text)), st.j)
+}

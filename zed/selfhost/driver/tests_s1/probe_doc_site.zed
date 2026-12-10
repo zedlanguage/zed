@@ -1,0 +1,152 @@
+//! Pure-Zed differential & scaling probes covering all 15 `doc_site/*` modules (`LaTeX-to-MathML`,
+//! CommonMark + GFM, `ZedDoc` extraction, cross-link resolution, HTML rendering, and verification).
+
+import driver.doc_site.{
+  build_doc_site_mem,
+  doc_workspace_from_modules,
+  doc_workspace_total_items,
+  verify_doc_workspace_mem,
+};
+
+import driver.doc_site.assets.{build_search_index_json, search_js, style_css};
+
+import driver.doc_site.code_fmt.{format_zed_fence_code, highlight_zed_code};
+
+import driver.doc_site.discover.{discover_doc_sources_mem};
+
+import driver.doc_site.extract.{DocSiteConfig, doc_module_sentinel, extract_doc_module_source};
+
+import driver.doc_site.extract_sig.{extract_module_doc_lines};
+
+import driver.doc_site.latex.{render_latex_to_mathml};
+
+import driver.doc_site.latex_tables.{lookup_greek, tokenize_latex};
+
+import driver.doc_site.links.{LinkContext, bounded_levenshtein, link_index_build, link_index_resolve};
+
+import driver.doc_site.markdown.{parse_commonmark};
+
+import driver.doc_site.md_inline.{inlines_plain_text, is_valid_cross_link_target, parse_inlines};
+
+import driver.doc_site.parse_doc.{parse_zed_doc};
+
+import driver.doc_site.render.{render_index_page, render_module_page};
+
+import driver.doc_site.render_html.{HtmlRenderCtx, render_blocks_html, sanitize_link_url};
+
+import driver.doc_site.verify.{collect_runnable_zed_fences, format_doc_issue};
+
+import driver.s1_core.text.{dec_str};
+
+/// Renders [latex] to HTML5 MathML (`display` mode toggle) for byte-identical Rust-vs-Zed parity.
+probe_latex_mathml(latex: Utf8String, display: bool) -> Utf8String = render_latex_to_mathml(latex, display);
+
+/// Parses CommonMark + GFM + LaTeX [md] and renders HTML5 using an empty link index for Rust-vs-Zed parity.
+probe_markdown_html(md: Utf8String) -> Utf8String {
+  blocks = parse_commonmark(md);
+  ws = doc_workspace_from_modules([]);
+  m = match extract_doc_module_source(
+    "pkg",
+    "m",
+    "m.zed",
+    "//! Module doc.\nf(x: int) -> int = x;\n",
+    DocSiteConfig(syntax_mode: #dotAssign, document_private: false, strict_links: false),
+  ) {
+    #ok(dm) -> dm,
+    #err(_) -> doc_module_sentinel(),
+  };
+  ctx = HtmlRenderCtx(index: ws.index, link_ctx: LinkContext(module: m, item: #none), mode: #dotAssign);
+  render_blocks_html(blocks, ctx)
+}
+
+/// Builds a synthetic `n`-function `.zed` module and renders its full HTML doc page (`O(n)` scaling probe).
+probe_doc_site_render_scale(n: int) -> int {
+  src = loop i {
+    initial .acc = "//! Scaling module with $\\alpha + \\beta$.\n\n";
+    while i < n;
+    k = dec_str(i);
+    acc' = acc
+      ++ "/// Computes value `f"
+      ++ k
+      ++ "` for [x].\nf"
+      ++ k
+      ++ "(x: int) -> int = x + "
+      ++ k
+      ++ ";\n\n";
+  }.acc;
+  cfg = DocSiteConfig(syntax_mode: #dotAssign, document_private: false, strict_links: false);
+  match extract_doc_module_source("bench", "m", "m.zed", src, cfg) {
+    #err(_) -> -1,
+    #ok(m) -> {
+      idx = link_index_build([m]);
+      html = render_module_page(idx, m, #dotAssign);
+      html.byte_len
+    },
+  }
+}
+
+/// Exercises all 15 `doc_site` modules end-to-end (extraction, links, verification, site build, assets).
+probe_doc_site_all() -> int {
+  src = "//! Geometry helpers for `Point` with $\\sqrt{x^2 + y^2}$.\n\n"
+    ++ "/// 2D point record.\n"
+    ++ "///\n"
+    ++ "/// ## Fields\n"
+    ++ "/// - [x]: Horizontal coordinate.\n"
+    ++ "/// - [y]: Vertical coordinate.\n"
+    ++ "struct Point { x: int, y: int }\n\n"
+    ++ "/// Returns squared norm of [p] (see [Point]).\n"
+    ++ "///\n"
+    ++ "/// ## Params\n"
+    ++ "/// - [p]: Input [Point].\n"
+    ++ "///\n"
+    ++ "/// ## Examples\n"
+    ++ "/// ```zed\n"
+    ++ "/// main() -> int = 1;\n"
+    ++ "/// ```\n"
+    ++ "norm2(p: Point) -> int = p.x * p.x + p.y * p.y;\n";
+  cfg = DocSiteConfig(syntax_mode: #dotAssign, document_private: false, strict_links: true);
+  files: Map(Utf8String, Utf8String) = Map();
+  f1 = files.set("zed.manifest", "version = \"0.1.0\";\ncompiler = \"0.1.0\";\n").set("geo.zed", src);
+  disc = discover_doc_sources_mem("demo", ["zed.manifest", "geo.zed"], f1);
+  built_ok = match build_doc_site_mem("demo", ["zed.manifest", "geo.zed"], f1, "out", cfg) {
+    #err(_) -> false,
+    #ok(rep) -> rep.modules == 1
+      && rep.items == 2
+      && rep.files_written.len == 5
+      && rep.link_warnings.len == 0,
+  };
+  ext_ok = match extract_doc_module_source("demo", "geo", "geo.zed", src, cfg) {
+    #err(_) -> false,
+    #ok(m) -> {
+      ws = doc_workspace_from_modules([m]);
+      t_rep = verify_doc_workspace_mem(ws, cfg);
+      fences = collect_runnable_zed_fences(m);
+      idx_html = render_index_page(ws.modules);
+      srch = build_search_index_json(ws.modules);
+      lctx = LinkContext(module: m, item: #none);
+      lk_ok = match link_index_resolve(ws.index, lctx, "Point") { #linkItem(_, _) -> true, _ -> false };
+      doc_workspace_total_items(ws) == 2
+        && t_rep.errors.len == 0
+        && t_rep.fences_ok == 1
+        && fences.len == 1
+        && idx_html.byte_len > 0
+        && srch.byte_len > 0
+        && lk_ok
+    },
+  };
+  util_ok = disc.len == 1
+    && lookup_greek("alpha") == "α"
+    && tokenize_latex("x^2").len == 3
+    && is_valid_cross_link_target("Point::x")
+    && inlines_plain_text(parse_inlines("**hi**")) == "hi"
+    && parse_zed_doc(["Summary."]).summary_text == "Summary."
+    && extract_module_doc_lines(["//! hi"]).len == 1
+    && bounded_levenshtein("alpha", "alpa", 3) == 1
+    && format_zed_fence_code("1 + 2", #dotAssign) == "1 + 2"
+    && highlight_zed_code("x = 1;", #dotAssign).byte_len > 0
+    && sanitize_link_url("javascript:alert(1)") == "#"
+    && style_css().byte_len > 0
+    && search_js().byte_len > 0;
+  _fi = format_doc_issue;
+  if built_ok && ext_ok && util_ok then 1 else 0
+}

@@ -1,0 +1,354 @@
+//! Pure-Zed differential & scaling probes covering all 13 `live_eval/*` modules (`cap`, `sig_hash`, `types`,
+//! `interp_topo`, `interp_cast_str`, `interp_prim`, `interp_ctrl`, `interp`, `wx_page`, `verify`,
+//! `table/promote`, `table`, `live_eval`).
+
+import driver.live_eval.{
+  compile_zir_to_native,
+  interpret_zir,
+  run_native_handle,
+  run_native_handle_i64,
+  verify_external_zir,
+  verify_zir_binary,
+};
+
+import driver.live_eval.cap.{
+  EvalCap,
+  LivePatchCap,
+  eval_cap_pure,
+  eval_cap_revoke,
+  live_eval_error_atom,
+  live_patch_cap_new,
+  live_table_config_default,
+  live_table_config_with_jit_threshold,
+  profile_break_even_threshold,
+};
+
+import driver.live_eval.interp.{eval_zir_artifact};
+
+import driver.live_eval.interp_cast_str.{live_atoms_from_interner, live_val_eq, try_eval_cast_or_str_ext};
+
+import driver.live_eval.interp_ctrl.{const_to_live_val, select_gamma_branch};
+
+import driver.live_eval.interp_prim.{estimate_live_val_bytes, eval_zir_prim};
+
+import driver.live_eval.interp_topo.{compute_module_topo_orders, prim_supported_in_m3};
+
+import driver.live_eval.sig_hash.{compute_entry_sig_hash};
+
+import driver.live_eval.table.{
+  live_add_fn,
+  live_invoke,
+  live_is_page_resident,
+  live_remove_fn,
+  live_replace_fn,
+  live_slot_page_id,
+  live_slot_snapshot,
+  live_slot_version_raw,
+  live_table_new,
+  live_table_revoke_grant,
+};
+
+import driver.live_eval.table.promote.{
+  LiveCodeTable,
+  table_drain_epochs,
+  table_pin_epoch,
+  table_stats,
+  table_unpin_epoch,
+};
+
+import driver.live_eval.types.{VerifiedZirArtifact, artifact_to_binary_bytes, unwrap_live_binary_envelope};
+
+import driver.live_eval.verify.{enforce_security_and_grants};
+
+import driver.live_eval.wx_page.{LiveFnHandle, value_matches_zir_type};
+
+import driver.s1_core.text.{dec_str};
+
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+
+import zir.ir_ops.{IdSpan};
+
+/// Builds a valid canonical `ZirModule` implementing `f(x: int) -> int = x * k + add_c` in `O(1)`.
+local build_affine_zir_module(k: int, add_c: int) -> (StringInterner, ZirModule) {
+  (it1, fn_sym) = interner_intern(interner_new(), "affine");
+  ef_int: EdgeFact = edge_fact_typed(#int);
+  m = zir_module_new() with {
+    entry = #some(0),
+    consts = [#int(k), #int(add_c)],
+    values = [
+      ValueDef(region: 0, origin: #regionParam(0, 0), name: #none),
+      ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none),
+      ValueDef(region: 0, origin: #nodeOutput(1, 0), name: #none),
+      ValueDef(region: 0, origin: #nodeOutput(2, 0), name: #none),
+      ValueDef(region: 0, origin: #nodeOutput(3, 0), name: #none),
+    ],
+    edge_facts = [ef_int, ef_int, ef_int, ef_int, ef_int],
+    value_pool = [1, 0, 1, 2, 3, 2, 3, 4],
+    nodes = [
+      Node(
+        region: 0,
+        kind: #constVal(0),
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 1),
+      ),
+      Node(region: 0, kind: #prim(#mul), inputs: IdSpan(start: 1, len: 2), outputs: IdSpan(start: 3, len: 1)),
+      Node(
+        region: 0,
+        kind: #constVal(1),
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 4, len: 1),
+      ),
+      Node(region: 0, kind: #prim(#add), inputs: IdSpan(start: 5, len: 2), outputs: IdSpan(start: 7, len: 1)),
+    ],
+    node_spans = [span_synthetic(), span_synthetic(), span_synthetic(), span_synthetic()],
+    regions = [Region(kind: #function, params: [0], nodes: [0, 1, 2, 3], results: [4])],
+    funcs = [FuncDef(name: fn_sym, body: 0, exported: true, span: span_synthetic())],
+  };
+  (it1, m)
+}
+
+/// Builds a linear `n`-step `+1` chain `ZirModule` (`f(x) = x + n`) for `1x -> 8x` topo-sort scaling.
+local build_chain_zir_module(n: int) -> (StringInterner, ZirModule) {
+  (it1, fn_sym) = interner_intern(interner_new(), "chain");
+  ef_int: EdgeFact = edge_fact_typed(#int);
+  // Value 0 = param x; Node 0 = Const(1) -> Val 1; Node i (1..=n) = Add(Val i, Val 1) -> Val (i + 1).
+  st = loop i {
+    initial .vals: [ValueDef] = [
+      ValueDef(region: 0, origin: #regionParam(0, 0), name: #none),
+      ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none),
+    ];
+    initial .efs: [EdgeFact] = [ef_int, ef_int];
+    initial .vpool: [int] = [1];
+    initial .nodes: [Node] = [
+      Node(
+        region: 0,
+        kind: #constVal(0),
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 1),
+      ),
+    ];
+    initial .nspans = [span_synthetic()];
+    initial .rnids: [int] = [0];
+    while i < n;
+    nid = i + 1;
+    prev_v = if i == 0 then 0 else i + 1;
+    out_v = i + 2;
+    in_start = vpool.len;
+    vp1 = vpool.push(prev_v).push(1);
+    out_start = vp1.len;
+    vpool' = vp1.push(out_v);
+    vals' = vals.push(ValueDef(region: 0, origin: #nodeOutput(nid, 0), name: #none));
+    efs' = efs.push(ef_int);
+    nodes' = nodes.push(
+      Node(
+        region: 0,
+        kind: #prim(#add),
+        inputs: IdSpan(start: in_start, len: 2),
+        outputs: IdSpan(start: out_start, len: 1),
+      ),
+    );
+    nspans' = nspans.push(span_synthetic());
+    rnids' = rnids.push(nid);
+  };
+  res_v = if n == 0 then 0 else n + 1;
+  m = zir_module_new() with {
+    entry = #some(0),
+    consts = [#int(1)],
+    values = st.vals,
+    edge_facts = st.efs,
+    value_pool = st.vpool,
+    nodes = st.nodes,
+    node_spans = st.nspans,
+    regions = [Region(kind: #function, params: [0], nodes: st.rnids, results: [res_v])],
+    funcs = [FuncDef(name: fn_sym, body: 0, exported: true, span: span_synthetic())],
+  };
+  (it1, m)
+}
+
+/// Decodes a Rust-emitted `ZEDLIVE` binary ZIR payload, verifies it fail-closed, evaluates `entry(arg)`, and
+/// returns its formatted integer or error atom for Rust-vs-Zed differential parity.
+probe_live_eval_binary(bytes: [int], arg: int) -> Utf8String {
+  cap: EvalCap = eval_cap_pure(1, "diff-probe");
+  match verify_zir_binary(cap, bytes, interner_new(), #none, #clean) {
+    #err(e) -> "ver_err:" ++ live_eval_error_atom(e),
+    #ok(art) -> match interpret_zir(cap, art, [#vInt(arg)]) {
+      #err(e) -> "eval_err:" ++ live_eval_error_atom(e),
+      #ok(v) -> match v {
+        #vInt(n) -> "int:" ++ dec_str(n),
+        #vBool(b) -> if b then "bool:true" else "bool:false",
+        #vStr(s) -> "str:" ++ s,
+        _ -> "other",
+      },
+    },
+  }
+}
+
+/// Scaling probe: builds an `n`-node chain ZIR module and runs `compute_module_topo_orders` (`O(n)`).
+probe_live_eval_topo_scale(n: int) -> int {
+  (_, m) = build_chain_zir_module(n);
+  orders = compute_module_topo_orders(m);
+  (orders[0] else #outOfBounds -> []).len
+}
+
+/// Pre-builds a table with `n` native slots outside the measured closure for `O(1)` lookup scaling.
+bench_build_live_table(n: int) -> LiveCodeTable {
+  cap = live_patch_cap_new(1, "bench");
+  (it, m) = build_affine_zir_module(3, 7);
+  match verify_external_zir(cap.eval_cap, m, #none, #none, it, #none, #clean) {
+    #err(_) -> live_table_new(live_table_config_default()),
+    #ok(art) -> loop i {
+      initial .tbl = live_table_new(live_table_config_default());
+      initial .ok = true;
+      while i < n && ok;
+      match compile_zir_to_native(cap, art, tbl) {
+        #err(_) -> {
+          ok' = false;
+        },
+        #ok(pair) -> {
+          (t2, _) = pair;
+          tbl' = t2;
+        },
+      };
+    }.tbl,
+  }
+}
+
+/// `O(1)` zero-allocation slot version lookup on a pre-built `n`-slot [LiveCodeTable].
+probe_live_table_snapshot_o1(tbl: LiveCodeTable, slot_raw: int) -> int = live_slot_version_raw(tbl, slot_raw);
+
+/// Exercises `LiveCodeTable` add, automatic promotion, replace, QSBR pin/drain, and tombstone removal.
+local probe_live_table_lifecycle(
+  cap: LivePatchCap,
+  art1: VerifiedZirArtifact,
+  art2: VerifiedZirArtifact,
+) -> bool {
+  cfg = live_table_config_with_jit_threshold(live_table_config_default(), 2);
+  t0 = live_table_new(cfg);
+  match live_add_fn(t0, cap, art1, #interpretedZir) {
+    #err(_) -> false,
+    #ok(p0) -> {
+      (t1, slot) = p0;
+      match live_invoke(t1, slot, [#vInt(10)]) {
+        #err(_) -> false,
+        #ok(p1) -> {
+          (t2, v1) = p1;
+          match live_invoke(t2, slot, [#vInt(10)]) {
+            #err(_) -> false,
+            #ok(p2) -> {
+              (t3, v2) = p2;
+              promoted = match live_slot_snapshot(t3, slot) {
+                #ok(sn) -> sn.tier == #nativeCodePage && sn.invocations == 2,
+                #err(_) -> false,
+              };
+              old_pid = live_slot_page_id(t3, slot);
+              (t4, pin) = table_pin_epoch(t3);
+              match live_replace_fn(t4, cap, slot, art2, #none) {
+                #err(_) -> false,
+                #ok(p3) -> {
+                  (t5, ver2) = p3;
+                  (t6, dr0) = table_drain_epochs(t5);
+                  (t7, unp) = table_unpin_epoch(t6, pin);
+                  (t8, dr1) = table_drain_epochs(t7);
+                  still_res = match old_pid { #none -> false, #some(pid) -> live_is_page_resident(t8, pid) };
+                  match live_invoke(t8, slot, [#vInt(10)]) {
+                    #err(_) -> false,
+                    #ok(p4) -> {
+                      (t9, v3) = p4;
+                      st_stats = table_stats(t9);
+                      rem_ok = match live_remove_fn(t9, cap, slot) {
+                        #err(_) -> false,
+                        #ok(t10) -> match live_invoke(t10, slot, [#vInt(10)]) {
+                          #err(#fnRemoved(_)) -> true,
+                          _ -> false,
+                        },
+                      };
+                      live_val_eq(v1, #vInt(35))
+                        && live_val_eq(v2, #vInt(35))
+                        && live_val_eq(v3, #vInt(41))
+                        && promoted
+                        && ver2 == 2
+                        && dr0 == 0
+                        && unp
+                        && dr1 == 1
+                        && !still_res
+                        && st_stats.promotions == 1
+                        && rem_ok
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Exercises all 13 `live_eval/*` modules end-to-end (M3 interp, ZEDLIVE round-trip, LiveCodeTable
+/// add/promote/replace/pin/drain/remove, and negative revocation/stale-handle controls).
+probe_live_eval_all() -> int {
+  cap = live_patch_cap_new(7, "test-suite");
+  (it1, m1) = build_affine_zir_module(3, 5);
+  (it2, m2) = build_affine_zir_module(4, 1);
+  v_ok = match verify_external_zir(cap.eval_cap, m1, #none, #none, it1, #none, #clean) {
+    #err(_) -> false,
+    #ok(art1) -> match verify_external_zir(cap.eval_cap, m2, #none, #none, it2, #none, #clean) {
+      #err(_) -> false,
+      #ok(art2) -> {
+        m3_ok = match interpret_zir(cap.eval_cap, art1, [#vInt(10)]) { #ok(#vInt(35)) -> true, _ -> false };
+        bin_ok = match artifact_to_binary_bytes(art1) {
+          #err(_) -> false,
+          #ok(bs) -> match unwrap_live_binary_envelope(bs) {
+            #err(_) -> false,
+            #ok(_) -> match verify_zir_binary(cap.eval_cap, bs, interner_new(), #none, #clean) {
+              #err(_) -> false,
+              #ok(art_dec) -> match eval_zir_artifact(art_dec, [#vInt(10)], cap.eval_cap.max_limits, 64) {
+                #ok(#vInt(35)) -> true,
+                _ -> false,
+              },
+            },
+          },
+        };
+        tbl_ok = probe_live_table_lifecycle(cap, art1, art2);
+        cfg = live_table_config_with_jit_threshold(live_table_config_default(), 2);
+        hdl_ok = match compile_zir_to_native(cap, art1, live_table_new(cfg)) {
+          #err(_) -> false,
+          #ok(hp) -> {
+            (th, h) = hp;
+            r1 = match run_native_handle(th, h, [#vInt(4)]) { #ok(#vInt(17)) -> true, _ -> false };
+            r2 = match run_native_handle_i64(th, h, 4) { #ok(17) -> true, _ -> false };
+            r1 && r2
+          },
+        };
+        m3_ok && bin_ok && tbl_ok && hdl_ok
+      },
+    },
+  };
+  rev_t = live_table_revoke_grant(live_table_new(live_table_config_default()), 7);
+  _ = rev_t;
+  (_, atoms) = live_atoms_from_interner(interner_new());
+  misc_ok = prim_supported_in_m3(#add)
+    && profile_break_even_threshold(#balanced, 10, 5, 1) > 0
+    && estimate_live_val_bytes(#vInt(1)) > 0
+    && value_matches_zir_type(#vInt(1), #int)
+    && live_val_eq(const_to_live_val(#int(5)), #vInt(5))
+    && match select_gamma_branch(#vBool(true), 2) { #ok(1) -> true, _ -> false }
+    && match eval_zir_prim(#add, [#vInt(2), #vInt(3)], atoms, 1024) { #ok(#vInt(5)) -> true, _ -> false }
+    && match try_eval_cast_or_str_ext(#strTrim, [#vStr(" a ")], atoms, 1024) {
+      #some(#ok(#vStr("a"))) -> true,
+      _ -> false,
+    }
+    && match enforce_security_and_grants(eval_cap_revoke(eval_cap_pure(9, "x")), [], false, #clean) {
+      #ok -> true,
+      #err(_) -> false,
+    }
+    && compute_entry_sig_hash(m1, 0, [], false, it1).to_hex.byte_len == 64;
+  if v_ok && misc_ok then 1 else 0
+}

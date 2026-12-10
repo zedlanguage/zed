@@ -1,0 +1,321 @@
+//! Static memory, representation, and Perceus RC plan projection (`zedc mem`) directly over `ZirModule` and
+//! `ModuleRcPlan`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_mem.rs
+
+import driver.agent_json.{hash_source_hex};
+
+import driver.agent_mem_render.{
+  AliasCounts,
+  FuncMemSummary,
+  MemReport,
+  RcOpCounts,
+  ReprCounts,
+  alias_counts_zero_base,
+  rc_op_counts_zero_base,
+  render_mem_report_impl,
+  repr_counts_zero_base,
+};
+
+import driver.s1_core.text.{str_starts_with};
+
+import driver.s1_core.types.{prelude_mangle_prefix};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{span_synthetic};
+
+import zir.facts.{AliasClass, ValueRepr};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_alias, rc_plan_func_params, rc_plan_node, rc_plan_region};
+
+/// Zeroed [RcOpCounts].
+rc_op_counts_zero() -> RcOpCounts = rc_op_counts_zero_base();
+
+/// Adds two [RcOpCounts] structs component-wise.
+rc_op_counts_add(a: RcOpCounts, b: RcOpCounts) -> RcOpCounts = RcOpCounts(
+  dup: a.dup + b.dup,
+  drop: a.drop + b.drop,
+  try_reuse: a.try_reuse + b.try_reuse,
+  restitute: a.restitute + b.restitute,
+  dismantle_take: a.dismantle_take + b.dismantle_take,
+  drop_residual: a.drop_residual + b.drop_residual,
+);
+
+/// Zeroed [ReprCounts].
+repr_counts_zero() -> ReprCounts = repr_counts_zero_base();
+
+/// Adds two [ReprCounts] structs component-wise.
+repr_counts_add(a: ReprCounts, b: ReprCounts) -> ReprCounts = ReprCounts(
+  total: a.total + b.total,
+  unboxed_scalar: a.unboxed_scalar + b.unboxed_scalar,
+  heap_rc: a.heap_rc + b.heap_rc,
+  mixed: a.mixed + b.mixed,
+);
+
+/// Zeroed [AliasCounts].
+alias_counts_zero() -> AliasCounts = alias_counts_zero_base();
+
+/// Adds two [AliasCounts] structs component-wise.
+alias_counts_add(a: AliasCounts, b: AliasCounts) -> AliasCounts = AliasCounts(
+  unique: a.unique + b.unique,
+  shared: a.shared + b.shared,
+  borrowed: a.borrowed + b.borrowed,
+  region: a.region + b.region,
+  unknown: a.unknown + b.unknown,
+);
+
+/// Collects every [RegionId] reachable from [root] inside [module] iteratively (zero native recursion).
+///
+/// Mirrors `agent_mem::collect_func_regions_iter`.
+collect_func_regions_iter(module: ZirModule, root: RegionId) -> [RegionId] {
+  empty_ints: [int] = [];
+  def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop {
+    initial stk: [RegionId] = [root];
+    initial .out: [RegionId] = [];
+    while stk.len > 0;
+    popped = stk.pop();
+    match popped {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, rid) -> {
+        out' = out.push(rid);
+        stk' = if rid < 0 || rid >= module.regions.len { rest } else {
+          reg: Region = module.regions[rid] else #outOfBounds -> def_r;
+          loop ni {
+            initial .s = rest;
+            while ni < reg.nodes.len;
+            nid = reg.nodes[ni] else #outOfBounds -> -1;
+            if nid >= 0 && nid < module.nodes.len {
+              nd = module.nodes[nid] else #outOfBounds -> def_n;
+              s' = push_node_subregions(module, nd, s);
+            };
+          }.s
+        };
+      },
+    };
+  }.out
+}
+
+/// Pushes child regions owned by [nd] onto [stk].
+local push_node_subregions(module: ZirModule, nd: Node, stk: [RegionId]) -> [RegionId] = match nd.kind {
+  #lambda(body, _, _) -> stk.push(body),
+  #theta(body) -> stk.push(body),
+  #gamma(branches) -> match zir_region_pool_slice(module, branches) {
+    #none -> stk,
+    #some(xs) -> stk.concat(xs),
+  },
+  #parBool(_, _, branches) -> match zir_region_pool_slice(module, branches) {
+    #none -> stk,
+    #some(xs) -> stk.concat(xs),
+  },
+  #elseHandle(body, arms, default_arm) -> {
+    s1 = stk.push(body);
+    s2 = match zir_else_arms(module, arms) {
+      #none -> s1,
+      #some(xs) -> loop i {
+        initial .acc = s1;
+        while i < xs.len;
+        acc' = match xs[i] { #outOfBounds -> acc, arm -> acc.push(arm.handler) };
+      }.acc,
+    };
+    match default_arm { #none -> s2, #some(dr) -> s2.push(dr) }
+  },
+  _ -> stk,
+};
+
+/// Pure projection from an already-compiled [ZirModule] and [ModuleRcPlan].
+///
+/// Mirrors `agent_mem::project_module_rc_plan`.
+project_module_rc_plan(
+  file_name: Utf8String,
+  source: Utf8String,
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  interner: StringInterner,
+) -> MemReport {
+  def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+  st = loop fid {
+    initial .funcs: [FuncMemSummary] = [];
+    initial .tot_r = repr_counts_zero();
+    initial .tot_a = alias_counts_zero();
+    initial .tot_o = rc_op_counts_zero();
+    while fid < module.funcs.len;
+    fdef = module.funcs[fid] else #outOfBounds -> def_f;
+    summary = project_func(module, rc_plan, interner, fid, fdef);
+    funcs' = funcs.push(summary);
+    tot_r' = repr_counts_add(tot_r, summary.reprs);
+    tot_a' = alias_counts_add(tot_a, summary.aliases);
+    tot_o' = rc_op_counts_add(tot_o, summary.rc_ops);
+  };
+  MemReport(
+    file: file_name,
+    unit_hash: hash_source_hex(source),
+    func_count: st.funcs.len,
+    total_reprs: st.tot_r,
+    total_aliases: st.tot_a,
+    total_rc_ops: st.tot_o,
+    functions: st.funcs,
+  )
+}
+
+/// Projects memory, alias, and Perceus RC counts for one [FuncDef].
+local project_func(
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  interner: StringInterner,
+  fid: FuncId,
+  fdef: FuncDef,
+) -> FuncMemSummary {
+  name = interner_resolve_or_empty(interner, fdef.name);
+  is_prelude = str_starts_with(name, prelude_mangle_prefix());
+  params = rc_plan_func_params(rc_plan, fid);
+  pst = loop i {
+    initial .owned = 0;
+    initial .borrowed = 0;
+    while i < params.len;
+    m = params[i] else #outOfBounds -> #borrowed;
+    if m == #owned {
+      owned' = owned + 1;
+    } else {
+      borrowed' = borrowed + 1;
+    };
+  };
+  regions = collect_func_regions_iter(module, fdef.body);
+  empty_ints: [int] = [];
+  def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+  acc = loop ri {
+    initial .reprs = repr_counts_zero();
+    initial .aliases = alias_counts_zero();
+    initial .rc_ops = rc_op_counts_zero();
+    while ri < regions.len;
+    rid = regions[ri] else #outOfBounds -> -1;
+    if rid >= 0 && rid < module.regions.len {
+      reg: Region = module.regions[rid] else #outOfBounds -> def_r;
+      p_ra = tally_values(module, rc_plan, reg.params, reprs, aliases);
+      (r1, a1) = p_ra;
+      o1 = match rc_plan_region(rc_plan, rid) {
+        #none -> rc_ops,
+        #some(rp) -> tally_rc_ops(rp.exit_ops, tally_rc_ops(rp.entry_ops, rc_ops)),
+      };
+      ns = loop ni {
+        initial .nr = r1;
+        initial .na = a1;
+        initial .no = o1;
+        while ni < reg.nodes.len;
+        nid = reg.nodes[ni] else #outOfBounds -> -1;
+        out_ra = match zir_node_outputs(module, nid) {
+          #none -> (nr, na),
+          #some(outs) -> tally_values(module, rc_plan, outs, nr, na),
+        };
+        (nr2, na2) = out_ra;
+        no2 = match rc_plan_node(rc_plan, nid) {
+          #none -> no,
+          #some(nops) -> tally_rc_ops(nops.post, tally_rc_ops(nops.pre, no)),
+        };
+        nr' = nr2;
+        na' = na2;
+        no' = no2;
+      };
+      reprs' = ns.nr;
+      aliases' = ns.na;
+      rc_ops' = ns.no;
+    };
+  };
+  is_entry = match module.entry { #some(e) -> e == fid, #none -> false };
+  FuncMemSummary(
+    func_id: fid,
+    name:,
+    exported: fdef.exported,
+    is_entry:,
+    is_prelude:,
+    region_count: regions.len,
+    owned_params: pst.owned,
+    borrowed_params: pst.borrowed,
+    reprs: acc.reprs,
+    aliases: acc.aliases,
+    rc_ops: acc.rc_ops,
+  )
+}
+
+/// Tallies value representation and alias counts for every [ValueId] in [vids].
+local tally_values(
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  vids: [ValueId],
+  reprs0: ReprCounts,
+  aliases0: AliasCounts,
+) -> (ReprCounts, AliasCounts) {
+  st = loop i {
+    initial .r = reprs0;
+    initial .a = aliases0;
+    while i < vids.len;
+    vid = vids[i] else #outOfBounds -> -1;
+    repr: ValueRepr = match zir_edge_fact(module, vid) {
+      #none -> #mixed,
+      #some(ef) -> edge_fact_value_repr(ef),
+    };
+    r' = match repr {
+      #unboxedScalar -> r with { total = r.total + 1, unboxed_scalar = r.unboxed_scalar + 1 },
+      #heapRc -> r with { total = r.total + 1, heap_rc = r.heap_rc + 1 },
+      #mixed -> r with { total = r.total + 1, mixed = r.mixed + 1 },
+    };
+    al: AliasClass = rc_plan_alias(rc_plan, vid);
+    a' = match al {
+      #unique -> a with { unique = a.unique + 1 },
+      #shared -> a with { shared = a.shared + 1 },
+      #borrowed -> a with { borrowed = a.borrowed + 1 },
+      #region(_) -> a with { region = a.region + 1 },
+      #unknown -> a with { unknown = a.unknown + 1 },
+    };
+  };
+  (st.r, st.a)
+}
+
+/// Accumulates RC op counts across [ops].
+local tally_rc_ops(ops: [RcOp], counts0: RcOpCounts) -> RcOpCounts {
+  def_op: RcOp = #dup(0);
+  loop i {
+    initial .c = counts0;
+    while i < ops.len;
+    op = ops[i] else #outOfBounds -> def_op;
+    c' = match op {
+      #dup(_) -> c with { dup = c.dup + 1 },
+      #drop(_) -> c with { drop = c.drop + 1 },
+      #tryReuse(_, _) -> c with { try_reuse = c.try_reuse + 1 },
+      #restitute(_, _, _) -> c with { restitute = c.restitute + 1 },
+      #dismantleTake(_, _, _, _) -> c with { dismantle_take = c.dismantle_take + 1 },
+      #dropResidual(_, _) -> c with { drop_residual = c.drop_residual + 1 },
+    };
+  }.c
+}
+
+/// Renders a [MemReport] in concise plain text or deterministic RFC 8259 JSON.
+///
+/// Mirrors `agent_mem::render_mem_report`.
+render_mem_report(report: MemReport, json: bool) -> Utf8String = render_mem_report_impl(report, json);

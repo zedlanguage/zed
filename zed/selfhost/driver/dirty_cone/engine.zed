@@ -1,0 +1,495 @@
+//! Glitch-free `O(c log c)` incremental dirty-cone wave propagation engine with two-phase atomic staging,
+//! exact budget pre-checks, epoch-stamped `O(1)`-reset scratch state, Adapton/BSalaC early cutoff, CALM
+//! barrier accounting, and deterministic eviction/teardown.
+//!
+//! Mirrors: crates/zed-driver/src/dirty_cone/engine.rs
+
+import driver.dirty_cone.{
+  ConeNodeId,
+  ConeOobErr,
+  DirtyConeError,
+  DirtyConeStats,
+  WaveReport,
+  cone_node_id,
+  cone_node_spec_sentinel,
+};
+
+import driver.dirty_cone.evict.{
+  EvictState,
+  evict_enqueue_succs,
+  evict_find_missing_input_root,
+  evict_mark_restored,
+  evict_rebuild_ancestors,
+  evict_state_clear,
+  evict_state_new,
+  evict_sweep_older_epochs,
+  evict_sync_missing,
+};
+
+import driver.dirty_cone.graph.{DirtyConeGraph, graph_is_sink, graph_preds};
+
+import driver.dirty_cone.stage.{
+  QueueItem,
+  StageEntry,
+  WaveCtx,
+  apply_touched_epochs,
+  finalize_wave_report,
+  init_engine_stats,
+  init_zero_digests,
+  precheck_arena_budget,
+  set_fact_addr,
+  sort_deltas_by_node,
+  stage_hash_int_val,
+  validate_wave_deltas_raw,
+  wave_ctx_new,
+  wave_queue_pop,
+  wave_queue_push,
+};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import rt.memo.{FactAddr, MemoLimits, fact_addr_eq, fact_addr_zero, memo_limits_unbounded};
+
+/// Pure node evaluator callback signature `(node_id, pred_values) -> #ok(int) | #err(DirtyConeError)`.
+type ConeEvalFn = (ConeNodeId, [int]) -> #ok(int) | #err(DirtyConeError);
+
+/// Stateful incremental execution engine driving glitch-free, atomic dirty-cone waves over a validated
+/// [DirtyConeGraph].
+///
+/// Mirrors `dirty_cone::DirtyConeEngine`.
+struct DirtyConeEngine {
+  graph: DirtyConeGraph,
+  limits: MemoLimits,
+  cached_present: [bool],
+  cached_val: [int],
+  cached_digest: [FactAddr],
+  cached_last_epoch: [int],
+  cached_len: int,
+  delta_stamp: [int],
+  queued_stamp: [int],
+  propagate_stamp: [int],
+  staged_stamp: [int],
+  staged_slot: [int],
+  evict_scan_stamp: [int],
+  active_scan_stamp: [int],
+  initialized: [bool],
+  initialized_count: int,
+  evict: EvictState,
+  wave_stamp: int,
+  stats: DirtyConeStats,
+}
+
+/// Creates an unbounded [DirtyConeEngine] for [graph].
+///
+/// Mirrors `DirtyConeEngine::new`.
+dirty_cone_engine_new(graph: DirtyConeGraph) -> DirtyConeEngine = dirty_cone_engine_with_limits(
+  graph,
+  memo_limits_unbounded(),
+);
+
+/// Creates a [DirtyConeEngine] with explicit [MemoLimits].
+///
+/// Mirrors `DirtyConeEngine::with_config`.
+dirty_cone_engine_with_limits(graph: DirtyConeGraph, limits: MemoLimits) -> DirtyConeEngine {
+  n = graph.nodes.len;
+  digs = init_zero_digests(n);
+  stats = init_engine_stats(graph);
+  DirtyConeEngine(
+    graph:,
+    limits:,
+    cached_present: fill_bools(n, false),
+    cached_val: fill_ints(n, 0),
+    cached_digest: digs,
+    cached_last_epoch: fill_ints(n, 0),
+    cached_len: 0,
+    delta_stamp: fill_ints(n, 0),
+    queued_stamp: fill_ints(n, 0),
+    propagate_stamp: fill_ints(n, 0),
+    staged_stamp: fill_ints(n, 0),
+    staged_slot: fill_ints(n, 0),
+    evict_scan_stamp: fill_ints(n, 0),
+    active_scan_stamp: fill_ints(n, 0),
+    initialized: fill_bools(n, false),
+    initialized_count: 0,
+    evict: evict_state_new(n),
+    wave_stamp: 0,
+    stats:,
+  )
+}
+
+/// Computes canonical BLAKE3 [FactAddr] digest for an integer value.
+cone_hash_int_val(v: int) -> FactAddr = stage_hash_int_val(v);
+
+/// Zero-allocation `O(1)` read of the latest cached `(value, digest)` for [id].
+///
+/// Mirrors `DirtyConeEngine::get_value`.
+engine_get_value(eng: DirtyConeEngine, id: ConeNodeId) -> #ok(#none | #some((int, FactAddr)))
+  | #err(DirtyConeError) {
+  if id.raw < 0 || id.raw >= eng.graph.nodes.len {
+    #err(#outOfBoundsNode(ConeOobErr(id:, node_count: eng.graph.nodes.len)))
+  } else if !(eng.cached_present[id.raw] else #outOfBounds -> false) { #ok(#none) } else {
+    v = eng.cached_val[id.raw] else #outOfBounds -> 0;
+    d = eng.cached_digest[id.raw] else #outOfBounds -> fact_addr_zero();
+    #ok(#some((v, d)))
+  }
+}
+
+/// Collects canonical digests for every initialized output sink node in ascending [ConeNodeId] order.
+///
+/// Mirrors `DirtyConeEngine::snapshot_all_outputs`.
+engine_snapshot_outputs(eng: DirtyConeEngine) -> [(ConeNodeId, FactAddr)] = loop i {
+  initial .out: [(ConeNodeId, FactAddr)] = [];
+  while i < eng.graph.sinks.len;
+  sink = eng.graph.sinks[i] else #outOfBounds -> cone_node_id(0);
+  if eng.cached_present[sink.raw] else #outOfBounds -> false {
+    d = eng.cached_digest[sink.raw] else #outOfBounds -> fact_addr_zero();
+    out' = out.push((sink, d));
+  };
+}.out;
+
+/// Commits a monotonic wave ([epoch]) of input [deltas], propagating ONLY the reachable changed dirty cone in
+/// strict ascending `(VersionRank, ConeNodeId)` order with Adapton/BSalaC early cutoff.
+///
+/// Mirrors `DirtyConeEngine::commit_wave`.
+engine_commit_wave(
+  eng0: DirtyConeEngine,
+  epoch: int,
+  deltas: [(ConeNodeId, int)],
+  eval_fn: ConeEvalFn,
+) -> #ok((DirtyConeEngine, WaveReport)) | #err(DirtyConeError) {
+  stamp = eng0.wave_stamp + 1;
+  eng1 = eng0 with { wave_stamp = stamp };
+  match validate_wave_deltas_raw(eng1.graph, eng1.stats.last_epoch, eng1.delta_stamp, epoch, stamp, deltas) {
+    #err(e) -> #err(e),
+    #ok(ds) -> {
+      eng2 = eng1 with { delta_stamp = ds };
+      sorted_d = sort_deltas_by_node(deltas);
+      ctx0 = wave_ctx_new(stamp);
+      match stage_wave_deltas(eng2, sorted_d, ctx0) {
+        #err(e) -> #err(e),
+        #ok(s_pair) -> {
+          (eng3, ctx1) = s_pair;
+          pq = prequeue_evicted_cones(eng3, ctx1);
+          (eng4, ctx2) = pq;
+          match propagate_dirty_cone(eng4, ctx2, eval_fn) {
+            #err(e) -> #err(e),
+            #ok(p_pair) -> {
+              (eng5, ctx3) = p_pair;
+              eng6 = commit_staged(eng5, epoch, ctx3.touched_nodes, ctx3.entries);
+              (ns, rep) = finalize_wave_report(eng6.stats, epoch, ctx3);
+              #ok((eng6 with { stats = ns }, rep))
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Evicts cached facts whose `last_accessed_epoch < min_epoch` and updates eviction tracking.
+///
+/// Mirrors `DirtyConeEngine::evict_older_than`.
+engine_evict_older_than(eng: DirtyConeEngine, min_epoch: int) -> (DirtyConeEngine, int) {
+  (pres, removed) = evict_sweep_older_epochs(
+    eng.graph.nodes.len,
+    eng.cached_present,
+    eng.cached_last_epoch,
+    min_epoch,
+  );
+  if removed == 0 { (eng, 0) } else {
+    ev1 = evict_sync_missing(eng.evict, eng.graph, eng.initialized, pres);
+    nlen = if eng.cached_len >= removed then eng.cached_len - removed else 0;
+    (eng with { cached_present = pres, cached_len = nlen, evict = ev1 }, removed)
+  }
+}
+
+/// Deterministic single-point teardown clearing every cached entry and resetting wave history.
+///
+/// Mirrors `DirtyConeEngine::release_all`.
+engine_release_all(eng: DirtyConeEngine) -> (DirtyConeEngine, int) {
+  released = eng.cached_len;
+  n = eng.graph.nodes.len;
+  e1 = eng with {
+    cached_present = fill_bools(n, false),
+    cached_len = 0,
+    initialized = fill_bools(n, false),
+    initialized_count = 0,
+    evict = evict_state_clear(eng.evict),
+    stats = eng.stats with { last_epoch = #none },
+  };
+  (e1, released)
+}
+
+/// Stages sorted wave input deltas and queues successors for changed inputs.
+local stage_wave_deltas(eng0: DirtyConeEngine, deltas: [(ConeNodeId, int)], ctx0: WaveCtx) -> #ok(
+  (DirtyConeEngine, WaveCtx),
+)
+  | #err(DirtyConeError) {
+  st = loop i {
+    initial .eng = eng0;
+    initial .ctx = ctx0;
+    initial .err: DirtyConeError | #none = #none;
+    while i < deltas.len && err is #none;
+    (id, val) = deltas[i] else #outOfBounds -> (cone_node_id(0), 0);
+    match stage_node_value(eng, id, val, ctx) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(res) -> {
+        (eng1, ctx1, digest, updated) = res;
+        c2 = ctx1 with {
+          dirty_cone_size = ctx1.dirty_cone_size + 1,
+          input_digests = ctx1.input_digests.push((id, digest)),
+        };
+        if updated {
+          c3 = if graph_is_sink(eng1.graph, id) then c2 with {
+            output_digests = c2.output_digests.push((id, digest)),
+          } else c2;
+          c4 = c3 with { updated_inputs = c3.updated_inputs.push(id) };
+          eq = evict_enqueue_succs(eng1.graph, id, eng1.propagate_stamp, eng1.queued_stamp, c4);
+          (ps, qs, c5) = eq;
+          eng' = eng1 with { propagate_stamp = ps, queued_stamp = qs };
+          ctx' = c5;
+        } else {
+          eng' = eng1;
+          ctx' = c2 with { cutoff_nodes = c2.cutoff_nodes.push(id) };
+        };
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.eng, st.ctx)), e -> #err(e) }
+}
+
+/// Pre-queues evicted descendants in the active wave's forward cone.
+local prequeue_evicted_cones(eng0: DirtyConeEngine, ctx0: WaveCtx) -> (DirtyConeEngine, WaveCtx) {
+  if eng0.evict.evicted_nodes.len == 0 { (eng0, ctx0) } else {
+    ev1 = if eng0.evict.evicted_ancestors_dirty { evict_rebuild_ancestors(eng0.evict, eng0.graph) } else {
+      eng0.evict
+    };
+    eng1 = eng0 with { evict = ev1 };
+    cur_gen = ev1.evict_gen;
+    def_n = cone_node_spec_sentinel();
+    empty_ns: [ConeNodeId] = [];
+    seed = loop i {
+      initial .w: [ConeNodeId] = [];
+      while i < ctx0.input_digests.len;
+      (in_id, _) = ctx0.input_digests[i] else #outOfBounds -> (cone_node_id(0), fact_addr_zero());
+      if (ev1.evicted_ancestors_gen[in_id.raw] else #outOfBounds -> 0) == cur_gen {
+        w' = w.concat(ev1.evicted_succs.get(in_id.raw) else #notFound -> empty_ns);
+      };
+    }.w;
+    st = loop {
+      initial .eng = eng1;
+      initial .ctx = ctx0;
+      initial work = seed;
+      while work.len > 0;
+      popped = work.pop();
+      match popped {
+        #empty -> {
+          work' = [];
+        },
+        (rest, node) -> {
+          idx = node.raw;
+          if (ev1.evicted_ancestors_gen[idx] else #outOfBounds -> 0) != cur_gen
+            || (eng.evict_scan_stamp[idx] else #outOfBounds -> 0) == ctx.stamp {
+            work' = rest;
+          } else {
+            e1 = eng with { evict_scan_stamp = set_int(eng.evict_scan_stamp, idx, ctx.stamp) };
+            is_ev = (e1.staged_stamp[idx] else #outOfBounds -> 0) != ctx.stamp
+              && e1.evict.evicted_nodes.contains(idx);
+            (e2, c2) = if is_ev {
+              ps = set_int(e1.propagate_stamp, idx, ctx.stamp);
+              if (e1.queued_stamp[idx] else #outOfBounds -> 0) != ctx.stamp {
+                qs = set_int(e1.queued_stamp, idx, ctx.stamp);
+                rk = (e1.graph.nodes[idx] else #outOfBounds -> def_n).rank;
+                (
+                  e1 with { propagate_stamp = ps, queued_stamp = qs },
+                  ctx with { heap_q = wave_queue_push(ctx.heap_q, QueueItem(rank: rk, id: node)) },
+                )
+              } else { (e1 with { propagate_stamp = ps }, ctx) }
+            } else { (e1, ctx) };
+            eng' = e2;
+            ctx' = c2;
+            work' = rest.concat(ev1.evicted_succs.get(idx) else #notFound -> empty_ns);
+          };
+        },
+      };
+    };
+    (st.eng, st.ctx)
+  }
+}
+
+/// Propagates the dirty cone in strict ascending `(VersionRank, ConeNodeId)` order.
+local propagate_dirty_cone(eng0: DirtyConeEngine, ctx0: WaveCtx, eval_fn: ConeEvalFn) -> #ok(
+  (DirtyConeEngine, WaveCtx),
+)
+  | #err(DirtyConeError) {
+  def_n = cone_node_spec_sentinel();
+  st = loop {
+    initial .eng = eng0;
+    initial .ctx = ctx0;
+    initial .err: DirtyConeError | #none = #none;
+    initial done = false;
+    while !done && err is #none;
+    popped = wave_queue_pop(ctx.heap_q);
+    (next_q, top_opt) = popped;
+    match top_opt {
+      #none -> {
+        done' = true;
+      },
+      qitem -> {
+        u = qitem.id;
+        c1 = ctx with { heap_q = next_q, dirty_cone_size = ctx.dirty_cone_size + 1 };
+        node = eng.graph.nodes[u.raw] else #outOfBounds -> def_n;
+        match eval_node(eng, u, c1, eval_fn) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok(ev_pair) -> {
+            (new_val, c1b) = ev_pair;
+            cb = if node.mode == #calmBarrier then c1b.calm_barriers_fired.push(
+              u,
+            ) else c1b.calm_barriers_fired;
+            c2 = c1b with { evaluated_nodes = c1b.evaluated_nodes.push(u), calm_barriers_fired = cb };
+            match stage_node_value(eng, u, new_val, c2) {
+              #err(e) -> {
+                err' = e;
+              },
+              #ok(res) -> {
+                (e1, c3, digest, updated) = res;
+                if (e1.propagate_stamp[u.raw] else #outOfBounds -> 0) != c3.stamp {
+                  eng' = e1;
+                  ctx' = c3;
+                } else if updated {
+                  c4 = if graph_is_sink(e1.graph, u) then c3 with {
+                    output_digests = c3.output_digests.push((u, digest)),
+                  } else c3;
+                  eq = evict_enqueue_succs(e1.graph, u, e1.propagate_stamp, e1.queued_stamp, c4);
+                  (ps, qs, c5) = eq;
+                  eng' = e1 with { propagate_stamp = ps, queued_stamp = qs };
+                  ctx' = c5;
+                } else {
+                  eng' = e1;
+                  ctx' = c3 with { cutoff_nodes = c3.cutoff_nodes.push(u) };
+                };
+              },
+            };
+          },
+        };
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.eng, st.ctx)), e -> #err(e) }
+}
+
+/// Checks early cutoff and stages one node value after verifying `MemoLimits` budget.
+local stage_node_value(eng: DirtyConeEngine, id: ConeNodeId, val: int, ctx: WaveCtx) -> #ok(
+  (DirtyConeEngine, WaveCtx, FactAddr, bool),
+)
+  | #err(DirtyConeError) {
+  new_dig = cone_hash_int_val(val);
+  has_old = eng.cached_present[id.raw] else #outOfBounds -> false;
+  same = has_old
+    && fact_addr_eq(eng.cached_digest[id.raw] else #outOfBounds -> fact_addr_zero(), new_dig)
+    && (eng.cached_val[id.raw] else #outOfBounds -> 0) == val;
+  if same { #ok((eng, ctx with { touched_nodes = ctx.touched_nodes.push(id) }, new_dig, false)) } else {
+    is_fresh = !has_old;
+    next_ins = if is_fresh then ctx.new_inserts + 1 else ctx.new_inserts;
+    budget_ok = if is_fresh then precheck_arena_budget(eng.cached_len, 0, eng.limits, next_ins) else #ok;
+    match budget_ok {
+      #err(e) -> #err(e),
+      #ok -> {
+        slot = ctx.entries.len;
+        e1 = eng with {
+          staged_stamp = set_int(eng.staged_stamp, id.raw, ctx.stamp),
+          staged_slot = set_int(eng.staged_slot, id.raw, slot),
+        };
+        c1 = ctx with {
+          new_inserts = next_ins,
+          entries = ctx.entries.push(StageEntry(id:, value: val, digest: new_dig, is_fresh:)),
+        };
+        #ok((e1, c1, new_dig, true))
+      },
+    }
+  }
+}
+
+/// Atomically commits all touched epochs and staged [entries] at [epoch].
+local commit_staged(
+  eng0: DirtyConeEngine,
+  epoch: int,
+  touched: [ConeNodeId],
+  entries: [StageEntry],
+) -> DirtyConeEngine {
+  t_eps = apply_touched_epochs(eng0.cached_present, eng0.cached_last_epoch, touched, epoch);
+  def_e = StageEntry(id: cone_node_id(0), value: 0, digest: fact_addr_zero(), is_fresh: false);
+  loop i {
+    initial .eng = eng0 with { cached_last_epoch = t_eps };
+    while i < entries.len;
+    ent = entries[i] else #outOfBounds -> def_e;
+    idx = ent.id.raw;
+    clen = if ent.is_fresh then eng.cached_len + 1 else eng.cached_len;
+    was_init = eng.initialized[idx] else #outOfBounds -> false;
+    (init1, icnt1, ev1) = if ent.is_fresh {
+      if !was_init { (set_bool(eng.initialized, idx, true), eng.initialized_count + 1, eng.evict) } else {
+        (eng.initialized, eng.initialized_count, evict_mark_restored(eng.evict, eng.graph, ent.id))
+      }
+    } else { (eng.initialized, eng.initialized_count, eng.evict) };
+    eng' = eng with {
+      cached_present = set_bool(eng.cached_present, idx, true),
+      cached_val = set_int(eng.cached_val, idx, ent.value),
+      cached_digest = set_fact_addr(eng.cached_digest, idx, ent.digest),
+      cached_last_epoch = set_int(eng.cached_last_epoch, idx, epoch),
+      cached_len = clen,
+      initialized = init1,
+      initialized_count = icnt1,
+      evict = ev1,
+    };
+  }.eng
+}
+
+/// Gathers predecessor values for [node_id] and invokes [eval_fn].
+local eval_node(eng: DirtyConeEngine, node_id: ConeNodeId, ctx: WaveCtx, eval_fn: ConeEvalFn) -> #ok(
+  (int, WaveCtx),
+)
+  | #err(DirtyConeError) {
+  preds = graph_preds(eng.graph, node_id);
+  def_e = StageEntry(id: cone_node_id(0), value: 0, digest: fact_addr_zero(), is_fresh: false);
+  st = loop i {
+    initial .pvals: [int] = [];
+    initial .touched = ctx.touched_nodes;
+    initial .err: DirtyConeError | #none = #none;
+    while i < preds.len && err is #none;
+    pred = preds[i] else #outOfBounds -> cone_node_id(0);
+    idx = pred.raw;
+    if (eng.staged_stamp[idx] else #outOfBounds -> 0) == ctx.stamp {
+      slot = eng.staged_slot[idx] else #outOfBounds -> 0;
+      pvals' = pvals.push((ctx.entries[slot] else #outOfBounds -> def_e).value);
+    } else if eng.cached_present[idx] else #outOfBounds -> false {
+      pvals' = pvals.push(eng.cached_val[idx] else #outOfBounds -> 0);
+      touched' = touched.push(pred);
+    } else {
+      is_init_d = (eng.initialized[idx] else #outOfBounds -> false) && graph_preds(eng.graph, pred).len > 0;
+      root = if is_init_d {
+        match evict_find_missing_input_root(
+          eng.graph,
+          pred,
+          ctx.stamp,
+          eng.staged_stamp,
+          eng.cached_present,
+        ) {
+          #none -> pred,
+          r -> r,
+        }
+      } else { pred };
+      err' = #missingInputValue(root);
+    };
+  };
+  match st.err {
+    #none -> match eval_fn(node_id, st.pvals) {
+      #err(e) -> #err(e),
+      #ok(v) -> #ok((v, ctx with { touched_nodes = st.touched })),
+    },
+    e -> #err(e),
+  }
+}

@@ -1,0 +1,481 @@
+//! Data model and deterministic plain-text / RFC 8259 JSON rendering for `driver.agent_query`.
+//!
+//! Mirrors: crates/zed-driver/src/agent_query_render.rs
+
+import driver.agent_handles.{DeclEntry, unwrap_annotated};
+
+import driver.agent_json.{
+  JsonWriter,
+  json_begin_field_arr,
+  json_begin_field_obj,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_int,
+  json_field_opt_str,
+  json_field_raw,
+  json_field_str,
+  json_finish,
+  json_writer_new,
+};
+
+import driver.s1_core.text.{dec_str, str_cmp, str_trim_end_nl};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty, sym_id};
+
+import resolve.model.{DefInfo, Resolution};
+
+import span.types.{Span, span_eq};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_ty};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
+
+/// Exact structural query selector for `zedc query`.
+///
+/// Mirrors `agent_query_render::QueryMode`.
+type QueryMode = #refs(Utf8String) | #calls(Utf8String) | #usesPort(Utf8String) | #handle(Utf8String);
+
+/// Single structural match returned by `query_source`.
+///
+/// Mirrors `agent_query_render::QueryHit`.
+struct QueryHit {
+  kind: Utf8String,
+  name: Utf8String,
+  enclosing_decl: Utf8String | #none,
+  line: int,
+  col: int,
+  span_start: int,
+  span_end: int,
+  snippet: Utf8String,
+}
+
+/// Complete structured response for `zedc query`.
+///
+/// Mirrors `agent_query_render::QueryOutput`.
+struct QueryOutput {
+  file: Utf8String,
+  unit_hash: Utf8String,
+  mode: Utf8String,
+  target: Utf8String,
+  matched_decl: DeclEntry | #none,
+  hits: [QueryHit],
+}
+
+/// Sentinel [QueryHit] for unreachable array-index fallbacks.
+query_hit_sentinel() -> QueryHit = QueryHit(
+  kind: "",
+  name: "",
+  enclosing_decl: #none,
+  line: 0,
+  col: 0,
+  span_start: 0,
+  span_end: 0,
+  snippet: "",
+);
+
+/// Renders a [QueryOutput] in concise plain text or deterministic RFC 8259 JSON.
+///
+/// Mirrors `agent_query_render::render_query`.
+render_query(q: QueryOutput, json: bool) -> Utf8String {
+  if !json {
+    hdr = q.file ++ " (query=" ++ q.mode ++ " `" ++ q.target ++ "`, " ++ dec_str(q.hits.len) ++ " hit(s))\n";
+    def_h = query_hit_sentinel();
+    body = loop i {
+      initial .out = hdr;
+      while i < q.hits.len;
+      h = q.hits[i] else #outOfBounds -> def_h;
+      scope = match h.enclosing_decl { #none -> "<top>", s -> s };
+      out' = out
+        ++ "  L"
+        ++ dec_str(h.line)
+        ++ ":"
+        ++ dec_str(h.col)
+        ++ " ["
+        ++ h.kind
+        ++ "] ("
+        ++ scope
+        ++ ") "
+        ++ h.name
+        ++ "  | "
+        ++ h.snippet
+        ++ "\n";
+    }.out;
+    str_trim_end_nl(body)
+  } else { render_query_json(q) }
+}
+
+/// Writes `"hits":[...]` array into [w].
+local write_query_hits_json(w: JsonWriter, hits: [QueryHit]) -> JsonWriter {
+  def_h = query_hit_sentinel();
+  w1 = loop i {
+    initial .cur = json_begin_field_arr(w, "hits");
+    while i < hits.len;
+    h = hits[i] else #outOfBounds -> def_h;
+    cur' = json_end_obj(
+      json_field_str(
+        json_field_int(
+          json_field_int(
+            json_field_int(
+              json_field_int(
+                json_field_opt_str(
+                  json_field_str(json_field_str(json_begin_obj(cur), "kind", h.kind), "name", h.name),
+                  "enclosing_decl",
+                  h.enclosing_decl,
+                ),
+                "line",
+                h.line,
+              ),
+              "col",
+              h.col,
+            ),
+            "span_start",
+            h.span_start,
+          ),
+          "span_end",
+          h.span_end,
+        ),
+        "snippet",
+        h.snippet,
+      ),
+    );
+  }.cur;
+  json_end_arr(w1)
+}
+
+/// Renders [q] as RFC 8259 JSON.
+local render_query_json(q: QueryOutput) -> Utf8String {
+  w0 = json_field_int(
+    json_field_str(
+      json_field_str(
+        json_field_str(
+          json_field_str(
+            json_field_str(json_begin_obj(json_writer_new(256)), "schema", "zedc.query.v1"),
+            "file",
+            q.file,
+          ),
+          "unit_hash",
+          q.unit_hash,
+        ),
+        "mode",
+        q.mode,
+      ),
+      "target",
+      q.target,
+    ),
+    "count",
+    q.hits.len,
+  );
+  w1 = match q.matched_decl {
+    #none -> json_field_raw(w0, "decl", "null"),
+    d -> json_end_obj(
+      json_field_str(
+        json_field_int(
+          json_field_int(
+            json_field_str(
+              json_field_str(
+                json_field_str(
+                  json_field_str(json_begin_field_obj(w0, "decl"), "handle", d.short_handle),
+                  "hash",
+                  d.full_hash,
+                ),
+                "kind",
+                d.kind,
+              ),
+              "name",
+              d.name,
+            ),
+            "line_start",
+            d.line_start,
+          ),
+          "line_end",
+          d.line_end,
+        ),
+        "signature",
+        d.signature,
+      ),
+    ),
+  };
+  json_finish(json_end_obj(write_query_hits_json(w1, q.hits)))
+}
+
+/// Compares two [QueryHit] records by `(span_start, span_end, kind, name)`.
+local hit_le(a: QueryHit, b: QueryHit) -> bool {
+  if a.span_start != b.span_start { a.span_start < b.span_start } else if a.span_end != b.span_end {
+    a.span_end < b.span_end
+  } else {
+    c1 = str_cmp(a.kind, b.kind);
+    if c1 != 0 then c1 < 0 else str_cmp(a.name, b.name) <= 0
+  }
+}
+
+/// Merges two sorted [QueryHit] slices.
+local merge_hits(a: [QueryHit], b: [QueryHit]) -> [QueryHit] {
+  def_h = query_hit_sentinel();
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial out: [QueryHit] = [];
+    while i < a.len || j < b.len;
+    if i >= a.len {
+      out' = out.push(b[j] else #outOfBounds -> def_h);
+      j' = j + 1;
+    } else if j >= b.len {
+      out' = out.push(a[i] else #outOfBounds -> def_h);
+      i' = i + 1;
+    } else {
+      ae = a[i] else #outOfBounds -> def_h;
+      be = b[j] else #outOfBounds -> def_h;
+      if hit_le(ae, be) {
+        out' = out.push(ae);
+        i' = i + 1;
+      } else {
+        out' = out.push(be);
+        j' = j + 1;
+      };
+    };
+    out
+  }
+}
+
+/// Canonically sorts [hits] in `O(n log n)` by `(span_start, span_end, kind, name)`.
+///
+/// Mirrors `agent_query_render::sort_hits`.
+sort_hits(hits: [QueryHit]) -> [QueryHit] {
+  n = hits.len;
+  if n <= 1 { hits } else {
+    loop {
+      initial cur = hits;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [QueryHit] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        acc' = acc.concat(merge_hits(cur.slice(lo, mid), cur.slice(mid, hi)));
+        lo' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+      cur
+    }
+  }
+}
+
+/// Returns the enclosing top-level declaration name containing [sp] via `O(log n)` binary search.
+///
+/// Mirrors `agent_query_render::enclosing_decl_name`.
+enclosing_decl_name(decls: [DeclEntry], sp: Span) -> Utf8String | #none {
+  n = decls.len;
+  if n == 0 { #none } else {
+    idx = loop {
+      initial .l = 0;
+      initial .r = n;
+      while l < r;
+      mid = (l + r) div 2;
+      end_off = match decls[mid] { #outOfBounds -> 0, d -> d.span.end.raw };
+      if end_off <= sp.start.raw {
+        l' = mid + 1;
+      } else {
+        r' = mid;
+      };
+    }.l;
+    match decls[idx] {
+      #outOfBounds -> #none,
+      d -> if d.span.start.raw <= sp.start.raw && sp.end.raw <= d.span.end.raw then d.name else #none,
+    }
+  }
+}
+
+/// Extracts surface identifier name for an expression node.
+///
+/// Mirrors `agent_query_render::expr_name`.
+expr_name(arena: AstArena, eid: ExprId, interner: StringInterner) -> Utf8String = match arena_expr(
+  arena,
+  eid,
+) {
+  #name(s) -> interner_resolve_or_empty(interner, s),
+  #field(f) -> interner_resolve_or_empty(interner, f.field),
+  #safeField(f) -> interner_resolve_or_empty(interner, f.field),
+  _ -> "<expr>",
+};
+
+/// Extracts surface identifier name for a type node.
+///
+/// Mirrors `agent_query_render::type_name`.
+type_name(arena: AstArena, tid: TypeId, interner: StringInterner) -> Utf8String = match arena_ty(arena, tid) {
+  #name(path) -> last_sym_or(path, interner, "<type>"),
+  #apply(ap) -> last_sym_or(ap.path, interner, "<type>"),
+  _ -> "<type>",
+};
+
+/// Extracts surface identifier name for a pattern node.
+///
+/// Mirrors `agent_query_render::pat_name`.
+pat_name(arena: AstArena, pid: PatId, interner: StringInterner) -> Utf8String = match arena_pat(arena, pid) {
+  #name(s) -> interner_resolve_or_empty(interner, s),
+  #ctor(c) -> last_sym_or(c.path, interner, "<pat>"),
+  _ -> "<pat>",
+};
+
+/// Returns the resolved string of the last symbol in [path], or [fallback].
+local last_sym_or(path: [SymId], interner: StringInterner, fallback: Utf8String) -> Utf8String {
+  if path.len == 0 { fallback } else {
+    s = path[path.len - 1] else #outOfBounds -> SymId(raw: 0);
+    interner_resolve_or_empty(interner, s)
+  }
+}
+
+/// Returns `true` when [target] names port [port] via `::port` or a path segment.
+///
+/// Mirrors `agent_query_render::push_target_matches`.
+push_target_matches(target: PushTarget, interner: StringInterner, port: Utf8String) -> bool {
+  port_hit = match target.port { #none -> false, p -> interner_resolve_or_empty(interner, p) == port };
+  if port_hit { true } else {
+    loop i {
+      initial .found = false;
+      while i < target.path.len && !found;
+      seg = target.path[i] else #outOfBounds -> SymId(raw: 0);
+      if interner_resolve_or_empty(interner, seg) == port {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Semantic check that [eid] accesses port [port] (through `::facet` or a port/unit/ambient receiver) rather
+/// than a pure record field or UFCS call.
+///
+/// Mirrors `agent_query_render::expr_matches_port_sem`.
+expr_matches_port_sem(
+  arena: AstArena,
+  enclosing_decl: DeclId,
+  expr_res: int ->? Resolution,
+  defs: [DefInfo],
+  selected_calls: int ->? int,
+  expr_is_concrete: int ->? bool,
+  interner: StringInterner,
+  eid: ExprId,
+  port: Utf8String,
+) -> bool = match arena_expr(arena, eid) {
+  #readFacet(rf) -> interner_resolve_or_empty(interner, rf.facet) == port,
+  #field(f) -> check_field_port_sem(
+    arena,
+    enclosing_decl,
+    expr_res,
+    defs,
+    selected_calls,
+    expr_is_concrete,
+    interner,
+    eid,
+    f.receiver,
+    f.field,
+    port,
+  ),
+  #safeField(f) -> check_field_port_sem(
+    arena,
+    enclosing_decl,
+    expr_res,
+    defs,
+    selected_calls,
+    expr_is_concrete,
+    interner,
+    eid,
+    f.receiver,
+    f.field,
+    port,
+  ),
+  _ -> false,
+};
+
+/// Checks field/safe-field port semantics on [receiver].[field].
+local check_field_port_sem(
+  arena: AstArena,
+  enclosing_decl: DeclId,
+  expr_res: int ->? Resolution,
+  defs: [DefInfo],
+  selected_calls: int ->? int,
+  expr_is_concrete: int ->? bool,
+  interner: StringInterner,
+  eid: ExprId,
+  receiver: ExprId,
+  field: SymId,
+  port: Utf8String,
+) -> bool {
+  if interner_resolve_or_empty(interner, field) != port || selected_calls.contains(eid) {
+    false
+  } else if expr_is_concrete.get(receiver) else #notFound -> false { false } else {
+    match expr_res.get(receiver) {
+      #resUnitQual(_) -> true,
+      #resSingle(did) -> match defs[did.raw] {
+        #outOfBounds -> false,
+        info -> match info.kind {
+          #dkPrelude(_) -> true,
+          #dkParam -> !decl_param_is_any(arena, enclosing_decl, info.span, interner),
+          _ -> false,
+        },
+      },
+      #notFound -> is_ambient_port_receiver(arena, receiver, interner),
+      #resError -> is_ambient_port_receiver(arena, receiver, interner),
+      _ -> false,
+    }
+  }
+}
+
+/// Returns `true` when [receiver] is an unresolved ambient port root (`io`, `sys`, `std`, ...).
+local is_ambient_port_receiver(arena: AstArena, receiver: ExprId, interner: StringInterner) -> bool {
+  match arena_expr(arena, receiver) {
+    #name(s) -> {
+      match interner_resolve_or_empty(interner, s) {
+        ("io" | "sys" | "os" | "std" | "stdio" | "fs" | "net" | "env" | "port") -> true,
+        _ -> false,
+      }
+    },
+    _ -> false,
+  }
+}
+
+/// Returns `true` when the parameter matching [param_span] on [decl_id] is annotated `any`/`Any`/`never`.
+local decl_param_is_any(
+  arena: AstArena,
+  decl_id: DeclId,
+  param_span: Span,
+  interner: StringInterner,
+) -> bool {
+  inner = unwrap_annotated(arena, decl_id);
+  empty_ps: [Param] = [];
+  params: [Param] = match arena_decl(arena, inner) {
+    #function(f) -> f.params,
+    #method(m) -> m.params,
+    _ -> empty_ps,
+  };
+  loop i {
+    initial .hit = false;
+    while i < params.len && !hit;
+    is_hit = match params[i] {
+      #outOfBounds -> false,
+      p -> if span_eq(p.span, param_span) {
+        match p.ty {
+          #none -> false,
+          tid -> match arena_ty(arena, tid) {
+            #name(path) -> if path.len == 1 {
+              p0 = path[0] else #outOfBounds -> SymId(raw: 0);
+              s = interner_resolve_or_empty(interner, sym_id(p0.raw));
+              s == "any" || s == "Any" || s == "never" || s == "Never"
+            } else { false },
+            _ -> false,
+          },
+        }
+      } else { false },
+    };
+    if is_hit {
+      hit' = true;
+    };
+  }.hit
+}

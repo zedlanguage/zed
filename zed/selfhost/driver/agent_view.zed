@@ -1,0 +1,372 @@
+//! Token-budgeted scoped source views (`zedc view`) over sole canonical `.zed` source files with
+//! deterministic `O(n log n)` `#handle` annotations.
+//!
+//! Mirrors: crates/zed-driver/src/agent_view.rs
+
+import driver.agent_handles.{DeclEntry, decl_entry_sentinel, extract_decl_entries, resolve_handle};
+
+import driver.agent_json.{
+  JsonWriter,
+  hash_source_hex,
+  json_begin_field_arr,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_bool,
+  json_field_int,
+  json_field_opt_str,
+  json_field_str,
+  json_finish,
+  json_writer_new,
+};
+
+import driver.s1_core.error.{DriverError, io_err, rt_err};
+
+import driver.s1_core.text.{
+  dec_str,
+  parse_uint_ascii,
+  str_contains,
+  str_join,
+  str_pad_left,
+  str_slice_byte,
+  str_split_lines,
+  str_starts_with,
+  str_trim,
+  str_trim_end_nl,
+};
+
+import intern.interner.{interner_new};
+
+import span.source.{source_map_get, source_map_new};
+
+import syntax.parser.{parse_module};
+
+/// Default radius (lines above and below) for `zedc view --around`.
+///
+/// Mirrors `agent_view::DEFAULT_AROUND_RADIUS`.
+default_around_radius() -> int = 10;
+
+/// Payload for `#around` mode in [ViewMode].
+struct ViewAround { target: Utf8String, radius: int }
+
+/// Scoped selection mode for [view_source].
+///
+/// Mirrors `agent_view::ViewMode`.
+type ViewMode = #full | #outline | #decl(Utf8String) | #around(ViewAround);
+
+/// Options controlling [view_source].
+///
+/// Mirrors `agent_view::ViewOptions`.
+struct ViewOptions { mode: ViewMode, handles: bool }
+
+/// Default [ViewOptions] (`#full`, `handles: false`).
+view_options_default() -> ViewOptions = ViewOptions(mode: #full, handles: false);
+
+/// One source line returned by a scoped view.
+///
+/// Mirrors `agent_view::ViewLine`.
+struct ViewLine { line: int, text: Utf8String, handle: Utf8String | #none }
+
+/// Structured result of `zedc view`.
+///
+/// Mirrors `agent_view::ViewOutput`.
+struct ViewOutput {
+  file: Utf8String,
+  unit_hash: Utf8String,
+  total_lines: int,
+  mode: Utf8String,
+  show_handles: bool,
+  decls: [DeclEntry],
+  lines: [ViewLine],
+}
+
+/// Produces a scoped, deterministic view over canonical `.zed` [source].
+///
+/// Mirrors `agent_view::view_source`.
+view_source(file_name: Utf8String, source: Utf8String, opts: ViewOptions) -> #ok(ViewOutput)
+  | #err(DriverError) = match source_map_new().add_file(file_name, source) {
+  #fileTooLarge(_, _) -> #err(io_err("source file too large")),
+  #tooManyFiles -> #err(io_err("too many source files")),
+  (sources, file_id) -> {
+    (interner, parsed) = parse_module(file_id, source, interner_new());
+    match source_map_get(sources, file_id) {
+      #none -> #err(rt_err("missing source file entry")),
+      sf -> {
+        all_decls = extract_decl_entries(parsed.arena, parsed.top_decls, interner, sf, source.byte_len);
+        raw_lines = str_split_lines(source);
+        total_lines = raw_lines.len;
+        unit_hash = hash_source_hex(source);
+        handle_by_line = build_handle_line_map(all_decls, opts.handles);
+        match select_view_slice(all_decls, raw_lines, handle_by_line, opts.mode) {
+          #err(e) -> #err(e),
+          #ok(sel) -> {
+            (mode, decls, lines) = sel;
+            #ok(
+              ViewOutput(
+                file: file_name,
+                unit_hash:,
+                total_lines:,
+                mode:,
+                show_handles: opts.handles,
+                decls:,
+                lines:,
+              ),
+            )
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Selects `(mode_tag, decls, lines)` according to [mode].
+local select_view_slice(
+  all_decls: [DeclEntry],
+  raw_lines: [Utf8String],
+  handle_by_line: int ->? Utf8String,
+  mode: ViewMode,
+) -> #ok((Utf8String, [DeclEntry], [ViewLine])) | #err(DriverError) {
+  total_lines = raw_lines.len;
+  match mode {
+    #outline -> #ok(("outline", all_decls, [])),
+    #full -> #ok(("full", all_decls, slice_lines(raw_lines, 1, total_lines, handle_by_line))),
+    #decl(selector) -> match select_decl(all_decls, selector) {
+      #err(e) -> #err(e),
+      #ok(matched) -> {
+        ls = slice_lines(raw_lines, matched.line_start, matched.line_end, handle_by_line);
+        #ok(("decl", [matched], ls))
+      },
+    },
+    #around(ar) -> match resolve_around_line(raw_lines, ar.target) {
+      #err(e) -> #err(e),
+      #ok(center) -> {
+        lo0 = center - ar.radius;
+        lo = if lo0 < 1 then 1 else lo0;
+        lim = if total_lines < 1 then 1 else total_lines;
+        hi0 = center + ar.radius;
+        hi = if hi0 > lim then lim else hi0;
+        ls = slice_lines(raw_lines, lo, hi, handle_by_line);
+        def_e = decl_entry_sentinel();
+        overlapping = loop i {
+          initial .acc: [DeclEntry] = [];
+          while i < all_decls.len;
+          d = all_decls[i] else #outOfBounds -> def_e;
+          if d.line_end >= lo && d.line_start <= hi {
+            acc' = acc.push(d);
+          };
+        }.acc;
+        #ok(("around", overlapping, ls))
+      },
+    },
+  }
+}
+
+/// Renders a [ViewOutput] in concise plain text or deterministic RFC 8259 JSON.
+///
+/// Mirrors `agent_view::render_view`.
+render_view(view: ViewOutput, json: bool) -> Utf8String {
+  if !json { render_view_plain(view) } else {
+    w0 = json_field_bool(
+      json_field_int(
+        json_field_str(
+          json_field_str(
+            json_field_str(
+              json_field_str(json_begin_obj(json_writer_new(512)), "schema", "zedc.view.v1"),
+              "file",
+              view.file,
+            ),
+            "unit_hash",
+            view.unit_hash,
+          ),
+          "mode",
+          view.mode,
+        ),
+        "total_lines",
+        view.total_lines,
+      ),
+      "handles",
+      view.show_handles,
+    );
+    def_e = decl_entry_sentinel();
+    w1 = loop i {
+      initial .cur = json_begin_field_arr(w0, "decls");
+      while i < view.decls.len;
+      cur' = write_decl_json(cur, view.decls[i] else #outOfBounds -> def_e);
+    }.cur;
+    w2 = json_end_arr(w1);
+    def_l = ViewLine(line: 0, text: "", handle: #none);
+    w3 = loop i {
+      initial .cur = json_begin_field_arr(w2, "lines");
+      while i < view.lines.len;
+      ln = view.lines[i] else #outOfBounds -> def_l;
+      cur' = json_end_obj(
+        json_field_opt_str(
+          json_field_str(json_field_int(json_begin_obj(cur), "line", ln.line), "text", ln.text),
+          "handle",
+          ln.handle,
+        ),
+      );
+    }.cur;
+    json_finish(json_end_obj(json_end_arr(w3)))
+  }
+}
+
+/// Renders a [ViewOutput] in concise plain text.
+local render_view_plain(view: ViewOutput) -> Utf8String {
+  hlen = if view.unit_hash.byte_len < 12 then view.unit_hash.byte_len else 12;
+  short_hash = str_slice_byte(view.unit_hash, 0, hlen);
+  hdr = view.file
+    ++ " (mode="
+    ++ view.mode
+    ++ ", hash="
+    ++ short_hash
+    ++ ", lines="
+    ++ dec_str(view.total_lines)
+    ++ ")\n";
+  if view.mode == "outline" {
+    def_e = decl_entry_sentinel();
+    body = loop i {
+      initial .out = hdr;
+      while i < view.decls.len;
+      d = view.decls[i] else #outOfBounds -> def_e;
+      htag = if view.show_handles then d.short_handle ++ " " else "";
+      row = "  "
+        ++ htag
+        ++ "L"
+        ++ dec_str(d.line_start)
+        ++ "-L"
+        ++ dec_str(d.line_end)
+        ++ " ["
+        ++ d.kind
+        ++ "] "
+        ++ d.signature
+        ++ "\n";
+      doc_ln = match d.doc_first_line { #none -> "", doc -> "    /// " ++ doc ++ "\n" };
+      out' = out ++ row ++ doc_ln;
+    }.out;
+    str_trim_end_nl(body)
+  } else {
+    def_l = ViewLine(line: 0, text: "", handle: #none);
+    body = loop i {
+      initial .out = hdr;
+      while i < view.lines.len;
+      ln = view.lines[i] else #outOfBounds -> def_l;
+      lno = str_pad_left(dec_str(ln.line), 4);
+      tail = match ln.handle { #none -> "\n", h -> "  // " ++ h ++ "\n" };
+      out' = out ++ lno ++ " | " ++ ln.text ++ tail;
+    }.out;
+    str_trim_end_nl(body)
+  }
+}
+
+/// Writes one [DeclEntry] JSON object into [w].
+local write_decl_json(w: JsonWriter, d: DeclEntry) -> JsonWriter {
+  w1 = json_field_str(
+    json_field_str(
+      json_field_str(json_field_str(json_begin_obj(w), "handle", d.short_handle), "hash", d.full_hash),
+      "interface_fingerprint",
+      d.interface_fingerprint,
+    ),
+    "kind",
+    d.kind,
+  );
+  w2 = json_field_int(
+    json_field_int(
+      json_field_bool(json_field_str(w1, "name", d.name), "local", d.is_local),
+      "line_start",
+      d.line_start,
+    ),
+    "line_end",
+    d.line_end,
+  );
+  json_end_obj(json_field_opt_str(json_field_str(w2, "signature", d.signature), "doc", d.doc_first_line))
+}
+
+/// Builds a map from 1-based start line to the first declaration handle on that line.
+local build_handle_line_map(decls: [DeclEntry], enabled: bool) -> int ->? Utf8String {
+  empty: int ->? Utf8String = Map();
+  if !enabled { empty } else {
+    def_e = decl_entry_sentinel();
+    loop i {
+      initial .m: int ->? Utf8String = empty;
+      while i < decls.len;
+      d = decls[i] else #outOfBounds -> def_e;
+      if !m.contains(d.line_start) {
+        m' = m.set(d.line_start, d.short_handle);
+      };
+    }.m
+  }
+}
+
+/// Slices 1-based inclusive line window `[lo..=hi]` from [raw_lines].
+local slice_lines(raw_lines: [Utf8String], lo: int, hi: int, handles: int ->? Utf8String) -> [ViewLine] {
+  if raw_lines.len == 0 || lo > hi { [] } else {
+    start = if lo < 1 then 1 else lo;
+    end = if hi > raw_lines.len then raw_lines.len else hi;
+    loop {
+      initial line_no = start;
+      initial .out: [ViewLine] = [];
+      while line_no <= end;
+      text = raw_lines[line_no - 1] else #outOfBounds -> "";
+      h: Utf8String | #none = match handles.get(line_no) { #notFound -> #none, v -> v };
+      out' = out.push(ViewLine(line: line_no, text:, handle: h));
+      line_no' = line_no + 1;
+    }.out
+  }
+}
+
+/// Selects a single declaration by `#handle` or exact name, rejecting missing or overloaded names.
+local select_decl(decls: [DeclEntry], selector: Utf8String) -> #ok(DeclEntry) | #err(DriverError) {
+  trimmed = str_trim(selector);
+  if str_starts_with(trimmed, "#") { resolve_handle(decls, trimmed) } else {
+    def_e = decl_entry_sentinel();
+    hits = loop i {
+      initial .acc: [DeclEntry] = [];
+      while i < decls.len;
+      d = decls[i] else #outOfBounds -> def_e;
+      if d.name == trimmed {
+        acc' = acc.push(d);
+      };
+    }.acc;
+    if hits.len == 1 { #ok(hits[0] else #outOfBounds -> def_e) } else if hits.len == 0 {
+      #err(rt_err("declaration `" ++ trimmed ++ "` not found"))
+    } else {
+      hs = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < hits.len;
+        acc' = acc.push((hits[i] else #outOfBounds -> def_e).short_handle);
+      }.acc;
+      #err(
+        rt_err(
+          "declaration `"
+            ++ trimmed
+            ++ "` has "
+            ++ dec_str(hits.len)
+            ++ " overloads; disambiguate with handle: "
+            ++ str_join(hs, ", "),
+        ),
+      )
+    }
+  }
+}
+
+/// Resolves an `--around` target (1-based line number or first matching text line).
+local resolve_around_line(raw_lines: [Utf8String], target: Utf8String) -> #ok(int) | #err(DriverError) {
+  trimmed = str_trim(target);
+  max_ln = if raw_lines.len < 1 then 1 else raw_lines.len;
+  match parse_uint_ascii(trimmed) {
+    #none -> {
+      hit = loop i {
+        initial .found = -1;
+        while i < raw_lines.len && found < 0;
+        if str_contains(raw_lines[i] else #outOfBounds -> "", trimmed) {
+          found' = i + 1;
+        };
+      }.found;
+      if hit < 0 then #err(rt_err("text `" ++ trimmed ++ "` not found in file")) else #ok(hit)
+    },
+    line -> if line == 0 || line > max_ln {
+      #err(rt_err("line " ++ dec_str(line) ++ " is out of range 1..=" ++ dec_str(max_ln)))
+    } else { #ok(line) },
+  }
+}
