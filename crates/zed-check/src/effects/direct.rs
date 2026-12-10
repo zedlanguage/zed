@@ -6,6 +6,7 @@
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefKind, Resolution, ResolvedUnit};
 use zed_syntax::ast::{AstArena, Expr, ExprId, PushTarget, Type, TypeId as AstTypeId};
+use zed_types::{TypeArena, TypeId as CheckedTypeId, TypeNode};
 
 use crate::ports::PortDirection;
 use crate::ports_consume::extract_port_spec_from_facets;
@@ -225,14 +226,46 @@ pub(super) fn direct_field_read_detail(
     ) {
         return DirectEffectDetail::PURE;
     }
-    if is_external_root_receiver(gb, receiver) {
-        return if matches!(fname, "args" | "env") {
-            DirectEffectDetail::READS_ORDER_INDEP
-        } else {
-            DirectEffectDetail::READS_ORDER_DEP
-        };
+    let detail = if matches!(fname, "args" | "env") {
+        DirectEffectDetail::READS_ORDER_INDEP
+    } else {
+        DirectEffectDetail::READS_ORDER_DEP
+    };
+    if let Some(Resolution::Single(def_id)) = gb.resolved.expr_resolution(receiver) {
+        if gb.port_struct_defs.contains(def_id) {
+            return detail;
+        }
+        if gb.pure_struct_defs.contains(def_id) {
+            return DirectEffectDetail::PURE;
+        }
     }
-    DirectEffectDetail::PURE
+    if matches!(gb.ast.expr(receiver), Some(Expr::Record(_))) {
+        return DirectEffectDetail::PURE;
+    }
+    if let Some(rty) = gb.env.expr_types.get(receiver.0).copied()
+        && is_known_pure_record_type(&gb.env.arena, rty)
+    {
+        return DirectEffectDetail::PURE;
+    }
+    detail
+}
+
+fn is_known_pure_record_type(arena: &TypeArena, root: CheckedTypeId) -> bool {
+    let mut stack = vec![root];
+    let mut saw_record = false;
+    for _ in 0..64 {
+        let Some(tid) = stack.pop() else {
+            return saw_record;
+        };
+        match arena.get(tid) {
+            Some(TypeNode::Record(_)) => saw_record = true,
+            Some(TypeNode::Mu { body, .. }) => stack.push(*body),
+            Some(TypeNode::Union(members)) => stack.extend_from_slice(members),
+            Some(TypeNode::Atom(_) | TypeNode::AtomPayload { .. } | TypeNode::Never) => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Direct external read effects of a facet read (`main::files`, `main::args`,
