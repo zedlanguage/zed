@@ -131,7 +131,11 @@ pub fn scan_facet_use(ast: &AstArena, interner: &Interner) -> FacetUse {
             Some(Expr::MethodCall { method, .. }) => {
                 used.units |= interner.resolve(*method) == Some("to");
             }
-            Some(Expr::Name(sym)) => note_name(interner.resolve(*sym), &mut used),
+            Some(Expr::Call { callee, .. }) => {
+                if let Some(Expr::Name(sym)) = ast.expr(*callee) {
+                    note_name(interner.resolve(*sym), &mut used);
+                }
+            }
             _ => {}
         }
     }

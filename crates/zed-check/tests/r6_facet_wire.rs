@@ -604,3 +604,49 @@ mk() -> H = H(a: sqlQuery, b: sqlQuery, c: sqlQuery, sub: Inner(y: sqlQuery, z: 
     let pure_ok = "add(x: int, y: int) -> int = x + y;\n";
     assert!(codes(pure_ok).is_empty());
 }
+
+#[test]
+fn r6_facet_wire_bare_complex_var_does_not_trigger_algebras() {
+    // A local/param variable named `complex` (or `quat`/`oct`) must NOT trigger
+    // division-algebra checking or falsely emit `E_ALG_INVALID_OP` on plain `int / int`.
+    let benign = "f(complex: bool, a: int, b: int) -> int = if complex { a / 2 } else { b / 2 };\n";
+    let mut interner = Interner::new();
+    let parsed = parse_module(FileId(0), benign, &mut interner);
+    assert!(parsed.errors.is_empty());
+    let used = scan_facet_use(&parsed.arena, &interner);
+    assert!(!used.algebras, "bare variable named `complex` set algebras");
+    assert!(
+        codes(benign).is_empty(),
+        "unexpected diags: {:?}",
+        codes(benign)
+    );
+
+    // An actual `complex(...)` constructor call STILL triggers the division-algebra checker.
+    let real_alg = "f(v: f64 with units(\"V\"), i: f64 with units(\"A\")) = complex(v, i);\n";
+    let mut interner2 = Interner::new();
+    let parsed2 = parse_module(FileId(0), real_alg, &mut interner2);
+    assert!(parsed2.errors.is_empty());
+    assert!(scan_facet_use(&parsed2.arena, &interner2).algebras);
+    assert!(has(&codes(real_alg), "E_ALG_UNIT_MISMATCH"));
+
+    // Accessing `.args` / `.env` / `.files` on a pure data-atom payload or user struct
+    // must stay pure and must NOT falsely classify as an external port taint source.
+    let pure_args = "\
+struct Step { args: [int], env: int }
+type Node = #use(Step) | #done;
+sqlQuery(s: Utf8String) -> Utf8String = s;
+pick(n: Node) -> int = match n {
+    #use(u) -> u.args.len + u.env,
+    #done -> 0,
+};
+main() -> Utf8String = {
+    local _n = pick(#use(Step(args: [1, 2], env: 3)));
+    sqlQuery(\"ok\")
+};
+";
+    assert!(
+        codes(pure_args).is_empty(),
+        "unexpected diags on pure `.args`/`.env`: {:?}",
+        codes(pure_args)
+    );
+}
