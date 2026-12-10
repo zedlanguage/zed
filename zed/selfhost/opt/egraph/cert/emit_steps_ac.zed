@@ -1,0 +1,283 @@
+//! `ConstantFold` and `AcCanonicalize` step materialization for the certificate emitter
+//! (`R7-02a/egraph-cert`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/emit_steps.rs (`finish_fold`, `finish_ac_canon`,
+//! `bridge_direct_ac`, `bridge_nested_ac`) in pure `SyntaxMode::DotAssign` Zed; the congruence and rule
+//! halves live in `opt.egraph.cert.emit_steps`.
+//!
+//! Every function emits steps in the same order as Rust (in particular the target-side tail path is proved
+//! before the fold or canonicalization step is pushed), so term ids and step ids match Rust. Each child loop
+//! is $O(a)$ in the anchor arity $a$ plus the cost of its memoized sub-paths.
+//!
+//! Invariants: steps are pushed in the same order as Rust; child pairs are zipped to the shorter length;
+//! nested AC trees are rebuilt bottom-up, so each inner node's children are interned first. Complexity: $O(a
+//! + k)$ per plan for operand count $a$ and $k$ emitted steps.
+
+import opt.egraph.cert.convert.{cert_node_with_children};
+
+import opt.egraph.cert.emit_core.{
+  CertEmitter,
+  em_cached_term,
+  em_chain_steps,
+  em_intern,
+  em_memo_into,
+  em_node_path_memo,
+  em_push_step,
+  em_step_into,
+  orient_edge,
+};
+
+import opt.egraph.cert.policy.{cj_ac_canon, cj_congruence, cj_const_fold};
+
+import opt.egraph.cert.term.{cn_ac_multi};
+
+import opt.egraph.cert.types.{CertEmitError, ce_err_is_ok, ce_err_ok};
+
+import opt.egraph.cert.witness_ac.{AcCanonPlan};
+
+import opt.egraph.cert.witness_ac_flat.{AcFlatNode, ac_flat_node_empty};
+
+import opt.egraph.cert.witness_fold.{FoldPlan, raw_child_reps};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.core_ops.{eg_raw_node};
+
+import opt.egraph.proof_log.{ProofEdge};
+
+import ds.id.{fill_ints, set_int};
+
+import verify.egraph_verify.term.{self_equal_step};
+
+import zir.arr.{get_int};
+
+/// Proves each child pair `raw_reps[k] -> targets[k]` (zipped to the shorter length) and collects the target
+/// term ids and child proofs.
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [raw_reps]: representative raw node per anchor child.
+/// - [targets]: target raw node per child (`-1` keeps the representative).
+///
+/// ## Returns
+/// Tuple `(em, child_tids, child_proofs, err)`; a child needing no step gets `SELF_EQUAL_STEP`.
+local prove_child_targets(em: CertEmitter, eg: EGraph, raw_reps: [int], targets: [int]) -> (
+  CertEmitter,
+  [int],
+  [int],
+  CertEmitError,
+) {
+  n = if raw_reps.len < targets.len then raw_reps.len else targets.len;
+  res = loop k {
+    initial .e = em;
+    initial .err = ce_err_ok();
+    initial .tids: [int] = [];
+    initial .proofs: [int] = [];
+    while ce_err_is_ok(err) && k < n;
+    raw_rep = get_int(raw_reps, k, 0);
+    want = get_int(targets, k, -1);
+    tgt = if want >= 0 then want else raw_rep;
+    // Prove the child path first, then read the target's (now materialized) term id.
+    (e1, cp, e_err) = em_node_path_memo(e, eg, raw_rep, tgt);
+    e' = e1;
+    err' = e_err;
+    proofs' = proofs.push(if cp >= 0 then cp else self_equal_step());
+    tids' = tids.push(em_cached_term(e1, tgt));
+  };
+  (res.e, res.tids, res.proofs, res.err)
+}
+
+/// Materializes a constant-fold plan: source path, operand congruence, target tail, `ConstantFold` step
+/// (`finish_fold`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [edge]: proof edge.
+/// - [l_tid]: term id of `edge.lhs`.
+/// - [r_tid]: term id of `edge.rhs`.
+/// - [plan]: fold plan.
+///
+/// ## Returns
+/// Tuple `(em, step_id, err)`.
+///
+/// ## Fails
+/// Path, intern, or step-limit errors from the emitter primitives.
+finish_fold(em: CertEmitter, eg: EGraph, edge: ProofEdge, l_tid: int, r_tid: int, plan: FoldPlan) -> (
+  CertEmitter,
+  int,
+  CertEmitError,
+) {
+  (e_src, e_dst, src_tid, dst_tid) = orient_edge(edge, plan.forward, l_tid, r_tid);
+  (em1, c1, e1) = em_memo_into(em, eg, e_src, plan.l_anchor, [], ce_err_ok());
+  if !ce_err_is_ok(e1) { (em1, -1, e1) } else {
+    (raw, _raw_err) = eg_raw_node(eg, plan.l_anchor);
+    raw_reps = raw_child_reps(eg, plan.l_anchor);
+    (em2, child_tids, child_proofs, e2) = prove_child_targets(em1, eg, raw_reps, plan.child_targets);
+    anchor_tid = em_cached_term(em2, plan.l_anchor);
+    (em3, fold_src_tid, e3) = if ce_err_is_ok(e2) then em_intern(
+      em2,
+      cert_node_with_children(raw, child_tids),
+    ) else (em2, 0, e2);
+    (em4, c2, e4) = em_step_into(em3, anchor_tid, fold_src_tid, cj_congruence(child_proofs), c1, e3);
+    // The target tail is proved before the fold step, as in Rust, so term numbering matches.
+    (em5, r_tail, e5) = em_memo_into(em4, eg, plan.r_anchor, e_dst, [], e4);
+    r_anchor_tid = em_cached_term(em5, plan.r_anchor);
+    (em6, c3, e6) = em_step_into(em5, fold_src_tid, r_anchor_tid, cj_const_fold(true, plan.safety), c2, e5);
+    c4 = c3 ++ r_tail;
+    if ce_err_is_ok(e6) then em_chain_steps(em6, src_tid, dst_tid, c4) else (em6, -1, e6)
+  }
+}
+
+/// Materializes an AC canonicalization plan: source path, direct or nested bridge, target tail,
+/// `AcCanonicalize` step (`finish_ac_canon`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [edge]: proof edge.
+/// - [l_tid]: term id of `edge.lhs`.
+/// - [r_tid]: term id of `edge.rhs`.
+/// - [plan]: AC plan.
+///
+/// ## Returns
+/// Tuple `(em, step_id, err)`.
+///
+/// ## Fails
+/// Path, intern, or step-limit errors from the emitter primitives.
+finish_ac_canon(em: CertEmitter, eg: EGraph, edge: ProofEdge, l_tid: int, r_tid: int, plan: AcCanonPlan) -> (
+  CertEmitter,
+  int,
+  CertEmitError,
+) {
+  (e_src, e_dst, src_tid, dst_tid) = orient_edge(edge, plan.forward, l_tid, r_tid);
+  (em1, c1, e1) = em_memo_into(em, eg, e_src, plan.l_anchor, [], ce_err_ok());
+  if !ce_err_is_ok(e1) { (em1, -1, e1) } else {
+    (em2, aligned_tid, bridge, e2) = if plan.nested then bridge_nested_ac(
+      em1,
+      eg,
+      plan.op,
+      plan.nodes,
+      plan.root,
+    ) else bridge_direct_ac(em1, eg, plan.l_anchor, plan.op, plan.child_targets);
+    c2 = if bridge >= 0 then c1.push(bridge) else c1;
+    // The target tail is proved before the canonicalization step, as in Rust.
+    (em3, r_tail, e3) = em_memo_into(em2, eg, plan.r_anchor, e_dst, [], e2);
+    r_anchor_tid = em_cached_term(em3, plan.r_anchor);
+    (em4, c3, e4) = em_step_into(em3, aligned_tid, r_anchor_tid, cj_ac_canon(true), c2, e3);
+    c4 = c3 ++ r_tail;
+    if ce_err_is_ok(e4) then em_chain_steps(em4, src_tid, dst_tid, c4) else (em4, -1, e4)
+  }
+}
+
+/// Bridges an AC anchor to the `AcMulti` of its direct replacement children (`bridge_direct_ac`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [l_anchor]: source-side AC raw node.
+/// - [op]: `CertAcOp` tag.
+/// - [child_targets]: replacement raw node per child.
+///
+/// ## Returns
+/// Tuple `(em, aligned_tid, step, err)`; `step` is `-1` when the anchor already equals the aligned term.
+local bridge_direct_ac(em: CertEmitter, eg: EGraph, l_anchor: int, op: int, child_targets: [int]) -> (
+  CertEmitter,
+  int,
+  int,
+  CertEmitError,
+) {
+  raw_reps = raw_child_reps(eg, l_anchor);
+  (em1, tids, cproofs, e1) = prove_child_targets(em, eg, raw_reps, child_targets);
+  anchor_tid = em_cached_term(em1, l_anchor);
+  if !ce_err_is_ok(e1) { (em1, 0, -1, e1) } else {
+    (em2, aligned_tid, e2) = em_intern(em1, cn_ac_multi(op, tids));
+    if !ce_err_is_ok(e2) || anchor_tid == aligned_tid { (em2, aligned_tid, -1, e2) } else {
+      (em3, sid, e3) = em_push_step(em2, anchor_tid, aligned_tid, cj_congruence(cproofs));
+      (em3, aligned_tid, sid, e3)
+    }
+  }
+}
+
+/// Bridges a nested AC tree to its flattened `AcMulti` form bottom-up (`bridge_nested_ac`).
+///
+/// Parent slots precede child slots, so a reverse slot scan visits children first.
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [op]: `CertAcOp` tag.
+/// - [nodes]: flattened bridge tree.
+/// - [root]: root slot.
+///
+/// ## Returns
+/// Tuple `(em, root_tid, root_step, err)`; `root_step` is `-1` when the root needs no step.
+local bridge_nested_ac(em: CertEmitter, eg: EGraph, op: int, nodes: [AcFlatNode], root: int) -> (
+  CertEmitter,
+  int,
+  int,
+  CertEmitError,
+) {
+  n = nodes.len;
+  res = loop k {
+    initial .e = em;
+    initial .err = ce_err_ok();
+    initial .tids = fill_ints(n, 0);
+    initial .proofs = fill_ints(n, -1);
+    while ce_err_is_ok(err) && k < n;
+    slot = n - 1 - k;
+    fnode = nodes[slot] else #outOfBounds -> ac_flat_node_empty();
+    if fnode.is_leaf {
+      // A leaf bridges its raw node to the chosen target operand.
+      (e1, p, e_err) = em_node_path_memo(e, eg, fnode.node, fnode.target);
+      e' = e1;
+      err' = e_err;
+      proofs' = set_int(proofs, slot, p);
+      tids' = set_int(tids, slot, em_cached_term(e1, fnode.target));
+    } else {
+      // An inner node is rebuilt as an `AcMulti` over its children's bridged terms.
+      (e1, new_tid, step, e_err) = bridge_ac_inner(e, op, fnode, tids, proofs);
+      e' = e1;
+      err' = e_err;
+      tids' = set_int(tids, slot, new_tid);
+      proofs' = set_int(proofs, slot, step);
+    };
+  };
+  (res.e, get_int(res.tids, root, 0), get_int(res.proofs, root, -1), res.err)
+}
+
+/// Rebuilds one inner nested-AC node over its children's term ids and pushes the congruence step.
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [op]: `CertAcOp` tag.
+/// - [fnode]: inner bridge node.
+/// - [tids]: term id per slot (children already filled).
+/// - [proofs]: bridge step per slot (`-1` for none).
+///
+/// ## Returns
+/// Tuple `(em, new_tid, step, err)`; `step` is `-1` when the raw term already equals the rebuilt one.
+local bridge_ac_inner(em: CertEmitter, op: int, fnode: AcFlatNode, tids: [int], proofs: [int]) -> (
+  CertEmitter,
+  int,
+  int,
+  CertEmitError,
+) {
+  raw_tid = em_cached_term(em, fnode.node);
+  // Gather child terms and proofs in child order.
+  acc = loop j {
+    initial .c_tids: [int] = [];
+    initial .c_proofs: [int] = [];
+    while j < fnode.children.len;
+    c = get_int(fnode.children, j, 0);
+    p = get_int(proofs, c, -1);
+    c_tids' = c_tids.push(get_int(tids, c, 0));
+    c_proofs' = c_proofs.push(if p >= 0 then p else self_equal_step());
+  };
+  (em1, new_tid, e1) = em_intern(em, cn_ac_multi(op, acc.c_tids));
+  if !ce_err_is_ok(e1) || raw_tid == new_tid { (em1, new_tid, -1, e1) } else {
+    (em2, sid, e2) = em_push_step(em1, raw_tid, new_tid, cj_congruence(acc.c_proofs));
+    (em2, new_tid, sid, e2)
+  }
+}

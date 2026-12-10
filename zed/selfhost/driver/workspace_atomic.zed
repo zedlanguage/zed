@@ -1,0 +1,316 @@
+//! Pure-Zed transactional two-phase atomic multi-file publish planner and rollback state machine.
+//!
+//! Mirrors: crates/zed-driver/src/workspace_atomic.rs in pure `DotAssign` Zed (`PortCaps = []`), modeling
+//! bounded sibling temp names, backup staging, two-phase atomic publish, and reverse rollback with backup
+//! preservation on double-failure.
+
+import driver.s2_core.text.{str_rfind_byte, uint_to_hex_padded};
+
+import driver.s2_core.types.{DriverError};
+
+import resolve.deps.sort.{sort_dedup_strs};
+
+import resolve.deps.text.{int_to_str, str_join, str_slice_bytes};
+
+import zir.arr.{get_int, get_str};
+
+/// One file write specification `(dest_path, bytes)` for atomic batch publishing.
+///
+/// ## Fields
+/// - [dest]: Target normalized file path.
+/// - [bytes]: New file contents (`0..=255`).
+struct FileWriteSpec { dest: Utf8String, bytes: [int] }
+
+/// Staged write descriptor tracking temporary staging path and optional backup path.
+///
+/// ## Fields
+/// - [dest]: Destination file path.
+/// - [staged_path]: Bounded-length sibling temporary file path (`.zedc-tmp-...`).
+/// - [backup_path]: Optional sibling backup path (`.zedc-bak-...`) if destination existed.
+/// - [staged_armed]: `true` while temp file still needs cleanup on abort.
+/// - [backup_armed]: `true` while backup file should be deleted on commit.
+struct StagedWriteEntry {
+  dest: Utf8String,
+  staged_path: Utf8String,
+  backup_path: Utf8String | #none,
+  staged_armed: bool,
+  backup_armed: bool,
+}
+
+/// Pure virtual filesystem snapshot used to verify two-phase atomic multi-file writes and rollback.
+///
+/// ## Fields
+/// - [files]: Active files mapping path -> byte array.
+/// - [dirs]: Directory paths that exist (cannot be overwritten as regular files).
+/// - [next_seq]: Monotonic temporary-file sequence counter.
+struct VirtualFsState { files: Map(Utf8String, [int]), dirs: Set(Utf8String), next_seq: int }
+
+/// Creates an empty [VirtualFsState].
+///
+/// ## Returns
+/// Empty virtual filesystem state.
+virtual_fs_new() -> VirtualFsState = VirtualFsState(files: Map(), dirs: Set(), next_seq: 0);
+
+/// Returns the parent directory prefix of [path] (or `"."` when no `'/'` exists).
+///
+/// ## Params
+/// - [path]: Slash-normalized path.
+///
+/// ## Returns
+/// Parent directory path.
+temp_parent_dir(path: Utf8String) -> Utf8String {
+  idx = str_rfind_byte(path, 47);
+  if idx < 0 { "." } else if idx == 0 { "/" } else { str_slice_bytes(path, 0, idx) }
+}
+
+/// Formats one bounded-length sibling temporary path matching `<dir>/<prefix><pid>-<seq16hex>.tmp`.
+///
+/// ## Params
+/// - [dest]: Destination path.
+/// - [prefix]: Sibling prefix (`".zedc-tmp-"` or `".zedc-bak-"`).
+/// - [pid]: Process identifier.
+/// - [seq]: Sequence counter.
+///
+/// ## Returns
+/// Bounded-length sibling temporary path.
+format_sibling_temp_path(dest: Utf8String, prefix: Utf8String, pid: int, seq: int) -> Utf8String {
+  dir = temp_parent_dir(dest);
+  name = prefix ++ int_to_str(pid) ++ "-" ++ uint_to_hex_padded(seq, 16) ++ ".tmp";
+  if dir == "/" { "/" ++ name } else { dir ++ "/" ++ name }
+}
+
+/// Allocates a collision-free sibling temp path in [fs] retrying up to [attempts] times.
+///
+/// ## Params
+/// - [fs]: Virtual filesystem state.
+/// - [dest]: Destination path.
+/// - [prefix]: Sibling prefix.
+/// - [pid]: Process ID.
+/// - [attempts]: Maximum retry attempts.
+///
+/// ## Returns
+/// `#ok((VirtualFsState, Utf8String))` or `#err(DriverError)`.
+allocate_unique_temp(
+  fs: VirtualFsState,
+  dest: Utf8String,
+  prefix: Utf8String,
+  pid: int,
+  attempts: int,
+) -> #ok((VirtualFsState, Utf8String)) | #err(DriverError) {
+  st = loop i {
+    initial .seq = fs.next_seq;
+    initial .hit: Utf8String | #none = #none;
+    while i < attempts && match hit { #none -> true, _ -> false };
+    cand = format_sibling_temp_path(dest, prefix, pid, seq);
+    seq' = seq + 1;
+    if !fs.files.contains(cand) && !fs.dirs.contains(cand) {
+      hit' = cand;
+    };
+  };
+  match st.hit {
+    #none -> #err(#errIo("could not allocate unique temp file beside `" ++ dest ++ "`")),
+    p -> #ok((fs with { next_seq = st.seq }, p)),
+  }
+}
+
+/// Collects sorted deduplicated parent directories to fsync across [staged].
+///
+/// ## Params
+/// - [staged]: Staged write entries.
+///
+/// ## Returns
+/// Sorted deduplicated parent directory paths.
+sync_parent_dirs_list(staged: [StagedWriteEntry]) -> [Utf8String] {
+  raw = loop i {
+    initial .out: [Utf8String] = [];
+    while i < staged.len;
+    out' = match staged[i] { #outOfBounds -> out, e -> out.push(temp_parent_dir(e.dest)) };
+  }.out;
+  sort_dedup_strs(raw)
+}
+
+/// Stages all writes in [specs] into [fs], writing sibling backups for existing files before publishing.
+///
+/// ## Params
+/// - [fs]: Initial [VirtualFsState].
+/// - [specs]: Batch of [FileWriteSpec]s.
+/// - [pid]: Process identifier for temp names.
+///
+/// ## Returns
+/// `#ok((VirtualFsState, [StagedWriteEntry]))` or `#err(DriverError)`.
+local stage_batch(fs: VirtualFsState, specs: [FileWriteSpec], pid: int) -> #ok(
+  (VirtualFsState, [StagedWriteEntry]),
+)
+  | #err(DriverError) {
+  st = loop i {
+    initial .cur = fs;
+    initial .out: [StagedWriteEntry] = [];
+    initial .err: DriverError | #none = #none;
+    while i < specs.len && match err { #none -> true, _ -> false };
+    (nc, no, ne) = match specs[i] {
+      #outOfBounds -> (cur, out, err),
+      sp -> if cur.dirs.contains(sp.dest) {
+        (cur, out, #errIo("destination `" ++ sp.dest ++ "` is a directory"))
+      } else {
+        bak_res = match cur.files.get(sp.dest) {
+          #notFound -> #ok((cur, #none)),
+          orig -> match allocate_unique_temp(cur, sp.dest, ".zedc-bak-", pid, 1024) {
+            #err(e) -> #err(e),
+            #ok(p) -> {
+              (c1, bp) = p;
+              #ok((c1 with { files = c1.files.set(bp, orig) }, bp))
+            },
+          },
+        };
+        match bak_res {
+          #err(e) -> (cur, out, e),
+          #ok(bp_pair) -> {
+            (c2, bak_opt) = bp_pair;
+            match allocate_unique_temp(c2, sp.dest, ".zedc-tmp-", pid, 1024) {
+              #err(e) -> (c2, out, e),
+              #ok(tp_pair) -> {
+                (c3, tp) = tp_pair;
+                c4 = c3 with { files = c3.files.set(tp, sp.bytes) };
+                entry = StagedWriteEntry(
+                  dest: sp.dest,
+                  staged_path: tp,
+                  backup_path: bak_opt,
+                  staged_armed: true,
+                  backup_armed: match bak_opt { #none -> false, _ -> true },
+                );
+                (c4, out.push(entry), err)
+              },
+            }
+          },
+        }
+      },
+    };
+    cur' = nc;
+    out' = no;
+    err' = ne;
+  };
+  match st.err { #none -> #ok((st.cur, st.out)), e -> #err(e) }
+}
+
+/// Removes all still-armed temporary and backup files from [fs].
+local cleanup_armed_temps(fs: VirtualFsState, entries: [StagedWriteEntry]) -> VirtualFsState = loop i {
+  initial .cur = fs;
+  while i < entries.len;
+  cur' = match entries[i] {
+    #outOfBounds -> cur,
+    e -> {
+      f1 = if e.staged_armed then cur.files.remove(e.staged_path) else cur.files;
+      f2 = if e.backup_armed { match e.backup_path { #none -> f1, bp -> f1.remove(bp) } } else { f1 };
+      cur with { files = f2 }
+    },
+  };
+}.cur;
+
+/// Publishes [specs] atomically in [fs] with optional fault injection at [fail_at_publish_idx] (`-1` = none).
+///
+/// On injected publish failure, rolls back already-published files in reverse order, restoring backups and
+/// removing newly created files so zero leftover `.zedc-tmp-` or `.zedc-bak-` files remain.
+///
+/// ## Params
+/// - [fs]: Initial [VirtualFsState].
+/// - [specs]: Batch of [FileWriteSpec]s.
+/// - [pid]: Process identifier.
+/// - [fail_at_publish_idx]: Zero-based publish step index at which to fail, or `-1` for normal publish.
+///
+/// ## Returns
+/// `#ok(VirtualFsState)` or `#err((VirtualFsState, DriverError))` with rolled-back filesystem state.
+atomic_write_batch_virtual(
+  fs: VirtualFsState,
+  specs: [FileWriteSpec],
+  pid: int,
+  fail_at_publish_idx: int,
+) -> #ok(VirtualFsState) | #err((VirtualFsState, DriverError)) {
+  if specs.len == 0 { #ok(fs) } else {
+    match stage_batch(fs, specs, pid) {
+      #err(e) -> #err((fs, e)),
+      #ok(pair) -> {
+        (fs1, staged) = pair;
+        pub = loop i {
+          initial .cur = fs1;
+          initial .entries = staged;
+          initial .published: [int] = [];
+          initial .err: DriverError | #none = #none;
+          while i < entries.len && match err { #none -> true, _ -> false };
+          (nc, ne, np, nerr) = match entries[i] {
+            #outOfBounds -> (cur, entries, published, err),
+            item -> if i == fail_at_publish_idx {
+              (cur, entries, published, #errIo("injected publish failure"))
+            } else {
+              bytes = cur.files.get(item.staged_path) else #notFound -> [];
+              f2 = cur.files.remove(item.staged_path).set(item.dest, bytes);
+              disarmed = item with { staged_armed = false };
+              e2 = if i >= 0 && i < entries.len { entries.set(i, disarmed) else #outOfBounds -> [] } else {
+                entries
+              };
+              (cur with { files = f2 }, e2, published.push(i), err)
+            },
+          };
+          cur' = nc;
+          entries' = ne;
+          published' = np;
+          err' = nerr;
+        };
+        match pub.err {
+          #none -> #ok(cleanup_armed_temps(pub.cur, pub.entries)),
+          p_err -> {
+            rb = rollback_published_virtual(pub.cur, pub.entries, pub.published);
+            (rb_fs, rb_entries, rb_fails) = rb;
+            cleaned = cleanup_armed_temps(rb_fs, rb_entries);
+            final_err = if rb_fails.len == 0 { p_err } else {
+              #errIo("publish failed; " ++ str_join(rb_fails, "; "))
+            };
+            #err((cleaned, final_err))
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Rolls back already-published indices in reverse order in [fs].
+local rollback_published_virtual(fs: VirtualFsState, entries: [StagedWriteEntry], published: [int]) -> (
+  VirtualFsState,
+  [StagedWriteEntry],
+  [Utf8String],
+) {
+  st = loop {
+    initial k = published.len - 1;
+    initial .cur = fs;
+    initial .ents = entries;
+    initial .fails: [Utf8String] = [];
+    while k >= 0;
+    idx = get_int(published, k, -1);
+    (nc, ne, nf) = match ents[idx] {
+      #outOfBounds -> (cur, ents, fails),
+      item -> match item.backup_path {
+        #none -> if cur.dirs.contains(item.dest) {
+          (cur, ents, fails.push("rollback failed to remove new file `" ++ item.dest ++ "`"))
+        } else { (cur with { files = cur.files.remove(item.dest) }, ents, fails) },
+        bp -> if cur.dirs.contains(item.dest) {
+          kept = item with { backup_armed = false };
+          e2 = if idx >= 0 && idx < ents.len { ents.set(idx, kept) else #outOfBounds -> [] } else { ents };
+          msg = "rollback failed for `" ++ item.dest ++ "`; backup preserved at `" ++ bp ++ "`";
+          (cur, e2, fails.push(msg))
+        } else {
+          orig = cur.files.get(bp) else #notFound -> [];
+          f2 = cur.files.remove(bp).set(item.dest, orig);
+          disarmed = item with { backup_armed = false };
+          e2 = if idx >= 0 && idx < ents.len { ents.set(idx, disarmed) else #outOfBounds -> [] } else {
+            ents
+          };
+          (cur with { files = f2 }, e2, fails)
+        },
+      },
+    };
+    cur' = nc;
+    ents' = ne;
+    fails' = nf;
+    k' = k - 1;
+  };
+  (st.cur, st.ents, st.fails)
+}

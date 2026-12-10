@@ -1,0 +1,426 @@
+//! Linear-time $O(N)$ order-preserving De Morgan Negation Normal Form (`nnf`, `§9.2`).
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/bool_nnf.rs plus shared Boolean carrier, postorder, associative
+//! folding, and result-trace helpers from `crates/zed-opt/src/symbolic/bool_nf.rs`.
+//!
+//! Invariants: the result contains `Not` only directly above an atom; operand order of `And`/`Or` is kept, so
+//! the result is order-preserving; each `(SymId, polarity)` pair is computed once and memoized under the key
+//! `2 * id + neg`; the traversal refuses with `BudgetExceeded` once it would visit more than
+//! `max(256, 8 * budget.limit)` nodes, the same cap as Rust. Complexity: $O(N)$ time for $N$ reachable nodes
+//! (at most two polarities per node) with an explicit work stack.
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_len, fast_set_new};
+
+import opt.symbolic.arena.{
+  SymArena,
+  sym_and,
+  sym_arena_carrier,
+  sym_arena_digest,
+  sym_arena_get,
+  sym_not,
+  sym_or,
+  sym_xor,
+};
+
+import opt.symbolic.arena_node.{sn_and, sn_not, sn_or, sn_xor};
+
+import opt.symbolic.arena_pred.{
+  SymTransformOutcome,
+  bool_const,
+  is_bool_false,
+  is_bool_true,
+  sym_outcome_err,
+  sym_outcome_ok,
+};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  SymRewriteStep,
+  SymRewriteTrace,
+  SymTransformResult,
+  WorkBudget,
+  carrier_bool,
+  carrier_int,
+  ref_budget_exceeded,
+  ref_carrier_mismatch,
+  ref_invalid_sym_id,
+  refusal_is_err,
+  refusal_ok,
+  rule_bool_de_morgan,
+  sem_exact,
+};
+
+import zir.arr.{get_int};
+
+// --- Shared Boolean/Bit-Word Utilities (`bool_nf.rs` helpers) ---
+
+/// Validates that [root] carries `Bool` or bit-word `Int`, returning `(carrier, refusal)`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+///
+/// ## Returns
+/// Tuple `(carrier_tag, refusal)`.
+check_bool_carrier(arena: SymArena, root: int) -> (int, SymRefusal) {
+  match sym_arena_carrier(arena, root) {
+    #none -> (0, ref_invalid_sym_id(root)),
+    c -> if c == carrier_bool() || c == carrier_int() { (c, refusal_ok()) } else {
+      (0, ref_carrier_mismatch(carrier_bool(), c))
+    },
+  }
+}
+
+/// Folds [items] left-associatively using `Or` (when [is_or]) or `And`, with empty identity.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [items]: operand `SymId` array.
+/// - [is_or]: `true` for disjunction, `false` for conjunction.
+/// - [carrier]: scalar carrier tag (`Bool` or `Int`).
+///
+/// ## Returns
+/// `(updated_arena, folded_sym_id)`.
+fold_assoc_bin(arena: SymArena, items: [int], is_or: bool, carrier: int) -> (SymArena, int) {
+  if items.len == 0 { bool_const(arena, carrier, !is_or) } else {
+    acc0 = get_int(items, 0, 0);
+    res = loop {
+      initial i = 1;
+      initial .ar = arena;
+      initial .acc = acc0;
+      while i < items.len;
+      item = get_int(items, i, 0);
+      (a1, nxt) = if is_or then sym_or(ar, acc, item) else sym_and(ar, acc, item);
+      ar' = a1;
+      acc' = nxt;
+      i' = i + 1;
+    };
+    (res.ar, res.acc)
+  }
+}
+
+/// Traversal frame for iterative Boolean postorder collection.
+///
+/// ## Fields
+/// - [id]: `SymId` to visit or emit.
+/// - [ready]: `true` once children have been scheduled.
+struct BoolPostFrame { id: int, ready: bool }
+
+/// Returns a default [BoolPostFrame] for typed array-indexing fallbacks.
+local bpost_empty() -> BoolPostFrame = BoolPostFrame(id: 0, ready: false);
+
+/// Pushes [v] onto an $O(1)$ cursor-indexed [BoolPostFrame] stack `(stk, sp)`.
+local bpost_push(stk: [BoolPostFrame], sp: int, v: BoolPostFrame) -> ([BoolPostFrame], int) {
+  if sp < stk.len { (stk.set(sp, v) else #outOfBounds -> [], sp + 1) } else { (stk.push(v), sp + 1) }
+}
+
+/// Collects Boolean/bit-word nodes reachable through `Not`/`And`/`Or`/`Xor` in postorder.
+///
+/// Mirrors Rust `bool_nf::postorder_bool` with $O(N)$ cursor stack and budget refusal.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [op_name]: operation name for `BudgetExceeded` refusal.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(postorder_ids, refusal)`.
+postorder_bool(arena: SymArena, root: int, op_name: Utf8String, budget: WorkBudget) -> ([int], SymRefusal) {
+  cap_raw = budget.limit * 8;
+  node_cap = if cap_raw > 256 then cap_raw else 256;
+  res = loop {
+    initial state = fast_set_new();
+    initial stk = [BoolPostFrame(id: root, ready: false)];
+    initial sp = 1;
+    initial .order: [int] = [];
+    initial .err = refusal_ok();
+    while sp > 0 && !refusal_is_err(err);
+    sp1 = sp - 1;
+    top = stk[sp1] else #outOfBounds -> bpost_empty();
+    if top.ready {
+      order' = order.push(top.id);
+      sp' = sp1;
+    } else if fast_set_contains(state, top.id) {
+      sp' = sp1;
+    } else {
+      st1 = fast_set_insert(state, top.id);
+      state' = st1;
+      n_seen = fast_set_len(st1);
+      if n_seen > node_cap {
+        err' = ref_budget_exceeded(op_name, n_seen, budget.limit);
+        sp' = sp1;
+      } else {
+        match sym_arena_get(arena, top.id) {
+          #none -> {
+            err' = ref_invalid_sym_id(top.id);
+            sp' = sp1;
+          },
+          nd -> {
+            (s1, p1) = bpost_push(stk, sp1, BoolPostFrame(id: top.id, ready: true));
+            t = nd.tag;
+            if t == sn_not() {
+              (s2, p2) = bpost_push(s1, p1, BoolPostFrame(id: nd.lhs, ready: false));
+              stk' = s2;
+              sp' = p2;
+            } else if t == sn_and() || t == sn_or() || t == sn_xor() {
+              (s2, p2) = bpost_push(s1, p1, BoolPostFrame(id: nd.rhs, ready: false));
+              (s3, p3) = bpost_push(s2, p2, BoolPostFrame(id: nd.lhs, ready: false));
+              stk' = s3;
+              sp' = p3;
+            } else {
+              stk' = s1;
+              sp' = p1;
+            };
+          },
+        };
+      };
+    };
+  };
+  (res.order, res.err)
+}
+
+/// Builds a proof-carrying `SymTransformResult` for a Boolean normalization pass.
+///
+/// ## Params
+/// - [arena]: updated `SymArena`.
+/// - [init_d]: initial root `Digest`.
+/// - [expr]: normalized root `SymId`.
+/// - [rule]: `SymRewriteRule` tag (`BoolDeMorgan`, `BoolDnf`, `BoolCnf`, `BoolAnf`, `BoolCollect`).
+///
+/// ## Returns
+/// Populated `SymTransformResult`.
+make_bool_result(arena: SymArena, init_d: Digest, expr: int, rule: int) -> SymTransformResult {
+  final_d = sym_arena_digest(arena, expr) else #none -> digest_zero();
+  steps = if !digest_eq(final_d, init_d) {
+    [SymRewriteStep(rule:, before: init_d, after: final_d, semantic_change: sem_exact())]
+  } else { [] };
+  tr = SymRewriteTrace(initial_digest: init_d, final_digest: final_d, semantic_change: sem_exact(), steps:);
+  SymTransformResult(expr:, trace: tr)
+}
+
+// --- Linear-Time Order-Preserving De Morgan NNF (`nnf`, `compute_nnf`) ---
+
+/// Encodes `(sym_id, negated)` pair as a dense integer memo key `id * 2 + (neg ? 1 : 0)`.
+///
+/// ## Params
+/// - [id]: `SymId`.
+/// - [neg]: polarity flag (`true` = negated).
+///
+/// ## Returns
+/// Unique integer key.
+local nnf_key(id: int, neg: bool) -> int = id * 2 + (if neg then 1 else 0);
+
+/// Iterative NNF worklist step (`kind: 0=Enter, 1=Forward, 2=BuildBin`).
+///
+/// ## Fields
+/// - [kind]: step discriminant (`0`, `1`, or `2`).
+/// - [key]: destination `nnf_key(id, neg)`.
+/// - [id]: node `SymId` (`kind == 0`).
+/// - [neg]: polarity (`kind == 0`).
+/// - [op]: binary op (`0=And, 1=Or, 2=Xor`, `kind == 2`).
+/// - [lhs_k]: child key (`kind == 1` or left key `kind == 2`).
+/// - [lhs_id]: fallback `SymId` for [lhs_k].
+/// - [rhs_k]: right child key (`kind == 2`).
+/// - [rhs_id]: fallback `SymId` for [rhs_k].
+struct NnfStep {
+  kind: int,
+  key: int,
+  id: int,
+  neg: bool,
+  op: int,
+  lhs_k: int,
+  lhs_id: int,
+  rhs_k: int,
+  rhs_id: int,
+}
+
+/// Returns a default [NnfStep] for typed array-indexing fallbacks.
+local nnf_step_empty() -> NnfStep = NnfStep(
+  kind: 0,
+  key: 0,
+  id: 0,
+  neg: false,
+  op: 0,
+  lhs_k: 0,
+  lhs_id: 0,
+  rhs_k: 0,
+  rhs_id: 0,
+);
+
+/// Constructs an `Enter` worklist step for `(id, neg)`.
+local nnf_enter(id: int, neg: bool) -> NnfStep = NnfStep(
+  kind: 0,
+  key: nnf_key(id, neg),
+  id:,
+  neg:,
+  op: 0,
+  lhs_k: 0,
+  lhs_id: 0,
+  rhs_k: 0,
+  rhs_id: 0,
+);
+
+/// Constructs a `Forward` worklist step from [child_k] to [key].
+local nnf_forward(key: int, child_k: int, child_id: int) -> NnfStep = NnfStep(
+  kind: 1,
+  key:,
+  id: 0,
+  neg: false,
+  op: 0,
+  lhs_k: child_k,
+  lhs_id: child_id,
+  rhs_k: 0,
+  rhs_id: 0,
+);
+
+/// Pushes [v] onto an $O(1)$ cursor-indexed [NnfStep] stack `(work, wp)`.
+local nstk_push(work: [NnfStep], wp: int, v: NnfStep) -> ([NnfStep], int) {
+  if wp < work.len { (work.set(wp, v) else #outOfBounds -> [], wp + 1) } else { (work.push(v), wp + 1) }
+}
+
+/// Pushes a binary NNF build frame and its two operand enter frames onto `(work, wp)`.
+local push_nnf_bin(
+  work: [NnfStep],
+  wp: int,
+  key: int,
+  op: int,
+  lid: int,
+  lneg: bool,
+  rid: int,
+  rneg: bool,
+) -> ([NnfStep], int) {
+  lk = nnf_key(lid, lneg);
+  rk = nnf_key(rid, rneg);
+  build = NnfStep(kind: 2, key:, id: 0, neg: false, op:, lhs_k: lk, lhs_id: lid, rhs_k: rk, rhs_id: rid);
+  (w1, p1) = nstk_push(work, wp, build);
+  (w2, p2) = nstk_push(w1, p1, nnf_enter(rid, rneg));
+  nstk_push(w2, p2, nnf_enter(lid, lneg))
+}
+
+/// Processes one `Enter(id, neg)` worklist frame for [compute_nnf].
+local step_enter_nnf(
+  arena: SymArena,
+  id: int,
+  neg: bool,
+  carrier: int,
+  node_cap: int,
+  budget: WorkBudget,
+  memo: Map(int, int),
+  work: [NnfStep],
+  wp: int,
+) -> (SymArena, Map(int, int), [NnfStep], int, SymRefusal) {
+  k = nnf_key(id, neg);
+  if memo.contains(k) { (arena, memo, work, wp, refusal_ok()) } else if memo.len >= node_cap {
+    (arena, memo, work, wp, ref_budget_exceeded("nnf", memo.len + 1, budget.limit))
+  } else {
+    match sym_arena_get(arena, id) {
+      #none -> (arena, memo, work, wp, ref_invalid_sym_id(id)),
+      nd -> if is_bool_true(arena, carrier, id) {
+        (a1, c) = bool_const(arena, carrier, !neg);
+        (a1, memo.set(k, c), work, wp, refusal_ok())
+      } else if is_bool_false(arena, carrier, id) {
+        (a1, c) = bool_const(arena, carrier, neg);
+        (a1, memo.set(k, c), work, wp, refusal_ok())
+      } else if nd.tag == sn_not() {
+        ck = nnf_key(nd.lhs, !neg);
+        (w1, p1) = nstk_push(work, wp, nnf_forward(k, ck, nd.lhs));
+        (w2, p2) = nstk_push(w1, p1, nnf_enter(nd.lhs, !neg));
+        (arena, memo, w2, p2, refusal_ok())
+      } else if nd.tag == sn_and() {
+        op = if neg then 1 else 0;
+        (w2, p2) = push_nnf_bin(work, wp, k, op, nd.lhs, neg, nd.rhs, neg);
+        (arena, memo, w2, p2, refusal_ok())
+      } else if nd.tag == sn_or() {
+        op = if neg then 0 else 1;
+        (w2, p2) = push_nnf_bin(work, wp, k, op, nd.lhs, neg, nd.rhs, neg);
+        (arena, memo, w2, p2, refusal_ok())
+      } else if nd.tag == sn_xor() {
+        (w2, p2) = push_nnf_bin(work, wp, k, 2, nd.lhs, neg, nd.rhs, false);
+        (arena, memo, w2, p2, refusal_ok())
+      } else if neg {
+        (a1, leaf) = sym_not(arena, id);
+        (a1, memo.set(k, leaf), work, wp, refusal_ok())
+      } else { (arena, memo.set(k, id), work, wp, refusal_ok()) },
+    }
+  }
+}
+
+/// Computes order-preserving De Morgan NNF for [root] in $O(N)$ iterative time.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [carrier]: validated scalar carrier (`Bool` or `Int`).
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, nnf_sym_id, refusal)`.
+compute_nnf(arena: SymArena, root: int, carrier: int, budget: WorkBudget) -> (SymArena, int, SymRefusal) {
+  cap_raw = budget.limit * 8;
+  node_cap = if cap_raw > 256 then cap_raw else 256;
+  rk = nnf_key(root, false);
+  res = loop {
+    initial .ar = arena;
+    initial .memo: Map(int, int) = Map();
+    initial work = [nnf_enter(root, false)];
+    initial wp = 1;
+    initial .err = refusal_ok();
+    while wp > 0 && !refusal_is_err(err);
+    wp1 = wp - 1;
+    top = work[wp1] else #outOfBounds -> nnf_step_empty();
+    if top.kind == 0 {
+      (a1, m1, w2, p2, e1) = step_enter_nnf(ar, top.id, top.neg, carrier, node_cap, budget, memo, work, wp1);
+      ar' = a1;
+      memo' = m1;
+      work' = w2;
+      wp' = p2;
+      err' = e1;
+    } else if top.kind == 1 {
+      v = memo.get(top.lhs_k) else #notFound -> top.lhs_id;
+      memo' = memo.set(top.key, v);
+      wp' = wp1;
+    } else {
+      lid = memo.get(top.lhs_k) else #notFound -> top.lhs_id;
+      rid = memo.get(top.rhs_k) else #notFound -> top.rhs_id;
+      (a1, built) = if top.op == 0 { sym_and(ar, lid, rid) } else if top.op == 1 {
+        sym_or(ar, lid, rid)
+      } else { sym_xor(ar, lid, rid) };
+      ar' = a1;
+      memo' = memo.set(top.key, built);
+      wp' = wp1;
+    };
+  };
+  if refusal_is_err(res.err) { (res.ar, root, res.err) } else {
+    (res.ar, res.memo.get(rk) else #notFound -> root, refusal_ok())
+  }
+}
+
+/// Linear-time $O(N)$ order-preserving De Morgan Negation Normal Form (`nnf`, `§9.2`).
+///
+/// Strictly preserves operand evaluation order so it is unconditionally sound even when operands may yield
+/// failure atoms.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+nnf(arena: SymArena, root: int, budget: WorkBudget) -> SymTransformOutcome {
+  match sym_arena_digest(arena, root) {
+    #none -> sym_outcome_err(arena, ref_invalid_sym_id(root)),
+    init_d -> {
+      (carrier, cerr) = check_bool_carrier(arena, root);
+      if refusal_is_err(cerr) { sym_outcome_err(arena, cerr) } else {
+        (a1, expr, nerr) = compute_nnf(arena, root, carrier, budget);
+        if refusal_is_err(nerr) { sym_outcome_err(a1, nerr) } else {
+          sym_outcome_ok(a1, make_bool_result(a1, init_d, expr, rule_bool_de_morgan()))
+        }
+      }
+    },
+  }
+}

@@ -1,0 +1,371 @@
+//! Shared RVSDG inspection, parameter peeling, and constant-matching helpers for `opt.converge`.
+//!
+//! Mirrors: crates/zed-opt/src/converge/analyze.rs (helper utilities) in pure `SyntaxMode::DotAssign` Zed
+//! directly over live `zir.*` and `opt.laws.op_mask` so `analyze_parent`, `analyze_lens`, `analyze_tail`,
+//! `analyze_loop`, `analyze_loop_break`, `analyze_indexed`, and `analyze_safety` share one utility layer.
+//!
+//! ## Invariants
+//! - Every accessor returns a neutral value (`-1`, `[]`, `#none`, or `(false, ...)`) for out-of-range IDs.
+//! - [match_int_const] matches exact signed 64-bit integer literals (`I64_MIN..=I64_MAX`), mirroring Rust
+//!   `Int::to_i64`.
+
+import num.int.{I64_MAX, I64_MIN};
+
+import opt.converge.types.{ArgSlot};
+
+import opt.laws.op_mask.{
+  default_else_arm,
+  edge_fact_of,
+  else_arms_arr,
+  node_inputs_arr,
+  node_outputs_arr,
+  region_slice_arr,
+  zir_type_eq,
+};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node, default_region, default_value_def};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+
+import zir.ir_ops.{ConstVal, ElseArm, NodeKind, PrimOp};
+
+/// Bitflag indicating an active `#outOfBounds` guard (`1`).
+///
+/// ## Returns
+/// `1`.
+guard_oob() -> int = 1;
+
+/// Bitflag indicating an active `#notFound` guard (`2`).
+///
+/// ## Returns
+/// `2`.
+guard_not_found() -> int = 2;
+
+/// Returns the producing `NodeId` of [vid] from [def_node], or `-1` for region parameters.
+///
+/// ## Params
+/// - [def_node]: Precomputed `ValueId -> NodeId` table.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Producing `NodeId` or `-1`.
+def_of(def_node: [int], vid: int) -> int = get_int(def_node, vid, -1);
+
+/// Returns the ordered `NodeId` list of region [rid] (or `[]` if out of bounds).
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [rid]: Target `RegionId`.
+///
+/// ## Returns
+/// Node ID array of [rid].
+region_nodes(module: ZirModule, rid: int) -> [int] {
+  reg: Region = module.regions[rid] else #outOfBounds -> default_region();
+  reg.nodes
+}
+
+/// Returns the sole exit result `ValueId` of [rid], or `-1` when `results.len != 1`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [rid]: Target `RegionId`.
+///
+/// ## Returns
+/// Single exit `ValueId` or `-1`.
+single_result(module: ZirModule, rid: int) -> int {
+  reg: Region = module.regions[rid] else #outOfBounds -> default_region();
+  if reg.results.len == 1 then get_int(reg.results, 0, -1) else -1
+}
+
+/// Returns `#some(NodeKind)` of [nid], or `#none` when [nid] is out of bounds.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `#some(NodeKind)` or `#none`.
+node_kind_opt(module: ZirModule, nid: int) -> #none | #some(NodeKind) = if nid < 0
+  || nid >= module.nodes.len { #none } else {
+  nd: Node = module.nodes[nid] else #outOfBounds -> default_node();
+  #some(nd.kind)
+};
+
+/// Returns input `ValueId`s of [nid].
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Input `ValueId` array.
+node_ins(module: ZirModule, nid: int) -> [int] = node_inputs_arr(module, nid);
+
+/// Returns output `ValueId`s of [nid].
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Output `ValueId` array.
+node_outs(module: ZirModule, nid: int) -> [int] = node_outputs_arr(module, nid);
+
+/// Peels a single `#loadParam` wrapper off [vid] if present.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [vid]: Candidate `ValueId`.
+///
+/// ## Returns
+/// Underlying region parameter `ValueId` or [vid] unchanged.
+peel_load_param(module: ZirModule, def_node: [int], vid: int) -> int {
+  nid = def_of(def_node, vid);
+  if nid < 0 || nid >= module.nodes.len { vid } else {
+    nd: Node = module.nodes[nid] else #outOfBounds -> default_node();
+    match nd.kind {
+      #loadParam(idx) -> {
+        reg: Region = module.regions[nd.region] else #outOfBounds -> default_region();
+        get_int(reg.params, idx, vid)
+      },
+      _ -> vid,
+    }
+  }
+}
+
+/// Resolves [vid] through region [rid]'s forwarded input list [fwd].
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [rid]: Child `RegionId`.
+/// - [vid]: Value inside [rid].
+/// - [fwd]: Forwarded outer inputs corresponding to `rid.params`.
+///
+/// ## Returns
+/// Resolved outer `ValueId` (peeled of `#loadParam`).
+resolve_in_region(module: ZirModule, def_node: [int], rid: int, vid: int, fwd: [int]) -> int {
+  v = peel_load_param(module, def_node, vid);
+  if v < 0 || v >= module.values.len { v } else {
+    vd: ValueDef = module.values[v] else #outOfBounds -> default_value_def();
+    match vd.origin {
+      #regionParam(origin_reg, index) -> if origin_reg == rid && index >= 0 && index < fwd.len {
+        peel_load_param(module, def_node, get_int(fwd, index, v))
+      } else { v },
+      #nodeOutput(_, _) -> v,
+    }
+  }
+}
+
+/// Finds index of [target] in [xs], returning `-1` when absent.
+///
+/// ## Params
+/// - [xs]: Integer array.
+/// - [target]: Value to locate.
+///
+/// ## Returns
+/// Zero-based index or `-1`.
+find_pos(xs: [int], target: int) -> int = loop i {
+  initial .pos = -1;
+  while i < xs.len && pos < 0;
+  if get_int(xs, i, -1) == target {
+    pos' = i;
+  };
+}.pos;
+
+/// Maps step-helper call arguments [args] onto `ArgSlot` bindings (`#curState` or `#outerParam`).
+///
+/// ## Params
+/// - [args]: Peeled argument `ValueId`s.
+/// - [fn_params]: Enclosing function parameter `ValueId`s.
+/// - [cur_val]: Current fixpoint state `ValueId`.
+///
+/// ## Returns
+/// Tuple `(ok, slots)` where `ok` requires every arg mapped and `cur_val` seen at least once.
+map_call_args_to_slots(args: [int], fn_params: [int], cur_val: int) -> (bool, [ArgSlot]) {
+  res = loop i {
+    initial .ok = true;
+    initial .saw_cur = false;
+    initial .out: [ArgSlot] = [];
+    while i < args.len && ok;
+    a = get_int(args, i, -1);
+    if a == cur_val {
+      saw_cur' = true;
+      out' = out.push(#curState);
+    } else {
+      idx = find_pos(fn_params, a);
+      if idx < 0 {
+        ok' = false;
+      } else {
+        out' = out.push(#outerParam(idx));
+      };
+    };
+  };
+  (res.ok && res.saw_cur, res.out)
+}
+
+/// Matches `#arrayLen(p)` or `#mapLen(p)` on [val], returning `#some((container_vid, len_op))` or `#none`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [val]: Candidate length `ValueId`.
+///
+/// ## Returns
+/// `#some((container_vid, len_op))` or `#none`.
+match_container_len(module: ZirModule, def_node: [int], val: int) -> #none | #some((int, PrimOp)) {
+  v = peel_load_param(module, def_node, val);
+  nid = def_of(def_node, v);
+  if nid < 0 { #none } else {
+    ins = node_ins(module, nid);
+    if ins.len != 1 { #none } else {
+      match node_kind_opt(module, nid) {
+        #some(#prim(#arrayLen)) -> #some((peel_load_param(module, def_node, get_int(ins, 0, -1)), #arrayLen)),
+        #some(#prim(#mapLen)) -> #some((peel_load_param(module, def_node, get_int(ins, 0, -1)), #mapLen)),
+        _ -> #none,
+      }
+    }
+  }
+}
+
+/// Matches a signed 64-bit integer constant literal at [val], returning `(found, int_val)`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [val]: Candidate `ValueId`.
+///
+/// ## Returns
+/// Tuple `(found, i_val)`.
+match_int_const(module: ZirModule, def_node: [int], val: int) -> (bool, int) {
+  nid = def_of(def_node, val);
+  match node_kind_opt(module, nid) {
+    #some(#constVal(cid)) -> {
+      cv: ConstVal = module.consts[cid] else #outOfBounds -> #unit;
+      match cv { #int(n) -> if n >= I64_MIN && n <= I64_MAX then (true, n) else (false, 0), _ -> (false, 0) }
+    },
+    _ -> (false, 0),
+  }
+}
+
+/// Matches a boolean constant literal at [val], returning `(found, bool_val)`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [val]: Candidate `ValueId`.
+///
+/// ## Returns
+/// Tuple `(found, b_val)`.
+match_bool_const(module: ZirModule, def_node: [int], val: int) -> (bool, bool) {
+  nid = def_of(def_node, val);
+  match node_kind_opt(module, nid) {
+    #some(#constVal(cid)) -> {
+      cv: ConstVal = module.consts[cid] else #outOfBounds -> #unit;
+      match cv { #bool(b) -> (true, b), _ -> (false, false) }
+    },
+    _ -> (false, false),
+  }
+}
+
+/// Matches an interned atom constant literal at [val], returning `(found, sym_raw)`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [val]: Candidate `ValueId`.
+///
+/// ## Returns
+/// Tuple `(found, sym_raw)`.
+match_atom_const(module: ZirModule, def_node: [int], val: int) -> (bool, int) {
+  nid = def_of(def_node, val);
+  match node_kind_opt(module, nid) {
+    #some(#constVal(cid)) -> {
+      cv: ConstVal = module.consts[cid] else #outOfBounds -> #unit;
+      match cv { #atom(sym) -> (true, sym.raw), _ -> (false, -1) }
+    },
+    _ -> (false, -1),
+  }
+}
+
+/// Appends all direct child `RegionId`s of [kind] onto [out].
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [kind]: Enclosing `NodeKind`.
+/// - [out]: Accumulator stack of `RegionId`s.
+///
+/// ## Returns
+/// Extended `RegionId` stack.
+push_all_child_regions(module: ZirModule, kind: NodeKind, out: [int]) -> [int] = match kind {
+  #gamma(branches) -> {
+    brs = region_slice_arr(module, branches);
+    loop i {
+      initial .acc = out;
+      while i < brs.len;
+      acc' = acc.push(get_int(brs, i, -1));
+    }.acc
+  },
+  #theta(body) -> out.push(body),
+  #lambda(body, _, _) -> out.push(body),
+  #elseHandle(body, arms_span, default_arm) -> {
+    a0 = out.push(body);
+    arms = else_arms_arr(module, arms_span);
+    a1 = loop i {
+      initial .acc = a0;
+      while i < arms.len;
+      arm: ElseArm = arms[i] else #outOfBounds -> default_else_arm();
+      acc' = acc.push(arm.handler);
+    }.acc;
+    match default_arm { #some(dr) -> a1.push(dr), #none -> a1 }
+  },
+  _ -> out,
+};
+
+/// Returns `true` iff live `PrimOp` [op] is pure and total under active guard bitmask [gmask].
+///
+/// ## Params
+/// - [op]: Live `PrimOp`.
+/// - [gmask]: Active `ElseHandle` guard bitmask (`guard_oob()` / `guard_not_found()`).
+///
+/// ## Returns
+/// `true` when [op] cannot fail or perform side effects under [gmask].
+is_pure_total_prim(op: PrimOp, gmask: int) -> bool = match op {
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #add -> true,
+  #sub -> true,
+  #not -> true,
+  #and -> true,
+  #or -> true,
+  #arrayLen -> true,
+  #mapLen -> true,
+  #arrayGet -> bitAnd(gmask, guard_oob()) != 0,
+  #mapGet -> bitAnd(gmask, guard_not_found()) != 0,
+  _ -> false,
+};
+
+/// Checks deep structural equality between the `EdgeFact.ty` of [va] in [ma] and [vb] in [mb].
+///
+/// ## Params
+/// - [ma]: First `ZirModule`.
+/// - [va]: `ValueId` in [ma].
+/// - [mb]: Second `ZirModule`.
+/// - [vb]: `ValueId` in [mb].
+///
+/// ## Returns
+/// `true` iff both values carry structurally identical `ZirType` trees (or both are out of bounds).
+same_val_type(ma: ZirModule, va: int, mb: ZirModule, vb: int) -> bool {
+  a_in = va >= 0 && va < ma.edge_facts.len;
+  b_in = vb >= 0 && vb < mb.edge_facts.len;
+  if !a_in && !b_in { true } else if !a_in || !b_in { false } else {
+    zir_type_eq(edge_fact_of(ma, va).ty, edge_fact_of(mb, vb).ty)
+  }
+}

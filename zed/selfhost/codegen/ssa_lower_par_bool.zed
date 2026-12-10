@@ -1,0 +1,217 @@
+//! Native SSA lowering for flat N-ary `NodeKind::ParBool` (`&&&` / `|||`) thunks and cancellation.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_lower_par_bool.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  IrModule,
+  IrSig,
+  ir_emit_inst,
+  ir_iconst,
+  ir_module_declare_func,
+  unbox_from_word_ir,
+};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.s3_core.zir_nav.{s3_branches, s3_node_at, s3_node_ins, s3_node_outs};
+
+import codegen.ssa_coll.{pack_words_to_slot_ir};
+
+import codegen.ssa_lower_par_bool_inline.{
+  emit_par_bool_full_scan_combine,
+  emit_par_bool_inline_short_circuit,
+  par_bool_op_byte,
+};
+
+import num.error.{int_dec_str};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ParBoolOp};
+
+import zir.par_bool.{collect_branch_outer_captures};
+
+/// Metadata for one outlined `ParBool` lane thunk `zed_par_bool_{nid}_{i}`.
+///
+/// ## Fields
+/// - [branch]: Branch `RegionId`.
+/// - [clif_id]: Declared thunk handle in `IrModule`.
+/// - [outer_bindings]: `(env_slot, outer_vid)` captures loaded from `env_ptr`.
+struct ParBoolLaneMeta { branch: RegionId, clif_id: int, outer_bindings: [(int, ValueId)] }
+
+/// Metadata for one parallel `NodeKind::ParBool` node with outlined concurrent lanes.
+///
+/// ## Fields
+/// - [node]: `ParBool` `NodeId`.
+/// - [lanes]: Declared lane thunks.
+/// - [env_values]: Ordered environment values packed into `env_ptr`.
+/// - [fwd_len]: Leading forwarded node-input count.
+struct ParBoolMeta { node: NodeId, lanes: [ParBoolLaneMeta], env_values: [ValueId], fwd_len: int }
+
+/// Module-wide `ParBool` thunk registry and active cancellation-flag state.
+///
+/// ## Fields
+/// - [list]: Registered [ParBoolMeta] records.
+/// - [by_node]: Map from `NodeId` to index in [list].
+/// - [has_par_bool]: `true` when at least one parallel `ParBool` exists.
+/// - [active_cancel_flag]: Optional SSA register pointing to `AtomicBool` cancel flag (`-1` none).
+struct ParBoolLowerState {
+  list: [ParBoolMeta],
+  by_node: Map(int, int),
+  has_par_bool: bool,
+  active_cancel_flag: int,
+}
+
+/// Creates an empty [ParBoolLowerState].
+///
+/// ## Returns
+/// Empty [ParBoolLowerState].
+par_bool_lower_state_empty() -> ParBoolLowerState = ParBoolLowerState(
+  list: [],
+  by_node: Map(),
+  has_par_bool: false,
+  active_cancel_flag: -1,
+);
+
+/// Declares thunk functions for one concurrent `ParBool` node [nid].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [nid]: `ParBool` node ID.
+/// - [brs]: Branch `RegionId`s.
+/// - [sig]: Thunk [IrSig].
+/// - [mod_cur]: Current [IrModule].
+///
+/// ## Returns
+/// Pair `(updated_module, ParBoolMeta)`.
+local declare_one_par_bool(zir: ZirModule, nid: NodeId, brs: [RegionId], sig: IrSig, mod_cur: IrModule) -> (
+  IrModule,
+  ParBoolMeta,
+) {
+  ins = s3_node_ins(zir, nid);
+  env0 = loop k {
+    initial .ev: [ValueId] = [];
+    initial .idx: Map(int, int) = Map();
+    while k < ins.len;
+    v = ins[k] else #outOfBounds -> 0;
+    ev' = ev.push(v);
+    idx' = idx.set(v, k);
+  };
+  lres = loop bi {
+    initial .mc = mod_cur;
+    initial .ev = env0.ev;
+    initial .eidx = env0.idx;
+    initial .lanes: [ParBoolLaneMeta] = [];
+    while bi < brs.len;
+    br = brs[bi] else #outOfBounds -> 0;
+    caps = collect_branch_outer_captures(zir, br);
+    cres = loop ci {
+      initial .ev2 = ev;
+      initial .ix2 = eidx;
+      initial .obs: [(int, ValueId)] = [];
+      while ci < caps.len;
+      cv = caps[ci] else #outOfBounds -> 0;
+      match ix2.get(cv) {
+        #notFound -> {
+          slot = ev2.len;
+          ev2' = ev2.push(cv);
+          ix2' = ix2.set(cv, slot);
+          obs' = obs.push((slot, cv));
+        },
+        slot -> {
+          obs' = obs.push((slot, cv));
+        },
+      };
+    };
+    tname = "zed_par_bool_" ++ int_dec_str(nid) ++ "_" ++ int_dec_str(bi);
+    (mc2, cid) = ir_module_declare_func(mc, tname, sig, false);
+    mc' = mc2;
+    ev' = cres.ev2;
+    eidx' = cres.ix2;
+    lanes' = lanes.push(ParBoolLaneMeta(branch: br, clif_id: cid, outer_bindings: cres.obs));
+  };
+  (lres.mc, ParBoolMeta(node: nid, lanes: lres.lanes, env_values: lres.ev, fwd_len: ins.len))
+}
+
+/// Discovers every parallel (`full_scan == false`, non-unboxed) `ParBool` node and declares thunks.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [opt]: Optimization plan.
+/// - [m]: Target [IrModule].
+///
+/// ## Returns
+/// Pair `(updated_module, ParBoolLowerState)`.
+declare_par_bool_thunks(zir: ZirModule, opt: ModuleOptPlan, m: IrModule) -> (IrModule, ParBoolLowerState) {
+  sig = IrSig(params: [#i64, #i64, #i64], returns: [#i64, #i64]);
+  r = loop nid {
+    initial .mod_cur = m;
+    initial .list: [ParBoolMeta] = [];
+    initial .by_node: Map(int, int) = Map();
+    initial .has_pb = false;
+    while nid < zir.nodes.len;
+    (mc2, ls2, bn2, hp2) = match s3_node_at(zir, nid).kind {
+      #parBool(_, full_scan, branches) -> if !full_scan {
+        outs = s3_node_outs(zir, nid);
+        o0 = outs[0] else #outOfBounds -> 0;
+        out_unboxed = outs.len > 0 && module_opt_plan_repr(opt, o0) == #unboxedBool;
+        if !out_unboxed {
+          (next_m, meta) = declare_one_par_bool(zir, nid, s3_branches(zir, branches), sig, mod_cur);
+          (next_m, list.push(meta), by_node.set(nid, list.len), true)
+        } else { (mod_cur, list, by_node, has_pb) }
+      } else { (mod_cur, list, by_node, has_pb) },
+      _ -> (mod_cur, list, by_node, has_pb),
+    };
+    mod_cur' = mc2;
+    list' = ls2;
+    by_node' = bn2;
+    has_pb' = hp2;
+  };
+  st = ParBoolLowerState(list: r.list, by_node: r.by_node, has_par_bool: r.has_pb, active_cancel_flag: -1);
+  (r.mod_cur, st)
+}
+
+/// Emits a concurrent `zed_rt_par_bool_run` dispatch or delegates to inline full-scan/short-circuit.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [ctx_reg]: Runtime context register.
+/// - [op]: Parallel boolean operator.
+/// - [full_scan]: `true` for eager `@cryptosafe` full-scan lowering.
+/// - [lane_vals]: Evaluated lane values (for inline path) or packed env values (for thunk path).
+/// - [lane_count]: Number of concurrent lanes.
+/// - [out_repr]: Target return representation.
+/// - [use_thunks]: `true` to invoke `zed_rt_par_bool_run`.
+///
+/// ## Returns
+/// Pair `(updated_func, result_ssa_val)`.
+emit_par_bool_dispatch(
+  f: IrFunc,
+  ctx_reg: int,
+  op: ParBoolOp,
+  full_scan: bool,
+  lane_vals: [SsaVal],
+  lane_count: int,
+  out_repr: ValRepr,
+  use_thunks: bool,
+) -> (IrFunc, SsaVal) {
+  if full_scan { emit_par_bool_full_scan_combine(f, ctx_reg, op, lane_vals, out_repr) } else if !use_thunks {
+    emit_par_bool_inline_short_circuit(f, op, lane_vals, out_repr)
+  } else {
+    pk = pack_words_to_slot_ir(f, lane_vals);
+    (f1, pl) = pk;
+    (env_ptr, _elen) = pl;
+    po = ir_iconst(f1, #i8, par_bool_op_byte(op));
+    (f2, op_r) = po;
+    pn = ir_iconst(f2, #i64, lane_count);
+    (f3, n_r) = pn;
+    pc = ir_emit_inst(f3, "call", #i64, [ctx_reg, op_r, env_ptr, n_r], 0, "zed_rt_par_bool_run", 2);
+    (f4, rs) = pc;
+    unbox_from_word_ir(f4, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+  }
+}

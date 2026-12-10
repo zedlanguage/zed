@@ -1,0 +1,294 @@
+//! Canonical declaration-level Git 3-way semantic merge driver (`zedc merge-driver`).
+//!
+//! Mirrors: crates/zedc/src/merge_driver.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec, str_trim};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.format.canon.{format_source_canonical_with_mode};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zedc.core.json_writer.{
+  jw_begin_obj,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+import zedc.core.text.{str_join, str_slice_bytes_safe};
+
+/// CLI arguments for `zedc merge-driver`.
+///
+/// Mirrors `MergeDriverArgs`.
+///
+/// ## Fields
+/// - [base]: Common ancestor `.zed` file (`%O`).
+/// - [ours]: Current branch `.zed` file (`%A`).
+/// - [theirs]: Incoming branch `.zed` file (`%B`).
+/// - [output]: Optional explicit output file path.
+/// - [json]: Emit `zedc.merge_driver.v1` JSON instead of plain text.
+/// - [dot_assign]: Parse using `#dotAssign`.
+struct MergeDriverArgs {
+  base: Utf8String,
+  ours: Utf8String,
+  theirs: Utf8String,
+  output: Utf8String | #none,
+  json: bool,
+  dot_assign: bool,
+}
+
+/// Output of a 3-way declaration-level structural merge.
+///
+/// Mirrors `MergeResult`.
+///
+/// ## Fields
+/// - [merged_text]: Merged Zed source (canonically formatted when `conflicts == 0`).
+/// - [conflicts]: Number of conflicting declarations.
+/// - [merged_decls]: Total declarations emitted into [merged_text].
+struct MergeResult { merged_text: Utf8String, conflicts: int, merged_decls: int }
+
+/// Formats a Git-style conflict block for two diverging declaration versions.
+///
+/// Mirrors `format_conflict`.
+///
+/// ## Params
+/// - [ours]: Current branch declaration text.
+/// - [theirs]: Incoming branch declaration text.
+///
+/// ## Returns
+/// Conflict-marked block string.
+format_conflict(ours: Utf8String, theirs: Utf8String) -> Utf8String {
+  "<<<<<<< ours\n" ++ ours ++ "\n=======\n" ++ theirs ++ "\n>>>>>>> theirs"
+}
+
+/// Computes the canonical merge key for declaration [id] (`fn:`, `method:`, `struct:`, `type:`, `decl:`).
+///
+/// Mirrors `decl_merge_key`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [id]: Declaration handle.
+/// - [it]: Symbol interner.
+/// - [idx]: Source declaration index fallback.
+///
+/// ## Returns
+/// Deterministic declaration key string.
+decl_merge_key(ast: AstArena, id: DeclId, it: StringInterner, idx: int) -> Utf8String {
+  inner = loop {
+    initial .cur = id;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(ad) -> {
+        cur' = ad.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match arena_decl(ast, inner) {
+    #function(f) -> "fn:" ++ interner_resolve_or_empty(it, f.name),
+    #method(m) -> "method:"
+      ++ interner_resolve_or_empty(it, m.receiver)
+      ++ "."
+      ++ interner_resolve_or_empty(it, m.name),
+    #struct(s) -> "struct:" ++ interner_resolve_or_empty(it, s.name),
+    #typeAlias(ta) -> "type:" ++ interner_resolve_or_empty(it, ta.name),
+    _ -> "decl:" ++ diag_int_dec(idx),
+  }
+}
+
+/// Parses [source] into `(declaration_order, key_to_text)` in `O(n)` time.
+///
+/// Mirrors `parse_decl_map`.
+///
+/// ## Params
+/// - [source]: Input `.zed` source text.
+/// - [mode]: Active syntax mode.
+///
+/// ## Returns
+/// `#ok((order, decl_map))` or `#err(reason)` on parse failure.
+parse_decl_map(source: Utf8String, mode: SyntaxMode) -> #ok(([Utf8String], Map(Utf8String, Utf8String)))
+  | #err(Utf8String) {
+  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+  if parsed.errors.len > 0 {
+    #err("cannot structurally merge file with " ++ diag_int_dec(parsed.errors.len) ++ " parse error(s)")
+  } else {
+    st = loop idx {
+      initial .order: [Utf8String] = [];
+      initial .tbl: Map(Utf8String, Utf8String) = Map();
+      while idx < parsed.top_decls.len;
+      raw = parsed.top_decls[idx] else #outOfBounds -> -1;
+      (order', tbl') = match arena_decl_span(parsed.arena, raw) {
+        #none -> (order, tbl),
+        sp -> {
+          lo = min(sp.start.raw, source.byte_len);
+          hi = min(sp.end.raw, source.byte_len);
+          if lo < hi {
+            key = decl_merge_key(parsed.arena, raw, it, idx);
+            text = str_trim(str_slice_bytes_safe(source, lo, hi));
+            next_order = if tbl.contains(key) then order else order.push(key);
+            (next_order, tbl.set(key, text))
+          } else { (order, tbl) }
+        },
+      };
+    };
+    #ok((st.order, st.tbl))
+  }
+}
+
+/// Appends unseen keys from [src] onto `(keys, seen)` in deterministic source order.
+local append_unique_keys(keys_in: [Utf8String], seen_in: Set(Utf8String), src: [Utf8String]) -> (
+  [Utf8String],
+  Set(Utf8String),
+) {
+  st = loop i {
+    initial .keys = keys_in;
+    initial .seen = seen_in;
+    while i < src.len;
+    k = src[i] else #outOfBounds -> "";
+    if !seen.contains(k) {
+      keys' = keys.push(k);
+      seen' = seen.insert(k);
+    };
+  };
+  (st.keys, st.seen)
+}
+
+/// Resolves one declaration key across `(base, ours, theirs)` returning `(optional_chunk, conflict_inc)`.
+local resolve_one_decl(b: Utf8String | #none, o: Utf8String | #none, t: Utf8String | #none) -> (
+  Utf8String | #none,
+  int,
+) = match o {
+  #none -> match t {
+    #none -> (#none, 0),
+    tv -> match b { #none -> (tv, 0), bv -> if tv != bv then (format_conflict("", tv), 1) else (#none, 0) },
+  },
+  ov -> match t {
+    #none -> match b {
+      #none -> (ov, 0),
+      bv -> if ov != bv then (format_conflict(ov, ""), 1) else (#none, 0),
+    },
+    tv -> if ov == tv { (ov, 0) } else {
+      match b {
+        #none -> (format_conflict(ov, tv), 1),
+        bv -> if ov == bv { (tv, 0) } else if tv == bv { (ov, 0) } else { (format_conflict(ov, tv), 1) },
+      }
+    },
+  },
+};
+
+/// Performs deterministic linear-time declaration-level 3-way structural merge.
+///
+/// Mirrors `merge_three_way_sources`.
+///
+/// ## Params
+/// - [base_src]: Common ancestor `.zed` source.
+/// - [ours_src]: Current branch `.zed` source.
+/// - [theirs_src]: Incoming branch `.zed` source.
+/// - [mode]: Surface syntax polarity.
+///
+/// ## Returns
+/// `#ok(MergeResult)` or `#err(reason)` on parse failure.
+merge_three_way_sources(
+  base_src: Utf8String,
+  ours_src: Utf8String,
+  theirs_src: Utf8String,
+  mode: SyntaxMode,
+) -> #ok(MergeResult) | #err(Utf8String) {
+  match parse_decl_map(base_src, mode) {
+    #err(e) -> #err(e),
+    #ok(bp) -> {
+      (base_order, base_map) = bp;
+      match parse_decl_map(ours_src, mode) {
+        #err(e) -> #err(e),
+        #ok(op) -> {
+          (ours_order, ours_map) = op;
+          match parse_decl_map(theirs_src, mode) {
+            #err(e) -> #err(e),
+            #ok(tp) -> {
+              (theirs_order, theirs_map) = tp;
+              (k1, s1) = append_unique_keys([], Set(), base_order);
+              (k2, s2) = append_unique_keys(k1, s1, ours_order);
+              (ordered_keys, _s3) = append_unique_keys(k2, s2, theirs_order);
+              st = loop i {
+                initial .chunks: [Utf8String] = [];
+                initial .conflicts = 0;
+                while i < ordered_keys.len;
+                key = ordered_keys[i] else #outOfBounds -> "";
+                bv: Utf8String | #none = base_map.get(key) else #notFound -> #none;
+                ov: Utf8String | #none = ours_map.get(key) else #notFound -> #none;
+                tv: Utf8String | #none = theirs_map.get(key) else #notFound -> #none;
+                res = resolve_one_decl(bv, ov, tv);
+                (chunk_opt, inc) = res;
+                conflicts' = conflicts + inc;
+                chunks' = match chunk_opt { #none -> chunks, c -> chunks.push(c) };
+              };
+              joined = str_join(st.chunks, "\n\n") ++ "\n";
+              merged_text = if st.conflicts == 0 {
+                match format_source_canonical_with_mode(file_id_new(0), joined, mode) {
+                  #parseFailed(_) -> joined,
+                  #reparseFailed(_) -> joined,
+                  #astMismatch(_) -> joined,
+                  #commentRelocated(_) -> joined,
+                  out -> out.formatted,
+                }
+              } else { joined };
+              #ok(MergeResult(merged_text:, conflicts: st.conflicts, merged_decls: st.chunks.len))
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Renders `zedc.merge_driver.v1` JSON for a completed [MergeResult].
+///
+/// Mirrors the `--json` output of `cmd_merge_driver`.
+///
+/// ## Params
+/// - [dest]: Destination file path.
+/// - [res]: Completed merge result.
+///
+/// ## Returns
+/// `#ok(json)` when `conflicts == 0`, else `#err(json)`.
+render_merge_json(dest: Utf8String, res: MergeResult) -> #ok(Utf8String) | #err(Utf8String) {
+  w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.merge_driver.v1");
+  w1 = jw_field_int(jw_field_str(w0, "output", dest), "merged_decls", res.merged_decls);
+  w2 = jw_field_bool(jw_field_int(w1, "conflicts", res.conflicts), "clean", res.conflicts == 0);
+  text = jw_finish(jw_end_obj(w2));
+  if res.conflicts > 0 then #err(text) else #ok(text)
+}
+
+/// Renders plain-text output for `cmd_merge_driver`.
+///
+/// ## Params
+/// - [dest]: Destination file path.
+/// - [res]: Completed merge result.
+///
+/// ## Returns
+/// `#ok(message)` when clean, else `#err(conflict_message)`.
+render_merge_plain(dest: Utf8String, res: MergeResult) -> #ok(Utf8String) | #err(Utf8String) {
+  if res.conflicts > 0 {
+    cnt = diag_int_dec(res.conflicts);
+    #err("merge conflict in " ++ dest ++ ": " ++ cnt ++ " conflicting declaration(s)")
+  } else {
+    cnt = diag_int_dec(res.merged_decls);
+    #ok("merged " ++ dest ++ " cleanly (" ++ cnt ++ " declaration(s), 0 conflicts)")
+  }
+}

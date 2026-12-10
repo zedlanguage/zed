@@ -1,0 +1,264 @@
+//! Pure-Zed differential and scaling probes for `unit_link*` and `workspace_*` (11 modules).
+//!
+//! Pure compiler test probe (`PortCaps = []`) consumed by `r8_selfhost_port_driver_s2*.rs`.
+
+import diag.bag.{diag_bag_new};
+
+import driver.unit_link.{LinkUnitBundle, link_workspace_units_mapped, overload_registry_is_empty};
+
+import driver.unit_link.frontier.{compute_import_frontiers};
+
+import driver.unit_link.interp.{
+  emit_inter_hole_edits,
+  format_zed_str_lit,
+  interp_shim_lines_new,
+  interp_shims_record_identity,
+  interp_shims_record_never,
+};
+
+import driver.unit_link_map.{apply_edits_tracked, demangle_linker_text, linked_span_map_remap_span};
+
+import driver.unit_link_shims.{
+  find_method_header_end,
+  find_struct_import_span,
+  overload_shim_intern,
+  overload_shim_registry_new,
+};
+
+import driver.unit_link_ufcs.{MangleDefInfo, UnitDraftSpec, build_mangle_table, zir_type_has_field};
+
+import driver.workspace_atomic.{FileWriteSpec, atomic_write_batch_virtual, virtual_fs_new};
+
+import driver.workspace_diags.{check_reserved_decl_names, missing_manifest_doc};
+
+import driver.workspace_ext.{
+  apply_erased_decl_spans,
+  canonicalize_import_segs,
+  compute_reachable_defs_bfs,
+  span_in_erased,
+};
+
+import driver.workspace_fs.{
+  TextSpanEdit,
+  apply_non_overlapping_edits,
+  find_ident_offset,
+  resolve_unit_file,
+  unit_path_from_file,
+};
+
+import driver.workspace_loader.{
+  LoadedUnit,
+  load_virtual_workspace,
+  loaded_workspace_has_errors,
+  package_config_default,
+};
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{SymId};
+
+import resolve.deps.text.{str_join};
+
+import resolve.model.{UnitId};
+
+import span.types.{BytePos, FileId, Span, span_new, span_synthetic};
+
+import zir.facts.{ZirRecordField};
+
+/// Differential probe invoking `demangle_linker_text` byte-for-byte.
+///
+/// ## Params
+/// - [text]: Mangled diagnostic prose.
+///
+/// ## Returns
+/// Demangled surface text.
+probe_ul_demangle(text: Utf8String) -> Utf8String = demangle_linker_text(text);
+
+/// Differential probe checking `apply_non_overlapping_edits` and `find_ident_offset`.
+///
+/// ## Returns
+/// Concatenated verification string matching Rust `workspace_fs` tests.
+probe_ul_fs_edits() -> Utf8String {
+  p1 = match find_ident_offset("foo_bar foo", "foo") { #none -> -1, #some(i) -> i };
+  p2 = match find_ident_offset("foobar", "foo") { #none -> -1, #some(i) -> i };
+  patched = apply_non_overlapping_edits(
+    "abcdef",
+    [
+      TextSpanEdit(start: 1, end: 2, replacement: "X"),
+      TextSpanEdit(start: 1, end: 4, replacement: "LONG"),
+      TextSpanEdit(start: 2, end: 3, replacement: "SKIP"),
+    ],
+  );
+  c1 = str_join(canonicalize_import_segs(["main"], ["libzed", "core", "a"]), ".");
+  c2 = str_join(canonicalize_import_segs(["libzed", "src", "core", "a"], ["src", "math", "b"]), ".");
+  patched ++ "|" ++ (if p1 == 8 && p2 == -1 then "ok" else "bad") ++ "|" ++ c1 ++ "|" ++ c2
+}
+
+/// Differential probe exercising `unit_link_shims` (`find_method_header_end`, `find_struct_import_span`,
+/// `OverloadShimRegistry`) and `unit_link.interp` (`format_zed_str_lit`).
+///
+/// ## Returns
+/// Concatenated verification summary.
+probe_ul_shims_and_interp() -> Utf8String {
+  m_end = match find_method_header_end("local Pt.dist(x: int) = x;", "Pt", "dist") {
+    #none -> -1,
+    #some(e) -> e,
+  };
+  src = "import foo.Bar(int)";
+  sp = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: src.byte_len));
+  s_rng = match find_struct_import_span(src, sp, true) {
+    #none -> "none",
+    #some(p) -> {
+      (a, b) = p;
+      if a == 7 && b == 14 then "ok" else "bad"
+    },
+  };
+  (r1, u1, n1) = overload_shim_intern(overload_shim_registry_new(), "show", [3, 1, 3], Set());
+  (_, _, n2) = overload_shim_intern(r1, "show", [1, 3], u1);
+  lit = format_zed_str_lit("hi\n$\"\\");
+  (if m_end == 13 && n1 == "__zed_ov0_show" && n2 == n1 then "ok" else "bad") ++ "|" ++ s_rng ++ "|" ++ lit
+}
+
+/// Differential probe computing `compute_import_frontiers` on a 4-node diamond `0 -> {1, 2} -> 3`.
+///
+/// ## Returns
+/// `[batch_count, max_width, parallel_submitted, lvl0, lvl1, lvl2, lvl3]`.
+probe_ul_frontier_diamond() -> [int] {
+  fp = compute_import_frontiers(4, [0, 1, 2, 3], [[], [0], [0], [1, 2]], 4);
+  l0 = fp.levels[0] else #outOfBounds -> -1;
+  l1 = fp.levels[1] else #outOfBounds -> -1;
+  l2 = fp.levels[2] else #outOfBounds -> -1;
+  l3 = fp.levels[3] else #outOfBounds -> -1;
+  [fp.batches.len, fp.max_width, fp.parallel_submitted, l0, l1, l2, l3]
+}
+
+/// Helper exercising `workspace_atomic`, `workspace_diags`, `workspace_ext`, `workspace_fs`, and
+/// `workspace_loader`.
+local probe_ws_modules() -> bool {
+  at_ok = match atomic_write_batch_virtual(
+    virtual_fs_new(),
+    [FileWriteSpec(dest: "/tmp/a.zed", bytes: [1, 2]), FileWriteSpec(dest: "/tmp/b.zed", bytes: [3])],
+    42,
+    1,
+  ) {
+    #ok(_) -> false,
+    #err(pair) -> {
+      (rb_fs, err) = pair;
+      match err { #errIo(_) -> rb_fs.files.len == 0, _ -> false }
+    },
+  };
+  u0 = LoadedUnit(
+    id: UnitId(raw: 0),
+    path: ["main"],
+    dotted: "main",
+    file_id: FileId(raw: 0),
+    disk_path: "/pkg/main.zed",
+    source: "main() -> int = 1;",
+    package_root: "/pkg",
+    is_dependency: false,
+    is_prelude: false,
+    export_address: digest_zero(),
+    imports: [],
+    top_decl_names: [("main", span_synthetic())],
+  );
+  ws = load_virtual_workspace(
+    "/pkg/main.zed",
+    Set().insert("/pkg"),
+    #none,
+    Set().insert("/pkg/main.zed"),
+    ["main"],
+    [u0],
+    #some("version = \"0.1.0\";\n"),
+    #none,
+    Map(),
+    package_config_default(),
+    false,
+  );
+  up_ok = match unit_path_from_file("/pkg", "/pkg/a/b.zed") { #ok(segs) -> segs.len == 2, #err(_) -> false };
+  _ = (
+    check_reserved_decl_names([("__zed_bad", span_synthetic())], false, diag_bag_new()),
+    missing_manifest_doc("a.b", span_synthetic()),
+    compute_reachable_defs_bfs([0], Map().set(0, [1])),
+    span_in_erased([(2, 5)], 3, 4),
+    apply_erased_decl_spans([(2, 5)], []),
+    resolve_unit_file("/pkg", ["a", "b"]),
+  );
+  at_ok && up_ok && !loaded_workspace_has_errors(ws)
+}
+
+/// Full reachability probe touching all 11 `unit_link*` and `workspace_*` modules.
+probe_ul_full_reach() -> int {
+  defs = [
+    MangleDefInfo(def_id: 0, unit_id: 0, name: "main", kind: #mdkFunc, is_top: true, is_public: true),
+    MangleDefInfo(def_id: 1, unit_id: 1, name: "helper", kind: #mdkFunc, is_top: true, is_public: true),
+  ];
+  b0 = LinkUnitBundle(
+    draft: UnitDraftSpec(
+      unit_id: 0,
+      file_id: FileId(raw: 0),
+      source: "main() -> int = helper();",
+      base_edits: [],
+    ),
+    import_spans: [],
+    erased_decls: [],
+  );
+  b1 = LinkUnitBundle(
+    draft: UnitDraftSpec(unit_id: 1, file_id: FileId(raw: 1), source: "helper() -> int = 1;", base_edits: []),
+    import_spans: [],
+    erased_decls: [],
+  );
+  sh = interp_shims_record_never(interp_shims_record_identity(interp_shim_lines_new(), "f"), "f");
+  (linked, smap, fp, mtable) = link_workspace_units_mapped(
+    0,
+    [1, 0],
+    [[1], []],
+    [b0, b1],
+    defs,
+    [],
+    [],
+    sh,
+    "",
+    2,
+  );
+  (m2, _) = build_mangle_table(0, defs);
+  rm_ok = match linked_span_map_remap_span(
+    smap,
+    span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 4)),
+    FileId(raw: 0),
+  ) {
+    #none -> false,
+    _ -> true,
+  };
+  _ = (
+    apply_edits_tracked("abc", [TextSpanEdit(start: 1, end: 2, replacement: "Z")], [2]),
+    emit_inter_hole_edits("\"x\${1}\"", [#spLit("x"), #spHole(4, 5)], 0, 7, "f", []),
+    zir_type_has_field(#record([ZirRecordField(field: SymId(raw: 7), ty: #int)]), 7),
+    overload_registry_is_empty(overload_shim_registry_new()),
+    m2,
+  );
+  if linked.byte_len > 0 && fp.batches.len == 2 && mtable.len == 1 && rm_ok && probe_ws_modules() { 1 } else {
+    0
+  }
+}
+
+/// Linear `O(N)` scaling probe computing import frontiers over a layered DAG of [n] units.
+///
+/// ## Params
+/// - [n]: Number of units in the workspace DAG (`n >= 4`).
+///
+/// ## Returns
+/// Number of parallel-submitted units.
+bench_ul_frontier_linear(n: int) -> int {
+  order = loop i {
+    initial .o: [int] = [];
+    while i < n;
+    o' = o.push(i);
+  }.o;
+  imports = loop i {
+    initial .im: [[int]] = [];
+    while i < n;
+    deps: [int] = if i < 2 then [] else [i - 2];
+    im' = im.push(deps);
+  }.im;
+  compute_import_frontiers(n, order, imports, 8).parallel_submitted
+}

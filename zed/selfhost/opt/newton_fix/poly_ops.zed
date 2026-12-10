@@ -1,0 +1,217 @@
+//! Strictly iterative polynomial evaluation and $O(\sum \deg(t))$ symbolic Jacobian block differentiation
+//! `DF(v)` over any commutative idempotent semiring.
+//!
+//! Mirrors: crates/zed-opt/src/newton_fix/poly.rs (`eval_at`, `eval_var_at`, `eval_jacobian_block`,
+//! `[Newton]`) in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Evaluation is strictly iterative with zero recursion and short-circuits zero products.
+//! - Degree-0 and zero-coefficient monomials contribute zero to every Jacobian entry.
+//! - Degree-1 monomials take the $O(1)$ fast path; degree-$d \ge 2$ monomials compute all partial derivatives
+//!   via prefix-suffix product arrays in $O(d)$ multiplications.
+
+import opt.newton_fix.poly.{PolyExpr, PolySystem, PolyTerm, PolyVar, empty_poly_term, poly_expr_new};
+
+import opt.newton_fix.semiring.{SemiVal, SemiringKind};
+
+import opt.newton_fix.semiring_ops.{
+  fill_semi,
+  get_semi,
+  semi_add,
+  semi_is_zero,
+  semi_mul,
+  semi_one,
+  semi_zero,
+  set_semi,
+};
+
+import zir.arr.{get_int};
+
+/// Evaluates monomial [term] with omitted variables interpreted as semiring zero.
+///
+/// Short-circuits immediately whenever the leading coefficient is zero, any variable index is out of bounds
+/// in [values], or any intermediate product equals `0` (`semi_zero(kind)`).
+///
+/// ## Params
+/// - [term]: Monomial to evaluate.
+/// - [kind]: Governing `SemiringKind`.
+/// - [values]: Current variable values indexed by `PolyVar.id`.
+///
+/// ## Returns
+/// Evaluated `SemiVal`.
+poly_term_eval_at(term: PolyTerm, kind: SemiringKind, values: [SemiVal]) -> SemiVal {
+  z = semi_zero(kind);
+  if semi_is_zero(term.coeff) { z } else {
+    loop i {
+      initial .acc = term.coeff;
+      while i < term.vars.len && !semi_is_zero(acc);
+      pv = term.vars[i] else #outOfBounds -> PolyVar(id: -1);
+      if pv.id < 0 || pv.id >= values.len {
+        acc' = z;
+      } else {
+        v = get_semi(values, pv.id, z);
+        acc' = semi_mul(acc, v);
+      };
+    }.acc
+  }
+}
+
+/// Evaluates `⊕_{t in expr.terms} t(values)` strictly iteratively.
+///
+/// ## Params
+/// - [expr]: Polynomial expression to evaluate.
+/// - [kind]: Governing `SemiringKind`.
+/// - [values]: Current variable assignment vector.
+///
+/// ## Returns
+/// Evaluated `SemiVal`.
+poly_expr_eval_at(expr: PolyExpr, kind: SemiringKind, values: [SemiVal]) -> SemiVal {
+  z = semi_zero(kind);
+  loop i {
+    initial .acc = z;
+    while i < expr.terms.len;
+    t = expr.terms[i] else #outOfBounds -> empty_poly_term();
+    v = poly_term_eval_at(t, kind, values);
+    if !semi_is_zero(v) {
+      acc' = semi_add(acc, v);
+    };
+  }.acc
+}
+
+/// Evaluates equation [var_idx] of [sys] with missing equations and variables interpreted as zero.
+///
+/// ## Params
+/// - [sys]: Equation system.
+/// - [var_idx]: Zero-based equation index.
+/// - [values]: Current variable values.
+///
+/// ## Returns
+/// Evaluated `SemiVal` of equation [var_idx], or `semi_zero(sys.kind)` if out of bounds.
+poly_system_eval_var_at(sys: PolySystem, var_idx: int, values: [SemiVal]) -> SemiVal = if var_idx < 0
+  || var_idx >= sys.equations.len { semi_zero(sys.kind) } else {
+  eq = sys.equations[var_idx] else #outOfBounds -> poly_expr_new();
+  poly_expr_eval_at(eq, sys.kind, values)
+};
+
+/// Evaluates every equation `F(values)` of [sys] strictly iteratively.
+///
+/// ## Params
+/// - [sys]: Equation system.
+/// - [values]: Current variable assignment vector.
+///
+/// ## Returns
+/// Vector `[F_0(values), ..., F_{n-1}(values)]`.
+poly_system_eval_at(sys: PolySystem, values: [SemiVal]) -> [SemiVal] = loop i {
+  initial .out: [SemiVal] = [];
+  while i < sys.equations.len;
+  out' = out.push(poly_system_eval_var_at(sys, i, values));
+}.out;
+
+/// Accumulates partial derivatives of a degree `d >= 2` monomial [term] into row [row] of the flat `c × c`
+/// Jacobian block [jac] in $O(d)$ semiring multiplications.
+///
+/// ## Params
+/// - [term]: Monomial of degree `d >= 2` with non-zero coefficient.
+/// - [kind]: Governing `SemiringKind`.
+/// - [row]: Local SCC row index (`0..<c`).
+/// - [c]: SCC dimension.
+/// - [global_to_local]: Map from global variable ID to local SCC index (`-1` if outside SCC).
+/// - [values]: Current global variable assignment vector.
+/// - [jac]: Current flat `c × c` row-major Jacobian accumulator.
+///
+/// ## Returns
+/// Updated flat `c × c` Jacobian matrix.
+local accumulate_high_deg_term_jac(
+  term: PolyTerm,
+  kind: SemiringKind,
+  row: int,
+  c: int,
+  global_to_local: [int],
+  values: [SemiVal],
+  jac: [SemiVal],
+) -> [SemiVal] {
+  d = term.vars.len;
+  z = semi_zero(kind);
+  one = semi_one(kind);
+  // Build prefix products: pref[m] = ∏_{k < m} values[vars[k]].
+  pref = loop m {
+    initial .arr = [one];
+    while m < d - 1;
+    prev = get_semi(arr, m, one);
+    pv = term.vars[m] else #outOfBounds -> PolyVar(id: 0);
+    arr' = arr.push(semi_mul(prev, get_semi(values, pv.id, z)));
+  }.arr;
+  // Build suffix products right-to-left: suff[m] = ∏_{k > m} values[vars[k]].
+  suff = loop step {
+    initial .arr = fill_semi(d, one);
+    while step < d - 1;
+    m = d - 2 - step;
+    nxt = get_semi(arr, m + 1, one);
+    pv = term.vars[m + 1] else #outOfBounds -> PolyVar(id: 0);
+    arr' = set_semi(arr, m, semi_mul(nxt, get_semi(values, pv.id, z)));
+  }.arr;
+  // Combine coeff ⊗ pref[m] ⊗ suff[m] for every distinct variable factor inside the SCC.
+  loop m {
+    initial .out = jac;
+    while m < d;
+    cur_pv = term.vars[m] else #outOfBounds -> PolyVar(id: 0);
+    prev_pv = if m > 0 { term.vars[m - 1] else #outOfBounds -> PolyVar(id: -1) } else { PolyVar(id: -1) };
+    if m == 0 || cur_pv.id != prev_pv.id {
+      loc = get_int(global_to_local, cur_pv.id, -1);
+      if loc >= 0 {
+        partial = semi_mul(semi_mul(term.coeff, get_semi(pref, m, one)), get_semi(suff, m, one));
+        if !semi_is_zero(partial) {
+          idx = row * c + loc;
+          out' = set_semi(out, idx, semi_add(get_semi(out, idx, z), partial));
+        };
+      };
+    };
+  }.out
+}
+
+/// Evaluates the exact `c × c` symbolic Jacobian block `DF(values)` for SCC variables [scc_vars] in
+/// $O(\sum \deg(t))$ time (`PolySystem::eval_jacobian_block`).
+///
+/// ## Params
+/// - [sys]: Validated `PolySystem`.
+/// - [scc_vars]: Global variable indices belonging to the active SCC (length `c`).
+/// - [global_to_local]: Dense array mapping each global variable to `0..<c`, or `-1` outside SCC.
+/// - [values]: Current global variable assignment vector.
+///
+/// ## Returns
+/// Flat row-major `c × c` array containing `DF(values)` restricted to [scc_vars].
+eval_jacobian_block(
+  sys: PolySystem,
+  scc_vars: [int],
+  global_to_local: [int],
+  values: [SemiVal],
+) -> [SemiVal] {
+  c = scc_vars.len;
+  z = semi_zero(sys.kind);
+  // Process each local SCC row and accumulate contributions from all non-zero terms.
+  loop row {
+    initial .jac = fill_semi(c * c, z);
+    while row < c;
+    u = get_int(scc_vars, row, 0);
+    eq = sys.equations[u] else #outOfBounds -> poly_expr_new();
+    jac' = loop ti {
+      initial .cur = jac;
+      while ti < eq.terms.len;
+      term = eq.terms[ti] else #outOfBounds -> empty_poly_term();
+      d = term.vars.len;
+      if d > 0 && !semi_is_zero(term.coeff) {
+        if d == 1 {
+          // Degree-1 fast path: partial derivative is directly `term.coeff`.
+          pv0 = term.vars[0] else #outOfBounds -> PolyVar(id: 0);
+          loc = get_int(global_to_local, pv0.id, -1);
+          if loc >= 0 {
+            idx = row * c + loc;
+            cur' = set_semi(cur, idx, semi_add(get_semi(cur, idx, z), term.coeff));
+          };
+        } else {
+          cur' = accumulate_high_deg_term_jac(term, sys.kind, row, c, global_to_local, values, cur);
+        };
+      };
+    }.cur;
+  }.jac
+}

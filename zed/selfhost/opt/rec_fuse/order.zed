@@ -1,0 +1,102 @@
+//! Precomputed `O(1)` caller-region node position and lazy non-`TotalPure` prefix-sum index.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_batch.rs (`OptCallerOrder`), split cleanly so both
+//! `rec_fuse_analyze_stream.zed` and `rec_fuse_batch.zed` import it with zero circular module dependencies.
+//!
+//! ## Invariants
+//! - `pos` maps every `NodeId` in the caller region's topological order to its dense `0..<n` index.
+//! - `non_total_prefix` is computed lazily on first non-adjacent `MayFailPure`/`Impure` query and cached in
+//!   the returned updated [OptCallerOrder].
+
+import opt.rec_fuse.analyze_core.{OptEffect, opt_effect_eq};
+
+import opt.rec_fuse_analyze_effects.{node_subtree_effect};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId};
+
+/// Precomputed `O(1)` node-position and lazy non-`#totalPure` prefix-sum index (`OptCallerOrder`).
+///
+/// ## Fields
+/// - [pos]: Map from `NodeId` to topological index in caller region.
+/// - [has_prefix]: `true` once [non_total_prefix] has been computed.
+/// - [non_total_prefix]: Prefix count of non-`#totalPure` nodes (`len == order.len + 1`).
+struct OptCallerOrder { pos: Map(int, int), has_prefix: bool, non_total_prefix: [int] }
+
+/// Builds a fresh [OptCallerOrder] over topological schedule [order] in `O(|order|)` time.
+///
+/// ## Params
+/// - [order]: Topological `NodeId` schedule of the caller region.
+///
+/// ## Returns
+/// Populated [OptCallerOrder] with lazy prefix table uninitialized.
+opt_caller_order_new(order: [NodeId]) -> OptCallerOrder {
+  mp = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < order.len;
+    m' = m.set(get_int(order, i, -1), i);
+  }.m;
+  OptCallerOrder(pos: mp, has_prefix: false, non_total_prefix: [])
+}
+
+/// Checks whether reordering/fusing [first] up to [second] skips no non-`#totalPure` node.
+///
+/// Lazily populates `co.non_total_prefix` in `O(|order|)` at most once per caller region and answers every
+/// subsequent query in `O(1)` time.
+///
+/// ## Params
+/// - [co]: Current [OptCallerOrder].
+/// - [m]: Owning `ZirModule`.
+/// - [func_impure]: Per-function impurity mask.
+/// - [order]: Topological `NodeId` schedule of the caller region.
+/// - [first]: Earlier producer `NodeId`.
+/// - [second]: Later consumer `NodeId`.
+/// - [first_eff]: Worst-case `OptEffect` of [first].
+///
+/// ## Returns
+/// Record with updated `.co` and `.ok` (`true` iff safe to fuse without reordering effects).
+intervening_order_ok(
+  co: OptCallerOrder,
+  m: ZirModule,
+  func_impure: [bool],
+  order: [NodeId],
+  first: NodeId,
+  second: NodeId,
+  first_eff: OptEffect,
+) -> { co: OptCallerOrder, ok: bool } {
+  if !co.pos.contains(first) || !co.pos.contains(second) {
+    .co = co;
+    .ok = false;
+  } else {
+    a = co.pos[first] else #notFound -> -1;
+    b = co.pos[second] else #notFound -> -1;
+    if a < 0 || b < 0 || a >= b {
+      .co = co;
+      .ok = false;
+    } else if opt_effect_eq(first_eff, #totalPure) || a + 1 == b {
+      .co = co;
+      .ok = true;
+    } else {
+      // Lazily build non-total-pure prefix sum table once per caller region.
+      empty_ex: [NodeId] = [];
+      next_co = if co.has_prefix { co } else {
+        pref = loop i {
+          initial acc = 0;
+          initial .p = [0];
+          while i < order.len;
+          eff = node_subtree_effect(m, func_impure, get_int(order, i, -1), #none, empty_ex);
+          nxt = if !opt_effect_eq(eff, #totalPure) then acc + 1 else acc;
+          p' = p.push(nxt);
+          acc' = nxt;
+        }.p;
+        co with { has_prefix = true, non_total_prefix = pref }
+      };
+      ok_val = get_int(next_co.non_total_prefix, b, -1) == get_int(next_co.non_total_prefix, a + 1, -2);
+      .co = next_co;
+      .ok = ok_val;
+    }
+  }
+}

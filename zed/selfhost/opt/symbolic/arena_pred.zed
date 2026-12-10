@@ -1,0 +1,191 @@
+//! Shared constant and Boolean leaf predicates for `SymArena` nodes.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/arena_ops.rs.
+//!
+//! Companion module to `arena_ops` providing zero-allocation constant checks (`is_zero_const`,
+//! `is_one_const`, `is_neg_one_const`, `sym_is_const_nonneg_int`, `is_bool_false`, `is_bool_true`,
+//! `bool_const`) shared by `arena_ops`, `deriv`, `simplify`, and `bool_*`.
+//!
+//! Invariants: every predicate reads only the node at the given `SymId` and returns `false` for an invalid
+//! `SymId`; `bool_const` uses `-1` and `0` for the `Int` bit-word carrier and `true`/`false` for `Bool`,
+//! matching `is_bool_true`/`is_bool_false`. Complexity: $O(1)$ per predicate, apart from big-integer
+//! comparisons; `bool_const` costs one intern.
+
+import num.float.{CanonF64};
+
+import num.float32.{CanonF32};
+
+import num.int.{int_from_zed};
+
+import num.rat.{rat_eq, rat_from_int, rat_is_integer, rat_is_negative, rat_is_zero, rat_one};
+
+import opt.symbolic.arena.{SymArena, sym_arena_get, sym_bool, sym_int};
+
+import opt.symbolic.arena_node.{sn_const_bool, sn_const_f32, sn_const_f64, sn_const_int, sn_const_rat};
+
+import opt.symbolic.fmt_ops.{cf32_is_zero, cf64_is_zero, f32_one_bits, f64_one_bits};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  SymTransformResult,
+  carrier_bool,
+  carrier_int,
+  refusal_ok,
+  sym_transform_result_empty,
+};
+
+/// Unified outcome returned by proof-carrying symbolic transformations.
+///
+/// Returned by `simplify`, `derivative`, `nnf`, `dnf`, `cnf`, `anf`, and `collect`.
+///
+/// ## Fields
+/// - [arena]: updated `SymArena`.
+/// - [result]: `SymTransformResult` when `refusal.tag == 0`.
+/// - [refusal]: `SymRefusal` (`refusal_ok()` on success).
+struct SymTransformOutcome { arena: SymArena, result: SymTransformResult, refusal: SymRefusal }
+
+/// Constructs a successful [SymTransformOutcome].
+///
+/// ## Params
+/// - [arena]: updated `SymArena`.
+/// - [result]: proof-carrying `SymTransformResult`.
+///
+/// ## Returns
+/// Successful [SymTransformOutcome].
+sym_outcome_ok(arena: SymArena, result: SymTransformResult) -> SymTransformOutcome = SymTransformOutcome(
+  arena:,
+  result:,
+  refusal: refusal_ok(),
+);
+
+/// Constructs a refused [SymTransformOutcome].
+///
+/// ## Params
+/// - [arena]: current `SymArena`.
+/// - [refusal]: structured `SymRefusal`.
+///
+/// ## Returns
+/// Refused [SymTransformOutcome].
+sym_outcome_err(arena: SymArena, refusal: SymRefusal) -> SymTransformOutcome = SymTransformOutcome(
+  arena:,
+  result: sym_transform_result_empty(),
+  refusal:,
+);
+
+/// Returns `true` when [id] is a non-negative integer constant (exact `Int` or integer `Rat`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: `SymId` handle.
+///
+/// ## Returns
+/// `true` iff [id] is a non-negative integer literal.
+sym_is_const_nonneg_int(arena: SymArena, id: int) -> bool {
+  match sym_arena_get(arena, id) {
+    #none -> false,
+    nd -> if nd.tag == sn_const_int() { nd.int_val >= 0 } else if nd.tag == sn_const_rat() {
+      rat_is_integer(nd.rat_val) && !rat_is_negative(nd.rat_val)
+    } else { false },
+  }
+}
+
+/// Returns `true` when [id] is an exact or IEEE zero constant (`0`, `0r`, `±0.0`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: `SymId` handle.
+///
+/// ## Returns
+/// `true` iff [id] evaluates to zero.
+is_zero_const(arena: SymArena, id: int) -> bool {
+  match sym_arena_get(arena, id) {
+    #none -> false,
+    nd -> if nd.tag == sn_const_int() { nd.int_val == 0 } else if nd.tag == sn_const_rat() {
+      rat_is_zero(nd.rat_val)
+    } else if nd.tag == sn_const_f64() { cf64_is_zero(CanonF64(bits: nd.int_val)) } else if nd.tag
+      == sn_const_f32() { cf32_is_zero(CanonF32(bits: nd.int_val)) } else { false },
+  }
+}
+
+/// Returns `true` when [id] is a multiplicative identity constant (`1`, `1r`, `1.0`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: `SymId` handle.
+///
+/// ## Returns
+/// `true` iff [id] equals `1` in its carrier.
+is_one_const(arena: SymArena, id: int) -> bool {
+  match sym_arena_get(arena, id) {
+    #none -> false,
+    nd -> if nd.tag == sn_const_int() { nd.int_val == 1 } else if nd.tag == sn_const_rat() {
+      rat_eq(nd.rat_val, rat_one())
+    } else if nd.tag == sn_const_f64() { nd.int_val == f64_one_bits() } else if nd.tag == sn_const_f32() {
+      nd.int_val == f32_one_bits()
+    } else { false },
+  }
+}
+
+/// Returns `true` when [id] is exact `-1` or `-1r`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: `SymId` handle.
+///
+/// ## Returns
+/// `true` iff [id] is exact `-1`.
+is_neg_one_const(arena: SymArena, id: int) -> bool {
+  match sym_arena_get(arena, id) {
+    #none -> false,
+    nd -> if nd.tag == sn_const_int() { nd.int_val == -1 } else if nd.tag == sn_const_rat() {
+      rat_eq(nd.rat_val, rat_from_int(int_from_zed(-1)))
+    } else { false },
+  }
+}
+
+/// Returns `true` when [id] is Boolean false (`false` for `Bool`, `0` for bit-word `Int`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag.
+/// - [id]: `SymId` handle.
+///
+/// ## Returns
+/// `true` iff [id] is the false constant for [carrier].
+is_bool_false(arena: SymArena, carrier: int, id: int) -> bool {
+  match sym_arena_get(arena, id) {
+    #none -> false,
+    nd -> if carrier == carrier_bool() { nd.tag == sn_const_bool() && !nd.bool_val } else if carrier
+      == carrier_int() { nd.tag == sn_const_int() && nd.int_val == 0 } else { false },
+  }
+}
+
+/// Returns `true` when [id] is Boolean true (`true` for `Bool`, `-1` for bit-word `Int`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag.
+/// - [id]: `SymId` handle.
+///
+/// ## Returns
+/// `true` iff [id] is the true/all-ones constant for [carrier].
+is_bool_true(arena: SymArena, carrier: int, id: int) -> bool {
+  match sym_arena_get(arena, id) {
+    #none -> false,
+    nd -> if carrier == carrier_bool() { nd.tag == sn_const_bool() && nd.bool_val } else if carrier
+      == carrier_int() { nd.tag == sn_const_int() && nd.int_val == -1 } else { false },
+  }
+}
+
+/// Interns Boolean constant [val] in [carrier] (`-1`/`0` for `Int`, `true`/`false` for `Bool`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag.
+/// - [val]: truth value.
+///
+/// ## Returns
+/// `(updated_arena, sym_id)`.
+bool_const(arena: SymArena, carrier: int, val: bool) -> (SymArena, int) {
+  if carrier == carrier_int() { sym_int(arena, if val then -1 else 0) } else { sym_bool(arena, val) }
+}

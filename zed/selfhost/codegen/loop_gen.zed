@@ -1,0 +1,223 @@
+//! Stencil, wavefront-skewed DP, ring-buffer, and parallel-patch loop codegen classification.
+//!
+//! Mirrors: crates/zed-codegen/src/loop_gen.rs
+
+import codegen.loop_gen_body.{
+  LoopBodyProgram,
+  LoopDependenceSpec,
+  LoopExecPlan,
+  LoopGenError,
+  OptFailTrigger,
+  compute_loop_gen_digest,
+  compute_loop_gen_digest_with_body,
+  loop_body_verify_digest,
+};
+
+import codegen.s2_core.wavefront.{DpDep2D, StencilDep1D, plan_wavefront_skew_2d, validate_stencil_deps_1d};
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner};
+
+import zir.frames.{FrameVarWindowSpec, FrameWindowPlan};
+
+import zir.frames_validate.{validate_frame_window_plan};
+
+import zir.patch.{PatchPlan, SplicePlan};
+
+import zir.patch_validate.{validate_patch_plan, validate_splice_plan};
+
+import zir.theta.{ThetaLoopPlan, theta_retention_covers_lookback};
+
+import zir.theta_validate.{validate_theta_plan};
+
+/// Validated, content-addressed loop codegen plan ready for lowering.
+struct LoopGenPlan {
+  exec_plan: LoopExecPlan,
+  theta_digest: Digest,
+  frame_digest: Digest,
+  patch_digest: #none | #some(Digest),
+  body: #none | #some(LoopBodyProgram),
+  digest: Digest,
+}
+
+/// Returns `true` iff `plan.digest` (and any attached body digest) verifies cleanly.
+loop_gen_plan_verify_digest(plan: LoopGenPlan) -> bool {
+  body_ok = match plan.body { #none -> true, #some(b) -> loop_body_verify_digest(b) };
+  bd: #none | #some(Digest) = match plan.body { #none -> #none, #some(b) -> #some(b.digest) };
+  exp = compute_loop_gen_digest_with_body(
+    plan.exec_plan,
+    plan.theta_digest,
+    plan.frame_digest,
+    plan.patch_digest,
+    bd,
+  );
+  body_ok && digest_eq(plan.digest, exp)
+}
+
+/// Validates optional `PatchPlan` or `SplicePlan` (mutually exclusive).
+local validate_optional_patch(patch: #none | #some(PatchPlan), splice: #none | #some(SplicePlan)) -> #ok(
+  #none | #some(Digest),
+)
+  | #err(LoopGenError) {
+  match patch {
+    #some(p) -> match splice {
+      #some(_) -> #err(#invalidSpec("cannot attach both PatchPlan and SplicePlan simultaneously")),
+      #none -> match validate_patch_plan(p) { #err(e) -> #err(#patchErr(e)), #ok(_) -> #ok(#some(p.digest)) },
+    },
+    #none -> match splice {
+      #none -> #ok(#none),
+      #some(s) -> match validate_splice_plan(s) {
+        #err(e) -> #err(#patchErr(e)),
+        #ok(_) -> #ok(#some(s.inner.digest)),
+      },
+    },
+  }
+}
+
+/// Classifies a `DirectRing` dependence spec against [frames].
+local classify_direct_ring(frames: FrameWindowPlan, lookback: int) -> #ok(LoopExecPlan) | #err(LoopGenError) {
+  if frames.vars.len == 0 || lookback <= 0 {
+    #err(#invalidSpec("DirectRing requires >= 1 variable and lookback >= 1"))
+  } else {
+    st = loop i {
+      initial .ok = true;
+      initial .max_sent = 0;
+      while i < frames.vars.len && ok;
+      match frames.vars[i] {
+        #outOfBounds -> {
+          ok' = false;
+        },
+        v -> if !theta_retention_covers_lookback(v.retention, lookback) {
+          ok' = false;
+        } else if v.sentinel_depth > max_sent {
+          max_sent' = v.sentinel_depth;
+        },
+      };
+    };
+    if !st.ok { #err(#invalidSpec("frame window retention does not cover DirectRing lookback")) } else {
+      #ok(#directRingBuffer(frames.vars.len, lookback, st.max_sent, st.max_sent))
+    }
+  }
+}
+
+/// Classifies a 1D 3-point stencil dependence spec against [frames].
+local classify_stencil_1d(
+  frames: FrameWindowPlan,
+  width: int,
+  deps: [StencilDep1D],
+  weights: [int],
+  divisor: int,
+  fail_threshold: OptFailTrigger,
+) -> #ok(LoopExecPlan) | #err(LoopGenError) {
+  if width <= 0 || divisor <= 0 {
+    #err(#invalidSpec("Stencil1D requires width >= 1 and divisor >= 1"))
+  } else {
+    match validate_stencil_deps_1d(deps) {
+      #err(e) -> #err(#wavefrontErr(e)),
+      #ok(halo) -> if halo.max_lookback != 1 || halo.left_halo > 1 || halo.right_halo > 1 {
+        #err(#invalidSpec("Stencil1D 3-point kernel requires dt == 1 and |dx| <= 1"))
+      } else {
+        cov = loop i {
+          initial .ok = true;
+          while i < frames.vars.len && ok;
+          match frames.vars[i] {
+            #outOfBounds -> {
+              ok' = false;
+            },
+            v -> if !theta_retention_covers_lookback(v.retention, halo.max_lookback) {
+              ok' = false;
+            },
+          };
+        }.ok;
+        if !cov { #err(#invalidSpec("frame window retention does not cover Stencil1D max_lookback")) } else {
+          #ok(#unswitched1DStencil(width, halo, weights, divisor, fail_threshold))
+        }
+      },
+    }
+  }
+}
+
+/// Classifies a 2D DP wavefront dependence spec into a skew schedule.
+local classify_wavefront_2d(rows: int, cols: int, deps: [DpDep2D], tile_rows: int, tile_cols: int) -> #ok(
+  LoopExecPlan,
+)
+  | #err(LoopGenError) {
+  if rows <= 0 || cols <= 0 { #err(#invalidSpec("Wavefront2D requires rows >= 1 and cols >= 1")) } else {
+    match plan_wavefront_skew_2d(deps, tile_rows, tile_cols) {
+      #err(e) -> #err(#wavefrontErr(e)),
+      #ok(sched) -> #ok(#skewed2DWavefront(rows, cols, sched)),
+    }
+  }
+}
+
+/// Classifies a parallel patch update spec against validated `patch`/`splice`.
+local classify_parallel_patch(
+  patch: #none | #some(PatchPlan),
+  splice: #none | #some(SplicePlan),
+  len: int,
+  scale: int,
+  bias: int,
+  fail_on_val: OptFailTrigger,
+) -> #ok(LoopExecPlan) | #err(LoopGenError) {
+  if len <= 0 { #err(#invalidSpec("ParallelPatch requires len >= 1")) } else {
+    match patch {
+      #some(p) -> match splice {
+        #none -> #ok(#parallelPatchUpdate(len, p.target_kind, scale, bias, fail_on_val)),
+        #some(_) -> #err(#invalidSpec("ParallelPatch requires exactly one PatchPlan or SplicePlan")),
+      },
+      #none -> match splice {
+        #some(s) -> #ok(#parallelPatchUpdate(len, s.inner.target_kind, scale, bias, fail_on_val)),
+        #none -> #err(#invalidSpec("ParallelPatch requires a validated PatchPlan or SplicePlan")),
+      },
+    }
+  }
+}
+
+/// Validates [theta], [frames], optional [patch]/[splice], and [dep_spec] fail-closed.
+classify_loop_exec_plan(
+  theta: ThetaLoopPlan,
+  frames: FrameWindowPlan,
+  patch: #none | #some(PatchPlan),
+  splice: #none | #some(SplicePlan),
+  dep_spec: LoopDependenceSpec,
+  interner: StringInterner,
+) -> #ok(LoopGenPlan) | #err(LoopGenError) {
+  match validate_theta_plan(theta) {
+    #err(e) -> #err(#thetaErr(e)),
+    #ok -> match validate_frame_window_plan(frames, interner) {
+      #err(e) -> #err(#frameErr(e)),
+      #ok -> if theta.gen_vars.len != frames.vars.len {
+        #err(#invalidSpec("theta gen_vars count does not match frame window vars count"))
+      } else {
+        match validate_optional_patch(patch, splice) {
+          #err(e) -> #err(e),
+          #ok(pdig) -> {
+            ep_res = match dep_spec {
+              #directRing(lb) -> classify_direct_ring(frames, lb),
+              #stencil1D(w, deps, ws, dv, ft) -> classify_stencil_1d(frames, w, deps, ws, dv, ft),
+              #wavefront2D(r, c, deps, tr, tc) -> classify_wavefront_2d(r, c, deps, tr, tc),
+              #parallelPatch(len, sc, bi, fov) -> classify_parallel_patch(patch, splice, len, sc, bi, fov),
+            };
+            match ep_res {
+              #err(e) -> #err(e),
+              #ok(exec_plan) -> {
+                dig = compute_loop_gen_digest(exec_plan, theta.digest, frames.digest, pdig);
+                #ok(
+                  LoopGenPlan(
+                    exec_plan:,
+                    theta_digest: theta.digest,
+                    frame_digest: frames.digest,
+                    patch_digest: pdig,
+                    body: #none,
+                    digest: dig,
+                  ),
+                )
+              },
+            }
+          },
+        }
+      },
+    },
+  }
+}

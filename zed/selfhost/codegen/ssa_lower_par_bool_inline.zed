@@ -1,0 +1,121 @@
+//! Inline SSA lowering for `NodeKind::ParBool` (`full_scan == true` and pure short-circuit).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_lower_par_bool_inline.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  convert_repr_ir,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  unbox_from_word_ir,
+};
+
+import codegen.ssa_coll.{pack_words_to_slot_ir};
+
+import zir.ir_ops.{ParBoolOp};
+
+/// Returns the C-ABI tag byte for [op] (`0` for `#and`, `1` for `#or`).
+///
+/// ## Params
+/// - [op]: Parallel boolean operator.
+///
+/// ## Returns
+/// `0` or `1`.
+par_bool_op_byte(op: ParBoolOp) -> int = match op { #and -> 0, #or -> 1 };
+
+/// Combines eagerly lowered `full_scan == true` `ParBool` branch outputs without short-circuiting.
+///
+/// Uses branchless `band`/`bor` when every lane is `#boolReg` and [out_repr] is `#unboxedBool`; otherwise
+/// calls `zed_rt_par_bool_combine_full_scan`.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [ctx_reg]: Runtime context register.
+/// - [op]: Parallel boolean operator (`#and` or `#or`).
+/// - [vals]: Eagerly evaluated branch [SsaVal]s.
+/// - [out_repr]: Target result representation.
+///
+/// ## Returns
+/// Pair `(updated_func, combined_ssa_val)`.
+emit_par_bool_full_scan_combine(
+  f: IrFunc,
+  ctx_reg: int,
+  op: ParBoolOp,
+  vals: [SsaVal],
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  all_bool = vals.len > 0
+    && loop i {
+      initial .ok = true;
+      while i < vals.len && ok;
+      ok' = match vals[i] else #outOfBounds -> #unit { #boolReg(_) -> ok, _ -> false };
+    }.ok;
+  if out_repr == #unboxedBool && all_bool {
+    first = match vals[0] else #outOfBounds -> #unit { #boolReg(b) -> b, _ -> 0 };
+    mnem = match op { #and -> "band", #or -> "bor" };
+    r = loop i {
+      initial .cur = f;
+      initial .acc = first;
+      while i + 1 < vals.len;
+      b = match vals[i + 1] else #outOfBounds -> #unit { #boolReg(x) -> x, _ -> 0 };
+      p = ir_emit1(cur, mnem, #i8, [acc, b], 0, "");
+      (nf, nr) = p;
+      cur' = nf;
+      acc' = nr;
+    };
+    (r.cur, #boolReg(r.acc))
+  } else {
+    pk = pack_words_to_slot_ir(f, vals);
+    (f1, pl) = pk;
+    (wptr, wlen) = pl;
+    po = ir_iconst(f1, #i8, par_bool_op_byte(op));
+    (f2, op_r) = po;
+    pc = ir_emit_inst(
+      f2,
+      "call",
+      #i64,
+      [ctx_reg, op_r, wptr, wlen],
+      0,
+      "zed_rt_par_bool_combine_full_scan",
+      2,
+    );
+    (f3, rs) = pc;
+    unbox_from_word_ir(f3, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+  }
+}
+
+/// Combines sequential short-circuit `ParBool` operands in register-only mode.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [op]: Parallel boolean operator (`#and` or `#or`).
+/// - [vals]: Branch boolean [SsaVal]s.
+/// - [out_repr]: Target representation.
+///
+/// ## Returns
+/// Pair `(updated_func, result_ssa_val)`.
+emit_par_bool_inline_short_circuit(f: IrFunc, op: ParBoolOp, vals: [SsaVal], out_repr: ValRepr) -> (
+  IrFunc,
+  SsaVal,
+) {
+  init_b = match op { #and -> 1, #or -> 0 };
+  p0 = ir_iconst(f, #i8, init_b);
+  (f0, seed) = p0;
+  mnem = match op { #and -> "band", #or -> "bor" };
+  r = loop i {
+    initial .cur = f0;
+    initial .acc = seed;
+    while i < vals.len;
+    pb = convert_repr_ir(cur, vals[i] else #outOfBounds -> #unit, #unboxedBool);
+    (f1, sv) = pb;
+    b = match sv { #boolReg(x) -> x, _ -> 0 };
+    p2 = ir_emit1(f1, mnem, #i8, [acc, b], 0, "short_circuit");
+    (f2, nr) = p2;
+    cur' = f2;
+    acc' = nr;
+  };
+  convert_repr_ir(r.cur, #boolReg(r.acc), out_repr)
+}

@@ -1,0 +1,423 @@
+//! Core analysis data structures, candidate enums, and incremental index types for `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_analyze.rs (`OptEffect`, `OptTrmcFunc`, `OptFoldFunc`,
+//! `OptTrmcStage2`, `DeforestCand`, `TrmcStageCand`, `ThetaStreamCand`, `ExtractedOptFold`, `ReindexMapCand`,
+//! `FusionCandidate`, `AnalyzeIdx`), split cleanly so the analysis import graph stays strictly acyclic.
+//!
+//! ## Invariants
+//! - Every optional candidate record uses an explicit `{ has: bool, val: T }` struct.
+//! - Index tables (`remap_index`, `keypath_index`) store `zir.arr.OptInt` (`#none | #some(int)`), passing
+//!   zero-copy into `verify.rec_fuse_check_splice` and `verify.rec_fuse_check_hash`.
+
+import intern.interner.{SymId, sym_id};
+
+import verify.rec_fuse_check_types.{RecFuseKind};
+
+import zir.arr.{OptInt};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Worst-case observable effect of an RVSDG region subtree (`OptEffect`).
+///
+/// ## Variants
+/// - [#totalPure]: Guaranteed total pure expression without effects or failure atoms.
+/// - [#mayFailPure]: Pure deterministic expression that may return a failure atom.
+/// - [#impure]: Performs ordered port I/O, state threading, indirect calls, or parallel forks.
+type OptEffect = #totalPure | #mayFailPure | #impure;
+
+/// Maps [eff] to its total lattice rank (`0 = #totalPure`, `1 = #mayFailPure`, `2 = #impure`).
+///
+/// ## Params
+/// - [eff]: Target [OptEffect].
+///
+/// ## Returns
+/// Integer rank in `0..=2`.
+opt_effect_rank(eff: OptEffect) -> int = match eff { #totalPure -> 0, #mayFailPure -> 1, #impure -> 2 };
+
+/// Joins two [OptEffect] values by taking the worse (higher-ranked) effect.
+///
+/// ## Params
+/// - [a]: First effect.
+/// - [b]: Second effect.
+///
+/// ## Returns
+/// Worst-case [OptEffect].
+opt_effect_max(a: OptEffect, b: OptEffect) -> OptEffect = if opt_effect_rank(a)
+  >= opt_effect_rank(b) then a else b;
+
+/// Returns `true` iff two [OptEffect] values are identical.
+///
+/// ## Params
+/// - [a]: Left effect.
+/// - [b]: Right effect.
+///
+/// ## Returns
+/// `true` when equal.
+opt_effect_eq(a: OptEffect, b: OptEffect) -> bool = opt_effect_rank(a) == opt_effect_rank(b);
+
+/// Detected TRMC list-building function (`TupleMake(head, rec)`) (`OptTrmcFunc`).
+///
+/// ## Fields
+/// - [body]: Function root body `RegionId`.
+/// - [gamma_node]: Trailing dispatch `Gamma` `NodeId`.
+/// - [rec_bi]: Branch index (`0` or `1`) of the recursive branch.
+/// - [base_bi]: Branch index (`0` or `1`) of the base branch.
+/// - [rec_br]: Recursive branch `RegionId`.
+/// - [base_br]: Base branch `RegionId`.
+/// - [call_node]: Self-recursive `Apply` `NodeId`.
+/// - [ctor_node]: Trailing `TupleMake(head, rec)` `NodeId`.
+/// - [nil_tag]: Base-case empty-list `#atom` `SymId`.
+/// - [effect]: Worst-case observable [OptEffect].
+struct OptTrmcFunc {
+  body: RegionId,
+  gamma_node: NodeId,
+  rec_bi: int,
+  base_bi: int,
+  rec_br: RegionId,
+  base_br: RegionId,
+  call_node: NodeId,
+  ctor_node: NodeId,
+  nil_tag: SymId,
+  effect: OptEffect,
+}
+
+/// Optional [OptTrmcFunc] wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is populated.
+/// - [val]: Stored [OptTrmcFunc].
+struct OptTrmcOpt { has: bool, val: OptTrmcFunc }
+
+/// Sentinel [OptTrmcFunc] for safe bounds-checked access.
+///
+/// ## Returns
+/// Sentinel [OptTrmcFunc].
+empty_opt_trmc() -> OptTrmcFunc = OptTrmcFunc(
+  body: -1,
+  gamma_node: -1,
+  rec_bi: 0,
+  base_bi: 1,
+  rec_br: -1,
+  base_br: -1,
+  call_node: -1,
+  ctor_node: -1,
+  nil_tag: sym_id(-1),
+  effect: #impure,
+);
+
+/// Absent [OptTrmcOpt].
+///
+/// ## Returns
+/// Empty [OptTrmcOpt].
+opt_trmc_none() -> OptTrmcOpt = OptTrmcOpt(has: false, val: empty_opt_trmc());
+
+/// Detected tail-recursive list-folding consumer function (`OptFoldFunc`).
+///
+/// ## Fields
+/// - [body]: Function root body `RegionId`.
+/// - [base_br]: Base-case branch `RegionId`.
+/// - [rec_br]: Recursive-step branch `RegionId`.
+/// - [list_slot]: Input parameter slot (`0` or `1`) receiving the list.
+/// - [acc_slot]: Input parameter slot (`1 - list_slot`) receiving the accumulator.
+/// - [nil_tag]: Nil atom `SymId`.
+/// - [base_acc_param]: Accumulator parameter `ValueId` in `base_br`.
+/// - [rec_acc_param]: Accumulator parameter `ValueId` in `rec_br`.
+/// - [hd_node]: `TupleGet(0)` node extracting list head.
+/// - [hd_val]: Output `ValueId` of [hd_node].
+/// - [tl_node]: `TupleGet(1)` node extracting list tail.
+/// - [tail_call]: Tail-recursive self `Apply` `NodeId`.
+/// - [effect]: Worst-case observable [OptEffect].
+struct OptFoldFunc {
+  body: RegionId,
+  base_br: RegionId,
+  rec_br: RegionId,
+  list_slot: int,
+  acc_slot: int,
+  nil_tag: SymId,
+  base_acc_param: ValueId,
+  rec_acc_param: ValueId,
+  hd_node: NodeId,
+  hd_val: ValueId,
+  tl_node: NodeId,
+  tail_call: NodeId,
+  effect: OptEffect,
+}
+
+/// Optional [OptFoldFunc] wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is populated.
+/// - [val]: Stored [OptFoldFunc].
+struct OptFoldOpt { has: bool, val: OptFoldFunc }
+
+/// Sentinel [OptFoldFunc] for safe bounds-checked access.
+///
+/// ## Returns
+/// Sentinel [OptFoldFunc].
+empty_opt_fold() -> OptFoldFunc = OptFoldFunc(
+  body: -1,
+  base_br: -1,
+  rec_br: -1,
+  list_slot: 0,
+  acc_slot: 1,
+  nil_tag: sym_id(-1),
+  base_acc_param: -1,
+  rec_acc_param: -1,
+  hd_node: -1,
+  hd_val: -1,
+  tl_node: -1,
+  tail_call: -1,
+  effect: #impure,
+);
+
+/// Absent [OptFoldOpt].
+///
+/// ## Returns
+/// Empty [OptFoldOpt].
+opt_fold_none() -> OptFoldOpt = OptFoldOpt(has: false, val: empty_opt_fold());
+
+/// Detected TRMC stage-2 list-mapping function `map(xs, extra...)` (`OptTrmcStage2`).
+///
+/// ## Fields
+/// - [trmc]: Underlying [OptTrmcFunc] structure.
+/// - [base_extra_params]: Forwarded extra params in `base_br`.
+/// - [rec_extra_params]: Forwarded extra params in `rec_br`.
+/// - [hd_node]: `TupleGet(0)` node unpacking `xs` head.
+/// - [hd_val]: Output `ValueId` of [hd_node].
+/// - [tl_node]: `TupleGet(1)` node unpacking `xs` tail.
+struct OptTrmcStage2 {
+  trmc: OptTrmcFunc,
+  base_extra_params: [ValueId],
+  rec_extra_params: [ValueId],
+  hd_node: NodeId,
+  hd_val: ValueId,
+  tl_node: NodeId,
+}
+
+/// Optional [OptTrmcStage2] wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is populated.
+/// - [val]: Stored [OptTrmcStage2].
+struct OptStage2Opt { has: bool, val: OptTrmcStage2 }
+
+/// Sentinel [OptTrmcStage2] for safe bounds-checked access.
+///
+/// ## Returns
+/// Sentinel [OptTrmcStage2].
+empty_opt_stage2() -> OptTrmcStage2 = OptTrmcStage2(
+  trmc: empty_opt_trmc(),
+  base_extra_params: [],
+  rec_extra_params: [],
+  hd_node: -1,
+  hd_val: -1,
+  tl_node: -1,
+);
+
+/// Absent [OptStage2Opt].
+///
+/// ## Returns
+/// Empty [OptStage2Opt].
+opt_stage2_none() -> OptStage2Opt = OptStage2Opt(has: false, val: empty_opt_stage2());
+
+/// Matched `RecDeforest` rewrite site (`DeforestCand`).
+///
+/// ## Fields
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [producer_func]: Producer `FuncId`.
+/// - [consumer_func]: Consumer `FuncId`.
+/// - [prod_call]: Producer call `NodeId`.
+/// - [cons_call]: Consumer call `NodeId`.
+/// - [mid_val]: Single-use intermediate `ValueId`.
+/// - [prod]: Matched [OptTrmcFunc].
+/// - [cons]: Matched [OptFoldFunc].
+struct DeforestCand {
+  caller_func: FuncId,
+  caller_region: RegionId,
+  producer_func: FuncId,
+  consumer_func: FuncId,
+  prod_call: NodeId,
+  cons_call: NodeId,
+  mid_val: ValueId,
+  prod: OptTrmcFunc,
+  cons: OptFoldFunc,
+}
+
+/// Matched `TrmcStageFuse` rewrite site (`TrmcStageCand`).
+///
+/// ## Fields
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [stage1_func]: First TRMC stage `FuncId`.
+/// - [stage2_func]: Second TRMC stage `FuncId`.
+/// - [stage1_call]: Stage-1 call `NodeId`.
+/// - [stage2_call]: Stage-2 call `NodeId`.
+/// - [mid_val]: Single-use intermediate `ValueId`.
+/// - [stage1]: Matched stage-1 [OptTrmcFunc].
+/// - [stage2]: Matched stage-2 [OptTrmcStage2].
+struct TrmcStageCand {
+  caller_func: FuncId,
+  caller_region: RegionId,
+  stage1_func: FuncId,
+  stage2_func: FuncId,
+  stage1_call: NodeId,
+  stage2_call: NodeId,
+  mid_val: ValueId,
+  stage1: OptTrmcFunc,
+  stage2: OptTrmcStage2,
+}
+
+/// Extracted canonical `0..len` `ArrayGet` fold `Theta` (`ExtractedOptFold`).
+///
+/// ## Fields
+/// - [theta_node]: Fold `Theta` `NodeId`.
+/// - [body]: Fold `Theta` body `RegionId`.
+/// - [get_node]: In-bounds `ArrayGet` `NodeId`.
+/// - [elem_val]: Output `ValueId` of [get_node].
+/// - [acc_param]: Accumulator parameter `ValueId` inside [body].
+/// - [next_acc]: Next-accumulator result `ValueId` of [body].
+/// - [step_skip]: Three loop-counter nodes `[one_n, next_idx_n, cont_n]`.
+struct ExtractedOptFold {
+  theta_node: NodeId,
+  body: RegionId,
+  get_node: NodeId,
+  elem_val: ValueId,
+  acc_param: ValueId,
+  next_acc: ValueId,
+  step_skip: [NodeId],
+}
+
+/// Matched `ThetaStreamToFold` candidate (`ThetaStreamCand`).
+///
+/// ## Fields
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [arr_init_node]: Empty `ArrayMake` `NodeId`.
+/// - [prod_theta]: Producer `Theta` `NodeId`.
+/// - [prod_body]: Producer `Theta` body `RegionId`.
+/// - [prod_arr_slot]: Carried array slot index.
+/// - [prod_push_node]: Unique `ArrayPush` `NodeId`.
+/// - [mid_arr]: Single-use intermediate array `ValueId`.
+/// - [len_node]: `ArrayLen(mid_arr)` `NodeId`.
+/// - [guard_cmp_node]: `len > 0` / `0 < len` `NodeId`.
+/// - [cons_gamma]: Guarded consumer `Gamma` `NodeId`.
+/// - [cons_body]: Consumer fold `Theta` body `RegionId`.
+/// - [cons_get_node]: Consumer `ArrayGet` `NodeId`.
+/// - [cons_elem_val]: Consumer element `ValueId`.
+/// - [cons_acc_param]: Consumer accumulator param `ValueId`.
+/// - [cons_next_acc]: Consumer next accumulator `ValueId`.
+/// - [cons_init_acc]: Initial accumulator `ValueId` in caller.
+/// - [cons_step_skip]: Three loop-counter nodes `[one_n, next_idx_n, cont_n]`.
+struct ThetaStreamCand {
+  caller_func: FuncId,
+  caller_region: RegionId,
+  arr_init_node: NodeId,
+  prod_theta: NodeId,
+  prod_body: RegionId,
+  prod_arr_slot: int,
+  prod_push_node: NodeId,
+  mid_arr: ValueId,
+  len_node: NodeId,
+  guard_cmp_node: NodeId,
+  cons_gamma: NodeId,
+  cons_body: RegionId,
+  cons_get_node: NodeId,
+  cons_elem_val: ValueId,
+  cons_acc_param: ValueId,
+  cons_next_acc: ValueId,
+  cons_init_acc: ValueId,
+  cons_step_skip: [NodeId],
+}
+
+/// Matched `ReindexMapFold` candidate (`ReindexMapCand`).
+///
+/// ## Fields
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [reindex_node]: Bijective `Reindex` `NodeId`.
+/// - [drop_key_fn_node]: Optional dead single-use `key_fn` `Lambda` `NodeId`.
+/// - [map_vals_node]: `MapValues` `NodeId`.
+/// - [fold_gamma]: Commutative integer fold `Gamma` `NodeId`.
+/// - [mid_map]: Single-use reindexed map `ValueId`.
+/// - [src_map_val]: Original source map `ValueId`.
+/// - [is_affine_layout]: `true` iff bijection is affine (never `true` for Entry-10 XOR swizzles).
+struct ReindexMapCand {
+  caller_func: FuncId,
+  caller_region: RegionId,
+  reindex_node: NodeId,
+  drop_key_fn_node: OptInt,
+  map_vals_node: NodeId,
+  fold_gamma: NodeId,
+  mid_map: ValueId,
+  src_map_val: ValueId,
+  is_affine_layout: bool,
+}
+
+/// Discovered fusion candidate (`FusionCandidate`).
+///
+/// ## Variants
+/// - [#candDeforest]: Recursive producer -> fold consumer.
+/// - [#candTrmcStage]: Two-stage Value-Hole TRMC fusion.
+/// - [#candThetaStream]: `Theta` array producer -> guarded fold.
+/// - [#candReindexMap]: Bijective `Reindex` -> `MapValues` commutative int fold.
+type FusionCandidate = #candDeforest(DeforestCand)
+  | #candTrmcStage(TrmcStageCand)
+  | #candThetaStream(ThetaStreamCand)
+  | #candReindexMap(ReindexMapCand);
+
+/// Returns the `RecFuseKind` corresponding to [cand] (`FusionCandidate::kind`).
+///
+/// ## Params
+/// - [cand]: Candidate fusion site.
+///
+/// ## Returns
+/// Matching `RecFuseKind`.
+fusion_candidate_kind(cand: FusionCandidate) -> RecFuseKind = match cand {
+  #candDeforest(_) -> #recDeforest,
+  #candTrmcStage(_) -> #trmcStageFuse,
+  #candThetaStream(_) -> #recContainerFuse,
+  #candReindexMap(_) -> #recContainerFuse,
+};
+
+/// Sentinel [FusionCandidate] for safe bounds-checked indexing.
+///
+/// ## Returns
+/// Sentinel `#candReindexMap` candidate.
+empty_fusion_candidate() -> FusionCandidate = #candReindexMap(
+  ReindexMapCand(
+    caller_func: -1,
+    caller_region: -1,
+    reindex_node: -1,
+    drop_key_fn_node: #none,
+    map_vals_node: -1,
+    fold_gamma: -1,
+    mid_map: -1,
+    src_map_val: -1,
+    is_affine_layout: false,
+  ),
+);
+
+/// Persistent incremental `O(V + E)` module index maintained across all fusion steps (`AnalyzeIdx`).
+///
+/// ## Fields
+/// - [region_orders]: Per-region topological `NodeId` schedules.
+/// - [use_counts]: Per-`ValueId` live consumer reference counts.
+/// - [remap_index]: `NodeId -> index in module.remaps` (`#none` when absent).
+/// - [keypath_index]: `ValueId -> index in module.keypaths` (`#none` when absent).
+/// - [keypath_regions]: `true` when any value in `rid` carries a keypath.
+/// - [func_impure]: Per-`FuncId` direct/transitive impurity mask.
+/// - [trmcs]: Per-`FuncId` detected TRMC producer classification.
+/// - [folds]: Per-`FuncId` detected fold consumer classification.
+/// - [stage2s]: Per-`FuncId` detected TRMC stage-2 classification.
+struct AnalyzeIdx {
+  region_orders: [[NodeId]],
+  use_counts: [int],
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  keypath_regions: [bool],
+  func_impure: [bool],
+  trmcs: [OptTrmcOpt],
+  folds: [OptFoldOpt],
+  stage2s: [OptStage2Opt],
+}

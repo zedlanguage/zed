@@ -1,0 +1,137 @@
+//! Atomic preflight validation and transactional snapshot/rollback for live-patch transactions.
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/txn.rs (`design/05-08 §4`).
+
+import driver.live_patch.code_table.{LiveCodeTable, code_table_resolve_callable, verify_patch_authority};
+
+import driver.live_patch.diff.{SlotEdit};
+
+import driver.live_patch.migrate.{SchemaMigratePlan};
+
+import driver.live_patch.reconcile.{LiveValueStore};
+
+import driver.live_patch.types.{FnSlotId, LiveHeapState, LivePatchCap, LivePatchError, ValId};
+
+import zir.arr.{get_int};
+
+/// Record migration request pair `(val_id, plan)` inside a live patch transaction.
+///
+/// ## Fields
+/// - [val_id]: Target [ValId] in [LiveValueStore].
+/// - [plan]: Deterministic [SchemaMigratePlan].
+struct RecordMigrateReq { val_id: ValId, plan: SchemaMigratePlan }
+
+/// Pure functional pre-image snapshot capturing pre-transaction code, values, and heap state.
+///
+/// Because Zed values are persistent immutable DAGs, capturing a snapshot is `O(1)` and rollback simply
+/// returns the pre-image unchanged with zero leaked objects.
+///
+/// ## Fields
+/// - [code]: Pre-transaction [LiveCodeTable].
+/// - [values]: Pre-transaction [LiveValueStore].
+/// - [heap]: Pre-transaction [LiveHeapState].
+struct PatchUndo { code: LiveCodeTable, values: LiveValueStore, heap: LiveHeapState }
+
+/// Begins an atomic live-patch transaction by pinning the immutable pre-image in `O(1)`.
+///
+/// ## Params
+/// - [code]: Current [LiveCodeTable].
+/// - [values]: Current [LiveValueStore].
+/// - [heap]: Current [LiveHeapState].
+///
+/// ## Returns
+/// [PatchUndo] transaction checkpoint.
+patch_undo_begin(code: LiveCodeTable, values: LiveValueStore, heap: LiveHeapState) -> PatchUndo = PatchUndo(
+  code:,
+  values:,
+  heap:,
+);
+
+/// Restores the exact pre-transaction `(LiveCodeTable, LiveValueStore, LiveHeapState)` on failure.
+///
+/// ## Params
+/// - [undo]: Captured [PatchUndo] checkpoint.
+///
+/// ## Returns
+/// Original `(LiveCodeTable, LiveValueStore, LiveHeapState)`.
+patch_undo_rollback(undo: PatchUndo) -> (LiveCodeTable, LiveValueStore, LiveHeapState) = (
+  undo.code,
+  undo.values,
+  undo.heap,
+);
+
+/// Validates patch preconditions fail-closed before mutating any live state.
+///
+/// ## Params
+/// - [code]: Live code table.
+/// - [values]: Live value store.
+/// - [cap]: Active [LivePatchCap].
+/// - [edits]: Candidate slot edits.
+/// - [removed_slots]: Slots requested for removal.
+/// - [schema_migrations]: Requested structural record migrations.
+///
+/// ## Returns
+/// `#ok` or `#err(LivePatchError)`.
+preflight_patch(
+  code: LiveCodeTable,
+  values: LiveValueStore,
+  cap: LivePatchCap,
+  edits: [SlotEdit],
+  removed_slots: [FnSlotId],
+  schema_migrations: [RecordMigrateReq],
+) -> #ok | #err(LivePatchError) {
+  if removed_slots.len > 0 && !cap.allow_splice {
+    #err(#lpCapabilityDenied("splice authority required for live_remove_fn"))
+  } else {
+    r1 = loop i {
+      initial .rem_set: Set(int) = Set();
+      initial .err: LivePatchError | #none = #none;
+      while i < removed_slots.len && match err { #none -> true, _ -> false };
+      slot = get_int(removed_slots, i, -1);
+      match code_table_resolve_callable(code, slot) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(_) -> {
+          rem_set' = rem_set.insert(slot);
+        },
+      };
+    };
+    match r1.err {
+      #none -> {
+        r2 = loop i {
+          initial .err: LivePatchError | #none = #none;
+          while i < edits.len && match err { #none -> true, _ -> false };
+          err' = match edits[i] {
+            #outOfBounds -> err,
+            ed -> if r1.rem_set.contains(ed.slot) {
+              #lpIntegrityViolation("slot cannot appear in both removed_slots and edits")
+            } else {
+              match verify_patch_authority(cap, ed.spec) {
+                #err(e) -> e,
+                #ok -> match code_table_resolve_callable(code, ed.slot) { #err(e) -> e, #ok(_) -> err },
+              }
+            },
+          };
+        };
+        match r2.err {
+          #none -> {
+            r3 = loop i {
+              initial .err: LivePatchError | #none = #none;
+              while i < schema_migrations.len && match err { #none -> true, _ -> false };
+              err' = match schema_migrations[i] {
+                #outOfBounds -> err,
+                mig -> if !values.records.contains(mig.val_id) {
+                  #lpIncompatibleMigration("<record>", "unknown record id")
+                } else { err },
+              };
+            };
+            match r3.err { #none -> #ok, e -> #err(e) }
+          },
+          e -> #err(e),
+        }
+      },
+      e -> #err(e),
+    }
+  }
+}

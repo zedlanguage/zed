@@ -1,0 +1,202 @@
+//! Scalar carrier extraction and primitive-op lifting helpers for `opt.symbolic.zir`.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/zir.rs.
+//!
+//! Companion module to `opt.symbolic.zir` mirroring `extract_param_carrier` and `lift_prim_op` from
+//! `crates/zed-opt/src/symbolic/zir.rs`.
+//!
+//! Invariants: only scalar `Int`, `Rat`, `F64`, `F32` and `Bool` parameter types are accepted; a primitive op
+//! outside the symbolic fragment is refused with `UnsupportedZirNode`; the lifted node has the same operands
+//! in the same order as the ZIR op. Complexity: $O(1)$ per lifted op.
+
+import opt.symbolic.arena.{
+  SymArena,
+  sym_add,
+  sym_and,
+  sym_div,
+  sym_mul,
+  sym_neg,
+  sym_not,
+  sym_or,
+  sym_pow,
+  sym_rem,
+  sym_sub,
+  sym_xor,
+};
+
+import opt.symbolic.types.{SymRefusal, carrier_from_zir_type, ref_unsupported_zir_node, refusal_ok};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType};
+
+import zir.ir_ops.{PrimOp};
+
+/// Extracts `(carrier, may_fail, valid)` from a live `ZirType`.
+///
+/// Accepts direct scalar types (`Bool`, `Int`, `Rat`, `F64`, `F32`) as well as flat union types combining
+/// exactly one scalar carrier with one or more `Atom` failure arms.
+///
+/// ## Params
+/// - [ty]: live ZIR parameter or output edge `ZirType`.
+///
+/// ## Returns
+/// Tuple `(carrier_tag, may_fail, valid)`.
+extract_param_carrier(ty: ZirType) -> (int, bool, bool) {
+  direct = carrier_from_zir_type(ty);
+  if direct >= 0 { (direct, false, true) } else {
+    match ty {
+      #union(arms) -> {
+        scan = loop i {
+          initial .scalar = -1;
+          initial .saw_atom = false;
+          initial .ok = true;
+          while i < arms.len && ok;
+          arm = arms[i] else #outOfBounds -> #unknown;
+          match arm {
+            #atomAny -> {
+              saw_atom' = true;
+            },
+            #atomSym(_) -> {
+              saw_atom' = true;
+            },
+            _ -> {
+              ac = carrier_from_zir_type(arm);
+              if ac < 0 {
+                ok' = false;
+              } else if scalar >= 0 && scalar != ac {
+                ok' = false;
+              } else {
+                scalar' = ac;
+              };
+            },
+          };
+        };
+        if scan.ok && scan.scalar >= 0 { (scan.scalar, scan.saw_atom, true) } else { (0, false, false) }
+      },
+      _ -> (0, false, false),
+    }
+  }
+}
+
+/// Lifts a unary ZIR primitive op [op] on [a] into [arena].
+///
+/// ## Params
+/// - [nid]: ZIR `NodeId`.
+/// - [op]: live `PrimOp`.
+/// - [a]: lifted operand `SymId`.
+/// - [arena]: target `SymArena`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, refusal)`.
+local lift_unary_prim(nid: int, op: PrimOp, a: int, arena: SymArena) -> (SymArena, int, SymRefusal) {
+  match op {
+    #neg -> {
+      (a1, id) = sym_neg(arena, a);
+      (a1, id, refusal_ok())
+    },
+    #not -> {
+      (a1, id) = sym_not(arena, a);
+      (a1, id, refusal_ok())
+    },
+    #bitNot -> {
+      (a1, id) = sym_not(arena, a);
+      (a1, id, refusal_ok())
+    },
+    _ -> (arena, 0, ref_unsupported_zir_node(nid, "primitive op outside symbolic fragment")),
+  }
+}
+
+/// Lifts a binary ZIR primitive op [op] on `(a, b)` into [arena].
+///
+/// ## Params
+/// - [nid]: ZIR `NodeId`.
+/// - [op]: live `PrimOp`.
+/// - [a]: lifted left operand `SymId`.
+/// - [b]: lifted right operand `SymId`.
+/// - [arena]: target `SymArena`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, refusal)`.
+local lift_binary_prim(nid: int, op: PrimOp, a: int, b: int, arena: SymArena) -> (SymArena, int, SymRefusal) {
+  match op {
+    #add -> {
+      (a1, id) = sym_add(arena, a, b);
+      (a1, id, refusal_ok())
+    },
+    #sub -> {
+      (a1, id) = sym_sub(arena, a, b);
+      (a1, id, refusal_ok())
+    },
+    #mul -> {
+      (a1, id) = sym_mul(arena, a, b);
+      (a1, id, refusal_ok())
+    },
+    #div -> {
+      (a1, id) = sym_div(arena, a, b);
+      (a1, id, refusal_ok())
+    },
+    #mod -> {
+      (a1, id) = sym_rem(arena, a, b);
+      (a1, id, refusal_ok())
+    },
+    #pow -> {
+      (a1, id) = sym_pow(arena, a, b);
+      (a1, id, refusal_ok())
+    },
+    #and -> {
+      (a1, id) = sym_and(arena, a, b);
+      (a1, id, refusal_ok())
+    },
+    #bitAnd -> {
+      (a1, id) = sym_and(arena, a, b);
+      (a1, id, refusal_ok())
+    },
+    #or -> {
+      (a1, id) = sym_or(arena, a, b);
+      (a1, id, refusal_ok())
+    },
+    #bitOr -> {
+      (a1, id) = sym_or(arena, a, b);
+      (a1, id, refusal_ok())
+    },
+    #xor -> {
+      (a1, id) = sym_xor(arena, a, b);
+      (a1, id, refusal_ok())
+    },
+    #bitXor -> {
+      (a1, id) = sym_xor(arena, a, b);
+      (a1, id, refusal_ok())
+    },
+    _ -> (arena, 0, ref_unsupported_zir_node(nid, "primitive op outside symbolic fragment")),
+  }
+}
+
+/// Lifts a ZIR primitive op node [nid] with already-lifted inputs into [arena].
+///
+/// ## Params
+/// - [nid]: ZIR `NodeId`.
+/// - [op]: live `PrimOp`.
+/// - [inputs]: input `ValueId` array.
+/// - [lifted]: map `ValueId -> SymId`.
+/// - [arena]: target `SymArena`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, refusal)`.
+lift_prim_op(nid: int, op: PrimOp, inputs: [int], lifted: Map(int, int), arena: SymArena) -> (
+  SymArena,
+  int,
+  SymRefusal,
+) {
+  args = loop i {
+    initial .out: [int] = [];
+    while i < inputs.len;
+    vid = get_int(inputs, i, -1);
+    if lifted.contains(vid) {
+      out' = out.push(lifted.get(vid) else #notFound -> 0);
+    };
+  }.out;
+  if args.len == 1 { lift_unary_prim(nid, op, get_int(args, 0, 0), arena) } else if args.len == 2 {
+    lift_binary_prim(nid, op, get_int(args, 0, 0), get_int(args, 1, 0), arena)
+  } else { (arena, 0, ref_unsupported_zir_node(nid, "primitive op outside symbolic fragment")) }
+}

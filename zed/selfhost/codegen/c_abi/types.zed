@@ -1,0 +1,239 @@
+//! Arena-backed C11/C++11 ABI type IR, declarative layout attributes, and layout value types.
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi/types.rs
+
+import codegen.c_abi.prim.{CPrim};
+
+import codegen.c_abi.target.{FieldEndian};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+/// Compact handle for a [CType] entry inside [CTypeArena].
+type CTypeId = int;
+
+/// Formats a [CTypeId] as `"ct<id>"`.
+c_type_id_show(id: CTypeId) -> Utf8String = "ct" ++ fmt_int(id);
+
+/// Declarative `#pragma pack(n)` and `_Alignas(n)` overrides on a composite C type.
+struct LayoutAttr { pack: #none | #some(int), min_align: #none | #some(int) }
+
+/// Default natural C ABI layout with no overrides.
+layout_attr_default() -> LayoutAttr = LayoutAttr(pack: #none, min_align: #none);
+
+/// Creates a `@packed(n)` [LayoutAttr].
+layout_attr_packed(n: int) -> LayoutAttr = LayoutAttr(pack: #some(n), min_align: #none);
+
+/// Creates an `@align(n)` [LayoutAttr].
+layout_attr_aligned(n: int) -> LayoutAttr = LayoutAttr(pack: #none, min_align: #some(n));
+
+/// Creates a combined `@packed(pack)` + `@align(min_align)` [LayoutAttr].
+layout_attr_packed_aligned(pack: int, min_align: int) -> LayoutAttr = LayoutAttr(
+  pack: #some(pack),
+  min_align: #some(min_align),
+);
+
+/// One field definition inside a C `struct` or `union`.
+struct CFieldDef {
+  name: Utf8String,
+  ty: CTypeId,
+  explicit_offset: #none | #some(int),
+  explicit_align: #none | #some(int),
+  bit_width: #none | #some(int),
+  endian: FieldEndian,
+}
+
+/// Creates a plain naturally aligned native-endian [CFieldDef].
+c_field_new(name: Utf8String, ty: CTypeId) -> CFieldDef = CFieldDef(
+  name:,
+  ty:,
+  explicit_offset: #none,
+  explicit_align: #none,
+  bit_width: #none,
+  endian: #native,
+);
+
+/// Attaches an explicit byte offset `with at(offset)` to [f].
+c_field_with_offset(f: CFieldDef, offset: int) -> CFieldDef = f with { explicit_offset = #some(offset) };
+
+/// Attaches an explicit per-field minimum alignment `_Alignas(align)` to [f].
+c_field_with_align(f: CFieldDef, align: int) -> CFieldDef = f with { explicit_align = #some(align) };
+
+/// Attaches a bit-field width `with bits(bits)` to [f].
+c_field_with_bits(f: CFieldDef, bits: int) -> CFieldDef = f with { bit_width = #some(bits) };
+
+/// Attaches an explicit wire/MMIO endianness to [f].
+c_field_with_endian(f: CFieldDef, endian: FieldEndian) -> CFieldDef = f with { endian = endian };
+
+/// C `struct` declaration.
+struct CStructDef { name: Utf8String, fields: [CFieldDef], attr: LayoutAttr }
+
+/// Untagged C `union` declaration.
+struct CUnionDef { name: Utf8String, fields: [CFieldDef], attr: LayoutAttr }
+
+/// Single named enumerator inside a [CEnumDef].
+struct CEnumVariant { name: Utf8String, value: int }
+
+/// C `enum` with explicit integer representation.
+struct CEnumDef { name: Utf8String, repr: CPrim, variants: [CEnumVariant] }
+
+/// Single arm of a C tagged union.
+struct CTaggedVariant { name: Utf8String, tag: int, payload: #none | #some(CTypeId) }
+
+/// Foreign tagged union lowered as `struct { <tag_repr> tag; union { ... } payload; }`.
+struct CTaggedUnionDef { name: Utf8String, tag_repr: CPrim, variants: [CTaggedVariant], attr: LayoutAttr }
+
+/// C function pointer signature `ret (*)(params...)`.
+struct CFnPtrSig { params: [CTypeId], ret: CTypeId, variadic: bool }
+
+/// Typed pointer descriptor `(pointee, is_const, nullable)`.
+struct CPtrInfo { pointee: CTypeId, is_const: bool, nullable: bool }
+
+/// Fixed-length inline array descriptor `(elem, len)`.
+struct CArrayInfo { elem: CTypeId, len: int }
+
+/// Structural C ABI type node stored in [CTypeArena].
+type CType = #prim(CPrim)
+  | #pointer(CPtrInfo)
+  | #fnPtr(CFnPtrSig)
+  | #array(CArrayInfo)
+  | #cEnum(CEnumDef)
+  | #cStruct(CStructDef)
+  | #cUnion(CUnionDef)
+  | #taggedUnion(CTaggedUnionDef)
+  | #opaque(Utf8String);
+
+/// Flat owning arena storing [CType] nodes indexed by [CTypeId].
+struct CTypeArena { types: [CType] }
+
+/// Creates an empty [CTypeArena].
+c_type_arena_new() -> CTypeArena = CTypeArena(types: []);
+
+/// Allocates [ty] in [arena] and returns `(updated_arena, id)`.
+c_type_arena_alloc(arena: CTypeArena, ty: CType) -> (CTypeArena, CTypeId) {
+  id = arena.types.len;
+  (CTypeArena(types: arena.types.push(ty)), id)
+}
+
+/// Looks up [CType] at [id] in [arena], or `#none` if out of bounds.
+c_type_arena_get(arena: CTypeArena, id: CTypeId) -> CType | #none {
+  if id < 0 || id >= arena.types.len { #none } else { arena.types[id] else #outOfBounds -> #prim(#void) }
+}
+
+/// Allocates a primitive [CPrim] in [arena].
+c_arena_prim(arena: CTypeArena, prim: CPrim) -> (CTypeArena, CTypeId) {
+  c_type_arena_alloc(arena, #prim(prim))
+}
+
+/// Allocates a pointer `T *` / `const T *` in [arena].
+c_arena_ptr(arena: CTypeArena, pointee: CTypeId, is_const: bool, nullable: bool) -> (
+  CTypeArena,
+  CTypeId,
+) = c_type_arena_alloc(arena, #pointer(CPtrInfo(pointee:, is_const:, nullable:)));
+
+/// Allocates a function pointer in [arena].
+c_arena_fn_ptr(arena: CTypeArena, params: [CTypeId], ret: CTypeId, variadic: bool) -> (
+  CTypeArena,
+  CTypeId,
+) = c_type_arena_alloc(arena, #fnPtr(CFnPtrSig(params:, ret:, variadic:)));
+
+/// Allocates a fixed array `T[len]` in [arena].
+c_arena_array(arena: CTypeArena, elem: CTypeId, len: int) -> (CTypeArena, CTypeId) = c_type_arena_alloc(
+  arena,
+  #array(CArrayInfo(elem:, len:)),
+);
+
+/// Allocates a C struct in [arena].
+c_arena_struct(arena: CTypeArena, name: Utf8String, fields: [CFieldDef], attr: LayoutAttr) -> (
+  CTypeArena,
+  CTypeId,
+) = c_type_arena_alloc(arena, #cStruct(CStructDef(name:, fields:, attr:)));
+
+/// Allocates an untagged C union in [arena].
+c_arena_union(arena: CTypeArena, name: Utf8String, fields: [CFieldDef], attr: LayoutAttr) -> (
+  CTypeArena,
+  CTypeId,
+) = c_type_arena_alloc(arena, #cUnion(CUnionDef(name:, fields:, attr:)));
+
+/// Allocates a C tagged union in [arena].
+c_arena_tagged_union(
+  arena: CTypeArena,
+  name: Utf8String,
+  tag_repr: CPrim,
+  variants: [CTaggedVariant],
+  attr: LayoutAttr,
+) -> (CTypeArena, CTypeId) = c_type_arena_alloc(
+  arena,
+  #taggedUnion(CTaggedUnionDef(name:, tag_repr:, variants:, attr:)),
+);
+
+/// Allocates a C enum in [arena].
+c_arena_enum(arena: CTypeArena, name: Utf8String, repr: CPrim, variants: [CEnumVariant]) -> (
+  CTypeArena,
+  CTypeId,
+) = c_type_arena_alloc(arena, #cEnum(CEnumDef(name:, repr:, variants:)));
+
+/// Allocates an opaque nominal handle in [arena].
+c_arena_opaque(arena: CTypeArena, name: Utf8String) -> (CTypeArena, CTypeId) = c_type_arena_alloc(
+  arena,
+  #opaque(name),
+);
+
+/// Contiguous padding gap inserted between fields or before an explicit `at(N)` offset.
+struct PaddingGap { offset: int, size: int }
+
+/// Bit-level placement metadata for a bit-field member (`with bits(k)`).
+struct BitFieldPlacement { bit_offset: int, bit_width: int, storage_unit_bytes: int }
+
+/// Solved byte/bit placement for one struct or union field.
+struct FieldLayout {
+  name: Utf8String,
+  ty: CTypeId,
+  offset: int,
+  size: int,
+  align: int,
+  bit_field: #none | #some(BitFieldPlacement),
+  endian: FieldEndian,
+}
+
+/// Base floating-point element type for an AAPCS64 Homogeneous Floating-point Aggregate.
+type HfaBase = #f32 | #f64 | #f128;
+
+/// Stable discriminant tag for [HfaBase] (`1`, `2`, `3`).
+hfa_base_tag(b: HfaBase) -> int = match b { #f32 -> 1, #f64 -> 2, #f128 -> 3 };
+
+/// Homogeneous Floating-point Aggregate summary (`1..=4` contiguous identical floats).
+struct HfaSummary { base: HfaBase, count: int }
+
+/// Solved target-specific layout for a single [CTypeId].
+struct TypeLayout {
+  size: int,
+  align: int,
+  trailing_padding: int,
+  padding_gaps: [PaddingGap],
+  fields: [FieldLayout],
+  tag_size: #none | #some(int),
+  payload_offset: #none | #some(int),
+  is_zero_sized: bool,
+  has_unaligned_field: bool,
+  hfa: #none | #some(HfaSummary),
+}
+
+/// Checks whether integer [value] fits in a [bits]-bit integer with [signed] sign semantics.
+check_int_fits_bits(value: int, bits: int, signed: bool) -> bool {
+  if bits >= 128 {
+    if signed {
+      lo = 0 - shl(1, 127);
+      hi = shl(1, 127) - 1;
+      value >= lo && value <= hi
+    } else { value >= 0 && value <= shl(1, 128) - 1 }
+  } else if bits < 1 { false } else if signed {
+    s = if bits - 1 < 0 then 0 else bits - 1;
+    lo = 0 - shl(1, s);
+    hi = shl(1, s) - 1;
+    value >= lo && value <= hi
+  } else {
+    b = if bits < 0 then 0 else bits;
+    hi = shl(1, b) - 1;
+    value >= 0 && value <= hi
+  }
+}

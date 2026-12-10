@@ -1,0 +1,209 @@
+//! Target-independent MLIR IR data structures, builder primitives, and operator lowering.
+//!
+//! Mirrors: crates/zed-codegen/src/mlir/primitive.rs
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+/// Error returned during MLIR lowering and pipeline planning.
+type MlirLowerError = #invalid(Utf8String)
+  | #graph(Utf8String)
+  | #unsupported(NodeId, NodeKind)
+  | #tool(Utf8String)
+  | #io(Utf8String);
+
+/// Operand of a scheduled MLIR transfer instruction.
+type MlirArg = #reg(int) | #word(int, int);
+
+/// Scheduled register-transfer instruction shared across MLIR lowering passes.
+type MlirInst = #copy(int, MlirArg)
+  | #eval(int, Utf8String, [MlirArg])
+  | #call(int, int, [int])
+  | #fork(int, [int], [int], #none | #some(int))
+  | #label(int)
+  | #jump(int)
+  | #branch(int, int, int)
+  | #trace(int, NodeId)
+  | #ret(int);
+
+/// Lowered MLIR function body with parameter register slots and flat instruction stream.
+struct MlirFunction { params: [int], slots: int, ops: [MlirInst] }
+
+/// Complete lowered MLIR program containing all outlined functions and the entry index.
+struct MlirProgram { functions: [MlirFunction], entry: int }
+
+/// Mutable-by-value builder state for lowering one ZIR function/region into MLIR ops.
+struct MlirBuilder {
+  outlined: [RegionId],
+  ops: [MlirInst],
+  registers: int ->? int,
+  slots: int,
+  labels: int,
+  debug: bool,
+}
+
+/// Creates a fresh [MlirBuilder] carrying [outlined] region queue and [debug] flag.
+mlir_builder_new(outlined: [RegionId], debug: bool) -> MlirBuilder {
+  empty_r: int ->? int = Map();
+  MlirBuilder(outlined:, ops: [], registers: empty_r, slots: 0, labels: 0, debug:)
+}
+
+/// Allocates a fresh branch label ID on [b].
+mlir_label(b: MlirBuilder) -> (MlirBuilder, int) {
+  (b with { labels = b.labels + 1 }, b.labels)
+}
+
+/// Allocates a fresh scratch register slot on [b].
+mlir_scratch(b: MlirBuilder) -> (MlirBuilder, int) {
+  (b with { slots = b.slots + 1 }, b.slots)
+}
+
+/// Declares fresh registers for every `ValueId` in [vs].
+mlir_declare(b: MlirBuilder, vs: [ValueId]) -> (MlirBuilder, [int]) {
+  st = loop i {
+    initial .cur = b;
+    initial .out: [int] = [];
+    while i < vs.len;
+    v = vs[i] else #outOfBounds -> -1;
+    (b1, r) = mlir_scratch(cur);
+    cur' = b1 with { registers = b1.registers.set(v, r) };
+    out' = out.push(r);
+  };
+  (st.cur, st.out)
+}
+
+/// Looks up assigned register slots for every `ValueId` in [vs].
+mlir_regs(b: MlirBuilder, vs: [ValueId]) -> #ok([int]) | #err(MlirLowerError) {
+  st = loop i {
+    initial .out: [int] = [];
+    initial .failed = false;
+    while i < vs.len && !failed;
+    v = vs[i] else #outOfBounds -> -1;
+    match b.registers.get(v) {
+      #notFound -> {
+        failed' = true;
+      },
+      r -> {
+        out' = out.push(r);
+      },
+    };
+  };
+  if st.failed then #err(#invalid("unbound region capture")) else #ok(st.out)
+}
+
+/// Appends parallel register copies `d[i] <- s[i]` onto [b].
+mlir_assign(b: MlirBuilder, d: [int], s: [int]) -> MlirBuilder {
+  n = if d.len < s.len then d.len else s.len;
+  loop i {
+    initial .cur = b;
+    while i < n;
+    dst = d[i] else #outOfBounds -> 0;
+    src = s[i] else #outOfBounds -> 0;
+    cur' = cur with { ops = cur.ops.push(#copy(dst, #reg(src))) };
+  }.cur
+}
+
+/// Appends an external runtime operator call `d = z_<name>(args...)` onto [b].
+mlir_eval(b: MlirBuilder, d: int, name: Utf8String, args: [MlirArg]) -> MlirBuilder {
+  b with { ops = b.ops.push(#eval(d, name, args)) }
+}
+
+/// Maps supported scalar/array [PrimOp] variants to their `z_<name>` runtime helper name.
+mlir_scalar_name(p: PrimOp) -> #none | #some(Utf8String) {
+  match p {
+    #add -> #some("add"),
+    #sub -> #some("sub"),
+    #mul -> #some("mul"),
+    #div -> #some("div"),
+    #mod -> #some("mod"),
+    #lt -> #some("lt"),
+    #le -> #some("le"),
+    #gt -> #some("gt"),
+    #ge -> #some("ge"),
+    #eq -> #some("eq"),
+    #ne -> #some("ne"),
+    #neg -> #some("neg"),
+    #abs -> #some("abs"),
+    #not -> #some("not"),
+    #and -> #some("and"),
+    #or -> #some("or"),
+    #xor -> #some("xor"),
+    #arrayGet -> #some("get"),
+    #arrayPush -> #some("push"),
+    #arrayConcat -> #some("concat"),
+    #arraySet -> #some("set"),
+    #arrayLen -> #some("len"),
+    #isAnyAtom -> #some("isatom"),
+    #castToF64 -> #some("as64"),
+    #castToF32 -> #some("as32"),
+    _ -> #none,
+  }
+}
+
+/// Returns `true` iff [p] is supported by MLIR lowering.
+mlir_prim_supported(p: PrimOp) -> bool {
+  match mlir_scalar_name(p) {
+    #some(_) -> true,
+    #none -> match p {
+      #recordWith(_) -> true,
+      #tupleGet(_) -> true,
+      #recordGet(_) -> true,
+      #atomIs(_) -> true,
+      #arrayMake -> true,
+      #tupleMake -> true,
+      #recordMake -> true,
+      _ -> false,
+    },
+  }
+}
+
+/// Lowers one primitive node [id] (`p`) into MLIR ops on [b].
+mlir_lower_primitive(b: MlirBuilder, id: NodeId, p: PrimOp, a: [int], o: int) -> #ok(MlirBuilder)
+  | #err(MlirLowerError) {
+  match mlir_scalar_name(p) {
+    #some(name) -> {
+      args = loop i {
+        initial .out: [MlirArg] = [];
+        while i < a.len;
+        out' = out.push(#reg(a[i] else #outOfBounds -> 0));
+      }.out;
+      #ok(mlir_eval(b, o, name, args))
+    },
+    #none -> match p {
+      #recordWith(key) -> {
+        a0 = a[0] else #outOfBounds -> 0;
+        a1 = a[1] else #outOfBounds -> 0;
+        #ok(mlir_eval(b, o, "withfield", [#reg(a0), #word(4, key.raw), #reg(a1)]))
+      },
+      #tupleGet(idx) -> {
+        a0 = a[0] else #outOfBounds -> 0;
+        #ok(mlir_eval(b, o, "get", [#reg(a0), #word(0, idx)]))
+      },
+      #recordGet(sym) -> {
+        a0 = a[0] else #outOfBounds -> 0;
+        #ok(mlir_eval(b, o, "field", [#reg(a0), #word(4, sym.raw)]))
+      },
+      #atomIs(sym) -> {
+        a0 = a[0] else #outOfBounds -> 0;
+        #ok(mlir_eval(b, o, "atomis", [#reg(a0), #word(4, sym.raw)]))
+      },
+      #arrayMake -> #ok(lower_alloc_store(b, 6, a, o)),
+      #tupleMake -> #ok(lower_alloc_store(b, 7, a, o)),
+      #recordMake -> #ok(lower_alloc_store(b, 8, a, o)),
+      _ -> #err(#unsupported(id, #prim(p))),
+    },
+  }
+}
+
+/// Emits heap aggregate allocation + element stores for `ArrayMake`/`TupleMake`/`RecordMake`.
+local lower_alloc_store(b: MlirBuilder, tag_id: int, a: [int], o: int) -> MlirBuilder {
+  b0 = mlir_eval(b, o, "alloc", [#word(tag_id, a.len)]);
+  loop i {
+    initial .cur = b0;
+    while i < a.len;
+    r = a[i] else #outOfBounds -> 0;
+    (b1, t) = mlir_scratch(cur);
+    cur' = mlir_eval(b1, t, "store", [#reg(o), #word(0, i), #reg(r)]);
+  }.cur
+}

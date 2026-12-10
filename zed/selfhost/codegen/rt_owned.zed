@@ -1,0 +1,368 @@
+//! Pure-Zed ownership-safe `Word` <-> `int`/`Rat`/atom/canonical-format bridge over `rt.heap`.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_owned.rs
+
+import codegen.s3_core.abi.{
+  INTERNAL_BYTES_TAG,
+  INTERNAL_INTERVAL_SET_TAG,
+  INTERNAL_MULTI_PAYLOAD_TAG,
+  INTERNAL_RAT_TAG,
+};
+
+import num.error.{int_dec_str};
+
+import rt.heap.{heap_alloc_raw, heap_header, heap_retain_live};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get, heap_word_from_ptr, rc_header_new};
+
+import rt.heap_tags.{RtError, obj_tag_atom_payload, obj_tag_bigint, obj_tag_closure, obj_tag_tuple};
+
+import rt.objects.{heap_alloc_tuple};
+
+import rt.word.{
+  Word,
+  word_as_atom,
+  word_as_bool,
+  word_as_f64_bits,
+  word_as_int,
+  word_atom,
+  word_int,
+  word_is_scalar,
+  word_is_unit,
+  word_raw_eq,
+  word_unit,
+};
+
+import rt.word_atoms.{Ord, i64_max, i64_min, tag_bool};
+
+import rt.word_cmp.{heap_cmp_words};
+
+import rt.word_f64.{f64_bits_total_cmp};
+
+/// Constructs a boolean scalar [Word] (`tag = 1`, `payload = 0 | 1`).
+///
+/// ## Params
+/// - [b]: Boolean value.
+///
+/// ## Returns
+/// Tagged boolean [Word].
+word_bool(b: bool) -> Word = Word(tag: tag_bool(), payload: if b then 1 else 0);
+
+/// Allocates [value] as an inline `i64` [Word] or boxed `ObjTag::BigInt` in [heap].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [value]: Exact arbitrary-precision integer.
+///
+/// ## Returns
+/// `(updated_heap, Word)` or `RtError`.
+try_int_to_word(heap: RtHeap, value: int) -> (RtHeap, Word) | RtError {
+  if value >= i64_min() && value <= i64_max() { (heap, word_int(value)) } else {
+    hdr = rc_header_new(obj_tag_bigint(), 0, 0, 1, 1, 0);
+    match heap_alloc_raw(heap, hdr, [], [], [value]) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+    }
+  }
+}
+
+/// Converts [value] to a [Word], returning `word_atom(oom_atom)` on heap exhaustion.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [value]: Exact integer.
+/// - [oom_atom]: Fallback atom ID on allocation failure.
+///
+/// ## Returns
+/// `(updated_heap, Word)`.
+int_to_word_with_atom(heap: RtHeap, value: int, oom_atom: int) -> (RtHeap, Word) {
+  match try_int_to_word(heap, value) { #rtErr(_) -> (heap, word_atom(oom_atom)), pair -> pair }
+}
+
+/// Extracts an exact `int` from an inline `i64` or boxed `ObjTag::BigInt` [Word].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [w]: Candidate integer word.
+///
+/// ## Returns
+/// `#some(int)` or `#none`.
+word_to_int(heap: RtHeap, w: Word) -> #none | #some(int) = match word_as_int(w) {
+  #none -> match heap_ptr_of(w) {
+    #rtErr(_) -> #none,
+    addr -> match heap_slot_get(heap, addr) {
+      #rtErr(_) -> #none,
+      slot -> if slot.hdr.tag == obj_tag_bigint() && slot.ints.len > 0 {
+        #some(slot.ints[0] else #outOfBounds -> 0)
+      } else { #none },
+    },
+  },
+  n -> #some(n),
+};
+
+/// Allocates a rational `(num, den)` as an `ObjTag::AtomPayload` tagged with `INTERNAL_RAT_TAG`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [num]: Numerator.
+/// - [den]: Positive denominator.
+///
+/// ## Returns
+/// `(updated_heap, Word)` or `RtError`.
+try_rat_to_word(heap: RtHeap, num: int, den: int) -> (RtHeap, Word) | RtError {
+  hdr = rc_header_new(obj_tag_atom_payload(), 0, 0, 2, 2, INTERNAL_RAT_TAG);
+  match heap_alloc_raw(heap, hdr, [], [], [num, den]) {
+    #rtErr(e) -> #rtErr(e),
+    (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+  }
+}
+
+/// Extracts `(num, den)` from an internal rational `AtomPayload` word, or `#none`.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [w]: Candidate rational word.
+///
+/// ## Returns
+/// `#some((num, den))` or `#none`.
+word_to_rat(heap: RtHeap, w: Word) -> #none | #some((int, int)) = match heap_ptr_of(w) {
+  #rtErr(_) -> #none,
+  addr -> match heap_slot_get(heap, addr) {
+    #rtErr(_) -> #none,
+    slot -> if slot.hdr.tag == obj_tag_atom_payload()
+      && slot.hdr.reserved == INTERNAL_RAT_TAG
+      && slot.ints.len >= 2 {
+      #some((slot.ints[0] else #outOfBounds -> 0, slot.ints[1] else #outOfBounds -> 1))
+    } else { #none },
+  },
+};
+
+/// Returns `true` when [tag] is an internal representation tag rather than a user atom.
+///
+/// ## Params
+/// - [tag]: Atom payload tag ID.
+///
+/// ## Returns
+/// `true` for `INTERNAL_*_TAG`.
+is_internal_atom_tag(tag: int) -> bool {
+  tag == INTERNAL_RAT_TAG
+    || tag == INTERNAL_BYTES_TAG
+    || tag == INTERNAL_MULTI_PAYLOAD_TAG
+    || tag == INTERNAL_INTERVAL_SET_TAG
+}
+
+/// Returns the user atom ID of [w] (bare atom or non-internal `AtomPayload`), or `#none`.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [w]: Candidate atom word.
+///
+/// ## Returns
+/// `#some(atom_id)` or `#none`.
+user_atom_id_of(heap: RtHeap, w: Word) -> #none | #some(int) = match word_as_atom(w) {
+  #none -> match heap_ptr_of(w) {
+    #rtErr(_) -> #none,
+    addr -> match heap_slot_get(heap, addr) {
+      #rtErr(_) -> #none,
+      slot -> if slot.hdr.tag == obj_tag_atom_payload() && !is_internal_atom_tag(slot.hdr.reserved) {
+        #some(slot.hdr.reserved)
+      } else { #none },
+    },
+  },
+  aid -> #some(aid),
+};
+
+/// Encodes a payload-carrying user atom `#tag(items...)` into `ObjTag::AtomPayload`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [tag]: User atom ID.
+/// - [items]: Payload words (`0`, `1`, or `>= 2`).
+///
+/// ## Returns
+/// `(updated_heap, Word)` or `RtError`.
+encode_atom_payload_owned(heap: RtHeap, tag: int, items: [Word]) -> (RtHeap, Word) | RtError {
+  if items.len == 0 { (heap, word_atom(tag)) } else if items.len == 1 {
+    p0 = items[0] else #outOfBounds -> word_unit();
+    hdr = rc_header_new(obj_tag_atom_payload(), 0, 0, 1, 1, tag);
+    match heap_alloc_raw(heap, hdr, [p0], [], []) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, addr) -> (heap_retain_live(h1, p0), heap_word_from_ptr(addr)),
+    }
+  } else {
+    match heap_alloc_tuple(heap, items) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, tup) -> {
+        hdr_m = rc_header_new(obj_tag_atom_payload(), 0, 0, 1, 1, INTERNAL_MULTI_PAYLOAD_TAG);
+        match heap_alloc_raw(h1, hdr_m, [tup], [], []) {
+          #rtErr(e) -> #rtErr(e),
+          (h2, maddr) -> {
+            mw = heap_word_from_ptr(maddr);
+            hdr = rc_header_new(obj_tag_atom_payload(), 0, 0, 1, 1, tag);
+            match heap_alloc_raw(h2, hdr, [mw], [], []) {
+              #rtErr(e) -> #rtErr(e),
+              (h3, addr) -> (h3, heap_word_from_ptr(addr)),
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Decodes a user `ObjTag::AtomPayload` word into `(tag, payload_items)`, or `#none`.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [w]: Candidate atom payload word.
+///
+/// ## Returns
+/// `#some((tag, items))` or `#none`.
+decode_atom_payload(heap: RtHeap, w: Word) -> #none | #some((int, [Word])) = match heap_ptr_of(w) {
+  #rtErr(_) -> #none,
+  addr -> match heap_slot_get(heap, addr) {
+    #rtErr(_) -> #none,
+    slot -> if slot.hdr.tag != obj_tag_atom_payload() || is_internal_atom_tag(slot.hdr.reserved) {
+      #none
+    } else if slot.words.len == 0 { #some((slot.hdr.reserved, [])) } else {
+      inner = slot.words[0] else #outOfBounds -> word_unit();
+      is_multi = match heap_ptr_of(inner) {
+        #rtErr(_) -> false,
+        ia -> match heap_slot_get(heap, ia) {
+          #rtErr(_) -> false,
+          isl -> isl.hdr.tag == obj_tag_atom_payload() && isl.hdr.reserved == INTERNAL_MULTI_PAYLOAD_TAG,
+        },
+      };
+      if is_multi {
+        match heap_ptr_of(inner) {
+          #rtErr(_) -> #some((slot.hdr.reserved, [inner])),
+          ia -> match heap_slot_get(heap, ia) {
+            #rtErr(_) -> #some((slot.hdr.reserved, [inner])),
+            isl -> {
+              tup_w = isl.words[0] else #outOfBounds -> word_unit();
+              match heap_ptr_of(tup_w) {
+                #rtErr(_) -> #some((slot.hdr.reserved, [])),
+                ta -> match heap_slot_get(heap, ta) {
+                  #rtErr(_) -> #some((slot.hdr.reserved, [])),
+                  tsl -> if tsl.hdr.tag == obj_tag_tuple() {
+                    #some((slot.hdr.reserved, tsl.words.slice(0, tsl.hdr.len)))
+                  } else { #some((slot.hdr.reserved, [])) },
+                },
+              }
+            },
+          },
+        }
+      } else { #some((slot.hdr.reserved, [inner])) }
+    },
+  },
+};
+
+/// Structural surface equality of two live [Word] values in [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [a]: Left word.
+/// - [b]: Right word.
+///
+/// ## Returns
+/// `true` iff structurally equal.
+word_surface_eq(heap: RtHeap, a: Word, b: Word) -> bool {
+  if word_raw_eq(a, b) { true } else { match heap_cmp_words(heap, a, b) { #eq -> true, _ -> false } }
+}
+
+/// Canonical IEEE ordering of two live [Word] values in [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [a]: Left word.
+/// - [b]: Right word.
+///
+/// ## Returns
+/// Canonical [Ord] (`#lt`, `#eq`, `#gt`).
+word_ieee_order(heap: RtHeap, a: Word, b: Word) -> Ord = match word_as_f64_bits(a) {
+  #none -> match heap_cmp_words(heap, a, b) { #rtErr(_) -> #eq, o -> o },
+  ab -> match word_as_f64_bits(b) {
+    #none -> match heap_cmp_words(heap, a, b) { #rtErr(_) -> #eq, o -> o },
+    bb -> f64_bits_total_cmp(ab, bb),
+  },
+};
+
+/// Formats a live [Word] into a canonical debug/differential text representation.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [w]: Live [Word].
+///
+/// ## Returns
+/// Canonical string representation.
+format_word_canonical(heap: RtHeap, w: Word) -> Utf8String {
+  if word_is_unit(w) { "()" } else {
+    match word_as_bool(w) {
+      #none -> match word_to_int(heap, w) {
+        #some(n) -> int_dec_str(n),
+        #none -> match word_as_f64_bits(w) {
+          #none -> match user_atom_id_of(heap, w) {
+            #some(aid) -> "#" ++ int_dec_str(aid),
+            #none -> match heap_header(heap, w) {
+              #rtErr(_) -> "<invalid>",
+              hdr -> "<obj:" ++ int_dec_str(hdr.tag) ++ ":" ++ int_dec_str(hdr.len) ++ ">",
+            },
+          },
+          bits -> "f64#" ++ int_dec_str(bits),
+        },
+      },
+      b -> if b then "true" else "false",
+    }
+  }
+}
+
+/// Iteratively checks whether [root] transitively contains an `ObjTag::Closure` in [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [root]: Starting [Word].
+///
+/// ## Returns
+/// `true` iff any reachable heap object is a closure.
+contains_closure(heap: RtHeap, root: Word) -> bool {
+  loop {
+    initial stk: [Word] = [root];
+    initial seen: Map(int, bool) = Map();
+    initial .found = false;
+    while stk.len > 0 && !found;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, w) -> if word_is_scalar(w) {
+        stk' = rest;
+      } else {
+        match heap_ptr_of(w) {
+          #rtErr(_) -> {
+            stk' = rest;
+          },
+          addr -> if seen.contains(addr) {
+            stk' = rest;
+          } else {
+            seen' = seen.set(addr, true);
+            match heap_slot_get(heap, addr) {
+              #rtErr(_) -> {
+                stk' = rest;
+              },
+              slot -> if slot.hdr.tag == obj_tag_closure() {
+                found' = true;
+                stk' = [];
+              } else {
+                stk' = loop i {
+                  initial .acc = rest;
+                  while i < slot.words.len;
+                  acc' = acc.push(slot.words[i] else #outOfBounds -> word_unit());
+                }.acc;
+              },
+            };
+          },
+        };
+      },
+    };
+  }.found
+}

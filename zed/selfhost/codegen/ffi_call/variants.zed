@@ -1,0 +1,282 @@
+//! Zero-`#ifdef` `variants = "..."` target-directory parser, path guard, parity check, and lock digest.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call/variants.rs
+
+import codegen.ffi_call.error.{FfiCallError};
+
+import codegen.s1_core.bytes_util.{bytes_eq};
+
+import codegen.s1_core.str_util.{
+  is_ascii_alnum,
+  is_ascii_digit,
+  is_ascii_lower,
+  sort_dedup_strs,
+  str_cmp,
+  str_contains,
+  str_ends_with,
+  str_find,
+  str_starts_with,
+};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+/// Framed BLAKE3 domain tag for [compute_variant_manifest_digest].
+variant_manifest_hash_domain() -> Utf8String = "zed.codegen.ffi_call.variant_manifest.v1";
+
+/// Single target -> relative variant directory mapping parsed from `variants = "..."`.
+struct VariantMapping { target: Utf8String, rel_dir: Utf8String }
+
+/// Parsed, duplicate-free `variants = "..."` mapping table sorted ascending by `target`.
+struct VariantTable { entries: [VariantMapping] }
+
+/// Looks up the relative variant directory for [target] in `O(log N)` via binary search.
+variant_table_lookup(table: VariantTable, target: Utf8String) -> Utf8String | #none {
+  r = loop {
+    initial lo = 0;
+    initial hi = table.entries.len;
+    initial .found = -1;
+    while lo < hi && found < 0;
+    mid = lo + (hi - lo) div 2;
+    m = table.entries[mid] else #outOfBounds -> VariantMapping(target: "", rel_dir: "");
+    c = str_cmp(m.target, target);
+    if c == 0 {
+      found' = mid;
+    } else if c < 0 {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.found;
+  if r < 0 { #none } else {
+    (table.entries[r] else #outOfBounds -> VariantMapping(target: "", rel_dir: "")).rel_dir
+  }
+}
+
+/// Typed module export signature audited across variant directories (`design/05-06 §10.2(1)`).
+struct VariantExportSig { name: Utf8String, signature_hash: Digest }
+
+/// Validates a target key (`[a-z0-9][a-z0-9_-]*`).
+local is_valid_target_key(raw: Utf8String) -> bool {
+  n = raw.byte_len;
+  if n == 0 { false } else {
+    b0 = raw.byte_at(0) else #outOfBounds -> 0;
+    if !is_ascii_alnum(b0) { false } else {
+      loop i {
+        initial .ok = true;
+        while i < n && ok;
+        b = raw.byte_at(i) else #outOfBounds -> 0;
+        good = is_ascii_lower(b) || is_ascii_digit(b) || b == 95 || b == 45;
+        if !good {
+          ok' = false;
+        };
+      }.ok
+    }
+  }
+}
+
+/// Validates a relative variant directory path against traversal, absolute paths, drives, and control bytes.
+validate_relative_variant_path(raw: Utf8String) -> #ok | #err(FfiCallError) {
+  n = raw.byte_len;
+  if n == 0 { #err(#pathTraversal(raw, "empty variant directory path")) } else {
+    has_ctrl = loop i {
+      initial .hit = false;
+      while i < n && !hit;
+      if (raw.byte_at(i) else #outOfBounds -> 0) < 32 {
+        hit' = true;
+      };
+    }.hit;
+    if has_ctrl {
+      #err(#pathTraversal(raw, "control or NUL byte forbidden in variant path"))
+    } else if str_contains(raw, "\\") {
+      #err(#pathTraversal(raw, "backslash path separator forbidden"))
+    } else if str_starts_with(raw, "/") { #err(#pathTraversal(raw, "absolute path forbidden")) } else if n
+      >= 2
+      && (raw.byte_at(1) else #outOfBounds -> 0) == 58 {
+      #err(#pathTraversal(raw, "drive-letter prefix forbidden"))
+    } else {
+      segs = raw.split("/");
+      bad_seg = loop i {
+        initial .hit = false;
+        while i < segs.len && !hit;
+        s = segs[i] else #outOfBounds -> "";
+        if s == "" || s == "." || s == ".." {
+          hit' = true;
+        };
+      }.hit;
+      if bad_seg { #err(#pathTraversal(raw, "empty, `.`, or `..` path segment forbidden")) } else { #ok }
+    }
+  }
+}
+
+/// Strips optional `variants = "..."` wrapper from [raw].
+local strip_variants_wrapper(raw: Utf8String) -> #ok(Utf8String) | #err(FfiCallError) {
+  trimmed = raw.trim;
+  if str_starts_with(trimmed, "variants") {
+    rest = trimmed.slice(8, trimmed.byte_len).trim;
+    if !str_starts_with(rest, "=") { #err(#malformedVariantsSpec("expected `=` after `variants`")) } else {
+      rhs0 = rest.slice(1, rest.byte_len).trim;
+      rhs = if str_ends_with(rhs0, ";") then rhs0.slice(0, rhs0.byte_len - 1).trim else rhs0;
+      if rhs.byte_len >= 2 && str_starts_with(rhs, "\"") && str_ends_with(rhs, "\"") {
+        #ok(rhs.slice(1, rhs.byte_len - 1))
+      } else { #err(#malformedVariantsSpec("expected double-quoted string for `variants = \"...\"`")) }
+    }
+  } else { #ok(trimmed) }
+}
+
+/// Parses a `variants = "x86_64-linux = linux, ...;"` specification into a sorted [VariantTable].
+parse_variants_spec(raw: Utf8String) -> #ok(VariantTable) | #err(FfiCallError) {
+  match strip_variants_wrapper(raw) {
+    #err(e) -> #err(e),
+    #ok(inner) -> {
+      t0 = inner.trim;
+      t1 = if str_ends_with(t0, ";") then t0.slice(0, t0.byte_len - 1).trim else t0;
+      if t1 == "" { #err(#malformedVariantsSpec("variants mapping cannot be empty")) } else {
+        pairs = t1.split(",");
+        r = loop i {
+          initial .map: Map(Utf8String, Utf8String) = Map();
+          initial .keys: [Utf8String] = [];
+          initial .err: #none | #some(FfiCallError) = #none;
+          while i < pairs.len && match err { #none -> true, #some(_) -> false };
+          pair = (pairs[i] else #outOfBounds -> "").trim;
+          if pair == "" {
+            err' = #some(#malformedVariantsSpec("empty entry or trailing comma in variants mapping"));
+          } else {
+            match str_find(pair, "=") {
+              #none -> {
+                err' = #some(#malformedVariantsSpec("expected `<target> = <dir>`, got `" ++ pair ++ "`"));
+              },
+              eq -> {
+                lhs = pair.slice(0, eq).trim;
+                rhs = pair.slice(eq + 1, pair.byte_len).trim;
+                if str_contains(rhs, "=") {
+                  err' = #some(#malformedVariantsSpec("unexpected extra `=` in `" ++ pair ++ "`"));
+                } else if !is_valid_target_key(lhs) {
+                  err' = #some(#invalidIdentifier("variant_target", lhs));
+                } else {
+                  match validate_relative_variant_path(rhs) {
+                    #err(pe) -> {
+                      err' = #some(pe);
+                    },
+                    #ok -> if map.contains(lhs) {
+                      err' = #some(#duplicateTargetVariant(lhs));
+                    } else {
+                      map' = map.set(lhs, rhs);
+                      keys' = keys.push(lhs);
+                    },
+                  };
+                };
+              },
+            };
+          };
+        };
+        match r.err {
+          #some(e) -> #err(e),
+          #none -> {
+            skeys = sort_dedup_strs(r.keys);
+            entries = loop i {
+              initial .out: [VariantMapping] = [];
+              while i < skeys.len;
+              k = skeys[i] else #outOfBounds -> "";
+              d = r.map.get(k) else #notFound -> "";
+              out' = out.push(VariantMapping(target: k, rel_dir: d));
+            }.out;
+            #ok(VariantTable(entries:))
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Serializes [table] back into canonical `variants = "...;"` manifest syntax.
+format_variants_spec(table: VariantTable) -> Utf8String {
+  body = loop i {
+    initial .acc = "";
+    while i < table.entries.len;
+    m = table.entries[i] else #outOfBounds -> VariantMapping(target: "", rel_dir: "");
+    item = m.target ++ " = " ++ m.rel_dir;
+    acc' = if i == 0 then item else acc ++ ", " ++ item;
+  }.acc;
+  "variants = \"" ++ body ++ ";\";"
+}
+
+/// Verifies that [variant_exports] matches [required_exports] with zero missing/extra/drifted symbols.
+verify_variant_interface_parity(
+  variant_label: Utf8String,
+  required_exports: [VariantExportSig],
+  variant_exports: [VariantExportSig],
+) -> #ok | #err(FfiCallError) {
+  def_sig = VariantExportSig(name: "", signature_hash: digest_zero());
+  req_r = loop i {
+    initial .m: Map(Utf8String, Digest) = Map();
+    initial .err: #none | #some(FfiCallError) = #none;
+    while i < required_exports.len && match err { #none -> true, #some(_) -> false };
+    it = required_exports[i] else #outOfBounds -> def_sig;
+    if m.contains(it.name) {
+      err' = #some(#variantInterfaceMismatch(variant_label, it.name, "duplicate required root export"));
+    } else {
+      m' = m.set(it.name, it.signature_hash);
+    };
+  };
+  match req_r.err {
+    #some(e) -> #err(e),
+    #none -> {
+      var_r = loop i {
+        initial .m: Map(Utf8String, Digest) = Map();
+        initial .err: #none | #some(FfiCallError) = #none;
+        while i < variant_exports.len && match err { #none -> true, #some(_) -> false };
+        it = variant_exports[i] else #outOfBounds -> def_sig;
+        if m.contains(it.name) {
+          err' = #some(#variantInterfaceMismatch(variant_label, it.name, "duplicate variant export"));
+        } else {
+          m' = m.set(it.name, it.signature_hash);
+        };
+      };
+      match var_r.err {
+        #some(e) -> #err(e),
+        #none -> {
+          chk1 = loop i {
+            initial .err: #none | #some(FfiCallError) = #none;
+            while i < required_exports.len && match err { #none -> true, #some(_) -> false };
+            it = required_exports[i] else #outOfBounds -> def_sig;
+            match var_r.m.get(it.name) {
+              #notFound -> {
+                err' = #some(#variantInterfaceMismatch(variant_label, it.name, "required export missing"));
+              },
+              act -> if !bytes_eq(act.bytes, it.signature_hash.bytes) {
+                err' = #some(#variantInterfaceMismatch(variant_label, it.name, "signature hash mismatch"));
+              },
+            };
+          }.err;
+          match chk1 {
+            #some(e) -> #err(e),
+            #none -> {
+              chk2 = loop i {
+                initial .err: #none | #some(FfiCallError) = #none;
+                while i < variant_exports.len && match err { #none -> true, #some(_) -> false };
+                it = variant_exports[i] else #outOfBounds -> def_sig;
+                if !req_r.m.contains(it.name) {
+                  err' = #some(#variantInterfaceMismatch(variant_label, it.name, "undeclared extra export"));
+                };
+              }.err;
+              match chk2 { #some(e) -> #err(e), #none -> #ok }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Computes the combined deterministic manifest lock digest `BLAKE3(root || variant)` scoped to [target].
+compute_variant_manifest_digest(
+  target: Utf8String,
+  root_manifest_bytes: [int],
+  variant_manifest_bytes: [int],
+) -> Digest = hasher_new(#module)
+  .write_str(variant_manifest_hash_domain())
+  .write_str(target)
+  .write_bytes(root_manifest_bytes)
+  .write_bytes(variant_manifest_bytes).finish;

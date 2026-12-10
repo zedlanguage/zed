@@ -1,0 +1,261 @@
+//! Flat-arena RVSDG node, constant, primitive, region, and lambda emitters for `RewriteBatch`.
+//!
+//! Mirrors: crates/zed-opt/src/laws/index.rs (`emit_node`, `emit_const`, `emit_prim`, `emit_apply_indirect`,
+//! `create_region`, `emit_lambda`) in pure `SyntaxMode::DotAssign` Zed directly over live `ZirModule`,
+//! keeping `dead_nodes` and `subst` tables synchronized automatically.
+
+import opt.laws.index_batch.{RewriteBatch, batch_insert_before};
+
+import span.types.{Span};
+
+import zir.arr.{concat_ints, get_int};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule};
+
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
+
+/// Extends [xs] with [val] until `xs.len >= target_len`.
+local pad_ints(xs: [int], target_len: int, val: int) -> [int] = loop {
+  initial .out = xs;
+  while out.len < target_len;
+  out' = out.push(val);
+}.out;
+
+/// Extends boolean array [xs] with [val] until `xs.len >= target_len`.
+local pad_bools(xs: [bool], target_len: int, val: bool) -> [bool] = loop {
+  initial .out = xs;
+  while out.len < target_len;
+  out' = out.push(val);
+}.out;
+
+/// Emits a new RVSDG node in [region] (deferred before [anchor] when `anchor >= 0`).
+///
+/// Mirrors `RewriteBatch::emit_node`, resizing `dead_nodes` and `subst` automatically.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [b]: Active `RewriteBatch`.
+/// - [region]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId` (`-1` to append directly to `region.nodes`).
+/// - [kind]: `NodeKind`.
+/// - [inputs]: Input `ValueId` list.
+/// - [out_facts]: `EdgeFact` list for new outputs.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// 4-tuple `(updated_module, updated_batch, new_node_id, new_output_vids)`.
+batch_emit_node(
+  m: ZirModule,
+  b: RewriteBatch,
+  region: int,
+  anchor: int,
+  kind: NodeKind,
+  inputs: [int],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ZirModule, RewriteBatch, int, [int]) {
+  in_start = m.value_pool.len;
+  vp1 = concat_ints(m.value_pool, inputs);
+  nid = m.nodes.len;
+  out_start = vp1.len;
+  alloc = loop i {
+    initial .vals = m.values;
+    initial .facts = m.edge_facts;
+    initial .vp = vp1;
+    initial .outs: [int] = [];
+    while i < out_facts.len;
+    vid = vals.len;
+    vd = ValueDef(region:, origin: #nodeOutput(nid, i), name: #none);
+    ef = out_facts[i] else #outOfBounds -> edge_fact_unknown();
+    vals' = vals.push(vd);
+    facts' = facts.push(ef);
+    vp' = vp.push(vid);
+    outs' = outs.push(vid);
+  };
+  nd = Node(
+    region:,
+    kind:,
+    inputs: IdSpan(start: in_start, len: inputs.len),
+    outputs: IdSpan(start: out_start, len: alloc.outs.len),
+  );
+  regs2 = if anchor < 0 && region >= 0 && region < m.regions.len {
+    reg: Region = m.regions[region] else #outOfBounds -> default_region();
+    m.regions.set(region, reg with { nodes = reg.nodes.push(nid) }) else #outOfBounds -> []
+  } else { m.regions };
+  m2 = m with {
+    regions = regs2,
+    nodes = m.nodes.push(nd),
+    node_spans = m.node_spans.push(span),
+    values = alloc.vals,
+    edge_facts = alloc.facts,
+    value_pool = alloc.vp,
+  };
+  b1 = b with {
+    dead_nodes = pad_bools(b.dead_nodes, nid + 1, false),
+    subst = pad_ints(b.subst, alloc.vals.len, -1),
+  };
+  b2 = if anchor >= 0 then batch_insert_before(b1, region, anchor, nid) else b1;
+  (m2, b2, nid, alloc.outs)
+}
+
+/// Emits a `#constVal` node with literal [val] and edge fact [fact].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [b]: Active `RewriteBatch`.
+/// - [region]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId` (`-1` to append).
+/// - [val]: Constant `ConstVal`.
+/// - [fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// 4-tuple `(updated_module, updated_batch, new_node_id, output_vid)`.
+batch_emit_const(
+  m: ZirModule,
+  b: RewriteBatch,
+  region: int,
+  anchor: int,
+  val: ConstVal,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirModule, RewriteBatch, int, int) {
+  cid = m.consts.len;
+  m1 = m with { consts = m.consts.push(val) };
+  (m2, b2, nid, outs) = batch_emit_node(m1, b, region, anchor, #constVal(cid), [], [fact], span);
+  (m2, b2, nid, get_int(outs, 0, -1))
+}
+
+/// Emits a single-output `#prim(op)` node.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [b]: Active `RewriteBatch`.
+/// - [region]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId` (`-1` to append).
+/// - [op]: Live `PrimOp`.
+/// - [inputs]: Input `ValueId` list.
+/// - [fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// 4-tuple `(updated_module, updated_batch, new_node_id, output_vid)`.
+batch_emit_prim(
+  m: ZirModule,
+  b: RewriteBatch,
+  region: int,
+  anchor: int,
+  op: PrimOp,
+  inputs: [int],
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirModule, RewriteBatch, int, int) {
+  (m2, b2, nid, outs) = batch_emit_node(m, b, region, anchor, #prim(op), inputs, [fact], span);
+  (m2, b2, nid, get_int(outs, 0, -1))
+}
+
+/// Emits a single-output indirect closure `#apply(#indirect)` node.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [b]: Active `RewriteBatch`.
+/// - [region]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId` (`-1` to append).
+/// - [callee_and_args]: `[callee, arg0, ...]` input `ValueId`s.
+/// - [out_fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// 4-tuple `(updated_module, updated_batch, new_node_id, output_vid)`.
+batch_emit_apply_indirect(
+  m: ZirModule,
+  b: RewriteBatch,
+  region: int,
+  anchor: int,
+  callee_and_args: [int],
+  out_fact: EdgeFact,
+  span: Span,
+) -> (ZirModule, RewriteBatch, int, int) {
+  (m2, b2, nid, outs) = batch_emit_node(
+    m,
+    b,
+    region,
+    anchor,
+    #apply(#indirect),
+    callee_and_args,
+    [out_fact],
+    span,
+  );
+  (m2, b2, nid, get_int(outs, 0, -1))
+}
+
+/// Creates a new empty `Region` of [kind] with entry parameters carrying [param_facts].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [b]: Active `RewriteBatch`.
+/// - [kind]: Live `RegionKind`.
+/// - [param_facts]: `EdgeFact` per entry parameter.
+///
+/// ## Returns
+/// 4-tuple `(updated_module, updated_batch, new_region_id, param_vids)`.
+batch_create_region(m: ZirModule, b: RewriteBatch, kind: RegionKind, param_facts: [EdgeFact]) -> (
+  ZirModule,
+  RewriteBatch,
+  int,
+  [int],
+) {
+  rid = m.regions.len;
+  alloc = loop i {
+    initial .vals = m.values;
+    initial .facts = m.edge_facts;
+    initial .params: [int] = [];
+    while i < param_facts.len;
+    vid = vals.len;
+    vd = ValueDef(region: rid, origin: #regionParam(rid, i), name: #none);
+    ef = param_facts[i] else #outOfBounds -> edge_fact_unknown();
+    vals' = vals.push(vd);
+    facts' = facts.push(ef);
+    params' = params.push(vid);
+  };
+  reg = Region(kind:, params: alloc.params, nodes: [], results: []);
+  m2 = m with { regions = m.regions.push(reg), values = alloc.vals, edge_facts = alloc.facts };
+  b2 = b with { subst = pad_ints(b.subst, alloc.vals.len, -1) };
+  (m2, b2, rid, alloc.params)
+}
+
+/// Emits a `#lambda` closure with explicit [captures] and `#func` edge fact.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [b]: Active `RewriteBatch`.
+/// - [region]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId` (`-1` to append).
+/// - [body]: Lambda body `RegionId`.
+/// - [captures]: Captured environment `ValueId`s.
+/// - [param_tys]: `ZirType` list for lambda parameters.
+/// - [result_tys]: `ZirType` list for lambda results.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// 4-tuple `(updated_module, updated_batch, new_node_id, lambda_vid)`.
+batch_emit_lambda(
+  m: ZirModule,
+  b: RewriteBatch,
+  region: int,
+  anchor: int,
+  body: int,
+  captures: [int],
+  param_tys: [ZirType],
+  result_tys: [ZirType],
+  span: Span,
+) -> (ZirModule, RewriteBatch, int, int) {
+  fact = edge_fact_typed(#func(param_tys, result_tys));
+  kind = #lambda(body, param_tys.len, result_tys.len);
+  (m2, b2, nid, outs) = batch_emit_node(m, b, region, anchor, kind, captures, [fact], span);
+  (m2, b2, nid, get_int(outs, 0, -1))
+}

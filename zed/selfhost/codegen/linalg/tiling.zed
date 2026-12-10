@@ -1,0 +1,276 @@
+//! Cache-blocked tiling planner and normative `is_affine == false` GF(2) XOR swizzle guard.
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/tiling.rs
+
+import codegen.linalg.desc_la.{
+  DenseMatDesc,
+  LinalgLowerError,
+  TileConfig,
+  check_same_elem,
+  dense_mat_validate,
+  tile_config_validate,
+  validate_2d_injectivity,
+};
+
+import codegen.s2_core.bits.{fits_i64, int_str};
+
+import hash.digest.{Digest};
+
+import zir.layout.core.{OptSwizzle, ZirLayout, zir_layout_is_affine};
+
+import zir.layout.dim.{LayoutDim, layout_dim_as_static, layout_dim_from_usize, layout_dim_show};
+
+import zir.layout.eval.{FlatLeaf, flatten_leaves};
+
+import zir.layout.product.{blocked_product, tile};
+
+import zir.layout.swizzle.{layout_swizzle_is_affine, layout_swizzle_validate};
+
+import zir.layout.swizzle_gf2.{width_mask};
+
+import zir.layout.witness.{certify_layout};
+
+/// Addressing mode requested when lowering a 2D `ZirLayout` contraction.
+type SwizzleAddrMode = #linearStrideStep | #exactAffineXor;
+
+/// Certified 2D matrix access plan derived from a `ZirLayout`.
+struct LayoutAccessPlan {
+  rows: int,
+  cols: int,
+  row_stride: int,
+  col_stride: int,
+  offset: int,
+  is_affine: bool,
+  mode: SwizzleAddrMode,
+  swizzle: OptSwizzle,
+  cert_digest: Digest,
+}
+
+/// Maximum unswizzled linear element offset accessed (`offset` if empty).
+layout_access_max_raw_offset(p: LayoutAccessPlan) -> #ok(int) | #err(LinalgLowerError) {
+  if p.rows == 0 || p.cols == 0 { #ok(p.offset) } else {
+    raw = p.offset + (p.rows - 1) * p.row_stride + (p.cols - 1) * p.col_stride;
+    if !fits_i64(raw) then #err(#dimensionOverflow("LayoutAccessPlan::max_raw_offset")) else #ok(raw)
+  }
+}
+
+/// Minimum element buffer length required for [p], including swizzle bit-width span.
+layout_access_required_elems(p: LayoutAccessPlan) -> #ok(int) | #err(LinalgLowerError) {
+  if p.rows == 0 || p.cols == 0 { #ok(0) } else {
+    match layout_access_max_raw_offset(p) {
+      #err(e) -> #err(e),
+      #ok(max_raw) -> {
+        base_elems = max_raw + 1;
+        match p.swizzle {
+          #some(sw) -> if !layout_swizzle_is_affine(sw) {
+            sw_mask = width_mask(sw.width_bits);
+            sw_elems = bitOr(max_raw, sw_mask) + 1;
+            need = if sw_elems > base_elems then sw_elems else base_elems;
+            if !fits_i64(need) { #err(#dimensionOverflow("LayoutAccessPlan::swizzled_elems")) } else {
+              #ok(need)
+            }
+          } else { #ok(base_elems) },
+          #none -> #ok(base_elems),
+        }
+      },
+    }
+  }
+}
+
+/// Re-validates affineness guard, swizzle integrity, 2D stride injectivity, and 64-bit bounds.
+layout_access_validate_for_lowering(p: LayoutAccessPlan) -> #ok | #err(LinalgLowerError) {
+  bounds_ok = p.rows >= 0
+    && fits_i64(p.rows)
+    && p.cols >= 0
+    && fits_i64(p.cols)
+    && p.row_stride >= 0
+    && fits_i64(p.row_stride)
+    && p.col_stride >= 0
+    && fits_i64(p.col_stride)
+    && p.offset >= 0
+    && fits_i64(p.offset);
+  if !bounds_ok { #err(#dimensionOverflow("LayoutAccessPlan::dims")) } else {
+    match validate_2d_injectivity("LayoutAccessPlan", p.rows, p.cols, p.row_stride, p.col_stride) {
+      #err(e) -> #err(e),
+      #ok -> {
+        sw_chk: #ok | #err(LinalgLowerError) = match p.swizzle {
+          #some(sw) -> match layout_swizzle_validate(sw) {
+            #err(e) -> #err(#layoutErr(e)),
+            #ok -> if p.is_affine != layout_swizzle_is_affine(sw) {
+              #err(#unsupportedLayout("LayoutAccessPlan is_affine disagrees with swizzle"))
+            } else { #ok },
+          },
+          #none -> if !p.is_affine {
+            #err(#unsupportedLayout("non-affine LayoutAccessPlan missing swizzle descriptor"))
+          } else { #ok },
+        };
+        match sw_chk {
+          #err(e) -> #err(e),
+          #ok -> if !p.is_affine && p.mode == #linearStrideStep {
+            w = match p.swizzle { #some(sw) -> sw.width_bits, #none -> 0 };
+            #err(#nonAffineSwizzleStrideStep(w))
+          } else {
+            match layout_access_required_elems(p) {
+              #err(e) -> #err(e),
+              #ok(req) -> if !fits_i64(req * 8) {
+                #err(#dimensionOverflow("LayoutAccessPlan::byte_offset"))
+              } else { #ok },
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Normative `O(1)` fail-closed guard checking whether [layout] admits linear stride-stepping.
+validate_stride_step_eligible(layout: ZirLayout) -> #ok | #err(LinalgLowerError) {
+  if !zir_layout_is_affine(layout) {
+    w = match layout.swizzle { #some(sw) -> sw.width_bits, #none -> 0 };
+    #err(#nonAffineSwizzleStrideStep(w))
+  } else { #ok }
+}
+
+/// Strictly zero-allocation `O(1)` tile-plan and stride-eligibility check.
+check_tile_and_stride_zero_alloc(
+  a: DenseMatDesc,
+  b: DenseMatDesc,
+  c: DenseMatDesc,
+  tc: TileConfig,
+  is_affine: bool,
+) -> #ok | #err(LinalgLowerError) {
+  if !is_affine { #err(#nonAffineSwizzleStrideStep(0)) } else {
+    match dense_mat_validate(a) {
+      #err(e) -> #err(e),
+      #ok -> match dense_mat_validate(b) {
+        #err(e) -> #err(e),
+        #ok -> match dense_mat_validate(c) {
+          #err(e) -> #err(e),
+          #ok -> match tile_config_validate(tc) {
+            #err(e) -> #err(e),
+            #ok -> match check_same_elem("tiled_gemm", a.elem, b.elem) {
+              #err(e) -> #err(e),
+              #ok -> match check_same_elem("tiled_gemm", a.elem, c.elem) {
+                #err(e) -> #err(e),
+                #ok -> if a.cols != b.rows || c.rows != a.rows || c.cols != b.cols {
+                  #err(#dimensionMismatch("tiled_gemm", "shape mismatch"))
+                } else if !fits_i64(a.rows + tc.bm)
+                  || !fits_i64(b.cols + tc.bn)
+                  || !fits_i64(a.cols + tc.bk) { #err(#dimensionOverflow("tiled_gemm::tile_bound")) } else {
+                  #ok
+                },
+              },
+            },
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Extracts a concrete static non-negative `i64` extent from [dim].
+local static_dim_int(dim: LayoutDim, what: Utf8String) -> #ok(int) | #err(LinalgLowerError) {
+  match layout_dim_as_static(dim) {
+    #none -> {
+      msg = what ++ " must be a concrete static dimension, found " ++ layout_dim_show(dim);
+      #err(#unsupportedLayout(msg))
+    },
+    #some(v) -> if v < 0 || !fits_i64(v) then #err(#dimensionOverflow(what)) else #ok(v),
+  }
+}
+
+/// Certifies a 2D `ZirLayout` via Witness Catalog and constructs a [LayoutAccessPlan].
+plan_layout_access(layout: ZirLayout, requested_mode: SwizzleAddrMode) -> #ok(LayoutAccessPlan)
+  | #err(LinalgLowerError) {
+  match certify_layout(layout, #storageLayout) {
+    #err(e) -> #err(#layoutErr(e)),
+    cert -> {
+      is_aff = zir_layout_is_affine(layout);
+      if requested_mode == #linearStrideStep && !is_aff {
+        w = match layout.swizzle { #some(sw) -> sw.width_bits, #none -> 0 };
+        #err(#nonAffineSwizzleStrideStep(w))
+      } else {
+        leaves = flatten_leaves(layout.mode);
+        if leaves.len != 2 {
+          #err(
+            #unsupportedLayout(
+              "2D matrix lowering requires exactly 2 layout leaf modes, found " ++ int_str(leaves.len),
+            ),
+          )
+        } else {
+          def_lf = FlatLeaf(name: #none, shape: layout_dim_from_usize(1), stride: layout_dim_from_usize(0));
+          l0 = leaves[0] else #outOfBounds -> def_lf;
+          l1 = leaves[1] else #outOfBounds -> def_lf;
+          build_access_plan(l0, l1, layout, is_aff, requested_mode, cert.digest)
+        }
+      }
+    },
+  }
+}
+
+/// Completes static dimension extraction and validation for [plan_layout_access].
+local build_access_plan(
+  l0: FlatLeaf,
+  l1: FlatLeaf,
+  layout: ZirLayout,
+  is_affine: bool,
+  mode: SwizzleAddrMode,
+  cert_digest: Digest,
+) -> #ok(LayoutAccessPlan) | #err(LinalgLowerError) {
+  match static_dim_int(l0.shape, "layout::rows") {
+    #err(e) -> #err(e),
+    #ok(rows) -> match static_dim_int(l0.stride, "layout::row_stride") {
+      #err(e) -> #err(e),
+      #ok(row_stride) -> match static_dim_int(l1.shape, "layout::cols") {
+        #err(e) -> #err(e),
+        #ok(cols) -> match static_dim_int(l1.stride, "layout::col_stride") {
+          #err(e) -> #err(e),
+          #ok(col_stride) -> match static_dim_int(layout.offset, "layout::offset") {
+            #err(e) -> #err(e),
+            #ok(offset) -> {
+              p = LayoutAccessPlan(
+                rows:,
+                cols:,
+                row_stride:,
+                col_stride:,
+                offset:,
+                is_affine:,
+                mode:,
+                swizzle: layout.swizzle,
+                cert_digest:,
+              );
+              match layout_access_validate_for_lowering(p) { #err(e) -> #err(e), #ok -> #ok(p) }
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Partitions a 2D affine `ZirLayout` by `(tile_rows, tile_cols)` and certifies the result.
+verify_tiled_layout_partition(layout: ZirLayout, tile_rows: int, tile_cols: int) -> #ok(ZirLayout)
+  | #err(LinalgLowerError) {
+  match validate_stride_step_eligible(layout) {
+    #err(e) -> #err(e),
+    #ok -> match tile(layout, [layout_dim_from_usize(tile_rows), layout_dim_from_usize(tile_cols)]) {
+      #err(e) -> #err(#layoutErr(e)),
+      tiled -> match certify_layout(tiled, #hierarchicalCombinator) {
+        #err(e) -> #err(#layoutErr(e)),
+        _ -> #ok(tiled),
+      },
+    },
+  }
+}
+
+/// Builds and certifies a hierarchically blocked layout via `blocked_product`.
+build_blocked_tiled_layout(tile_layout: ZirLayout, grid_layout: ZirLayout) -> #ok(ZirLayout)
+  | #err(LinalgLowerError) {
+  match blocked_product(tile_layout, grid_layout) {
+    #err(e) -> #err(#layoutErr(e)),
+    blocked -> match certify_layout(blocked, #hierarchicalCombinator) {
+      #err(e) -> #err(#layoutErr(e)),
+      _ -> #ok(blocked),
+    },
+  }
+}

@@ -1,0 +1,68 @@
+//! Native CLIF SSA IR builders for exact-ring and `@approx` float bilinear multiplication kernels.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math/ir_bilinear.rs
+
+import codegen.approx_math.ir_common.{init_approx_sig};
+
+import codegen.approx_math.types.{
+  BilinearKernelKind,
+  bilinear_float_kind,
+  bilinear_in_stride,
+  bilinear_mul_count,
+  bilinear_out_stride,
+};
+
+import codegen.s1_core.clif_ir.{ClifBlock, ClifFunction, ClifInst};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+/// Builds the exact multiplication-count CLIF body instructions for [kind] (`3`, `7`, or `8` muls).
+local build_bilinear_body_insts(kind: BilinearKernelKind) -> [ClifInst] {
+  muls = bilinear_mul_count(kind);
+  mul_op = match bilinear_float_kind(kind) { #none -> "imul.i64", #f64 -> "fmul.f64", #f32 -> "fmul.f32" };
+  loop i {
+    initial .acc: [ClifInst] = [];
+    while i < muls;
+    acc' = acc.push(ClifInst(results: [20 + i], opcode: mul_op, operands: ["v1", "v2"]));
+  }.acc
+}
+
+/// Lowers a validated `Bilinear` batch loop into a [ClifFunction] with exact `imul`/`fmul` counts.
+build_bilinear_kernel_ir(symbol: Utf8String, kind: BilinearKernelKind) -> ClifFunction {
+  sig = init_approx_sig();
+  elem_bytes = if kind == #strassenWinograd2x2F32 then 4 else 8;
+  in_step = bilinear_in_stride(kind) * elem_bytes;
+  out_step = bilinear_out_stride(kind) * elem_bytes;
+  entry_blk = ClifBlock(
+    id: 0,
+    params: sig.params,
+    insts: [
+      ClifInst(results: [6], opcode: "iconst.i64", operands: ["0"]),
+      ClifInst(results: [], opcode: "jump", operands: ["block1(v6, v0, v1, v2)"]),
+    ],
+  );
+  hdr_blk = ClifBlock(
+    id: 1,
+    params: [#i64, #i64, #i64, #i64],
+    insts: [
+      ClifInst(results: [7], opcode: "icmp slt", operands: ["v0", "v4"]),
+      ClifInst(results: [], opcode: "brif", operands: ["v7", "block2", "block3"]),
+    ],
+  );
+  body_core = build_bilinear_body_insts(kind);
+  body_tail = [
+    ClifInst(results: [40], opcode: "iadd_imm", operands: ["v0", "1"]),
+    ClifInst(results: [41], opcode: "iadd_imm", operands: ["v1", fmt_int(in_step)]),
+    ClifInst(results: [42], opcode: "iadd_imm", operands: ["v2", fmt_int(in_step)]),
+    ClifInst(results: [43], opcode: "iadd_imm", operands: ["v3", fmt_int(out_step)]),
+    ClifInst(results: [], opcode: "jump", operands: ["block1(v40, v41, v42, v43)"]),
+  ];
+  body_insts = loop i {
+    initial .acc = body_core;
+    while i < body_tail.len;
+    acc' = acc.push(body_tail[i] else #outOfBounds -> ClifInst(results: [], opcode: "nop", operands: []));
+  }.acc;
+  body_blk = ClifBlock(id: 2, params: [], insts: body_insts);
+  exit_blk = ClifBlock(id: 3, params: [], insts: [ClifInst(results: [], opcode: "return", operands: ["v6"])]);
+  ClifFunction(name: symbol, sig:, blocks: [entry_blk, hdr_blk, body_blk, exit_blk])
+}

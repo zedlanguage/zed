@@ -1,0 +1,184 @@
+//! Iterative region preorder DFS and bottom-up call-presence analysis for `proof_opts`.
+//!
+//! Mirrors: crates/zed-codegen/src/proof_fold.rs
+
+import ds.id.{fill_bools, set_bool};
+
+import intern.interner.{sym_id};
+
+import zir.ir.{Node, Region, ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{RegionId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+/// Sentinel empty [Node] for bounds-checked arena lookups.
+local dummy_node() -> Node {
+  Node(region: 0, kind: #returnNode, inputs: IdSpan(start: 0, len: 0), outputs: IdSpan(start: 0, len: 0))
+}
+
+/// Pushes child regions of [kind] in reverse order onto iterative DFS [stack].
+push_child_regions_rev(m: ZirModule, kind: NodeKind, stack: [RegionId]) -> [RegionId] {
+  match kind {
+    #lambda(body, _, _) -> stack.push(body),
+    #theta(body) -> stack.push(body),
+    #gamma(branches) -> push_region_span_rev(m, branches, stack),
+    #parBool(_, _, branches) -> push_region_span_rev(m, branches, stack),
+    #parFork(_, _, _, branches) -> push_region_span_rev(m, branches, stack),
+    #dagSchedule(_, chunks, _) -> push_region_span_rev(m, chunks, stack),
+    #elseHandle(body, arms, default_arm) -> {
+      def_arm = ElseArm(atom: sym_id(0), handler: 0);
+      s1 = match default_arm { #some(d) -> stack.push(d), #none -> stack };
+      s2 = match zir_else_arms(m, arms) {
+        #none -> s1,
+        #some(list) -> loop i {
+          initial .out = s1;
+          while i < list.len;
+          idx = list.len - 1 - i;
+          arm = list[idx] else #outOfBounds -> def_arm;
+          out' = out.push(arm.handler);
+        }.out,
+      };
+      s2.push(body)
+    },
+    _ -> stack,
+  }
+}
+
+/// Appends a region pool span in reverse order onto [stack].
+local push_region_span_rev(m: ZirModule, sp: IdSpan, stack: [RegionId]) -> [RegionId] {
+  match zir_region_pool_slice(m, sp) {
+    #none -> stack,
+    #some(brs) -> loop i {
+      initial .out = stack;
+      while i < brs.len;
+      idx = brs.len - 1 - i;
+      out' = out.push(brs[idx] else #outOfBounds -> 0);
+    }.out,
+  }
+}
+
+/// Computes iterative DFS region preorder covering all functions and orphaned regions of [m].
+region_preorder(m: ZirModule) -> [RegionId] {
+  n_reg = m.regions.len;
+  s0 = loop fi {
+    initial .vis = fill_bools(n_reg, false);
+    initial .ord: [RegionId] = [];
+    while fi < m.funcs.len;
+    body = match m.funcs[fi] { #outOfBounds -> -1, f -> f.body };
+    (v2, o2) = drain_region_dfs(m, vis, ord, body);
+    vis' = v2;
+    ord' = o2;
+  };
+  loop ri {
+    initial .vis = s0.vis;
+    initial .ord = s0.ord;
+    while ri < n_reg;
+    (v2, o2) = drain_region_dfs(m, vis, ord, ri);
+    vis' = v2;
+    ord' = o2;
+  }.ord
+}
+
+/// Iterative DFS draining [start] into `(visited, order)`.
+local drain_region_dfs(m: ZirModule, visited: [bool], order: [RegionId], start: RegionId) -> (
+  [bool],
+  [RegionId],
+) {
+  if start < 0 || start >= m.regions.len { (visited, order) } else {
+    empty_r: [RegionId] = [];
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    def_nd = dummy_node();
+    st = loop {
+      initial stk: [RegionId] = [start];
+      initial .vis = visited;
+      initial .ord = order;
+      while stk.len > 0;
+      (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
+      already = if rid < 0 || rid >= vis.len then true else (vis[rid] else #outOfBounds -> true);
+      if already {
+        stk' = rest;
+      } else {
+        vis' = set_bool(vis, rid, true);
+        ord' = ord.push(rid);
+        reg = m.regions[rid] else #outOfBounds -> def_reg;
+        stk' = loop i {
+          initial .s = rest;
+          while i < reg.nodes.len;
+          nid = reg.nodes[reg.nodes.len - 1 - i] else #outOfBounds -> -1;
+          nd = m.nodes[nid] else #outOfBounds -> def_nd;
+          s' = push_child_regions_rev(m, nd.kind, s);
+        }.s;
+      };
+    };
+    (st.vis, st.ord)
+  }
+}
+
+/// Bottom-up flag per `RegionId` indicating whether any `#apply` exists in the region tree.
+compute_region_has_calls(m: ZirModule, order: [RegionId]) -> [bool] {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_nd = dummy_node();
+  loop i {
+    initial .has_calls = fill_bools(m.regions.len, false);
+    while i < order.len;
+    rid = order[order.len - 1 - i] else #outOfBounds -> -1;
+    if rid >= 0 && rid < m.regions.len {
+      reg = m.regions[rid] else #outOfBounds -> def_reg;
+      found = loop j {
+        initial .hit = false;
+        while j < reg.nodes.len && !hit;
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        nd = m.nodes[nid] else #outOfBounds -> def_nd;
+        if node_has_calls(m, nd.kind, has_calls) {
+          hit' = true;
+        };
+      }.hit;
+      has_calls' = set_bool(has_calls, rid, found);
+    };
+  }.has_calls
+}
+
+/// Returns `true` iff node [kind] invokes any function or nested call-bearing region.
+local node_has_calls(m: ZirModule, kind: NodeKind, rc: [bool]) -> bool {
+  match kind {
+    #apply(_) -> true,
+    #theta(body) -> rc[body] else #outOfBounds -> true,
+    #gamma(brs) -> span_has_calls(m, brs, rc),
+    #parBool(_, _, brs) -> span_has_calls(m, brs, rc),
+    #parFork(_, _, _, brs) -> span_has_calls(m, brs, rc),
+    #dagSchedule(_, brs, _) -> span_has_calls(m, brs, rc),
+    #elseHandle(body, arms, default_arm) -> {
+      b_hit = rc[body] else #outOfBounds -> true;
+      d_hit = match default_arm { #some(d) -> rc[d] else #outOfBounds -> true, #none -> false };
+      a_hit = match zir_else_arms(m, arms) {
+        #none -> true,
+        #some(list) -> loop i {
+          initial .hit = false;
+          while i < list.len && !hit;
+          h_rid = match list[i] { #outOfBounds -> -1, a -> a.handler };
+          if rc[h_rid] else #outOfBounds -> true {
+            hit' = true;
+          };
+        }.hit,
+      };
+      b_hit || d_hit || a_hit
+    },
+    _ -> false,
+  }
+}
+
+/// Returns `true` iff any region in pool span [sp] has calls.
+local span_has_calls(m: ZirModule, sp: IdSpan, rc: [bool]) -> bool {
+  match zir_region_pool_slice(m, sp) {
+    #none -> true,
+    #some(brs) -> loop i {
+      initial .hit = false;
+      while i < brs.len && !hit;
+      br = brs[i] else #outOfBounds -> -1;
+      if rc[br] else #outOfBounds -> true {
+        hit' = true;
+      };
+    }.hit,
+  }
+}

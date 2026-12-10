@@ -1,0 +1,330 @@
+//! Agent-facing source inspection, skills, query, edit, and stateless dev subcommands for `zedc`.
+//!
+//! Mirrors: crates/zedc/src/agent_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec, str_trim};
+
+import hash.hasher.{hasher_hash_str};
+
+import intern.interner.{interner_new, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{arena_decl};
+
+import syntax.parser.{parse_module};
+
+import zedc.commands.{zedc_version};
+
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+  jw_str_val,
+};
+
+import zedc.core.text.{str_split_once};
+
+import zedc.doc_commands.{unwrap_annotated_id};
+
+/// Default context line radius for `zedc view --around` matching `DEFAULT_AROUND_RADIUS`.
+///
+/// ## Returns
+/// Constant `10`.
+default_around_radius() -> int = 10;
+
+/// Subcommands under `zedc skills`.
+///
+/// Mirrors `SkillsAction`.
+///
+/// ## Variants
+/// - `#skillsList`: List embedded skill topics.
+/// - `#skillsGet(Utf8String, Utf8String | #none)`: Fetch `(topic, optional_section_prefix)`.
+type SkillsAction = #skillsList | #skillsGet(Utf8String, Utf8String | #none);
+
+/// CLI arguments for `zedc skills`.
+///
+/// Mirrors `SkillsArgs`.
+///
+/// ## Fields
+/// - [json]: Emit deterministic JSON instead of plain text.
+/// - [action]: Optional subcommand (defaults to `#skillsList`).
+struct SkillsArgs { json: bool, action: SkillsAction | #none }
+
+/// CLI arguments for `zedc view`.
+///
+/// Mirrors `ViewArgs`.
+///
+/// ## Fields
+/// - [file]: Canonical `.zed` file path.
+/// - [outline]: Print declaration outline without bodies.
+/// - [decl]: Optional declaration name or `#handle`.
+/// - [around]: Optional 1-based line or search text.
+/// - [radius]: Context line radius around `--around`.
+/// - [handles]: Annotate declarations with shortest-unique-prefix `#handle` tags.
+/// - [json]: Emit deterministic JSON.
+struct ViewArgs {
+  file: Utf8String,
+  outline: bool,
+  decl: Utf8String | #none,
+  around: Utf8String | #none,
+  radius: int,
+  handles: bool,
+  json: bool,
+}
+
+/// Resolved mode for `zedc view`.
+///
+/// Mirrors `zed_driver::ViewMode`.
+type ViewMode = #full | #outline | #decl(Utf8String) | #around(Utf8String, int);
+
+/// CLI arguments for `zedc query`.
+///
+/// Mirrors `QueryArgs`.
+///
+/// ## Fields
+/// - [file]: Canonical `.zed` file path.
+/// - [refs]: Optional symbol name for `--refs`.
+/// - [calls]: Optional callable name for `--calls`.
+/// - [uses_port]: Optional port name for `--uses-port`.
+/// - [handle]: Optional structural handle (`#a3f1`) for `--handle`.
+/// - [json]: Emit deterministic JSON.
+struct QueryArgs {
+  file: Utf8String,
+  refs: Utf8String | #none,
+  calls: Utf8String | #none,
+  uses_port: Utf8String | #none,
+  handle: Utf8String | #none,
+  json: bool,
+}
+
+/// Resolved mode for `zedc query`.
+///
+/// Mirrors `zed_driver::QueryMode`.
+type QueryMode = #refs(Utf8String) | #calls(Utf8String) | #usesPort(Utf8String) | #handle(Utf8String);
+
+/// CLI arguments for `zedc edit`.
+///
+/// Mirrors `EditArgs`.
+///
+/// ## Fields
+/// - [file]: Target `.zed` file path.
+/// - [expect_hash]: Required exact BLAKE3 hex digest (fail-closed on drift).
+/// - [replace_decl]: Optional declaration name or `#handle` to replace.
+/// - [body]: Optional inline replacement source text.
+/// - [body_file]: Optional file containing replacement source text.
+/// - [rename]: Optional `(old, new)` rename pair.
+/// - [add_param]: Optional `(func, name:Type)` parameter addition pair.
+/// - [default_expr]: Optional default argument expression for `--add-param`.
+/// - [dry_run]: Preview formatted output without writing.
+/// - [force]: Allow writing even when post-edit checking reports errors.
+/// - [json]: Emit deterministic JSON.
+struct EditArgs {
+  file: Utf8String,
+  expect_hash: Utf8String,
+  replace_decl: Utf8String | #none,
+  body: Utf8String | #none,
+  body_file: Utf8String | #none,
+  rename: (Utf8String, Utf8String) | #none,
+  add_param: (Utf8String, Utf8String) | #none,
+  default_expr: Utf8String | #none,
+  dry_run: bool,
+  force: bool,
+  json: bool,
+}
+
+/// Resolved atomic semantic edit operation.
+///
+/// Mirrors `zed_driver::EditOp`.
+type EditOp = #replaceDecl(Utf8String, Utf8String)
+  | #rename(Utf8String, Utf8String)
+  | #addParam(Utf8String, Utf8String, Utf8String, Utf8String);
+
+/// CLI arguments for `zedc dev`.
+///
+/// Mirrors `DevArgs`.
+///
+/// ## Fields
+/// - [file]: Canonical `.zed` file path.
+/// - [json]: Emit deterministic JSON.
+struct DevArgs { file: Utf8String, json: bool }
+
+/// Parses a `name:Type` parameter specification for `zedc edit --add-param`.
+///
+/// Mirrors `zed_driver::parse_param_spec`.
+///
+/// ## Params
+/// - [spec]: Raw `"name:Type"` string.
+///
+/// ## Returns
+/// `#ok((param_name, param_type))` or `#err(reason)`.
+parse_param_spec(spec: Utf8String) -> #ok((Utf8String, Utf8String)) | #err(Utf8String) {
+  match str_split_once(spec, ":") {
+    #none -> #err("invalid `--add-param` spec: expected `name:Type`"),
+    pair -> {
+      (raw_name, raw_ty) = pair;
+      nm = str_trim(raw_name);
+      ty = str_trim(raw_ty);
+      if nm == "" || ty == "" { #err("invalid `--add-param` spec: expected non-empty `name:Type`") } else {
+        #ok((nm, ty))
+      }
+    },
+  }
+}
+
+/// Resolves [ViewArgs] into a [ViewMode].
+///
+/// Mirrors the mode dispatch in `cmd_view`.
+///
+/// ## Params
+/// - [args]: Parsed [ViewArgs].
+///
+/// ## Returns
+/// Selected [ViewMode].
+resolve_view_mode(args: ViewArgs) -> ViewMode = if args.outline { #outline } else {
+  match args.decl {
+    #none -> match args.around { #none -> #full, target -> #around(target, args.radius) },
+    d -> #decl(d),
+  }
+};
+
+/// Resolves [QueryArgs] into a [QueryMode] or returns the exact missing-flag error.
+///
+/// Mirrors `cmd_query`.
+///
+/// ## Params
+/// - [args]: Parsed [QueryArgs].
+///
+/// ## Returns
+/// `#ok(QueryMode)` or `#err(reason)`.
+resolve_query_mode(args: QueryArgs) -> #ok(QueryMode) | #err(Utf8String) = match args.refs {
+  #none -> match args.calls {
+    #none -> match args.uses_port {
+      #none -> match args.handle {
+        #none -> #err("specify one of --refs <name>, --calls <name>, --uses-port <port>, or --handle <id>"),
+        h -> #ok(#handle(h)),
+      },
+      p -> #ok(#usesPort(p)),
+    },
+    c -> #ok(#calls(c)),
+  },
+  r -> #ok(#refs(r)),
+};
+
+/// Resolves [EditArgs] (with optional pre-loaded [body_file_text]) into a checked [EditOp].
+///
+/// Mirrors `cmd_edit`.
+///
+/// ## Params
+/// - [args]: Parsed [EditArgs].
+/// - [body_file_text]: Contents read from `args.body_file`, if any.
+///
+/// ## Returns
+/// `#ok(EditOp)` or `#err(reason)`.
+resolve_edit_op(args: EditArgs, body_file_text: Utf8String | #none) -> #ok(EditOp)
+  | #err(Utf8String) = match args.replace_decl {
+  #none -> match args.rename {
+    #none -> match args.add_param {
+      #none -> #err("specify one edit operation: --replace-decl, --rename, or --add-param"),
+      ap -> {
+        (fn_name, param_spec) = ap;
+        match args.default_expr {
+          #none -> #err("`--add-param` requires `--default <expr>`"),
+          def_e -> match parse_param_spec(param_spec) {
+            #err(e) -> #err(e),
+            #ok(pp) -> {
+              (p_name, p_ty) = pp;
+              #ok(#addParam(fn_name, p_name, p_ty, def_e))
+            },
+          },
+        }
+      },
+    },
+    rp -> {
+      (old_n, new_n) = rp;
+      #ok(#rename(old_n, new_n))
+    },
+  },
+  decl_name -> match args.body {
+    #none -> match body_file_text {
+      #none -> #err("`--replace-decl` requires either `--body <text>` or `--body-file <path>`"),
+      txt -> #ok(#replaceDecl(decl_name, txt)),
+    },
+    inline -> match args.body_file {
+      #none -> #ok(#replaceDecl(decl_name, inline)),
+      _ -> #err("`--replace-decl` requires either `--body <text>` or `--body-file <path>`"),
+    },
+  },
+};
+
+/// Renders the embedded `zedc skills` topic list in plain text or `zedc.skills.list.v1` JSON.
+///
+/// ## Params
+/// - [json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// Rendered skills list string.
+render_skills_list_pure(json: bool) -> Utf8String {
+  topics = ["core", "types", "collections", "diagnostics", "cli", "prelude"];
+  if json {
+    w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.skills.list.v1");
+    w1 = jw_begin_field_arr(jw_field_str(w0, "version", zedc_version()), "topics");
+    w2 = loop i {
+      initial .w = w1;
+      while i < topics.len;
+      w' = jw_str_val(w, topics[i] else #outOfBounds -> "");
+    }.w;
+    jw_finish(jw_end_obj(jw_end_arr(w2)))
+  } else { "zedc skills (" ++ zedc_version() ++ "): core, types, collections, diagnostics, cli, prelude" }
+}
+
+/// Computes a pure stateless `zedc dev` snapshot over [source] and renders plain text or `zedc.dev.v1` JSON.
+///
+/// ## Params
+/// - [file]: Source file path label.
+/// - [source]: Canonical `.zed` source text.
+/// - [json]: Emit `zedc.dev.v1` JSON when `true`.
+///
+/// ## Returns
+/// Rendered snapshot string.
+render_dev_snapshot_pure(file: Utf8String, source: Utf8String, json: bool) -> Utf8String {
+  unit_hash = hasher_hash_str(#source, source).to_hex;
+  (it, parsed) = parse_module(file_id_new(0), source, interner_new());
+  syms = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < parsed.top_decls.len;
+    raw = parsed.top_decls[i] else #outOfBounds -> -1;
+    id = unwrap_annotated_id(parsed.arena, raw);
+    acc' = match arena_decl(parsed.arena, id) {
+      #function(f) -> acc.push(interner_resolve_or_empty(it, f.name)),
+      #struct(s) -> acc.push(interner_resolve_or_empty(it, s.name)),
+      #typeAlias(t) -> acc.push(interner_resolve_or_empty(it, t.name)),
+      _ -> acc,
+    };
+  }.acc;
+  if json {
+    w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.dev.v1"), "file", file);
+    w1 = jw_field_int(jw_field_str(w0, "unit_hash", unit_hash), "parse_errors", parsed.errors.len);
+    w2 = jw_begin_field_arr(w1, "symbols");
+    w3 = loop i {
+      initial .w = w2;
+      while i < syms.len;
+      w' = jw_str_val(w, syms[i] else #outOfBounds -> "");
+    }.w;
+    jw_finish(jw_end_obj(jw_end_arr(w3)))
+  } else {
+    "dev "
+      ++ file
+      ++ " hash="
+      ++ unit_hash
+      ++ " symbols="
+      ++ diag_int_dec(syms.len)
+      ++ " parse_errors="
+      ++ diag_int_dec(parsed.errors.len)
+  }
+}

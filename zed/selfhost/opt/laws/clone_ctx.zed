@@ -1,0 +1,316 @@
+//! Iterative worklist region-cloning context for `laws/clone.zed`.
+//!
+//! Mirrors: crates/zed-opt/src/laws/clone.rs (`CloneCtx`) in pure `SyntaxMode::DotAssign` Zed, deep-cloning
+//! RVSDG nodes, nested child regions (`#lambda`, `#theta`, `#gamma`, `#parBool`, `#parFork`, `#dagSchedule`,
+//! `#elseHandle`), `#region` edge facts, remap metadata, and attached `ParForkPlan` / `DagSchedulePlan`
+//! entries in strictly iterative `O(|subtree|)` time.
+
+import opt.laws.compact_plans.{attach_cloned_parallel_plan, clone_dag_schedule_plan};
+
+import opt.laws.index.{ModuleIndex, idx_remap_of};
+
+import opt.laws.index_batch.{RewriteBatch, batch_resolve};
+
+import opt.laws.index_emit.{batch_create_region, batch_emit_node};
+
+import opt.laws.op_mask.{
+  default_else_arm,
+  edge_fact_of,
+  else_arms_arr,
+  empty_span,
+  node_inputs_arr,
+  node_outputs_arr,
+  region_slice_arr,
+};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, RegionKind, ZirModule};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId};
+
+/// One pending region-clone worklist item mapping [src_rid] into [dst_rid].
+///
+/// ## Fields
+/// - [src_rid]: Source `RegionId` to clone.
+/// - [dst_rid]: Destination `RegionId` already allocated in the module.
+/// - [val_map]: `Map(int, int)` mapping outer/parameter source `ValueId`s to cloned `ValueId`s.
+struct CloneWork { src_rid: int, dst_rid: int, val_map: Map(int, int) }
+
+/// Returns an empty fallback [CloneWork] for safe array indexing.
+local clone_work_empty() -> CloneWork {
+  empty_vm: Map(int, int) = Map();
+  CloneWork(src_rid: -1, dst_rid: -1, val_map: empty_vm)
+}
+
+/// Iterative deep-cloning context carrying module, batch, worklist, and region remapping table.
+///
+/// ## Fields
+/// - [module]: Evolving `ZirModule`.
+/// - [batch]: Evolving `RewriteBatch`.
+/// - [worklist]: Stack of pending [CloneWork] child regions.
+/// - [region_map]: `Map(int, int)` mapping cloned source `RegionId`s to fresh destination `RegionId`s.
+struct CloneCtx { module: ZirModule, batch: RewriteBatch, worklist: [CloneWork], region_map: Map(int, int) }
+
+/// Returns the source `Span` of [nid] in [m], or `empty_span()` if out of bounds.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Node's source `Span`.
+clone_node_span(m: ZirModule, nid: int) -> Span = m.node_spans[nid] else #outOfBounds -> empty_span();
+
+/// Replaces the exit result list of region [rid] in [m] with [results].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [results]: Replacement exit `ValueId` array.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+clone_set_region_results(m: ZirModule, rid: int, results: [int]) -> ZirModule = if rid >= 0
+  && rid < m.regions.len {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  regs2 = m.regions.set(rid, reg with { results = results }) else #outOfBounds -> [];
+  m with { regions = regs2 }
+} else { m };
+
+/// Looks up [v] in [val_map], falling back to `batch_resolve(batch, v)`.
+///
+/// ## Params
+/// - [batch]: Active `RewriteBatch`.
+/// - [val_map]: Local source-to-clone `Map(int, int)`.
+/// - [v]: Source `ValueId`.
+///
+/// ## Returns
+/// Mapped destination `ValueId`.
+map_or_resolve(batch: RewriteBatch, val_map: Map(int, int), v: int) -> int = val_map.get(v)
+  else #notFound -> batch_resolve(batch, v);
+
+/// Copies the `EdgeFact` of [v] and remaps `#region(old_r)` through [region_map].
+local remap_fact(m: ZirModule, region_map: Map(int, int), v: int) -> EdgeFact {
+  ef = edge_fact_of(m, v);
+  match ef.alias {
+    #region(old_r) -> {
+      new_r = region_map.get(old_r) else #notFound -> -1;
+      if new_r >= 0 then ef with { alias = #region(new_r) } else ef
+    },
+    _ -> ef,
+  }
+}
+
+/// Allocates a fresh destination region for [src_rid] and pushes it onto `ctx.worklist`.
+///
+/// ## Params
+/// - [ctx]: Active [CloneCtx].
+/// - [src_rid]: Source `RegionId`.
+/// - [kind]: `RegionKind` for the new region.
+/// - [outer_map]: Outer `ValueId -> ValueId` map inherited by the child region.
+///
+/// ## Returns
+/// Pair `(updated_ctx, new_region_id)`.
+queue_child_clone(ctx: CloneCtx, src_rid: int, kind: RegionKind, outer_map: Map(int, int)) -> (
+  CloneCtx,
+  int,
+) {
+  new_rid_pred = ctx.module.regions.len;
+  rmap1 = ctx.region_map.set(src_rid, new_rid_pred);
+  src_reg: Region = ctx.module.regions[src_rid] else #outOfBounds -> default_region();
+  param_facts = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < src_reg.params.len;
+    pv = get_int(src_reg.params, i, -1);
+    out' = out.push(remap_fact(ctx.module, rmap1, pv));
+  }.out;
+  (m1, b1, created_rid, new_params) = batch_create_region(ctx.module, ctx.batch, kind, param_facts);
+  lim = if src_reg.params.len < new_params.len then src_reg.params.len else new_params.len;
+  child_map = loop i {
+    initial .vm = outer_map;
+    while i < lim;
+    vm' = vm.set(get_int(src_reg.params, i, -1), get_int(new_params, i, -1));
+  }.vm;
+  w = CloneWork(src_rid:, dst_rid: created_rid, val_map: child_map);
+  ctx2 = CloneCtx(module: m1, batch: b1, worklist: ctx.worklist.push(w), region_map: rmap1);
+  (ctx2, created_rid)
+}
+
+/// Clones a slice of branch `RegionId`s [old_brs] into `region_pool`, queueing each child.
+local clone_branch_list(ctx: CloneCtx, old_brs: [int], kind: RegionKind, val_map: Map(int, int)) -> (
+  CloneCtx,
+  IdSpan,
+) {
+  start = ctx.module.region_pool.len;
+  res = loop i {
+    initial .c = ctx;
+    while i < old_brs.len;
+    (c1, nbr) = queue_child_clone(c, get_int(old_brs, i, -1), kind, val_map);
+    c' = c1 with { module = c1.module with { region_pool = c1.module.region_pool.push(nbr) } };
+  };
+  span_len = res.c.module.region_pool.len - start;
+  (res.c, IdSpan(start:, len: span_len))
+}
+
+/// Clones an `#elseHandle` node's guarded body, handler arms, and optional default arm.
+local clone_else_handle_kind(
+  ctx: CloneCtx,
+  body: int,
+  arms_sp: IdSpan,
+  def_arm: OptRegionId,
+  val_map: Map(int, int),
+) -> (CloneCtx, NodeKind) {
+  (c1, new_body) = queue_child_clone(ctx, body, #elseBody, val_map);
+  old_arms = else_arms_arr(c1.module, arms_sp);
+  start = c1.module.else_arm_pool.len;
+  res = loop i {
+    initial .c = c1;
+    while i < old_arms.len;
+    arm = old_arms[i] else #outOfBounds -> default_else_arm();
+    (c_next, nh) = queue_child_clone(c, arm.handler, #elseHandler, val_map);
+    pool2 = c_next.module.else_arm_pool.push(ElseArm(atom: arm.atom, handler: nh));
+    c' = c_next with { module = c_next.module with { else_arm_pool = pool2 } };
+  };
+  arm_len = res.c.module.else_arm_pool.len - start;
+  match def_arm {
+    #some(dh) -> {
+      (c_def, new_def) = queue_child_clone(res.c, dh, #elseHandler, val_map);
+      (c_def, #elseHandle(new_body, IdSpan(start:, len: arm_len), #some(new_def)))
+    },
+    #none -> (res.c, #elseHandle(new_body, IdSpan(start:, len: arm_len), #none)),
+  }
+}
+
+/// Clones child regions referenced by [kind] and returns `(updated_ctx, new_kind)`.
+local prepare_cloned_kind(ctx: CloneCtx, kind: NodeKind, val_map: Map(int, int)) -> (
+  CloneCtx,
+  NodeKind,
+) = match kind {
+  #lambda(body, pc, rc) -> {
+    (c1, nb) = queue_child_clone(ctx, body, #lambda, val_map);
+    (c1, #lambda(nb, pc, rc))
+  },
+  #theta(body) -> {
+    (c1, nb) = queue_child_clone(ctx, body, #thetaBody, val_map);
+    (c1, #theta(nb))
+  },
+  #gamma(brs) -> {
+    (c1, sp) = clone_branch_list(ctx, region_slice_arr(ctx.module, brs), #gammaBranch, val_map);
+    (c1, #gamma(sp))
+  },
+  #parBool(op, fs, brs) -> {
+    (c1, sp) = clone_branch_list(ctx, region_slice_arr(ctx.module, brs), #parBoolBranch, val_map);
+    (c1, #parBool(op, fs, sp))
+  },
+  #parFork(jm, fm, mask, brs) -> {
+    (c1, sp) = clone_branch_list(ctx, region_slice_arr(ctx.module, brs), #parForkBranch, val_map);
+    (c1, #parFork(jm, fm, mask, sp))
+  },
+  #dagSchedule(fm, chs, sidx) -> {
+    (c1, new_chunks) = clone_branch_list(ctx, region_slice_arr(ctx.module, chs), #dagChunk, val_map);
+    (m2, new_idx) = clone_dag_schedule_plan(c1.module, sidx, new_chunks);
+    (c1 with { module = m2 }, #dagSchedule(fm, new_chunks, new_idx))
+  },
+  #elseHandle(body, arms, def_arm) -> clone_else_handle_kind(ctx, body, arms, def_arm, val_map),
+  other -> (ctx, other),
+};
+
+/// Clones a single non-`#returnNode` node [src_nid] into [dst_region] before [anchor].
+///
+/// ## Params
+/// - [ctx]: Active [CloneCtx].
+/// - [idx]: Precomputed `ModuleIndex` (for remap metadata cloning).
+/// - [src_nid]: Source `NodeId`.
+/// - [dst_region]: Destination `RegionId`.
+/// - [anchor]: Anchor `NodeId` (`-1` to append directly).
+/// - [val_map]: Source-to-clone `Map(int, int)`.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_val_map)`.
+clone_single_node(
+  ctx: CloneCtx,
+  idx: ModuleIndex,
+  src_nid: int,
+  dst_region: int,
+  anchor: int,
+  val_map: Map(int, int),
+) -> (CloneCtx, Map(int, int)) = if src_nid < 0 || src_nid >= ctx.module.nodes.len { (ctx, val_map) } else {
+  src_node = ctx.module.nodes[src_nid] else #outOfBounds -> default_node();
+  if src_node.kind is #returnNode { (ctx, val_map) } else {
+    sp = clone_node_span(ctx.module, src_nid);
+    old_ins = node_inputs_arr(ctx.module, src_nid);
+    inputs = loop i {
+      initial .out: [int] = [];
+      while i < old_ins.len;
+      out' = out.push(map_or_resolve(ctx.batch, val_map, get_int(old_ins, i, -1)));
+    }.out;
+    old_outs = node_outputs_arr(ctx.module, src_nid);
+    out_facts = loop i {
+      initial .out: [EdgeFact] = [];
+      while i < old_outs.len;
+      out' = out.push(remap_fact(ctx.module, ctx.region_map, get_int(old_outs, i, -1)));
+    }.out;
+    (c1, new_kind) = prepare_cloned_kind(ctx, src_node.kind, val_map);
+    (m2, b2, new_nid, new_outs) = batch_emit_node(
+      c1.module,
+      c1.batch,
+      dst_region,
+      anchor,
+      new_kind,
+      inputs,
+      out_facts,
+      sp,
+    );
+    lim = if old_outs.len < new_outs.len then old_outs.len else new_outs.len;
+    vm2 = loop i {
+      initial .vm = val_map;
+      while i < lim;
+      vm' = vm.set(get_int(old_outs, i, -1), get_int(new_outs, i, -1));
+    }.vm;
+    m3 = match idx_remap_of(idx, m2, src_nid) {
+      #some(info) -> m2 with { remaps = m2.remaps.push(info with { node = new_nid }) },
+      #none -> m2,
+    };
+    m4 = attach_cloned_parallel_plan(m3, b2, src_nid, new_nid, new_kind, vm2);
+    (c1 with { module = m4, batch = b2 }, vm2)
+  }
+};
+
+/// Drains all queued child regions in `ctx.worklist` iteratively until empty.
+///
+/// ## Params
+/// - [ctx]: Active [CloneCtx].
+/// - [idx]: Precomputed `ModuleIndex`.
+///
+/// ## Returns
+/// Finalized [CloneCtx] with all cloned child regions populated.
+clone_drain(ctx: CloneCtx, idx: ModuleIndex) -> CloneCtx = loop {
+  initial .c = ctx;
+  while c.worklist.len > 0;
+  top = c.worklist.len - 1;
+  work = c.worklist[top] else #outOfBounds -> clone_work_empty();
+  c0 = c with { worklist = c.worklist.slice(0, top) };
+  s_reg: Region = c0.module.regions[work.src_rid] else #outOfBounds -> default_region();
+  after_nodes = loop ni {
+    initial .cur = c0;
+    initial .vm = work.val_map;
+    while ni < s_reg.nodes.len;
+    (c_next, vm_next) = clone_single_node(cur, idx, get_int(s_reg.nodes, ni, -1), work.dst_rid, -1, vm);
+    cur' = c_next;
+    vm' = vm_next;
+  };
+  d_results = loop ri {
+    initial .out: [int] = [];
+    while ri < s_reg.results.len;
+    out' = out.push(map_or_resolve(after_nodes.cur.batch, after_nodes.vm, get_int(s_reg.results, ri, -1)));
+  }.out;
+  m_done = clone_set_region_results(after_nodes.cur.module, work.dst_rid, d_results);
+  c' = after_nodes.cur with { module = m_done };
+}.c;

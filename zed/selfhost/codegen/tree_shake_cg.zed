@@ -1,0 +1,402 @@
+//! Defensive pre-lowering interprocedural IR tree-shaking, handle-remapping, and module preparation.
+//!
+//! Mirrors: crates/zed-codegen/src/tree_shake_cg.rs
+
+import codegen.s3_core.abi.{ValRepr};
+
+import codegen.s3_core.error.{CodegenError};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, domain_bounds, module_opt_plan_repr};
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_region_at};
+
+import codegen.ssa_lower_fuel.{widen_zir_for_fuel};
+
+import codegen.ssa_lower_fuel.scc.{FuelLimits, fuel_limits_is_empty, fuel_limits_remap};
+
+import codegen.tail_call.{PreparedModule};
+
+import codegen.tail_call_scan.{count_contified_per_func};
+
+import codegen.trmc_validate.{validate_trmc_hole_ops};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{OptInt};
+
+import zir.contify.{analyze_contification, contify_module_in_place};
+
+import zir.contify_types.{contify_stats_default};
+
+import zir.contify_types_ops.{contify_plan_contifiable_count, contify_plan_stats};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.share.{ShareIdSet, ShareRoots, share_id_set_sorted};
+
+import zir.tree_shake.{compute_reachable_funcs, tree_shake_module};
+
+import zir.tree_shake.types.{TreeShakeStats, tree_shake_roots_entry_and_exported};
+
+/// Compiled JIT parameter representation and proved integer domain bounds.
+///
+/// ## Fields
+/// - [repr]: Selected [ValRepr].
+/// - [bounds]: Optional tight `(lo, hi)` integer bounds when unboxed `i64`.
+struct ParamExpectation { repr: ValRepr, bounds: #none | #some((int, int)) }
+
+/// Builds per-parameter [ParamExpectation]s for a lowered JIT function body.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [opt_plan]: Optimization plan.
+/// - [body]: Function body `RegionId`.
+///
+/// ## Returns
+/// Parameter expectation list.
+build_param_expectations(zir: ZirModule, opt_plan: ModuleOptPlan, body: RegionId) -> [ParamExpectation] {
+  ps = s3_region_at(zir, body).params;
+  loop i {
+    initial .out: [ParamExpectation] = [];
+    while i < ps.len;
+    pvid = ps[i] else #outOfBounds -> -1;
+    repr = module_opt_plan_repr(opt_plan, pvid);
+    bounds: #none | #some((int, int)) = if repr == #unboxedI64 {
+      match zir_edge_fact(zir, pvid) {
+        #none -> #none,
+        #some(ef) -> match ef.domain { #none -> #none, dom -> domain_bounds(dom) },
+      }
+    } else { #none };
+    out' = out.push(ParamExpectation(repr:, bounds:));
+  }.out
+}
+
+/// Returns `true` when [roots] pins explicit raw `RegionId`/`NodeId`/`ValueId` handles.
+///
+/// ## Params
+/// - [roots]: Static share roots.
+///
+/// ## Returns
+/// `true` if raw handles prevent `FuncId`-only compaction.
+share_roots_has_raw_ids(roots: ShareRoots) -> bool {
+  roots.parallel_regions.len > 0 || roots.parallel_nodes.len > 0 || roots.shared_values.len > 0
+}
+
+/// Remaps `roots.parallel_funcs` through [func_remap] in `O(|funcs|)`.
+///
+/// ## Params
+/// - [roots]: Source [ShareRoots].
+/// - [func_remap]: Dense remap table.
+///
+/// ## Returns
+/// Remapped [ShareRoots].
+remap_share_roots(roots: ShareRoots, func_remap: [OptInt]) -> ShareRoots {
+  fids = share_id_set_sorted(roots.parallel_funcs);
+  pf = loop i {
+    initial .m: ShareIdSet = Map();
+    while i < fids.len;
+    fid = fids[i] else #outOfBounds -> -1;
+    if fid >= 0 && fid < func_remap.len {
+      m' = match func_remap[fid] else #outOfBounds -> #none { #some(nf) -> m.set(nf, true), #none -> m };
+    };
+  }.m;
+  ShareRoots(
+    parallel_regions: Map(),
+    parallel_nodes: Map(),
+    parallel_funcs: pf,
+    shared_values: Map(),
+    exported_may_run_parallel: roots.exported_may_run_parallel,
+    ports_share_values: roots.ports_share_values,
+  )
+}
+
+/// Remaps optional [FuelLimits] and [ShareRoots] across defensive tree-shaking compaction.
+///
+/// ## Params
+/// - [shake_remap]: Optional dense remap table.
+/// - [fuel_limits]: Optional [FuelLimits].
+/// - [share_roots]: Optional [ShareRoots].
+///
+/// ## Returns
+/// Pair `(remapped_fuel, remapped_share)`.
+remap_jit_overrides(
+  shake_remap: #none | #some([OptInt]),
+  fuel_limits: #none | #some(FuelLimits),
+  share_roots: #none | #some(ShareRoots),
+) -> (#none | #some(FuelLimits), #none | #some(ShareRoots)) = match shake_remap {
+  #none -> (#none, #none),
+  #some(remap) -> {
+    rf: #none | #some(FuelLimits) = match fuel_limits {
+      #some(f) -> if !fuel_limits_is_empty(f) then #some(fuel_limits_remap(f, remap)) else #none,
+      #none -> #none,
+    };
+    rs: #none | #some(ShareRoots) = match share_roots {
+      #some(s) -> #some(remap_share_roots(s, remap)),
+      #none -> #none,
+    };
+    (rf, rs)
+  },
+};
+
+/// Computes the inverse mapping `new_fid -> orig_fid` from a dense forward [func_remap] in `O(|remap|)`.
+///
+/// ## Params
+/// - [func_remap]: Forward remap from original `FuncId` to optional compacted `FuncId`.
+/// - [new_len]: Number of compacted functions.
+///
+/// ## Returns
+/// Inverse mapping array of length [new_len].
+invert_func_remap(func_remap: [OptInt], new_len: int) -> [FuncId] {
+  loop orig_idx {
+    initial .inv = fill_ints(new_len, 0);
+    while orig_idx < func_remap.len;
+    inv' = match func_remap[orig_idx] else #outOfBounds -> #none {
+      #some(nf) -> if nf >= 0 && nf < new_len then set_int(inv, nf, orig_idx) else inv,
+      #none -> inv,
+    };
+  }.inv
+}
+
+/// Plans Perceus RC, applies refined alias facts, and verifies RC balance on [m].
+///
+/// ## Params
+/// - [m]: Target ZIR module.
+///
+/// ## Returns
+/// `#ok((updated_zir, rc_plan))` or `#err(CodegenError)`.
+local plan_apply_verify_rc(m: ZirModule) -> #ok((ZirModule, ModuleRcPlan)) | #err(CodegenError) {
+  match plan_module_rc(m) {
+    #err(e) -> #err(#invalidRcPlan(e)),
+    #ok(rc_plan) -> {
+      m2 = apply_alias_facts(m, rc_plan);
+      match verify_rc_balance(m2, rc_plan) { #err(e) -> #err(#invalidRcPlan(e)), #ok -> #ok((m2, rc_plan)) }
+    },
+  }
+}
+
+/// Resets `edge_facts[i].alias = #unknown` on every edge of [m] before RC re-planning.
+///
+/// ## Params
+/// - [m]: Shaken ZIR module.
+///
+/// ## Returns
+/// Updated [ZirModule].
+local reset_alias_facts(m: ZirModule) -> ZirModule {
+  efs = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < m.edge_facts.len;
+    ef = m.edge_facts[i] else #outOfBounds -> edge_fact_unknown();
+    out' = out.push(ef with { alias = #unknown });
+  }.out;
+  m with { edge_facts = efs }
+}
+
+/// Defensively prunes unreachable functions under `EntryAndExported` prior to contification.
+///
+/// ## Params
+/// - [zir]: Input ZIR module.
+///
+/// ## Returns
+/// `#ok(#none)` if all functions live, `#ok(#some((shaken, rc, stats)))`, or `#err(CodegenError)`.
+defensive_shake_if_needed(zir: ZirModule) -> #ok(#none | #some((ZirModule, ModuleRcPlan, TreeShakeStats)))
+  | #err(CodegenError) {
+  has_exp = loop i {
+    initial .hit = false;
+    while i < zir.funcs.len && !hit;
+    if s3_func_at(zir, i).exported {
+      hit' = true;
+    };
+  }.hit;
+  has_entry = match zir.entry { #some(_) -> true, #none -> false };
+  if !has_entry && !has_exp { #ok(#none) } else {
+    roots = tree_shake_roots_entry_and_exported();
+    match compute_reachable_funcs(zir, roots) {
+      #err(e) -> #err(#invalidZir(e)),
+      #ok(reach) -> {
+        all_live = loop i {
+          initial .ok = true;
+          while i < reach.len && ok;
+          if !(reach[i] else #outOfBounds -> false) {
+            ok' = false;
+          };
+        }.ok;
+        if all_live { #ok(#none) } else {
+          match tree_shake_module(zir, roots) {
+            #err(e) -> #err(#invalidZir(e)),
+            #ok(pair) -> {
+              (shaken, stats) = pair;
+              match plan_apply_verify_rc(reset_alias_facts(shaken)) {
+                #err(e) -> #err(e),
+                #ok(res) -> {
+                  (m2, rc2) = res;
+                  #ok(#some((m2, rc2, stats)))
+                },
+              }
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Runs defensive tree-shaking (when [allow_shake]) followed by dominator tail-lambda contification.
+///
+/// ## Params
+/// - [zir]: Input ZIR module.
+/// - [rc_plan]: Verified Perceus RC plan.
+/// - [allow_shake]: Whether defensive shaking is permitted.
+///
+/// ## Returns
+/// `#ok(PreparedModule)` or `#err(CodegenError)`.
+run_prepare_module(zir: ZirModule, rc_plan: ModuleRcPlan, allow_shake: bool) -> #ok(PreparedModule)
+  | #err(CodegenError) {
+  shaken_res = if allow_shake then defensive_shake_if_needed(zir) else #ok(#none);
+  match shaken_res {
+    #err(e) -> #err(e),
+    #ok(opt_shaken) -> {
+      cur_zir = match opt_shaken { #some(t) -> t[0], #none -> zir };
+      cur_rc = match opt_shaken { #some(t) -> t[1], #none -> rc_plan };
+      remap: #none | #some([OptInt]) = match opt_shaken {
+        #some(t) -> #some(t[2].func_remap),
+        #none -> #none,
+      };
+      has_lam = loop i {
+        initial .hit = false;
+        while i < cur_zir.nodes.len && !hit;
+        hit' = match s3_node_at(cur_zir, i).kind { #lambda(_, _, _) -> true, _ -> hit };
+      }.hit;
+      if !has_lam {
+        #ok(
+          PreparedModule(
+            zir: cur_zir,
+            rc: cur_rc,
+            contify_stats: contify_stats_default(),
+            per_func_contified: [],
+            shake_remap: remap,
+          ),
+        )
+      } else {
+        match analyze_contification(cur_zir) {
+          #err(e) -> #err(#invalidZir(e)),
+          plan -> if contify_plan_contifiable_count(plan) == 0 {
+            #ok(
+              PreparedModule(
+                zir: cur_zir,
+                rc: cur_rc,
+                contify_stats: contify_plan_stats(plan),
+                per_func_contified: [],
+                shake_remap: remap,
+              ),
+            )
+          } else {
+            per_fn = count_contified_per_func(cur_zir, plan);
+            match contify_module_in_place(cur_zir) {
+              #err(e) -> #err(#invalidZir(e)),
+              cp -> {
+                (owned_zir, cstats) = cp;
+                match plan_apply_verify_rc(owned_zir) {
+                  #err(e) -> #err(e),
+                  #ok(rp) -> {
+                    (final_zir, final_rc) = rp;
+                    #ok(
+                      PreparedModule(
+                        zir: final_zir,
+                        rc: final_rc,
+                        contify_stats: cstats,
+                        per_func_contified: per_fn,
+                        shake_remap: remap,
+                      ),
+                    )
+                  },
+                }
+              },
+            }
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Prepared module plus optional fuel-widened ZIR and remapped overrides for lowering.
+///
+/// ## Fields
+/// - [prepared]: Base [PreparedModule].
+/// - [widened_zir]: Optional fuel-widened ZIR module.
+/// - [remapped_fuel]: Optional remapped [FuelLimits].
+/// - [remapped_share]: Optional remapped [ShareRoots].
+struct PreparedCodegen {
+  prepared: PreparedModule,
+  widened_zir: #none | #some(ZirModule),
+  remapped_fuel: #none | #some(FuelLimits),
+  remapped_share: #none | #some(ShareRoots),
+}
+
+/// Returns the active [ZirModule] from [pc] (fuel-widened if present).
+///
+/// ## Params
+/// - [pc]: Prepared codegen state.
+///
+/// ## Returns
+/// Active [ZirModule].
+prepared_codegen_zir(pc: PreparedCodegen) -> ZirModule = match pc.widened_zir {
+  #some(z) -> z,
+  #none -> pc.prepared.zir,
+};
+
+/// Prepares `(zir, rc_plan)` with RC verification, TRMC validation, defensive shaking, and fuel widening.
+///
+/// ## Params
+/// - [zir]: Input ZIR module.
+/// - [rc_plan]: Input Perceus RC plan.
+/// - [share_roots]: Optional share roots.
+/// - [fuel_limits]: Optional fuel limits.
+/// - [fuel_atom]: Raw `SymId` of `#fuelExhausted`.
+///
+/// ## Returns
+/// `#ok(PreparedCodegen)` or `#err(CodegenError)`.
+prepare_module_with_overrides(
+  zir: ZirModule,
+  rc_plan: ModuleRcPlan,
+  share_roots: #none | #some(ShareRoots),
+  fuel_limits: #none | #some(FuelLimits),
+  fuel_atom: int,
+) -> #ok(PreparedCodegen) | #err(CodegenError) {
+  match verify_rc_balance(zir, rc_plan) {
+    #err(e) -> #err(#invalidRcPlan(e)),
+    #ok -> match validate_trmc_hole_ops(zir) {
+      #err(e) -> #err(e),
+      #ok -> {
+        allow_shake = match share_roots { #some(sr) -> !share_roots_has_raw_ids(sr), #none -> true };
+        match run_prepare_module(zir, rc_plan, allow_shake) {
+          #err(e) -> #err(e),
+          #ok(prepared) -> {
+            ov = remap_jit_overrides(prepared.shake_remap, fuel_limits, share_roots);
+            (rf, rs) = ov;
+            eff_fuel = match rf { #some(f) -> #some(f), #none -> fuel_limits };
+            wz: #none | #some(ZirModule) = match eff_fuel {
+              #some(f) -> if !fuel_limits_is_empty(f) {
+                #some(widen_zir_for_fuel(prepared.zir, f, fuel_atom))
+              } else { #none },
+              #none -> #none,
+            };
+            #ok(PreparedCodegen(prepared:, widened_zir: wz, remapped_fuel: rf, remapped_share: rs))
+          },
+        }
+      },
+    },
+  }
+}

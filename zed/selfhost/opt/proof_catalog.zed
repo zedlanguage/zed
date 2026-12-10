@@ -1,0 +1,135 @@
+//! Executable proof-trivialized optimization catalog, safe niche unboxing, and DDG unlock analyzer.
+//!
+//! Mirrors: crates/zed-opt/src/proof_catalog.rs (`R7-00/zed-trivial-proofs`, `design/05-01 §3.1`,
+//! `design/05-03 §6.4, §9.1`) in pure `SyntaxMode::DotAssign` Zed, exposing unified entry points over
+//! `types`, `catalog`, `niche`, `ddg_unlock_types`, and `ddg_unlock`.
+//!
+//! Invariants: every entry point forwards to exactly one submodule function with unchanged arguments, so the
+//! facade adds no behavior of its own and its results equal the submodule results. Complexity: the cost of
+//! the forwarded call ($O(1)$ catalog lookups, $O(18)$ catalog scans and digest, $O(|t|)$ niche
+//! classification, $O(V + E)$ DDG analysis).
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import opt.proof_catalog.catalog.{
+  all_passes_backed_by_proofs,
+  all_strategy_eliminated_and_simplified_covered,
+  has_proof_unlock_for_pass,
+  proof_catalog_digest,
+  unlock_entry,
+  unlocks_for_classical_pass,
+};
+
+import opt.proof_catalog.ddg_unlock.{analyze_ddg_proof_unlocks, analyze_ddg_proof_unlocks_bound};
+
+import opt.proof_catalog.ddg_unlock_types.{DdgUnlockRes, OptTraceOrderCert};
+
+import opt.proof_catalog.niche.{NicheContext, NichePlan, classify_niche_unboxing};
+
+import opt.proof_catalog.types.{OptimizationUnlockId, ProofUnlockEntry, optimization_unlock_count};
+
+import opt.strategy.types.{ClassicalPassId};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.facts.{OptDomainSummary, ZirType};
+
+import zir.ir.{ZirModule};
+
+/// Returns the total proof-unlock catalog size (`18`).
+pc_unlock_count() -> int = optimization_unlock_count();
+
+/// Looks up catalog entry for [id].
+///
+/// ## Params
+/// - [id]: Target `OptimizationUnlockId`.
+///
+/// ## Returns
+/// Matching `ProofUnlockEntry`.
+pc_unlock_entry(id: OptimizationUnlockId) -> ProofUnlockEntry = unlock_entry(id);
+
+/// Tests whether classical pass [pass] is backed by a catalog proof unlock.
+///
+/// ## Params
+/// - [pass]: Target `ClassicalPassId`.
+///
+/// ## Returns
+/// `true` iff backed by at least one unlock entry.
+pc_has_proof_unlock_for_pass(pass: ClassicalPassId) -> bool = has_proof_unlock_for_pass(pass);
+
+/// Returns all `OptimizationUnlockId`s backing classical pass [pass].
+///
+/// ## Params
+/// - [pass]: Target `ClassicalPassId`.
+///
+/// ## Returns
+/// Array of backing `OptimizationUnlockId`s.
+pc_unlocks_for_classical_pass(pass: ClassicalPassId) -> [OptimizationUnlockId] = unlocks_for_classical_pass(
+  pass,
+);
+
+/// Verifies every pass in [passes] has proof-unlock backing.
+///
+/// ## Params
+/// - [passes]: `ClassicalPassId` array.
+///
+/// ## Returns
+/// `true` iff all passes are backed.
+pc_all_passes_backed(passes: [ClassicalPassId]) -> bool = all_passes_backed_by_proofs(passes);
+
+/// Verifies complete strategy coverage for eliminated and simplified classical passes.
+///
+/// ## Returns
+/// `true` iff all eliminated and simplified passes are backed.
+pc_all_strategy_covered() -> bool = all_strategy_eliminated_and_simplified_covered();
+
+/// Computes the canonical 32-byte BLAKE3-256 catalog digest.
+///
+/// ## Returns
+/// 32-byte `Digest` matching Rust `zed_opt::proof_catalog_digest`.
+pc_catalog_digest() -> Digest = proof_catalog_digest();
+
+/// Classifies safe niche unboxing representation for `(ty, domain, ctx)`.
+///
+/// ## Params
+/// - [ty]: live `ZirType`.
+/// - [domain]: optional `DomainSummary` (`OptDomainSummary`).
+/// - [ctx]: `NicheContext` side-channel proof flags.
+///
+/// ## Returns
+/// Deterministic `NichePlan`.
+pc_classify_niche(
+  ty: ZirType,
+  domain: OptDomainSummary,
+  ctx: NicheContext,
+) -> NichePlan = classify_niche_unboxing(ty, domain, ctx);
+
+/// Runs $O(V + E)$ DDG proof-unlock analysis on [module] with optional [cert].
+///
+/// ## Params
+/// - [module]: live `ZirModule`.
+/// - [cert]: optional `TraceOrderCert` (`OptTraceOrderCert`).
+///
+/// ## Returns
+/// `DdgUnlockRes`.
+pc_analyze_ddg(module: ZirModule, cert: OptTraceOrderCert) -> DdgUnlockRes = analyze_ddg_proof_unlocks(
+  module,
+  cert,
+);
+
+/// Runs module-bound $O(V + E)$ DDG proof-unlock analysis on [module] and [cert].
+///
+/// ## Params
+/// - [module]: live `ZirModule`.
+/// - [cert]: required module-bound `TraceOrderCert`.
+/// - [interner]: live `StringInterner`.
+///
+/// ## Returns
+/// `DdgUnlockRes`.
+pc_analyze_ddg_bound(
+  module: ZirModule,
+  cert: TraceOrderCert,
+  interner: StringInterner,
+) -> DdgUnlockRes = analyze_ddg_proof_unlocks_bound(module, cert, interner);

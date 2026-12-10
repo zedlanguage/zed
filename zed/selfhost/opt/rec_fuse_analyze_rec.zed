@@ -1,0 +1,343 @@
+//! Recursive producer, fold-consumer, and TRMC stage-2 matchers for `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_analyze_rec.rs (`detect_trmc_list`, `detect_fold_consumer`,
+//! `match_fold_branches`, `detect_trmc_stage2`). TRMC header and cons-tail helpers live in
+//! `opt.rec_fuse.rec_trmc`.
+//!
+//! ## Invariants
+//! - [detect_trmc_stage2] receives `fid` directly in `O(1)` time (avoiding an `O(F)` scan).
+//! - Every structural check matches the exact single-use and totality preconditions of `zed-opt`.
+
+import ds.id.{ints_eq};
+
+import intern.interner.{SymId, sym_id_eq};
+
+import opt.rec_fuse.analyze_core.{
+  AnalyzeIdx,
+  OptEffect,
+  OptFoldFunc,
+  OptFoldOpt,
+  OptStage2Opt,
+  OptTrmcFunc,
+  OptTrmcOpt,
+  OptTrmcStage2,
+  opt_effect_eq,
+  opt_fold_none,
+  opt_stage2_none,
+  opt_trmc_none,
+};
+
+import opt.rec_fuse.analyze_helpers.{
+  const_atom_node,
+  detect_nil_dispatch,
+  extract_cons_unpack,
+  nil_dispatch_body_ok,
+  region_has_meta,
+  region_has_self,
+  topo_nodes,
+};
+
+import opt.rec_fuse.rec_trmc.{
+  find_cons_tail_node,
+  find_pred_nil,
+  match_trmc_header,
+  match_trmc_rec,
+  trmc_effective_effect,
+};
+
+import opt.rec_fuse.zir_ops.{
+  index_of_int,
+  rf_empty_func,
+  rf_empty_node,
+  rf_empty_region,
+  rf_node_inputs,
+  rf_node_outputs,
+  rf_region_slice,
+};
+
+import opt.rec_fuse_analyze_effects.{region_effect, trmc_control_paths_total_pure};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+/// Detects whether function [fid] is a TRMC list-building producer (`detect_trmc_list`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [fid]: Target `FuncId`.
+///
+/// ## Returns
+/// Present `OptTrmcOpt` when [fid] matches TRMC producer invariants.
+detect_trmc_list(m: ZirModule, idx: AnalyzeIdx, fid: FuncId) -> OptTrmcOpt {
+  body = (m.funcs[fid] else #outOfBounds -> rf_empty_func()).body;
+  reg = m.regions[body] else #outOfBounds -> rf_empty_region();
+  empty_ex: [NodeId] = [];
+  raw_eff = region_effect(m, idx.func_impure, body, #some(fid), empty_ex);
+  hdr = match_trmc_header(m, idx, fid, body, raw_eff);
+  if !hdr.has { opt_trmc_none() } else {
+    rec_br = if hdr.rec_bi == 0 then hdr.br0 else hdr.br1;
+    base_br = if hdr.base_bi == 0 then hdr.br0 else hdr.br1;
+    rm = match_trmc_rec(m, idx.region_orders, fid, rec_br);
+    base_reg = m.regions[base_br] else #outOfBounds -> rf_empty_region();
+    if !rm.has || base_reg.results.len != 1 || base_reg.nodes.len != 1 { opt_trmc_none() } else {
+      cm = const_atom_node(m, get_int(base_reg.results, 0, -1));
+      cnd = m.nodes[cm.node] else #outOfBounds -> rf_empty_node();
+      if !cm.has || cnd.region != base_br { opt_trmc_none() } else {
+        pred_nil = find_pred_nil(m, idx, body, hdr.gamma_node, get_int(reg.params, 0, -1), cm.sym);
+        cons_tl = find_cons_tail_node(
+          m,
+          idx,
+          body,
+          hdr.gamma_node,
+          rec_br,
+          hdr.base_bi,
+          rm.call_node,
+          cm.sym,
+        );
+        if !trmc_control_paths_total_pure(
+          m,
+          idx.region_orders,
+          idx.func_impure,
+          fid,
+          body,
+          rec_br,
+          rm.call_node,
+          rm.call_pos,
+          pred_nil,
+          cons_tl,
+        ) { opt_trmc_none() } else {
+          effect = trmc_effective_effect(m, idx, fid, body, cm.node, pred_nil, raw_eff);
+          OptTrmcOpt(
+            has: true,
+            val: OptTrmcFunc(
+              body:,
+              gamma_node: hdr.gamma_node,
+              rec_bi: hdr.rec_bi,
+              base_bi: hdr.base_bi,
+              rec_br:,
+              base_br:,
+              call_node: rm.call_node,
+              ctor_node: rm.ctor_node,
+              nil_tag: cm.sym,
+              effect:,
+            ),
+          )
+        }
+      }
+    }
+  }
+}
+
+/// Matches base and recursive branches of a 2-argument tail-recursive fold consumer.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [fid]: Consumer `FuncId`.
+/// - [body]: Root body `RegionId`.
+/// - [gamma_node]: Dispatch `Gamma` `NodeId`.
+/// - [base_br]: Base branch `RegionId`.
+/// - [rec_br]: Recursive branch `RegionId`.
+/// - [list_slot]: Input slot (`0` or `1`) holding the list.
+/// - [nil_tag]: Nil atom `SymId`.
+/// - [effect]: Preliminary `OptEffect`.
+///
+/// ## Returns
+/// Present `OptFoldOpt` on match.
+local match_fold_branches(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  fid: FuncId,
+  body: RegionId,
+  gamma_node: NodeId,
+  base_br: RegionId,
+  rec_br: RegionId,
+  list_slot: int,
+  nil_tag: SymId,
+  effect: OptEffect,
+) -> OptFoldOpt {
+  reg = m.regions[body] else #outOfBounds -> rf_empty_region();
+  acc_slot = 1 - list_slot;
+  g_ins = rf_node_inputs(m, gamma_node);
+  g_fwds = slice_ints(g_ins, 1, g_ins.len);
+  p_list = get_int(reg.params, list_slot, -1);
+  p_acc = get_int(reg.params, acc_slot, -1);
+  if g_fwds.len != 2 || get_int(idx.use_counts, p_list, 0) != 2 || get_int(idx.use_counts, p_acc, 0) != 1 {
+    opt_fold_none()
+  } else {
+    lp = index_of_int(g_fwds, p_list);
+    ap = index_of_int(g_fwds, p_acc);
+    rec_ord = topo_nodes(idx.region_orders, rec_br);
+    if lp < 0 || ap < 0 || rec_ord.len == 0 { opt_fold_none() } else {
+      base_reg = m.regions[base_br] else #outOfBounds -> rf_empty_region();
+      rec_reg = m.regions[rec_br] else #outOfBounds -> rf_empty_region();
+      tail_call = get_int(rec_ord, rec_ord.len - 1, -1);
+      xs_fwd = get_int(rec_reg.params, lp, -1);
+      cu = extract_cons_unpack(m, idx.region_orders, rec_br, xs_fwd, tail_call);
+      if !cu.has { opt_fold_none() } else {
+        tc_nd = m.nodes[tail_call] else #outOfBounds -> rf_empty_node();
+        tc_ins = rf_node_inputs(m, tail_call);
+        tc_outs = rf_node_outputs(m, tail_call);
+        is_self = match tc_nd.kind { #apply(#direct(c)) -> c == fid, _ -> false };
+        ok = !region_has_self(m, fid, base_br)
+          && base_reg.results.len == 1
+          && get_int(idx.use_counts, get_int(base_reg.params, lp, -1), 1) == 0
+          && is_self
+          && ints_eq(tc_outs, [get_int(rec_reg.results, 0, -1)])
+          && tc_ins.len == 2
+          && get_int(tc_ins, list_slot, -1) == cu.tl_val
+          && get_int(idx.use_counts, xs_fwd, 0) == 2
+          && get_int(idx.use_counts, cu.tl_val, 0) == 1;
+        if ok {
+          OptFoldOpt(
+            has: true,
+            val: OptFoldFunc(
+              body:,
+              base_br:,
+              rec_br:,
+              list_slot:,
+              acc_slot:,
+              nil_tag:,
+              base_acc_param: get_int(base_reg.params, ap, -1),
+              rec_acc_param: get_int(rec_reg.params, ap, -1),
+              hd_node: cu.hd_node,
+              hd_val: cu.hd_val,
+              tl_node: cu.tl_node,
+              tail_call:,
+              effect:,
+            ),
+          )
+        } else { opt_fold_none() }
+      }
+    }
+  }
+}
+
+/// Detects whether function [fid] is a tail-recursive list-folding consumer (`detect_fold_consumer`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [fid]: Candidate `FuncId`.
+///
+/// ## Returns
+/// Present `OptFoldOpt` on match.
+detect_fold_consumer(m: ZirModule, idx: AnalyzeIdx, fid: FuncId) -> OptFoldOpt {
+  body = (m.funcs[fid] else #outOfBounds -> rf_empty_func()).body;
+  reg = m.regions[body] else #outOfBounds -> rf_empty_region();
+  empty_ex: [NodeId] = [];
+  raw_eff = region_effect(m, idx.func_impure, body, #some(fid), empty_ex);
+  ord = topo_nodes(idx.region_orders, body);
+  if ord.len == 0
+    || reg.params.len != 2
+    || reg.results.len != 1
+    || region_has_meta(m, idx, body)
+    || opt_effect_eq(raw_eff, #impure) { opt_fold_none() } else {
+    gamma_node = get_int(ord, ord.len - 1, -1);
+    gnd = m.nodes[gamma_node] else #outOfBounds -> rf_empty_node();
+    brs = match gnd.kind { #gamma(branches) -> rf_region_slice(m, branches), _ -> [] };
+    if brs.len != 2 || !ints_eq(rf_node_outputs(m, gamma_node), [get_int(reg.results, 0, -1)]) {
+      opt_fold_none()
+    } else {
+      loop slot {
+        initial .found = opt_fold_none();
+        while slot < 2 && !found.has;
+        dm = detect_nil_dispatch(m, gamma_node, get_int(reg.params, slot, -1));
+        if dm.has && nil_dispatch_body_ok(m, idx.use_counts, body, dm) {
+          base_bi = if dm.is_eq then 1 else 0;
+          rec_bi = 1 - base_bi;
+          cand = match_fold_branches(
+            m,
+            idx,
+            fid,
+            body,
+            gamma_node,
+            get_int(brs, base_bi, -1),
+            get_int(brs, rec_bi, -1),
+            slot,
+            dm.nil_tag,
+            raw_eff,
+          );
+          if cand.has {
+            eff = if opt_effect_eq(raw_eff, #mayFailPure) {
+              ex: [NodeId] = if dm.has_nil_const { [dm.nil_node, cand.val.hd_node, cand.val.tl_node] } else {
+                [cand.val.hd_node, cand.val.tl_node]
+              };
+              region_effect(m, idx.func_impure, body, #some(fid), ex)
+            } else { cand.val.effect };
+            found' = OptFoldOpt(has: true, val: cand.val with { effect = eff });
+          };
+        };
+      }.found
+    }
+  }
+}
+
+/// Detects whether TRMC producer [trmc] of function [fid] is a stage-2 list map (`detect_trmc_stage2`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [fid]: Owning `FuncId` (supplied directly in `O(1)` time).
+/// - [trmc]: Previously matched `OptTrmcFunc`.
+///
+/// ## Returns
+/// Present `OptStage2Opt` when [trmc] consumes a single-use cons list in slot `0`.
+detect_trmc_stage2(m: ZirModule, idx: AnalyzeIdx, fid: FuncId, trmc: OptTrmcFunc) -> OptStage2Opt {
+  body_reg = m.regions[trmc.body] else #outOfBounds -> rf_empty_region();
+  p0 = get_int(body_reg.params, 0, -1);
+  dm = detect_nil_dispatch(m, trmc.gamma_node, p0);
+  if !dm.has || !nil_dispatch_body_ok(m, idx.use_counts, trmc.body, dm) { opt_stage2_none() } else {
+    base_reg = m.regions[trmc.base_br] else #outOfBounds -> rf_empty_region();
+    rec_reg = m.regions[trmc.rec_br] else #outOfBounds -> rf_empty_region();
+    xs_fwd = get_int(rec_reg.params, 0, -1);
+    cu = extract_cons_unpack(m, idx.region_orders, trmc.rec_br, xs_fwd, trmc.call_node);
+    if !cu.has { opt_stage2_none() } else {
+      g_ins = rf_node_inputs(m, trmc.gamma_node);
+      g_fwds = slice_ints(g_ins, 1, g_ins.len);
+      call_ins = rf_node_inputs(m, trmc.call_node);
+      extras_once = loop i {
+        initial .ok = true;
+        while i + 1 < body_reg.params.len && ok;
+        if get_int(idx.use_counts, get_int(body_reg.params, i + 1, -1), 0) != 1 {
+          ok' = false;
+        };
+      }.ok;
+      bi_eq = if dm.is_eq then 1 else 0;
+      ok = sym_id_eq(dm.nil_tag, trmc.nil_tag)
+        && bi_eq == trmc.base_bi
+        && ints_eq(g_fwds, body_reg.params)
+        && get_int(idx.use_counts, p0, 0) == 2
+        && extras_once
+        && get_int(idx.use_counts, get_int(base_reg.params, 0, -1), 1) == 0
+        && call_ins.len == body_reg.params.len
+        && get_int(call_ins, 0, -1) == cu.tl_val
+        && ints_eq(slice_ints(call_ins, 1, call_ins.len), slice_ints(rec_reg.params, 1, rec_reg.params.len))
+        && get_int(idx.use_counts, xs_fwd, 0) == 2
+        && get_int(idx.use_counts, cu.tl_val, 0) == 1;
+      if !ok { opt_stage2_none() } else {
+        refined = if opt_effect_eq(trmc.effect, #mayFailPure) {
+          base_nil = get_int(base_reg.nodes, 0, -1);
+          ex0: [NodeId] = [base_nil, cu.hd_node, cu.tl_node];
+          ex = if dm.has_nil_const then ex0.push(dm.nil_node) else ex0;
+          trmc with { effect = region_effect(m, idx.func_impure, trmc.body, #some(fid), ex) }
+        } else { trmc };
+        OptStage2Opt(
+          has: true,
+          val: OptTrmcStage2(
+            trmc: refined,
+            base_extra_params: slice_ints(base_reg.params, 1, base_reg.params.len),
+            rec_extra_params: slice_ints(rec_reg.params, 1, rec_reg.params.len),
+            hd_node: cu.hd_node,
+            hd_val: cu.hd_val,
+            tl_node: cu.tl_node,
+          ),
+        )
+      }
+    }
+  }
+}

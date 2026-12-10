@@ -1,0 +1,141 @@
+//! Test case selection (`--only` / `--skip`), cached execution wrapper, and suite tallying for `zedc test`.
+//!
+//! Mirrors: crates/zedc/src/info_and_test/runner.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import zedc.core.text.{str_contains};
+
+import zedc.info_and_test.harness.{PlannedCase};
+
+import zedc.info_and_test.property.{PropertyOutcome};
+
+import zedc.info_and_test.verdict.{VerdictCache, verdict_cache_read, verdict_cache_write};
+
+/// Result of executing one test case row or property.
+///
+/// Mirrors `zed_driver::TestCaseOutcome`.
+///
+/// ## Fields
+/// - [name]: Case or property label.
+/// - [passed]: `true` when actual matched expected.
+/// - [actual]: Formatted actual surface value (or counterexample).
+/// - [expected]: Formatted expected surface value.
+struct TestCaseOutcome { name: Utf8String, passed: bool, actual: Utf8String, expected: Utf8String }
+
+/// Aggregated report for a `zedc test` invocation.
+///
+/// Mirrors `zed_driver::TestSuiteReport`.
+///
+/// ## Fields
+/// - [passed]: Total passing cases.
+/// - [failed]: Total failing cases.
+/// - [cases]: Individual outcomes in execution order.
+struct TestSuiteReport { passed: int, failed: int, cases: [TestCaseOutcome] }
+
+/// Converts a [PropertyOutcome] into a [TestCaseOutcome].
+///
+/// ## Params
+/// - [po]: Property test outcome.
+///
+/// ## Returns
+/// Equivalent [TestCaseOutcome].
+property_outcome_to_case(po: PropertyOutcome) -> TestCaseOutcome {
+  TestCaseOutcome(name: po.name, passed: po.passed, actual: po.actual, expected: po.expected)
+}
+
+/// Returns `true` iff test [label] matches optional `--only` and avoids optional `--skip` substrings.
+///
+/// Mirrors the `selected` predicate in `runner::run`.
+///
+/// ## Params
+/// - [label]: Test case or property label.
+/// - [only_pat]: Optional required substring filter.
+/// - [skip_pat]: Optional excluded substring filter.
+///
+/// ## Returns
+/// `true` when [label] should run.
+case_selected(label: Utf8String, only_pat: Utf8String | #none, skip_pat: Utf8String | #none) -> bool {
+  ok_only = match only_pat { #none -> true, pat -> str_contains(label, pat) };
+  ok_skip = match skip_pat { #none -> true, pat -> !str_contains(label, pat) };
+  ok_only && ok_skip
+}
+
+/// Filters [cases] deterministically according to [only_pat] and [skip_pat].
+///
+/// ## Params
+/// - [cases]: Planned harness cases.
+/// - [only_pat]: Optional `--only` filter.
+/// - [skip_pat]: Optional `--skip` filter.
+///
+/// ## Returns
+/// Selected subset of [cases] in original order.
+filter_planned_cases(
+  cases: [PlannedCase],
+  only_pat: Utf8String | #none,
+  skip_pat: Utf8String | #none,
+) -> [PlannedCase] {
+  loop i {
+    initial .out: [PlannedCase] = [];
+    while i < cases.len;
+    out' = match cases[i] {
+      #outOfBounds -> out,
+      c -> if case_selected(c.label, only_pat, skip_pat) then out.push(c) else out,
+    };
+  }.out
+}
+
+/// Tallies pass and fail counts over [cases] into a [TestSuiteReport].
+///
+/// Mirrors the final tally in `runner::run`.
+///
+/// ## Params
+/// - [cases]: Executed case outcomes.
+///
+/// ## Returns
+/// Populated [TestSuiteReport].
+tally_suite_report(cases: [TestCaseOutcome]) -> TestSuiteReport {
+  passed = loop i {
+    initial .acc = 0;
+    while i < cases.len;
+    inc = match cases[i] { #outOfBounds -> 0, c -> if c.passed then 1 else 0 };
+    acc' = acc + inc;
+  }.acc;
+  TestSuiteReport(passed:, failed: cases.len - passed, cases:)
+}
+
+/// Executes one test case with optional content-addressed verdict cache lookup and write-through.
+///
+/// Mirrors `runner::cached`.
+///
+/// ## Params
+/// - [cache]: Active verdict cache.
+/// - [key]: Optional content-addressed digest (`#none` for uncacheable cases).
+/// - [name]: Test case label.
+/// - [hits]: Running cache hit count.
+/// - [eval_fn]: Pure evaluator invoked on cache miss.
+///
+/// ## Returns
+/// `(updated_cache, updated_hits, outcome)`.
+run_cached_case(
+  cache: VerdictCache,
+  key: Digest | #none,
+  name: Utf8String,
+  hits: int,
+  eval_fn: () -> TestCaseOutcome,
+) -> (VerdictCache, int, TestCaseOutcome) {
+  cached_hit = match key { #none -> #none, k -> verdict_cache_read(cache, k) };
+  match cached_hit {
+    #none -> {
+      res = eval_fn();
+      next_cache = if res.passed {
+        match key { #none -> cache, k -> verdict_cache_write(cache, k, res.actual, res.expected) }
+      } else { cache };
+      (next_cache, hits, res)
+    },
+    pair -> {
+      (actual, expected) = pair;
+      (cache, hits + 1, TestCaseOutcome(name:, passed: true, actual:, expected:))
+    },
+  }
+}

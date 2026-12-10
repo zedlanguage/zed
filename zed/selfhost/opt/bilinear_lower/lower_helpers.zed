@@ -1,0 +1,413 @@
+//! Internal verification, digest, and bundle helpers for `opt.bilinear_lower.lower`.
+//!
+//! Mirrors: crates/zed-opt/src/bilinear_lower/lower.rs (private helper logic:
+//! `validate_approx_budget_ge_unit`, `build_strassen_winograd_entry_dag`, `certify_strassen_entry`,
+//! `digest_lower_decision`, `digest_schoolbook_decision`, `assemble_float_bundle`, and carrier pre-checks) so
+//! every `.zed` file stays well below the 500-LOC cap.
+//!
+//! ## Invariants
+//! - All framed BLAKE3 digests (`FLOAT_STRASSEN_DOMAIN`, `BILINEAR_LOWER_DOMAIN`) preserve exact live Rust
+//!   field ordering, `fptaylor_cert_digest`, `max_abs`/`max_rel` strings, and `ModRing` modulus hashing.
+//! - `@approx` budget validation enforces `format in {#fmtF32, #fmtF64}` and `budget >= u`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import num.rat.{Rat, rat_to_string};
+
+import opt.bilinear_lower.num_ext.{rat_cmp_z};
+
+import opt.bilinear_lower.strassen_rec.{check_recursive_budget, recursive_strassen_error_bounds};
+
+import opt.bilinear_lower.types.{
+  AlgebraicCarrier,
+  BilinearCertReport,
+  BilinearLowerError,
+  BilinearLoweringPolicy,
+  BilinearSchemeKind,
+  FloatStrassenCertBundle,
+  FloatStrassenSpec,
+  algebraic_carrier_tag,
+  bilinear_lower_domain,
+  bilinear_scheme_kind_tag,
+  float_strassen_domain,
+};
+
+import verify.fptaylor.{
+  ErrorBudget,
+  FpFormat,
+  FpTaylorCert,
+  FpTaylorDag,
+  OptRat,
+  RatInterval,
+  certify_fptaylor,
+  fp_format_unit_roundoff,
+  fp_node_new,
+  fp_taylor_dag_new,
+  fp_taylor_dag_push,
+  fptaylor_cert_digest,
+  verify_fptaylor_cert,
+  verify_fptaylor_dag,
+};
+
+import verify.fptaylor.model.{FpBinOp, FpInputOp};
+
+/// Validates that [format] is `#fmtF32` or `#fmtF64` and every [budget] component is $\ge u$.
+///
+/// Mirrors `validate_approx_budget_ge_unit`.
+///
+/// ## Params
+/// - [format]: Candidate `FpFormat`.
+/// - [budget]: Declared `ErrorBudget`.
+///
+/// ## Returns
+/// `#ok`, `#unsupportedFloatFormat`, or `#budgetBelowUnitRoundoff`.
+validate_approx_budget_ge_unit(format: FpFormat, budget: ErrorBudget) -> #ok | BilinearLowerError {
+  is_ieee = match format { #fmtF32 -> true, #fmtF64 -> true, _ -> false };
+  if !is_ieee { #unsupportedFloatFormat(format) } else {
+    u = fp_format_unit_roundoff(format);
+    ok = match budget {
+      #budgetAbs(a) -> rat_cmp_z(a, u) >= 0,
+      #budgetRel(r) -> rat_cmp_z(r, u) >= 0,
+      #budgetBoth(b) -> rat_cmp_z(b.abs_err, u) >= 0 && rat_cmp_z(b.rel_err, u) >= 0,
+    };
+    if !ok then #budgetBelowUnitRoundoff(format) else #ok
+  }
+}
+
+/// Constructs the exact topologically ordered `FpTaylorDag` for output entry [entry_idx] (`0..4`:
+/// `c00, c01, c10, c11`) of 2x2 Strassen–Winograd matrix multiplication in [format] over bounded intervals
+/// [a_dom] and [b_dom].
+///
+/// Mirrors `build_strassen_winograd_entry_dag` 1-to-1 with the 15-addition Winograd schedule.
+///
+/// ## Params
+/// - [entry_idx]: Output entry index (`0`, `1`, `2`, or `3`).
+/// - [format]: IEEE rounding format (`#fmtF32` or `#fmtF64`).
+/// - [a_dom]: Bounded rational domain enclosure for all 4 entries of `A`.
+/// - [b_dom]: Bounded rational domain enclosure for all 4 entries of `B`.
+///
+/// ## Returns
+/// Populated `FpTaylorDag` whose final node computes output entry `c_{entry_idx}`.
+build_strassen_dag_impl(
+  entry_idx: int,
+  format: FpFormat,
+  a_dom: RatInterval,
+  b_dom: RatInterval,
+) -> FpTaylorDag {
+  // Push inputs a0..a3 (indices 0..3) and b0..b3 (indices 4..7).
+  d0 = fp_taylor_dag_new();
+  r_a0 = fp_taylor_dag_push(d0, fp_node_new(#opInput(FpInputOp(index: 0, domain: a_dom)), format));
+  r_a1 = fp_taylor_dag_push(r_a0.dag, fp_node_new(#opInput(FpInputOp(index: 1, domain: a_dom)), format));
+  r_a2 = fp_taylor_dag_push(r_a1.dag, fp_node_new(#opInput(FpInputOp(index: 2, domain: a_dom)), format));
+  r_a3 = fp_taylor_dag_push(r_a2.dag, fp_node_new(#opInput(FpInputOp(index: 3, domain: a_dom)), format));
+  r_b0 = fp_taylor_dag_push(r_a3.dag, fp_node_new(#opInput(FpInputOp(index: 4, domain: b_dom)), format));
+  r_b1 = fp_taylor_dag_push(r_b0.dag, fp_node_new(#opInput(FpInputOp(index: 5, domain: b_dom)), format));
+  r_b2 = fp_taylor_dag_push(r_b1.dag, fp_node_new(#opInput(FpInputOp(index: 6, domain: b_dom)), format));
+  r_b3 = fp_taylor_dag_push(r_b2.dag, fp_node_new(#opInput(FpInputOp(index: 7, domain: b_dom)), format));
+  // Winograd 15-addition schedule (matching strassen_winograd_2x2_cert 1-to-1).
+  r_s1 = fp_taylor_dag_push(r_b3.dag, fp_node_new(#opAdd(FpBinOp(a: r_a2.id, b: r_a3.id)), format));
+  r_s2 = fp_taylor_dag_push(r_s1.dag, fp_node_new(#opSub(FpBinOp(a: r_s1.id, b: r_a0.id)), format));
+  r_s3 = fp_taylor_dag_push(r_s2.dag, fp_node_new(#opSub(FpBinOp(a: r_a0.id, b: r_a2.id)), format));
+  r_s4 = fp_taylor_dag_push(r_s3.dag, fp_node_new(#opSub(FpBinOp(a: r_a1.id, b: r_s2.id)), format));
+  r_t1 = fp_taylor_dag_push(r_s4.dag, fp_node_new(#opSub(FpBinOp(a: r_b1.id, b: r_b0.id)), format));
+  r_t2 = fp_taylor_dag_push(r_t1.dag, fp_node_new(#opSub(FpBinOp(a: r_b3.id, b: r_t1.id)), format));
+  r_t3 = fp_taylor_dag_push(r_t2.dag, fp_node_new(#opSub(FpBinOp(a: r_b3.id, b: r_b1.id)), format));
+  r_t4 = fp_taylor_dag_push(r_t3.dag, fp_node_new(#opSub(FpBinOp(a: r_t2.id, b: r_b2.id)), format));
+  r_p0 = fp_taylor_dag_push(r_t4.dag, fp_node_new(#opMul(FpBinOp(a: r_a0.id, b: r_b0.id)), format));
+  r_p1 = fp_taylor_dag_push(r_p0.dag, fp_node_new(#opMul(FpBinOp(a: r_a1.id, b: r_b2.id)), format));
+  r_p2 = fp_taylor_dag_push(r_p1.dag, fp_node_new(#opMul(FpBinOp(a: r_s1.id, b: r_t1.id)), format));
+  r_p3 = fp_taylor_dag_push(r_p2.dag, fp_node_new(#opMul(FpBinOp(a: r_s2.id, b: r_t2.id)), format));
+  r_p4 = fp_taylor_dag_push(r_p3.dag, fp_node_new(#opMul(FpBinOp(a: r_s3.id, b: r_t3.id)), format));
+  r_p5 = fp_taylor_dag_push(r_p4.dag, fp_node_new(#opMul(FpBinOp(a: r_s4.id, b: r_b3.id)), format));
+  r_p6 = fp_taylor_dag_push(r_p5.dag, fp_node_new(#opMul(FpBinOp(a: r_a3.id, b: r_t4.id)), format));
+  r_u2 = fp_taylor_dag_push(r_p6.dag, fp_node_new(#opAdd(FpBinOp(a: r_p0.id, b: r_p3.id)), format));
+  if entry_idx == 0 {
+    fp_taylor_dag_push(r_u2.dag, fp_node_new(#opAdd(FpBinOp(a: r_p0.id, b: r_p1.id)), format)).dag
+  } else if entry_idx == 1 {
+    r_u4 = fp_taylor_dag_push(r_u2.dag, fp_node_new(#opAdd(FpBinOp(a: r_u2.id, b: r_p2.id)), format));
+    fp_taylor_dag_push(r_u4.dag, fp_node_new(#opAdd(FpBinOp(a: r_u4.id, b: r_p5.id)), format)).dag
+  } else if entry_idx == 2 {
+    r_u3 = fp_taylor_dag_push(r_u2.dag, fp_node_new(#opAdd(FpBinOp(a: r_u2.id, b: r_p4.id)), format));
+    fp_taylor_dag_push(r_u3.dag, fp_node_new(#opSub(FpBinOp(a: r_u3.id, b: r_p6.id)), format)).dag
+  } else {
+    r_u3 = fp_taylor_dag_push(r_u2.dag, fp_node_new(#opAdd(FpBinOp(a: r_u2.id, b: r_p4.id)), format));
+    fp_taylor_dag_push(r_u3.dag, fp_node_new(#opAdd(FpBinOp(a: r_u3.id, b: r_p2.id)), format)).dag
+  }
+}
+
+/// Result of certifying a single 2x2 Strassen–Winograd output entry DAG.
+///
+/// ## Fields
+/// - [cert]: Sealed `FpTaylorCert` for the output entry.
+/// - [abs_err]: Proved absolute rounding error.
+/// - [rel_err]: Optional proved relative rounding error.
+struct StrassenEntryOut { cert: FpTaylorCert, abs_err: Rat, rel_err: OptRat }
+
+/// Tagged result for certifying one 2x2 Strassen entry DAG.
+///
+/// ## Variants
+/// - [#okEntry]: Certified [StrassenEntryOut].
+/// - [#errEntry]: Fail-closed `BilinearLowerError`.
+type StrassenEntryRes = #okEntry(StrassenEntryOut) | #errEntry(BilinearLowerError);
+
+/// Tagged result for float Strassen bundle verification.
+///
+/// ## Variants
+/// - [#okBundle]: Certified `FloatStrassenCertBundle`.
+/// - [#errBundle]: Fail-closed `BilinearLowerError`.
+type FloatBundleRes = #okBundle(FloatStrassenCertBundle) | #errBundle(BilinearLowerError);
+
+/// Tagged result for custom `BilinearCert` verification.
+///
+/// ## Variants
+/// - [#okCustomRep]: Certified `BilinearCertReport`.
+/// - [#errCustomRep]: Fail-closed `BilinearLowerError`.
+type CustomCertRes = #okCustomRep(BilinearCertReport) | #errCustomRep(BilinearLowerError);
+
+/// Builds, verifies, certifies, and replays one 2x2 Strassen–Winograd entry DAG (`0..4`).
+///
+/// Mirrors `certify_strassen_entry`.
+///
+/// ## Params
+/// - [entry_idx]: Entry index `0..4`.
+/// - [spec]: Float Strassen specification.
+///
+/// ## Returns
+/// [StrassenEntryRes] carrying [StrassenEntryOut] or `#fpTaylorVerification(err)`.
+certify_strassen_entry(entry_idx: int, spec: FloatStrassenSpec) -> StrassenEntryRes {
+  dag = build_strassen_dag_impl(entry_idx, spec.format, spec.a_domain, spec.b_domain);
+  match verify_fptaylor_dag(dag, spec.budget) {
+    #ok(rep) -> match certify_fptaylor(dag, spec.budget) {
+      #ok(cert) -> match verify_fptaylor_cert(dag, cert) {
+        #ok(_) -> #okEntry(
+          StrassenEntryOut(cert:, abs_err: rep.total_abs_error, rel_err: rep.total_rel_error),
+        ),
+        #err(e) -> #errEntry(#fpTaylorVerification(e)),
+      },
+      #err(e) -> #errEntry(#fpTaylorVerification(e)),
+    },
+    #err(e) -> #errEntry(#fpTaylorVerification(e)),
+  }
+}
+
+/// Combines two optional relative bounds, returning `#some(max(a, b))` iff both are present.
+///
+/// ## Params
+/// - [a]: Running `OptRat` maximum relative bound.
+/// - [b]: Next entry's `OptRat` relative bound.
+///
+/// ## Returns
+/// `#some(max(a, b))` if both are present, else `#none`.
+local merge_opt_rel(a: OptRat, b: OptRat) -> OptRat = match (a, b) {
+  (#some(va), #some(vb)) -> #some(if rat_cmp_z(vb, va) > 0 then vb else va),
+  _ -> #none,
+};
+
+/// Computes the canonical framed BLAKE3 digest for a `FloatStrassenCertBundle`.
+///
+/// Mirrors `FLOAT_STRASSEN_DOMAIN` hashing in live `verify_float_strassen_fptaylor_for_size`: hashes format,
+/// optional `(problem_size, crossover_n)`, `BilinearCert` digest, all 4 `fptaylor_cert_digest(c)` digests,
+/// `max_abs` string, and optional `max_rel` string.
+///
+/// ## Params
+/// - [spec]: Float Strassen specification.
+/// - [problem_size]: Matrix dimension $n$.
+/// - [crossover_n]: Configured Strassen crossover dimension.
+/// - [cert_digest]: Underlying `BilinearCert` digest.
+/// - [c0]: First entry cert (`c00`).
+/// - [c1]: Second entry cert (`c01`).
+/// - [c2]: Third entry cert (`c10`).
+/// - [c3]: Fourth entry cert (`c11`).
+/// - [max_abs]: Final proved maximum absolute rounding error.
+/// - [max_rel]: Optional final proved maximum relative rounding error.
+///
+/// ## Returns
+/// 32-byte canonical bundle `Digest`.
+local digest_float_bundle(
+  spec: FloatStrassenSpec,
+  problem_size: int,
+  crossover_n: int,
+  cert_digest: Digest,
+  c0: FpTaylorCert,
+  c1: FpTaylorCert,
+  c2: FpTaylorCert,
+  c3: FpTaylorCert,
+  max_abs: Rat,
+  max_rel: OptRat,
+) -> Digest {
+  is_f64 = match spec.format { #fmtF64 -> 1, _ -> 0 };
+  h0 = hasher_with_domain(float_strassen_domain()).write_u8(is_f64);
+  h1 = if problem_size > 2 { h0.write_u64(problem_size).write_u64(crossover_n) } else { h0 };
+  h2 = h1
+    .write_bytes(cert_digest.bytes)
+    .write_bytes(fptaylor_cert_digest(c0).bytes)
+    .write_bytes(fptaylor_cert_digest(c1).bytes)
+    .write_bytes(fptaylor_cert_digest(c2).bytes)
+    .write_bytes(fptaylor_cert_digest(c3).bytes)
+    .write_str(rat_to_string(max_abs));
+  h3 = match max_rel { #some(rel) -> h2.write_str(rat_to_string(rel)), #none -> h2 };
+  h3.finish
+}
+
+/// Finalizes the 4-entry `FPTaylor` certification bundle, applying recursive amplification if $n > 2$ before
+/// sealing the canonical bundle digest.
+///
+/// ## Params
+/// - [spec]: Float Strassen specification.
+/// - [problem_size]: Matrix dimension $n$.
+/// - [policy]: Active `BilinearLoweringPolicy`.
+/// - [cert_digest]: Verified 2x2 Strassen `BilinearCert` digest.
+/// - [e0]: Certified `c00` entry.
+/// - [e1]: Certified `c01` entry.
+/// - [e2]: Certified `c10` entry.
+/// - [e3]: Certified `c11` entry.
+///
+/// ## Returns
+/// Sealed `FloatStrassenCertBundle` or `BilinearLowerError`.
+assemble_float_bundle(
+  spec: FloatStrassenSpec,
+  problem_size: int,
+  policy: BilinearLoweringPolicy,
+  cert_digest: Digest,
+  e0: StrassenEntryOut,
+  e1: StrassenEntryOut,
+  e2: StrassenEntryOut,
+  e3: StrassenEntryOut,
+) -> FloatBundleRes {
+  a01 = if rat_cmp_z(e1.abs_err, e0.abs_err) > 0 then e1.abs_err else e0.abs_err;
+  a23 = if rat_cmp_z(e3.abs_err, e2.abs_err) > 0 then e3.abs_err else e2.abs_err;
+  base_abs = if rat_cmp_z(a23, a01) > 0 then a23 else a01;
+  base_rel = merge_opt_rel(merge_opt_rel(e0.rel_err, e1.rel_err), merge_opt_rel(e2.rel_err, e3.rel_err));
+  certs = [e0.cert, e1.cert, e2.cert, e3.cert];
+  if problem_size > 2 {
+    match recursive_strassen_error_bounds(spec, problem_size, policy.strassen_crossover_n, base_abs) {
+      #fpTaylorVerification(e) -> #errBundle(#fpTaylorVerification(e)),
+      rb -> match check_recursive_budget(spec, rb.total_abs, rb.total_rel) {
+        #ok -> {
+          bd = digest_float_bundle(
+            spec,
+            problem_size,
+            policy.strassen_crossover_n,
+            cert_digest,
+            e0.cert,
+            e1.cert,
+            e2.cert,
+            e3.cert,
+            rb.total_abs,
+            rb.total_rel,
+          );
+          #okBundle(
+            FloatStrassenCertBundle(
+              format: spec.format,
+              bilinear_cert_digest: cert_digest,
+              entry_certs: certs,
+              max_abs_error: rb.total_abs,
+              max_rel_error: rb.total_rel,
+              bundle_digest: bd,
+            ),
+          )
+        },
+        e -> #errBundle(e),
+      },
+    }
+  } else {
+    bd = digest_float_bundle(
+      spec,
+      problem_size,
+      policy.strassen_crossover_n,
+      cert_digest,
+      e0.cert,
+      e1.cert,
+      e2.cert,
+      e3.cert,
+      base_abs,
+      base_rel,
+    );
+    #okBundle(
+      FloatStrassenCertBundle(
+        format: spec.format,
+        bilinear_cert_digest: cert_digest,
+        entry_certs: certs,
+        max_abs_error: base_abs,
+        max_rel_error: base_rel,
+        bundle_digest: bd,
+      ),
+    )
+  }
+}
+
+/// Computes the canonical framed BLAKE3 digest for a `#lowerToScheme` decision, including `modulus` for
+/// `#modRing(modulus)`.
+///
+/// Mirrors `digest_lower_decision` byte-for-byte.
+///
+/// ## Params
+/// - [scheme]: Selected `BilinearSchemeKind`.
+/// - [carrier]: Target `AlgebraicCarrier`.
+/// - [problem_size]: Matrix or operand dimension $n$.
+/// - [cert_digest]: Verified `BilinearCert` digest.
+/// - [has_bundle]: `true` when [bundle_digest] is present (`@approx` float Strassen).
+/// - [bundle_digest]: Float Strassen bundle digest (ignored when `!has_bundle`).
+///
+/// ## Returns
+/// 32-byte canonical decision `Digest`.
+digest_lower_decision(
+  scheme: BilinearSchemeKind,
+  carrier: AlgebraicCarrier,
+  problem_size: int,
+  cert_digest: Digest,
+  has_bundle: bool,
+  bundle_digest: Digest,
+) -> Digest {
+  h0 = hasher_with_domain(bilinear_lower_domain()).write_bytes(
+    [1, bilinear_scheme_kind_tag(scheme), algebraic_carrier_tag(carrier)],
+  );
+  h1 = match carrier { #modRing(modulus) -> h0.write_u64(modulus), _ -> h0 };
+  h2 = h1.write_u64(problem_size).write_bytes(cert_digest.bytes);
+  h3 = if has_bundle { h2.write_u8(1).write_bytes(bundle_digest.bytes) } else { h2.write_u8(0) };
+  h3.finish
+}
+
+/// Computes the canonical framed BLAKE3 digest for a `#keepSchoolbook` decision.
+///
+/// Mirrors `digest_schoolbook_decision` byte-for-byte.
+///
+/// ## Params
+/// - [problem_size]: Matrix dimension $n$.
+/// - [crossover_n]: Configured `@equivalent` crossover dimension.
+///
+/// ## Returns
+/// 32-byte canonical decision `Digest`.
+digest_schoolbook_decision(problem_size: int, crossover_n: int) -> Digest = hasher_with_domain(
+  bilinear_lower_domain(),
+)
+  .write_u8(2)
+  .write_u64(problem_size)
+  .write_u64(crossover_n).finish;
+
+/// Validates pre-crossover carrier and `@approx` guards for `verify_and_lower_bilinear`.
+///
+/// ## Params
+/// - [scheme]: Requested `BilinearSchemeKind`.
+/// - [carrier]: Target `AlgebraicCarrier`.
+/// - [policy]: Active `BilinearLoweringPolicy`.
+///
+/// ## Returns
+/// `#ok` or fail-closed `BilinearLowerError`.
+validate_carrier_precheck(
+  scheme: BilinearSchemeKind,
+  carrier: AlgebraicCarrier,
+  policy: BilinearLoweringPolicy,
+) -> #ok | BilinearLowerError = match carrier {
+  #strictIeeeF64 -> #strictFloatForbidden(scheme),
+  #strictIeeeF32 -> #strictFloatForbidden(scheme),
+  #approxFloat(spec) -> {
+    is_strassen = match scheme { #strassenWinograd2x2 -> true, _ -> false };
+    if !is_strassen { #approxFloatUnsupportedScheme(scheme) } else if policy.is_cryptosafe {
+      #cryptosafeApproxForbidden
+    } else { validate_approx_budget_ge_unit(spec.format, spec.budget) }
+  },
+  _ -> #ok,
+};

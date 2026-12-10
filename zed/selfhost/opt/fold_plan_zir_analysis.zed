@@ -1,0 +1,285 @@
+//! Module-wide semantic value use-count and region purity analyses backing `opt.fold_plan_zir`.
+//!
+//! Mirrors: crates/zed-opt/src/fold_plan_zir.rs (`use_counts`, `compute_region_purity`, and
+//! `record_executed_children`), factored into a clean submodule so every file stays well below 500 LOC and
+//! every function runs in strict $O(V + E)$ time without recursion.
+//!
+//! ## Invariants
+//! - [zir_use_counts] skips `NodeKind::Return` inputs because ZIR validation duplicates region results there.
+//! - [zir_compute_region_purity] propagates impurity transitively upwards from every executed child region
+//!   (`Gamma`, `Theta`, `ElseHandle`, and direct `Apply`) via an iterative worklist over CSR reverse edges.
+
+import ds.graph.{
+  DiGraphBuilder,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.id.{fill_bools, fill_ints, node_id, set_bool, set_int};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{ElseArm, NodeKind, id_span_empty};
+
+/// Fallback `Node` returned on unreachable bounds guards.
+local empty_node() -> Node = Node(
+  region: -1,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Fallback `Region` returned on unreachable bounds guards.
+local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Fallback `FuncDef` returned on unreachable bounds guards.
+local empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+
+/// Extracts the input `ValueId` slice of [nid] in [m], or `[]` if out of bounds.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Slice of input `ValueId`s.
+local node_in_slice(m: ZirModule, nid: int) -> [int] = match zir_node_inputs(m, nid) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Extracts the output `ValueId` slice of [nid] in [m], or `[]` if out of bounds.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Slice of output `ValueId`s.
+local node_out_slice(m: ZirModule, nid: int) -> [int] = match zir_node_outputs(m, nid) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Increments [counts] at index [vid] when in bounds with linear `RC=1` array update.
+///
+/// ## Params
+/// - [counts]: Dense per-value use counter array.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Updated counter array.
+local bump_count(counts: [int], vid: int) -> [int] = if vid >= 0 && vid < counts.len {
+  set_int(counts, vid, get_int(counts, vid, 0) + 1)
+} else { counts };
+
+/// Counts every semantic use of every value across node inputs, `LoadParam` reads, and region results in
+/// $O(V + E)$ time (`use_counts`).
+///
+/// ## Params
+/// - [m]: Validated `ZirModule`.
+///
+/// ## Returns
+/// Dense array of semantic use counts indexed by `ValueId`.
+zir_use_counts(m: ZirModule) -> [int] {
+  nvals = m.values.len;
+  // Pass 1: tally non-Return node inputs and LoadParam parameter reads.
+  c1 = loop nid {
+    initial cnt = fill_ints(nvals, 0);
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> empty_node();
+    cnt' = match nd.kind {
+      #returnNode -> cnt,
+      #loadParam(index) -> {
+        reg = m.regions[nd.region] else #outOfBounds -> empty_region();
+        bump_count(cnt, get_int(reg.params, index, -1))
+      },
+      _ -> {
+        ins = node_in_slice(m, nid);
+        loop j {
+          initial c = cnt;
+          while j < ins.len;
+          c' = bump_count(c, get_int(ins, j, -1));
+          c
+        }
+      },
+    };
+    cnt
+  };
+  // Pass 2: tally every region result value as a live semantic use.
+  loop rid {
+    initial cnt = c1;
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> empty_region();
+    cnt' = loop j {
+      initial c = cnt;
+      while j < reg.results.len;
+      c' = bump_count(c, get_int(reg.results, j, -1));
+      c
+    };
+    cnt
+  }
+}
+
+/// Appends reverse edge `(child -> parent)` to [g] if [child] is a valid `RegionId` in [m].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [g]: Reverse-dependency `DiGraphBuilder`.
+/// - [child]: Candidate child `RegionId`.
+/// - [parent]: Enclosing `RegionId`.
+///
+/// ## Returns
+/// Updated `DiGraphBuilder`.
+local link_region_edge(m: ZirModule, g: DiGraphBuilder, child: int, parent: int) -> DiGraphBuilder = if child
+  >= 0
+  && child < m.regions.len then digraph_builder_add_edge(g, node_id(child), node_id(parent)) else g;
+
+/// Appends reverse edges `(child_region -> parent_region)` for directly executed child regions of [kind]
+/// (`record_executed_children`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [parent]: Enclosing `RegionId`.
+/// - [kind]: Node's `NodeKind`.
+/// - [g]: Reverse-dependency `DiGraphBuilder` (`child -> parent`).
+///
+/// ## Returns
+/// Updated `DiGraphBuilder`.
+local record_executed_children(
+  m: ZirModule,
+  parent: int,
+  kind: NodeKind,
+  g: DiGraphBuilder,
+) -> DiGraphBuilder = match kind {
+  #gamma(branches) -> loop i {
+    initial acc = g;
+    while i < branches.len;
+    child = get_int(m.region_pool, branches.start + i, -1);
+    acc' = link_region_edge(m, acc, child, parent);
+    acc
+  },
+  #theta(body) -> link_region_edge(m, g, body, parent),
+  #elseHandle(body, arms, default_arm) -> {
+    g1 = link_region_edge(m, g, body, parent);
+    def_arm = ElseArm(atom: sym_id(0), handler: -1);
+    g2 = loop i {
+      initial acc = g1;
+      while i < arms.len;
+      arm = m.else_arm_pool[arms.start + i] else #outOfBounds -> def_arm;
+      acc' = link_region_edge(m, acc, arm.handler, parent);
+      acc
+    };
+    match default_arm { #none -> g2, #some(def_reg) -> link_region_edge(m, g2, def_reg, parent) }
+  },
+  #apply(target) -> match target {
+    #direct(fid) -> if fid >= 0 && fid < m.funcs.len {
+      fdef = m.funcs[fid] else #outOfBounds -> empty_func();
+      link_region_edge(m, g, fdef.body, parent)
+    } else { g },
+    #indirect -> g,
+  },
+  _ -> g,
+};
+
+/// Checks whether [nd] at index [nid] directly taints its enclosing region as impure (`PortCall`, indirect
+/// `Apply`, or any non-`#pure` output edge).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Node index in `m.nodes`.
+/// - [nd]: Candidate `Node`.
+///
+/// ## Returns
+/// `true` iff [nd] directly taints its region.
+local node_is_directly_impure(m: ZirModule, nid: int, nd: Node) -> bool {
+  kind_impure = match nd.kind {
+    #portCall(_, _) -> true,
+    #apply(target) -> match target { #indirect -> true, #direct(_) -> false },
+    _ -> false,
+  };
+  if kind_impure { true } else {
+    outs = node_out_slice(m, nid);
+    loop i {
+      initial imp = false;
+      while i < outs.len && !imp;
+      vid = get_int(outs, i, -1);
+      is_impure = match zir_edge_fact(m, vid) {
+        #none -> false,
+        #some(ef) -> match ef.purity { #pure -> false, _ -> true },
+      };
+      if is_impure {
+        imp' = true;
+      };
+      imp
+    }
+  }
+}
+
+/// Computes per-region purity (`true` iff no `PortCall`, indirect `Apply`, or non-pure output occurs inside
+/// the region or any transitively executed child region) in $O(V + E)$ time (`compute_region_purity`).
+///
+/// ## Params
+/// - [m]: Validated `ZirModule`.
+///
+/// ## Returns
+/// Boolean array indexed by `RegionId`.
+zir_compute_region_purity(m: ZirModule) -> [bool] {
+  n = m.regions.len;
+  // Pass 1: seed directly impure regions and accumulate reverse child->parent edges.
+  scan = loop nid {
+    initial pure = fill_bools(n, true);
+    initial rev_g = digraph_builder_with_nodes(n);
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> empty_node();
+    r_idx = nd.region;
+    if r_idx >= 0 && r_idx < n {
+      if node_is_directly_impure(m, nid, nd) {
+        pure' = set_bool(pure, r_idx, false);
+      };
+      rev_g' = record_executed_children(m, r_idx, nd.kind, rev_g);
+    };
+    { pure:, rev_g: }
+  };
+  csr = digraph_builder_build(scan.rev_g);
+  // Pass 2: iterative worklist propagation of impurity upwards to parent regions.
+  init_stack = loop r {
+    initial st: [int] = [];
+    while r < n;
+    if !get_bool(scan.pure, r, true) {
+      st' = st.push(r);
+    };
+    st
+  };
+  empty_st: [int] = [];
+  loop {
+    initial pure = scan.pure;
+    initial stack = init_stack;
+    while stack.len > 0;
+    (rest, cur) = stack.pop() else #empty -> (empty_st, -1);
+    pars = digraph_successors(csr, node_id(cur));
+    step = loop e {
+      initial p = pure;
+      initial st = rest;
+      while e < pars.len;
+      par_nd = pars[e] else #outOfBounds -> node_id(-1);
+      par = par_nd.raw;
+      if par >= 0 && par < n && get_bool(p, par, false) {
+        p' = set_bool(p, par, false);
+        st' = st.push(par);
+      };
+      { p:, st: }
+    };
+    pure' = step.p;
+    stack' = step.st;
+    pure
+  }
+}

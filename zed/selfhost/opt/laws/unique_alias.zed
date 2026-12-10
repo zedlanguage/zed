@@ -1,0 +1,28 @@
+//! Execution-order-aware `AliasClass::Unique` conflict detector and downgrade pass.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/prune.rs (`downgrade_shared_container_aliases`), delegating directly to
+//! `verify.fuse_check.unique_alias` over live `ZirModule`.
+
+import verify.fuse_check.unique_alias;
+
+import zir.ir.{ZirModule};
+
+/// Returns every `AliasClass::Unique` `ValueId` whose live uses conflict in `O(V + E)` time.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Array of conflicting `ValueId`s.
+find_multi_use_unique_values(m: ZirModule) -> [int] = unique_alias.find_multi_use_unique_values(m);
+
+/// Downgrades any conflicting `AliasClass::Unique` edge in [m] to `#shared`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Updated `ZirModule` with conflicting unique container aliases downgraded.
+downgrade_shared_container_aliases(
+  m: ZirModule,
+) -> ZirModule = unique_alias.downgrade_shared_container_aliases(m);

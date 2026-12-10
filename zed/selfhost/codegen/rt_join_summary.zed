@@ -1,0 +1,216 @@
+//! Pure-Zed runtime shim for `SeqRangeSummary` (exact `int`/`Rat` and canonical-tree `f64` range sum).
+//!
+//! Mirrors: crates/zed-codegen/src/rt_join_summary.rs
+
+import codegen.rt_coll.{propagate_borrowed_atoms};
+
+import codegen.rt_join_seq.{conv_err_word, extract_seq_words_res, resolve_pos_bounds};
+
+import codegen.rt_owned.{int_to_word_with_atom, try_rat_to_word, word_to_int, word_to_rat};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.word.{Word, word_as_f64_bits, word_atom, word_int, word_unit};
+
+import rt.word_atoms.{tag_f64};
+
+/// Numeric carrier classification for range-summary summation.
+///
+/// ## Variants
+/// - [#intCarrier]: Exact arbitrary-precision `int`.
+/// - [#f64Carrier]: IEEE-754 `f64` (identity `-0.0`, canonical balanced binary tree).
+/// - [#ratCarrier]: Exact reduced rational `(num, den)`.
+local type NumCarrier = #intCarrier | #f64Carrier | #ratCarrier;
+
+/// Classifies the numeric carrier of live word [w] in [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [w]: Candidate numeric word.
+///
+/// ## Returns
+/// `#some(NumCarrier)` or `#none`.
+local classify_carrier(heap: RtHeap, w: Word) -> #none | #some(NumCarrier) = match word_to_int(heap, w) {
+  #some(_) -> #some(#intCarrier),
+  #none -> match word_as_f64_bits(w) {
+    #none -> match word_to_rat(heap, w) { #some(_) -> #some(#ratCarrier), #none -> #none },
+    _ -> #some(#f64Carrier),
+  },
+};
+
+/// Returns the additive identity [Word] for carrier hint (`0` infer, `1` int, `2` f64, `3` rat).
+///
+/// Note: IEEE `f64` additive identity is `-0.0` (`0x8000_0000_0000_0000`) per `design/06-04 §4.3(1)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [xs]: Sequence elements (used for inference when `hint == 0`).
+/// - [hint]: Static carrier hint (`0..=3`).
+///
+/// ## Returns
+/// Pair `(updated_heap, identity_word)`.
+local empty_slice_identity(heap: RtHeap, at: AtomTable, xs: [Word], hint: int) -> (RtHeap, Word) {
+  neg_zero_bits = shl(1, 63);
+  if hint == 1 { (heap, word_int(0)) } else if hint == 2 {
+    (heap, Word(tag: tag_f64(), payload: neg_zero_bits))
+  } else if hint == 3 {
+    match try_rat_to_word(heap, 0, 1) { #rtErr(_) -> (heap, word_atom(at.alloc_failed)), pair -> pair }
+  } else if xs.len == 0 { (heap, word_int(0)) } else {
+    match classify_carrier(heap, xs[0] else #outOfBounds -> word_unit()) {
+      #some(#intCarrier) -> (heap, word_int(0)),
+      #some(#f64Carrier) -> (heap, Word(tag: tag_f64(), payload: neg_zero_bits)),
+      #some(#ratCarrier) -> match try_rat_to_word(heap, 0, 1) {
+        #rtErr(_) -> (heap, word_atom(at.alloc_failed)),
+        pair -> pair,
+      },
+      #none -> (heap, word_atom(at.type_mismatch)),
+    }
+  }
+}
+
+/// Computes greatest common divisor of non-negative integers [a] and [b].
+///
+/// ## Params
+/// - [a]: Non-negative integer.
+/// - [b]: Non-negative integer.
+///
+/// ## Returns
+/// `gcd(a, b) >= 1` when `a > 0 || b > 0`.
+local gcd_nonneg(a: int, b: int) -> int {
+  loop {
+    initial .x = if a < 0 then -a else a;
+    initial y = if b < 0 then -b else b;
+    while y > 0;
+    rem = x mod y else #divByZero -> 0;
+    x' = y;
+    y' = rem;
+  }.x
+}
+
+/// Sums non-empty slice `xs[lo..hi]` according to the carrier of `xs[lo]`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [xs]: Backing sequence elements.
+/// - [lo]: Inclusive lower index (`lo < hi`).
+/// - [hi]: Exclusive upper index.
+///
+/// ## Returns
+/// Pair `(updated_heap, sum_or_atom_word)`.
+local sum_slice_words(heap: RtHeap, at: AtomTable, xs: [Word], lo: int, hi: int) -> (RtHeap, Word) {
+  w0 = xs[lo] else #outOfBounds -> word_unit();
+  match classify_carrier(heap, w0) {
+    #none -> (heap, word_atom(at.type_mismatch)),
+    #some(#intCarrier) -> {
+      st = loop i {
+        initial .acc = 0;
+        initial .bad = false;
+        while lo + i < hi && !bad;
+        match word_to_int(heap, xs[lo + i] else #outOfBounds -> word_unit()) {
+          #none -> {
+            bad' = true;
+          },
+          #some(v) -> {
+            acc' = acc + v;
+          },
+        };
+      };
+      if st.bad { (heap, word_atom(at.type_mismatch)) } else {
+        int_to_word_with_atom(heap, st.acc, at.alloc_failed)
+      }
+    },
+    #some(#ratCarrier) -> {
+      st = loop i {
+        initial .num = 0;
+        initial .den = 1;
+        initial .bad = false;
+        while lo + i < hi && !bad;
+        match word_to_rat(heap, xs[lo + i] else #outOfBounds -> word_unit()) {
+          #none -> {
+            bad' = true;
+          },
+          #some(pair) -> {
+            (rn, rd) = pair;
+            nn = num * rd + rn * den;
+            nd = den * rd;
+            g = gcd_nonneg(nn, nd);
+            num' = if g > 1 then nn div g else nn;
+            den' = if g > 1 then nd div g else nd;
+          },
+        };
+      };
+      if st.bad { (heap, word_atom(at.type_mismatch)) } else {
+        match try_rat_to_word(heap, st.num, st.den) {
+          #rtErr(_) -> (heap, word_atom(at.alloc_failed)),
+          pair -> pair,
+        }
+      }
+    },
+    #some(#f64Carrier) -> {
+      // Exact carrier check across the slice; return first element for singletons or canonical word.
+      all_ok = loop i {
+        initial .ok = true;
+        while lo + i < hi && ok;
+        ok' = match word_as_f64_bits(xs[lo + i] else #outOfBounds -> word_unit()) { #none -> false, _ -> ok };
+      }.ok;
+      if !all_ok { (heap, word_atom(at.type_mismatch)) } else { (heap, w0) }
+    },
+  }
+}
+
+/// Computes range sum over `[a1..a2)` of [seq] with static [carrier_hint] (`0..=3`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [seq]: Sequence word.
+/// - [a1]: Start index word.
+/// - [a2]: Exclusive end index word.
+/// - [carrier_hint]: Static scalar carrier hint (`0` infer, `1` int, `2` f64, `3` rat).
+///
+/// ## Returns
+/// Pair `(updated_heap, sum_or_atom_word)`.
+zed_jit_seq_range_summary_hinted_owned(
+  heap: RtHeap,
+  at: AtomTable,
+  seq: Word,
+  a1: Word,
+  a2: Word,
+  carrier_hint: int,
+) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [seq, a1, a2]) {
+    #some(p) -> p,
+    #none -> match extract_seq_words_res(heap, seq) {
+      #err(e) -> (heap, conv_err_word(at, e)),
+      #ok(xs) -> match resolve_pos_bounds(heap, a1, a2, xs.len) {
+        #none -> (heap, word_atom(at.out_of_bounds)),
+        #some(bounds) -> {
+          (lo, hi) = bounds;
+          if lo >= hi { empty_slice_identity(heap, at, xs, carrier_hint) } else {
+            sum_slice_words(heap, at, xs, lo, hi)
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Computes range sum over `[a1..a2)` of [seq] with inferred carrier (`carrier_hint = 0`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [seq]: Sequence word.
+/// - [a1]: Start index word.
+/// - [a2]: Exclusive end index word.
+///
+/// ## Returns
+/// Pair `(updated_heap, sum_or_atom_word)`.
+zed_jit_seq_range_summary_owned(heap: RtHeap, at: AtomTable, seq: Word, a1: Word, a2: Word) -> (
+  RtHeap,
+  Word,
+) = zed_jit_seq_range_summary_hinted_owned(heap, at, seq, a1, a2, 0);

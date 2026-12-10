@@ -1,0 +1,225 @@
+//! Iterative stack-based RFC-8259 JSON document parser backing `zedc.lsp_json`.
+//!
+//! Mirrors: crates/zedc/src/lsp_json.rs (`JsonReader::parse_value`, `unwind_frames`, and `parse_json`).
+
+import syntax.lexer.scanner.{bytes_text};
+
+import zedc.lsp_json_lex.{JsonArena, JsonDoc, JsonNode, parse_json_number, parse_json_string, skip_json_ws};
+
+/// Open container frame pushed onto the iterative JSON parser stack.
+local type ParseFrame = #fArr([int]) | #fObj(Map(Utf8String, int), Utf8String);
+
+/// Parses an object `"key":` prefix starting at [pos].
+local parse_obj_key(bs: Bytes, pos: int) -> #ok((Utf8String, int)) | #err(Utf8String) {
+  p0 = skip_json_ws(bs, pos);
+  match parse_json_string(bs, p0) {
+    #err(e) -> #err(e),
+    #ok(kp) -> {
+      (key, p1) = kp;
+      p2 = skip_json_ws(bs, p1);
+      if p2 < bs.len && (bs[p2] else #outOfBounds -> 0) == 58 { #ok((key, p2 + 1)) } else {
+        #err("expected ':' after object key")
+      }
+    },
+  }
+}
+
+/// Matches an exact ASCII keyword (`true`, `false`, `null`) at [pos].
+local match_json_kw(bs: Bytes, pos: int, kw: Utf8String) -> bool {
+  kn = kw.byte_len;
+  pos + kn <= bs.len && bytes_text(bs, pos, pos + kn) == kw
+}
+
+/// Unwinds completed JSON container frames after parsing child node [val_in].
+local unwind_json_frames(
+  bs: Bytes,
+  pos_in: int,
+  nodes_in: [JsonNode],
+  stack_in: [ParseFrame],
+  val_in: int,
+) -> #ok((int, [JsonNode], [ParseFrame], int | #none)) | #err(Utf8String) {
+  st = loop {
+    initial .pos = pos_in;
+    initial .nodes = nodes_in;
+    initial .stack = stack_in;
+    initial .val = val_in;
+    initial .done_root: int | #none = #none;
+    initial .stop = false;
+    initial .err: Utf8String | #none = #none;
+    while !stop;
+    match stack.pop() {
+      #empty -> {
+        done_root' = val;
+        stop' = true;
+      },
+      (rest, frame) -> {
+        p = skip_json_ws(bs, pos);
+        b = if p < bs.len then (bs[p] else #outOfBounds -> 0) else -1;
+        match frame {
+          #fArr(items) -> {
+            items1 = items.push(val);
+            if b == 44 {
+              pos' = p + 1;
+              stack' = rest.push(#fArr(items1));
+              stop' = true;
+            } else if b == 93 {
+              nid = nodes.len;
+              nodes' = nodes.push(#jArr(items1));
+              pos' = p + 1;
+              stack' = rest;
+              val' = nid;
+            } else {
+              err' = "expected ',' or ']' in array";
+              stop' = true;
+            };
+          },
+          #fObj(tbl, key) -> {
+            tbl1 = tbl.set(key, val);
+            if b == 44 {
+              match parse_obj_key(bs, p + 1) {
+                #err(e) -> {
+                  err' = e;
+                  stop' = true;
+                },
+                #ok(kp) -> {
+                  (nkey, p2) = kp;
+                  pos' = p2;
+                  stack' = rest.push(#fObj(tbl1, nkey));
+                  stop' = true;
+                },
+              };
+            } else if b == 125 {
+              nid = nodes.len;
+              nodes' = nodes.push(#jObj(tbl1));
+              pos' = p + 1;
+              stack' = rest;
+              val' = nid;
+            } else {
+              err' = "expected ',' or '}' in object";
+              stop' = true;
+            };
+          },
+        };
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.pos, st.nodes, st.stack, st.done_root)), e -> #err(e) }
+}
+
+/// Parses a single scalar JSON token at [p].
+local parse_json_scalar(bs: Bytes, p: int) -> #ok((JsonNode, int)) | #err(Utf8String) {
+  b = bs[p] else #outOfBounds -> -1;
+  if b == 34 {
+    match parse_json_string(bs, p) {
+      #err(e) -> #err(e),
+      #ok(sp) -> {
+        (s, p2) = sp;
+        #ok((#jStr(s), p2))
+      },
+    }
+  } else if b == 116 {
+    if match_json_kw(bs, p, "true") then #ok((#jBool(true), p + 4)) else #err("unexpected keyword")
+  } else if b == 102 {
+    if match_json_kw(bs, p, "false") then #ok((#jBool(false), p + 5)) else #err("unexpected keyword")
+  } else if b == 110 {
+    if match_json_kw(bs, p, "null") then #ok((#jNull, p + 4)) else #err("unexpected keyword")
+  } else if b == 45 || b >= 48 && b <= 57 {
+    match parse_json_number(bs, p) {
+      #err(e) -> #err(e),
+      #ok(np) -> {
+        (num, p2) = np;
+        #ok((#jNum(num), p2))
+      },
+    }
+  } else { #err("unexpected json token") }
+}
+
+/// Advances one step of the iterative JSON value parser at non-whitespace offset [p].
+local parse_json_step(bs: Bytes, p: int, nodes: [JsonNode], stack: [ParseFrame]) -> #ok(
+  (int, [JsonNode], [ParseFrame], int | #none),
+)
+  | #err(Utf8String) {
+  n = bs.len;
+  b = bs[p] else #outOfBounds -> -1;
+  if b == 123 {
+    p1 = skip_json_ws(bs, p + 1);
+    if p1 < n && (bs[p1] else #outOfBounds -> 0) == 125 {
+      unwind_json_frames(bs, p1 + 1, nodes.push(#jObj(Map())), stack, nodes.len)
+    } else {
+      match parse_obj_key(bs, p1) {
+        #err(e) -> #err(e),
+        #ok(kp) -> {
+          (key, p2) = kp;
+          #ok((p2, nodes, stack.push(#fObj(Map(), key)), #none))
+        },
+      }
+    }
+  } else if b == 91 {
+    p1 = skip_json_ws(bs, p + 1);
+    if p1 < n && (bs[p1] else #outOfBounds -> 0) == 93 {
+      unwind_json_frames(bs, p1 + 1, nodes.push(#jArr([])), stack, nodes.len)
+    } else { #ok((p1, nodes, stack.push(#fArr([])), #none)) }
+  } else {
+    match parse_json_scalar(bs, p) {
+      #err(e) -> #err(e),
+      #ok(sp) -> {
+        (node, p2) = sp;
+        unwind_json_frames(bs, p2, nodes.push(node), stack, nodes.len)
+      },
+    }
+  }
+}
+
+/// Parses a complete RFC-8259 JSON document iteratively in `O(n)` time.
+///
+/// Mirrors `parse_json`.
+///
+/// ## Params
+/// - [src]: Complete JSON text.
+///
+/// ## Returns
+/// `#ok(JsonDoc)` on valid JSON, or `#err(reason)`.
+parse_json(src: Utf8String) -> #ok(JsonDoc) | #err(Utf8String) {
+  bs = src.bytes();
+  n = bs.len;
+  st = loop {
+    initial .pos = 0;
+    initial .nodes: [JsonNode] = [];
+    initial .stack: [ParseFrame] = [];
+    initial .root: int | #none = #none;
+    initial .err: Utf8String | #none = #none;
+    initial .done = false;
+    while !done;
+    p = skip_json_ws(bs, pos);
+    if p >= n {
+      err' = "unexpected end of json";
+      done' = true;
+    } else {
+      match parse_json_step(bs, p, nodes, stack) {
+        #err(e) -> {
+          err' = e;
+          done' = true;
+        },
+        #ok(u) -> {
+          (up, un, us, ur) = u;
+          pos' = up;
+          nodes' = un;
+          stack' = us;
+          (root', done') = match ur { #none -> (root, done), rid -> (rid, true) };
+        },
+      };
+    };
+  };
+  match st.err {
+    #none -> match st.root {
+      #none -> #err("unexpected end of json"),
+      rid -> {
+        end_pos = skip_json_ws(bs, st.pos);
+        if end_pos != n { #err("trailing tokens after json value") } else {
+          #ok(JsonDoc(arena: JsonArena(nodes: st.nodes), root: rid))
+        }
+      },
+    },
+    e -> #err(e),
+  }
+}

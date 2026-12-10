@@ -1,0 +1,228 @@
+//! Exported C `main(argc, argv) -> i32` shim and `.rodata` `AotCliSpec` grant-table emission.
+//!
+//! Mirrors: crates/zed-codegen/src/obj_emit_main.rs
+
+import codegen.rt_cli.{AotCliSpec, aot_cli_spec_to_le_bytes, decode_grant_table, scalar_port_caps};
+
+import codegen.s2_core.bits.{int_str, u32_max};
+
+import codegen.s2_core.clif.{
+  ClifModule,
+  clif_emit,
+  clif_func_new,
+  clif_module_add_func,
+  clif_module_add_rodata,
+};
+
+import codegen.s2_core.error.{CodegenError};
+
+import codegen.s2_core.port_caps.{PortCaps, ProcGrant, port_caps_eq};
+
+import intern.interner.{StringInterner, interner_get};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_func_params};
+
+/// Encodes scalar [PortCaps] flags into the compact C-ABI bitmask passed to `zed_aot_run`.
+encode_port_caps(caps: PortCaps) -> int {
+  b0 = if caps.stdin then 1 else 0;
+  b1 = if caps.stdout then 2 else 0;
+  b2 = if caps.stderr then 4 else 0;
+  b3 = if caps.clock then 8 else 0;
+  b4 = if caps.log then 16 else 0;
+  bitOr(bitOr(b0, b1), bitOr(bitOr(b2, b3), b4))
+}
+
+/// Decodes a C-ABI capability bitmask produced by [encode_port_caps] back into [PortCaps].
+decode_port_caps(bits: int) -> PortCaps = scalar_port_caps(bits);
+
+/// Builds an [AotCliSpec] when [entry_fid] takes 1 parameter (`main(m: MainArgs)`), else `#none`.
+build_aot_cli_spec(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  entry_fid: FuncId,
+  names: #none | #some(StringInterner),
+) -> #none | #some(AotCliSpec) {
+  if entry_fid < 0 || entry_fid >= zir.funcs.len { #none } else {
+    body = match zir.funcs[entry_fid] { #outOfBounds -> -1, f -> f.body };
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    reg = zir.regions[body] else #outOfBounds -> def_reg;
+    if reg.params.len != 1 { #none } else {
+      fparams = rc_plan_func_params(rc, entry_fid);
+      p0_own = if fparams.len > 0 && (fparams[0] else #outOfBounds -> #borrowed) == #owned then 1 else 0;
+      absent = u32_max();
+      lookup = (nm: Utf8String) -> match names {
+        #none -> absent,
+        #some(it) -> match interner_get(it, nm) { #none -> absent, s -> s.raw },
+      };
+      #some(
+        AotCliSpec(
+          entry_arity: 1,
+          param0_owned: p0_own,
+          args_sym: lookup("args"),
+          env_sym: lookup("env"),
+          stderr_sym: lookup("stderr"),
+          stdin_sym: lookup("stdin"),
+          stdout_sym: lookup("stdout"),
+          reserved: 0,
+        ),
+      )
+    }
+  }
+}
+
+/// Appends a non-empty NUL-free UTF-8 string plus trailing `0` byte onto [dst].
+local append_grant_string(dst: [int], value: Utf8String) -> #ok([int]) | #err(CodegenError) {
+  if value.byte_len == 0 { #err(#unencodableCaps) } else {
+    st = loop i {
+      initial .out = dst;
+      initial .bad = false;
+      while i < value.byte_len && !bad;
+      b = value.byte_at(i) else #outOfBounds -> 0;
+      if b == 0 {
+        bad' = true;
+      } else {
+        out' = out.push(b);
+      };
+    };
+    if st.bad then #err(#unencodableCaps) else #ok(st.out.push(0))
+  }
+}
+
+/// Encodes tagged read/write/env/proc grant strings and round-trip verifies against `decode_grant_table`.
+encode_grant_table(caps: PortCaps) -> #ok([int]) | #err(CodegenError) {
+  match append_tagged_list([], 114, caps.read_paths) {
+    #err(e) -> #err(e),
+    #ok(b1) -> match append_tagged_list(b1, 119, caps.write_paths) {
+      #err(e) -> #err(e),
+      #ok(b2) -> match append_tagged_list(b2, 101, caps.env_vars) {
+        #err(e) -> #err(e),
+        #ok(b3) -> match append_proc_grants(b3, caps.proc_spawn) {
+          #err(e) -> #err(e),
+          #ok(bytes) -> {
+            base = scalar_port_caps(encode_port_caps(caps));
+            match decode_grant_table(base, bytes) {
+              #some(dec) -> if port_caps_eq(dec, caps) then #ok(bytes) else #err(#unencodableCaps),
+              #none -> #err(#unencodableCaps),
+            }
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Appends `[tag, str..., 0]` for every string in [names].
+local append_tagged_list(dst: [int], tag: int, names: [Utf8String]) -> #ok([int]) | #err(CodegenError) {
+  st = loop i {
+    initial .out = dst;
+    initial .ok = true;
+    while i < names.len && ok;
+    match append_grant_string(out.push(tag), names[i] else #outOfBounds -> "") {
+      #err(_) -> {
+        ok' = false;
+      },
+      #ok(o2) -> {
+        out' = o2;
+      },
+    };
+  };
+  if st.ok then #ok(st.out) else #err(#unencodableCaps)
+}
+
+/// Appends `['p', exe, 0, env..., 0, 0]` for every [ProcGrant].
+local append_proc_grants(dst: [int], grants: [ProcGrant]) -> #ok([int]) | #err(CodegenError) {
+  def_g: ProcGrant = ProcGrant(executable: "", allowed_env: []);
+  st = loop i {
+    initial .out = dst;
+    initial .ok = true;
+    while i < grants.len && ok;
+    g = grants[i] else #outOfBounds -> def_g;
+    match append_grant_string(out.push(112), g.executable) {
+      #err(_) -> {
+        ok' = false;
+      },
+      #ok(o1) -> {
+        es = loop j {
+          initial .cur = o1;
+          initial .eok = true;
+          while j < g.allowed_env.len && eok;
+          match append_grant_string(cur, g.allowed_env[j] else #outOfBounds -> "") {
+            #err(_) -> {
+              eok' = false;
+            },
+            #ok(c2) -> {
+              cur' = c2;
+            },
+          };
+        };
+        if !es.eok {
+          ok' = false;
+        } else {
+          out' = es.cur.push(0);
+        };
+      },
+    };
+  };
+  if st.ok then #ok(st.out) else #err(#unencodableCaps)
+}
+
+/// Emits exported C `main(argc: i32, argv: i64) -> i32` and optional `.rodata` `AotCliSpec`.
+build_main_shim_clif(
+  m: ClifModule,
+  entry_sym: Utf8String,
+  cli_spec: #none | #some(AotCliSpec),
+  stack_limit: int,
+  caps: PortCaps,
+  output_mode: int,
+) -> #ok(ClifModule) | #err(CodegenError) {
+  match encode_grant_table(caps) {
+    #err(e) -> #err(e),
+    #ok(grants) -> {
+      need_spec = match cli_spec { #some(_) -> true, #none -> grants.len > 0 };
+      m1 = if need_spec {
+        absent = u32_max();
+        sp0 = match cli_spec {
+          #some(s) -> s,
+          #none -> AotCliSpec(
+            entry_arity: 0,
+            param0_owned: 0,
+            args_sym: absent,
+            env_sym: absent,
+            stderr_sym: absent,
+            stdin_sym: absent,
+            stdout_sym: absent,
+            reserved: 0,
+          ),
+        };
+        sp1 = sp0 with { reserved = grants.len };
+        bytes = aot_cli_spec_to_le_bytes(sp1).concat(grants);
+        clif_module_add_rodata(m, "zed_aot_cli_spec", 8, bytes)
+      } else { m };
+      runner = if grants.len == 0 then "zed_aot_run_scalar" else "zed_aot_run";
+      spec_arg = if need_spec then "%zed_aot_cli_spec" else "0";
+      f0 = clif_emit(clif_func_new("main", ["i32", "i64"], ["i32"]), "block0(v0: i32, v1: i64):");
+      f1 = clif_emit(
+        f0,
+        "  code = call %"
+          ++ runner
+          ++ "(%"
+          ++ entry_sym
+          ++ ", "
+          ++ int_str(stack_limit)
+          ++ ", "
+          ++ int_str(encode_port_caps(caps))
+          ++ ", "
+          ++ int_str(output_mode)
+          ++ ", "
+          ++ spec_arg
+          ++ ", v0, v1)",
+      );
+      f2 = clif_emit(f1, "  return code");
+      #ok(clif_module_add_func(m1, f2))
+    },
+  }
+}

@@ -1,0 +1,368 @@
+//! Independent `O(V + E)` fail-closed verifier for `PlacementPlan`.
+//!
+//! Mirrors: crates/zed-opt/src/placement/verify.rs in pure `SyntaxMode::DotAssign` Zed, independently
+//! recomputing DDG antichain levels, work/transfer metrics, and monotone `#secret` lattice closure to verify
+//! every placement invariant.
+//!
+//! ## Invariants
+//! - Verifies profile equality & validity, framed BLAKE3 digest integrity, 1-to-1 coverage of acyclic ranked
+//!   values, work/transfer metrics, strict antichain level precedence, `@cryptosafe`/impure CPU pinning,
+//!   `tau_fork_us` quantum guards, GPU `f64`/non-affine/`ParBool` guards, per-level tallies, and summary
+//!   counts.
+
+import hash.digest.{digest_eq};
+
+import opt.placement.hash.{hash_placement_plan};
+
+import opt.placement.input.{collect_non_affine_nodes, empty_value_ddg_rank, sat_add_u64};
+
+import opt.placement.metrics.{
+  build_ddg_csr,
+  compute_antichains_and_ranks,
+  type_uses_f64,
+  value_par_bool_code,
+};
+
+import opt.placement.model.{
+  AntichainLevel,
+  NodePlacement,
+  PlacementConfig,
+  PlacementError,
+  PlacementPlan,
+  PlacementProfile,
+  empty_antichain_level,
+  empty_node_placement,
+  placement_profile_eq,
+  placement_profile_validate,
+  target_allows_parallel,
+};
+
+import opt.placement.sched.{value_is_non_affine};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+/// Recomputed ground-truth per-value facts checked against a `NodePlacement`.
+///
+/// ## Fields
+/// - [work_us]: Recomputed CPU work in microseconds.
+/// - [transfer_bytes]: Recomputed payload bytes.
+/// - [is_secret]: Recomputed monotone secret taint flag.
+struct ExpectedNodeFacts { work_us: int, transfer_bytes: int, is_secret: bool }
+
+/// Summary counts returned after verifying one `AntichainLevel`.
+///
+/// ## Fields
+/// - [val_count]: Number of values in the verified level.
+/// - [gpu_count]: Count of GPU-offloaded values in the level.
+/// - [cpu_par_count]: Count of parallel CPU values in the level.
+struct VerifiedLevelCounts { val_count: int, gpu_count: int, cpu_par_count: int }
+
+/// Verifies all GPU capability, quantum, `ParBool`, non-affine, and `f64` guards for [p].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [p]: `NodePlacement` assigned to `#gpuKernel`.
+/// - [profile]: Validated `PlacementProfile`.
+/// - [expected_work_us]: Recomputed CPU work in microseconds.
+/// - [non_affine]: Non-affine remap `NodeId` set.
+///
+/// ## Returns
+/// `#ok` iff valid, else `#planInvariantViolation(msg)`.
+local check_gpu_placement(
+  module: ZirModule,
+  p: NodePlacement,
+  profile: PlacementProfile,
+  expected_work_us: int,
+  non_affine: Map(int, bool),
+) -> #ok | PlacementError {
+  uses_f64 = match zir_edge_fact(module, p.value) { #none -> false, #some(fact) -> type_uses_f64(fact.ty) };
+  if !profile.gpu_enabled {
+    #planInvariantViolation("GPU placement emitted with gpu_enabled == false")
+  } else if expected_work_us < profile.tau_fork_us {
+    #planInvariantViolation("GPU placement below calibrated tau_fork_us quantum")
+  } else if value_par_bool_code(module, p.value) >= 0 {
+    #planInvariantViolation("ParBool value cannot offload to GPU kernel")
+  } else if value_is_non_affine(module, p.value, non_affine) {
+    #planInvariantViolation("non-affine swizzle value placed on GPU kernel")
+  } else if !profile.allow_f64_on_gpu && uses_f64 {
+    #planInvariantViolation("f64 value placed on GPU with allow_f64_on_gpu == false")
+  } else { #ok }
+}
+
+/// Verifies metrics, device bounds, quantum guards, and impure/secret pinning for [p].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [p]: `NodePlacement` to audit.
+/// - [profile]: Validated `PlacementProfile`.
+/// - [expected]: Recomputed [ExpectedNodeFacts].
+/// - [non_affine]: Non-affine remap `NodeId` set.
+///
+/// ## Returns
+/// `#ok` iff valid, else `#planInvariantViolation(msg)`.
+local check_single_placement(
+  module: ZirModule,
+  p: NodePlacement,
+  profile: PlacementProfile,
+  expected: ExpectedNodeFacts,
+  non_affine: Map(int, bool),
+) -> #ok | PlacementError {
+  if p.work_us != expected.work_us || p.transfer_bytes != expected.transfer_bytes {
+    #planInvariantViolation("placement metrics disagree with recomputed DDG metrics")
+  } else {
+    dev_chk = match p.device {
+      #cpuSerial -> #ok,
+      #cpuWorker(lane) -> if lane < 0
+        || lane >= profile.cpu_workers
+        || !target_allows_parallel(profile.target) {
+        #planInvariantViolation("CPU worker lane out of profile bounds")
+      } else if expected.work_us < profile.tau_fork_us {
+        #planInvariantViolation("CPU parallel placement below calibrated tau_fork_us quantum")
+      } else { #ok },
+      #gpuKernel(_, _, _) -> check_gpu_placement(module, p, profile, expected.work_us, non_affine),
+    };
+    match dev_chk {
+      #ok -> {
+        is_serial = match p.device { #cpuSerial -> true, _ -> false };
+        is_impure = match zir_edge_fact(module, p.value) {
+          #none -> false,
+          #some(fact) -> match fact.purity { #impure -> true, _ -> false },
+        };
+        is_crypto_rsn = match p.reason { #cryptoSafePinnedCpu -> true, _ -> false };
+        if is_impure && !is_serial {
+          #planInvariantViolation("impure value placed off CpuSerial")
+        } else if expected.is_secret && profile.cryptosafe_lock_cpu && (!is_serial || !is_crypto_rsn) {
+          #planInvariantViolation("cryptosafe or secret value placed off CpuSerial")
+        } else { #ok }
+      },
+      err -> err,
+    }
+  }
+}
+
+/// Verifies metadata, strict sorting, placement agreement, and tallies for one `AntichainLevel`.
+///
+/// ## Params
+/// - [idx]: Expected level index.
+/// - [lvl]: Candidate `AntichainLevel`.
+/// - [by_val]: Map from `ValueId` to its `NodePlacement`.
+///
+/// ## Returns
+/// [VerifiedLevelCounts] or `#planInvariantViolation(msg)`.
+local verify_single_level(
+  idx: int,
+  lvl: AntichainLevel,
+  by_val: Map(int, NodePlacement),
+) -> VerifiedLevelCounts | PlacementError = if lvl.level != idx || lvl.parallel_width != lvl.values.len {
+  #planInvariantViolation("antichain level metadata does not match level index or width")
+} else {
+  res = loop i {
+    initial .work = 0;
+    initial .max_w = 0;
+    initial .gpu = 0;
+    initial .cpu_p = 0;
+    initial has_prev = false;
+    initial prev_v = 0;
+    initial .err = "";
+    while i < lvl.values.len && err == "";
+    v = get_int(lvl.values, i, -1);
+    if has_prev && v <= prev_v {
+      err' = "antichain level values are not strictly sorted and unique";
+    } else if !by_val.contains(v) {
+      err' = "antichain level references value absent from placements";
+    } else {
+      p = by_val[v] else #notFound -> empty_node_placement();
+      if p.level != lvl.level {
+        err' = "antichain level entry disagrees with placement level";
+      } else {
+        has_prev' = true;
+        prev_v' = v;
+        work' = sat_add_u64(work, p.work_us);
+        max_w' = max(max_w, p.work_us);
+        gpu' = match p.device { #gpuKernel(_, _, _) -> gpu + 1, _ -> gpu };
+        cpu_p' = match p.device { #cpuWorker(_) -> cpu_p + 1, _ -> cpu_p };
+      };
+    };
+  };
+  if res.err != "" { #planInvariantViolation(res.err) } else if lvl.total_work_us != res.work
+    || lvl.max_work_us != res.max_w
+    || lvl.gpu_offloaded != res.gpu
+    || lvl.cpu_parallel != res.cpu_p {
+    #planInvariantViolation("antichain level tallies disagree with placements")
+  } else { VerifiedLevelCounts(val_count: lvl.values.len, gpu_count: res.gpu, cpu_par_count: res.cpu_p) }
+};
+
+/// Verifies all antichain levels cover `plan.placements` and summary counts match assignments.
+///
+/// ## Params
+/// - [plan]: Candidate `PlacementPlan`.
+/// - [by_val]: Map from `ValueId` to `NodePlacement`.
+/// - [expected_secret_pinned]: Expected count of `@cryptosafe`-pinned values.
+///
+/// ## Returns
+/// `#ok` iff all level tallies and summary counts match, else `#planInvariantViolation(msg)`.
+local verify_levels_and_counts(
+  plan: PlacementPlan,
+  by_val: Map(int, NodePlacement),
+  expected_secret_pinned: int,
+) -> #ok | PlacementError {
+  acc = loop idx {
+    initial .tot = 0;
+    initial .gpu = 0;
+    initial .cpu_p = 0;
+    initial .err = "";
+    while idx < plan.levels.len && err == "";
+    lvl = plan.levels[idx] else #outOfBounds -> empty_antichain_level();
+    match verify_single_level(idx, lvl, by_val) {
+      #invalidProfile(m) -> {
+        err' = m;
+      },
+      #ddgUnlockErr(m) -> {
+        err' = m;
+      },
+      #invalidZir(m) -> {
+        err' = m;
+      },
+      #unknownSecretValue(_) -> {
+        err' = "unknown secret value";
+      },
+      #planInvariantViolation(m) -> {
+        err' = m;
+      },
+      vc -> {
+        tot' = tot + vc.val_count;
+        gpu' = gpu + vc.gpu_count;
+        cpu_p' = cpu_p + vc.cpu_par_count;
+      },
+    };
+  };
+  if acc.err != "" { #planInvariantViolation(acc.err) } else if acc.tot != plan.placements.len {
+    #planInvariantViolation("antichain level coverage does not match placement count")
+  } else {
+    sec_reason_cnt = loop i {
+      initial .c = 0;
+      while i < plan.placements.len;
+      p = plan.placements[i] else #outOfBounds -> empty_node_placement();
+      is_sec = match p.reason { #cryptoSafePinnedCpu -> true, _ -> false };
+      if is_sec {
+        c' = c + 1;
+      };
+    }.c;
+    if acc.gpu != plan.gpu_offloaded_count
+      || acc.cpu_p != plan.cpu_parallel_count
+      || plan.cryptosafe_pinned_count != expected_secret_pinned
+      || sec_reason_cnt != expected_secret_pinned {
+      #planInvariantViolation("placement summary counts do not match device assignments")
+    } else { #ok }
+  }
+}
+
+/// Checks every DDG rank entry against [by_val], recomputed metrics, and strict level precedence.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [plan]: Candidate `PlacementPlan`.
+/// - [config]: Caller `PlacementConfig`.
+/// - [by_val]: Indexed map from `ValueId` to `NodePlacement`.
+///
+/// ## Returns
+/// `#ok` iff all placements, edges, levels, and summary counts pass verification.
+local verify_all_ranked_entries(
+  module: ZirModule,
+  plan: PlacementPlan,
+  config: PlacementConfig,
+  by_val: Map(int, NodePlacement),
+) -> #ok | PlacementError {
+  csr = build_ddg_csr(module);
+  metrics = compute_antichains_and_ranks(module, csr, config);
+  if metrics.topo_order.len != module.ddg_ranks.len {
+    #planInvariantViolation("DDG rank graph contains a cycle")
+  } else {
+    non_affine = collect_non_affine_nodes(module.remaps);
+    chk = loop idx {
+      initial .exp_sec = 0;
+      initial .err = "";
+      while idx < module.ddg_ranks.len && err == "";
+      r = module.ddg_ranks[idx] else #outOfBounds -> empty_value_ddg_rank();
+      if !by_val.contains(r.value) {
+        err' = "ranked value missing from placement plan";
+      } else {
+        dst = by_val[r.value] else #notFound -> empty_node_placement();
+        is_sec = get_bool(metrics.secret, idx, false);
+        if is_sec && config.profile.cryptosafe_lock_cpu {
+          exp_sec' = exp_sec + 1;
+        };
+        facts = ExpectedNodeFacts(
+          work_us: get_int(metrics.work_us, idx, 1),
+          transfer_bytes: get_int(metrics.transfer_bytes, idx, 8),
+          is_secret: is_sec,
+        );
+        match check_single_placement(module, dst, config.profile, facts, non_affine) {
+          #ok -> {
+            err' = match r.source {
+              #none -> err,
+              #some(src_val) -> if !by_val.contains(src_val) {
+                "DDG edge source missing from placement plan"
+              } else {
+                src = by_val[src_val] else #notFound -> empty_node_placement();
+                if src.level >= dst.level {
+                  "antichain level does not strictly increase along DDG edge"
+                } else { err }
+              },
+            };
+          },
+          #planInvariantViolation(m) -> {
+            err' = m;
+          },
+          _ -> {
+            err' = "placement entry verification failed";
+          },
+        };
+      };
+    };
+    if chk.err != "" { #planInvariantViolation(chk.err) } else {
+      verify_levels_and_counts(plan, by_val, chk.exp_sec)
+    }
+  }
+}
+
+/// Independently verifies every placement invariant on [plan] against `(module, config)` in $O(V + E)$.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [plan]: Candidate `PlacementPlan`.
+/// - [config]: Caller `PlacementConfig`.
+///
+/// ## Returns
+/// `#ok` iff every invariant holds, else a fail-closed `PlacementError`.
+verify_placement_plan(module: ZirModule, plan: PlacementPlan, config: PlacementConfig) -> #ok
+  | PlacementError = match placement_profile_validate(plan.profile) {
+  #ok -> match placement_profile_validate(config.profile) {
+    #ok -> if !placement_profile_eq(plan.profile, config.profile) {
+      #planInvariantViolation("placement plan profile disagrees with caller config")
+    } else if !digest_eq(hash_placement_plan(plan), plan.plan_digest) {
+      #planInvariantViolation("placement plan digest mismatch")
+    } else if plan.placements.len != module.ddg_ranks.len {
+      #planInvariantViolation("placement entry count does not match ddg_ranks")
+    } else {
+      idx_res = loop i {
+        initial .mp: Map(int, NodePlacement) = Map();
+        initial .dup = false;
+        while i < plan.placements.len && !dup;
+        p = plan.placements[i] else #outOfBounds -> empty_node_placement();
+        if mp.contains(p.value) {
+          dup' = true;
+        } else {
+          mp' = mp.set(p.value, p);
+        };
+      };
+      if idx_res.dup { #planInvariantViolation("duplicate placement entry for ValueId") } else {
+        verify_all_ranked_entries(module, plan, config, idx_res.mp)
+      }
+    },
+    err -> err,
+  },
+  err -> err,
+};

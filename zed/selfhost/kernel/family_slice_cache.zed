@@ -1,0 +1,354 @@
+//! Progressive cached `Take`/`Slice` domain-membership scanning
+//! (`zed/selfhost/kernel/family_slice_cache.zed`).
+//!
+//! Extracted from `crates/zed-kernel/src/family_demand_ops.rs` (`take_slice_contains_key`,
+//! `advance_cached_slice_bounds`) to keep every module under 500 LOC.
+
+import kernel.error.{OptVal, opt_val_none, opt_val_some};
+
+import kernel.eval_hooks.{
+  EvalBreakBoolRes,
+  EvalHooks,
+  call_family_contains_key,
+  call_next_cursor_item,
+  call_open_cursor,
+};
+
+import kernel.eval_state.{EvalSession, session_cmp_keys};
+
+import kernel.eval_types.{EvalBreak};
+
+import kernel.family.{SliceScanCache, StreamCursor, family_get, opt_cursor_none, opt_cursor_some};
+
+import kernel.family_demand_ops.{domain_source_of, try_range_domain};
+
+import kernel.fix_tx.{session_in_fix_discovery};
+
+import kernel.pmap.{pmap_last, pmap_rank_of};
+
+import kernel.value_types.{FamilyId, ValId, int_range_contains_int, val_get, val_variant_rank};
+
+import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
+
+import num.int.{int_cmp, int_from_zed, int_sub};
+
+/// Loop state for prefix skipping in [scan_take_slice_uncached].
+local struct UncachedSkipSt { s: EvalSession, c: StreamCursor, done: bool, has_brk: bool, brk_v: EvalBreak }
+
+/// Steps prefix skip once.
+local step_uncached_skip(st: UncachedSkipSt, h: EvalHooks) -> UncachedSkipSt = match call_next_cursor_item(
+  st.s,
+  h,
+  st.c,
+) {
+  #brk(s2, b) -> st with { s = s2, has_brk = true, brk_v = b },
+  #ok(s2, c2, has_it, _, _) -> st with { s = s2, c = c2, done = !has_it },
+};
+
+/// Loop state for window scan in [scan_take_slice_uncached].
+local struct UncachedScanSt {
+  s: EvalSession,
+  c: StreamCursor,
+  done: bool,
+  hit: bool,
+  has_brk: bool,
+  brk_v: EvalBreak,
+}
+
+/// Steps window scan once.
+local step_uncached_scan(
+  st: UncachedScanSt,
+  h: EvalHooks,
+  key: ValId,
+) -> UncachedScanSt = match call_next_cursor_item(st.s, h, st.c) {
+  #brk(s2, b) -> st with { s = s2, has_brk = true, brk_v = b },
+  #ok(s2, c2, has_it, ck, _) -> if !has_it { st with { s = s2, c = c2, done = true, hit = false } } else {
+    o = session_cmp_keys(s2, ck, key);
+    if ord_is_eq(o) { st with { s = s2, c = c2, done = true, hit = true } } else if ord_is_gt(o) {
+      st with { s = s2, c = c2, done = true, hit = false }
+    } else { st with { s = s2, c = c2 } }
+  },
+};
+
+/// Uncached cursor scan for `Take`/`Slice` membership during speculative fix discovery/tx.
+local scan_take_slice_uncached(
+  s: EvalSession,
+  h: EvalHooks,
+  dom_id: FamilyId,
+  start: int,
+  end: int,
+  key: ValId,
+) -> EvalBreakBoolRes = match call_open_cursor(s, h, dom_id) {
+  #brk(s1, b) -> #brk(s1, b),
+  #ok(s1, cur0) -> {
+    sk = loop i {
+      initial .cur = UncachedSkipSt(s: s1, c: cur0, done: false, has_brk: false, brk_v: #err(#outOfFuel));
+      while i < start && !cur.done && !cur.has_brk;
+      cur' = step_uncached_skip(cur, h);
+    }.cur;
+    if sk.has_brk { #brk(sk.s, sk.brk_v) } else if sk.done { #ok(sk.s, false) } else {
+      sc = loop i {
+        initial .cur = UncachedScanSt(
+          s: sk.s,
+          c: sk.c,
+          done: false,
+          hit: false,
+          has_brk: false,
+          brk_v: #err(#outOfFuel),
+        );
+        while i < end - start && !cur.done && !cur.has_brk;
+        cur' = step_uncached_scan(cur, h, key);
+      }.cur;
+      if sc.has_brk then #brk(sc.s, sc.brk_v) else #ok(sc.s, sc.hit)
+    }
+  },
+};
+
+/// Result of advancing a live `SliceScanCache` cursor until `key` is passed or matched.
+type SliceAdvanceRes = #ok(s: EvalSession, cache: SliceScanCache, found: bool)
+  | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Result of skipping prefix items before the kept window of a `SliceScanCache`.
+type SliceSkipRes = #ok(s: EvalSession, cur: StreamCursor, skipped: int, complete: bool)
+  | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Loop state for [run_slice_skip].
+local struct SliceSkipSt {
+  s: EvalSession,
+  cur: StreamCursor,
+  skipped: int,
+  comp: bool,
+  has_brk: bool,
+  brk_v: EvalBreak,
+}
+
+/// Steps [run_slice_skip] once.
+local step_slice_skip(st: SliceSkipSt, h: EvalHooks) -> SliceSkipSt = match call_next_cursor_item(
+  st.s,
+  h,
+  st.cur,
+) {
+  #brk(s2, b) -> st with { s = s2, has_brk = true, brk_v = b },
+  #ok(s2, c2, has_it, _, _) -> if !has_it { st with { s = s2, cur = c2, comp = true } } else {
+    st with { s = s2, cur = c2, skipped = st.skipped + 1 }
+  },
+};
+
+/// Skips items from [cur0] until [skipped0] reaches [start] or the stream ends (`run_slice_skip`).
+local run_slice_skip(
+  s: EvalSession,
+  h: EvalHooks,
+  cur0: StreamCursor,
+  skipped0: int,
+  start: int,
+) -> SliceSkipRes {
+  st = loop {
+    initial .cur = SliceSkipSt(
+      s:,
+      cur: cur0,
+      skipped: skipped0,
+      comp: false,
+      has_brk: false,
+      brk_v: #err(#outOfFuel),
+    );
+    while cur.skipped < start && !cur.comp && !cur.has_brk;
+    cur' = step_slice_skip(cur, h);
+  }.cur;
+  if st.has_brk then #brk(st.s, st.brk_v) else #ok(st.s, st.cur, st.skipped, st.comp)
+}
+
+/// Loop state for [run_slice_advance].
+local struct SliceAdvSt {
+  s: EvalSession,
+  cur: StreamCursor,
+  fk: OptVal,
+  ls: OptVal,
+  kc: int,
+  comp: bool,
+  found: bool,
+  done: bool,
+  has_brk: bool,
+  brk_v: EvalBreak,
+}
+
+/// Steps [run_slice_advance] once.
+local step_slice_adv(
+  st: SliceAdvSt,
+  h: EvalHooks,
+  limit: int,
+  key: ValId,
+) -> SliceAdvSt = match call_next_cursor_item(st.s, h, st.cur) {
+  #brk(s2, b) -> st with { s = s2, has_brk = true, brk_v = b },
+  #ok(s2, c2, has_it, ck, _) -> if !has_it { st with { s = s2, cur = c2, comp = true, done = true } } else {
+    fka = if st.fk.valid then st.fk else opt_val_some(ck);
+    kca = st.kc + 1;
+    o = session_cmp_keys(s2, ck, key);
+    fna = ord_is_eq(o);
+    st with {
+      s = s2,
+      cur = c2,
+      fk = fka,
+      ls = opt_val_some(ck),
+      kc = kca,
+      comp = kca == limit || st.comp,
+      found = fna,
+      done = fna || ord_is_gt(o),
+    }
+  },
+};
+
+/// Advances [cur0] against [cache0] for rank window `[start, start + limit)`.
+local run_slice_advance(
+  s: EvalSession,
+  h: EvalHooks,
+  cache0: SliceScanCache,
+  cur0: StreamCursor,
+  start: int,
+  limit: int,
+  key: ValId,
+) -> SliceAdvanceRes = match run_slice_skip(s, h, cur0, cache0.skipped, start) {
+  #brk(s1, b) -> #brk(s1, b),
+  #ok(s1, cur1, skipped1, comp1) -> if comp1 {
+    #ok(s1, cache0 with { cursor = opt_cursor_none(), skipped = skipped1, complete = true }, false)
+  } else {
+    st = loop {
+      initial .cur = SliceAdvSt(
+        s: s1,
+        cur: cur1,
+        fk: cache0.first_kept,
+        ls: cache0.last_seen,
+        kc: cache0.kept_count,
+        comp: cache0.complete,
+        found: false,
+        done: false,
+        has_brk: false,
+        brk_v: #err(#outOfFuel),
+      );
+      while cur.kc < limit && !cur.done && !cur.has_brk;
+      cur' = step_slice_adv(cur, h, limit, key);
+    }.cur;
+    if st.has_brk { #brk(st.s, st.brk_v) } else {
+      c_fin = SliceScanCache(
+        dom_id: cache0.dom_id,
+        cursor: if st.comp then opt_cursor_none() else opt_cursor_some(st.cur),
+        skipped: skipped1,
+        first_kept: st.fk,
+        last_seen: st.ls,
+        kept_count: st.kc,
+        complete: st.comp,
+      );
+      #ok(st.s, c_fin, st.found)
+    }
+  },
+};
+
+/// Advances and stores progressive `SliceScanCache` bounds for [fid] (`advance_cached_slice_bounds`).
+local advance_cached_slice_bounds(
+  s: EvalSession,
+  h: EvalHooks,
+  fid: FamilyId,
+  dom_id: FamilyId,
+  start: int,
+  end: int,
+  key: ValId,
+) -> EvalBreakBoolRes {
+  d_cache = SliceScanCache(
+    dom_id:,
+    cursor: opt_cursor_none(),
+    skipped: 0,
+    first_kept: opt_val_none(),
+    last_seen: opt_val_none(),
+    kept_count: 0,
+    complete: false,
+  );
+  init_res = if fid.raw in s.families.slice_scan_cache {
+    c0 = s.families.slice_scan_cache.get(fid.raw) else #notFound -> d_cache;
+    fa0 = s.families with { slice_scan_cache = s.families.slice_scan_cache.remove(fid.raw) };
+    #ok(s with { families = fa0 }, c0)
+  } else {
+    match call_open_cursor(s, h, dom_id) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, cur) -> #ok(s1, d_cache with { cursor = opt_cursor_some(cur) }),
+    }
+  };
+  match init_res {
+    #brk(s1, b) -> #brk(s1, b),
+    #ok(s1, cache0) -> if !cache0.cursor.valid {
+      fa1 = s1.families with { slice_scan_cache = s1.families.slice_scan_cache.set(fid.raw, cache0) };
+      #ok(s1 with { families = fa1 }, false)
+    } else {
+      match run_slice_advance(s1, h, cache0, cache0.cursor.cursor, start, end - start, key) {
+        #brk(s2, b) -> #brk(s2, b),
+        #ok(s2, c_fin, found) -> {
+          fa1 = s2.families with { slice_scan_cache = s2.families.slice_scan_cache.set(fid.raw, c_fin) };
+          #ok(s2 with { families = fa1 }, found)
+        },
+      }
+    },
+  }
+}
+
+/// Checks whether [key] lies in rank window `[start, end)` of [source] (`take_slice_contains_key`).
+take_slice_contains_key(
+  s: EvalSession,
+  h: EvalHooks,
+  fid: FamilyId,
+  source: FamilyId,
+  start: int,
+  end: int,
+  key: ValId,
+) -> EvalBreakBoolRes = if end <= start { #ok(s, false) } else {
+  rng = try_range_domain(s, source);
+  if rng.valid {
+    hit = match val_get(s.store.vals, key) {
+      #int(k) -> if !int_range_contains_int(rng.range, k) { false } else {
+        diff = int_sub(k, rng.range.start);
+        !ord_is_lt(int_cmp(diff, int_from_zed(start))) && ord_is_lt(int_cmp(diff, int_from_zed(end)))
+      },
+      _ -> false,
+    };
+    #ok(s, hit)
+  } else {
+    dom_id = domain_source_of(s, source);
+    pm_fast = match family_get(s.families, dom_id).node {
+      #pmap(root) -> {
+        scalar_ord = !s.interner.has
+          || match pmap_last(s.store.pmaps, root) {
+            #none -> true,
+            le -> val_variant_rank(s.store.vals, le.key) < 7,
+          };
+        if scalar_ord {
+          match pmap_rank_of(s.store.pmaps, s.store.vals, root, key) {
+            #none -> 0,
+            r -> if r >= start && r < end then 1 else 0,
+          }
+        } else { -1 }
+      },
+      _ -> -1,
+    };
+    if pm_fast >= 0 { #ok(s, pm_fast == 1) } else if s.tx_journal_depth > 0 || session_in_fix_discovery(s) {
+      scan_take_slice_uncached(s, h, dom_id, start, end, key)
+    } else if fid.raw in s.families.slice_scan_cache {
+      d_c = SliceScanCache(
+        dom_id:,
+        cursor: opt_cursor_none(),
+        skipped: 0,
+        first_kept: opt_val_none(),
+        last_seen: opt_val_none(),
+        kept_count: 0,
+        complete: false,
+      );
+      c = s.families.slice_scan_cache.get(fid.raw) else #notFound -> d_c;
+      if !c.first_kept.valid { #ok(s, false) } else if ord_is_lt(session_cmp_keys(s, key, c.first_kept.val)) {
+        #ok(s, false)
+      } else if c.last_seen.valid {
+        o = session_cmp_keys(s, key, c.last_seen.val);
+        if ord_is_eq(o) { #ok(s, true) } else if ord_is_lt(o) {
+          call_family_contains_key(s, h, c.dom_id, key)
+        } else if c.complete { #ok(s, false) } else {
+          advance_cached_slice_bounds(s, h, fid, dom_id, start, end, key)
+        }
+      } else { advance_cached_slice_bounds(s, h, fid, dom_id, start, end, key) }
+    } else { advance_cached_slice_bounds(s, h, fid, dom_id, start, end, key) }
+  }
+};

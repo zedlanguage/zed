@@ -1,0 +1,92 @@
+//! Fail-closed error types for `@foreign` lowering, sealing, locking, and variants.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call/error.rs
+
+import codegen.c_abi.error.{CLayoutError, c_layout_error_show};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+/// Fail-closed error produced by `@foreign` lowering, sealing, locking, and variant resolution.
+type FfiCallError = #cAbi(CLayoutError)
+  | #invalidIdentifier(Utf8String, Utf8String)
+  | #paramMarshalingArityMismatch(Utf8String, int, int)
+  | #missingLostAtom(Utf8String, Utf8String)
+  | #invalidParamRef(Utf8String, int, int)
+  | #invalidAlignment(Utf8String, int)
+  | #duplicateMustConsumeConsumer(Utf8String, Utf8String)
+  | #invalidOwnedHandlePolicy(Utf8String, Utf8String)
+  | #duplicateForeignCallPlan(Utf8String, Utf8String)
+  | #unexpectedGlobalExport(Utf8String)
+  | #missingRequiredExport(Utf8String)
+  | #unlocalizedRuntimeSymbol(Utf8String)
+  | #insufficientLocalization(Utf8String)
+  | #compilerSymbolLeak(Utf8String)
+  | #weakSymbolOverride(Utf8String)
+  | #undeclaredImportSymbol(Utf8String)
+  | #hostPathLeak(Utf8String, Utf8String)
+  | #malformedNativePin(int, Utf8String)
+  | #duplicateNativePin(Utf8String, Utf8String)
+  | #missingNativeLibrary(Utf8String, Utf8String)
+  | #unpinnedNativeLibrary(Utf8String, Utf8String)
+  | #nativeHashMismatch(Utf8String, Utf8String, Utf8String, Utf8String)
+  | #elfFormat(Utf8String)
+  | #invalidNativeNote(Utf8String)
+  | #malformedVariantsSpec(Utf8String)
+  | #duplicateTargetVariant(Utf8String)
+  | #unknownTargetVariant(Utf8String)
+  | #pathTraversal(Utf8String, Utf8String)
+  | #symlinkEscape(Utf8String)
+  | #invalidVariantDirectory(Utf8String)
+  | #variantInterfaceMismatch(Utf8String, Utf8String, Utf8String);
+
+/// Renders an [FfiCallError] into a canonical diagnostic string.
+ffi_call_error_show(err: FfiCallError) -> Utf8String = match err {
+  #cAbi(ce) -> "C ABI classification error: " ++ c_layout_error_show(ce),
+  #invalidIdentifier(f, v) -> "invalid identifier for `" ++ f ++ "`: `" ++ v ++ "`",
+  #paramMarshalingArityMismatch(s, e, g) -> "foreign call `"
+    ++ s
+    ++ "` expected "
+    ++ fmt_int(e)
+    ++ " params, got "
+    ++ fmt_int(g),
+  #missingLostAtom(s, r) -> "foreign call `" ++ s ++ "` must include `#lost`: " ++ r,
+  #invalidParamRef(s, i, n) -> "foreign call `"
+    ++ s
+    ++ "` invalid param index "
+    ++ fmt_int(i)
+    ++ " of "
+    ++ fmt_int(n),
+  #invalidAlignment(s, a) -> "foreign call `" ++ s ++ "` invalid align " ++ fmt_int(a),
+  #duplicateMustConsumeConsumer(s, c) -> "foreign call `" ++ s ++ "` duplicate consumer `" ++ c ++ "`",
+  #invalidOwnedHandlePolicy(s, r) -> "foreign call `" ++ s ++ "` invalid handle policy: " ++ r,
+  #duplicateForeignCallPlan(l, s) -> "duplicate foreign call plan `" ++ l ++ "::" ++ s ++ "`",
+  #unexpectedGlobalExport(s) -> "unexpected global export `" ++ s ++ "`",
+  #missingRequiredExport(s) -> "missing required export `" ++ s ++ "`",
+  #unlocalizedRuntimeSymbol(s) -> "runtime symbol `" ++ s ++ "` must be local",
+  #insufficientLocalization(s) -> "symbol `" ++ s ++ "` is hidden global instead of local",
+  #compilerSymbolLeak(s) -> "compiler symbol `" ++ s ++ "` leaked",
+  #weakSymbolOverride(s) -> "weak/interposable symbol `" ++ s ++ "` rejected",
+  #undeclaredImportSymbol(s) -> "undeclared undefined import `" ++ s ++ "`",
+  #hostPathLeak(a, r) -> "host path leak in `" ++ a ++ "`: " ++ r,
+  #malformedNativePin(ln, r) -> "malformed native pin line " ++ fmt_int(ln) ++ ": " ++ r,
+  #duplicateNativePin(t, l) -> "duplicate native pin `" ++ t ++ "` `" ++ l ++ "`",
+  #missingNativeLibrary(t, l) -> "missing native library `" ++ l ++ "` for `" ++ t ++ "`",
+  #unpinnedNativeLibrary(t, l) -> "unpinned native library `" ++ l ++ "` for `" ++ t ++ "`",
+  #nativeHashMismatch(t, l, exp, act) -> "BLAKE3 mismatch `"
+    ++ l
+    ++ "` on `"
+    ++ t
+    ++ "`: "
+    ++ exp
+    ++ " != "
+    ++ act,
+  #elfFormat(m) -> "ELF audit error: " ++ m,
+  #invalidNativeNote(m) -> "invalid `.note.zed.native`: " ++ m,
+  #malformedVariantsSpec(m) -> "malformed variants spec: " ++ m,
+  #duplicateTargetVariant(t) -> "duplicate variant target `" ++ t ++ "`",
+  #unknownTargetVariant(t) -> "unknown variant target `" ++ t ++ "`",
+  #pathTraversal(p, r) -> "variant path traversal `" ++ p ++ "`: " ++ r,
+  #symlinkEscape(p) -> "variant symlink escape `" ++ p ++ "`",
+  #invalidVariantDirectory(p) -> "invalid variant dir `" ++ p ++ "`",
+  #variantInterfaceMismatch(v, s, d) -> "variant `" ++ v ++ "` mismatch `" ++ s ++ "`: " ++ d,
+};

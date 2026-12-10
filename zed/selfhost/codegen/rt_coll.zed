@@ -1,0 +1,363 @@
+//! Persistent vector (`PVec`) runtime shims, error atom merging, and slice clamping helpers.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_coll.rs
+
+import codegen.rt_owned.{encode_atom_payload_owned, user_atom_id_of, word_to_int};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.heap.{heap_header, heap_release_live, heap_retain_live};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{
+  RtErr,
+  RtError,
+  obj_tag_array,
+  obj_tag_bytes_buf,
+  obj_tag_bytes_slice,
+  obj_tag_pam_seq,
+  obj_tag_pmap,
+  obj_tag_pset,
+  obj_tag_pvec_root,
+  obj_tag_range,
+  obj_tag_rope_concat,
+  obj_tag_rope_leaf,
+  obj_tag_tuple,
+};
+
+import rt.objects.{heap_alloc_tuple, heap_array_items};
+
+import rt.pvec.{heap_alloc_pvec, heap_pvec_set, heap_pvec_to_vec};
+
+import rt.pvec_pop.{heap_pvec_pop};
+
+import rt.pvec_push.{heap_pvec_push};
+
+import rt.range.{exact_finite_len, heap_range_body};
+
+import rt.rope.{heap_rope_char_len};
+
+import rt.word.{Word, word_atom, word_raw_eq, word_unit};
+
+/// Maps an [RtErr] variant code (`1..=7`) into its canonical failure atom [Word] in [at].
+///
+/// ## Params
+/// - [at]: Built-in [AtomTable].
+/// - [err]: Structured runtime error.
+///
+/// ## Returns
+/// Bare failure atom [Word].
+rt_err_atom(at: AtomTable, err: RtErr) -> Word = match err.kind {
+  4 -> word_atom(at.out_of_bounds),
+  5 -> word_atom(at.invalid_utf8),
+  6 -> word_atom(at.alloc_failed),
+  7 -> word_atom(at.invalid),
+  _ -> word_atom(at.type_mismatch),
+};
+
+/// Unwraps a fallible heap result or maps `RtError` through [rt_err_atom].
+///
+/// ## Params
+/// - [heap]: Fallback heap.
+/// - [at]: Built-in [AtomTable].
+/// - [res]: Allocation result.
+///
+/// ## Returns
+/// Pair `(updated_heap, Word)`.
+or_rt_err(heap: RtHeap, at: AtomTable, res: (RtHeap, Word) | RtError) -> (RtHeap, Word) = match res {
+  #rtErr(e) -> (heap, rt_err_atom(at, e)),
+  pair -> pair,
+};
+
+/// Merges a non-empty list of failure atom words (deduplicating and wrapping `#errs(...)` if >= 2).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [atoms]: Failure atom words.
+///
+/// ## Returns
+/// Pair `(updated_heap, merged_failure_word)`.
+merge_failure_words(heap: RtHeap, at: AtomTable, atoms: [Word]) -> (RtHeap, Word) {
+  dedup = loop i {
+    initial .out: [Word] = [];
+    while i < atoms.len;
+    w = atoms[i] else #outOfBounds -> word_unit();
+    has = loop j {
+      initial .hit = false;
+      while j < out.len && !hit;
+      if word_raw_eq(out[j] else #outOfBounds -> word_unit(), w) {
+        hit' = true;
+      };
+    }.hit;
+    if !has {
+      out' = out.push(w);
+    };
+  }.out;
+  if dedup.len == 0 { (heap, word_atom(at.type_mismatch)) } else if dedup.len == 1 {
+    w0 = dedup[0] else #outOfBounds -> word_unit();
+    (heap_retain_live(heap, w0), w0)
+  } else { or_rt_err(heap, at, encode_atom_payload_owned(heap, at.errs, dedup)) }
+}
+
+/// Checks borrowed arguments [args] for user failure atoms, propagating and merging if any occur.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [args]: Borrowed argument words.
+///
+/// ## Returns
+/// `#some((updated_heap, merged_failure))` if any argument is a failure atom, else `#none`.
+propagate_borrowed_atoms(heap: RtHeap, at: AtomTable, args: [Word]) -> #none | #some((RtHeap, Word)) {
+  fails = loop i {
+    initial .out: [Word] = [];
+    while i < args.len;
+    w = args[i] else #outOfBounds -> word_unit();
+    out' = match user_atom_id_of(heap, w) { #some(_) -> out.push(w), #none -> out };
+  }.out;
+  if fails.len == 0 { #none } else { #some(merge_failure_words(heap, at, fails)) }
+}
+
+/// Resolves and clamps slice bounds `(start_w, end_w)` against collection length [len].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [start_w]: Start index word.
+/// - [end_w]: Exclusive end index word.
+/// - [len]: Collection length.
+///
+/// ## Returns
+/// `#some((lo, hi))` when valid (`0 <= lo <= hi <= len`), else `#none`.
+clamp_slice_words(heap: RtHeap, start_w: Word, end_w: Word, len: int) -> #none | #some((int, int)) {
+  match word_to_int(heap, start_w) {
+    #none -> #none,
+    #some(lo) -> match word_to_int(heap, end_w) {
+      #none -> #none,
+      #some(hi) -> {
+        c_lo = if lo < 0 then 0 else if lo > len then len else lo;
+        c_hi = if hi < c_lo then c_lo else if hi > len then len else hi;
+        #some((c_lo, c_hi))
+      },
+    },
+  }
+}
+
+/// Upgrades a flat `Array` word into a persistent `PVecRoot` (or retains an existing `PVecRoot`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [w]: Array or `PVec` word.
+///
+/// ## Returns
+/// `(updated_heap, pvec_word)` or `RtError`.
+ensure_pvec_owned(heap: RtHeap, w: Word) -> (RtHeap, Word) | RtError = match heap_header(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  hdr -> if hdr.tag == obj_tag_pvec_root() { (heap_retain_live(heap, w), w) } else {
+    match heap_array_items(heap, w) { #rtErr(e) -> #rtErr(e), xs -> heap_alloc_pvec(heap, xs) }
+  },
+};
+
+/// Returns the element count of a flat `Array` or `PVecRoot`, or `#none`.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [w]: Array or `PVec` word.
+///
+/// ## Returns
+/// `#some(len)` or `#none`.
+seq_len_checked(heap: RtHeap, w: Word) -> #none | #some(int) = match heap_header(heap, w) {
+  #rtErr(_) -> #none,
+  hdr -> if hdr.tag == obj_tag_array() { #some(hdr.len) } else if hdr.tag == obj_tag_pvec_root() {
+    match heap_pvec_to_vec(heap, w) { #rtErr(_) -> #none, xs -> #some(xs.len) }
+  } else { #none },
+};
+
+/// Extracts all element words of a flat `Array` or `PVecRoot`.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [w]: Array or `PVec` word.
+///
+/// ## Returns
+/// Element word slice (empty if invalid).
+seq_items_vec(heap: RtHeap, w: Word) -> [Word] = match heap_array_items(heap, w) {
+  #rtErr(_) -> match heap_pvec_to_vec(heap, w) { #rtErr(_) -> [], xs -> xs },
+  xs -> xs,
+};
+
+/// Preflight classification of an index word against sequence length [len].
+///
+/// ## Variants
+/// - [#inBounds]: Valid non-negative index in `0..<len`.
+/// - [#oob]: Out-of-bounds integer index.
+/// - [#typeErr]: Non-integer index.
+type PreflightIdx = #inBounds(int) | #oob | #typeErr;
+
+/// Validates [idx_w] against [len] without mutating [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [len]: Sequence length.
+/// - [idx_w]: Candidate index word.
+///
+/// ## Returns
+/// [PreflightIdx].
+preflight_seq_set_index(heap: RtHeap, len: int, idx_w: Word) -> PreflightIdx = match word_to_int(
+  heap,
+  idx_w,
+) {
+  #none -> #typeErr,
+  #some(i) -> if i >= 0 && i < len then #inBounds(i) else #oob,
+};
+
+/// Appends [val] onto array/`PVec` [arr] via `heap_pvec_push`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [arr]: Array or `PVec` word.
+/// - [val]: Element word to append.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_pvec_or_atom)`.
+zed_jit_pvec_push_owned(heap: RtHeap, at: AtomTable, arr: Word, val: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [arr, val]) {
+    #some(p) -> p,
+    #none -> match ensure_pvec_owned(heap, arr) {
+      #rtErr(e) -> (heap, rt_err_atom(at, e)),
+      (h1, pv) -> {
+        res = or_rt_err(h1, at, heap_pvec_push(h1, pv, val));
+        (h2, out) = res;
+        (heap_release_live(h2, pv), out)
+      },
+    },
+  }
+}
+
+/// Pops the last element from array/`PVec` [arr], returning `(rest, popped)` tuple or `#empty`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [arr]: Array or `PVec` word.
+///
+/// ## Returns
+/// Pair `(updated_heap, tuple_or_atom)`.
+zed_jit_pvec_pop_owned(heap: RtHeap, at: AtomTable, arr: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [arr]) {
+    #some(p) -> p,
+    #none -> match seq_len_checked(heap, arr) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(n) -> if n == 0 { (heap, word_atom(at.empty)) } else {
+        match ensure_pvec_owned(heap, arr) {
+          #rtErr(e) -> (heap, rt_err_atom(at, e)),
+          (h1, pv) -> match heap_pvec_pop(h1, pv) {
+            #rtErr(e) -> (heap_release_live(h1, pv), rt_err_atom(at, e)),
+            (h2, rest_pv, popped) -> {
+              h3 = heap_release_live(h2, pv);
+              res = or_rt_err(h3, at, heap_alloc_tuple(h3, [rest_pv, popped]));
+              (h4, tup) = res;
+              h5 = heap_release_live(heap_release_live(h4, rest_pv), popped);
+              (h5, tup)
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Sets `arr[idx] = val` on array/`PVec` [arr] via `heap_pvec_set`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [arr]: Array or `PVec` word.
+/// - [idx_w]: Index word.
+/// - [val]: Replacement element word.
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pvec_or_atom)`.
+zed_jit_pvec_set_owned(heap: RtHeap, at: AtomTable, arr: Word, idx_w: Word, val: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [arr, idx_w, val]) {
+    #some(p) -> p,
+    #none -> match seq_len_checked(heap, arr) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(n) -> match preflight_seq_set_index(heap, n, idx_w) {
+        #typeErr -> (heap, word_atom(at.type_mismatch)),
+        #oob -> (heap, word_atom(at.out_of_bounds)),
+        #inBounds(idx) -> match ensure_pvec_owned(heap, arr) {
+          #rtErr(e) -> (heap, rt_err_atom(at, e)),
+          (h1, pv) -> {
+            res = or_rt_err(h1, at, heap_pvec_set(h1, pv, idx, val));
+            (h2, out) = res;
+            (heap_release_live(h2, pv), out)
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Concatenates two array/`PVec` words [a] and [b] into a new persistent `PVec`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [a]: Left sequence.
+/// - [b]: Right sequence.
+///
+/// ## Returns
+/// Pair `(updated_heap, concatenated_pvec_or_atom)`.
+zed_jit_pvec_concat_owned(heap: RtHeap, at: AtomTable, a: Word, b: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [a, b]) {
+    #some(p) -> p,
+    #none -> match seq_len_checked(heap, a) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(_) -> match seq_len_checked(heap, b) {
+        #none -> (heap, word_atom(at.type_mismatch)),
+        #some(_) -> {
+          xs = seq_items_vec(heap, a);
+          ys = seq_items_vec(heap, b);
+          both = loop i {
+            initial .out = xs;
+            while i < ys.len;
+            out' = out.push(ys[i] else #outOfBounds -> word_unit());
+          }.out;
+          or_rt_err(heap, at, heap_alloc_pvec(heap, both))
+        },
+      },
+    },
+  }
+}
+
+/// Computes exact length of any collection, string, bytes, or finite range word (`#none` if open/invalid).
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [w]: Collection or range word.
+///
+/// ## Returns
+/// `#some(len)` or `#none`.
+word_len_u128(heap: RtHeap, w: Word) -> #none | #some(int) = match heap_header(heap, w) {
+  #rtErr(_) -> #none,
+  hdr -> if hdr.tag == obj_tag_range() {
+    match heap_range_body(heap, w) {
+      #rtErr(_) -> #none,
+      rb -> {
+        n = exact_finite_len(rb);
+        if n >= 0 then #some(n) else #none
+      },
+    }
+  } else if hdr.tag == obj_tag_rope_leaf() || hdr.tag == obj_tag_rope_concat() {
+    match heap_rope_char_len(heap, w) { #rtErr(_) -> #none, n -> #some(n) }
+  } else if hdr.tag == obj_tag_pvec_root() { seq_len_checked(heap, w) } else if hdr.tag == obj_tag_array()
+    || hdr.tag == obj_tag_tuple()
+    || hdr.tag == obj_tag_bytes_buf()
+    || hdr.tag == obj_tag_bytes_slice()
+    || hdr.tag == obj_tag_pmap()
+    || hdr.tag == obj_tag_pset()
+    || hdr.tag == obj_tag_pam_seq() { #some(hdr.len) } else { #none },
+};

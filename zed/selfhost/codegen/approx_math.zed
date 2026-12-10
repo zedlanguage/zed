@@ -1,0 +1,151 @@
+//! Vectorized Remez minimax, PWL LUT, Newton-Raphson `@approx` math, and bilinear kernels umbrella.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math.rs
+
+import codegen.approx_math.emit_cg.{
+  CompiledApproxKernel,
+  compile_approx_kernel,
+  emit_approx_kernel_object,
+  inspect_approx_kernel_codegen,
+};
+
+import codegen.approx_math.exec.{
+  exec_approx_f32,
+  exec_approx_f64,
+  exec_bilinear_f32,
+  exec_bilinear_f64,
+  exec_bilinear_i64,
+};
+
+import codegen.approx_math.model.{ApproxCodegenInspection, ApproxMathError, ApproxMathPlan};
+
+import codegen.approx_math.plan.{plan_bilinear_kernel, select_newton_plan, select_remez_plan};
+
+import codegen.approx_math.plan_pwl.{synthesize_pwl_lut};
+
+import codegen.approx_math.reference.{
+  eval_approx_func_exact,
+  eval_de_groote_quat_i64_ref,
+  eval_gauss_complex_i64_ref,
+  eval_karatsuba_2limb_i64_ref,
+  eval_newton_func_exact,
+  eval_strassen_2x2_f64_ref,
+  eval_strassen_2x2_i64_ref,
+};
+
+import codegen.approx_math.types.{
+  ApproxBudget,
+  ApproxDomain,
+  ApproxFloatKind,
+  BilinearKernelKind,
+  NewtonFuncKind,
+  RemezFuncKind,
+  RemezSpec,
+};
+
+import codegen.s1_core.clif_ir.{OptLevel};
+
+import codegen.s1_core.target_info.{TargetKind};
+
+/// Plans, compiles, and inspects a Remez minimax polynomial kernel end-to-end.
+approx_plan_and_inspect_remez(symbol: Utf8String, spec: RemezSpec, target: TargetKind, use_fma: bool) -> #ok(
+  (ApproxMathPlan, ApproxCodegenInspection),
+)
+  | #err(ApproxMathError) {
+  match select_remez_plan(symbol, spec, target, false) {
+    #err(e) -> #err(e),
+    #ok(plan) -> match inspect_approx_kernel_codegen(plan, use_fma) {
+      #err(e2) -> #err(e2),
+      #ok(insp) -> #ok((plan, insp)),
+    },
+  }
+}
+
+/// Plans, compiles, and runs a PWL LUT kernel over sample inputs [xs].
+approx_pwl_eval_batch(
+  symbol: Utf8String,
+  func: RemezFuncKind,
+  fk: ApproxFloatKind,
+  domain: ApproxDomain,
+  budget: ApproxBudget,
+  target: TargetKind,
+  xs: [f64],
+) -> #ok([f64]) | #err(ApproxMathError) {
+  match synthesize_pwl_lut(symbol, func, fk, domain, budget, target, false) {
+    #err(e) -> #err(e),
+    #ok(plan) -> match compile_approx_kernel(plan, #speed) {
+      #err(e2) -> #err(e2),
+      #ok(k) -> if fk == #f64 then exec_approx_f64(k, xs) else exec_approx_f32(k, xs),
+    },
+  }
+}
+
+/// Plans, compiles, and runs a Newton-Raphson kernel over sample inputs [xs].
+approx_newton_eval_batch(
+  symbol: Utf8String,
+  func: NewtonFuncKind,
+  fk: ApproxFloatKind,
+  budget: ApproxBudget,
+  target: TargetKind,
+  xs: [f64],
+) -> #ok([f64]) | #err(ApproxMathError) {
+  match select_newton_plan(symbol, func, fk, budget, target, false) {
+    #err(e) -> #err(e),
+    #ok(plan) -> match compile_approx_kernel(plan, #speed) {
+      #err(e2) -> #err(e2),
+      #ok(k) -> if fk == #f64 then exec_approx_f64(k, xs) else exec_approx_f32(k, xs),
+    },
+  }
+}
+
+/// Plans, compiles, and emits object bytes for an exact or `@approx` bilinear kernel.
+approx_bilinear_compile_and_emit(
+  symbol: Utf8String,
+  kind: BilinearKernelKind,
+  target: TargetKind,
+  approx_opt_in: bool,
+  opt: OptLevel,
+) -> #ok((CompiledApproxKernel, [int])) | #err(ApproxMathError) {
+  match plan_bilinear_kernel(symbol, kind, target, approx_opt_in, false) {
+    #err(e) -> #err(e),
+    #ok(plan) -> match compile_approx_kernel(plan, opt) {
+      #err(e2) -> #err(e2),
+      #ok(k) -> match emit_approx_kernel_object(plan, opt) {
+        #err(e3) -> #err(e3),
+        #ok(obj) -> #ok((k, obj)),
+      },
+    },
+  }
+}
+
+/// Reference cross-check helper exercising exact scalar and bilinear reference oracles.
+approx_reference_smoke() -> bool {
+  e0 = eval_approx_func_exact(#exp, 0.0);
+  sq4 = eval_newton_func_exact(#sqrt, 4.0);
+  gc = eval_gauss_complex_i64_ref([1, 2], [3, 4]);
+  dq = eval_de_groote_quat_i64_ref([1, 0, 0, 0], [2, 3, 4, 5]);
+  ka = eval_karatsuba_2limb_i64_ref([2, 3], [5, 7]);
+  si = eval_strassen_2x2_i64_ref([1, 2, 3, 4], [5, 6, 7, 8]);
+  sf = eval_strassen_2x2_f64_ref([1.0, 0.0, 0.0, 1.0], [2.0, 3.0, 4.0, 5.0]);
+  e0 == 1.0
+    && sq4 == 2.0
+    && (gc[0] else #outOfBounds -> 0) == -5
+    && (dq[1] else #outOfBounds -> 0) == 3
+    && (ka[1] else #outOfBounds -> 0) == 29
+    && (si[0] else #outOfBounds -> 0) == 19
+    && (sf[3] else #outOfBounds -> 0.0) == 5.0
+}
+
+/// Dispatches compiled bilinear kernel over `i64` or `f64` arrays.
+approx_exec_bilinear_i64_or_f64(k: CompiledApproxKernel, ai: [int], bi: [int], af: [f64], bf: [f64]) -> #ok(
+  int,
+)
+  | #err(ApproxMathError) {
+  match exec_bilinear_i64(k, ai, bi) {
+    #ok(res) -> #ok(res.len),
+    #err(_) -> match exec_bilinear_f64(k, af, bf) {
+      #ok(res2) -> #ok(res2.len),
+      #err(_) -> match exec_bilinear_f32(k, af, bf) { #ok(res3) -> #ok(res3.len), #err(e) -> #err(e) },
+    },
+  }
+}

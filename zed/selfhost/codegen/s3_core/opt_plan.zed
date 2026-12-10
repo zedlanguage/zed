@@ -1,0 +1,213 @@
+//! Proof-driven optimization plan boundary types shared across Shard 3 modules.
+
+import codegen.s3_core.abi.{ValRepr};
+
+import zir.facts.{DomainSummary};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Scalar constant known statically during lowering (`zed_codegen::ConstScalar`).
+///
+/// ## Variants
+/// - [#unit]: Unit constant `()`.
+/// - [#bool]: Boolean constant.
+/// - [#int]: Signed 64-bit integer constant.
+/// - [#f32Bits]: Canonical-NaN IEEE-754 `f32` bit pattern.
+/// - [#f64Bits]: Canonical-NaN IEEE-754 `f64` bit pattern.
+type ConstScalar = #unit | #bool(bool) | #int(int) | #f32Bits(int) | #f64Bits(int);
+
+/// Counts of proof-driven optimizations applied across a module (`zed_codegen::OptStats`).
+///
+/// ## Fields
+/// - [unboxed_scalars]: Values promoted to unboxed SSA registers.
+/// - [elided_div_zero_checks]: Elided division/mod by-zero guards.
+/// - [elided_overflow_checks]: Elided signed `i64` overflow checks.
+/// - [elided_bounds_checks]: Elided array bounds checks.
+/// - [const_folded]: Pure nodes folded to compile-time constants.
+/// - [eliminated_branches]: Dead `Gamma` branches pruned statically.
+/// - [dce_eliminated]: Unused pure nodes eliminated.
+/// - [lvn_eliminated]: Redundant pure operations eliminated by CSE.
+/// - [reuse_sites]: Allocation nodes paired with `TryReuse`.
+/// - [contified_lambdas]: Local tail-called lambdas eliminated by contification.
+/// - [tail_calls_lowered]: Self-recursive tail calls lowered to loops.
+struct OptStats {
+  unboxed_scalars: int,
+  elided_div_zero_checks: int,
+  elided_overflow_checks: int,
+  elided_bounds_checks: int,
+  const_folded: int,
+  eliminated_branches: int,
+  dce_eliminated: int,
+  lvn_eliminated: int,
+  reuse_sites: int,
+  contified_lambdas: int,
+  tail_calls_lowered: int,
+}
+
+/// Returns zero-initialized [OptStats].
+///
+/// ## Returns
+/// Zeroed [OptStats].
+opt_stats_zero() -> OptStats = OptStats(
+  unboxed_scalars: 0,
+  elided_div_zero_checks: 0,
+  elided_overflow_checks: 0,
+  elided_bounds_checks: 0,
+  const_folded: 0,
+  eliminated_branches: 0,
+  dce_eliminated: 0,
+  lvn_eliminated: 0,
+  reuse_sites: 0,
+  contified_lambdas: 0,
+  tail_calls_lowered: 0,
+);
+
+/// Per-node optimization decisions consumed by SSA lowering (`zed_codegen::NodeOptInfo`).
+///
+/// ## Fields
+/// - [is_dead]: `true` when this pure node has zero live uses.
+/// - [cse_alias]: Optional already-computed equivalent value ID.
+/// - [const_fold]: Optional statically folded scalar constant.
+/// - [elide_div_zero]: `true` when divisor is proved non-zero / positive.
+/// - [elide_overflow]: `true` when `i64` arithmetic cannot overflow.
+/// - [elide_bounds]: `true` when `ArrayGet` index is proved in bounds.
+/// - [static_gamma_branch]: Optional statically selected `Gamma` arm index.
+/// - [reuse_from]: Optional dying RC value reused in place.
+struct NodeOptInfo {
+  is_dead: bool,
+  cse_alias: #none | #some(ValueId),
+  const_fold: #none | #some(ConstScalar),
+  elide_div_zero: bool,
+  elide_overflow: bool,
+  elide_bounds: bool,
+  static_gamma_branch: #none | #some(int),
+  reuse_from: #none | #some(ValueId),
+}
+
+/// Returns a default [NodeOptInfo] with no optimizations active.
+///
+/// ## Returns
+/// Default [NodeOptInfo].
+node_opt_info_default() -> NodeOptInfo = NodeOptInfo(
+  is_dead: false,
+  cse_alias: #none,
+  const_fold: #none,
+  elide_div_zero: false,
+  elide_overflow: false,
+  elide_bounds: false,
+  static_gamma_branch: #none,
+  reuse_from: #none,
+);
+
+/// Module-wide proof optimization plan boundary mirroring `zed_codegen::ModuleOptPlan`.
+///
+/// ## Fields
+/// - [enabled]: Whether proof-driven optimizations were enabled.
+/// - [val_reprs]: Dense map from `ValueId` index to [ValRepr].
+/// - [node_opts]: Dense map from `NodeId` index to [NodeOptInfo].
+/// - [stats]: Optimization summary counters.
+/// - [region_calls]: Dense per-region flag indicating whether any `Apply` exists.
+struct ModuleOptPlan {
+  enabled: bool,
+  val_reprs: [ValRepr],
+  node_opts: [NodeOptInfo],
+  stats: OptStats,
+  region_calls: [bool],
+}
+
+/// Creates a conservative [ModuleOptPlan] for [zir] with all values `#boxedWord`.
+///
+/// ## Params
+/// - [zir]: Target `ZirModule`.
+/// - [enabled]: Whether optimization mode is flagged enabled.
+///
+/// ## Returns
+/// Initialized [ModuleOptPlan].
+module_opt_plan_default(zir: ZirModule, enabled: bool) -> ModuleOptPlan {
+  val_reprs = loop i {
+    initial .out: [ValRepr] = [];
+    while i < zir.values.len;
+    out' = out.push(#boxedWord);
+  }.out;
+  node_opts = loop i {
+    initial .out: [NodeOptInfo] = [];
+    while i < zir.nodes.len;
+    out' = out.push(node_opt_info_default());
+  }.out;
+  region_calls = loop i {
+    initial .out: [bool] = [];
+    while i < zir.regions.len;
+    out' = out.push(true);
+  }.out;
+  ModuleOptPlan(enabled:, val_reprs:, node_opts:, stats: opt_stats_zero(), region_calls:)
+}
+
+/// Returns the chosen [ValRepr] for [vid] (defaulting to `#boxedWord`).
+///
+/// ## Params
+/// - [plan]: Optimization plan.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Selected [ValRepr].
+module_opt_plan_repr(plan: ModuleOptPlan, vid: ValueId) -> ValRepr {
+  if vid >= 0 && vid < plan.val_reprs.len { plan.val_reprs[vid] else #outOfBounds -> #boxedWord } else {
+    #boxedWord
+  }
+}
+
+/// Returns the [NodeOptInfo] for [nid] (defaulting to [node_opt_info_default]).
+///
+/// ## Params
+/// - [plan]: Optimization plan.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Per-node optimization info.
+module_opt_plan_node(plan: ModuleOptPlan, nid: NodeId) -> NodeOptInfo {
+  if nid >= 0 && nid < plan.node_opts.len {
+    plan.node_opts[nid] else #outOfBounds -> node_opt_info_default()
+  } else { node_opt_info_default() }
+}
+
+/// Returns `true` when [rid] or any nested non-lambda child region may perform a call.
+///
+/// ## Params
+/// - [plan]: Optimization plan.
+/// - [rid]: Target `RegionId`.
+///
+/// ## Returns
+/// `true` if calls may occur.
+module_opt_plan_region_has_calls(plan: ModuleOptPlan, rid: RegionId) -> bool {
+  if rid >= 0 && rid < plan.region_calls.len { plan.region_calls[rid] else #outOfBounds -> true } else {
+    true
+  }
+}
+
+/// Extracts tight integer `(lo, hi)` bounds from a [DomainSummary] when bounded on both sides.
+///
+/// ## Params
+/// - [dom]: Domain refinement summary.
+///
+/// ## Returns
+/// `#some((lo, hi))` when closed bounds exist, else `#none`.
+domain_bounds(dom: DomainSummary) -> #none | #some((int, int)) {
+  if dom.is_bottom { #none } else {
+    match dom.finite_set {
+      #some(xs) -> if xs.len > 0 {
+        lo = xs[0] else #outOfBounds -> 0;
+        hi = xs[xs.len - 1] else #outOfBounds -> lo;
+        #some((lo, hi))
+      } else { #none },
+      #none -> match dom.interval {
+        #none -> #none,
+        iv -> match iv.lo {
+          #none -> #none,
+          #some(lo) -> match iv.hi { #none -> #none, #some(hi) -> #some((lo, hi)) },
+        },
+      },
+    }
+  }
+}

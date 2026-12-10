@@ -1,0 +1,133 @@
+//! Exact `i128` signed-tropical lifting and overflow-checked projection for `TropicalI64`.
+//!
+//! Mirrors: crates/zed-opt/src/newton_fix/tropical_exact.rs (`Trop128::from_semi`, `Trop128::to_semi`,
+//! `lift_system`, `project`) in pure `SyntaxMode::DotAssign` Zed. Top-level exact matrix closure, Newton, and
+//! naive Kleene drivers live in `opt.newton_fix.tropical_exact_ops` and `opt.newton_fix.solver_ops`.
+//!
+//! ## Invariants
+//! - Every `TropicalI64` system lifts into exact `#trop128` before iteration; `#tropI64Overflow` lifts to
+//!   sticky `#trop128Overflow` rather than `+∞`.
+//! - [project_trop128] fails closed with `#overflow` (`NewtonError::Overflow`) if any `#trop128Overflow`
+//!   survives into the output vector, while finite `i128` values outside `[I64_MIN, I64_MAX]` project cleanly
+//!   to `#tropI64Overflow`.
+
+import opt.newton_fix.poly.{
+  NewtonError,
+  PolySystem,
+  empty_poly_term,
+  poly_expr_new,
+  poly_expr_with_term,
+  poly_system_add_equation,
+  poly_system_new,
+  poly_term_new,
+};
+
+import opt.newton_fix.semiring.{SemiVal, SemiringKind};
+
+import opt.newton_fix.semiring_ops.{
+  get_semi,
+  semi_from_tropical_signed_i128,
+  semi_is_zero,
+  semi_tropical_signed_i128,
+  semi_zero,
+};
+
+/// Lifts a signed-tropical `SemiVal` [v] into exact `#trop128` (`Trop128::from_semi`).
+///
+/// Non-zero values whose `semi_tropical_signed_i128` returns `#noSignedTrop` (such as `#tropI64Overflow`)
+/// lift to sticky `#trop128Overflow`.
+///
+/// ## Params
+/// - [v]: Source semiring element.
+///
+/// ## Returns
+/// `#trop128Inf`, `#trop128NegInf`, `#trop128Fin(w)`, or `#trop128Overflow`.
+trop128_from_semi(v: SemiVal) -> SemiVal = match semi_tropical_signed_i128(v) {
+  #hasSignedTrop(#signedNegInf) -> #trop128NegInf,
+  #hasSignedTrop(#signedFin(w)) -> #trop128Fin(w),
+  #noSignedTrop -> if semi_is_zero(v) then #trop128Inf else #trop128Overflow,
+};
+
+/// Projects an exact `#trop128` value [v] back into target semiring [kind] (`Trop128::to_semi`).
+///
+/// Fails closed with `#overflow` when [v] is `#trop128Overflow` or [kind] rejects signed-tropical encoding.
+///
+/// ## Params
+/// - [v]: Exact `#trop128` value.
+/// - [kind]: Target `SemiringKind` (typically `#tropicalI64`).
+///
+/// ## Returns
+/// Projected `SemiVal`, or `#overflow` (`NewtonError`).
+trop128_to_semi(v: SemiVal, kind: SemiringKind) -> SemiVal | NewtonError = match v {
+  #trop128Inf -> semi_zero(kind),
+  #trop128NegInf -> match semi_from_tropical_signed_i128(kind, #signedNegInf) {
+    #someSemiVal(sv) -> sv,
+    #noSemiVal -> #overflow,
+  },
+  #trop128Fin(w) -> match semi_from_tropical_signed_i128(kind, #signedFin(w)) {
+    #someSemiVal(sv) -> sv,
+    #noSemiVal -> #overflow,
+  },
+  #trop128Overflow -> #overflow,
+  _ -> #overflow,
+};
+
+/// Projects a vector of exact `#trop128` values into [kind], failing closed on any `#overflow`.
+///
+/// Mirrors `tropical_exact::project` in `crates/zed-opt/src/newton_fix/tropical_exact.rs`.
+///
+/// ## Params
+/// - [values]: Solved `#trop128` values.
+/// - [kind]: Target `SemiringKind`.
+///
+/// ## Returns
+/// Projected `SemiVal` vector, or `#overflow` (`NewtonError`).
+project_trop128(values: [SemiVal], kind: SemiringKind) -> [SemiVal] | NewtonError {
+  scan = loop i {
+    initial .out: [SemiVal] = [];
+    initial .failed = false;
+    while i < values.len && !failed;
+    v = get_semi(values, i, #trop128Inf);
+    match trop128_to_semi(v, kind) {
+      #overflow -> {
+        failed' = true;
+      },
+      #invalidConfig(_) -> {
+        failed' = true;
+      },
+      #invalidVar(_, _) -> {
+        failed' = true;
+      },
+      #sccDimExceeded(_, _) -> {
+        failed' = true;
+      },
+      #matrixDimMismatch(_, _) -> {
+        failed' = true;
+      },
+      sv -> {
+        out' = out.push(sv);
+      },
+    };
+  };
+  if scan.failed then #overflow else scan.out
+}
+
+/// Lifts every equation and monomial of [sys] into an exact `#trop128` `PolySystem`.
+///
+/// ## Params
+/// - [sys]: Input signed-tropical `PolySystem`.
+///
+/// ## Returns
+/// Lifted `PolySystem` with `kind = #trop128` and canonically sorted term variables.
+lift_system(sys: PolySystem) -> PolySystem = loop ei {
+  initial .lifted = poly_system_new(#trop128);
+  while ei < sys.equations.len;
+  eq = sys.equations[ei] else #outOfBounds -> poly_expr_new();
+  expr = loop ti {
+    initial .cur = poly_expr_new();
+    while ti < eq.terms.len;
+    term = eq.terms[ti] else #outOfBounds -> empty_poly_term();
+    cur' = poly_expr_with_term(cur, poly_term_new(trop128_from_semi(term.coeff), term.vars));
+  }.cur;
+  lifted' = poly_system_add_equation(lifted, expr).sys;
+}.lifted;

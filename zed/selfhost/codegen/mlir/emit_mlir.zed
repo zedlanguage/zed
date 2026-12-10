@@ -1,0 +1,347 @@
+//! Native MLIR text emitter (`vector<2xi64>`, `memref`, `arith`, `cf`, `func`) and fork shims.
+//!
+//! Mirrors: crates/zed-codegen/src/mlir/emit.rs
+
+import codegen.mlir.primitive.{MlirArg, MlirFunction, MlirInst, MlirProgram};
+
+import codegen.s2_core.bits.{int_str, str_join};
+
+/// Vector-valued 2x64-bit word MLIR carrier type.
+local word_mlir_ty() -> Utf8String = "vector<2xi64>";
+
+/// Builds comma-separated list of [n] copies of `vector<2xi64>`.
+local repeat_word_types(n: int) -> Utf8String {
+  ps = loop i {
+    initial .out: [Utf8String] = [];
+    while i < n;
+    out' = out.push(word_mlir_ty());
+  }.out;
+  str_join(ps, ", ")
+}
+
+/// Emits one operand load/constant into `(out, next_temp, temp_name)`.
+local emit_arg(out: Utf8String, n: int, a: MlirArg) -> (Utf8String, int, Utf8String) {
+  v = "%t" ++ int_str(n);
+  w = word_mlir_ty();
+  line = match a {
+    #reg(i) -> v ++ " = memref.load %s" ++ int_str(i) ++ "[] : memref<" ++ w ++ ">\n",
+    #word(tag, bits) -> v
+      ++ " = arith.constant dense<["
+      ++ int_str(tag)
+      ++ ", "
+      ++ int_str(bits)
+      ++ "]> : "
+      ++ w
+      ++ "\n",
+  };
+  (out ++ line, n + 1, v)
+}
+
+/// Appends a `memref.store` saving [v] into slot `%s<i>`.
+local emit_save(out: Utf8String, i: int, v: Utf8String) -> Utf8String {
+  out ++ "memref.store " ++ v ++ ", %s" ++ int_str(i) ++ "[] : memref<" ++ word_mlir_ty() ++ ">\n"
+}
+
+/// Emitter state accumulating MLIR text, sorted external declarations, and temp counter.
+local struct MlirEmitState { out: Utf8String, decls: Utf8String ->? int, decl_names: [Utf8String], n: int }
+
+/// Emits a `func.call` to [name] and stores its result into slot [d].
+local emit_call(
+  st: MlirEmitState,
+  d: int,
+  name: Utf8String,
+  args: [MlirArg],
+  external: bool,
+) -> MlirEmitState {
+  (decls1, dnames1) = if external && !st.decls.contains(name) {
+    (st.decls.set(name, args.len), st.decl_names.push(name))
+  } else if external { (st.decls.set(name, args.len), st.decl_names) } else { (st.decls, st.decl_names) };
+  a_st = loop i {
+    initial .o = st.out;
+    initial .cnt = st.n;
+    initial .vs: [Utf8String] = [];
+    while i < args.len;
+    a = args[i] else #outOfBounds -> #word(0, 0);
+    (o2, c2, vn) = emit_arg(o, cnt, a);
+    o' = o2;
+    cnt' = c2;
+    vs' = vs.push(vn);
+  };
+  v = "%t" ++ int_str(a_st.cnt);
+  call_line = v
+    ++ " = func.call @"
+    ++ name
+    ++ "("
+    ++ str_join(a_st.vs, ", ")
+    ++ ") : ("
+    ++ repeat_word_types(args.len)
+    ++ ") -> "
+    ++ word_mlir_ty()
+    ++ "\n";
+  o_fin = emit_save(a_st.o ++ call_line, d, v);
+  MlirEmitState(out: o_fin, decls: decls1, decl_names: dnames1, n: a_st.cnt + 1)
+}
+
+/// Converts register indices into `[MlirArg]`.
+local regs_to_args(rs: [int]) -> [MlirArg] {
+  loop i {
+    initial .out: [MlirArg] = [];
+    while i < rs.len;
+    out' = out.push(#reg(rs[i] else #outOfBounds -> 0));
+  }.out
+}
+
+/// Emits one [MlirFunction] `@zir<fn_idx>` into [st].
+local emit_function(st: MlirEmitState, f: MlirFunction, fn_idx: int) -> MlirEmitState {
+  w = word_mlir_ty();
+  pars = loop i {
+    initial .ps: [Utf8String] = [];
+    while i < f.params.len;
+    r = f.params[i] else #outOfBounds -> 0;
+    ps' = ps.push("%p" ++ int_str(r) ++ ": " ++ w);
+  }.ps;
+  o0 = st.out ++ "func.func @zir" ++ int_str(fn_idx) ++ "(" ++ str_join(pars, ", ") ++ ") -> " ++ w ++ " {\n";
+  o1 = loop r {
+    initial .cur = o0;
+    while r < f.slots;
+    cur' = cur ++ "%s" ++ int_str(r) ++ " = memref.alloca() : memref<" ++ w ++ ">\n";
+  }.cur;
+  o2 = loop i {
+    initial .cur = o1;
+    while i < f.params.len;
+    r = f.params[i] else #outOfBounds -> 0;
+    cur' = emit_save(cur, r, "%p" ++ int_str(r));
+  }.cur;
+  def_op: MlirInst = #jump(0);
+  s_body = loop off {
+    initial .cur = st with { out = o2 };
+    while off < f.ops.len;
+    op = f.ops[off] else #outOfBounds -> def_op;
+    cur' = emit_one_op(cur, fn_idx, off, op);
+  }.cur;
+  s_body with { out = s_body.out ++ "}\n" }
+}
+
+/// Emits one [MlirInst] at [off] inside `@zir<fn_idx>`.
+local emit_one_op(st: MlirEmitState, fn_idx: int, off: int, op: MlirInst) -> MlirEmitState {
+  w = word_mlir_ty();
+  match op {
+    #copy(r, a) -> {
+      (o1, n1, v) = emit_arg(st.out, st.n, a);
+      st with { out = emit_save(o1, r, v), n = n1 }
+    },
+    #eval(r, name, args) -> emit_call(st, r, "z_" ++ name, args, true),
+    #call(r, fid, args) -> emit_call(st, r, "zir" ++ int_str(fid), regs_to_args(args), false),
+    #fork(r, _, args, guard) -> {
+      ga: MlirArg = match guard { #none -> #word(1, 1), #some(g) -> #reg(g) };
+      fargs = regs_to_args(args).push(ga);
+      emit_call(st, r, "fork" ++ int_str(fn_idx) ++ "_" ++ int_str(off), fargs, true)
+    },
+    #trace(r, id) -> emit_call(st, r, "z_trace", [#reg(r), #word(0, id)], true),
+    #jump(l) -> st with { out = st.out ++ "cf.br ^b" ++ int_str(l) ++ "\n" },
+    #label(l) -> st with { out = st.out ++ "^b" ++ int_str(l) ++ ":\n" },
+    #branch(r, y, no) -> {
+      (o1, n1, v) = emit_arg(st.out, st.n, #reg(r));
+      os = int_str(off);
+      br_txt = "%x"
+        ++ os
+        ++ " = vector.extract "
+        ++ v
+        ++ "[1] : i64 from "
+        ++ w
+        ++ "\n%zero"
+        ++ os
+        ++ " = arith.constant 0 : i64\n%c"
+        ++ os
+        ++ " = arith.cmpi ne, %x"
+        ++ os
+        ++ ", %zero"
+        ++ os
+        ++ " : i64\ncf.cond_br %c"
+        ++ os
+        ++ ", ^b"
+        ++ int_str(y)
+        ++ ", ^b"
+        ++ int_str(no)
+        ++ "\n";
+      st with { out = o1 ++ br_txt, n = n1 }
+    },
+    #ret(r) -> {
+      (o1, n1, v) = emit_arg(st.out, st.n, #reg(r));
+      st with { out = o1 ++ "func.return " ++ v ++ " : " ++ w ++ "\n", n = n1 }
+    },
+  }
+}
+
+/// Sorts string keys lexicographically in `O(K log K)` to match Rust `BTreeMap` order.
+local sort_strs(xs: [Utf8String]) -> [Utf8String] {
+  if xs.len <= 1 { xs } else {
+    loop {
+      initial run = 1;
+      initial .cur = xs;
+      while run < cur.len;
+      cur' = merge_str_pass(cur, run);
+      run' = run * 2;
+    }.cur
+  }
+}
+
+/// One bottom-up merge pass over string array [xs].
+local merge_str_pass(xs: [Utf8String], run: int) -> [Utf8String] {
+  n = xs.len;
+  loop {
+    initial pos = 0;
+    initial .out: [Utf8String] = [];
+    while pos < n;
+    mid = if pos + run < n then pos + run else n;
+    hi = if pos + 2 * run < n then pos + 2 * run else n;
+    out' = out.concat(merge_str_two(xs, pos, mid, hi));
+    pos' = hi;
+  }.out
+}
+
+/// Merges two sorted string slices `xs[lo..mid]` and `xs[mid..hi]`.
+local merge_str_two(xs: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] {
+  total = hi - lo;
+  loop step {
+    initial ia = lo;
+    initial ib = mid;
+    initial .out: [Utf8String] = [];
+    while step < total;
+    if ia < mid && ib < hi {
+      sa = xs[ia] else #outOfBounds -> "";
+      sb = xs[ib] else #outOfBounds -> "";
+      if sa <= sb {
+        ia' = ia + 1;
+        out' = out.push(sa);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(sb);
+      };
+    } else if ia < mid {
+      out' = out.push(xs[ia] else #outOfBounds -> "");
+      ia' = ia + 1;
+    } else {
+      out' = out.push(xs[ib] else #outOfBounds -> "");
+      ib' = ib + 1;
+    };
+  }.out
+}
+
+/// Emits complete textual MLIR module matching `mlir/emit.rs::module` character-for-character.
+emit_mlir_module(p: MlirProgram) -> Utf8String {
+  empty_d: Utf8String ->? int = Map();
+  st0 = MlirEmitState(out: "module {\n", decls: empty_d, decl_names: [], n: 0);
+  def_fn: MlirFunction = MlirFunction(params: [], slots: 0, ops: []);
+  st1 = loop i {
+    initial .cur = st0;
+    while i < p.functions.len;
+    f = p.functions[i] else #outOfBounds -> def_fn;
+    cur' = emit_function(cur, f, i);
+  }.cur;
+  sorted_names = sort_strs(st1.decl_names);
+  w = word_mlir_ty();
+  o_fin = loop i {
+    initial .out = st1.out;
+    while i < sorted_names.len;
+    nm = sorted_names[i] else #outOfBounds -> "";
+    arity = st1.decls.get(nm) else #notFound -> 0;
+    out' = out ++ "func.func private @" ++ nm ++ "(" ++ repeat_word_types(arity) ++ ") -> " ++ w ++ "\n";
+  }.out;
+  o_fin ++ "}\n"
+}
+
+/// Emits C++ pthread fork dispatch wrappers matching `mlir/emit.rs::forks`.
+emit_mlir_forks(p: MlirProgram) -> Utf8String {
+  def_fn: MlirFunction = MlirFunction(params: [], slots: 0, ops: []);
+  def_op: MlirInst = #jump(0);
+  loop i {
+    initial .s = "";
+    while i < p.functions.len;
+    f = p.functions[i] else #outOfBounds -> def_fn;
+    s' = loop j {
+      initial .acc = s;
+      while j < f.ops.len;
+      op = f.ops[j] else #outOfBounds -> def_op;
+      acc' = match op {
+        #fork(_, children, args, _) -> acc
+          ++ emit_one_fork("fork" ++ int_str(i) ++ "_" ++ int_str(j), children, args.len),
+        _ -> acc,
+      };
+    }.acc;
+  }.s
+}
+
+/// Emits one C++ fork dispatch wrapper function.
+local emit_one_fork(name: Utf8String, children: [int], n: int) -> Utf8String {
+  n_arr = if n > 1 then n else 1;
+  params = loop i {
+    initial .out: [Utf8String] = [];
+    while i < n;
+    out' = out.push("W a" ++ int_str(i));
+  }.out;
+  vals = loop i {
+    initial .out: [Utf8String] = [];
+    while i < n;
+    out' = out.push("a" ++ int_str(i));
+  }.out;
+  fields = loop i {
+    initial .out: [Utf8String] = [];
+    while i < n;
+    out' = out.push("j->a[" ++ int_str(i) ++ "]");
+  }.out;
+  p_str = str_join(params, ",");
+  f_str = str_join(fields, ",");
+  v_str = str_join(vals, ",");
+  decls = loop ci {
+    initial .out = "struct " ++ name ++ "_job { W a[" ++ int_str(n_arr) ++ "]; W out; int branch; };\n";
+    while ci < children.len;
+    ch = children[ci] else #outOfBounds -> 0;
+    out' = out ++ "FN W zir" ++ int_str(ch) ++ "(" ++ p_str ++ ");\n";
+  }.out;
+  run_hdr = decls
+    ++ "static void* "
+    ++ name
+    ++ "_run(void* raw){auto j=("
+    ++ name
+    ++ "_job*)raw;switch(j->branch){\n";
+  cases = loop k {
+    initial .out = run_hdr;
+    while k < children.len;
+    ch = children[k] else #outOfBounds -> 0;
+    out' = out ++ "case " ++ int_str(k) ++ ":j->out=zir" ++ int_str(ch) ++ "(" ++ f_str ++ ");break;\n";
+  }.out;
+  pars_g = str_join(params.push("W guard"), ",");
+  ks = int_str(children.len);
+  l1 = "}}return nullptr;}\nFN W "
+    ++ name
+    ++ "("
+    ++ pars_g
+    ++ "){ "
+    ++ name
+    ++ "_job jobs["
+    ++ ks
+    ++ "];pthread_t threads["
+    ++ ks
+    ++ "];W args["
+    ++ int_str(n_arr)
+    ++ "]={"
+    ++ v_str
+    ++ "};\n";
+  l2 = "for(int i=0;i<"
+    ++ ks
+    ++ ";i++){memcpy(jobs[i].a,args,sizeof(args));jobs[i].branch=i;if(guard.y){"
+    ++ "if(pthread_create(&threads[i],nullptr,"
+    ++ name
+    ++ "_run,&jobs[i]))return fault();}else "
+    ++ name
+    ++ "_run(&jobs[i]);}\n";
+  l3 = "if(guard.y)for(int i=0;i<"
+    ++ ks
+    ++ ";i++)if(pthread_join(threads[i],nullptr))return fault(); W tuple=z_alloc(word(7,"
+    ++ ks
+    ++ ")); for(int i=0;i<"
+    ++ ks
+    ++ ";i++){if(jobs[i].out.x==4)return jobs[i].out;z_store(tuple,integer(i),jobs[i].out);}return tuple;}\n";
+  cases ++ l1 ++ l2 ++ l3
+}

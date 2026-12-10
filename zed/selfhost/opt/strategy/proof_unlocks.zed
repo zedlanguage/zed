@@ -1,0 +1,261 @@
+//! Static proof-unlock descriptors (`0..9`) and bit-exact `proof_catalog_digest` helper supporting
+//! `opt.strategy.opt_plan`.
+//!
+//! Mirrors: crates/zed-opt/src/proof_catalog/catalog.rs (first 9 descriptors plus `proof_catalog_digest`) so
+//! `opt_strategy_digest()` matches Rust bit-for-bit. Remaining 9 descriptors (`9..18`) live in
+//! `opt.strategy.proof_unlocks_ext`.
+//!
+//! ## Invariants
+//! - Every descriptor field and summary string matches Rust `proof_catalog::catalog` byte-for-byte.
+//! - [proof_catalog_digest] matches Rust `zed_opt::proof_catalog::proof_catalog_digest()` bit-for-bit.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import opt.strategy.proof_unlocks_ext.{
+  u_bijective_swizzle_fusion,
+  u_calm_barrier_elimination,
+  u_cryptosafe_branchless_guard,
+  u_defunctionalize_and_trmc,
+  u_egraph_ac_flattening,
+  u_perceus_in_place_reuse,
+  u_pure_speculative_hoist,
+  u_structural_rvsdg_control,
+  u_trap_elision_div_overflow_nan,
+};
+
+import opt.strategy.proof_unlocks_types.{
+  OptimizationUnlockId,
+  ProofUnlockEntry,
+  all_optimization_unlocks,
+  optimization_unlock_index,
+  static_proof_source_tag,
+};
+
+import opt.strategy.types.{classical_pass_index, pass_complexity_tag};
+
+/// Returns the canonical BLAKE3 domain tag for [proof_catalog_digest].
+///
+/// ## Returns
+/// `"zed.opt.proof_catalog.v1"`.
+proof_catalog_digest_domain() -> Utf8String = "zed.opt.proof_catalog.v1";
+
+/// Returns the descriptor for `AliasFreeVectorization`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#aliasFreeVectorization`.
+local u_alias_free_vec() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #aliasFreeVectorization,
+  name: "alias_free_vectorization",
+  primary_proof: #ddgEdgeRankAndTraceOrder,
+  supporting_proofs: [#injectivityWitness, #perceusAliasUnique],
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  linked_classical_passes: [#loopVectorize, #slpVectorizer],
+  requires_affine_layout: true,
+  cryptosafe_admissible: true,
+  summary: "Tier-1/2 acyclic DDG + immutable heap + is_affine==true enable EVL SIMD vectorization",
+);
+
+/// Returns the descriptor for `HyperplaneWavefrontTiling`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#hyperplaneWavefrontTiling`.
+local u_hyperplane_tiling() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #hyperplaneWavefrontTiling,
+  name: "hyperplane_wavefront_tiling",
+  primary_proof: #ddgEdgeRankAndTraceOrder,
+  supporting_proofs: [#injectivityWitness, #perceusAliasUnique],
+  classical_cost: #exponentialWorstCase,
+  zed_cost: #oNLogN,
+  linked_classical_passes: [#polyhedralPollyGraphite],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "Verified TraceOrderCert normal.dep>=1 schedules lock-free d-D hyperplane wavefronts",
+);
+
+/// Returns the descriptor for `ZeroCheckBoundedLookback`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#zeroCheckBoundedLookback`.
+local u_bounded_lookback() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #zeroCheckBoundedLookback,
+  name: "zero_check_bounded_lookback",
+  primary_proof: #ddgEdgeRankAndTraceOrder,
+  supporting_proofs: [#edgeFactDomain],
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  linked_classical_passes: [#indVarSimplifyScev],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "StaticallyProved SliceLastK/DynamicLookback inside FixedRing elides runtime OOB checks",
+);
+
+/// Returns the descriptor for `NicheUnboxingI64`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#nicheUnboxingI64`.
+local u_niche_i64() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #nicheUnboxingI64,
+  name: "niche_unboxing_i64",
+  primary_proof: #edgeFactDomain,
+  supporting_proofs: [#carrierMask],
+  classical_cost: #oNLogN,
+  zed_cost: #o1,
+  linked_classical_passes: [#mem2RegSroa],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "int[0..=i64::MAX] | #a_1..#a_k unboxes into single I64 register using negative sentinels",
+);
+
+/// Returns the descriptor for `NicheUnboxingPtr`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#nicheUnboxingPtr`.
+local u_niche_ptr() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #nicheUnboxingPtr,
+  name: "niche_unboxing_ptr",
+  primary_proof: #carrierMask,
+  supporting_proofs: [],
+  classical_cost: #oN2,
+  zed_cost: #o1,
+  linked_classical_passes: [#argPromotion, #gccIpaSra],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "HeapRc | #a_1..#a_k (k<=7) packs 0 and low-tag bits 0b001..0b111 with zero RC on sentinels",
+);
+
+/// Returns the descriptor for `NicheUnboxingF64`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#nicheUnboxingF64`.
+local u_niche_f64() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #nicheUnboxingF64,
+  name: "niche_unboxing_f64",
+  primary_proof: #edgeFactDomain,
+  supporting_proofs: [#carrierMask],
+  classical_cost: #oNLogN,
+  zed_cost: #o1,
+  linked_classical_passes: [#mem2RegSroa],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "f64[nonNaN] | #atom encodes #atom in canonical quiet NaN bits inside a single F64 register",
+);
+
+/// Returns the descriptor for `UnboxedSingletonWrapper`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#unboxedSingletonWrapper`.
+local u_unboxed_singleton() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #unboxedSingletonWrapper,
+  name: "unboxed_singleton_wrapper",
+  primary_proof: #carrierMask,
+  supporting_proofs: [#rvsdgStructure],
+  classical_cost: #oN2,
+  zed_cost: #o1,
+  linked_classical_passes: [#mem2RegSroa, #argPromotion, #gccIpaSra],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "Sole-constructor #tag(T) erases tag and heap wrapper completely for zero-cost nominal types",
+);
+
+/// Returns the descriptor for `FastDivInvariantHoist`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#fastDivInvariantHoist`.
+local u_fast_div() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #fastDivInvariantHoist,
+  name: "fast_div_invariant_hoist",
+  primary_proof: #edgeFactDomain,
+  supporting_proofs: [#rvsdgStructure],
+  classical_cost: #oNLogN,
+  zed_cost: #oN,
+  linked_classical_passes: [#strengthReductionFastDiv],
+  requires_affine_layout: true,
+  cryptosafe_admissible: true,
+  summary: "Loop-invariant d: int[1..] hoists exact (magic, shift) mul-hi replacing hardware idiv",
+);
+
+/// Returns the descriptor for `BoundsCheckElisionOrSingleBranch`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#boundsCheckElisionOrSingleBranch`.
+local u_bounds_check() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #boundsCheckElisionOrSingleBranch,
+  name: "bounds_check_elision_or_single_branch",
+  primary_proof: #edgeFactDomain,
+  supporting_proofs: [#rvsdgStructure],
+  classical_cost: #exponentialWorstCase,
+  zed_cost: #oN,
+  linked_classical_passes: [#boundsCheckElim, #loopUnswitch],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "0<=i<len + 3-region boundary unswitch elides checks; dynamic indices use UInt(i)<UInt(len)",
+);
+
+/// Exhaustive wildcard-free $O(1)$ lookup returning the `ProofUnlockEntry` for [id].
+///
+/// ## Params
+/// - [id]: Target `OptimizationUnlockId`.
+///
+/// ## Returns
+/// Complete `ProofUnlockEntry` for [id].
+proof_unlock_entry(id: OptimizationUnlockId) -> ProofUnlockEntry = match id {
+  #aliasFreeVectorization -> u_alias_free_vec(),
+  #hyperplaneWavefrontTiling -> u_hyperplane_tiling(),
+  #zeroCheckBoundedLookback -> u_bounded_lookback(),
+  #nicheUnboxingI64 -> u_niche_i64(),
+  #nicheUnboxingPtr -> u_niche_ptr(),
+  #nicheUnboxingF64 -> u_niche_f64(),
+  #unboxedSingletonWrapper -> u_unboxed_singleton(),
+  #fastDivInvariantHoist -> u_fast_div(),
+  #boundsCheckElisionOrSingleBranch -> u_bounds_check(),
+  #trapElisionDivOverflowNan -> u_trap_elision_div_overflow_nan(),
+  #perceusInPlaceReuse -> u_perceus_in_place_reuse(),
+  #bijectiveSwizzleFusion -> u_bijective_swizzle_fusion(),
+  #pureSpeculativeHoist -> u_pure_speculative_hoist(),
+  #structuralRvsdgControl -> u_structural_rvsdg_control(),
+  #calmBarrierElimination -> u_calm_barrier_elimination(),
+  #eGraphAcFlattening -> u_egraph_ac_flattening(),
+  #defunctionalizeAndTrmc -> u_defunctionalize_and_trmc(),
+  #cryptosafeBranchlessGuard -> u_cryptosafe_branchless_guard(),
+};
+
+/// Computes the deterministic canonical BLAKE3 digest over all 18 proof-unlock entries.
+///
+/// ## Returns
+/// 32-byte `Digest` matching Rust `zed_opt::proof_catalog::proof_catalog_digest()` bit-for-bit.
+proof_catalog_digest() -> Digest {
+  all_u = all_optimization_unlocks();
+  h0 = hasher_with_domain(proof_catalog_digest_domain()).write_u64(all_u.len);
+  // Stream every unlock's fixed metadata bytes, strings, proof tags, and linked pass indices.
+  h_fin = loop i {
+    initial .h = h0;
+    while i < all_u.len;
+    id = all_u[i] else #outOfBounds -> #aliasFreeVectorization;
+    e = proof_unlock_entry(id);
+    meta = [
+      optimization_unlock_index(e.id),
+      static_proof_source_tag(e.primary_proof),
+      pass_complexity_tag(e.classical_cost),
+      pass_complexity_tag(e.zed_cost),
+      if e.requires_affine_layout then 1 else 0,
+      if e.cryptosafe_admissible then 1 else 0,
+    ];
+    ha = h.write_bytes(meta).write_str(e.name).write_str(e.summary);
+    hb = loop j {
+      initial .hs = ha.write_u64(e.supporting_proofs.len);
+      while j < e.supporting_proofs.len;
+      sup = e.supporting_proofs[j] else #outOfBounds -> #edgeFactDomain;
+      hs' = hs.write_u8(static_proof_source_tag(sup));
+    }.hs;
+    h' = loop j {
+      initial .hc = hb.write_u64(e.linked_classical_passes.len);
+      while j < e.linked_classical_passes.len;
+      cp = e.linked_classical_passes[j] else #outOfBounds -> #mem2RegSroa;
+      hc' = hc.write_u8(classical_pass_index(cp));
+    }.hc;
+  }.h;
+  h_fin.finish
+}

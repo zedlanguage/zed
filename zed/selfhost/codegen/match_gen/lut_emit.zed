@@ -1,0 +1,146 @@
+//! Cranelift SSA CLIF emission for zero-relocation `.rodata` constant lookup tables.
+//!
+//! Mirrors: crates/zed-codegen/src/match_gen/lut_emit.rs
+
+import codegen.match_gen.lut.{LutTable, PreparedLut, ScalarLutKind};
+
+import codegen.s2_core.abi.{ValRepr};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{
+  ClifFunc,
+  ClifModule,
+  clif_emit,
+  clif_fresh_blk,
+  clif_fresh_val,
+  clif_module_add_rodata,
+};
+
+/// Emits a bounded `.rodata` table load (`8`-byte or `16`-byte stride) with default fallback.
+emit_rodata_lut_load(
+  m: ClifModule,
+  f: ClifFunc,
+  delta: Utf8String,
+  in_range: Utf8String,
+  table: [int],
+  def0: int,
+  has_def1: bool,
+  def1: int,
+) -> (ClifModule, ClifFunc, Utf8String, Utf8String) {
+  ro_name = "zed_lut_" ++ int_str(m.rodata.len);
+  m1 = clif_module_add_rodata(m, ro_name, 8, table);
+  (f1, load_blk) = clif_fresh_blk(f);
+  (f2, def_blk) = clif_fresh_blk(f1);
+  (f3, mrg_blk) = clif_fresh_blk(f2);
+  (f4, base) = clif_fresh_val(f3);
+  (f5, boff) = clif_fresh_val(f4);
+  (f6, addr) = clif_fresh_val(f5);
+  (f7, v0) = clif_fresh_val(f6);
+  (f8, v1) = clif_fresh_val(f7);
+  (f9, r0) = clif_fresh_val(f8);
+  (f10, r1) = clif_fresh_val(f9);
+  sh = if has_def1 then "4" else "3";
+  g1 = clif_emit(f10, "  brif " ++ in_range ++ ", " ++ load_blk ++ ", " ++ def_blk);
+  g2 = clif_emit(g1, load_blk ++ ":");
+  g3 = clif_emit(g2, "  " ++ base ++ " = symbol_value.i64 %" ++ ro_name);
+  g4 = clif_emit(g3, "  " ++ boff ++ " = ishl_imm " ++ delta ++ ", " ++ sh);
+  g5 = clif_emit(g4, "  " ++ addr ++ " = iadd " ++ base ++ ", " ++ boff);
+  g6 = clif_emit(g5, "  " ++ v0 ++ " = load.i64 readonly " ++ addr);
+  g7 = if has_def1 {
+    ga = clif_emit(g6, "  " ++ v1 ++ " = load.i64 readonly " ++ addr ++ "+8");
+    gb = clif_emit(ga, "  jump " ++ mrg_blk ++ "(" ++ v0 ++ ", " ++ v1 ++ ")");
+    gc = clif_emit(gb, def_blk ++ ":");
+    gd = clif_emit(gc, "  ; default=(" ++ int_str(def0) ++ ", " ++ int_str(def1) ++ ")");
+    clif_emit(gd, mrg_blk ++ "(" ++ r0 ++ ": i64, " ++ r1 ++ ": i64):")
+  } else {
+    ga = clif_emit(g6, "  jump " ++ mrg_blk ++ "(" ++ v0 ++ ")");
+    gb = clif_emit(ga, def_blk ++ ":");
+    gc = clif_emit(gb, "  ; default=" ++ int_str(def0));
+    clif_emit(gc, mrg_blk ++ "(" ++ r0 ++ ": i64):")
+  };
+  (m1, g7, r0, r1)
+}
+
+/// Decodes a scalar 64-bit LUT slot into its CLIF scalar representation comment/cast.
+local decode_scalar_lut_val(f: ClifFunc, kind: ScalarLutKind, raw: Utf8String) -> (ClifFunc, Utf8String) {
+  match kind {
+    #int -> (f, raw),
+    #atom -> (f, raw),
+    #bool -> {
+      (f1, b) = clif_fresh_val(f);
+      (clif_emit(f1, "  " ++ b ++ " = ireduce.i8 " ++ raw), b)
+    },
+    #f32 -> {
+      (f1, b32) = clif_fresh_val(f);
+      (f2, fv) = clif_fresh_val(f1);
+      f3 = clif_emit(f2, "  " ++ b32 ++ " = ireduce.i32 " ++ raw);
+      (clif_emit(f3, "  " ++ fv ++ " = bitcast.f32 " ++ b32), fv)
+    },
+    #f64 -> {
+      (f1, fv) = clif_fresh_val(f);
+      (clif_emit(f1, "  " ++ fv ++ " = bitcast.f64 " ++ raw), fv)
+    },
+  }
+}
+
+/// Emits packed deduplicated `Utf8Str` `.rodata` LUT lookup + `const_str` call.
+emit_utf8_str_lut(
+  m: ClifModule,
+  f: ClifFunc,
+  delta: Utf8String,
+  in_range: Utf8String,
+  table: [int],
+  blob: [int],
+  default_desc: int,
+) -> (ClifModule, ClifFunc, Utf8String) {
+  (m1, f1, entry_desc, _) = emit_rodata_lut_load(m, f, delta, in_range, table, default_desc, false, 0);
+  blob_name = "zed_str_blob_" ++ int_str(m1.rodata.len);
+  m2 = if blob.len == 0 then m1 else clif_module_add_rodata(m1, blob_name, 1, blob);
+  (f2, off) = clif_fresh_val(f1);
+  (f3, slen) = clif_fresh_val(f2);
+  (f4, out) = clif_fresh_val(f3);
+  g1 = clif_emit(f4, "  " ++ off ++ " = ushr_imm " ++ entry_desc ++ ", 32");
+  g2 = clif_emit(g1, "  " ++ slen ++ " = band_imm " ++ entry_desc ++ ", 4294967295");
+  g3 = clif_emit(g2, "  " ++ out ++ " = call %zed_jit_const_str(" ++ off ++ ", " ++ slen ++ ")");
+  (m2, g3, out)
+}
+
+/// Lowers a validated [PreparedLut] into bounded `.rodata` load CLIF IR.
+emit_prepared_lut(m: ClifModule, f: ClifFunc, key_reg: Utf8String, prep: PreparedLut, out_repr: ValRepr) -> (
+  ClifModule,
+  ClifFunc,
+  Utf8String,
+) {
+  _ = match out_repr {
+    #boxedWord -> 0,
+    #unboxedUnit -> 1,
+    #unboxedBool -> 2,
+    #unboxedI64 -> 3,
+    #unboxedF32 -> 4,
+    #unboxedF64 -> 5,
+    #unboxedAtom -> 6,
+  };
+  (f1, delta) = if prep.lo == 0 { (f, key_reg) } else {
+    (fa, bv) = clif_fresh_val(f);
+    (fb, dv) = clif_fresh_val(fa);
+    fc = clif_emit(fb, "  " ++ bv ++ " = iconst.i64 " ++ int_str(prep.lo));
+    (clif_emit(fc, "  " ++ dv ++ " = isub " ++ key_reg ++ ", " ++ bv), dv)
+  };
+  (f2, span_v) = clif_fresh_val(f1);
+  (f3, in_rng) = clif_fresh_val(f2);
+  f4 = clif_emit(f3, "  " ++ span_v ++ " = iconst.i64 " ++ int_str(prep.span));
+  f5 = clif_emit(f4, "  " ++ in_rng ++ " = icmp ult " ++ delta ++ ", " ++ span_v);
+  match prep.table {
+    #scalar8(kind, tbl, def_b) -> {
+      (m1, fa, raw, _) = emit_rodata_lut_load(m, f5, delta, in_rng, tbl, def_b, false, 0);
+      (fb, dec) = decode_scalar_lut_val(fa, kind, raw);
+      (m1, fb, dec)
+    },
+    #boxedWord16(tbl, dt, dp) -> {
+      (m1, fa, t_reg, _) = emit_rodata_lut_load(m, f5, delta, in_rng, tbl, dt, true, dp);
+      (m1, fa, t_reg)
+    },
+    #utf8Str(tbl, blob, def_d) -> emit_utf8_str_lut(m, f5, delta, in_rng, tbl, blob, def_d),
+  }
+}

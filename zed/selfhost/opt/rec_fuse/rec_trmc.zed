@@ -1,0 +1,276 @@
+//! TRMC list-producer structural matchers (`match_trmc_header`, `match_trmc_rec`, nil/cons helpers).
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_analyze_rec.rs (`match_trmc_header`, `match_trmc_rec`,
+//! `find_cons_tail_node`, `find_pred_nil`, `trmc_effective_effect`).
+//!
+//! ## Invariants
+//! - Verifies single self-call feeding `TupleMake(head, call_out)` with no escaping uses.
+//! - Identifies optional header nil-literal and cons-tail `TupleGet(1)` nodes for totality exemption.
+
+import ds.id.{ints_eq};
+
+import intern.interner.{SymId, sym_id_eq};
+
+import opt.rec_fuse.analyze_core.{AnalyzeIdx, OptEffect, opt_effect_eq};
+
+import opt.rec_fuse.analyze_helpers.{
+  detect_nil_dispatch,
+  extract_cons_unpack,
+  region_has_meta,
+  region_has_self,
+  region_uses_except,
+  topo_nodes,
+};
+
+import opt.rec_fuse.zir_ops.{
+  index_of_int,
+  rf_empty_node,
+  rf_empty_region,
+  rf_node_inputs,
+  rf_node_outputs,
+  rf_region_slice,
+};
+
+import opt.rec_fuse_analyze_effects.{region_effect};
+
+import zir.arr.{OptInt, get_int, slice_ints};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Matched TRMC header record `(gamma_node, br0, br1, rec_bi, base_bi)`.
+///
+/// ## Fields
+/// - [has]: `true` when header matched.
+/// - [gamma_node]: Trailing dispatch `Gamma` `NodeId`.
+/// - [br0]: Branch `0` `RegionId`.
+/// - [br1]: Branch `1` `RegionId`.
+/// - [rec_bi]: Recursive branch index (`0` or `1`).
+/// - [base_bi]: Base branch index (`1 - rec_bi`).
+struct TrmcHeaderMatch {
+  has: bool,
+  gamma_node: NodeId,
+  br0: RegionId,
+  br1: RegionId,
+  rec_bi: int,
+  base_bi: int,
+}
+
+/// Matched recursive branch `(call_node, ctor_node, call_pos)` for a TRMC producer.
+///
+/// ## Fields
+/// - [has]: `true` when recursive branch matched.
+/// - [call_node]: Sole self-recursive `Apply` `NodeId`.
+/// - [ctor_node]: Trailing `TupleMake(head, call_out)` `NodeId`.
+/// - [call_pos]: Topological index of [call_node] inside the recursive branch.
+struct TrmcRecMatch { has: bool, call_node: NodeId, ctor_node: NodeId, call_pos: int }
+
+/// Matches the outer `Gamma` header of a candidate TRMC producer function [fid].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [fid]: Target `FuncId`.
+/// - [body]: Root body `RegionId`.
+/// - [raw_eff]: Unexempted region effect.
+///
+/// ## Returns
+/// Populated [TrmcHeaderMatch] on match.
+match_trmc_header(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  fid: FuncId,
+  body: RegionId,
+  raw_eff: OptEffect,
+) -> TrmcHeaderMatch {
+  none = TrmcHeaderMatch(has: false, gamma_node: -1, br0: -1, br1: -1, rec_bi: 0, base_bi: 1);
+  reg = m.regions[body] else #outOfBounds -> rf_empty_region();
+  ord = topo_nodes(idx.region_orders, body);
+  if ord.len == 0 { none } else {
+    gamma_node = get_int(ord, ord.len - 1, -1);
+    gnd = m.nodes[gamma_node] else #outOfBounds -> rf_empty_node();
+    brs = match gnd.kind { #gamma(branches) -> rf_region_slice(m, branches), _ -> [] };
+    g_outs = rf_node_outputs(m, gamma_node);
+    no_pre_self = loop i {
+      initial .ok = true;
+      while i < ord.len - 1 && ok;
+      nd = m.nodes[get_int(ord, i, -1)] else #outOfBounds -> rf_empty_node();
+      is_self = match nd.kind { #apply(#direct(c)) -> c == fid, _ -> false };
+      if is_self {
+        ok' = false;
+      };
+    }.ok;
+    hdr_ok = reg.params.len > 0
+      && reg.results.len == 1
+      && !region_has_meta(m, idx, body)
+      && !opt_effect_eq(raw_eff, #impure)
+      && brs.len == 2
+      && ints_eq(g_outs, [get_int(reg.results, 0, -1)])
+      && no_pre_self;
+    if !hdr_ok { none } else {
+      b0 = get_int(brs, 0, -1);
+      b1 = get_int(brs, 1, -1);
+      r0 = region_has_self(m, fid, b0);
+      r1 = region_has_self(m, fid, b1);
+      if r0 == r1 { none } else {
+        rec_bi = if r1 then 1 else 0;
+        TrmcHeaderMatch(has: true, gamma_node:, br0: b0, br1: b1, rec_bi:, base_bi: 1 - rec_bi)
+      }
+    }
+  }
+}
+
+/// Matches the single self-call and trailing `TupleMake(head, call_out)` in recursive branch [br].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [fid]: Target `FuncId`.
+/// - [br]: Recursive branch `RegionId`.
+///
+/// ## Returns
+/// Populated [TrmcRecMatch] when TRMC constructor-tail invariants hold.
+match_trmc_rec(m: ZirModule, region_orders: [[NodeId]], fid: FuncId, br: RegionId) -> TrmcRecMatch {
+  none = TrmcRecMatch(has: false, call_node: -1, ctor_node: -1, call_pos: -1);
+  reg = m.regions[br] else #outOfBounds -> rf_empty_region();
+  ord = topo_nodes(region_orders, br);
+  scan = loop pos {
+    initial .cn = -1;
+    initial .cp = -1;
+    initial .dup = false;
+    while pos < ord.len && !dup;
+    nid = get_int(ord, pos, -1);
+    nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+    is_self = match nd.kind { #apply(#direct(c)) -> c == fid, _ -> false };
+    if is_self {
+      if cn >= 0 {
+        dup' = true;
+      } else {
+        cn' = nid;
+        cp' = pos;
+      };
+    };
+  };
+  if scan.dup || scan.cn < 0 || ord.len == 0 { none } else {
+    call_outs = rf_node_outputs(m, scan.cn);
+    ctor_node = get_int(ord, ord.len - 1, -1);
+    ctor_nd = m.nodes[ctor_node] else #outOfBounds -> rf_empty_node();
+    cins = rf_node_inputs(m, ctor_node);
+    couts = rf_node_outputs(m, ctor_node);
+    is_tmake = match ctor_nd.kind { #prim(#tupleMake) -> true, _ -> false };
+    c0 = get_int(call_outs, 0, -1);
+    r0 = get_int(reg.results, 0, -1);
+    ok = call_outs.len == 1
+      && ctor_node != scan.cn
+      && reg.results.len == 1
+      && ints_eq(couts, [r0])
+      && is_tmake
+      && cins.len == 2
+      && get_int(cins, 1, -1) == c0
+      && get_int(cins, 0, -1) != c0
+      && !region_uses_except(m, br, c0, #some(ctor_node))
+      && !region_uses_except(m, br, r0, #none);
+    if ok then TrmcRecMatch(has: true, call_node: scan.cn, ctor_node:, call_pos: scan.cp) else none
+  }
+}
+
+/// Finds a structural nil-dispatched cons tail `TupleGet(1)` feeding `call_ins[0]`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [body]: Root body `RegionId`.
+/// - [gamma_node]: Dispatch `Gamma` `NodeId`.
+/// - [rec_br]: Recursive branch `RegionId`.
+/// - [base_bi]: Base branch index (`0` or `1`).
+/// - [call_node]: Self-recursive `Apply` `NodeId`.
+/// - [nil_tag]: Nil atom `SymId`.
+///
+/// ## Returns
+/// `#some(tl_node)` if matched, else `#none`.
+find_cons_tail_node(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  body: RegionId,
+  gamma_node: NodeId,
+  rec_br: RegionId,
+  base_bi: int,
+  call_node: NodeId,
+  nil_tag: SymId,
+) -> OptInt {
+  breg = m.regions[body] else #outOfBounds -> rf_empty_region();
+  p0 = get_int(breg.params, 0, -1);
+  dm = detect_nil_dispatch(m, gamma_node, p0);
+  bi_eq = if dm.is_eq then 1 else 0;
+  if !dm.has || !sym_id_eq(dm.nil_tag, nil_tag) || bi_eq != base_bi { #none } else {
+    g_ins = rf_node_inputs(m, gamma_node);
+    g_fwds = slice_ints(g_ins, 1, g_ins.len);
+    lp = index_of_int(g_fwds, p0);
+    if lp < 0 { #none } else {
+      rec_reg = m.regions[rec_br] else #outOfBounds -> rf_empty_region();
+      xs_fwd = get_int(rec_reg.params, lp, -1);
+      cu = extract_cons_unpack(m, idx.region_orders, rec_br, xs_fwd, call_node);
+      call_ins = rf_node_inputs(m, call_node);
+      if cu.has && call_ins.len > 0 && get_int(call_ins, 0, -1) == cu.tl_val { #some(cu.tl_node) } else {
+        #none
+      }
+    }
+  }
+}
+
+/// Finds an optional single-use constant `#nil` literal node inside [body] used by `gamma_node`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [body]: Root body `RegionId`.
+/// - [gamma_node]: Dispatch `Gamma` `NodeId`.
+/// - [param0]: First parameter `ValueId` of [body].
+/// - [nil_tag]: Nil atom `SymId`.
+///
+/// ## Returns
+/// `#some(nil_node)` when matched, else `#none`.
+find_pred_nil(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  body: RegionId,
+  gamma_node: NodeId,
+  param0: ValueId,
+  nil_tag: SymId,
+) -> OptInt {
+  dm = detect_nil_dispatch(m, gamma_node, param0);
+  if !dm.has || !sym_id_eq(dm.nil_tag, nil_tag) || !dm.has_nil_const { #none } else {
+    pnd = m.nodes[dm.pred_node] else #outOfBounds -> rf_empty_node();
+    nnd = m.nodes[dm.nil_node] else #outOfBounds -> rf_empty_node();
+    if pnd.region == body && nnd.region == body && get_int(idx.use_counts, dm.nil_val, 0) == 1 {
+      #some(dm.nil_node)
+    } else { #none }
+  }
+}
+
+/// Recomputes effective producer effect exempting base/pred nil atom constants when `#mayFailPure`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [fid]: Producer `FuncId`.
+/// - [body]: Root body `RegionId`.
+/// - [base_nil_node]: Constant `#nil` `NodeId` in base branch.
+/// - [pred_nil]: Optional constant `#nil` `NodeId` in header predicate.
+/// - [raw_eff]: Unexempted region effect.
+///
+/// ## Returns
+/// Refined `OptEffect`.
+trmc_effective_effect(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  fid: FuncId,
+  body: RegionId,
+  base_nil_node: NodeId,
+  pred_nil: OptInt,
+  raw_eff: OptEffect,
+) -> OptEffect = if !opt_effect_eq(raw_eff, #mayFailPure) { raw_eff } else {
+  ex: [NodeId] = match pred_nil { #some(pn) -> [base_nil_node, pn], #none -> [base_nil_node] };
+  region_effect(m, idx.func_impure, body, #some(fid), ex)
+};

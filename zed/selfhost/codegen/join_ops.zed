@@ -1,0 +1,279 @@
+//! C-ABI symbol table, discard/classes flag encoding, and carrier hints for `R3-02b2` join/seq/remap ops.
+//!
+//! Mirrors: crates/zed-codegen/src/join_ops.rs
+
+import codegen.s1_core.clif_ir.{ClifSignature, ClifType, clif_sig_sysv};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.remap.{EmptyLevelPolicy, NodeRemapInfo, ZirRemapOp};
+
+/// Discard flag bit indicating top-down prefix-closed filtering (`1`).
+discard_flag_top_down() -> int = 1;
+
+/// Discard flag bit indicating explicit empty-level dropping (`2`).
+discard_flag_drop_empty() -> int = 2;
+
+/// Classes mode code for ordered pair sequence (`0`).
+classes_mode_pair_seq() -> int = 0;
+
+/// Classes mode code for unordered pair set (`1`).
+classes_mode_pair_set() -> int = 1;
+
+/// Classes mode code for direct link map (`2`).
+classes_mode_link_map() -> int = 2;
+
+/// Classes mode code for adjacency map (`3`).
+classes_mode_adj_map() -> int = 3;
+
+/// Specification of one `R3-02b2` join/seq/scan/remap C-ABI shim function.
+struct JoinRtDeclSpec { name: Utf8String, sig: ClifSignature }
+
+/// Helper building a `Word`-returning runtime shim spec with [params].
+local word_spec(name: Utf8String, params: [ClifType]) -> JoinRtDeclSpec {
+  JoinRtDeclSpec(name:, sig: clif_sig_sysv(params, [#i64, #i64]))
+}
+
+/// Returns all 18 `R3-02b2` join, sequence, scan, and remap runtime C-ABI specs in exact Rust order.
+join_decl_specs() -> [JoinRtDeclSpec] {
+  w1 = [#i64, #i64, #i64, #i64];
+  w1_u8 = [#i64, #i64, #i64, #i64, #i8];
+  w2 = [#i64, #i64, #i64, #i64, #i64, #i64];
+  w2_u8 = [#i64, #i64, #i64, #i64, #i64, #i64, #i8];
+  w3 = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64];
+  w3_u8 = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i8];
+  [
+    word_spec("zed_jit_seq_make_owned", w1),
+    word_spec("zed_jit_seq_concat_owned", w2),
+    word_spec("zed_jit_seq_slice_owned", w3),
+    word_spec("zed_jit_seq_slice_by_key_owned", w1),
+    word_spec("zed_jit_seq_sort_owned", w1),
+    word_spec("zed_jit_seq_chunk_by_owned", w2),
+    word_spec("zed_jit_seq_range_summary_hinted_owned", w3_u8),
+    word_spec("zed_jit_seq_ordered_values_owned", w1),
+    word_spec("zed_jit_discard_owned", w2_u8),
+    word_spec("zed_jit_prefix_scan_owned", w1),
+    word_spec("zed_jit_join3_owned", w1),
+    word_spec("zed_jit_join_diff_owned", w3),
+    word_spec("zed_jit_join_nway_owned", w1),
+    word_spec("zed_jit_reindex_owned", w1),
+    word_spec("zed_jit_group_owned", w2),
+    word_spec("zed_jit_map_inverse_owned", w1),
+    word_spec("zed_jit_map_image_owned", w1),
+    word_spec("zed_jit_classes_owned", w1_u8),
+  ]
+}
+
+/// Returns `true` iff [op] invokes a user closure callback and requires post-call fuel checking.
+is_callback_join_prim(op: PrimOp) -> bool = match op {
+  #seqSliceByKey -> true,
+  #seqSort -> true,
+  #seqChunkBy -> true,
+  #prefixScan -> true,
+  #discard -> true,
+  #group -> true,
+  #reindex -> true,
+  #join3 -> true,
+  _ -> false,
+};
+
+/// Looks up [NodeRemapInfo] attached to [nid] in [zir], or `#none`.
+local remap_of_node(zir: ZirModule, nid: NodeId) -> NodeRemapInfo | #none {
+  r = loop i {
+    initial .hit: #none | #some(NodeRemapInfo) = #none;
+    while i < zir.remaps.len && match hit { #none -> true, #some(_) -> false };
+    rm = zir.remaps[i]
+      else #outOfBounds -> NodeRemapInfo(
+        node: -1,
+        op: #group,
+        cert: #none,
+        lineage: #preserve,
+        empty_level_policy: #preserveEmpty,
+        may_collide: false,
+      );
+    if rm.node == nid {
+      hit' = #some(rm);
+    };
+  }.hit;
+  match r { #none -> #none, #some(info) -> info }
+}
+
+/// Encodes the discard bitflags (`top_down | drop_empty`) for node [nid] in [zir].
+discard_flags_for_node(zir: ZirModule, nid: NodeId) -> int {
+  match remap_of_node(zir, nid) {
+    #none -> 0,
+    info -> {
+      f0 = match info.op { #discard(true) -> discard_flag_top_down(), _ -> 0 };
+      if info.empty_level_policy == #dropExplicit then bitOr(f0, discard_flag_drop_empty()) else f0
+    },
+  }
+}
+
+/// Encodes the `ZirClassesMode` tag (`0..=3`) for node [nid] in [zir].
+classes_mode_for_node(zir: ZirModule, nid: NodeId) -> int = match remap_of_node(zir, nid) {
+  #none -> classes_mode_pair_seq(),
+  info -> match info.op {
+    #classes(#pairSeq) -> classes_mode_pair_seq(),
+    #classes(#pairSet) -> classes_mode_pair_set(),
+    #classes(#linkMap) -> classes_mode_link_map(),
+    #classes(#adjMap) -> classes_mode_adj_map(),
+    _ -> classes_mode_pair_seq(),
+  },
+};
+
+/// Iterative carrier hint classifier for scalar/union ZIR types (`1=int, 2=float, 3=rat, 0=unknown`).
+zir_scalar_carrier_hint(root: ZirType) -> int {
+  empty_stk: [ZirType] = [];
+  r = loop {
+    initial stack: [ZirType] = [root];
+    initial .found = 0;
+    initial .bad = false;
+    while stack.len > 0 && !bad;
+    rest, cur = stack.pop() else #empty -> (empty_stk, #unknown);
+    match cur {
+      #int -> if found == 0 || found == 1 {
+        found' = 1;
+        stack' = rest;
+      } else {
+        bad' = true;
+        stack' = rest;
+      },
+      #f64 -> if found == 0 || found == 2 {
+        found' = 2;
+        stack' = rest;
+      } else {
+        bad' = true;
+        stack' = rest;
+      },
+      #f32 -> if found == 0 || found == 2 {
+        found' = 2;
+        stack' = rest;
+      } else {
+        bad' = true;
+        stack' = rest;
+      },
+      #rat -> if found == 0 || found == 3 {
+        found' = 3;
+        stack' = rest;
+      } else {
+        bad' = true;
+        stack' = rest;
+      },
+      #atomAny -> {
+        stack' = rest;
+      },
+      #atomSym(_) -> {
+        stack' = rest;
+      },
+      #union(arms) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < arms.len;
+          s' = s.push(arms[i] else #outOfBounds -> #unknown);
+        }.s;
+      },
+      _ -> {
+        bad' = true;
+        stack' = rest;
+      },
+    };
+  };
+  if r.bad then 0 else r.found
+}
+
+/// Iterative collection-element carrier hint classifier for `SeqRangeSummary`.
+zir_coll_elem_carrier_hint(root: ZirType) -> int {
+  empty_stk: [ZirType] = [];
+  r = loop {
+    initial stack: [ZirType] = [root];
+    initial .found = 0;
+    initial .bad = false;
+    while stack.len > 0 && !bad;
+    rest, cur = stack.pop() else #empty -> (empty_stk, #unknown);
+    match cur {
+      #array(e) -> {
+        h = zir_scalar_carrier_hint(e);
+        if h == 0 || found != 0 && found != h {
+          bad' = true;
+        } else {
+          found' = h;
+        };
+        stack' = rest;
+      },
+      #set(e) -> {
+        h = zir_scalar_carrier_hint(e);
+        if h == 0 || found != 0 && found != h {
+          bad' = true;
+        } else {
+          found' = h;
+        };
+        stack' = rest;
+      },
+      #range(e) -> {
+        h = zir_scalar_carrier_hint(e);
+        if h == 0 || found != 0 && found != h {
+          bad' = true;
+        } else {
+          found' = h;
+        };
+        stack' = rest;
+      },
+      #map(_, v) -> {
+        h = zir_scalar_carrier_hint(v);
+        if h == 0 || found != 0 && found != h {
+          bad' = true;
+        } else {
+          found' = h;
+        };
+        stack' = rest;
+      },
+      #atomAny -> {
+        stack' = rest;
+      },
+      #atomSym(_) -> {
+        stack' = rest;
+      },
+      #union(arms) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < arms.len;
+          s' = s.push(arms[i] else #outOfBounds -> #unknown);
+        }.s;
+      },
+      _ -> {
+        bad' = true;
+        stack' = rest;
+      },
+    };
+  };
+  if r.bad then 0 else r.found
+}
+
+/// Resolves the `R3-02b2` runtime shim symbol for [op], or `#none` for other ops.
+join_prim_symbol(op: PrimOp) -> Utf8String | #none = match op {
+  #seqMake -> "zed_jit_seq_make_owned",
+  #seqConcat -> "zed_jit_seq_concat_owned",
+  #seqSlice -> "zed_jit_seq_slice_owned",
+  #seqSliceByKey -> "zed_jit_seq_slice_by_key_owned",
+  #seqSort -> "zed_jit_seq_sort_owned",
+  #seqChunkBy -> "zed_jit_seq_chunk_by_owned",
+  #seqRangeSummary -> "zed_jit_seq_range_summary_hinted_owned",
+  #seqOrderedValues -> "zed_jit_seq_ordered_values_owned",
+  #discard -> "zed_jit_discard_owned",
+  #prefixScan -> "zed_jit_prefix_scan_owned",
+  #join3 -> "zed_jit_join3_owned",
+  #joinDiff -> "zed_jit_join_diff_owned",
+  #joinNWay -> "zed_jit_join_nway_owned",
+  #reindex -> "zed_jit_reindex_owned",
+  #group -> "zed_jit_group_owned",
+  #mapInverse -> "zed_jit_map_inverse_owned",
+  #mapImage -> "zed_jit_map_image_owned",
+  #classes -> "zed_jit_classes_owned",
+  _ -> #none,
+};

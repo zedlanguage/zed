@@ -1,0 +1,229 @@
+//! Opt-in optimization remark channel (`A2`) and compiler-side CLIF/`vcode` inspection renderers (`A3`).
+//!
+//! Mirrors: crates/zed-driver/src/remarks.rs (`P13(2)`: zero overhead when disabled) in pure `DotAssign` Zed.
+
+import diag.model.{DiagDoc, diag_remark, diag_with_note};
+
+import driver.s2_core.json.{
+  json_begin_field_arr,
+  json_begin_field_obj,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_int,
+  json_field_opt_str,
+  json_field_str,
+  json_finish,
+  json_writer_new,
+};
+
+import driver.s2_core.text.{str_trim_end_ascii};
+
+import driver.s2_core.types.{DriverError, EmitKind, OptLevel, OptStats, emit_kind_as_str};
+
+import resolve.deps.text.{int_to_str};
+
+import span.types.{Span};
+
+/// Opt-in filter controlling emission of optimization-dependent `#remark` diagnostics (`RemarkFilter`).
+///
+/// ## Variants
+/// - [#rfNone]: Remarks disabled (default; zero overhead).
+/// - [#rfAll]: Emit all optimization remarks (`reuse`, `tailcall`/`contify`, `bounds`).
+/// - [#rfOpt]: Emit general optimization remarks (`reuse`, `tailcall`/`contify`, `bounds`).
+/// - [#rfReuse]: Emit Perceus in-place reuse remarks (`R_OPT_REUSE`).
+/// - [#rfTailCall]: Emit tail-call lowering and contification remarks (`R_OPT_TAILCALL`, `R_OPT_CONTIFY`).
+type RemarkFilter = #rfNone | #rfAll | #rfOpt | #rfReuse | #rfTailCall;
+
+/// Parses a CLI `--remarks=<none|all|opt|reuse|tailcall>` flag value.
+///
+/// ## Params
+/// - [raw]: Raw CLI flag string.
+///
+/// ## Returns
+/// `#ok(RemarkFilter)` or `#err(DriverError)`.
+remark_filter_parse(raw: Utf8String) -> #ok(RemarkFilter) | #err(DriverError) = if raw == "none" {
+  #ok(#rfNone)
+} else if raw == "all" { #ok(#rfAll) } else if raw == "opt" { #ok(#rfOpt) } else if raw == "reuse" {
+  #ok(#rfReuse)
+} else if raw == "tailcall" { #ok(#rfTailCall) } else {
+  #err(
+    #errRuntime("invalid --remarks value `" ++ raw ++ "`: expected one of none, all, opt, reuse, tailcall"),
+  )
+};
+
+/// Returns the canonical lowercase CLI label for [filter].
+///
+/// ## Params
+/// - [filter]: Remark filter.
+///
+/// ## Returns
+/// Lowercase string tag.
+remark_filter_as_str(filter: RemarkFilter) -> Utf8String = match filter {
+  #rfNone -> "none",
+  #rfAll -> "all",
+  #rfOpt -> "opt",
+  #rfReuse -> "reuse",
+  #rfTailCall -> "tailcall",
+};
+
+/// Returns `true` when any remark category is active.
+///
+/// ## Params
+/// - [filter]: Remark filter.
+///
+/// ## Returns
+/// `true` iff `filter != #rfNone`.
+remark_filter_is_enabled(filter: RemarkFilter) -> bool = match filter { #rfNone -> false, _ -> true };
+
+/// Builds a single optimization remark [DiagDoc] tagged with [category] and [opt_str].
+local make_opt_remark(
+  code: Utf8String,
+  sp: Span,
+  msg: Utf8String,
+  category: Utf8String,
+  opt_str: Utf8String,
+) -> DiagDoc = diag_with_note(
+  diag_with_note(diag_remark(code, sp, msg), "category: " ++ category),
+  "opt_level: " ++ opt_str,
+);
+
+/// Formats structured `#remark` diagnostics from [stats] according to [filter] (`remarks_from_opt_stats`).
+remarks_from_opt_stats(
+  sp: Span,
+  scope_name: Utf8String | #none,
+  stats: OptStats,
+  opt_level: OptLevel,
+  filter: RemarkFilter,
+) -> [DiagDoc] {
+  if !remark_filter_is_enabled(filter) { [] } else {
+    opt_str = match opt_level { #optFast -> "fast", #optSpeed -> "speed" };
+    loc = match scope_name { #none -> "", n -> " in `" ++ n ++ "`" };
+    allow_reuse = match filter { #rfAll -> true, #rfOpt -> true, #rfReuse -> true, _ -> false };
+    allow_tc = match filter { #rfAll -> true, #rfOpt -> true, #rfTailCall -> true, _ -> false };
+    allow_bounds = match filter { #rfAll -> true, #rfOpt -> true, _ -> false };
+    o0: [DiagDoc] = [];
+    o1 = if allow_reuse && stats.reuse_sites > 0 {
+      msg = "Perceus in-place reuse lowered "
+        ++ int_to_str(stats.reuse_sites)
+        ++ " allocation site(s)"
+        ++ loc;
+      o0.push(make_opt_remark("R_OPT_REUSE", sp, msg, "opt.reuse", opt_str))
+    } else { o0 };
+    o2 = if allow_tc && stats.contified_lambdas > 0 {
+      msg = "contified " ++ int_to_str(stats.contified_lambdas) ++ " local tail-called lambda(s)" ++ loc;
+      o1.push(make_opt_remark("R_OPT_CONTIFY", sp, msg, "opt.tailcall", opt_str))
+    } else { o1 };
+    o3 = if allow_tc && stats.tail_calls_lowered > 0 {
+      msg = "lowered "
+        ++ int_to_str(stats.tail_calls_lowered)
+        ++ " self-tail-call(s)"
+        ++ loc
+        ++ " to zero-frame loop jump";
+      o2.push(make_opt_remark("R_OPT_TAILCALL", sp, msg, "opt.tailcall", opt_str))
+    } else { o2 };
+    if allow_bounds && stats.elided_bounds_checks > 0 {
+      msg = "elided "
+        ++ int_to_str(stats.elided_bounds_checks)
+        ++ " array bounds check(s)"
+        ++ loc
+        ++ " via domain proof";
+      o3.push(make_opt_remark("R_OPT_BOUNDS", sp, msg, "opt.bounds", opt_str))
+    } else { o3 }
+  }
+}
+
+/// Codegen inspection metadata for one compiled function (`zed_codegen::FuncCodegenInfo`).
+///
+/// ## Fields
+/// - [name]: Function name.
+/// - [code_bytes]: Emitted machine-code size in bytes.
+/// - [clif]: Lowered Cranelift IR text.
+/// - [vcode]: Optional native disassembly text.
+/// - [opt_stats]: Per-function optimization counters.
+struct FuncCodegenInfo {
+  name: Utf8String,
+  code_bytes: int,
+  clif: Utf8String,
+  vcode: Utf8String | #none,
+  opt_stats: OptStats,
+}
+
+/// Renders [items] as concise plain text or deterministic RFC 8259 JSON (`render_inspect_report`).
+///
+/// Mirrors `crates/zed-driver/src/remarks.rs::render_inspect_report` byte-for-byte.
+///
+/// ## Params
+/// - [items]: Inspected function records.
+/// - [emit_kind]: Selected output kind (`#emitClif` or `#emitVCode`).
+/// - [json]: Emit RFC 8259 JSON when `true`, plain text when `false`.
+///
+/// ## Returns
+/// Formatted inspection report string.
+render_inspect_report(items: [FuncCodegenInfo], emit_kind: EmitKind, json: bool) -> Utf8String {
+  if json {
+    w0 = json_begin_field_arr(
+      json_field_str(
+        json_field_str(json_begin_obj(json_writer_new()), "schema", "zedc.inspect.v1"),
+        "emit",
+        emit_kind_as_str(emit_kind),
+      ),
+      "functions",
+    );
+    w1 = loop i {
+      initial .w = w0;
+      while i < items.len;
+      w' = match items[i] {
+        #outOfBounds -> w,
+        it -> {
+          a = json_field_opt_str(
+            json_field_str(
+              json_field_int(json_field_str(json_begin_obj(w), "name", it.name), "code_bytes", it.code_bytes),
+              "clif",
+              it.clif,
+            ),
+            "vcode",
+            it.vcode,
+          );
+          s0 = json_begin_field_obj(a, "opt_stats");
+          s1 = json_field_int(s0, "unboxed_scalars", it.opt_stats.unboxed_scalars);
+          s2 = json_field_int(s1, "elided_bounds_checks", it.opt_stats.elided_bounds_checks);
+          s3 = json_field_int(s2, "reuse_sites", it.opt_stats.reuse_sites);
+          s4 = json_field_int(s3, "contified_lambdas", it.opt_stats.contified_lambdas);
+          s5 = json_field_int(s4, "tail_calls_lowered", it.opt_stats.tail_calls_lowered);
+          json_end_obj(json_end_obj(s5))
+        },
+      };
+    }.w;
+    json_finish(json_end_obj(json_end_arr(w1)))
+  } else {
+    loop i {
+      initial .out = "";
+      while i < items.len;
+      out' = match items[i] {
+        #outOfBounds -> out,
+        it -> {
+          sep = if i > 0 then "\n" else "";
+          hdr = "; fn "
+            ++ it.name
+            ++ " (emit="
+            ++ emit_kind_as_str(emit_kind)
+            ++ ", code_bytes="
+            ++ int_to_str(it.code_bytes)
+            ++ ", reuse="
+            ++ int_to_str(it.opt_stats.reuse_sites)
+            ++ ", tail_calls="
+            ++ int_to_str(it.opt_stats.tail_calls_lowered)
+            ++ ", bounds_elided="
+            ++ int_to_str(it.opt_stats.elided_bounds_checks)
+            ++ ")\n";
+          body = match emit_kind {
+            #emitClif -> str_trim_end_ascii(it.clif),
+            #emitVCode -> match it.vcode { #none -> "", vc -> str_trim_end_ascii(vc) },
+          };
+          out ++ sep ++ hdr ++ body ++ "\n"
+        },
+      };
+    }.out
+  }
+}

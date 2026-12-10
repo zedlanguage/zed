@@ -1,0 +1,386 @@
+//! Explicit iterative stack-machine evaluator for the 7-generator Zed kernel
+//! (`zed/selfhost/kernel/eval.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/eval.rs` 1-to-1: flat heap `[Frame]` worklist with `O(1)` tail-call frame
+//! reuse so arbitrarily deep expressions and calls never overflow the OS stack.
+
+import intern.interner.{SymId};
+
+import kernel.analysis.{sym_in_list};
+
+import kernel.error.{KernelError, OptVal, opt_val_none, opt_val_some};
+
+import kernel.eval_dispatch.{
+  apply_par_bool_frame,
+  apply_var_index_fast,
+  eval_prim_dispatch,
+  step_eval_control,
+};
+
+import kernel.eval_frames.{
+  apply_match_arms,
+  apply_range_end,
+  apply_range_start,
+  apply_record_with,
+  seq_term_len_and_item,
+  start_seq_term,
+};
+
+import kernel.eval_fuel.{
+  invoke_closure_with_fuel,
+  session_exit_fuel_boundary,
+  session_unwind_all_eval_frames,
+};
+
+import kernel.eval_fuel_gen.{session_take_tripped_fuel_unwind};
+
+import kernel.eval_hooks.{EvalHooks, EvalOutcomeRes, EvalValRes, FrameStepRes, StepTargetRes};
+
+import kernel.eval_prov.{session_has_recorded_prov, session_record_entry_prov};
+
+import kernel.eval_state.{
+  EvalSession,
+  session_alloc_val,
+  session_consume_fuel,
+  session_make_pvec,
+  session_with_va,
+};
+
+import kernel.eval_trampoline.{start_trampoline_prim, step_apply_trampoline_frame};
+
+import kernel.eval_types.{EvalOutcome, Frame, StepTarget};
+
+import kernel.family_mat.{materialize_value};
+
+import kernel.fix_tx.{
+  restore_env_binding,
+  session_capture_closure_records,
+  session_fix_pending_atom,
+  session_in_fix_discovery,
+  session_lookup_var,
+  value_contains_fix_pending,
+};
+
+import kernel.keypath.{keypath_root};
+
+import kernel.term.{Term, TermField, term_get};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_coll_sort.{val_record_get, val_record_new};
+
+import kernel.value_types.{Closure, RecordEntry, TermId, ValId, val_get, val_is_atom};
+
+/// Returns `true` when [prim] supports zero-clone borrowed variable indexing (`VarIndex`).
+local is_var_index_prim(prim: Prim) -> bool = match prim {
+  #tupleGet -> true,
+  #at -> true,
+  #mapGet -> true,
+  #bytesGet -> true,
+  _ -> false,
+};
+
+/// Returns `true` when [prim] executes directly on the flat higher-order trampoline.
+local is_trampoline_prim(prim: Prim) -> bool = match prim {
+  #refine -> true,
+  #find -> true,
+  #any -> true,
+  #all -> true,
+  #group -> true,
+  _ -> false,
+};
+
+/// Evaluates one `Term` node into a [StepTarget] (`step_eval_term`).
+local step_eval_term(s: EvalSession, tid: TermId, term: Term, frames: [Frame]) -> StepTargetRes = match term {
+  #lit(val) -> #ok(s, #apply(val), frames),
+  #var(sym) -> {
+    lv = session_lookup_var(s, sym);
+    if lv.valid then #ok(s, #apply(lv.val), frames) else #err(#unboundVar(sym))
+  },
+  #letBind(name, value, body) -> #ok(s, #eval(value), frames.push(#letValue(name, body))),
+  #lambda(params, body) -> {
+    (s1, captures) = session_capture_closure_records(s, body, params);
+    (s2, cv) = session_alloc_val(s1, #closure(Closure(params:, body:, captures:)));
+    #ok(s2, #apply(cv), frames)
+  },
+  #app(callee, _) -> #ok(s, #eval(callee), frames.push(#appCallee(tid))),
+  #tuple(_) -> start_seq_term(s, tid, opt_val_none(), frames),
+  #keyPath(_) -> start_seq_term(s, tid, opt_val_none(), frames),
+  #atom(_, _) -> start_seq_term(s, tid, opt_val_none(), frames),
+  #record(_) -> start_seq_term(s, tid, opt_val_none(), frames),
+  #recordWith(_, _) -> start_seq_term(s, tid, opt_val_none(), frames),
+  #field(target, field) -> #ok(s, #eval(target), frames.push(#fieldAccess(field))),
+  #prim(prim, args) -> if is_var_index_prim(prim) && args.len == 2 {
+    b_tid = args[0] else #outOfBounds -> TermId(raw: 0);
+    i_tid = args[1] else #outOfBounds -> TermId(raw: 0);
+    match term_get(s.arena, b_tid) {
+      #var(var_sym) -> if session_lookup_var(s, var_sym).valid {
+        #ok(s, #eval(i_tid), frames.push(#varIndex(prim, var_sym)))
+      } else { start_seq_term(s, tid, opt_val_none(), frames) },
+      _ -> start_seq_term(s, tid, opt_val_none(), frames),
+    }
+  } else if args.len == 0 && match prim { #seqMake -> true, _ -> false } {
+    (s1, pv) = session_make_pvec(s, []);
+    #ok(s1, #apply(pv), frames)
+  } else { start_seq_term(s, tid, opt_val_none(), frames) },
+  other -> step_eval_control(s, tid, other, frames),
+};
+
+/// Evaluates `Frame::ElseExpr` (`apply_else_frame`).
+local apply_else_frame(s: EvalSession, tid: TermId, val: ValId, frames: [Frame]) -> FrameStepRes = match (
+  term_get(s.arena, tid),
+  val_get(s.store.vals, val),
+) {
+  (#elseExpr(_, atoms, bind, fallback), #atom(name, _)) -> if sym_in_list(name, atoms) {
+    match bind {
+      #none -> #ok(s, #next(#eval(fallback)), frames),
+      sym -> {
+        prev = if sym.raw in s.env { opt_val_some(s.env.get(sym.raw) else #notFound -> ValId(raw: 0)) } else {
+          opt_val_none()
+        };
+        s1 = s with { env = s.env.set(sym.raw, val) };
+        #ok(s1, #next(#eval(fallback)), frames.push(#restoreBind(sym, prev)))
+      },
+    }
+  } else { #ok(s, #next(#apply(val)), frames) },
+  _ -> #ok(s, #next(#apply(val)), frames),
+};
+
+/// Evaluates `Frame::MatchScrutinee` (`apply_match_frame`).
+local apply_match_frame(
+  s: EvalSession,
+  tid: TermId,
+  val: ValId,
+  frames: [Frame],
+) -> FrameStepRes = if session_in_fix_discovery(s) && value_contains_fix_pending(s.store.vals, val) {
+  (s1, pa) = session_fix_pending_atom(s);
+  #ok(s1, #next(#apply(pa)), frames)
+} else {
+  match term_get(s.arena, tid) {
+    #matchExpr(_, arms) -> apply_match_arms(s, arms, val, frames),
+    _ -> #err(#invalidTerm(tid)),
+  }
+};
+
+/// Evaluates `Frame::AppCallee` (`apply_app_callee`).
+local apply_app_callee(
+  s: EvalSession,
+  val: ValId,
+  tid: TermId,
+  frames: [Frame],
+) -> FrameStepRes = if val_is_atom(s.store.vals, val) { #ok(s, #next(#apply(val)), frames) } else {
+  match term_get(s.arena, tid) {
+    #app(_, args) -> if args.len == 0 { invoke_closure_with_fuel(s, val, [], frames) } else {
+      match start_seq_term(s, tid, opt_val_some(val), frames) {
+        #err(e) -> #err(e),
+        #ok(s1, nxt, fs1) -> #ok(s1, #next(nxt), fs1),
+      }
+    },
+    _ -> #err(#invalidTerm(tid)),
+  }
+};
+
+/// Completes sequential evaluation of compound/prim/app terms (`finish_seq`).
+local finish_seq(
+  s: EvalSession,
+  h: EvalHooks,
+  tid: TermId,
+  callee: OptVal,
+  vals: [ValId],
+  frames: [Frame],
+) -> FrameStepRes = match term_get(s.arena, tid) {
+  #tuple(_) -> {
+    (s1, tv) = session_alloc_val(s, #tuple(vals));
+    #ok(s1, #next(#apply(tv)), frames)
+  },
+  #keyPath(_) -> {
+    (s1, kv) = session_alloc_val(s, #keyPath(vals));
+    #ok(s1, #next(#apply(kv)), frames)
+  },
+  #atom(name, _) -> {
+    (s1, av) = session_alloc_val(s, #atom(name, vals));
+    #ok(s1, #next(#apply(av)), frames)
+  },
+  #record(fields) -> {
+    d_tf = TermField(name: SymId(raw: 0), term: TermId(raw: 0));
+    entries = loop i {
+      initial .es: [RecordEntry] = [];
+      while i < fields.len && i < vals.len;
+      nm = (fields[i] else #outOfBounds -> d_tf).name;
+      v = vals[i] else #outOfBounds -> ValId(raw: 0);
+      es' = es.push(RecordEntry(key: nm, val: v));
+    }.es;
+    (va1, rv) = val_record_new(s.store.vals, entries);
+    #ok(session_with_va(s, va1), #next(#apply(rv)), frames)
+  },
+  #recordWith(_, updates) -> apply_record_with(s, updates, vals, frames),
+  #prim(prim, _) -> if is_trampoline_prim(prim) { start_trampoline_prim(s, h, prim, vals, frames) } else {
+    match eval_prim_dispatch(s, h, prim, vals) {
+      #err(e) -> #err(e),
+      #ok(s1, #value(v)) -> #ok(s1, #next(#apply(v)), frames),
+      #ok(s1, #undefinedDep(fid, dk)) -> #ok(s1, #suspend(#undefinedDep(fid, dk)), frames),
+    }
+  },
+  #app(_, _) -> if !callee.valid { #err(#notCallable) } else {
+    invoke_closure_with_fuel(s, callee.val, vals, frames)
+  },
+  _ -> #err(#invalidTerm(tid)),
+};
+
+/// Steps one continuation [Frame] on the core trampoline (`step_apply_frame`).
+local step_apply_frame(
+  s: EvalSession,
+  h: EvalHooks,
+  frame: Frame,
+  val: ValId,
+  frames: [Frame],
+) -> FrameStepRes = match frame {
+  #restoreBind(name, prev) -> #ok(
+    s with { env = restore_env_binding(s.env, name, prev) },
+    #next(#apply(val)),
+    frames,
+  ),
+  #restoreEnv(saved) -> {
+    ac1 = if s.active_cap_fids.len > 0 { s.active_cap_fids.slice(0, s.active_cap_fids.len - 1) } else {
+      s.active_cap_fids
+    };
+    #ok(s with { env = saved, active_cap_fids = ac1 }, #next(#apply(val)), frames)
+  },
+  #fuelBoundary(b) -> #ok(session_exit_fuel_boundary(s, b), #next(#apply(val)), frames),
+  #exitLoopScope(_) -> #ok(s, #next(#apply(val)), frames),
+  #letValue(name, body) -> {
+    prev = if name.raw in s.env { opt_val_some(s.env.get(name.raw) else #notFound -> ValId(raw: 0)) } else {
+      opt_val_none()
+    };
+    #ok(s with { env = s.env.set(name.raw, val) }, #next(#eval(body)), frames.push(#restoreBind(name, prev)))
+  },
+  #ifCond(then_br, else_br) -> match val_get(s.store.vals, val) {
+    #bool(true) -> #ok(s, #next(#eval(then_br)), frames),
+    #bool(false) -> #ok(s, #next(#eval(else_br)), frames),
+    #atom(_, _) -> #ok(s, #next(#apply(val)), frames),
+    _ -> #err(#invalidCondition("if")),
+  },
+  #elseExpr(tid) -> apply_else_frame(s, tid, val, frames),
+  #matchScrutinee(tid) -> apply_match_frame(s, tid, val, frames),
+  #fieldAccess(field) -> match val_get(s.store.vals, val) {
+    #atom(_, _) -> #ok(s, #next(#apply(val)), frames),
+    #record(entries) -> match val_record_get(entries, field) {
+      #none -> #err(#missingField(field)),
+      fv -> #ok(s, #next(#apply(fv)), frames),
+    },
+    _ -> #err(#missingField(field)),
+  },
+  #varIndex(prim, var_sym) -> apply_var_index_fast(s, h, prim, var_sym, val, frames),
+  #rangeStart(end_opt, inc) -> apply_range_start(s, val, end_opt, inc, frames),
+  #rangeEnd(start, inc) -> apply_range_end(s, start, val, inc, frames),
+  #seqEval(tid, callee, done, next_idx) -> {
+    done1 = done.push(val);
+    (_, nxt) = seq_term_len_and_item(s.arena, tid, next_idx);
+    if nxt.valid {
+      #ok(s, #next(#eval(nxt.tid)), frames.push(#seqEval(tid, callee, done1, next_idx + 1)))
+    } else { finish_seq(s, h, tid, callee, done1, frames) }
+  },
+  #appCallee(tid) -> apply_app_callee(s, val, tid, frames),
+  #parBool(op, fs, tid, ni, ab, fa) -> apply_par_bool_frame(
+    s,
+    #parBool(op, fs, tid, ni, ab, fa),
+    val,
+    frames,
+  ),
+  other -> step_apply_trampoline_frame(s, h, other, val, frames),
+};
+
+/// Loop state for [eval_term_internal].
+local struct EvalLoopSt {
+  s: EvalSession,
+  frames: [Frame],
+  target: StepTarget,
+  done: bool,
+  has_err: bool,
+  err_v: KernelError,
+  out: EvalOutcome,
+}
+
+/// Steps [eval_term_internal] once (`1x` execution per iteration, zero loop-local tuple destructuring).
+local step_eval_loop(st: EvalLoopSt, h: EvalHooks) -> EvalLoopSt {
+  empty_f: [Frame] = [];
+  match st.target {
+    #eval(term_id) -> match session_consume_fuel(st.s) {
+      #err(e) -> st with { has_err = true, err_v = e },
+      #ok(s1) -> match term_get(s1.arena, term_id) {
+        #none -> st with { s = s1, has_err = true, err_v = #invalidTerm(term_id) },
+        term -> match step_eval_term(s1, term_id, term, st.frames) {
+          #err(e) -> st with { s = s1, has_err = true, err_v = e },
+          #ok(s2, nxt, fs2) -> st with { s = s2, frames = fs2, target = nxt },
+        },
+      },
+    },
+    #apply(val) -> if st.frames.len == 0 { st with { done = true, out = #value(val) } } else {
+      (rest, fr) = st.frames.pop() else #empty -> (empty_f, #popPureCtx(0));
+      match step_apply_frame(st.s, h, fr, val, rest) {
+        #err(e) -> st with { frames = rest, has_err = true, err_v = e },
+        #ok(s1, #suspend(dep), fsa) -> st with { s = s1, frames = fsa, done = true, out = dep },
+        #ok(s1, #next(nxt), fsa) -> {
+          (s2, fsb, tripped) = session_take_tripped_fuel_unwind(s1, fsa);
+          st with { s = s2, frames = fsb, target = if tripped.valid then #apply(tripped.val) else nxt }
+        },
+      }
+    },
+  }
+}
+
+/// Core explicit iterative stack-machine evaluator loop (zero native recursion) (`eval_term_internal`).
+eval_term_internal(s: EvalSession, h: EvalHooks, root: TermId) -> EvalOutcomeRes {
+  st = loop {
+    initial .cur = EvalLoopSt(
+      s:,
+      frames: [],
+      target: #eval(root),
+      done: false,
+      has_err: false,
+      err_v: #outOfFuel,
+      out: #value(ValId(raw: 0)),
+    );
+    while !cur.done && !cur.has_err;
+    cur' = step_eval_loop(cur, h);
+  }.cur;
+  s_fin = session_unwind_all_eval_frames(st.s, st.frames);
+  if st.has_err then #err(st.err_v) else #ok(s_fin, st.out)
+}
+
+/// Evaluates [root] without forcing top-level lazy families (`EvalSession::eval_raw`).
+eval_session_eval_raw_with_hooks(
+  s: EvalSession,
+  h: EvalHooks,
+  root: TermId,
+) -> EvalValRes = match eval_term_internal(s, h, root) {
+  #err(e) -> #err(e),
+  #ok(s1, #value(v)) -> #ok(s1, v),
+  #ok(_, #undefinedDep(_, key)) -> #err(#undefinedCycle([key])),
+};
+
+/// Evaluates [root] and materializes any finite lazy family in the result (`EvalSession::eval`).
+eval_session_eval_with_hooks(
+  s: EvalSession,
+  h: EvalHooks,
+  root: TermId,
+) -> EvalValRes = match eval_session_eval_raw_with_hooks(s, h, root) {
+  #err(e) -> #err(e),
+  #ok(s1, raw) -> {
+    mat_res: EvalValRes = match materialize_value(s1, h, raw) {
+      #ok(s2, v) -> #ok(s2, v),
+      #brk(s2, #genAtom(v)) -> #ok(s2, v),
+      #brk(_, #err(e)) -> #err(e),
+      #brk(_, #undefinedDep(_, key)) -> #err(#undefinedCycle([key])),
+    };
+    match mat_res {
+      #err(e) -> #err(e),
+      #ok(s3, result) -> {
+        s4 = if s3.provenance.active && !session_has_recorded_prov(s3, keypath_root()) {
+          session_record_entry_prov(s3, root, keypath_root(), [], #root, result)
+        } else { s3 };
+        #ok(s4, result)
+      },
+    }
+  },
+};

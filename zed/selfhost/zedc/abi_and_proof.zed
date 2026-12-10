@@ -1,0 +1,145 @@
+//! C ABI schema/header emission (`zedc abi`) and `zed.proof` witness lifecycle (`zedc proof`).
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId};
+
+import zedc.abi_and_proof.artifact.{default_proof_path};
+
+import zedc.abi_and_proof.c_export.{
+  CTypeArena,
+  ExportModuleSpec,
+  build_export_spec,
+  build_export_spec_from_source,
+  c_type_arena_new,
+  emit_abi_dump_json_spec,
+  emit_c_header_spec,
+  sanitize_c_prefix,
+};
+
+/// Payload of `#abiDump`.
+///
+/// ## Fields
+/// - [file]: Entry `.zed` source path.
+/// - [prefix]: Optional C symbol/type prefix.
+/// - [header]: Emit a C11 header instead of JSON metadata.
+/// - [json]: Emit deterministic JSON.
+/// - [dot_assign]: Parse using `#dotAssign`.
+struct AbiDumpArgs {
+  file: Utf8String,
+  prefix: Utf8String | #none,
+  header: bool,
+  json: bool,
+  dot_assign: bool,
+}
+
+/// CLI action for `zedc abi`.
+///
+/// Mirrors `AbiAction`.
+///
+/// ## Variants
+/// - `#abiDump(AbiDumpArgs)`: Emit C ABI JSON metadata or a C11 header.
+type AbiAction = #abiDump(AbiDumpArgs);
+
+/// CLI arguments for `zedc abi`.
+///
+/// Mirrors `AbiArgs`.
+///
+/// ## Fields
+/// - [action]: Selected ABI subcommand action.
+struct AbiArgs { action: AbiAction }
+
+/// Shared fields for `zedc proof update|check|inspect`.
+///
+/// ## Fields
+/// - [file]: Entry `.zed` source path.
+/// - [proof_file]: Optional custom `zed.proof` path.
+/// - [json]: Emit structured JSON.
+/// - [dot_assign]: Parse using `#dotAssign`.
+struct ProofActionArgs { file: Utf8String, proof_file: Utf8String | #none, json: bool, dot_assign: bool }
+
+/// Subcommand action under `zedc proof`.
+///
+/// Mirrors `ProofAction`.
+type ProofAction = #proofUpdate(ProofActionArgs)
+  | #proofCheck(ProofActionArgs)
+  | #proofInspect(ProofActionArgs);
+
+/// CLI arguments for `zedc proof`.
+///
+/// Mirrors `ProofArgs`.
+///
+/// ## Fields
+/// - [action]: Selected proof subcommand action.
+struct ProofArgs { action: ProofAction }
+
+/// Executes `zedc abi dump` purely over in-memory [source].
+///
+/// Mirrors `cmd_abi`.
+///
+/// ## Params
+/// - [args]: Parsed [AbiArgs].
+/// - [source]: Canonical `.zed` source text.
+///
+/// ## Returns
+/// `#ok(rendered_json_or_c11_header)` or `#err(reason)`.
+cmd_abi_pure(args: AbiArgs, source: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
+  match args.action {
+    #abiDump(d) -> {
+      mode: SyntaxMode = if d.dot_assign then #dotAssign else #legacy;
+      c_prefix = match d.prefix { #none -> sanitize_c_prefix(d.file), p -> p };
+      match build_export_spec_from_source(source, c_prefix, mode) {
+        #err(e) -> #err(e),
+        #ok(pair) -> {
+          (arena, spec) = pair;
+          if d.header then #ok(emit_c_header_spec(arena, spec)) else #ok(emit_abi_dump_json_spec(arena, spec))
+        },
+      }
+    },
+  }
+}
+
+/// Re-exports `sanitize_c_prefix` for callers importing `zedc.abi_and_proof`.
+///
+/// ## Params
+/// - [file]: Source path.
+///
+/// ## Returns
+/// Valid lowercase C prefix.
+abi_sanitize_prefix(file: Utf8String) -> Utf8String = sanitize_c_prefix(file);
+
+/// Re-exports `build_export_spec` for callers importing `zedc.abi_and_proof`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [top_decls]: Top-level declarations.
+/// - [it]: Symbol interner.
+/// - [prefix]: C symbol/type prefix.
+///
+/// ## Returns
+/// `(CTypeArena, ExportModuleSpec)`.
+abi_build_export_spec(ast: AstArena, top_decls: [DeclId], it: StringInterner, prefix: Utf8String) -> (
+  CTypeArena,
+  ExportModuleSpec,
+) = build_export_spec(c_type_arena_new(), ast, top_decls, it, prefix);
+
+/// Resolves the target proof file path for any [ProofAction].
+///
+/// Mirrors the path defaulting logic of `cmd_proof`.
+///
+/// ## Params
+/// - [action]: Parsed [ProofAction].
+///
+/// ## Returns
+/// Resolved `(source_file, proof_path, dot_assign, json)` tuple.
+resolve_proof_action_target(action: ProofAction) -> (Utf8String, Utf8String, bool, bool) {
+  a = match action { #proofUpdate(x) -> x, #proofCheck(x) -> x, #proofInspect(x) -> x };
+  ppath = match a.proof_file { #none -> default_proof_path(a.file), p -> p };
+  (a.file, ppath, a.dot_assign, a.json)
+}

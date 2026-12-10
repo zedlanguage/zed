@@ -1,0 +1,341 @@
+//! `Appender` (`Map`, `FilterMap`, `FlatMap`) loop-shape matchers backing `opt.fuse.analyze_roles`.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/analyze_roles.rs (`match_appender_shape`, `match_filter_map_gamma`,
+//! `match_flat_map_gamma`, `match_flat_map_inner_body`) directly over live `opt.laws.index.ModuleIndex`.
+//!
+//! ## Invariants
+//! - Every matched `Appender` shape proves via `acc_used_only_structurally` that `acc_param` never escapes
+//!   outside its structural `ArrayPush`, skip-branch result, or inner `Theta` init.
+//! - `FlatMap` enforces exclusive consumption of `len_v` (`2` uses) and single-use of the inner guard value.
+
+import opt.fuse.analyze_loop.{
+  acc_used_only_structurally,
+  find_sole_theta_in_region,
+  match_induction_step,
+  match_len_positive_guard,
+  match_source_read,
+  resolve_param_alias,
+};
+
+import opt.fuse.analyze_types.{AppShape, FilterMapShape, FlatMapShape};
+
+import opt.fuse.guards.{const_i64_val, value_exclusively_consumed};
+
+import opt.fuse.ir_util.{gamma_brs, has_edge_fact, node_ins, node_outs, read_edge_fact};
+
+import opt.laws.index.{ModuleIndex, idx_is_single_use, idx_producer};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Node, Region, ZirModule};
+
+/// Result of matching an `#appender` loop body shape (`AppMatchOut`).
+///
+/// ## Fields
+/// - [ok]: `true` when [shape] matched a valid `Map`, `FilterMap`, or `FlatMap`.
+/// - [shape]: Matched `AppShape`.
+/// - [special]: Whitelisted inner primitive `NodeId`s (e.g. `FlatMap` inner element load).
+/// - [inner_theta]: Whitelisted inner `ThetaBody` `RegionId`, or `-1` if none.
+struct AppMatchOut { ok: bool, shape: AppShape, special: [int], inner_theta: int }
+
+/// Sentinel miss value for [AppMatchOut].
+///
+/// ## Returns
+/// Unmatched [AppMatchOut].
+local app_match_none() -> AppMatchOut = AppMatchOut(
+  ok: false,
+  shape: #mapShape(-1, -1),
+  special: [],
+  inner_theta: -1,
+);
+
+/// Matches a keep-branch whose sole result is `ArrayPush(acc_param, yielded)` inside [br].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [br]: Candidate keep-branch `RegionId`.
+/// - [acc_param]: Accumulator parameter `ValueId`.
+///
+/// ## Returns
+/// Record with `.ok`, `.push_node`, and `.yielded`.
+local match_branch_push(m: ZirModule, idx: ModuleIndex, br: int, acc_param: int) -> {
+  ok: bool,
+  push_node: int,
+  yielded: int,
+} {
+  if br < 0 || br >= m.regions.len {
+    .ok = false;
+    .push_node = -1;
+    .yielded = -1;
+  } else {
+    reg = m.regions[br] else #outOfBounds -> default_region();
+    if reg.results.len == 0 {
+      .ok = false;
+      .push_node = -1;
+      .yielded = -1;
+    } else {
+      push_nid = idx_producer(idx, get_int(reg.results, 0, -1));
+      if push_nid < 0 || push_nid >= m.nodes.len {
+        .ok = false;
+        .push_node = -1;
+        .yielded = -1;
+      } else {
+        pnode = m.nodes[push_nid] else #outOfBounds -> default_node();
+        is_push = pnode.region == br && match pnode.kind { #prim(#arrayPush) -> true, _ -> false };
+        ins = node_ins(m, push_nid);
+        if is_push && ins.len == 2 && get_int(ins, 0, -1) == acc_param {
+          .ok = true;
+          .push_node = push_nid;
+          .yielded = get_int(ins, 1, -1);
+        } else {
+          .ok = false;
+          .push_node = -1;
+          .yielded = -1;
+        }
+      }
+    }
+  }
+}
+
+/// Matches a conditional `FilterMap` `Gamma` pushing into `acc_param` on one branch.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [body]: Enclosing `ThetaBody` `RegionId`.
+/// - [reg]: Enclosing `ThetaBody` `Region`.
+/// - [gamma_node]: Conditional `Gamma` `NodeId`.
+/// - [pred]: Boolean predicate `ValueId`.
+/// - [brs]: Two branch `RegionId`s `[br0, br1]`.
+/// - [acc_param]: Accumulator parameter `ValueId`.
+///
+/// ## Returns
+/// [AppMatchOut] with `ok = true` on valid `FilterMap`.
+local match_filter_map_gamma(
+  m: ZirModule,
+  idx: ModuleIndex,
+  body: int,
+  reg: Region,
+  gamma_node: int,
+  pred: int,
+  brs: [int],
+  acc_param: int,
+) -> AppMatchOut {
+  pred_bool = has_edge_fact(m, pred) && read_edge_fact(m, pred).ty is #bool;
+  br0 = get_int(brs, 0, -1);
+  br1 = get_int(brs, 1, -1);
+  if !pred_bool || br0 < 0 || br0 >= m.regions.len || br1 < 0 || br1 >= m.regions.len {
+    app_match_none()
+  } else {
+    b0 = m.regions[br0] else #outOfBounds -> default_region();
+    b1 = m.regions[br1] else #outOfBounds -> default_region();
+    if b0.results.len != 1 || b1.results.len != 1 { app_match_none() } else {
+      // Orientation 1: branch 0 skips (`acc_param`), branch 1 pushes (`invert_pred = false`).
+      p1 = match_branch_push(m, idx, br1, acc_param);
+      if resolve_param_alias(m, idx, reg, get_int(b0.results, 0, -1)) == acc_param
+        && p1.ok
+        && acc_used_only_structurally(m, body, acc_param, p1.push_node, br0, -1) {
+        fm = FilterMapShape(
+          gamma_node:,
+          pred:,
+          keep_branch: br1,
+          invert_pred: false,
+          push_node: p1.push_node,
+          yielded: p1.yielded,
+        );
+        AppMatchOut(ok: true, shape: #filterMapShape(fm), special: [], inner_theta: -1)
+      } else {
+        // Orientation 2: branch 1 skips (`acc_param`), branch 0 pushes (`invert_pred = true`).
+        p0 = match_branch_push(m, idx, br0, acc_param);
+        if resolve_param_alias(m, idx, reg, get_int(b1.results, 0, -1)) == acc_param
+          && p0.ok
+          && acc_used_only_structurally(m, body, acc_param, p0.push_node, br1, -1) {
+          fm = FilterMapShape(
+            gamma_node:,
+            pred:,
+            keep_branch: br0,
+            invert_pred: true,
+            push_node: p0.push_node,
+            yielded: p0.yielded,
+          );
+          AppMatchOut(ok: true, shape: #filterMapShape(fm), special: [], inner_theta: -1)
+        } else { app_match_none() }
+      }
+    }
+  }
+}
+
+/// Validates the inner `ThetaBody` of a candidate `FlatMap` loop stage.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [gamma_nid]: Guarding inner `Gamma` `NodeId`.
+/// - [cond_nid]: Inner length guard `NodeId`.
+/// - [inner_body]: Inner `ThetaBody` `RegionId`.
+/// - [inner_len_val]: Guarded inner length `ValueId`.
+///
+/// ## Returns
+/// [AppMatchOut] with `ok = true` on valid `FlatMap` inner body.
+local match_flat_map_inner_body(
+  m: ZirModule,
+  idx: ModuleIndex,
+  gamma_nid: int,
+  cond_nid: int,
+  inner_body: int,
+  inner_len_val: int,
+) -> AppMatchOut {
+  if inner_body < 0 || inner_body >= m.regions.len { app_match_none() } else {
+    ireg = m.regions[inner_body] else #outOfBounds -> default_region();
+    if ireg.params.len != 2 || ireg.results.len != 3 { app_match_none() } else {
+      ip0 = get_int(ireg.params, 0, -1);
+      ip1 = get_int(ireg.params, 1, -1);
+      ind = match_induction_step(m, idx, inner_body, ireg, ip0);
+      g_cond = get_int(node_ins(m, gamma_nid), 0, -1);
+      if !ind.ok
+        || ind.len_val != inner_len_val
+        || !value_exclusively_consumed(idx, ind.len_val, 2)
+        || !idx_is_single_use(idx, g_cond) { app_match_none() } else {
+        sr = match_source_read(m, idx, inner_body, ireg, ip0, inner_len_val);
+        if !sr.ok { app_match_none() } else {
+          push_nid = idx_producer(idx, get_int(ireg.results, 2, -1));
+          is_push = push_nid >= 0
+            && push_nid < m.nodes.len
+            && match (m.nodes[push_nid] else #outOfBounds -> default_node()).kind {
+              #prim(#arrayPush) -> true,
+              _ -> false,
+            };
+          p_ins = node_ins(m, push_nid);
+          if !is_push
+            || p_ins.len != 2
+            || resolve_param_alias(m, idx, ireg, get_int(p_ins, 0, -1)) != ip1
+            || !acc_used_only_structurally(m, inner_body, ip1, push_nid, -1, -1) { app_match_none() } else {
+            s0 = [sr.elem_get_nid, ind.next_i_nid, ind.cont_nid, push_nid];
+            inner_skip = if ind.one_nid >= 0 then s0.push(ind.one_nid) else s0;
+            fm = FlatMapShape(
+              inner_outer: gamma_nid,
+              inner_cond_node: cond_nid,
+              inner_len_node: idx_producer(idx, inner_len_val),
+              inner_body:,
+              sub_seq: sr.src,
+              sub_is_range: sr.is_range,
+              inner_elem_get: sr.elem_get_nid,
+              inner_idx_param: ip0,
+              inner_acc_param: ip1,
+              inner_elem_val: sr.elem_val,
+              inner_yielded: get_int(p_ins, 1, -1),
+              inner_skip_nodes: inner_skip,
+            );
+            AppMatchOut(
+              ok: true,
+              shape: #flatMapShape(fm),
+              special: [sr.elem_get_nid],
+              inner_theta: inner_body,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Matches a nested guarded `Theta` (`FlatMap`) inside an `#appender` loop body.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [outer_body]: Enclosing outer `ThetaBody` `RegionId`.
+/// - [gamma_nid]: Candidate inner `Gamma` `NodeId`.
+/// - [brs]: Two branch `RegionId`s `[empty_br, loop_br]`.
+/// - [acc_param]: Outer accumulator parameter `ValueId`.
+///
+/// ## Returns
+/// [AppMatchOut] with `ok = true` on valid `FlatMap`.
+local match_flat_map_gamma(
+  m: ZirModule,
+  idx: ModuleIndex,
+  outer_body: int,
+  gamma_nid: int,
+  brs: [int],
+  acc_param: int,
+) -> AppMatchOut {
+  cond_nid = idx_producer(idx, get_int(node_ins(m, gamma_nid), 0, -1));
+  br0 = get_int(brs, 0, -1);
+  br1 = get_int(brs, 1, -1);
+  match match_len_positive_guard(m, idx, cond_nid) {
+    #none -> app_match_none(),
+    #some(inner_len_val) -> if br0 < 0 || br0 >= m.regions.len || br1 < 0 || br1 >= m.regions.len {
+      app_match_none()
+    } else {
+      empty_br = m.regions[br0] else #outOfBounds -> default_region();
+      loop_br = m.regions[br1] else #outOfBounds -> default_region();
+      if empty_br.results.len != 1 || get_int(empty_br.results, 0, -1) != acc_param {
+        app_match_none()
+      } else {
+        st = find_sole_theta_in_region(m, loop_br);
+        if !st.found { app_match_none() } else {
+          it_in = node_ins(m, st.theta_nid);
+          it_out = node_outs(m, st.theta_nid);
+          c0_is_0 = it_in.len >= 1
+            && match const_i64_val(m, idx, get_int(it_in, 0, -1)) { #some(0) -> true, _ -> false };
+          if it_in.len != 2
+            || !c0_is_0
+            || get_int(it_in, 1, -1) != acc_param
+            || loop_br.results.len != 1
+            || it_out.len < 2
+            || get_int(loop_br.results, 0, -1) != get_int(it_out, 1, -1) {
+            app_match_none()
+          } else if !acc_used_only_structurally(m, outer_body, acc_param, -1, br0, st.theta_nid) {
+            app_match_none()
+          } else { match_flat_map_inner_body(m, idx, gamma_nid, cond_nid, st.theta_body, inner_len_val) }
+        }
+      }
+    },
+  }
+}
+
+/// Matches the structural `#appender` body shape (`Map`, `FilterMap`, or `FlatMap`) of [prod].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [body]: Enclosing `ThetaBody` `RegionId`.
+/// - [reg]: Enclosing `ThetaBody` `Region`.
+/// - [prod]: Producer `NodeId` of `acc_nexts[0]`.
+/// - [node]: Producer `Node`.
+/// - [acc_param]: Accumulator parameter `ValueId`.
+///
+/// ## Returns
+/// [AppMatchOut] with `ok = true` on match.
+match_appender_shape(
+  m: ZirModule,
+  idx: ModuleIndex,
+  body: int,
+  reg: Region,
+  prod: int,
+  node: Node,
+  acc_param: int,
+) -> AppMatchOut = match node.kind {
+  #prim(#arrayPush) -> {
+    ins = node_ins(m, prod);
+    if ins.len == 2
+      && resolve_param_alias(m, idx, reg, get_int(ins, 0, -1)) == acc_param
+      && acc_used_only_structurally(m, body, acc_param, prod, -1, -1) {
+      AppMatchOut(ok: true, shape: #mapShape(prod, get_int(ins, 1, -1)), special: [], inner_theta: -1)
+    } else { app_match_none() }
+  },
+  #gamma(branches) -> {
+    brs = gamma_brs(m, branches);
+    g_in = node_ins(m, prod);
+    if brs.len != 2 || g_in.len != 1 { app_match_none() } else {
+      fm = match_flat_map_gamma(m, idx, body, prod, brs, acc_param);
+      if fm.ok { fm } else {
+        match_filter_map_gamma(m, idx, body, reg, prod, get_int(g_in, 0, -1), brs, acc_param)
+      }
+    }
+  },
+  _ -> app_match_none(),
+};

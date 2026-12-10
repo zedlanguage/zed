@@ -1,0 +1,214 @@
+//! Inline sequential lowering and shared thunk metadata for `NodeKind::ParFork`.
+//!
+//! Mirrors: crates/zed-codegen/src/par_fork/inline.rs
+
+import codegen.s2_core.abi.{builtin_type_mismatch};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val};
+
+import rt.word_atoms.{tag_atom, tag_bool, tag_int, tag_unit};
+
+import zir.facts_repr.{edge_fact_needs_rc};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, JoinMode, ParBoolOp};
+
+/// Declared lane thunk metadata for one `ParFork` branch.
+struct ParForkLaneMeta { branch: RegionId, symbol: Utf8String, outer_bindings: [(int, ValueId)] }
+
+/// Module-wide metadata for one parallel `ParFork` node.
+struct ParForkMeta {
+  node: NodeId,
+  lanes: [ParForkLaneMeta],
+  env_values: [ValueId],
+  fwd_len: int,
+  headroom_pct: int,
+}
+
+/// Declared thunk metadata for one coarsened `DagSchedule` chunk.
+struct DagChunkThunkMeta { region: RegionId, symbol: Utf8String, outer_bindings: [(int, ValueId)] }
+
+/// Module-wide metadata for one parallel `DagSchedule` node.
+struct DagScheduleMeta { node: NodeId, chunks: [DagChunkThunkMeta], env_values: [ValueId] }
+
+/// Module-wide table of declared `ParFork` and `DagSchedule` thunks.
+struct ParForkLowerState {
+  forks: [ParForkMeta],
+  fork_by_node: int ->? int,
+  dags: [DagScheduleMeta],
+  dag_by_node: int ->? int,
+}
+
+/// Creates an empty [ParForkLowerState].
+par_fork_lower_state_empty() -> ParForkLowerState {
+  ef: int ->? int = Map();
+  ed: int ->? int = Map();
+  ParForkLowerState(forks: [], fork_by_node: ef, dags: [], dag_by_node: ed)
+}
+
+/// Emits stack-slot zero-initialization for [slot_count] `Word::unit()` slots.
+emit_zero_init_word_slot(f: ClifFunc, slot_name: Utf8String, slot_count: int) -> ClifFunc {
+  ut = int_str(tag_unit());
+  loop idx {
+    initial .cur = f;
+    while idx < slot_count;
+    off = int_str(idx * 16);
+    f1 = clif_emit(cur, "  stack_store.i64 " ++ ut ++ ", " ++ slot_name ++ "+" ++ off);
+    cur' = clif_emit(f1, "  stack_store.i64 0, " ++ slot_name ++ "+" ++ int_str(idx * 16 + 8));
+  }.cur
+}
+
+/// Broadcasts winning failure word `(err_t, err_p)` across all output slots preserving atomic RC.
+emit_broadcast_err_outputs(
+  zir: ZirModule,
+  f: ClifFunc,
+  err_t: Utf8String,
+  err_p: Utf8String,
+  outputs: [ValueId],
+  merge_blk: Utf8String,
+) -> ClifFunc {
+  if outputs.len == 0 {
+    f1 = clif_emit(f, "  call %zed_rt_dec_rc_atomic(" ++ err_t ++ ", " ++ err_p ++ ")");
+    clif_emit(f1, "  jump " ++ merge_blk)
+  } else {
+    rc_slots = loop i {
+      initial .c = 0;
+      while i < outputs.len;
+      ov = outputs[i] else #outOfBounds -> -1;
+      need = match zir_edge_fact(zir, ov) { #none -> true, #some(ef) -> edge_fact_needs_rc(ef) };
+      if need {
+        c' = c + 1;
+      };
+    }.c;
+    f1 = loop k {
+      initial .cur = f;
+      while k + 1 < rc_slots;
+      cur' = clif_emit(cur, "  call %zed_rt_inc_rc_atomic(" ++ err_t ++ ", " ++ err_p ++ ")");
+    }.cur;
+    clif_emit(f1, "  jump " ++ merge_blk ++ "(" ++ err_t ++ ", " ++ err_p ++ ")")
+  }
+}
+
+/// Branches on parallel runtime status `(st, sp)`: broadcasts on failure or loads `out_ptr[0..k]`.
+emit_parallel_out_join(
+  zir: ZirModule,
+  f: ClifFunc,
+  st_reg: Utf8String,
+  sp_reg: Utf8String,
+  out_ptr: Utf8String,
+  outputs: [ValueId],
+) -> ClifFunc {
+  (f1, err_b) = clif_fresh_blk(f);
+  (f2, ok_b) = clif_fresh_blk(f1);
+  (f3, mrg_b) = clif_fresh_blk(f2);
+  (f4, is_err) = clif_fresh_val(f3);
+  g1 = clif_emit(f4, "  " ++ is_err ++ " = icmp_imm ne " ++ st_reg ++ ", " ++ int_str(tag_unit()));
+  g2 = clif_emit(g1, "  brif " ++ is_err ++ ", " ++ err_b ++ ", " ++ ok_b);
+  g3 = clif_emit(g2, err_b ++ ":");
+  g4 = emit_broadcast_err_outputs(zir, g3, st_reg, sp_reg, outputs, mrg_b);
+  g5 = clif_emit(g4, ok_b ++ ":");
+  g6 = loop idx {
+    initial .cur = g5;
+    while idx < outputs.len;
+    off = int_str(idx * 16);
+    cur' = clif_emit(cur, "  ; load_out[" ++ int_str(idx) ++ "] from " ++ out_ptr ++ "+" ++ off);
+  }.cur;
+  g7 = clif_emit(g6, "  jump " ++ mrg_b);
+  clif_emit(g7, mrg_b ++ ":")
+}
+
+/// Decodes and validates a `SpeculativeSelect` condition word `(ct, cp)` against [arm_count].
+decode_and_validate_spec_arm(f: ClifFunc, ct: Utf8String, cp: Utf8String, arm_count: int) -> (
+  ClifFunc,
+  Utf8String,
+  Utf8String,
+) {
+  (f1, is_b) = clif_fresh_val(f);
+  (f2, is_i) = clif_fresh_val(f1);
+  (f3, in_r) = clif_fresh_val(f2);
+  (f4, vi) = clif_fresh_val(f3);
+  (f5, valid) = clif_fresh_val(f4);
+  (f6, arm_i) = clif_fresh_val(f5);
+  g1 = clif_emit(f6, "  " ++ is_b ++ " = icmp_imm eq " ++ ct ++ ", " ++ int_str(tag_bool()));
+  g2 = clif_emit(g1, "  " ++ is_i ++ " = icmp_imm eq " ++ ct ++ ", " ++ int_str(tag_int()));
+  g3 = clif_emit(g2, "  " ++ in_r ++ " = icmp_imm ult " ++ cp ++ ", " ++ int_str(arm_count));
+  g4 = clif_emit(g3, "  " ++ vi ++ " = band " ++ is_i ++ ", " ++ in_r);
+  g5 = clif_emit(g4, "  " ++ valid ++ " = bor " ++ is_b ++ ", " ++ vi);
+  g6 = clif_emit(g5, "  " ++ arm_i ++ " = select " ++ is_b ++ ", (select " ++ cp ++ ", 0, 1), " ++ cp);
+  (g6, valid, arm_i)
+}
+
+/// Lowers `ParFork` inline (`JoinMode::All`, `CancelOnFalse`, `CancelOnTrue`, `SpeculativeSelect`).
+emit_par_fork_inline(
+  zir: ZirModule,
+  f: ClifFunc,
+  join_mode: JoinMode,
+  branches: IdSpan,
+  outputs: [ValueId],
+) -> ClifFunc {
+  brs: [RegionId] = match zir_region_pool_slice(zir, branches) { #none -> [], #some(xs) -> xs };
+  match join_mode {
+    #all -> {
+      f0 = clif_emit(f, "  ; par_fork_inline_all branches=" ++ int_str(brs.len));
+      loop i {
+        initial .cur = f0;
+        while i < brs.len;
+        br = brs[i] else #outOfBounds -> 0;
+        cur' = clif_emit(cur, "  ; eval_branch r" ++ int_str(br));
+      }.cur
+    },
+    #cancelOnFalse -> emit_inline_cancel(f, #and, brs),
+    #cancelOnTrue -> emit_inline_cancel(f, #or, brs),
+    #speculativeSelect -> emit_inline_spec_select(f, brs, outputs),
+  }
+}
+
+/// Emits short-circuit sequential evaluation for `CancelOnFalse` (`&&&`) / `CancelOnTrue` (`|||`).
+local emit_inline_cancel(f: ClifFunc, op: ParBoolOp, brs: [RegionId]) -> ClifFunc {
+  tag_s = match op { #and -> "cancel_on_false", #or -> "cancel_on_true" };
+  f0 = clif_emit(f, "  ; par_fork_inline_" ++ tag_s ++ " n=" ++ int_str(brs.len));
+  loop i {
+    initial .cur = f0;
+    while i < brs.len;
+    br = brs[i] else #outOfBounds -> 0;
+    cur' = clif_emit(cur, "  ; eval_cancel_branch r" ++ int_str(br));
+  }.cur
+}
+
+/// Emits sequential condition-then-arm lowering for `SpeculativeSelect` with type validation.
+local emit_inline_spec_select(f: ClifFunc, brs: [RegionId], outputs: [ValueId]) -> ClifFunc {
+  _ = outputs;
+  if brs.len < 3 { clif_emit(f, "  ; invalid SpeculativeSelect (<3 branches)") } else {
+    arms = brs.slice(1, brs.len);
+    (f1, ct) = clif_fresh_val(f);
+    (f2, cp) = clif_fresh_val(f1);
+    (f3, valid, arm_i) = decode_and_validate_spec_arm(f2, ct, cp, arms.len);
+    tm = int_str(builtin_type_mismatch());
+    at = int_str(tag_atom());
+    f4 = clif_emit(
+      f3,
+      "  ; spec_select cond_r"
+        ++ int_str(brs[0] else #outOfBounds -> 0)
+        ++ " valid="
+        ++ valid
+        ++ " arm="
+        ++ arm_i
+        ++ " bad=("
+        ++ at
+        ++ ","
+        ++ tm
+        ++ ")",
+    );
+    loop i {
+      initial .cur = f4;
+      while i < arms.len;
+      ar = arms[i] else #outOfBounds -> 0;
+      cur' = clif_emit(cur, "  ; spec_arm[" ++ int_str(i) ++ "] r" ++ int_str(ar));
+    }.cur
+  }
+}

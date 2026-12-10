@@ -1,0 +1,491 @@
+//! Strictly iterative $O(V + E)$ spanning-forest index with $O(1)$ component & depth queries and
+//! $O(\text{path\_len})$ LCA path extraction (`R7-02a/egraph-cert`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/lca.rs in pure `SyntaxMode::DotAssign` Zed. Builds a flat
+//! compressed sparse row (CSR) adjacency table over `EGraph.proof_log.edges` and roots each connected tree
+//! via an explicit DFS stack with zero recursion.
+//!
+//! Invariants: each vertex belongs to exactly one rooted spanning tree; `depth` and `parent` are consistent
+//! with that tree; out-of-range queries return `false`, `0`, or an empty result instead of failing.
+//! Complexity: $O(V + E)$ to build; $O(1)$ for component and depth queries; $O(\text{path\_len})$ for path
+//! extraction.
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.core_ops.{eg_proof_edges};
+
+import opt.egraph.proof_log.{ProofEdge, ProofStep, proof_edge_empty, proof_step_empty};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int};
+
+/// Sentinel component id marking an unvisited vertex during spanning-forest construction (`-1`).
+local no_component() -> int = -1;
+
+/// One directed CSR adjacency entry pairing a neighbor `ENodeId` with its oriented `ProofStep`.
+///
+/// ## Fields
+/// - [neighbor]: destination `ENodeId`.
+/// - [step]: oriented `ProofStep` traversing from source to [neighbor].
+struct AdjEntry { neighbor: int, step: ProofStep }
+
+/// Returns a sentinel [AdjEntry] for typed array-indexing fallbacks.
+local adj_entry_empty() -> AdjEntry = AdjEntry(neighbor: 0, step: proof_step_empty());
+
+/// Replaces element [idx] of [AdjEntry] array [xs] with [val] without `RC=2` fallback.
+///
+/// ## Params
+/// - [xs]: uniquely owned [AdjEntry] array.
+/// - [idx]: zero-based index.
+/// - [val]: replacement [AdjEntry].
+///
+/// ## Returns
+/// Updated [AdjEntry] array.
+local adj_arr_set(xs: [AdjEntry], idx: int, val: AdjEntry) -> [AdjEntry] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Replaces element [idx] of `ProofStep` array [xs] with [val] without `RC=2` fallback.
+///
+/// ## Params
+/// - [xs]: uniquely owned `ProofStep` array.
+/// - [idx]: zero-based index.
+/// - [val]: replacement `ProofStep`.
+///
+/// ## Returns
+/// Updated `ProofStep` array.
+local pstep_arr_set(xs: [ProofStep], idx: int, val: ProofStep) -> [ProofStep] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Allocates a `ProofStep` array of length [n] filled with default forward edge-0 steps.
+///
+/// ## Params
+/// - [n]: desired array length.
+///
+/// ## Returns
+/// Initialized `ProofStep` array.
+local fill_psteps(n: int) -> [ProofStep] {
+  def = ProofStep(edge_id: 0, forward: true);
+  loop i {
+    initial .out: [ProofStep] = [];
+    while i < n;
+    out' = out.push(def);
+  }.out
+}
+
+/// Allocates an [AdjEntry] array of length [n] filled with empty sentinels.
+///
+/// ## Params
+/// - [n]: desired array length.
+///
+/// ## Returns
+/// Initialized [AdjEntry] array.
+local fill_adj(n: int) -> [AdjEntry] {
+  def = AdjEntry(neighbor: 0, step: ProofStep(edge_id: 0, forward: true));
+  loop i {
+    initial .out: [AdjEntry] = [];
+    while i < n;
+    out' = out.push(def);
+  }.out
+}
+
+/// Flat CSR rooted spanning-forest index built once over `EGraph` proof edges.
+///
+/// ## Fields
+/// - [node_count]: number of indexed e-nodes (`eg.raw_nodes.len`).
+/// - [component]: connected-component root id per e-node (`O(1)` equivalence check).
+/// - [depth]: distance from each node to its spanning-tree root (`O(1)` depth query).
+/// - [parent]: parent `ENodeId` per node (`parent[r] == r` for roots).
+/// - [parent_step]: oriented `ProofStep` pointing from node `u` up to `parent[u]`.
+/// - [adj_offsets]: CSR offset array of length `node_count + 1`.
+/// - [adj_edges]: CSR directed adjacency entries (two per undirected `ProofEdge`).
+struct ProofTreeIndex {
+  node_count: int,
+  component: [int],
+  depth: [int],
+  parent: [int],
+  parent_step: [ProofStep],
+  adj_offsets: [int],
+  adj_edges: [AdjEntry],
+}
+
+/// Result of [pti_explain_lca] pairing connectivity status with the oriented path.
+///
+/// ## Fields
+/// - [found]: `true` iff `src` and `dst` lie in the same spanning-forest component.
+/// - [steps]: unique oriented `ProofStep` sequence from `src` to `dst` (`[]` when equal or absent).
+struct LcaPathResult { found: bool, steps: [ProofStep] }
+
+/// Builds flat CSR adjacency arrays `(offsets, edges)` for [node_count] nodes and [edges] in $O(V + E)$.
+///
+/// ## Params
+/// - [node_count]: total e-node count (`V`).
+/// - [edges]: chronological `ProofEdge` slice (`E`).
+///
+/// ## Returns
+/// Tuple `(adj_offsets, adj_edges)` where node `u`'s neighbors occupy `adj_offsets[u]..adj_offsets[u + 1]`.
+local build_csr(node_count: int, edges: [ProofEdge]) -> ([int], [AdjEntry]) {
+  // Pass 1: count undirected incident degree per valid node id.
+  deg = loop i {
+    initial .d = fill_ints(node_count, 0);
+    while i < edges.len;
+    e = edges[i] else #outOfBounds -> proof_edge_empty();
+    if e.lhs >= 0 && e.lhs < node_count && e.rhs >= 0 && e.rhs < node_count {
+      d1 = set_int(d, e.lhs, get_int(d, e.lhs, 0) + 1);
+      d' = set_int(d1, e.rhs, get_int(d1, e.rhs, 0) + 1);
+    };
+  }.d;
+  // Pass 2: compute prefix sums into `offsets[0..=node_count]`.
+  offsets = loop i {
+    initial .off = fill_ints(node_count + 1, 0);
+    while i < node_count;
+    prev = get_int(off, i, 0);
+    off' = set_int(off, i + 1, prev + get_int(deg, i, 0));
+  }.off;
+  total = get_int(offsets, node_count, 0);
+  // Copy `offsets[0..node_count]` as write cursors for Pass 3.
+  cursor0 = offsets.slice(0, node_count);
+  // Pass 3: scatter forward (`lhs -> rhs`) and backward (`rhs -> lhs`) adjacency entries.
+  filled = loop i {
+    initial cur = cursor0;
+    initial .adj = fill_adj(total);
+    while i < edges.len;
+    e = edges[i] else #outOfBounds -> proof_edge_empty();
+    if e.lhs >= 0 && e.lhs < node_count && e.rhs >= 0 && e.rhs < node_count {
+      lp = get_int(cur, e.lhs, 0);
+      cur1 = set_int(cur, e.lhs, lp + 1);
+      a1 = adj_arr_set(adj, lp, AdjEntry(neighbor: e.rhs, step: ProofStep(edge_id: e.id, forward: true)));
+      rp = get_int(cur1, e.rhs, 0);
+      cur' = set_int(cur1, e.rhs, rp + 1);
+      adj' = adj_arr_set(a1, rp, AdjEntry(neighbor: e.lhs, step: ProofStep(edge_id: e.id, forward: false)));
+    };
+  }.adj;
+  (offsets, filled)
+}
+
+/// Runs iterative DFS from unvisited root [start], populating spanning-tree tables for its component.
+///
+/// ## Params
+/// - [start]: component root `ENodeId`.
+/// - [offsets]: CSR offset table.
+/// - [adj]: CSR adjacency entries.
+/// - [component]: component table (consumed uniquely).
+/// - [depth]: depth table (consumed uniquely).
+/// - [parent]: parent table (consumed uniquely).
+/// - [parent_step]: parent-step table (consumed uniquely).
+///
+/// ## Returns
+/// Tuple `(component, depth, parent, parent_step)` updated with all nodes in [start]'s tree.
+local root_component(
+  start: int,
+  offsets: [int],
+  adj: [AdjEntry],
+  component: [int],
+  depth: [int],
+  parent: [int],
+  parent_step: [ProofStep],
+) -> ([int], [int], [int], [ProofStep]) {
+  c0 = set_int(component, start, start);
+  d0 = set_int(depth, start, 0);
+  res = loop {
+    initial .comp = c0;
+    initial .dep = d0;
+    initial .par = parent;
+    initial .pstep = parent_step;
+    initial stk = [start];
+    initial stop = 1;
+    while stop > 0;
+    u = get_int(stk, stop - 1, 0);
+    t0 = stop - 1;
+    lo = get_int(offsets, u, 0);
+    hi = get_int(offsets, u + 1, 0);
+    du = get_int(dep, u, 0);
+    // Explore every unvisited neighbor `v` of `u`, flipping step direction so `parent_step[v]` points
+    // `v -> u`.
+    scan = loop {
+      initial idx = lo;
+      initial .c = comp;
+      initial .d = dep;
+      initial .p = par;
+      initial .ps = pstep;
+      initial .s = stk;
+      initial .t = t0;
+      while idx < hi;
+      ae = adj[idx] else #outOfBounds -> adj_entry_empty();
+      v = ae.neighbor;
+      if get_int(c, v, no_component()) == no_component() {
+        c' = set_int(c, v, start);
+        d' = set_int(d, v, du + 1);
+        p' = set_int(p, v, u);
+        rev_step = ProofStep(edge_id: ae.step.edge_id, forward: !ae.step.forward);
+        ps' = pstep_arr_set(ps, v, rev_step);
+        if t < s.len {
+          s' = set_int(s, t, v);
+        } else {
+          s' = s.push(v);
+        };
+        t' = t + 1;
+      };
+      idx' = idx + 1;
+    };
+    comp' = scan.c;
+    dep' = scan.d;
+    par' = scan.p;
+    pstep' = scan.ps;
+    stk' = scan.s;
+    stop' = scan.t;
+  };
+  (res.comp, res.dep, res.par, res.pstep)
+}
+
+/// Builds the rooted spanning-forest [ProofTreeIndex] over [eg] in strictly iterative $O(V + E)$ time.
+///
+/// Mirrors `ProofTreeIndex::build` in `crates/zed-opt/src/egraph/cert/lca.rs`.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+///
+/// ## Returns
+/// Populated [ProofTreeIndex].
+pti_build(eg: EGraph) -> ProofTreeIndex {
+  n = eg.raw_nodes.len;
+  edges = eg_proof_edges(eg);
+  (adj_offsets, adj_edges) = build_csr(n, edges);
+  init_parent = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+  }.out;
+  // Visit every unvisited vertex as the root of its connected component tree.
+  forest = loop start {
+    initial .comp = fill_ints(n, no_component());
+    initial .dep = fill_ints(n, 0);
+    initial .par = init_parent;
+    initial .pstep = fill_psteps(n);
+    while start < n;
+    if get_int(comp, start, no_component()) == no_component() {
+      (c2, d2, p2, ps2) = root_component(start, adj_offsets, adj_edges, comp, dep, par, pstep);
+      comp' = c2;
+      dep' = d2;
+      par' = p2;
+      pstep' = ps2;
+    };
+  };
+  ProofTreeIndex(
+    node_count: n,
+    component: forest.comp,
+    depth: forest.dep,
+    parent: forest.par,
+    parent_step: forest.pstep,
+    adj_offsets:,
+    adj_edges:,
+  )
+}
+
+/// Returns the number of e-nodes indexed by [idx].
+///
+/// ## Params
+/// - [idx]: [ProofTreeIndex].
+///
+/// ## Returns
+/// Total indexed e-node count.
+pti_node_count(idx: ProofTreeIndex) -> int = idx.node_count;
+
+/// Returns `true` iff [a] and [b] lie in the same proof-forest connected component ($O(1)$).
+///
+/// ## Params
+/// - [idx]: [ProofTreeIndex].
+/// - [a]: first `ENodeId`.
+/// - [b]: second `ENodeId`.
+///
+/// ## Returns
+/// `true` iff both ids are in bounds and share the same component root.
+pti_same_component(idx: ProofTreeIndex, a: int, b: int) -> bool = a >= 0
+  && b >= 0
+  && a < idx.node_count
+  && b < idx.node_count
+  && get_int(idx.component, a, -1) == get_int(idx.component, b, -2);
+
+/// Returns the depth of [node] in its rooted proof tree ($O(1)$, or `0` when out of bounds).
+///
+/// ## Params
+/// - [idx]: [ProofTreeIndex].
+/// - [node]: target `ENodeId`.
+///
+/// ## Returns
+/// Spanning-tree depth of [node].
+pti_depth(idx: ProofTreeIndex, node: int) -> int = get_int(idx.depth, node, 0);
+
+/// Extracts the unique oriented `ProofStep` path from [src] to [dst] in $O(\text{path\_len})$ time.
+///
+/// Mirrors `ProofTreeIndex::explain_lca` in `crates/zed-opt/src/egraph/cert/lca.rs`.
+///
+/// ## Params
+/// - [idx]: [ProofTreeIndex].
+/// - [src]: source `ENodeId`.
+/// - [dst]: destination `ENodeId`.
+///
+/// ## Returns
+/// [LcaPathResult] with `found = true` when connected.
+pti_explain_lca(idx: ProofTreeIndex, src: int, dst: int) -> LcaPathResult {
+  if !pti_same_component(idx, src, dst) { LcaPathResult(found: false, steps: []) } else if src == dst {
+    LcaPathResult(found: true, steps: [])
+  } else {
+    // Phase 1: lift `u` up until `depth[u] <= depth[v]`.
+    p1 = loop {
+      initial .u = src;
+      initial .up: [ProofStep] = [];
+      while get_int(idx.depth, u, 0) > get_int(idx.depth, dst, 0);
+      st = idx.parent_step[u] else #outOfBounds -> proof_step_empty();
+      up' = up.push(st);
+      u' = get_int(idx.parent, u, u);
+    };
+    // Phase 2: lift `v` up until `depth[v] == depth[u]`.
+    p2 = loop {
+      initial .v = dst;
+      initial .down: [ProofStep] = [];
+      while get_int(idx.depth, v, 0) > get_int(idx.depth, p1.u, 0);
+      st = idx.parent_step[v] else #outOfBounds -> proof_step_empty();
+      down' = down.push(st);
+      v' = get_int(idx.parent, v, v);
+    };
+    // Phase 3: advance `u` and `v` in lockstep until meeting at their LCA.
+    p3 = loop {
+      initial u = p1.u;
+      initial v = p2.v;
+      initial .up = p1.up;
+      initial .down = p2.down;
+      while u != v;
+      su = idx.parent_step[u] else #outOfBounds -> proof_step_empty();
+      sv = idx.parent_step[v] else #outOfBounds -> proof_step_empty();
+      up' = up.push(su);
+      down' = down.push(sv);
+      u' = get_int(idx.parent, u, u);
+      v' = get_int(idx.parent, v, v);
+    };
+    // Append reversed `down` with flipped direction so the combined path runs `src -> lca -> dst`.
+    dn = p3.down.len;
+    steps = loop i {
+      initial .out = p3.up;
+      while i < dn;
+      st = p3.down[dn - 1 - i] else #outOfBounds -> proof_step_empty();
+      out' = out.push(ProofStep(edge_id: st.edge_id, forward: !st.forward));
+    }.out;
+    LcaPathResult(found: true, steps:)
+  }
+}
+
+/// Returns `true` iff [src] and [dst] connect exclusively via proof edges `< limit_edge_id`.
+///
+/// Strictly iterative zero-allocation LCA walk mirroring `ProofTreeIndex::path_max_edge_below`.
+///
+/// ## Params
+/// - [idx]: [ProofTreeIndex].
+/// - [src]: source `ENodeId`.
+/// - [dst]: destination `ENodeId`.
+/// - [limit_edge_id]: strict upper bound on traversed `ProofEdgeId`s.
+///
+/// ## Returns
+/// `true` iff connected strictly below [limit_edge_id].
+pti_path_max_edge_below(idx: ProofTreeIndex, src: int, dst: int, limit_edge_id: int) -> bool {
+  if src == dst { src >= 0 && src < idx.node_count } else if !pti_same_component(idx, src, dst) {
+    false
+  } else {
+    // Lift `u` until `depth[u] <= depth[dst]`, failing early on any edge `>= limit_edge_id`.
+    p1 = loop {
+      initial .u = src;
+      initial .ok = true;
+      while ok && get_int(idx.depth, u, 0) > get_int(idx.depth, dst, 0);
+      st = idx.parent_step[u] else #outOfBounds -> proof_step_empty();
+      if st.edge_id >= limit_edge_id {
+        ok' = false;
+      } else {
+        u' = get_int(idx.parent, u, u);
+      };
+    };
+    // Lift `v` until `depth[v] == depth[u]`.
+    p2 = loop {
+      initial .v = dst;
+      initial .ok = p1.ok;
+      while ok && get_int(idx.depth, v, 0) > get_int(idx.depth, p1.u, 0);
+      st = idx.parent_step[v] else #outOfBounds -> proof_step_empty();
+      if st.edge_id >= limit_edge_id {
+        ok' = false;
+      } else {
+        v' = get_int(idx.parent, v, v);
+      };
+    };
+    // Advance `u` and `v` in lockstep to LCA.
+    loop {
+      initial u = p1.u;
+      initial v = p2.v;
+      initial .ok = p2.ok;
+      while ok && u != v;
+      su = idx.parent_step[u] else #outOfBounds -> proof_step_empty();
+      sv = idx.parent_step[v] else #outOfBounds -> proof_step_empty();
+      if su.edge_id >= limit_edge_id || sv.edge_id >= limit_edge_id {
+        ok' = false;
+      } else {
+        u' = get_int(idx.parent, u, u);
+        v' = get_int(idx.parent, v, v);
+      };
+    }.ok
+  }
+}
+
+/// Collects all e-nodes reachable from [seed] traversing ONLY spanning-forest edges `< limit_edge_id`.
+///
+/// Mirrors `ProofTreeIndex::component_nodes_below` in `crates/zed-opt/src/egraph/cert/lca.rs`. Because each
+/// spanning-forest component is a tree, tracking `(cur, prev)` avoids any visited set.
+///
+/// ## Params
+/// - [idx]: [ProofTreeIndex].
+/// - [seed]: starting `ENodeId`.
+/// - [limit_edge_id]: strict upper bound on traversed `ProofEdgeId`s.
+///
+/// ## Returns
+/// Array of reachable `ENodeId`s (empty when [seed] is out of bounds).
+pti_component_nodes_below(idx: ProofTreeIndex, seed: int, limit_edge_id: int) -> [int] {
+  if seed < 0 || seed >= idx.node_count { [] } else {
+    loop {
+      initial .out = [seed];
+      initial s_cur = [seed];
+      initial s_prev = [seed];
+      initial stop = 1;
+      while stop > 0;
+      cur = get_int(s_cur, stop - 1, 0);
+      prev = get_int(s_prev, stop - 1, 0);
+      t0 = stop - 1;
+      lo = get_int(idx.adj_offsets, cur, 0);
+      hi = get_int(idx.adj_offsets, cur + 1, 0);
+      // Scan CSR neighbors of `cur`, skipping back-edge `prev` and edges `>= limit_edge_id`.
+      scan = loop {
+        initial j = lo;
+        initial .o = out;
+        initial .sc = s_cur;
+        initial .sp = s_prev;
+        initial .t = t0;
+        while j < hi;
+        ae = idx.adj_edges[j] else #outOfBounds -> adj_entry_empty();
+        if ae.neighbor != prev && ae.step.edge_id < limit_edge_id {
+          o' = o.push(ae.neighbor);
+          if t < sc.len {
+            sc' = set_int(sc, t, ae.neighbor);
+            sp' = set_int(sp, t, cur);
+          } else {
+            sc' = sc.push(ae.neighbor);
+            sp' = sp.push(cur);
+          };
+          t' = t + 1;
+        };
+        j' = j + 1;
+      };
+      out' = scan.o;
+      s_cur' = scan.sc;
+      s_prev' = scan.sp;
+      stop' = scan.t;
+    }.out
+  }
+}

@@ -1,0 +1,307 @@
+//! Four-condition `JoinMode::SpeculativeSelect` admission and per-arm `spec_arm_mask` computation.
+//!
+//! Mirrors: crates/zed-opt/src/par_fork_plan/spec_admit.rs (`design/05-05 §3.5(3)`) in pure
+//! `SyntaxMode::DotAssign` Zed, pairing with `opt.par_fork_plan.spec_prims`.
+//!
+//! ## Invariants
+//! - Condition 4 is evaluated per arm (`spec_arm_mask`), speculating ONLY eligible heavy arms.
+//! - Rejects port I/O, `Theta` loops, recursive direct calls, indirect calls, callbacks, and unproved
+//!   trap/bounds hazards fail-closed.
+
+import intern.interner.{sym_id};
+
+import opt.par_fork_plan.quantum.{classify_fork_mode};
+
+import opt.par_fork_plan.quantum_order.{pf_empty_func, pf_empty_node, pf_empty_region};
+
+import opt.par_fork_plan.spec_prims.{check_spec_prim};
+
+import opt.par_fork_plan.types.{
+  ExcludedSpecArm,
+  ForkPlanConfig,
+  PlanWorkQuantum,
+  SpecAdmitDecision,
+  SpecAdmitReject,
+  SpecArmReject,
+  wq_zero,
+};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+/// Iterative 3-color demand-cone DFS frame (`audit_arm_demand_cone`).
+///
+/// ## Variants
+/// - [#auditRegion]: Inspect all nodes inside `RegionId`.
+/// - [#enterFunc]: Enter direct callee `FuncId` (rejecting gray active cycles).
+/// - [#leaveFunc]: Mark direct callee `FuncId` black (finished).
+type AuditFrame = #auditRegion(int) | #enterFunc(int) | #leaveFunc(int);
+
+/// Result of auditing one node inside a speculative arm and updating the DFS stack.
+///
+/// ## Fields
+/// - [ok]: `true` if node passed audit.
+/// - [reject]: `SpecArmReject` when [ok] is `false`.
+/// - [stack]: Updated `[AuditFrame]` stack.
+struct SpecNodeOut { ok: bool, reject: SpecArmReject, stack: [AuditFrame] }
+
+/// Pushes an `#auditRegion` frame for every `RegionId` in pool span [sp] onto [stack].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [sp]: Pool span referencing `module.region_pool`.
+/// - [stack]: Current `[AuditFrame]` stack.
+///
+/// ## Returns
+/// Extended `[AuditFrame]` stack.
+local push_audit_span(module: ZirModule, sp: IdSpan, stack: [AuditFrame]) -> [AuditFrame] {
+  match zir_region_pool_slice(module, sp) {
+    #some(brs) -> loop i {
+      initial .s = stack;
+      while i < brs.len;
+      s' = s.push(#auditRegion(get_int(brs, i, -1)));
+    }.s,
+    #none -> stack,
+  }
+}
+
+/// Checks one node [nid] of [kind] inside a speculative arm and pushes child frames onto [stack].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [nid]: Node `NodeId`.
+/// - [kind]: Structural `NodeKind`.
+/// - [stack]: Current `[AuditFrame]` stack.
+///
+/// ## Returns
+/// [SpecNodeOut] with rejection or updated stack.
+local check_spec_node(module: ZirModule, nid: int, kind: NodeKind, stack: [AuditFrame]) -> SpecNodeOut {
+  def_arm = ElseArm(atom: sym_id(0), handler: -1);
+  match kind {
+    #portCall(_, _) -> SpecNodeOut(ok: false, reject: #impureOrUnbounded, stack:),
+    #theta(_) -> SpecNodeOut(ok: false, reject: #impureOrUnbounded, stack:),
+    #apply(target) -> match target {
+      #indirect -> SpecNodeOut(ok: false, reject: #impureOrUnbounded, stack:),
+      #direct(fid) -> SpecNodeOut(ok: true, reject: #impureOrUnbounded, stack: stack.push(#enterFunc(fid))),
+    },
+    #prim(op) -> match check_spec_prim(module, nid, op) {
+      #ok -> SpecNodeOut(ok: true, reject: #impureOrUnbounded, stack:),
+      rej -> SpecNodeOut(ok: false, reject: rej, stack:),
+    },
+    #gamma(branches) -> SpecNodeOut(
+      ok: true,
+      reject: #impureOrUnbounded,
+      stack: push_audit_span(module, branches, stack),
+    ),
+    #parBool(_, _, branches) -> SpecNodeOut(
+      ok: true,
+      reject: #impureOrUnbounded,
+      stack: push_audit_span(module, branches, stack),
+    ),
+    #parFork(_, _, _, branches) -> SpecNodeOut(
+      ok: true,
+      reject: #impureOrUnbounded,
+      stack: push_audit_span(module, branches, stack),
+    ),
+    #dagSchedule(_, chunks, _) -> SpecNodeOut(
+      ok: true,
+      reject: #impureOrUnbounded,
+      stack: push_audit_span(module, chunks, stack),
+    ),
+    #elseHandle(body, arms_sp, default_arm) -> {
+      s1 = stack.push(#auditRegion(body));
+      s2 = match zir_else_arms(module, arms_sp) {
+        #some(arms) -> loop i {
+          initial .s = s1;
+          while i < arms.len;
+          arm = arms[i] else #outOfBounds -> def_arm;
+          s' = s.push(#auditRegion(arm.handler));
+        }.s,
+        #none -> s1,
+      };
+      s3 = match default_arm { #some(def_r) -> s2.push(#auditRegion(def_r)), #none -> s2 };
+      SpecNodeOut(ok: true, reject: #impureOrUnbounded, stack: s3)
+    },
+    #lambda(body, _, _) -> SpecNodeOut(
+      ok: true,
+      reject: #impureOrUnbounded,
+      stack: stack.push(#auditRegion(body)),
+    ),
+    _ -> SpecNodeOut(ok: true, reject: #impureOrUnbounded, stack:),
+  }
+}
+
+/// Pops top [AuditFrame] from [xs] into a typed record.
+///
+/// ## Params
+/// - [xs]: Active `[AuditFrame]` stack.
+///
+/// ## Returns
+/// Record with `.rest` and `.val`.
+local pop_audit_frame(xs: [AuditFrame]) -> { rest: [AuditFrame], val: AuditFrame } {
+  empty_fs: [AuditFrame] = [];
+  (.rest, .val) = xs.pop() else #empty -> (empty_fs, #auditRegion(-1));
+}
+
+/// Iteratively audits every node reachable inside [arm_rid] via 3-color DFS ($O(V + E)$).
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [arm_rid]: Candidate speculative arm `RegionId`.
+/// - [cfg]: `ForkPlanConfig`.
+///
+/// ## Returns
+/// `#ok` iff demand cone is effect-free, recursion-free, and trap-free, else `SpecArmReject`.
+local audit_arm_demand_cone(module: ZirModule, arm_rid: int, cfg: ForkPlanConfig) -> #ok | SpecArmReject {
+  run = loop {
+    initial stack: [AuditFrame] = [#auditRegion(arm_rid)];
+    initial func_color: Map(int, int) = Map();
+    initial .ok = true;
+    initial .rej: SpecArmReject = #impureOrUnbounded;
+    while stack.len > 0 && ok;
+    popped = pop_audit_frame(stack);
+    rest = popped.rest;
+    match popped.val {
+      #leaveFunc(fid) -> {
+        func_color' = func_color.set(fid, 2);
+        stack' = rest;
+      },
+      #enterFunc(fid) -> {
+        col = func_color[fid] else #notFound -> 0;
+        if col == 1 {
+          ok' = false;
+          rej' = #impureOrUnbounded;
+          stack' = rest;
+        } else if col == 2 {
+          stack' = rest;
+        } else if fid < 0 || fid >= module.funcs.len {
+          ok' = false;
+          rej' = #impureOrUnbounded;
+          stack' = rest;
+        } else {
+          fdef = module.funcs[fid] else #outOfBounds -> pf_empty_func();
+          func_color' = func_color.set(fid, 1);
+          stack' = rest.push(#leaveFunc(fid)).push(#auditRegion(fdef.body));
+        };
+      },
+      #auditRegion(rid) -> if cfg.cryptosafe_regions.contains(rid) {
+        ok' = false;
+        rej' = #impureOrUnbounded;
+        stack' = rest;
+      } else if rid < 0 || rid >= module.regions.len {
+        stack' = rest;
+      } else {
+        reg = module.regions[rid] else #outOfBounds -> pf_empty_region();
+        step = loop ni {
+          initial .st = rest;
+          initial .s_ok = true;
+          initial .s_rej: SpecArmReject = #impureOrUnbounded;
+          while ni < reg.nodes.len && s_ok;
+          inner_nid = get_int(reg.nodes, ni, -1);
+          if inner_nid >= 0 && inner_nid < module.nodes.len {
+            nd = module.nodes[inner_nid] else #outOfBounds -> pf_empty_node();
+            chk = check_spec_node(module, inner_nid, nd.kind, st);
+            st' = chk.stack;
+            if !chk.ok {
+              s_ok' = false;
+              s_rej' = chk.reject;
+            };
+          };
+        };
+        stack' = step.st;
+        if !step.s_ok {
+          ok' = false;
+          rej' = step.s_rej;
+        };
+      },
+    };
+  };
+  if run.ok then #ok else run.rej
+}
+
+/// Evaluates all per-arm speculative admission conditions for arm [arm_rid] with quantum [aq].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [arm_rid]: Arm `RegionId`.
+/// - [aq]: Arm `PlanWorkQuantum`.
+/// - [cfg]: `ForkPlanConfig`.
+///
+/// ## Returns
+/// `#ok` iff eligible for speculation, else `SpecArmReject`.
+local check_single_spec_arm(module: ZirModule, arm_rid: int, aq: PlanWorkQuantum, cfg: ForkPlanConfig) -> #ok
+  | SpecArmReject = if aq.work_ub_us < cfg.target.tau_spec_arm_us && !aq.super_constant {
+  #belowArmQuantum
+} else if cfg.max_spec_alloc_bytes > 0 && aq.alloc_bytes_ub > cfg.max_spec_alloc_bytes {
+  #exceedsHeadroomBudget
+} else if cfg.cryptosafe_regions.contains(arm_rid) { #impureOrUnbounded } else {
+  audit_arm_demand_cone(module, arm_rid, cfg)
+};
+
+/// Evaluates all four normative `SpeculativeSelect` admission conditions for a `Gamma` site.
+///
+/// Crucially, Condition 4 is evaluated per arm (`spec_arm_mask`), speculating ONLY eligible heavy arms while
+/// leaving cheap or unsafe arms unmasked (`design/05-05 §3.5(3)`).
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [nid]: Candidate `Gamma` `NodeId`.
+/// - [cond_quantum]: Condition `PlanWorkQuantum`.
+/// - [arm_regions]: Branch arm `RegionId`s.
+/// - [arm_quanta]: Per-arm `PlanWorkQuantum` array.
+/// - [cfg]: `ForkPlanConfig`.
+/// - [in_cryptosafe]: `true` when enclosing scope is `@cryptosafe`.
+///
+/// ## Returns
+/// `SpecAdmitDecision` on admission or fail-closed `SpecAdmitReject`.
+admit_speculative_select(
+  module: ZirModule,
+  nid: int,
+  cond_quantum: PlanWorkQuantum,
+  arm_regions: [int],
+  arm_quanta: [PlanWorkQuantum],
+  cfg: ForkPlanConfig,
+  in_cryptosafe: bool,
+) -> SpecAdmitDecision | SpecAdmitReject {
+  if in_cryptosafe { #forbiddenUnderCryptosafe } else if cfg.no_speculate
+    || !cfg.target.speculation_supported
+    || cfg.hint_inline_nodes.contains(nid) { #disabledOrUnsupported } else if arm_regions.len < 2
+    || arm_regions.len > cfg.target.max_spec_arms
+    || arm_regions.len > 32 { #armCountOutOfRange } else if cond_quantum.work_ub_us
+    < cfg.target.tau_spec_cond_us
+    && !cond_quantum.super_constant { #conditionBelowQuantum } else {
+    lim = min(arm_regions.len, arm_quanta.len);
+    eval = loop arm_idx {
+      initial .mask = 0;
+      initial .excl: [ExcludedSpecArm] = [];
+      initial .active: [PlanWorkQuantum] = [cond_quantum];
+      while arm_idx < lim;
+      arm_rid = get_int(arm_regions, arm_idx, -1);
+      aq = arm_quanta[arm_idx] else #outOfBounds -> wq_zero();
+      match check_single_spec_arm(module, arm_rid, aq, cfg) {
+        #ok -> {
+          mask' = bitOr(mask, shl(1, arm_idx));
+          active' = active.push(aq);
+        },
+        reason -> {
+          excl' = excl.push(ExcludedSpecArm(arm_idx:, reason:));
+        },
+      };
+    };
+    if eval.mask == 0 { #noEligibleArm } else {
+      fm = classify_fork_mode(eval.active, cfg.target.tau_fork_us, false);
+      match fm {
+        #inline -> #noEligibleArm,
+        _ -> SpecAdmitDecision(
+          fork_mode: fm,
+          spec_arm_mask: eval.mask,
+          spec_mem_headroom_pct: cfg.target.spec_mem_headroom_pct,
+          excluded_arms: eval.excl,
+        ),
+      }
+    }
+  }
+}

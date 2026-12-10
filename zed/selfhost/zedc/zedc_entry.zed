@@ -1,0 +1,220 @@
+//! Umbrella entry facade wiring every ported module of `zed/selfhost/zedc/` into one acyclic root.
+//!
+//! Mirrors: crates/zedc/src/lib.rs (unified module index for `zed/selfhost/zedc/`).
+
+import zedc.abi_and_proof.{
+  abi_build_export_spec,
+  abi_sanitize_prefix,
+  cmd_abi_pure,
+  resolve_proof_action_target,
+};
+
+import zedc.abi_and_proof.artifact.{
+  decode_proof_file_json,
+  default_proof_path,
+  encode_proof_file_json,
+  hash_source_hex_str,
+  proof_schema,
+  render_proof_inspect,
+  render_proof_json,
+  summarize_zir_proof,
+  update_proof_artifact_pure,
+  verify_proof_artifact_pure,
+};
+
+import zedc.abi_and_proof.bundle.{
+  proof_cache_key_for,
+  subjects_insert,
+  subjects_issue,
+  subjects_new,
+  subjects_replay,
+};
+
+import zedc.abi_and_proof.cost.{
+  bridge_claim,
+  bridge_expr,
+  bridge_mem,
+  bridge_mono,
+  bridge_var,
+  checked_fn_to_cert,
+};
+
+import zedc.abi_and_proof.goals.{
+  binder_vars_from_params,
+  goal_translate_expr,
+  goal_witness_bytes,
+  lower_contract_goals,
+  obligation_kind_supported,
+};
+
+import zedc.abi_and_proof.numeric.{lowered_to_fptaylor, spec_to_budget, to_fp_format};
+
+import zedc.agent_commands.{
+  parse_param_spec,
+  render_dev_snapshot_pure,
+  render_skills_list_pure,
+  resolve_edit_op,
+  resolve_query_mode,
+  resolve_view_mode,
+};
+
+import zedc.commands.{
+  cli_opt_to_middle_end,
+  cli_opt_to_opt_level,
+  default_cli_caps,
+  format_json_error_payload,
+  normalize_top_level_format_args,
+  validate_wasm_build_options,
+  validate_wasm_run_options,
+};
+
+import zedc.cover_and_ports.{audit_zir_ports, port_op_label, render_ports_json, render_ports_plain};
+
+import zedc.cover_and_ports.probes.{instrument_kernel_arena, owners_at, owners_of};
+
+import zedc.cover_and_ports.runtime.{
+  aggregate_cover_sites,
+  collect_failure_exits,
+  count_gamma_nodes,
+  render_cover_report,
+};
+
+import zedc.diff_commands.{compute_semantic_diff, render_diff_json, render_diff_plain, resolve_diff_paths};
+
+import zedc.doc_commands.{
+  collect_public_doc_items,
+  has_doc_hidden,
+  render_doc_json,
+  render_doc_plain,
+  unwrap_annotated_id,
+};
+
+import zedc.gpu_commands.{
+  admit_bilinear_cert,
+  admit_karatsuba_cert,
+  classify_gpu_dispatch,
+  is_mlir,
+  render_gpu_built_json,
+  target_id,
+  zir_has_float_ops,
+};
+
+import zedc.info_and_test.{
+  apply_mutation_site,
+  collect_mutation_sites,
+  mutation_pair,
+  render_info_output,
+  render_mutation_report,
+  render_test_report,
+  target_triple_for,
+};
+
+import zedc.info_and_test.harness.{plan_test_harness};
+
+import zedc.info_and_test.property.{
+  integer_samples_new,
+  integer_samples_value,
+  property_options_default,
+  run_property_trials,
+  shrink_coordinates,
+};
+
+import zedc.info_and_test.runner.{
+  case_selected,
+  filter_planned_cases,
+  property_outcome_to_case,
+  run_cached_case,
+  tally_suite_report,
+};
+
+import zedc.info_and_test.verdict.{
+  cache_options_default,
+  unit_keys_build,
+  unit_keys_compute,
+  unit_keys_from_zir,
+  verdict_cache_new,
+  verdict_cache_read,
+  verdict_cache_write,
+  verdict_checksum_for,
+};
+
+import zedc.inspect_commands.{cmd_explain_pure, cmd_targets_pure, parse_emit_kind, validate_target_request};
+
+import zedc.lsp_commands.{
+  lsp_handle_message,
+  lsp_handle_readonly_request,
+  lsp_reflow_comment,
+  lsp_serve_transcript,
+  lsp_server_new,
+};
+
+import zedc.lsp_json.{
+  full_doc_end_position,
+  line_span_at,
+  lsp_parse_json,
+  lsp_pos_to_byte_offset,
+  read_lsp_frame_at,
+  scalar_col_to_utf16_col,
+  utf16_col_to_scalar_col,
+  write_lsp_frame_str,
+};
+
+import zedc.merge_driver.{decl_merge_key, merge_three_way_sources, render_merge_json, render_merge_plain};
+
+import zedc.pkg_commands.{
+  detect_nan_origin_msg,
+  format_build_summary,
+  format_check_summary,
+  make_build_plan,
+  parse_remark_filter,
+  preprocess_shebang_source,
+  render_pin_report,
+  resolve_build_target,
+};
+
+import zedc.protocol_commands.{extract_json_id, extract_json_str, handle_kernel_msg, handle_mcp_request};
+
+import zedc.repl.{format_repl_error_json, format_repl_reply_json, repl_args_default, repl_run_transcript};
+
+import zedc.repl.cli.{dispatch_cli_pure, route_augmented_cli};
+
+import zedc.repl.native.{
+  check_heap_zero,
+  evaluate_native_result,
+  format_repl_runtime_error,
+  is_runtime_failure_atom,
+  is_runtime_failure_name,
+};
+
+import zedc.repl.session.{
+  repl_join_defs,
+  repl_revision_key,
+  repl_session_new,
+  repl_session_query_key,
+  repl_session_submit,
+};
+
+import zedc.rewrite_commands.{
+  equiv_status_label,
+  render_mismatch_json,
+  render_rewrite_json,
+  render_rewrite_text,
+  resolve_rewrite_mode,
+};
+
+import zedc.zedc_lib.{command_wants_json, execute_cli_pure, run_cli_pure, validate_cli_target_routing};
+
+import zedc.zedc_lib_parse.{parse_cli_args};
+
+import zedc.zedc_lib_types.{lookup_subcommand_kind, syntax_mode_flag};
+
+import zedc.zedc_main.{zedc_main_run};
+
+/// Verifies umbrella linkage across the complete `zedc` port by running `zedc info --json` purely.
+///
+/// ## Returns
+/// Rendered `zedc.info.v1` JSON output string.
+zedc_entry_smoke() -> Utf8String {
+  out = zedc_main_run(["zedc", "info", "--json"], Map());
+  out.stdout
+}

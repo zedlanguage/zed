@@ -1,0 +1,288 @@
+//! Metadata remapping, region-alias rewriting, and `#unique` alias conservation finalizer for
+//! `rec_fuse_lower`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_lower.rs (`remap_kp_opt`, `downgrade_multi_use_unique_opt`,
+//! `finalize_opt_patch`), remapping `ValueKeyPath`, `NodeRemapInfo`, and `AliasClass::#region` in strictly
+//! iterative `O(|body|)` passes directly over live `zir.ir.ZirModule`.
+//!
+//! ## Invariants
+//! - Multi-use `#unique` edge facts are downgraded to `#shared` before returning a patch.
+//! - Region-scoped aliases whose target region was eliminated drop cleanly (reverting to `#shared`).
+
+import ds.id.{fill_ints, set_int};
+
+import opt.rec_fuse.analyze_helpers.{collect_children};
+
+import opt.rec_fuse.builder_ext.{opt_emitter_attach_keypath, opt_emitter_attach_remap, opt_emitter_finish};
+
+import opt.rec_fuse.types.{RecFuseError};
+
+import opt.rec_fuse.zir_ops.{
+  opt_int_at,
+  pop_int,
+  rf_edge_fact,
+  rf_empty_keypath,
+  rf_empty_node,
+  rf_empty_region,
+  rf_empty_remap,
+  rf_node_inputs,
+  rf_node_outputs,
+};
+
+import opt.rec_fuse_builder.{OptCloneScratch, OptEmitter};
+
+import zir.arr.{OptInt, contains_int, get_int};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.keypath.{KeyStep, ValueKeyPath, keypath_from_steps};
+
+/// Remaps [kp] through [vmap], returning `#none` if any referenced value was elided (`remap_kp_opt`).
+///
+/// ## Params
+/// - [kp]: Source `ValueKeyPath`.
+/// - [vmap]: `ValueId` remap table.
+///
+/// ## Returns
+/// `#some(remapped)` when every referenced `ValueId` survives, else `#none`.
+local remap_kp_opt(kp: ValueKeyPath, vmap: Map(int, int)) -> #none | #some(ValueKeyPath) {
+  if !vmap.contains(kp.value) { #none } else {
+    nv = vmap[kp.value] else #notFound -> 0;
+    src_res: #none | #some(#none | #some(ValueId)) = match kp.source {
+      #none -> #some(#none),
+      #some(s) -> if vmap.contains(s) { #some(#some(vmap[s] else #notFound -> 0)) } else { #none },
+    };
+    match src_res {
+      #none -> #none,
+      #some(ns) -> {
+        st = loop i {
+          initial .ok = true;
+          initial .steps: [KeyStep] = [];
+          while i < kp.keypath.steps.len && ok;
+          step: KeyStep = kp.keypath.steps[i] else #outOfBounds -> #rank(0);
+          match step {
+            #dynamicKey(dv) -> if vmap.contains(dv) {
+              steps' = steps.push(#dynamicKey(vmap[dv] else #notFound -> 0));
+            } else {
+              ok' = false;
+            },
+            other -> {
+              steps' = steps.push(other);
+            },
+          };
+        };
+        if !st.ok { #none } else {
+          #some(
+            ValueKeyPath(
+              value: nv,
+              source: ns,
+              transform: kp.transform,
+              keypath: keypath_from_steps(st.steps),
+              origin: kp.origin,
+            ),
+          )
+        }
+      },
+    }
+  }
+}
+
+/// Attaches remapped keypath metadata for a single value [old_v] if present in [orig].
+///
+/// ## Params
+/// - [orig]: Original `ZirModule`.
+/// - [e]: Active `OptEmitter`.
+/// - [old_v]: Original `ValueId`.
+/// - [keypath_index]: `ValueId -> index in orig.keypaths`.
+/// - [sc]: Current `OptCloneScratch` old-to-new ID tables.
+///
+/// ## Returns
+/// `OptEmitter` with any remapped keypath attached.
+local attach_val_kp(
+  orig: ZirModule,
+  e: OptEmitter,
+  old_v: ValueId,
+  keypath_index: [OptInt],
+  sc: OptCloneScratch,
+) -> OptEmitter = match opt_int_at(keypath_index, old_v) {
+  #none -> e,
+  #some(ki) -> {
+    kp = orig.keypaths[ki] else #outOfBounds -> rf_empty_keypath();
+    match remap_kp_opt(kp, sc.vmap) { #some(rkp) -> opt_emitter_attach_keypath(e, rkp), #none -> e }
+  },
+};
+
+/// Attaches remapped metadata for every node and output value reachable from [body_rid].
+///
+/// ## Params
+/// - [orig]: Original `ZirModule`.
+/// - [body_rid]: Root function body `RegionId`.
+/// - [e]: Active `OptEmitter`.
+/// - [sc]: Populated `OptCloneScratch`.
+/// - [remap_index]: `NodeId -> index in orig.remaps`.
+/// - [keypath_index]: `ValueId -> index in orig.keypaths`.
+/// - [dropped_remaps]: `NodeId`s whose remap metadata was eliminated.
+///
+/// ## Returns
+/// Updated `OptEmitter` carrying all remapped metadata from [body_rid].
+attach_body_metadata(
+  orig: ZirModule,
+  body_rid: RegionId,
+  e: OptEmitter,
+  sc: OptCloneScratch,
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  dropped_remaps: [NodeId],
+) -> OptEmitter = loop {
+  initial stack: [RegionId] = [body_rid];
+  initial .em = e;
+  while stack.len > 0;
+  p = pop_int(stack);
+  reg = orig.regions[p.val] else #outOfBounds -> rf_empty_region();
+  e1 = loop i {
+    initial .ee = em;
+    while i < reg.params.len;
+    ee' = attach_val_kp(orig, ee, get_int(reg.params, i, -1), keypath_index, sc);
+  }.ee;
+  step = loop i {
+    initial .ee = e1;
+    initial .st = p.rest;
+    while i < reg.nodes.len;
+    nid = get_int(reg.nodes, i, -1);
+    e_rm = if !contains_int(dropped_remaps, nid) && sc.nmap.contains(nid) {
+      match opt_int_at(remap_index, nid) {
+        #some(ri) -> {
+          nn = sc.nmap[nid] else #notFound -> 0;
+          rm = orig.remaps[ri] else #outOfBounds -> rf_empty_remap();
+          opt_emitter_attach_remap(ee, rm with { node = nn })
+        },
+        #none -> ee,
+      }
+    } else { ee };
+    nd = orig.nodes[nid] else #outOfBounds -> rf_empty_node();
+    outs = rf_node_outputs(orig, nid);
+    ee' = loop j {
+      initial .ev = e_rm;
+      while j < outs.len;
+      ev' = attach_val_kp(orig, ev, get_int(outs, j, -1), keypath_index, sc);
+    }.ev;
+    st' = collect_children(orig, nd.kind, st);
+  };
+  em' = step.ee;
+  stack' = step.st;
+}.em;
+
+/// Rewrites `AliasClass::#region(old)` references in [m]'s edge facts through [rmap].
+///
+/// Any region alias pointing at an eliminated region degrades safely to `#shared`.
+///
+/// ## Params
+/// - [m]: Built patch `ZirModule`.
+/// - [rmap]: Old `RegionId -> patch RegionId` map.
+///
+/// ## Returns
+/// Updated `ZirModule` with remapped region aliases.
+local remap_region_aliases_opt(m: ZirModule, rmap: Map(int, int)) -> ZirModule {
+  new_facts = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < m.edge_facts.len;
+    ef = m.edge_facts[i] else #outOfBounds -> rf_edge_fact(m, -1);
+    ef2 = match ef.alias {
+      #region(old_r) -> if rmap.contains(old_r) {
+        ef with { alias = #region(rmap[old_r] else #notFound -> 0) }
+      } else { ef with { alias = #shared } },
+      _ -> ef,
+    };
+    out' = out.push(ef2);
+  }.out;
+  m with { edge_facts = new_facts }
+}
+
+/// Downgrades any `#unique` value used more than once in [m] to `#shared` (`downgrade_multi_use_unique_opt`).
+///
+/// ## Params
+/// - [m]: Patched `ZirModule`.
+///
+/// ## Returns
+/// Updated `ZirModule` with `AliasClass::Unique` conservation restored.
+downgrade_multi_use_unique_opt(m: ZirModule) -> ZirModule {
+  nvals = m.edge_facts.len;
+  c1 = loop rid {
+    initial .cnt = fill_ints(nvals, 0);
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> rf_empty_region();
+    cnt' = loop j {
+      initial .c = cnt;
+      while j < reg.results.len;
+      rv = get_int(reg.results, j, -1);
+      if rv >= 0 && rv < nvals {
+        c' = set_int(c, rv, get_int(c, rv, 0) + 1);
+      };
+    }.c;
+  }.cnt;
+  c2 = loop nid {
+    initial .cnt = c1;
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+    is_ret = match nd.kind { #returnNode -> true, _ -> false };
+    if !is_ret {
+      ins = rf_node_inputs(m, nid);
+      cnt' = loop j {
+        initial .c = cnt;
+        while j < ins.len;
+        iv = get_int(ins, j, -1);
+        if iv >= 0 && iv < nvals {
+          c' = set_int(c, iv, get_int(c, iv, 0) + 1);
+        };
+      }.c;
+    };
+  }.cnt;
+  new_facts = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < nvals;
+    ef = m.edge_facts[i] else #outOfBounds -> rf_edge_fact(m, -1);
+    is_uniq = match ef.alias { #unique -> true, _ -> false };
+    if is_uniq && get_int(c2, i, 0) > 1 {
+      out' = out.push(ef with { alias = #shared });
+    } else {
+      out' = out.push(ef);
+    };
+  }.out;
+  m with { edge_facts = new_facts }
+}
+
+/// Attaches remapped metadata from [old_body] onto [e], finishes [e], remaps region aliases, and enforces
+/// `#unique` safety (`finalize_opt_patch`).
+///
+/// ## Params
+/// - [orig]: Original `ZirModule`.
+/// - [old_body]: Replaced caller body `RegionId`.
+/// - [e]: Populated `OptEmitter`.
+/// - [sc]: Populated `OptCloneScratch`.
+/// - [remap_index]: `NodeId -> index in orig.remaps`.
+/// - [keypath_index]: `ValueId -> index in orig.keypaths`.
+/// - [dropped_remaps]: `NodeId`s whose remap metadata was eliminated.
+///
+/// ## Returns
+/// Finalized `ZirModule` or `#invalidZir`.
+finalize_opt_patch(
+  orig: ZirModule,
+  old_body: RegionId,
+  e: OptEmitter,
+  sc: OptCloneScratch,
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  dropped_remaps: [NodeId],
+) -> ZirModule | RecFuseError {
+  e_meta = attach_body_metadata(orig, old_body, e, sc, remap_index, keypath_index, dropped_remaps);
+  match opt_emitter_finish(e_meta) {
+    #invalidZir(err) -> #invalidZir(err),
+    #verifyFailed(err) -> #verifyFailed(err),
+    #parityMismatch(msg) -> #parityMismatch(msg),
+    out -> downgrade_multi_use_unique_opt(remap_region_aliases_opt(out, sc.rmap)),
+  }
+}

@@ -1,0 +1,159 @@
+//! Iterative AC-flattening insertion for `EGraph`.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/core.rs.
+//!
+//! Companion submodule to `opt.egraph.core` (mirroring `EGraph::add_ac_flattened` in
+//! `crates/zed-opt/src/egraph/core.rs`) keeping each `.zed` file strictly under `500` LOC.
+//!
+//! Invariants: a child class is flattened only when it is a singleton `AcMulti` with the same operator and
+//! flattening it loses no secret taint; operands are resolved to canonical classes before interning.
+//! Complexity: $O(t)$ in the size of the flattened operand tree, plus one insertion.
+
+import opt.egraph.analysis.{EClassData, eclass_data_empty};
+
+import opt.egraph.core.{EGraph, EgIdResult, eg_add, eg_find};
+
+import opt.egraph.node.{enode_ac_multi, enode_empty};
+
+import opt.egraph.node_limits.{EGraphError, eg_err_ac_arity_limit, eg_err_is_ok, eg_err_ok};
+
+import ds.id.{set_int};
+
+import ds.union_find.{uf_find, uf_find_immutable};
+
+import zir.arr.{get_int};
+
+/// Checks if singleton class [root] is a flattenable `AcMulti(op, ...)` without losing secret taint.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [root]: canonical `EClassId`.
+/// - [op]: target `EAcOp` tag.
+///
+/// ## Returns
+/// Tuple `(flattenable, children)`.
+local singleton_ac_children(eg: EGraph, root: int, op: int) -> (bool, [int]) {
+  data: EClassData = eg.classes[root] else #outOfBounds -> eclass_data_empty();
+  if data.nodes.len != 1 { (false, []) } else {
+    nid = get_int(data.nodes, 0, 0);
+    nd = eg.canon_nodes[nid] else #outOfBounds -> enode_empty();
+    if nd.tag == 9 && nd.op == op && nd.children.len > 0 {
+      // Refuse flattening if `root` carries secret taint that no child carries.
+      if data.secret {
+        any_child_sec = loop i {
+          initial .hit = false;
+          while i < nd.children.len && !hit;
+          c = uf_find_immutable(eg.uf, get_int(nd.children, i, 0));
+          cd: EClassData = eg.classes[c] else #outOfBounds -> eclass_data_empty();
+          if cd.secret {
+            hit' = true;
+          };
+        }.hit;
+        if !any_child_sec then (false, []) else (true, nd.children)
+      } else { (true, nd.children) }
+    } else { (false, []) }
+  }
+}
+
+/// Pushes [val] onto an $O(1)$-amortized explicit stack buffer `(buf, top)`.
+///
+/// ## Params
+/// - [buf]: stack backing array.
+/// - [top]: current logical stack height.
+/// - [val]: value to push.
+///
+/// ## Returns
+/// Tuple `(updated_buf, top + 1)`.
+local istack_push(buf: [int], top: int, val: int) -> ([int], int) {
+  if top < buf.len { (set_int(buf, top, val), top + 1) } else { (buf.push(val), top + 1) }
+}
+
+/// Resolves initial AC operands onto a reverse-ordered explicit stack.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [args]: raw operand `EClassId` list.
+///
+/// ## Returns
+/// Tuple `(updated_eg, stack_buf, stack_top, err)`.
+local ac_init_stack(eg: EGraph, args: [int]) -> (EGraph, [int], int, EGraphError) {
+  res = loop i {
+    initial .g = eg;
+    initial .sbuf: [int] = [];
+    initial .stop = 0;
+    initial .err = eg_err_ok();
+    while i < args.len && eg_err_is_ok(err);
+    arg = get_int(args, args.len - 1 - i, 0);
+    f = eg_find(g, arg);
+    g' = f.eg;
+    if !eg_err_is_ok(f.err) {
+      err' = f.err;
+    } else {
+      (b2, t2) = istack_push(sbuf, stop, f.id);
+      sbuf' = b2;
+      stop' = t2;
+    };
+  };
+  (res.g, res.sbuf, res.stop, res.err)
+}
+
+/// Interns an AC multiset node, iteratively flattening singleton child classes with matching [op].
+///
+/// Strictly acyclic because singleton classes were never merged; enforces `limits.max_ac_arity`.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [op]: `EAcOp` tag (`1..=11`).
+/// - [args]: operand `EClassId` list.
+///
+/// ## Returns
+/// `EgIdResult` with the canonical `EClassId`.
+eg_add_ac_flattened(eg: EGraph, op: int, args: [int]) -> EgIdResult {
+  (g0, sbuf0, stop0, ierr) = ac_init_stack(eg, args);
+  if !eg_err_is_ok(ierr) { EgIdResult(eg: g0, id: 0, err: ierr) } else {
+    // Iteratively pop and expand flattenable singleton AC children.
+    fl = loop {
+      initial .g = g0;
+      initial sbuf = sbuf0;
+      initial stop = stop0;
+      initial .flat: [int] = [];
+      initial .err = eg_err_ok();
+      while stop > 0 && eg_err_is_ok(err);
+      cur = get_int(sbuf, stop - 1, 0);
+      t_pop = stop - 1;
+      (u1, root) = uf_find(g.uf, cur);
+      g1 = g with { uf = u1 };
+      g' = g1;
+      (can_flat, inner) = singleton_ac_children(g1, root, op);
+      if can_flat {
+        projected = flat.len + t_pop + inner.len;
+        if projected > g1.limits.max_ac_arity {
+          err' = eg_err_ac_arity_limit(projected, g1.limits.max_ac_arity);
+          stop' = t_pop;
+        } else {
+          pushed = loop j {
+            initial .b = sbuf;
+            initial .t = t_pop;
+            while j < inner.len;
+            ch = get_int(inner, inner.len - 1 - j, 0);
+            (b2, t2) = istack_push(b, t, ch);
+            b' = b2;
+            t' = t2;
+          };
+          sbuf' = pushed.b;
+          stop' = pushed.t;
+        };
+      } else {
+        flat2 = flat.push(root);
+        flat' = flat2;
+        stop' = t_pop;
+        if flat2.len > g1.limits.max_ac_arity {
+          err' = eg_err_ac_arity_limit(flat2.len, g1.limits.max_ac_arity);
+        };
+      };
+    };
+    if !eg_err_is_ok(fl.err) { EgIdResult(eg: fl.g, id: 0, err: fl.err) } else if fl.flat.len == 1 {
+      EgIdResult(eg: fl.g, id: get_int(fl.flat, 0, 0), err: eg_err_ok())
+    } else { eg_add(fl.g, enode_ac_multi(op, fl.flat)) }
+  }
+}

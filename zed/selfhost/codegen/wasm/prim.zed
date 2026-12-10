@@ -1,0 +1,459 @@
+//! Primitive lowering, aggregate layouts, and packed 16-lane `i8x16.swizzle` lookup tables.
+//!
+//! Mirrors: crates/zed-codegen/src/wasm/prim.rs
+
+import codegen.s3_core.zir_nav.{s3_node_at, s3_node_ins};
+
+import codegen.wasm.simd.{
+  WasmFuncState,
+  WasmLowerError,
+  wf_atom_word,
+  wf_get,
+  wf_gets,
+  wf_ins,
+  wf_producer,
+  wf_val_ty,
+  wf_word,
+};
+
+import num.error.{int_dec_str};
+
+import zir.ir.{ZirModule, value_id_show, zir_const_val};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Emits a tagged sequence allocation (`BytesMake`, `ArrayMake`, `RecordMake`, `TupleMake`).
+///
+/// ## Params
+/// - [st]: Function state.
+/// - [p]: Sequence [PrimOp].
+/// - [a]: Element `ValueId`s.
+/// - [out]: Output `ValueId` receiving the sequence handle.
+///
+/// ## Returns
+/// Updated [WasmFuncState].
+local emit_sequence(st: WasmFuncState, p: PrimOp, a: [ValueId], out: ValueId) -> WasmFuncState {
+  stride = match p { #bytesMake -> 1, _ -> 8 };
+  tag = match p { #bytesMake -> 6, #arrayMake -> 7, #recordMake -> 9, _ -> 8 };
+  hdr = "i32.const "
+    ++ int_dec_str(a.len)
+    ++ " i32.const "
+    ++ int_dec_str(stride)
+    ++ " i64.const "
+    ++ int_dec_str(tag)
+    ++ " call $seq local.set $"
+    ++ value_id_show(out);
+  s1 = wf_ins(st, hdr);
+  s2 = loop i {
+    initial .cur = s1;
+    while i < a.len;
+    v = a[i] else #outOfBounds -> 0;
+    c1 = wf_get(wf_ins(wf_get(cur, out), "call $data"), v);
+    cur' = if stride == 1 {
+      wf_ins(wf_ins(c1, "call $integer"), "i64.store8 offset=" ++ int_dec_str(i))
+    } else { wf_ins(c1, "i64.store offset=" ++ int_dec_str(i * 8)) };
+  }.cur;
+  wf_get(s2, out)
+}
+
+/// Inserts `(key, kv_pair)` into ascending-key sorted array `entries` (`O(k)` per field).
+///
+/// ## Params
+/// - [entries]: Sorted `(sym_raw, key_vid, val_vid)` entries.
+/// - [key]: Field `SymId.raw`.
+/// - [kv]: Key `ValueId`.
+/// - [vv]: Value `ValueId`.
+///
+/// ## Returns
+/// Updated sorted entries (replacing on duplicate key like `BTreeMap::insert`).
+local insert_sorted_field(entries: [(int, ValueId, ValueId)], key: int, kv: ValueId, vv: ValueId) -> [(
+  int,
+  ValueId,
+  ValueId,
+)] {
+  r = loop i {
+    initial .out: [(int, ValueId, ValueId)] = [];
+    initial .placed = false;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> (0, 0, 0);
+    (ek, ekv, evv) = e;
+    if !placed && key < ek {
+      out' = out.push((key, kv, vv)).push((ek, ekv, evv));
+      placed' = true;
+    } else if !placed && key == ek {
+      out' = out.push((key, kv, vv));
+      placed' = true;
+    } else {
+      out' = out.push((ek, ekv, evv));
+    };
+  };
+  if r.placed then r.out else r.out.push((key, kv, vv))
+}
+
+/// Lowers `PrimOp::RecordMake`, sorting fields canonically by ascending `SymId`.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [st]: Function state.
+/// - [a]: Alternating `(key_atom, val)` inputs.
+/// - [out]: Output `ValueId`.
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(WasmLowerError)`.
+local emit_record(zir: ZirModule, st: WasmFuncState, a: [ValueId], out: ValueId) -> #ok(WasmFuncState)
+  | #err(WasmLowerError) {
+  if a.len mod 2 != 0 { #err(#invalid("unpaired record key")) } else {
+    pairs = a.len div 2;
+    res = loop i {
+      initial .ent: [(int, ValueId, ValueId)] = [];
+      initial .bad = false;
+      while i < pairs && !bad;
+      kv = a[i * 2] else #outOfBounds -> 0;
+      vv = a[i * 2 + 1] else #outOfBounds -> 0;
+      key_opt: #none | #some(int) = match wf_producer(zir, kv) {
+        #none -> #none,
+        #some(nid) -> match s3_node_at(zir, nid).kind {
+          #constVal(cid) -> match zir_const_val(zir, cid) { #some(#atom(s)) -> #some(s.raw), _ -> #none },
+          _ -> #none,
+        },
+      };
+      match key_opt {
+        #none -> {
+          bad' = true;
+        },
+        #some(kraw) -> {
+          ent' = insert_sorted_field(ent, kraw, kv, vv);
+        },
+      };
+    };
+    if res.bad { #err(#invalid("record field must be a constant atom")) } else {
+      flat = loop i {
+        initial .vs: [ValueId] = [];
+        while i < res.ent.len;
+        e = res.ent[i] else #outOfBounds -> (0, 0, 0);
+        (_k, kv, vv) = e;
+        vs' = vs.push(kv).push(vv);
+      }.vs;
+      #ok(emit_sequence(st, #recordMake, flat, out))
+    }
+  }
+}
+
+/// Attempts to fuse a dynamic gather from a static `<= 16`-byte signed table into `i8x16.swizzle`.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [st]: Function state.
+/// - [a]: `ArrayGet` inputs `[arr, idx]`.
+///
+/// ## Returns
+/// `#some(updated_state)` if fused, else `#none`.
+local try_lookup_table(zir: ZirModule, st: WasmFuncState, a: [ValueId]) -> #none | #some(WasmFuncState) {
+  if a.len < 2 { #none } else {
+    a0 = a[0] else #outOfBounds -> 0;
+    a1 = a[1] else #outOfBounds -> 0;
+    match wf_producer(zir, a0) {
+      #none -> #none,
+      #some(nid) -> match s3_node_at(zir, nid).kind {
+        #prim(#arrayMake) -> {
+          vals = s3_node_ins(zir, nid);
+          if vals.len == 0 || vals.len > 16 { #none } else {
+            res = loop i {
+              initial .lanes: [int] = [];
+              initial .ok = true;
+              while i < 16 && ok;
+              if i < vals.len {
+                v = vals[i] else #outOfBounds -> 0;
+                b_opt: #none | #some(int) = match wf_producer(zir, v) {
+                  #none -> #none,
+                  #some(cnid) -> match s3_node_at(zir, cnid).kind {
+                    #constVal(cid) -> match zir_const_val(zir, cid) {
+                      #some(#int(n)) -> if n >= -128 && n <= 127 then #some(n) else #none,
+                      _ -> #none,
+                    },
+                    _ -> #none,
+                  },
+                };
+                match b_opt {
+                  #none -> {
+                    ok' = false;
+                  },
+                  #some(n) -> {
+                    lanes' = lanes.push(n);
+                  },
+                };
+              } else {
+                lanes' = lanes.push(0);
+              };
+            };
+            if !res.ok { #none } else {
+              s0 = wf_word(wf_ins(wf_get(st, a1), "call $integer"), vals.len);
+              s1 = wf_ins(s0, "i64.lt_u if (result i64)");
+              vline = loop i {
+                initial .s = "v128.const i8x16";
+                while i < 16;
+                s' = s ++ " " ++ int_dec_str(res.lanes[i] else #outOfBounds -> 0);
+              }.s;
+              s2 = wf_get(wf_ins(s1, vline), a1);
+              tail = "call $integer i32.wrap_i64 i8x16.splat i8x16.swizzle "
+                ++ "i8x16.extract_lane_s 0 i64.extend_i32_s call $int else global.get $bounds end";
+              #some(wf_ins(s2, tail))
+            }
+          }
+        },
+        _ -> #none,
+      },
+    }
+  }
+}
+
+/// Lowers floating-point arithmetic and comparisons (`f64` or `f32`).
+///
+/// ## Params
+/// - [st]: Function state.
+/// - [id]: Node ID.
+/// - [p]: Primitive op.
+/// - [a]: Operand `ValueId`s.
+/// - [ty]: `"f64"` or `"f32"`.
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(WasmLowerError)`.
+local emit_float(st: WasmFuncState, id: NodeId, p: PrimOp, a: [ValueId], ty: Utf8String) -> #ok(WasmFuncState)
+  | #err(WasmLowerError) {
+  op_opt: #none | #some(Utf8String) = match p {
+    #add -> #some("add"),
+    #sub -> #some("sub"),
+    #mul -> #some("mul"),
+    #div -> #some("div"),
+    #neg -> #some("neg"),
+    #abs -> #some("abs"),
+    #lt -> #some("lt"),
+    #le -> #some("le"),
+    #gt -> #some("gt"),
+    #ge -> #some("ge"),
+    _ -> #none,
+  };
+  match op_opt {
+    #none -> #err(#unsupported(id, #prim(p))),
+    #some(op) -> {
+      conv = if ty == "f64" then "call $as64" else "call $as32";
+      s1 = loop i {
+        initial .cur = st;
+        while i < a.len;
+        cur' = wf_ins(wf_get(cur, a[i] else #outOfBounds -> 0), conv);
+      }.cur;
+      is_cmp = match p { (#lt | #le | #gt | #ge) -> true, _ -> false };
+      ret = if is_cmp then "bool" else ty;
+      #ok(wf_ins(s1, ty ++ "." ++ op ++ " call $" ++ ret))
+    },
+  }
+}
+
+/// Lowers integer, float, and string-concat numeric primitives.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [st]: Function state.
+/// - [id]: Node ID.
+/// - [p]: Primitive op.
+/// - [a]: Operand `ValueId`s.
+/// - [out]: Output `ValueId`.
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(WasmLowerError)`.
+local emit_numeric(
+  zir: ZirModule,
+  st: WasmFuncState,
+  id: NodeId,
+  p: PrimOp,
+  a: [ValueId],
+  out: ValueId,
+) -> #ok(WasmFuncState) | #err(WasmLowerError) {
+  if a.len == 0 { #err(#unsupported(id, #prim(p))) } else {
+    first = a[0] else #outOfBounds -> 0;
+    is_str_add = match p { #add -> match wf_val_ty(zir, first) { #str -> true, _ -> false }, _ -> false };
+    is_rat_out = match wf_val_ty(zir, out) { #rat -> true, _ -> false };
+    if is_str_add { #ok(wf_ins(wf_gets(st, a), "i32.const 1 call $concat")) } else if is_rat_out {
+      #err(#unsupported(id, #prim(p)))
+    } else {
+      check_list = [out, first];
+      all_v = loop i {
+        initial .xs = check_list;
+        while i < a.len;
+        xs' = xs.push(a[i] else #outOfBounds -> 0);
+      }.xs;
+      fty: #none | #some(Utf8String) = loop i {
+        initial .found: #none | #some(Utf8String) = #none;
+        while i < all_v.len && match found { #none -> true, #some(_) -> false };
+        t = wf_val_ty(zir, all_v[i] else #outOfBounds -> 0);
+        found' = match t { #f64 -> #some("f64"), #f32 -> #some("f32"), _ -> found };
+      }.found;
+      match fty {
+        #some(ty) -> emit_float(st, id, p, a, ty),
+        #none -> {
+          op_opt: #none | #some(Utf8String) = match p {
+            #add -> #some("call $add call $int"),
+            #sub -> #some("call $sub call $int"),
+            #mul -> #some("call $mul call $int"),
+            #div -> #some("i32.const 0 call $divmod"),
+            #mod -> #some("i32.const 1 call $divmod"),
+            #pow -> #some("call $pow"),
+            #lt -> #some("i64.lt_s call $bool"),
+            #le -> #some("i64.le_s call $bool"),
+            #gt -> #some("i64.gt_s call $bool"),
+            #ge -> #some("i64.ge_s call $bool"),
+            #bitAnd -> #some("i64.and call $int"),
+            #bitOr -> #some("i64.or call $int"),
+            #bitXor -> #some("i64.xor call $int"),
+            #shl -> #some("i32.const 0 call $shift"),
+            #shr -> #some("i32.const 1 call $shift"),
+            #neg -> #some("i64.const -1 call $mul call $int"),
+            #bitNot -> #some("i64.const -1 i64.xor call $int"),
+            #abs -> #some("call $abs"),
+            _ -> #none,
+          };
+          match op_opt {
+            #none -> #err(#unsupported(id, #prim(p))),
+            #some(op) -> {
+              s1 = loop i {
+                initial .cur = st;
+                while i < a.len;
+                cur' = wf_ins(wf_get(cur, a[i] else #outOfBounds -> 0), "call $integer");
+              }.cur;
+              #ok(wf_ins(s1, op))
+            },
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Lowers scalar atom, equality, cast, and boolean primitives.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [st]: Function state.
+/// - [id]: Node ID.
+/// - [p]: Primitive op.
+/// - [a]: Operand `ValueId`s.
+/// - [out]: Output `ValueId`.
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(WasmLowerError)`.
+local emit_scalar(
+  zir: ZirModule,
+  st: WasmFuncState,
+  id: NodeId,
+  p: PrimOp,
+  a: [ValueId],
+  out: ValueId,
+) -> #ok(WasmFuncState) | #err(WasmLowerError) {
+  a0 = a[0] else #outOfBounds -> 0;
+  match p {
+    #atomWrap(sym) -> {
+      s1 = wf_word(st, wf_atom_word(sym.raw));
+      s2 = if a.len == 1 then wf_get(s1, a0) else emit_sequence(s1, #tupleMake, a, out);
+      #ok(wf_ins(s2, "call $wrap"))
+    },
+    #atomPayload -> #ok(wf_ins(wf_get(st, a0), "call $payload")),
+    #atomIs(sym) -> {
+      s1 = wf_ins(wf_get(st, a0), "call $is_atom");
+      s2 = wf_word(wf_ins(wf_get(s1, a0), "call $atom_tag"), wf_atom_word(sym.raw));
+      #ok(wf_ins(s2, "i64.eq i32.and call $bool"))
+    },
+    #isAnyAtom -> #ok(wf_ins(wf_get(st, a0), "call $is_atom call $bool")),
+    #atomTag -> #ok(wf_ins(wf_get(st, a0), "call $atom_tag")),
+    (#eq | #ne) -> {
+      all_f32 = loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        t = wf_val_ty(zir, a[i] else #outOfBounds -> 0);
+        ok' = match t { #array(#f32) -> ok, _ -> false };
+      }.ok;
+      s1 = wf_gets(st, a);
+      s2 = if all_f32 { wf_ins(s1 with { uses_f32_eq = true }, "call $eq_f32vec") } else {
+        wf_ins(s1, "call $eq")
+      };
+      s3 = if p == #ne then wf_ins(s2, "i32.eqz") else s2;
+      #ok(wf_ins(s3, "call $bool"))
+    },
+    #castToF64 -> #ok(wf_ins(wf_get(st, a0), "call $as64 call $f64")),
+    #castToF32 -> #ok(wf_ins(wf_get(st, a0), "call $as32 call $f32")),
+    #castToInt -> match wf_val_ty(zir, a0) {
+      (#f64 | #f32) -> #ok(wf_ins(wf_get(st, a0), "call $cast_int")),
+      #int -> #ok(wf_get(st, a0)),
+      _ -> #err(#unsupported(id, #prim(p))),
+    },
+    (#and | #or | #xor | #not) -> {
+      s1 = loop i {
+        initial .cur = st;
+        while i < a.len;
+        cur' = wf_ins(wf_get(cur, a[i] else #outOfBounds -> 0), "call $truth");
+      }.cur;
+      op = match p { #and -> "i32.and", #or -> "i32.or", #xor -> "i32.xor", _ -> "i32.eqz" };
+      #ok(wf_ins(wf_ins(s1, op), "call $bool"))
+    },
+    _ -> emit_numeric(zir, st, id, p, a, out),
+  }
+}
+
+/// Lowers one ZIR [PrimOp] node into Wasm32 WAT instructions.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [st]: Function state.
+/// - [id]: Node ID.
+/// - [p]: Primitive operation.
+/// - [a]: Input `ValueId`s.
+/// - [out]: Output `ValueId`.
+///
+/// ## Returns
+/// `#ok(updated_state)` or `#err(WasmLowerError)`.
+wasm_emit_prim(zir: ZirModule, st: WasmFuncState, id: NodeId, p: PrimOp, a: [ValueId], out: ValueId) -> #ok(
+  WasmFuncState,
+)
+  | #err(WasmLowerError) {
+  a0 = a[0] else #outOfBounds -> 0;
+  a1 = a[1] else #outOfBounds -> 0;
+  a2 = a[2] else #outOfBounds -> 0;
+  match p {
+    #recordMake -> emit_record(zir, st, a, out),
+    (#tupleMake | #arrayMake | #bytesMake) -> #ok(emit_sequence(st, p, a, out)),
+    #arrayGet -> match try_lookup_table(zir, st, a) {
+      #some(s_lut) -> #ok(s_lut),
+      #none -> #ok(wf_ins(wf_ins(wf_get(wf_get(st, a0), a1), "call $integer"), "i32.const 0 call $get")),
+    },
+    #tupleGet(idx) -> #ok(wf_ins(wf_word(wf_get(st, a0), idx), "i32.const 0 call $get")),
+    (#bytesGet | #strByteAt) -> #ok(
+      wf_ins(wf_ins(wf_get(wf_get(st, a0), a1), "call $integer"), "i32.const 1 call $get"),
+    ),
+    (#arrayLen | #bytesLen | #strByteLen) -> #ok(
+      wf_ins(wf_get(st, a0), "call $len i64.extend_i32_u call $int"),
+    ),
+    (#arraySlice | #bytesSlice) -> {
+      s1 = loop i {
+        initial .cur = wf_get(st, a0);
+        while i + 1 < a.len;
+        cur' = wf_ins(wf_get(cur, a[i + 1] else #outOfBounds -> 0), "call $integer");
+      }.cur;
+      #ok(wf_ins(s1, if p == #arraySlice then "i32.const 8 call $slice" else "i32.const 1 call $slice"))
+    },
+    #recordGet(sym) -> #ok(wf_ins(wf_word(wf_get(st, a0), wf_atom_word(sym.raw)), "call $field")),
+    #recordWith(sym) -> #ok(
+      wf_ins(wf_get(wf_word(wf_get(st, a0), wf_atom_word(sym.raw)), a1), "call $record_with"),
+    ),
+    (#arrayConcat | #bytesConcat) -> {
+      op_c = if p == #arrayConcat then "i32.const 8 call $concat" else "i32.const 1 call $concat";
+      #ok(wf_ins(wf_gets(st, a), op_c))
+    },
+    #arraySet -> {
+      s1 = wf_get(wf_ins(wf_get(wf_get(st, a0), a1), "call $integer"), a2);
+      #ok(wf_ins(s1, "call $array_set"))
+    },
+    #arrayPush -> #ok(wf_ins(wf_gets(st, a), "call $array_push")),
+    _ -> emit_scalar(zir, st, id, p, a, out),
+  }
+}

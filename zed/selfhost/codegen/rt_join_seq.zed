@@ -1,0 +1,253 @@
+//! Runtime shims for `PamSeq` construction, concatenation, index-based slicing, and `.orderedValues`.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_join_seq.rs
+
+import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms, seq_items_vec};
+
+import codegen.rt_owned.{word_to_int};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.heap.{heap_header};
+
+import rt.heap_pam_seq.{heap_alloc_pam_seq, heap_pam_seq_to_vec};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{obj_tag_array, obj_tag_pam_seq, obj_tag_pmap, obj_tag_pset, obj_tag_pvec_root};
+
+import rt.pmap.{heap_pmap_entries};
+
+import rt.pset.{heap_pset_to_vec};
+
+import rt.word.{Word, word_atom, word_int, word_unit};
+
+import rt.word_atoms.{Ord};
+
+import rt.word_cmp.{heap_cmp_words};
+
+/// Conversion failure kind returned by sequence/key-value extraction helpers.
+///
+/// ## Variants
+/// - [#typeMismatch]: Operand was not a compatible sequence or map.
+/// - [#oom]: Memory budget exceeded while extracting.
+type ConvErr = #typeMismatch | #oom;
+
+/// Maps [ConvErr] into its failure atom [Word] in [at].
+///
+/// ## Params
+/// - [at]: Built-in [AtomTable].
+/// - [err]: Conversion error.
+///
+/// ## Returns
+/// Bare failure atom [Word].
+conv_err_word(at: AtomTable, err: ConvErr) -> Word = match err {
+  #typeMismatch -> word_atom(at.type_mismatch),
+  #oom -> word_atom(at.alloc_failed),
+};
+
+/// Canonical total comparison of two live [Word]s in [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [a]: Left word.
+/// - [b]: Right word.
+///
+/// ## Returns
+/// Canonical [Ord].
+cmp_words_canon(heap: RtHeap, a: Word, b: Word) -> Ord = match heap_cmp_words(heap, a, b) {
+  #rtErr(_) -> #eq,
+  o -> o,
+};
+
+/// Extracts ordered element words from `PamSeq`, `Array`, `PVec`, `PSet`, or `PMap` values.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [coll]: Target collection word.
+///
+/// ## Returns
+/// `#ok(items)` or `#err(ConvErr)`.
+extract_seq_words_res(heap: RtHeap, coll: Word) -> #ok([Word]) | #err(ConvErr) = match heap_header(
+  heap,
+  coll,
+) {
+  #rtErr(_) -> #err(#typeMismatch),
+  hdr -> if hdr.tag == obj_tag_pam_seq() {
+    match heap_pam_seq_to_vec(heap, coll) { #rtErr(_) -> #err(#oom), xs -> #ok(xs) }
+  } else if hdr.tag == obj_tag_array() || hdr.tag == obj_tag_pvec_root() {
+    #ok(seq_items_vec(heap, coll))
+  } else if hdr.tag == obj_tag_pset() {
+    match heap_pset_to_vec(heap, coll) { #rtErr(_) -> #err(#oom), xs -> #ok(xs) }
+  } else if hdr.tag == obj_tag_pmap() {
+    match heap_pmap_entries(heap, coll) {
+      #rtErr(_) -> #err(#oom),
+      es -> #ok(
+        loop i {
+          initial .out: [Word] = [];
+          while i < es.len;
+          ep = es[i] else #outOfBounds -> (word_unit(), word_unit());
+          out' = out.push(ep[1]);
+        }.out,
+      ),
+    }
+  } else { #err(#typeMismatch) },
+};
+
+/// Extracts canonically sorted `(key, value)` pairs from `PMap`, `PSet`, `PamSeq`, `Array`, or `PVec`.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [coll]: Target collection word.
+///
+/// ## Returns
+/// `#ok(sorted_pairs)` or `#err(ConvErr)`.
+extract_sorted_kv_res(heap: RtHeap, coll: Word) -> #ok([(Word, Word)]) | #err(ConvErr) = match heap_header(
+  heap,
+  coll,
+) {
+  #rtErr(_) -> #err(#typeMismatch),
+  hdr -> if hdr.tag == obj_tag_pmap() {
+    match heap_pmap_entries(heap, coll) { #rtErr(_) -> #err(#oom), es -> #ok(es) }
+  } else if hdr.tag == obj_tag_pset() {
+    match heap_pset_to_vec(heap, coll) {
+      #rtErr(_) -> #err(#oom),
+      xs -> #ok(
+        loop i {
+          initial .out: [(Word, Word)] = [];
+          while i < xs.len;
+          w = xs[i] else #outOfBounds -> word_unit();
+          out' = out.push((w, w));
+        }.out,
+      ),
+    }
+  } else if hdr.tag == obj_tag_pam_seq() || hdr.tag == obj_tag_array() || hdr.tag == obj_tag_pvec_root() {
+    match extract_seq_words_res(heap, coll) {
+      #err(e) -> #err(e),
+      #ok(xs) -> #ok(
+        loop i {
+          initial .out: [(Word, Word)] = [];
+          while i < xs.len;
+          out' = out.push((word_int(i), xs[i] else #outOfBounds -> word_unit()));
+        }.out,
+      ),
+    }
+  } else { #err(#typeMismatch) },
+};
+
+/// Resolves index-based slice bounds `(lo_w, hi_w)` against sequence length [len].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [lo_w]: Inclusive start bound word.
+/// - [hi_w]: Exclusive end bound word.
+/// - [len]: Sequence length.
+///
+/// ## Returns
+/// `#some((lo, hi))` when valid (`0 <= lo <= hi <= len`), else `#none`.
+resolve_pos_bounds(heap: RtHeap, lo_w: Word, hi_w: Word, len: int) -> #none | #some((int, int)) {
+  match word_to_int(heap, lo_w) {
+    #none -> #none,
+    #some(lo) -> match word_to_int(heap, hi_w) {
+      #none -> #none,
+      #some(hi) -> if lo < 0 || hi < lo || hi > len then #none else #some((lo, hi)),
+    },
+  }
+}
+
+/// Allocates a balanced persistent `PamSeq` from [items].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [items]: Element words.
+///
+/// ## Returns
+/// Pair `(updated_heap, pam_seq_or_atom)`.
+zed_jit_seq_make_owned(heap: RtHeap, at: AtomTable, items: [Word]) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, items) {
+    #some(p) -> p,
+    #none -> or_rt_err(heap, at, heap_alloc_pam_seq(heap, items)),
+  }
+}
+
+/// Concatenates two sequences [a] and [b] into a balanced `PamSeq`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [a]: Left sequence.
+/// - [b]: Right sequence.
+///
+/// ## Returns
+/// Pair `(updated_heap, concatenated_pam_seq_or_atom)`.
+zed_jit_seq_concat_owned(heap: RtHeap, at: AtomTable, a: Word, b: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [a, b]) {
+    #some(p) -> p,
+    #none -> match extract_seq_words_res(heap, a) {
+      #err(e) -> (heap, conv_err_word(at, e)),
+      #ok(xa) -> match extract_seq_words_res(heap, b) {
+        #err(e) -> (heap, conv_err_word(at, e)),
+        #ok(xb) -> {
+          both = loop i {
+            initial .out = xa;
+            while i < xb.len;
+            out' = out.push(xb[i] else #outOfBounds -> word_unit());
+          }.out;
+          or_rt_err(heap, at, heap_alloc_pam_seq(heap, both))
+        },
+      },
+    },
+  }
+}
+
+/// Positively slices [seq] over `[lo_w..hi_w)` returning a new `PamSeq` or `#outOfBounds`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [seq]: Target sequence word.
+/// - [lo_w]: Inclusive start bound word.
+/// - [hi_w]: Exclusive end bound word.
+///
+/// ## Returns
+/// Pair `(updated_heap, sliced_pam_seq_or_atom)`.
+zed_jit_seq_slice_owned(heap: RtHeap, at: AtomTable, seq: Word, lo_w: Word, hi_w: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [seq, lo_w, hi_w]) {
+    #some(p) -> p,
+    #none -> match extract_seq_words_res(heap, seq) {
+      #err(e) -> (heap, conv_err_word(at, e)),
+      #ok(xs) -> match resolve_pos_bounds(heap, lo_w, hi_w, xs.len) {
+        #none -> (heap, word_atom(at.out_of_bounds)),
+        #some(bounds) -> {
+          (lo, hi) = bounds;
+          sub = loop i {
+            initial .out: [Word] = [];
+            while i < hi - lo;
+            out' = out.push(xs[lo + i] else #outOfBounds -> word_unit());
+          }.out;
+          or_rt_err(heap, at, heap_alloc_pam_seq(heap, sub))
+        },
+      },
+    },
+  }
+}
+
+/// Projects any finite collection into its flat ordered-values `PamSeq` (`0..<N`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [coll]: Source collection word.
+///
+/// ## Returns
+/// Pair `(updated_heap, pam_seq_or_atom)`.
+zed_jit_seq_ordered_values_owned(heap: RtHeap, at: AtomTable, coll: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [coll]) {
+    #some(p) -> p,
+    #none -> match extract_seq_words_res(heap, coll) {
+      #err(e) -> (heap, conv_err_word(at, e)),
+      #ok(xs) -> or_rt_err(heap, at, heap_alloc_pam_seq(heap, xs)),
+    },
+  }
+}

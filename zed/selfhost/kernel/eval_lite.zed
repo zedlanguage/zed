@@ -1,0 +1,88 @@
+//! Lightweight wiring of all 24 Half-2 evaluator, lazy-family, stream, fixpoint, and generator modules
+//! (`zed/selfhost/kernel/eval_lite.zed`).
+//!
+//! Excludes heavy Half-1 relational-join/remap/extended-string primitive tables so 4-way AOT ELF probes
+//! exercising the full Half-2 kernel evaluator link cleanly under 1 MB.
+
+import kernel.eval.{eval_session_eval_raw_with_hooks, eval_session_eval_with_hooks, eval_term_internal};
+
+import kernel.eval_fold_nested.{start_fold_closure};
+
+import kernel.eval_gen.{step_apply_generator_frame};
+
+import kernel.eval_hooks.{EvalHooks, EvalOutcomeRes, EvalValRes};
+
+import kernel.eval_state.{EvalSession, session_make_pvec};
+
+import kernel.eval_group_lattice.{start_lattice_fix};
+
+import kernel.family_demand.{demand_lookup, family_contains_key};
+
+import kernel.family_fold.{eval_fold_prim};
+
+import kernel.family_reindex.{ensure_reindex_materialized};
+
+import kernel.family_mat.{materialize_family_id, materialize_value_with_mode};
+
+import kernel.family_prims.{eval_family_prim};
+
+import kernel.family_queries.{count_family_domain, last_family_value};
+
+import kernel.family_stream.{open_cursor};
+
+import kernel.family_stream_step.{next_cursor_item};
+
+import kernel.fix.{attempt_definedness_key, materialize_definedness_fix, resolve_definedness_key};
+
+import kernel.gen_eval.{ensure_gen_frame};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId, ValId};
+
+/// Minimal collection-prim callback used by [eval_hooks_lite] (`SeqMake` + `#typeMismatch` fallback).
+local lite_coll_r3(s: EvalSession, _h: EvalHooks, prim: Prim, args: [ValId]) -> EvalOutcomeRes = match prim {
+  #seqMake -> {
+    (s1, pv) = session_make_pvec(s, args);
+    #ok(s1, #value(pv))
+  },
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Constructs lightweight [EvalHooks] wiring every Half-2 evaluator, family, stream, fix, and gen module.
+eval_hooks_lite() -> EvalHooks = EvalHooks(
+  eval_term_internal:,
+  demand_lookup:,
+  family_contains_key:,
+  open_cursor:,
+  next_cursor_item:,
+  materialize_family_id:,
+  materialize_value_with_mode:,
+  ensure_reindex_materialized:,
+  ensure_gen_frame:,
+  resolve_definedness_key:,
+  materialize_definedness_fix:,
+  attempt_definedness_key:,
+  eval_prim_coll_r3: lite_coll_r3,
+  eval_family_prim:,
+  count_family_domain:,
+  last_family_value:,
+  eval_fold_prim:,
+  start_fold_closure:,
+  start_lattice_fix:,
+  step_apply_generator_frame:,
+);
+
+/// Evaluates [root] under [s] using [eval_hooks_lite], materializing finite lazy results.
+eval_session_eval_lite(s: EvalSession, root: TermId) -> EvalValRes = eval_session_eval_with_hooks(
+  s,
+  eval_hooks_lite(),
+  root,
+);
+
+/// Evaluates [root] under [s] using [eval_hooks_lite] without forcing top-level lazy families.
+eval_session_eval_raw_lite(s: EvalSession, root: TermId) -> EvalValRes = eval_session_eval_raw_with_hooks(
+  s,
+  eval_hooks_lite(),
+  root,
+);

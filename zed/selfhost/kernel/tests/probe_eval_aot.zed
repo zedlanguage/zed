@@ -1,0 +1,96 @@
+//! Self-contained `< 1 MB` 4-way (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`)
+//! probes for the Half-2 evaluator, lazy family, and fixpoint modules
+//! (`zed/selfhost/kernel/tests/probe_eval_aot.zed`).
+
+import intern.interner.{SymId};
+
+import kernel.error.{opt_val_none, opt_val_some};
+
+import kernel.eval_frames.{seq_term_len_and_item};
+
+import kernel.eval_fuel.{dummy_fuel_scope, tail_reaches_restore_env};
+
+import kernel.eval_types.{
+  Frame,
+  FuncFuelEntry,
+  eval_config_default,
+  func_fuel_state_new,
+  func_fuel_table_is_empty,
+  func_fuel_table_new,
+};
+
+import kernel.family.{family_arena_new, family_is_unbounded, stream_cursor_empty};
+
+import kernel.fix_tx.{FIX_PENDING_SYM_RAW, is_fix_pending, restore_env_binding, value_contains_fix_pending};
+
+import kernel.term.{fold_policy_to_tag, par_fork_join_mode_to_tag, term_alloc, term_arena_new};
+
+import kernel.value_types.{
+  FamilyEntry,
+  FamilyId,
+  ValId,
+  val_arena_new,
+  val_atom,
+  val_family_raw,
+  val_i64,
+  val_tuple,
+};
+
+/// Probes `eval_types`, `eval_fuel` (`tail_reaches_restore_env`, `dummy_fuel_scope`), and `eval_frames`
+/// (`seq_term_len_and_item`) under 4-way `< 1 MB` AOT parity (`probe_fw_eval_frames_fuel`).
+probe_fw_eval_frames_fuel(n: int) -> [int] {
+  cfg = eval_config_default();
+  ft0 = func_fuel_table_new();
+  ft1 = ft0 with {
+    fn_bodies = Map().set(n, FuncFuelEntry(scc_id: 0, limit: n, exhaust_atom: SymId(raw: 1))),
+  };
+  fs_st = func_fuel_state_new(ft1);
+  dsc = dummy_fuel_scope();
+  f_tail: [Frame] = [#restoreEnv(Map()), #restoreBind(SymId(raw: 1), opt_val_none())];
+  f_nontail: [Frame] = [#restoreEnv(Map()), #popPureCtx(0)];
+  (va0, v1) = val_i64(val_arena_new(), n);
+  (va1, v2) = val_i64(va0, n + 1);
+  (ta0, t1) = term_alloc(term_arena_new(), #lit(v1));
+  (ta1, t2) = term_alloc(ta0, #lit(v2));
+  (ta2, tt) = term_alloc(ta1, #tuple([t1, t2]));
+  (cnt, item1) = seq_term_len_and_item(ta2, tt, 1);
+  _ = va1;
+  [
+    if cfg.has_fuel then 1 else 0,
+    if func_fuel_table_is_empty(ft0) then 1 else 0,
+    if func_fuel_table_is_empty(ft1) then 1 else 0,
+    fs_st.scopes.len,
+    dsc.scc_id,
+    if tail_reaches_restore_env(f_tail) then 1 else 0,
+    if tail_reaches_restore_env(f_nontail) then 1 else 0,
+    cnt,
+    if item1.valid then item1.tid.raw else -1,
+    fold_policy_to_tag(#canonicalTree),
+    par_fork_join_mode_to_tag(#speculativeSelect),
+  ]
+}
+
+/// Probes `fix_tx` (`is_fix_pending`, `value_contains_fix_pending`, `restore_env_binding`) and `family` arena
+/// defaults under 4-way `< 1 MB` AOT parity (`probe_fw_fix_tx_pending`).
+probe_fw_fix_tx_pending(n: int) -> [int] {
+  (va0, vn) = val_i64(val_arena_new(), n);
+  (va1, pa) = val_atom(va0, SymId(raw: FIX_PENDING_SYM_RAW));
+  (va2, tup_p) = val_tuple(va1, [vn, pa]);
+  (va3, tup_c) = val_tuple(va2, [vn, vn]);
+  (va4, fam_p) = val_family_raw(va3, [FamilyEntry(key: vn, val: tup_p)]);
+  e0: Map(int, ValId) = Map().set(7, vn);
+  e1 = restore_env_binding(e0, SymId(raw: 7), opt_val_none());
+  e2 = restore_env_binding(e1, SymId(raw: 7), opt_val_some(pa));
+  fa = family_arena_new();
+  cur = stream_cursor_empty();
+  [
+    if is_fix_pending(va4, pa) then 1 else 0,
+    if is_fix_pending(va4, vn) then 1 else 0,
+    if value_contains_fix_pending(va4, fam_p) then 1 else 0,
+    if value_contains_fix_pending(va4, tup_c) then 1 else 0,
+    if 7 in e1 then 1 else 0,
+    if 7 in e2 then 1 else 0,
+    if family_is_unbounded(fa, FamilyId(raw: 0)) then 1 else 0,
+    cur.nodes.len,
+  ]
+}

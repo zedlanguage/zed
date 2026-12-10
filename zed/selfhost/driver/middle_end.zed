@@ -1,0 +1,258 @@
+//! Driver middle end: optimization level configuration, unsupported-table gating, alias reset, and reports.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.s2_core.types.{DriverError, StageLimits, stage_limits_default};
+
+import resolve.deps.text.{int_to_str};
+
+import verify.grade.{Grade};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ZirModule};
+
+/// Optimization level of the driver middle end (`zed_driver::MiddleEndLevel`).
+///
+/// ## Variants
+/// - [#meOff]: Skip the middle end; codegen sees the unoptimized residual module.
+/// - [#meDebug]: Location-preserving laws only, fusion and e-graph suppressed (`--debug`).
+/// - [#meRelease]: Full law catalog, fusion, fold plans, and e-graph extraction.
+type MiddleEndLevel = #meOff | #meDebug | #meRelease;
+
+/// Returns Rust-matching debug label for [level].
+///
+/// ## Params
+/// - [level]: Middle-end level.
+///
+/// ## Returns
+/// `"Off"`, `"Debug"`, or `"Release"`.
+middle_end_level_name(level: MiddleEndLevel) -> Utf8String = match level {
+  #meOff -> "Off",
+  #meDebug -> "Debug",
+  #meRelease -> "Release",
+};
+
+/// Compilation configuration mirroring `zed_driver::CompileConfig`.
+///
+/// ## Fields
+/// - [stage_limits]: Staging work and memory bounds (`W = 10^8`, `M = 64 MiB`).
+/// - [use_prelude]: Automatically links referenced embedded prelude exports (`true` by default).
+/// - [middle_end]: Middle-end optimization level (`#meRelease` by default).
+struct CompileConfig { stage_limits: StageLimits, use_prelude: bool, middle_end: MiddleEndLevel }
+
+/// Constructs default [CompileConfig] at [level].
+///
+/// ## Params
+/// - [level]: Middle-end level.
+///
+/// ## Returns
+/// Configured [CompileConfig].
+compile_config_at(level: MiddleEndLevel) -> CompileConfig = CompileConfig(
+  stage_limits: stage_limits_default(),
+  use_prelude: true,
+  middle_end: level,
+);
+
+/// Constructs default release [CompileConfig].
+///
+/// ## Returns
+/// Default release [CompileConfig].
+compile_config_default() -> CompileConfig = compile_config_at(#meRelease);
+
+/// Counters describing one middle-end run over a compiled unit (`zed_driver::MiddleEndReport`).
+///
+/// ## Fields
+/// - [level]: Active [MiddleEndLevel].
+/// - [skipped]: Reason optimization was skipped, or `#none`.
+/// - [applied]: Whether the residual module was replaced by the optimized module.
+/// - [law_rewrites]: Algebraic-law rewrites applied.
+/// - [fusions]: Weld fusions applied.
+/// - [deforested]: Intermediate collections removed by fusion.
+/// - [cert_steps]: Steps in the combined certificate replayed by `zed-verify`.
+/// - [fold_plans]: Fold plans extracted from the optimized module.
+/// - [egraph_funcs]: Functions saturated and extracted through the e-graph.
+/// - [egraph_merges]: E-graph rule merges across all saturated functions.
+/// - [nodes_before]: Node count of residual module before optimization.
+/// - [nodes_after]: Node count of residual module after optimization.
+struct MiddleEndReport {
+  level: MiddleEndLevel,
+  skipped: Utf8String | #none,
+  applied: bool,
+  law_rewrites: int,
+  fusions: int,
+  deforested: int,
+  cert_steps: int,
+  fold_plans: int,
+  egraph_funcs: int,
+  egraph_merges: int,
+  nodes_before: int,
+  nodes_after: int,
+}
+
+/// Creates a default zeroed [MiddleEndReport] for [level] and initial node count [nodes_before].
+///
+/// ## Params
+/// - [level]: Middle-end level.
+/// - [nodes_before]: Residual module node count before optimization.
+///
+/// ## Returns
+/// Baseline [MiddleEndReport].
+middle_end_report_new(level: MiddleEndLevel, nodes_before: int) -> MiddleEndReport = MiddleEndReport(
+  level:,
+  skipped: #none,
+  applied: false,
+  law_rewrites: 0,
+  fusions: 0,
+  deforested: 0,
+  cert_steps: 0,
+  fold_plans: 0,
+  egraph_funcs: 0,
+  egraph_merges: 0,
+  nodes_before:,
+  nodes_after: nodes_before,
+);
+
+/// Total algebraic law rewrites plus Weld fusions applied.
+///
+/// ## Params
+/// - [rep]: Middle-end report.
+///
+/// ## Returns
+/// `rep.law_rewrites + rep.fusions`.
+middle_end_report_rewrites(rep: MiddleEndReport) -> int = rep.law_rewrites + rep.fusions;
+
+/// Formats [rep] identically to Rust `Display for MiddleEndReport`.
+///
+/// ## Params
+/// - [rep]: Middle-end report.
+///
+/// ## Returns
+/// Formatted telemetry summary line.
+middle_end_report_display(rep: MiddleEndReport) -> Utf8String {
+  base = "middle-end: level="
+    ++ middle_end_level_name(rep.level)
+    ++ " applied="
+    ++ (if rep.applied then "true" else "false")
+    ++ " law_rewrites="
+    ++ int_to_str(rep.law_rewrites)
+    ++ " fusions="
+    ++ int_to_str(rep.fusions)
+    ++ " deforested="
+    ++ int_to_str(rep.deforested)
+    ++ " cert_steps="
+    ++ int_to_str(rep.cert_steps)
+    ++ " fold_plans="
+    ++ int_to_str(rep.fold_plans)
+    ++ " egraph_funcs="
+    ++ int_to_str(rep.egraph_funcs)
+    ++ " egraph_merges="
+    ++ int_to_str(rep.egraph_merges)
+    ++ " nodes="
+    ++ int_to_str(rep.nodes_before)
+    ++ "->"
+    ++ int_to_str(rep.nodes_after);
+  match rep.skipped { #none -> base, reason -> base ++ " skipped=" ++ reason }
+}
+
+/// Returns the name of the first attached [ZirModule] table compaction does not carry across, or `#none`.
+///
+/// Mirrors `crates/zed-driver/src/middle_end.rs::unsupported_table` in exact precedence order.
+///
+/// ## Params
+/// - [m]: Candidate [ZirModule].
+///
+/// ## Returns
+/// Table name string or `#none` when safe to optimize.
+unsupported_table(m: ZirModule) -> Utf8String | #none {
+  if m.ddg_ranks.len > 0 { "ddg_ranks" } else if m.theta_plans.len > 0 {
+    "theta_plans"
+  } else if m.frame_plans.len > 0 { "frame_plans" } else if m.patch_plans.len > 0 {
+    "patch_plans"
+  } else if m.splice_plans.len > 0 { "splice_plans" } else if m.stream_plans.len > 0 {
+    "stream_plans"
+  } else if m.dag_schedules.len > 0 { "dag_schedules" } else if m.intrinsics.len > 0 {
+    "intrinsics"
+  } else if m.cryptosafe_funcs.len > 0 { "cryptosafe_funcs" } else if m.cpu_tiers.len > 0 {
+    "cpu_tiers"
+  } else if m.tier_variants.len > 0 { "tier_variants" } else { #none }
+}
+
+/// Resets every input `#unique` alias edge fact in [m] to `#unknown` (`untrusted_unique`).
+///
+/// ## Params
+/// - [m]: Input [ZirModule].
+///
+/// ## Returns
+/// Sanitized [ZirModule] with zero unproved `#unique` alias claims.
+untrusted_unique(m: ZirModule) -> ZirModule {
+  next_facts = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < m.edge_facts.len;
+    out' = match m.edge_facts[i] {
+      #outOfBounds -> out,
+      fact -> {
+        sanitized = match fact.alias { #unique -> fact with { alias = #unknown }, _ -> fact };
+        out.push(sanitized)
+      },
+    };
+  }.out;
+  m with { edge_facts = next_facts }
+}
+
+/// Classification of e-graph bridge error kinds for fail-closed middle-end admission.
+///
+/// ## Variants
+/// - [#egInvalidFunction]: Non-single-result or unsupported function shape (skippable).
+/// - [#egUnsupportedNode]: Unsupported ZIR op/type/region (skippable).
+/// - [#egBudgetExceeded]: Arena node/class/rebuild/AC-arity budget cap reached (skippable).
+/// - [#egIntegrityFailure]: Cert emission, reconstruction, secret invariant, or ZIR error (fatal).
+type EGraphBridgeErrKind = #egInvalidFunction | #egUnsupportedNode | #egBudgetExceeded | #egIntegrityFailure;
+
+/// Returns `true` strictly for explicitly non-fatal e-graph skip reasons (`is_skippable_egraph_err`).
+///
+/// ## Params
+/// - [kind]: Classified e-graph bridge error kind.
+///
+/// ## Returns
+/// `true` iff skippable; `false` forces fail-closed compilation error.
+is_skippable_egraph_err(kind: EGraphBridgeErrKind) -> bool = match kind {
+  #egInvalidFunction -> true,
+  #egUnsupportedNode -> true,
+  #egBudgetExceeded -> true,
+  #egIntegrityFailure -> false,
+};
+
+/// Enforces `Grade::Proved` on an independently verified e-graph or combined certificate.
+///
+/// ## Params
+/// - [grade]: Evidence [Grade] returned by `verify`.
+///
+/// ## Returns
+/// `#ok` when `#proved`, else `#err(DriverError)`.
+check_middle_end_proved_grade(grade: Grade) -> #ok | #err(DriverError) = match grade {
+  #proved -> #ok,
+  #assumed -> #err(#errOracleMismatch("r3-opt verify grade", "Proved", "Assumed")),
+  #checked -> #err(#errOracleMismatch("r3-opt verify grade", "Proved", "Checked")),
+  #axiom -> #err(#errOracleMismatch("r3-opt verify grade", "Proved", "Axiom")),
+};
+
+/// Plans middle-end execution gating for [m] at [level], returning either a skip report or ready status.
+///
+/// ## Params
+/// - [m]: Candidate residual [ZirModule].
+/// - [level]: Requested [MiddleEndLevel].
+///
+/// ## Returns
+/// `#skip(MiddleEndReport)` or `#ready(ZirModule, MiddleEndReport)`.
+plan_middle_end_run(m: ZirModule, level: MiddleEndLevel) -> #skip(MiddleEndReport)
+  | #ready(ZirModule, MiddleEndReport) {
+  base = middle_end_report_new(level, m.nodes.len);
+  match level {
+    #meOff -> #skip(base with { skipped = "disabled" }),
+    _ -> match unsupported_table(m) {
+      #none -> #ready(untrusted_unique(m), base),
+      tbl_name -> #skip(base with { skipped = tbl_name }),
+    },
+  }
+}

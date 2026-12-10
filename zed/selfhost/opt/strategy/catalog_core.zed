@@ -1,0 +1,210 @@
+//! Static catalog entries (`0..10`) covering `Canonicalize` and early `Simplify` phases.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/catalog_core.rs (`0..10`) verbatim; entries `10..19` live in
+//! `opt.strategy.catalog_core_inline` so every file stays well under 500 LOC.
+//!
+//! ## Invariants
+//! - Every `llvm_name`, `gcc_name`, `zed_static_proof`, dependency list, and flag matches Rust
+//!   `crates/zed-opt/src/strategy/catalog_core.rs` byte-for-byte.
+
+import opt.strategy.types.{ClassicalPassEntry};
+
+/// Returns the survey entry for `Mem2RegSroa` (`mem2reg/sroa` | `tree-into-ssa/esra`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#mem2RegSroa`.
+e_mem2reg_sroa() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #mem2RegSroa,
+  origin: #shared,
+  phase: #canonicalize,
+  llvm_name: "mem2reg/sroa",
+  gcc_name: "tree-into-ssa/esra",
+  classical_cost: #oNLogN,
+  zed_cost: #o1,
+  disposition: #eliminatedByConstruction,
+  zed_static_proof: "RVSDG ZIR is immutable SSA by construction with unboxed value records",
+  requires_phases: [],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `CfgSimplify` (`simplifycfg` | `cfgcleanup`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#cfgSimplify`.
+e_cfg_simplify() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #cfgSimplify,
+  origin: #shared,
+  phase: #canonicalize,
+  llvm_name: "simplifycfg",
+  gcc_name: "cfgcleanup",
+  classical_cost: #oN,
+  zed_cost: #o1,
+  disposition: #eliminatedByConstruction,
+  zed_static_proof: "Structured Gamma/Theta RVSDG regions eliminate unstructured CFGs and phis",
+  requires_phases: [],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `LoopSimplifyLcssa` (`loop-simplify/lcssa` | `loopinit/loopclosed`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#loopSimplifyLcssa`.
+e_loop_simplify_lcssa() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #loopSimplifyLcssa,
+  origin: #shared,
+  phase: #canonicalize,
+  llvm_name: "loop-simplify/lcssa",
+  gcc_name: "loopinit/loopclosed",
+  classical_cost: #oNLogN,
+  zed_cost: #o1,
+  disposition: #eliminatedByConstruction,
+  zed_static_proof: "Theta regions encode single-entry/single-exit loop ports structurally",
+  requires_phases: [#cfgSimplify],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `InstCombineMatchPd` (`instcombine` | `match.pd/forwprop`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#instCombineMatchPd`.
+e_inst_combine_match_pd() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #instCombineMatchPd,
+  origin: #shared,
+  phase: #canonicalize,
+  llvm_name: "instcombine",
+  gcc_name: "match.pd/forwprop",
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  disposition: #handledByEGraph,
+  zed_static_proof: "Tier-1 O(V+E) canonicalizer + Tier-2 bounded e-graph with SecretSafe guards",
+  requires_phases: [#mem2RegSroa],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `Reassociate` (`reassociate` | `reassoc`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#reassociate`.
+e_reassociate() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #reassociate,
+  origin: #shared,
+  phase: #canonicalize,
+  llvm_name: "reassociate",
+  gcc_name: "reassoc",
+  classical_cost: #oNLogN,
+  zed_cost: #oNLogN,
+  disposition: #handledByEGraph,
+  zed_static_proof: "O(m log m) flattened sorted AC multisets with strict IEEE float-taint barrier",
+  requires_phases: [#mem2RegSroa],
+  invalidates_or_conflicts: [#fastMathReassoc],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `SccpIpsccp` (`sccp/ipsccp` | `ccp/ipa-cp`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#sccpIpsccp`.
+e_sccp_ipsccp() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #sccpIpsccp,
+  origin: #shared,
+  phase: #simplify,
+  llvm_name: "sccp/ipsccp",
+  gcc_name: "ccp/ipa-cp",
+  classical_cost: #oNLogN,
+  zed_cost: #oN,
+  disposition: #simplifiedToLinearProof,
+  zed_static_proof: "EdgeFact constant lattice + R6-00b quiescent polyvariant specialization",
+  requires_phases: [#mem2RegSroa],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `GvnPre` (`gvn/newgvn` | `fre/pre`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#gvnPre`.
+e_gvn_pre() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #gvnPre,
+  origin: #shared,
+  phase: #simplify,
+  llvm_name: "gvn/newgvn",
+  gcc_name: "fre/pre",
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  disposition: #handledByEGraph,
+  zed_static_proof: "E-graph congruence closure hashconsing + DAG-aware shared extraction",
+  requires_phases: [#mem2RegSroa, #cfgSimplify],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `DceAdce` (`adce/bdce` | `dce/cddce`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#dceAdce`.
+e_dce_adce() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #dceAdce,
+  origin: #shared,
+  phase: #simplify,
+  llvm_name: "adce/bdce",
+  gcc_name: "dce/cddce",
+  classical_cost: #oN,
+  zed_cost: #oN,
+  disposition: #simplifiedToLinearProof,
+  zed_static_proof: "RVSDG Law 11 demand-honest dead pruning over pure data/state edges",
+  requires_phases: [#mem2RegSroa],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `JumpThreading` (`jump-threading` | `thread/vrp-thread`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#jumpThreading`.
+e_jump_threading() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #jumpThreading,
+  origin: #shared,
+  phase: #simplify,
+  llvm_name: "jump-threading",
+  gcc_name: "thread/vrp-thread",
+  classical_cost: #oN2,
+  zed_cost: #o1,
+  disposition: #eliminatedByConstruction,
+  zed_static_proof: "R6-00b path-sensitive dead-branch exclusion + Gamma demand cones",
+  requires_phases: [#cfgSimplify],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: false,
+);
+
+/// Returns the survey entry for `CorrelatedValuePropVrp` (`correlated-value-propagation` | `evrp/vrp`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#correlatedValuePropVrp`.
+e_correlated_value_prop_vrp() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #correlatedValuePropVrp,
+  origin: #shared,
+  phase: #simplify,
+  llvm_name: "correlated-value-propagation",
+  gcc_name: "evrp/vrp",
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  disposition: #simplifiedToLinearProof,
+  zed_static_proof: "Carried EdgeFact.domain intervals, congruences, and UTVPI relations",
+  requires_phases: [#sccpIpsccp],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);

@@ -1,0 +1,436 @@
+//! Strictly `O(|func|)` `ThetaStreamToFold` matcher for `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_analyze_stream.rs (`match_theta_stream_at`, `match_stream_guard`,
+//! `match_stream_producer`, `find_single_push`, `match_push_of`). Fold-`Theta` extraction and `len > 0`
+//! guards live in `opt.rec_fuse.stream_fold`.
+//!
+//! ## Invariants
+//! - Extracts the canonical `0..len` fold `Theta` and in-bounds `ArrayGet` BEFORE classifying the consumer
+//!   branch effect so those two guarded nodes are safely exempted.
+//! - Rejects fusing whenever both producer and consumer are `#mayFailPure` or either is `#impure`.
+
+import ds.id.{ints_eq};
+
+import opt.rec_fuse.analyze_core.{AnalyzeIdx, OptEffect, ThetaStreamCand, opt_effect_eq};
+
+import opt.rec_fuse.analyze_helpers.{region_has_meta};
+
+import opt.rec_fuse.order.{OptCallerOrder, intervening_order_ok};
+
+import opt.rec_fuse.stream_fold.{extract_fold_theta, match_gt_zero};
+
+import opt.rec_fuse.zir_ops.{
+  index_of_int,
+  rf_empty_node,
+  rf_empty_region,
+  rf_empty_val_def,
+  rf_node_inputs,
+  rf_node_outputs,
+  rf_region_slice,
+};
+
+import opt.rec_fuse_analyze_effects.{is_strictly_forced_in_region, region_effect};
+
+import zir.arr.{OptInt, get_int, slice_ints};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Optional `ThetaStreamCand` wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when `ThetaStreamToFold` matched.
+/// - [val]: Matched candidate.
+struct OptThetaStream { has: bool, val: ThetaStreamCand }
+
+/// Sentinel `ThetaStreamCand` for absent returns.
+///
+/// ## Returns
+/// Sentinel `ThetaStreamCand` with every ID set to `-1`.
+local empty_theta_stream() -> ThetaStreamCand = ThetaStreamCand(
+  caller_func: -1,
+  caller_region: -1,
+  arr_init_node: -1,
+  prod_theta: -1,
+  prod_body: -1,
+  prod_arr_slot: 0,
+  prod_push_node: -1,
+  mid_arr: -1,
+  len_node: -1,
+  guard_cmp_node: -1,
+  cons_gamma: -1,
+  cons_body: -1,
+  cons_get_node: -1,
+  cons_elem_val: -1,
+  cons_acc_param: -1,
+  cons_next_acc: -1,
+  cons_init_acc: -1,
+  cons_step_skip: [],
+);
+
+/// Checks whether [out_v] originates from `ArrayPush(arr_v, elem)`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [out_v]: Candidate pushed-array `ValueId`.
+/// - [arr_v]: Expected source array `ValueId`.
+///
+/// ## Returns
+/// `#some(nid)` holding the `ArrayPush` `NodeId`, or `#none`.
+local match_push_of(m: ZirModule, out_v: ValueId, arr_v: ValueId) -> OptInt {
+  vdef = m.values[out_v] else #outOfBounds -> rf_empty_val_def();
+  match vdef.origin {
+    #nodeOutput(nid, idx) -> if idx != 0 { #none } else {
+      nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+      ins = rf_node_inputs(m, nid);
+      is_push = match nd.kind { #prim(#arrayPush) -> true, _ -> false };
+      if is_push && ins.len > 0 && get_int(ins, 0, -1) == arr_v then #some(nid) else #none
+    },
+    _ -> #none,
+  }
+}
+
+/// Locates a unique `ArrayPush` updating carried slot [arr_slot] inside [tb] (direct or `Gamma`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [tb]: Producer `ThetaBody` `RegionId`.
+/// - [arr_slot]: Carried array slot index.
+/// - [use_counts]: Per-`ValueId` use counts.
+///
+/// ## Returns
+/// `#some(push_nid)` holding the unique push `NodeId`, or `#none` when zero or several pushes match.
+local find_single_push(m: ZirModule, tb: RegionId, arr_slot: int, use_counts: [int]) -> OptInt {
+  reg = m.regions[tb] else #outOfBounds -> rf_empty_region();
+  arr_p = get_int(reg.params, arr_slot, -1);
+  arr_res = get_int(reg.results, 1 + arr_slot, -1);
+  if get_int(use_counts, arr_p, 0) != 1 || get_int(use_counts, arr_res, 0) != 1 { #none } else {
+    match match_push_of(m, arr_res, arr_p) {
+      #some(pn) -> #some(pn),
+      #none -> {
+        vd = m.values[arr_res] else #outOfBounds -> rf_empty_val_def();
+        match vd.origin {
+          #nodeOutput(gn, oidx) -> {
+            gnd = m.nodes[gn] else #outOfBounds -> rf_empty_node();
+            brs = match gnd.kind { #gamma(b) -> rf_region_slice(m, b), _ -> [] };
+            gins = rf_node_inputs(m, gn);
+            arr_fwd_i = index_of_int(slice_ints(gins, 1, gins.len), arr_p);
+            if brs.len != 2 || arr_fwd_i < 0 { #none } else {
+              scan = loop i {
+                initial .push_n: OptInt = #none;
+                initial .pass_cnt = 0;
+                initial .ok = true;
+                while i < brs.len && ok;
+                breg = m.regions[get_int(brs, i, -1)] else #outOfBounds -> rf_empty_region();
+                bp = get_int(breg.params, arr_fwd_i, -1);
+                br_v = get_int(breg.results, oidx, -1);
+                if get_int(use_counts, bp, 0) != 1 || get_int(use_counts, br_v, 0) != 1 {
+                  ok' = false;
+                } else if br_v == bp {
+                  pass_cnt' = pass_cnt + 1;
+                } else {
+                  push_n' = match match_push_of(m, br_v, bp) { #some(pn) -> #some(pn), #none -> push_n };
+                };
+              };
+              if scan.ok && scan.pass_cnt == 1 then scan.push_n else #none
+            }
+          },
+          _ -> #none,
+        }
+      },
+    }
+  }
+}
+
+/// Matched stream guard `(has, len_node, guard_cmp_node)`.
+///
+/// ## Fields
+/// - [has]: `true` when the `len = ArrayLen(mid_arr); pred = len > 0` guard matched.
+/// - [len_node]: `ArrayLen` `NodeId` (`-1` when [has] is `false`).
+/// - [guard_cmp_node]: Guard comparison `NodeId` (`-1` when [has] is `false`).
+struct GuardMatch { has: bool, len_node: NodeId, guard_cmp_node: NodeId }
+
+/// Matches the `len = ArrayLen(mid_arr); pred = len > 0` guard in [caller_region].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `AnalyzeIdx` for [m].
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [pred_v]: Guard predicate `ValueId`.
+/// - [mid_arr]: Single-use intermediate array `ValueId`.
+/// - [len_v]: Array length `ValueId`.
+///
+/// ## Returns
+/// [GuardMatch] with `has = true` and the length and compare `NodeId`s on success.
+local match_stream_guard(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  caller_region: RegionId,
+  pred_v: ValueId,
+  mid_arr: ValueId,
+  len_v: ValueId,
+) -> GuardMatch {
+  none = GuardMatch(has: false, len_node: -1, guard_cmp_node: -1);
+  vd = m.values[len_v] else #outOfBounds -> rf_empty_val_def();
+  len_node = match vd.origin { #nodeOutput(n, i) -> if i == 0 then n else -1, _ -> -1 };
+  if len_node < 0 { none } else {
+    lnd = m.nodes[len_node] else #outOfBounds -> rf_empty_node();
+    is_alen = match lnd.kind { #prim(#arrayLen) -> true, _ -> false };
+    ok = get_int(idx.use_counts, mid_arr, 0) == 2
+      && get_int(idx.use_counts, len_v, 0) == 2
+      && get_int(idx.use_counts, pred_v, 0) == 1
+      && lnd.region == caller_region
+      && is_alen
+      && ints_eq(rf_node_inputs(m, len_node), [mid_arr]);
+    if !ok { none } else {
+      match match_gt_zero(m, pred_v, len_v) {
+        #some(gn) -> if (m.nodes[gn] else #outOfBounds -> rf_empty_node()).region == caller_region {
+          GuardMatch(has: true, len_node:, guard_cmp_node: gn)
+        } else { none },
+        #none -> none,
+      }
+    }
+  }
+}
+
+/// Matched stream producer metadata.
+///
+/// ## Fields
+/// - [has]: `true` when a single-push producer `Theta` was matched.
+/// - [arr_init_node]: `NodeId` defining the producer's initial (empty) array.
+/// - [prod_theta]: Producer `Theta` `NodeId`.
+/// - [prod_body]: Producer `ThetaBody` `RegionId`.
+/// - [prod_arr_slot]: Loop-carried slot index holding the accumulated array (last `Theta` input).
+/// - [prod_push_node]: The single `ArrayPush` `NodeId` in [prod_body] that feeds [prod_arr_slot].
+/// - [prod_eff]: Effect summary of [prod_body] (never `#impure` on a match).
+struct StreamProdMatch {
+  has: bool,
+  arr_init_node: NodeId,
+  prod_theta: NodeId,
+  prod_body: RegionId,
+  prod_arr_slot: int,
+  prod_push_node: NodeId,
+  prod_eff: OptEffect,
+}
+
+/// Sentinel absent [StreamProdMatch].
+///
+/// ## Returns
+/// Sentinel [StreamProdMatch] with `has = false`.
+local empty_stream_prod() -> StreamProdMatch = StreamProdMatch(
+  has: false,
+  arr_init_node: -1,
+  prod_theta: -1,
+  prod_body: -1,
+  prod_arr_slot: 0,
+  prod_push_node: -1,
+  prod_eff: #impure,
+);
+
+/// Matches an `ArrayMake() -> Theta(..., arr)` producer building [mid_arr] in [caller_region].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `AnalyzeIdx` for [m].
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [mid_arr]: Single-use intermediate array `ValueId`.
+///
+/// ## Returns
+/// [StreamProdMatch] describing the producer `Theta`, or the absent sentinel.
+local match_stream_producer(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  caller_region: RegionId,
+  mid_arr: ValueId,
+) -> StreamProdMatch {
+  none = empty_stream_prod();
+  vd = m.values[mid_arr] else #outOfBounds -> rf_empty_val_def();
+  match vd.origin {
+    #nodeOutput(prod_theta, oi) -> {
+      pnd = m.nodes[prod_theta] else #outOfBounds -> rf_empty_node();
+      prod_body = match pnd.kind { #theta(b) -> b, _ -> -1 };
+      prod_ins = rf_node_inputs(m, prod_theta);
+      prod_outs = rf_node_outputs(m, prod_theta);
+      other_used = loop i {
+        initial .hit = false;
+        while i + 1 < prod_outs.len && !hit;
+        if get_int(idx.use_counts, get_int(prod_outs, i, -1), 0) != 0 {
+          hit' = true;
+        };
+      }.hit;
+      if prod_body < 0
+        || pnd.region != caller_region
+        || prod_ins.len == 0
+        || oi + 1 != prod_ins.len
+        || other_used { none } else {
+        slot = prod_ins.len - 1;
+        arr_init_val = get_int(prod_ins, slot, -1);
+        ivd = m.values[arr_init_val] else #outOfBounds -> rf_empty_val_def();
+        arr_init_node = match ivd.origin { #nodeOutput(n, i) -> if i == 0 then n else -1, _ -> -1 };
+        if arr_init_node < 0 { none } else {
+          empty_ex: [NodeId] = [];
+          prod_eff = region_effect(m, idx.func_impure, prod_body, #none, empty_ex);
+          ind = m.nodes[arr_init_node] else #outOfBounds -> rf_empty_node();
+          is_amake = match ind.kind { #prim(#arrayMake) -> true, _ -> false };
+          ok = ind.region == caller_region
+            && is_amake
+            && rf_node_inputs(m, arr_init_node).len == 0
+            && get_int(idx.use_counts, arr_init_val, 0) == 1
+            && !opt_effect_eq(prod_eff, #impure)
+            && !region_has_meta(m, idx, prod_body);
+          if !ok { none } else {
+            match find_single_push(m, prod_body, slot, idx.use_counts) {
+              #some(pn) -> StreamProdMatch(
+                has: true,
+                arr_init_node:,
+                prod_theta:,
+                prod_body:,
+                prod_arr_slot: slot,
+                prod_push_node: pn,
+                prod_eff:,
+              ),
+              #none -> none,
+            }
+          }
+        }
+      }
+    },
+    _ -> none,
+  }
+}
+
+/// Verifies consumer fold branch [run_br] effects and strict forcing, building [OptThetaStream].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `AnalyzeIdx` for [m].
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [cons_gamma]: Candidate consumer `Gamma` `NodeId`.
+/// - [run_br]: Non-empty `Gamma` branch `RegionId`.
+/// - [mid_arr]: Single-use intermediate array `ValueId`.
+/// - [init_acc]: Initial scalar accumulator `ValueId`.
+/// - [gm]: Matched [GuardMatch].
+/// - [pm]: Matched [StreamProdMatch].
+///
+/// ## Returns
+/// [OptThetaStream] with `has = true` when every check passes, else the absent sentinel.
+local finish_theta_stream_cand(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  caller_func: FuncId,
+  caller_region: RegionId,
+  cons_gamma: NodeId,
+  run_br: RegionId,
+  mid_arr: ValueId,
+  init_acc: ValueId,
+  gm: GuardMatch,
+  pm: StreamProdMatch,
+) -> OptThetaStream {
+  none = OptThetaStream(has: false, val: empty_theta_stream());
+  cons = extract_fold_theta(m, idx.region_orders, run_br, idx.use_counts);
+  if !cons.has { none } else {
+    ex: [NodeId] = [cons.val.theta_node, cons.val.get_node];
+    cons_eff = region_effect(m, idx.func_impure, run_br, #none, ex);
+    eff_ok = !opt_effect_eq(cons_eff, #impure)
+      && !(opt_effect_eq(pm.prod_eff, #mayFailPure) && opt_effect_eq(cons_eff, #mayFailPure));
+    force_ok = opt_effect_eq(pm.prod_eff, #totalPure)
+      || is_strictly_forced_in_region(
+        m,
+        idx.region_orders,
+        cons.val.body,
+        cons.val.elem_val,
+        cons.val.next_acc,
+      );
+    if eff_ok && force_ok {
+      OptThetaStream(
+        has: true,
+        val: ThetaStreamCand(
+          caller_func:,
+          caller_region:,
+          arr_init_node: pm.arr_init_node,
+          prod_theta: pm.prod_theta,
+          prod_body: pm.prod_body,
+          prod_arr_slot: pm.prod_arr_slot,
+          prod_push_node: pm.prod_push_node,
+          mid_arr:,
+          len_node: gm.len_node,
+          guard_cmp_node: gm.guard_cmp_node,
+          cons_gamma:,
+          cons_body: cons.val.body,
+          cons_get_node: cons.val.get_node,
+          cons_elem_val: cons.val.elem_val,
+          cons_acc_param: cons.val.acc_param,
+          cons_next_acc: cons.val.next_acc,
+          cons_init_acc: init_acc,
+          cons_step_skip: cons.val.step_skip,
+        ),
+      )
+    } else { none }
+  }
+}
+
+/// Attempts to match a sound `ThetaStreamToFold` candidate rooted at [cons_gamma].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [order]: Topological schedule of [caller_region].
+/// - [co]: Precomputed `OptCallerOrder`.
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [cons_gamma]: Candidate consumer `Gamma` `NodeId`.
+///
+/// ## Returns
+/// Record with updated `.co` and `.cand` ([OptThetaStream]).
+match_theta_stream_at(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  order: [NodeId],
+  co: OptCallerOrder,
+  caller_func: FuncId,
+  caller_region: RegionId,
+  cons_gamma: NodeId,
+) -> { co: OptCallerOrder, cand: OptThetaStream } {
+  none = OptThetaStream(has: false, val: empty_theta_stream());
+  gnd = m.nodes[cons_gamma] else #outOfBounds -> rf_empty_node();
+  brs = match gnd.kind { #gamma(b) -> rf_region_slice(m, b), _ -> [] };
+  c_ins = rf_node_inputs(m, cons_gamma);
+  if brs.len != 2 || c_ins.len != 4 {
+    .co = co;
+    .cand = none;
+  } else {
+    mid_arr = get_int(c_ins, 1, -1);
+    gm = match_stream_guard(m, idx, caller_region, get_int(c_ins, 0, -1), mid_arr, get_int(c_ins, 2, -1));
+    pm = if gm.has then match_stream_producer(m, idx, caller_region, mid_arr) else empty_stream_prod();
+    if !gm.has || !pm.has {
+      .co = co;
+      .cand = none;
+    } else {
+      b0 = get_int(brs, 0, -1);
+      b1 = get_int(brs, 1, -1);
+      empty_reg = m.regions[b0] else #outOfBounds -> rf_empty_region();
+      ord_chk = intervening_order_ok(co, m, idx.func_impure, order, pm.prod_theta, cons_gamma, pm.prod_eff);
+      pre_ok = !region_has_meta(m, idx, b1)
+        && ord_chk.ok
+        && empty_reg.nodes.len == 0
+        && ints_eq(empty_reg.results, [get_int(empty_reg.params, 2, -1)]);
+      .co = ord_chk.co;
+      .cand = if pre_ok {
+        finish_theta_stream_cand(
+          m,
+          idx,
+          caller_func,
+          caller_region,
+          cons_gamma,
+          b1,
+          mid_arr,
+          get_int(c_ins, 3, -1),
+          gm,
+          pm,
+        )
+      } else { none };
+    }
+  }
+}

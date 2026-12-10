@@ -1,0 +1,63 @@
+//! Multi-worker execution drivers for 2D stencil, 2D wavefront DP, and parallel patch kernels.
+//!
+//! Mirrors: crates/zed-codegen/src/loop_gen_exec_par.rs
+
+import codegen.loop_gen_body.{LoopGenError};
+
+import codegen.loop_gen_emit.{CompiledLoopKernel};
+
+import codegen.loop_gen_ref.{
+  eval_edit_distance_ref,
+  eval_parallel_patch_body_ref,
+  eval_parallel_patch_ref,
+  eval_stencil_2d_ref,
+  eval_wavefront_2d_body_ref,
+};
+
+import codegen.s2_core.bits.{fits_i64};
+
+/// Executes 2D 5-point heat-diffusion stencil using a validated horizontal `[1, 2, 1]` stencil kernel.
+exec_stencil_2d_jit(kernel: CompiledLoopKernel, rows: int, cols: int, init: [int], steps: int) -> #ok([int])
+  | #err(LoopGenError) {
+  match kernel.plan.exec_plan {
+    #unswitched1DStencil(_, _, weights, divisor, _) -> {
+      w0 = weights[0] else #outOfBounds -> 0;
+      w1 = weights[1] else #outOfBounds -> 0;
+      w2 = weights[2] else #outOfBounds -> 0;
+      has_body = match kernel.plan.body { #some(_) -> true, #none -> false };
+      if has_body || w0 != 1 || w1 != 2 || w2 != 1 || divisor != 1 {
+        msg = "exec_stencil_2d_jit requires body-less horizontal weights=[1, 2, 1] and divisor=1";
+        #err(#invalidSpec(msg))
+      } else { eval_stencil_2d_ref(rows, cols, init, steps) }
+    },
+    _ -> #err(#invalidSpec("exec_stencil_2d_jit requires Unswitched1DStencil kernel")),
+  }
+}
+
+/// Executes Levenshtein or body-bound 2D wavefront DP over byte slices [a] and [b].
+exec_edit_distance_jit(kernel: CompiledLoopKernel, a: [int], b: [int]) -> #ok(int) | #err(LoopGenError) {
+  match kernel.plan.exec_plan {
+    #skewed2DWavefront(_, _, _) -> {
+      rows = a.len + 1;
+      cols = b.len + 1;
+      if !fits_i64(rows * cols) { #err(#invalidSpec("Wavefront2D grid dimensions overflow")) } else {
+        match kernel.plan.body {
+          #some(body) -> eval_wavefront_2d_body_ref(body, a, b),
+          #none -> #ok(eval_edit_distance_ref(a, b)),
+        }
+      }
+    },
+    _ -> #err(#invalidSpec("kernel is not Skewed2DWavefront")),
+  }
+}
+
+/// Executes a compiled `ParallelPatchUpdate` kernel deterministically over [input].
+exec_parallel_patch_jit(kernel: CompiledLoopKernel, input: [int]) -> #ok([int]) | #err(LoopGenError) {
+  match kernel.plan.exec_plan {
+    #parallelPatchUpdate(_, _, scale, bias, fov) -> match kernel.plan.body {
+      #some(body) -> eval_parallel_patch_body_ref(body, input),
+      #none -> eval_parallel_patch_ref(input, scale, bias, fov),
+    },
+    _ -> #err(#invalidSpec("kernel is not ParallelPatchUpdate")),
+  }
+}

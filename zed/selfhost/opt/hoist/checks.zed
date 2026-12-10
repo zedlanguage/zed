@@ -1,0 +1,289 @@
+//! Safety, trap-safety, target-region lookup, and input-remapping checks for RVSDG hoisting.
+//!
+//! Mirrors: crates/zed-opt/src/hoist/pass.rs (`check_node_safety`, `find_hoist_target`, `check_trap_safety`,
+//! `remap_inputs_for_target`) split into a dedicated submodule so every `.zed` file remains `<= 500` LOC.
+//!
+//! ## Invariants
+//! - Every safety predicate fails closed (`#secretOrCryptosafe`, `#impureNode`, `#conditionalRegion`,
+//!   `#unsupportedNodeKind`, `#fallibleInZeroTripLoop`, `#loopVariantDependency`).
+//! - Input remapping peels invariant `Theta` parameters until every operand dominates the target region.
+
+import opt.hoist.model.{HoistPlan, HoistRefusalReason, HoistWitness};
+
+import opt.hoist.region.{
+  RegionTree,
+  hoist_empty_region,
+  hoist_empty_value_def,
+  is_fallible_kind,
+  region_dominates,
+  value_def_region,
+};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_edge_fact, zir_node_outputs};
+
+import zir.ir_ops.{NodeKind};
+
+/// Internal classification outcome for evaluating a single `HoistDirective`.
+///
+/// ## Variants
+/// - [#hoisted]: Node was verified and spliced with its `HoistWitness`.
+/// - [#lazyGuarded]: Fallible invariant node kept inside a zero-trip loop under lazy guard.
+/// - [#refused]: Directive rejected fail-closed with its `HoistRefusalReason`.
+type SingleOutcome = #hoisted(HoistWitness) | #lazyGuarded | #refused(HoistRefusalReason);
+
+/// Resolved target ancestor region and crossed `Theta` loop metadata.
+///
+/// ## Fields
+/// - [ok]: `true` when every crossed region up to `target_depth` was a `#thetaBody`.
+/// - [target_region]: Destination dominating `RegionId`.
+/// - [anchor_theta]: Outermost crossed `Theta` `NodeId` before which to splice hoisted nodes.
+/// - [crossed_thetas]: Ordered list of crossed `Theta` `NodeId`s (innermost to outermost).
+/// - [crossed_regions]: Set of crossed `#thetaBody` `RegionId`s.
+struct HoistTargetOut {
+  ok: bool,
+  target_region: int,
+  anchor_theta: int,
+  crossed_thetas: [int],
+  crossed_regions: Map(int, bool),
+}
+
+/// Result of remapping a candidate node's inputs to values dominating `target_region`.
+///
+/// ## Fields
+/// - [ok]: `true` iff every input resolved to a dominating outer value.
+/// - [remapped]: Rewritten input `ValueId` list.
+/// - [remap_count]: Number of inputs rewritten across invariant `Theta` parameters.
+struct RemapInputsOut { ok: bool, remapped: [int], remap_count: int }
+
+/// Updates node [nid] inside [m] while maintaining Perceus `RC=1` ownership.
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [nid]: Target `NodeId`.
+/// - [nd]: Replacement `Node`.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+hoist_set_node(m: ZirModule, nid: int, nd: Node) -> ZirModule = if nid >= 0 && nid < m.nodes.len {
+  empty_ns: [Node] = [];
+  m with { nodes = m.nodes.set(nid, nd) else #outOfBounds -> empty_ns }
+} else { m };
+
+/// Updates region [rid] inside [m] while maintaining Perceus `RC=1` ownership.
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [reg]: Replacement `Region`.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+hoist_set_region(m: ZirModule, rid: int, reg: Region) -> ZirModule = if rid >= 0 && rid < m.regions.len {
+  empty_rs: [Region] = [];
+  m with { regions = m.regions.set(rid, reg) else #outOfBounds -> empty_rs }
+} else { m };
+
+/// Updates the defining `region` of every output value in [out_vids] to [target_region].
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [out_vids]: Output `ValueId` slice of a hoisted node.
+/// - [target_region]: Destination ancestor `RegionId`.
+///
+/// ## Returns
+/// Updated `ZirModule` with output `ValueDef.region` fields synchronized.
+hoist_update_output_regions(m: ZirModule, out_vids: [int], target_region: int) -> ZirModule = loop i {
+  initial .cur = m;
+  while i < out_vids.len;
+  vid = get_int(out_vids, i, -1);
+  if vid >= 0 && vid < cur.values.len {
+    vd = cur.values[vid] else #outOfBounds -> hoist_empty_value_def();
+    empty_vs: [ValueDef] = [];
+    cur' = cur with {
+      values = cur.values.set(vid, vd with { region = target_region }) else #outOfBounds -> empty_vs,
+    };
+  };
+}.cur;
+
+/// Checks purity, `@cryptosafe`/`#secret`, conditional-region, and kind safety for [nid].
+///
+/// ## Params
+/// - [out]: Current `ZirModule`.
+/// - [nid]: Candidate `NodeId`.
+/// - [kind]: Structural `NodeKind` of [nid].
+/// - [from_region]: Enclosing `RegionId`.
+/// - [tree]: Precomputed `RegionTree`.
+/// - [plan]: Hoisting safety `HoistPlan`.
+///
+/// ## Returns
+/// `#okSafety` if safe to inspect further, or a fail-closed `HoistRefusalReason`.
+check_node_safety(
+  out: ZirModule,
+  nid: int,
+  kind: NodeKind,
+  from_region: int,
+  tree: RegionTree,
+  plan: HoistPlan,
+) -> #okSafety | HoistRefusalReason {
+  if plan.secret_nodes.contains(nid) || get_bool(tree.in_crypto, from_region, false) {
+    #secretOrCryptosafe
+  } else {
+    // Check whether any output edge carries a non-pure Effect/MayFail EdgeFact.
+    outs = match zir_node_outputs(out, nid) { #some(xs) -> xs, #none -> [] };
+    out_impure = loop i {
+      initial .imp = false;
+      while i < outs.len && !imp;
+      is_non_pure = match zir_edge_fact(out, get_int(outs, i, -1)) {
+        #some(ef) -> match ef.purity { #pure -> false, _ -> true },
+        #none -> false,
+      };
+      if is_non_pure {
+        imp' = true;
+      };
+    }.imp;
+    is_port = match kind { #portCall(_, _) -> true, _ -> false };
+    is_hoistable_kind = match kind { #constVal(_) -> true, #prim(_) -> true, _ -> false };
+    if is_port || out_impure || plan.impure_nodes.contains(nid) { #impureNode } else if get_bool(
+      tree.in_cond,
+      from_region,
+      false,
+    ) { #conditionalRegion } else if !is_hoistable_kind { #unsupportedNodeKind } else { #okSafety }
+  }
+}
+
+/// Walks upward from [from_region] until loop depth reaches [target_depth], rejecting non-`Theta` regions.
+///
+/// ## Params
+/// - [module]: Current `ZirModule`.
+/// - [from_region]: Starting enclosing `RegionId`.
+/// - [target_depth]: Target loop nesting depth (`< current_depth`).
+/// - [tree]: Precomputed `RegionTree`.
+///
+/// ## Returns
+/// [HoistTargetOut] with `ok = true` iff all crossed regions are `#thetaBody`.
+find_hoist_target(
+  module: ZirModule,
+  from_region: int,
+  target_depth: int,
+  tree: RegionTree,
+) -> HoistTargetOut {
+  walk = loop {
+    initial .cur = from_region;
+    initial .crossed_thetas: [int] = [];
+    initial .crossed_regions: Map(int, bool) = Map();
+    initial .last_anchor = -1;
+    initial .ok = true;
+    while ok && cur >= 0 && get_int(tree.loop_depth, cur, 0) > target_depth;
+    reg = module.regions[cur] else #outOfBounds -> hoist_empty_region();
+    is_theta = match reg.kind { #thetaBody -> true, _ -> false };
+    owner = get_int(tree.owner_node, cur, -1);
+    parent = get_int(tree.parent_region, cur, -1);
+    if !is_theta || owner < 0 || parent < 0 {
+      ok' = false;
+    } else {
+      crossed_regions' = crossed_regions.set(cur, true);
+      crossed_thetas' = crossed_thetas.push(owner);
+      last_anchor' = owner;
+      cur' = parent;
+    };
+  };
+  HoistTargetOut(
+    ok: walk.ok && walk.last_anchor >= 0,
+    target_region: walk.cur,
+    anchor_theta: walk.last_anchor,
+    crossed_thetas: walk.crossed_thetas,
+    crossed_regions: walk.crossed_regions,
+  )
+}
+
+/// Checks trap safety for fallible [kind] when crossing potentially zero-trip `Theta` loops.
+///
+/// ## Params
+/// - [nid]: Candidate `NodeId`.
+/// - [kind]: Structural `NodeKind`.
+/// - [lazy_guarded]: Whether `#loopInvariant` requested lazy-guarded retention.
+/// - [crossed_thetas]: List of crossed `Theta` `NodeId`s.
+/// - [plan]: Safety side tables.
+///
+/// ## Returns
+/// `#okTrap` when hoisting is trap-safe, or `#lazyGuarded` / `#refused(#fallibleInZeroTripLoop)`.
+check_trap_safety(
+  nid: int,
+  kind: NodeKind,
+  lazy_guarded: bool,
+  crossed_thetas: [int],
+  plan: HoistPlan,
+) -> #okTrap | SingleOutcome {
+  fallible = is_fallible_kind(kind) && !plan.discharged_fallible_nodes.contains(nid);
+  if !fallible { #okTrap } else {
+    any_zero_trip = loop i {
+      initial .z = false;
+      while i < crossed_thetas.len && !z;
+      t = get_int(crossed_thetas, i, -1);
+      if !plan.known_non_zero_trip_loops.contains(t) {
+        z' = true;
+      };
+    }.z;
+    if !any_zero_trip { #okTrap } else if lazy_guarded { #lazyGuarded } else {
+      #refused(#fallibleInZeroTripLoop)
+    }
+  }
+}
+
+/// Remaps [orig_inputs] across invariant `Theta` parameters until all inputs dominate [target_region].
+///
+/// ## Params
+/// - [out]: Current `ZirModule`.
+/// - [orig_inputs]: Original node input `ValueId` list.
+/// - [target_region]: Destination ancestor `RegionId`.
+/// - [crossed_regions]: Set of crossed `#thetaBody` `RegionId`s.
+/// - [inv_param_map]: Invariant `Theta` parameter-to-outer-input map.
+/// - [tree]: Precomputed `RegionTree`.
+///
+/// ## Returns
+/// [RemapInputsOut] with `ok = true` iff every input is loop-invariant and dominates [target_region].
+remap_inputs_for_target(
+  out: ZirModule,
+  orig_inputs: [int],
+  target_region: int,
+  crossed_regions: Map(int, bool),
+  inv_param_map: Map(int, int),
+  tree: RegionTree,
+) -> RemapInputsOut {
+  res = loop i {
+    initial .remapped: [int] = [];
+    initial .remap_count = 0;
+    initial .ok = true;
+    while i < orig_inputs.len && ok;
+    inp = get_int(orig_inputs, i, -1);
+    // Peel crossed loop-invariant Theta parameters back to their outer inputs.
+    peeled = loop {
+      initial .cur = inp;
+      initial .valid = true;
+      initial .done = false;
+      while valid && !done;
+      def_r = value_def_region(out, cur);
+      if def_r < 0 {
+        valid' = false;
+      } else if !crossed_regions.contains(def_r) {
+        done' = true;
+      } else if inv_param_map.contains(cur) {
+        cur' = inv_param_map[cur] else #notFound -> -1;
+      } else {
+        valid' = false;
+      };
+    };
+    final_r = if peeled.valid then value_def_region(out, peeled.cur) else -1;
+    if !peeled.valid || final_r < 0 || !region_dominates(final_r, target_region, tree) {
+      ok' = false;
+    } else {
+      if peeled.cur != inp {
+        remap_count' = remap_count + 1;
+      };
+      remapped' = remapped.push(peeled.cur);
+    };
+  };
+  RemapInputsOut(ok: res.ok, remapped: res.remapped, remap_count: res.remap_count)
+}

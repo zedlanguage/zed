@@ -1,0 +1,481 @@
+//! Bounded integer range-pattern expansion and `@cryptosafe` scope guards for switch planning.
+//!
+//! Mirrors: crates/zed-codegen/src/match_plan/range.rs
+
+import codegen.proof_fold_cfg.{push_child_regions_rev};
+
+import codegen.proof_opts.{ModuleOptPlan};
+
+import codegen.s2_core.abi.{SsaVal};
+
+import codegen.s2_core.bits.{fits_i64};
+
+import intern.interner.{SymId};
+
+import zir.interval_set.{decode_test_interval_set_value, test_interval_set_total_len};
+
+import zir.interval_set_ops.{ZirInterval};
+
+import zir.ir.{
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
+
+/// Maximum integer keys expanded from a single range predicate (`256`).
+max_range_expand_width() -> int = 256;
+
+/// Hard upper bound on total expanded keys across a collapsed switch chain (`4096`).
+max_switch_expanded_keys() -> int = 4096;
+
+/// Discriminant classifying integer vs atom-tag switches.
+type SwitchKind = #intSwitch | #atomSwitch;
+
+/// Scrutinee source for a recognized switch chain.
+type ScrutineeSource = #value(ValueId) | #recordField(ValueId, SymId) | #tupleElem(ValueId, int);
+
+/// Returns `true` iff two [ScrutineeSource] values refer to the same scrutinee.
+scrutinee_source_eq(a: ScrutineeSource, b: ScrutineeSource) -> bool = match a {
+  #value(va) -> match b { #value(vb) -> va == vb, _ -> false },
+  #recordField(va, sa) -> match b { #recordField(vb, sb) -> va == vb && sa.raw == sb.raw, _ -> false },
+  #tupleElem(va, ia) -> match b { #tupleElem(vb, ib) -> va == vb && ia == ib, _ -> false },
+};
+
+/// Read-only context for RVSDG `Gamma` switch-chain analysis.
+struct SwitchAnalysisCtx {
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  val_uses: [int],
+  val_map: [SsaVal],
+}
+
+/// Sentinel empty [Node] for bounds-checked arena reads.
+local dummy_nd() -> Node {
+  Node(region: 0, kind: #returnNode, inputs: IdSpan(start: 0, len: 0), outputs: IdSpan(start: 0, len: 0))
+}
+
+/// Returns the producing [NodeId] of [val], or `#none` for region parameters.
+def_node_of(val: ValueDef) -> #none | #some(NodeId) {
+  match val.origin { #nodeOutput(node, _) -> #some(node), #regionParam(_, _) -> #none }
+}
+
+/// Checks if [vid] is an `i64` constant in [zir], returning `(optional_local_node, value)`.
+const_i64_in_region(zir: ZirModule, region: RegionId, vid: ValueId) -> #none
+  | #some((#none | #some(NodeId), int)) {
+  if vid < 0 || vid >= zir.values.len { #none } else {
+    def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+    val = zir.values[vid] else #outOfBounds -> def_v;
+    match def_node_of(val) {
+      #none -> #none,
+      #some(nid) -> {
+        nd = zir.nodes[nid] else #outOfBounds -> dummy_nd();
+        match nd.kind {
+          #constVal(cid) -> match zir_const_val(zir, cid) {
+            #some(cv) -> match cv {
+              #int(k) -> if fits_i64(k) {
+                loc: #none | #some(NodeId) = if val.region == region then #some(nid) else #none;
+                #some((loc, k))
+              } else { #none },
+              _ -> #none,
+            },
+            #none -> #none,
+          },
+          _ -> #none,
+        }
+      },
+    }
+  }
+}
+
+/// Resolves [vid] into a [ScrutineeSource], peeling local `RecordGet`/`TupleGet` projections.
+resolve_scrutinee(zir: ZirModule, region: RegionId, vid: ValueId, is_root: bool, nodes: [NodeId]) -> #none
+  | #some((ScrutineeSource, [NodeId])) {
+  if vid < 0 || vid >= zir.values.len { #none } else {
+    def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+    val = zir.values[vid] else #outOfBounds -> def_v;
+    if val.region != region { #some((#value(vid), nodes)) } else {
+      match def_node_of(val) {
+        #none -> if is_root then #some((#value(vid), nodes)) else #none,
+        #some(nid) -> {
+          nd = zir.nodes[nid] else #outOfBounds -> dummy_nd();
+          ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+          if ins.len == 1 {
+            base = ins[0] else #outOfBounds -> -1;
+            b_val = zir.values[base] else #outOfBounds -> def_v;
+            outer_ok = is_root || b_val.region != region;
+            match nd.kind {
+              #prim(op) -> match op {
+                #recordGet(field) -> if outer_ok {
+                  #some((#recordField(base, field), nodes.push(nid)))
+                } else if is_root { #some((#value(vid), nodes)) } else { #none },
+                #tupleGet(idx) -> if outer_ok {
+                  #some((#tupleElem(base, idx), nodes.push(nid)))
+                } else if is_root { #some((#value(vid), nodes)) } else { #none },
+                _ -> if is_root then #some((#value(vid), nodes)) else #none,
+              },
+              _ -> if is_root then #some((#value(vid), nodes)) else #none,
+            }
+          } else if is_root { #some((#value(vid), nodes)) } else { #none }
+        },
+      }
+    }
+  }
+}
+
+/// Extracted integer comparison half-bound.
+type IntBound = #lower(int) | #upper(int);
+
+/// Extracts `(scrutinee, bound, updated_nodes)` from a comparison node [vid].
+local extract_cmp_bound(
+  ctx: SwitchAnalysisCtx,
+  region: RegionId,
+  vid: ValueId,
+  is_root: bool,
+  nodes: [NodeId],
+) -> #none | #some((ScrutineeSource, IntBound, [NodeId])) {
+  zir = ctx.zir;
+  if vid < 0 || vid >= zir.values.len { #none } else {
+    def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+    val = zir.values[vid] else #outOfBounds -> def_v;
+    if val.region != region { #none } else {
+      match def_node_of(val) {
+        #none -> #none,
+        #some(nid) -> {
+          nd = zir.nodes[nid] else #outOfBounds -> dummy_nd();
+          ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+          match nd.kind {
+            #prim(op) -> if ins.len != 2 { #none } else {
+              i0 = ins[0] else #outOfBounds -> -1;
+              i1 = ins[1] else #outOfBounds -> -1;
+              extract_cmp_sides(ctx, region, nid, op, i0, i1, is_root, nodes)
+            },
+            _ -> #none,
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Checks both operand orientations of a binary comparison predicate.
+local extract_cmp_sides(
+  ctx: SwitchAnalysisCtx,
+  region: RegionId,
+  nid: NodeId,
+  op: PrimOp,
+  i0: ValueId,
+  i1: ValueId,
+  is_root: bool,
+  nodes: [NodeId],
+) -> #none | #some((ScrutineeSource, IntBound, [NodeId])) {
+  zir = ctx.zir;
+  c1 = const_i64_in_region(zir, region, i1);
+  c0 = const_i64_in_region(zir, region, i0);
+  parsed: #none | #some((ValueId, #none | #some(NodeId), IntBound)) = match c1 {
+    #some(p1) -> match c0 {
+      #none -> {
+        (cn, k) = p1;
+        b: #none | #some(IntBound) = match op {
+          #ge -> #some(#lower(k)),
+          #gt -> if fits_i64(k + 1) then #some(#lower(k + 1)) else #none,
+          #le -> #some(#upper(k)),
+          #lt -> if fits_i64(k - 1) then #some(#upper(k - 1)) else #none,
+          _ -> #none,
+        };
+        match b { #some(bv) -> #some((i0, cn, bv)), #none -> #none }
+      },
+      #some(_) -> #none,
+    },
+    #none -> match c0 {
+      #some(p0) -> {
+        (cn, k) = p0;
+        b: #none | #some(IntBound) = match op {
+          #le -> #some(#lower(k)),
+          #lt -> if fits_i64(k + 1) then #some(#lower(k + 1)) else #none,
+          #ge -> #some(#upper(k)),
+          #gt -> if fits_i64(k - 1) then #some(#upper(k - 1)) else #none,
+          _ -> #none,
+        };
+        match b { #some(bv) -> #some((i1, cn, bv)), #none -> #none }
+      },
+      #none -> #none,
+    },
+  };
+  match parsed {
+    #none -> #none,
+    #some(t) -> {
+      (sv, cn, bound) = t;
+      is_i64_v = match ctx.val_map[sv] else #outOfBounds -> #unit { #i64Val(_) -> true, _ -> false };
+      is_int = is_i64_v
+        || match zir_edge_fact(zir, sv) {
+          #some(f) -> match f.ty { #int -> true, _ -> false },
+          #none -> false,
+        };
+      if !is_int { #none } else {
+        n1 = nodes.push(nid);
+        n2 = match cn { #some(c) -> n1.push(c), #none -> n1 };
+        match resolve_scrutinee(zir, region, sv, is_root, n2) {
+          #none -> #none,
+          #some(r) -> {
+            (scrut, n3) = r;
+            #some((scrut, bound, n3))
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Recognizes a bounded integer range predicate `And(lo_cmp, hi_cmp)` and expands compact ranges.
+analyze_range_pred(
+  ctx: SwitchAnalysisCtx,
+  region: RegionId,
+  lhs: ValueId,
+  rhs: ValueId,
+  is_root: bool,
+  nodes: [NodeId],
+) -> #none | #some((ScrutineeSource, [int], [NodeId])) {
+  match extract_cmp_bound(ctx, region, lhs, is_root, nodes) {
+    #none -> #none,
+    #some(r1) -> {
+      (s_lhs, b_lhs, n1) = r1;
+      match extract_cmp_bound(ctx, region, rhs, is_root, n1) {
+        #none -> #none,
+        #some(r2) -> {
+          (s_rhs, b_rhs, n2) = r2;
+          if !scrutinee_source_eq(s_lhs, s_rhs) { #none } else {
+            pair: #none | #some((int, int)) = match b_lhs {
+              #lower(l) -> match b_rhs { #upper(h) -> #some((l, h)), _ -> #none },
+              #upper(h) -> match b_rhs { #lower(l) -> #some((l, h)), _ -> #none },
+            };
+            match pair {
+              #none -> #none,
+              #some(lh) -> {
+                (lo, hi) = lh;
+                width = hi - lo + 1;
+                if lo > hi || width > max_range_expand_width() { #none } else {
+                  keys = loop i {
+                    initial .out: [int] = [];
+                    while i < width;
+                    out' = out.push(lo + i);
+                  }.out;
+                  #some((s_lhs, keys, n2))
+                }
+              },
+            }
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Recognizes a compact static `TestIntervalSet` predicate and expands its keys.
+analyze_interval_set_pred(
+  ctx: SwitchAnalysisCtx,
+  region: RegionId,
+  spec_vid: ValueId,
+  scrut_vid: ValueId,
+  is_root: bool,
+  nodes: [NodeId],
+) -> #none | #some((ScrutineeSource, [int], [NodeId])) {
+  zir = ctx.zir;
+  match decode_test_interval_set_value(zir, spec_vid) {
+    #none -> #none,
+    spec -> {
+      tlen = test_interval_set_total_len(spec);
+      if spec.negated || spec.constant_time || tlen > max_range_expand_width() { #none } else {
+        is_i64_v = match ctx.val_map[scrut_vid] else #outOfBounds -> #unit { #i64Val(_) -> true, _ -> false };
+        is_int = is_i64_v
+          || match zir_edge_fact(zir, scrut_vid) {
+            #some(f) -> match f.ty { #int -> true, _ -> false },
+            #none -> false,
+          };
+        if !is_int { #none } else {
+          def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+          sv = zir.values[spec_vid] else #outOfBounds -> def_v;
+          n1 = if sv.region == region {
+            match def_node_of(sv) { #some(sn) -> nodes.push(sn), #none -> nodes }
+          } else { nodes };
+          match resolve_scrutinee(zir, region, scrut_vid, is_root, n1) {
+            #none -> #none,
+            #some(res) -> {
+              (scrut, n2) = res;
+              def_iv = ZirInterval(lo: 0, hi: 0);
+              keys = loop i {
+                initial .out: [int] = [];
+                while i < spec.intervals.len;
+                iv = spec.intervals[i] else #outOfBounds -> def_iv;
+                w = iv.hi - iv.lo + 1;
+                out' = loop j {
+                  initial .acc = out;
+                  while j < w;
+                  acc' = acc.push(iv.lo + j);
+                }.acc;
+              }.out;
+              #some((scrut, keys, n2))
+            },
+          }
+        }
+      }
+    },
+  }
+}
+
+/// Scans region tree rooted at [start_rid] for [target_rid] and `@cryptosafe` markers.
+local scan_region_for_crypto(
+  zir: ZirModule,
+  start_rid: RegionId,
+  target_rid: RegionId,
+  crypto_nodes: int ->? bool,
+) -> (bool, bool) {
+  empty_r: [RegionId] = [];
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  st = loop {
+    initial stk: [RegionId] = [start_rid];
+    initial seen: int ->? bool = Map();
+    initial .found = false;
+    initial .has_c = false;
+    while stk.len > 0 && !(found && has_c);
+    (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
+    if seen.contains(rid) || rid < 0 || rid >= zir.regions.len {
+      stk' = rest;
+    } else {
+      seen' = seen.set(rid, true);
+      f_now = found || rid == target_rid;
+      reg = zir.regions[rid] else #outOfBounds -> def_reg;
+      ns = loop i {
+        initial .c = has_c;
+        initial .s = rest;
+        while i < reg.nodes.len;
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        nd = zir.nodes[nid] else #outOfBounds -> dummy_nd();
+        is_full = match nd.kind { #parBool(_, full_scan, _) -> full_scan, _ -> false };
+        if crypto_nodes.contains(nid) || is_full {
+          c' = true;
+        };
+        s' = push_child_regions_rev(zir, nd.kind, s);
+      };
+      found' = f_now;
+      has_c' = ns.c;
+      stk' = ns.s;
+    };
+  };
+  (st.found, st.has_c)
+}
+
+/// Returns `true` when [root_rid]'s enclosing function carries any `@cryptosafe` marker.
+is_cryptosafe_switch_scope(zir: ZirModule, root_rid: RegionId) -> bool {
+  theta_crypto = loop i {
+    initial .hit = false;
+    while i < zir.theta_plans.len && !hit;
+    has_pad = match zir.theta_plans[i] {
+      #outOfBounds -> false,
+      tp -> match tp.key_only_split.cryptosafe_padded_bound { #some(_) -> true, #none -> false },
+    };
+    if has_pad {
+      hit' = true;
+    };
+  }.hit;
+  if theta_crypto { true } else {
+    c_nodes = loop i {
+      initial .m: int ->? bool = Map();
+      while i < zir.par_fork_plans.len;
+      m' = match zir.par_fork_plans[i] {
+        #outOfBounds -> m,
+        p -> if p.cryptosafe then m.set(p.node, true) else m,
+      };
+    }.m;
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    is_fn = (zir.regions[root_rid] else #outOfBounds -> def_reg).kind == #function;
+    if is_fn {
+      (_, hc) = scan_region_for_crypto(zir, root_rid, root_rid, c_nodes);
+      hc
+    } else {
+      loop fi {
+        initial .done = false;
+        initial .res = false;
+        while fi < zir.funcs.len && !done;
+        body = match zir.funcs[fi] { #outOfBounds -> -1, f -> f.body };
+        (fnd, hc) = scan_region_for_crypto(zir, body, root_rid, c_nodes);
+        if fnd {
+          done' = true;
+          res' = hc;
+        };
+      }.res
+    }
+  }
+}
+
+/// Unwraps a 2-way `Gamma` returning constant `false`/`true` (unconditional `CloseGuard`).
+unwrap_close_guard(ctx: SwitchAnalysisCtx, branches: IdSpan, tag_p: ValueId) -> #none | #some(ValueId) {
+  match zir_region_pool_slice(ctx.zir, branches) {
+    #none -> #none,
+    #some(brs) -> if brs.len == 2
+      && region_is_const_bool(ctx.zir, ctx.rc, brs[0] else #outOfBounds -> -1, false)
+      && region_is_const_bool(ctx.zir, ctx.rc, brs[1] else #outOfBounds -> -1, true) { #some(tag_p) } else {
+      #none
+    },
+  }
+}
+
+/// Checks if [rid] is a pure 0-param region yielding constant boolean [want].
+local region_is_const_bool(zir: ZirModule, rc: ModuleRcPlan, rid: RegionId, want: bool) -> bool {
+  if rid < 0 || rid >= zir.regions.len { false } else {
+    match rc_plan_region(rc, rid) {
+      #none -> false,
+      #some(rplan) -> {
+        def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+        reg = zir.regions[rid] else #outOfBounds -> def_reg;
+        if reg.params.len != 0 || reg.results.len != 1 { false } else {
+          res_v = reg.results[0] else #outOfBounds -> -1;
+          def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+          val = zir.values[res_v] else #outOfBounds -> def_v;
+          res_ok = match def_node_of(val) {
+            #none -> false,
+            #some(dn) -> match (zir.nodes[dn] else #outOfBounds -> dummy_nd()).kind {
+              #constVal(cid) -> match zir_const_val(zir, cid) {
+                #some(cv) -> match cv { #bool(b) -> b == want, _ -> false },
+                #none -> false,
+              },
+              _ -> false,
+            },
+          };
+          res_ok && ops_all_local(zir, rid, rplan.entry_ops) && ops_all_local(zir, rid, rplan.exit_ops)
+        }
+      },
+    }
+  }
+}
+
+/// Checks that every `RcOp` in [ops] touches only values defined in [rid].
+local ops_all_local(zir: ZirModule, rid: RegionId, ops: [RcOp]) -> bool {
+  def_op: RcOp = #dup(0);
+  def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+  loop i {
+    initial .ok = true;
+    while i < ops.len && ok;
+    op = ops[i] else #outOfBounds -> def_op;
+    is_loc = match op {
+      #dup(v) -> (zir.values[v] else #outOfBounds -> def_v).region == rid,
+      #drop(v) -> (zir.values[v] else #outOfBounds -> def_v).region == rid,
+      _ -> false,
+    };
+    if !is_loc {
+      ok' = false;
+    };
+  }.ok
+}

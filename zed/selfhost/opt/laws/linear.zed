@@ -1,0 +1,402 @@
+//! Exact Farkas `LinearWitness` builders, injectivity-cert composition, and Law 23 port checks.
+//!
+//! Mirrors: crates/zed-opt/src/laws/linear.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed: [compose_certs]
+//! with canonical BLAKE3 `hash_cert_canonical`, 3-opcode Farkas witnesses ([prove_nonzero_int],
+//! [prove_distinct_ints], [prove_in_half_open_range]), `O(1)` [law_may_apply] dispatch over all 28 laws, and
+//! value-sound port commutation + keypath disjointness checks.
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner, SymId};
+
+import opt.laws.index.{ModuleIndex, idx_const_of, idx_keypath_of, idx_producer};
+
+import opt.laws.op_mask.{
+  Join3Flags,
+  const_val_eq,
+  decode_join3_flags,
+  node_inputs_arr,
+  op_mask_atom,
+  op_mask_coll_len,
+  op_mask_discard,
+  op_mask_else_handle,
+  op_mask_gamma,
+  op_mask_group,
+  op_mask_join,
+  op_mask_lookup,
+  op_mask_port_call,
+  op_mask_prefix_scan,
+  op_mask_reindex,
+  op_mask_seq_sort,
+  op_mask_theta,
+  op_mask_union,
+  policy_assert_empty,
+  policy_drop,
+  policy_keep,
+};
+
+import opt.laws.types.{LawConfig, PortCommutativity, law_config_port_policy};
+
+import span.types.{span_eq};
+
+import verify.cert.{AlgebraLawId, LinearWitness, OptLinearWitness};
+
+import verify.linear.{FarkasCert, LinearIneq, LinearProblem, LinearTerm, VarDomain, farkas_step_add_scaled};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{KeyStep, OriginDescriptor};
+
+import zir.remap.{
+  OptInjectivityCert,
+  ZirEdgeInvertibility,
+  ZirInjectivityCert,
+  zir_injectivity_catalog_version,
+};
+
+import zir.remap_hash.{hash_cert_canonical};
+
+/// Re-exports `policy_drop()` (`0`) matching `linear::POLICY_DROP`.
+linear_policy_drop() -> int = policy_drop();
+
+/// Re-exports `policy_keep()` (`1`) matching `linear::POLICY_KEEP`.
+linear_policy_keep() -> int = policy_keep();
+
+/// Re-exports `policy_assert_empty()` (`2`) matching `linear::POLICY_ASSERT_EMPTY`.
+linear_policy_assert_empty() -> int = policy_assert_empty();
+
+/// Decodes `Join3` packed flags from [raw] matching `linear::decode_join3_flags`.
+///
+/// ## Params
+/// - [raw]: Packed flag integer.
+///
+/// ## Returns
+/// Decoded `Join3Flags`.
+linear_decode_join3_flags(raw: int) -> Join3Flags = decode_join3_flags(raw);
+
+/// Combines two `ZirEdgeInvertibility` tiers for sequential composition `r2 ∘ r1`.
+local compose_invertibility(
+  a: ZirEdgeInvertibility,
+  b: ZirEdgeInvertibility,
+) -> ZirEdgeInvertibility = match (a, b) {
+  (#bijective, #bijective) -> #bijective,
+  (#bijective, #injective) -> #injective,
+  (#injective, #bijective) -> #injective,
+  (#injective, #injective) -> #injective,
+  _ -> #backlinked,
+};
+
+/// Composes two verified `ZirInjectivityCert` witnesses for `r2 ∘ r1` and computes its canonical digest.
+///
+/// Mirrors `linear.rs::compose_certs`, composing integer affine slopes/offsets analytically (`s2 * s1`,
+/// `s2 * o1 + o2`) and nesting non-affine pairs as composite `sub_witnesses`.
+///
+/// ## Params
+/// - [c1]: Optional inner remap certificate.
+/// - [c2]: Optional outer remap certificate.
+/// - [it]: `StringInterner` used by `hash_cert_canonical`.
+///
+/// ## Returns
+/// `#some(composed_cert)` when both inputs are present, else `#none`.
+compose_certs(
+  c1: OptInjectivityCert,
+  c2: OptInjectivityCert,
+  it: StringInterner,
+) -> OptInjectivityCert = match (c1, c2) {
+  (#some(a), #some(b)) -> {
+    (entry, detail, subs) = match (a.detail, b.detail) {
+      (#monotoneIntAffine(s1, o1), #monotoneIntAffine(s2, o2)) -> (
+        #strictMonotone,
+        #monotoneIntAffine(s2 * s1, s2 * o1 + o2),
+        [],
+      ),
+      _ -> (b.entry, b.detail, [a, b]),
+    };
+    raw = ZirInjectivityCert(
+      catalog_version: zir_injectivity_catalog_version(),
+      entry:,
+      invertibility: compose_invertibility(a.invertibility, b.invertibility),
+      requires_collision_atom: a.requires_collision_atom || b.requires_collision_atom,
+      digest: digest_zero(),
+      detail:,
+      sub_witnesses: subs,
+    );
+    #some(raw with { digest = hash_cert_canonical(raw, it) })
+  },
+  _ -> #none,
+};
+
+/// Builds a 3-step `FarkasCert` combining `#premise(0)` and `#negatedGoal` with weights `(1, 1)`.
+local single_combine_witness(
+  domains: [VarDomain],
+  premises: [LinearIneq],
+  goal: LinearIneq,
+) -> LinearWitness {
+  cert = FarkasCert(steps: [#premise(0), #negatedGoal, farkas_step_add_scaled(1, 0, 1, 1)]);
+  LinearWitness(problem: LinearProblem(domains:, premises:, goal: #some(goal)), cert:)
+}
+
+/// Builds an exact Farkas `LinearWitness` proving `val != 0`.
+///
+/// ## Params
+/// - [val]: Exact integer witness value.
+///
+/// ## Returns
+/// `#some(witness)` when `val != 0`, else `#none`.
+prove_nonzero_int(val: int) -> OptLinearWitness = if val == 0 { #none } else {
+  coeff = if val > 0 then -1 else 1;
+  prem_bound = if val > 0 then 0 - val else val;
+  premise = LinearIneq(terms: [LinearTerm(var: 0, coeff:)], bound: prem_bound);
+  goal = LinearIneq(terms: [LinearTerm(var: 0, coeff:)], bound: -1);
+  #some(single_combine_witness([#intDom], [premise], goal))
+};
+
+/// Builds an exact Farkas `LinearWitness` proving `k1 != k2` over two integer variables.
+///
+/// ## Params
+/// - [k1]: First exact integer key.
+/// - [k2]: Second exact integer key.
+///
+/// ## Returns
+/// `#some(witness)` when `k1 != k2`, else `#none`.
+prove_distinct_ints(k1: int, k2: int) -> OptLinearWitness = if k1 == k2 { #none } else {
+  diff = k1 - k2;
+  c0 = if diff > 0 then -1 else 1;
+  c1 = if diff > 0 then 1 else -1;
+  prem_bound = if diff > 0 then 0 - diff else diff;
+  terms = [LinearTerm(var: 0, coeff: c0), LinearTerm(var: 1, coeff: c1)];
+  premise = LinearIneq(terms:, bound: prem_bound);
+  goal = LinearIneq(terms:, bound: -1);
+  #some(single_combine_witness([#intDom, #intDom], [premise], goal))
+};
+
+/// Builds an exact Farkas `LinearWitness` proving `lo <= k < hi`.
+///
+/// ## Params
+/// - [k]: Integer index.
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Exclusive upper bound.
+///
+/// ## Returns
+/// `#some(witness)` when `lo <= k && k < hi`, else `#none`.
+prove_in_half_open_range(k: int, lo: int, hi: int) -> OptLinearWitness = if k < lo || k >= hi { #none } else {
+  p0 = LinearIneq(terms: [LinearTerm(var: 0, coeff: 1)], bound: k);
+  p1 = LinearIneq(terms: [LinearTerm(var: 0, coeff: -1)], bound: 0 - lo);
+  goal = LinearIneq(terms: [LinearTerm(var: 0, coeff: 1)], bound: hi - 1);
+  #some(single_combine_witness([#intDom], [p0, p1], goal))
+};
+
+/// `O(1)` op-presence fast-skip determining whether [law_id] has any candidate ops in [idx].
+///
+/// Mirrors `linear.rs::law_may_apply` across all 28 laws.
+///
+/// ## Params
+/// - [law_id]: Target `AlgebraLawId`.
+/// - [idx]: Precomputed `ModuleIndex`.
+///
+/// ## Returns
+/// `true` iff candidate nodes for [law_id] may exist in the module.
+law_may_apply(law_id: AlgebraLawId, idx: ModuleIndex) -> bool {
+  m = idx.op_mask;
+  match law_id {
+    #identityReindex -> bitAnd(m, op_mask_reindex()) != 0,
+    #reindexFusion -> bitAnd(m, op_mask_reindex()) != 0,
+    #famReindexFusion -> bitAnd(m, op_mask_reindex()) != 0,
+    #genKeyOnlySplit -> bitAnd(m, op_mask_reindex()) != 0,
+    #discardIdentityFusion -> bitAnd(m, op_mask_discard()) != 0,
+    #discardFamFusion -> bitAnd(m, op_mask_discard()) != 0,
+    #discardReindexCommutation -> bitAnd(m, op_mask_discard()) != 0,
+    #predicatePushdown -> bitAnd(m, op_mask_discard()) != 0,
+    #disjointUnionDistribution -> bitAnd(m, bitOr(op_mask_reindex(), op_mask_discard())) != 0,
+    #emptyFold -> bitAnd(m, op_mask_prefix_scan()) != 0,
+    #mapReduceFusion -> bitAnd(m, op_mask_prefix_scan()) != 0,
+    #genUnfoldingPeel -> bitAnd(m, op_mask_prefix_scan()) != 0,
+    #orderReversalDualFold -> bitAnd(m, op_mask_prefix_scan()) != 0,
+    #foldDisjointUnion -> bitAnd(m, op_mask_gamma()) != 0
+      && bitAnd(m, op_mask_theta()) != 0
+      && bitAnd(m, op_mask_union()) != 0,
+    #singletonFold -> bitAnd(m, bitOr(op_mask_prefix_scan(), op_mask_theta())) != 0,
+    #fixUnfolding -> bitAnd(m, op_mask_theta()) != 0,
+    #fixFusion -> bitAnd(m, op_mask_theta()) != 0,
+    #elseRecovery -> bitAnd(m, op_mask_else_handle()) != 0,
+    #conditionalCommuting -> bitAnd(m, op_mask_gamma()) != 0,
+    #emptySingletonFam -> bitAnd(m, bitOr(op_mask_lookup(), bitOr(op_mask_coll_len(), op_mask_union()))) != 0,
+    #joinEquivalence -> bitAnd(m, op_mask_join()) != 0,
+    #portCommutationBarrier -> bitAnd(m, op_mask_port_call()) != 0,
+    #lookupThroughFam -> bitAnd(m, op_mask_lookup()) != 0,
+    #lookupThroughGroup -> bitAnd(m, op_mask_lookup()) != 0 && bitAnd(m, op_mask_group()) != 0,
+    #orderPreservingReindex -> bitAnd(m, op_mask_seq_sort()) != 0,
+    #rankPassBijection -> bitAnd(m, bitOr(op_mask_seq_sort(), op_mask_reindex())) != 0,
+    #failureBubbling -> bitAnd(m, op_mask_atom()) != 0,
+    #deadPruning -> true,
+  }
+}
+
+/// Extracts a constant integer key from payload operand `inputs[1]` of `#portCall` [nid].
+///
+/// Accepts either a direct `#constVal(#int)` payload or a `#tupleMake(#constVal(#int), ...)` payload.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [nid]: `#portCall` `NodeId`.
+///
+/// ## Returns
+/// `#some(int_key)` or `#none`.
+port_const_int_key(m: ZirModule, idx: ModuleIndex, nid: int) -> #none | #some(int) {
+  ins = node_inputs_arr(m, nid);
+  if ins.len < 2 { #none } else {
+    payload = get_int(ins, 1, -1);
+    match idx_const_of(idx, m, payload) {
+      #some(#int(v)) -> #some(v),
+      _ -> {
+        prod = idx_producer(idx, payload);
+        if prod < 0 || prod >= m.nodes.len { #none } else {
+          nd = m.nodes[prod] else #outOfBounds -> default_node();
+          match nd.kind {
+            #prim(#tupleMake) -> {
+              tins = node_inputs_arr(m, prod);
+              if tins.len == 0 { #none } else {
+                match idx_const_of(idx, m, get_int(tins, 0, -1)) { #some(#int(v0)) -> #some(v0), _ -> #none }
+              }
+            },
+            _ -> #none,
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Tests structural equality of two `OriginDescriptor` records.
+local origin_descriptor_eq(a: OriginDescriptor, b: OriginDescriptor) -> bool {
+  lbl_ok = match (a.label, b.label) {
+    (#none, #none) -> true,
+    (#some(sa), #some(sb)) -> sa.raw == sb.raw,
+    _ -> false,
+  };
+  lbl_ok && span_eq(a.span, b.span)
+}
+
+/// Returns `true` iff the two `#portCall` nodes [n1] and [n2] touch statically disjoint keypaths.
+local port_keypaths_disjoint(m: ZirModule, idx: ModuleIndex, n1: int, n2: int) -> bool {
+  ins1 = node_inputs_arr(m, n1);
+  ins2 = node_inputs_arr(m, n2);
+  if ins1.len < 2 || ins2.len < 2 { false } else {
+    match (idx_keypath_of(idx, m, get_int(ins1, 1, -1)), idx_keypath_of(idx, m, get_int(ins2, 1, -1))) {
+      (#some(k1), #some(k2)) -> {
+        same_root = match (k1.source, k2.source) {
+          (#none, #none) -> origin_descriptor_eq(k1.origin, k2.origin),
+          (#some(s1), #some(s2)) -> s1 == s2 && k1.transform is #preserve && k2.transform is #preserve,
+          _ -> false,
+        };
+        if !same_root { false } else {
+          steps1 = k1.keypath.steps;
+          steps2 = k2.keypath.steps;
+          lim = if steps1.len < steps2.len then steps1.len else steps2.len;
+          loop i {
+            initial .disjoint = false;
+            initial done = false;
+            while i < lim && !done;
+            s1: KeyStep = steps1[i] else #outOfBounds -> #rank(0);
+            s2: KeyStep = steps2[i] else #outOfBounds -> #rank(0);
+            match (s1, s2) {
+              (#field(f1), #field(f2)) -> if f1.raw != f2.raw {
+                disjoint' = true;
+                done' = true;
+              },
+              (#rank(r1), #rank(r2)) -> if r1 != r2 {
+                disjoint' = true;
+                done' = true;
+              },
+              (#constKey(c1), #constKey(c2)) -> if !const_val_eq(c1, c2) {
+                disjoint' = true;
+                done' = true;
+              },
+              (#dynamicKey(v1), #dynamicKey(v2)) -> if v1 != v2 {
+                match (idx_const_of(idx, m, v1), idx_const_of(idx, m, v2)) {
+                  (#some(cv1), #some(cv2)) -> if !const_val_eq(cv1, cv2) {
+                    disjoint' = true;
+                    done' = true;
+                  },
+                  _ -> {
+                    done' = true;
+                  },
+                };
+              },
+              _ -> {
+                done' = true;
+              },
+            };
+          }.disjoint
+        }
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Checks whether two `#portCall` nodes `(n1, p1)` and `(n2, p2)` may commute under Law 23.
+///
+/// Mirrors `linear.rs::check_port_commutation`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [n1]: First `#portCall` `NodeId`.
+/// - [p1]: First port `SymId`.
+/// - [n2]: Second `#portCall` `NodeId`.
+/// - [p2]: Second port `SymId`.
+/// - [in_theta]: `true` when both calls sit inside a `#thetaBody` loop.
+///
+/// ## Returns
+/// Triple `(allowed, policy, linear_witness)`.
+check_port_commutation(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  n1: int,
+  p1: SymId,
+  n2: int,
+  p2: SymId,
+  in_theta: bool,
+) -> (bool, PortCommutativity, OptLinearWitness) {
+  pol1 = law_config_port_policy(config, p1);
+  pol2 = law_config_port_policy(config, p2);
+  if p1.raw != p2.raw {
+    match (pol1, pol2) {
+      (#all, #all) -> (true, #all, #none),
+      (#all, #interchangeable) -> if !in_theta { (true, #interchangeable, #none) } else {
+        (false, #none, #none)
+      },
+      (#interchangeable, #all) -> if !in_theta { (true, #interchangeable, #none) } else {
+        (false, #none, #none)
+      },
+      (#interchangeable, #interchangeable) -> if !in_theta { (true, #interchangeable, #none) } else {
+        (false, #none, #none)
+      },
+      _ -> (false, #none, #none),
+    }
+  } else {
+    match pol1 {
+      #all -> (true, #all, #none),
+      #interchangeable -> if !in_theta then (true, #interchangeable, #none) else (false, #none, #none),
+      #distinctKeys -> match (port_const_int_key(m, idx, n1), port_const_int_key(m, idx, n2)) {
+        (#some(k1), #some(k2)) -> match prove_distinct_ints(k1, k2) {
+          #some(lw) -> (true, #distinctKeys, #some(lw)),
+          #none -> (false, #none, #none),
+        },
+        _ -> (false, #none, #none),
+      },
+      #keypath -> if port_keypaths_disjoint(m, idx, n1, n2) { (true, #keypath, #none) } else {
+        (false, #none, #none)
+      },
+      #none -> (false, #none, #none),
+    }
+  }
+}

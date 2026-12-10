@@ -1,0 +1,376 @@
+//! Host interfaces, static data layout, and Wasm32 command/standalone module emission.
+//!
+//! Mirrors: crates/zed-codegen/src/wasm/module.rs
+
+import codegen.s3_core.abi.{AtomTable};
+
+import codegen.s3_core.wasm_wat.{
+  wat_template_argv,
+  wat_template_core,
+  wat_template_f32,
+  wat_template_simd,
+  wat_template_wasi,
+};
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_region_at};
+
+import codegen.wasm.lower.{wasm_emit_func};
+
+import codegen.wasm.simd.{WasmHost, WasmLowerError, wasm_simd_kernel, wf_atom_word, wf_val_ty};
+
+import intern.interner.{StringInterner, interner_get};
+
+import num.error.{int_dec_str};
+
+import zir.facts.{ZirType};
+
+import zir.intrinsics_tiers.{IntrinsicTag};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+import zir.rc_model.{ModuleRcPlan};
+
+/// Formats one bounded hex nibble (`0..=15`) as lowercase ASCII (`"0".."f"`).
+///
+/// ## Params
+/// - [n]: Nibble in `0..=15`.
+///
+/// ## Returns
+/// Single-character lowercase hex string.
+local hex_nib(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
+
+/// Formats one byte (`0..=255`) as a 2-digit lowercase hex escape `"\\xx"`.
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// Three-character WAT data escape `"\\xx"`.
+local wat_escape_byte(b: int) -> Utf8String {
+  clamped = bitAnd(b, 255);
+  hi = bitAnd(shr(clamped, 4), 15);
+  lo = bitAnd(clamped, 15);
+  if hi >= 0 && hi <= 15 && lo >= 0 && lo <= 15 { "\\" ++ hex_nib(hi) ++ hex_nib(lo) } else { "\\00" }
+}
+
+/// Validates entry function signature returning `(result_vid, is_cli_main_args)`.
+///
+/// ## Params
+/// - [z]: ZIR module.
+/// - [entry]: Entry function ID.
+///
+/// ## Returns
+/// `#ok((ret_vid, is_cli))` or `#err(WasmLowerError)`.
+local entry_signature(z: ZirModule, entry: FuncId) -> #ok((ValueId, bool)) | #err(WasmLowerError) {
+  body = s3_region_at(z, s3_func_at(z, entry).body);
+  if body.results.len != 1 { #err(#invalid("expected one entry result")) } else {
+    ret = body.results[0] else #outOfBounds -> 0;
+    if body.params.len == 0 { #ok((ret, false)) } else if body.params.len == 1 {
+      p0 = body.params[0] else #outOfBounds -> 0;
+      pt = wf_val_ty(z, p0);
+      is_rec = match pt { #record(_) -> true, #unknown -> true, _ -> false };
+      if is_rec then #ok((ret, true)) else #err(#invalid("entry must be main() or main(m: MainArgs)"))
+    } else { #err(#invalid("entry must be main() or main(m: MainArgs)")) }
+  }
+}
+
+/// Emits WASI or standalone host imports.
+///
+/// ## Params
+/// - [host]: Target [WasmHost].
+/// - [cli]: Whether entry takes `MainArgs`.
+/// - [ports]: Whether module performs `PortCall`s.
+///
+/// ## Returns
+/// WAT import section text.
+local emit_imports(host: WasmHost, cli: bool, ports: bool) -> Utf8String {
+  if host == #wasi {
+    s1 = "(import \"wasi_snapshot_preview1\" \"fd_write\" "
+      ++ "(func $fd_write (param i32 i32 i32 i32) (result i32)))\n"
+      ++ "(import \"wasi_snapshot_preview1\" \"proc_exit\" (func $exit (param i32)))\n";
+    if cli {
+      s1
+        ++ "(import \"wasi_snapshot_preview1\" \"args_get\" "
+        ++ "(func $args_get (param i32 i32) (result i32)))\n"
+        ++ "(import \"wasi_snapshot_preview1\" \"args_sizes_get\" "
+        ++ "(func $args_sizes_get (param i32 i32) (result i32)))\n"
+    } else { s1 }
+  } else if ports { "(import \"zed\" \"write\" (func $write (param i32 i32 i32)))\n" } else { "" }
+}
+
+/// Emits `(memory ...)`, `$heap`, built-in error atom globals, and static `(data ...)` segment.
+///
+/// ## Params
+/// - [data]: Static data bytes (`0..=255`).
+/// - [atoms]: Built-in failure atom table.
+///
+/// ## Returns
+/// `#ok((wat_text, heap_start))` or `#err(WasmLowerError)`.
+local emit_memory(data: [int], atoms: AtomTable) -> #ok((Utf8String, int)) | #err(WasmLowerError) {
+  raw_end = 64 + data.len;
+  rem = raw_end mod 16;
+  start = if rem == 0 then raw_end else raw_end + (16 - rem);
+  pages = (start + 65535) div 65536;
+  if pages > 65535 { #err(#invalid("static data exceeds memory32")) } else {
+    g_specs = [
+      ("bounds", atoms.out_of_bounds),
+      ("zero", atoms.div_by_zero),
+      ("type_error", atoms.type_mismatch),
+      ("invalid", atoms.invalid),
+      ("not_finite", atoms.not_finite),
+    ];
+    h0 = "(memory (export \"memory\") "
+      ++ int_dec_str(pages)
+      ++ ")\n(global $heap (mut i64) (i64.const "
+      ++ int_dec_str(start)
+      ++ "))\n";
+    h1 = loop i {
+      initial .s = h0;
+      while i < g_specs.len;
+      pair = g_specs[i] else #outOfBounds -> ("", 0);
+      (sym, id) = pair;
+      s' = s ++ "(global $" ++ sym ++ " i64 (i64.const " ++ int_dec_str(wf_atom_word(id)) ++ "))\n";
+    }.s;
+    h2 = if data.len == 0 { h1 } else {
+      body = loop i {
+        initial .s = h1 ++ "(data (i32.const 64) \"";
+        while i < data.len;
+        s' = s ++ wat_escape_byte(data[i] else #outOfBounds -> 0);
+      }.s;
+      body ++ "\")\n"
+    };
+    #ok((h2, start))
+  }
+}
+
+/// Emits the `$main_args` constructor function when entry takes `MainArgs`.
+///
+/// ## Params
+/// - [names]: Symbol interner.
+/// - [host]: Target [WasmHost].
+///
+/// ## Returns
+/// WAT `$main_args` function text.
+local emit_main_args(names: StringInterner, host: WasmHost) -> Utf8String {
+  fnames = ["args", "env", "stderr", "stdin", "stdout"];
+  fields = loop i {
+    initial .out: [(Utf8String, int)] = [];
+    while i < fnames.len;
+    nm = fnames[i] else #outOfBounds -> "";
+    out' = match interner_get(names, nm) { #none -> out, sym -> out.push((nm, sym.raw)) };
+  }.out;
+  head = "(func $main_args (result i64) (local $r i64) i32.const "
+    ++ int_dec_str(fields.len * 2)
+    ++ " i32.const 8 i64.const 9 call $seq local.set $r\n";
+  body = loop i {
+    initial .s = head;
+    while i < fields.len;
+    fp = fields[i] else #outOfBounds -> ("", 0);
+    (nm, sym_raw) = fp;
+    l1 = "local.get $r i32.const "
+      ++ int_dec_str(2 * i)
+      ++ " call $slot i64.const "
+      ++ int_dec_str(wf_atom_word(sym_raw))
+      ++ " i64.store\n";
+    val_expr = if nm == "args" && host == #wasi { "call $argv" } else if nm == "env" {
+      "i32.const 0 i32.const 8 i64.const 13 call $seq"
+    } else { "i32.const 0 i32.const 8 i64.const 7 call $seq" };
+    l2 = "local.get $r i32.const " ++ int_dec_str(2 * i + 1) ++ " call $slot " ++ val_expr ++ " i64.store\n";
+    s' = s ++ l1 ++ l2;
+  }.s;
+  body ++ "local.get $r)\n"
+}
+
+/// Emits the exported `main` ABI wrapper matching Rust `wasm::module::export`.
+///
+/// ## Params
+/// - [ty]: Entry return [ZirType].
+///
+/// ## Returns
+/// `#ok(wat_text)` or `#err(WasmLowerError)`.
+local emit_export(ty: ZirType) -> #ok(Utf8String) | #err(WasmLowerError) {
+  spec: #none | #some((Utf8String, Utf8String)) = match ty {
+    #int -> #some(("i64", "call $integer")),
+    #bool -> #some(("i32", "call $truth")),
+    #f32 -> #some(("f32", "call $as32")),
+    #f64 -> #some(("f64", "call $as64")),
+    #unit -> #some(("", "drop")),
+    (#str | #bytes) -> #some(
+      (
+        "i64",
+        "local.tee $v call $len i64.extend_i32_u i64.const 32 i64.shl "
+          ++ "local.get $v call $data i64.extend_i32_u i64.or",
+      ),
+    ),
+    #unknown -> #some(("i64", "call $integer")),
+    (#atomAny | #atomSym(_)) -> #some(("i32", "call $atom_tag i64.const 4 i64.shr_u i32.wrap_i64")),
+    (#union(_) | #array(_) | #tuple(_) | #record(_)) -> #some(("i64", "")),
+    _ -> #none,
+  };
+  match spec {
+    #none -> #err(#invalid("entry result ABI unavailable")),
+    #some(pair) -> {
+      (wasm_ty, unpack) = pair;
+      #ok("(func (export \"main\") (result " ++ wasm_ty ++ ") (local $v i64) call $entry " ++ unpack ++ ")\n")
+    },
+  }
+}
+
+/// Emits the WASI `_start` command entrypoint matching Rust `wasm::module::command`.
+///
+/// ## Params
+/// - [cli]: Whether entry takes `MainArgs`.
+/// - [ty]: Entry return [ZirType].
+///
+/// ## Returns
+/// `#ok(wat_text)` or `#err(WasmLowerError)`.
+local emit_command(cli: bool, ty: ZirType) -> #ok(Utf8String) | #err(WasmLowerError) {
+  head = "(func (export \"_start\") (local $v i64) call $entry local.set $v\n";
+  if cli {
+    body = "local.get $v call $is_atom if i32.const 1 call $exit return end\n"
+      ++ "local.get $v call $tag i32.const 4 i32.eq if return end\n"
+      ++ "local.get $v call $integer i32.wrap_i64 call $exit";
+    #ok(head ++ body ++ ")\n")
+  } else {
+    body_opt: #none | #some(Utf8String) = match ty {
+      (#int | #unknown) -> #some("local.get $v call $integer call $print_int"),
+      #unit -> #some(
+        "i32.const 16 i32.const 0xa2928 i32.store i32.const 1 i32.const 16 i32.const 3 call $write",
+      ),
+      #bool -> #some(
+        "i32.const 16 i64.const 0x0a65757274 i64.store i32.const 24 i64.const 0x0a65736c6166 i64.store "
+          ++ "i32.const 1 i32.const 16 i32.const 24 local.get $v call $truth select "
+          ++ "i32.const 5 i32.const 6 local.get $v call $truth select call $write",
+      ),
+      #str -> #some(
+        "i32.const 1 local.get $v call $write_str i32.const 16 i32.const 10 i32.store8 "
+          ++ "i32.const 1 i32.const 16 i32.const 1 call $write",
+      ),
+      _ -> #none,
+    };
+    match body_opt {
+      #none -> #err(#invalid("WASI result rendering unavailable")),
+      #some(b) -> #ok(head ++ b ++ ")\n"),
+    }
+  }
+}
+
+/// Lowers every function in [z] into WAT text, collecting static data and `$eq_f32vec` usage.
+///
+/// ## Params
+/// - [z]: ZIR module.
+/// - [plan]: Verified Perceus RC plan.
+/// - [atoms]: Built-in failure atom table.
+/// - [kmap]: Map from `FuncId` to optional SIMD128 kernel symbol.
+///
+/// ## Returns
+/// `#ok((funcs_wat, data, uses_f32))` or `#err(WasmLowerError)`.
+local emit_all_funcs(z: ZirModule, plan: ModuleRcPlan, atoms: AtomTable, kmap: Map(int, Utf8String)) -> #ok(
+  (Utf8String, [int], bool),
+)
+  | #err(WasmLowerError) {
+  f_init = if kmap.len > 0 then wat_template_simd() else "";
+  fres = loop fid {
+    initial .funcs = f_init;
+    initial .data: [int] = [];
+    initial .uses_f32 = false;
+    initial .err: #none | #some(WasmLowerError) = #none;
+    while fid < z.funcs.len && match err { #none -> true, #some(_) -> false };
+    fdef = s3_func_at(z, fid);
+    sk: #none | #some(Utf8String) = match kmap.get(fid) { #notFound -> #none, k -> #some(k) };
+    match wasm_emit_func(z, plan, fid, fdef.body, atoms, data, sk) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok(ef) -> {
+        funcs' = funcs ++ ef.wat;
+        data' = ef.data;
+        if ef.uses_f32_eq {
+          uses_f32' = true;
+        };
+      },
+    };
+  };
+  match fres.err { #some(e) -> #err(e), #none -> #ok((fres.funcs, fres.data, fres.uses_f32)) }
+}
+
+/// Emits a complete WebAssembly text module matching Rust `wasm::module::emit` byte-for-byte.
+///
+/// ## Params
+/// - [z]: ZIR module.
+/// - [plan]: Verified Perceus RC plan.
+/// - [names]: Symbol interner.
+/// - [atoms]: Built-in failure atom table.
+/// - [host]: Target [WasmHost].
+/// - [entry]: Entry function ID.
+///
+/// ## Returns
+/// `#ok(wat_text)` or `#err(WasmLowerError)`.
+wasm_module_emit(
+  z: ZirModule,
+  plan: ModuleRcPlan,
+  names: StringInterner,
+  atoms: AtomTable,
+  host: WasmHost,
+  entry: FuncId,
+) -> #ok(Utf8String) | #err(WasmLowerError) {
+  match entry_signature(z, entry) {
+    #err(e) -> #err(e),
+    #ok(sig_pair) -> {
+      (ret, cli) = sig_pair;
+      ports = loop i {
+        initial .hit = false;
+        while i < z.nodes.len && !hit;
+        hit' = match s3_node_at(z, i).kind { #portCall(_, _) -> true, _ -> hit };
+      }.hit;
+      kmap = loop i {
+        initial .m: Map(int, Utf8String) = Map();
+        while i < z.intrinsics.len;
+        tag = z.intrinsics[i] else #outOfBounds -> IntrinsicTag(func: -1, id: #bitPopcount);
+        m' = match wasm_simd_kernel(tag.id) { #none -> m, #some(k) -> m.set(tag.func, k) };
+      }.m;
+      match emit_all_funcs(z, plan, atoms, kmap) {
+        #err(e) -> #err(e),
+        #ok(fres) -> {
+          (funcs_wat, data, uses_f32) = fres;
+          match emit_memory(data, atoms) {
+            #err(e) -> #err(e),
+            #ok(mem_pair) -> {
+              (mem_wat, start) = mem_pair;
+              m0 = "(module\n" ++ emit_imports(host, cli, ports) ++ mem_wat ++ wat_template_core();
+              m1 = if uses_f32 then m0 ++ wat_template_f32() else m0;
+              m2 = if host == #wasi {
+                w1 = m1 ++ wat_template_wasi();
+                if cli then w1 ++ wat_template_argv() else w1
+              } else { m1 };
+              ws_fn = "(func $write_str (param $fd i32) (param $v i64) local.get $v call $tag i32.const 5 "
+                ++ "i32.ne if unreachable end local.get $fd local.get $v call $data local.get $v "
+                ++ "call $len call $write)\n";
+              m3 = if ports || host == #wasi then m2 ++ ws_fn else m2;
+              m4 = m3 ++ funcs_wat ++ (if cli then emit_main_args(names, host) else "");
+              ent_line = "(func $entry (result i64) i64.const "
+                ++ int_dec_str(start)
+                ++ " global.set $heap "
+                ++ (if cli then "call $main_args" else "")
+                ++ " call $zir"
+                ++ int_dec_str(entry)
+                ++ ")\n";
+              ty = wf_val_ty(z, ret);
+              match emit_export(ty) {
+                #err(e) -> #err(e),
+                #ok(exp_wat) -> if host == #wasi {
+                  match emit_command(cli, ty) {
+                    #err(e) -> #err(e),
+                    #ok(cmd_wat) -> #ok(m4 ++ ent_line ++ exp_wat ++ cmd_wat ++ ")"),
+                  }
+                } else { #ok(m4 ++ ent_line ++ exp_wat ++ ")") },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}

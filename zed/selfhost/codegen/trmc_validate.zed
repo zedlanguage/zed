@@ -1,0 +1,493 @@
+//! Static `O(V + E)` structural validation of `PrimOp::BoxAllocZeroed` and `PrimOp::WriteHoleSlot`.
+//!
+//! Mirrors: crates/zed-codegen/src/trmc_validate.rs
+
+import codegen.s3_core.error.{CodegenError, codegen_backend_err};
+
+import codegen.s3_core.zir_nav.{
+  s3_branches,
+  s3_else_arms,
+  s3_func_at,
+  s3_node_at,
+  s3_node_ins,
+  s3_node_outs,
+  s3_push_all_children,
+  s3_region_at,
+  s3_vdef_at,
+};
+
+import codegen.trmc_validate.flow.{analyze_theta_carried_cells};
+
+import codegen.trmc_validate.flow_loopback.{trmc_const_val_of, trmc_is_unit_const};
+
+import intern.interner.{sym_id};
+
+import zir.arr.{contains_int};
+
+import zir.ir.{Node, ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.ir_ops.{ElseArm, NodeKind};
+
+/// Returns `true` when [kind] is `#boxAllocZeroed` or `#writeHoleSlot`.
+///
+/// ## Params
+/// - [kind]: Node opcode.
+///
+/// ## Returns
+/// `true` for TRMC hole primitives.
+local is_hole_op(kind: NodeKind) -> bool = match kind {
+  #prim(op) -> match op { #boxAllocZeroed -> true, #writeHoleSlot -> true, _ -> false },
+  _ -> false,
+};
+
+/// Returns `true` iff any reachable node inside [root] (skipping optional [skip_nid]) is a hole op.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [root]: Starting region ID.
+/// - [skip_nid]: Optional node ID to ignore (`-1` for none).
+///
+/// ## Returns
+/// `true` when a hole op is encountered.
+local region_has_hole_op(zir: ZirModule, root: RegionId, skip_nid: int) -> bool {
+  loop {
+    initial stack: [RegionId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    match stack.pop() {
+      #empty -> {
+        stack' = [];
+      },
+      (rest, rid) -> {
+        reg = s3_region_at(zir, rid);
+        st = loop i {
+          initial .wk = rest;
+          initial .hit = false;
+          while i < reg.nodes.len && !hit;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          if nid != skip_nid && nid >= 0 && nid < zir.nodes.len {
+            nd = s3_node_at(zir, nid);
+            if is_hole_op(nd.kind) {
+              hit' = true;
+            } else {
+              wk' = s3_push_all_children(zir, nd.kind, wk);
+            };
+          };
+        };
+        stack' = st.wk;
+        if st.hit {
+          found' = true;
+        };
+      },
+    };
+  }.found
+}
+
+/// Collected TRMC hole metadata inside one `Theta` body.
+///
+/// ## Fields
+/// - [from_theta_param]: Map from `ValueId` to originating `Theta` parameter index.
+/// - [box_nodes]: List of `(box_node_id, enclosing_region_id)`.
+/// - [write_nodes]: List of `WriteHoleSlot` node IDs.
+local struct ThetaHoleFacts {
+  from_theta_param: Map(int, int),
+  box_nodes: [(NodeId, RegionId)],
+  write_nodes: [NodeId],
+}
+
+/// Inspects a single node inside [collect_theta_hole_facts].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [rid]: Enclosing region ID.
+/// - [nid]: Node ID.
+/// - [st]: Running state `(work, ftp, boxes, writes)`.
+///
+/// ## Returns
+/// Updated `(work, ftp, boxes, writes, optional_error)`.
+local step_hole_node(
+  zir: ZirModule,
+  rid: RegionId,
+  nid: NodeId,
+  wk: [RegionId],
+  fm: Map(int, int),
+  bs: [(NodeId, RegionId)],
+  ws: [NodeId],
+) -> ([RegionId], Map(int, int), [(NodeId, RegionId)], [NodeId], #none | #some(CodegenError)) {
+  nd = s3_node_at(zir, nid);
+  ins = s3_node_ins(zir, nid);
+  outs = s3_node_outs(zir, nid);
+  reg = s3_region_at(zir, rid);
+  match nd.kind {
+    #loadParam(idx) -> if idx >= 0 && idx < reg.params.len && outs.len > 0 {
+      pv = reg.params[idx] else #outOfBounds -> -1;
+      fm2 = match fm.get(pv) { #notFound -> fm, tp -> fm.set(outs[0] else #outOfBounds -> 0, tp) };
+      (wk, fm2, bs, ws, #none)
+    } else { (wk, fm, bs, ws, #none) },
+    #prim(#boxAllocZeroed) -> (wk, fm, bs.push((nid, rid)), ws, #none),
+    #prim(#writeHoleSlot) -> (wk, fm, bs, ws.push(nid), #none),
+    #gamma(brs) -> {
+      list = s3_branches(zir, brs);
+      g = loop j {
+        initial .gwk = wk;
+        initial .gfm = fm;
+        while j < list.len;
+        br = list[j] else #outOfBounds -> -1;
+        breg = s3_region_at(zir, br);
+        fwd_n = if ins.len > 1 then ins.len - 1 else 0;
+        pn = if breg.params.len < fwd_n then breg.params.len else fwd_n;
+        gfm' = loop k {
+          initial .m = gfm;
+          while k < pn;
+          bp = breg.params[k] else #outOfBounds -> 0;
+          fwd = ins[1 + k] else #outOfBounds -> 0;
+          m' = match m.get(fwd) { #notFound -> m, tp -> m.set(bp, tp) };
+        }.m;
+        gwk' = gwk.push(br);
+      };
+      (g.gwk, g.gfm, bs, ws, #none)
+    },
+    #theta(body) -> if region_has_hole_op(zir, body, -1) {
+      (wk, fm, bs, ws, #some(codegen_backend_err("nested Theta/Lambda cannot contain TRMC hole ops")))
+    } else { (wk, fm, bs, ws, #none) },
+    #lambda(body, _, _) -> if region_has_hole_op(zir, body, -1) {
+      (wk, fm, bs, ws, #some(codegen_backend_err("nested Theta/Lambda cannot contain TRMC hole ops")))
+    } else { (wk, fm, bs, ws, #none) },
+    #elseHandle(body, arms, def_arm) -> {
+      alist = s3_else_arms(zir, arms);
+      arm_hit = loop j {
+        initial .hit = false;
+        while j < alist.len && !hit;
+        arm = alist[j] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+        if region_has_hole_op(zir, arm.handler, -1) {
+          hit' = true;
+        };
+      }.hit;
+      def_hit = match def_arm { #some(dr) -> region_has_hole_op(zir, dr, -1), #none -> false };
+      if region_has_hole_op(zir, body, -1) || arm_hit || def_hit {
+        (wk, fm, bs, ws, #some(codegen_backend_err("ElseHandle cannot contain TRMC hole ops")))
+      } else { (wk, fm, bs, ws, #none) }
+    },
+    _ -> (wk, fm, bs, ws, #none),
+  }
+}
+
+/// Walks [theta_body] collecting `BoxAllocZeroed`, `WriteHoleSlot`, and `Theta` param provenance.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [theta_body]: Root `Theta` body region ID.
+/// - [init_map]: Initial `tb_reg.params[p] -> p` map.
+///
+/// ## Returns
+/// `#ok(ThetaHoleFacts)` or `#err(CodegenError)`.
+local collect_theta_hole_facts(zir: ZirModule, theta_body: RegionId, init_map: Map(int, int)) -> #ok(
+  ThetaHoleFacts,
+)
+  | #err(CodegenError) {
+  res = loop {
+    initial work: [RegionId] = [theta_body];
+    initial .ftp = init_map;
+    initial .boxes: [(NodeId, RegionId)] = [];
+    initial .writes: [NodeId] = [];
+    initial .err: #none | #some(CodegenError) = #none;
+    while work.len > 0 && match err { #none -> true, #some(_) -> false };
+    match work.pop() {
+      #empty -> {
+        work' = [];
+      },
+      (rest, rid) -> {
+        reg = s3_region_at(zir, rid);
+        st = loop i {
+          initial .wk = rest;
+          initial .fm = ftp;
+          initial .bs = boxes;
+          initial .ws = writes;
+          initial .er: #none | #some(CodegenError) = #none;
+          while i < reg.nodes.len && match er { #none -> true, #some(_) -> false };
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          if nid >= 0 && nid < zir.nodes.len {
+            t = step_hole_node(zir, rid, nid, wk, fm, bs, ws);
+            (nw, nf, nb, nws, ne) = t;
+            wk' = nw;
+            fm' = nf;
+            bs' = nb;
+            ws' = nws;
+            er' = ne;
+          };
+        };
+        work' = st.wk;
+        ftp' = st.fm;
+        boxes' = st.bs;
+        writes' = st.ws;
+        err' = st.er;
+      },
+    };
+  };
+  match res.err {
+    #some(e) -> #err(e),
+    #none -> #ok(ThetaHoleFacts(from_theta_param: res.ftp, box_nodes: res.boxes, write_nodes: res.writes)),
+  }
+}
+
+/// Validates the single `BoxAllocZeroed` node and returns its `Unit`-initialized slot indices.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [box_nid]: `BoxAllocZeroed` node ID.
+/// - [box_rid]: Enclosing region ID.
+/// - [deps]: Tainted carried-cell value set.
+///
+/// ## Returns
+/// `#ok(unit_slots)` or `#err(CodegenError)`.
+local validate_box_alloc(zir: ZirModule, box_nid: NodeId, box_rid: RegionId, deps: Map(int, bool)) -> #ok(
+  [int],
+)
+  | #err(CodegenError) {
+  ins = s3_node_ins(zir, box_nid);
+  if ins.len < 2 { #err(codegen_backend_err("BoxAllocZeroed missing descriptor")) } else {
+    fc = ins.len - 1;
+    desc_ok = match trmc_const_val_of(zir, ins[0] else #outOfBounds -> 0) {
+      #some(#int(n)) -> n == 0 || n == 1,
+      #some(#atom(_)) -> fc == 1,
+      _ -> false,
+    };
+    if !desc_ok {
+      #err(codegen_backend_err("BoxAllocZeroed has invalid descriptor or empty field list"))
+    } else {
+      st = loop i {
+        initial .bad_ref = false;
+        initial .slots: [int] = [];
+        while i < fc && !bad_ref;
+        fv = ins[1 + i] else #outOfBounds -> 0;
+        if deps.contains(fv) {
+          bad_ref' = true;
+        } else if trmc_is_unit_const(zir, fv) {
+          slots' = slots.push(i);
+        };
+      };
+      if st.bad_ref {
+        #err(codegen_backend_err("BoxAllocZeroed non-hole field cannot reference a carried cell"))
+      } else if st.slots.len == 0 {
+        #err(codegen_backend_err("BoxAllocZeroed lacks a Unit-initialized hole slot"))
+      } else {
+        breg = s3_region_at(zir, box_rid);
+        has_oom = loop i {
+          initial .ok = false;
+          while i < breg.nodes.len && !ok;
+          nid = breg.nodes[i] else #outOfBounds -> -1;
+          if nid >= 0 && nid < zir.nodes.len {
+            ok' = match s3_node_at(zir, nid).kind { #prim(#isAnyAtom) -> true, _ -> ok };
+          };
+        }.ok;
+        if !has_oom { #err(codegen_backend_err("BoxAllocZeroed region lacks IsAnyAtom OOM guard")) } else {
+          #ok(st.slots)
+        }
+      }
+    }
+  }
+}
+
+/// Validates a single `WriteHoleSlot` node against [unit_slots], [hole_params], and [deps].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [w_nid]: `WriteHoleSlot` node ID.
+/// - [unit_slots]: Valid `Unit` slot indices from `BoxAllocZeroed`.
+/// - [hole_params]: `Unit`-initialized `Theta` hole parameter indices.
+/// - [ftp]: Map from `ValueId` to originating `Theta` param index.
+/// - [deps]: Tainted carried-cell value set.
+///
+/// ## Returns
+/// `#ok` or `#err(CodegenError)`.
+local validate_write_hole(
+  zir: ZirModule,
+  w_nid: NodeId,
+  unit_slots: [int],
+  hole_params: [int],
+  ftp: Map(int, int),
+  deps: Map(int, bool),
+) -> #ok | #err(CodegenError) {
+  ins = s3_node_ins(zir, w_nid);
+  if ins.len != 3 { #err(codegen_backend_err("WriteHoleSlot requires 3 inputs")) } else {
+    cell = ins[0] else #outOfBounds -> 0;
+    idx_v = ins[1] else #outOfBounds -> 0;
+    child = ins[2] else #outOfBounds -> 0;
+    idx_ok = match trmc_const_val_of(zir, idx_v) {
+      #some(#int(n)) -> n >= 0 && contains_int(unit_slots, n),
+      _ -> false,
+    };
+    if !idx_ok {
+      #err(codegen_backend_err("WriteHoleSlot index must match BoxAllocZeroed Unit hole slot"))
+    } else {
+      target_ok = match ftp.get(cell) { #notFound -> false, p -> contains_int(hole_params, p) };
+      if !target_ok {
+        #err(codegen_backend_err("WriteHoleSlot target must be a Theta-carried hole cell"))
+      } else if deps.contains(child) {
+        #err(codegen_backend_err("WriteHoleSlot child cannot reference a carried hole cell"))
+      } else { #ok }
+    }
+  }
+}
+
+/// Validates one single-pass TRMC `Theta` loop inside a function.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [theta_nid]: `Theta` node ID.
+/// - [theta_body]: `Theta` body region ID.
+///
+/// ## Returns
+/// `#ok` or `#err(CodegenError)`.
+local validate_theta_trmc_body(zir: ZirModule, theta_nid: NodeId, theta_body: RegionId) -> #ok
+  | #err(CodegenError) {
+  if theta_body < 0 || theta_body >= zir.regions.len {
+    #err(codegen_backend_err("missing Theta body region"))
+  } else {
+    th_ins = s3_node_ins(zir, theta_nid);
+    tb_reg = s3_region_at(zir, theta_body);
+    hole_params = loop p {
+      initial .hp: [int] = [];
+      while p < th_ins.len;
+      if trmc_is_unit_const(zir, th_ins[p] else #outOfBounds -> 0) {
+        hp' = hp.push(p);
+      };
+    }.hp;
+    if hole_params.len == 0 {
+      #err(codegen_backend_err("TRMC Theta lacks Unit-initialized carried hole parameter"))
+    } else {
+      init_map = loop p {
+        initial .m: Map(int, int) = Map();
+        while p < tb_reg.params.len;
+        m' = m.set(tb_reg.params[p] else #outOfBounds -> 0, p);
+      }.m;
+      match collect_theta_hole_facts(zir, theta_body, init_map) {
+        #err(e) -> #err(e),
+        #ok(facts) -> if facts.box_nodes.len != 1 || facts.write_nodes.len == 0 {
+          #err(
+            codegen_backend_err(
+              "single-pass TRMC requires exactly one BoxAllocZeroed and at least one WriteHoleSlot",
+            ),
+          )
+        } else {
+          bn_pair = facts.box_nodes[0] else #outOfBounds -> (0, 0);
+          (box_nid, box_rid) = bn_pair;
+          match analyze_theta_carried_cells(zir, theta_body, tb_reg, hole_params, box_nid) {
+            #err(e) -> #err(e),
+            #ok(deps) -> match validate_box_alloc(zir, box_nid, box_rid, deps) {
+              #err(e) -> #err(e),
+              #ok(unit_slots) -> {
+                wres = loop i {
+                  initial .er: #none | #some(CodegenError) = #none;
+                  while i < facts.write_nodes.len && match er { #none -> true, #some(_) -> false };
+                  wn = facts.write_nodes[i] else #outOfBounds -> 0;
+                  er' = match validate_write_hole(
+                    zir,
+                    wn,
+                    unit_slots,
+                    hole_params,
+                    facts.from_theta_param,
+                    deps,
+                  ) {
+                    #ok -> er,
+                    #err(e) -> #some(e),
+                  };
+                };
+                match wres.er { #some(e) -> #err(e), #none -> #ok }
+              },
+            },
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Validates TRMC hole ops in a single function body [fbody].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [fbody]: Function body region ID.
+///
+/// ## Returns
+/// `#ok` or `#err(CodegenError)`.
+local validate_func_hole_ops(zir: ZirModule, fbody: RegionId) -> #ok | #err(CodegenError) {
+  if !region_has_hole_op(zir, fbody, -1) { #ok } else if fbody < 0 || fbody >= zir.regions.len {
+    #err(codegen_backend_err("missing function body region"))
+  } else {
+    freg = s3_region_at(zir, fbody);
+    thetas = loop i {
+      initial .ts: [(NodeId, RegionId)] = [];
+      while i < freg.nodes.len;
+      nid = freg.nodes[i] else #outOfBounds -> -1;
+      if nid >= 0 && nid < zir.nodes.len {
+        ts' = match s3_node_at(zir, nid).kind { #theta(body) -> ts.push((nid, body)), _ -> ts };
+      };
+    }.ts;
+    if thetas.len == 0 {
+      #err(codegen_backend_err("BoxAllocZeroed/WriteHoleSlot outside single-pass TRMC Theta loop"))
+    } else if thetas.len > 1 {
+      #err(codegen_backend_err("uncertified hole ops in function with multiple top-level Theta loops"))
+    } else {
+      tp = thetas[0] else #outOfBounds -> (0, 0);
+      (theta_nid, theta_body) = tp;
+      ret_ok = if freg.results.len == 0 { false } else {
+        rv = freg.results[0] else #outOfBounds -> -1;
+        if rv < 0 || rv >= zir.values.len { false } else {
+          match s3_vdef_at(zir, rv).origin { #nodeOutput(n, _) -> n == theta_nid, _ -> false }
+        }
+      };
+      if !ret_ok {
+        #err(codegen_backend_err("TRMC function must return its single Theta output"))
+      } else if region_has_hole_op(zir, fbody, theta_nid) {
+        #err(codegen_backend_err("BoxAllocZeroed/WriteHoleSlot outside certified TRMC Theta body"))
+      } else { validate_theta_trmc_body(zir, theta_nid, theta_body) }
+    }
+  }
+}
+
+/// Tail-recursive zero-allocation scan checking `nodes[idx..idx + rem]` for TRMC hole primitives.
+///
+/// ## Params
+/// - [nodes]: Flat ZIR node arena.
+/// - [idx]: Current node index.
+/// - [rem]: Remaining node count (`>= 0`).
+///
+/// ## Returns
+/// `true` iff any remaining node is `#boxAllocZeroed` or `#writeHoleSlot`.
+local scan_nodes_hole_tail(nodes: [Node], idx: int, rem: int[0..]) -> bool = if rem <= 0 { false } else {
+  hit = match nodes[idx] { #outOfBounds -> false, nd -> is_hole_op(nd.kind) };
+  if hit then true else scan_nodes_hole_tail(nodes, idx + 1, rem - 1)
+};
+
+/// Scans [zir] nodes in `O(N)` with zero heap allocations to detect any TRMC hole primitive.
+///
+/// ## Params
+/// - [zir]: ZIR module to scan.
+///
+/// ## Returns
+/// `true` iff any node in [zir] is `#boxAllocZeroed` or `#writeHoleSlot`.
+trmc_module_has_hole_op(zir: ZirModule) -> bool {
+  nodes = zir.nodes;
+  scan_nodes_hole_tail(nodes, 0, nodes.len)
+}
+
+/// Statically validates every `BoxAllocZeroed` and `WriteHoleSlot` node in [zir] in `O(V + E)`.
+///
+/// ## Params
+/// - [zir]: ZIR module to validate.
+///
+/// ## Returns
+/// `#ok` or `#err(CodegenError)`.
+validate_trmc_hole_ops(zir: ZirModule) -> #ok | #err(CodegenError) {
+  if !trmc_module_has_hole_op(zir) { #ok } else {
+    res = loop i {
+      initial .er: #none | #some(CodegenError) = #none;
+      while i < zir.funcs.len && match er { #none -> true, #some(_) -> false };
+      er' = match validate_func_hole_ops(zir, s3_func_at(zir, i).body) { #ok -> er, #err(e) -> #some(e) };
+    };
+    match res.er { #some(e) -> #err(e), #none -> #ok }
+  }
+}

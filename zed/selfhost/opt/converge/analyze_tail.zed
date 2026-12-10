@@ -1,0 +1,229 @@
+//! Tail-recursive fixed-point RVSDG matcher for `opt.converge`.
+//!
+//! Mirrors: crates/zed-opt/src/converge/analyze_tail.rs in pure `SyntaxMode::DotAssign` Zed directly over
+//! live `zir.*`, recognizing `if step(env..., v) == v { v } else { self(env..., step) }` (and negated `!=`).
+//!
+//! ## Invariants
+//! - The stop branch must return the current state unchanged (or `next_v`), and the recursive branch must
+//!   invoke the same function with the step result under an equality or inequality guard.
+
+import opt.converge.analyze_util.{
+  def_of,
+  find_pos,
+  map_call_args_to_slots,
+  node_ins,
+  node_kind_opt,
+  peel_load_param,
+  resolve_in_region,
+};
+
+import opt.converge.types.{FixpointMatch, ModuleSummary, fixpoint_match_none};
+
+import opt.laws.op_mask.{edge_fact_of, region_slice_arr};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{Region, ZirModule};
+
+/// Extracted guard shape of a tail-recursive fixpoint `#gamma`.
+///
+/// ## Fields
+/// - [ok]: `true` when guard matches `v == next_v` or `v != next_v`.
+/// - [fwd]: Forwarded inputs passed into the `#gamma` branches.
+/// - [stop_br]: Branch `RegionId` returning the fixpoint value.
+/// - [rec_br]: Branch `RegionId` performing the tail-recursive call.
+/// - [cur_param_idx]: Parameter index of carried state `v`.
+/// - [next_v]: Computed next state `ValueId`.
+struct TailRecGuard { ok: bool, fwd: [int], stop_br: int, rec_br: int, cur_param_idx: int, next_v: int }
+
+/// Returns a failed [TailRecGuard] (`ok == false`).
+local tail_guard_none() -> TailRecGuard = TailRecGuard(
+  ok: false,
+  fwd: [],
+  stop_br: -1,
+  rec_br: -1,
+  cur_param_idx: 0,
+  next_v: -1,
+);
+
+/// Extracts the equality/inequality `#gamma` guard from a tail-recursive function result [res].
+local extract_tail_rec_guard(module: ZirModule, def_node: [int], fn_params: [int], res: int) -> TailRecGuard {
+  g_nid = def_of(def_node, res);
+  match node_kind_opt(module, g_nid) {
+    #some(#gamma(branches)) -> {
+      g_ins = node_ins(module, g_nid);
+      brs = region_slice_arr(module, branches);
+      if brs.len != 2 || g_ins.len == 0 { tail_guard_none() } else {
+        sel_nid = def_of(def_node, get_int(g_ins, 0, -1));
+        eq_kind = match node_kind_opt(module, sel_nid) {
+          #some(#prim(#eq)) -> 1,
+          #some(#prim(#ne)) -> 2,
+          _ -> 0,
+        };
+        if eq_kind == 0 { tail_guard_none() } else {
+          is_eq = eq_kind == 1;
+          sel_ins = node_ins(module, sel_nid);
+          if sel_ins.len != 2 { tail_guard_none() } else {
+            a = peel_load_param(module, def_node, get_int(sel_ins, 0, -1));
+            b = peel_load_param(module, def_node, get_int(sel_ins, 1, -1));
+            pa = find_pos(fn_params, a);
+            pb = find_pos(fn_params, b);
+            if pa < 0 && pb < 0 { tail_guard_none() } else {
+              cur_idx = if pa >= 0 then pa else pb;
+              next_v = if pa >= 0 then b else a;
+              stop_br = if is_eq then get_int(brs, 1, -1) else get_int(brs, 0, -1);
+              rec_br = if is_eq then get_int(brs, 0, -1) else get_int(brs, 1, -1);
+              TailRecGuard(
+                ok: true,
+                fwd: g_ins.slice(1, g_ins.len),
+                stop_br:,
+                rec_br:,
+                cur_param_idx: cur_idx,
+                next_v:,
+              )
+            }
+          }
+        }
+      }
+    },
+    _ -> tail_guard_none(),
+  }
+}
+
+/// Checks whether [val] inside [rid] is a direct call to [callee] with resolved args matching [want_args].
+local is_same_step_call(
+  module: ZirModule,
+  def_node: [int],
+  rid: int,
+  val: int,
+  fwd: [int],
+  callee: int,
+  want_args: [int],
+) -> bool {
+  nid = def_of(def_node, val);
+  ins = node_ins(module, nid);
+  match node_kind_opt(module, nid) {
+    #some(#apply(#direct(c))) -> if c == callee && ins.len == want_args.len {
+      loop i {
+        initial .ok = true;
+        while i < ins.len && ok;
+        ra = resolve_in_region(module, def_node, rid, get_int(ins, i, -1), fwd);
+        if ra != get_int(want_args, i, -1) {
+          ok' = false;
+        };
+      }.ok
+    } else { false },
+    _ -> false,
+  }
+}
+
+/// Verifies both stop and recursive branches of a tail-recursive fixpoint `#gamma`.
+local verify_tail_rec_branches(
+  module: ZirModule,
+  def_node: [int],
+  fid: int,
+  fn_params: [int],
+  gd: TailRecGuard,
+  step_callee: int,
+  step_args: [int],
+) -> int {
+  stop_reg: Region = module.regions[gd.stop_br] else #outOfBounds -> default_region();
+  rec_reg: Region = module.regions[gd.rec_br] else #outOfBounds -> default_region();
+  if stop_reg.results.len != 1 || rec_reg.results.len != 1 { -1 } else {
+    sv = resolve_in_region(module, def_node, gd.stop_br, get_int(stop_reg.results, 0, -1), gd.fwd);
+    cur_p = get_int(fn_params, gd.cur_param_idx, -1);
+    if sv != cur_p && sv != gd.next_v { -1 } else {
+      rec_nid = def_of(def_node, peel_load_param(module, def_node, get_int(rec_reg.results, 0, -1)));
+      rins = node_ins(module, rec_nid);
+      match node_kind_opt(module, rec_nid) {
+        #some(#apply(#direct(c))) -> if c != fid || rins.len != fn_params.len { -1 } else {
+          args_ok = loop i {
+            initial .ok = true;
+            while i < rins.len && ok;
+            rv = resolve_in_region(module, def_node, gd.rec_br, get_int(rins, i, -1), gd.fwd);
+            if i == gd.cur_param_idx {
+              if rv != gd.next_v
+                && !is_same_step_call(module, def_node, gd.rec_br, rv, gd.fwd, step_callee, step_args) {
+                ok' = false;
+              };
+            } else if rv != get_int(fn_params, i, -1) {
+              ok' = false;
+            };
+          }.ok;
+          if args_ok then rec_nid else -1
+        },
+        _ -> -1,
+      }
+    }
+  }
+}
+
+/// Attempts to match a tail-recursive fixed-point walk in function [fid] (`fbody`).
+///
+/// Mirrors `match_tail_rec_fixpoint` in `crates/zed-opt/src/converge/analyze_tail.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [summary]: Precomputed `ModuleSummary`.
+/// - [fid]: Candidate `FuncId`.
+/// - [fbody]: Body `RegionId` of [fid].
+///
+/// ## Returns
+/// `FixpointMatch` (`found == true` on match).
+match_tail_rec_fixpoint(module: ZirModule, summary: ModuleSummary, fid: int, fbody: int) -> FixpointMatch {
+  reg: Region = module.regions[fbody] else #outOfBounds -> default_region();
+  if reg.results.len != 1 { fixpoint_match_none() } else {
+    ret_v = get_int(reg.results, 0, -1);
+    res = peel_load_param(module, summary.def_node, ret_v);
+    gd = extract_tail_rec_guard(module, summary.def_node, reg.params, res);
+    if !gd.ok { fixpoint_match_none() } else {
+      app_nid = def_of(summary.def_node, gd.next_v);
+      match node_kind_opt(module, app_nid) {
+        #some(#apply(#direct(callee))) -> if callee == fid || !get_bool(summary.pure_nonrec, callee, false) {
+          fixpoint_match_none()
+        } else {
+          raw_ins = node_ins(module, app_nid);
+          step_args = loop i {
+            initial .out: [int] = [];
+            while i < raw_ins.len;
+            out' = out.push(peel_load_param(module, summary.def_node, get_int(raw_ins, i, -1)));
+          }.out;
+          (ok_map, slots) = map_call_args_to_slots(
+            step_args,
+            reg.params,
+            get_int(reg.params, gd.cur_param_idx, -1),
+          );
+          if !ok_map { fixpoint_match_none() } else {
+            rec_nid = verify_tail_rec_branches(
+              module,
+              summary.def_node,
+              fid,
+              reg.params,
+              gd,
+              callee,
+              step_args,
+            );
+            if rec_nid < 0 { fixpoint_match_none() } else {
+              FixpointMatch(
+                found: true,
+                fid:,
+                step_callee: callee,
+                cur_param_idx: gd.cur_param_idx,
+                call_arg_map: slots,
+                cur_ty: edge_fact_of(module, ret_v).ty,
+                kind: #tailRecFixpoint,
+                target: #unbounded,
+                allowed_map_get: -1,
+                matched_theta: -1,
+                matched_rec_apply: rec_nid,
+              )
+            }
+          }
+        },
+        _ -> fixpoint_match_none(),
+      }
+    }
+  }
+}

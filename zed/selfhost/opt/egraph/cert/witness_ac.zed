@@ -1,0 +1,414 @@
+//! Strictly iterative chronological (`< edge_id`) witness reconstruction for `AcCanonicalize` proof edges
+//! (`R7-02a/egraph-cert`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/witness_ac.rs (nested flattening lives in
+//! `opt.egraph.cert.witness_ac_flat`) in pure `SyntaxMode::DotAssign` Zed. The Rust `AcFlatNode` and
+//! `AcPlanKind` enums become flat records with a discriminating boolean, `Option` results become
+//! `(found, value)` tuples, and sub-path lists are flat interleaved `[int]` arrays `[u0, v0, u1, v1, ...]` of
+//! raw node pairs.
+//!
+//! Invariants: plans use only edges with ids smaller than the planned edge; the forward direction is tried
+//! before the backward one; identity stripping uses every target exactly once. Complexity:
+//! $O(n \cdot a^2 \cdot q)$ for $n$ candidate source nodes, $a$ operands, and reachability query cost $q$.
+
+import opt.egraph.cert.convert.{ac_to_cert};
+
+import opt.egraph.cert.lca.{ProofTreeIndex, pti_component_nodes_below};
+
+import opt.egraph.cert.types.{CertEmitError, ce_err_ok, ce_err_witness_not_found};
+
+import opt.egraph.cert.witness_ac_flat.{
+  AcFlatNode,
+  ac_flat_node_empty,
+  first_reachable,
+  try_nested_ac_flatten,
+};
+
+import opt.egraph.cert.witness_fold.{anchor_subpaths, class_rep, raw_child_reps};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.core_ops.{eg_raw_node};
+
+import opt.egraph.node_limits.{eg_err_is_ok};
+
+import opt.egraph.proof_log.{ProofEdge};
+
+import ds.id.{fill_bools, set_bool};
+
+import zir.arr.{get_int};
+
+/// AC-canonicalization witness plan for one proof edge.
+///
+/// ## Fields
+/// - [forward]: `true` when the plan rewrites `edge.lhs` into `edge.rhs`.
+/// - [l_anchor]: source-side raw `AcMulti` node.
+/// - [r_anchor]: target-side raw node.
+/// - [nested]: `false` for Rust `AcPlanKind::DirectReduce`, `true` for `AcPlanKind::NestedFlatten`.
+/// - [op]: `CertAcOp` tag of the rewritten operator.
+/// - [child_targets]: `DirectReduce` replacement children of `l_anchor`.
+/// - [nodes]: `NestedFlatten` flattened bridge tree.
+/// - [root]: `NestedFlatten` slot index of the bridge root.
+struct AcCanonPlan {
+  forward: bool,
+  l_anchor: int,
+  r_anchor: int,
+  nested: bool,
+  op: int,
+  child_targets: [int],
+  nodes: [AcFlatNode],
+  root: int,
+}
+
+/// Returns a sentinel [AcCanonPlan] for non-AC edge plans.
+///
+/// ## Returns
+/// Empty direct-reduce plan.
+ac_plan_empty() -> AcCanonPlan = AcCanonPlan(
+  forward: true,
+  l_anchor: 0,
+  r_anchor: 0,
+  nested: false,
+  op: 0,
+  child_targets: [],
+  nodes: [],
+  root: 0,
+);
+
+/// Appends every sub-path this AC plan needs to [out].
+///
+/// ## Params
+/// - [p]: AC plan.
+/// - [eg]: read-only `EGraph`.
+/// - [edge]: proof edge being explained.
+/// - [out]: interleaved sub-path list.
+///
+/// ## Returns
+/// Extended sub-path list.
+ac_collect_subpaths(p: AcCanonPlan, eg: EGraph, edge: ProofEdge, out: [int]) -> [int] {
+  o1 = anchor_subpaths(edge, p.forward, p.l_anchor, p.r_anchor, out);
+  if p.nested {
+    // Every leaf whose bridge target differs needs its own sub-path.
+    loop i {
+      initial .acc = o1;
+      while i < p.nodes.len;
+      n = p.nodes[i] else #outOfBounds -> ac_flat_node_empty();
+      if n.is_leaf && n.node != n.target {
+        acc' = acc.push(n.node).push(n.target);
+      };
+    }.acc
+  } else {
+    // Pair each direct child representative with its replacement target.
+    reps = raw_child_reps(eg, p.l_anchor);
+    loop i {
+      initial .acc = o1;
+      while i < reps.len && i < p.child_targets.len;
+      r = get_int(reps, i, 0);
+      t = get_int(p.child_targets, i, 0);
+      if r != t {
+        acc' = acc.push(r).push(t);
+      };
+    }.acc
+  }
+}
+
+/// Plans an `AcCanonicalize` witness for [edge], trying forward then backward.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [edge]: `AcCanonicalize` proof edge.
+///
+/// ## Returns
+/// Tuple `(plan, err)`.
+///
+/// ## Fails
+/// `WitnessNotFound { edge_id }` when neither direction explains the edge.
+plan_ac_canon_edge(eg: EGraph, lca: ProofTreeIndex, edge: ProofEdge) -> (AcCanonPlan, CertEmitError) {
+  limit = edge.id;
+  (f_ok, f_plan) = try_plan_ac_dir(eg, lca, edge.lhs, edge.rhs, limit, true);
+  (b_ok, b_plan) = if f_ok { (false, f_plan) } else {
+    try_plan_ac_dir(eg, lca, edge.rhs, edge.lhs, limit, false)
+  };
+  if f_ok { (f_plan, ce_err_ok()) } else if b_ok { (b_plan, ce_err_ok()) } else {
+    (ac_plan_empty(), ce_err_witness_not_found(limit))
+  }
+}
+
+/// Searches one direction for an AC plan, scanning source nodes outermost.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [src_seed]: source-side edge endpoint.
+/// - [dst_seed]: target-side edge endpoint.
+/// - [limit]: exclusive proof-edge id bound.
+/// - [forward]: direction recorded in the plan.
+///
+/// ## Returns
+/// Tuple `(found, plan)`.
+local try_plan_ac_dir(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  src_seed: int,
+  dst_seed: int,
+  limit: int,
+  forward: bool,
+) -> (bool, AcCanonPlan) {
+  src_nodes = pti_component_nodes_below(lca, src_seed, limit);
+  dst_nodes = pti_component_nodes_below(lca, dst_seed, limit);
+  // Only raw `AcMulti` source nodes can anchor an AC rewrite.
+  res = loop li {
+    initial .found = false;
+    initial .plan = ac_plan_empty();
+    while li < src_nodes.len && !found;
+    l_nid = get_int(src_nodes, li, 0);
+    (l_raw, l_err) = eg_raw_node(eg, l_nid);
+    if eg_err_is_ok(l_err) && l_raw.tag == 9 {
+      // Direct reduction wins over nested flattening for each target node.
+      hit = loop ri {
+        initial .ok = false;
+        initial .p = ac_plan_empty();
+        while ri < dst_nodes.len && !ok;
+        r_nid = get_int(dst_nodes, ri, 0);
+        (d_ok, d_plan) = try_direct_ac_reduce(eg, lca, l_raw.op, l_raw.children, r_nid, limit);
+        (n_ok, n_root, n_nodes) = if d_ok { (false, 0, []) } else {
+          try_nested_ac_flatten(eg, l_raw.op, l_nid, r_nid, limit, lca)
+        };
+        n_plan = ac_plan_empty() with {
+          nested = true,
+          op = ac_to_cert(l_raw.op),
+          nodes = n_nodes,
+          root = n_root,
+        };
+        if d_ok || n_ok {
+          ok' = true;
+          p' = (if d_ok then d_plan else n_plan) with {
+            forward = forward,
+            l_anchor = l_nid,
+            r_anchor = r_nid,
+          };
+        };
+      };
+      found' = hit.ok;
+      plan' = hit.p;
+    };
+  };
+  (res.found, res.plan)
+}
+
+/// Tries to explain `AcMulti(op, l_args)` as a direct reduction to [r_nid].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [op]: `EAcOp` tag of the source node.
+/// - [l_args]: source child `EClassId`s.
+/// - [r_nid]: target raw node.
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Tuple `(found, plan)` with only `op` and `child_targets` filled.
+local try_direct_ac_reduce(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  op: int,
+  l_args: [int],
+  r_nid: int,
+  limit: int,
+) -> (bool, AcCanonPlan) {
+  (r_raw, r_err) = eg_raw_node(eg, r_nid);
+  if !eg_err_is_ok(r_err) { (false, ac_plan_empty()) } else {
+    // Candidate 1: the same-operator children of `r_nid`; candidate 2: `r_nid` itself.
+    same_op = r_raw.tag == 9 && r_raw.op == op;
+    (c_ok, c_targets) = if same_op {
+      try_direct_targets(eg, lca, op, l_args, raw_child_reps(eg, r_nid), limit)
+    } else { (false, []) };
+    (s_ok, s_targets) = if c_ok { (false, c_targets) } else {
+      try_direct_targets(eg, lca, op, l_args, [r_nid], limit)
+    };
+    if c_ok || s_ok {
+      plan = ac_plan_empty() with {
+        op = ac_to_cert(op),
+        child_targets = if c_ok then c_targets else s_targets,
+      };
+      (true, plan)
+    } else { (false, ac_plan_empty()) }
+  }
+}
+
+/// Tries identity stripping, then idempotent deduplication, against one target candidate list.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [op]: `EAcOp` tag.
+/// - [l_args]: source child `EClassId`s.
+/// - [r_targets]: candidate target raw nodes.
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Tuple `(found, child_targets)`; candidates not shorter than [l_args] are skipped.
+local try_direct_targets(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  op: int,
+  l_args: [int],
+  r_targets: [int],
+  limit: int,
+) -> (bool, [int]) {
+  if r_targets.len >= l_args.len { (false, []) } else {
+    (i_ok, i_targets) = try_match_identity_strip(eg, lca, op, l_args, r_targets, limit);
+    if i_ok { (true, i_targets) } else if is_idempotent_ac_op(op) {
+      try_match_idempotent_dedup(eg, lca, l_args, r_targets, limit)
+    } else { (false, []) }
+  }
+}
+
+/// Returns `true` for idempotent AC operators (`And`, `Or`, `BitAnd`, `BitOr`, `Min`, `Max`, `SetUnion`,
+/// `SetInter`).
+///
+/// ## Params
+/// - [op]: `EAcOp` tag.
+///
+/// ## Returns
+/// Whether `x op x == x`.
+is_idempotent_ac_op(op: int) -> bool = op == 8
+  || op == 9
+  || op == 3
+  || op == 4
+  || op == 6
+  || op == 7
+  || op == 10
+  || op == 11;
+
+/// Returns `true` when every flag in [xs] is set.
+///
+/// ## Params
+/// - [xs]: flag array.
+///
+/// ## Returns
+/// Conjunction of [xs] (`true` for an empty array).
+local all_set(xs: [bool]) -> bool {
+  // Stop at the first cleared flag.
+  loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    ok' = xs[i] else #outOfBounds -> false;
+  }.ok
+}
+
+/// Matches each source child to some reachable target, requiring every target to be hit.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [l_args]: source child `EClassId`s.
+/// - [r_targets]: target raw nodes.
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Tuple `(found, child_targets)`.
+local try_match_idempotent_dedup(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  l_args: [int],
+  r_targets: [int],
+  limit: int,
+) -> (bool, [int]) {
+  res = loop i {
+    initial .ok = true;
+    initial .hit = fill_bools(r_targets.len, false);
+    initial .targets: [int] = [];
+    while i < l_args.len && ok;
+    l_rep = class_rep(eg, get_int(l_args, i, 0));
+    ri = first_reachable(lca, l_rep, r_targets, [], false, limit);
+    if ri < 0 {
+      ok' = false;
+    } else {
+      hit' = set_bool(hit, ri, true);
+      targets' = targets.push(get_int(r_targets, ri, 0));
+    };
+  };
+  if res.ok && all_set(res.hit) { (true, res.targets) } else { (false, []) }
+}
+
+/// Matches source children to distinct reachable targets, bridging the rest to an identity constant.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [op]: `EAcOp` tag.
+/// - [l_args]: source child `EClassId`s.
+/// - [r_targets]: target raw nodes.
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Tuple `(found, child_targets)`; every target must be used exactly once.
+local try_match_identity_strip(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  op: int,
+  l_args: [int],
+  r_targets: [int],
+  limit: int,
+) -> (bool, [int]) {
+  res = loop i {
+    initial .ok = true;
+    initial .used = fill_bools(r_targets.len, false);
+    initial .targets: [int] = [];
+    while i < l_args.len && ok;
+    l_rep = class_rep(eg, get_int(l_args, i, 0));
+    ri = first_reachable(lca, l_rep, r_targets, used, true, limit);
+    if ri >= 0 {
+      used' = set_bool(used, ri, true);
+      targets' = targets.push(get_int(r_targets, ri, 0));
+    } else {
+      // An unmatched child must be provably equal to the operator's identity.
+      id_nid = find_ac_identity_below(eg, lca, op, l_rep, limit);
+      if id_nid < 0 {
+        ok' = false;
+      } else {
+        targets' = targets.push(id_nid);
+      };
+    };
+  };
+  if res.ok && all_set(res.used) { (true, res.targets) } else { (false, []) }
+}
+
+/// Finds a raw identity constant for [op] in [seed]'s component below [limit].
+///
+/// Mirrors Rust's `eg.raw_node(nid).ok()?`: an invalid component node aborts the whole search.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [op]: `EAcOp` tag (`Add` → `0`, `Mul` → `1`, `And` → `true`, `Or` → `false`).
+/// - [seed]: raw node whose component is scanned.
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Identity raw node, or `-1`.
+local find_ac_identity_below(eg: EGraph, lca: ProofTreeIndex, op: int, seed: int, limit: int) -> int {
+  nodes = pti_component_nodes_below(lca, seed, limit);
+  // Stop at the first identity constant or the first invalid node.
+  res = loop i {
+    initial .hit = -1;
+    initial .abort = false;
+    while i < nodes.len && hit < 0 && !abort;
+    nid = get_int(nodes, i, 0);
+    (raw, err) = eg_raw_node(eg, nid);
+    is_int = raw.tag == 1;
+    is_bool = raw.tag == 5;
+    ok = op == 1 && is_int && raw.i_val == 0
+      || op == 2 && is_int && raw.i_val == 1
+      || op == 8 && is_bool && raw.b_val
+      || op == 9 && is_bool && !raw.b_val;
+    if !eg_err_is_ok(err) {
+      abort' = true;
+    } else if ok {
+      hit' = nid;
+    };
+  };
+  res.hit
+}

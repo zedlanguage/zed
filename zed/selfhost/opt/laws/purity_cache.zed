@@ -1,0 +1,255 @@
+//! `O(V + E)` bottom-up memoized region/function purity and fuse-safety cache.
+//!
+//! Mirrors: crates/zed-opt/src/laws/purity_cache.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed. Computes
+//! iterative DFS region postorder (including outer lambda dependencies and all child regions including
+//! `#parFork` and `#dagSchedule`), `region_pure_total`, `region_cannot_fail`, `fuse_region_cannot_fail`, and
+//! `region_plain_fuse_safe` in strictly `O(V + E)` time.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import opt.laws.op_mask.{edge_fact_of, node_child_regions, type_admits_atom_impl};
+
+import opt.laws.purity_fuse.{node_plain_fuse_safe};
+
+import opt.laws.purity_node.{node_pure_total_with_table, outer_lambda_bodies, static_failure_atom_raw};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.hash.util.{default_func_def, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+/// Precomputed `O(1)`-query region purity and fuse-safety tables built in `O(V + E)`.
+///
+/// ## Fields
+/// - [region_pure_total]: `true` when every node in region `r` (and nested regions) is pure/total.
+/// - [region_cannot_fail]: `true` when `r` is pure/total and none of its results admit failure atoms.
+/// - [fuse_region_cannot_fail]: `true` when `r` and all outer lambda callees cannot fail.
+/// - [region_plain_fuse_safe]: `true` when `r` is safe for plain producer-consumer fusion.
+struct PurityCache {
+  region_pure_total: [bool],
+  region_cannot_fail: [bool],
+  fuse_region_cannot_fail: [bool],
+  region_plain_fuse_safe: [bool],
+}
+
+/// Returns an empty [PurityCache] with empty tables.
+///
+/// ## Returns
+/// Empty [PurityCache].
+purity_cache_empty() -> PurityCache = PurityCache(
+  region_pure_total: [],
+  region_cannot_fail: [],
+  fuse_region_cannot_fail: [],
+  region_plain_fuse_safe: [],
+);
+
+/// Pushes all unvisited child regions and outer lambda bodies of [rid] onto the DFS stack.
+local push_region_deps(
+  m: ZirModule,
+  value_producer: [int],
+  rid: int,
+  state: [int],
+  s_rid: [int],
+  s_exp: [bool],
+) -> ([int], [bool]) {
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  res = loop i {
+    initial .sr = s_rid;
+    initial .se = s_exp;
+    while i < reg.nodes.len;
+    nid = get_int(reg.nodes, i, -1);
+    kids = node_child_regions(m, nid);
+    after_kids = loop j {
+      initial .kr = sr;
+      initial .ke = se;
+      while j < kids.len;
+      c = get_int(kids, j, -1);
+      if c >= 0 && c < state.len && get_int(state, c, 2) == 0 {
+        kr' = kr.push(c);
+        ke' = ke.push(false);
+      };
+    };
+    lams = outer_lambda_bodies(m, value_producer, nid);
+    after_lams = loop j {
+      initial .lr = after_kids.kr;
+      initial .le = after_kids.ke;
+      while j < lams.len;
+      b = get_int(lams, j, -1);
+      if b >= 0 && b < state.len && get_int(state, b, 2) == 0 {
+        lr' = lr.push(b);
+        le' = le.push(false);
+      };
+    };
+    sr' = after_lams.lr;
+    se' = after_lams.le;
+  };
+  (res.sr, res.se)
+}
+
+/// Computes an iterative DFS postorder over all regions of [m] (children and outer lambdas first).
+local compute_region_postorder(m: ZirModule, value_producer: [int]) -> [int] {
+  r_len = m.regions.len;
+  loop root {
+    initial state = fill_ints(r_len, 0);
+    initial .post: [int] = [];
+    while root < r_len;
+    if get_int(state, root, 0) == 0 {
+      dfs = loop {
+        initial st_rid: [int] = [root];
+        initial st_exp: [bool] = [false];
+        initial .st = state;
+        initial .po = post;
+        while st_rid.len > 0;
+        top = st_rid.len - 1;
+        rid = get_int(st_rid, top, -1);
+        expanded = get_bool(st_exp, top, false);
+        r_rest = st_rid.slice(0, top);
+        e_rest = st_exp.slice(0, top);
+        if expanded {
+          if get_int(st, rid, 0) == 1 {
+            st' = set_int(st, rid, 2);
+            po' = po.push(rid);
+          };
+          st_rid' = r_rest;
+          st_exp' = e_rest;
+        } else if get_int(st, rid, 0) != 0 {
+          st_rid' = r_rest;
+          st_exp' = e_rest;
+        } else {
+          st1 = set_int(st, rid, 1);
+          st' = st1;
+          (sr2, se2) = push_region_deps(m, value_producer, rid, st1, r_rest.push(rid), e_rest.push(true));
+          st_rid' = sr2;
+          st_exp' = se2;
+        };
+      };
+      state' = dfs.st;
+      post' = dfs.po;
+    };
+  }.post
+}
+
+/// Checks whether every child region and outer lambda callee inside [reg] satisfies [sub_ok]/[fcf].
+local region_outer_ok(
+  m: ZirModule,
+  value_producer: [int],
+  reg: Region,
+  sub_ok: [bool],
+  fcf: [bool],
+) -> bool = loop ni {
+  initial .ok = true;
+  while ni < reg.nodes.len && ok;
+  nid = get_int(reg.nodes, ni, -1);
+  kids = node_child_regions(m, nid);
+  k_ok = loop j {
+    initial .acc = true;
+    while j < kids.len && acc;
+    if !get_bool(sub_ok, get_int(kids, j, -1), false) {
+      acc' = false;
+    };
+  }.acc;
+  lams = outer_lambda_bodies(m, value_producer, nid);
+  l_ok = loop j {
+    initial .acc = k_ok;
+    while j < lams.len && acc;
+    if !get_bool(fcf, get_int(lams, j, -1), false) {
+      acc' = false;
+    };
+  }.acc;
+  if !l_ok {
+    ok' = false;
+  };
+}.ok;
+
+/// Computes `region_pure_total`, `region_cannot_fail`, and `fuse_region_cannot_fail` bottom-up.
+local compute_region_tables(
+  m: ZirModule,
+  value_producer: [int],
+  value_const: [int],
+  remap_by_node: [int],
+  postorder: [int],
+) -> ([bool], [bool], [bool]) {
+  r_len = m.regions.len;
+  res = loop pi {
+    initial .rpt = fill_bools(r_len, false);
+    initial .rcf = fill_bools(r_len, false);
+    initial sub_ok = fill_bools(r_len, false);
+    initial .fcf = fill_bools(r_len, false);
+    while pi < postorder.len;
+    rid = get_int(postorder, pi, -1);
+    reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+    pure = loop ni {
+      initial .ok = rid >= 0 && rid < r_len;
+      while ni < reg.nodes.len && ok;
+      nid = get_int(reg.nodes, ni, -1);
+      if !node_pure_total_with_table(m, value_producer, value_const, remap_by_node, nid, rpt) {
+        ok' = false;
+      };
+    }.ok;
+    no_fail = loop vi {
+      initial .ok = pure;
+      while vi < reg.results.len && ok;
+      vid = get_int(reg.results, vi, -1);
+      if !(static_failure_atom_raw(m, value_producer, vid) is #none) || vid < 0 || vid >= m.edge_facts.len {
+        ok' = false;
+      } else if type_admits_atom_impl(edge_fact_of(m, vid).ty) {
+        ok' = false;
+      };
+    }.ok;
+    outer_ok = region_outer_ok(m, value_producer, reg, sub_ok, fcf);
+    rpt' = set_bool(rpt, rid, pure);
+    rcf' = set_bool(rcf, rid, no_fail);
+    sub_ok' = set_bool(sub_ok, rid, outer_ok);
+    fcf' = set_bool(fcf, rid, no_fail && outer_ok);
+  };
+  (res.rpt, res.rcf, res.fcf)
+}
+
+/// Builds all memoized region/function purity tables in one iterative `O(V + E)` pass.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [value_producer]: Dense `ValueId -> NodeId` table (`-1` if param).
+/// - [value_const]: Dense `ValueId -> ConstId` table (`-1` if non-const).
+/// - [remap_by_node]: Dense `NodeId -> remap index` table (`-1` if absent).
+///
+/// ## Returns
+/// Populated [PurityCache].
+purity_cache_build(
+  m: ZirModule,
+  value_producer: [int],
+  value_const: [int],
+  remap_by_node: [int],
+) -> PurityCache {
+  postorder = compute_region_postorder(m, value_producer);
+  (rpt, rcf, fcf) = compute_region_tables(m, value_producer, value_const, remap_by_node, postorder);
+  func_fcf = loop fi {
+    initial .out: [bool] = [];
+    while fi < m.funcs.len;
+    fn_def = m.funcs[fi] else #outOfBounds -> default_func_def();
+    out' = out.push(get_bool(fcf, fn_def.body, false));
+  }.out;
+  r_len = m.regions.len;
+  plain_safe = loop pi {
+    initial .ps = fill_bools(r_len, false);
+    while pi < postorder.len;
+    rid = get_int(postorder, pi, -1);
+    reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+    safe = loop ni {
+      initial .ok = rid >= 0 && rid < r_len;
+      while ni < reg.nodes.len && ok;
+      nid = get_int(reg.nodes, ni, -1);
+      if !node_plain_fuse_safe(m, value_producer, value_const, remap_by_node, nid, rpt, fcf, func_fcf, ps) {
+        ok' = false;
+      };
+    }.ok;
+    ps' = set_bool(ps, rid, safe);
+  }.ps;
+  PurityCache(
+    region_pure_total: rpt,
+    region_cannot_fail: rcf,
+    fuse_region_cannot_fail: fcf,
+    region_plain_fuse_safe: plain_safe,
+  )
+}

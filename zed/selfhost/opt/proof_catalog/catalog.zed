@@ -1,0 +1,171 @@
+//! Static 18-entry proof-unlock catalog queries, completeness checks, and canonical BLAKE3 digest.
+//!
+//! Mirrors: crates/zed-opt/src/proof_catalog/catalog.rs (`R7-00/zed-trivial-proofs`) in pure
+//! `SyntaxMode::DotAssign` Zed directly over live `opt.strategy.{types,catalog}` and `hash.hasher`. Produces
+//! a 32-byte BLAKE3-256 digest bit-for-bit identical to Rust `zed_opt::proof_catalog_digest`.
+//!
+//! Invariants: the catalog has exactly 18 entries covering every `OptimizationUnlockId` variant, and
+//! [unlock_entry] returns the same descriptor for an ID on every call; the digest hashes the domain tag, the
+//! entry count, and then every entry in ID order (fixed fields, name, summary, and length-prefixed proof and
+//! pass lists), so the Rust and Zed digests agree byte for byte. Complexity: $O(1)$ per lookup; $O(18)$ per
+//! pass-coverage query; the digest is linear in the total byte length of the 18 entries.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import opt.proof_catalog.catalog_data.{unlock_entry_data};
+
+import opt.proof_catalog.types.{
+  OptimizationUnlockId,
+  ProofUnlockEntry,
+  all_optimization_unlocks,
+  optimization_unlock_index,
+  static_proof_source_tag,
+};
+
+import opt.strategy.catalog.{passes_eliminated_by_zed, passes_simplified_by_zed};
+
+import opt.strategy.types.{ClassicalPassId, classical_pass_index, pass_complexity_tag};
+
+/// Canonical BLAKE3 domain tag for [proof_catalog_digest].
+proof_catalog_digest_domain() -> Utf8String = "zed.opt.proof_catalog.v1";
+
+/// Exhaustive $O(1)$ lookup returning the static `ProofUnlockEntry` for unlock [id].
+///
+/// ## Params
+/// - [id]: Target `OptimizationUnlockId`.
+///
+/// ## Returns
+/// Matching `ProofUnlockEntry`.
+unlock_entry(id: OptimizationUnlockId) -> ProofUnlockEntry = unlock_entry_data(id);
+
+/// Tests whether `ClassicalPassId` [pass] is backed by at least one `ProofUnlockEntry`.
+///
+/// ## Params
+/// - [pass]: Target `ClassicalPassId`.
+///
+/// ## Returns
+/// `true` iff at least one catalog entry lists [pass] in `linked_classical_passes`.
+has_proof_unlock_for_pass(pass: ClassicalPassId) -> bool {
+  want = classical_pass_index(pass);
+  unlocks = all_optimization_unlocks();
+  // Scan all 18 entries and their linked classical pass arrays.
+  loop i {
+    initial .hit = false;
+    while i < unlocks.len && !hit;
+    uid = unlocks[i] else #outOfBounds -> #aliasFreeVectorization;
+    entry = unlock_entry(uid);
+    matched = loop j {
+      initial .found = false;
+      while j < entry.linked_classical_passes.len && !found;
+      cp = entry.linked_classical_passes[j] else #outOfBounds -> #mem2RegSroa;
+      if classical_pass_index(cp) == want {
+        found' = true;
+      };
+    }.found;
+    if matched {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Returns all `OptimizationUnlockId`s backing classical pass [pass].
+///
+/// ## Params
+/// - [pass]: Target `ClassicalPassId`.
+///
+/// ## Returns
+/// Ordered list of backing `OptimizationUnlockId`s.
+unlocks_for_classical_pass(pass: ClassicalPassId) -> [OptimizationUnlockId] {
+  want = classical_pass_index(pass);
+  unlocks = all_optimization_unlocks();
+  // Collect every unlock id whose `linked_classical_passes` contains `pass`.
+  loop i {
+    initial .out: [OptimizationUnlockId] = [];
+    while i < unlocks.len;
+    uid = unlocks[i] else #outOfBounds -> #aliasFreeVectorization;
+    entry = unlock_entry(uid);
+    matched = loop j {
+      initial .found = false;
+      while j < entry.linked_classical_passes.len && !found;
+      cp = entry.linked_classical_passes[j] else #outOfBounds -> #mem2RegSroa;
+      if classical_pass_index(cp) == want {
+        found' = true;
+      };
+    }.found;
+    if matched {
+      out' = out.push(uid);
+    };
+  }.out
+}
+
+/// Returns `true` iff every classical pass in [passes] is backed by a catalog proof unlock.
+///
+/// ## Params
+/// - [passes]: slice of `ClassicalPassId` values.
+///
+/// ## Returns
+/// `true` iff all passes are covered.
+all_passes_backed_by_proofs(passes: [ClassicalPassId]) -> bool {
+  // Check every listed classical pass against the 18-entry catalog.
+  loop i {
+    initial .ok = true;
+    while i < passes.len && ok;
+    p = passes[i] else #outOfBounds -> #mem2RegSroa;
+    if !has_proof_unlock_for_pass(p) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Verifies that every `EliminatedByConstruction` and `SimplifiedToLinearProof` strategy pass is covered.
+///
+/// ## Returns
+/// `true` iff both strategy sets have complete proof-unlock coverage.
+all_strategy_eliminated_and_simplified_covered() -> bool = all_passes_backed_by_proofs(
+  passes_eliminated_by_zed(),
+)
+  && all_passes_backed_by_proofs(passes_simplified_by_zed());
+
+/// Computes the deterministic canonical 32-byte BLAKE3-256 digest over all 18 catalog entries.
+///
+/// Matches Rust `zed_opt::proof_catalog_digest()` byte-for-byte.
+///
+/// ## Returns
+/// 32-byte `Digest` over all 18 proof-unlock entries.
+proof_catalog_digest() -> Digest {
+  unlocks = all_optimization_unlocks();
+  h0 = hasher_with_domain(proof_catalog_digest_domain()).write_u64(unlocks.len);
+  // Feed each entry's fixed metadata, strings, supporting proofs, and linked passes in order.
+  h_end = loop i {
+    initial .h = h0;
+    while i < unlocks.len;
+    uid = unlocks[i] else #outOfBounds -> #aliasFreeVectorization;
+    e = unlock_entry(uid);
+    meta = [
+      optimization_unlock_index(e.id),
+      static_proof_source_tag(e.primary_proof),
+      pass_complexity_tag(e.classical_cost),
+      pass_complexity_tag(e.zed_cost),
+      if e.requires_affine_layout then 1 else 0,
+      if e.cryptosafe_admissible then 1 else 0,
+    ];
+    h1 = h.write_bytes(meta).write_str(e.name).write_str(e.summary);
+    // Hash supporting proof tags prefixed by length.
+    h2 = loop j {
+      initial .hs = h1.write_u64(e.supporting_proofs.len);
+      while j < e.supporting_proofs.len;
+      sup = e.supporting_proofs[j] else #outOfBounds -> #edgeFactDomain;
+      hs' = hs.write_u8(static_proof_source_tag(sup));
+    }.hs;
+    // Hash linked classical pass indices prefixed by length.
+    h' = loop k {
+      initial .hc = h2.write_u64(e.linked_classical_passes.len);
+      while k < e.linked_classical_passes.len;
+      cp = e.linked_classical_passes[k] else #outOfBounds -> #mem2RegSroa;
+      hc' = hc.write_u8(classical_pass_index(cp));
+    }.hc;
+  }.h;
+  h_end.finish
+}

@@ -1,0 +1,233 @@
+//! Runtime C-ABI symbol registry and `IrModule` declarations for `zed_rt_*` and `zed_jit_*` shims.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_symbols.rs
+
+import codegen.s3_core.clif_ir.{IrModule, IrSig, IrType, ir_module_declare_func};
+
+import codegen.str_ops.{StrRtSymbols, declare_str_rt_symbols};
+
+/// Declared SSA function handles for all core `zed_rt_*` and `zed_jit_*` runtime calls.
+///
+/// ## Fields
+/// - [inc_rc]..[par_bool_combine_full_scan]: Core runtime symbol IDs.
+/// - [str_syms]: Declared [StrRtSymbols] sub-table.
+/// - [total_declared]: Total runtime symbols declared across core, string, coll, and join groups.
+struct RtSymbols {
+  inc_rc: int,
+  dec_rc: int,
+  promote_rc_atomic: int,
+  inc_rc_atomic: int,
+  dec_rc_atomic: int,
+  stack_enter: int,
+  stack_leave: int,
+  fuel_enter: int,
+  fuel_exit: int,
+  str_new: int,
+  str_concat: int,
+  closure_fn_ptr: int,
+  closure_capture: int,
+  port_stdout: int,
+  port_stderr: int,
+  port_stdin: int,
+  port_clock: int,
+  port_clock_now: int,
+  tuple_new: int,
+  tuple_reuse: int,
+  tuple_get: int,
+  array_new: int,
+  array_reuse: int,
+  array_get: int,
+  array_get_unchecked: int,
+  array_slice: int,
+  len: int,
+  atom_wrap: int,
+  atom_wrap_reuse: int,
+  atom_tag: int,
+  atom_payload: int,
+  atom_is: int,
+  user_atom_id: int,
+  closure_new: int,
+  closure_reuse: int,
+  drop_words: int,
+  const_bigint: int,
+  const_rat: int,
+  const_bytes: int,
+  const_str: int,
+  prim_unary: int,
+  prim_binary: int,
+  i64_div_euclid: int,
+  i64_rem_pos: int,
+  record_make: int,
+  record_get: int,
+  record_with: int,
+  record_take: int,
+  tuple_take: int,
+  record_refill: int,
+  tuple_refill: int,
+  drop_residual: int,
+  translate_port_word: int,
+  box_alloc_zeroed: int,
+  write_hole_slot: int,
+  par_bool_run: int,
+  par_bool_combine_full_scan: int,
+  str_syms: StrRtSymbols,
+  total_declared: int,
+}
+
+/// Returns the core `(symbol_name, params, returns)` C-ABI specification table.
+///
+/// ## Returns
+/// Ordered list of core `zed_rt_*` and `zed_jit_*` symbol specifications.
+rt_core_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
+  v0: [IrType] = [];
+  w: [IrType] = [#i64, #i64];
+  cw: [IrType] = [#i64, #i64, #i64];
+  caw: [IrType] = [#i64, #i64, #i64, #i64];
+  capl: [IrType] = [#i64, #i64, #i64, #i64];
+  [
+    ("zed_rt_inc_rc", cw, v0),
+    ("zed_rt_dec_rc", cw, v0),
+    ("zed_rt_promote_rc_atomic", cw, v0),
+    ("zed_rt_inc_rc_atomic", cw, v0),
+    ("zed_rt_dec_rc_atomic", cw, v0),
+    ("zed_rt_stack_enter", [#i64], w),
+    ("zed_rt_stack_leave", [#i64], v0),
+    ("zed_rt_fuel_enter", [#i64, #i32, #i64], [#i64]),
+    ("zed_rt_fuel_exit", [#i64, #i32], v0),
+    ("zed_rt_str_new", [#i64, #i64, #i64], w),
+    ("zed_rt_str_concat", [#i64, #i64, #i64, #i64, #i64], w),
+    ("zed_rt_closure_fn_ptr", cw, [#i64]),
+    ("zed_rt_closure_capture", [#i64, #i64, #i64, #i64], w),
+    ("zed_rt_port_stdout_write", cw, w),
+    ("zed_rt_port_stderr_write", cw, w),
+    ("zed_rt_port_stdin_read_line", [#i64], w),
+    ("zed_rt_port_clock_monotonic_ns", [#i64], w),
+    ("zed_rt_port_clock_now", [#i64], w),
+    ("zed_jit_tuple_new_owned", capl, w),
+    ("zed_jit_tuple_reuse_owned", [#i64, #i64, #i64, #i64, #i64, #i64], w),
+    ("zed_jit_tuple_get_owned", [#i64, #i64, #i64, #i64, #i64], w),
+    ("zed_jit_array_new_owned", capl, w),
+    ("zed_jit_array_reuse_owned", [#i64, #i64, #i64, #i64, #i64, #i64], w),
+    ("zed_jit_array_get_owned", [#i64, #i64, #i64, #i64, #i64, #i64], w),
+    ("zed_jit_array_get_unchecked_owned", [#i64, #i64, #i64, #i64], w),
+    ("zed_jit_array_slice_owned", [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64], w),
+    ("zed_jit_len", caw, w),
+    ("zed_jit_atom_wrap_owned", [#i64, #i64, #i32, #i64, #i64], w),
+    ("zed_jit_atom_wrap_reuse_owned", [#i64, #i64, #i64, #i64, #i32, #i64, #i64], w),
+    ("zed_jit_atom_tag", caw, w),
+    ("zed_jit_atom_payload_owned", caw, w),
+    ("zed_jit_atom_is", [#i64, #i64, #i64, #i32], [#i8]),
+    ("zed_jit_user_atom_id", cw, [#i64]),
+    ("zed_jit_closure_new_owned", [#i64, #i64, #i64, #i64, #i64, #i64], w),
+    ("zed_jit_closure_reuse_owned", [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64], w),
+    ("zed_jit_drop_words", [#i64, #i64, #i64], v0),
+    ("zed_jit_const_bigint", [#i64, #i64, #i8, #i64, #i64], w),
+    ("zed_jit_const_rat", capl, w),
+    ("zed_jit_const_bytes", capl, w),
+    ("zed_jit_const_str", capl, w),
+    ("zed_jit_prim_unary", [#i64, #i32, #i64, #i64, #i64], w),
+    ("zed_jit_prim_binary", [#i64, #i32, #i64, #i64, #i64, #i64, #i64], w),
+    ("zed_jit_i64_div_euclid", w, [#i64]),
+    ("zed_jit_i64_rem_pos", w, [#i64]),
+    ("zed_jit_record_make_owned", capl, w),
+    ("zed_jit_record_get_owned", [#i64, #i64, #i64, #i64, #i32], w),
+    ("zed_jit_record_with_owned", [#i64, #i64, #i64, #i64, #i32, #i64, #i64], w),
+    ("zed_jit_record_take_owned", [#i64, #i64, #i64, #i64, #i32], w),
+    ("zed_jit_tuple_take_owned", [#i64, #i64, #i64, #i64, #i64], w),
+    ("zed_jit_record_refill_owned", [#i64, #i64, #i64, #i32, #i64, #i64], v0),
+    ("zed_jit_tuple_refill_owned", [#i64, #i64, #i64, #i64, #i64, #i64], v0),
+    ("zed_jit_drop_residual_owned", [#i64, #i64, #i64, #i64], v0),
+    ("zed_jit_translate_port_word", [#i64, #i64, #i64], w),
+    ("zed_jit_box_alloc_zeroed_owned", capl, w),
+    ("zed_jit_write_hole_slot_owned", [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64], v0),
+    ("zed_rt_par_bool_run", [#i64, #i8, #i64, #i64], w),
+    ("zed_rt_par_bool_combine_full_scan", [#i64, #i8, #i64, #i64], w),
+  ]
+}
+
+/// Declares every core and string runtime symbol in [m], returning `(updated_module, RtSymbols)`.
+///
+/// ## Params
+/// - [m]: Target [IrModule].
+///
+/// ## Returns
+/// Pair `(updated_module, RtSymbols)`.
+declare_rt_symbols(m: IrModule) -> (IrModule, RtSymbols) {
+  specs = rt_core_symbol_specs();
+  r = loop i {
+    initial .mc = m;
+    initial .ids: [int] = [];
+    while i < specs.len;
+    sp = specs[i] else #outOfBounds -> ("", [], []);
+    (name, ps, rs) = sp;
+    p = ir_module_declare_func(mc, name, IrSig(params: ps, returns: rs), false);
+    (m2, fid) = p;
+    mc' = m2;
+    ids' = ids.push(fid);
+  };
+  ps = declare_str_rt_symbols(r.mc);
+  (m_fin, str_syms) = ps;
+  g = (k: int) -> r.ids[k] else #outOfBounds -> 0;
+  syms = RtSymbols(
+    inc_rc: g(0),
+    dec_rc: g(1),
+    promote_rc_atomic: g(2),
+    inc_rc_atomic: g(3),
+    dec_rc_atomic: g(4),
+    stack_enter: g(5),
+    stack_leave: g(6),
+    fuel_enter: g(7),
+    fuel_exit: g(8),
+    str_new: g(9),
+    str_concat: g(10),
+    closure_fn_ptr: g(11),
+    closure_capture: g(12),
+    port_stdout: g(13),
+    port_stderr: g(14),
+    port_stdin: g(15),
+    port_clock: g(16),
+    port_clock_now: g(17),
+    tuple_new: g(18),
+    tuple_reuse: g(19),
+    tuple_get: g(20),
+    array_new: g(21),
+    array_reuse: g(22),
+    array_get: g(23),
+    array_get_unchecked: g(24),
+    array_slice: g(25),
+    len: g(26),
+    atom_wrap: g(27),
+    atom_wrap_reuse: g(28),
+    atom_tag: g(29),
+    atom_payload: g(30),
+    atom_is: g(31),
+    user_atom_id: g(32),
+    closure_new: g(33),
+    closure_reuse: g(34),
+    drop_words: g(35),
+    const_bigint: g(36),
+    const_rat: g(37),
+    const_bytes: g(38),
+    const_str: g(39),
+    prim_unary: g(40),
+    prim_binary: g(41),
+    i64_div_euclid: g(42),
+    i64_rem_pos: g(43),
+    record_make: g(44),
+    record_get: g(45),
+    record_with: g(46),
+    record_take: g(47),
+    tuple_take: g(48),
+    record_refill: g(49),
+    tuple_refill: g(50),
+    drop_residual: g(51),
+    translate_port_word: g(52),
+    box_alloc_zeroed: g(53),
+    write_hole_slot: g(54),
+    par_bool_run: g(55),
+    par_bool_combine_full_scan: g(56),
+    str_syms:,
+    total_declared: specs.len + 17,
+  );
+  (m_fin, syms)
+}

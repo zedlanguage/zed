@@ -1,0 +1,386 @@
+//! Alpha-invariant semantic revision diff (`zedc diff [--impact]`).
+//!
+//! Mirrors: crates/zedc/src/diff_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.decl_item.{StructField};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.format.{format_expr, format_type};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+import zedc.core.text.{sort_strings, str_join, str_split_once};
+
+import zedc.doc_commands.{unwrap_annotated_id};
+
+/// CLI arguments for `zedc diff`.
+///
+/// Mirrors `DiffArgs`.
+///
+/// ## Fields
+/// - [old]: Base `.zed` file path or `old..new` pair.
+/// - [new_path]: Optional revised `.zed` file path.
+/// - [impact]: Emit breaking-change impact worklist with `RepairSafety` tags.
+/// - [json]: Emit `zedc.diff.v1` JSON.
+/// - [dot_assign]: Parse using `#dotAssign`.
+struct DiffArgs { old: Utf8String, new_path: Utf8String | #none, impact: bool, json: bool, dot_assign: bool }
+
+/// One declaration-level semantic change reported by `zedc diff`.
+///
+/// Mirrors `SemanticChange`.
+///
+/// ## Fields
+/// - [name]: Declaration name.
+/// - [kind]: Declaration kind (`"fn"`, `"struct"`, `"type"`).
+/// - [change]: Change classification (`"added"`, `"removed"`, `"signature-changed"`, `"body-changed"`).
+/// - [breaking]: `true` when callers may break.
+/// - [repair_safety]: Repair safety tier label.
+struct SemanticChange {
+  name: Utf8String,
+  kind: Utf8String,
+  change: Utf8String,
+  breaking: bool,
+  repair_safety: Utf8String,
+}
+
+/// Indexed canonical signature and body for one public top-level declaration.
+///
+/// ## Fields
+/// - [kind]: Declaration kind (`"fn"`, `"struct"`, `"type"`).
+/// - [sig]: Canonical signature string.
+/// - [body]: Canonical body string.
+struct DeclSigEntry { kind: Utf8String, sig: Utf8String, body: Utf8String }
+
+/// Resolves `<old> <new>` or `<old>..<new>` diff path arguments.
+///
+/// Mirrors `resolve_diff_paths`.
+///
+/// ## Params
+/// - [old]: First argument (`<old>` or `<old>..<new>`).
+/// - [new_opt]: Optional second argument `<new>`.
+///
+/// ## Returns
+/// `#ok((old_path, new_path))` or `#err(reason)`.
+resolve_diff_paths(old: Utf8String, new_opt: Utf8String | #none) -> #ok((Utf8String, Utf8String))
+  | #err(Utf8String) = match new_opt {
+  #none -> match str_split_once(old, "..") {
+    #none -> #err("expected `<old> <new>` or `<old>..<new>` for `zedc diff`"),
+    pair -> #ok(pair),
+  },
+  n -> #ok((old, n)),
+};
+
+/// Formats the parameter type list of a function declaration for signature comparison.
+local format_fn_param_types(ast: AstArena, it: StringInterner, params: [Param]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < params.len;
+    t_str = match params[i] {
+      #outOfBounds -> "_",
+      p -> match p.ty { #none -> "_", tid -> format_type(ast, it, tid) },
+    };
+    acc' = acc.push(t_str);
+  }.acc;
+  str_join(parts, ",")
+}
+
+/// Formats typed fields of a struct declaration for signature comparison.
+local format_struct_fields_sig(ast: AstArena, it: StringInterner, fields: [StructField]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < fields.len;
+    acc' = match fields[i] {
+      #outOfBounds -> acc,
+      #typed(tf) -> acc.push(interner_resolve_or_empty(it, tf.name) ++ ":" ++ format_type(ast, it, tf.ty)),
+      #import(_) -> acc,
+    };
+  }.acc;
+  str_join(parts, ",")
+}
+
+/// Indexes every public `fn`, `struct`, and `type` declaration in [source] into a sorted-key map.
+///
+/// Mirrors `index_canonical_decls`.
+///
+/// ## Params
+/// - [source]: Input `.zed` source.
+/// - [mode]: Active syntax mode.
+///
+/// ## Returns
+/// `#ok((sorted_names, decl_map))` or `#err(reason)`.
+index_canonical_decls(source: Utf8String, mode: SyntaxMode) -> #ok(
+  ([Utf8String], Map(Utf8String, DeclSigEntry)),
+)
+  | #err(Utf8String) {
+  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+  if parsed.errors.len > 0 {
+    #err("failed to parse source for semantic diff (" ++ diag_int_dec(parsed.errors.len) ++ " error(s))")
+  } else {
+    st = loop i {
+      initial .names: [Utf8String] = [];
+      initial .tbl: Map(Utf8String, DeclSigEntry) = Map();
+      while i < parsed.top_decls.len;
+      raw = parsed.top_decls[i] else #outOfBounds -> -1;
+      id = unwrap_annotated_id(parsed.arena, raw);
+      entry = match arena_decl(parsed.arena, id) {
+        #function(f) -> if f.is_local { #none } else {
+          nm = interner_resolve_or_empty(it, f.name);
+          ps = format_fn_param_types(parsed.arena, it, f.params);
+          rs = match f.ret_ty { #none -> "()", t -> format_type(parsed.arena, it, t) };
+          bs = format_expr(parsed.arena, it, f.body);
+          (nm, DeclSigEntry(kind: "fn", sig: "(" ++ ps ++ ")->" ++ rs, body: bs))
+        },
+        #struct(s) -> if s.is_local { #none } else {
+          nm = interner_resolve_or_empty(it, s.name);
+          fs = format_struct_fields_sig(parsed.arena, it, s.fields);
+          (nm, DeclSigEntry(kind: "struct", sig: fs, body: fs))
+        },
+        #typeAlias(ta) -> if ta.is_local { #none } else {
+          nm = interner_resolve_or_empty(it, ta.name);
+          ts = format_type(parsed.arena, it, ta.ty);
+          (nm, DeclSigEntry(kind: "type", sig: ts, body: ts))
+        },
+        _ -> #none,
+      };
+      (names', tbl') = match entry {
+        #none -> (names, tbl),
+        pair -> {
+          (nm, rec) = pair;
+          next_names = if tbl.contains(nm) then names else names.push(nm);
+          (next_names, tbl.set(nm, rec))
+        },
+      };
+    };
+    #ok((sort_strings(st.names), st.tbl))
+  }
+}
+
+/// Classifies one existing declaration [nm] present in [old_map] against [new_map] and ZIR hashes.
+local diff_existing_decl(
+  nm: Utf8String,
+  o_ent: DeclSigEntry,
+  new_map: Map(Utf8String, DeclSigEntry),
+  old_zir: Map(Utf8String, Utf8String),
+  new_zir: Map(Utf8String, Utf8String),
+) -> SemanticChange | #none = match new_map.get(nm) {
+  #notFound -> SemanticChange(
+    name: nm,
+    kind: o_ent.kind,
+    change: "removed",
+    breaking: true,
+    repair_safety: "manual-review",
+  ),
+  n_ent -> if o_ent.sig != n_ent.sig {
+    SemanticChange(
+      name: nm,
+      kind: o_ent.kind,
+      change: "signature-changed",
+      breaking: true,
+      repair_safety: "needs-callsite-update",
+    )
+  } else {
+    body_diff = match old_zir.get(nm) {
+      #notFound -> o_ent.body != n_ent.body,
+      ha -> match new_zir.get(nm) { #notFound -> o_ent.body != n_ent.body, hb -> ha != hb },
+    };
+    if body_diff {
+      SemanticChange(
+        name: nm,
+        kind: o_ent.kind,
+        change: "body-changed",
+        breaking: false,
+        repair_safety: "auto-safe",
+      )
+    } else { #none }
+  },
+};
+
+/// Computes an alpha-invariant semantic diff between [old_src] and [new_src], using optional precomputed ZIR
+/// alpha-function hash maps when supplied.
+///
+/// Mirrors `compute_semantic_diff`.
+///
+/// ## Params
+/// - [old_src]: Base `.zed` source.
+/// - [new_src]: Revised `.zed` source.
+/// - [mode]: Syntax mode.
+/// - [old_zir]: Optional base alpha-ZIR function hashes keyed by name.
+/// - [new_zir]: Optional revised alpha-ZIR function hashes keyed by name.
+///
+/// ## Returns
+/// `#ok([SemanticChange])` or `#err(reason)`.
+compute_semantic_diff_with_hashes(
+  old_src: Utf8String,
+  new_src: Utf8String,
+  mode: SyntaxMode,
+  old_zir: Map(Utf8String, Utf8String),
+  new_zir: Map(Utf8String, Utf8String),
+) -> #ok([SemanticChange]) | #err(Utf8String) {
+  match index_canonical_decls(old_src, mode) {
+    #err(e) -> #err(e),
+    #ok(op) -> {
+      (old_names, old_map) = op;
+      match index_canonical_decls(new_src, mode) {
+        #err(e) -> #err(e),
+        #ok(np) -> {
+          (new_names, new_map) = np;
+          c1 = loop i {
+            initial .out: [SemanticChange] = [];
+            while i < old_names.len;
+            nm = old_names[i] else #outOfBounds -> "";
+            out' = match old_map.get(nm) {
+              #notFound -> out,
+              o_ent -> match diff_existing_decl(nm, o_ent, new_map, old_zir, new_zir) {
+                #none -> out,
+                ch -> out.push(ch),
+              },
+            };
+          }.out;
+          c2 = loop j {
+            initial .out = c1;
+            while j < new_names.len;
+            nm = new_names[j] else #outOfBounds -> "";
+            out' = if old_map.contains(nm) { out } else {
+              match new_map.get(nm) {
+                #notFound -> out,
+                n_ent -> out.push(
+                  SemanticChange(
+                    name: nm,
+                    kind: n_ent.kind,
+                    change: "added",
+                    breaking: false,
+                    repair_safety: "auto-safe",
+                  ),
+                ),
+              }
+            };
+          }.out;
+          #ok(c2)
+        },
+      }
+    },
+  }
+}
+
+/// Computes a syntax-level declaration diff using empty ZIR hash maps.
+///
+/// ## Params
+/// - [old_src]: Base `.zed` source.
+/// - [new_src]: Revised `.zed` source.
+/// - [mode]: Syntax mode.
+///
+/// ## Returns
+/// `#ok([SemanticChange])` or `#err(reason)`.
+compute_semantic_diff(old_src: Utf8String, new_src: Utf8String, mode: SyntaxMode) -> #ok([SemanticChange])
+  | #err(Utf8String) {
+  compute_semantic_diff_with_hashes(old_src, new_src, mode, Map(), Map())
+}
+
+/// Renders plain-text output for `zedc diff`.
+///
+/// ## Params
+/// - [old_path]: Base path label.
+/// - [new_path]: Revised path label.
+/// - [changes]: Computed semantic changes.
+/// - [impact]: Whether `--impact` details are included.
+///
+/// ## Returns
+/// Formatted plain-text report.
+render_diff_plain(
+  old_path: Utf8String,
+  new_path: Utf8String,
+  changes: [SemanticChange],
+  impact: bool,
+) -> Utf8String {
+  if changes.len == 0 { "diff " ++ old_path ++ ".." ++ new_path ++ ": 0 semantic changes" } else {
+    hdr = "diff "
+      ++ old_path
+      ++ ".."
+      ++ new_path
+      ++ ": "
+      ++ diag_int_dec(changes.len)
+      ++ " semantic change(s)";
+    lines = loop i {
+      initial .acc: [Utf8String] = [hdr];
+      while i < changes.len;
+      line = match changes[i] {
+        #outOfBounds -> "",
+        c -> {
+          base = "  [" ++ c.change ++ "] " ++ c.kind ++ " " ++ c.name;
+          if impact {
+            brk = if c.breaking then "true" else "false";
+            base ++ " (breaking=" ++ brk ++ ", safety=" ++ c.repair_safety ++ ")"
+          } else { base }
+        },
+      };
+      acc' = acc.push(line);
+    }.acc;
+    str_join(lines, "\n")
+  }
+}
+
+/// Renders deterministic `zedc.diff.v1` JSON output for `zedc diff --json`.
+///
+/// Mirrors `render_diff_json`.
+///
+/// ## Params
+/// - [old_path]: Base path label.
+/// - [new_path]: Revised path label.
+/// - [changes]: Computed semantic changes.
+/// - [impact]: Whether `--impact` was enabled.
+///
+/// ## Returns
+/// Deterministic JSON string.
+render_diff_json(
+  old_path: Utf8String,
+  new_path: Utf8String,
+  changes: [SemanticChange],
+  impact: bool,
+) -> Utf8String {
+  brk_cnt = loop i {
+    initial .acc = 0;
+    while i < changes.len;
+    inc = match changes[i] { #outOfBounds -> 0, c -> if c.breaking then 1 else 0 };
+    acc' = acc + inc;
+  }.acc;
+  w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.diff.v1");
+  w1 = jw_field_str(jw_field_str(w0, "old", old_path), "new", new_path);
+  w2 = jw_field_int(jw_field_bool(w1, "impact", impact), "breaking_count", brk_cnt);
+  w3 = jw_begin_field_arr(w2, "changes");
+  w4 = loop i {
+    initial .w = w3;
+    while i < changes.len;
+    w' = match changes[i] {
+      #outOfBounds -> w,
+      c -> {
+        a0 = jw_field_str(jw_field_str(jw_begin_obj(w), "name", c.name), "kind", c.kind);
+        a1 = jw_field_bool(jw_field_str(a0, "change", c.change), "breaking", c.breaking);
+        jw_end_obj(jw_field_str(a1, "repair_safety", c.repair_safety))
+      },
+    };
+  }.w;
+  jw_finish(jw_end_obj(jw_end_arr(w4)))
+}

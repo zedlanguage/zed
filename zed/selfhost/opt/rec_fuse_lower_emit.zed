@@ -1,0 +1,335 @@
+//! RVSDG `Theta` deforestation emitter for `#recDeforest` in `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_lower_emit.rs (`emit_opt_deforest_theta`, `emit_opt_deforest_gamma`,
+//! `emit_deforest_base`, `emit_deforest_rec`).
+//!
+//! ## Invariants
+//! - Replaces `(prod_call, cons_call)` with ONE `O(1)`-stack `Theta` carrying producer arguments plus the
+//!   consumer accumulator directly, eliminating every intermediate heap cons cell.
+//! - Preserves exact producer dispatch polarity (`base_bi` vs `rec_bi`).
+
+import opt.rec_fuse.analyze_core.{DeforestCand};
+
+import opt.rec_fuse.analyze_helpers.{topo_nodes};
+
+import opt.rec_fuse.zir_ops.{rf_edge_fact, rf_empty_region, rf_node_inputs, rf_node_outputs};
+
+import opt.rec_fuse_builder.{
+  OptCloneScratch,
+  OptEmitter,
+  opt_emitter_create_region,
+  opt_emitter_emit_const,
+  opt_emitter_emit_gamma,
+  opt_emitter_emit_theta,
+  opt_emitter_map_val,
+  opt_emitter_set_region_results,
+};
+
+import opt.rec_fuse_lower.{clone_node_opt};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Emits the base branch of the fused deforested `Gamma` (`emit_deforest_base`).
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [e]: Active `OptEmitter`.
+/// - [g_specs]: Forwarded branch `ParamSpec` list.
+/// - [fwd_len]: Count of producer `Gamma` forwarded values.
+/// - [k]: Count of producer loop parameters.
+/// - [c]: Matched `DeforestCand`.
+/// - [sc]: Active `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with updated `.e`, `.sc`, and allocated branch `.rid`.
+local emit_deforest_base(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  g_specs: [ParamSpec],
+  fwd_len: int,
+  k: int,
+  c: DeforestCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch, rid: RegionId } {
+  sp = span_synthetic();
+  cr = opt_emitter_create_region(e, #gammaBranch, g_specs);
+  nb = cr.region_id;
+  bp = cr.param_vals;
+  sc1 = sc with { vmap = sc.vmap.set(c.cons.base_acc_param, get_int(bp, fwd_len + k, 0)) };
+  ord = topo_nodes(region_orders, c.cons.base_br);
+  cloned = loop i {
+    initial .em = cr.e;
+    initial .cur_sc = sc1;
+    while i < ord.len;
+    st = clone_node_opt(m, region_orders, em, nb, get_int(ord, i, -1), cur_sc);
+    em' = st.e;
+    cur_sc' = st.sc;
+  };
+  base_reg = m.regions[c.cons.base_br] else #outOfBounds -> rf_empty_region();
+  base_res_old = get_int(base_reg.results, 0, 0);
+  mr = opt_emitter_map_val(cloned.em, cloned.cur_sc.vmap, base_res_old);
+  cf = opt_emitter_emit_const(mr.e, nb, #bool(false), edge_fact_typed(#bool), sp);
+  // Region results: `[false, prod_args[0..k], base_res]`.
+  b_res0 = loop i {
+    initial .out: [ValueId] = [cf.val_id];
+    while i < k;
+    out' = out.push(get_int(bp, fwd_len + i, 0));
+  }.out;
+  b_res = b_res0.push(mr.val);
+  e_fin = opt_emitter_set_region_results(cf.e, nb, b_res);
+  .e = e_fin;
+  .sc = cloned.cur_sc;
+  .rid = nb;
+}
+
+/// Emits the recursive step branch of the fused deforested `Gamma` (`emit_deforest_rec`).
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [e]: Active `OptEmitter`.
+/// - [g_specs]: Forwarded branch `ParamSpec` list.
+/// - [fwd_len]: Count of producer `Gamma` forwarded values.
+/// - [k]: Count of producer loop parameters.
+/// - [c]: Matched `DeforestCand`.
+/// - [sc]: Active `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with updated `.e`, `.sc`, and allocated branch `.rid`.
+local emit_deforest_rec(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  g_specs: [ParamSpec],
+  fwd_len: int,
+  k: int,
+  c: DeforestCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch, rid: RegionId } {
+  sp = span_synthetic();
+  cr = opt_emitter_create_region(e, #gammaBranch, g_specs);
+  nr = cr.region_id;
+  rp = cr.param_vals;
+  orig_pr = m.regions[c.prod.rec_br] else #outOfBounds -> rf_empty_region();
+  vm1 = loop i {
+    initial .vm = sc.vmap;
+    while i < orig_pr.params.len && i < fwd_len;
+    vm' = vm.set(get_int(orig_pr.params, i, -1), get_int(rp, i, 0));
+  }.vm;
+  // Clone producer recursive body excluding the self-call and cons constructor.
+  p_ord = topo_nodes(region_orders, c.prod.rec_br);
+  p_cl = loop i {
+    initial .em = cr.e;
+    initial .cur_sc = sc with { vmap = vm1 };
+    while i < p_ord.len;
+    nid = get_int(p_ord, i, -1);
+    if nid != c.prod.call_node && nid != c.prod.ctor_node {
+      st = clone_node_opt(m, region_orders, em, nr, nid, cur_sc);
+      em' = st.e;
+      cur_sc' = st.sc;
+    };
+  };
+  ctor_ins = rf_node_inputs(m, c.prod.ctor_node);
+  m_elem = opt_emitter_map_val(p_cl.em, p_cl.cur_sc.vmap, get_int(ctor_ins, 0, -1));
+  call_ins = rf_node_inputs(m, c.prod.call_node);
+  m_np = loop i {
+    initial .em = m_elem.e;
+    initial .vals: [ValueId] = [];
+    while i < call_ins.len;
+    mv = opt_emitter_map_val(em, p_cl.cur_sc.vmap, get_int(call_ins, i, -1));
+    em' = mv.e;
+    vals' = vals.push(mv.val);
+  };
+  // Feed producer head element and current accumulator straight into consumer fold body.
+  vm2 = p_cl.cur_sc.vmap
+    .set(c.cons.hd_val, m_elem.val)
+    .set(c.cons.rec_acc_param, get_int(rp, fwd_len + k, 0));
+  c_ord = topo_nodes(region_orders, c.cons.rec_br);
+  c_cl = loop i {
+    initial .em = m_np.em;
+    initial .cur_sc = p_cl.cur_sc with { vmap = vm2 };
+    while i < c_ord.len;
+    nid = get_int(c_ord, i, -1);
+    if nid != c.cons.hd_node && nid != c.cons.tl_node && nid != c.cons.tail_call {
+      st = clone_node_opt(m, region_orders, em, nr, nid, cur_sc);
+      em' = st.e;
+      cur_sc' = st.sc;
+    };
+  };
+  tc_ins = rf_node_inputs(m, c.cons.tail_call);
+  m_acc = opt_emitter_map_val(c_cl.em, c_cl.cur_sc.vmap, get_int(tc_ins, c.cons.acc_slot, -1));
+  ct = opt_emitter_emit_const(m_acc.e, nr, #bool(true), edge_fact_typed(#bool), sp);
+  // Region results: `[true, next_prod[0..k], next_acc]`.
+  r_res0 = loop i {
+    initial .out: [ValueId] = [ct.val_id];
+    while i < m_np.vals.len;
+    out' = out.push(get_int(m_np.vals, i, 0));
+  }.out;
+  r_res = r_res0.push(m_acc.val);
+  e_fin = opt_emitter_set_region_results(ct.e, nr, r_res);
+  .e = e_fin;
+  .sc = c_cl.cur_sc;
+  .rid = nr;
+}
+
+/// Emits the merged producer-consumer `Gamma` inside the deforested `ThetaBody`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [region_orders]: Per-region topological node schedules of [m].
+/// - [e]: Active `OptEmitter`.
+/// - [tb]: Fused `ThetaBody` `RegionId`.
+/// - [tp]: Parameter `ValueId`s of [tb].
+/// - [theta_facts]: `EdgeFact` list for the carried `Theta` slots.
+/// - [c]: Matched `DeforestCand`.
+/// - [sc]: Current `OptCloneScratch` old-to-new ID tables.
+///
+/// ## Returns
+/// Record of the updated emitter, scratch tables, and the `Gamma` output `ValueId`s.
+local emit_opt_deforest_gamma(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  tb: RegionId,
+  tp: [ValueId],
+  theta_facts: [EdgeFact],
+  c: DeforestCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch, outputs: [ValueId] } {
+  k = tp.len - 1;
+  pg_ins = rf_node_inputs(m, c.prod.gamma_node);
+  mp = opt_emitter_map_val(e, sc.vmap, get_int(pg_ins, 0, -1));
+  orig_fwds = slice_ints(pg_ins, 1, pg_ins.len);
+  mf = loop i {
+    initial .em = mp.e;
+    initial .vals: [ValueId] = [];
+    while i < orig_fwds.len;
+    mv = opt_emitter_map_val(em, sc.vmap, get_int(orig_fwds, i, -1));
+    em' = mv.e;
+    vals' = vals.push(mv.val);
+  };
+  fwd_len = mf.vals.len;
+  g_fwds = loop i {
+    initial .out = mf.vals;
+    while i < tp.len;
+    out' = out.push(get_int(tp, i, 0));
+  }.out;
+  g_specs0 = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < orig_fwds.len;
+    out' = out.push(param_spec_new(rf_edge_fact(m, get_int(orig_fwds, i, -1))));
+  }.out;
+  g_specs = loop i {
+    initial .out = g_specs0;
+    while i < theta_facts.len;
+    out' = out.push(param_spec_new(theta_facts[i] else #outOfBounds -> rf_edge_fact(m, -1)));
+  }.out;
+  g_facts = loop i {
+    initial .out = [edge_fact_typed(#bool)];
+    while i < theta_facts.len;
+    out' = out.push(theta_facts[i] else #outOfBounds -> rf_edge_fact(m, -1));
+  }.out;
+  br_base = emit_deforest_base(m, region_orders, mf.em, g_specs, fwd_len, k, c, sc);
+  br_rec = emit_deforest_rec(m, region_orders, br_base.e, g_specs, fwd_len, k, c, br_base.sc);
+  brs = if c.prod.base_bi == 0 then [br_base.rid, br_rec.rid] else [br_rec.rid, br_base.rid];
+  gm = opt_emitter_emit_gamma(br_rec.e, tb, mp.val, g_fwds, brs, g_facts, span_synthetic());
+  .e = gm.e;
+  .sc = br_rec.sc;
+  .outputs = gm.outputs;
+}
+
+/// Emits the single `O(1)`-stack deforested `Theta` replacing `(prod_call, cons_call)`.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [e]: Active `OptEmitter`.
+/// - [dst_r]: Destination caller `RegionId`.
+/// - [c]: Matched `DeforestCand`.
+/// - [sc]: Active `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with updated `.e`, `.sc`, and emitted `.theta_nid`.
+emit_opt_deforest_theta(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  dst_r: RegionId,
+  c: DeforestCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch, theta_nid: NodeId } {
+  sp = span_synthetic();
+  prod_ins = rf_node_inputs(m, c.prod_call);
+  cons_ins = rf_node_inputs(m, c.cons_call);
+  k = prod_ins.len;
+  m_acc = opt_emitter_map_val(e, sc.vmap, get_int(cons_ins, c.cons.acc_slot, -1));
+  m_inits = loop i {
+    initial .em = m_acc.e;
+    initial .vals: [ValueId] = [];
+    while i < prod_ins.len;
+    mv = opt_emitter_map_val(em, sc.vmap, get_int(prod_ins, i, -1));
+    em' = mv.e;
+    vals' = vals.push(mv.val);
+  };
+  inits = m_inits.vals.push(m_acc.val);
+  orig_prod_params = (m.regions[c.prod.body] else #outOfBounds -> rf_empty_region()).params;
+  cons_body_reg = m.regions[c.cons.body] else #outOfBounds -> rf_empty_region();
+  acc_fact = rf_edge_fact(m, get_int(cons_body_reg.params, c.cons.acc_slot, -1));
+  theta_facts0 = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < orig_prod_params.len;
+    fs' = fs.push(rf_edge_fact(m, get_int(orig_prod_params, i, -1)));
+  }.fs;
+  theta_facts = theta_facts0.push(acc_fact);
+  theta_specs = loop i {
+    initial .ss: [ParamSpec] = [];
+    while i < theta_facts.len;
+    ss' = ss.push(param_spec_new(theta_facts[i] else #outOfBounds -> rf_edge_fact(m, -1)));
+  }.ss;
+  cr = opt_emitter_create_region(m_inits.em, #thetaBody, theta_specs);
+  tb = cr.region_id;
+  tp = cr.param_vals;
+  vm1 = loop i {
+    initial .vm = sc.vmap;
+    while i < orig_prod_params.len && i < k;
+    vm' = vm.set(get_int(orig_prod_params, i, -1), get_int(tp, i, 0));
+  }.vm;
+  // Clone producer pre-Gamma header inside `tb`.
+  hdr_ord = topo_nodes(region_orders, c.prod.body);
+  hdr_cl = loop i {
+    initial .em = cr.e;
+    initial .cur_sc = sc with { vmap = vm1 };
+    initial done = false;
+    while i < hdr_ord.len && !done;
+    nid = get_int(hdr_ord, i, -1);
+    if nid == c.prod.gamma_node {
+      done' = true;
+    } else {
+      st = clone_node_opt(m, region_orders, em, tb, nid, cur_sc);
+      em' = st.e;
+      cur_sc' = st.sc;
+    };
+  };
+  gm = emit_opt_deforest_gamma(m, region_orders, hdr_cl.em, tb, tp, theta_facts, c, hdr_cl.cur_sc);
+  e_res = opt_emitter_set_region_results(gm.e, tb, gm.outputs);
+  th = opt_emitter_emit_theta(e_res, dst_r, tb, inits, theta_facts, sp);
+  c_outs = rf_node_outputs(m, c.cons_call);
+  vm2 = if c_outs.len > 0 { gm.sc.vmap.set(get_int(c_outs, 0, -1), get_int(th.outputs, k, 0)) } else {
+    gm.sc.vmap
+  };
+  .e = th.e;
+  .sc = gm.sc with { vmap = vm2, nmap = gm.sc.nmap.set(c.cons_call, th.node_id) };
+  .theta_nid = th.node_id;
+}

@@ -1,0 +1,192 @@
+//! Exact Cranelift SSA IR emission for two-level affine and GF(2) XOR bit-swizzle addressing.
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/swizzle_ir.rs
+
+import codegen.linalg.desc_la.{ScalarElemType, scalar_elem_clif_type, scalar_elem_log2_bytes};
+
+import codegen.linalg.tiling.{LayoutAccessPlan};
+
+import codegen.s2_core.bits.{int_str, u64_wrap};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_val, clif_func_new};
+
+import zir.layout.swizzle.{LayoutSwizzle, layout_swizzle_is_affine};
+
+import zir.layout.swizzle_gf2.{width_mask};
+
+/// Initializes a `(p0, ..., p_{n-1}) -> i64` C-ABI CLIF function signature.
+init_i64_sig(symbol: Utf8String, param_count: int) -> ClifFunc {
+  ps = loop i {
+    initial .out: [Utf8String] = [];
+    while i < param_count;
+    out' = out.push("i64");
+  }.out;
+  clif_func_new(symbol, ps, ["i64"])
+}
+
+/// Emits typed zero constant (`0.0f64`, `0.0f32`, or `0i64`) into [f].
+emit_typed_zero(f: ClifFunc, elem: ScalarElemType) -> (ClifFunc, Utf8String) {
+  (f1, v) = clif_fresh_val(f);
+  inst = match elem {
+    #f64 -> "  " ++ v ++ " = f64const 0x0.0",
+    #f32 -> "  " ++ v ++ " = f32const 0x0.0",
+    #i64 -> "  " ++ v ++ " = iconst.i64 0",
+  };
+  (clif_emit(f1, inst), v)
+}
+
+/// Emits strict non-reassociated scalar multiply (`fmul` or `imul`).
+emit_typed_mul(f: ClifFunc, elem: ScalarElemType, lhs: Utf8String, rhs: Utf8String) -> (
+  ClifFunc,
+  Utf8String,
+) {
+  (f1, v) = clif_fresh_val(f);
+  op = match elem { #f64 -> "fmul", #f32 -> "fmul", #i64 -> "imul" };
+  (clif_emit(f1, "  " ++ v ++ " = " ++ op ++ " " ++ lhs ++ ", " ++ rhs), v)
+}
+
+/// Emits strict IEEE `acc + (lhs * rhs)` (separate `fmul` + `fadd`, zero FMA contraction).
+emit_typed_mul_add(f: ClifFunc, elem: ScalarElemType, acc: Utf8String, lhs: Utf8String, rhs: Utf8String) -> (
+  ClifFunc,
+  Utf8String,
+) {
+  (f1, prod) = emit_typed_mul(f, elem, lhs, rhs);
+  (f2, out) = clif_fresh_val(f1);
+  op = match elem { #f64 -> "fadd", #f32 -> "fadd", #i64 -> "iadd" };
+  (clif_emit(f2, "  " ++ out ++ " = " ++ op ++ " " ++ acc ++ ", " ++ prod), out)
+}
+
+/// Emits typed load `base_ptr[elem_idx]` scaled by `elem.log2_bytes()`.
+emit_typed_load(f: ClifFunc, elem: ScalarElemType, base_ptr: Utf8String, elem_idx: Utf8String) -> (
+  ClifFunc,
+  Utf8String,
+) {
+  (f1, boff) = clif_fresh_val(f);
+  (f2, addr) = clif_fresh_val(f1);
+  (f3, out) = clif_fresh_val(f2);
+  sh = int_str(scalar_elem_log2_bytes(elem));
+  ty = scalar_elem_clif_type(elem);
+  f4 = clif_emit(f3, "  " ++ boff ++ " = ishl_imm " ++ elem_idx ++ ", " ++ sh);
+  f5 = clif_emit(f4, "  " ++ addr ++ " = iadd " ++ base_ptr ++ ", " ++ boff);
+  (clif_emit(f5, "  " ++ out ++ " = load." ++ ty ++ " trusted " ++ addr), out)
+}
+
+/// Emits typed store `base_ptr[elem_idx] = val`.
+emit_typed_store(
+  f: ClifFunc,
+  elem: ScalarElemType,
+  base_ptr: Utf8String,
+  elem_idx: Utf8String,
+  val: Utf8String,
+) -> ClifFunc {
+  (f1, boff) = clif_fresh_val(f);
+  (f2, addr) = clif_fresh_val(f1);
+  sh = int_str(scalar_elem_log2_bytes(elem));
+  f3 = clif_emit(f2, "  " ++ boff ++ " = ishl_imm " ++ elem_idx ++ ", " ++ sh);
+  f4 = clif_emit(f3, "  " ++ addr ++ " = iadd " ++ base_ptr ++ ", " ++ boff);
+  clif_emit(f4, "  store trusted " ++ val ++ ", " ++ addr)
+}
+
+/// Computes `r * row_stride + c * col_stride` in element units using `i64` SSA ops.
+emit_affine_2d_offset(f: ClifFunc, r: Utf8String, c: Utf8String, row_stride: int, col_stride: int) -> (
+  ClifFunc,
+  Utf8String,
+) {
+  (f1, r_part) = if row_stride == 1 { (f, r) } else {
+    (fa, rs) = clif_fresh_val(f);
+    (fb, rp) = clif_fresh_val(fa);
+    fc = clif_emit(fb, "  " ++ rs ++ " = iconst.i64 " ++ int_str(row_stride));
+    (clif_emit(fc, "  " ++ rp ++ " = imul " ++ r ++ ", " ++ rs), rp)
+  };
+  (f2, c_part) = if col_stride == 1 { (f1, c) } else {
+    (fa, cs) = clif_fresh_val(f1);
+    (fb, cp) = clif_fresh_val(fa);
+    fc = clif_emit(fb, "  " ++ cs ++ " = iconst.i64 " ++ int_str(col_stride));
+    (clif_emit(fc, "  " ++ cp ++ " = imul " ++ c ++ ", " ++ cs), cp)
+  };
+  (f3, out) = clif_fresh_val(f2);
+  (clif_emit(f3, "  " ++ out ++ " = iadd " ++ r_part ++ ", " ++ c_part), out)
+}
+
+/// Emits exact GF(2) bit-swizzle address transformation in CLIF SSA IR.
+emit_swizzle_offset_ir(f: ClifFunc, raw_off: Utf8String, sw: LayoutSwizzle) -> (ClifFunc, Utf8String) {
+  wmask_u64 = width_mask(sw.width_bits);
+  hi_mask_u64 = bitXor(u64_wrap(-1), wmask_u64);
+  (f1, wm) = clif_fresh_val(f);
+  (f2, hm) = clif_fresh_val(f1);
+  (f3, lo) = clif_fresh_val(f2);
+  (f4, hi) = clif_fresh_val(f3);
+  f5 = clif_emit(f4, "  " ++ wm ++ " = iconst.i64 " ++ int_str(wmask_u64));
+  f6 = clif_emit(f5, "  " ++ hm ++ " = iconst.i64 " ++ int_str(hi_mask_u64));
+  f7 = clif_emit(f6, "  " ++ lo ++ " = band " ++ raw_off ++ ", " ++ wm);
+  f8 = clif_emit(f7, "  " ++ hi ++ " = band " ++ raw_off ++ ", " ++ hm);
+  (f9, sw_lo) = match sw.spec {
+    #some(sp) -> {
+      sp_b = sp.base;
+      base = if sp_b >= 0 then sp_b else 0;
+      fmask = bitAnd(shl(width_mask(sp.bits), base), wmask_u64);
+      (fa, fm) = clif_fresh_val(f8);
+      (fb, shv) = clif_fresh_val(fa);
+      (fc, mv) = clif_fresh_val(fb);
+      (fd, xv) = clif_fresh_val(fc);
+      (fe, res) = clif_fresh_val(fd);
+      g1 = clif_emit(fe, "  " ++ fm ++ " = iconst.i64 " ++ int_str(fmask));
+      g2 = clif_emit(g1, "  " ++ shv ++ " = ushr_imm " ++ lo ++ ", " ++ int_str(sp.shift));
+      g3 = clif_emit(g2, "  " ++ mv ++ " = band " ++ shv ++ ", " ++ fm);
+      g4 = clif_emit(g3, "  " ++ xv ++ " = bxor " ++ lo ++ ", " ++ mv);
+      (clif_emit(g4, "  " ++ res ++ " = band " ++ xv ++ ", " ++ wm), res)
+    },
+    #none -> emit_swizzle_basis_ir(f8, lo, sw.basis_masks),
+  };
+  (f10, combined) = clif_fresh_val(f9);
+  (clif_emit(f10, "  " ++ combined ++ " = bor " ++ hi ++ ", " ++ sw_lo), combined)
+}
+
+/// Emits general basis-mask GF(2) matrix-vector product over `basis_masks`.
+local emit_swizzle_basis_ir(f: ClifFunc, lo: Utf8String, masks: [int]) -> (ClifFunc, Utf8String) {
+  (f1, z) = clif_fresh_val(f);
+  f2 = clif_emit(f1, "  " ++ z ++ " = iconst.i64 0");
+  st = loop j {
+    initial .cur_f = f2;
+    initial .acc = z;
+    while j < masks.len;
+    cm = masks[j] else #outOfBounds -> 0;
+    (fa, bitv) = clif_fresh_val(cur_f);
+    (fb, selv) = clif_fresh_val(fa);
+    (fc, ctv) = clif_fresh_val(fb);
+    (fd, next_a) = clif_fresh_val(fc);
+    g1 = clif_emit(fd, "  " ++ bitv ++ " = ushr_imm " ++ lo ++ ", " ++ int_str(j));
+    g2 = clif_emit(g1, "  " ++ selv ++ " = band_imm " ++ bitv ++ ", 1");
+    g3 = clif_emit(g2, "  " ++ ctv ++ " = imul_imm " ++ selv ++ ", " ++ int_str(cm));
+    cur_f' = clif_emit(g3, "  " ++ next_a ++ " = bxor " ++ acc ++ ", " ++ ctv);
+    acc' = next_a;
+  };
+  (st.cur_f, st.acc)
+}
+
+/// Emits the complete two-level element offset for `(r, c)` under [plan].
+emit_layout_elem_offset_ir(f: ClifFunc, plan: LayoutAccessPlan, r: Utf8String, c: Utf8String) -> (
+  ClifFunc,
+  Utf8String,
+) {
+  (f1, raw0) = emit_affine_2d_offset(f, r, c, plan.row_stride, plan.col_stride);
+  (f2, raw) = if plan.offset == 0 { (f1, raw0) } else {
+    (fa, off_v) = clif_fresh_val(f1);
+    (fb, r_add) = clif_fresh_val(fa);
+    fc = clif_emit(fb, "  " ++ off_v ++ " = iconst.i64 " ++ int_str(plan.offset));
+    (clif_emit(fc, "  " ++ r_add ++ " = iadd " ++ raw0 ++ ", " ++ off_v), r_add)
+  };
+  match plan.swizzle {
+    #some(sw) -> if plan.mode == #exactAffineXor && !layout_swizzle_is_affine(sw) {
+      emit_swizzle_offset_ir(f2, raw, sw)
+    } else { (f2, raw) },
+    #none -> (f2, raw),
+  }
+}
+
+/// Builds a standalone `(r: i64, c: i64) -> physical_elem_offset: i64` CLIF function.
+build_swizzle_addr_eval_ir(symbol: Utf8String, plan: LayoutAccessPlan) -> ClifFunc {
+  f0 = clif_emit(init_i64_sig(symbol, 2), "block0(v0: i64, v1: i64):");
+  (f1, off) = emit_layout_elem_offset_ir(f0, plan, "v0", "v1");
+  clif_emit(f1, "  return " ++ off)
+}

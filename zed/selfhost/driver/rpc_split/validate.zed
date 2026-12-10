@@ -1,0 +1,353 @@
+//! Fail-closed boundary, capability, store-pin, cut-coverage, and route identifier validation for RPC split.
+//!
+//! Mirrors: crates/zed-driver/src/rpc_split/validate.rs 1-to-1 in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.rpc_split.codegen.{sanitize_ident};
+
+import driver.rpc_split.types.{
+  CutDirection,
+  RpcCutPlanSummary,
+  RpcRouteBinding,
+  RpcSplitError,
+  RpcSplitRequest,
+  RpcStorePin,
+};
+
+import driver.s2_core.text.{str_is_blank, str_to_ascii_lower};
+
+import resolve.deps.sort.{sort_dedup_strs};
+
+import resolve.deps.text.{str_byte, str_strip_prefix, str_trim};
+
+import zir.arr.{get_str};
+
+/// Validated sorted capabilities and store pins returned by [validate_capabilities_and_stores].
+///
+/// ## Fields
+/// - [client_caps]: Sorted unique validated client capabilities.
+/// - [server_caps]: Sorted unique validated server capabilities.
+/// - [store_pins]: Sorted validated server store pins.
+struct ValidatedBoundary { client_caps: [Utf8String], server_caps: [Utf8String], store_pins: [RpcStorePin] }
+
+/// Returns `true` iff [s] contains ASCII control bytes, `"`, `\`, or `$` (`has_forbidden_wire_lit_chars`).
+///
+/// ## Params
+/// - [s]: Candidate metadata string.
+///
+/// ## Returns
+/// `true` if forbidden characters appear.
+has_forbidden_wire_lit_chars(s: Utf8String) -> bool = loop i {
+  initial .bad = false;
+  while i < s.byte_len && !bad;
+  b = str_byte(s, i);
+  if b < 32 || b == 127 || b == 34 || b == 92 || b == 36 {
+    bad' = true;
+  };
+}.bad;
+
+/// Returns `true` iff normalized lowercase [norm] is in the strict client capability allowlist.
+///
+/// Mirrors `crates/zed-driver/src/rpc_split/validate.rs::is_allowed_client_capability` 1-to-1.
+///
+/// ## Params
+/// - [norm]: Trimmed lowercase capability token.
+///
+/// ## Returns
+/// `true` iff allowed on the Client partition (`port:*`, `ui:*`, `client:*`, excluding `fs`/`net`/`proc`/
+/// `env`/`store`/`secret`).
+is_allowed_client_capability(norm: Utf8String) -> bool {
+  rest_opt = match str_strip_prefix(norm, "port:") {
+    #none -> match str_strip_prefix(norm, "ui:") { #none -> str_strip_prefix(norm, "client:"), r -> r },
+    r -> r,
+  };
+  match rest_opt {
+    #none -> false,
+    rest -> rest.byte_len > 0
+      && match str_strip_prefix(rest, "fs") { #none -> true, _ -> false }
+      && match str_strip_prefix(rest, "net") { #none -> true, _ -> false }
+      && match str_strip_prefix(rest, "proc") { #none -> true, _ -> false }
+      && match str_strip_prefix(rest, "env") { #none -> true, _ -> false }
+      && match str_strip_prefix(rest, "store") { #none -> true, _ -> false }
+      && match str_strip_prefix(rest, "secret") { #none -> true, _ -> false },
+  }
+}
+
+/// Validates basic request invariants (`service_name` non-empty and clean, `routes` non-empty).
+///
+/// ## Params
+/// - [req]: Split request.
+///
+/// ## Returns
+/// `#ok` or `#err(RpcSplitError)`.
+validate_request_basics(req: RpcSplitRequest) -> #ok | #err(RpcSplitError) = if str_is_blank(req.service_name)
+  || has_forbidden_wire_lit_chars(req.service_name) {
+  #err(
+    #rpcInvalidSpec(
+      "service_name must be non-empty and free of control, quote, backslash, or `$` characters",
+    ),
+  )
+} else if req.routes.len == 0 {
+  #err(#rpcInvalidSpec("RPC split specification must declare at least one route"))
+} else { #ok };
+
+/// Sorts [pins] by `(table_name, node_id)` via bottom-up iterative merge sort.
+local sort_store_pins(pins: [RpcStorePin]) -> [RpcStorePin] {
+  n = pins.len;
+  if n <= 1 { pins } else {
+    dummy = RpcStorePin(
+      node_id: 0,
+      table_name: "",
+      schema_version: 0,
+      schema_fingerprint: 0,
+      read_write: false,
+      capability_name: "",
+    );
+    loop {
+      initial .cur = pins;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [RpcStorePin] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        merged = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .m: [RpcStorePin] = [];
+          while i < mid || j < hi;
+          pa = cur[i] else #outOfBounds -> dummy;
+          pb = cur[j] else #outOfBounds -> dummy;
+          le = pa.table_name < pb.table_name || pa.table_name == pb.table_name && pa.node_id <= pb.node_id;
+          if i < mid && (j >= hi || le) {
+            m' = m.push(pa);
+            i' = i + 1;
+          } else {
+            m' = m.push(pb);
+            j' = j + 1;
+          };
+        }.m;
+        out' = out.concat(merged);
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Validates store pins, server capabilities, and client capability allowlist isolation.
+///
+/// ## Params
+/// - [req]: Split request.
+///
+/// ## Returns
+/// `#ok(ValidatedBoundary)` or `#err(RpcSplitError)`.
+validate_capabilities_and_stores(req: RpcSplitRequest) -> #ok(ValidatedBoundary) | #err(RpcSplitError) {
+  sorted_pins = sort_store_pins(req.store_pins);
+  pin_st = loop i {
+    initial .pcaps: Set(Utf8String) = Set();
+    initial .seen: Set(Utf8String) = Set();
+    initial .err: RpcSplitError | #none = #none;
+    while i < sorted_pins.len && match err { #none -> true, _ -> false };
+    (np, ns, ne) = match sorted_pins[i] {
+      #outOfBounds -> (pcaps, seen, err),
+      pin -> if str_is_blank(pin.table_name)
+        || has_forbidden_wire_lit_chars(pin.table_name)
+        || str_is_blank(pin.capability_name)
+        || has_forbidden_wire_lit_chars(pin.capability_name)
+        || pin.schema_version <= 0 {
+        (pcaps, seen, #rpcStoreSchema("invalid store pin `" ++ pin.table_name ++ "`"))
+      } else if seen.contains(pin.table_name) {
+        (pcaps, seen, #rpcStoreSchema("duplicate server store pin `" ++ pin.table_name ++ "`"))
+      } else {
+        match req.nodes[pin.node_id] {
+          #outOfBounds -> (pcaps, seen, #rpcStoreSchema("store pin references out-of-bounds node")),
+          node -> {
+            is_srv = match node.authority { #pinServerOnly -> true, _ -> false };
+            if !is_srv || !node.capability_bearing {
+              (
+                pcaps,
+                seen,
+                #rpcCapabilityDenied(
+                  pin.table_name,
+                  "persistent store(...) node must be AuthorityPin::ServerOnly and capability_bearing",
+                ),
+              )
+            } else {
+              (
+                pcaps.insert(str_to_ascii_lower(str_trim(pin.capability_name))),
+                seen.insert(pin.table_name),
+                err,
+              )
+            }
+          },
+        }
+      },
+    };
+    pcaps' = np;
+    seen' = ns;
+    err' = ne;
+  };
+  match pin_st.err { #none -> validate_client_and_server_caps(req, sorted_pins, pin_st.pcaps), e -> #err(e) }
+}
+
+/// Validates server and client capability arrays against allowlist and store-pin disjointness.
+local validate_client_and_server_caps(
+  req: RpcSplitRequest,
+  store_pins: [RpcStorePin],
+  pinned_caps_norm: Set(Utf8String),
+) -> #ok(ValidatedBoundary) | #err(RpcSplitError) {
+  server_caps = sort_dedup_strs(req.server_capabilities);
+  srv_st = loop i {
+    initial .norm: Set(Utf8String) = Set();
+    initial .err: RpcSplitError | #none = #none;
+    while i < server_caps.len && match err { #none -> true, _ -> false };
+    c = get_str(server_caps, i, "");
+    if str_is_blank(c) || has_forbidden_wire_lit_chars(c) {
+      err' = #rpcInvalidSpec("invalid server_capabilities entry");
+    } else {
+      norm' = norm.insert(str_to_ascii_lower(str_trim(c)));
+    };
+  };
+  match srv_st.err {
+    #none -> {
+      client_caps = sort_dedup_strs(req.client_capabilities);
+      cli_err = loop i {
+        initial .err: RpcSplitError | #none = #none;
+        while i < client_caps.len && match err { #none -> true, _ -> false };
+        c = get_str(client_caps, i, "");
+        if str_is_blank(c) || has_forbidden_wire_lit_chars(c) {
+          err' = #rpcInvalidSpec("invalid client_capabilities entry");
+        } else {
+          nm = str_to_ascii_lower(str_trim(c));
+          if !is_allowed_client_capability(nm) || pinned_caps_norm.contains(nm) || srv_st.norm.contains(nm) {
+            err' = #rpcCapabilityDenied(
+              "client_capabilities",
+              "client capability `" ++ c ++ "` not allowed or conflicts with server/store/secret",
+            );
+          };
+        };
+      }.err;
+      match cli_err { #none -> #ok(ValidatedBoundary(client_caps:, server_caps:, store_pins:)), e -> #err(e) }
+    },
+    e -> #err(e),
+  }
+}
+
+/// Verifies every pinned persistent store landed strictly on `#sideServer` in [cut_plan].
+///
+/// ## Params
+/// - [store_pins]: Server store pins.
+/// - [cut_plan]: Certified cut plan.
+///
+/// ## Returns
+/// `#ok` or `#err(RpcSplitError)`.
+verify_store_pins_on_server(store_pins: [RpcStorePin], cut_plan: RpcCutPlanSummary) -> #ok
+  | #err(RpcSplitError) {
+  err = loop i {
+    initial .e: RpcSplitError | #none = #none;
+    while i < store_pins.len && match e { #none -> true, _ -> false };
+    e' = match store_pins[i] {
+      #outOfBounds -> e,
+      pin -> match cut_plan.sides[pin.node_id] {
+        #sideServer -> e,
+        _ -> #rpcCapabilityDenied(
+          pin.table_name,
+          "persistent store(...) table was not assigned to Server partition",
+        ),
+      },
+    };
+  }.e;
+  match err { #none -> #ok, e -> #err(e) }
+}
+
+/// Encodes `(CutDirection, keypath)` into a canonical set lookup key.
+cut_edge_key(dir: CutDirection, kp: Utf8String) -> Utf8String = match dir {
+  #dirClientToServer -> "C2S|" ++ kp,
+  #dirServerToClient -> "S2C|" ++ kp,
+};
+
+/// Validates one [RpcRouteBinding] against cut edges, grammar rules, server caps, and identifier uniqueness.
+///
+/// ## Params
+/// - [r]: Candidate route binding.
+/// - [seen_routes]: Previously seen route IDs.
+/// - [seen_idents]: Previously seen sanitized identifiers.
+/// - [cut_keys]: Set of certified cut edge keys.
+/// - [bound_cut_keys]: Running set of bound cut edges.
+/// - [defined_rules]: Grammar rule set.
+/// - [server_cap_set]: Granted server capabilities.
+///
+/// ## Returns
+/// `#ok((seen_routes, seen_idents, bound_cut_keys))` or `#err(RpcSplitError)`.
+validate_single_route(
+  r: RpcRouteBinding,
+  seen_routes: Set(Utf8String),
+  seen_idents: Set(Utf8String),
+  cut_keys: Set(Utf8String),
+  bound_cut_keys: Set(Utf8String),
+  defined_rules: Set(Utf8String),
+  server_cap_set: Set(Utf8String),
+) -> #ok((Set(Utf8String), Set(Utf8String), Set(Utf8String))) | #err(RpcSplitError) {
+  ident = sanitize_ident(r.route_id);
+  req_k = cut_edge_key(#dirClientToServer, r.request_keypath);
+  resp_k = cut_edge_key(#dirServerToClient, r.response_keypath);
+  if str_is_blank(r.route_id)
+    || has_forbidden_wire_lit_chars(r.route_id)
+    || r.route_id.byte_len > 65535
+    || r.max_payload_bytes <= 0 {
+    #err(#rpcInvalidSpec("invalid route `" ++ r.route_id ++ "` or max_payload_bytes"))
+  } else if seen_routes.contains(r.route_id) {
+    #err(#rpcInvalidSpec("duplicate RPC route `" ++ r.route_id ++ "`"))
+  } else if seen_idents.contains(ident) {
+    #err(#rpcInvalidSpec("route `" ++ r.route_id ++ "` collides on sanitized identifier `" ++ ident ++ "`"))
+  } else if !cut_keys.contains(req_k) {
+    #err(#rpcInvalidSpec("route `" ++ r.route_id ++ "` request_keypath does not cross ClientToServer"))
+  } else if !cut_keys.contains(resp_k) {
+    #err(#rpcInvalidSpec("route `" ++ r.route_id ++ "` response_keypath does not cross ServerToClient"))
+  } else if !defined_rules.contains(r.request_rule) || !defined_rules.contains(r.response_rule) {
+    #err(#rpcInvalidSpec("route `" ++ r.route_id ++ "` references undefined grammar rule"))
+  } else if str_is_blank(r.required_server_cap) || has_forbidden_wire_lit_chars(r.required_server_cap) {
+    #err(#rpcCapabilityDenied(r.route_id, "route must declare valid required_server_cap"))
+  } else if !server_cap_set.contains(r.required_server_cap) {
+    #err(
+      #rpcCapabilityDenied(
+        r.route_id,
+        "route requires server capability `" ++ r.required_server_cap ++ "` not granted",
+      ),
+    )
+  } else {
+    #ok(
+      (
+        seen_routes.insert(r.route_id),
+        seen_idents.insert(ident),
+        bound_cut_keys.insert(req_k).insert(resp_k),
+      ),
+    )
+  }
+}
+
+/// Verifies every crossing cut edge in [cut_plan] is bound by at least one declared route.
+///
+/// ## Params
+/// - [cut_plan]: Certified cut plan.
+/// - [bound_cut_keys]: Cut edge keys bound by validated routes.
+///
+/// ## Returns
+/// `#ok` or `#err(RpcSplitError)`.
+verify_all_cut_edges_bound(cut_plan: RpcCutPlanSummary, bound_cut_keys: Set(Utf8String)) -> #ok
+  | #err(RpcSplitError) {
+  err = loop i {
+    initial .e: RpcSplitError | #none = #none;
+    while i < cut_plan.cut_edges.len && match e { #none -> true, _ -> false };
+    e' = match cut_plan.cut_edges[i] {
+      #outOfBounds -> e,
+      ce -> if !bound_cut_keys.contains(cut_edge_key(ce.direction, ce.keypath)) {
+        #rpcInvalidSpec("unbound RPC cut edge `" ++ ce.keypath ++ "` crosses partition without route")
+      } else { e },
+    };
+  }.e;
+  match err { #none -> #ok, e -> #err(e) }
+}

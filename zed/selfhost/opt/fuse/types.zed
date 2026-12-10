@@ -1,0 +1,282 @@
+//! Public configuration, exported [FusePlan] metadata, statistics, and combined pipeline types.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/types.rs 1-to-1 directly over live `verify.cert`, `opt.laws.types`,
+//! `opt.fold_plan`, and `zir.ir` types.
+//!
+//! ## Invariants
+//! - [builder_order] visits builders deterministically as
+//!   `[#merger, #dictMerger, #groupMerger, #vecMerger, #appender]`.
+//! - [builder_slot] maps `[#appender, #merger, #dictMerger, #groupMerger, #vecMerger]` to `0..=4`.
+
+import opt.fold_plan.{Determinism, FoldPlan};
+
+import opt.laws.types.{
+  LawConfig,
+  LawStats,
+  LawWitness,
+  OptLevel,
+  law_config_debug_fast,
+  law_config_default,
+  law_config_release,
+};
+
+import verify.cert.{BuilderKind, VerifyCert};
+
+import zir.ir.{ZirModule};
+
+/// Fusion orientation recorded on [FusePlan] for downstream replay verifiers (`FusionDirection`).
+///
+/// ## Variants
+/// - [#vertical]: Producer-consumer vertical pipeline fusion (with deforestation).
+/// - [#horizontal]: Multi-consumer horizontal loop fusion sharing one input traversal.
+type FusionDirection = #vertical | #horizontal;
+
+/// Deterministic configuration for the Weld builder loop fusion engine (`FuseConfig`).
+///
+/// ## Fields
+/// - [opt_level]: Optimization level (`#fast` activates section 8 `--debug` suppression).
+/// - [determinism]: Numerical `Determinism` policy (defaults to `#bitIdentical`).
+/// - [max_passes]: Maximum outer fixpoint rounds (`0` performs no fusion).
+/// - [max_fusions]: Global hard cap on total fusions applied across all passes.
+/// - [enable_horizontal]: Enables horizontal multi-consumer fusion over shared producers.
+/// - [enable_appender]: Enables `#appender` fusion.
+/// - [enable_merger]: Enables `#merger` fusion.
+/// - [enable_dict_merger]: Enables `#dictMerger` fusion.
+/// - [enable_group_merger]: Enables `#groupMerger` fusion.
+/// - [enable_vec_merger]: Enables `#vecMerger` fusion.
+struct FuseConfig {
+  opt_level: OptLevel,
+  determinism: Determinism,
+  max_passes: int,
+  max_fusions: int,
+  enable_horizontal: bool,
+  enable_appender: bool,
+  enable_merger: bool,
+  enable_dict_merger: bool,
+  enable_group_merger: bool,
+  enable_vec_merger: bool,
+}
+
+/// Returns the default release [FuseConfig] enabling all 5 Weld builders and horizontal fusion.
+///
+/// ## Returns
+/// Default release [FuseConfig] (`max_passes = 4`, `max_fusions = 4096`).
+fuse_config_default() -> FuseConfig = FuseConfig(
+  opt_level: #release,
+  determinism: #bitIdentical,
+  max_passes: 4,
+  max_fusions: 4096,
+  enable_horizontal: true,
+  enable_appender: true,
+  enable_merger: true,
+  enable_dict_merger: true,
+  enable_group_merger: true,
+  enable_vec_merger: true,
+);
+
+/// Returns a release [FuseConfig] enabling all 5 Weld builders and horizontal fusion.
+///
+/// ## Returns
+/// Release [FuseConfig].
+fuse_config_release() -> FuseConfig = fuse_config_default();
+
+/// Returns a `--debug` (`OptLevel::Fast` / `#fast`) configuration suppressing loop fusion.
+///
+/// ## Returns
+/// Debug-mode [FuseConfig].
+fuse_config_debug_fast() -> FuseConfig = fuse_config_default() with { opt_level = #fast };
+
+/// Returns `true` iff [builder] is enabled in [config].
+///
+/// ## Params
+/// - [config]: Active [FuseConfig].
+/// - [builder]: Candidate `BuilderKind`.
+///
+/// ## Returns
+/// `true` when [builder] is enabled.
+fuse_config_is_builder_enabled(config: FuseConfig, builder: BuilderKind) -> bool = match builder {
+  #appender -> config.enable_appender,
+  #merger -> config.enable_merger,
+  #dictMerger -> config.enable_dict_merger,
+  #groupMerger -> config.enable_group_merger,
+  #vecMerger -> config.enable_vec_merger,
+};
+
+/// Exported per-fusion plan metadata for downstream verification (`FusePlan`).
+///
+/// ## Fields
+/// - [step_index]: Index of the corresponding rewrite step in `FusePassResult.cert`.
+/// - [builder]: Weld `BuilderKind` synthesized for this fused loop.
+/// - [direction]: Vertical or horizontal [FusionDirection].
+/// - [producers]: Strictly ascending producer `NodeId`s in the step's `before` graph.
+/// - [consumers]: Strictly ascending consumer `NodeId`s in the step's `before` graph.
+/// - [fused]: Compacted `NodeId` of the fused `Theta` node in the step's `after` graph.
+/// - [has_final_fused]: `true` when [final_fused] survived subsequent fusion passes.
+/// - [final_fused]: Remapped `NodeId` in the final returned module (`-1` if absorbed later).
+/// - [deforested_intermediates]: Eliminated intermediate producer `NodeId`s.
+/// - [has_layout_bijection]: `true` iff any fused `Reindex` carried a layout-preserving bijection.
+/// - [is_affine_layout]: `true` iff every fused layout bijection was strictly affine.
+/// - [linear_stride_eligible]: `true` iff linear stride-stepping was permitted (false on XOR swizzles).
+/// - [preserves_unique_reuse]: `true` iff loop-carried container slots preserved unique-reuse eligibility.
+/// - [fold_plans]: Canonical `FoldPlan` descriptors extracted for `Merger` accumulators.
+struct FusePlan {
+  step_index: int,
+  builder: BuilderKind,
+  direction: FusionDirection,
+  producers: [int],
+  consumers: [int],
+  fused: int,
+  has_final_fused: bool,
+  final_fused: int,
+  deforested_intermediates: [int],
+  has_layout_bijection: bool,
+  is_affine_layout: bool,
+  linear_stride_eligible: bool,
+  preserves_unique_reuse: bool,
+  fold_plans: [FoldPlan],
+}
+
+/// Summary counters for one `fuse_module` execution (`FuseStats`).
+///
+/// ## Fields
+/// - [passes_run]: Outer fixpoint rounds executed.
+/// - [fusions_applied]: Total individual pipelines fused.
+/// - [horizontal_fusions]: Subset performed by horizontal multi-consumer fusion.
+/// - [deforested_intermediates]: Total intermediate producer nodes eliminated by deforestation.
+/// - [cert_steps]: Total rewrite steps emitted in `cert`.
+/// - [budget_exhausted]: `true` iff terminated because `max_fusions` was reached.
+/// - [per_builder]: Per-builder fusion counts `[Appender, Merger, DictMerger, GroupMerger, VecMerger]`.
+struct FuseStats {
+  passes_run: int,
+  fusions_applied: int,
+  horizontal_fusions: int,
+  deforested_intermediates: int,
+  cert_steps: int,
+  budget_exhausted: bool,
+  per_builder: [int],
+}
+
+/// Constructs a zeroed [FuseStats] record with 5 per-builder slots.
+///
+/// ## Returns
+/// Zeroed [FuseStats].
+fuse_stats_default() -> FuseStats = FuseStats(
+  passes_run: 0,
+  fusions_applied: 0,
+  horizontal_fusions: 0,
+  deforested_intermediates: 0,
+  cert_steps: 0,
+  budget_exhausted: false,
+  per_builder: [0, 0, 0, 0, 0],
+);
+
+/// Output of `fuse_module` (`FusePassResult`).
+///
+/// ## Fields
+/// - [module]: Validated fused `ZirModule`.
+/// - [cert]: Validated contiguous BLAKE3 `VerifyCert`.
+/// - [plans]: Exported [FusePlan] metadata list.
+/// - [stats]: Execution [FuseStats].
+struct FusePassResult { module: ZirModule, cert: VerifyCert, plans: [FusePlan], stats: FuseStats }
+
+/// Combined configuration for `optimize_module` (`laws` followed by `fuse`).
+///
+/// ## Fields
+/// - [laws]: Algebraic `LawConfig`.
+/// - [fuse]: Weld fusion [FuseConfig].
+struct PipelineOptConfig { laws: LawConfig, fuse: FuseConfig }
+
+/// Returns the default [PipelineOptConfig].
+///
+/// ## Returns
+/// Default release [PipelineOptConfig].
+pipeline_opt_config_default() -> PipelineOptConfig = PipelineOptConfig(
+  laws: law_config_default(),
+  fuse: fuse_config_default(),
+);
+
+/// Returns a release [PipelineOptConfig].
+///
+/// ## Returns
+/// Release [PipelineOptConfig].
+pipeline_opt_config_release() -> PipelineOptConfig = PipelineOptConfig(
+  laws: law_config_release(),
+  fuse: fuse_config_release(),
+);
+
+/// Returns a `--debug` (`#fast`) [PipelineOptConfig].
+///
+/// ## Returns
+/// Debug-mode [PipelineOptConfig].
+pipeline_opt_config_debug_fast() -> PipelineOptConfig = PipelineOptConfig(
+  laws: law_config_debug_fast(),
+  fuse: fuse_config_debug_fast(),
+);
+
+/// Combined output of `optimize_module`, unifying law and fusion steps under one `VerifyCert`.
+///
+/// ## Fields
+/// - [module]: Validated optimized and fused `ZirModule`.
+/// - [cert]: Unified contiguous BLAKE3 `VerifyCert`.
+/// - [law_witnesses]: Law application `LawWitness` entries.
+/// - [law_stats]: Algebraic law `LawStats`.
+/// - [fuse_plans]: Weld fusion [FusePlan] records with shifted `step_index`.
+/// - [fuse_stats]: Weld fusion [FuseStats].
+struct PipelineOptResult {
+  module: ZirModule,
+  cert: VerifyCert,
+  law_witnesses: [LawWitness],
+  law_stats: LawStats,
+  fuse_plans: [FusePlan],
+  fuse_stats: FuseStats,
+}
+
+/// Uncompacted record produced by a single fusion inside a sweep (`PendingFusion`).
+///
+/// ## Fields
+/// - [builder]: Target `BuilderKind`.
+/// - [direction]: Vertical or horizontal [FusionDirection].
+/// - [producers]: Producer `NodeId`s in the pre-compaction graph.
+/// - [consumers]: Consumer `NodeId`s in the pre-compaction graph.
+/// - [pre_compact_theta]: Emitted `Theta` `NodeId` before compaction.
+/// - [deforested_intermediates]: Eliminated intermediate producer `NodeId`s.
+/// - [has_layout_bijection]: Layout bijection flag.
+/// - [is_affine_layout]: Affine layout flag.
+/// - [linear_stride_eligible]: Linear stride eligibility flag.
+/// - [preserves_unique_reuse]: Perceus unique-reuse preservation flag.
+/// - [fold_plans]: Extracted `FoldPlan` entries.
+struct PendingFusion {
+  builder: BuilderKind,
+  direction: FusionDirection,
+  producers: [int],
+  consumers: [int],
+  pre_compact_theta: int,
+  deforested_intermediates: [int],
+  has_layout_bijection: bool,
+  is_affine_layout: bool,
+  linear_stride_eligible: bool,
+  preserves_unique_reuse: bool,
+  fold_plans: [FoldPlan],
+}
+
+/// Canonical deterministic sweep order over the 5 Weld builders (`BUILDER_ORDER`).
+///
+/// ## Returns
+/// `[#merger, #dictMerger, #groupMerger, #vecMerger, #appender]`.
+builder_order() -> [BuilderKind] = [#merger, #dictMerger, #groupMerger, #vecMerger, #appender];
+
+/// Returns the fixed `FuseStats.per_builder` slot index (`0..=4`) for [kind] (`builder_slot`).
+///
+/// ## Params
+/// - [kind]: Target `BuilderKind`.
+///
+/// ## Returns
+/// Slot index `0` (`Appender`), `1` (`Merger`), `2` (`DictMerger`), `3` (`GroupMerger`), or `4`
+/// (`VecMerger`).
+builder_slot(kind: BuilderKind) -> int = match kind {
+  #appender -> 0,
+  #merger -> 1,
+  #dictMerger -> 2,
+  #groupMerger -> 3,
+  #vecMerger -> 4,
+};

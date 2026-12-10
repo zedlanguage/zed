@@ -1,0 +1,318 @@
+//! Law 23 (`PortCommutationBarrier`): canonical ordering of adjacent independent `#portCall` pairs under
+//! explicit `#all`, `#interchangeable`, `#distinctKeys`, and `#keypath` port policies.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_d2_port.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed directly over
+//! live `ZirModule`, `SymId`, `PortOp`, and `PortCommutativity`.
+
+import intern.interner.{SymId};
+
+import opt.laws.clone.{node_span};
+
+import opt.laws.guards.{debug_filter_allows};
+
+import opt.laws.index.{ModuleIndex};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_accept_linear,
+  batch_has_budget,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{batch_emit_node};
+
+import opt.laws.linear.{check_port_commutation, port_const_int_key};
+
+import opt.laws.op_mask.{edge_fact_of, empty_span, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig, PortCommutativity};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.facts.{EdgeFact};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{PortOp, id_span_in_bounds};
+
+/// Applies Law 23 to adjacent node pairs in every region (`apply_port_commutation_barrier`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_port_commutation_barrier(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  n_regions = m.regions.len;
+  res = loop rid {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while rid < n_regions;
+    in_theta = region_inside_theta(cur_m, idx, rid);
+    reg: Region = cur_m.regions[rid] else #outOfBounds -> default_region();
+    nodes = reg.nodes;
+    inner = loop {
+      initial .i = 0;
+      initial .im = cur_m;
+      initial .ib = cur_b;
+      while i + 1 < nodes.len && batch_has_budget(ib);
+      n1 = get_int(nodes, i, -1);
+      n2 = get_int(nodes, i + 1, -1);
+      live = !batch_is_dead(ib, n1) && !batch_is_dead(ib, n2);
+      (m2, b2, swapped) = if live { try_commute_port_pair(im, idx, config, ib, rid, n1, n2, in_theta) } else {
+        (im, ib, false)
+      };
+      im' = m2;
+      ib' = b2;
+      i' = if swapped then i + 2 else i + 1;
+    };
+    cur_m' = inner.im;
+    cur_b' = inner.ib;
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Decoded operands of an adjacent `#portCall` pair (`PortPairInfo`).
+///
+/// ## Fields
+/// - [ok]: `true` when both nodes are well-formed `#portCall`s with inputs.
+/// - [p1]: First port `SymId`.
+/// - [op1]: First `PortOp`.
+/// - [p2]: Second port `SymId`.
+/// - [op2]: Second `PortOp`.
+/// - [in1]: First inputs.
+/// - [in2]: Second inputs.
+/// - [out1]: First outputs.
+/// - [out2]: Second outputs.
+/// - [sp1]: First `Span`.
+/// - [sp2]: Second `Span`.
+struct PortPairInfo {
+  ok: bool,
+  p1: SymId,
+  op1: PortOp,
+  p2: SymId,
+  op2: PortOp,
+  in1: [int],
+  in2: [int],
+  out1: [int],
+  out2: [int],
+  sp1: Span,
+  sp2: Span,
+}
+
+/// Returns an unmatched [PortPairInfo].
+local port_pair_none() -> PortPairInfo = PortPairInfo(
+  ok: false,
+  p1: SymId(raw: 0),
+  op1: #read,
+  p2: SymId(raw: 0),
+  op2: #read,
+  in1: [],
+  in2: [],
+  out1: [],
+  out2: [],
+  sp1: empty_span(),
+  sp2: empty_span(),
+);
+
+/// Attempts the swap of `#portCall` pair `(n1, n2)` (`try_commute_port_pair`).
+local try_commute_port_pair(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  n1: int,
+  n2: int,
+  in_theta: bool,
+) -> (ZirModule, RewriteBatch, bool) {
+  pair = extract_port_pair(m, n1, n2);
+  allowed = pair.ok && debug_filter_allows(#portCommutationBarrier, [pair.sp1, pair.sp2], config);
+  if !allowed { (m, batch, false) } else {
+    (permitted, policy, linear) = check_port_commutation(m, idx, config, n1, pair.p1, n2, pair.p2, in_theta);
+    lin_ok = match linear { #some(lw) -> batch_can_accept_linear(batch, lw), #none -> true };
+    blocked = !permitted
+      || has_non_state_data_dep(pair)
+      || !is_out_of_canonical_order(m, idx, n1, n2, pair, policy)
+      || !lin_ok;
+    if blocked { (m, batch, false) } else {
+      (m2, b2) = emit_swapped_ports(m, batch, rid, n1, pair);
+      b3 = batch_add_matched(batch_mark_dead(batch_mark_dead(b2, n1), n2), n2);
+      b4 = batch_record_fire(b3, n1, #portCommutationBarrier, #portCommute(n1, n2, policy), linear);
+      (m2, b4, true)
+    }
+  }
+}
+
+/// Decodes `(n1, n2)` when both are `#portCall`s with non-empty inputs (`extract_port_pair`).
+local extract_port_pair(m: ZirModule, n1: int, n2: int) -> PortPairInfo = if n1 < 0
+  || n1 >= m.nodes.len
+  || n2 < 0
+  || n2 >= m.nodes.len { port_pair_none() } else {
+  a = m.nodes[n1] else #outOfBounds -> default_node();
+  b = m.nodes[n2] else #outOfBounds -> default_node();
+  spans_ok = id_span_in_bounds(a.inputs, m.value_pool.len)
+    && id_span_in_bounds(b.inputs, m.value_pool.len)
+    && id_span_in_bounds(a.outputs, m.value_pool.len)
+    && id_span_in_bounds(b.outputs, m.value_pool.len);
+  if !spans_ok { port_pair_none() } else {
+    match (a.kind, b.kind) {
+      (#portCall(p1, op1), #portCall(p2, op2)) -> {
+        in1 = node_inputs_arr(m, n1);
+        in2 = node_inputs_arr(m, n2);
+        PortPairInfo(
+          ok: in1.len > 0 && in2.len > 0,
+          p1:,
+          op1:,
+          p2:,
+          op2:,
+          in1:,
+          in2:,
+          out1: node_outputs_arr(m, n1),
+          out2: node_outputs_arr(m, n2),
+          sp1: node_span(m, n1),
+          sp2: node_span(m, n2),
+        )
+      },
+      _ -> port_pair_none(),
+    }
+  }
+};
+
+/// Returns `true` iff [xs] contains [v] at an index `>= from`.
+local contains_from(xs: [int], from: int, v: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  found' = i >= from && get_int(xs, i, -1) == v;
+}.found;
+
+/// Returns `true` iff the second call reads an output of the first other than the threaded state.
+local has_non_state_data_dep(pair: PortPairInfo) -> bool {
+  s1 = port_state_output_index(pair.op1);
+  loop oi {
+    initial .dep = false;
+    while oi < pair.out1.len && !dep;
+    v = get_int(pair.out1, oi, -1);
+    threaded = pair.p1.raw == pair.p2.raw && oi == s1 && get_int(pair.in2, 0, -1) == v;
+    dep' = if threaded then contains_from(pair.in2, 1, v) else contains_from(pair.in2, 0, v);
+  }.dep
+}
+
+/// Rust `Option<Int>` `>`: `#none` sorts below every `#some`.
+local opt_key_gt(a: #none | #some(int), b: #none | #some(int)) -> bool = match (a, b) {
+  (#some(ka), #some(kb)) -> ka > kb,
+  (#some(_), #none) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff `(n1, n2)` is out of canonical order (`is_out_of_canonical_order`).
+local is_out_of_canonical_order(
+  m: ZirModule,
+  idx: ModuleIndex,
+  n1: int,
+  n2: int,
+  pair: PortPairInfo,
+  policy: PortCommutativity,
+) -> bool = if pair.p1.raw != pair.p2.raw { pair.p1.raw > pair.p2.raw } else if policy is #distinctKeys {
+  opt_key_gt(port_const_int_key(m, idx, n1), port_const_int_key(m, idx, n2))
+} else {
+  (o1, k1) = port_canonical_rank(m, idx, n1, pair.op1);
+  (o2, k2) = port_canonical_rank(m, idx, n2, pair.op2);
+  o1 > o2 || o1 == o2 && k1 > k2
+};
+
+/// Collects the `EdgeFact` array of [vs].
+local facts_of_values(m: ZirModule, vs: [int]) -> [EdgeFact] = loop i {
+  initial .out: [EdgeFact] = [];
+  while i < vs.len;
+  out' = out.push(edge_fact_of(m, get_int(vs, i, -1)));
+}.out;
+
+/// Resolves every value of [vs] through [b], replacing index 0 by [first] when [replace_first] holds.
+local resolve_inputs(b: RewriteBatch, vs: [int], replace_first: bool, first: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < vs.len;
+  out' = out.push(if replace_first && i == 0 then first else batch_resolve(b, get_int(vs, i, -1)));
+}.out;
+
+/// Emits the pair in swapped order and rewires its outputs (`emit_swapped_ports`).
+local emit_swapped_ports(m: ZirModule, batch: RewriteBatch, rid: int, anchor: int, pair: PortPairInfo) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  s1 = port_state_output_index(pair.op1);
+  s2 = port_state_output_index(pair.op2);
+  facts1 = facts_of_values(m, pair.out1);
+  facts2 = facts_of_values(m, pair.out2);
+  threaded = pair.p1.raw == pair.p2.raw && get_int(pair.in2, 0, -1) == get_int(pair.out1, s1, -2);
+  new_in2 = resolve_inputs(batch, pair.in2, threaded, batch_resolve(batch, get_int(pair.in1, 0, -1)));
+  k2 = #portCall(pair.p2, pair.op2);
+  (m1, b1, _, new_out2) = batch_emit_node(m, batch, rid, anchor, k2, new_in2, facts2, pair.sp2);
+  new_in1 = resolve_inputs(b1, pair.in1, threaded, get_int(new_out2, s2, -1));
+  k1 = #portCall(pair.p1, pair.op1);
+  (m2, b2, _, new_out1) = batch_emit_node(m1, b1, rid, anchor, k1, new_in1, facts1, pair.sp1);
+  b3 = loop oi {
+    initial .cur = b2;
+    while oi < pair.out1.len && oi < new_out1.len;
+    if !threaded || oi != s1 {
+      cur' = batch_substitute(cur, get_int(pair.out1, oi, -1), get_int(new_out1, oi, -1));
+    };
+  }.cur;
+  b4 = loop oi {
+    initial .cur = b3;
+    while oi < pair.out2.len && oi < new_out2.len;
+    repl = if threaded && oi == s2 then get_int(new_out1, s1, -1) else get_int(new_out2, oi, -1);
+    cur' = batch_substitute(cur, get_int(pair.out2, oi, -1), repl);
+  }.cur;
+  (m2, b4)
+}
+
+/// Returns the state output position of a `PortOp`: `#read` is 1, else 0.
+local port_state_output_index(op: PortOp) -> int = if op is #read then 1 else 0;
+
+/// Returns the canonical rank `(op_ord, key)` of a `#portCall` (`port_canonical_rank`).
+local port_canonical_rank(m: ZirModule, idx: ModuleIndex, nid: int, op: PortOp) -> (int, int) {
+  op_ord = match op { #read -> 0, #push -> 1, #sync -> 2 };
+  key = match port_const_int_key(m, idx, nid) { #some(k) -> if int_fits_i64(k) then k else 0, #none -> 0 };
+  (op_ord, key)
+}
+
+/// Returns `true` iff [rid] or one of its ancestors is a `#thetaBody` (`region_inside_theta`).
+local region_inside_theta(m: ZirModule, idx: ModuleIndex, rid: int) -> bool = loop {
+  initial .cur = rid;
+  initial .found = false;
+  initial .done = false;
+  while !done;
+  if cur >= 0 && cur < m.regions.len {
+    reg: Region = m.regions[cur] else #outOfBounds -> default_region();
+    if reg.kind is #thetaBody {
+      found' = true;
+      done' = true;
+    } else {
+      parent = get_int(idx.region_parent, cur, -1);
+      done' = parent < 0;
+      cur' = parent;
+    };
+  } else {
+    parent = get_int(idx.region_parent, cur, -1);
+    done' = parent < 0;
+    cur' = parent;
+  };
+}.found;

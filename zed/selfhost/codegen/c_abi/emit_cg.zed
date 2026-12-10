@@ -1,0 +1,263 @@
+//! C11/C++11 `_Static_assert` generator and framed BLAKE3 ABI layout/call digests.
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi/emit.rs
+
+import codegen.c_abi.classify_sysv.{abi_reg_class_tag};
+
+import codegen.c_abi.classify_targets.{CallAbiPlan, ParamAbiPlan, ParamPassing, ReturnPassing};
+
+import codegen.c_abi.emit_declarator.{c_type_reference};
+
+import codegen.c_abi.emit_hash.{hash_opt_u8, hash_type_tree_iter};
+
+import codegen.c_abi.error.{CLayoutError};
+
+import codegen.c_abi.layout.{LayoutCache, layout_cache_get};
+
+import codegen.c_abi.prim.{c_prim_name};
+
+import codegen.c_abi.target.{abi_standard_tag, c_abi_target_tag, endianness_tag};
+
+import codegen.c_abi.types.{CType, CTypeArena, CTypeId, FieldLayout, c_type_arena_get};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+/// Framed BLAKE3 domain tag for [compute_type_abi_digest].
+c_abi_layout_hash_domain() -> Utf8String = "zed.codegen.c_abi.layout.v1";
+
+/// Framed BLAKE3 domain tag for [compute_call_abi_digest].
+c_abi_call_hash_domain() -> Utf8String = "zed.codegen.c_abi.call.v1";
+
+/// Short display label for [ty] inside `_Static_assert` messages.
+local type_short_name(ty: CType) -> Utf8String = match ty {
+  #cStruct(s) -> s.name,
+  #cUnion(u) -> u.name,
+  #taggedUnion(t) -> t.name,
+  #cEnum(e) -> e.name,
+  #prim(p) -> c_prim_name(p),
+  #pointer(_) -> "ptr",
+  #fnPtr(_) -> "fn_ptr",
+  #array(a) -> "array[" ++ fmt_int(a.len) ++ "]",
+  #opaque(name) -> name,
+};
+
+/// Default empty [FieldLayout] for unreachable bounds fallback.
+local empty_fl() -> FieldLayout = FieldLayout(
+  name: "",
+  ty: 0,
+  offset: 0,
+  size: 0,
+  align: 1,
+  bit_field: #none,
+  endian: #native,
+);
+
+/// Formats per-field `offsetof` assertions for structs and tagged unions.
+local emit_member_offset_asserts(
+  ty: CType,
+  fields: [FieldLayout],
+  payload_offset: #none | #some(int),
+  akw: Utf8String,
+  c_type: Utf8String,
+  label: Utf8String,
+) -> Utf8String = match ty {
+  #cStruct(_) -> loop i {
+    initial .acc = "";
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> empty_fl();
+    ln = match f.bit_field {
+      #some(bf) -> "/* bit-field "
+        ++ label
+        ++ "."
+        ++ f.name
+        ++ ": unit_offset="
+        ++ fmt_int(f.offset)
+        ++ ", bit_offset="
+        ++ fmt_int(bf.bit_offset)
+        ++ ", bits="
+        ++ fmt_int(bf.bit_width)
+        ++ " */\n",
+      #none -> akw
+        ++ "(offsetof("
+        ++ c_type
+        ++ ", "
+        ++ f.name
+        ++ ") == "
+        ++ fmt_int(f.offset)
+        ++ ", \"zed c_abi offsetof mismatch for "
+        ++ label
+        ++ "."
+        ++ f.name
+        ++ "\");\n",
+    };
+    acc' = acc ++ ln;
+  }.acc,
+  #taggedUnion(_) -> {
+    t_ln = akw
+      ++ "(offsetof("
+      ++ c_type
+      ++ ", tag) == 0, \"zed c_abi offsetof mismatch for "
+      ++ label
+      ++ ".tag\");\n";
+    p_ln = match payload_offset {
+      #some(po) -> akw
+        ++ "(offsetof("
+        ++ c_type
+        ++ ", payload) == "
+        ++ fmt_int(po)
+        ++ ", \"zed c_abi offsetof mismatch for "
+        ++ label
+        ++ ".payload\");\n",
+      #none -> "",
+    };
+    t_ln ++ p_ln
+  },
+  _ -> "",
+};
+
+/// Emits canonical C11 or C++11 `sizeof`, `alignof`, and `offsetof` static assertions for [tid].
+emit_static_asserts(arena: CTypeArena, cache: LayoutCache, tid: CTypeId) -> #ok(Utf8String)
+  | #err(CLayoutError) {
+  match c_type_arena_get(arena, tid) {
+    #none -> #err(#unknownTypeId(tid)),
+    ty -> match layout_cache_get(cache, tid) {
+      #none -> #err(#unknownTypeId(tid)),
+      layout -> {
+        akw, alkw = match cache.standard {
+          #c11 -> ("_Static_assert", "_Alignof"),
+          #cpp11 -> ("static_assert", "alignof"),
+        };
+        c_type = c_type_reference(arena, tid, cache.standard);
+        label = type_short_name(ty);
+        s_line = akw
+          ++ "(sizeof("
+          ++ c_type
+          ++ ") == "
+          ++ fmt_int(layout.size)
+          ++ ", \"zed c_abi sizeof mismatch for "
+          ++ label
+          ++ "\");\n";
+        a_line = akw
+          ++ "("
+          ++ alkw
+          ++ "("
+          ++ c_type
+          ++ ") == "
+          ++ fmt_int(layout.align)
+          ++ ", \"zed c_abi alignof mismatch for "
+          ++ label
+          ++ "\");\n";
+        extra = emit_member_offset_asserts(ty, layout.fields, layout.payload_offset, akw, c_type, label);
+        #ok(s_line ++ a_line ++ extra)
+      },
+    },
+  }
+}
+
+/// Emits the C header `#define <PREFIX>_ABI_HASH "<64-hex>"` macro.
+emit_abi_hash_define(prefix: Utf8String, digest: Digest) -> Utf8String {
+  "#define " ++ prefix ++ "_ABI_HASH \"" ++ digest.to_hex ++ "\"\n"
+}
+
+/// Computes the canonical framed BLAKE3 ABI layout digest for [tid] bit-for-bit matching Rust.
+compute_type_abi_digest(arena: CTypeArena, cache: LayoutCache, tid: CTypeId) -> #ok(Digest)
+  | #err(CLayoutError) {
+  h0 = hasher_new(#type)
+    .write_str(c_abi_layout_hash_domain())
+    .write_u8(c_abi_target_tag(cache.spec.target))
+    .write_u8(abi_standard_tag(cache.standard))
+    .write_u8(endianness_tag(cache.spec.endianness));
+  match hash_type_tree_iter(h0, arena, cache, tid) { #err(e) -> #err(e), #ok(h1) -> #ok(h1.finish) }
+}
+
+/// Hashes a [ReturnPassing] disposition into [h].
+local hash_return_passing(h: Hasher, ret: ReturnPassing) -> Hasher = match ret {
+  #void -> h.write_tag(1),
+  #directRegs(classes) -> h
+    .write_tag(2)
+    .write_slice(
+      classes.len,
+      (hc, i) -> {
+        c = classes[i] else #outOfBounds -> #noClass;
+        hc.write_u8(abi_reg_class_tag(c))
+      },
+    ),
+  #indirectSret(c) -> h.write_tag(3).write_bool(c),
+  #wasmScalar -> h.write_tag(4),
+  #x87St0 -> h.write_tag(5),
+};
+
+/// Hashes a [ParamPassing] disposition into [h].
+local hash_param_passing(h: Hasher, passing: ParamPassing) -> Hasher = match passing {
+  #directRegs(classes, idxs) -> {
+    h1 = h
+      .write_tag(1)
+      .write_slice(
+        classes.len,
+        (hc, i) -> {
+          c = classes[i] else #outOfBounds -> #noClass;
+          hc.write_u8(abi_reg_class_tag(c))
+        },
+      );
+    h1.write_slice(idxs.len, (hc, i) -> hc.write_u8(idxs[i] else #outOfBounds -> 0))
+  },
+  #indirectByPtr(ropt) -> hash_opt_u8(h.write_tag(2), ropt),
+  #stackMemory(off, sz, al) -> h.write_tag(3).write_u64(off).write_u64(sz).write_u64(al),
+  #splitRegStack(classes, idxs, soff, sbytes) -> {
+    h1 = h
+      .write_tag(6)
+      .write_slice(
+        classes.len,
+        (hc, i) -> {
+          c = classes[i] else #outOfBounds -> #noClass;
+          hc.write_u8(abi_reg_class_tag(c))
+        },
+      );
+    h2 = h1.write_slice(idxs.len, (hc, i) -> hc.write_u8(idxs[i] else #outOfBounds -> 0));
+    h2.write_u64(soff).write_u64(sbytes)
+  },
+  #wasmScalar -> h.write_tag(4),
+  #zeroSized -> h.write_tag(5),
+};
+
+/// Computes the canonical framed BLAKE3 ABI digest for a complete [CallAbiPlan].
+compute_call_abi_digest(arena: CTypeArena, cache: LayoutCache, ret_ty: CTypeId, plan: CallAbiPlan) -> #ok(
+  Digest,
+)
+  | #err(CLayoutError) {
+  h0 = hasher_new(#type)
+    .write_str(c_abi_call_hash_domain())
+    .write_u8(c_abi_target_tag(plan.target))
+    .write_u8(abi_standard_tag(cache.standard))
+    .write_u64(plan.shadow_space_bytes)
+    .write_u64(plan.stack_arg_bytes)
+    .write_bool(plan.variadic);
+  h1 = hash_return_passing(h0, plan.ret);
+  is_void = match c_type_arena_get(arena, ret_ty) { #prim(#void) -> true, _ -> false };
+  hr = if is_void { #ok(h1.write_tag(10)) } else { hash_type_tree_iter(h1, arena, cache, ret_ty) };
+  match hr {
+    #err(e) -> #err(e),
+    #ok(h2) -> {
+      r = loop i {
+        initial .h = h2.write_u64(plan.params.len);
+        initial .err: #none | #some(CLayoutError) = #none;
+        while i < plan.params.len && match err { #none -> true, #some(_) -> false };
+        p = plan.params[i] else #outOfBounds -> ParamAbiPlan(ty: 0, size: 0, align: 1, passing: #zeroSized);
+        hp = hash_param_passing(h.write_u64(p.size).write_u64(p.align), p.passing);
+        match hash_type_tree_iter(hp, arena, cache, p.ty) {
+          #err(e) -> {
+            err' = #some(e);
+          },
+          #ok(hn) -> {
+            h' = hn;
+          },
+        };
+      };
+      match r.err { #some(e) -> #err(e), #none -> #ok(r.h.finish) }
+    },
+  }
+}

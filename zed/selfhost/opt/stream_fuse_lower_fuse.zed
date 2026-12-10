@@ -1,0 +1,374 @@
+//! $O(V + E)$ Phase 4 of `stream_fuse`: hybrid push-pull `map`/`where`/`fold` fusion.
+//!
+//! Mirrors: crates/zed-opt/src/stream_fuse_lower.rs (`run_push_pull_fusion`, `build_single_consumer_map`,
+//! `collect_maximal_chain`, `try_append_chain_stage`, and `compact_eliminated_plan`) 1-to-1 in pure
+//! `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Never fuses across `StreamEffect::Impure` barriers or stages with distinct failure tags.
+//! - Stops chains immediately after any non-pair-injective `Map` to preserve Z-set weight-cancellation
+//!   semantics.
+//! - Caps every fused chain at `MAX_FUSED_CHAIN_STEPS = 4096` stages.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import opt.stream_fuse_cert.{StreamFuseCertBuilder, cert_builder_push};
+
+import opt.stream_fuse_lower.{LowerPhaseOut, output_mask};
+
+import verify.stream_fuse_check_types.{
+  OptStageId,
+  PushPullFuseStep,
+  compact_eliminated,
+  max_fused_chain_steps,
+  order_tag_eq,
+  stream_stage_default,
+};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.stream_ir.{
+  OptTerminalFold,
+  StageFusedInfo,
+  StreamPlan,
+  StreamStage,
+  StreamStageKind,
+  stage_use_counts,
+};
+
+import zir.stream_ir_ops.{
+  FusedChainStep,
+  FusedTerminalFold,
+  StreamEffect,
+  stream_default_overflow_atom,
+  stream_effect_is_impure,
+  stream_effect_may_fail,
+  stream_fold_can_fail,
+  stream_map_can_fail_stage,
+  stream_map_is_pair_injective,
+  stream_pred_can_fail,
+};
+
+/// Optional `StreamEffect` tracking an active `#mayFailPure` stage in a fused chain.
+///
+/// ## Variants
+/// - [#none]: No `#mayFailPure` stage seen yet.
+/// - [#some]: First `#mayFailPure` effect captured in the chain.
+local type OptEffect = #none | #some(StreamEffect);
+
+/// Collected maximal push-pull chain eligible to replace its tail stage.
+///
+/// ## Fields
+/// - [ok]: `true` when at least 2 stages were collected into a fusible chain.
+/// - [stage_ids]: Strictly ascending stage IDs folded into the chain (`len >= 2`).
+/// - [chain_input]: Upstream input stage ID feeding `stage_ids[0]`.
+/// - [steps]: Ordered fused `Map` / `Where` steps.
+/// - [terminal_fold]: Optional fused terminal fold on the final stage.
+/// - [combined_effect]: Combined chain `StreamEffect`.
+struct CollectedChain {
+  ok: bool,
+  stage_ids: [int],
+  chain_input: int,
+  steps: [FusedChainStep],
+  terminal_fold: OptTerminalFold,
+  combined_effect: StreamEffect,
+}
+
+/// Incremental state threaded while extending a candidate push-pull chain.
+///
+/// ## Fields
+/// - [stage_ids]: Collected stage IDs so far.
+/// - [steps]: Collected `FusedChainStep`s so far.
+/// - [terminal_fold]: Optional terminal fold attached at chain end.
+/// - [active_may_fail]: First `#mayFailPure` effect seen in the chain, if any.
+/// - [seen_pure_fallible]: `true` once a `#pure` fallible operator appears.
+/// - [seen_non_pair_injective]: `true` once a non-pair-injective `Map` appears.
+struct ChainBuildState {
+  stage_ids: [int],
+  steps: [FusedChainStep],
+  terminal_fold: OptTerminalFold,
+  active_may_fail: OptEffect,
+  seen_pure_fallible: bool,
+  seen_non_pair_injective: bool,
+}
+
+/// Result of attempting to append one stage onto a [ChainBuildState].
+///
+/// ## Fields
+/// - [appended]: `true` if the stage satisfied all fusion legality checks.
+/// - [state]: Updated [ChainBuildState].
+struct AppendOut { appended: bool, state: ChainBuildState }
+
+/// Returns `true` iff [stage] is a non-impure `Map` or `Where` eligible to start a chain.
+///
+/// ## Params
+/// - [stage]: Candidate head `StreamStage`.
+///
+/// ## Returns
+/// `true` for non-impure `#map` or `#whereFilter`.
+local is_fusible_chain_head(stage: StreamStage) -> bool = !stream_effect_is_impure(stage.effect)
+  && match stage.kind { #map(_) -> true, #whereFilter(_, _) -> true, _ -> false };
+
+/// Builds a dense table mapping each single-use non-output stage to its sole fusible consumer.
+///
+/// ## Params
+/// - [plan]: Phase-4 `StreamPlan`.
+/// - [uses]: Consumer reference counts.
+/// - [is_output]: Output sink mask.
+///
+/// ## Returns
+/// Array of length `plan.stages.len` (`-1` = no unique fusible consumer).
+local build_single_consumer_map(plan: StreamPlan, uses: [int], is_output: [bool]) -> [int] = loop i {
+  initial .next = fill_ints(plan.stages.len, -1);
+  while i < plan.stages.len;
+  st = plan.stages[i] else #outOfBounds -> stream_stage_default();
+  inp: OptStageId = match st.kind {
+    #map(m) -> #some(m.input),
+    #whereFilter(x, _) -> #some(x),
+    #fold(x, _) -> #some(x),
+    _ -> #none,
+  };
+  next' = match inp {
+    #some(x) -> if get_int(uses, x, 0) == 1 && !get_bool(is_output, x, false) {
+      set_int(next, x, st.id)
+    } else { next },
+    #none -> next,
+  };
+}.next;
+
+/// Returns `true` iff [eff] is `#mayFailPure(tag)` with `tag != STREAM_DEFAULT_OVERFLOW_ATOM`.
+///
+/// ## Params
+/// - [eff]: Candidate `StreamEffect`.
+///
+/// ## Returns
+/// `true` iff [eff] carries a non-default failure tag.
+local is_non_default_may_fail(eff: StreamEffect) -> bool = match eff {
+  #mayFailPure(tag) -> tag != stream_default_overflow_atom(),
+  _ -> false,
+};
+
+/// Returns `true` iff executing [kind] as a standalone stage can surface a failure atom.
+///
+/// ## Params
+/// - [kind]: Candidate `StreamStageKind`.
+///
+/// ## Returns
+/// `true` for fallible `Map`, `Where`, or `Fold` operators.
+local stage_op_can_fail(kind: StreamStageKind) -> bool = match kind {
+  #map(m) -> stream_map_can_fail_stage(m.op),
+  #whereFilter(_, pred) -> stream_pred_can_fail(pred),
+  #fold(_, op) -> stream_fold_can_fail(op),
+  _ -> false,
+};
+
+/// Checks whether [st] can legally extend the push-pull chain headed by [head].
+///
+/// ## Params
+/// - [head]: Chain head stage defining `(region_id, scope, order)`.
+/// - [st]: Next candidate stage along `single_next`.
+/// - [state]: Current [ChainBuildState].
+///
+/// ## Returns
+/// [AppendOut] indicating whether [st] was appended.
+local try_append_chain_stage(head: StreamStage, st: StreamStage, state: ChainBuildState) -> AppendOut {
+  if state.seen_non_pair_injective
+    || st.region_id != head.region_id
+    || st.scope != head.scope
+    || !order_tag_eq(st.order, head.order)
+    || stream_effect_is_impure(st.effect) { AppendOut(appended: false, state:) } else {
+    op_fail = stage_op_can_fail(st.kind);
+    has_active_mf = match state.active_may_fail { #some(_) -> true, #none -> false };
+    active_non_def = match state.active_may_fail { #some(e) -> is_non_default_may_fail(e), #none -> false };
+    fail_conflict = if stream_effect_may_fail(st.effect) {
+      has_active_mf || is_non_default_may_fail(st.effect) && state.seen_pure_fallible
+    } else { op_fail && active_non_def };
+    if fail_conflict { AppendOut(appended: false, state:) } else {
+      next_mf: OptEffect = if stream_effect_may_fail(st.effect) { #some(st.effect) } else {
+        state.active_may_fail
+      };
+      next_pf = state.seen_pure_fallible || !stream_effect_may_fail(st.effect) && op_fail;
+      match st.kind {
+        #map(m) -> AppendOut(
+          appended: true,
+          state: state with {
+            stage_ids = state.stage_ids.push(st.id),
+            steps = state.steps.push(#mapStep(m.op, st.effect)),
+            active_may_fail = next_mf,
+            seen_pure_fallible = next_pf,
+            seen_non_pair_injective = state.seen_non_pair_injective || !stream_map_is_pair_injective(m.op),
+          },
+        ),
+        #whereFilter(_, pred) -> AppendOut(
+          appended: true,
+          state: state with {
+            stage_ids = state.stage_ids.push(st.id),
+            steps = state.steps.push(#whereStep(pred, st.effect)),
+            active_may_fail = next_mf,
+            seen_pure_fallible = next_pf,
+          },
+        ),
+        #fold(_, op) -> AppendOut(
+          appended: true,
+          state: state with {
+            stage_ids = state.stage_ids.push(st.id),
+            terminal_fold = #some(FusedTerminalFold(op:, effect: st.effect)),
+            active_may_fail = next_mf,
+            seen_pure_fallible = next_pf,
+          },
+        ),
+        _ -> AppendOut(appended: false, state:),
+      }
+    }
+  }
+}
+
+/// Collects a maximal fusible chain starting from [head] along [single_next].
+///
+/// ## Params
+/// - [plan]: Phase-4 `StreamPlan`.
+/// - [single_next]: Single-consumer successor map.
+/// - [visited]: Already-visited stage mask.
+/// - [head]: Candidate head stage.
+///
+/// ## Returns
+/// [CollectedChain] with `ok = true` iff `stage_ids.len >= 2`.
+local collect_maximal_chain(
+  plan: StreamPlan,
+  single_next: [int],
+  visited: [bool],
+  head: StreamStage,
+) -> CollectedChain {
+  no_chain = CollectedChain(
+    ok: false,
+    stage_ids: [],
+    chain_input: 0,
+    steps: [],
+    terminal_fold: #none,
+    combined_effect: #pure,
+  );
+  head_in: OptStageId = match head.kind {
+    #map(m) -> #some(m.input),
+    #whereFilter(inp, _) -> #some(inp),
+    _ -> #none,
+  };
+  match head_in {
+    #none -> no_chain,
+    #some(hin) -> {
+      init_st = ChainBuildState(
+        stage_ids: [],
+        steps: [],
+        terminal_fold: #none,
+        active_may_fail: #none,
+        seen_pure_fallible: false,
+        seen_non_pair_injective: false,
+      );
+      cap = max_fused_chain_steps();
+      final_st = loop {
+        initial cur = head.id;
+        initial .st = init_st;
+        initial done = false;
+        while !done && st.stage_ids.len < cap && !get_bool(visited, cur, false);
+        stage = plan.stages[cur] else #outOfBounds -> stream_stage_default();
+        ao = try_append_chain_stage(head, stage, st);
+        if !ao.appended {
+          done' = true;
+        } else {
+          st' = ao.state;
+          nxt = get_int(single_next, cur, -1);
+          has_tf = match ao.state.terminal_fold { #some(_) -> true, #none -> false };
+          if has_tf || ao.state.seen_non_pair_injective || nxt < 0 {
+            done' = true;
+          } else {
+            cur' = nxt;
+          };
+        };
+      }.st;
+      if final_st.stage_ids.len < 2 { no_chain } else {
+        comb = match final_st.active_may_fail { #some(e) -> e, #none -> #pure };
+        CollectedChain(
+          ok: true,
+          stage_ids: final_st.stage_ids,
+          chain_input: hin,
+          steps: final_st.steps,
+          terminal_fold: final_st.terminal_fold,
+          combined_effect: comb,
+        )
+      }
+    },
+  }
+}
+
+/// Compacts [plan] by dropping stages marked `true` in [eliminated].
+///
+/// ## Params
+/// - [plan]: Updated `StreamPlan`.
+/// - [eliminated]: Eliminated intermediate stage mask.
+///
+/// ## Returns
+/// Compacted `StreamPlan`.
+compact_eliminated_plan(plan: StreamPlan, eliminated: [bool]) -> StreamPlan = compact_eliminated(
+  plan,
+  eliminated,
+);
+
+/// Phase 4: Fuses single-use `Map`/`Where` chains (and eligible terminal `Fold`s) into `#fusedPushPull`
+/// stages without materializing intermediate batches.
+///
+/// ## Params
+/// - [plan]: Input `StreamPlan` entering Phase 4.
+/// - [cert]: Rolling `StreamFuseCertBuilder`.
+///
+/// ## Returns
+/// `LowerPhaseOut` with compacted plan, updated cert builder, and fused chain count.
+run_push_pull_fusion(plan: StreamPlan, cert: StreamFuseCertBuilder) -> LowerPhaseOut {
+  n = plan.stages.len;
+  uses = stage_use_counts(plan);
+  is_output = output_mask(plan);
+  single_next = build_single_consumer_map(plan, uses, is_output);
+  empty_st: [StreamStage] = [];
+  pass = loop idx {
+    initial .stages = plan.stages;
+    initial visited = fill_bools(n, false);
+    initial .elim = fill_bools(n, false);
+    initial .chains = 0;
+    initial .cb = cert;
+    while idx < n;
+    head = plan.stages[idx] else #outOfBounds -> stream_stage_default();
+    if !get_bool(visited, idx, false) && is_fusible_chain_head(head) {
+      ch = collect_maximal_chain(plan, single_next, visited, head);
+      if !ch.ok {
+        visited' = set_bool(visited, idx, true);
+      } else {
+        // Mark all chain members visited and eliminate prefix intermediate stages.
+        vis1 = loop j {
+          initial .v = visited;
+          while j < ch.stage_ids.len;
+          v' = set_bool(v, get_int(ch.stage_ids, j, -1), true);
+        }.v;
+        elim1 = loop j {
+          initial .e = elim;
+          while j < ch.stage_ids.len - 1;
+          e' = set_bool(e, get_int(ch.stage_ids, j, -1), true);
+        }.e;
+        last_i = get_int(ch.stage_ids, ch.stage_ids.len - 1, 0);
+        old_last = stages[last_i] else #outOfBounds -> stream_stage_default();
+        finfo = StageFusedInfo(input: ch.chain_input, steps: ch.steps, terminal_fold: ch.terminal_fold);
+        new_last = old_last with { effect = ch.combined_effect, kind = #fusedPushPull(finfo) };
+        stages' = stages.set(last_i, new_last) else #outOfBounds -> empty_st;
+        visited' = vis1;
+        elim' = elim1;
+        chains' = chains + 1;
+        has_fold = match ch.terminal_fold { #some(_) -> true, #none -> false };
+        cb' = cert_builder_push(
+          cb,
+          #pushPullFuse(PushPullFuseStep(stage_ids: ch.stage_ids, has_terminal_fold: has_fold)),
+        );
+      };
+    };
+  };
+  if pass.chains == 0 { LowerPhaseOut(plan:, cert: pass.cb, count: 0) } else {
+    updated = StreamPlan(stages: pass.stages, outputs: plan.outputs);
+    LowerPhaseOut(plan: compact_eliminated_plan(updated, pass.elim), cert: pass.cb, count: pass.chains)
+  }
+}

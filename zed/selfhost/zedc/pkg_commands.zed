@@ -1,0 +1,314 @@
+//! Multi-unit `check`/`run`/`build` and `pin` configuration, summary rendering, and flag guards for `zedc`.
+//!
+//! Mirrors: crates/zedc/src/pkg_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec};
+
+import hash.digest.{Digest};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.format.text_util.{str_starts_with};
+
+import zedc.commands.{
+  BuildArgs,
+  CliDiagFormat,
+  CliOutputMode,
+  MiddleEndLevel,
+  OptLevel,
+  PortCaps,
+  default_cli_caps,
+};
+
+import zedc.core.text.{str_contains, str_join, str_replace_range, str_to_ascii_lower};
+
+/// Single pin mismatch or missing-pin record reported by `zedc pin`.
+///
+/// Mirrors `zed_driver::PinMismatch`.
+///
+/// ## Fields
+/// - [kind]: Pin entry kind (`"import"`, `"proof"`, `"lock"`).
+/// - [key]: Pinned module or package key.
+/// - [expected]: Expected digest, or `#none` when unpinned.
+/// - [actual]: Computed live BLAKE3 digest.
+struct PinMismatch { kind: Utf8String, key: Utf8String, expected: Digest | #none, actual: Digest }
+
+/// Summary report returned by workspace pinning (`zedc pin`).
+///
+/// Mirrors `zed_driver::PinReport`.
+///
+/// ## Fields
+/// - [pins_path]: Path to `zed.pins`.
+/// - [entry_count]: Total verified/recorded pin entries.
+/// - [updated_file_count]: Number of source files updated with `@hash`.
+/// - [pins_file_changed]: `true` when `zed.pins` changed.
+/// - [mismatches]: Detected mismatches (empty on success).
+struct PinReport {
+  pins_path: Utf8String,
+  entry_count: int,
+  updated_file_count: int,
+  pins_file_changed: bool,
+  mismatches: [PinMismatch],
+}
+
+/// Optimization remarks filter parsed from `--remarks=<none|all|opt|reuse|tailcall>`.
+///
+/// Mirrors `zed_driver::RemarkFilter`.
+type RemarkFilter = #remNone | #remAll | #remOpt | #remReuse | #remTailcall;
+
+/// Options for `zedc check`.
+///
+/// Mirrors `CheckOpts`.
+///
+/// ## Fields
+/// - [file]: Entry `.zed` file path.
+/// - [format]: Diagnostic output format.
+/// - [verify_pins]: Audit `@hash` pins and `zed.pins`.
+/// - [fix_plan]: Emit non-mutating verified repair plan.
+/// - [max_safety]: Optional repair safety ceiling for `--fix-plan`.
+/// - [json]: Emit JSON diagnostics.
+/// - [opt]: Codegen optimization level.
+/// - [middle_end]: Middle-end optimization level.
+/// - [remarks]: Optional remarks filter string.
+/// - [deny_warnings]: Fail when warnings are emitted.
+/// - [syntax_mode]: Active surface syntax polarity.
+struct CheckOpts {
+  file: Utf8String,
+  format: CliDiagFormat,
+  verify_pins: bool,
+  fix_plan: bool,
+  max_safety: Utf8String | #none,
+  json: bool,
+  opt: OptLevel,
+  middle_end: MiddleEndLevel,
+  remarks: Utf8String | #none,
+  deny_warnings: bool,
+  syntax_mode: SyntaxMode,
+}
+
+/// Effective AOT build configuration derived from [BuildArgs].
+///
+/// Mirrors `make_build_config` output (`zed_driver::BuildConfig`).
+///
+/// ## Fields
+/// - [output]: Destination binary/library path.
+/// - [strip]: Whether to strip symbols (`false` when `--debug`).
+/// - [emit_dwarf]: Whether to emit DWARF 5 debug sections.
+/// - [opt_level]: Effective Cranelift optimization level.
+/// - [enable_proof_opts]: Whether proof-driven opts run (`false` when `--debug`).
+/// - [stack_limit]: Configured recursion frame cap.
+/// - [port_caps]: Enabled runtime port capabilities.
+/// - [output_mode]: Result presentation mode.
+struct BuildPlanConfig {
+  output: Utf8String,
+  strip: bool,
+  emit_dwarf: bool,
+  opt_level: OptLevel,
+  enable_proof_opts: bool,
+  stack_limit: int,
+  port_caps: PortCaps,
+  output_mode: CliOutputMode,
+}
+
+/// Parses `--remarks=<none|all|opt|reuse|tailcall>`.
+///
+/// Mirrors `RemarkFilter::parse`.
+///
+/// ## Params
+/// - [raw]: Filter token.
+///
+/// ## Returns
+/// `#ok(RemarkFilter)` or `#err(reason)`.
+parse_remark_filter(raw: Utf8String) -> #ok(RemarkFilter) | #err(Utf8String) = match str_to_ascii_lower(raw) {
+  "none" -> #ok(#remNone),
+  "all" -> #ok(#remAll),
+  "opt" -> #ok(#remOpt),
+  "reuse" -> #ok(#remReuse),
+  "tailcall" -> #ok(#remTailcall),
+  _ -> #err("unknown `--remarks` filter `" ++ raw ++ "`"),
+};
+
+/// Returns `true` when [f] emits optimization remarks.
+///
+/// ## Params
+/// - [f]: Parsed [RemarkFilter].
+///
+/// ## Returns
+/// `true` iff [f] is not `#remNone`.
+remark_filter_enabled(f: RemarkFilter) -> bool = match f { #remNone -> false, _ -> true };
+
+/// Renders the CLI output or mismatch error for `zedc pin`.
+///
+/// Mirrors `cmd_pin` byte-for-byte.
+///
+/// ## Params
+/// - [report]: Completed [PinReport].
+/// - [check]: `true` for `--check` verification mode.
+///
+/// ## Returns
+/// `#ok(summary)` when clean, else `#err(mismatch_lines)`.
+render_pin_report(report: PinReport, check: bool) -> #ok(Utf8String) | #err(Utf8String) {
+  if report.mismatches.len > 0 {
+    lines = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < report.mismatches.len;
+      acc' = match report.mismatches[i] {
+        #outOfBounds -> acc,
+        mm -> {
+          act = mm.actual.to_hex;
+          line = match mm.expected {
+            #none -> "missing pin (" ++ mm.kind ++ " `" ++ mm.key ++ "`): actual " ++ act,
+            exp -> "pin mismatch ("
+              ++ mm.kind
+              ++ " `"
+              ++ mm.key
+              ++ "`): expected "
+              ++ exp.to_hex
+              ++ ", actual "
+              ++ act,
+          };
+          acc.push(line)
+        },
+      };
+    }.acc;
+    #err(str_join(lines, "\n"))
+  } else if check {
+    #ok("verified " ++ diag_int_dec(report.entry_count) ++ " pin(s) in " ++ report.pins_path)
+  } else {
+    chg = if report.pins_file_changed then "true" else "false";
+    #ok(
+      "pinned "
+        ++ diag_int_dec(report.entry_count)
+        ++ " entry(s) in "
+        ++ report.pins_path
+        ++ " (updated "
+        ++ diag_int_dec(report.updated_file_count)
+        ++ " source file(s), lockfile_changed="
+        ++ chg
+        ++ ")",
+    )
+  }
+}
+
+/// Validates and resolves `--c-library` against optional `--target`.
+///
+/// Mirrors `resolve_build_target`.
+///
+/// ## Params
+/// - [c_library]: Whether `--c-library` was set.
+/// - [target]: Optional `--target` string.
+///
+/// ## Returns
+/// `#ok(effective_target)` or `#err(conflict_message)`.
+resolve_build_target(c_library: bool, target: Utf8String | #none) -> #ok(Utf8String | #none)
+  | #err(Utf8String) {
+  if !c_library { #ok(target) } else {
+    match target {
+      #none -> #ok("c-library"),
+      t -> if t != "c-library" {
+        #err("conflicting flags: `--c-library` cannot be combined with `--target " ++ t ++ "`")
+      } else { #ok("c-library") },
+    }
+  }
+}
+
+/// Derives an effective [BuildPlanConfig] from [args], validating `--debug-info` vs `--no-dwarf`.
+///
+/// Mirrors `make_build_config` and the conflict check in `cmd_build_pkg`.
+///
+/// ## Params
+/// - [args]: Parsed [BuildArgs].
+///
+/// ## Returns
+/// `#ok(BuildPlanConfig)` or `#err(conflict_message)`.
+make_build_plan(args: BuildArgs) -> #ok(BuildPlanConfig) | #err(Utf8String) {
+  if args.debug_info && args.no_dwarf_explicit {
+    #err("conflicting flags: `--debug-info` cannot be combined with `--no-dwarf`")
+  } else {
+    #ok(
+      BuildPlanConfig(
+        output: args.output,
+        strip: if args.debug then false else args.strip,
+        emit_dwarf: if args.debug || args.debug_info then true else args.emit_dwarf,
+        opt_level: if args.debug then #optFast else args.opt,
+        enable_proof_opts: if args.debug then false else args.enable_proof_opts,
+        stack_limit: args.stack_limit,
+        port_caps: default_cli_caps(),
+        output_mode: args.output_mode,
+      ),
+    )
+  }
+}
+
+/// Replaces a leading `#!` shebang prefix with `//` matching `run_workspace` script support.
+///
+/// ## Params
+/// - [source]: Raw `.zed` script source.
+/// - [verify_pins]: Whether `--verify-pins` was passed (disallowed with shebang scripts).
+///
+/// ## Returns
+/// `#ok((rewritten_source, was_script))` or `#err(reason)`.
+preprocess_shebang_source(source: Utf8String, verify_pins: bool) -> #ok((Utf8String, bool))
+  | #err(Utf8String) {
+  if str_starts_with(source, "#!") {
+    if verify_pins { #err("pin verification requires a package entry") } else {
+      #ok((str_replace_range(source, 0, 2, "//"), true))
+    }
+  } else { #ok((source, false)) }
+}
+
+/// Formats the success summary line printed by `zedc check`.
+///
+/// ## Params
+/// - [file]: Checked file path.
+/// - [unit_count]: Total units loaded.
+/// - [max_exec]: `max_check_executions` metric.
+///
+/// ## Returns
+/// Canonical summary string.
+format_check_summary(file: Utf8String, unit_count: int, max_exec: int) -> Utf8String {
+  me = diag_int_dec(max_exec);
+  if unit_count > 1 {
+    u_str = diag_int_dec(unit_count);
+    "checked " ++ file ++ " (" ++ u_str ++ " units, 0 errors, max_check_executions=" ++ me ++ ")"
+  } else { "checked " ++ file ++ " (0 errors, max_check_executions=" ++ me ++ ")" }
+}
+
+/// Formats the success summary line printed by `zedc build`.
+///
+/// ## Params
+/// - [path]: Built binary path.
+/// - [size_bytes]: Emitted binary size in bytes.
+/// - [stripped]: Whether the binary was stripped.
+/// - [dwarf_lines]: Number of DWARF `.debug_line` rows.
+///
+/// ## Returns
+/// Canonical build summary line.
+format_build_summary(path: Utf8String, size_bytes: int, stripped: bool, dwarf_lines: int) -> Utf8String {
+  st = if stripped then "true" else "false";
+  "built "
+    ++ path
+    ++ " ("
+    ++ diag_int_dec(size_bytes)
+    ++ " bytes, stripped="
+    ++ st
+    ++ ", dwarf_lines="
+    ++ diag_int_dec(dwarf_lines)
+    ++ ")"
+}
+
+/// Produces the `--debug-nan-origin` diagnostic line for [file] and observed surface [value].
+///
+/// Mirrors `report_nan_origin`.
+///
+/// ## Params
+/// - [file]: Executed file label.
+/// - [value]: Observed surface result value.
+///
+/// ## Returns
+/// Diagnostic message string.
+detect_nan_origin_msg(file: Utf8String, value: Utf8String) -> Utf8String {
+  if str_contains(value, "NaN") {
+    "nan-origin[debug]: detected NaN in `" ++ file ++ "` (value=" ++ value ++ ")"
+  } else { "nan-origin[debug]: clean finite result in `" ++ file ++ "` (0 NaN stages)" }
+}

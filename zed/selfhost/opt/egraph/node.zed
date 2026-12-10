@@ -1,0 +1,359 @@
+//! E-graph operator tags and canonical structural e-nodes (`ENode`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/node.rs in pure `SyntaxMode::DotAssign` Zed. Associative-commutative
+//! operators are represented natively as flat `AcMulti` multisets sorted by canonical e-class id, preventing
+//! exponential binary tree re-association blowups. Structural comparison, hashing, canonicalization, and
+//! validation live in `opt.egraph.node_ops`; resource limits and `EGraphError` live in
+//! `opt.egraph.node_limits`.
+//!
+//! Invariants: after canonicalization in `opt.egraph.node_ops`, an `AcMulti` operand list is sorted by
+//! canonical e-class id; every operator tag lies in its documented range. Complexity: every constructor is
+//! $O(1)$ apart from copying the operand list.
+
+import num.float.{CanonF64, canon_f64_from_bits};
+
+import num.float32.{CanonF32, canon_f32_from_bits};
+
+import num.rat.{Rat, rat_zero};
+
+// --- Unary Operator Tags (`EUnaryOp`, 1..=9) ---
+
+/// Unary arithmetic negation (`-x`).
+euop_neg() -> int = 1;
+
+/// Unary logical negation (`!x`).
+euop_not() -> int = 2;
+
+/// Unary bitwise complement (`~x`).
+euop_bit_not() -> int = 3;
+
+/// Unary absolute value (`abs(x)`).
+euop_abs() -> int = 4;
+
+/// Unary natural exponential (`exp(x)`).
+euop_exp() -> int = 5;
+
+/// Unary natural logarithm (`log(x)`).
+euop_log() -> int = 6;
+
+/// Unary sine (`sin(x)`).
+euop_sin() -> int = 7;
+
+/// Unary cosine (`cos(x)`).
+euop_cos() -> int = 8;
+
+/// `@cryptosafe` return-wiping barrier that optimizer rewrites must never delete.
+euop_wipe() -> int = 9;
+
+// --- Non-AC Binary Operator Tags (`EBinOp`, 1..=12) ---
+
+/// Binary subtraction (`a - b`).
+ebop_sub() -> int = 1;
+
+/// Binary division (`a / b` or `a div b`).
+ebop_div() -> int = 2;
+
+/// Binary remainder / modulo (`a mod b`).
+ebop_mod() -> int = 3;
+
+/// Binary exponentiation (`a ^ b`).
+ebop_pow() -> int = 4;
+
+/// Binary bitwise left shift (`a << b`).
+ebop_shl() -> int = 5;
+
+/// Binary bitwise right shift (`a >> b`).
+ebop_shr() -> int = 6;
+
+/// Binary structural equality (`a == b`).
+ebop_eq() -> int = 7;
+
+/// Binary structural inequality (`a != b`).
+ebop_ne() -> int = 8;
+
+/// Binary strict less-than (`a < b`).
+ebop_lt() -> int = 9;
+
+/// Binary less-than-or-equal (`a <= b`).
+ebop_le() -> int = 10;
+
+/// Binary strict greater-than (`a > b`).
+ebop_gt() -> int = 11;
+
+/// Binary greater-than-or-equal (`a >= b`).
+ebop_ge() -> int = 12;
+
+// --- Associative-Commutative Operator Tags (`EAcOp`, 1..=11) ---
+
+/// AC addition (`+`).
+eac_add() -> int = 1;
+
+/// AC multiplication (`*`).
+eac_mul() -> int = 2;
+
+/// AC bitwise AND (`&`).
+eac_bit_and() -> int = 3;
+
+/// AC bitwise OR (`|`).
+eac_bit_or() -> int = 4;
+
+/// AC bitwise XOR (`^`).
+eac_bit_xor() -> int = 5;
+
+/// AC minimum (`min`).
+eac_min() -> int = 6;
+
+/// AC maximum (`max`).
+eac_max() -> int = 7;
+
+/// AC logical conjunction (`&&`).
+eac_and() -> int = 8;
+
+/// AC logical disjunction (`||`).
+eac_or() -> int = 9;
+
+/// AC set union.
+eac_set_union() -> int = 10;
+
+/// AC set intersection.
+eac_set_inter() -> int = 11;
+
+// --- ENode Variant Discriminant Tags (`1..=11`) ---
+
+/// `ENode::ConstInt` tag (`1`).
+en_const_int() -> int = 1;
+
+/// `ENode::ConstRat` tag (`2`).
+en_const_rat() -> int = 2;
+
+/// `ENode::ConstF64` tag (`3`).
+en_const_f64() -> int = 3;
+
+/// `ENode::ConstF32` tag (`4`).
+en_const_f32() -> int = 4;
+
+/// `ENode::ConstBool` tag (`5`).
+en_const_bool() -> int = 5;
+
+/// `ENode::Var` tag (`6`).
+en_var() -> int = 6;
+
+/// `ENode::Unary` tag (`7`).
+en_unary() -> int = 7;
+
+/// `ENode::Binary` tag (`8`).
+en_binary() -> int = 8;
+
+/// `ENode::AcMulti` tag (`9`).
+en_ac_multi() -> int = 9;
+
+/// `ENode::CtSelect` tag (`10`).
+en_ct_select() -> int = 10;
+
+/// `ENode::Op` tag (`11`).
+en_op() -> int = 11;
+
+// --- Canonical Structural E-Node ---
+
+/// Canonical structural node stored inside a flat-arena e-graph.
+///
+/// Variant encoding by [tag]: `1=ConstInt`, `2=ConstRat`, `3=ConstF64`, `4=ConstF32`, `5=ConstBool`, `6=Var`,
+/// `7=Unary`, `8=Binary`, `9=AcMulti`, `10=CtSelect`, `11=Op`.
+///
+/// ## Fields
+/// - [tag]: variant discriminant (`1..=11`).
+/// - [op]: operator tag (`EUnaryOp`, `EBinOp`, `EAcOp`, `Op` tag) or `Var` index.
+/// - [i_val]: exact integer (`ConstInt`) or raw canonical IEEE bits (`ConstF64`/`ConstF32`).
+/// - [r_val]: exact canonical `Rat` payload (`ConstRat`).
+/// - [b_val]: boolean payload (`ConstBool`).
+/// - [children]: ordered child e-class ids (sorted ascending for `AcMulti`).
+struct ENode { tag: int, op: int, i_val: int, r_val: Rat, b_val: bool, children: [int] }
+
+/// Returns an empty sentinel [ENode] for typed array-indexing fallbacks.
+enode_empty() -> ENode = ENode(tag: 0, op: 0, i_val: 0, r_val: rat_zero(), b_val: false, children: []);
+
+/// Constructs an exact integer constant [ENode].
+///
+/// ## Params
+/// - [v]: exact arbitrary-precision integer value.
+///
+/// ## Returns
+/// `ConstInt` [ENode].
+enode_const_int(v: int) -> ENode = ENode(
+  tag: 1,
+  op: 0,
+  i_val: v,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [],
+);
+
+/// Constructs an exact canonical rational constant [ENode].
+///
+/// ## Params
+/// - [r]: canonical `Rat` value.
+///
+/// ## Returns
+/// `ConstRat` [ENode].
+enode_const_rat(r: Rat) -> ENode = ENode(tag: 2, op: 0, i_val: 0, r_val: r, b_val: false, children: []);
+
+/// Constructs a canonical IEEE-754 `f64` constant [ENode].
+///
+/// ## Params
+/// - [f]: canonical `CanonF64` value.
+///
+/// ## Returns
+/// `ConstF64` [ENode].
+enode_const_f64(f: CanonF64) -> ENode {
+  c = canon_f64_from_bits(f.bits);
+  ENode(tag: 3, op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
+}
+
+/// Constructs a canonical IEEE-754 `f32` constant [ENode].
+///
+/// ## Params
+/// - [f]: canonical `CanonF32` value.
+///
+/// ## Returns
+/// `ConstF32` [ENode].
+enode_const_f32(f: CanonF32) -> ENode {
+  c = canon_f32_from_bits(f.bits);
+  ENode(tag: 4, op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
+}
+
+/// Constructs a Boolean constant [ENode].
+///
+/// ## Params
+/// - [b]: boolean literal value.
+///
+/// ## Returns
+/// `ConstBool` [ENode].
+enode_const_bool(b: bool) -> ENode = ENode(
+  tag: 5,
+  op: 0,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: b,
+  children: [],
+);
+
+/// Constructs an indexed variable [ENode] (`Var(idx)`).
+///
+/// ## Params
+/// - [idx]: zero-based variable index.
+///
+/// ## Returns
+/// `Var` [ENode].
+enode_var(idx: int) -> ENode = ENode(
+  tag: 6,
+  op: idx,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [],
+);
+
+/// Constructs a unary operator [ENode] (`Unary(op, arg)`).
+///
+/// ## Params
+/// - [op]: unary operator tag (`1..=9`).
+/// - [arg]: operand e-class id.
+///
+/// ## Returns
+/// `Unary` [ENode].
+enode_unary(op: int, arg: int) -> ENode = ENode(
+  tag: 7,
+  op:,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [arg],
+);
+
+/// Constructs a non-AC binary operator [ENode] (`Binary(op, lhs, rhs)`).
+///
+/// ## Params
+/// - [op]: binary operator tag (`1..=12`).
+/// - [lhs]: left operand e-class id.
+/// - [rhs]: right operand e-class id.
+///
+/// ## Returns
+/// `Binary` [ENode].
+enode_binary(op: int, lhs: int, rhs: int) -> ENode = ENode(
+  tag: 8,
+  op:,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [lhs, rhs],
+);
+
+/// Constructs an associative-commutative multiset [ENode] (`AcMulti(op, args)`).
+///
+/// ## Params
+/// - [op]: AC operator tag (`1..=11`).
+/// - [args]: operand e-class ids.
+///
+/// ## Returns
+/// `AcMulti` [ENode].
+enode_ac_multi(op: int, args: [int]) -> ENode = ENode(
+  tag: 9,
+  op:,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: args,
+);
+
+/// Constructs a `@cryptosafe` constant-time selection [ENode].
+///
+/// ## Params
+/// - [cond]: selector condition e-class id.
+/// - [then_val]: value chosen when [cond] holds.
+/// - [else_val]: value chosen when [cond] does not hold.
+///
+/// ## Returns
+/// `CtSelect` [ENode].
+enode_ct_select(cond: int, then_val: int, else_val: int) -> ENode = ENode(
+  tag: 10,
+  op: 0,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [cond, then_val, else_val],
+);
+
+/// Constructs an extensible tagged n-ary operator [ENode].
+///
+/// ## Params
+/// - [op_tag]: stable operator discriminant.
+/// - [args]: ordered operand e-class ids.
+///
+/// ## Returns
+/// `Op` [ENode].
+enode_op(op_tag: int, args: [int]) -> ENode = ENode(
+  tag: 11,
+  op: op_tag,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: args,
+);
+
+/// Returns `true` when [n] is a `@cryptosafe` `Wipe` barrier node.
+///
+/// ## Params
+/// - [n]: candidate [ENode].
+///
+/// ## Returns
+/// `true` iff `n` is `Unary(Wipe, _)`.
+enode_is_wipe(n: ENode) -> bool = n.tag == 7 && n.op == 9;
+
+/// Returns the child e-class count (arity) of [n].
+///
+/// ## Params
+/// - [n]: target [ENode].
+///
+/// ## Returns
+/// Number of child e-class references.
+enode_arity(n: ENode) -> int = n.children.len;

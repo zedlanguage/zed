@@ -1,0 +1,463 @@
+//! Multi-unit linked-source origin mapping (`LinkedSpanMap`), text demangling, and tracked edit application.
+//!
+//! Mirrors: crates/zed-driver/src/unit_link_map.rs byte-for-byte in pure `DotAssign` Zed (`PortCaps = []`).
+
+import diag.model.{DerivationStep, DiagDoc, Label};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import driver.s2_core.text.{str_contains_substr, utf8_width_at};
+
+import driver.workspace_fs.{TextSpanEdit};
+
+import resolve.deps.text.{is_ascii_digit, str_byte, str_slice_bytes, str_strip_prefix};
+
+import span.types.{BytePos, FileId, Span, file_id_synthetic, span_new, span_synthetic};
+
+import zir.arr.{get_int};
+
+/// Contiguous byte range inside linked source mapped back to its original unit span (`LinkedSegment`).
+///
+/// ## Fields
+/// - [linked_start]: Inclusive byte start in linked source.
+/// - [linked_end]: Exclusive byte end in linked source.
+/// - [orig_file]: Originating unit [FileId].
+/// - [orig_start]: Inclusive byte start in originating unit.
+/// - [orig_end]: Exclusive byte end in originating unit.
+/// - [is_edit]: `true` when segment came from a synthetic replacement edit.
+struct LinkedSegment {
+  linked_start: int,
+  linked_end: int,
+  orig_file: FileId,
+  orig_start: int,
+  orig_end: int,
+  is_edit: bool,
+}
+
+/// Sorted, non-overlapping origin map translating linked spans back to original unit files in `O(log S)`.
+///
+/// ## Fields
+/// - [linked_file]: Synthetic linked [FileId].
+/// - [segments]: Sorted non-overlapping [LinkedSegment] entries.
+struct LinkedSpanMap { linked_file: FileId, segments: [LinkedSegment] }
+
+/// Creates an empty [LinkedSpanMap].
+///
+/// ## Returns
+/// Empty [LinkedSpanMap].
+linked_span_map_new() -> LinkedSpanMap = LinkedSpanMap(linked_file: FileId(raw: 0), segments: []);
+
+/// Appends [seg] to [map] when non-empty (`seg.linked_start < seg.linked_end`).
+///
+/// ## Params
+/// - [map]: Current span map.
+/// - [seg]: Candidate [LinkedSegment].
+///
+/// ## Returns
+/// Updated [LinkedSpanMap].
+linked_span_map_push(map: LinkedSpanMap, seg: LinkedSegment) -> LinkedSpanMap = if seg.linked_start
+  < seg.linked_end { map with { segments = map.segments.push(seg) } } else { map };
+
+/// Locates the unique [LinkedSegment] containing byte position [pos] via `O(log S)` binary search.
+local find_segment(map: LinkedSpanMap, pos: int) -> LinkedSegment | #none {
+  idx = loop {
+    initial .lo = 0;
+    initial hi = map.segments.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    le = match map.segments[mid] { #outOfBounds -> 0, seg -> seg.linked_end };
+    if le <= pos {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  match map.segments[idx] {
+    #outOfBounds -> #none,
+    seg -> if seg.linked_start <= pos && pos < seg.linked_end then seg else #none,
+  }
+}
+
+/// Maps byte offset [pos] inside [seg] back to its original unit byte offset.
+local map_pos_in_seg(seg: LinkedSegment, pos: int, is_end: bool) -> int = if seg.is_edit {
+  if is_end then seg.orig_end else seg.orig_start
+} else {
+  delta = if pos > seg.linked_start then pos - seg.linked_start else 0;
+  cand = seg.orig_start + delta;
+  if cand < seg.orig_end then cand else seg.orig_end
+};
+
+/// Maps a linked-source [Span] belonging to [linked_file] back to its originating unit file and byte range.
+///
+/// Mirrors `crates/zed-driver/src/unit_link_map.rs::LinkedSpanMap::remap_span` 1-to-1.
+///
+/// ## Params
+/// - [map]: Populated [LinkedSpanMap].
+/// - [sp]: Linked-source [Span].
+/// - [linked_file]: Synthetic linked [FileId].
+///
+/// ## Returns
+/// Originating [Span] or `#none` when synthetic/unmapped.
+linked_span_map_remap_span(map: LinkedSpanMap, sp: Span, linked_file: FileId) -> Span | #none {
+  is_synth = sp.file.raw == file_id_synthetic().raw;
+  if is_synth || sp.file.raw != linked_file.raw || map.segments.len == 0 { #none } else {
+    s = sp.start.raw;
+    e = sp.end.raw;
+    match find_segment(map, s) {
+      #none -> #none,
+      start_seg -> {
+        orig_s = map_pos_in_seg(start_seg, s, false);
+        orig_e = if e <= s { orig_s } else {
+          match find_segment(map, e - 1) {
+            #none -> if start_seg.orig_end > orig_s then start_seg.orig_end else orig_s,
+            end_seg -> if end_seg.orig_file.raw == start_seg.orig_file.raw {
+              me = map_pos_in_seg(end_seg, e, true);
+              if me > orig_s then me else orig_s
+            } else if start_seg.orig_end > orig_s { start_seg.orig_end } else { orig_s },
+          }
+        };
+        span_new(start_seg.orig_file, BytePos(raw: orig_s), BytePos(raw: orig_e))
+      },
+    }
+  }
+}
+
+/// Checks if [text] at byte offset [pos] starts with `__zed_u<digits>_(pub|loc)_` or `__zed_ov<digits>_`,
+/// returning the prefix byte length to strip or `0`.
+local match_linker_prefix_at(text: Utf8String, pos: int) -> int {
+  tail = str_slice_bytes(text, pos, text.byte_len);
+  match str_strip_prefix(tail, "__zed_u") {
+    #none -> match str_strip_prefix(tail, "__zed_ov") {
+      #none -> 0,
+      rest -> {
+        digits = loop i {
+          initial .c = 0;
+          while i < rest.byte_len && is_ascii_digit(str_byte(rest, i));
+          c' = c + 1;
+        }.c;
+        if digits > 0 && str_byte(rest, digits) == 95 then 8 + digits + 1 else 0
+      },
+    },
+    rest -> {
+      digits = loop i {
+        initial .c = 0;
+        while i < rest.byte_len && is_ascii_digit(str_byte(rest, i));
+        c' = c + 1;
+      }.c;
+      if digits > 0 {
+        after = str_slice_bytes(rest, digits, rest.byte_len);
+        has_vis = match str_strip_prefix(after, "_pub_") {
+          #none -> match str_strip_prefix(after, "_loc_") { #none -> false, _ -> true },
+          _ -> true,
+        };
+        if has_vis then 7 + digits + 5 else 0
+      } else { 0 }
+    },
+  }
+}
+
+/// Strips synthetic `__zed_u<id>_(pub|loc)_` and `__zed_ov<id>_` linker prefixes from diagnostic prose.
+///
+/// Mirrors `crates/zed-driver/src/unit_link_map.rs::demangle_linker_text` byte-for-byte.
+///
+/// ## Params
+/// - [text]: Raw diagnostic message text.
+///
+/// ## Returns
+/// Demangled surface text.
+demangle_linker_text(text: Utf8String) -> Utf8String = if !str_contains_substr(text, "__zed_") { text } else {
+  loop {
+    initial i = 0;
+    initial .out = "";
+    while i < text.byte_len;
+    skip = match_linker_prefix_at(text, i);
+    if skip > 0 {
+      i' = i + skip;
+    } else {
+      w = utf8_width_at(text, i);
+      out' = out ++ str_slice_bytes(text, i, i + w);
+      i' = i + w;
+    };
+  }.out
+};
+
+/// Remaps every span and demangles all prose in [doc] (`LinkedSpanMap::remap_diag`).
+///
+/// ## Params
+/// - [map]: Origin [LinkedSpanMap].
+/// - [doc]: Linked-unit [DiagDoc].
+/// - [linked_file]: Synthetic linked [FileId].
+///
+/// ## Returns
+/// Remapped [DiagDoc].
+linked_span_map_remap_diag(map: LinkedSpanMap, doc: DiagDoc, linked_file: FileId) -> DiagDoc {
+  lbls = loop i {
+    initial .out: [Label] = [];
+    while i < doc.labels.len;
+    out' = match doc.labels[i] {
+      #outOfBounds -> out,
+      l -> {
+        sp = match linked_span_map_remap_span(map, l.span, linked_file) { #none -> span_synthetic(), r -> r };
+        out.push(l with { span = sp, message = demangle_linker_text(l.message) })
+      },
+    };
+  }.out;
+  deriv = loop i {
+    initial .out: [DerivationStep] = [];
+    while i < doc.derivation.len;
+    out' = match doc.derivation[i] {
+      #outOfBounds -> out,
+      st -> {
+        sp_opt = match st.span { #none -> #none, sp -> linked_span_map_remap_span(map, sp, linked_file) };
+        out.push(st with { span = sp_opt, message = demangle_linker_text(st.message) })
+      },
+    };
+  }.out;
+  notes = loop i {
+    initial .out: [Utf8String] = [];
+    while i < doc.notes.len;
+    out' = match doc.notes[i] { #outOfBounds -> out, n -> out.push(demangle_linker_text(n)) };
+  }.out;
+  reps = loop i {
+    initial .out: [RepairOption] = [];
+    while i < doc.repairs.len;
+    out' = match doc.repairs[i] {
+      #outOfBounds -> out,
+      opt -> match remap_repair_option(map, opt, linked_file) { #none -> out, r -> out.push(r) },
+    };
+  }.out;
+  doc with {
+    headline = demangle_linker_text(doc.headline),
+    labels = lbls,
+    derivation = deriv,
+    notes = notes,
+    repairs = reps,
+  }
+}
+
+/// Remaps a [RepairOption], dropping any repair whose replacement leaks `__zed_u` or `__zed_ov`.
+local remap_repair_option(map: LinkedSpanMap, opt: RepairOption, linked_file: FileId) -> RepairOption
+  | #none {
+  st = loop i {
+    initial .eds: [TextEdit] = [];
+    initial .ok = true;
+    while i < opt.edits.len && ok;
+    (ne, nok) = match opt.edits[i] {
+      #outOfBounds -> (eds, ok),
+      ed -> if str_contains_substr(ed.replacement, "__zed_u")
+        || str_contains_substr(ed.replacement, "__zed_ov") { (eds, false) } else {
+        match linked_span_map_remap_span(map, ed.span, linked_file) {
+          #none -> (eds, false),
+          rsp -> (eds.push(ed with { span = rsp }), ok),
+        }
+      },
+    };
+    eds' = ne;
+    ok' = nok;
+  };
+  if st.ok { opt with { description = demangle_linker_text(opt.description), edits = st.eds } } else { #none }
+}
+
+/// Sorted tracked edit run `(orig_start, orig_end, out_start, out_end, is_edit)` (`AppliedRun`).
+///
+/// ## Fields
+/// - [orig_start]: Original inclusive start byte offset.
+/// - [orig_end]: Original exclusive end byte offset.
+/// - [out_start]: Rewritten inclusive start byte offset.
+/// - [out_end]: Rewritten exclusive end byte offset.
+/// - [is_edit]: `true` when produced by a replacement edit.
+struct AppliedRun { orig_start: int, orig_end: int, out_start: int, out_end: int, is_edit: bool }
+
+/// Sorts [edits] by `(start asc, end asc)` via iterative bottom-up merge sort (`O(n log n)`).
+local sort_edits_asc(xs: [TextSpanEdit]) -> [TextSpanEdit] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    dummy = TextSpanEdit(start: 0, end: 0, replacement: "");
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [TextSpanEdit] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        merged = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .m: [TextSpanEdit] = [];
+          while i < mid || j < hi;
+          ea = cur[i] else #outOfBounds -> dummy;
+          eb = cur[j] else #outOfBounds -> dummy;
+          le = ea.start < eb.start || ea.start == eb.start && ea.end <= eb.end;
+          if i < mid && (j >= hi || le) {
+            m' = m.push(ea);
+            i' = i + 1;
+          } else {
+            m' = m.push(eb);
+            j' = j + 1;
+          };
+        }.m;
+        out' = out.concat(merged);
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Maps probe byte offsets through cumulative `(orig_end, delta)` prefix table in `O(p log e)`.
+local map_probe_offsets(prefix: [(int, int)], probes: [int]) -> [int] = loop pi {
+  initial .ms: [int] = [];
+  while pi < probes.len;
+  p = get_int(probes, pi, 0);
+  cnt = loop {
+    initial .lo = 0;
+    initial hi = prefix.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    ee = match prefix[mid] {
+      #outOfBounds -> 0,
+      pair -> {
+        (a, _) = pair;
+        a
+      },
+    };
+    if ee <= p {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  delta = if cnt == 0 { 0 } else {
+    match prefix[cnt - 1] {
+      #outOfBounds -> 0,
+      pair -> {
+        (_, d) = pair;
+        d
+      },
+    }
+  };
+  shifted = p + delta;
+  ms' = ms.push(if shifted < 0 then 0 else shifted);
+}.ms;
+
+/// Applies non-overlapping [edits] to [source], returning `(rewritten, mapped_probes, runs)`.
+apply_edits_tracked(source: Utf8String, edits: [TextSpanEdit], probes: [int]) -> (
+  Utf8String,
+  [int],
+  [AppliedRun],
+) {
+  sorted = sort_edits_asc(edits);
+  st = loop i {
+    initial .cursor = 0;
+    initial .out = "";
+    initial .runs: [AppliedRun] = [];
+    initial .prefix: [(int, int)] = [];
+    initial running = 0;
+    while i < sorted.len;
+    (nc, no, nr, np, nrun) = match sorted[i] {
+      #outOfBounds -> (cursor, out, runs, prefix, running),
+      ed -> if ed.start >= cursor && ed.end <= source.byte_len && ed.start <= ed.end {
+        p1: (Utf8String, [AppliedRun]) = if ed.start > cursor {
+          os = out.byte_len;
+          o_next = out ++ str_slice_bytes(source, cursor, ed.start);
+          run = AppliedRun(
+            orig_start: cursor,
+            orig_end: ed.start,
+            out_start: os,
+            out_end: o_next.byte_len,
+            is_edit: false,
+          );
+          (o_next, runs.push(run))
+        } else { (out, runs) };
+        (o1, r1) = p1;
+        os2 = o1.byte_len;
+        o2 = o1 ++ ed.replacement;
+        r2 = if ed.replacement.byte_len > 0 {
+          run2 = AppliedRun(
+            orig_start: ed.start,
+            orig_end: ed.end,
+            out_start: os2,
+            out_end: o2.byte_len,
+            is_edit: true,
+          );
+          r1.push(run2)
+        } else { r1 };
+        delta = running + ed.replacement.byte_len - (ed.end - ed.start);
+        (ed.end, o2, r2, prefix.push((ed.end, delta)), delta)
+      } else { (cursor, out, runs, prefix, running) },
+    };
+    cursor' = nc;
+    out' = no;
+    runs' = nr;
+    prefix' = np;
+    running' = nrun;
+  };
+  (fin_out, fin_runs) = if st.cursor < source.byte_len {
+    os = st.out.byte_len;
+    o_end = st.out ++ str_slice_bytes(source, st.cursor, source.byte_len);
+    tail_run = AppliedRun(
+      orig_start: st.cursor,
+      orig_end: source.byte_len,
+      out_start: os,
+      out_end: o_end.byte_len,
+      is_edit: false,
+    );
+    (o_end, st.runs.push(tail_run))
+  } else { (st.out, st.runs) };
+  (fin_out, map_probe_offsets(st.prefix, probes), fin_runs)
+}
+
+/// Records trimmed segments from one rewritten unit into [span_map] (`record_unit_segments`).
+///
+/// ## Params
+/// - [runs]: Tracked [AppliedRun]s from [apply_edits_tracked].
+/// - [orig_file]: Originating unit [FileId].
+/// - [leading_trim]: Leading whitespace byte count trimmed from rewritten unit.
+/// - [trimmed_len]: Byte length of trimmed rewritten unit.
+/// - [base_offset]: Insertion byte offset inside combined linked source.
+/// - [span_map]: Target [LinkedSpanMap].
+///
+/// ## Returns
+/// Updated [LinkedSpanMap].
+record_unit_segments(
+  runs: [AppliedRun],
+  orig_file: FileId,
+  leading_trim: int,
+  trimmed_len: int,
+  base_offset: int,
+  span_map: LinkedSpanMap,
+) -> LinkedSpanMap {
+  trim_end = leading_trim + trimmed_len;
+  loop i {
+    initial .m = span_map;
+    while i < runs.len;
+    m' = match runs[i] {
+      #outOfBounds -> m,
+      r -> {
+        cs = if r.out_start > leading_trim then r.out_start else leading_trim;
+        ce = if r.out_end < trim_end then r.out_end else trim_end;
+        if cs >= ce { m } else {
+          (sos, soe) = if r.is_edit { (r.orig_start, r.orig_end) } else {
+            ds = cs - r.out_start;
+            de = ce - r.out_start;
+            raw_e = r.orig_start + de;
+            (r.orig_start + ds, if raw_e < r.orig_end then raw_e else r.orig_end)
+          };
+          seg = LinkedSegment(
+            linked_start: base_offset + (cs - leading_trim),
+            linked_end: base_offset + (ce - leading_trim),
+            orig_file:,
+            orig_start: sos,
+            orig_end: soe,
+            is_edit: r.is_edit,
+          );
+          linked_span_map_push(m, seg)
+        }
+      },
+    };
+  }.m
+}

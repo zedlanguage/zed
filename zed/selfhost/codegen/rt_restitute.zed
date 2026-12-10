@@ -1,0 +1,243 @@
+//! Runtime shims for §2.4.1 outcome-conditioned restitution and §2.4.2 residual-shell dismantling.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_restitute.rs
+
+import codegen.rt_coll.{
+  ensure_pvec_owned,
+  or_rt_err,
+  preflight_seq_set_index,
+  propagate_borrowed_atoms,
+  rt_err_atom,
+  seq_len_checked,
+};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.heap.{heap_release_live, heap_retain_live};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get, heap_slot_set};
+
+import rt.heap_tags.{obj_tag_record, obj_tag_tuple};
+
+import rt.iter_drop_raw.{rc_count_of};
+
+import rt.objects.{heap_alloc_tuple};
+
+import rt.pvec.{heap_pvec_set};
+
+import rt.pvec_pop.{heap_pvec_pop};
+
+import rt.word.{Word, word_atom, word_unit};
+
+/// Updates `words[idx]` in place (`RC=1`) inside a slot word slice.
+///
+/// ## Params
+/// - [ws]: Word array.
+/// - [idx]: Target index.
+/// - [val]: Replacement [Word].
+///
+/// ## Returns
+/// Updated word array.
+local set_word(ws: [Word], idx: int, val: Word) -> [Word] = if idx >= 0 && idx < ws.len {
+  ws.set(idx, val) else #outOfBounds -> []
+} else { ws };
+
+/// Outcome-conditioned `ArraySet` shim: leaves [arr] untouched on `#outOfBounds` when `restitute == 1`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [arr]: Owned `Array`/`PVec` word.
+/// - [idx_w]: Index word.
+/// - [val]: Replacement value word.
+/// - [restitute]: `1` to leave [arr] live for caller restitution on `#outOfBounds`, `0` to release.
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pvec_or_atom)`.
+zed_jit_pvec_set_restitute(
+  heap: RtHeap,
+  at: AtomTable,
+  arr: Word,
+  idx_w: Word,
+  val: Word,
+  restitute: int,
+) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [arr, idx_w, val]) {
+    #some(p) -> p,
+    #none -> match seq_len_checked(heap, arr) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(n) -> match preflight_seq_set_index(heap, n, idx_w) {
+        #typeErr -> (heap, word_atom(at.type_mismatch)),
+        #oob -> {
+          h1 = if restitute == 0 then heap_release_live(heap, arr) else heap;
+          (heap_release_live(h1, val), word_atom(at.out_of_bounds))
+        },
+        #inBounds(idx) -> match ensure_pvec_owned(heap, arr) {
+          #rtErr(e) -> (heap, rt_err_atom(at, e)),
+          (h1, pv) -> {
+            res = or_rt_err(h1, at, heap_pvec_set(h1, pv, idx, val));
+            (h2, out) = res;
+            h3 = heap_release_live(heap_release_live(h2, pv), arr);
+            (h3, out)
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Outcome-conditioned `ArrayPop` shim: leaves [arr] untouched on `#empty` when `restitute == 1`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [arr]: Owned `Array`/`PVec` word.
+/// - [restitute]: `1` to keep [arr] live on `#empty`, `0` to release.
+///
+/// ## Returns
+/// Pair `(updated_heap, tuple_or_atom)`.
+zed_jit_pvec_pop_restitute(heap: RtHeap, at: AtomTable, arr: Word, restitute: int) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [arr]) {
+    #some(p) -> p,
+    #none -> match seq_len_checked(heap, arr) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(n) -> if n == 0 {
+        h1 = if restitute == 0 then heap_release_live(heap, arr) else heap;
+        (h1, word_atom(at.empty))
+      } else {
+        match ensure_pvec_owned(heap, arr) {
+          #rtErr(e) -> (heap, rt_err_atom(at, e)),
+          (h1, pv) -> match heap_pvec_pop(h1, pv) {
+            #rtErr(e) -> (heap_release_live(h1, pv), rt_err_atom(at, e)),
+            (h2, rest_pv, popped) -> {
+              h3 = heap_release_live(heap_release_live(h2, pv), arr);
+              res = or_rt_err(h3, at, heap_alloc_tuple(h3, [rest_pv, popped]));
+              (h4, tup) = res;
+              (heap_release_live(heap_release_live(h4, rest_pv), popped), tup)
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Moves field [field_id] out of a uniquely owned (`rc == 1`) record [rec] without retaining (§2.4.2).
+///
+/// Falls back to a normal retained read when `rc > 1`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [rec]: Record word.
+/// - [field_id]: Interned field `SymId.raw`.
+///
+/// ## Returns
+/// Pair `(updated_heap, field_value_or_atom)`.
+zed_jit_record_take_owned(heap: RtHeap, at: AtomTable, rec: Word, field_id: int) -> (RtHeap, Word) {
+  match heap_ptr_of(rec) {
+    #rtErr(_) -> (heap, word_atom(at.type_mismatch)),
+    addr -> match heap_slot_get(heap, addr) {
+      #rtErr(_) -> (heap, word_atom(at.type_mismatch)),
+      slot -> if slot.hdr.tag != obj_tag_record() { (heap, word_atom(at.type_mismatch)) } else {
+        idx = loop i {
+          initial .found = -1;
+          while i < slot.ints.len && found < 0;
+          if (slot.ints[i] else #outOfBounds -> -1) == field_id {
+            found' = i;
+          };
+        }.found;
+        if idx < 0 || idx >= slot.words.len { (heap, word_atom(at.not_found)) } else {
+          val = slot.words[idx] else #outOfBounds -> word_unit();
+          if rc_count_of(slot.hdr.refcount) == 1 {
+            h1 = heap_slot_set(heap, addr, slot with { words = set_word(slot.words, idx, word_unit()) });
+            (h1, val)
+          } else { (heap_retain_live(heap, val), val) }
+        }
+      },
+    },
+  }
+}
+
+/// Moves element [idx] out of a uniquely owned (`rc == 1`) tuple [tup] without retaining (§2.4.2).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [tup]: Tuple word.
+/// - [idx]: Zero-based slot index.
+///
+/// ## Returns
+/// Pair `(updated_heap, elem_or_atom)`.
+zed_jit_tuple_take_owned(heap: RtHeap, at: AtomTable, tup: Word, idx: int) -> (RtHeap, Word) {
+  match heap_ptr_of(tup) {
+    #rtErr(_) -> (heap, word_atom(at.type_mismatch)),
+    addr -> match heap_slot_get(heap, addr) {
+      #rtErr(_) -> (heap, word_atom(at.type_mismatch)),
+      slot -> if slot.hdr.tag != obj_tag_tuple() { (heap, word_atom(at.type_mismatch)) } else if idx < 0
+        || idx >= slot.hdr.len { (heap, word_atom(at.out_of_bounds)) } else {
+        val = slot.words[idx] else #outOfBounds -> word_unit();
+        if rc_count_of(slot.hdr.refcount) == 1 {
+          h1 = heap_slot_set(heap, addr, slot with { words = set_word(slot.words, idx, word_unit()) });
+          (h1, val)
+        } else { (heap_retain_live(heap, val), val) }
+      },
+    },
+  }
+}
+
+/// Refills a dismantled record shell slot [field_id] with [val] when `rc == 1` (§2.4.2 + §2.4.1).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [rec]: Record word.
+/// - [field_id]: Field `SymId.raw`.
+/// - [val]: Restituted field value.
+///
+/// ## Returns
+/// Updated [RtHeap].
+zed_jit_record_refill_owned(heap: RtHeap, rec: Word, field_id: int, val: Word) -> RtHeap {
+  match heap_ptr_of(rec) {
+    #rtErr(_) -> heap,
+    addr -> match heap_slot_get(heap, addr) {
+      #rtErr(_) -> heap,
+      slot -> if slot.hdr.tag == obj_tag_record() && rc_count_of(slot.hdr.refcount) == 1 {
+        idx = loop i {
+          initial .found = -1;
+          while i < slot.ints.len && found < 0;
+          if (slot.ints[i] else #outOfBounds -> -1) == field_id {
+            found' = i;
+          };
+        }.found;
+        if idx >= 0 && idx < slot.words.len {
+          heap_slot_set(heap, addr, slot with { words = set_word(slot.words, idx, val) })
+        } else { heap }
+      } else { heap_release_live(heap, val) },
+    },
+  }
+}
+
+/// Refills a dismantled tuple shell slot [idx] with [val] when `rc == 1` (§2.4.2 + §2.4.1).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [tup]: Tuple word.
+/// - [idx]: Tuple slot index.
+/// - [val]: Restituted element value.
+///
+/// ## Returns
+/// Updated [RtHeap].
+zed_jit_tuple_refill_owned(heap: RtHeap, tup: Word, idx: int, val: Word) -> RtHeap {
+  match heap_ptr_of(tup) {
+    #rtErr(_) -> heap,
+    addr -> match heap_slot_get(heap, addr) {
+      #rtErr(_) -> heap,
+      slot -> if slot.hdr.tag == obj_tag_tuple()
+        && rc_count_of(slot.hdr.refcount) == 1
+        && idx >= 0
+        && idx < slot.hdr.len {
+        heap_slot_set(heap, addr, slot with { words = set_word(slot.words, idx, val) })
+      } else { heap_release_live(heap, val) },
+    },
+  }
+}

@@ -1,0 +1,421 @@
+//! Strictly iterative explicit-stack bytecode VM for `EmatchProgram`.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/ematch_vm.rs in pure `SyntaxMode::DotAssign` Zed. Supports constant,
+//! unary, binary, `CtSelect`, n-ary `Op`, non-linear `CheckEq`, and distinct AC multiset permutation matching
+//! (`MAX_AC_PERM_ARITY = 4`) with deterministic `max_vm_steps` and `max_matches_per_rule` resource caps.
+//!
+//! Invariants: the VM never recurses; it stops when `max_vm_steps` or `max_matches_per_rule` is reached and
+//! reports a step-limited stop; full AC permutation matching applies only to patterns of arity up to
+//! `MAX_AC_PERM_ARITY = 4`; hits are deduplicated and deterministic. Complexity: $O(\texttt{max\_vm\_steps})$
+//! per program run, plus $O(N)$ to build the index in `run_ematch`.
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.ematch.{
+  EmatchConfig,
+  EmatchInst,
+  EmatchProgram,
+  const_pat_matches_node,
+  ematch_config_validate,
+  ematch_inst_empty,
+};
+
+import opt.egraph.ematch_vm_ops.{
+  EGraphIndex,
+  EmatchHit,
+  egraph_index_build,
+  egraph_index_candidates,
+  egraph_index_nodes_of,
+  hit_set_insert,
+  hit_set_new,
+};
+
+import opt.egraph.node.{enode_empty};
+
+import opt.egraph.pat.{EmatchError, em_err_is_ok, em_err_ok};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int};
+
+/// Maximum `AcMulti` pattern arity for full distinct-slot permutation matching (`4`).
+local max_ac_perm_arity() -> int = 4;
+
+// --- VM Execution Frames & O(1) Explicit Stack ---
+
+/// One saved execution state on the explicit backtracking VM stack.
+///
+/// ## Fields
+/// - [pc]: bytecode program counter index.
+/// - [regs]: VM register file mapping register index -> canonical `EClassId`.
+struct VmFrame { pc: int, regs: [int] }
+
+/// Returns an empty sentinel [VmFrame] for typed array-indexing fallbacks.
+local vm_frame_empty() -> VmFrame = VmFrame(pc: 0, regs: []);
+
+/// Explicit $O(1)$-amortized LIFO stack of [VmFrame]s.
+///
+/// ## Fields
+/// - [buf]: backing frame array.
+/// - [top]: logical stack height.
+struct VmStack { buf: [VmFrame], top: int }
+
+/// Pushes `(pc, regs)` onto [st] in $O(1)$ amortized time without `RC=2` `.set` fallback.
+///
+/// ## Params
+/// - [st]: active [VmStack].
+/// - [pc]: next program counter.
+/// - [regs]: register file for the pushed frame.
+///
+/// ## Returns
+/// Updated [VmStack].
+local vm_push(st: VmStack, pc: int, regs: [int]) -> VmStack {
+  fr = VmFrame(pc:, regs:);
+  if st.top < st.buf.len {
+    b2 = st.buf.set(st.top, fr) else #outOfBounds -> [];
+    VmStack(buf: b2, top: st.top + 1)
+  } else { VmStack(buf: st.buf.push(fr), top: st.top + 1) }
+}
+
+/// Result of running [run_ematch_indexed_tracked] or [run_ematch].
+///
+/// ## Fields
+/// - [hits]: deterministic deduplicated `EmatchHit` list.
+/// - [step_limited]: `true` when execution stopped due to `max_vm_steps`.
+/// - [err]: `EmatchError` (`tag == 0` on success).
+struct EmatchRunResult { hits: [EmatchHit], step_limited: bool, err: EmatchError }
+
+// --- AC Permutation State & Instruction Stepping ---
+
+/// Work item for iterative AC distinct-multiset permutation enumeration.
+///
+/// ## Fields
+/// - [slot]: next `elem_regs` index to assign.
+/// - [mask]: bitmask of already-used operand indices in `args`.
+/// - [regs]: partial VM register file.
+struct AcPermWork { slot: int, mask: int, regs: [int] }
+
+/// Returns an empty sentinel [AcPermWork] for typed array-indexing fallbacks.
+local ac_perm_empty() -> AcPermWork = AcPermWork(slot: 0, mask: 0, regs: []);
+
+/// Pushes an [AcPermWork] frame onto an $O(1)$-amortized explicit stack `(buf, top)`.
+///
+/// ## Params
+/// - [buf]: work stack backing array.
+/// - [top]: logical stack height.
+/// - [item]: [AcPermWork] to push.
+///
+/// ## Returns
+/// Tuple `(updated_buf, top + 1)`.
+local ac_work_push(buf: [AcPermWork], top: int, item: AcPermWork) -> ([AcPermWork], int) {
+  if top < buf.len { (buf.set(top, item) else #outOfBounds -> [], top + 1) } else {
+    (buf.push(item), top + 1)
+  }
+}
+
+/// Pushes all distinct multiset assignments of sorted [args] to [elem_regs] onto [stack].
+///
+/// For `1 <= args.len <= 4`, enumerates all distinct slot assignments matching Rust's exact order; for `0` or
+/// `> 4`, assigns linearly in canonical sorted order to prevent factorial blowup.
+///
+/// ## Params
+/// - [args]: sorted AC operand `EClassId`s.
+/// - [elem_regs]: destination VM registers.
+/// - [next_pc]: next instruction index.
+/// - [regs]: current register file.
+/// - [stack]: active [VmStack].
+///
+/// ## Returns
+/// Updated [VmStack].
+local push_ac_assignments(
+  args: [int],
+  elem_regs: [int],
+  next_pc: int,
+  regs: [int],
+  stack: VmStack,
+) -> VmStack {
+  k = args.len;
+  if k == 0 || k > max_ac_perm_arity() {
+    next = loop i {
+      initial .r = regs;
+      while i < k;
+      r' = set_int(r, get_int(elem_regs, i, 0), get_int(args, i, 0));
+    }.r;
+    vm_push(stack, next_pc, next)
+  } else {
+    // Iterative DFS over unused operand slots skipping consecutive duplicate `args` values.
+    emitted = loop {
+      initial wbuf = [AcPermWork(slot: 0, mask: 0, regs:)];
+      initial wtop = 1;
+      initial .out: [[int]] = [];
+      while wtop > 0;
+      cur = wbuf[wtop - 1] else #outOfBounds -> ac_perm_empty();
+      t_pop = wtop - 1;
+      if cur.slot == k {
+        out' = out.push(cur.regs);
+        wtop' = t_pop;
+      } else {
+        dst_reg = get_int(elem_regs, cur.slot, 0);
+        ex = loop i {
+          initial .wb = wbuf;
+          initial .wt = t_pop;
+          initial has_last = false;
+          initial last_val = 0;
+          while i < k;
+          val = get_int(args, i, 0);
+          bit = shl(1, i);
+          skip = bitAnd(cur.mask, bit) != 0 || has_last && last_val == val;
+          if !skip {
+            has_last' = true;
+            last_val' = val;
+            nr = set_int(cur.regs, dst_reg, val);
+            next_item = AcPermWork(slot: cur.slot + 1, mask: bitOr(cur.mask, bit), regs: nr);
+            (wb2, wt2) = ac_work_push(wb, wt, next_item);
+            wb' = wb2;
+            wt' = wt2;
+          };
+        };
+        wbuf' = ex.wb;
+        wtop' = ex.wt;
+      };
+    }.out;
+    // Push emitted permutations in reverse so LIFO popping reproduces Rust's exact match order.
+    loop i {
+      initial .st = stack;
+      while i < emitted.len;
+      assigned: [int] = emitted[emitted.len - 1 - i] else #outOfBounds -> [];
+      st' = vm_push(st, next_pc, assigned);
+    }.st
+  }
+}
+
+/// Steps `MatchUnary`, `MatchBinary`, or `MatchCtSelect` in reverse node order.
+///
+/// ## Params
+/// - [index]: canonical `EGraphIndex`.
+/// - [inst]: bytecode instruction (`tag == 3, 4, 6`).
+/// - [next_pc]: next instruction index.
+/// - [regs]: current VM register file.
+/// - [stack]: active [VmStack].
+///
+/// ## Returns
+/// Updated [VmStack].
+local step_fixed_arity(
+  index: EGraphIndex,
+  inst: EmatchInst,
+  next_pc: int,
+  regs: [int],
+  stack: VmStack,
+) -> VmStack {
+  nodes = egraph_index_nodes_of(index, get_int(regs, inst.reg, 0));
+  loop i {
+    initial .st = stack;
+    while i < nodes.len;
+    nd = nodes[nodes.len - 1 - i] else #outOfBounds -> enode_empty();
+    if inst.tag == 3 && nd.tag == 7 && nd.op == inst.op {
+      r1 = set_int(regs, inst.r1, get_int(nd.children, 0, 0));
+      st' = vm_push(st, next_pc, r1);
+    } else if inst.tag == 4 && nd.tag == 8 && nd.op == inst.op {
+      r1 = set_int(regs, inst.r1, get_int(nd.children, 0, 0));
+      r2 = set_int(r1, inst.r2, get_int(nd.children, 1, 0));
+      st' = vm_push(st, next_pc, r2);
+    } else if inst.tag == 6 && nd.tag == 10 {
+      r1 = set_int(regs, inst.r1, get_int(nd.children, 0, 0));
+      r2 = set_int(r1, inst.r2, get_int(nd.children, 1, 0));
+      r3 = set_int(r2, inst.r3, get_int(nd.children, 2, 0));
+      st' = vm_push(st, next_pc, r3);
+    };
+  }.st
+}
+
+/// Steps `MatchAc` or `MatchOp` in reverse node order.
+///
+/// ## Params
+/// - [index]: canonical `EGraphIndex`.
+/// - [inst]: bytecode instruction (`tag == 5` or `7`).
+/// - [next_pc]: next instruction index.
+/// - [regs]: current VM register file.
+/// - [stack]: active [VmStack].
+///
+/// ## Returns
+/// Updated [VmStack].
+local step_variadic(
+  index: EGraphIndex,
+  inst: EmatchInst,
+  next_pc: int,
+  regs: [int],
+  stack: VmStack,
+) -> VmStack {
+  nodes = egraph_index_nodes_of(index, get_int(regs, inst.reg, 0));
+  loop i {
+    initial .st = stack;
+    while i < nodes.len;
+    nd = nodes[nodes.len - 1 - i] else #outOfBounds -> enode_empty();
+    if inst.tag == 5 && nd.tag == 9 && nd.op == inst.op && nd.children.len == inst.regs.len {
+      st' = push_ac_assignments(nd.children, inst.regs, next_pc, regs, st);
+    } else if inst.tag == 7 && nd.tag == 11 && nd.op == inst.op && nd.children.len == inst.regs.len {
+      next = loop j {
+        initial .r = regs;
+        while j < inst.regs.len;
+        r' = set_int(r, get_int(inst.regs, j, 0), get_int(nd.children, j, 0));
+      }.r;
+      st' = vm_push(st, next_pc, next);
+    };
+  }.st
+}
+
+/// Executes one VM bytecode instruction [inst] at program counter [pc].
+///
+/// ## Params
+/// - [index]: canonical `EGraphIndex`.
+/// - [root]: candidate root `EClassId`.
+/// - [inst]: active `EmatchInst`.
+/// - [pc]: current instruction index.
+/// - [regs]: current register file.
+/// - [stack]: active [VmStack].
+///
+/// ## Returns
+/// Updated [VmStack].
+local step_vm(
+  index: EGraphIndex,
+  root: int,
+  inst: EmatchInst,
+  pc: int,
+  regs: [int],
+  stack: VmStack,
+) -> VmStack {
+  next_pc = pc + 1;
+  if inst.tag == 1 { vm_push(stack, next_pc, set_int(regs, 0, root)) } else if inst.tag == 8 {
+    if get_int(regs, inst.reg, 0) == get_int(regs, inst.r1, 0) { vm_push(stack, next_pc, regs) } else {
+      stack
+    }
+  } else if inst.tag == 2 {
+    nodes = egraph_index_nodes_of(index, get_int(regs, inst.reg, 0));
+    matched = loop i {
+      initial .hit = false;
+      while i < nodes.len && !hit;
+      nd = nodes[i] else #outOfBounds -> enode_empty();
+      if const_pat_matches_node(inst.expected, nd) {
+        hit' = true;
+      };
+    }.hit;
+    if matched then vm_push(stack, next_pc, regs) else stack
+  } else if inst.tag == 3 || inst.tag == 4 || inst.tag == 6 {
+    step_fixed_arity(index, inst, next_pc, regs, stack)
+  } else { step_variadic(index, inst, next_pc, regs, stack) }
+}
+
+// --- Public VM Entry Points ---
+
+/// Runs compiled [program] against pre-built [index], tracking whether `max_vm_steps` stopped search.
+///
+/// ## Params
+/// - [index]: canonical `EGraphIndex`.
+/// - [program]: compiled `EmatchProgram`.
+/// - [config]: resource bounds (`EmatchConfig`).
+///
+/// ## Returns
+/// [EmatchRunResult] containing deterministic deduplicated hits, `step_limited`, and error status.
+run_ematch_indexed_tracked(
+  index: EGraphIndex,
+  program: EmatchProgram,
+  config: EmatchConfig,
+) -> EmatchRunResult {
+  verr = ematch_config_validate(config);
+  if !em_err_is_ok(verr) { EmatchRunResult(hits: [], step_limited: false, err: verr) } else {
+    cands = egraph_index_candidates(index, program.root_filter);
+    res = loop ci {
+      initial .hits: [EmatchHit] = [];
+      initial seen = hit_set_new();
+      initial steps = 0;
+      initial .step_lim = false;
+      initial stopped = false;
+      while ci < cands.len && !stopped;
+      if hits.len >= config.max_matches_per_rule {
+        stopped' = true;
+      } else if steps >= config.max_vm_steps {
+        step_lim' = true;
+        stopped' = true;
+      } else {
+        root = get_int(cands, ci, 0);
+        // Run iterative backtracking DFS starting at `pc = 0` for candidate `root`.
+        dfs = loop {
+          initial st = VmStack(buf: [VmFrame(pc: 0, regs: fill_ints(program.num_regs, 0))], top: 1);
+          initial .h = hits;
+          initial .sn = seen;
+          initial .sp = steps;
+          initial .sl = false;
+          initial done = false;
+          while st.top > 0 && !done;
+          if h.len >= config.max_matches_per_rule {
+            done' = true;
+          } else if sp >= config.max_vm_steps {
+            sl' = true;
+            done' = true;
+          } else {
+            fr = st.buf[st.top - 1] else #outOfBounds -> vm_frame_empty();
+            st_pop = st with { top = st.top - 1 };
+            if fr.pc >= program.instructions.len {
+              subst = loop vi {
+                initial .out: [int] = [];
+                while vi < program.var_regs.len;
+                out' = out.push(get_int(fr.regs, get_int(program.var_regs, vi, 0), 0));
+              }.out;
+              hit = EmatchHit(root:, subst:);
+              (sn2, is_new) = hit_set_insert(sn, hit);
+              sn' = sn2;
+              if is_new {
+                h' = h.push(hit);
+              };
+              st' = st_pop;
+            } else {
+              inst = program.instructions[fr.pc] else #outOfBounds -> ematch_inst_empty();
+              sp' = sp + 1;
+              st' = step_vm(index, root, inst, fr.pc, fr.regs, st_pop);
+            };
+          };
+        };
+        hits' = dfs.h;
+        seen' = dfs.sn;
+        steps' = dfs.sp;
+        if dfs.sl {
+          step_lim' = true;
+          stopped' = true;
+        };
+      };
+    };
+    EmatchRunResult(hits: res.hits, step_limited: res.step_lim, err: em_err_ok())
+  }
+}
+
+/// Runs compiled [program] against pre-built [index] strictly iteratively via an explicit stack VM.
+///
+/// ## Params
+/// - [index]: canonical `EGraphIndex`.
+/// - [program]: compiled `EmatchProgram`.
+/// - [config]: resource bounds (`EmatchConfig`).
+///
+/// ## Returns
+/// [EmatchRunResult] with matched substitutions and error status.
+run_ematch_indexed(
+  index: EGraphIndex,
+  program: EmatchProgram,
+  config: EmatchConfig,
+) -> EmatchRunResult = run_ematch_indexed_tracked(index, program, config);
+
+/// Builds a canonical index over [eg] and runs compiled [program] under [config].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [program]: compiled `EmatchProgram`.
+/// - [config]: resource bounds (`EmatchConfig`).
+///
+/// ## Returns
+/// [EmatchRunResult] with matched substitutions and error status.
+run_ematch(eg: EGraph, program: EmatchProgram, config: EmatchConfig) -> EmatchRunResult {
+  verr = ematch_config_validate(config);
+  if !em_err_is_ok(verr) { EmatchRunResult(hits: [], step_limited: false, err: verr) } else {
+    index = egraph_index_build(eg);
+    run_ematch_indexed_tracked(index, program, config)
+  }
+}

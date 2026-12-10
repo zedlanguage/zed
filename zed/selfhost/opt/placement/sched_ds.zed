@@ -1,0 +1,235 @@
+//! Binary min-heap `(ready, lane)` and iterative $O(n \log n)$ merge sorts for placement scheduling.
+//!
+//! Mirrors: crates/zed-opt/src/placement/solver.rs (supporting data structures for `opt.placement.sched`,
+//! split cleanly so every `.zed` file remains strictly `<= 500` LOC and every function strictly `<= 80` LOC).
+//!
+//! ## Invariants
+//! - [lane_heap_assign] maintains smallest `(ready_time, lane)` at index `0` in $O(\log P)$ time.
+//! - [sort_bucket] matches Rust `(upward_rank DESC, work_us DESC, value ASC)`.
+//! - [sort_placements_by_value] orders placements strictly ascending by `value`.
+
+import ds.id.{set_int};
+
+import opt.placement.input.{empty_value_ddg_rank, sat_add_u64};
+
+import opt.placement.metrics.{NodeMetrics};
+
+import opt.placement.model.{NodePlacement, empty_node_placement};
+
+import zir.arr.{concat_ints, get_int};
+
+import zir.ir.{ZirModule};
+
+/// Binary min-heap over `(ready_time, lane)` pairs for deterministic HEFT/LPT lane assignment.
+///
+/// ## Fields
+/// - [ready]: Parallel ready timestamps (`ready[0]` is minimum).
+/// - [lane]: Parallel zero-based CPU worker lane indices.
+struct LaneHeap { ready: [int], lane: [int] }
+
+/// Compares heap positions [a] and [b] by `(ready, lane)` ascending (`true` iff `a < b`).
+///
+/// ## Params
+/// - [r]: Ready timestamp array.
+/// - [l]: Worker lane array.
+/// - [a]: Left index.
+/// - [b]: Right index.
+///
+/// ## Returns
+/// `true` iff `(r[a], l[a]) < (r[b], l[b])`.
+local heap_lt(r: [int], l: [int], a: int, b: int) -> bool {
+  ra = get_int(r, a, 0);
+  rb = get_int(r, b, 0);
+  ra < rb || ra == rb && get_int(l, a, 0) < get_int(l, b, 0)
+}
+
+/// Builds an initial [LaneHeap] containing `(0, 0) .. (0, workers - 1)` in heap order.
+///
+/// ## Params
+/// - [workers]: Number of CPU worker lanes.
+///
+/// ## Returns
+/// Initialized [LaneHeap].
+lane_heap_init(workers: int) -> LaneHeap {
+  res = loop i {
+    initial .r: [int] = [];
+    initial .l: [int] = [];
+    while i < workers;
+    r' = r.push(0);
+    l' = l.push(i);
+  };
+  LaneHeap(ready: res.r, lane: res.l)
+}
+
+/// Replaces root `(ready[0], lane[0])` with `(finish, lane[0])` and sifts down in $O(\log P)$.
+///
+/// ## Params
+/// - [h]: Current [LaneHeap].
+/// - [work_us]: Task duration added to minimum-ready worker.
+///
+/// ## Returns
+/// Record with updated `.heap`, chosen `.lane`, and `.finish` timestamp.
+lane_heap_assign(h: LaneHeap, work_us: int) -> { heap: LaneHeap, lane: int, finish: int } {
+  n = h.ready.len;
+  if n == 0 {
+    .heap = h;
+    .lane = 0;
+    .finish = work_us;
+  } else {
+    chosen_lane = get_int(h.lane, 0, 0);
+    fin = sat_add_u64(get_int(h.ready, 0, 0), work_us);
+    r0 = set_int(h.ready, 0, fin);
+    // Sift down from root index 0 preserving binary min-heap order.
+    sifted = loop {
+      initial cur = 0;
+      initial .r = r0;
+      initial .l = h.lane;
+      initial done = false;
+      while !done;
+      left = cur * 2 + 1;
+      right = left + 1;
+      best1 = if left < n && heap_lt(r, l, left, cur) then left else cur;
+      best = if right < n && heap_lt(r, l, right, best1) then right else best1;
+      if best == cur {
+        done' = true;
+      } else {
+        rc = get_int(r, cur, 0);
+        lc = get_int(l, cur, 0);
+        rb = get_int(r, best, 0);
+        lb = get_int(l, best, 0);
+        r' = set_int(set_int(r, cur, rb), best, rc);
+        l' = set_int(set_int(l, cur, lb), best, lc);
+        cur' = best;
+      };
+    };
+    .heap = LaneHeap(ready: sifted.r, lane: sifted.l);
+    .lane = chosen_lane;
+    .finish = fin;
+  }
+}
+
+/// Bucket comparator matching Rust `(upward_rank DESC, work_us DESC, value ASC)`.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [metrics]: `NodeMetrics`.
+/// - [a]: Left rank index.
+/// - [b]: Right rank index.
+///
+/// ## Returns
+/// `true` iff [a] precedes or equals [b] in bucket order.
+local bucket_le(module: ZirModule, metrics: NodeMetrics, a: int, b: int) -> bool {
+  ua = get_int(metrics.upward_rank, a, 0);
+  ub = get_int(metrics.upward_rank, b, 0);
+  if ua != ub { ua > ub } else {
+    wa = get_int(metrics.work_us, a, 0);
+    wb = get_int(metrics.work_us, b, 0);
+    if wa != wb { wa > wb } else {
+      va = (module.ddg_ranks[a] else #outOfBounds -> empty_value_ddg_rank()).value;
+      vb = (module.ddg_ranks[b] else #outOfBounds -> empty_value_ddg_rank()).value;
+      va <= vb
+    }
+  }
+}
+
+/// Sorts rank-index bucket [xs] via iterative $O(n \log n)$ merge sort by [bucket_le].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [metrics]: `NodeMetrics`.
+/// - [xs]: Unsorted bucket of rank indices.
+///
+/// ## Returns
+/// Sorted bucket.
+sort_bucket(module: ZirModule, metrics: NodeMetrics, xs: [int]) -> [int] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      cur' = loop {
+        initial pos = 0;
+        initial .out: [int] = [];
+        while pos < n;
+        mid = min(pos + w, n);
+        hi = min(pos + w * 2, n);
+        merged = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .m: [int] = [];
+          while l < mid || r < hi;
+          al = get_int(cur, l, 0);
+          br = get_int(cur, r, 0);
+          if r >= hi || l < mid && bucket_le(module, metrics, al, br) {
+            m' = m.push(al);
+            l' = l + 1;
+          } else {
+            m' = m.push(br);
+            r' = r + 1;
+          };
+        }.m;
+        out' = concat_ints(out, merged);
+        pos' = hi;
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Concatenates two `NodePlacement` arrays in order.
+///
+/// ## Params
+/// - [a]: Prefix array.
+/// - [b]: Suffix array.
+///
+/// ## Returns
+/// Combined `[NodePlacement]`.
+concat_placements(a: [NodePlacement], b: [NodePlacement]) -> [NodePlacement] = loop i {
+  initial .out = a;
+  while i < b.len;
+  out' = out.push(b[i] else #outOfBounds -> empty_node_placement());
+}.out;
+
+/// Sorts [xs] ascending by `NodePlacement.value` via iterative $O(n \log n)$ merge sort.
+///
+/// ## Params
+/// - [xs]: Unsorted `NodePlacement` array.
+///
+/// ## Returns
+/// Value-sorted `[NodePlacement]`.
+sort_placements_by_value(xs: [NodePlacement]) -> [NodePlacement] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      cur' = loop {
+        initial pos = 0;
+        initial .out: [NodePlacement] = [];
+        while pos < n;
+        mid = min(pos + w, n);
+        hi = min(pos + w * 2, n);
+        merged = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .m: [NodePlacement] = [];
+          while l < mid || r < hi;
+          pl = cur[l] else #outOfBounds -> empty_node_placement();
+          pr = cur[r] else #outOfBounds -> empty_node_placement();
+          if r >= hi || l < mid && pl.value <= pr.value {
+            m' = m.push(pl);
+            l' = l + 1;
+          } else {
+            m' = m.push(pr);
+            r' = r + 1;
+          };
+        }.m;
+        out' = concat_placements(out, merged);
+        pos' = hi;
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}

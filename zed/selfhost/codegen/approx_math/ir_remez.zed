@@ -1,0 +1,106 @@
+//! Native 128-bit SIMD Remez minimax polynomial CLIF IR builder and Horner/Estrin evaluators.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math/ir_remez.rs
+
+import codegen.approx_math.ir_common.{build_unary_simd_loop_clif, elementary_specials_tag, lane_ctx_new};
+
+import codegen.approx_math.types.{ApproxFloatKind, PolyEvalScheme, RemezFuncKind, f64_fma};
+
+import codegen.s1_core.clif_ir.{ClifFunction, ClifInst};
+
+import num.float.{f64_from_bits};
+
+/// Compact lowering configuration mirroring `approx_math::ir_remez::RemezIrCfg`.
+struct RemezIrCfg {
+  math_func: RemezFuncKind,
+  float_kind: ApproxFloatKind,
+  elide_range_reduction: bool,
+  scheme: PolyEvalScheme,
+  use_fma: bool,
+}
+
+/// Evaluates polynomial `c_0 + c_1*x + ...` via Horner's rule.
+eval_poly_horner(x: f64, coeffs: [f64]) -> f64 {
+  if coeffs.len == 0 { 0.0 } else {
+    last = coeffs[coeffs.len - 1] else #outOfBounds -> 0.0;
+    loop {
+      initial idx = coeffs.len - 2;
+      initial .acc = last;
+      while idx >= 0;
+      c = coeffs[idx] else #outOfBounds -> 0.0;
+      acc' = f64_fma(acc, x, c);
+      idx' = idx - 1;
+    }.acc
+  }
+}
+
+/// Evaluates polynomial `c_0 + c_1*x + ...` via Estrin's parallel tree scheme.
+eval_poly_estrin(x: f64, coeffs: [f64]) -> f64 {
+  if coeffs.len == 0 { 0.0 } else {
+    level0 = loop {
+      initial i = 0;
+      initial .acc: [f64] = [];
+      while i < coeffs.len;
+      c0 = coeffs[i] else #outOfBounds -> 0.0;
+      if i + 1 < coeffs.len {
+        c1 = coeffs[i + 1] else #outOfBounds -> 0.0;
+        acc' = acc.push(f64_fma(c1, x, c0));
+      } else {
+        acc' = acc.push(c0);
+      };
+      i' = i + 2;
+    }.acc;
+    final_lvl = loop {
+      initial .lvl = level0;
+      initial x_pow = x;
+      while lvl.len > 1;
+      xp2 = x_pow * x_pow;
+      nxt = loop {
+        initial j = 0;
+        initial .out: [f64] = [];
+        while j < lvl.len;
+        v0 = lvl[j] else #outOfBounds -> 0.0;
+        if j + 1 < lvl.len {
+          v1 = lvl[j + 1] else #outOfBounds -> 0.0;
+          out' = out.push(f64_fma(v1, xp2, v0));
+        } else {
+          out' = out.push(v0);
+        };
+        j' = j + 2;
+      }.out;
+      lvl' = nxt;
+      x_pow' = xp2;
+    }.lvl;
+    final_lvl[0] else #outOfBounds -> 0.0
+  }
+}
+
+/// Evaluates polynomial with IEEE bit-encoded coefficients under [scheme].
+eval_remez_bits(x: f64, coeffs_bits: [int], scheme: PolyEvalScheme) -> f64 {
+  cs = loop i {
+    initial .out: [f64] = [];
+    while i < coeffs_bits.len;
+    out' = out.push(f64_from_bits(coeffs_bits[i] else #outOfBounds -> 0));
+  }.out;
+  match scheme { #horner -> eval_poly_horner(x, cs), #estrin -> eval_poly_estrin(x, cs) }
+}
+
+/// Lowers a validated `RemezPoly` op into a 128-bit SIMD [ClifFunction].
+build_remez_poly_ir(symbol: Utf8String, cfg: RemezIrCfg, coeffs_bits: [int]) -> ClifFunction {
+  ctx = lane_ctx_new(cfg.float_kind, true, cfg.use_fma);
+  scheme_op = match cfg.scheme { #horner -> "remez.horner", #estrin -> "remez.estrin" };
+  red_op = if cfg.elide_range_reduction then "range.elided" else "range.cody_waite";
+  op_fma = if ctx.use_fma then "fma.f64x2" else "fmul.f64x2";
+  insts = loop i {
+    initial .acc: [ClifInst] = [
+      ClifInst(results: [20], opcode: red_op, operands: ["v11"]),
+      ClifInst(results: [21], opcode: scheme_op, operands: ["v20"]),
+    ];
+    while i < coeffs_bits.len;
+    acc' = acc.push(ClifInst(results: [22 + i], opcode: op_fma, operands: ["v21", "v20", "v21"]));
+  }.acc;
+  final_insts = insts.push(
+    ClifInst(results: [12], opcode: elementary_specials_tag(cfg.math_func), operands: ["v11", "v21"]),
+  );
+  build_unary_simd_loop_clif(symbol, cfg.float_kind, cfg.use_fma, final_insts)
+}

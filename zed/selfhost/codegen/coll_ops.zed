@@ -1,0 +1,94 @@
+//! C-ABI runtime symbol table and SSA dispatch rules for `R3-01` collections, `Bytes`, and `Range`.
+//!
+//! Mirrors: crates/zed-codegen/src/coll_ops.rs
+
+import codegen.s1_core.clif_ir.{ClifSignature, ClifType, clif_sig_sysv};
+
+import zir.ir_ops.{PrimOp};
+
+/// Specification of one `R3-01` collection runtime C-ABI shim function.
+struct CollRtDeclSpec { name: Utf8String, sig: ClifSignature }
+
+/// Helper building a `Word`-returning runtime shim spec with [params].
+local word_spec(name: Utf8String, params: [ClifType]) -> CollRtDeclSpec {
+  CollRtDeclSpec(name:, sig: clif_sig_sysv(params, [#i64, #i64]))
+}
+
+/// Returns all 23 `R3-01` collection, bytes, and range runtime C-ABI specs in exact Rust order.
+coll_decl_specs() -> [CollRtDeclSpec] {
+  w1 = [#i64, #i64, #i64, #i64];
+  w2 = [#i64, #i64, #i64, #i64, #i64, #i64];
+  w3 = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64];
+  [
+    word_spec("zed_jit_pvec_push_owned", w2),
+    word_spec("zed_jit_pvec_pop_owned", w1),
+    word_spec("zed_jit_pvec_set_owned", w3),
+    word_spec("zed_jit_pvec_concat_owned", w2),
+    word_spec("zed_jit_pmap_make_owned", w1),
+    word_spec("zed_jit_pmap_get_owned", w2),
+    word_spec("zed_jit_pmap_set_owned", w3),
+    word_spec("zed_jit_pmap_remove_owned", w2),
+    word_spec("zed_jit_pmap_contains", w2),
+    word_spec("zed_jit_pmap_extract_owned", [#i64, #i64, #i64, #i64, #i8]),
+    word_spec("zed_jit_pset_make_owned", w1),
+    word_spec("zed_jit_pset_insert_owned", w2),
+    word_spec("zed_jit_pset_remove_owned", w2),
+    word_spec("zed_jit_pset_binary_owned", [#i64, #i32, #i64, #i64, #i64, #i64, #i64]),
+    word_spec("zed_jit_bytes_make_owned", w1),
+    word_spec("zed_jit_bytes_get", w2),
+    word_spec("zed_jit_bytes_slice_owned", w3),
+    word_spec("zed_jit_bytes_concat_owned", w2),
+    word_spec("zed_jit_range_make_owned", [#i64, #i64, #i64, #i64, #i64, #i64, #i8]),
+    word_spec("zed_jit_range_make_open_owned", w1),
+    word_spec("zed_jit_range_get", w2),
+    word_spec("zed_jit_range_contains", w2),
+    word_spec("zed_jit_range_slice_owned", w3),
+  ]
+}
+
+/// Dispatch call shape selected for an `R3-01` collection [PrimOp].
+type CollDispatchShape = #w1 | #w1Flag(int) | #w2 | #w2Flag(int) | #w2Op(int) | #w3 | #pack;
+
+/// Lowering target descriptor for an `R3-01` collection [PrimOp].
+struct CollPrimTarget { symbol: Utf8String, shape: CollDispatchShape, releases_deferred_reuse: bool }
+
+/// Helper constructing a [CollPrimTarget].
+local ct(symbol: Utf8String, shape: CollDispatchShape, releases_deferred_reuse: bool) -> CollPrimTarget {
+  CollPrimTarget(symbol:, shape:, releases_deferred_reuse:)
+}
+
+/// Resolves the `R3-01` runtime shim symbol and call shape for [op], or `#none` for other ops.
+coll_prim_target(op: PrimOp) -> CollPrimTarget | #none = match op {
+  #arrayPush -> ct("zed_jit_pvec_push_owned", #w2, false),
+  #arrayPop -> ct("zed_jit_pvec_pop_owned", #w1, false),
+  #arraySet -> ct("zed_jit_pvec_set_owned", #w3, false),
+  #arrayConcat -> ct("zed_jit_pvec_concat_owned", #w2, false),
+  #mapMake -> ct("zed_jit_pmap_make_owned", #pack, false),
+  #mapGet -> ct("zed_jit_pmap_get_owned", #w2, false),
+  #mapSet -> ct("zed_jit_pmap_set_owned", #w3, false),
+  #mapRemove -> ct("zed_jit_pmap_remove_owned", #w2, false),
+  #mapLen -> ct("zed_rt_len", #w1, false),
+  #setLen -> ct("zed_rt_len", #w1, false),
+  #bytesLen -> ct("zed_rt_len", #w1, false),
+  #rangeLen -> ct("zed_jit_pmap_extract_owned", #w1Flag(2), false),
+  #mapContains -> ct("zed_jit_pmap_contains", #w2, false),
+  #setContains -> ct("zed_jit_pmap_contains", #w2, false),
+  #mapKeys -> ct("zed_jit_pmap_extract_owned", #w1Flag(0), false),
+  #mapValues -> ct("zed_jit_pmap_extract_owned", #w1Flag(1), false),
+  #setMake -> ct("zed_jit_pset_make_owned", #pack, false),
+  #setInsert -> ct("zed_jit_pset_insert_owned", #w2, false),
+  #setRemove -> ct("zed_jit_pset_remove_owned", #w2, false),
+  #setUnion -> ct("zed_jit_pset_binary_owned", #w2Op(0), false),
+  #setInter -> ct("zed_jit_pset_binary_owned", #w2Op(1), false),
+  #setDiff -> ct("zed_jit_pset_binary_owned", #w2Op(2), false),
+  #bytesMake -> ct("zed_jit_bytes_make_owned", #pack, false),
+  #bytesGet -> ct("zed_jit_bytes_get", #w2, false),
+  #bytesSlice -> ct("zed_jit_bytes_slice_owned", #w3, false),
+  #bytesConcat -> ct("zed_jit_bytes_concat_owned", #w2, false),
+  #rangeMake(inc) -> ct("zed_jit_range_make_owned", #w2Flag(if inc then 1 else 0), true),
+  #rangeMakeOpen -> ct("zed_jit_range_make_open_owned", #w1, true),
+  #rangeGet -> ct("zed_jit_range_get", #w2, false),
+  #rangeContains -> ct("zed_jit_range_contains", #w2, false),
+  #rangeSlice -> ct("zed_jit_range_slice_owned", #w3, true),
+  _ -> #none,
+};

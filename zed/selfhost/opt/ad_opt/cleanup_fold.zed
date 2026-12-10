@@ -1,0 +1,316 @@
+//! Scalar algebraic identity matcher, constant/tuple tracking, and DCE safety rules for AD cleanup.
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt/cleanup.rs (per-node folding and DCE safety predicates,
+//! `design/04-05 §9.3`), cleanly split from `opt.ad_opt.cleanup` so every module remains strictly under 500
+//! LOC.
+//!
+//! ## Invariants
+//! - [simplify_scalar_prim] strictly honors `#strictIeee` vs `#reals` float semantics and prevents
+//!   zero-folding across atom-bearing unions.
+//! - [is_dce_safe_node] permits elimination only when all outputs carry `#pure` purity and the opcode is
+//!   total and side-effect-free.
+
+import opt.ad_opt.cleanup_pred.{any_atom_union, has_atom_union, is_const_one, is_const_zero, same_edge_type};
+
+import opt.ad_opt.rebuild.{resolve_alias};
+
+import opt.ad_opt.types.{AdOptConfig, AdOptStats};
+
+import zir.ad_jvp.shared.{JvpMode};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{Node, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{ConstVal, PrimOp, id_span_empty};
+
+/// Returns a default empty `Node` sentinel for safe out-of-bounds reads.
+local empty_zir_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Mutable per-region state threaded through forward alias discovery (`RegionFoldState`).
+///
+/// ## Fields
+/// - [aliases]: Module-wide region-local alias substitution map.
+/// - [consts]: Region-local map from `ValueId` to its `ConstVal`.
+/// - [tuples]: Region-local map from `TupleMake` `ValueId` to resolved element `ValueId`s.
+/// - [negs]: Region-local map from `Neg(x)` `ValueId` to resolved operand `x`.
+/// - [stats]: Running `AdOptStats` counters.
+struct RegionFoldState {
+  aliases: Map(int, int),
+  consts: Map(int, ConstVal),
+  tuples: Map(int, [int]),
+  negs: Map(int, int),
+  stats: AdOptStats,
+}
+
+/// Returns `true` iff node [nid] in [src] is pure and safe to remove when dead (`is_dce_safe_node`).
+///
+/// ## Params
+/// - [src]: Owning `ZirModule`.
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// `true` iff all outputs have `#pure` purity and opcode is total/side-effect-free.
+is_dce_safe_node(src: ZirModule, nid: int) -> bool = if nid < 0 || nid >= src.nodes.len { false } else {
+  nd = src.nodes[nid] else #outOfBounds -> empty_zir_node();
+  outs: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
+  all_pure = loop i {
+    initial .ok = true;
+    while i < outs.len && ok;
+    v = get_int(outs, i, -1);
+    is_pure = match zir_edge_fact(src, v) {
+      #none -> false,
+      #some(ef) -> match ef.purity { #pure -> true, _ -> false },
+    };
+    if !is_pure {
+      ok' = false;
+    };
+  }.ok;
+  if !all_pure { false } else {
+    match nd.kind {
+      #constVal(_) -> true,
+      #loadParam(_) -> true,
+      #lambda(_, _, _) -> true,
+      #prim(op) -> match op {
+        #add -> true,
+        #sub -> true,
+        #mul -> true,
+        #neg -> true,
+        #abs -> true,
+        #eq -> true,
+        #ne -> true,
+        #lt -> true,
+        #le -> true,
+        #gt -> true,
+        #ge -> true,
+        #and -> true,
+        #or -> true,
+        #not -> true,
+        #xor -> true,
+        #bitAnd -> true,
+        #bitOr -> true,
+        #bitXor -> true,
+        #bitNot -> true,
+        #shl -> true,
+        #shr -> true,
+        #tupleMake -> true,
+        #tupleGet(_) -> true,
+        #recordMake -> true,
+        #recordGet(_) -> true,
+        #recordWith(_) -> true,
+        #arrayMake -> true,
+        #arrayLen -> true,
+        #arrayPush -> true,
+        #arrayConcat -> true,
+        #atomWrap(_) -> true,
+        #atomTag -> true,
+        #atomPayload -> true,
+        #atomIs(_) -> true,
+        #isAnyAtom -> true,
+        _ -> false,
+      },
+      _ -> false,
+    }
+  }
+};
+
+/// Folds `--x` to `x` and `-0` to `0` (the `PrimOp::Neg` arm of `cleanup::simplify_scalar_prim`).
+///
+/// Every `Neg` records `out -> x` in `.negs`, so a later `Neg` of `out` can resolve back to `x`.
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [ins]: Input `ValueId`s.
+/// - [out]: Single output `ValueId`.
+/// - [out_ty]: Static `ZirType` of [out].
+/// - [allow_zero]: `true` when `-0 == 0` folding is sound for this mode and type.
+/// - [reg_vals]: Values defined in the current region.
+/// - [st]: Current [RegionFoldState].
+///
+/// ## Returns
+/// Record with `.target` (`-1` when unchanged) and updated `.negs` map.
+local simplify_neg(
+  src: ZirModule,
+  ins: [int],
+  out: int,
+  out_ty: ZirType,
+  allow_zero: bool,
+  reg_vals: Map(int, bool),
+  st: RegionFoldState,
+) -> { target: int, negs: Map(int, int) } = if ins.len != 1 {
+  {
+    .target = -1;
+    .negs = st.negs;
+  }
+} else {
+  rx = resolve_alias(st.aliases, get_int(ins, 0, -1));
+  negs1 = st.negs.set(out, rx);
+  orig_x = negs1[rx] else #notFound -> -1;
+  double_neg = orig_x >= 0 && (reg_vals[orig_x] else #notFound -> false) && same_edge_type(src, orig_x, out);
+  neg_zero = allow_zero
+    && is_const_zero(st.consts, rx)
+    && !has_atom_union(out_ty)
+    && (reg_vals[rx] else #notFound -> false)
+    && same_edge_type(src, rx, out);
+  {
+    .target = if double_neg then orig_x else if neg_zero then rx else -1;
+    .negs = negs1;
+  }
+};
+
+/// Folds the binary identities `x * 1`, `1 * x`, `0 * x`, `x * 0`, `x / 1`, `x + 0`, `0 + x`, and `x - 0`.
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [op]: Primitive `PrimOp`.
+/// - [ins]: Input `ValueId`s.
+/// - [out]: Single output `ValueId`.
+/// - [allow_zero]: `true` when additive-zero and multiplicative-zero folding is sound.
+/// - [reg_vals]: Values defined in the current region.
+/// - [st]: Current [RegionFoldState].
+///
+/// ## Returns
+/// Record with `.target` (`-1` when unchanged) and the unchanged `.negs` map.
+local simplify_binary_target(
+  src: ZirModule,
+  op: PrimOp,
+  ins: [int],
+  out: int,
+  allow_zero: bool,
+  reg_vals: Map(int, bool),
+  st: RegionFoldState,
+) -> { target: int, negs: Map(int, int) } {
+  ra = resolve_alias(st.aliases, get_int(ins, 0, -1));
+  rb = resolve_alias(st.aliases, get_int(ins, 1, -1));
+  ok_a = (reg_vals[ra] else #notFound -> false) && same_edge_type(src, ra, out);
+  ok_b = (reg_vals[rb] else #notFound -> false) && same_edge_type(src, rb, out);
+  zero_a = is_const_zero(st.consts, ra);
+  zero_b = is_const_zero(st.consts, rb);
+  mul_zero_ok = allow_zero && !any_atom_union(src, [ra, rb, out]);
+  .target = if ins.len != 2 { -1 } else {
+    match op {
+      #mul -> if is_const_one(st.consts, rb) && ok_a { ra } else if is_const_one(st.consts, ra) && ok_b {
+        rb
+      } else if mul_zero_ok && zero_a && ok_a { ra } else if mul_zero_ok && zero_b && ok_b { rb } else { -1 },
+      #div -> if is_const_one(st.consts, rb) && ok_a then ra else -1,
+      #add -> if allow_zero && zero_b && ok_a { ra } else if allow_zero && zero_a && ok_b { rb } else { -1 },
+      #sub -> if allow_zero && zero_b && ok_a then ra else -1,
+      _ -> -1,
+    }
+  };
+  .negs = st.negs;
+}
+
+/// Checks if scalar [op] on [ins] simplifies to a region-local equivalent `ValueId`.
+///
+/// Mirrors `cleanup::simplify_scalar_prim`, handling `--x`, `-0`, `x * 1`, `1 * x`, `0 * x`, `x * 0`,
+/// `x / 1`, `x + 0`, `0 + x`, and `x - 0` under `#strictIeee` / `#reals`.
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [op]: Primitive `PrimOp`.
+/// - [ins]: Input `ValueId`s.
+/// - [out]: Single output `ValueId`.
+/// - [mode]: Active `JvpMode`.
+/// - [reg_vals]: Values defined in the current region.
+/// - [st]: Current [RegionFoldState].
+///
+/// ## Returns
+/// Record with `.target` (`-1` when unchanged) and updated `.negs` map.
+local simplify_scalar_prim(
+  src: ZirModule,
+  op: PrimOp,
+  ins: [int],
+  out: int,
+  mode: JvpMode,
+  reg_vals: Map(int, bool),
+  st: RegionFoldState,
+) -> { target: int, negs: Map(int, int) } = match zir_edge_fact(src, out) {
+  #none -> ({ target: -1, negs: st.negs }),
+  #some(ef) -> {
+    out_ty = ef.ty;
+    allow_zero = match mode { #reals -> true, #strictIeee -> false }
+      || match out_ty { #rat -> true, #int -> true, _ -> false };
+    match op {
+      #neg -> simplify_neg(src, ins, out, out_ty, allow_zero, reg_vals, st),
+      _ -> simplify_binary_target(src, op, ins, out, allow_zero, reg_vals, st),
+    }
+  },
+};
+
+/// Inspects node [nid] to record constants/tuples or fold scalar identities and tuple projections.
+///
+/// Mirrors `cleanup::try_alias_node`.
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [nid]: Candidate `NodeId`.
+/// - [config]: Active `AdOptConfig`.
+/// - [reg_vals]: Set of `ValueId`s defined in the current region.
+/// - [st]: Current [RegionFoldState].
+///
+/// ## Returns
+/// Updated [RegionFoldState].
+try_alias_node(
+  src: ZirModule,
+  nid: int,
+  config: AdOptConfig,
+  reg_vals: Map(int, bool),
+  st: RegionFoldState,
+) -> RegionFoldState {
+  nd = src.nodes[nid] else #outOfBounds -> empty_zir_node();
+  ins: [int] = match zir_node_inputs(src, nid) { #none -> [], #some(xs) -> xs };
+  outs: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
+  if outs.len == 0 { st } else {
+    out = get_int(outs, 0, -1);
+    match nd.kind {
+      #constVal(cid) -> match zir_const_val(src, cid) {
+        #none -> st,
+        #some(cv) -> st with { consts = st.consts.set(out, cv) },
+      },
+      #prim(op) -> match op {
+        #tupleMake -> {
+          resolved = loop i {
+            initial .rs: [int] = [];
+            while i < ins.len;
+            rs' = rs.push(resolve_alias(st.aliases, get_int(ins, i, -1)));
+          }.rs;
+          st with { tuples = st.tuples.set(out, resolved) }
+        },
+        #tupleGet(idx) -> if config.fold_tuple_projections && ins.len >= 1 {
+          tup = resolve_alias(st.aliases, get_int(ins, 0, -1));
+          empty_es: [int] = [];
+          elems = st.tuples[tup] else #notFound -> empty_es;
+          target = get_int(elems, idx, -1);
+          if idx >= 0
+            && idx < elems.len
+            && (reg_vals[target] else #notFound -> false)
+            && same_edge_type(src, target, out) {
+            st with {
+              aliases = st.aliases.set(out, target),
+              stats = st.stats with { tuple_projections_folded = st.stats.tuple_projections_folded + 1 },
+            }
+          } else { st }
+        } else { st },
+        _ -> {
+          sim = simplify_scalar_prim(src, op, ins, out, config.mode, reg_vals, st);
+          if sim.target >= 0 {
+            st with {
+              aliases = st.aliases.set(out, sim.target),
+              negs = sim.negs,
+              stats = st.stats with { identities_folded = st.stats.identities_folded + 1 },
+            }
+          } else { st with { negs = sim.negs } }
+        },
+      },
+      _ -> st,
+    }
+  }
+}

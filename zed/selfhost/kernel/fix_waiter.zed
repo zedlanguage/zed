@@ -1,0 +1,264 @@
+//! Flat linked-list waiter graph (`O(1)` edge append), `O(log n)` canonical binary min-heap, and canonical
+//! port-batch sorting for definedness `fix` cones (`zed/selfhost/kernel/fix_waiter.zed`).
+//!
+//! Shared by `kernel.fix`, `kernel.fix_schedules`, and `kernel.fix_bounded`.
+
+import kernel.eval_state.{EvalSession, session_cmp_keys, session_sort_keys};
+
+import kernel.family_trie.{val_cache_key};
+
+import kernel.port.{BufferedPush};
+
+import kernel.value_ord_traits.{val_cmp};
+
+import kernel.value_types.{ValId};
+
+import num.error.{Ord, ord_is_eq, ord_is_gt, ord_is_lt};
+
+/// Committed output-port pushes associated with one defined key of a `fix` cone.
+struct CommittedPortBatch { key: ValId, pushes: [BufferedPush] }
+
+/// Flat linked-list waiter graph (`O(1)` edge append, zero nested-array copies) (`fix.rs::WaiterGraph`).
+struct WaiterGraph {
+  cone: Map(Utf8String, ValId),
+  waiter_head: Map(Utf8String, int),
+  waiter_next: [int],
+  waiter_val: [ValId],
+  remaining: Map(Utf8String, int),
+  in_ready: Map(Utf8String, bool),
+}
+
+/// Initializes a [WaiterGraph] seeded with [target] (`WaiterGraph::new`).
+waiter_graph_new(s: EvalSession, target: ValId) -> (WaiterGraph, [ValId]) {
+  ks = val_cache_key(s.store.vals, target);
+  wg = WaiterGraph(
+    cone: Map().set(ks, target),
+    waiter_head: Map(),
+    waiter_next: [],
+    waiter_val: [],
+    remaining: Map(),
+    in_ready: Map().set(ks, true),
+  );
+  (wg, [target])
+}
+
+/// Registers deferred [key] waiting on undefined [undef] dependencies (`WaiterGraph::register_deferred`).
+waiter_graph_register_deferred(
+  s: EvalSession,
+  wg: WaiterGraph,
+  key: ValId,
+  undef: [ValId],
+  ready: [ValId],
+) -> (WaiterGraph, [ValId]) {
+  va = s.store.vals;
+  uniq_st = loop i {
+    initial .seen: Map(Utf8String, bool) = Map();
+    initial .uniq: [ValId] = [];
+    while i < undef.len;
+    d = undef[i] else #outOfBounds -> ValId(raw: 0);
+    dks = val_cache_key(va, d);
+    if !(dks in seen) {
+      seen' = seen.set(dks, true);
+      uniq' = uniq.push(d);
+    };
+  };
+  kks = val_cache_key(va, key);
+  st = loop i {
+    initial .cone = wg.cone;
+    initial .wh = wg.waiter_head;
+    initial .wn = wg.waiter_next;
+    initial .wv = wg.waiter_val;
+    initial .ir = wg.in_ready;
+    initial .rdy = ready;
+    while i < uniq_st.uniq.len;
+    dep = uniq_st.uniq[i] else #outOfBounds -> ValId(raw: 0);
+    dks = val_cache_key(va, dep);
+    prev = wh.get(dks) else #notFound -> -1;
+    idx = wv.len;
+    wh' = wh.set(dks, idx);
+    wn' = wn.push(prev);
+    wv' = wv.push(key);
+    if !(dks in cone) {
+      cone' = cone.set(dks, dep);
+      if !(dks in ir) {
+        ir' = ir.set(dks, true);
+        rdy' = rdy.push(dep);
+      };
+    };
+  };
+  wg1 = WaiterGraph(
+    cone: st.cone,
+    waiter_head: st.wh,
+    waiter_next: st.wn,
+    waiter_val: st.wv,
+    remaining: wg.remaining.set(kks, uniq_st.uniq.len),
+    in_ready: st.ir,
+  );
+  (wg1, st.rdy)
+}
+
+/// Marks [key] defined and wakes waiters whose remaining count drops to zero (`WaiterGraph::mark_defined`).
+waiter_graph_mark_defined(s: EvalSession, wg: WaiterGraph, key: ValId, ready: [ValId]) -> (
+  WaiterGraph,
+  [ValId],
+) {
+  va = s.store.vals;
+  kks = val_cache_key(va, key);
+  cone1 = wg.cone.remove(kks);
+  rem1 = wg.remaining.remove(kks);
+  head = wg.waiter_head.get(kks) else #notFound -> -1;
+  wh1 = wg.waiter_head.remove(kks);
+  st = loop {
+    initial idx = head;
+    initial .rem = rem1;
+    initial .ir = wg.in_ready;
+    initial .rdy = ready;
+    while idx >= 0;
+    waiter = wg.waiter_val[idx] else #outOfBounds -> ValId(raw: 0);
+    nxt = wg.waiter_next[idx] else #outOfBounds -> -1;
+    wks = val_cache_key(va, waiter);
+    if wks in rem {
+      r0 = rem.get(wks) else #notFound -> 0;
+      r1 = if r0 > 0 then r0 - 1 else 0;
+      rem' = rem.set(wks, r1);
+      if r1 == 0 && wks in cone1 && !(wks in ir) {
+        ir' = ir.set(wks, true);
+        rdy' = rdy.push(waiter);
+      };
+    };
+    idx' = nxt;
+  };
+  wg1 = WaiterGraph(
+    cone: cone1,
+    waiter_head: wh1,
+    waiter_next: wg.waiter_next,
+    waiter_val: wg.waiter_val,
+    remaining: st.rem,
+    in_ready: st.ir,
+  );
+  (wg1, st.rdy)
+}
+
+/// Collects remaining unresolved keys in `wg.cone` sorted canonically for `UndefinedCycle`.
+waiter_graph_cycle_keys(s: EvalSession, wg: WaiterGraph) -> [ValId] {
+  ks = wg.cone.keys;
+  raw = loop i {
+    initial .out: [ValId] = [];
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> "";
+    out' = out.push(wg.cone.get(k) else #notFound -> ValId(raw: 0));
+  }.out;
+  session_sort_keys(s, raw)
+}
+
+/// Canonical total order matching `fix_bounded.rs::CanonKey::cmp`.
+local canon_key_cmp(s: EvalSession, a: ValId, b: ValId) -> Ord {
+  o = session_cmp_keys(s, a, b);
+  if ord_is_eq(o) then val_cmp(s.store.vals, a, b) else o
+}
+
+/// Pushes [key] onto a binary min-heap [heap] ordered by `canon_key_cmp` (`O(log n)`).
+min_heap_push(s: EvalSession, heap: [ValId], key: ValId) -> [ValId] {
+  h0 = heap.push(key);
+  loop {
+    initial .h = h0;
+    initial idx = h0.len - 1;
+    initial done = false;
+    while idx > 0 && !done;
+    par = (idx - 1) div 2;
+    pv = h[par] else #outOfBounds -> ValId(raw: 0);
+    cv = h[idx] else #outOfBounds -> ValId(raw: 0);
+    if ord_is_lt(canon_key_cmp(s, cv, pv)) {
+      h1: [ValId] = h.set(par, cv) else #outOfBounds -> h;
+      h' = h1.set(idx, pv) else #outOfBounds -> h1;
+      idx' = par;
+    } else {
+      done' = true;
+    };
+  }.h
+}
+
+/// Pops the minimum key from non-empty binary min-heap [heap] (`O(log n)`).
+min_heap_pop(s: EvalSession, heap: [ValId]) -> ([ValId], ValId) {
+  empty_v: [ValId] = [];
+  top = heap[0] else #outOfBounds -> ValId(raw: 0);
+  (rest, last) = heap.pop() else #empty -> (empty_v, top);
+  if rest.len == 0 { (rest, top) } else {
+    h0: [ValId] = rest.set(0, last) else #outOfBounds -> rest;
+    h_fin = loop {
+      initial .h: [ValId] = h0;
+      initial idx = 0;
+      initial done = false;
+      while !done;
+      l = idx * 2 + 1;
+      r = l + 1;
+      if l >= h.len {
+        done' = true;
+      } else {
+        lv = h[l] else #outOfBounds -> ValId(raw: 0);
+        best = if r < h.len && ord_is_lt(canon_key_cmp(s, h[r] else #outOfBounds -> ValId(raw: 0), lv)) {
+          r
+        } else { l };
+        cv = h[idx] else #outOfBounds -> ValId(raw: 0);
+        bv = h[best] else #outOfBounds -> ValId(raw: 0);
+        if ord_is_lt(canon_key_cmp(s, bv, cv)) {
+          h1: [ValId] = h.set(idx, bv) else #outOfBounds -> h;
+          h' = h1.set(best, cv) else #outOfBounds -> h1;
+          idx' = best;
+        } else {
+          done' = true;
+        };
+      };
+    }.h;
+    (h_fin, top)
+  }
+}
+
+/// Pushes every newly woken key in [woken] onto [heap].
+min_heap_push_all(s: EvalSession, heap: [ValId], woken: [ValId]) -> [ValId] = loop i {
+  initial .h = heap;
+  while i < woken.len;
+  h' = min_heap_push(s, h, woken[i] else #outOfBounds -> ValId(raw: 0));
+}.h;
+
+/// Sorts [batches] canonically by `key` via iterative bottom-up merge sort.
+sort_port_batches(s: EvalSession, batches: [CommittedPortBatch]) -> [CommittedPortBatch] {
+  n = batches.len;
+  if n <= 1 { batches } else {
+    empty_bp: [BufferedPush] = [];
+    db = CommittedPortBatch(key: ValId(raw: 0), pushes: empty_bp);
+    loop {
+      initial .cur = batches;
+      initial width = 1;
+      while width < n;
+      next_a = loop {
+        initial pos = 0;
+        initial .out: [CommittedPortBatch] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .acc = out;
+          while l < mid || r < end;
+          take_l = if l >= mid { false } else if r >= end { true } else {
+            !ord_is_gt(
+              session_cmp_keys(s, (cur[l] else #outOfBounds -> db).key, (cur[r] else #outOfBounds -> db).key),
+            )
+          };
+          if take_l {
+            acc' = acc.push(cur[l] else #outOfBounds -> db);
+            l' = l + 1;
+          } else {
+            acc' = acc.push(cur[r] else #outOfBounds -> db);
+            r' = r + 1;
+          };
+        }.acc;
+        pos' = end;
+      }.out;
+      cur' = next_a;
+      width' = width * 2;
+    }.cur
+  }
+}

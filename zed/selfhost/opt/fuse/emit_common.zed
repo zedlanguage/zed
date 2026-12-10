@@ -1,0 +1,405 @@
+//! Shared RVSDG loop-emission and lambda-inlining primitives for Weld vertical & horizontal fusion.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/emit_common.rs alongside `opt.fuse.emit_source`. Provides induction step
+//! emission, empty-guarded `Theta` open/close framing, two-branch `Gamma` emission, and direct `Lambda` body
+//! inlining.
+//!
+//! ## Invariants
+//! - [open_guarded_theta] and [close_guarded_theta] emit the exact empty-guarded
+//!   `Gamma(0 < len, [empty_br, loop_br -> Theta(0, accs...)])` graph matching Rust `emit_guarded_theta`.
+//! - [eval_lambda_in_region] resolves every argument through `batch_resolve` before indirect fallback apply.
+
+import opt.fuse.emit_source.{SourceIter};
+
+import opt.fuse.ir_util.{node_ins};
+
+import opt.laws.clone.{inline_region_into, set_region_results};
+
+import opt.laws.index.{ModuleIndex, idx_producer};
+
+import opt.laws.index_batch.{RewriteBatch, batch_resolve};
+
+import opt.laws.index_emit.{
+  batch_create_region,
+  batch_emit_apply_indirect,
+  batch_emit_const,
+  batch_emit_node,
+  batch_emit_prim,
+};
+
+import span.types.{Span};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+/// Output returned by [emit_step_advance].
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [next_i]: Incremented index `ValueId`.
+/// - [cont]: Loop continuation condition `Lt(next_i, len_val)` `ValueId`.
+struct StepAdvanceOut { module: ZirModule, batch: RewriteBatch, next_i: int, cont: int }
+
+/// Emits `next_i = Add(idx_param, 1)` and `cont = Lt(next_i, len_val)` inside [body].
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [body]: Loop body `RegionId`.
+/// - [idx_param]: Induction parameter `ValueId`.
+/// - [len_val]: Loop bound `ValueId`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [StepAdvanceOut] carrying `(next_i, cont)`.
+emit_step_advance(
+  m: ZirModule,
+  batch: RewriteBatch,
+  body: int,
+  idx_param: int,
+  len_val: int,
+  span: Span,
+) -> StepAdvanceOut {
+  int_fact = edge_fact_typed(#int);
+  (m1, b1, _, one) = batch_emit_const(m, batch, body, -1, #int(1), int_fact, span);
+  (m2, b2, _, next_i) = batch_emit_prim(m1, b1, body, -1, #add, [idx_param, one], int_fact, span);
+  (m3, b3, _, cont) = batch_emit_prim(m2, b2, body, -1, #lt, [next_i, len_val], edge_fact_typed(#bool), span);
+  StepAdvanceOut(module: m3, batch: b3, next_i:, cont:)
+}
+
+/// Emits `zero = Const(0)` and `has_elems = Lt(zero, len_val)` before [anchor] in [rid].
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId`.
+/// - [len_val]: Length `ValueId`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Record with updated `.module`, `.batch`, `.zero`, and `.has_elems`.
+local emit_zero_lt_len(
+  m: ZirModule,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  len_val: int,
+  span: Span,
+) -> { module: ZirModule, batch: RewriteBatch, zero: int, has_elems: int } {
+  (m1, b1, _, z_val) = batch_emit_const(m, batch, rid, anchor, #int(0), edge_fact_typed(#int), span);
+  (m2, b2, _, h_val) = batch_emit_prim(
+    m1,
+    b1,
+    rid,
+    anchor,
+    #lt,
+    [z_val, len_val],
+    edge_fact_typed(#bool),
+    span,
+  );
+  .module = m2;
+  .batch = b2;
+  .zero = z_val;
+  .has_elems = h_val;
+}
+
+/// Output returned by [emit_two_branch_gamma].
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [outputs]: Emitted `Gamma` output `ValueId`s.
+struct GammaEmitOut { module: ZirModule, batch: RewriteBatch, outputs: [int] }
+
+/// Emits a 2-branch `Gamma` (`[false_br, true_br]`) with zero forwarded params.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId` or `-1`.
+/// - [sel]: Boolean selector `ValueId`.
+/// - [false_br]: False-branch `RegionId`.
+/// - [true_br]: True-branch `RegionId`.
+/// - [out_facts]: Output `EdgeFact`s.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [GammaEmitOut] carrying updated module/batch and output `ValueId`s.
+emit_two_branch_gamma(
+  m: ZirModule,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  sel: int,
+  false_br: int,
+  true_br: int,
+  out_facts: [EdgeFact],
+  span: Span,
+) -> GammaEmitOut {
+  start = m.region_pool.len;
+  m1 = m with { region_pool = m.region_pool.push(false_br).push(true_br) };
+  branches = IdSpan(start:, len: 2);
+  (m2, b2, _, outputs) = batch_emit_node(m1, batch, rid, anchor, #gamma(branches), [sel], out_facts, span);
+  GammaEmitOut(module: m2, batch: b2, outputs:)
+}
+
+/// Open state for an empty-guarded counted `Theta` emitted in two phases (`OpenGuardedTheta`).
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId`.
+/// - [len_val]: Loop bound `ValueId`.
+/// - [zero]: Emitted constant `0` `ValueId`.
+/// - [has_elems]: Emitted `0 < len_val` boolean `ValueId`.
+/// - [empty_br]: Empty-input branch `RegionId`.
+/// - [loop_br]: Non-empty branch `RegionId`.
+/// - [theta_body]: Allocated `ThetaBody` `RegionId`.
+/// - [idx_param]: Induction parameter `ValueId` (`theta_params[0]`).
+/// - [acc_params]: Accumulator parameter `ValueId`s (`theta_params[1..]`).
+/// - [resolved_inits]: Batch-resolved initial accumulator `ValueId`s.
+/// - [theta_param_facts]: `[int_fact, acc_facts...]` edge facts.
+/// - [acc_facts]: Accumulator `EdgeFact`s.
+struct OpenGuardedTheta {
+  module: ZirModule,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  len_val: int,
+  zero: int,
+  has_elems: int,
+  empty_br: int,
+  loop_br: int,
+  theta_body: int,
+  idx_param: int,
+  acc_params: [int],
+  resolved_inits: [int],
+  theta_param_facts: [EdgeFact],
+  acc_facts: [EdgeFact],
+}
+
+/// Opens an empty-guarded counted `Theta` loop before body emission (`open_guarded_theta`).
+///
+/// Pair with [close_guarded_theta] after emitting the loop body's `next_accs`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId`.
+/// - [iter]: Prepared `SourceIter`.
+/// - [init_accs]: Initial accumulator `ValueId`s.
+/// - [acc_facts]: Static `EdgeFact`s for each accumulator slot.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [OpenGuardedTheta] exposing `theta_body`, `idx_param`, and `acc_params`.
+open_guarded_theta(
+  m: ZirModule,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  iter: SourceIter,
+  init_accs: [int],
+  acc_facts: [EdgeFact],
+  span: Span,
+) -> OpenGuardedTheta {
+  int_fact = edge_fact_typed(#int);
+  z = emit_zero_lt_len(m, batch, rid, anchor, iter.len_val, span);
+  (m1, b1, empty_br, _) = batch_create_region(z.module, z.batch, #gammaBranch, []);
+  resolved_inits = loop i {
+    initial .rs: [int] = [];
+    while i < init_accs.len;
+    rs' = rs.push(batch_resolve(b1, get_int(init_accs, i, -1)));
+  }.rs;
+  m2 = set_region_results(m1, empty_br, resolved_inits);
+  (m3, b3, loop_br, _) = batch_create_region(m2, b1, #gammaBranch, []);
+  theta_param_facts = loop i {
+    initial .fs: [EdgeFact] = [int_fact];
+    while i < acc_facts.len;
+    fs' = fs.push(acc_facts[i] else #outOfBounds -> edge_fact_unknown());
+  }.fs;
+  (m4, b4, theta_body, theta_params) = batch_create_region(m3, b3, #thetaBody, theta_param_facts);
+  OpenGuardedTheta(
+    module: m4,
+    batch: b4,
+    rid:,
+    anchor:,
+    len_val: iter.len_val,
+    zero: z.zero,
+    has_elems: z.has_elems,
+    empty_br:,
+    loop_br:,
+    theta_body:,
+    idx_param: get_int(theta_params, 0, -1),
+    acc_params: slice_ints(theta_params, 1, theta_params.len),
+    resolved_inits:,
+    theta_param_facts:,
+    acc_facts:,
+  )
+}
+
+/// Output returned by [close_guarded_theta].
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [theta_nid]: Emitted `Theta` `NodeId` inside `loop_br`.
+/// - [gamma_outs]: Emitted enclosing `Gamma` output `ValueId`s.
+struct GuardedThetaOut { module: ZirModule, batch: RewriteBatch, theta_nid: int, gamma_outs: [int] }
+
+/// Closes an [OpenGuardedTheta] after the caller computed [next_accs] inside `theta_body`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule` after body emission.
+/// - [batch]: Active `RewriteBatch` after body emission.
+/// - [hdr]: Matching [OpenGuardedTheta] header.
+/// - [next_accs]: Updated accumulator `ValueId`s yielded by one loop iteration.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [GuardedThetaOut] carrying `(theta_nid, gamma_outs)`.
+close_guarded_theta(
+  m: ZirModule,
+  batch: RewriteBatch,
+  hdr: OpenGuardedTheta,
+  next_accs: [int],
+  span: Span,
+) -> GuardedThetaOut {
+  adv = emit_step_advance(m, batch, hdr.theta_body, hdr.idx_param, hdr.len_val, span);
+  theta_results = loop i {
+    initial .rs: [int] = [adv.cont, adv.next_i];
+    while i < next_accs.len;
+    rs' = rs.push(get_int(next_accs, i, -1));
+  }.rs;
+  m1 = set_region_results(adv.module, hdr.theta_body, theta_results);
+  theta_inputs = loop i {
+    initial .ins: [int] = [hdr.zero];
+    while i < hdr.resolved_inits.len;
+    ins' = ins.push(get_int(hdr.resolved_inits, i, -1));
+  }.ins;
+  (m2, b2, theta_nid, t_outs) = batch_emit_node(
+    m1,
+    adv.batch,
+    hdr.loop_br,
+    -1,
+    #theta(hdr.theta_body),
+    theta_inputs,
+    hdr.theta_param_facts,
+    span,
+  );
+  m3 = set_region_results(m2, hdr.loop_br, slice_ints(t_outs, 1, t_outs.len));
+  gm = emit_two_branch_gamma(
+    m3,
+    b2,
+    hdr.rid,
+    hdr.anchor,
+    hdr.has_elems,
+    hdr.empty_br,
+    hdr.loop_br,
+    hdr.acc_facts,
+    span,
+  );
+  GuardedThetaOut(module: gm.module, batch: gm.batch, theta_nid:, gamma_outs: gm.outputs)
+}
+
+/// Output returned by [eval_lambda_in_region].
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [val]: Resulting `ValueId`.
+struct EvalLambdaOut { module: ZirModule, batch: RewriteBatch, val: int }
+
+/// Emits an indirect call fallback `[callee, args...]` inside [dst_region], resolving every argument through
+/// `batch_resolve`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [dst_region]: Target `RegionId`.
+/// - [callee]: Resolved callee `ValueId`.
+/// - [args]: Argument `ValueId`s.
+/// - [out_fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [EvalLambdaOut] with indirect call result.
+local emit_indirect_fallback(
+  m: ZirModule,
+  batch: RewriteBatch,
+  dst_region: int,
+  callee: int,
+  args: [int],
+  out_fact: EdgeFact,
+  span: Span,
+) -> EvalLambdaOut {
+  call_args = loop i {
+    initial .cs: [int] = [callee];
+    while i < args.len;
+    cs' = cs.push(batch_resolve(batch, get_int(args, i, -1)));
+  }.cs;
+  (m1, b1, _, val) = batch_emit_apply_indirect(m, batch, dst_region, -1, call_args, out_fact, span);
+  EvalLambdaOut(module: m1, batch: b1, val:)
+}
+
+/// Evaluates [lam_val] on [args] inside [dst_region], directly inlining its `Lambda` body when statically
+/// known (resolving explicit captures) or falling back to `#apply(#indirect)`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Read-only `ModuleIndex`.
+/// - [dst_region]: Destination `RegionId`.
+/// - [lam_val]: Callee closure `ValueId`.
+/// - [args]: Call argument `ValueId`s.
+/// - [out_fact]: Output `EdgeFact` for indirect fallback.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [EvalLambdaOut] with updated module/batch and resulting `.val`.
+eval_lambda_in_region(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  dst_region: int,
+  lam_val: int,
+  args: [int],
+  out_fact: EdgeFact,
+  span: Span,
+) -> EvalLambdaOut {
+  resolved = batch_resolve(batch, lam_val);
+  prod = idx_producer(idx, resolved);
+  inline_body = if prod >= 0 && prod < m.nodes.len {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    match nd.kind { #lambda(body, pc, rc) -> if pc == args.len && rc == 1 then body else -1, _ -> -1 }
+  } else { -1 };
+  if inline_body >= 0 {
+    captures = node_ins(m, prod);
+    a1 = loop i {
+      initial .all: [int] = [];
+      while i < args.len;
+      all' = all.push(batch_resolve(batch, get_int(args, i, -1)));
+    }.all;
+    all_args = loop i {
+      initial .all = a1;
+      while i < captures.len;
+      all' = all.push(batch_resolve(batch, get_int(captures, i, -1)));
+    }.all;
+    (m1, b1, results) = inline_region_into(m, batch, idx, inline_body, dst_region, -1, all_args);
+    if results.len > 0 { EvalLambdaOut(module: m1, batch: b1, val: get_int(results, 0, -1)) } else {
+      emit_indirect_fallback(m1, b1, dst_region, resolved, args, out_fact, span)
+    }
+  } else { emit_indirect_fallback(m, batch, dst_region, resolved, args, out_fact, span) }
+}

@@ -1,0 +1,306 @@
+//! Strictly iterative memoized union-explanation proof certificate emitter: public entry points
+//! (`R7-02a/egraph-cert`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/emit.rs (`emit_egraph_cert_nodes`, `emit_egraph_cert_classes`,
+//! `emit_egraph_cert_for_extracted`, `emit_egraph_cert_with_trace_order`, `validate_clean_egraph`,
+//! `builtin_rule_catalog`, `build_rule_map`) in pure `SyntaxMode::DotAssign` Zed. The emitter state and
+//! primitives live in `opt.egraph.cert.emit_core`, edge proving in `opt.egraph.cert.emit_edges`, and
+//! extracted-DAG bridging in `opt.egraph.cert.emit_extracted`.
+//!
+//! The unit is named `emitter` rather than `emit` because `emit` is a reserved word and cannot appear in an
+//! import path.
+//!
+//! Every entry point fails closed: a dirty e-graph, out-of-range ids, disconnected endpoints, unexplained
+//! edges, or exceeded step/term caps return an error with an empty certificate. Each proof edge is planned
+//! and materialized at most once per call (memoized in `CertEmitter.edge_step`).
+//!
+//! Invariants: emission refuses an e-graph with pending congruence work (`DirtyEGraph`); a failed emission
+//! returns an empty certificate together with the error; in the rule map, built-in rules override extra rules
+//! with the same id. Complexity: $O(V + E)$ to validate and index, plus the proof size.
+
+import opt.egraph.cert.emit_core.{CertEmitter, em_ensure_final_endpoint, em_finish, em_new, em_term_of};
+
+import opt.egraph.cert.emit_edges.{em_node_path_ensuring};
+
+import opt.egraph.cert.emit_extracted.{emit_extracted_proof};
+
+import opt.egraph.cert.lca.{pti_same_component};
+
+import opt.egraph.cert.policy.{egraph_cert_empty, trace_witness_empty};
+
+import opt.egraph.cert.types.{
+  CertEmitConfig,
+  CertEmitError,
+  CertEmitResult,
+  TraceOrderContext,
+  ce_err_dirty_egraph,
+  ce_err_egraph,
+  ce_err_is_ok,
+  ce_err_not_equivalent,
+  ce_err_ok,
+};
+
+import opt.egraph.cert.convert_witness.{build_trace_preservation_witness};
+
+import opt.egraph.cert.witness_fold.{class_rep};
+
+import opt.egraph.core.{EGraph, eg_find_imm};
+
+import opt.egraph.core_ops.{eg_is_clean, eg_raw_node};
+
+import opt.egraph.extract.model_dag.{ExtractedDag};
+
+import opt.egraph.node_limits.{eg_err_is_ok};
+
+import opt.egraph.rules.{EGraphRewriteRule, rule_empty};
+
+import opt.egraph.rules_catalog.{distributive_rule, standard_algebraic_rules};
+
+import verify.egraph_verify.types.{TraceOrderPreservationWitness};
+
+/// Emits a compact `EGraphCert` proving equivalence between e-nodes [src] and [dst]
+/// (`emit_egraph_cert_nodes`).
+///
+/// ## Params
+/// - [eg]: clean `EGraph`.
+/// - [src]: source `ENodeId`.
+/// - [dst]: target `ENodeId`.
+/// - [extra_rules]: caller rules (built-ins override equal ids).
+/// - [cfg]: emission configuration.
+///
+/// ## Returns
+/// `CertEmitResult` with the certificate, or an empty certificate and the error.
+///
+/// ## Fails
+/// - `DirtyEGraph`; `EGraph` for an out-of-range node id; `NotEquivalent` for disconnected nodes.
+/// - Any planning, materialization, or limit error.
+emit_egraph_cert_nodes(
+  eg: EGraph,
+  src: int,
+  dst: int,
+  extra_rules: [EGraphRewriteRule],
+  cfg: CertEmitConfig,
+) -> CertEmitResult {
+  (_s, s_err) = eg_raw_node(eg, src);
+  (_d, d_err) = eg_raw_node(eg, dst);
+  v_err = validate_clean_egraph(eg);
+  if !ce_err_is_ok(v_err) { fail(v_err) } else if !eg_err_is_ok(s_err) {
+    fail(ce_err_egraph(s_err))
+  } else if !eg_err_is_ok(d_err) { fail(ce_err_egraph(d_err)) } else {
+    em = new_emitter(eg, extra_rules, cfg);
+    if !pti_same_component(em.lca, src, dst) { fail(ce_err_not_equivalent()) } else {
+      (em1, init_tid, e1) = em_term_of(em, eg, src);
+      (em2, fin_tid, e2) = if ce_err_is_ok(e1) then em_term_of(em1, eg, dst) else (em1, 0, e1);
+      (em3, root_step, e3) = if ce_err_is_ok(e2) then em_node_path_ensuring(em2, eg, src, dst) else (
+        em2,
+        -1,
+        e2,
+      );
+      (em4, e4) = if ce_err_is_ok(e3) then em_ensure_final_endpoint(em3, init_tid, fin_tid, root_step) else (
+        em3,
+        e3,
+      );
+      if !ce_err_is_ok(e4) { fail(e4) } else {
+        CertEmitResult(
+          cert: em_finish(em4, eg, init_tid, fin_tid, false, trace_witness_empty()),
+          err: ce_err_ok(),
+        )
+      }
+    }
+  }
+}
+
+/// Emits a compact `EGraphCert` proving equivalence between the creator representative terms of [src_class]
+/// and [dst_class] (`emit_egraph_cert_classes`).
+///
+/// ## Params
+/// - [eg]: clean `EGraph`.
+/// - [src_class]: source `EClassId`.
+/// - [dst_class]: target `EClassId`.
+/// - [extra_rules]: caller rules.
+/// - [cfg]: emission configuration.
+///
+/// ## Returns
+/// `CertEmitResult`.
+///
+/// ## Fails
+/// `DirtyEGraph`; `EGraph` for an out-of-range class; `NotEquivalent` for distinct canonical classes; any
+/// error of [emit_egraph_cert_nodes].
+emit_egraph_cert_classes(
+  eg: EGraph,
+  src_class: int,
+  dst_class: int,
+  extra_rules: [EGraphRewriteRule],
+  cfg: CertEmitConfig,
+) -> CertEmitResult {
+  v_err = validate_clean_egraph(eg);
+  (rs, s_err) = eg_find_imm(eg, src_class);
+  (rd, d_err) = eg_find_imm(eg, dst_class);
+  if !ce_err_is_ok(v_err) { fail(v_err) } else if !eg_err_is_ok(s_err) {
+    fail(ce_err_egraph(s_err))
+  } else if !eg_err_is_ok(d_err) { fail(ce_err_egraph(d_err)) } else if rs != rd {
+    fail(ce_err_not_equivalent())
+  } else {
+    // Each class's own creator representative, not the canonical root's.
+    emit_egraph_cert_nodes(eg, class_rep(eg, src_class), class_rep(eg, dst_class), extra_rules, cfg)
+  }
+}
+
+/// Emits a compact `EGraphCert` proving equivalence from [initial_root_class]'s creator expression to
+/// [extracted] (`emit_egraph_cert_for_extracted`).
+///
+/// ## Params
+/// - [eg]: clean `EGraph`.
+/// - [initial_root_class]: pre-optimization root `EClassId`.
+/// - [extracted]: post-order extracted DAG.
+/// - [extra_rules]: caller rules.
+/// - [cfg]: emission configuration.
+///
+/// ## Returns
+/// `CertEmitResult`.
+///
+/// ## Fails
+/// `DirtyEGraph` or any error of `emit_extracted_proof`.
+emit_egraph_cert_for_extracted(
+  eg: EGraph,
+  initial_root_class: int,
+  extracted: ExtractedDag,
+  extra_rules: [EGraphRewriteRule],
+  cfg: CertEmitConfig,
+) -> CertEmitResult {
+  v_err = validate_clean_egraph(eg);
+  if !ce_err_is_ok(v_err) { fail(v_err) } else {
+    emit_extracted_with(eg, initial_root_class, extracted, extra_rules, cfg, false, trace_witness_empty())
+  }
+}
+
+/// Emits an `EGraphCert` for [initial_root_class] `->` [extracted] bound to a verified exact-version and
+/// trace-acyclicity preservation witness (`emit_egraph_cert_with_trace_order`).
+///
+/// The witness is built before any proof work, so a trace failure costs no emission.
+///
+/// ## Params
+/// - [eg]: clean `EGraph`.
+/// - [initial_root_class]: pre-optimization root `EClassId`.
+/// - [extracted]: post-order extracted DAG.
+/// - [extra_rules]: caller rules.
+/// - [cfg]: emission configuration.
+/// - [trace_ctx]: before/after modules, trace certificates, provenance, and interner.
+///
+/// ## Returns
+/// `CertEmitResult` with the trace witness attached.
+///
+/// ## Fails
+/// `DirtyEGraph`; `TraceOrderFailed` or `InvalidVersionProvenance` from the witness; any extraction error.
+emit_egraph_cert_with_trace_order(
+  eg: EGraph,
+  initial_root_class: int,
+  extracted: ExtractedDag,
+  extra_rules: [EGraphRewriteRule],
+  cfg: CertEmitConfig,
+  trace_ctx: TraceOrderContext,
+) -> CertEmitResult {
+  v_err = validate_clean_egraph(eg);
+  if !ce_err_is_ok(v_err) { fail(v_err) } else {
+    w = build_trace_preservation_witness(
+      trace_ctx.before_module,
+      trace_ctx.before_trace,
+      trace_ctx.after_module,
+      trace_ctx.after_trace,
+      trace_ctx.value_provenance,
+      trace_ctx.interner,
+    );
+    if !ce_err_is_ok(w.err) { fail(w.err) } else {
+      emit_extracted_with(eg, initial_root_class, extracted, extra_rules, cfg, true, w.witness)
+    }
+  }
+}
+
+/// Runs the extracted-DAG proof and finishes the certificate with an optional trace witness.
+///
+/// ## Params
+/// - [eg]: clean `EGraph`.
+/// - [initial_root_class]: pre-optimization root `EClassId`.
+/// - [extracted]: post-order extracted DAG.
+/// - [extra_rules]: caller rules.
+/// - [cfg]: emission configuration.
+/// - [has_trace]: whether [trace] is attached.
+/// - [trace]: trace-order preservation witness.
+///
+/// ## Returns
+/// `CertEmitResult`.
+local emit_extracted_with(
+  eg: EGraph,
+  initial_root_class: int,
+  extracted: ExtractedDag,
+  extra_rules: [EGraphRewriteRule],
+  cfg: CertEmitConfig,
+  has_trace: bool,
+  trace: TraceOrderPreservationWitness,
+) -> CertEmitResult {
+  em = new_emitter(eg, extra_rules, cfg);
+  (em1, init_tid, fin_tid, err) = emit_extracted_proof(em, eg, initial_root_class, extracted);
+  if !ce_err_is_ok(err) { fail(err) } else {
+    CertEmitResult(cert: em_finish(em1, eg, init_tid, fin_tid, has_trace, trace), err: ce_err_ok())
+  }
+}
+
+/// Wraps [err] in a `CertEmitResult` with an empty certificate.
+///
+/// ## Params
+/// - [err]: emission error.
+///
+/// ## Returns
+/// Failed `CertEmitResult`.
+local fail(err: CertEmitError) -> CertEmitResult = CertEmitResult(cert: egraph_cert_empty(), err:);
+
+/// Rejects an e-graph with pending congruence work (`validate_clean_egraph`).
+///
+/// ## Params
+/// - [eg]: e-graph.
+///
+/// ## Returns
+/// `ce_err_ok()` when clean, else `DirtyEGraph`.
+local validate_clean_egraph(eg: EGraph) -> CertEmitError = if eg_is_clean(
+  eg,
+) then ce_err_ok() else ce_err_dirty_egraph();
+
+/// Builds an emitter over the built-in catalog followed by [extra_rules].
+///
+/// ## Params
+/// - [eg]: clean `EGraph`.
+/// - [extra_rules]: caller rules.
+/// - [cfg]: emission configuration.
+///
+/// ## Returns
+/// Fresh `CertEmitter`.
+local new_emitter(eg: EGraph, extra_rules: [EGraphRewriteRule], cfg: CertEmitConfig) -> CertEmitter {
+  builtins = builtin_rule_catalog();
+  em_new(eg, extra_rules ++ builtins, build_rule_map(extra_rules, builtins), cfg)
+}
+
+/// Returns the standard algebraic rules followed by the distributive rule (`builtin_rule_catalog`).
+///
+/// ## Returns
+/// Built-in rule list.
+local builtin_rule_catalog() -> [EGraphRewriteRule] = standard_algebraic_rules().push(distributive_rule());
+
+/// Maps rule id to its index in `extra ++ builtins`, inserting extras first so built-ins override equal ids,
+/// as Rust's `build_rule_map` does (later inserts overwrite).
+///
+/// ## Params
+/// - [extra]: extra rules (indices `0..extra.len`).
+/// - [builtins]: built-in rules (indices `extra.len..`).
+///
+/// ## Returns
+/// Rule id → catalog index map.
+local build_rule_map(extra: [EGraphRewriteRule], builtins: [EGraphRewriteRule]) -> int ->? int {
+  all = extra ++ builtins;
+  // One pass in catalog order; `.set` overwrites, so the last (built-in) entry per id wins.
+  loop k {
+    initial .m: int ->? int = Map();
+    while k < all.len;
+    r = all[k] else #outOfBounds -> rule_empty();
+    m' = m.set(r.id, k);
+  }.m
+}

@@ -1,0 +1,386 @@
+//! Core streaming evaluator types, checked/Euclidean 64-bit arithmetic, and canonical Z-set batch
+//! normalization (`canonicalize_rows`).
+//!
+//! Mirrors: crates/zed-opt/src/stream_fuse_eval.rs (public evaluator types and `canonicalize_rows`) in pure
+//! `SyntaxMode::DotAssign` Zed, using exact `i64` bounds from `num.int`.
+//!
+//! ## Invariants
+//! - [canonicalize_rows] sorts by `(key, val)`, sums colliding weights with exact precision before
+//!   range-checking `[i64::MIN, i64::MAX]`, and drops zero weights.
+//! - [checked_div_i64] implements truncating signed 64-bit division matching Rust `i64::checked_div`.
+//! - [rem_euclid_i64] implements exact Euclidean remainder matching Rust `i64::rem_euclid`.
+
+import num.int.{I64_MAX, I64_MIN};
+
+import zir.stream_ir.{StreamIrError};
+
+import zir.stream_ir_ops.{stream_default_overflow_atom};
+
+/// Default failure atom tag emitted on checked `i64` arithmetic overflow (`1`).
+///
+/// ## Returns
+/// `1`.
+default_overflow_atom() -> int = stream_default_overflow_atom();
+
+/// One canonical signed-weight Z-set entry `(key, val, weight)` (`zed_opt::StreamRow`).
+///
+/// ## Fields
+/// - [key]: Signed 64-bit entry key.
+/// - [val]: Signed 64-bit entry value.
+/// - [weight]: Non-zero signed 64-bit multiplicity.
+struct StreamRow { key: int, val: int, weight: int }
+
+/// Constructs a [StreamRow] from `(key, val, weight)`.
+///
+/// ## Params
+/// - [key]: Entry key.
+/// - [val]: Entry value.
+/// - [weight]: Signed multiplicity.
+///
+/// ## Returns
+/// Populated [StreamRow].
+stream_row_new(key: int, val: int, weight: int) -> StreamRow = StreamRow(key:, val:, weight:);
+
+/// Returns a sentinel zero [StreamRow] for bounds-checked indexing.
+///
+/// ## Returns
+/// `StreamRow(key: 0, val: 0, weight: 0)`.
+empty_stream_row() -> StreamRow = StreamRow(key: 0, val: 0, weight: 0);
+
+/// Compares two [StreamRow] values by `(key, val)` lexicographically (`-1`, `0`, or `1`).
+///
+/// ## Params
+/// - [a]: Left row.
+/// - [b]: Right row.
+///
+/// ## Returns
+/// `-1` if `(a.key, a.val) < (b.key, b.val)`, `0` if equal, `1` if greater.
+stream_row_cmp_kv(a: StreamRow, b: StreamRow) -> int = if a.key != b.key {
+  if a.key < b.key then -1 else 1
+} else if a.val != b.val { if a.val < b.val then -1 else 1 } else { 0 };
+
+/// Compares two [StreamRow] values for exact equality across `(key, val, weight)`.
+///
+/// ## Params
+/// - [a]: Left row.
+/// - [b]: Right row.
+///
+/// ## Returns
+/// `true` iff all three fields match.
+stream_row_eq(a: StreamRow, b: StreamRow) -> bool = a.key == b.key && a.val == b.val && a.weight == b.weight;
+
+/// Output value produced by one stream stage on a wave (`zed_opt::StreamValue`).
+///
+/// ## Variants
+/// - [#batch]: Canonical Z-set delta/snapshot batch sorted by `(key, val)` with non-zero weights.
+/// - [#scalar]: Scalar result emitted by a `Fold` or fold-terminated `FusedPushPull` stage.
+type StreamValue = #batch([StreamRow]) | #scalar(int);
+
+/// Deterministic wave evaluation outcome preserving exact first failure atoms (`StreamEvalOutcome`).
+///
+/// ## Variants
+/// - [#value]: Stage evaluated cleanly without surfacing a failure atom.
+/// - [#failureAtom]: Stage short-circuited on the first deterministic failure atom tag.
+type StreamEvalOutcome = #value(StreamValue) | #failureAtom(int);
+
+/// Runtime instrumentation counters collected during wave evaluation (`StreamEvalStats`).
+///
+/// ## Fields
+/// - [intermediate_batches_allocated]: Batch allocations performed by non-fused stages.
+/// - [arrangements_built]: Indexed `Arrangement` stage evaluations executed.
+/// - [distinct_ops_executed]: Explicit `Distinct` stage evaluations executed.
+/// - [zero_alloc_fused_folds]: Zero-allocation fused `map`/`where`/`fold` executions performed.
+struct StreamEvalStats {
+  intermediate_batches_allocated: int,
+  arrangements_built: int,
+  distinct_ops_executed: int,
+  zero_alloc_fused_folds: int,
+}
+
+/// Returns zeroed [StreamEvalStats].
+///
+/// ## Returns
+/// [StreamEvalStats] with all counters set to `0`.
+stream_eval_stats_default() -> StreamEvalStats = StreamEvalStats(
+  intermediate_batches_allocated: 0,
+  arrangements_built: 0,
+  distinct_ops_executed: 0,
+  zero_alloc_fused_folds: 0,
+);
+
+/// Errors reported by `StreamPlanExecutor` and `verify_stream_fuse_parity` (`StreamEvalError`).
+///
+/// ## Variants
+/// - [#invalidPlan]: Supplied `StreamPlan` failed structural validation.
+/// - [#expectedBatchInput]: Stage `stage` received a scalar where a Z-set batch was required.
+/// - [#parityMismatch]: Before and after plans diverged at `(wave, output_index)`.
+type StreamEvalError = #invalidPlan(StreamIrError) | #expectedBatchInput(int) | #parityMismatch(int, int);
+
+/// Parity report returned by `verify_stream_fuse_parity` (`StreamParityReport`).
+///
+/// ## Fields
+/// - [waves_verified]: Number of waves checked with bit-exact parity.
+/// - [final_outputs]: Final wave output outcomes (identical between `before` and `after`).
+/// - [before_stats]: Execution counters on the unoptimized `before` plan.
+/// - [after_stats]: Execution counters on the optimized `after` plan.
+struct StreamParityReport {
+  waves_verified: int,
+  final_outputs: [StreamEvalOutcome],
+  before_stats: StreamEvalStats,
+  after_stats: StreamEvalStats,
+}
+
+/// Returns an empty canonical Z-set batch outcome `#value(#batch([]))`.
+///
+/// ## Returns
+/// Empty batch [StreamEvalOutcome].
+empty_batch_outcome() -> StreamEvalOutcome = #value(#batch([]));
+
+/// Compares two [StreamRow] batches for element-by-element equality.
+///
+/// ## Params
+/// - [a]: First batch.
+/// - [b]: Second batch.
+///
+/// ## Returns
+/// `true` iff both batches have identical length and identical rows at every index.
+stream_batch_eq(a: [StreamRow], b: [StreamRow]) -> bool = if a.len != b.len { false } else {
+  def_r = empty_stream_row();
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    ra = a[i] else #outOfBounds -> def_r;
+    rb = b[i] else #outOfBounds -> def_r;
+    if !stream_row_eq(ra, rb) {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Compares two [StreamEvalOutcome] values for bit-exact equality.
+///
+/// ## Params
+/// - [a]: First outcome.
+/// - [b]: Second outcome.
+///
+/// ## Returns
+/// `true` iff both outcomes match identically.
+eval_outcome_eq(a: StreamEvalOutcome, b: StreamEvalOutcome) -> bool = match a {
+  #failureAtom(t1) -> match b { #failureAtom(t2) -> t1 == t2, _ -> false },
+  #value(v1) -> match b {
+    #value(v2) -> match v1 {
+      #scalar(s1) -> match v2 { #scalar(s2) -> s1 == s2, _ -> false },
+      #batch(b1) -> match v2 { #batch(b2) -> stream_batch_eq(b1, b2), _ -> false },
+    },
+    _ -> false,
+  },
+};
+
+/// Checked signed 64-bit addition returning `#overflow` outside `[I64_MIN, I64_MAX]`.
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Exact sum `a + b` or `#overflow`.
+checked_add_i64(a: int, b: int) -> int | #overflow {
+  s = a + b;
+  if s < I64_MIN || s > I64_MAX then #overflow else s
+}
+
+/// Checked signed 64-bit multiplication returning `#overflow` outside `[I64_MIN, I64_MAX]`.
+///
+/// ## Params
+/// - [a]: Left factor.
+/// - [b]: Right factor.
+///
+/// ## Returns
+/// Exact product `a * b` or `#overflow`.
+checked_mul_i64(a: int, b: int) -> int | #overflow {
+  p = a * b;
+  if p < I64_MIN || p > I64_MAX then #overflow else p
+}
+
+/// Checked signed 64-bit negation returning `#overflow` on `i64::MIN`.
+///
+/// ## Params
+/// - [a]: Signed 64-bit integer.
+///
+/// ## Returns
+/// `-a` or `#overflow`.
+checked_neg_i64(a: int) -> int | #overflow = if a == I64_MIN then #overflow else -a;
+
+/// Checked signed 64-bit truncating division matching Rust `i64::checked_div`.
+///
+/// ## Params
+/// - [a]: Signed 64-bit dividend.
+/// - [d]: Signed 64-bit divisor.
+///
+/// ## Returns
+/// Truncated quotient `a / d`, or `#overflow` on `d == 0` or `i64::MIN / -1`.
+checked_div_i64(a: int, d: int) -> int | #overflow {
+  if d == 0 || a == I64_MIN && d == -1 { #overflow } else if d == I64_MIN {
+    if a == I64_MIN then 1 else 0
+  } else {
+    abs_d = if d < 0 then -d else d;
+    neg = a < 0 != d < 0;
+    // Compute exact magnitude quotient using positive-divisor Euclidean `div`.
+    abs_a = if a < 0 then -a else a;
+    // `abs_d >= 1` here (the `d == 0` case returned above), so the handler never runs.
+    q = abs_a div abs_d else #divByZero -> 0;
+    if neg then -q else q
+  }
+}
+
+/// Exact signed 64-bit Euclidean remainder matching Rust `i64::rem_euclid`.
+///
+/// ## Params
+/// - [a]: Signed 64-bit dividend.
+/// - [m]: Signed 64-bit divisor.
+///
+/// ## Returns
+/// Remainder in `0..|m|`, or `#overflow` on `m == 0` or `(i64::MIN, -1)`.
+rem_euclid_i64(a: int, m: int) -> int | #overflow {
+  if m == 0 || a == I64_MIN && m == -1 { #overflow } else if m == I64_MIN {
+    if a >= 0 then a else a - I64_MIN
+  } else {
+    abs_m = if m < 0 then -m else m;
+    // `abs_m >= 1` here (the `m == 0` case returned above), so the handler never runs.
+    a mod abs_m else #divByZero -> 0
+  }
+}
+
+/// Saturating signed 64-bit addition clamped to `[i64::MIN, i64::MAX]`.
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Clamped sum.
+sat_add_i64(a: int, b: int) -> int {
+  s = a + b;
+  if s > I64_MAX { I64_MAX } else if s < I64_MIN { I64_MIN } else { s }
+}
+
+/// Saturating signed 64-bit subtraction clamped to `[i64::MIN, i64::MAX]`.
+///
+/// ## Params
+/// - [a]: Minuend.
+/// - [b]: Subtrahend.
+///
+/// ## Returns
+/// Clamped difference.
+sat_sub_i64(a: int, b: int) -> int {
+  s = a - b;
+  if s > I64_MAX { I64_MAX } else if s < I64_MIN { I64_MIN } else { s }
+}
+
+/// Saturating signed 64-bit multiplication clamped to `[i64::MIN, i64::MAX]`.
+///
+/// ## Params
+/// - [a]: Left factor.
+/// - [b]: Right factor.
+///
+/// ## Returns
+/// Clamped product.
+sat_mul_i64(a: int, b: int) -> int = match checked_mul_i64(a, b) {
+  #overflow -> if a < 0 != b < 0 then I64_MIN else I64_MAX,
+  v -> v,
+};
+
+/// Sorts [rows] ascending by `(key, val)` via iterative $O(n \log n)$ merge sort.
+///
+/// ## Params
+/// - [rows]: Unsorted [StreamRow] array.
+///
+/// ## Returns
+/// Sorted copy of [rows].
+local sort_stream_rows(rows: [StreamRow]) -> [StreamRow] {
+  def_r = empty_stream_row();
+  n = rows.len;
+  if n <= 1 { rows } else {
+    loop {
+      initial w = 1;
+      initial .cur = rows;
+      while w < n;
+      cur' = loop {
+        initial pos = 0;
+        initial .out: [StreamRow] = [];
+        while pos < n;
+        mid = min(pos + w, n);
+        hi = min(pos + w * 2, n);
+        out' = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .m = out;
+          while l < mid || r < hi;
+          rl = cur[l] else #outOfBounds -> def_r;
+          rr = cur[r] else #outOfBounds -> def_r;
+          if r >= hi || l < mid && stream_row_cmp_kv(rl, rr) <= 0 {
+            m' = m.push(rl);
+            l' = l + 1;
+          } else {
+            m' = m.push(rr);
+            r' = r + 1;
+          };
+        }.m;
+        pos' = hi;
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Consolidates arbitrary [rows] into canonical Z-set normal form sorted by `(key, val)`, dropping
+/// zero-weight cancellations and reporting `#failAtom(overflow_atom)` on `i64` overflow.
+///
+/// ## Params
+/// - [rows]: Raw input [StreamRow] array.
+/// - [overflow_atom]: Failure atom tag emitted on signed 64-bit weight overflow.
+///
+/// ## Returns
+/// `#okBatch([StreamRow])` in canonical normal form, or `#failAtom(overflow_atom)`.
+canonicalize_rows(rows: [StreamRow], overflow_atom: int) -> #okBatch([StreamRow]) | #failAtom(int) {
+  def_r = empty_stream_row();
+  nz = loop i {
+    initial .out: [StreamRow] = [];
+    while i < rows.len;
+    r = rows[i] else #outOfBounds -> def_r;
+    if r.weight != 0 {
+      out' = out.push(r);
+    };
+  }.out;
+  if nz.len <= 1 { #okBatch(nz) } else {
+    sorted = sort_stream_rows(nz);
+    mn = I64_MIN;
+    mx = I64_MAX;
+    // Collapse contiguous runs of equal `(key, val)` using exact sum before `i64` range check.
+    merged = loop {
+      initial read = 0;
+      initial .out: [StreamRow] = [];
+      initial .ovf = false;
+      while read < sorted.len && !ovf;
+      head = sorted[read] else #outOfBounds -> def_r;
+      run = loop {
+        initial .r = read + 1;
+        initial .sum = head.weight;
+        while r < sorted.len
+          && (sorted[r] else #outOfBounds -> def_r).key == head.key
+          && (sorted[r] else #outOfBounds -> def_r).val == head.val;
+        sum' = sum + (sorted[r] else #outOfBounds -> def_r).weight;
+        r' = r + 1;
+      };
+      if run.sum < mn || run.sum > mx {
+        ovf' = true;
+      } else {
+        if run.sum != 0 {
+          out' = out.push(StreamRow(key: head.key, val: head.val, weight: run.sum));
+        };
+        read' = run.r;
+      };
+    };
+    if merged.ovf then #failAtom(overflow_atom) else #okBatch(merged.out)
+  }
+}

@@ -1,0 +1,269 @@
+//! Cross-unit overload shim synthesis and declaration-level linker edit helpers.
+//!
+//! Mirrors: crates/zed-driver/src/unit_link_shims.rs byte-for-byte in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.s2_core.text.{str_find_byte_from};
+
+import driver.unit_link_map.{AppliedRun};
+
+import driver.workspace_fs.{find_ident_offset};
+
+import resolve.deps.sort.{sort_dedup_ints};
+
+import resolve.deps.text.{int_to_str, str_slice_bytes, str_strip_prefix, str_trim};
+
+import span.types.{Span, file_id_synthetic};
+
+import zir.arr.{get_int};
+
+/// Registered cross-unit overload shim group `(shim_name, sorted_def_ids)`.
+///
+/// ## Fields
+/// - [shim_name]: Generated collision-free `__zed_ov<idx>_<orig_name>`.
+/// - [candidates]: Sorted deduplicated candidate `DefId` integers.
+struct OverloadShimGroup { shim_name: Utf8String, candidates: [int] }
+
+/// Registry of cross-unit merged overload sets requiring thin forwarding shims (`OverloadShimRegistry`).
+///
+/// ## Fields
+/// - [by_key]: Lookup map `canonical_key -> shim_name`.
+/// - [groups]: Ordered registered [OverloadShimGroup]s.
+struct OverloadShimRegistry { by_key: Map(Utf8String, Utf8String), groups: [OverloadShimGroup] }
+
+/// Creates an empty [OverloadShimRegistry].
+///
+/// ## Returns
+/// Empty [OverloadShimRegistry].
+overload_shim_registry_new() -> OverloadShimRegistry = OverloadShimRegistry(by_key: Map(), groups: []);
+
+/// Builds canonical comma-separated sorted key string for a candidate `DefId` list.
+local candidates_key(sorted: [int]) -> Utf8String = loop i {
+  initial .acc = "";
+  while i < sorted.len;
+  s = int_to_str(get_int(sorted, i, 0));
+  acc' = if i == 0 then s else acc ++ "," ++ s;
+}.acc;
+
+/// Registers or reuses a collision-free overload group name `__zed_ov<idx>_<orig_name>` (`intern`).
+///
+/// ## Params
+/// - [reg]: Current [OverloadShimRegistry].
+/// - [orig_name]: Original unmangled function name.
+/// - [candidates]: Candidate `DefId` integers.
+/// - [used_names]: Set of already-taken `__zed_*` names.
+///
+/// ## Returns
+/// `(updated_registry, updated_used_names, shim_name)`.
+overload_shim_intern(
+  reg: OverloadShimRegistry,
+  orig_name: Utf8String,
+  candidates: [int],
+  used_names: Set(Utf8String),
+) -> (OverloadShimRegistry, Set(Utf8String), Utf8String) {
+  sorted = sort_dedup_ints(candidates);
+  key = candidates_key(sorted);
+  match reg.by_key.get(key) {
+    #notFound -> {
+      found = loop {
+        initial idx = reg.groups.len;
+        initial .cand = "";
+        initial done = false;
+        while !done;
+        c = "__zed_ov" ++ int_to_str(idx) ++ "_" ++ orig_name;
+        if !used_names.contains(c) {
+          cand' = c;
+          done' = true;
+        } else {
+          idx' = idx + 1;
+        };
+      }.cand;
+      next_reg = OverloadShimRegistry(
+        by_key: reg.by_key.set(key, found),
+        groups: reg.groups.push(OverloadShimGroup(shim_name: found, candidates: sorted)),
+      );
+      (next_reg, used_names.insert(found), found)
+    },
+    existing -> (reg, used_names, existing),
+  }
+}
+
+/// Maps an original source byte position [pos] through sorted [runs] into rewritten coordinates (`O(log R)`).
+///
+/// Mirrors `crates/zed-driver/src/unit_link_shims.rs::map_orig_to_out` 1-to-1.
+///
+/// ## Params
+/// - [runs]: Sorted [AppliedRun] array.
+/// - [pos]: Original byte offset.
+/// - [is_end]: `true` when mapping an exclusive end offset.
+///
+/// ## Returns
+/// `#some(out_pos)` or `#none`.
+map_orig_to_out(runs: [AppliedRun], pos: int, is_end: bool) -> #none | #some(int) {
+  idx = loop {
+    initial .lo = 0;
+    initial hi = runs.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    oe = match runs[mid] { #outOfBounds -> 0, r -> r.orig_end };
+    adv = if is_end then oe < pos else oe <= pos;
+    if adv {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  match runs[idx] {
+    #outOfBounds -> #none,
+    r -> if !is_end && pos >= r.orig_start && pos < r.orig_end {
+      #some(if r.is_edit then r.out_start else r.out_start + (pos - r.orig_start))
+    } else if is_end && pos > r.orig_start && pos <= r.orig_end {
+      #some(if r.is_edit then r.out_end else r.out_start + (pos - r.orig_start))
+    } else { #none },
+  }
+}
+
+/// Slices [rewritten] across original [sp] mapped via [runs], trimming whitespace (`slice_mapped`).
+///
+/// ## Params
+/// - [rewritten]: Rewritten unit source text.
+/// - [runs]: Tracked [AppliedRun] array.
+/// - [sp]: Original [Span].
+///
+/// ## Returns
+/// Trimmed mapped slice or `#none`.
+slice_mapped(rewritten: Utf8String, runs: [AppliedRun], sp: Span) -> Utf8String | #none {
+  if sp.file.raw == file_id_synthetic().raw { #none } else {
+    match map_orig_to_out(runs, sp.start.raw, false) {
+      #none -> #none,
+      #some(s) -> match map_orig_to_out(runs, sp.end.raw, true) {
+        #none -> #none,
+        #some(e) -> if s >= 0 && s <= e && e <= rewritten.byte_len {
+          str_trim(str_slice_bytes(rewritten, s, e))
+        } else { #none },
+      },
+    }
+  }
+}
+
+/// Extracts the rewritten method receiver type name from [header_slice] (`slice_method_receiver`).
+///
+/// ## Params
+/// - [header_slice]: Mapped method header text containing `<recv>.<meth>...`.
+/// - [orig_recv]: Original receiver identifier fallback.
+///
+/// ## Returns
+/// Rewritten receiver name or `#none` when no `.` exists.
+slice_method_receiver(header_slice: Utf8String, orig_recv: Utf8String) -> Utf8String | #none {
+  dot = str_find_byte_from(header_slice, 0, 46);
+  if dot < 0 { #none } else {
+    prefix = str_trim(str_slice_bytes(header_slice, 0, dot));
+    recv = str_trim(match str_strip_prefix(prefix, "local ") { #none -> prefix, r -> r });
+    if recv.byte_len == 0 then orig_recv else recv
+  }
+}
+
+/// Finds the byte end offset of `<orig_recv>.<orig_meth>` inside method header [slice].
+///
+/// Mirrors `crates/zed-driver/src/unit_link_shims.rs::find_method_header_end` byte-for-byte.
+///
+/// ## Params
+/// - [slice]: Source slice starting at the method declaration.
+/// - [orig_recv]: Original receiver identifier.
+/// - [orig_meth]: Original method name.
+///
+/// ## Returns
+/// `#some(end_offset)` relative to [slice], or `#none`.
+find_method_header_end(slice: Utf8String, orig_recv: Utf8String, orig_meth: Utf8String) -> #none
+  | #some(int) = match find_ident_offset(slice, orig_recv) {
+  #none -> #none,
+  #some(rpos) -> {
+    after_r = rpos + orig_recv.byte_len;
+    dot = str_find_byte_from(slice, after_r, 46);
+    if dot < 0 { #none } else {
+      after_dot = dot + 1;
+      tail = str_slice_bytes(slice, after_dot, slice.byte_len);
+      match find_ident_offset(tail, orig_meth) {
+        #none -> #none,
+        #some(mpos) -> #some(after_dot + mpos + orig_meth.byte_len),
+      }
+    }
+  },
+};
+
+/// Finds `(path_start, path_end)` byte span of the target path inside a struct `import path[(args)]` field.
+///
+/// Mirrors `crates/zed-driver/src/unit_link_shims.rs::find_struct_import_span` byte-for-byte.
+///
+/// ## Params
+/// - [source]: Full source text.
+/// - [sp]: Span covering the `import ...` struct field.
+/// - [has_args]: `true` when type arguments `(...)` follow the path.
+///
+/// ## Returns
+/// `#some((path_start, path_end))` or `#none`.
+find_struct_import_span(source: Utf8String, sp: Span, has_args: bool) -> #none | #some((int, int)) {
+  s = sp.start.raw;
+  e = sp.end.raw;
+  if s < 0 || e < s || e > source.byte_len { #none } else {
+    slice = str_slice_bytes(source, s, e);
+    match str_strip_prefix(slice, "import") {
+      #none -> #none,
+      after_kw -> {
+        ws_len = after_kw.byte_len - str_trim(after_kw).byte_len;
+        pstart = s + 6 + ws_len;
+        pend = if has_args {
+          rel_p = str_find_byte_from(slice, pstart - s, 40);
+          if rel_p >= 0 then s + rel_p else e
+        } else { e };
+        #some((pstart, pend))
+      },
+    }
+  }
+}
+
+/// Renders one forwarding overload shim line for either a plain function or a method.
+///
+/// ## Params
+/// - [shim_name]: Generated overload group name.
+/// - [target_name]: Mangled callee function or method name.
+/// - [params_text]: Formatted parameter list text.
+/// - [ret_text]: Optional return type annotation (e.g. `" -> int"` or `""`).
+/// - [forward_args]: Comma-separated forwarded parameter names.
+/// - [recv_ty]: Optional receiver type name for method shims (`#none` for plain functions).
+///
+/// ## Returns
+/// Single-line forwarding shim declaration.
+render_forwarding_shim_line(
+  shim_name: Utf8String,
+  target_name: Utf8String,
+  params_text: Utf8String,
+  ret_text: Utf8String,
+  forward_args: Utf8String,
+  recv_ty: Utf8String | #none,
+) -> Utf8String = match recv_ty {
+  #none -> shim_name
+    ++ "("
+    ++ params_text
+    ++ ")"
+    ++ ret_text
+    ++ " = "
+    ++ target_name
+    ++ "("
+    ++ forward_args
+    ++ ");",
+  rt -> {
+    sep = if params_text.byte_len == 0 then "" else ", ";
+    shim_name
+      ++ "(__zed_recv: "
+      ++ rt
+      ++ sep
+      ++ params_text
+      ++ ")"
+      ++ ret_text
+      ++ " = __zed_recv."
+      ++ target_name
+      ++ "("
+      ++ forward_args
+      ++ ");"
+  },
+};

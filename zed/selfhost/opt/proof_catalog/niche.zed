@@ -1,0 +1,126 @@
+//! Fail-closed safe domain and pointer niche unboxing classifier.
+//!
+//! Mirrors: crates/zed-opt/src/proof_catalog/niche.rs (`R7-00/zed-trivial-proofs`, `design/05-01 §3.1`),
+//! delegating directly to live `zir.niche.classify_canonical_niche` so optimizer proof unlocking and codegen
+//! ABI lowering share one authoritative classifier.
+//!
+//! Invariants: classification is delegated to `classify_canonical_niche` with the same two context flags as
+//! Rust, so the optimizer and codegen always choose the same representation; any input the classifier cannot
+//! prove safe gets the 16-byte `#standardWord` fallback; [niche_kind_tag] is a bijection between the six
+//! variants and the tags `1..=6`. Complexity: $O(|t|)$ in the size of the classified type.
+
+import num.float.{CANON_F64_NAN_BITS};
+
+import zir.facts.{OptDomainSummary, ZirType};
+
+import zir.niche.{CanonicalNicheContext, CanonicalNicheKind, classify_canonical_niche, max_niched_ptr_atoms};
+
+/// Maximum bare-atom count packable into low alignment bits + null of an 8-byte pointer (`7`).
+niche_max_ptr_atoms() -> int = max_niched_ptr_atoms();
+
+/// Canonical quiet NaN bit pattern used to encode `#atom` in `#nichedF64`.
+niche_canon_f64_nan_bits() -> int = CANON_F64_NAN_BITS;
+
+/// Compiler-derived internal Low-ZIR / register representation for a ZIR value.
+///
+/// ## Variants
+/// - [#nichedI64]: `int[0..=i64::MAX] | #a_1 | ... | #a_k` packed into one `I64` register (carries `k`).
+/// - [#nichedPtr]: `HeapRc | #a_1 | ... | #a_k` (`1 <= k <= 7`) packed into one pointer register.
+/// - [#nichedF64]: `f64[nonNaN] | #atom` packed into one `F64` register via canonical qNaN.
+/// - [#unboxedSingleton]: Sole-constructor single-payload wrapper `#tag(T)` erased to bare `T`.
+/// - [#unboxedScalar]: Direct unboxed immediate scalar or pure bare-atom union requiring zero RC.
+/// - [#standardWord]: Fail-closed 16-byte `(tag, payload)` runtime `Word` fallback.
+type NicheKind = #nichedI64(int)
+  | #nichedPtr(int)
+  | #nichedF64
+  | #unboxedSingleton
+  | #unboxedScalar
+  | #standardWord;
+
+/// Returns the stable canonical byte tag (`1..=6`) for [kind].
+///
+/// ## Params
+/// - [kind]: Target [NicheKind].
+///
+/// ## Returns
+/// Canonical byte tag in `1..=6`.
+niche_kind_tag(kind: NicheKind) -> int[1..=6] = match kind {
+  #nichedI64(_) -> 1,
+  #nichedPtr(_) -> 2,
+  #nichedF64 -> 3,
+  #unboxedSingleton -> 4,
+  #unboxedScalar -> 5,
+  #standardWord -> 6,
+};
+
+/// Side-channel static proof flags accompanying `(ZirType, OptDomainSummary)` for niche classification.
+///
+/// ## Fields
+/// - [non_nan_proved]: `true` iff `zed-domains` statically proved NaN is excluded (`f64[nonNaN]`).
+/// - [sole_singleton_wrapper]: `true` iff type is a sole-constructor single-payload `#tag(T)`.
+struct NicheContext { non_nan_proved: bool, sole_singleton_wrapper: bool }
+
+/// Returns the default fail-closed [NicheContext] (both proof flags `false`).
+niche_context_default() -> NicheContext = NicheContext(non_nan_proved: false, sole_singleton_wrapper: false);
+
+/// Deterministic niche lowering plan produced by [classify_niche_unboxing].
+///
+/// ## Fields
+/// - [kind]: selected internal [NicheKind].
+/// - [register_bytes]: internal SSA register width (`8` for niched/scalar, `16` for `Word`).
+/// - [tag_bits_eliminated]: `true` when external tag bits or heap wrappers are eliminated.
+/// - [skips_rc_on_sentinels]: `true` when bare-atom sentinels require zero RC ops.
+/// - [abi_boundary_materializes_word]: normative ABI invariant (always `true`).
+struct NichePlan {
+  kind: NicheKind,
+  register_bytes: int,
+  tag_bits_eliminated: bool,
+  skips_rc_on_sentinels: bool,
+  abi_boundary_materializes_word: bool,
+}
+
+/// Maps a live `CanonicalNicheKind` into an optimizer [NicheKind].
+///
+/// ## Params
+/// - [kind]: canonical `CanonicalNicheKind` from `zir.niche`.
+///
+/// ## Returns
+/// Matching [NicheKind].
+local from_canonical_kind(kind: CanonicalNicheKind) -> NicheKind = match kind {
+  #nichedI64(bare_atom_count) -> #nichedI64(bare_atom_count),
+  #nichedPtr(bare_atom_count) -> #nichedPtr(bare_atom_count),
+  #nichedF64 -> #nichedF64,
+  #unboxedSingleton -> #unboxedSingleton,
+  #unboxedScalar -> #unboxedScalar,
+  #standardWord -> #standardWord,
+};
+
+/// Strictly deterministic, fail-closed safe niche classifier over `(ty, domain, ctx)`.
+///
+/// Delegates to live `classify_canonical_niche` (`design/05-01 §3.1`).
+///
+/// ## Params
+/// - [ty]: live `ZirType`.
+/// - [domain]: optional `DomainSummary` (`OptDomainSummary`).
+/// - [ctx]: side-channel [NicheContext] proof flags.
+///
+/// ## Returns
+/// Deterministic [NichePlan].
+classify_niche_unboxing(ty: ZirType, domain: OptDomainSummary, ctx: NicheContext) -> NichePlan {
+  canonical = classify_canonical_niche(
+    ty,
+    domain,
+    CanonicalNicheContext(
+      non_nan_proved: ctx.non_nan_proved,
+      sole_singleton_wrapper: ctx.sole_singleton_wrapper,
+      singleton_wrapper_tag: 0,
+    ),
+  );
+  NichePlan(
+    kind: from_canonical_kind(canonical.kind),
+    register_bytes: canonical.register_bytes,
+    tag_bits_eliminated: canonical.tag_bits_eliminated,
+    skips_rc_on_sentinels: canonical.skips_rc_on_sentinels,
+    abi_boundary_materializes_word: canonical.abi_boundary_materializes_word,
+  )
+}

@@ -1,0 +1,69 @@
+//! Rolling cryptographic transcript builder for `StreamFuseCert` ($O(1)$ per step).
+//!
+//! Mirrors: crates/zed-opt/src/stream_fuse_cert.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Each [cert_builder_push] commits `(running_chain, kind)` via `compute_stream_fuse_step_digest` in $O(1)$
+//!   time.
+//! - [cert_builder_finish] seals the complete body with `compute_stream_fuse_cert_digest`.
+
+import hash.digest.{Digest, digest_zero};
+
+import verify.stream_fuse_check_codec.{compute_stream_fuse_cert_digest, compute_stream_fuse_step_digest};
+
+import verify.stream_fuse_check_types.{StreamFuseCert, StreamFuseStep, StreamFuseStepKind};
+
+/// Incrementally builds a cryptographically chained `StreamFuseCert` (`StreamFuseCertBuilder`).
+///
+/// ## Fields
+/// - [before_digest]: Structural BLAKE3 digest of the unoptimized input plan.
+/// - [running_chain]: Rolling step-chain digest after all pushed steps so far.
+/// - [steps]: Ordered `StreamFuseStep` transcript accumulated across Phases 1..=4.
+struct StreamFuseCertBuilder { before_digest: Digest, running_chain: Digest, steps: [StreamFuseStep] }
+
+/// Initializes an empty [StreamFuseCertBuilder] anchored at [before_digest].
+///
+/// ## Params
+/// - [before_digest]: Structural BLAKE3 digest of the input `StreamPlan`.
+///
+/// ## Returns
+/// Fresh [StreamFuseCertBuilder] with `running_chain = before_digest` and zero steps.
+cert_builder_new(before_digest: Digest) -> StreamFuseCertBuilder = StreamFuseCertBuilder(
+  before_digest:,
+  running_chain: before_digest,
+  steps: [],
+);
+
+/// Appends one transformation witness [kind] to [builder], advancing its rolling chain digest.
+///
+/// ## Params
+/// - [builder]: Current [StreamFuseCertBuilder].
+/// - [kind]: Typed `StreamFuseStepKind` witness for the applied rewrite.
+///
+/// ## Returns
+/// Updated [StreamFuseCertBuilder] with the chained step appended.
+cert_builder_push(builder: StreamFuseCertBuilder, kind: StreamFuseStepKind) -> StreamFuseCertBuilder {
+  before_chain = builder.running_chain;
+  after_chain = compute_stream_fuse_step_digest(before_chain, kind);
+  step = StreamFuseStep(kind:, before_chain_digest: before_chain, after_chain_digest: after_chain);
+  builder with { running_chain = after_chain, steps = builder.steps.push(step) }
+}
+
+/// Finalizes [builder] against [after_digest] and computes the canonical `cert_digest`.
+///
+/// ## Params
+/// - [builder]: Completed [StreamFuseCertBuilder].
+/// - [after_digest]: Structural BLAKE3 digest of the optimized output `StreamPlan`.
+///
+/// ## Returns
+/// Sealed `StreamFuseCert` ready for independent verification.
+cert_builder_finish(builder: StreamFuseCertBuilder, after_digest: Digest) -> StreamFuseCert {
+  unsealed = StreamFuseCert(
+    before_digest: builder.before_digest,
+    after_digest:,
+    final_chain_digest: builder.running_chain,
+    steps: builder.steps,
+    cert_digest: digest_zero(),
+  );
+  unsealed with { cert_digest = compute_stream_fuse_cert_digest(unsealed) }
+}

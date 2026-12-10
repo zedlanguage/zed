@@ -1,0 +1,219 @@
+//! Canonical binary wire framing (`"ZRPC"`) with pre-alloc bounds, monotonic nonces, and BLAKE3 checksums.
+//!
+//! Mirrors: crates/zed-driver/src/rpc_split/frame.rs byte-for-byte in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.rpc_split.types.{
+  RpcSplitError,
+  RpcWireSchemaDigest,
+  dom_rpc_frame_wire,
+  rpc_wire_digest_from_bytes,
+};
+
+import driver.s2_core.text.{be_bytes_to_uint, bytes_list_eq, str_to_byte_list, uint_to_be_bytes};
+
+import hash.hasher.{hasher_with_domain};
+
+import resolve.deps.text.{int_to_str};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.bytes.{byte_list_to_str};
+
+/// Wire framing protocol version (`2`, includes monotonic 64-bit replay-protection nonce).
+///
+/// ## Returns
+/// `2`.
+rpc_wire_version() -> int = 2;
+
+/// Global hard upper bound on RPC wire frame payload bytes (`16 MiB = 16777216`).
+///
+/// ## Returns
+/// `16777216`.
+max_rpc_wire_frame_bytes() -> int = 16777216;
+
+/// Fixed byte length of the wire frame header (`52`).
+///
+/// ## Returns
+/// `52`.
+rpc_wire_header_bytes() -> int = 52;
+
+/// Fixed byte length of trailing BLAKE3-256 frame integrity checksum (`32`).
+local rpc_wire_checksum_bytes() -> int = 32;
+
+/// Direction/role tag carried by each [RpcWireFrame].
+///
+/// ## Variants
+/// - [#rfRequest]: Client-to-Server request frame (`1`).
+/// - [#rfResponse]: Server-to-Client normal response frame (`2`).
+/// - [#rfError]: Server-to-Client typed error frame (`3`).
+type RpcFrameKind = #rfRequest | #rfResponse | #rfError;
+
+/// Decodes a wire discriminant byte fail-closed (`1..=3`).
+///
+/// ## Params
+/// - [tag]: Wire tag byte.
+///
+/// ## Returns
+/// Matching [RpcFrameKind] or `#none`.
+rpc_frame_kind_from_tag(tag: int) -> RpcFrameKind | #none = if tag == 1 { #rfRequest } else if tag == 2 {
+  #rfResponse
+} else if tag == 3 { #rfError } else { #none };
+
+/// Returns the canonical wire discriminant byte (`1`, `2`, or `3`) for [kind].
+///
+/// ## Params
+/// - [kind]: Frame kind.
+///
+/// ## Returns
+/// Wire discriminant byte.
+rpc_frame_kind_tag(kind: RpcFrameKind) -> int = match kind {
+  #rfRequest -> 1,
+  #rfResponse -> 2,
+  #rfError -> 3,
+};
+
+/// Framed RPC message transferred across a process/network boundary (`RpcWireFrame`).
+///
+/// ## Fields
+/// - [kind]: Message direction/role.
+/// - [nonce]: Strictly monotonic per-session replay-protection nonce (`>= 1`).
+/// - [schema_digest]: Pinned 32-byte wire schema digest.
+/// - [route_id]: UTF-8 canonical route identifier.
+/// - [payload]: Bijective grammar-encoded request or response payload bytes (`0..=255`).
+struct RpcWireFrame {
+  kind: RpcFrameKind,
+  nonce: int,
+  schema_digest: RpcWireSchemaDigest,
+  route_id: Utf8String,
+  payload: [int],
+}
+
+/// Computes the 32-byte trailing BLAKE3-256 checksum over frame body bytes (`dom_rpc_frame_wire`).
+local compute_frame_checksum(body: [int]) -> [int] = hasher_with_domain(dom_rpc_frame_wire()).write_bytes(
+  body,
+).finish.as_bytes;
+
+/// Encodes [frame] into canonical big-endian framed wire bytes with monotonic nonce and BLAKE3 checksum.
+///
+/// Mirrors `crates/zed-driver/src/rpc_split/frame.rs::encode_wire_frame` byte-for-byte.
+///
+/// ## Params
+/// - [frame]: [RpcWireFrame] to encode.
+///
+/// ## Returns
+/// `#ok([int])` byte array (`0..=255`) or `#err(RpcSplitError)`.
+encode_wire_frame(frame: RpcWireFrame) -> #ok([int]) | #err(RpcSplitError) {
+  if frame.route_id.byte_len == 0 { #err(#rpcFrameMalformed("wire frame route_id must not be empty")) } else {
+    route_bytes = str_to_byte_list(frame.route_id);
+    if route_bytes.len > 65535 || frame.payload.len > max_rpc_wire_frame_bytes() {
+      #err(#rpcFrameMalformed("wire frame route_id or payload exceeds protocol length limit"))
+    } else {
+      body = [90, 82, 80, 67, rpc_wire_version(), rpc_frame_kind_tag(frame.kind)]
+        .concat(uint_to_be_bytes(route_bytes.len, 2))
+        .concat(uint_to_be_bytes(frame.payload.len, 4))
+        .concat(uint_to_be_bytes(frame.nonce, 8))
+        .concat(frame.schema_digest.digest.as_bytes)
+        .concat(route_bytes)
+        .concat(frame.payload);
+      checksum = compute_frame_checksum(body);
+      #ok(body.concat(checksum))
+    }
+  }
+}
+
+/// Decodes and integrity-checks a framed RPC wire buffer fail-closed, enforcing the minimum of
+/// [max_payload_bytes] and `max_rpc_wire_frame_bytes()` BEFORE slicing payload bytes.
+///
+/// Mirrors `crates/zed-driver/src/rpc_split/frame.rs::decode_wire_frame_bounded` byte-for-byte.
+///
+/// ## Params
+/// - [bs]: Wire frame bytes (`0..=255`).
+/// - [max_payload_bytes]: Caller payload upper bound.
+///
+/// ## Returns
+/// `#ok(RpcWireFrame)` or `#err(RpcSplitError)`.
+decode_wire_frame_bounded(bs: [int], max_payload_bytes: int) -> #ok(RpcWireFrame) | #err(RpcSplitError) {
+  min_len = rpc_wire_header_bytes() + rpc_wire_checksum_bytes();
+  if bs.len < min_len {
+    #err(
+      #rpcFrameMalformed(
+        "frame length " ++ int_to_str(bs.len) ++ " smaller than minimum " ++ int_to_str(min_len),
+      ),
+    )
+  } else if get_int(bs, 0, 0) != 90
+    || get_int(bs, 1, 0) != 82
+    || get_int(bs, 2, 0) != 80
+    || get_int(bs, 3, 0) != 67 { #err(#rpcFrameMalformed("invalid RPC wire magic prefix")) } else if get_int(
+    bs,
+    4,
+    0,
+  )
+    != rpc_wire_version() {
+    #err(#rpcFrameMalformed("unsupported RPC wire version " ++ int_to_str(get_int(bs, 4, 0))))
+  } else {
+    route_len = be_bytes_to_uint(bs, 6, 2);
+    payload_len = be_bytes_to_uint(bs, 8, 4);
+    eff_max = if max_payload_bytes < max_rpc_wire_frame_bytes() { max_payload_bytes } else {
+      max_rpc_wire_frame_bytes()
+    };
+    if route_len == 0 {
+      #err(#rpcFrameMalformed("wire frame route_id length must be >= 1"))
+    } else if payload_len > eff_max {
+      #err(
+        #rpcFrameMalformed(
+          "wire frame declared payload length "
+            ++ int_to_str(payload_len)
+            ++ " exceeds max_frame_bytes "
+            ++ int_to_str(eff_max),
+        ),
+      )
+    } else {
+      match rpc_frame_kind_from_tag(get_int(bs, 5, 0)) {
+        #none -> #err(#rpcFrameMalformed("invalid RPC frame kind tag " ++ int_to_str(get_int(bs, 5, 0)))),
+        kind -> {
+          body_end = rpc_wire_header_bytes() + route_len + payload_len;
+          expected_total = body_end + rpc_wire_checksum_bytes();
+          if bs.len != expected_total {
+            #err(
+              #rpcFrameMalformed(
+                "wire frame byte length mismatch: expected "
+                  ++ int_to_str(expected_total)
+                  ++ ", got "
+                  ++ int_to_str(bs.len),
+              ),
+            )
+          } else {
+            body = slice_ints(bs, 0, body_end);
+            wire_ck = slice_ints(bs, body_end, expected_total);
+            if !bytes_list_eq(wire_ck, compute_frame_checksum(body)) {
+              #err(#rpcFrameMalformed("wire frame BLAKE3 checksum mismatch"))
+            } else {
+              route_end = rpc_wire_header_bytes() + route_len;
+              match byte_list_to_str(slice_ints(bs, rpc_wire_header_bytes(), route_end)) {
+                #badEncoding -> #err(#rpcFrameMalformed("wire frame route_id is not valid UTF-8")),
+                route_id -> {
+                  nonce = be_bytes_to_uint(bs, 12, 8);
+                  schema_digest = rpc_wire_digest_from_bytes(slice_ints(bs, 20, 52));
+                  payload = slice_ints(bs, route_end, body_end);
+                  #ok(RpcWireFrame(kind:, nonce:, schema_digest:, route_id:, payload:))
+                },
+              }
+            }
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Decodes and integrity-checks a canonical framed RPC wire buffer under the global 16 MiB cap.
+///
+/// ## Params
+/// - [bs]: Wire frame bytes (`0..=255`).
+///
+/// ## Returns
+/// `#ok(RpcWireFrame)` or `#err(RpcSplitError)`.
+decode_wire_frame(bs: [int]) -> #ok(RpcWireFrame) | #err(RpcSplitError) = decode_wire_frame_bounded(
+  bs,
+  max_rpc_wire_frame_bytes(),
+);

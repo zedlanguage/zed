@@ -1,0 +1,243 @@
+//! Per-operand-type lowering, constant lowering, and pure-AC classification for scalar ZIR nodes.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/zir_bridge/lower.rs (`classify_pure_ac_op`, `lower_const_node`,
+//! `lower_prim_node` dispatch, `lower_ieee_float_prim`, `lower_bool_prim`, `is_small_nonneg_const`,
+//! `lower_int_prim`) in pure `SyntaxMode::DotAssign` Zed directly over live `zir.ir_ops.{ConstVal, PrimOp}`.
+//!
+//! Pure binary AC operations (`Add`/`Mul`/`BitAnd`/`BitOr`/`BitXor` on `Int`, and `And`/`Or` on `Bool`) are
+//! classified by [zb_classify_pure_ac_op] and lowered as maximal-tree `AcMulti` nodes in
+//! `opt.egraph.zir_bridge.lower`; all remaining total scalar prims and scalar constants lower here.
+//!
+//! Invariant: any op outside these tables, arity mismatch, mixed operand type, literal/type mismatch, or
+//! partial integer op without its totality condition fails closed with the exact Rust `UnsupportedNode`
+//! detail string.
+//!
+//! Complexity: $O(A)$ per prim for `A` operands (homogeneity scan); classification and op tables are $O(1)$.
+
+import opt.egraph.node.{
+  ENode,
+  eac_add,
+  eac_and,
+  eac_bit_and,
+  eac_bit_or,
+  eac_bit_xor,
+  eac_mul,
+  eac_or,
+  ebop_div,
+  ebop_eq,
+  ebop_ge,
+  ebop_gt,
+  ebop_le,
+  ebop_lt,
+  ebop_mod,
+  ebop_ne,
+  ebop_pow,
+  ebop_shl,
+  ebop_shr,
+  ebop_sub,
+  enode_binary,
+  enode_const_bool,
+  enode_const_f32,
+  enode_const_f64,
+  enode_const_int,
+  enode_const_rat,
+  enode_empty,
+  enode_op,
+  enode_unary,
+  euop_abs,
+  euop_bit_not,
+  euop_neg,
+  euop_not,
+};
+
+import opt.egraph.zir_bridge.types.{
+  ZirBridgeError,
+  tag_ieee_fabs,
+  tag_ieee_fadd,
+  tag_ieee_fdiv,
+  tag_ieee_fmul,
+  tag_ieee_fneg,
+  tag_ieee_fsub,
+  zbe_ok,
+  zbe_unsupported,
+  zty_bool,
+  zty_f32,
+  zty_f64,
+  zty_int,
+  zty_is_float,
+  zty_rat,
+};
+
+import zir.arr.{get_int};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Lowers one live `ConstVal` matching scalar type tag [out_ty] (`lower_const_node` payload match).
+///
+/// ## Params
+/// - [cv]: live `ConstVal` literal.
+/// - [out_ty]: expected output scalar type tag.
+///
+/// ## Returns
+/// Tuple `(enode, is_int, int_val, err)` so callers can record integer constants for totality checks.
+zb_lower_const_val(cv: ConstVal, out_ty: int) -> (ENode, bool, int, ZirBridgeError) {
+  bad = (enode_empty(), false, 0, zbe_unsupported("constant type mismatch or unsupported literal"));
+  match cv {
+    #int(v) -> if out_ty == zty_int() then (enode_const_int(v), true, v, zbe_ok()) else bad,
+    #rat(r) -> if out_ty == zty_rat() then (enode_const_rat(r), false, 0, zbe_ok()) else bad,
+    #f64(f) -> if out_ty == zty_f64() then (enode_const_f64(f), false, 0, zbe_ok()) else bad,
+    #f32(f) -> if out_ty == zty_f32() then (enode_const_f32(f), false, 0, zbe_ok()) else bad,
+    #bool(b) -> if out_ty == zty_bool() then (enode_const_bool(b), false, 0, zbe_ok()) else bad,
+    _ -> bad,
+  }
+}
+
+/// Classifies a pure binary associative-commutative `PrimOp` to its `EAcOp` tag, or `0` otherwise.
+///
+/// Mirrors `lower.rs::classify_pure_ac_op`.
+///
+/// ## Params
+/// - [op]: live `PrimOp`.
+/// - [ta]: left operand scalar type tag.
+/// - [tb]: right operand scalar type tag.
+/// - [out_ty]: output scalar type tag.
+///
+/// ## Returns
+/// `EAcOp` tag (`1..=5`, `8`, `9`), or `0` when not a pure binary AC operation.
+zb_classify_pure_ac_op(op: PrimOp, ta: int, tb: int, out_ty: int) -> int {
+  if ta == zty_int() && tb == zty_int() && out_ty == zty_int() {
+    match op {
+      #add -> eac_add(),
+      #mul -> eac_mul(),
+      #bitAnd -> eac_bit_and(),
+      #bitOr -> eac_bit_or(),
+      #bitXor -> eac_bit_xor(),
+      _ -> 0,
+    }
+  } else if ta == zty_bool() && tb == zty_bool() && out_ty == zty_bool() {
+    match op { #and -> eac_and(), #or -> eac_or(), _ -> 0 }
+  } else { 0 }
+}
+
+/// Lowers `Prim(op)` over bound operand classes [args] of scalar types [tys] (`lower_prim_node` dispatch).
+///
+/// The first operand type selects the IEEE float, Boolean, or integer lowering, matching Rust.
+///
+/// ## Params
+/// - [op]: live `PrimOp`.
+/// - [args]: bound operand `EClassId`s.
+/// - [tys]: operand scalar type tags.
+/// - [out_ty]: output scalar type tag.
+/// - [has_k]: `true` when the second operand is a recorded integer constant (`rhs_const`).
+/// - [k]: recorded integer constant value.
+///
+/// ## Returns
+/// Tuple `(enode, err)`.
+///
+/// ## Fails
+/// `UnsupportedNode` with the exact Rust detail string of the rejecting branch.
+zb_lower_prim_operands(op: PrimOp, args: [int], tys: [int], out_ty: int, has_k: bool, k: int) -> (
+  ENode,
+  ZirBridgeError,
+) {
+  first = get_int(tys, 0, 0);
+  if zty_is_float(first) { lower_ieee_float_prim(op, args, tys, out_ty) } else if first == zty_bool() {
+    lower_bool_prim(op, args, tys, out_ty)
+  } else if first == zty_int() { lower_int_prim(op, args, tys, out_ty, has_k, k) } else {
+    (enode_empty(), zbe_unsupported("unsupported prim operand type"))
+  }
+}
+
+/// Returns `true` iff every tag in [tys] equals [ty].
+local all_ty(tys: [int], ty: int) -> bool = loop i {
+  initial .ok = true;
+  while i < tys.len && ok;
+  ok' = get_int(tys, i, ty - 1) == ty;
+}.ok;
+
+/// Maps a float `PrimOp` and operand count [n] to its IEEE `ENode::Op` tag, or `0` when unsupported.
+local ieee_tag(op: PrimOp, n: int) -> int {
+  if n == 2 {
+    match op {
+      #add -> tag_ieee_fadd(),
+      #sub -> tag_ieee_fsub(),
+      #mul -> tag_ieee_fmul(),
+      #div -> tag_ieee_fdiv(),
+      _ -> 0,
+    }
+  } else if n == 1 { match op { #neg -> tag_ieee_fneg(), #abs -> tag_ieee_fabs(), _ -> 0 } } else { 0 }
+}
+
+/// Lowers a homogeneous IEEE float prim to a non-associative tagged `ENode::Op` (`lower_ieee_float_prim`).
+local lower_ieee_float_prim(op: PrimOp, args: [int], tys: [int], out_ty: int) -> (ENode, ZirBridgeError) {
+  ty = get_int(tys, 0, 0);
+  tag = ieee_tag(op, args.len);
+  if out_ty != ty || !all_ty(tys, ty) {
+    (enode_empty(), zbe_unsupported("heterogeneous float prim types"))
+  } else if tag == 0 { (enode_empty(), zbe_unsupported("unsupported float prim op")) } else {
+    (enode_op(tag, args), zbe_ok())
+  }
+}
+
+/// Lowers a non-AC Boolean prim (`lower_bool_prim`).
+local lower_bool_prim(op: PrimOp, args: [int], tys: [int], out_ty: int) -> (ENode, ZirBridgeError) {
+  a = get_int(args, 0, 0);
+  b = get_int(args, 1, 0);
+  n = args.len;
+  bop = if n == 2 { match op { #eq -> ebop_eq(), #ne -> ebop_ne(), _ -> 0 } } else { 0 };
+  if out_ty != zty_bool() || !all_ty(tys, zty_bool()) {
+    (enode_empty(), zbe_unsupported("heterogeneous bool prim types"))
+  } else if op is #not && n == 1 { (enode_unary(euop_not(), a), zbe_ok()) } else if bop != 0 {
+    (enode_binary(bop, a, b), zbe_ok())
+  } else { (enode_empty(), zbe_unsupported("unsupported bool prim op")) }
+}
+
+/// Returns `true` iff a constant right operand exists and lies in `0..=64` (`is_small_nonneg_const`).
+local is_small_nonneg_const(has: bool, k: int) -> bool = has && k >= 0 && k <= 64;
+
+/// Returns the `EBinOp` tag of a non-AC, non-comparison integer prim whose totality condition holds.
+local int_arith_binary_op(op: PrimOp, has_k: bool, k: int) -> int {
+  small = is_small_nonneg_const(has_k, k);
+  match op {
+    #sub -> ebop_sub(),
+    #div -> if has_k && k != 0 then ebop_div() else 0,
+    #mod -> if has_k && k > 0 then ebop_mod() else 0,
+    #shr -> if has_k && k >= 0 then ebop_shr() else 0,
+    #shl -> if small then ebop_shl() else 0,
+    #pow -> if small then ebop_pow() else 0,
+    _ -> 0,
+  }
+}
+
+/// Returns the `EBinOp` tag for an integer comparison prim (`Eq`/`Ne`/`Lt`/`Le`/`Gt`/`Ge`), or `0`.
+local int_cmp_binary_op(op: PrimOp) -> int = match op {
+  #eq -> ebop_eq(),
+  #ne -> ebop_ne(),
+  #lt -> ebop_lt(),
+  #le -> ebop_le(),
+  #gt -> ebop_gt(),
+  #ge -> ebop_ge(),
+  _ -> 0,
+};
+
+/// Lowers a non-AC integer prim, admitting partial ops only under their totality conditions.
+local lower_int_prim(op: PrimOp, args: [int], tys: [int], out_ty: int, has_k: bool, k: int) -> (
+  ENode,
+  ZirBridgeError,
+) {
+  a = get_int(args, 0, 0);
+  b = get_int(args, 1, 0);
+  n = args.len;
+  int_out = out_ty == zty_int();
+  uop = if n == 1 && int_out {
+    match op { #neg -> euop_neg(), #abs -> euop_abs(), #bitNot -> euop_bit_not(), _ -> 0 }
+  } else { 0 };
+  bop = if n == 2 && int_out then int_arith_binary_op(op, has_k, k) else 0;
+  cop = if n == 2 && out_ty == zty_bool() then int_cmp_binary_op(op) else 0;
+  if !all_ty(tys, zty_int()) { (enode_empty(), zbe_unsupported("heterogeneous int prim types")) } else if uop
+    != 0 { (enode_unary(uop, a), zbe_ok()) } else if bop != 0 {
+    (enode_binary(bop, a, b), zbe_ok())
+  } else if cop != 0 { (enode_binary(cop, a, b), zbe_ok()) } else {
+    (enode_empty(), zbe_unsupported("unsupported or non-total int prim op"))
+  }
+}

@@ -1,0 +1,478 @@
+//! Shared pure UTF-8 string, byte-slice, path, integer-parse, and percent-format helpers for `zedc`.
+//!
+//! Mirrors: crates/zedc/src/commands.rs (shared CLI string, path, and numeric parsing helpers).
+//!
+//! All functions are strictly iterative, `O(n)` in input size, and carry zero ambient capabilities.
+
+import diag.text_util.{diag_int_dec, str_cmp_bytes, str_trim};
+
+import syntax.format.text_util.{join_balanced, str_ends_with, str_starts_with, str_strip_prefix};
+
+import syntax.lexer.scanner.{bytes_text};
+
+/// Extracts raw UTF-8 substring `s[start..end]` clamped safely to `[0, s.byte_len]`.
+///
+/// ## Params
+/// - [s]: Source UTF-8 string.
+/// - [start]: Inclusive byte start index.
+/// - [end]: Exclusive byte end index.
+///
+/// ## Returns
+/// Substring slice, or `""` when empty or out of bounds.
+str_slice_bytes_safe(s: Utf8String, start: int, end: int) -> Utf8String {
+  bs = s.bytes();
+  n = bs.len;
+  lo = if start < 0 then 0 else if start > n then n else start;
+  hi = if end < lo then lo else if end > n then n else end;
+  if lo >= hi then "" else bytes_text(bs, lo, hi)
+}
+
+/// Finds the first byte offset of [needle] in [haystack] at or after [from], or `-1` if absent.
+///
+/// ## Params
+/// - [haystack]: String to search.
+/// - [needle]: Substring pattern.
+/// - [from]: Inclusive starting byte offset.
+///
+/// ## Returns
+/// Byte offset `>= from`, or `-1` when not found.
+str_find_from(haystack: Utf8String, needle: Utf8String, from: int) -> int {
+  hb = haystack.bytes();
+  nb = needle.bytes();
+  hn = hb.len;
+  nn = nb.len;
+  start = if from < 0 then 0 else from;
+  if nn == 0 { if start <= hn then start else -1 } else if start + nn > hn { -1 } else {
+    limit = hn - nn;
+    loop {
+      initial pos = start;
+      initial .hit = -1;
+      while pos <= limit && hit < 0;
+      eq = loop j {
+        initial .ok = true;
+        while j < nn && ok;
+        a = hb[pos + j] else #outOfBounds -> -1;
+        b = nb[j] else #outOfBounds -> -2;
+        if a != b {
+          ok' = false;
+        };
+      }.ok;
+      if eq {
+        hit' = pos;
+      } else {
+        pos' = pos + 1;
+      };
+    }.hit
+  }
+}
+
+/// Finds the first byte offset of [needle] in [haystack], or `-1` if absent.
+///
+/// ## Params
+/// - [haystack]: String to search.
+/// - [needle]: Substring pattern.
+///
+/// ## Returns
+/// First matching byte offset, or `-1`.
+str_find(haystack: Utf8String, needle: Utf8String) -> int = str_find_from(haystack, needle, 0);
+
+/// Returns `true` iff [haystack] contains [needle].
+///
+/// ## Params
+/// - [haystack]: String to search.
+/// - [needle]: Substring pattern.
+///
+/// ## Returns
+/// `true` when [needle] occurs anywhere in [haystack].
+str_contains(haystack: Utf8String, needle: Utf8String) -> bool = str_find(haystack, needle) >= 0;
+
+/// Splits [s] at the first occurrence of [sep] into `(left, right)`, or `#none` when absent.
+///
+/// ## Params
+/// - [s]: Source string.
+/// - [sep]: Separator substring.
+///
+/// ## Returns
+/// `(before, after)` pair, or `#none`.
+str_split_once(s: Utf8String, sep: Utf8String) -> (Utf8String, Utf8String) | #none {
+  idx = str_find(s, sep);
+  if idx < 0 { #none } else {
+    left = str_slice_bytes_safe(s, 0, idx);
+    right = str_slice_bytes_safe(s, idx + sep.byte_len, s.byte_len);
+    (left, right)
+  }
+}
+
+/// Joins [parts] with separator [sep] in `O(n log k)` via balanced concatenation.
+///
+/// ## Params
+/// - [parts]: String array.
+/// - [sep]: Separator inserted between adjacent items.
+///
+/// ## Returns
+/// Joined string.
+str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String {
+  if parts.len == 0 { "" } else if parts.len == 1 { parts[0] else #outOfBounds -> "" } else {
+    interleaved = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < parts.len;
+      item = parts[i] else #outOfBounds -> "";
+      acc' = if i > 0 then acc.push(sep).push(item) else acc.push(item);
+    }.acc;
+    join_balanced(interleaved)
+  }
+}
+
+/// Replaces byte range `[start..end)` of [s] with [replacement].
+///
+/// ## Params
+/// - [s]: Original string.
+/// - [start]: Inclusive byte start offset.
+/// - [end]: Exclusive byte end offset.
+/// - [replacement]: Replacement text.
+///
+/// ## Returns
+/// Updated string.
+str_replace_range(s: Utf8String, start: int, end: int, replacement: Utf8String) -> Utf8String {
+  pre = str_slice_bytes_safe(s, 0, start);
+  suf = str_slice_bytes_safe(s, end, s.byte_len);
+  pre ++ replacement ++ suf
+}
+
+/// Replaces every `\n` in [s] with `\r\n` in `O(n)` time.
+///
+/// ## Params
+/// - [s]: LF-delimited string.
+///
+/// ## Returns
+/// CRLF-delimited string.
+str_lf_to_crlf(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  n = bs.len;
+  st = loop {
+    initial pos = 0;
+    initial .run_start = 0;
+    initial .parts: [Utf8String] = [];
+    while pos < n;
+    b = bs[pos] else #outOfBounds -> 0;
+    if b == 10 {
+      p1 = if pos > run_start then parts.push(bytes_text(bs, run_start, pos)) else parts;
+      parts' = p1.push("\r\n");
+      run_start' = pos + 1;
+    };
+    pos' = pos + 1;
+  };
+  final_parts = if n > st.run_start then st.parts.push(bytes_text(bs, st.run_start, n)) else st.parts;
+  join_balanced(final_parts)
+}
+
+/// Splits [s] into lines separated by `\n`, stripping a single trailing `\r` from each line.
+///
+/// ## Params
+/// - [s]: Input text.
+///
+/// ## Returns
+/// Array of lines (empty array for `""`).
+str_split_lines(s: Utf8String) -> [Utf8String] {
+  bs = s.bytes();
+  n = bs.len;
+  if n == 0 { [] } else {
+    st = loop {
+      initial pos = 0;
+      initial .line_start = 0;
+      initial .out: [Utf8String] = [];
+      while pos < n;
+      b = bs[pos] else #outOfBounds -> 0;
+      if b == 10 {
+        line_end = if pos > line_start && (bs[pos - 1] else #outOfBounds -> 0) == 13 then pos - 1 else pos;
+        out' = out.push(bytes_text(bs, line_start, line_end));
+        line_start' = pos + 1;
+      };
+      pos' = pos + 1;
+    };
+    if st.line_start < n {
+      end_i = if (bs[n - 1] else #outOfBounds -> 0) == 13 then n - 1 else n;
+      st.out.push(bytes_text(bs, st.line_start, end_i))
+    } else { st.out }
+  }
+}
+
+/// Converts ASCII uppercase letters `'A'..'Z'` in [s] to `'a'..'z'`.
+///
+/// ## Params
+/// - [s]: Input text.
+///
+/// ## Returns
+/// ASCII-lowercased string.
+str_to_ascii_lower(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  n = bs.len;
+  parts = loop {
+    initial pos = 0;
+    initial .acc: [Utf8String] = [];
+    while pos < n;
+    b = bs[pos] else #outOfBounds -> 0;
+    if b >= 65 && b <= 90 {
+      acc' = acc.push(from_codepoint(b + 32));
+      pos' = pos + 1;
+    } else if b < 128 {
+      acc' = acc.push(from_codepoint(b));
+      pos' = pos + 1;
+    } else {
+      end = loop {
+        initial .p = pos + 1;
+        while p < n && bitAnd(bs[p] else #outOfBounds -> 0, 192) == 128;
+        p' = p + 1;
+      }.p;
+      acc' = acc.push(bytes_text(bs, pos, end));
+      pos' = end;
+    };
+  }.acc;
+  join_balanced(parts)
+}
+
+/// Checks case-insensitive ASCII equality between [a] and [b].
+///
+/// ## Params
+/// - [a]: First string.
+/// - [b]: Second string.
+///
+/// ## Returns
+/// `true` iff [a] and [b] match ignoring ASCII letter case.
+eq_ascii_ci(a: Utf8String, b: Utf8String) -> bool = str_to_ascii_lower(a) == str_to_ascii_lower(b);
+
+/// Strips trailing `\r` and `\n` bytes from [s].
+///
+/// ## Params
+/// - [s]: Input text.
+///
+/// ## Returns
+/// String without trailing CR/LF characters.
+str_trim_end_crlf(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  end = loop {
+    initial .e = bs.len;
+    while e > 0 && ((bs[e - 1] else #outOfBounds -> 0) == 10 || (bs[e - 1] else #outOfBounds -> 0) == 13);
+    e' = e - 1;
+  }.e;
+  if end == bs.len then s else bytes_text(bs, 0, end)
+}
+
+/// Strips trailing `;` bytes from [s].
+///
+/// ## Params
+/// - [s]: Input text.
+///
+/// ## Returns
+/// String without trailing semicolons.
+str_trim_end_semi(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  end = loop {
+    initial .e = bs.len;
+    while e > 0 && (bs[e - 1] else #outOfBounds -> 0) == 59;
+    e' = e - 1;
+  }.e;
+  if end == bs.len then s else bytes_text(bs, 0, end)
+}
+
+/// Parses a non-negative base-10 integer string, returning `#none` on invalid input.
+///
+/// ## Params
+/// - [s]: Candidate decimal digits string.
+///
+/// ## Returns
+/// Parsed non-negative integer, or `#none`.
+parse_uint_dec(s: Utf8String) -> int | #none {
+  bs = s.bytes();
+  n = bs.len;
+  if n == 0 { #none } else {
+    st = loop i {
+      initial .acc = 0;
+      initial .ok = true;
+      while i < n && ok;
+      b = bs[i] else #outOfBounds -> 0;
+      if b >= 48 && b <= 57 {
+        acc' = acc * 10 + (b - 48);
+      } else {
+        ok' = false;
+      };
+    };
+    if st.ok then st.acc else #none
+  }
+}
+
+/// Parses a signed base-10 integer string, returning `#none` on invalid input.
+///
+/// ## Params
+/// - [s]: Candidate signed decimal string.
+///
+/// ## Returns
+/// Parsed integer, or `#none`.
+parse_int_dec(s: Utf8String) -> int | #none {
+  t = str_trim(s);
+  match str_strip_prefix(t, "-") {
+    #none -> parse_uint_dec(t),
+    rest -> match parse_uint_dec(rest) { #none -> #none, v -> -v },
+  }
+}
+
+/// Returns the parent directory of [path] (or `""` if none).
+///
+/// ## Params
+/// - [path]: POSIX or backslash-separated file path.
+///
+/// ## Returns
+/// Parent directory string, or `""`.
+path_parent(path: Utf8String) -> Utf8String {
+  bs = path.bytes();
+  last = loop {
+    initial .i = bs.len - 1;
+    initial .found = -1;
+    while i >= 0 && found < 0;
+    b = bs[i] else #outOfBounds -> 0;
+    if b == 47 || b == 92 {
+      found' = i;
+    } else {
+      i' = i - 1;
+    };
+  }.found;
+  if last <= 0 then "" else bytes_text(bs, 0, last)
+}
+
+/// Returns the file name component of [path] after the final `/` or `\`.
+///
+/// ## Params
+/// - [path]: Input file path.
+///
+/// ## Returns
+/// Base file name string.
+path_file_name(path: Utf8String) -> Utf8String {
+  bs = path.bytes();
+  last = loop {
+    initial .i = bs.len - 1;
+    initial .found = -1;
+    while i >= 0 && found < 0;
+    b = bs[i] else #outOfBounds -> 0;
+    if b == 47 || b == 92 {
+      found' = i;
+    } else {
+      i' = i - 1;
+    };
+  }.found;
+  if last < 0 then path else bytes_text(bs, last + 1, bs.len)
+}
+
+/// Returns the file stem of [path] (filename with final `.ext` removed).
+///
+/// ## Params
+/// - [path]: Input file path.
+///
+/// ## Returns
+/// File stem, or `""` when empty.
+path_stem(path: Utf8String) -> Utf8String {
+  fname = path_file_name(path);
+  bs = fname.bytes();
+  dot = loop {
+    initial .i = bs.len - 1;
+    initial .found = -1;
+    while i > 0 && found < 0;
+    if (bs[i] else #outOfBounds -> 0) == 46 {
+      found' = i;
+    } else {
+      i' = i - 1;
+    };
+  }.found;
+  if dot <= 0 then fname else bytes_text(bs, 0, dot)
+}
+
+/// Joins directory [dir] and child component [child] with `/`.
+///
+/// ## Params
+/// - [dir]: Directory path.
+/// - [child]: Child file or directory name.
+///
+/// ## Returns
+/// Joined path string.
+path_join(dir: Utf8String, child: Utf8String) -> Utf8String {
+  if dir == "" { child } else if str_ends_with(dir, "/") { dir ++ child } else { dir ++ "/" ++ child }
+}
+
+/// Formats a ratio `taken / total` as a percentage with two decimal places (e.g. `"50.00"`).
+///
+/// ## Params
+/// - [taken]: Numerator count.
+/// - [total]: Denominator count.
+///
+/// ## Returns
+/// Two-decimal-place percentage text (`"100.00"` when `total <= 0`).
+format_percent_2dp(taken: int, total: int) -> Utf8String {
+  if total <= 0 { "100.00" } else {
+    scaled = (taken * 10000 + total div 2) div total;
+    whole = scaled div 100;
+    frac = scaled mod 100;
+    frac_str = if frac < 10 then "0" ++ diag_int_dec(frac) else diag_int_dec(frac);
+    diag_int_dec(whole) ++ "." ++ frac_str
+  }
+}
+
+/// Sorts an array of strings in ascending UTF-8 byte order via iterative `O(n log n)` merge sort.
+///
+/// ## Params
+/// - [xs]: Input string array.
+///
+/// ## Returns
+/// Sorted string array.
+sort_strings(xs: [Utf8String]) -> [Utf8String] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [Utf8String] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        merged = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> "");
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> "");
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> "";
+            bj = cur[j] else #outOfBounds -> "";
+            if str_cmp_bytes(ai, bj) > 0 {
+              acc' = acc.push(bj);
+              j' = j + 1;
+            } else {
+              acc' = acc.push(ai);
+              i' = i + 1;
+            };
+          };
+        }.acc;
+        out' = merged;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Checks whether [s] starts with [prefix] (re-exported convenience wrapper).
+///
+/// ## Params
+/// - [s]: Haystack string.
+/// - [prefix]: Prefix string.
+///
+/// ## Returns
+/// `true` iff [s] begins with [prefix].
+text_starts_with(s: Utf8String, prefix: Utf8String) -> bool = str_starts_with(s, prefix);

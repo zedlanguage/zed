@@ -1,0 +1,364 @@
+//! Soundness, IEEE-754, associativity, `--debug`, budget, and Entry-10 `is_affine` guards for Weld fusion.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/guards.rs 1-to-1 alongside `opt.fuse.guards_region` (`design/05-03` §1,
+//! §4.3, §8) and `fusion_budget` from `crates/zed-opt/src/fuse.rs`.
+//!
+//! ## Invariants
+//! - [remap_layout_flags] calls `node_remap_is_affine_layout_bijection` so non-affine Entry-10 GF(2) XOR
+//!   bit-swizzles ALWAYS clear `is_affine` and `linear_stride_eligible`.
+//! - [prefix_scan_sound_to_sequentialize] blocks IEEE-754 reassociation unless
+//!   `config.determinism == #nondeterministic`.
+
+import opt.fold_plan.{classify_monoid};
+
+import opt.fold_plan_zir.{carrier_of, monoid_op_of};
+
+import opt.fuse.guards_region as gr;
+
+import opt.fuse.ir_util.{has_edge_fact, node_ins, node_outs, read_edge_fact, resolve_param_alias_direct};
+
+import opt.fuse.types.{FuseConfig};
+
+import opt.laws.guards.{is_float_type, lambda_body_of};
+
+import opt.laws.index.{ModuleIndex, idx_const_i64, idx_const_of, idx_producer};
+
+import opt.laws.index_batch.{RewriteBatch, batch_has_budget};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{
+  NodeRemapInfo,
+  node_remap_is_affine_layout_bijection,
+  node_remap_is_layout_bijection,
+  zir_cert_is_affine,
+};
+
+/// Layout bijection & Entry-10 `is_affine` classification across a fused pipeline (`LayoutFlags`).
+///
+/// ## Fields
+/// - [has_bijection]: `true` when any `Reindex` stage carried a layout-preserving bijection.
+/// - [is_affine]: `true` when every layout bijection was strictly affine.
+/// - [linear_stride_eligible]: `true` when linear stride-stepping is sound (false on XOR swizzles).
+struct LayoutFlags { has_bijection: bool, is_affine: bool, linear_stride_eligible: bool }
+
+/// Returns default neutral [LayoutFlags] (`has_bijection = false, is_affine = true, stride = true`).
+///
+/// ## Returns
+/// Neutral [LayoutFlags].
+layout_flags_none() -> LayoutFlags = LayoutFlags(
+  has_bijection: false,
+  is_affine: true,
+  linear_stride_eligible: true,
+);
+
+/// Combines two [LayoutFlags] records across a multi-stage producer chain.
+///
+/// ## Params
+/// - [a]: Accumulated [LayoutFlags].
+/// - [b]: Stage [LayoutFlags].
+///
+/// ## Returns
+/// Merged [LayoutFlags].
+layout_flags_merge(a: LayoutFlags, b: LayoutFlags) -> LayoutFlags = LayoutFlags(
+  has_bijection: a.has_bijection || b.has_bijection,
+  is_affine: a.is_affine && b.is_affine,
+  linear_stride_eligible: a.linear_stride_eligible && b.linear_stride_eligible,
+);
+
+/// Checks remaining fusion budget right before committing a candidate fusion (`fuse.rs::fusion_budget`).
+///
+/// Sets `batch.budget_hit = true` when no budget remains.
+///
+/// ## Params
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Pair `(updated_batch, available)` where `available` is `true` iff `remaining_budget > 0`.
+fusion_budget(batch: RewriteBatch) -> (RewriteBatch, bool) {
+  available = batch_has_budget(batch);
+  (batch with { budget_hit = batch.budget_hit || !available }, available)
+}
+
+/// Returns `true` iff Weld fusion is allowed under `--debug` (`design/05-03 §8`).
+///
+/// ## Params
+/// - [config]: Active `FuseConfig`.
+///
+/// ## Returns
+/// `false` for `#fast` (`OptLevel::Fast`), `true` otherwise.
+debug_fusion_allowed(config: FuseConfig) -> bool = match config.opt_level {
+  #fast -> false,
+  #release -> true,
+};
+
+/// Evaluates §4.3 `is_affine` layout flags for one `Reindex` node's `NodeRemapInfo`.
+///
+/// Non-affine Entry-10 GF(2) XOR bit-swizzles ALWAYS yield `is_affine = false` and
+/// `linear_stride_eligible = false`.
+///
+/// ## Params
+/// - [info]: Node `NodeRemapInfo` metadata.
+///
+/// ## Returns
+/// Computed [LayoutFlags].
+remap_layout_flags(info: NodeRemapInfo) -> LayoutFlags {
+  has_bij = node_remap_is_layout_bijection(info);
+  affine_bij = node_remap_is_affine_layout_bijection(info);
+  if has_bij {
+    LayoutFlags(has_bijection: true, is_affine: affine_bij, linear_stride_eligible: affine_bij)
+  } else {
+    cert_affine = match info.cert { #none -> true, #some(c) -> zir_cert_is_affine(c) };
+    LayoutFlags(has_bijection: false, is_affine: cert_affine, linear_stride_eligible: cert_affine)
+  }
+}
+
+/// Returns `true` iff [info] proves a strictly increasing integer key map preserving canonical ascending
+/// order (`Identity` or `MonotoneIntAffine` with `slope > 0`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [src]: Source collection `ValueId`.
+/// - [info]: Remap `NodeRemapInfo`.
+///
+/// ## Returns
+/// `true` iff strictly order-preserving over an `Array` or `Range` source.
+reindex_is_strictly_order_preserving(m: ZirModule, src: int, info: NodeRemapInfo) -> bool {
+  src_int_keys = has_edge_fact(m, src)
+    && match read_edge_fact(m, src).ty { #array(_) -> true, #range(_) -> true, _ -> false };
+  if !src_int_keys { false } else {
+    match info.cert {
+      #none -> false,
+      #some(c) -> match c.detail { #identity -> true, #monotoneIntAffine(slope, _) -> slope > 0, _ -> false },
+    }
+  }
+}
+
+/// Checks whether [step_fn] is a proved associative binary monoid lambda over [init]'s carrier.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [step_fn]: Scan step closure `ValueId`.
+/// - [init]: Initial accumulator `ValueId`.
+/// - [config]: Active `FuseConfig`.
+///
+/// ## Returns
+/// `true` iff associative and exact (or `#nondeterministic`).
+local step_lambda_is_proved_associative(
+  m: ZirModule,
+  idx: ModuleIndex,
+  step_fn: int,
+  init: int,
+  config: FuseConfig,
+) -> bool {
+  body = lambda_body_of(m, idx, step_fn);
+  if body < 0 || body >= m.regions.len { false } else {
+    reg = m.regions[body] else #outOfBounds -> default_region();
+    if reg.params.len != 2 || reg.results.len != 1 { false } else {
+      res0 = get_int(reg.results, 0, -1);
+      op_nid = idx_producer(idx, res0);
+      if op_nid < 0 || op_nid >= m.nodes.len { false } else {
+        nd = m.nodes[op_nid] else #outOfBounds -> default_node();
+        ins = node_ins(m, op_nid);
+        match nd.kind {
+          #prim(prim) -> if ins.len != 2 || !has_edge_fact(m, init) || !has_edge_fact(m, res0) {
+            false
+          } else {
+            p0 = get_int(reg.params, 0, -1);
+            p1 = get_int(reg.params, 1, -1);
+            a = resolve_param_alias_direct(m, reg, get_int(ins, 0, -1));
+            b = resolve_param_alias_direct(m, reg, get_int(ins, 1, -1));
+            if !(a == p0 && b == p1 || a == p1 && b == p0) { false } else {
+              match carrier_of(read_edge_fact(m, init).ty) {
+                #noCarrier -> false,
+                carrier -> match carrier_of(read_edge_fact(m, res0).ty) {
+                  #noCarrier -> false,
+                  rc -> if rc != carrier { false } else {
+                    match monoid_op_of(prim) {
+                      #noMonoidOp -> false,
+                      op -> match classify_monoid(op, carrier) {
+                        #unsupportedCombiner(_, _) -> false,
+                        #policyRejected(_, _, _, _) -> false,
+                        #carrierMismatch(_, _) -> false,
+                        spec -> spec.props.associative && spec.props.exact
+                          || config.determinism == #nondeterministic,
+                      },
+                    }
+                  },
+                },
+              }
+            }
+          },
+          _ -> false,
+        }
+      }
+    }
+  }
+}
+
+/// Returns `true` iff `PrefixScan` node [scan_nid] may be safely sequentialized left-to-right.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [scan_nid]: Candidate `PrefixScan` `NodeId`.
+/// - [config]: Active `FuseConfig`.
+///
+/// ## Returns
+/// `true` iff sequential lowering respects strict IEEE-754 and scan strategy contracts.
+prefix_scan_sound_to_sequentialize(
+  m: ZirModule,
+  idx: ModuleIndex,
+  scan_nid: int,
+  config: FuseConfig,
+) -> bool {
+  ins = node_ins(m, scan_nid);
+  outs = node_outs(m, scan_nid);
+  fc = if ins.len >= 2 then idx_const_i64(idx, m, get_int(ins, 1, -1)) else #none;
+  match fc {
+    #none -> false,
+    #some(flags) -> {
+      dir = bitAnd(flags, 3);
+      strategy = bitAnd(shr(flags, 2), 3);
+      has_init = bitAnd(flags, 16) != 0;
+      fast_op = bitAnd(shr(flags, 5), 31);
+      allow_atom_acc = bitAnd(flags, 1024) != 0;
+      if dir > 1 || strategy > 2 || !has_init || fast_op != 0 || allow_atom_acc { false } else if strategy
+        == 0 { true } else {
+        float_blocked = if config.determinism != #nondeterministic {
+          out_f = outs.len > 0
+            && has_edge_fact(m, get_int(outs, 0, -1))
+            && is_float_type(read_edge_fact(m, get_int(outs, 0, -1)).ty);
+          src_f = ins.len > 0
+            && has_edge_fact(m, get_int(ins, 0, -1))
+            && is_float_type(read_edge_fact(m, get_int(ins, 0, -1)).ty);
+          init_f = ins.len >= 4
+            && has_edge_fact(m, get_int(ins, 3, -1))
+            && is_float_type(read_edge_fact(m, get_int(ins, 3, -1)).ty);
+          out_f || src_f || init_f
+        } else { false };
+        !float_blocked
+          && ins.len >= 4
+          && step_lambda_is_proved_associative(m, idx, get_int(ins, 2, -1), get_int(ins, 3, -1), config)
+      }
+    },
+  }
+}
+
+/// Returns the constant 64-bit integer payload of [vid], if any (`const_i64_val`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(v)` on 64-bit integer constant, else `#none`.
+const_i64_val(m: ZirModule, idx: ModuleIndex, vid: int) -> #none | #some(int) = idx_const_i64(idx, m, vid);
+
+/// Returns `true` iff [vid] is statically proved `>= 1` (`proved_positive_int`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` when positive literal, `ArrayLen` of non-empty `ArrayMake`, or interval `lo >= 1`.
+proved_positive_int(m: ZirModule, idx: ModuleIndex, vid: int) -> bool = match idx_const_of(idx, m, vid) {
+  #some(#int(n)) -> n > 0,
+  #some(_) -> false,
+  #none -> {
+    len_nid = idx_producer(idx, vid);
+    arr_state = if len_nid >= 0 && len_nid < m.nodes.len {
+      lnd = m.nodes[len_nid] else #outOfBounds -> default_node();
+      is_alen = match lnd.kind { #prim(#arrayLen) -> true, _ -> false };
+      if is_alen {
+        arr_v = get_int(node_ins(m, len_nid), 0, -1);
+        arr_nid = idx_producer(idx, arr_v);
+        if arr_nid >= 0 && arr_nid < m.nodes.len {
+          and_nd = m.nodes[arr_nid] else #outOfBounds -> default_node();
+          match and_nd.kind { #prim(#arrayMake) -> if node_ins(m, arr_nid).len > 0 then 1 else -1, _ -> 0 }
+        } else { 0 }
+      } else { 0 }
+    } else { 0 };
+    if arr_state == 1 { true } else if arr_state == -1 { false } else if has_edge_fact(m, vid) {
+      match read_edge_fact(m, vid).domain {
+        #none -> false,
+        dom -> match dom.interval {
+          #none -> false,
+          iv -> match iv.lo { #some(l) -> l >= 1, #none -> false },
+        },
+      }
+    } else { false }
+  },
+};
+
+/// Returns `true` iff [vid] has exactly [internal_uses] semantic uses in [idx] ($O(1)$).
+///
+/// ## Params
+/// - [idx]: Structural `ModuleIndex`.
+/// - [vid]: Target `ValueId`.
+/// - [internal_uses]: Expected exclusive use count.
+///
+/// ## Returns
+/// `get_int(idx.use_counts, vid, 0) == internal_uses`.
+value_exclusively_consumed(idx: ModuleIndex, vid: int, internal_uses: int) -> bool = get_int(
+  idx.use_counts,
+  vid,
+  0,
+)
+  == internal_uses;
+
+/// Re-exported wrapper for `opt.fuse.guards_region.fuse_region_cannot_fail`.
+///
+/// ## Params
+/// - [idx]: Structural `ModuleIndex`.
+/// - [root]: Target `RegionId`.
+///
+/// ## Returns
+/// `true` iff [root] cannot fail.
+fuse_region_cannot_fail(idx: ModuleIndex, root: int) -> bool = gr.fuse_region_cannot_fail(idx, root);
+
+/// Re-exported wrapper for `opt.fuse.guards_region.region_is_fuse_safe`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [root]: Root `RegionId`.
+/// - [allowed_special_prims]: Whitelisted primitive `NodeId`s.
+/// - [allowed_else_handles]: Whitelisted `ElseHandle` `NodeId`s.
+/// - [allow_inner_theta]: Whitelisted inner `ThetaBody` `RegionId`, or `-1`.
+///
+/// ## Returns
+/// `true` iff [root] is fuse-safe.
+region_is_fuse_safe(
+  m: ZirModule,
+  idx: ModuleIndex,
+  root: int,
+  allowed_special_prims: [int],
+  allowed_else_handles: [int],
+  allow_inner_theta: int,
+) -> bool = gr.region_is_fuse_safe(
+  m,
+  idx,
+  root,
+  allowed_special_prims,
+  allowed_else_handles,
+  allow_inner_theta,
+);
+
+/// Re-exported wrapper for `opt.fuse.guards_region.is_node_directly_impure`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `true` if directly impure or out of bounds.
+is_node_directly_impure(m: ZirModule, nid: int) -> bool = gr.is_node_directly_impure(m, nid);

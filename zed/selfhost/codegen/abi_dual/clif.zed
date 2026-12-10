@@ -1,0 +1,254 @@
+//! Pure-Zed CLIF SSA emitters for safe niche ABI-boundary `Word` materialization and Dual-Strategy IR.
+//!
+//! Mirrors: crates/zed-codegen/src/abi_dual/clif.rs
+
+import codegen.abi_dual.model.{
+  AbiDualError,
+  DualNicheKind,
+  DualNichePlan,
+  LayoutWitnessTable,
+  LoweringStrategy,
+  SealedResultRow,
+  dual_niche_plan_atoms,
+};
+
+import codegen.s1_core.clif_ir.{
+  ClifBlock,
+  ClifFunction,
+  ClifInst,
+  ClifSignature,
+  ClifType,
+  clif_function_display,
+  clif_function_verify,
+  clif_sig_sysv,
+  clif_val_name,
+};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import rt.word_atoms.{tag_atom, tag_f64, tag_heap_ptr, tag_int};
+
+/// Verified CLIF artifact produced for a niche boundary adapter or Dual-Strategy lowering entry.
+struct ClifDualArtifact {
+  func_name: Utf8String,
+  strategy: LoweringStrategy,
+  niche_kind: DualNicheKind,
+  clif_ir: Utf8String,
+  param_count: int,
+  return_count: int,
+  verified: bool,
+}
+
+/// Validates that `plan.register_bytes` matches `plan.kind`.
+local validate_clif_niche_plan(plan: DualNichePlan) -> #ok | #err(AbiDualError) {
+  ok = match plan.kind {
+    #standardWord -> plan.register_bytes == 16,
+    #unboxedSingleton -> plan.register_bytes == 8 || plan.register_bytes == 16,
+    #unboxedScalar -> plan.register_bytes == 8,
+    #nichedI64(_) -> plan.register_bytes == 8,
+    #nichedPtr(_) -> plan.register_bytes == 8,
+    #nichedF64 -> plan.register_bytes == 8,
+  };
+  if !ok { #err(#clifVerification("niche plan register_bytes disagrees with DualNicheKind")) } else { #ok }
+}
+
+/// Builds the select-chain CLIF instructions mapping [idx_reg] onto sorted bare-atom IDs.
+local build_atom_chain(insts0: [ClifInst], next_v0: int, idx_reg: int, atoms: [int]) -> (
+  [ClifInst],
+  int,
+  int,
+) {
+  a0 = if atoms.len > 0 then (atoms[0] else #outOfBounds -> 0) else 0;
+  init_inst = ClifInst(results: [next_v0], opcode: "iconst.i64", operands: [fmt_int(a0)]);
+  r = loop i {
+    initial .insts = insts0.push(init_inst);
+    initial .cur = next_v0;
+    initial .nv = next_v0 + 1;
+    while i + 1 < atoms.len;
+    slot = i + 1;
+    aid = atoms[slot] else #outOfBounds -> 0;
+    eq_v = nv;
+    id_v = nv + 1;
+    sel_v = nv + 2;
+    i1 = ClifInst(results: [eq_v], opcode: "icmp_imm eq", operands: [clif_val_name(idx_reg), fmt_int(slot)]);
+    i2 = ClifInst(results: [id_v], opcode: "iconst.i64", operands: [fmt_int(aid)]);
+    i3 = ClifInst(
+      results: [sel_v],
+      opcode: "select",
+      operands: [clif_val_name(eq_v), clif_val_name(id_v), clif_val_name(cur)],
+    );
+    insts' = insts.push(i1).push(i2).push(i3);
+    cur' = sel_v;
+    nv' = nv + 3;
+  };
+  (r.insts, r.cur, r.nv)
+}
+
+/// Builds the unpack CLIF instruction list for [plan], returning `(insts, tag_reg, pay_reg)`.
+local build_unpack_insts(plan: DualNichePlan) -> ([ClifInst], int, int) {
+  atoms = dual_niche_plan_atoms(plan);
+  match plan.kind {
+    #nichedI64(_) -> {
+      i0 = ClifInst(results: [1], opcode: "icmp_imm slt", operands: ["v0", "0"]);
+      i1 = ClifInst(results: [2], opcode: "ineg", operands: ["v0"]);
+      i2 = ClifInst(results: [3], opcode: "iadd_imm", operands: ["v2", "-1"]);
+      insts1, ap, nv = build_atom_chain([i0, i1, i2], 4, 3, atoms);
+      t_a = ClifInst(results: [nv], opcode: "iconst.i64", operands: [fmt_int(tag_atom())]);
+      t_i = ClifInst(results: [nv + 1], opcode: "iconst.i64", operands: [fmt_int(tag_int())]);
+      tv = ClifInst(
+        results: [nv + 2],
+        opcode: "select",
+        operands: ["v1", clif_val_name(nv), clif_val_name(nv + 1)],
+      );
+      pv = ClifInst(results: [nv + 3], opcode: "select", operands: ["v1", clif_val_name(ap), "v0"]);
+      (insts1.push(t_a).push(t_i).push(tv).push(pv), nv + 2, nv + 3)
+    },
+    #nichedPtr(_) -> {
+      i0 = ClifInst(results: [1], opcode: "band_imm", operands: ["v0", "7"]);
+      i1 = ClifInst(results: [2], opcode: "icmp_imm eq", operands: ["v0", "0"]);
+      i2 = ClifInst(results: [3], opcode: "icmp_imm ne", operands: ["v1", "0"]);
+      i3 = ClifInst(results: [4], opcode: "bor", operands: ["v2", "v3"]);
+      insts1, ap, nv = build_atom_chain([i0, i1, i2, i3], 5, 0, atoms);
+      t_a = ClifInst(results: [nv], opcode: "iconst.i64", operands: [fmt_int(tag_atom())]);
+      t_p = ClifInst(results: [nv + 1], opcode: "iconst.i64", operands: [fmt_int(tag_heap_ptr())]);
+      tv = ClifInst(
+        results: [nv + 2],
+        opcode: "select",
+        operands: ["v4", clif_val_name(nv), clif_val_name(nv + 1)],
+      );
+      pv = ClifInst(results: [nv + 3], opcode: "select", operands: ["v4", clif_val_name(ap), "v0"]);
+      (insts1.push(t_a).push(t_p).push(tv).push(pv), nv + 2, nv + 3)
+    },
+    #nichedF64 -> {
+      aid = if atoms.len > 0 then (atoms[0] else #outOfBounds -> 0) else 0;
+      i0 = ClifInst(results: [1], opcode: "fcmp uno", operands: ["v0", "v0"]);
+      i1 = ClifInst(results: [2], opcode: "bitcast.i64", operands: ["v0"]);
+      i2 = ClifInst(results: [3], opcode: "iconst.i64", operands: [fmt_int(aid)]);
+      i3 = ClifInst(results: [4], opcode: "iconst.i64", operands: [fmt_int(tag_atom())]);
+      i4 = ClifInst(results: [5], opcode: "iconst.i64", operands: [fmt_int(tag_f64())]);
+      i5 = ClifInst(results: [6], opcode: "select", operands: ["v1", "v4", "v5"]);
+      i6 = ClifInst(results: [7], opcode: "select", operands: ["v1", "v3", "v2"]);
+      ([i0, i1, i2, i3, i4, i5, i6], 6, 7)
+    },
+    #standardWord -> ([], 0, 1),
+    _ -> if plan.kind == #unboxedSingleton && plan.register_bytes == 16 {
+      ([], 0, 1)
+    } else if plan.scalar_is_f32 {
+      i0 = ClifInst(results: [1], opcode: "fpromote.f64", operands: ["v0"]);
+      i1 = ClifInst(results: [2], opcode: "bitcast.i64", operands: ["v1"]);
+      i2 = ClifInst(results: [3], opcode: "iconst.i64", operands: [fmt_int(tag_f64())]);
+      ([i0, i1, i2], 3, 2)
+    } else if plan.kind == #unboxedSingleton
+      && plan.scalar_word_tag == tag_atom()
+      && plan.singleton_wrapper_tag != 0 {
+      i0 = ClifInst(results: [1], opcode: "iconst.i64", operands: [fmt_int(tag_atom())]);
+      i1 = ClifInst(results: [2], opcode: "iconst.i64", operands: [fmt_int(plan.singleton_wrapper_tag)]);
+      ([i0, i1], 1, 2)
+    } else {
+      i0 = ClifInst(results: [1], opcode: "iconst.i64", operands: [fmt_int(plan.scalar_word_tag)]);
+      ([i0], 1, 0)
+    },
+  }
+}
+
+/// Computes input CLIF parameter types for unpacking [plan].
+local boundary_param_types(plan: DualNichePlan) -> [ClifType] = match plan.kind {
+  #nichedF64 -> [#f64],
+  #standardWord -> [#i64, #i64],
+  #unboxedSingleton -> if plan.register_bytes == 16 { [#i64, #i64] } else if plan.scalar_is_f32 {
+    [#f32]
+  } else { [#i64] },
+  _ -> if plan.scalar_is_f32 then [#f32] else [#i64],
+};
+
+/// Result type for CLIF dual-strategy artifact emission.
+type ClifDualResult = #ok(ClifDualArtifact) | #err(AbiDualError);
+
+/// Emits and verifies a CLIF SSA function materializing a 16-byte `(tag: i64, payload: i64)` `Word`.
+emit_niche_boundary_clif(func_name: Utf8String, plan: DualNichePlan) -> ClifDualResult {
+  match validate_clif_niche_plan(plan) {
+    #err(e) -> #err(e),
+    #ok -> {
+      ptypes = boundary_param_types(plan);
+      sig = clif_sig_sysv(ptypes, [#i64, #i64]);
+      insts0, tag_r, pay_r = build_unpack_insts(plan);
+      ret = ClifInst(results: [], opcode: "return", operands: [clif_val_name(tag_r), clif_val_name(pay_r)]);
+      blk = ClifBlock(id: 0, params: ptypes, insts: insts0.push(ret));
+      f = ClifFunction(name: func_name, sig:, blocks: [blk]);
+      match clif_function_verify(f) {
+        #err(m) -> #err(#clifVerification(m)),
+        #ok -> #ok(
+          ClifDualArtifact(
+            func_name:,
+            strategy: #monomorphizedSpeed,
+            niche_kind: plan.kind,
+            clif_ir: clif_function_display(f),
+            param_count: ptypes.len,
+            return_count: 2,
+            verified: true,
+          ),
+        ),
+      }
+    },
+  }
+}
+
+/// Computes the CLIF signature for a Dual-Strategy lowering entry.
+local dual_entry_signature(
+  strategy: LoweringStrategy,
+  plan: DualNichePlan,
+) -> ClifSignature = match strategy {
+  #layoutPolymorphicWitness -> clif_sig_sysv([#i64, #i64], [#i64, #i64]),
+  #monomorphizedSpeed -> {
+    ts = boundary_param_types(plan);
+    clif_sig_sysv(ts, ts)
+  },
+};
+
+/// Emits and verifies a Dual-Strategy CLIF function contrasting witness-table vs. monomorphized speed ABI.
+emit_dual_strategy_clif(
+  func_name: Utf8String,
+  strategy: LoweringStrategy,
+  witness: LayoutWitnessTable,
+  result_row: SealedResultRow,
+) -> ClifDualResult {
+  match validate_clif_niche_plan(result_row.niche_plan) {
+    #err(e) -> #err(e),
+    #ok -> {
+      sig = dual_entry_signature(strategy, result_row.niche_plan);
+      insts = match strategy {
+        #layoutPolymorphicWitness -> [
+          ClifInst(results: [2], opcode: "load.i32", operands: ["v0"]),
+          ClifInst(results: [3], opcode: "uextend.i64", operands: ["v2"]),
+          ClifInst(results: [4], opcode: "iconst.i64", operands: [fmt_int(witness.size)]),
+          ClifInst(results: [5], opcode: "bor", operands: ["v3", "v4"]),
+          ClifInst(results: [], opcode: "return", operands: ["v5", "v1"]),
+        ],
+        #monomorphizedSpeed -> {
+          ret_ops = loop i {
+            initial .acc: [Utf8String] = [];
+            while i < sig.params.len;
+            acc' = acc.push(clif_val_name(i));
+          }.acc;
+          [ClifInst(results: [], opcode: "return", operands: ret_ops)]
+        },
+      };
+      blk = ClifBlock(id: 0, params: sig.params, insts:);
+      f = ClifFunction(name: func_name, sig:, blocks: [blk]);
+      match clif_function_verify(f) {
+        #err(m) -> #err(#clifVerification(m)),
+        #ok -> #ok(
+          ClifDualArtifact(
+            func_name:,
+            strategy:,
+            niche_kind: result_row.niche_plan.kind,
+            clif_ir: clif_function_display(f),
+            param_count: sig.params.len,
+            return_count: sig.returns.len,
+            verified: true,
+          ),
+        ),
+      }
+    },
+  }
+}

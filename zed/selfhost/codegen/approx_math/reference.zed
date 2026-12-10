@@ -1,0 +1,219 @@
+//! Exact scalar mathematical reference oracles for Remez/PWL, Newton-Raphson, and bilinear kernels.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math/reference.rs
+
+import codegen.approx_math.types.{NewtonFuncKind, RemezFuncKind, f64_abs, f64_round_even, f64_sqrt};
+
+import num.float.{f64_scale_pow2, int_to_f64_exact};
+
+import rt.word_atoms.{i64_to_u64_bits, u64_bits_to_i64};
+
+/// Wraps an integer arithmetic result to signed 64-bit two's complement.
+local wrap_i64(x: int) -> int = u64_bits_to_i64(i64_to_u64_bits(x));
+
+/// Computes `exp(x)` to full IEEE 754 `f64` precision via Cody-Waite range reduction and Taylor series.
+ref_exp_f64(x: f64) -> f64 {
+  if x != x { x } else if x > 709.782712893384 { 1.0 / 0.0 } else if x < -745.1332191019412 { 0.0 } else {
+    kf = f64_round_even(x * 1.4426950408889634);
+    k = loop {
+      initial cur = kf;
+      initial .acc = 0;
+      while cur >= 1.0 || cur <= -1.0;
+      if cur >= 1.0 {
+        cur' = cur - 1.0;
+        acc' = acc + 1;
+      } else {
+        cur' = cur + 1.0;
+        acc' = acc - 1;
+      };
+    }.acc;
+    r = x - kf * 0.6931471803691238 - kf * 1.9082149292705877e-10;
+    s = loop n {
+      initial term = 1.0;
+      initial .acc = 1.0;
+      while n < 24;
+      nf = int_to_f64_exact(n + 1);
+      t1 = term * r / nf;
+      term' = t1;
+      acc' = acc + t1;
+    }.acc;
+    f64_scale_pow2(s, k)
+  }
+}
+
+/// Computes `(sin(x), cos(x))` via quadrant Cody-Waite reduction and high-order Taylor series.
+local ref_sincos_f64(x: f64) -> (f64, f64) {
+  if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 {
+    nan = 0.0 / 0.0;
+    (nan, nan)
+  } else {
+    qf = f64_round_even(x * 0.6366197723675814);
+    q_mod = loop {
+      initial cur = qf;
+      initial .acc = 0;
+      while cur >= 1.0 || cur <= -1.0;
+      if cur >= 1024.0 {
+        cur' = cur - 1024.0;
+      } else if cur <= -1024.0 {
+        cur' = cur + 1024.0;
+      } else if cur >= 1.0 {
+        cur' = cur - 1.0;
+        acc' = (acc + 1) mod 4;
+      } else {
+        cur' = cur + 1.0;
+        acc' = (acc + 3) mod 4;
+      };
+    }.acc;
+    r = x - qf * 1.5707963267341256 - qf * 6.077100506506192e-11;
+    r2 = r * r;
+    sv = loop n {
+      initial term = r;
+      initial .acc = r;
+      while n < 12;
+      d = int_to_f64_exact((2 * n + 2) * (2 * n + 3));
+      t1 = -term * r2 / d;
+      term' = t1;
+      acc' = acc + t1;
+    }.acc;
+    cv = loop n {
+      initial term = 1.0;
+      initial .acc = 1.0;
+      while n < 12;
+      d = int_to_f64_exact((2 * n + 1) * (2 * n + 2));
+      t1 = -term * r2 / d;
+      term' = t1;
+      acc' = acc + t1;
+    }.acc;
+    match q_mod { 0 -> (sv, cv), 1 -> (cv, -sv), 2 -> (-sv, -cv), _ -> (-cv, sv) }
+  }
+}
+
+/// Evaluates `erf(x)` to full IEEE 754 `f64` precision.
+local erf_exact_f64(x: f64) -> f64 {
+  sgn = if x < 0.0 then -1.0 else 1.0;
+  ax = f64_abs(x);
+  if ax >= 6.0 { sgn } else if ax <= 2.0 {
+    x2 = ax * ax;
+    acc = loop n {
+      initial term = ax;
+      initial .sum = ax;
+      while n < 39;
+      nf = int_to_f64_exact(n + 1);
+      t1 = term * (-x2 / nf);
+      term' = t1;
+      sum' = sum + t1 / int_to_f64_exact(2 * (n + 1) + 1);
+    }.sum;
+    sgn * 1.1283791670955126 * acc
+  } else {
+    cf = loop i {
+      initial .c = ax;
+      while i < 40;
+      k = 40 - i;
+      c' = ax + 0.5 * int_to_f64_exact(k) / c;
+    }.c;
+    erfc = ref_exp_f64(-ax * ax) / (1.7724538509055159 * cf);
+    sgn * (1.0 - erfc)
+  }
+}
+
+/// Evaluates the exact IEEE `f64` reference value for `func(x)` including `±0`, `±∞`, `NaN`.
+eval_approx_func_exact(func: RemezFuncKind, x: f64) -> f64 = match func {
+  #exp -> ref_exp_f64(x),
+  #sin -> if x == 0.0 { x } else {
+    s, _ = ref_sincos_f64(x);
+    s
+  },
+  #cos -> {
+    _, c = ref_sincos_f64(x);
+    c
+  },
+  #tanh -> if x != x || x == 0.0 { x } else if x > 20.0 { 1.0 } else if x < -20.0 { -1.0 } else {
+    ax = f64_abs(x);
+    e = ref_exp_f64(-2.0 * ax);
+    r = (1.0 - e) / (1.0 + e);
+    if x < 0.0 then -r else r
+  },
+  #sigmoid -> if x != x { x } else if x >= 0.0 { 1.0 / (1.0 + ref_exp_f64(-x)) } else {
+    e = ref_exp_f64(x);
+    e / (1.0 + e)
+  },
+  #gelu -> if x != x || x == 0.0 { x } else if x == 1.0 / 0.0 { 1.0 / 0.0 } else if x == -1.0 / 0.0 {
+    0.0
+  } else { 0.5 * x * (1.0 + erf_exact_f64(x * 0.7071067811865476)) },
+};
+
+/// Evaluates the exact IEEE `f64` reference value for `Rcp`, `Rsqrt`, or `Sqrt`.
+eval_newton_func_exact(func: NewtonFuncKind, x: f64) -> f64 = match func {
+  #rcp -> 1.0 / x,
+  #rsqrt -> 1.0 / f64_sqrt(x),
+  #sqrt -> f64_sqrt(x),
+};
+
+/// Exact schoolbook complex multiplication `(a0 + i*a1)(b0 + i*b1)` with `i64` wraparound.
+eval_gauss_complex_i64_ref(a: [int], b: [int]) -> [int] {
+  a0 = a[0] else #outOfBounds -> 0;
+  a1 = a[1] else #outOfBounds -> 0;
+  b0 = b[0] else #outOfBounds -> 0;
+  b1 = b[1] else #outOfBounds -> 0;
+  [wrap_i64(wrap_i64(a0 * b0) - wrap_i64(a1 * b1)), wrap_i64(wrap_i64(a0 * b1) + wrap_i64(a1 * b0))]
+}
+
+/// Exact schoolbook Hamilton quaternion multiplication with `i64` wraparound.
+eval_de_groote_quat_i64_ref(a: [int], b: [int]) -> [int] {
+  a0 = a[0] else #outOfBounds -> 0;
+  a1 = a[1] else #outOfBounds -> 0;
+  a2 = a[2] else #outOfBounds -> 0;
+  a3 = a[3] else #outOfBounds -> 0;
+  b0 = b[0] else #outOfBounds -> 0;
+  b1 = b[1] else #outOfBounds -> 0;
+  b2 = b[2] else #outOfBounds -> 0;
+  b3 = b[3] else #outOfBounds -> 0;
+  c0 = wrap_i64(wrap_i64(wrap_i64(a0 * b0) - wrap_i64(a1 * b1)) - wrap_i64(a2 * b2) - wrap_i64(a3 * b3));
+  c1 = wrap_i64(wrap_i64(wrap_i64(a0 * b1) + wrap_i64(a1 * b0)) + wrap_i64(a2 * b3) - wrap_i64(a3 * b2));
+  c2 = wrap_i64(wrap_i64(wrap_i64(a0 * b2) - wrap_i64(a1 * b3)) + wrap_i64(a2 * b0) + wrap_i64(a3 * b1));
+  c3 = wrap_i64(wrap_i64(wrap_i64(a0 * b3) + wrap_i64(a1 * b2)) - wrap_i64(a2 * b1) + wrap_i64(a3 * b0));
+  [c0, c1, c2, c3]
+}
+
+/// Exact schoolbook 2-limb polynomial multiplication `(a0 + a1*x)(b0 + b1*x)`.
+eval_karatsuba_2limb_i64_ref(a: [int], b: [int]) -> [int] {
+  a0 = a[0] else #outOfBounds -> 0;
+  a1 = a[1] else #outOfBounds -> 0;
+  b0 = b[0] else #outOfBounds -> 0;
+  b1 = b[1] else #outOfBounds -> 0;
+  [wrap_i64(a0 * b0), wrap_i64(wrap_i64(a0 * b1) + wrap_i64(a1 * b0)), wrap_i64(a1 * b1)]
+}
+
+/// Exact schoolbook 2x2 integer matrix multiplication in row-major order.
+eval_strassen_2x2_i64_ref(a: [int], b: [int]) -> [int] {
+  a0 = a[0] else #outOfBounds -> 0;
+  a1 = a[1] else #outOfBounds -> 0;
+  a2 = a[2] else #outOfBounds -> 0;
+  a3 = a[3] else #outOfBounds -> 0;
+  b0 = b[0] else #outOfBounds -> 0;
+  b1 = b[1] else #outOfBounds -> 0;
+  b2 = b[2] else #outOfBounds -> 0;
+  b3 = b[3] else #outOfBounds -> 0;
+  [
+    wrap_i64(wrap_i64(a0 * b0) + wrap_i64(a1 * b2)),
+    wrap_i64(wrap_i64(a0 * b1) + wrap_i64(a1 * b3)),
+    wrap_i64(wrap_i64(a2 * b0) + wrap_i64(a3 * b2)),
+    wrap_i64(wrap_i64(a2 * b1) + wrap_i64(a3 * b3)),
+  ]
+}
+
+/// Exact schoolbook 2x2 `f64` matrix multiplication in row-major order.
+eval_strassen_2x2_f64_ref(a: [f64], b: [f64]) -> [f64] {
+  a0 = a[0] else #outOfBounds -> 0.0;
+  a1 = a[1] else #outOfBounds -> 0.0;
+  a2 = a[2] else #outOfBounds -> 0.0;
+  a3 = a[3] else #outOfBounds -> 0.0;
+  b0 = b[0] else #outOfBounds -> 0.0;
+  b1 = b[1] else #outOfBounds -> 0.0;
+  b2 = b[2] else #outOfBounds -> 0.0;
+  b3 = b[3] else #outOfBounds -> 0.0;
+  [a0 * b0 + a1 * b2, a0 * b1 + a1 * b3, a2 * b0 + a3 * b2, a2 * b1 + a3 * b3]
+}
+
+/// Exact schoolbook 2x2 `f32`-carrier matrix multiplication in row-major order.
+eval_strassen_2x2_f32_ref(a: [f64], b: [f64]) -> [f64] = eval_strassen_2x2_f64_ref(a, b);

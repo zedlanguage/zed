@@ -1,0 +1,227 @@
+//! Zero-allocation bidirectional `TaggedWord` <-> niched-register codecs and RC sentinel bypass checks.
+//!
+//! Mirrors: crates/zed-codegen/src/abi_dual/codec.rs
+
+import codegen.abi_dual.model.{AbiDualError, DualNichePlan, dual_niche_plan_atoms};
+
+import codegen.s1_core.str_util.{binary_search_int};
+
+import ds.id.{u32_max};
+
+import num.float.{CANON_F32_NAN_BITS, F64_ABS_MASK, F64_POS_INF_BITS, f32_bits_to_f64, f64_to_bits};
+
+import rt.word.{Word};
+
+import rt.word_atoms.{
+  canon_nan_bits,
+  i64_to_u64_bits,
+  mask_u32,
+  mask_u64,
+  tag_atom,
+  tag_bool,
+  tag_f64,
+  tag_heap_ptr,
+  tag_int,
+  tag_unit,
+  u64_bits_to_i64,
+};
+
+/// 16-byte `(tag, payload)` mirror of runtime `Word` for niche codec verification.
+struct TaggedWord { tag: int, payload: int }
+
+/// Projects a runtime [Word] into a [TaggedWord].
+tagged_word_from_word(w: Word) -> TaggedWord = TaggedWord(tag: w.tag, payload: w.payload);
+
+/// Constructs a signed integer [TaggedWord].
+tagged_word_int(v: int) -> TaggedWord = TaggedWord(tag: tag_int(), payload: i64_to_u64_bits(v));
+
+/// Constructs a bare atom [TaggedWord].
+tagged_word_atom(id: int) -> TaggedWord = TaggedWord(tag: tag_atom(), payload: mask_u32(id));
+
+/// Constructs a float [TaggedWord] preserving exact IEEE 754 bit patterns.
+tagged_word_f64_bits(bits: int) -> TaggedWord = TaggedWord(tag: tag_f64(), payload: mask_u64(bits));
+
+/// Constructs an abstract heap-pointer [TaggedWord] for ABI codec checking.
+tagged_word_heap_ptr(addr: int) -> TaggedWord = TaggedWord(tag: tag_heap_ptr(), payload: mask_u64(addr));
+
+/// Returns `true` iff IEEE 754 `f64` bit pattern [bits] encodes NaN.
+local f64_bits_is_nan(bits: int) -> bool = bitAnd(mask_u64(bits), F64_ABS_MASK) > F64_POS_INF_BITS;
+
+/// Checks exact lossless `f64 -> f32` narrowing and returns the 32-bit `f32` pattern if lossless.
+local exact_f64_bits_to_f32_bits(bits64: int) -> int | #lossy {
+  u = mask_u64(bits64);
+  sign = bitAnd(shr(u, 63), 1);
+  exp64 = bitAnd(shr(u, 52), 2047);
+  frac64 = bitAnd(u, shl(1, 52) - 1);
+  if exp64 == 2047 {
+    if frac64 != 0 { CANON_F32_NAN_BITS } else { bitOr(shl(sign, 31), 2139095040) }
+  } else if exp64 == 0 && frac64 == 0 { shl(sign, 31) } else {
+    exp32 = exp64 - 1023 + 127;
+    if exp32 <= 0 || exp32 >= 255 { #lossy } else if bitAnd(frac64, 536870911) != 0 { #lossy } else {
+      frac32 = shr(frac64, 29);
+      bitOr(bitOr(shl(sign, 31), shl(exp32, 23)), frac32)
+    }
+  }
+}
+
+/// Returns `true` iff raw niched register value [raw] bypasses Perceus RC traffic under [plan].
+niche_raw_skips_rc(plan: DualNichePlan, raw: int) -> bool = match plan.kind {
+  #nichedI64(_) -> true,
+  #nichedF64 -> true,
+  #unboxedScalar -> true,
+  #nichedPtr(_) -> raw == 0 || bitAnd(raw, 7) != 0,
+  #unboxedSingleton -> plan.skips_rc_on_sentinels,
+  #standardWord -> false,
+};
+
+/// Encodes a `NichedI64` tagged word into a single 64-bit register pattern.
+local encode_niched_i64(atoms: [int], word: TaggedWord) -> #ok(int) | #err(AbiDualError) {
+  if word.tag == tag_int() {
+    signed = u64_bits_to_i64(word.payload);
+    if signed < 0 {
+      #err(#invalidNicheValue("NichedI64 requires non-negative integer in 0..=i64::MAX"))
+    } else { #ok(mask_u64(word.payload)) }
+  } else if word.tag == tag_atom() {
+    if word.payload < 0 || word.payload > u32_max() {
+      #err(#invalidNicheValue("atom id overflows u32"))
+    } else {
+      match binary_search_int(atoms, word.payload) {
+        #none -> #err(#invalidNicheValue("bare atom not in NichedI64 set")),
+        pos -> #ok(i64_to_u64_bits(0 - (pos + 1))),
+      }
+    }
+  } else { #err(#invalidNicheValue("NichedI64 accepts only INT or bare ATOM Word")) }
+}
+
+/// Encodes a `NichedPtr` tagged word into a single 64-bit pointer/sentinel register pattern.
+local encode_niched_ptr(atoms: [int], word: TaggedWord) -> #ok(int) | #err(AbiDualError) {
+  if word.tag == tag_heap_ptr() {
+    p = mask_u64(word.payload);
+    if p == 0 || bitAnd(p, 7) != 0 {
+      #err(#invalidNicheValue("NichedPtr requires non-null 8-byte-aligned heap pointer"))
+    } else { #ok(p) }
+  } else if word.tag == tag_atom() {
+    if word.payload < 0 || word.payload > u32_max() {
+      #err(#invalidNicheValue("atom id overflows u32"))
+    } else {
+      match binary_search_int(atoms, word.payload) {
+        #none -> #err(#invalidNicheValue("bare atom not in NichedPtr set")),
+        pos -> #ok(pos),
+      }
+    }
+  } else { #err(#invalidNicheValue("NichedPtr accepts only HEAP_PTR or bare ATOM Word")) }
+}
+
+/// Encodes a `NichedF64` tagged word into a single 64-bit IEEE float register pattern.
+local encode_niched_f64(atoms: [int], word: TaggedWord) -> #ok(int) | #err(AbiDualError) {
+  if word.tag == tag_f64() {
+    if f64_bits_is_nan(word.payload) {
+      #err(#invalidNicheValue("NichedF64 forbids NaN float payload (reserved for bare atom)"))
+    } else { #ok(mask_u64(word.payload)) }
+  } else if word.tag == tag_atom() {
+    if word.payload < 0 || word.payload > u32_max() {
+      #err(#invalidNicheValue("atom id overflows u32"))
+    } else if atoms.len == 0 || (atoms[0] else #outOfBounds -> -1) != word.payload {
+      #err(#invalidNicheValue("bare atom does not match NichedF64 sentinel"))
+    } else { #ok(canon_nan_bits()) }
+  } else { #err(#invalidNicheValue("NichedF64 accepts only non-NaN F64 or bare ATOM Word")) }
+}
+
+/// Encodes an unboxed scalar or singleton tagged word into a single 64-bit register pattern.
+local encode_unboxed_scalar_or_singleton(plan: DualNichePlan, word: TaggedWord) -> #ok(int)
+  | #err(AbiDualError) {
+  if plan.register_bytes != 8 {
+    #err(#invalidNicheValue("16-byte UnboxedSingleton uses two-register Word ABI"))
+  } else if word.tag != plan.scalar_word_tag {
+    #err(#invalidNicheValue("Word tag does not match unboxed scalar or singleton payload tag"))
+  } else if plan.scalar_is_f32 {
+    match exact_f64_bits_to_f32_bits(word.payload) {
+      #lossy -> #err(#invalidNicheValue("f64 payload is not losslessly representable as f32")),
+      bits32 -> #ok(bits32),
+    }
+  } else if plan.scalar_word_tag == tag_bool() && word.payload > 1 {
+    #err(#invalidNicheValue("Bool payload must be 0 or 1"))
+  } else if plan.scalar_word_tag == tag_unit() && word.payload != 0 {
+    #err(#invalidNicheValue("Unit payload must be 0"))
+  } else if plan.scalar_word_tag == tag_atom() {
+    atoms = dual_niche_plan_atoms(plan);
+    if word.payload < 0 || word.payload > u32_max() {
+      #err(#invalidNicheValue("atom id overflows u32"))
+    } else if atoms.len > 0 && match binary_search_int(atoms, word.payload) { #none -> true, _ -> false } {
+      #err(#invalidNicheValue("bare atom not in UnboxedScalar atom union"))
+    } else { #ok(mask_u64(word.payload)) }
+  } else { #ok(mask_u64(word.payload)) }
+}
+
+/// Decodes a single 64-bit register value for `#unboxedSingleton` or `#unboxedScalar`.
+local decode_unboxed_scalar_or_singleton(plan: DualNichePlan, raw: int) -> #ok(TaggedWord)
+  | #err(AbiDualError) {
+  u = mask_u64(raw);
+  if plan.register_bytes != 8 {
+    #err(#invalidNicheRaw("16-byte UnboxedSingleton cannot decode from a single 64-bit register"))
+  } else if plan.scalar_is_f32 {
+    if u > u32_max() { #err(#invalidNicheRaw("f32 raw register has non-zero upper 32 bits")) } else {
+      promoted = f32_bits_to_f64(u);
+      #ok(tagged_word_f64_bits(f64_to_bits(promoted)))
+    }
+  } else if plan.scalar_word_tag == tag_bool() && u > 1 {
+    #err(#invalidNicheRaw("Bool raw register must be 0 or 1"))
+  } else if plan.scalar_word_tag == tag_unit() && u != 0 {
+    #err(#invalidNicheRaw("Unit raw register must be 0"))
+  } else if plan.kind == #unboxedSingleton
+    && plan.scalar_word_tag == tag_atom()
+    && plan.singleton_wrapper_tag != 0 {
+    if u != 0 && u != plan.singleton_wrapper_tag {
+      #err(#invalidNicheRaw("UnboxedSingleton raw register does not match singleton atom"))
+    } else { #ok(tagged_word_atom(plan.singleton_wrapper_tag)) }
+  } else if plan.scalar_word_tag == tag_atom() {
+    atoms = dual_niche_plan_atoms(plan);
+    if u > u32_max() { #err(#invalidNicheRaw("atom id overflows u32")) } else if atoms.len > 0
+      && match binary_search_int(atoms, u) { #none -> true, _ -> false } {
+      #err(#invalidNicheRaw("bare atom not in UnboxedScalar atom union"))
+    } else { #ok(tagged_word_atom(u)) }
+  } else { #ok(TaggedWord(tag: plan.scalar_word_tag, payload: u)) }
+}
+
+/// Encodes a 16-byte [TaggedWord] into a single 64-bit niched register value according to [plan].
+encode_niche_word(plan: DualNichePlan, word: TaggedWord) -> #ok(int) | #err(AbiDualError) {
+  atoms = dual_niche_plan_atoms(plan);
+  match plan.kind {
+    #nichedI64(_) -> encode_niched_i64(atoms, word),
+    #nichedPtr(_) -> encode_niched_ptr(atoms, word),
+    #nichedF64 -> encode_niched_f64(atoms, word),
+    #unboxedSingleton -> encode_unboxed_scalar_or_singleton(plan, word),
+    #unboxedScalar -> encode_unboxed_scalar_or_singleton(plan, word),
+    #standardWord -> #err(#invalidNicheValue("StandardWord requires 16-byte (tag, payload) ABI")),
+  }
+}
+
+/// Decodes a single 64-bit niched register value back to a canonical 16-byte [TaggedWord].
+decode_niche_word(plan: DualNichePlan, raw: int) -> #ok(TaggedWord) | #err(AbiDualError) {
+  atoms = dual_niche_plan_atoms(plan);
+  u = mask_u64(raw);
+  match plan.kind {
+    #nichedI64(_) -> {
+      signed = u64_bits_to_i64(u);
+      if signed >= 0 { #ok(TaggedWord(tag: tag_int(), payload: u)) } else {
+        idx = 0 - signed - 1;
+        if idx < 0 || idx >= atoms.len { #err(#invalidNicheRaw("NichedI64 sentinel atom unmapped")) } else {
+          #ok(tagged_word_atom(atoms[idx] else #outOfBounds -> 0))
+        }
+      }
+    },
+    #nichedPtr(_) -> if u == 0 || bitAnd(u, 7) != 0 {
+      if u >= atoms.len { #err(#invalidNicheRaw("NichedPtr sentinel atom unmapped")) } else {
+        #ok(tagged_word_atom(atoms[u] else #outOfBounds -> 0))
+      }
+    } else { #ok(tagged_word_heap_ptr(u)) },
+    #nichedF64 -> if f64_bits_is_nan(u) {
+      if atoms.len == 0 { #err(#invalidNicheRaw("NichedF64 missing sentinel atom")) } else {
+        #ok(tagged_word_atom(atoms[0] else #outOfBounds -> 0))
+      }
+    } else { #ok(tagged_word_f64_bits(u)) },
+    #unboxedSingleton -> decode_unboxed_scalar_or_singleton(plan, u),
+    #unboxedScalar -> decode_unboxed_scalar_or_singleton(plan, u),
+    #standardWord -> #err(#invalidNicheRaw("StandardWord cannot be decoded from a single 64-bit register")),
+  }
+}

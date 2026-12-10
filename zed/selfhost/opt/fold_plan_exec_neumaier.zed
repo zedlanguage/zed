@@ -1,0 +1,244 @@
+//! Allocation-free Neumaier compensated summation on the canonical binary tree (`NeumaierF64Tree`).
+//!
+//! Mirrors: crates/zed-opt/src/fold_plan_exec.rs (`NeumaierF64Tree` and `neumaier_combine`), split cleanly
+//! from `opt.fold_plan_exec` so every module stays well below 500 LOC.
+//!
+//! ## Invariants
+//! - Parallel 64-slot `sums` and `comps` arrays use [set_f64] to preserve Perceus `RC=1` in-place mutation.
+//! - `neumaier_f64_tree_finish` preserves `-0.0` whenever `sum` is non-finite or `comp == 0.0`.
+
+import num.float.{CANON_F64_NAN_BITS, f64_from_bits};
+
+/// Unrounded Neumaier compensated `(sum, comp)` pair.
+///
+/// ## Fields
+/// - [sum]: Running primary floating-point sum.
+/// - [comp]: Running compensation error term.
+struct NeumaierPair { sum: f64, comp: f64 }
+
+/// Optional [NeumaierPair] returned by [neumaier_f64_tree_finish_pair].
+///
+/// ## Fields
+/// - [has_pair]: `true` when [pair] is present.
+/// - [pair]: Combined [NeumaierPair] when [has_pair] is `true`.
+struct OptNeumaierPair { has_pair: bool, pair: NeumaierPair }
+
+/// Allocation-free Neumaier compensated summation on the canonical tree (`NeumaierF64Tree`).
+///
+/// Stores `(sums, comps)` as parallel 64-slot `[f64]` arrays for zero-copy `RC=1` updates.
+///
+/// ## Fields
+/// - [sums]: 64-slot primary sum array.
+/// - [comps]: 64-slot compensation array.
+/// - [mask]: Unsigned 64-bit occupancy bitmask (also equals the pushed element count).
+struct NeumaierF64Tree { sums: [f64], comps: [f64], mask: int }
+
+/// Allocates a length-[n] `f64` array filled with [val].
+///
+/// ## Params
+/// - [n]: Desired element count.
+/// - [val]: Repeated fill value.
+///
+/// ## Returns
+/// `[f64]` of length `max(0, n)`.
+fill_f64s(n: int, val: f64) -> [f64] = loop i {
+  initial out: [f64] = [];
+  while i < n;
+  out' = out.push(val);
+  out
+};
+
+/// Reads element [idx] of `f64` array [xs], returning [def] when out of bounds.
+///
+/// ## Params
+/// - [xs]: Source `f64` array.
+/// - [idx]: Zero-based element index.
+/// - [def]: Default fallback value.
+///
+/// ## Returns
+/// `xs[idx]` when in bounds, else [def].
+get_f64(xs: [f64], idx: int, def: f64) -> f64 = xs[idx] else #outOfBounds -> def;
+
+/// Updates element [idx] of `f64` array [xs] to [val] with Perceus `RC=1` linear ownership.
+///
+/// ## Params
+/// - [xs]: Owned `f64` array.
+/// - [idx]: Zero-based target index.
+/// - [val]: Replacement `f64` value.
+///
+/// ## Returns
+/// Updated `f64` array.
+set_f64(xs: [f64], idx: int, val: f64) -> [f64] = if idx >= 0 && idx < xs.len {
+  empty_xs: [f64] = [];
+  xs.set(idx, val) else #outOfBounds -> empty_xs
+} else { xs };
+
+/// Returns `true` iff IEEE binary64 [x] is `NaN`.
+///
+/// ## Params
+/// - [x]: IEEE `f64` value.
+///
+/// ## Returns
+/// `true` when `x != x`.
+f64_is_nan(x: f64) -> bool = x != x;
+
+/// Returns `true` iff IEEE binary64 [x] is finite (neither `NaN` nor infinite).
+///
+/// ## Params
+/// - [x]: IEEE `f64` value.
+///
+/// ## Returns
+/// `true` when [x] is finite.
+f64_is_finite(x: f64) -> bool = x == x && x != 1.0 / 0.0 && x != -1.0 / 0.0;
+
+/// Returns the non-negative magnitude of IEEE binary64 [x].
+///
+/// ## Params
+/// - [x]: IEEE `f64` value.
+///
+/// ## Returns
+/// Magnitude of [x].
+f64_abs(x: f64) -> f64 = if x < 0.0 then -x else x;
+
+/// Returns `true` iff non-NaN [x] carries a negative IEEE sign bit (including `-0.0`).
+///
+/// ## Params
+/// - [x]: Non-NaN IEEE `f64` value.
+///
+/// ## Returns
+/// `true` for negative values and `-0.0`.
+f64_is_sign_neg(x: f64) -> bool = x < 0.0 || x == 0.0 && 1.0 / x < 0.0;
+
+/// Returns the number of trailing zero bits of positive integer [x] (`x > 0`).
+///
+/// ## Params
+/// - [x]: Strictly positive integer bitmask.
+///
+/// ## Returns
+/// Zero-based index of the lowest set bit.
+local trailing_zeros_pos(x: int) -> int = loop {
+  initial cur = x;
+  initial tz = 0;
+  while cur > 0 && bitAnd(cur, 1) == 0;
+  cur' = shr(cur, 1);
+  tz' = tz + 1;
+  tz
+};
+
+/// Canonicalizes any IEEE `f64` `NaN` to canonical quiet `NaN`.
+///
+/// ## Params
+/// - [value]: Input `f64`.
+///
+/// ## Returns
+/// Canonical quiet `NaN` if [f64_is_nan] holds, otherwise [value].
+local canon_f64(value: f64) -> f64 = if f64_is_nan(value) then f64_from_bits(CANON_F64_NAN_BITS) else value;
+
+/// Combines two Neumaier compensated `(sum, comp)` pairs (`neumaier_combine`).
+///
+/// ## Params
+/// - [a]: Left [NeumaierPair].
+/// - [b]: Right [NeumaierPair].
+///
+/// ## Returns
+/// Combined [NeumaierPair].
+neumaier_combine(a: NeumaierPair, b: NeumaierPair) -> NeumaierPair {
+  s = a.sum + b.sum;
+  err = if f64_abs(a.sum) >= f64_abs(b.sum) then a.sum - s + b.sum else b.sum - s + a.sum;
+  NeumaierPair(sum: s, comp: a.comp + b.comp + err)
+}
+
+/// Applies final compensation to [pair] while preserving `-0.0` when `comp == 0.0` or non-finite.
+///
+/// ## Params
+/// - [pair]: Final [NeumaierPair].
+///
+/// ## Returns
+/// Canonicalized `f64`.
+finalize_neumaier(pair: NeumaierPair) -> f64 = canon_f64(
+  if f64_is_finite(pair.sum) && pair.comp != 0.0 then pair.sum + pair.comp else pair.sum,
+);
+
+/// Creates an empty [NeumaierF64Tree] (`NeumaierF64Tree::new`).
+///
+/// ## Returns
+/// Empty [NeumaierF64Tree].
+neumaier_f64_tree_new() -> NeumaierF64Tree = NeumaierF64Tree(
+  sums: fill_f64s(64, 0.0),
+  comps: fill_f64s(64, 0.0),
+  mask: 0,
+);
+
+/// Returns the number of elements pushed into [tree] (`NeumaierF64Tree::len`).
+///
+/// ## Params
+/// - [tree]: Active [NeumaierF64Tree].
+///
+/// ## Returns
+/// Element count stored in `tree.mask`.
+neumaier_f64_tree_len(tree: NeumaierF64Tree) -> int = tree.mask;
+
+/// Returns `true` when zero elements have been pushed into [tree] (`NeumaierF64Tree::is_empty`).
+///
+/// ## Params
+/// - [tree]: Active [NeumaierF64Tree].
+///
+/// ## Returns
+/// `true` iff `tree.mask == 0`.
+neumaier_f64_tree_is_empty(tree: NeumaierF64Tree) -> bool = tree.mask == 0;
+
+/// Pushes one leaf `(value, 0.0)` into [tree] in sequence order (`NeumaierF64Tree::push`).
+///
+/// ## Params
+/// - [tree]: Current [NeumaierF64Tree].
+/// - [value]: Next sequence `f64` value.
+///
+/// ## Returns
+/// Updated [NeumaierF64Tree].
+neumaier_f64_tree_push(tree: NeumaierF64Tree, value: f64) -> NeumaierF64Tree {
+  merged = loop h {
+    initial cur = NeumaierPair(sum: value, comp: 0.0);
+    initial m = tree.mask;
+    initial bit = 1;
+    initial final_h = 0;
+    while h < 64 && bitAnd(m, bit) != 0;
+    m' = m - bit;
+    left = NeumaierPair(sum: get_f64(tree.sums, h, 0.0), comp: get_f64(tree.comps, h, 0.0));
+    cur' = neumaier_combine(left, cur);
+    bit' = bit * 2;
+    final_h' = h + 1;
+    { cur:, m:, bit:, final_h: }
+  };
+  if merged.final_h < 64 {
+    next_sums = set_f64(tree.sums, merged.final_h, merged.cur.sum);
+    next_comps = set_f64(tree.comps, merged.final_h, merged.cur.comp);
+    NeumaierF64Tree(sums: next_sums, comps: next_comps, mask: bitOr(merged.m, merged.bit))
+  } else { tree with { mask = merged.m } }
+}
+
+/// Returns the combined unrounded [NeumaierPair] right to left (`NeumaierF64Tree::finish_pair`).
+///
+/// ## Params
+/// - [tree]: Finalized [NeumaierF64Tree].
+///
+/// ## Returns
+/// Present [OptNeumaierPair] when non-empty, else absent.
+neumaier_f64_tree_finish_pair(tree: NeumaierF64Tree) -> OptNeumaierPair = if tree.mask == 0 {
+  OptNeumaierPair(has_pair: false, pair: NeumaierPair(sum: 0.0, comp: 0.0))
+} else {
+  h0 = trailing_zeros_pos(tree.mask);
+  acc0 = NeumaierPair(sum: get_f64(tree.sums, h0, 0.0), comp: get_f64(tree.comps, h0, 0.0));
+  rem0 = bitAnd(tree.mask, tree.mask - 1);
+  // Fold active power-of-two blocks right to left, smallest block upward.
+  final_pair = loop {
+    initial rem = rem0;
+    initial acc = acc0;
+    while rem != 0;
+    h = trailing_zeros_pos(rem);
+    rem' = bitAnd(rem, rem - 1);
+    left = NeumaierPair(sum: get_f64(tree.sums, h, 0.0), comp: get_f64(tree.comps, h, 0.0));
+    acc' = neumaier_combine(left, acc);
+    acc
+  };
+  OptNeumaierPair(has_pair: true, pair: final_pair)
+};

@@ -1,0 +1,395 @@
+//! Lookup queries, canonical LLVM/GCC/Zed reference pipelines, and canonical BLAKE3 survey digest for the
+//! 38-pass optimization survey.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/catalog.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - [pass_entry] exhaustively dispatches all 38 `ClassicalPassId` variants with zero wildcards.
+//! - [survey_digest] hashes every catalog entry and all 4 reference pipelines using the exact framed BLAKE3
+//!   sequence of Rust `zed_opt::strategy::survey_digest`, yielding a bit-identical 32-byte `Digest`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+import opt.strategy.catalog_core.{
+  e_cfg_simplify,
+  e_correlated_value_prop_vrp,
+  e_dce_adce,
+  e_gvn_pre,
+  e_inst_combine_match_pd,
+  e_jump_threading,
+  e_loop_simplify_lcssa,
+  e_mem2reg_sroa,
+  e_reassociate,
+  e_sccp_ipsccp,
+};
+
+import opt.strategy.catalog_core_inline.{
+  e_arg_promotion,
+  e_bounds_check_elim,
+  e_devirtualize_defunc,
+  e_function_attrs,
+  e_gcc_ipa_sra,
+  e_inliner,
+  e_speculative_execution,
+  e_strength_reduction_fast_div,
+  e_tail_call_elim_contify,
+};
+
+import opt.strategy.catalog_loop.{
+  e_fast_math_reassoc,
+  e_ind_var_simplify_scev,
+  e_licm,
+  e_loop_fusion_deforest,
+  e_loop_idiom_recognize,
+  e_loop_unroll,
+  e_loop_unswitch,
+  e_loop_vectorize,
+  e_polyhedral_polly_graphite,
+  e_slp_vectorizer,
+};
+
+import opt.strategy.catalog_loop_mem.{
+  e_alias_analysis,
+  e_dead_store_elim,
+  e_escape_analysis_stack_alloc,
+  e_gcc_rtl_combine,
+  e_if_conversion,
+  e_instruction_select,
+  e_memcpy_opt,
+  e_peephole_machine_sink,
+  e_register_alloc,
+};
+
+import opt.strategy.types.{
+  ClassicalPassEntry,
+  ClassicalPassId,
+  all_classical_passes,
+  classical_pass_index,
+  compiler_origin_tag,
+  middle_end_phase_tag,
+  pass_complexity_tag,
+  zed_disposition_tag,
+};
+
+/// Returns the canonical BLAKE3 domain tag for [survey_digest].
+///
+/// ## Returns
+/// `"zed.opt.llvm_gcc_survey.v1"`.
+survey_digest_domain() -> Utf8String = "zed.opt.llvm_gcc_survey.v1";
+
+/// Exhaustive wildcard-free $O(1)$ lookup returning the `ClassicalPassEntry` for [id].
+///
+/// ## Params
+/// - [id]: Target `ClassicalPassId`.
+///
+/// ## Returns
+/// Complete `ClassicalPassEntry` metadata record for [id].
+pass_entry(id: ClassicalPassId) -> ClassicalPassEntry = match id {
+  #mem2RegSroa -> e_mem2reg_sroa(),
+  #cfgSimplify -> e_cfg_simplify(),
+  #loopSimplifyLcssa -> e_loop_simplify_lcssa(),
+  #instCombineMatchPd -> e_inst_combine_match_pd(),
+  #reassociate -> e_reassociate(),
+  #sccpIpsccp -> e_sccp_ipsccp(),
+  #gvnPre -> e_gvn_pre(),
+  #dceAdce -> e_dce_adce(),
+  #jumpThreading -> e_jump_threading(),
+  #correlatedValuePropVrp -> e_correlated_value_prop_vrp(),
+  #boundsCheckElim -> e_bounds_check_elim(),
+  #strengthReductionFastDiv -> e_strength_reduction_fast_div(),
+  #functionAttrs -> e_function_attrs(),
+  #inliner -> e_inliner(),
+  #argPromotion -> e_arg_promotion(),
+  #gccIpaSra -> e_gcc_ipa_sra(),
+  #tailCallElimContify -> e_tail_call_elim_contify(),
+  #devirtualizeDefunc -> e_devirtualize_defunc(),
+  #speculativeExecution -> e_speculative_execution(),
+  #licm -> e_licm(),
+  #indVarSimplifyScev -> e_ind_var_simplify_scev(),
+  #loopUnswitch -> e_loop_unswitch(),
+  #loopFusionDeforest -> e_loop_fusion_deforest(),
+  #loopIdiomRecognize -> e_loop_idiom_recognize(),
+  #loopUnroll -> e_loop_unroll(),
+  #polyhedralPollyGraphite -> e_polyhedral_polly_graphite(),
+  #fastMathReassoc -> e_fast_math_reassoc(),
+  #loopVectorize -> e_loop_vectorize(),
+  #slpVectorizer -> e_slp_vectorizer(),
+  #aliasAnalysisAndersenSteensgaard -> e_alias_analysis(),
+  #deadStoreElim -> e_dead_store_elim(),
+  #memCpyOpt -> e_memcpy_opt(),
+  #escapeAnalysisStackAlloc -> e_escape_analysis_stack_alloc(),
+  #instructionSelect -> e_instruction_select(),
+  #gccRtlCombine -> e_gcc_rtl_combine(),
+  #ifConversion -> e_if_conversion(),
+  #registerAlloc -> e_register_alloc(),
+  #peepholeMachineSink -> e_peephole_machine_sink(),
+};
+
+/// Returns all 9 classical passes completely eliminated by construction on Zed's RVSDG ZIR.
+///
+/// ## Returns
+/// Ordered array of 9 `#eliminatedByConstruction` pass identifiers.
+passes_eliminated_by_zed() -> [ClassicalPassId] = [
+  #mem2RegSroa,
+  #cfgSimplify,
+  #loopSimplifyLcssa,
+  #jumpThreading,
+  #functionAttrs,
+  #argPromotion,
+  #gccIpaSra,
+  #aliasAnalysisAndersenSteensgaard,
+  #deadStoreElim,
+];
+
+/// Returns all 9 classical passes simplified to $O(1)$ or $O(V + E)$ proof queries on RVSDG ZIR.
+///
+/// ## Returns
+/// Ordered array of 9 `#simplifiedToLinearProof` pass identifiers.
+passes_simplified_by_zed() -> [ClassicalPassId] = [
+  #sccpIpsccp,
+  #dceAdce,
+  #correlatedValuePropVrp,
+  #boundsCheckElim,
+  #speculativeExecution,
+  #licm,
+  #indVarSimplifyScev,
+  #polyhedralPollyGraphite,
+  #escapeAnalysisStackAlloc,
+];
+
+/// Returns all classical passes rejected for semantic soundness.
+///
+/// ## Returns
+/// Array containing `[#fastMathReassoc]`.
+passes_rejected_for_soundness() -> [ClassicalPassId] = [#fastMathReassoc];
+
+/// Returns `true` iff [id] has disposition `#eliminatedByConstruction`.
+///
+/// ## Params
+/// - [id]: Target `ClassicalPassId`.
+///
+/// ## Returns
+/// `true` when eliminated by construction on RVSDG ZIR.
+is_eliminated_by_zed(id: ClassicalPassId) -> bool = match pass_entry(id).disposition {
+  #eliminatedByConstruction -> true,
+  _ -> false,
+};
+
+/// Scans [slice] linearly to test whether [target] is present.
+///
+/// ## Params
+/// - [slice]: Pass identifier list to inspect.
+/// - [target]: Pass identifier being searched for.
+///
+/// ## Returns
+/// `true` iff [target] appears in [slice].
+local slice_contains_pass(slice: [ClassicalPassId], target: ClassicalPassId) -> bool {
+  want = classical_pass_index(target);
+  // Compare dense indices to stay allocation-free and wildcard-free.
+  loop i {
+    initial .found = false;
+    while i < slice.len && !found;
+    cur = slice[i] else #outOfBounds -> #mem2RegSroa;
+    if classical_pass_index(cur) == want {
+      found' = true;
+    };
+  }.found
+}
+
+/// Pairwise phase-ordering check verifying that [prev] may legally precede [next].
+///
+/// Enforces all three ordering invariants:
+/// 1. `pass_entry(prev).phase <= pass_entry(next).phase`,
+/// 2. [prev] does not declare [next] as a prerequisite,
+/// 3. neither pass declares the other in `invalidates_or_conflicts`.
+///
+/// ## Params
+/// - [prev]: Earlier candidate pass.
+/// - [next]: Later candidate pass.
+///
+/// ## Returns
+/// `true` iff [prev] may legally precede [next].
+phase_order_ok(prev: ClassicalPassId, next: ClassicalPassId) -> bool {
+  e_prev = pass_entry(prev);
+  e_next = pass_entry(next);
+  // Phase numbers must be monotonically non-decreasing.
+  if middle_end_phase_tag(e_prev.phase) > middle_end_phase_tag(e_next.phase) {
+    false
+  } else if slice_contains_pass(e_prev.requires_phases, next) {
+    // A pass cannot precede one of its own declared prerequisites.
+    false
+  } else if slice_contains_pass(e_prev.invalidates_or_conflicts, next)
+    || slice_contains_pass(e_next.invalidates_or_conflicts, prev) {
+    // Mutually conflicting or invalidating passes cannot be paired.
+    false
+  } else { true }
+}
+
+/// Returns the canonical 31-pass LLVM `-O3` reference middle-end/codegen pipeline.
+///
+/// ## Returns
+/// Ordered array of 31 `ClassicalPassId` entries.
+llvm_o3_reference_pipeline() -> [ClassicalPassId] = [
+  #mem2RegSroa,
+  #cfgSimplify,
+  #loopSimplifyLcssa,
+  #instCombineMatchPd,
+  #reassociate,
+  #sccpIpsccp,
+  #gvnPre,
+  #dceAdce,
+  #jumpThreading,
+  #correlatedValuePropVrp,
+  #boundsCheckElim,
+  #strengthReductionFastDiv,
+  #functionAttrs,
+  #inliner,
+  #argPromotion,
+  #tailCallElimContify,
+  #devirtualizeDefunc,
+  #licm,
+  #indVarSimplifyScev,
+  #loopFusionDeforest,
+  #loopIdiomRecognize,
+  #loopVectorize,
+  #slpVectorizer,
+  #aliasAnalysisAndersenSteensgaard,
+  #deadStoreElim,
+  #memCpyOpt,
+  #escapeAnalysisStackAlloc,
+  #instructionSelect,
+  #ifConversion,
+  #registerAlloc,
+  #peepholeMachineSink,
+];
+
+/// Returns the canonical 31-pass GCC `-O3` reference middle-end/codegen pipeline.
+///
+/// ## Returns
+/// Ordered array of 31 `ClassicalPassId` entries.
+gcc_o3_reference_pipeline() -> [ClassicalPassId] = [
+  #mem2RegSroa,
+  #cfgSimplify,
+  #loopSimplifyLcssa,
+  #instCombineMatchPd,
+  #reassociate,
+  #sccpIpsccp,
+  #gvnPre,
+  #dceAdce,
+  #jumpThreading,
+  #correlatedValuePropVrp,
+  #boundsCheckElim,
+  #strengthReductionFastDiv,
+  #functionAttrs,
+  #inliner,
+  #gccIpaSra,
+  #tailCallElimContify,
+  #devirtualizeDefunc,
+  #licm,
+  #indVarSimplifyScev,
+  #loopFusionDeforest,
+  #loopIdiomRecognize,
+  #loopVectorize,
+  #slpVectorizer,
+  #aliasAnalysisAndersenSteensgaard,
+  #deadStoreElim,
+  #memCpyOpt,
+  #instructionSelect,
+  #gccRtlCombine,
+  #ifConversion,
+  #registerAlloc,
+  #peepholeMachineSink,
+];
+
+/// Returns Zed's reduced 14-pass RVSDG ZIR pipeline (`0` eliminated passes, `0` super-$O(n \log n)$ passes,
+/// `100%` `@cryptosafe`-admissible).
+///
+/// ## Returns
+/// Ordered array of 14 `ClassicalPassId` entries.
+zed_reduced_pipeline() -> [ClassicalPassId] = [
+  #instCombineMatchPd,
+  #sccpIpsccp,
+  #dceAdce,
+  #correlatedValuePropVrp,
+  #boundsCheckElim,
+  #strengthReductionFastDiv,
+  #inliner,
+  #tailCallElimContify,
+  #indVarSimplifyScev,
+  #loopFusionDeforest,
+  #loopVectorize,
+  #instructionSelect,
+  #ifConversion,
+  #registerAlloc,
+];
+
+/// Returns Zed's `--debug` 7-pass location-preserving pipeline.
+///
+/// ## Returns
+/// Ordered array of 7 `ClassicalPassId` entries.
+zed_debug_pipeline() -> [ClassicalPassId] = [
+  #sccpIpsccp,
+  #dceAdce,
+  #correlatedValuePropVrp,
+  #boundsCheckElim,
+  #instructionSelect,
+  #ifConversion,
+  #registerAlloc,
+];
+
+/// Writes a length-prefixed sequence of `ClassicalPassId` indices into framed `Hasher` [h].
+///
+/// ## Params
+/// - [h]: Active `Hasher`.
+/// - [passes]: Ordered pass sequence.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_pass_slice(h: Hasher, passes: [ClassicalPassId]) -> Hasher {
+  h0 = h.write_u64(passes.len);
+  // Emit each pass index as a framed u8 matching Rust `h.write_u8(p.index() as u8)`.
+  loop i {
+    initial .acc = h0;
+    while i < passes.len;
+    p = passes[i] else #outOfBounds -> #mem2RegSroa;
+    acc' = acc.write_u8(classical_pass_index(p));
+  }.acc
+}
+
+/// Computes the deterministic canonical BLAKE3 digest over all 38 catalog entries and all canonical LLVM,
+/// GCC, and Zed reference pipelines.
+///
+/// ## Returns
+/// 32-byte `Digest` matching Rust `zed_opt::strategy::survey_digest()` bit-for-bit.
+survey_digest() -> Digest {
+  all_passes = all_classical_passes();
+  h0 = hasher_with_domain(survey_digest_domain()).write_u64(all_passes.len);
+  // Stream every catalog entry's fixed metadata bytes, strings, and edge slices in order.
+  h1 = loop i {
+    initial .h = h0;
+    while i < all_passes.len;
+    id = all_passes[i] else #outOfBounds -> #mem2RegSroa;
+    e = pass_entry(id);
+    meta = [
+      classical_pass_index(e.id),
+      compiler_origin_tag(e.origin),
+      middle_end_phase_tag(e.phase),
+      pass_complexity_tag(e.classical_cost),
+      pass_complexity_tag(e.zed_cost),
+      zed_disposition_tag(e.disposition),
+      if e.debug_safe then 1 else 0,
+      if e.cryptosafe_safe then 1 else 0,
+    ];
+    ha = h.write_bytes(meta).write_str(e.llvm_name).write_str(e.gcc_name).write_str(e.zed_static_proof);
+    hc = hash_pass_slice(ha, e.requires_phases);
+    h' = hash_pass_slice(hc, e.invalidates_or_conflicts);
+  }.h;
+  // Append the four canonical reference pipelines in exact Rust order.
+  h2 = hash_pass_slice(h1, llvm_o3_reference_pipeline());
+  h3 = hash_pass_slice(h2, gcc_o3_reference_pipeline());
+  h4 = hash_pass_slice(h3, zed_reduced_pipeline());
+  h5 = hash_pass_slice(h4, zed_debug_pipeline());
+  h5.finish
+}

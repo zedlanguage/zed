@@ -1,0 +1,209 @@
+//! Live UTF-16 LSP comment reflow adapter and JSON-RPC 2.0 response builders for `zedc lsp`.
+//!
+//! Mirrors: crates/zedc/src/lsp_commands.rs (`LspReflowResult`, `reflow_comment_for_lsp`, RPC writers).
+
+import diag.text_util.{diag_int_dec};
+
+import syntax.format.comment_reflow_cursor.{reflow_comment_at_cursor};
+
+import syntax.format.text_util.{trim_end_hs};
+
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_obj,
+  jw_begin_obj,
+  jw_end_obj,
+  jw_field_int,
+  jw_field_raw,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+import zedc.core.text.{str_lf_to_crlf, str_slice_bytes_safe};
+
+import zedc.lsp_json.{
+  line_span_at,
+  lsp_pos_to_byte_offset,
+  scalar_col_to_utf16_col,
+  str_utf16_len,
+  utf16_col_to_scalar_col,
+};
+
+import zedc.lsp_json_lex.{RpcId};
+
+/// Computed LSP UTF-16 `TextEdit` and post-reflow cursor coordinates.
+///
+/// Mirrors `LspReflowResult`.
+///
+/// ## Fields
+/// - [start_line]: Inclusive 0-based start line.
+/// - [end_line]: Exclusive or inclusive 0-based end line per trailing newline presence.
+/// - [end_utf16_char]: UTF-16 end character offset on [end_line].
+/// - [new_text]: Replacement text.
+/// - [cursor_line]: Post-reflow 0-based cursor line.
+/// - [cursor_utf16_char]: Post-reflow 0-based UTF-16 cursor column.
+struct LspReflowResult {
+  start_line: int,
+  end_line: int,
+  end_utf16_char: int,
+  new_text: Utf8String,
+  cursor_line: int,
+  cursor_utf16_char: int,
+}
+
+/// Begins a JSON-RPC 2.0 response envelope with `"jsonrpc":"2.0"` and `"id"`.
+///
+/// ## Params
+/// - [id]: Request identifier.
+///
+/// ## Returns
+/// Opened [JsonWriter].
+begin_rpc_response(id: RpcId) -> JsonWriter {
+  w0 = jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0");
+  match id {
+    #rpcNull -> jw_field_raw(w0, "id", "null"),
+    #rpcNum(n) -> jw_field_raw(w0, "id", n),
+    #rpcStr(s) -> jw_field_str(w0, "id", s),
+  }
+}
+
+/// Emits an LSP `TextEdit` object covering `(start_line, 0)..(end_line, end_char)`.
+///
+/// ## Params
+/// - [w]: Active JSON writer inside an array.
+/// - [start_line]: Inclusive start line.
+/// - [end_line]: End line.
+/// - [end_char]: UTF-16 end character offset.
+/// - [new_text]: Replacement text.
+///
+/// ## Returns
+/// Updated [JsonWriter].
+write_text_edit(
+  w: JsonWriter,
+  start_line: int,
+  end_line: int,
+  end_char: int,
+  new_text: Utf8String,
+) -> JsonWriter {
+  w0 = jw_begin_field_obj(jw_begin_obj(w), "range");
+  s0 = jw_field_int(jw_begin_field_obj(w0, "start"), "line", start_line);
+  w1 = jw_end_obj(jw_field_int(s0, "character", 0));
+  e0 = jw_field_int(jw_begin_field_obj(w1, "end"), "line", end_line);
+  w2 = jw_end_obj(jw_field_int(e0, "character", end_char));
+  jw_end_obj(jw_field_str(jw_end_obj(w2), "newText", new_text))
+}
+
+/// Renders a JSON-RPC 2.0 `{"jsonrpc":"2.0","id":...,"result":null}` reply.
+///
+/// ## Params
+/// - [id]: Request identifier.
+///
+/// ## Returns
+/// JSON-RPC response string.
+json_rpc_null_result(id: RpcId) -> Utf8String {
+  jw_finish(jw_end_obj(jw_field_raw(begin_rpc_response(id), "result", "null")))
+}
+
+/// Renders a JSON-RPC 2.0 error object with numeric [code] and [msg].
+///
+/// ## Params
+/// - [id]: Request identifier.
+/// - [code]: JSON-RPC integer error code.
+/// - [msg]: Human-readable error description.
+///
+/// ## Returns
+/// JSON-RPC error response string.
+json_rpc_error(id: RpcId, code: int, msg: Utf8String) -> Utf8String {
+  w0 = jw_begin_field_obj(begin_rpc_response(id), "error");
+  w1 = jw_field_str(jw_field_raw(w0, "code", diag_int_dec(code)), "message", msg);
+  jw_finish(jw_end_obj(jw_end_obj(w1)))
+}
+
+/// Counts LF line breaks and last-line scalar length inside [s].
+local count_lines_and_tail_cols(s: Utf8String) -> (int, int) {
+  bs = s.bytes();
+  n = bs.len;
+  st = loop i {
+    initial .nl_count = 0;
+    initial .last_start = 0;
+    while i < n;
+    if (bs[i] else #outOfBounds -> 0) == 10 {
+      nl_count' = nl_count + 1;
+      last_start' = i + 1;
+    };
+  };
+  tail = str_slice_bytes_safe(s, st.last_start, n);
+  (st.nl_count + 1, tail.len)
+}
+
+/// Computes an LSP UTF-16 `TextEdit` and post-reflow cursor position for a live comment reflow.
+///
+/// Mirrors `reflow_comment_for_lsp` in `O(bytes up to paragraph end)` time (returns `#none` immediately on
+/// non-comment lines with zero reflow allocation).
+///
+/// ## Params
+/// - [source]: Source document text.
+/// - [cursor_line]: Zero-based cursor line.
+/// - [cursor_utf16_char]: Zero-based UTF-16 cursor character offset.
+/// - [max_width]: Maximum column width.
+///
+/// ## Returns
+/// Computed [LspReflowResult], or `#none` when no edit is required.
+reflow_comment_for_lsp(
+  source: Utf8String,
+  cursor_line: int,
+  cursor_utf16_char: int,
+  max_width: int,
+) -> LspReflowResult | #none {
+  match line_span_at(source, cursor_line) {
+    #none -> #none,
+    cur_span -> {
+      scalar_col = utf16_col_to_scalar_col(cur_span.text, cursor_utf16_char);
+      match reflow_comment_at_cursor(source, cursor_line, scalar_col, max_width) {
+        #none -> #none,
+        edit -> {
+          last_idx = if edit.end_line_exclusive > 0 then edit.end_line_exclusive - 1 else 0;
+          match line_span_at(source, last_idx) {
+            #none -> #none,
+            last_span -> {
+              start_crlf = edit.start_line < last_idx
+                && match line_span_at(source, edit.start_line) { #none -> false, ss -> ss.is_crlf };
+              is_crlf = last_span.is_crlf || cur_span.is_crlf || start_crlf;
+              eol = if is_crlf then "\r\n" else "\n";
+              trimmed_cur = trim_end_hs(cur_span.text).len;
+              (emitted_lines, last_cols) = count_lines_and_tail_cols(edit.replacement);
+              last_emitted = edit.start_line + emitted_lines - 1;
+              keep_space = cursor_line == last_idx
+                && scalar_col > trimmed_cur
+                && edit.new_cursor_line == last_emitted
+                && edit.new_cursor_col == last_cols;
+              repl = if keep_space then edit.replacement ++ " " else edit.replacement;
+              new_col = if keep_space then edit.new_cursor_col + 1 else edit.new_cursor_col;
+              base_text = if is_crlf then str_lf_to_crlf(repl) else repl;
+              (end_line, end_u16, new_text) = if last_span.has_newline {
+                (edit.end_line_exclusive, 0, base_text ++ eol)
+              } else { (last_idx, str_utf16_len(last_span.text), base_text) };
+              orig_s = lsp_pos_to_byte_offset(source, edit.start_line, 0);
+              orig_e = lsp_pos_to_byte_offset(source, end_line, end_u16);
+              if str_slice_bytes_safe(source, orig_s, orig_e) == new_text { #none } else {
+                d_line = edit.new_cursor_line - edit.start_line;
+                rel_line = if d_line > 0 then d_line else 0;
+                cline = match line_span_at(new_text, rel_line) { #none -> "", sp -> sp.text };
+                cursor_u16 = scalar_col_to_utf16_col(cline, new_col);
+                LspReflowResult(
+                  start_line: edit.start_line,
+                  end_line:,
+                  end_utf16_char: end_u16,
+                  new_text:,
+                  cursor_line: edit.new_cursor_line,
+                  cursor_utf16_char: cursor_u16,
+                )
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}

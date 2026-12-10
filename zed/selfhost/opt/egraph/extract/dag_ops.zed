@@ -1,0 +1,376 @@
+//! Active sub-DAG discovery, marginal reuse costs, and bounded cycle guards for DAG extraction.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/extract/dag.rs.
+//!
+//! Companion module to `opt.egraph.extract.dag` mirroring `CycleGuardState`, `collect_active_dag`,
+//! `all_children_settled`, `marginal_cost_current`, `marginal_cost_candidate`, `apply_swap_ref_counts`, and
+//! `can_swap_without_cycle` from `crates/zed-opt/src/egraph/extract/dag.rs`.
+//!
+//! Invariants: each cycle check visits at most `MAX_CYCLE_CHECK_STEPS = 256` classes and answers "unsafe"
+//! when the budget runs out; guard stamps are generation-numbered, so the workspace is never cleared between
+//! checks; reference counts change only by the children of the swapped nodes. Complexity: $O(V + E)$ for
+//! active-DAG discovery and root depths; $O(256)$ per cycle check.
+
+import opt.egraph.extract.knuth_snap.{ExtractSnapshot, unset_idx};
+
+import opt.egraph.extract.model.{cost_sat_add};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_int, sorted_contains_int};
+
+/// Step budget for live-selection reachability cycle guards (`256`), ensuring refinement stays strictly
+/// $O(\text{passes} \cdot (V + E))$ even on deep adversarial DAGs.
+max_cycle_check_steps() -> int = 256;
+
+/// Reusable generation-stamped reachability workspace for [can_swap_without_cycle].
+///
+/// ## Fields
+/// - [stamp]: per-dense-class visit stamp array.
+/// - [cur_stamp]: monotonically incremented active stamp generation.
+struct CycleGuardState { stamp: [int], cur_stamp: int }
+
+/// Allocates a fresh [CycleGuardState] for [num_live] dense e-classes.
+///
+/// ## Params
+/// - [num_live]: number of live canonical e-classes in the snapshot.
+///
+/// ## Returns
+/// Zero-initialized [CycleGuardState].
+cycle_guard_new(num_live: int) -> CycleGuardState = CycleGuardState(
+  stamp: fill_ints(num_live, 0),
+  cur_stamp: 0,
+);
+
+/// Explicit post-order DFS frame for [collect_active_dag].
+///
+/// ## Fields
+/// - [c_idx]: dense e-class index.
+/// - [ready]: `false` on entry, `true` when closing after children.
+struct ActiveFrame { c_idx: int, ready: bool }
+
+/// Returns a sentinel [ActiveFrame] for typed array-indexing fallbacks.
+local active_frame_empty() -> ActiveFrame = ActiveFrame(c_idx: 0, ready: false);
+
+/// Pushes [fr] onto [buf] at logical height [top] without `RC=2` fallback.
+///
+/// ## Params
+/// - [buf]: uniquely owned [ActiveFrame] stack buffer.
+/// - [top]: logical stack height.
+/// - [fr]: frame to write.
+///
+/// ## Returns
+/// Updated stack buffer.
+local active_push(buf: [ActiveFrame], top: int, fr: ActiveFrame) -> [ActiveFrame] {
+  if top < buf.len { buf.set(top, fr) else #outOfBounds -> [] } else { buf.push(fr) }
+}
+
+/// Pushes integer [val] onto an $O(1)$-amortized explicit integer stack `(buf, top)`.
+///
+/// ## Params
+/// - [buf]: stack backing array.
+/// - [top]: logical stack height.
+/// - [val]: value to push.
+///
+/// ## Returns
+/// Tuple `(updated_buf, top + 1)`.
+local istack_push(buf: [int], top: int, val: int) -> ([int], int) {
+  if top < buf.len then (set_int(buf, top, val), top + 1) else (buf.push(val), top + 1)
+}
+
+/// Computes longest directed path lengths `d_root` from `snap.root_dense` along active edges.
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [selected]: active snapshot node index per dense class.
+/// - [order]: post-order active dense classes (`order.len - 1` is `root_dense`).
+///
+/// ## Returns
+/// Array `d_root` indexed by dense class (`-1` for unreachable classes).
+local compute_root_depths(snap: ExtractSnapshot, selected: [int], order: [int]) -> [int] {
+  num_live = snap.live_classes.len;
+  d0 = set_int(fill_ints(num_live, unset_idx()), snap.root_dense, 0);
+  n = order.len;
+  loop i {
+    initial .d_root = d0;
+    while i < n;
+    u = get_int(order, n - 1 - i, 0);
+    next_d = get_int(d_root, u, 0) + 1;
+    uniq = snap.node_unique_children[get_int(selected, u, 0)] else #outOfBounds -> [];
+    d_root' = loop j {
+      initial .dr = d_root;
+      while j < uniq.len;
+      ch = get_int(uniq, j, 0);
+      cur = get_int(dr, ch, unset_idx());
+      if cur < 0 || next_d > cur {
+        dr' = set_int(dr, ch, next_d);
+      };
+    }.dr;
+  }.d_root
+}
+
+/// Collects active reachable classes in bottom-up post-order along with `d_root` and `ref_count`.
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [selected]: currently selected snapshot node index per dense class.
+///
+/// ## Returns
+/// Tuple `(active_order, d_root, ref_count)`.
+collect_active_dag(snap: ExtractSnapshot, selected: [int]) -> ([int], [int], [int]) {
+  num_live = snap.live_classes.len;
+  rc0 = set_int(fill_ints(num_live, 0), snap.root_dense, 1);
+  init_fr = ActiveFrame(c_idx: snap.root_dense, ready: false);
+  // Iterative post-order DFS counting unique parent references per active class.
+  dfs = loop {
+    initial sbuf: [ActiveFrame] = [init_fr];
+    initial stop = 1;
+    initial visited = fill_bools(num_live, false);
+    initial done = fill_bools(num_live, false);
+    initial .rc = rc0;
+    initial .order: [int] = [];
+    while stop > 0;
+    fr = sbuf[stop - 1] else #outOfBounds -> active_frame_empty();
+    t0 = stop - 1;
+    is_done = done[fr.c_idx] else #outOfBounds -> false;
+    if is_done {
+      stop' = t0;
+    } else if !fr.ready {
+      is_vis = visited[fr.c_idx] else #outOfBounds -> false;
+      if is_vis {
+        stop' = t0;
+      } else {
+        visited' = set_bool(visited, fr.c_idx, true);
+        sb1 = active_push(sbuf, t0, ActiveFrame(c_idx: fr.c_idx, ready: true));
+        uniq = snap.node_unique_children[get_int(selected, fr.c_idx, 0)] else #outOfBounds -> [];
+        nc = uniq.len;
+        // Increment child reference counts and push unvisited children in reverse order.
+        scan = loop j {
+          initial .sb = sb1;
+          initial .st = t0 + 1;
+          initial .r = rc;
+          while j < nc;
+          ch = get_int(uniq, nc - 1 - j, 0);
+          r' = set_int(r, ch, get_int(r, ch, 0) + 1);
+          if !(visited[ch] else #outOfBounds -> false) {
+            sb' = active_push(sb, st, ActiveFrame(c_idx: ch, ready: false));
+            st' = st + 1;
+          };
+        };
+        sbuf' = scan.sb;
+        stop' = scan.st;
+        rc' = scan.r;
+      };
+    } else {
+      done' = set_bool(done, fr.c_idx, true);
+      order' = order.push(fr.c_idx);
+      stop' = t0;
+    };
+  };
+  d_root = compute_root_depths(snap, selected, dfs.order);
+  (dfs.order, d_root, dfs.rc)
+}
+
+/// Returns `true` iff every unique child class of snapshot node [n_idx] is settled in [settled].
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [n_idx]: candidate snapshot node index.
+/// - [settled]: settled boolean table from `KnuthSolution`.
+///
+/// ## Returns
+/// `true` when all unique children are settled.
+all_children_settled(snap: ExtractSnapshot, n_idx: int, settled: [bool]) -> bool {
+  uniq = snap.node_unique_children[n_idx] else #outOfBounds -> [];
+  loop i {
+    initial .ok = true;
+    while i < uniq.len && ok;
+    ch = get_int(uniq, i, 0);
+    if !(settled[ch] else #outOfBounds -> false) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Computes the marginal DAG cost of the currently selected node [cur_n].
+///
+/// Shared children with `ref_count[ch] > 1` remain materialized elsewhere and contribute `0`.
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [cur_n]: currently selected snapshot node index.
+/// - [ref_count]: active parent reference count per dense class.
+/// - [best_cost]: optimal tree cost per dense class.
+///
+/// ## Returns
+/// Saturated marginal cost of keeping [cur_n].
+marginal_cost_current(snap: ExtractSnapshot, cur_n: int, ref_count: [int], best_cost: [int]) -> int {
+  uniq = snap.node_unique_children[cur_n] else #outOfBounds -> [];
+  loop i {
+    initial .cost = get_int(snap.node_op_cost, cur_n, 0);
+    while i < uniq.len;
+    ch = get_int(uniq, i, 0);
+    if get_int(ref_count, ch, 0) == 1 {
+      cost' = cost_sat_add(cost, get_int(best_cost, ch, 0));
+    };
+  }.cost
+}
+
+/// Computes the marginal DAG cost of replacing [cur_n] with candidate [alt_n].
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [cur_n]: currently selected snapshot node index.
+/// - [alt_n]: candidate replacement snapshot node index.
+/// - [ref_count]: active parent reference count per dense class.
+/// - [best_cost]: optimal tree cost per dense class.
+///
+/// ## Returns
+/// Saturated marginal cost of switching to [alt_n].
+marginal_cost_candidate(
+  snap: ExtractSnapshot,
+  cur_n: int,
+  alt_n: int,
+  ref_count: [int],
+  best_cost: [int],
+) -> int {
+  cur_children = snap.node_unique_children[cur_n] else #outOfBounds -> [];
+  alt_children = snap.node_unique_children[alt_n] else #outOfBounds -> [];
+  loop i {
+    initial .cost = get_int(snap.node_op_cost, alt_n, 0);
+    while i < alt_children.len;
+    ch = get_int(alt_children, i, 0);
+    rc_ch = get_int(ref_count, ch, 0);
+    // Subtract `cur_n`'s own reference if `cur_n` also pointed to `ch`.
+    ext_refs = if sorted_contains_int(cur_children, ch) { if rc_ch > 0 then rc_ch - 1 else 0 } else { rc_ch };
+    if ext_refs == 0 {
+      cost' = cost_sat_add(cost, get_int(best_cost, ch, 0));
+    };
+  }.cost
+}
+
+/// Updates active child reference counts when swapping [old_n] to [new_n].
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [old_n]: replaced snapshot node index.
+/// - [new_n]: newly selected snapshot node index.
+/// - [ref_count]: reference count array (consumed uniquely).
+///
+/// ## Returns
+/// Updated reference count array.
+apply_swap_ref_counts(snap: ExtractSnapshot, old_n: int, new_n: int, ref_count: [int]) -> [int] {
+  old_ch = snap.node_unique_children[old_n] else #outOfBounds -> [];
+  new_ch = snap.node_unique_children[new_n] else #outOfBounds -> [];
+  rc1 = loop i {
+    initial .r = ref_count;
+    while i < old_ch.len;
+    ch = get_int(old_ch, i, 0);
+    v = get_int(r, ch, 0);
+    r' = set_int(r, ch, if v > 0 then v - 1 else 0);
+  }.r;
+  loop i {
+    initial .r = rc1;
+    while i < new_ch.len;
+    ch = get_int(new_ch, i, 0);
+    r' = set_int(r, ch, get_int(r, ch, 0) + 1);
+  }.r
+}
+
+/// Checks whether every child of [alt_n] is active and strictly deeper than [c_idx] in [d_root].
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [alt_n]: candidate snapshot node index.
+/// - [c_idx]: parent dense class index.
+/// - [d_root]: longest-path depth table from root (`-1` if inactive).
+///
+/// ## Returns
+/// `true` when adding `c_idx -> ch` strictly respects topological depth order `d_root`.
+is_strictly_deeper(snap: ExtractSnapshot, alt_n: int, c_idx: int, d_root: [int]) -> bool {
+  dc = get_int(d_root, c_idx, unset_idx());
+  uniq = snap.node_unique_children[alt_n] else #outOfBounds -> [];
+  loop i {
+    initial .ok = true;
+    while i < uniq.len && ok;
+    ch = get_int(uniq, i, 0);
+    dch = get_int(d_root, ch, unset_idx());
+    if dch < 0 || dch <= dc {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Verifies via bounded stamped DFS that selecting [alt_n] for [target_class] introduces no cycle.
+///
+/// Fails closed (returns `false`) if [target_class] is reachable or step budget `256` is exceeded.
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [selected]: active selected node array.
+/// - [target_class]: dense class considering the swap.
+/// - [alt_n]: candidate replacement snapshot node index.
+/// - [guard]: reusable [CycleGuardState].
+///
+/// ## Returns
+/// Tuple `(updated_guard, safe_to_swap)`.
+can_swap_without_cycle(
+  snap: ExtractSnapshot,
+  selected: [int],
+  target_class: int,
+  alt_n: int,
+  guard: CycleGuardState,
+) -> (CycleGuardState, bool) {
+  mark = guard.cur_stamp + 1;
+  alt_ch = snap.node_unique_children[alt_n] else #outOfBounds -> [];
+  seeded = loop i {
+    initial .st = guard.stamp;
+    initial .sbuf: [int] = [];
+    initial .stop = 0;
+    while i < alt_ch.len;
+    ch = get_int(alt_ch, i, 0);
+    st' = set_int(st, ch, mark);
+    (b2, t2) = istack_push(sbuf, stop, ch);
+    sbuf' = b2;
+    stop' = t2;
+  };
+  walk = loop {
+    initial .st = seeded.st;
+    initial sbuf = seeded.sbuf;
+    initial stop = seeded.stop;
+    initial steps = 0;
+    initial .safe = true;
+    while stop > 0 && safe;
+    u = get_int(sbuf, stop - 1, 0);
+    t0 = stop - 1;
+    s_next = steps + 1;
+    steps' = s_next;
+    if s_next > max_cycle_check_steps() {
+      safe' = false;
+      stop' = t0;
+    } else {
+      uch = snap.node_unique_children[get_int(selected, u, 0)] else #outOfBounds -> [];
+      exp = loop j {
+        initial .st2 = st;
+        initial .sb = sbuf;
+        initial .top = t0;
+        initial .ok = true;
+        while j < uch.len && ok;
+        ch = get_int(uch, j, 0);
+        if ch == target_class {
+          ok' = false;
+        } else if get_int(st2, ch, 0) != mark {
+          st2' = set_int(st2, ch, mark);
+          (b2, t2) = istack_push(sb, top, ch);
+          sb' = b2;
+          top' = t2;
+        };
+      };
+      st' = exp.st2;
+      sbuf' = exp.sb;
+      stop' = exp.top;
+      safe' = exp.ok;
+    };
+  };
+  (CycleGuardState(stamp: walk.st, cur_stamp: mark), walk.safe)
+}

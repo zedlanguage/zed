@@ -1,0 +1,249 @@
+//! Top-level antichain multicore CPU / GPU placement planner (`plan_placement` and `plan_placement_bound`).
+//!
+//! Mirrors: crates/zed-opt/src/placement/solver.rs (`empty_placement_plan`, `solve_from_unlocks`,
+//! `plan_placement`, and `plan_placement_bound`) in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Validates profile bounds, secret-value existence, structural module validity, and DDG acyclicity
+//!   fail-closed before producing any `PlacementPlan`.
+//! - [plan_placement_bound] verifies `cert_alpha_hash == alpha_hash_module(module, interner)` fail-closed.
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import opt.placement.hash.{hash_placement_plan};
+
+import opt.placement.input.{PlacementUnlockReport, sat_add_u64, sat_mul_u64, validate_ddg_ranks};
+
+import opt.placement.metrics.{build_ddg_csr, collect_unlock_sets, compute_antichains_and_ranks};
+
+import opt.placement.model.{
+  AntichainLevel,
+  NodePlacement,
+  PlacementConfig,
+  PlacementError,
+  PlacementPlan,
+  PlacementProfile,
+  placement_profile_validate,
+};
+
+import opt.placement.sched.{schedule_antichain_level};
+
+import opt.placement.sched_ds.{concat_placements};
+
+import zir.arr.{get_int};
+
+import zir.error_show.{zir_error_show};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.validate.{validate_module};
+
+/// Constructs the canonical empty `PlacementPlan` when `ddg_ranks` is empty.
+///
+/// ## Params
+/// - [profile]: Validated `PlacementProfile`.
+/// - [unlock_digest]: Upstream unlock report `Digest`.
+///
+/// ## Returns
+/// Hashed empty `PlacementPlan` with `brent_speedup_x100 = 100`.
+local empty_placement_plan(profile: PlacementProfile, unlock_digest: Digest) -> PlacementPlan {
+  draft = PlacementPlan(
+    profile:,
+    unlock_digest:,
+    levels: [],
+    placements: [],
+    max_antichain_width: 0,
+    total_work_us: 0,
+    critical_path_us: 0,
+    estimated_makespan_us: 0,
+    brent_speedup_x100: 100,
+    gpu_offloaded_count: 0,
+    cpu_parallel_count: 0,
+    cryptosafe_pinned_count: 0,
+    plan_digest: digest_zero(),
+  );
+  draft with { plan_digest = hash_placement_plan(draft) }
+}
+
+/// Checks that every `ValueId` in `config.secret_values` exists in `module.values`.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [config]: `PlacementConfig`.
+///
+/// ## Returns
+/// `#ok` iff all secret annotations are in bounds, else `#unknownSecretValue(sv)`.
+local check_secret_value_bounds(module: ZirModule, config: PlacementConfig) -> #ok | PlacementError {
+  nvals = module.values.len;
+  res = loop i {
+    initial .found = false;
+    initial .val = 0;
+    while i < config.secret_values.len && !found;
+    sv = get_int(config.secret_values, i, -1);
+    if sv < 0 || sv >= nvals {
+      found' = true;
+      val' = sv;
+    };
+  };
+  if res.found then #unknownSecretValue(res.val) else #ok
+}
+
+/// Partitions topological rank indices into level buckets `0..<level_count`.
+///
+/// ## Params
+/// - [topo_order]: Kahn topological order of rank indices.
+/// - [levels]: Longest-path level per rank index.
+/// - [level_count]: Total number of levels (`max_level + 1`).
+///
+/// ## Returns
+/// Array of level buckets `[[int]]`.
+local build_level_buckets(topo_order: [int], levels: [int], level_count: int) -> [[int]] {
+  empty_b: [int] = [];
+  empty_bs: [[int]] = [];
+  init = loop i {
+    initial .bs: [[int]] = [];
+    while i < level_count;
+    bs' = bs.push(empty_b);
+  }.bs;
+  loop i {
+    initial .bs = init;
+    while i < topo_order.len;
+    idx = get_int(topo_order, i, 0);
+    lv = get_int(levels, idx, 0);
+    if lv >= 0 && lv < level_count {
+      cur_b = bs[lv] else #outOfBounds -> empty_b;
+      bs' = bs.set(lv, cur_b.push(idx)) else #outOfBounds -> empty_bs;
+    };
+  }.bs
+}
+
+/// Core antichain placement solver assuming [unlocks] have already been verified.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [unlocks]: Verified `PlacementUnlockReport`.
+/// - [config]: `PlacementConfig`.
+///
+/// ## Returns
+/// Certified `PlacementPlan` or `PlacementError`.
+solve_from_unlocks(
+  module: ZirModule,
+  unlocks: PlacementUnlockReport,
+  config: PlacementConfig,
+) -> PlacementPlan | PlacementError = match placement_profile_validate(config.profile) {
+  #ok -> match check_secret_value_bounds(module, config) {
+    #ok -> if module.ddg_ranks.len == 0 { empty_placement_plan(config.profile, unlocks.report_digest) } else {
+      csr = build_ddg_csr(module);
+      metrics = compute_antichains_and_ranks(module, csr, config);
+      sets = collect_unlock_sets(module, unlocks);
+      level_count = metrics.max_level + 1;
+      buckets = build_level_buckets(metrics.topo_order, metrics.levels, level_count);
+      empty_b: [int] = [];
+      acc = loop lvl_idx {
+        initial .lvls: [AntichainLevel] = [];
+        initial .ps: [NodePlacement] = [];
+        initial .max_w = 0;
+        initial .tot_w = 0;
+        initial .makespan = 0;
+        initial .gpu_c = 0;
+        initial .cpu_c = 0;
+        initial .sec_c = 0;
+        while lvl_idx < level_count;
+        b = buckets[lvl_idx] else #outOfBounds -> empty_b;
+        out = schedule_antichain_level(module, lvl_idx, b, metrics, sets, config.profile);
+        max_w' = max(max_w, out.level_summary.parallel_width);
+        tot_w' = sat_add_u64(tot_w, out.level_summary.total_work_us);
+        makespan' = sat_add_u64(makespan, out.level_makespan_us);
+        gpu_c' = gpu_c + out.gpu_count;
+        cpu_c' = cpu_c + out.cpu_par_count;
+        sec_c' = sec_c + out.secret_count;
+        lvls' = lvls.push(out.level_summary);
+        ps' = concat_placements(ps, out.placements);
+      };
+      mk = acc.makespan;
+      brent = if mk > 0 { sat_mul_u64(acc.tot_w, 100) div mk } else { 100 };
+      draft = PlacementPlan(
+        profile: config.profile,
+        unlock_digest: unlocks.report_digest,
+        levels: acc.lvls,
+        placements: acc.ps,
+        max_antichain_width: acc.max_w,
+        total_work_us: acc.tot_w,
+        critical_path_us: metrics.critical_path_us,
+        estimated_makespan_us: acc.makespan,
+        brent_speedup_x100: brent,
+        gpu_offloaded_count: acc.gpu_c,
+        cpu_parallel_count: acc.cpu_c,
+        cryptosafe_pinned_count: acc.sec_c,
+        plan_digest: digest_zero(),
+      );
+      draft with { plan_digest = hash_placement_plan(draft) }
+    },
+    err -> err,
+  },
+  err -> err,
+};
+
+/// Validates [module] and `module.ddg_ranks` fail-closed before placement planning.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+///
+/// ## Returns
+/// `#ok` iff module and DDG rank partial order are valid, else `PlacementError`.
+local validate_placement_input(module: ZirModule) -> #ok | PlacementError = match validate_module(module) {
+  #err(e) -> #invalidZir(zir_error_show(e)),
+  #ok -> match validate_ddg_ranks(module.ddg_ranks) {
+    #ok -> #ok,
+    #duplicateDdgRankValue(_) -> #ddgUnlockErr("duplicate DDG rank entry for ValueId"),
+    #unrankedDdgSource(_, _) -> #ddgUnlockErr("DDG rank edge references unranked source value"),
+    #ddgRankCycleDetected(_, _) -> #ddgUnlockErr("cyclic DDG rank dependency detected"),
+  },
+};
+
+/// Computes a deterministic $O(V + E)$ antichain-guided multicore CPU / GPU placement plan.
+///
+/// ## Params
+/// - [module]: Source `ZirModule` carrying `ddg_ranks` and `remaps`.
+/// - [unlocks]: Certified `PlacementUnlockReport`.
+/// - [config]: `PlacementConfig`.
+///
+/// ## Returns
+/// Certified `PlacementPlan` or fail-closed `PlacementError`.
+plan_placement(module: ZirModule, unlocks: PlacementUnlockReport, config: PlacementConfig) -> PlacementPlan
+  | PlacementError = match validate_placement_input(module) {
+  #ok -> solve_from_unlocks(module, unlocks, config),
+  err -> err,
+};
+
+/// Module-bound variant of [plan_placement] checking
+/// `cert_alpha_hash == alpha_hash_module(module, interner)`.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [cert_alpha_hash]: Module alpha-hash carried inside the caller's `TraceOrderCert`.
+/// - [interner]: Active `StringInterner` for canonical alpha hashing.
+/// - [unlocks]: Certified `PlacementUnlockReport`.
+/// - [config]: `PlacementConfig`.
+///
+/// ## Returns
+/// Certified `PlacementPlan` or fail-closed `PlacementError`.
+plan_placement_bound(
+  module: ZirModule,
+  cert_alpha_hash: Digest,
+  interner: StringInterner,
+  unlocks: PlacementUnlockReport,
+  config: PlacementConfig,
+) -> PlacementPlan | PlacementError = match validate_placement_input(module) {
+  #ok -> match alpha_hash_module(module, interner) {
+    #err(e) -> #invalidZir(zir_error_show(e)),
+    actual_hash -> if !digest_eq(cert_alpha_hash, actual_hash) {
+      #ddgUnlockErr("TraceOrderCert module alpha hash mismatch")
+    } else { solve_from_unlocks(module, unlocks, config) },
+  },
+  err -> err,
+};

@@ -1,0 +1,194 @@
+//! Executable LLVM & GCC middle-end/codegen optimization pass and phase-ordering survey catalog, canonical
+//! reference pipelines, complexity-floor policy, optimal per-phase strategy planner, and fail-closed
+//! $O(V + E)$ pipeline validator.
+//!
+//! Mirrors: crates/zed-opt/src/strategy.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed, tying together
+//! `opt.strategy.{types, catalog, policy, validate, validate_dag, complexity_floor}` and
+//! `opt.strategy.{opt_plan_types, opt_plan_data, opt_plan}`.
+//!
+//! ## Invariants
+//! - Every canonical reference pipeline passes validation under its target policy.
+//! - [strategy_digest_pair] returns bit-exact BLAKE3 digests matching Rust `survey_digest()` and
+//!   `opt_strategy_digest()`.
+
+import hash.digest.{Digest};
+
+import opt.strategy.catalog.{
+  gcc_o3_reference_pipeline,
+  llvm_o3_reference_pipeline,
+  survey_digest,
+  zed_debug_pipeline,
+  zed_reduced_pipeline,
+};
+
+import opt.strategy.complexity_floor.{AlgebraicRewriteKind, validate_complexity_floor_canonical};
+
+import opt.strategy.opt_plan.{opt_strategy_digest, validate_opt_strategy_plan};
+
+import opt.strategy.opt_plan_data.{opt_pipeline_for_mode, verify_cryptosafe_stage_pass_invariant};
+
+import opt.strategy.opt_plan_types.{all_opt_strategy_modes};
+
+import opt.strategy.policy.{
+  PhaseValidationError,
+  ValidatedPhasePipeline,
+  pipeline_policy_classical_o3,
+  pipeline_policy_zed_cryptosafe,
+  pipeline_policy_zed_debug,
+  pipeline_policy_zed_speed,
+};
+
+import opt.strategy.validate.{compare_pipelines, validate_phase_pipeline, validate_phase_pipeline_with_deps};
+
+import opt.strategy.validate_dag.{
+  PassDepEdge,
+  StageDepEdge,
+  validate_catalog_acyclic,
+  validate_dependency_graph,
+};
+
+/// Pair of canonical strategy digests `(survey, strategy)` for differential parity checks.
+///
+/// ## Fields
+/// - [survey]: 32-byte BLAKE3 `Digest` from `survey_digest`.
+/// - [strategy]: 32-byte BLAKE3 `Digest` from `opt_strategy_digest`.
+struct StrategyDigestPair { survey: Digest, strategy: Digest }
+
+/// Computes both canonical strategy catalog BLAKE3 digests in one call.
+///
+/// ## Returns
+/// [StrategyDigestPair] matching Rust `survey_digest()` and `opt_strategy_digest()` bit-for-bit.
+strategy_digest_pair() -> StrategyDigestPair = StrategyDigestPair(
+  survey: survey_digest(),
+  strategy: opt_strategy_digest(),
+);
+
+/// Extracts the validated pass count from [res], or `-1` on any `PhaseValidationError`.
+///
+/// ## Params
+/// - [res]: Result of pipeline validation.
+///
+/// ## Returns
+/// Non-negative pass length on success, or `-1` on validation error.
+local validated_pass_len(res: ValidatedPhasePipeline | PhaseValidationError) -> int = match res {
+  #emptyPipeline -> -1,
+  #rejectedForSoundness(_, _) -> -1,
+  #redundantEliminatedPass(_, _) -> -1,
+  #debugUnsafePass(_, _) -> -1,
+  #cryptosafeUnsafePass(_, _) -> -1,
+  #complexityCapExceeded(_, _, _, _) -> -1,
+  #illegalPhaseOrder(_, _, _, _, _) -> -1,
+  #missingPrerequisite(_, _, _) -> -1,
+  #conflictingPasses(_, _, _) -> -1,
+  #invalidDependencyEdge(_, _, _) -> -1,
+  #cyclicPassDependency(_, _) -> -1,
+  #dependencyOrderViolated(_, _) -> -1,
+  v -> v.passes.len,
+};
+
+/// Validates all four canonical reference pipelines (LLVM `-O3`, GCC `-O3`, Zed reduced, Zed debug) and
+/// verifies pipeline comparison metrics.
+///
+/// ## Returns
+/// `true` iff all reference pipelines validate cleanly and reduction metrics hold.
+local check_reference_pipelines() -> bool {
+  llvm_len = validated_pass_len(
+    validate_phase_pipeline(llvm_o3_reference_pipeline(), pipeline_policy_classical_o3()),
+  );
+  gcc_len = validated_pass_len(
+    validate_phase_pipeline(gcc_o3_reference_pipeline(), pipeline_policy_classical_o3()),
+  );
+  zed_len = validated_pass_len(validate_phase_pipeline(zed_reduced_pipeline(), pipeline_policy_zed_speed()));
+  crypto_len = validated_pass_len(
+    validate_phase_pipeline(zed_reduced_pipeline(), pipeline_policy_zed_cryptosafe()),
+  );
+  dbg_len = validated_pass_len(validate_phase_pipeline(zed_debug_pipeline(), pipeline_policy_zed_debug()));
+  cmp = compare_pipelines(llvm_o3_reference_pipeline(), zed_reduced_pipeline());
+  cmp_ok = cmp.baseline_len == 31 && cmp.reduced_len == 14 && cmp.reduced_superlinear_count == 0;
+  llvm_len == 31 && gcc_len == 31 && zed_len == 14 && crypto_len == 14 && dbg_len == 7 && cmp_ok
+}
+
+/// Validates all 4 canonical `OptStrategyMode` plans and complexity-floor admission rules.
+///
+/// ## Returns
+/// `true` iff every mode plan validates cleanly and forbidden proposals fail closed.
+local check_strategy_modes_and_floors() -> bool {
+  props: [AlgebraicRewriteKind] = [
+    #strictIeeeMatmul,
+    #hongKungCacheBlocking(16, true),
+    #exactNttCrtConvolution(12, true, true),
+  ];
+  modes = all_opt_strategy_modes();
+  modes_ok = loop i {
+    initial .ok = true;
+    while i < modes.len && ok;
+    m = modes[i] else #outOfBounds -> #r7EGraphSpeed;
+    st = opt_pipeline_for_mode(m);
+    good = match validate_opt_strategy_plan(m, st, props) {
+      #emptyPlan -> false,
+      #debugUnsafeStage(_, _) -> false,
+      #cryptosafeUnsafeStage(_, _) -> false,
+      #illegalOptPhaseOrder(_, _, _) -> false,
+      #missingRequiredStage(_, _, _) -> false,
+      #missingFinalVerifyCertEmit -> false,
+      #missingPureZedPrep -> false,
+      #complexityFloorViolation(_) -> false,
+      plan -> plan.verified_proposals == 3,
+    };
+    if !good {
+      ok' = false;
+    };
+  }.ok;
+  // Verify negative controls: tensor-rank search and border-rank degeneration reject.
+  rej_tr = match validate_complexity_floor_canonical(#compileTimeTensorRankSearch) {
+    #forbiddenTensorRankSearch -> true,
+    _ -> false,
+  };
+  rej_br = match validate_complexity_floor_canonical(#borderRankDegeneration) {
+    #forbiddenBorderRankDegeneration -> true,
+    _ -> false,
+  };
+  modes_ok && rej_tr && rej_br && verify_cryptosafe_stage_pass_invariant()
+}
+
+/// Runs an end-to-end self-check across the strategy catalog, Tarjan SCC cycle rejection, reference
+/// pipelines, mode plans, and complexity-floor policy.
+///
+/// ## Returns
+/// `0` if every check passes, or a non-zero diagnostic error code.
+strategy_self_check() -> int {
+  cat_ok = match validate_catalog_acyclic() {
+    #cyclicPassDependency(_, _) -> false,
+    #emptyPipeline -> false,
+    #rejectedForSoundness(_, _) -> false,
+    #redundantEliminatedPass(_, _) -> false,
+    #debugUnsafePass(_, _) -> false,
+    #cryptosafeUnsafePass(_, _) -> false,
+    #complexityCapExceeded(_, _, _, _) -> false,
+    #illegalPhaseOrder(_, _, _, _, _) -> false,
+    #missingPrerequisite(_, _, _) -> false,
+    #conflictingPasses(_, _, _) -> false,
+    #invalidDependencyEdge(_, _, _) -> false,
+    #dependencyOrderViolated(_, _) -> false,
+    ord -> ord.len == 38,
+  };
+  // Verify cycle rejection via Tarjan SCC on a 2-node dependency cycle.
+  cyc_ok = match validate_dependency_graph(
+    [PassDepEdge(prereq: #sccpIpsccp, dep: #dceAdce), PassDepEdge(prereq: #dceAdce, dep: #sccpIpsccp)],
+  ) {
+    #cyclicPassDependency(sz, _) -> sz == 2,
+    _ -> false,
+  };
+  // Verify explicit stage-dependency ordering violation rejection.
+  dep_ok = match validate_phase_pipeline_with_deps(
+    zed_debug_pipeline(),
+    [StageDepEdge(from_stage: 3, to_stage: 1)],
+    pipeline_policy_zed_debug(),
+  ) {
+    #dependencyOrderViolated(3, 1) -> true,
+    _ -> false,
+  };
+  if !cat_ok { 1 } else if !cyc_ok { 2 } else if !dep_ok { 3 } else if !check_reference_pipelines() {
+    4
+  } else if !check_strategy_modes_and_floors() { 5 } else { 0 }
+}

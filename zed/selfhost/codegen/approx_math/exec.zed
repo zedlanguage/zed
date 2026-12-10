@@ -1,0 +1,219 @@
+//! Safe bounds-checked pure-Zed execution wrappers for `CompiledApproxKernel`.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math/exec.rs
+
+import codegen.approx_math.emit_cg.{CompiledApproxKernel};
+
+import codegen.approx_math.ir_pwl_newton.{eval_newton_scalar, eval_pwl_scalar};
+
+import codegen.approx_math.ir_remez.{eval_remez_bits};
+
+import codegen.approx_math.model.{ApproxMathError};
+
+import codegen.approx_math.reference.{
+  eval_approx_func_exact,
+  eval_de_groote_quat_i64_ref,
+  eval_gauss_complex_i64_ref,
+  eval_karatsuba_2limb_i64_ref,
+  eval_strassen_2x2_f64_ref,
+  eval_strassen_2x2_i64_ref,
+};
+
+import codegen.approx_math.types.{
+  ApproxFloatKind,
+  BilinearKernelKind,
+  bilinear_float_kind,
+  bilinear_in_stride,
+  bilinear_out_stride,
+};
+
+/// Validates exact slice length equality.
+local check_len(expected: int, got: int) -> #ok | #err(ApproxMathError) {
+  if expected != got { #err(#sliceLengthMismatch(expected, got)) } else { #ok }
+}
+
+/// Evaluates a compiled unary float `@approx` kernel over [input], checking float carrier compatibility.
+local exec_approx_unary(
+  kernel: CompiledApproxKernel,
+  expected_fk: ApproxFloatKind,
+  expected_label: Utf8String,
+  input: [f64],
+) -> #ok([f64]) | #err(ApproxMathError) {
+  match kernel.plan.op {
+    #remezPoly(d) -> if d.float_kind != expected_fk {
+      #err(#kernelMismatch(kernel.plan.symbol, expected_label))
+    } else {
+      out = loop i {
+        initial .acc: [f64] = [];
+        while i < input.len;
+        x = input[i] else #outOfBounds -> 0.0;
+        y = if d.elide_range_reduction { eval_remez_bits(x, d.coeffs_bits, d.scheme) } else {
+          eval_approx_func_exact(d.func, x)
+        };
+        acc' = acc.push(y);
+      }.acc;
+      #ok(out)
+    },
+    #pwlLut(d) -> if d.float_kind != expected_fk {
+      #err(#kernelMismatch(kernel.plan.symbol, expected_label))
+    } else {
+      out = loop i {
+        initial .acc: [f64] = [];
+        while i < input.len;
+        x = input[i] else #outOfBounds -> 0.0;
+        acc' = acc.push(eval_pwl_scalar(d.table, x));
+      }.acc;
+      #ok(out)
+    },
+    #newtonRefine(d) -> if d.float_kind != expected_fk {
+      #err(#kernelMismatch(kernel.plan.symbol, expected_label))
+    } else {
+      out = loop i {
+        initial .acc: [f64] = [];
+        while i < input.len;
+        x = input[i] else #outOfBounds -> 0.0;
+        acc' = acc.push(eval_newton_scalar(d.func, d.strategy, x));
+      }.acc;
+      #ok(out)
+    },
+    _ -> #err(#kernelMismatch(kernel.plan.symbol, expected_label)),
+  }
+}
+
+/// Result of evaluating a float `@approx` kernel batch.
+type ApproxFloatBatchResult = #ok([f64]) | #err(ApproxMathError);
+
+/// Executes a compiled unary `f64` `@approx` math kernel over [input].
+exec_approx_f64(kernel: CompiledApproxKernel, input: [f64]) -> ApproxFloatBatchResult {
+  exec_approx_unary(kernel, #f64, "unary f64 approx kernel", input)
+}
+
+/// Executes a compiled unary `f32` `@approx` math kernel over [input].
+exec_approx_f32(kernel: CompiledApproxKernel, input: [f64]) -> ApproxFloatBatchResult {
+  exec_approx_unary(kernel, #f32, "unary f32 approx kernel", input)
+}
+
+/// Validates bilinear batch strides and returns item count.
+local check_bilinear_strides(kind: BilinearKernelKind, a_len: int, b_len: int) -> #ok(int)
+  | #err(ApproxMathError) {
+  match check_len(a_len, b_len) {
+    #err(e) -> #err(e),
+    #ok -> {
+      in_s = bilinear_in_stride(kind);
+      if in_s > 0 && a_len mod in_s != 0 {
+        rem = a_len mod in_s;
+        #err(#sliceLengthMismatch(a_len + (in_s - rem), a_len))
+      } else { #ok(if in_s > 0 then a_len div in_s else 0) }
+    },
+  }
+}
+
+/// Slices [len] integers starting at [off] from [xs].
+local take_ints(xs: [int], off: int, len: int) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < len;
+    out' = out.push(xs[off + i] else #outOfBounds -> 0);
+  }.out
+}
+
+/// Slices [len] floats starting at [off] from [xs].
+local take_f64s(xs: [f64], off: int, len: int) -> [f64] {
+  loop i {
+    initial .out: [f64] = [];
+    while i < len;
+    out' = out.push(xs[off + i] else #outOfBounds -> 0.0);
+  }.out
+}
+
+/// Executes a compiled exact `i64` bilinear batch kernel over [a] and [b].
+exec_bilinear_i64(kernel: CompiledApproxKernel, a: [int], b: [int]) -> #ok([int]) | #err(ApproxMathError) {
+  match kernel.plan.op {
+    #bilinear(d) -> match bilinear_float_kind(d.kind) {
+      #none -> match check_bilinear_strides(d.kind, a.len, b.len) {
+        #err(e) -> #err(e),
+        #ok(count) -> {
+          in_s = bilinear_in_stride(d.kind);
+          out_s = bilinear_out_stride(d.kind);
+          res = loop item {
+            initial .out: [int] = [];
+            while item < count;
+            off = item * in_s;
+            ai = take_ints(a, off, in_s);
+            bi = take_ints(b, off, in_s);
+            ci = match d.kind {
+              #gaussComplexI64 -> eval_gauss_complex_i64_ref(ai, bi),
+              #deGrooteQuatI64 -> eval_de_groote_quat_i64_ref(ai, bi),
+              #karatsuba2LimbI64 -> eval_karatsuba_2limb_i64_ref(ai, bi),
+              _ -> eval_strassen_2x2_i64_ref(ai, bi),
+            };
+            out' = loop j {
+              initial .acc = out;
+              while j < out_s;
+              acc' = acc.push(ci[j] else #outOfBounds -> 0);
+            }.acc;
+          }.out;
+          #ok(res)
+        },
+      },
+      _ -> #err(#kernelMismatch(kernel.plan.symbol, "i64 bilinear kernel")),
+    },
+    _ -> #err(#kernelMismatch(kernel.plan.symbol, "i64 bilinear kernel")),
+  }
+}
+
+/// Executes a compiled `@approx` `f64` Strassen-Winograd 2x2 batch kernel over [a] and [b].
+exec_bilinear_f64(kernel: CompiledApproxKernel, a: [f64], b: [f64]) -> #ok([f64]) | #err(ApproxMathError) {
+  match kernel.plan.op {
+    #bilinear(d) -> if d.kind != #strassenWinograd2x2F64 {
+      #err(#kernelMismatch(kernel.plan.symbol, "StrassenWinograd2x2F64"))
+    } else {
+      match check_bilinear_strides(d.kind, a.len, b.len) {
+        #err(e) -> #err(e),
+        #ok(count) -> {
+          res = loop item {
+            initial .out: [f64] = [];
+            while item < count;
+            off = item * 4;
+            ci = eval_strassen_2x2_f64_ref(take_f64s(a, off, 4), take_f64s(b, off, 4));
+            out' = loop j {
+              initial .acc = out;
+              while j < 4;
+              acc' = acc.push(ci[j] else #outOfBounds -> 0.0);
+            }.acc;
+          }.out;
+          #ok(res)
+        },
+      }
+    },
+    _ -> #err(#kernelMismatch(kernel.plan.symbol, "StrassenWinograd2x2F64")),
+  }
+}
+
+/// Executes a compiled `@approx` `f32` Strassen-Winograd 2x2 batch kernel over [a] and [b].
+exec_bilinear_f32(kernel: CompiledApproxKernel, a: [f64], b: [f64]) -> #ok([f64]) | #err(ApproxMathError) {
+  match kernel.plan.op {
+    #bilinear(d) -> if d.kind != #strassenWinograd2x2F32 {
+      #err(#kernelMismatch(kernel.plan.symbol, "StrassenWinograd2x2F32"))
+    } else {
+      match check_bilinear_strides(d.kind, a.len, b.len) {
+        #err(e) -> #err(e),
+        #ok(count) -> {
+          res = loop item {
+            initial .out: [f64] = [];
+            while item < count;
+            off = item * 4;
+            ci = eval_strassen_2x2_f64_ref(take_f64s(a, off, 4), take_f64s(b, off, 4));
+            out' = loop j {
+              initial .acc = out;
+              while j < 4;
+              acc' = acc.push(ci[j] else #outOfBounds -> 0.0);
+            }.acc;
+          }.out;
+          #ok(res)
+        },
+      }
+    },
+    _ -> #err(#kernelMismatch(kernel.plan.symbol, "StrassenWinograd2x2F32")),
+  }
+}

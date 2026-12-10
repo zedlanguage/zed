@@ -1,0 +1,397 @@
+//! Exact IEEE-754 and `i64` reference evaluators for dense, layout-swizzled, and structured linalg ops.
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/reference.rs
+
+import codegen.linalg.desc_la.{
+  BatchedMatDesc,
+  DenseMatDesc,
+  LinalgLowerError,
+  ScalarElemType,
+  StructuredKind,
+  VecDesc,
+  batched_mat_validate,
+  check_same_elem,
+  dense_mat_required_elems,
+  dense_mat_validate,
+  vec_desc_validate,
+};
+
+import codegen.linalg.reference_ext.{
+  eval_dot_f64_impl,
+  eval_outer_f64_impl,
+  eval_structured_matmul_f64_impl,
+  eval_structured_matvec_f64_impl,
+};
+
+import codegen.linalg.tiling.{
+  LayoutAccessPlan,
+  layout_access_required_elems,
+  layout_access_validate_for_lowering,
+};
+
+import codegen.s2_core.bits.{i64_wrapping_add, i64_wrapping_mul, int_str, set_f64};
+
+import ds.id.{set_int};
+
+import num.float.{f64_from_bits, f64_to_bits};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_f64};
+
+import zir.layout.swizzle.{layout_swizzle_apply, layout_swizzle_is_affine};
+
+/// Computes linear buffer index for `(r, c)` in strided [d].
+local mat_idx(d: DenseMatDesc, r: int, c: int) -> int = r * d.row_stride + c * d.col_stride;
+
+/// Computes layout-addressed physical element index for `(r, c)` under [p].
+layout_eval_idx(p: LayoutAccessPlan, r: int, c: int) -> int {
+  raw = p.offset + r * p.row_stride + c * p.col_stride;
+  match p.swizzle {
+    #some(sw) -> if p.mode == #exactAffineXor && !layout_swizzle_is_affine(sw) {
+      layout_swizzle_apply(sw, raw)
+    } else { raw },
+    #none -> raw,
+  }
+}
+
+/// Checks that buffer length [got] covers [need].
+local check_buf(op: Utf8String, got: int, need: int) -> #ok | #err(LinalgLowerError) {
+  if got < need {
+    #err(#dimensionMismatch(op, "buffer len " ++ int_str(got) ++ " < required " ++ int_str(need)))
+  } else { #ok }
+}
+
+/// Validates a GEMM triple `(a_d, b_d, c_d)` against carrier [elem] and buffer lengths.
+local validate_gemm_bufs(
+  op: Utf8String,
+  elem: ScalarElemType,
+  a_d: DenseMatDesc,
+  b_d: DenseMatDesc,
+  c_d: DenseMatDesc,
+  la: int,
+  lb: int,
+  lc: int,
+) -> #ok | #err(LinalgLowerError) {
+  match check_same_elem(op, a_d.elem, elem) {
+    #err(e) -> #err(e),
+    #ok -> match check_same_elem(op, b_d.elem, elem) {
+      #err(e) -> #err(e),
+      #ok -> match check_same_elem(op, c_d.elem, elem) {
+        #err(e) -> #err(e),
+        #ok -> match dense_mat_validate(a_d) {
+          #err(e) -> #err(e),
+          #ok -> match dense_mat_validate(b_d) {
+            #err(e) -> #err(e),
+            #ok -> match dense_mat_validate(c_d) {
+              #err(e) -> #err(e),
+              #ok -> validate_gemm_lens(op, a_d, b_d, c_d, la, lb, lc),
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Checks buffer lengths and shape agreement for validated GEMM descriptors.
+local validate_gemm_lens(
+  op: Utf8String,
+  a_d: DenseMatDesc,
+  b_d: DenseMatDesc,
+  c_d: DenseMatDesc,
+  la: int,
+  lb: int,
+  lc: int,
+) -> #ok | #err(LinalgLowerError) {
+  match dense_mat_required_elems(a_d) {
+    #err(e) -> #err(e),
+    #ok(na) -> match dense_mat_required_elems(b_d) {
+      #err(e) -> #err(e),
+      #ok(nb) -> match dense_mat_required_elems(c_d) {
+        #err(e) -> #err(e),
+        #ok(nc) -> match check_buf(op, la, na) {
+          #err(e) -> #err(e),
+          #ok -> match check_buf(op, lb, nb) {
+            #err(e) -> #err(e),
+            #ok -> match check_buf(op, lc, nc) {
+              #err(e) -> #err(e),
+              #ok -> if a_d.cols != b_d.rows || c_d.rows != a_d.rows || c_d.cols != b_d.cols {
+                #err(#dimensionMismatch(op, "GEMM shape mismatch"))
+              } else { #ok },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Exact `f64` strided `GEMM` reference (`k = 0..K` strict IEEE order).
+eval_gemm_f64_ref(
+  a_d: DenseMatDesc,
+  b_d: DenseMatDesc,
+  c_d: DenseMatDesc,
+  a: [f64],
+  b: [f64],
+  c: [f64],
+) -> #ok([f64]) | #err(LinalgLowerError) {
+  match validate_gemm_bufs("gemm_f64", #f64, a_d, b_d, c_d, a.len, b.len, c.len) {
+    #err(e) -> #err(e),
+    #ok -> {
+      out = loop i {
+        initial .buf = c;
+        while i < a_d.rows;
+        buf' = loop j {
+          initial .cur = buf;
+          while j < b_d.cols;
+          acc = loop k {
+            initial .s = 0.0;
+            while k < a_d.cols;
+            av = a[mat_idx(a_d, i, k)] else #outOfBounds -> 0.0;
+            bv = b[mat_idx(b_d, k, j)] else #outOfBounds -> 0.0;
+            s' = s + av * bv;
+          }.s;
+          cur' = set_f64(cur, mat_idx(c_d, i, j), acc);
+        }.cur;
+      }.buf;
+      #ok(out)
+    },
+  }
+}
+
+/// Exact `f32` strided `GEMM` reference over canonical `f32` bit arrays (`[int]`).
+eval_gemm_f32_ref(
+  a_d: DenseMatDesc,
+  b_d: DenseMatDesc,
+  c_d: DenseMatDesc,
+  a_bits: [int],
+  b_bits: [int],
+  c_bits: [int],
+) -> #ok([int]) | #err(LinalgLowerError) {
+  match validate_gemm_bufs("gemm_f32", #f32, a_d, b_d, c_d, a_bits.len, b_bits.len, c_bits.len) {
+    #err(e) -> #err(e),
+    #ok -> {
+      out = loop i {
+        initial .buf = c_bits;
+        while i < a_d.rows;
+        buf' = loop j {
+          initial .cur = buf;
+          while j < b_d.cols;
+          acc = loop k {
+            initial .s = 0.0;
+            while k < a_d.cols;
+            ab = canon_f32_from_bits(a_bits[mat_idx(a_d, i, k)] else #outOfBounds -> 0);
+            bb = canon_f32_from_bits(b_bits[mat_idx(b_d, k, j)] else #outOfBounds -> 0);
+            s' = s + canon_f32_to_f64(ab) * canon_f32_to_f64(bb);
+          }.s;
+          cur' = set_int(cur, mat_idx(c_d, i, j), f64_to_bits(acc));
+        }.cur;
+      }.buf;
+      #ok(out)
+    },
+  }
+}
+
+/// Exact `i64` strided `GEMM` reference (wrapping 64-bit matching Cranelift `imul`/`iadd`).
+eval_gemm_i64_ref(
+  a_d: DenseMatDesc,
+  b_d: DenseMatDesc,
+  c_d: DenseMatDesc,
+  a: [int],
+  b: [int],
+  c: [int],
+) -> #ok([int]) | #err(LinalgLowerError) {
+  match validate_gemm_bufs("gemm_i64", #i64, a_d, b_d, c_d, a.len, b.len, c.len) {
+    #err(e) -> #err(e),
+    #ok -> {
+      out = loop i {
+        initial .buf = c;
+        while i < a_d.rows;
+        buf' = loop j {
+          initial .cur = buf;
+          while j < b_d.cols;
+          acc = loop k {
+            initial .s = 0;
+            while k < a_d.cols;
+            av = a[mat_idx(a_d, i, k)] else #outOfBounds -> 0;
+            bv = b[mat_idx(b_d, k, j)] else #outOfBounds -> 0;
+            s' = i64_wrapping_add(s, i64_wrapping_mul(av, bv));
+          }.s;
+          cur' = set_int(cur, mat_idx(c_d, i, j), acc);
+        }.cur;
+      }.buf;
+      #ok(out)
+    },
+  }
+}
+
+/// Exact `f64` layout-addressed `GEMM` reference supporting both affine and GF(2) XOR swizzles.
+eval_layout_gemm_f64_ref(
+  a_p: LayoutAccessPlan,
+  b_p: LayoutAccessPlan,
+  c_p: LayoutAccessPlan,
+  a: [f64],
+  b: [f64],
+  c: [f64],
+) -> #ok([f64]) | #err(LinalgLowerError) {
+  match layout_access_validate_for_lowering(a_p) {
+    #err(e) -> #err(e),
+    #ok -> match layout_access_validate_for_lowering(b_p) {
+      #err(e) -> #err(e),
+      #ok -> match layout_access_validate_for_lowering(c_p) {
+        #err(e) -> #err(e),
+        #ok -> eval_layout_gemm_checked(a_p, b_p, c_p, a, b, c),
+      },
+    },
+  }
+}
+
+/// Runs validated layout-addressed `f64` GEMM after descriptor validation.
+local eval_layout_gemm_checked(
+  a_p: LayoutAccessPlan,
+  b_p: LayoutAccessPlan,
+  c_p: LayoutAccessPlan,
+  a: [f64],
+  b: [f64],
+  c: [f64],
+) -> #ok([f64]) | #err(LinalgLowerError) {
+  na = match layout_access_required_elems(a_p) { #err(e) -> -1, #ok(n) -> n };
+  nb = match layout_access_required_elems(b_p) { #err(e) -> -1, #ok(n) -> n };
+  nc = match layout_access_required_elems(c_p) { #err(e) -> -1, #ok(n) -> n };
+  if na < 0 || nb < 0 || nc < 0 { #err(#dimensionOverflow("layout_gemm")) } else if a.len < na
+    || b.len < nb
+    || c.len < nc { #err(#dimensionMismatch("layout_gemm", "buffer too small")) } else if a_p.cols != b_p.rows
+    || c_p.rows != a_p.rows
+    || c_p.cols != b_p.cols { #err(#dimensionMismatch("layout_gemm", "shape mismatch")) } else {
+    out = loop i {
+      initial .buf = c;
+      while i < a_p.rows;
+      buf' = loop j {
+        initial .cur = buf;
+        while j < b_p.cols;
+        acc = loop k {
+          initial .s = 0.0;
+          while k < a_p.cols;
+          av = a[layout_eval_idx(a_p, i, k)] else #outOfBounds -> 0.0;
+          bv = b[layout_eval_idx(b_p, k, j)] else #outOfBounds -> 0.0;
+          s' = s + av * bv;
+        }.s;
+        cur' = set_f64(cur, layout_eval_idx(c_p, i, j), acc);
+      }.cur;
+    }.buf;
+    #ok(out)
+  }
+}
+
+/// Exact `f64` batched 3D `GEMM` reference.
+eval_batched_gemm_f64_ref(
+  a_d: BatchedMatDesc,
+  b_d: BatchedMatDesc,
+  c_d: BatchedMatDesc,
+  a: [f64],
+  b: [f64],
+  c: [f64],
+) -> #ok([f64]) | #err(LinalgLowerError) {
+  match batched_mat_validate(a_d) {
+    #err(e) -> #err(e),
+    #ok -> match batched_mat_validate(b_d) {
+      #err(e) -> #err(e),
+      #ok -> match batched_mat_validate(c_d) {
+        #err(e) -> #err(e),
+        #ok -> if a_d.batch != b_d.batch || a_d.batch != c_d.batch {
+          #err(#dimensionMismatch("batched_gemm", "batch count mismatch"))
+        } else {
+          out = loop bt {
+            initial .buf = c;
+            while bt < a_d.batch;
+            a_off = bt * a_d.batch_stride;
+            b_off = bt * b_d.batch_stride;
+            c_off = bt * c_d.batch_stride;
+            buf' = loop i {
+              initial .b2 = buf;
+              while i < a_d.mat.rows;
+              b2' = loop j {
+                initial .b3 = b2;
+                while j < b_d.mat.cols;
+                acc = loop k {
+                  initial .s = 0.0;
+                  while k < a_d.mat.cols;
+                  av = a[a_off + mat_idx(a_d.mat, i, k)] else #outOfBounds -> 0.0;
+                  bv = b[b_off + mat_idx(b_d.mat, k, j)] else #outOfBounds -> 0.0;
+                  s' = s + av * bv;
+                }.s;
+                b3' = set_f64(b3, c_off + mat_idx(c_d.mat, i, j), acc);
+              }.b3;
+            }.b2;
+          }.buf;
+          #ok(out)
+        },
+      },
+    },
+  }
+}
+
+/// Exact `f64` strided `GEMV` reference.
+eval_gemv_f64_ref(a_d: DenseMatDesc, x_d: VecDesc, y_d: VecDesc, a: [f64], x: [f64], y: [f64]) -> #ok([f64])
+  | #err(LinalgLowerError) {
+  match dense_mat_validate(a_d) {
+    #err(e) -> #err(e),
+    #ok -> match vec_desc_validate(x_d) {
+      #err(e) -> #err(e),
+      #ok -> match vec_desc_validate(y_d) {
+        #err(e) -> #err(e),
+        #ok -> if a_d.cols != x_d.len || a_d.rows != y_d.len {
+          #err(#dimensionMismatch("gemv_f64", "shape mismatch"))
+        } else {
+          out = loop i {
+            initial .buf = y;
+            while i < a_d.rows;
+            acc = loop j {
+              initial .s = 0.0;
+              while j < a_d.cols;
+              av = a[mat_idx(a_d, i, j)] else #outOfBounds -> 0.0;
+              xv = x[j * x_d.stride] else #outOfBounds -> 0.0;
+              s' = s + av * xv;
+            }.s;
+            buf' = set_f64(buf, i * y_d.stride, acc);
+          }.buf;
+          #ok(out)
+        },
+      },
+    },
+  }
+}
+
+/// Exact `f64` strided `dot` reference.
+eval_dot_f64_ref(u_d: VecDesc, v_d: VecDesc, u: [f64], v: [f64]) -> #ok(f64)
+  | #err(LinalgLowerError) = eval_dot_f64_impl(u_d, v_d, u, v);
+
+/// Exact `f64` strided `outer` reference.
+eval_outer_f64_ref(u_d: VecDesc, v_d: VecDesc, o_d: DenseMatDesc, u: [f64], v: [f64], out: [f64]) -> #ok(
+  [f64],
+)
+  | #err(LinalgLowerError) = eval_outer_f64_impl(u_d, v_d, o_d, u, v, out);
+
+/// Exact `f64` structured matmul reference (`Diagonal`, `UpperTriangular`, `LowerTriangular`, `Symmetric`).
+eval_structured_matmul_f64_ref(
+  kind: StructuredKind,
+  a_d: DenseMatDesc,
+  b_d: DenseMatDesc,
+  c_d: DenseMatDesc,
+  a: [f64],
+  b: [f64],
+  c: [f64],
+) -> #ok([f64]) | #err(LinalgLowerError) = eval_structured_matmul_f64_impl(kind, a_d, b_d, c_d, a, b, c);
+
+/// Exact `f64` structured matvec reference.
+eval_structured_matvec_f64_ref(
+  kind: StructuredKind,
+  a_d: DenseMatDesc,
+  x_d: VecDesc,
+  y_d: VecDesc,
+  a: [f64],
+  x: [f64],
+  y: [f64],
+) -> #ok([f64]) | #err(LinalgLowerError) = eval_structured_matvec_f64_impl(kind, a_d, x_d, y_d, a, x, y);
+
+/// Helper converting an `f64` via bits roundtrip to ensure bit-exact canonical NaN preservation.
+canon_f64_roundtrip(x: f64) -> f64 = f64_from_bits(f64_to_bits(x));

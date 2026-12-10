@@ -1,0 +1,332 @@
+//! FlatMap and `HighReindex` (with Entry-10 `is_affine` guard) stage emitters backing `emit_stages`.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/emit_stages_ext.rs 1-to-1. Lowers nested counted `FlatMap` stages into an
+//! open inner `Theta` frame and emits either exact affine stride arithmetic or exact `key_fn` evaluation for
+//! `HighReindex` stages.
+//!
+//! ## Invariants
+//! - [emit_reindex_key] emits linear affine stride arithmetic (`k * slope + offset`) ONLY when
+//!   `affine_stride_ok` is `true` and `cur_key` is statically `#int`; Entry-10 non-affine GF(2) XOR
+//!   bit-swizzles ALWAYS invoke exact `key_fn`.
+
+import opt.fuse.analyze_types.{CountedLoop, FlatMapShape};
+
+import opt.fuse.emit_common.{EvalLambdaOut, eval_lambda_in_region};
+
+import opt.fuse.emit_stages_types.{
+  FlatMapFrame,
+  StageCursor,
+  StageStepOut,
+  lookup_mapped,
+  open_filter_branches,
+};
+
+import opt.fuse.ir_util.{has_edge_fact, read_edge_fact};
+
+import opt.laws.clone.{inline_region_filtered_with_map};
+
+import opt.laws.index.{ModuleIndex};
+
+import opt.laws.index_batch.{RewriteBatch};
+
+import opt.laws.index_emit.{batch_create_region, batch_emit_const, batch_emit_prim};
+
+import span.types.{Span};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Allocated guard, branch, and inner `ThetaBody` handles returned by [open_flat_map_header].
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [inner_zero]: Constant `0` `ValueId`.
+/// - [inner_len]: Subsequence length `ValueId`.
+/// - [has_sub]: Boolean guard `0 < inner_len` `ValueId`.
+/// - [skip_br]: Empty-subsequence `GammaBranch` `RegionId`.
+/// - [loop_br]: Non-empty subsequence `GammaBranch` `RegionId`.
+/// - [it_body]: Allocated inner `ThetaBody` `RegionId`.
+/// - [it_params]: Parameter `ValueId`s of [it_body] (`[j_param, acc_params...]`).
+local struct FlatMapHeaderOut {
+  module: ZirModule,
+  batch: RewriteBatch,
+  inner_zero: int,
+  inner_len: int,
+  has_sub: int,
+  skip_br: int,
+  loop_br: int,
+  it_body: int,
+  it_params: [int],
+}
+
+/// Emits the length query, `0 < inner_len` guard, skip/loop branches, and inner `ThetaBody`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [parent_region]: Enclosing `RegionId`.
+/// - [mapped_sub]: Mapped subsequence `ValueId`.
+/// - [sub_is_range]: `true` when [mapped_sub] is a `Range`.
+/// - [cur_accs]: Outer accumulator `ValueId`s.
+/// - [acc_facts]: Static `EdgeFact`s for each accumulator slot.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Populated [FlatMapHeaderOut].
+local open_flat_map_header(
+  m: ZirModule,
+  batch: RewriteBatch,
+  parent_region: int,
+  mapped_sub: int,
+  sub_is_range: bool,
+  cur_accs: [int],
+  acc_facts: [EdgeFact],
+  span: Span,
+) -> FlatMapHeaderOut {
+  int_fact = edge_fact_typed(#int);
+  len_op = if sub_is_range then #rangeLen else #arrayLen;
+  (m1, b1, _, inner_len) = batch_emit_prim(m, batch, parent_region, -1, len_op, [mapped_sub], int_fact, span);
+  (m2, b2, _, inner_zero) = batch_emit_const(m1, b1, parent_region, -1, #int(0), int_fact, span);
+  (m3, b3, _, has_sub) = batch_emit_prim(
+    m2,
+    b2,
+    parent_region,
+    -1,
+    #lt,
+    [inner_zero, inner_len],
+    edge_fact_typed(#bool),
+    span,
+  );
+  brs = open_filter_branches(m3, b3, cur_accs);
+  it_facts = loop i {
+    initial .fs: [EdgeFact] = [int_fact];
+    while i < acc_facts.len;
+    fs' = fs.push(acc_facts[i] else #outOfBounds -> edge_fact_unknown());
+  }.fs;
+  (m4, b4, it_body, it_params) = batch_create_region(brs.module, brs.batch, #thetaBody, it_facts);
+  FlatMapHeaderOut(
+    module: m4,
+    batch: b4,
+    inner_zero:,
+    inner_len:,
+    has_sub:,
+    skip_br: brs.skip_br,
+    loop_br: brs.keep_br,
+    it_body:,
+    it_params:,
+  )
+}
+
+/// Emits the inner `FlatMap` `Theta` header, element read, body inlining, and pushes `FlatMapFrame`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [shape]: Analyzed `FlatMapShape`.
+/// - [mapped_sub]: Mapped subsequence `ValueId`.
+/// - [val_map]: Local clone value map from the outer body prefix.
+/// - [acc_facts]: Static `EdgeFact`s for each accumulator slot.
+/// - [cur]: Current `StageCursor`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// `StageStepOut` positioned inside the newly opened inner `ThetaBody`.
+local emit_flat_map_inner_theta(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  shape: FlatMapShape,
+  mapped_sub: int,
+  val_map: Map(int, int),
+  acc_facts: [EdgeFact],
+  cur: StageCursor,
+  span: Span,
+) -> StageStepOut {
+  hdr = open_flat_map_header(m, batch, cur.region, mapped_sub, shape.sub_is_range, cur.accs, acc_facts, span);
+  j_param = get_int(hdr.it_params, 0, -1);
+  sub_elem_fact = if has_edge_fact(hdr.module, mapped_sub) {
+    match read_edge_fact(hdr.module, mapped_sub).ty {
+      #array(inner) -> edge_fact_typed(inner),
+      #range(inner) -> edge_fact_typed(inner),
+      _ -> edge_fact_unknown(),
+    }
+  } else { edge_fact_unknown() };
+  get_op = if shape.sub_is_range then #rangeGet else #arrayGet;
+  (m1, b1, _, z_val) = batch_emit_prim(
+    hdr.module,
+    hdr.batch,
+    hdr.it_body,
+    -1,
+    get_op,
+    [mapped_sub, j_param],
+    sub_elem_fact,
+    span,
+  );
+  (m2, b2, vm2) = inline_region_filtered_with_map(
+    m1,
+    b1,
+    idx,
+    shape.inner_body,
+    hdr.it_body,
+    -1,
+    [j_param, shape.inner_acc_param],
+    [shape.inner_idx_param, shape.inner_elem_val],
+    [j_param, z_val],
+    shape.inner_skip_nodes,
+    val_map,
+  );
+  mapped_y = lookup_mapped(vm2, b2, shape.inner_yielded);
+  frame = #frameFlatMapTheta(
+    FlatMapFrame(
+      parent_region: cur.region,
+      has_sub: hdr.has_sub,
+      skip_br: hdr.skip_br,
+      loop_br: hdr.loop_br,
+      inner_theta_body: hdr.it_body,
+      inner_zero: hdr.inner_zero,
+      inner_len: hdr.inner_len,
+      inner_idx_param: j_param,
+      outer_accs: cur.accs,
+    ),
+  );
+  next_cur = StageCursor(
+    region: hdr.it_body,
+    idx: j_param,
+    key: if shape.sub_is_range then z_val else j_param,
+    elem: mapped_y,
+    accs: slice_ints(hdr.it_params, 1, hdr.it_params.len),
+    frames: cur.frames.push(frame),
+  );
+  StageStepOut(module: m2, batch: b2, cursor: next_cur)
+}
+
+/// Lowers one `FlatMap` `CountedLoop` stage by inlining its outer subsequence computation and opening an
+/// inner guarded `Theta` frame over the yielded subsequence.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [cl]: Producer `CountedLoop`.
+/// - [shape]: Analyzed `FlatMapShape`.
+/// - [acc_facts]: Static `EdgeFact`s for each accumulator slot.
+/// - [cur]: Current `StageCursor`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// `StageStepOut` positioned inside the inner `FlatMap` loop body.
+emit_flat_map_stage(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  cl: CountedLoop,
+  shape: FlatMapShape,
+  acc_facts: [EdgeFact],
+  cur: StageCursor,
+  span: Span,
+) -> StageStepOut {
+  skip0 = cl.skip_nodes.push(shape.inner_outer).push(shape.inner_cond_node);
+  skip = if shape.inner_len_node >= 0 then skip0.push(shape.inner_len_node) else skip0;
+  empty_vm: Map(int, int) = Map();
+  (m1, b1, vm1) = inline_region_filtered_with_map(
+    m,
+    batch,
+    idx,
+    cl.theta_body,
+    cur.region,
+    -1,
+    [cur.idx, get_int(cl.acc_params, 0, -1)],
+    [cl.elem_val],
+    [cur.elem],
+    skip,
+    empty_vm,
+  );
+  mapped_sub = lookup_mapped(vm1, b1, shape.sub_seq);
+  emit_flat_map_inner_theta(m1, b1, idx, shape, mapped_sub, vm1, acc_facts, cur, span)
+}
+
+/// Emits linear affine stride arithmetic `cur_key * slope + offset` inside [dst_region].
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [dst_region]: Destination `RegionId`.
+/// - [cur_key]: Integer key `ValueId`.
+/// - [slope]: Exact integer stride multiplier.
+/// - [offset]: Exact integer additive offset.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// `EvalLambdaOut` carrying the computed affine key `ValueId`.
+local emit_affine_key(
+  m: ZirModule,
+  batch: RewriteBatch,
+  dst_region: int,
+  cur_key: int,
+  slope: int,
+  offset: int,
+  span: Span,
+) -> EvalLambdaOut {
+  int_fact = edge_fact_typed(#int);
+  (m1, b1, _, c_slope) = batch_emit_const(m, batch, dst_region, -1, #int(slope), int_fact, span);
+  (m2, b2, _, scaled) = batch_emit_prim(m1, b1, dst_region, -1, #mul, [cur_key, c_slope], int_fact, span);
+  if offset == 0 { EvalLambdaOut(module: m2, batch: b2, val: scaled) } else {
+    (m3, b3, _, c_off) = batch_emit_const(m2, b2, dst_region, -1, #int(offset), int_fact, span);
+    (m4, b4, _, added) = batch_emit_prim(m3, b3, dst_region, -1, #add, [scaled, c_off], int_fact, span);
+    EvalLambdaOut(module: m4, batch: b4, val: added)
+  }
+}
+
+/// Computes the remapped key for a `HighReindex` stage honoring the §4.3 `is_affine` guard.
+///
+/// Linear affine stride arithmetic (`k * slope + offset`) is emitted ONLY when `affine_stride_ok` is `true`
+/// and `cur_key` has static `#int` type; Entry-10 non-affine GF(2) XOR bit-swizzles ALWAYS invoke exact
+/// [key_fn].
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [dst_region]: Destination `RegionId`.
+/// - [cur_key]: Current logical key `ValueId`.
+/// - [key_fn]: Exact key-remapping closure `ValueId`.
+/// - [info]: Node `NodeRemapInfo` certificate metadata.
+/// - [affine_stride_ok]: `true` iff §4.3 proved affine linear-stride eligibility.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// `EvalLambdaOut` carrying the remapped logical key `ValueId`.
+emit_reindex_key(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  dst_region: int,
+  cur_key: int,
+  key_fn: int,
+  info: NodeRemapInfo,
+  affine_stride_ok: bool,
+  span: Span,
+) -> EvalLambdaOut {
+  key_is_int = has_edge_fact(m, cur_key) && match read_edge_fact(m, cur_key).ty { #int -> true, _ -> false };
+  if affine_stride_ok {
+    match info.cert {
+      #some(cert) -> match cert.detail {
+        #identity -> EvalLambdaOut(module: m, batch:, val: cur_key),
+        #monotoneIntAffine(slope, offset) -> if key_is_int {
+          emit_affine_key(m, batch, dst_region, cur_key, slope, offset, span)
+        } else {
+          eval_lambda_in_region(m, batch, idx, dst_region, key_fn, [cur_key], edge_fact_unknown(), span)
+        },
+        _ -> eval_lambda_in_region(m, batch, idx, dst_region, key_fn, [cur_key], edge_fact_unknown(), span),
+      },
+      #none -> eval_lambda_in_region(m, batch, idx, dst_region, key_fn, [cur_key], edge_fact_unknown(), span),
+    }
+  } else { eval_lambda_in_region(m, batch, idx, dst_region, key_fn, [cur_key], edge_fact_unknown(), span) }
+}

@@ -1,0 +1,316 @@
+//! Tier-aware auto-vectorization and wrapper unroll/tiling planner over specialized RVSDGs.
+//!
+//! Mirrors: crates/zed-opt/src/intrinsic_vec.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed
+//! (`design/05-04 §5b.5`), importing `opt.vectorize.*` and `zir.intrinsics*` directly.
+//!
+//! ## Invariants
+//! - [simd_target_for_tier] maps every `CpuTierSpec` architecture/feature mask to the exact `SimdTargetSpec`
+//!   used by `opt.vectorize.*`.
+//! - [plan_tier_vectorization] enforces `@cryptosafe` DOIT/DIT/`Zkt` intrinsic filtering and leaves
+//!   `has_loop_plan = false, has_slp_plan = false` on scalar-only targets.
+//! - [plan_multi_tier_vectorization] defaults to `cpu_tier_baseline(target_arch_host())` when
+//!   `module.cpu_tiers` is empty.
+
+import opt.intrinsic_vec_caps.{
+  intrinsic_const_time_safe,
+  tier_baseline,
+  tier_host_arch,
+  tier_intrinsic_all,
+  tier_supports_intrinsic,
+};
+
+import opt.intrinsic_vec_opt.{
+  OptLoopVecPlan,
+  OptSlpPackPlan,
+  opt_loop_plan_none,
+  opt_slp_plan_none,
+  split_loop_res,
+  split_slp_res,
+};
+
+import opt.vectorize.loop_plan.{plan_module_loop_vectorization};
+
+import opt.vectorize.loop_plan_core.{LoopDdgInput};
+
+import opt.vectorize.slp_plan.{plan_module_slp_packs};
+
+import opt.vectorize.types.{
+  SimdElemKind,
+  SimdTargetSpec,
+  VecError,
+  simd_target_avx2,
+  simd_target_avx512_evl,
+  simd_target_neon,
+  simd_target_scalar_only,
+  simd_target_wasm_simd128,
+};
+
+import zir.intrinsics.{IntrinsicId, cpu_feat_avx2, cpu_feat_avx512f, cpu_feat_neon, cpu_feat_wasm_simd128};
+
+import zir.intrinsics_tiers.{CpuTierSpec, TargetArch};
+
+import zir.ir.{ZirModule};
+
+/// Per-tier auto-vectorization, unroll, and tiling strategy (`TierVectorPlan`).
+///
+/// ## Fields
+/// - [tier_name]: Canonical tier name (`"baseline"`, `"v3"`, `"v4"`, `"crypto"`, ...).
+/// - [target_spec]: Selected `SimdTargetSpec`.
+/// - [tile_bytes]: Recommended SIMD tile stride in bytes (`8`, `16`, `32`, `64`).
+/// - [unroll_factor]: Recommended pipeline unroll factor (`1`, `2`, `4`, `8`).
+/// - [active_intrinsics]: Canonical `IntrinsicId`s natively active on this tier.
+/// - [loop_plan]: Optional per-tier `OptLoopVecPlan` (absent on scalar-only targets).
+/// - [slp_plan]: Optional per-tier `OptSlpPackPlan` (absent on scalar-only targets).
+struct TierVectorPlan {
+  tier_name: Utf8String,
+  target_spec: SimdTargetSpec,
+  tile_bytes: int,
+  unroll_factor: int,
+  active_intrinsics: [IntrinsicId],
+  loop_plan: OptLoopVecPlan,
+  slp_plan: OptSlpPackPlan,
+}
+
+/// Maps a `CpuTierSpec` to the exact `SimdTargetSpec` used by `opt.vectorize.*` (`simd_target_for_tier`).
+///
+/// Baseline x86-64 (SSE2) shares the 128-bit `f64`-capable vector width class (`isa = #neon128`,
+/// `vector_bits = 128`, `vector_regs = 16`, no EVL predication).
+///
+/// ## Params
+/// - [tier]: Active CPU `CpuTierSpec`.
+///
+/// ## Returns
+/// Corresponding `SimdTargetSpec`.
+simd_target_for_tier(tier: CpuTierSpec) -> SimdTargetSpec = match tier.arch {
+  #x86_64 -> if bitAnd(tier.req_mask, cpu_feat_avx512f()) != 0 { simd_target_avx512_evl() } else if bitAnd(
+    tier.req_mask,
+    cpu_feat_avx2(),
+  )
+    != 0 { simd_target_avx2() } else {
+    SimdTargetSpec(
+      isa: #neon128,
+      vector_bits: 128,
+      has_evl_predication: false,
+      vector_regs: 16,
+      supports_f64: true,
+      is_cryptosafe_target: false,
+    )
+  },
+  #aarch64 -> simd_target_neon(),
+  #armSoftfp -> if bitAnd(tier.req_mask, cpu_feat_neon()) != 0 { simd_target_neon() } else {
+    simd_target_scalar_only()
+  },
+  #wasm32 -> if bitAnd(tier.req_mask, cpu_feat_wasm_simd128()) != 0 { simd_target_wasm_simd128() } else {
+    simd_target_scalar_only()
+  },
+  #riscv64 -> simd_target_scalar_only(),
+};
+
+/// Computes optimal wrapper tile width (bytes) and pipeline unroll factor for [tier].
+///
+/// Mirrors `tier_wrapper_tile_and_unroll` (`design/05-04 §5b.5`).
+///
+/// ## Params
+/// - [tier]: Active CPU `CpuTierSpec`.
+///
+/// ## Returns
+/// Record with `.tile_bytes` (`8`/`16`/`32`/`64`) and `.unroll_factor` (`1`/`2`/`4`/`8`).
+tier_wrapper_tile_and_unroll(tier: CpuTierSpec) -> { tile_bytes: int, unroll_factor: int } {
+  tb = if tier.vector_width_bits >= 512 { 64 } else if tier.vector_width_bits >= 256 {
+    32
+  } else if tier.vector_width_bits >= 128 { 16 } else { 8 };
+  has_aes_clmul = tier_supports_intrinsic(tier, #cryptoAesEncRound)
+    && tier_supports_intrinsic(tier, #cryptoClmul);
+  has_fma = tier_supports_intrinsic(tier, #mathFma);
+  uf = if has_aes_clmul { 8 } else if has_fma && tier.vector_width_bits >= 256 {
+    4
+  } else if tier.vector_width_bits >= 128 { 2 } else { 1 };
+  .tile_bytes = tb;
+  .unroll_factor = uf;
+}
+
+/// Filters all 26 canonical intrinsics supported natively on [tier] under [is_cryptosafe].
+///
+/// ## Params
+/// - [tier]: Active CPU `CpuTierSpec`.
+/// - [is_cryptosafe]: When `true`, requires `const_time_safe && tier.ct_dit_active`.
+///
+/// ## Returns
+/// Ordered active `IntrinsicId` array.
+local collect_active_intrinsics(tier: CpuTierSpec, is_cryptosafe: bool) -> [IntrinsicId] {
+  all_ids = tier_intrinsic_all();
+  loop i {
+    initial .out: [IntrinsicId] = [];
+    while i < all_ids.len;
+    id: IntrinsicId = all_ids[i] else #outOfBounds -> #bitPopcount;
+    if tier_supports_intrinsic(tier, id)
+      && (!is_cryptosafe || intrinsic_const_time_safe(id) && tier.ct_dit_active) {
+      out' = out.push(id);
+    };
+  }.out
+}
+
+/// Wraps a [TierVectorPlan] into the success record shape returned by [split_tier_res].
+local tier_res_ok(tp: TierVectorPlan) -> { has_err: bool, err: VecError, val: TierVectorPlan } {
+  .has_err = false;
+  .err = #nonAffineSwizzleBlocked;
+  .val = tp;
+}
+
+/// Wraps a `VecError` into the error record shape returned by [split_tier_res].
+local tier_res_err(e: VecError) -> { has_err: bool, err: VecError, val: TierVectorPlan } {
+  .has_err = true;
+  .err = e;
+  .val = TierVectorPlan(
+    tier_name: "",
+    target_spec: simd_target_scalar_only(),
+    tile_bytes: 8,
+    unroll_factor: 1,
+    active_intrinsics: [],
+    loop_plan: opt_loop_plan_none(),
+    slp_plan: opt_slp_plan_none(),
+  );
+}
+
+/// Splits a `TierVectorPlan | VecError` outcome into explicit error/ok fields.
+///
+/// ## Params
+/// - [res]: Result from [plan_tier_vectorization].
+///
+/// ## Returns
+/// Record with `.has_err`, `.err`, and `.val`.
+local split_tier_res(res: TierVectorPlan | VecError) -> {
+  has_err: bool,
+  err: VecError,
+  val: TierVectorPlan,
+} = match res {
+  #nonPositiveFastDivisor(d) -> tier_res_err(#nonPositiveFastDivisor(d)),
+  #invalidVectorWidth(vf) -> tier_res_err(#invalidVectorWidth(vf)),
+  #nonAffineSwizzleBlocked -> tier_res_err(#nonAffineSwizzleBlocked),
+  #scalarTargetUnsupported(isa) -> tier_res_err(#scalarTargetUnsupported(isa)),
+  #unsupportedF64Target(isa) -> tier_res_err(#unsupportedF64Target(isa)),
+  #cryptosafeFloatForbidden(el) -> tier_res_err(#cryptosafeFloatForbidden(el)),
+  #insufficientVectorRegisters(isa) -> tier_res_err(#insufficientVectorRegisters(isa)),
+  #ddgUnlock(m) -> tier_res_err(#ddgUnlock(m)),
+  #invalidZir(m) -> tier_res_err(#invalidZir(m)),
+  #missingEntity(n, v) -> tier_res_err(#missingEntity(n, v)),
+  tp -> tier_res_ok(tp),
+};
+
+/// Plans loop auto-vectorization, SLP packing, tile stride, and unrolling for one [tier].
+///
+/// Mirrors `zed_opt::intrinsic_vec::plan_tier_vectorization`.
+///
+/// ## Params
+/// - [module]: Candidate `ZirModule`.
+/// - [tier]: Active CPU `CpuTierSpec`.
+/// - [ddg]: Verified `LoopDdgInput` proof context.
+/// - [elem]: Requested vector element carrier `SimdElemKind`.
+/// - [is_cryptosafe]: Whether `@cryptosafe` constraints apply.
+///
+/// ## Returns
+/// Certified [TierVectorPlan] or `VecError`.
+plan_tier_vectorization(
+  module: ZirModule,
+  tier: CpuTierSpec,
+  ddg: LoopDdgInput,
+  elem: SimdElemKind,
+  is_cryptosafe: bool,
+) -> TierVectorPlan | VecError {
+  target_spec = simd_target_for_tier(tier);
+  tu = tier_wrapper_tile_and_unroll(tier);
+  active_intrinsics = collect_active_intrinsics(tier, is_cryptosafe);
+  is_scalar = match target_spec.isa { #scalarOnly -> true, _ -> false };
+  if is_scalar {
+    TierVectorPlan(
+      tier_name: tier.name,
+      target_spec:,
+      tile_bytes: tu.tile_bytes,
+      unroll_factor: tu.unroll_factor,
+      active_intrinsics:,
+      loop_plan: opt_loop_plan_none(),
+      slp_plan: opt_slp_plan_none(),
+    )
+  } else {
+    lp_s = split_loop_res(plan_module_loop_vectorization(module, ddg, target_spec, elem, is_cryptosafe));
+    if lp_s.has_err { lp_s.err } else {
+      sp_s = split_slp_res(plan_module_slp_packs(module, target_spec, is_cryptosafe));
+      if sp_s.has_err { sp_s.err } else {
+        TierVectorPlan(
+          tier_name: tier.name,
+          target_spec:,
+          tile_bytes: tu.tile_bytes,
+          unroll_factor: tu.unroll_factor,
+          active_intrinsics:,
+          loop_plan: OptLoopVecPlan(has: true, plan: lp_s.val),
+          slp_plan: OptSlpPackPlan(has: true, plan: sp_s.val),
+        )
+      }
+    }
+  }
+}
+
+/// Plans independent per-tier vectorization for every tier in [tiers] (or [host_arch] baseline).
+///
+/// ## Params
+/// - [module]: Candidate `ZirModule`.
+/// - [tiers]: Configured CPU tiers (uses `[tier_baseline(host_arch)]` when empty).
+/// - [host_arch]: Default host `TargetArch` used when [tiers] is empty.
+/// - [ddg]: Verified `LoopDdgInput` proof context.
+/// - [elem]: Requested vector element carrier `SimdElemKind`.
+/// - [is_cryptosafe]: Whether `@cryptosafe` constraints apply.
+///
+/// ## Returns
+/// Ordered `[TierVectorPlan]` array or the first `VecError`.
+plan_multi_tier_vectorization_for(
+  module: ZirModule,
+  tiers: [CpuTierSpec],
+  host_arch: TargetArch,
+  ddg: LoopDdgInput,
+  elem: SimdElemKind,
+  is_cryptosafe: bool,
+) -> [TierVectorPlan] | VecError {
+  eff_tiers: [CpuTierSpec] = if tiers.len == 0 then [tier_baseline(host_arch)] else tiers;
+  def_t = tier_baseline(host_arch);
+  res = loop i {
+    initial .plans: [TierVectorPlan] = [];
+    initial .has_err = false;
+    initial .err: VecError = #nonAffineSwizzleBlocked;
+    while i < eff_tiers.len && !has_err;
+    t = eff_tiers[i] else #outOfBounds -> def_t;
+    ts = split_tier_res(plan_tier_vectorization(module, t, ddg, elem, is_cryptosafe));
+    if ts.has_err {
+      has_err' = true;
+      err' = ts.err;
+    } else {
+      plans' = plans.push(ts.val);
+    };
+  };
+  if res.has_err then res.err else res.plans
+}
+
+/// Plans independent per-tier vectorization for every tier recorded in `module.cpu_tiers` (or host baseline).
+///
+/// Mirrors `zed_opt::intrinsic_vec::plan_multi_tier_vectorization`.
+///
+/// ## Params
+/// - [module]: Candidate `ZirModule`.
+/// - [ddg]: Verified `LoopDdgInput` proof context.
+/// - [elem]: Requested vector element carrier `SimdElemKind`.
+/// - [is_cryptosafe]: Whether `@cryptosafe` constraints apply.
+///
+/// ## Returns
+/// Ordered `[TierVectorPlan]` array or the first `VecError`.
+plan_multi_tier_vectorization(
+  module: ZirModule,
+  ddg: LoopDdgInput,
+  elem: SimdElemKind,
+  is_cryptosafe: bool,
+) -> [TierVectorPlan] | VecError = plan_multi_tier_vectorization_for(
+  module,
+  module.cpu_tiers,
+  tier_host_arch(),
+  ddg,
+  elem,
+  is_cryptosafe,
+);

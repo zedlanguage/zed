@@ -1,0 +1,75 @@
+//! Structured Wasm32 lowering of elaborated RVSDG functions into WAT text.
+//!
+//! Mirrors: crates/zed-codegen/src/wasm.rs
+
+import codegen.s3_core.abi.{AtomTable};
+
+import codegen.s3_core.zir_nav.{s3_node_at};
+
+import codegen.wasm.module.{wasm_module_emit};
+
+import codegen.wasm.simd.{WasmHost, WasmLowerError, wasm_lower_error_show};
+
+import intern.interner.{StringInterner};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model_show.{rc_plan_error_show};
+
+/// Produces the complete WebAssembly text module, including its runtime and static data.
+///
+/// Mirrors Rust `zed_codegen::wasm::lower_wat` character-for-character with `PortCaps = []`.
+///
+/// ## Params
+/// - [zir]: Validated ZIR module.
+/// - [names]: Symbol interner.
+/// - [atoms]: Built-in failure atom table.
+/// - [host]: Target [WasmHost] (`#wasi` or `#standalone`).
+///
+/// ## Returns
+/// `#ok(wat_text)` or `#err(WasmLowerError)`.
+wasm_lower_wat(zir: ZirModule, names: StringInterner, atoms: AtomTable, host: WasmHost) -> #ok(Utf8String)
+  | #err(WasmLowerError) {
+  match zir.entry {
+    #none -> #err(#invalid("missing entry function")),
+    #some(entry) -> {
+      scan = loop i {
+        initial .err: #none | #some(WasmLowerError) = #none;
+        while i < zir.nodes.len && match err { #none -> true, #some(_) -> false };
+        nd = s3_node_at(zir, i);
+        err' = match nd.kind {
+          #portCall(port, op) -> {
+            ok_port = port.raw == atoms.stdout_port
+              || port.raw == atoms.stderr_port
+              || port.raw == atoms.stdio_port;
+            if op != #push || !ok_port then #some(#port(i, port.raw, op)) else err
+          },
+          #lambda(_, _, _) -> #some(#unsupported(i, nd.kind)),
+          #apply(#indirect) -> #some(#unsupported(i, nd.kind)),
+          #dagSchedule(_, _, _) -> #some(#unsupported(i, nd.kind)),
+          _ -> err,
+        };
+      };
+      match scan.err {
+        #some(e) -> #err(e),
+        #none -> if zir.cryptosafe_funcs.len > 0 { #err(#invalid("cryptosafe lowering unavailable")) } else {
+          match plan_module_rc(zir) {
+            #err(e) -> #err(#graph(rc_plan_error_show(e))),
+            #ok(plan) -> wasm_module_emit(zir, plan, names, atoms, host, entry),
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Renders [err] into its canonical diagnostic message.
+///
+/// ## Params
+/// - [err]: Wasm lowering error.
+///
+/// ## Returns
+/// Formatted string.
+wasm_error_display(err: WasmLowerError) -> Utf8String = wasm_lower_error_show(err);

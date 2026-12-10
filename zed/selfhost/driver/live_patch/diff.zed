@@ -1,0 +1,254 @@
+//! Reactive 3-checkpoint `Source -> ZIR -> Native` per-function early-cutoff diff planner.
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/diff.rs (`design/05-08 §2.2`).
+
+import driver.live_patch.code_table.{
+  FnPatchSpec,
+  LiveCodeTable,
+  LiveFnSlot,
+  code_table_resolve_callable,
+  code_table_swap_slot,
+  verify_patch_authority,
+};
+
+import driver.live_patch.types.{ChangeCheckpoint, FnSlotId, LivePatchCap, LivePatchError};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import zir.arr.{get_int};
+
+/// Single slot edit pair `(slot, new_spec)` submitted to [apply_reactive_specs].
+///
+/// ## Fields
+/// - [slot]: Existing function slot ID.
+/// - [spec]: Replacement [FnPatchSpec].
+struct SlotEdit { slot: FnSlotId, spec: FnPatchSpec }
+
+/// Output of the 3-checkpoint reactive `Source -> ZIR -> Native` diff planner.
+///
+/// ## Fields
+/// - [checkpoint]: Highest reactive checkpoint triggered across edited functions.
+/// - [alpha_cutoff]: Functions cut off at Checkpoint 1 (formatting/comment/alpha-rename only).
+/// - [body_only_changed]: Functions whose bodies changed with identical signatures (Checkpoint 2).
+/// - [interface_dirty_cone]: Functions recompiled due to interface/signature propagation (Checkpoint 3).
+/// - [downstream_alpha_cutoffs]: Downstream callers cut off because resulting alpha-hash was unchanged.
+/// - [changed_slots]: Combined set of changed function slots.
+/// - [invalidated_specializations]: Dependent `PeSpecialize`/`MixResidual` IDs invalidated.
+/// - [invalidated_retained_ports]: Dependent `RetainedPort` handle IDs invalidated.
+struct ReactiveDiffPlan {
+  checkpoint: ChangeCheckpoint,
+  alpha_cutoff: [FnSlotId],
+  body_only_changed: [FnSlotId],
+  interface_dirty_cone: [FnSlotId],
+  downstream_alpha_cutoffs: [FnSlotId],
+  changed_slots: Set(int),
+  invalidated_specializations: Set(int),
+  invalidated_retained_ports: Set(int),
+}
+
+/// Creates an empty baseline [ReactiveDiffPlan] at Checkpoint 1 (`#alphaCutoff`).
+///
+/// ## Returns
+/// Empty [ReactiveDiffPlan].
+reactive_diff_plan_new() -> ReactiveDiffPlan = ReactiveDiffPlan(
+  checkpoint: #alphaCutoff,
+  alpha_cutoff: [],
+  body_only_changed: [],
+  interface_dirty_cone: [],
+  downstream_alpha_cutoffs: [],
+  changed_slots: Set(),
+  invalidated_specializations: Set(),
+  invalidated_retained_ports: Set(),
+);
+
+/// Inserts all integer IDs from [items] into [target].
+///
+/// ## Params
+/// - [target]: Base set.
+/// - [items]: IDs to insert.
+///
+/// ## Returns
+/// Updated set.
+local set_insert_all(target: Set(int), items: [int]) -> Set(int) = loop i {
+  initial .s = target;
+  while i < items.len;
+  s' = s.insert(get_int(items, i, 0));
+}.s;
+
+/// Validated pre-edit record pairing [slot], prior hashes, and replacement [spec].
+local struct ValidatedEdit { slot: FnSlotId, old_sig: Digest, old_alpha: Digest, spec: FnPatchSpec }
+
+/// Validates all direct edits fail-closed before mutating [tbl].
+///
+/// ## Params
+/// - [tbl]: Current [LiveCodeTable].
+/// - [cap]: Active [LivePatchCap].
+/// - [edits]: Candidate slot edits.
+///
+/// ## Returns
+/// `#ok([ValidatedEdit])` or `#err(LivePatchError)`.
+local validate_edits(tbl: LiveCodeTable, cap: LivePatchCap, edits: [SlotEdit]) -> #ok([ValidatedEdit])
+  | #err(LivePatchError) {
+  st = loop i {
+    initial .out: [ValidatedEdit] = [];
+    initial .err: LivePatchError | #none = #none;
+    while i < edits.len && match err { #none -> true, _ -> false };
+    (next_out, next_err) = match edits[i] {
+      #outOfBounds -> (out, err),
+      ed -> match verify_patch_authority(cap, ed.spec) {
+        #err(e) -> (out, e),
+        #ok -> match code_table_resolve_callable(tbl, ed.slot) {
+          #err(e) -> (out, e),
+          #ok(cur) -> (
+            out.push(
+              ValidatedEdit(slot: ed.slot, old_sig: cur.sig_hash, old_alpha: cur.alpha_hash, spec: ed.spec),
+            ),
+            err,
+          ),
+        },
+      },
+    };
+    out' = next_out;
+    err' = next_err;
+  };
+  match st.err { #none -> #ok(st.out), e -> #err(e) }
+}
+
+/// Propagates interface/signature changes through direct reverse-dependency callers with Checkpoint-1 cutoff.
+///
+/// ## Params
+/// - [tbl]: Updated [LiveCodeTable] after direct edits.
+/// - [cap]: Active [LivePatchCap].
+/// - [seeds]: Queue of direct callers of signature-changed slots.
+/// - [downstream_alphas]: Precomputed downstream recheck map `FnSlotId -> new_alpha_hash`.
+/// - [plan]: Partial [ReactiveDiffPlan].
+///
+/// ## Returns
+/// `#ok((LiveCodeTable, ReactiveDiffPlan))` or `#err(LivePatchError)`.
+local propagate_interface_cone(
+  tbl: LiveCodeTable,
+  cap: LivePatchCap,
+  seeds: [FnSlotId],
+  downstream_alphas: Map(int, Digest),
+  plan: ReactiveDiffPlan,
+) -> #ok((LiveCodeTable, ReactiveDiffPlan)) | #err(LivePatchError) {
+  st = loop {
+    initial .cur_tbl = tbl;
+    initial .cur_plan = plan;
+    initial visited = plan.changed_slots;
+    initial queue = seeds;
+    initial head = 0;
+    initial .err: LivePatchError | #none = #none;
+    while head < queue.len && match err { #none -> true, _ -> false };
+    caller_id = get_int(queue, head, -1);
+    head' = head + 1;
+    if !visited.contains(caller_id) {
+      visited' = visited.insert(caller_id);
+      (nt, np, nq, ne) = match cur_tbl.slots.get(caller_id) {
+        #notFound -> (cur_tbl, cur_plan, queue, err),
+        cur -> if cur.tombstoned { (cur_tbl, cur_plan, queue, err) } else {
+          new_alpha = downstream_alphas.get(caller_id) else #notFound -> cur.alpha_hash;
+          if digest_eq(new_alpha, digest_zero()) {
+            (cur_tbl, cur_plan, queue, #lpInvalidZir(cur.name, "downstream recheck produced zero digest"))
+          } else if digest_eq(new_alpha, cur.alpha_hash) {
+            p2 = cur_plan with {
+              downstream_alpha_cutoffs = cur_plan.downstream_alpha_cutoffs.push(caller_id),
+            };
+            (cur_tbl, p2, queue, err)
+          } else {
+            code_bytes = match cur.code_page { #none -> 64, p -> p.code_bytes };
+            recomp = FnPatchSpec(
+              name: cur.name,
+              sig_hash: cur.sig_hash,
+              alpha_hash: new_alpha,
+              verified_zir_digest: new_alpha,
+              tier: cur.tier,
+              required_caps: cur.required_caps,
+              reads_external: cur.reads_external,
+              writes_external: cur.writes_external,
+              code_bytes:,
+              callees: cur.callees,
+            );
+            match verify_patch_authority(cap, recomp) {
+              #err(e) -> (cur_tbl, cur_plan, queue, e),
+              #ok -> {
+                (t2, next_callers, specs, ports) = code_table_swap_slot(cur_tbl, caller_id, recomp);
+                p2 = cur_plan with {
+                  interface_dirty_cone = cur_plan.interface_dirty_cone.push(caller_id),
+                  changed_slots = cur_plan.changed_slots.insert(caller_id),
+                  invalidated_specializations = set_insert_all(cur_plan.invalidated_specializations, specs),
+                  invalidated_retained_ports = set_insert_all(cur_plan.invalidated_retained_ports, ports),
+                };
+                (t2, p2, queue.concat(next_callers), err)
+              },
+            }
+          }
+        },
+      };
+      cur_tbl' = nt;
+      cur_plan' = np;
+      queue' = nq;
+      err' = ne;
+    };
+  };
+  match st.err { #none -> #ok((st.cur_tbl, st.cur_plan)), e -> #err(e) }
+}
+
+/// Plans and atomically applies a reactive 3-checkpoint patch over [edits] in `O(|dirty_cone|)`.
+///
+/// ## Params
+/// - [tbl]: Current [LiveCodeTable].
+/// - [cap]: Active [LivePatchCap].
+/// - [edits]: Candidate edited function specifications.
+/// - [downstream_alphas]: Optional downstream recheck map `FnSlotId -> new_alpha_hash`.
+///
+/// ## Returns
+/// `#ok((LiveCodeTable, ReactiveDiffPlan))` or `#err(LivePatchError)` (leaving [tbl] untouched on error).
+apply_reactive_specs(
+  tbl: LiveCodeTable,
+  cap: LivePatchCap,
+  edits: [SlotEdit],
+  downstream_alphas: Map(int, Digest),
+) -> #ok((LiveCodeTable, ReactiveDiffPlan)) | #err(LivePatchError) = match validate_edits(tbl, cap, edits) {
+  #err(e) -> #err(e),
+  #ok(validated) -> {
+    direct = loop i {
+      initial .cur_tbl = tbl;
+      initial .cur_plan = reactive_diff_plan_new();
+      initial .seeds: [FnSlotId] = [];
+      while i < validated.len;
+      (nt, np, ns) = match validated[i] {
+        #outOfBounds -> (cur_tbl, cur_plan, seeds),
+        ve -> if digest_eq(ve.old_sig, ve.spec.sig_hash) && digest_eq(ve.old_alpha, ve.spec.alpha_hash) {
+          (cur_tbl, cur_plan with { alpha_cutoff = cur_plan.alpha_cutoff.push(ve.slot) }, seeds)
+        } else {
+          sig_same = digest_eq(ve.old_sig, ve.spec.sig_hash);
+          (t2, callers, specs, ports) = code_table_swap_slot(cur_tbl, ve.slot, ve.spec);
+          base_plan = cur_plan with {
+            changed_slots = cur_plan.changed_slots.insert(ve.slot),
+            invalidated_specializations = set_insert_all(cur_plan.invalidated_specializations, specs),
+            invalidated_retained_ports = set_insert_all(cur_plan.invalidated_retained_ports, ports),
+          };
+          if sig_same {
+            next_cp = match base_plan.checkpoint { #alphaCutoff -> #bodyOnlyCutoff, other -> other };
+            p2 = base_plan with {
+              checkpoint = next_cp,
+              body_only_changed = base_plan.body_only_changed.push(ve.slot),
+            };
+            (t2, p2, seeds)
+          } else {
+            p2 = base_plan with {
+              checkpoint = #interfaceDirtyCone,
+              interface_dirty_cone = base_plan.interface_dirty_cone.push(ve.slot),
+            };
+            (t2, p2, seeds.concat(callers))
+          }
+        },
+      };
+      cur_tbl' = nt;
+      cur_plan' = np;
+      seeds' = ns;
+    };
+    propagate_interface_cone(direct.cur_tbl, cap, direct.seeds, downstream_alphas, direct.cur_plan)
+  },
+};

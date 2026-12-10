@@ -1,0 +1,251 @@
+//! End-to-end surface `@fuel(n)` bridge mapping SCC fuel budgets to codegen and kernel evaluators.
+//!
+//! Mirrors: crates/zed-driver/src/oracle/fuel_bridge.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import ds.graph.{digraph_from_edges};
+
+import ds.id.{node_id};
+
+import ds.scc.{tarjan_scc};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+/// Per-function `@fuel(n)` budget entry attached to one SCC.
+///
+/// ## Fields
+/// - [func_id]: Target ZIR [FuncId].
+/// - [scc_id]: Strongly connected component identifier.
+/// - [limit]: Effective fuel budget for this SCC.
+/// - [exhaust_atom]: Interned atom ID emitted when fuel runs out.
+struct FuncFuelEntry { func_id: FuncId, scc_id: int, limit: int, exhaust_atom: int }
+
+/// Canonical SCC-aligned fuel limit table shared between kernel and native codegen.
+///
+/// ## Fields
+/// - [limits]: Map `FuncId -> raw_limit`.
+/// - [scc_of]: Map `FuncId -> scc_id`.
+/// - [scc_limits]: Map `scc_id -> effective_min_limit`.
+struct FuelLimits { limits: Map(int, int), scc_of: Map(int, int), scc_limits: Map(int, int) }
+
+/// Creates an empty [FuelLimits] table.
+///
+/// ## Returns
+/// Empty [FuelLimits].
+fuel_limits_new() -> FuelLimits = FuelLimits(limits: Map(), scc_of: Map(), scc_limits: Map());
+
+/// Returns `true` iff [fl] has no fueled functions.
+///
+/// ## Params
+/// - [fl]: Fuel table.
+///
+/// ## Returns
+/// `true` when empty.
+fuel_limits_is_empty(fl: FuelLimits) -> bool = fl.limits.len == 0;
+
+/// Inserts a per-function fuel limit [limit] for [fid].
+///
+/// ## Params
+/// - [fl]: Fuel table.
+/// - [fid]: Target [FuncId].
+/// - [limit]: Maximum call/step count (`>= 0`).
+///
+/// ## Returns
+/// Updated [FuelLimits].
+fuel_limits_insert(fl: FuelLimits, fid: FuncId, limit: int) -> FuelLimits = fl with {
+  limits = fl.limits.set(fid, limit),
+};
+
+/// Returns the effective SCC-aligned fuel limit for [fid], or `#none`.
+///
+/// ## Params
+/// - [fl]: Fuel table.
+/// - [fid]: Target [FuncId].
+///
+/// ## Returns
+/// `#some(limit)` or `#none`.
+fuel_limits_effective(fl: FuelLimits, fid: FuncId) -> #none | #some(int) = match fl.scc_of.get(fid) {
+  #notFound -> match fl.limits.get(fid) { #notFound -> #none, lim -> #some(lim) },
+  scc -> match fl.scc_limits.get(scc) {
+    #notFound -> match fl.limits.get(fid) { #notFound -> #none, lim -> #some(lim) },
+    lim -> #some(lim),
+  },
+};
+
+/// Collects direct call edges `(caller_fid, callee_fid)` from [zir_mod] iteratively.
+///
+/// ## Params
+/// - [zir_mod]: ZIR module.
+///
+/// ## Returns
+/// Array of `(NodeId, NodeId)` call edges.
+local collect_direct_call_edges(zir_mod: ZirModule) -> [(int, int)] {
+  loop fi {
+    initial .edges: [(int, int)] = [];
+    while fi < zir_mod.funcs.len;
+    body_opt = match zir_mod.funcs[fi] { #outOfBounds -> -1, f -> f.body };
+    if body_opt >= 0 {
+      inner = loop {
+        initial work: [RegionId] = [body_opt];
+        initial .es = edges;
+        while work.len > 0;
+        (rest, rid) = work.pop() else #empty -> ([], -1);
+        (nw, nes) = match zir_mod.regions[rid] {
+          #outOfBounds -> (rest, es),
+          reg -> scan_region_calls(zir_mod, fi, reg.nodes, rest, es),
+        };
+        work' = nw;
+        es' = nes;
+      };
+      edges' = inner.es;
+    };
+  }.edges
+}
+
+/// Scans one region's nodes for direct call edges and nested child regions.
+local scan_region_calls(
+  zir_mod: ZirModule,
+  caller: int,
+  nodes: [int],
+  work: [RegionId],
+  edges: [(int, int)],
+) -> ([RegionId], [(int, int)]) {
+  st = loop ni {
+    initial .w = work;
+    initial .es = edges;
+    while ni < nodes.len;
+    nid = get_int(nodes, ni, -1);
+    (nw, nes) = match zir_mod.nodes[nid] {
+      #outOfBounds -> (w, es),
+      node -> match node.kind {
+        #apply(#direct(callee)) -> (w, es.push((caller, callee))),
+        #lambda(b, _, _) -> (w.push(b), es),
+        #theta(b) -> (w.push(b), es),
+        #gamma(brs) -> match zir_region_pool_slice(zir_mod, brs) {
+          #none -> (w, es),
+          #some(rs) -> (w.concat(rs), es),
+        },
+        #parBool(_, _, brs) -> match zir_region_pool_slice(zir_mod, brs) {
+          #none -> (w, es),
+          #some(rs) -> (w.concat(rs), es),
+        },
+        #parFork(_, _, _, brs) -> match zir_region_pool_slice(zir_mod, brs) {
+          #none -> (w, es),
+          #some(rs) -> (w.concat(rs), es),
+        },
+        #dagSchedule(_, brs, _) -> match zir_region_pool_slice(zir_mod, brs) {
+          #none -> (w, es),
+          #some(rs) -> (w.concat(rs), es),
+        },
+        #elseHandle(b, _, def_r) -> {
+          w1 = w.push(b);
+          w2 = match def_r { #none -> w1, #some(d) -> w1.push(d) };
+          (w2, es)
+        },
+        _ -> (w, es),
+      },
+    };
+    w' = nw;
+    es' = nes;
+  };
+  (st.w, st.es)
+}
+
+/// Anchors [raw] fuel limits to one canonical Tarjan SCC plan over [zir_mod] for 4-way SCC parity.
+///
+/// ## Params
+/// - [zir_mod]: ZIR module.
+/// - [raw]: Raw per-function fuel limits.
+///
+/// ## Returns
+/// SCC-anchored [FuelLimits].
+build_scc_fuel_limits(zir_mod: ZirModule, raw: FuelLimits) -> FuelLimits {
+  if raw.limits.len == 0 || zir_mod.funcs.len == 0 { raw } else {
+    raw_edges = collect_direct_call_edges(zir_mod);
+    g_edges = loop i {
+      initial .out = [];
+      while i < raw_edges.len;
+      out' = match raw_edges[i] {
+        #outOfBounds -> out,
+        pair -> {
+          (u, v) = pair;
+          if u >= 0 && u < zir_mod.funcs.len && v >= 0 && v < zir_mod.funcs.len {
+            out.push((node_id(u), node_id(v)))
+          } else { out }
+        },
+      };
+    }.out;
+    g = digraph_from_edges(zir_mod.funcs.len, g_edges);
+    scc = tarjan_scc(g);
+    st = loop fi {
+      initial .s_map: Map(int, int) = Map();
+      initial .s_lim: Map(int, int) = Map();
+      while fi < zir_mod.funcs.len;
+      cid = get_int(scc.component_of, fi, fi);
+      s_map' = s_map.set(fi, cid);
+      s_lim' = match raw.limits.get(fi) {
+        #notFound -> s_lim,
+        lim -> match s_lim.get(cid) {
+          #notFound -> s_lim.set(cid, lim),
+          prev -> s_lim.set(cid, if lim < prev then lim else prev),
+        },
+      };
+    };
+    raw with { scc_of = st.s_map, scc_limits = st.s_lim }
+  }
+}
+
+/// Remaps [fl] through a tree-shake function remap table `old_fid -> #some(new_fid) | #none`.
+///
+/// ## Params
+/// - [fl]: Existing [FuelLimits].
+/// - [remap]: Remap array indexed by old `FuncId`.
+///
+/// ## Returns
+/// Remapped [FuelLimits].
+fuel_limits_remap(fl: FuelLimits, remap: [#none | #some(int)]) -> FuelLimits {
+  if fl.limits.len == 0 { fl } else {
+    ks = fl.limits.keys();
+    st = loop i {
+      initial .nl: Map(int, int) = Map();
+      initial .ns: Map(int, int) = Map();
+      while i < ks.len;
+      old_f = get_int(ks, i, -1);
+      (nl2, ns2) = match remap[old_f] {
+        #outOfBounds -> (nl, ns),
+        #none -> (nl, ns),
+        #some(new_f) -> {
+          lim = fl.limits.get(old_f) else #notFound -> 0;
+          ns1 = match fl.scc_of.get(old_f) { #notFound -> ns, cid -> ns.set(new_f, cid) };
+          (nl.set(new_f, lim), ns1)
+        },
+      };
+      nl' = nl2;
+      ns' = ns2;
+    };
+    fl with { limits = st.nl, scc_of = st.ns }
+  }
+}
+
+/// Builds per-function kernel [FuncFuelEntry] rows from SCC-anchored [fl].
+///
+/// ## Params
+/// - [fl]: SCC-anchored [FuelLimits].
+/// - [default_exhaust_atom]: Default `#fuelExhausted` atom ID.
+///
+/// ## Returns
+/// Ordered `[FuncFuelEntry]` rows.
+extract_kernel_fuel_entries(fl: FuelLimits, default_exhaust_atom: int) -> [FuncFuelEntry] {
+  ks = fl.limits.keys();
+  loop i {
+    initial .out: [FuncFuelEntry] = [];
+    while i < ks.len;
+    fid = get_int(ks, i, -1);
+    scc_id = fl.scc_of.get(fid) else #notFound -> fid;
+    lim = match fuel_limits_effective(fl, fid) { #none -> 0, #some(v) -> v };
+    out' = out.push(FuncFuelEntry(func_id: fid, scc_id:, limit: lim, exhaust_atom: default_exhaust_atom));
+  }.out
+}

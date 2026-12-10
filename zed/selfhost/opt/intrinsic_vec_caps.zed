@@ -1,0 +1,71 @@
+//! Thin CPU capability and `@intrinsic` helper bridge over live `zir.intrinsics*`.
+//!
+//! Mirrors: crates/zed-opt/src/intrinsic_vec.rs capability queries (`design/05-04 §5b.1-§5b.5`) by delegating
+//! directly to live `zir.intrinsics`, `zir.intrinsics_tiers`, and `zir.intrinsics_tiers_mask` with zero
+//! duplicated capability tables.
+//!
+//! ## Invariants
+//! - [TierSpec] and [TierTargetArch] alias `zir.intrinsics_tiers.CpuTierSpec` and `TargetArch` directly.
+//! - [tier_supports_intrinsic] and [intrinsic_const_time_safe] delegate directly to `zir.intrinsics*`.
+
+import zir.intrinsics.{IntrinsicId, intrinsic_all, intrinsic_signature};
+
+import zir.intrinsics_tiers.{CpuTierSpec, TargetArch, cpu_tier_baseline, target_arch_host};
+
+import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic, required_feature_mask};
+
+/// Direct alias for `zir.intrinsics_tiers.TargetArch`.
+type TierTargetArch = TargetArch;
+
+/// Direct alias for `zir.intrinsics_tiers.CpuTierSpec`.
+type TierSpec = CpuTierSpec;
+
+/// Returns the complete ordered 26-element list of all canonical `IntrinsicId` values.
+///
+/// ## Returns
+/// Ordered `[IntrinsicId]` matching `IntrinsicId::ALL`.
+tier_intrinsic_all() -> [IntrinsicId] = intrinsic_all();
+
+/// Returns `true` iff [id] has data-independent latency under DOIT/DIT/`Zkt`.
+///
+/// ## Params
+/// - [id]: Canonical `IntrinsicId`.
+///
+/// ## Returns
+/// `intrinsic_signature(id).const_time_safe`.
+intrinsic_const_time_safe(id: IntrinsicId) -> bool = intrinsic_signature(id).const_time_safe;
+
+/// Returns the universal lowest-common-denominator baseline [TierSpec] for [arch].
+///
+/// ## Params
+/// - [arch]: Target [TierTargetArch].
+///
+/// ## Returns
+/// Baseline [TierSpec] matching `CpuTierSpec::baseline`.
+tier_baseline(arch: TierTargetArch) -> TierSpec = cpu_tier_baseline(arch);
+
+/// Returns the default compile-host [TierTargetArch].
+///
+/// ## Returns
+/// Host [TierTargetArch].
+tier_host_arch() -> TierTargetArch = target_arch_host();
+
+/// Returns the required ISA feature bitmask for `(arch, id)`, or `U64_MAX` if unsupported natively.
+///
+/// ## Params
+/// - [arch]: Target [TierTargetArch].
+/// - [id]: Canonical `IntrinsicId`.
+///
+/// ## Returns
+/// Required ISA capability bitmask, or `U64_MAX` for pure-Zed fallback.
+tier_required_feature_mask(arch: TierTargetArch, id: IntrinsicId) -> int = required_feature_mask(arch, id);
+
+/// Returns `true` iff [tier]'s architecture and feature mask natively support [id].
+///
+/// ## Params
+/// - [tier]: Active [TierSpec].
+/// - [id]: Candidate `IntrinsicId`.
+///
+/// ## Returns
+/// `true` when natively supported on [tier].
+tier_supports_intrinsic(tier: TierSpec, id: IntrinsicId) -> bool = cpu_tier_supports_intrinsic(tier, id);

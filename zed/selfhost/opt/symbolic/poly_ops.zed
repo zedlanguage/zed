@@ -1,0 +1,321 @@
+//! Core sparse polynomial representation, constructors, merge arithmetic, and pow prediction.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/poly.rs.
+//!
+//! Companion module to `opt.symbolic.poly` holding `Poly`, `PolyOutcome`, constructors, $O(|a| + |b|)$
+//! addition/subtraction merging, multiplication row accumulation, and combinatorial term-count prediction
+//! (`predict_pow_terms`) so every file stays `<= 500` LOC.
+//!
+//! Invariants: `finish_poly_map` drops zero coefficients and sorts the rest strictly descending in grlex, so
+//! every constructor returns a canonical polynomial; the two-pointer merge adds coefficients of equal
+//! monomials and drops zero sums; `predict_pow_terms` returns a lower bound on the output size, so refusal
+//! never rejects a result that would fit. Complexity: $O(|a| + |b|)$ per merge; $O(|rhs|)$ map updates per
+//! multiplication row.
+
+import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_new};
+
+import num.int.{int_bit_len};
+
+import num.rat.{Rat, rat_add, rat_is_zero, rat_mul, rat_neg, rat_one, rat_sub};
+
+import opt.symbolic.poly_map.{MonoRatMap, PolyTerm, mrmap_add_checked, poly_term_empty, sort_poly_terms};
+
+import opt.symbolic.poly_mono.{mono_checked_mul, mono_cmp_grlex_desc, mono_factor_empty, mono_one, mono_var};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  WorkBudget,
+  carrier_int,
+  max_exact_pow_bits,
+  ref_budget_exceeded,
+  ref_carrier_mismatch,
+  ref_numeric_overflow,
+  refusal_is_err,
+  refusal_ok,
+};
+
+/// Exact sparse multivariate polynomial over `Rat` ordered strictly descending by grlex.
+///
+/// ## Invariants
+/// - Every `PolyTerm` in [terms] has `coeff != 0`.
+/// - [terms] is strictly descending under `mono_cmp_grlex_desc`.
+///
+/// ## Fields
+/// - [carrier]: scalar carrier tag (`0..=4`).
+/// - [terms]: canonical descending-grlex term list.
+struct Poly { carrier: int, terms: [PolyTerm] }
+
+/// Outcome of a fallible polynomial arithmetic operation.
+///
+/// ## Fields
+/// - [poly]: resulting [Poly] when `refusal.tag == 0`.
+/// - [refusal]: `SymRefusal` (`refusal_ok()` on success).
+struct PolyOutcome { poly: Poly, refusal: SymRefusal }
+
+/// Returns the zero [Poly] for [carrier].
+///
+/// ## Params
+/// - [carrier]: scalar carrier tag.
+///
+/// ## Returns
+/// Empty zero [Poly].
+poly_zero(carrier: int) -> Poly = Poly(carrier:, terms: []);
+
+/// Returns a default empty [Poly] for typed array-indexing fallbacks.
+poly_empty() -> Poly = poly_zero(carrier_int());
+
+/// Constructs a constant [Poly] for [carrier] with exact rational [coeff].
+///
+/// ## Params
+/// - [carrier]: scalar carrier tag.
+/// - [coeff]: exact `Rat` constant.
+///
+/// ## Returns
+/// Canonical constant [Poly] (empty when `coeff == 0`).
+poly_constant(carrier: int, coeff: Rat) -> Poly {
+  if rat_is_zero(coeff) { poly_zero(carrier) } else {
+    Poly(carrier:, terms: [PolyTerm(mono: mono_one(), coeff:)])
+  }
+}
+
+/// Constructs single-variable polynomial `1 * v_{var_idx}` in [carrier].
+///
+/// ## Params
+/// - [carrier]: scalar carrier tag.
+/// - [var_idx]: zero-based binder index.
+///
+/// ## Returns
+/// Linear [Poly].
+poly_var(carrier: int, var_idx: int) -> Poly = Poly(
+  carrier:,
+  terms: [PolyTerm(mono: mono_var(var_idx), coeff: rat_one())],
+);
+
+/// Verifies that carriers [a] and [b] match, returning `refusal_ok()` or `CarrierMismatch`.
+///
+/// ## Params
+/// - [a]: expected carrier tag.
+/// - [b]: actual carrier tag.
+///
+/// ## Returns
+/// `refusal_ok()` when `a == b`, else `CarrierMismatch`.
+check_same_carrier(a: int, b: int) -> SymRefusal {
+  if a == b then refusal_ok() else ref_carrier_mismatch(a, b)
+}
+
+/// Filters zero entries from [m] and sorts surviving terms strictly descending by grlex.
+///
+/// ## Params
+/// - [carrier]: scalar carrier tag.
+/// - [m]: populated `MonoRatMap`.
+///
+/// ## Returns
+/// Canonical [Poly].
+finish_poly_map(carrier: int, m: MonoRatMap) -> Poly {
+  nz = loop i {
+    initial .out: [PolyTerm] = [];
+    while i < m.entries.len;
+    t = m.entries[i] else #outOfBounds -> poly_term_empty();
+    if !rat_is_zero(t.coeff) {
+      out' = out.push(t);
+    };
+  }.out;
+  Poly(carrier:, terms: sort_poly_terms(nz))
+}
+
+/// Appends remaining tail terms from `src[start..]` with optional negation, respecting [limit].
+///
+/// ## Params
+/// - [terms]: output accumulator.
+/// - [src]: source term array.
+/// - [start]: starting index.
+/// - [negate]: `true` to negate each appended coefficient.
+/// - [limit]: `WorkBudget.limit`.
+/// - [op_name]: operation name (`"poly_add"` or `"poly_sub"`) for refusal diagnostics.
+///
+/// ## Returns
+/// Tuple `(updated_terms, refusal)`.
+local merge_tail(
+  terms: [PolyTerm],
+  src: [PolyTerm],
+  start: int,
+  negate: bool,
+  limit: int,
+  op_name: Utf8String,
+) -> ([PolyTerm], SymRefusal) {
+  res = loop {
+    initial idx = start;
+    initial .out = terms;
+    initial .err = refusal_ok();
+    while idx < src.len && !refusal_is_err(err);
+    if out.len >= limit {
+      err' = ref_budget_exceeded(op_name, out.len + 1, limit);
+    } else {
+      t = src[idx] else #outOfBounds -> poly_term_empty();
+      c = if negate then rat_neg(t.coeff) else t.coeff;
+      out' = out.push(PolyTerm(mono: t.mono, coeff: c));
+      idx' = idx + 1;
+    };
+  };
+  (res.out, res.err)
+}
+
+/// Linear-time two-pointer merge computing `lhs + rhs` (or `lhs - rhs` when [sub] is `true`).
+///
+/// ## Params
+/// - [carrier]: shared scalar carrier.
+/// - [lhs]: left descending-grlex terms.
+/// - [rhs]: right descending-grlex terms.
+/// - [sub]: `true` for subtraction, `false` for addition.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// [PolyOutcome] with merged polynomial or `BudgetExceeded`.
+merge_polys(carrier: int, lhs: [PolyTerm], rhs: [PolyTerm], sub: bool, budget: WorkBudget) -> PolyOutcome {
+  op_name = if sub then "poly_sub" else "poly_add";
+  lim = budget.limit;
+  m = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [PolyTerm] = [];
+    initial .err = refusal_ok();
+    while i < lhs.len && j < rhs.len && !refusal_is_err(err);
+    tl = lhs[i] else #outOfBounds -> poly_term_empty();
+    tr = rhs[j] else #outOfBounds -> poly_term_empty();
+    ord = mono_cmp_grlex_desc(tl.mono, tr.mono);
+    if ord < 0 {
+      if out.len >= lim {
+        err' = ref_budget_exceeded(op_name, out.len + 1, lim);
+      } else {
+        out' = out.push(tl);
+        i' = i + 1;
+      };
+    } else if ord > 0 {
+      if out.len >= lim {
+        err' = ref_budget_exceeded(op_name, out.len + 1, lim);
+      } else {
+        c = if sub then rat_neg(tr.coeff) else tr.coeff;
+        out' = out.push(PolyTerm(mono: tr.mono, coeff: c));
+        j' = j + 1;
+      };
+    } else {
+      c = if sub then rat_sub(tl.coeff, tr.coeff) else rat_add(tl.coeff, tr.coeff);
+      if !rat_is_zero(c) {
+        if out.len >= lim {
+          err' = ref_budget_exceeded(op_name, out.len + 1, lim);
+        } else {
+          out' = out.push(PolyTerm(mono: tl.mono, coeff: c));
+          i' = i + 1;
+          j' = j + 1;
+        };
+      } else {
+        i' = i + 1;
+        j' = j + 1;
+      };
+    };
+  };
+  if refusal_is_err(m.err) { PolyOutcome(poly: poly_zero(carrier), refusal: m.err) } else {
+    (t1, e1) = merge_tail(m.out, lhs, m.i, false, lim, op_name);
+    if refusal_is_err(e1) { PolyOutcome(poly: poly_zero(carrier), refusal: e1) } else {
+      (t2, e2) = merge_tail(t1, rhs, m.j, sub, lim, op_name);
+      if refusal_is_err(e2) { PolyOutcome(poly: poly_zero(carrier), refusal: e2) } else {
+        PolyOutcome(poly: Poly(carrier:, terms: t2), refusal: refusal_ok())
+      }
+    }
+  }
+}
+
+/// Accumulates products of one left term [ta] with every right term in [rhs] into [acc].
+///
+/// ## Params
+/// - [acc]: active `MonoRatMap`.
+/// - [ta]: left `PolyTerm`.
+/// - [rhs]: right polynomial term array.
+/// - [limit]: `WorkBudget.limit`.
+///
+/// ## Returns
+/// Tuple `(updated_map, refusal)`.
+poly_mul_row(acc: MonoRatMap, ta: PolyTerm, rhs: [PolyTerm], limit: int) -> (MonoRatMap, SymRefusal) {
+  cap = max_exact_pow_bits();
+  res = loop j {
+    initial .mp = acc;
+    initial .err = refusal_ok();
+    while j < rhs.len && !refusal_is_err(err);
+    tb = rhs[j] else #outOfBounds -> poly_term_empty();
+    match mono_checked_mul(ta.mono, tb.mono) {
+      #overflow -> {
+        err' = ref_numeric_overflow(cap);
+      },
+      mono -> {
+        prod = rat_mul(ta.coeff, tb.coeff);
+        if int_bit_len(prod.num) > cap || int_bit_len(prod.den) > cap {
+          err' = ref_numeric_overflow(cap);
+        } else {
+          (mp1, over) = mrmap_add_checked(mp, mono, prod, limit);
+          if over {
+            err' = ref_budget_exceeded("poly_mul", mp.entries.len + 1, limit);
+          } else {
+            mp' = mp1;
+          };
+        };
+      },
+    };
+  };
+  (res.mp, res.err)
+}
+
+/// Deterministically predicts minimum output term count for `p ^ exp` before allocation.
+///
+/// Mirrors Rust `predict_pow_terms`: returns the exact multinomial count $\binom{d + k - 1}{k - 1}$ when all
+/// terms have pairwise disjoint variable supports and `exp * (k - 1) + 1` otherwise, capped cleanly at
+/// `usize::MAX`.
+///
+/// ## Params
+/// - [p]: base [Poly] (`p.terms.len >= 2`).
+/// - [exp]: exponent (`exp >= 2`).
+///
+/// ## Returns
+/// Predicted term count.
+predict_pow_terms(p: Poly, exp: int) -> int {
+  k = p.terms.len;
+  linear_bound = exp * (k - 1) + 1;
+  all_disjoint = loop i {
+    initial vars = fast_set_new();
+    initial .ok = true;
+    while i < k && ok;
+    t = p.terms[i] else #outOfBounds -> poly_term_empty();
+    step = loop j {
+      initial .vs = vars;
+      initial .tok = true;
+      while j < t.mono.factors.len && tok;
+      f = t.mono.factors[j] else #outOfBounds -> mono_factor_empty();
+      if fast_set_contains(vs, f.var_idx) {
+        tok' = false;
+      } else {
+        vs' = fast_set_insert(vs, f.var_idx);
+      };
+    };
+    vars' = step.vs;
+    ok' = step.tok;
+  }.ok;
+  if !all_disjoint { linear_bound } else {
+    umax = shl(1, 64) - 1;
+    n = exp + (k - 1);
+    r = if k - 1 < exp then k - 1 else exp;
+    comb = loop {
+      initial i = 1;
+      initial .c = 1;
+      initial sat = false;
+      while i <= r && !sat;
+      c1 = c * (n - r + i) div i else #divByZero -> umax;
+      if c1 > umax {
+        c' = umax;
+        sat' = true;
+      } else {
+        c' = c1;
+        i' = i + 1;
+      };
+    }.c;
+    if comb > linear_bound then comb else linear_bound
+  }
+}

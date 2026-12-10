@@ -1,0 +1,335 @@
+//! Dedicated `f32` canonical balanced-tree and sequential fold executors.
+//!
+//! Mirrors: crates/zed-opt/src/fold_plan_f32.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed. Shares the
+//! canonical binary-decomposition tree contract with `opt.fold_plan_exec` so all three executors agree
+//! bit-for-bit on every combiner, carrier, initial accumulator, and `AccumulatorSide`.
+//!
+//! ## Invariants
+//! - Every leaf and every intermediate combiner output is NaN-canonicalized via [canon_f32].
+//! - IEEE 754-2019 `minimum`/`maximum` propagate `NaN` and order `-0.0f32 < +0.0f32`.
+//! - Every array write uses an empty typed fallback so Perceus preserves `RC=1` in-place mutation.
+
+import opt.fold_plan.{FoldPlan, FoldPlanError, MonoidOp};
+
+/// Optional `f32` value avoiding mixed `HeapRc | #none` signatures.
+///
+/// ## Fields
+/// - [has_val]: `true` when [val] is present.
+/// - [val]: Stored IEEE `f32` value when [has_val] is `true`.
+struct OptF32 { has_val: bool, val: f32 }
+
+/// Constructs an absent [OptF32].
+///
+/// ## Returns
+/// Absent [OptF32].
+opt_f32_none() -> OptF32 = OptF32(has_val: false, val: 0.0f32);
+
+/// Constructs a present [OptF32] carrying [v].
+///
+/// ## Params
+/// - [v]: IEEE `f32` payload.
+///
+/// ## Returns
+/// Present [OptF32].
+opt_f32_some(v: f32) -> OptF32 = OptF32(has_val: true, val: v);
+
+/// Allocation-free canonical balanced-tree `f32` reducer for a fixed combiner (`CanonicalF32Tree`).
+///
+/// ## Fields
+/// - [blocks]: 64-slot height-indexed active block array (`n < 2^64`).
+/// - [mask]: Unsigned 64-bit occupancy bitmask (also equals the count of pushed elements).
+/// - [op]: Binary `f32` combiner function.
+struct CanonicalF32Tree { blocks: [f32], mask: int, op: (f32, f32) -> f32 }
+
+/// Optional `f32` binary combiner wrapper for safe dispatch without `#none` over fn values.
+///
+/// ## Fields
+/// - [has_op]: `true` when [op] is a supported `f32` monoid combiner.
+/// - [op]: Selected binary `f32` combiner function.
+local struct OptF32Op { has_op: bool, op: (f32, f32) -> f32 }
+
+/// Allocates a length-[n] `f32` array filled with [val].
+///
+/// ## Params
+/// - [n]: Desired element count.
+/// - [val]: Repeated fill value.
+///
+/// ## Returns
+/// `[f32]` of length `max(0, n)`.
+local fill_f32s(n: int, val: f32) -> [f32] = loop i {
+  initial out: [f32] = [];
+  while i < n;
+  out' = out.push(val);
+  out
+};
+
+/// Updates element [idx] of `f32` array [xs] to [val] with Perceus `RC=1` linear ownership.
+///
+/// ## Params
+/// - [xs]: Owned `f32` array.
+/// - [idx]: Zero-based target index.
+/// - [val]: Replacement `f32` value.
+///
+/// ## Returns
+/// Updated `f32` array.
+local set_f32(xs: [f32], idx: int, val: f32) -> [f32] = if idx >= 0 && idx < xs.len {
+  empty_xs: [f32] = [];
+  xs.set(idx, val) else #outOfBounds -> empty_xs
+} else { xs };
+
+/// Returns the number of trailing zero bits of positive integer [x] (`x > 0`).
+///
+/// ## Params
+/// - [x]: Strictly positive integer bitmask.
+///
+/// ## Returns
+/// Zero-based index of the lowest set bit.
+local trailing_zeros_pos(x: int) -> int = loop {
+  initial cur = x;
+  initial tz = 0;
+  while cur > 0 && bitAnd(cur, 1) == 0;
+  cur' = shr(cur, 1);
+  tz' = tz + 1;
+  tz
+};
+
+/// Canonicalizes any IEEE `f32` `NaN` to a deterministic quiet `NaN` (`CanonF32::new(v).get()`).
+///
+/// ## Params
+/// - [value]: Input `f32`.
+///
+/// ## Returns
+/// Canonical quiet `NaN` if `value != value`, otherwise [value].
+local canon_f32(value: f32) -> f32 = if value != value then 0.0f32 / 0.0f32 else value;
+
+/// Returns `true` iff non-NaN [x] carries a negative IEEE sign bit (including `-0.0f32`).
+///
+/// ## Params
+/// - [x]: Non-NaN `f32` value.
+///
+/// ## Returns
+/// `true` for negative values and `-0.0f32`.
+local f32_is_sign_neg(x: f32) -> bool = x < 0.0f32 || x == 0.0f32 && 1.0f32 / x < 0.0f32;
+
+/// Creates an empty [CanonicalF32Tree] combining with [op] (`CanonicalF32Tree::new`).
+///
+/// ## Params
+/// - [op]: Binary `f32` combiner function.
+///
+/// ## Returns
+/// Empty [CanonicalF32Tree] with 64-slot height capacity.
+canonical_f32_tree_new(op: (f32, f32) -> f32) -> CanonicalF32Tree = CanonicalF32Tree(
+  blocks: fill_f32s(64, 0.0f32),
+  mask: 0,
+  op:,
+);
+
+/// Returns the number of elements pushed into [tree] (`CanonicalF32Tree::len`).
+///
+/// ## Params
+/// - [tree]: Active [CanonicalF32Tree].
+///
+/// ## Returns
+/// Element count stored in `tree.mask`.
+canonical_f32_tree_len(tree: CanonicalF32Tree) -> int = tree.mask;
+
+/// Returns `true` when zero elements have been pushed into [tree] (`CanonicalF32Tree::is_empty`).
+///
+/// ## Params
+/// - [tree]: Active [CanonicalF32Tree].
+///
+/// ## Returns
+/// `true` iff `tree.mask == 0`.
+canonical_f32_tree_is_empty(tree: CanonicalF32Tree) -> bool = tree.mask == 0;
+
+/// Pushes [value] into [tree] in sequence order, merging equal-height blocks (`CanonicalF32Tree::push`).
+///
+/// ## Params
+/// - [tree]: Current [CanonicalF32Tree].
+/// - [value]: Next sequence element.
+///
+/// ## Returns
+/// Updated [CanonicalF32Tree].
+canonical_f32_tree_push(tree: CanonicalF32Tree, value: f32) -> CanonicalF32Tree {
+  combine = tree.op;
+  // Carry-propagate across occupied bit positions `h`, mirroring binary addition.
+  merged = loop h {
+    initial cur = canon_f32(value);
+    initial m = tree.mask;
+    initial bit = 1;
+    initial final_h = 0;
+    while h < 64 && bitAnd(m, bit) != 0;
+    m' = m - bit;
+    left = tree.blocks[h] else #outOfBounds -> 0.0f32;
+    cur' = canon_f32(combine(left, cur));
+    bit' = bit * 2;
+    final_h' = h + 1;
+    { cur:, m:, bit:, final_h: }
+  };
+  if merged.final_h < 64 {
+    next_blocks = set_f32(tree.blocks, merged.final_h, merged.cur);
+    tree with { blocks = next_blocks, mask = bitOr(merged.m, merged.bit) }
+  } else { tree with { mask = merged.m } }
+}
+
+/// Combines active blocks of [tree] right to left (`CanonicalF32Tree::finish`).
+///
+/// ## Params
+/// - [tree]: Finalized [CanonicalF32Tree].
+///
+/// ## Returns
+/// Present [OptF32] when non-empty, or absent [OptF32] when empty.
+canonical_f32_tree_finish(tree: CanonicalF32Tree) -> OptF32 = if tree.mask == 0 { opt_f32_none() } else {
+  combine = tree.op;
+  h0 = trailing_zeros_pos(tree.mask);
+  acc0 = tree.blocks[h0] else #outOfBounds -> 0.0f32;
+  rem0 = bitAnd(tree.mask, tree.mask - 1);
+  // Fold remaining higher power-of-two blocks right to left: `op(blocks[h], acc)`.
+  final_acc = loop {
+    initial rem = rem0;
+    initial acc = acc0;
+    while rem != 0;
+    h = trailing_zeros_pos(rem);
+    rem' = bitAnd(rem, rem - 1);
+    left = tree.blocks[h] else #outOfBounds -> 0.0f32;
+    acc' = canon_f32(combine(left, acc));
+    acc
+  };
+  opt_f32_some(final_acc)
+};
+
+/// IEEE binary32 addition (`f32_add`).
+///
+/// ## Params
+/// - [a]: Left addend.
+/// - [b]: Right addend.
+///
+/// ## Returns
+/// `a + b`.
+f32_add(a: f32, b: f32) -> f32 = a + b;
+
+/// IEEE binary32 multiplication (`f32_mul`).
+///
+/// ## Params
+/// - [a]: Left factor.
+/// - [b]: Right factor.
+///
+/// ## Returns
+/// `a * b`.
+f32_mul(a: f32, b: f32) -> f32 = a * b;
+
+/// IEEE 754-2019 binary32 `minimum`: NaN-propagating with `-0.0f32 < +0.0f32` (`f32_min`).
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// IEEE 754-2019 minimum of [a] and [b].
+f32_min(a: f32, b: f32) -> f32 = if a != a || b != b { 0.0f32 / 0.0f32 } else if a < b
+  || a == b && f32_is_sign_neg(a) { a } else { b };
+
+/// IEEE 754-2019 binary32 `maximum`: NaN-propagating with `-0.0f32 < +0.0f32` (`f32_max`).
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// IEEE 754-2019 maximum of [a] and [b].
+f32_max(a: f32, b: f32) -> f32 = if a != a || b != b { 0.0f32 / 0.0f32 } else if a > b
+  || a == b && !f32_is_sign_neg(a) { a } else { b };
+
+/// Resolves [op] to its concrete binary `f32` combiner (`f32_op`).
+///
+/// ## Params
+/// - [op]: Requested `MonoidOp`.
+///
+/// ## Returns
+/// [OptF32Op] with `has_op = true` for `#add`, `#mul`, `#min`, `#max`.
+local f32_op(op: MonoidOp) -> OptF32Op = match op {
+  #add -> OptF32Op(has_op: true, op: f32_add),
+  #mul -> OptF32Op(has_op: true, op: f32_mul),
+  #min -> OptF32Op(has_op: true, op: f32_min),
+  #max -> OptF32Op(has_op: true, op: f32_max),
+  _ -> OptF32Op(has_op: false, op: f32_add),
+};
+
+/// Returns the canonical empty-input identity for `f32` combiner [op] (`empty_f32_identity`).
+///
+/// ## Params
+/// - [op]: Active `MonoidOp`.
+///
+/// ## Returns
+/// `-0.0f32` for `#add`, `1.0f32` for `#mul`, absent [OptF32] otherwise.
+local empty_f32_identity(op: MonoidOp) -> OptF32 = match op {
+  #add -> opt_f32_some(-0.0f32),
+  #mul -> opt_f32_some(1.0f32),
+  _ -> opt_f32_none(),
+};
+
+/// Executes an `f32` `FoldPlan` over [values] with optional initial accumulator [init] (`fold_f32`).
+///
+/// Every supported `f32` combiner is commutative, so `AccumulatorSide` never reverses leaf order and [init]
+/// combines once as `op(init, reduced)`. Empty input yields [init], else the plan identity (`-0.0f32` for
+/// `#add`, `1.0f32` for `#mul`), else absent [OptF32] (`#empty`) for `#min`/`#max`.
+///
+/// ## Params
+/// - [plan]: Validated `FoldPlan` targeting `#f32`.
+/// - [values]: Input `f32` slice.
+/// - [init]: Optional initial accumulator [OptF32].
+///
+/// ## Returns
+/// Final [OptF32] or `FoldPlanError` on carrier mismatch, unsupported combiner, or rejected policy.
+fold_f32(plan: FoldPlan, values: [f32], init: OptF32) -> OptF32 | FoldPlanError {
+  spec = plan.spec;
+  if spec.carrier != #f32 { #carrierMismatch(#f32, spec.carrier) } else {
+    resolved = f32_op(spec.op);
+    if !resolved.has_op { #unsupportedCombiner(spec.op, spec.carrier) } else {
+      combine = resolved.op;
+      match plan.policy {
+        #leftToRight -> {
+          seed = if init.has_val then opt_f32_some(canon_f32(init.val)) else opt_f32_none();
+          acc = loop i {
+            initial cur = seed;
+            while i < values.len;
+            x = values[i] else #outOfBounds -> 0.0f32;
+            cur' = if cur.has_val { opt_f32_some(canon_f32(combine(cur.val, x))) } else {
+              opt_f32_some(canon_f32(x))
+            };
+            cur
+          };
+          if acc.has_val then acc else empty_f32_identity(spec.op)
+        },
+        #exactAccumulator -> #policyRejected(
+          plan.policy,
+          spec.op,
+          spec.carrier,
+          "compensated and exact accumulation apply only to f64 addition",
+        ),
+        #compensatedFloat -> #policyRejected(
+          plan.policy,
+          spec.op,
+          spec.carrier,
+          "compensated and exact accumulation apply only to f64 addition",
+        ),
+        _ -> {
+          // CanonicalTree and UnorderedAssociative both reduce on the deterministic binary tree.
+          tree = loop i {
+            initial t = canonical_f32_tree_new(combine);
+            while i < values.len;
+            x = values[i] else #outOfBounds -> 0.0f32;
+            t' = canonical_f32_tree_push(t, x);
+            t
+          };
+          reduced = canonical_f32_tree_finish(tree);
+          if init.has_val && reduced.has_val {
+            opt_f32_some(canon_f32(combine(canon_f32(init.val), reduced.val)))
+          } else if init.has_val { opt_f32_some(canon_f32(init.val)) } else if reduced.has_val {
+            reduced
+          } else { empty_f32_identity(spec.op) }
+        },
+      }
+    }
+  }
+}

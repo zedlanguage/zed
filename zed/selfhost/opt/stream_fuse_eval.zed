@@ -1,0 +1,364 @@
+//! Wave-by-wave stream plan executor and before/after parity check.
+//!
+//! Mirrors: crates/zed-opt/src/stream_fuse_eval.rs (`StreamPlanExecutor::{new, stats, step_wave}` and
+//! `verify_stream_fuse_parity`).
+//!
+//! ## Design
+//! - The Rust executor is a mutable object. Here [StreamPlanExecutor] is a value:
+//!   [stream_plan_executor_step_wave] returns the next executor together with the outputs.
+//! - A wave's source rows are a `Map(int, [StreamRow])` keyed by source identifier, matching the Rust
+//!   `BTreeMap<u32, Vec<StreamRow>>`.
+//!
+//! ## Invariants
+//! - A wave that fails returns only the error; the caller keeps the executor it passed in. Rust leaves a
+//!   partly advanced executor behind in that case (see the Section 5 audit).
+//! - Feedback pushes run after every stage of the wave has been evaluated, in stage order.
+
+import opt.stream_fuse_eval_ops.{expect_batch};
+
+import opt.stream_fuse_eval_stage.{StageOut, StageState, eval_stage};
+
+import opt.stream_fuse_eval_state.{WindowState, delay_ring_new, delay_ring_step};
+
+import opt.stream_fuse_eval_types.{
+  StreamEvalError,
+  StreamEvalOutcome,
+  StreamEvalStats,
+  StreamParityReport,
+  StreamRow,
+  empty_batch_outcome,
+  eval_outcome_eq,
+  stream_eval_stats_default,
+};
+
+import verify.stream_fuse_check_types.{stream_stage_default};
+
+import zir.stream_ir.{StreamPlan, StreamStageKind};
+
+import zir.stream_ir_validate.{validate_stream_plan};
+
+/// Stateful wave-by-wave executor for a validated `StreamPlan`.
+///
+/// ## Fields
+/// - [plan]: Validated plan.
+/// - [states]: One `StageState` per plan stage, in stage order.
+/// - [stats]: Accumulated evaluation statistics.
+struct StreamPlanExecutor { plan: StreamPlan, states: [StageState], stats: StreamEvalStats }
+
+/// Outputs of one wave together with the advanced executor.
+///
+/// ## Fields
+/// - [exec]: Executor after the wave.
+/// - [outputs]: One outcome per plan output, in output order.
+struct WaveOut { exec: StreamPlanExecutor, outputs: [StreamEvalOutcome] }
+
+/// A feedback ring push deferred to the end of a wave.
+///
+/// ## Fields
+/// - [stage_idx]: Index of the feedback delay stage.
+/// - [inp_idx]: Index of the stage whose outcome is pushed.
+/// - [sid]: Identifier of the feedback stage, for diagnostics.
+struct FeedbackPush { stage_idx: int, inp_idx: int, sid: int }
+
+/// Returns the initial state for a stage of kind [kind].
+///
+/// ## Params
+/// - [kind]: Stage kind.
+///
+/// ## Returns
+/// Empty ring, trace, snapshot, or window state, or `#statelessState`.
+local initial_stage_state(kind: StreamStageKind) -> StageState {
+  no_rows: [StreamRow] = [];
+  match kind {
+    // `delay_ring_new` fills `max(depth, 1)` slots with empty batches, like the Rust ring.
+    #delay(_, depth) -> #delayState(delay_ring_new(depth)),
+    #nestedFixFeedback(_, step_inc) -> #delayState(delay_ring_new(step_inc)),
+    #distinct(_) -> #distinctState(no_rows),
+    #integrate(_) -> #integrateState(no_rows),
+    #differentiate(_) -> #diffState(no_rows),
+    #tumblingWindow(_) -> #windowState(WindowState(has_max: false, max_time: 0, buckets: [])),
+    _ -> #statelessState,
+  }
+}
+
+/// Validates [plan] and builds an executor with empty per-stage state.
+///
+/// ## Params
+/// - [plan]: Plan to execute.
+///
+/// ## Returns
+/// [StreamPlanExecutor], or `#invalidPlan(e)` when validation fails.
+stream_plan_executor_new(plan: StreamPlan) -> StreamPlanExecutor
+  | StreamEvalError = match validate_stream_plan(plan) {
+  #ok -> {
+    def_stage = stream_stage_default();
+    states = loop i {
+      initial .out: [StageState] = [];
+      while i < plan.stages.len;
+      s = plan.stages[i] else #outOfBounds -> def_stage;
+      out' = out.push(initial_stage_state(s.kind));
+    }.out;
+    StreamPlanExecutor(plan:, states:, stats: stream_eval_stats_default())
+  },
+  #err(err) -> #invalidPlan(err),
+};
+
+/// Returns the statistics accumulated by [ex] (Rust `StreamPlanExecutor::stats`).
+///
+/// ## Params
+/// - [ex]: Executor.
+///
+/// ## Returns
+/// Accumulated `StreamEvalStats`.
+stream_plan_executor_stats(ex: StreamPlanExecutor) -> StreamEvalStats = ex.stats;
+
+/// Pushes [incoming] onto the delay ring of stage [stage_idx].
+///
+/// ## Params
+/// - [states]: Per-stage states.
+/// - [stage_idx]: Index of a feedback delay stage.
+/// - [incoming]: Outcome to append.
+///
+/// ## Returns
+/// Updated per-stage states.
+local push_feedback(states: [StageState], stage_idx: int, incoming: StreamEvalOutcome) -> [StageState] {
+  no_states: [StageState] = [];
+  cur = states[stage_idx] else #outOfBounds -> #statelessState;
+  match cur {
+    // The wave read the oldest slot without removing it; stepping the ring now removes that slot and appends
+    // [incoming], which equals the Rust `pop_front` + `push_back`.
+    #delayState(ring) -> states.set(stage_idx, #delayState(delay_ring_step(ring, incoming).ring))
+      else #outOfBounds -> no_states,
+    _ -> states,
+  }
+}
+
+/// Stage outcomes of one wave before the deferred feedback pushes.
+///
+/// ## Fields
+/// - [values]: Outcome of every evaluated stage, in stage order.
+/// - [states]: Per-stage states after evaluation.
+/// - [stats]: Statistics after evaluation.
+/// - [pushes]: Deferred feedback pushes, in stage order.
+struct WaveStages {
+  values: [StreamEvalOutcome],
+  states: [StageState],
+  stats: StreamEvalStats,
+  pushes: [FeedbackPush],
+}
+
+/// Evaluates every stage of [ex] in order for one wave.
+///
+/// ## Params
+/// - [ex]: Executor before the wave.
+/// - [sources]: Wave rows keyed by source identifier.
+///
+/// ## Returns
+/// [WaveStages], or the first stage error.
+local eval_wave_stages(ex: StreamPlanExecutor, sources: Map(int, [StreamRow])) -> WaveStages
+  | StreamEvalError {
+  def_stage = stream_stage_default();
+  no_states: [StageState] = [];
+  run = loop idx {
+    initial .values: [StreamEvalOutcome] = [];
+    initial .states = ex.states;
+    initial .stats = ex.stats;
+    initial .pushes: [FeedbackPush] = [];
+    initial .failed = false;
+    // Default error value; read only when `failed` is set.
+    initial .err: StreamEvalError = #expectedBatchInput(0);
+    while idx < ex.plan.stages.len && !failed;
+    stage = ex.plan.stages[idx] else #outOfBounds -> def_stage;
+    state = states[idx] else #outOfBounds -> #statelessState;
+    match eval_stage(state, stage, idx, sources, values, stats) {
+      StageOut(state: next_state, stats: next_stats, outcome:, feedback_input:) -> {
+        values' = values.push(outcome);
+        states' = states.set(idx, next_state) else #outOfBounds -> no_states;
+        stats' = next_stats;
+        // A non-negative input index marks a feedback edge whose push waits for the wave end.
+        if feedback_input >= 0 {
+          pushes' = pushes.push(FeedbackPush(stage_idx: idx, inp_idx: feedback_input, sid: stage.id));
+        };
+      },
+      e -> {
+        failed' = true;
+        err' = e;
+      },
+    };
+  };
+  if run.failed then run.err else WaveStages(
+    values: run.values,
+    states: run.states,
+    stats: run.stats,
+    pushes: run.pushes,
+  )
+}
+
+/// Applies the deferred feedback pushes of one wave.
+///
+/// Each pushed outcome must be a batch or a failure atom; a scalar is an error, as in Rust.
+///
+/// ## Params
+/// - [ws]: Stage outcomes and states of the wave.
+///
+/// ## Returns
+/// Per-stage states after the pushes, or the first error.
+local apply_feedback(ws: WaveStages) -> [StageState] | StreamEvalError {
+  def_push = FeedbackPush(stage_idx: 0, inp_idx: 0, sid: 0);
+  fb = loop k {
+    initial .states = ws.states;
+    initial .failed = false;
+    // Default error value; read only when `failed` is set.
+    initial .err: StreamEvalError = #expectedBatchInput(0);
+    while k < ws.pushes.len && !failed;
+    p = ws.pushes[k] else #outOfBounds -> def_push;
+    incoming = ws.values[p.inp_idx] else #outOfBounds -> empty_batch_outcome();
+    // Rust discards the checked rows and pushes the outcome itself, atoms included.
+    match expect_batch(ws.values, p.inp_idx, p.sid) {
+      #batchOk(_) -> {
+        states' = push_feedback(states, p.stage_idx, incoming);
+      },
+      #propagatedAtom(_) -> {
+        states' = push_feedback(states, p.stage_idx, incoming);
+      },
+      e -> {
+        failed' = true;
+        err' = e;
+      },
+    };
+  };
+  if fb.failed then fb.err else fb.states
+}
+
+/// Evaluates one wave of source batches (Rust `StreamPlanExecutor::step_wave`).
+///
+/// ## Params
+/// - [ex]: Executor before the wave.
+/// - [sources]: Wave rows keyed by source identifier.
+///
+/// ## Returns
+/// [WaveOut] with the advanced executor and one outcome per plan output, or an error.
+stream_plan_executor_step_wave(ex: StreamPlanExecutor, sources: Map(int, [StreamRow])) -> WaveOut
+  | StreamEvalError = match eval_wave_stages(ex, sources) {
+  #invalidPlan(e) -> #invalidPlan(e),
+  #expectedBatchInput(s) -> #expectedBatchInput(s),
+  #parityMismatch(w, o) -> #parityMismatch(w, o),
+  ws -> match apply_feedback(ws) {
+    #invalidPlan(e) -> #invalidPlan(e),
+    #expectedBatchInput(s) -> #expectedBatchInput(s),
+    #parityMismatch(w, o) -> #parityMismatch(w, o),
+    next_states -> {
+      // Plan validation guarantees every output index names an evaluated stage.
+      outputs = loop k {
+        initial .out: [StreamEvalOutcome] = [];
+        while k < ex.plan.outputs.len;
+        o = ex.plan.outputs[k] else #outOfBounds -> 0;
+        out' = out.push(ws.values[o] else #outOfBounds -> empty_batch_outcome());
+      }.out;
+      WaveOut(exec: ex with { states = next_states, stats = ws.stats }, outputs:)
+    },
+  },
+};
+
+/// Returns the first output slot where [out_b] and [out_a] differ.
+///
+/// ## Params
+/// - [out_b]: Outputs of the plan before optimization.
+/// - [out_a]: Outputs of the plan after optimization.
+///
+/// ## Returns
+/// `0` on a length mismatch, the first differing index, or `-1` when all slots match.
+local first_output_mismatch(out_b: [StreamEvalOutcome], out_a: [StreamEvalOutcome]) -> int = if out_b.len
+  != out_a.len { 0 } else {
+  loop i {
+    initial .found = -1;
+    while i < out_b.len && found < 0;
+    vb = out_b[i] else #outOfBounds -> empty_batch_outcome();
+    va = out_a[i] else #outOfBounds -> empty_batch_outcome();
+    found' = if eval_outcome_eq(vb, va) then -1 else i;
+  }.found
+};
+
+/// Steps both executors through every wave and compares their outputs slot by slot.
+///
+/// ## Params
+/// - [eb]: Executor of the plan before optimization.
+/// - [ea]: Executor of the plan after optimization.
+/// - [waves]: Source rows of each wave.
+///
+/// ## Returns
+/// `StreamParityReport`, or the first stage error or `#parityMismatch(wave, slot)`.
+local run_parity_waves(
+  eb: StreamPlanExecutor,
+  ea: StreamPlanExecutor,
+  waves: [Map(int, [StreamRow])],
+) -> StreamParityReport | StreamEvalError {
+  empty_wave: Map(int, [StreamRow]) = Map();
+  res = loop w {
+    initial .xb = eb;
+    initial .xa = ea;
+    initial .final_outputs: [StreamEvalOutcome] = [];
+    initial .failed = false;
+    // Default error value; read only when `failed` is set.
+    initial .err: StreamEvalError = #expectedBatchInput(0);
+    while w < waves.len && !failed;
+    wave = waves[w] else #outOfBounds -> empty_wave;
+    // The before plan runs first, so its error wins when both plans fail, as in Rust.
+    match stream_plan_executor_step_wave(xb, wave) {
+      WaveOut(exec: nb, outputs: out_b) -> match stream_plan_executor_step_wave(xa, wave) {
+        WaveOut(exec: na, outputs: out_a) -> {
+          slot = first_output_mismatch(out_b, out_a);
+          if slot >= 0 {
+            failed' = true;
+            err' = #parityMismatch(w, slot);
+          } else {
+            xb' = nb;
+            xa' = na;
+            final_outputs' = out_a;
+          };
+        },
+        e -> {
+          failed' = true;
+          err' = e;
+        },
+      },
+      e -> {
+        failed' = true;
+        err' = e;
+      },
+    };
+  };
+  if res.failed { res.err } else {
+    StreamParityReport(
+      waves_verified: waves.len,
+      final_outputs: res.final_outputs,
+      before_stats: res.xb.stats,
+      after_stats: res.xa.stats,
+    )
+  }
+}
+
+/// Runs [before] and [after] wave by wave and checks exact output parity at every slot.
+///
+/// ## Params
+/// - [before]: Plan before optimization.
+/// - [after]: Plan after optimization.
+/// - [waves]: Source rows of each wave.
+///
+/// ## Returns
+/// `StreamParityReport` with the last wave's outputs and both executors' statistics, or the first error.
+verify_stream_fuse_parity(
+  before: StreamPlan,
+  after: StreamPlan,
+  waves: [Map(int, [StreamRow])],
+) -> StreamParityReport | StreamEvalError = match stream_plan_executor_new(before) {
+  #invalidPlan(e) -> #invalidPlan(e),
+  #expectedBatchInput(s) -> #expectedBatchInput(s),
+  #parityMismatch(w, o) -> #parityMismatch(w, o),
+  eb -> match stream_plan_executor_new(after) {
+    #invalidPlan(e) -> #invalidPlan(e),
+    #expectedBatchInput(s) -> #expectedBatchInput(s),
+    #parityMismatch(w, o) -> #parityMismatch(w, o),
+    ea -> run_parity_waves(eb, ea, waves),
+  },
+};

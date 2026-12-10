@@ -1,0 +1,228 @@
+//! Checked-in `BilinearCert`-verified exact-ring bilinear lowering and `@approx` + `FPTaylor`-checked
+//! floating-point Strassen lowering (`R7-02b/approx-math`, `design/04-05 §4, §8.4`, `design/05-03 §6`).
+//!
+//! Mirrors: crates/zed-opt/src/bilinear_lower.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed, exposing the
+//! unified facade over `opt.bilinear_lower.{types,templates,templates_data,strassen_rec,lower}`.
+//!
+//! ## Invariants
+//! - Only finite checked-in `BilinearCert` schemes verified independently by `verify_bilinear_cert` are
+//!   admitted (Gauss complex 3-mul, de Groote quaternion 8-mul, Karatsuba 2-limb, Toom–Cook 3-way, and
+//!   Strassen–Winograd 2x2).
+//! - Compile-time tensor-rank search, border-rank degenerations, and galactic crossovers exceeding $2^{48}$
+//!   are statically rejected.
+//! - Strict IEEE `f64`/`f32` `matmul` never rewrites to Strassen by default; float Strassen requires explicit
+//!   `@approx(...)` with bounded domains verified by `FPTaylor`.
+
+import opt.bilinear_lower.lower.{
+  build_strassen_winograd_entry_dag,
+  verify_and_lower_bilinear,
+  verify_custom_bilinear_cert,
+  verify_float_strassen_fptaylor,
+  verify_float_strassen_fptaylor_for_size,
+};
+
+import opt.bilinear_lower.templates.{checked_in_template_cert, eval_bilinear_cert_exact};
+
+import opt.bilinear_lower.templates_data.{
+  de_groote_quat_8mul_cert,
+  gauss_complex_cert,
+  karatsuba_2limb_cert,
+  strassen_winograd_2x2_cert,
+  toom_cook_3way_cert,
+};
+
+import opt.bilinear_lower.types.{
+  AlgebraicCarrier,
+  BilinearCertReport,
+  BilinearLowerError,
+  BilinearLoweringDecision,
+  BilinearLoweringPolicy,
+  BilinearSchemeKind,
+  FloatStrassenCertBundle,
+  FloatStrassenSpec,
+  bilinear_lower_domain,
+  bilinear_policy_standard,
+  bilinear_scheme_kind_all,
+  float_strassen_domain,
+  max_zed_collection_len,
+};
+
+import verify.bilinear.types.{BilinearCert};
+
+import verify.fptaylor.{FpFormat, FpTaylorDag, RatInterval};
+
+/// Returns the canonical BLAKE3 domain tag for exact-ring bilinear lowering decisions.
+///
+/// ## Returns
+/// `"zed.opt.bilinear_lower.v1"`.
+bilinear_domain() -> Utf8String = bilinear_lower_domain();
+
+/// Returns the canonical BLAKE3 domain tag for `@approx` float Strassen bundles.
+///
+/// ## Returns
+/// `"zed.opt.float_strassen.v1"`.
+bilinear_float_strassen_domain() -> Utf8String = float_strassen_domain();
+
+/// Returns the normative maximum collection length ($2^{48}$).
+///
+/// ## Returns
+/// `281474976710656` ($2^{48}$).
+bilinear_max_collection_len() -> int = max_zed_collection_len();
+
+/// Returns the complete ordered array of all 5 checked-in `BilinearSchemeKind` schemes.
+///
+/// ## Returns
+/// 5-element array matching `BilinearSchemeKind::ALL`.
+bilinear_all_schemes() -> [BilinearSchemeKind] = bilinear_scheme_kind_all();
+
+/// Constructs the normative `BilinearLoweringPolicy` with strict complexity floors.
+///
+/// ## Params
+/// - [strassen_crossover_n]: Explicit `@equivalent` Strassen crossover dimension.
+/// - [is_cryptosafe]: Whether `@cryptosafe` forbids `@approx` float shortcuts.
+///
+/// ## Returns
+/// Standard `BilinearLoweringPolicy`.
+bilinear_standard_policy(
+  strassen_crossover_n: int,
+  is_cryptosafe: bool,
+) -> BilinearLoweringPolicy = bilinear_policy_standard(strassen_crossover_n, is_cryptosafe);
+
+/// Returns the checked-in Gauss complex 3-multiply `BilinearCert`.
+///
+/// ## Returns
+/// Canonical Gauss complex `BilinearCert`.
+bilinear_gauss_complex_cert() -> BilinearCert = gauss_complex_cert();
+
+/// Returns the checked-in de Groote quaternion 8-multiply `BilinearCert`.
+///
+/// ## Returns
+/// Canonical de Groote quaternion `BilinearCert`.
+bilinear_de_groote_quat_8mul_cert() -> BilinearCert = de_groote_quat_8mul_cert();
+
+/// Returns the checked-in Karatsuba 2-limb polynomial `BilinearCert`.
+///
+/// ## Returns
+/// Canonical Karatsuba `BilinearCert`.
+bilinear_karatsuba_2limb_cert() -> BilinearCert = karatsuba_2limb_cert();
+
+/// Returns the checked-in Toom–Cook 3-way polynomial `BilinearCert`.
+///
+/// ## Returns
+/// Canonical Toom–Cook 3-way `BilinearCert`.
+bilinear_toom_cook_3way_cert() -> BilinearCert = toom_cook_3way_cert();
+
+/// Returns the checked-in Strassen–Winograd 2x2 matrix `BilinearCert`.
+///
+/// ## Returns
+/// Canonical Strassen–Winograd `BilinearCert`.
+bilinear_strassen_winograd_2x2_cert() -> BilinearCert = strassen_winograd_2x2_cert();
+
+/// Dispatches [scheme] to its checked-in exact-integer `BilinearCert` template.
+///
+/// ## Params
+/// - [scheme]: Selected `BilinearSchemeKind`.
+///
+/// ## Returns
+/// Checked-in `BilinearCert`.
+bilinear_template_cert(scheme: BilinearSchemeKind) -> BilinearCert = checked_in_template_cert(scheme);
+
+/// Evaluates a verified `BilinearCert` over arbitrary-precision integer vectors [a] and [b].
+///
+/// ## Params
+/// - [cert]: Candidate `BilinearCert`.
+/// - [a]: Left integer vector.
+/// - [b]: Right integer vector.
+///
+/// ## Returns
+/// Exact output vector or `BilinearLowerError`.
+bilinear_eval_cert_exact(cert: BilinearCert, a: [int], b: [int]) -> [int]
+  | BilinearLowerError = eval_bilinear_cert_exact(cert, a, b);
+
+/// Builds the 2x2 Strassen–Winograd `FPTaylor` entry DAG for [entry_idx] (`0..4`).
+///
+/// ## Params
+/// - [entry_idx]: Output entry coordinate (`0..4`).
+/// - [format]: IEEE float format (`#fmtF32` or `#fmtF64`).
+/// - [a_dom]: Bounded rational domain for matrix `A`.
+/// - [b_dom]: Bounded rational domain for matrix `B`.
+///
+/// ## Returns
+/// Topologically ordered `FpTaylorDag`.
+bilinear_build_strassen_entry_dag(
+  entry_idx: int,
+  format: FpFormat,
+  a_dom: RatInterval,
+  b_dom: RatInterval,
+) -> FpTaylorDag = build_strassen_winograd_entry_dag(entry_idx, format, a_dom, b_dom);
+
+/// Independently verifies `@approx` float Strassen–Winograd for a single `2x2` scalar tile.
+///
+/// ## Params
+/// - [spec]: Float Strassen specification.
+/// - [policy]: Active `BilinearLoweringPolicy`.
+///
+/// ## Returns
+/// Verified `FloatStrassenCertBundle` or `BilinearLowerError`.
+bilinear_verify_float_strassen(
+  spec: FloatStrassenSpec,
+  policy: BilinearLoweringPolicy,
+) -> FloatStrassenCertBundle | BilinearLowerError = verify_float_strassen_fptaylor(spec, policy);
+
+/// Independently verifies `@approx` float Strassen–Winograd for dimension [problem_size].
+///
+/// ## Params
+/// - [spec]: Float Strassen specification.
+/// - [problem_size]: Matrix dimension $n \in 2..=2^{48}$.
+/// - [policy]: Active `BilinearLoweringPolicy`.
+///
+/// ## Returns
+/// Verified `FloatStrassenCertBundle` or `BilinearLowerError`.
+bilinear_verify_float_strassen_for_size(
+  spec: FloatStrassenSpec,
+  problem_size: int,
+  policy: BilinearLoweringPolicy,
+) -> FloatStrassenCertBundle | BilinearLowerError = verify_float_strassen_fptaylor_for_size(
+  spec,
+  problem_size,
+  policy,
+);
+
+/// Verifies a caller-supplied `BilinearCert` and checks exact carrier ring compatibility.
+///
+/// ## Params
+/// - [cert]: Candidate `BilinearCert`.
+/// - [scheme]: Associated `BilinearSchemeKind`.
+/// - [carrier]: Target exact `AlgebraicCarrier`.
+/// - [policy]: Active `BilinearLoweringPolicy`.
+///
+/// ## Returns
+/// Verified `BilinearCertReport` or `BilinearLowerError`.
+bilinear_verify_custom_cert(
+  cert: BilinearCert,
+  scheme: BilinearSchemeKind,
+  carrier: AlgebraicCarrier,
+  policy: BilinearLoweringPolicy,
+) -> BilinearCertReport | BilinearLowerError = verify_custom_bilinear_cert(cert, scheme, carrier, policy);
+
+/// Runs the complete certified bilinear lowering pipeline for [scheme], [carrier], and [problem_size].
+///
+/// ## Params
+/// - [scheme]: Checked-in `BilinearSchemeKind`.
+/// - [carrier]: Target `AlgebraicCarrier`.
+/// - [problem_size]: Problem dimension $n \in 2..=2^{48}$.
+/// - [policy]: Active `BilinearLoweringPolicy`.
+///
+/// ## Returns
+/// Certified `BilinearLoweringDecision` or `BilinearLowerError`.
+bilinear_verify_and_lower(
+  scheme: BilinearSchemeKind,
+  carrier: AlgebraicCarrier,
+  problem_size: int,
+  policy: BilinearLoweringPolicy,
+) -> BilinearLoweringDecision | BilinearLowerError = verify_and_lower_bilinear(
+  scheme,
+  carrier,
+  problem_size,
+  policy,
+);

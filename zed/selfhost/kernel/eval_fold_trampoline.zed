@@ -1,0 +1,236 @@
+//! Flat-trampoline evaluation for closure-based `Term::Fold` (flat `depth == 1` and multi-level `depth > 1`,
+//! sequential, canonical balanced binary tree, and compensated policies)
+//! (`zed/selfhost/kernel/eval_fold_trampoline.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/eval_fold_trampoline.rs` 1-to-1 with zero native stack recursion.
+
+import kernel.error.{OptVal};
+
+import kernel.eval_fuel.{invoke_closure_with_fuel};
+
+import kernel.eval_hooks.{EvalBreakFrameRes, EvalBreakValRes, EvalHooks};
+
+import kernel.eval_prov.{session_record_fold_prov};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_push_pure_ctx, session_with_va};
+
+import kernel.eval_types.{FoldFlatMode, FoldFlatState, FoldTreeBlock, Frame};
+
+import kernel.family_fold.{collect_fold_entries, validate_closure_fold};
+
+import kernel.fix_tx.{session_fix_pending_atom, session_in_fix_discovery, value_contains_fix_pending};
+
+import kernel.lineage_hooks.{OptTermId};
+
+import kernel.reduce.{compensated_sum_finish, compensated_sum_new, compensated_sum_push};
+
+import kernel.term.{FoldPolicy};
+
+import kernel.value_types.{FamilyId, ValId, val_f64, val_get};
+
+import num.float.{F64_SIGN_MASK, canon_f64_from_bits, canon_f64_get};
+
+/// Records fold provenance when active and returns `#next(#apply(result))` (`finish_fold_immediate`).
+local finish_fold_immediate(
+  s: EvalSession,
+  fold_tid: OptTermId,
+  fid: FamilyId,
+  folded_keys: [ValId],
+  result: ValId,
+  frames: [Frame],
+) -> EvalBreakFrameRes {
+  s1 = if s.provenance.active && !session_in_fix_discovery(s) {
+    session_record_fold_prov(s, fold_tid, fid, folded_keys, result)
+  } else { s };
+  #ok(s1, #next(#apply(result)), frames)
+}
+
+/// Evaluates `FoldPolicy::Compensated` for a validated float-addition closure
+/// (`eval_compensated_closure_fold`).
+local eval_compensated_closure_fold(
+  s: EvalSession,
+  values: [ValId],
+  identity: OptVal,
+  all_f64: bool,
+) -> EvalBreakValRes {
+  id_bad = identity.valid && match val_get(s.store.vals, identity.val) { #f64(_) -> false, _ -> true };
+  if id_bad || values.len > 0 && !all_f64 { #brk(s, #err(#typeMismatch(#add))) } else if values.len == 0 {
+    if identity.valid { #ok(s, identity.val) } else {
+      (va1, nz) = val_f64(s.store.vals, canon_f64_from_bits(F64_SIGN_MASK));
+      #ok(session_with_va(s, va1), nz)
+    }
+  } else {
+    cs = loop i {
+      initial .acc = compensated_sum_new();
+      while i < values.len;
+      v = values[i] else #outOfBounds -> ValId(raw: 0);
+      acc' = match val_get(s.store.vals, v) {
+        #f64(cf) -> compensated_sum_push(acc, canon_f64_get(cf)),
+        _ -> acc,
+      };
+    }.acc;
+    fin = compensated_sum_finish(cs);
+    cf_out = if fin.valid then fin.val else canon_f64_from_bits(F64_SIGN_MASK);
+    (va1, rv) = val_f64(s.store.vals, cf_out);
+    #ok(session_with_va(s, va1), rv)
+  }
+}
+
+/// Invokes binary closure [func] with `(a, b)` on [frames], translating errors to `EvalBreakFrameRes`.
+local invoke_fold_pair(
+  s: EvalSession,
+  func: ValId,
+  a: ValId,
+  b: ValId,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match invoke_closure_with_fuel(s, func, [a, b], frames) {
+  #err(e) -> #brk(s, #err(e), frames),
+  #ok(s1, fr, fs1) -> #ok(s1, fr, fs1),
+};
+
+/// Starts a flat (`depth == 1`) closure-based `Fold` on the trampoline (`start_fold_flat_closure`).
+start_fold_flat_closure(
+  s: EvalSession,
+  h: EvalHooks,
+  fold_tid: OptTermId,
+  fid: FamilyId,
+  func: ValId,
+  consumes_atoms: bool,
+  identity: OptVal,
+  policy: FoldPolicy,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match collect_fold_entries(s, h, fid) {
+  #brk(s1, b) -> #brk(s1, b, frames),
+  #ok(s1, values, folded_keys) -> {
+    has_pend = session_in_fix_discovery(s1)
+      && (identity.valid && value_contains_fix_pending(s1.store.vals, identity.val)
+        || loop i {
+          initial .found = false;
+          while i < values.len && !found;
+          if value_contains_fix_pending(s1.store.vals, values[i] else #outOfBounds -> ValId(raw: 0)) {
+            found' = true;
+          };
+        }.found);
+    if has_pend {
+      (s2, pa) = session_fix_pending_atom(s1);
+      #ok(s2, #next(#apply(pa)), frames)
+    } else {
+      match validate_closure_fold(s1, func, consumes_atoms, values, identity, policy) {
+        #brk(s2, b) -> #brk(s2, b, frames),
+        #ok(s2, atom_res) -> if atom_res.valid {
+          finish_fold_immediate(s2, fold_tid, fid, folded_keys, atom_res.val, frames)
+        } else {
+          all_f64 = values.len > 0
+            && loop i {
+              initial .ok = true;
+              while i < values.len && ok;
+              v = values[i] else #outOfBounds -> ValId(raw: 0);
+              if match val_get(s2.store.vals, v) { #f64(_) -> false, _ -> true } {
+                ok' = false;
+              };
+            }.ok;
+          if match policy { #compensated -> true, _ -> false } {
+            match eval_compensated_closure_fold(s2, values, identity, all_f64) {
+              #brk(s3, b) -> #brk(s3, b, frames),
+              #ok(s3, res) -> finish_fold_immediate(s3, fold_tid, fid, folded_keys, res, frames),
+            }
+          } else if values.len == 0 {
+            if identity.valid {
+              finish_fold_immediate(s2, fold_tid, fid, folded_keys, identity.val, frames)
+            } else {
+              (s3, emp) = session_alloc_val(s2, #atom(s2.atoms.empty, []));
+              finish_fold_immediate(s3, fold_tid, fid, folded_keys, emp, frames)
+            }
+          } else if values.len == 1 {
+            first = values[0] else #outOfBounds -> ValId(raw: 0);
+            finish_fold_immediate(s2, fold_tid, fid, folded_keys, first, frames)
+          } else {
+            first = values[0] else #outOfBounds -> ValId(raw: 0);
+            second = values[1] else #outOfBounds -> ValId(raw: 0);
+            s3 = session_push_pure_ctx(s2, #fold, [], false);
+            use_tree = match policy { #canonicalTree -> true, #default -> all_f64, _ -> false };
+            mode: FoldFlatMode = if use_tree { #tree([], values, 2, #push(1)) } else { #seq(values, 2) };
+            fs1 = frames
+              .push(#popPureCtx(0))
+              .push(#foldFlat(FoldFlatState(mode:, func:, fold_tid:, fid:, folded_keys:)));
+            invoke_fold_pair(s3, func, first, second, fs1)
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Advances a balanced-tree flat closure fold (`step_fold_tree`).
+local step_fold_tree(
+  s: EvalSession,
+  st: FoldFlatState,
+  cur_in: ValId,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match st.mode {
+  #tree(blocks0, values, pos0, phase0) -> {
+    empty_b: [FoldTreeBlock] = [];
+    d_blk = FoldTreeBlock(height: -1, val: ValId(raw: 0));
+    match phase0 {
+      #finish(_) -> if blocks0.len > 0 {
+        (bs1, top) = blocks0.pop() else #empty -> (empty_b, d_blk);
+        st1 = st with { mode = #tree(bs1, values, pos0, #finish(0)) };
+        invoke_fold_pair(s, st.func, top.val, cur_in, frames.push(#foldFlat(st1)))
+      } else { finish_fold_immediate(s, st.fold_tid, st.fid, st.folded_keys, cur_in, frames) },
+      #push(h0) -> {
+        lp = loop {
+          initial .bs = blocks0;
+          initial .pos = pos0;
+          initial .cur = cur_in;
+          initial h = h0;
+          initial .done_kind = 0;
+          initial .left_v = ValId(raw: 0);
+          initial .next_h = 0;
+          while done_kind == 0;
+          if bs.len > 0 && (bs[bs.len - 1] else #outOfBounds -> d_blk).height == h {
+            (bs1, top) = bs.pop() else #empty -> (empty_b, d_blk);
+            bs' = bs1;
+            left_v' = top.val;
+            next_h' = h + 1;
+            done_kind' = 1;
+          } else if pos < values.len {
+            bs' = bs.push(FoldTreeBlock(height: h, val: cur));
+            cur' = values[pos] else #outOfBounds -> ValId(raw: 0);
+            pos' = pos + 1;
+            h' = 0;
+          } else if bs.len > 0 {
+            (bs1, top) = bs.pop() else #empty -> (empty_b, d_blk);
+            bs' = bs1;
+            left_v' = top.val;
+            done_kind' = 2;
+          } else {
+            done_kind' = 3;
+          };
+        };
+        if lp.done_kind == 1 {
+          st1 = st with { mode = #tree(lp.bs, values, lp.pos, #push(lp.next_h)) };
+          invoke_fold_pair(s, st.func, lp.left_v, lp.cur, frames.push(#foldFlat(st1)))
+        } else if lp.done_kind == 2 {
+          st1 = st with { mode = #tree(lp.bs, values, lp.pos, #finish(0)) };
+          invoke_fold_pair(s, st.func, lp.left_v, lp.cur, frames.push(#foldFlat(st1)))
+        } else { finish_fold_immediate(s, st.fold_tid, st.fid, st.folded_keys, lp.cur, frames) }
+      },
+    }
+  },
+  _ -> finish_fold_immediate(s, st.fold_tid, st.fid, st.folded_keys, cur_in, frames),
+};
+
+/// Advances a flat closure fold frame (`step_fold_flat`).
+step_fold_flat(
+  s: EvalSession,
+  st: FoldFlatState,
+  val: ValId,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match st.mode {
+  #seq(values, pos) -> if pos < values.len {
+    nxt = values[pos] else #outOfBounds -> ValId(raw: 0);
+    st1 = st with { mode = #seq(values, pos + 1) };
+    invoke_fold_pair(s, st.func, val, nxt, frames.push(#foldFlat(st1)))
+  } else { finish_fold_immediate(s, st.fold_tid, st.fid, st.folded_keys, val, frames) },
+  #tree(_, _, _, _) -> step_fold_tree(s, st, val, frames),
+};

@@ -1,0 +1,173 @@
+//! Exact IEEE-754 reference evaluators for structured matmul/matvec, dot, and outer products.
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/reference.rs
+
+import codegen.linalg.desc_la.{
+  DenseMatDesc,
+  LinalgLowerError,
+  StructuredKind,
+  VecDesc,
+  dense_mat_validate,
+  vec_desc_required_elems,
+  vec_desc_validate,
+};
+
+import codegen.s2_core.bits.{set_f64};
+
+/// Computes linear buffer index for `(r, c)` in strided [d].
+local mat_idx(d: DenseMatDesc, r: int, c: int) -> int = r * d.row_stride + c * d.col_stride;
+
+/// Exact `f64` strided `dot` reference.
+eval_dot_f64_impl(u_d: VecDesc, v_d: VecDesc, u: [f64], v: [f64]) -> #ok(f64) | #err(LinalgLowerError) {
+  match vec_desc_validate(u_d) {
+    #err(e) -> #err(e),
+    #ok -> match vec_desc_validate(v_d) {
+      #err(e) -> #err(e),
+      #ok -> match vec_desc_required_elems(u_d) {
+        #err(e) -> #err(e),
+        #ok(nu) -> match vec_desc_required_elems(v_d) {
+          #err(e) -> #err(e),
+          #ok(nv) -> if u.len < nu || v.len < nv || u_d.len != v_d.len {
+            #err(#dimensionMismatch("dot_f64", "vector length mismatch"))
+          } else {
+            acc = loop i {
+              initial .s = 0.0;
+              while i < u_d.len;
+              uv = u[i * u_d.stride] else #outOfBounds -> 0.0;
+              vv = v[i * v_d.stride] else #outOfBounds -> 0.0;
+              s' = s + uv * vv;
+            }.s;
+            #ok(acc)
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Exact `f64` strided `outer` reference.
+eval_outer_f64_impl(u_d: VecDesc, v_d: VecDesc, o_d: DenseMatDesc, u: [f64], v: [f64], out: [f64]) -> #ok(
+  [f64],
+)
+  | #err(LinalgLowerError) {
+  match dense_mat_validate(o_d) {
+    #err(e) -> #err(e),
+    #ok -> if o_d.rows != u_d.len || o_d.cols != v_d.len {
+      #err(#dimensionMismatch("outer_f64", "shape mismatch"))
+    } else {
+      res = loop i {
+        initial .buf = out;
+        while i < u_d.len;
+        uv = u[i * u_d.stride] else #outOfBounds -> 0.0;
+        buf' = loop j {
+          initial .cur = buf;
+          while j < v_d.len;
+          vv = v[j * v_d.stride] else #outOfBounds -> 0.0;
+          cur' = set_f64(cur, mat_idx(o_d, i, j), uv * vv);
+        }.cur;
+      }.buf;
+      #ok(res)
+    },
+  }
+}
+
+/// Evaluates one output cell `(i, j)` of a structured matrix product.
+local eval_struct_mm_cell(
+  kind: StructuredKind,
+  a_d: DenseMatDesc,
+  b_d: DenseMatDesc,
+  a: [f64],
+  b: [f64],
+  i: int,
+  j: int,
+) -> f64 {
+  match kind {
+    #diagonal -> {
+      av = a[mat_idx(a_d, i, i)] else #outOfBounds -> 0.0;
+      bv = b[mat_idx(b_d, i, j)] else #outOfBounds -> 0.0;
+      av * bv
+    },
+    _ -> {
+      k0 = match kind { #upperTriangular -> i, _ -> 0 };
+      k1 = match kind { #lowerTriangular -> i + 1, _ -> a_d.rows };
+      loop k {
+        initial .s = 0.0;
+        while k < k1 - k0;
+        kk = k0 + k;
+        ar = match kind { #symmetric -> if i < kk then i else kk, _ -> i };
+        ac = match kind { #symmetric -> if i > kk then i else kk, _ -> kk };
+        av = a[mat_idx(a_d, ar, ac)] else #outOfBounds -> 0.0;
+        bv = b[mat_idx(b_d, kk, j)] else #outOfBounds -> 0.0;
+        s' = s + av * bv;
+      }.s
+    },
+  }
+}
+
+/// Exact `f64` structured matmul reference.
+eval_structured_matmul_f64_impl(
+  kind: StructuredKind,
+  a_d: DenseMatDesc,
+  b_d: DenseMatDesc,
+  c_d: DenseMatDesc,
+  a: [f64],
+  b: [f64],
+  c: [f64],
+) -> #ok([f64]) | #err(LinalgLowerError) {
+  if a_d.rows != a_d.cols { #err(#dimensionMismatch("s_mm::a", "expected square matrix")) } else if a_d.cols
+    != b_d.rows
+    || c_d.rows != a_d.rows
+    || c_d.cols != b_d.cols { #err(#dimensionMismatch("s_mm", "shape mismatch")) } else {
+    out = loop i {
+      initial .buf = c;
+      while i < a_d.rows;
+      buf' = loop j {
+        initial .cur = buf;
+        while j < b_d.cols;
+        val = eval_struct_mm_cell(kind, a_d, b_d, a, b, i, j);
+        cur' = set_f64(cur, mat_idx(c_d, i, j), val);
+      }.cur;
+    }.buf;
+    #ok(out)
+  }
+}
+
+/// Exact `f64` structured matvec reference.
+eval_structured_matvec_f64_impl(
+  kind: StructuredKind,
+  a_d: DenseMatDesc,
+  x_d: VecDesc,
+  y_d: VecDesc,
+  a: [f64],
+  x: [f64],
+  y: [f64],
+) -> #ok([f64]) | #err(LinalgLowerError) {
+  if a_d.rows != a_d.cols { #err(#dimensionMismatch("s_mv::a", "expected square matrix")) } else if a_d.cols
+    != x_d.len
+    || a_d.rows != y_d.len { #err(#dimensionMismatch("s_mv", "shape mismatch")) } else {
+    out = loop i {
+      initial .buf = y;
+      while i < a_d.rows;
+      val = match kind {
+        #diagonal -> (a[mat_idx(a_d, i, i)] else #outOfBounds -> 0.0)
+          * (x[i * x_d.stride] else #outOfBounds -> 0.0),
+        _ -> {
+          j0 = match kind { #upperTriangular -> i, _ -> 0 };
+          j1 = match kind { #lowerTriangular -> i + 1, _ -> a_d.rows };
+          loop j {
+            initial .s = 0.0;
+            while j < j1 - j0;
+            jj = j0 + j;
+            ar = match kind { #symmetric -> if i < jj then i else jj, _ -> i };
+            ac = match kind { #symmetric -> if i > jj then i else jj, _ -> jj };
+            av = a[mat_idx(a_d, ar, ac)] else #outOfBounds -> 0.0;
+            xv = x[jj * x_d.stride] else #outOfBounds -> 0.0;
+            s' = s + av * xv;
+          }.s
+        },
+      };
+      buf' = set_f64(buf, i * y_d.stride, val);
+    }.buf;
+    #ok(out)
+  }
+}

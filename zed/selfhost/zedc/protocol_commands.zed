@@ -1,0 +1,311 @@
+//! Stdio Model Context Protocol facade (`zedc mcp`) and interactive execution/inspection kernel
+//! (`zedc kernel`) backed directly by pure compiler queries.
+//!
+//! Mirrors: crates/zedc/src/protocol_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec};
+
+import syntax.format.text_util.{join_balanced, str_strip_prefix, trim_start_ws};
+
+import syntax.lexer.scanner.{bytes_text};
+
+import zedc.agent_commands.{render_dev_snapshot_pure, render_skills_list_pure};
+
+import zedc.commands.{zedc_version};
+
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_arr,
+  jw_begin_field_obj,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_raw,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+  jw_str_val,
+};
+
+import zedc.core.text.{str_contains, str_find, str_slice_bytes_safe};
+
+import zedc.inspect_commands.{ExplainArgs, cmd_explain_pure};
+
+/// CLI arguments for `zedc mcp`.
+///
+/// Mirrors `McpArgs`.
+///
+/// ## Fields
+/// - [once]: Exit cleanly after processing one JSON-RPC line.
+/// - [root]: Optional workspace root directory.
+struct McpArgs { once: bool, root: Utf8String | #none }
+
+/// CLI arguments for `zedc kernel`.
+///
+/// Mirrors `KernelArgs`.
+///
+/// ## Fields
+/// - [connection_file]: Optional Jupyter connection file path.
+/// - [once]: Exit cleanly after processing one request.
+/// - [dot_assign]: Parse snippets using `#dotAssign`.
+struct KernelArgs { connection_file: Utf8String | #none, once: bool, dot_assign: bool }
+
+/// JSON-RPC 2.0 identifier extracted by `zedc mcp`.
+///
+/// Mirrors `JsonRpcId`.
+type JsonRpcId = #idStr(Utf8String) | #idNum(Utf8String);
+
+/// Reply produced by one `zedc kernel` message step.
+///
+/// ## Fields
+/// - [payload]: JSON reply line.
+/// - [should_exit]: `true` on `shutdown_request`.
+/// - [exec_count]: Updated execution counter.
+struct KernelStepReply { payload: Utf8String, should_exit: bool, exec_count: int }
+
+/// Minimal zero-dependency RFC-8259 string-field extractor (`"key": "value"`).
+///
+/// Mirrors `extract_json_str` byte-for-byte.
+///
+/// ## Params
+/// - [json]: Raw JSON text.
+/// - [key]: Unescaped field key to locate.
+///
+/// ## Returns
+/// Decoded string value, or `#none` when absent/malformed.
+extract_json_str(json: Utf8String, key: Utf8String) -> Utf8String | #none {
+  needle = "\"" ++ key ++ "\"";
+  start = str_find(json, needle);
+  if start < 0 { #none } else {
+    r0 = trim_start_ws(str_slice_bytes_safe(json, start + needle.byte_len, json.byte_len));
+    match str_strip_prefix(r0, ":") {
+      #none -> #none,
+      r1 -> match str_strip_prefix(trim_start_ws(r1), "\"") {
+        #none -> #none,
+        r2 -> {
+          bs = r2.bytes();
+          n = bs.len;
+          st = loop {
+            initial pos = 0;
+            initial .parts: [Utf8String] = [];
+            initial .closed = false;
+            initial .bad = false;
+            while pos < n && !closed && !bad;
+            b = bs[pos] else #outOfBounds -> 0;
+            if b == 34 {
+              closed' = true;
+            } else if b == 92 {
+              if pos + 1 >= n {
+                bad' = true;
+              } else {
+                esc = bs[pos + 1] else #outOfBounds -> 0;
+                ch = if esc == 110 { "\n" } else if esc == 114 { "\r" } else if esc == 116 {
+                  "\t"
+                } else if esc == 34 { "\"" } else if esc == 92 { "\\" } else if esc < 128 {
+                  from_codepoint(esc)
+                } else { bytes_text(bs, pos + 1, pos + 2) };
+                parts' = parts.push(ch);
+                pos' = pos + 2;
+              };
+            } else {
+              run_end = loop {
+                initial .q = pos + 1;
+                while q < n && (bs[q] else #outOfBounds -> 0) != 34 && (bs[q] else #outOfBounds -> 0) != 92;
+                q' = q + 1;
+              }.q;
+              parts' = parts.push(bytes_text(bs, pos, run_end));
+              pos' = run_end;
+            };
+          };
+          if st.closed && !st.bad then join_balanced(st.parts) else #none
+        },
+      },
+    }
+  }
+}
+
+/// Extracts a JSON-RPC 2.0 `"id"` supporting both quoted strings and raw integers.
+///
+/// Mirrors `extract_json_id` byte-for-byte.
+///
+/// ## Params
+/// - [json]: Raw JSON-RPC request string.
+///
+/// ## Returns
+/// Extracted [JsonRpcId] (defaults to `#idStr("0")`).
+extract_json_id(json: Utf8String) -> JsonRpcId {
+  match extract_json_str(json, "id") {
+    #none -> {
+      start = str_find(json, "\"id\"");
+      if start < 0 { #idStr("0") } else {
+        r0 = trim_start_ws(str_slice_bytes_safe(json, start + 4, json.byte_len));
+        match str_strip_prefix(r0, ":") {
+          #none -> #idStr("0"),
+          r1 -> {
+            trimmed = trim_start_ws(r1);
+            bs = trimmed.bytes();
+            end = loop i {
+              initial .e = 0;
+              initial stop = false;
+              while i < bs.len && !stop;
+              b = bs[i] else #outOfBounds -> 0;
+              ok = b >= 48 && b <= 57 || i == 0 && b == 45;
+              if ok {
+                e' = i + 1;
+              } else {
+                stop' = true;
+              };
+            }.e;
+            if end > 0 {
+              num = bytes_text(bs, 0, end);
+              if num != "-" then #idNum(num) else #idStr("0")
+            } else { #idStr("0") }
+          },
+        }
+      }
+    },
+    s -> #idStr(s),
+  }
+}
+
+/// Writes [id] onto JSON writer [w].
+local write_rpc_id(w: JsonWriter, id: JsonRpcId) -> JsonWriter = match id {
+  #idStr(s) -> jw_field_str(w, "id", s),
+  #idNum(n) -> jw_field_raw(w, "id", n),
+};
+
+/// Formats a JSON-RPC 2.0 error response for `zedc mcp`.
+local mcp_rpc_error(id: JsonRpcId, code: int, message: Utf8String) -> Utf8String {
+  w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
+  w0a = jw_field_raw(jw_begin_field_obj(w0, "error"), "code", diag_int_dec(code));
+  w1 = jw_field_str(w0a, "message", message);
+  jw_finish(jw_end_obj(jw_end_obj(w1)))
+}
+
+/// Dispatches a `tools/call` MCP request purely over in-memory file contents [files].
+local dispatch_mcp_tool(id: JsonRpcId, req: Utf8String, files: Map(Utf8String, Utf8String)) -> Utf8String {
+  tool = match extract_json_str(req, "name") { #none -> "", s -> s };
+  res: #ok(Utf8String) | #err(Utf8String) = if tool == "explain" {
+    rule = match extract_json_str(req, "rule_id") { #none -> "list", r -> r };
+    cmd_explain_pure(ExplainArgs(rule_id: rule, json: true))
+  } else if tool == "skills" { #ok(render_skills_list_pure(true)) } else if tool == "dev" {
+    match extract_json_str(req, "file") {
+      #none -> #err("missing `file` argument"),
+      f -> match files.get(f) {
+        #notFound -> #err("file not loaded: " ++ f),
+        src -> #ok(render_dev_snapshot_pure(f, src, true)),
+      },
+    }
+  } else if tool == "ports" || tool == "cover" {
+    match extract_json_str(req, "file") {
+      #none -> #err("missing `file` argument"),
+      f -> #ok("{\"schema\":\"zedc." ++ tool ++ ".v1\",\"file\":\"" ++ f ++ "\"}"),
+    }
+  } else { #err("unknown MCP tool `" ++ tool ++ "`") };
+  match res {
+    #ok(payload) -> {
+      w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
+      w1 = jw_field_str(jw_field_str(jw_begin_field_obj(w0, "result"), "tool", tool), "output", payload);
+      jw_finish(jw_end_obj(jw_end_obj(w1)))
+    },
+    #err(msg) -> mcp_rpc_error(id, -32602, msg),
+  }
+}
+
+/// Handles one stdio JSON-RPC 2.0 MCP line purely against an in-memory virtual file map [files].
+///
+/// Mirrors `handle_mcp_request` byte-for-byte.
+///
+/// ## Params
+/// - [req]: Single JSON-RPC 2.0 request line.
+/// - [files]: Virtual file contents map used by `dev` tool calls.
+///
+/// ## Returns
+/// JSON-RPC 2.0 response line.
+handle_mcp_request(req: Utf8String, files: Map(Utf8String, Utf8String)) -> Utf8String {
+  id = extract_json_id(req);
+  method = match extract_json_str(req, "method") { #none -> "", s -> s };
+  if method == "initialize" {
+    w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
+    w1 = jw_field_str(jw_begin_field_obj(w0, "result"), "server", "zedc-mcp");
+    w2 = jw_field_str(jw_field_str(w1, "version", zedc_version()), "protocolVersion", "2024-11-05");
+    jw_finish(jw_end_obj(jw_end_obj(w2)))
+  } else if method == "tools/list" {
+    w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
+    w1 = jw_begin_field_arr(jw_begin_field_obj(w0, "result"), "tools");
+    tools = ["dev", "explain", "skills", "ports", "cover"];
+    w2 = loop i {
+      initial .w = w1;
+      while i < tools.len;
+      w' = jw_str_val(w, tools[i] else #outOfBounds -> "");
+    }.w;
+    jw_finish(jw_end_obj(jw_end_obj(jw_end_arr(w2))))
+  } else if method == "tools/call" { dispatch_mcp_tool(id, req, files) } else {
+    mcp_rpc_error(id, -32601, "method not found")
+  }
+}
+
+/// Wraps an expression snippet in `main() = <code>;\n` unless it already defines `main(`.
+///
+/// Mirrors the wrapping rule in `execute_kernel_cell`.
+///
+/// ## Params
+/// - [code]: Notebook cell source text.
+///
+/// ## Returns
+/// Complete compilable unit source text.
+wrap_kernel_cell_source(code: Utf8String) -> Utf8String {
+  if str_contains(code, "main(") then code else "main() = " ++ code ++ ";\n"
+}
+
+/// Handles one JSON-framed `zedc kernel` message purely using caller-supplied cell evaluator [eval_cell].
+///
+/// Mirrors `handle_kernel_msg`.
+///
+/// ## Params
+/// - [req]: Single JSON kernel request line.
+/// - [exec_count]: Current execution counter.
+/// - [eval_cell]: Pure evaluator returning `#ok(surface)` or `#err(message)` for a wrapped cell.
+///
+/// ## Returns
+/// [KernelStepReply] with JSON reply, shutdown flag, and updated `exec_count`.
+handle_kernel_msg(
+  req: Utf8String,
+  exec_count: int,
+  eval_cell: Utf8String -> #ok(Utf8String) | #err(Utf8String),
+) -> KernelStepReply {
+  msg_type = match extract_json_str(req, "msg_type") { #none -> "", s -> s };
+  if msg_type == "kernel_info_request" {
+    w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "msg_type", "kernel_info_reply"), "status", "ok");
+    w1 = jw_field_str(jw_field_str(w0, "language", "zed"), "implementation", "zedc");
+    payload = jw_finish(jw_end_obj(jw_field_str(w1, "version", zedc_version())));
+    KernelStepReply(payload:, should_exit: false, exec_count:)
+  } else if msg_type == "execute_request" {
+    next_cnt = exec_count + 1;
+    code = match extract_json_str(req, "code") { #none -> "", s -> s };
+    wrapped = wrap_kernel_cell_source(code);
+    w0a = jw_field_str(jw_begin_obj(jw_new()), "msg_type", "execute_reply");
+    w0 = jw_field_int(w0a, "execution_count", next_cnt);
+    w1 = match eval_cell(wrapped) {
+      #ok(val) -> jw_field_str(jw_field_str(w0, "status", "ok"), "value", val),
+      #err(e) -> jw_field_str(jw_field_str(w0, "status", "error"), "error", e),
+    };
+    KernelStepReply(payload: jw_finish(jw_end_obj(w1)), should_exit: false, exec_count: next_cnt)
+  } else if msg_type == "inspect_request" {
+    code = match extract_json_str(req, "code") { #none -> "", s -> s };
+    snap = render_dev_snapshot_pure("inspect.zed", code, true);
+    found = !str_contains(snap, "\"symbols\":[]");
+    w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "msg_type", "inspect_reply"), "status", "ok");
+    w1 = jw_field_str(jw_field_bool(w0, "found", found), "snapshot", snap);
+    KernelStepReply(payload: jw_finish(jw_end_obj(w1)), should_exit: false, exec_count:)
+  } else if msg_type == "shutdown_request" {
+    w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "msg_type", "shutdown_reply"), "status", "ok");
+    KernelStepReply(payload: jw_finish(jw_end_obj(w0)), should_exit: true, exec_count:)
+  } else {
+    w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "msg_type", "error_reply"), "status", "error");
+    payload = jw_finish(jw_end_obj(jw_field_str(w0, "error", "unsupported msg_type")));
+    KernelStepReply(payload:, should_exit: false, exec_count:)
+  }
+}

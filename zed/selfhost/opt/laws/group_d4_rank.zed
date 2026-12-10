@@ -1,0 +1,219 @@
+//! Group D4 algebraic law (Law 27: `RankPassBijection`): rank-order bijection cancellation.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_d4.rs (`apply_rank_pass_bijection`, `apply_sort_bijection_cancel`,
+//! `match_reverse_sort_pair`, `apply_inverse_reindex_cancel`, `try_inverse_reindex_one`,
+//! `affine_reindex_params`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed directly over live `ZirModule`.
+
+import opt.laws.clone.{node_span};
+
+import opt.laws.group_b2.{b2_const_i64};
+
+import opt.laws.group_d4.{
+  fire_substitute,
+  input_const_i64,
+  node_is_prim,
+  same_concrete_carrier,
+  sort_flag_elide_noop,
+  sort_flag_has_key_fn,
+  sort_flag_reverse_only,
+};
+
+import opt.laws.guards.{debug_filter_allows, is_pure_total_lambda_val};
+
+import opt.laws.index.{
+  ModuleIndex,
+  RegionNodePair,
+  collect_prim_nodes_raw,
+  idx_is_single_use,
+  idx_producer,
+  idx_remap_of,
+};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_visit,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_resolve,
+};
+
+import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+/// Law 27 (`RankPassBijection`): `ELIDE_NOOP` sorts, double reverses, and inverse affine reindexes cancel.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)` (substitution-only, module unchanged).
+apply_rank_pass_bijection(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  b1 = apply_sort_bijection_cancel(m, idx, config, batch);
+  (m, apply_inverse_reindex_cancel(m, idx, config, b1))
+}
+
+/// Cancels `ELIDE_NOOP` sorts and double `REVERSE_ONLY` sorts (`apply_sort_bijection_cancel`).
+local apply_sort_bijection_cancel(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+) -> RewriteBatch {
+  cands = collect_prim_nodes_raw(m, #seqSort);
+  loop i {
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    cur_b' = if can_v then try_sort_bijection_one(m, idx, config, b1, p.node) else b1;
+  }.cur_b
+}
+
+/// Attempts `ELIDE_NOOP` elimination, then double-reverse cancellation, on `#seqSort` node [nid].
+local try_sort_bijection_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  b: RewriteBatch,
+  nid: int,
+) -> RewriteBatch {
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  in0 = get_int(inputs, 0, -1);
+  out0 = get_int(outputs, 0, -1);
+  sp = node_span(m, nid);
+  if inputs.len < 2 || outputs.len != 1 { b } else {
+    match b2_const_i64(m, idx, get_int(inputs, 1, -1)) {
+      #none -> b,
+      #some(flags) -> if bitAnd(flags, sort_flag_elide_noop()) != 0
+        && same_concrete_carrier(m, out0, in0)
+        && debug_filter_allows(#rankPassBijection, [sp], config) {
+        fire_substitute(b, nid, #rankPassBijection, out0, batch_resolve(b, in0))
+      } else {
+        (ok, inner, i_in) = match_reverse_sort_pair(m, idx, config, b, inputs, out0, flags, sp);
+        if !ok { b } else {
+          repl = batch_resolve(b, get_int(i_in, 0, -1));
+          b1 = batch_add_matched(b, inner);
+          b2 = if idx_is_single_use(idx, in0) then batch_mark_dead(b1, inner) else b1;
+          fire_substitute(b2, nid, #rankPassBijection, out0, repl)
+        }
+      },
+    }
+  }
+}
+
+/// Matches `#seqSort(REVERSE_ONLY)` over another live `#seqSort(REVERSE_ONLY)` without key functions.
+local match_reverse_sort_pair(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  inputs: [int],
+  out_v: int,
+  flags: int,
+  sp: Span,
+) -> (bool, int, [int]) {
+  rev_ok = bitAnd(flags, sort_flag_reverse_only()) != 0 && bitAnd(flags, sort_flag_has_key_fn()) == 0;
+  inner = if rev_ok then idx_producer(idx, get_int(inputs, 0, -1)) else -1;
+  if inner < 0 || batch_is_dead(batch, inner) || !node_is_prim(m, inner, #seqSort) { (false, -1, []) } else {
+    match input_const_i64(m, idx, inner, 1) {
+      #none -> (false, -1, []),
+      #some(i_flags) -> {
+        i_in = node_inputs_arr(m, inner);
+        ok = bitAnd(i_flags, sort_flag_reverse_only()) != 0
+          && bitAnd(i_flags, sort_flag_has_key_fn()) == 0
+          && same_concrete_carrier(m, out_v, get_int(i_in, 0, -1))
+          && debug_filter_allows(#rankPassBijection, [node_span(m, inner), sp], config);
+        (ok, inner, i_in)
+      },
+    }
+  }
+}
+
+/// Cancels exact inverse affine reindex pairs (`apply_inverse_reindex_cancel`).
+local apply_inverse_reindex_cancel(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+) -> RewriteBatch {
+  cands = collect_prim_nodes_raw(m, #reindex);
+  loop i {
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    cur_b' = if can_v then try_inverse_reindex_one(m, idx, config, b1, p.region, p.node) else b1;
+  }.cur_b
+}
+
+/// Replaces `reindex(reindex(f, r1), r2)` by `f` when `r2 ∘ r1` is the identity affine map.
+local try_inverse_reindex_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  b: RewriteBatch,
+  rid: int,
+  n2: int,
+) -> RewriteBatch {
+  in2 = node_inputs_arr(m, n2);
+  out2 = node_outputs_arr(m, n2);
+  (ok2, s2, o2) = affine_reindex_params(m, idx, n2);
+  n1 = idx_producer(idx, get_int(in2, 0, -1));
+  (ok1, s1, o1) = affine_reindex_params(m, idx, n1);
+  if in2.len != 2 || out2.len != 1 || !ok2 || n1 < 0 || n1 >= m.nodes.len || !ok1 { b } else {
+    in1 = node_inputs_arr(m, n1);
+    nd1 = m.nodes[n1] else #outOfBounds -> default_node();
+    is_r1 = match nd1.kind { #prim(#reindex) -> true, _ -> false };
+    ok = !batch_is_dead(b, n1)
+      && nd1.region == rid
+      && is_r1
+      && in1.len == 2
+      && s2 * s1 == 1
+      && s2 * o1 + o2 == 0
+      && is_pure_total_lambda_val(m, idx, get_int(in1, 1, -1))
+      && is_pure_total_lambda_val(m, idx, get_int(in2, 1, -1))
+      && same_concrete_carrier(m, get_int(out2, 0, -1), get_int(in1, 0, -1))
+      && debug_filter_allows(#rankPassBijection, [node_span(m, n1), node_span(m, n2)], config);
+    if !ok { b } else {
+      repl = batch_resolve(b, get_int(in1, 0, -1));
+      b1 = batch_add_matched(b, n1);
+      b2 = if idx_is_single_use(idx, get_int(in2, 0, -1)) then batch_mark_dead(b1, n1) else b1;
+      fire_substitute(b2, n2, #rankPassBijection, get_int(out2, 0, -1), repl)
+    }
+  }
+}
+
+/// Reads `(slope, offset)` of a collision-free, value-function-free `#monotoneIntAffine` `#reindex`.
+local affine_reindex_params(m: ZirModule, idx: ModuleIndex, nid: int) -> (
+  bool,
+  int,
+  int,
+) = match idx_remap_of(idx, m, nid) {
+  #none -> (false, 0, 0),
+  #some(info) -> {
+    plain_reidx = match info.op { #reindex(meta) -> !meta.has_val_fn, _ -> false };
+    if info.may_collide || !plain_reidx { (false, 0, 0) } else {
+      match info.cert {
+        #some(c) -> match c.detail { #monotoneIntAffine(s, o) -> (true, s, o), _ -> (false, 0, 0) },
+        #none -> (false, 0, 0),
+      }
+    }
+  },
+};

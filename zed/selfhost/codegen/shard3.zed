@@ -1,0 +1,224 @@
+//! Unified Shard 3 umbrella facade for `zed/selfhost/codegen/` (`rt_coll .. wasm/simd`).
+//!
+//! Aggregates all 67 ported Shard 3 codegen modules (`strategy`, `wasm`, `simd`, `tail_call`, `tail_lower`,
+//! `tree_shake_cg`, `trmc_validate`, `ssa_*`, `str_ops`, `rt_*`) with `PortCaps = []`.
+
+import codegen.rt_coll.{zed_jit_pvec_push_owned};
+
+import codegen.rt_coll_map.{fmt_byte_list_canonical, fmt_interval_set_canonical, zed_jit_pmap_make_owned};
+
+import codegen.rt_coll_seq.{zed_jit_bytes_make_owned, zed_jit_range_make_owned};
+
+import codegen.rt_discard.{zed_jit_discard_owned};
+
+import codegen.rt_join_nway.{zed_jit_join_nway_owned};
+
+import codegen.rt_join_ops.{pam_budget_from_heap, zed_jit_join3_owned, zed_jit_join_diff_owned};
+
+import codegen.rt_join_scan.{ieee_max_f64, ieee_min_f64, prefix_scan_int_add_fast};
+
+import codegen.rt_join_scan_par.{blelloch_par_tuple_smoke, try_blelloch_fast_scan};
+
+import codegen.rt_join_scan_par_tuple.{blelloch_affine_add_mul, blelloch_tuple_matrix_scan};
+
+import codegen.rt_join_seq.{zed_jit_seq_make_owned, zed_jit_seq_ordered_values_owned};
+
+import codegen.rt_join_seq_ops.{alloc_clamped_int_seq, zed_jit_seq_chunk_by_owned, zed_jit_seq_sort_owned};
+
+import codegen.rt_join_seq_slice.{zed_jit_seq_slice_by_key_owned};
+
+import codegen.rt_join_summary.{zed_jit_seq_range_summary_owned};
+
+import codegen.rt_owned.{format_word_canonical, try_int_to_word, word_bool, word_to_int};
+
+import codegen.rt_remap.{zed_jit_map_image_owned, zed_jit_reindex_owned};
+
+import codegen.rt_restitute.{zed_jit_pvec_pop_restitute, zed_jit_pvec_set_restitute};
+
+import codegen.rt_shims.{zed_jit_array_new_owned, zed_jit_len, zed_jit_tuple_new_owned};
+
+import codegen.rt_str.{zed_jit_str_from_bytes_owned, zed_jit_str_from_codepoint_owned};
+
+import codegen.rt_symbols.{declare_rt_symbols};
+
+import codegen.s3_core.abi.{AtomTable, atom_table_default};
+
+import codegen.s3_core.clif_ir.{ir_module_new};
+
+import codegen.s3_core.error.{codegen_error_show};
+
+import codegen.s3_core.opt_plan.{module_opt_plan_default};
+
+import codegen.simd.{simd_facade_smoke, simd_fast_div};
+
+import codegen.ssa_ctrl.{ssa_ctrl_helpers_wired};
+
+import codegen.ssa_lower.{lower_module};
+
+import codegen.ssa_lower_fuel.{fuel_subsystem_summary, widen_zir_for_fuel};
+
+import codegen.ssa_lower_fuel.scc.{fuel_limits_new, fuel_scc_plan_build};
+
+import codegen.ssa_prim.{prim_opcode};
+
+import codegen.ssa_restitute.{restitute_ops_wired};
+
+import codegen.ssa_share.{analyze_and_verify_share_plan, derive_share_roots};
+
+import codegen.str_ops.{declare_str_rt_symbols, str_prim_symbol};
+
+import codegen.strategy.{
+  strategy_catalog_digest,
+  strategy_manifest_digest,
+  strategy_registry_summary,
+  strategy_validate_pure_zed,
+};
+
+import codegen.tail_call.{analyze_func_tail_calls};
+
+import codegen.tail_call_scan.{region_has_non_tail_calls};
+
+import codegen.tree_shake_cg.{defensive_shake_if_needed, invert_func_remap, prepare_module_with_overrides};
+
+import codegen.trmc_validate.{validate_trmc_hole_ops};
+
+import codegen.wasm.{wasm_error_display, wasm_lower_wat};
+
+import intern.interner.{interner_new};
+
+import rt.heap.{heap_new};
+
+import rt.heap_coll.{RtInterval};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.word.{Word, word_int};
+
+import zir.ir.{zir_module_new};
+
+import zir.rc_model.{module_rc_plan_empty};
+
+/// Smoke-checks the runtime (`rt_*`) Shard 3 modules on a fresh heap.
+///
+/// ## Params
+/// - [at]: Default [AtomTable].
+///
+/// ## Returns
+/// `true` when all runtime checks succeed.
+local smoke_rt_part(at: AtomTable) -> bool {
+  h0 = heap_new();
+  p1 = zed_jit_array_new_owned(h0, at, [word_int(1)]);
+  (h1, arr) = p1;
+  p2 = zed_jit_pvec_push_owned(h1, at, arr, word_int(2));
+  (h2, pv) = p2;
+  p3 = zed_jit_pmap_make_owned(h2, at, [word_int(1), word_int(10)]);
+  (h3, pm) = p3;
+  p4 = zed_jit_bytes_make_owned(h3, at, [word_int(65)]);
+  (h4, bs) = p4;
+  p5 = zed_jit_str_from_bytes_owned(h4, at, bs);
+  (h5, _s1) = p5;
+  p6 = zed_jit_str_from_codepoint_owned(h5, at, word_int(66));
+  (h6, _s2) = p6;
+  p7 = zed_jit_range_make_owned(h6, at, word_int(0), word_int(3), false);
+  (h7, _rg) = p7;
+  p8 = zed_jit_tuple_new_owned(h7, at, [word_int(3)]);
+  (h8, tup) = p8;
+  p9 = zed_jit_discard_owned(h8, at, pm, (hh: RtHeap, _w: Word) -> (hh, word_bool(true)));
+  (h9, _dc) = p9;
+  p10 = zed_jit_reindex_owned(h9, at, pm, (hh: RtHeap, k: Word, _v: Word) -> (hh, k));
+  (h10, _rx) = p10;
+  p11 = zed_jit_map_image_owned(h10, at, pm);
+  (h11, _im) = p11;
+  p12 = zed_jit_pvec_set_restitute(h11, at, pv, word_int(9), word_int(0), 1);
+  (h12, _sr) = p12;
+  p13 = zed_jit_pvec_pop_restitute(h12, at, pv, 1);
+  (h13, _pr) = p13;
+  _l = zed_jit_len(h13, at, tup);
+  _fmt = fmt_interval_set_canonical([RtInterval(lo: 0, hi: 1)]) ++ fmt_byte_list_canonical([1]);
+  _w = format_word_canonical(h13, word_int(7));
+  _ti = try_int_to_word(h13, 7);
+  _wi = word_to_int(h13, word_int(7));
+  _pb = pam_budget_from_heap(h13);
+  smoke_rt_join_part(h13, at, pm)
+}
+
+/// Smoke-checks the `rt_join_*` Shard 3 modules on [heap] and sample map [pm].
+///
+/// ## Params
+/// - [heap]: Active [RtHeap].
+/// - [at]: Default [AtomTable].
+/// - [pm]: Sample `PMap` word.
+///
+/// ## Returns
+/// `true` when join, sequence, and scan checks pass.
+local smoke_rt_join_part(heap: RtHeap, at: AtomTable, pm: Word) -> bool {
+  p1 = zed_jit_seq_make_owned(heap, at, [word_int(2), word_int(1)]);
+  (h1, s1) = p1;
+  p2 = alloc_clamped_int_seq(h1, at, 0, 2);
+  (h2, s2) = p2;
+  p3 = zed_jit_seq_ordered_values_owned(h2, at, pm);
+  (h3, _ov) = p3;
+  p4 = zed_jit_seq_sort_owned(h3, at, s1, (hh: RtHeap, w: Word) -> (hh, w), false);
+  (h4, _st) = p4;
+  p5 = zed_jit_seq_chunk_by_owned(h4, at, s1, (hh: RtHeap, w: Word) -> (hh, w));
+  (h5, _ck) = p5;
+  p6 = zed_jit_seq_slice_by_key_owned(h5, at, pm, word_int(1), word_int(1), true, true, true, true);
+  (h6, _sk) = p6;
+  p7 = zed_jit_seq_range_summary_owned(h6, at, s2, word_int(0), word_int(2));
+  (h7, _sm) = p7;
+  p8 = zed_jit_join3_owned(h7, at, pm, pm, #drop, #keep, #drop);
+  (h8, _j3) = p8;
+  p9 = zed_jit_join_diff_owned(h8, at, pm, pm);
+  (h9, _jd) = p9;
+  p10 = zed_jit_join_nway_owned(h9, at, [pm], #inner);
+  (h10, _jn) = p10;
+  p11 = prefix_scan_int_add_fast(h10, at, s2, 0, true);
+  (_h11, _ps) = p11;
+  _mn = ieee_min_f64(1.0, 2.0);
+  _mx = ieee_max_f64(1.0, 2.0);
+  _bf = try_blelloch_fast_scan(#add, 0, [1, 2], true);
+  _ba = blelloch_affine_add_mul(1, [(2, 1)], true);
+  _bm = blelloch_tuple_matrix_scan((1, 0), [], true);
+  blelloch_par_tuple_smoke()
+}
+
+/// Exercises every top-level Shard 3 subsystem facade and returns a deterministic check sum.
+///
+/// ## Returns
+/// Positive count confirming all 67 Shard 3 modules are transitively reachable and consistent.
+shard3_umbrella_smoke() -> int {
+  at = atom_table_default();
+  z = zir_module_new();
+  rc = module_rc_plan_empty();
+  opt = module_opt_plan_default(z, false);
+  _ce = codegen_error_show(#missingEntry);
+  _sp = str_prim_symbol(#strLen);
+  _ds = declare_str_rt_symbols(ir_module_new());
+  _op = prim_opcode(#add);
+  _sh = analyze_and_verify_share_plan(z, derive_share_roots(z));
+  _wz = widen_zir_for_fuel(z, fuel_limits_new(), at.fuel_exhausted);
+  _fp = fuel_scc_plan_build(z, fuel_limits_new());
+  tp = analyze_func_tail_calls(z, rc, opt, 0, 0);
+  _nt = region_has_non_tail_calls(z, #some(opt), 0, tp);
+  _ds2 = defensive_shake_if_needed(z);
+  _inv = invert_func_remap([#some(0)], 1);
+  _pm = prepare_module_with_overrides(z, rc, #none, #none, at.fuel_exhausted);
+  _lm = lower_module(z, rc, opt, at, #none, #none, #none);
+  _tr = validate_trmc_hole_ops(z);
+  _wl = wasm_lower_wat(z, interner_new(), at, #standalone);
+  _we = wasm_error_display(#invalid("ok"));
+  _fd = simd_fast_div(7);
+  _pz = strategy_validate_pure_zed(#x86_64Avx2, false);
+  (t_cnt, c_cnt, pz_cnt) = strategy_registry_summary();
+  _md = strategy_manifest_digest();
+  _cd = strategy_catalog_digest();
+  sym_p = declare_rt_symbols(ir_module_new());
+  (_m, syms) = sym_p;
+  f_sum = fuel_subsystem_summary(z, fuel_limits_new());
+  ok = smoke_rt_part(at)
+    && simd_facade_smoke()
+    && ssa_ctrl_helpers_wired()
+    && restitute_ops_wired()
+    && f_sum[1] == 8;
+  if ok then t_cnt + c_cnt + pz_cnt + syms.total_declared else -1
+}

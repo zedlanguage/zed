@@ -1,0 +1,410 @@
+//! Iterative structural equality, IEEE-754 relational ordering, and canonical `Word` formatting.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_cmp.rs
+
+import codegen.rt_cmp_fmt.{format_word_canonical_impl};
+
+import codegen.s2_core.abi.{AtomTable};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{SimEntry, SimField, SimHeap, SimInterval, sim_get_slot};
+
+import num.error.{Ord, ord_cmp_int};
+
+import num.float.{canon_f64_from_bits, f64_from_bits};
+
+import num.int.{Int, int_cmp, int_from_zed};
+
+import num.rat.{Rat, rat_cmp};
+
+import rt.word.{Word, word_as_bool, word_as_int, word_atom, word_is_heap_ptr, word_is_scalar, word_raw_eq};
+
+import rt.word_atoms.{tag_bool, tag_f64};
+
+/// Constructs a boolean [Word].
+word_bool_rt(b: bool) -> Word = Word(tag: tag_bool(), payload: if b then 1 else 0);
+
+/// Returns `true` iff [w] points to a live UTF-8 rope in [h].
+is_rope(h: SimHeap, w: Word) -> bool {
+  match sim_get_slot(h, w) { #some(sl) -> match sl.obj { #rope(_) -> true, _ -> false }, #none -> false }
+}
+
+/// Decodes an inline `Int` or heap `#bigint` [Word] into exact `Int`.
+word_to_int_sim(h: SimHeap, w: Word) -> #none | #some(Int) {
+  match word_as_int(w) {
+    #none -> match sim_get_slot(h, w) {
+      #some(sl) -> match sl.obj { #bigint(n) -> #some(n), _ -> #none },
+      #none -> #none,
+    },
+    n -> #some(int_from_zed(n)),
+  }
+}
+
+/// Decodes a heap `#rat` [Word] into exact `Rat`.
+word_to_rat_sim(h: SimHeap, w: Word) -> #none | #some(Rat) {
+  match sim_get_slot(h, w) { #some(sl) -> match sl.obj { #rat(r) -> #some(r), _ -> #none }, #none -> #none }
+}
+
+/// Builds a memoization key for visited shared-DAG pair `(a, b, mode)`.
+local pair_key(a: Word, b: Word, mode: int) -> Utf8String {
+  int_str(a.tag)
+    ++ ":"
+    ++ int_str(a.payload)
+    ++ ":"
+    ++ int_str(b.tag)
+    ++ ":"
+    ++ int_str(b.payload)
+    ++ ":"
+    ++ int_str(mode)
+}
+
+/// Returns `true` when [w] is a shared heap object (`rc > 1`).
+local is_shared_heap(h: SimHeap, w: Word) -> bool {
+  if !word_is_heap_ptr(w) { false } else {
+    match sim_get_slot(h, w) { #some(sl) -> sl.rc > 1, #none -> false }
+  }
+}
+
+/// Iterative structural equality matching `zed_kernel::surface_eq` with shared-DAG memoization.
+word_surface_eq(h: SimHeap, lhs: Word, rhs: Word) -> bool {
+  def_w = Word(tag: 0, payload: 0);
+  empty_s: [(Word, Word, int)] = [];
+  loop {
+    initial stk: [(Word, Word, int)] = [(lhs, rhs, 0)];
+    initial seen: Utf8String ->? bool = Map();
+    initial .eq = true;
+    while stk.len > 0 && eq;
+    (rest, item) = stk.pop() else #empty -> (empty_s, (def_w, def_w, 0));
+    (a, b, mode) = item;
+    if a.tag == tag_f64() && b.tag == tag_f64() {
+      fa = f64_from_bits(a.payload);
+      fb = f64_from_bits(b.payload);
+      ca = canon_f64_from_bits(a.payload);
+      cb = canon_f64_from_bits(b.payload);
+      ok = if mode == 1 then ca.bits == cb.bits else if mode == 2 then fa == fb && ca.bits == cb.bits else fa
+        == fb;
+      if !ok {
+        eq' = false;
+      };
+      stk' = rest;
+    } else if word_is_scalar(a) && word_is_scalar(b) {
+      if !word_raw_eq(a, b) {
+        eq' = false;
+      };
+      stk' = rest;
+    } else {
+      pk = pair_key(a, b, mode);
+      if (is_shared_heap(h, a) || is_shared_heap(h, b)) && seen.contains(pk) {
+        stk' = rest;
+      } else {
+        seen' = if is_shared_heap(h, a) || is_shared_heap(h, b) then seen.set(pk, true) else seen;
+        (step_ok, next_stk) = compound_eq_step(h, a, b, mode, rest);
+        if !step_ok {
+          eq' = false;
+        };
+        stk' = next_stk;
+      };
+    };
+  }.eq
+}
+
+/// Pushes child equality tasks for matching heap objects `(a, b)`.
+local compound_eq_step(h: SimHeap, a: Word, b: Word, mode: int, stk: [(Word, Word, int)]) -> (
+  bool,
+  [(Word, Word, int)],
+) {
+  match word_to_int_sim(h, a) {
+    #some(ia) -> match word_to_int_sim(h, b) {
+      #some(ib) -> (int_cmp(ia, ib) == #eq, stk),
+      #none -> (false, stk),
+    },
+    #none -> match word_to_rat_sim(h, a) {
+      #some(ra) -> match word_to_rat_sim(h, b) {
+        #some(rb) -> (rat_cmp(ra, rb) == #eq, stk),
+        #none -> (false, stk),
+      },
+      #none -> compound_obj_eq_step(h, a, b, mode, stk),
+    },
+  }
+}
+
+/// Compares non-numeric heap container objects `(a, b)`.
+local compound_obj_eq_step(h: SimHeap, a: Word, b: Word, mode: int, stk: [(Word, Word, int)]) -> (
+  bool,
+  [(Word, Word, int)],
+) {
+  match sim_get_slot(h, a) {
+    #none -> (false, stk),
+    #some(sa) -> match sim_get_slot(h, b) {
+      #none -> (false, stk),
+      #some(sb) -> match sa.obj {
+        #rope(xa) -> match sb.obj { #rope(xb) -> (xa == xb, stk), _ -> (false, stk) },
+        #bytes(xa) -> match sb.obj { #bytes(xb) -> (int_slice_eq(xa, xb), stk), _ -> (false, stk) },
+        #tuple(xa) -> match sb.obj { #tuple(xb) -> push_word_pairs(xa, xb, mode, stk), _ -> (false, stk) },
+        #array(xa) -> match sb.obj {
+          #array(xb) -> push_word_pairs(xa, xb, mode, stk),
+          #pvec(xb) -> push_word_pairs(xa, xb, mode, stk),
+          _ -> (false, stk),
+        },
+        #pvec(xa) -> match sb.obj {
+          #pvec(xb) -> push_word_pairs(xa, xb, mode, stk),
+          #array(xb) -> push_word_pairs(xa, xb, mode, stk),
+          _ -> (false, stk),
+        },
+        #pset(xa) -> match sb.obj {
+          #pset(xb) -> push_word_pairs(xa, xb, if mode == 1 then 1 else 2, stk),
+          _ -> (false, stk),
+        },
+        #record(fa) -> match sb.obj { #record(fb) -> push_field_pairs(fa, fb, mode, stk), _ -> (false, stk) },
+        #pmap(ea) -> match sb.obj { #pmap(eb) -> push_entry_pairs(ea, eb, mode, stk), _ -> (false, stk) },
+        #range(s1, e1, st1, fl1) -> match sb.obj {
+          #range(s2, e2, st2, fl2) -> (s1 == s2 && e1 == e2 && st1 == st2 && fl1 == fl2, stk),
+          _ -> (false, stk),
+        },
+        #intervalSet(ia) -> match sb.obj {
+          #intervalSet(ib) -> (iv_slice_eq(ia, ib), stk),
+          _ -> (false, stk),
+        },
+        #atomPayload(ia, pa) -> match sb.obj {
+          #atomPayload(ib, pb) -> if ia == ib then (true, stk.push((pa, pb, mode))) else (false, stk),
+          _ -> (false, stk),
+        },
+        _ -> (false, stk),
+      },
+    },
+  }
+}
+
+/// Checks equality of two `[int]` slices.
+local int_slice_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      if (a[i] else #outOfBounds -> 0) != (b[i] else #outOfBounds -> 1) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Checks equality of two `[SimInterval]` slices.
+local iv_slice_eq(a: [SimInterval], b: [SimInterval]) -> bool {
+  def_i = SimInterval(lo: 0, hi: 0);
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      ia = a[i] else #outOfBounds -> def_i;
+      ib = b[i] else #outOfBounds -> def_i;
+      if ia.lo != ib.lo || ia.hi != ib.hi {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Pushes pointwise word pairs onto [stk] if lengths match.
+local push_word_pairs(a: [Word], b: [Word], mode: int, stk: [(Word, Word, int)]) -> (
+  bool,
+  [(Word, Word, int)],
+) {
+  def_w = Word(tag: 0, payload: 0);
+  if a.len != b.len { (false, stk) } else {
+    next = loop i {
+      initial .s = stk;
+      while i < a.len;
+      s' = s.push((a[i] else #outOfBounds -> def_w, b[i] else #outOfBounds -> def_w, mode));
+    }.s;
+    (true, next)
+  }
+}
+
+/// Checks matching sorted field keys and pushes field value pairs onto [stk].
+local push_field_pairs(a: [SimField], b: [SimField], mode: int, stk: [(Word, Word, int)]) -> (
+  bool,
+  [(Word, Word, int)],
+) {
+  def_f = SimField(key: 0, value: Word(tag: 0, payload: 0));
+  if a.len != b.len { (false, stk) } else {
+    st = loop i {
+      initial .ok = true;
+      initial .s = stk;
+      while i < a.len && ok;
+      fa = a[i] else #outOfBounds -> def_f;
+      fb = b[i] else #outOfBounds -> def_f;
+      if fa.key != fb.key {
+        ok' = false;
+      } else {
+        s' = s.push((fa.value, fb.value, mode));
+      };
+    };
+    (st.ok, st.s)
+  }
+}
+
+/// Pushes `(key, key, 1)` and `(val, val, mode)` pairs for map entries.
+local push_entry_pairs(a: [SimEntry], b: [SimEntry], mode: int, stk: [(Word, Word, int)]) -> (
+  bool,
+  [(Word, Word, int)],
+) {
+  def_e = SimEntry(key: Word(tag: 0, payload: 0), value: Word(tag: 0, payload: 0));
+  if a.len != b.len { (false, stk) } else {
+    next = loop i {
+      initial .s = stk;
+      while i < a.len;
+      ea = a[i] else #outOfBounds -> def_e;
+      eb = b[i] else #outOfBounds -> def_e;
+      s' = s.push((ea.value, eb.value, mode)).push((ea.key, eb.key, 1));
+    }.s;
+    (true, next)
+  }
+}
+
+/// Ordering result: `#typeErr` (incomparable types), `#unordered` (`NaN`), or `#ord(Ord)`.
+type IeeeOrdRes = #typeErr | #unordered | #ord(Ord);
+
+/// Leaf comparison for scalars, exact `Int`/`Rat`, ropes, and raw bytes.
+local order_leaf_pair(h: SimHeap, a: Word, b: Word) -> #notLeaf | IeeeOrdRes {
+  if a.tag == tag_f64() && b.tag == tag_f64() {
+    fa = f64_from_bits(a.payload);
+    fb = f64_from_bits(b.payload);
+    if fa < fb then #ord(#lt) else if fa > fb then #ord(#gt) else if fa == fb then #ord(#eq) else #unordered
+  } else {
+    match word_as_bool(a) {
+      #none -> match word_to_int_sim(h, a) {
+        #some(ia) -> match word_to_int_sim(h, b) { #some(ib) -> #ord(int_cmp(ia, ib)), #none -> #notLeaf },
+        #none -> match word_to_rat_sim(h, a) {
+          #some(ra) -> match word_to_rat_sim(h, b) { #some(rb) -> #ord(rat_cmp(ra, rb)), #none -> #notLeaf },
+          #none -> order_rope_bytes_leaf(h, a, b),
+        },
+      },
+      ba -> match word_as_bool(b) {
+        #none -> #notLeaf,
+        bb -> #ord(ord_cmp_int(if ba then 1 else 0, if bb then 1 else 0)),
+      },
+    }
+  }
+}
+
+/// Compares matching `#rope` or `#bytes` leaf objects.
+local order_rope_bytes_leaf(h: SimHeap, a: Word, b: Word) -> #notLeaf | IeeeOrdRes {
+  match sim_get_slot(h, a) {
+    #none -> #notLeaf,
+    #some(sa) -> match sim_get_slot(h, b) {
+      #none -> #notLeaf,
+      #some(sb) -> match sa.obj {
+        #rope(xa) -> match sb.obj {
+          #rope(xb) -> #ord(if xa < xb then #lt else if xa > xb then #gt else #eq),
+          _ -> #notLeaf,
+        },
+        #bytes(xa) -> match sb.obj { #bytes(xb) -> #ord(cmp_int_slices(xa, xb)), _ -> #notLeaf },
+        _ -> #notLeaf,
+      },
+    },
+  }
+}
+
+/// Lexicographic ordering of byte arrays [a] and [b].
+local cmp_int_slices(a: [int], b: [int]) -> Ord {
+  n = if a.len < b.len then a.len else b.len;
+  st = loop i {
+    initial .ord: Ord = #eq;
+    while i < n && ord == #eq;
+    c = ord_cmp_int(a[i] else #outOfBounds -> 0, b[i] else #outOfBounds -> 0);
+    if c != #eq {
+      ord' = c;
+    };
+  };
+  if st.ord != #eq then st.ord else ord_cmp_int(a.len, b.len)
+}
+
+/// Iterative IEEE-754 relational ordering matching `zed_kernel::ieee_order`.
+word_ieee_order(h: SimHeap, lhs: Word, rhs: Word) -> IeeeOrdRes {
+  def_w = Word(tag: 0, payload: 0);
+  empty_s: [(Word, Word)] = [];
+  st = loop {
+    initial stk: [(Word, Word)] = [(lhs, rhs)];
+    initial .done = false;
+    initial .res: IeeeOrdRes = #ord(#eq);
+    while stk.len > 0 && !done;
+    (rest, pair) = stk.pop() else #empty -> (empty_s, (def_w, def_w));
+    (a, b) = pair;
+    match order_leaf_pair(h, a, b) {
+      #ord(o) -> {
+        if o != #eq {
+          done' = true;
+          res' = #ord(o);
+        };
+        stk' = rest;
+      },
+      #unordered -> {
+        done' = true;
+        res' = #unordered;
+        stk' = rest;
+      },
+      #typeErr -> {
+        done' = true;
+        res' = #typeErr;
+        stk' = rest;
+      },
+      #notLeaf -> match sim_get_slot(h, a) {
+        #some(sa) -> match sim_get_slot(h, b) {
+          #some(sb) -> match sa.obj {
+            #tuple(xs) -> match sb.obj {
+              #tuple(ys) -> if xs.len != ys.len {
+                done' = true;
+                res' = #typeErr;
+                stk' = rest;
+              } else {
+                stk' = loop i {
+                  initial .s = rest;
+                  while i < xs.len;
+                  idx = xs.len - 1 - i;
+                  s' = s.push((xs[idx] else #outOfBounds -> def_w, ys[idx] else #outOfBounds -> def_w));
+                }.s;
+              },
+              _ -> {
+                done' = true;
+                res' = #typeErr;
+                stk' = rest;
+              },
+            },
+            _ -> {
+              done' = true;
+              res' = #typeErr;
+              stk' = rest;
+            },
+          },
+          #none -> {
+            done' = true;
+            res' = #typeErr;
+            stk' = rest;
+          },
+        },
+        #none -> {
+          done' = true;
+          res' = #typeErr;
+          stk' = rest;
+        },
+      },
+    };
+  };
+  st.res
+}
+
+/// Evaluates relational opcode (`11`: `<`, `12`: `<=`, `13`: `>`, `14`: `>=`).
+eval_order_binary(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> Word {
+  match word_ieee_order(h, a, b) {
+    #typeErr -> word_atom(at.type_mismatch),
+    #unordered -> word_bool_rt(false),
+    #ord(o) -> word_bool_rt(
+      if op == 11 then o == #lt else if op == 12 then o == #lt || o == #eq else if op == 13 then o
+        == #gt else o == #gt || o == #eq,
+    ),
+  }
+}
+
+/// Formats any runtime [Word] into deterministic canonical string encoding exact identity.
+format_word_canonical(h: SimHeap, word: Word) -> Utf8String = format_word_canonical_impl(h, word);

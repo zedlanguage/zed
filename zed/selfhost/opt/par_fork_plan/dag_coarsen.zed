@@ -1,0 +1,325 @@
+//! Exact 256-bit bitset transitive reduction, quotient transfer retention, and DAG scheduling entry point.
+//!
+//! Mirrors: crates/zed-opt/src/par_fork_plan/dag_coarsen.rs (`build_reduced_chunk_dag` and
+//! `coarsen_and_schedule_dag`) in pure `SyntaxMode::DotAssign` Zed, pairing with
+//! `opt.par_fork_plan.dag_coarsen_types` and `opt.par_fork_plan.dag_heft`.
+//!
+//! ## Invariants
+//! - Uses 8x32-bit sign-bit-free ancestor bitsets (`256` chunks max) for $O(C + E_c)$ reduction.
+//! - Retains ALL direct quotient transfers with maximum `comm_cost_us` for communication-aware HEFT.
+//! - Verifies reduced multi-chunk DAGs with `validate_dag_acyclic_and_transitive_reduced`.
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{fill_ints, node_id, set_int};
+
+import ds.topo.{topo_sort};
+
+import opt.par_fork_plan.dag_coarsen_types.{
+  ChunkTransfer,
+  CoarsenedChunk,
+  CoarsenedDagSchedule,
+  DagTaskGraph,
+  build_and_topo_sort,
+  coarsen_chains_and_levels,
+  compress_chunks_to_cap,
+  compute_upward_levels,
+  empty_dag_task_edge,
+  empty_dag_task_node,
+  make_empty_int_lists,
+  push_nested_int,
+  sort_topo_by_b_level,
+};
+
+import opt.par_fork_plan.dag_heft.{choose_dag_fork_mode, compute_heft_lpt_schedule};
+
+import opt.par_fork_plan.types.{
+  ForkPlanError,
+  max_transitive_reduce_chunks,
+  min_tau_fork_us,
+  sat_add_u64,
+  wq_zero,
+};
+
+import zir.arr.{get_int, sort_ints};
+
+import zir.par_fork.{DagChunkEdge};
+
+import zir.par_fork_io_dag.{validate_dag_acyclic_and_transitive_reduced};
+
+/// Result of exact bitset transitive reduction paired with direct quotient data-transfer latencies.
+///
+/// ## Fields
+/// - [transfers]: Per-chunk outgoing `ChunkTransfer` lists sorted ascending by `dst`.
+/// - [edges]: Canonically sorted `(from_chunk, to_chunk)` `DagChunkEdge` array.
+struct ReducedChunkDag { transfers: [[ChunkTransfer]], edges: [DagChunkEdge] }
+
+/// Tests bit [b] (`0..<256`) inside row [row] of an 8-word-per-row flat bitset [bs].
+local bitset_get(bs: [int], row: int, b: int) -> bool {
+  word = b div 32;
+  shift = b mod 32;
+  if shift >= 0 && shift < 32 { bitAnd(get_int(bs, row * 8 + word, 0), shl(1, shift)) != 0 } else { false }
+}
+
+/// Sets bit [b] (`0..<256`) inside row [row] of an 8-word-per-row flat bitset [bs].
+local bitset_set(bs: [int], row: int, b: int) -> [int] {
+  word = b div 32;
+  shift = b mod 32;
+  if shift >= 0 && shift < 32 {
+    idx = row * 8 + word;
+    set_int(bs, idx, bitOr(get_int(bs, idx, 0), shl(1, shift)))
+  } else { bs }
+}
+
+/// Performs bitwise OR of row [src_row] of [src] into row [dst_row] of [dst] across all 8 words.
+local bitset_or_row(dst: [int], dst_row: int, src: [int], src_row: int) -> [int] = loop w {
+  initial .cur = dst;
+  while w < 8;
+  di = dst_row * 8 + w;
+  si = src_row * 8 + w;
+  cur' = set_int(cur, di, bitOr(get_int(cur, di, 0), get_int(src, si, 0)));
+}.cur;
+
+/// Concatenates two `DagChunkEdge` arrays preserving order.
+local concat_chunk_edges(a: [DagChunkEdge], b: [DagChunkEdge]) -> [DagChunkEdge] {
+  def_e = DagChunkEdge(from_chunk: 0, to_chunk: 0);
+  loop i {
+    initial .out = a;
+    while i < b.len;
+    out' = out.push(b[i] else #outOfBounds -> def_e);
+  }.out
+}
+
+/// Sorts [edges] ascending by `(from_chunk, to_chunk)` via iterative $O(m \log m)$ merge sort.
+local sort_chunk_edges(edges: [DagChunkEdge]) -> [DagChunkEdge] {
+  def_e = DagChunkEdge(from_chunk: 0, to_chunk: 0);
+  n = edges.len;
+  if n <= 1 { edges } else {
+    loop {
+      initial w = 1;
+      initial .cur = edges;
+      while w < n;
+      cur' = loop {
+        initial pos = 0;
+        initial .out: [DagChunkEdge] = [];
+        while pos < n;
+        mid = min(pos + w, n);
+        hi = min(pos + w * 2, n);
+        merged = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .m: [DagChunkEdge] = [];
+          while l < mid || r < hi;
+          el = cur[l] else #outOfBounds -> def_e;
+          er = cur[r] else #outOfBounds -> def_e;
+          le = el.from_chunk < er.from_chunk || el.from_chunk == er.from_chunk && el.to_chunk <= er.to_chunk;
+          if r >= hi || l < mid && le {
+            m' = m.push(el);
+            l' = l + 1;
+          } else {
+            m' = m.push(er);
+            r' = r + 1;
+          };
+        }.m;
+        out' = concat_chunk_edges(out, merged);
+        pos' = hi;
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Strips redundant transitive edges over chunk topological order [topo] via 256-bit ancestor bitsets.
+local strip_transitive_edges(c_count: int, preds: [[int]], topo: [int]) -> [DagChunkEdge] {
+  empty_row: [int] = [];
+  red = loop ti {
+    initial reach = fill_ints(c_count * 8, 0);
+    initial indir = fill_ints(c_count * 8, 0);
+    initial .red_edges: [DagChunkEdge] = [];
+    while ti < topo.len;
+    v = get_int(topo, ti, 0);
+    ps = preds[v] else #outOfBounds -> empty_row;
+    acc = loop pi {
+      initial .rc = reach;
+      initial .ind = indir;
+      while pi < ps.len;
+      u = get_int(ps, pi, 0);
+      ind' = bitset_or_row(ind, v, rc, u);
+      rc1 = bitset_set(rc, v, u);
+      rc' = bitset_or_row(rc1, v, rc1, u);
+    };
+    reach' = acc.rc;
+    indir' = acc.ind;
+    red_edges' = loop pi {
+      initial .es = red_edges;
+      while pi < ps.len;
+      u = get_int(ps, pi, 0);
+      if !bitset_get(acc.ind, v, u) {
+        es' = es.push(DagChunkEdge(from_chunk: u, to_chunk: v));
+      };
+    }.es;
+  }.red_edges;
+  sort_chunk_edges(red)
+}
+
+/// Builds direct quotient transfer map and strips transitive precedence edges in $O(C + E_c)$ time.
+///
+/// ## Params
+/// - [c_count]: Coarsened chunk count (`<= 256`).
+/// - [graph]: Original fine-grained `DagTaskGraph`.
+/// - [task_to_chunk]: Task-to-chunk mapping.
+///
+/// ## Returns
+/// [ReducedChunkDag] or `#invalidDagInput("coarsened chunk graph contains a cycle")`.
+local build_reduced_chunk_dag(c_count: int, graph: DagTaskGraph, task_to_chunk: [int]) -> ReducedChunkDag
+  | ForkPlanError {
+  built = loop i {
+    initial .edge_cost: Map(int, int) = Map();
+    initial .adj = make_empty_int_lists(c_count);
+    initial .preds = make_empty_int_lists(c_count);
+    while i < graph.edges.len;
+    e = graph.edges[i] else #outOfBounds -> empty_dag_task_edge();
+    cu = get_int(task_to_chunk, e.src, 0);
+    cv = get_int(task_to_chunk, e.dst, 0);
+    if cu != cv {
+      cost = (graph.tasks[e.src] else #outOfBounds -> empty_dag_task_node()).comm_cost_us;
+      key = cu * 256 + cv;
+      if edge_cost.contains(key) {
+        prev = edge_cost[key] else #notFound -> 0;
+        if cost > prev {
+          edge_cost' = edge_cost.set(key, cost);
+        };
+      } else {
+        edge_cost' = edge_cost.set(key, cost);
+        adj' = push_nested_int(adj, cu, cv);
+        preds' = push_nested_int(preds, cv, cu);
+      };
+    };
+  };
+  empty_row: [int] = [];
+  empty_all: [[int]] = [];
+  sorted_preds = loop i {
+    initial .ps = built.preds;
+    while i < c_count;
+    ps' = ps.set(i, sort_ints(ps[i] else #outOfBounds -> empty_row)) else #outOfBounds -> empty_all;
+  }.ps;
+  // Build sorted per-chunk outgoing transfers and CSR graph for min-heap Kahn order.
+  tr_and_gb = loop u {
+    initial .trs: [[ChunkTransfer]] = [];
+    initial .gb = digraph_builder_with_nodes(c_count);
+    while u < c_count;
+    dsts = sort_ints(built.adj[u] else #outOfBounds -> empty_row);
+    row_step = loop j {
+      initial .row: [ChunkTransfer] = [];
+      initial .cg = gb;
+      while j < dsts.len;
+      v = get_int(dsts, j, 0);
+      c = built.edge_cost[u * 256 + v] else #notFound -> 0;
+      row' = row.push(ChunkTransfer(dst: v, cost: c));
+      cg' = digraph_builder_add_edge(cg, node_id(u), node_id(v));
+    };
+    trs' = trs.push(row_step.row);
+    gb' = row_step.cg;
+  };
+  match topo_sort(digraph_builder_build(tr_and_gb.gb)) {
+    #cycle(_) -> #invalidDagInput("coarsened chunk graph contains a cycle"),
+    #ok(nodes) -> if nodes.len != c_count {
+      #invalidDagInput("coarsened chunk graph contains a cycle")
+    } else {
+      chunk_topo = loop i {
+        initial .out: [int] = [];
+        while i < nodes.len;
+        out' = out.push((nodes[i] else #outOfBounds -> node_id(0)).raw);
+      }.out;
+      ReducedChunkDag(
+        transfers: tr_and_gb.trs,
+        edges: strip_transitive_edges(c_count, sorted_preds, chunk_topo),
+      )
+    },
+  }
+}
+
+/// Packs small tasks in topological order prioritizing long remaining paths, computes minimal transitive
+/// reduction via 256-bit bitsets, and runs communication-aware HEFT/LPT scheduling.
+///
+/// ## Params
+/// - [graph]: Fine-grained `DagTaskGraph`.
+/// - [tau_fork_us]: Target fork threshold (`clamped >= 30 us`).
+/// - [worker_count]: Logical worker lane count (`clamped to 1..=c_count`).
+/// - [max_dag_chunks]: Hard chunk ceiling (`clamped to 1..=256`).
+///
+/// ## Returns
+/// `CoarsenedDagSchedule` or `#invalidDagInput(reason)`.
+coarsen_and_schedule_dag(
+  graph: DagTaskGraph,
+  tau_fork_us: int,
+  worker_count: int,
+  max_dag_chunks: int,
+) -> CoarsenedDagSchedule | ForkPlanError = if graph.tasks.len == 0 {
+  #invalidDagInput("empty DAG task graph")
+} else {
+  max_chunks = min(max(max_dag_chunks, 1), max_transitive_reduce_chunks());
+  thresh = max(tau_fork_us, min_tau_fork_us());
+  match build_and_topo_sort(graph.tasks.len, graph.edges) {
+    #invalidTarget(m) -> #invalidTarget(m),
+    #invalidZir(m) -> #invalidZir(m),
+    #invalidDagInput(m) -> #invalidDagInput(m),
+    ta -> {
+      b_level = compute_upward_levels(graph.tasks, ta.adj, ta.topo);
+      ranked_topo = sort_topo_by_b_level(ta.topo, b_level);
+      raw_cl = coarsen_chains_and_levels(graph.tasks, ta.adj, ta.preds, ranked_topo, thresh);
+      cl = if raw_cl.chunk_tasks.len > max_chunks {
+        compress_chunks_to_cap(graph.tasks, ranked_topo, max_chunks)
+      } else { raw_cl };
+      c_count = cl.chunk_tasks.len;
+      match build_reduced_chunk_dag(c_count, graph, cl.task_to_chunk) {
+        #invalidTarget(m) -> #invalidTarget(m),
+        #invalidZir(m) -> #invalidZir(m),
+        #invalidDagInput(m) -> #invalidDagInput(m),
+        red -> {
+          // Independently check transitive-reduction invariant on multi-chunk DAGs.
+          dag_ok = if c_count >= 2 {
+            match validate_dag_acyclic_and_transitive_reduced(0, c_count, red.edges) {
+              #err(_) -> false,
+              _ -> true,
+            }
+          } else { true };
+          if !dag_ok { #invalidDagInput("reduced chunk DAG failed transitive-reduction invariant") } else {
+            eff_workers = min(max(worker_count, 1), c_count);
+            heft = compute_heft_lpt_schedule(cl.chunk_quanta, red.transfers, eff_workers);
+            empty_row: [int] = [];
+            built = loop i {
+              initial .tot_w = 0;
+              initial .crit = 0;
+              initial .chs: [CoarsenedChunk] = [];
+              while i < c_count;
+              q = cl.chunk_quanta[i] else #outOfBounds -> wq_zero();
+              hr = get_int(heft.heft_rank, i, 0);
+              tot_w' = sat_add_u64(tot_w, q.work_ub_us);
+              crit' = max(crit, hr);
+              chs' = chs.push(
+                CoarsenedChunk(
+                  task_indices: cl.chunk_tasks[i] else #outOfBounds -> empty_row,
+                  quantum: q,
+                  heft_rank: hr,
+                  lpt_rank: get_int(heft.lpt_rank, i, 0),
+                  heft_lane: get_int(heft.heft_lane, i, 0),
+                  est_finish_us: get_int(heft.est_finish, i, 0),
+                ),
+              );
+            };
+            fm = choose_dag_fork_mode(built.chs, built.tot_w, built.crit, thresh);
+            CoarsenedDagSchedule(
+              chunks: built.chs,
+              edges: red.edges,
+              task_to_chunk: cl.task_to_chunk,
+              fork_mode: fm,
+              total_work_us: built.tot_w,
+              critical_path_us: built.crit,
+            )
+          }
+        },
+      }
+    },
+  }
+};

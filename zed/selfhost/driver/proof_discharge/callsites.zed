@@ -1,0 +1,199 @@
+//! Relational linear `@require(...)` admission and call-site / first-class escape verification.
+//!
+//! Mirrors: crates/zed-driver/src/proof_discharge/callsites.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{diag_error};
+
+import driver.proof_discharge.linear_ast.{LinAstArena, ast_conj_to_linear_rows};
+
+import driver.proof_discharge.solver.{ParamIntDomain, build_param_domain_rows, subst_lin_ast};
+
+import span.types.{Span};
+
+import verify.linear.{LinearProblem};
+
+import zir.arr.{get_int};
+
+/// Admitted callable carrying one or more relational linear `@require` predicates.
+///
+/// ## Fields
+/// - [def_id]: Callable definition ID.
+/// - [name]: Callable display name.
+/// - [param_syms]: Formal parameter symbol IDs in positional order.
+/// - [relational_requires]: Pairs `(span, predicate_node_id)` of admitted `@require`s.
+struct RelationalCallee {
+  def_id: int,
+  name: Utf8String,
+  param_syms: [int],
+  relational_requires: [(Span, int)],
+}
+
+/// Summary of Phase-1 relational `@require` admission across a compilation unit.
+///
+/// ## Fields
+/// - [callees]: Map `def_id -> RelationalCallee`.
+/// - [admitted_spans]: Spans of admitted relational `@require` annotations.
+/// - [rejected_defs]: Set of callable `def_id`s whose `@require` admission failed.
+struct RelationalAdmission {
+  callees: Map(int, RelationalCallee),
+  admitted_spans: [Span],
+  rejected_defs: Set(int),
+}
+
+/// Creates an empty [RelationalAdmission].
+///
+/// ## Returns
+/// Empty [RelationalAdmission].
+relational_admission_new() -> RelationalAdmission = RelationalAdmission(
+  callees: Map(),
+  admitted_spans: [],
+  rejected_defs: Set(),
+);
+
+/// Verifies whether an integer witness [assignment] satisfies every premise in [problem].
+///
+/// Mirrors `zed_verify::verify_integer_assignment` for exact relational `@require` satisfiability admission.
+///
+/// ## Params
+/// - [problem]: Linear constraint store.
+/// - [assignment]: Candidate integer assignment indexed by variable ID.
+///
+/// ## Returns
+/// `true` iff `assignment.len == problem.domains.len` and every premise holds.
+verify_integer_assignment_linear(problem: LinearProblem, assignment: [int]) -> bool {
+  if assignment.len != problem.domains.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < problem.premises.len && ok;
+      ok' = match problem.premises[i] {
+        #outOfBounds -> false,
+        row -> {
+          lhs = loop j {
+            initial .acc = 0;
+            while j < row.terms.len;
+            acc' = match row.terms[j] {
+              #outOfBounds -> acc,
+              t -> acc + t.coeff * get_int(assignment, t.var, 0),
+            };
+          }.acc;
+          lhs <= row.bound
+        },
+      };
+    }.ok
+  }
+}
+
+/// Checks whether a candidate relational `@require` set is linear, mentions a variable, and has a valid
+/// satisfying integer [witness_assignment].
+///
+/// ## Params
+/// - [arena]: Linear AST arena.
+/// - [def_id]: Callable `DefId`.
+/// - [name]: Callable name.
+/// - [params]: Integer parameter domains.
+/// - [reqs]: Pairs `(span, predicate_node_id)` of residual `@require`s.
+/// - [witness_assignment]: Candidate satisfying integer assignment.
+///
+/// ## Returns
+/// `#some(RelationalCallee)` when admitted, or `#none` when unsatisfiable or non-linear.
+admit_relational_callee(
+  arena: LinAstArena,
+  def_id: int,
+  name: Utf8String,
+  params: [ParamIntDomain],
+  reqs: [(Span, int)],
+  witness_assignment: [int],
+) -> #none | #some(RelationalCallee) {
+  if params.len == 0 || reqs.len == 0 { #none } else {
+    (var_idx, domains, dom_rows) = build_param_domain_rows(params);
+    st = loop i {
+      initial .rows = dom_rows;
+      initial .ok = true;
+      while i < reqs.len && ok;
+      (nr, nok) = match reqs[i] {
+        #outOfBounds -> (rows, false),
+        pair -> {
+          (_, pid) = pair;
+          match ast_conj_to_linear_rows(arena, pid, var_idx) {
+            #none -> (rows, false),
+            #some(rp) -> {
+              (rs, used) = rp;
+              if used then (rows.concat(rs), true) else (rows, false)
+            },
+          }
+        },
+      };
+      rows' = nr;
+      ok' = nok;
+    };
+    if !st.ok { #none } else {
+      prob = LinearProblem(domains:, premises: st.rows, goal: #none);
+      if !verify_integer_assignment_linear(prob, witness_assignment) { #none } else {
+        param_syms = loop i {
+          initial .ps: [int] = [];
+          while i < params.len;
+          ps' = match params[i] { #outOfBounds -> ps, p -> ps.push(p.sym_id) };
+        }.ps;
+        #some(RelationalCallee(def_id:, name:, param_syms:, relational_requires: reqs))
+      }
+    }
+  }
+}
+
+/// Instantiates a relational callee's `@require` predicates at a call site with positional argument node IDs.
+///
+/// ## Params
+/// - [arena]: Linear AST arena.
+/// - [callee]: Admitted [RelationalCallee].
+/// - [arg_nodes]: Positional argument expression node IDs matching `callee.param_syms`.
+///
+/// ## Returns
+/// `#some((updated_arena, instantiated_node_ids))` or `#none` on arity mismatch.
+instantiate_callsite_requires(arena: LinAstArena, callee: RelationalCallee, arg_nodes: [int]) -> #none
+  | #some((LinAstArena, [int])) {
+  if arg_nodes.len != callee.param_syms.len { #none } else {
+    subst = loop i {
+      initial .m: Map(int, int) = Map();
+      while i < callee.param_syms.len;
+      m' = m.set(get_int(callee.param_syms, i, -1), get_int(arg_nodes, i, -1));
+    }.m;
+    st = loop i {
+      initial .a = arena;
+      initial .out: [int] = [];
+      while i < callee.relational_requires.len;
+      (na, no) = match callee.relational_requires[i] {
+        #outOfBounds -> (a, out),
+        pair -> {
+          (_, req_id) = pair;
+          (a1, inst_id) = subst_lin_ast(a, req_id, subst);
+          (a1, out.push(inst_id))
+        },
+      };
+      a' = na;
+      out' = no;
+    };
+    #some((st.a, st.out))
+  }
+}
+
+/// Emits `E_OBLIGATION_UNPROVED` when a callable with relational `@require` escapes as a first-class value.
+///
+/// ## Params
+/// - [callee]: Escaped [RelationalCallee].
+/// - [sp]: Source [Span] of the escaping identifier reference.
+/// - [bag]: Active [DiagBag].
+///
+/// ## Returns
+/// Updated [DiagBag].
+report_first_class_escape(callee: RelationalCallee, sp: Span, bag: DiagBag) -> DiagBag = diag_bag_push(
+  bag,
+  diag_error(
+    "E_OBLIGATION_UNPROVED",
+    sp,
+    "callable `"
+      ++ callee.name
+      ++ "` with relational `@require` cannot escape as an unverified first-class value",
+  ),
+);

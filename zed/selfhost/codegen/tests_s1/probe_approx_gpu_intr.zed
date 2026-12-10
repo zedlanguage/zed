@@ -1,0 +1,196 @@
+//! Pure-Zed differential probes for `approx_math/*`, `gpu/*`, and `intrinsics*`.
+
+import codegen.approx_math.{
+  approx_bilinear_compile_and_emit,
+  approx_exec_bilinear_i64_or_f64,
+  approx_newton_eval_batch,
+  approx_plan_and_inspect_remez,
+  approx_pwl_eval_batch,
+  approx_reference_smoke,
+};
+
+import codegen.approx_math.plan.{plan_bilinear_kernel, select_newton_plan, select_remez_plan};
+
+import codegen.approx_math.types.{ApproxDomain, RemezSpec};
+
+import codegen.atom_table.{atom_table_default};
+
+import codegen.gpu.{cuda_compiler_choice, gpu_tool_args, lower_gpu_program, validate_cuda_arch};
+
+import codegen.gpu.schedule.{GpuFunction, GpuProgram};
+
+import codegen.intrinsics.{build_x86_isa_flags, effective_intrinsic_lowering, target_intrinsic_lowering};
+
+import codegen.intrinsics_emit.{
+  intrinsics_emit_summary,
+  plan_target_has_intrinsic_clif,
+  scalar_op_clif_opcode,
+  scalar_op_from_id,
+};
+
+import codegen.s1_core.bytes_util.{bytes_to_hex};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import zir.intrinsics.{cpu_feat_avx2, cpu_feat_dit_doit, cpu_feat_popcnt, cpu_feat_x86_v3, intrinsic_all};
+
+import zir.intrinsics_tiers.{CpuTierSpec};
+
+import zir.ir.{zir_module_new};
+
+/// Plans a Remez `exp` kernel on `[-0.25, 0.25]` and returns `"<degree>:<elide>:<64-hex>"`.
+probe_approx_remez_exp_digest() -> Utf8String {
+  spec = RemezSpec(
+    func: #exp,
+    float_kind: #f64,
+    domain: ApproxDomain(lo: -0.25, hi: 0.25),
+    budget: #abs(1.0e-6),
+    scheme: #horner,
+  );
+  match select_remez_plan("k_exp", spec, #x86_64Avx2, false) {
+    #err(_) -> "err",
+    #ok(plan) -> match plan.op {
+      #remezPoly(d) -> fmt_int(d.degree)
+        ++ ":"
+        ++ (if d.elide_range_reduction then "1" else "0")
+        ++ ":"
+        ++ bytes_to_hex(plan.plan_digest),
+      _ -> "bad",
+    },
+  }
+}
+
+/// Plans a Newton `Rcp` kernel and returns `"<iters>:<64-hex-digest>"`.
+probe_approx_newton_rcp_digest() -> Utf8String {
+  match select_newton_plan("k_rcp", #rcp, #f64, #rel(1.0e-5), #x86_64Avx2, false) {
+    #err(_) -> "err",
+    #ok(plan) -> match plan.op {
+      #newtonRefine(d) -> {
+        it = match d.strategy { #refined(k) -> k, #exactIeeeFallback -> -1 };
+        fmt_int(it) ++ ":" ++ bytes_to_hex(plan.plan_digest)
+      },
+      _ -> "bad",
+    },
+  }
+}
+
+/// Plans an exact `i64` bilinear kernel (`StrassenWinograd2x2I64`) and returns its 64-hex digest.
+probe_approx_bilinear_digest() -> Utf8String {
+  match plan_bilinear_kernel("k_strassen", #strassenWinograd2x2I64, #x86_64Avx2, false, false) {
+    #err(_) -> "err",
+    #ok(plan) -> bytes_to_hex(plan.plan_digest),
+  }
+}
+
+/// Sub-probe exercising `gpu` scheduling/lowering and `intrinsics` manifest/dispatch.
+local probe_gpu_and_intrinsics_part() -> (int, int, int, int, Utf8String) {
+  gprog = GpuProgram(
+    entry: 0,
+    functions: [
+      GpuFunction(
+        params: [0],
+        slots: 4,
+        ops: [#copy(1, #word(2, 42)), #eval(2, "add", [#reg(0), #reg(1)]), #ret(2)],
+      ),
+    ],
+  );
+  gpu_ok = match lower_gpu_program(gprog, atom_table_default(), #spirv, [1, 2], [1, 2]) {
+    #ok(src) -> if src.byte_len > 50 then 1 else 0,
+    #err(_) -> 0,
+  };
+  _ = cuda_compiler_choice("", false);
+  _ = match validate_cuda_arch("sm_90") { #ok -> 1, #err(_) -> 0 };
+  _ = match gpu_tool_args(#cuda, "sm_86") { #ok(_) -> 1, #err(_) -> 0 };
+  all_ids = intrinsic_all();
+  nat_v3 = loop i {
+    initial .cnt = 0;
+    while i < all_ids.len;
+    id = all_ids[i] else #outOfBounds -> #bitPopcount;
+    cnt' = match target_intrinsic_lowering(#x86_64, cpu_feat_x86_v3(), id) {
+      #nativeInst(_) -> cnt + 1,
+      #fallbackToZedBody -> cnt,
+    };
+  }.cnt;
+  tier_dit = CpuTierSpec(
+    name: "x86_v3",
+    arch: #x86_64,
+    req_mask: bitOr(cpu_feat_x86_v3(), cpu_feat_dit_doit()),
+    vector_width_bits: 256,
+    ct_dit_active: true,
+  );
+  cs_sqrt = match effective_intrinsic_lowering(#x86_64, tier_dit, #mathSqrt, true) {
+    #fallbackToZedBody -> 1,
+    #nativeInst(_) -> 0,
+  };
+  cs_pop = match effective_intrinsic_lowering(#x86_64, tier_dit, #bitPopcount, true) {
+    #nativeInst(info) -> if info.clif_mnemonic == "popcnt" then 1 else 0,
+    #fallbackToZedBody -> 0,
+  };
+  flags = build_x86_isa_flags(#speed, false, bitOr(cpu_feat_popcnt(), cpu_feat_avx2()));
+  s_can, s_dp, s_dc, s_lv = intrinsics_emit_summary(zir_module_new(), 0, flags, cpu_feat_x86_v3());
+  _ = (s_can, match s_dp { #none -> 0, _ -> 1 }, match s_dc { #none -> 0, _ -> 1 }, s_lv.len);
+  _ = plan_target_has_intrinsic_clif(#x86_64, #bitPopcount);
+  op_s = match scalar_op_from_id(#mathFma) { #none -> "", op -> scalar_op_clif_opcode(op) };
+  (gpu_ok, nat_v3, cs_sqrt, cs_pop, op_s)
+}
+
+/// Exercises all `approx_math` codegen/exec paths, `gpu` scheduler/lowering, and `intrinsics` manifest.
+probe_approx_gpu_intrinsics_all() -> Utf8String {
+  spec = RemezSpec(
+    func: #sin,
+    float_kind: #f64,
+    domain: ApproxDomain(lo: -0.5, hi: 0.5),
+    budget: #abs(1.0e-5),
+    scheme: #estrin,
+  );
+  rm_ok = match approx_plan_and_inspect_remez("k_sin", spec, #x86_64Avx2, true) {
+    #ok((_, insp)) -> if insp.uses_simd_types && insp.has_unaligned_vec_mem && !insp.has_trusted_vec_mem {
+      1
+    } else { 0 },
+    #err(_) -> 0,
+  };
+  pwl_ok = match approx_pwl_eval_batch(
+    "k_pwl",
+    #tanh,
+    #f64,
+    ApproxDomain(lo: -1.0, hi: 1.0),
+    #abs(1.0e-2),
+    #x86_64Avx2,
+    [0.0, 0.5],
+  ) {
+    #ok(ys) -> ys.len,
+    #err(_) -> 0,
+  };
+  nw_ok = match approx_newton_eval_batch("k_sq", #sqrt, #f64, #rel(1.0e-4), #x86_64Avx2, [4.0, 9.0]) {
+    #ok(ys) -> ys.len,
+    #err(_) -> 0,
+  };
+  bi_ok = match approx_bilinear_compile_and_emit("k_gc", #gaussComplexI64, #x86_64Avx2, false, #speed) {
+    #ok((k, obj)) -> match approx_exec_bilinear_i64_or_f64(k, [1, 2], [3, 4], [], []) {
+      #ok(n) -> if obj.len > 0 && n == 2 then 1 else 0,
+      #err(_) -> 0,
+    },
+    #err(_) -> 0,
+  };
+  ref_ok = if approx_reference_smoke() then 1 else 0;
+  gpu_ok, nat_v3, cs_sqrt, cs_pop, op_s = probe_gpu_and_intrinsics_part();
+  fmt_int(rm_ok)
+    ++ ":"
+    ++ fmt_int(pwl_ok)
+    ++ ":"
+    ++ fmt_int(nw_ok)
+    ++ ":"
+    ++ fmt_int(bi_ok)
+    ++ ":"
+    ++ fmt_int(ref_ok)
+    ++ ":"
+    ++ fmt_int(gpu_ok)
+    ++ ":"
+    ++ fmt_int(nat_v3)
+    ++ ":"
+    ++ fmt_int(cs_sqrt)
+    ++ ":"
+    ++ fmt_int(cs_pop)
+    ++ ":"
+    ++ op_s
+}

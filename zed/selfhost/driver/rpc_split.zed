@@ -1,0 +1,120 @@
+//! End-to-end auto-split client/server RPC codegen, wire framing, sanitization, and Corpus `#30` transport.
+//!
+//! Mirrors: crates/zed-driver/src/rpc_split.rs (`R7-03b/rpc-split`), unifying all 8 `rpc_split.*` submodules.
+
+import driver.rpc_split.bus.{RpcBusStats, RpcLoopbackBus, rpc_bus_new};
+
+import driver.rpc_split.codegen.{
+  emit_corpus_30_monolithic_zed,
+  emit_corpus_30_split_zed,
+  escape_zed_string_lit,
+  sanitize_ident,
+};
+
+import driver.rpc_split.corpus30.{
+  Corpus30ExecutionReport,
+  corpus_30_route_id,
+  open_corpus_30_price_store,
+  run_corpus_30_monolithic,
+  run_corpus_30_split,
+};
+
+import driver.rpc_split.frame.{
+  RpcFrameKind,
+  RpcWireFrame,
+  decode_wire_frame,
+  decode_wire_frame_bounded,
+  encode_wire_frame,
+  max_rpc_wire_frame_bytes,
+  rpc_wire_header_bytes,
+  rpc_wire_version,
+};
+
+import driver.rpc_split.plan.{build_corpus_30_split_plan, build_rpc_split_plan};
+
+import driver.rpc_split.sanitize.{
+  RpcParsedDoc,
+  RpcSanitizePolicy,
+  RpcSanitizedRequest,
+  rpc_sanitize_policy_default,
+  sanitize_inbound_frame,
+};
+
+import driver.rpc_split.types.{
+  ClientStubArtifact,
+  CompiledRouteCodec,
+  RpcRouteBinding,
+  RpcSplitError,
+  RpcSplitPlan,
+  RpcSplitRequest,
+  RpcStorePin,
+  RpcTaintLabel,
+  RpcWireCodecMode,
+  RpcWireSchemaDigest,
+  ServerDispatchArtifact,
+  rpc_plan_verify_wire_schema,
+  rpc_wire_digest_zero,
+};
+
+import driver.rpc_split.validate.{has_forbidden_wire_lit_chars, is_allowed_client_capability};
+
+import hash.hasher.{hasher_hash_str};
+
+/// Runs a compact self-check exercising planning, wire framing, sanitization, and Corpus `#30` equivalence.
+///
+/// ## Returns
+/// `1` when monolithic and auto-split Corpus `#30` agree bit-for-bit, `0` otherwise.
+rpc_split_self_check() -> int {
+  hd = hasher_hash_str(#cert, "c30.hs");
+  pd = hasher_hash_str(#cert, "c30.plan");
+  gd = hasher_hash_str(#cert, "c30.gram");
+  match build_corpus_30_split_plan(42, hd, pd, gd) {
+    #err(_) -> 0,
+    #ok(plan) -> {
+      inp = "get apple\nbuy pear 4\nget kiwi\nbuy plum 10\nbad\n";
+      r_mono = run_corpus_30_monolithic(open_corpus_30_price_store(), inp);
+      r_split = run_corpus_30_split(plan, open_corpus_30_price_store(), inp);
+      eq_ok = match r_mono {
+        #err(_) -> false,
+        #ok(pm) -> match r_split {
+          #err(_) -> false,
+          #ok(ps) -> {
+            (_, om) = pm;
+            (_, rep) = ps;
+            om == rep.output && rep.rpc_requests == 4 && rep.local_syntax_errors == 1
+          },
+        },
+      };
+      frame = RpcWireFrame(
+        kind: #rfRequest,
+        nonce: 1,
+        schema_digest: plan.wire_schema_digest,
+        route_id: corpus_30_route_id(),
+        payload: [103, 101, 116, 32, 97],
+      );
+      f_ok = match encode_wire_frame(frame) {
+        #err(_) -> false,
+        #ok(bs) -> match decode_wire_frame(bs) {
+          #err(_) -> false,
+          #ok(dec) -> dec.nonce == 1 && dec.route_id == "api.answer" && dec.payload.len == 5,
+        },
+      };
+      meta_ok = sanitize_ident("api.Answer") == "api_answer"
+        && is_allowed_client_capability("port:stdin")
+        && !is_allowed_client_capability("store:prices")
+        && !has_forbidden_wire_lit_chars("ok_route")
+        && escape_zed_string_lit("a\"b").byte_len == 4
+        && rpc_wire_version() == 2
+        && rpc_wire_header_bytes() == 52
+        && max_rpc_wire_frame_bytes() == 16777216
+        && emit_corpus_30_monolithic_zed().byte_len > 0
+        && emit_corpus_30_split_zed(plan).byte_len > 0;
+      _ = (
+        rpc_bus_new(plan),
+        rpc_wire_digest_zero(),
+        rpc_plan_verify_wire_schema(plan, plan.wire_schema_digest),
+      );
+      if eq_ok && f_ok && meta_ok then 1 else 0
+    },
+  }
+}

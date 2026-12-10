@@ -1,0 +1,42 @@
+//! Native 128-bit SIMD 1.6-bit `Base3FivePerByte` (`#t1_58`) ternary dot product CLIF IR builder.
+//!
+//! Mirrors: crates/zed-codegen/src/quant_simd/ir_lut_base3.rs
+
+import codegen.quant_simd.ir_bits_i8.{emit_i8x16_dot_step, init_quant_sig};
+
+import codegen.quant_simd.ir_lut.{build_quant_lut_dot_ir};
+
+import codegen.quant_simd.types.{TernaryPack};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk};
+
+/// Computes the 16-byte `swizzle` interleave mask for 80-trit phase `(chunk, phase)`.
+base3_interleave_mask(chunk: int, phase: int) -> [int] {
+  loop j {
+    initial .m: [int] = [];
+    while j < 16;
+    g = chunk * 16 + j;
+    m' = m.push(if g mod 5 == phase then g div 5 else 255);
+  }.m
+}
+
+/// Emits native 128-bit SIMD `#t1_58` ternary dot product (`TwoBit` or zero-`idiv` `Base3FivePerByte`).
+build_t1_58_dot_ir(symbol: Utf8String, pack: TernaryPack) -> ClifFunc {
+  if pack == #twoBit { build_quant_lut_dot_ir(symbol, #t158Pair) } else {
+    f0 = clif_emit(init_quant_sig(symbol), "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):");
+    (f1, vhdr) = clif_fresh_blk(f0);
+    (f2, thdr) = clif_fresh_blk(f1);
+    f3 = clif_emit(f2, "  ; base3 80-trit unpack via (x * 171) >> 9 + swizzle.i8x16 (zero idiv)");
+    f4 = clif_emit(f3, "  jump " ++ vhdr ++ "(0, 0, 0)");
+    f5 = clif_emit(f4, vhdr ++ "(bi: i64, ei: i64, acc: i64):");
+    f6 = clif_emit(f5, "  w_vec = load.i8x16 notrap v0+bi");
+    f7 = clif_emit(f6, "  q_lo = ushr.i16x8 (imul (uwiden_low w_vec), 171), 9");
+    f8 = clif_emit(f7, "  r_bytes = snarrow (isub (uwiden_low w_vec), (imul q_lo, 3)), q_lo");
+    f9 = clif_emit(f8, "  trits = swizzle.i8x16 lut_trit, r_bytes");
+    f10 = clif_emit(f9, "  a0 = load.i8x16 notrap v1+ei");
+    (f11, dot_v) = emit_i8x16_dot_step(f10, #signedSigned, "trits", "a0", "splat.i32x4 0");
+    f12 = clif_emit(f11, "  jump " ++ thdr ++ "(bi, ei, iadd acc, hsum(" ++ dot_v ++ "))");
+    f13 = clif_emit(f12, thdr ++ "(tb: i64, te: i64, sum: i64):");
+    clif_emit(f13, "  return sum")
+  }
+}

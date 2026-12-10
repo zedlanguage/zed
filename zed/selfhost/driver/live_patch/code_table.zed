@@ -1,0 +1,361 @@
+//! Indirect `LiveCodeTable` and W^X epoch-reclaimed code pages (`design/05-08 §2.1`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/code_table.rs 1-to-1 in pure `DotAssign` Zed.
+
+import driver.live_patch.digest.{compute_code_page_digest};
+
+import driver.live_patch.types.{
+  CodeTier,
+  Epoch,
+  FnSlotId,
+  HandleId,
+  LivePatchCap,
+  LivePatchError,
+  live_patch_cap_contains,
+};
+
+import driver.s2_core.types.{PortCaps, port_caps_is_deny_all};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import resolve.deps.sort.{sort_dedup_ints};
+
+import zir.arr.{get_int};
+
+/// Immutable sealed RX code page descriptor (`WxCodePage`; never mutated in place).
+struct WxCodePage {
+  slot: FnSlotId,
+  version: int,
+  published_epoch: Epoch,
+  code_digest: Digest,
+  code_bytes: int,
+  sealed_rx: bool,
+}
+
+/// Compiles and seals a fresh immutable RX [WxCodePage] from verified ZIR metadata.
+wx_code_page_seal(
+  slot: FnSlotId,
+  version: int,
+  epoch: Epoch,
+  alpha_hash: Digest,
+  code_bytes: int,
+) -> WxCodePage = WxCodePage(
+  slot:,
+  version:,
+  published_epoch: epoch,
+  code_digest: compute_code_page_digest(slot, version, alpha_hash),
+  code_bytes: if code_bytes < 16 then 16 else code_bytes,
+  sealed_rx: true,
+);
+
+/// Input specification describing one candidate function definition or edit.
+struct FnPatchSpec {
+  name: Utf8String,
+  sig_hash: Digest,
+  alpha_hash: Digest,
+  verified_zir_digest: Digest,
+  tier: CodeTier,
+  required_caps: PortCaps,
+  reads_external: bool,
+  writes_external: bool,
+  code_bytes: int,
+  callees: [FnSlotId],
+}
+
+/// Atomic versioned entry backing a stable logical [FnSlotId].
+struct LiveFnSlot {
+  slot: FnSlotId,
+  name: Utf8String,
+  version: int,
+  sig_hash: Digest,
+  alpha_hash: Digest,
+  tier: CodeTier,
+  zir_digest: Digest,
+  code_page: WxCodePage | #none,
+  epoch: Epoch,
+  tombstoned: bool,
+  required_caps: PortCaps,
+  reads_external: bool,
+  writes_external: bool,
+  callees: [FnSlotId],
+  callers: Set(int),
+  dependent_specializations: Set(int),
+  dependent_retained_ports: Set(int),
+}
+
+/// Retired code page waiting for all epochs `<= retired_at` to drain.
+struct RetiredPage { retired_at: Epoch, page: WxCodePage }
+
+/// Indirect slot table managing versioned functions, reverse dependencies, and QSBR code reclamation.
+struct LiveCodeTable {
+  next_slot_id: int,
+  current_epoch: Epoch,
+  slots: Map(int, LiveFnSlot),
+  by_name: Map(Utf8String, int),
+  pinned_epochs: Map(int, int),
+  retired_pages: [RetiredPage],
+}
+
+/// Creates an empty [LiveCodeTable].
+live_code_table_new() -> LiveCodeTable = LiveCodeTable(
+  next_slot_id: 0,
+  current_epoch: 0,
+  slots: Map(),
+  by_name: Map(),
+  pinned_epochs: Map(),
+  retired_pages: [],
+);
+
+/// Validates splice authority, non-empty capability declaration on effectful specs, grant containment, and
+/// non-zero verified ZIR digest (`design/05-08` Rule 3.2).
+verify_patch_authority(cap: LivePatchCap, spec: FnPatchSpec) -> #ok | #err(LivePatchError) {
+  if !cap.allow_splice {
+    #err(#lpCapabilityDenied("splice authority missing for `" ++ spec.name ++ "`"))
+  } else if (spec.reads_external || spec.writes_external) && port_caps_is_deny_all(spec.required_caps) {
+    #err(
+      #lpCapabilityDenied(
+        "function `" ++ spec.name ++ "` declares external port effects without required_caps",
+      ),
+    )
+  } else if !live_patch_cap_contains(cap, spec.required_caps) {
+    #err(#lpCapabilityDenied("function `" ++ spec.name ++ "` requires caps beyond capability grant"))
+  } else if digest_eq(spec.verified_zir_digest, digest_zero()) {
+    #err(#lpInvalidZir(spec.name, "unverified zero ZIR digest rejected"))
+  } else { #ok }
+}
+
+/// Builds a [WxCodePage] when [spec] targets `#nativeCodePage`, or `#none` for `#interpretedZir`.
+make_tier_page(slot: FnSlotId, version: int, epoch: Epoch, spec: FnPatchSpec) -> WxCodePage
+  | #none = match spec.tier {
+  #interpretedZir -> #none,
+  #nativeCodePage -> wx_code_page_seal(slot, version, epoch, spec.alpha_hash, spec.code_bytes),
+};
+
+/// Resolves a dynamic call target in [tbl], failing closed on removed slots (`#lpFunctionRemoved`).
+code_table_resolve_callable(tbl: LiveCodeTable, slot: FnSlotId) -> #ok(LiveFnSlot)
+  | #err(LivePatchError) = match tbl.slots.get(slot) {
+  #notFound -> #err(#lpUnknownSlot(slot)),
+  entry -> if entry.tombstoned then #err(#lpFunctionRemoved(slot)) else #ok(entry),
+};
+
+/// Fast `O(1)` Checkpoint-1 check: returns `true` iff `alpha_hash` and `sig_hash` are unchanged.
+code_table_is_alpha_cutoff_o1(
+  tbl: LiveCodeTable,
+  slot: FnSlotId,
+  sig_hash: Digest,
+  alpha_hash: Digest,
+) -> bool = match tbl.slots.get(slot) {
+  #notFound -> false,
+  cur -> !cur.tombstoned && digest_eq(cur.sig_hash, sig_hash) && digest_eq(cur.alpha_hash, alpha_hash),
+};
+
+/// Pins [epoch] for an in-flight call frame or deferred Tier-3 activation.
+code_table_pin_epoch(tbl: LiveCodeTable, epoch: Epoch) -> LiveCodeTable {
+  cnt = tbl.pinned_epochs.get(epoch) else #notFound -> 0;
+  tbl with { pinned_epochs = tbl.pinned_epochs.set(epoch, cnt + 1) }
+}
+
+/// Reclaims every retired [WxCodePage] strictly older than the minimum pinned epoch.
+code_table_drain_retired(tbl: LiveCodeTable) -> (LiveCodeTable, int) {
+  pkeys = tbl.pinned_epochs.keys();
+  has_pin = pkeys.len > 0;
+  min_pin = loop i {
+    initial .mp = get_int(pkeys, 0, 0);
+    while i < pkeys.len;
+    k = get_int(pkeys, i, 0);
+    if k < mp {
+      mp' = k;
+    };
+  }.mp;
+  kept = loop i {
+    initial .out: [RetiredPage] = [];
+    while i < tbl.retired_pages.len;
+    out' = match tbl.retired_pages[i] {
+      #outOfBounds -> out,
+      rp -> if has_pin && rp.retired_at >= min_pin then out.push(rp) else out,
+    };
+  }.out;
+  reclaimed = tbl.retired_pages.len - kept.len;
+  (tbl with { retired_pages = kept }, reclaimed)
+}
+
+/// Unpins [epoch] and immediately reclaims any newly drainable retired code pages.
+code_table_unpin_epoch(tbl: LiveCodeTable, epoch: Epoch) -> (LiveCodeTable, int) {
+  next_pins = match tbl.pinned_epochs.get(epoch) {
+    #notFound -> tbl.pinned_epochs,
+    cnt -> if cnt <= 1 then tbl.pinned_epochs.remove(epoch) else tbl.pinned_epochs.set(epoch, cnt - 1),
+  };
+  code_table_drain_retired(tbl with { pinned_epochs = next_pins })
+}
+
+/// Adds a new live function slot to [tbl] after capability and pre-splice verification.
+code_table_live_add_fn(tbl: LiveCodeTable, cap: LivePatchCap, spec: FnPatchSpec) -> #ok(
+  (LiveCodeTable, FnSlotId),
+)
+  | #err(LivePatchError) = match verify_patch_authority(cap, spec) {
+  #err(e) -> #err(e),
+  #ok -> if tbl.by_name.contains(spec.name) { #err(#lpDuplicateSlot(spec.name)) } else {
+    slot = tbl.next_slot_id;
+    epoch = tbl.current_epoch + 1;
+    code_page = make_tier_page(slot, 1, epoch, spec);
+    slots1 = loop i {
+      initial .m = tbl.slots;
+      while i < spec.callees.len;
+      callee = get_int(spec.callees, i, -1);
+      m' = match m.get(callee) {
+        #notFound -> m,
+        t -> m.set(callee, t with { callers = t.callers.insert(slot) }),
+      };
+    }.m;
+    entry = LiveFnSlot(
+      slot:,
+      name: spec.name,
+      version: 1,
+      sig_hash: spec.sig_hash,
+      alpha_hash: spec.alpha_hash,
+      tier: spec.tier,
+      zir_digest: spec.verified_zir_digest,
+      code_page:,
+      epoch:,
+      tombstoned: false,
+      required_caps: spec.required_caps,
+      reads_external: spec.reads_external,
+      writes_external: spec.writes_external,
+      callees: spec.callees,
+      callers: Set(),
+      dependent_specializations: Set(),
+      dependent_retained_ports: Set(),
+    );
+    next_tbl = tbl with {
+      next_slot_id = slot + 1,
+      current_epoch = epoch,
+      slots = slots1.set(slot, entry),
+      by_name = tbl.by_name.set(spec.name, slot),
+    };
+    #ok((next_tbl, slot))
+  },
+};
+
+/// Updates direct callee edges for [slot] and maintains reverse caller sets.
+code_table_set_callees(
+  tbl: LiveCodeTable,
+  slot: FnSlotId,
+  callees: [FnSlotId],
+) -> LiveCodeTable = match tbl.slots.get(slot) {
+  #notFound -> tbl,
+  entry -> {
+    slots1 = loop i {
+      initial .m = tbl.slots;
+      while i < entry.callees.len;
+      old_c = get_int(entry.callees, i, -1);
+      m' = match m.get(old_c) {
+        #notFound -> m,
+        t -> m.set(old_c, t with { callers = t.callers.remove(slot) }),
+      };
+    }.m;
+    slots2 = loop i {
+      initial .m = slots1;
+      while i < callees.len;
+      new_c = get_int(callees, i, -1);
+      m' = match m.get(new_c) {
+        #notFound -> m,
+        t -> m.set(new_c, t with { callers = t.callers.insert(slot) }),
+      };
+    }.m;
+    updated = match slots2.get(slot) { #notFound -> entry, cur -> cur };
+    tbl with { slots = slots2.set(slot, updated with { callees = callees }) }
+  },
+};
+
+/// Tombstones [slot] (`#lpFunctionRemoved` on new dynamic calls) and retires its code page.
+code_table_tombstone_slot(tbl: LiveCodeTable, cap: LivePatchCap, slot: FnSlotId) -> #ok(LiveCodeTable)
+  | #err(LivePatchError) = if !cap.allow_splice {
+  #err(#lpCapabilityDenied("splice authority required for live_remove_fn"))
+} else {
+  match tbl.slots.get(slot) {
+    #notFound -> #err(#lpUnknownSlot(slot)),
+    entry -> {
+      tbl1 = code_table_set_callees(tbl, slot, []);
+      retired_at = tbl1.current_epoch;
+      next_epoch = retired_at + 1;
+      cur = match tbl1.slots.get(slot) { #notFound -> entry, e -> e };
+      next_retired = match cur.code_page {
+        #none -> tbl1.retired_pages,
+        old_page -> tbl1.retired_pages.push(RetiredPage(retired_at:, page: old_page)),
+      };
+      tomb = cur with { tombstoned = true, code_page = #none };
+      #ok(
+        tbl1 with {
+          current_epoch = next_epoch,
+          slots = tbl1.slots.set(slot, tomb),
+          by_name = tbl1.by_name.remove(cur.name),
+          retired_pages = next_retired,
+        },
+      )
+    },
+  }
+};
+
+/// Registers a `PeSpecialize`/`MixResidual` provenance dependency on [slot].
+code_table_add_spec_dep(tbl: LiveCodeTable, slot: FnSlotId, spec_id: int) -> #ok(LiveCodeTable)
+  | #err(LivePatchError) = match tbl.slots.get(slot) {
+  #notFound -> #err(#lpUnknownSlot(slot)),
+  entry -> {
+    next = entry with { dependent_specializations = entry.dependent_specializations.insert(spec_id) };
+    #ok(tbl with { slots = tbl.slots.set(slot, next) })
+  },
+};
+
+/// Registers a `RetainedPort` handle provenance dependency on [slot].
+code_table_add_handle_dep(tbl: LiveCodeTable, slot: FnSlotId, handle: HandleId) -> #ok(LiveCodeTable)
+  | #err(LivePatchError) = match tbl.slots.get(slot) {
+  #notFound -> #err(#lpUnknownSlot(slot)),
+  entry -> {
+    next = entry with { dependent_retained_ports = entry.dependent_retained_ports.insert(handle) };
+    #ok(tbl with { slots = tbl.slots.set(slot, next) })
+  },
+};
+
+/// Swaps [slot]'s code page to a fresh sealed version and returns `(updated_table, callers, specs, ports)`.
+code_table_swap_slot(tbl: LiveCodeTable, slot: FnSlotId, spec: FnPatchSpec) -> (
+  LiveCodeTable,
+  [FnSlotId],
+  [int],
+  [int],
+) {
+  tbl1 = code_table_set_callees(tbl, slot, spec.callees);
+  retired_at = tbl1.current_epoch;
+  next_epoch = retired_at + 1;
+  match tbl1.slots.get(slot) {
+    #notFound -> (tbl1, [], [], []),
+    entry -> {
+      next_ver = entry.version + 1;
+      next_page = make_tier_page(slot, next_ver, next_epoch, spec);
+      next_retired = match entry.code_page {
+        #none -> tbl1.retired_pages,
+        old_page -> tbl1.retired_pages.push(RetiredPage(retired_at:, page: old_page)),
+      };
+      next_entry = entry with {
+        version = next_ver,
+        sig_hash = spec.sig_hash,
+        alpha_hash = spec.alpha_hash,
+        tier = spec.tier,
+        zir_digest = spec.verified_zir_digest,
+        code_page = next_page,
+        epoch = next_epoch,
+        required_caps = spec.required_caps,
+        reads_external = spec.reads_external,
+        writes_external = spec.writes_external,
+      };
+      callers = sort_dedup_ints(for c in entry.callers { c });
+      specs = sort_dedup_ints(for s in entry.dependent_specializations { s });
+      ports = sort_dedup_ints(for p in entry.dependent_retained_ports { p });
+      next_tbl = tbl1 with {
+        current_epoch = next_epoch,
+        slots = tbl1.slots.set(slot, next_entry),
+        retired_pages = next_retired,
+      };
+      (next_tbl, callers, specs, ports)
+    },
+  }
+}

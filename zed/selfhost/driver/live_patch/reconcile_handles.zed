@@ -1,0 +1,388 @@
+//! Closure reclamation and external `RetainedHandle` reconciliation for [LiveValueStore].
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/reconcile_handles.rs (`design/05-08 §3.2`).
+
+import driver.live_patch.code_table.{LiveCodeTable, code_table_resolve_callable};
+
+import driver.live_patch.migrate.{LiveRecordValue};
+
+import driver.live_patch.reconcile.{LiveClosure, LiveValueStore, live_value_store_new};
+
+import driver.live_patch.types.{
+  FnSlotId,
+  HandleId,
+  LiveHeapState,
+  LivePatchError,
+  LivePatchReport,
+  live_heap_release,
+  live_patch_report_new,
+};
+
+import hash.digest.{Digest, digest_eq};
+
+import resolve.deps.sort.{sort_dedup_ints};
+
+import zir.arr.{get_int, get_str};
+
+/// Releases all capture words of [closure] via Perceus RC and updates [report].
+///
+/// ## Params
+/// - [heap]: Live heap tracker.
+/// - [closure]: Stale [LiveClosure].
+/// - [report]: Telemetry report.
+///
+/// ## Returns
+/// `#ok((LiveHeapState, LivePatchReport))` or `#err(LivePatchError)`.
+local retire_stale_closure(heap: LiveHeapState, closure: LiveClosure, report: LivePatchReport) -> #ok(
+  (LiveHeapState, LivePatchReport),
+)
+  | #err(LivePatchError) {
+  st = loop i {
+    initial .h = heap;
+    initial .err: LivePatchError | #none = #none;
+    while i < closure.env_words.len && match err { #none -> true, _ -> false };
+    (nh, ne) = match closure.env_words[i] {
+      #outOfBounds -> (h, err),
+      w -> match live_heap_release(h, w) { #err(e) -> (h, e), #ok(h2) -> (h2, err) },
+    };
+    h' = nh;
+    err' = ne;
+  };
+  match st.err {
+    #none -> {
+      next_rep = report with {
+        values_dropped_perceus = report.values_dropped_perceus + closure.env_words.len,
+        closures_stale_dropped = report.closures_stale_dropped + 1,
+      };
+      #ok((st.h, next_rep))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Reconciles live closures in `O(|dirty_cone|)` via `closures_by_slot`: unchanged-sig/capture closures
+/// upgrade in place; changed or removed-fn closures release `env_words` via Perceus RC.
+///
+/// ## Params
+/// - [store]: Value store.
+/// - [heap]: Live heap tracker.
+/// - [code]: Updated [LiveCodeTable].
+/// - [changed_slots]: Changed function slots.
+/// - [removed_slots]: Removed function slots.
+/// - [new_capture_layouts]: Optional updated capture layout hashes keyed by slot.
+/// - [report]: Telemetry report.
+///
+/// ## Returns
+/// `#ok((LiveValueStore, LiveHeapState, LivePatchReport, [int]))` with stale closure IDs, or `#err`.
+value_store_reconcile_closures(
+  store: LiveValueStore,
+  heap: LiveHeapState,
+  code: LiveCodeTable,
+  changed_slots: Set(int),
+  removed_slots: Set(int),
+  new_capture_layouts: Map(int, Digest),
+  report: LivePatchReport,
+) -> #ok((LiveValueStore, LiveHeapState, LivePatchReport, [int])) | #err(LivePatchError) {
+  rem_list = sort_dedup_ints(for s in removed_slots { s });
+  p1 = loop i {
+    initial .cur_s = store;
+    initial .cur_h = heap;
+    initial .cur_r = report;
+    initial .stale: [int] = [];
+    initial .err: LivePatchError | #none = #none;
+    while i < rem_list.len && match err { #none -> true, _ -> false };
+    slot = get_int(rem_list, i, -1);
+    cids: [int] = cur_s.closures_by_slot.get(slot) else #notFound -> [];
+    s_no_idx = cur_s with { closures_by_slot = cur_s.closures_by_slot.remove(slot) };
+    inner = loop j {
+      initial .st_s = s_no_idx;
+      initial .ih = cur_h;
+      initial .ir = cur_r;
+      initial .ist = stale;
+      initial .ie: LivePatchError | #none = #none;
+      while j < cids.len && match ie { #none -> true, _ -> false };
+      cid = get_int(cids, j, -1);
+      (nst_s, nih, nir, nist, nie) = match st_s.closures.get(cid) {
+        #notFound -> (st_s, ih, ir, ist, ie),
+        cl -> match retire_stale_closure(ih, cl, ir) {
+          #err(e) -> (st_s, ih, ir, ist, e),
+          #ok(pair) -> {
+            (h2, r2) = pair;
+            (st_s with { closures = st_s.closures.remove(cid) }, h2, r2, ist.push(cid), ie)
+          },
+        },
+      };
+      st_s' = nst_s;
+      ih' = nih;
+      ir' = nir;
+      ist' = nist;
+      ie' = nie;
+    };
+    cur_s' = inner.st_s;
+    cur_h' = inner.ih;
+    cur_r' = inner.ir;
+    stale' = inner.ist;
+    err' = inner.ie;
+  };
+  match p1.err {
+    #none -> reconcile_changed_closures(
+      p1.cur_s,
+      p1.cur_h,
+      code,
+      changed_slots,
+      removed_slots,
+      new_capture_layouts,
+      p1.cur_r,
+      p1.stale,
+    ),
+    e -> #err(e),
+  }
+}
+
+/// Reconciles closures whose owning slots changed (not removed).
+///
+/// ## Params
+/// - [store]: Store after removed-slot pass.
+/// - [heap]: Heap state.
+/// - [code]: Updated code table.
+/// - [changed_slots]: Changed slots.
+/// - [removed_slots]: Removed slots.
+/// - [new_capture_layouts]: New capture layout hashes.
+/// - [report]: Telemetry report.
+/// - [stale_init]: Already-collected stale closure IDs.
+///
+/// ## Returns
+/// `#ok((LiveValueStore, LiveHeapState, LivePatchReport, [int]))` or `#err`.
+local reconcile_changed_closures(
+  store: LiveValueStore,
+  heap: LiveHeapState,
+  code: LiveCodeTable,
+  changed_slots: Set(int),
+  removed_slots: Set(int),
+  new_capture_layouts: Map(int, Digest),
+  report: LivePatchReport,
+  stale_init: [int],
+) -> #ok((LiveValueStore, LiveHeapState, LivePatchReport, [int])) | #err(LivePatchError) {
+  chg_list = sort_dedup_ints(for s in changed_slots { s });
+  p2 = loop i {
+    initial .cur_s = store;
+    initial .cur_h = heap;
+    initial .cur_r = report;
+    initial .stale = stale_init;
+    initial .err: LivePatchError | #none = #none;
+    while i < chg_list.len && match err { #none -> true, _ -> false };
+    slot = get_int(chg_list, i, -1);
+    if !removed_slots.contains(slot) && cur_s.closures_by_slot.contains(slot) {
+      cids: [int] = cur_s.closures_by_slot.get(slot) else #notFound -> [];
+      resolved_sig = match code_table_resolve_callable(code, slot) {
+        #err(_) -> #none,
+        #ok(sr) -> #some(sr.sig_hash),
+      };
+      new_cap = match new_capture_layouts.get(slot) { #notFound -> #none, d -> #some(d) };
+      inner = loop j {
+        initial .st_s = cur_s with { closures_by_slot = cur_s.closures_by_slot.remove(slot) };
+        initial .ih = cur_h;
+        initial .ir = cur_r;
+        initial .ist = stale;
+        initial .surv: [int] = [];
+        initial .ie: LivePatchError | #none = #none;
+        while j < cids.len && match ie { #none -> true, _ -> false };
+        cid = get_int(cids, j, -1);
+        (nst_s, nih, nir, nist, nsurv, nie) = match st_s.closures.get(cid) {
+          #notFound -> (st_s, ih, ir, ist, surv, ie),
+          cl -> {
+            sig_ok = match resolved_sig { #none -> false, #some(s) -> digest_eq(s, cl.sig_hash) };
+            cap_ok = match new_cap { #none -> true, #some(h) -> digest_eq(h, cl.capture_layout_hash) };
+            if cl.active && sig_ok && cap_ok {
+              r2 = ir with { closures_upgraded_in_place = ir.closures_upgraded_in_place + 1 };
+              (st_s, ih, r2, ist, surv.push(cid), ie)
+            } else {
+              match retire_stale_closure(ih, cl, ir) {
+                #err(e) -> (st_s, ih, ir, ist, surv, e),
+                #ok(pair) -> {
+                  (h2, r2) = pair;
+                  (st_s with { closures = st_s.closures.remove(cid) }, h2, r2, ist.push(cid), surv, ie)
+                },
+              }
+            }
+          },
+        };
+        st_s' = nst_s;
+        ih' = nih;
+        ir' = nir;
+        ist' = nist;
+        surv' = nsurv;
+        ie' = nie;
+      };
+      next_s = if inner.surv.len > 0 {
+        inner.st_s with { closures_by_slot = inner.st_s.closures_by_slot.set(slot, inner.surv) }
+      } else { inner.st_s };
+      cur_s' = next_s;
+      cur_h' = inner.ih;
+      cur_r' = inner.ir;
+      stale' = inner.ist;
+      err' = inner.ie;
+    };
+  };
+  match p2.err { #none -> #ok((p2.cur_s, p2.cur_h, p2.cur_r, p2.stale)), e -> #err(e) }
+}
+
+/// Reconciles external `RetainedHandle`s in `O(|dirty_handles|)` without scanning clean handles.
+///
+/// ## Params
+/// - [store]: Value store.
+/// - [invalidated_handles]: Handle IDs invalidated by changed slots.
+/// - [removed_slots]: Slots removed by this patch.
+/// - [new_descriptors]: Updated descriptor digests for diffable handles.
+/// - [report]: Telemetry report.
+///
+/// ## Returns
+/// `(LiveValueStore, LivePatchReport)`.
+value_store_reconcile_handles(
+  store: LiveValueStore,
+  invalidated_handles: Set(int),
+  removed_slots: Set(int),
+  new_descriptors: Map(int, Digest),
+  report: LivePatchReport,
+) -> (LiveValueStore, LivePatchReport) {
+  rem_list = sort_dedup_ints(for s in removed_slots { s });
+  p1 = loop i {
+    initial .cur_s = store;
+    initial .cur_r = report;
+    while i < rem_list.len;
+    slot = get_int(rem_list, i, -1);
+    hids: [HandleId] = cur_s.handles_by_slot.get(slot) else #notFound -> [];
+    s_no_idx = cur_s with { handles_by_slot = cur_s.handles_by_slot.remove(slot) };
+    inner = loop j {
+      initial .st_s = s_no_idx;
+      initial .ir = cur_r;
+      while j < hids.len;
+      hid = get_int(hids, j, -1);
+      (nst_s, nir) = match st_s.handles.get(hid) {
+        #notFound -> (st_s, ir),
+        entry -> if entry.active {
+          (
+            st_s with { handles = st_s.handles.set(hid, entry with { active = false }) },
+            ir with { retained_handles_released = ir.retained_handles_released + 1 },
+          )
+        } else { (st_s, ir) },
+      };
+      st_s' = nst_s;
+      ir' = nir;
+    };
+    cur_s' = inner.st_s;
+    cur_r' = inner.ir;
+  };
+  inv_list = sort_dedup_ints(for h in invalidated_handles { h });
+  p2 = loop i {
+    initial .cur_s = p1.cur_s;
+    initial .cur_r = p1.cur_r;
+    while i < inv_list.len;
+    hid = get_int(inv_list, i, -1);
+    (ns, nr) = match cur_s.handles.get(hid) {
+      #notFound -> (cur_s, cur_r),
+      entry -> if !entry.active { (cur_s, cur_r) } else if entry.diffable {
+        match new_descriptors.get(hid) {
+          #notFound -> (cur_s, cur_r),
+          next_desc -> (
+            cur_s with { handles = cur_s.handles.set(hid, entry with { descriptor_digest = next_desc }) },
+            cur_r with { retained_handles_patched = cur_r.retained_handles_patched + 1 },
+          ),
+        }
+      } else {
+        (
+          cur_s with { handles = cur_s.handles.set(hid, entry with { active = false }) },
+          cur_r with { retained_handles_released = cur_r.retained_handles_released + 1 },
+        )
+      },
+    };
+    cur_s' = ns;
+    cur_r' = nr;
+  };
+  (p2.cur_s, p2.cur_r)
+}
+
+/// Releases every field word in [rec] from [heap].
+local release_record_words(rec: LiveRecordValue, heap: LiveHeapState) -> (
+  LiveHeapState,
+  LivePatchError | #none,
+) {
+  fkeys = rec.fields.keys();
+  fs = loop j {
+    initial .fh = heap;
+    initial .ferr: LivePatchError | #none = #none;
+    while j < fkeys.len && match ferr { #none -> true, _ -> false };
+    (nfh, nfe) = match rec.fields.get(get_str(fkeys, j, "")) {
+      #notFound -> (fh, ferr),
+      fw -> match live_heap_release(fh, fw.word) { #err(e) -> (fh, e), #ok(h2) -> (h2, ferr) },
+    };
+    fh' = nfh;
+    ferr' = nfe;
+  };
+  (fs.fh, fs.ferr)
+}
+
+/// Releases every owned [LiveWord] across cells, records, and closures in [store].
+///
+/// ## Params
+/// - [store]: Value store to clear.
+/// - [heap]: Live heap tracker.
+///
+/// ## Returns
+/// `#ok((LiveValueStore, LiveHeapState))` or `#err(LivePatchError)`.
+value_store_clear_all(store: LiveValueStore, heap: LiveHeapState) -> #ok((LiveValueStore, LiveHeapState))
+  | #err(LivePatchError) {
+  ckeys = store.cells.keys();
+  s1 = loop i {
+    initial .h = heap;
+    initial .err: LivePatchError | #none = #none;
+    while i < ckeys.len && match err { #none -> true, _ -> false };
+    (nh, ne) = match store.cells.get(get_int(ckeys, i, -1)) {
+      #notFound -> (h, err),
+      c -> match live_heap_release(h, c.value) { #err(e) -> (h, e), #ok(h2) -> (h2, err) },
+    };
+    h' = nh;
+    err' = ne;
+  };
+  match s1.err {
+    #none -> {
+      rkeys = store.records.keys();
+      s2 = loop i {
+        initial .h = s1.h;
+        initial .err: LivePatchError | #none = #none;
+        while i < rkeys.len && match err { #none -> true, _ -> false };
+        (nh, ne) = match store.records.get(get_int(rkeys, i, -1)) {
+          #notFound -> (h, err),
+          rec -> release_record_words(rec, h),
+        };
+        h' = nh;
+        err' = ne;
+      };
+      match s2.err {
+        #none -> {
+          clkeys = store.closures.keys();
+          s3 = loop i {
+            initial .h = s2.h;
+            initial .err: LivePatchError | #none = #none;
+            while i < clkeys.len && match err { #none -> true, _ -> false };
+            (nh, ne) = match store.closures.get(get_int(clkeys, i, -1)) {
+              #notFound -> (h, err),
+              cl -> match retire_stale_closure(h, cl, live_patch_report_new(#alphaCutoff, #tier0ZeroRewind)) {
+                #err(e) -> (h, e),
+                #ok(p) -> {
+                  (h2, _) = p;
+                  (h2, err)
+                },
+              },
+            };
+            h' = nh;
+            err' = ne;
+          };
+          match s3.err { #none -> #ok((live_value_store_new(), s3.h)), e -> #err(e) }
+        },
+        e -> #err(e),
+      }
+    },
+    e -> #err(e),
+  }
+}

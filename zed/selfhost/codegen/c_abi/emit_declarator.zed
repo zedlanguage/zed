@@ -1,0 +1,215 @@
+//! Strictly iterative inside-out ISO C11/C++11 declarator formatter for `c_abi`.
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi/emit_declarator.rs
+
+import codegen.c_abi.prim.{c_prim_name};
+
+import codegen.c_abi.target.{AbiStandard};
+
+import codegen.c_abi.types.{CTypeArena, CTypeId, c_type_arena_get};
+
+import codegen.s1_core.str_util.{fmt_int, str_join, str_starts_with};
+
+/// One declarator wrapping layer collected from outer to inner.
+type DeclLayer = #ptr(bool) | #arr(int) | #fnPtr(int, bool);
+
+/// Work item for the iterative declarator expansion/assembly stack.
+type DeclTask = #expand(CTypeId, Utf8String) | #assemble([DeclLayer], Utf8String, Utf8String, int);
+
+/// Formats a C11/C++11 struct/union tag prefix.
+local format_tag_name(kind: Utf8String, name: Utf8String, std: AbiStandard) -> Utf8String = match std {
+  #c11 -> kind ++ " " ++ name,
+  #cpp11 -> name,
+};
+
+/// Combines a base type spelling with an optional declarator body.
+local format_leaf_with_ident(base: Utf8String, decl: Utf8String) -> Utf8String = if decl == "" { base } else {
+  base ++ " " ++ decl
+};
+
+/// Formats a C parameter list (`void` when empty and non-variadic).
+local format_fn_params(params: [Utf8String], variadic: bool) -> Utf8String {
+  if params.len == 0 && !variadic { "void" } else {
+    joined = str_join(params, ", ");
+    if !variadic { joined } else if joined == "" { "..." } else { joined ++ ", ..." }
+  }
+}
+
+/// Unwraps pointer, array, and function-pointer layers iteratively with cycle guard.
+local unwrap_declarator_chain(arena: CTypeArena, root: CTypeId, std: AbiStandard) -> (
+  [DeclLayer],
+  Utf8String,
+  [CTypeId],
+) {
+  r = loop {
+    initial cur = root;
+    initial seen: Map(CTypeId, bool) = Map();
+    initial .layers: [DeclLayer] = [];
+    initial .param_tids: [CTypeId] = [];
+    initial .base = "";
+    initial done = false;
+    while !done;
+    if seen.contains(cur) {
+      base' = "void";
+      done' = true;
+    } else {
+      seen' = seen.set(cur, true);
+      match c_type_arena_get(arena, cur) {
+        #none -> {
+          base' = "void";
+          done' = true;
+        },
+        #pointer(pi) -> {
+          layers' = layers.push(#ptr(pi.is_const));
+          cur' = pi.pointee;
+        },
+        #array(a) -> {
+          layers' = layers.push(#arr(a.len));
+          cur' = a.elem;
+        },
+        #fnPtr(sig) -> {
+          layers' = layers.push(#fnPtr(sig.params.len, sig.variadic));
+          param_tids' = loop i {
+            initial .ps = param_tids;
+            while i < sig.params.len;
+            ps' = ps.push(sig.params[i] else #outOfBounds -> -1);
+          }.ps;
+          cur' = sig.ret;
+        },
+        #prim(p) -> {
+          base' = if p == #bool && std == #cpp11 then "bool" else c_prim_name(p);
+          done' = true;
+        },
+        #cEnum(e) -> {
+          base' = e.name;
+          done' = true;
+        },
+        #cStruct(s) -> {
+          base' = format_tag_name("struct", s.name, std);
+          done' = true;
+        },
+        #cUnion(u) -> {
+          base' = format_tag_name("union", u.name, std);
+          done' = true;
+        },
+        #taggedUnion(t) -> {
+          base' = format_tag_name("struct", t.name, std);
+          done' = true;
+        },
+        #opaque(name) -> {
+          base' = format_tag_name("struct", name, std);
+          done' = true;
+        },
+      };
+    };
+  };
+  (r.layers, r.base, r.param_tids)
+}
+
+/// Assembles a C11/C++11 declarator string from collected [layers], [base], [ident], and [params].
+local assemble_declarator(
+  layers: [DeclLayer],
+  base: Utf8String,
+  ident: Utf8String,
+  params: [Utf8String],
+) -> Utf8String {
+  r = loop idx {
+    initial .decl = ident;
+    initial .base_const = false;
+    initial prev_ptr = false;
+    initial pcur = 0;
+    while idx < layers.len;
+    layer = layers[idx] else #outOfBounds -> #ptr(false);
+    has_next = idx + 1 < layers.len;
+    next_is_arr = if has_next {
+      match layers[idx + 1] else #outOfBounds -> #ptr(false) { #arr(_) -> true, _ -> false }
+    } else { false };
+    next_is_fn = if has_next {
+      match layers[idx + 1] else #outOfBounds -> #ptr(false) { #fnPtr(_, _) -> true, _ -> false }
+    } else { false };
+    match layer {
+      #ptr(is_const) -> {
+        qual_base = !has_next || next_is_arr;
+        cpref = if is_const && !qual_base then "const " else "";
+        if is_const && qual_base {
+          base_const' = true;
+        };
+        tight = next_is_arr || next_is_fn;
+        decl' = if decl == "" { cpref ++ "*" } else if tight || str_starts_with(decl, "*") {
+          cpref ++ "*" ++ decl
+        } else { cpref ++ "* " ++ decl };
+        prev_ptr' = true;
+      },
+      #arr(len) -> {
+        len_s = "[" ++ fmt_int(len) ++ "]";
+        decl' = if prev_ptr then "(" ++ decl ++ ")" ++ len_s else decl ++ len_s;
+        prev_ptr' = false;
+      },
+      #fnPtr(pcount, variadic) -> {
+        end_p = if pcur + pcount < params.len then pcur + pcount else params.len;
+        sl = loop j {
+          initial .acc: [Utf8String] = [];
+          while pcur + j < end_p;
+          acc' = acc.push(params[pcur + j] else #outOfBounds -> "");
+        }.acc;
+        pcur' = end_p;
+        decl' = "(*" ++ decl ++ ")(" ++ format_fn_params(sl, variadic) ++ ")";
+        prev_ptr' = false;
+      },
+    };
+  };
+  full_base = if r.base_const then "const " ++ base else base;
+  format_leaf_with_ident(full_base, r.decl)
+}
+
+/// Strictly iterative inside-out C11/C++11 declarator formatter.
+emit_c_declarator(arena: CTypeArena, root: CTypeId, ident: Utf8String, std: AbiStandard) -> Utf8String {
+  empty_stk: [DeclTask] = [];
+  r = loop {
+    initial stack: [DeclTask] = [#expand(root, ident)];
+    initial .results: [Utf8String] = [];
+    initial budget = 4096;
+    while stack.len > 0;
+    rest, task = stack.pop() else #empty -> (empty_stk, #expand(-1, ""));
+    match task {
+      #expand(tid, id_s) -> if budget <= 0 {
+        results' = results.push(format_leaf_with_ident("void", id_s));
+        stack' = rest;
+      } else {
+        budget' = budget - 1;
+        layers, base, ptids = unwrap_declarator_chain(arena, tid, std);
+        s1 = rest.push(#assemble(layers, base, id_s, ptids.len));
+        stack' = loop i {
+          initial .s = s1;
+          while i < ptids.len;
+          pt = ptids[ptids.len - 1 - i] else #outOfBounds -> -1;
+          s' = s.push(#expand(pt, ""));
+        }.s;
+      },
+      #assemble(layers, base, id_s, tot) -> {
+        start = if results.len > tot then results.len - tot else 0;
+        params = loop i {
+          initial .ps: [Utf8String] = [];
+          while start + i < results.len;
+          ps' = ps.push(results[start + i] else #outOfBounds -> "");
+        }.ps;
+        kept = loop i {
+          initial .ks: [Utf8String] = [];
+          while i < start;
+          ks' = ks.push(results[i] else #outOfBounds -> "");
+        }.ks;
+        results' = kept.push(assemble_declarator(layers, base, id_s, params));
+        stack' = rest;
+      },
+    };
+  };
+  if r.results.len > 0 then (r.results[r.results.len - 1] else #outOfBounds -> "void") else "void"
+}
+
+/// Formats an abstract C11/C++11 type name (no identifier).
+c_type_reference(arena: CTypeArena, root: CTypeId, std: AbiStandard) -> Utf8String = emit_c_declarator(
+  arena,
+  root,
+  "",
+  std,
+);

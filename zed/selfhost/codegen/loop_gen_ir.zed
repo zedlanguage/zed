@@ -1,0 +1,196 @@
+//! Pure CLIF SSA IR builders for all four `LoopExecPlan` lowering strategies.
+//!
+//! Mirrors: crates/zed-codegen/src/loop_gen_ir.rs
+
+import codegen.loop_gen_body.{LoopBodyProgram, OptFailTrigger};
+
+import codegen.loop_gen_body_ssa.{FailSink, emit_body_ssa};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val, clif_func_new};
+
+/// Creates a `(i64, ..., i64) -> i64` CLIF signature for a loop kernel.
+init_loop_i64_sig(name: Utf8String, param_count: int) -> ClifFunc {
+  ps = loop i {
+    initial .out: [Utf8String] = [];
+    while i < param_count;
+    out' = out.push("i64");
+  }.out;
+  clif_func_new(name, ps, ["i64"])
+}
+
+/// Emits `(prev1_ptr, prevk_ptr, out_ptr, step, n_vars) -> 0` CLIF IR for `DirectRingBuffer`.
+build_direct_ring_ir(body_prog: #none | #some(LoopBodyProgram)) -> ClifFunc {
+  f0 = clif_emit(
+    init_loop_i64_sig("zed_loop_direct_ring", 5),
+    "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):",
+  );
+  (f1, hdr) = clif_fresh_blk(f0);
+  (f2, bdy) = clif_fresh_blk(f1);
+  (f3, ext) = clif_fresh_blk(f2);
+  f4 = clif_emit(f3, "  jump " ++ hdr ++ "(0)");
+  f5 = clif_emit(f4, hdr ++ "(idx: i64):");
+  f6 = clif_emit(f5, "  brif icmp slt idx, v4, " ++ bdy ++ ", " ++ ext);
+  f7 = clif_emit(f6, bdy ++ ":");
+  f8 = clif_emit(f7, "  v_p1 = load.i64 trusted v0[idx]");
+  f9 = clif_emit(f8, "  v_pk = load.i64 trusted v1[idx]");
+  (f10, next_v) = match body_prog {
+    #some(prog) -> emit_body_ssa(f9, prog, ["v_p1", "v_pk", "v3", "idx"], #noneSink),
+    #none -> {
+      (fa, r) = clif_fresh_val(f9);
+      (clif_emit(fa, "  " ++ r ++ " = iadd (iadd (iadd v_p1, v_pk), v3), (iadd_imm idx, 1)"), r)
+    },
+  };
+  f11 = clif_emit(f10, "  store trusted " ++ next_v ++ ", v2[idx]");
+  f12 = clif_emit(f11, "  jump " ++ hdr ++ "(iadd_imm idx, 1)");
+  f13 = clif_emit(f12, ext ++ ":");
+  clif_emit(f13, "  return 0")
+}
+
+/// Emits `(prev_ptr, out_ptr, start, end, fail_idx_out) -> atom_or_neg1` branchless interior stencil IR.
+build_stencil_1d_interior_ir(
+  weights: [int],
+  divisor: int,
+  fail_threshold: OptFailTrigger,
+  body_prog: #none | #some(LoopBodyProgram),
+) -> ClifFunc {
+  f0 = clif_emit(
+    init_loop_i64_sig("zed_loop_stencil1d_interior", 5),
+    "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):",
+  );
+  (f1, hdr) = clif_fresh_blk(f0);
+  (f2, bdy) = clif_fresh_blk(f1);
+  (f3, ext) = clif_fresh_blk(f2);
+  f4 = clif_emit(f3, "  jump " ++ hdr ++ "(v2)");
+  f5 = clif_emit(f4, hdr ++ "(idx: i64):");
+  f6 = clif_emit(f5, "  brif icmp slt idx, v3, " ++ bdy ++ ", " ++ ext ++ "(-1)");
+  f7 = clif_emit(f6, bdy ++ ":");
+  f8 = clif_emit(f7, "  vl = load.i64 trusted v0[idx - 1]");
+  f9 = clif_emit(f8, "  vc = load.i64 trusted v0[idx]");
+  f10 = clif_emit(f9, "  vr = load.i64 trusted v0[idx + 1]");
+  (f11, val) = match body_prog {
+    #some(prog) -> emit_body_ssa(f10, prog, ["vl", "vc", "vr"], #loopExit(ext, "v4", "idx")),
+    #none -> emit_weighted_3pt(f10, weights, divisor, fail_threshold, ext),
+  };
+  f12 = clif_emit(f11, "  store trusted " ++ val ++ ", v1[idx]");
+  f13 = clif_emit(f12, "  jump " ++ hdr ++ "(iadd_imm idx, 1)");
+  f14 = clif_emit(f13, ext ++ "(ret: i64):");
+  clif_emit(f14, "  return ret")
+}
+
+/// Emits `(prev_ptr, len, idx, fail_atom_out) -> new_val` clamped boundary stencil IR.
+build_stencil_1d_boundary_ir(
+  weights: [int],
+  divisor: int,
+  fail_threshold: OptFailTrigger,
+  body_prog: #none | #some(LoopBodyProgram),
+) -> ClifFunc {
+  f0 = clif_emit(
+    init_loop_i64_sig("zed_loop_stencil1d_boundary", 4),
+    "block0(v0: i64, v1: i64, v2: i64, v3: i64):",
+  );
+  f1 = clif_emit(f0, "  store trusted -1, v3");
+  f2 = clif_emit(f1, "  vl = load.i64 trusted v0[clamp_lo(v2 - 1, 0)]");
+  f3 = clif_emit(f2, "  vc = load.i64 trusted v0[v2]");
+  f4 = clif_emit(f3, "  vr = load.i64 trusted v0[clamp_hi(v2 + 1, v1 - 1)]");
+  (f5, val) = match body_prog {
+    #some(prog) -> emit_body_ssa(f4, prog, ["vl", "vc", "vr"], #boundaryOut("v3")),
+    #none -> emit_weighted_3pt(f4, weights, divisor, fail_threshold, "boundary_exit"),
+  };
+  clif_emit(f5, "  return " ++ val)
+}
+
+/// Emits weighted 3-point stencil arithmetic with optional threshold failure check.
+local emit_weighted_3pt(
+  f: ClifFunc,
+  weights: [int],
+  divisor: int,
+  fail_threshold: OptFailTrigger,
+  exit_blk: Utf8String,
+) -> (ClifFunc, Utf8String) {
+  w0 = weights[0] else #outOfBounds -> 0;
+  w1 = weights[1] else #outOfBounds -> 1;
+  w2 = weights[2] else #outOfBounds -> 0;
+  (f1, r) = clif_fresh_val(f);
+  f2 = clif_emit(
+    f1,
+    "  "
+      ++ r
+      ++ " = sdiv (vl*"
+      ++ int_str(w0)
+      ++ " + vc*"
+      ++ int_str(w1)
+      ++ " + vr*"
+      ++ int_str(w2)
+      ++ "), "
+      ++ int_str(divisor),
+  );
+  f3 = match fail_threshold {
+    #none -> f2,
+    #some(ft) -> clif_emit(
+      f2,
+      "  ; fail_if " ++ r ++ " > " ++ int_str(ft[0]) ++ " -> atom " ++ int_str(ft[1]) ++ " @ " ++ exit_blk,
+    ),
+  };
+  (f3, r)
+}
+
+/// Emits `(a_ptr, b_ptr, grid_ptr, cols, r, c) -> dp[r, c]` CLIF IR for 2D wavefront DP.
+build_edit_2d_cell_ir(body_prog: #none | #some(LoopBodyProgram)) -> ClifFunc {
+  f0 = clif_emit(
+    init_loop_i64_sig("zed_loop_edit2d_cell", 6),
+    "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):",
+  );
+  f1 = clif_emit(f0, "  ; base cases: r==0 -> c, c==0 -> r");
+  f2 = clif_emit(f1, "  up = load.i64 trusted v2[(v4 - 1)*v3 + v5]");
+  f3 = clif_emit(f2, "  left = load.i64 trusted v2[v4*v3 + v5 - 1]");
+  f4 = clif_emit(f3, "  diag = load.i64 trusted v2[(v4 - 1)*v3 + v5 - 1]");
+  f5 = clif_emit(f4, "  ca = uload8.i64 trusted v0[v4 - 1]");
+  f6 = clif_emit(f5, "  cb = uload8.i64 trusted v1[v5 - 1]");
+  (f7, best) = match body_prog {
+    #some(prog) -> emit_body_ssa(f6, prog, ["ca", "cb", "up", "left", "diag", "v4", "v5"], #noneSink),
+    #none -> {
+      (fa, r) = clif_fresh_val(f6);
+      (clif_emit(fa, "  " ++ r ++ " = smin (smin (up + 1), (left + 1)), (diag + (ca != cb))"), r)
+    },
+  };
+  clif_emit(f7, "  return " ++ best)
+}
+
+/// Emits `(in_ptr, out_ptr, start, end, fail_idx_out) -> atom_or_neg1` CLIF IR for parallel patch.
+build_patch_range_ir(
+  scale: int,
+  bias: int,
+  fail_on_val: OptFailTrigger,
+  body_prog: #none | #some(LoopBodyProgram),
+) -> ClifFunc {
+  f0 = clif_emit(
+    init_loop_i64_sig("zed_loop_patch_range", 5),
+    "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):",
+  );
+  (f1, hdr) = clif_fresh_blk(f0);
+  (f2, bdy) = clif_fresh_blk(f1);
+  (f3, ext) = clif_fresh_blk(f2);
+  f4 = clif_emit(f3, "  jump " ++ hdr ++ "(v2)");
+  f5 = clif_emit(f4, hdr ++ "(idx: i64):");
+  f6 = clif_emit(f5, "  brif icmp slt idx, v3, " ++ bdy ++ ", " ++ ext ++ "(-1)");
+  f7 = clif_emit(f6, bdy ++ ":");
+  f8 = clif_emit(f7, "  cur = load.i64 trusted v0[idx]");
+  (f9, nxt) = match body_prog {
+    #some(prog) -> emit_body_ssa(f8, prog, ["cur", "idx"], #loopExit(ext, "v4", "idx")),
+    #none -> {
+      fa = match fail_on_val {
+        #none -> f8,
+        #some(fv) -> clif_emit(f8, "  ; fail_if cur == " ++ int_str(fv[0]) ++ " -> atom " ++ int_str(fv[1])),
+      };
+      (fb, r) = clif_fresh_val(fa);
+      line = "  " ++ r ++ " = iadd_imm (imul_imm cur, " ++ int_str(scale) ++ "), " ++ int_str(bias);
+      (clif_emit(fb, line), r)
+    },
+  };
+  f10 = clif_emit(f9, "  store trusted " ++ nxt ++ ", v1[idx - v2]");
+  f11 = clif_emit(f10, "  jump " ++ hdr ++ "(iadd_imm idx, 1)");
+  f12 = clif_emit(f11, ext ++ "(ret: i64):");
+  clif_emit(f12, "  return ret")
+}

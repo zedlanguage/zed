@@ -1,0 +1,413 @@
+//! Wrapper ABI classification, nested struct boundary checks, and framed BLAKE3 manifest hashing.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_export/plan_wrapper.rs
+
+import codegen.c_abi.classify.{classify_call_abi};
+
+import codegen.c_abi.classify_targets.{CallAbiPlan};
+
+import codegen.c_abi.emit_cg.{compute_call_abi_digest};
+
+import codegen.c_abi.layout.{solve_all_layouts};
+
+import codegen.c_abi.target.{abi_standard_tag, c_abi_target_tag};
+
+import codegen.c_abi.types.{
+  CFieldDef,
+  CFnPtrSig,
+  CTaggedVariant,
+  CTypeArena,
+  CTypeId,
+  c_arena_opaque,
+  c_arena_prim,
+  c_arena_ptr,
+  c_arena_struct,
+  c_field_new,
+  c_type_arena_get,
+  layout_attr_default,
+};
+
+import codegen.ffi_export.spec.{
+  BoundaryCheckKind,
+  BoundaryCheckStep,
+  ExportFnSpec,
+  ExportModuleSpec,
+  ExportReturnMode,
+  ExportedFnPlan,
+  FfiExportError,
+  TypeNameEntry,
+  TypeNamePlan,
+  export_kind_tag,
+  export_param_plain,
+  fp_isolation_tag,
+};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import zir.bytes.{int_to_le_bytes};
+
+/// Framed BLAKE3 domain tag for `ExportManifest.abi_hash`.
+export_manifest_hash_domain() -> Utf8String = "zed.codegen.ffi_export.manifest.v1";
+
+/// Pre-synthesized wrapper signature and names for one exported function.
+struct WrapperSigEntry {
+  opts_struct_name: #none | #some(Utf8String),
+  result_struct_name: Utf8String,
+  sig: CFnPtrSig,
+}
+
+/// Synthesizes `<fn>_opts` and `<fn>_result` structs in [wa0] for one [ExportFnSpec].
+local synthesize_one_wrapper(
+  orig_arena: CTypeArena,
+  wa0: CTypeArena,
+  f: ExportFnSpec,
+  t_bool: CTypeId,
+  t_u32: CTypeId,
+  t_void_ptr: CTypeId,
+  t_size_t: CTypeId,
+  t_dlpack_ptr: CTypeId,
+) -> (CTypeArena, WrapperSigEntry) {
+  has_def = loop i {
+    initial .hit = false;
+    while i < f.params.len && !hit;
+    if (f.params[i] else #outOfBounds -> export_param_plain("", 0)).has_default {
+      hit' = true;
+    };
+  }.hit;
+  opts_name = if has_def then #some(f.c_symbol ++ "_opts") else #none;
+  res_name = f.c_symbol ++ "_result";
+  pr = loop i {
+    initial .wps: [CTypeId] = [];
+    initial .ofs: [CFieldDef] = [];
+    while i < f.params.len;
+    p = f.params[i] else #outOfBounds -> export_param_plain("", 0);
+    if p.has_default {
+      ofs' = ofs.push(c_field_new("has_" ++ p.name, t_bool)).push(c_field_new(p.name, p.c_ty));
+    } else {
+      wps' = wps.push(p.c_ty);
+    };
+  };
+  wa1, wparams = match opts_name {
+    #none -> (wa0, pr.wps),
+    #some(oname) -> {
+      wa_s, otid = c_arena_struct(wa0, oname, pr.ofs, layout_attr_default());
+      wa_p, optr = c_arena_ptr(wa_s, otid, true, true);
+      (wa_p, pr.wps.push(optr))
+    },
+  };
+  rf0 = [c_field_new("tag", t_u32), c_field_new("invalid_param_index", t_u32)];
+  rfields = match f.ret_mode {
+    #directValue -> if match c_type_arena_get(orig_arena, f.ret_c_ty) { #prim(#void) -> true, _ -> false } {
+      rf0
+    } else { rf0.push(c_field_new("value", f.ret_c_ty)) },
+    #contiguousDagArena -> rf0
+      .push(c_field_new("arena_root", t_void_ptr))
+      .push(c_field_new("arena_bytes", t_size_t)),
+    #dlPackReadOnlyTensor(_) -> rf0.push(c_field_new("tensor", t_dlpack_ptr)),
+  };
+  wa2, ret_tid = c_arena_struct(wa1, res_name, rfields, layout_attr_default());
+  entry = WrapperSigEntry(
+    opts_struct_name: opts_name,
+    result_struct_name: res_name,
+    sig: CFnPtrSig(params: wparams, ret: ret_tid, variadic: false),
+  );
+  (wa2, entry)
+}
+
+/// Synthesizes and classifies wrapper C ABIs for all exported functions in one `O(V + F)` pass.
+classify_all_wrapper_abis(arena: CTypeArena, spec: ExportModuleSpec) -> #ok(
+  [(WrapperSigEntry, CallAbiPlan, Digest)],
+)
+  | #err(FfiExportError) {
+  wa0, t_bool = c_arena_prim(arena, #bool);
+  wa1, t_u32 = c_arena_prim(wa0, #u32);
+  wa2, t_void = c_arena_prim(wa1, #void);
+  wa3, t_void_ptr = c_arena_ptr(wa2, t_void, false, true);
+  wa4, t_size_t = c_arena_prim(wa3, #sizeT);
+  wa5, t_dl_opq = c_arena_opaque(wa4, "DLManagedTensorVersioned");
+  wa6, t_dl_ptr = c_arena_ptr(wa5, t_dl_opq, false, true);
+  synth = loop i {
+    initial .wa = wa6;
+    initial .es: [WrapperSigEntry] = [];
+    while i < spec.functions.len;
+    f = spec.functions[i]
+      else #outOfBounds -> ExportFnSpec(
+        c_symbol: "",
+        zed_name: "",
+        kind: #cExport,
+        params: [],
+        ret_c_ty: 0,
+        ret_mode: #directValue,
+        monomorph_args: [],
+        failure_atoms: [],
+      );
+    nwa, ent = synthesize_one_wrapper(arena, wa, f, t_bool, t_u32, t_void_ptr, t_size_t, t_dl_ptr);
+    wa' = nwa;
+    es' = es.push(ent);
+  };
+  match solve_all_layouts(synth.wa, spec.target, spec.standard) {
+    #err(ce) -> #err(#cLayout(ce)),
+    #ok(wcache0) -> {
+      cr = loop i {
+        initial .wc = wcache0;
+        initial .out: [(WrapperSigEntry, CallAbiPlan, Digest)] = [];
+        initial .err: #none | #some(FfiExportError) = #none;
+        while i < synth.es.len && match err { #none -> true, #some(_) -> false };
+        ent = synth.es[i]
+          else #outOfBounds -> WrapperSigEntry(
+            opts_struct_name: #none,
+            result_struct_name: "",
+            sig: CFnPtrSig(params: [], ret: 0, variadic: false),
+          );
+        match classify_call_abi(synth.wa, wc, ent.sig) {
+          #err(ce) -> {
+            err' = #some(#cLayout(ce));
+          },
+          #ok((wc1, abi)) -> match compute_call_abi_digest(synth.wa, wc1, ent.sig.ret, abi) {
+            #err(ce2) -> {
+              err' = #some(#cLayout(ce2));
+              wc' = wc1;
+            },
+            #ok(dig) -> {
+              wc' = wc1;
+              out' = out.push((ent, abi, dig));
+            },
+          },
+        };
+      };
+      match cr.err { #some(e) -> #err(e), #none -> #ok(cr.out) }
+    },
+  }
+}
+
+/// Hashes one [BoundaryCheckKind] into [h].
+local hash_boundary_kind(h: Hasher, kind: BoundaryCheckKind) -> Hasher = match kind {
+  #utf8AndTrailingNul -> h.write_tag(1),
+  #nonNullIfNonEmpty -> h.write_tag(2),
+  #nonNullAndAscendingKeys -> h.write_tag(3),
+  #nonNullPairAndAscendingKeys -> h.write_tag(4),
+  #validUnionTag(tags) -> loop i {
+    initial .hc = h.write_tag(5).write_u64(tags.len);
+    while i < tags.len;
+    hc' = hc.write_bytes(int_to_le_bytes(tags[i] else #outOfBounds -> 0, 16));
+  }.hc,
+  #dlPackTensorBoundary(ro, al) -> h.write_tag(6).write_bool(ro).write_u32(al),
+};
+
+/// Hashes one [ExportReturnMode] into [h].
+local hash_return_mode(h: Hasher, mode: ExportReturnMode) -> Hasher = match mode {
+  #directValue -> h.write_tag(1),
+  #contiguousDagArena -> h.write_tag(2),
+  #dlPackReadOnlyTensor(info) -> {
+    h1 = h
+      .write_tag(3)
+      .write_u8(info.dtype.code)
+      .write_u8(info.dtype.bits)
+      .write_u32(info.dtype.lanes)
+      .write_u32(info.device.device_type)
+      .write_bytes(int_to_le_bytes(info.device.device_id, 4))
+      .write_u32(info.rank)
+      .write_bool(info.read_only);
+    match info.held_by_param { #some(hd) -> h1.write_u8(1).write_str(hd), #none -> h1.write_u8(0) }
+  },
+};
+
+/// Hashes one [ExportedFnPlan] into [h0] bit-for-bit matching Rust `hash_fn_plan`.
+local hash_fn_plan(h0: Hasher, f: ExportedFnPlan) -> Hasher {
+  h1 = h0
+    .write_str(f.spec.c_symbol)
+    .write_str(f.spec.zed_name)
+    .write_u8(export_kind_tag(f.spec.kind))
+    .write_u8(fp_isolation_tag(f.fp_isolation))
+    .write_bytes(f.call_digest.bytes)
+    .write_bool(f.needs_arena_return)
+    .write_bool(f.needs_dlpack)
+    .write_str(f.result_struct_name);
+  h2 = match f.opts_struct_name { #some(nm) -> h1.write_u8(1).write_str(nm), #none -> h1.write_u8(0) };
+  h3 = loop i {
+    initial .h = h2.write_u64(f.spec.params.len);
+    while i < f.spec.params.len;
+    p = f.spec.params[i] else #outOfBounds -> export_param_plain("", 0);
+    hp = h.write_str(p.name).write_bool(p.has_default);
+    h' = match p.contract {
+      #heldTensorInput(_, ho, _) -> match ho {
+        #some(hd) -> hp.write_u8(1).write_u8(1).write_str(hd),
+        #none -> hp.write_u8(1).write_u8(0),
+      },
+      _ -> hp.write_u8(0),
+    };
+  }.h;
+  h4 = hash_return_mode(h3, f.spec.ret_mode);
+  h5 = loop i {
+    initial .h = h4.write_u64(f.boundary_checks.len);
+    while i < f.boundary_checks.len;
+    def_bc: BoundaryCheckStep = BoundaryCheckStep(
+      param_index: 0,
+      param_name: "",
+      field_path: [],
+      kind: #nonNullIfNonEmpty,
+    );
+    c = f.boundary_checks[i] else #outOfBounds -> def_bc;
+    hc = h.write_u32(c.param_index).write_str(c.param_name).write_u64(c.field_path.len);
+    hc2 = loop j {
+      initial .hs = hc;
+      while j < c.field_path.len;
+      hs' = hs.write_str(c.field_path[j] else #outOfBounds -> "");
+    }.hs;
+    h' = hash_boundary_kind(hc2, c.kind);
+  }.h;
+  h6 = loop i {
+    initial .h = h5.write_u64(f.spec.failure_atoms.len);
+    while i < f.spec.failure_atoms.len;
+    h' = h.write_str(f.spec.failure_atoms[i] else #outOfBounds -> "");
+  }.h;
+  loop i {
+    initial .h = h6.write_u64(f.spec.monomorph_args.len);
+    while i < f.spec.monomorph_args.len;
+    k, v = f.spec.monomorph_args[i] else #outOfBounds -> ("", "");
+    h' = h.write_str(k).write_str(v);
+  }.h
+}
+
+/// Default empty [ExportedFnPlan] for unreachable out-of-bounds arms.
+local default_fn_plan() -> ExportedFnPlan = ExportedFnPlan(
+  spec: ExportFnSpec(
+    c_symbol: "",
+    zed_name: "",
+    kind: #cExport,
+    params: [],
+    ret_c_ty: 0,
+    ret_mode: #directValue,
+    monomorph_args: [],
+    failure_atoms: [],
+  ),
+  call_abi: CallAbiPlan(
+    target: #sysVAmd64,
+    ret: #void,
+    params: [],
+    shadow_space_bytes: 0,
+    stack_arg_bytes: 0,
+    variadic: false,
+  ),
+  call_digest: digest_zero(),
+  boundary_checks: [],
+  fp_isolation: #saveRestoreMxcsr,
+  opts_struct_name: #none,
+  result_struct_name: "",
+  needs_arena_return: false,
+  needs_dlpack: false,
+);
+
+/// Computes the complete framed BLAKE3 `ExportManifest.abi_hash` bit-for-bit matching Rust.
+compute_manifest_digest(
+  spec: ExportModuleSpec,
+  type_plan: TypeNamePlan,
+  functions: [ExportedFnPlan],
+  uses_arena: bool,
+  uses_dlpack: bool,
+) -> Digest {
+  h0 = hasher_new(#type)
+    .write_str(export_manifest_hash_domain())
+    .write_str(spec.prefix)
+    .write_str(spec.version)
+    .write_u8(c_abi_target_tag(spec.target))
+    .write_u8(abi_standard_tag(spec.standard))
+    .write_bool(uses_arena)
+    .write_bool(uses_dlpack)
+    .write_u64(type_plan.opaque_names.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < type_plan.opaque_names.len;
+    h' = h.write_str(type_plan.opaque_names[i] else #outOfBounds -> "");
+  }.h;
+  def_te = TypeNameEntry(tid: 0, canonical_name: "", abi_digest: digest_zero(), size: 0, align: 1);
+  h2 = loop i {
+    initial .h = h1.write_u64(type_plan.ordered_types.len);
+    while i < type_plan.ordered_types.len;
+    t = type_plan.ordered_types[i] else #outOfBounds -> def_te;
+    h' = h.write_str(t.canonical_name).write_bytes(t.abi_digest.bytes);
+  }.h;
+  h3 = loop i {
+    initial .h = h2.write_u64(functions.len);
+    while i < functions.len;
+    f = functions[i] else #outOfBounds -> default_fn_plan();
+    h' = hash_fn_plan(h, f);
+  }.h;
+  h3.finish
+}
+
+/// Returns `true` iff [fields] matches a 2-field `{ size_t len; T *items|ptr; }` slice struct.
+local is_slice_struct(arena: CTypeArena, fields: [CFieldDef]) -> bool {
+  if fields.len != 2 { false } else {
+    r = loop i {
+      initial .has_len = false;
+      initial .has_ptr = false;
+      while i < 2;
+      f = fields[i] else #outOfBounds -> c_field_new("", 0);
+      is_sz = match c_type_arena_get(arena, f.ty) { #prim(#sizeT) -> true, _ -> false };
+      if f.name == "len" && is_sz {
+        has_len' = true;
+      };
+      is_p = match c_type_arena_get(arena, f.ty) { #pointer(_) -> true, _ -> false };
+      if (f.name == "items" || f.name == "ptr") && is_p {
+        has_ptr' = true;
+      };
+    };
+    r.has_len && r.has_ptr
+  }
+}
+
+/// Iterative walk over by-value structs collecting nested string, slice, and tagged-union checks.
+collect_nested_struct_checks(
+  arena: CTypeArena,
+  str_name: Utf8String,
+  param_index: int,
+  param_name: Utf8String,
+  root_tid: CTypeId,
+  out0: [BoundaryCheckStep],
+) -> [BoundaryCheckStep] {
+  empty_stk: [(CTypeId, [Utf8String])] = [];
+  empty_path: [Utf8String] = [];
+  loop {
+    initial stack: [(CTypeId, [Utf8String])] = [(root_tid, empty_path)];
+    initial .out = out0;
+    while stack.len > 0;
+    rest, item = stack.pop() else #empty -> (empty_stk, (-1, empty_path));
+    tid, path = item;
+    match c_type_arena_get(arena, tid) {
+      #cStruct(def) -> if def.name == str_name {
+        step = BoundaryCheckStep(param_index:, param_name:, field_path: path, kind: #utf8AndTrailingNul);
+        out' = out.push(step);
+        stack' = rest;
+      } else if is_slice_struct(arena, def.fields) {
+        step = BoundaryCheckStep(param_index:, param_name:, field_path: path, kind: #nonNullIfNonEmpty);
+        out' = out.push(step);
+        stack' = rest;
+      } else {
+        stack' = loop i {
+          initial .s = rest;
+          while i < def.fields.len;
+          f = def.fields[def.fields.len - 1 - i] else #outOfBounds -> c_field_new("", 0);
+          s' = s.push((f.ty, path.push(f.name)));
+        }.s;
+      },
+      #taggedUnion(tu) -> {
+        vtags = loop i {
+          initial .ts: [int] = [];
+          while i < tu.variants.len;
+          v = tu.variants[i] else #outOfBounds -> CTaggedVariant(name: "", tag: 0, payload: #none);
+          ts' = ts.push(v.tag);
+        }.ts;
+        out' = out.push(
+          BoundaryCheckStep(param_index:, param_name:, field_path: path, kind: #validUnionTag(vtags)),
+        );
+        stack' = rest;
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.out
+}

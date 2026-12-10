@@ -1,0 +1,86 @@
+//! Execution drivers for `DirectRingBuffer` and 1D boundary-unswitched stencil kernels.
+//!
+//! Mirrors: crates/zed-codegen/src/loop_gen_exec.rs
+
+import codegen.loop_gen_body.{LoopGenError};
+
+import codegen.loop_gen_emit.{CompiledLoopKernel};
+
+import codegen.loop_gen_ref.{
+  eval_direct_ring_body_ref,
+  eval_direct_ring_ref,
+  eval_stencil_1d_body_ref,
+  eval_stencil_1d_ref,
+};
+
+import codegen.s2_core.wavefront.{tile_middle_unswitch_boundaries};
+
+import rt.word.{Word, word_as_atom, word_as_int};
+
+/// Extracts an `i64` scalar from [word], reporting `#failureAtom` on bare failure atoms.
+word_to_i64(word: Word, wave: int, cell_idx: int) -> #ok(int) | #err(LoopGenError) {
+  match word_as_int(word) {
+    #none -> match word_as_atom(word) {
+      #none -> #err(#invalidSpec("expected scalar int word in loop_gen kernel buffer")),
+      aid -> #err(#wavefrontErr(#failureAtom(wave, cell_idx, aid))),
+    },
+    n -> #ok(n),
+  }
+}
+
+/// Executes a compiled `DirectRingBuffer` kernel against [sentinels] for [n_steps].
+exec_direct_ring_jit(kernel: CompiledLoopKernel, sentinels: [[int]], n_steps: int) -> #ok([int])
+  | #err(LoopGenError) {
+  match kernel.plan.exec_plan {
+    #directRingBuffer(var_count, max_lookback, _, _) -> {
+      ok_rows = sentinels.len >= max_lookback
+        && loop i {
+          initial .ok = true;
+          while i < sentinels.len && ok;
+          if (sentinels[i] else #outOfBounds -> []).len != var_count {
+            ok' = false;
+          };
+        }.ok;
+      if !ok_rows { #err(#invalidSpec("sentinel rows mismatch DirectRingBuffer")) } else {
+        match kernel.plan.body {
+          #some(body) -> eval_direct_ring_body_ref(body, sentinels, max_lookback, n_steps),
+          #none -> eval_direct_ring_ref(sentinels, max_lookback, n_steps),
+        }
+      }
+    },
+    _ -> #err(#invalidSpec("kernel is not DirectRingBuffer")),
+  }
+}
+
+/// Executes one boundary-unswitched 1D stencil step over [prev_row] using [kernel].
+exec_stencil_1d_step_in_ring(kernel: CompiledLoopKernel, prev_row: [int]) -> #ok([int]) | #err(LoopGenError) {
+  match kernel.plan.exec_plan {
+    #unswitched1DStencil(width, halo, weights, divisor, ft) -> if prev_row.len != width {
+      #err(#invalidSpec("1D stencil buffer width mismatch"))
+    } else {
+      eff_l = if halo.left_halo > 1 then halo.left_halo else 1;
+      eff_r = if halo.right_halo > 1 then halo.right_halo else 1;
+      _ = tile_middle_unswitch_boundaries(width, eff_l, eff_r);
+      match kernel.plan.body {
+        #some(body) -> eval_stencil_1d_body_ref(body, prev_row, 1),
+        #none -> eval_stencil_1d_ref(prev_row, weights, divisor, ft, 1),
+      }
+    },
+    _ -> #err(#invalidSpec("kernel is not Unswitched1DStencil")),
+  }
+}
+
+/// Executes [steps] generations of a compiled `Unswitched1DStencil` kernel starting from [init].
+exec_stencil_1d_jit(kernel: CompiledLoopKernel, init: [int], steps: int) -> #ok([int]) | #err(LoopGenError) {
+  match kernel.plan.exec_plan {
+    #unswitched1DStencil(width, _, weights, divisor, ft) -> if init.len != width {
+      #err(#invalidSpec("init row length mismatch"))
+    } else {
+      match kernel.plan.body {
+        #some(body) -> eval_stencil_1d_body_ref(body, init, steps),
+        #none -> eval_stencil_1d_ref(init, weights, divisor, ft, steps),
+      }
+    },
+    _ -> #err(#invalidSpec("kernel is not Unswitched1DStencil")),
+  }
+}

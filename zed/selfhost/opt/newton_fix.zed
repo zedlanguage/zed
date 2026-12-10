@@ -1,0 +1,134 @@
+//! Newtonian semiring fixpoint acceleration and superior-function best-first polynomial equation solvers
+//! (`R7-02a/cost-extract`, `design/05-compilation-and-runtime/03-optimization-and-certs.md §5`, `[Newton]` /
+//! `[KnuthDijkstra]` / `[Khamis]` / `[Kerr]`).
+//!
+//! Mirrors: crates/zed-opt/src/newton_fix.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed, providing a unified
+//! entry-point facade over the `opt.newton_fix` submodules (`semiring`, `semiring_ext`, `semiring_ops`,
+//! `poly`, `poly_ops`, `solver`, `solver_ops`, `solver_heap`, `solver_selective`, `tropical_exact`, and
+//! `tropical_exact_ops`).
+//!
+//! ## Invariants
+//! - Every solver entry point validates its configuration and polynomial system fail-closed.
+//! - Exact signed-tropical `TropicalI64` systems lift automatically to exact `i128` (`#trop128`) during
+//!   Newton, Kleene, and matrix closure, with sticky `#overflow` poison and fail-closed projection.
+//! - Selective-superior systems solve in strictly $O((V + E) \log V)$ time via
+//!   [newton_solve_selective_superior].
+
+import opt.newton_fix.poly.{
+  NewtonConfig,
+  NewtonError,
+  NewtonSolveOut,
+  PolyExpr,
+  PolySystem,
+  PolyTerm,
+  PolyVar,
+  newton_config_default,
+  poly_expr_new,
+  poly_system_new,
+  poly_system_with_vars,
+  poly_term_constant,
+  poly_term_new,
+};
+
+import opt.newton_fix.semiring.{SemiVal, SemiringKind};
+
+import opt.newton_fix.solver.{solve_kleene_naive, solve_newton};
+
+import opt.newton_fix.solver_ops.{kleene_star_matrix};
+
+import opt.newton_fix.solver_selective.{solve_selective_superior};
+
+/// Returns the default Newtonian solver configuration (`max_rounds = 128`, `max_scc_dim = 64`).
+///
+/// ## Returns
+/// Default `NewtonConfig`.
+newton_default_config() -> NewtonConfig = newton_config_default();
+
+/// Creates an empty polynomial equation system over semiring [kind].
+///
+/// ## Params
+/// - [kind]: Governing `SemiringKind`.
+///
+/// ## Returns
+/// Empty `PolySystem`.
+newton_poly_system_new(kind: SemiringKind) -> PolySystem = poly_system_new(kind);
+
+/// Creates a polynomial equation system with [n] zero-initialized equations over [kind].
+///
+/// ## Params
+/// - [kind]: Governing `SemiringKind`.
+/// - [n]: Variable count.
+///
+/// ## Returns
+/// Initialized `PolySystem`.
+newton_poly_system_with_vars(kind: SemiringKind, n: int) -> PolySystem = poly_system_with_vars(kind, n);
+
+/// Creates an empty (`0`) polynomial expression.
+///
+/// ## Returns
+/// Empty `PolyExpr`.
+newton_poly_expr_new() -> PolyExpr = poly_expr_new();
+
+/// Creates a constant monomial term with coefficient [coeff].
+///
+/// ## Params
+/// - [coeff]: Semiring coefficient `SemiVal`.
+///
+/// ## Returns
+/// Constant `PolyTerm`.
+newton_poly_term_constant(coeff: SemiVal) -> PolyTerm = poly_term_constant(coeff);
+
+/// Creates a canonical monomial term `coeff ⊗ ∏ vars` with variables sorted ascending.
+///
+/// ## Params
+/// - [coeff]: Leading semiring coefficient.
+/// - [vars]: Variable factor handles.
+///
+/// ## Returns
+/// Canonically sorted `PolyTerm`.
+newton_poly_term_new(coeff: SemiVal, vars: [PolyVar]) -> PolyTerm = poly_term_new(coeff, vars);
+
+/// Computes the exact $O(\text{dim}^3)$ Lehmann Kleene star closure `A* = I ⊕ A ⊕ A^2 ⊕ ...`.
+///
+/// ## Params
+/// - [mat]: Flat row-major `dim × dim` matrix.
+/// - [dim]: Square matrix dimension.
+/// - [kind]: Governing `SemiringKind`.
+///
+/// ## Returns
+/// Closed matrix `A*`, or `NewtonError` (`#matrixDimMismatch` or `#overflow`).
+newton_kleene_star_matrix(mat: [SemiVal], dim: int, kind: SemiringKind) -> [SemiVal]
+  | NewtonError = kleene_star_matrix(mat, dim, kind);
+
+/// Solves [sys] via Tarjan-SCC block-triangular Esparza-Kiefer-Luttenberger Newton iteration.
+///
+/// ## Params
+/// - [sys]: Input `PolySystem`.
+/// - [config]: Solver caps (`NewtonConfig`).
+///
+/// ## Returns
+/// `NewtonSolveOut` on success, or `NewtonError`.
+newton_solve(sys: PolySystem, config: NewtonConfig) -> NewtonSolveOut | NewtonError = solve_newton(
+  sys,
+  config,
+);
+
+/// Solves [sys] over any selective-superior semiring in $O((V + E) \log V)$ Knuth-Dijkstra time.
+///
+/// ## Params
+/// - [sys]: Input selective-superior `PolySystem`.
+///
+/// ## Returns
+/// Exact fixpoint vector `[SemiVal]`, or `NewtonError`.
+newton_solve_selective_superior(sys: PolySystem) -> [SemiVal] | NewtonError = solve_selective_superior(sys);
+
+/// Solves [sys] via reference naive Kleene iteration (`v^(k+1) = F(v^(k))`).
+///
+/// ## Params
+/// - [sys]: Input `PolySystem`.
+/// - [max_rounds]: Strictly positive round budget (`>= 1`).
+///
+/// ## Returns
+/// `NewtonSolveOut` on success, or `NewtonError`.
+newton_solve_kleene_naive(sys: PolySystem, max_rounds: int) -> NewtonSolveOut
+  | NewtonError = solve_kleene_naive(sys, max_rounds);

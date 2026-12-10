@@ -1,0 +1,134 @@
+//! Parallel `Always`, `Guarded`, and thunk definition CLIF lowering for `NodeKind::ParFork`.
+//!
+//! Mirrors: crates/zed-codegen/src/par_fork/lower.rs
+
+import codegen.par_fork.inline.{
+  ParForkLaneMeta,
+  ParForkLowerState,
+  ParForkMeta,
+  emit_par_fork_inline,
+  emit_parallel_out_join,
+  emit_zero_init_word_slot,
+};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{
+  ClifFunc,
+  ClifModule,
+  clif_emit,
+  clif_fresh_blk,
+  clif_fresh_val,
+  clif_func_new,
+  clif_module_add_func,
+};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{ForkMode, IdSpan, JoinMode};
+
+/// Evaluates a `ForkGuard` SSA register as a non-zero boolean predicate.
+eval_guard_bool(f: ClifFunc, guard_reg: Utf8String) -> (ClifFunc, Utf8String) {
+  (f1, b) = clif_fresh_val(f);
+  (clif_emit(f1, "  " ++ b ++ " = icmp_imm ne " ++ guard_reg ++ ", 0"), b)
+}
+
+/// Defines one outlined `ParFork` lane thunk `(ctx, env_ptr, cancel_ptr) -> (tag, payload)`.
+define_one_par_fork_thunk(
+  m: ClifModule,
+  meta: ParForkMeta,
+  lane_idx: int,
+  lane: ParForkLaneMeta,
+) -> ClifModule {
+  f0 = clif_emit(
+    clif_func_new(lane.symbol, ["i64", "i64", "i64"], ["i64", "i64"]),
+    "block0(v0: i64, v1: i64, v2: i64):",
+  );
+  hdr = "  ; cancel_check v2; par_fork_node=" ++ int_str(meta.node) ++ " lane=" ++ int_str(lane_idx);
+  f1 = clif_emit(f0, hdr);
+  f2 = clif_emit(
+    f1,
+    "  ; load_env fwd="
+      ++ int_str(meta.fwd_len)
+      ++ " outer="
+      ++ int_str(lane.outer_bindings.len)
+      ++ " branch=r"
+      ++ int_str(lane.branch),
+  );
+  f3 = clif_emit(f2, "  return v0, v1");
+  clif_module_add_func(m, f3)
+}
+
+/// Lowers `NodeKind::ParFork` (`Inline`, `Always`, or `Guarded`) into CLIF SSA on [f].
+emit_par_fork(
+  zir: ZirModule,
+  state: ParForkLowerState,
+  f: ClifFunc,
+  nid: NodeId,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  branches: IdSpan,
+  outputs: [ValueId],
+  has_active_fuel: bool,
+) -> ClifFunc {
+  if fork_mode == #inline || has_active_fuel {
+    emit_par_fork_inline(zir, f, join_mode, branches, outputs)
+  } else if fork_mode == #always {
+    emit_par_fork_parallel(zir, state, f, nid, join_mode, spec_arm_mask, outputs)
+  } else {
+    (f1, gb) = eval_guard_bool(f, "v_guard");
+    (f2, par_b) = clif_fresh_blk(f1);
+    (f3, inl_b) = clif_fresh_blk(f2);
+    (f4, join_b) = clif_fresh_blk(f3);
+    f5 = clif_emit(f4, "  brif " ++ gb ++ ", " ++ par_b ++ ", " ++ inl_b);
+    f6 = clif_emit(f5, par_b ++ ":");
+    f7 = emit_par_fork_parallel(zir, state, f6, nid, join_mode, spec_arm_mask, outputs);
+    f8 = clif_emit(f7, "  jump " ++ join_b);
+    f9 = clif_emit(f8, inl_b ++ ":");
+    f10 = emit_par_fork_inline(zir, f9, join_mode, branches, outputs);
+    f11 = clif_emit(f10, "  jump " ++ join_b);
+    clif_emit(f11, join_b ++ ":")
+  }
+}
+
+/// Emits the runtime parallel dispatch call for `Always` or `Guarded`-true `ParFork`.
+local emit_par_fork_parallel(
+  zir: ZirModule,
+  state: ParForkLowerState,
+  f: ClifFunc,
+  nid: NodeId,
+  join_mode: JoinMode,
+  spec_arm_mask: int,
+  outputs: [ValueId],
+) -> ClifFunc {
+  def_meta: ParForkMeta = ParForkMeta(node: -1, lanes: [], env_values: [], fwd_len: 0, headroom_pct: 25);
+  meta_idx = state.fork_by_node.get(nid) else #notFound -> -1;
+  meta = state.forks[meta_idx] else #outOfBounds -> def_meta;
+  k = meta.lanes.len;
+  f0 = clif_emit(f, "  ; par_fork_parallel lanes=" ++ int_str(k) ++ " env=" ++ int_str(meta.env_values.len));
+  match join_mode {
+    #all -> {
+      f1 = emit_zero_init_word_slot(f0, "out_slot", if outputs.len > 1 then outputs.len else 1);
+      (f2, st) = clif_fresh_val(f1);
+      (f3, sp) = clif_fresh_val(f2);
+      call_s = "  " ++ st ++ ", " ++ sp ++ " = call %zed_rt_par_fork_all(lanes, " ++ int_str(k) ++ ")";
+      f4 = clif_emit(f3, call_s);
+      emit_parallel_out_join(zir, f4, st, sp, "out_slot", outputs)
+    },
+    #cancelOnFalse -> clif_emit(f0, "  call %zed_rt_par_bool_run(op=0, lanes=" ++ int_str(k) ++ ")"),
+    #cancelOnTrue -> clif_emit(f0, "  call %zed_rt_par_bool_run(op=1, lanes=" ++ int_str(k) ++ ")"),
+    #speculativeSelect -> clif_emit(
+      f0,
+      "  call %zed_rt_par_fork_spec_select(lanes="
+        ++ int_str(k)
+        ++ ", mask="
+        ++ int_str(spec_arm_mask)
+        ++ ", headroom="
+        ++ int_str(meta.headroom_pct)
+        ++ ")",
+    ),
+  }
+}

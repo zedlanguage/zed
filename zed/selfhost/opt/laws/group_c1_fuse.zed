@@ -1,0 +1,307 @@
+//! Law 13 (`FixFusion`): fuse two adjacent `#theta` loops sharing one induction driver.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_c1.rs (`apply_fix_fusion`, `try_fuse_lockstep_thetas`,
+//! `emit_fused_theta`, `same_value_or_int_const`, `same_induction_driver`) 1-to-1 in pure
+//! `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Both bodies are pure and total, the second loop reads no output of the first, and both start from the
+//!   same value or equal integer constant.
+//! - Both bodies step `i' = i ⊕ c` and test `cmp(i or i', bound)` with identical ops and constants.
+//! - The fused body keeps the first loop's continuation flag and index result, then both carried tails.
+
+import opt.laws.clone.{inline_region_into, node_span, region_tree_uses_any_set, set_region_results};
+
+import opt.laws.group_c1.{facts_of};
+
+import opt.laws.guards.{debug_filter_allows, is_pure_total_region};
+
+import opt.laws.index.{ModuleIndex, idx_const_of, idx_producer, prim_op_eq};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_has_budget,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{batch_create_region, batch_emit_node};
+
+import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// A pair of adjacent `#theta` nodes with their bodies.
+///
+/// ## Fields
+/// - [t1]: First `#theta` `NodeId`.
+/// - [b1]: First body `RegionId`.
+/// - [t2]: Second `#theta` `NodeId` (fusion anchor).
+/// - [b2]: Second body `RegionId`.
+struct ThetaPair { t1: int, b1: int, t2: int, b2: int }
+
+/// Induction-driver signature of one `#theta` body.
+///
+/// ## Fields
+/// - [ok]: `true` when the body matches the driver shape.
+/// - [step_op]: Step `PrimOp`.
+/// - [step_c]: Integer step constant.
+/// - [cmp_op]: Compare `PrimOp`.
+/// - [bound_c]: Integer bound constant.
+/// - [on_next]: `true` when the compare reads the stepped index.
+struct Driver { ok: bool, step_op: PrimOp, step_c: int, cmp_op: PrimOp, bound_c: int, on_next: bool }
+
+/// Result of [emit_fused_theta].
+///
+/// ## Fields
+/// - [m]: Updated `ZirModule`.
+/// - [b]: Updated `RewriteBatch`.
+/// - [ok]: `false` when an inlined body returned the wrong result count.
+/// - [outs]: Fused `#theta` output `ValueId`s.
+struct FusedOut { m: ZirModule, b: RewriteBatch, ok: bool, outs: [int] }
+
+/// Returns the `#theta` body of node [nid], or `-1` when [nid] is not a `#theta`.
+local theta_body(m: ZirModule, nid: int) -> int = if nid < 0 || nid >= m.nodes.len { -1 } else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind { #theta(body) -> body, _ -> -1 }
+};
+
+/// Applies Law 13 (`FixFusion`) to adjacent `#theta` pairs in every region (`apply_fix_fusion`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_fix_fusion(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  n_regions = m.regions.len;
+  res = loop rid {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while rid < n_regions;
+    reg: Region = cur_m.regions[rid] else #outOfBounds -> default_region();
+    (m2, b2) = fuse_region(cur_m, idx, config, cur_b, rid, reg.nodes);
+    cur_m' = m2;
+    cur_b' = b2;
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Scans the node list [nodes] of region [rid] for fusable adjacent `#theta` pairs.
+local fuse_region(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  nodes: [int],
+) -> (ZirModule, RewriteBatch) {
+  r = loop {
+    initial i = 0;
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i + 1 < nodes.len && batch_has_budget(cur_b);
+    (t1, t2) = (get_int(nodes, i, -1), get_int(nodes, i + 1, -1));
+    (bd1, bd2) = (theta_body(cur_m, t1), theta_body(cur_m, t2));
+    both = !batch_is_dead(cur_b, t1) && !batch_is_dead(cur_b, t2) && bd1 >= 0 && bd2 >= 0;
+    if both {
+      p = ThetaPair(t1:, b1: bd1, t2:, b2: bd2);
+      (m2, b2, fused) = try_fuse_lockstep_thetas(cur_m, idx, config, cur_b, rid, p);
+      cur_m' = m2;
+      cur_b' = b2;
+      i' = if fused then i + 2 else i + 1;
+    } else {
+      i' = i + 1;
+    };
+  };
+  (r.cur_m, r.cur_b)
+}
+
+/// Builds a membership set `Map(int, bool)` from [vs].
+local value_set(vs: [int]) -> Map(int, bool) {
+  empty_s: Map(int, bool) = Map();
+  loop i {
+    initial .s = empty_s;
+    while i < vs.len;
+    s' = s.set(get_int(vs, i, -1), true);
+  }.s
+}
+
+/// Returns `true` iff any value in [vs] is present in [set].
+local any_in(vs: [int], set: Map(int, bool)) -> bool = loop i {
+  initial .hit = false;
+  while i < vs.len && !hit;
+  if set.contains(get_int(vs, i, -1)) {
+    hit' = true;
+  };
+}.hit;
+
+/// Attempts lockstep fusion of the pair [p] in region [rid] (`try_fuse_lockstep_thetas`).
+local try_fuse_lockstep_thetas(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  p: ThetaPair,
+) -> (ZirModule, RewriteBatch, bool) {
+  (in1, in2) = (node_inputs_arr(m, p.t1), node_inputs_arr(m, p.t2));
+  (out1, out2) = (node_outputs_arr(m, p.t1), node_outputs_arr(m, p.t2));
+  (sp1, sp2) = (node_span(m, p.t1), node_span(m, p.t2));
+  out1_set = value_set(out1);
+  ok = in1.len > 0
+    && in2.len > 0
+    && is_pure_total_region(idx, p.b1)
+    && is_pure_total_region(idx, p.b2)
+    && !any_in(in2, out1_set)
+    && !region_tree_uses_any_set(m, p.b2, out1_set)
+    && same_value_or_int_const(m, idx, get_int(in1, 0, -1), get_int(in2, 0, -1))
+    && same_induction_driver(m, idx, p.b1, p.b2)
+    && debug_filter_allows(#fixFusion, [sp1, sp2], config);
+  if !ok { (m, batch, false) } else {
+    f = emit_fused_theta(m, idx, batch, rid, p, [in1, in2, out1, out2], sp1);
+    if !f.ok { (f.m, f.b, false) } else {
+      fo0 = get_int(f.outs, 0, -1);
+      s1 = subst_tail(batch_substitute(f.b, get_int(out1, 0, -1), fo0), out1, f.outs.slice(1, in1.len));
+      s2 = subst_tail(
+        batch_substitute(s1, get_int(out2, 0, -1), fo0),
+        out2,
+        f.outs.slice(in1.len, f.outs.len),
+      );
+      b3 = batch_add_matched(batch_mark_dead(batch_mark_dead(s2, p.t1), p.t2), p.t1);
+      b4 = batch_record_fire(b3, p.t2, #fixFusion, #fuse(p.t2, p.t1), #none);
+      (f.m, b4, true)
+    }
+  }
+}
+
+/// Substitutes `outs[k + 1]` with `repl[k]` for every zipped position.
+local subst_tail(b: RewriteBatch, outs: [int], repl: [int]) -> RewriteBatch = loop k {
+  initial .cur = b;
+  while k + 1 < outs.len && k < repl.len;
+  cur' = batch_substitute(cur, get_int(outs, k + 1, -1), get_int(repl, k, -1));
+}.cur;
+
+/// Resolves every value in [vs] through the batch substitution map.
+local resolve_all(b: RewriteBatch, vs: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < vs.len;
+  out' = out.push(batch_resolve(b, get_int(vs, i, -1)));
+}.out;
+
+/// Emits the fused `#theta` with both bodies inlined into one fresh body (`emit_fused_theta`).
+local emit_fused_theta(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  p: ThetaPair,
+  io: [[int]],
+  span: Span,
+) -> FusedOut {
+  in1: [int] = io[0] else #outOfBounds -> [];
+  in2: [int] = io[1] else #outOfBounds -> [];
+  out1: [int] = io[2] else #outOfBounds -> [];
+  out2: [int] = io[3] else #outOfBounds -> [];
+  fused_in = resolve_all(batch, in1).concat(resolve_all(batch, in2.slice(1, in2.len)));
+  (m1, b1, fused_body, f_params) = batch_create_region(m, batch, #thetaBody, facts_of(m, fused_in));
+  b1_args = f_params.slice(0, in1.len);
+  b2_args = [get_int(f_params, 0, -1)].concat(f_params.slice(in1.len, f_params.len));
+  (m2, b2, res1) = inline_region_into(m1, b1, idx, p.b1, fused_body, -1, b1_args);
+  (m3, b3, res2) = inline_region_into(m2, b2, idx, p.b2, fused_body, -1, b2_args);
+  if res1.len != in1.len + 1 || res2.len != in2.len + 1 { FusedOut(m: m3, b: b3, ok: false, outs: []) } else {
+    fused_res = res1.concat(res2.slice(2, res2.len));
+    m4 = set_region_results(m3, fused_body, fused_res);
+    out_facts = facts_of(m4, out1).concat(facts_of(m4, out2.slice(1, out2.len)));
+    (m5, b5, _, outs) = batch_emit_node(m4, b3, rid, p.t2, #theta(fused_body), fused_in, out_facts, span);
+    FusedOut(m: m5, b: b5, ok: true, outs:)
+  }
+}
+
+/// Returns `true` iff [a] and [b] are the same value or equal `#int` constants (`same_value_or_int_const`).
+local same_value_or_int_const(m: ZirModule, idx: ModuleIndex, a: int, b: int) -> bool = a == b
+  || match (idx_const_of(idx, m, a), idx_const_of(idx, m, b)) {
+    (#some(#int(x)), #some(#int(y))) -> x == y,
+    _ -> false,
+  };
+
+/// Extracts the induction-driver signature of body [rid].
+local extract_driver(m: ZirModule, idx: ModuleIndex, rid: int) -> Driver {
+  none = Driver(ok: false, step_op: #add, step_c: 0, cmp_op: #lt, bound_c: 0, on_next: false);
+  if rid < 0 || rid >= m.regions.len { none } else {
+    reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+    if reg.params.len == 0 || reg.results.len < 2 { none } else {
+      (p0, cont, next_i) = (
+        get_int(reg.params, 0, -1),
+        get_int(reg.results, 0, -1),
+        get_int(reg.results, 1, -1),
+      );
+      (step_n, cmp_n) = (idx_producer(idx, next_i), idx_producer(idx, cont));
+      if step_n < 0 || step_n >= m.nodes.len || cmp_n < 0 || cmp_n >= m.nodes.len { none } else {
+        snd = m.nodes[step_n] else #outOfBounds -> default_node();
+        cnd = m.nodes[cmp_n] else #outOfBounds -> default_node();
+        match (snd.kind, cnd.kind) {
+          (#prim(step_op), #prim(cmp_op)) -> {
+            step_in = node_inputs_arr(m, step_n);
+            cmp_in = node_inputs_arr(m, cmp_n);
+            cmp0 = get_int(cmp_in, 0, -1);
+            wired = step_in.len == 2
+              && get_int(step_in, 0, -1) == p0
+              && cmp_in.len == 2
+              && (cmp0 == p0 || cmp0 == next_i);
+            if !wired { none } else {
+              match (
+                idx_const_of(idx, m, get_int(step_in, 1, -1)),
+                idx_const_of(idx, m, get_int(cmp_in, 1, -1)),
+              ) {
+                (#some(#int(step_c)), #some(#int(bound_c))) -> Driver(
+                  ok: true,
+                  step_op:,
+                  step_c:,
+                  cmp_op:,
+                  bound_c:,
+                  on_next: cmp0 == next_i,
+                ),
+                _ -> none,
+              }
+            }
+          },
+          _ -> none,
+        }
+      }
+    }
+  }
+}
+
+/// Returns `true` iff bodies [b1] and [b2] have identical induction drivers (`same_induction_driver`).
+local same_induction_driver(m: ZirModule, idx: ModuleIndex, b1: int, b2: int) -> bool {
+  d1 = extract_driver(m, idx, b1);
+  d2 = extract_driver(m, idx, b2);
+  d1.ok
+    && d2.ok
+    && prim_op_eq(d1.step_op, d2.step_op)
+    && d1.step_c == d2.step_c
+    && prim_op_eq(d1.cmp_op, d2.cmp_op)
+    && d1.bound_c == d2.bound_c
+    && d1.on_next == d2.on_next
+}

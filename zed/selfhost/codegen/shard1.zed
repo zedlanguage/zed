@@ -1,0 +1,171 @@
+//! Shard 1 umbrella entry for `zed/selfhost/codegen/` (`abi_dual` through `lib`).
+//!
+//! Pure compiler package with `PortCaps = []`, unifying all 67 Shard 1 mirrored modules.
+
+import codegen.abi_dual.{abi_dual_classify_default, abi_dual_roundtrip_word};
+
+import codegen.abi_dual.codec.{tagged_word_int};
+
+import codegen.abi_map.{closure_trampoline_sig, const_blob_pool_new};
+
+import codegen.approx_math.{approx_reference_smoke};
+
+import codegen.atom_table.{atom_table_default, atom_table_to_le_bytes};
+
+import codegen.c_abi.{c_abi_build_type_bundle};
+
+import codegen.c_abi.types.{c_arena_prim, c_arena_struct, c_field_new, c_type_arena_new, layout_attr_default};
+
+import codegen.closure_gen.{declare_lambdas};
+
+import codegen.code_inspect.{emit_kind_as_str, inspect_config_default, inspect_module_codegen};
+
+import codegen.codegen_lib.{RootI64Graph, eval_root_i64};
+
+import codegen.coll_ops.{coll_decl_specs};
+
+import codegen.dwarf5.{FuncDebugRecord, FuncLineLoc, emit_dwarf5_sections};
+
+import codegen.dwarf5_read.{inspect_dwarf5_line_section};
+
+import codegen.ffi_call.{ffi_call_audit_sealed_link};
+
+import codegen.ffi_call.seal.{ObjectSymbolRecord, sealed_policy_with_standard_os_abi};
+
+import codegen.ffi_export.{ffi_export_build_all};
+
+import codegen.ffi_export.spec.{ExportFnSpec, ExportModuleSpec, export_param_plain};
+
+import codegen.gpu.{validate_cuda_arch};
+
+import codegen.intrinsics.{target_intrinsic_lowering};
+
+import codegen.intrinsics_emit.{scalar_op_from_id};
+
+import codegen.jit.{jit_compile_plan, jit_config_default};
+
+import codegen.join_ops.{join_decl_specs};
+
+import span.types.{span_synthetic};
+
+import zir.facts.{domain_summary_from_interval, int_interval_closed};
+
+import zir.intrinsics.{cpu_feat_popcnt};
+
+import zir.ir.{zir_module_new};
+
+import zir.rc_model.{module_rc_plan_empty};
+
+/// Sub-probe covering `c_abi`, `dwarf5`, `ffi_call`, and `ffi_export` for [shard1_smoke_checksum].
+local shard1_smoke_c_ffi() -> int {
+  a0, t_u8 = c_arena_prim(c_type_arena_new(), #u8);
+  a1, t_i64 = c_arena_prim(a0, #i64);
+  a2, t_st = c_arena_struct(
+    a1,
+    "Pair",
+    [c_field_new("a", t_u8), c_field_new("b", t_i64)],
+    layout_attr_default(),
+  );
+  c_sz = match c_abi_build_type_bundle(a2, t_st, #sysVAmd64, #c11, "P") {
+    #ok(b) -> b.layout.size,
+    #err(_) -> 0,
+  };
+  dw = emit_dwarf5_sections(
+    [
+      FuncDebugRecord(
+        func_id: 0,
+        name: "main",
+        code_base: 4096,
+        code_size: 16,
+        decl_file: 0,
+        decl_line: 3,
+        decl_col: 1,
+        span: span_synthetic(),
+        line_locs: [FuncLineLoc(pc_offset: 0, file_idx: 0, line: 3, column: 1)],
+      ),
+    ],
+    ["main.zed"],
+    ".",
+    "main.zed",
+    #none,
+    Map(),
+  );
+  dw_cnt = match inspect_dwarf5_line_section(dw.debug_line) { #ok(es) -> es.len, #err(_) -> 0 };
+  s1 = ObjectSymbolRecord(name: "api_fn", binding: #globalBind, visibility: #defaultVis, is_defined: true);
+  s2 = ObjectSymbolRecord(
+    name: "zed_rt_alloc",
+    binding: #localBind,
+    visibility: #defaultVis,
+    is_defined: true,
+  );
+  seal_ok = match ffi_call_audit_sealed_link(
+    [s1, s2],
+    [],
+    ["-L/usr/lib"],
+    sealed_policy_with_standard_os_abi(["api_fn"], []),
+  ) {
+    #ok(_) -> 1,
+    #err(_) -> 0,
+  };
+  exp_spec = ExportModuleSpec(
+    prefix: "demo",
+    version: "1.0.0",
+    target: #sysVAmd64,
+    standard: #c11,
+    exported_types: [t_st],
+    functions: [
+      ExportFnSpec(
+        c_symbol: "demo_add",
+        zed_name: "add",
+        kind: #cExport,
+        params: [export_param_plain("x", t_i64)],
+        ret_c_ty: t_i64,
+        ret_mode: #directValue,
+        monomorph_args: [],
+        failure_atoms: [],
+      ),
+    ],
+  );
+  exp_ok = match ffi_export_build_all(a2, exp_spec) { #ok(_) -> 1, #err(_) -> 0 };
+  c_sz + dw_cnt + seal_ok + exp_ok
+}
+
+/// Smoke probe verifying core Shard 1 subsystems end-to-end with zero heap leaks.
+shard1_smoke_checksum() -> int {
+  atoms = atom_table_default();
+  ab = atom_table_to_le_bytes(atoms);
+  sig = closure_trampoline_sig();
+  _ = const_blob_pool_new();
+  dom = domain_summary_from_interval(int_interval_closed(0, 100));
+  np = abi_dual_classify_default(#int, dom);
+  rt_ok = match abi_dual_roundtrip_word(np, tagged_word_int(42)) { #ok(_) -> 1, #err(_) -> 0 };
+  ap_ok = if approx_reference_smoke() then 1 else 0;
+  gpu_ok = match validate_cuda_arch("sm_86") { #ok -> 1, #err(_) -> 0 };
+  intr_ok = match target_intrinsic_lowering(#x86_64, cpu_feat_popcnt(), #bitPopcount) {
+    #nativeInst(_) -> 1,
+    #fallbackToZedBody -> 0,
+  };
+  sc_ok = match scalar_op_from_id(#bitPopcount) { #none -> 0, _ -> 1 };
+  zm = zir_module_new();
+  _, _ = declare_lambdas(zm);
+  _ = inspect_module_codegen(zm, #none, inspect_config_default());
+  _ = emit_kind_as_str(#clif);
+  jit_ok = match jit_compile_plan(zm, module_rc_plan_empty(), jit_config_default()) {
+    #ok(_) -> 1,
+    #err(_) -> 0,
+  };
+  g = RootI64Graph(ops: [#constI64(20), #constI64(22), #addI64(0, 1)], result: #some(2));
+  root_v = match eval_root_i64(g) { #ok(v) -> v, #err(_) -> 0 };
+  ab.len
+    + sig.params.len
+    + rt_ok
+    + ap_ok
+    + shard1_smoke_c_ffi()
+    + gpu_ok
+    + intr_ok
+    + sc_ok
+    + jit_ok
+    + coll_decl_specs().len
+    + join_decl_specs().len
+    + root_v
+}

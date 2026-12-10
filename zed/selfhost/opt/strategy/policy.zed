@@ -1,0 +1,143 @@
+//! Pipeline validation policies, fail-closed error definitions, certified pipeline outputs, and baseline
+//! comparison types.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/policy.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - [pipeline_digest_domain] matches Rust `PIPELINE_DIGEST_DOMAIN` verbatim.
+//! - Every [PhaseValidationError] variant maps 1-to-1 to Rust `PhaseValidationError`.
+
+import hash.digest.{Digest};
+
+import opt.strategy.types.{ClassicalPassId, MiddleEndPhase, PassComplexity};
+
+/// Returns the canonical BLAKE3 domain tag for validated phase-ordering pipeline digests.
+///
+/// ## Returns
+/// `"zed.opt.phase_pipeline.v1"`.
+pipeline_digest_domain() -> Utf8String = "zed.opt.phase_pipeline.v1";
+
+/// Validation policy governing phase-ordering pipeline verification.
+///
+/// ## Fields
+/// - [debug_mode]: Enforce `--debug` source-location preservation filter.
+/// - [cryptosafe_mode]: Enforce `@cryptosafe` constant-time safety filter.
+/// - [zed_rvsdg_mode]: When `true`, `#eliminatedByConstruction` prerequisites are satisfied statically by
+///   RVSDG ZIR invariants and rejected if scheduled redundantly.
+/// - [max_complexity]: Maximum permitted worst-case complexity (`zed_cost` in RVSDG mode, `classical_cost` in
+///   classical mode).
+struct PipelinePolicy {
+  debug_mode: bool,
+  cryptosafe_mode: bool,
+  zed_rvsdg_mode: bool,
+  max_complexity: PassComplexity,
+}
+
+/// Classical C/C++ `-O3` policy allowing up to $O(n^3)$ passes and requiring explicit prerequisites.
+///
+/// ## Returns
+/// Classical `-O3` [PipelinePolicy].
+pipeline_policy_classical_o3() -> PipelinePolicy = PipelinePolicy(
+  debug_mode: false,
+  cryptosafe_mode: false,
+  zed_rvsdg_mode: false,
+  max_complexity: #oN3,
+);
+
+/// Standard Zed RVSDG optimization policy ($O(n \log n)$ ceiling, zero eliminated pass redundancy).
+///
+/// ## Returns
+/// Zed speed [PipelinePolicy].
+pipeline_policy_zed_speed() -> PipelinePolicy = PipelinePolicy(
+  debug_mode: false,
+  cryptosafe_mode: false,
+  zed_rvsdg_mode: true,
+  max_complexity: #oNLogN,
+);
+
+/// Zed `--debug` location-preserving policy.
+///
+/// ## Returns
+/// Zed debug [PipelinePolicy].
+pipeline_policy_zed_debug() -> PipelinePolicy = PipelinePolicy(
+  debug_mode: true,
+  cryptosafe_mode: false,
+  zed_rvsdg_mode: true,
+  max_complexity: #oNLogN,
+);
+
+/// Zed `@cryptosafe` constant-time secret-bearing policy.
+///
+/// ## Returns
+/// Zed cryptosafe [PipelinePolicy].
+pipeline_policy_zed_cryptosafe() -> PipelinePolicy = PipelinePolicy(
+  debug_mode: false,
+  cryptosafe_mode: true,
+  zed_rvsdg_mode: true,
+  max_complexity: #oNLogN,
+);
+
+/// Fail-closed validation error returned when a pass schedule or dependency graph violates phase-ordering,
+/// acyclicity, `--debug`, `@cryptosafe`, soundness, or complexity rules.
+///
+/// ## Variants
+/// - [#emptyPipeline]: Pipeline contained zero passes.
+/// - [#rejectedForSoundness]: `(index, pass)` rejected for semantic soundness.
+/// - [#redundantEliminatedPass]: `(index, pass)` scheduled redundantly in RVSDG mode.
+/// - [#debugUnsafePass]: `(index, pass)` disallowed under `--debug`.
+/// - [#cryptosafeUnsafePass]: `(index, pass)` forbidden inside `@cryptosafe` regions.
+/// - [#complexityCapExceeded]: `(index, pass, actual, limit)` exceeded policy ceiling.
+/// - [#illegalPhaseOrder]: `(index, prev_pass, prev_phase, pass, phase)` moved backwards in phase.
+/// - [#missingPrerequisite]: `(index, pass, missing)` lacked an earlier prerequisite pass.
+/// - [#conflictingPasses]: `(index, earlier, later)` scheduled mutually conflicting passes.
+/// - [#invalidDependencyEdge]: `(from, to, len)` referenced an out-of-bounds stage index.
+/// - [#cyclicPassDependency]: `(scc_len, sample_stage)` detected a cycle via Tarjan SCC.
+/// - [#dependencyOrderViolated]: `(from, to)` violated schedule order (`from >= to`).
+type PhaseValidationError = #emptyPipeline
+  | #rejectedForSoundness(int, ClassicalPassId)
+  | #redundantEliminatedPass(int, ClassicalPassId)
+  | #debugUnsafePass(int, ClassicalPassId)
+  | #cryptosafeUnsafePass(int, ClassicalPassId)
+  | #complexityCapExceeded(int, ClassicalPassId, PassComplexity, PassComplexity)
+  | #illegalPhaseOrder(int, ClassicalPassId, MiddleEndPhase, ClassicalPassId, MiddleEndPhase)
+  | #missingPrerequisite(int, ClassicalPassId, ClassicalPassId)
+  | #conflictingPasses(int, ClassicalPassId, ClassicalPassId)
+  | #invalidDependencyEdge(int, int, int)
+  | #cyclicPassDependency(int, int)
+  | #dependencyOrderViolated(int, int);
+
+/// Content-addressed certified optimization pipeline produced by pipeline validation.
+///
+/// ## Fields
+/// - [policy]: Policy under which this pipeline was certified.
+/// - [passes]: Validated pass sequence in execution order.
+/// - [phases_mask]: Bitmask of `MiddleEndPhase` ordinals present in [passes].
+/// - [eliminated_count]: Number of `#eliminatedByConstruction` passes scheduled (`0` in RVSDG mode).
+/// - [max_classical_cost]: Highest classical complexity present in [passes].
+/// - [max_zed_cost]: Highest Zed RVSDG complexity present in [passes].
+/// - [pipeline_digest]: Canonical BLAKE3 `Digest` over policy, pass order, and explicit dependencies.
+struct ValidatedPhasePipeline {
+  policy: PipelinePolicy,
+  passes: [ClassicalPassId],
+  phases_mask: int,
+  eliminated_count: int,
+  max_classical_cost: PassComplexity,
+  max_zed_cost: PassComplexity,
+  pipeline_digest: Digest,
+}
+
+/// Quantitative comparison between a classical compiler pipeline and Zed's reduced RVSDG pipeline.
+///
+/// ## Fields
+/// - [baseline_len]: Pass count in the classical baseline pipeline.
+/// - [reduced_len]: Pass count in the reduced Zed pipeline.
+/// - [baseline_eliminated_passes]: Number of `#eliminatedByConstruction` passes in baseline.
+/// - [baseline_superlinear_count]: Number of super-$O(n \log n)$ passes in baseline under classical costs.
+/// - [reduced_superlinear_count]: Number of super-$O(n \log n)$ passes in reduced under Zed RVSDG costs.
+struct PipelineComparison {
+  baseline_len: int,
+  reduced_len: int,
+  baseline_eliminated_passes: int,
+  baseline_superlinear_count: int,
+  reduced_superlinear_count: int,
+}

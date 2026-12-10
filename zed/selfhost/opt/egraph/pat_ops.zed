@@ -1,0 +1,385 @@
+//! Strictly iterative pattern validation, variable extraction, and RHS instantiation.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/pat.rs.
+//!
+//! Companion submodule to `opt.egraph.pat` (mirroring validation and instantiation methods in
+//! `crates/zed-opt/src/egraph/pat.rs`) with zero recursion.
+//!
+//! Invariants: a valid pattern is non-empty, acyclic, has in-bounds handles, and expands to at most
+//! `max_nodes` tree nodes; every RHS variable must be bound on the LHS; instantiation runs in post-order, so
+//! children exist before their parents. Complexity: $O(p)$ for validation and instantiation of a $p$-node
+//! pattern, plus the insertion cost per node.
+
+import opt.egraph.core.{EGraph, EgIdResult, eg_add, eg_find};
+
+import opt.egraph.core_ac.{eg_add_ac_flattened};
+
+import opt.egraph.node.{
+  enode_binary,
+  enode_const_bool,
+  enode_const_f32,
+  enode_const_f64,
+  enode_const_int,
+  enode_const_rat,
+  enode_ct_select,
+  enode_op,
+  enode_unary,
+};
+
+import opt.egraph.node_limits.{eg_err_is_ok, eg_err_ok};
+
+import opt.egraph.pat.{
+  EPat,
+  EPatNode,
+  EmatchError,
+  default_max_pat_nodes,
+  em_err_cyclic_pattern,
+  em_err_empty_pattern,
+  em_err_invalid_pat_id,
+  em_err_is_ok,
+  em_err_ok,
+  em_err_pattern_too_large,
+  em_err_unbound_rhs_var,
+  epat_empty,
+  epat_node_empty,
+};
+
+import opt.egraph.pat_builder.{EPatBuilder};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import num.float.{canon_f64_from_bits};
+
+import num.float32.{canon_f32_from_bits};
+
+import zir.arr.{get_int, sort_dedup_ints, sorted_contains_int};
+
+/// Result of constructing and validating an `EPat`.
+///
+/// ## Fields
+/// - [pat]: validated `EPat` (or empty sentinel on error).
+/// - [err]: `EmatchError` (`tag == 0` on success).
+struct EPatBuildResult { pat: EPat, err: EmatchError }
+
+/// Pushes `(id, flag)` onto an $O(1)$-amortized explicit DFS stack.
+///
+/// ## Params
+/// - [ids]: node-id backing array.
+/// - [flags]: exit/ready flag backing array.
+/// - [top]: logical stack height.
+/// - [id]: `PatId` to push.
+/// - [flag]: exit/ready marker.
+///
+/// ## Returns
+/// Tuple `(ids2, flags2, top + 1)`.
+local dfs_push(ids: [int], flags: [bool], top: int, id: int, flag: bool) -> ([int], [bool], int) {
+  if top < ids.len { (set_int(ids, top, id), set_bool(flags, top, flag), top + 1) } else {
+    (ids.push(id), flags.push(flag), top + 1)
+  }
+}
+
+/// Checks acyclicity and expanded tree size `<= max_nodes` strictly iteratively via 3-color DFS.
+///
+/// ## Params
+/// - [pat]: candidate `EPat` (handles already bounds-checked).
+/// - [max_nodes]: maximum expanded tree size permitted.
+///
+/// ## Returns
+/// `em_err_ok()` when acyclic and within [max_nodes], else `CyclicPattern` or `PatternTooLarge`.
+local validate_acyclic_and_size(pat: EPat, max_nodes: int) -> EmatchError {
+  n = pat.nodes.len;
+  // Color encoding: 0 = unvisited, 1 = on active path, 2 = finished.
+  loop {
+    initial color = fill_ints(n, 0);
+    initial tsize = fill_ints(n, 0);
+    initial s_ids = [pat.root];
+    initial s_exit = [false];
+    initial stop = 1;
+    initial .err = em_err_ok();
+    while stop > 0 && em_err_is_ok(err);
+    pid = get_int(s_ids, stop - 1, 0);
+    exiting = s_exit[stop - 1] else #outOfBounds -> false;
+    t_pop = stop - 1;
+    nd = pat.nodes[pid] else #outOfBounds -> epat_node_empty();
+    if exiting {
+      // Compute expanded tree size from already-completed children.
+      sz = loop j {
+        initial .acc = 1;
+        while j < nd.children.len;
+        c = get_int(nd.children, j, 0);
+        acc' = acc + get_int(tsize, c, 0);
+      }.acc;
+      if sz > max_nodes {
+        err' = em_err_pattern_too_large(sz, max_nodes);
+        stop' = t_pop;
+      } else {
+        color' = set_int(color, pid, 2);
+        tsize' = set_int(tsize, pid, sz);
+        stop' = t_pop;
+      };
+    } else if get_int(color, pid, 0) == 2 {
+      stop' = t_pop;
+    } else {
+      c1 = set_int(color, pid, 1);
+      (i1, f1, t1) = dfs_push(s_ids, s_exit, t_pop, pid, true);
+      // Push children in reverse order, failing immediately on any back-edge (`color == 1`).
+      ch = loop j {
+        initial .si = i1;
+        initial .sf = f1;
+        initial .st = t1;
+        initial .cerr = em_err_ok();
+        while j < nd.children.len && em_err_is_ok(cerr);
+        cid = get_int(nd.children, nd.children.len - 1 - j, 0);
+        ccol = get_int(c1, cid, 0);
+        if ccol == 1 {
+          cerr' = em_err_cyclic_pattern(cid);
+        } else if ccol == 0 {
+          (si2, sf2, st2) = dfs_push(si, sf, st, cid, false);
+          si' = si2;
+          sf' = sf2;
+          st' = st2;
+        };
+      };
+      color' = c1;
+      s_ids' = ch.si;
+      s_exit' = ch.sf;
+      stop' = ch.st;
+      err' = ch.cerr;
+    };
+  }.err
+}
+
+/// Validates non-emptiness, node limit, handle bounds, and strict acyclicity of [pat].
+///
+/// ## Params
+/// - [pat]: candidate `EPat`.
+/// - [max_nodes]: maximum node and expanded tree size bound.
+///
+/// ## Returns
+/// `em_err_ok()` when valid, otherwise structured `EmatchError`.
+epat_validate(pat: EPat, max_nodes: int) -> EmatchError {
+  len = pat.nodes.len;
+  if len == 0 { em_err_empty_pattern() } else if len > max_nodes {
+    em_err_pattern_too_large(len, max_nodes)
+  } else if pat.root < 0 || pat.root >= len { em_err_invalid_pat_id(pat.root, len) } else {
+    // Verify every child handle in every arena node lies strictly in `0..len`.
+    child_err = loop i {
+      initial .err = em_err_ok();
+      while i < len && em_err_is_ok(err);
+      nd = pat.nodes[i] else #outOfBounds -> epat_node_empty();
+      err' = loop j {
+        initial .e2 = em_err_ok();
+        while j < nd.children.len && em_err_is_ok(e2);
+        cid = get_int(nd.children, j, 0);
+        if cid < 0 || cid >= len {
+          e2' = em_err_invalid_pat_id(cid, len);
+        };
+      }.e2;
+    }.err;
+    if !em_err_is_ok(child_err) then child_err else validate_acyclic_and_size(pat, max_nodes)
+  }
+}
+
+/// Constructs and validates an `EPat` from raw arena [nodes] and [root].
+///
+/// ## Params
+/// - [nodes]: flat `EPatNode` array.
+/// - [root]: root `PatId`.
+///
+/// ## Returns
+/// [EPatBuildResult] containing validated `EPat` or error.
+epat_from_nodes(nodes: [EPatNode], root: int) -> EPatBuildResult {
+  pat = EPat(nodes:, root:);
+  verr = epat_validate(pat, default_max_pat_nodes());
+  if !em_err_is_ok(verr) { EPatBuildResult(pat: epat_empty(), err: verr) } else {
+    EPatBuildResult(pat:, err: em_err_ok())
+  }
+}
+
+/// Finalizes and validates builder [b] rooted at [root].
+///
+/// ## Params
+/// - [b]: populated `EPatBuilder`.
+/// - [root]: root `PatId`.
+///
+/// ## Returns
+/// [EPatBuildResult] containing validated `EPat` or error.
+epb_finish(b: EPatBuilder, root: int) -> EPatBuildResult = epat_from_nodes(b.nodes, root);
+
+/// Collects all distinct `PatVar` indices reachable from `pat.root` in ascending order.
+///
+/// ## Params
+/// - [pat]: validated `EPat`.
+///
+/// ## Returns
+/// Strictly ascending array of reachable `PatVar` indices.
+epat_collect_vars(pat: EPat) -> [int] {
+  n = pat.nodes.len;
+  raw = loop {
+    initial visited = fill_bools(n, false);
+    initial s_ids = [pat.root];
+    initial stop = 1;
+    initial .vars: [int] = [];
+    while stop > 0;
+    pid = get_int(s_ids, stop - 1, 0);
+    t_pop = stop - 1;
+    if visited[pid] else #outOfBounds -> false {
+      stop' = t_pop;
+    } else {
+      visited' = set_bool(visited, pid, true);
+      nd = pat.nodes[pid] else #outOfBounds -> epat_node_empty();
+      if nd.tag == 1 {
+        vars' = vars.push(nd.op);
+        stop' = t_pop;
+      } else {
+        pushed = loop j {
+          initial .si = s_ids;
+          initial .st = t_pop;
+          while j < nd.children.len;
+          c = get_int(nd.children, j, 0);
+          if st < si.len {
+            si' = set_int(si, st, c);
+          } else {
+            si' = si.push(c);
+          };
+          st' = st + 1;
+        };
+        s_ids' = pushed.si;
+        stop' = pushed.st;
+      };
+    };
+  }.vars;
+  sort_dedup_ints(raw)
+}
+
+/// Verifies that every `PatVar` reachable in [rhs] is bound in [lhs].
+///
+/// ## Params
+/// - [rhs]: right-hand side `EPat`.
+/// - [lhs]: left-hand side `EPat`.
+///
+/// ## Returns
+/// `em_err_ok()` when closed, else `UnboundRhsVar` for the first unbound variable.
+epat_validate_rhs_vars(rhs: EPat, lhs: EPat) -> EmatchError {
+  lhs_vars = epat_collect_vars(lhs);
+  rhs_vars = epat_collect_vars(rhs);
+  loop i {
+    initial .err = em_err_ok();
+    while i < rhs_vars.len && em_err_is_ok(err);
+    v = get_int(rhs_vars, i, 0);
+    if !sorted_contains_int(lhs_vars, v) {
+      err' = em_err_unbound_rhs_var(v);
+    };
+  }.err
+}
+
+/// Instantiates one postorder-ready [node] into [eg] using already-instantiated [memo] children.
+///
+/// ## Params
+/// - [node]: `EPatNode` to instantiate.
+/// - [eg]: active `EGraph`.
+/// - [memo]: resolved `EClassId` per `PatId`.
+/// - [subst]: bound `EClassId` per LHS variable slot.
+/// - [var_slots]: `int ->? int` map from `PatVar` index to slot in [subst].
+///
+/// ## Returns
+/// `EgIdResult` with the instantiated canonical `EClassId`.
+local instantiate_node(
+  node: EPatNode,
+  eg: EGraph,
+  memo: [int],
+  subst: [int],
+  var_slots: int ->? int,
+) -> EgIdResult {
+  if node.tag == 1 {
+    slot = var_slots.get(node.op) else #notFound -> 0;
+    eg_find(eg, get_int(subst, slot, 0))
+  } else if node.tag == 2 { eg_add(eg, enode_const_int(node.i_val)) } else if node.tag == 3 {
+    eg_add(eg, enode_const_rat(node.r_val))
+  } else if node.tag == 4 { eg_add(eg, enode_const_f64(canon_f64_from_bits(node.i_val))) } else if node.tag
+    == 5 { eg_add(eg, enode_const_f32(canon_f32_from_bits(node.i_val))) } else if node.tag == 6 {
+    eg_add(eg, enode_const_bool(node.b_val))
+  } else if node.tag == 7 {
+    ca = get_int(memo, get_int(node.children, 0, 0), 0);
+    eg_add(eg, enode_unary(node.op, ca))
+  } else if node.tag == 8 {
+    ca = get_int(memo, get_int(node.children, 0, 0), 0);
+    cb = get_int(memo, get_int(node.children, 1, 0), 0);
+    eg_add(eg, enode_binary(node.op, ca, cb))
+  } else if node.tag == 10 {
+    c0 = get_int(memo, get_int(node.children, 0, 0), 0);
+    c1 = get_int(memo, get_int(node.children, 1, 0), 0);
+    c2 = get_int(memo, get_int(node.children, 2, 0), 0);
+    eg_add(eg, enode_ct_select(c0, c1, c2))
+  } else {
+    resolved = loop i {
+      initial .out: [int] = [];
+      while i < node.children.len;
+      out' = out.push(get_int(memo, get_int(node.children, i, 0), 0));
+    }.out;
+    if node.tag == 9 { eg_add_ac_flattened(eg, node.op, resolved) } else {
+      eg_add(eg, enode_op(node.op, resolved))
+    }
+  }
+}
+
+/// Instantiates [pat] into [eg] under [subst] strictly iteratively in postorder (flattening AC).
+///
+/// ## Params
+/// - [pat]: validated RHS `EPat`.
+/// - [eg]: active `EGraph`.
+/// - [subst]: canonical `EClassId` per variable slot.
+/// - [var_slots]: `int ->? int` map from `PatVar` index to slot in [subst].
+///
+/// ## Returns
+/// `EgIdResult` with the instantiated root `EClassId`.
+epat_instantiate(pat: EPat, eg: EGraph, subst: [int], var_slots: int ->? int) -> EgIdResult {
+  n = pat.nodes.len;
+  res = loop {
+    initial .g = eg;
+    initial .memo = fill_ints(n, -1);
+    initial s_ids = [pat.root];
+    initial s_ready = [false];
+    initial stop = 1;
+    initial .err = eg_err_ok();
+    while stop > 0 && eg_err_is_ok(err);
+    pid = get_int(s_ids, stop - 1, 0);
+    ready = s_ready[stop - 1] else #outOfBounds -> false;
+    t_pop = stop - 1;
+    if get_int(memo, pid, -1) >= 0 {
+      stop' = t_pop;
+    } else if !ready {
+      (i1, f1, t1) = dfs_push(s_ids, s_ready, t_pop, pid, true);
+      nd = pat.nodes[pid] else #outOfBounds -> epat_node_empty();
+      ch = loop j {
+        initial .si = i1;
+        initial .sf = f1;
+        initial .st = t1;
+        while j < nd.children.len;
+        cid = get_int(nd.children, nd.children.len - 1 - j, 0);
+        if get_int(memo, cid, -1) < 0 {
+          (si2, sf2, st2) = dfs_push(si, sf, st, cid, false);
+          si' = si2;
+          sf' = sf2;
+          st' = st2;
+        };
+      };
+      s_ids' = ch.si;
+      s_ready' = ch.sf;
+      stop' = ch.st;
+    } else {
+      nd = pat.nodes[pid] else #outOfBounds -> epat_node_empty();
+      ins = instantiate_node(nd, g, memo, subst, var_slots);
+      g' = ins.eg;
+      stop' = t_pop;
+      if !eg_err_is_ok(ins.err) {
+        err' = ins.err;
+      } else {
+        memo' = set_int(memo, pid, ins.id);
+      };
+    };
+  };
+  if !eg_err_is_ok(res.err) { EgIdResult(eg: res.g, id: 0, err: res.err) } else {
+    EgIdResult(eg: res.g, id: get_int(res.memo, pat.root, 0), err: eg_err_ok())
+  }
+}

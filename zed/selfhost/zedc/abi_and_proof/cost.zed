@@ -1,0 +1,274 @@
+//! Convert checked source cost claims into independent `verify.cost_cert.CostCert` replay subjects.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/cost.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import num.rat.{Rat};
+
+import verify.cost_cert.expr.{CostExpr, CostTerm, OptU64};
+
+import verify.cost_cert.expr_mono.{CostMonomial};
+
+import verify.cost_cert.expr_var.{ExpFactor, SizeVar, VarFactor};
+
+import verify.cost_cert.types.{
+  CostBoundsSummary,
+  CostCert,
+  CostClaim,
+  CostClaimKind,
+  MemoryContract,
+  OptCostClaim,
+  OptReason,
+};
+
+/// Symbolic size parameter emitted by `zed-check` cost inference.
+///
+/// Mirrors `zed_check::cost_check::SizeVar`.
+type CheckSizeVar = #param(int) | #len(int) | #card(int) | #shapeDim(int, int) | #fieldSize(int, int);
+
+/// Exponential factor emitted by `zed-check` cost inference.
+///
+/// ## Fields
+/// - [var]: Size variable in the exponent.
+/// - [var_power]: Positive degree on [var].
+/// - [base]: Exact integer base.
+struct CheckExpFactor { var: CheckSizeVar, var_power: int, base: int }
+
+/// Variable power factor `(var, exp)` emitted by `zed-check`.
+///
+/// ## Fields
+/// - [var]: Symbolic size variable.
+/// - [exp]: Positive exponent.
+struct CheckVarFactor { var: CheckSizeVar, exp: int }
+
+/// Monomial emitted by `zed-check` cost inference.
+///
+/// Mirrors `zed_check::cost_check::CostMonomial`.
+///
+/// ## Fields
+/// - [poly]: Polynomial factors.
+/// - [logs]: Base-2 logarithm factors.
+/// - [exps]: Exponential factors.
+struct CheckCostMono { poly: [CheckVarFactor], logs: [CheckVarFactor], exps: [CheckExpFactor] }
+
+/// Term `coeff * monomial` emitted by `zed-check`.
+///
+/// ## Fields
+/// - [coeff]: Exact rational coefficient.
+/// - [monomial]: Symbolic monomial.
+struct CheckCostTerm { coeff: Rat, monomial: CheckCostMono }
+
+/// Cost expression emitted by `zed-check`.
+///
+/// Mirrors `zed_check::cost_check::CostExpr`.
+type CheckCostExpr = #sum([CheckCostTerm]) | #unbounded;
+
+/// Claim dominance kind emitted by `zed-check`.
+///
+/// Mirrors `zed_check::cost_check::CostClaimKind`.
+type CheckCostClaimKind = #bigO | #littleO | #atMost;
+
+/// Checked work or depth claim emitted by `zed-check`.
+///
+/// ## Fields
+/// - [kind]: Claim dominance relation.
+/// - [bound]: Upper-bound expression.
+struct CheckCostClaim { kind: CheckCostClaimKind, bound: CheckCostExpr }
+
+/// Memory contract emitted by `zed-check`.
+///
+/// Mirrors `zed_check::cost_check::MemoryContract`.
+///
+/// ## Fields
+/// - [noalloc]: Requires zero heap allocation.
+/// - [preallocated_bytes]: Optional preallocated buffer cap.
+/// - [fused]: Requires zero intermediate materializations.
+/// - [stack_bytes_limit]: Optional stack byte limit.
+struct CheckMemoryContract {
+  noalloc: bool,
+  preallocated_bytes: OptU64,
+  fused: bool,
+  stack_bytes_limit: OptU64,
+}
+
+/// Derived cost facets attached to a checked function.
+///
+/// ## Fields
+/// - [work_lb]: Lower bound on work.
+/// - [cost_with_multipliers]: Upper bound on work.
+/// - [depth_with_multipliers]: Upper bound on critical-path depth.
+/// - [alloc_bytes_ub]: Upper bound on heap allocation bytes.
+/// - [stack_bytes_ub]: Upper bound on stack frame bytes.
+/// - [fused]: `true` when pipeline stages are fused.
+/// - [preallocated_bytes]: Optional static preallocated size.
+struct CheckCostFacets {
+  work_lb: CheckCostExpr,
+  cost_with_multipliers: CheckCostExpr,
+  depth_with_multipliers: CheckCostExpr,
+  alloc_bytes_ub: CheckCostExpr,
+  stack_bytes_ub: int,
+  fused: bool,
+  preallocated_bytes: OptU64,
+}
+
+/// Optional checked cost claim.
+type OptCheckClaim = #some(CheckCostClaim) | #none;
+
+/// Checked function cost summary passed from `zed-check` into `zedc proof`.
+///
+/// Mirrors `zed_check::cost_check::CheckedCostFn`.
+///
+/// ## Fields
+/// - [subject_digest]: Content digest of the function.
+/// - [facets]: Derived symbolic cost facets.
+/// - [work_claim]: Optional `@cost(...)` work claim.
+/// - [depth_claim]: Optional `@cost(depth: ...)` depth claim.
+/// - [super_linearithmic_reason]: Optional justification for bounds exceeding `O(n log n)`.
+/// - [memory_contract]: Checked memory/resource contract.
+struct CheckedCostFn {
+  subject_digest: Digest,
+  facets: CheckCostFacets,
+  work_claim: OptCheckClaim,
+  depth_claim: OptCheckClaim,
+  super_linearithmic_reason: OptReason,
+  memory_contract: CheckMemoryContract,
+}
+
+/// Bridges a [CheckSizeVar] into a verifier [SizeVar].
+///
+/// Mirrors `bridge_var`.
+///
+/// ## Params
+/// - [v]: Checker size variable.
+///
+/// ## Returns
+/// Matching verifier [SizeVar].
+bridge_var(v: CheckSizeVar) -> SizeVar = match v {
+  #param(i) -> #param(i),
+  #len(i) -> #len(i),
+  #card(i) -> #card(i),
+  #shapeDim(i, a) -> #shapeDim(i, a),
+  #fieldSize(i, s) -> #fieldSize(i, s),
+};
+
+/// Bridges an array of [CheckVarFactor] into verifier [VarFactor] entries.
+local bridge_var_factors(xs: [CheckVarFactor]) -> [VarFactor] {
+  loop i {
+    initial .out: [VarFactor] = [];
+    while i < xs.len;
+    out' = match xs[i] { #outOfBounds -> out, f -> out.push(VarFactor(var: bridge_var(f.var), exp: f.exp)) };
+  }.out
+}
+
+/// Bridges a [CheckCostMono] into a verifier [CostMonomial].
+///
+/// Mirrors `bridge_mono`.
+///
+/// ## Params
+/// - [m]: Checker monomial.
+///
+/// ## Returns
+/// Matching verifier [CostMonomial].
+bridge_mono(m: CheckCostMono) -> CostMonomial {
+  poly = bridge_var_factors(m.poly);
+  logs = bridge_var_factors(m.logs);
+  exps = loop i {
+    initial .out: [ExpFactor] = [];
+    while i < m.exps.len;
+    out' = match m.exps[i] {
+      #outOfBounds -> out,
+      e -> out.push(ExpFactor(var: bridge_var(e.var), var_power: e.var_power, base: e.base)),
+    };
+  }.out;
+  CostMonomial(poly:, logs:, exps:)
+}
+
+/// Bridges a [CheckCostExpr] into a verifier [CostExpr].
+///
+/// Mirrors `bridge_expr`.
+///
+/// ## Params
+/// - [e]: Checker cost expression.
+///
+/// ## Returns
+/// Matching verifier [CostExpr].
+bridge_expr(e: CheckCostExpr) -> CostExpr = match e {
+  #unbounded -> #unbounded,
+  #sum(ts) -> {
+    out = loop i {
+      initial .acc: [CostTerm] = [];
+      while i < ts.len;
+      acc' = match ts[i] {
+        #outOfBounds -> acc,
+        t -> acc.push(CostTerm(coeff: t.coeff, monomial: bridge_mono(t.monomial))),
+      };
+    }.acc;
+    #sum(out)
+  },
+};
+
+/// Bridges a [CheckCostClaim] into a verifier [CostClaim].
+///
+/// Mirrors `bridge_claim`.
+///
+/// ## Params
+/// - [c]: Checker claim.
+///
+/// ## Returns
+/// Matching verifier [CostClaim].
+bridge_claim(c: CheckCostClaim) -> CostClaim {
+  kind: CostClaimKind = match c.kind { #bigO -> #bigO, #littleO -> #littleO, #atMost -> #atMost };
+  CostClaim(kind:, bound: bridge_expr(c.bound))
+}
+
+/// Bridges a [CheckMemoryContract] into a verifier [MemoryContract].
+///
+/// Mirrors `bridge_mem`.
+///
+/// ## Params
+/// - [m]: Checker memory contract.
+///
+/// ## Returns
+/// Matching verifier [MemoryContract].
+bridge_mem(m: CheckMemoryContract) -> MemoryContract {
+  MemoryContract(
+    noalloc: m.noalloc,
+    preallocated_bytes: m.preallocated_bytes,
+    fused: m.fused,
+    stack_bytes_limit: m.stack_bytes_limit,
+  )
+}
+
+/// Converts a checked function cost summary [cf] into an independent verifier [CostCert].
+///
+/// Mirrors `checked_fn_to_cert`.
+///
+/// ## Params
+/// - [cf]: Checked function cost summary.
+/// - [unit_cost_required]: `true` when the enclosing unit declared `@cost(#required);`.
+///
+/// ## Returns
+/// Independent [CostCert] ready for `verify.cost_cert.cost_verify`.
+checked_fn_to_cert(cf: CheckedCostFn, unit_cost_required: bool) -> CostCert {
+  wc: OptCostClaim = match cf.work_claim { #none -> #none, #some(c) -> #some(bridge_claim(c)) };
+  dc: OptCostClaim = match cf.depth_claim { #none -> #none, #some(c) -> #some(bridge_claim(c)) };
+  summary = CostBoundsSummary(
+    work_lb: bridge_expr(cf.facets.work_lb),
+    work_ub: bridge_expr(cf.facets.cost_with_multipliers),
+    depth_ub: bridge_expr(cf.facets.depth_with_multipliers),
+    alloc_bytes_ub: bridge_expr(cf.facets.alloc_bytes_ub),
+    stack_bytes_ub: cf.facets.stack_bytes_ub,
+    fused: cf.facets.fused,
+    preallocated_bytes: cf.facets.preallocated_bytes,
+  );
+  CostCert(
+    subject_digest: cf.subject_digest,
+    summary:,
+    work_claim: wc,
+    depth_claim: dc,
+    memory_contract: bridge_mem(cf.memory_contract),
+    unit_cost_required:,
+    super_linearithmic_reason: cf.super_linearithmic_reason,
+  )
+}

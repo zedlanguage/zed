@@ -1,0 +1,404 @@
+//! Extraction and ZIR lowering helpers for canonical `FoldPlan`s over `Theta` reduction loops.
+//!
+//! Mirrors: crates/zed-opt/src/fold_plan_zir.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed. A loop-carried
+//! slot `k` of a pure `Theta` node is recognized as a reduction accumulator when the body's next value for
+//! slot `k` is a pure binary monoid `Prim` in the loop body whose one operand is the slot's body parameter
+//! and whose other operand is distinct from it, both `param` and `next` have a single semantic use in the
+//! module, and all four edges (`init`, `param`, `other`, `next`) carry `#pure` purity and the same concrete
+//! non-union `FoldCarrier`.
+//!
+//! ## Invariants
+//! - Extraction preserves sequential loop semantics via [loop_policy] and runs in $O(V + E)$ time.
+//! - [module_fold_digest] emits the exact framed BLAKE3 digest under `Domain::Zir` (`tag = 0xF1`).
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import opt.fold_plan.{
+  AccumulatorSide,
+  AlgebraicProps,
+  Determinism,
+  FoldCarrier,
+  FoldIdentity,
+  FoldPlan,
+  FoldPolicy,
+  MonoidOp,
+  MonoidSpec,
+  classify_monoid,
+  fold_plan_digest,
+  fold_plan_from_spec,
+  fold_plan_with_shape,
+};
+
+import opt.fold_plan_zir_analysis.{zir_compute_region_purity, zir_use_counts};
+
+import opt.fold_plan_zir_map as zmap;
+
+import opt.fold_plan_zir_map.{EmitIdentityOut};
+
+import opt.lib.{OptError};
+
+import span.types.{Span};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.builder.{ModuleBuilder};
+
+import zir.error_show.{zir_error_show};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_inputs};
+
+import zir.ir_ids.{RegionId};
+
+import zir.ir_ops.{ConstVal, PrimOp, id_span_empty};
+
+import zir.validate.{validate_module};
+
+/// One reduction accumulator recognized inside a `Theta` loop (`ExtractedFold`).
+///
+/// ## Fields
+/// - [theta]: Owning `Theta` `NodeId`.
+/// - [slot]: Loop-carried accumulator slot index (`0`-based).
+/// - [update]: Body `Prim` `NodeId` computing the next accumulator value.
+/// - [init]: Initial carried `ValueId` entering the loop.
+/// - [plan]: Canonical `FoldPlan`.
+/// - [digest]: Deterministic framed BLAKE3 digest of [plan].
+struct ExtractedFold { theta: int, slot: int, update: int, init: int, plan: FoldPlan, digest: Digest }
+
+/// Optional [ExtractedFold] wrapper avoiding mixed `HeapRc | #none` signatures.
+///
+/// ## Fields
+/// - [has_fold]: `true` when [fold] is populated.
+/// - [fold]: Extracted fold entry when [has_fold] is `true`.
+local struct OptExtractedFold { has_fold: bool, fold: ExtractedFold }
+
+/// Matched binary monoid update node inside a `Theta` loop body.
+///
+/// ## Fields
+/// - [matched]: `true` when the update node is a valid binary monoid `Prim` inside `body`.
+/// - [update]: Producing `Prim` `NodeId`.
+/// - [op]: Matched `MonoidOp`.
+/// - [side]: `AccumulatorSide` occupied by `param`.
+/// - [other]: Distinct non-accumulator operand `ValueId`.
+local struct BinaryUpdateMatch { matched: bool, update: int, op: MonoidOp, side: AccumulatorSide, other: int }
+
+/// Fallback `Node` returned on unreachable bounds guards.
+local empty_node() -> Node = Node(
+  region: -1,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Fallback `Region` returned on unreachable bounds guards.
+local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Re-exported wrapper for `opt.fold_plan_zir_map.monoid_op_of`.
+///
+/// ## Params
+/// - [op]: Candidate ZIR `PrimOp`.
+///
+/// ## Returns
+/// Matching `MonoidOp` or `#noMonoidOp`.
+monoid_op_of(op: PrimOp) -> MonoidOp | #noMonoidOp = zmap.monoid_op_of(op);
+
+/// Re-exported wrapper for `opt.fold_plan_zir_map.prim_op_of`.
+///
+/// ## Params
+/// - [op]: Classified `MonoidOp`.
+/// - [carrier]: Classified `FoldCarrier`.
+///
+/// ## Returns
+/// Direct ZIR `PrimOp` or `#noPrimOp`.
+prim_op_of(op: MonoidOp, carrier: FoldCarrier) -> PrimOp | #noPrimOp = zmap.prim_op_of(op, carrier);
+
+/// Re-exported wrapper for `opt.fold_plan_zir_map.carrier_of`.
+///
+/// ## Params
+/// - [ty]: Static `ZirType`.
+///
+/// ## Returns
+/// Concrete `FoldCarrier` or `#noCarrier`.
+carrier_of(ty: ZirType) -> FoldCarrier | #noCarrier = zmap.carrier_of(ty);
+
+/// Re-exported wrapper for `opt.fold_plan_zir_map.loop_policy`.
+///
+/// ## Params
+/// - [spec]: Classified `MonoidSpec`.
+/// - [determinism]: Active `Determinism` contract.
+///
+/// ## Returns
+/// Semantics-preserving `FoldPolicy`.
+loop_policy(spec: MonoidSpec, determinism: Determinism) -> FoldPolicy = zmap.loop_policy(spec, determinism);
+
+/// Re-exported wrapper for `opt.fold_plan_zir_map.const_matches_identity`.
+///
+/// ## Params
+/// - [val]: Pooled `ConstVal`.
+/// - [id]: Expected `FoldIdentity`.
+///
+/// ## Returns
+/// `true` iff [val] matches [id].
+const_matches_identity(val: ConstVal, id: FoldIdentity) -> bool = zmap.const_matches_identity(val, id);
+
+/// Re-exported wrapper for `opt.fold_plan_zir_map.emit_identity_const`.
+///
+/// ## Params
+/// - [b]: Target `ModuleBuilder`.
+/// - [region]: Enclosing `RegionId`.
+/// - [identity]: Monoid `FoldIdentity`.
+/// - [carrier]: Element `FoldCarrier`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// `EmitIdentityOut` or `OptError`.
+emit_identity_const(
+  b: ModuleBuilder,
+  region: RegionId,
+  identity: FoldIdentity,
+  carrier: FoldCarrier,
+  span: Span,
+) -> EmitIdentityOut | OptError = zmap.emit_identity_const(b, region, identity, carrier, span);
+
+/// Sentinel default [ExtractedFold] used for safe bounds-checked array access.
+///
+/// ## Returns
+/// Default [ExtractedFold] with negative IDs.
+local empty_extracted_fold() -> ExtractedFold {
+  dummy_spec = MonoidSpec(
+    op: #add,
+    carrier: #int,
+    identity: #intZero,
+    props: AlgebraicProps(associative: true, commutative: true, idempotent: false, exact: true),
+  );
+  dummy_plan = FoldPlan(spec: dummy_spec, policy: #leftToRight, side: #left, init_is_identity: false);
+  ExtractedFold(
+    theta: -1,
+    slot: 0,
+    update: -1,
+    init: -1,
+    plan: dummy_plan,
+    digest: fold_plan_digest(dummy_plan),
+  )
+}
+
+/// Computes a deterministic framed BLAKE3 digest (`Domain::Zir`, tag `0xF1`) over [folds].
+///
+/// Independent of node and value numbering; hashes only length, per-fold slot, and plan digest.
+///
+/// ## Params
+/// - [folds]: Slice of [ExtractedFold] records.
+///
+/// ## Returns
+/// 32-byte `Digest` matching Rust `module_fold_digest` bit-for-bit.
+module_fold_digest(folds: [ExtractedFold]) -> Digest {
+  def_f = empty_extracted_fold();
+  h0 = hasher_new(#zir).write_tag(241).write_u64(folds.len);
+  h_fin = loop i {
+    initial h = h0;
+    while i < folds.len;
+    f = folds[i] else #outOfBounds -> def_f;
+    h' = h.write_u32(f.slot).write_digest(f.digest);
+    h
+  };
+  h_fin.finish
+}
+
+/// Checks whether [vid] has `#pure` edge facts and returns its concrete `FoldCarrier`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Concrete `FoldCarrier` or `#noCarrier`.
+local concrete_pure_carrier(m: ZirModule, vid: int) -> FoldCarrier | #noCarrier = match zir_edge_fact(
+  m,
+  vid,
+) {
+  #none -> #noCarrier,
+  #some(ef) -> match ef.purity { #pure -> zmap.carrier_of(ef.ty), _ -> #noCarrier },
+};
+
+/// Checks that [param], [other], [next], and [init] are all `#pure` with identical `FoldCarrier`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [param]: Loop body parameter `ValueId`.
+/// - [other]: Independent combiner operand `ValueId`.
+/// - [next]: Updated accumulator `ValueId`.
+/// - [init]: Initial carried `ValueId`.
+///
+/// ## Returns
+/// Unified `FoldCarrier` or `#noCarrier`.
+local unified_carrier(m: ZirModule, param: int, other: int, next: int, init: int) -> FoldCarrier
+  | #noCarrier = match concrete_pure_carrier(m, param) {
+  #noCarrier -> #noCarrier,
+  c0 -> match concrete_pure_carrier(m, other) {
+    #noCarrier -> #noCarrier,
+    c1 -> if c0 != c1 { #noCarrier } else {
+      match concrete_pure_carrier(m, next) {
+        #noCarrier -> #noCarrier,
+        c2 -> if c0 != c2 { #noCarrier } else {
+          match concrete_pure_carrier(m, init) {
+            #noCarrier -> #noCarrier,
+            c3 -> if c0 == c3 then c0 else #noCarrier,
+          }
+        },
+      }
+    },
+  },
+};
+
+/// Matches [next]'s producing node inside [body] as a binary monoid `Prim` consuming [param] once.
+///
+/// ## Params
+/// - [m]: Validated `ZirModule`.
+/// - [body]: Loop body `RegionId`.
+/// - [param]: Slot's body parameter `ValueId`.
+/// - [next]: Slot's updated `ValueId`.
+///
+/// ## Returns
+/// [BinaryUpdateMatch] with `matched = true` on valid binary monoid update.
+local match_binary_update(m: ZirModule, body: int, param: int, next: int) -> BinaryUpdateMatch {
+  miss = BinaryUpdateMatch(matched: false, update: -1, op: #add, side: #left, other: -1);
+  update = zmap.zir_value_producer(m, next);
+  if update < 0 || update >= m.nodes.len { miss } else {
+    nd = m.nodes[update] else #outOfBounds -> empty_node();
+    if nd.region != body { miss } else {
+      match nd.kind {
+        #prim(prim) -> match zir_node_inputs(m, update) {
+          #none -> miss,
+          #some(ins) -> if ins.len != 2 { miss } else {
+            a = get_int(ins, 0, -1);
+            b = get_int(ins, 1, -1);
+            is_left = a == param && b != param;
+            is_right = b == param && a != param;
+            if !is_left && !is_right { miss } else {
+              side: AccumulatorSide = if is_left then #left else #right;
+              other = if is_left then b else a;
+              match zmap.monoid_op_of(prim) {
+                #noMonoidOp -> miss,
+                op -> BinaryUpdateMatch(matched: true, update:, op:, side:, other:),
+              }
+            }
+          },
+        },
+        _ -> miss,
+      }
+    }
+  }
+}
+
+/// Analyzes one candidate loop-carried slot of a pure `Theta` node (`analyze_slot`).
+///
+/// ## Params
+/// - [m]: Validated `ZirModule`.
+/// - [counts]: Module-wide semantic value use counts.
+/// - [determinism]: Active `Determinism` contract.
+/// - [theta]: Enclosing `Theta` `NodeId`.
+/// - [body]: Loop body `RegionId`.
+/// - [slot]: Zero-based loop-carried slot index.
+/// - [param]: Body parameter `ValueId` for [slot].
+/// - [next]: Body next-value `ValueId` for [slot].
+/// - [init]: Initial carried `ValueId` entering [theta] for [slot].
+///
+/// ## Returns
+/// [OptExtractedFold] populated iff [slot] is a valid pure monoid reduction.
+local analyze_slot(
+  m: ZirModule,
+  counts: [int],
+  determinism: Determinism,
+  theta: int,
+  body: int,
+  slot: int,
+  param: int,
+  next: int,
+  init: int,
+) -> OptExtractedFold {
+  none_out = OptExtractedFold(has_fold: false, fold: empty_extracted_fold());
+  // Both parameter and updated value must have exactly one semantic use.
+  if get_int(counts, param, 0) != 1 || get_int(counts, next, 0) != 1 { none_out } else {
+    upd = match_binary_update(m, body, param, next);
+    if !upd.matched { none_out } else {
+      match unified_carrier(m, param, upd.other, next, init) {
+        #noCarrier -> none_out,
+        carrier -> match classify_monoid(upd.op, carrier) {
+          #unsupportedCombiner(_, _) -> none_out,
+          #policyRejected(_, _, _, _) -> none_out,
+          #carrierMismatch(_, _) -> none_out,
+          spec -> {
+            policy = zmap.loop_policy(spec, determinism);
+            match fold_plan_from_spec(spec, #explicit(policy), determinism) {
+              #unsupportedCombiner(_, _) -> none_out,
+              #policyRejected(_, _, _, _) -> none_out,
+              #carrierMismatch(_, _) -> none_out,
+              base_plan -> {
+                is_id = zmap.zir_init_is_identity(m, init, spec.identity);
+                plan = fold_plan_with_shape(base_plan, upd.side, is_id);
+                ef = ExtractedFold(
+                  theta:,
+                  slot:,
+                  update: upd.update,
+                  init:,
+                  plan:,
+                  digest: fold_plan_digest(plan),
+                );
+                OptExtractedFold(has_fold: true, fold: ef)
+              },
+            }
+          },
+        },
+      }
+    }
+  }
+}
+
+/// Extracts every pure reduction accumulator from every pure `Theta` loop in [m] in ascending `(theta, slot)`
+/// order (`extract_fold_plans`).
+///
+/// ## Params
+/// - [m]: Candidate `ZirModule`.
+/// - [determinism]: Active `Determinism` contract.
+///
+/// ## Returns
+/// Ordered `[ExtractedFold]` list, or `#invalidZir` if module validation fails.
+extract_fold_plans(m: ZirModule, determinism: Determinism) -> [ExtractedFold]
+  | OptError = match validate_module(m) {
+  #err(e) -> #invalidZir(zir_error_show(e)),
+  #ok -> {
+    counts = zir_use_counts(m);
+    region_pure = zir_compute_region_purity(m);
+    loop nid {
+      initial out: [ExtractedFold] = [];
+      while nid < m.nodes.len;
+      nd = m.nodes[nid] else #outOfBounds -> empty_node();
+      out' = match nd.kind {
+        #theta(body) -> if !get_bool(region_pure, body, false) { out } else {
+          reg = m.regions[body] else #outOfBounds -> empty_region();
+          ins = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+          // Slot `k` pairs `params[k]`, `theta_inputs[k]`, and `results[k + 1]` (skipping loop cond).
+          next_count = max(0, reg.results.len - 1);
+          slot_count = min(reg.params.len, min(ins.len, next_count));
+          loop slot {
+            initial acc = out;
+            while slot < slot_count;
+            param = get_int(reg.params, slot, -1);
+            init = get_int(ins, slot, -1);
+            next = get_int(reg.results, slot + 1, -1);
+            res = analyze_slot(m, counts, determinism, nid, body, slot, param, next, init);
+            if res.has_fold {
+              acc' = acc.push(res.fold);
+            };
+            acc
+          }
+        },
+        _ -> out,
+      };
+      out
+    }
+  },
+};

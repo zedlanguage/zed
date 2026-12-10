@@ -1,0 +1,231 @@
+//! Contradiction problem extraction, linear goal splitting, and independent Farkas certificate verification.
+//!
+//! Mirrors: crates/zed-driver/src/proof_discharge/solver.rs over live `verify.farkas` and `verify.linear`.
+
+import driver.proof_discharge.linear_ast.{
+  LinAstArena,
+  LinAstOp,
+  ast_conj_to_linear_rows,
+  extract_negated_contradiction_rows,
+};
+
+import verify.cert.{LinearWitness};
+
+import verify.farkas.{FarkasConclusion, FarkasError, verify_farkas};
+
+import verify.linear.{LinearIneq, LinearProblem, LinearTerm, VarDomain};
+
+import zir.arr.{get_int};
+
+/// Parameter domain interval `(sym_id, lo_opt, hi_opt)` for linear discharge extraction.
+///
+/// ## Fields
+/// - [sym_id]: Interned parameter symbol ID.
+/// - [lo]: Optional finite inclusive lower bound.
+/// - [hi]: Optional finite inclusive upper bound.
+struct ParamIntDomain { sym_id: int, lo: #none | #some(int), hi: #none | #some(int) }
+
+/// Builds variable index map and [LinearIneq] lower/upper domain rows from [params].
+///
+/// ## Params
+/// - [params]: Integer parameter domains.
+///
+/// ## Returns
+/// `(var_idx_map, domains, bound_rows)`.
+build_param_domain_rows(params: [ParamIntDomain]) -> (Map(int, int), [VarDomain], [LinearIneq]) {
+  st = loop i {
+    initial .vidx: Map(int, int) = Map();
+    initial .doms: [VarDomain] = [];
+    initial .rows: [LinearIneq] = [];
+    while i < params.len;
+    (nv, nd, nr) = match params[i] {
+      #outOfBounds -> (vidx, doms, rows),
+      p -> {
+        idx = doms.len;
+        r1: [LinearIneq] = match p.lo {
+          #none -> rows,
+          #some(lo) -> rows.push(LinearIneq(terms: [LinearTerm(var: idx, coeff: -1)], bound: -lo)),
+        };
+        r2 = match p.hi {
+          #none -> r1,
+          #some(hi) -> r1.push(LinearIneq(terms: [LinearTerm(var: idx, coeff: 1)], bound: hi)),
+        };
+        (vidx.set(p.sym_id, idx), doms.push(#intDom), r2)
+      },
+    };
+    vidx' = nv;
+    doms' = nd;
+    rows' = nr;
+  };
+  (st.vidx, st.doms, st.rows)
+}
+
+/// Extracts a canonical Farkas linear-contradiction [LinearProblem] (`goal: #none`) from integer [params],
+/// `@require` predicate node IDs [require_nodes], and target obligation [target_node].
+///
+/// Mirrors `crates/zed-driver/src/proof_discharge/solver.rs::extract_contradiction_problem`.
+///
+/// ## Params
+/// - [arena]: Linear AST arena.
+/// - [params]: Integer parameter domains.
+/// - [require_nodes]: `@require(...)` predicate root node IDs.
+/// - [target_node]: Target obligation root node ID.
+///
+/// ## Returns
+/// `#some(LinearProblem)` or `#none` when outside the linear contradiction fragment.
+extract_contradiction_problem(
+  arena: LinAstArena,
+  params: [ParamIntDomain],
+  require_nodes: [int],
+  target_node: int,
+) -> #none | #some(LinearProblem) {
+  if params.len == 0 { #none } else {
+    (var_idx, domains, dom_rows) = build_param_domain_rows(params);
+    req_st = loop i {
+      initial .rows = dom_rows;
+      initial .ok = true;
+      while i < require_nodes.len && ok;
+      rid = get_int(require_nodes, i, -1);
+      (nr, nok) = match arena.nodes[rid] {
+        #outOfBounds -> (rows, false),
+        #leBool(true) -> (rows, true),
+        _ -> match ast_conj_to_linear_rows(arena, rid, var_idx) {
+          #none -> (rows, false),
+          #some(p) -> {
+            (rs, _) = p;
+            (rows.concat(rs), true)
+          },
+        },
+      };
+      rows' = nr;
+      ok' = nok;
+    };
+    if !req_st.ok { #none } else {
+      match arena.nodes[target_node] {
+        #outOfBounds -> #none,
+        #leBool(false) -> if req_st.rows.len == 0 { #none } else {
+          #some(LinearProblem(domains:, premises: req_st.rows, goal: #none))
+        },
+        _ -> match extract_negated_contradiction_rows(arena, target_node, var_idx) {
+          #none -> #none,
+          #some(neg_rows) -> #some(
+            LinearProblem(domains:, premises: req_st.rows.concat(neg_rows), goal: #none),
+          ),
+        },
+      }
+    }
+  }
+}
+
+/// Splits conjunctions (`#laAnd`) and equalities (`#laEq`) in [arena] into atomic linear subgoal node pairs.
+///
+/// ## Params
+/// - [arena]: Linear AST arena.
+/// - [root]: Goal node ID.
+///
+/// ## Returns
+/// `(updated_arena, atomic_goal_node_ids)`.
+split_linear_goals(arena: LinAstArena, root: int) -> (LinAstArena, [int]) {
+  st = loop {
+    initial .a = arena;
+    initial stack: [int] = [root];
+    initial .out: [int] = [];
+    while stack.len > 0;
+    empty_s: [int] = [];
+    (rest, id) = stack.pop() else #empty -> (empty_s, -1);
+    (na, ns, no) = match a.nodes[id] {
+      #outOfBounds -> (a, rest, out),
+      #leBin(#laAnd, lhs, rhs) -> (a, rest.push(rhs).push(lhs), out),
+      #leBin(#laEq, lhs, rhs) -> {
+        id1 = a.nodes.len;
+        a1 = LinAstArena(nodes: a.nodes.push(#leBin(#laLe, lhs, rhs)));
+        id2 = a1.nodes.len;
+        a2 = LinAstArena(nodes: a1.nodes.push(#leBin(#laLe, rhs, lhs)));
+        (a2, rest, out.push(id1).push(id2))
+      },
+      _ -> (a, rest, out.push(id)),
+    };
+    a' = na;
+    stack' = ns;
+    out' = no;
+  };
+  (st.a, st.out)
+}
+
+/// Independently replays [witness] directly through live `verify.farkas.verify_farkas`.
+///
+/// Mirrors `crates/zed-driver/src/proof_discharge.rs::verify_linear_certificate` 1-to-1.
+///
+/// ## Params
+/// - [witness]: Self-contained [LinearWitness] (`problem` + 3-opcode `FarkasCert`).
+/// - [require_infeasible]: When `true`, rejects any certificate whose conclusion is not `#infeasible`.
+///
+/// ## Returns
+/// `#ok(FarkasConclusion)` or `#err(FarkasError)`.
+verify_linear_certificate(witness: LinearWitness, require_infeasible: bool) -> #ok(FarkasConclusion)
+  | #err(FarkasError) = match verify_farkas(witness.problem, witness.cert) {
+  #err(e) -> #err(e),
+  #ok(conclusion) -> if require_infeasible {
+    match conclusion { #infeasible -> #ok(#infeasible), #entailsGoal -> #err(#notContradiction) }
+  } else { #ok(conclusion) },
+};
+
+/// Substitutes parameter symbol references in [root] using [subst] (`sym_id -> replacement_node_id`).
+///
+/// ## Params
+/// - [arena]: Linear AST arena.
+/// - [root]: Root node ID.
+/// - [subst]: Map `formal_sym_id -> arg_node_id`.
+///
+/// ## Returns
+/// `(updated_arena, substituted_root_id)`.
+subst_lin_ast(arena: LinAstArena, root: int, subst: Map(int, int)) -> (LinAstArena, int) {
+  st = loop {
+    initial .a = arena;
+    initial work: [int] = [root];
+    initial .memo: Map(int, int) = Map();
+    while work.len > 0;
+    empty_w: [int] = [];
+    (rest, id) = work.pop() else #empty -> (empty_w, -1);
+    if memo.contains(id) {
+      work' = rest;
+    } else {
+      (na, nw, nm) = match a.nodes[id] {
+        #outOfBounds -> (a, rest, memo.set(id, id)),
+        #leVar(sym) -> match subst.get(sym) {
+          #notFound -> (a, rest, memo.set(id, id)),
+          rep -> (a, rest, memo.set(id, rep)),
+        },
+        #leNeg(opnd) -> match memo.get(opnd) {
+          #notFound -> (a, rest.push(id).push(opnd), memo),
+          r1 -> {
+            nid = a.nodes.len;
+            (LinAstArena(nodes: a.nodes.push(#leNeg(r1))), rest, memo.set(id, nid))
+          },
+        },
+        #leNot(opnd) -> match memo.get(opnd) {
+          #notFound -> (a, rest.push(id).push(opnd), memo),
+          r1 -> {
+            nid = a.nodes.len;
+            (LinAstArena(nodes: a.nodes.push(#leNot(r1))), rest, memo.set(id, nid))
+          },
+        },
+        #leBin(op, lhs, rhs) -> match memo.get(lhs) {
+          #notFound -> (a, rest.push(id).push(rhs).push(lhs), memo),
+          rl -> match memo.get(rhs) {
+            #notFound -> (a, rest.push(id).push(rhs), memo),
+            rr -> {
+              nid = a.nodes.len;
+              (LinAstArena(nodes: a.nodes.push(#leBin(op, rl, rr))), rest, memo.set(id, nid))
+            },
+          },
+        },
+        _ -> (a, rest, memo.set(id, id)),
+      };
+      a' = na;
+      work' = nw;
+      memo' = nm;
+    };
+  };
+  (st.a, st.memo.get(root) else #notFound -> root)
+}

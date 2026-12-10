@@ -1,0 +1,315 @@
+//! Region-local Wasm32 instruction emission and iterative function-local SSA lowering.
+//!
+//! Mirrors: crates/zed-codegen/src/wasm/lower.rs
+
+import codegen.s3_core.abi.{AtomTable};
+
+import codegen.s3_core.zir_nav.{s3_node_at, s3_node_ins, s3_node_outs, s3_region_at};
+
+import codegen.tail_call.{
+  FuncTailPlan,
+  analyze_func_tail_calls_unopt,
+  func_tail_plan_is_empty,
+  func_tail_plan_is_self_tail,
+};
+
+import codegen.wasm.control.{WasmWork, wasm_broadcast_vals, wasm_plan_control, wasm_push_seq};
+
+import codegen.wasm.prim.{wasm_emit_prim};
+
+import codegen.wasm.simd.{
+  WasmFuncState,
+  WasmLowerError,
+  wasm_simd_dispatch,
+  wf_assign,
+  wf_constant,
+  wf_declare,
+  wf_get,
+  wf_gets,
+  wf_ins,
+  wf_set,
+  wf_word,
+};
+
+import num.error.{int_dec_str};
+
+import zir.ir.{ZirModule, value_id_show, zir_const_val};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_region};
+
+/// Output of lowering one ZIR function to WAT text.
+///
+/// ## Fields
+/// - [wat]: Complete `(func $zir<id> ...)` WAT text.
+/// - [data]: Updated static data segment bytes.
+/// - [uses_f32_eq]: `true` when `call $eq_f32vec` was emitted.
+struct EmittedWasmFunc { wat: Utf8String, data: [int], uses_f32_eq: bool }
+
+/// Lowers one non-control or control RVSDG node [nid] in region [rid].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [tail]: Self-tail-call plan for the enclosing function.
+/// - [rid]: Enclosing region ID.
+/// - [nid]: Node ID.
+/// - [st]: Current function state.
+/// - [stk]: Active work stack.
+///
+/// ## Returns
+/// `#ok((updated_state, updated_stack))` or `#err(WasmLowerError)`.
+local lower_node(
+  zir: ZirModule,
+  tail: FuncTailPlan,
+  rid: RegionId,
+  nid: NodeId,
+  st: WasmFuncState,
+  stk: [WasmWork],
+) -> #ok((WasmFuncState, [WasmWork])) | #err(WasmLowerError) {
+  nd = s3_node_at(zir, nid);
+  a = s3_node_ins(zir, nid);
+  out = s3_node_outs(zir, nid);
+  s1 = wf_declare(st, out);
+  match nd.kind {
+    #constVal(cid) -> match zir_const_val(zir, cid) {
+      #none -> #err(#invalid("missing constant entry")),
+      #some(cv) -> match wf_constant(s1, cv) {
+        #err(e) -> #err(e),
+        #ok(s2) -> #ok((set_outs_rev(s2, out), stk)),
+      },
+    },
+    #loadParam(idx) -> {
+      reg = s3_region_at(zir, rid);
+      s2 = wf_get(s1, reg.params[idx] else #outOfBounds -> 0);
+      #ok((set_outs_rev(s2, out), stk))
+    },
+    #returnNode -> #ok((s1, stk)),
+    #apply(#direct(fid)) -> if func_tail_plan_is_self_tail(tail, nid) {
+      rparams = s3_region_at(zir, s1.root).params;
+      s2 = wf_ins(wf_assign(s1, rparams, a), "br $tail");
+      #ok((s2, stk))
+    } else {
+      s2 = wf_ins(wf_gets(s1, a), "call $zir" ++ int_dec_str(fid));
+      #ok((set_outs_rev(s2, out), stk))
+    },
+    #prim(p) -> {
+      o0 = out[0] else #outOfBounds -> 0;
+      match wasm_emit_prim(zir, s1, nid, p, a, o0) {
+        #err(e) -> #err(e),
+        #ok(s2) -> #ok((set_outs_rev(s2, out), stk)),
+      }
+    },
+    #portCall(port, _) -> {
+      fd = if port.raw == s1.atoms.stderr_port then 2 else 1;
+      a1 = a[1] else #outOfBounds -> 0;
+      s2 = wf_ins(wf_get(wf_ins(s1, "i32.const " ++ int_dec_str(fd)), a1), "call $write_str i64.const 4");
+      #ok((set_outs_rev(s2, out), stk))
+    },
+    other -> match wasm_plan_control(zir, nid, other, a, out) {
+      #err(e) -> #err(e),
+      #ok(items) -> #ok((s1, wasm_push_seq(stk, items))),
+    },
+  }
+}
+
+/// Pops stack results into [out] in reverse order (`for &v in out.iter().rev()`).
+///
+/// ## Params
+/// - [st]: Function state.
+/// - [out]: Output value IDs.
+///
+/// ## Returns
+/// Updated [WasmFuncState].
+local set_outs_rev(st: WasmFuncState, out: [int]) -> WasmFuncState {
+  n = out.len;
+  loop i {
+    initial .cur = st;
+    while i < n;
+    cur' = wf_set(cur, out[n - 1 - i] else #outOfBounds -> 0);
+  }.cur
+}
+
+/// Extended work item supporting per-node scheduling inside the iterative lowering driver.
+///
+/// ## Variants
+/// - [#ctrl]: Control/instruction work item.
+/// - [#runNode]: Lower `(region_id, node_id)`.
+local type DriverItem = #ctrl(WasmWork) | #runNode(RegionId, NodeId);
+
+/// Wraps [items] in `#ctrl` and pushes them front-to-back onto LIFO driver stack [stk].
+///
+/// ## Params
+/// - [stk]: Active driver stack.
+/// - [items]: Control items in execution order.
+///
+/// ## Returns
+/// Updated driver stack.
+local push_ctrl_seq(stk: [DriverItem], items: [WasmWork]) -> [DriverItem] {
+  n = items.len;
+  loop i {
+    initial .out = stk;
+    while i < n;
+    out' = out.push(#ctrl(items[n - 1 - i] else #outOfBounds -> #exitRegion));
+  }.out
+}
+
+/// Processes one `#ctrl(w)` item in the iterative lowering driver.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [plan]: Verified Perceus RC plan.
+/// - [w]: Control work item.
+/// - [st]: Current function state.
+/// - [rest]: Remaining driver stack.
+///
+/// ## Returns
+/// `#ok((next_state, next_stack))` or `#err(WasmLowerError)`.
+local step_ctrl(
+  zir: ZirModule,
+  plan: ModuleRcPlan,
+  w: WasmWork,
+  st: WasmFuncState,
+  rest: [DriverItem],
+) -> #ok((WasmFuncState, [DriverItem])) | #err(WasmLowerError) = match w {
+  #enterRegion(rid) -> {
+    ndepth = st.depth + 1;
+    if ndepth > 192 { #err(#invalid("region nesting exceeds Wasm lowering limit")) } else {
+      match rc_plan_region(plan, rid) {
+        #none -> #err(#invalid("missing region schedule")),
+        #some(rplan) -> {
+          s1 = st with { depth = ndepth };
+          s2 = if rid != s1.root then wf_declare(s1, s3_region_at(zir, rid).params) else s1;
+          ord = rplan.node_order;
+          n = ord.len;
+          ns = loop i {
+            initial .acc = rest.push(#ctrl(#exitRegion));
+            while i < n;
+            acc' = acc.push(#runNode(rid, ord[n - 1 - i] else #outOfBounds -> 0));
+          }.acc;
+          #ok((s2, ns))
+        },
+      }
+    }
+  },
+  #exitRegion -> #ok((st with { depth = st.depth - 1 }, rest)),
+  #emitIns(txt) -> #ok((wf_ins(st, txt), rest)),
+  #emitGet(v) -> #ok((wf_get(st, v), rest)),
+  #emitSet(v) -> #ok((wf_set(st, v), rest)),
+  #emitWord(n) -> #ok((wf_word(st, n), rest)),
+  #assignVals(dest, src) -> #ok((wf_assign(st, dest, src), rest)),
+  #broadcastVal(out, v) -> #ok((wasm_broadcast_vals(st, out, v), rest)),
+  #bindRegion(rid, args, out) -> {
+    reg = s3_region_at(zir, rid);
+    items: [WasmWork] = [#assignVals(reg.params, args), #enterRegion(rid), #assignVals(out, reg.results)];
+    #ok((st, push_ctrl_seq(rest, items)))
+  },
+};
+
+/// Runs the strictly iterative region/node lowering loop starting from [root].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [plan]: Verified Perceus RC plan.
+/// - [tail]: Self-tail-call plan.
+/// - [init_st]: Initial function state.
+///
+/// ## Returns
+/// `#ok(final_state)` or `#err(WasmLowerError)`.
+local drive_region(zir: ZirModule, plan: ModuleRcPlan, tail: FuncTailPlan, init_st: WasmFuncState) -> #ok(
+  WasmFuncState,
+)
+  | #err(WasmLowerError) {
+  res = loop {
+    initial .st = init_st;
+    initial stk: [DriverItem] = [#ctrl(#enterRegion(init_st.root))];
+    initial .err: #none | #some(WasmLowerError) = #none;
+    while stk.len > 0 && match err { #none -> true, #some(_) -> false };
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, item) -> match item {
+        #runNode(rid, nid) -> match lower_node(zir, tail, rid, nid, st, []) {
+          #err(e) -> {
+            err' = #some(e);
+            stk' = [];
+          },
+          #ok(pair) -> {
+            (ns, sub) = pair;
+            st' = ns;
+            stk' = loop i {
+              initial .acc = rest;
+              while i < sub.len;
+              acc' = acc.push(#ctrl(sub[i] else #outOfBounds -> #exitRegion));
+            }.acc;
+          },
+        },
+        #ctrl(w) -> match step_ctrl(zir, plan, w, st, rest) {
+          #err(e) -> {
+            err' = #some(e);
+            stk' = [];
+          },
+          #ok(pair) -> {
+            (ns, nstk) = pair;
+            st' = ns;
+            stk' = nstk;
+          },
+        },
+      },
+    };
+  };
+  match res.err { #some(e) -> #err(e), #none -> #ok(res.st) }
+}
+
+/// Lowers one top-level ZIR function [id] ([root]) into WAT text matching Rust `wasm::lower::emit_func`.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [plan]: Verified Perceus RC plan.
+/// - [id]: Function ID.
+/// - [root]: Function body `RegionId`.
+/// - [atoms]: Built-in failure atom table.
+/// - [data]: Incoming static data bytes.
+/// - [simd_kernel]: Optional SIMD128 kernel symbol override.
+///
+/// ## Returns
+/// `#ok(EmittedWasmFunc)` or `#err(WasmLowerError)`.
+wasm_emit_func(
+  zir: ZirModule,
+  plan: ModuleRcPlan,
+  id: FuncId,
+  root: RegionId,
+  atoms: AtomTable,
+  data: [int],
+  simd_kernel: #none | #some(Utf8String),
+) -> #ok(EmittedWasmFunc) | #err(WasmLowerError) {
+  tail = analyze_func_tail_calls_unopt(zir, plan, id, root);
+  init0 = WasmFuncState(code: "", locals: "", data:, atoms:, root:, depth: 0, uses_f32_eq: false);
+  reg = s3_region_at(zir, root);
+  h1 = loop i {
+    initial .s = "(func $zir" ++ int_dec_str(id);
+    while i < reg.params.len;
+    s' = s ++ " (param $" ++ value_id_show(reg.params[i] else #outOfBounds -> 0) ++ " i64)";
+  }.s;
+  head = loop i {
+    initial .s = h1;
+    while i < reg.results.len;
+    s' = s ++ " (result i64)";
+  }.s;
+  pre = match simd_kernel { #some(k) -> wasm_simd_dispatch(init0, k, zir, reg), #none -> #ok(init0) };
+  match pre {
+    #err(e) -> #err(e),
+    #ok(st1) -> match drive_region(zir, plan, tail, st1) {
+      #err(e) -> #err(e),
+      #ok(st2) -> {
+        st3 = wf_gets(st2, reg.results);
+        has_tail = !func_tail_plan_is_empty(tail);
+        mid = if has_tail then "\nloop $tail\n" else "";
+        end_t = if has_tail then "return end unreachable\n" else "";
+        wat = head ++ st3.locals ++ mid ++ st3.code ++ end_t ++ ")\n";
+        #ok(EmittedWasmFunc(wat:, data: st3.data, uses_f32_eq: st3.uses_f32_eq))
+      },
+    },
+  }
+}

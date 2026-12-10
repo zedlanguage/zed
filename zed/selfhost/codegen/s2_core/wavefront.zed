@@ -1,0 +1,160 @@
+//! Wavefront skewing, 1D stencil dependence validation, and boundary-unswitched tiling helpers.
+//!
+//! Pure boundary utilities (`PortCaps = []`) matching `crates/zed-rt/src/wavefront.rs`.
+
+import codegen.s2_core.bits.{i64_max};
+
+import ds.id.{fill_ints, set_int};
+
+/// Outcome of computing one independent cell inside a wave.
+type CellOutcome = #ok(int) | #failAtom(int);
+
+/// Errors returned by wavefront skewing, tiling, and stencil scheduling.
+type WavefrontError = #emptyDependenceSet
+  | #nonPositiveTimeDependence(int, int)
+  | #illegalDpDependence(int, int)
+  | #invalidTileSize(int)
+  | #invalidSchedule(int, int, int)
+  | #invalidGridDims(int, int)
+  | #insufficientLookback(int, int)
+  | #failureAtom(int, int, int);
+
+/// 1D temporal stencil dependence `(t, i) <- (t - dt, i + dx)`.
+struct StencilDep1D { dt: int, dx: int }
+
+/// Validated halo and temporal lookback summary for a 1D stencil.
+struct StencilHalo1D { max_lookback: int, left_halo: int, right_halo: int }
+
+/// 2D DP dependence `(i, j) <- (i - di, j - dj)`.
+struct DpDep2D { di: int, dj: int }
+
+/// Validated 2D hyperplane skewing schedule `w(i, j) = a * i + b * j`.
+struct SkewSchedule2D { a: int, b: int, min_wave_step: int, tile_rows: int, tile_cols: int }
+
+/// Three disjoint intervals partitioning `0..len` for boundary-unswitched tiling.
+struct UnswitchedRegions1D { left_end: int, right_start: int, len: int, left_halo: int, right_halo: int }
+
+/// Validates 1D temporal stencil dependence vectors (`dt >= 1` required).
+validate_stencil_deps_1d(deps: [StencilDep1D]) -> #ok(StencilHalo1D) | #err(WavefrontError) {
+  if deps.len == 0 { #err(#emptyDependenceSet) } else {
+    def_d = StencilDep1D(dt: 0, dx: 0);
+    st = loop i {
+      initial .failed = false;
+      initial .err: WavefrontError = #emptyDependenceSet;
+      initial .max_lb = 0;
+      initial .l_halo = 0;
+      initial .r_halo = 0;
+      while i < deps.len && !failed;
+      d = deps[i] else #outOfBounds -> def_d;
+      if d.dt <= 0 {
+        failed' = true;
+        err' = #nonPositiveTimeDependence(d.dt, d.dx);
+      } else {
+        if d.dt > max_lb {
+          max_lb' = d.dt;
+        };
+        if d.dx < 0 {
+          mag = -d.dx;
+          if mag > l_halo {
+            l_halo' = mag;
+          };
+        } else if d.dx > r_halo {
+          r_halo' = d.dx;
+        };
+      };
+    };
+    if st.failed { #err(st.err) } else {
+      #ok(StencilHalo1D(max_lookback: st.max_lb, left_halo: st.l_halo, right_halo: st.r_halo))
+    }
+  }
+}
+
+/// Validates 2D DP dependence vectors and computes minimal skew `w = a * i + b * j`.
+plan_wavefront_skew_2d(deps: [DpDep2D], tile_rows: int, tile_cols: int) -> #ok(SkewSchedule2D)
+  | #err(WavefrontError) {
+  if deps.len == 0 { #err(#emptyDependenceSet) } else if tile_rows <= 0 || tile_cols <= 0 {
+    #err(#invalidTileSize(0))
+  } else {
+    def_d = DpDep2D(di: 0, dj: 0);
+    st = loop i {
+      initial .failed = false;
+      initial .err: WavefrontError = #emptyDependenceSet;
+      initial .a = 1;
+      while i < deps.len && !failed;
+      d = deps[i] else #outOfBounds -> def_d;
+      if d.di < 0 || d.di == 0 && d.dj <= 0 {
+        failed' = true;
+        err' = #illegalDpDependence(d.di, d.dj);
+      } else if d.di > 0 && d.dj < 1 {
+        need = 1 - d.dj;
+        min_a = (need + d.di - 1) div d.di else #divByZero -> 1;
+        if min_a > a {
+          a' = min_a;
+        };
+      };
+    };
+    if st.failed { #err(st.err) } else {
+      min_step = loop j {
+        initial .best = i64_max();
+        while j < deps.len;
+        d = deps[j] else #outOfBounds -> def_d;
+        step = st.a * d.di + d.dj;
+        if step < best {
+          best' = step;
+        };
+      }.best;
+      #ok(SkewSchedule2D(a: st.a, b: 1, min_wave_step: min_step, tile_rows:, tile_cols:))
+    }
+  }
+}
+
+/// Validates [sched] and computes total hyperplane count for `rows x cols`.
+skew_checked_total_waves(sched: SkewSchedule2D, rows: int, cols: int) -> #ok(int) | #err(WavefrontError) {
+  if sched.tile_rows <= 0 || sched.tile_cols <= 0 { #err(#invalidTileSize(0)) } else if sched.a < 1
+    || sched.b < 1
+    || sched.min_wave_step < 1 { #err(#invalidSchedule(sched.a, sched.b, sched.min_wave_step)) } else if rows
+    == 0
+    || cols == 0 { #ok(0) } else {
+    w_max = sched.a * (rows - 1) + sched.b * (cols - 1);
+    if w_max >= i64_max() { #err(#invalidGridDims(rows, cols)) } else { #ok(w_max + 1) }
+  }
+}
+
+/// Splits `0..len` into `(left, middle, right)` boundary-unswitched intervals.
+tile_middle_unswitch_boundaries(len: int, left_halo: int, right_halo: int) -> UnswitchedRegions1D {
+  left_end = if left_halo < len then left_halo else len;
+  raw_right = if len > right_halo then len - right_halo else 0;
+  right_start = if raw_right > left_end then raw_right else left_end;
+  UnswitchedRegions1D(left_end:, right_start:, len:, left_halo:, right_halo:)
+}
+
+/// Iterative Levenshtein edit distance over byte arrays [a] and [b] in `O(|a| * |b|)` time.
+edit_distance_memo_pull(a: [int], b: [int]) -> int {
+  cols = b.len + 1;
+  init_row = loop c {
+    initial .row: [int] = [];
+    while c < cols;
+    row' = row.push(c);
+  }.row;
+  final_row = loop r {
+    initial .prev = init_row;
+    while r < a.len;
+    ca = a[r] else #outOfBounds -> 0;
+    next_row = loop c {
+      initial .cur = fill_ints(cols, 0);
+      while c < cols;
+      val = if c == 0 { r + 1 } else {
+        cb = b[c - 1] else #outOfBounds -> 0;
+        cost = if ca == cb then 0 else 1;
+        up = (prev[c] else #outOfBounds -> 0) + 1;
+        left = (cur[c - 1] else #outOfBounds -> 0) + 1;
+        diag = (prev[c - 1] else #outOfBounds -> 0) + cost;
+        m1 = if up < left then up else left;
+        if m1 < diag then m1 else diag
+      };
+      cur' = set_int(cur, c, val);
+    }.cur;
+    prev' = next_row;
+  }.prev;
+  final_row[b.len] else #outOfBounds -> 0
+}

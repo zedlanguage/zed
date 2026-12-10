@@ -1,0 +1,442 @@
+//! Constant-arm analysis and zero-relocation `.rodata` LUT packing (`Scalar8`, `BoxedWord16`, `Utf8Str`).
+//!
+//! Mirrors: crates/zed-codegen/src/match_gen/lut.rs
+
+import codegen.match_plan.{SwitchArm, SwitchPlan};
+
+import codegen.proof_fold.{ConstScalar};
+
+import codegen.proof_opts.{ModuleOptPlan, module_opt_node};
+
+import codegen.s2_core.abi.{ValRepr};
+
+import codegen.s2_core.bits.{fits_i64, push_u64_le, sort_int_pairs, u64_wrap};
+
+import ds.id.{set_int};
+
+import num.float.{canon_f64_to_bits, f64_to_bits};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_bits, canon_f32_to_f64};
+
+import rt.word_atoms.{tag_atom, tag_bool, tag_f64, tag_int, tag_unit};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_const_val};
+
+import zir.ir_ids.{RegionId};
+
+import zir.ir_ops.{ConstVal, IdSpan};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region, rc_plan_region_refills};
+
+/// Minimum cases required for dense `.rodata` LUT / `br_table` lowering (`3`).
+min_lut_cases() -> int = 3;
+
+/// Maximum span eligible for dense `.rodata` LUT / `br_table` lowering (`4096`).
+max_lut_span() -> int = 4096;
+
+/// Constant payload eligible for packed `.rodata` lookup-table lowering.
+type LutConst = #unit
+  | #bool(bool)
+  | #int(int)
+  | #f32Bits(int)
+  | #f64Bits(int)
+  | #atom(int)
+  | #str(Utf8String);
+
+/// Scalar element kind for 8-byte-per-entry `Scalar8` `.rodata` tables.
+type ScalarLutKind = #int | #bool | #atom | #f32 | #f64;
+
+/// Packed zero-relocation `.rodata` table representation.
+type LutTable = #scalar8(ScalarLutKind, [int], int)
+  | #boxedWord16([int], int, int)
+  | #utf8Str([int], [int], int);
+
+/// Validated `.rodata` LUT ready for SSA emission.
+struct PreparedLut { lo: int, span: int, pre_rc: [RcOp], post_rc: [RcOp], table: LutTable }
+
+/// Converts a ZIR [ConstVal] to a [LutConst], or `#none` for non-LUT carriers.
+const_val_to_lut(cv: ConstVal) -> #none | #some(LutConst) {
+  match cv {
+    #unit -> #some(#unit),
+    #bool(b) -> #some(#bool(b)),
+    #int(n) -> if fits_i64(n) then #some(#int(n)) else #none,
+    #f32(f) -> #some(#f32Bits(canon_f32_to_bits(f))),
+    #f64(f) -> #some(#f64Bits(canon_f64_to_bits(f))),
+    #atom(sym) -> #some(#atom(sym.raw)),
+    #str(s) -> #some(#str(s)),
+    _ -> #none,
+  }
+}
+
+/// Converts a folded [ConstScalar] to a [LutConst].
+const_scalar_to_lut(cs: ConstScalar) -> #none | #some(LutConst) {
+  match cs {
+    #bool(b) -> #some(#bool(b)),
+    #int(k) -> #some(#int(k)),
+    #f32Bits(b) -> #some(#f32Bits(b)),
+    _ -> #none,
+  }
+}
+
+/// Encodes a non-string [LutConst] as `(word_tag, word_payload)` for `BoxedWord16`.
+lut_const_to_word(c: LutConst) -> #none | #some((int, int)) {
+  match c {
+    #unit -> #some((tag_unit(), 0)),
+    #bool(b) -> #some((tag_bool(), if b then 1 else 0)),
+    #int(k) -> #some((tag_int(), u64_wrap(k))),
+    #atom(a) -> #some((tag_atom(), a)),
+    #f64Bits(b) -> #some((tag_f64(), b)),
+    #f32Bits(b) -> {
+      f64v = canon_f32_to_f64(canon_f32_from_bits(b));
+      #some((tag_f64(), f64_to_bits(f64v)))
+    },
+    #str(_) -> #none,
+  }
+}
+
+/// Classifies a scalar [LutConst] into `(ScalarLutKind, u64_bits)`.
+scalar_kind_and_bits(c: LutConst) -> #none | #some((ScalarLutKind, int)) {
+  match c {
+    #int(k) -> #some((#int, u64_wrap(k))),
+    #bool(b) -> #some((#bool, if b then 1 else 0)),
+    #atom(a) -> #some((#atom, a)),
+    #f32Bits(b) -> #some((#f32, b)),
+    #f64Bits(b) -> #some((#f64, b)),
+    _ -> #none,
+  }
+}
+
+/// Interns UTF-8 string [s] into deduplicated [blob], returning packed `(offset << 32) | byte_len`.
+intern_str_entry(s: Utf8String, blob: [int], dedup: Utf8String ->? int) -> (int, [int], Utf8String ->? int) {
+  match dedup.get(s) {
+    #notFound -> {
+      off = blob.len;
+      slen = s.byte_len;
+      entry_desc = bitOr(shl(off, 32), slen);
+      b2 = loop i {
+        initial .out = blob;
+        while i < slen;
+        out' = out.push(s.byte_at(i) else #outOfBounds -> 0);
+      }.out;
+      (entry_desc, b2, dedup.set(s, entry_desc))
+    },
+    d -> (d, blob, dedup),
+  }
+}
+
+/// Packs a dense 8-byte-per-entry little-endian lookup table of length `span * 8`.
+fill_u64_table(span: int, lo: int, default_bits: int, cases: [(int, int)], arm_bits: [int]) -> [int] {
+  vals0 = loop i {
+    initial .out: [int] = [];
+    while i < span;
+    out' = out.push(default_bits);
+  }.out;
+  vals1 = loop i {
+    initial .vs = vals0;
+    while i < cases.len;
+    (k, arm_idx) = cases[i] else #outOfBounds -> (lo, 0);
+    ab = arm_bits[arm_idx] else #outOfBounds -> default_bits;
+    vs' = set_int(vs, k - lo, ab);
+  }.vs;
+  loop i {
+    initial .bytes: [int] = [];
+    while i < vals1.len;
+    bytes' = push_u64_le(bytes, vals1[i] else #outOfBounds -> default_bits);
+  }.bytes
+}
+
+/// Builds a `Utf8Str`, `Scalar8`, or `BoxedWord16` [LutTable] from sorted `(key, arm_idx)` cases.
+build_lut_table(
+  cases: [(int, int)],
+  lo: int,
+  span: int,
+  arm_consts: [#none | #some(LutConst)],
+  default_const: LutConst,
+  out_repr: ValRepr,
+) -> #none | #some(LutTable) {
+  match default_const {
+    #str(def_s) -> if out_repr == #boxedWord {
+      build_utf8_lut_table(cases, lo, span, arm_consts, def_s)
+    } else { #none },
+    _ -> match scalar_kind_and_bits(default_const) {
+      #some(dk) -> {
+        (def_kind, def_bits) = dk;
+        all_match = loop i {
+          initial .ok = true;
+          while i < cases.len && ok;
+          (_, aidx) = cases[i] else #outOfBounds -> (0, 0);
+          ok' = match arm_consts[aidx] else #outOfBounds -> #none {
+            #none -> false,
+            #some(lc) -> match scalar_kind_and_bits(lc) { #some(p) -> p[0] == def_kind, #none -> false },
+          };
+        }.ok;
+        if all_match {
+          arm_bits = loop i {
+            initial .out: [int] = [];
+            while i < arm_consts.len;
+            b = match arm_consts[i] else #outOfBounds -> #none {
+              #none -> def_bits,
+              #some(lc) -> match scalar_kind_and_bits(lc) { #some(p) -> p[1], #none -> def_bits },
+            };
+            out' = out.push(b);
+          }.out;
+          #some(#scalar8(def_kind, fill_u64_table(span, lo, def_bits, cases, arm_bits), def_bits))
+        } else { build_boxed_word16_table(cases, lo, span, arm_consts, default_const, out_repr) }
+      },
+      #none -> build_boxed_word16_table(cases, lo, span, arm_consts, default_const, out_repr),
+    },
+  }
+}
+
+/// Builds a packed deduplicated `Utf8Str` `.rodata` LUT table.
+local build_utf8_lut_table(
+  cases: [(int, int)],
+  lo: int,
+  span: int,
+  arm_consts: [#none | #some(LutConst)],
+  def_s: Utf8String,
+) -> #none | #some(LutTable) {
+  all_str = loop i {
+    initial .ok = true;
+    while i < cases.len && ok;
+    (_, aidx) = cases[i] else #outOfBounds -> (0, 0);
+    is_s = match arm_consts[aidx] else #outOfBounds -> #none {
+      #some(lc) -> match lc { #str(_) -> true, _ -> false },
+      #none -> false,
+    };
+    if !is_s {
+      ok' = false;
+    };
+  }.ok;
+  if !all_str { #none } else {
+    empty_d: Utf8String ->? int = Map();
+    (def_desc, blob0, dedup0) = intern_str_entry(def_s, [], empty_d);
+    st = loop i {
+      initial .blob = blob0;
+      initial .dedup = dedup0;
+      initial .descs: [int] = [];
+      while i < arm_consts.len;
+      (d, b2, m2) = match arm_consts[i] else #outOfBounds -> #none {
+        #some(lc) -> match lc { #str(s) -> intern_str_entry(s, blob, dedup), _ -> (def_desc, blob, dedup) },
+        #none -> (def_desc, blob, dedup),
+      };
+      blob' = b2;
+      dedup' = m2;
+      descs' = descs.push(d);
+    };
+    tbl = fill_u64_table(span, lo, def_desc, cases, st.descs);
+    #some(#utf8Str(tbl, st.blob, def_desc))
+  }
+}
+
+/// Builds a 16-byte-per-entry `BoxedWord16` table when arms have heterogeneous scalar kinds.
+local build_boxed_word16_table(
+  cases: [(int, int)],
+  lo: int,
+  span: int,
+  arm_consts: [#none | #some(LutConst)],
+  default_const: LutConst,
+  out_repr: ValRepr,
+) -> #none | #some(LutTable) {
+  if out_repr != #boxedWord { #none } else {
+    match lut_const_to_word(default_const) {
+      #none -> #none,
+      #some(dw) -> {
+        (dt, dp) = dw;
+        ws = loop i {
+          initial .ok = true;
+          initial .tags: [int] = [];
+          initial .pays: [int] = [];
+          while i < arm_consts.len && ok;
+          w_opt = match arm_consts[i] else #outOfBounds -> #none {
+            #none -> #some((dt, dp)),
+            #some(lc) -> lut_const_to_word(lc),
+          };
+          match w_opt {
+            #none -> {
+              ok' = false;
+            },
+            #some(p) -> {
+              tags' = tags.push(p[0]);
+              pays' = pays.push(p[1]);
+            },
+          };
+        };
+        if !ws.ok { #none } else {
+          t0 = loop i {
+            initial .out: [int] = [];
+            while i < span;
+            out' = out.push(dt);
+          }.out;
+          p0 = loop i {
+            initial .out: [int] = [];
+            while i < span;
+            out' = out.push(dp);
+          }.out;
+          filled = loop i {
+            initial .ts = t0;
+            initial .ps = p0;
+            while i < cases.len;
+            (k, aidx) = cases[i] else #outOfBounds -> (lo, 0);
+            ts' = set_int(ts, k - lo, ws.tags[aidx] else #outOfBounds -> dt);
+            ps' = set_int(ps, k - lo, ws.pays[aidx] else #outOfBounds -> dp);
+          };
+          bytes = loop i {
+            initial .out: [int] = [];
+            while i < span;
+            o1 = push_u64_le(out, filled.ts[i] else #outOfBounds -> dt);
+            out' = push_u64_le(o1, filled.ps[i] else #outOfBounds -> dp);
+          }.out;
+          #some(#boxedWord16(bytes, dt, dp))
+        }
+      },
+    }
+  }
+}
+
+/// Extracts a pure constant result from region [rid] when it has uniform outer RC ops.
+local extract_region_const(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  rid: RegionId,
+  arm_pre: [RcOp],
+  arm_post: [RcOp],
+) -> #none | #some((LutConst, [RcOp], [RcOp])) {
+  if rid < 0 || rid >= zir.regions.len || rc_plan_region_refills(rc, rid).len > 0 { #none } else {
+    match rc_plan_region(rc, rid) {
+      #none -> #none,
+      #some(rplan) -> {
+        def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+        reg = zir.regions[rid] else #outOfBounds -> def_reg;
+        if reg.params.len != 0 || reg.results.len != 1 { #none } else {
+          res_v = reg.results[0] else #outOfBounds -> -1;
+          def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+          res_def = zir.values[res_v] else #outOfBounds -> def_v;
+          match res_def.origin {
+            #nodeOutput(res_nid, idx) -> if idx != 0 { #none } else {
+              nodes_ok = loop i {
+                initial .ok = true;
+                while i < rplan.node_order.len && ok;
+                nid = rplan.node_order[i] else #outOfBounds -> -1;
+                no_rc = match rc_plan_node(rc, nid) {
+                  #none -> true,
+                  #some(o) -> o.pre.len == 0 && o.post.len == 0,
+                };
+                if !no_rc || nid != res_nid && !module_opt_node(opt, nid).is_dead {
+                  ok' = false;
+                };
+              }.ok;
+              if !nodes_ok { #none } else {
+                def_nd = Node(
+                  region: 0,
+                  kind: #returnNode,
+                  inputs: IdSpan(start: 0, len: 0),
+                  outputs: IdSpan(start: 0, len: 0),
+                );
+                lc_opt = match (zir.nodes[res_nid] else #outOfBounds -> def_nd).kind {
+                  #constVal(cid) -> match zir_const_val(zir, cid) {
+                    #some(cv) -> const_val_to_lut(cv),
+                    #none -> #none,
+                  },
+                  _ -> if res_def.region == rid {
+                    match module_opt_node(opt, res_nid).const_fold {
+                      #some(cs) -> const_scalar_to_lut(cs),
+                      #none -> #none,
+                    }
+                  } else { #none },
+                };
+                match lc_opt {
+                  #none -> #none,
+                  #some(lc) -> #some((lc, arm_pre.concat(rplan.entry_ops), rplan.exit_ops.concat(arm_post))),
+                }
+              }
+            },
+            #regionParam(_, _) -> #none,
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Sorts deduplicated `(key, arm_idx)` pairs in ascending key order (`O(K log K)`).
+sort_cases(xs: [(int, int)]) -> [(int, int)] = sort_int_pairs(xs);
+
+/// Inspects [plan] and builds a packed zero-relocation `.rodata` [PreparedLut] when eligible.
+prepare_lut(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  plan: SwitchPlan,
+  out_reprs: [ValRepr],
+) -> #none | #some(PreparedLut) {
+  if out_reprs.len != 1 { #none } else {
+    out_repr = out_reprs[0] else #outOfBounds -> #boxedWord;
+    def_arm: SwitchArm = SwitchArm(keys: [], then_rid: 0, prefix_rc: [], suffix_rc: []);
+    raw_cases = loop ai {
+      initial seen: int ->? bool = Map();
+      initial .out: [(int, int)] = [];
+      while ai < plan.arms.len;
+      arm = plan.arms[ai] else #outOfBounds -> def_arm;
+      s2 = loop ki {
+        initial .s = seen;
+        initial .cs = out;
+        while ki < arm.keys.len;
+        k = arm.keys[ki] else #outOfBounds -> 0;
+        if !s.contains(k) {
+          s' = s.set(k, true);
+          cs' = cs.push((k, ai));
+        };
+      };
+      seen' = s2.s;
+      out' = s2.cs;
+    }.out;
+    cases = sort_cases(raw_cases);
+    if cases.len < min_lut_cases() { #none } else {
+      lo = (cases[0] else #outOfBounds -> (0, 0))[0];
+      hi = (cases[cases.len - 1] else #outOfBounds -> (0, 0))[0];
+      span = hi - lo + 1;
+      if span > max_lut_span() || !(cases.len * 4 >= span || span <= 16) { #none } else {
+        match extract_region_const(
+          zir,
+          rc,
+          opt,
+          plan.default_rid,
+          plan.default_prefix_rc,
+          plan.default_suffix_rc,
+        ) {
+          #none -> #none,
+          #some(def_r) -> {
+            (def_c, def_pre, def_post) = def_r;
+            arm_st = loop i {
+              initial .ok = true;
+              initial .cs: [#none | #some(LutConst)] = [];
+              while i < plan.arms.len && ok;
+              arm = plan.arms[i] else #outOfBounds -> def_arm;
+              match extract_region_const(zir, rc, opt, arm.then_rid, arm.prefix_rc, arm.suffix_rc) {
+                #none -> {
+                  ok' = false;
+                },
+                #some(ar) -> {
+                  (ac, apre, apost) = ar;
+                  if apre.len != def_pre.len || apost.len != def_post.len {
+                    ok' = false;
+                  } else {
+                    cs' = cs.push(#some(ac));
+                  };
+                },
+              };
+            };
+            if !arm_st.ok { #none } else {
+              match build_lut_table(cases, lo, span, arm_st.cs, def_c, out_repr) {
+                #none -> #none,
+                #some(tbl) -> #some(PreparedLut(lo:, span:, pre_rc: def_pre, post_rc: def_post, table: tbl)),
+              }
+            }
+          },
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,195 @@
+//! Plan, witness, refusal, and report types for soft-reactive RVSDG hoisting.
+//!
+//! Mirrors: crates/zed-opt/src/hoist/model.rs (`design/05-07 §§4–5`) in pure `SyntaxMode::DotAssign` Zed.
+//! Every type, refusal reason discriminant (`0..=9`), and domain tag matches the Rust implementation 1-to-1.
+//!
+//! ## Invariants
+//! - [hoist_refusal_reason_tag] maps every [HoistRefusalReason] variant to its exact Rust `as u8`
+//!   discriminant (`0..=9`) for bit-exact report hashing.
+//! - [HoistPlan] side tables default to empty maps via [hoist_plan_default].
+
+import hash.digest.{Digest};
+
+import zir.ir.{ZirModule};
+
+/// Returns the canonical BLAKE3 domain tag for hoisting report digests.
+///
+/// ## Returns
+/// `"zed.opt.hoist.report.v1"`.
+dom_hoist_report_v1() -> Utf8String = "zed.opt.hoist.report.v1";
+
+/// Hoisting strategy requested for a single invariant RVSDG node.
+///
+/// ## Variants
+/// - [#initOnce]: Lift all the way to the function's outermost non-loop scope (`depth == 0`).
+/// - [#loopInvariant]: Lift strictly above inner loops down to `(target_depth, lazy_guarded)`.
+type HoistKind = #initOnce | #loopInvariant(int, bool);
+
+/// One candidate node hoisting request inside a [HoistPlan].
+///
+/// ## Fields
+/// - [node]: Target ZIR `NodeId` to hoist.
+/// - [kind]: Requested [HoistKind] strategy and target depth.
+struct HoistDirective { node: int, kind: HoistKind }
+
+/// Self-contained hoisting plan and safety side tables consumed by `hoist_invariant_subgraphs`.
+///
+/// ## Fields
+/// - [directives]: Ordered candidate nodes to hoist (duplicates fail closed on the second entry).
+/// - [known_non_zero_trip_loops]: `Theta` `NodeId`s statically proved to run ($T_{\min} \ge 1$).
+/// - [discharged_fallible_nodes]: Fallible `NodeId`s whose failure atoms are statically discharged.
+/// - [secret_nodes]: `NodeId`s tainted by `#secret` or inside `@cryptosafe` (never hoisted).
+/// - [impure_nodes]: `NodeId`s known to perform impure effects (never hoisted).
+struct HoistPlan {
+  directives: [HoistDirective],
+  known_non_zero_trip_loops: Map(int, bool),
+  discharged_fallible_nodes: Map(int, bool),
+  secret_nodes: Map(int, bool),
+  impure_nodes: Map(int, bool),
+}
+
+/// Constructs an empty default [HoistPlan] with no directives or side-table entries.
+///
+/// ## Returns
+/// Empty [HoistPlan].
+hoist_plan_default() -> HoistPlan = HoistPlan(
+  directives: [],
+  known_non_zero_trip_loops: Map(),
+  discharged_fallible_nodes: Map(),
+  secret_nodes: Map(),
+  impure_nodes: Map(),
+);
+
+/// Exact fail-closed reason why a candidate [HoistDirective] was refused.
+///
+/// ## Variants
+/// - [#nodeOutOfBounds]: `NodeId` does not exist in `module.nodes`.
+/// - [#duplicateDirective]: Duplicate hoisting directive for the same `NodeId`.
+/// - [#notInLoop]: Node does not reside inside any `Theta` loop (`depth == 0`).
+/// - [#targetDepthNotShallower]: Requested `target_depth` is not strictly shallower than `from_depth`.
+/// - [#impureNode]: Node is impure (`#portCall`, non-pure `EdgeFact`, or in `impure_nodes`).
+/// - [#secretOrCryptosafe]: Node is `#secret` or inside a `@cryptosafe` region.
+/// - [#conditionalRegion]: Node sits inside or would cross a conditional region.
+/// - [#fallibleInZeroTripLoop]: Fallible operation cannot be unguardedly lifted out of a 0-trip loop.
+/// - [#loopVariantDependency]: At least one input depends on a loop-varying or non-dominating value.
+/// - [#unsupportedNodeKind]: Structural control/meta node cannot be hoisted.
+type HoistRefusalReason = #nodeOutOfBounds
+  | #duplicateDirective
+  | #notInLoop
+  | #targetDepthNotShallower
+  | #impureNode
+  | #secretOrCryptosafe
+  | #conditionalRegion
+  | #fallibleInZeroTripLoop
+  | #loopVariantDependency
+  | #unsupportedNodeKind;
+
+/// Maps [reason] to its exact canonical discriminant byte (`0..=9`) matching Rust `as u8`.
+///
+/// ## Params
+/// - [reason]: Refusal classification tag.
+///
+/// ## Returns
+/// Integer discriminant in `0..=9`.
+hoist_refusal_reason_tag(reason: HoistRefusalReason) -> int = match reason {
+  #nodeOutOfBounds -> 0,
+  #duplicateDirective -> 1,
+  #notInLoop -> 2,
+  #targetDepthNotShallower -> 3,
+  #impureNode -> 4,
+  #secretOrCryptosafe -> 5,
+  #conditionalRegion -> 6,
+  #fallibleInZeroTripLoop -> 7,
+  #loopVariantDependency -> 8,
+  #unsupportedNodeKind -> 9,
+};
+
+/// Verifiable witness recording one completed RVSDG hoist move.
+///
+/// ## Fields
+/// - [node]: Hoisted ZIR `NodeId`.
+/// - [from_region]: Original enclosing `#thetaBody` `RegionId`.
+/// - [to_region]: Destination dominating ancestor `RegionId`.
+/// - [from_depth]: Original loop nesting depth (`>= 1`).
+/// - [to_depth]: Destination loop nesting depth (`< from_depth`).
+/// - [kind]: [HoistKind] strategy applied.
+/// - [remapped_inputs]: Count of invariant `Theta` parameter inputs remapped to outer values.
+struct HoistWitness {
+  node: int,
+  from_region: int,
+  to_region: int,
+  from_depth: int,
+  to_depth: int,
+  kind: HoistKind,
+  remapped_inputs: int,
+}
+
+/// Recorded fail-closed refusal for a candidate directive.
+///
+/// ## Fields
+/// - [node]: Refused ZIR `NodeId`.
+/// - [reason]: Exact [HoistRefusalReason].
+struct HoistRefusal { node: int, reason: HoistRefusalReason }
+
+/// Summary report and canonical BLAKE3 digest for a hoisting pass run.
+///
+/// ## Fields
+/// - [witnesses]: Ordered [HoistWitness] records for all hoisted nodes.
+/// - [refusals]: Ordered fail-closed [HoistRefusal] entries for all rejected directives.
+/// - [lazy_guarded_nodes]: Fallible invariant nodes retained safely under lazy-init guard semantics.
+/// - [hoisted_init_once]: Count of nodes hoisted via `#initOnce`.
+/// - [hoisted_loop_invariant]: Count of nodes hoisted via `#loopInvariant`.
+/// - [refused_unsafe_count]: Total count of refused directives (`refusals.len`).
+/// - [hoist_digest]: Canonical framed BLAKE3 `Digest` over witnesses, lazy-guarded nodes, and refusals.
+struct HoistReport {
+  witnesses: [HoistWitness],
+  refusals: [HoistRefusal],
+  lazy_guarded_nodes: [int],
+  hoisted_init_once: int,
+  hoisted_loop_invariant: int,
+  refused_unsafe_count: int,
+  hoist_digest: Digest,
+}
+
+/// Complete output of `hoist_invariant_subgraphs`: validated rewritten ZIR plus [HoistReport].
+///
+/// ## Fields
+/// - [module]: Structurally validated rewritten `ZirModule`.
+/// - [report]: Deterministic [HoistReport] with witnesses and refusals.
+struct HoistOutcome { module: ZirModule, report: HoistReport }
+
+/// Errors returned by `hoist_invariant_subgraphs`.
+///
+/// ## Variants
+/// - [#invalidInputModule]: Input module failed structural ZIR validation before hoisting.
+/// - [#postHoistValidationFailed]: Rewritten module failed post-pass ZIR validation.
+/// - [#capacityOverflow]: Flat value pool exceeded `u32` capacity during splice.
+type HoistError = #invalidInputModule(Utf8String)
+  | #postHoistValidationFailed(Utf8String)
+  | #capacityOverflow(Utf8String);
+
+/// Sentinel [HoistDirective] used for safe out-of-bounds array/map reads.
+///
+/// ## Returns
+/// Sentinel [HoistDirective] referencing node `-1`.
+empty_hoist_directive() -> HoistDirective = HoistDirective(node: -1, kind: #initOnce);
+
+/// Sentinel [HoistWitness] used for safe out-of-bounds array reads.
+///
+/// ## Returns
+/// Sentinel [HoistWitness] with negative IDs.
+empty_hoist_witness() -> HoistWitness = HoistWitness(
+  node: -1,
+  from_region: -1,
+  to_region: -1,
+  from_depth: 0,
+  to_depth: 0,
+  kind: #initOnce,
+  remapped_inputs: 0,
+);
+
+/// Sentinel [HoistRefusal] used for safe out-of-bounds array reads.
+///
+/// ## Returns
+/// Sentinel [HoistRefusal] referencing node `-1`.
+empty_hoist_refusal() -> HoistRefusal = HoistRefusal(node: -1, reason: #nodeOutOfBounds);

@@ -1,0 +1,337 @@
+//! Per-target parameter register allocators for `c_abi.classify`.
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi/classify_targets.rs
+
+import codegen.c_abi.classify_sysv.{
+  AbiRegClass,
+  classes_has_memory,
+  classify_sysv_eightbytes,
+  is_wasm_single_scalar_agg,
+};
+
+import codegen.c_abi.error.{CLayoutError};
+
+import codegen.c_abi.layout.{LayoutCache};
+
+import codegen.c_abi.target.{CAbiTarget, align_up_checked, checked_add_u64};
+
+import codegen.c_abi.types.{CType, CTypeArena, CTypeId, TypeLayout, c_type_arena_get};
+
+/// Calling-convention lowering disposition for a single parameter.
+type ParamPassing = #directRegs([AbiRegClass], [int])
+  | #indirectByPtr(#none | #some(int))
+  | #stackMemory(int, int, int)
+  | #splitRegStack([AbiRegClass], [int], int, int)
+  | #wasmScalar
+  | #zeroSized;
+
+/// Calling-convention lowering disposition for a function return value.
+type ReturnPassing = #void | #directRegs([AbiRegClass]) | #indirectSret(bool) | #wasmScalar | #x87St0;
+
+/// Solved ABI plan for one parameter.
+struct ParamAbiPlan { ty: CTypeId, size: int, align: int, passing: ParamPassing }
+
+/// Complete target calling-convention plan for a `CFnPtrSig`.
+struct CallAbiPlan {
+  target: CAbiTarget,
+  ret: ReturnPassing,
+  params: [ParamAbiPlan],
+  shadow_space_bytes: int,
+  stack_arg_bytes: int,
+  variadic: bool,
+}
+
+/// Register and stack argument counter state during call classification.
+struct RegAllocator { int_used: int, fp_used: int, win_slot: int, stack_offset: int }
+
+/// Creates a zeroed [RegAllocator].
+reg_allocator_new() -> RegAllocator = RegAllocator(int_used: 0, fp_used: 0, win_slot: 0, stack_offset: 0);
+
+/// Reserves a stack slot for `(size, align)` rounded to `slot_min`.
+local alloc_stack(regs: RegAllocator, size: int, align: int, slot_min: int) -> #ok((RegAllocator, int))
+  | #err(CLayoutError) {
+  eff_a = if align > slot_min then align else slot_min;
+  match align_up_checked(regs.stack_offset, eff_a) {
+    #none -> #err(#sizeOverflow("stack argument area")),
+    off -> match align_up_checked(size, slot_min) {
+      #none -> #err(#sizeOverflow("stack argument size")),
+      padded -> match checked_add_u64(off, padded) {
+        #none -> #err(#sizeOverflow("stack argument end")),
+        next -> #ok((regs with { stack_offset = next }, off)),
+      },
+    },
+  }
+}
+
+/// Builds an array of [count] copies of [cls].
+repeat_reg_class(cls: AbiRegClass, count: int) -> [AbiRegClass] {
+  loop i {
+    initial .out: [AbiRegClass] = [];
+    while i < count;
+    out' = out.push(cls);
+  }.out
+}
+
+/// Builds a consecutive register index range `[start, start + count)`.
+local reg_range(start: int, count: int) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < count;
+    out' = out.push(start + i);
+  }.out
+}
+
+/// Returns `true` iff [ty_opt] is an aggregate type (`struct`, `union`, `taggedUnion`, `array`).
+is_aggregate(ty_opt: CType | #none) -> bool = match ty_opt {
+  #cStruct(_) -> true,
+  #cUnion(_) -> true,
+  #taggedUnion(_) -> true,
+  #array(_) -> true,
+  _ -> false,
+};
+
+/// Classifies one parameter under System V AMD64 psABI.
+local classify_sysv_param(
+  arena: CTypeArena,
+  cache: LayoutCache,
+  pid: CTypeId,
+  layout: TypeLayout,
+  regs: RegAllocator,
+) -> #ok((RegAllocator, ParamPassing)) | #err(CLayoutError) {
+  classes = classify_sysv_eightbytes(arena, cache, pid, layout);
+  if !classes_has_memory(classes) {
+    cnt = loop i {
+      initial .ni = 0;
+      initial .nf = 0;
+      while i < classes.len;
+      c = classes[i] else #outOfBounds -> #noClass;
+      if c == #integer {
+        ni' = ni + 1;
+      } else if c == #sse {
+        nf' = nf + 1;
+      };
+    };
+    fits_regs = regs.int_used + cnt.ni <= cache.spec.int_arg_regs
+      && regs.fp_used + cnt.nf <= cache.spec.fp_arg_regs;
+    if fits_regs {
+      alloc = loop i {
+        initial .iu = regs.int_used;
+        initial .fu = regs.fp_used;
+        initial .idxs: [int] = [];
+        while i < classes.len;
+        c = classes[i] else #outOfBounds -> #noClass;
+        if c == #integer {
+          idxs' = idxs.push(iu);
+          iu' = iu + 1;
+        } else {
+          idxs' = idxs.push(fu);
+          fu' = fu + 1;
+        };
+      };
+      next_r = regs with { int_used = alloc.iu, fp_used = alloc.fu };
+      #ok((next_r, #directRegs(classes, alloc.idxs)))
+    } else {
+      match alloc_stack(regs, layout.size, layout.align, 8) {
+        #err(e) -> #err(e),
+        #ok((nr, off)) -> {
+          al = if layout.align > 8 then layout.align else 8;
+          #ok((nr, #stackMemory(off, layout.size, al)))
+        },
+      }
+    }
+  } else {
+    match alloc_stack(regs, layout.size, layout.align, 8) {
+      #err(e) -> #err(e),
+      #ok((nr, off)) -> {
+        al = if layout.align > 8 then layout.align else 8;
+        #ok((nr, #stackMemory(off, layout.size, al)))
+      },
+    }
+  }
+}
+
+/// Classifies one parameter under AArch64 AAPCS64.
+local classify_aapcs64_param(ty_opt: CType | #none, layout: TypeLayout, regs: RegAllocator) -> #ok(
+  (RegAllocator, ParamPassing),
+)
+  | #err(CLayoutError) {
+  is_ld = match ty_opt { #prim(#longDouble) -> true, _ -> false };
+  if is_ld {
+    if regs.fp_used < 8 {
+      r = regs.fp_used;
+      #ok((regs with { fp_used = r + 1 }, #directRegs([#sse], [r])))
+    } else {
+      match alloc_stack(regs with { fp_used = 8 }, layout.size, layout.align, 8) {
+        #err(e) -> #err(e),
+        #ok((nr, off)) -> {
+          al = if layout.align > 8 then layout.align else 8;
+          #ok((nr, #stackMemory(off, layout.size, al)))
+        },
+      }
+    }
+  } else {
+    match layout.hfa {
+      #some(hfa) -> if regs.fp_used + hfa.count <= 8 {
+        start = regs.fp_used;
+        nr = regs with { fp_used = start + hfa.count };
+        #ok((nr, #directRegs(repeat_reg_class(#sse, hfa.count), reg_range(start, hfa.count))))
+      } else {
+        match alloc_stack(regs with { fp_used = 8 }, layout.size, layout.align, 8) {
+          #err(e) -> #err(e),
+          #ok((nr, off)) -> {
+            al = if layout.align > 8 then layout.align else 8;
+            #ok((nr, #stackMemory(off, layout.size, al)))
+          },
+        }
+      },
+      #none -> if layout.size > 16 {
+        if regs.int_used < 8 {
+          r = regs.int_used;
+          #ok((regs with { int_used = r + 1 }, #indirectByPtr(#some(r))))
+        } else {
+          match alloc_stack(regs, 8, 8, 8) {
+            #err(e) -> #err(e),
+            #ok((nr, _)) -> #ok((nr, #indirectByPtr(#none))),
+          }
+        }
+      } else {
+        iu0 = if layout.align >= 16 && regs.int_used mod 2 == 1 then regs.int_used + 1 else regs.int_used;
+        need = if layout.size <= 8 then 1 else 2;
+        if iu0 + need <= 8 {
+          nr = regs with { int_used = iu0 + need };
+          #ok((nr, #directRegs(repeat_reg_class(#integer, need), reg_range(iu0, need))))
+        } else {
+          match alloc_stack(regs with { int_used = 8 }, layout.size, layout.align, 8) {
+            #err(e) -> #err(e),
+            #ok((nr, off)) -> {
+              al = if layout.align > 8 then layout.align else 8;
+              #ok((nr, #stackMemory(off, layout.size, al)))
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Classifies one parameter under Win64 LLP64.
+local classify_win64_param(
+  ty_opt: CType | #none,
+  is_agg: bool,
+  layout: TypeLayout,
+  regs: RegAllocator,
+) -> #ok((RegAllocator, ParamPassing)) | #err(CLayoutError) {
+  is_fp = !is_agg
+    && match ty_opt { #prim(#f32) -> true, #prim(#f64) -> true, #prim(#longDouble) -> true, _ -> false };
+  pow2_sz = layout.size == 1 || layout.size == 2 || layout.size == 4 || layout.size == 8;
+  fits_by_val = !is_agg || pow2_sz;
+  if !fits_by_val {
+    if regs.win_slot < 4 {
+      r = regs.win_slot;
+      #ok((regs with { win_slot = r + 1 }, #indirectByPtr(#some(r))))
+    } else {
+      match alloc_stack(regs, 8, 8, 8) {
+        #err(e) -> #err(e),
+        #ok((nr, _)) -> #ok((nr, #indirectByPtr(#none))),
+      }
+    }
+  } else if regs.win_slot < 4 {
+    slot = regs.win_slot;
+    cls = if is_fp then #sse else #integer;
+    #ok((regs with { win_slot = slot + 1 }, #directRegs([cls], [slot])))
+  } else {
+    match alloc_stack(regs, 8, 8, 8) {
+      #err(e) -> #err(e),
+      #ok((nr, off)) -> #ok((nr, #stackMemory(off, layout.size, 8))),
+    }
+  }
+}
+
+/// Classifies one parameter under RV32IM ILP32.
+local classify_rv32_param(layout: TypeLayout, regs: RegAllocator) -> #ok((RegAllocator, ParamPassing))
+  | #err(CLayoutError) {
+  if layout.size > 8 {
+    if regs.int_used < 8 {
+      r = regs.int_used;
+      #ok((regs with { int_used = r + 1 }, #indirectByPtr(#some(r))))
+    } else {
+      match alloc_stack(regs, 4, 4, 4) {
+        #err(e) -> #err(e),
+        #ok((nr, _)) -> #ok((nr, #indirectByPtr(#none))),
+      }
+    }
+  } else {
+    need = if layout.size <= 4 then 1 else 2;
+    if regs.int_used + need <= 8 {
+      start = regs.int_used;
+      nr = regs with { int_used = start + need };
+      #ok((nr, #directRegs(repeat_reg_class(#integer, need), reg_range(start, need))))
+    } else if need == 2 && regs.int_used == 7 {
+      match alloc_stack(regs with { int_used = 8 }, 4, 4, 4) {
+        #err(e) -> #err(e),
+        #ok((nr, off)) -> #ok((nr, #splitRegStack([#integer], [7], off, 4))),
+      }
+    } else {
+      match alloc_stack(regs with { int_used = 8 }, layout.size, layout.align, 4) {
+        #err(e) -> #err(e),
+        #ok((nr, off)) -> {
+          al = if layout.align > 4 then layout.align else 4;
+          #ok((nr, #stackMemory(off, layout.size, al)))
+        },
+      }
+    }
+  }
+}
+
+/// Classifies one parameter under ARM Cortex-M AAPCS32.
+local classify_cortex_m_param(layout: TypeLayout, regs: RegAllocator) -> #ok((RegAllocator, ParamPassing))
+  | #err(CLayoutError) {
+  iu0 = if layout.align >= 8 && regs.int_used mod 2 == 1 then regs.int_used + 1 else regs.int_used;
+  words = (layout.size + 3) div 4;
+  avail = if iu0 < 4 then 4 - iu0 else 0;
+  if words <= avail {
+    nr = regs with { int_used = iu0 + words };
+    #ok((nr, #directRegs(repeat_reg_class(#integer, words), reg_range(iu0, words))))
+  } else if iu0 < 4 && regs.stack_offset == 0 {
+    reg_words = 4 - iu0;
+    sbytes = if layout.size > reg_words * 4 then layout.size - reg_words * 4 else 0;
+    match alloc_stack(regs with { int_used = 4 }, sbytes, 4, 4) {
+      #err(e) -> #err(e),
+      #ok((nr, off)) -> #ok(
+        (nr, #splitRegStack(repeat_reg_class(#integer, reg_words), reg_range(iu0, reg_words), off, sbytes)),
+      ),
+    }
+  } else {
+    match alloc_stack(regs with { int_used = 4 }, layout.size, layout.align, 4) {
+      #err(e) -> #err(e),
+      #ok((nr, off)) -> {
+        al = if layout.align > 4 then layout.align else 4;
+        #ok((nr, #stackMemory(off, layout.size, al)))
+      },
+    }
+  }
+}
+
+/// Dispatches parameter passing classification for [pid] across all 6 targets.
+classify_param(
+  arena: CTypeArena,
+  cache: LayoutCache,
+  pid: CTypeId,
+  layout: TypeLayout,
+  regs: RegAllocator,
+) -> #ok((RegAllocator, ParamPassing)) | #err(CLayoutError) {
+  if layout.is_zero_sized { #ok((regs, #zeroSized)) } else {
+    ty_opt = c_type_arena_get(arena, pid);
+    is_agg = is_aggregate(ty_opt);
+    match cache.spec.target {
+      #sysVAmd64 -> classify_sysv_param(arena, cache, pid, layout, regs),
+      #aarch64Aapcs64 -> classify_aapcs64_param(ty_opt, layout, regs),
+      #win64 -> classify_win64_param(ty_opt, is_agg, layout, regs),
+      #wasm32 -> if is_agg && !is_wasm_single_scalar_agg(arena, cache, pid) {
+        #ok((regs, #indirectByPtr(#none)))
+      } else { #ok((regs, #wasmScalar)) },
+      #rv32Im -> classify_rv32_param(layout, regs),
+      #cortexM -> classify_cortex_m_param(layout, regs),
+    }
+  }
+}

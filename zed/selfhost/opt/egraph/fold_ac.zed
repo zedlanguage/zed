@@ -1,0 +1,361 @@
+//! N-ary (`arity >= 3`) AC multiset identity, annihilator, and idempotent reductions.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/fold.rs.
+//!
+//! Companion submodule to `opt.egraph.fold` (mirroring `apply_nary_ac_reductions` in
+//! `crates/zed-opt/src/egraph/fold.rs`), keeping every file strictly `<= 500` LOC.
+//!
+//! Invariants: only `AcMulti` nodes with at least three operands are reduced; `Wipe` operands are never
+//! removed as identities; each reduction respects the active proof flags and guards and is recorded with
+//! `ConstantFold` or `AcCanonicalize` provenance. Complexity: $O(N \cdot a)$ per pass over $N$ indexed nodes
+//! of arity $a$.
+
+import opt.egraph.analysis.{MergeReason, mr_ac_canon, mr_const_fold, rs_public_only};
+
+import opt.egraph.core.{EGraph, eg_add};
+
+import opt.egraph.core_ops.{eg_is_secret_imm};
+
+import opt.egraph.ematch_vm_ops.{EGraphIndex, egraph_index_live_roots, egraph_index_nodes_of};
+
+import opt.egraph.fold.{FoldPassResult, class_bool_const, class_int_const};
+
+import opt.egraph.fold_ops.{
+  SaturationReport,
+  SchedulerConfig,
+  TaintState,
+  map_limit_stop,
+  sat_err_egraph,
+  sat_err_is_ok,
+  sat_err_ok,
+  stop_merge_limit,
+  taint_apply_merge_flip_seeds,
+  taint_collect_merge_flip_seeds,
+  taint_is_float,
+  taint_is_wipe,
+};
+
+import opt.egraph.node.{ENode, enode_ac_multi, enode_const_bool, enode_const_int, enode_empty};
+
+import opt.egraph.node_limits.{eg_err_is_ok, eg_err_ok};
+
+import opt.egraph.rebuild.{eg_union};
+
+import opt.egraph.rules.{ProofLawSet, plf_exact_bool_bit, plf_exact_int, pls_contains};
+
+import ds.union_find.{uf_find_immutable};
+
+import zir.arr.{get_int};
+
+/// Candidate n-ary AC multiset reduction target.
+///
+/// ## Fields
+/// - [found]: `true` when a reduction applies.
+/// - [is_existing]: `true` when target is an existing `EClassId`; `false` for a new `ENode`.
+/// - [existing_cid]: existing target `EClassId` (`is_existing == true`).
+/// - [new_node]: replacement `ENode` to intern (`is_existing == false`).
+/// - [reason]: `MergeReason` provenance.
+struct AcReduceHit { found: bool, is_existing: bool, existing_cid: int, new_node: ENode, reason: MergeReason }
+
+/// Returns a no-reduction [AcReduceHit].
+local ac_reduce_none() -> AcReduceHit = AcReduceHit(
+  found: false,
+  is_existing: false,
+  existing_cid: 0,
+  new_node: enode_empty(),
+  reason: mr_ac_canon(),
+);
+
+/// Checks for absorbing annihilators (`Mul` by `0`, `And` by `false`, `Or` by `true`).
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [op]: `EAcOp` tag.
+/// - [args]: AC operand `EClassId`s.
+///
+/// ## Returns
+/// [AcReduceHit] with `PublicOnly` `ConstantFold` provenance if an annihilator occurs.
+local try_annihilate_nary_ac(eg: EGraph, op: int, args: [int]) -> AcReduceHit {
+  hit = loop i {
+    initial .found = false;
+    while i < args.len && !found;
+    c = get_int(args, i, 0);
+    if op == 2 {
+      (ok, v) = class_int_const(eg, c);
+      if ok && v == 0 {
+        found' = true;
+      };
+    } else if op == 8 {
+      (ok, b) = class_bool_const(eg, c);
+      if ok && !b {
+        found' = true;
+      };
+    } else if op == 9 {
+      (ok, b) = class_bool_const(eg, c);
+      if ok && b {
+        found' = true;
+      };
+    };
+  }.found;
+  if !hit { ac_reduce_none() } else {
+    nd = if op == 2 { enode_const_int(0) } else if op == 8 { enode_const_bool(false) } else {
+      enode_const_bool(true)
+    };
+    AcReduceHit(
+      found: true,
+      is_existing: false,
+      existing_cid: 0,
+      new_node: nd,
+      reason: mr_const_fold(rs_public_only()),
+    )
+  }
+}
+
+/// Drops non-wipe identity operands for `Add` (`0`), `Mul` (`1`), `And` (`true`), or `Or` (`false`).
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [taint]: active `TaintState`.
+/// - [op]: `EAcOp` tag (`1, 2, 8, 9`).
+/// - [args]: AC operand `EClassId`s.
+///
+/// ## Returns
+/// [AcReduceHit] with `AcCanonicalize` provenance when at least one identity was dropped.
+local filter_ac_identity(eg: EGraph, taint: TaintState, op: int, args: [int]) -> AcReduceHit {
+  kept = loop i {
+    initial .out: [int] = [];
+    while i < args.len;
+    c = get_int(args, i, 0);
+    rc = uf_find_immutable(eg.uf, c);
+    droppable = !taint_is_wipe(taint, rc);
+    is_id = if !droppable { false } else if op == 1 {
+      (ok, v) = class_int_const(eg, c);
+      ok && v == 0
+    } else if op == 2 {
+      (ok, v) = class_int_const(eg, c);
+      ok && v == 1
+    } else if op == 8 {
+      (ok, b) = class_bool_const(eg, c);
+      ok && b
+    } else {
+      (ok, b) = class_bool_const(eg, c);
+      ok && !b
+    };
+    if !is_id {
+      out' = out.push(c);
+    };
+  }.out;
+  if kept.len < args.len && kept.len > 0 {
+    if kept.len == 1 {
+      AcReduceHit(
+        found: true,
+        is_existing: true,
+        existing_cid: get_int(kept, 0, 0),
+        new_node: enode_empty(),
+        reason: mr_ac_canon(),
+      )
+    } else {
+      AcReduceHit(
+        found: true,
+        is_existing: false,
+        existing_cid: 0,
+        new_node: enode_ac_multi(op, kept),
+        reason: mr_ac_canon(),
+      )
+    }
+  } else { ac_reduce_none() }
+}
+
+/// Deduplicates adjacent equal operands of sorted idempotent AC multisets.
+///
+/// ## Params
+/// - [op]: idempotent `EAcOp` tag.
+/// - [args]: sorted AC operand `EClassId`s.
+///
+/// ## Returns
+/// [AcReduceHit] with `AcCanonicalize` provenance when duplicates were eliminated.
+local dedup_idempotent_ac(op: int, args: [int]) -> AcReduceHit {
+  deduped = loop i {
+    initial .out: [int] = [];
+    while i < args.len;
+    c = get_int(args, i, 0);
+    if out.len == 0 || c != get_int(out, out.len - 1, -1) {
+      out' = out.push(c);
+    };
+  }.out;
+  if deduped.len < args.len {
+    if deduped.len == 1 {
+      AcReduceHit(
+        found: true,
+        is_existing: true,
+        existing_cid: get_int(deduped, 0, 0),
+        new_node: enode_empty(),
+        reason: mr_ac_canon(),
+      )
+    } else {
+      AcReduceHit(
+        found: true,
+        is_existing: false,
+        existing_cid: 0,
+        new_node: enode_ac_multi(op, deduped),
+        reason: mr_ac_canon(),
+      )
+    }
+  } else { ac_reduce_none() }
+}
+
+/// Selects an admissible n-ary AC multiset reduction for `(op, args)` honoring flags and guards.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [op]: `EAcOp` tag.
+/// - [args]: sorted AC operand `EClassId`s (`len >= 3`).
+/// - [is_secret]: whether the root class is `@cryptosafe` secret.
+/// - [has_wipe]: whether the root class is wipe-tainted.
+/// - [taint]: active `TaintState`.
+/// - [active_flags]: active `ProofLawSet`.
+///
+/// ## Returns
+/// [AcReduceHit] describing the chosen reduction (if any).
+local try_reduce_nary_ac(
+  eg: EGraph,
+  op: int,
+  args: [int],
+  is_secret: bool,
+  has_wipe: bool,
+  taint: TaintState,
+  active_flags: ProofLawSet,
+) -> AcReduceHit {
+  flag_ok = if op == 1 || op == 2 { pls_contains(active_flags, plf_exact_int()) } else if op == 8
+    || op == 9
+    || op == 3
+    || op == 4 { pls_contains(active_flags, plf_exact_bool_bit()) } else if op == 6
+    || op == 7
+    || op == 10
+    || op == 11 { true } else { false };
+  if !flag_ok { ac_reduce_none() } else {
+    ann = if !is_secret && !has_wipe { try_annihilate_nary_ac(eg, op, args) } else { ac_reduce_none() };
+    if ann.found { ann } else if op == 1 || op == 2 { filter_ac_identity(eg, taint, op, args) } else if op
+      == 8
+      || op == 9 {
+      id_hit = filter_ac_identity(eg, taint, op, args);
+      if id_hit.found then id_hit else dedup_idempotent_ac(op, args)
+    } else if op == 3 || op == 4 || op == 6 || op == 7 || op == 10 || op == 11 {
+      dedup_idempotent_ac(op, args)
+    } else { ac_reduce_none() }
+  }
+}
+
+/// Applies one n-ary AC reduction hit [red] onto [root], updating taint and report counters.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [taint]: active `TaintState`.
+/// - [report]: active `SaturationReport`.
+/// - [merges]: running merge counter.
+/// - [config]: `SchedulerConfig`.
+/// - [root]: target canonical `EClassId`.
+/// - [red]: admissible [AcReduceHit].
+///
+/// ## Returns
+/// `FoldPassResult` after attempting the reduction.
+local commit_ac_reduction(
+  eg: EGraph,
+  taint: TaintState,
+  report: SaturationReport,
+  merges: int,
+  config: SchedulerConfig,
+  root: int,
+  red: AcReduceHit,
+) -> FoldPassResult {
+  (g1, target, aerr) = if red.is_existing { (eg, red.existing_cid, eg_err_ok()) } else {
+    added = eg_add(eg, red.new_node);
+    (added.eg, added.id, added.err)
+  };
+  if !eg_err_is_ok(aerr) {
+    (sr, se) = map_limit_stop(aerr);
+    rep2 = if sat_err_is_ok(se) then report with { stop_reason = sr } else report;
+    FoldPassResult(eg: g1, taint:, report: rep2, merges:, err: se)
+  } else {
+    seeds = taint_collect_merge_flip_seeds(taint, g1, root, target, false, false);
+    u = eg_union(g1, root, target, red.reason);
+    if !eg_err_is_ok(u.err) {
+      if u.err.tag == 8 {
+        rep2 = report with { skipped_by_guard = report.skipped_by_guard + 1 };
+        FoldPassResult(eg: u.eg, taint:, report: rep2, merges:, err: sat_err_ok())
+      } else { FoldPassResult(eg: u.eg, taint:, report:, merges:, err: sat_err_egraph(u.err)) }
+    } else if u.merged {
+      t2 = taint_apply_merge_flip_seeds(taint, u.eg, u.leader, seeds);
+      tm = report.total_merges + 1;
+      sr2 = if tm >= config.max_total_merges then stop_merge_limit() else 0;
+      rep2 = report with { total_merges = tm, stop_reason = sr2 };
+      FoldPassResult(eg: u.eg, taint: t2, report: rep2, merges: merges + 1, err: sat_err_ok())
+    } else { FoldPassResult(eg: u.eg, taint:, report:, merges:, err: sat_err_ok()) }
+  }
+}
+
+/// Applies n-ary (`arity >= 3`) AC multiset identity, annihilator, and idempotent reductions.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [index]: per-iteration canonical `EGraphIndex`.
+/// - [taint]: active `TaintState`.
+/// - [config]: `SchedulerConfig`.
+/// - [report]: running `SaturationReport`.
+///
+/// ## Returns
+/// `FoldPassResult` with updated state and merge count.
+apply_nary_ac_reductions(
+  eg: EGraph,
+  index: EGraphIndex,
+  taint: TaintState,
+  config: SchedulerConfig,
+  report: SaturationReport,
+) -> FoldPassResult {
+  roots = egraph_index_live_roots(index);
+  res = loop ri {
+    initial .g = eg;
+    initial .ts = taint;
+    initial .rep = report;
+    initial .merges = 0;
+    initial .err = sat_err_ok();
+    while ri < roots.len && rep.stop_reason == 0 && sat_err_is_ok(err);
+    raw_root = get_int(roots, ri, 0);
+    root = uf_find_immutable(g.uf, raw_root);
+    if !taint_is_float(ts, root) {
+      (is_sec, sec_err) = eg_is_secret_imm(g, root);
+      if !eg_err_is_ok(sec_err) {
+        err' = sat_err_egraph(sec_err);
+      } else {
+        has_wipe = taint_is_wipe(ts, root);
+        nodes = egraph_index_nodes_of(index, raw_root);
+        inner = loop ni {
+          initial .g2 = g;
+          initial .t2 = ts;
+          initial .r2 = rep;
+          initial .m2 = merges;
+          initial .e2 = sat_err_ok();
+          while ni < nodes.len && r2.stop_reason == 0 && sat_err_is_ok(e2);
+          nd = nodes[ni] else #outOfBounds -> enode_empty();
+          if nd.tag == 9 && nd.children.len >= 3 {
+            red = try_reduce_nary_ac(g2, nd.op, nd.children, is_sec, has_wipe, t2, config.active_flags);
+            if red.found {
+              step = commit_ac_reduction(g2, t2, r2, m2, config, root, red);
+              g2' = step.eg;
+              t2' = step.taint;
+              r2' = step.report;
+              m2' = step.merges;
+              e2' = step.err;
+            };
+          };
+        };
+        g' = inner.g2;
+        ts' = inner.t2;
+        rep' = inner.r2;
+        merges' = inner.m2;
+        err' = inner.e2;
+      };
+    };
+  };
+  FoldPassResult(eg: res.g, taint: res.ts, report: res.rep, merges: res.merges, err: res.err)
+}

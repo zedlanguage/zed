@@ -1,0 +1,392 @@
+//! Persistent map (`PMap`), persistent set (`PSet`), and `IntervalSet` runtime shims.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_coll_map.rs
+
+import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms, rt_err_atom};
+
+import codegen.rt_owned.{user_atom_id_of, word_bool, word_to_int};
+
+import codegen.s3_core.abi.{AtomTable, INTERNAL_INTERVAL_SET_TAG};
+
+import num.error.{int_dec_str};
+
+import rt.heap.{heap_header, heap_release_live, heap_retain_live};
+
+import rt.heap_coll.{RtInterval};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{obj_tag_interval_set, obj_tag_pmap, obj_tag_pset};
+
+import rt.interval_set.{
+  heap_alloc_interval_set,
+  heap_interval_set_contains,
+  heap_interval_set_slice,
+  merge_diff_slices,
+  merge_intersect_slices,
+  merge_union_slices,
+  rt_interval_new,
+};
+
+import rt.objects.{heap_alloc_array};
+
+import rt.pmap.{heap_alloc_pmap, heap_pmap_entries, heap_pmap_insert};
+
+import rt.pmap_remove.{heap_pmap_remove};
+
+import rt.pset.{
+  heap_alloc_pset,
+  heap_pset_diff,
+  heap_pset_insert,
+  heap_pset_intersect,
+  heap_pset_to_vec,
+  heap_pset_union,
+};
+
+import rt.word.{Word, word_as_atom, word_atom, word_unit};
+
+import rt.word_cmp.{heap_cmp_words};
+
+/// Allocates a persistent `PMap` from alternating key/value pairs in [items].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [items]: Even-length flat `[k0, v0, k1, v1, ...]` word array.
+///
+/// ## Returns
+/// Pair `(updated_heap, pmap_or_atom_word)`.
+zed_jit_pmap_make_owned(heap: RtHeap, at: AtomTable, items: [Word]) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, items) {
+    #some(p) -> p,
+    #none -> if items.len mod 2 != 0 { (heap, word_atom(at.type_mismatch)) } else {
+      n = items.len div 2;
+      entries = loop i {
+        initial .out: [(Word, Word)] = [];
+        while i < n;
+        k = items[i * 2] else #outOfBounds -> word_unit();
+        v = items[i * 2 + 1] else #outOfBounds -> word_unit();
+        out' = out.push((k, v));
+      }.out;
+      or_rt_err(heap, at, heap_alloc_pmap(heap, entries))
+    },
+  }
+}
+
+/// Looks up [key] in `PMap` [map_w], returning the retained value or `#notFound`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [map_w]: `PMap` word.
+/// - [key]: Lookup key word.
+///
+/// ## Returns
+/// Pair `(updated_heap, value_or_atom)`.
+zed_jit_pmap_get_owned(heap: RtHeap, at: AtomTable, map_w: Word, key: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [map_w, key]) {
+    #some(p) -> p,
+    #none -> match heap_pmap_entries(heap, map_w) {
+      #rtErr(e) -> (heap, rt_err_atom(at, e)),
+      entries -> {
+        found = loop i {
+          initial .hit = false;
+          initial .val = word_unit();
+          while i < entries.len && !hit;
+          ep = entries[i] else #outOfBounds -> (word_unit(), word_unit());
+          (ek, ev) = ep;
+          is_eq = match heap_cmp_words(heap, ek, key) { #eq -> true, _ -> false };
+          if is_eq {
+            hit' = true;
+            val' = ev;
+          };
+        };
+        if found.hit { (heap_retain_live(heap, found.val), found.val) } else {
+          (heap, word_atom(at.not_found))
+        }
+      },
+    },
+  }
+}
+
+/// Inserts or updates `(key -> val)` in `PMap` [map_w].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [map_w]: `PMap` word.
+/// - [key]: Key word.
+/// - [val]: Value word.
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pmap_or_atom)`.
+zed_jit_pmap_set_owned(heap: RtHeap, at: AtomTable, map_w: Word, key: Word, val: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [map_w, key, val]) {
+    #some(p) -> p,
+    #none -> or_rt_err(heap, at, heap_pmap_insert(heap, map_w, key, val)),
+  }
+}
+
+/// Removes [key] from `PMap` [map_w].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [map_w]: `PMap` word.
+/// - [key]: Key word.
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pmap_or_atom)`.
+zed_jit_pmap_remove_owned(heap: RtHeap, at: AtomTable, map_w: Word, key: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [map_w, key]) {
+    #some(p) -> p,
+    #none -> match heap_pmap_remove(heap, map_w, key) {
+      #rtErr(e) -> (heap, rt_err_atom(at, e)),
+      (h1, next_m, opt_v) -> match opt_v {
+        #none -> (h1, next_m),
+        old_v -> (heap_release_live(h1, old_v), next_m),
+      },
+    },
+  }
+}
+
+/// Tests whether [key] is present in `PMap`, `PSet`, or `IntervalSet` [coll].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [at]: Built-in [AtomTable].
+/// - [coll]: Target container word.
+/// - [key]: Query key word.
+///
+/// ## Returns
+/// Boolean word or failure atom word.
+zed_jit_pmap_contains(heap: RtHeap, at: AtomTable, coll: Word, key: Word) -> Word {
+  match user_atom_id_of(heap, coll) {
+    #some(_) -> coll,
+    #none -> match user_atom_id_of(heap, key) {
+      #some(_) -> key,
+      #none -> match heap_header(heap, coll) {
+        #rtErr(e) -> rt_err_atom(at, e),
+        hdr -> if hdr.tag == obj_tag_interval_set() {
+          match word_to_int(heap, key) {
+            #none -> word_atom(at.type_mismatch),
+            #some(x) -> match heap_interval_set_contains(heap, coll, x) {
+              #rtErr(e) -> rt_err_atom(at, e),
+              hit -> word_bool(hit),
+            },
+          }
+        } else if hdr.tag == obj_tag_pmap() {
+          match heap_pmap_entries(heap, coll) {
+            #rtErr(e) -> rt_err_atom(at, e),
+            es -> word_bool(
+              loop i {
+                initial .hit = false;
+                while i < es.len && !hit;
+                ep = es[i] else #outOfBounds -> (word_unit(), word_unit());
+                hit' = match heap_cmp_words(heap, ep[0], key) { #eq -> true, _ -> hit };
+              }.hit,
+            ),
+          }
+        } else if hdr.tag == obj_tag_pset() {
+          match heap_pset_to_vec(heap, coll) {
+            #rtErr(e) -> rt_err_atom(at, e),
+            xs -> word_bool(
+              loop i {
+                initial .hit = false;
+                while i < xs.len && !hit;
+                w = xs[i] else #outOfBounds -> word_unit();
+                hit' = match heap_cmp_words(heap, w, key) { #eq -> true, _ -> hit };
+              }.hit,
+            ),
+          }
+        } else { word_atom(at.type_mismatch) },
+      },
+    },
+  }
+}
+
+/// Extracts all keys (`want_values == false`) or values (`want_values == true`) from `PMap` [map_w].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [map_w]: `PMap` word.
+/// - [want_values]: `false` for `.keys`, `true` for `.values`.
+///
+/// ## Returns
+/// Pair `(updated_heap, array_or_atom_word)`.
+zed_jit_pmap_extract_owned(heap: RtHeap, at: AtomTable, map_w: Word, want_values: bool) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [map_w]) {
+    #some(p) -> p,
+    #none -> match heap_pmap_entries(heap, map_w) {
+      #rtErr(e) -> (heap, rt_err_atom(at, e)),
+      entries -> {
+        xs = loop i {
+          initial .out: [Word] = [];
+          while i < entries.len;
+          ep = entries[i] else #outOfBounds -> (word_unit(), word_unit());
+          out' = out.push(if want_values then ep[1] else ep[0]);
+        }.out;
+        or_rt_err(heap, at, heap_alloc_array(heap, xs))
+      },
+    },
+  }
+}
+
+/// Allocates a `PSet` or canonical `IntervalSet` (when `items[0]` carries `INTERNAL_INTERVAL_SET_TAG`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [items]: Set element words (or `[sentinel, lo0, hi0, ...]`).
+///
+/// ## Returns
+/// Pair `(updated_heap, pset_or_interval_set_word)`.
+zed_jit_pset_make_owned(heap: RtHeap, at: AtomTable, items: [Word]) -> (RtHeap, Word) {
+  is_iv = items.len >= 1
+    && match word_as_atom(items[0] else #outOfBounds -> word_unit()) {
+      #none -> false,
+      aid -> aid == INTERNAL_INTERVAL_SET_TAG,
+    };
+  if is_iv {
+    n = (items.len - 1) div 2;
+    ivs = loop i {
+      initial .out: [RtInterval] = [];
+      while i < n;
+      lo = match word_to_int(heap, items[1 + i * 2] else #outOfBounds -> word_unit()) {
+        #some(x) -> x,
+        #none -> 0,
+      };
+      hi = match word_to_int(heap, items[2 + i * 2] else #outOfBounds -> word_unit()) {
+        #some(x) -> x,
+        #none -> -1,
+      };
+      out' = match rt_interval_new(lo, hi) { #none -> out, iv -> out.push(iv) };
+    }.out;
+    or_rt_err(heap, at, heap_alloc_interval_set(heap, ivs))
+  } else {
+    match propagate_borrowed_atoms(heap, at, items) {
+      #some(p) -> p,
+      #none -> or_rt_err(heap, at, heap_alloc_pset(heap, items)),
+    }
+  }
+}
+
+/// Inserts [item] into `PSet` [set_w].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [set_w]: `PSet` word.
+/// - [item]: Element word.
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pset_or_atom)`.
+zed_jit_pset_insert_owned(heap: RtHeap, at: AtomTable, set_w: Word, item: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [set_w, item]) {
+    #some(p) -> p,
+    #none -> or_rt_err(heap, at, heap_pset_insert(heap, set_w, item)),
+  }
+}
+
+/// Removes [item] from `PSet` [set_w].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [set_w]: `PSet` word.
+/// - [item]: Element word.
+///
+/// ## Returns
+/// Pair `(updated_heap, updated_pset_or_atom)`.
+zed_jit_pset_remove_owned(heap: RtHeap, at: AtomTable, set_w: Word, item: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [set_w, item]) {
+    #some(p) -> p,
+    #none -> match heap_pset_to_vec(heap, set_w) {
+      #rtErr(e) -> (heap, rt_err_atom(at, e)),
+      xs -> {
+        kept = loop i {
+          initial .out: [Word] = [];
+          while i < xs.len;
+          w = xs[i] else #outOfBounds -> word_unit();
+          out' = match heap_cmp_words(heap, w, item) { #eq -> out, _ -> out.push(w) };
+        }.out;
+        or_rt_err(heap, at, heap_alloc_pset(heap, kept))
+      },
+    },
+  }
+}
+
+/// Executes binary set operation (`0` union, `1` intersect, `2` diff) on `PSet` or `IntervalSet`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [op]: Set op tag (`0` union, `1` intersect, `2` diff).
+/// - [a]: Left set word.
+/// - [b]: Right set word.
+///
+/// ## Returns
+/// Pair `(updated_heap, result_set_or_atom)`.
+zed_jit_pset_binary_owned(heap: RtHeap, at: AtomTable, op: int, a: Word, b: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [a, b]) {
+    #some(p) -> p,
+    #none -> match heap_header(heap, a) {
+      #rtErr(e) -> (heap, rt_err_atom(at, e)),
+      hdr -> if hdr.tag == obj_tag_interval_set() {
+        match heap_interval_set_slice(heap, a) {
+          #rtErr(e) -> (heap, rt_err_atom(at, e)),
+          ia -> match heap_interval_set_slice(heap, b) {
+            #rtErr(e) -> (heap, rt_err_atom(at, e)),
+            ib -> {
+              merged = if op == 0 { merge_union_slices(ia, ib) } else if op == 1 {
+                merge_intersect_slices(ia, ib)
+              } else { merge_diff_slices(ia, ib) };
+              or_rt_err(heap, at, heap_alloc_interval_set(heap, merged))
+            },
+          },
+        }
+      } else if op == 0 { or_rt_err(heap, at, heap_pset_union(heap, a, b)) } else if op == 1 {
+        or_rt_err(heap, at, heap_pset_intersect(heap, a, b))
+      } else { or_rt_err(heap, at, heap_pset_diff(heap, a, b)) },
+    },
+  }
+}
+
+/// Formats a canonical sorted disjoint [RtInterval] slice (`IntervalSet([a..=b, ...])`).
+///
+/// ## Params
+/// - [ivs]: Disjoint interval array.
+///
+/// ## Returns
+/// Canonical string representation.
+fmt_interval_set_canonical(ivs: [RtInterval]) -> Utf8String {
+  body = loop i {
+    initial .s = "IntervalSet([";
+    while i < ivs.len;
+    iv = ivs[i] else #outOfBounds -> RtInterval(lo: 0, hi: 0);
+    sep = if i > 0 then ", " else "";
+    part = if iv.lo == iv.hi { int_dec_str(iv.lo) } else {
+      int_dec_str(iv.lo) ++ "..=" ++ int_dec_str(iv.hi)
+    };
+    s' = s ++ sep ++ part;
+  }.s;
+  body ++ "])"
+}
+
+/// Formats a raw byte list (`0..=255`) as `"Bytes(b0, b1, ...)"`.
+///
+/// ## Params
+/// - [bs]: Byte list.
+///
+/// ## Returns
+/// Canonical string representation.
+fmt_byte_list_canonical(bs: [int]) -> Utf8String {
+  body = loop i {
+    initial .s = "Bytes(";
+    while i < bs.len;
+    sep = if i > 0 then ", " else "";
+    s' = s ++ sep ++ int_dec_str(bs[i] else #outOfBounds -> 0);
+  }.s;
+  body ++ ")"
+}

@@ -1,0 +1,344 @@
+//! Rule compilation, exponential backoff bookkeeping, and match-time guard evaluation.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/scheduler.rs.
+//!
+//! Companion submodule to `opt.egraph.scheduler` (mirroring helper functions of
+//! `crates/zed-opt/src/egraph/scheduler.rs`), keeping every file strictly `<= 500` LOC.
+//!
+//! Invariants: rules are sorted by `(rule.id, index)` before scheduling; a rule whose hits reach its match
+//! cap is banned for `ban_length` iterations, after which its match cap doubles and `ban_length` doubles up
+//! to `max_ban_length`; when every rule is banned, all bans are shortened by the smallest remaining ban.
+//! Complexity: $O(R \log R)$ to compile $R$ rules; matching is bounded by `max_vm_steps` per rule.
+
+import opt.egraph.analysis.{EClassData, eclass_data_empty};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.ematch.{EmatchConfig, EmatchProgram, ematch_compile_valid, ematch_program_empty};
+
+import opt.egraph.ematch_vm.{run_ematch_indexed_tracked};
+
+import opt.egraph.ematch_vm_ops.{EGraphIndex, EmatchHit};
+
+import opt.egraph.fold_ops.{SaturationReport, SchedulerConfig, TaintState, taint_is_float, taint_is_wipe};
+
+import opt.egraph.pat.{EPat, EmatchError, em_err_is_ok, em_err_ok, epat_node_empty};
+
+import opt.egraph.pat_ops.{epat_collect_vars, epat_validate_rhs_vars};
+
+import opt.egraph.rules.{EGraphRewriteRule, ProofLawSet, rule_empty, rule_is_permitted};
+
+import ds.id.{fill_bools, set_bool, set_int};
+
+import ds.union_find.{uf_find_immutable};
+
+import zir.arr.{get_int, sort_ints, sorted_contains_int};
+
+/// Compiled rule paired with per-rule exponential backoff state and RHS taint metadata.
+///
+/// ## Fields
+/// - [rule]: validated `EGraphRewriteRule`.
+/// - [program]: compiled `EmatchProgram`.
+/// - [retained_var_slots]: LHS variable slots appearing in `rule.rhs`.
+/// - [dropped_var_slots]: LHS variable slots absent from `rule.rhs` (checked for wipe elision).
+/// - [rhs_has_float]: `true` when `rule.rhs` contains a float constant literal.
+/// - [rhs_has_wipe]: `true` when `rule.rhs` contains a `Wipe` barrier node.
+/// - [match_limit]: current per-iteration match cap for this rule.
+/// - [ban_length]: next backoff ban duration when [match_limit] is reached.
+/// - [ban_remaining]: remaining iterations this rule is currently banned (`0` = active).
+struct CompiledRule {
+  rule: EGraphRewriteRule,
+  program: EmatchProgram,
+  retained_var_slots: [int],
+  dropped_var_slots: [int],
+  rhs_has_float: bool,
+  rhs_has_wipe: bool,
+  match_limit: int,
+  ban_length: int,
+  ban_remaining: int,
+}
+
+/// Returns a sentinel [CompiledRule] for typed array-indexing fallbacks.
+compiled_rule_empty() -> CompiledRule = CompiledRule(
+  rule: rule_empty(),
+  program: ematch_program_empty(),
+  retained_var_slots: [],
+  dropped_var_slots: [],
+  rhs_has_float: false,
+  rhs_has_wipe: false,
+  match_limit: 1,
+  ban_length: 1,
+  ban_remaining: 0,
+);
+
+/// Matched batch pairing a compiled rule index with its hits for one iteration.
+///
+/// ## Fields
+/// - [rule_idx]: index into the compiled rule array.
+/// - [hits]: matched `EmatchHit` list for this iteration.
+struct MatchBatch { rule_idx: int, hits: [EmatchHit] }
+
+/// Returns a sentinel [MatchBatch] for typed array-indexing fallbacks.
+match_batch_empty() -> MatchBatch = MatchBatch(rule_idx: 0, hits: []);
+
+/// Iteratively scans [pat] to detect float literal constants and `Wipe` barriers.
+///
+/// ## Params
+/// - [pat]: RHS `EPat` to scan.
+///
+/// ## Returns
+/// Tuple `(has_float, has_wipe)`.
+local scan_pat_taint_markers(pat: EPat) -> (bool, bool) {
+  n = pat.nodes.len;
+  res = loop {
+    initial visited = fill_bools(n, false);
+    initial sbuf = [pat.root];
+    initial stop = 1;
+    initial .has_float = false;
+    initial .has_wipe = false;
+    while stop > 0;
+    pid = get_int(sbuf, stop - 1, 0);
+    t_pop = stop - 1;
+    if visited[pid] else #outOfBounds -> false {
+      stop' = t_pop;
+    } else {
+      visited' = set_bool(visited, pid, true);
+      nd = pat.nodes[pid] else #outOfBounds -> epat_node_empty();
+      if nd.tag == 4 || nd.tag == 5 {
+        has_float' = true;
+      };
+      if nd.tag == 7 && nd.op == 9 {
+        has_wipe' = true;
+      };
+      ex = loop j {
+        initial .sb = sbuf;
+        initial .st = t_pop;
+        while j < nd.children.len;
+        c = get_int(nd.children, j, 0);
+        if st < sb.len {
+          sb' = set_int(sb, st, c);
+        } else {
+          sb' = sb.push(c);
+        };
+        st' = st + 1;
+      };
+      sbuf' = ex.sb;
+      stop' = ex.st;
+    };
+  };
+  (res.has_float, res.has_wipe)
+}
+
+/// Compiles and sorts [rules] deterministically by `(rule.id, index)` under [config].
+///
+/// ## Params
+/// - [rules]: input rewrite rule array.
+/// - [config]: active `SchedulerConfig`.
+///
+/// ## Returns
+/// Tuple `(compiled_rules, err)`.
+compile_rules(rules: [EGraphRewriteRule], config: SchedulerConfig) -> ([CompiledRule], EmatchError) {
+  // Pack `(rule.id, original_idx)` injectively to sort deterministically in O(R log R).
+  stride = rules.len + 1;
+  packed = loop i {
+    initial .out: [int] = [];
+    while i < rules.len;
+    r = rules[i] else #outOfBounds -> rule_empty();
+    out' = out.push(r.id * stride + i);
+  }.out;
+  sorted = sort_ints(packed);
+  res = loop i {
+    initial .out: [CompiledRule] = [];
+    initial .err = em_err_ok();
+    while i < sorted.len && em_err_is_ok(err);
+    key = get_int(sorted, i, 0);
+    idx = key mod stride;
+    rule = rules[idx] else #outOfBounds -> rule_empty();
+    verr = epat_validate_rhs_vars(rule.rhs, rule.lhs);
+    if !em_err_is_ok(verr) {
+      err' = verr;
+    } else {
+      prog = ematch_compile_valid(rule.lhs);
+      rhs_vars = epat_collect_vars(rule.rhs);
+      slots = loop si {
+        initial .ret: [int] = [];
+        initial .drop: [int] = [];
+        while si < prog.vars.len;
+        v = get_int(prog.vars, si, 0);
+        if sorted_contains_int(rhs_vars, v) {
+          ret' = ret.push(si);
+        } else {
+          drop' = drop.push(si);
+        };
+      };
+      (rf, rw) = scan_pat_taint_markers(rule.rhs);
+      cr = CompiledRule(
+        rule:,
+        program: prog,
+        retained_var_slots: slots.ret,
+        dropped_var_slots: slots.drop,
+        rhs_has_float: rf,
+        rhs_has_wipe: rw,
+        match_limit: config.default_match_limit,
+        ban_length: config.default_ban_length,
+        ban_remaining: 0,
+      );
+      out' = out.push(cr);
+    };
+  };
+  (res.out, res.err)
+}
+
+/// Fast-forwards remaining ban durations by the minimum positive ban when any rule is banned.
+///
+/// ## Params
+/// - [compiled]: active [CompiledRule] list.
+///
+/// ## Returns
+/// Tuple `(updated_compiled, any_was_banned)`.
+fast_forward_banned(compiled: [CompiledRule]) -> ([CompiledRule], bool) {
+  scan = loop i {
+    initial .found = false;
+    initial .min_ban = 0;
+    while i < compiled.len;
+    cr = compiled[i] else #outOfBounds -> compiled_rule_empty();
+    if cr.ban_remaining > 0 && (!found || cr.ban_remaining < min_ban) {
+      found' = true;
+      min_ban' = cr.ban_remaining;
+    };
+  };
+  if !scan.found { (compiled, false) } else {
+    updated = loop i {
+      initial .out: [CompiledRule] = [];
+      while i < compiled.len;
+      cr = compiled[i] else #outOfBounds -> compiled_rule_empty();
+      rem2 = if cr.ban_remaining > scan.min_ban then cr.ban_remaining - scan.min_ban else 0;
+      out' = out.push(cr with { ban_remaining = rem2 });
+    }.out;
+    (updated, true)
+  }
+}
+
+/// Fast-forwards bans immediately if every rule in non-empty [compiled] is currently banned.
+///
+/// ## Params
+/// - [compiled]: active [CompiledRule] list.
+///
+/// ## Returns
+/// Updated [CompiledRule] list.
+unban_if_all_banned(compiled: [CompiledRule]) -> [CompiledRule] {
+  if compiled.len == 0 { compiled } else {
+    all_banned = loop i {
+      initial .all_b = true;
+      while i < compiled.len && all_b;
+      cr = compiled[i] else #outOfBounds -> compiled_rule_empty();
+      if cr.ban_remaining <= 0 {
+        all_b' = false;
+      };
+    }.all_b;
+    if all_banned {
+      (c2, _) = fast_forward_banned(compiled);
+      c2
+    } else { compiled }
+  }
+}
+
+/// Evaluates `@cryptosafe` secret, `Wipe`-retention, float-isolation, and flag guards for a match.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [taint]: active `TaintState`.
+/// - [cr]: matched [CompiledRule].
+/// - [root]: canonical matched root `EClassId`.
+/// - [subst]: matched substitution `EClassId`s.
+/// - [active_flags]: active `ProofLawSet`.
+///
+/// ## Returns
+/// Tuple `(allowed, retained_wipe, retained_float)`.
+check_rule_hit_guards(
+  eg: EGraph,
+  taint: TaintState,
+  cr: CompiledRule,
+  root: int,
+  subst: [int],
+  active_flags: ProofLawSet,
+) -> (bool, bool, bool) {
+  rdata: EClassData = eg.classes[root] else #outOfBounds -> eclass_data_empty();
+  root_sec = rdata.secret;
+  cls = loop i {
+    initial .bsec = false;
+    initial .awipe = rdata.has_wipe || taint_is_wipe(taint, root);
+    initial .afloat = taint_is_float(taint, root);
+    while i < subst.len;
+    b = uf_find_immutable(eg.uf, get_int(subst, i, 0));
+    bdata: EClassData = eg.classes[b] else #outOfBounds -> eclass_data_empty();
+    bsec' = bsec || bdata.secret;
+    awipe' = awipe || bdata.has_wipe || taint_is_wipe(taint, b);
+    afloat' = afloat || taint_is_float(taint, b);
+  };
+  drops_wipe = loop i {
+    initial .hit = false;
+    while i < cr.dropped_var_slots.len && !hit;
+    slot = get_int(cr.dropped_var_slots, i, 0);
+    if taint_is_wipe(taint, uf_find_immutable(eg.uf, get_int(subst, slot, 0))) {
+      hit' = true;
+    };
+  }.hit;
+  ret = loop i {
+    initial .rw = false;
+    initial .rf = false;
+    while i < cr.retained_var_slots.len;
+    slot = get_int(cr.retained_var_slots, i, 0);
+    cid = uf_find_immutable(eg.uf, get_int(subst, slot, 0));
+    rw' = rw || taint_is_wipe(taint, cid);
+    rf' = rf || taint_is_float(taint, cid);
+  };
+  elides_wipe = drops_wipe || taint_is_wipe(taint, root) && !(cr.rhs_has_wipe || ret.rw);
+  allowed = !elides_wipe
+    && rule_is_permitted(cr.rule, active_flags, root_sec, cls.bsec, cls.awipe, cls.afloat);
+  (allowed, ret.rw, ret.rf)
+}
+
+/// Runs read-only e-matching across all active compiled rules, applying exponential backoff.
+///
+/// ## Params
+/// - [config]: active `SchedulerConfig`.
+/// - [index]: canonical `EGraphIndex`.
+/// - [compiled]: current [CompiledRule] state.
+/// - [report]: active `SaturationReport`.
+///
+/// ## Returns
+/// Tuple `(updated_compiled, batches, any_step_limited, updated_report)`.
+match_iteration(
+  config: SchedulerConfig,
+  index: EGraphIndex,
+  compiled: [CompiledRule],
+  report: SaturationReport,
+) -> ([CompiledRule], [MatchBatch], bool, SaturationReport) {
+  res = loop idx {
+    initial .out_cr: [CompiledRule] = [];
+    initial .batches: [MatchBatch] = [];
+    initial .any_sl = false;
+    initial .rep = report;
+    while idx < compiled.len;
+    cr = compiled[idx] else #outOfBounds -> compiled_rule_empty();
+    if cr.ban_remaining > 0 {
+      out_cr' = out_cr.push(cr with { ban_remaining = cr.ban_remaining - 1 });
+    } else {
+      em_cfg = EmatchConfig(max_matches_per_rule: cr.match_limit, max_vm_steps: config.max_vm_steps);
+      run = run_ematch_indexed_tracked(index, cr.program, em_cfg);
+      any_sl' = any_sl || run.step_limited;
+      cr2 = if run.hits.len >= cr.match_limit {
+        bl2 = cr.ban_length * 2;
+        bl_cap = if bl2 < config.max_ban_length then bl2 else config.max_ban_length;
+        rep' = rep with { backoff_bans = rep.backoff_bans + 1 };
+        cr with { ban_remaining = cr.ban_length, match_limit = cr.match_limit * 2, ban_length = bl_cap }
+      } else { cr };
+      out_cr' = out_cr.push(cr2);
+      if run.hits.len > 0 {
+        batches' = batches.push(MatchBatch(rule_idx: idx, hits: run.hits));
+      };
+    };
+  };
+  (res.out_cr, res.batches, res.any_sl, res.rep)
+}

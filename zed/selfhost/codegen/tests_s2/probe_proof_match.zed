@@ -1,0 +1,103 @@
+//! Pure-Zed differential probes exercising `proof_opts`, `opt_summary`, `match_plan`, and `match_gen`.
+//!
+//! Reaches `proof_*`, `opt_summary`, `match_plan`, `match_gen`, `interval_set`, and `lut*`.
+
+import codegen.match_gen.{analyze_module_switch_plans, dump_switch_plan_clif, should_use_br_table};
+
+import codegen.match_gen.interval_set.{emit_test_interval_set_ssa};
+
+import codegen.match_gen.lut.{fill_u64_table, intern_str_entry, sort_cases};
+
+import codegen.opt_summary.{summarize_func_opt_stats};
+
+import codegen.proof_fold.{domain_fits_signed_i64, domain_singleton_i64};
+
+import codegen.proof_opts.{analyze_module_opts};
+
+import codegen.s2_core.bits.{str_contains};
+
+import codegen.s2_core.clif.{clif_func_new, clif_module_new, clif_render_func};
+
+import intern.interner.{interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import zir.builder.{
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+
+import zir.facts.{domain_summary_from_interval, edge_fact_typed, edge_fact_with_domain, int_interval_closed};
+
+import zir.interval_set.{test_interval_set_new};
+
+import zir.interval_set_ops.{ZirInterval};
+
+import zir.rc_insert.{plan_module_rc};
+
+/// Probes `proof_opts` constant folding, overflow elision, and `opt_summary` on a small ZIR module.
+probe_proof_opts_and_summary() -> int {
+  (it1, fn_sym) = interner_intern(interner_new(), "fold_test");
+  _ = it1;
+  sp = span_synthetic();
+  dom10 = domain_summary_from_interval(int_interval_closed(1, 10));
+  f_int = edge_fact_with_domain(edge_fact_typed(#int), dom10);
+  mb0 = builder_new();
+  empty_ps: [int] = [];
+  (mb1, _, body, ps) = match builder_begin_function(mb0, fn_sym, [param_spec_new(f_int)], true, sp) {
+    #err(_) -> (mb0, 0, 0, empty_ps),
+    r -> r,
+  };
+  (mb2, _, c5) = match builder_emit_const(mb1, body, #int(5), f_int, sp) { #err(_) -> (mb1, 0, 0), r -> r };
+  (mb3, _, c7) = match builder_emit_const(mb2, body, #int(7), f_int, sp) { #err(_) -> (mb2, 0, 0), r -> r };
+  (mb4, _, folded) = match builder_emit_prim(mb3, body, #add, [c5, c7], f_int, sp) {
+    #err(_) -> (mb3, 0, 0),
+    r -> r,
+  };
+  p0 = ps[0] else #outOfBounds -> c5;
+  (mb5, _, sum) = match builder_emit_prim(mb4, body, #add, [p0, folded], f_int, sp) {
+    #err(_) -> (mb4, 0, 0),
+    r -> r,
+  };
+  mb6 = match builder_set_region_results(mb5, body, [sum]) { #err(_) -> mb5, m -> m };
+  zir = builder_finish(mb6);
+  match plan_module_rc(zir) {
+    #err(_) -> -1,
+    #ok(rc) -> {
+      opt = analyze_module_opts(zir, rc, true);
+      (tot, fsums) = summarize_func_opt_stats(zir, rc, true);
+      sws = analyze_module_switch_plans(zir, rc, opt);
+      dom100 = domain_summary_from_interval(int_interval_closed(0, 100));
+      dom_ok = if domain_fits_signed_i64(dom100) then 1 else 0;
+      sing_ok = match domain_singleton_i64(domain_summary_from_interval(int_interval_closed(42, 42))) {
+        #some(42) -> 1,
+        _ -> 0,
+      };
+      tot.const_folded + tot.elided_overflow_checks + fsums.len + sws.len + dom_ok + sing_ok
+    },
+  }
+}
+
+/// Probes `match_gen` 5-tier `IntervalSet` lowering, `br_table` heuristics, and `.rodata` LUT packing.
+probe_match_gen_lut_and_intervals() -> int {
+  cases = sort_cases([(3, 2), (1, 0), (2, 1), (0, 0)]);
+  br_ok = match should_use_br_table(cases) { #some((0, 4)) -> 1, _ -> 0 };
+  tbl = fill_u64_table(4, 0, 99, cases, [10, 20, 30]);
+  empty_d: Utf8String ->? int = Map();
+  (d0, b0, m0) = intern_str_entry("alpha", [], empty_d);
+  (d1, b1, _) = intern_str_entry("alpha", b0, m0);
+  dedup_ok = if d0 == d1 && b1.len == 5 then 1 else 0;
+  spec = test_interval_set_new([ZirInterval(lo: 0, hi: 31), ZirInterval(lo: 92, hi: 92)], false);
+  f0 = clif_func_new("is_esc", ["i64"], ["i8"]);
+  empty_z = builder_finish(builder_new());
+  m_is = clif_module_new("is_mod");
+  (_, f1, _) = emit_test_interval_set_ssa(empty_z, -1, m_is, f0, spec, "v0", #unboxedBool);
+  clif = clif_render_func(f1);
+  clif_ok = if str_contains(clif, "rodata_bitset") || str_contains(clif, "icmp") then 1 else 0;
+  br_ok + (if tbl.len == 32 then 1 else 0) + dedup_ok + clif_ok
+}

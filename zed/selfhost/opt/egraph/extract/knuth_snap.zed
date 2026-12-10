@@ -1,0 +1,496 @@
+//! Canonical deterministic snapshot builder for Knuth-Dijkstra and DAG-aware extraction.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/extract/knuth.rs (`ExtractSnapshot`, `build_snapshot`,
+//! `collect_admissible_nodes`, `is_float_valued_node`, `is_admissible_node`, `unique_dense_children`). Uses
+//! intrusive waiter lists for strictly $O(V + E)$ construction without nested-array mutations. Invariants:
+//! nodes are deduplicated and sorted by `cmp_enode_canonical` per class; `Wipe`-dropping or float-violating
+//! nodes are excluded; dense child lists are ascending. Complexity: $O(N \log N + E)$.
+
+import opt.egraph.analysis.{EClassData, eclass_data_empty};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.core_map.{enmap_get, enmap_insert, enmap_new};
+
+import opt.egraph.extract.model.{
+  DefaultCostModel,
+  ExtractConfig,
+  ExtractError,
+  cost_model_op_cost,
+  ex_err_dirty,
+  ex_err_empty_class,
+  ex_err_invalid_root,
+  ex_err_is_ok,
+  ex_err_ok,
+  extract_config_validate,
+};
+
+import opt.egraph.extract.verify.{cmp_enode_canonical};
+
+import opt.egraph.fold_ops.{TaintState, taint_build, taint_is_float, taint_is_wipe};
+
+import opt.egraph.node.{ENode, enode_empty, enode_is_wipe};
+
+import opt.egraph.node_ops.{enode_canonicalize_imm};
+
+import ds.id.{fill_ints, set_int};
+
+import ds.union_find.{uf_find_immutable};
+
+import zir.arr.{get_int, sort_dedup_ints};
+
+/// Sentinel index indicating an unset dense/extracted slot (`-1`).
+unset_idx() -> int = -1;
+
+/// Canonical, deterministically sorted snapshot of admissible e-nodes for extraction.
+///
+/// Waiter lists are encoded as an intrusive singly linked list (`waiter_head`, `waiter_node`, `waiter_next`)
+/// for strictly $O(V + E)$ construction without mutating nested arrays.
+///
+/// ## Fields
+/// - [root_dense]: dense index of the canonical extraction root class.
+/// - [root_is_secret]: `true` iff the canonical root e-class carries `@cryptosafe` secret taint.
+/// - [live_classes]: dense index -> canonical `EClassId`.
+/// - [class_to_dense]: raw `EClassId` -> dense index (`-1` for absorbed non-root classes).
+/// - [class_node_start]: inclusive start node index per dense class.
+/// - [class_node_end]: exclusive end node index per dense class.
+/// - [node_class]: owning dense class index per snapshot node.
+/// - [node_enode]: canonical `ENode` per snapshot node (sorted by `cmp_enode_canonical` per class).
+/// - [node_op_cost]: intrinsic local operator cost per snapshot node.
+/// - [node_unique_children]: sorted deduplicated dense child indices per snapshot node.
+/// - [waiter_head]: head waiter-edge index per dense class (`-1` when empty).
+/// - [waiter_node]: waiting snapshot node index per waiter edge.
+/// - [waiter_next]: next waiter-edge index in adjacency chain (`-1` at end).
+struct ExtractSnapshot {
+  root_dense: int,
+  root_is_secret: bool,
+  live_classes: [int],
+  class_to_dense: [int],
+  class_node_start: [int],
+  class_node_end: [int],
+  node_class: [int],
+  node_enode: [ENode],
+  node_op_cost: [int],
+  node_unique_children: [[int]],
+  waiter_head: [int],
+  waiter_node: [int],
+  waiter_next: [int],
+}
+
+/// Returns an empty sentinel [ExtractSnapshot] for error results.
+extract_snapshot_empty() -> ExtractSnapshot = ExtractSnapshot(
+  root_dense: 0,
+  root_is_secret: false,
+  live_classes: [],
+  class_to_dense: [],
+  class_node_start: [],
+  class_node_end: [],
+  node_class: [],
+  node_enode: [],
+  node_op_cost: [],
+  node_unique_children: [],
+  waiter_head: [],
+  waiter_node: [],
+  waiter_next: [],
+);
+
+/// Result returned by [build_snapshot].
+///
+/// ## Fields
+/// - [snap]: populated [ExtractSnapshot] (empty sentinel on error).
+/// - [err]: `ExtractError` (`tag == 0` on success).
+struct SnapshotResult { snap: ExtractSnapshot, err: ExtractError }
+
+// --- Iterative Canonical `ENode` Merge Sort ---
+
+/// Replaces slot [idx] of an `ENode` array [xs] with [val] without `RC=2` fallback.
+///
+/// ## Params
+/// - [xs]: uniquely owned `ENode` array.
+/// - [idx]: zero-based index to overwrite.
+/// - [val]: replacement `ENode`.
+///
+/// ## Returns
+/// Updated `ENode` array.
+local enode_buf_set(xs: [ENode], idx: int, val: ENode) -> [ENode] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Allocates an `ENode` scratch buffer of length [n] filled with `enode_empty()`.
+///
+/// ## Params
+/// - [n]: desired array length.
+///
+/// ## Returns
+/// Fresh `ENode` buffer of length `max(0, n)`.
+local enode_buf_fill(n: int) -> [ENode] {
+  e = enode_empty();
+  loop i {
+    initial .out: [ENode] = [];
+    while i < n;
+    out' = out.push(e);
+  }.out
+}
+
+/// Merges two adjacent canonically sorted runs `[l0..mid)` and `[mid..r0)` from [src] into [dst].
+///
+/// ## Params
+/// - [src]: input `ENode` array with sorted left and right runs.
+/// - [dst]: destination buffer of equal length.
+/// - [l0]: inclusive left-run start.
+/// - [mid]: split point between runs.
+/// - [r0]: exclusive right-run end.
+///
+/// ## Returns
+/// Updated destination buffer with `[l0..r0)` sorted under `cmp_enode_canonical`.
+local merge_enode_runs(src: [ENode], dst: [ENode], l0: int, mid: int, r0: int) -> [ENode] {
+  loop {
+    initial i = l0;
+    initial j = mid;
+    initial w = l0;
+    initial .out = dst;
+    while w < r0;
+    vl = src[i] else #outOfBounds -> enode_empty();
+    vr = src[j] else #outOfBounds -> enode_empty();
+    take_left = j >= r0 || i < mid && cmp_enode_canonical(vl, vr) <= 0;
+    if take_left {
+      out' = enode_buf_set(out, w, vl);
+      i' = i + 1;
+    } else {
+      out' = enode_buf_set(out, w, vr);
+      j' = j + 1;
+    };
+    w' = w + 1;
+  }.out
+}
+
+/// Sorts [xs] iteratively in $O(n \log n)$ time using `cmp_enode_canonical`.
+///
+/// ## Params
+/// - [xs]: unsorted canonical `ENode` array.
+///
+/// ## Returns
+/// Canonically sorted `ENode` array.
+local sort_enodes_canonical(xs: [ENode]) -> [ENode] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    // Bottom-up iterative merge sort doubling run width `1, 2, 4, ...`.
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      next_buf = loop {
+        initial start = 0;
+        initial .dst = enode_buf_fill(n);
+        while start < n;
+        mid_raw = start + width;
+        mid = if mid_raw < n then mid_raw else n;
+        end_raw = start + width * 2;
+        r0 = if end_raw < n then end_raw else n;
+        dst' = merge_enode_runs(cur, dst, start, mid, r0);
+        start' = start + width * 2;
+      }.dst;
+      cur' = next_buf;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+// --- Float & Wipe Admissibility Predicates ---
+
+/// Returns `true` when [node] directly produces an IEEE-754 floating-point value under [taint].
+///
+/// Matches `is_float_valued_node` in `crates/zed-opt/src/egraph/extract/knuth.rs`: comparisons on floats
+/// return `Bool` and are excluded so `1.0 == 1.0` may still extract `ConstBool(true)`.
+///
+/// ## Params
+/// - [node]: canonicalized `ENode`.
+/// - [taint]: upward float/wipe `TaintState`.
+///
+/// ## Returns
+/// `true` when [node] is float-valued.
+local is_float_valued_node(node: ENode, taint: TaintState) -> bool {
+  if node.tag == 3 || node.tag == 4 { true } else if node.tag == 7 {
+    // `Neg(1)`, `Abs(4)`, `Exp(5)`, `Log(6)`, `Sin(7)`, `Cos(8)` preserve float carrier.
+    is_f_un = node.op == 1 || node.op >= 4 && node.op <= 8;
+    is_f_un && taint_is_float(taint, get_int(node.children, 0, 0))
+  } else if node.tag == 8 {
+    // `Sub(1)`, `Div(2)`, `Mod(3)`, `Pow(4)` preserve float carrier when either child is float.
+    is_f_bin = node.op >= 1 && node.op <= 4;
+    is_f_bin
+      && (taint_is_float(taint, get_int(node.children, 0, 0))
+        || taint_is_float(taint, get_int(node.children, 1, 0)))
+  } else if node.tag == 9 {
+    // `Add(1)`, `Mul(2)`, `Min(6)`, `Max(7)` preserve float carrier when any child is float.
+    is_f_ac = node.op == 1 || node.op == 2 || node.op == 6 || node.op == 7;
+    if !is_f_ac { false } else {
+      loop i {
+        initial .hit = false;
+        while i < node.children.len && !hit;
+        if taint_is_float(taint, get_int(node.children, i, 0)) {
+          hit' = true;
+        };
+      }.hit
+    }
+  } else if node.tag == 10 {
+    // `CtSelect`: float-valued iff either selected branch (`then_val` or `else_val`) is float.
+    taint_is_float(taint, get_int(node.children, 1, 0)) || taint_is_float(taint, get_int(node.children, 2, 0))
+  } else { false }
+}
+
+/// Checks `@cryptosafe` `Wipe` preservation and strict IEEE float carrier admissibility for [node].
+///
+/// ## Params
+/// - [node]: canonicalized `ENode`.
+/// - [class_is_wipe]: whether the owning class is wipe-tainted.
+/// - [class_is_float]: whether the owning class is float-tainted.
+/// - [class_is_float_valued]: whether the owning class contains a float-valued node.
+/// - [taint]: upward float/wipe `TaintState`.
+///
+/// ## Returns
+/// `true` iff [node] is admissible for extraction.
+local is_admissible_node(
+  node: ENode,
+  class_is_wipe: bool,
+  class_is_float: bool,
+  class_is_float_valued: bool,
+  taint: TaintState,
+) -> bool {
+  wipe_ok = if !class_is_wipe { true } else if enode_is_wipe(node) { true } else {
+    // At least one child must remain wipe-tainted so the barrier cannot be dropped.
+    loop i {
+      initial .found = false;
+      while i < node.children.len && !found;
+      if taint_is_wipe(taint, get_int(node.children, i, 0)) {
+        found' = true;
+      };
+    }.found
+  };
+  if !wipe_ok { false } else if class_is_float && (node.tag == 1 || node.tag == 2) { false } else {
+    !(class_is_float_valued && node.tag == 5)
+  }
+}
+
+/// Collects, filters, deduplicates, and canonically sorts admissible `ENode`s for class [cid].
+///
+/// ## Params
+/// - [eg]: clean read-only `EGraph`.
+/// - [cid]: canonical `EClassId`.
+/// - [taint]: upward float/wipe `TaintState`.
+///
+/// ## Returns
+/// Deduplicated `ENode` array sorted under `cmp_enode_canonical`.
+local collect_admissible_nodes(eg: EGraph, cid: int, taint: TaintState) -> [ENode] {
+  data: EClassData = eg.classes[cid] else #outOfBounds -> eclass_data_empty();
+  class_wipe = taint_is_wipe(taint, cid);
+  class_float = taint_is_float(taint, cid);
+  // Determine whether any member node in this float-tainted class directly yields a float.
+  class_float_valued = if !class_float { false } else {
+    loop i {
+      initial .hit = false;
+      while i < data.nodes.len && !hit;
+      nid = get_int(data.nodes, i, 0);
+      raw = eg.raw_nodes[nid] else #outOfBounds -> enode_empty();
+      canon = enode_canonicalize_imm(raw, eg.uf);
+      if is_float_valued_node(canon, taint) {
+        hit' = true;
+      };
+    }.hit
+  };
+  // Filter admissible canonical nodes and deduplicate via open-addressed `ENodeMap`.
+  kept = loop i {
+    initial dedup = enmap_new(data.nodes.len);
+    initial .out: [ENode] = [];
+    while i < data.nodes.len;
+    nid = get_int(data.nodes, i, 0);
+    raw = eg.raw_nodes[nid] else #outOfBounds -> enode_empty();
+    canon = enode_canonicalize_imm(raw, eg.uf);
+    if is_admissible_node(canon, class_wipe, class_float, class_float_valued, taint) {
+      if !enmap_get(dedup, canon).found {
+        dedup' = enmap_insert(dedup, canon, 1, 0);
+        out' = out.push(canon);
+      };
+    };
+  }.out;
+  sort_enodes_canonical(kept)
+}
+
+/// Extracts sorted deduplicated dense child indices referenced by [node].
+///
+/// ## Params
+/// - [node]: canonicalized `ENode`.
+/// - [class_to_dense]: raw `EClassId -> dense` index lookup table.
+///
+/// ## Returns
+/// Strictly ascending array of distinct dense child indices.
+local unique_dense_children(node: ENode, class_to_dense: [int]) -> [int] {
+  mapped = loop i {
+    initial .out: [int] = [];
+    while i < node.children.len;
+    ch = get_int(node.children, i, 0);
+    out' = out.push(get_int(class_to_dense, ch, 0));
+  }.out;
+  sort_dedup_ints(mapped)
+}
+
+// --- Snapshot Builder (`build_snapshot`) ---
+
+/// Links snapshot node [n_idx] into the intrusive waiter list of every distinct child in [uniq_ch].
+///
+/// ## Params
+/// - [w_head]: head waiter-edge index per dense class.
+/// - [w_node]: waiting snapshot node array.
+/// - [w_next]: next-edge chain array.
+/// - [uniq_ch]: sorted deduplicated dense child class indices.
+/// - [n_idx]: waiting snapshot node index.
+///
+/// ## Returns
+/// Tuple `(updated_head, updated_node, updated_next)`.
+local link_waiters(w_head: [int], w_node: [int], w_next: [int], uniq_ch: [int], n_idx: int) -> (
+  [int],
+  [int],
+  [int],
+) {
+  res = loop ci {
+    initial .h = w_head;
+    initial .nd_arr = w_node;
+    initial .nx_arr = w_next;
+    while ci < uniq_ch.len;
+    ch_d = get_int(uniq_ch, ci, 0);
+    e_idx = nd_arr.len;
+    nd_arr' = nd_arr.push(n_idx);
+    nx_arr' = nx_arr.push(get_int(h, ch_d, -1));
+    h' = set_int(h, ch_d, e_idx);
+  };
+  (res.h, res.nd_arr, res.nx_arr)
+}
+
+/// Populates dense per-class node ranges, canonical e-nodes, op costs, and intrusive waiter edges.
+///
+/// ## Params
+/// - [eg]: clean read-only `EGraph`.
+/// - [model]: active `DefaultCostModel`.
+/// - [taint]: upward float/wipe `TaintState`.
+/// - [live]: dense index -> canonical `EClassId` table.
+/// - [c2d]: raw `EClassId -> dense` index lookup table.
+/// - [root_dense]: dense index of the canonical root class.
+/// - [root_is_secret]: `@cryptosafe` secret bit of the canonical root class.
+///
+/// ## Returns
+/// Populated [ExtractSnapshot].
+local populate_snapshot(
+  eg: EGraph,
+  model: DefaultCostModel,
+  taint: TaintState,
+  live: [int],
+  c2d: [int],
+  root_dense: int,
+  root_is_secret: bool,
+) -> ExtractSnapshot {
+  num_live = live.len;
+  acc = loop c_idx {
+    initial .starts: [int] = [];
+    initial .ends: [int] = [];
+    initial .n_cls: [int] = [];
+    initial .n_en: [ENode] = [];
+    initial .n_cost: [int] = [];
+    initial .n_uniq: [[int]] = [];
+    initial .w_head = fill_ints(num_live, -1);
+    initial .w_node: [int] = [];
+    initial .w_next: [int] = [];
+    while c_idx < num_live;
+    cid = get_int(live, c_idx, 0);
+    start = n_en.len;
+    canon_list = collect_admissible_nodes(eg, cid, taint);
+    inner = loop ni {
+      initial .nc = n_cls;
+      initial .ne = n_en;
+      initial .nk = n_cost;
+      initial .nu = n_uniq;
+      initial .wh = w_head;
+      initial .wn = w_node;
+      initial .wx = w_next;
+      while ni < canon_list.len;
+      nd = canon_list[ni] else #outOfBounds -> enode_empty();
+      n_idx = ne.len;
+      uniq_ch = unique_dense_children(nd, c2d);
+      (h2, wn2, wx2) = link_waiters(wh, wn, wx, uniq_ch, n_idx);
+      wh' = h2;
+      wn' = wn2;
+      wx' = wx2;
+      nc' = nc.push(c_idx);
+      nk' = nk.push(cost_model_op_cost(model, nd));
+      ne' = ne.push(nd);
+      nu' = nu.push(uniq_ch);
+    };
+    n_cls' = inner.nc;
+    n_en' = inner.ne;
+    n_cost' = inner.nk;
+    n_uniq' = inner.nu;
+    w_head' = inner.wh;
+    w_node' = inner.wn;
+    w_next' = inner.wx;
+    starts' = starts.push(start);
+    ends' = ends.push(inner.ne.len);
+  };
+  ExtractSnapshot(
+    root_dense:,
+    root_is_secret:,
+    live_classes: live,
+    class_to_dense: c2d,
+    class_node_start: acc.starts,
+    class_node_end: acc.ends,
+    node_class: acc.n_cls,
+    node_enode: acc.n_en,
+    node_op_cost: acc.n_cost,
+    node_unique_children: acc.n_uniq,
+    waiter_head: acc.w_head,
+    waiter_node: acc.w_node,
+    waiter_next: acc.w_next,
+  )
+}
+
+/// Builds the dense, canonically sorted [ExtractSnapshot] for extraction rooted at [root].
+///
+/// Validates [config], checks e-graph cleanliness and root bounds/non-emptiness, builds upward float/wipe
+/// taint bitmaps, maps live classes to dense indices, and populates intrusive waiter lists in strictly
+/// $O((V + E) \log \text{deg})$ time.
+///
+/// ## Params
+/// - [eg]: clean `EGraph` to extract from.
+/// - [root]: target root `EClassId`.
+/// - [model]: active `DefaultCostModel`.
+/// - [config]: validated `ExtractConfig`.
+///
+/// ## Returns
+/// [SnapshotResult] with `err.tag == 0` on success.
+build_snapshot(eg: EGraph, root: int, model: DefaultCostModel, config: ExtractConfig) -> SnapshotResult {
+  cerr = extract_config_validate(config);
+  if !ex_err_is_ok(cerr) { SnapshotResult(snap: extract_snapshot_empty(), err: cerr) } else if !eg.clean {
+    SnapshotResult(snap: extract_snapshot_empty(), err: ex_err_dirty())
+  } else if root < 0 || root >= eg.classes.len {
+    SnapshotResult(snap: extract_snapshot_empty(), err: ex_err_invalid_root(root, eg.classes.len))
+  } else {
+    canon_root = uf_find_immutable(eg.uf, root);
+    rdata: EClassData = eg.classes[canon_root] else #outOfBounds -> eclass_data_empty();
+    if rdata.nodes.len == 0 {
+      SnapshotResult(snap: extract_snapshot_empty(), err: ex_err_empty_class(canon_root))
+    } else {
+      taint = taint_build(eg);
+      // Map every live canonical e-class root to a dense index `0..num_live`.
+      dense_map = loop raw {
+        initial .live: [int] = [];
+        initial .c2d = fill_ints(eg.classes.len, -1);
+        while raw < eg.classes.len;
+        if uf_find_immutable(eg.uf, raw) == raw {
+          d = live.len;
+          c2d' = set_int(c2d, raw, d);
+          live' = live.push(raw);
+        };
+      };
+      root_dense = get_int(dense_map.c2d, canon_root, 0);
+      snap = populate_snapshot(eg, model, taint, dense_map.live, dense_map.c2d, root_dense, rdata.secret);
+      SnapshotResult(snap:, err: ex_err_ok())
+    }
+  }
+}

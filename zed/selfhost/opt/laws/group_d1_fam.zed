@@ -1,0 +1,289 @@
+//! Law 20 (`DiscardFamFusion`) static literal family filter and rewrite driver.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_d1.rs (`apply_discard_fam_fusion`, `try_discard_fam_one`,
+//! `filter_static_fam`, `map_keys_statically_distinct`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - A literal family is filtered only when the predicate evaluates statically on every entry.
+//! - A value-dependent predicate over `#mapMake` with two or more pairs requires statically distinct keys.
+
+import opt.laws.clone.{node_span};
+
+import opt.laws.group_a1.{collect_prim_nodes};
+
+import opt.laws.group_d1_pred.{StaticIntPred, analyze_static_int_pred, eval_static_int_val, eval_static_pred};
+
+import opt.laws.guards.{debug_filter_allows, value_non_atom_pure};
+
+import opt.laws.index.{
+  ModuleIndex,
+  RegionNodePair,
+  idx_const_of,
+  idx_is_single_use,
+  idx_producer,
+  idx_remap_of,
+};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_visit,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{batch_emit_const, batch_emit_prim};
+
+import opt.laws.op_mask.{const_val_eq, edge_fact_of, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{ConstVal};
+
+/// Returns `true` iff [needle] already appears in constant array [seen].
+local const_list_has(seen: [ConstVal], needle: ConstVal) -> bool = loop i {
+  initial .hit = false;
+  while i < seen.len && !hit;
+  cur = seen[i] else #outOfBounds -> #unit;
+  if const_val_eq(cur, needle) {
+    hit' = true;
+  };
+}.hit;
+
+/// Verifies that every key in a `#mapMake` input list [fam_in] is a statically distinct constant.
+local map_keys_statically_distinct(m: ZirModule, idx: ModuleIndex, fam_in: [int]) -> bool {
+  pairs = fam_in.len div 2;
+  empty_ints: Map(int, bool) = Map();
+  loop pi {
+    initial .ok = true;
+    initial seen_ints = empty_ints;
+    initial seen_other: [ConstVal] = [];
+    while pi < pairs && ok;
+    match idx_const_of(idx, m, get_int(fam_in, pi * 2, -1)) {
+      #none -> {
+        ok' = false;
+      },
+      #some(#int(iv)) -> if seen_ints.contains(iv) {
+        ok' = false;
+      } else {
+        seen_ints' = seen_ints.set(iv, true);
+      },
+      #some(other) -> if const_list_has(seen_other, other) {
+        ok' = false;
+      } else {
+        seen_other' = seen_other.push(other);
+      },
+    };
+  }.ok
+}
+
+/// Filters a static `#mapMake` producer [fam_in] under [pred], returning `(ok, kept_pairs)`.
+local filter_map_make_entries(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  fam_in: [int],
+  pred: StaticIntPred,
+  key_only: bool,
+) -> (bool, [int]) {
+  value_dep = !key_only && !pred.is_const;
+  if fam_in.len mod 2 != 0 || fam_in.len >= 4 && value_dep && !map_keys_statically_distinct(m, idx, fam_in) {
+    (false, [])
+  } else {
+    pair_cnt = fam_in.len div 2;
+    res = loop pi {
+      initial .ok = true;
+      initial .kept: [int] = [];
+      while pi < pair_cnt && ok;
+      k_vid = get_int(fam_in, pi * 2, -1);
+      v_vid = get_int(fam_in, pi * 2 + 1, -1);
+      target = if key_only then k_vid else v_vid;
+      (ev_ok, keep) = eval_static_pred(m, idx, pred, target);
+      if !ev_ok {
+        ok' = false;
+      } else if keep {
+        kept' = kept.push(batch_resolve(batch, k_vid)).push(batch_resolve(batch, v_vid));
+      };
+    };
+    (res.ok, res.kept)
+  }
+}
+
+/// Filters a static `#arrayMake`/`#seqMake` producer [fam_in] into `(idx, elem)` map entries.
+local filter_seq_make_entries(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  fam_in: [int],
+  pred: StaticIntPred,
+  key_only: bool,
+  span: Span,
+) -> (ZirModule, RewriteBatch, bool, [int]) {
+  decs = loop i {
+    initial .ok = true;
+    initial .keep_idxs: [int] = [];
+    while i < fam_in.len && ok;
+    (ev_ok, keep) = if key_only { (true, eval_static_int_val(pred, i)) } else {
+      eval_static_pred(m, idx, pred, get_int(fam_in, i, -1))
+    };
+    if !ev_ok {
+      ok' = false;
+    } else if keep {
+      keep_idxs' = keep_idxs.push(i);
+    };
+  };
+  if !decs.ok { (m, batch, false, []) } else {
+    int_fact = edge_fact_typed(#int);
+    emitted = loop j {
+      initial .cur_m = m;
+      initial .cur_b = batch;
+      initial .kept: [int] = [];
+      while j < decs.keep_idxs.len;
+      ord = get_int(decs.keep_idxs, j, 0);
+      (m1, b1, _, k_vid) = batch_emit_const(cur_m, cur_b, rid, anchor, #int(ord), int_fact, span);
+      cur_m' = m1;
+      cur_b' = b1;
+      kept' = kept.push(k_vid).push(batch_resolve(b1, get_int(fam_in, ord, -1)));
+    };
+    (emitted.cur_m, emitted.cur_b, true, emitted.kept)
+  }
+}
+
+/// Filters a static `#mapMake`/`#arrayMake`/`#seqMake` producer [fam_nid] into a literal `#mapMake`.
+local filter_static_fam(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  fam_nid: int,
+  fam_in: [int],
+  pred: StaticIntPred,
+  out_fact: EdgeFact,
+  span: Span,
+) -> (ZirModule, RewriteBatch, bool, int) {
+  out_ok = match out_fact.ty { #map(_, _) -> true, #unknown -> true, _ -> false };
+  if !out_ok || fam_nid < 0 || fam_nid >= m.nodes.len { (m, batch, false, -1) } else {
+    key_only = pred.arity == 2 && pred.arg_idx == 0;
+    fnd = m.nodes[fam_nid] else #outOfBounds -> default_node();
+    (m1, b1, ok, kept) = match fnd.kind {
+      #prim(#mapMake) -> {
+        (m_ok, m_kept) = filter_map_make_entries(m, idx, batch, fam_in, pred, key_only);
+        (m, batch, m_ok, m_kept)
+      },
+      #prim(#arrayMake) -> filter_seq_make_entries(m, idx, batch, rid, anchor, fam_in, pred, key_only, span),
+      #prim(#seqMake) -> filter_seq_make_entries(m, idx, batch, rid, anchor, fam_in, pred, key_only, span),
+      _ -> (m, batch, false, []),
+    };
+    if !ok { (m1, b1, false, -1) } else {
+      (m2, b2, _, new_map) = batch_emit_prim(m1, b1, rid, anchor, #mapMake, kept, out_fact, span);
+      (m2, b2, true, new_map)
+    }
+  }
+}
+
+/// Returns `true` iff every value in [vs] is pure, total, and statically atom-free.
+local all_non_atom_pure(m: ZirModule, idx: ModuleIndex, vs: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i < vs.len && ok;
+  if !value_non_atom_pure(m, idx, get_int(vs, i, -1)) {
+    ok' = false;
+  };
+}.ok;
+
+/// Attempts Law 20 (`DiscardFamFusion`) on one candidate `#discard` node [nid] in [rid].
+local try_discard_fam_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  nid: int,
+) -> (ZirModule, RewriteBatch) {
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  may_coll = match idx_remap_of(idx, m, nid) { #some(info) -> info.may_collide, #none -> false };
+  if inputs.len != 2 || outputs.len != 1 || may_coll { (m, batch) } else {
+    pred = analyze_static_int_pred(m, idx, get_int(inputs, 1, -1));
+    fam_nid = idx_producer(idx, get_int(inputs, 0, -1));
+    if !pred.valid || fam_nid < 0 || fam_nid >= m.nodes.len || batch_is_dead(batch, fam_nid) {
+      (m, batch)
+    } else {
+      sp_d = node_span(m, nid);
+      sp_f = node_span(m, fam_nid);
+      fam_in = node_inputs_arr(m, fam_nid);
+      out0 = get_int(outputs, 0, -1);
+      out_fact = edge_fact_of(m, out0);
+      if !debug_filter_allows(#discardFamFusion, [sp_f, sp_d], config) || !all_non_atom_pure(m, idx, fam_in) {
+        (m, batch)
+      } else {
+        (m1, b1, ok, repl) = filter_static_fam(
+          m,
+          idx,
+          batch,
+          rid,
+          nid,
+          fam_nid,
+          fam_in,
+          pred,
+          out_fact,
+          sp_d,
+        );
+        if !ok { (m1, b1) } else {
+          b2 = batch_add_matched(batch_mark_dead(batch_substitute(b1, out0, repl), nid), fam_nid);
+          b3 = if idx_is_single_use(idx, get_int(inputs, 0, -1)) { batch_mark_dead(b2, fam_nid) } else { b2 };
+          (m1, batch_record_fire(b3, nid, #discardFamFusion, #fuse(nid, fam_nid), #none))
+        }
+      }
+    }
+  }
+}
+
+/// Implementation of Law 20 (`DiscardFamFusion`): `discard(fam(D, g), p) ≡ fam({k ∈ D | p(k)}, g)`.
+///
+/// Mirrors `group_d1.rs::apply_discard_fam_fusion`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_discard_fam_fusion_impl(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes(m, #discard);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if can_v {
+      (m2, b2) = try_discard_fam_one(cur_m, idx, config, b1, p.region, p.node);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}

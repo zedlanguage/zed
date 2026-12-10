@@ -1,0 +1,185 @@
+//! Shared pure-Zed CLIF SSA IR descriptors, calling conventions, and `CodegenError` types for Shard 1.
+
+import codegen.s1_core.str_util.{fmt_int, str_join};
+
+import zir.ir_ids.{FuncId};
+
+/// Cranelift optimization level mirroring `zed_codegen::OptLevel`.
+type OptLevel = #fast | #speed;
+
+/// System linker kind mirroring `zed_codegen::LinkerKind`.
+type LinkerKind = #lld | #systemDriver;
+
+/// Pure-Zed mirror of `zed_codegen::CodegenError`.
+type CodegenError = #invalidZir(Utf8String)
+  | #invalidRcPlan(Utf8String)
+  | #invalidSharePlan(Utf8String)
+  | #target(Utf8String)
+  | #backend(Utf8String)
+  | #unsupportedOp(Utf8String)
+  | #missingResult
+  | #missingEntry
+  | #missingFunction(int)
+  | #invalidFuncId(FuncId)
+  | #arityMismatch(FuncId, int, int)
+  | #runtime(Utf8String)
+  | #io(Utf8String)
+  | #dwarf(Utf8String)
+  | #link(Utf8String)
+  | #unencodableCaps;
+
+/// Formats a [CodegenError] into a stable human-readable diagnostic string.
+codegen_error_show(err: CodegenError) -> Utf8String = match err {
+  #invalidZir(m) -> "invalid ZIR graph: " ++ m,
+  #invalidRcPlan(m) -> "invalid ZIR RC plan: " ++ m,
+  #invalidSharePlan(m) -> "invalid ZIR share plan: " ++ m,
+  #target(m) -> "unsupported host target: " ++ m,
+  #backend(m) -> "cranelift backend error: " ++ m,
+  #unsupportedOp(op) -> "unsupported ZIR operation: " ++ op,
+  #missingResult -> "root ZIR region has no result node",
+  #missingEntry -> "ZIR module has no designated entry function",
+  #missingFunction(sym) -> "compiled module contains no function sym=" ++ fmt_int(sym),
+  #invalidFuncId(fid) -> "invalid ZIR function handle " ++ fmt_int(fid),
+  #arityMismatch(fid, exp, got) -> "function "
+    ++ fmt_int(fid)
+    ++ " expected "
+    ++ fmt_int(exp)
+    ++ ", got "
+    ++ fmt_int(got),
+  #runtime(m) -> "runtime error during JIT invocation: " ++ m,
+  #io(m) -> "AOT I/O error: " ++ m,
+  #dwarf(m) -> "DWARF5 debug error: " ++ m,
+  #link(m) -> "native link error: " ++ m,
+  #unencodableCaps -> "AOT cannot encode capability grants beyond stdin/stdout/stderr/clock",
+};
+
+/// Cranelift IR scalar/vector value type descriptor.
+type ClifType = #i8 | #i16 | #i32 | #i64 | #i128 | #f32 | #f64 | #f64x2 | #f32x4 | #i64x2 | #i8x16;
+
+/// Formats a [ClifType] in canonical Cranelift CLIF spelling.
+clif_type_name(t: ClifType) -> Utf8String = match t {
+  #i8 -> "i8",
+  #i16 -> "i16",
+  #i32 -> "i32",
+  #i64 -> "i64",
+  #i128 -> "i128",
+  #f32 -> "f32",
+  #f64 -> "f64",
+  #f64x2 -> "f64x2",
+  #f32x4 -> "f32x4",
+  #i64x2 -> "i64x2",
+  #i8x16 -> "i8x16",
+};
+
+/// Returns the byte width of [t].
+clif_type_bytes(t: ClifType) -> int = match t {
+  #i8 -> 1,
+  #i16 -> 2,
+  #i32 -> 4,
+  #i64 -> 8,
+  #i128 -> 16,
+  #f32 -> 4,
+  #f64 -> 8,
+  #f64x2 -> 16,
+  #f32x4 -> 16,
+  #i64x2 -> 16,
+  #i8x16 -> 16,
+};
+
+/// Cranelift calling convention identifier.
+type ClifCallConv = #systemV | #windowsFastcall | #appleAarch64 | #fast;
+
+/// Formats [cc] in canonical Cranelift CLIF spelling.
+clif_call_conv_name(cc: ClifCallConv) -> Utf8String = match cc {
+  #systemV -> "system_v",
+  #windowsFastcall -> "windows_fastcall",
+  #appleAarch64 -> "apple_aarch64",
+  #fast -> "fast",
+};
+
+/// Cranelift function ABI signature `(params) -> (returns)` under `call_conv`.
+struct ClifSignature { call_conv: ClifCallConv, params: [ClifType], returns: [ClifType] }
+
+/// Constructs a `SystemV` [ClifSignature] with [params] and [returns].
+clif_sig_sysv(params: [ClifType], returns: [ClifType]) -> ClifSignature = ClifSignature(
+  call_conv: #systemV,
+  params:,
+  returns:,
+);
+
+/// One pure-Zed CLIF SSA instruction line in a basic block.
+struct ClifInst { results: [int], opcode: Utf8String, operands: [Utf8String] }
+
+/// One basic block in a [ClifFunction].
+struct ClifBlock { id: int, params: [ClifType], insts: [ClifInst] }
+
+/// Pure-Zed textual/structural CLIF SSA function representation.
+struct ClifFunction { name: Utf8String, sig: ClifSignature, blocks: [ClifBlock] }
+
+/// Renders one CLIF SSA value handle `v<id>`.
+clif_val_name(id: int) -> Utf8String = "v" ++ fmt_int(id);
+
+/// Default empty [ClifInst] fallback for bounds-checked indexing.
+local empty_clif_inst() -> ClifInst = ClifInst(results: [], opcode: "nop", operands: []);
+
+/// Default empty [ClifBlock] fallback for bounds-checked indexing.
+local empty_clif_block() -> ClifBlock = ClifBlock(id: 0, params: [], insts: []);
+
+/// Formats a [ClifFunction] into deterministic canonical Cranelift CLIF text.
+clif_function_display(f: ClifFunction) -> Utf8String {
+  p_strs = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < f.sig.params.len;
+    t = f.sig.params[i] else #outOfBounds -> #i64;
+    acc' = acc.push(clif_type_name(t));
+  }.acc;
+  r_strs = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < f.sig.returns.len;
+    t = f.sig.returns[i] else #outOfBounds -> #i64;
+    acc' = acc.push(clif_type_name(t));
+  }.acc;
+  ret_part = if r_strs.len == 0 then "" else " -> " ++ str_join(r_strs, ", ");
+  cc_str = clif_call_conv_name(f.sig.call_conv);
+  hdr = "function %" ++ f.name ++ "(" ++ str_join(p_strs, ", ") ++ ")" ++ ret_part ++ " " ++ cc_str ++ " {\n";
+  body = loop bi {
+    initial .acc = "";
+    while bi < f.blocks.len;
+    blk = f.blocks[bi] else #outOfBounds -> empty_clif_block();
+    bp = loop pi {
+      initial .ps: [Utf8String] = [];
+      while pi < blk.params.len;
+      pt = blk.params[pi] else #outOfBounds -> #i64;
+      ps' = ps.push(clif_val_name(pi) ++ ": " ++ clif_type_name(pt));
+    }.ps;
+    b_tag = "block" ++ fmt_int(blk.id);
+    b_hdr = if bp.len == 0 then b_tag ++ ":\n" else b_tag ++ "(" ++ str_join(bp, ", ") ++ "):\n";
+    b_insts = loop ii {
+      initial .inst_txt = "";
+      while ii < blk.insts.len;
+      inst = blk.insts[ii] else #outOfBounds -> empty_clif_inst();
+      lhs = if inst.results.len == 0 { "" } else {
+        rs = loop ri {
+          initial .racc: [Utf8String] = [];
+          while ri < inst.results.len;
+          racc' = racc.push(clif_val_name(inst.results[ri] else #outOfBounds -> 0));
+        }.racc;
+        str_join(rs, ", ") ++ " = "
+      };
+      ops = if inst.operands.len == 0 then "" else " " ++ str_join(inst.operands, ", ");
+      inst_txt' = inst_txt ++ "    " ++ lhs ++ inst.opcode ++ ops ++ "\n";
+    }.inst_txt;
+    acc' = acc ++ b_hdr ++ b_insts;
+  }.acc;
+  hdr ++ body ++ "}\n"
+}
+
+/// Structurally verifies that [f] has at least one block and matching entry parameters.
+clif_function_verify(f: ClifFunction) -> #ok | #err(Utf8String) {
+  if f.blocks.len == 0 { #err("CLIF function has no basic blocks") } else {
+    entry = f.blocks[0] else #outOfBounds -> empty_clif_block();
+    if entry.params.len != f.sig.params.len {
+      #err("entry block parameter count mismatches signature")
+    } else if entry.insts.len == 0 { #err("entry block has no terminator instruction") } else { #ok }
+  }
+}

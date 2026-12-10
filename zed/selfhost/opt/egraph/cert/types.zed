@@ -1,0 +1,279 @@
+//! Emission configuration, trace-order context, and structured certificate errors.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert.rs (`CertEmitConfig`, `TraceOrderContext`, `CertEmitError`,
+//! `BuiltTraceWitness`) in pure `SyntaxMode::DotAssign` Zed so all `opt.egraph.cert.*` submodules remain
+//! strictly acyclic.
+//!
+//! Invariants: error tags `1..=10` follow the Rust `CertEmitError` variant order and `tag == 0` means
+//! success; the default configuration equals Rust's `CertEmitConfig::default()`. Complexity: $O(1)$ for every
+//! constructor and predicate.
+
+import intern.interner.{StringInterner};
+
+import opt.egraph.cert.term.{cert_max_steps, cert_max_terms, claw_empty, claw_exact_default, claw_with_bits};
+
+import opt.egraph.node_limits.{EGraphError, eg_err_ok};
+
+import opt.egraph.rules.{
+  ProofLawSet,
+  plf_approx_reals,
+  plf_distributive,
+  plf_exact_bool_bit,
+  plf_exact_int,
+  pls_contains,
+};
+
+import verify.egraph_verify.types.{
+  EGraphCert,
+  TraceOrderPreservationWitness,
+  flag_approx_or_reals_bit,
+  flag_distributive_bit,
+  flag_exact_boolean_bitwise_bit,
+  flag_exact_integer_bit,
+};
+
+import verify.trace_order_error.{TraceOrderError};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.ir.{ZirModule};
+
+// --- Emission Config, Trace Context & Structured Errors ---
+
+/// Maps `ProofLawSet` capability flags to a `CertLawFlags` bitmask (`0..=15`).
+///
+/// ## Params
+/// - [laws]: active `ProofLawSet`.
+///
+/// ## Returns
+/// Equivalent `CertLawFlags` bitmask.
+cert_flags_from_law_set(laws: ProofLawSet) -> int {
+  b1 = if pls_contains(laws, plf_exact_int()) then flag_exact_integer_bit() else 0;
+  b2 = if pls_contains(laws, plf_exact_bool_bit()) then flag_exact_boolean_bitwise_bit() else 0;
+  b3 = if pls_contains(laws, plf_approx_reals()) then flag_approx_or_reals_bit() else 0;
+  b4 = if pls_contains(laws, plf_distributive()) then flag_distributive_bit() else 0;
+  claw_with_bits(claw_empty(), bitOr(bitOr(b1, b2), bitOr(b3, b4)))
+}
+
+/// Configuration for `EGraphCert` emission mirroring `CertEmitConfig`.
+///
+/// ## Fields
+/// - [active_flags]: active `CertLawFlags` bitmask recorded in emitted certificates.
+/// - [extra_secret_vars]: optional extra `@cryptosafe` secret `Var` indices.
+/// - [var_sort_ids]: optional variable ids paired with [var_sort_vals].
+/// - [var_sort_vals]: parallel `CertSort` tags (`1..=6`) for [var_sort_ids].
+/// - [max_steps]: maximum proof steps permitted before failing closed.
+/// - [max_terms]: maximum terms permitted before failing closed.
+struct CertEmitConfig {
+  active_flags: int,
+  extra_secret_vars: [int],
+  var_sort_ids: [int],
+  var_sort_vals: [int],
+  max_steps: int,
+  max_terms: int,
+}
+
+/// Returns the default [CertEmitConfig] (`EXACT_DEFAULT`, `500_000` steps, `250_000` terms).
+cert_emit_config_default() -> CertEmitConfig = CertEmitConfig(
+  active_flags: claw_exact_default(),
+  extra_secret_vars: [],
+  var_sort_ids: [],
+  var_sort_vals: [],
+  max_steps: cert_max_steps(),
+  max_terms: cert_max_terms(),
+);
+
+/// Constructs a [CertEmitConfig] from a `ProofLawSet`.
+///
+/// ## Params
+/// - [laws]: active `ProofLawSet`.
+///
+/// ## Returns
+/// Default [CertEmitConfig] with `active_flags` populated from [laws].
+cert_emit_config_from_law_set(laws: ProofLawSet) -> CertEmitConfig = cert_emit_config_default() with {
+  active_flags = cert_flags_from_law_set(laws),
+};
+
+/// One provenance pair `(after_value, before_value)` for [TraceOrderContext].
+///
+/// ## Fields
+/// - [after_value]: post-rewrite SSA `ValueId`.
+/// - [before_value]: pre-rewrite provenance SSA `ValueId`.
+struct ValueProvPair { after_value: int, before_value: int }
+
+/// Returns an empty sentinel [ValueProvPair] for typed array-indexing fallbacks.
+value_prov_empty() -> ValueProvPair = ValueProvPair(after_value: 0, before_value: 0);
+
+/// Optional live `TraceOrderError` carried on `CertEmitError::TraceOrderFailed`.
+type OptTraceOrderError = #none | #some(TraceOrderError);
+
+/// Pre-/post-rewrite ZIR modules and `TraceOrderCert` artifacts for combined certificate emission.
+///
+/// ## Fields
+/// - [before_module]: pre-rewrite `ZirModule`.
+/// - [before_trace]: pre-rewrite `TraceOrderCert`.
+/// - [after_module]: post-rewrite `ZirModule`.
+/// - [after_trace]: post-rewrite `TraceOrderCert`.
+/// - [value_provenance]: `(after_value, before_value)` mappings for post-rewrite ranked values.
+/// - [interner]: shared identifier `StringInterner`.
+struct TraceOrderContext {
+  before_module: ZirModule,
+  before_trace: TraceOrderCert,
+  after_module: ZirModule,
+  after_trace: TraceOrderCert,
+  value_provenance: [ValueProvPair],
+  interner: StringInterner,
+}
+
+/// Structured fail-closed errors returned during `EGraphCert` emission.
+///
+/// Tag encoding: `0=Ok`, `1=EGraph`, `2=DirtyEGraph`, `3=NotEquivalent`, `4=MalformedExtractedDag`,
+/// `5=ExtractedNodeNotFound`, `6=UnknownRuleId`, `7=WitnessNotFound`, `8=LimitExceeded`,
+/// `9=TraceOrderFailed`, `10=InvalidVersionProvenance`.
+///
+/// ## Fields
+/// - [tag]: error discriminant (`0` means success).
+/// - [eg_err]: underlying `EGraphError` (`tag == 1`).
+/// - [index]: extracted node index (`tag == 5`).
+/// - [class_id]: source e-class id (`tag == 5`).
+/// - [id]: rule id (`tag == 6`), proof edge id (`tag == 7`), or SSA value id (`tag == 10`).
+/// - [field]: exceeded table name (`tag == 8`) or trace side `"before"`/`"after"` (`tag == 9`).
+/// - [count]: observed count (`tag == 8`).
+/// - [limit]: configured cap (`tag == 8`).
+/// - [trace_err]: optional underlying live `TraceOrderError` (`tag == 9`).
+struct CertEmitError {
+  tag: int,
+  eg_err: EGraphError,
+  index: int,
+  class_id: int,
+  id: int,
+  field: Utf8String,
+  count: int,
+  limit: int,
+  trace_err: OptTraceOrderError,
+}
+
+/// Constructs a no-error sentinel [CertEmitError] (`tag == 0`).
+ce_err_ok() -> CertEmitError = CertEmitError(
+  tag: 0,
+  eg_err: eg_err_ok(),
+  index: 0,
+  class_id: 0,
+  id: 0,
+  field: "",
+  count: 0,
+  limit: 0,
+  trace_err: #none,
+);
+
+/// Returns `true` iff [err] represents success (`err.tag == 0`).
+///
+/// ## Params
+/// - [err]: [CertEmitError] to inspect.
+///
+/// ## Returns
+/// `true` on success.
+ce_err_is_ok(err: CertEmitError) -> bool = err.tag == 0;
+
+/// Constructs `CertEmitError::EGraph` (`tag == 1`).
+///
+/// ## Params
+/// - [eg_err]: underlying `EGraphError`.
+///
+/// ## Returns
+/// Wrapped [CertEmitError].
+ce_err_egraph(eg_err: EGraphError) -> CertEmitError = ce_err_ok() with { tag = 1, eg_err = eg_err };
+
+/// Constructs `CertEmitError::DirtyEGraph` (`tag == 2`).
+ce_err_dirty_egraph() -> CertEmitError = ce_err_ok() with { tag = 2 };
+
+/// Constructs `CertEmitError::NotEquivalent` (`tag == 3`).
+ce_err_not_equivalent() -> CertEmitError = ce_err_ok() with { tag = 3 };
+
+/// Constructs `CertEmitError::MalformedExtractedDag` (`tag == 4`).
+ce_err_malformed_extracted_dag() -> CertEmitError = ce_err_ok() with { tag = 4 };
+
+/// Constructs `CertEmitError::ExtractedNodeNotFound` (`tag == 5`).
+///
+/// ## Params
+/// - [index]: index inside `ExtractedDag.nodes`.
+/// - [class_id]: recorded canonical source `EClassId`.
+///
+/// ## Returns
+/// Error value with `tag == 5`.
+ce_err_extracted_node_not_found(index: int, class_id: int) -> CertEmitError = ce_err_ok() with {
+  tag = 5,
+  index = index,
+  class_id = class_id,
+};
+
+/// Constructs `CertEmitError::UnknownRuleId` (`tag == 6`).
+///
+/// ## Params
+/// - [rule_id]: unresolved rewrite rule id.
+///
+/// ## Returns
+/// Error value with `tag == 6`.
+ce_err_unknown_rule_id(rule_id: int) -> CertEmitError = ce_err_ok() with { tag = 6, id = rule_id };
+
+/// Constructs `CertEmitError::WitnessNotFound` (`tag == 7`).
+///
+/// ## Params
+/// - [edge_id]: failing proof edge index.
+///
+/// ## Returns
+/// Error value with `tag == 7`.
+ce_err_witness_not_found(edge_id: int) -> CertEmitError = ce_err_ok() with { tag = 7, id = edge_id };
+
+/// Constructs `CertEmitError::LimitExceeded` (`tag == 8`).
+///
+/// ## Params
+/// - [field]: exceeded table name (`"terms"` or `"steps"`).
+/// - [count]: observed count.
+/// - [limit]: configured cap.
+///
+/// ## Returns
+/// Error value with `tag == 8`.
+ce_err_limit_exceeded(field: Utf8String, count: int, limit: int) -> CertEmitError = ce_err_ok() with {
+  tag = 8,
+  field = field,
+  count = count,
+  limit = limit,
+};
+
+/// Constructs `CertEmitError::TraceOrderFailed` (`tag == 9`).
+///
+/// ## Params
+/// - [side]: `"before"` or `"after"`.
+/// - [source]: underlying live `TraceOrderError`.
+///
+/// ## Returns
+/// Error value with `tag == 9`.
+ce_err_trace_order_failed(side: Utf8String, source: TraceOrderError) -> CertEmitError = ce_err_ok() with {
+  tag = 9,
+  field = side,
+  trace_err = #some(source),
+};
+
+/// Constructs `CertEmitError::InvalidVersionProvenance` (`tag == 10`).
+///
+/// ## Params
+/// - [value]: offending SSA `ValueId`.
+///
+/// ## Returns
+/// Error value with `tag == 10`.
+ce_err_invalid_version_provenance(value: int) -> CertEmitError = ce_err_ok() with { tag = 10, id = value };
+
+/// Result of `build_trace_preservation_witness` (mirroring `BuiltTraceWitness`).
+///
+/// ## Fields
+/// - [witness]: constructed `TraceOrderPreservationWitness` (or empty sentinel on error).
+/// - [err]: [CertEmitError] (`tag == 0` on success).
+struct TraceWitnessResult { witness: TraceOrderPreservationWitness, err: CertEmitError }
+
+/// Result of emitting an `EGraphCert`.
+///
+/// ## Fields
+/// - [cert]: emitted `EGraphCert` (empty sentinel on error).
+/// - [err]: [CertEmitError] (`tag == 0` on success).
+struct CertEmitResult { cert: EGraphCert, err: CertEmitError }

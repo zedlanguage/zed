@@ -1,0 +1,28 @@
+//! Reachability compaction (`O(V + E)`) for `opt.converge.emit_ir`.
+//!
+//! Mirrors: crates/zed-opt/src/converge/emit.rs (`compact_module` invocation with an empty `RewriteBatch`),
+//! delegating directly to live `opt.laws.compact.compact_module` so unreachable regions, nodes, and values
+//! are dropped, dense arenas and all module side tables are preserved, and multiply-used `#unique` container
+//! aliases are downgraded to `#shared`.
+//!
+//! ## Invariants
+//! - Surviving region, node, and value IDs are dense and orphan-free (`validate_module` holds).
+//! - All side tables (`remaps`, `keypaths`, `ddg_ranks`, `par_fork_plans`, `dag_schedules`) remain intact.
+
+import opt.laws.compact.{compact_module};
+
+import opt.laws.index_batch.{batch_new};
+
+import zir.ir.{ZirModule};
+
+/// Compacts [module] in `O(V + E)` time by removing unreachable regions, nodes, and values.
+///
+/// Matches `laws::compact::compact_module(&mut working, &mut RewriteBatch::new(&working, 0))` in
+/// `crates/zed-opt/src/converge/emit.rs`.
+///
+/// ## Params
+/// - [module]: Pre-compaction `ZirModule`.
+///
+/// ## Returns
+/// Dense, orphan-free `ZirModule` with shared `#unique` container aliases downgraded.
+compact_converged_module(module: ZirModule) -> ZirModule = compact_module(module, batch_new(module, 0));

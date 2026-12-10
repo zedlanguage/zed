@@ -1,0 +1,285 @@
+//! Layer-4 runtime Futamura JIT engine pairing content-addressed caching with lockstep eviction telemetry.
+//!
+//! Mirrors: crates/zed-driver/src/rt_compile_jit.rs (`R7-01/rt-compile`, `design/05-02 §3.6(3)`).
+
+import driver.rt_compile_jit.invoke.{
+  CompileTargetSpec,
+  StaticSlot,
+  host_default_target,
+  map_rt_opt_level,
+  project_surviving_args,
+  splice_unspecialized_args,
+  verify_host_target,
+};
+
+import driver.rt_compile_jit.surface.{parse_and_admit_compile_expr};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import zir.arr.{get_str};
+
+import zir.ir_ids.{FuncId};
+
+/// Fail-closed errors returned by [RtJitEngine] (`zed_driver::RtJitError`).
+///
+/// ## Variants
+/// - [#rjeTargetMismatch(Utf8String, Utf8String)]: `(target_id, host_id)` cross-target refusal.
+/// - [#rjeMissingHandle(Digest)]: Requested key not resident in JIT table.
+/// - [#rjeAdmissionDenied(Utf8String)]: Security, taint, capability, or surface projection refusal.
+/// - [#rjeArityMismatch(int, int)]: `(expected, got)` argument count mismatch.
+type RtJitError = #rjeTargetMismatch(Utf8String, Utf8String)
+  | #rjeMissingHandle(Digest)
+  | #rjeAdmissionDenied(Utf8String)
+  | #rjeArityMismatch(int, int);
+
+/// Deterministic telemetry counters for [RtJitEngine] (`zed_driver::RtJitTelemetry`).
+///
+/// ## Fields
+/// - [rt_cache_hits]: Layer-3 `RtCompileCache` hits.
+/// - [rt_cache_misses]: Layer-3 `RtCompileCache` misses triggering `mix`.
+/// - [jit_compiles]: Fresh native JIT compilations performed.
+/// - [jit_cache_hits]: Requests served directly from cached JIT handles.
+/// - [jit_evictions]: Native handles dropped in lockstep with bounded cache evictions.
+/// - [fallback_executions]: Graceful non-security unspecialized fallback executions.
+/// - [active_jit_modules]: Current count of resident native handles.
+struct RtJitTelemetry {
+  rt_cache_hits: int,
+  rt_cache_misses: int,
+  jit_compiles: int,
+  jit_cache_hits: int,
+  jit_evictions: int,
+  fallback_executions: int,
+  active_jit_modules: int,
+}
+
+/// Returns zeroed [RtJitTelemetry].
+///
+/// ## Returns
+/// Zeroed telemetry counters.
+rt_jit_telemetry_zero() -> RtJitTelemetry = RtJitTelemetry(
+  rt_cache_hits: 0,
+  rt_cache_misses: 0,
+  jit_compiles: 0,
+  jit_cache_hits: 0,
+  jit_evictions: 0,
+  fallback_executions: 0,
+  active_jit_modules: 0,
+);
+
+/// Deterministic outcome of [rt_jit_compile_or_fetch] (`zed_driver::RtJitCompileOutcome`).
+///
+/// ## Variants
+/// - [#rjoCompiled]: `(key, residual_hash, target, surviving_params, rt_hit, jit_hit, cached_in_table)`.
+/// - [#rjoFallback(Digest, Utf8String, #none | #some(FuncId))]: `(key, reason, unspecialized_target)`.
+type RtJitCompileOutcome = #rjoCompiled(Digest, Digest, #none | #some(FuncId), [int], bool, bool, bool)
+  | #rjoFallback(Digest, Utf8String, #none | #some(FuncId));
+
+/// Resident compiled handle metadata stored inside [RtJitEngine].
+///
+/// ## Fields
+/// - [key_hex]: 64-char hex content address key.
+/// - [residual_hash]: Specialized residual module digest.
+/// - [target_func]: Optional specialized [FuncId].
+/// - [surviving_params]: Original parameter indices surviving specialization.
+/// - [code_bytes]: Estimated native footprint for bounded eviction.
+struct ResidentJitHandle {
+  key_hex: Utf8String,
+  residual_hash: Digest,
+  target_func: #none | #some(FuncId),
+  surviving_params: [int],
+  code_bytes: int,
+}
+
+/// Bounded lockstep-evicting Layer-4 runtime Futamura JIT engine (`RtJitEngine`).
+///
+/// ## Fields
+/// - [host_target]: Active host [CompileTargetSpec].
+/// - [max_entries]: Maximum cached resident handles before FIFO/bounded eviction.
+/// - [handles]: Map `key_hex -> ResidentJitHandle`.
+/// - [insertion_order]: Ordered FIFO queue of resident keys for deterministic bounded eviction.
+/// - [telemetry]: Deterministic [RtJitTelemetry].
+struct RtJitEngine {
+  host_target: CompileTargetSpec,
+  max_entries: int,
+  handles: Map(Utf8String, ResidentJitHandle),
+  insertion_order: [Utf8String],
+  telemetry: RtJitTelemetry,
+}
+
+/// Creates a bounded [RtJitEngine] with capacity [max_entries] (`>= 1`).
+///
+/// ## Params
+/// - [max_entries]: Maximum resident handles.
+///
+/// ## Returns
+/// Fresh [RtJitEngine].
+rt_jit_engine_new(max_entries: int) -> RtJitEngine = RtJitEngine(
+  host_target: host_default_target(),
+  max_entries: if max_entries < 1 then 1 else max_entries,
+  handles: Map(),
+  insertion_order: [],
+  telemetry: rt_jit_telemetry_zero(),
+);
+
+/// Computes a content-addressed projection key over `(pre_spec_hash, target, static_slots, target_id)`.
+///
+/// ## Params
+/// - [pre_spec_hash]: Pre-specialization module digest.
+/// - [target_func]: Optional target [FuncId].
+/// - [static_slots]: Static/dynamic slot specifications.
+/// - [target]: Target specification.
+///
+/// ## Returns
+/// 256-bit projection key [Digest].
+compute_rt_compile_key(
+  pre_spec_hash: Digest,
+  target_func: #none | #some(FuncId),
+  static_slots: [StaticSlot],
+  target: CompileTargetSpec,
+) -> Digest {
+  h0 = hasher_with_domain("zed.rt_compile.key.v1")
+    .write_digest(pre_spec_hash)
+    .write_str(target.target_id)
+    .write_u8(target.opt_level)
+    .write_bool(target.enable_proof_opts);
+  h1 = match target_func { #none -> h0.write_bool(false), #some(fid) -> h0.write_bool(true).write_u32(fid) };
+  loop i {
+    initial .h = h1.write_u64(static_slots.len);
+    while i < static_slots.len;
+    h' = match static_slots[i] {
+      #outOfBounds -> h,
+      #siDynamic -> h.write_tag(0),
+      #siConst(v) -> h.write_tag(1).write_i64(v),
+    };
+  }.h.finish
+}
+
+/// Inserts or fetches compiled handle [key] inside [eng] with bounded FIFO eviction.
+local insert_or_fetch_handle(
+  eng: RtJitEngine,
+  key: Digest,
+  residual_hash: Digest,
+  target_func: #none | #some(FuncId),
+  surviving_params: [int],
+  oversized_for_cache: bool,
+) -> (RtJitEngine, RtJitCompileOutcome) {
+  khex = key.to_hex;
+  match eng.handles.get(khex) {
+    #notFound -> {
+      ev = if !oversized_for_cache && eng.insertion_order.len >= eng.max_entries {
+        ev_key = get_str(eng.insertion_order, 0, "");
+        rest = loop {
+          initial j = 1;
+          initial .o: [Utf8String] = [];
+          while j < eng.insertion_order.len;
+          o' = o.push(get_str(eng.insertion_order, j, ""));
+          j' = j + 1;
+        }.o;
+        (eng.handles.remove(ev_key), rest, 1)
+      } else { (eng.handles, eng.insertion_order, 0) };
+      (h0, ord0, ev_cnt) = ev;
+      cached = !oversized_for_cache;
+      (h1, ord1) = if cached {
+        entry = ResidentJitHandle(
+          key_hex: khex,
+          residual_hash:,
+          target_func:,
+          surviving_params:,
+          code_bytes: 256,
+        );
+        (h0.set(khex, entry), ord0.push(khex))
+      } else { (h0, ord0) };
+      tel = eng.telemetry with {
+        rt_cache_misses = eng.telemetry.rt_cache_misses + 1,
+        jit_compiles = eng.telemetry.jit_compiles + 1,
+        jit_evictions = eng.telemetry.jit_evictions + ev_cnt,
+        active_jit_modules = h1.len,
+      };
+      out = #rjoCompiled(key, residual_hash, target_func, surviving_params, false, false, cached);
+      (eng with { handles = h1, insertion_order = ord1, telemetry = tel }, out)
+    },
+    hit -> {
+      tel = eng.telemetry with {
+        rt_cache_hits = eng.telemetry.rt_cache_hits + 1,
+        jit_cache_hits = eng.telemetry.jit_cache_hits + 1,
+      };
+      out = #rjoCompiled(key, hit.residual_hash, hit.target_func, hit.surviving_params, true, true, true);
+      (eng with { telemetry = tel }, out)
+    },
+  }
+}
+
+/// Projects and compiles (or fetches from cache) a specialized handle in [eng], enforcing host-target
+/// verification, bounded lockstep eviction, and non-security fallback (`compile_or_fetch`).
+rt_jit_compile_or_fetch(
+  eng: RtJitEngine,
+  pre_spec_hash: Digest,
+  residual_hash: Digest,
+  target_func: #none | #some(FuncId),
+  static_slots: [StaticSlot],
+  surviving_params: [int],
+  target: CompileTargetSpec,
+  fallback_reason: Utf8String | #none,
+  oversized_for_cache: bool,
+) -> #ok((RtJitEngine, RtJitCompileOutcome)) | #err(RtJitError) = match verify_host_target(
+  target,
+  eng.host_target,
+) {
+  #err(pair) -> {
+    (tid, hid) = pair;
+    #err(#rjeTargetMismatch(tid, hid))
+  },
+  #ok -> {
+    opt_code = match map_rt_opt_level(target.opt_level) { #optFast -> 0, #optSpeed -> 1 };
+    _ = opt_code;
+    key = compute_rt_compile_key(pre_spec_hash, target_func, static_slots, target);
+    match fallback_reason {
+      #none -> #ok(
+        insert_or_fetch_handle(eng, key, residual_hash, target_func, surviving_params, oversized_for_cache),
+      ),
+      reason -> {
+        tel = eng.telemetry with { fallback_executions = eng.telemetry.fallback_executions + 1 };
+        #ok((eng with { telemetry = tel }, #rjoFallback(key, reason, target_func)))
+      },
+    }
+  },
+};
+
+/// Resolves projected invocation arguments for [outcome], validating zero-arg entry calls fail closed.
+///
+/// ## Params
+/// - [outcome]: Result from [rt_jit_compile_or_fetch].
+/// - [static_slots]: Static/dynamic slot specifications.
+/// - [dynamic_args]: Runtime dynamic arguments.
+///
+/// ## Returns
+/// `#ok([int])` effective argument list or `#err(RtJitError)`.
+rt_jit_resolve_call_args(
+  outcome: RtJitCompileOutcome,
+  static_slots: [StaticSlot],
+  dynamic_args: [int],
+) -> #ok([int]) | #err(RtJitError) = match outcome {
+  #rjoCompiled(_, _, target_func, surviving, _, _, _) -> match target_func {
+    #none -> if dynamic_args.len > 0 { #err(#rjeArityMismatch(0, dynamic_args.len)) } else { #ok([]) },
+    #some(_) -> #ok(project_surviving_args(static_slots, dynamic_args, surviving)),
+  },
+  #rjoFallback(_, _, _) -> #ok(splice_unspecialized_args(static_slots, dynamic_args)),
+};
+
+/// Smoke helper binding `surface.parse_and_admit_compile_expr` into the `rt_compile_jit` facade.
+///
+/// ## Params
+/// - [expr]: Candidate `compile(...)` expression.
+/// - [exports]: Exported function name set.
+///
+/// ## Returns
+/// `true` iff admitted cleanly under a clean granted session.
+rt_jit_admit_surface_smoke(
+  expr: Utf8String,
+  exports: Set(Utf8String),
+) -> bool = match parse_and_admit_compile_expr(expr, true, true, 65536, exports) {
+  #ok(_) -> true,
+  #err(_) -> false,
+};

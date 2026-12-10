@@ -1,0 +1,204 @@
+//! Pure-Zed differential & scaling probes for `c_abi/*`, `dwarf5/*`, and `dwarf5_read`.
+
+import codegen.c_abi.{c_abi_build_type_bundle, c_abi_inspect_arena, c_abi_plan_and_hash_call};
+
+import codegen.c_abi.target.{AbiStandard, CAbiTarget};
+
+import codegen.c_abi.types.{
+  CEnumVariant,
+  CFieldDef,
+  CFnPtrSig,
+  CTaggedVariant,
+  FieldLayout,
+  c_arena_array,
+  c_arena_enum,
+  c_arena_fn_ptr,
+  c_arena_opaque,
+  c_arena_prim,
+  c_arena_ptr,
+  c_arena_struct,
+  c_arena_tagged_union,
+  c_arena_union,
+  c_field_new,
+  c_field_with_bits,
+  c_field_with_offset,
+  c_type_arena_new,
+  layout_attr_aligned,
+  layout_attr_default,
+  layout_attr_packed,
+};
+
+import codegen.dwarf5.{FuncDebugRecord, FuncLineLoc, emit_dwarf5_sections, resolve_reloc_symbol};
+
+import codegen.dwarf5.frame.{SysVUnwindRecord, sysv_x86_64_cie};
+
+import codegen.dwarf5_read.{apply_debug_reloc_patch, inspect_dwarf5_line_section};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import span.types.{span_synthetic};
+
+/// Selects [CAbiTarget] from integer index `0..=5`.
+local target_of(idx: int) -> CAbiTarget = match idx {
+  0 -> #sysVAmd64,
+  1 -> #aarch64Aapcs64,
+  2 -> #win64,
+  3 -> #wasm32,
+  4 -> #rv32Im,
+  _ -> #cortexM,
+};
+
+/// Solves a canonical struct `{ u8 a; i64 b; u32 flags:5; u32 mode:3; }` on [target_idx].
+probe_c_abi_struct_layout(target_idx: int, is_cpp: bool) -> Utf8String {
+  t = target_of(target_idx);
+  std: AbiStandard = if is_cpp then #cpp11 else #c11;
+  a0, t_u8 = c_arena_prim(c_type_arena_new(), #u8);
+  a1, t_i64 = c_arena_prim(a0, #i64);
+  a2, t_u32 = c_arena_prim(a1, #u32);
+  a3, t_st = c_arena_struct(
+    a2,
+    "Packet",
+    [
+      c_field_new("a", t_u8),
+      c_field_new("b", t_i64),
+      c_field_with_bits(c_field_new("flags", t_u32), 5),
+      c_field_with_bits(c_field_new("mode", t_u32), 3),
+    ],
+    layout_attr_default(),
+  );
+  def_fl = FieldLayout(name: "", ty: 0, offset: -1, size: 0, align: 1, bit_field: #none, endian: #native);
+  match c_abi_build_type_bundle(a3, t_st, t, std, "PKT") {
+    #err(_) -> "err",
+    #ok(b) -> {
+      off_b = if b.layout.fields.len > 1 then (b.layout.fields[1] else #outOfBounds -> def_fl).offset else -1;
+      fmt_int(b.layout.size)
+        ++ ":"
+        ++ fmt_int(b.layout.align)
+        ++ ":"
+        ++ fmt_int(off_b)
+        ++ ":"
+        ++ b.digest.to_hex
+    },
+  }
+}
+
+/// Solves C call ABI `(Vec2, i64) -> Vec2` on [target_idx] and returns shadow/stack/digest.
+probe_c_abi_call_digest(target_idx: int) -> Utf8String {
+  t = target_of(target_idx);
+  a0, t_f64 = c_arena_prim(c_type_arena_new(), #f64);
+  a1, t_i64 = c_arena_prim(a0, #i64);
+  a2, t_vec2 = c_arena_struct(
+    a1,
+    "Vec2",
+    [c_field_new("x", t_f64), c_field_new("y", t_f64)],
+    layout_attr_default(),
+  );
+  sig = CFnPtrSig(params: [t_vec2, t_i64], ret: t_vec2, variadic: false);
+  match c_abi_plan_and_hash_call(a2, sig, t, #c11) {
+    #err(_) -> "err",
+    #ok((plan, dig)) -> fmt_int(plan.shadow_space_bytes)
+      ++ ":"
+      ++ fmt_int(plan.stack_arg_bytes)
+      ++ ":"
+      ++ dig.to_hex,
+  }
+}
+
+/// Exercises unions, tagged unions, enums, packed/aligned/explicit-offset structs, fn ptrs, and opaques.
+probe_c_abi_composites() -> Utf8String {
+  a0, t_u8 = c_arena_prim(c_type_arena_new(), #u8);
+  a1, t_u32 = c_arena_prim(a0, #u32);
+  a2, t_f64 = c_arena_prim(a1, #f64);
+  a3, t_arr = c_arena_array(a2, t_u8, 4);
+  a4, t_en = c_arena_enum(
+    a3,
+    "Color",
+    #u8,
+    [CEnumVariant(name: "RED", value: 0), CEnumVariant(name: "BLUE", value: 1)],
+  );
+  a5, t_un = c_arena_union(
+    a4,
+    "Num",
+    [c_field_new("u", t_u32), c_field_new("f", t_f64)],
+    layout_attr_default(),
+  );
+  a6, t_tu = c_arena_tagged_union(
+    a5,
+    "Val",
+    #u32,
+    [
+      CTaggedVariant(name: "empty", tag: 0, payload: #none),
+      CTaggedVariant(name: "num", tag: 1, payload: #some(t_f64)),
+    ],
+    layout_attr_default(),
+  );
+  a7, t_opq = c_arena_opaque(a6, "Ring");
+  a8, t_opqp = c_arena_ptr(a7, t_opq, false, true);
+  a9, t_fnp = c_arena_fn_ptr(a8, [t_opqp, t_u32], t_en, false);
+  a10, t_pk = c_arena_struct(
+    a9,
+    "Packed",
+    [
+      c_field_new("a", t_u8),
+      c_field_with_offset(c_field_new("b", t_u32), 4),
+      c_field_new("arr", t_arr),
+      c_field_new("cb", t_fnp),
+    ],
+    layout_attr_packed(1),
+  );
+  a11, t_al = c_arena_struct(a10, "Aligned", [c_field_new("u", t_un)], layout_attr_aligned(16));
+  u_sz = match c_abi_build_type_bundle(a11, t_tu, #sysVAmd64, #c11, "V") {
+    #ok(b) -> b.layout.size,
+    #err(_) -> 0,
+  };
+  p_sz = match c_abi_build_type_bundle(a11, t_pk, #sysVAmd64, #c11, "P") {
+    #ok(b) -> b.layout.size,
+    #err(_) -> 0,
+  };
+  al_ok = match c_abi_inspect_arena(a11, t_al, #sysVAmd64, #c11, 32) {
+    #ok((lay, _, aligned, _, _)) -> if lay.align == 16 && aligned == true then 1 else 0,
+    #err(_) -> 0,
+  };
+  fmt_int(u_sz) ++ ":" ++ fmt_int(p_sz) ++ ":" ++ fmt_int(al_ok)
+}
+
+/// Round-trips [n] DWARF5 line entries + `.debug_frame` CIE/FDE and returns decoded count.
+probe_dwarf5_roundtrip_count(n: int) -> int {
+  locs = loop i {
+    initial .acc: [FuncLineLoc] = [];
+    while i < n;
+    acc' = acc.push(FuncLineLoc(pc_offset: i * 4, file_idx: 0, line: i + 1, column: 1));
+  }.acc;
+  frec = FuncDebugRecord(
+    func_id: 0,
+    name: "bench_fn",
+    code_base: 4096,
+    code_size: if n > 0 then n * 4 + 4 else 4,
+    decl_file: 0,
+    decl_line: 1,
+    decl_col: 1,
+    span: span_synthetic(),
+    line_locs: locs,
+  );
+  unwinds = Map().set(0, SysVUnwindRecord(func_id: 0, code_size: frec.code_size, cfi_ops: [1]));
+  cie = #some(sysv_x86_64_cie());
+  bundle = emit_dwarf5_sections([frec], ["bench.zed"], "/src", "bench.zed", cie, unwinds);
+  _ = match resolve_reloc_symbol(#sym(0), [1], Map()) { #ok(v) -> v, #err(_) -> -1 };
+  _ = apply_debug_reloc_patch([0, 0, 0, 0], 0, 4, 4096);
+  match inspect_dwarf5_line_section(bundle.debug_line) {
+    #err(_) -> -1,
+    #ok(entries) -> if bundle.debug_frame.len > 0 then entries.len else -2,
+  }
+}
+
+/// Builds an `n`-field C struct and solves its layout in `O(n)` time (used for PMU scaling).
+probe_c_abi_linear_struct(n: int) -> int {
+  a0, t_u64 = c_arena_prim(c_type_arena_new(), #u64);
+  fs = loop i {
+    initial .acc: [CFieldDef] = [];
+    while i < n;
+    acc' = acc.push(c_field_new("f" ++ fmt_int(i), t_u64));
+  }.acc;
+  a1, t_st = c_arena_struct(a0, "Big", fs, layout_attr_default());
+  match c_abi_build_type_bundle(a1, t_st, #sysVAmd64, #c11, "BIG") { #ok(b) -> b.layout.size, #err(_) -> -1 }
+}

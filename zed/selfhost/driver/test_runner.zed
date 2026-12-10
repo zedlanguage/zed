@@ -1,0 +1,246 @@
+//! Inline `test { input -> expected }` harness generator and suite outcome aggregator (`zedc test`).
+//!
+//! Mirrors: crates/zed-driver/src/test_runner.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import resolve.deps.text.{int_to_str, str_join, str_strip_prefix};
+
+import zir.arr.{get_str};
+
+/// Outcome of executing a single Zed test case (`zed_driver::TestCaseOutcome`).
+///
+/// ## Fields
+/// - [name]: Human-readable test label (e.g. `double[0]` or `test_arith`).
+/// - [passed]: `true` iff actual == expected with zero heap leaks.
+/// - [actual]: Surface-formatted actual value.
+/// - [expected]: Surface-formatted expected value.
+struct TestCaseOutcome { name: Utf8String, passed: bool, actual: Utf8String, expected: Utf8String }
+
+/// Summary returned by running a test suite (`zed_driver::TestSuiteReport`).
+///
+/// ## Fields
+/// - [cases]: Ordered per-case outcomes.
+/// - [passed]: Number of passing test cases.
+/// - [failed]: Number of failing test cases.
+struct TestSuiteReport { cases: [TestCaseOutcome], passed: int, failed: int }
+
+/// Single planned synthetic test pair `(label, actual_fn, expect_fn)`.
+///
+/// ## Fields
+/// - [label]: Display label for reporting.
+/// - [actual_fn]: Fresh synthetic zero-arg function invoking the subject under test.
+/// - [expect_fn]: Fresh synthetic zero-arg function evaluating the expected expression.
+struct PlannedTest { label: Utf8String, actual_fn: Utf8String, expect_fn: Utf8String }
+
+/// One inline `test { input -> expected }` row extracted from a function or method declaration.
+///
+/// ## Fields
+/// - [input_items]: Formatted input argument expressions (tuple unpacked when arity matches).
+/// - [expected_expr]: Formatted expected result expression.
+struct TestRowSpec { input_items: [Utf8String], expected_expr: Utf8String }
+
+/// Testable top-level function or method declaration descriptor.
+///
+/// ## Fields
+/// - [receiver_name]: Struct receiver name for methods, or `#none` for plain functions.
+/// - [name]: Function or method name.
+/// - [param_count]: Declared parameter count (excluding implicit `this` on methods).
+/// - [rows]: Inline `test { ... }` rows.
+struct TestDeclSpec {
+  receiver_name: Utf8String | #none,
+  name: Utf8String,
+  param_count: int,
+  rows: [TestRowSpec],
+}
+
+/// Allocates the next collision-free `(__zed_test_actual_k, __zed_test_expect_k)` pair not in [existing].
+///
+/// Mirrors `crates/zed-driver/src/test_runner.rs::next_fresh_test_pair`.
+///
+/// ## Params
+/// - [existing]: Set of existing interned symbol names in the unit.
+/// - [start_idx]: Starting candidate index.
+///
+/// ## Returns
+/// `(actual_fn, expect_fn, next_idx)`.
+next_fresh_test_pair(existing: Set(Utf8String), start_idx: int) -> (Utf8String, Utf8String, int) {
+  st = loop {
+    initial idx = start_idx;
+    initial .a = "";
+    initial .e = "";
+    initial .next = start_idx;
+    initial done = false;
+    while !done;
+    cand_a = "__zed_test_actual_" ++ int_to_str(idx);
+    cand_e = "__zed_test_expect_" ++ int_to_str(idx);
+    if !existing.contains(cand_a) && !existing.contains(cand_e) {
+      a' = cand_a;
+      e' = cand_e;
+      next' = idx + 1;
+      done' = true;
+    } else {
+      idx' = idx + 1;
+    };
+  };
+  (st.a, st.e, st.next)
+}
+
+/// Formats positional function call arguments for one inline `test` row (`format_test_args`).
+///
+/// ## Params
+/// - [input_items]: Formatted argument strings.
+/// - [param_count]: Target function parameter count.
+///
+/// ## Returns
+/// Argument list text inside `fname(...)`.
+format_test_args(input_items: [Utf8String], param_count: int) -> Utf8String = if param_count == 0 {
+  ""
+} else if param_count > 1 && input_items.len == param_count { str_join(input_items, ", ") } else {
+  get_str(input_items, 0, "")
+};
+
+/// Formats a method call expression `(recv).mname(args...)` for one inline method `test` row.
+///
+/// ## Params
+/// - [mname]: Method name.
+/// - [input_items]: Formatted input elements (`[recv]` or `[recv, arg1, ...]`).
+/// - [extra_param_count]: Declared method parameter count excluding `this`.
+///
+/// ## Returns
+/// Formatted method invocation expression.
+format_method_test_call(mname: Utf8String, input_items: [Utf8String], extra_param_count: int) -> Utf8String {
+  recv = get_str(input_items, 0, "");
+  if extra_param_count == 0 { "(" ++ recv ++ ")." ++ mname ++ "()" } else if input_items.len
+    == extra_param_count + 1 {
+    rest = loop {
+      initial i = 1;
+      initial .o: [Utf8String] = [];
+      while i < input_items.len;
+      o' = o.push(get_str(input_items, i, ""));
+      i' = i + 1;
+    }.o;
+    "(" ++ recv ++ ")." ++ mname ++ "(" ++ str_join(rest, ", ") ++ ")"
+  } else { "(" ++ recv ++ ")." ++ mname ++ "()" }
+}
+
+/// Generates synthetic zero-arg test wrapper functions appended to [source] (`build_test_harness`).
+///
+/// ## Params
+/// - [source]: Original unit source text.
+/// - [decls]: Extracted [TestDeclSpec] declarations.
+/// - [existing_syms]: Existing symbol names in the unit (to guarantee collision-free wrapper names).
+///
+/// ## Returns
+/// `(harness_source, [PlannedTest])`.
+build_test_harness(source: Utf8String, decls: [TestDeclSpec], existing_syms: Set(Utf8String)) -> (
+  Utf8String,
+  [PlannedTest],
+) {
+  base = if source.byte_len > 0 && (source.byte_at(source.byte_len - 1) else #outOfBounds -> 0) == 10 {
+    source
+  } else { source ++ "\n" };
+  st = loop i {
+    initial .h = base;
+    initial .planned: [PlannedTest] = [];
+    initial idx = 0;
+    while i < decls.len;
+    (nh, np, nidx) = match decls[i] {
+      #outOfBounds -> (h, planned, idx),
+      d -> append_decl_test_wrappers(d, existing_syms, h, planned, idx),
+    };
+    h' = nh;
+    planned' = np;
+    idx' = nidx;
+  };
+  (st.h, st.planned)
+}
+
+/// Appends wrapper declarations for one function or method [d].
+local append_decl_test_wrappers(
+  d: TestDeclSpec,
+  existing_syms: Set(Utf8String),
+  harness: Utf8String,
+  planned: [PlannedTest],
+  start_idx: int,
+) -> (Utf8String, [PlannedTest], int) = match d.receiver_name {
+  #none -> if d.rows.len > 0 {
+    st = loop r {
+      initial .h = harness;
+      initial .pl = planned;
+      initial .idx = start_idx;
+      while r < d.rows.len;
+      (nh, npl, nidx) = match d.rows[r] {
+        #outOfBounds -> (h, pl, idx),
+        row -> {
+          args = format_test_args(row.input_items, d.param_count);
+          (afn, efn, nx) = next_fresh_test_pair(existing_syms, idx);
+          add = afn
+            ++ "() = "
+            ++ d.name
+            ++ "("
+            ++ args
+            ++ ");\n"
+            ++ efn
+            ++ "() = "
+            ++ row.expected_expr
+            ++ ";\n";
+          pt = PlannedTest(label: d.name ++ "[" ++ int_to_str(r) ++ "]", actual_fn: afn, expect_fn: efn);
+          (h ++ add, pl.push(pt), nx)
+        },
+      };
+      h' = nh;
+      pl' = npl;
+      idx' = nidx;
+    };
+    (st.h, st.pl, st.idx)
+  } else {
+    is_test_fn = d.param_count == 0 && match str_strip_prefix(d.name, "test_") { #none -> false, _ -> true };
+    if is_test_fn {
+      (afn, efn, nx) = next_fresh_test_pair(existing_syms, start_idx);
+      add = afn ++ "() = " ++ d.name ++ "();\n" ++ efn ++ "() = true;\n";
+      pt = PlannedTest(label: d.name, actual_fn: afn, expect_fn: efn);
+      (harness ++ add, planned.push(pt), nx)
+    } else { (harness, planned, start_idx) }
+  },
+  rname -> if d.rows.len == 0 { (harness, planned, start_idx) } else {
+    st = loop r {
+      initial .h = harness;
+      initial .pl = planned;
+      initial .idx = start_idx;
+      while r < d.rows.len;
+      (nh, npl, nidx) = match d.rows[r] {
+        #outOfBounds -> (h, pl, idx),
+        row -> {
+          call_e = format_method_test_call(d.name, row.input_items, d.param_count);
+          (afn, efn, nx) = next_fresh_test_pair(existing_syms, idx);
+          add = afn ++ "() = " ++ call_e ++ ";\n" ++ efn ++ "() = " ++ row.expected_expr ++ ";\n";
+          lbl = rname ++ "." ++ d.name ++ "[" ++ int_to_str(r) ++ "]";
+          pt = PlannedTest(label: lbl, actual_fn: afn, expect_fn: efn);
+          (h ++ add, pl.push(pt), nx)
+        },
+      };
+      h' = nh;
+      pl' = npl;
+      idx' = nidx;
+    };
+    (st.h, st.pl, st.idx)
+  },
+};
+
+/// Aggregates per-case [TestCaseOutcome] results into a summary [TestSuiteReport].
+///
+/// ## Params
+/// - [cases]: Executed test outcomes.
+///
+/// ## Returns
+/// Aggregated [TestSuiteReport].
+summarize_test_outcomes(cases: [TestCaseOutcome]) -> TestSuiteReport {
+  st = loop i {
+    initial .p = 0;
+    initial .f = 0;
+    while i < cases.len;
+    (np, nf) = match cases[i] { #outOfBounds -> (p, f), c -> if c.passed then (p + 1, f) else (p, f + 1) };
+    p' = np;
+    f' = nf;
+  };
+  TestSuiteReport(cases:, passed: st.p, failed: st.f)
+}

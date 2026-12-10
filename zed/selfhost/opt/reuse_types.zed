@@ -1,0 +1,145 @@
+//! Configuration, statistics, result, and error types for whole-loop reuse optimization (`opt.reuse`).
+//!
+//! Mirrors: crates/zed-opt/src/reuse.rs (`design/05-01 §2.4, §2.4.1-§2.4.3`) in pure `SyntaxMode::DotAssign`
+//! Zed directly over live `zir.reuse_loop_types`, `zir.rc_model`, `verify.reuse_check`, and `opt.laws.types`.
+//!
+//! ## Invariants
+//! - [reuse_opt_config_debug] sets `opt_level: #fast` and disables TRMC lowering to preserve call frames.
+//! - [reuse_opt_config_default] matches [reuse_opt_config_release] verbatim.
+
+import opt.laws.types.{OptLevel};
+
+import verify.reuse_check.{ReuseOptCert};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.reuse_loop_error.{ReuseLoopError};
+
+import zir.reuse_loop_types.{ReuseLoopPlan};
+
+/// Configuration for `optimize_reuse` (`ReuseOptConfig`).
+///
+/// ## Fields
+/// - [opt_level]: Optimization level (`#fast` preserves recursive call frames; `#release` enables all).
+/// - [enable_trmc]: Enable Value-Hole TRMC self-recursive constructor-tail lowering.
+/// - [enable_unique_alias_writeback]: Write proven `#unique` aliases back to `edge_facts`.
+/// - [verify_after]: Run independent `verify_reuse_loop_plan` fail-closed before returning.
+/// - [emit_binary_plan]: Embed canonical binary `ReuseLoopPlan` bytes inside `ReuseOptCert`.
+struct ReuseOptConfig {
+  opt_level: OptLevel,
+  enable_trmc: bool,
+  enable_unique_alias_writeback: bool,
+  verify_after: bool,
+  emit_binary_plan: bool,
+}
+
+/// Full release [ReuseOptConfig] (TRMC + reuse + Frame Callables + verification + binary plan).
+///
+/// ## Returns
+/// Release [ReuseOptConfig].
+reuse_opt_config_release() -> ReuseOptConfig = ReuseOptConfig(
+  opt_level: #release,
+  enable_trmc: true,
+  enable_unique_alias_writeback: true,
+  verify_after: true,
+  emit_binary_plan: true,
+);
+
+/// Debug (`#fast`) [ReuseOptConfig] preserving source call frames while keeping verified RC/escape analysis.
+///
+/// ## Returns
+/// Debug [ReuseOptConfig].
+reuse_opt_config_debug() -> ReuseOptConfig = ReuseOptConfig(
+  opt_level: #fast,
+  enable_trmc: false,
+  enable_unique_alias_writeback: false,
+  verify_after: true,
+  emit_binary_plan: false,
+);
+
+/// Default [ReuseOptConfig] equal to [reuse_opt_config_release].
+///
+/// ## Returns
+/// Default release [ReuseOptConfig].
+reuse_opt_config_default() -> ReuseOptConfig = reuse_opt_config_release();
+
+/// Typed fail-closed error taxonomy for reuse optimization and certificate checks (`ReuseOptError`).
+///
+/// ## Variants
+/// - [#invalidZir]: Input or lowered ZIR failed structural validation (`ZirError`).
+/// - [#reuseLoop]: Reuse-loop planning, verification, or binary codec failed (`ReuseLoopError`).
+/// - [#certMismatch]: Certificate commitment or replay transition failed.
+/// - [#parityMismatch]: Reference vs optimized execution parity diverged or leaked memory.
+type ReuseOptError = #invalidZir(ZirError)
+  | #reuseLoop(ReuseLoopError)
+  | #certMismatch(Utf8String)
+  | #parityMismatch(Utf8String);
+
+/// Summary optimization metrics emitted by `optimize_reuse` (`ReuseOptStats`).
+///
+/// ## Fields
+/// - [trmc_lowered]: Functions lowered via Value-Hole TRMC into `O(1)`-stack `Theta` loops.
+/// - [total_reuses]: Total paired Perceus reuse sites across the module.
+/// - [loop_reuses]: Reuse sites inside `Theta` loop bodies.
+/// - [recursive_reuses]: Reuse sites inside recursive function SCCs.
+/// - [static_unique_reuses]: Reuse sites with elided `rc == 1` check (`#staticUnconditionalInPlace`).
+/// - [dynamic_reuses]: Reuse sites retaining dynamic `rc == 1` check (`#dynamicCheckRcOne`).
+/// - [dismantle_composed_reuses]: Reuse sites composing with §2.4.2 residual-shell dismantling.
+/// - [frame_callables]: Closures specialized to `REFCOUNT_FRAME` stack-allocated `#frameCallable`.
+/// - [heap_closures]: Closures retained as heap-allocated `#heapRc`.
+/// - [nonescaping_param_bits]: Total `1` bits across published 64-bit `nonescaping_fn_params` bitmasks.
+/// - [steady_state_allocs_eliminated]: Steady-state allocation sites eliminated (`static_unique + frame`).
+/// - [unique_edges_written]: Count of `ZirModule.edge_facts` upgraded to proven `#unique`.
+struct ReuseOptStats {
+  trmc_lowered: int,
+  total_reuses: int,
+  loop_reuses: int,
+  recursive_reuses: int,
+  static_unique_reuses: int,
+  dynamic_reuses: int,
+  dismantle_composed_reuses: int,
+  frame_callables: int,
+  heap_closures: int,
+  nonescaping_param_bits: int,
+  steady_state_allocs_eliminated: int,
+  unique_edges_written: int,
+}
+
+/// Returns zero-initialized [ReuseOptStats].
+///
+/// ## Returns
+/// Zeroed [ReuseOptStats].
+reuse_opt_stats_default() -> ReuseOptStats = ReuseOptStats(
+  trmc_lowered: 0,
+  total_reuses: 0,
+  loop_reuses: 0,
+  recursive_reuses: 0,
+  static_unique_reuses: 0,
+  dynamic_reuses: 0,
+  dismantle_composed_reuses: 0,
+  frame_callables: 0,
+  heap_closures: 0,
+  nonescaping_param_bits: 0,
+  steady_state_allocs_eliminated: 0,
+  unique_edges_written: 0,
+);
+
+/// Output bundle returned by `optimize_reuse` (`ReuseOptResult`).
+///
+/// ## Fields
+/// - [module]: Optimized, validated `ZirModule`.
+/// - [plan]: Verified whole-loop reuse, TRMC, and Frame Callables `ReuseLoopPlan`.
+/// - [rc_plan]: Scrubbed, balance-verified Perceus `ModuleRcPlan`.
+/// - [stats]: Summary [ReuseOptStats].
+/// - [cert]: Self-contained before/after `ReuseOptCert`.
+struct ReuseOptResult {
+  module: ZirModule,
+  plan: ReuseLoopPlan,
+  rc_plan: ModuleRcPlan,
+  stats: ReuseOptStats,
+  cert: ReuseOptCert,
+}

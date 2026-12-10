@@ -1,0 +1,308 @@
+//! Zero-clone iterative demand-driven key lookup (`demand_lookup`) and key membership (`family_contains_key`)
+//! over lazy families (`zed/selfhost/kernel/family_demand.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/family_demand.rs` 1-to-1 in `O(depth)` time and `O(1)` OS stack space.
+
+import kernel.eval_hooks.{
+  EvalBreakBoolRes,
+  EvalBreakValRes,
+  EvalHooks,
+  call_ensure_gen_frame,
+  call_ensure_reindex_materialized,
+  call_resolve_definedness_key,
+};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_cmp_keys, session_miss_atom_for};
+
+import kernel.eval_types.{EvalBreak};
+
+import kernel.family.{family_get};
+
+import kernel.family_demand_finish.{
+  DemandFrame,
+  DemandResult,
+  DemandStepRes,
+  DiscardSpec,
+  MapLayer,
+  step_demand_finish,
+};
+
+import kernel.family_demand_ops.{
+  ContainsTag,
+  LookupAction,
+  classify_contains_key,
+  classify_lookup,
+  finish_reindex_lookup,
+};
+
+import kernel.family_discard.{drop_first_kept_key, gen_demand_lookup, gen_key_to_frame_index};
+
+import kernel.family_slice_cache.{take_slice_contains_key};
+
+import kernel.family_trie.{val_cache_key};
+
+import kernel.fix_attempt.{session_lookup_active_fix_value};
+
+import kernel.fix_tx.{session_is_fix_active};
+
+import kernel.value_coll_sort.{val_family_get};
+
+import kernel.value_types.{FamilyId, ValId};
+
+import num.error.{ord_is_lt};
+
+/// Handles non-delegating [ContainsTag] variants (`Reindex`, `Take`/`Slice`, `Drop`, `Gen`).
+local step_contains_special(
+  s: EvalSession,
+  h: EvalHooks,
+  cur: FamilyId,
+  tag: ContainsTag,
+  key: ValId,
+  stack: [DemandFrame],
+) -> #cont(s: EvalSession, next: FamilyId) | #done(res: DemandStepRes) = match tag {
+  #known(b) -> #done(#ready(s, #bool(b), stack)),
+  #delegate(nxt) -> #cont(s, nxt),
+  #discard(src, kv, vv, pred, mode) -> {
+    sp = DiscardSpec(fid: cur, source: src, kv:, vv:, pred:, mode:);
+    #done(#push(s, stack.push(#finishDiscardContains(sp)).push(#contains(src))))
+  },
+  #reindex(_) -> match call_ensure_reindex_materialized(s, h, cur) {
+    #brk(s1, b) -> #done(#brk(s1, b)),
+    #ok(s1) -> {
+      hit = match family_get(s1.families, cur).node {
+        #reindex(_, _, _, _, _, _, _, mat) -> mat.valid
+          && match val_family_get(s1.store.vals, mat.entries, key) { #none -> false, _ -> true },
+        _ -> false,
+      };
+      #done(#ready(s1, #bool(hit), stack))
+    },
+  },
+  #takeSlice(src, start, end) -> match take_slice_contains_key(s, h, cur, src, start, end, key) {
+    #brk(s1, b) -> #done(#brk(s1, b)),
+    #ok(s1, b) -> #done(#ready(s1, #bool(b), stack)),
+  },
+  #drop(_) -> match drop_first_kept_key(s, h, cur) {
+    #brk(s1, b) -> #done(#brk(s1, b)),
+    #ok(s1, src, fk) -> if !fk.valid || ord_is_lt(session_cmp_keys(s1, key, fk.val)) {
+      #done(#ready(s1, #bool(false), stack))
+    } else { #cont(s1, src) },
+  },
+  #gen(_) -> {
+    idx = gen_key_to_frame_index(s.store.vals, key);
+    if idx < 0 { #done(#ready(s, #bool(false), stack)) } else {
+      match call_ensure_gen_frame(s, h, cur, idx) {
+        #brk(s1, b) -> #done(#brk(s1, b)),
+        #ok(s1, ov) -> #done(#ready(s1, #bool(ov.valid), stack)),
+      }
+    }
+  },
+};
+
+/// Loop state for [step_contains].
+local struct ContainsLoopSt { s: EvalSession, cur: FamilyId, done: bool, out: DemandStepRes }
+
+/// Steps [step_contains] once.
+local step_contains_loop(
+  st: ContainsLoopSt,
+  h: EvalHooks,
+  key: ValId,
+  stack: [DemandFrame],
+) -> ContainsLoopSt {
+  tag = classify_contains_key(st.s, st.cur, key);
+  match step_contains_special(st.s, h, st.cur, tag, key, stack) {
+    #cont(s1, nxt) -> st with { s = s1, cur = nxt },
+    #done(res) -> st with { done = true, out = res },
+  }
+}
+
+/// Steps one `#contains(fid)` frame (`step_contains`).
+local step_contains(
+  s: EvalSession,
+  h: EvalHooks,
+  fid_in: FamilyId,
+  key: ValId,
+  stack: [DemandFrame],
+) -> DemandStepRes = loop {
+  initial .cur = ContainsLoopSt(s:, cur: fid_in, done: false, out: #ready(s, #bool(false), stack));
+  while !cur.done;
+  cur' = step_contains_loop(cur, h, key, stack);
+}.cur.out;
+
+/// Loop state for [push_map_chain_lookup].
+local struct MapChainSt { cur: FamilyId, layers: [MapLayer], done: bool, hit: bool, hit_val: ValId }
+
+/// Steps [push_map_chain_lookup] once.
+local step_map_chain(st: MapChainSt, s: EvalSession, key: ValId) -> MapChainSt {
+  nd = family_get(s.families, st.cur);
+  if !nd.valid { st with { done = true } } else {
+    match nd.node {
+      #map(src, kv, vv, nv, _, cache) -> {
+        ks = val_cache_key(s.store.vals, key);
+        if ks in cache {
+          st with { done = true, hit = true, hit_val = cache.get(ks) else #notFound -> ValId(raw: 0) }
+        } else {
+          ml = MapLayer(fid: st.cur, source: src, key_var: kv, val_var: vv, new_val: nv);
+          st with { cur = src, layers = st.layers.push(ml) }
+        }
+      },
+      _ -> st with { done = true },
+    }
+  }
+}
+
+/// Unwinds consecutive uncached `Map` views in `O(depth)` (`push_map_chain_lookup`).
+local push_map_chain_lookup(
+  s: EvalSession,
+  first: MapLayer,
+  key: ValId,
+  stack: [DemandFrame],
+) -> DemandStepRes {
+  dl = first;
+  st = loop {
+    initial .cur = MapChainSt(
+      cur: first.source,
+      layers: [first],
+      done: false,
+      hit: false,
+      hit_val: ValId(raw: 0),
+    );
+    while !cur.done;
+    cur' = step_map_chain(cur, s, key);
+  }.cur;
+  if st.hit {
+    fs1 = loop i {
+      initial .fs = stack;
+      while i < st.layers.len;
+      fs' = fs.push(#finishMapApply(st.layers[i] else #outOfBounds -> dl));
+    }.fs;
+    #ready(s, #val(st.hit_val), fs1)
+  } else { #push(s, stack.push(#finishMapChain(st.layers, st.cur)).push(#contains(st.cur))) }
+}
+
+/// Steps one deferred [LookupAction] (`step_lookup_action`).
+local step_lookup_action(
+  s: EvalSession,
+  h: EvalHooks,
+  fid: FamilyId,
+  key: ValId,
+  action: LookupAction,
+  stack: [DemandFrame],
+) -> DemandStepRes = match action {
+  #fam(dom, kv, body) -> #push(s, stack.push(#finishFam(fid, dom, kv, body)).push(#contains(dom))),
+  #map(src, kv, vv, nv) -> push_map_chain_lookup(
+    s,
+    MapLayer(fid:, source: src, key_var: kv, val_var: vv, new_val: nv),
+    key,
+    stack,
+  ),
+  #reindex(_) -> match finish_reindex_lookup(s, h, fid, key) {
+    #brk(s1, b) -> #brk(s1, b),
+    #ok(s1, v) -> #ready(s1, #val(v), stack),
+  },
+  #discard(src, kv, vv, pred, mode) -> {
+    sp = DiscardSpec(fid:, source: src, kv:, vv:, pred:, mode:);
+    #push(s, stack.push(#finishDiscardLookup(sp)).push(#contains(src)))
+  },
+  #takeSlice(src, start, end) -> match take_slice_contains_key(s, h, fid, src, start, end, key) {
+    #brk(s1, b) -> #brk(s1, b),
+    #ok(s1, ok) -> if !ok {
+      (s2, miss) = session_miss_atom_for(s1, fid);
+      #ready(s2, #val(miss), stack)
+    } else { #push(s1, stack.push(#lookup(src))) },
+  },
+  #dropScan(_) -> match drop_first_kept_key(s, h, fid) {
+    #brk(s1, b) -> #brk(s1, b),
+    #ok(s1, src, fk) -> if !fk.valid || ord_is_lt(session_cmp_keys(s1, key, fk.val)) {
+      (s2, nf) = session_alloc_val(s1, #atom(s1.atoms.not_found, []));
+      #ready(s2, #val(nf), stack)
+    } else { #push(s1, stack.push(#finishDropLookup(src)).push(#contains(src))) },
+  },
+  #gen(_) -> match gen_demand_lookup(s, h, fid, key) {
+    #brk(s1, b) -> #brk(s1, b),
+    #ok(s1, v) -> #ready(s1, #val(v), stack),
+  },
+};
+
+/// Steps one `#lookup(fid)` frame (`step_lookup`).
+local step_lookup(
+  s: EvalSession,
+  h: EvalHooks,
+  fid: FamilyId,
+  key: ValId,
+  stack: [DemandFrame],
+) -> DemandStepRes = match classify_lookup(s, fid, key) {
+  #ready(s1, v) -> #ready(s1, #val(v), stack),
+  #fix(_) -> {
+    res = if session_is_fix_active(s, fid) { session_lookup_active_fix_value(s, h, fid, key) } else {
+      call_resolve_definedness_key(s, h, fid, key)
+    };
+    match res { #brk(s1, b) -> #brk(s1, b), #ok(s1, v) -> #ready(s1, #val(v), stack) }
+  },
+  #defer(act) -> step_lookup_action(s, h, fid, key, act, stack),
+};
+
+/// Loop state for [run_demand].
+local struct DemandLoopSt {
+  s: EvalSession,
+  stack: [DemandFrame],
+  res: DemandResult,
+  has_brk: bool,
+  brk_v: EvalBreak,
+}
+
+/// Steps [run_demand] once.
+local step_run_demand(st: DemandLoopSt, h: EvalHooks, initial_fr: DemandFrame, key: ValId) -> DemandLoopSt {
+  empty_f: [DemandFrame] = [];
+  (rest, fr) = st.stack.pop() else #empty -> (empty_f, initial_fr);
+  step = match fr {
+    #contains(fid) -> step_contains(st.s, h, fid, key, rest),
+    #lookup(fid) -> step_lookup(st.s, h, fid, key, rest),
+    other -> step_demand_finish(st.s, h, other, st.res, key, rest),
+  };
+  match step {
+    #ready(s1, ra, sta) -> st with { s = s1, stack = sta, res = ra },
+    #push(s1, sta) -> st with { s = s1, stack = sta },
+    #brk(s1, b) -> st with { s = s1, has_brk = true, brk_v = b },
+  }
+}
+
+/// Iterative worklist driver shared by [family_contains_key] and [demand_lookup] (`run_demand`).
+local run_demand(s: EvalSession, h: EvalHooks, initial_fr: DemandFrame, key: ValId) -> (
+  EvalSession,
+  DemandResult,
+  bool,
+  EvalBreak,
+) {
+  st = loop {
+    initial .cur = DemandLoopSt(
+      s:,
+      stack: [initial_fr],
+      res: #bool(false),
+      has_brk: false,
+      brk_v: #err(#outOfFuel),
+    );
+    while cur.stack.len > 0 && !cur.has_brk;
+    cur' = step_run_demand(cur, h, initial_fr, key);
+  }.cur;
+  (st.s, st.res, st.has_brk, st.brk_v)
+}
+
+/// Iteratively evaluates `key in fid` in `O(depth)` time and `O(1)` OS stack space (`family_contains_key`).
+family_contains_key(s: EvalSession, h: EvalHooks, fid: FamilyId, key: ValId) -> EvalBreakBoolRes {
+  (s1, res, has_brk, brk_v) = run_demand(s, h, #contains(fid), key);
+  if has_brk { #brk(s1, brk_v) } else { #ok(s1, match res { #bool(b) -> b, #val(_) -> false }) }
+}
+
+/// Iteratively evaluates a demand-driven lookup `fid[key]` (`demand_lookup`).
+demand_lookup(s: EvalSession, h: EvalHooks, fid: FamilyId, key: ValId) -> EvalBreakValRes {
+  (s1, res, has_brk, brk_v) = run_demand(s, h, #lookup(fid), key);
+  if has_brk { #brk(s1, brk_v) } else {
+    match res {
+      #val(v) -> #ok(s1, v),
+      #bool(_) -> {
+        (s2, nf) = session_alloc_val(s1, #atom(s1.atoms.not_found, []));
+        #ok(s2, nf)
+      },
+    }
+  }
+}

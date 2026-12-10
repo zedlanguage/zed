@@ -1,0 +1,364 @@
+//! Wave-boundary `Replay` vs `Continue` driver bridge and 3-tier compatibility classifier.
+//!
+//! Mirrors: crates/zed-driver/src/port_replay.rs (`R5-01a/test-doubles`, `design/05-05 §5.1`).
+
+import driver.port_replay.exec.{
+  MockHostState,
+  ReplayWaveStamp,
+  WaveLogEvent,
+  WaveOutcome,
+  WaveScriptStep,
+  execute_recorded_step,
+  execute_replayed_step,
+  wave_outcome_new,
+  wave_stamp_cmp,
+};
+
+import driver.s2_core.types.{DriverError};
+
+import resolve.deps.text.{int_to_str};
+
+/// Execution mode for wave-boundary log replay (`design/05-05 §5.1`).
+///
+/// ## Variants
+/// - [#rbmReplay]: Strict offline reproduction across the full recorded log with zero live ports.
+/// - [#rbmContinue(#none | #some(int))]: Replay up to `stop_before_wave`, then hand off to live host.
+type ReplayBoundaryMode = #rbmReplay | #rbmContinue(#none | #some(int));
+
+/// Three-tier live-edit `Continue` compatibility classification (`design/05-05 §5.1`).
+///
+/// ## Variants
+/// - [#ctExactReuse]: Both upstream code digest and persisted state schema digest match.
+/// - [#ctRecomputeDownstream]: State schema matches while upstream code changed.
+/// - [#ctRequiresMigration]: State schema changed; live handoff requires explicit migration.
+type ContinueTier = #ctExactReuse | #ctRecomputeDownstream | #ctRequiresMigration;
+
+/// Classifies `Continue` compatibility from upstream code and schema digests (`classify_continue_tier`).
+///
+/// ## Params
+/// - [old_upstream_hash]: Prior upstream code digest.
+/// - [new_upstream_hash]: New upstream code digest.
+/// - [old_schema_hash]: Prior persisted state schema digest.
+/// - [new_schema_hash]: New persisted state schema digest.
+///
+/// ## Returns
+/// Exact [ContinueTier].
+classify_continue_tier(
+  old_upstream_hash: int,
+  new_upstream_hash: int,
+  old_schema_hash: int,
+  new_schema_hash: int,
+) -> ContinueTier = if old_schema_hash != new_schema_hash { #ctRequiresMigration } else if old_upstream_hash
+  != new_upstream_hash { #ctRecomputeDownstream } else { #ctExactReuse };
+
+/// Ordered wave batch anchored at a canonical [ReplayWaveStamp].
+///
+/// ## Fields
+/// - [stamp]: Wave epoch and arrival sequence stamp.
+/// - [input_digest]: Content digest of inputs entering this wave.
+/// - [steps]: Port interaction steps executed within this wave.
+struct WaveBatch { stamp: ReplayWaveStamp, input_digest: int, steps: [WaveScriptStep] }
+
+/// Verification report returned by [replay_waves].
+///
+/// ## Fields
+/// - [waves_replayed]: Number of waves strictly replayed from the recorded log.
+/// - [live_waves_continued]: Number of subsequent waves executed live after a `Continue` handoff.
+/// - [handoff_cursor]: Replay cursor position at handoff or completion.
+/// - [continue_tier]: Optional 3-tier compatibility classification checked for `Continue`.
+/// - [outcomes]: Per-wave observable outcomes (replayed + continued).
+struct WaveReplayReport {
+  waves_replayed: int,
+  live_waves_continued: int,
+  handoff_cursor: int,
+  continue_tier: ContinueTier | #none,
+  outcomes: [WaveOutcome],
+}
+
+/// Validates strict monotonicity of wave stamps (`ensure_monotonic_wave`).
+local ensure_monotonic_wave(prev: ReplayWaveStamp | #none, stamp: ReplayWaveStamp, index: int) -> #ok(
+  ReplayWaveStamp,
+)
+  | #err(DriverError) = match prev {
+  #none -> #ok(stamp),
+  last -> if wave_stamp_cmp(stamp, last) <= 0 {
+    #err(#errPort("non-monotonic wave stamp at index " ++ int_to_str(index)))
+  } else { #ok(stamp) },
+};
+
+/// Records all wave batches on [host], emitting wave-boundary markers and outcomes (`record_waves`).
+///
+/// ## Params
+/// - [host]: Initial deterministic [MockHostState].
+/// - [waves]: Ordered wave batches.
+///
+/// ## Returns
+/// `#ok((MockHostState, [WaveLogEvent], [WaveOutcome]))` or `#err(DriverError)`.
+record_waves(host: MockHostState, waves: [WaveBatch]) -> #ok((MockHostState, [WaveLogEvent], [WaveOutcome]))
+  | #err(DriverError) {
+  st = loop idx {
+    initial .h = host;
+    initial .log: [WaveLogEvent] = [];
+    initial .outs: [WaveOutcome] = [];
+    initial prev: ReplayWaveStamp | #none = #none;
+    initial .err: DriverError | #none = #none;
+    while idx < waves.len && match err { #none -> true, _ -> false };
+    (nh, nl, no, np, ne) = match waves[idx] {
+      #outOfBounds -> (h, log, outs, prev, err),
+      w -> match ensure_monotonic_wave(prev, w.stamp, idx) {
+        #err(e) -> (h, log, outs, prev, e),
+        #ok(st_ok) -> {
+          w_st = loop si {
+            initial .wh = h;
+            initial .wl = log.push(#weBoundary(w.stamp, w.input_digest));
+            initial .wo = wave_outcome_new(w.stamp);
+            while si < w.steps.len;
+            (wh1, wl1, wo1) = match w.steps[si] {
+              #outOfBounds -> (wh, wl, wo),
+              step -> execute_recorded_step(wh, wl, step, wo),
+            };
+            wh' = wh1;
+            wl' = wl1;
+            wo' = wo1;
+          };
+          (w_st.wh, w_st.wl, outs.push(w_st.wo), st_ok, err)
+        },
+      },
+    };
+    h' = nh;
+    log' = nl;
+    outs' = no;
+    prev' = np;
+    err' = ne;
+  };
+  match st.err { #none -> #ok((st.h, st.log, st.outs)), e -> #err(e) }
+}
+
+/// Determines the wave split index for [mode] and rejects `#ctRequiresMigration` in `Continue` mode.
+local determine_replay_split(waves: [WaveBatch], mode: ReplayBoundaryMode, tier: ContinueTier | #none) -> #ok(
+  int,
+)
+  | #err(DriverError) = match mode {
+  #rbmReplay -> #ok(waves.len),
+  #rbmContinue(stop_opt) -> match tier {
+    #ctRequiresMigration -> #err(
+      #errPort("Continue handoff rejected: state schema drift requires migration"),
+    ),
+    _ -> match stop_opt {
+      #none -> #ok(waves.len),
+      #some(epoch) -> {
+        pos = loop i {
+          initial .hit = waves.len;
+          while i < waves.len && hit == waves.len;
+          hit' = match waves[i] { #outOfBounds -> hit, w -> if w.stamp.wave_epoch >= epoch then i else hit };
+        }.hit;
+        #ok(pos)
+      },
+    },
+  },
+};
+
+/// Replays recorded waves from [log] strictly offline (`#rbmReplay`) or hands off at a wave boundary to
+/// [live_host] (`#rbmContinue`).
+///
+/// ## Params
+/// - [log]: Recorded [WaveLogEvent] log.
+/// - [waves]: Wave batches to replay/continue.
+/// - [mode]: Boundary execution mode.
+/// - [live_host]: Optional live host for post-boundary continuation.
+/// - [continue_tier]: Optional 3-tier compatibility classification.
+///
+/// ## Returns
+/// `#ok(WaveReplayReport)` or `#err(DriverError)`.
+replay_waves(
+  log: [WaveLogEvent],
+  waves: [WaveBatch],
+  mode: ReplayBoundaryMode,
+  live_host: #none | #some(MockHostState),
+  continue_tier: ContinueTier | #none,
+) -> #ok(WaveReplayReport) | #err(DriverError) = match determine_replay_split(waves, mode, continue_tier) {
+  #err(e) -> #err(e),
+  #ok(split_init) -> {
+    is_cont = match mode { #rbmContinue(_) -> true, #rbmReplay -> false };
+    rep = loop wi {
+      initial .cur = 0;
+      initial .outs: [WaveOutcome] = [];
+      initial .replayed = 0;
+      initial .split = split_init;
+      initial .last_stamp: ReplayWaveStamp | #none = #none;
+      initial .err: DriverError | #none = #none;
+      while wi < split && match err { #none -> true, _ -> false };
+      if is_cont && cur >= log.len {
+        split' = replayed;
+      } else {
+        (nc, no, nr, nls, ne) = match waves[wi] {
+          #outOfBounds -> (cur, outs, replayed, last_stamp, err),
+          w -> match log[cur] {
+            #outOfBounds -> (cur, outs, replayed, last_stamp, #errPort("missing wave boundary in log")),
+            #weBoundary(st, dig) -> if wave_stamp_cmp(st, w.stamp) != 0 || dig != w.input_digest {
+              (cur, outs, replayed, last_stamp, #errPort("wave boundary stamp or digest mismatch"))
+            } else {
+              ws = loop si {
+                initial .sc = cur + 1;
+                initial .wo = wave_outcome_new(w.stamp);
+                initial .se: DriverError | #none = #none;
+                while si < w.steps.len && match se { #none -> true, _ -> false };
+                (nsc, nwo, nse) = match w.steps[si] {
+                  #outOfBounds -> (sc, wo, se),
+                  step -> match execute_replayed_step(log, sc, step, wo) {
+                    #err(e) -> (sc, wo, e),
+                    #ok(p) -> {
+                      (c2, o2) = p;
+                      (c2, o2, se)
+                    },
+                  },
+                };
+                sc' = nsc;
+                wo' = nwo;
+                se' = nse;
+              };
+              match ws.se {
+                #none -> (ws.sc, outs.push(ws.wo), replayed + 1, w.stamp, err),
+                e -> (ws.sc, outs, replayed, last_stamp, e),
+              }
+            },
+            _ -> (cur, outs, replayed, last_stamp, #errPort("expected wave boundary marker")),
+          },
+        };
+        cur' = nc;
+        outs' = no;
+        replayed' = nr;
+        last_stamp' = nls;
+        err' = ne;
+      };
+    };
+    match rep.err {
+      #none -> finish_wave_replay(
+        log,
+        waves,
+        mode,
+        live_host,
+        continue_tier,
+        rep.cur,
+        rep.split,
+        rep.replayed,
+        rep.last_stamp,
+        rep.outs,
+      ),
+      e -> #err(e),
+    }
+  },
+};
+
+/// Runs remaining post-boundary live waves on [lh] after `Continue` handoff.
+local run_live_waves(
+  lh: MockHostState,
+  rem: [WaveBatch],
+  last_stamp: ReplayWaveStamp | #none,
+  outcomes: [WaveOutcome],
+) -> #ok([WaveOutcome]) | #err(DriverError) {
+  cont_st = loop idx {
+    initial .h = lh;
+    initial .outs = outcomes;
+    initial prev = last_stamp;
+    initial .err: DriverError | #none = #none;
+    while idx < rem.len && match err { #none -> true, _ -> false };
+    (nh, no, np, ne) = match rem[idx] {
+      #outOfBounds -> (h, outs, prev, err),
+      w -> match ensure_monotonic_wave(prev, w.stamp, idx) {
+        #err(e) -> (h, outs, prev, e),
+        #ok(st_ok) -> {
+          ws = loop si {
+            initial .wh = h;
+            initial .wo = wave_outcome_new(w.stamp);
+            while si < w.steps.len;
+            (wh1, wo1) = match w.steps[si] {
+              #outOfBounds -> (wh, wo),
+              step -> {
+                (nh1, _, no1) = execute_recorded_step(wh, [], step, wo);
+                (nh1, no1)
+              },
+            };
+            wh' = wh1;
+            wo' = wo1;
+          };
+          (ws.wh, outs.push(ws.wo), st_ok, err)
+        },
+      },
+    };
+    h' = nh;
+    outs' = no;
+    prev' = np;
+    err' = ne;
+  };
+  match cont_st.err { #none -> #ok(cont_st.outs), e -> #err(e) }
+}
+
+/// Finishes offline verification or executes remaining live waves after `Continue` handoff.
+local finish_wave_replay(
+  log: [WaveLogEvent],
+  waves: [WaveBatch],
+  mode: ReplayBoundaryMode,
+  live_host: #none | #some(MockHostState),
+  continue_tier: ContinueTier | #none,
+  cursor: int,
+  split_idx: int,
+  waves_replayed: int,
+  last_stamp: ReplayWaveStamp | #none,
+  outcomes: [WaveOutcome],
+) -> #ok(WaveReplayReport) | #err(DriverError) = match mode {
+  #rbmReplay -> if cursor < log.len { #err(#errPort("unconsumed events in strict Replay mode")) } else {
+    #ok(
+      WaveReplayReport(
+        waves_replayed:,
+        live_waves_continued: 0,
+        handoff_cursor: cursor,
+        continue_tier:,
+        outcomes:,
+      ),
+    )
+  },
+  #rbmContinue(stop_opt) -> {
+    handoff_ok = match stop_opt {
+      #none -> cursor >= log.len,
+      #some(ep) -> cursor >= log.len
+        || match log[cursor] { #weBoundary(st, _) -> st.wave_epoch >= ep, _ -> false },
+    };
+    if !handoff_ok { #err(#errPort("Continue handoff stopped mid-wave")) } else if split_idx >= waves.len {
+      #ok(
+        WaveReplayReport(
+          waves_replayed:,
+          live_waves_continued: 0,
+          handoff_cursor: cursor,
+          continue_tier:,
+          outcomes:,
+        ),
+      )
+    } else {
+      match live_host {
+        #none -> #err(#errRuntime("Continue mode requires a live host for post-boundary waves")),
+        #some(lh) -> {
+          rem = loop {
+            initial i = split_idx;
+            initial .out: [WaveBatch] = [];
+            while i < waves.len;
+            out' = match waves[i] { #outOfBounds -> out, w -> out.push(w) };
+            i' = i + 1;
+          }.out;
+          match run_live_waves(lh, rem, last_stamp, outcomes) {
+            #err(e) -> #err(e),
+            #ok(fin_outs) -> #ok(
+              WaveReplayReport(
+                waves_replayed:,
+                live_waves_continued: rem.len,
+                handoff_cursor: cursor,
+                continue_tier:,
+                outcomes: fin_outs,
+              ),
+            ),
+          }
+        },
+      }
+    }
+  },
+};

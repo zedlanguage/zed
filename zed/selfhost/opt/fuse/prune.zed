@@ -1,0 +1,171 @@
+//! $O(V + E)$ orphaned-pure-definition cleanup for Weld fusion sweeps.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/prune.rs 1-to-1 on top of `opt.fuse.prune_uses` and
+//! `verify.fuse_check.unique_alias`. After vertical or horizontal fusion marks producer/consumer loops dead,
+//! auxiliary pure computations that fed ONLY those killed loops are cascade-deleted before compaction so
+//! neither dangling SSA references nor spurious use-counts survive into later rounds.
+//!
+//! ## Invariants
+//! - Strictly iterative $O(V + E)$ worklist pruning over live reachable regions and keypaths.
+//! - [downgrade_shared_container_aliases] invokes the live execution-order-aware `AliasClass::Unique`
+//!   conflict detector in `verify.fuse_check.unique_alias`.
+
+import opt.fuse.ir_util.{
+  collect_child_regions,
+  has_edge_fact,
+  node_outs,
+  read_edge_fact,
+  value_producer_direct,
+};
+
+import opt.fuse.prune_uses.{
+  compute_live_use_counts,
+  decrement_node_uses,
+  index_insertions_by_region,
+  seed_dead_node_inputs,
+};
+
+import opt.laws.index_batch.{RewriteBatch, batch_is_dead, batch_mark_dead, batch_resolve};
+
+import verify.fuse_check.unique_alias as live_unique;
+
+import zir.arr.{get_bool, get_int};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+/// Returns `true` iff node [nid] is a pure non-failing definition eligible for orphan pruning.
+///
+/// Mirrors `fuse/prune.rs::is_orphan_prunable` exhaustively across `Const`, `LoadParam`, `Lambda`, and the 25
+/// pure total arithmetic/comparison/container-constructor primitives.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// `true` when safe to delete if all outputs have zero live uses.
+local is_orphan_prunable(m: ZirModule, nid: int) -> bool = if nid < 0 || nid >= m.nodes.len { false } else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  outs = node_outs(m, nid);
+  pure_outs = loop i {
+    initial .ok = true;
+    while i < outs.len && ok;
+    ov = get_int(outs, i, -1);
+    is_p = has_edge_fact(m, ov) && read_edge_fact(m, ov).purity is #pure;
+    if !is_p {
+      ok' = false;
+    };
+  }.ok;
+  pure_outs
+    && match nd.kind {
+      #constVal(_) -> true,
+      #loadParam(_) -> true,
+      #lambda(_, _, _) -> true,
+      #prim(op) -> match op {
+        #arrayLen -> true,
+        #rangeLen -> true,
+        #mapLen -> true,
+        #lt -> true,
+        #le -> true,
+        #gt -> true,
+        #ge -> true,
+        #eq -> true,
+        #ne -> true,
+        #not -> true,
+        #and -> true,
+        #or -> true,
+        #add -> true,
+        #sub -> true,
+        #mul -> true,
+        #bitAnd -> true,
+        #bitOr -> true,
+        #bitXor -> true,
+        #arrayMake -> true,
+        #mapMake -> true,
+        #setMake -> true,
+        #seqMake -> true,
+        #tupleMake -> true,
+        #recordMake -> true,
+        #rangeMake(_) -> true,
+        _ -> false,
+      },
+      _ -> false,
+    }
+};
+
+/// Cascade-deletes pure, non-failing definitions transitively orphaned by nodes already marked dead in
+/// [batch], strictly in $O(V + E)$ time.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `RewriteBatch` with orphaned pure definitions marked dead.
+prune_orphaned_pure_defs(m: ZirModule, batch: RewriteBatch) -> RewriteBatch {
+  by_region = index_insertions_by_region(m, batch.insert_before);
+  live = compute_live_use_counts(m, batch, by_region);
+  wl0 = seed_dead_node_inputs(m, batch);
+  empty_is: [int] = [];
+  loop {
+    initial .b = batch;
+    initial live_uses = live.live_uses;
+    initial live_regions = live.live_regions;
+    initial worklist = wl0;
+    while worklist.len > 0;
+    (rest, v) = worklist.pop() else #empty -> (empty_is, -1);
+    def_nid = value_producer_direct(m, v);
+    is_live_reg = def_nid >= 0
+      && def_nid < m.nodes.len
+      && get_bool(live_regions, (m.nodes[def_nid] else #outOfBounds -> default_node()).region, false);
+    if is_live_reg && !batch_is_dead(b, def_nid) && is_orphan_prunable(m, def_nid) {
+      outs = node_outs(m, def_nid);
+      any_live_out = loop oi {
+        initial .live_o = false;
+        while oi < outs.len && !live_o;
+        o = get_int(outs, oi, -1);
+        ro = batch_resolve(b, o);
+        if get_int(live_uses, o, 0) > 0 || get_int(live_uses, ro, 0) > 0 {
+          live_o' = true;
+        };
+      }.live_o;
+      if !any_live_out {
+        b1 = batch_mark_dead(b, def_nid);
+        dec = decrement_node_uses(m, b1, def_nid, by_region, live_regions, live_uses, rest);
+        b' = b1;
+        live_regions' = dec.live_regions;
+        live_uses' = dec.live_uses;
+        worklist' = dec.worklist;
+      } else {
+        worklist' = rest;
+      };
+    } else {
+      worklist' = rest;
+    };
+  }.b
+}
+
+/// Downgrades any `AliasClass::Unique` edge whose live uses conflict along a single execution path to
+/// `AliasClass::Shared`, strictly in $O(V + E)$ time.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Updated `ZirModule` with conflicting unique edges downgraded to `#shared`.
+downgrade_shared_container_aliases(
+  m: ZirModule,
+) -> ZirModule = live_unique.downgrade_shared_container_aliases(m);
+
+/// Re-exports `collect_child_regions` for sibling `opt.fuse.*` modules mirroring `fuse/prune.rs`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Parent `NodeId`.
+/// - [out]: Accumulator list of child `RegionId`s.
+///
+/// ## Returns
+/// Extended child `RegionId` list.
+prune_collect_child_regions(m: ZirModule, nid: int, out: [int]) -> [int] = collect_child_regions(m, nid, out);

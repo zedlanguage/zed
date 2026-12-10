@@ -1,0 +1,381 @@
+//! Terminal-consumer preparation for High-ZIR vertical fusion (`PrefixScan`, `Group`, `Reindex`, `Discard`).
+//!
+//! Mirrors: crates/zed-opt/src/fuse/emit_vertical_high.rs (`PreparedHigh`, `prepare_high_*`,
+//! `reindex_is_dense_identity`). `opt.fuse.emit_vertical_high` consumes [prepare_high_consumer] to build the
+//! fused guarded `Theta`.
+//!
+//! ## Invariants
+//! - `PrefixScan` and `Group` require `chain.order_preserving`; `Group` also requires `chain.key_valid`.
+//! - `HighAppender` rejects unknown or `Set` output types and requires dense-identity proofs for `Array`
+//!   outputs of `HighReindex`.
+//! - Each preparation path invokes `fusion_budget` immediately before emitting its init container so
+//!   `budget_hit` fires ONLY when an eligible High-ZIR fusion is actually ready to commit.
+
+import opt.fuse.analyze_types.{HighNode};
+
+import opt.fuse.emit_stages_types.{ProducerStage};
+
+import opt.fuse.emit_terminal.{GroupTerminalSpec, ScanTerminalSpec, TerminalBuilder};
+
+import opt.fuse.emit_vertical_chain.{ProducerChain};
+
+import opt.fuse.guards.{
+  fusion_budget,
+  layout_flags_merge,
+  reindex_is_strictly_order_preserving,
+  remap_layout_flags,
+};
+
+import opt.fuse.ir_util.{read_edge_fact};
+
+import opt.laws.index_batch.{RewriteBatch};
+
+import opt.laws.index_emit.{batch_emit_prim};
+
+import span.types.{Span};
+
+import verify.cert.{BuilderKind};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Prepared High-ZIR terminal consumer setup returned by [prepare_high_consumer].
+///
+/// ## Fields
+/// - [ok]: `true` when the consumer can fuse cleanly with [chain].
+/// - [module]: Updated `ZirModule` containing any emitted init container.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [chain]: Updated `ProducerChain` (may append a final `Reindex`/`Discard` stage).
+/// - [builder]: Synthesized `BuilderKind`.
+/// - [init_accs]: Initial accumulator `ValueId`s.
+/// - [acc_facts]: Static accumulator `EdgeFact`s.
+/// - [terminal]: Consumer `TerminalBuilder`.
+/// - [out_slot]: Output slot index in `fused_outs` replacing `hn.out_val`.
+/// - [unique_reuse]: `true` iff loop-carried container preserves Perceus unique reuse.
+struct PreparedHigh {
+  ok: bool,
+  module: ZirModule,
+  batch: RewriteBatch,
+  chain: ProducerChain,
+  builder: BuilderKind,
+  init_accs: [int],
+  acc_facts: [EdgeFact],
+  terminal: TerminalBuilder,
+  out_slot: int,
+  unique_reuse: bool,
+}
+
+/// Constructs a failed [PreparedHigh] preserving `(m, batch, chain)`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [chain]: Active `ProducerChain`.
+///
+/// ## Returns
+/// [PreparedHigh] with `ok = false`.
+local prepared_miss(m: ZirModule, batch: RewriteBatch, chain: ProducerChain) -> PreparedHigh = PreparedHigh(
+  ok: false,
+  module: m,
+  batch:,
+  chain:,
+  builder: #appender,
+  init_accs: [],
+  acc_facts: [],
+  terminal: #termHighAppender(false, edge_fact_unknown()),
+  out_slot: 0,
+  unique_reuse: false,
+);
+
+/// Returns `true` iff [info] carries a dense identity witness (`Identity` or `1 * k + 0`).
+///
+/// ## Params
+/// - [info]: Node `NodeRemapInfo`.
+///
+/// ## Returns
+/// `true` when the remap preserves dense `0..len-1` keys identically.
+local reindex_is_dense_identity(info: NodeRemapInfo) -> bool = match info.cert {
+  #some(c) -> match c.detail {
+    #identity -> true,
+    #monotoneIntAffine(slope, offset) -> slope == 1 && offset == 0,
+    _ -> false,
+  },
+  #none -> false,
+};
+
+/// Prepares a `HighAppender` (`MapMake`/`ArrayMake`) terminal for `HighReindex` or `HighDiscard`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [hn]: Consumer `HighNode`.
+/// - [chain]: Updated `ProducerChain`.
+/// - [order_preserving]: Whether element order is preserved.
+/// - [key_valid]: Whether logical keys remain valid.
+/// - [allow_array_out]: Whether dense `Array` output is sound.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Populated [PreparedHigh].
+local prepare_high_appender(
+  m: ZirModule,
+  batch: RewriteBatch,
+  hn: HighNode,
+  chain: ProducerChain,
+  order_preserving: bool,
+  key_valid: bool,
+  allow_array_out: bool,
+  span: Span,
+) -> PreparedHigh {
+  // Reject `#unknown`, `#set`, or unsupported output types explicitly; `Map` output requires a valid logical
+  // `cur.key`, and `Array` output requires `allow_array_out && order_preserving`.
+  mode = match hn.out_fact.ty {
+    #map(_, _) -> if key_valid then 1 else 0,
+    #array(_) -> if allow_array_out && order_preserving then 2 else 0,
+    _ -> 0,
+  };
+  if mode == 0 { prepared_miss(m, batch, chain) } else {
+    (b_bud, has_bud) = fusion_budget(batch);
+    if !has_bud { prepared_miss(m, b_bud, chain) } else {
+      is_map_out = mode == 1;
+      out_fact = hn.out_fact with { alias = #unique };
+      init_op = if is_map_out then #mapMake else #arrayMake;
+      (m1, b1, _, init_v) = batch_emit_prim(m, b_bud, hn.region, hn.node, init_op, [], out_fact, span);
+      PreparedHigh(
+        ok: true,
+        module: m1,
+        batch: b1,
+        chain:,
+        builder: #appender,
+        init_accs: [init_v],
+        acc_facts: [out_fact],
+        terminal: #termHighAppender(is_map_out, out_fact),
+        out_slot: 0,
+        unique_reuse: true,
+      )
+    }
+  }
+}
+
+/// Prepares a `HighReindex` terminal consumer (`prepare_high_reindex`).
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [hn]: Consumer `HighNode`.
+/// - [chain]: Upstream `ProducerChain`.
+/// - [src]: Reindex input `ValueId`.
+/// - [key_fn]: Key remap closure `ValueId`.
+/// - [val_fn]: Optional value transform closure `ValueId` (`-1` if absent).
+/// - [info]: Node `NodeRemapInfo`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Populated [PreparedHigh].
+local prepare_high_reindex(
+  m: ZirModule,
+  batch: RewriteBatch,
+  hn: HighNode,
+  chain: ProducerChain,
+  src: int,
+  key_fn: int,
+  val_fn: int,
+  info: NodeRemapInfo,
+  span: Span,
+) -> PreparedHigh = if !chain.key_valid { prepared_miss(m, batch, chain) } else {
+  flags = remap_layout_flags(info);
+  next_layout = layout_flags_merge(chain.layout, flags);
+  next_order = chain.order_preserving && reindex_is_strictly_order_preserving(m, src, info);
+  is_arr_out = match hn.out_fact.ty { #array(_) -> true, _ -> false };
+  st: ProducerStage = #stageHighReindex(key_fn, val_fn, info, flags.linear_stride_eligible, is_arr_out);
+  next_chain = chain with {
+    layout = next_layout,
+    order_preserving = next_order,
+    stages = chain.stages.push(st),
+  };
+  allow_array_out = next_chain.index_preserving && reindex_is_dense_identity(info);
+  prepare_high_appender(m, batch, hn, next_chain, next_order, true, allow_array_out, span)
+};
+
+/// Prepares a `HighDiscard` terminal consumer (`prepare_high_discard`).
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [hn]: Consumer `HighNode`.
+/// - [chain]: Upstream `ProducerChain`.
+/// - [pred_fn]: Filter predicate closure `ValueId`.
+/// - [pred_arity]: Predicate arity (`1` or `2`).
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Populated [PreparedHigh].
+local prepare_high_discard(
+  m: ZirModule,
+  batch: RewriteBatch,
+  hn: HighNode,
+  chain: ProducerChain,
+  pred_fn: int,
+  pred_arity: int,
+  span: Span,
+) -> PreparedHigh = if pred_arity == 2 && !chain.key_valid { prepared_miss(m, batch, chain) } else {
+  is_arr_out = match hn.out_fact.ty { #array(_) -> true, _ -> false };
+  st: ProducerStage = #stageHighDiscard(pred_fn, pred_arity, is_arr_out);
+  next_chain = chain with { stages = chain.stages.push(st) };
+  prepare_high_appender(
+    m,
+    batch,
+    hn,
+    next_chain,
+    next_chain.order_preserving,
+    next_chain.key_valid,
+    false,
+    span,
+  )
+};
+
+/// Prepares a `PrefixScan` terminal consumer (`prepare_high_scan`).
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [hn]: Consumer `HighNode`.
+/// - [chain]: Upstream `ProducerChain`.
+/// - [step_fn]: Associative step closure `ValueId`.
+/// - [init]: Initial accumulator `ValueId`.
+/// - [exclusive]: `true` for exclusive scan.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Populated [PreparedHigh].
+local prepare_high_scan(
+  m: ZirModule,
+  batch: RewriteBatch,
+  hn: HighNode,
+  chain: ProducerChain,
+  step_fn: int,
+  init: int,
+  exclusive: bool,
+  span: Span,
+) -> PreparedHigh {
+  (b_bud, has_bud) = fusion_budget(batch);
+  if !has_bud { prepared_miss(m, b_bud, chain) } else {
+    acc_fact = read_edge_fact(m, init);
+    arr_fact = hn.out_fact with { alias = #unique };
+    (m1, b1, _, empty_v) = batch_emit_prim(m, b_bud, hn.region, hn.node, #arrayMake, [], arr_fact, span);
+    PreparedHigh(
+      ok: true,
+      module: m1,
+      batch: b1,
+      chain:,
+      builder: #merger,
+      init_accs: [init, empty_v],
+      acc_facts: [acc_fact, arr_fact],
+      terminal: #termPrefixScan(ScanTerminalSpec(step_fn:, exclusive:, acc_fact:, arr_fact:)),
+      out_slot: 1,
+      unique_reuse: true,
+    )
+  }
+}
+
+/// Prepares a `HighGroup` (`Map(K2, Map(K1, V))`) terminal consumer (`prepare_high_group`).
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [hn]: Consumer `HighNode`.
+/// - [chain]: Upstream `ProducerChain`.
+/// - [key_fn]: Grouping key selector closure `ValueId`.
+/// - [key_arity]: Closure arity (`1` or `2`).
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Populated [PreparedHigh].
+local prepare_high_group(
+  m: ZirModule,
+  batch: RewriteBatch,
+  hn: HighNode,
+  chain: ProducerChain,
+  key_fn: int,
+  key_arity: int,
+  span: Span,
+) -> PreparedHigh = match hn.out_fact.ty {
+  #map(k_ty, v_ty) -> {
+    nested_map = match v_ty { #map(_, _) -> true, _ -> false };
+    if !nested_map { prepared_miss(m, batch, chain) } else {
+      (b_bud, has_bud) = fusion_budget(batch);
+      if !has_bud { prepared_miss(m, b_bud, chain) } else {
+        key_fact = edge_fact_typed(k_ty);
+        bucket_fact = edge_fact_typed(v_ty);
+        map_fact = hn.out_fact with { alias = #unique };
+        (m1, b1, _, empty_v) = batch_emit_prim(m, b_bud, hn.region, hn.node, #mapMake, [], map_fact, span);
+        PreparedHigh(
+          ok: true,
+          module: m1,
+          batch: b1,
+          chain:,
+          builder: #groupMerger,
+          init_accs: [empty_v],
+          acc_facts: [map_fact],
+          terminal: #termHighGroup(
+            GroupTerminalSpec(key_fn:, key_arity:, key_fact:, bucket_fact:, map_fact:),
+          ),
+          out_slot: 0,
+          unique_reuse: true,
+        )
+      }
+    }
+  },
+  _ -> prepared_miss(m, batch, chain),
+};
+
+/// Dispatches [hn] to its consumer preparation routine (`prepare_high_consumer`).
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [hn]: Consumer `HighNode`.
+/// - [chain]: Upstream `ProducerChain`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Populated [PreparedHigh].
+prepare_high_consumer(
+  m: ZirModule,
+  batch: RewriteBatch,
+  hn: HighNode,
+  chain: ProducerChain,
+  span: Span,
+) -> PreparedHigh = match hn.op {
+  #highPrefixScan(_, step_fn, init, exclusive) -> if !chain.order_preserving {
+    // PrefixScan is strictly order-sensitive.
+    prepared_miss(m, batch, chain)
+  } else { prepare_high_scan(m, batch, hn, chain, step_fn, init, exclusive, span) },
+  #highGroup(_, key_fn, key_arity) -> if !chain.order_preserving || !chain.key_valid {
+    // Group builds nested `Map(K2, Map(K1, V))` buckets keyed by `cur.key`.
+    prepared_miss(m, batch, chain)
+  } else { prepare_high_group(m, batch, hn, chain, key_fn, key_arity, span) },
+  #highReindex(src, key_fn, val_fn, info) -> prepare_high_reindex(
+    m,
+    batch,
+    hn,
+    chain,
+    src,
+    key_fn,
+    val_fn,
+    info,
+    span,
+  ),
+  #highDiscard(_, pred_fn, pred_arity) -> prepare_high_discard(
+    m,
+    batch,
+    hn,
+    chain,
+    pred_fn,
+    pred_arity,
+    span,
+  ),
+};

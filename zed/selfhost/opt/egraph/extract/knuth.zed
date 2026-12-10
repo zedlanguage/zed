@@ -1,0 +1,383 @@
+//! Strictly iterative $O((V + E) \log V)$ Knuth-Dijkstra superior-function acyclic extraction.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/extract/knuth.rs (`run_knuth_dijkstra`, `materialize_dag`, `map_enode`,
+//! `extract_acyclic`) in pure `SyntaxMode::DotAssign` Zed (`R7-02a/cost-extract`). Preserves `@cryptosafe`
+//! secret/wipe invariants and strict IEEE-754 float carrier boundaries via `opt.egraph.extract.knuth_snap`.
+//!
+//! Invariants: a class is settled once, by the popped heap entry that matches its current best cost and node
+//! (stale entries are skipped), and its cost never changes afterward; a node is pushed only after every
+//! distinct child class is settled, so a selected node never depends on its own class and the selection is
+//! acyclic; materialization emits each class once and every child handle precedes its parent; the result is
+//! checked again by `verify_extracted_dag_acyclic`, and an unsettled root fails with `NoAcyclic`. Complexity:
+//! $O((V + E) \log V)$ time for the heap walk; $O(V + E)$ for materialization.
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.extract.heap.{heap_new, heap_pop, heap_push};
+
+import opt.egraph.extract.knuth_snap.{ExtractSnapshot, build_snapshot, unset_idx};
+
+import opt.egraph.extract.model.{
+  DefaultCostModel,
+  ExtractConfig,
+  cost_model_node_cost,
+  cost_sat_add,
+  cost_u64_max,
+  ex_err_is_ok,
+  ex_err_no_acyclic,
+  ex_err_node_limit,
+  ex_err_ok,
+};
+
+import opt.egraph.extract.model_dag.{
+  ExtractResult,
+  ExtractedDag,
+  ExtractedNode,
+  extracted_dag_empty,
+  extracted_node_is_wipe,
+};
+
+import opt.egraph.extract.verify.{verify_extracted_dag_acyclic};
+
+import opt.egraph.node.{ENode, enode_empty};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_int};
+
+// --- Settled Knuth-Dijkstra Solution & Binary Min-Heap ---
+
+/// Settled Knuth-Dijkstra optimal per-class selection and tree costs.
+///
+/// ## Fields
+/// - [settled]: `true` for each dense class with a finite acyclic optimum.
+/// - [best_cost]: minimum tree cost per dense class (`cost_u64_max()` if unsettled).
+/// - [best_node]: winning snapshot node index per dense class (`-1` if unsettled).
+struct KnuthSolution { settled: [bool], best_cost: [int], best_node: [int] }
+
+// --- Knuth-Dijkstra Superior-Function Solver ---
+
+/// Evaluates the additive tree cost of snapshot node [n_idx] using current settled child costs.
+///
+/// ## Params
+/// - [snap]: active `ExtractSnapshot`.
+/// - [model]: active `DefaultCostModel`.
+/// - [best_cost]: per-class optimal cost table.
+/// - [n_idx]: candidate snapshot node index.
+///
+/// ## Returns
+/// Saturated tree cost `node_cost(node, child_costs)`.
+local eval_snapshot_node_cost(
+  snap: ExtractSnapshot,
+  model: DefaultCostModel,
+  best_cost: [int],
+  n_idx: int,
+) -> int {
+  nd = snap.node_enode[n_idx] else #outOfBounds -> enode_empty();
+  cc = loop i {
+    initial .out: [int] = [];
+    while i < nd.children.len;
+    ch = get_int(nd.children, i, 0);
+    ch_d = get_int(snap.class_to_dense, ch, 0);
+    out' = out.push(get_int(best_cost, ch_d, 0));
+  }.out;
+  cost_model_node_cost(model, nd, cc)
+}
+
+/// Runs strictly iterative $O((V + E) \log V)$ Knuth-Dijkstra extraction over [snap].
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [model]: active `DefaultCostModel`.
+///
+/// ## Returns
+/// [KnuthSolution] recording settled flags, optimal tree costs, and winning node indices.
+run_knuth_dijkstra(snap: ExtractSnapshot, model: DefaultCostModel) -> KnuthSolution {
+  num_live = snap.live_classes.len;
+  num_nodes = snap.node_enode.len;
+  inf = cost_u64_max();
+  // Initialize remaining unique-child countdowns and seed leaf nodes (`remaining == 0`).
+  init_state = loop n_idx {
+    initial .bc = fill_ints(num_live, inf);
+    initial .bn = fill_ints(num_live, unset_idx());
+    initial .rem: [int] = [];
+    initial .hp = heap_new();
+    while n_idx < num_nodes;
+    uniq = snap.node_unique_children[n_idx] else #outOfBounds -> [];
+    deg = uniq.len;
+    rem' = rem.push(deg);
+    if deg == 0 {
+      c = get_int(snap.node_class, n_idx, 0);
+      nd = snap.node_enode[n_idx] else #outOfBounds -> enode_empty();
+      cost = cost_model_node_cost(model, nd, []);
+      cur_c = get_int(bc, c, inf);
+      cur_n = get_int(bn, c, unset_idx());
+      if cost < cur_c || cost == cur_c && (cur_n < 0 || n_idx < cur_n) {
+        bc' = set_int(bc, c, cost);
+        bn' = set_int(bn, c, n_idx);
+        hp' = heap_push(hp, cost, n_idx);
+      };
+    };
+  };
+  // Settle classes monotonically in ascending `(cost, n_idx)` order and relax waiting parents.
+  res = loop {
+    initial .settled = fill_bools(num_live, false);
+    initial .bc = init_state.bc;
+    initial .bn = init_state.bn;
+    initial rem = init_state.rem;
+    initial hp = init_state.hp;
+    while hp.len > 0;
+    (hp1, cost, n_idx) = heap_pop(hp);
+    c = get_int(snap.node_class, n_idx, 0);
+    is_set = settled[c] else #outOfBounds -> false;
+    if is_set || cost != get_int(bc, c, inf) || n_idx != get_int(bn, c, unset_idx()) {
+      hp' = hp1;
+    } else {
+      settled' = set_bool(settled, c, true);
+      // Walk all snapshot parent nodes waiting on class `c`.
+      relax = loop {
+        initial w_idx = get_int(snap.waiter_head, c, -1);
+        initial .r = rem;
+        initial .bc2 = bc;
+        initial .bn2 = bn;
+        initial .hp2 = hp1;
+        while w_idx != -1;
+        parent_n = get_int(snap.waiter_node, w_idx, 0);
+        w_idx' = get_int(snap.waiter_next, w_idx, -1);
+        rem_val = get_int(r, parent_n, 0) - 1;
+        r' = set_int(r, parent_n, rem_val);
+        if rem_val == 0 {
+          pc = get_int(snap.node_class, parent_n, 0);
+          p_set = settled[pc] else #outOfBounds -> false;
+          if !p_set {
+            p_cost = eval_snapshot_node_cost(snap, model, bc2, parent_n);
+            cur_pc = get_int(bc2, pc, inf);
+            cur_pn = get_int(bn2, pc, unset_idx());
+            if p_cost < cur_pc || p_cost == cur_pc && (cur_pn < 0 || parent_n < cur_pn) {
+              bc2' = set_int(bc2, pc, p_cost);
+              bn2' = set_int(bn2, pc, parent_n);
+              hp2' = heap_push(hp2, p_cost, parent_n);
+            };
+          };
+        };
+      };
+      rem' = relax.r;
+      bc' = relax.bc2;
+      bn' = relax.bn2;
+      hp' = relax.hp2;
+    };
+  };
+  KnuthSolution(settled: res.settled, best_cost: res.bc, best_node: res.bn)
+}
+
+// --- Post-Order Materialization & Public Entry Point ---
+
+/// Explicit post-order materialization stack frame.
+///
+/// ## Fields
+/// - [c_idx]: dense e-class index.
+/// - [ready]: `false` before pushing children, `true` when all children are materialized.
+struct MatFrame { c_idx: int, ready: bool }
+
+/// Returns a sentinel [MatFrame] for typed array-indexing fallbacks.
+local mat_frame_empty() -> MatFrame = MatFrame(c_idx: 0, ready: false);
+
+/// Pushes [fr] onto reusable [MatFrame] stack buffer [buf] at height [top].
+///
+/// ## Params
+/// - [buf]: uniquely owned stack buffer.
+/// - [top]: logical stack height.
+/// - [fr]: frame to write.
+///
+/// ## Returns
+/// Updated stack buffer.
+local mat_push(buf: [MatFrame], top: int, fr: MatFrame) -> [MatFrame] {
+  if top < buf.len { buf.set(top, fr) else #outOfBounds -> [] } else { buf.push(fr) }
+}
+
+/// Maps canonical `ENode` [node] into an `ExtractedNode` by resolving child classes via [class_to_ext].
+///
+/// ## Params
+/// - [node]: canonical `ENode` from the snapshot.
+/// - [class_to_dense]: raw `EClassId -> dense` lookup table.
+/// - [class_to_ext]: dense class -> materialized `ExtractedId` lookup table.
+///
+/// ## Returns
+/// Materialized `ExtractedNode` with strictly earlier child handles.
+local map_enode(node: ENode, class_to_dense: [int], class_to_ext: [int]) -> ExtractedNode {
+  mapped_ch = loop i {
+    initial .out: [int] = [];
+    while i < node.children.len;
+    ch = get_int(node.children, i, 0);
+    d = get_int(class_to_dense, ch, 0);
+    eid = get_int(class_to_ext, d, 0);
+    out' = out.push(if eid < 0 then 0 else eid);
+  }.out;
+  ExtractedNode(
+    tag: node.tag,
+    op: node.op,
+    i_val: node.i_val,
+    r_val: node.r_val,
+    b_val: node.b_val,
+    children: mapped_ch,
+  )
+}
+
+/// Pushes all unmaterialized children of [nd] onto the post-order materialization stack in reverse order.
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [nd]: canonical `ENode` whose children must be visited first.
+/// - [c2e]: dense class -> `ExtractedId` lookup table (`-1` when unmaterialized).
+/// - [sbuf]: stack buffer with parent's `ready = true` frame already pushed.
+/// - [top]: active stack height.
+///
+/// ## Returns
+/// Tuple `(updated_stack_buf, updated_top)`.
+local push_unmaterialized_children(
+  snap: ExtractSnapshot,
+  nd: ENode,
+  c2e: [int],
+  sbuf: [MatFrame],
+  top: int,
+) -> ([MatFrame], int) {
+  nc = nd.children.len;
+  res = loop j {
+    initial .sb = sbuf;
+    initial .st = top;
+    while j < nc;
+    ch = get_int(nd.children, nc - 1 - j, 0);
+    ch_d = get_int(snap.class_to_dense, ch, 0);
+    if get_int(c2e, ch_d, unset_idx()) < 0 {
+      sb' = mat_push(sb, st, MatFrame(c_idx: ch_d, ready: false));
+      st' = st + 1;
+    };
+  };
+  (res.sb, res.st)
+}
+
+/// Evaluates the tree cost of already-mapped [ext_nd] from materialized child tree costs [ext_tc].
+///
+/// ## Params
+/// - [model]: active `DefaultCostModel`.
+/// - [nd]: underlying canonical `ENode`.
+/// - [ext_nd]: mapped `ExtractedNode`.
+/// - [ext_tc]: materialized tree-cost table indexed by `ExtractedId`.
+///
+/// ## Returns
+/// Saturated additive tree cost.
+local eval_materialized_tree_cost(
+  model: DefaultCostModel,
+  nd: ENode,
+  ext_nd: ExtractedNode,
+  ext_tc: [int],
+) -> int {
+  cc = loop j {
+    initial .out: [int] = [];
+    while j < ext_nd.children.len;
+    out' = out.push(get_int(ext_tc, get_int(ext_nd.children, j, 0), 0));
+  }.out;
+  cost_model_node_cost(model, nd, cc)
+}
+
+/// Materializes [selected_node] starting at `snap.root_dense` into a post-ordered `ExtractedDag`.
+///
+/// Enforces `config.max_nodes` fail-closed and runs `verify_extracted_dag_acyclic` before returning.
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [selected_node]: selected snapshot node index per dense class.
+/// - [model]: active `DefaultCostModel`.
+/// - [config]: active `ExtractConfig`.
+///
+/// ## Returns
+/// `ExtractResult` containing the verified `ExtractedDag` or structured `ExtractError`.
+materialize_dag(
+  snap: ExtractSnapshot,
+  selected_node: [int],
+  model: DefaultCostModel,
+  config: ExtractConfig,
+) -> ExtractResult {
+  init_fr = MatFrame(c_idx: snap.root_dense, ready: false);
+  // Iterative post-order DFS emitting each reachable class exactly once (DAG sharing).
+  mat = loop {
+    initial sbuf: [MatFrame] = [init_fr];
+    initial stop = 1;
+    initial .c2e = fill_ints(snap.live_classes.len, unset_idx());
+    initial .ext_tc: [int] = [];
+    initial .nodes: [ExtractedNode] = [];
+    initial .src_cls: [int] = [];
+    initial .dag_cost = 0;
+    initial .has_wipe = false;
+    initial .err = ex_err_ok();
+    while stop > 0 && ex_err_is_ok(err);
+    fr = sbuf[stop - 1] else #outOfBounds -> mat_frame_empty();
+    t0 = stop - 1;
+    if get_int(c2e, fr.c_idx, unset_idx()) >= 0 {
+      stop' = t0;
+    } else {
+      n_idx = get_int(selected_node, fr.c_idx, 0);
+      nd = snap.node_enode[n_idx] else #outOfBounds -> enode_empty();
+      if !fr.ready {
+        sb1 = mat_push(sbuf, t0, MatFrame(c_idx: fr.c_idx, ready: true));
+        (sb2, t2) = push_unmaterialized_children(snap, nd, c2e, sb1, t0 + 1);
+        sbuf' = sb2;
+        stop' = t2;
+      } else if nodes.len >= config.max_nodes {
+        err' = ex_err_node_limit(config.max_nodes);
+        stop' = t0;
+      } else {
+        ext_nd = map_enode(nd, snap.class_to_dense, c2e);
+        t_cost = eval_materialized_tree_cost(model, nd, ext_nd, ext_tc);
+        ext_id = nodes.len;
+        nodes' = nodes.push(ext_nd);
+        ext_tc' = ext_tc.push(t_cost);
+        src_cls' = src_cls.push(get_int(snap.live_classes, fr.c_idx, 0));
+        c2e' = set_int(c2e, fr.c_idx, ext_id);
+        dag_cost' = cost_sat_add(dag_cost, get_int(snap.node_op_cost, n_idx, 0));
+        has_wipe' = has_wipe || extracted_node_is_wipe(ext_nd);
+        stop' = t0;
+      };
+    };
+  };
+  if !ex_err_is_ok(mat.err) { ExtractResult(dag: extracted_dag_empty(), err: mat.err) } else {
+    root_ext = get_int(mat.c2e, snap.root_dense, 0);
+    r_id = if root_ext < 0 then 0 else root_ext;
+    dag = ExtractedDag(
+      nodes: mat.nodes,
+      source_classes: mat.src_cls,
+      root: r_id,
+      total_tree_cost: get_int(mat.ext_tc, r_id, 0),
+      total_dag_cost: mat.dag_cost,
+      root_is_secret: snap.root_is_secret,
+      contains_wipe: mat.has_wipe,
+    );
+    verr = verify_extracted_dag_acyclic(dag);
+    if !ex_err_is_ok(verr) { ExtractResult(dag: extracted_dag_empty(), err: verr) } else {
+      ExtractResult(dag:, err: ex_err_ok())
+    }
+  }
+}
+
+/// Extracts a minimum-tree-cost strictly acyclic `ExtractedDag` for [root] in $O((V + E) \log V)$ time.
+///
+/// ## Params
+/// - [eg]: clean `EGraph`.
+/// - [root]: target root `EClassId`.
+/// - [model]: active `DefaultCostModel`.
+/// - [config]: extraction limits (`ExtractConfig`).
+///
+/// ## Returns
+/// `ExtractResult` with `err.tag == 0` on success.
+extract_acyclic(eg: EGraph, root: int, model: DefaultCostModel, config: ExtractConfig) -> ExtractResult {
+  sres = build_snapshot(eg, root, model, config);
+  if !ex_err_is_ok(sres.err) { ExtractResult(dag: extracted_dag_empty(), err: sres.err) } else {
+    snap = sres.snap;
+    sol = run_knuth_dijkstra(snap, model);
+    root_settled = sol.settled[snap.root_dense] else #outOfBounds -> false;
+    if !root_settled {
+      root_cid = get_int(snap.live_classes, snap.root_dense, root);
+      ExtractResult(dag: extracted_dag_empty(), err: ex_err_no_acyclic(root_cid))
+    } else { materialize_dag(snap, sol.best_node, model, config) }
+  }
+}

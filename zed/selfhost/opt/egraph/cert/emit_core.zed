@@ -1,0 +1,438 @@
+//! Certificate emitter state and its step-arena primitives (`R7-02a/egraph-cert`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/emit.rs (`CertEmitter` and leaf methods `new`, `term_of`,
+//! `cached_term`, `intern`, `push_step`, `chain_steps`, `ensure_final_endpoint`, `emit_node_path_memo`,
+//! `finish`) in pure `SyntaxMode::DotAssign` Zed. Edge proving lives in `opt.egraph.cert.emit_edges`, so this
+//! module stays free of witness planning and import cycles.
+//!
+//! Every mutating method takes the emitter by value and returns it first. A Rust `Option<u32>` step id is
+//! encoded as `-1` for `None`; a Rust `Option<CertTermId>` cache slot is `-1` for `None`. The `*_into`
+//! helpers take the incoming error and do nothing once it is set, which reproduces Rust's `?` chains in
+//! straight-line code. All primitives are $O(1)$ amortized except [em_chain_steps] ($O(k)$ in its input).
+//!
+//! Invariants: every step and term push checks its cap first and fails with `LimitExceeded` instead of
+//! growing past it; reflexive steps are dropped from chains; the chain helpers do nothing once an error is
+//! set; the final certificate carries a BLAKE3 digest over its canonical fields. Complexity: $O(1)$ amortized
+//! per step or term, $O(k)$ for a chain of $k$ steps.
+
+import opt.egraph.cert.convert.{CertTermBuilder, ctb_intern, ctb_new, ctb_terms, materialize_raw_node};
+
+import opt.egraph.cert.convert_witness.{extract_secret_annotations};
+
+import opt.egraph.cert.lca.{ProofTreeIndex, pti_build, pti_explain_lca};
+
+import opt.egraph.cert.policy.{cert_step_empty, cj_chain, cj_refl, egraph_cert_build};
+
+import opt.egraph.cert.types.{
+  CertEmitConfig,
+  CertEmitError,
+  ce_err_is_ok,
+  ce_err_limit_exceeded,
+  ce_err_not_equivalent,
+  ce_err_ok,
+  ce_err_witness_not_found,
+};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.core_ops.{eg_proof_edges};
+
+import opt.egraph.proof_log.{ProofEdge, ProofStep};
+
+import opt.egraph.rules.{EGraphRewriteRule};
+
+import ds.id.{fill_ints};
+
+import verify.egraph_verify.term.{CertNode};
+
+import verify.egraph_verify.types.{CertJustification, CertStep, EGraphCert, TraceOrderPreservationWitness};
+
+import zir.arr.{get_int};
+
+/// Strictly iterative memoized union-explanation certificate emitter.
+///
+/// ## Fields
+/// - [lca]: proof-tree index over the e-graph's proof forest.
+/// - [edges]: proof edges in id order (`eg.proof_edges()`).
+/// - [rules]: rule catalog (extra rules first, then built-ins).
+/// - [rule_map]: rule id → index into [rules] (built-ins override extras with the same id).
+/// - [builder]: hash-consing certificate term builder.
+/// - [cache]: per-raw-node materialized `CertTermId` (`-1` when absent).
+/// - [edge_step]: per-proof-edge memoized step id (`-1` when not yet proved).
+/// - [steps]: emitted `CertStep` arena.
+/// - [max_steps]: step cap from `CertEmitConfig::max_steps`.
+/// - [active_flags]: `CertLawFlags` bitmask stamped on the certificate.
+/// - [extra_secret_vars]: caller-supplied extra secret `Var` indices.
+/// - [var_sort_ids]: strictly ascending variable ids (first occurrence kept per id).
+/// - [var_sort_vals]: `CertSort` tag per entry of [var_sort_ids].
+struct CertEmitter {
+  lca: ProofTreeIndex,
+  edges: [ProofEdge],
+  rules: [EGraphRewriteRule],
+  rule_map: int ->? int,
+  builder: CertTermBuilder,
+  cache: [int],
+  edge_step: [int],
+  steps: [CertStep],
+  max_steps: int,
+  active_flags: int,
+  extra_secret_vars: [int],
+  var_sort_ids: [int],
+  var_sort_vals: [int],
+}
+
+/// Creates an emitter for [eg] with the given rule catalog and configuration (`CertEmitter::new`).
+///
+/// Variable sorts are stably sorted by id and deduplicated keeping the first entry per id, as Rust's
+/// `sort_by_key` followed by `dedup_by_key` does.
+///
+/// ## Params
+/// - [eg]: clean read-only `EGraph`.
+/// - [rules]: rule catalog.
+/// - [rule_map]: rule id → index into [rules].
+/// - [cfg]: emission configuration.
+///
+/// ## Returns
+/// Fresh emitter with empty caches.
+em_new(eg: EGraph, rules: [EGraphRewriteRule], rule_map: int ->? int, cfg: CertEmitConfig) -> CertEmitter {
+  edges = eg_proof_edges(eg);
+  (ids, vals) = sorted_var_sorts(cfg.var_sort_ids, cfg.var_sort_vals);
+  CertEmitter(
+    lca: pti_build(eg),
+    edges:,
+    rules:,
+    rule_map:,
+    builder: ctb_new(cfg.max_terms),
+    cache: fill_ints(eg.raw_nodes.len, -1),
+    edge_step: fill_ints(edges.len, -1),
+    steps: [],
+    max_steps: cfg.max_steps,
+    active_flags: cfg.active_flags,
+    extra_secret_vars: cfg.extra_secret_vars,
+    var_sort_ids: ids,
+    var_sort_vals: vals,
+  )
+}
+
+/// Stable sort by id with first-occurrence deduplication of parallel `(id, sort)` arrays.
+///
+/// Insertion sort: each new id is placed after every smaller id, and a repeated id is dropped, which equals a
+/// stable sort followed by keeping the first entry of each run. $O(n^2)$ for the handful of configured
+/// variables.
+///
+/// ## Params
+/// - [ids]: variable ids in configuration order.
+/// - [vals]: parallel `CertSort` tags.
+///
+/// ## Returns
+/// Tuple `(ids, vals)` with strictly ascending ids.
+local sorted_var_sorts(ids: [int], vals: [int]) -> ([int], [int]) {
+  res = loop i {
+    initial .out_ids: [int] = [];
+    initial .out_vals: [int] = [];
+    while i < ids.len;
+    id = get_int(ids, i, 0);
+    // Insertion point: the count of kept ids smaller than `id`.
+    pos = loop k {
+      initial .p = 0;
+      while k < out_ids.len;
+      if get_int(out_ids, k, 0) < id {
+        p' = k + 1;
+      };
+    }.p;
+    dup = get_int(out_ids, pos, id - 1) == id;
+    if !dup {
+      out_ids' = insert_at(out_ids, pos, id);
+      out_vals' = insert_at(out_vals, pos, get_int(vals, i, 0));
+    };
+  };
+  (res.out_ids, res.out_vals)
+}
+
+/// Returns [xs] with [val] inserted before position [pos].
+///
+/// ## Params
+/// - [xs]: integer array.
+/// - [pos]: insertion index (`0..=xs.len`).
+/// - [val]: value to insert.
+///
+/// ## Returns
+/// Array one element longer than [xs].
+local insert_at(xs: [int], pos: int, val: int) -> [int] {
+  // Output slot `i` takes the prefix element, the new value, or the shifted suffix element.
+  loop i {
+    initial .out: [int] = [];
+    while i <= xs.len;
+    v = if i < pos then get_int(xs, i, 0) else if i == pos then val else get_int(xs, i - 1, 0);
+    out' = out.push(v);
+  }.out
+}
+
+/// Materializes raw node [nid] into the term builder (`term_of`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [nid]: raw `ENodeId`.
+///
+/// ## Returns
+/// Tuple `(em, tid, err)`.
+///
+/// ## Fails
+/// `EGraph(InvalidNode)` or `LimitExceeded("terms", ..)` from `materialize_raw_node`.
+em_term_of(em: CertEmitter, eg: EGraph, nid: int) -> (CertEmitter, int, CertEmitError) {
+  (b, c, tid, err) = materialize_raw_node(eg, em.builder, em.cache, nid);
+  (em with { builder = b, cache = c }, tid, err)
+}
+
+/// Returns the cached term id of raw node [nid], or `0` when not materialized (`cached_term`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [nid]: raw `ENodeId`.
+///
+/// ## Returns
+/// Cached `CertTermId`, defaulting to `CertTermId(0)` as in Rust.
+em_cached_term(em: CertEmitter, nid: int) -> int {
+  t = get_int(em.cache, nid, -1);
+  if t >= 0 then t else 0
+}
+
+/// Interns [node] into the term builder (`intern`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [node]: certificate node whose children are already interned.
+///
+/// ## Returns
+/// Tuple `(em, tid, err)`.
+///
+/// ## Fails
+/// `LimitExceeded("terms", ..)` when the term cap is reached.
+em_intern(em: CertEmitter, node: CertNode) -> (CertEmitter, int, CertEmitError) {
+  (b, tid, err) = ctb_intern(em.builder, node);
+  (em with { builder = b }, tid, err)
+}
+
+/// Appends one proof step (`push_step`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [lhs]: left term id.
+/// - [rhs]: right term id.
+/// - [just]: justification.
+///
+/// ## Returns
+/// Tuple `(em, step_id, err)`; `step_id` is `-1` on error.
+///
+/// ## Fails
+/// `LimitExceeded { field: "steps", count: len + 1, limit: max_steps }` when the step cap is reached.
+em_push_step(em: CertEmitter, lhs: int, rhs: int, just: CertJustification) -> (
+  CertEmitter,
+  int,
+  CertEmitError,
+) {
+  n = em.steps.len;
+  if n >= em.max_steps { (em, -1, ce_err_limit_exceeded("steps", n + 1, em.max_steps)) } else {
+    (em with { steps = em.steps.push(CertStep(lhs:, rhs:, justification: just)) }, n, ce_err_ok())
+  }
+}
+
+/// Chains [ids] into one step proving `lhs == rhs`, dropping reflexive steps (`chain_steps`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [lhs]: chain left term id.
+/// - [rhs]: chain right term id.
+/// - [ids]: candidate step ids in order.
+///
+/// ## Returns
+/// Tuple `(em, step_id, err)`: `-1` when no non-reflexive step remains, the single remaining step id, or a
+/// new `Chain` step over all remaining ids.
+///
+/// ## Fails
+/// `LimitExceeded("steps", ..)` when the `Chain` step cannot be pushed.
+em_chain_steps(em: CertEmitter, lhs: int, rhs: int, ids: [int]) -> (CertEmitter, int, CertEmitError) {
+  // Keep only steps whose endpoints differ.
+  kept = loop i {
+    initial .out: [int] = [];
+    while i < ids.len;
+    sid = get_int(ids, i, 0);
+    s = em.steps[sid] else #outOfBounds -> cert_step_empty();
+    if s.lhs != s.rhs {
+      out' = out.push(sid);
+    };
+  }.out;
+  if kept.len == 0 { (em, -1, ce_err_ok()) } else if kept.len == 1 {
+    (em, get_int(kept, 0, -1), ce_err_ok())
+  } else { em_push_step(em, lhs, rhs, cj_chain(kept)) }
+}
+
+/// Makes the final step prove `(init_tid, fin_tid)`, or clears all steps when they are equal
+/// (`ensure_final_endpoint`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [init_tid]: certificate initial root.
+/// - [fin_tid]: certificate final root.
+/// - [root_step]: step proving the root equality, or `-1`.
+///
+/// ## Returns
+/// Tuple `(em, err)`.
+///
+/// ## Fails
+/// - `NotEquivalent` when the roots differ and [root_step] is `-1`.
+/// - `LimitExceeded("steps", ..)` while appending the closing `Reflexivity`/`Chain` pair.
+em_ensure_final_endpoint(em: CertEmitter, init_tid: int, fin_tid: int, root_step: int) -> (
+  CertEmitter,
+  CertEmitError,
+) {
+  if init_tid == fin_tid { (em with { steps = [] }, ce_err_ok()) } else if root_step < 0 {
+    (em, ce_err_not_equivalent())
+  } else if root_step + 1 == em.steps.len { (em, ce_err_ok()) } else {
+    // Re-anchor the root step at the end of the arena with a trailing reflexive link.
+    (em1, refl, e1) = em_push_step(em, fin_tid, fin_tid, cj_refl());
+    if !ce_err_is_ok(e1) { (em1, e1) } else {
+      (em2, _sid, e2) = em_push_step(em1, init_tid, fin_tid, cj_chain([root_step, refl]));
+      (em2, e2)
+    }
+  }
+}
+
+/// Proves `term_of(src) == term_of(dst)` from already-proved edges only (`emit_node_path_memo`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [src]: source raw node.
+/// - [dst]: target raw node.
+///
+/// ## Returns
+/// Tuple `(em, step_id, err)`; `-1` when the terms already coincide.
+///
+/// ## Fails
+/// - `NotEquivalent` when [src] and [dst] are in different proof trees.
+/// - `WitnessNotFound { edge_id }` for a path edge without a memoized step.
+em_node_path_memo(em: CertEmitter, eg: EGraph, src: int, dst: int) -> (CertEmitter, int, CertEmitError) {
+  (em1, s_tid, e1) = em_term_of(em, eg, src);
+  (em2, d_tid, e2) = if ce_err_is_ok(e1) then em_term_of(em1, eg, dst) else (em1, 0, e1);
+  if !ce_err_is_ok(e2) { (em2, -1, e2) } else if s_tid == d_tid { (em2, -1, ce_err_ok()) } else {
+    path = pti_explain_lca(em2.lca, src, dst);
+    // Every path edge must already carry a memoized step.
+    res = loop i {
+      initial .sids: [int] = [];
+      initial .err = ce_err_ok();
+      while ce_err_is_ok(err) && i < path.steps.len;
+      ps = path.steps[i] else #outOfBounds -> ProofStep(edge_id: 0, forward: true);
+      sid = get_int(em2.edge_step, ps.edge_id, -1);
+      if sid < 0 {
+        err' = ce_err_witness_not_found(ps.edge_id);
+      } else {
+        sids' = sids.push(sid);
+      };
+    };
+    if !path.found { (em2, -1, ce_err_not_equivalent()) } else if !ce_err_is_ok(res.err) {
+      (em2, -1, res.err)
+    } else { em_chain_steps(em2, s_tid, d_tid, res.sids) }
+  }
+}
+
+/// Appends the memoized path step `src -> dst` to [chain] when one is needed; no-op after an error.
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [src]: source raw node.
+/// - [dst]: target raw node.
+/// - [chain]: step ids collected so far.
+/// - [err]: incoming error (`tag == 0` to proceed).
+///
+/// ## Returns
+/// Tuple `(em, chain, err)`.
+em_memo_into(em: CertEmitter, eg: EGraph, src: int, dst: int, chain: [int], err: CertEmitError) -> (
+  CertEmitter,
+  [int],
+  CertEmitError,
+) {
+  if !ce_err_is_ok(err) { (em, chain, err) } else {
+    (em1, sid, e1) = em_node_path_memo(em, eg, src, dst);
+    (em1, if sid >= 0 then chain.push(sid) else chain, e1)
+  }
+}
+
+/// Pushes step `lhs -> rhs` and appends it to [chain] when the terms differ; no-op after an error.
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [lhs]: left term id.
+/// - [rhs]: right term id.
+/// - [just]: justification.
+/// - [chain]: step ids collected so far.
+/// - [err]: incoming error (`tag == 0` to proceed).
+///
+/// ## Returns
+/// Tuple `(em, chain, err)`.
+em_step_into(
+  em: CertEmitter,
+  lhs: int,
+  rhs: int,
+  just: CertJustification,
+  chain: [int],
+  err: CertEmitError,
+) -> (CertEmitter, [int], CertEmitError) {
+  if !ce_err_is_ok(err) || lhs == rhs { (em, chain, err) } else {
+    (em1, sid, e1) = em_push_step(em, lhs, rhs, just);
+    (em1, chain.push(sid), e1)
+  }
+}
+
+/// Builds the final digest-stamped certificate (`finish`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [initial_root]: initial root term id.
+/// - [final_root]: final root term id.
+/// - [has_trace]: whether [trace] is attached.
+/// - [trace]: trace-order preservation witness (ignored unless [has_trace]).
+///
+/// ## Returns
+/// Certificate with secrets, active flags, trace witness, and variable sorts attached.
+em_finish(
+  em: CertEmitter,
+  eg: EGraph,
+  initial_root: int,
+  final_root: int,
+  has_trace: bool,
+  trace: TraceOrderPreservationWitness,
+) -> EGraphCert {
+  terms = ctb_terms(em.builder);
+  (secret_vars, secret_roots) = extract_secret_annotations(eg, em.cache, terms, em.extra_secret_vars);
+  egraph_cert_build(
+    terms,
+    initial_root,
+    final_root,
+    secret_vars,
+    secret_roots,
+    em.active_flags,
+    em.steps,
+    has_trace,
+    trace,
+    em.var_sort_ids,
+    em.var_sort_vals,
+  )
+}
+
+/// Orients [edge] along a plan direction, returning `(e_src, e_dst, src_tid, dst_tid)`.
+///
+/// ## Params
+/// - [edge]: proof edge.
+/// - [forward]: `true` when the plan rewrites `edge.lhs` into `edge.rhs`.
+/// - [l_tid]: term id of `edge.lhs`.
+/// - [r_tid]: term id of `edge.rhs`.
+///
+/// ## Returns
+/// Source/target raw nodes and their term ids in plan direction.
+orient_edge(edge: ProofEdge, forward: bool, l_tid: int, r_tid: int) -> (int, int, int, int) {
+  if forward then (edge.lhs, edge.rhs, l_tid, r_tid) else (edge.rhs, edge.lhs, r_tid, l_tid)
+}

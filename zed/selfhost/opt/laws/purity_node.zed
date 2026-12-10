@@ -1,0 +1,478 @@
+//! Per-node purity and totality classifiers for `laws/purity_cache.zed`.
+//!
+//! Mirrors: crates/zed-opt/src/laws/purity_cache.rs (`node_pure_total_with_table`,
+//! `prim_pure_total_with_table`, `outputs_pure`, and `for_each_outer_lambda_body`) over all 109 live
+//! `zir.ir_ops.PrimOp` variants (including cast and string ops).
+//!
+//! ## Invariants
+//! - `#returnNode` is always pure and total.
+//! - Any other node is pure and total iff every output edge carries `#pure` and its opcode qualifies.
+//! - Out-of-range node or region identifiers conservatively return `false`.
+
+import intern.interner.{SymId};
+
+import opt.laws.op_mask.{
+  decode_join3_flags,
+  default_else_arm,
+  default_remap_info,
+  edge_fact_of,
+  else_arms_arr,
+  node_inputs_arr,
+  node_outputs_arr,
+  policy_assert_empty,
+  region_slice_arr,
+};
+
+import verify.domain_fact_problems.{proved_nonzero_int_value};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.hash.util.{default_node};
+
+import zir.intrinsics.{IntrinsicId};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Returns the body `RegionId` when [val] is produced by a `#lambda` node, or `-1`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [value_producer]: Dense `ValueId -> NodeId` table.
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// Lambda body `RegionId` or `-1`.
+lambda_body_of_raw(m: ZirModule, value_producer: [int], val: int) -> int {
+  prod = get_int(value_producer, val, -1);
+  if prod < 0 || prod >= m.nodes.len { -1 } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    match nd.kind { #lambda(body, _, _) -> body, _ -> -1 }
+  }
+}
+
+/// Extracts an `i64`-range integer constant from [vid], or `#none`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [value_const]: Dense `ValueId -> ConstId` table.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(n)` when [vid] is `#constVal(#int(n))` fitting in signed 64-bit integer bounds.
+const_i64_raw(m: ZirModule, value_const: [int], vid: int) -> #none | #some(int) {
+  cid = get_int(value_const, vid, -1);
+  if cid < 0 || cid >= m.consts.len { #none } else {
+    match m.consts[cid] else #outOfBounds -> #unit {
+      #int(v) -> if int_fits_i64(v) then #some(v) else #none,
+      _ -> #none,
+    }
+  }
+}
+
+/// Returns the static failure-atom `SymId` if [vid] is produced by `#constVal(#atom)` or `#atomWrap`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [value_producer]: Dense `ValueId -> NodeId` table.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(SymId)` or `#none`.
+static_failure_atom_raw(m: ZirModule, value_producer: [int], vid: int) -> #none | #some(SymId) {
+  prod = get_int(value_producer, vid, -1);
+  if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    match nd.kind {
+      #constVal(cid) -> if cid >= 0 && cid < m.consts.len {
+        match m.consts[cid] else #outOfBounds -> #unit { #atom(sym) -> #some(sym), _ -> #none }
+      } else { #none },
+      #prim(#atomWrap(sym)) -> #some(sym),
+      _ -> #none,
+    }
+  }
+}
+
+/// Returns `true` iff every output edge of [nid] in [m] carries `#pure` purity.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `true` iff every output edge exists and has `purity is #pure`.
+local outputs_pure(m: ZirModule, nid: int) -> bool {
+  outs = node_outputs_arr(m, nid);
+  loop i {
+    initial .ok = true;
+    while i < outs.len && ok;
+    vid = get_int(outs, i, -1);
+    if vid < 0 || vid >= m.edge_facts.len || !(edge_fact_of(m, vid).purity is #pure) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Collects body `RegionId`s of outer closure operands consumed by remap/sort node [nid].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [value_producer]: Dense `ValueId -> NodeId` table.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Array of lambda body `RegionId`s referenced as closure arguments.
+outer_lambda_bodies(m: ZirModule, value_producer: [int], nid: int) -> [int] = if nid < 0
+  || nid >= m.nodes.len { [] } else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind {
+    #prim(op) -> {
+      ins = node_inputs_arr(m, nid);
+      args: [int] = match op {
+        #reindex -> if ins.len > 1 then ins.slice(1, ins.len) else [],
+        #group -> if ins.len > 1 then ins.slice(1, ins.len) else [],
+        #discard -> if ins.len > 1 then ins.slice(1, ins.len) else [],
+        #classes -> if ins.len > 1 then ins.slice(1, ins.len) else [],
+        #seqSort -> if ins.len > 2 then ins.slice(2, 3) else [],
+        _ -> [],
+      };
+      loop i {
+        initial .out: [int] = [];
+        while i < args.len;
+        b = lambda_body_of_raw(m, value_producer, get_int(args, i, -1));
+        if b >= 0 {
+          out' = out.push(b);
+        };
+      }.out
+    },
+    _ -> [],
+  }
+};
+
+/// Exhaustive static purity category for live `PrimOp` variants.
+local type PrimPurityClass = #pureTotal | #impureFailable | #divMod | #hofRemap | #join3 | #seqSort;
+
+/// Upper half of live `PrimOp` variants delegated by [classify_prim_purity] to stay under 80 LOC per fn.
+local type PrimOpUpper = #setMake
+  | #setInsert
+  | #setRemove
+  | #setContains
+  | #setLen
+  | #setUnion
+  | #setInter
+  | #setDiff
+  | #bytesMake
+  | #bytesLen
+  | #bytesGet
+  | #bytesSlice
+  | #bytesConcat
+  | #rangeMake(bool)
+  | #rangeMakeOpen
+  | #rangeLen
+  | #rangeGet
+  | #rangeContains
+  | #rangeSlice
+  | #reindex
+  | #group
+  | #discard
+  | #mapInverse
+  | #mapImage
+  | #classes
+  | #seqMake
+  | #seqConcat
+  | #seqSlice
+  | #seqSliceByKey
+  | #seqSort
+  | #seqChunkBy
+  | #seqRangeSummary
+  | #seqOrderedValues
+  | #prefixScan
+  | #join3
+  | #joinDiff
+  | #joinNWay
+  | #boxAllocZeroed
+  | #writeHoleSlot
+  | #targetHasIntrinsic(IntrinsicId)
+  | #strFromCodepoint
+  | #strCharAt
+  | #strSlice
+  | #strByteAt
+  | #strLen
+  | #strByteLen
+  | #strBytes
+  | #strFromBytes
+  | #castToInt
+  | #castToF64
+  | #castToF32
+  | #castToStr
+  | #castF32ToStr
+  | #strCodepoints
+  | #strSplit
+  | #strLower
+  | #strUpper
+  | #strTrim;
+
+/// Exhaustively classifies the upper 58 `PrimOp` variants with zero wildcard arms.
+local classify_prim_upper(op: PrimOpUpper) -> PrimPurityClass = match op {
+  #setMake -> #pureTotal,
+  #setInsert -> #pureTotal,
+  #setRemove -> #pureTotal,
+  #setContains -> #pureTotal,
+  #setLen -> #pureTotal,
+  #setUnion -> #pureTotal,
+  #setInter -> #pureTotal,
+  #setDiff -> #pureTotal,
+  #bytesMake -> #impureFailable,
+  #bytesLen -> #pureTotal,
+  #bytesGet -> #impureFailable,
+  #bytesSlice -> #impureFailable,
+  #bytesConcat -> #pureTotal,
+  #rangeMake(_) -> #pureTotal,
+  #rangeMakeOpen -> #pureTotal,
+  #rangeLen -> #pureTotal,
+  #rangeGet -> #impureFailable,
+  #rangeContains -> #pureTotal,
+  #rangeSlice -> #impureFailable,
+  #reindex -> #hofRemap,
+  #group -> #hofRemap,
+  #discard -> #hofRemap,
+  #mapInverse -> #impureFailable,
+  #mapImage -> #pureTotal,
+  #classes -> #hofRemap,
+  #seqMake -> #pureTotal,
+  #seqConcat -> #pureTotal,
+  #seqSlice -> #impureFailable,
+  #seqSliceByKey -> #impureFailable,
+  #seqSort -> #seqSort,
+  #seqChunkBy -> #impureFailable,
+  #seqRangeSummary -> #impureFailable,
+  #seqOrderedValues -> #pureTotal,
+  #prefixScan -> #impureFailable,
+  #join3 -> #join3,
+  #joinDiff -> #impureFailable,
+  #joinNWay -> #impureFailable,
+  #boxAllocZeroed -> #impureFailable,
+  #writeHoleSlot -> #impureFailable,
+  #targetHasIntrinsic(_) -> #pureTotal,
+  #strFromCodepoint -> #impureFailable,
+  #strCharAt -> #impureFailable,
+  #strSlice -> #pureTotal,
+  #strByteAt -> #impureFailable,
+  #strLen -> #pureTotal,
+  #strByteLen -> #pureTotal,
+  #strBytes -> #pureTotal,
+  #strFromBytes -> #impureFailable,
+  #castToInt -> #impureFailable,
+  #castToF64 -> #pureTotal,
+  #castToF32 -> #pureTotal,
+  #castToStr -> #pureTotal,
+  #castF32ToStr -> #pureTotal,
+  #strCodepoints -> #pureTotal,
+  #strSplit -> #pureTotal,
+  #strLower -> #pureTotal,
+  #strUpper -> #pureTotal,
+  #strTrim -> #pureTotal,
+};
+
+/// Exhaustively classifies all 108 live `PrimOp` variants (lower 50 inline, upper 58 via
+/// [classify_prim_upper]).
+local classify_prim_purity(op: PrimOp) -> PrimPurityClass = match op {
+  #add -> #pureTotal,
+  #sub -> #pureTotal,
+  #mul -> #pureTotal,
+  #div -> #divMod,
+  #mod -> #divMod,
+  #neg -> #pureTotal,
+  #abs -> #pureTotal,
+  #pow -> #impureFailable,
+  #eq -> #pureTotal,
+  #ne -> #pureTotal,
+  #lt -> #pureTotal,
+  #le -> #pureTotal,
+  #gt -> #pureTotal,
+  #ge -> #pureTotal,
+  #and -> #pureTotal,
+  #or -> #pureTotal,
+  #not -> #pureTotal,
+  #xor -> #pureTotal,
+  #bitAnd -> #pureTotal,
+  #bitOr -> #pureTotal,
+  #bitXor -> #pureTotal,
+  #bitNot -> #pureTotal,
+  #shl -> #impureFailable,
+  #shr -> #impureFailable,
+  #tupleMake -> #pureTotal,
+  #tupleGet(_) -> #pureTotal,
+  #arrayMake -> #pureTotal,
+  #arrayGet -> #impureFailable,
+  #arrayLen -> #pureTotal,
+  #arraySlice -> #impureFailable,
+  #atomWrap(_) -> #pureTotal,
+  #atomTag -> #pureTotal,
+  #atomPayload -> #pureTotal,
+  #atomIs(_) -> #pureTotal,
+  #isAnyAtom -> #pureTotal,
+  #recordMake -> #pureTotal,
+  #recordGet(_) -> #pureTotal,
+  #recordWith(_) -> #pureTotal,
+  #arrayPush -> #pureTotal,
+  #arrayPop -> #impureFailable,
+  #arraySet -> #impureFailable,
+  #arrayConcat -> #pureTotal,
+  #mapMake -> #pureTotal,
+  #mapGet -> #impureFailable,
+  #mapSet -> #pureTotal,
+  #mapRemove -> #pureTotal,
+  #mapLen -> #pureTotal,
+  #mapContains -> #pureTotal,
+  #mapKeys -> #pureTotal,
+  #mapValues -> #pureTotal,
+  hi -> classify_prim_upper(hi),
+};
+
+/// Checks whether closure arguments at `ins[1..]` are all lambdas satisfying [table].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [value_producer]: Dense `ValueId -> NodeId` table.
+/// - [ins]: Node input `ValueId` list.
+/// - [table]: `RegionId -> bool` property table.
+///
+/// ## Returns
+/// `true` iff every argument from index `1` onward is a lambda whose body satisfies [table].
+remap_closures_satisfy(m: ZirModule, value_producer: [int], ins: [int], table: [bool]) -> bool = loop i {
+  initial .ok = true;
+  while i + 1 < ins.len && ok;
+  b = lambda_body_of_raw(m, value_producer, get_int(ins, i + 1, -1));
+  if b < 0 || !get_bool(table, b, false) {
+    ok' = false;
+  };
+}.ok;
+
+/// Checks whether primitive [op] on [nid] is pure and total given [region_pure].
+local prim_pure_total_with_table(
+  m: ZirModule,
+  value_producer: [int],
+  value_const: [int],
+  remap_by_node: [int],
+  nid: int,
+  op: PrimOp,
+  region_pure: [bool],
+) -> bool = match classify_prim_purity(op) {
+  #pureTotal -> true,
+  #impureFailable -> false,
+  #divMod -> {
+    ins = node_inputs_arr(m, nid);
+    ins.len >= 2 && !(proved_nonzero_int_value(m, get_int(ins, 1, -1)) is #none)
+  },
+  #hofRemap -> {
+    ridx = get_int(remap_by_node, nid, -1);
+    info = m.remaps[ridx] else #outOfBounds -> default_remap_info();
+    ridx >= 0
+      && ridx < m.remaps.len
+      && !info.may_collide
+      && remap_closures_satisfy(m, value_producer, node_inputs_arr(m, nid), region_pure)
+  },
+  #join3 -> {
+    ins = node_inputs_arr(m, nid);
+    if ins.len >= 3 {
+      match const_i64_raw(m, value_const, get_int(ins, 2, -1)) {
+        #none -> false,
+        #some(raw) -> {
+          f = decode_join3_flags(raw);
+          f.lp != policy_assert_empty()
+            && f.bp != policy_assert_empty()
+            && f.rp != policy_assert_empty()
+            && !f.has_handlers
+        },
+      }
+    } else { false }
+  },
+  #seqSort -> {
+    ins = node_inputs_arr(m, nid);
+    ins.len <= 2
+      || {
+        b = lambda_body_of_raw(m, value_producer, get_int(ins, 2, -1));
+        b >= 0 && get_bool(region_pure, b, false)
+      }
+  },
+};
+
+/// Checks whether every region in [rids] has `table[r] == true`.
+///
+/// ## Params
+/// - [rids]: Region ID list.
+/// - [table]: `RegionId -> bool` property table.
+///
+/// ## Returns
+/// `true` iff all entries hold.
+all_regions_true(rids: [int], table: [bool]) -> bool = loop i {
+  initial .ok = true;
+  while i < rids.len && ok;
+  if !get_bool(table, get_int(rids, i, -1), false) {
+    ok' = false;
+  };
+}.ok;
+
+/// Checks single-node purity in `O(deg(nid))` using memoized [region_pure].
+///
+/// Mirrors `purity_cache.rs::node_pure_total_with_table`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [value_producer]: Dense `ValueId -> NodeId` table.
+/// - [value_const]: Dense `ValueId -> ConstId` table.
+/// - [remap_by_node]: Dense `NodeId -> remap index` table.
+/// - [nid]: Target `NodeId`.
+/// - [region_pure]: Memoized `RegionId -> bool` purity table.
+///
+/// ## Returns
+/// `true` iff [nid] is pure and total.
+node_pure_total_with_table(
+  m: ZirModule,
+  value_producer: [int],
+  value_const: [int],
+  remap_by_node: [int],
+  nid: int,
+  region_pure: [bool],
+) -> bool = if nid < 0 || nid >= m.nodes.len { false } else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  if nd.kind is #returnNode { true } else if !outputs_pure(m, nid) { false } else {
+    match nd.kind {
+      #returnNode -> true,
+      #constVal(_) -> true,
+      #loadParam(_) -> true,
+      #lambda(body, _, _) -> get_bool(region_pure, body, false),
+      #gamma(brs) -> all_regions_true(region_slice_arr(m, brs), region_pure),
+      #parBool(_, _, brs) -> all_regions_true(region_slice_arr(m, brs), region_pure),
+      #parFork(_, _, _, brs) -> all_regions_true(region_slice_arr(m, brs), region_pure),
+      #dagSchedule(_, chunks, _) -> all_regions_true(region_slice_arr(m, chunks), region_pure),
+      #elseHandle(body, arms_sp, def_arm) -> {
+        arms = else_arms_arr(m, arms_sp);
+        arms_ok = loop i {
+          initial .ok = get_bool(region_pure, body, false);
+          while i < arms.len && ok;
+          arm = arms[i] else #outOfBounds -> default_else_arm();
+          if !get_bool(region_pure, arm.handler, false) {
+            ok' = false;
+          };
+        }.ok;
+        def_ok = match def_arm { #none -> true, #some(d) -> get_bool(region_pure, d, false) };
+        arms_ok && def_ok
+      },
+      #prim(op) -> prim_pure_total_with_table(
+        m,
+        value_producer,
+        value_const,
+        remap_by_node,
+        nid,
+        op,
+        region_pure,
+      ),
+      _ -> false,
+    }
+  }
+};

@@ -1,0 +1,153 @@
+//! Data model for `@foreign` import declarations, placement, marshaling ops, and FP control-word isolation.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call/plan_types.rs
+
+import codegen.c_abi.classify_targets.{CallAbiPlan};
+
+import codegen.c_abi.target.{CAbiTarget};
+
+import codegen.c_abi.types.{CFnPtrSig};
+
+import hash.digest.{Digest};
+
+/// Execution placement of a `@foreign` call (`design/05-06 §§1.1, 6, 7`).
+type ForeignExecutionModel = #callerThread | #dedicatedThread(Utf8String) | #mainThread | #isolatedChild;
+
+/// Stable discriminant tag (`1..=4`) for [ForeignExecutionModel].
+foreign_exec_tag(e: ForeignExecutionModel) -> int = match e {
+  #callerThread -> 1,
+  #dedicatedThread(_) -> 2,
+  #mainThread -> 3,
+  #isolatedChild -> 4,
+};
+
+/// Per-parameter ownership and marshaling specification at a `@foreign` boundary.
+type ForeignParamMarshaling = #byValue
+  | #borrowedPtr(int, bool)
+  | #consumesHandle(#none | #some(int), bool)
+  | #heldByParam(int, int)
+  | #dropsHeld
+  | #transferArena(Utf8String)
+  | #notPassedDuringStop;
+
+/// Returns `true` iff [pm] transfers or pins a foreign handle/resource.
+param_marshaling_involves_handle(pm: ForeignParamMarshaling) -> bool = match pm {
+  #consumesHandle(_, _) -> true,
+  #heldByParam(_, _) -> true,
+  #dropsHeld -> true,
+  #transferArena(_) -> true,
+  _ -> false,
+};
+
+/// Stable discriminant tag (`1..=7`) for [ForeignParamMarshaling].
+param_marshaling_tag(pm: ForeignParamMarshaling) -> int = match pm {
+  #byValue -> 1,
+  #borrowedPtr(_, _) -> 2,
+  #consumesHandle(_, _) -> 3,
+  #heldByParam(_, _) -> 4,
+  #dropsHeld -> 5,
+  #transferArena(_) -> 6,
+  #notPassedDuringStop -> 7,
+};
+
+/// Owned handle return lifecycle metadata (`with release(fn)` or `with mustConsume(by:)`).
+struct OwnedHandleReturn {
+  release_fn: #none | #some(Utf8String),
+  must_consume_by: [Utf8String],
+  on_abort: #none | #some(Utf8String),
+  keeps_param_indices: [int],
+  required_align: int,
+}
+
+/// Return-value marshaling specification at a `@foreign` boundary.
+type ForeignReturnMarshaling = #plainValue
+  | #ownedHandle(OwnedHandleReturn)
+  | #fallibleStatus([int], Utf8String)
+  | #handedBackFromArg(int);
+
+/// Returns `true` iff [rm] crosses a handle ownership boundary.
+return_marshaling_involves_handle(rm: ForeignReturnMarshaling) -> bool = match rm {
+  #ownedHandle(_) -> true,
+  #handedBackFromArg(_) -> true,
+  _ -> false,
+};
+
+/// Stable discriminant tag (`1..=4`) for [ForeignReturnMarshaling].
+return_marshaling_tag(rm: ForeignReturnMarshaling) -> int = match rm {
+  #plainValue -> 1,
+  #ownedHandle(_) -> 2,
+  #fallibleStatus(_, _) -> 3,
+  #handedBackFromArg(_) -> 4,
+};
+
+/// Complete `@foreign("library", "symbol")` import declaration.
+struct ForeignImportDecl {
+  library: Utf8String,
+  symbol: Utf8String,
+  sig: CFnPtrSig,
+  execution: ForeignExecutionModel,
+  commutes_all: bool,
+  param_marshaling: [ForeignParamMarshaling],
+  return_marshaling: ForeignReturnMarshaling,
+  includes_lost_atom: bool,
+  requires_fp_isolation: bool,
+}
+
+/// Target hardware floating-point control register saved/restored across FFI (`design/05-06 §8(3)`).
+type FpControlReg = #mxcsr | #fpcr | #fcsr | #fpscr | #canonicalNone;
+
+/// Maps a [CAbiTarget] to its target FP control register.
+fp_control_reg_for_target(target: CAbiTarget) -> FpControlReg = match target {
+  #sysVAmd64 -> #mxcsr,
+  #win64 -> #mxcsr,
+  #aarch64Aapcs64 -> #fpcr,
+  #rv32Im -> #fcsr,
+  #cortexM -> #fpscr,
+  #wasm32 -> #canonicalNone,
+};
+
+/// Stable discriminant tag (`1..=5`) for [FpControlReg].
+fp_control_reg_tag(reg: FpControlReg) -> int = match reg {
+  #mxcsr -> 1,
+  #fpcr -> 2,
+  #fcsr -> 3,
+  #fpscr -> 4,
+  #canonicalNone -> 5,
+};
+
+/// Concrete call dispatch mechanism emitted in the lowered trampoline plan.
+type CallDispatchKind = #directNativeCall
+  | #dedicatedThreadDispatch(Utf8String)
+  | #mainThreadDispatch
+  | #isolatedChildRpc;
+
+/// Prologue operation emitted before invoking the foreign C symbol.
+type CallPrologueOp = #checkPtrAligned(int, int, bool)
+  | #validateLiveHandle(int, bool)
+  | #pinHeldBuffer(int, int, int)
+  | #transferToForeignArena(int, Utf8String)
+  | #saveZedFpEnv(FpControlReg);
+
+/// Epilogue operation emitted immediately after the foreign C symbol returns.
+type CallEpilogueOp = #restoreZedFpEnv(FpControlReg)
+  | #commitConsumeHandle(int, #none | #some(int), bool)
+  | #dropHeldForHolder(int)
+  | #registerReturnedHandle(OwnedHandleReturn)
+  | #mapFallibleReturnStatus([int], Utf8String)
+  | #handBackHeldBuffer(int)
+  | #propagateLostAtom;
+
+/// Verified lowering plan for a `@foreign` import call.
+struct ForeignCallLoweringPlan {
+  library: Utf8String,
+  symbol: Utf8String,
+  abi: CallAbiPlan,
+  abi_digest: Digest,
+  dispatch: CallDispatchKind,
+  commutes_all: bool,
+  includes_lost_atom: bool,
+  fp_isolation_reg: #none | #some(FpControlReg),
+  prologue: [CallPrologueOp],
+  epilogue: [CallEpilogueOp],
+  plan_digest: Digest,
+}

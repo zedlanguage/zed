@@ -1,0 +1,147 @@
+//! Target-parameterized C ABI parameter and return value passing classification.
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi/classify.rs
+
+import codegen.c_abi.classify_sysv.{
+  classes_has_memory,
+  classify_sysv_eightbytes,
+  is_sysv_x87_return,
+  is_wasm_single_scalar_agg,
+};
+
+import codegen.c_abi.classify_targets.{
+  CallAbiPlan,
+  ParamAbiPlan,
+  ReturnPassing,
+  classify_param,
+  is_aggregate,
+  reg_allocator_new,
+  repeat_reg_class,
+};
+
+import codegen.c_abi.error.{CLayoutError};
+
+import codegen.c_abi.layout.{LayoutCache, layout_cache_solve_type};
+
+import codegen.c_abi.target.{align_up_checked};
+
+import codegen.c_abi.types.{CFnPtrSig, CType, CTypeArena, CTypeId, TypeLayout, c_type_arena_get};
+
+/// Classifies AArch64 AAPCS64 return value passing.
+local classify_aapcs64_return(ty_opt: CType | #none, lay: TypeLayout) -> ReturnPassing {
+  is_ld = match ty_opt { #prim(#longDouble) -> true, _ -> false };
+  if is_ld { #directRegs([#sse]) } else {
+    match lay.hfa {
+      #some(hfa) -> #directRegs(repeat_reg_class(#sse, hfa.count)),
+      #none -> if lay.size <= 16 {
+        regs = if lay.size <= 8 then 1 else 2;
+        #directRegs(repeat_reg_class(#integer, regs))
+      } else { #indirectSret(false) },
+    }
+  }
+}
+
+/// Classifies Win64 LLP64 return value passing.
+local classify_win64_return(ty_opt: CType | #none, is_agg: bool, lay: TypeLayout) -> ReturnPassing {
+  is_fp = !is_agg
+    && match ty_opt { #prim(#f32) -> true, #prim(#f64) -> true, #prim(#longDouble) -> true, _ -> false };
+  pow2_sz = lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8;
+  if is_fp { #directRegs([#sse]) } else if pow2_sz { #directRegs([#integer]) } else { #indirectSret(true) }
+}
+
+/// Classifies ILP32 (RV32IM / Cortex-M) return value passing.
+local classify_ilp32_return(is_agg: bool, size: int, agg_fits_two_regs: bool) -> ReturnPassing {
+  fits = if agg_fits_two_regs then size <= 8 else size <= 4 || !is_agg && size <= 8;
+  if fits {
+    regs = if size <= 4 then 1 else 2;
+    #directRegs(repeat_reg_class(#integer, regs))
+  } else { #indirectSret(true) }
+}
+
+/// Classifies return value passing for [ret_id], returning `(updated_cache, ret_passing)`.
+local classify_return(arena: CTypeArena, cache: LayoutCache, ret_id: CTypeId) -> #ok(
+  (LayoutCache, ReturnPassing),
+)
+  | #err(CLayoutError) {
+  is_void = match c_type_arena_get(arena, ret_id) { #prim(#void) -> true, _ -> false };
+  if is_void { #ok((cache, #void)) } else {
+    match layout_cache_solve_type(cache, arena, ret_id) {
+      #err(e) -> #err(e),
+      #ok((c1, lay)) -> if lay.is_zero_sized { #ok((c1, #void)) } else {
+        ty_opt = c_type_arena_get(arena, ret_id);
+        is_agg = is_aggregate(ty_opt);
+        ret = match c1.spec.target {
+          #sysVAmd64 -> if is_sysv_x87_return(arena, c1, ret_id, lay) { #x87St0 } else {
+            classes = classify_sysv_eightbytes(arena, c1, ret_id, lay);
+            if classes_has_memory(classes) then #indirectSret(true) else #directRegs(classes)
+          },
+          #aarch64Aapcs64 -> classify_aapcs64_return(ty_opt, lay),
+          #win64 -> classify_win64_return(ty_opt, is_agg, lay),
+          #wasm32 -> if is_agg && !is_wasm_single_scalar_agg(arena, c1, ret_id) {
+            #indirectSret(false)
+          } else { #wasmScalar },
+          #rv32Im -> classify_ilp32_return(is_agg, lay.size, true),
+          #cortexM -> classify_ilp32_return(is_agg, lay.size, false),
+        };
+        #ok((c1, ret))
+      },
+    }
+  }
+}
+
+/// Classifies return and parameter passing for [sig] using layouts in [cache].
+classify_call_abi(arena: CTypeArena, cache: LayoutCache, sig: CFnPtrSig) -> #ok((LayoutCache, CallAbiPlan))
+  | #err(CLayoutError) {
+  match classify_return(arena, cache, sig.ret) {
+    #err(e) -> #err(e),
+    #ok((c1, ret)) -> {
+      regs0 = match ret {
+        #indirectSret(true) -> reg_allocator_new() with { int_used = 1, win_slot = 1 },
+        _ -> reg_allocator_new(),
+      };
+      r = loop i {
+        initial .cur_c = c1;
+        initial .regs = regs0;
+        initial .params: [ParamAbiPlan] = [];
+        initial .err: #none | #some(CLayoutError) = #none;
+        while i < sig.params.len && match err { #none -> true, #some(_) -> false };
+        pid = sig.params[i] else #outOfBounds -> -1;
+        match layout_cache_solve_type(cur_c, arena, pid) {
+          #err(e) -> {
+            err' = #some(e);
+          },
+          #ok((c2, lay)) -> match classify_param(arena, c2, pid, lay, regs) {
+            #err(e) -> {
+              err' = #some(e);
+              cur_c' = c2;
+            },
+            #ok((next_r, passing)) -> {
+              cur_c' = c2;
+              regs' = next_r;
+              params' = params.push(ParamAbiPlan(ty: pid, size: lay.size, align: lay.align, passing:));
+            },
+          },
+        };
+      };
+      match r.err {
+        #some(e) -> #err(e),
+        #none -> match align_up_checked(r.regs.stack_offset, r.cur_c.spec.stack_align) {
+          #none -> #err(#sizeOverflow("total stack argument area")),
+          stack_bytes -> #ok(
+            (
+              r.cur_c,
+              CallAbiPlan(
+                target: r.cur_c.spec.target,
+                ret:,
+                params: r.params,
+                shadow_space_bytes: r.cur_c.spec.shadow_space_bytes,
+                stack_arg_bytes: stack_bytes,
+                variadic: sig.variadic,
+              ),
+            ),
+          ),
+        },
+      }
+    },
+  }
+}

@@ -1,0 +1,139 @@
+//! Top-level auto-vectorization and scalar/loop transform planner facade.
+//!
+//! Mirrors: crates/zed-opt/src/vectorize.rs (`design/05-03 §6.4`), unifying:
+//! - Loop auto-vectorization and EVL predicated tails (`opt.vectorize.loop_plan`),
+//! - Bottom-up SLP isomorphic scalar packing (`opt.vectorize.slp_plan`),
+//! - 3-region boundary-unswitched tiling & positive `FastDiv` (`opt.vectorize.transforms_fastdiv`),
+//! - Unsigned bounds-check classification & affine register tiling (`opt.vectorize.transforms`),
+//! - Core target SIMD specs and error taxonomy (`opt.vectorize.types`).
+//!
+//! ## Invariants
+//! - Every facade entry point delegates directly to its corresponding planner with zero behavior drift or
+//!   overhead.
+
+import opt.vectorize.loop_plan.{plan_module_loop_vectorization};
+
+import opt.vectorize.loop_plan_core.{LoopDdgInput};
+
+import opt.vectorize.slp_plan.{plan_module_slp_packs};
+
+import opt.vectorize.slp_plan_core.{SlpPackPlan};
+
+import opt.vectorize.transforms.{
+  BoundsCheckPlan,
+  RegisterTilePlan,
+  ZirLayoutInfo,
+  classify_bounds_check,
+  classify_bounds_check_dynamic,
+  plan_register_tile,
+};
+
+import opt.vectorize.transforms_fastdiv.{
+  FastDivPlan,
+  UnswitchedLoopRegions,
+  fast_div_compute,
+  tile_middle_unswitch_boundaries,
+};
+
+import opt.vectorize.types.{LoopVecPlan, SimdElemKind, SimdTargetSpec, VecError};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ZirModule};
+
+/// Facade entry for RVSDG loop auto-vectorization (`plan_module_loop_vectorization`).
+///
+/// ## Params
+/// - [module]: Candidate `ZirModule`.
+/// - [ddg]: Verified `LoopDdgInput` context.
+/// - [target]: Target `SimdTargetSpec`.
+/// - [elem]: Requested element carrier `SimdElemKind`.
+/// - [is_cryptosafe]: Whether `@cryptosafe` float prohibitions apply.
+///
+/// ## Returns
+/// Certified `LoopVecPlan` or `VecError`.
+vec_plan_loop(
+  module: ZirModule,
+  ddg: LoopDdgInput,
+  target: SimdTargetSpec,
+  elem: SimdElemKind,
+  is_cryptosafe: bool,
+) -> LoopVecPlan | VecError = plan_module_loop_vectorization(module, ddg, target, elem, is_cryptosafe);
+
+/// Facade entry for bottom-up SLP isomorphic pack planning (`plan_module_slp_packs`).
+///
+/// ## Params
+/// - [module]: Candidate `ZirModule`.
+/// - [target]: Target `SimdTargetSpec`.
+/// - [is_cryptosafe]: Whether `@cryptosafe` float restrictions apply.
+///
+/// ## Returns
+/// Certified `SlpPackPlan` or `VecError`.
+vec_plan_slp(module: ZirModule, target: SimdTargetSpec, is_cryptosafe: bool) -> SlpPackPlan
+  | VecError = plan_module_slp_packs(module, target, is_cryptosafe);
+
+/// Facade entry for 3-region boundary-unswitched tiling (`tile_middle_unswitch_boundaries`).
+///
+/// ## Params
+/// - [len]: Total loop length.
+/// - [left_halo]: Left boundary halo radius.
+/// - [right_halo]: Right boundary halo radius.
+/// - [vf]: Target vector factor (`>= 1`).
+///
+/// ## Returns
+/// Exact `UnswitchedLoopRegions` or `VecError`.
+vec_tile_unswitch(len: int, left_halo: int, right_halo: int, vf: int) -> UnswitchedLoopRegions
+  | VecError = tile_middle_unswitch_boundaries(len, left_halo, right_halo, vf);
+
+/// Facade entry for loop-invariant positive `FastDiv` planning (`fast_div_compute`).
+///
+/// ## Params
+/// - [divisor]: Positive signed 64-bit divisor (`>= 1`).
+///
+/// ## Returns
+/// Certified `FastDivPlan` or `VecError`.
+vec_fast_div(divisor: int) -> FastDivPlan | VecError = fast_div_compute(divisor);
+
+/// Facade entry for static-length bounds-check classification (`classify_bounds_check`).
+///
+/// ## Params
+/// - [has_fact]: `true` when [fact] is present.
+/// - [fact]: Index value `EdgeFact`.
+/// - [len]: Static collection length.
+///
+/// ## Returns
+/// Certified `BoundsCheckPlan`.
+vec_classify_bounds(has_fact: bool, fact: EdgeFact, len: int) -> BoundsCheckPlan = classify_bounds_check(
+  has_fact,
+  fact,
+  len,
+);
+
+/// Facade entry for dynamic-length bounds-check classification (`classify_bounds_check_dynamic`).
+///
+/// ## Params
+/// - [has_idx]: `true` when [idx_fact] is present.
+/// - [idx_fact]: Index value `EdgeFact`.
+/// - [has_len]: `true` when [len_fact] is present.
+/// - [len_fact]: Length value `EdgeFact`.
+///
+/// ## Returns
+/// Certified `BoundsCheckPlan`.
+vec_classify_bounds_dynamic(
+  has_idx: bool,
+  idx_fact: EdgeFact,
+  has_len: bool,
+  len_fact: EdgeFact,
+) -> BoundsCheckPlan = classify_bounds_check_dynamic(has_idx, idx_fact, has_len, len_fact);
+
+/// Facade entry for affine hierarchical register-tiling (`plan_register_tile`).
+///
+/// ## Params
+/// - [layout]: Affine layout descriptor `ZirLayoutInfo`.
+/// - [target]: Target `SimdTargetSpec`.
+/// - [elem]: Requested element carrier `SimdElemKind`.
+///
+/// ## Returns
+/// Certified `RegisterTilePlan` or `VecError`.
+vec_plan_register_tile(layout: ZirLayoutInfo, target: SimdTargetSpec, elem: SimdElemKind) -> RegisterTilePlan
+  | VecError = plan_register_tile(layout, target, elem);

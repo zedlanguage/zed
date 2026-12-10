@@ -1,0 +1,225 @@
+//! Shared SSA value representation (`ValRepr`, `SsaVal`) and C-ABI `AtomTable` boundary types.
+//!
+//! Pure boundary definitions (`PortCaps = []`) matching `crates/zed-codegen/src/abi_map.rs` constants.
+
+import codegen.s2_core.bits.{push_u32_le};
+
+/// Internal atom tag reserved for heap-boxed exact `Rat` pairs (`u32::MAX - 1`).
+internal_rat_tag() -> int = 4294967294;
+
+/// Internal atom tag reserved for legacy `Bytes` arrays (`u32::MAX - 2`).
+internal_bytes_tag() -> int = 4294967293;
+
+/// Internal atom tag distinguishing multi-element atom payloads from tuple payloads (`u32::MAX - 3`).
+internal_multi_payload_tag() -> int = 4294967292;
+
+/// Internal atom tag marking dynamic `IntervalSet` constructors (`u32::MAX - 4`).
+internal_interval_set_tag() -> int = 4294967291;
+
+/// Flag bit distinguishing `f32` arithmetic opcodes in boxed runtime dispatch (`1 << 8`).
+f32_op_flag() -> int = 256;
+
+/// Built-in runtime failure atom ID constants matching `zed_rt::builtin_atom`.
+builtin_div_by_zero() -> int = 1;
+
+/// Built-in `INT_OVERFLOW` atom ID.
+builtin_int_overflow() -> int = 2;
+
+/// Built-in `OUT_OF_BOUNDS` atom ID.
+builtin_out_of_bounds() -> int = 3;
+
+/// Built-in `NOT_FOUND` atom ID.
+builtin_not_found() -> int = 4;
+
+/// Built-in `STACK_OVERFLOW` atom ID.
+builtin_stack_overflow() -> int = 5;
+
+/// Built-in `TYPE_MISMATCH` atom ID.
+builtin_type_mismatch() -> int = 6;
+
+/// Built-in `ALLOC_FAILED` atom ID.
+builtin_alloc_failed() -> int = 7;
+
+/// Built-in `INVALID_UTF8` atom ID.
+builtin_invalid_utf8() -> int = 8;
+
+/// Built-in `ARITY_MISMATCH` atom ID.
+builtin_arity_mismatch() -> int = 9;
+
+/// Built-in `TIMEOUT` atom ID.
+builtin_timeout() -> int = 10;
+
+/// Built-in `PERMISSION_DENIED` atom ID.
+builtin_permission_denied() -> int = 11;
+
+/// Built-in `IO_ERROR` atom ID.
+builtin_io_error() -> int = 12;
+
+/// Built-in `REPLAY_MISMATCH` atom ID.
+builtin_replay_mismatch() -> int = 13;
+
+/// Built-in `INVALID_LIMIT` atom ID.
+builtin_invalid_limit() -> int = 14;
+
+/// Built-in `PAR_BOOL_CANCELLED_ATOM` sentinel (`u32::MAX`).
+par_bool_cancelled_atom() -> int = 4294967295;
+
+/// Native SSA register representation selected for a ZIR value edge.
+///
+/// ## Variants
+/// - [#boxedWord]: 16-byte tagged `(tag: i64, payload: i64)` runtime `Word`.
+/// - [#unboxedUnit]: Zero-register unit or port-state token.
+/// - [#unboxedBool]: Unboxed `i8` boolean (`0` or `1`).
+/// - [#unboxedI64]: Unboxed signed 64-bit integer register.
+/// - [#unboxedF32]: Unboxed IEEE-754 binary32 register.
+/// - [#unboxedF64]: Unboxed IEEE-754 binary64 register.
+/// - [#unboxedAtom]: Unboxed 32-bit atom ID register.
+type ValRepr = #boxedWord
+  | #unboxedUnit
+  | #unboxedBool
+  | #unboxedI64
+  | #unboxedF32
+  | #unboxedF64
+  | #unboxedAtom;
+
+/// Abstract SSA register value tracked during lowering and switch analysis.
+///
+/// ## Variants
+/// - [#unit]: Zero-register unit value.
+/// - [#boolVal]: Boolean SSA register ID.
+/// - [#i64Val]: Signed 64-bit SSA register ID.
+/// - [#f32Val]: IEEE `f32` SSA register ID.
+/// - [#f64Val]: IEEE `f64` SSA register ID.
+/// - [#atomVal]: Atom ID SSA register ID.
+/// - [#wordVal]: Boxed 16-byte `(tag_reg, payload_reg)` SSA register pair.
+type SsaVal = #unit
+  | #boolVal(int)
+  | #i64Val(int)
+  | #f32Val(int)
+  | #f64Val(int)
+  | #atomVal(int)
+  | #wordVal(int, int);
+
+/// C-ABI built-in failure atom and port symbol table matching `zed_codegen::AtomTable` field-for-field.
+struct AtomTable {
+  div_by_zero: int,
+  int_overflow: int,
+  out_of_bounds: int,
+  invalid: int,
+  stack_overflow: int,
+  type_mismatch: int,
+  arity_mismatch: int,
+  alloc_failed: int,
+  errs: int,
+  stderr_port: int,
+  not_found: int,
+  empty: int,
+  invalid_utf8: int,
+  timeout: int,
+  permission_denied: int,
+  io_error: int,
+  replay_mismatch: int,
+  invalid_limit: int,
+  stdout_port: int,
+  stdin_port: int,
+  stdio_port: int,
+  clock_port: int,
+  assert_empty: int,
+  none: int,
+  left: int,
+  right: int,
+  removed: int,
+  changed: int,
+  added: int,
+  collision: int,
+  boundary: int,
+  fuel_exhausted: int,
+  bad_encoding: int,
+  not_finite: int,
+}
+
+/// Returns the default `AtomTable` populated with built-in IDs.
+atom_table_default() -> AtomTable {
+  AtomTable(
+    div_by_zero: 1,
+    int_overflow: 2,
+    out_of_bounds: 3,
+    invalid: 15,
+    stack_overflow: 5,
+    type_mismatch: 6,
+    arity_mismatch: 9,
+    alloc_failed: 7,
+    errs: 16,
+    stderr_port: 17,
+    not_found: 4,
+    empty: 18,
+    invalid_utf8: 8,
+    timeout: 10,
+    permission_denied: 11,
+    io_error: 12,
+    replay_mismatch: 13,
+    invalid_limit: 14,
+    stdout_port: 19,
+    stdin_port: 20,
+    stdio_port: 21,
+    clock_port: 22,
+    assert_empty: 23,
+    none: 24,
+    left: 25,
+    right: 26,
+    removed: 27,
+    changed: 28,
+    added: 29,
+    collision: 30,
+    boundary: 31,
+    fuel_exhausted: 32,
+    bad_encoding: 33,
+    not_finite: 34,
+  )
+}
+
+/// Serializes [at] into its exact 136-byte (`34 * 4`) little-endian `.rodata` representation.
+atom_table_to_le_bytes(at: AtomTable) -> [int] {
+  fields = [
+    at.div_by_zero,
+    at.int_overflow,
+    at.out_of_bounds,
+    at.invalid,
+    at.stack_overflow,
+    at.type_mismatch,
+    at.arity_mismatch,
+    at.alloc_failed,
+    at.errs,
+    at.stderr_port,
+    at.not_found,
+    at.empty,
+    at.invalid_utf8,
+    at.timeout,
+    at.permission_denied,
+    at.io_error,
+    at.replay_mismatch,
+    at.invalid_limit,
+    at.stdout_port,
+    at.stdin_port,
+    at.stdio_port,
+    at.clock_port,
+    at.assert_empty,
+    at.none,
+    at.left,
+    at.right,
+    at.removed,
+    at.changed,
+    at.added,
+    at.collision,
+    at.boundary,
+    at.fuel_exhausted,
+    at.bad_encoding,
+    at.not_finite,
+  ];
+  loop i {
+    initial .out: [int] = [];
+    while i < fields.len;
+    v = fields[i] else #outOfBounds -> 0;
+    out' = push_u32_le(out, v);
+  }.out
+}

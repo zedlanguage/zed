@@ -1,0 +1,462 @@
+//! Per-stage evaluation for the stream plan executor.
+//!
+//! Mirrors: crates/zed-opt/src/stream_fuse_eval.rs (`StreamPlanExecutor::eval_stage`, `eval_fused_stage`, and
+//! `eval_stateless_stage`).
+//!
+//! ## Design
+//! - The Rust executor mutates per-stage state in place. This port is pure: every stage evaluation takes the
+//!   current [StageState] and returns the next one in a [StageOut].
+//! - Rust pairs each state with its stage kind in one `match (state, kind)`. Here the state is matched first
+//!   and the kind second, with every mismatched pair routed to [eval_stateless_stage], exactly like the Rust
+//!   `_` arm.
+//! - A feedback delay (`input >= idx`) only reads the oldest ring entry. The ring itself advances in the
+//!   deferred push of `step_wave`, which performs the Rust `pop_front` and `push_back` together.
+//!
+//! ## Invariants
+//! - Statistics counters change only where the Rust executor increments them.
+//! - A failure atom from an upstream stage passes through unchanged, with no counter change.
+
+import opt.stream_fuse_eval_join.{eval_arrangement, eval_join_stage};
+
+import opt.stream_fuse_eval_ops.{
+  eval_flatmap_batch,
+  eval_fold_batch,
+  eval_fused_batch,
+  eval_fused_push_pull_fold_zero_alloc,
+  eval_map_batch,
+  eval_where_batch,
+  expect_batch,
+  failure_tag_of,
+};
+
+import opt.stream_fuse_eval_state.{
+  DelayRing,
+  WindowState,
+  eval_delay_ring,
+  eval_differentiate,
+  eval_distinct_trace,
+  eval_integrate_trace,
+  eval_tumbling_window,
+};
+
+import opt.stream_fuse_eval_types.{
+  StreamEvalError,
+  StreamEvalOutcome,
+  StreamEvalStats,
+  StreamRow,
+  canonicalize_rows,
+  empty_batch_outcome,
+};
+
+import zir.stream_ir.{OptTerminalFold, StreamStage};
+
+import zir.stream_ir_ops.{FusedChainStep, StreamEffect};
+
+/// Per-stage executor state (Rust `StageState`).
+///
+/// ## Variants
+/// - [#statelessState]: Stage keeps no state across waves.
+/// - [#delayState]: FIFO ring for `Delay` and `NestedFixFeedback` stages.
+/// - [#distinctState]: Sorted integrated trace for `Distinct`.
+/// - [#integrateState]: Sorted integrated trace for `Integrate`.
+/// - [#diffState]: Previous snapshot for `Differentiate`.
+/// - [#windowState]: Open buckets and maximum event time for `TumblingWindow`.
+type StageState = #statelessState
+  | #delayState(DelayRing)
+  | #distinctState([StreamRow])
+  | #integrateState([StreamRow])
+  | #diffState([StreamRow])
+  | #windowState(WindowState);
+
+/// Result of evaluating one stage for one wave.
+///
+/// ## Fields
+/// - [state]: Next state of the stage.
+/// - [stats]: Executor statistics after this stage.
+/// - [outcome]: Outcome the stage produced for this wave.
+/// - [feedback_input]: Upstream index of a deferred feedback push, or `-1` for none.
+struct StageOut { state: StageState, stats: StreamEvalStats, outcome: StreamEvalOutcome, feedback_input: int }
+
+/// Builds a [StageOut] with no deferred feedback push.
+///
+/// ## Params
+/// - [state]: Next stage state.
+/// - [stats]: Updated statistics.
+/// - [outcome]: Stage outcome.
+///
+/// ## Returns
+/// [StageOut] with `feedback_input = -1`.
+local stage_out(state: StageState, stats: StreamEvalStats, outcome: StreamEvalOutcome) -> StageOut = StageOut(
+  state:,
+  stats:,
+  outcome:,
+  feedback_input: -1,
+);
+
+/// Increments the `intermediate_batches_allocated` counter of [s].
+///
+/// ## Params
+/// - [s]: Current statistics.
+///
+/// ## Returns
+/// Updated statistics.
+local bump_intermediate(s: StreamEvalStats) -> StreamEvalStats = s with {
+  intermediate_batches_allocated = s.intermediate_batches_allocated + 1,
+};
+
+/// Converts a canonicalization result into a `StreamEvalOutcome`.
+///
+/// ## Params
+/// - [res]: Result of `canonicalize_rows`.
+///
+/// ## Returns
+/// `#value(#batch(rows))` or `#failureAtom(tag)`.
+local canon_outcome(res: #okBatch([StreamRow]) | #failAtom(int)) -> StreamEvalOutcome = match res {
+  #okBatch(rows) -> #value(#batch(rows)),
+  #failAtom(a) -> #failureAtom(a),
+};
+
+/// Evaluates a `FusedPushPull` stage over canonical [rows] (Rust `eval_fused_stage`).
+///
+/// ## Params
+/// - [rows]: Canonical upstream batch.
+/// - [steps]: Ordered fused steps.
+/// - [terminal_fold]: Optional terminal fold.
+/// - [effect]: Stage effect, used when no terminal fold is present.
+/// - [stats]: Current statistics.
+///
+/// ## Returns
+/// [StageOut] for a stateless stage.
+local eval_fused_stage(
+  rows: [StreamRow],
+  steps: [FusedChainStep],
+  terminal_fold: OptTerminalFold,
+  effect: StreamEffect,
+  stats: StreamEvalStats,
+) -> StageOut = match terminal_fold {
+  #some(tf) -> {
+    // The terminal fold path builds no batch, so it is counted separately.
+    st = stats with { zero_alloc_fused_folds = stats.zero_alloc_fused_folds + 1 };
+    stage_out(#statelessState, st, eval_fused_push_pull_fold_zero_alloc(rows, steps, tf))
+  },
+  #none -> stage_out(#statelessState, bump_intermediate(stats), eval_fused_batch(rows, steps, effect)),
+};
+
+/// Evaluates a `Source` stage by canonicalizing its wave rows.
+///
+/// ## Params
+/// - [source_id]: Source identifier.
+/// - [effect]: Stage effect.
+/// - [sources]: Wave rows keyed by source identifier.
+/// - [stats]: Current statistics, returned unchanged.
+///
+/// ## Returns
+/// [StageOut] for a stateless stage.
+local eval_source_stage(
+  source_id: int,
+  effect: StreamEffect,
+  sources: Map(int, [StreamRow]),
+  stats: StreamEvalStats,
+) -> StageOut {
+  // A source absent from the wave contributes an empty batch, as in the Rust `map_or`.
+  no_rows: [StreamRow] = [];
+  raw = sources[source_id] else #notFound -> no_rows;
+  stage_out(#statelessState, stats, canon_outcome(canonicalize_rows(raw, failure_tag_of(effect))))
+}
+
+/// Evaluates every stage kind that keeps no cross-wave state (Rust `eval_stateless_stage`).
+///
+/// ## Params
+/// - [stage]: Stage to evaluate.
+/// - [sources]: Wave rows keyed by source identifier.
+/// - [values]: Outcomes of the earlier stages in this wave.
+/// - [stats]: Current statistics.
+///
+/// ## Returns
+/// [StageOut] or `StreamEvalError`.
+eval_stateless_stage(
+  stage: StreamStage,
+  sources: Map(int, [StreamRow]),
+  values: [StreamEvalOutcome],
+  stats: StreamEvalStats,
+) -> StageOut | StreamEvalError {
+  effect = stage.effect;
+  sid = stage.id;
+  sl: StageState = #statelessState;
+  match stage.kind {
+    #source(source_id, _) -> eval_source_stage(source_id, effect, sources, stats),
+    #map(m) -> match expect_batch(values, m.input, sid) {
+      #propagatedAtom(a) -> stage_out(sl, stats, #failureAtom(a)),
+      #batchOk(rows) -> stage_out(sl, bump_intermediate(stats), eval_map_batch(rows, m.op, effect)),
+      err -> err,
+    },
+    #whereFilter(input, pred) -> match expect_batch(values, input, sid) {
+      #propagatedAtom(a) -> stage_out(sl, stats, #failureAtom(a)),
+      #batchOk(rows) -> stage_out(sl, bump_intermediate(stats), eval_where_batch(rows, pred, effect)),
+      err -> err,
+    },
+    #flatMap(fm) -> match expect_batch(values, fm.input, sid) {
+      #propagatedAtom(a) -> stage_out(sl, stats, #failureAtom(a)),
+      #batchOk(rows) -> {
+        // An absent fanout bound (`-1`) defaults to `2`, as in Rust `fanout_bound.unwrap_or(2)`.
+        fanout = if fm.fanout_bound >= 0 then fm.fanout_bound else 2;
+        stage_out(sl, bump_intermediate(stats), eval_flatmap_batch(rows, fanout, fm.op, effect))
+      },
+      err -> err,
+    },
+    #arrangement(a) -> match expect_batch(values, a.input, sid) {
+      #propagatedAtom(atom) -> stage_out(sl, stats, #failureAtom(atom)),
+      #batchOk(rows) -> {
+        st = stats with { arrangements_built = stats.arrangements_built + 1 };
+        stage_out(sl, st, eval_arrangement(rows, a.key_extractor, effect))
+      },
+      err -> err,
+    },
+    #streamJoin(j) -> join_out(eval_join_stage(values, j.left, j.right, sid, false, effect), stats),
+    #streamSemijoin(j) -> join_out(eval_join_stage(values, j.left, j.right, sid, true, effect), stats),
+    #fold(input, op) -> match expect_batch(values, input, sid) {
+      #propagatedAtom(a) -> stage_out(sl, stats, #failureAtom(a)),
+      #batchOk(rows) -> stage_out(sl, stats, eval_fold_batch(rows, op, effect)),
+      err -> err,
+    },
+    #fusedPushPull(f) -> match expect_batch(values, f.input, sid) {
+      #propagatedAtom(a) -> stage_out(sl, stats, #failureAtom(a)),
+      #batchOk(rows) -> eval_fused_stage(rows, f.steps, f.terminal_fold, effect, stats),
+      err -> err,
+    },
+    // Scope boundaries forward their input outcome unchanged.
+    #enterScope(input, _) -> stage_out(sl, stats, values[input] else #outOfBounds -> empty_batch_outcome()),
+    #leaveScope(input) -> stage_out(sl, stats, values[input] else #outOfBounds -> empty_batch_outcome()),
+    // Stateful kinds reach this arm only through a mismatched state pairing.
+    _ -> stage_out(sl, stats, empty_batch_outcome()),
+  }
+}
+
+/// Wraps a join outcome into a stateless [StageOut], passing errors through.
+///
+/// ## Params
+/// - [res]: Result of `eval_join_stage`.
+/// - [stats]: Current statistics, returned unchanged.
+///
+/// ## Returns
+/// [StageOut] or `StreamEvalError`.
+local join_out(res: StreamEvalOutcome | StreamEvalError, stats: StreamEvalStats) -> StageOut
+  | StreamEvalError = match res {
+  #value(v) -> stage_out(#statelessState, stats, #value(v)),
+  #failureAtom(a) -> stage_out(#statelessState, stats, #failureAtom(a)),
+  err -> err,
+};
+
+/// Evaluates a `Delay` or `NestedFixFeedback` stage.
+///
+/// A feedback edge (`input >= idx`) emits the oldest ring entry and asks `step_wave` to push this wave's
+/// input after all stages have run. An acyclic delay steps the ring now.
+///
+/// ## Params
+/// - [ring]: Current delay ring.
+/// - [input]: Upstream stage index.
+/// - [idx]: Index of this stage.
+/// - [sid]: Stage identifier for diagnostics.
+/// - [values]: Outcomes of the earlier stages in this wave.
+/// - [stats]: Current statistics, returned unchanged.
+///
+/// ## Returns
+/// [StageOut] or `StreamEvalError`.
+local eval_delay_stage(
+  ring: DelayRing,
+  input: int,
+  idx: int,
+  sid: int,
+  values: [StreamEvalOutcome],
+  stats: StreamEvalStats,
+) -> StageOut | StreamEvalError = if input >= idx {
+  // Read the oldest entry only; the deferred push both removes it and appends the input.
+  oldest = ring.buf[ring.head] else #outOfBounds -> empty_batch_outcome();
+  StageOut(state: #delayState(ring), stats:, outcome: oldest, feedback_input: input)
+} else {
+  match expect_batch(values, input, sid) {
+    #propagatedAtom(a) -> stage_out(#delayState(ring), stats, #failureAtom(a)),
+    #batchOk(rows) -> {
+      r = eval_delay_ring(ring, rows);
+      stage_out(#delayState(r.ring), stats, r.outcome)
+    },
+    err -> err,
+  }
+};
+
+/// Evaluates a `Distinct` stage against its integrated [trace].
+///
+/// ## Params
+/// - [trace]: Sorted integrated trace before this wave.
+/// - [input]: Upstream stage index.
+/// - [sid]: Stage identifier for diagnostics.
+/// - [values]: Outcomes of the earlier stages in this wave.
+/// - [effect]: Stage effect.
+/// - [stats]: Current statistics.
+///
+/// ## Returns
+/// [StageOut] or `StreamEvalError`.
+local eval_distinct_stage(
+  trace: [StreamRow],
+  input: int,
+  sid: int,
+  values: [StreamEvalOutcome],
+  effect: StreamEffect,
+  stats: StreamEvalStats,
+) -> StageOut | StreamEvalError = match expect_batch(values, input, sid) {
+  #propagatedAtom(a) -> stage_out(#distinctState(trace), stats, #failureAtom(a)),
+  #batchOk(rows) -> {
+    // Rust counts one executed distinct and one allocated batch per evaluated wave.
+    st = bump_intermediate(stats with { distinct_ops_executed = stats.distinct_ops_executed + 1 });
+    r = eval_distinct_trace(trace, rows, effect);
+    stage_out(#distinctState(r.trace), st, r.outcome)
+  },
+  err -> err,
+};
+
+/// Evaluates an `Integrate` stage against its integrated [trace].
+///
+/// ## Params
+/// - [trace]: Sorted integrated trace before this wave.
+/// - [input]: Upstream stage index.
+/// - [sid]: Stage identifier for diagnostics.
+/// - [values]: Outcomes of the earlier stages in this wave.
+/// - [effect]: Stage effect.
+/// - [stats]: Current statistics.
+///
+/// ## Returns
+/// [StageOut] or `StreamEvalError`.
+local eval_integrate_stage(
+  trace: [StreamRow],
+  input: int,
+  sid: int,
+  values: [StreamEvalOutcome],
+  effect: StreamEffect,
+  stats: StreamEvalStats,
+) -> StageOut | StreamEvalError = match expect_batch(values, input, sid) {
+  #propagatedAtom(a) -> stage_out(#integrateState(trace), stats, #failureAtom(a)),
+  #batchOk(rows) -> {
+    r = eval_integrate_trace(trace, rows, effect);
+    stage_out(#integrateState(r.trace), bump_intermediate(stats), r.outcome)
+  },
+  err -> err,
+};
+
+/// Evaluates a `Differentiate` stage against the previous snapshot [prev].
+///
+/// ## Params
+/// - [prev]: Snapshot seen in the previous wave.
+/// - [input]: Upstream stage index.
+/// - [sid]: Stage identifier for diagnostics.
+/// - [values]: Outcomes of the earlier stages in this wave.
+/// - [effect]: Stage effect.
+/// - [stats]: Current statistics.
+///
+/// ## Returns
+/// [StageOut] or `StreamEvalError`.
+local eval_diff_stage(
+  prev: [StreamRow],
+  input: int,
+  sid: int,
+  values: [StreamEvalOutcome],
+  effect: StreamEffect,
+  stats: StreamEvalStats,
+) -> StageOut | StreamEvalError = match expect_batch(values, input, sid) {
+  #propagatedAtom(a) -> stage_out(#diffState(prev), stats, #failureAtom(a)),
+  #batchOk(rows) -> {
+    r = eval_differentiate(prev, rows, effect);
+    stage_out(#diffState(r.trace), bump_intermediate(stats), r.outcome)
+  },
+  err -> err,
+};
+
+/// Evaluates a `TumblingWindow` stage; the window path changes no statistics counter.
+///
+/// ## Params
+/// - [ws]: Current window state.
+/// - [input]: Upstream stage index.
+/// - [width]: Window width.
+/// - [allowed_lateness]: Allowed lateness.
+/// - [sid]: Stage identifier for diagnostics.
+/// - [values]: Outcomes of the earlier stages in this wave.
+/// - [effect]: Stage effect.
+/// - [stats]: Current statistics, returned unchanged.
+///
+/// ## Returns
+/// [StageOut] or `StreamEvalError`.
+local eval_window_stage(
+  ws: WindowState,
+  input: int,
+  width: int,
+  allowed_lateness: int,
+  sid: int,
+  values: [StreamEvalOutcome],
+  effect: StreamEffect,
+  stats: StreamEvalStats,
+) -> StageOut | StreamEvalError = match expect_batch(values, input, sid) {
+  #propagatedAtom(a) -> stage_out(#windowState(ws), stats, #failureAtom(a)),
+  #batchOk(rows) -> {
+    r = eval_tumbling_window(ws, rows, width, allowed_lateness, effect);
+    stage_out(#windowState(r.state), stats, r.outcome)
+  },
+  err -> err,
+};
+
+/// Evaluates stage [stage] at index [idx] for one wave (Rust `StreamPlanExecutor::eval_stage`).
+///
+/// ## Params
+/// - [state]: Current state of the stage.
+/// - [stage]: Stage to evaluate.
+/// - [idx]: Index of the stage in the plan.
+/// - [sources]: Wave rows keyed by source identifier.
+/// - [values]: Outcomes of the earlier stages in this wave.
+/// - [stats]: Current statistics.
+///
+/// ## Returns
+/// [StageOut] or `StreamEvalError`.
+eval_stage(
+  state: StageState,
+  stage: StreamStage,
+  idx: int,
+  sources: Map(int, [StreamRow]),
+  values: [StreamEvalOutcome],
+  stats: StreamEvalStats,
+) -> StageOut | StreamEvalError {
+  effect = stage.effect;
+  sid = stage.id;
+  // Each stateful arm accepts only its own stage kind; any other pairing falls through to the stateless
+  // evaluator, like the Rust `_` arm of `match (state, kind)`.
+  match state {
+    #statelessState -> eval_stateless_stage(stage, sources, values, stats),
+    #distinctState(trace) -> match stage.kind {
+      #distinct(input) -> eval_distinct_stage(trace, input, sid, values, effect, stats),
+      _ -> eval_stateless_stage(stage, sources, values, stats),
+    },
+    #delayState(ring) -> match stage.kind {
+      #delay(input, _) -> eval_delay_stage(ring, input, idx, sid, values, stats),
+      #nestedFixFeedback(input, _) -> eval_delay_stage(ring, input, idx, sid, values, stats),
+      _ -> eval_stateless_stage(stage, sources, values, stats),
+    },
+    #integrateState(trace) -> match stage.kind {
+      #integrate(input) -> eval_integrate_stage(trace, input, sid, values, effect, stats),
+      _ -> eval_stateless_stage(stage, sources, values, stats),
+    },
+    #diffState(prev) -> match stage.kind {
+      #differentiate(input) -> eval_diff_stage(prev, input, sid, values, effect, stats),
+      _ -> eval_stateless_stage(stage, sources, values, stats),
+    },
+    #windowState(ws) -> match stage.kind {
+      #tumblingWindow(w) -> eval_window_stage(
+        ws,
+        w.input,
+        w.width,
+        w.allowed_lateness,
+        sid,
+        values,
+        effect,
+        stats,
+      ),
+      _ -> eval_stateless_stage(stage, sources, values, stats),
+    },
+  }
+}

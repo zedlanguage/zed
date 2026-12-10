@@ -1,0 +1,113 @@
+//! Transactional interactive REPL CLI arguments, response renderers, and pure transcript loop (`zedc repl`).
+//!
+//! Mirrors: crates/zedc/src/repl.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{str_trim};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import zedc.commands.{default_stack_limit};
+
+import zedc.core.json_writer.{jw_begin_obj, jw_end_obj, jw_field_bool, jw_field_str, jw_finish, jw_new};
+
+import zedc.core.text.{str_join, str_split_lines};
+
+import zedc.repl.session.{ReplQueryEntry, ReplReply, ReplSession, repl_session_new, repl_session_submit};
+
+/// CLI arguments for `zedc repl`.
+///
+/// Mirrors `ReplArgs`.
+///
+/// ## Fields
+/// - [batch]: Suppress terminal prompts when `true`.
+/// - [json]: Emit one JSON object per response line.
+/// - [dot_assign]: Parse using `#dotAssign`.
+/// - [stack_limit]: Maximum recursion depth (defaults to `4096`).
+struct ReplArgs { batch: bool, json: bool, dot_assign: bool, stack_limit: int }
+
+/// Returns default [ReplArgs] (`batch = false`, `json = false`, `dot_assign = false`, `stack_limit = 4096`).
+///
+/// ## Returns
+/// Default [ReplArgs].
+repl_args_default() -> ReplArgs {
+  ReplArgs(batch: false, json: false, dot_assign: false, stack_limit: default_stack_limit())
+}
+
+/// Formats one successful [ReplReply] as JSON (`{"ok":true,"result":...,"cached":...}`).
+///
+/// Mirrors the `--json` output of `repl::run_io`.
+///
+/// ## Params
+/// - [reply]: Evaluated REPL reply.
+///
+/// ## Returns
+/// Single-line RFC-8259 JSON object.
+format_repl_reply_json(reply: ReplReply) -> Utf8String {
+  w0 = jw_field_str(jw_field_bool(jw_begin_obj(jw_new()), "ok", true), "result", reply.text);
+  jw_finish(jw_end_obj(jw_field_bool(w0, "cached", reply.cached)))
+}
+
+/// Formats one REPL error message as JSON (`{"ok":false,"error":...}`).
+///
+/// Mirrors the `--json` error output of `repl::run_io`.
+///
+/// ## Params
+/// - [msg]: Error message string.
+///
+/// ## Returns
+/// Single-line RFC-8259 JSON error object.
+format_repl_error_json(msg: Utf8String) -> Utf8String {
+  w0 = jw_field_str(jw_field_bool(jw_begin_obj(jw_new()), "ok", false), "error", msg);
+  jw_finish(jw_end_obj(w0))
+}
+
+/// Executes a multi-line REPL transcript purely, returning `(final_session, stdout_text, prompt_count)`.
+///
+/// Mirrors `repl::run_io` (`:q` / `:quit` stop cleanly, empty lines are skipped).
+///
+/// ## Params
+/// - [args]: Parsed [ReplArgs].
+/// - [prompt]: `true` when interactive prompt emission is enabled.
+/// - [input]: Multi-line input transcript.
+/// - [files]: Virtual file map for `:load`.
+/// - [check_fn]: Pure combined-source checker callback.
+/// - [eval_fn]: Pure expression evaluator callback.
+///
+/// ## Returns
+/// `(final_session, rendered_stdout, prompt_count)`.
+repl_run_transcript(
+  args: ReplArgs,
+  prompt: bool,
+  input: Utf8String,
+  files: Map(Utf8String, Utf8String),
+  check_fn: Utf8String -> #ok(int) | #err(Utf8String),
+  eval_fn: (Utf8String, Utf8String) -> #ok(ReplQueryEntry) | #err(Utf8String),
+) -> (ReplSession, Utf8String, int) {
+  mode: SyntaxMode = if args.dot_assign then #dotAssign else #legacy;
+  lines = str_split_lines(input);
+  st = loop i {
+    initial .sess = repl_session_new(mode, args.stack_limit);
+    initial .out: [Utf8String] = [];
+    initial .prompts = 0;
+    initial done = false;
+    while i < lines.len && !done;
+    if prompt {
+      prompts' = prompts + 1;
+    };
+    raw = str_trim(lines[i] else #outOfBounds -> "");
+    if raw == ":q" || raw == ":quit" {
+      done' = true;
+    } else if raw != "" {
+      res = repl_session_submit(sess, raw, files, check_fn, eval_fn);
+      (sess2, reply_res) = res;
+      sess' = sess2;
+      line_out = match reply_res {
+        #ok(rep) -> if args.json then format_repl_reply_json(rep) else rep.text,
+        #err(e) -> if args.json then format_repl_error_json(e) else "error: " ++ e,
+      };
+      out' = out.push(line_out);
+    };
+  };
+  stdout_text = if st.out.len == 0 then "" else str_join(st.out, "\n") ++ "\n";
+  (st.sess, stdout_text, st.prompts)
+}

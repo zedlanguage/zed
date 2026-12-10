@@ -1,0 +1,157 @@
+//! Error and certified-unlock report types for `proof_catalog::ddg_unlock`.
+//!
+//! Mirrors: crates/zed-opt/src/proof_catalog/ddg_unlock_types.rs (`R7-00/zed-trivial-proofs`) in pure
+//! `SyntaxMode::DotAssign` Zed directly over live `hash.digest`, `zir.error`, `zir.ir_ids`, and
+//! `verify.trace_order_{types,error}`. Defines all 12 [DdgUnlockError] variants, [HyperplaneWavefrontUnlock],
+//! [BoundedLookbackUnlock], and [DdgUnlockReport].
+//!
+//! Invariants: [DdgUnlockError] covers all 12 Rust fail-closed variants with zero wildcards; every `*_empty`
+//! constructor returns a record that claims no unlock, so it is safe as an out-of-bounds fallback.
+//! Complexity: $O(1)$ for all constructors.
+
+import hash.digest.{Digest, digest_zero};
+
+import verify.trace_order_error.{TraceOrderError};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zir.error.{ZirError};
+
+import zir.ir_ids.{ValueId};
+
+/// Canonical BLAKE3 domain tag for `DdgUnlockReport.report_digest`.
+ddg_unlock_digest_domain() -> Utf8String = "zed.opt.ddg_unlock_report.v1";
+
+/// Optional `TraceOrderCert` supplied to `analyze_ddg_proof_unlocks`.
+///
+/// ## Variants
+/// - [#none]: No certificate supplied (Tier-1 static analysis and frame plans only).
+/// - [#some]: Supplied `TraceOrderCert` whose digest and witnesses are verified fail-closed.
+type OptTraceOrderCert = #none | #some(TraceOrderCert);
+
+/// Fail-closed error returned when DDG rank metadata or a supplied `TraceOrderCert` fails validation.
+///
+/// Mirrors all 12 variants of `zed_opt::proof_catalog::DdgUnlockError`.
+///
+/// ## Variants
+/// - [#invalidTraceCertDigest]: Supplied `TraceOrderCert` failed canonical digest verification.
+/// - [#invalidZirModule]: Target `ZirModule` failed structural validation or alpha-hashing.
+/// - [#moduleAlphaHashMismatch]: Certificate α-hash `(expected, actual)` disagrees with module.
+/// - [#duplicateDdgRankValue]: `module.ddg_ranks` contained duplicate entries for the same `ValueId`.
+/// - [#unrankedDdgSource]: Ranked edge `(value, source_val)` referenced an unranked upstream source.
+/// - [#duplicateHyperplaneSchedule]: Duplicate `schedule_id` in `ddg_ranks` or `hyperplane_witnesses`.
+/// - [#duplicateDisjointWitness]: Duplicate `witness_id` in `disjoint_witnesses`.
+/// - [#ddgRankCycleDetected]: `ddg_ranks` contained a cyclic dependency `(scc_len, sample_value)`.
+/// - [#nonMonotoneVersionRank]: Ranked edge `(value, source_val)` violated strict `VersionRank` order.
+/// - [#invalidHyperplaneSchedule]: `HyperplaneWitness` `(schedule_id, reason)` failed verification.
+/// - [#invalidDisjointWriteWitness]: `DisjointWriteWitness` `(witness_id, reason)` failed verification.
+/// - [#traceOrderVerificationFailed]: `TraceOrderCert` failed full `zed-verify` grounding check.
+type DdgUnlockError = #invalidTraceCertDigest
+  | #invalidZirModule(ZirError)
+  | #moduleAlphaHashMismatch(Digest, Digest)
+  | #duplicateDdgRankValue(ValueId)
+  | #unrankedDdgSource(ValueId, ValueId)
+  | #duplicateHyperplaneSchedule(int)
+  | #duplicateDisjointWitness(int)
+  | #ddgRankCycleDetected(int, ValueId)
+  | #nonMonotoneVersionRank(ValueId, ValueId)
+  | #invalidHyperplaneSchedule(int, Utf8String)
+  | #invalidDisjointWriteWitness(int, Utf8String)
+  | #traceOrderVerificationFailed(TraceOrderError);
+
+/// Certified $d$-D hyperplane wavefront tiling unlock derived from a verified `HyperplaneWitness`.
+///
+/// ## Fields
+/// - [schedule_id]: verified hyperplane schedule identifier.
+/// - [target_value]: SSA `ValueId` governed by this hyperplane schedule.
+/// - [dimensions]: spatial/iteration dimensionality $d \ge 1$.
+/// - [min_wave_step]: minimum verified exact dot product $\min_k (n \cdot d_k) \ge 1$.
+struct HyperplaneWavefrontUnlock {
+  schedule_id: int,
+  target_value: ValueId,
+  dimensions: int,
+  min_wave_step: int,
+}
+
+/// Returns a zeroed default [HyperplaneWavefrontUnlock].
+hp_unlock_empty() -> HyperplaneWavefrontUnlock = HyperplaneWavefrontUnlock(
+  schedule_id: 0,
+  target_value: 0,
+  dimensions: 0,
+  min_wave_step: 0,
+);
+
+/// Certified zero-check bounded lookback unlock derived from a `#staticallyProved` ring site.
+///
+/// ## Fields
+/// - [plan_index]: zero-based index into `module.frame_plans`.
+/// - [site_index]: zero-based index into `plan.access_sites`.
+/// - [var_slot]: target generation-variable slot index.
+/// - [ring_capacity]: bounded ring retention capacity $k$.
+/// - [max_lookback]: maximum lookback distance ($1 \le \text{max\_lookback} \le k$).
+/// - [zero_check_elided]: `true` iff runtime `#outOfBounds` check is statically elided.
+struct BoundedLookbackUnlock {
+  plan_index: int,
+  site_index: int,
+  var_slot: int,
+  ring_capacity: int,
+  max_lookback: int,
+  zero_check_elided: bool,
+}
+
+/// Returns a zeroed default [BoundedLookbackUnlock].
+lb_unlock_empty() -> BoundedLookbackUnlock = BoundedLookbackUnlock(
+  plan_index: 0,
+  site_index: 0,
+  var_slot: 0,
+  ring_capacity: 0,
+  max_lookback: 0,
+  zero_check_elided: false,
+);
+
+/// Complete $O(V + E)$ proof-unlock analysis report emitted by `analyze_ddg_proof_unlocks`.
+///
+/// ## Fields
+/// - [tier1_count]: count of Tier-1 static DDG rank edges.
+/// - [tier2_count]: count of Tier-2 dynamic DDG rank edges.
+/// - [tier3_count]: count of Tier-3 higher-order DDG rank edges.
+/// - [alias_free_vectorize_eligible]: `true` iff at least one affine vectorizable value exists.
+/// - [vectorizable_values]: certified alias-free, affine-safe vectorizable `ValueId`s.
+/// - [non_affine_swizzle_guards]: values blocked by a non-affine swizzle (`is_affine == false`).
+/// - [hyperplane_unlocks]: certified lock-free $d$-D hyperplane wavefront tiling unlocks.
+/// - [bounded_lookback_unlocks]: certified zero-check bounded lookback unlocks.
+/// - [runtime_guarded_lookbacks]: lookback sites remaining runtime-guarded (fail-closed).
+/// - [report_digest]: canonical framed BLAKE3-256 `Digest` over all certified unlocks.
+struct DdgUnlockReport {
+  tier1_count: int,
+  tier2_count: int,
+  tier3_count: int,
+  alias_free_vectorize_eligible: bool,
+  vectorizable_values: [ValueId],
+  non_affine_swizzle_guards: int,
+  hyperplane_unlocks: [HyperplaneWavefrontUnlock],
+  bounded_lookback_unlocks: [BoundedLookbackUnlock],
+  runtime_guarded_lookbacks: int,
+  report_digest: Digest,
+}
+
+/// Outcome pairing either a verified [DdgUnlockReport] or a fail-closed [DdgUnlockError].
+///
+/// ## Variants
+/// - [#ok]: Verified [DdgUnlockReport].
+/// - [#err]: Fail-closed [DdgUnlockError].
+type DdgUnlockRes = #ok(DdgUnlockReport) | #err(DdgUnlockError);
+
+/// Returns a zeroed default [DdgUnlockReport].
+ddg_report_empty() -> DdgUnlockReport = DdgUnlockReport(
+  tier1_count: 0,
+  tier2_count: 0,
+  tier3_count: 0,
+  alias_free_vectorize_eligible: false,
+  vectorizable_values: [],
+  non_affine_swizzle_guards: 0,
+  hyperplane_unlocks: [],
+  bounded_lookback_unlocks: [],
+  runtime_guarded_lookbacks: 0,
+  report_digest: digest_zero(),
+);

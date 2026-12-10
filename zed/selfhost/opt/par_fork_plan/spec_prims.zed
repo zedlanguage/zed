@@ -1,0 +1,252 @@
+//! Fail-closed primitive-op safety allowlist and static domain proof helpers for speculative arms.
+//!
+//! Mirrors: crates/zed-opt/src/par_fork_plan/spec_admit.rs (`is_pure_total_spec_prim`,
+//! `is_impure_or_callback_spec_prim`, `check_spec_prim`, `value_statically_positive`, and
+//! `value_statically_nonzero`) in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Rejects every unproved fallible primitive with `#guardDependentTrapHazard`.
+//! - Rejects every TRMC/callback primitive with `#impureOrUnbounded`.
+
+import intern.interner.{SymId, sym_id, sym_id_eq};
+
+import opt.par_fork_plan.quantum_order.{pf_empty_node, pf_empty_value_def};
+
+import opt.par_fork_plan.types.{SpecArmReject};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirRecordField};
+
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs};
+
+import zir.ir_ops.{PrimOp};
+
+/// Returns `true` iff [op] is in the fail-closed pure, total, non-callback speculation allowlist.
+///
+/// ## Params
+/// - [op]: Candidate `PrimOp`.
+///
+/// ## Returns
+/// `true` iff unconditionally pure and trap-free.
+local is_pure_total_spec_prim(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #neg -> true,
+  #abs -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #and -> true,
+  #or -> true,
+  #not -> true,
+  #xor -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #tupleMake -> true,
+  #arrayMake -> true,
+  #arrayLen -> true,
+  #arrayPush -> true,
+  #arrayConcat -> true,
+  #atomWrap(_) -> true,
+  #atomIs(_) -> true,
+  #isAnyAtom -> true,
+  #recordMake -> true,
+  #mapMake -> true,
+  #mapSet -> true,
+  #mapRemove -> true,
+  #mapLen -> true,
+  #mapContains -> true,
+  #mapKeys -> true,
+  #mapValues -> true,
+  #mapImage -> true,
+  #setMake -> true,
+  #setInsert -> true,
+  #setRemove -> true,
+  #setContains -> true,
+  #setLen -> true,
+  #setUnion -> true,
+  #setInter -> true,
+  #setDiff -> true,
+  #bytesMake -> true,
+  #bytesLen -> true,
+  #bytesConcat -> true,
+  #strLen -> true,
+  #strByteLen -> true,
+  #strBytes -> true,
+  #strSlice -> true,
+  #castToF64 -> true,
+  #castToF32 -> true,
+  #castToStr -> true,
+  #castF32ToStr -> true,
+  #strCodepoints -> true,
+  #strSplit -> true,
+  #strLower -> true,
+  #strUpper -> true,
+  #strTrim -> true,
+  #rangeMake(_) -> true,
+  #rangeMakeOpen -> true,
+  #rangeLen -> true,
+  #rangeContains -> true,
+  #seqMake -> true,
+  #seqConcat -> true,
+  #seqOrderedValues -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [op] mutates TRMC hole slots or invokes higher-order callbacks.
+///
+/// ## Params
+/// - [op]: Candidate `PrimOp`.
+///
+/// ## Returns
+/// `true` for `#impureOrUnbounded` primitive operations.
+local is_impure_or_callback_spec_prim(op: PrimOp) -> bool = match op {
+  #boxAllocZeroed -> true,
+  #writeHoleSlot -> true,
+  #reindex -> true,
+  #group -> true,
+  #discard -> true,
+  #seqSliceByKey -> true,
+  #seqSort -> true,
+  #seqChunkBy -> true,
+  #prefixScan -> true,
+  #join3 -> true,
+  _ -> false,
+};
+
+/// Checks whether integer value [vid] is statically proved strictly positive (`> 0`).
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` when interval lower bound `> 0` or defined by a positive integer constant.
+local value_statically_positive(module: ZirModule, vid: int) -> bool {
+  dom_pos = match zir_edge_fact(module, vid) {
+    #some(ef) -> match ef.domain {
+      #none -> false,
+      dom -> match dom.interval { #none -> false, iv -> match iv.lo { #some(l) -> l > 0, #none -> false } },
+    },
+    #none -> false,
+  };
+  if dom_pos { true } else if vid >= 0 && vid < module.values.len {
+    vd = module.values[vid] else #outOfBounds -> pf_empty_value_def();
+    match vd.origin {
+      #nodeOutput(nid, _) -> if nid >= 0 && nid < module.nodes.len {
+        nd = module.nodes[nid] else #outOfBounds -> pf_empty_node();
+        match nd.kind {
+          #constVal(cid) -> match zir_const_val(module, cid) {
+            #some(cv) -> match cv { #int(v) -> v > 0, _ -> false },
+            #none -> false,
+          },
+          _ -> false,
+        }
+      } else { false },
+      _ -> false,
+    }
+  } else { false }
+}
+
+/// Checks whether integer value [vid] is statically proved non-zero (`!= 0`).
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` when interval excludes `0` or defined by a non-zero integer constant.
+local value_statically_nonzero(module: ZirModule, vid: int) -> bool {
+  dom_nz = match zir_edge_fact(module, vid) {
+    #some(ef) -> match ef.domain {
+      #none -> false,
+      dom -> match dom.interval {
+        #none -> false,
+        iv -> match iv.lo { #some(l) -> l > 0, #none -> false }
+          || match iv.hi { #some(h) -> h < 0, #none -> false },
+      },
+    },
+    #none -> false,
+  };
+  if dom_nz { true } else if vid >= 0 && vid < module.values.len {
+    vd = module.values[vid] else #outOfBounds -> pf_empty_value_def();
+    match vd.origin {
+      #nodeOutput(nid, _) -> if nid >= 0 && nid < module.nodes.len {
+        nd = module.nodes[nid] else #outOfBounds -> pf_empty_node();
+        match nd.kind {
+          #constVal(cid) -> match zir_const_val(module, cid) {
+            #some(cv) -> match cv { #int(v) -> v != 0, _ -> false },
+            #none -> false,
+          },
+          _ -> false,
+        }
+      } else { false },
+      _ -> false,
+    }
+  } else { false }
+}
+
+/// Returns `true` when record-typed value [v0] statically contains field [field].
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [v0]: Receiver `ValueId`.
+/// - [field]: Target field `SymId`.
+///
+/// ## Returns
+/// `true` iff receiver has `#record(fs)` containing [field].
+local record_has_field(module: ZirModule, v0: int, field: SymId) -> bool {
+  def_f = ZirRecordField(field: sym_id(-1), ty: #unknown);
+  match zir_edge_fact(module, v0) {
+    #some(ef) -> match ef.ty {
+      #record(fs) -> loop i {
+        initial .has = false;
+        while i < fs.len && !has;
+        rf = fs[i] else #outOfBounds -> def_f;
+        if sym_id_eq(rf.field, field) {
+          has' = true;
+        };
+      }.has,
+      _ -> false,
+    },
+    #none -> false,
+  }
+}
+
+/// Audits a single `PrimOp` inside a speculative arm for purity and guard-independent trap freedom.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [nid]: Node `NodeId`.
+/// - [op]: Primitive opcode.
+///
+/// ## Returns
+/// `#ok` iff safe to speculate, else a `SpecArmReject`.
+check_spec_prim(module: ZirModule, nid: int, op: PrimOp) -> #ok | SpecArmReject {
+  if is_pure_total_spec_prim(op) { #ok } else if is_impure_or_callback_spec_prim(op) {
+    #impureOrUnbounded
+  } else {
+    ins = match zir_node_inputs(module, nid) { #some(xs) -> xs, #none -> [] };
+    safe = match op {
+      #div -> ins.len > 1 && value_statically_nonzero(module, get_int(ins, 1, -1)),
+      #mod -> ins.len > 1 && value_statically_positive(module, get_int(ins, 1, -1)),
+      #tupleGet(idx) -> if ins.len > 0 {
+        match zir_edge_fact(module, get_int(ins, 0, -1)) {
+          #some(ef) -> match ef.ty { #tuple(es) -> idx >= 0 && idx < es.len, _ -> false },
+          #none -> false,
+        }
+      } else { false },
+      #recordGet(field) -> ins.len > 0 && record_has_field(module, get_int(ins, 0, -1), field),
+      #recordWith(field) -> ins.len > 0 && record_has_field(module, get_int(ins, 0, -1), field),
+      _ -> false,
+    };
+    if safe then #ok else #guardDependentTrapHazard
+  }
+}

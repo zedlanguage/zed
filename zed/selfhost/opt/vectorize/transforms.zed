@@ -1,0 +1,331 @@
+//! Bounds-check elision classifier and affine hierarchical register-tiling planner.
+//!
+//! Mirrors: crates/zed-opt/src/vectorize/transforms.rs (bounds-check and `RegisterTilePlan` sections,
+//! `design/05-03 §5, §6.4(4)`). Boundary unswitching and `FastDiv` live in
+//! `opt.vectorize.transforms_fastdiv`.
+//!
+//! ## Invariants
+//! - Bounds checks are NEVER disabled by flags: elision occurs strictly when static domain bounds prove
+//!   `0 <= lo <= idx <= hi < len`.
+//! - [plan_register_tile] fails closed on non-affine XOR swizzle layouts (`!is_affine`), scalar targets, zero
+//!   vector registers, unsupported `f64`, and `@cryptosafe` floats, emitting a framed BLAKE3 digest
+//!   bit-identical to Rust `zed-opt`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import num.int.convert.{I128_MAX, I128_MIN, U64_MAX};
+
+import opt.vectorize.types.{
+  SimdElemKind,
+  SimdTargetSpec,
+  VecError,
+  register_tile_domain,
+  simd_elem_is_float,
+  simd_elem_tag,
+  simd_isa_tag,
+  simd_target_lanes_for,
+};
+
+import zir.arr.{get_int};
+
+import zir.facts.{DomainSummary, EdgeFact, int_interval_is_inverted};
+
+/// Fail-closed bounds-check lowering classification (`BoundsCheckPlan`, `design/05-03 §6.4(4)`).
+///
+/// ## Variants
+/// - [#elidedByDomain]: Domain statically proved `0 <= proven_lo <= idx <= proven_hi < len`.
+/// - [#singleUnsignedCmp]: Emit single unsigned comparison `(has_known_len, known_len)`.
+type BoundsCheckPlan = #elidedByDomain(int, int, int) | #singleUnsignedCmp(bool, int);
+
+/// Optional exact `i128` interval endpoints extracted from a `DomainSummary`.
+///
+/// ## Fields
+/// - [valid]: `false` when bottom, inverted (`lo > hi`), or out of `i128` range.
+/// - [has_lo]: `true` when [lo] is finite.
+/// - [lo]: Inclusive lower bound.
+/// - [has_hi]: `true` when [hi] is finite.
+/// - [hi]: Inclusive upper bound.
+struct OptIntervalBounds { valid: bool, has_lo: bool, lo: int, has_hi: bool, hi: int }
+
+/// Optional exact closed `(lo, hi)` bounds extracted from a domain summary.
+///
+/// ## Fields
+/// - [has_bounds]: `true` when both [lo] and [hi] are finite and non-empty.
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+struct OptExactBounds { has_bounds: bool, lo: int, hi: int }
+
+/// Returns `true` iff [v] fits within signed 128-bit bounds `[I128_MIN..=I128_MAX]`.
+///
+/// ## Params
+/// - [v]: Exact integer value.
+///
+/// ## Returns
+/// `true` when `I128_MIN <= v <= I128_MAX`.
+local fits_i128(v: int) -> bool = v >= I128_MIN && v <= I128_MAX;
+
+/// Extracts optional `i128` interval endpoints from [dom], rejecting bottom, inverted, or huge bounds.
+///
+/// ## Params
+/// - [dom]: Attached `DomainSummary`.
+///
+/// ## Returns
+/// Valid [OptIntervalBounds] or `valid = false` if bottom/inverted/out-of-range.
+local domain_interval_bounds(dom: DomainSummary) -> OptIntervalBounds = if dom.is_bottom {
+  OptIntervalBounds(valid: false, has_lo: false, lo: 0, has_hi: false, hi: 0)
+} else {
+  match dom.interval {
+    #none -> OptIntervalBounds(valid: true, has_lo: false, lo: 0, has_hi: false, hi: 0),
+    iv -> if int_interval_is_inverted(iv) {
+      OptIntervalBounds(valid: false, has_lo: false, lo: 0, has_hi: false, hi: 0)
+    } else {
+      (lo_ok, has_lo, lo_v) = match iv.lo { #none -> (true, false, 0), #some(v) -> (fits_i128(v), true, v) };
+      (hi_ok, has_hi, hi_v) = match iv.hi { #none -> (true, false, 0), #some(v) -> (fits_i128(v), true, v) };
+      if !lo_ok || !hi_ok {
+        OptIntervalBounds(valid: false, has_lo: false, lo: 0, has_hi: false, hi: 0)
+      } else { OptIntervalBounds(valid: true, has_lo:, lo: lo_v, has_hi:, hi: hi_v) }
+    },
+  }
+};
+
+/// Extracts exact closed `(lo, hi)` bounds from [dom], intersecting `finite_set` with `interval`.
+///
+/// ## Params
+/// - [dom]: Attached `DomainSummary`.
+///
+/// ## Returns
+/// Populated [OptExactBounds] when bounded, non-empty, and representable in `i128`.
+local domain_exact_bounds(dom: DomainSummary) -> OptExactBounds {
+  iv = domain_interval_bounds(dom);
+  if !iv.valid { OptExactBounds(has_bounds: false, lo: 0, hi: 0) } else {
+    match dom.finite_set {
+      #some(vals) -> {
+        scan = loop i {
+          initial .ok = true;
+          initial .count = 0;
+          initial .s_lo = 0;
+          initial .s_hi = 0;
+          while i < vals.len && ok;
+          v = get_int(vals, i, 0);
+          if !fits_i128(v) {
+            ok' = false;
+          } else {
+            in_lo = !iv.has_lo || v >= iv.lo;
+            in_hi = !iv.has_hi || v <= iv.hi;
+            if in_lo && in_hi {
+              if count == 0 {
+                s_lo' = v;
+                s_hi' = v;
+              } else {
+                if v < s_lo {
+                  s_lo' = v;
+                };
+                if v > s_hi {
+                  s_hi' = v;
+                };
+              };
+              count' = count + 1;
+            };
+          };
+        };
+        OptExactBounds(has_bounds: scan.ok && scan.count > 0, lo: scan.s_lo, hi: scan.s_hi)
+      },
+      #none -> if iv.has_lo && iv.has_hi { OptExactBounds(has_bounds: true, lo: iv.lo, hi: iv.hi) } else {
+        OptExactBounds(has_bounds: false, lo: 0, hi: 0)
+      },
+    }
+  }
+}
+
+/// Extracts a proved lower bound from [dom], refining via `finite_set` when present.
+///
+/// ## Params
+/// - [dom]: Attached `DomainSummary`.
+///
+/// ## Returns
+/// Record with `.has_lo` and `.lo`.
+local domain_lower_bound(dom: DomainSummary) -> { has_lo: bool, lo: int } {
+  iv = domain_interval_bounds(dom);
+  if !iv.valid {
+    {
+      .has_lo = false;
+      .lo = 0;
+    }
+  } else {
+    match dom.finite_set {
+      #some(_) -> {
+        ex = domain_exact_bounds(dom);
+        {
+          .has_lo = ex.has_bounds;
+          .lo = ex.lo;
+        }
+      },
+      #none -> {
+        .has_lo = iv.has_lo;
+        .lo = iv.lo;
+      },
+    }
+  }
+}
+
+/// Classifies a static-length indexing site against [dom] (`transforms::classify_bounds_check`).
+///
+/// Elides ONLY when [has_dom] holds and [dom] proves `0 <= lo <= hi < len`.
+///
+/// ## Params
+/// - [has_dom]: `true` when a domain summary is attached to the index edge.
+/// - [dom]: Attached `DomainSummary` for the index value.
+/// - [len]: Static collection length (`>= 0`).
+///
+/// ## Returns
+/// `#elidedByDomain(lo, hi, len)` or `#singleUnsignedCmp(true, len)`.
+classify_bounds_check_dom(has_dom: bool, dom: DomainSummary, len: int) -> BoundsCheckPlan = if len <= 0
+  || !has_dom { #singleUnsignedCmp(true, if len < 0 then 0 else len) } else {
+  ex = domain_exact_bounds(dom);
+  if ex.has_bounds && ex.lo >= 0 && ex.hi < len { #elidedByDomain(ex.lo, ex.hi, len) } else {
+    #singleUnsignedCmp(true, len)
+  }
+};
+
+/// Classifies a static-length indexing site using an `EdgeFact` (`classify_bounds_check`).
+///
+/// ## Params
+/// - [has_fact]: `true` when [fact] is present.
+/// - [fact]: Index value `EdgeFact`.
+/// - [len]: Static collection length.
+///
+/// ## Returns
+/// Certified [BoundsCheckPlan].
+classify_bounds_check(has_fact: bool, fact: EdgeFact, len: int) -> BoundsCheckPlan = if !has_fact {
+  #singleUnsignedCmp(true, if len < 0 then 0 else len)
+} else {
+  match fact.domain {
+    #none -> #singleUnsignedCmp(true, if len < 0 then 0 else len),
+    dom -> classify_bounds_check_dom(true, dom, len),
+  }
+};
+
+/// Classifies a dynamic-length indexing site using `DomainSummary` bounds.
+///
+/// Elides ONLY when `0 <= idx_lo <= idx_hi` and `len_lo > idx_hi` with `len_lo <= U64_MAX`.
+///
+/// ## Params
+/// - [has_idx]: `true` when [idx_dom] is present.
+/// - [idx_dom]: Index `DomainSummary`.
+/// - [has_len]: `true` when [len_dom] is present.
+/// - [len_dom]: Length `DomainSummary`.
+///
+/// ## Returns
+/// `#elidedByDomain(idx_lo, idx_hi, len_lo)` or `#singleUnsignedCmp(false, 0)`.
+classify_bounds_check_dynamic_dom(
+  has_idx: bool,
+  idx_dom: DomainSummary,
+  has_len: bool,
+  len_dom: DomainSummary,
+) -> BoundsCheckPlan = if !has_idx || !has_len { #singleUnsignedCmp(false, 0) } else {
+  idx_ex = domain_exact_bounds(idx_dom);
+  len_lb = domain_lower_bound(len_dom);
+  if idx_ex.has_bounds && idx_ex.lo >= 0 && len_lb.has_lo && len_lb.lo > idx_ex.hi && len_lb.lo <= U64_MAX {
+    #elidedByDomain(idx_ex.lo, idx_ex.hi, len_lb.lo)
+  } else { #singleUnsignedCmp(false, 0) }
+};
+
+/// Classifies a dynamic-length indexing site using `EdgeFact`s (`classify_bounds_check_dynamic`).
+///
+/// ## Params
+/// - [has_idx]: `true` when [idx_fact] is present.
+/// - [idx_fact]: Index value `EdgeFact`.
+/// - [has_len]: `true` when [len_fact] is present.
+/// - [len_fact]: Length value `EdgeFact`.
+///
+/// ## Returns
+/// Certified [BoundsCheckPlan].
+classify_bounds_check_dynamic(
+  has_idx: bool,
+  idx_fact: EdgeFact,
+  has_len: bool,
+  len_fact: EdgeFact,
+) -> BoundsCheckPlan = if !has_idx || !has_len { #singleUnsignedCmp(false, 0) } else {
+  match idx_fact.domain {
+    #none -> #singleUnsignedCmp(false, 0),
+    id_dom -> match len_fact.domain {
+      #none -> #singleUnsignedCmp(false, 0),
+      ln_dom -> classify_bounds_check_dynamic_dom(true, id_dom, true, ln_dom),
+    },
+  }
+};
+
+/// Minimal affine layout summary mirroring `ZirLayout::is_affine()`.
+///
+/// ## Fields
+/// - [is_affine]: `true` when purely integer-affine (no non-diagonal GF(2) XOR swizzle).
+struct ZirLayoutInfo { is_affine: bool }
+
+/// Hierarchical Hong-Kung register-tiling schedule `(mr, nr, ku)` (`RegisterTilePlan`).
+///
+/// ## Fields
+/// - [target]: Target `SimdTargetSpec`.
+/// - [elem]: Element carrier `SimdElemKind`.
+/// - [mr]: Rows per register micro-kernel tile (`>= 1`).
+/// - [nr]: Columns per register micro-kernel tile (exact multiple of [vec_lanes]).
+/// - [ku]: Inner `k`-loop unroll factor (`2` or `4`).
+/// - [vec_lanes]: SIMD lanes per vector register.
+/// - [accum_regs]: Accumulator vector registers consumed (`mr * (nr div vec_lanes)`).
+/// - [plan_digest]: Canonical framed BLAKE3 `Digest` over target, element, and tile geometry.
+struct RegisterTilePlan {
+  target: SimdTargetSpec,
+  elem: SimdElemKind,
+  mr: int,
+  nr: int,
+  ku: int,
+  vec_lanes: int,
+  accum_regs: int,
+  plan_digest: Digest,
+}
+
+/// Plans an affine register micro-kernel tile `(mr, nr, ku)` (`plan_register_tile`).
+///
+/// Fails closed on non-affine XOR swizzles, scalar targets, zero vector registers, `@cryptosafe` float
+/// elements, and targets lacking native `f64`.
+///
+/// ## Params
+/// - [layout]: Layout affine classification [ZirLayoutInfo].
+/// - [target]: Target `SimdTargetSpec`.
+/// - [elem]: Vector element carrier `SimdElemKind`.
+///
+/// ## Returns
+/// Certified [RegisterTilePlan] with bit-exact BLAKE3 digest, or `VecError`.
+plan_register_tile(layout: ZirLayoutInfo, target: SimdTargetSpec, elem: SimdElemKind) -> RegisterTilePlan
+  | VecError = if !layout.is_affine { #nonAffineSwizzleBlocked } else if target.vector_bits <= 0 {
+  #scalarTargetUnsupported(target.isa)
+} else if target.vector_regs <= 0 {
+  #insufficientVectorRegisters(target.isa)
+} else if target.is_cryptosafe_target && simd_elem_is_float(elem) {
+  #cryptosafeFloatForbidden(elem)
+} else if !target.supports_f64 && match elem { #f64 -> true, _ -> false } {
+  #unsupportedF64Target(target.isa)
+} else {
+  vec_lanes = simd_target_lanes_for(target, elem);
+  // Reserve up to 4 vector registers for A/B streaming loads and temporaries.
+  raw_budget = if target.vector_regs > 4 then target.vector_regs - 4 else 0;
+  budget = max(1, raw_budget);
+  n_vecs = if budget >= 24 { 3 } else if budget >= 8 { 2 } else { 1 };
+  mr_raw = budget div n_vecs;
+  mr = min(8, max(1, mr_raw));
+  nr = n_vecs * vec_lanes;
+  ku = if budget >= 16 then 4 else 2;
+  accum_regs = mr * n_vecs;
+  // Hash with exact `REGISTER_TILE_DOMAIN` field order matching Rust `transforms.rs`.
+  plan_digest = hasher_with_domain(register_tile_domain())
+    .write_bytes([simd_isa_tag(target.isa), simd_elem_tag(elem), 1])
+    .write_u32(target.vector_bits)
+    .write_u32(target.vector_regs)
+    .write_u64(mr)
+    .write_u64(nr)
+    .write_u64(ku)
+    .write_u64(vec_lanes)
+    .write_u64(accum_regs).finish;
+  RegisterTilePlan(target:, elem:, mr:, nr:, ku:, vec_lanes:, accum_regs:, plan_digest:)
+};

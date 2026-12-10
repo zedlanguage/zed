@@ -1,0 +1,382 @@
+//! Host-path leak auditing for cross-target linker command lines and ELF `DT_RPATH`/`DT_RUNPATH` entries.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call/seal_paths.rs
+
+import codegen.ffi_call.error.{FfiCallError};
+
+import codegen.s1_core.str_util.{is_ascii_alpha, str_contains, str_find, str_starts_with};
+
+/// Expected value shape for a pending linker option flag.
+type ValueKind = #pathVal | #interpPath | #rpathList | #yDirList;
+
+/// Checks that [raw] contains zero ASCII control bytes (`< 0x20` or `0x7f`).
+local check_no_control_bytes(raw: Utf8String, full_arg: Utf8String) -> #ok | #err(FfiCallError) {
+  n = raw.byte_len;
+  bad = loop i {
+    initial .hit = false;
+    while i < n && !hit;
+    b = raw.byte_at(i) else #outOfBounds -> 0;
+    if b < 32 || b == 127 {
+      hit' = true;
+    };
+  }.hit;
+  if bad { #err(#hostPathLeak(full_arg, "control character forbidden in linker argument or rpath")) } else {
+    #ok
+  }
+}
+
+/// Returns `true` iff [path] has a `..` component separated by `/` or `\`.
+local has_dotdot_segment(path: Utf8String) -> bool {
+  parts = path.split("/");
+  loop i {
+    initial .hit = false;
+    while i < parts.len && !hit;
+    p = parts[i] else #outOfBounds -> "";
+    if p == ".." {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Returns `true` iff [raw] contains a Windows drive-letter prefix such as `C:\` or `C:/`.
+local contains_windows_drive_path(raw: Utf8String) -> bool {
+  n = raw.byte_len;
+  if n < 2 { false } else {
+    loop i {
+      initial .hit = false;
+      while i + 1 < n && !hit;
+      b0 = raw.byte_at(i) else #outOfBounds -> 0;
+      b1 = raw.byte_at(i + 1) else #outOfBounds -> 0;
+      if is_ascii_alpha(b0) && b1 == 58 {
+        nxt = if i + 2 < n then (raw.byte_at(i + 2) else #outOfBounds -> 0) else 0;
+        if nxt == 92 {
+          hit' = true;
+        } else {
+          prev = if i > 0 then (raw.byte_at(i - 1) else #outOfBounds -> 0) else 0;
+          at_b = i == 0 || prev == 58;
+          pre = raw.slice(0, i);
+          no_sep = !str_contains(pre, "/") && !str_contains(pre, ":");
+          joined_drv = i >= 2 && str_starts_with(raw, "-") && no_sep;
+          not_orig = !str_starts_with(raw, "$ORIGIN:") && !str_starts_with(raw, "$" ++ "{ORIGIN}:");
+          non_orig = nxt == 47 && no_sep && not_orig;
+          if at_b || joined_drv || non_orig {
+            hit' = true;
+          };
+        };
+      };
+    }.hit
+  }
+}
+
+/// Strips leading `:`, `=`, `$SYSROOT`, or `${SYSROOT}` prefixes from linker path values.
+local strip_linker_path_prefixes(raw0: Utf8String) -> (Utf8String, bool) {
+  r = loop {
+    initial .cur = raw0;
+    initial .stripped = false;
+    initial done = false;
+    while !done;
+    if str_starts_with(cur, ":") {
+      cur' = cur.slice(1, cur.byte_len);
+    } else if str_starts_with(cur, "=") {
+      cur' = cur.slice(1, cur.byte_len);
+      stripped' = true;
+    } else if str_starts_with(cur, "$SYSROOT") {
+      cur' = cur.slice(8, cur.byte_len);
+      stripped' = true;
+    } else if str_starts_with(cur, "$" ++ "{SYSROOT}") {
+      cur' = cur.slice(10, cur.byte_len);
+      stripped' = true;
+    } else {
+      done' = true;
+    };
+  };
+  (r.cur, r.stripped)
+}
+
+/// Returns `true` iff [path] is inside the allowlisted system library directories.
+local is_allowed_system_lib_path(path: Utf8String) -> bool {
+  if str_contains(path, ";")
+    || str_contains(path, ",")
+    || str_contains(path, "=")
+    || str_contains(path, ":")
+    || str_contains(path, "\\") { false } else {
+    allowed = ["/lib", "/lib64", "/usr/lib", "/usr/lib64"];
+    loop i {
+      initial .ok = false;
+      while i < allowed.len && !ok;
+      pref = allowed[i] else #outOfBounds -> "";
+      if path == pref || str_starts_with(path, pref ++ "/") {
+        ok' = true;
+      };
+    }.ok
+  }
+}
+
+/// Audits one cleaned path token against host-path leaks, backslashes, `..`, and drive letters.
+check_host_path_token(path: Utf8String, full_arg: Utf8String) -> #ok | #err(FfiCallError) {
+  cleaned, stripped = strip_linker_path_prefixes(path);
+  if path != "" && (cleaned == "" || cleaned == "/" || stripped && !str_starts_with(cleaned, "/")) {
+    #err(#hostPathLeak(full_arg, "empty, root-only, or relative sysroot-prefixed linker path forbidden"))
+  } else if str_contains(cleaned, "\\") {
+    #err(#hostPathLeak(full_arg, "backslash path separator forbidden in link plan"))
+  } else if contains_windows_drive_path(cleaned) {
+    #err(#hostPathLeak(full_arg, "Windows drive path leaked into link plan"))
+  } else if has_dotdot_segment(cleaned) {
+    #err(#hostPathLeak(full_arg, "path traversal segment `..` forbidden in link plan"))
+  } else if str_starts_with(cleaned, "/") && !is_allowed_system_lib_path(cleaned) {
+    #err(#hostPathLeak(full_arg, "absolute host filesystem path leaked into link plan"))
+  } else { #ok }
+}
+
+/// Audits a colon-separated `DT_RPATH` / `DT_RUNPATH` / `-rpath` search list.
+audit_rpath_list(raw: Utf8String, full_arg: Utf8String) -> #ok | #err(FfiCallError) {
+  match check_no_control_bytes(raw, full_arg) {
+    #err(e) -> #err(e),
+    #ok -> if str_contains(raw, ";") {
+      #err(#hostPathLeak(full_arg, "semicolon separator forbidden in rpath"))
+    } else if contains_windows_drive_path(raw) {
+      #err(#hostPathLeak(full_arg, "Windows drive path leaked into rpath"))
+    } else {
+      segs = raw.split(":");
+      r = loop i {
+        initial .err: #none | #some(FfiCallError) = #none;
+        while i < segs.len && match err { #none -> true, #some(_) -> false };
+        seg = segs[i] else #outOfBounds -> "";
+        if seg == "" {
+          err' = #some(#hostPathLeak(full_arg, "empty rpath segment (CWD search) forbidden"));
+        } else if str_contains(seg, "\\") {
+          err' = #some(#hostPathLeak(full_arg, "backslash separator forbidden in rpath"));
+        } else if has_dotdot_segment(seg) {
+          err' = #some(#hostPathLeak(full_arg, "path traversal segment `..` forbidden in rpath"));
+        } else if str_starts_with(seg, "$ORIGIN") || str_starts_with(seg, "$" ++ "{ORIGIN}") {
+          plen = if str_starts_with(seg, "$" ++ "{ORIGIN}") then 9 else 7;
+          tail = seg.slice(plen, seg.byte_len);
+          if tail != "" && !str_starts_with(tail, "/") {
+            err' = #some(#hostPathLeak(full_arg, "invalid `$ORIGIN` boundary in rpath"));
+          };
+        } else if !str_starts_with(seg, "/") {
+          err' = #some(#hostPathLeak(full_arg, "relative rpath segment (CWD search) forbidden"));
+        } else {
+          err' = match check_host_path_token(seg, full_arg) { #err(e) -> #some(e), #ok -> err };
+        };
+      }.err;
+      match r { #some(e) -> #err(e), #none -> #ok }
+    },
+  }
+}
+
+/// Unfolds `-Xlinker`, `--for-linker`, `--linker-option`, and `-Wl,...` wrappers into flat tokens.
+local unfold_linker_tokens(args: [Utf8String]) -> #ok([(Utf8String, Utf8String)]) | #err(FfiCallError) {
+  r = loop i {
+    initial .out: [(Utf8String, Utf8String)] = [];
+    initial .fwd: #none | #some(Utf8String) = #none;
+    initial .err: #none | #some(FfiCallError) = #none;
+    while i < args.len && match err { #none -> true, #some(_) -> false };
+    s = args[i] else #outOfBounds -> "";
+    match check_no_control_bytes(s, s) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok -> match fwd {
+        #some(flag) -> if s == "" {
+          err' = #some(#hostPathLeak(flag, "empty forwarded linker wrapper argument forbidden"));
+        } else {
+          out' = out.push((s, s));
+          fwd' = #none;
+        },
+        #none -> if s == "" {
+          err' = #some(#hostPathLeak(s, "empty linker argument token forbidden"));
+        } else if s == "-Xlinker" || s == "--for-linker" || s == "--linker-option" {
+          fwd' = #some(s);
+        } else if str_starts_with(s, "-Xlinker=") {
+          rest = s.slice(9, s.byte_len);
+          if rest == "" {
+            err' = #some(#hostPathLeak(s, "empty forwarded linker wrapper argument forbidden"));
+          } else {
+            out' = out.push((rest, s));
+          };
+        } else if str_starts_with(s, "--for-linker=") {
+          rest = s.slice(13, s.byte_len);
+          if rest == "" {
+            err' = #some(#hostPathLeak(s, "empty forwarded linker wrapper argument forbidden"));
+          } else {
+            out' = out.push((rest, s));
+          };
+        } else if str_starts_with(s, "--linker-option=") {
+          rest = s.slice(16, s.byte_len);
+          if rest == "" {
+            err' = #some(#hostPathLeak(s, "empty forwarded linker wrapper argument forbidden"));
+          } else {
+            out' = out.push((rest, s));
+          };
+        } else if str_starts_with(s, "-Wl,") {
+          subs = s.slice(4, s.byte_len).split(",");
+          sr = loop si {
+            initial .acc = out;
+            initial .se: #none | #some(FfiCallError) = #none;
+            while si < subs.len && match se { #none -> true, #some(_) -> false };
+            sub = subs[si] else #outOfBounds -> "";
+            if sub == "" {
+              se' = #some(#hostPathLeak(s, "empty token inside `-Wl,` linker argument forbidden"));
+            } else {
+              acc' = acc.push((sub, s));
+            };
+          };
+          out' = sr.acc;
+          err' = sr.se;
+        } else {
+          out' = out.push((s, s));
+        },
+      },
+    };
+  };
+  match r.err {
+    #some(e) -> #err(e),
+    #none -> match r.fwd {
+      #some(flag) -> #err(#hostPathLeak(flag, "dangling linker forwarding flag missing value")),
+      #none -> #ok(r.out),
+    },
+  }
+}
+
+/// Classifies a linker option flag requiring a following path, interpreter, or rpath value.
+local classify_flag(flag: Utf8String) -> ValueKind | #none {
+  if flag == "-dynamic-linker" || flag == "--dynamic-linker" || flag == "-I" { #interpPath } else if flag
+    == "-rpath"
+    || flag == "--rpath"
+    || flag == "-R"
+    || flag == "-just-symbols"
+    || flag == "--just-symbols"
+    || flag == "-rpath-link"
+    || flag == "--rpath-link" { #rpathList } else if flag == "-Y" { #yDirList } else if flag == "-L"
+    || flag == "--library-path"
+    || flag == "-l"
+    || flag == "--library"
+    || flag == "--sysroot"
+    || flag == "-isysroot"
+    || flag == "-syslibroot"
+    || flag == "-B"
+    || flag == "-F"
+    || flag == "-T"
+    || flag == "--script"
+    || flag == "--version-script"
+    || flag == "--dynamic-list"
+    || flag == "-o"
+    || flag == "--output"
+    || flag == "-h"
+    || flag == "-soname"
+    || flag == "--soname"
+    || flag == "-f"
+    || flag == "-P"
+    || flag == "-c" { #pathVal } else { #none }
+}
+
+/// Audits a single value belonging to a pending path/rpath/interp flag.
+local audit_pending_value(kind: ValueKind, val: Utf8String, full_arg: Utf8String) -> #ok
+  | #err(FfiCallError) {
+  match check_no_control_bytes(val, full_arg) {
+    #err(e) -> #err(e),
+    #ok -> match kind {
+      #rpathList -> audit_rpath_list(val, full_arg),
+      #yDirList -> audit_rpath_list(
+        if str_starts_with(val, "P,") then val.slice(2, val.byte_len) else val,
+        full_arg,
+      ),
+      _ -> if str_starts_with(val, "@") {
+        #err(#hostPathLeak(full_arg, "linker response file `@...` forbidden in sealed link plan"))
+      } else if kind == #interpPath && !str_starts_with(val, "/") {
+        #err(#hostPathLeak(full_arg, "relative dynamic linker interpreter path forbidden"))
+      } else { check_host_path_token(val, full_arg) },
+    },
+  }
+}
+
+/// Audits cross-target linker invocation arguments for leaked host filesystem paths.
+audit_link_plan_paths(args: [Utf8String]) -> #ok | #err(FfiCallError) {
+  match unfold_linker_tokens(args) {
+    #err(e) -> #err(e),
+    #ok(flat) -> {
+      r = loop i {
+        initial .pend: #none | #some((ValueKind, Utf8String)) = #none;
+        initial .err: #none | #some(FfiCallError) = #none;
+        while i < flat.len && match err { #none -> true, #some(_) -> false };
+        tok, full_arg = flat[i] else #outOfBounds -> ("", "");
+        step_err, next_skip = match pend {
+          #some((pk, _)) -> (audit_pending_value(pk, tok, full_arg), !str_starts_with(tok, "-")),
+          #none -> (#ok, false),
+        };
+        match step_err {
+          #err(e) -> {
+            err' = #some(e);
+            pend' = #none;
+          },
+          #ok -> if next_skip {
+            pend' = #none;
+          } else if str_starts_with(tok, "@") {
+            err' = #some(#hostPathLeak(full_arg, "linker response file `@...` forbidden"));
+            pend' = #none;
+          } else {
+            match classify_flag(tok) {
+              #none -> {
+                pend' = #none;
+                err' = match audit_joined_or_bare(tok, full_arg) { #err(e2) -> #some(e2), #ok -> err };
+              },
+              vk -> {
+                pend' = #some((vk, full_arg));
+              },
+            };
+          },
+        };
+      };
+      match r.err {
+        #some(e) -> #err(e),
+        #none -> match r.pend {
+          #some((_, farg)) -> #err(#hostPathLeak(farg, "dangling linker path flag missing value")),
+          #none -> #ok,
+        },
+      }
+    },
+  }
+}
+
+/// Audits joined-prefix (`-L/x`, `-R/x`, `-isysroot/x`), `--flag=val`, or bare tokens.
+local audit_joined_or_bare(tok: Utf8String, full_arg: Utf8String) -> #ok | #err(FfiCallError) {
+  if str_starts_with(tok, "-R") {
+    audit_rpath_list(tok.slice(2, tok.byte_len), full_arg)
+  } else if str_starts_with(tok, "-Y") {
+    audit_pending_value(#yDirList, tok.slice(2, tok.byte_len), full_arg)
+  } else if str_starts_with(tok, "-I") {
+    audit_pending_value(#interpPath, tok.slice(2, tok.byte_len), full_arg)
+  } else if str_starts_with(tok, "-isysroot") {
+    audit_pending_value(#pathVal, tok.slice(9, tok.byte_len), full_arg)
+  } else if str_starts_with(tok, "-L")
+    || str_starts_with(tok, "-B")
+    || str_starts_with(tok, "-F")
+    || str_starts_with(tok, "-T")
+    || str_starts_with(tok, "-o")
+    || str_starts_with(tok, "-h")
+    || str_starts_with(tok, "-f")
+    || str_starts_with(tok, "-P")
+    || str_starts_with(tok, "-c") {
+    audit_pending_value(#pathVal, tok.slice(2, tok.byte_len), full_arg)
+  } else if str_starts_with(tok, "-l:") {
+    audit_pending_value(#pathVal, tok.slice(3, tok.byte_len), full_arg)
+  } else {
+    match str_find(tok, "=") {
+      #none -> check_host_path_token(tok, full_arg),
+      eq_pos -> {
+        fl = tok.slice(0, eq_pos);
+        vl = tok.slice(eq_pos + 1, tok.byte_len);
+        if !str_starts_with(fl, "-") {
+          #err(#hostPathLeak(full_arg, "bare non-option linker token containing `=` forbidden"))
+        } else {
+          match classify_flag(fl) {
+            #interpPath -> audit_pending_value(#interpPath, vl, full_arg),
+            #rpathList -> audit_rpath_list(vl, full_arg),
+            _ -> audit_pending_value(#pathVal, vl, full_arg),
+          }
+        }
+      },
+    }
+  }
+}

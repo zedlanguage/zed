@@ -1,0 +1,286 @@
+//! Host-target validation, argument projection/splicing, and ZIR-type classification for `rt_compile_jit`.
+//!
+//! Mirrors: crates/zed-driver/src/rt_compile_jit/invoke.rs (`design/05-02 §3.6(3)`) over live `zir.facts` and
+//! `zir.ir`.
+
+import driver.s2_core.types.{OptLevel};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule};
+
+/// Runtime compilation target descriptor (`zed_stage::rt_compile::CompileTargetSpec`).
+///
+/// ## Fields
+/// - [target_id]: Canonical target triple/id string (e.g. `"x86_64-linux"`).
+/// - [arch]: Target CPU architecture (e.g. `"x86_64"`).
+/// - [os]: Target operating system (e.g. `"linux"`).
+/// - [opt_level]: Requested optimization level (`0` = Fast, `1` = Speed).
+/// - [enable_proof_opts]: Enables proof-driven lowering optimizations.
+struct CompileTargetSpec {
+  target_id: Utf8String,
+  arch: Utf8String,
+  os: Utf8String,
+  opt_level: int,
+  enable_proof_opts: bool,
+}
+
+/// Returns default host [CompileTargetSpec] (`"x86_64-linux"`).
+///
+/// ## Returns
+/// Default host target descriptor.
+host_default_target() -> CompileTargetSpec = CompileTargetSpec(
+  target_id: "x86_64-linux",
+  arch: "x86_64",
+  os: "linux",
+  opt_level: 1,
+  enable_proof_opts: true,
+);
+
+/// Verifies [target] matches [host] architecture and OS, failing closed on cross-target JIT requests.
+///
+/// ## Params
+/// - [target]: Requested [CompileTargetSpec].
+/// - [host]: Active host [CompileTargetSpec].
+///
+/// ## Returns
+/// `#ok` or `#err((target_id, host_id))`.
+verify_host_target(target: CompileTargetSpec, host: CompileTargetSpec) -> #ok
+  | #err((Utf8String, Utf8String)) = if target.arch == host.arch && target.os == host.os { #ok } else {
+  #err((target.target_id, host.target_id))
+};
+
+/// Maps integer optimization level tag (`0` = Fast, else Speed) to [OptLevel].
+///
+/// ## Params
+/// - [level]: Raw level integer.
+///
+/// ## Returns
+/// [OptLevel].
+map_rt_opt_level(level: int) -> OptLevel = if level == 0 then #optFast else #optSpeed;
+
+/// Static input slot descriptor for runtime Futamura specialization (`StaticInput`).
+///
+/// ## Variants
+/// - [#siConst(int)]: Known compile-time constant integer argument (`#clean`).
+/// - [#siDynamic]: Runtime dynamic argument supplied at invocation.
+type StaticSlot = #siConst(int) | #siDynamic;
+
+/// Splices [static_slots] with [dynamic_args], returning `(slot_values, trailing_dynamic_args)`.
+local splice_slot_args(static_slots: [StaticSlot], dynamic_args: [int]) -> ([#none | #some(int)], [int]) {
+  st = loop i {
+    initial .slots: [#none | #some(int)] = [];
+    initial .di = 0;
+    while i < static_slots.len;
+    (ns, ndi) = match static_slots[i] {
+      #outOfBounds -> (slots, di),
+      #siConst(v) -> (slots.push(#some(v)), di),
+      #siDynamic -> if di < dynamic_args.len {
+        (slots.push(#some(get_int(dynamic_args, di, 0))), di + 1)
+      } else { (slots.push(#none), di) },
+    };
+    slots' = ns;
+    di' = ndi;
+  };
+  trailing = loop {
+    initial j = st.di;
+    initial .out: [int] = [];
+    while j < dynamic_args.len;
+    out' = out.push(get_int(dynamic_args, j, 0));
+    j' = j + 1;
+  }.out;
+  (st.slots, trailing)
+}
+
+/// Builds the full argument vector for unspecialized fallback execution (`splice_unspecialized_args`).
+///
+/// ## Params
+/// - [static_slots]: Static/dynamic slot specifications.
+/// - [dynamic_args]: Runtime dynamic arguments.
+///
+/// ## Returns
+/// Complete positional argument list for the unspecialized target function.
+splice_unspecialized_args(static_slots: [StaticSlot], dynamic_args: [int]) -> [int] {
+  (slots, trailing) = splice_slot_args(static_slots, dynamic_args);
+  head = loop i {
+    initial .out: [int] = [];
+    while i < slots.len;
+    out' = match slots[i] { #outOfBounds -> out, #none -> out, #some(v) -> out.push(v) };
+  }.out;
+  head.concat(trailing)
+}
+
+/// Projects runtime arguments onto [surviving_params] for a specialized function (`project_surviving_args`).
+///
+/// ## Params
+/// - [static_slots]: Static/dynamic slot specifications.
+/// - [dynamic_args]: Runtime dynamic arguments.
+/// - [surviving_params]: Original parameter indices surviving in the specialized residual function.
+///
+/// ## Returns
+/// Projected argument list matching specialized ABI.
+project_surviving_args(static_slots: [StaticSlot], dynamic_args: [int], surviving_params: [int]) -> [int] {
+  (slots, trailing) = splice_slot_args(static_slots, dynamic_args);
+  proj = loop i {
+    initial .out: [int] = [];
+    while i < surviving_params.len;
+    idx = get_int(surviving_params, i, -1);
+    val_opt = if idx >= 0 && idx < slots.len { slots[idx] else #outOfBounds -> #none } else if idx
+      >= slots.len
+      && idx - slots.len < trailing.len { #some(get_int(trailing, idx - slots.len, 0)) } else { #none };
+    out' = match val_opt { #none -> out, #some(v) -> out.push(v) };
+  }.out;
+  max_surv = loop i {
+    initial .m = 0;
+    while i < surviving_params.len;
+    cand = get_int(surviving_params, i, -1) + 1;
+    if cand > m {
+      m' = cand;
+    };
+  }.m;
+  decl_end = if static_slots.len > max_surv then static_slots.len else max_surv;
+  skip = if decl_end > static_slots.len then decl_end - static_slots.len else 0;
+  loop {
+    initial j = skip;
+    initial .out = proj;
+    while j < trailing.len;
+    out' = out.push(get_int(trailing, j, 0));
+    j' = j + 1;
+  }.out
+}
+
+/// Sequence container classification over `zir.facts.ZirType`.
+///
+/// ## Variants
+/// - [#zsArray(ZirType | #none)]: Unambiguously an array.
+/// - [#zsTuple([ZirType | #none])]: Unambiguously a tuple of exact length `len`.
+/// - [#zsAmbiguous]: Mixed array/tuple, `#unknown`, or non-sequence.
+type ZirSeqKind = #zsArray(ZirType | #none) | #zsTuple([ZirType | #none]) | #zsAmbiguous;
+
+/// Family container classification over `zir.facts.ZirType`.
+///
+/// ## Variants
+/// - [#zfSet(ZirType | #none)]: Unambiguously a set.
+/// - [#zfMap(ZirType | #none, ZirType | #none)]: Unambiguously a map.
+/// - [#zfAmbiguous]: Mixed set/map, `#unknown`, or non-family.
+type ZirFamilyKind = #zfSet(ZirType | #none) | #zfMap(ZirType | #none, ZirType | #none) | #zfAmbiguous;
+
+/// Classifies a [ZirType] for sequence marshaling (`classify_zir_seq_type`).
+///
+/// ## Params
+/// - [ty]: Optional [ZirType].
+/// - [len]: Expected runtime sequence length.
+///
+/// ## Returns
+/// [ZirSeqKind].
+classify_zir_seq_type(ty: ZirType | #none, len: int) -> ZirSeqKind = match ty {
+  #none -> #zsAmbiguous,
+  root -> {
+    st = loop {
+      initial stack: [ZirType] = [root];
+      initial .has_arr = false;
+      initial .has_tup = false;
+      initial .saw_unk = false;
+      initial .arr_ty: ZirType | #none = #none;
+      initial .tup_tys: [ZirType | #none] = [];
+      while stack.len > 0;
+      empty_zt: [ZirType] = [];
+      (rest, cur) = stack.pop() else #empty -> (empty_zt, #unknown);
+      (ns, nha, nht, nsu, nat, ntt) = match cur {
+        #union(alts) -> (rest.concat(alts), has_arr, has_tup, saw_unk, arr_ty, tup_tys),
+        #unknown -> (rest, has_arr, has_tup, true, arr_ty, tup_tys),
+        #array(elem) -> (rest, true, has_tup, saw_unk, elem, tup_tys),
+        #tuple(elems) -> if elems.len == len {
+          wrapped = loop i {
+            initial .o: [ZirType | #none] = [];
+            while i < elems.len;
+            o' = match elems[i] { #outOfBounds -> o.push(#none), e -> o.push(e) };
+          }.o;
+          (rest, has_arr, true, saw_unk, arr_ty, wrapped)
+        } else { (rest, has_arr, has_tup, saw_unk, arr_ty, tup_tys) },
+        _ -> (rest, has_arr, has_tup, saw_unk, arr_ty, tup_tys),
+      };
+      stack' = ns;
+      has_arr' = nha;
+      has_tup' = nht;
+      saw_unk' = nsu;
+      arr_ty' = nat;
+      tup_tys' = ntt;
+    };
+    if st.saw_unk || st.has_arr && st.has_tup || !st.has_arr && !st.has_tup {
+      #zsAmbiguous
+    } else if st.has_arr { #zsArray(st.arr_ty) } else { #zsTuple(st.tup_tys) }
+  },
+};
+
+/// Classifies a [ZirType] for family marshaling (`classify_zir_family_type`).
+///
+/// ## Params
+/// - [ty]: Optional [ZirType].
+///
+/// ## Returns
+/// [ZirFamilyKind].
+classify_zir_family_type(ty: ZirType | #none) -> ZirFamilyKind = match ty {
+  #none -> #zfAmbiguous,
+  root -> {
+    st = loop {
+      initial stack: [ZirType] = [root];
+      initial .has_set = false;
+      initial .has_map = false;
+      initial .saw_unk = false;
+      initial .set_ty: ZirType | #none = #none;
+      initial .mk: ZirType | #none = #none;
+      initial .mv: ZirType | #none = #none;
+      while stack.len > 0;
+      empty_zt: [ZirType] = [];
+      (rest, cur) = stack.pop() else #empty -> (empty_zt, #unknown);
+      (ns, nhs, nhm, nsu, nst, nmk, nmv) = match cur {
+        #union(alts) -> (rest.concat(alts), has_set, has_map, saw_unk, set_ty, mk, mv),
+        #unknown -> (rest, has_set, has_map, true, set_ty, mk, mv),
+        #set(e) -> (rest, true, has_map, saw_unk, e, mk, mv),
+        #map(k, v) -> (rest, has_set, true, saw_unk, set_ty, k, v),
+        _ -> (rest, has_set, has_map, saw_unk, set_ty, mk, mv),
+      };
+      stack' = ns;
+      has_set' = nhs;
+      has_map' = nhm;
+      saw_unk' = nsu;
+      set_ty' = nst;
+      mk' = nmk;
+      mv' = nmv;
+    };
+    if st.saw_unk || st.has_set && st.has_map || !st.has_set && !st.has_map {
+      #zfAmbiguous
+    } else if st.has_set { #zfSet(st.set_ty) } else { #zfMap(st.mk, st.mv) }
+  },
+};
+
+/// Extracts per-function parameter [ZirType] vectors from [zir_mod] (`extract_module_param_types`).
+///
+/// ## Params
+/// - [zir_mod]: Compiled [ZirModule].
+///
+/// ## Returns
+/// Per-function parameter `[ZirType]` arrays indexed by `FuncId`.
+extract_module_param_types(zir_mod: ZirModule) -> [[ZirType]] = loop fi {
+  initial .out: [[ZirType]] = [];
+  while fi < zir_mod.funcs.len;
+  ptys = match zir_mod.funcs[fi] {
+    #outOfBounds -> [],
+    fdef -> match zir_mod.regions[fdef.body] {
+      #outOfBounds -> [],
+      reg -> loop pi {
+        initial .ps: [ZirType] = [];
+        while pi < reg.params.len;
+        pv = get_int(reg.params, pi, -1);
+        ty = if pv >= 0 && pv < zir_mod.edge_facts.len {
+          match zir_mod.edge_facts[pv] { #outOfBounds -> #unknown, f -> f.ty }
+        } else { #unknown };
+        ps' = ps.push(ty);
+      }.ps,
+    },
+  };
+  out' = out.push(ptys);
+}.out;

@@ -1,0 +1,137 @@
+//! Pure-Zed differential and scaling probes for `driver.rpc_split.*` (all 9 modules).
+//!
+//! Pure compiler test probe (`PortCaps = []`) consumed by `r8_selfhost_port_driver_s2*.rs`.
+
+import driver.rpc_split.{rpc_split_self_check};
+
+import driver.rpc_split.bus.{rpc_bus_new};
+
+import driver.rpc_split.codegen.{escape_zed_string_lit, sanitize_ident};
+
+import driver.rpc_split.corpus30.{open_corpus_30_price_store, run_corpus_30_monolithic, run_corpus_30_split};
+
+import driver.rpc_split.frame.{RpcWireFrame, decode_wire_frame, decode_wire_frame_bounded, encode_wire_frame};
+
+import driver.rpc_split.plan.{build_corpus_30_split_plan};
+
+import driver.rpc_split.sanitize.{RpcParsedDoc, rpc_sanitize_policy_default, sanitize_inbound_frame};
+
+import driver.rpc_split.types.{rpc_wire_digest_from_bytes};
+
+import driver.rpc_split.validate.{has_forbidden_wire_lit_chars, is_allowed_client_capability};
+
+import hash.hasher.{hasher_hash_str};
+
+/// Differential probe encoding a wire frame to raw bytes (`0..=255`) matching Rust `encode_wire_frame`.
+///
+/// ## Params
+/// - [nonce]: Monotonic frame nonce.
+/// - [route_id]: Route identifier.
+/// - [payload]: Payload bytes (`0..=255`).
+/// - [digest_seed]: Seed string hashed to produce the 32-byte schema digest.
+///
+/// ## Returns
+/// Encoded wire frame byte vector, or `[]` on error.
+probe_rpc_encode_frame(nonce: int, route_id: Utf8String, payload: [int], digest_seed: Utf8String) -> [int] {
+  d = rpc_wire_digest_from_bytes(hasher_hash_str(#cert, digest_seed).as_bytes);
+  frame = RpcWireFrame(kind: #rfRequest, nonce:, schema_digest: d, route_id:, payload:);
+  match encode_wire_frame(frame) { #err(_) -> [], #ok(bs) -> bs }
+}
+
+/// Differential probe decoding a wire frame under [max_payload] returning `[ok_flag, nonce, payload_len]`.
+///
+/// ## Params
+/// - [wire]: Encoded wire bytes.
+/// - [max_payload]: Maximum allowed payload byte length.
+///
+/// ## Returns
+/// `[1, nonce, payload_len]` on valid frame, `[0, 0, 0]` on fail-closed rejection.
+probe_rpc_decode_frame(wire: [int], max_payload: int) -> [int] = match decode_wire_frame_bounded(
+  wire,
+  max_payload,
+) {
+  #err(_) -> [0, 0, 0],
+  #ok(f) -> [1, f.nonce, f.payload.len],
+};
+
+/// Differential probe checking `escape_zed_string_lit` and `sanitize_ident`.
+///
+/// ## Params
+/// - [raw_lit]: Raw string for escaping.
+/// - [raw_ident]: Raw route ID for identifier sanitization.
+///
+/// ## Returns
+/// `escaped ++ "|" ++ ident`.
+probe_rpc_codegen_escape(raw_lit: Utf8String, raw_ident: Utf8String) -> Utf8String = escape_zed_string_lit(
+  raw_lit,
+)
+  ++ "|"
+  ++ sanitize_ident(raw_ident);
+
+/// Differential probe checking `sanitize_inbound_frame` (`1 = clean`, `0 = rejected`).
+///
+/// ## Params
+/// - [route_id]: Target route identifier.
+/// - [tok]: Text leaf token.
+/// - [qty]: Signed integer leaf.
+///
+/// ## Returns
+/// `1` if accepted, `0` if rejected fail-closed.
+probe_rpc_sanitize(route_id: Utf8String, tok: Utf8String, qty: int) -> int {
+  doc = RpcParsedDoc(root_rule: "Request", raw_text: tok, leaves: [#plToken("item", tok), #plInt(qty)]);
+  match sanitize_inbound_frame(route_id, doc, #rpcUntrusted, rpc_sanitize_policy_default()) {
+    #ok(_) -> 1,
+    #err(_) -> 0,
+  }
+}
+
+/// Full reachability probe touching all 9 `rpc_split` modules.
+///
+/// ## Returns
+/// `1` when all checks succeed, `0` otherwise.
+probe_rpc_full_reach() -> int {
+  ok_self = rpc_split_self_check() == 1;
+  ok_val = is_allowed_client_capability("ui:dom")
+    && !is_allowed_client_capability("port:fs")
+    && has_forbidden_wire_lit_chars("bad$name");
+  hd = hasher_hash_str(#cert, "hs");
+  pd = hasher_hash_str(#cert, "pl");
+  gd = hasher_hash_str(#cert, "gr");
+  ok_plan = match build_corpus_30_split_plan(7, hd, pd, gd) {
+    #err(_) -> false,
+    #ok(plan) -> {
+      _ = rpc_bus_new(plan);
+      s0 = open_corpus_30_price_store();
+      m = run_corpus_30_monolithic(s0, "get apple\n");
+      sp = run_corpus_30_split(plan, s0, "get apple\n");
+      match m {
+        #err(_) -> false,
+        #ok(pm) -> match sp {
+          #err(_) -> false,
+          #ok(ps) -> {
+            (_, om) = pm;
+            (_, rep) = ps;
+            om == rep.output
+          },
+        },
+      }
+    },
+  };
+  if ok_self && ok_val && ok_plan then 1 else 0
+}
+
+/// Linear `O(N)` scaling probe encoding and decoding an [RpcWireFrame] with [payload] of size `N`.
+///
+/// ## Params
+/// - [payload]: Pre-built payload byte array (`0..=255`).
+///
+/// ## Returns
+/// Decoded payload length (`payload.len`), or `-1` on error.
+bench_rpc_frame_roundtrip(payload: [int]) -> int {
+  d = rpc_wire_digest_from_bytes([1, 2, 3, 4]);
+  frame = RpcWireFrame(kind: #rfRequest, nonce: 1, schema_digest: d, route_id: "api.answer", payload:);
+  match encode_wire_frame(frame) {
+    #err(_) -> -1,
+    #ok(wire) -> match decode_wire_frame(wire) { #err(_) -> -1, #ok(dec) -> dec.payload.len },
+  }
+}

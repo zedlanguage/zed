@@ -1,0 +1,225 @@
+//! `O(1)` fold/scan monoid classifiers for Groups B1 and B2 (`(MonoidOp, FoldCarrier)` to laws and `PrimOp`).
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_b2.rs (`finish_monoid`, `classify_prim_monoid`,
+//! `binary_lambda_prim`, `classify_scan_monoid`) plus
+//! `fold_plan_zir_map::{monoid_op_of, prim_op_of, carrier_of}` directly over live `opt.fold_plan` and
+//! `zir.ir_ops`.
+
+import opt.fold_plan.{FoldCarrier, FoldIdentity, MonoidOp, classify_monoid};
+
+import opt.laws.guards.{is_pure_total_region};
+
+import opt.laws.index.{ModuleIndex, idx_producer};
+
+import opt.laws.op_mask.{node_inputs_arr};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Classified monoid combiner descriptor mirroring `Option<(MonoidSpec, PrimOp)>`.
+///
+/// ## Fields
+/// - [found]: `true` when `(op, carrier)` forms a supported ZIR monoid.
+/// - [associative]: `true` iff `(a ⊕ b) ⊕ c ≡ a ⊕ (b ⊕ c)` bit-for-bit.
+/// - [commutative]: `true` iff `a ⊕ b ≡ b ⊕ a` bit-for-bit.
+/// - [idempotent]: `true` iff `a ⊕ a ≡ a`.
+/// - [exact]: `true` iff the combiner never rounds (non-IEEE).
+/// - [identity]: Exact `FoldIdentity` (`#noIdentity` when unmatched).
+/// - [prim_op]: Matching live ZIR `PrimOp`.
+struct ClassifiedMonoid {
+  found: bool,
+  associative: bool,
+  commutative: bool,
+  idempotent: bool,
+  exact: bool,
+  identity: FoldIdentity,
+  prim_op: PrimOp,
+}
+
+/// Returns an unmatched [ClassifiedMonoid] sentinel.
+local classified_monoid_none() -> ClassifiedMonoid = ClassifiedMonoid(
+  found: false,
+  associative: false,
+  commutative: false,
+  idempotent: false,
+  exact: false,
+  identity: #noIdentity,
+  prim_op: #add,
+);
+
+/// Maps a ZIR `PrimOp` to its `MonoidOp`, or `#none`.
+local monoid_op_of_prim(op: PrimOp) -> #none | #some(MonoidOp) = match op {
+  #add -> #some(#add),
+  #mul -> #some(#mul),
+  #and -> #some(#and),
+  #or -> #some(#or),
+  #bitAnd -> #some(#bitAnd),
+  #bitOr -> #some(#bitOr),
+  #bitXor -> #some(#bitXor),
+  #arrayConcat -> #some(#concat),
+  #bytesConcat -> #some(#concat),
+  _ -> #none,
+};
+
+/// Maps a classified `(MonoidOp, FoldCarrier)` back to its direct ZIR `PrimOp`, or `#none`.
+local prim_op_of_monoid(op: MonoidOp, carrier: FoldCarrier) -> #none | #some(PrimOp) = match op {
+  #add -> match carrier {
+    #int -> #some(#add),
+    #rat -> #some(#add),
+    #f64 -> #some(#add),
+    #f32 -> #some(#add),
+    _ -> #none,
+  },
+  #mul -> match carrier {
+    #int -> #some(#mul),
+    #rat -> #some(#mul),
+    #f64 -> #some(#mul),
+    #f32 -> #some(#mul),
+    _ -> #none,
+  },
+  #and -> if carrier == #bool then #some(#and) else #none,
+  #or -> if carrier == #bool then #some(#or) else #none,
+  #bitAnd -> if carrier == #int then #some(#bitAnd) else #none,
+  #bitOr -> if carrier == #int then #some(#bitOr) else #none,
+  #bitXor -> if carrier == #int then #some(#bitXor) else #none,
+  #concat -> match carrier { #array -> #some(#arrayConcat), #bytes -> #some(#bytesConcat), _ -> #none },
+  _ -> #none,
+};
+
+/// Maps a static `ZirType` to its `FoldCarrier`, or `#none`.
+local carrier_of_type(ty: ZirType) -> #none | #some(FoldCarrier) = match ty {
+  #int -> #some(#int),
+  #rat -> #some(#rat),
+  #bool -> #some(#bool),
+  #f64 -> #some(#f64),
+  #f32 -> #some(#f32),
+  #str -> #some(#str),
+  #bytes -> #some(#bytes),
+  #array(_) -> #some(#array),
+  _ -> #none,
+};
+
+/// Validates and classifies `(mop, carrier)` into a [ClassifiedMonoid] matching `finish_monoid`.
+local finish_monoid(mop: MonoidOp, carrier: FoldCarrier) -> ClassifiedMonoid = match classify_monoid(
+  mop,
+  carrier,
+) {
+  #unsupportedCombiner(_, _) -> classified_monoid_none(),
+  #policyRejected(_, _, _, _) -> classified_monoid_none(),
+  #carrierMismatch(_, _) -> classified_monoid_none(),
+  spec -> match prim_op_of_monoid(mop, carrier) {
+    #some(prim_op) -> ClassifiedMonoid(
+      found: true,
+      associative: spec.props.associative,
+      commutative: spec.props.commutative,
+      idempotent: spec.props.idempotent,
+      exact: spec.props.exact,
+      identity: spec.identity,
+      prim_op:,
+    ),
+    #none -> classified_monoid_none(),
+  },
+};
+
+/// Classifies a primitive combiner [op] over static output type [out_ty].
+///
+/// Mirrors `group_b2.rs::classify_prim_monoid`.
+///
+/// ## Params
+/// - [op]: Candidate `PrimOp`.
+/// - [out_ty]: Static output `ZirType`.
+///
+/// ## Returns
+/// Populated [ClassifiedMonoid].
+classify_prim_monoid(op: PrimOp, out_ty: ZirType) -> ClassifiedMonoid = match (
+  monoid_op_of_prim(op),
+  carrier_of_type(out_ty),
+) {
+  (#some(mop), #some(carrier)) -> finish_monoid(mop, carrier),
+  _ -> classified_monoid_none(),
+};
+
+/// Recognizes a pure 2-arg binary primitive lambda `λ(a, b). op(a, b)` matching `binary_lambda_prim`.
+local binary_lambda_prim(m: ZirModule, idx: ModuleIndex, val: int) -> #none | #some(PrimOp) {
+  prod = idx_producer(idx, val);
+  if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    match nd.kind {
+      #lambda(body, _, _) -> if body < 0 || body >= m.regions.len || !is_pure_total_region(idx, body) {
+        #none
+      } else {
+        reg: Region = m.regions[body] else #outOfBounds -> default_region();
+        if reg.params.len != 2 || reg.results.len != 1 { #none } else {
+          rp = idx_producer(idx, get_int(reg.results, 0, -1));
+          if rp < 0 || rp >= m.nodes.len { #none } else {
+            rnd = m.nodes[rp] else #outOfBounds -> default_node();
+            r_ins = node_inputs_arr(m, rp);
+            match rnd.kind {
+              #prim(op) -> if r_ins.len == 2
+                && get_int(r_ins, 0, -1) == get_int(reg.params, 0, -2)
+                && get_int(r_ins, 1, -1) == get_int(reg.params, 1, -2) { #some(op) } else { #none },
+              _ -> #none,
+            }
+          }
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Classifies a `#prefixScan` step combiner from packed [flags] and [step_fn] over [out_ty].
+///
+/// Mirrors `group_b2.rs::classify_scan_monoid`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [step_fn]: `#prefixScan` step operand `ValueId`.
+/// - [flags]: Packed `#prefixScan` flags integer.
+/// - [out_ty]: Output element `ZirType`.
+///
+/// ## Returns
+/// Populated [ClassifiedMonoid].
+classify_scan_monoid(
+  m: ZirModule,
+  idx: ModuleIndex,
+  step_fn: int,
+  flags: int,
+  out_ty: ZirType,
+) -> ClassifiedMonoid = match carrier_of_type(out_ty) {
+  #none -> classified_monoid_none(),
+  #some(out_carrier) -> {
+    fast = bitAnd(shr(flags, 5), 31);
+    pair: #none | #some((MonoidOp, FoldCarrier)) = match fast {
+      1 -> #some((#add, #int)),
+      2 -> #some((#mul, #int)),
+      5 -> #some((#bitAnd, #int)),
+      6 -> #some((#bitOr, #int)),
+      7 -> #some((#bitXor, #int)),
+      8 -> #some((#and, #bool)),
+      9 -> #some((#or, #bool)),
+      _ -> match binary_lambda_prim(m, idx, step_fn) {
+        #some(op_b) -> match monoid_op_of_prim(op_b) {
+          #some(mop_b) -> #some((mop_b, out_carrier)),
+          #none -> #none,
+        },
+        #none -> #none,
+      },
+    };
+    match pair {
+      #some((mop, carrier)) -> if carrier == out_carrier then finish_monoid(
+        mop,
+        carrier,
+      ) else classified_monoid_none(),
+      #none -> classified_monoid_none(),
+    }
+  },
+};

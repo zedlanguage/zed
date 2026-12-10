@@ -1,0 +1,312 @@
+//! Break-guarded fixpoint loop RVSDG matcher for `opt.converge`.
+//!
+//! Mirrors: crates/zed-opt/src/converge/analyze_loop_break.rs in pure `SyntaxMode::DotAssign` Zed directly
+//! over live `zir.*`, recognizing
+//! `loop { initial cur = v; p = step(env..., cur); if p == cur { break; }; cur' = p; }.cur`.
+//!
+//! ## Invariants
+//! - The break predicate must stop strictly when the new state equals the old one, in either operand order or
+//!   negated form, and the step must directly invoke a pure non-recursive helper.
+
+import opt.converge.analyze_loop_step.{
+  cmp_pair,
+  extract_gen_var_result,
+  extract_theta_from_gen_buf,
+  is_fixpoint_continue_pred,
+  verify_step_apply_val,
+};
+
+import opt.converge.analyze_util.{
+  def_of,
+  find_pos,
+  match_bool_const,
+  match_int_const,
+  node_ins,
+  node_kind_opt,
+  node_outs,
+  peel_load_param,
+  resolve_in_region,
+  single_result,
+};
+
+import opt.converge.types.{ArgSlot, FixpointMatch, ModuleSummary, fixpoint_match_none};
+
+import opt.laws.op_mask.{edge_fact_of, region_slice_arr};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{Region, ZirModule};
+
+/// Checks whether [stop_v] computes `old_cur == next_v` or `!(old_cur != next_v)`.
+local is_fixpoint_stop_pred(
+  module: ZirModule,
+  def_node: [int],
+  stop_v: int,
+  old_cur: int,
+  next_v: int,
+) -> bool {
+  nid = def_of(def_node, stop_v);
+  match node_kind_opt(module, nid) {
+    #some(#prim(#eq)) -> cmp_pair(module, def_node, nid, old_cur, next_v),
+    #some(#prim(#not)) -> {
+      ins = node_ins(module, nid);
+      if ins.len >= 1 {
+        inid = def_of(def_node, get_int(ins, 0, -1));
+        match node_kind_opt(module, inid) {
+          #some(#prim(#ne)) -> cmp_pair(module, def_node, inid, old_cur, next_v),
+          _ -> false,
+        }
+      } else { false }
+    },
+    _ -> false,
+  }
+}
+
+/// Peels an identity `#gamma(c, false, true)` wrapper around a boolean condition.
+local peel_bool_identity_gamma(module: ZirModule, def_node: [int], val: int) -> int {
+  gn = def_of(def_node, val);
+  match node_kind_opt(module, gn) {
+    #some(#gamma(branches)) -> {
+      brs = region_slice_arr(module, branches);
+      ins = node_ins(module, gn);
+      if brs.len != 2 || ins.len == 0 { val } else {
+        r0 = single_result(module, get_int(brs, 0, -1));
+        r1 = single_result(module, get_int(brs, 1, -1));
+        (ok0, b0) = if r0 >= 0 then match_bool_const(module, def_node, r0) else (false, false);
+        (ok1, b1) = if r1 >= 0 then match_bool_const(module, def_node, r1) else (false, false);
+        if ok0 && !b0 && ok1 && b1 { peel_load_param(module, def_node, get_int(ins, 0, -1)) } else { val }
+      }
+    },
+    _ -> val,
+  }
+}
+
+/// Peels a single-slot read `#arrayGet(#arraySet(_, idx, v), idx)` inside a break-loop branch.
+local peel_local_buf_get(module: ZirModule, def_node: [int], rid: int, fwd: [int], val: int) -> int {
+  gn = def_of(def_node, val);
+  gins = node_ins(module, gn);
+  match node_kind_opt(module, gn) {
+    #some(#prim(#arrayGet)) -> if gins.len != 2 { val } else {
+      (ok_i, idx) = match_int_const(module, def_node, get_int(gins, 1, -1));
+      if !ok_i || idx < 0 { val } else {
+        buf = resolve_in_region(module, def_node, rid, get_int(gins, 0, -1), fwd);
+        sn = def_of(def_node, buf);
+        sins = node_ins(module, sn);
+        match node_kind_opt(module, sn) {
+          #some(#prim(#arraySet)) -> if sins.len == 3 {
+            (ok_s, sidx) = match_int_const(module, def_node, get_int(sins, 1, -1));
+            if ok_s && sidx == idx then peel_load_param(module, def_node, get_int(sins, 2, -1)) else val
+          } else { val },
+          _ -> val,
+        }
+      }
+    },
+    _ -> val,
+  }
+}
+
+/// Extracts the updated generation-slot value written inside the continue branch of a break `#gamma`.
+local extract_updated_slot_in_branch(
+  module: ZirModule,
+  def_node: [int],
+  rid: int,
+  fwd: [int],
+  next_gs_v: int,
+  p_gs: int,
+  slot_idx: int,
+) -> int {
+  set_nid = def_of(def_node, next_gs_v);
+  sins = node_ins(module, set_nid);
+  raw = match node_kind_opt(module, set_nid) {
+    #some(#prim(#arraySet)) -> if sins.len == 3 {
+      (ok_i, idx) = match_int_const(module, def_node, get_int(sins, 1, -1));
+      if ok_i
+        && idx == slot_idx
+        && resolve_in_region(module, def_node, rid, get_int(sins, 0, -1), fwd) == p_gs {
+        resolve_in_region(module, def_node, rid, get_int(sins, 2, -1), fwd)
+      } else { -1 }
+    } else { -1 },
+    #some(#prim(#arrayMake)) -> if slot_idx >= 0 && slot_idx < sins.len {
+      resolve_in_region(module, def_node, rid, get_int(sins, slot_idx, -1), fwd)
+    } else { -1 },
+    _ -> -1,
+  };
+  if raw < 0 then -1 else peel_local_buf_get(module, def_node, rid, fwd, raw)
+}
+
+/// Classifies the two branches of a break `#gamma` by their boolean continue-flag results.
+local classify_break_gamma_branches(module: ZirModule, def_node: [int], brs: [int], cont_pos: int) -> (
+  bool,
+  int,
+  int,
+  bool,
+) {
+  b0 = get_int(brs, 0, -1);
+  b1 = get_int(brs, 1, -1);
+  r0: Region = module.regions[b0] else #outOfBounds -> default_region();
+  r1: Region = module.regions[b1] else #outOfBounds -> default_region();
+  if cont_pos < 0 || cont_pos >= r0.results.len || cont_pos >= r1.results.len {
+    (false, -1, -1, false)
+  } else {
+    (ok0, c0) = match_bool_const(module, def_node, get_int(r0.results, cont_pos, -1));
+    (ok1, c1) = match_bool_const(module, def_node, get_int(r1.results, cont_pos, -1));
+    if ok0 && ok1 && c0 && !c1 { (true, b0, b1, true) } else if ok0 && ok1 && !c0 && c1 {
+      (true, b1, b0, false)
+    } else { (false, -1, -1, false) }
+  }
+}
+
+/// Verifies both the pure step call and break/continue predicate polarity.
+local verify_break_pred_and_step(
+  module: ZirModule,
+  summary: ModuleSummary,
+  fid: int,
+  fn_params: [int],
+  p_gs: int,
+  slot_idx: int,
+  next_v: int,
+  raw_pred: int,
+  eq_breaks: bool,
+) -> (bool, int, [ArgSlot]) {
+  (ok_s, step_callee, slots, old_cur) = verify_step_apply_val(
+    module,
+    summary,
+    fid,
+    fn_params,
+    p_gs,
+    slot_idx,
+    next_v,
+  );
+  if !ok_s { (false, -1, []) } else {
+    pred_v = peel_bool_identity_gamma(module, summary.def_node, raw_pred);
+    pred_ok = if eq_breaks { is_fixpoint_stop_pred(module, summary.def_node, pred_v, old_cur, next_v) } else {
+      is_fixpoint_continue_pred(module, summary.def_node, pred_v, old_cur, next_v)
+    };
+    if pred_ok then (true, step_callee, slots) else (false, -1, [])
+  }
+}
+
+/// Extracts the pure step callee and call-arg mapping from a break-guarded `ThetaBody`.
+local extract_break_theta_step(
+  module: ZirModule,
+  summary: ModuleSummary,
+  fid: int,
+  fn_params: [int],
+  tbody: int,
+  gs_slot: int,
+  slot_idx: int,
+) -> (bool, int, [ArgSlot]) {
+  treg: Region = module.regions[tbody] else #outOfBounds -> default_region();
+  if treg.params.len <= gs_slot || treg.results.len <= gs_slot + 1 { (false, -1, []) } else {
+    p_gs = get_int(treg.params, gs_slot, -1);
+    res_gs = get_int(treg.results, gs_slot + 1, -1);
+    g_nid = def_of(summary.def_node, res_gs);
+    match node_kind_opt(module, g_nid) {
+      #some(#gamma(branches)) -> {
+        g_ins = node_ins(module, g_nid);
+        g_outs = node_outs(module, g_nid);
+        brs = region_slice_arr(module, branches);
+        cont_pos = find_pos(g_outs, get_int(treg.results, 0, -1));
+        gs_pos = find_pos(g_outs, res_gs);
+        if brs.len != 2 || g_ins.len == 0 || cont_pos < 0 || gs_pos < 0 { (false, -1, []) } else {
+          (ok_b, br_cont, br_brk, eq_breaks) = classify_break_gamma_branches(
+            module,
+            summary.def_node,
+            brs,
+            cont_pos,
+          );
+          fwd = g_ins.slice(1, g_ins.len);
+          r_brk: Region = module.regions[br_brk] else #outOfBounds -> default_region();
+          r_cnt: Region = module.regions[br_cont] else #outOfBounds -> default_region();
+          brk_ok = ok_b
+            && gs_pos < r_brk.results.len
+            && resolve_in_region(module, summary.def_node, br_brk, get_int(r_brk.results, gs_pos, -1), fwd)
+              == p_gs;
+          if !brk_ok || gs_pos >= r_cnt.results.len { (false, -1, []) } else {
+            next_gs_v = get_int(r_cnt.results, gs_pos, -1);
+            next_v = extract_updated_slot_in_branch(
+              module,
+              summary.def_node,
+              br_cont,
+              fwd,
+              next_gs_v,
+              p_gs,
+              slot_idx,
+            );
+            if next_v < 0 { (false, -1, []) } else {
+              verify_break_pred_and_step(
+                module,
+                summary,
+                fid,
+                fn_params,
+                p_gs,
+                slot_idx,
+                next_v,
+                get_int(g_ins, 0, -1),
+                eq_breaks,
+              )
+            }
+          }
+        }
+      },
+      _ -> (false, -1, []),
+    }
+  }
+}
+
+/// Attempts to match a break-guarded fixpoint loop in function [fid] (`fbody`).
+///
+/// Mirrors `match_loop_break_fixpoint` in `crates/zed-opt/src/converge/analyze_loop_break.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [summary]: Precomputed `ModuleSummary`.
+/// - [fid]: Candidate `FuncId`.
+/// - [fbody]: Body `RegionId` of [fid].
+///
+/// ## Returns
+/// `FixpointMatch` (`found == true` on match).
+match_loop_break_fixpoint(module: ZirModule, summary: ModuleSummary, fid: int, fbody: int) -> FixpointMatch {
+  reg: Region = module.regions[fbody] else #outOfBounds -> default_region();
+  if reg.results.len != 1 { fixpoint_match_none() } else {
+    ret_v = get_int(reg.results, 0, -1);
+    (ok_g, gen_buf_v, slot_idx) = extract_gen_var_result(module, summary, ret_v);
+    if !ok_g { fixpoint_match_none() } else {
+      (ok_th, th_nid, tbody, gs_slot, cur_idx) = extract_theta_from_gen_buf(
+        module,
+        summary,
+        reg.params,
+        gen_buf_v,
+        slot_idx,
+      );
+      if !ok_th { fixpoint_match_none() } else {
+        (ok_st, step_callee, slots) = extract_break_theta_step(
+          module,
+          summary,
+          fid,
+          reg.params,
+          tbody,
+          gs_slot,
+          slot_idx,
+        );
+        if ok_st {
+          FixpointMatch(
+            found: true,
+            fid:,
+            step_callee:,
+            cur_param_idx: cur_idx,
+            call_arg_map: slots,
+            cur_ty: edge_fact_of(module, ret_v).ty,
+            kind: #loopBreakFixpoint,
+            target: #unbounded,
+            allowed_map_get: -1,
+            matched_theta: th_nid,
+            matched_rec_apply: -1,
+          )
+        } else { fixpoint_match_none() }
+      }
+    }
+  }
+}

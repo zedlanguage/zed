@@ -1,0 +1,361 @@
+//! Pure-Zed runtime shims for `Reindex`, `Group`, `MapInverse`, `MapImage`, and `Classes`.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_remap.rs
+
+import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms, rt_err_atom, seq_items_vec};
+
+import codegen.rt_owned.{user_atom_id_of};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.heap.{heap_header, heap_release_live};
+
+import rt.heap_pam_seq.{heap_pam_seq_to_vec};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{obj_tag_array, obj_tag_pam_seq, obj_tag_pmap, obj_tag_pvec_root};
+
+import rt.pmap.{heap_alloc_pmap, heap_pmap_entries};
+
+import rt.pset.{heap_alloc_pset};
+
+import rt.word.{Word, word_atom, word_int, word_unit};
+
+import rt.word_cmp.{heap_cmp_words};
+
+/// Extracts `(key, val)` pairs from `PMap`, `Array`, `PVec`, or `PamSeq`.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [coll]: Target collection word.
+///
+/// ## Returns
+/// `#some(pairs)` or `#none`.
+local extract_kv(heap: RtHeap, coll: Word) -> #none | #some([(Word, Word)]) = match heap_header(heap, coll) {
+  #rtErr(_) -> #none,
+  hdr -> if hdr.tag == obj_tag_pmap() {
+    match heap_pmap_entries(heap, coll) { #rtErr(_) -> #none, es -> #some(es) }
+  } else if hdr.tag == obj_tag_pam_seq() {
+    match heap_pam_seq_to_vec(heap, coll) {
+      #rtErr(_) -> #none,
+      xs -> #some(
+        loop i {
+          initial .out: [(Word, Word)] = [];
+          while i < xs.len;
+          out' = out.push((word_int(i), xs[i] else #outOfBounds -> word_unit()));
+        }.out,
+      ),
+    }
+  } else if hdr.tag == obj_tag_array() || hdr.tag == obj_tag_pvec_root() {
+    xs = seq_items_vec(heap, coll);
+    #some(
+      loop i {
+        initial .out: [(Word, Word)] = [];
+        while i < xs.len;
+        out' = out.push((word_int(i), xs[i] else #outOfBounds -> word_unit()));
+      }.out,
+    )
+  } else { #none },
+};
+
+/// Checks if [k] already appears in [entries] via canonical `heap_cmp_words`.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [entries]: Existing `(k, v)` pairs.
+/// - [k]: Candidate key.
+///
+/// ## Returns
+/// `true` on key collision.
+local has_key_collision(heap: RtHeap, entries: [(Word, Word)], k: Word) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < entries.len && !hit;
+    ep = entries[i] else #outOfBounds -> (word_unit(), word_unit());
+    hit' = match heap_cmp_words(heap, ep[0], k) { #eq -> true, _ -> hit };
+  }.hit
+}
+
+/// Applies `PrimOp::Reindex` over [coll] using key mapper [key_fn], failing closed on `#collision`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [coll]: Source collection word.
+/// - [key_fn]: Pure mapper `(RtHeap, Word, Word) -> (RtHeap, Word)` computing new key from `(k, v)`.
+///
+/// ## Returns
+/// Pair `(updated_heap, reindexed_pmap_or_atom)`.
+zed_jit_reindex_owned(
+  heap: RtHeap,
+  at: AtomTable,
+  coll: Word,
+  key_fn: (RtHeap, Word, Word) -> (RtHeap, Word),
+) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [coll]) {
+    #some(p) -> p,
+    #none -> match extract_kv(heap, coll) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(pairs) -> {
+        st = loop i {
+          initial .h = heap;
+          initial .out: [(Word, Word)] = [];
+          initial .fail: #none | #some(Word) = #none;
+          while i < pairs.len && match fail { #none -> true, #some(_) -> false };
+          ep = pairs[i] else #outOfBounds -> (word_unit(), word_unit());
+          (k, v) = ep;
+          kr = key_fn(h, k, v);
+          (h1, nk) = kr;
+          h' = h1;
+          match user_atom_id_of(h1, nk) {
+            #some(_) -> {
+              fail' = #some(nk);
+            },
+            #none -> if has_key_collision(h1, out, nk) {
+              fail' = #some(word_atom(at.collision));
+            } else {
+              out' = out.push((nk, v));
+            },
+          };
+        };
+        match st.fail { #some(fw) -> (st.h, fw), #none -> or_rt_err(st.h, at, heap_alloc_pmap(st.h, st.out)) }
+      },
+    },
+  }
+}
+
+/// Allocates the outer `PMap` from [outer] and releases temporary inner collection handles.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [outer]: Key-to-inner-collection pairs.
+///
+/// ## Returns
+/// Pair `(updated_heap, outer_pmap_or_atom)`.
+local finalize_outer_pmap(heap: RtHeap, at: AtomTable, outer: [(Word, Word)]) -> (RtHeap, Word) {
+  (h_fin, out_m) = or_rt_err(heap, at, heap_alloc_pmap(heap, outer));
+  h_rel = loop i {
+    initial .ch = h_fin;
+    while i < outer.len;
+    ep = outer[i] else #outOfBounds -> (word_unit(), word_unit());
+    ch' = heap_release_live(ch, ep[1]);
+  }.ch;
+  (h_rel, out_m)
+}
+
+/// Groups entries of [coll] by `key_fn(k, v)` into a two-level `PMap(G, PMap(K, V))`.
+///
+/// Guarantees every emitted group has cardinality `>= 1` (`design/06-04 §4.3(3)`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [coll]: Source collection word.
+/// - [key_fn]: Group-key selector `(RtHeap, Word, Word) -> (RtHeap, Word)`.
+///
+/// ## Returns
+/// Pair `(updated_heap, grouped_pmap_or_atom)`.
+zed_jit_group_owned(
+  heap: RtHeap,
+  at: AtomTable,
+  coll: Word,
+  key_fn: (RtHeap, Word, Word) -> (RtHeap, Word),
+) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [coll]) {
+    #some(p) -> p,
+    #none -> match extract_kv(heap, coll) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(pairs) -> {
+        empty_kv: [(Word, Word)] = [];
+        st = loop i {
+          initial .h = heap;
+          initial .groups: [(Word, [(Word, Word)])] = [];
+          initial .fail: #none | #some(Word) = #none;
+          while i < pairs.len && match fail { #none -> true, #some(_) -> false };
+          ep = pairs[i] else #outOfBounds -> (word_unit(), word_unit());
+          (k, v) = ep;
+          kr = key_fn(h, k, v);
+          (h1, gk) = kr;
+          h' = h1;
+          match user_atom_id_of(h1, gk) {
+            #some(_) -> {
+              fail' = #some(gk);
+            },
+            #none -> {
+              gidx = loop j {
+                initial .found = -1;
+                while j < groups.len && found < 0;
+                gp = groups[j] else #outOfBounds -> (word_unit(), empty_kv);
+                found' = match heap_cmp_words(h1, gp[0], gk) { #eq -> j, _ -> found };
+              }.found;
+              if gidx < 0 {
+                groups' = groups.push((gk, [(k, v)]));
+              } else {
+                gp = groups[gidx] else #outOfBounds -> (word_unit(), empty_kv);
+                groups' = groups.set(gidx, (gp[0], gp[1].push((k, v)))) else #outOfBounds -> [];
+              };
+            },
+          };
+        };
+        match st.fail {
+          #some(fw) -> (st.h, fw),
+          #none -> {
+            built = loop i {
+              initial .h = st.h;
+              initial .outer: [(Word, Word)] = [];
+              initial .err: #none | #some(Word) = #none;
+              while i < st.groups.len && match err { #none -> true, #some(_) -> false };
+              gp = st.groups[i] else #outOfBounds -> (word_unit(), empty_kv);
+              match heap_alloc_pmap(h, gp[1]) {
+                #rtErr(e) -> {
+                  err' = #some(rt_err_atom(at, e));
+                },
+                (h1, inner_m) -> {
+                  h' = h1;
+                  outer' = outer.push((gp[0], inner_m));
+                },
+              };
+            };
+            match built.err {
+              #some(ew) -> (built.h, ew),
+              #none -> finalize_outer_pmap(built.h, at, built.outer),
+            }
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Inverts a bijective `PMap(K, V)` into `PMap(V, K)`, failing with `#collision` on duplicate values.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [map_w]: Source `PMap` word.
+///
+/// ## Returns
+/// Pair `(updated_heap, inverted_pmap_or_atom)`.
+zed_jit_map_inverse_owned(heap: RtHeap, at: AtomTable, map_w: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [map_w]) {
+    #some(p) -> p,
+    #none -> match extract_kv(heap, map_w) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(pairs) -> {
+        st = loop i {
+          initial .out: [(Word, Word)] = [];
+          initial .collided = false;
+          while i < pairs.len && !collided;
+          ep = pairs[i] else #outOfBounds -> (word_unit(), word_unit());
+          (k, v) = ep;
+          if has_key_collision(heap, out, v) {
+            collided' = true;
+          } else {
+            out' = out.push((v, k));
+          };
+        };
+        if st.collided { (heap, word_atom(at.collision)) } else {
+          or_rt_err(heap, at, heap_alloc_pmap(heap, st.out))
+        }
+      },
+    },
+  }
+}
+
+/// Computes `m.image` — the `PSet(V)` of all leaf values in [coll].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [coll]: Source collection word.
+///
+/// ## Returns
+/// Pair `(updated_heap, pset_or_atom)`.
+zed_jit_map_image_owned(heap: RtHeap, at: AtomTable, coll: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [coll]) {
+    #some(p) -> p,
+    #none -> match extract_kv(heap, coll) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(pairs) -> {
+        vs = loop i {
+          initial .out: [Word] = [];
+          while i < pairs.len;
+          ep = pairs[i] else #outOfBounds -> (word_unit(), word_unit());
+          out' = out.push(ep[1]);
+        }.out;
+        or_rt_err(heap, at, heap_alloc_pset(heap, vs))
+      },
+    },
+  }
+}
+
+/// Computes equivalence classes `PMap(V, PSet(K))` grouping keys sharing equal values in [coll].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [coll]: Source collection word.
+///
+/// ## Returns
+/// Pair `(updated_heap, classes_pmap_or_atom)`.
+zed_jit_classes_owned(heap: RtHeap, at: AtomTable, coll: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [coll]) {
+    #some(p) -> p,
+    #none -> match extract_kv(heap, coll) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(pairs) -> {
+        empty_w: [Word] = [];
+        cls = loop i {
+          initial .groups: [(Word, [Word])] = [];
+          while i < pairs.len;
+          ep = pairs[i] else #outOfBounds -> (word_unit(), word_unit());
+          (k, v) = ep;
+          gidx = loop j {
+            initial .found = -1;
+            while j < groups.len && found < 0;
+            gp = groups[j] else #outOfBounds -> (word_unit(), empty_w);
+            found' = match heap_cmp_words(heap, gp[0], v) { #eq -> j, _ -> found };
+          }.found;
+          if gidx < 0 {
+            groups' = groups.push((v, [k]));
+          } else {
+            gp = groups[gidx] else #outOfBounds -> (word_unit(), empty_w);
+            groups' = groups.set(gidx, (gp[0], gp[1].push(k))) else #outOfBounds -> [];
+          };
+        }.groups;
+        built = loop i {
+          initial .h = heap;
+          initial .outer: [(Word, Word)] = [];
+          initial .err: #none | #some(Word) = #none;
+          while i < cls.len && match err { #none -> true, #some(_) -> false };
+          gp = cls[i] else #outOfBounds -> (word_unit(), empty_w);
+          match heap_alloc_pset(h, gp[1]) {
+            #rtErr(e) -> {
+              err' = #some(rt_err_atom(at, e));
+            },
+            (h1, inner_s) -> {
+              h' = h1;
+              outer' = outer.push((gp[0], inner_s));
+            },
+          };
+        };
+        match built.err {
+          #some(ew) -> (built.h, ew),
+          #none -> {
+            res = or_rt_err(built.h, at, heap_alloc_pmap(built.h, built.outer));
+            (h_fin, out_m) = res;
+            h_rel = loop i {
+              initial .ch = h_fin;
+              while i < built.outer.len;
+              ep = built.outer[i] else #outOfBounds -> (word_unit(), word_unit());
+              ch' = heap_release_live(ch, ep[1]);
+            }.ch;
+            (h_rel, out_m)
+          },
+        }
+      },
+    },
+  }
+}

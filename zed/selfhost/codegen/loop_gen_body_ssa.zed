@@ -1,0 +1,374 @@
+//! Pure reference evaluator, interval helpers, and CLIF SSA emitter for `LoopBodyProgram`.
+//!
+//! Mirrors: crates/zed-codegen/src/loop_gen_body_ssa.rs
+
+import codegen.loop_gen_body.{
+  BodyBinOp,
+  BodyInst,
+  BodyUnOp,
+  LoopBodyProgram,
+  LoopGenError,
+  is_safe_const_divisor,
+  loop_body_validate_structural,
+};
+
+import codegen.proof_fold.{IntBounds};
+
+import codegen.s2_core.abi.{builtin_div_by_zero};
+
+import codegen.s2_core.bits.{
+  i64_max,
+  i64_min,
+  i64_wrap,
+  i64_wrapping_add,
+  i64_wrapping_div_euclid,
+  i64_wrapping_mul,
+  i64_wrapping_rem_euclid,
+  i64_wrapping_shl,
+  i64_wrapping_shr,
+  i64_wrapping_sub,
+  int_str,
+};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val};
+
+import codegen.s2_core.wavefront.{CellOutcome};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Exact scalar value type verified during `loop_gen` body extraction.
+type BodyValType = #intTy | #boolTy;
+
+/// Verified overflow-free scalar `Theta` body lowered directly into native SSA.
+struct ThetaScalarBody {
+  insts: [BodyInst],
+  captures: [ValueId],
+  result_slots: [int],
+  result_types: [BodyValType],
+}
+
+/// Evaluates unary [op] on signed `i64` [a].
+local eval_un(op: BodyUnOp, a: int) -> int = match op {
+  #neg -> i64_wrap(-a),
+  #abs -> if a == i64_min() then i64_min() else if a < 0 then -a else a,
+  #not -> if a == 0 then 1 else 0,
+  #bitNot -> i64_wrap(-a - 1),
+};
+
+/// Evaluates binary [op] on signed `i64` operands `(a, b)`.
+local eval_bin(op: BodyBinOp, a: int, b: int) -> CellOutcome {
+  match op {
+    #add -> #ok(i64_wrapping_add(a, b)),
+    #sub -> #ok(i64_wrapping_sub(a, b)),
+    #mul -> #ok(i64_wrapping_mul(a, b)),
+    #div -> if b == 0 then #failAtom(builtin_div_by_zero()) else #ok(i64_wrapping_div_euclid(a, b)),
+    #mod -> if b <= 0 then #failAtom(builtin_div_by_zero()) else #ok(i64_wrapping_rem_euclid(a, b)),
+    #eq -> #ok(if a == b then 1 else 0),
+    #ne -> #ok(if a != b then 1 else 0),
+    #lt -> #ok(if a < b then 1 else 0),
+    #le -> #ok(if a <= b then 1 else 0),
+    #gt -> #ok(if a > b then 1 else 0),
+    #ge -> #ok(if a >= b then 1 else 0),
+    #and -> #ok(if a != 0 && b != 0 then 1 else 0),
+    #or -> #ok(if a != 0 || b != 0 then 1 else 0),
+    #xor -> #ok(if (a != 0) != (b != 0) then 1 else 0),
+    #bitAnd -> #ok(i64_wrap(bitAnd(a, b))),
+    #bitOr -> #ok(i64_wrap(bitOr(a, b))),
+    #bitXor -> #ok(i64_wrap(bitXor(a, b))),
+    #shl -> #ok(i64_wrapping_shl(a, b)),
+    #shr -> #ok(i64_wrapping_shr(a, b)),
+  }
+}
+
+/// Evaluates [body] on [args], matching compiled Cranelift SSA bit-for-bit.
+eval_loop_body_ref(body: LoopBodyProgram, args: [int]) -> #ok(CellOutcome) | #err(LoopGenError) {
+  if args.len != body.param_count { #err(#invalidSpec("loop body argument count mismatch")) } else {
+    match loop_body_validate_structural(body) {
+      #err(e) -> #err(e),
+      #ok -> {
+        st = loop idx {
+          initial .vals = fill_ints(body.insts.len, 0);
+          initial .aborted = false;
+          initial .fail_atom = 0;
+          while idx < body.insts.len && !aborted;
+          inst = body.insts[idx] else #outOfBounds -> #constInt(0);
+          match inst {
+            #param(p) -> {
+              vals' = set_int(vals, idx, args[p] else #outOfBounds -> 0);
+            },
+            #constInt(v) -> {
+              vals' = set_int(vals, idx, v);
+            },
+            #constBool(b) -> {
+              vals' = set_int(vals, idx, if b then 1 else 0);
+            },
+            #un(op, a) -> {
+              vals' = set_int(vals, idx, eval_un(op, vals[a] else #outOfBounds -> 0));
+            },
+            #bin(op, a, b) -> {
+              va = vals[a] else #outOfBounds -> 0;
+              vb = vals[b] else #outOfBounds -> 0;
+              match eval_bin(op, va, vb) {
+                #ok(v) -> {
+                  vals' = set_int(vals, idx, v);
+                },
+                #failAtom(at) -> {
+                  aborted' = true;
+                  fail_atom' = at;
+                },
+              };
+            },
+            #select(c, t, e) -> {
+              cv = vals[c] else #outOfBounds -> 0;
+              pick = if cv != 0 then (vals[t] else #outOfBounds -> 0) else (vals[e] else #outOfBounds -> 0);
+              vals' = set_int(vals, idx, pick);
+            },
+            #guardFail(c, fot, aid) -> {
+              cv = vals[c] else #outOfBounds -> 0;
+              if (cv != 0) == fot {
+                aborted' = true;
+                fail_atom' = aid;
+              };
+            },
+          };
+        };
+        if st.aborted { #ok(#failAtom(st.fail_atom)) } else {
+          #ok(#ok(st.vals[body.result_slot] else #outOfBounds -> 0))
+        }
+      },
+    }
+  }
+}
+
+/// Early-exit failure target for CLIF emission of fallible loop bodies.
+type FailSink = #noneSink | #loopExit(Utf8String, Utf8String, Utf8String) | #boundaryOut(Utf8String);
+
+/// Emits CLIF SSA instructions for [insts] given [params], returning `(func, slot_names)`.
+emit_inst_stream(f: ClifFunc, insts: [BodyInst], params: [Utf8String], sink: FailSink) -> (
+  ClifFunc,
+  [Utf8String],
+) {
+  st = loop i {
+    initial .cur_f = f;
+    initial .vals: [Utf8String] = [];
+    while i < insts.len;
+    inst = insts[i] else #outOfBounds -> #constInt(0);
+    (f2, reg) = emit_one_body_inst(cur_f, insts, inst, params, vals, sink);
+    cur_f' = f2;
+    vals' = vals.push(reg);
+  };
+  (st.cur_f, st.vals)
+}
+
+/// Emits CLIF SSA directly from a verified [LoopBodyProgram].
+emit_body_ssa(f: ClifFunc, body: LoopBodyProgram, params: [Utf8String], sink: FailSink) -> (
+  ClifFunc,
+  Utf8String,
+) {
+  (f1, vals) = emit_inst_stream(f, body.insts, params, sink);
+  (f1, vals[body.result_slot] else #outOfBounds -> "v0")
+}
+
+/// Emits one [BodyInst] into CLIF [f].
+local emit_one_body_inst(
+  f: ClifFunc,
+  insts: [BodyInst],
+  inst: BodyInst,
+  params: [Utf8String],
+  vals: [Utf8String],
+  sink: FailSink,
+) -> (ClifFunc, Utf8String) {
+  match inst {
+    #param(p) -> (f, params[p] else #outOfBounds -> "v0"),
+    #constInt(k) -> {
+      (f1, r) = clif_fresh_val(f);
+      (clif_emit(f1, "  " ++ r ++ " = iconst.i64 " ++ int_str(k)), r)
+    },
+    #constBool(fl) -> {
+      (f1, r) = clif_fresh_val(f);
+      (clif_emit(f1, "  " ++ r ++ " = iconst.i64 " ++ (if fl then "1" else "0")), r)
+    },
+    #un(op, a) -> {
+      va = vals[a] else #outOfBounds -> "v0";
+      (f1, r) = clif_fresh_val(f);
+      line = match op {
+        #neg -> "  " ++ r ++ " = ineg " ++ va,
+        #abs -> "  " ++ r ++ " = iabs " ++ va,
+        #not -> "  " ++ r ++ " = icmp_imm eq " ++ va ++ ", 0",
+        #bitNot -> "  " ++ r ++ " = bnot " ++ va,
+      };
+      (clif_emit(f1, line), r)
+    },
+    #bin(op, a, b_slot) -> emit_bin_inst(f, insts, op, a, b_slot, vals, sink),
+    #select(c, t, e) -> {
+      vc = vals[c] else #outOfBounds -> "v0";
+      vt = vals[t] else #outOfBounds -> "v0";
+      ve = vals[e] else #outOfBounds -> "v0";
+      (f1, nz) = clif_fresh_val(f);
+      (f2, r) = clif_fresh_val(f1);
+      f3 = clif_emit(f2, "  " ++ nz ++ " = icmp_imm ne " ++ vc ++ ", 0");
+      (clif_emit(f3, "  " ++ r ++ " = select " ++ nz ++ ", " ++ vt ++ ", " ++ ve), r)
+    },
+    #guardFail(c, fot, aid) -> {
+      vc = vals[c] else #outOfBounds -> "v0";
+      cc = if fot then "ne" else "eq";
+      (f1, trig) = clif_fresh_val(f);
+      f2 = clif_emit(f1, "  " ++ trig ++ " = icmp_imm " ++ cc ++ " " ++ vc ++ ", 0");
+      f3 = emit_fail_branch(f2, trig, aid, sink);
+      (f4, z) = clif_fresh_val(f3);
+      (clif_emit(f4, "  " ++ z ++ " = iconst.i64 0"), z)
+    },
+  }
+}
+
+/// Emits one binary [BodyBinOp] instruction into [f].
+local emit_bin_inst(
+  f: ClifFunc,
+  insts: [BodyInst],
+  op: BodyBinOp,
+  a_slot: int,
+  b_slot: int,
+  vals: [Utf8String],
+  sink: FailSink,
+) -> (ClifFunc, Utf8String) {
+  va = vals[a_slot] else #outOfBounds -> "v0";
+  vb = vals[b_slot] else #outOfBounds -> "v0";
+  f_chk = match op {
+    #div -> if is_safe_const_divisor(insts, op, b_slot) { f } else {
+      (f1, iz) = clif_fresh_val(f);
+      f2 = clif_emit(f1, "  " ++ iz ++ " = icmp_imm eq " ++ vb ++ ", 0");
+      emit_fail_branch(f2, iz, builtin_div_by_zero(), sink)
+    },
+    #mod -> if is_safe_const_divisor(insts, op, b_slot) { f } else {
+      (f1, np) = clif_fresh_val(f);
+      f2 = clif_emit(f1, "  " ++ np ++ " = icmp_imm sle " ++ vb ++ ", 0");
+      emit_fail_branch(f2, np, builtin_div_by_zero(), sink)
+    },
+    _ -> f,
+  };
+  (f1, r) = clif_fresh_val(f_chk);
+  mnem = match op {
+    #add -> "iadd",
+    #sub -> "isub",
+    #mul -> "imul",
+    #div -> "sdiv",
+    #mod -> "srem",
+    #eq -> "icmp eq",
+    #ne -> "icmp ne",
+    #lt -> "icmp slt",
+    #le -> "icmp sle",
+    #gt -> "icmp sgt",
+    #ge -> "icmp sge",
+    #and -> "band",
+    #or -> "bor",
+    #xor -> "bxor",
+    #bitAnd -> "band",
+    #bitOr -> "bor",
+    #bitXor -> "bxor",
+    #shl -> "ishl",
+    #shr -> "sshr",
+  };
+  (clif_emit(f1, "  " ++ r ++ " = " ++ mnem ++ " " ++ va ++ ", " ++ vb), r)
+}
+
+/// Emits a conditional early-abort failure branch targeting [sink].
+local emit_fail_branch(f: ClifFunc, trig: Utf8String, aid: int, sink: FailSink) -> ClifFunc {
+  (f1, fb) = clif_fresh_blk(f);
+  (f2, cb) = clif_fresh_blk(f1);
+  f3 = clif_emit(f2, "  brif " ++ trig ++ ", " ++ fb ++ ", " ++ cb);
+  f4 = clif_emit(f3, fb ++ ":");
+  f5 = match sink {
+    #loopExit(exit_b, fail_out, idx_v) -> {
+      fa = clif_emit(f4, "  store trusted " ++ idx_v ++ ", " ++ fail_out);
+      clif_emit(fa, "  jump " ++ exit_b ++ "(" ++ int_str(aid) ++ ")")
+    },
+    #boundaryOut(fail_out) -> {
+      fa = clif_emit(f4, "  ; fail_atom=" ++ int_str(aid) ++ " -> " ++ fail_out);
+      clif_emit(fa, "  return 0")
+    },
+    #noneSink -> clif_emit(f4, "  jump " ++ cb),
+  };
+  clif_emit(f5, cb ++ ":")
+}
+
+/// Closed interval arithmetic for `#add`, `#sub`, `#mul` in loop bodies.
+bin_bounds(op: BodyBinOp, a: IntBounds, b: IntBounds) -> IntBounds {
+  match op {
+    #add -> IntBounds(lo: a.lo + b.lo, hi: a.hi + b.hi),
+    #sub -> IntBounds(lo: a.lo - b.hi, hi: a.hi - b.lo),
+    _ -> {
+      p0 = a.lo * b.lo;
+      p1 = a.lo * b.hi;
+      p2 = a.hi * b.lo;
+      p3 = a.hi * b.hi;
+      m1 = if p0 < p1 then p0 else p1;
+      m2 = if p2 < p3 then p2 else p3;
+      x1 = if p0 > p1 then p0 else p1;
+      x2 = if p2 > p3 then p2 else p3;
+      IntBounds(lo: if m1 < m2 then m1 else m2, hi: if x1 > x2 then x1 else x2)
+    },
+  }
+}
+
+/// Sound interval bounds for bitwise `#bitAnd`, `#bitOr`, `#bitXor`.
+bitwise_bounds(op: BodyBinOp, ba: #none | #some(IntBounds), bb: #none | #some(IntBounds)) -> IntBounds {
+  full = IntBounds(lo: i64_min(), hi: i64_max());
+  if op == #bitAnd {
+    match bb {
+      #some(b) -> if b.lo >= 0 then IntBounds(lo: 0, hi: b.hi) else full,
+      #none -> match ba { #some(a) -> if a.lo >= 0 then IntBounds(lo: 0, hi: a.hi) else full, #none -> full },
+    }
+  } else { full }
+}
+
+/// Sound interval bounds for Euclidean integer division.
+div_bounds(ba: #none | #some(IntBounds), bb: #none | #some(IntBounds)) -> #none | #some(IntBounds) {
+  match ba {
+    #none -> #none,
+    #some(a) -> match bb {
+      #some(b) -> if b.lo >= 1 {
+        lo = i64_wrapping_div_euclid(a.lo, if a.lo >= 0 then b.hi else b.lo);
+        hi = i64_wrapping_div_euclid(a.hi, if a.hi >= 0 then b.lo else b.hi);
+        #some(IntBounds(lo:, hi:))
+      } else { #some(IntBounds(lo: i64_min(), hi: i64_max())) },
+      #none -> #some(IntBounds(lo: i64_min(), hi: i64_max())),
+    },
+  }
+}
+
+/// Maps a ZIR [PrimOp] to [BodyUnOp], or `#none`.
+map_un_op(op: PrimOp) -> #none | #some(BodyUnOp) = match op {
+  #neg -> #some(#neg),
+  #abs -> #some(#abs),
+  #not -> #some(#not),
+  #bitNot -> #some(#bitNot),
+  _ -> #none,
+};
+
+/// Maps a ZIR [PrimOp] to [BodyBinOp], or `#none`.
+map_bin_op(op: PrimOp) -> #none | #some(BodyBinOp) = match op {
+  #add -> #some(#add),
+  #sub -> #some(#sub),
+  #mul -> #some(#mul),
+  #div -> #some(#div),
+  #mod -> #some(#mod),
+  #eq -> #some(#eq),
+  #ne -> #some(#ne),
+  #lt -> #some(#lt),
+  #le -> #some(#le),
+  #gt -> #some(#gt),
+  #ge -> #some(#ge),
+  #and -> #some(#and),
+  #or -> #some(#or),
+  #xor -> #some(#xor),
+  #bitAnd -> #some(#bitAnd),
+  #bitOr -> #some(#bitOr),
+  #bitXor -> #some(#bitXor),
+  #shl -> #some(#shl),
+  #shr -> #some(#shr),
+  _ -> #none,
+};

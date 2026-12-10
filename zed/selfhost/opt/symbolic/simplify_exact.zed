@@ -1,0 +1,297 @@
+//! Exact integer/rational ring, division, modulo, and power simplification rules.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/simplify.rs.
+//!
+//! Companion module to `opt.symbolic.simplify` mirroring `rewrite_node`, `rewrite_exact_arith`,
+//! `rewrite_exact_ring`, `rewrite_exact_div_pow`, and `pow_one_base_is_safe` from
+//! `crates/zed-opt/src/symbolic/simplify.rs`.
+//!
+//! Invariants: a rule that removes a subterm (`0 * x -> 0`, `x / x -> 1`, `1 ^ e -> 1`) fires only when that
+//! subterm cannot fail and, for division, when the divisor is proved nonzero from the binder assumptions;
+//! exact rewrites always report `Exact` semantic change. Complexity: $O(1)$ interns per rule, apart from the
+//! domain proofs, which are linear in the size of the subterm they inspect.
+
+import num.rat.{rat_is_integer};
+
+import opt.symbolic.arena.{SymArena, sym_arena_get, sym_neg, sym_one_of, sym_zero_of};
+
+import opt.symbolic.arena_node.{
+  SymNode,
+  sn_add,
+  sn_and,
+  sn_const_int,
+  sn_const_rat,
+  sn_div,
+  sn_mod,
+  sn_mul,
+  sn_neg,
+  sn_not,
+  sn_or,
+  sn_pow,
+  sn_sub,
+  sn_var,
+  sn_xor,
+};
+
+import opt.symbolic.arena_ops.{domain_proves_nonzero, expr_proves_positive};
+
+import opt.symbolic.arena_pred.{is_neg_one_const, is_one_const, is_zero_const, sym_is_const_nonneg_int};
+
+import opt.symbolic.assumptions.{BinderAssumptions, binder_assumptions_is_nonneg};
+
+import opt.symbolic.simplify_fold.{fold_assoc_add, fold_assoc_mul, fold_constants_node};
+
+import opt.symbolic.simplify_rules.{rewrite_bool_node, rewrite_float_node};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  carrier_int,
+  carrier_is_float,
+  carrier_rat,
+  refusal_is_err,
+  refusal_ok,
+  rule_algebraic_identity,
+  rule_constant_fold,
+  rule_domain_nonzero_cancel,
+  rule_none,
+  sem_exact,
+};
+
+/// Checks whether simplifying `1 ^ exp -> 1` is statically failure-safe in [carrier].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag (`Int` or `Rat`).
+/// - [exp]: exponent `SymId`.
+/// - [assumptions]: binder `BinderAssumptions`.
+///
+/// ## Returns
+/// `true` iff `1 ^ exp` is statically total in [carrier].
+local pow_one_base_is_safe(arena: SymArena, carrier: int, exp: int, assumptions: BinderAssumptions) -> bool {
+  if carrier == carrier_int() {
+    if sym_is_const_nonneg_int(arena, exp) { true } else {
+      match sym_arena_get(arena, exp) {
+        #none -> false,
+        nd -> nd.tag == sn_var()
+          && nd.var_carrier == carrier_int()
+          && binder_assumptions_is_nonneg(assumptions, nd.var_idx),
+      }
+    }
+  } else if carrier == carrier_rat() {
+    match sym_arena_get(arena, exp) {
+      #none -> false,
+      nd -> if nd.tag == sn_const_int() { true } else if nd.tag == sn_var()
+        && nd.var_carrier == carrier_int() { true } else if nd.tag == sn_const_rat() {
+        rat_is_integer(nd.rat_val)
+      } else { false },
+    }
+  } else { false }
+}
+
+/// Applies exact multiplication identities (`0*x`, `1*x`, `-1*x`, associative constant folding).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: current `SymId`.
+/// - [a]: left factor `SymId`.
+/// - [b]: right factor `SymId`.
+/// - [carrier]: exact numeric carrier tag.
+/// - [pa]: `true` when [a] is statically pure.
+/// - [pb]: `true` when [b] is statically pure.
+///
+/// ## Returns
+/// Tuple `(updated_arena, out_id, rule_tag, sem_change)`.
+local rewrite_exact_mul(arena: SymArena, id: int, a: int, b: int, carrier: int, pa: bool, pb: bool) -> (
+  SymArena,
+  int,
+  int,
+  int,
+) {
+  if is_zero_const(arena, a) && pb || is_zero_const(arena, b) && pa {
+    (a1, z) = sym_zero_of(arena, carrier);
+    (a1, z, rule_algebraic_identity(), sem_exact())
+  } else if is_one_const(arena, a) {
+    (arena, b, rule_algebraic_identity(), sem_exact())
+  } else if is_one_const(arena, b) {
+    (arena, a, rule_algebraic_identity(), sem_exact())
+  } else if is_neg_one_const(arena, a) {
+    (a1, nb) = sym_neg(arena, b);
+    (a1, nb, rule_algebraic_identity(), sem_exact())
+  } else if is_neg_one_const(arena, b) {
+    (a1, na) = sym_neg(arena, a);
+    (a1, na, rule_algebraic_identity(), sem_exact())
+  } else {
+    (a1, r_id, ok) = fold_assoc_mul(arena, a, b);
+    if ok { (a1, r_id, rule_algebraic_identity(), sem_exact()) } else { (a1, id, rule_none(), sem_exact()) }
+  }
+}
+
+/// Applies exact ring identities (`Neg`, `Add`, `Sub`, `Mul`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: current `SymId`.
+/// - [node]: current `SymNode`.
+/// - [carrier]: exact numeric carrier tag.
+/// - [may_fail]: cached failure-risk map.
+///
+/// ## Returns
+/// Tuple `(updated_arena, out_id, rule_tag, sem_change)`.
+local rewrite_exact_ring(arena: SymArena, id: int, node: SymNode, carrier: int, may_fail: Map(int, int)) -> (
+  SymArena,
+  int,
+  int,
+  int,
+) {
+  t = node.tag;
+  a = node.lhs;
+  b = node.rhs;
+  pa = (may_fail.get(a) else #notFound -> 0) == 0;
+  pb = (may_fail.get(b) else #notFound -> 0) == 0;
+  if t == sn_neg() {
+    match sym_arena_get(arena, a) {
+      #none -> (arena, id, rule_none(), sem_exact()),
+      na -> if na.tag == sn_neg() { (arena, na.lhs, rule_algebraic_identity(), sem_exact()) } else {
+        (arena, id, rule_none(), sem_exact())
+      },
+    }
+  } else if t == sn_add() {
+    na_neg_b = match sym_arena_get(arena, a) {
+      #none -> false,
+      na -> na.tag == sn_neg() && na.lhs == b && pb,
+    };
+    nb_neg_a = match sym_arena_get(arena, b) {
+      #none -> false,
+      nb -> nb.tag == sn_neg() && nb.lhs == a && pa,
+    };
+    if is_zero_const(arena, a) { (arena, b, rule_algebraic_identity(), sem_exact()) } else if is_zero_const(
+      arena,
+      b,
+    ) { (arena, a, rule_algebraic_identity(), sem_exact()) } else if na_neg_b || nb_neg_a {
+      (a1, z) = sym_zero_of(arena, carrier);
+      (a1, z, rule_algebraic_identity(), sem_exact())
+    } else {
+      (a1, r_id, ok) = fold_assoc_add(arena, a, b);
+      if ok { (a1, r_id, rule_algebraic_identity(), sem_exact()) } else { (a1, id, rule_none(), sem_exact()) }
+    }
+  } else if t == sn_sub() {
+    if is_zero_const(arena, b) { (arena, a, rule_algebraic_identity(), sem_exact()) } else if is_zero_const(
+      arena,
+      a,
+    ) {
+      (a1, nb) = sym_neg(arena, b);
+      (a1, nb, rule_algebraic_identity(), sem_exact())
+    } else if a == b && pa {
+      (a1, z) = sym_zero_of(arena, carrier);
+      (a1, z, rule_algebraic_identity(), sem_exact())
+    } else { (arena, id, rule_none(), sem_exact()) }
+  } else if t == sn_mul() { rewrite_exact_mul(arena, id, a, b, carrier, pa, pb) } else {
+    (arena, id, rule_none(), sem_exact())
+  }
+}
+
+/// Applies exact division, modulo, and exponentiation identities under [assumptions].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: current `SymId`.
+/// - [node]: current `SymNode`.
+/// - [carrier]: exact numeric carrier tag.
+/// - [assumptions]: binder `BinderAssumptions`.
+/// - [may_fail]: cached failure-risk map.
+///
+/// ## Returns
+/// Tuple `(updated_arena, out_id, rule_tag, sem_change)`.
+local rewrite_exact_div_pow(
+  arena: SymArena,
+  id: int,
+  node: SymNode,
+  carrier: int,
+  assumptions: BinderAssumptions,
+  may_fail: Map(int, int),
+) -> (SymArena, int, int, int) {
+  t = node.tag;
+  a = node.lhs;
+  b = node.rhs;
+  pa = (may_fail.get(a) else #notFound -> 0) == 0;
+  pb = (may_fail.get(b) else #notFound -> 0) == 0;
+  if t == sn_div() {
+    if is_one_const(arena, b) { (arena, a, rule_algebraic_identity(), sem_exact()) } else if pb
+      && domain_proves_nonzero(arena, b, assumptions) {
+      if is_zero_const(arena, a) {
+        (a1, z) = sym_zero_of(arena, carrier);
+        (a1, z, rule_domain_nonzero_cancel(), sem_exact())
+      } else if a == b {
+        (a1, o) = sym_one_of(arena, carrier);
+        (a1, o, rule_domain_nonzero_cancel(), sem_exact())
+      } else {
+        match sym_arena_get(arena, a) {
+          #none -> (arena, id, rule_none(), sem_exact()),
+          na -> if na.tag == sn_mul() && na.rhs == b {
+            (arena, na.lhs, rule_domain_nonzero_cancel(), sem_exact())
+          } else if na.tag == sn_mul() && na.lhs == b {
+            (arena, na.rhs, rule_domain_nonzero_cancel(), sem_exact())
+          } else { (arena, id, rule_none(), sem_exact()) },
+        }
+      }
+    } else { (arena, id, rule_none(), sem_exact()) }
+  } else if t == sn_mod() {
+    a_mul_b = match sym_arena_get(arena, a) {
+      #none -> false,
+      na -> na.tag == sn_mul() && (na.lhs == b || na.rhs == b),
+    };
+    mod_zero = is_zero_const(arena, a) || a == b || a_mul_b;
+    if pa && pb && expr_proves_positive(arena, b, assumptions) && mod_zero {
+      (a1, z) = sym_zero_of(arena, carrier);
+      (a1, z, rule_domain_nonzero_cancel(), sem_exact())
+    } else { (arena, id, rule_none(), sem_exact()) }
+  } else if t == sn_pow() {
+    if is_zero_const(arena, b) && pa
+      || is_one_const(arena, a) && pb && pow_one_base_is_safe(arena, carrier, b, assumptions) {
+      (a1, o) = sym_one_of(arena, carrier);
+      (a1, o, rule_algebraic_identity(), sem_exact())
+    } else if is_one_const(arena, b) { (arena, a, rule_algebraic_identity(), sem_exact()) } else {
+      (arena, id, rule_none(), sem_exact())
+    }
+  } else { (arena, id, rule_none(), sem_exact()) }
+}
+
+/// Dispatches constant folding, float rules, Boolean rules, or exact arithmetic rewrites for [node].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: rebuilt `SymId`.
+/// - [node]: rebuilt `SymNode`.
+/// - [carrier]: scalar carrier tag.
+/// - [assumptions]: binder `BinderAssumptions`.
+/// - [laws]: `AlgebraLaws` tag.
+/// - [may_fail]: cached failure-risk map.
+///
+/// ## Returns
+/// Tuple `(updated_arena, out_id, rule_tag, sem_change, refusal)`.
+rewrite_node(
+  arena: SymArena,
+  id: int,
+  node: SymNode,
+  carrier: int,
+  assumptions: BinderAssumptions,
+  laws: int,
+  may_fail: Map(int, int),
+) -> (SymArena, int, int, int, SymRefusal) {
+  (a1, folded_id, did_fold, ferr) = fold_constants_node(arena, node);
+  if refusal_is_err(ferr) { (a1, id, rule_none(), sem_exact(), ferr) } else if did_fold {
+    (a1, folded_id, rule_constant_fold(), sem_exact(), refusal_ok())
+  } else if carrier_is_float(carrier) {
+    (a2, out, r, s) = rewrite_float_node(a1, id, node, carrier, assumptions, laws, may_fail);
+    (a2, out, r, s, refusal_ok())
+  } else if node.tag == sn_not() || node.tag == sn_and() || node.tag == sn_or() || node.tag == sn_xor() {
+    (a2, out, r, s) = rewrite_bool_node(a1, id, node, carrier, may_fail);
+    (a2, out, r, s, refusal_ok())
+  } else if node.tag == sn_neg() || node.tag == sn_add() || node.tag == sn_sub() || node.tag == sn_mul() {
+    (a2, out, r, s) = rewrite_exact_ring(a1, id, node, carrier, may_fail);
+    (a2, out, r, s, refusal_ok())
+  } else if node.tag == sn_div() || node.tag == sn_mod() || node.tag == sn_pow() {
+    (a2, out, r, s) = rewrite_exact_div_pow(a1, id, node, carrier, assumptions, may_fail);
+    (a2, out, r, s, refusal_ok())
+  } else { (a1, id, rule_none(), sem_exact(), refusal_ok()) }
+}

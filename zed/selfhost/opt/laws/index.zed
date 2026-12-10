@@ -1,0 +1,435 @@
+//! `O(V + E)` read-only RVSDG structural index for algebraic law sweeps.
+//!
+//! Mirrors: crates/zed-opt/src/laws/index.rs (`ModuleIndex`) in pure `SyntaxMode::DotAssign` Zed,
+//! precomputing value producers, use counts, remap/keypath lookups, constant bindings, region parent
+//! pointers, operation presence bitmask, and bottom-up `PurityCache` in strictly `O(V + E)`.
+
+import ds.id.{fill_ints, set_int};
+
+import opt.laws.op_mask.{
+  classify_node_mask,
+  default_keypath,
+  default_remap_info,
+  node_child_regions,
+  node_inputs_arr,
+};
+
+import opt.laws.purity_cache.{PurityCache, purity_cache_build};
+
+import zir.arr.{get_int};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.hash.util.{default_node, default_region, default_value_def};
+
+import zir.intrinsics.{intrinsic_to_u16};
+
+import zir.ir.{Region, ValueDef, ZirModule};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Region-and-node pair returned when collecting candidate nodes for a law sweep.
+///
+/// ## Fields
+/// - [region]: Owning `RegionId`.
+/// - [node]: Candidate `NodeId`.
+struct RegionNodePair { region: int, node: int }
+
+/// Read-only `O(V + E)` structural index built once before each algebraic rewrite sweep.
+///
+/// ## Fields
+/// - [value_producer]: `ValueId -> NodeId` (`-1` for region parameters).
+/// - [use_counts]: `ValueId -> live reference count`.
+/// - [remap_by_node]: `NodeId -> index in m.remaps` (`-1` when absent).
+/// - [keypath_by_value]: `ValueId -> index in m.keypaths` (`-1` when absent).
+/// - [value_const]: `ValueId -> ConstId` (`-1` when non-constant).
+/// - [region_parent]: `RegionId -> parent RegionId` (`-1` for top-level function bodies).
+/// - [op_mask]: 14-bit operation presence bitmask for `O(1)` law fast-skipping.
+/// - [purity]: Memoized bottom-up `PurityCache`.
+struct ModuleIndex {
+  value_producer: [int],
+  use_counts: [int],
+  remap_by_node: [int],
+  keypath_by_value: [int],
+  value_const: [int],
+  region_parent: [int],
+  op_mask: int,
+  purity: PurityCache,
+}
+
+/// Increments `counts[vid]` by 1 when [vid] is in bounds.
+local inc_use(counts: [int], vid: int) -> [int] = if vid >= 0 && vid < counts.len {
+  set_int(counts, vid, get_int(counts, vid, 0) + 1)
+} else { counts };
+
+/// Indexes `m.keypaths` into `ValueId -> index` and counts keypath operand uses.
+local index_keypaths(m: ZirModule, counts_in: [int]) -> ([int], [int]) {
+  res = loop ki {
+    initial .by_val = fill_ints(m.values.len, -1);
+    initial .counts = counts_in;
+    while ki < m.keypaths.len;
+    kp: ValueKeyPath = m.keypaths[ki] else #outOfBounds -> default_keypath();
+    if kp.value >= 0 && kp.value < by_val.len && get_int(by_val, kp.value, -1) < 0 {
+      by_val' = set_int(by_val, kp.value, ki);
+    };
+    c1 = match kp.source { #some(src) -> inc_use(counts, src), #none -> counts };
+    counts' = loop si {
+      initial .c = c1;
+      while si < kp.keypath.steps.len;
+      st = kp.keypath.steps[si] else #outOfBounds -> #rank(0);
+      c' = match key_step_dynamic_value(st) { #some(dep) -> inc_use(c, dep), #none -> c };
+    }.c;
+  };
+  (res.by_val, res.counts)
+}
+
+/// Scans region [rid] nodes and results to update `use_counts`, `op_mask`, and `region_parent`.
+local scan_region(m: ZirModule, rid: int, uc_in: [int], mask_in: int, rp_in: [int]) -> ([int], int, [int]) {
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  after_nodes = loop ni {
+    initial .uc = uc_in;
+    initial .mask = mask_in;
+    initial .rp = rp_in;
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> default_node();
+      mask' = bitOr(mask, classify_node_mask(m, nd.kind));
+      kids = node_child_regions(m, nid);
+      rp' = loop ki {
+        initial .p = rp;
+        while ki < kids.len;
+        child = get_int(kids, ki, -1);
+        if child >= 0 && child < p.len {
+          p' = set_int(p, child, rid);
+        };
+      }.p;
+      if !(nd.kind is #returnNode) {
+        uc1 = match nd.kind {
+          #loadParam(pidx) -> if pidx >= 0 && pidx < reg.params.len {
+            inc_use(uc, get_int(reg.params, pidx, -1))
+          } else { uc },
+          _ -> uc,
+        };
+        ins = node_inputs_arr(m, nid);
+        uc' = loop ii {
+          initial .c = uc1;
+          while ii < ins.len;
+          c' = inc_use(c, get_int(ins, ii, -1));
+        }.c;
+      };
+    };
+  };
+  final_uc = loop ri {
+    initial .c = after_nodes.uc;
+    while ri < reg.results.len;
+    c' = inc_use(c, get_int(reg.results, ri, -1));
+  }.c;
+  (final_uc, after_nodes.mask, after_nodes.rp)
+}
+
+/// Builds a complete [ModuleIndex] for [m] in strictly `O(V + E)` iterative time.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Populated [ModuleIndex] including its bottom-up `PurityCache`.
+module_index_build(m: ZirModule) -> ModuleIndex {
+  v_len = m.values.len;
+  vp_vc = loop vid {
+    initial .vp = fill_ints(v_len, -1);
+    initial .vc = fill_ints(v_len, -1);
+    while vid < v_len;
+    vd: ValueDef = m.values[vid] else #outOfBounds -> default_value_def();
+    nid = match vd.origin { #nodeOutput(owner, _) -> owner, #regionParam(_, _) -> -1 };
+    if nid >= 0 {
+      vp' = set_int(vp, vid, nid);
+      if nid < m.nodes.len {
+        nd = m.nodes[nid] else #outOfBounds -> default_node();
+        cid = match nd.kind { #constVal(c) -> c, _ -> -1 };
+        if cid >= 0 {
+          vc' = set_int(vc, vid, cid);
+        };
+      };
+    };
+  };
+  reg_scan = loop rid {
+    initial .uc = fill_ints(v_len, 0);
+    initial .mask = 0;
+    initial .rp = fill_ints(m.regions.len, -1);
+    while rid < m.regions.len;
+    (u2, m2, r2) = scan_region(m, rid, uc, mask, rp);
+    uc' = u2;
+    mask' = m2;
+    rp' = r2;
+  };
+  (kp_by_val, uc_final) = index_keypaths(m, reg_scan.uc);
+  remap_by_node = loop ri {
+    initial .rm = fill_ints(m.nodes.len, -1);
+    while ri < m.remaps.len;
+    info = m.remaps[ri] else #outOfBounds -> default_remap_info();
+    if info.node >= 0 && info.node < rm.len {
+      rm' = set_int(rm, info.node, ri);
+    };
+  }.rm;
+  purity = purity_cache_build(m, vp_vc.vp, vp_vc.vc, remap_by_node);
+  ModuleIndex(
+    value_producer: vp_vc.vp,
+    use_counts: uc_final,
+    remap_by_node:,
+    keypath_by_value: kp_by_val,
+    value_const: vp_vc.vc,
+    region_parent: reg_scan.rp,
+    op_mask: reg_scan.mask,
+    purity:,
+  )
+}
+
+/// Returns the producing `NodeId` of [vid] from [idx], or `-1` for region parameters.
+///
+/// ## Params
+/// - [idx]: Precomputed [ModuleIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Producing `NodeId` or `-1`.
+idx_producer(idx: ModuleIndex, vid: int) -> int = get_int(idx.value_producer, vid, -1);
+
+/// Looks up the pooled `ConstVal` bound to [vid].
+///
+/// ## Params
+/// - [idx]: Precomputed [ModuleIndex].
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(ConstVal)` when [vid] is a constant literal, else `#none`.
+idx_const_of(idx: ModuleIndex, m: ZirModule, vid: int) -> #none | #some(ConstVal) {
+  cid = get_int(idx.value_const, vid, -1);
+  if cid < 0 || cid >= m.consts.len { #none } else { #some(m.consts[cid] else #outOfBounds -> #unit) }
+}
+
+/// Reads an `i64`-range integer constant for [vid], returning `#some(v)` or `#none`.
+///
+/// ## Params
+/// - [idx]: Precomputed [ModuleIndex].
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(v)` when [vid] is `#constVal(#int(v))` fitting in signed 64-bit bounds, else `#none`.
+idx_const_i64(idx: ModuleIndex, m: ZirModule, vid: int) -> #none | #some(int) = match idx_const_of(
+  idx,
+  m,
+  vid,
+) {
+  #some(#int(v)) -> if int_fits_i64(v) then #some(v) else #none,
+  _ -> #none,
+};
+
+/// Looks up the `NodeRemapInfo` attached to [nid].
+///
+/// ## Params
+/// - [idx]: Precomputed [ModuleIndex].
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `#some(NodeRemapInfo)` or `#none`.
+idx_remap_of(idx: ModuleIndex, m: ZirModule, nid: int) -> #none | #some(NodeRemapInfo) {
+  ri = get_int(idx.remap_by_node, nid, -1);
+  if ri < 0 || ri >= m.remaps.len { #none } else {
+    #some(m.remaps[ri] else #outOfBounds -> default_remap_info())
+  }
+}
+
+/// Looks up the `ValueKeyPath` attached to [vid].
+///
+/// ## Params
+/// - [idx]: Precomputed [ModuleIndex].
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(ValueKeyPath)` or `#none`.
+idx_keypath_of(idx: ModuleIndex, m: ZirModule, vid: int) -> #none | #some(ValueKeyPath) {
+  ki = get_int(idx.keypath_by_value, vid, -1);
+  if ki < 0 || ki >= m.keypaths.len { #none } else {
+    #some(m.keypaths[ki] else #outOfBounds -> default_keypath())
+  }
+}
+
+/// Returns `true` iff [vid] has at most one live use in [idx].
+///
+/// ## Params
+/// - [idx]: Precomputed [ModuleIndex].
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `use_counts[vid] <= 1`.
+idx_is_single_use(idx: ModuleIndex, vid: int) -> bool = get_int(idx.use_counts, vid, 0) <= 1;
+
+/// Encodes `(tag, payload)` for the lower 50 `PrimOp` variants (`0..=49`), or `(-1, 0)`.
+local prim_key_lo(op: PrimOp) -> (int, int) = match op {
+  #add -> (0, 0),
+  #sub -> (1, 0),
+  #mul -> (2, 0),
+  #div -> (3, 0),
+  #mod -> (4, 0),
+  #neg -> (5, 0),
+  #abs -> (6, 0),
+  #pow -> (7, 0),
+  #eq -> (8, 0),
+  #ne -> (9, 0),
+  #lt -> (10, 0),
+  #le -> (11, 0),
+  #gt -> (12, 0),
+  #ge -> (13, 0),
+  #and -> (14, 0),
+  #or -> (15, 0),
+  #not -> (16, 0),
+  #xor -> (17, 0),
+  #bitAnd -> (18, 0),
+  #bitOr -> (19, 0),
+  #bitXor -> (20, 0),
+  #bitNot -> (21, 0),
+  #shl -> (22, 0),
+  #shr -> (23, 0),
+  #tupleMake -> (24, 0),
+  #tupleGet(i) -> (25, i),
+  #arrayMake -> (26, 0),
+  #arrayGet -> (27, 0),
+  #arrayLen -> (28, 0),
+  #arraySlice -> (29, 0),
+  #atomWrap(s) -> (30, s.raw),
+  #atomTag -> (31, 0),
+  #atomPayload -> (32, 0),
+  #atomIs(s) -> (33, s.raw),
+  #isAnyAtom -> (34, 0),
+  #recordMake -> (35, 0),
+  #recordGet(s) -> (36, s.raw),
+  #recordWith(s) -> (37, s.raw),
+  #arrayPush -> (38, 0),
+  #arrayPop -> (39, 0),
+  #arraySet -> (40, 0),
+  #arrayConcat -> (41, 0),
+  #mapMake -> (42, 0),
+  #mapGet -> (43, 0),
+  #mapSet -> (44, 0),
+  #mapRemove -> (45, 0),
+  #mapLen -> (46, 0),
+  #mapContains -> (47, 0),
+  #mapKeys -> (48, 0),
+  #mapValues -> (49, 0),
+  _ -> (-1, 0),
+};
+
+/// Encodes `(tag, payload)` for the upper 58 `PrimOp` variants (`50..=107`).
+local prim_key_hi(op: PrimOp) -> (int, int) = match op {
+  #setMake -> (50, 0),
+  #setInsert -> (51, 0),
+  #setRemove -> (52, 0),
+  #setContains -> (53, 0),
+  #setLen -> (54, 0),
+  #setUnion -> (55, 0),
+  #setInter -> (56, 0),
+  #setDiff -> (57, 0),
+  #bytesMake -> (58, 0),
+  #bytesLen -> (59, 0),
+  #bytesGet -> (60, 0),
+  #bytesSlice -> (61, 0),
+  #bytesConcat -> (62, 0),
+  #rangeMake(inc) -> (63, if inc then 1 else 0),
+  #rangeMakeOpen -> (64, 0),
+  #rangeLen -> (65, 0),
+  #rangeGet -> (66, 0),
+  #rangeContains -> (67, 0),
+  #rangeSlice -> (68, 0),
+  #reindex -> (69, 0),
+  #group -> (70, 0),
+  #discard -> (71, 0),
+  #mapInverse -> (72, 0),
+  #mapImage -> (73, 0),
+  #classes -> (74, 0),
+  #seqMake -> (75, 0),
+  #seqConcat -> (76, 0),
+  #seqSlice -> (77, 0),
+  #seqSliceByKey -> (78, 0),
+  #seqSort -> (79, 0),
+  #seqChunkBy -> (80, 0),
+  #seqRangeSummary -> (81, 0),
+  #seqOrderedValues -> (82, 0),
+  #prefixScan -> (83, 0),
+  #join3 -> (84, 0),
+  #joinDiff -> (85, 0),
+  #joinNWay -> (86, 0),
+  #boxAllocZeroed -> (87, 0),
+  #writeHoleSlot -> (88, 0),
+  #targetHasIntrinsic(id) -> (89, intrinsic_to_u16(id)),
+  #strFromCodepoint -> (90, 0),
+  #strCharAt -> (91, 0),
+  #strSlice -> (92, 0),
+  #strByteAt -> (93, 0),
+  #strLen -> (94, 0),
+  #strByteLen -> (95, 0),
+  #strBytes -> (96, 0),
+  #strFromBytes -> (97, 0),
+  #castToInt -> (98, 0),
+  #castToF64 -> (99, 0),
+  #castToF32 -> (100, 0),
+  #castToStr -> (101, 0),
+  #castF32ToStr -> (102, 0),
+  #strCodepoints -> (103, 0),
+  #strSplit -> (104, 0),
+  #strLower -> (105, 0),
+  #strUpper -> (106, 0),
+  #strTrim -> (107, 0),
+  _ -> (-2, 0),
+};
+
+/// Tests exact structural equality between two `PrimOp` values in `O(1)` time.
+///
+/// ## Params
+/// - [a]: Left `PrimOp`.
+/// - [b]: Right `PrimOp`.
+///
+/// ## Returns
+/// `true` iff both represent the same opcode and payload.
+prim_op_eq(a: PrimOp, b: PrimOp) -> bool {
+  (ta0, pa0) = prim_key_lo(a);
+  (ta, pa) = if ta0 >= 0 then (ta0, pa0) else prim_key_hi(a);
+  (tb0, pb0) = prim_key_lo(b);
+  (tb, pb) = if tb0 >= 0 then (tb0, pb0) else prim_key_hi(b);
+  ta == tb && pa == pb
+}
+
+/// Collects all `(region, node)` pairs in [m] whose node kind is `#prim(op)`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [op]: Target `PrimOp`.
+///
+/// ## Returns
+/// Ordered [RegionNodePair] list across all regions of [m].
+collect_prim_nodes_raw(m: ZirModule, op: PrimOp) -> [RegionNodePair] = loop rid {
+  initial .out: [RegionNodePair] = [];
+  while rid < m.regions.len;
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  out' = loop ni {
+    initial .acc = out;
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> default_node();
+      hit = match nd.kind { #prim(p) -> prim_op_eq(p, op), _ -> false };
+      if hit {
+        acc' = acc.push(RegionNodePair(region: rid, node: nid));
+      };
+    };
+  }.acc;
+}.out;

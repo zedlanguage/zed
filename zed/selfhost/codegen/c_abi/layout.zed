@@ -1,0 +1,371 @@
+//! Strictly iterative `O(V + E)` C11/C++11 ABI layout solver and `O(1)` lookup `LayoutCache`.
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi/layout.rs
+
+import codegen.c_abi.error.{CLayoutError};
+
+import codegen.c_abi.layout_struct.{compute_struct_layout};
+
+import codegen.c_abi.layout_union.{compute_tagged_union_layout, compute_union_layout};
+
+import codegen.c_abi.prim.{CPrim, c_prim_is_signed_int};
+
+import codegen.c_abi.target.{
+  AbiStandard,
+  CAbiTarget,
+  TargetAbiSpec,
+  check_pointer_alignment,
+  checked_mul_u64,
+  target_abi_spec,
+  target_int_prim_bits,
+  target_prim_layout,
+};
+
+import codegen.c_abi.types.{
+  CEnumDef,
+  CEnumVariant,
+  CFieldDef,
+  CTaggedVariant,
+  CType,
+  CTypeArena,
+  CTypeId,
+  FieldLayout,
+  HfaSummary,
+  TypeLayout,
+  c_field_new,
+  c_type_arena_get,
+  c_type_id_show,
+  check_int_fits_bits,
+};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+/// Memoized `O(V + E)` layout cache providing `O(1)` lookups by [CTypeId].
+struct LayoutCache { spec: TargetAbiSpec, standard: AbiStandard, layouts: Map(CTypeId, TypeLayout) }
+
+/// Creates an empty [LayoutCache] for `(target, standard)`.
+layout_cache_new(target: CAbiTarget, standard: AbiStandard) -> LayoutCache = LayoutCache(
+  spec: target_abi_spec(target),
+  standard:,
+  layouts: Map(),
+);
+
+/// Returns the cached [TypeLayout] for [id], or `#none` if not yet solved.
+layout_cache_get(cache: LayoutCache, id: CTypeId) -> TypeLayout | #none = match cache.layouts.get(id) {
+  #notFound -> #none,
+  lay -> lay,
+};
+
+/// Default empty [FieldLayout] used strictly in unreachable out-of-bounds arms.
+local empty_field_layout() -> FieldLayout = FieldLayout(
+  name: "",
+  ty: 0,
+  offset: 0,
+  size: 0,
+  align: 1,
+  bit_field: #none,
+  endian: #native,
+);
+
+/// Looks up field [field_idx]'s byte offset on [id] in `O(1)`.
+layout_cache_field_offset(cache: LayoutCache, id: CTypeId, field_idx: int) -> int | #none {
+  match cache.layouts.get(id) {
+    #notFound -> #none,
+    lay -> if field_idx < 0 || field_idx >= lay.fields.len { #none } else {
+      (lay.fields[field_idx] else #outOfBounds -> empty_field_layout()).offset
+    },
+  }
+}
+
+/// Checks whether runtime address [addr] satisfies `alignof(id)` in `O(1)`.
+layout_cache_check_addr_aligned(cache: LayoutCache, id: CTypeId, addr: int) -> bool | #none {
+  match cache.layouts.get(id) { #notFound -> #none, lay -> check_pointer_alignment(addr, lay.align) }
+}
+
+/// Builds a simple scalar [TypeLayout] with zero padding and optional [hfa].
+local scalar_layout(size: int, align: int, hfa: #none | #some(HfaSummary)) -> TypeLayout = TypeLayout(
+  size:,
+  align:,
+  trailing_padding: 0,
+  padding_gaps: [],
+  fields: [],
+  tag_size: #none,
+  payload_offset: #none,
+  is_zero_sized: size == 0,
+  has_unaligned_field: false,
+  hfa:,
+);
+
+/// Extracts a human-readable type label for cycle diagnostics.
+local ctype_label(ty: CType) -> Utf8String = match ty {
+  #cStruct(s) -> s.name,
+  #cUnion(u) -> u.name,
+  #taggedUnion(t) -> t.name,
+  _ -> "type",
+};
+
+/// Pushes direct value dependencies of [ty] onto the iterative DFS worklist [work].
+local push_value_deps(ty: CType, work: [(CTypeId, bool)]) -> [(CTypeId, bool)] = match ty {
+  #array(a) -> work.push((a.elem, false)),
+  #cStruct(s) -> loop i {
+    initial .w = work;
+    while i < s.fields.len;
+    idx = s.fields.len - 1 - i;
+    f = s.fields[idx] else #outOfBounds -> c_field_new("", -1);
+    w' = w.push((f.ty, false));
+  }.w,
+  #cUnion(u) -> loop i {
+    initial .w = work;
+    while i < u.fields.len;
+    idx = u.fields.len - 1 - i;
+    f = u.fields[idx] else #outOfBounds -> c_field_new("", -1);
+    w' = w.push((f.ty, false));
+  }.w,
+  #taggedUnion(t) -> loop i {
+    initial .w = work;
+    while i < t.variants.len;
+    idx = t.variants.len - 1 - i;
+    v = t.variants[idx] else #outOfBounds -> CTaggedVariant(name: "", tag: 0, payload: #none);
+    w' = match v.payload { #some(p) -> w.push((p, false)), #none -> w };
+  }.w,
+  _ -> work,
+};
+
+/// Computes layout for a primitive scalar [prim] on [spec].
+local compute_prim_layout(spec: TargetAbiSpec, prim: CPrim) -> #ok(TypeLayout) | #err(CLayoutError) {
+  if prim == #void { #err(#voidValue("primitive value")) } else {
+    match target_prim_layout(spec, prim) {
+      #none -> #err(#unsupportedPrimitive(spec.target, prim)),
+      (size, align) -> {
+        hfa = match prim {
+          #f32 -> #some(HfaSummary(base: #f32, count: 1)),
+          #f64 -> #some(HfaSummary(base: #f64, count: 1)),
+          #longDouble -> if spec.target == #aarch64Aapcs64 && size == 16 {
+            #some(HfaSummary(base: #f128, count: 1))
+          } else { #none },
+          _ -> #none,
+        };
+        #ok(scalar_layout(size, align, hfa))
+      },
+    }
+  }
+}
+
+/// Computes layout for fixed-length array `[elem; len]`.
+local compute_array_layout(solved: Map(CTypeId, TypeLayout), elem: CTypeId, len: int) -> #ok(TypeLayout)
+  | #err(CLayoutError) {
+  if len <= 0 { #err(#zeroLengthArray("array of " ++ c_type_id_show(elem))) } else {
+    match solved.get(elem) {
+      #notFound -> #err(#unknownTypeId(elem)),
+      elay -> match checked_mul_u64(elay.size, len) {
+        #none -> #err(#sizeOverflow("array [" ++ c_type_id_show(elem) ++ "; " ++ fmt_int(len) ++ "]")),
+        total_size -> {
+          hfa = match elay.hfa {
+            #none -> #none,
+            #some(h) -> {
+              tot = h.count * len;
+              if tot >= 1 && tot <= 4 then #some(HfaSummary(base: h.base, count: tot)) else #none
+            },
+          };
+          #ok(
+            TypeLayout(
+              size: total_size,
+              align: elay.align,
+              trailing_padding: 0,
+              padding_gaps: [],
+              fields: [],
+              tag_size: #none,
+              payload_offset: #none,
+              is_zero_sized: total_size == 0,
+              has_unaligned_field: elay.has_unaligned_field,
+              hfa:,
+            ),
+          )
+        },
+      },
+    }
+  }
+}
+
+/// Computes layout for C enum [def] on [spec].
+local compute_enum_layout(spec: TargetAbiSpec, def: CEnumDef) -> #ok(TypeLayout) | #err(CLayoutError) {
+  match (target_int_prim_bits(spec, def.repr), target_prim_layout(spec, def.repr)) {
+    (#none, _) -> #err(#invalidEnumRepr(def.name, def.repr)),
+    (_, #none) -> #err(#invalidEnumRepr(def.name, def.repr)),
+    (bits, (size, align)) -> {
+      signed = c_prim_is_signed_int(def.repr);
+      r = loop i {
+        initial seen: Map(Utf8String, bool) = Map();
+        initial .err: #none | #some(CLayoutError) = #none;
+        while i < def.variants.len && match err { #none -> true, #some(_) -> false };
+        v = def.variants[i] else #outOfBounds -> CEnumVariant(name: "", value: 0);
+        if seen.contains(v.name) {
+          err' = #some(#duplicateMember(def.name, v.name));
+        } else if !check_int_fits_bits(v.value, bits, signed) {
+          err' = #some(#enumValueOutOfRange(def.name, v.name, v.value));
+        } else {
+          seen' = seen.set(v.name, true);
+        };
+      };
+      match r.err { #some(e) -> #err(e), #none -> #ok(scalar_layout(size, align, #none)) }
+    },
+  }
+}
+
+/// Validates a function pointer signature and returns pointer scalar layout.
+local compute_fn_ptr_layout(spec: TargetAbiSpec, arena: CTypeArena, params: [CTypeId], ret: CTypeId) -> #ok(
+  TypeLayout,
+)
+  | #err(CLayoutError) {
+  ret_err = match c_type_arena_get(arena, ret) {
+    #none -> #some(#unknownTypeId(ret)),
+    #opaque(name) -> #some(#opaqueByValue(name)),
+    _ -> #none,
+  };
+  match ret_err {
+    #some(e) -> #err(e),
+    #none -> {
+      pe = loop i {
+        initial .err: #none | #some(CLayoutError) = #none;
+        while i < params.len && match err { #none -> true, #some(_) -> false };
+        p = params[i] else #outOfBounds -> -1;
+        err' = match c_type_arena_get(arena, p) {
+          #none -> #some(#unknownTypeId(p)),
+          #prim(#void) -> #some(#voidValue("function pointer parameter")),
+          #opaque(name) -> #some(#opaqueByValue(name)),
+          _ -> err,
+        };
+      }.err;
+      match pe {
+        #some(e) -> #err(e),
+        #none -> #ok(scalar_layout(spec.pointer_size, spec.pointer_align, #none)),
+      }
+    },
+  }
+}
+
+/// Dispatches layout computation for a single [CType] node whose dependencies are already in [solved].
+local compute_single_layout(
+  spec: TargetAbiSpec,
+  standard: AbiStandard,
+  arena: CTypeArena,
+  solved: Map(CTypeId, TypeLayout),
+  ty: CType,
+) -> #ok(TypeLayout) | #err(CLayoutError) = match ty {
+  #prim(p) -> compute_prim_layout(spec, p),
+  #pointer(pi) -> match c_type_arena_get(arena, pi.pointee) {
+    #none -> #err(#unknownTypeId(pi.pointee)),
+    _ -> #ok(scalar_layout(spec.pointer_size, spec.pointer_align, #none)),
+  },
+  #fnPtr(sig) -> compute_fn_ptr_layout(spec, arena, sig.params, sig.ret),
+  #opaque(name) -> #err(#opaqueByValue(name)),
+  #array(a) -> compute_array_layout(solved, a.elem, a.len),
+  #cEnum(def) -> compute_enum_layout(spec, def),
+  #cStruct(def) -> compute_struct_layout(spec, standard, arena, solved, def),
+  #cUnion(def) -> compute_union_layout(solved, def),
+  #taggedUnion(def) -> compute_tagged_union_layout(spec, solved, def),
+};
+
+/// Solves and caches the exact layout of [root] iteratively in `O(V + E)`.
+layout_cache_solve_type(cache: LayoutCache, arena: CTypeArena, root: CTypeId) -> #ok(
+  (LayoutCache, TypeLayout),
+)
+  | #err(CLayoutError) {
+  match cache.layouts.get(root) {
+    #notFound -> {
+      empty_work: [(CTypeId, bool)] = [];
+      r = loop {
+        initial work: [(CTypeId, bool)] = [(root, false)];
+        initial in_stack: Map(CTypeId, bool) = Map();
+        initial .layouts = cache.layouts;
+        initial .err: #none | #some(CLayoutError) = #none;
+        while work.len > 0 && match err { #none -> true, #some(_) -> false };
+        rest, item = work.pop() else #empty -> (empty_work, (-1, false));
+        tid, expanded = item;
+        if layouts.contains(tid) {
+          work' = rest;
+          if expanded {
+            in_stack' = in_stack.remove(tid);
+          };
+        } else {
+          match c_type_arena_get(arena, tid) {
+            #none -> {
+              err' = #some(#unknownTypeId(tid));
+              work' = rest;
+            },
+            ty -> if !expanded {
+              if in_stack.contains(tid) {
+                err' = #some(#cycleDetected(tid, ctype_label(ty)));
+                work' = rest;
+              } else {
+                in_stack' = in_stack.set(tid, true);
+                work' = push_value_deps(ty, rest.push((tid, true)));
+              };
+            } else {
+              match compute_single_layout(cache.spec, cache.standard, arena, layouts, ty) {
+                #err(e) -> {
+                  err' = #some(e);
+                  work' = rest;
+                },
+                #ok(lay) -> {
+                  layouts' = layouts.set(tid, lay);
+                  in_stack' = in_stack.remove(tid);
+                  work' = rest;
+                },
+              };
+            },
+          };
+        };
+      };
+      match r.err {
+        #some(e) -> #err(e),
+        #none -> {
+          next_cache = cache with { layouts = r.layouts };
+          match next_cache.layouts.get(root) {
+            #notFound -> #err(#unknownTypeId(root)),
+            lay -> #ok((next_cache, lay)),
+          }
+        },
+      }
+    },
+    lay -> #ok((cache, lay)),
+  }
+}
+
+/// Solves every non-opaque, non-void type in [arena] iteratively in `O(V + E)`.
+layout_cache_solve_all(cache: LayoutCache, arena: CTypeArena) -> #ok(LayoutCache) | #err(CLayoutError) {
+  r = loop idx {
+    initial .cur = cache;
+    initial .err: #none | #some(CLayoutError) = #none;
+    while idx < arena.types.len && match err { #none -> true, #some(_) -> false };
+    skip = match c_type_arena_get(arena, idx) { #opaque(_) -> true, #prim(#void) -> true, _ -> false };
+    if !skip {
+      match layout_cache_solve_type(cur, arena, idx) {
+        #err(e) -> {
+          err' = #some(e);
+        },
+        #ok((nc, _)) -> {
+          cur' = nc;
+        },
+      };
+    };
+  };
+  match r.err { #some(e) -> #err(e), #none -> #ok(r.cur) }
+}
+
+/// One-shot convenience wrapper solving [root]'s layout for `(target, standard)`.
+solve_type_layout(arena: CTypeArena, root: CTypeId, target: CAbiTarget, standard: AbiStandard) -> #ok(
+  TypeLayout,
+)
+  | #err(CLayoutError) {
+  match layout_cache_solve_type(layout_cache_new(target, standard), arena, root) {
+    #err(e) -> #err(e),
+    #ok((_, lay)) -> #ok(lay),
+  }
+}
+
+/// One-shot convenience wrapper solving all concrete types in [arena].
+solve_all_layouts(arena: CTypeArena, target: CAbiTarget, standard: AbiStandard) -> #ok(LayoutCache)
+  | #err(CLayoutError) {
+  layout_cache_solve_all(layout_cache_new(target, standard), arena)
+}

@@ -1,0 +1,399 @@
+//! `@cryptosafe` secret-table extraction and `TraceOrderCert` preservation witness construction.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/convert.rs (`extract_secret_annotations`,
+//! `build_trace_preservation_witness`) in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! Invariants: `secret_vars` and `secret_roots` are strictly ascending and deduplicated; a preservation
+//! witness is returned only when every provenance pair names ranked values and every ranked after-value is
+//! covered, otherwise the first failing value is reported. Complexity: $O(n \log n)$ for sorting $n$ entries
+//! plus $O(V + E)$ for the secrecy scans.
+
+import ds.id.{fill_bools, set_bool};
+
+import ds.union_find.{uf_find_immutable};
+
+import intern.interner.{StringInterner};
+
+import opt.egraph.analysis.{eclass_data_empty};
+
+import opt.egraph.cert.policy.{trace_witness_empty, vpe_empty};
+
+import opt.egraph.cert.term.{cn_empty};
+
+import opt.egraph.cert.types.{
+  CertEmitError,
+  TraceWitnessResult,
+  ValueProvPair,
+  ce_err_invalid_version_provenance,
+  ce_err_ok,
+  ce_err_trace_order_failed,
+  value_prov_empty,
+};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.node.{enode_empty};
+
+import verify.egraph_verify.term.{CertNode};
+
+import verify.egraph_verify.term_ops.{cert_node_children};
+
+import verify.egraph_verify.types.{TraceOrderPreservationWitness, VersionPreservationEntry};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import verify.trace_order_verify.{verify_trace_order_cert_impl};
+
+import zir.arr.{get_int, sort_dedup_ints, sort_ints, sorted_contains_int};
+
+import zir.ddg_rank.{ValueDdgRank, VersionRank};
+
+import zir.ir.{ZirModule};
+
+// --- Secret Annotation Extraction ---
+
+/// Returns the canonical e-class of raw node [ni] and whether that class is secret.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [ni]: raw `ENodeId`.
+///
+/// ## Returns
+/// Tuple `(root_class, secret)`.
+local node_root_secret(eg: EGraph, ni: int) -> (int, bool) {
+  root = uf_find_immutable(eg.uf, get_int(eg.node_class, ni, 0));
+  cls = eg.classes[root] else #outOfBounds -> eclass_data_empty();
+  (root, cls.secret)
+}
+
+/// Collects sorted, deduplicated secret `Var` indices over materialized raw nodes.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [cache]: per-raw-node term cache (`-1` when not materialized).
+/// - [extra]: caller-supplied extra secret `Var` indices.
+///
+/// ## Returns
+/// Strictly ascending secret `Var` indices.
+local collect_secret_vars(eg: EGraph, cache: [int], extra: [int]) -> [int] {
+  // Scan materialized `Var` raw nodes whose canonical class is secret.
+  raw_vars = loop ni {
+    initial .out = extra;
+    while ni < cache.len;
+    raw = eg.raw_nodes[ni] else #outOfBounds -> enode_empty();
+    if get_int(cache, ni, -1) >= 0 && ni < eg.raw_nodes.len && raw.tag == 6 {
+      (_root, secret) = node_root_secret(eg, ni);
+      if secret {
+        out' = out.push(raw.op);
+      };
+    };
+  }.out;
+  sort_dedup_ints(raw_vars)
+}
+
+/// Marks each term of [terms] that is, or has a descendant that is, a secret `Var`.
+///
+/// ## Params
+/// - [terms]: post-ordered `CertNode` arena.
+/// - [secret_vars]: strictly ascending secret `Var` indices.
+///
+/// ## Returns
+/// Parallel `derived` flags.
+local derive_term_secrecy(terms: [CertNode], secret_vars: [int]) -> [bool] {
+  // Post-order guarantees each child flag is final before its parent is scanned.
+  loop idx {
+    initial .derived = fill_bools(terms.len, false);
+    while idx < terms.len;
+    node = terms[idx] else #outOfBounds -> cn_empty();
+    own = match node { #cnVar(v) -> sorted_contains_int(secret_vars, v), _ -> false };
+    kids = cert_node_children(node);
+    s = loop k {
+      initial .acc = own;
+      while k < kids.len;
+      acc' = acc || (derived[get_int(kids, k, 0)] else #outOfBounds -> false);
+    }.acc;
+    derived' = set_bool(derived, idx, s);
+  }.derived
+}
+
+/// Marks each e-class that contains a raw node with a secret `Var` at or below it.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+///
+/// ## Returns
+/// Per-class `class_has_secret_var` flags.
+local classes_with_secret_var(eg: EGraph) -> [bool] {
+  // `raw_has_secret_var` relies on `classes[c].rep_node < ni` for every child class `c`.
+  res = loop ni {
+    initial .raw_sv = fill_bools(eg.raw_nodes.len, false);
+    initial .class_sv = fill_bools(eg.classes.len, false);
+    while ni < eg.raw_nodes.len;
+    raw = eg.raw_nodes[ni] else #outOfBounds -> enode_empty();
+    (root, secret) = node_root_secret(eg, ni);
+    has_sv = loop k {
+      initial .acc = raw.tag == 6 && secret;
+      while k < raw.children.len;
+      cls = eg.classes[get_int(raw.children, k, 0)] else #outOfBounds -> eclass_data_empty();
+      acc' = acc || (raw_sv[cls.rep_node] else #outOfBounds -> false);
+    }.acc;
+    raw_sv' = set_bool(raw_sv, ni, has_sv);
+    if has_sv {
+      class_sv' = set_bool(class_sv, root, true);
+    };
+  };
+  res.class_sv
+}
+
+/// Extracts canonical strictly ascending `(secret_vars, secret_roots)` for [terms].
+///
+/// Marks every materialized `Var(v)` of a secret e-class in `secret_vars`, and adds an explicit
+/// `secret_roots` entry only for a secret e-class whose secrecy no `secret_vars` descendant explains.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [cache]: per-raw-node term cache (`-1` when not materialized).
+/// - [terms]: post-ordered `CertNode` arena.
+/// - [extra_secret_vars]: caller-supplied extra secret `Var` indices.
+///
+/// ## Returns
+/// Tuple `(secret_vars, secret_roots)`, both strictly ascending.
+extract_secret_annotations(eg: EGraph, cache: [int], terms: [CertNode], extra_secret_vars: [int]) -> (
+  [int],
+  [int],
+) {
+  secret_vars = collect_secret_vars(eg, cache, extra_secret_vars);
+  derived = derive_term_secrecy(terms, secret_vars);
+  class_sv = classes_with_secret_var(eg);
+  // Keep materialized secret-class terms not already derived from a secret `Var`.
+  roots = loop ni {
+    initial .out: [int] = [];
+    while ni < cache.len;
+    tid = get_int(cache, ni, -1);
+    if tid >= 0 && !(derived[tid] else #outOfBounds -> false) {
+      (root, secret) = node_root_secret(eg, ni);
+      if secret && !(class_sv[root] else #outOfBounds -> false) {
+        out' = out.push(tid);
+      };
+    };
+  }.out;
+  (secret_vars, sort_dedup_ints(roots))
+}
+
+// --- Trace-Order Preservation Witness ---
+
+/// Returns a sentinel `ValueDdgRank` for typed array-indexing fallbacks.
+///
+/// ## Returns
+/// All-zero `ValueDdgRank`.
+local rank_entry_empty() -> ValueDdgRank = ValueDdgRank(
+  value: 0,
+  source: #none,
+  edge_rank: #tier1Static,
+  version_rank: VersionRank(epoch: 0, step: 0),
+);
+
+/// Maps every ranked SSA value of [module] to its index in `module.ddg_ranks` (last entry wins).
+///
+/// ## Params
+/// - [module]: ZIR module.
+///
+/// ## Returns
+/// `ValueId -> ddg_ranks index` map.
+local rank_index(module: ZirModule) -> int ->? int {
+  // Later entries overwrite earlier ones, matching `HashMap` collection.
+  loop i {
+    initial .m: int ->? int = Map();
+    while i < module.ddg_ranks.len;
+    e = module.ddg_ranks[i] else #outOfBounds -> rank_entry_empty();
+    m' = m.set(e.value, i);
+  }.m
+}
+
+/// Returns the `VersionRank` of ranked value [v], or `(false, _)` when [v] is unranked.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [idx]: map from [rank_index].
+/// - [v]: SSA `ValueId`.
+///
+/// ## Returns
+/// Tuple `(found, rank)`.
+local rank_of(module: ZirModule, idx: int ->? int, v: int) -> (bool, VersionRank) {
+  zero = VersionRank(epoch: 0, step: 0);
+  match idx.get(v) {
+    #notFound -> (false, zero),
+    pos -> {
+      e = module.ddg_ranks[pos] else #outOfBounds -> rank_entry_empty();
+      (true, e.version_rank)
+    },
+  }
+}
+
+/// Validates each provenance pair and builds the unsorted preservation entries.
+///
+/// ## Params
+/// - [before_module]: pre-rewrite module.
+/// - [after_module]: post-rewrite module.
+/// - [prov]: `(after_value, before_value)` pairs.
+///
+/// ## Returns
+/// Tuple `(entries, bad_value)`; `bad_value` is `-1` on success, else the failing `after_value`.
+local collect_preserved(before_module: ZirModule, after_module: ZirModule, prov: [ValueProvPair]) -> (
+  [VersionPreservationEntry],
+  int,
+) {
+  b_idx = rank_index(before_module);
+  a_idx = rank_index(after_module);
+  // Stop at the first pair whose ranks are missing or differ.
+  res = loop i {
+    initial .out: [VersionPreservationEntry] = [];
+    initial .bad = -1;
+    while i < prov.len && bad < 0;
+    p = prov[i] else #outOfBounds -> value_prov_empty();
+    (b_ok, b_rank) = rank_of(before_module, b_idx, p.before_value);
+    (a_ok, a_rank) = rank_of(after_module, a_idx, p.after_value);
+    same = b_rank.epoch == a_rank.epoch && b_rank.step == a_rank.step;
+    if b_ok && a_ok && same {
+      out' = out.push(
+        VersionPreservationEntry(
+          after_value: p.after_value,
+          before_value: p.before_value,
+          expected_rank: a_rank,
+        ),
+      );
+    } else {
+      bad' = p.after_value;
+    };
+  };
+  (res.out, res.bad)
+}
+
+/// Sorts [entries] ascending by `after_value` (ties may appear in any order).
+///
+/// ## Params
+/// - [entries]: unsorted preservation entries with non-negative `after_value`s.
+///
+/// ## Returns
+/// Entries sorted by `after_value`.
+local sort_by_after(entries: [VersionPreservationEntry]) -> [VersionPreservationEntry] {
+  n = entries.len;
+  // Composite key `after_value * n + i` sorts by value and recovers the original index.
+  keys = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    e = entries[i] else #outOfBounds -> vpe_empty();
+    out' = out.push(e.after_value * n + i);
+  }.out;
+  sorted = sort_ints(keys);
+  loop j {
+    initial .out: [VersionPreservationEntry] = [];
+    while j < n;
+    src = get_int(sorted, j, 0) mod n else #divByZero -> 0;
+    out' = out.push(entries[src] else #outOfBounds -> vpe_empty());
+  }.out
+}
+
+/// Returns the first `after_ddg_ranks` value not covered by [sorted], or `-1` when all are covered.
+///
+/// ## Params
+/// - [sorted]: preservation entries sorted by `after_value`.
+/// - [after_module]: post-rewrite module.
+///
+/// ## Returns
+/// First uncovered ranked value, or `-1`.
+local first_uncovered(sorted: [VersionPreservationEntry], after_module: ZirModule) -> int {
+  covered = loop i {
+    initial .m: int ->? int = Map();
+    while i < sorted.len;
+    e = sorted[i] else #outOfBounds -> vpe_empty();
+    m' = m.set(e.after_value, 1);
+  }.m;
+  loop k {
+    initial .bad = -1;
+    while k < after_module.ddg_ranks.len && bad < 0;
+    e = after_module.ddg_ranks[k] else #outOfBounds -> rank_entry_empty();
+    has = match covered.get(e.value) { #notFound -> false, v -> v >= 0 };
+    if !has {
+      bad' = e.value;
+    };
+  }.bad
+}
+
+/// Wraps [err] in a `TraceWitnessResult` with an empty witness.
+///
+/// ## Params
+/// - [err]: failure to report.
+///
+/// ## Returns
+/// Failed `TraceWitnessResult`.
+local witness_fail(err: CertEmitError) -> TraceWitnessResult = TraceWitnessResult(
+  witness: trace_witness_empty(),
+  err:,
+);
+
+/// Builds and pre-validates a canonical `TraceOrderPreservationWitness`.
+///
+/// Binds the pre- and post-rewrite ZIR modules, their verified `TraceOrderCert`s, and exact `VersionRank`
+/// preservation across [value_provenance].
+///
+/// ## Params
+/// - [before_module]: pre-rewrite `ZirModule`.
+/// - [before_trace]: pre-rewrite `TraceOrderCert`.
+/// - [after_module]: post-rewrite `ZirModule`.
+/// - [after_trace]: post-rewrite `TraceOrderCert`.
+/// - [value_provenance]: `(after_value, before_value)` pairs.
+/// - [interner]: shared identifier `StringInterner`.
+///
+/// ## Returns
+/// `TraceWitnessResult` holding the witness, or an empty witness and the error.
+///
+/// ## Fails
+/// - `TraceOrderFailed { side: "before" | "after" }` when either certificate fails verification.
+/// - `InvalidVersionProvenance` for a missing or mismatched rank, a duplicate `after_value` (reported as the
+///   smallest `after_value`, as in Rust), or an uncovered ranked value.
+build_trace_preservation_witness(
+  before_module: ZirModule,
+  before_trace: TraceOrderCert,
+  after_module: ZirModule,
+  after_trace: TraceOrderCert,
+  value_provenance: [ValueProvPair],
+  interner: StringInterner,
+) -> TraceWitnessResult {
+  match verify_trace_order_cert_impl(before_module, before_trace, interner) {
+    #err(e) -> witness_fail(ce_err_trace_order_failed("before", e)),
+    #ok(before_rep) -> match verify_trace_order_cert_impl(after_module, after_trace, interner) {
+      #err(e) -> witness_fail(ce_err_trace_order_failed("after", e)),
+      #ok(after_rep) -> {
+        (entries, bad) = collect_preserved(before_module, after_module, value_provenance);
+        sorted = sort_by_after(entries);
+        // Adjacent equal `after_value`s after sorting mark a duplicate mapping.
+        dup = loop i {
+          initial .hit = false;
+          while i + 1 < sorted.len && !hit;
+          a = sorted[i] else #outOfBounds -> vpe_empty();
+          b = sorted[i + 1] else #outOfBounds -> vpe_empty();
+          hit' = a.after_value == b.after_value;
+        }.hit;
+        first = sorted[0] else #outOfBounds -> vpe_empty();
+        if bad >= 0 { witness_fail(ce_err_invalid_version_provenance(bad)) } else if dup {
+          witness_fail(ce_err_invalid_version_provenance(first.after_value))
+        } else {
+          uncovered = first_uncovered(sorted, after_module);
+          if uncovered >= 0 { witness_fail(ce_err_invalid_version_provenance(uncovered)) } else {
+            TraceWitnessResult(
+              witness: TraceOrderPreservationWitness(
+                before_module_alpha_hash: before_rep.module_alpha_hash,
+                before_trace_cert_digest: before_rep.cert_digest,
+                after_module_alpha_hash: after_rep.module_alpha_hash,
+                after_trace_cert_digest: after_rep.cert_digest,
+                preserved_versions: sorted,
+              ),
+              err: ce_err_ok(),
+            )
+          }
+        }
+      },
+    },
+  }
+}

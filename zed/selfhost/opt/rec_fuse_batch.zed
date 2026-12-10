@@ -1,0 +1,406 @@
+//! Strictly `O(|caller|)` same-caller multi-site candidate batch discovery for `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_batch.rs (`collect_caller_batch`, `collect_deforests`,
+//! `collect_trmc_stages`, `collect_containers`, `match_deforest_at`, `match_trmc_stage_at`). `OptCallerOrder`
+//! lives in `opt.rec_fuse.order`; `match_trmc_stage_at` lives in `opt.rec_fuse_batch_trmc`.
+//!
+//! ## Invariants
+//! - All returned candidates in a batch belong to the same caller function and claim pairwise disjoint node
+//!   sets so one single-function rewrite pass applies the entire batch safely.
+//! - Never fuses two `#mayFailPure` stages (preserving exact short-circuit failure-atom order).
+
+import intern.interner.{StringInterner, sym_id_eq};
+
+import opt.rec_fuse.analyze_core.{
+  AnalyzeIdx,
+  DeforestCand,
+  FusionCandidate,
+  empty_opt_fold,
+  empty_opt_trmc,
+  opt_effect_eq,
+  opt_fold_none,
+  opt_trmc_none,
+};
+
+import opt.rec_fuse.analyze_helpers.{topo_nodes};
+
+import opt.rec_fuse.order.{OptCallerOrder, intervening_order_ok, opt_caller_order_new};
+
+import opt.rec_fuse.types.{RecFuseConfig};
+
+import opt.rec_fuse.zir_ops.{rf_empty_func, rf_empty_node, rf_empty_val_def, rf_node_inputs};
+
+import opt.rec_fuse_analyze_effects.{is_strictly_forced_in_region};
+
+import opt.rec_fuse_analyze_reindex.{match_reindex_map_at};
+
+import opt.rec_fuse_analyze_stream.{match_theta_stream_at};
+
+import opt.rec_fuse_batch_trmc.{match_trmc_stage_at};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Accumulator state threaded through same-caller batch collection passes.
+///
+/// ## Fields
+/// - [co]: Precomputed `OptCallerOrder`.
+/// - [claimed]: Claimed `NodeId` set ensuring pairwise disjointness.
+/// - [out]: Collected `FusionCandidate` array.
+struct BatchAcc { co: OptCallerOrder, claimed: Map(int, bool), out: [FusionCandidate] }
+
+/// Optional `DeforestCand` wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when [val] holds a matched candidate.
+/// - [val]: Matched `DeforestCand`, or the sentinel when [has] is `false`.
+struct OptDeforest { has: bool, val: DeforestCand }
+
+/// Sentinel `DeforestCand`.
+///
+/// ## Returns
+/// Sentinel `DeforestCand` with every ID set to `-1`.
+local empty_deforest() -> DeforestCand = DeforestCand(
+  caller_func: -1,
+  caller_region: -1,
+  producer_func: -1,
+  consumer_func: -1,
+  prod_call: -1,
+  cons_call: -1,
+  mid_val: -1,
+  prod: empty_opt_trmc(),
+  cons: empty_opt_fold(),
+);
+
+/// Verifies preconditions and intervening order for a matched producer-consumer deforest pair.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `AnalyzeIdx` for [m].
+/// - [order]: Topological node schedule of [caller_region].
+/// - [co]: Lazily computed `OptCallerOrder` cache.
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [prod_fid]: Producer `FuncId`.
+/// - [cons_fid]: Consumer `FuncId`.
+/// - [prod_call]: Producer call `NodeId`.
+/// - [cons_call]: Consumer call `NodeId`.
+/// - [mid_val]: Single-use intermediate `ValueId`.
+///
+/// ## Returns
+/// Record of the updated order cache [co] and the [OptDeforest] result.
+local finish_deforest_match(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  order: [NodeId],
+  co: OptCallerOrder,
+  caller_func: FuncId,
+  caller_region: RegionId,
+  prod_fid: FuncId,
+  cons_fid: FuncId,
+  prod_call: NodeId,
+  cons_call: NodeId,
+  mid_val: ValueId,
+) -> { co: OptCallerOrder, cand: OptDeforest } {
+  none = OptDeforest(has: false, val: empty_deforest());
+  prod_opt = idx.trmcs[prod_fid] else #outOfBounds -> opt_trmc_none();
+  cons_opt = idx.folds[cons_fid] else #outOfBounds -> opt_fold_none();
+  if !prod_opt.has || !cons_opt.has {
+    .co = co;
+    .cand = none;
+  } else {
+    prod = prod_opt.val;
+    cons = cons_opt.val;
+    pnd = m.nodes[prod_call] else #outOfBounds -> rf_empty_node();
+    tc_ins = rf_node_inputs(m, cons.tail_call);
+    next_acc = get_int(tc_ins, cons.acc_slot, -1);
+    pre_ok = get_int(idx.use_counts, mid_val, 0) == 1
+      && pnd.region == caller_region
+      && prod_fid != cons_fid
+      && sym_id_eq(prod.nil_tag, cons.nil_tag)
+      && !(opt_effect_eq(prod.effect, #mayFailPure) && opt_effect_eq(cons.effect, #mayFailPure))
+      && (opt_effect_eq(prod.effect, #totalPure)
+        || is_strictly_forced_in_region(m, idx.region_orders, cons.rec_br, cons.hd_val, next_acc));
+    if !pre_ok {
+      .co = co;
+      .cand = none;
+    } else {
+      chk = intervening_order_ok(co, m, idx.func_impure, order, prod_call, cons_call, prod.effect);
+      .co = chk.co;
+      .cand = if chk.ok {
+        OptDeforest(
+          has: true,
+          val: DeforestCand(
+            caller_func:,
+            caller_region:,
+            producer_func: prod_fid,
+            consumer_func: cons_fid,
+            prod_call:,
+            cons_call:,
+            mid_val:,
+            prod:,
+            cons:,
+          ),
+        )
+      } else { none };
+    }
+  }
+}
+
+/// Attempts to match a `RecDeforest` producer-consumer pair rooted at [cons_call].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `AnalyzeIdx` for [m].
+/// - [order]: Topological node schedule of [caller_region].
+/// - [co]: Lazily computed `OptCallerOrder` cache.
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [cons_call]: Candidate consumer call `NodeId`.
+///
+/// ## Returns
+/// Record of the updated order cache [co] and the [OptDeforest] result.
+local match_deforest_at(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  order: [NodeId],
+  co: OptCallerOrder,
+  caller_func: FuncId,
+  caller_region: RegionId,
+  cons_call: NodeId,
+) -> { co: OptCallerOrder, cand: OptDeforest } {
+  none = OptDeforest(has: false, val: empty_deforest());
+  cnd = m.nodes[cons_call] else #outOfBounds -> rf_empty_node();
+  cons_fid = match cnd.kind { #apply(#direct(f)) -> f, _ -> -1 };
+  cons_opt = if cons_fid >= 0 { idx.folds[cons_fid] else #outOfBounds -> opt_fold_none() } else {
+    opt_fold_none()
+  };
+  if !cons_opt.has {
+    .co = co;
+    .cand = none;
+  } else {
+    mid_val = get_int(rf_node_inputs(m, cons_call), cons_opt.val.list_slot, -1);
+    vd = m.values[mid_val] else #outOfBounds -> rf_empty_val_def();
+    prod_call = match vd.origin { #nodeOutput(n, oi) -> if oi == 0 then n else -1, _ -> -1 };
+    if prod_call < 0 {
+      .co = co;
+      .cand = none;
+    } else {
+      pnd = m.nodes[prod_call] else #outOfBounds -> rf_empty_node();
+      prod_fid = match pnd.kind { #apply(#direct(f)) -> f, _ -> -1 };
+      if prod_fid < 0 {
+        .co = co;
+        .cand = none;
+      } else {
+        st = finish_deforest_match(
+          m,
+          idx,
+          order,
+          co,
+          caller_func,
+          caller_region,
+          prod_fid,
+          cons_fid,
+          prod_call,
+          cons_call,
+          mid_val,
+        );
+        .co = st.co;
+        .cand = st.cand;
+      }
+    }
+  }
+}
+
+/// Collects disjoint `RecDeforest` candidates across [order].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `AnalyzeIdx` for [m].
+/// - [order]: Topological node schedule of [caller_region].
+/// - [acc0]: Incoming [BatchAcc] (claimed nodes and candidates).
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [max_batch]: Maximum number of candidates in one batch.
+///
+/// ## Returns
+/// [BatchAcc] extended with every disjoint `RecDeforest` candidate found.
+local collect_deforests(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  order: [NodeId],
+  acc0: BatchAcc,
+  caller_func: FuncId,
+  caller_region: RegionId,
+  max_batch: int,
+) -> BatchAcc {
+  res = loop i {
+    initial .c = acc0.co;
+    initial .cl = acc0.claimed;
+    initial .acc = acc0.out;
+    while i < order.len && acc.len < max_batch;
+    nid = get_int(order, i, -1);
+    if !cl.contains(nid) {
+      mt = match_deforest_at(m, idx, order, c, caller_func, caller_region, nid);
+      c' = mt.co;
+      if mt.cand.has && !cl.contains(mt.cand.val.prod_call) {
+        cl' = cl.set(mt.cand.val.prod_call, true).set(mt.cand.val.cons_call, true);
+        acc' = acc.push(#candDeforest(mt.cand.val));
+      };
+    };
+  };
+  BatchAcc(co: res.c, claimed: res.cl, out: res.acc)
+}
+
+/// Collects disjoint `TrmcStageFuse` candidates across [order].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `AnalyzeIdx` for [m].
+/// - [order]: Topological node schedule of [caller_region].
+/// - [acc0]: Incoming [BatchAcc] (claimed nodes and candidates).
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [max_batch]: Maximum number of candidates in one batch.
+///
+/// ## Returns
+/// [BatchAcc] extended with every disjoint `TrmcStageFuse` candidate found.
+local collect_trmc_stages(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  order: [NodeId],
+  acc0: BatchAcc,
+  caller_func: FuncId,
+  caller_region: RegionId,
+  max_batch: int,
+) -> BatchAcc {
+  res = loop i {
+    initial .c = acc0.co;
+    initial .cl = acc0.claimed;
+    initial .acc = acc0.out;
+    while i < order.len && acc.len < max_batch;
+    nid = get_int(order, i, -1);
+    if !cl.contains(nid) {
+      mt = match_trmc_stage_at(m, idx, order, c, caller_func, caller_region, nid);
+      c' = mt.co;
+      if mt.cand.has && !cl.contains(mt.cand.val.stage1_call) {
+        cl' = cl.set(mt.cand.val.stage1_call, true).set(mt.cand.val.stage2_call, true);
+        acc' = acc.push(#candTrmcStage(mt.cand.val));
+      };
+    };
+  };
+  BatchAcc(co: res.c, claimed: res.cl, out: res.acc)
+}
+
+/// Collects disjoint `ThetaStreamToFold` and `ReindexMapFold` candidates across [order].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `AnalyzeIdx` for [m].
+/// - [interner]: Symbol table for certificate digest verification.
+/// - [order]: Topological node schedule of [caller_region].
+/// - [acc0]: Incoming [BatchAcc] (claimed nodes and candidates).
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [max_batch]: Maximum number of candidates in one batch.
+///
+/// ## Returns
+/// [BatchAcc] extended with every disjoint container-fold candidate found.
+local collect_containers(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  interner: StringInterner,
+  order: [NodeId],
+  acc0: BatchAcc,
+  caller_func: FuncId,
+  caller_region: RegionId,
+  max_batch: int,
+) -> BatchAcc {
+  s1 = loop i {
+    initial .c = acc0.co;
+    initial .cl = acc0.claimed;
+    initial .acc = acc0.out;
+    while i < order.len && acc.len < max_batch;
+    nid = get_int(order, i, -1);
+    if !cl.contains(nid) {
+      mt = match_theta_stream_at(m, idx, order, c, caller_func, caller_region, nid);
+      c' = mt.co;
+      if mt.cand.has {
+        tc = mt.cand.val;
+        free = !cl.contains(tc.arr_init_node)
+          && !cl.contains(tc.prod_theta)
+          && !cl.contains(tc.len_node)
+          && !cl.contains(tc.guard_cmp_node)
+          && !cl.contains(tc.cons_gamma);
+        if free {
+          cl' = cl
+            .set(tc.arr_init_node, true)
+            .set(tc.prod_theta, true)
+            .set(tc.len_node, true)
+            .set(tc.guard_cmp_node, true)
+            .set(tc.cons_gamma, true);
+          acc' = acc.push(#candThetaStream(tc));
+        };
+      };
+    };
+  };
+  s2 = loop i {
+    initial .cl = s1.cl;
+    initial .acc = s1.acc;
+    while i < order.len && acc.len < max_batch;
+    nid = get_int(order, i, -1);
+    if !cl.contains(nid) {
+      mt = match_reindex_map_at(m, idx, interner, caller_func, caller_region, nid);
+      if mt.has {
+        rc = mt.val;
+        drop_ok = match rc.drop_key_fn_node { #some(kf) -> !cl.contains(kf), #none -> true };
+        if !cl.contains(rc.reindex_node) && !cl.contains(rc.map_vals_node) && drop_ok {
+          cl1 = cl.set(rc.reindex_node, true).set(rc.map_vals_node, true);
+          cl' = match rc.drop_key_fn_node { #some(kf) -> cl1.set(kf, true), #none -> cl1 };
+          acc' = acc.push(#candReindexMap(rc));
+        };
+      };
+    };
+  };
+  BatchAcc(co: s1.c, claimed: s2.cl, out: s2.acc)
+}
+
+/// Collects up to [max_batch] pairwise-disjoint sound fusion candidates in function [fid] (`O(|fid|)`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [interner]: Symbol table.
+/// - [config]: Active `RecFuseConfig`.
+/// - [fid]: Target caller `FuncId`.
+/// - [max_batch]: Maximum candidates to collect.
+///
+/// ## Returns
+/// Disjoint list of `FusionCandidate`s ready for one batched rewrite pass.
+collect_caller_batch(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  interner: StringInterner,
+  config: RecFuseConfig,
+  fid: FuncId,
+  max_batch: int,
+) -> [FusionCandidate] {
+  rid = (m.funcs[fid] else #outOfBounds -> rf_empty_func()).body;
+  order = topo_nodes(idx.region_orders, rid);
+  if max_batch <= 0 || order.len < 2 { [] } else {
+    acc0 = BatchAcc(co: opt_caller_order_new(order), claimed: Map(), out: []);
+    s1 = if config.enable_deforest { collect_deforests(m, idx, order, acc0, fid, rid, max_batch) } else {
+      acc0
+    };
+    s2 = if config.enable_trmc_stage_fuse && s1.out.len < max_batch {
+      collect_trmc_stages(m, idx, order, s1, fid, rid, max_batch)
+    } else { s1 };
+    s3 = if config.enable_container_fuse && s2.out.len < max_batch {
+      collect_containers(m, idx, interner, order, s2, fid, rid, max_batch)
+    } else { s2 };
+    s3.out
+  }
+}

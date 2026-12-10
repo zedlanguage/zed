@@ -1,0 +1,402 @@
+//! Bit-exact scalar reference oracles for all native SIMD and transform kernels.
+//!
+//! Mirrors: crates/zed-codegen/src/simd/reference.rs
+
+import codegen.simd.types.{SimdVecBinOp};
+
+import rt.word_atoms.{mask_u32, mask_u64, u64_bits_to_i64};
+
+/// Wraps [x] to signed 64-bit two's complement matching Rust `i64::wrapping_*`.
+///
+/// ## Params
+/// - [x]: Arbitrary-precision integer.
+///
+/// ## Returns
+/// Signed 64-bit wrapped integer.
+local wrap_i64(x: int) -> int = u64_bits_to_i64(mask_u64(x));
+
+/// Wraps [x] to signed 32-bit two's complement matching Rust `i32::wrapping_*`.
+///
+/// ## Params
+/// - [x]: Arbitrary-precision integer.
+///
+/// ## Returns
+/// Signed 32-bit wrapped integer.
+local wrap_i32(x: int) -> int {
+  u = mask_u32(x);
+  if u >= shl(1, 31) then u - shl(1, 32) else u
+}
+
+/// Scalar reference oracle for `MapAffine` on `f64` (`scale * src[i] + bias`).
+///
+/// ## Params
+/// - [src]: Input slice.
+/// - [scale]: Multiplier.
+/// - [bias]: Additive offset.
+///
+/// ## Returns
+/// Transformed `[f64]`.
+eval_map_affine_ref_f64(src: [f64], scale: f64, bias: f64) -> [f64] {
+  loop i {
+    initial .out: [f64] = [];
+    while i < src.len;
+    s = src[i] else #outOfBounds -> 0.0;
+    out' = out.push(s * scale + bias);
+  }.out
+}
+
+/// Scalar reference oracle for `MapAffine` on wrapping `i64`.
+///
+/// ## Params
+/// - [src]: Input slice.
+/// - [scale]: Multiplier.
+/// - [bias]: Additive offset.
+///
+/// ## Returns
+/// Transformed `[int]` with exact 64-bit wrap semantics.
+eval_map_affine_ref_i64(src: [int], scale: int, bias: int) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < src.len;
+    s = src[i] else #outOfBounds -> 0;
+    out' = out.push(wrap_i64(wrap_i64(s * scale) + bias));
+  }.out
+}
+
+/// Scalar reference oracle for `MapAffine` on wrapping `i32`.
+///
+/// ## Params
+/// - [src]: Input slice.
+/// - [scale]: Multiplier.
+/// - [bias]: Additive offset.
+///
+/// ## Returns
+/// Transformed `[int]` with exact 32-bit wrap semantics.
+eval_map_affine_ref_i32(src: [int], scale: int, bias: int) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < src.len;
+    s = src[i] else #outOfBounds -> 0;
+    out' = out.push(wrap_i32(wrap_i32(s * scale) + bias));
+  }.out
+}
+
+/// Scalar reference oracle for `Axpy` on `f64` (`a * x[i] + y[i]`).
+///
+/// ## Params
+/// - [a]: Scalar multiplier.
+/// - [x]: First input slice.
+/// - [y]: Second input slice.
+///
+/// ## Returns
+/// Transformed `[f64]`.
+eval_axpy_ref_f64(a: f64, x: [f64], y: [f64]) -> [f64] {
+  n = if x.len < y.len then x.len else y.len;
+  loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    xi = x[i] else #outOfBounds -> 0.0;
+    yi = y[i] else #outOfBounds -> 0.0;
+    out' = out.push(a * xi + yi);
+  }.out
+}
+
+/// Scalar reference oracle for `Axpy` on wrapping `i64`.
+///
+/// ## Params
+/// - [a]: Scalar multiplier.
+/// - [x]: First input slice.
+/// - [y]: Second input slice.
+///
+/// ## Returns
+/// Transformed `[int]`.
+eval_axpy_ref_i64(a: int, x: [int], y: [int]) -> [int] {
+  n = if x.len < y.len then x.len else y.len;
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    xi = x[i] else #outOfBounds -> 0;
+    yi = y[i] else #outOfBounds -> 0;
+    out' = out.push(wrap_i64(wrap_i64(a * xi) + yi));
+  }.out
+}
+
+/// Scalar reference oracle for `Axpy` on wrapping `i32`.
+///
+/// ## Params
+/// - [a]: Scalar multiplier.
+/// - [x]: First input slice.
+/// - [y]: Second input slice.
+///
+/// ## Returns
+/// Transformed `[int]`.
+eval_axpy_ref_i32(a: int, x: [int], y: [int]) -> [int] {
+  n = if x.len < y.len then x.len else y.len;
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    xi = x[i] else #outOfBounds -> 0;
+    yi = y[i] else #outOfBounds -> 0;
+    out' = out.push(wrap_i32(wrap_i32(a * xi) + yi));
+  }.out
+}
+
+/// Scalar reference oracle for 3-point clamped 1D stencil on `f64`.
+///
+/// ## Params
+/// - [src]: Input slice.
+/// - [wl]: Left weight.
+/// - [wc]: Center weight.
+/// - [wr]: Right weight.
+///
+/// ## Returns
+/// Stencil output `[f64]`.
+eval_stencil_1d_ref_f64(src: [f64], wl: f64, wc: f64, wr: f64) -> [f64] {
+  n = src.len;
+  loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    li = if i > 0 then i - 1 else 0;
+    ri = if i + 1 < n then i + 1 else n - 1;
+    l = src[li] else #outOfBounds -> 0.0;
+    c = src[i] else #outOfBounds -> 0.0;
+    r = src[ri] else #outOfBounds -> 0.0;
+    out' = out.push(wl * l + wc * c + wr * r);
+  }.out
+}
+
+/// Scalar reference oracle for 3-point clamped 1D stencil on wrapping `i64`.
+///
+/// ## Params
+/// - [src]: Input slice.
+/// - [wl]: Left weight.
+/// - [wc]: Center weight.
+/// - [wr]: Right weight.
+///
+/// ## Returns
+/// Stencil output `[int]`.
+eval_stencil_1d_ref_i64(src: [int], wl: int, wc: int, wr: int) -> [int] {
+  n = src.len;
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    li = if i > 0 then i - 1 else 0;
+    ri = if i + 1 < n then i + 1 else n - 1;
+    l = src[li] else #outOfBounds -> 0;
+    c = src[i] else #outOfBounds -> 0;
+    r = src[ri] else #outOfBounds -> 0;
+    v = wrap_i64(wrap_i64(wrap_i64(wl * l) + wrap_i64(wc * c)) + wrap_i64(wr * r));
+    out' = out.push(v);
+  }.out
+}
+
+/// Scalar reference oracle for 3-point clamped 1D stencil on wrapping `i32`.
+///
+/// ## Params
+/// - [src]: Input slice.
+/// - [wl]: Left weight.
+/// - [wc]: Center weight.
+/// - [wr]: Right weight.
+///
+/// ## Returns
+/// Stencil output `[int]`.
+eval_stencil_1d_ref_i32(src: [int], wl: int, wc: int, wr: int) -> [int] {
+  n = src.len;
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    li = if i > 0 then i - 1 else 0;
+    ri = if i + 1 < n then i + 1 else n - 1;
+    l = src[li] else #outOfBounds -> 0;
+    c = src[i] else #outOfBounds -> 0;
+    r = src[ri] else #outOfBounds -> 0;
+    v = wrap_i32(wrap_i32(wrap_i32(wl * l) + wrap_i32(wc * c)) + wrap_i32(wr * r));
+    out' = out.push(v);
+  }.out
+}
+
+/// Updates slot [idx] of `[f64]` in place (`RC=1`).
+///
+/// ## Params
+/// - [xs]: Float array.
+/// - [idx]: Index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated array.
+local set_f64(xs: [f64], idx: int, val: f64) -> [f64] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates slot [idx] of `[int]` in place (`RC=1`).
+///
+/// ## Params
+/// - [xs]: Integer array.
+/// - [idx]: Index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated array.
+local set_i(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Scalar canonical binary-tree sum oracle on strict IEEE `f64`.
+///
+/// Matches Rust `eval_canonical_tree_reduce_ref_f64` bit-for-bit.
+///
+/// ## Params
+/// - [src]: Input slice.
+///
+/// ## Returns
+/// Canonical balanced-tree sum (`0.0` for empty).
+eval_canonical_tree_reduce_ref_f64(src: [f64]) -> f64 {
+  z = loop k {
+    initial .out: [f64] = [];
+    while k < 64;
+    out' = out.push(0.0);
+  }.out;
+  st = loop i {
+    initial .slots = z;
+    initial .mask = 0;
+    while i < src.len;
+    carry = loop {
+      initial .cur = src[i] else #outOfBounds -> 0.0;
+      initial .lvl: int[0..] = 0;
+      initial .m = mask;
+      while lvl < 64 && bitAnd(shr(m, lvl), 1) != 0;
+      s = slots[lvl] else #outOfBounds -> 0.0;
+      cur' = s + cur;
+      m' = bitXor(m, shl(1, lvl));
+      lvl' = lvl + 1;
+    };
+    slots' = set_f64(slots, carry.lvl, carry.cur);
+    mask' = bitOr(carry.m, shl(1, carry.lvl));
+  };
+  loop lvl {
+    initial .acc = 0.0;
+    initial has = false;
+    while lvl < 64;
+    if bitAnd(shr(st.mask, lvl), 1) != 0 {
+      s = st.slots[lvl] else #outOfBounds -> 0.0;
+      acc' = if has then s + acc else s;
+      has' = true;
+    };
+  }.acc
+}
+
+/// Scalar canonical binary-tree sum oracle on wrapping `i64`.
+///
+/// ## Params
+/// - [src]: Input slice.
+///
+/// ## Returns
+/// Wrapping `i64` binary-tree sum.
+eval_canonical_tree_reduce_ref_i64(src: [int]) -> int {
+  z = loop k {
+    initial .out: [int] = [];
+    while k < 64;
+    out' = out.push(0);
+  }.out;
+  st = loop i {
+    initial .slots = z;
+    initial .mask = 0;
+    while i < src.len;
+    carry = loop {
+      initial .cur = src[i] else #outOfBounds -> 0;
+      initial .lvl: int[0..] = 0;
+      initial .m = mask;
+      while lvl < 64 && bitAnd(shr(m, lvl), 1) != 0;
+      s = slots[lvl] else #outOfBounds -> 0;
+      cur' = wrap_i64(s + cur);
+      m' = bitXor(m, shl(1, lvl));
+      lvl' = lvl + 1;
+    };
+    slots' = set_i(slots, carry.lvl, carry.cur);
+    mask' = bitOr(carry.m, shl(1, carry.lvl));
+  };
+  loop lvl {
+    initial .acc = 0;
+    initial has = false;
+    while lvl < 64;
+    if bitAnd(shr(st.mask, lvl), 1) != 0 {
+      s = st.slots[lvl] else #outOfBounds -> 0;
+      acc' = if has then wrap_i64(s + acc) else s;
+      has' = true;
+    };
+  }.acc
+}
+
+/// Scalar canonical binary-tree sum oracle on wrapping `i32`.
+///
+/// ## Params
+/// - [src]: Input slice.
+///
+/// ## Returns
+/// Wrapping `i32` binary-tree sum.
+eval_canonical_tree_reduce_ref_i32(src: [int]) -> int {
+  wrap_i32(eval_canonical_tree_reduce_ref_i64(src))
+}
+
+/// Scalar reference oracle for `SlpPackedBinOp` on `f64`.
+///
+/// ## Params
+/// - [op]: Binary op.
+/// - [lhs]: Left slice.
+/// - [rhs]: Right slice.
+///
+/// ## Returns
+/// Elementwise result `[f64]`.
+eval_slp_ref_f64(op: SimdVecBinOp, lhs: [f64], rhs: [f64]) -> [f64] {
+  n = if lhs.len < rhs.len then lhs.len else rhs.len;
+  loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    a = lhs[i] else #outOfBounds -> 0.0;
+    b = rhs[i] else #outOfBounds -> 0.0;
+    v = match op { #add -> a + b, #sub -> a - b, #mul -> a * b };
+    out' = out.push(v);
+  }.out
+}
+
+/// Scalar reference oracle for `SlpPackedBinOp` on wrapping `i64`.
+///
+/// ## Params
+/// - [op]: Binary op.
+/// - [lhs]: Left slice.
+/// - [rhs]: Right slice.
+///
+/// ## Returns
+/// Elementwise result `[int]`.
+eval_slp_ref_i64(op: SimdVecBinOp, lhs: [int], rhs: [int]) -> [int] {
+  n = if lhs.len < rhs.len then lhs.len else rhs.len;
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    a = lhs[i] else #outOfBounds -> 0;
+    b = rhs[i] else #outOfBounds -> 0;
+    v = match op { #add -> wrap_i64(a + b), #sub -> wrap_i64(a - b), #mul -> wrap_i64(a * b) };
+    out' = out.push(v);
+  }.out
+}
+
+/// Scalar reference oracle for `SlpPackedBinOp` on wrapping `i32`.
+///
+/// ## Params
+/// - [op]: Binary op.
+/// - [lhs]: Left slice.
+/// - [rhs]: Right slice.
+///
+/// ## Returns
+/// Elementwise result `[int]`.
+eval_slp_ref_i32(op: SimdVecBinOp, lhs: [int], rhs: [int]) -> [int] {
+  n = if lhs.len < rhs.len then lhs.len else rhs.len;
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    a = lhs[i] else #outOfBounds -> 0;
+    b = rhs[i] else #outOfBounds -> 0;
+    v = match op { #add -> wrap_i32(a + b), #sub -> wrap_i32(a - b), #mul -> wrap_i32(a * b) };
+    out' = out.push(v);
+  }.out
+}

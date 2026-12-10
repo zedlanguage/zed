@@ -1,0 +1,424 @@
+//! Structured [DiagDoc] builders for multi-unit loading, manifests, cycles, grants, and `@hash`/`zed.pins`.
+//!
+//! Mirrors: crates/zed-driver/src/workspace_diags.rs 1-to-1 over live `diag.model`, `diag.repair`, and
+//! `resolve.*`.
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair, diag_with_secondary_label};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import intern.interner.{interner_intern, interner_new, interner_resolve};
+
+import intern.spelling.{spelling_index_insert, spelling_index_new, spelling_index_suggest_typos};
+
+import resolve.cycles_sort.{ImportCycleReport, format_dotted_path};
+
+import resolve.deps.intern.{StringInterner};
+
+import resolve.deps.text.{int_to_str, str_byte, str_join, str_strip_prefix};
+
+import resolve.grants_model.{GrantViolation};
+
+import resolve.manifest_model.{ManifestError, PackageManifest, capability_display};
+
+import resolve.pins_model.{PinMismatch, PinParseError, pin_kind_as_str, pin_parse_error_span};
+
+import span.types.{BytePos, FileId, Span, file_id_synthetic, span_new, span_synthetic};
+
+import zir.arr.{get_str};
+
+/// Compiler-reserved internal identifier prefix rejected in user declarations (`"__zed_"`).
+///
+/// ## Returns
+/// `"__zed_"`.
+reserved_ident_prefix() -> Utf8String = "__zed_";
+
+/// Converts a [ManifestError] into a structured [DiagDoc] with repair hints.
+///
+/// ## Params
+/// - [err]: Manifest validation error.
+///
+/// ## Returns
+/// Structured [DiagDoc].
+manifest_error_to_doc(err: ManifestError) -> DiagDoc = match err {
+  #mErrSyntax(msg, sp) -> diag_error("E_MANIFEST_SYNTAX", sp, msg),
+  #mErrNonBindDecl(sp) -> diag_error(
+    "E_MANIFEST_DECL",
+    sp,
+    "`zed.manifest` may contain only string literal bindings (`key = \"value\";`)",
+  ),
+  #mErrUnknownKey(key, sp, has_sug, sug) -> {
+    d0 = diag_error("E_MANIFEST_KEY", sp, "unknown manifest key `" ++ key ++ "`");
+    if has_sug then diag_with_note(d0, "did you mean `" ++ sug ++ "`?") else d0
+  },
+  #mErrDuplicateKey(key, first, second) -> diag_with_secondary_label(
+    diag_error("E_MANIFEST_DUP", second, "duplicate manifest key `" ++ key ++ "`"),
+    first,
+    "`" ++ key ++ "` first bound here",
+  ),
+  #mErrNonStringLiteral(key, sp) -> diag_error(
+    "E_MANIFEST_TYPE",
+    sp,
+    "manifest key `" ++ key ++ "` must be bound to a string literal",
+  ),
+  #mErrInvalidGrant(detail, sp) -> diag_error("E_MANIFEST_GRANTS", sp, "invalid `grants` entry: " ++ detail),
+  #mErrInvalidPrelude(val, sp) -> diag_error(
+    "E_MANIFEST_PRELUDE",
+    sp,
+    "invalid `prelude` unit path `" ++ val ++ "`",
+  ),
+  #mErrInvalidOption(detail, sp) -> diag_error(
+    "E_MANIFEST_OPTIONS",
+    sp,
+    "invalid `options` entry: " ++ detail,
+  ),
+  #mErrInvalidCprefix(val, sp) -> diag_error(
+    "E_MANIFEST_CPREFIX",
+    sp,
+    "invalid `cprefix` `" ++ val ++ "`; expected lowercase `[a-z][a-z0-9]*`",
+  ),
+  #mErrInvalidLibrary(detail, sp) -> diag_error(
+    "E_MANIFEST_LIBS",
+    sp,
+    "invalid `libraries` entry: " ++ detail,
+  ),
+};
+
+/// Builds a [DiagDoc] when an `import` appears with no `zed.manifest` package root.
+///
+/// ## Params
+/// - [dotted_import]: Dotted import path.
+/// - [sp]: Source [Span] of the import.
+///
+/// ## Returns
+/// Structured [DiagDoc].
+missing_manifest_doc(dotted_import: Utf8String, sp: Span) -> DiagDoc = diag_with_note(
+  diag_error(
+    "E_UNIT_NO_MANIFEST",
+    sp,
+    "cannot resolve `import " ++ dotted_import ++ "` without a `zed.manifest` at the package root",
+  ),
+  "create a `zed.manifest` file in the package root directory to enable multi-unit imports",
+);
+
+/// Builds a [DiagDoc] when an imported unit file is missing, attaching spelling repairs from available units.
+///
+/// ## Params
+/// - [dotted_import]: Imported unit dotted name.
+/// - [expected_path]: Expected filesystem path display string.
+/// - [sp]: Import statement [Span].
+/// - [available_units]: Available package unit dotted names.
+///
+/// ## Returns
+/// Structured [DiagDoc].
+missing_unit_file_doc(
+  dotted_import: Utf8String,
+  expected_path: Utf8String,
+  sp: Span,
+  available_units: [Utf8String],
+) -> DiagDoc {
+  d0 = diag_error(
+    "E_RES_UNKNOWN_UNIT",
+    sp,
+    "unknown imported unit `" ++ dotted_import ++ "` (expected file `" ++ expected_path ++ "`)",
+  );
+  if available_units.len == 0 { d0 } else {
+    built = loop i {
+      initial .intr = interner_new();
+      initial .idx = spelling_index_new();
+      while i < available_units.len;
+      (intr1, sym) = interner_intern(intr, get_str(available_units, i, ""));
+      (idx1, _added) = spelling_index_insert(idx, intr1, sym);
+      intr' = intr1;
+      idx' = idx1;
+    };
+    sugs = spelling_index_suggest_typos(built.idx, built.intr, dotted_import, 3);
+    is_synth = sp.file.raw == file_id_synthetic().raw;
+    loop i {
+      initial .doc = d0;
+      while i < sugs.len;
+      doc' = match sugs[i] {
+        #outOfBounds -> doc,
+        sg -> match interner_resolve(built.intr, sg.sym) {
+          #none -> doc,
+          name -> {
+            d1 = diag_with_note(doc, "did you mean `" ++ name ++ "`?");
+            if !is_synth {
+              diag_with_repair(
+                d1,
+                repair_single(sp, "import " ++ name ++ ";", "replace with `import " ++ name ++ ";`"),
+              )
+            } else { d1 }
+          },
+        },
+      };
+    }.doc
+  }
+}
+
+/// Converts a canonical [ImportCycleReport] into a structured [DiagDoc] with per-edge labels.
+///
+/// ## Params
+/// - [report]: Canonical cycle witness.
+/// - [interner]: Resolver [StringInterner].
+///
+/// ## Returns
+/// Structured [DiagDoc].
+import_cycle_to_doc(report: ImportCycleReport, interner: StringInterner) -> DiagDoc {
+  chain_parts = loop i {
+    initial .out: [Utf8String] = [];
+    while i < report.paths.len;
+    out' = match report.paths[i] {
+      #outOfBounds -> out,
+      segs -> out.push(format_dotted_path(segs, interner)),
+    };
+  }.out;
+  chain = str_join(chain_parts, " -> ");
+  primary_span = report.edge_spans[0] else #outOfBounds -> span_synthetic();
+  headline = if report.is_self_import { "unit imports itself: " ++ chain } else {
+    "cyclic unit imports (shortest cycle): " ++ chain
+  };
+  d0 = diag_error("E_RES_CYCLE", primary_span, headline);
+  d1 = loop {
+    initial idx = 1;
+    initial .doc = d0;
+    while idx < report.edge_spans.len;
+    doc' = match report.edge_spans[idx] {
+      #outOfBounds -> doc,
+      esp -> if idx + 1 < chain_parts.len {
+        from_u = get_str(chain_parts, idx, "");
+        to_u = get_str(chain_parts, idx + 1, "");
+        diag_with_secondary_label(doc, esp, "`" ++ from_u ++ "` imports `" ++ to_u ++ "` here")
+      } else { doc },
+    };
+    idx' = idx + 1;
+  }.doc;
+  diag_with_note(
+    d1,
+    "break the cycle by moving shared declarations into a separate leaf unit imported by both",
+  )
+}
+
+/// Converts a [GrantViolation] into a structured [DiagDoc] with a verified manifest repair edit.
+///
+/// ## Params
+/// - [v]: Capability grant violation.
+/// - [manifest]: Optional parsed root [PackageManifest].
+/// - [manifest_file_id]: Optional `zed.manifest` [FileId].
+/// - [manifest_source]: Optional raw `zed.manifest` text.
+///
+/// ## Returns
+/// Structured [DiagDoc].
+grant_violation_to_doc(
+  v: GrantViolation,
+  manifest: PackageManifest | #none,
+  manifest_file_id: FileId | #none,
+  manifest_source: Utf8String | #none,
+) -> DiagDoc {
+  cap_str = capability_display(v.capability);
+  chain = str_join(v.call_chain, " -> ");
+  headline = if v.has_denying_package {
+    "unit `"
+      ++ v.unit_path
+      ++ "` uses capability `"
+      ++ cap_str
+      ++ "` denied by intermediate manifest `"
+      ++ v.denying_package
+      ++ "`"
+  } else {
+    "unit `" ++ v.unit_path ++ "` uses ungranted capability `" ++ cap_str ++ "` in `" ++ v.decl_name ++ "`"
+  };
+  d0 = diag_with_note(
+    diag_with_note(diag_error("E_CAP_UNGRANTED", v.span, headline), "call path: " ++ chain),
+    "add `" ++ v.suggested_grant_line ++ "` to `zed.manifest` to grant this capability explicitly",
+  );
+  if v.has_denying_package { d0 } else {
+    match manifest_file_id {
+      #none -> d0,
+      mfile -> match manifest_source {
+        #none -> d0,
+        msrc -> {
+          existing_span = match manifest {
+            #none -> #none,
+            m -> match m.key_spans.get("grants") { #notFound -> #none, gsp -> gsp },
+          };
+          match existing_span {
+            #none -> {
+              end_pos = BytePos(raw: msrc.byte_len);
+              ins_sp = span_new(mfile, end_pos, end_pos);
+              prefix = if msrc.byte_len == 0 || str_byte(msrc, msrc.byte_len - 1) == 10 then "" else "\n";
+              rep = repair_with_safety(
+                repair_single(
+                  ins_sp,
+                  prefix ++ v.suggested_grant_line ++ "\n",
+                  "add `" ++ v.suggested_grant_line ++ "` to `zed.manifest`",
+                ),
+                #capabilityOrTargetChanging,
+              );
+              diag_with_repair(d0, rep)
+            },
+            gsp -> {
+              rep = repair_with_safety(
+                repair_single(
+                  gsp,
+                  v.suggested_grant_line,
+                  "grant `" ++ cap_str ++ "` to `" ++ v.unit_path ++ "` in `zed.manifest`",
+                ),
+                #capabilityOrTargetChanging,
+              );
+              diag_with_repair(d0, rep)
+            },
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Converts a [PinParseError] in `zed.pins` into a structured [DiagDoc].
+///
+/// ## Params
+/// - [err]: Pin file parse error.
+///
+/// ## Returns
+/// Structured [DiagDoc].
+pin_parse_error_to_doc(err: PinParseError) -> DiagDoc = match err {
+  #pinErrMalformed(line, sp, detail) -> diag_error(
+    "E_PIN_MALFORMED",
+    sp,
+    "zed.pins line " ++ int_to_str(line) ++ ": " ++ detail,
+  ),
+  #pinErrInvalidDigest(line, sp, raw) -> diag_error(
+    "E_PIN_DIGEST",
+    sp,
+    "zed.pins line " ++ int_to_str(line) ++ ": invalid BLAKE3 hex digest `" ++ raw ++ "`",
+  ),
+  #pinErrDuplicate(kind, key, first, second, sp) -> diag_error(
+    "E_PIN_DUPLICATE",
+    sp,
+    "zed.pins line "
+      ++ int_to_str(second)
+      ++ ": duplicate "
+      ++ pin_kind_as_str(kind)
+      ++ " pin for `"
+      ++ key
+      ++ "` (first seen on line "
+      ++ int_to_str(first)
+      ++ ")",
+  ),
+};
+
+/// Converts a [PinMismatch] into a structured [DiagDoc] with expected/actual BLAKE3 digests and repairs.
+///
+/// ## Params
+/// - [mm]: Pin mismatch finding.
+///
+/// ## Returns
+/// Structured [DiagDoc].
+pin_mismatch_to_doc(mm: PinMismatch) -> DiagDoc {
+  kstr = pin_kind_as_str(mm.kind);
+  actual_hex = mm.actual.to_hex;
+  (code, headline) = if !mm.has_expected {
+    (
+      "E_PIN_MISSING",
+      "missing `" ++ kstr ++ "` pin for `" ++ mm.key ++ "` (actual BLAKE3 `" ++ actual_hex ++ "`)",
+    )
+  } else {
+    exp_hex = mm.expected.to_hex;
+    c = match mm.kind { #pinBytes -> "E_PIN_BYTES_MISMATCH", _ -> "E_PIN_MISMATCH" };
+    origin = match mm.source {
+      #pinSourceInline -> "inline `@hash` pin",
+      #pinSourceFile -> "`zed.pins` entry",
+    };
+    hl = "stale or tampered "
+      ++ origin
+      ++ " for "
+      ++ kstr
+      ++ " `"
+      ++ mm.key
+      ++ "`: expected `"
+      ++ exp_hex
+      ++ "`, actual `"
+      ++ actual_hex
+      ++ "`";
+    (c, hl)
+  };
+  d0 = diag_error(code, mm.span, headline);
+  d1 = if mm.has_expected then diag_with_note(d0, "expected: " ++ mm.expected.to_hex) else d0;
+  d2 = diag_with_note(
+    diag_with_note(d1, "actual:   " ++ actual_hex),
+    "run `zedc pin --repin` to accept the new digest, or restore the original files",
+  );
+  is_synth = mm.span.file.raw == file_id_synthetic().raw;
+  if !is_synth && mm.has_expected {
+    match mm.source {
+      #pinSourceFile -> diag_with_repair(
+        d2,
+        repair_single(
+          mm.span,
+          kstr ++ " " ++ actual_hex ++ " " ++ mm.key,
+          "update `zed.pins` entry for `" ++ mm.key ++ "` to actual hash",
+        ),
+      ),
+      #pinSourceInline -> diag_with_repair(
+        d2,
+        repair_single(
+          mm.span,
+          "\"" ++ actual_hex ++ "\"",
+          "re-pin `@hash` for `" ++ mm.key ++ "` to actual hash",
+        ),
+      ),
+    }
+  } else { d2 }
+}
+
+/// Checks [decl_names] for compiler-reserved `__zed_*` identifiers, appending `E_RES_RESERVED` diagnostics.
+///
+/// ## Params
+/// - [decl_names]: Pairs of `(name, span)` for top-level declarations in a user unit.
+/// - [allow_test_prefix]: `true` when `__zed_test_*` harness names are permitted.
+/// - [bag]: Existing [DiagBag].
+///
+/// ## Returns
+/// Updated [DiagBag].
+check_reserved_decl_names(
+  decl_names: [(Utf8String, Span)],
+  allow_test_prefix: bool,
+  bag: DiagBag,
+) -> DiagBag {
+  loop i {
+    initial .b = bag;
+    while i < decl_names.len;
+    b' = match decl_names[i] {
+      #outOfBounds -> b,
+      pair -> {
+        (name, sp) = pair;
+        allowed_test = allow_test_prefix
+          && match str_strip_prefix(name, "__zed_test_") { #none -> false, _ -> true };
+        is_res = match str_strip_prefix(name, reserved_ident_prefix()) { #none -> false, _ -> true };
+        if is_res && !allowed_test {
+          doc = diag_with_note(
+            diag_error(
+              "E_RES_RESERVED",
+              sp,
+              "identifier `" ++ name ++ "` uses compiler-reserved prefix `" ++ reserved_ident_prefix() ++ "`",
+            ),
+            "identifiers beginning with `__zed_` are reserved for internal linking and test harnesses",
+          );
+          diag_bag_push(b, doc)
+        } else { b }
+      },
+    };
+  }.b
+}
+
+/// Returns the primary source [Span] of [err] via `resolve.pins_model`.
+///
+/// ## Params
+/// - [err]: Pin parse error.
+///
+/// ## Returns
+/// Source [Span].
+pin_error_span(err: PinParseError) -> Span = pin_parse_error_span(err);

@@ -1,0 +1,230 @@
+//! Algebraic and proof-enabled rewrite rules, `@cryptosafe` filtering, and IEEE float flags.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/rules.rs in pure `SyntaxMode::DotAssign` Zed. Built-in algebraic and
+//! distributive rule catalogs live in `opt.egraph.rules_catalog`.
+//!
+//! Invariants: a rule fires only when its proof flag is active, its `RewriteSafety` allows the match's secret
+//! status, and its carrier guard holds; rule construction rejects an RHS with unbound variables. Complexity:
+//! $O(1)$ for the permission check; $O(p)$ to validate a rule.
+
+import opt.egraph.pat.{EPat, EmatchError, em_err_is_ok, em_err_ok, epat_empty};
+
+import opt.egraph.pat_ops.{epat_validate_rhs_vars};
+
+// --- ProofLawFlag Capability Bits (`1, 2, 4, 8`) ---
+
+/// Exact unbounded-integer ring identities (`+`, `*`, `-`, `neg`, `abs`, factoring).
+plf_exact_int() -> int = 1;
+
+/// Exact Boolean, bitwise, and branch-free `ctselect` identities.
+plf_exact_bool_bit() -> int = 2;
+
+/// Explicit `@approx` / `#reals` opt-in enabling IEEE float algebraic rewrites.
+plf_approx_reals() -> int = 4;
+
+/// Explicit opt-in enabling expanding distributive rewrites under backoff budgets.
+plf_distributive() -> int = 8;
+
+/// Compact bitmask of active proof-grade law capability flags ($O(1)$ zero-allocation queries).
+///
+/// ## Fields
+/// - [bits]: bitmask combining `plf_exact_int()` .. `plf_distributive()` (`0..=15`).
+struct ProofLawSet { bits: int }
+
+/// Empty [ProofLawSet] (`0`, only unflagged rules enabled).
+pls_empty() -> ProofLawSet = ProofLawSet(bits: 0);
+
+/// Default exact algebraic [ProofLawSet] (`ExactInteger | ExactBooleanBitwise = 3`).
+pls_exact_default() -> ProofLawSet = ProofLawSet(bits: 3);
+
+/// Full [ProofLawSet] with all four capability flags enabled (`15`).
+pls_all() -> ProofLawSet = ProofLawSet(bits: 15);
+
+/// Returns a copy of [set] with capability [flag] enabled.
+///
+/// ## Params
+/// - [set]: existing [ProofLawSet].
+/// - [flag]: `ProofLawFlag` bit (`1`, `2`, `4`, or `8`).
+///
+/// ## Returns
+/// Updated [ProofLawSet].
+pls_add(set: ProofLawSet, flag: int) -> ProofLawSet = ProofLawSet(bits: bitOr(set.bits, flag));
+
+/// Returns a copy of [set] with capability [flag] disabled.
+///
+/// ## Params
+/// - [set]: existing [ProofLawSet].
+/// - [flag]: `ProofLawFlag` bit (`1`, `2`, `4`, or `8`).
+///
+/// ## Returns
+/// Updated [ProofLawSet].
+pls_remove(set: ProofLawSet, flag: int) -> ProofLawSet = ProofLawSet(
+  bits: bitAnd(set.bits, bitXor(15, flag)),
+);
+
+/// Returns `true` when capability [flag] is enabled in [set].
+///
+/// ## Params
+/// - [set]: active [ProofLawSet].
+/// - [flag]: `ProofLawFlag` bit (`1`, `2`, `4`, or `8`).
+///
+/// ## Returns
+/// `true` iff [flag] is active.
+pls_contains(set: ProofLawSet, flag: int) -> bool = bitAnd(set.bits, flag) != 0;
+
+// --- Structural Match-Time Rule Guards (`RuleGuard`, 0..=3) ---
+
+/// No carrier/wipe restriction beyond `RewriteSafety` and `ProofLawFlag`.
+rg_always() -> int = 0;
+
+/// Only fires when the matched root and bound classes are not IEEE float-tainted.
+rg_non_float() -> int = 1;
+
+/// Only fires when the matched root or a bound class is IEEE float-tainted.
+rg_float_only() -> int = 2;
+
+/// Refuses to fire whenever any matched class carries a `Wipe` barrier.
+rg_no_wipe() -> int = 3;
+
+// --- Rewrite Rule Struct & Validation ---
+
+/// One validated algebraic or proof-enabled e-graph rewrite rule.
+///
+/// ## Fields
+/// - [id]: stable deterministic rule identifier (recorded in `MergeReason::Explicit`).
+/// - [name]: human-readable rule name for diagnostics and proof inspection.
+/// - [lhs]: left-hand side `EPat` matched in the e-graph.
+/// - [rhs]: right-hand side `EPat` instantiated on match.
+/// - [safety]: `@cryptosafe` `RewriteSafety` tag (`0=SecretSafe, 1=PublicOnly, 2=EliminatesWipe`).
+/// - [guard]: `RuleGuard` tag (`0=Always, 1=NonFloatClass, 2=FloatClassOnly, 3=NoWipeInMatched`).
+/// - [has_proof_flag]: `true` when a `ProofLawFlag` is required for admission.
+/// - [proof_flag]: required `ProofLawFlag` bit (`1, 2, 4, 8`; ignored when `!has_proof_flag`).
+struct EGraphRewriteRule {
+  id: int,
+  name: Utf8String,
+  lhs: EPat,
+  rhs: EPat,
+  safety: int,
+  guard: int,
+  has_proof_flag: bool,
+  proof_flag: int,
+}
+
+/// Returns an empty sentinel [EGraphRewriteRule] for typed array-indexing fallbacks.
+rule_empty() -> EGraphRewriteRule = EGraphRewriteRule(
+  id: 0,
+  name: "",
+  lhs: epat_empty(),
+  rhs: epat_empty(),
+  safety: 0,
+  guard: 0,
+  has_proof_flag: false,
+  proof_flag: 0,
+);
+
+/// Result of constructing and validating an [EGraphRewriteRule].
+///
+/// ## Fields
+/// - [rule]: constructed [EGraphRewriteRule] (or empty sentinel on error).
+/// - [err]: `EmatchError` (`tag == 0` on success).
+struct RuleCreateResult { rule: EGraphRewriteRule, err: EmatchError }
+
+/// Constructs an [EGraphRewriteRule] from pre-validated patterns without re-checking RHS variables.
+///
+/// ## Params
+/// - [id]: stable rule identifier.
+/// - [name]: human-readable rule name.
+/// - [lhs]: validated LHS `EPat`.
+/// - [rhs]: validated RHS `EPat` closed over [lhs] variables.
+/// - [safety]: `RewriteSafety` tag (`0..=2`).
+/// - [guard]: `RuleGuard` tag (`0..=3`).
+/// - [has_proof_flag]: whether [proof_flag] is required.
+/// - [proof_flag]: `ProofLawFlag` bit.
+///
+/// ## Returns
+/// Constructed [EGraphRewriteRule].
+rule_from_valid(
+  id: int,
+  name: Utf8String,
+  lhs: EPat,
+  rhs: EPat,
+  safety: int,
+  guard: int,
+  has_proof_flag: bool,
+  proof_flag: int,
+) -> EGraphRewriteRule = EGraphRewriteRule(
+  id:,
+  name:,
+  lhs:,
+  rhs:,
+  safety:,
+  guard:,
+  has_proof_flag:,
+  proof_flag:,
+);
+
+/// Constructs and validates an [EGraphRewriteRule], verifying every RHS variable is bound in [lhs].
+///
+/// ## Params
+/// - [id]: stable rule identifier.
+/// - [name]: human-readable rule name.
+/// - [lhs]: LHS `EPat`.
+/// - [rhs]: RHS `EPat`.
+/// - [safety]: `RewriteSafety` tag (`0..=2`).
+/// - [guard]: `RuleGuard` tag (`0..=3`).
+/// - [has_proof_flag]: whether [proof_flag] is required.
+/// - [proof_flag]: `ProofLawFlag` bit.
+///
+/// ## Returns
+/// [RuleCreateResult] with `err.tag == 0` on success, or `UnboundRhsVar` on failure.
+rule_new(
+  id: int,
+  name: Utf8String,
+  lhs: EPat,
+  rhs: EPat,
+  safety: int,
+  guard: int,
+  has_proof_flag: bool,
+  proof_flag: int,
+) -> RuleCreateResult {
+  verr = epat_validate_rhs_vars(rhs, lhs);
+  if !em_err_is_ok(verr) { RuleCreateResult(rule: rule_empty(), err: verr) } else {
+    RuleCreateResult(
+      rule: rule_from_valid(id, name, lhs, rhs, safety, guard, has_proof_flag, proof_flag),
+      err: em_err_ok(),
+    )
+  }
+}
+
+/// Zero-allocation $O(1)$ admission guard checking proof flags, `@cryptosafe` safety, and float isolation.
+///
+/// ## Params
+/// - [rule]: candidate [EGraphRewriteRule].
+/// - [active_flags]: enabled [ProofLawSet].
+/// - [root_secret]: `true` when matched root e-class is secret.
+/// - [any_bound_secret]: `true` when any bound variable class is secret.
+/// - [any_wipe]: `true` when root or any bound class is wipe-tainted.
+/// - [is_float_class]: `true` when root or any bound class is IEEE float-tainted.
+///
+/// ## Returns
+/// `true` iff [rule] is permitted to fire on this match.
+rule_is_permitted(
+  rule: EGraphRewriteRule,
+  active_flags: ProofLawSet,
+  root_secret: bool,
+  any_bound_secret: bool,
+  any_wipe: bool,
+  is_float_class: bool,
+) -> bool {
+  // Check proof capability flag first.
+  flag_ok = !rule.has_proof_flag || pls_contains(active_flags, rule.proof_flag);
+  if !flag_ok { false } else {
+    is_secret = root_secret || any_bound_secret;
+    safety_ok = if rule.safety == 0 { true } else if rule.safety == 1 { !is_secret } else {
+      !is_secret && !any_wipe
+    };
+    if !safety_ok { false } else if rule.guard == 0 { true } else if rule.guard == 1 {
+      !is_float_class
+    } else if rule.guard == 2 { is_float_class } else { !any_wipe }
+  }
+}

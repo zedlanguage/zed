@@ -1,0 +1,417 @@
+//! Low-level counted-loop induction, loop-invariance, and source-read helpers for Weld fusion.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/analyze_loop.rs 1-to-1 alongside `opt.fuse.analyze_loop_acc`, shared by
+//! `opt.fuse.analyze` and `opt.fuse.analyze_roles`.
+//!
+//! ## Invariants
+//! - [match_induction_step] matches canonical `next_i = idx + 1; cont = next_i < len` and enforces exclusive
+//!   consumption of `next_i` (`2` uses) and single-use of `cont`.
+//! - [match_source_read] requires unique loop-invariant `ArrayLen`/`ArrayGet` or `RangeLen`/`RangeGet`.
+
+import opt.fold_plan.{FoldPlan};
+
+import opt.fuse.analyze_loop_acc as acc;
+
+import opt.fuse.guards.{const_i64_val, value_exclusively_consumed};
+
+import opt.fuse.ir_util.{node_ins, node_outs, value_def_region};
+
+import opt.fuse.types.{FuseConfig};
+
+import opt.laws.index.{ModuleIndex, idx_is_single_use, idx_producer};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{Region, ZirModule};
+
+/// Returns `true` iff [target] equals [root] or is nested strictly inside [root].
+///
+/// ## Params
+/// - [idx]: Structural `ModuleIndex` carrying `region_parent`.
+/// - [root]: Ancestor `RegionId`.
+/// - [target]: Candidate descendant `RegionId`.
+///
+/// ## Returns
+/// `true` when [target] lies in [root]'s region subtree.
+is_in_region_subtree(idx: ModuleIndex, root: int, target: int) -> bool = loop {
+  initial cur = target;
+  initial .found = false;
+  while cur >= 0 && !found;
+  if cur == root {
+    found' = true;
+  } else {
+    cur' = get_int(idx.region_parent, cur, -1);
+  };
+}.found;
+
+/// Returns `true` iff value [v] is defined strictly outside [body] and all its descendants.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [body]: Loop body `RegionId`.
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `true` when [v] is loop-invariant with respect to [body].
+value_is_loop_invariant(m: ZirModule, idx: ModuleIndex, body: int, v: int) -> bool {
+  def_reg = value_def_region(m, v);
+  def_reg >= 0 && !is_in_region_subtree(idx, body, def_reg)
+}
+
+/// Result of [find_sole_theta_in_region].
+///
+/// ## Fields
+/// - [found]: `true` when the region contains exactly one `Theta` (plus only `Return`/`Const`).
+/// - [theta_nid]: Matched `Theta` `NodeId` (`-1` if not found).
+/// - [theta_body]: Matched `ThetaBody` `RegionId` (`-1` if not found).
+struct SoleThetaOut { found: bool, theta_nid: int, theta_body: int }
+
+/// Finds the unique `Theta` node in [reg], rejecting any non-`Return`/`Const` sibling nodes.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [reg]: Candidate wrapper `Region`.
+///
+/// ## Returns
+/// [SoleThetaOut] with `found = true` iff exactly one `Theta` exists alongside only `Return`/`Const`.
+find_sole_theta_in_region(m: ZirModule, reg: Region) -> SoleThetaOut {
+  res = loop i {
+    initial .bad = false;
+    initial .has_t = false;
+    initial .tnid = -1;
+    initial .tbody = -1;
+    while i < reg.nodes.len && !bad;
+    nid = get_int(reg.nodes, i, -1);
+    if nid < 0 || nid >= m.nodes.len {
+      bad' = true;
+    } else {
+      nd = m.nodes[nid] else #outOfBounds -> default_node();
+      is_theta = match nd.kind { #theta(_) -> true, _ -> false };
+      is_ok_other = match nd.kind { #returnNode -> true, #constVal(_) -> true, _ -> false };
+      if is_theta {
+        if has_t {
+          bad' = true;
+        } else {
+          has_t' = true;
+          tnid' = nid;
+          tbody' = match nd.kind { #theta(b) -> b, _ -> -1 };
+        };
+      } else if !is_ok_other {
+        bad' = true;
+      };
+    };
+  };
+  if !res.bad && res.has_t { SoleThetaOut(found: true, theta_nid: res.tnid, theta_body: res.tbody) } else {
+    SoleThetaOut(found: false, theta_nid: -1, theta_body: -1)
+  }
+}
+
+/// Matches a `0 < len` or `len > 0` length-positivity guard node [cond_nid].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [cond_nid]: Guard condition `NodeId`.
+///
+/// ## Returns
+/// `#some(len_vid)` when matched, else `#none`.
+match_len_positive_guard(m: ZirModule, idx: ModuleIndex, cond_nid: int) -> #none | #some(int) {
+  ins = node_ins(m, cond_nid);
+  if ins.len != 2 || cond_nid < 0 || cond_nid >= m.nodes.len { #none } else {
+    nd = m.nodes[cond_nid] else #outOfBounds -> default_node();
+    i0 = get_int(ins, 0, -1);
+    i1 = get_int(ins, 1, -1);
+    match nd.kind {
+      #prim(op) -> match op {
+        #lt -> match const_i64_val(m, idx, i0) { #some(0) -> #some(i1), _ -> #none },
+        #gt -> match const_i64_val(m, idx, i1) { #some(0) -> #some(i0), _ -> #none },
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Resolves a `LoadParam` alias in [reg] to its canonical region parameter `ValueId`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [reg]: Enclosing `Region`.
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// Canonical region parameter `ValueId` or [v].
+resolve_param_alias(m: ZirModule, idx: ModuleIndex, reg: Region, v: int) -> int {
+  p = idx_producer(idx, v);
+  if p >= 0 && p < m.nodes.len {
+    nd = m.nodes[p] else #outOfBounds -> default_node();
+    match nd.kind {
+      #loadParam(index) -> if index >= 0 && index < reg.params.len { get_int(reg.params, index, v) } else {
+        v
+      },
+      _ -> v,
+    }
+  } else { v }
+}
+
+/// Result of [match_induction_step].
+///
+/// ## Fields
+/// - [ok]: `true` when canonical `next_i = idx + 1; cont = next_i < len` matched.
+/// - [next_i_nid]: `Add` `NodeId`.
+/// - [one_nid]: Single-use body-local `Const(1)` `NodeId`, or `-1`.
+/// - [cont_nid]: `Lt` `NodeId`.
+/// - [len_val]: Upper-bound `len` `ValueId`.
+struct InductionStepOut { ok: bool, next_i_nid: int, one_nid: int, cont_nid: int, len_val: int }
+
+/// Matches the canonical counted induction step (`next_i = idx + 1`, `cont = next_i < len`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [body]: `ThetaBody` `RegionId`.
+/// - [reg]: `ThetaBody` `Region`.
+/// - [idx_param]: Induction parameter `ValueId`.
+///
+/// ## Returns
+/// [InductionStepOut] with `ok = true` on exact structural match.
+match_induction_step(
+  m: ZirModule,
+  idx: ModuleIndex,
+  body: int,
+  reg: Region,
+  idx_param: int,
+) -> InductionStepOut {
+  miss = InductionStepOut(ok: false, next_i_nid: -1, one_nid: -1, cont_nid: -1, len_val: -1);
+  if reg.results.len < 2 { miss } else {
+    cont_v = get_int(reg.results, 0, -1);
+    next_i_v = get_int(reg.results, 1, -1);
+    next_i_nid = idx_producer(idx, next_i_v);
+    add_ins = node_ins(m, next_i_nid);
+    if next_i_nid < 0 || next_i_nid >= m.nodes.len || add_ins.len != 2 { miss } else {
+      nnd = m.nodes[next_i_nid] else #outOfBounds -> default_node();
+      is_add = nnd.region == body && match nnd.kind { #prim(#add) -> true, _ -> false };
+      if !is_add { miss } else {
+        i0 = get_int(add_ins, 0, -1);
+        i1 = get_int(add_ins, 1, -1);
+        a0 = resolve_param_alias(m, idx, reg, i0);
+        a1 = resolve_param_alias(m, idx, reg, i1);
+        c0_is_1 = match const_i64_val(m, idx, i0) { #some(1) -> true, _ -> false };
+        c1_is_1 = match const_i64_val(m, idx, i1) { #some(1) -> true, _ -> false };
+        one_val = if a0 == idx_param && c1_is_1 { i1 } else if a1 == idx_param && c0_is_1 { i0 } else { -1 };
+        if one_val < 0 { miss } else {
+          op = idx_producer(idx, one_val);
+          one_nid = if op >= 0
+            && op < m.nodes.len
+            && (m.nodes[op] else #outOfBounds -> default_node()).region == body
+            && idx_is_single_use(idx, one_val) { op } else { -1 };
+          cont_nid = idx_producer(idx, cont_v);
+          c_ins = node_ins(m, cont_nid);
+          if !value_exclusively_consumed(idx, next_i_v, 2)
+            || !idx_is_single_use(idx, cont_v)
+            || cont_nid < 0
+            || cont_nid >= m.nodes.len
+            || c_ins.len != 2
+            || get_int(c_ins, 0, -1) != next_i_v { miss } else {
+            cnd = m.nodes[cont_nid] else #outOfBounds -> default_node();
+            is_lt = cnd.region == body && match cnd.kind { #prim(#lt) -> true, _ -> false };
+            if is_lt {
+              InductionStepOut(ok: true, next_i_nid:, one_nid:, cont_nid:, len_val: get_int(c_ins, 1, -1))
+            } else { miss }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Result of [match_source_read].
+///
+/// ## Fields
+/// - [ok]: `true` when unique source element load `ArrayGet(src, i)` / `RangeGet(src, i)` matched.
+/// - [src]: Source collection `ValueId`.
+/// - [elem_get_nid]: Matched element load `NodeId`.
+/// - [elem_val]: Loaded element `ValueId`.
+/// - [is_range]: `true` for `RangeLen`/`RangeGet`, `false` for `ArrayLen`/`ArrayGet`.
+/// - [src_internal_uses]: Internal uses of `src` by this loop (`2`).
+struct SourceReadOut {
+  ok: bool,
+  src: int,
+  elem_get_nid: int,
+  elem_val: int,
+  is_range: bool,
+  src_internal_uses: int,
+}
+
+/// Matches the unique `ArrayGet(src, idx_param)` or `RangeGet(src, idx_param)` inside [reg].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [body]: Loop body `RegionId`.
+/// - [reg]: Loop body `Region`.
+/// - [idx_param]: Induction parameter `ValueId`.
+/// - [len_val]: Matched length `ValueId`.
+///
+/// ## Returns
+/// [SourceReadOut] with `ok = true` on unique loop-invariant source read.
+match_source_read(
+  m: ZirModule,
+  idx: ModuleIndex,
+  body: int,
+  reg: Region,
+  idx_param: int,
+  len_val: int,
+) -> SourceReadOut {
+  miss = SourceReadOut(
+    ok: false,
+    src: -1,
+    elem_get_nid: -1,
+    elem_val: -1,
+    is_range: false,
+    src_internal_uses: 0,
+  );
+  if !value_is_loop_invariant(m, idx, body, len_val) { miss } else {
+    len_nid = idx_producer(idx, len_val);
+    len_ins = node_ins(m, len_nid);
+    if len_nid < 0 || len_nid >= m.nodes.len || len_ins.len != 1 { miss } else {
+      lnd = m.nodes[len_nid] else #outOfBounds -> default_node();
+      lk = match lnd.kind { #prim(#arrayLen) -> 1, #prim(#rangeLen) -> 2, _ -> 0 };
+      src = get_int(len_ins, 0, -1);
+      if lk == 0 || !value_is_loop_invariant(m, idx, body, src) { miss } else {
+        is_range = lk == 2;
+        scan = loop i {
+          initial .dup = false;
+          initial .has_f = false;
+          initial .eg_nid = -1;
+          initial .eval = -1;
+          while i < reg.nodes.len && !dup;
+          nid = get_int(reg.nodes, i, -1);
+          nd = m.nodes[nid] else #outOfBounds -> default_node();
+          matches_get = match nd.kind {
+            #prim(#rangeGet) -> is_range,
+            #prim(#arrayGet) -> !is_range,
+            _ -> false,
+          };
+          if matches_get {
+            ins = node_ins(m, nid);
+            outs = node_outs(m, nid);
+            if ins.len == 2
+              && get_int(ins, 0, -1) == src
+              && resolve_param_alias(m, idx, reg, get_int(ins, 1, -1)) == idx_param
+              && outs.len > 0 {
+              if has_f {
+                dup' = true;
+              } else {
+                has_f' = true;
+                eg_nid' = nid;
+                eval' = get_int(outs, 0, -1);
+              };
+            };
+          };
+        };
+        if !scan.dup && scan.has_f {
+          SourceReadOut(
+            ok: true,
+            src:,
+            elem_get_nid: scan.eg_nid,
+            elem_val: scan.eval,
+            is_range:,
+            src_internal_uses: 2,
+          )
+        } else { miss }
+      }
+    }
+  }
+}
+
+/// Re-exported wrapper for `opt.fuse.analyze_loop_acc.acc_used_only_structurally`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [root_body]: Loop body `RegionId`.
+/// - [acc_param]: Accumulator parameter `ValueId`.
+/// - [allowed_push]: Allowed `ArrayPush` `NodeId` or `-1`.
+/// - [allowed_skip_res_region]: Allowed skip-branch `RegionId` or `-1`.
+/// - [allowed_theta_init]: Allowed inner `Theta` `NodeId` or `-1`.
+///
+/// ## Returns
+/// `true` iff [acc_param] is only used structurally.
+acc_used_only_structurally(
+  m: ZirModule,
+  root_body: int,
+  acc_param: int,
+  allowed_push: int,
+  allowed_skip_res_region: int,
+  allowed_theta_init: int,
+) -> bool = acc.acc_used_only_structurally(
+  m,
+  root_body,
+  acc_param,
+  allowed_push,
+  allowed_skip_res_region,
+  allowed_theta_init,
+);
+
+/// Re-exported wrapper for `opt.fuse.analyze_loop_acc.acc_used_only_at_sites`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [root_body]: Loop body `RegionId`.
+/// - [acc_param]: Accumulator parameter `ValueId`.
+/// - [allowed_slot0_nodes]: Allowed slot-0 consumer `NodeId`s.
+/// - [allowed_else_forward]: Allowed `ElseHandle` `NodeId` or `-1`.
+///
+/// ## Returns
+/// `true` iff [acc_param] only appears at allowed sites.
+acc_used_only_at_sites(
+  m: ZirModule,
+  root_body: int,
+  acc_param: int,
+  allowed_slot0_nodes: [int],
+  allowed_else_forward: int,
+) -> bool = acc.acc_used_only_at_sites(m, root_body, acc_param, allowed_slot0_nodes, allowed_else_forward);
+
+/// Re-exported wrapper for `opt.fuse.analyze_loop_acc.body_uses_idx_outside_skip`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [body]: Loop body `RegionId`.
+/// - [idx_param]: Induction parameter `ValueId`.
+/// - [skip_nodes]: Induction/load `NodeId`s to skip.
+///
+/// ## Returns
+/// `true` iff induction index is read outside [skip_nodes].
+body_uses_idx_outside_skip(
+  m: ZirModule,
+  body: int,
+  idx_param: int,
+  skip_nodes: [int],
+) -> bool = acc.body_uses_idx_outside_skip(m, body, idx_param, skip_nodes);
+
+/// Re-exported wrapper for `opt.fuse.analyze_loop_acc.extract_theta_fold_plans`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [config]: Active `FuseConfig`.
+/// - [body]: `ThetaBody` `RegionId`.
+/// - [acc_params]: Accumulator parameters.
+/// - [acc_inits]: Accumulator initial values.
+/// - [acc_nexts]: Accumulator next values.
+///
+/// ## Returns
+/// Extracted `FoldPlan` list.
+extract_theta_fold_plans(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: FuseConfig,
+  body: int,
+  acc_params: [int],
+  acc_inits: [int],
+  acc_nexts: [int],
+) -> [FoldPlan] = acc.extract_theta_fold_plans(m, idx, config, body, acc_params, acc_inits, acc_nexts);

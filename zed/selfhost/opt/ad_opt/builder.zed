@@ -1,0 +1,372 @@
+//! Latching `AdBuilder` wrapper and child-region allocation helpers for AD module reconstruction.
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt/rebuild.rs (`AdBuilder`, `CopyJob`, `region_param_specs`, and
+//! `alloc_child_region`), cleanly split into `opt.ad_opt.builder` so `opt.ad_opt.rebuild_par` and
+//! `opt.ad_opt.rebuild` form a strictly acyclic module DAG.
+//!
+//! ## Invariants
+//! - Records the first `ZirError` once (`err`) and surfaces it cleanly from [ad_builder_finish].
+//! - Delegates every arena/node mutation directly to live `zir.builder` and `zir.builder_emit`.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_load_param,
+  builder_emit_port_call,
+  builder_emit_prim,
+  builder_emit_return,
+  builder_emit_theta,
+};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{Region, RegionKind, ZirModule, zir_edge_fact};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, OptRegionId, PortOp, PrimOp};
+
+/// Worklist item pairing an original `RegionId` with its newly allocated destination region.
+///
+/// ## Fields
+/// - [orig_rid]: Source `RegionId` to copy from.
+/// - [dst_rid]: Newly allocated destination `RegionId`.
+/// - [dst_params]: Allocated destination parameter `ValueId`s in declaration order.
+struct CopyJob { orig_rid: int, dst_rid: int, dst_params: [int] }
+
+/// Output of copying one RVSDG node into an [AdBuilder].
+///
+/// ## Fields
+/// - [builder]: Updated [AdBuilder].
+/// - [outs]: Allocated destination output `ValueId`s.
+/// - [worklist]: Updated [CopyJob] worklist.
+struct CopyNodeOut { builder: AdBuilder, outs: [int], worklist: [CopyJob] }
+
+/// Optional latched `ZirError` carried inside [AdBuilder].
+///
+/// ## Variants
+/// - [#none]: No builder error latched.
+/// - [#some]: First latched `ZirError`.
+type OptZirErr = #none | #some(ZirError);
+
+/// Latching wrapper over `ModuleBuilder` recording the first `ZirError` cleanly (`AdBuilder`).
+///
+/// ## Fields
+/// - [inner]: Rebuilt `ModuleBuilder` under construction.
+/// - [err]: First latched `ZirError`, if any.
+struct AdBuilder { inner: ModuleBuilder, err: OptZirErr }
+
+/// Returns a default empty `Region` sentinel for safe out-of-bounds reads.
+empty_zir_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Constructs a fresh empty [AdBuilder] wrapping `builder_new()`.
+ad_builder_new() -> AdBuilder = AdBuilder(inner: builder_new(), err: #none);
+
+/// Latches `ZirError` [e] into [b] if no prior error was recorded.
+ad_builder_latch_err(b: AdBuilder, e: ZirError) -> AdBuilder = match b.err {
+  #none -> b with { err = #some(e) },
+  #some(_) -> b,
+};
+
+/// Begins a top-level function [name] with [params], [exported], and [span] inside [b].
+ad_builder_begin_function(b: AdBuilder, name: SymId, params: [ParamSpec], exported: bool, span: Span) -> {
+  builder: AdBuilder,
+  func_id: int,
+  body_region: int,
+  params: [int],
+} = match builder_begin_function(b.inner, name, params, exported, span) {
+  #err(e) -> {
+    .builder = ad_builder_latch_err(b, e);
+    .func_id = 0;
+    .body_region = 0;
+    .params = [];
+  },
+  (inner, func_id, body_region, pvals) -> {
+    .builder = b with { inner = inner };
+    .func_id = func_id;
+    .body_region = body_region;
+    .params = pvals;
+  },
+};
+
+/// Allocates a new region of [kind] with [params] inside [b] (`AdBuilder::create_region`).
+ad_builder_create_region(b: AdBuilder, kind: RegionKind, params: [ParamSpec]) -> {
+  builder: AdBuilder,
+  region_id: int,
+  params: [int],
+} = match builder_create_region(b.inner, kind, params) {
+  #err(e) -> {
+    .builder = ad_builder_latch_err(b, e);
+    .region_id = 0;
+    .params = [];
+  },
+  (inner, region_id, pvals) -> {
+    .builder = b with { inner = inner };
+    .region_id = region_id;
+    .params = pvals;
+  },
+};
+
+/// Sets the module entry `FuncId` [fid] on [b] (`AdBuilder::set_entry`).
+ad_builder_set_entry(b: AdBuilder, fid: int) -> AdBuilder {
+  b with { inner = builder_set_entry(b.inner, fid) }
+}
+
+/// Sets region result values [results] for [rid] inside [b] (`AdBuilder::set_region_results`).
+ad_builder_set_region_results(
+  b: AdBuilder,
+  rid: int,
+  results: [int],
+) -> AdBuilder = match builder_set_region_results(b.inner, rid, results) {
+  #err(e) -> ad_builder_latch_err(b, e),
+  inner -> b with { inner = inner },
+};
+
+/// Emits a `#constVal` literal [val] with [fact] and [sp] into region [rid] of [b].
+ad_builder_emit_const(b: AdBuilder, rid: int, val: ConstVal, fact: EdgeFact, sp: Span) -> {
+  builder: AdBuilder,
+  val: int,
+} = match builder_emit_const(b.inner, rid, val, fact, sp) {
+  #err(e) -> {
+    .builder = ad_builder_latch_err(b, e);
+    .val = 0;
+  },
+  (inner, _, out_v) -> {
+    .builder = b with { inner = inner };
+    .val = out_v;
+  },
+};
+
+/// Emits a `#prim` node [op] on [ins] with [fact] and [sp] into region [rid] of [b].
+ad_builder_emit_prim(b: AdBuilder, rid: int, op: PrimOp, ins: [int], fact: EdgeFact, sp: Span) -> {
+  builder: AdBuilder,
+  val: int,
+} = match builder_emit_prim(b.inner, rid, op, ins, fact, sp) {
+  #err(e) -> {
+    .builder = ad_builder_latch_err(b, e);
+    .val = 0;
+  },
+  (inner, _, out_v) -> {
+    .builder = b with { inner = inner };
+    .val = out_v;
+  },
+};
+
+/// Emits a `#loadParam` node for parameter [index] with [fact] and [sp] into region [rid] of [b].
+ad_builder_emit_load_param(b: AdBuilder, rid: int, index: int, fact: EdgeFact, sp: Span) -> {
+  builder: AdBuilder,
+  val: int,
+} = match builder_emit_load_param(b.inner, rid, index, fact, sp) {
+  #err(e) -> {
+    .builder = ad_builder_latch_err(b, e);
+    .val = 0;
+  },
+  (inner, _, out_v) -> {
+    .builder = b with { inner = inner };
+    .val = out_v;
+  },
+};
+
+/// Emits a `#returnNode` yielding [vals] with [sp] into region [rid] of [b].
+ad_builder_emit_return(b: AdBuilder, rid: int, vals: [int], sp: Span) -> AdBuilder {
+  match builder_emit_return(b.inner, rid, vals, sp) {
+    #err(e) -> ad_builder_latch_err(b, e),
+    (inner, _) -> b with { inner = inner },
+  }
+}
+
+/// Emits an `#apply` call to [target] with [ins], [facts], and [sp] into region [rid] of [b].
+ad_builder_emit_apply(
+  b: AdBuilder,
+  rid: int,
+  target: ApplyTarget,
+  ins: [int],
+  facts: [EdgeFact],
+  sp: Span,
+) -> { builder: AdBuilder, outs: [int] } = match builder_emit_apply(b.inner, rid, target, ins, facts, sp) {
+  #err(e) -> {
+    .builder = ad_builder_latch_err(b, e);
+    .outs = [];
+  },
+  (inner, _, outs) -> {
+    .builder = b with { inner = inner };
+    .outs = outs;
+  },
+};
+
+/// Emits a `#portCall` on [port] and [op] with [ins], [facts], and [sp] into region [rid] of [b].
+ad_builder_emit_port_call(
+  b: AdBuilder,
+  rid: int,
+  port: SymId,
+  op: PortOp,
+  ins: [int],
+  facts: [EdgeFact],
+  sp: Span,
+) -> { builder: AdBuilder, outs: [int] } = match builder_emit_port_call(
+  b.inner,
+  rid,
+  port,
+  op,
+  ins,
+  facts,
+  sp,
+) {
+  #err(e) -> {
+    .builder = ad_builder_latch_err(b, e);
+    .outs = [];
+  },
+  (inner, _, outs) -> {
+    .builder = b with { inner = inner };
+    .outs = outs;
+  },
+};
+
+/// Emits a `#lambda` closure over [body], `(pc, rc)`, [caps], [fact], and [sp] into region [rid] of [b].
+ad_builder_emit_lambda(
+  b: AdBuilder,
+  rid: int,
+  body: int,
+  pc: int,
+  rc: int,
+  caps: [int],
+  fact: EdgeFact,
+  sp: Span,
+) -> { builder: AdBuilder, val: int } = match builder_emit_lambda(
+  b.inner,
+  rid,
+  body,
+  pc,
+  rc,
+  caps,
+  fact,
+  sp,
+) {
+  #err(e) -> {
+    .builder = ad_builder_latch_err(b, e);
+    .val = 0;
+  },
+  (inner, _, out_v) -> {
+    .builder = b with { inner = inner };
+    .val = out_v;
+  },
+};
+
+/// Emits a `#gamma` branch node with [pred], [fwd], [brs], [facts], and [sp] into region [rid] of [b].
+ad_builder_emit_gamma(
+  b: AdBuilder,
+  rid: int,
+  pred: int,
+  fwd: [int],
+  brs: [int],
+  facts: [EdgeFact],
+  sp: Span,
+) -> { builder: AdBuilder, outs: [int] } = match builder_emit_gamma(b.inner, rid, pred, fwd, brs, facts, sp) {
+  #err(e) -> {
+    .builder = ad_builder_latch_err(b, e);
+    .outs = [];
+  },
+  (inner, _, outs) -> {
+    .builder = b with { inner = inner };
+    .outs = outs;
+  },
+};
+
+/// Emits a `#theta` loop node over [body] with [ins], [facts], and [sp] into region [rid] of [b].
+ad_builder_emit_theta(b: AdBuilder, rid: int, body: int, ins: [int], facts: [EdgeFact], sp: Span) -> {
+  builder: AdBuilder,
+  outs: [int],
+} = match builder_emit_theta(b.inner, rid, body, ins, facts, sp) {
+  #err(e) -> {
+    .builder = ad_builder_latch_err(b, e);
+    .outs = [];
+  },
+  (inner, _, outs) -> {
+    .builder = b with { inner = inner };
+    .outs = outs;
+  },
+};
+
+/// Emits an `#elseHandle` node over [body], [arms], [def_arm], [ins], [facts], and [sp] into [rid] of [b].
+ad_builder_emit_else_handle(
+  b: AdBuilder,
+  rid: int,
+  body: int,
+  arms: [ElseArm],
+  def_arm: OptRegionId,
+  ins: [int],
+  facts: [EdgeFact],
+  sp: Span,
+) -> { builder: AdBuilder, outs: [int] } = match builder_emit_else_handle(
+  b.inner,
+  rid,
+  body,
+  arms,
+  def_arm,
+  ins,
+  facts,
+  sp,
+) {
+  #err(e) -> {
+    .builder = ad_builder_latch_err(b, e);
+    .outs = [];
+  },
+  (inner, _, outs) -> {
+    .builder = b with { inner = inner };
+    .outs = outs;
+  },
+};
+
+/// Finalizes [b], returning its rebuilt `ZirModule` or the first latched `ZirError` (`AdBuilder::finish`).
+ad_builder_finish(b: AdBuilder) -> ZirModule | #err(ZirError) = match b.err {
+  #none -> builder_finish(b.inner),
+  #some(e) -> #err(e),
+};
+
+/// Builds `ParamSpec` entries for every parameter of region [rid] in [src] (`region_param_specs`).
+region_param_specs(src: ZirModule, rid: int) -> [ParamSpec] {
+  reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
+  loop i {
+    initial .specs: [ParamSpec] = [];
+    while i < reg.params.len;
+    pv = get_int(reg.params, i, -1);
+    nm = match src.values[pv] { #outOfBounds -> #none, vd -> vd.name };
+    ef = match zir_edge_fact(src, pv) { #none -> edge_fact_unknown(), #some(f) -> f };
+    specs' = specs.push(ParamSpec(name: nm, fact: ef));
+  }.specs
+}
+
+/// Allocates a destination child region mirroring [orig_rid] in [src] on [b] and enqueues onto [worklist].
+alloc_child_region(src: ZirModule, b: AdBuilder, orig_rid: int, worklist: [CopyJob]) -> {
+  builder: AdBuilder,
+  dst_rid: int,
+  worklist: [CopyJob],
+} {
+  reg = src.regions[orig_rid] else #outOfBounds -> empty_zir_region();
+  specs = region_param_specs(src, orig_rid);
+  cr = ad_builder_create_region(b, reg.kind, specs);
+  job = CopyJob(orig_rid:, dst_rid: cr.region_id, dst_params: cr.params);
+  .builder = cr.builder;
+  .dst_rid = cr.region_id;
+  .worklist = worklist.push(job);
+}

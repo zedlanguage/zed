@@ -1,0 +1,331 @@
+//! Checked-in exact-integer `BilinearCert` factor tables for all 5 normative schemes.
+//!
+//! Mirrors: crates/zed-opt/src/bilinear_lower/templates.rs (`gauss_complex_cert`, `de_groote_quat_8mul_cert`,
+//! `karatsuba_2limb_cert`, `toom_cook_3way_cert`, `strassen_winograd_2x2_cert`) in canonical sorted
+//! `(i, j, k)` and `(rank, index)` order with zero compile-time tensor-rank search.
+//!
+//! ## Invariants
+//! - Every returned `BilinearCert` passes independent exact replay via `verify_bilinear_cert`.
+//! - Every factor list is strictly ascending by `(rank, index)` and every target tensor is strictly ascending
+//!   by `(i, j, k)` with nonzero integer coefficients.
+
+import verify.bilinear.types.{BilinearCert, FactorEntry, TensorEntry};
+
+/// Constructs one sparse target `TensorEntry` from coordinates `(i, j, k)` and integer [v].
+///
+/// ## Params
+/// - [i]: Left input coordinate.
+/// - [j]: Right input coordinate.
+/// - [k]: Output coordinate.
+/// - [v]: Nonzero exact integer coefficient.
+///
+/// ## Returns
+/// Populated `TensorEntry`.
+local te(i: int, j: int, k: int, v: int) -> TensorEntry = TensorEntry(i:, j:, k:, value: v);
+
+/// Constructs one sparse `FactorEntry` from `(rank, index)` and integer [v].
+///
+/// ## Params
+/// - [rank]: Bilinear rank index `r`.
+/// - [index]: Row index in factor matrix `U`, `V`, or `W`.
+/// - [v]: Nonzero exact integer coefficient.
+///
+/// ## Returns
+/// Populated `FactorEntry`.
+local fe(rank: int, index: int, v: int) -> FactorEntry = FactorEntry(rank:, index:, value: v);
+
+/// Checked-in Gauss 3-multiply complex multiplication certificate (`2x2 -> 2`, $R = 3$, $D = 1$).
+///
+/// Computes $(a_0 + i a_1)(b_0 + i b_1) = (a_0 b_0 - a_1 b_1) + i(a_0 b_1 + a_1 b_0)$ using $m_0 = a_0 b_0$,
+/// $m_1 = a_1 b_1$, $m_2 = (a_0 + a_1)(b_0 + b_1)$, $c_0 = m_0 - m_1$, $c_1 = -m_0 - m_1 + m_2$.
+///
+/// ## Returns
+/// Canonical `BilinearCert` matching `gauss_complex_cert`.
+gauss_complex_cert() -> BilinearCert = BilinearCert(
+  dim_a: 2,
+  dim_b: 2,
+  dim_c: 2,
+  rank_count: 3,
+  scale: 1,
+  target: [te(0, 0, 0, 1), te(0, 1, 1, 1), te(1, 0, 1, 1), te(1, 1, 0, -1)],
+  u: [fe(0, 0, 1), fe(1, 1, 1), fe(2, 0, 1), fe(2, 1, 1)],
+  v: [fe(0, 0, 1), fe(1, 1, 1), fe(2, 0, 1), fe(2, 1, 1)],
+  w: [fe(0, 0, 1), fe(0, 1, -1), fe(1, 0, -1), fe(1, 1, -1), fe(2, 1, 1)],
+);
+
+/// Factor matrix `U` for the de Groote / Howell–Lafon 8-multiply quaternion identity.
+///
+/// ## Returns
+/// Canonical 16-entry `U` factor array.
+local de_groote_u_factors() -> [FactorEntry] = [
+  fe(0, 0, 1),
+  fe(0, 1, 1),
+  fe(1, 2, -1),
+  fe(1, 3, 1),
+  fe(2, 0, 1),
+  fe(2, 1, -1),
+  fe(3, 2, 1),
+  fe(3, 3, 1),
+  fe(4, 1, 1),
+  fe(4, 3, 1),
+  fe(5, 1, 1),
+  fe(5, 3, -1),
+  fe(6, 0, 1),
+  fe(6, 2, 1),
+  fe(7, 0, 1),
+  fe(7, 2, -1),
+];
+
+/// Factor matrix `V` for the de Groote / Howell–Lafon 8-multiply quaternion identity.
+///
+/// ## Returns
+/// Canonical 16-entry `V` factor array.
+local de_groote_v_factors() -> [FactorEntry] = [
+  fe(0, 0, 1),
+  fe(0, 1, 1),
+  fe(1, 2, 1),
+  fe(1, 3, -1),
+  fe(2, 2, 1),
+  fe(2, 3, 1),
+  fe(3, 0, 1),
+  fe(3, 1, -1),
+  fe(4, 1, 1),
+  fe(4, 2, 1),
+  fe(5, 1, 1),
+  fe(5, 2, -1),
+  fe(6, 0, 1),
+  fe(6, 3, -1),
+  fe(7, 0, 1),
+  fe(7, 3, 1),
+];
+
+/// Factor matrix `W` for the de Groote / Howell–Lafon 8-multiply quaternion identity.
+///
+/// ## Returns
+/// Canonical 20-entry `W` factor array.
+local de_groote_w_factors() -> [FactorEntry] = [
+  fe(0, 1, 2),
+  fe(1, 0, 2),
+  fe(2, 2, 2),
+  fe(3, 3, 2),
+  fe(4, 0, -1),
+  fe(4, 1, -1),
+  fe(4, 2, 1),
+  fe(4, 3, 1),
+  fe(5, 0, -1),
+  fe(5, 1, -1),
+  fe(5, 2, -1),
+  fe(5, 3, -1),
+  fe(6, 0, 1),
+  fe(6, 1, -1),
+  fe(6, 2, 1),
+  fe(6, 3, -1),
+  fe(7, 0, 1),
+  fe(7, 1, -1),
+  fe(7, 2, -1),
+  fe(7, 3, 1),
+];
+
+/// Checked-in de Groote / Howell–Lafon 8-multiply quaternion multiplication certificate (`4x4 -> 4`, $R = 8$,
+/// exact denominator $D = 2$).
+///
+/// Satisfies $2(a \cdot b) = \sum_{r=0}^7 (u_r \cdot a)(v_r \cdot b)\, w_r$ identically over every
+/// commutative ring where `2` is invertible or exact division by `2` holds.
+///
+/// ## Returns
+/// Canonical `BilinearCert` matching `de_groote_quat_8mul_cert`.
+de_groote_quat_8mul_cert() -> BilinearCert = BilinearCert(
+  dim_a: 4,
+  dim_b: 4,
+  dim_c: 4,
+  rank_count: 8,
+  scale: 2,
+  target: [
+    te(0, 0, 0, 1),
+    te(0, 1, 1, 1),
+    te(0, 2, 2, 1),
+    te(0, 3, 3, 1),
+    te(1, 0, 1, 1),
+    te(1, 1, 0, -1),
+    te(1, 2, 3, 1),
+    te(1, 3, 2, -1),
+    te(2, 0, 2, 1),
+    te(2, 1, 3, -1),
+    te(2, 2, 0, -1),
+    te(2, 3, 1, 1),
+    te(3, 0, 3, 1),
+    te(3, 1, 2, 1),
+    te(3, 2, 1, -1),
+    te(3, 3, 0, -1),
+  ],
+  u: de_groote_u_factors(),
+  v: de_groote_v_factors(),
+  w: de_groote_w_factors(),
+);
+
+/// Checked-in Karatsuba degree-1 polynomial multiplication certificate (`2x2 -> 3`, $R = 3$, $D = 1$).
+///
+/// ## Returns
+/// Canonical `BilinearCert` matching `karatsuba_2limb_cert`.
+karatsuba_2limb_cert() -> BilinearCert = BilinearCert(
+  dim_a: 2,
+  dim_b: 2,
+  dim_c: 3,
+  rank_count: 3,
+  scale: 1,
+  target: [te(0, 0, 0, 1), te(0, 1, 1, 1), te(1, 0, 1, 1), te(1, 1, 2, 1)],
+  u: [fe(0, 0, 1), fe(1, 1, 1), fe(2, 0, 1), fe(2, 1, 1)],
+  v: [fe(0, 0, 1), fe(1, 1, 1), fe(2, 0, 1), fe(2, 1, 1)],
+  w: [fe(0, 0, 1), fe(0, 1, -1), fe(1, 1, -1), fe(1, 2, 1), fe(2, 1, 1)],
+);
+
+/// Shared evaluation factor matrix `U = V` for Toom–Cook 3-way (points `0, 1, -1, -2, inf`).
+///
+/// ## Returns
+/// Canonical 11-entry evaluation factor array.
+local toom_cook_uv_factors() -> [FactorEntry] = [
+  fe(0, 0, 1),
+  fe(1, 0, 1),
+  fe(1, 1, 1),
+  fe(1, 2, 1),
+  fe(2, 0, 1),
+  fe(2, 1, -1),
+  fe(2, 2, 1),
+  fe(3, 0, 1),
+  fe(3, 1, -2),
+  fe(3, 2, 4),
+  fe(4, 2, 1),
+];
+
+/// Checked-in Toom–Cook 3-way degree-2 polynomial multiplication certificate (`3x3 -> 5`, $R = 5$, exact
+/// denominator $D = 6$; evaluation points `0, 1, -1, -2, inf`).
+///
+/// ## Returns
+/// Canonical `BilinearCert` matching `toom_cook_3way_cert`.
+toom_cook_3way_cert() -> BilinearCert = BilinearCert(
+  dim_a: 3,
+  dim_b: 3,
+  dim_c: 5,
+  rank_count: 5,
+  scale: 6,
+  target: [
+    te(0, 0, 0, 1),
+    te(0, 1, 1, 1),
+    te(0, 2, 2, 1),
+    te(1, 0, 1, 1),
+    te(1, 1, 2, 1),
+    te(1, 2, 3, 1),
+    te(2, 0, 2, 1),
+    te(2, 1, 3, 1),
+    te(2, 2, 4, 1),
+  ],
+  u: toom_cook_uv_factors(),
+  v: toom_cook_uv_factors(),
+  w: [
+    fe(0, 0, 6),
+    fe(0, 1, 3),
+    fe(0, 2, -6),
+    fe(0, 3, -3),
+    fe(1, 1, 2),
+    fe(1, 2, 3),
+    fe(1, 3, 1),
+    fe(2, 1, -6),
+    fe(2, 2, 3),
+    fe(2, 3, 3),
+    fe(3, 1, 1),
+    fe(3, 3, -1),
+    fe(4, 1, -12),
+    fe(4, 2, -6),
+    fe(4, 3, 12),
+    fe(4, 4, 6),
+  ],
+);
+
+/// Factor matrix `U` for the 15-addition Strassen–Winograd 2x2 schedule.
+///
+/// ## Returns
+/// Canonical 14-entry `U` factor array.
+local strassen_u_factors() -> [FactorEntry] = [
+  fe(0, 0, 1),
+  fe(1, 1, 1),
+  fe(2, 2, 1),
+  fe(2, 3, 1),
+  fe(3, 0, -1),
+  fe(3, 2, 1),
+  fe(3, 3, 1),
+  fe(4, 0, 1),
+  fe(4, 2, -1),
+  fe(5, 0, 1),
+  fe(5, 1, 1),
+  fe(5, 2, -1),
+  fe(5, 3, -1),
+  fe(6, 3, 1),
+];
+
+/// Factor matrix `V` for the 15-addition Strassen–Winograd 2x2 schedule.
+///
+/// ## Returns
+/// Canonical 14-entry `V` factor array.
+local strassen_v_factors() -> [FactorEntry] = [
+  fe(0, 0, 1),
+  fe(1, 2, 1),
+  fe(2, 0, -1),
+  fe(2, 1, 1),
+  fe(3, 0, 1),
+  fe(3, 1, -1),
+  fe(3, 3, 1),
+  fe(4, 1, -1),
+  fe(4, 3, 1),
+  fe(5, 3, 1),
+  fe(6, 0, 1),
+  fe(6, 1, -1),
+  fe(6, 2, -1),
+  fe(6, 3, 1),
+];
+
+/// Factor matrix `W` for the 15-addition Strassen–Winograd 2x2 schedule.
+///
+/// ## Returns
+/// Canonical 14-entry `W` factor array.
+local strassen_w_factors() -> [FactorEntry] = [
+  fe(0, 0, 1),
+  fe(0, 1, 1),
+  fe(0, 2, 1),
+  fe(0, 3, 1),
+  fe(1, 0, 1),
+  fe(2, 1, 1),
+  fe(2, 3, 1),
+  fe(3, 1, 1),
+  fe(3, 2, 1),
+  fe(3, 3, 1),
+  fe(4, 2, 1),
+  fe(4, 3, 1),
+  fe(5, 1, 1),
+  fe(6, 2, -1),
+];
+
+/// Checked-in Strassen–Winograd 2x2 matrix multiplication certificate (`4x4 -> 4`, $R = 7$, $D = 1$,
+/// ring-universal, 15-addition Winograd schedule).
+///
+/// ## Returns
+/// Canonical `BilinearCert` matching `strassen_winograd_2x2_cert`.
+strassen_winograd_2x2_cert() -> BilinearCert = BilinearCert(
+  dim_a: 4,
+  dim_b: 4,
+  dim_c: 4,
+  rank_count: 7,
+  scale: 1,
+  target: [
+    te(0, 0, 0, 1),
+    te(0, 1, 1, 1),
+    te(1, 2, 0, 1),
+    te(1, 3, 1, 1),
+    te(2, 0, 2, 1),
+    te(2, 1, 3, 1),
+    te(3, 2, 2, 1),
+    te(3, 3, 3, 1),
+  ],
+  u: strassen_u_factors(),
+  v: strassen_v_factors(),
+  w: strassen_w_factors(),
+);

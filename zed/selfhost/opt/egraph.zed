@@ -1,0 +1,271 @@
+//! Flat-arena e-graph congruence closure, pattern e-matching, and backoff saturation facade.
+//!
+//! Mirrors: crates/zed-opt/src/egraph.rs in pure `SyntaxMode::DotAssign` Zed, exposing high-level convenience
+//! entry points over the verified `opt.egraph.*` core modules (`node`, `node_ops`, `analysis`, `proof_log`,
+//! `core`, `core_ac`, `core_ops`, `rebuild`, `hash`, `pat`, `pat_ops`, `rules`, `rules_catalog`, `ematch`,
+//! `ematch_vm`, `ematch_vm_ops`, `acyclicity`, `fold_ops`, `fold`, `scheduler`).
+//!
+//! Invariants: every entry point delegates to the core modules without changing their results; mutating entry
+//! points return the updated `EGraph` together with the result; canonical digests do not depend on insertion
+//! order. Complexity: each entry point has the bound of the core function it calls; `egraph_rebuild` and
+//! `egraph_saturate` are bounded by the configured step limits.
+
+import opt.egraph.acyclicity.{AcyclicityResult, check_weak_term_acyclicity};
+
+import opt.egraph.analysis.{MergeReason};
+
+import opt.egraph.core.{EGraph, EgIdResult, eg_add, eg_add_secret, eg_find, eg_mark_secret, eg_new};
+
+import opt.egraph.core_ac.{eg_add_ac_flattened};
+
+import opt.egraph.core_ops.{eg_equiv, eg_explain_classes, eg_explain_nodes, eg_num_classes, eg_num_nodes};
+
+import opt.egraph.ematch.{EmatchConfig, EmatchProgram, ematch_compile, ematch_config_default};
+
+import opt.egraph.ematch_vm.{EmatchRunResult, run_ematch};
+
+import opt.egraph.fold_ops.{
+  SchedulerConfig,
+  sat_err_ematch,
+  saturation_report_zero,
+  scheduler_config_default,
+};
+
+import opt.egraph.hash.{CanonicalDigests, compute_canonical_digests, eg_canonical_digest};
+
+import opt.egraph.hash_ops.{egraph_hash_domain};
+
+import opt.egraph.node.{ENode};
+
+import opt.egraph.pat.{EPat};
+
+import opt.egraph.rebuild.{EgRebuildResult, EgUnionResult, eg_rebuild, eg_union};
+
+import opt.egraph.rules.{EGraphRewriteRule};
+
+import opt.egraph.rules_catalog.{distributive_rule, standard_algebraic_rules};
+
+import hash.digest.{Digest};
+
+import opt.egraph.scheduler.{SaturationResult, backoff_saturate, backoff_scheduler_new};
+
+/// Returns the canonical BLAKE3 domain separation tag for e-graph digests (`"zed.opt.egraph.v1"`).
+egraph_domain() -> Utf8String = egraph_hash_domain();
+
+/// Creates a fresh empty `EGraph` with default resource limits.
+egraph_new() -> EGraph = eg_new();
+
+/// Interns [node] into [eg], returning its canonical `EClassId`.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [node]: structural `ENode`.
+///
+/// ## Returns
+/// `EgIdResult` with canonical `EClassId`.
+egraph_add(eg: EGraph, node: ENode) -> EgIdResult = eg_add(eg, node);
+
+/// Interns [node] into [eg] and marks its equivalence class `@cryptosafe` secret.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [node]: structural `ENode`.
+///
+/// ## Returns
+/// `EgIdResult` with secret canonical `EClassId`.
+egraph_add_secret(eg: EGraph, node: ENode) -> EgIdResult = eg_add_secret(eg, node);
+
+/// Interns a flattened AC multiset node with operator [op] and operands [args].
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [op]: `EAcOp` tag.
+/// - [args]: operand `EClassId` list.
+///
+/// ## Returns
+/// `EgIdResult` with canonical `EClassId`.
+egraph_add_ac_flattened(eg: EGraph, op: int, args: [int]) -> EgIdResult = eg_add_ac_flattened(eg, op, args);
+
+/// Merges classes [a] and [b] with provenance [reason], enforcing `@cryptosafe` invariants.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [a]: left `EClassId`.
+/// - [b]: right `EClassId`.
+/// - [reason]: `MergeReason`.
+///
+/// ## Returns
+/// `EgUnionResult`.
+egraph_union(eg: EGraph, a: int, b: int, reason: MergeReason) -> EgUnionResult = eg_union(eg, a, b, reason);
+
+/// Runs strictly iterative deferred congruence closure until fixpoint or step limit.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+///
+/// ## Returns
+/// `EgRebuildResult`.
+egraph_rebuild(eg: EGraph) -> EgRebuildResult = eg_rebuild(eg);
+
+/// Computes insertion-order-invariant canonical BLAKE3 digests for every live class and the graph.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+///
+/// ## Returns
+/// `CanonicalDigests` snapshot.
+egraph_canonical_digests(eg: EGraph) -> CanonicalDigests = compute_canonical_digests(eg);
+
+/// Computes the whole-graph canonical BLAKE3 digest of [eg].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+///
+/// ## Returns
+/// 32-byte `Digest`.
+egraph_canonical_digest(eg: EGraph) -> Digest = eg_canonical_digest(eg);
+
+/// Returns the standard 19-rule weakly term-acyclic algebraic rewrite catalog.
+egraph_standard_rules() -> [EGraphRewriteRule] = standard_algebraic_rules();
+
+/// Returns the optional expanding distributive rewrite rule (`id = 100`).
+egraph_distributive_rule() -> EGraphRewriteRule = distributive_rule();
+
+/// Checks static weak term-acyclicity for [rules].
+///
+/// ## Params
+/// - [rules]: candidate rewrite rules.
+///
+/// ## Returns
+/// `AcyclicityResult`.
+egraph_check_acyclicity(rules: [EGraphRewriteRule]) -> AcyclicityResult = check_weak_term_acyclicity(rules);
+
+/// Runs deterministic backoff equality saturation on [eg] with [rules] and [config].
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [rules]: rewrite rule array.
+/// - [config]: `SchedulerConfig`.
+///
+/// ## Returns
+/// `SaturationResult`.
+egraph_saturate(eg: EGraph, rules: [EGraphRewriteRule], config: SchedulerConfig) -> SaturationResult {
+  (sched, err) = backoff_scheduler_new(config);
+  if err.tag != 0 { SaturationResult(eg:, report: saturation_report_zero(), err: sat_err_ematch(err)) } else {
+    backoff_saturate(sched, eg, rules)
+  }
+}
+
+/// Runs deterministic backoff equality saturation with default `SchedulerConfig` and standard rules.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+///
+/// ## Returns
+/// `SaturationResult`.
+egraph_saturate_standard(eg: EGraph) -> SaturationResult = egraph_saturate(
+  eg,
+  standard_algebraic_rules(),
+  scheduler_config_default(),
+);
+
+/// Compiles [pat] and runs the iterative e-matching VM on [eg] with default `EmatchConfig`.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [pat]: pattern `EPat`.
+///
+/// ## Returns
+/// `EmatchRunResult`.
+egraph_match_pat(eg: EGraph, pat: EPat) -> EmatchRunResult {
+  c = ematch_compile(pat);
+  if c.err.tag != 0 { EmatchRunResult(hits: [], step_limited: false, err: c.err) } else {
+    run_ematch(eg, c.program, ematch_config_default())
+  }
+}
+
+/// Runs an already-compiled [program] on [eg] under [config].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [program]: compiled `EmatchProgram`.
+/// - [config]: `EmatchConfig`.
+///
+/// ## Returns
+/// `EmatchRunResult`.
+egraph_run_program(eg: EGraph, program: EmatchProgram, config: EmatchConfig) -> EmatchRunResult = run_ematch(
+  eg,
+  program,
+  config,
+);
+
+/// Checks if [a] and [b] are equivalent, returning `(updated_eg, equiv_flag)`.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [a]: first `EClassId`.
+/// - [b]: second `EClassId`.
+///
+/// ## Returns
+/// Tuple `(updated_eg, equivalent)`.
+egraph_equiv(eg: EGraph, a: int, b: int) -> (EGraph, bool) {
+  r = eg_equiv(eg, a, b);
+  (r.eg, r.flag)
+}
+
+/// Marks [id] `@cryptosafe` secret and returns the updated `EGraph`.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [id]: target `EClassId`.
+///
+/// ## Returns
+/// Updated `EGraph`.
+egraph_mark_secret(eg: EGraph, id: int) -> EGraph = eg_mark_secret(eg, id).eg;
+
+/// Returns `(num_nodes, num_live_classes)` telemetry for [eg].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+///
+/// ## Returns
+/// Tuple `(num_nodes, num_classes)`.
+egraph_counts(eg: EGraph) -> (int, int) = (eg_num_nodes(eg), eg_num_classes(eg));
+
+/// Resolves [id] to its canonical leader with path halving.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [id]: target `EClassId`.
+///
+/// ## Returns
+/// `EgIdResult`.
+egraph_find(eg: EGraph, id: int) -> EgIdResult = eg_find(eg, id);
+
+/// Returns `(updated_eg, found, step_count)` for the proof path between e-nodes [a] and [b].
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [a]: source `ENodeId`.
+/// - [b]: target `ENodeId`.
+///
+/// ## Returns
+/// Tuple `(updated_eg, found, path_len)`.
+egraph_explain_nodes_len(eg: EGraph, a: int, b: int) -> (EGraph, bool, int) {
+  r = eg_explain_nodes(eg, a, b);
+  (r.eg, r.found, r.steps.len)
+}
+
+/// Returns `(updated_eg, found, step_count)` for the proof path between e-classes [a] and [b].
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [a]: source `EClassId`.
+/// - [b]: target `EClassId`.
+///
+/// ## Returns
+/// Tuple `(updated_eg, found, path_len)`.
+egraph_explain_classes_len(eg: EGraph, a: int, b: int) -> (EGraph, bool, int) {
+  r = eg_explain_classes(eg, a, b);
+  (r.eg, r.found, r.steps.len)
+}

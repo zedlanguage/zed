@@ -1,0 +1,190 @@
+//! Static catalog entries (`10..19`) covering late `Simplify` and `InlineAndSpecialize` phases.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/catalog_core.rs (`10..19`) verbatim, split from
+//! `opt.strategy.catalog_core` so every file remains well under 500 LOC.
+//!
+//! ## Invariants
+//! - Every string, complexity class, prerequisite slice, conflict slice, and safety flag matches Rust
+//!   `crates/zed-opt/src/strategy/catalog_core.rs` byte-for-byte.
+
+import opt.strategy.types.{ClassicalPassEntry};
+
+/// Returns the survey entry for `BoundsCheckElim` (`constraint-elimination` | `vrp-bounds`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#boundsCheckElim`.
+e_bounds_check_elim() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #boundsCheckElim,
+  origin: #shared,
+  phase: #simplify,
+  llvm_name: "constraint-elimination",
+  gcc_name: "vrp-bounds",
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  disposition: #simplifiedToLinearProof,
+  zed_static_proof: "EdgeFact 0<=i<len + LinearCert Farkas witnesses + unsigned single-branch check",
+  requires_phases: [#correlatedValuePropVrp],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `StrengthReductionFastDiv` (`loop-reduce/div-rem-pairs`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#strengthReductionFastDiv`.
+e_strength_reduction_fast_div() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #strengthReductionFastDiv,
+  origin: #shared,
+  phase: #simplify,
+  llvm_name: "loop-reduce/div-rem-pairs",
+  gcc_name: "ivopts/strength-reduce",
+  classical_cost: #oNLogN,
+  zed_cost: #oN,
+  disposition: #retainedInZedOpt,
+  zed_static_proof: "EdgeFact congruence shifts + hoisted positive FastDiv with is_affine guard",
+  requires_phases: [#correlatedValuePropVrp],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `FunctionAttrs` (`function-attrs` | `ipa-pure-const/ipa-modref`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#functionAttrs`.
+e_function_attrs() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #functionAttrs,
+  origin: #shared,
+  phase: #inlineAndSpecialize,
+  llvm_name: "function-attrs",
+  gcc_name: "ipa-pure-const/ipa-modref",
+  classical_cost: #oN2,
+  zed_cost: #o1,
+  disposition: #eliminatedByConstruction,
+  zed_static_proof: "Explicit Purity types and linear State tokens separate pure code from ports",
+  requires_phases: [#sccpIpsccp],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `Inliner` (`inline` | `ipa-inline`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#inliner`.
+e_inliner() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #inliner,
+  origin: #shared,
+  phase: #inlineAndSpecialize,
+  llvm_name: "inline",
+  gcc_name: "ipa-inline",
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  disposition: #retainedInZedOpt,
+  zed_static_proof: "Cost-guided RVSDG inlining + R7-01 mix specialization with zero-duplication",
+  requires_phases: [#functionAttrs],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `ArgPromotion` (`argpromotion`, LLVM-only).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#argPromotion`.
+e_arg_promotion() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #argPromotion,
+  origin: #llvm,
+  phase: #inlineAndSpecialize,
+  llvm_name: "argpromotion",
+  gcc_name: "",
+  classical_cost: #oN2,
+  zed_cost: #o1,
+  disposition: #eliminatedByConstruction,
+  zed_static_proof: "Immutable value-passing ABI + Perceus borrow inference remove pointer args",
+  requires_phases: [#functionAttrs],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `GccIpaSra` (`ipa-sra`, GCC-only).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#gccIpaSra`.
+e_gcc_ipa_sra() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #gccIpaSra,
+  origin: #gcc,
+  phase: #inlineAndSpecialize,
+  llvm_name: "",
+  gcc_name: "ipa-sra",
+  classical_cost: #oN2,
+  zed_cost: #o1,
+  disposition: #eliminatedByConstruction,
+  zed_static_proof: "Unboxed RVSDG record values + Perceus borrows eliminate aggregate pointer SRA",
+  requires_phases: [#functionAttrs],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `TailCallElimContify` (`tailcallelim` | `tailc/sibcall`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#tailCallElimContify`.
+e_tail_call_elim_contify() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #tailCallElimContify,
+  origin: #shared,
+  phase: #inlineAndSpecialize,
+  llvm_name: "tailcallelim",
+  gcc_name: "tailc/sibcall",
+  classical_cost: #oN,
+  zed_cost: #oN,
+  disposition: #retainedInZedOpt,
+  zed_static_proof: "Value-Hole TRMC + zero-frame return_call lowering on pure recursive regions",
+  requires_phases: [#cfgSimplify],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `DevirtualizeDefunc` (`wholeprogramdevirt` | `ipa-devirt`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#devirtualizeDefunc`.
+e_devirtualize_defunc() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #devirtualizeDefunc,
+  origin: #shared,
+  phase: #inlineAndSpecialize,
+  llvm_name: "wholeprogramdevirt",
+  gcc_name: "ipa-devirt",
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  disposition: #retainedInZedOpt,
+  zed_static_proof: "Finite closure-family defunctionalization into direct Gamma tag dispatch",
+  requires_phases: [#functionAttrs],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `SpeculativeExecution` (`speculative-execution` | `cprop-spec`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#speculativeExecution`.
+e_speculative_execution() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #speculativeExecution,
+  origin: #shared,
+  phase: #inlineAndSpecialize,
+  llvm_name: "speculative-execution",
+  gcc_name: "cprop-spec",
+  classical_cost: #oNLogN,
+  zed_cost: #o1,
+  disposition: #simplifiedToLinearProof,
+  zed_static_proof: "Static absence of #divByZero/#outOfBounds failure atoms certifies trap-free hoist",
+  requires_phases: [#functionAttrs],
+  invalidates_or_conflicts: [#ifConversion],
+  debug_safe: false,
+  cryptosafe_safe: false,
+);

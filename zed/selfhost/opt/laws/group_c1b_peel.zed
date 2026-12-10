@@ -1,0 +1,171 @@
+//! Generator peel helpers for Law 14 (`GenUnfoldingPeel`): splits the first element off a constant
+//! `#rangeMake` or a literal `#arrayMake`/`#seqMake`.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_c1b.rs (`peel_range_make` and `peel_literal_seq`) 1-to-1 in pure
+//! `SyntaxMode::DotAssign` Zed directly over live `ZirModule`.
+//!
+//! ## Invariants
+//! - A range peel requires `lo`, `hi`, and `lo + 1` to fit in `i64` and emits a Farkas `LinearWitness` that
+//!   the batch accepts before any node is emitted.
+//! - A literal peel requires at least two elements and an atom-free, pure head.
+
+import opt.laws.guards.{value_non_atom_pure};
+
+import opt.laws.index.{ModuleIndex, idx_const_of};
+
+import opt.laws.index_batch.{RewriteBatch, batch_can_accept_linear, batch_resolve};
+
+import opt.laws.index_emit.{batch_emit_const, batch_emit_prim};
+
+import opt.laws.linear.{prove_in_half_open_range};
+
+import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
+
+import span.types.{Span};
+
+import verify.cert.{OptLinearWitness};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Outcome of peeling the first element off a generator collection.
+///
+/// ## Fields
+/// - [m]: Updated `ZirModule`.
+/// - [b]: Updated `RewriteBatch`.
+/// - [ok]: `true` when the peel succeeded.
+/// - [first]: Resolved first-element `ValueId`.
+/// - [rest]: Residual collection `ValueId`.
+/// - [linear]: Optional Farkas `OptLinearWitness` for a range peel.
+struct PeelOut { m: ZirModule, b: RewriteBatch, ok: bool, first: int, rest: int, linear: OptLinearWitness }
+
+/// Builds a failed [PeelOut] keeping [m] and [b] unchanged.
+///
+/// ## Params
+/// - [m]: `ZirModule` to carry through.
+/// - [b]: `RewriteBatch` to carry through.
+///
+/// ## Returns
+/// [PeelOut] with `ok == false`.
+peel_fail(m: ZirModule, b: RewriteBatch) -> PeelOut = PeelOut(
+  m:,
+  b:,
+  ok: false,
+  first: -1,
+  rest: -1,
+  linear: #none,
+);
+
+/// Returns the `EdgeFact` of the first output of [nid], or `edge_fact_unknown()`.
+local first_out_fact(m: ZirModule, nid: int) -> EdgeFact = edge_fact_of(
+  m,
+  get_int(node_outputs_arr(m, nid), 0, -1),
+);
+
+/// Peels `lo` from a constant-endpoint `#rangeMake(lo, hi)`, emitting `#rangeMake(lo + 1, hi)`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId`.
+/// - [coll_nid]: `#rangeMake` `NodeId`.
+/// - [inclusive]: `true` for `lo..=hi`.
+/// - [span]: Emission `Span`.
+///
+/// ## Returns
+/// [PeelOut] carrying the Farkas witness for `lo <= lo < hi_excl`.
+peel_range_make(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  coll_nid: int,
+  inclusive: bool,
+  span: Span,
+) -> PeelOut {
+  r_in = node_inputs_arr(m, coll_nid);
+  if r_in.len != 2 { peel_fail(m, batch) } else {
+    match (idx_const_of(idx, m, get_int(r_in, 0, -1)), idx_const_of(idx, m, get_int(r_in, 1, -1))) {
+      (#some(#int(lo)), #some(#int(hi))) -> {
+        i64_min = -9223372036854775807 - 1;
+        i64_max = 9223372036854775807;
+        ints_ok = lo >= i64_min && lo < i64_max && hi >= i64_min && hi <= i64_max;
+        hi_excl = if inclusive then hi + 1 else hi;
+        lin_opt = if ints_ok then prove_in_half_open_range(lo, lo, hi_excl) else #none;
+        match lin_opt {
+          #none -> peel_fail(m, batch),
+          #some(lw) -> if !batch_can_accept_linear(batch, lw) { peel_fail(m, batch) } else {
+            int_f = edge_fact_typed(#int);
+            (m1, b1, _, lo1) = batch_emit_const(m, batch, rid, anchor, #int(lo + 1), int_f, span);
+            coll_fact = first_out_fact(m1, coll_nid);
+            hi_v = batch_resolve(b1, get_int(r_in, 1, -1));
+            (m2, b2, _, rest) = batch_emit_prim(
+              m1,
+              b1,
+              rid,
+              anchor,
+              #rangeMake(inclusive),
+              [lo1, hi_v],
+              coll_fact,
+              span,
+            );
+            PeelOut(
+              m: m2,
+              b: b2,
+              ok: true,
+              first: batch_resolve(b2, get_int(r_in, 0, -1)),
+              rest:,
+              linear: #some(lw),
+            )
+          },
+        }
+      },
+      _ -> peel_fail(m, batch),
+    }
+  }
+}
+
+/// Peels the head of a literal `#arrayMake`/`#seqMake` with at least two elements.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId`.
+/// - [coll_nid]: Literal producer `NodeId`.
+/// - [op]: Live `PrimOp` (`#arrayMake` or `#seqMake`).
+/// - [span]: Emission `Span`.
+///
+/// ## Returns
+/// [PeelOut] without a linear witness.
+peel_literal_seq(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  coll_nid: int,
+  op: PrimOp,
+  span: Span,
+) -> PeelOut {
+  elems = node_inputs_arr(m, coll_nid);
+  if elems.len < 2 || !value_non_atom_pure(m, idx, get_int(elems, 0, -1)) { peel_fail(m, batch) } else {
+    rest_vals = loop i {
+      initial .acc: [int] = [];
+      while i + 1 < elems.len;
+      acc' = acc.push(batch_resolve(batch, get_int(elems, i + 1, -1)));
+    }.acc;
+    coll_fact = first_out_fact(m, coll_nid);
+    (m1, b1, _, rest) = batch_emit_prim(m, batch, rid, anchor, op, rest_vals, coll_fact, span);
+    PeelOut(m: m1, b: b1, ok: true, first: batch_resolve(b1, get_int(elems, 0, -1)), rest:, linear: #none)
+  }
+}

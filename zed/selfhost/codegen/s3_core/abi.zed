@@ -1,0 +1,446 @@
+//! Shared ABI, `AtomTable`, `ValRepr`, `SsaVal`, and `OptLevel` boundary types for Shard 3.
+
+import ds.id.{u32_max};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import zir.bytes.{int_to_le_bytes};
+
+/// Reserved internal `AtomPayload` tag for exact rational values (`u32::MAX - 1`).
+INTERNAL_RAT_TAG = 4294967294;
+
+/// Reserved internal `AtomPayload` tag for raw byte buffers (`u32::MAX - 2`).
+INTERNAL_BYTES_TAG = 4294967293;
+
+/// Reserved internal `AtomPayload` tag for multi-element atom payloads (`u32::MAX - 3`).
+INTERNAL_MULTI_PAYLOAD_TAG = 4294967292;
+
+/// Reserved internal sentinel atom tag for `IntervalSet` allocation (`u32::MAX - 4`).
+INTERNAL_INTERVAL_SET_TAG = 4294967291;
+
+/// Bit flag ORed into C-ABI primitive opcodes for IEEE-754 `f32` rounding (`1 << 8`).
+F32_OP_FLAG = 256;
+
+/// Backend optimization level mirroring `zed_codegen::OptLevel`.
+///
+/// ## Variants
+/// - [#fast]: Fast edit-compile-run lowering (`opt_level = none`).
+/// - [#speed]: Full optimization lowering (`opt_level = speed`).
+type OptLevel = #fast | #speed;
+
+/// Native SSA register representation selected for one ZIR value edge.
+///
+/// ## Variants
+/// - [#unboxedUnit]: Zero-register unit value `()`.
+/// - [#unboxedBool]: Single `I8` (`0` or `1`) boolean register.
+/// - [#unboxedI64]: Single signed `I64` integer register.
+/// - [#unboxedF32]: Single canonical-NaN `F32` float register.
+/// - [#unboxedF64]: Single canonical-NaN `F64` float register.
+/// - [#unboxedAtom]: Single `I64` bare atom ID register.
+/// - [#boxedWord]: Two `I64` registers `(tag, payload)` matching 16-byte `Word`.
+type ValRepr = #unboxedUnit
+  | #unboxedBool
+  | #unboxedI64
+  | #unboxedF32
+  | #unboxedF64
+  | #unboxedAtom
+  | #boxedWord;
+
+/// SSA register value corresponding to one ZIR `ValueId` in pure-Zed SSA IR.
+///
+/// ## Variants
+/// - [#unit]: Zero-register unit value.
+/// - [#boolReg]: `I8` boolean register index.
+/// - [#i64Reg]: Signed `I64` register index.
+/// - [#f32Reg]: Canonical-NaN `F32` register index.
+/// - [#f64Reg]: Canonical-NaN `F64` register index.
+/// - [#atomReg]: Bare `I64` atom ID register index.
+/// - [#wordReg]: Pair `(tag_reg, payload_reg)` matching 16-byte `Word`.
+type SsaVal = #unit
+  | #boolReg(int)
+  | #i64Reg(int)
+  | #f32Reg(int)
+  | #f64Reg(int)
+  | #atomReg(int)
+  | #wordReg(int, int);
+
+/// Returns the [ValRepr] corresponding to [sv].
+///
+/// ## Params
+/// - [sv]: SSA value to classify.
+///
+/// ## Returns
+/// Matching [ValRepr].
+ssa_val_repr(sv: SsaVal) -> ValRepr = match sv {
+  #unit -> #unboxedUnit,
+  #boolReg(_) -> #unboxedBool,
+  #i64Reg(_) -> #unboxedI64,
+  #f32Reg(_) -> #unboxedF32,
+  #f64Reg(_) -> #unboxedF64,
+  #atomReg(_) -> #unboxedAtom,
+  #wordReg(_, _) -> #boxedWord,
+};
+
+/// Returns the underlying SSA register handles (`0`, `1`, or `2`) of [sv].
+///
+/// ## Params
+/// - [sv]: SSA value to flatten.
+///
+/// ## Returns
+/// Flat `[int]` register handle list.
+ssa_val_regs(sv: SsaVal) -> [int] = match sv {
+  #unit -> [],
+  #boolReg(v) -> [v],
+  #i64Reg(v) -> [v],
+  #f32Reg(v) -> [v],
+  #f64Reg(v) -> [v],
+  #atomReg(v) -> [v],
+  #wordReg(t, p) -> [t, p],
+};
+
+/// Returns the number of SSA registers (`0`, `1`, or `2`) required for [r].
+///
+/// ## Params
+/// - [r]: Value representation class.
+///
+/// ## Returns
+/// Register arity in `0..=2`.
+val_repr_reg_count(r: ValRepr) -> int = match r { #unboxedUnit -> 0, #boxedWord -> 2, _ -> 1 };
+
+/// Reconstructs an [SsaVal] of representation [repr] from `regs[pos..]`.
+///
+/// ## Params
+/// - [repr]: Expected value representation.
+/// - [regs]: Flat register slice.
+/// - [pos]: Starting offset in [regs].
+///
+/// ## Returns
+/// `#ok((ssa_val, next_pos))` or `#err(msg)` if [regs] is too short.
+ssa_val_from_regs(repr: ValRepr, regs: [int], pos: int) -> #ok((SsaVal, int))
+  | #err(Utf8String) = match repr {
+  #unboxedUnit -> #ok((#unit, pos)),
+  #boxedWord -> if pos + 1 < regs.len {
+    t = regs[pos] else #outOfBounds -> 0;
+    p = regs[pos + 1] else #outOfBounds -> 0;
+    #ok((#wordReg(t, p), pos + 2))
+  } else { #err("missing SSA value in unpack") },
+  _ -> if pos < regs.len {
+    v = regs[pos] else #outOfBounds -> 0;
+    sv = match repr {
+      #unboxedBool -> #boolReg(v),
+      #unboxedI64 -> #i64Reg(v),
+      #unboxedF32 -> #f32Reg(v),
+      #unboxedF64 -> #f64Reg(v),
+      #unboxedAtom -> #atomReg(v),
+    };
+    #ok((sv, pos + 1))
+  } else { #err("missing SSA value in unpack") },
+};
+
+/// Built-in failure and structural tag atom table mirroring `zed_codegen::AtomTable`.
+///
+/// ## Fields
+/// - [div_by_zero]: Atom ID for `#divByZero`.
+/// - [int_overflow]: Atom ID for `#intOverflow`.
+/// - [out_of_bounds]: Atom ID for `#outOfBounds`.
+/// - [invalid]: Atom ID for `#invalid`.
+/// - [stack_overflow]: Atom ID for `#stackOverflow`.
+/// - [type_mismatch]: Atom ID for `#typeMismatch`.
+/// - [arity_mismatch]: Atom ID for `#arityMismatch`.
+/// - [alloc_failed]: Atom ID for `#allocFailed`.
+/// - [errs]: Atom ID for `#errs`.
+/// - [stderr_port]: Atom ID for `#stderr`.
+/// - [not_found]: Atom ID for `#notFound`.
+/// - [empty]: Atom ID for `#empty`.
+/// - [invalid_utf8]: Atom ID for `#invalidUtf8`.
+/// - [timeout]: Atom ID for `#timeout`.
+/// - [permission_denied]: Atom ID for `#permissionDenied`.
+/// - [io_error]: Atom ID for `#ioError`.
+/// - [replay_mismatch]: Atom ID for `#replayMismatch`.
+/// - [invalid_limit]: Atom ID for `#invalidLimit`.
+/// - [stdout_port]: Atom ID for `#stdout`.
+/// - [stdin_port]: Atom ID for `#stdin`.
+/// - [stdio_port]: Atom ID for `#stdio`.
+/// - [clock_port]: Atom ID for `#clock`.
+/// - [assert_empty]: Atom ID for `#assertEmpty`.
+/// - [none]: Atom ID for `#none`.
+/// - [left]: Atom ID for `#left`.
+/// - [right]: Atom ID for `#right`.
+/// - [removed]: Atom ID for `#removed`.
+/// - [changed]: Atom ID for `#changed`.
+/// - [added]: Atom ID for `#added`.
+/// - [collision]: Atom ID for `#collision`.
+/// - [boundary]: Atom ID for `#boundary`.
+/// - [fuel_exhausted]: Atom ID for `#fuelExhausted`.
+/// - [bad_encoding]: Atom ID for `#badEncoding`.
+/// - [not_finite]: Atom ID for `#notFinite`.
+struct AtomTable {
+  div_by_zero: int,
+  int_overflow: int,
+  out_of_bounds: int,
+  invalid: int,
+  stack_overflow: int,
+  type_mismatch: int,
+  arity_mismatch: int,
+  alloc_failed: int,
+  errs: int,
+  stderr_port: int,
+  not_found: int,
+  empty: int,
+  invalid_utf8: int,
+  timeout: int,
+  permission_denied: int,
+  io_error: int,
+  replay_mismatch: int,
+  invalid_limit: int,
+  stdout_port: int,
+  stdin_port: int,
+  stdio_port: int,
+  clock_port: int,
+  assert_empty: int,
+  none: int,
+  left: int,
+  right: int,
+  removed: int,
+  changed: int,
+  added: int,
+  collision: int,
+  boundary: int,
+  fuel_exhausted: int,
+  bad_encoding: int,
+  not_finite: int,
+}
+
+/// Returns the default [AtomTable] matching Rust `AtomTable::default()`.
+///
+/// ## Returns
+/// Default [AtomTable] populated from `zed_rt::builtin_atom` constants.
+atom_table_default() -> AtomTable {
+  umax = u32_max();
+  AtomTable(
+    div_by_zero: 1,
+    int_overflow: 2,
+    out_of_bounds: 3,
+    invalid: 6,
+    stack_overflow: 5,
+    type_mismatch: 6,
+    arity_mismatch: 9,
+    alloc_failed: 7,
+    errs: 6,
+    stderr_port: umax,
+    not_found: 4,
+    empty: 16,
+    invalid_utf8: 8,
+    timeout: 10,
+    permission_denied: 11,
+    io_error: 12,
+    replay_mismatch: 13,
+    invalid_limit: 14,
+    stdout_port: umax,
+    stdin_port: umax,
+    stdio_port: umax,
+    clock_port: umax,
+    assert_empty: 23,
+    none: 24,
+    left: 25,
+    right: 26,
+    removed: 27,
+    changed: 28,
+    added: 29,
+    collision: 30,
+    boundary: 31,
+    fuel_exhausted: 32,
+    bad_encoding: 33,
+    not_finite: 36,
+  )
+}
+
+/// Canonical ordered list of the 34 built-in atom names interned by `AtomTable::from_interner`.
+///
+/// ## Returns
+/// 34-element array of atom spellings in exact Rust interning order.
+local atom_table_names() -> [Utf8String] = [
+  "divByZero",
+  "intOverflow",
+  "outOfBounds",
+  "invalid",
+  "stackOverflow",
+  "typeMismatch",
+  "arityMismatch",
+  "allocFailed",
+  "errs",
+  "stderr",
+  "notFound",
+  "empty",
+  "invalidUtf8",
+  "timeout",
+  "permissionDenied",
+  "ioError",
+  "replayMismatch",
+  "invalidLimit",
+  "stdout",
+  "stdin",
+  "stdio",
+  "clock",
+  "assertEmpty",
+  "none",
+  "left",
+  "right",
+  "removed",
+  "changed",
+  "added",
+  "collision",
+  "boundary",
+  "fuelExhausted",
+  "badEncoding",
+  "notFinite",
+];
+
+/// Builds an [AtomTable] from a 34-element raw symbol ID array.
+///
+/// ## Params
+/// - [ids]: Raw `SymId` values aligned with [atom_table_names].
+///
+/// ## Returns
+/// Populated [AtomTable].
+local atom_table_from_ids(ids: [int]) -> AtomTable {
+  g = (i: int) -> ids[i] else #outOfBounds -> 0;
+  AtomTable(
+    div_by_zero: g(0),
+    int_overflow: g(1),
+    out_of_bounds: g(2),
+    invalid: g(3),
+    stack_overflow: g(4),
+    type_mismatch: g(5),
+    arity_mismatch: g(6),
+    alloc_failed: g(7),
+    errs: g(8),
+    stderr_port: g(9),
+    not_found: g(10),
+    empty: g(11),
+    invalid_utf8: g(12),
+    timeout: g(13),
+    permission_denied: g(14),
+    io_error: g(15),
+    replay_mismatch: g(16),
+    invalid_limit: g(17),
+    stdout_port: g(18),
+    stdin_port: g(19),
+    stdio_port: g(20),
+    clock_port: g(21),
+    assert_empty: g(22),
+    none: g(23),
+    left: g(24),
+    right: g(25),
+    removed: g(26),
+    changed: g(27),
+    added: g(28),
+    collision: g(29),
+    boundary: g(30),
+    fuel_exhausted: g(31),
+    bad_encoding: g(32),
+    not_finite: g(33),
+  )
+}
+
+/// Interns all 34 built-in failure and structural atoms into [it], mirroring `AtomTable::from_interner`.
+///
+/// ## Params
+/// - [it]: Symbol interner to extend.
+///
+/// ## Returns
+/// Pair `(updated_interner, atom_table)`.
+atom_table_from_interner(it: StringInterner) -> (StringInterner, AtomTable) {
+  names = atom_table_names();
+  res = loop i {
+    initial .cur = it;
+    initial .ids: [int] = [];
+    while i < names.len;
+    pair = interner_intern(cur, names[i] else #outOfBounds -> "");
+    (next_it, sym) = pair;
+    cur' = next_it;
+    ids' = ids.push(sym.raw);
+  };
+  (res.cur, atom_table_from_ids(res.ids))
+}
+
+/// Serializes [t] into its exact 136-byte little-endian layout matching `AtomTable::to_le_bytes`.
+///
+/// ## Params
+/// - [t]: Atom table to serialize.
+///
+/// ## Returns
+/// 136-byte `[int]` array (`0..=255`).
+atom_table_to_le_bytes(t: AtomTable) -> [int] {
+  fields = [
+    t.div_by_zero,
+    t.int_overflow,
+    t.out_of_bounds,
+    t.invalid,
+    t.stack_overflow,
+    t.type_mismatch,
+    t.arity_mismatch,
+    t.alloc_failed,
+    t.errs,
+    t.stderr_port,
+    t.not_found,
+    t.empty,
+    t.invalid_utf8,
+    t.timeout,
+    t.permission_denied,
+    t.io_error,
+    t.replay_mismatch,
+    t.invalid_limit,
+    t.stdout_port,
+    t.stdin_port,
+    t.stdio_port,
+    t.clock_port,
+    t.assert_empty,
+    t.none,
+    t.left,
+    t.right,
+    t.removed,
+    t.changed,
+    t.added,
+    t.collision,
+    t.boundary,
+    t.fuel_exhausted,
+    t.bad_encoding,
+    t.not_finite,
+  ];
+  loop i {
+    initial .out: [int] = [];
+    while i < fields.len;
+    bs = int_to_le_bytes(fields[i] else #outOfBounds -> 0, 4);
+    b0 = bs[0] else #outOfBounds -> 0;
+    b1 = bs[1] else #outOfBounds -> 0;
+    b2 = bs[2] else #outOfBounds -> 0;
+    b3 = bs[3] else #outOfBounds -> 0;
+    out' = out.push(b0).push(b1).push(b2).push(b3);
+  }.out
+}
+
+/// Pinned constant byte pool mirroring `zed_codegen::ConstBlobPool`.
+///
+/// ## Fields
+/// - [blobs]: Stored byte buffers indexed by blob handle.
+struct ConstBlobPool { blobs: [[int]] }
+
+/// Creates an empty [ConstBlobPool].
+///
+/// ## Returns
+/// Empty [ConstBlobPool].
+const_blob_pool_new() -> ConstBlobPool = ConstBlobPool(blobs: []);
+
+/// Appends [data] to [pool] and returns `(updated_pool, blob_id)`.
+///
+/// ## Params
+/// - [pool]: Constant blob pool.
+/// - [data]: Byte buffer (`0..=255`).
+///
+/// ## Returns
+/// Pair `(updated_pool, blob_id)`.
+const_blob_pool_push(pool: ConstBlobPool, data: [int]) -> (ConstBlobPool, int) {
+  id = pool.blobs.len;
+  (ConstBlobPool(blobs: pool.blobs.push(data)), id)
+}

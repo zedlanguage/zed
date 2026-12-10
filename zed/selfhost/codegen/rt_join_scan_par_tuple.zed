@@ -1,0 +1,110 @@
+//! Pure-Zed Blelloch affine (`a * x + b`) and 2x2 tuple-matrix parallel prefix scans.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_join_scan_par_tuple.rs
+
+import rt.word_atoms.{mask_u64, u64_bits_to_i64};
+
+/// Wraps [x] to signed 64-bit two's-complement integer.
+///
+/// ## Params
+/// - [x]: Arbitrary integer.
+///
+/// ## Returns
+/// Signed 64-bit integer.
+local wrap64(x: int) -> int = u64_bits_to_i64(mask_u64(x));
+
+/// Composes two linear-recurrence affine maps `(a2, b2) o (a1, b1) = (a2 * a1, a2 * b1 + b2)`.
+///
+/// ## Params
+/// - [f1]: Inner affine map `(a1, b1)`.
+/// - [f2]: Outer affine map `(a2, b2)`.
+///
+/// ## Returns
+/// Composed `(a, b)` affine map.
+affine_compose(f1: (int, int), f2: (int, int)) -> (int, int) {
+  (a1, b1) = f1;
+  (a2, b2) = f2;
+  (wrap64(a2 * a1), wrap64(wrap64(a2 * b1) + b2))
+}
+
+/// Evaluates an associative affine linear recurrence scan `s_{i+1} = a_i * s_i + b_i` in `O(n)`.
+///
+/// ## Params
+/// - [init]: Initial scalar state `s_0`.
+/// - [coeffs]: Sequence of `(a_i, b_i)` affine pairs.
+/// - [inclusive]: `true` for `[s_1, ..., s_n]`, `false` for `[s_0, ..., s_{n-1}]`.
+///
+/// ## Returns
+/// Prefix scan outputs `[int]`.
+blelloch_affine_add_mul(init: int, coeffs: [(int, int)], inclusive: bool) -> [int] {
+  loop i {
+    initial .cur = init;
+    initial .out: [int] = [];
+    while i < coeffs.len;
+    ab = coeffs[i] else #outOfBounds -> (1, 0);
+    (a, b) = ab;
+    nxt = wrap64(wrap64(a * cur) + b);
+    out' = out.push(if inclusive then nxt else cur);
+    cur' = nxt;
+  }.out
+}
+
+/// 2x2 integer matrix `[m00, m01; m10, m11]` for 2-element tuple linear recurrence scans.
+///
+/// ## Fields
+/// - [m00]: Top-left entry.
+/// - [m01]: Top-right entry.
+/// - [m10]: Bottom-left entry.
+/// - [m11]: Bottom-right entry.
+struct Mat2 { m00: int, m01: int, m10: int, m11: int }
+
+/// Multiplies two 2x2 matrices `b * a` with exact 64-bit wrapping arithmetic.
+///
+/// ## Params
+/// - [b]: Left 2x2 matrix.
+/// - [a]: Right 2x2 matrix.
+///
+/// ## Returns
+/// Matrix product [Mat2].
+mat2_mul(b: Mat2, a: Mat2) -> Mat2 = Mat2(
+  m00: wrap64(wrap64(b.m00 * a.m00) + wrap64(b.m01 * a.m10)),
+  m01: wrap64(wrap64(b.m00 * a.m01) + wrap64(b.m01 * a.m11)),
+  m10: wrap64(wrap64(b.m10 * a.m00) + wrap64(b.m11 * a.m10)),
+  m11: wrap64(wrap64(b.m10 * a.m01) + wrap64(b.m11 * a.m11)),
+);
+
+/// Applies 2x2 matrix [m] to 2-vector `(x, y)`.
+///
+/// ## Params
+/// - [m]: Transformation matrix.
+/// - [v]: 2-vector `(x, y)`.
+///
+/// ## Returns
+/// Transformed pair `(x', y')`.
+mat2_apply(m: Mat2, v: (int, int)) -> (int, int) {
+  (x, y) = v;
+  (wrap64(wrap64(m.m00 * x) + wrap64(m.m01 * y)), wrap64(wrap64(m.m10 * x) + wrap64(m.m11 * y)))
+}
+
+/// Runs a 2-tuple linear-recurrence matrix prefix scan over [mats] from initial state [init].
+///
+/// ## Params
+/// - [init]: Initial 2-tuple `(x0, y0)`.
+/// - [mats]: Sequence of 2x2 step matrices.
+/// - [inclusive]: `true` for inclusive scan, `false` for exclusive scan.
+///
+/// ## Returns
+/// Scanned `[(int, int)]` pairs.
+blelloch_tuple_matrix_scan(init: (int, int), mats: [Mat2], inclusive: bool) -> [(int, int)] {
+  id = Mat2(m00: 1, m01: 0, m10: 0, m11: 1);
+  loop i {
+    initial .acc_m = id;
+    initial .out: [(int, int)] = [];
+    while i < mats.len;
+    m = mats[i] else #outOfBounds -> id;
+    next_m = mat2_mul(m, acc_m);
+    val = mat2_apply(if inclusive then next_m else acc_m, init);
+    out' = out.push(val);
+    acc_m' = next_m;
+  }.out
+}

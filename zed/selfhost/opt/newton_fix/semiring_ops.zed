@@ -1,0 +1,389 @@
+//! Unified `IdempotentSemiring` and `SelectiveSuperiorSemiring` dispatch plus Perceus-unique `SemiVal` array
+//! helpers.
+//!
+//! Mirrors: crates/zed-opt/src/newton_fix/semiring.rs (trait dispatch surface: `zero`, `one`, `add`, `mul`,
+//! `star`, `is_zero`, `leq`, `tropical_signed_i128`, `from_tropical_signed_i128`, `cmp_better`) over
+//! `SemiringKind` and `SemiVal`.
+//!
+//! ## Invariants
+//! - Every `SemiVal` array read uses an explicit `#outOfBounds` handler (never a wildcard handler) so
+//!   tagged-union variants are never accidentally intercepted.
+//! - Every `SemiVal` array write ([set_semi]) uses a typed empty fallback so Perceus maintains `RC=1` linear
+//!   ownership on hot solver paths.
+
+import opt.newton_fix.semiring.{
+  BoolSemiring,
+  OptSemiVal,
+  OptSignedI128,
+  SemiOrdering,
+  SemiVal,
+  SemiringKind,
+  SignedI128Val,
+  bool_semi_cmp_better,
+  tropical_u64_add,
+  tropical_u64_cmp_better,
+  tropical_u64_mul,
+  tropical_u64_to_semi,
+  u64_max,
+  u64_max_bits,
+  u64_min,
+};
+
+import opt.newton_fix.semiring_ext.{
+  MinMaxBottleneck,
+  min_max_cmp_better,
+  trop128_semi_add,
+  trop128_semi_eq,
+  trop128_semi_mul,
+  trop128_semi_star,
+  tropical_i64_add,
+  tropical_i64_from_signed_i128,
+  tropical_i64_mul,
+  tropical_i64_star,
+  tropical_i64_to_semi,
+  tropical_i64_to_signed_i128,
+  tropical_weighted_add,
+  tropical_weighted_cmp_better,
+  tropical_weighted_mul,
+  tropical_weighted_to_semi,
+};
+
+/// Returns the additive identity (`0`, bottom element under `⊑`) for [kind].
+///
+/// ## Params
+/// - [kind]: Target `SemiringKind`.
+///
+/// ## Returns
+/// Canonical zero `SemiVal` for [kind].
+semi_zero(kind: SemiringKind) -> SemiVal = match kind {
+  #boolSemi -> #boolSemi(false),
+  #tropicalU64 -> #tropU64Inf,
+  #tropicalI64 -> #tropI64Inf,
+  #minMaxBottleneck -> #minMax(0),
+  #tropicalWeighted -> #tropWInf,
+  #bitsetSemi -> #bitset(0),
+  #trop128 -> #trop128Inf,
+};
+
+/// Returns the multiplicative identity (`1`) for [kind].
+///
+/// ## Params
+/// - [kind]: Target `SemiringKind`.
+///
+/// ## Returns
+/// Canonical unit `SemiVal` for [kind].
+semi_one(kind: SemiringKind) -> SemiVal = match kind {
+  #boolSemi -> #boolSemi(true),
+  #tropicalU64 -> #tropU64Fin(0),
+  #tropicalI64 -> #tropI64Fin(0),
+  #minMaxBottleneck -> #minMax(u64_max_bits()),
+  #tropicalWeighted -> #tropWFin(0, 0),
+  #bitsetSemi -> #bitset(u64_max_bits()),
+  #trop128 -> #trop128Fin(0),
+};
+
+/// Computes semiring addition `a ⊕ b` for matching `SemiVal` operands.
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Sum `a ⊕ b` in the common semiring.
+semi_add(a: SemiVal, b: SemiVal) -> SemiVal = match (a, b) {
+  (#boolSemi(x), #boolSemi(y)) -> #boolSemi(x || y),
+  (#tropU64Inf, y) -> y,
+  (x, #tropU64Inf) -> x,
+  (#tropU64Fin(x), #tropU64Fin(y)) -> tropical_u64_to_semi(tropical_u64_add(#tu64Fin(x), #tu64Fin(y))),
+  (#tropI64Overflow, _) -> #tropI64Overflow,
+  (_, #tropI64Overflow) -> #tropI64Overflow,
+  (#tropI64NegInf, _) -> #tropI64NegInf,
+  (_, #tropI64NegInf) -> #tropI64NegInf,
+  (#tropI64Inf, y) -> y,
+  (x, #tropI64Inf) -> x,
+  (#tropI64Fin(x), #tropI64Fin(y)) -> tropical_i64_to_semi(tropical_i64_add(#ti64Fin(x), #ti64Fin(y))),
+  (#minMax(x), #minMax(y)) -> #minMax(u64_max(x, y)),
+  (#tropWInf, y) -> y,
+  (x, #tropWInf) -> x,
+  (#tropWFin(c1, w1), #tropWFin(c2, w2)) -> tropical_weighted_to_semi(
+    tropical_weighted_add(#twFin(c1, w1), #twFin(c2, w2)),
+  ),
+  (#bitset(x), #bitset(y)) -> #bitset(bitAnd(bitOr(x, y), u64_max_bits())),
+  (#trop128Overflow, _) -> #trop128Overflow,
+  (_, #trop128Overflow) -> #trop128Overflow,
+  (#trop128NegInf, _) -> #trop128NegInf,
+  (_, #trop128NegInf) -> #trop128NegInf,
+  (#trop128Inf, y) -> y,
+  (x, #trop128Inf) -> x,
+  (#trop128Fin(x), #trop128Fin(y)) -> trop128_semi_add(#trop128Fin(x), #trop128Fin(y)),
+  _ -> a,
+};
+
+/// Computes semiring multiplication `a ⊗ b` for matching `SemiVal` operands.
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Product `a ⊗ b` in the common semiring.
+semi_mul(a: SemiVal, b: SemiVal) -> SemiVal = match (a, b) {
+  (#boolSemi(x), #boolSemi(y)) -> #boolSemi(x && y),
+  (#tropU64Inf, _) -> #tropU64Inf,
+  (_, #tropU64Inf) -> #tropU64Inf,
+  (#tropU64Fin(x), #tropU64Fin(y)) -> tropical_u64_to_semi(tropical_u64_mul(#tu64Fin(x), #tu64Fin(y))),
+  (#tropI64Inf, _) -> #tropI64Inf,
+  (_, #tropI64Inf) -> #tropI64Inf,
+  (#tropI64Overflow, _) -> #tropI64Overflow,
+  (_, #tropI64Overflow) -> #tropI64Overflow,
+  (#tropI64NegInf, _) -> #tropI64NegInf,
+  (_, #tropI64NegInf) -> #tropI64NegInf,
+  (#tropI64Fin(x), #tropI64Fin(y)) -> tropical_i64_to_semi(tropical_i64_mul(#ti64Fin(x), #ti64Fin(y))),
+  (#minMax(x), #minMax(y)) -> #minMax(u64_min(x, y)),
+  (#tropWInf, _) -> #tropWInf,
+  (_, #tropWInf) -> #tropWInf,
+  (#tropWFin(c1, w1), #tropWFin(c2, w2)) -> tropical_weighted_to_semi(
+    tropical_weighted_mul(#twFin(c1, w1), #twFin(c2, w2)),
+  ),
+  (#bitset(x), #bitset(y)) -> #bitset(bitAnd(bitAnd(x, y), u64_max_bits())),
+  (#trop128Inf, _) -> #trop128Inf,
+  (_, #trop128Inf) -> #trop128Inf,
+  (#trop128Overflow, _) -> #trop128Overflow,
+  (_, #trop128Overflow) -> #trop128Overflow,
+  (#trop128NegInf, _) -> #trop128NegInf,
+  (_, #trop128NegInf) -> #trop128NegInf,
+  (#trop128Fin(x), #trop128Fin(y)) -> trop128_semi_mul(#trop128Fin(x), #trop128Fin(y)),
+  _ -> a,
+};
+
+/// Computes Kleene star closure `a* = 1 ⊕ a ⊕ a^2 ⊕ ...` for [a].
+///
+/// ## Params
+/// - [a]: Input `SemiVal`.
+///
+/// ## Returns
+/// Exact Kleene closure `a*`.
+semi_star(a: SemiVal) -> SemiVal = match a {
+  #boolSemi(_) -> #boolSemi(true),
+  #tropU64Fin(_) -> #tropU64Fin(0),
+  #tropU64Inf -> #tropU64Fin(0),
+  #tropI64NegInf -> tropical_i64_to_semi(tropical_i64_star(#ti64NegInf)),
+  #tropI64Fin(w) -> tropical_i64_to_semi(tropical_i64_star(#ti64Fin(w))),
+  #tropI64Overflow -> tropical_i64_to_semi(tropical_i64_star(#overflow)),
+  #tropI64Inf -> tropical_i64_to_semi(tropical_i64_star(#ti64Inf)),
+  #minMax(_) -> #minMax(u64_max_bits()),
+  #tropWFin(_, _) -> #tropWFin(0, 0),
+  #tropWInf -> #tropWFin(0, 0),
+  #bitset(_) -> #bitset(u64_max_bits()),
+  #trop128NegInf -> trop128_semi_star(#trop128NegInf),
+  #trop128Fin(w) -> trop128_semi_star(#trop128Fin(w)),
+  #trop128Overflow -> trop128_semi_star(#trop128Overflow),
+  #trop128Inf -> trop128_semi_star(#trop128Inf),
+};
+
+/// Tests exact structural equality of two `SemiVal` elements.
+///
+/// ## Params
+/// - [a]: Left value.
+/// - [b]: Right value.
+///
+/// ## Returns
+/// `true` iff [a] and [b] represent the identical semiring element.
+semi_eq(a: SemiVal, b: SemiVal) -> bool = match (a, b) {
+  (#boolSemi(x), #boolSemi(y)) -> x == y,
+  (#tropU64Fin(x), #tropU64Fin(y)) -> x == y,
+  (#tropU64Inf, #tropU64Inf) -> true,
+  (#tropI64NegInf, #tropI64NegInf) -> true,
+  (#tropI64Fin(x), #tropI64Fin(y)) -> x == y,
+  (#tropI64Overflow, #tropI64Overflow) -> true,
+  (#tropI64Inf, #tropI64Inf) -> true,
+  (#minMax(x), #minMax(y)) -> x == y,
+  (#tropWFin(c1, w1), #tropWFin(c2, w2)) -> c1 == c2 && w1 == w2,
+  (#tropWInf, #tropWInf) -> true,
+  (#bitset(x), #bitset(y)) -> x == y,
+  (#trop128Overflow, #trop128Overflow) -> true,
+  (#trop128NegInf, #trop128NegInf) -> true,
+  (#trop128Inf, #trop128Inf) -> true,
+  (#trop128Fin(x), #trop128Fin(y)) -> trop128_semi_eq(#trop128Fin(x), #trop128Fin(y)),
+  _ -> false,
+};
+
+/// Returns `true` iff [a] is the additive identity (`0`) of its semiring.
+///
+/// ## Params
+/// - [a]: Candidate `SemiVal`.
+///
+/// ## Returns
+/// `true` when `a == zero`.
+semi_is_zero(a: SemiVal) -> bool = match a {
+  #boolSemi(v) -> !v,
+  #tropU64Inf -> true,
+  #tropI64Inf -> true,
+  #minMax(c) -> c == 0,
+  #tropWInf -> true,
+  #bitset(b) -> b == 0,
+  #trop128Inf -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff `a ⊑ b` in the natural semiring order (`a ⊕ b == b`).
+///
+/// ## Params
+/// - [a]: Lower candidate.
+/// - [b]: Upper candidate.
+///
+/// ## Returns
+/// `true` iff `semi_eq(semi_add(a, b), b)`.
+semi_leq(a: SemiVal, b: SemiVal) -> bool = semi_eq(semi_add(a, b), b);
+
+/// Optional exact signed-tropical `i128` decoding hook mirroring `tropical_signed_i128`.
+///
+/// Returns `#hasSignedTrop(#signedNegInf)` for `#tropI64NegInf`, `#hasSignedTrop(#signedFin(w))` for
+/// `#tropI64Fin(w)`, and `#noSignedTrop` for `#tropI64Inf` and all non-signed-tropical semirings.
+///
+/// ## Params
+/// - [a]: Input `SemiVal`.
+///
+/// ## Returns
+/// `OptSignedI128` decoding result.
+semi_tropical_signed_i128(a: SemiVal) -> OptSignedI128 = match a {
+  #tropI64NegInf -> tropical_i64_to_signed_i128(#ti64NegInf),
+  #tropI64Fin(w) -> tropical_i64_to_signed_i128(#ti64Fin(w)),
+  #tropI64Overflow -> tropical_i64_to_signed_i128(#overflow),
+  #tropI64Inf -> tropical_i64_to_signed_i128(#ti64Inf),
+  _ -> #noSignedTrop,
+};
+
+/// Optional signed-tropical encoder mirroring `IdempotentSemiring::from_tropical_signed_i128`.
+///
+/// Returns `#someSemiVal(...)` strictly for `#tropicalI64`, and `#noSemiVal` for every other `SemiringKind`.
+///
+/// ## Params
+/// - [kind]: Target `SemiringKind`.
+/// - [v]: Exact 128-bit signed value (`#signedNegInf` or `#signedFin(w)`).
+///
+/// ## Returns
+/// `OptSemiVal` carrying the clamped `TropicalI64` element or `#noSemiVal`.
+semi_from_tropical_signed_i128(kind: SemiringKind, v: SignedI128Val) -> OptSemiVal = match kind {
+  #tropicalI64 -> #someSemiVal(tropical_i64_to_semi(tropical_i64_from_signed_i128(v))),
+  _ -> #noSemiVal,
+};
+
+/// Returns `true` iff [kind] activates the exact `i128` signed-tropical solver lift.
+///
+/// Mirrors `S::from_tropical_signed_i128(None).is_some()` in `solver.rs`.
+///
+/// ## Params
+/// - [kind]: Target `SemiringKind`.
+///
+/// ## Returns
+/// `true` iff [kind] is `#tropicalI64`.
+semi_is_tropical_signed(kind: SemiringKind) -> bool = match semi_from_tropical_signed_i128(
+  kind,
+  #signedNegInf,
+) {
+  #someSemiVal(_) -> true,
+  #noSemiVal -> false,
+};
+
+/// Returns `true` iff [kind] satisfies the `SelectiveSuperiorSemiring` axioms.
+///
+/// Eligible built-ins are `#boolSemi`, `#tropicalU64`, `#minMaxBottleneck`, and `#tropicalWeighted`.
+///
+/// ## Params
+/// - [kind]: Candidate `SemiringKind`.
+///
+/// ## Returns
+/// `true` when [kind] supports single-settle Knuth-Dijkstra solving.
+semi_is_selective_superior(kind: SemiringKind) -> bool = match kind {
+  #boolSemi -> true,
+  #tropicalU64 -> true,
+  #minMaxBottleneck -> true,
+  #tropicalWeighted -> true,
+  _ -> false,
+};
+
+/// Total priority comparison for `SelectiveSuperiorSemiring` built-ins.
+///
+/// Returns `#ordLt` when [a] is strictly better (higher min-heap priority) than [b], matching Rust
+/// `SelectiveSuperiorSemiring::cmp_better`.
+///
+/// ## Params
+/// - [a]: Left value.
+/// - [b]: Right value.
+///
+/// ## Returns
+/// `SemiOrdering` priority comparison.
+semi_cmp_better(a: SemiVal, b: SemiVal) -> SemiOrdering = match (a, b) {
+  (#boolSemi(x), #boolSemi(y)) -> bool_semi_cmp_better(BoolSemiring(val: x), BoolSemiring(val: y)),
+  (#tropU64Fin(x), #tropU64Fin(y)) -> tropical_u64_cmp_better(#tu64Fin(x), #tu64Fin(y)),
+  (#tropU64Fin(x), #tropU64Inf) -> tropical_u64_cmp_better(#tu64Fin(x), #tu64Inf),
+  (#tropU64Inf, #tropU64Fin(y)) -> tropical_u64_cmp_better(#tu64Inf, #tu64Fin(y)),
+  (#tropU64Inf, #tropU64Inf) -> #ordEq,
+  (#minMax(x), #minMax(y)) -> min_max_cmp_better(MinMaxBottleneck(cap: x), MinMaxBottleneck(cap: y)),
+  (#tropWFin(c1, w1), #tropWFin(c2, w2)) -> tropical_weighted_cmp_better(#twFin(c1, w1), #twFin(c2, w2)),
+  (#tropWFin(c1, w1), #tropWInf) -> tropical_weighted_cmp_better(#twFin(c1, w1), #twInf),
+  (#tropWInf, #tropWFin(c2, w2)) -> tropical_weighted_cmp_better(#twInf, #twFin(c2, w2)),
+  (#tropWInf, #tropWInf) -> #ordEq,
+  _ -> #ordEq,
+};
+
+/// Reads element [idx] from [xs], returning [def] strictly on `#outOfBounds`.
+///
+/// ## Params
+/// - [xs]: Source `SemiVal` array.
+/// - [idx]: Zero-based element index.
+/// - [def]: Default fallback value.
+///
+/// ## Returns
+/// `xs[idx]` when in bounds, otherwise [def].
+get_semi(xs: [SemiVal], idx: int, def: SemiVal) -> SemiVal = xs[idx] else #outOfBounds -> def;
+
+/// Updates element [idx] of [xs] to [val] while preserving Perceus `RC=1` ownership.
+///
+/// ## Params
+/// - [xs]: Owned `SemiVal` array.
+/// - [idx]: Zero-based target index.
+/// - [val]: Replacement `SemiVal`.
+///
+/// ## Returns
+/// Updated array (unchanged if [idx] is out of bounds).
+set_semi(xs: [SemiVal], idx: int, val: SemiVal) -> [SemiVal] = if idx >= 0 && idx < xs.len {
+  // Typed empty fallback avoids capturing `xs` so RC stays 1 on hot paths.
+  empty: [SemiVal] = [];
+  xs.set(idx, val) else #outOfBounds -> empty
+} else { xs };
+
+/// Allocates a `SemiVal` array of length [n] filled with [val].
+///
+/// ## Params
+/// - [n]: Desired element count.
+/// - [val]: Repeated fill value.
+///
+/// ## Returns
+/// A `[SemiVal]` of length `max(0, n)`.
+fill_semi(n: int, val: SemiVal) -> [SemiVal] = loop i {
+  initial .out: [SemiVal] = [];
+  while i < n;
+  out' = out.push(val);
+}.out;
+
+/// Compares two `SemiVal` arrays for element-wise equality.
+///
+/// ## Params
+/// - [a]: Left array.
+/// - [b]: Right array.
+///
+/// ## Returns
+/// `true` iff both arrays have equal length and matching elements at every index.
+semi_vec_eq(a: [SemiVal], b: [SemiVal]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    va = get_semi(a, i, #boolSemi(false));
+    vb = get_semi(b, i, #boolSemi(true));
+    if !semi_eq(va, vb) {
+      eq' = false;
+    };
+  }.eq
+};

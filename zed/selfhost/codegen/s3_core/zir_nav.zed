@@ -1,0 +1,219 @@
+//! Shared ZIR arena accessors and iterative child-region traversal helpers for Shard 3.
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+/// Empty fallback [Node] used in unreachable bounds arms.
+///
+/// ## Returns
+/// Fallback `#returnNode`.
+s3_empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Empty fallback [Region] used in unreachable bounds arms.
+///
+/// ## Returns
+/// Empty `#function` region.
+s3_empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Empty fallback [FuncDef] used in unreachable bounds arms.
+///
+/// ## Returns
+/// Fallback [FuncDef].
+s3_empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+
+/// Empty fallback [ValueDef] used in unreachable bounds arms.
+///
+/// ## Returns
+/// Fallback [ValueDef].
+s3_empty_vdef() -> ValueDef = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+
+/// Returns [Region] at [rid] in [zir], or [s3_empty_region] if out of bounds.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [rid]: Region index.
+///
+/// ## Returns
+/// Region at [rid] or empty fallback.
+s3_region_at(zir: ZirModule, rid: RegionId) -> Region {
+  if rid >= 0 && rid < zir.regions.len { zir.regions[rid] else #outOfBounds -> s3_empty_region() } else {
+    s3_empty_region()
+  }
+}
+
+/// Returns [Node] at [nid] in [zir], or [s3_empty_node] if out of bounds.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [nid]: Node index.
+///
+/// ## Returns
+/// Node at [nid] or empty fallback.
+s3_node_at(zir: ZirModule, nid: NodeId) -> Node {
+  if nid >= 0 && nid < zir.nodes.len { zir.nodes[nid] else #outOfBounds -> s3_empty_node() } else {
+    s3_empty_node()
+  }
+}
+
+/// Returns [FuncDef] at [fid] in [zir], or [s3_empty_func] if out of bounds.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [fid]: Function index.
+///
+/// ## Returns
+/// Function definition at [fid] or empty fallback.
+s3_func_at(zir: ZirModule, fid: FuncId) -> FuncDef {
+  if fid >= 0 && fid < zir.funcs.len { zir.funcs[fid] else #outOfBounds -> s3_empty_func() } else {
+    s3_empty_func()
+  }
+}
+
+/// Returns [ValueDef] at [vid] in [zir], or [s3_empty_vdef] if out of bounds.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [vid]: Value index.
+///
+/// ## Returns
+/// Value definition at [vid] or empty fallback.
+s3_vdef_at(zir: ZirModule, vid: ValueId) -> ValueDef {
+  if vid >= 0 && vid < zir.values.len { zir.values[vid] else #outOfBounds -> s3_empty_vdef() } else {
+    s3_empty_vdef()
+  }
+}
+
+/// Returns the input `ValueId` slice of [nid] (empty if out of bounds).
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [nid]: Node ID.
+///
+/// ## Returns
+/// Input slice.
+s3_node_ins(zir: ZirModule, nid: NodeId) -> [ValueId] = match zir_node_inputs(zir, nid) {
+  #some(xs) -> xs,
+  #none -> [],
+};
+
+/// Returns the output `ValueId` slice of [nid] (empty if out of bounds).
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [nid]: Node ID.
+///
+/// ## Returns
+/// Output slice.
+s3_node_outs(zir: ZirModule, nid: NodeId) -> [ValueId] = match zir_node_outputs(zir, nid) {
+  #some(xs) -> xs,
+  #none -> [],
+};
+
+/// Returns the branch `RegionId` slice of [sp] (empty if out of bounds).
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [sp]: Region pool span.
+///
+/// ## Returns
+/// Branch region IDs.
+s3_branches(zir: ZirModule, sp: IdSpan) -> [RegionId] = match zir_region_pool_slice(zir, sp) {
+  #some(xs) -> xs,
+  #none -> [],
+};
+
+/// Returns the [ElseArm] slice of [sp] (empty if out of bounds).
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [sp]: Else-arm pool span.
+///
+/// ## Returns
+/// Handler arms.
+s3_else_arms(zir: ZirModule, sp: IdSpan) -> [ElseArm] = match zir_else_arms(zir, sp) {
+  #some(xs) -> xs,
+  #none -> [],
+};
+
+/// Appends every region ID in [sp] onto [out].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [sp]: Region pool span.
+/// - [out]: Worklist.
+///
+/// ## Returns
+/// Updated worklist.
+s3_push_reg_span(zir: ZirModule, sp: IdSpan, out: [RegionId]) -> [RegionId] {
+  list = s3_branches(zir, sp);
+  loop i {
+    initial .acc = out;
+    while i < list.len;
+    acc' = acc.push(list[i] else #outOfBounds -> 0);
+  }.acc
+}
+
+/// Appends non-lambda child regions of [kind] onto [out] (mirrors `push_child_regions`).
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [kind]: Node kind.
+/// - [out]: Worklist.
+///
+/// ## Returns
+/// Updated worklist.
+s3_push_child_regions(zir: ZirModule, kind: NodeKind, out: [RegionId]) -> [RegionId] = match kind {
+  #gamma(brs) -> s3_push_reg_span(zir, brs, out),
+  #parBool(_, _, brs) -> s3_push_reg_span(zir, brs, out),
+  #parFork(_, _, _, brs) -> s3_push_reg_span(zir, brs, out),
+  #dagSchedule(_, brs, _) -> s3_push_reg_span(zir, brs, out),
+  #theta(body) -> out.push(body),
+  #elseHandle(body, arms, def_arm) -> {
+    a1 = out.push(body);
+    alist = s3_else_arms(zir, arms);
+    a2 = loop i {
+      initial .acc = a1;
+      while i < alist.len;
+      arm = alist[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+      acc' = acc.push(arm.handler);
+    }.acc;
+    match def_arm { #some(dr) -> a2.push(dr), #none -> a2 }
+  },
+  _ -> out,
+};
+
+/// Appends all child regions of [kind] (including `#lambda`) onto [out].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [kind]: Node kind.
+/// - [out]: Worklist.
+///
+/// ## Returns
+/// Updated worklist.
+s3_push_all_children(zir: ZirModule, kind: NodeKind, out: [RegionId]) -> [RegionId] = match kind {
+  #lambda(body, _, _) -> out.push(body),
+  other -> s3_push_child_regions(zir, other, out),
+};

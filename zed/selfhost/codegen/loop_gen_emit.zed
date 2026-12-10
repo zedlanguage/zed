@@ -1,0 +1,105 @@
+//! Cranelift CLIF module and compiled loop kernel bundle emission for verified `LoopGenPlan`.
+//!
+//! Mirrors: crates/zed-codegen/src/loop_gen_emit.rs
+
+import codegen.loop_gen.{LoopGenPlan, loop_gen_plan_verify_digest};
+
+import codegen.loop_gen_body.{LoopBodyProgram, LoopExecPlan, LoopGenError, loop_body_validate_for_plan};
+
+import codegen.loop_gen_ir.{
+  build_direct_ring_ir,
+  build_edit_2d_cell_ir,
+  build_patch_range_ir,
+  build_stencil_1d_boundary_ir,
+  build_stencil_1d_interior_ir,
+};
+
+import codegen.s2_core.bits.{fits_i64};
+
+import codegen.s2_core.clif.{ClifModule, clif_module_add_func, clif_module_new, clif_render_module};
+
+import codegen.s2_core.error.{OptLevel};
+
+import codegen.s2_core.wavefront.{skew_checked_total_waves};
+
+/// Compiled loop kernel bundle owning its verified [LoopGenPlan] and lowered CLIF module.
+struct CompiledLoopKernel { plan: LoopGenPlan, opt: OptLevel, clif: ClifModule }
+
+/// Validates execution plan invariants fail-closed before lowering.
+local validate_exec_plan(exec_plan: LoopExecPlan) -> #ok | #err(LoopGenError) {
+  match exec_plan {
+    #directRingBuffer(vc, ml, _, _) -> if vc <= 0 || ml <= 0 {
+      #err(#invalidSpec("DirectRingBuffer requires var_count >= 1 and max_lookback >= 1"))
+    } else { #ok },
+    #unswitched1DStencil(w, halo, _, dv, _) -> if w <= 0
+      || dv <= 0
+      || halo.max_lookback != 1
+      || halo.left_halo > 1
+      || halo.right_halo > 1 {
+      #err(#invalidSpec("Unswitched1DStencil requires width >= 1, divisor >= 1, dt == 1, |dx| <= 1"))
+    } else { #ok },
+    #skewed2DWavefront(rows, cols, sch) -> if rows <= 0 || cols <= 0 || !fits_i64(rows * cols) {
+      #err(#invalidSpec("Skewed2DWavefront requires non-zero, non-overflowing rows x cols"))
+    } else {
+      match skew_checked_total_waves(sch, rows, cols) { #err(e) -> #err(#wavefrontErr(e)), #ok(_) -> #ok }
+    },
+    #parallelPatchUpdate(len, _, _, _, _) -> if len <= 0 {
+      #err(#invalidSpec("ParallelPatchUpdate requires len >= 1"))
+    } else { #ok },
+  }
+}
+
+/// Verifies plan digest, execution plan, and optional bound [LoopBodyProgram].
+local verify_plan_for_emit(plan: LoopGenPlan) -> #ok | #err(LoopGenError) {
+  if !loop_gen_plan_verify_digest(plan) { #err(#digestMismatch) } else {
+    match validate_exec_plan(plan.exec_plan) {
+      #err(e) -> #err(e),
+      #ok -> match plan.body {
+        #none -> #ok,
+        #some(body) -> loop_body_validate_for_plan(body, plan.exec_plan),
+      },
+    }
+  }
+}
+
+/// Lowers [exec_plan] and optional [body] into a [ClifModule].
+lower_loop_plan_into_module(exec_plan: LoopExecPlan, body: #none | #some(LoopBodyProgram)) -> ClifModule {
+  m0 = clif_module_new("zed_loop_kernel");
+  match exec_plan {
+    #directRingBuffer(_, _, _, _) -> clif_module_add_func(m0, build_direct_ring_ir(body)),
+    #unswitched1DStencil(_, _, ws, dv, ft) -> {
+      m1 = clif_module_add_func(m0, build_stencil_1d_interior_ir(ws, dv, ft, body));
+      clif_module_add_func(m1, build_stencil_1d_boundary_ir(ws, dv, ft, body))
+    },
+    #skewed2DWavefront(_, _, _) -> clif_module_add_func(m0, build_edit_2d_cell_ir(body)),
+    #parallelPatchUpdate(_, _, sc, bi, fov) -> clif_module_add_func(
+      m0,
+      build_patch_range_ir(sc, bi, fov, body),
+    ),
+  }
+}
+
+/// Verifies and compiles [plan] into a [CompiledLoopKernel].
+compile_loop_kernel_jit(plan: LoopGenPlan, opt: OptLevel) -> #ok(CompiledLoopKernel) | #err(LoopGenError) {
+  match verify_plan_for_emit(plan) {
+    #err(e) -> #err(e),
+    #ok -> #ok(CompiledLoopKernel(plan:, opt:, clif: lower_loop_plan_into_module(plan.exec_plan, plan.body))),
+  }
+}
+
+/// Verifies and emits the lowered [ClifModule] object plan for [plan].
+emit_loop_kernel_object(plan: LoopGenPlan, opt: OptLevel) -> #ok(ClifModule) | #err(LoopGenError) {
+  _ = match opt { #fast -> 0, #speed -> 1 };
+  match verify_plan_for_emit(plan) {
+    #err(e) -> #err(e),
+    #ok -> #ok(lower_loop_plan_into_module(plan.exec_plan, plan.body)),
+  }
+}
+
+/// Returns the formatted Cranelift CLIF SSA IR emitted for [plan].
+dump_loop_kernel_clif(plan: LoopGenPlan) -> #ok(Utf8String) | #err(LoopGenError) {
+  match verify_plan_for_emit(plan) {
+    #err(e) -> #err(e),
+    #ok -> #ok(clif_render_module(lower_loop_plan_into_module(plan.exec_plan, plan.body))),
+  }
+}

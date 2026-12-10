@@ -1,0 +1,447 @@
+//! Error-latching RVSDG `ModuleBuilder` wrapper and reusable scratch maps for `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_builder.rs (`OptCloneScratch`, `OptEmitter`) directly on top of
+//! `zir.builder` and `zir.builder_emit`, paired with `opt.rec_fuse.builder_ext` for extended compound nodes,
+//! metadata attachment, and finalization.
+//!
+//! ## Invariants
+//! - First-error latching: once `err` holds `#some(e)`, subsequent errors never overwrite it.
+//! - Zero `O(V)` resets: [opt_clone_scratch_clear] reuses empty maps without whole-module scans.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_begin_function,
+  builder_create_region,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_load_param,
+  builder_emit_port_call,
+  builder_emit_prim,
+  builder_emit_return,
+  builder_emit_theta,
+};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{RegionKind};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ApplyTarget, ConstVal, PortOp, PrimOp};
+
+/// Reusable single-function clone scratch state (`O(|patch|)` per step, zero `O(V)` resets).
+///
+/// ## Fields
+/// - [vmap]: Old `ValueId` -> new patch `ValueId`.
+/// - [rmap]: Old `RegionId` -> new patch `RegionId`.
+/// - [nmap]: Old `NodeId` -> new patch `NodeId`.
+struct OptCloneScratch { vmap: Map(int, int), rmap: Map(int, int), nmap: Map(int, int) }
+
+/// Constructs an empty [OptCloneScratch].
+///
+/// ## Returns
+/// Empty [OptCloneScratch].
+opt_clone_scratch_new() -> OptCloneScratch = OptCloneScratch(vmap: Map(), rmap: Map(), nmap: Map());
+
+/// Clears all entries in [sc] for reuse across caller rewrites.
+///
+/// ## Params
+/// - [sc]: Previous scratch tables.
+///
+/// ## Returns
+/// Fresh empty [OptCloneScratch].
+opt_clone_scratch_clear(sc: OptCloneScratch) -> OptCloneScratch = if sc.vmap.len == 0
+  && sc.rmap.len == 0
+  && sc.nmap.len == 0 { sc } else { opt_clone_scratch_new() };
+
+/// Error-latching builder wrapper over live `ModuleBuilder` (`OptEmitter`).
+///
+/// ## Fields
+/// - [builder]: Underlying `ModuleBuilder`.
+/// - [err]: First latched `ZirError`, if any.
+struct OptEmitter { builder: ModuleBuilder, err: #none | #some(ZirError) }
+
+/// Result of emitting a multi-output node in [OptEmitter].
+///
+/// ## Fields
+/// - [e]: Updated [OptEmitter].
+/// - [node_id]: Newly allocated `NodeId`.
+/// - [outputs]: Ordered output `ValueId`s.
+struct EmitNodeRes { e: OptEmitter, node_id: NodeId, outputs: [ValueId] }
+
+/// Result of emitting a single-output node in [OptEmitter].
+///
+/// ## Fields
+/// - [e]: Updated [OptEmitter].
+/// - [node_id]: Newly allocated `NodeId`.
+/// - [val_id]: Allocated output `ValueId`.
+struct EmitValRes { e: OptEmitter, node_id: NodeId, val_id: ValueId }
+
+/// Constructs a fresh [OptEmitter].
+///
+/// ## Returns
+/// Empty [OptEmitter].
+opt_emitter_new() -> OptEmitter = OptEmitter(builder: builder_new(), err: #none);
+
+/// Latches [err] on [e] if no prior error has been recorded.
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [err]: First `ZirError` to preserve.
+///
+/// ## Returns
+/// Updated [OptEmitter].
+opt_emitter_latch_err(e: OptEmitter, err: ZirError) -> OptEmitter = match e.err {
+  #none -> e with { err = #some(err) },
+  #some(_) -> e,
+};
+
+/// Looks up remapped `ValueId` for [old] in [vmap], latching `#valueOutOfBounds` if missing.
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [vmap]: Current value remap table.
+/// - [old]: Original `ValueId`.
+///
+/// ## Returns
+/// Record with updated `.e` and remapped `.val` (`0` on error).
+opt_emitter_map_val(e: OptEmitter, vmap: Map(int, int), old: ValueId) -> {
+  e: OptEmitter,
+  val: ValueId,
+} = match vmap.get(old) {
+  #notFound -> {
+    .e = opt_emitter_latch_err(e, #valueOutOfBounds(old, vmap.len));
+    .val = 0;
+  },
+  v -> {
+    .e = e;
+    .val = v;
+  },
+};
+
+/// Begins a new top-level function in [e] (`OptEmitter::begin_function`).
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [name]: Interned function name `SymId`.
+/// - [params]: Parameter `ParamSpec` list.
+/// - [exported]: Export visibility flag.
+/// - [span]: Function `Span`.
+///
+/// ## Returns
+/// Record with updated `.e`, `.func_id`, `.body_region`, and `.param_vals`.
+opt_emitter_begin_function(e: OptEmitter, name: SymId, params: [ParamSpec], exported: bool, span: Span) -> {
+  e: OptEmitter,
+  func_id: FuncId,
+  body_region: RegionId,
+  param_vals: [ValueId],
+} = match builder_begin_function(e.builder, name, params, exported, span) {
+  #err(err) -> {
+    .e = opt_emitter_latch_err(e, err);
+    .func_id = 0;
+    .body_region = 0;
+    .param_vals = [];
+  },
+  (b1, fid, rid, pvs) -> {
+    .e = e with { builder = b1 };
+    .func_id = fid;
+    .body_region = rid;
+    .param_vals = pvs;
+  },
+};
+
+/// Allocates a new region of [kind] with [params] in [e] (`OptEmitter::create_region`).
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [kind]: `RegionKind`.
+/// - [params]: Parameter `ParamSpec` list.
+///
+/// ## Returns
+/// Record with updated `.e`, `.region_id`, and `.param_vals`.
+opt_emitter_create_region(e: OptEmitter, kind: RegionKind, params: [ParamSpec]) -> {
+  e: OptEmitter,
+  region_id: RegionId,
+  param_vals: [ValueId],
+} = match builder_create_region(e.builder, kind, params) {
+  #err(err) -> {
+    .e = opt_emitter_latch_err(e, err);
+    .region_id = 0;
+    .param_vals = [];
+  },
+  (b1, rid, pvs) -> {
+    .e = e with { builder = b1 };
+    .region_id = rid;
+    .param_vals = pvs;
+  },
+};
+
+/// Sets the result `ValueId` list of region [rid] (`OptEmitter::set_region_results`).
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [rid]: Target `RegionId`.
+/// - [results]: Ordered result `ValueId`s.
+///
+/// ## Returns
+/// Updated [OptEmitter].
+opt_emitter_set_region_results(
+  e: OptEmitter,
+  rid: RegionId,
+  results: [ValueId],
+) -> OptEmitter = match builder_set_region_results(e.builder, rid, results) {
+  #err(err) -> opt_emitter_latch_err(e, err),
+  b1 -> e with { builder = b1 },
+};
+
+/// Sets the module entry function ID on [e].
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [fid]: Entry `FuncId`.
+///
+/// ## Returns
+/// Updated [OptEmitter].
+opt_emitter_set_entry(e: OptEmitter, fid: FuncId) -> OptEmitter = e with {
+  builder = builder_set_entry(e.builder, fid),
+};
+
+/// Emits a constant node in [rid] (`OptEmitter::emit_const`).
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [rid]: Enclosing `RegionId`.
+/// - [val]: `ConstVal` literal.
+/// - [fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [EmitValRes] with updated emitter, `node_id`, and `val_id`.
+opt_emitter_emit_const(
+  e: OptEmitter,
+  rid: RegionId,
+  val: ConstVal,
+  fact: EdgeFact,
+  span: Span,
+) -> EmitValRes = match builder_emit_const(e.builder, rid, val, fact, span) {
+  #err(err) -> EmitValRes(e: opt_emitter_latch_err(e, err), node_id: 0, val_id: 0),
+  (b1, nid, vid) -> EmitValRes(e: e with { builder = b1 }, node_id: nid, val_id: vid),
+};
+
+/// Emits a primitive operation node in [rid] (`OptEmitter::emit_prim`).
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [rid]: Enclosing `RegionId`.
+/// - [op]: `PrimOp` opcode.
+/// - [inputs]: Operand `ValueId`s.
+/// - [fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [EmitValRes] with updated emitter, `node_id`, and `val_id`.
+opt_emitter_emit_prim(
+  e: OptEmitter,
+  rid: RegionId,
+  op: PrimOp,
+  inputs: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> EmitValRes = match builder_emit_prim(e.builder, rid, op, inputs, fact, span) {
+  #err(err) -> EmitValRes(e: opt_emitter_latch_err(e, err), node_id: 0, val_id: 0),
+  (b1, nid, vid) -> EmitValRes(e: e with { builder = b1 }, node_id: nid, val_id: vid),
+};
+
+/// Emits an `#apply` node in [rid] (`OptEmitter::emit_apply`).
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [rid]: Enclosing `RegionId`.
+/// - [target]: `ApplyTarget`.
+/// - [inputs]: Operand `ValueId`s.
+/// - [out_facts]: Output `EdgeFact`s.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [EmitNodeRes] with updated emitter, `node_id`, and `outputs`.
+opt_emitter_emit_apply(
+  e: OptEmitter,
+  rid: RegionId,
+  target: ApplyTarget,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> EmitNodeRes = match builder_emit_apply(e.builder, rid, target, inputs, out_facts, span) {
+  #err(err) -> EmitNodeRes(e: opt_emitter_latch_err(e, err), node_id: 0, outputs: []),
+  (b1, nid, outs) -> EmitNodeRes(e: e with { builder = b1 }, node_id: nid, outputs: outs),
+};
+
+/// Emits a `#gamma` dispatch node in [rid] (`OptEmitter::emit_gamma`).
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [rid]: Enclosing `RegionId`.
+/// - [pred]: Predicate `ValueId`.
+/// - [fwds]: Forwarded input `ValueId`s.
+/// - [branches]: Branch `RegionId`s.
+/// - [out_facts]: Output `EdgeFact`s.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [EmitNodeRes] with updated emitter, `node_id`, and `outputs`.
+opt_emitter_emit_gamma(
+  e: OptEmitter,
+  rid: RegionId,
+  pred: ValueId,
+  fwds: [ValueId],
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> EmitNodeRes = match builder_emit_gamma(e.builder, rid, pred, fwds, branches, out_facts, span) {
+  #err(err) -> EmitNodeRes(e: opt_emitter_latch_err(e, err), node_id: 0, outputs: []),
+  (b1, nid, outs) -> EmitNodeRes(e: e with { builder = b1 }, node_id: nid, outputs: outs),
+};
+
+/// Emits a `#theta` loop node in [rid] (`OptEmitter::emit_theta`).
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [rid]: Enclosing `RegionId`.
+/// - [body]: Loop body `RegionId`.
+/// - [inits]: Initial carried `ValueId`s.
+/// - [out_facts]: Output `EdgeFact`s.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [EmitNodeRes] with updated emitter, `node_id`, and `outputs`.
+opt_emitter_emit_theta(
+  e: OptEmitter,
+  rid: RegionId,
+  body: RegionId,
+  inits: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> EmitNodeRes = match builder_emit_theta(e.builder, rid, body, inits, out_facts, span) {
+  #err(err) -> EmitNodeRes(e: opt_emitter_latch_err(e, err), node_id: 0, outputs: []),
+  (b1, nid, outs) -> EmitNodeRes(e: e with { builder = b1 }, node_id: nid, outputs: outs),
+};
+
+/// Emits a `#lambda` closure node in [rid] (`OptEmitter::emit_lambda`).
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [rid]: Enclosing `RegionId`.
+/// - [body]: Lambda body `RegionId`.
+/// - [param_count]: Explicit call parameter count.
+/// - [result_count]: Result count.
+/// - [captures]: Captured outer `ValueId`s.
+/// - [fact]: Closure output `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [EmitValRes] with updated emitter, `node_id`, and `val_id`.
+opt_emitter_emit_lambda(
+  e: OptEmitter,
+  rid: RegionId,
+  body: RegionId,
+  param_count: int,
+  result_count: int,
+  captures: [ValueId],
+  fact: EdgeFact,
+  span: Span,
+) -> EmitValRes = match builder_emit_lambda(
+  e.builder,
+  rid,
+  body,
+  param_count,
+  result_count,
+  captures,
+  fact,
+  span,
+) {
+  #err(err) -> EmitValRes(e: opt_emitter_latch_err(e, err), node_id: 0, val_id: 0),
+  (b1, nid, vid) -> EmitValRes(e: e with { builder = b1 }, node_id: nid, val_id: vid),
+};
+
+/// Emits a `#loadParam` node in [rid] (`OptEmitter::emit_load_param`).
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [rid]: Enclosing `RegionId`.
+/// - [index]: Parameter index.
+/// - [fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [EmitValRes] with updated emitter, `node_id`, and `val_id`.
+opt_emitter_emit_load_param(
+  e: OptEmitter,
+  rid: RegionId,
+  index: int,
+  fact: EdgeFact,
+  span: Span,
+) -> EmitValRes = match builder_emit_load_param(e.builder, rid, index, fact, span) {
+  #err(err) -> EmitValRes(e: opt_emitter_latch_err(e, err), node_id: 0, val_id: 0),
+  (b1, nid, vid) -> EmitValRes(e: e with { builder = b1 }, node_id: nid, val_id: vid),
+};
+
+/// Emits a `#returnNode` in [rid] (`OptEmitter::emit_return`).
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [rid]: Enclosing `RegionId`.
+/// - [inputs]: Return operand `ValueId`s.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [EmitNodeRes] with updated emitter, `node_id`, and empty `outputs`.
+opt_emitter_emit_return(
+  e: OptEmitter,
+  rid: RegionId,
+  inputs: [ValueId],
+  span: Span,
+) -> EmitNodeRes = match builder_emit_return(e.builder, rid, inputs, span) {
+  #err(err) -> EmitNodeRes(e: opt_emitter_latch_err(e, err), node_id: 0, outputs: []),
+  (b1, nid) -> EmitNodeRes(e: e with { builder = b1 }, node_id: nid, outputs: []),
+};
+
+/// Emits a `#portCall` node in [rid] (`OptEmitter::emit_port_call`).
+///
+/// ## Params
+/// - [e]: Active [OptEmitter].
+/// - [rid]: Enclosing `RegionId`.
+/// - [port]: Interned port `SymId`.
+/// - [op]: `PortOp`.
+/// - [inputs]: Operand `ValueId`s.
+/// - [out_facts]: Output `EdgeFact`s.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [EmitNodeRes] with updated emitter, `node_id`, and `outputs`.
+opt_emitter_emit_port_call(
+  e: OptEmitter,
+  rid: RegionId,
+  port: SymId,
+  op: PortOp,
+  inputs: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> EmitNodeRes = match builder_emit_port_call(e.builder, rid, port, op, inputs, out_facts, span) {
+  #err(err) -> EmitNodeRes(e: opt_emitter_latch_err(e, err), node_id: 0, outputs: []),
+  (b1, nid, outs) -> EmitNodeRes(e: e with { builder = b1 }, node_id: nid, outputs: outs),
+};

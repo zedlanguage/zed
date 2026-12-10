@@ -1,0 +1,483 @@
+//! Self-contained ISO C11/C++11 `<prefix>.h` header generator and `zedc abi dump --json` schema emitter.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_export/header.rs
+
+import codegen.c_abi.classify_targets.{CallAbiPlan};
+
+import codegen.c_abi.emit_cg.{emit_abi_hash_define, emit_static_asserts};
+
+import codegen.c_abi.emit_decl.{emit_c_type_decl};
+
+import codegen.c_abi.emit_declarator.{emit_c_declarator};
+
+import codegen.c_abi.layout.{LayoutCache, layout_cache_get};
+
+import codegen.c_abi.target.{AbiStandard, CAbiTarget};
+
+import codegen.c_abi.types.{CTypeArena, c_type_arena_get};
+
+import codegen.ffi_export.header_layout.{
+  assert_keyword,
+  emit_dlpack_sizeof_asserts,
+  emit_wrapper_struct_asserts,
+  format_json_fields,
+};
+
+import codegen.ffi_export.spec.{
+  ExportFnSpec,
+  ExportManifest,
+  ExportedFnPlan,
+  FfiExportError,
+  TypeNameEntry,
+  arena_header_bytes,
+  arena_node_bytes,
+  dlpack_flag_is_copied,
+  dlpack_flag_read_only,
+  dlpack_flag_subbyte_padded,
+  dlpack_major_version,
+  dlpack_minor_version,
+  export_param_plain,
+  fp_isolation_name,
+};
+
+import codegen.s1_core.bytes_util.{nibble_hex};
+
+import codegen.s1_core.str_util.{fmt_int, str_to_upper_ascii};
+
+import hash.digest.{digest_zero};
+
+/// Emits the C11/C++11 include guard, version, ABI hash, and `_LAYOUT`/`_FIELD` macros.
+local emit_header_prologue(pfx: Utf8String, upper: Utf8String, manifest: ExportManifest) -> Utf8String {
+  lay_macro, fld_macro = match manifest.standard {
+    #c11 -> (
+      "#define "
+        ++ upper
+        ++ "_LAYOUT(T, sz, al) _Static_assert(sizeof(T) == (sz) && _Alignof(T) == (al),"
+        ++ " \"layout mismatch\")\n",
+      "#define "
+        ++ upper
+        ++ "_FIELD(T, f, off) _Static_assert(offsetof(T, f) == (off), \"field offset mismatch\")\n",
+    ),
+    #cpp11 -> (
+      "#define "
+        ++ upper
+        ++ "_LAYOUT(T, sz, al) static_assert(sizeof(T) == (sz) && alignof(T) == (al), \"layout mismatch\")\n",
+      "#define "
+        ++ upper
+        ++ "_FIELD(T, f, off) static_assert(offsetof(T, f) == (off), \"field offset mismatch\")\n",
+    ),
+  };
+  "#ifndef "
+    ++ upper
+    ++ "_H\n#define "
+    ++ upper
+    ++ "_H\n#if !defined(__cplusplus) && (!defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L)\n"
+    ++ "#error \"Zed C ABI header requires ISO C11 or C++11\"\n#endif\n"
+    ++ "#include <stddef.h>\n#include <stdint.h>\n#include <stdbool.h>\n\n"
+    ++ "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
+    ++ "#define "
+    ++ upper
+    ++ "_VERSION \""
+    ++ manifest.version
+    ++ "\"\n"
+    ++ emit_abi_hash_define(upper, manifest.abi_hash)
+    ++ lay_macro
+    ++ fld_macro
+    ++ "const char *"
+    ++ pfx
+    ++ "_abi_hash(void);\n\n"
+}
+
+/// Emits `<prefix>_str`, `<prefix>_free`, and optional contiguous DAG arena structs.
+local emit_canonical_helpers(pfx: Utf8String, upper: Utf8String, manifest: ExportManifest) -> Utf8String {
+  base = "struct "
+    ++ pfx
+    ++ "_str {\n    size_t len;\n    const char *ptr;\n};\n"
+    ++ "struct "
+    ++ pfx
+    ++ "_str "
+    ++ pfx
+    ++ "_str_of(const char *cstr);\n"
+    ++ "int "
+    ++ pfx
+    ++ "_str_cmp(struct "
+    ++ pfx
+    ++ "_str a, struct "
+    ++ pfx
+    ++ "_str b);\n"
+    ++ "void "
+    ++ pfx
+    ++ "_free(void *root);\n";
+  arena_txt = if manifest.uses_arena {
+    "\nstruct "
+      ++ pfx
+      ++ "_arena_header {\n    uint8_t magic[8];\n    uint32_t version;\n    uint32_t flags;\n"
+      ++ "    uint32_t node_count;\n    uint32_t root_id;\n    uint64_t payload_offset;\n"
+      ++ "    uint8_t content_hash[32];\n};\n"
+      ++ upper
+      ++ "_LAYOUT(struct "
+      ++ pfx
+      ++ "_arena_header, "
+      ++ fmt_int(arena_header_bytes())
+      ++ ", 8);\nstruct "
+      ++ pfx
+      ++ "_arena_node {\n    uint8_t kind;\n    uint8_t flags;\n    uint16_t aux;\n"
+      ++ "    uint32_t meta;\n    uint64_t data_a;\n    uint64_t data_b;\n};\n"
+      ++ upper
+      ++ "_LAYOUT(struct "
+      ++ pfx
+      ++ "_arena_node, "
+      ++ fmt_int(arena_node_bytes())
+      ++ ", 8);\n"
+  } else { "" };
+  base ++ arena_txt ++ "\n"
+}
+
+/// Emits DLPack v1.0 C declarations and target-exact `_Static_assert`s.
+local emit_dlpack_v1_decls(target: CAbiTarget, std: AbiStandard) -> #ok(Utf8String) | #err(FfiExportError) {
+  match emit_dlpack_sizeof_asserts(target, std) {
+    #err(e) -> #err(e),
+    #ok(sz_asserts) -> {
+      akw = assert_keyword(std);
+      body = "#ifndef DLPACK_MAJOR_VERSION\n"
+        ++ "#define DLPACK_MAJOR_VERSION "
+        ++ fmt_int(dlpack_major_version())
+        ++ "\n#define DLPACK_MINOR_VERSION "
+        ++ fmt_int(dlpack_minor_version())
+        ++ "\n#define DLPACK_FLAG_BITMASK_READ_ONLY ("
+        ++ fmt_int(dlpack_flag_read_only())
+        ++ "ULL)\n#define DLPACK_FLAG_BITMASK_IS_COPIED ("
+        ++ fmt_int(dlpack_flag_is_copied())
+        ++ "ULL)\n#define DLPACK_FLAG_BITMASK_IS_SUBBYTE_TYPE_PADDED ("
+        ++ fmt_int(dlpack_flag_subbyte_padded())
+        ++ "ULL)\ntypedef struct { uint32_t major; uint32_t minor; } DLPackVersion;\n"
+        ++ "typedef struct { int32_t device_type; int32_t device_id; } DLDevice;\n"
+        ++ "typedef struct { uint8_t code; uint8_t bits; uint16_t lanes; } DLDataType;\n"
+        ++ "typedef struct {\n    void *data;\n    DLDevice device;\n    int32_t ndim;\n"
+        ++ "    DLDataType dtype;\n    int64_t *shape;\n    int64_t *strides;\n"
+        ++ "    uint64_t byte_offset;\n} DLTensor;\n"
+        ++ "typedef struct DLManagedTensorVersioned {\n    DLPackVersion version;\n"
+        ++ "    void *manager_ctx;\n    void (*deleter)(struct DLManagedTensorVersioned *self);\n"
+        ++ "    uint64_t flags;\n    DLTensor dl_tensor;\n} DLManagedTensorVersioned;\n"
+        ++ "#endif /* DLPACK_MAJOR_VERSION */\n"
+        ++ akw
+        ++ "(sizeof(DLPackVersion) == 8, \"DLPackVersion size\");\n"
+        ++ akw
+        ++ "(sizeof(DLDevice) == 8, \"DLDevice size\");\n"
+        ++ akw
+        ++ "(sizeof(DLDataType) == 4, \"DLDataType size\");\n"
+        ++ sz_asserts
+        ++ "\n";
+      #ok(body)
+    },
+  }
+}
+
+/// Emits forward typedefs, concrete aggregate definitions, and `_Static_assert`s for all exported types.
+local emit_exported_types(arena: CTypeArena, cache: LayoutCache, manifest: ExportManifest) -> #ok(Utf8String)
+  | #err(FfiExportError) {
+  def_te = TypeNameEntry(tid: 0, canonical_name: "", abi_digest: digest_zero(), size: 0, align: 1);
+  opqs = loop i {
+    initial .acc = "";
+    while i < manifest.type_plan.opaque_names.len;
+    acc' = acc ++ "struct " ++ (manifest.type_plan.opaque_names[i] else #outOfBounds -> "") ++ ";\n";
+  }.acc;
+  fwds = loop i {
+    initial .acc = opqs;
+    while i < manifest.type_plan.ordered_types.len;
+    ent = manifest.type_plan.ordered_types[i] else #outOfBounds -> def_te;
+    nm = ent.canonical_name;
+    ln = match c_type_arena_get(arena, ent.tid) {
+      #cStruct(_) -> "typedef struct " ++ nm ++ " " ++ nm ++ ";\n",
+      #taggedUnion(_) -> "typedef struct " ++ nm ++ " " ++ nm ++ ";\n",
+      #cUnion(_) -> "typedef union " ++ nm ++ " " ++ nm ++ ";\n",
+      _ -> "",
+    };
+    acc' = acc ++ ln;
+  }.acc;
+  fwd_block = if fwds != "" then fwds ++ "\n" else "";
+  str_tag = manifest.prefix ++ "_str";
+  r = loop i {
+    initial .acc = fwd_block;
+    initial .err: #none | #some(FfiExportError) = #none;
+    while i < manifest.type_plan.ordered_types.len && match err { #none -> true, #some(_) -> false };
+    ent = manifest.type_plan.ordered_types[i] else #outOfBounds -> def_te;
+    decl_res = if ent.canonical_name != str_tag { emit_c_type_decl(arena, cache, ent.tid) } else { #ok("") };
+    match decl_res {
+      #err(ce) -> {
+        err' = #some(#cLayout(ce));
+      },
+      #ok(decl) -> match emit_static_asserts(arena, cache, ent.tid) {
+        #err(ce2) -> {
+          err' = #some(#cLayout(ce2));
+        },
+        #ok(asserts) -> {
+          acc' = acc ++ decl ++ asserts ++ "\n";
+        },
+      },
+    };
+  };
+  match r.err { #some(e) -> #err(e), #none -> #ok(r.acc) }
+}
+
+/// Emits `<fn>_opts`, `<fn>_result_tag`, `<fn>_result`, assertions, and C prototype for [plan].
+local emit_exported_fn(
+  arena: CTypeArena,
+  cache: LayoutCache,
+  manifest: ExportManifest,
+  plan: ExportedFnPlan,
+) -> #ok(Utf8String) | #err(FfiExportError) {
+  f = plan.spec;
+  sym = f.c_symbol;
+  opts_txt = match plan.opts_struct_name {
+    #none -> "",
+    #some(oname) -> {
+      fs = loop i {
+        initial .acc = "struct " ++ oname ++ " {\n";
+        while i < f.params.len;
+        p = f.params[i] else #outOfBounds -> export_param_plain("", 0);
+        if p.has_default {
+          d = emit_c_declarator(arena, p.c_ty, p.name, manifest.standard);
+          acc' = acc ++ "    bool has_" ++ p.name ++ ";\n    " ++ d ++ ";\n";
+        };
+      }.acc;
+      fs ++ "};\n"
+    },
+  };
+  tag_enum = loop i {
+    initial .acc = "enum "
+      ++ sym
+      ++ "_result_tag {\n    "
+      ++ sym
+      ++ "_result_ok = 0,\n    "
+      ++ sym
+      ++ "_result_invalidArgument = 1,\n";
+    while i < f.failure_atoms.len;
+    atom = f.failure_atoms[i] else #outOfBounds -> "";
+    acc' = acc ++ "    " ++ sym ++ "_result_" ++ atom ++ " = " ++ fmt_int(i + 2) ++ ",\n";
+  }.acc
+    ++ "};\n";
+  res_extra = match f.ret_mode {
+    #directValue -> if match c_type_arena_get(arena, f.ret_c_ty) { #prim(#void) -> true, _ -> false } {
+      ""
+    } else { "    " ++ emit_c_declarator(arena, f.ret_c_ty, "value", manifest.standard) ++ ";\n" },
+    #contiguousDagArena -> "    void *arena_root;\n    size_t arena_bytes;\n",
+    #dlPackReadOnlyTensor(_) -> "    DLManagedTensorVersioned *tensor;\n",
+  };
+  res_struct = "struct "
+    ++ plan.result_struct_name
+    ++ " {\n    uint32_t tag;\n    uint32_t invalid_param_index;\n"
+    ++ res_extra
+    ++ "};\n";
+  match emit_wrapper_struct_asserts(arena, cache, manifest, plan) {
+    #err(e) -> #err(e),
+    #ok(w_asserts) -> {
+      plist0 = loop i {
+        initial .acc = "";
+        while i < f.params.len;
+        p = f.params[i] else #outOfBounds -> export_param_plain("", 0);
+        if !p.has_default {
+          d = emit_c_declarator(arena, p.c_ty, p.name, manifest.standard);
+          acc' = if acc == "" then d else acc ++ ", " ++ d;
+        };
+      }.acc;
+      plist1 = match plan.opts_struct_name {
+        #none -> plist0,
+        #some(oname) -> {
+          oa = "const struct " ++ oname ++ " *opts";
+          if plist0 == "" then oa else plist0 ++ ", " ++ oa
+        },
+      };
+      plist = if plist1 == "" then "void" else plist1;
+      proto = "struct " ++ plan.result_struct_name ++ " " ++ sym ++ "(" ++ plist ++ ");\n";
+      free_p = if plan.needs_arena_return {
+        "void " ++ plan.result_struct_name ++ "_free(struct " ++ plan.result_struct_name ++ " *res);\n"
+      } else { "" };
+      #ok(opts_txt ++ tag_enum ++ res_struct ++ w_asserts ++ proto ++ free_p ++ "\n")
+    },
+  }
+}
+
+/// Default empty [ExportedFnPlan] for unreachable bounds arms.
+local empty_fn_plan(manifest: ExportManifest) -> ExportedFnPlan = ExportedFnPlan(
+  spec: ExportFnSpec(
+    c_symbol: "",
+    zed_name: "",
+    kind: #cExport,
+    params: [],
+    ret_c_ty: 0,
+    ret_mode: #directValue,
+    monomorph_args: [],
+    failure_atoms: [],
+  ),
+  call_abi: CallAbiPlan(
+    target: manifest.target,
+    ret: #void,
+    params: [],
+    shadow_space_bytes: 0,
+    stack_arg_bytes: 0,
+    variadic: false,
+  ),
+  call_digest: digest_zero(),
+  boundary_checks: [],
+  fp_isolation: #saveRestoreMxcsr,
+  opts_struct_name: #none,
+  result_struct_name: "",
+  needs_arena_return: false,
+  needs_dlpack: false,
+);
+
+/// Emits a complete self-contained ISO C11/C++11 `<prefix>.h` header for [manifest].
+emit_c_header(arena: CTypeArena, cache: LayoutCache, manifest: ExportManifest) -> #ok(Utf8String)
+  | #err(FfiExportError) {
+  pfx = manifest.prefix;
+  upper = str_to_upper_ascii(pfx);
+  pro = emit_header_prologue(pfx, upper, manifest) ++ emit_canonical_helpers(pfx, upper, manifest);
+  dl_res = if manifest.uses_dlpack { emit_dlpack_v1_decls(manifest.target, manifest.standard) } else {
+    #ok("")
+  };
+  match dl_res {
+    #err(e) -> #err(e),
+    #ok(dl_txt) -> match emit_exported_types(arena, cache, manifest) {
+      #err(e2) -> #err(e2),
+      #ok(ty_txt) -> {
+        fr = loop i {
+          initial .acc = pro ++ dl_txt ++ ty_txt;
+          initial .err: #none | #some(FfiExportError) = #none;
+          while i < manifest.functions.len && match err { #none -> true, #some(_) -> false };
+          fp = manifest.functions[i] else #outOfBounds -> empty_fn_plan(manifest);
+          match emit_exported_fn(arena, cache, manifest, fp) {
+            #err(e3) -> {
+              err' = #some(e3);
+            },
+            #ok(ftxt) -> {
+              acc' = acc ++ ftxt;
+            },
+          };
+        };
+        match fr.err {
+          #some(e) -> #err(e),
+          #none -> #ok(fr.acc ++ "#ifdef __cplusplus\n}\n#endif\n#endif /* " ++ upper ++ "_H */\n"),
+        }
+      },
+    },
+  }
+}
+
+/// Escapes special JSON string characters (`"`, `\`, `\n`, `\r`, `\t`, and `< 0x20`).
+escape_json(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  loop i {
+    initial .out = "";
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    piece = if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 10 { "\\n" } else if b == 13 {
+      "\\r"
+    } else if b == 9 { "\\t" } else if b < 32 {
+      hi = bitAnd(shr(b, 4), 15);
+      lo = bitAnd(b, 15);
+      "\\u00" ++ nibble_hex(hi) ++ nibble_hex(lo)
+    } else if b <= 127 { from_codepoint(b) } else { "?" };
+    out' = out ++ piece;
+  }.out
+}
+
+/// Formats Rust `Debug` name for [CAbiTarget] matching `emit_abi_dump_json`.
+local target_debug_name(t: CAbiTarget) -> Utf8String = match t {
+  #sysVAmd64 -> "SysVAmd64",
+  #aarch64Aapcs64 -> "Aarch64Aapcs64",
+  #win64 -> "Win64",
+  #wasm32 -> "Wasm32",
+  #rv32Im -> "Rv32Im",
+  #cortexM -> "CortexM",
+};
+
+/// Formats Rust `Debug` name for [AbiStandard] matching `emit_abi_dump_json`.
+local standard_debug_name(s: AbiStandard) -> Utf8String = match s { #c11 -> "C11", #cpp11 -> "Cpp11" };
+
+/// Emits the `"functions": [...]` JSON array body for [manifest].
+local emit_abi_dump_json_funcs(arena: CTypeArena, manifest: ExportManifest) -> Utf8String {
+  loop fi {
+    initial .acc = "  ],\n  \"functions\": [\n";
+    while fi < manifest.functions.len;
+    f = manifest.functions[fi] else #outOfBounds -> empty_fn_plan(manifest);
+    comma = if fi + 1 == manifest.functions.len then "" else ",";
+    ret_ty = emit_c_declarator(arena, f.spec.ret_c_ty, "", manifest.standard);
+    row = "    {\"c_symbol\": \""
+      ++ escape_json(f.spec.c_symbol)
+      ++ "\", \"zed_name\": \""
+      ++ escape_json(f.spec.zed_name)
+      ++ "\", \"ret_c\": \""
+      ++ escape_json(ret_ty)
+      ++ "\", \"fp_isolation\": \""
+      ++ fp_isolation_name(f.fp_isolation)
+      ++ "\", \"boundary_checks\": "
+      ++ fmt_int(f.boundary_checks.len)
+      ++ ", \"needs_arena\": "
+      ++ (if f.needs_arena_return then "true" else "false")
+      ++ ", \"needs_dlpack\": "
+      ++ (if f.needs_dlpack then "true" else "false")
+      ++ ", \"call_digest\": \""
+      ++ f.call_digest.to_hex
+      ++ "\"}"
+      ++ comma
+      ++ "\n";
+    acc' = acc ++ row;
+  }.acc
+}
+
+/// Emits a deterministic canonical JSON ABI schema matching `zedc abi dump --json`.
+emit_abi_dump_json(arena: CTypeArena, cache: LayoutCache, manifest: ExportManifest) -> #ok(Utf8String)
+  | #err(FfiExportError) {
+  def_te = TypeNameEntry(tid: 0, canonical_name: "", abi_digest: digest_zero(), size: 0, align: 1);
+  hdr = "{\n  \"prefix\": \""
+    ++ escape_json(manifest.prefix)
+    ++ "\",\n  \"version\": \""
+    ++ escape_json(manifest.version)
+    ++ "\",\n  \"target\": \""
+    ++ target_debug_name(manifest.target)
+    ++ "\",\n  \"standard\": \""
+    ++ standard_debug_name(manifest.standard)
+    ++ "\",\n  \"abi_hash\": \""
+    ++ manifest.abi_hash.to_hex
+    ++ "\",\n  \"uses_arena\": "
+    ++ (if manifest.uses_arena then "true" else "false")
+    ++ ",\n  \"uses_dlpack\": "
+    ++ (if manifest.uses_dlpack then "true" else "false")
+    ++ ",\n  \"types\": [\n";
+  tr = loop ti {
+    initial .acc = hdr;
+    initial .err: #none | #some(FfiExportError) = #none;
+    while ti < manifest.type_plan.ordered_types.len && match err { #none -> true, #some(_) -> false };
+    t = manifest.type_plan.ordered_types[ti] else #outOfBounds -> def_te;
+    comma = if ti + 1 == manifest.type_plan.ordered_types.len then "" else ",";
+    match layout_cache_get(cache, t.tid) {
+      #none -> {
+        err' = #some(#cLayout(#unknownTypeId(t.tid)));
+      },
+      lay -> {
+        fj = format_json_fields(lay, escape_json);
+        row = "    {\"name\": \""
+          ++ escape_json(t.canonical_name)
+          ++ "\", \"size\": "
+          ++ fmt_int(t.size)
+          ++ ", \"align\": "
+          ++ fmt_int(t.align)
+          ++ ", \"padding_gaps\": "
+          ++ fmt_int(lay.padding_gaps.len)
+          ++ ", \"fields\": "
+          ++ fj
+          ++ ", \"digest\": \""
+          ++ t.abi_digest.to_hex
+          ++ "\"}"
+          ++ comma
+          ++ "\n";
+        acc' = acc ++ row;
+      },
+    };
+  };
+  match tr.err {
+    #some(e) -> #err(e),
+    #none -> #ok(tr.acc ++ emit_abi_dump_json_funcs(arena, manifest) ++ "  ]\n}\n"),
+  }
+}

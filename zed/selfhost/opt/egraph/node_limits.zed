@@ -1,0 +1,216 @@
+//! E-graph resource limits (`EGraphLimits`), secret-violation kinds, and structured `EGraphError` values.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/node.rs (`EGraphLimits`, `SecretViolationKind`, and `EGraphError`) in
+//! pure `SyntaxMode::DotAssign` Zed. Split from `opt.egraph.node`, which keeps the operator tags and `ENode`,
+//! so each file stays under 500 lines.
+//!
+//! Invariants: an `EGraphError` with `tag == 0` means success; every other tag names exactly one failure and
+//! carries only the fields that failure uses. Complexity: every constructor is $O(1)$.
+
+// --- Resource Limits & Structured Errors ---
+
+/// Explicit anti-OOM and bounded-work configuration for an e-graph.
+///
+/// ## Fields
+/// - [max_nodes]: maximum total e-nodes that may be interned.
+/// - [max_classes]: maximum total e-classes that may be allocated.
+/// - [max_rebuild_steps]: maximum congruence-repair work steps per `rebuild`.
+/// - [max_ac_arity]: maximum operand arity in any single `AcMulti` multiset.
+struct EGraphLimits { max_nodes: int, max_classes: int, max_rebuild_steps: int, max_ac_arity: int }
+
+/// Returns the default [EGraphLimits] (`1M` nodes/classes, `2M` rebuild steps, `4096` AC arity).
+egraph_limits_default() -> EGraphLimits = EGraphLimits(
+  max_nodes: 1000000,
+  max_classes: 1000000,
+  max_rebuild_steps: 2000000,
+  max_ac_arity: 4096,
+);
+
+/// `@cryptosafe` violation: attempted a public-only rewrite on a secret class (`1`).
+svk_unsafe_rewrite() -> int = 1;
+
+/// `@cryptosafe` violation: attempted a rewrite that deletes a `Wipe` barrier (`2`).
+svk_wipe_elision() -> int = 2;
+
+/// Structured error returned by e-graph construction, lookup, union, and congruence closure.
+///
+/// Tag encoding: `0=Ok`, `1=InvalidLimits`, `2=InvalidClassId`, `3=InvalidNodeId`, `4=NodeLimitExceeded`,
+/// `5=ClassLimitExceeded`, `6=RebuildLimitExceeded`, `7=AcArityLimitExceeded`, `8=SecretInvariantViolation`,
+/// `9=UnionFindCapacity`.
+///
+/// ## Fields
+/// - [tag]: error discriminant (`0` means success).
+/// - [field]: invalid limit field name (`tag == 1`).
+/// - [id]: offending class/node handle or attempted AC arity (`tag == 2, 3, 7`).
+/// - [count]: arena count or configured limit (`tag == 2..=7`).
+/// - [lhs]: left e-class in a refused secret merge (`tag == 8`).
+/// - [rhs]: right e-class in a refused secret merge (`tag == 8`).
+/// - [reason]: `SecretViolationKind` tag (`1` or `2`, `tag == 8`).
+struct EGraphError { tag: int, field: Utf8String, id: int, count: int, lhs: int, rhs: int, reason: int }
+
+/// Constructs a no-error sentinel [EGraphError] (`tag == 0`).
+eg_err_ok() -> EGraphError = EGraphError(tag: 0, field: "", id: 0, count: 0, lhs: 0, rhs: 0, reason: 0);
+
+/// Returns `true` iff [err] represents success (`err.tag == 0`).
+///
+/// ## Params
+/// - [err]: [EGraphError] to inspect.
+///
+/// ## Returns
+/// `true` on success.
+eg_err_is_ok(err: EGraphError) -> bool = err.tag == 0;
+
+/// Constructs `EGraphError::InvalidLimits`.
+///
+/// ## Params
+/// - [field]: zero-valued limit field name.
+///
+/// ## Returns
+/// Error value with `tag == 1`.
+eg_err_invalid_limits(field: Utf8String) -> EGraphError = EGraphError(
+  tag: 1,
+  field:,
+  id: 0,
+  count: 0,
+  lhs: 0,
+  rhs: 0,
+  reason: 0,
+);
+
+/// Constructs `EGraphError::InvalidClassId`.
+///
+/// ## Params
+/// - [id]: out-of-bounds class handle.
+/// - [class_count]: allocated class count.
+///
+/// ## Returns
+/// Error value with `tag == 2`.
+eg_err_invalid_class(id: int, class_count: int) -> EGraphError = EGraphError(
+  tag: 2,
+  field: "",
+  id:,
+  count: class_count,
+  lhs: 0,
+  rhs: 0,
+  reason: 0,
+);
+
+/// Constructs `EGraphError::InvalidNodeId`.
+///
+/// ## Params
+/// - [id]: out-of-bounds node handle.
+/// - [node_count]: allocated node count.
+///
+/// ## Returns
+/// Error value with `tag == 3`.
+eg_err_invalid_node(id: int, node_count: int) -> EGraphError = EGraphError(
+  tag: 3,
+  field: "",
+  id:,
+  count: node_count,
+  lhs: 0,
+  rhs: 0,
+  reason: 0,
+);
+
+/// Constructs `EGraphError::NodeLimitExceeded`.
+///
+/// ## Params
+/// - [limit]: configured maximum node count.
+///
+/// ## Returns
+/// Error value with `tag == 4`.
+eg_err_node_limit(limit: int) -> EGraphError = EGraphError(
+  tag: 4,
+  field: "",
+  id: 0,
+  count: limit,
+  lhs: 0,
+  rhs: 0,
+  reason: 0,
+);
+
+/// Constructs `EGraphError::ClassLimitExceeded`.
+///
+/// ## Params
+/// - [limit]: configured maximum class count.
+///
+/// ## Returns
+/// Error value with `tag == 5`.
+eg_err_class_limit(limit: int) -> EGraphError = EGraphError(
+  tag: 5,
+  field: "",
+  id: 0,
+  count: limit,
+  lhs: 0,
+  rhs: 0,
+  reason: 0,
+);
+
+/// Constructs `EGraphError::RebuildLimitExceeded`.
+///
+/// ## Params
+/// - [limit]: configured maximum rebuild steps.
+///
+/// ## Returns
+/// Error value with `tag == 6`.
+eg_err_rebuild_limit(limit: int) -> EGraphError = EGraphError(
+  tag: 6,
+  field: "",
+  id: 0,
+  count: limit,
+  lhs: 0,
+  rhs: 0,
+  reason: 0,
+);
+
+/// Constructs `EGraphError::AcArityLimitExceeded`.
+///
+/// ## Params
+/// - [arity]: attempted AC operand count.
+/// - [limit]: configured maximum AC arity.
+///
+/// ## Returns
+/// Error value with `tag == 7`.
+eg_err_ac_arity_limit(arity: int, limit: int) -> EGraphError = EGraphError(
+  tag: 7,
+  field: "",
+  id: arity,
+  count: limit,
+  lhs: 0,
+  rhs: 0,
+  reason: 0,
+);
+
+/// Constructs `EGraphError::SecretInvariantViolation`.
+///
+/// ## Params
+/// - [lhs]: left e-class handle.
+/// - [rhs]: right e-class handle.
+/// - [reason]: `SecretViolationKind` tag (`1` or `2`).
+///
+/// ## Returns
+/// Error value with `tag == 8`.
+eg_err_secret_violation(lhs: int, rhs: int, reason: int) -> EGraphError = EGraphError(
+  tag: 8,
+  field: "",
+  id: 0,
+  count: 0,
+  lhs:,
+  rhs:,
+  reason:,
+);
+
+/// Constructs `EGraphError::UnionFindCapacity` when the underlying union-find forest overflows.
+///
+/// ## Returns
+/// Error value with `tag == 9`.
+eg_err_uf_capacity() -> EGraphError = EGraphError(
+  tag: 9,
+  field: "",
+  id: 0,
+  count: 0,
+  lhs: 0,
+  rhs: 0,
+  reason: 0,
+);

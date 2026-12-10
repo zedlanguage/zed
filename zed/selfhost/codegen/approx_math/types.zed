@@ -1,0 +1,239 @@
+//! Scalar descriptors, `@approx` error budgets, static domains, and kernel family enums.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math/types.rs
+
+/// Canonical BLAKE3 domain tag for `ApproxMathPlan.plan_digest`.
+approx_math_plan_domain() -> Utf8String = "zed.codegen.approx_math_plan.v1";
+
+/// Returns `true` iff [x] is a finite IEEE 754 `f64` (neither NaN nor infinite).
+f64_is_finite(x: f64) -> bool = x == x && x != 1.0 / 0.0 && x != -1.0 / 0.0;
+
+/// Returns IEEE 754 `|x|` with `-0.0 -> +0.0` and `NaN` preserved.
+f64_abs(x: f64) -> f64 = if x != x then x else if x == 0.0 then 0.0 else if x < 0.0 then -x else x;
+
+/// Rounds a non-negative `f64` below `2^52` to the nearest integer (ties to even).
+local f64_round_pos(a: f64) -> f64 = a + 4503599627370496.0 - 4503599627370496.0;
+
+/// Rounds finite `f64` [x] to the nearest integer with ties to even.
+f64_round_even(x: f64) -> f64 = if x != x
+  || x == 0.0
+  || x >= 4503599627370496.0
+  || x <= -4503599627370496.0 then x else if x < 0.0 then -f64_round_pos(-x) else f64_round_pos(x);
+
+/// Computes `floor(x)` for an IEEE 754 `f64`.
+f64_floor(x: f64) -> f64 = if x != x || x == 0.0 || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
+  x
+} else {
+  a = if x < 0.0 then -x else x;
+  r = f64_round_pos(a);
+  t = if r > a then r - 1.0 else r;
+  tr = if x < 0.0 then -t else t;
+  if x < 0.0 && tr > x then tr - 1.0 else tr
+};
+
+/// Computes IEEE 754 `sqrt(x)` iteratively via scaling, Newton-Raphson, and Dekker rounding.
+f64_sqrt(x: f64) -> f64 {
+  if x != x { x } else if x < 0.0 { 0.0 / 0.0 } else if x == 0.0 || x == 1.0 / 0.0 { x } else {
+    sc = loop {
+      initial .m = x;
+      initial .s = 1.0;
+      while m >= 4.0 || m < 0.25;
+      if m >= 16777216.0 {
+        m' = m * 0.000000059604644775390625;
+        s' = s * 4096.0;
+      } else if m < 0.000000059604644775390625 {
+        m' = m * 16777216.0;
+        s' = s * 0.000244140625;
+      } else if m >= 4.0 {
+        m' = m * 0.25;
+        s' = s * 2.0;
+      } else {
+        m' = m * 4.0;
+        s' = s * 0.5;
+      };
+    };
+    g = loop i {
+      initial .cur = 1.0;
+      while i < 12;
+      cur' = 0.5 * (cur + sc.m / cur);
+    }.cur;
+    p = g * g;
+    cg = 134217729.0 * g;
+    gh = cg - (cg - g);
+    gl = g - gh;
+    e = gh * gh - p + 2.0 * gh * gl + gl * gl;
+    rem = sc.m - p - e;
+    ulp_up = if g < 1.0 then 1.1102230246251565e-16 else 2.220446049250313e-16;
+    ulp_dn = if g <= 1.0 then 1.1102230246251565e-16 else 2.220446049250313e-16;
+    rg = if rem > g * ulp_up then g + ulp_up else if rem <= -(g * ulp_dn) then g - ulp_dn else g;
+    rg * sc.s
+  }
+}
+
+/// Evaluates fused multiply-add `a * b + c` using Dekker splitting when finite.
+f64_fma(a: f64, b: f64, c: f64) -> f64 {
+  p = a * b;
+  if !f64_is_finite(p) || !f64_is_finite(c) { p + c } else {
+    ca = 134217729.0 * a;
+    ah = ca - (ca - a);
+    al = a - ah;
+    cb = 134217729.0 * b;
+    bh = cb - (cb - b);
+    bl = b - bh;
+    pe = ah * bh - p + ah * bl + al * bh + al * bl;
+    s = p + c;
+    v = s - p;
+    se = p - (s - v) + (c - v);
+    if f64_is_finite(pe) && f64_is_finite(se) then s + (pe + se) else p + c
+  }
+}
+
+/// IEEE floating-point scalar carrier for vectorized `@approx` math lowering.
+type ApproxFloatKind = #f64 | #f32;
+
+/// Unit roundoff `u` (`2^-53` for `f64`, `2^-24` for `f32`).
+float_kind_unit_roundoff(fk: ApproxFloatKind) -> f64 = match fk {
+  #f64 -> 1.1102230246251565e-16,
+  #f32 -> 5.960464477539063e-8,
+};
+
+/// Number of SIMD lanes in a 128-bit Cranelift vector register (`2` or `4`).
+float_kind_lanes_128(fk: ApproxFloatKind) -> int = match fk { #f64 -> 2, #f32 -> 4 };
+
+/// Shift amount for element byte addressing (`3` for `f64`, `2` for `f32`).
+float_kind_log2_bytes(fk: ApproxFloatKind) -> int = match fk { #f64 -> 3, #f32 -> 2 };
+
+/// Canonical byte discriminant for BLAKE3 plan hashing (`1` or `2`).
+float_kind_tag(fk: ApproxFloatKind) -> int = match fk { #f64 -> 1, #f32 -> 2 };
+
+/// User-declared `@approx` error budget (`design/04-05 §4`).
+type ApproxBudget = #abs(f64) | #rel(f64) | #both(f64, f64);
+
+/// Returns `true` iff proved `(abs_err, rel_err)` satisfies every bound in [budget].
+approx_budget_is_satisfied(budget: ApproxBudget, abs_err: f64, rel_err: f64) -> bool = match budget {
+  #abs(a) -> f64_is_finite(abs_err) && abs_err <= a,
+  #rel(r) -> f64_is_finite(rel_err) && rel_err <= r,
+  #both(a, r) -> f64_is_finite(abs_err) && f64_is_finite(rel_err) && abs_err <= a && rel_err <= r,
+};
+
+/// Returns the absolute budget limit when [budget] constrains absolute error.
+approx_budget_abs_limit(budget: ApproxBudget) -> f64 | #none = match budget {
+  #abs(a) -> a,
+  #both(a, _) -> a,
+  #rel(_) -> #none,
+};
+
+/// Returns the relative budget limit when [budget] constrains relative error.
+approx_budget_rel_limit(budget: ApproxBudget) -> f64 | #none = match budget {
+  #rel(r) -> r,
+  #both(_, r) -> r,
+  #abs(_) -> #none,
+};
+
+/// Static closed finite input interval `[lo, hi]` for `@approx` synthesis.
+struct ApproxDomain { lo: f64, hi: f64 }
+
+/// Elementary functions supported by Remez minimax polynomials and PWL LUTs.
+type RemezFuncKind = #exp | #sin | #cos | #tanh | #sigmoid | #gelu;
+
+/// Complete list of all 6 supported elementary functions.
+remez_all_funcs() -> [RemezFuncKind] = [#exp, #sin, #cos, #tanh, #sigmoid, #gelu];
+
+/// Primary reduced interval `(lo, hi)` where range reduction can be elided.
+remez_primary_domain(func: RemezFuncKind) -> (f64, f64) = match func {
+  #exp -> (-0.34657359027997264, 0.34657359027997264),
+  #sin -> (-0.7853981633974483, 0.7853981633974483),
+  #cos -> (-0.7853981633974483, 0.7853981633974483),
+  #tanh -> (-1.0, 1.0),
+  #sigmoid -> (-1.0, 1.0),
+  #gelu -> (-1.0, 1.0),
+};
+
+/// Returns `true` iff [domain] lies completely inside `remez_primary_domain(func)`.
+remez_fits_primary_domain(func: RemezFuncKind, domain: ApproxDomain) -> bool {
+  p_lo, p_hi = remez_primary_domain(func);
+  domain.lo >= p_lo && domain.hi <= p_hi
+}
+
+/// Canonical byte discriminant of [func] for BLAKE3 plan hashing (`1..=6`).
+remez_func_tag(func: RemezFuncKind) -> int = match func {
+  #exp -> 1,
+  #sin -> 2,
+  #cos -> 3,
+  #tanh -> 4,
+  #sigmoid -> 5,
+  #gelu -> 6,
+};
+
+/// Polynomial evaluation schedule lowered into Cranelift SIMD IR.
+type PolyEvalScheme = #horner | #estrin;
+
+/// Canonical byte discriminant of [scheme] for BLAKE3 plan hashing (`1` or `2`).
+poly_eval_scheme_tag(scheme: PolyEvalScheme) -> int = match scheme { #horner -> 1, #estrin -> 2 };
+
+/// Specification bundling parameters for Remez minimax polynomial selection.
+struct RemezSpec {
+  func: RemezFuncKind,
+  float_kind: ApproxFloatKind,
+  domain: ApproxDomain,
+  budget: ApproxBudget,
+  scheme: PolyEvalScheme,
+}
+
+/// Hardware seed + Newton-Raphson refinement function family.
+type NewtonFuncKind = #rcp | #rsqrt | #sqrt;
+
+/// Canonical byte discriminant of [func] for BLAKE3 plan hashing (`1..=3`).
+newton_func_tag(func: NewtonFuncKind) -> int = match func { #rcp -> 1, #rsqrt -> 2, #sqrt -> 3 };
+
+/// Selected Newton-Raphson refinement strategy satisfying an `@approx` budget.
+type NewtonStrategy = #refined(int) | #exactIeeeFallback;
+
+/// Native Cranelift bilinear multiplication kernel variants.
+type BilinearKernelKind = #gaussComplexI64
+  | #deGrooteQuatI64
+  | #karatsuba2LimbI64
+  | #strassenWinograd2x2I64
+  | #strassenWinograd2x2F64
+  | #strassenWinograd2x2F32;
+
+/// Returns the float carrier for floating-point bilinear kernels, or `#none` for exact `i64`.
+bilinear_float_kind(kind: BilinearKernelKind) -> ApproxFloatKind | #none = match kind {
+  #strassenWinograd2x2F64 -> #f64,
+  #strassenWinograd2x2F32 -> #f32,
+  _ -> #none,
+};
+
+/// Number of scalar/block multiplications per item (`3`, `7`, or `8`).
+bilinear_mul_count(kind: BilinearKernelKind) -> int = match kind {
+  #gaussComplexI64 -> 3,
+  #karatsuba2LimbI64 -> 3,
+  #strassenWinograd2x2I64 -> 7,
+  #strassenWinograd2x2F64 -> 7,
+  #strassenWinograd2x2F32 -> 7,
+  #deGrooteQuatI64 -> 8,
+};
+
+/// Number of elements consumed from each input slice per batch item (`2` or `4`).
+bilinear_in_stride(kind: BilinearKernelKind) -> int = match kind {
+  #gaussComplexI64 -> 2,
+  #karatsuba2LimbI64 -> 2,
+  _ -> 4,
+};
+
+/// Number of elements written to output slice per batch item (`2`, `3`, or `4`).
+bilinear_out_stride(kind: BilinearKernelKind) -> int = match kind {
+  #gaussComplexI64 -> 2,
+  #karatsuba2LimbI64 -> 3,
+  _ -> 4,
+};
+
+/// Canonical byte discriminant of [kind] for BLAKE3 plan hashing (`1..=6`).
+bilinear_kind_tag(kind: BilinearKernelKind) -> int = match kind {
+  #gaussComplexI64 -> 1,
+  #deGrooteQuatI64 -> 2,
+  #karatsuba2LimbI64 -> 3,
+  #strassenWinograd2x2I64 -> 4,
+  #strassenWinograd2x2F64 -> 5,
+  #strassenWinograd2x2F32 -> 6,
+};

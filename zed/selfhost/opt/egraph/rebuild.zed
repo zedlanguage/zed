@@ -1,0 +1,418 @@
+//! Strictly iterative $O(n \log n)$ union and deferred congruence closure (`rebuild`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/rebuild.rs in pure `SyntaxMode::DotAssign` Zed. Enforces `@cryptosafe`
+//! secret-bit and `Wipe`-preservation invariants atomically before mutating union-find state, merges parent
+//! and node lists small-to-large, and repairs canonical hashcons entries in strictly iterative deferred
+//! waves.
+//!
+//! Invariants: `eg_union` checks the `@cryptosafe` secret and `Wipe` rules before it changes any union-find
+//! state, so a refused merge leaves the e-graph as it was; merging two classes that are already equal changes
+//! nothing and reports `merged == false`; parent lists merge small into large; after a rebuild that returns
+//! no error, every hashcons entry is keyed by canonical children and congruent nodes share a class; a rebuild
+//! that would exceed `max_rebuild_steps` returns an error. Complexity: amortized $O(n \log n)$ parent moves
+//! over all unions; $O(p)$ per class repair for $p$ parents.
+
+import opt.egraph.analysis.{
+  EClassData,
+  MergeReason,
+  ParentRef,
+  check_merge_secret_invariant,
+  cl_join,
+  cl_unknown,
+  eclass_data_empty,
+  mr_congruence,
+  parent_ref_empty,
+};
+
+import opt.egraph.core.{
+  CongruencePair,
+  EGraph,
+  cong_pair_empty,
+  eg_classes_set,
+  eg_find,
+  eg_propagate_secret_worklist,
+};
+
+import opt.egraph.core_map.{enmap_get, enmap_insert, enmap_new, enmap_remove, enode_arr_set};
+
+import opt.egraph.node.{enode_empty};
+
+import opt.egraph.node_limits.{EGraphError, eg_err_is_ok, eg_err_ok, eg_err_rebuild_limit};
+
+import opt.egraph.node_ops.{enode_canonicalize, enode_eq};
+
+import opt.egraph.proof_log.{pf_record_merge};
+
+import ds.union_find.{uf_find, uf_union};
+
+import zir.arr.{concat_ints, get_int, sort_dedup_ints};
+
+// --- Result & Telemetry Types ---
+
+/// Summary statistics returned by [eg_rebuild].
+///
+/// ## Fields
+/// - [waves]: number of deferred repair waves executed until fixpoint.
+/// - [repair_steps]: total repair work steps executed across all waves.
+/// - [congruence_merges]: number of congruence merges discovered and applied.
+struct RebuildStats { waves: int, repair_steps: int, congruence_merges: int }
+
+/// Returns zero-initialized [RebuildStats].
+rebuild_stats_zero() -> RebuildStats = RebuildStats(waves: 0, repair_steps: 0, congruence_merges: 0);
+
+/// Result of an [eg_union] merge operation.
+///
+/// ## Fields
+/// - [eg]: updated `EGraph`.
+/// - [leader]: surviving canonical `EClassId` (`0` on error).
+/// - [merged]: `true` iff the two classes were previously distinct.
+/// - [err]: `EGraphError` (`tag == 0` on success).
+struct EgUnionResult { eg: EGraph, leader: int, merged: bool, err: EGraphError }
+
+/// Result of an [eg_rebuild] deferred congruence-closure pass.
+///
+/// ## Fields
+/// - [eg]: updated `EGraph`.
+/// - [stats]: [RebuildStats] accumulated up to completion or limit error.
+/// - [err]: `EGraphError` (`tag == 0` on success).
+struct EgRebuildResult { eg: EGraph, stats: RebuildStats, err: EGraphError }
+
+// --- Small-to-Large Helpers & Secret Flip Collection ---
+
+/// Appends every element of `ParentRef` array [b] onto [a] in $O(|b|)$ amortized time.
+///
+/// ## Params
+/// - [a]: destination `ParentRef` array (consumed uniquely).
+/// - [b]: source `ParentRef` array to append.
+///
+/// ## Returns
+/// Concatenated `ParentRef` array.
+local parent_concat(a: [ParentRef], b: [ParentRef]) -> [ParentRef] {
+  loop i {
+    initial .out = a;
+    while i < b.len;
+    out' = out.push(b[i] else #outOfBounds -> parent_ref_empty());
+  }.out
+}
+
+/// Marks non-secret parents of the newly tainted side secret and returns them as worklist seeds.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [scan_parents]: `ParentRef` list of the side whose secret bit just flipped `false -> true`.
+///
+/// ## Returns
+/// Tuple `(updated_eg, secret_seed_roots)`.
+local collect_secret_seeds(eg: EGraph, scan_parents: [ParentRef]) -> (EGraph, [int]) {
+  res = loop i {
+    initial .uf = eg.uf;
+    initial .cs = eg.classes;
+    initial .seeds: [int] = [];
+    while i < scan_parents.len;
+    pref = scan_parents[i] else #outOfBounds -> parent_ref_empty();
+    (u1, root) = uf_find(uf, pref.class_id);
+    uf' = u1;
+    pdata: EClassData = cs[root] else #outOfBounds -> eclass_data_empty();
+    if !pdata.secret {
+      cs' = eg_classes_set(cs, root, pdata with { secret = true });
+      seeds' = seeds.push(root);
+    };
+  };
+  (eg with { uf = res.uf, classes = res.cs }, res.seeds)
+}
+
+// --- Atomic Union Operations ---
+
+/// Merges two already-distinct canonical classes [ra] and [rb], recording proof and taint updates.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [ra]: left canonical `EClassId`.
+/// - [rb]: right canonical `EClassId`.
+/// - [lhs_node]: left witness `ENodeId`.
+/// - [rhs_node]: right witness `ENodeId`.
+/// - [reason]: merge justification (`MergeReason`).
+///
+/// ## Returns
+/// Tuple `(updated_eg, winning_leader)`.
+eg_union_distinct(eg: EGraph, ra: int, rb: int, lhs_node: int, rhs_node: int, reason: MergeReason) -> (
+  EGraph,
+  int,
+) {
+  (uf1, winner) = uf_union(eg.uf, ra, rb);
+  loser = if winner == ra then rb else ra;
+  eg1 = eg with { uf = uf1, num_live_classes = eg.num_live_classes - 1 };
+
+  w_orig: EClassData = eg1.classes[winner] else #outOfBounds -> eclass_data_empty();
+  l_orig: EClassData = eg1.classes[loser] else #outOfBounds -> eclass_data_empty();
+  // Clear absorbed loser class vectors to avoid duplicate ownership.
+  l_cleared = l_orig with { nodes = [], parents = [], const_val = cl_unknown() };
+  eg2 = eg1 with { classes = eg_classes_set(eg1.classes, loser, l_cleared) };
+
+  // Collect parent seeds when exactly one merged class carried the `@cryptosafe` secret bit.
+  (eg3, seeds) = if w_orig.secret == l_orig.secret { (eg2, []) } else if w_orig.secret {
+    collect_secret_seeds(eg2, l_orig.parents)
+  } else { collect_secret_seeds(eg2, w_orig.parents) };
+
+  // Merge node and parent lists small-to-large into the surviving canonical leader.
+  w_cur: EClassData = eg3.classes[winner] else #outOfBounds -> eclass_data_empty();
+  merged_nodes = if w_cur.nodes.len < l_orig.nodes.len { concat_ints(l_orig.nodes, w_cur.nodes) } else {
+    concat_ints(w_cur.nodes, l_orig.nodes)
+  };
+  merged_parents = if w_cur.parents.len < l_orig.parents.len {
+    parent_concat(l_orig.parents, w_cur.parents)
+  } else { parent_concat(w_cur.parents, l_orig.parents) };
+  w_next = w_cur with {
+    secret = w_orig.secret || l_orig.secret,
+    has_wipe = w_cur.has_wipe || l_orig.has_wipe,
+    const_val = cl_join(w_cur.const_val, l_orig.const_val),
+    nodes = merged_nodes,
+    parents = merged_parents,
+  };
+  (pf2, _) = pf_record_merge(eg3.proof_log, lhs_node, rhs_node, ra, rb, reason);
+  eg4 = eg3 with {
+    classes = eg_classes_set(eg3.classes, winner, w_next),
+    proof_log = pf2,
+    pending = eg3.pending.push(winner),
+    clean = false,
+  };
+  eg5 = if seeds.len > 0 then eg_propagate_secret_worklist(eg4, seeds) else eg4;
+  (eg5, winner)
+}
+
+/// Merges e-classes [a] and [b] with [reason], checking `@cryptosafe` invariants fail-closed.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [a]: left `EClassId`.
+/// - [b]: right `EClassId`.
+/// - [reason]: merge justification (`MergeReason`).
+///
+/// ## Returns
+/// [EgUnionResult] with surviving leader, `merged` flag, and error status.
+eg_union(eg: EGraph, a: int, b: int, reason: MergeReason) -> EgUnionResult {
+  fa = eg_find(eg, a);
+  if !eg_err_is_ok(fa.err) { EgUnionResult(eg: fa.eg, leader: 0, merged: false, err: fa.err) } else {
+    fb = eg_find(fa.eg, b);
+    if !eg_err_is_ok(fb.err) { EgUnionResult(eg: fb.eg, leader: 0, merged: false, err: fb.err) } else {
+      ra = fa.id;
+      rb = fb.id;
+      da: EClassData = fb.eg.classes[ra] else #outOfBounds -> eclass_data_empty();
+      db: EClassData = fb.eg.classes[rb] else #outOfBounds -> eclass_data_empty();
+      serr = check_merge_secret_invariant(ra, rb, da, db, reason);
+      if !eg_err_is_ok(serr) { EgUnionResult(eg: fb.eg, leader: 0, merged: false, err: serr) } else if ra
+        == rb { EgUnionResult(eg: fb.eg, leader: ra, merged: false, err: eg_err_ok()) } else {
+        orig_a: EClassData = fb.eg.classes[a] else #outOfBounds -> eclass_data_empty();
+        orig_b: EClassData = fb.eg.classes[b] else #outOfBounds -> eclass_data_empty();
+        (eg2, winner) = eg_union_distinct(fb.eg, ra, rb, orig_a.rep_node, orig_b.rep_node, reason);
+        EgUnionResult(eg: eg2, leader: winner, merged: true, err: eg_err_ok())
+      }
+    }
+  }
+}
+
+// --- Deferred Congruence Closure (`rebuild`) ---
+
+/// Re-canonicalizes parent e-node [p_node] in `hashcons`, queuing any discovered congruence pair.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [p_node]: parent `ENodeId` to rehash.
+///
+/// ## Returns
+/// Updated `EGraph`.
+local rehash_parent(eg: EGraph, p_node: int) -> EGraph {
+  raw_cls = get_int(eg.node_class, p_node, 0);
+  (uf1, p_class) = uf_find(eg.uf, raw_cls);
+  old_key = eg.canon_nodes[p_node] else #outOfBounds -> enode_empty();
+  (uf2, new_key) = enode_canonicalize(old_key, uf1);
+  // Remove stale hashcons entry whenever canonical child leaders changed.
+  (hc1, cnodes1) = if !enode_eq(new_key, old_key) {
+    (enmap_remove(eg.hashcons, old_key), enode_arr_set(eg.canon_nodes, p_node, new_key))
+  } else { (eg.hashcons, eg.canon_nodes) };
+  hit = enmap_get(hc1, new_key);
+  if hit.found {
+    (uf3, hit_root) = uf_find(uf2, hit.val_a);
+    pms = if hit_root != p_class {
+      eg.pending_merges.push(
+        CongruencePair(lhs_node: p_node, rhs_node: hit.val_b, lhs_class: p_class, rhs_class: hit_root),
+      )
+    } else { eg.pending_merges };
+    eg with { uf = uf3, canon_nodes = cnodes1, hashcons = hc1, pending_merges = pms }
+  } else {
+    hc2 = enmap_insert(hc1, new_key, p_class, p_node);
+    eg with { uf = uf2, canon_nodes = cnodes1, hashcons = hc2 }
+  }
+}
+
+/// Deduplicates canonicalized parent references for class [c] and queues intra-parent congruences.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [c]: canonical `EClassId` being repaired.
+/// - [parents]: previously rehashed `ParentRef` list.
+///
+/// ## Returns
+/// Updated `EGraph` with deduplicated `classes[c].parents`.
+local dedup_parents(eg: EGraph, c: int, parents: [ParentRef]) -> EGraph {
+  res = loop i {
+    initial .g = eg;
+    initial seen = enmap_new(parents.len);
+    initial .deduped: [ParentRef] = [];
+    while i < parents.len;
+    pref = parents[i] else #outOfBounds -> parent_ref_empty();
+    p_node = pref.node;
+    (uf1, p_class) = uf_find(g.uf, get_int(g.node_class, p_node, 0));
+    key = g.canon_nodes[p_node] else #outOfBounds -> enode_empty();
+    hit = enmap_get(seen, key);
+    if hit.found {
+      (uf2, hit_root) = uf_find(uf1, hit.val_b);
+      if hit_root != p_class {
+        pair = CongruencePair(lhs_node: p_node, rhs_node: hit.val_a, lhs_class: p_class, rhs_class: hit_root);
+        g' = g with { uf = uf2, pending_merges = g.pending_merges.push(pair) };
+        deduped' = deduped.push(ParentRef(node: p_node, class_id: p_class));
+      } else {
+        g' = g with { uf = uf2 };
+      };
+    } else {
+      seen' = enmap_insert(seen, key, p_node, p_class);
+      hc_hit = enmap_get(g.hashcons, key);
+      if hc_hit.found {
+        (uf2, hc_root) = uf_find(uf1, hc_hit.val_a);
+        hc2 = if hc_root == p_class then enmap_insert(g.hashcons, key, p_class, p_node) else g.hashcons;
+        g' = g with { uf = uf2, hashcons = hc2 };
+      } else {
+        g' = g with { uf = uf1 };
+      };
+      deduped' = deduped.push(ParentRef(node: p_node, class_id: p_class));
+    };
+  };
+  cur: EClassData = res.g.classes[c] else #outOfBounds -> eclass_data_empty();
+  res.g with { classes = eg_classes_set(res.g.classes, c, cur with { parents = res.deduped }) }
+}
+
+/// Repairs all parent hashcons entries of canonical class [c] subject to `max_rebuild_steps`.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [c]: canonical `EClassId`.
+/// - [steps]: running step counter.
+///
+/// ## Returns
+/// Tuple `(updated_eg, next_steps, err)`.
+local repair_class(eg: EGraph, c: int, steps: int) -> (EGraph, int, EGraphError) {
+  s1 = steps + 1;
+  if s1 > eg.limits.max_rebuild_steps { (eg, s1, eg_err_rebuild_limit(eg.limits.max_rebuild_steps)) } else {
+    cur: EClassData = eg.classes[c] else #outOfBounds -> eclass_data_empty();
+    parents = cur.parents;
+    eg0 = eg with { classes = eg_classes_set(eg.classes, c, cur with { parents = [] }) };
+    // Rehash every parent e-node while counting bounded repair work steps.
+    rh = loop i {
+      initial .g = eg0;
+      initial .st = s1;
+      initial .err = eg_err_ok();
+      while i < parents.len && eg_err_is_ok(err);
+      st_next = st + 1;
+      st' = st_next;
+      if st_next > g.limits.max_rebuild_steps {
+        c_now: EClassData = g.classes[c] else #outOfBounds -> eclass_data_empty();
+        g' = g with { classes = eg_classes_set(g.classes, c, c_now with { parents = parents }) };
+        err' = eg_err_rebuild_limit(g.limits.max_rebuild_steps);
+      } else {
+        pref = parents[i] else #outOfBounds -> parent_ref_empty();
+        g' = rehash_parent(g, pref.node);
+      };
+    };
+    if !eg_err_is_ok(rh.err) { (rh.g, rh.st, rh.err) } else {
+      (dedup_parents(rh.g, c, parents), rh.st, eg_err_ok())
+    }
+  }
+}
+
+/// Executes one deferred congruence-repair wave over `eg.pending`.
+///
+/// ## Params
+/// - [eg]: active `EGraph` with non-empty `pending`.
+/// - [stats]: accumulated [RebuildStats].
+///
+/// ## Returns
+/// Tuple `(updated_eg, updated_stats, err)`.
+local run_rebuild_wave(eg: EGraph, stats: RebuildStats) -> (EGraph, RebuildStats, EGraphError) {
+  raw_wave = eg.pending;
+  // Canonicalize and deduplicate pending leaders for this wave.
+  cw = loop i {
+    initial .uf = eg.uf;
+    initial .out: [int] = [];
+    while i < raw_wave.len;
+    (u1, root) = uf_find(uf, get_int(raw_wave, i, 0));
+    uf' = u1;
+    out' = out.push(root);
+  };
+  wave = sort_dedup_ints(cw.out);
+  eg0 = eg with { uf = cw.uf, pending = [] };
+  // Repair every unique canonical class in the wave; restore unprocessed tail on limit hit.
+  rep = loop i {
+    initial .g = eg0;
+    initial .steps = stats.repair_steps;
+    initial .err = eg_err_ok();
+    while i < wave.len && eg_err_is_ok(err);
+    (u1, root) = uf_find(g.uf, get_int(wave, i, 0));
+    (g2, s2, rerr) = repair_class(g with { uf = u1 }, root, steps);
+    steps' = s2;
+    if !eg_err_is_ok(rerr) {
+      rest = wave.slice(i, wave.len);
+      g' = g2 with { pending = concat_ints(g2.pending, rest), clean = false };
+      err' = rerr;
+    } else {
+      g' = g2;
+    };
+  };
+  if !eg_err_is_ok(rep.err) {
+    st2 = stats with { waves = stats.waves + 1, repair_steps = rep.steps };
+    (rep.g, st2, rep.err)
+  } else {
+    // Apply all queued congruence merges discovered during this wave.
+    merges = rep.g.pending_merges;
+    mg = loop i {
+      initial .g = rep.g with { pending_merges = [] };
+      initial .cm = stats.congruence_merges;
+      while i < merges.len;
+      pair = merges[i] else #outOfBounds -> cong_pair_empty();
+      (ufa, ra) = uf_find(g.uf, pair.lhs_class);
+      (ufb, rb) = uf_find(ufa, pair.rhs_class);
+      g1 = g with { uf = ufb };
+      if ra != rb {
+        (g2, _) = eg_union_distinct(g1, ra, rb, pair.lhs_node, pair.rhs_node, mr_congruence());
+        g' = g2;
+        cm' = cm + 1;
+      } else {
+        g' = g1;
+      };
+    };
+    st2 = RebuildStats(waves: stats.waves + 1, repair_steps: rep.steps, congruence_merges: mg.cm);
+    (mg.g, st2, eg_err_ok())
+  }
+}
+
+/// Runs strictly iterative deferred congruence closure until fixpoint or `max_rebuild_steps`.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+///
+/// ## Returns
+/// [EgRebuildResult] with updated `EGraph`, [RebuildStats], and error status.
+eg_rebuild(eg: EGraph) -> EgRebuildResult {
+  res = loop {
+    initial .g = eg;
+    initial .stats = rebuild_stats_zero();
+    initial .err = eg_err_ok();
+    while g.pending.len > 0 && eg_err_is_ok(err);
+    (g2, st2, werr) = run_rebuild_wave(g, stats);
+    g' = g2;
+    stats' = st2;
+    err' = werr;
+  };
+  if !eg_err_is_ok(res.err) { EgRebuildResult(eg: res.g, stats: res.stats, err: res.err) } else {
+    EgRebuildResult(eg: res.g with { clean = true }, stats: res.stats, err: eg_err_ok())
+  }
+}

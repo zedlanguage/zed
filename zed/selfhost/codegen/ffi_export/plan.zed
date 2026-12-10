@@ -1,0 +1,442 @@
+//! Strictly iterative `O(V + E)` `@export("c")` / `@export("dlpack")` ABI trampoline planner.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_export/plan.rs
+
+import codegen.c_abi.classify_targets.{CallAbiPlan};
+
+import codegen.c_abi.emit_cg.{compute_type_abi_digest};
+
+import codegen.c_abi.layout.{LayoutCache, layout_cache_get, solve_all_layouts};
+
+import codegen.c_abi.types.{
+  CFnPtrSig,
+  CTaggedVariant,
+  CType,
+  CTypeArena,
+  CTypeId,
+  c_field_new,
+  c_type_arena_get,
+};
+
+import codegen.ffi_export.plan_wrapper.{
+  WrapperSigEntry,
+  classify_all_wrapper_abis,
+  collect_nested_struct_checks,
+  compute_manifest_digest,
+};
+
+import hash.digest.{Digest, digest_zero};
+
+import codegen.ffi_export.spec.{
+  BoundaryCheckStep,
+  ExportFnSpec,
+  ExportManifest,
+  ExportModuleSpec,
+  ExportedFnPlan,
+  FfiExportError,
+  TypeNameEntry,
+  TypeNamePlan,
+  export_param_plain,
+  fp_isolation_for_target,
+};
+
+import codegen.ffi_export.spec_validate.{is_valid_c_ident, validate_module_spec};
+
+/// Returns `true` iff [ty_opt] is a declared composite (`struct`, `union`, `enum`, `taggedUnion`).
+local is_declared_composite(ty_opt: CType | #none) -> bool = match ty_opt {
+  #cStruct(_) -> true,
+  #cUnion(_) -> true,
+  #cEnum(_) -> true,
+  #taggedUnion(_) -> true,
+  _ -> false,
+};
+
+/// Returns the composite tag name of [ty], or `""` for non-composite types.
+local composite_name(ty: CType) -> Utf8String = match ty {
+  #cStruct(d) -> d.name,
+  #cUnion(d) -> d.name,
+  #cEnum(d) -> d.name,
+  #taggedUnion(d) -> d.name,
+  _ -> "",
+};
+
+/// Pushes by-value dependencies onto [stack0] and pointer/fn-ptr targets onto [roots0].
+local push_value_and_deferred(ty: CType, stack0: [(CTypeId, bool)], roots0: [CTypeId]) -> (
+  [(CTypeId, bool)],
+  [CTypeId],
+) = match ty {
+  #array(a) -> (stack0.push((a.elem, false)), roots0),
+  #pointer(pi) -> (stack0, roots0.push(pi.pointee)),
+  #fnPtr(sig) -> {
+    r1 = loop i {
+      initial .r = roots0;
+      while i < sig.params.len;
+      r' = r.push(sig.params[i] else #outOfBounds -> -1);
+    }.r;
+    (stack0, r1.push(sig.ret))
+  },
+  #cStruct(d) -> {
+    s1 = loop i {
+      initial .s = stack0;
+      while i < d.fields.len;
+      f = d.fields[d.fields.len - 1 - i] else #outOfBounds -> c_field_new("", -1);
+      s' = s.push((f.ty, false));
+    }.s;
+    (s1, roots0)
+  },
+  #cUnion(d) -> {
+    s1 = loop i {
+      initial .s = stack0;
+      while i < d.fields.len;
+      f = d.fields[d.fields.len - 1 - i] else #outOfBounds -> c_field_new("", -1);
+      s' = s.push((f.ty, false));
+    }.s;
+    (s1, roots0)
+  },
+  #taggedUnion(d) -> {
+    def_v = CTaggedVariant(name: "", tag: 0, payload: #none);
+    s1 = loop i {
+      initial .s = stack0;
+      while i < d.variants.len;
+      v = d.variants[d.variants.len - 1 - i] else #outOfBounds -> def_v;
+      s' = match v.payload { #some(pid) -> s.push((pid, false)), #none -> s };
+    }.s;
+    (s1, roots0)
+  },
+  _ -> (stack0, roots0),
+};
+
+/// Seed initial root `CTypeId`s from `spec.exported_types` and all function params/returns.
+local initial_export_roots(spec: ExportModuleSpec) -> [CTypeId] {
+  def_fn: ExportFnSpec = ExportFnSpec(
+    c_symbol: "",
+    zed_name: "",
+    kind: #cExport,
+    params: [],
+    ret_c_ty: 0,
+    ret_mode: #directValue,
+    monomorph_args: [],
+    failure_atoms: [],
+  );
+  loop fi {
+    initial .rs = spec.exported_types;
+    while fi < spec.functions.len;
+    f = spec.functions[fi] else #outOfBounds -> def_fn;
+    rs1 = loop pi {
+      initial .a = rs;
+      while pi < f.params.len;
+      a' = a.push((f.params[pi] else #outOfBounds -> export_param_plain("", 0)).c_ty);
+    }.a;
+    rs' = rs1.push(f.ret_c_ty);
+  }.rs
+}
+
+/// Collects reachable composite types in strict topological order plus reachable opaques.
+local collect_reachable_types(arena: CTypeArena, spec: ExportModuleSpec) -> #ok(([CTypeId], [CTypeId]))
+  | #err(FfiExportError) {
+  r = loop {
+    initial roots = initial_export_roots(spec);
+    initial cur = 0;
+    initial state: Map(CTypeId, int) = Map();
+    initial .order: [CTypeId] = [];
+    initial .opaques: [CTypeId] = [];
+    initial .err: #none | #some(FfiExportError) = #none;
+    while cur < roots.len && match err { #none -> true, #some(_) -> false };
+    root = roots[cur] else #outOfBounds -> -1;
+    cur' = cur + 1;
+    if !state.contains(root) {
+      empty_stk: [(CTypeId, bool)] = [];
+      dfs = loop {
+        initial stack: [(CTypeId, bool)] = [(root, false)];
+        initial .st = state;
+        initial .ord = order;
+        initial .opq = opaques;
+        initial .rts = roots;
+        initial .e2: #none | #some(FfiExportError) = #none;
+        while stack.len > 0 && match e2 { #none -> true, #some(_) -> false };
+        rest, item = stack.pop() else #empty -> (empty_stk, (-1, false));
+        tid, exp = item;
+        if exp {
+          if (st.get(tid) else #notFound -> 0) != 2 {
+            st' = st.set(tid, 2);
+            ty_o = c_type_arena_get(arena, tid);
+            if is_declared_composite(ty_o) {
+              ord' = ord.push(tid);
+            } else if match ty_o { #opaque(_) -> true, _ -> false } {
+              opq' = opq.push(tid);
+            };
+          };
+          stack' = rest;
+        } else if st.contains(tid) {
+          stack' = rest;
+        } else {
+          match c_type_arena_get(arena, tid) {
+            #none -> {
+              e2' = #some(#cLayout(#unknownTypeId(tid)));
+              stack' = rest;
+            },
+            ty -> {
+              st' = st.set(tid, 1);
+              ns, nr = push_value_and_deferred(ty, rest.push((tid, true)), rts);
+              stack' = ns;
+              rts' = nr;
+            },
+          };
+        };
+      };
+      state' = dfs.st;
+      order' = dfs.ord;
+      opaques' = dfs.opq;
+      roots' = dfs.rts;
+      err' = dfs.e2;
+    };
+  };
+  match r.err { #some(e) -> #err(e), #none -> #ok((r.order, r.opaques)) }
+}
+
+/// Validates and collects reachable opaque struct forward-declaration names.
+local collect_opaque_names(
+  arena: CTypeArena,
+  opq_tids: [CTypeId],
+  cnames: Map(Utf8String, bool),
+  snames: Map(Utf8String, bool),
+) -> #ok([Utf8String]) | #err(FfiExportError) {
+  r = loop i {
+    initial .opqs: [Utf8String] = [];
+    initial seen: Map(Utf8String, bool) = Map();
+    initial .err: #none | #some(FfiExportError) = #none;
+    while i < opq_tids.len && match err { #none -> true, #some(_) -> false };
+    tid = opq_tids[i] else #outOfBounds -> -1;
+    n_err, n_seen, n_opqs = match c_type_arena_get(arena, tid) {
+      #opaque(nm) -> if !is_valid_c_ident(nm) {
+        (#some(#invalidIdentifier("type_name", nm)), seen, opqs)
+      } else if !snames.contains(nm) {
+        if cnames.contains(nm) { (#some(#duplicateTypeName(nm)), seen, opqs) } else if !seen.contains(nm) {
+          (err, seen.set(nm, true), opqs.push(nm))
+        } else { (err, seen, opqs) }
+      } else { (err, seen, opqs) },
+      _ -> (err, seen, opqs),
+    };
+    err' = n_err;
+    seen' = n_seen;
+    opqs' = n_opqs;
+  };
+  match r.err { #some(e) -> #err(e), #none -> #ok(r.opqs) }
+}
+
+/// Builds the canonical deduplicated topological [TypeNamePlan].
+local build_type_name_plan(arena: CTypeArena, cache: LayoutCache, spec: ExportModuleSpec) -> #ok(TypeNamePlan)
+  | #err(FfiExportError) {
+  match collect_reachable_types(arena, spec) {
+    #err(e) -> #err(e),
+    #ok((order, opq_tids)) -> {
+      r1 = loop i {
+        initial .ordered: [TypeNameEntry] = [];
+        initial .nbt: Map(CTypeId, Utf8String) = Map();
+        initial .cnames: Map(Utf8String, bool) = Map();
+        initial .snames: Map(Utf8String, bool) = Map();
+        initial .err: #none | #some(FfiExportError) = #none;
+        while i < order.len && match err { #none -> true, #some(_) -> false };
+        tid = order[i] else #outOfBounds -> -1;
+        match c_type_arena_get(arena, tid) {
+          #none -> {
+            err' = #some(#cLayout(#unknownTypeId(tid)));
+          },
+          ty -> match layout_cache_get(cache, tid) {
+            #none -> {
+              err' = #some(#cLayout(#unknownTypeId(tid)));
+            },
+            lay -> {
+              nm = composite_name(ty);
+              if !is_valid_c_ident(nm) {
+                err' = #some(#invalidIdentifier("type_name", nm));
+              } else if cnames.contains(nm) {
+                err' = #some(#duplicateTypeName(nm));
+              } else {
+                match compute_type_abi_digest(arena, cache, tid) {
+                  #err(ce) -> {
+                    err' = #some(#cLayout(ce));
+                  },
+                  #ok(dig) -> {
+                    cnames' = cnames.set(nm, true);
+                    if match ty { #cStruct(_) -> true, #taggedUnion(_) -> true, _ -> false } {
+                      snames' = snames.set(nm, true);
+                    };
+                    nbt' = nbt.set(tid, nm);
+                    ent = TypeNameEntry(
+                      tid:,
+                      canonical_name: nm,
+                      abi_digest: dig,
+                      size: lay.size,
+                      align: lay.align,
+                    );
+                    ordered' = ordered.push(ent);
+                  },
+                };
+              };
+            },
+          },
+        };
+      };
+      match r1.err {
+        #some(e) -> #err(e),
+        #none -> match collect_opaque_names(arena, opq_tids, r1.cnames, r1.snames) {
+          #err(e2) -> #err(e2),
+          #ok(opqs) -> #ok(TypeNamePlan(ordered_types: r1.ordered, opaque_names: opqs, name_by_tid: r1.nbt)),
+        },
+      }
+    },
+  }
+}
+
+/// Synthesizes entry-boundary checks for all parameters of [f].
+local build_boundary_checks(arena: CTypeArena, prefix: Utf8String, f: ExportFnSpec) -> [BoundaryCheckStep] {
+  str_name = prefix ++ "_str";
+  loop idx {
+    initial .out: [BoundaryCheckStep] = [];
+    while idx < f.params.len;
+    p = f.params[idx] else #outOfBounds -> export_param_plain("", 0);
+    out' = match p.contract {
+      #byValueScalarOrStruct -> collect_nested_struct_checks(arena, str_name, idx, p.name, p.c_ty, out),
+      #lentUtf8String -> out.push(
+        BoundaryCheckStep(param_index: idx, param_name: p.name, field_path: [], kind: #utf8AndTrailingNul),
+      ),
+      #lentSlice -> out.push(
+        BoundaryCheckStep(param_index: idx, param_name: p.name, field_path: [], kind: #nonNullIfNonEmpty),
+      ),
+      #lentSet -> out.push(
+        BoundaryCheckStep(
+          param_index: idx,
+          param_name: p.name,
+          field_path: [],
+          kind: #nonNullAndAscendingKeys,
+        ),
+      ),
+      #lentMap -> out.push(
+        BoundaryCheckStep(
+          param_index: idx,
+          param_name: p.name,
+          field_path: [],
+          kind: #nonNullPairAndAscendingKeys,
+        ),
+      ),
+      #lentTaggedUnion(tags) -> out.push(
+        BoundaryCheckStep(param_index: idx, param_name: p.name, field_path: [], kind: #validUnionTag(tags)),
+      ),
+      #heldTensorInput(ro, _, al) -> out.push(
+        BoundaryCheckStep(
+          param_index: idx,
+          param_name: p.name,
+          field_path: [],
+          kind: #dlPackTensorBoundary(ro, al),
+        ),
+      ),
+    };
+  }.out
+}
+
+/// Builds all [ExportedFnPlan] entries plus `(uses_arena, uses_dlpack)` flags.
+local assemble_fn_plans(
+  arena: CTypeArena,
+  spec: ExportModuleSpec,
+  wabis: [(WrapperSigEntry, CallAbiPlan, Digest)],
+) -> ([ExportedFnPlan], bool, bool) {
+  fp_iso = fp_isolation_for_target(spec.target);
+  def_fn: ExportFnSpec = ExportFnSpec(
+    c_symbol: "",
+    zed_name: "",
+    kind: #cExport,
+    params: [],
+    ret_c_ty: 0,
+    ret_mode: #directValue,
+    monomorph_args: [],
+    failure_atoms: [],
+  );
+  def_wa = (
+    WrapperSigEntry(
+      opts_struct_name: #none,
+      result_struct_name: "",
+      sig: CFnPtrSig(params: [], ret: 0, variadic: false),
+    ),
+    CallAbiPlan(
+      target: spec.target,
+      ret: #void,
+      params: [],
+      shadow_space_bytes: 0,
+      stack_arg_bytes: 0,
+      variadic: false,
+    ),
+    digest_zero(),
+  );
+  fr = loop i {
+    initial .fns: [ExportedFnPlan] = [];
+    initial .u_arena = false;
+    initial .u_dlpack = false;
+    while i < spec.functions.len && i < wabis.len;
+    f = spec.functions[i] else #outOfBounds -> def_fn;
+    w_ent, call_abi, call_digest = wabis[i] else #outOfBounds -> def_wa;
+    bchecks = build_boundary_checks(arena, spec.prefix, f);
+    n_ar = match f.ret_mode { #contiguousDagArena -> true, _ -> false };
+    has_ht = loop pi {
+      initial .hit = false;
+      while pi < f.params.len && !hit;
+      p = f.params[pi] else #outOfBounds -> export_param_plain("", 0);
+      hit' = match p.contract { #heldTensorInput(_, _, _) -> true, _ -> hit };
+    }.hit;
+    n_dl = f.kind == #dlPackExport
+      || match f.ret_mode { #dlPackReadOnlyTensor(_) -> true, _ -> false }
+      || has_ht;
+    if n_ar {
+      u_arena' = true;
+    };
+    if n_dl {
+      u_dlpack' = true;
+    };
+    fp = ExportedFnPlan(
+      spec: f,
+      call_abi:,
+      call_digest:,
+      boundary_checks: bchecks,
+      fp_isolation: fp_iso,
+      opts_struct_name: w_ent.opts_struct_name,
+      result_struct_name: w_ent.result_struct_name,
+      needs_arena_return: n_ar,
+      needs_dlpack: n_dl,
+    );
+    fns' = fns.push(fp);
+  };
+  (fr.fns, fr.u_arena, fr.u_dlpack)
+}
+
+/// Validates [spec], solves all target layouts, plans wrappers, and computes [ExportManifest].
+plan_c_exports(arena: CTypeArena, spec: ExportModuleSpec) -> #ok((LayoutCache, ExportManifest))
+  | #err(FfiExportError) {
+  match validate_module_spec(arena, spec) {
+    #err(e) -> #err(e),
+    #ok -> match solve_all_layouts(arena, spec.target, spec.standard) {
+      #err(ce) -> #err(#cLayout(ce)),
+      #ok(cache) -> match build_type_name_plan(arena, cache, spec) {
+        #err(e) -> #err(e),
+        #ok(type_plan) -> match classify_all_wrapper_abis(arena, spec) {
+          #err(e) -> #err(e),
+          #ok(wabis) -> {
+            fns, u_arena, u_dlpack = assemble_fn_plans(arena, spec, wabis);
+            abi_hash = compute_manifest_digest(spec, type_plan, fns, u_arena, u_dlpack);
+            manifest = ExportManifest(
+              prefix: spec.prefix,
+              version: spec.version,
+              target: spec.target,
+              standard: spec.standard,
+              abi_hash:,
+              type_plan:,
+              functions: fns,
+              uses_arena: u_arena,
+              uses_dlpack: u_dlpack,
+            );
+            #ok((cache, manifest))
+          },
+        },
+      },
+    },
+  }
+}

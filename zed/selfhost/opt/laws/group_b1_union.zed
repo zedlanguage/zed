@@ -1,0 +1,233 @@
+//! Law 9 (`FoldDisjointUnion`): `fold(a ++ b, z, ⊕)` -> `fold(a, z) ⊕ fold(b, z)`.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_b1.rs (`apply_fold_disjoint_union`, `try_fold_disjoint_one`,
+//! `match_gamma_theta_fold`, `emit_split_fold`, `emit_gamma_theta_fold`) 1-to-1 in pure
+//! `SyntaxMode::DotAssign` Zed directly over live `ZirModule`.
+
+import opt.laws.clone.{node_span, set_region_results};
+
+import opt.laws.group_b1_scan.{FoldEmitCtx, emit_fold_loop_branch};
+
+import opt.laws.group_b2.{b2_is_concrete_non_atom_type, b2_zir_type_eq};
+
+import opt.laws.group_b2_helpers.{init_is_identity_val, is_nonempty_array_cond, prim_inputs};
+
+import opt.laws.group_b2_monoid.{classify_prim_monoid};
+
+import opt.laws.group_c1b_fold.{match_fold_branches};
+
+import opt.laws.guards.{debug_filter_allows, is_float_type, is_pure_total_node};
+
+import opt.laws.index.{ModuleIndex, idx_producer};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_visit,
+  batch_downgrade_unique,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{batch_create_region, batch_emit_const, batch_emit_node, batch_emit_prim};
+
+import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr, region_slice_arr};
+
+import opt.laws.types.{LawConfig};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{IdSpan, PrimOp, id_span_empty};
+
+/// A `#gamma` candidate for Law 9: `(region, node, branches)`.
+///
+/// ## Fields
+/// - [region]: Enclosing `RegionId`.
+/// - [node]: `#gamma` `NodeId`.
+/// - [branches]: Branch `IdSpan` inside `region_pool`.
+struct GammaCand { region: int, node: int, branches: IdSpan }
+
+/// Result of [match_gamma_theta_fold].
+///
+/// ## Fields
+/// - [ok]: `true` when the `#gamma` is a splittable fold.
+/// - [out_fact]: Fold result `EdgeFact`.
+/// - [comb_prim]: Monoid `PrimOp`.
+/// - [u_nid]: `#arrayConcat` `NodeId` producing the source.
+struct FoldMatch { ok: bool, out_fact: EdgeFact, comb_prim: PrimOp, u_nid: int }
+
+/// Collects every `#gamma` node in region order.
+local collect_gamma_nodes(m: ZirModule) -> [GammaCand] = loop rid {
+  initial .out: [GammaCand] = [];
+  while rid < m.regions.len;
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  out' = loop ni {
+    initial .acc = out;
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> default_node();
+      acc' = match nd.kind {
+        #gamma(branches) -> acc.push(GammaCand(region: rid, node: nid, branches:)),
+        _ -> acc,
+      };
+    };
+  }.acc;
+}.out;
+
+/// Matches `Gamma(nonempty(src), src, z)` with fold branches over `src = a ++ b`.
+local match_gamma_theta_fold(
+  m: ZirModule,
+  idx: ModuleIndex,
+  branches: IdSpan,
+  inputs: [int],
+  outputs: [int],
+) -> FoldMatch {
+  out_fact = edge_fact_of(m, get_int(outputs, 0, -1));
+  none = FoldMatch(ok: false, out_fact:, comb_prim: #add, u_nid: -1);
+  (cond, src, z) = (get_int(inputs, 0, -1), get_int(inputs, 1, -1), get_int(inputs, 2, -1));
+  span_ok = branches.start >= 0 && branches.len >= 0 && branches.start + branches.len <= m.region_pool.len;
+  brs = if span_ok then region_slice_arr(m, branches) else [];
+  out_ty = out_fact.ty;
+  src_ok = src >= 0
+    && src < m.edge_facts.len
+    && match edge_fact_of(m, src).ty { #array(elem_ty) -> b2_zir_type_eq(elem_ty, out_ty), _ -> false };
+  shape_ok = inputs.len == 3
+    && outputs.len == 1
+    && span_ok
+    && brs.len == 2
+    && b2_is_concrete_non_atom_type(out_ty)
+    && !is_float_type(out_ty)
+    && src_ok;
+  u_nid = if shape_ok then idx_producer(idx, src) else -1;
+  (is_concat, _) = if u_nid >= 0 then prim_inputs(m, u_nid, #arrayConcat) else (false, []);
+  if !is_concat || !is_nonempty_array_cond(m, idx, cond, src) { none } else {
+    match match_fold_branches(m, idx, get_int(brs, 0, -1), get_int(brs, 1, -1)) {
+      #none -> none,
+      #some(comb) -> {
+        spec = classify_prim_monoid(comb, out_ty);
+        ok = spec.found && spec.associative && spec.exact && init_is_identity_val(m, idx, z, spec.identity);
+        if ok then FoldMatch(ok: true, out_fact:, comb_prim: spec.prim_op, u_nid:) else none
+      },
+    }
+  }
+}
+
+/// Emits `Gamma(0 < len(arr), arr, z) { |_, z| z ; loop }` (`emit_gamma_theta_fold`).
+local emit_gamma_theta_fold(m: ZirModule, b: RewriteBatch, ctx: FoldEmitCtx, arr: int, z_v: int) -> (
+  ZirModule,
+  RewriteBatch,
+  int,
+) {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (r, a, sp) = (ctx.rid, ctx.anchor, ctx.sp);
+  (m1, b1, _, len_v) = batch_emit_prim(m, b, r, a, #arrayLen, [arr], int_f, sp);
+  (m2, b2, _, c0) = batch_emit_const(m1, b1, r, a, #int(0), int_f, sp);
+  (m3, b3, _, cond) = batch_emit_prim(m2, b2, r, a, #lt, [c0, len_v], bool_f, sp);
+  (m4, b4, br_empty, pe) = batch_create_region(m3, b3, #gammaBranch, [ctx.arr_fact, ctx.res_fact]);
+  m5 = set_region_results(m4, br_empty, [get_int(pe, 1, -1)]);
+  (m6, b6, br_loop) = emit_fold_loop_branch(m5, b4, ctx, int_f, bool_f);
+  br_start = m6.region_pool.len;
+  m7 = m6 with { region_pool = m6.region_pool.push(br_empty).push(br_loop) };
+  kind = #gamma(IdSpan(start: br_start, len: 2));
+  (m8, b8, _, outs) = batch_emit_node(m7, b6, r, a, kind, [cond, arr, z_v], [ctx.res_fact], sp);
+  (m8, b8, get_int(outs, 0, -1))
+}
+
+/// Emits `fold(a, z) ⊕ fold(b, z)` and retires the original `#gamma` (`emit_split_fold`).
+local emit_split_fold(
+  m: ZirModule,
+  b: RewriteBatch,
+  ctx: FoldEmitCtx,
+  u_nid: int,
+  out_fact: EdgeFact,
+  vals: [int],
+) -> (ZirModule, RewriteBatch) {
+  z_v = batch_resolve(b, get_int(vals, 0, -1));
+  ua = batch_resolve(b, get_int(vals, 1, -1));
+  ub = batch_resolve(b, get_int(vals, 2, -1));
+  // Each operand is now shared by two folds, so unique ownership is downgraded.
+  m1 = batch_downgrade_unique(batch_downgrade_unique(batch_downgrade_unique(m, z_v), ua), ub);
+  (m2, b2, fa) = emit_gamma_theta_fold(m1, b, ctx, ua, z_v);
+  (m3, b3, fb) = emit_gamma_theta_fold(m2, b2, ctx, ub, z_v);
+  (m4, b4, _, comb) = batch_emit_prim(m3, b3, ctx.rid, ctx.anchor, ctx.comb_prim, [fa, fb], out_fact, ctx.sp);
+  b5 = batch_add_matched(
+    batch_mark_dead(batch_substitute(b4, get_int(vals, 3, -1), comb), ctx.anchor),
+    u_nid,
+  );
+  (m4, batch_record_fire(b5, ctx.anchor, #foldDisjointUnion, #distribute(ctx.anchor, u_nid), #none))
+}
+
+/// Attempts Law 9 on one `#gamma` candidate [g] (`try_fold_disjoint_one`).
+local try_fold_disjoint_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  g: GammaCand,
+) -> (ZirModule, RewriteBatch) {
+  inputs = node_inputs_arr(m, g.node);
+  outputs = node_outputs_arr(m, g.node);
+  fm = match_gamma_theta_fold(m, idx, g.branches, inputs, outputs);
+  u_in = if fm.ok then node_inputs_arr(m, fm.u_nid) else [];
+  sp_n = node_span(m, g.node);
+  ok = fm.ok
+    && !batch_is_dead(batch, fm.u_nid)
+    && u_in.len == 2
+    && is_pure_total_node(m, idx, fm.u_nid)
+    && debug_filter_allows(#foldDisjointUnion, [node_span(m, fm.u_nid), sp_n], config);
+  if !ok { (m, batch) } else {
+    ctx = FoldEmitCtx(
+      rid: g.region,
+      anchor: g.node,
+      comb_prim: fm.comb_prim,
+      arr_fact: edge_fact_typed(#array(fm.out_fact.ty)),
+      res_fact: edge_fact_typed(fm.out_fact.ty),
+      sp: sp_n,
+    );
+    vals = [get_int(inputs, 2, -1), get_int(u_in, 0, -1), get_int(u_in, 1, -1), get_int(outputs, 0, -1)];
+    emit_split_fold(m, batch, ctx, fm.u_nid, fm.out_fact, vals)
+  }
+}
+
+/// Applies Law 9 (`FoldDisjointUnion`) to every `#gamma`-guarded array fold (`apply_fold_disjoint_union`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_fold_disjoint_union(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_gamma_nodes(m);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    g = cands[i] else #outOfBounds -> GammaCand(region: -1, node: -1, branches: id_span_empty());
+    (b1, can_v) = batch_can_visit(cur_b, g.node);
+    if can_v {
+      (m2, b2) = try_fold_disjoint_one(cur_m, idx, config, b1, g);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}

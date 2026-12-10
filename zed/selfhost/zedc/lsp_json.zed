@@ -1,0 +1,408 @@
+//! LSP `Content-Length` stdio framing and UTF-16 <-> Unicode scalar line/column utilities for `zedc lsp`.
+//!
+//! Mirrors: crates/zedc/src/lsp_json.rs 1-to-1 alongside `zedc.lsp_json_parse`.
+
+import diag.text_util.{diag_int_dec, str_trim};
+
+import syntax.lexer.scanner.{bytes_text, utf8_char_at};
+
+import zedc.core.text.{eq_ascii_ci, parse_uint_dec, str_split_once, str_trim_end_crlf};
+
+import zedc.lsp_json_lex.{
+  JsonDoc,
+  JsonNode,
+  RpcId,
+  json_as_arr,
+  json_as_str,
+  json_as_usize,
+  json_get,
+  json_is_obj,
+  json_node,
+  rpc_id_from_node,
+};
+
+import zedc.lsp_json_parse.{parse_json};
+
+/// Re-exports `parse_json` from `zedc.lsp_json_parse`.
+///
+/// ## Params
+/// - [src]: Complete JSON text.
+///
+/// ## Returns
+/// `#ok(JsonDoc)` or `#err(reason)`.
+lsp_parse_json(src: Utf8String) -> #ok(JsonDoc) | #err(Utf8String) = parse_json(src);
+
+/// Re-exports `json_node` from `zedc.lsp_json_parse`.
+///
+/// ## Params
+/// - [doc]: Parsed JSON document.
+/// - [id]: Node handle.
+///
+/// ## Returns
+/// Node at [id].
+lsp_json_node(doc: JsonDoc, id: int) -> JsonNode = json_node(doc, id);
+
+/// Re-exports `json_is_obj` from `zedc.lsp_json_parse`.
+///
+/// ## Params
+/// - [doc]: Parsed JSON document.
+/// - [id]: Node handle.
+///
+/// ## Returns
+/// `true` iff [id] is an object node.
+lsp_json_is_obj(doc: JsonDoc, id: int) -> bool = json_is_obj(doc, id);
+
+/// Re-exports `json_get` from `zedc.lsp_json_parse`.
+///
+/// ## Params
+/// - [doc]: Parsed JSON document.
+/// - [id]: Object node handle.
+/// - [key]: Property key.
+///
+/// ## Returns
+/// Child node handle, or `#none`.
+lsp_json_get(doc: JsonDoc, id: int, key: Utf8String) -> int | #none = json_get(doc, id, key);
+
+/// Re-exports `json_as_str` from `zedc.lsp_json_parse`.
+///
+/// ## Params
+/// - [doc]: Parsed JSON document.
+/// - [id]: Node handle.
+///
+/// ## Returns
+/// String value, or `#none`.
+lsp_json_as_str(doc: JsonDoc, id: int) -> Utf8String | #none = json_as_str(doc, id);
+
+/// Re-exports `json_as_arr` from `zedc.lsp_json_parse`.
+///
+/// ## Params
+/// - [doc]: Parsed JSON document.
+/// - [id]: Node handle.
+///
+/// ## Returns
+/// Child handle array, or `#none`.
+lsp_json_as_arr(doc: JsonDoc, id: int) -> [int] | #none = json_as_arr(doc, id);
+
+/// Re-exports `json_as_usize` from `zedc.lsp_json_parse`.
+///
+/// ## Params
+/// - [doc]: Parsed JSON document.
+/// - [id]: Node handle.
+///
+/// ## Returns
+/// Non-negative integer, or `#none`.
+lsp_json_as_usize(doc: JsonDoc, id: int) -> int | #none = json_as_usize(doc, id);
+
+/// Re-exports `rpc_id_from_node` from `zedc.lsp_json_parse`.
+///
+/// ## Params
+/// - [doc]: Parsed JSON document.
+/// - [id]: Node handle.
+///
+/// ## Returns
+/// Parsed [RpcId], or `#none`.
+lsp_rpc_id_from_node(doc: JsonDoc, id: int) -> RpcId | #none = rpc_id_from_node(doc, id);
+
+/// Formats one LSP `Content-Length` framed UTF-8 JSON message.
+///
+/// Mirrors `write_lsp_frame`.
+///
+/// ## Params
+/// - [body]: UTF-8 JSON payload string.
+///
+/// ## Returns
+/// Framed `"Content-Length: <bytes>\r\n\r\n<body>"` message.
+write_lsp_frame_str(body: Utf8String) -> Utf8String {
+  "Content-Length: " ++ diag_int_dec(body.byte_len) ++ "\r\n\r\n" ++ body
+}
+
+/// Reads a single LSP `Content-Length` framed UTF-8 JSON message starting at byte [offset] in [stream].
+///
+/// Mirrors `read_lsp_frame`.
+///
+/// ## Params
+/// - [stream]: Framed input buffer.
+/// - [offset]: Starting byte offset in [stream].
+///
+/// ## Returns
+/// `#eof` at clean end, `#ok((body, next_offset))` on valid frame, or `#err(reason)`.
+read_lsp_frame_at(stream: Utf8String, offset: int) -> #eof | #ok((Utf8String, int)) | #err(Utf8String) {
+  bs = stream.bytes();
+  n = bs.len;
+  st = loop {
+    initial .pos = offset;
+    initial .saw_any = false;
+    initial .content_len: int | #none = #none;
+    initial .done = false;
+    initial .eof = false;
+    initial .err: Utf8String | #none = #none;
+    while !done;
+    if pos >= n {
+      if !saw_any {
+        eof' = true;
+      } else {
+        err' = "unexpected eof in lsp headers";
+      };
+      done' = true;
+    } else {
+      nl = loop {
+        initial .q = pos;
+        while q < n && (bs[q] else #outOfBounds -> 0) != 10;
+        q' = q + 1;
+      }.q;
+      line_end = if nl < n then nl + 1 else n;
+      trimmed = str_trim_end_crlf(bytes_text(bs, pos, line_end));
+      pos' = line_end;
+      if trimmed == "" {
+        if saw_any {
+          done' = true;
+        };
+      } else {
+        saw_any' = true;
+        (content_len', done', err') = match str_split_once(trimmed, ":") {
+          #none -> (content_len, done, err),
+          pair -> {
+            (hname, hval) = pair;
+            if eq_ascii_ci(str_trim(hname), "Content-Length") {
+              match parse_uint_dec(str_trim(hval)) {
+                #none -> (content_len, true, "invalid Content-Length"),
+                v -> (v, done, err),
+              }
+            } else { (content_len, done, err) }
+          },
+        };
+      };
+    };
+  };
+  if st.eof { #eof } else {
+    match st.err {
+      #none -> match st.content_len {
+        #none -> #err("missing Content-Length header"),
+        len -> if st.pos + len > n { #err("unexpected eof in lsp body") } else {
+          body = str_from_bytes(bs.slice(st.pos, st.pos + len)) else #badEncoding -> "";
+          if body.byte_len != len { #err("non-utf8 lsp body") } else { #ok((body, st.pos + len)) }
+        },
+      },
+      e -> #err(e),
+    }
+  }
+}
+
+/// Metadata for a single source line located in `O(bytes up to line_idx)` time.
+///
+/// Mirrors `LineSpan`.
+///
+/// ## Fields
+/// - [text]: Line text without trailing `\r` or `\n`.
+/// - [has_newline]: `true` when terminated by `\n`.
+/// - [is_crlf]: `true` when terminated by `\r\n`.
+struct LineSpan { text: Utf8String, has_newline: bool, is_crlf: bool }
+
+/// Returns the 0-based [line_idx]-th [LineSpan] of [source], or `#none` when out of bounds.
+///
+/// Mirrors `line_span_at`.
+///
+/// ## Params
+/// - [source]: Source document text.
+/// - [line_idx]: Zero-based line index.
+///
+/// ## Returns
+/// Matching [LineSpan], or `#none`.
+line_span_at(source: Utf8String, line_idx: int) -> LineSpan | #none {
+  bs = source.bytes();
+  n = bs.len;
+  st = loop {
+    initial cur_line = 0;
+    initial .start = 0;
+    initial .ok = true;
+    while cur_line < line_idx && ok;
+    nl = loop {
+      initial .p = start;
+      while p < n && (bs[p] else #outOfBounds -> 0) != 10;
+      p' = p + 1;
+    }.p;
+    if nl >= n {
+      ok' = false;
+    } else {
+      start' = nl + 1;
+      cur_line' = cur_line + 1;
+    };
+  };
+  if !st.ok { #none } else {
+    nl = loop {
+      initial .p = st.start;
+      while p < n && (bs[p] else #outOfBounds -> 0) != 10;
+      p' = p + 1;
+    }.p;
+    if nl < n {
+      is_crlf = nl > st.start && (bs[nl - 1] else #outOfBounds -> 0) == 13;
+      text_end = if is_crlf then nl - 1 else nl;
+      LineSpan(text: bytes_text(bs, st.start, text_end), has_newline: true, is_crlf:)
+    } else { LineSpan(text: bytes_text(bs, st.start, n), has_newline: false, is_crlf: false) }
+  }
+}
+
+/// Returns the UTF-16 code-unit length (`1` or `2`) of Unicode scalar [cp].
+local cp_utf16_len(cp: int) -> int = if cp > 0xFFFF then 2 else 1;
+
+/// Counts total UTF-16 code units in [text].
+///
+/// ## Params
+/// - [text]: UTF-8 string.
+///
+/// ## Returns
+/// Total UTF-16 code-unit count.
+str_utf16_len(text: Utf8String) -> int {
+  bs = text.bytes();
+  n = bs.len;
+  loop {
+    initial pos = 0;
+    initial .acc = 0;
+    while pos < n;
+    ch_len = utf8_char_at(bs, pos);
+    (cp, clen) = ch_len;
+    step = if clen > 0 then clen else 1;
+    acc' = acc + cp_utf16_len(cp);
+    pos' = pos + step;
+  }.acc
+}
+
+/// Converts an LSP UTF-16 character column [utf16_col] on [line] to a Unicode scalar column.
+///
+/// Mirrors `utf16_col_to_scalar_col`.
+///
+/// ## Params
+/// - [line]: Single source line without line ending.
+/// - [utf16_col]: Zero-based UTF-16 character offset.
+///
+/// ## Returns
+/// Zero-based Unicode scalar column.
+utf16_col_to_scalar_col(line: Utf8String, utf16_col: int) -> int {
+  bs = line.bytes();
+  n = bs.len;
+  loop {
+    initial pos = 0;
+    initial u16_pos = 0;
+    initial .scalar_pos = 0;
+    initial done = false;
+    while pos < n && !done;
+    ch_len = utf8_char_at(bs, pos);
+    (cp, clen) = ch_len;
+    w = cp_utf16_len(cp);
+    if u16_pos >= utf16_col || u16_pos + w > utf16_col {
+      done' = true;
+    } else {
+      u16_pos' = u16_pos + w;
+      scalar_pos' = scalar_pos + 1;
+      pos' = pos + (if clen > 0 then clen else 1);
+    };
+  }.scalar_pos
+}
+
+/// Converts a Unicode scalar column [scalar_col] on [line] to an LSP UTF-16 character column.
+///
+/// Mirrors `scalar_col_to_utf16_col`.
+///
+/// ## Params
+/// - [line]: Single source line without line ending.
+/// - [scalar_col]: Zero-based Unicode scalar column.
+///
+/// ## Returns
+/// Zero-based UTF-16 code-unit offset.
+scalar_col_to_utf16_col(line: Utf8String, scalar_col: int) -> int {
+  bs = line.bytes();
+  n = bs.len;
+  loop {
+    initial pos = 0;
+    initial count = 0;
+    initial .u16_pos = 0;
+    while pos < n && count < scalar_col;
+    ch_len = utf8_char_at(bs, pos);
+    (cp, clen) = ch_len;
+    u16_pos' = u16_pos + cp_utf16_len(cp);
+    count' = count + 1;
+    pos' = pos + (if clen > 0 then clen else 1);
+  }.u16_pos
+}
+
+/// Returns the LSP `(end_line, end_utf16_char)` position covering all of [source].
+///
+/// Mirrors `full_doc_end_position`.
+///
+/// ## Params
+/// - [source]: Full source text.
+///
+/// ## Returns
+/// `(end_line, end_utf16_char)` pair.
+full_doc_end_position(source: Utf8String) -> (int, int) {
+  bs = source.bytes();
+  n = bs.len;
+  st = loop i {
+    initial .line = 0;
+    initial .last_start = 0;
+    while i < n;
+    if (bs[i] else #outOfBounds -> 0) == 10 {
+      line' = line + 1;
+      last_start' = i + 1;
+    };
+  };
+  tail_end = if n > st.last_start && (bs[n - 1] else #outOfBounds -> 0) == 13 then n - 1 else n;
+  tail = bytes_text(bs, st.last_start, tail_end);
+  (st.line, str_utf16_len(tail))
+}
+
+/// Converts an LSP `(line_idx, utf16_col)` position into a clamped UTF-8 byte offset inside [source].
+///
+/// Mirrors `lsp_pos_to_byte_offset`.
+///
+/// ## Params
+/// - [source]: Full source text.
+/// - [line_idx]: Zero-based line number.
+/// - [utf16_col]: Zero-based UTF-16 character offset.
+///
+/// ## Returns
+/// Clamped UTF-8 byte offset in `0..=source.byte_len`.
+lsp_pos_to_byte_offset(source: Utf8String, line_idx: int, utf16_col: int) -> int {
+  bs = source.bytes();
+  n = bs.len;
+  st = loop {
+    initial cur = 0;
+    initial .start = 0;
+    initial .ok = true;
+    while cur < line_idx && ok;
+    nl = loop {
+      initial .p = start;
+      while p < n && (bs[p] else #outOfBounds -> 0) != 10;
+      p' = p + 1;
+    }.p;
+    if nl >= n {
+      ok' = false;
+    } else {
+      start' = nl + 1;
+      cur' = cur + 1;
+    };
+  };
+  if !st.ok { n } else {
+    nl = loop {
+      initial .p = st.start;
+      while p < n && (bs[p] else #outOfBounds -> 0) != 10;
+      p' = p + 1;
+    }.p;
+    end = if nl > st.start && (bs[nl - 1] else #outOfBounds -> 0) == 13 then nl - 1 else nl;
+    loop {
+      initial .pos = st.start;
+      initial u16_pos = 0;
+      initial done = false;
+      while pos < end && !done;
+      ch_len = utf8_char_at(bs, pos);
+      (cp, clen) = ch_len;
+      w = cp_utf16_len(cp);
+      if u16_pos >= utf16_col || u16_pos + w > utf16_col {
+        done' = true;
+      } else {
+        u16_pos' = u16_pos + w;
+        pos' = pos + (if clen > 0 then clen else 1);
+      };
+    }.pos
+  }
+}

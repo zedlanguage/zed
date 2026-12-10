@@ -1,0 +1,396 @@
+//! Exact injective structural cache keys (`val_cache_key`) and `O(n log n)` arena-backed keypath trie
+//! (`KpTrie`) for bulk reindexing (`zed/selfhost/kernel/family_trie.zed`).
+//!
+//! Companion to `kernel.family_ops` providing exact `Value` `Eq`/`Hash` string keys (distinguishing `#lazy`
+//! handles and extensional `IntRange` keys) plus linear-per-level trie insertion for `reindex` and
+//! `insert_keypath`.
+
+import intern.interner.{SymId};
+
+import kernel.error.{KernelError};
+
+import kernel.value_coll_sort.{val_family_new};
+
+import kernel.value_types.{
+  ClosedI64,
+  FamilyEntry,
+  RecordEntry,
+  ValArena,
+  ValId,
+  int_range_extensional_key,
+  val_get,
+  val_keypath,
+};
+
+import num.error.{int_dec_str};
+
+import num.float.{canon_f64_to_bits};
+
+import num.int.{int_to_string};
+
+import num.rat.{rat_den, rat_num};
+
+/// Work item for exact injective structural value cache key serialization.
+type KeyEncWork = #val(ValId) | #lit(Utf8String);
+
+/// Pushes a reversed list of `#val` items separated by `","` onto [work].
+local push_enc_vals_rev(xs: [ValId], work: [KeyEncWork], close_tok: Utf8String) -> [KeyEncWork] {
+  w0 = work.push(#lit(close_tok));
+  loop i {
+    initial .w = w0;
+    while i < xs.len;
+    idx = xs.len - 1 - i;
+    v = xs[idx] else #outOfBounds -> ValId(raw: 0);
+    w1 = w.push(#val(v));
+    w' = if idx > 0 then w1.push(#lit(",")) else w1;
+  }.w
+}
+
+/// Encodes one compound [ValId] variant for [val_cache_key_compound].
+local step_enc_compound(va: ValArena, vid: ValId, rest: [KeyEncWork], out: Utf8String) -> (
+  [KeyEncWork],
+  Utf8String,
+) = match val_get(va, vid) {
+  #atom(name, payload) -> (
+    push_enc_vals_rev(payload, rest, ")"),
+    out ++ "A" ++ int_dec_str(name.raw) ++ "(" ++ int_dec_str(payload.len) ++ ":",
+  ),
+  #tuple(xs) -> (push_enc_vals_rev(xs, rest, ")"), out ++ "T(" ++ int_dec_str(xs.len) ++ ":"),
+  #keyPath(xs) -> (push_enc_vals_rev(xs, rest, ")"), out ++ "K(" ++ int_dec_str(xs.len) ++ ":"),
+  #record(fs) -> {
+    dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    w = loop i {
+      initial .st = rest.push(#lit("}"));
+      while i < fs.len;
+      idx = fs.len - 1 - i;
+      e = fs[idx] else #outOfBounds -> dr;
+      st' = st.push(#lit(";")).push(#val(e.val)).push(#lit(int_dec_str(e.key.raw) ++ "="));
+    }.st;
+    (w, out ++ "R{" ++ int_dec_str(fs.len) ++ ":")
+  },
+  #family(es) -> {
+    df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    w = loop i {
+      initial .st = rest.push(#lit("}"));
+      while i < es.len;
+      idx = es.len - 1 - i;
+      e = es[idx] else #outOfBounds -> df;
+      st' = st.push(#lit(";")).push(#val(e.val)).push(#lit("->")).push(#val(e.key));
+    }.st;
+    (w, out ++ "M{" ++ int_dec_str(es.len) ++ ":")
+  },
+  #closure(cl) -> {
+    dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    ps = loop i {
+      initial .acc = out ++ "C(" ++ int_dec_str(cl.body.raw) ++ "|";
+      while i < cl.params.len;
+      acc' = acc ++ int_dec_str((cl.params[i] else #outOfBounds -> SymId(raw: 0)).raw) ++ ",";
+    }.acc;
+    w = loop i {
+      initial .st = rest.push(#lit(")"));
+      while i < cl.captures.len;
+      idx = cl.captures.len - 1 - i;
+      e = cl.captures[idx] else #outOfBounds -> dr;
+      st' = st.push(#lit(";")).push(#val(e.val)).push(#lit(int_dec_str(e.key.raw) ++ "="));
+    }.st;
+    (w, ps ++ "|")
+  },
+  _ -> (rest, out ++ "?"),
+};
+
+/// Encodes one [ValId] step for [val_cache_key_compound].
+local step_enc_val(va: ValArena, vid: ValId, rest: [KeyEncWork], out: Utf8String) -> (
+  [KeyEncWork],
+  Utf8String,
+) = match val_get(va, vid) {
+  #unit -> (rest, out ++ "U"),
+  #unboundKey -> (rest, out ++ "X"),
+  #bool(b) -> (rest, out ++ (if b then "B1" else "B0")),
+  #int(n) -> (rest, out ++ "I" ++ int_to_string(n)),
+  #rat(r) -> (rest, out ++ "Q" ++ int_to_string(rat_num(r)) ++ "/" ++ int_to_string(rat_den(r))),
+  #f64(f) -> (rest, out ++ "F" ++ int_dec_str(canon_f64_to_bits(f))),
+  #str(s) -> (rest, out ++ "S" ++ int_dec_str(s.byte_len) ++ ":" ++ s),
+  #lazy(fid) -> (rest, out ++ "L" ++ int_dec_str(fid.raw)),
+  #bytes(bs) -> {
+    s = loop i {
+      initial .acc = out ++ "Y" ++ int_dec_str(bs.len) ++ "[";
+      while i < bs.len;
+      acc' = acc ++ int_dec_str(bs[i] else #outOfBounds -> 0) ++ ",";
+    }.acc;
+    (rest, s ++ "]")
+  },
+  #range(r) -> {
+    rs = match int_range_extensional_key(r) {
+      #empty -> "RE",
+      #open(s) -> "RO" ++ int_to_string(s),
+      #closed(s, l) -> "RC" ++ int_to_string(s) ++ ":" ++ int_to_string(l),
+    };
+    (rest, out ++ rs)
+  },
+  #intervalSet(ivs) -> {
+    dc = ClosedI64(lo: 0, hi: 0);
+    s = loop i {
+      initial .acc = out ++ "V" ++ int_dec_str(ivs.len) ++ "[";
+      while i < ivs.len;
+      iv = ivs[i] else #outOfBounds -> dc;
+      acc' = acc ++ int_dec_str(iv.lo) ++ ":" ++ int_dec_str(iv.hi) ++ ",";
+    }.acc;
+    (rest, s ++ "]")
+  },
+  _ -> step_enc_compound(va, vid, rest, out),
+};
+
+/// Iteratively serializes any compound [ValId] into an exact injective string key.
+local val_cache_key_compound(va: ValArena, vid: ValId) -> Utf8String {
+  empty_w: [KeyEncWork] = [];
+  loop {
+    initial .work: [KeyEncWork] = [#val(vid)];
+    initial .out = "";
+    while work.len > 0;
+    (rest, item) = work.pop() else #empty -> (empty_w, #lit(""));
+    match item {
+      #lit(s) -> {
+        work' = rest;
+        out' = out ++ s;
+      },
+      #val(v) -> {
+        (w1, o1) = step_enc_val(va, v, rest, out);
+        work' = w1;
+        out' = o1;
+      },
+    };
+  }.out
+}
+
+/// Computes an exact injective structural cache key for [vid] matching `Value` `Eq`/`Hash` (`O(1)` fast path
+/// for scalar and `#lazy` keys, iterative serialization for compound keys).
+val_cache_key(va: ValArena, vid: ValId) -> Utf8String = match val_get(va, vid) {
+  #unit -> "U",
+  #unboundKey -> "X",
+  #bool(b) -> if b then "B1" else "B0",
+  #int(n) -> "I" ++ int_to_string(n),
+  #rat(r) -> "Q" ++ int_to_string(rat_num(r)) ++ "/" ++ int_to_string(rat_den(r)),
+  #f64(f) -> "F" ++ int_dec_str(canon_f64_to_bits(f)),
+  #str(s) -> "S" ++ int_dec_str(s.byte_len) ++ ":" ++ s,
+  #lazy(fid) -> "L" ++ int_dec_str(fid.raw),
+  #atom(name, payload) -> if payload.len == 0 { "A" ++ int_dec_str(name.raw) ++ "(0:)" } else {
+    val_cache_key_compound(va, vid)
+  },
+  _ -> val_cache_key_compound(va, vid),
+};
+
+/// Trie node used for `O(n log n)` bulk keypath insertion without quadratic sorted-array shifts.
+struct KpTrieNode { is_branch: bool, key: ValId, leaf_val: ValId, children: Map(Utf8String, int) }
+
+/// Mutable arena-backed trie of nested families for `reindex` and `insert_keypath`.
+struct KpTrie { nodes: [KpTrieNode] }
+
+/// Tagged result of inserting into a [KpTrie].
+type KpTrieRes = #ok(va: ValArena, trie: KpTrie) | #err(va: ValArena, err: KernelError);
+
+/// Creates an empty root-branch [KpTrie].
+kp_trie_new() -> KpTrie = KpTrie(
+  nodes: [KpTrieNode(is_branch: true, key: ValId(raw: 0), leaf_val: ValId(raw: 0), children: Map())],
+);
+
+/// Default empty [KpTrieNode] for total bounds fallbacks.
+local dummy_trie_node() -> KpTrieNode = KpTrieNode(
+  is_branch: true,
+  key: ValId(raw: 0),
+  leaf_val: ValId(raw: 0),
+  children: Map(),
+);
+
+/// Returns `#err(#keyCollision(...))` matching Rust `insert_keypath` single vs multi-component key error.
+local kp_collision_err(va: ValArena, path: [ValId], last: ValId) -> KpTrieRes = if path.len == 1 {
+  #err(va, #keyCollision(last))
+} else {
+  (va1, kp_v) = val_keypath(va, path);
+  #err(va1, #keyCollision(kp_v))
+};
+
+/// Merges every entry of [inc] iteratively into branch node [root_cid].
+kp_trie_merge_family_into(va: ValArena, trie: KpTrie, root_cid: int, inc: [FamilyEntry]) -> KpTrieRes {
+  empty_w: [(int, [FamilyEntry])] = [];
+  empty_fe: [FamilyEntry] = [];
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  st = loop {
+    initial .cur_t = trie;
+    initial .work: [(int, [FamilyEntry])] = [(root_cid, inc)];
+    initial .has_err = false;
+    initial .err_val: KernelError = #outOfFuel;
+    while work.len > 0 && !has_err;
+    (rest, pair) = work.pop() else #empty -> (empty_w, (0, empty_fe));
+    (cid, es) = pair;
+    inner = loop i {
+      initial .t = cur_t;
+      initial .w = rest;
+      initial .bad = false;
+      initial .ev: KernelError = #outOfFuel;
+      while i < es.len && !bad;
+      e = es[i] else #outOfBounds -> df;
+      ks = val_cache_key(va, e.key);
+      pnd = t.nodes[cid] else #outOfBounds -> dummy_trie_node();
+      if ks in pnd.children {
+        ex_id = pnd.children.get(ks) else #notFound -> 0;
+        ex_nd = t.nodes[ex_id] else #outOfBounds -> dummy_trie_node();
+        match val_get(va, e.val) {
+          #family(sub) -> if ex_nd.is_branch {
+            w' = w.push((ex_id, sub));
+          } else {
+            bad' = true;
+            ev' = #keyCollision(e.key);
+          },
+          _ -> {
+            bad' = true;
+            ev' = #keyCollision(e.key);
+          },
+        };
+      } else {
+        nid = t.nodes.len;
+        match val_get(va, e.val) {
+          #family(sub) -> {
+            cnd = KpTrieNode(is_branch: true, key: e.key, leaf_val: ValId(raw: 0), children: Map());
+            pnd1 = pnd with { children = pnd.children.set(ks, nid) };
+            t' = KpTrie(nodes: (t.nodes.set(cid, pnd1) else #outOfBounds -> t.nodes).push(cnd));
+            if sub.len > 0 {
+              w' = w.push((nid, sub));
+            };
+          },
+          _ -> {
+            cnd = KpTrieNode(is_branch: false, key: e.key, leaf_val: e.val, children: Map());
+            pnd1 = pnd with { children = pnd.children.set(ks, nid) };
+            t' = KpTrie(nodes: (t.nodes.set(cid, pnd1) else #outOfBounds -> t.nodes).push(cnd));
+          },
+        };
+      };
+    };
+    cur_t' = inner.t;
+    work' = inner.w;
+    has_err' = inner.bad;
+    err_val' = inner.ev;
+  };
+  if st.has_err then #err(va, st.err_val) else #ok(va, st.cur_t)
+}
+
+/// Finishes inserting [leaf] at the final component of [path] inside parent node [nid].
+local kp_trie_insert_leaf(va: ValArena, trie: KpTrie, nid: int, path: [ValId], leaf: ValId) -> KpTrieRes {
+  last = path[path.len - 1] else #outOfBounds -> ValId(raw: 0);
+  ks = val_cache_key(va, last);
+  nd = trie.nodes[nid] else #outOfBounds -> dummy_trie_node();
+  if !(ks in nd.children) {
+    match val_get(va, leaf) {
+      #family(inc) -> {
+        cid = trie.nodes.len;
+        cnd = KpTrieNode(is_branch: true, key: last, leaf_val: ValId(raw: 0), children: Map());
+        nd1 = nd with { children = nd.children.set(ks, cid) };
+        t1 = KpTrie(nodes: (trie.nodes.set(nid, nd1) else #outOfBounds -> trie.nodes).push(cnd));
+        if inc.len == 0 then #ok(va, t1) else kp_trie_merge_family_into(va, t1, cid, inc)
+      },
+      _ -> {
+        cid = trie.nodes.len;
+        cnd = KpTrieNode(is_branch: false, key: last, leaf_val: leaf, children: Map());
+        nd1 = nd with { children = nd.children.set(ks, cid) };
+        #ok(va, KpTrie(nodes: (trie.nodes.set(nid, nd1) else #outOfBounds -> trie.nodes).push(cnd)))
+      },
+    }
+  } else {
+    cid = nd.children.get(ks) else #notFound -> 0;
+    cnd = trie.nodes[cid] else #outOfBounds -> dummy_trie_node();
+    match val_get(va, leaf) {
+      #family(inc) -> if cnd.is_branch && !(cnd.children.keys.len == 0 && inc.len == 0) {
+        if inc.len == 0 then #ok(va, trie) else kp_trie_merge_family_into(va, trie, cid, inc)
+      } else { kp_collision_err(va, path, last) },
+      _ -> kp_collision_err(va, path, last),
+    }
+  }
+}
+
+/// Inserts one `(path, leaf)` entry into [trie] (`O(path.len)` amortized, exact `KeyCollision` semantics).
+kp_trie_insert(va: ValArena, trie: KpTrie, path: [ValId], leaf: ValId) -> KpTrieRes = if path.len == 0 {
+  #ok(va, trie)
+} else {
+  st = loop i {
+    initial .cur_t = trie;
+    initial .nid = 0;
+    initial .collided = false;
+    while i < path.len - 1 && !collided;
+    k = path[i] else #outOfBounds -> ValId(raw: 0);
+    ks = val_cache_key(va, k);
+    nd = cur_t.nodes[nid] else #outOfBounds -> dummy_trie_node();
+    if ks in nd.children {
+      cid = nd.children.get(ks) else #notFound -> 0;
+      cnd = cur_t.nodes[cid] else #outOfBounds -> dummy_trie_node();
+      if cnd.is_branch {
+        nid' = cid;
+      } else {
+        collided' = true;
+      };
+    } else {
+      cid = cur_t.nodes.len;
+      child = KpTrieNode(is_branch: true, key: k, leaf_val: ValId(raw: 0), children: Map());
+      nd1 = nd with { children = nd.children.set(ks, cid) };
+      cur_t' = KpTrie(nodes: (cur_t.nodes.set(nid, nd1) else #outOfBounds -> cur_t.nodes).push(child));
+      nid' = cid;
+    };
+  };
+  if st.collided {
+    (va1, kp_v) = val_keypath(va, path);
+    #err(va1, #keyCollision(kp_v))
+  } else { kp_trie_insert_leaf(va, st.cur_t, st.nid, path, leaf) }
+};
+
+/// Work item for bottom-up iterative conversion of [KpTrie] into canonical `[FamilyEntry]`.
+type TrieEmitWork = #enter(int) | #finish(int, [int]);
+
+/// Materializes [trie] into a canonically sorted `[FamilyEntry]` map in `O(N log N)` iterative time.
+kp_trie_to_entries(va: ValArena, trie: KpTrie) -> (ValArena, [FamilyEntry]) {
+  empty_w: [TrieEmitWork] = [];
+  st = loop {
+    initial .cur_va = va;
+    initial .work: [TrieEmitWork] = [#enter(0)];
+    initial .vals: Map(int, ValId) = Map();
+    initial .root_es: [FamilyEntry] = [];
+    while work.len > 0;
+    (rest, task) = work.pop() else #empty -> (empty_w, #enter(0));
+    match task {
+      #enter(nid) -> {
+        nd = trie.nodes[nid] else #outOfBounds -> dummy_trie_node();
+        if !nd.is_branch {
+          vals' = vals.set(nid, nd.leaf_val);
+          work' = rest;
+        } else {
+          ks = nd.children.keys;
+          cids = loop i {
+            initial .cs: [int] = [];
+            while i < ks.len;
+            cs' = cs.push(nd.children.get(ks[i] else #outOfBounds -> "") else #notFound -> 0);
+          }.cs;
+          work' = loop i {
+            initial .w = rest.push(#finish(nid, cids));
+            while i < cids.len;
+            w' = w.push(#enter(cids[cids.len - 1 - i] else #outOfBounds -> 0));
+          }.w;
+        };
+      },
+      #finish(nid, cids) -> {
+        raw = loop i {
+          initial .es: [FamilyEntry] = [];
+          while i < cids.len;
+          cid = cids[i] else #outOfBounds -> 0;
+          cnd = trie.nodes[cid] else #outOfBounds -> dummy_trie_node();
+          cv = vals.get(cid) else #notFound -> ValId(raw: 0);
+          es' = es.push(FamilyEntry(key: cnd.key, val: cv));
+        }.es;
+        (va1, fv) = val_family_new(cur_va, raw);
+        cur_va' = va1;
+        vals' = vals.set(nid, fv);
+        if nid == 0 {
+          root_es' = match val_get(va1, fv) { #family(sorted) -> sorted, _ -> [] };
+        };
+        work' = rest;
+      },
+    };
+  };
+  (st.cur_va, st.root_es)
+}

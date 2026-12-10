@@ -1,0 +1,313 @@
+//! Stack-guard prologue, RC op emission, and uniform C-ABI entrypoint wrappers for top-level functions.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_entry.rs
+
+import codegen.s3_core.abi.{ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  IrSig,
+  IrType,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_append_entry_params,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_func_new,
+  ir_iconst,
+  ir_module_declare_func,
+  ir_module_define_func,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_region_at};
+
+import codegen.ssa_restitute.{emit_guarded_drop};
+
+import codegen.ssa_share.{ShareLowerIndex, share_rc_dec_sym, share_rc_inc_sym};
+
+import intern.interner.{SymId};
+
+import num.error.{int_dec_str};
+
+import span.types.{Span};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.rc_model.{ModuleRcPlan, RcOp};
+
+/// Declared SSA handles for one top-level ZIR function mirroring `zed_codegen::FuncMeta`.
+///
+/// ## Fields
+/// - [zir_id]: Source ZIR `FuncId`.
+/// - [name]: Interned function name symbol.
+/// - [body]: Body `RegionId`.
+/// - [span]: Source span of definition.
+/// - [clif_id]: Declared specialized SSA function handle.
+/// - [wrapper_id]: Declared uniform C-ABI wrapper handle `(ctx, args_ptr, args_len) -> Word`.
+struct FuncMeta { zir_id: FuncId, name: SymId, body: RegionId, span: Span, clif_id: int, wrapper_id: int }
+
+/// Per-function DWARF5 source-location metadata record mirroring `zed_codegen::FuncDebugInfo`.
+///
+/// ## Fields
+/// - [name]: Resolved human-readable function name.
+/// - [clif_id]: Lowered function handle.
+/// - [span]: Function definition span.
+struct FuncDebugInfo { name: Utf8String, clif_id: int, span: Span }
+
+/// Appends IR parameter types for [r].
+///
+/// ## Params
+/// - [r]: Value representation.
+/// - [out]: Target type array.
+///
+/// ## Returns
+/// Extended type array.
+local push_val_repr_tys(r: ValRepr, out: [IrType]) -> [IrType] = match r {
+  #unboxedUnit -> out,
+  #unboxedBool -> out.push(#i8),
+  #unboxedI64 -> out.push(#i64),
+  #unboxedAtom -> out.push(#i64),
+  #unboxedF32 -> out.push(#f32),
+  #unboxedF64 -> out.push(#f64),
+  #boxedWord -> out.push(#i64).push(#i64),
+};
+
+/// Builds the specialized signature `(ctx, params...) -> (results...)` for function body [body].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [opt]: Optimization plan.
+/// - [body]: Function body `RegionId`.
+///
+/// ## Returns
+/// Specialized [IrSig].
+func_specialized_sig(zir: ZirModule, opt: ModuleOptPlan, body: RegionId) -> IrSig {
+  reg = s3_region_at(zir, body);
+  ps = loop i {
+    initial .acc: [IrType] = [#i64];
+    while i < reg.params.len;
+    acc' = push_val_repr_tys(module_opt_plan_repr(opt, reg.params[i] else #outOfBounds -> 0), acc);
+  }.acc;
+  rs = loop i {
+    initial .acc: [IrType] = [];
+    while i < reg.results.len;
+    acc' = push_val_repr_tys(module_opt_plan_repr(opt, reg.results[i] else #outOfBounds -> 0), acc);
+  }.acc;
+  IrSig(params: ps, returns: rs)
+}
+
+/// Returns the uniform C-ABI entry wrapper signature `(ctx, args_ptr, args_len) -> Word`.
+///
+/// ## Returns
+/// Uniform wrapper [IrSig].
+entry_wrapper_sig() -> IrSig = IrSig(params: [#i64, #i64, #i64], returns: [#i64, #i64]);
+
+/// Declares specialized `zed_fn_{fid}` and exported `zed_entry_{fid}` wrappers in [m].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [opt]: Optimization plan.
+/// - [m]: Target [IrModule].
+///
+/// ## Returns
+/// Pair `(updated_module, func_meta_list)`.
+declare_top_funcs(zir: ZirModule, opt: ModuleOptPlan, m: IrModule) -> (IrModule, [FuncMeta]) {
+  wsig = entry_wrapper_sig();
+  r = loop fid {
+    initial .mod_cur = m;
+    initial .metas: [FuncMeta] = [];
+    while fid < zir.funcs.len;
+    fdef = s3_func_at(zir, fid);
+    sig = func_specialized_sig(zir, opt, fdef.body);
+    p1 = ir_module_declare_func(mod_cur, "zed_fn_" ++ int_dec_str(fid), sig, false);
+    (m1, cid) = p1;
+    p2 = ir_module_declare_func(m1, "zed_entry_" ++ int_dec_str(fid), wsig, true);
+    (m2, wid) = p2;
+    meta = FuncMeta(
+      zir_id: fid,
+      name: fdef.name,
+      body: fdef.body,
+      span: fdef.span,
+      clif_id: cid,
+      wrapper_id: wid,
+    );
+    mod_cur' = m2;
+    metas' = metas.push(meta);
+  };
+  (r.mod_cur, r.metas)
+}
+
+/// Emits the stack-depth guard prologue (`zed_rt_stack_enter`) returning early on `#stackOverflow`.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [ctx_reg]: Runtime context register.
+/// - [result_reprs]: Declared return representations.
+///
+/// ## Returns
+/// Updated [IrFunc] positioned in the normal body continuation block.
+emit_stack_guard_prologue(f: IrFunc, ctx_reg: int, result_reprs: [ValRepr]) -> IrFunc {
+  p1 = ir_emit_inst(f, "call", #i64, [ctx_reg], 0, "zed_rt_stack_enter", 2);
+  (f1, rs) = p1;
+  st = rs[0] else #outOfBounds -> 0;
+  sp = rs[1] else #outOfBounds -> 0;
+  p2 = ir_emit1(f1, "icmp_imm", #i8, [st], 5, "eq");
+  (f2, is_ovf) = p2;
+  bo = ir_create_block(f2);
+  (f3, ovf_blk) = bo;
+  bc = ir_create_block(f3);
+  (f4, cont_blk) = bc;
+  f5 = ir_emit0(f4, "brif", #i8, [is_ovf], ovf_blk, "stack_ok");
+  f6 = ir_seal_block(ir_switch_to_block(f5, ovf_blk), ovf_blk);
+  ret_regs = loop i {
+    initial .acc: [int] = [];
+    while i < result_reprs.len;
+    rp = result_reprs[i] else #outOfBounds -> #boxedWord;
+    acc' = match rp { #boxedWord -> acc.push(st).push(sp), #unboxedUnit -> acc, _ -> acc.push(sp) };
+  }.acc;
+  f7 = ir_emit0(f6, "return", #i64, ret_regs, 0, "stack_overflow");
+  ir_seal_block(ir_switch_to_block(f7, cont_blk), cont_blk)
+}
+
+/// Emits a sequence of Perceus [RcOp]s (`#dup`, `#drop`, `#dropResidual`) with share specialization.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [zir]: ZIR module.
+/// - [rc]: Verified Perceus RC plan.
+/// - [share]: Verified [ShareLowerIndex].
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [rid]: Enclosing region ID.
+/// - [ops]: RC operations to emit.
+/// - [rest_mask_reg]: Optional restitution mask register (`-1` when absent).
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_rc_ops(
+  f: IrFunc,
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  share: ShareLowerIndex,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  rid: RegionId,
+  ops: [RcOp],
+  rest_mask_reg: int,
+) -> IrFunc {
+  loop i {
+    initial .cur = f;
+    while i < ops.len;
+    op = ops[i] else #outOfBounds -> #dup(0);
+    cur' = match op {
+      #dup(v) -> match func_val_map_get(vmap, v) {
+        #none -> cur,
+        #some(sv) -> {
+          pw = box_to_word_ir(cur, sv);
+          (f1, wp) = pw;
+          (wt, wp_r) = wp;
+          ir_emit0(f1, "call", #i64, [ctx_reg, wt, wp_r], 0, share_rc_inc_sym(share, zir, v))
+        },
+      },
+      #drop(v) -> emit_guarded_drop(
+        cur,
+        rc,
+        vmap,
+        ctx_reg,
+        rid,
+        v,
+        rest_mask_reg,
+        share_rc_dec_sym(share, zir, v),
+      ),
+      #dropResidual(agg, mask) -> match func_val_map_get(vmap, agg) {
+        #none -> cur,
+        #some(sv) -> {
+          pw = box_to_word_ir(cur, sv);
+          (f1, wp) = pw;
+          (wt, wp_r) = wp;
+          pm = ir_iconst(f1, #i64, mask);
+          (f2, mr) = pm;
+          ir_emit0(f2, "call", #i64, [ctx_reg, wt, wp_r, mr], 0, "zed_jit_drop_residual_owned")
+        },
+      },
+      _ -> cur,
+    };
+  }.cur
+}
+
+/// Defines the uniform C-ABI entry wrapper `zed_entry_{fid}(ctx, args_ptr, args_len) -> Word`.
+///
+/// ## Params
+/// - [m]: Target [IrModule].
+/// - [zir]: ZIR module.
+/// - [opt]: Optimization plan.
+/// - [meta]: Function metadata.
+///
+/// ## Returns
+/// Updated [IrModule] with wrapper defined.
+define_entry_wrapper(m: IrModule, zir: ZirModule, opt: ModuleOptPlan, meta: FuncMeta) -> IrModule {
+  reg = s3_region_at(zir, meta.body);
+  f0 = ir_func_new("zed_entry_" ++ int_dec_str(meta.zir_id), entry_wrapper_sig());
+  b0 = ir_create_block(f0);
+  (f1, entry) = b0;
+  ep = ir_append_entry_params(f1, entry);
+  (f2, ps) = ep;
+  f3 = ir_seal_block(ir_switch_to_block(f2, entry), entry);
+  ctx_reg = ps[0] else #outOfBounds -> 0;
+  args_ptr = ps[1] else #outOfBounds -> 0;
+  ur = loop i {
+    initial .cur = f3;
+    initial .cargs: [int] = [ctx_reg];
+    while i < reg.params.len;
+    off = i * 16;
+    p1 = ir_emit1(cur, "load", #i64, [args_ptr], off, "arg_tag");
+    (fa, wt) = p1;
+    p2 = ir_emit1(fa, "load", #i64, [args_ptr], off + 8, "arg_pay");
+    (fb, wp) = p2;
+    rp = module_opt_plan_repr(opt, reg.params[i] else #outOfBounds -> 0);
+    pu = unbox_from_word_ir(fb, wt, wp, rp);
+    (fc, sv) = pu;
+    cur' = fc;
+    cargs' = match sv {
+      #unit -> cargs,
+      #boolReg(r) -> cargs.push(r),
+      #i64Reg(r) -> cargs.push(r),
+      #f32Reg(r) -> cargs.push(r),
+      #f64Reg(r) -> cargs.push(r),
+      #atomReg(r) -> cargs.push(r),
+      #wordReg(t, p) -> cargs.push(t).push(p),
+    };
+  };
+  r_repr = if reg.results.len > 0 { module_opt_plan_repr(opt, reg.results[0] else #outOfBounds -> 0) } else {
+    #unboxedUnit
+  };
+  n_ret = match r_repr { #unboxedUnit -> 0, #boxedWord -> 2, _ -> 1 };
+  fname = "zed_fn_" ++ int_dec_str(meta.zir_id);
+  pc = ir_emit_inst(ur.cur, "call", #i64, ur.cargs, meta.clif_id, fname, n_ret);
+  (f4, raw_rets) = pc;
+  ret_sv = match r_repr {
+    #unboxedUnit -> #unit,
+    #boxedWord -> #wordReg(raw_rets[0] else #outOfBounds -> 0, raw_rets[1] else #outOfBounds -> 0),
+    #unboxedBool -> #boolReg(raw_rets[0] else #outOfBounds -> 0),
+    #unboxedI64 -> #i64Reg(raw_rets[0] else #outOfBounds -> 0),
+    #unboxedF32 -> #f32Reg(raw_rets[0] else #outOfBounds -> 0),
+    #unboxedF64 -> #f64Reg(raw_rets[0] else #outOfBounds -> 0),
+    #unboxedAtom -> #atomReg(raw_rets[0] else #outOfBounds -> 0),
+  };
+  pb = box_to_word_ir(f4, ret_sv);
+  (f5, wp) = pb;
+  (rt, rp_r) = wp;
+  f6 = ir_emit0(f5, "return", #i64, [rt, rp_r], 0, "");
+  ir_module_define_func(m, meta.wrapper_id, f6)
+}

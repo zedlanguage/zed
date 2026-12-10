@@ -1,0 +1,419 @@
+//! Iterative multi-depth primitive `fold`, closure-fold validation, and shared fold-collection helpers
+//! (`zed/selfhost/kernel/family_fold.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/family_fold.rs` 1-to-1 (`Reindex` materialization split to
+//! `kernel.family_reindex`).
+
+import intern.interner.{SymId};
+
+import kernel.error.{OptVal, opt_val_none, opt_val_some};
+
+import kernel.eval_hooks.{
+  EvalBreakMapRes,
+  EvalBreakValRes,
+  EvalHooks,
+  call_materialize_family_id,
+  call_next_cursor_item,
+  call_open_cursor,
+};
+
+import kernel.eval_prov.{
+  session_pop_prov_step,
+  session_push_prov_step,
+  session_record_fold_prov,
+  session_unwind_nested_prov,
+};
+
+import kernel.eval_state.{EvalSession, session_with_va};
+
+import kernel.eval_types.{EvalBreak, FoldNestedFrame};
+
+import kernel.family.{StreamCursor, family_ensure_id, family_is_unbounded};
+
+import kernel.fix_tx.{session_fix_pending_atom, session_in_fix_discovery, value_contains_fix_pending};
+
+import kernel.lineage_hooks.{OptTermId};
+
+import kernel.reduce.{fold_values_prim};
+
+import kernel.term.{FoldPolicy, TermArena, term_get};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value.{merge_failure_atoms};
+
+import kernel.value_coll_sort.{val_family_new};
+
+import kernel.value_ord.{canonical_sorted_entries, map_has_symbol_key};
+
+import kernel.value_types.{Closure, FamilyEntry, FamilyId, TermId, ValId, val_get, val_is_atom};
+
+/// Result of collecting all `(values, folded_keys)` from a finite family for folding.
+type FoldCollectRes = #ok(s: EvalSession, vals: [ValId], keys: [ValId])
+  | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Recognizes a pure binary addition closure `(a, b) -> a + b` or `(a, b) -> b + a` (`is_float_add_closure`).
+is_float_add_closure(arena: TermArena, cl: Closure) -> bool = if cl.params.len != 2 { false } else {
+  p0 = cl.params[0] else #outOfBounds -> SymId(raw: 0);
+  p1 = cl.params[1] else #outOfBounds -> SymId(raw: 0);
+  if p0.raw == p1.raw { false } else {
+    match term_get(arena, cl.body) {
+      #prim(#add, args) -> if args.len != 2 { false } else {
+        a0 = args[0] else #outOfBounds -> TermId(raw: 0);
+        a1 = args[1] else #outOfBounds -> TermId(raw: 0);
+        match (term_get(arena, a0), term_get(arena, a1)) {
+          (#var(x), #var(y)) -> x.raw == p0.raw && y.raw == p1.raw || x.raw == p1.raw && y.raw == p0.raw,
+          _ -> false,
+        }
+      },
+      _ -> false,
+    }
+  }
+};
+
+/// Returns [entries] in canonical key order under optional `s.interner` (`ordered_map_entries`).
+ordered_map_entries(s: EvalSession, entries: [FamilyEntry]) -> [FamilyEntry] = if s.interner.has
+  && map_has_symbol_key(s.store.vals, entries) {
+  canonical_sorted_entries(s.store.vals, entries, s.interner.it)
+} else { entries };
+
+/// Extracts a nested child family map for multi-depth folding (`extract_nested_child_map`).
+extract_nested_child_map(
+  s: EvalSession,
+  h: EvalHooks,
+  val: ValId,
+  target_depth: int,
+  current_depth: int,
+) -> EvalBreakMapRes = match val_get(s.store.vals, val) {
+  #family(es) -> #ok(s, es),
+  _ -> {
+    (st1, fa1, cid) = family_ensure_id(s.store, s.families, val);
+    s1 = s with { store = st1, families = fa1 };
+    if !cid.valid { #brk(s1, #err(#invalidDepth(target_depth, current_depth))) } else {
+      call_materialize_family_id(s1, h, cid.fid)
+    }
+  },
+};
+
+/// Loop state for [collect_fold_entries].
+local struct FoldCollectSt {
+  s: EvalSession,
+  cur: StreamCursor,
+  vals: [ValId],
+  keys: [ValId],
+  done: bool,
+  has_brk: bool,
+  brk_v: EvalBreak,
+}
+
+/// Steps [collect_fold_entries] once per cursor item.
+local step_collect_fold(st: FoldCollectSt, h: EvalHooks) -> FoldCollectSt = match call_next_cursor_item(
+  st.s,
+  h,
+  st.cur,
+) {
+  #brk(s2, b) -> st with { s = s2, has_brk = true, brk_v = b },
+  #ok(s2, c2, has_it, k, v) -> if has_it {
+    st with {
+      s = s2,
+      cur = c2,
+      vals = st.vals.push(v),
+      keys = if s2.provenance.active then st.keys.push(k) else st.keys,
+    }
+  } else { st with { s = s2, cur = c2, done = true } },
+};
+
+/// Streams all values (and keys when provenance is active) of finite [fid] (`collect_fold_entries`).
+collect_fold_entries(s: EvalSession, h: EvalHooks, fid: FamilyId) -> FoldCollectRes = if family_is_unbounded(
+  s.families,
+  fid,
+) { #brk(s, #err(#unboundedFamily("fold"))) } else {
+  match call_open_cursor(s, h, fid) {
+    #brk(s1, b) -> #brk(s1, b),
+    #ok(s1, cur0) -> {
+      st = loop {
+        initial .cur = FoldCollectSt(
+          s: s1,
+          cur: cur0,
+          vals: [],
+          keys: [],
+          done: false,
+          has_brk: false,
+          brk_v: #err(#outOfFuel),
+        );
+        while !cur.done && !cur.has_brk;
+        cur' = step_collect_fold(cur, h);
+      }.cur;
+      if st.has_brk then #brk(st.s, st.brk_v) else #ok(st.s, st.vals, st.keys)
+    },
+  }
+};
+
+/// Evaluates a depth-1 primitive fold over [fid] (`fold_flat_prim`).
+local fold_flat_prim(
+  s: EvalSession,
+  h: EvalHooks,
+  fold_tid: OptTermId,
+  fid: FamilyId,
+  prim: Prim,
+  identity: OptVal,
+  policy: FoldPolicy,
+) -> EvalBreakValRes = match collect_fold_entries(s, h, fid) {
+  #brk(s1, b) -> #brk(s1, b),
+  #ok(s1, vals, keys) -> {
+    has_pending = session_in_fix_discovery(s1)
+      && (identity.valid && value_contains_fix_pending(s1.store.vals, identity.val)
+        || loop i {
+          initial .found = false;
+          while i < vals.len && !found;
+          if value_contains_fix_pending(s1.store.vals, vals[i] else #outOfBounds -> ValId(raw: 0)) {
+            found' = true;
+          };
+        }.found);
+    if has_pending {
+      (s2, pa) = session_fix_pending_atom(s1);
+      #ok(s2, pa)
+    } else {
+      match fold_values_prim(s1.store.vals, prim, vals, identity, policy, s1.atoms) {
+        #err(e) -> #brk(s1, #err(e)),
+        #ok(va2, res) -> {
+          s2 = session_with_va(s1, va2);
+          s3 = if s2.provenance.active && !session_in_fix_discovery(s2) {
+            session_record_fold_prov(s2, fold_tid, fid, keys, res)
+          } else { s2 };
+          #ok(s3, res)
+        },
+      }
+    }
+  },
+};
+
+/// Step result for iterative multi-depth primitive fold.
+type NestedStepRes = #cont(s: EvalSession, stack: [FoldNestedFrame], pushed: int)
+  | #brk(s: EvalSession, pushed: int, brk: EvalBreak);
+
+/// Steps one non-exhausted entry inside [drive_fold_nested].
+local step_nested_prim_entry(
+  s: EvalSession,
+  h: EvalHooks,
+  fold_tid: OptTermId,
+  prim: Prim,
+  identity: OptVal,
+  target_depth: int,
+  policy: FoldPolicy,
+  rest: [FoldNestedFrame],
+  top1: FoldNestedFrame,
+  e: FamilyEntry,
+  pushed: int,
+) -> NestedStepRes = if top1.depth + 1 == target_depth {
+  (st1, fa1, cid) = family_ensure_id(s.store, s.families, e.val);
+  s1 = s with { store = st1, families = fa1 };
+  if !cid.valid { #brk(s1, pushed, #err(#invalidDepth(target_depth, top1.depth))) } else {
+    s2 = if s1.provenance.active then session_push_prov_step(s1, #key(e.key)) else s1;
+    p2 = if s1.provenance.active then pushed + 1 else pushed;
+    match fold_flat_prim(s2, h, fold_tid, cid.fid, prim, identity, policy) {
+      #brk(s3, b) -> #brk(s3, p2, b),
+      #ok(s3, folded) -> {
+        s4 = if p2 > 0 then session_pop_prov_step(s3) else s3;
+        p3 = if p2 > 0 then p2 - 1 else 0;
+        #cont(s4, rest.push(top1 with { out = top1.out.push(FamilyEntry(key: e.key, val: folded)) }), p3)
+      },
+    }
+  }
+} else {
+  match extract_nested_child_map(s, h, e.val, target_depth, top1.depth) {
+    #brk(s1, b) -> #brk(s1, pushed, b),
+    #ok(s1, child_map) -> {
+      s2 = if s1.provenance.active then session_push_prov_step(s1, #key(e.key)) else s1;
+      p2 = if s1.provenance.active then pushed + 1 else pushed;
+      empty_fe: [FamilyEntry] = [];
+      cfr = FoldNestedFrame(
+        entries: ordered_map_entries(s2, child_map),
+        pos: 0,
+        depth: top1.depth + 1,
+        out: empty_fe,
+        cur_key: opt_val_none(),
+      );
+      #cont(s2, rest.push(top1 with { cur_key = opt_val_some(e.key) }).push(cfr), p2)
+    },
+  }
+};
+
+/// Completes an exhausted nested primitive fold frame into its parent (`finish_nested_prim_frame`).
+local finish_nested_prim_frame(
+  s1: EvalSession,
+  rest: [FoldNestedFrame],
+  fv: ValId,
+  pushed: int,
+  d_fr: FoldNestedFrame,
+) -> (EvalSession, [FoldNestedFrame], int) {
+  empty_f: [FoldNestedFrame] = [];
+  s2 = if pushed > 0 then session_pop_prov_step(s1) else s1;
+  p2 = if pushed > 0 then pushed - 1 else 0;
+  (rest2, par) = rest.pop() else #empty -> (empty_f, d_fr);
+  p_out = if par.cur_key.valid { par.out.push(FamilyEntry(key: par.cur_key.val, val: fv)) } else { par.out };
+  (s2, rest2.push(par with { cur_key = opt_val_none(), out = p_out }), p2)
+}
+
+/// Loop state for [drive_fold_nested].
+local struct FoldNestedLoopSt {
+  s: EvalSession,
+  stack: [FoldNestedFrame],
+  pushed: int,
+  done: bool,
+  out_v: ValId,
+  has_brk: bool,
+  brk_v: EvalBreak,
+}
+
+/// Steps [drive_fold_nested] once.
+local step_drive_fold_nested(
+  st: FoldNestedLoopSt,
+  h: EvalHooks,
+  fold_tid: OptTermId,
+  prim: Prim,
+  identity: OptVal,
+  target_depth: int,
+  policy: FoldPolicy,
+) -> FoldNestedLoopSt {
+  empty_f: [FoldNestedFrame] = [];
+  empty_fe: [FamilyEntry] = [];
+  d_fr = FoldNestedFrame(entries: empty_fe, pos: 0, depth: 1, out: empty_fe, cur_key: opt_val_none());
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  (rest, top) = st.stack.pop() else #empty -> (empty_f, d_fr);
+  if top.pos >= top.entries.len {
+    (va1, fv) = val_family_new(st.s.store.vals, top.out);
+    s1 = session_with_va(st.s, va1);
+    if rest.len == 0 { st with { s = s1, done = true, out_v = fv } } else {
+      (s2, st2, p2) = finish_nested_prim_frame(s1, rest, fv, st.pushed, d_fr);
+      st with { s = s2, stack = st2, pushed = p2 }
+    }
+  } else {
+    e = top.entries[top.pos] else #outOfBounds -> df;
+    top1 = top with { pos = top.pos + 1 };
+    match step_nested_prim_entry(
+      st.s,
+      h,
+      fold_tid,
+      prim,
+      identity,
+      target_depth,
+      policy,
+      rest,
+      top1,
+      e,
+      st.pushed,
+    ) {
+      #cont(s2, st2, p2) -> st with { s = s2, stack = st2, pushed = p2 },
+      #brk(s2, p2, b) -> st with { s = s2, pushed = p2, has_brk = true, brk_v = b },
+    }
+  }
+}
+
+/// Iterative nested-fold driver for depth > 1 primitive folds (`drive_fold_nested`).
+local drive_fold_nested(
+  s: EvalSession,
+  h: EvalHooks,
+  fold_tid: OptTermId,
+  root_map: [FamilyEntry],
+  prim: Prim,
+  identity: OptVal,
+  target_depth: int,
+  policy: FoldPolicy,
+) -> EvalBreakValRes {
+  empty_fe: [FamilyEntry] = [];
+  d_fr = FoldNestedFrame(entries: empty_fe, pos: 0, depth: 1, out: empty_fe, cur_key: opt_val_none());
+  root_fr = d_fr with { entries = ordered_map_entries(s, root_map) };
+  st = loop {
+    initial .cur = FoldNestedLoopSt(
+      s:,
+      stack: [root_fr],
+      pushed: 0,
+      done: false,
+      out_v: ValId(raw: 0),
+      has_brk: false,
+      brk_v: #err(#outOfFuel),
+    );
+    while !cur.done && !cur.has_brk && cur.stack.len > 0;
+    cur' = step_drive_fold_nested(cur, h, fold_tid, prim, identity, target_depth, policy);
+  }.cur;
+  s_fin = session_unwind_nested_prov(st.s, st.pushed);
+  if st.has_brk then #brk(s_fin, st.brk_v) else #ok(s_fin, st.out_v)
+}
+
+/// Evaluates a primitive `Fold` at nesting depth [depth] (`eval_fold_prim`).
+eval_fold_prim(
+  s: EvalSession,
+  h: EvalHooks,
+  fold_tid: OptTermId,
+  source: ValId,
+  prim: Prim,
+  identity: OptVal,
+  depth: int,
+  policy: FoldPolicy,
+) -> EvalBreakValRes = if depth <= 0 { #brk(s, #err(#invalidDepth(depth, 0))) } else {
+  (st1, fa1, fid) = family_ensure_id(s.store, s.families, source);
+  s1 = s with { store = st1, families = fa1 };
+  if !fid.valid { #brk(s1, #err(#typeMismatch(#add))) } else if depth == 1 {
+    fold_flat_prim(s1, h, fold_tid, fid.fid, prim, identity, policy)
+  } else {
+    match call_materialize_family_id(s1, h, fid.fid) {
+      #brk(s2, b) -> #brk(s2, b),
+      #ok(s2, outer) -> drive_fold_nested(s2, h, fold_tid, outer, prim, identity, depth, policy),
+    }
+  }
+};
+
+/// Result of validating a closure `Fold` before entering its trampoline (`validate_closure_fold`).
+type ValidateFoldRes = #ok(s: EvalSession, short_circuit: OptVal) | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Validates closure callable/arity/policy and short-circuits failure atoms (`validate_closure_fold`).
+validate_closure_fold(
+  s: EvalSession,
+  func: ValId,
+  consumes_atoms: bool,
+  values: [ValId],
+  identity: OptVal,
+  policy: FoldPolicy,
+) -> ValidateFoldRes {
+  va = s.store.vals;
+  if val_is_atom(va, func) {
+    a0 = [func];
+    a1 = if !consumes_atoms {
+      t = loop i {
+        initial .xs = a0;
+        while i < values.len;
+        v = values[i] else #outOfBounds -> ValId(raw: 0);
+        if val_is_atom(va, v) {
+          xs' = xs.push(v);
+        };
+      }.xs;
+      if identity.valid && val_is_atom(va, identity.val) then t.push(identity.val) else t
+    } else { a0 };
+    (va1, merged) = merge_failure_atoms(va, a1, s.atoms);
+    #ok(session_with_va(s, va1), opt_val_some(merged))
+  } else {
+    match val_get(va, func) {
+      #closure(cl) -> if cl.params.len != 2 {
+        #brk(s, #err(#arityMismatch(2, cl.params.len)))
+      } else if match policy { #compensated -> true, _ -> false } && !is_float_add_closure(s.arena, cl) {
+        #brk(s, #err(#typeMismatch(#add)))
+      } else if !consumes_atoms {
+        found = loop i {
+          initial .xs: [ValId] = [];
+          while i < values.len;
+          v = values[i] else #outOfBounds -> ValId(raw: 0);
+          if val_is_atom(va, v) {
+            xs' = xs.push(v);
+          };
+        }.xs;
+        found2 = if identity.valid && val_is_atom(va, identity.val) then found.push(identity.val) else found;
+        if found2.len > 0 {
+          (va1, merged) = merge_failure_atoms(va, found2, s.atoms);
+          #ok(session_with_va(s, va1), opt_val_some(merged))
+        } else { #ok(s, opt_val_none()) }
+      } else { #ok(s, opt_val_none()) },
+      _ -> #brk(s, #err(#notCallable)),
+    }
+  }
+}

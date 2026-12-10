@@ -1,0 +1,186 @@
+//! End-to-end interleaved compilation pipeline configurations, outputs, and zero-leak checks.
+//!
+//! Mirrors: crates/zed-driver/src/pipeline.rs (`R1-09` `pipeline`) in pure `DotAssign` Zed (`PortCaps = []`).
+
+import diag.bag.{DiagBag, diag_bag_error_count, diag_bag_has_errors};
+
+import driver.middle_end.{CompileConfig, MiddleEndReport};
+
+import driver.s2_core.types.{
+  AotOutputMode,
+  DriverError,
+  OptLevel,
+  OptStats,
+  PortCaps,
+  default_stack_limit,
+  port_caps_deny_all,
+};
+
+import span.types.{FileId};
+
+/// Result of canonical source formatting via `format_source` (`zed_driver::FormatOutput`).
+///
+/// ## Fields
+/// - [formatted]: Canonically formatted Zed source text.
+/// - [changed]: `true` iff `formatted != original`.
+struct FormatOutput { formatted: Utf8String, changed: bool }
+
+/// Configuration for native Cranelift JIT execution (`zed_driver::RunConfig`).
+///
+/// ## Fields
+/// - [stack_limit]: Maximum call-frame recursion depth before returning `#stackOverflow`.
+/// - [port_caps]: Capability grants attached to runtime port hosts.
+/// - [opt_level]: Backend optimization level.
+/// - [enable_proof_opts]: Enables proof-driven lowering optimizations.
+/// - [use_residual]: Executes `ResidualZir` when `true` or `PreSpecZir` when `false`.
+struct RunConfig {
+  stack_limit: int,
+  port_caps: PortCaps,
+  opt_level: OptLevel,
+  enable_proof_opts: bool,
+  use_residual: bool,
+}
+
+/// Returns default [RunConfig].
+///
+/// ## Returns
+/// Default fast JIT [RunConfig].
+run_config_default() -> RunConfig = RunConfig(
+  stack_limit: default_stack_limit(),
+  port_caps: port_caps_deny_all(),
+  opt_level: #optFast,
+  enable_proof_opts: true,
+  use_residual: true,
+);
+
+/// Output produced by executing a compiled module natively via JIT (`zed_driver::RunOutput`).
+///
+/// ## Fields
+/// - [canonical]: Canonical wire string matching AOT `PrintResult` output.
+/// - [surface]: Human-readable surface formatting of the returned value.
+/// - [opt_stats]: Proof-driven optimization counters collected during JIT lowering.
+/// - [live_objects]: Live heap objects after releasing the returned value (guaranteed `0`).
+struct RunOutput { canonical: Utf8String, surface: Utf8String, opt_stats: OptStats, live_objects: int }
+
+/// Output produced by deterministic offline replay (`zed_driver::ReplayOutput`).
+///
+/// ## Fields
+/// - [run]: Executed JIT output.
+/// - [stdout]: Verified `stdout` bytes reproduced during replay.
+/// - [stderr]: Verified `stderr` bytes reproduced during replay.
+/// - [events_verified]: Number of recorded port events verified.
+struct ReplayOutput { run: RunOutput, stdout: [int], stderr: [int], events_verified: int }
+
+/// Configuration for standalone native ELF AOT builds (`zed_driver::BuildConfig`).
+///
+/// ## Fields
+/// - [output_path]: Destination executable path.
+/// - [strip]: Strips symbol and debug sections for minimal `< 1 MB` binaries.
+/// - [emit_dwarf]: Emits DWARF5 line-program debug sections into the intermediate object.
+/// - [opt_level]: Backend optimization level.
+/// - [enable_proof_opts]: Enables proof-driven lowering optimizations.
+/// - [stack_limit]: Maximum runtime recursion depth baked into `zed_aot_run`.
+/// - [port_caps]: Runtime port capabilities baked into the executable.
+/// - [output_mode]: Output/exit-code protocol for the generated C `main` shim.
+/// - [comp_dir]: DWARF5 compilation directory.
+struct BuildConfig {
+  output_path: Utf8String,
+  strip: bool,
+  emit_dwarf: bool,
+  opt_level: OptLevel,
+  enable_proof_opts: bool,
+  stack_limit: int,
+  port_caps: PortCaps,
+  output_mode: AotOutputMode,
+  comp_dir: Utf8String,
+}
+
+/// Creates a default stripped [BuildConfig] targeting [output_path].
+///
+/// ## Params
+/// - [output_path]: Destination binary path string.
+///
+/// ## Returns
+/// Default stripped [BuildConfig].
+build_config_new(output_path: Utf8String) -> BuildConfig = BuildConfig(
+  output_path:,
+  strip: true,
+  emit_dwarf: true,
+  opt_level: #optSpeed,
+  enable_proof_opts: true,
+  stack_limit: default_stack_limit(),
+  port_caps: port_caps_deny_all(),
+  output_mode: #aotPrintResult,
+  comp_dir: ".",
+);
+
+/// Metadata produced by `build_aot` (`zed_driver::BuildOutput`).
+///
+/// ## Fields
+/// - [binary_path]: Linked executable path.
+/// - [size_bytes]: Linked binary byte size on disk.
+/// - [stripped]: Whether binary was stripped.
+/// - [object_bytes]: Size of the intermediate relocatable `.o` object.
+/// - [opt_stats]: Proof-driven optimization counters collected during AOT lowering.
+struct BuildOutput {
+  binary_path: Utf8String,
+  size_bytes: int,
+  stripped: bool,
+  object_bytes: int,
+  opt_stats: OptStats,
+}
+
+/// Summary of one compiled unit (`CompiledUnitSummary`) mirroring `zed_driver::CompiledUnit` metadata.
+///
+/// ## Fields
+/// - [file_id]: Primary source file handle.
+/// - [diagnostics]: Sorted, deduplicated diagnostics across frontend and staging passes.
+/// - [prelude_used]: `true` when embedded prelude declarations were linked.
+/// - [has_pre_spec]: `true` when `PreSpecZir` elaborated cleanly.
+/// - [has_residual]: `true` when `ResidualZir` staged cleanly.
+/// - [max_check_executions]: Scheduler zero-duplication metric (`<= 1`).
+/// - [middle_end]: Optional [MiddleEndReport].
+struct CompiledUnitSummary {
+  file_id: FileId,
+  diagnostics: DiagBag,
+  prelude_used: bool,
+  has_pre_spec: bool,
+  has_residual: bool,
+  max_check_executions: int,
+  middle_end: MiddleEndReport | #none,
+}
+
+/// Verifies `live_objects == 0`, returning `#err(#errHeapLeak(live_objects))` on Perceus RC leak.
+///
+/// ## Params
+/// - [live_objects]: Observed live heap object count on teardown.
+///
+/// ## Returns
+/// `#ok(0)` or `#err(DriverError)`.
+check_zero_leaks(live_objects: int) -> #ok(int) | #err(DriverError) = if live_objects != 0 {
+  #err(#errHeapLeak(live_objects))
+} else { #ok(0) };
+
+/// Selects whether [unit] can execute under [use_residual], failing closed on compile errors or missing ZIR.
+///
+/// ## Params
+/// - [unit]: Compiled unit summary.
+/// - [use_residual]: `true` for `ResidualZir`, `false` for `PreSpecZir`.
+///
+/// ## Returns
+/// `#ok(#residual | #preSpec)` or `#err(DriverError)`.
+select_unit_zir_tier(unit: CompiledUnitSummary, use_residual: bool) -> #ok(#residual | #preSpec)
+  | #err(DriverError) = if diag_bag_has_errors(unit.diagnostics) {
+  #err(#errCompileFailed(diag_bag_error_count(unit.diagnostics), "compilation failed"))
+} else if use_residual {
+  if unit.has_residual then #ok(#residual) else #err(#errMissingEntry)
+} else if unit.has_pre_spec { #ok(#preSpec) } else { #err(#errMissingEntry) };
+
+/// Returns the active [CompileConfig] prelude/middle-end plan for [cfg].
+///
+/// ## Params
+/// - [cfg]: Compilation configuration.
+///
+/// ## Returns
+/// `true` iff embedded prelude linking is enabled.
+compile_config_uses_prelude(cfg: CompileConfig) -> bool = cfg.use_prelude;

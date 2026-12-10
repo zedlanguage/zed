@@ -1,0 +1,204 @@
+//! Differential probes for trampoline control flow, `@fuel(n)` budgets, `ParBool`, `ParFork`, `DagSchedule`,
+//! `Port`, and provenance capture (`zed/selfhost/kernel/tests/probe_eval_core.zed`).
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{SymId};
+
+import kernel.eval_state.{eval_session_new, eval_session_with_func_fuel, eval_session_with_interner};
+
+import kernel.eval_types.{EvalConfig, FuncFuelEntry, FuncFuelTable, eval_config_default, func_fuel_table_new};
+
+import kernel.eval_wire.{
+  eval_session_eval,
+  kernel_eval,
+  kernel_eval_with_interner,
+  kernel_eval_with_ports,
+  kernel_eval_with_provenance,
+};
+
+import kernel.lineage.{lineage_len};
+
+import kernel.port.{
+  memory_ports_new,
+  ports_add_input,
+  ports_add_lookup,
+  ports_add_output,
+  ports_output_entries,
+};
+
+import kernel.term.{KernelDagChunk, MatchArm, ParForkJoinMode, TermField, pat_alloc};
+
+import kernel.tests.probe_eval_util.{
+  EvalCtx,
+  ctx_atom_lit,
+  ctx_bool,
+  ctx_int,
+  ctx_new,
+  ctx_sym,
+  ctx_term,
+  encode_eval_res,
+};
+
+import kernel.value_types.{FamilyEntry, TermId, ValId, val_i64};
+
+/// Builds a Z-combinator tail-recursive sum `0 + 1 + ... + n` term for `O(1)` tail-call reuse testing.
+local build_tail_sum(c0: EvalCtx, n: int) -> (EvalCtx, TermId, TermId) {
+  (c1, s_f) = ctx_sym(c0, "f");
+  (c2, s_x) = ctx_sym(c1, "x");
+  (c3, s_k) = ctx_sym(c2, "k");
+  (c4, s_acc) = ctx_sym(c3, "acc");
+  (c5, s_step) = ctx_sym(c4, "step");
+  (c6, t_zero) = ctx_int(c5, 0);
+  (c7, t_one) = ctx_int(c6, 1);
+  (c8, t_n) = ctx_int(c7, n);
+  (c9, t_vk) = ctx_term(c8, #var(s_k));
+  (c10, t_vacc) = ctx_term(c9, #var(s_acc));
+  (c11, t_vf) = ctx_term(c10, #var(s_f));
+  (c12, t_vx) = ctx_term(c11, #var(s_x));
+  (c13, t_vstep) = ctx_term(c12, #var(s_step));
+  (c14, t_le) = ctx_term(c13, #prim(#le, [t_vk, t_zero]));
+  (c15, t_km1) = ctx_term(c14, #prim(#sub, [t_vk, t_one]));
+  (c16, t_ap) = ctx_term(c15, #prim(#add, [t_vacc, t_vk]));
+  (c17, t_rec) = ctx_term(c16, #app(t_vf, [t_km1, t_ap]));
+  (c18, t_body) = ctx_term(c17, #ifExpr(t_le, t_vacc, t_rec));
+  (c19, t_inner) = ctx_term(c18, #lambda([s_k, s_acc], t_body));
+  (c20, t_mk) = ctx_term(c19, #lambda([s_f], t_inner));
+  (c21, t_xx) = ctx_term(c20, #app(t_vx, [t_vx]));
+  (c22, t_eta) = ctx_term(c21, #app(t_xx, [t_vk, t_vacc]));
+  (c23, t_elam) = ctx_term(c22, #lambda([s_k, s_acc], t_eta));
+  (c24, t_fapp) = ctx_term(c23, #app(t_mk, [t_elam]));
+  (c25, t_z) = ctx_term(c24, #lambda([s_x], t_fapp));
+  (c26, t_fixf) = ctx_term(c25, #app(t_z, [t_z]));
+  (c27, t_call) = ctx_term(c26, #app(t_vstep, [t_n, t_zero]));
+  (c28, t_root) = ctx_term(c27, #letBind(s_step, t_fixf, t_call));
+  (c28, t_root, t_body)
+}
+
+/// Builds a term exercising `Record`, `RecordWith`, `Field`, `Tuple`, `KeyPath`, `Else`, `Match`, and
+/// borrowed `VarIndex` fast paths (`#at`, `#mapGet`, `#bytesGet`).
+local build_core_forms(c0: EvalCtx, x: int) -> (EvalCtx, TermId) {
+  (c1, sa) = ctx_sym(c0, "a");
+  (c2, sb) = ctx_sym(c1, "b");
+  (c3, sr) = ctx_sym(c2, "r");
+  (c4, se) = ctx_sym(c3, "e");
+  (c5, sm) = ctx_sym(c4, "m");
+  (c6, sx) = ctx_sym(c5, "x");
+  (c7, t_x) = ctx_int(c6, x);
+  (c8, t_0) = ctx_int(c7, 0);
+  (c9, t_1) = ctx_int(c8, 1);
+  (c10, t_2) = ctx_int(c9, 2);
+  (c11, t_10) = ctx_int(c10, 10);
+  (c12, t_rec) = ctx_term(c11, #record([TermField(name: sa, term: t_x), TermField(name: sb, term: t_10)]));
+  (c13, t_vr) = ctx_term(c12, #var(sr));
+  (c14, t_rw) = ctx_term(c13, #recordWith(t_vr, [TermField(name: sb, term: t_2)]));
+  (c15, t_fb) = ctx_term(c14, #field(t_rw, sb));
+  (c16, t_fa) = ctx_term(c15, #field(t_rw, sa));
+  (c17, t_div) = ctx_term(c16, #prim(#div, [t_x, t_0]));
+  (c18, t_ve) = ctx_term(c17, #var(se));
+  (c19, t_else) = ctx_term(c18, #elseExpr(t_div, [c18.atoms.div_by_zero], se, t_ve));
+  (c20, t_rng) = ctx_term(c19, #range(t_0, t_10, true));
+  (c21, t_vm) = ctx_term(c20, #var(sm));
+  (c22, t_at) = ctx_term(c21, #prim(#at, [t_vm, t_2]));
+  (c23, t_kp) = ctx_term(c22, #keyPath([t_1, t_2]));
+  (c24, t_pat_atom) = ctx_term(c23, #atom(c23.atoms.ok, [t_fa, t_fb]));
+  (ta1, p_x) = pat_alloc(c24.ta, #bind(sx));
+  (ta2, p_w) = pat_alloc(ta1, #wildcard);
+  (ta3, p_ok) = pat_alloc(ta2, #atom(c24.atoms.ok, [p_x, p_w]));
+  c25 = c24 with { ta = ta3 };
+  (c26, t_vx) = ctx_term(c25, #var(sx));
+  (c27, t_m) = ctx_term(c26, #matchExpr(t_pat_atom, [MatchArm(pattern: p_ok, body: t_vx)]));
+  (c28, t_tup) = ctx_term(c27, #tuple([t_fa, t_fb, t_else, t_at, t_kp, t_m]));
+  (c29, t_l1) = ctx_term(c28, #letBind(sm, t_rng, t_tup));
+  ctx_term(c29, #letBind(sr, t_rec, t_l1))
+}
+
+/// Probes trampoline `Let`/`Lam`/`App`/deep tail-call, `RecordWith`/`Field`/`Else`/`Match`/`KeyPath`, and
+/// global fuel exhaustion (`probe_eval_trampoline`).
+probe_eval_trampoline(n: int, fuel_cap: int) -> [int] {
+  (c1, t_sum, _) = build_tail_sum(ctx_new(), n);
+  r_sum = encode_eval_res(kernel_eval(c1.ta, c1.va, t_sum, Map(), c1.atoms));
+  cfg_low = EvalConfig(has_fuel: true, fuel: fuel_cap, fix_schedule: #pull);
+  r_oof = encode_eval_res(
+    kernel_eval_with_ports(c1.ta, c1.va, t_sum, Map(), memory_ports_new(), c1.atoms, cfg_low),
+  );
+  (c2, t_forms) = build_core_forms(ctx_new(), n);
+  r_forms = encode_eval_res(kernel_eval_with_interner(c2.ta, c2.va, t_forms, Map(), c2.atoms, c2.it));
+  r_sum.concat(r_oof).concat(r_forms)
+}
+
+/// Builds a `ParFork` term under join [mode] and a `DagSchedule` term (`build_par_dag`).
+local build_par_dag(c0: EvalCtx, mode_tag: int) -> (EvalCtx, TermId) {
+  (c1, s_a) = ctx_sym(c0, "ca");
+  (c2, s_b) = ctx_sym(c1, "cb");
+  (c3, t_true) = ctx_bool(c2, true);
+  (c4, t_false) = ctx_bool(c3, false);
+  (c5, t_1) = ctx_int(c4, 1);
+  (c6, t_2) = ctx_int(c5, 2);
+  (c7, t_pb1) = ctx_term(c6, #parBool(#and, false, [t_true, t_false, t_true]));
+  (c8, t_pb2) = ctx_term(c7, #parBool(#or, true, [t_false, t_true]));
+  mode: ParForkJoinMode = if mode_tag == 0 { #all } else if mode_tag == 1 { #cancelOnFalse } else if mode_tag
+    == 2 { #cancelOnTrue } else { #speculativeSelect };
+  branches = if mode_tag == 1 { [t_true, t_false, t_true] } else if mode_tag == 2 {
+    [t_false, t_true, t_false]
+  } else { [t_1, t_2] };
+  (c9, t_pf) = ctx_term(c8, #parFork(mode, branches));
+  (c10, t_va) = ctx_term(c9, #var(s_a));
+  (c11, t_add) = ctx_term(c10, #prim(#add, [t_va, t_2]));
+  (c12, t_dag) = ctx_term(
+    c11,
+    #dagSchedule([KernelDagChunk(bind: s_a, body: t_1), KernelDagChunk(bind: s_b, body: t_add)], [s_a, s_b]),
+  );
+  ctx_term(c12, #tuple([t_pb1, t_pb2, t_pf, t_dag]))
+}
+
+/// Probes `@fuel(n)` per-function SCC budgets, `ParBool`/`ParFork`/`DagSchedule`, `Port` ops, and
+/// `Provenance` lineage capture (`probe_eval_fuel_and_par`).
+probe_eval_fuel_and_par(n: int, fn_fuel: int, mode_tag: int) -> [int] {
+  (c1, t_sum, t_body) = build_tail_sum(ctx_new(), n);
+  (c2, s_exh) = ctx_sym(c1, "fuelExhausted");
+  ft = func_fuel_table_new() with {
+    fn_bodies = Map().set(t_body.raw, FuncFuelEntry(scc_id: 0, limit: fn_fuel, exhaust_atom: s_exh)),
+  };
+  s0 = eval_session_with_func_fuel(
+    eval_session_with_interner(
+      eval_session_new(c2.ta, c2.va, Map(), memory_ports_new(), c2.atoms, eval_config_default()),
+      c2.it,
+    ),
+    ft,
+  );
+  r_ff = encode_eval_res(eval_session_eval(s0, t_sum));
+  (c3, t_pd) = build_par_dag(ctx_new(), mode_tag);
+  r_pd = encode_eval_res(kernel_eval(c3.ta, c3.va, t_pd, Map(), c3.atoms));
+  (c4, p_in) = ctx_sym(ctx_new(), "p_in");
+  (c5, p_out) = ctx_sym(c4, "p_out");
+  (c6, t_k1) = ctx_int(c5, 1);
+  (c7, t_v9) = ctx_int(c6, 9);
+  (va1, vk1) = val_i64(c7.va, 1);
+  (va2, vv42) = val_i64(va1, 42);
+  c8 = c7 with { va = va2 };
+  (c9, t_rd) = ctx_term(c8, #port(#read(p_in)));
+  (c10, t_lk) = ctx_term(c9, #port(#lookup(p_in, t_k1)));
+  (c11, t_ps) = ctx_term(c10, #port(#push(p_out, t_k1, t_v9)));
+  (c12, t_ptup) = ctx_term(c11, #tuple([t_rd, t_lk, t_ps]));
+  p0 = ports_add_input(memory_ports_new(), p_in, vv42, #all);
+  p1 = ports_add_lookup(p0, c12.va, p_in, [FamilyEntry(key: vk1, val: vv42)], #all);
+  p2 = ports_add_output(p1, p_out, #distinctKeys, false, 0);
+  dz = hasher_new(#value).finish;
+  r_port: [int] = match kernel_eval_with_provenance(
+    c12.ta,
+    c12.va,
+    t_ptup,
+    Map(),
+    p2,
+    c12.atoms,
+    eval_config_default(),
+    dz,
+  ) {
+    #err(_) -> [-1],
+    #ok(sp, v, lin) -> encode_eval_res(#ok(sp, v))
+      .push(ports_output_entries(sp.ports, p_out).len)
+      .push(lineage_len(lin)),
+  };
+  r_ff.concat(r_pd).concat(r_port)
+}

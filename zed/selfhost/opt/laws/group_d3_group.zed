@@ -1,0 +1,259 @@
+//! Law 25 (`LookupThroughGroup`): empty-guarded `group(f, g)[k]` fusion into `discard(f, λx. g(x) == k)`
+//! returning `#notFound` on empty buckets.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_d3_group.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed directly
+//! over live `ZirModule` and `zir.facts_repr.edge_fact_value_repr`.
+
+import intern.interner.{SymId};
+
+import opt.laws.clone.{node_span, set_region_results};
+
+import opt.laws.group_a1.{collect_prim_nodes};
+
+import opt.laws.guards.{
+  debug_filter_allows,
+  is_pure_total_lambda_val,
+  lambda_arity,
+  type_admits_atom,
+  value_non_atom_pure,
+};
+
+import opt.laws.index.{ModuleIndex, RegionNodePair, idx_is_single_use, idx_producer, idx_remap_of};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_visit,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{
+  batch_create_region,
+  batch_emit_apply_indirect,
+  batch_emit_const,
+  batch_emit_lambda,
+  batch_emit_node,
+  batch_emit_prim,
+};
+
+import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Applies Law 25 to every `#mapGet` (`apply_lookup_through_group`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_lookup_through_group(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes(m, #mapGet);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    c = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, c.node);
+    if can_v {
+      (m2, b2) = try_lookup_group_one(cur_m, idx, config, b1, c.region, c.node);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Returns `true` iff the `#group` producer and its operands satisfy Law 25 side conditions.
+local group_lookup_eligible(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  grp_nid: int,
+  g_in: [int],
+  key: int,
+  spans: [Span],
+) -> bool = if grp_nid < 0 || grp_nid >= m.nodes.len || batch_is_dead(batch, grp_nid) { false } else {
+  g = m.nodes[grp_nid] else #outOfBounds -> default_node();
+  is_grp = match g.kind { #prim(#group) -> true, _ -> false };
+  may_coll = match idx_remap_of(idx, m, grp_nid) { #some(info) -> info.may_collide, #none -> false };
+  arity_ok = match lambda_arity(m, idx, get_int(g_in, 1, -1)) { #some((1, 1)) -> true, _ -> false };
+  g.region == rid
+    && is_grp
+    && !may_coll
+    && is_pure_total_lambda_val(m, idx, get_int(g_in, 1, -1))
+    && arity_ok
+    && value_non_atom_pure(m, idx, key)
+    && debug_filter_allows(#lookupThroughGroup, spans, config)
+};
+
+/// Attempts Law 25 on one `#mapGet` (`try_lookup_group_one`).
+local try_lookup_group_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  nid: int,
+) -> (ZirModule, RewriteBatch) {
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  in0 = get_int(inputs, 0, -1);
+  grp_nid = idx_producer(idx, in0);
+  shape_ok = inputs.len == 2 && outputs.len == 1 && idx_is_single_use(idx, in0) && grp_nid >= 0;
+  g_in = node_inputs_arr(m, grp_nid);
+  if !shape_ok || g_in.len != 2 { (m, batch) } else {
+    match (config.not_found_atom, group_source_bucket_type(edge_fact_of(m, get_int(g_in, 0, -1)))) {
+      (#some(nf_sym), #some(src_ty)) -> {
+        sp_get = node_span(m, nid);
+        sp_grp = node_span(m, grp_nid);
+        key = get_int(inputs, 1, -1);
+        if !group_lookup_eligible(m, idx, config, batch, rid, grp_nid, g_in, key, [sp_grp, sp_get]) {
+          (m, batch)
+        } else {
+          out0 = get_int(outputs, 0, -1);
+          out_fact = edge_fact_of(m, out0);
+          disc_fact = group_bucket_fact(out_fact, src_ty);
+          kfn = get_int(g_in, 1, -1);
+          (m1, b1, pred_lam) = emit_group_eq_pred(m, batch, rid, nid, kfn, key, sp_grp, sp_get);
+          d_args = [batch_resolve(b1, get_int(g_in, 0, -1)), pred_lam];
+          (m2, b2, d_nid, d_val) = batch_emit_prim(m1, b1, rid, nid, #discard, d_args, disc_fact, sp_get);
+          d_info = NodeRemapInfo(
+            node: d_nid,
+            op: #discard(false),
+            cert: #none,
+            lineage: #preserve,
+            empty_level_policy: #preserveEmpty,
+            may_collide: false,
+          );
+          m3 = m2 with { remaps = m2.remaps.push(d_info) };
+          (m4, b3, guarded) = emit_empty_guarded_discard(m3, b2, rid, nid, d_val, out_fact, nf_sym, sp_get);
+          b3a = batch_mark_dead(batch_substitute(b3, out0, guarded), nid);
+          b4 = batch_add_matched(batch_mark_dead(b3a, grp_nid), grp_nid);
+          (m4, batch_record_fire(b4, nid, #lookupThroughGroup, #fuse(nid, grp_nid), #none))
+        }
+      },
+      _ -> (m, batch),
+    }
+  }
+}
+
+/// Emits `if map_len(d) == 0 { #notFound } else { d }` (`emit_empty_guarded_discard`).
+local emit_empty_guarded_discard(
+  m: ZirModule,
+  b: RewriteBatch,
+  rid: int,
+  anchor: int,
+  d_val: int,
+  out_fact: EdgeFact,
+  nf_sym: SymId,
+  span: Span,
+) -> (ZirModule, RewriteBatch, int) {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (m1, b1, _, d_len) = batch_emit_prim(m, b, rid, anchor, #mapLen, [d_val], int_f, span);
+  (m2, b2, _, zero) = batch_emit_const(m1, b1, rid, anchor, #int(0), int_f, span);
+  (m3, b3, _, is_empty) = batch_emit_prim(m2, b2, rid, anchor, #eq, [d_len, zero], bool_f, span);
+  (m4, b4, false_br, _) = batch_create_region(m3, b3, #gammaBranch, []);
+  m5 = set_region_results(m4, false_br, [d_val]);
+  (m6, b6, true_br, _) = batch_create_region(m5, b4, #gammaBranch, []);
+  atom_f = edge_fact_typed(#atomSym(nf_sym));
+  (m7, b7, _, nf_val) = batch_emit_const(m6, b6, true_br, -1, #atom(nf_sym), atom_f, span);
+  m8 = set_region_results(m7, true_br, [nf_val]);
+  br_start = m8.region_pool.len;
+  m9 = m8 with { region_pool = m8.region_pool.push(false_br).push(true_br) };
+  gamma_fact = if edge_fact_value_repr(out_fact) is #mixed then out_fact else edge_fact_unknown();
+  g_kind = #gamma(IdSpan(start: br_start, len: 2));
+  (m10, b10, _, g_outs) = batch_emit_node(m9, b7, rid, anchor, g_kind, [is_empty], [gamma_fact], span);
+  (m10, b10, get_int(g_outs, 0, -1))
+}
+
+/// Returns the bucket type of a `#group` source (`group_source_bucket_type`).
+local group_source_bucket_type(src_fact: EdgeFact) -> #none | #some(ZirType) = match src_fact.ty {
+  #map(_, _) -> #some(src_fact.ty),
+  #array(v) -> #some(#map(#int, v)),
+  #range(v) -> #some(#map(#int, v)),
+  _ -> #none,
+};
+
+/// Returns the single atom-free arm of a `#union`, or `#none` when zero or multiple match.
+local single_non_atom_arm(arms: [ZirType]) -> #none | #some(ZirType) {
+  r = loop i {
+    initial .count = 0;
+    initial .arm: ZirType = #unknown;
+    while i < arms.len;
+    t = arms[i] else #outOfBounds -> #unknown;
+    if !type_admits_atom(t) {
+      count' = count + 1;
+      arm' = t;
+    };
+  };
+  if r.count == 1 then #some(r.arm) else #none
+}
+
+/// Returns the `#discard` output fact (`group_bucket_fact`).
+local group_bucket_fact(out_fact: EdgeFact, src_ty: ZirType) -> EdgeFact {
+  union_arm = match out_fact.ty { #union(arms) -> single_non_atom_arm(arms), _ -> #none };
+  match union_arm {
+    #some(arm) -> edge_fact_typed(arm),
+    #none -> if !type_admits_atom(out_fact.ty) {
+      if out_fact.alias is #unique then out_fact with { alias = #shared } else out_fact
+    } else { edge_fact_typed(src_ty) },
+  }
+}
+
+/// Emits the predicate lambda `λx. g(x) == k` with `g` and `k` captured (`emit_group_eq_pred`).
+local emit_group_eq_pred(
+  m: ZirModule,
+  b: RewriteBatch,
+  rid: int,
+  anchor: int,
+  key_fn: int,
+  key_val: int,
+  sp_grp: Span,
+  sp_get: Span,
+) -> (ZirModule, RewriteBatch, int) {
+  g_cap = batch_resolve(b, key_fn);
+  k_cap = batch_resolve(b, key_val);
+  g_fact = edge_fact_of(m, g_cap);
+  k_fact = edge_fact_of(m, k_cap);
+  (m1, b1, body, params) = batch_create_region(m, b, #lambda, [edge_fact_unknown(), g_fact, k_fact]);
+  app_in = [get_int(params, 1, -1), get_int(params, 0, -1)];
+  (m2, b2, _, gk) = batch_emit_apply_indirect(m1, b1, body, -1, app_in, edge_fact_unknown(), sp_grp);
+  eq_in = [gk, get_int(params, 2, -1)];
+  (m3, b3, _, eq) = batch_emit_prim(m2, b2, body, -1, #eq, eq_in, edge_fact_typed(#bool), sp_get);
+  m4 = set_region_results(m3, body, [eq]);
+  caps = [g_cap, k_cap];
+  (m5, b5, _, lam) = batch_emit_lambda(m4, b3, rid, anchor, body, caps, [#unknown], [#bool], sp_get);
+  (m5, b5, lam)
+}

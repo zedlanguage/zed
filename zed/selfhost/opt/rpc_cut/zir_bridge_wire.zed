@@ -1,0 +1,214 @@
+//! Core edge-wiring primitives for the ZIR-to-`RpcGraph` bridge.
+//!
+//! Mirrors: crates/zed-opt/src/rpc_cut/zir_bridge.rs (`push_zir_edge`, `mark_values_secret`,
+//! `wire_inputs_to_region_params`, `wire_region_results_pos`, `wire_region_results_all`, and
+//! `wire_all_pairs`) in pure `SyntaxMode::DotAssign` Zed. Structured control-node wiring lives in
+//! `opt.rpc_cut.zir_bridge_ctrl`.
+//!
+//! ## Invariants
+//! - Preserves exact Rust edge schema tags, wire costs, and Perceus `RC=1` node updates.
+
+import opt.rpc_cut.model.{RpcEdge, RpcGraph, RpcNode, empty_rpc_node, int_to_dec_str, rpc_graph_add_edge};
+
+import opt.rpc_cut.zir_bridge_types.{WireInfo, zir_type_wire_info};
+
+import zir.arr.{get_int};
+
+import zir.ir.{Region, ZirModule, zir_edge_fact};
+
+/// Shared read-only context passed across ZIR-to-`RpcGraph` wiring helpers.
+///
+/// ## Fields
+/// - [module]: Source `ZirModule`.
+/// - [kp_by_val]: Pre-rendered keypaths from `module.keypaths` keyed by `ValueId`.
+/// - [secret_values]: Set of initially secret-tainted `ValueId`s.
+/// - [crypto_par_forks]: Set of `@cryptosafe` `#parFork` `NodeId`s indexed from `module.par_fork_plans`.
+struct BridgeCtx {
+  module: ZirModule,
+  kp_by_val: Map(int, Utf8String),
+  secret_values: Map(int, bool),
+  crypto_par_forks: Map(int, bool),
+}
+
+/// Sentinel `Region` for safe out-of-bounds reads.
+///
+/// ## Returns
+/// Default empty `Region`.
+empty_zir_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Updates node [idx] inside [g] with Perceus `RC=1` linear ownership.
+///
+/// ## Params
+/// - [g]: Owned `RpcGraph`.
+/// - [idx]: Target node index.
+/// - [nd]: Replacement `RpcNode`.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+rpc_set_node(g: RpcGraph, idx: int, nd: RpcNode) -> RpcGraph = if idx >= 0 && idx < g.nodes.len {
+  empty_ns: [RpcNode] = [];
+  g with { nodes = g.nodes.set(idx, nd) else #outOfBounds -> empty_ns }
+} else { g };
+
+/// Appends one dataflow edge `src -> dst` to [graph] with calibrated wire metadata and secret taint.
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: [BridgeCtx].
+/// - [src]: Producer `ValueId`.
+/// - [dst]: Consumer `ValueId`.
+/// - [force_secret]: When `true`, forces `secret_payload = true`.
+///
+/// ## Returns
+/// Updated `RpcGraph` (unchanged if `src == dst`).
+push_zir_edge(graph: RpcGraph, ctx: BridgeCtx, src: int, dst: int, force_secret: bool) -> RpcGraph = if src
+  == dst { graph } else {
+  wi = match zir_edge_fact(ctx.module, src) {
+    #none -> WireInfo(schema: "unknown", cost: 1, serializable: false),
+    #some(fact) -> zir_type_wire_info(fact.ty),
+  };
+  is_secret = force_secret || ctx.secret_values.contains(src);
+  base_kp = if ctx.kp_by_val.contains(src) {
+    ctx.kp_by_val[src] else #notFound -> "v" ++ int_to_dec_str(src)
+  } else { "v" ++ int_to_dec_str(src) };
+  rpc_graph_add_edge(
+    graph,
+    RpcEdge(
+      src:,
+      dst:,
+      keypath: base_kp ++ "->v" ++ int_to_dec_str(dst),
+      schema_tag: wi.schema,
+      wire_cost: wi.cost,
+      grammar_serializable: wi.serializable,
+      secret_payload: is_secret,
+    ),
+  )
+};
+
+/// Marks all nodes corresponding to `ValueId`s in [values] as `#secret`.
+///
+/// ## Params
+/// - [graph]: Owned `RpcGraph`.
+/// - [values]: `ValueId` array to taint.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+mark_values_secret(graph: RpcGraph, values: [int]) -> RpcGraph = loop i {
+  initial .g = graph;
+  while i < values.len;
+  v = get_int(values, i, -1);
+  if v >= 0 && v < g.nodes.len {
+    nd = g.nodes[v] else #outOfBounds -> empty_rpc_node();
+    g' = rpc_set_node(g, v, nd with { secret = true });
+  };
+}.g;
+
+/// Wires [inputs] in order to `child_region.params[param_offset..]`.
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: [BridgeCtx].
+/// - [inputs]: Outer input `ValueId` list.
+/// - [child_region]: Target `RegionId`.
+/// - [param_offset]: Starting parameter slot offset.
+/// - [force_secret]: Whether to force secret taint on wired edges.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+wire_inputs_to_region_params(
+  graph: RpcGraph,
+  ctx: BridgeCtx,
+  inputs: [int],
+  child_region: int,
+  param_offset: int,
+  force_secret: bool,
+) -> RpcGraph = if child_region < 0 || child_region >= ctx.module.regions.len { graph } else {
+  reg = ctx.module.regions[child_region] else #outOfBounds -> empty_zir_region();
+  loop i {
+    initial .g = graph;
+    while i < inputs.len;
+    pidx = param_offset + i;
+    if pidx >= 0 && pidx < reg.params.len {
+      g' = push_zir_edge(g, ctx, get_int(inputs, i, -1), get_int(reg.params, pidx, -1), force_secret);
+    };
+  }.g
+};
+
+/// Wires `child_region.results` in order to [outputs].
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: [BridgeCtx].
+/// - [child_region]: Source `RegionId`.
+/// - [outputs]: Outer output `ValueId` list.
+/// - [force_secret]: Whether to force secret taint.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+wire_region_results_pos(
+  graph: RpcGraph,
+  ctx: BridgeCtx,
+  child_region: int,
+  outputs: [int],
+  force_secret: bool,
+) -> RpcGraph = if child_region < 0 || child_region >= ctx.module.regions.len { graph } else {
+  reg = ctx.module.regions[child_region] else #outOfBounds -> empty_zir_region();
+  lim = min(reg.results.len, outputs.len);
+  loop i {
+    initial .g = graph;
+    while i < lim;
+    g' = push_zir_edge(g, ctx, get_int(reg.results, i, -1), get_int(outputs, i, -1), force_secret);
+  }.g
+};
+
+/// Wires every result of [child_region] to every value in [outputs].
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: [BridgeCtx].
+/// - [child_region]: Source `RegionId`.
+/// - [outputs]: Outer output `ValueId` list.
+/// - [force_secret]: Whether to force secret taint.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+wire_region_results_all(
+  graph: RpcGraph,
+  ctx: BridgeCtx,
+  child_region: int,
+  outputs: [int],
+  force_secret: bool,
+) -> RpcGraph = if child_region < 0 || child_region >= ctx.module.regions.len { graph } else {
+  reg = ctx.module.regions[child_region] else #outOfBounds -> empty_zir_region();
+  loop i {
+    initial .g = graph;
+    while i < reg.results.len;
+    res_v = get_int(reg.results, i, -1);
+    g' = loop j {
+      initial .g2 = g;
+      while j < outputs.len;
+      g2' = push_zir_edge(g2, ctx, res_v, get_int(outputs, j, -1), force_secret);
+    }.g2;
+  }.g
+};
+
+/// Wires all pairs `(inp, out)` for standard single-node dataflow dependencies.
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: [BridgeCtx].
+/// - [inputs]: Input `ValueId`s.
+/// - [outputs]: Output `ValueId`s.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+wire_all_pairs(graph: RpcGraph, ctx: BridgeCtx, inputs: [int], outputs: [int]) -> RpcGraph = loop ii {
+  initial .g = graph;
+  while ii < inputs.len;
+  inp = get_int(inputs, ii, -1);
+  g' = loop oi {
+    initial .go = g;
+    while oi < outputs.len;
+    go' = push_zir_edge(go, ctx, inp, get_int(outputs, oi, -1), false);
+  }.go;
+}.g;

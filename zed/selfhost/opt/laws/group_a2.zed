@@ -1,0 +1,388 @@
+//! Group A2 algebraic laws (Laws 4–5): `DiscardIdentityFusion`, `DiscardReindexCommutation`.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_a2.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed, enforcing strict
+//! boolean selector purity, identical-type and representation preservation across `Map`/`Set`,
+//! `EmptyLevelPolicy` compatibility, and `--debug` span preservation.
+
+import opt.laws.clone.{node_span, set_region_results};
+
+import opt.laws.group_a1.{collect_prim_nodes};
+
+import opt.laws.group_a2_comm.{apply_discard_reindex_commutation_impl};
+
+import opt.laws.guards.{debug_filter_allows, is_bool_selector_lambda, is_pure_total_region, lambda_arity};
+
+import opt.laws.index.{
+  ModuleIndex,
+  RegionNodePair,
+  idx_const_of,
+  idx_is_single_use,
+  idx_producer,
+  idx_remap_of,
+};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_visit,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{
+  batch_create_region,
+  batch_emit_apply_indirect,
+  batch_emit_lambda,
+  batch_emit_prim,
+};
+
+import opt.laws.op_mask.{
+  default_remap_info,
+  edge_fact_of,
+  empty_span,
+  node_inputs_arr,
+  node_outputs_arr,
+  zir_type_eq,
+};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.remap.{EmptyLevelPolicy, NodeRemapInfo, RemapMoveKind, ZirClassesMode, ZirRemapOp};
+
+/// Tests structural equality of two `RemapMoveKind` values.
+local remap_move_kind_eq(a: RemapMoveKind, b: RemapMoveKind) -> bool = match (a, b) {
+  (#repack, #repack) -> true,
+  (#widen, #widen) -> true,
+  (#truncate(x), #truncate(y)) -> x == y,
+  _ -> false,
+};
+
+/// Tests structural equality of two `ZirClassesMode` values.
+local classes_mode_eq(a: ZirClassesMode, b: ZirClassesMode) -> bool = match (a, b) {
+  (#pairSeq, #pairSeq) -> true,
+  (#pairSet, #pairSet) -> true,
+  (#linkMap, #linkMap) -> true,
+  (#adjMap, #adjMap) -> true,
+  _ -> false,
+};
+
+/// Tests structural equality of two `ZirRemapOp` values.
+local remap_op_eq(a: ZirRemapOp, b: ZirRemapOp) -> bool = match (a, b) {
+  (#reindex(ma), #reindex(mb)) -> remap_move_kind_eq(ma.move_kind, mb.move_kind)
+    && ma.has_val_fn == mb.has_val_fn,
+  (#group, #group) -> true,
+  (#discard(t1), #discard(t2)) -> t1 == t2,
+  (#inverse, #inverse) -> true,
+  (#image, #image) -> true,
+  (#classes(m1), #classes(m2)) -> classes_mode_eq(m1, m2),
+  _ -> false,
+};
+
+/// Tests structural equality of two `EmptyLevelPolicy` values.
+local empty_policy_eq(a: EmptyLevelPolicy, b: EmptyLevelPolicy) -> bool = match (a, b) {
+  (#preserveEmpty, #preserveEmpty) -> true,
+  (#dropExplicit, #dropExplicit) -> true,
+  _ -> false,
+};
+
+/// Checks whether eliminating `discard(src, true) -> out` preserves runtime collection repr and types.
+///
+/// Mirrors `group_a2.rs::discard_identity_preserves_repr`.
+local discard_identity_preserves_repr(m: ZirModule, idx: ModuleIndex, src: int, out: int) -> bool = if src < 0
+  || src >= m.edge_facts.len
+  || out < 0
+  || out >= m.edge_facts.len { false } else {
+  s_ty = edge_fact_of(m, src).ty;
+  o_ty = edge_fact_of(m, out).ty;
+  if !zir_type_eq(s_ty, o_ty) { false } else {
+    prod = idx_producer(idx, src);
+    match (s_ty, o_ty) {
+      (#map(_, _), #map(_, _)) -> if prod < 0 || prod >= m.nodes.len { true } else {
+        nd = m.nodes[prod] else #outOfBounds -> default_node();
+        match nd.kind {
+          #prim(#arrayMake) -> false,
+          #prim(#seqMake) -> false,
+          #prim(#setMake) -> false,
+          #prim(#rangeMake(_)) -> false,
+          _ -> true,
+        }
+      },
+      (#set(_), #set(_)) -> if prod < 0 || prod >= m.nodes.len { true } else {
+        nd = m.nodes[prod] else #outOfBounds -> default_node();
+        match nd.kind {
+          #prim(#arrayMake) -> false,
+          #prim(#seqMake) -> false,
+          #prim(#mapMake) -> false,
+          #prim(#rangeMake(_)) -> false,
+          _ -> true,
+        }
+      },
+      _ -> false,
+    }
+  }
+};
+
+/// Checks whether [val] is a pure-total lambda returning a constant boolean literal.
+local lambda_returns_const_bool(m: ZirModule, idx: ModuleIndex, val: int) -> #none | #some(bool) {
+  prod = idx_producer(idx, val);
+  if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    match nd.kind {
+      #lambda(body, _, _) -> if !is_pure_total_region(idx, body) || body < 0 || body >= m.regions.len {
+        #none
+      } else {
+        reg: Region = m.regions[body] else #outOfBounds -> default_region();
+        if reg.results.len != 1 { #none } else {
+          match idx_const_of(idx, m, get_int(reg.results, 0, -1)) { #some(#bool(b)) -> #some(b), _ -> #none }
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Matched `discard(discard(f, p), q)` pair for Law 4 fusion.
+///
+/// ## Fields
+/// - [matched]: `true` when all fusion side conditions hold.
+/// - [n1]: Inner `#discard` `NodeId`.
+/// - [f_val]: Original source collection `ValueId` (`in1[0]`).
+/// - [p_fn]: Inner predicate lambda `ValueId` (`in1[1]`).
+/// - [info2]: Remap metadata of outer `#discard` node.
+/// - [arity]: Shared predicate parameter arity (`1` or `2`).
+/// - [sp1]: Source `Span` of [n1].
+struct DiscardPairMatch {
+  matched: bool,
+  n1: int,
+  f_val: int,
+  p_fn: int,
+  info2: NodeRemapInfo,
+  arity: int,
+  sp1: Span,
+}
+
+/// Returns an unmatched [DiscardPairMatch].
+local discard_pair_none() -> DiscardPairMatch = DiscardPairMatch(
+  matched: false,
+  n1: -1,
+  f_val: -1,
+  p_fn: -1,
+  info2: default_remap_info(),
+  arity: 0,
+  sp1: empty_span(),
+);
+
+/// Matches a fusible same-region `discard(discard(f, p), q)` pair rooted at [n2].
+local match_discard_pair(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  n2: int,
+  src: int,
+  q_fn: int,
+  sp2: Span,
+) -> DiscardPairMatch {
+  n1 = idx_producer(idx, src);
+  if n1 < 0 || n1 >= m.nodes.len || batch_is_dead(batch, n1) { discard_pair_none() } else {
+    nd1 = m.nodes[n1] else #outOfBounds -> default_node();
+    in1 = node_inputs_arr(m, n1);
+    is_d1 = match nd1.kind { #prim(#discard) -> true, _ -> false };
+    match (idx_remap_of(idx, m, n1), idx_remap_of(idx, m, n2)) {
+      (#some(info1), #some(info2)) -> if nd1.region != rid || !is_d1 || in1.len != 2 {
+        discard_pair_none()
+      } else {
+        p_fn = get_int(in1, 1, -1);
+        match (lambda_arity(m, idx, p_fn), lambda_arity(m, idx, q_fn)) {
+          (#some((pa, 1)), #some((qa, 1))) -> {
+            sp1 = node_span(m, n1);
+            ok = pa == qa
+              && (pa == 1 || pa == 2)
+              && !info1.may_collide
+              && !info2.may_collide
+              && remap_op_eq(info1.op, info2.op)
+              && empty_policy_eq(info1.empty_level_policy, info2.empty_level_policy)
+              && is_bool_selector_lambda(m, idx, p_fn)
+              && is_bool_selector_lambda(m, idx, q_fn)
+              && debug_filter_allows(#discardIdentityFusion, [sp1, sp2], config);
+            if ok {
+              DiscardPairMatch(matched: true, n1:, f_val: get_int(in1, 0, -1), p_fn:, info2:, arity: pa, sp1:)
+            } else { discard_pair_none() }
+          },
+          _ -> discard_pair_none(),
+        }
+      },
+      _ -> discard_pair_none(),
+    }
+  }
+}
+
+/// Emits a conjunction predicate lambda `λ(x...). p_fn(x...) && q_fn(x...)` of [arity] `1` or `2`.
+local emit_conj_pred_lambda(
+  m: ZirModule,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  p_fn: int,
+  q_fn: int,
+  arity: int,
+  sp1: Span,
+  sp2: Span,
+) -> (ZirModule, RewriteBatch, int) {
+  p_cap = batch_resolve(batch, p_fn);
+  q_cap = batch_resolve(batch, q_fn);
+  p_fact = edge_fact_of(m, p_cap);
+  q_fact = edge_fact_of(m, q_cap);
+  bool_fact = edge_fact_typed(#bool);
+  p_facts = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < arity;
+    fs' = fs.push(edge_fact_unknown());
+  }.fs
+    .push(p_fact)
+    .push(q_fact);
+  (m1, b1, body, params) = batch_create_region(m, batch, #lambda, p_facts);
+  p_args = loop i {
+    initial .as_p = [get_int(params, arity, -1)];
+    while i < arity;
+    as_p' = as_p.push(get_int(params, i, -1));
+  }.as_p;
+  q_args = loop i {
+    initial .as_q = [get_int(params, arity + 1, -1)];
+    while i < arity;
+    as_q' = as_q.push(get_int(params, i, -1));
+  }.as_q;
+  (m2, b2, _, p_res) = batch_emit_apply_indirect(m1, b1, body, -1, p_args, bool_fact, sp1);
+  (m3, b3, _, q_res) = batch_emit_apply_indirect(m2, b2, body, -1, q_args, bool_fact, sp2);
+  (m4, b4, _, conj) = batch_emit_prim(m3, b3, body, -1, #and, [p_res, q_res], bool_fact, sp2);
+  m5 = set_region_results(m4, body, [conj]);
+  param_tys = loop i {
+    initial .ts: [ZirType] = [];
+    while i < arity;
+    ts' = ts.push(#unknown);
+  }.ts;
+  (m6, b5, _, lam_v) = batch_emit_lambda(m5, b4, rid, anchor, body, [p_cap, q_cap], param_tys, [#bool], sp2);
+  (m6, b5, lam_v)
+}
+
+/// Attempts Law 4 discard-pair fusion `discard(discard(f, p), q) ≡ discard(f, p ∧ q)`.
+local try_fuse_discard_pair(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  n2: int,
+  src: int,
+  q_fn: int,
+  out_v: int,
+  sp2: Span,
+) -> (ZirModule, RewriteBatch) {
+  mt = match_discard_pair(m, idx, config, batch, rid, n2, src, q_fn, sp2);
+  if !mt.matched { (m, batch) } else {
+    (m1, b1, pq_lam) = emit_conj_pred_lambda(m, batch, rid, n2, mt.p_fn, q_fn, mt.arity, mt.sp1, sp2);
+    out_fact = edge_fact_of(m1, out_v);
+    (m2, b2, fused_nid, fused_out) = batch_emit_prim(
+      m1,
+      b1,
+      rid,
+      n2,
+      #discard,
+      [batch_resolve(b1, mt.f_val), pq_lam],
+      out_fact,
+      sp2,
+    );
+    m3 = m2 with { remaps = m2.remaps.push(mt.info2 with { node = fused_nid }) };
+    b3 = batch_add_matched(batch_mark_dead(batch_substitute(b2, out_v, fused_out), n2), mt.n1);
+    b4 = if idx_is_single_use(idx, src) then batch_mark_dead(b3, mt.n1) else b3;
+    b5 = batch_record_fire(b4, n2, #discardIdentityFusion, #fuse(n2, mt.n1), #none);
+    (m3, b5)
+  }
+}
+
+/// Law 4 (`DiscardIdentityFusion`): `discard(f, true) ≡ f` and
+/// `discard(discard(f, p), q) ≡ discard(f, p ∧ q)`.
+///
+/// Mirrors `group_a2.rs::apply_discard_identity_fusion`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_discard_identity_fusion(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes(m, #discard);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if !can_v {
+      cur_b' = b1;
+    } else {
+      ins = node_inputs_arr(cur_m, p.node);
+      outs = node_outputs_arr(cur_m, p.node);
+      if ins.len != 2 || outs.len != 1 {
+        cur_b' = b1;
+      } else {
+        in0 = get_int(ins, 0, -1);
+        in1 = get_int(ins, 1, -1);
+        out0 = get_int(outs, 0, -1);
+        sp = node_span(cur_m, p.node);
+        is_true_pred = match lambda_returns_const_bool(cur_m, idx, in1) { #some(b) -> b, #none -> false };
+        if is_true_pred && discard_identity_preserves_repr(cur_m, idx, in0, out0) {
+          if debug_filter_allows(#discardIdentityFusion, [sp], config) {
+            repl = batch_resolve(b1, in0);
+            b2 = batch_mark_dead(batch_substitute(b1, out0, repl), p.node);
+            cur_b' = batch_record_fire(b2, p.node, #discardIdentityFusion, #substitute(p.node, repl), #none);
+          } else {
+            cur_b' = b1;
+          };
+        } else {
+          (m2, b2) = try_fuse_discard_pair(cur_m, idx, config, b1, p.region, p.node, in0, in1, out0, sp);
+          cur_m' = m2;
+          cur_b' = b2;
+        };
+      };
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Law 5 (`DiscardReindexCommutation`): `discard(reindex(f, r, v'), p) ≡ reindex(discard(f, p ∘ r), r, v')`.
+///
+/// Mirrors `group_a2.rs::apply_discard_reindex_commutation`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_discard_reindex_commutation(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) = apply_discard_reindex_commutation_impl(m, idx, config, batch);

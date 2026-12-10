@@ -1,0 +1,289 @@
+//! Core data structures, configuration, errors, and BLAKE3 digest for `opt.converge`.
+//!
+//! Mirrors: crates/zed-opt/src/converge/cert.rs (plus shared analysis types from
+//! `crates/zed-opt/src/converge/analyze.rs`) in pure `SyntaxMode::DotAssign` Zed directly over live `hash.*`,
+//! `opt.laws.types`, `opt.lib`, and `zir.*`, producing byte-for-byte identical 32-byte `#cert` BLAKE3
+//! commitments (`CONVERGE_CERT_TAG = 0xC7`).
+//!
+//! ## Invariants
+//! - [compute_converge_cert_digest] hashes `(0xC7, initial_hash, final_addr, steps.len, ...)` in exact Rust
+//!   wire order.
+//! - [converge_kind_tag] matches `ConvergeKind as u8` (`1..=5`) verbatim.
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import opt.laws.types.{OptLevel};
+
+import opt.lib.{OptError};
+
+import zir.error.{ZirError};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.rc_model.{RcPlanError};
+
+/// Domain tag mixed into every [ConvergeCert] BLAKE3 commitment (`0xC7 == 199`).
+///
+/// ## Returns
+/// `199`.
+converge_cert_tag() -> int = 199;
+
+/// Surface formulation recognized and unified into canonical fixpoint `Theta` ZIR (`ConvergeKind`).
+///
+/// ## Variants
+/// - [#tailRecFixpoint]: Tail-recursive fixed-point walk (`1`).
+/// - [#loopUntilFixpoint]: Fixpoint generation loop `loop { ... until cur' == cur; }` (`2`).
+/// - [#boundedAncestorLoop]: Counted parent-chain loop `loop t { while t < par.len; ... }` (`3`).
+/// - [#boundedAncestorIndexed]: Bounded indexed ancestor family `anc[k in 0..=par.len]` (`4`).
+/// - [#loopBreakFixpoint]: Break-guarded fixpoint loop `loop { ... if p == cur { break; }; ... }` (`5`).
+type ConvergeKind = #tailRecFixpoint
+  | #loopUntilFixpoint
+  | #boundedAncestorLoop
+  | #boundedAncestorIndexed
+  | #loopBreakFixpoint;
+
+/// Returns the canonical wire discriminant (`1..=5`) of [kind] matching Rust `ConvergeKind as u8`.
+///
+/// ## Params
+/// - [kind]: Target [ConvergeKind].
+///
+/// ## Returns
+/// Integer discriminant `1..=5`.
+converge_kind_tag(kind: ConvergeKind) -> int = match kind {
+  #tailRecFixpoint -> 1,
+  #loopUntilFixpoint -> 2,
+  #boundedAncestorLoop -> 3,
+  #boundedAncestorIndexed -> 4,
+  #loopBreakFixpoint -> 5,
+};
+
+/// Returns `true` iff two [ConvergeKind] values are identical.
+///
+/// ## Params
+/// - [a]: First [ConvergeKind].
+/// - [b]: Second [ConvergeKind].
+///
+/// ## Returns
+/// `true` iff `converge_kind_tag(a) == converge_kind_tag(b)`.
+converge_kind_eq(a: ConvergeKind, b: ConvergeKind) -> bool = converge_kind_tag(a) == converge_kind_tag(b);
+
+/// Configuration for `converge_module`.
+///
+/// ## Fields
+/// - [opt_level]: Optimization level (`#fast` skips structural convergence rewrites; `#release` enables all).
+/// - [verify_after]: Independently runs `validate_module`, `verify_rc_balance`, and `verify_converge_cert`.
+struct ConvergeConfig { opt_level: OptLevel, verify_after: bool }
+
+/// Release configuration enabling full fixpoint convergence and post-rewrite verification.
+///
+/// ## Returns
+/// Release [ConvergeConfig].
+converge_config_release() -> ConvergeConfig = ConvergeConfig(opt_level: #release, verify_after: true);
+
+/// Debug (`#fast`) configuration preserving source IR structure while validating input.
+///
+/// ## Returns
+/// Debug [ConvergeConfig].
+converge_config_debug() -> ConvergeConfig = ConvergeConfig(opt_level: #fast, verify_after: true);
+
+/// Default [ConvergeConfig] equal to [converge_config_release].
+///
+/// ## Returns
+/// Default release [ConvergeConfig].
+converge_config_default() -> ConvergeConfig = converge_config_release();
+
+/// Record of one function canonicalized during `converge_module`.
+///
+/// ## Fields
+/// - [func_index]: Canonicalized `FuncId` index in `ZirModule.funcs`.
+/// - [step_callee]: Pure step-helper callee `FuncId` invoked per fixpoint step.
+/// - [kind]: Original [ConvergeKind] unified into canonical `Theta` form.
+struct ConvergeStep { func_index: int, step_callee: int, kind: ConvergeKind }
+
+/// Returns a sentinel default [ConvergeStep] for safe bounds fallbacks.
+///
+/// ## Returns
+/// Default [ConvergeStep].
+converge_step_empty() -> ConvergeStep = ConvergeStep(func_index: 0, step_callee: 0, kind: #tailRecFixpoint);
+
+/// Self-contained BLAKE3 certificate committing a `converge_module` transformation.
+///
+/// ## Fields
+/// - [initial_hash]: Alpha-invariant BLAKE3 `Digest` before convergence.
+/// - [final_addr]: Alpha-invariant BLAKE3 `Digest` after convergence.
+/// - [steps]: Ordered canonicalized [ConvergeStep] records.
+/// - [cert_digest]: `#cert`-domain BLAKE3 commitment over `(initial_hash, final_addr, steps)`.
+struct ConvergeCert { initial_hash: Digest, final_addr: Digest, steps: [ConvergeStep], cert_digest: Digest }
+
+/// Returns an empty zeroed [ConvergeCert].
+///
+/// ## Returns
+/// Zeroed [ConvergeCert].
+converge_cert_empty() -> ConvergeCert = ConvergeCert(
+  initial_hash: digest_zero(),
+  final_addr: digest_zero(),
+  steps: [],
+  cert_digest: digest_zero(),
+);
+
+/// Summary metrics emitted by `converge_module`.
+///
+/// ## Fields
+/// - [converged_funcs]: Total functions canonicalized.
+/// - [from_tail_rec]: Count from tail-recursive fixpoint spelling.
+/// - [from_loop_until]: Count from `loop { ... until }` spelling.
+/// - [from_loop_break]: Count from break-guarded `loop` spelling.
+/// - [from_bounded_loop]: Count from counted `par.len`-bounded loop spelling.
+/// - [from_bounded_indexed]: Count from indexed ancestor family spelling.
+struct ConvergeStats {
+  converged_funcs: int,
+  from_tail_rec: int,
+  from_loop_until: int,
+  from_loop_break: int,
+  from_bounded_loop: int,
+  from_bounded_indexed: int,
+}
+
+/// Returns zero-initialized [ConvergeStats].
+///
+/// ## Returns
+/// Zeroed [ConvergeStats].
+converge_stats_zero() -> ConvergeStats = ConvergeStats(
+  converged_funcs: 0,
+  from_tail_rec: 0,
+  from_loop_until: 0,
+  from_loop_break: 0,
+  from_bounded_loop: 0,
+  from_bounded_indexed: 0,
+);
+
+/// Typed fail-closed errors returned by `converge` passes and verifiers (`ConvergeError`).
+///
+/// ## Variants
+/// - [#invalidZir]: ZIR failed structural validation or hashing (`ZirError`).
+/// - [#rcPlan]: Perceus RC planning or balance verification failed (`RcPlanError`).
+/// - [#certMismatch]: Certificate commitment, signature, or replay check failed.
+/// - [#opt]: Upstream R3 laws/fusion or compaction pass failed (`OptError`).
+/// - [#recFuse]: Upstream R4 recursive fusion pass failed.
+/// - [#reuse]: Upstream R4 reuse optimization pass failed.
+type ConvergeError = #invalidZir(ZirError)
+  | #rcPlan(RcPlanError)
+  | #certMismatch(Utf8String)
+  | #opt(OptError)
+  | #recFuse(Utf8String)
+  | #reuse(Utf8String);
+
+/// Output bundle returned by `converge_module`.
+///
+/// ## Fields
+/// - [module]: Canonicalized, validated, RC-balanced `ZirModule`.
+/// - [cert]: Self-contained BLAKE3 [ConvergeCert].
+/// - [stats]: Per-formulation [ConvergeStats].
+struct ConvergeResult { module: ZirModule, cert: ConvergeCert, stats: ConvergeStats }
+
+/// Call-argument binding slot for a pure step helper (`ArgSlot`).
+///
+/// ## Variants
+/// - [#outerParam]: Zero-based enclosing function parameter index.
+/// - [#curState]: Carried fixpoint state inside the canonical `ThetaBody`.
+type ArgSlot = #outerParam(int) | #curState;
+
+/// Canonical rewrite target for a matched function (`ConvergeTarget`).
+///
+/// ## Variants
+/// - [#unbounded]: Unbounded fixpoint `Theta(cur=v) { next = step(...); cont = next != cur }`.
+/// - [#boundedLen]: `par.len`-bounded walk `(bound_par_idx, len_op)` (`#arrayLen` or `#mapLen`).
+type ConvergeTarget = #unbounded | #boundedLen(int, PrimOp);
+
+/// Verified structural pattern match for one function eligible for convergence rewriting.
+///
+/// ## Fields
+/// - [found]: `true` when a match was found (`false` represents absence).
+/// - [fid]: Matched `FuncId`.
+/// - [step_callee]: Pure non-recursive step helper `FuncId`.
+/// - [cur_param_idx]: Parameter index of initial state `v`.
+/// - [call_arg_map]: Ordered [ArgSlot] list for invoking [step_callee].
+/// - [cur_ty]: Exact `ZirType` of the carried state value.
+/// - [kind]: Matched [ConvergeKind].
+/// - [target]: Canonical [ConvergeTarget].
+/// - [allowed_map_get]: Optional matched bare `MapGet` `NodeId` (`-1` when absent).
+/// - [matched_theta]: Optional matched `Theta` `NodeId` (`-1` when absent).
+/// - [matched_rec_apply]: Optional matched recursive `Apply` `NodeId` (`-1` when absent).
+struct FixpointMatch {
+  found: bool,
+  fid: int,
+  step_callee: int,
+  cur_param_idx: int,
+  call_arg_map: [ArgSlot],
+  cur_ty: ZirType,
+  kind: ConvergeKind,
+  target: ConvergeTarget,
+  allowed_map_get: int,
+  matched_theta: int,
+  matched_rec_apply: int,
+}
+
+/// Returns an empty sentinel [FixpointMatch] (`found == false`).
+///
+/// ## Returns
+/// Absent [FixpointMatch].
+fixpoint_match_none() -> FixpointMatch = FixpointMatch(
+  found: false,
+  fid: -1,
+  step_callee: -1,
+  cur_param_idx: 0,
+  call_arg_map: [],
+  cur_ty: #unknown,
+  kind: #tailRecFixpoint,
+  target: #unbounded,
+  allowed_map_get: -1,
+  matched_theta: -1,
+  matched_rec_apply: -1,
+);
+
+/// Module-wide precomputed `O(V + E)` index used across all 5 convergence matchers.
+///
+/// ## Fields
+/// - [def_node]: `ValueId -> NodeId` producer lookup (`-1` for region parameters).
+/// - [pure_nonrec]: Per-`FuncId` flag proving purity, totality, and non-recursiveness.
+/// - [parent_par_slot]: Per-`FuncId` parent container parameter slot (`-1` if not a parent lookup).
+/// - [parent_node_slot]: Per-`FuncId` node parameter slot (`-1` if not a parent lookup).
+/// - [oob_sym]: Raw `SymId` for `"outOfBounds"` (`-1` if absent).
+/// - [not_found_sym]: Raw `SymId` for `"notFound"` (`-1` if absent).
+struct ModuleSummary {
+  def_node: [int],
+  pure_nonrec: [bool],
+  parent_par_slot: [int],
+  parent_node_slot: [int],
+  oob_sym: int,
+  not_found_sym: int,
+}
+
+/// Computes the deterministic `#cert`-domain BLAKE3 commitment for a [ConvergeCert].
+///
+/// Matches Rust `zed_opt::converge::compute_converge_cert_digest` byte-for-byte.
+///
+/// ## Params
+/// - [initial_hash]: Pre-convergence module alpha-digest.
+/// - [final_addr]: Post-convergence module alpha-digest.
+/// - [steps]: Ordered [ConvergeStep] array.
+///
+/// ## Returns
+/// 32-byte `#cert`-domain `Digest`.
+compute_converge_cert_digest(initial_hash: Digest, final_addr: Digest, steps: [ConvergeStep]) -> Digest {
+  h0 = hasher_new(#cert).write_tag(converge_cert_tag());
+  h1 = h0.write_digest(initial_hash).write_digest(final_addr).write_u64(steps.len);
+  h2 = loop i {
+    initial .h = h1;
+    while i < steps.len;
+    s: ConvergeStep = steps[i] else #outOfBounds -> converge_step_empty();
+    h' = h.write_u32(s.func_index).write_u32(s.step_callee).write_tag(converge_kind_tag(s.kind));
+  }.h;
+  h2.finish
+}

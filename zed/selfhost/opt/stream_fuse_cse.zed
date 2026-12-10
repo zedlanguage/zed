@@ -1,0 +1,277 @@
+//! $O(V + E)$ Shared Indexed `Arrangement` CSE via [RegionArrangementIndex].
+//!
+//! Mirrors: crates/zed-opt/src/stream_fuse_cse.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed. Uses a
+//! bijective 256-bit integer key in `Map(int, int)` to guarantee $O(1)$ lookup per arrangement and strictly
+//! $O(V + E)$ total CSE complexity across arbitrary sibling consumers.
+//!
+//! ## Invariants
+//! - Never merges `Impure` arrangements or arrangements differing in
+//!   `(region_id, scope, order, effect, key_extractor, input_alpha_digest)`.
+//! - Records one `#shareArrangement` certificate step per deduplicated arrangement.
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest, digest_zero};
+
+import opt.stream_fuse_cert.{StreamFuseCertBuilder, cert_builder_push};
+
+import verify.stream_fuse_check_types.{
+  OptStageId,
+  ShareArrangementStep,
+  compact_with_redirects,
+  key_extractor_eq,
+  order_tag_eq,
+  stream_effect_eq,
+  stream_stage_default,
+};
+
+import zir.stream_ir.{ArrangementKey, OrderTag, StreamPlan, StreamStage};
+
+import zir.stream_ir_hash.{compute_arrangement_key, compute_stage_alpha_digests};
+
+import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect, stream_effect_is_impure};
+
+/// Metadata stored for each canonical indexed `Arrangement` in [RegionArrangementIndex].
+///
+/// ## Fields
+/// - [stage_id]: Canonical first-seen `StreamStageId`.
+/// - [region_id]: Enclosing ZIR region identifier.
+/// - [scope]: Hierarchical `WaveScopeDepth`.
+/// - [order]: Canonical ordering / comparator `OrderTag`.
+/// - [effect]: Purity / failure `StreamEffect`.
+/// - [key_extractor]: Arrangement `KeyExtractorOp`.
+struct IndexedArrangement {
+  stage_id: int,
+  region_id: int,
+  scope: int,
+  order: OrderTag,
+  effect: StreamEffect,
+  key_extractor: KeyExtractorOp,
+}
+
+/// $O(1)$ lookup index mapping canonical alpha-invariant `ArrangementKey`s to their first-seen canonical
+/// `Arrangement` stage (`RegionArrangementIndex`).
+///
+/// ## Fields
+/// - [buckets]: Map from bijective 256-bit key integer to index inside [items].
+/// - [items]: Dense table of recorded [IndexedArrangement] entries.
+struct RegionArrangementIndex { buckets: Map(int, int), items: [IndexedArrangement] }
+
+/// Output of [arrangement_index_lookup_or_insert].
+///
+/// ## Fields
+/// - [index]: Updated [RegionArrangementIndex].
+/// - [canonical]: Present canonical `StreamStageId` on hit, or `#none` on first insertion.
+struct ArrangementLookupOut { index: RegionArrangementIndex, canonical: OptStageId }
+
+/// Output of Phase-1 [run_arrangement_cse].
+///
+/// ## Fields
+/// - [plan]: Compacted `StreamPlan` after merging duplicate arrangements.
+/// - [cert]: Updated `StreamFuseCertBuilder` with `#shareArrangement` steps appended.
+/// - [shared]: Number of duplicate `Arrangement` stages merged.
+struct CsePhaseOut { plan: StreamPlan, cert: StreamFuseCertBuilder, shared: int }
+
+/// Encodes a 32-byte `Digest` bijectively into a 256-bit unsigned integer map key.
+///
+/// ## Params
+/// - [d]: 32-byte `Digest`.
+///
+/// ## Returns
+/// Exact 256-bit non-negative integer uniquely identifying [d].
+local digest_to_int_key(d: Digest) -> int = loop i {
+  initial .acc = 0;
+  while i < d.bytes.len;
+  b = d.bytes[i] else #outOfBounds -> 0;
+  acc' = acc * 256 + bitAnd(b, 0xFF);
+}.acc;
+
+/// Default [IndexedArrangement] for unreachable bounds-checked fallbacks.
+///
+/// ## Returns
+/// Default [IndexedArrangement].
+local empty_indexed_arrangement() -> IndexedArrangement = IndexedArrangement(
+  stage_id: -1,
+  region_id: 0,
+  scope: 0,
+  order: #lex,
+  effect: #pure,
+  key_extractor: #identityKey,
+);
+
+/// Creates an empty [RegionArrangementIndex].
+///
+/// ## Returns
+/// Empty index with zero entries.
+arrangement_index_new() -> RegionArrangementIndex = RegionArrangementIndex(buckets: Map(), items: []);
+
+/// Returns the number of distinct canonical arrangements indexed so far.
+///
+/// ## Params
+/// - [index]: Target [RegionArrangementIndex].
+///
+/// ## Returns
+/// Count of indexed arrangements.
+arrangement_index_len(index: RegionArrangementIndex) -> int = index.items.len;
+
+/// Returns `true` iff no arrangements have been indexed yet.
+///
+/// ## Params
+/// - [index]: Target [RegionArrangementIndex].
+///
+/// ## Returns
+/// `true` when [arrangement_index_len] equals `0`.
+arrangement_index_is_empty(index: RegionArrangementIndex) -> bool = index.items.len == 0;
+
+/// Looks up [key] in [index], returning the canonical stage ID iff
+/// `(region_id, scope, order, effect, key_extractor)` all match identically; otherwise inserts [stage] and
+/// returns `#none`.
+///
+/// ## Params
+/// - [index]: Current [RegionArrangementIndex].
+/// - [key]: Computed alpha-invariant `ArrangementKey`.
+/// - [stage]: Candidate `Arrangement` `StreamStage`.
+/// - [key_extractor]: Arrangement `KeyExtractorOp`.
+///
+/// ## Returns
+/// [ArrangementLookupOut] carrying updated index and optional canonical stage ID.
+arrangement_index_lookup_or_insert(
+  index: RegionArrangementIndex,
+  key: ArrangementKey,
+  stage: StreamStage,
+  key_extractor: KeyExtractorOp,
+) -> ArrangementLookupOut {
+  k = digest_to_int_key(key);
+  hit = index.buckets[k] else #notFound -> -1;
+  if hit >= 0 {
+    existing = index.items[hit] else #outOfBounds -> empty_indexed_arrangement();
+    // Double-check every semantic attribute to defend against hypothetical hash collisions.
+    same = existing.region_id == stage.region_id
+      && existing.scope == stage.scope
+      && order_tag_eq(existing.order, stage.order)
+      && stream_effect_eq(existing.effect, stage.effect)
+      && key_extractor_eq(existing.key_extractor, key_extractor);
+    ArrangementLookupOut(index:, canonical: if same then #some(existing.stage_id) else #none)
+  } else {
+    slot = index.items.len;
+    entry = IndexedArrangement(
+      stage_id: stage.id,
+      region_id: stage.region_id,
+      scope: stage.scope,
+      order: stage.order,
+      effect: stage.effect,
+      key_extractor:,
+    );
+    next_idx = RegionArrangementIndex(buckets: index.buckets.set(k, slot), items: index.items.push(entry));
+    ArrangementLookupOut(index: next_idx, canonical: #none)
+  }
+}
+
+/// Compacts [plan] in $O(V + E)$ by dropping redirected stages and renumbering dense IDs.
+///
+/// ## Params
+/// - [plan]: Source `StreamPlan`.
+/// - [redirect]: Dense redirect table (`-1` = retained, `>= 0` = canonical target).
+///
+/// ## Returns
+/// Compacted `StreamPlan`.
+compact_redirected_plan(plan: StreamPlan, redirect: [int]) -> StreamPlan = compact_with_redirects(
+  plan,
+  redirect,
+);
+
+/// Loop state of the Phase 1 sweep in [run_arrangement_cse].
+///
+/// ## Fields
+/// - [index]: Canonical [RegionArrangementIndex] built so far.
+/// - [red]: Dense redirect table (`-1` = retained, `>= 0` = canonical target).
+/// - [shared]: Number of duplicates merged so far.
+/// - [cb]: Rolling `StreamFuseCertBuilder`.
+struct CseAcc { index: RegionArrangementIndex, red: [int], shared: int, cb: StreamFuseCertBuilder }
+
+/// Visits stage [idx] of the Phase 1 sweep and merges it into its canonical arrangement.
+///
+/// ## Params
+/// - [acc]: Current [CseAcc].
+/// - [st]: Stage at position [idx].
+/// - [idx]: Dense stage position.
+/// - [alpha_digests]: Per-stage alpha digests from `compute_stage_alpha_digests`.
+///
+/// ## Returns
+/// Updated [CseAcc]; impure and non-`Arrangement` stages return [acc] unchanged.
+local cse_visit_stage(acc: CseAcc, st: StreamStage, idx: int, alpha_digests: [Digest]) -> CseAcc {
+  // Impure arrangements are never shared: each one must run its own effect.
+  if stream_effect_is_impure(st.effect) { acc } else {
+    match st.kind {
+      #arrangement(a) -> {
+        in_dig = alpha_digests[a.input] else #outOfBounds -> digest_zero();
+        key = compute_arrangement_key(st.region_id, a.scope, a.order, st.effect, a.key_extractor, in_dig);
+        lu = arrangement_index_lookup_or_insert(acc.index, key, st, a.key_extractor);
+        // A hit redirects this stage to the canonical one and records one cert step.
+        match lu.canonical {
+          #some(canon_id) -> CseAcc(
+            index: lu.index,
+            red: set_int(acc.red, idx, canon_id),
+            shared: acc.shared + 1,
+            cb: cert_builder_push(
+              acc.cb,
+              #shareArrangement(
+                ShareArrangementStep(
+                  duplicate_stage: st.id,
+                  canonical_stage: canon_id,
+                  arrangement_key: key,
+                  region_id: st.region_id,
+                  scope: a.scope,
+                  order: a.order,
+                ),
+              ),
+            ),
+          ),
+          #none -> acc with { index = lu.index },
+        }
+      },
+      _ -> acc,
+    }
+  }
+}
+
+/// Phase 1: Deduplicates alpha-equivalent `Arrangement` stages in $O(V + E)$ and records one
+/// `#shareArrangement` certificate step per merged duplicate.
+///
+/// ## Params
+/// - [plan]: Validated input `StreamPlan`.
+/// - [cert]: Rolling `StreamFuseCertBuilder`.
+///
+/// ## Returns
+/// [CsePhaseOut] containing the compacted plan, updated cert builder, and shared count.
+run_arrangement_cse(
+  plan: StreamPlan,
+  cert: StreamFuseCertBuilder,
+) -> CsePhaseOut = run_arrangement_cse_with_digests(plan, cert, compute_stage_alpha_digests(plan));
+
+/// Sweeps [plan] over precomputed per-stage alpha digests [alpha_digests].
+///
+/// ## Params
+/// - [plan]: Validated input `StreamPlan`.
+/// - [cert]: Rolling `StreamFuseCertBuilder`.
+/// - [alpha_digests]: Per-stage digests from `compute_stage_alpha_digests`.
+///
+/// ## Returns
+/// [CsePhaseOut] containing the compacted plan, updated cert builder, and shared count.
+run_arrangement_cse_with_digests(
+  plan: StreamPlan,
+  cert: StreamFuseCertBuilder,
+  alpha_digests: [Digest],
+) -> CsePhaseOut {
+  n = plan.stages.len;
+  // Single topological sweep: each non-impure Arrangement looks up its canonical key in O(1).
+  pass = loop idx {
+    initial .acc = CseAcc(index: arrangement_index_new(), red: fill_ints(n, -1), shared: 0, cb: cert);
+    while idx < n;
+    st = plan.stages[idx] else #outOfBounds -> stream_stage_default();
+    acc' = cse_visit_stage(acc, st, idx, alpha_digests);
+  }.acc;
+  if pass.shared == 0 { CsePhaseOut(plan:, cert: pass.cb, shared: 0) } else {
+    CsePhaseOut(plan: compact_redirected_plan(plan, pass.red), cert: pass.cb, shared: pass.shared)
+  }
+}

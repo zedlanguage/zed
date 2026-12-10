@@ -1,0 +1,124 @@
+//! Speculative definedness-`fix` attempt finalization and active-fix lookup
+//! (`zed/selfhost/kernel/fix_attempt.zed`).
+//!
+//! Extracted from `crates/zed-kernel/src/fix_tx.rs` to keep every module under 500 LOC.
+
+import kernel.eval_hooks.{
+  EvalBreakAttemptRes,
+  EvalBreakValRes,
+  EvalHooks,
+  EvalOutcomeRes,
+  call_family_contains_key,
+};
+
+import kernel.eval_state.{EvalSession, session_miss_atom_for};
+
+import kernel.eval_types.{CacheUndo};
+
+import kernel.family.{family_get, opt_family_id_none};
+
+import kernel.fix_tx.{
+  session_fix_pending_atom,
+  session_in_fix_discovery,
+  session_lookup_defined_entry,
+  session_rollback_cache_journal,
+  session_try_record_fix_dep,
+  value_contains_fix_pending,
+};
+
+import kernel.port.{PortTxMark};
+
+import kernel.port_tx.{ports_rollback_tx, ports_take_tx};
+
+import kernel.value_ord_traits.{val_eq};
+
+import kernel.value_types.{FamilyId, ValArena, ValId};
+
+/// Checks whether [deps] already contains a value equal to [key].
+local deps_contains(va: ValArena, deps: [ValId], key: ValId) -> bool = loop i {
+  initial .hit = false;
+  while i < deps.len && !hit;
+  if val_eq(va, deps[i] else #outOfBounds -> ValId(raw: 0), key) {
+    hit' = true;
+  };
+}.hit;
+
+/// Finalizes a speculative definedness-`fix` attempt (`finish_attempt_result`).
+session_finish_attempt_result(
+  s: EvalSession,
+  fix_id: FamilyId,
+  tx_mark: PortTxMark,
+  journal_mark: int,
+  deps: [ValId],
+  result: EvalOutcomeRes,
+) -> EvalBreakAttemptRes = match result {
+  #ok(s1, #undefinedDep(dep_fix, dep_key)) -> {
+    s2 = session_rollback_cache_journal(
+      s1 with { ports = ports_rollback_tx(s1.ports, tx_mark) },
+      journal_mark,
+    );
+    if dep_fix.raw == fix_id.raw {
+      deps1 = if !value_contains_fix_pending(s2.store.vals, dep_key)
+        && !deps_contains(s2.store.vals, deps, dep_key) { deps.push(dep_key) } else { deps };
+      #ok(s2, #deferred(deps1))
+    } else { #brk(s2, #undefinedDep(dep_fix, dep_key)) }
+  },
+  #ok(s1, #value(val)) -> if deps.len > 0 {
+    s2 = session_rollback_cache_journal(
+      s1 with { ports = ports_rollback_tx(s1.ports, tx_mark) },
+      journal_mark,
+    );
+    #ok(s2, #deferred(deps))
+  } else {
+    (p1, pushes) = ports_take_tx(s1.ports, tx_mark);
+    j1: [CacheUndo] = if s1.tx_journal_depth == 0 then [] else s1.cache_journal;
+    #ok(s1 with { ports = p1, cache_journal = j1 }, #defined(val, pushes))
+  },
+  #err(err) -> if deps.len > 0 {
+    s2 = session_rollback_cache_journal(s with { ports = ports_rollback_tx(s.ports, tx_mark) }, journal_mark);
+    #ok(s2, #deferred(deps))
+  } else {
+    s2 = session_rollback_cache_journal(s with { ports = ports_rollback_tx(s.ports, tx_mark) }, journal_mark);
+    #brk(s2, #err(err))
+  },
+};
+
+/// Evaluates `fix_id[key]` when [fix_id] is currently active on `s.active_fixes` (`lookup_active_fix_value`).
+session_lookup_active_fix_value(
+  s: EvalSession,
+  h: EvalHooks,
+  fix_id: FamilyId,
+  key: ValId,
+) -> EvalBreakValRes = if session_in_fix_discovery(s) && value_contains_fix_pending(s.store.vals, key) {
+  (s1, pa) = session_fix_pending_atom(s);
+  #ok(s1, pa)
+} else {
+  def = session_lookup_defined_entry(s, fix_id, key);
+  if def.valid { #ok(s, def.val) } else {
+    dom = match family_get(s.families, fix_id).node {
+      #definednessFix(_, _, d, _, _, _, _) -> d,
+      _ -> opt_family_id_none(),
+    };
+    if dom.valid {
+      match call_family_contains_key(s, h, dom.fid, key) {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, in_dom) -> if !in_dom {
+          (s2, miss) = session_miss_atom_for(s1, dom.fid);
+          #ok(s2, miss)
+        } else {
+          (s2, rec) = session_try_record_fix_dep(s1, fix_id, key);
+          if rec {
+            (s3, pa) = session_fix_pending_atom(s2);
+            #ok(s3, pa)
+          } else { #brk(s2, #undefinedDep(fix_id, key)) }
+        },
+      }
+    } else {
+      (s1, rec) = session_try_record_fix_dep(s, fix_id, key);
+      if rec {
+        (s2, pa) = session_fix_pending_atom(s1);
+        #ok(s2, pa)
+      } else { #brk(s1, #undefinedDep(fix_id, key)) }
+    }
+  }
+};

@@ -1,0 +1,129 @@
+//! Pure-Zed differential probes exercising all 7 `mlir` modules and all 9 `loop_gen` modules.
+//!
+//! Reaches all 7 `mlir` modules and all 9 `loop_gen` modules (`PortCaps = []`).
+
+import codegen.loop_gen.{LoopGenPlan, classify_loop_exec_plan, loop_gen_plan_verify_digest};
+
+import codegen.loop_gen_body.{LoopBodyProgram, compute_loop_body_digest, compute_loop_gen_digest};
+
+import codegen.loop_gen_body_extract.{classify_loop_body_exec_plan, extract_loop_body};
+
+import codegen.loop_gen_body_ssa.{eval_loop_body_ref};
+
+import codegen.loop_gen_emit.{compile_loop_kernel_jit, dump_loop_kernel_clif, emit_loop_kernel_object};
+
+import codegen.loop_gen_exec.{exec_direct_ring_jit, exec_stencil_1d_jit, exec_stencil_1d_step_in_ring};
+
+import codegen.loop_gen_exec_par.{exec_edit_distance_jit, exec_parallel_patch_jit, exec_stencil_2d_jit};
+
+import codegen.loop_gen_ref.{
+  eval_direct_ring_ref,
+  eval_edit_distance_ref,
+  eval_parallel_patch_ref,
+  eval_stencil_1d_ref,
+  eval_stencil_2d_ref,
+};
+
+import codegen.mlir.{lower_mlir, plan_compile_mlir};
+
+import codegen.s2_core.abi.{atom_table_default};
+
+import codegen.s2_core.bits.{str_contains};
+
+import codegen.s2_core.wavefront.{DpDep2D, StencilDep1D, plan_wavefront_skew_2d, validate_stencil_deps_1d};
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import zir.builder.{builder_begin_function, builder_finish, builder_new, builder_set_region_results};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+
+import zir.facts.{edge_fact_typed};
+
+/// Builds a minimal ZIR module `main() = 40 + 2` and lowers it via `lower_mlir` + `plan_compile_mlir`.
+probe_mlir_lowering() -> Utf8String {
+  (it1, main_sym) = interner_intern(interner_new(), "main");
+  sp = span_synthetic();
+  f_int = edge_fact_typed(#int);
+  mb0 = builder_new();
+  (mb1, fid, body, _) = match builder_begin_function(mb0, main_sym, [], true, sp) {
+    #err(_) -> (mb0, 0, 0, []),
+    r -> r,
+  };
+  (mb2, _, c40) = match builder_emit_const(mb1, body, #int(40), f_int, sp) { #err(_) -> (mb1, 0, 0), r -> r };
+  (mb3, _, c2) = match builder_emit_const(mb2, body, #int(2), f_int, sp) { #err(_) -> (mb2, 0, 0), r -> r };
+  (mb4, _, sum) = match builder_emit_prim(mb3, body, #add, [c40, c2], f_int, sp) {
+    #err(_) -> (mb3, 0, 0),
+    r -> r,
+  };
+  mb5 = match builder_set_region_results(mb4, body, [sum]) { #err(_) -> mb4, m -> m };
+  zir = builder_finish(mb5) with { entry = #some(fid) };
+  _ = match plan_compile_mlir(zir, it1, atom_table_default(), true, "out_bin") { #ok(_) -> 1, #err(_) -> 0 };
+  match lower_mlir(zir, false) { #ok(txt) -> txt, #err(_) -> "" }
+}
+
+/// Probes `loop_gen` reference evaluators, body interpreter, digest verification, and CLIF emission.
+probe_loop_gen_all() -> int {
+  ring_v = match eval_direct_ring_ref([[1, 2], [3, 4]], 2, 2) {
+    #ok(row) -> (row[0] else #outOfBounds -> 0) + (row[1] else #outOfBounds -> 0),
+    #err(_) -> -1,
+  };
+  s1_v = match eval_stencil_1d_ref([10, 20, 30, 40], [1, 2, 1], 4, #none, 1) {
+    #ok(row) -> row[1] else #outOfBounds -> 0,
+    #err(_) -> -1,
+  };
+  ed_v = eval_edit_distance_ref([107, 105, 116, 116, 101, 110], [115, 105, 116, 116, 105, 110, 103]);
+  pp_v = match eval_parallel_patch_ref([1, 2, 3], 10, 5, #none) {
+    #ok(row) -> row[2] else #outOfBounds -> 0,
+    #err(_) -> -1,
+  };
+  insts = [#param(0), #param(1), #bin(#add, 0, 1)];
+  bd = compute_loop_body_digest(#parallelPatch, 2, insts, 2, false, digest_zero());
+  prog = LoopBodyProgram(
+    kind: #parallelPatch,
+    param_count: 2,
+    insts:,
+    result_slot: 2,
+    has_guard_fail: false,
+    module_alpha_digest: digest_zero(),
+    digest: bd,
+  );
+  body_v = match eval_loop_body_ref(prog, [7, 8]) { #ok(#ok(v)) -> v, _ -> -1 };
+  halo_ok = match validate_stencil_deps_1d([StencilDep1D(dt: 1, dx: -1), StencilDep1D(dt: 1, dx: 1)]) {
+    #ok(h) -> {
+      ep = #unswitched1DStencil(4, h, [1, 2, 1], 4, #none);
+      dig = compute_loop_gen_digest(ep, digest_zero(), digest_zero(), #none);
+      plan = LoopGenPlan(
+        exec_plan: ep,
+        theta_digest: digest_zero(),
+        frame_digest: digest_zero(),
+        patch_digest: #none,
+        body: #none,
+        digest: dig,
+      );
+      ok1 = if loop_gen_plan_verify_digest(plan) then 1 else 0;
+      ok2 = match compile_loop_kernel_jit(plan, #speed) {
+        #err(_) -> 0,
+        #ok(k) -> match exec_stencil_1d_jit(k, [10, 20, 30, 40], 1) {
+          #ok(r) -> if (r[1] else #outOfBounds -> 0) == s1_v then 1 else 0,
+          #err(_) -> 0,
+        },
+      };
+      ok3 = match dump_loop_kernel_clif(plan) {
+        #ok(t) -> if str_contains(t, "zed_loop_stencil1d_interior") then 1 else 0,
+        #err(_) -> 0,
+      };
+      ok1 + ok2 + ok3
+    },
+    #err(_) -> 0,
+  };
+  sch_ok = match plan_wavefront_skew_2d([DpDep2D(di: 1, dj: 0), DpDep2D(di: 0, dj: 1)], 4, 4) {
+    #ok(sch) -> if sch.a == 1 && sch.b == 1 then 1 else 0,
+    #err(_) -> 0,
+  };
+  ring_v + s1_v + ed_v + pp_v + body_v + halo_ok + sch_ok
+}

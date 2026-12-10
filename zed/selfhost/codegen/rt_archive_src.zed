@@ -1,0 +1,60 @@
+//! Generated `Cargo.toml` and `src/lib.rs` templates for the standalone AOT runtime archive.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_archive_src.rs
+
+/// Canonical list of `zed-codegen` runtime shim modules embedded into `libzed_aot_rt.a`.
+archive_rt_modules() -> [Utf8String] {
+  [
+    "rt_shims",
+    "rt_atoms",
+    "rt_atoms_hole",
+    "rt_cli",
+    "rt_arith",
+    "rt_cmp",
+    "rt_coll",
+    "rt_coll_seq",
+    "rt_coll_map",
+    "rt_discard",
+    "rt_restitute",
+    "rt_join_seq",
+    "rt_join_seq_ops",
+    "rt_join_seq_slice",
+    "rt_join_summary",
+    "rt_join_scan",
+    "rt_join_scan_par",
+    "rt_join_scan_par_tuple",
+    "rt_join_ops",
+    "rt_join_nway",
+    "rt_remap",
+    "rt_str",
+    "rt_cast_str",
+  ]
+}
+
+/// Renders the minimal standalone `zed-aot-rt` `Cargo.toml` pointing to [ws_root].
+render_archive_cargo_toml(ws_root: Utf8String) -> Utf8String {
+  num_dir = ws_root ++ "/crates/zed-num";
+  rt_dir = ws_root ++ "/crates/zed-rt";
+  "[workspace]\n\n[package]\nname = \"zed-aot-rt\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n"
+    ++ "[lib]\ncrate-type = [\"staticlib\"]\npath = \"src/lib.rs\"\n\n[dependencies]\n"
+    ++ "num-bigint = \"0.4.8\"\nzed-num = { path = \""
+    ++ num_dir
+    ++ "\" }\nzed-rt = { path = \""
+    ++ rt_dir
+    ++ "\" }\n\n[profile.release]\nopt-level = \"z\"\nlto = \"thin\"\ncodegen-units = 1\n"
+    ++ "panic = \"abort\"\n\n[lints.rust]\nunsafe_code = \"deny\"\n"
+}
+
+/// Renders the standalone `zed-aot-rt` `src/lib.rs` module declarations for [ws_root].
+render_archive_lib_rs(ws_root: Utf8String) -> Utf8String {
+  cg_src = ws_root ++ "/crates/zed-codegen/src/";
+  mods = archive_rt_modules();
+  prefix = "//! Generated standalone AOT runtime archive crate (zero compiler/kernel deps).\n\n";
+  decls = loop i {
+    initial .out = prefix;
+    while i < mods.len;
+    name = mods[i] else #outOfBounds -> "";
+    out' = out ++ "#[path = \"" ++ cg_src ++ name ++ ".rs\"]\nmod " ++ name ++ ";\n";
+  }.out;
+  decls ++ "\n// Exports zed_aot_rt_anchor, zed_jit_* shims, zed_aot_run, zed_aot_run_scalar.\n"
+}

@@ -1,0 +1,302 @@
+//! Canonical `#errs` set-payload and ambiguous-container normalization for 4-way oracle comparisons.
+//!
+//! Mirrors: crates/zed-driver/src/oracle/errs_norm.rs (`R5-01b`) byte-for-byte in a single `O(n)` iterative
+//! pass preserving string literals, escaped quotes, and multi-byte UTF-8.
+
+import driver.s2_core.text.{str_starts_with_at, utf8_width_at};
+
+import resolve.deps.text.{int_to_str, is_ascii_alnum, str_byte, str_slice_bytes};
+
+/// Active `#errs` map-payload frame tracked on the bottom-up rewrite stack.
+local struct ErrsFrame {
+  map_pos: int,
+  body_start: int,
+  depth: int,
+  entry_start: int,
+  arrow_pos: #none | #some(int),
+  valid: bool,
+  lhs_ranges: [(int, int)],
+}
+
+/// Records `=>` position in [frame], invalidating if already seen or LHS does not begin with `"atom:"`.
+local record_arrow(frame: ErrsFrame, out: Utf8String) -> ErrsFrame {
+  if !frame.valid { frame } else {
+    has_arrow = match frame.arrow_pos { #some(_) -> true, #none -> false };
+    if has_arrow || !str_starts_with_at(out, frame.entry_start, "atom:") {
+      frame with { valid = false }
+    } else { frame with { arrow_pos = #some(out.byte_len) } }
+  }
+}
+
+/// Validates that `lhs == rhs` for the completed `k=>v` entry and appends `lhs` range to [frame].
+local record_entry(frame: ErrsFrame, out: Utf8String) -> ErrsFrame {
+  if !frame.valid { frame } else {
+    match frame.arrow_pos {
+      #none -> frame with { valid = false },
+      #some(eq) -> {
+        lhs = str_slice_bytes(out, frame.entry_start, eq);
+        rhs = str_slice_bytes(out, eq + 2, out.byte_len);
+        if lhs == rhs {
+          frame with { arrow_pos = #none, lhs_ranges = frame.lhs_ranges.push((frame.entry_start, eq)) }
+        } else { frame with { arrow_pos = #none, valid = false } }
+      },
+    }
+  }
+}
+
+/// Finalizes a popped [ErrsFrame] at `}` and rewrites valid identity atom maps to `set:{...})`.
+local finish_errs_frame(
+  frame: ErrsFrame,
+  out: Utf8String,
+  canon: Utf8String,
+  pos: int,
+  set_prefix: Utf8String,
+  stack: [ErrsFrame],
+) -> (Utf8String, int, [ErrsFrame]) {
+  f1 = if frame.valid {
+    if out.byte_len == frame.body_start { frame with { valid = false } } else { record_entry(frame, out) }
+  } else { frame };
+  has_close_paren = str_byte(canon, pos + 1) == 41;
+  if f1.valid && has_close_paren {
+    kept = loop idx {
+      initial .acc = "";
+      while idx < f1.lhs_ranges.len;
+      piece = match f1.lhs_ranges[idx] {
+        #outOfBounds -> "",
+        pair -> {
+          (s, e) = pair;
+          str_slice_bytes(out, s, e)
+        },
+      };
+      acc' = if idx == 0 then piece else acc ++ "," ++ piece;
+    }.acc;
+    next_out = str_slice_bytes(out, 0, f1.map_pos) ++ set_prefix ++ kept ++ "})";
+    (next_out, pos + 2, stack)
+  } else if has_close_paren { (out ++ "})", pos + 2, stack) } else {
+    next_stack = if stack.len > 0 {
+      empty_ef: [ErrsFrame] = [];
+      (rest, p) = stack.pop() else #empty -> (empty_ef, f1);
+      rest.push(p with { depth = p.depth + 1 })
+    } else { stack };
+    (out ++ "}", pos + 1, next_stack)
+  }
+}
+
+/// Processes one byte inside an active [ErrsFrame] stack.
+local step_errs_frame_byte(
+  canon: Utf8String,
+  pos: int,
+  out: Utf8String,
+  stack: [ErrsFrame],
+  set_prefix: Utf8String,
+) -> (Utf8String, int, [ErrsFrame]) {
+  empty_ef: [ErrsFrame] = [];
+  (rest, top) = stack.pop()
+    else #empty -> (
+      empty_ef,
+      ErrsFrame(
+        map_pos: 0,
+        body_start: 0,
+        depth: 0,
+        entry_start: 0,
+        arrow_pos: #none,
+        valid: false,
+        lhs_ranges: [],
+      ),
+    );
+  b = str_byte(canon, pos);
+  if b == 40 || b == 91 || b == 123 {
+    (out ++ str_slice_bytes(canon, pos, pos + 1), pos + 1, rest.push(top with { depth = top.depth + 1 }))
+  } else if top.depth > 0 && (b == 41 || b == 93 || b == 125) {
+    (out ++ str_slice_bytes(canon, pos, pos + 1), pos + 1, rest.push(top with { depth = top.depth - 1 }))
+  } else if top.depth == 0 && b == 61 && str_byte(canon, pos + 1) == 62 {
+    t1 = record_arrow(top, out);
+    (out ++ "=>", pos + 2, rest.push(t1))
+  } else if top.depth == 0 && b == 44 {
+    t1 = record_entry(top, out);
+    out1 = out ++ ",";
+    (out1, pos + 1, rest.push(t1 with { entry_start = out1.byte_len }))
+  } else if top.depth == 0 && b == 125 {
+    finish_errs_frame(top, out, canon, pos, set_prefix, rest)
+  } else if top.depth == 0 && (b == 41 || b == 93) {
+    (out ++ str_slice_bytes(canon, pos, pos + 1), pos + 1, rest.push(top with { valid = false }))
+  } else {
+    w = utf8_width_at(canon, pos);
+    (out ++ str_slice_bytes(canon, pos, pos + w), pos + w, rest.push(top))
+  }
+}
+
+/// Rewrites non-empty identity atom-map `#errs` payloads from `map:{k=>k,...}` to `set:{k,...}` bottom-up in
+/// a single `O(n)` quote-aware pass.
+///
+/// ## Params
+/// - [canon]: Canonical wire value string.
+/// - [errs_id]: Builtin `#errs` atom ID.
+///
+/// ## Returns
+/// Normalized canonical wire string matching Rust `normalize_errs_set_canonical`.
+normalize_errs_set_canonical(canon: Utf8String, errs_id: int) -> Utf8String {
+  needle = "atom:" ++ int_to_str(errs_id) ++ "(map:{";
+  set_prefix = "atom:" ++ int_to_str(errs_id) ++ "(set:{";
+  nlen = needle.byte_len;
+  clen = canon.byte_len;
+  loop {
+    initial i = 0;
+    initial in_str = false;
+    initial esc = false;
+    initial .out = "";
+    initial stack: [ErrsFrame] = [];
+    while i < clen;
+    b = str_byte(canon, i);
+    if in_str {
+      if b < 128 {
+        out' = out ++ str_slice_bytes(canon, i, i + 1);
+        in_str' = esc || b != 34;
+        esc' = !esc && b == 92;
+        i' = i + 1;
+      } else {
+        w = utf8_width_at(canon, i);
+        out' = out ++ str_slice_bytes(canon, i, i + w);
+        esc' = false;
+        i' = i + w;
+      };
+    } else if b == 34 {
+      out' = out ++ "\"";
+      in_str' = true;
+      i' = i + 1;
+    } else {
+      prev_b = str_byte(canon, i - 1);
+      at_bound = i == 0 || !(is_ascii_alnum(prev_b) || prev_b == 95);
+      if at_bound && str_starts_with_at(canon, i, needle) {
+        map_pos = out.byte_len;
+        out1 = out ++ needle;
+        bs = out1.byte_len;
+        frame = ErrsFrame(
+          map_pos:,
+          body_start: bs,
+          depth: 0,
+          entry_start: bs,
+          arrow_pos: #none,
+          valid: true,
+          lhs_ranges: [],
+        );
+        out' = out1;
+        stack' = stack.push(frame);
+        i' = i + nlen;
+      } else if stack.len > 0 {
+        (o1, i1, s1) = step_errs_frame_byte(canon, i, out, stack, set_prefix);
+        out' = o1;
+        i' = i1;
+        stack' = s1;
+      } else {
+        w = utf8_width_at(canon, i);
+        out' = out ++ str_slice_bytes(canon, i, i + w);
+        i' = i + w;
+      };
+    };
+  }.out
+}
+
+/// Active container frame for [normalize_any_canon].
+local type AnyFrame = #afPlain | #afArr | #afSet(int);
+
+/// Normalizes container wire tags inside an ambiguous canonical value (`array:[...]` -> `tuple:(...)`,
+/// `set:{k,...}` -> `map:{k=>k,...}`) while preserving multi-byte UTF-8 losslessly.
+///
+/// ## Params
+/// - [s]: Canonical wire value string.
+///
+/// ## Returns
+/// Normalized canonical string matching Rust `normalize_any_canon`.
+normalize_any_canon(s: Utf8String) -> Utf8String {
+  slen = s.byte_len;
+  loop {
+    initial i = 0;
+    initial in_str = false;
+    initial esc = false;
+    initial .out = "";
+    initial stack: [AnyFrame] = [];
+    while i < slen;
+    b = str_byte(s, i);
+    if in_str {
+      if b < 128 {
+        out' = out ++ str_slice_bytes(s, i, i + 1);
+        in_str' = esc || b != 34;
+        esc' = !esc && b == 92;
+        i' = i + 1;
+      } else {
+        w = utf8_width_at(s, i);
+        out' = out ++ str_slice_bytes(s, i, i + w);
+        esc' = false;
+        i' = i + w;
+      };
+    } else if b == 34 {
+      out' = out ++ "\"";
+      in_str' = true;
+      i' = i + 1;
+    } else if str_starts_with_at(s, i, "array:[") {
+      out' = out ++ "tuple:(";
+      stack' = stack.push(#afArr);
+      i' = i + 7;
+    } else if str_starts_with_at(s, i, "set:{}") {
+      out' = out ++ "map:{}";
+      i' = i + 6;
+    } else if str_starts_with_at(s, i, "set:{") {
+      out1 = out ++ "map:{";
+      out' = out1;
+      stack' = stack.push(#afSet(out1.byte_len));
+      i' = i + 5;
+    } else if b == 40 || b == 91 || b == 123 {
+      out' = out ++ str_slice_bytes(s, i, i + 1);
+      stack' = stack.push(#afPlain);
+      i' = i + 1;
+    } else if b == 44 {
+      (o1, s1) = step_any_comma(out, stack);
+      out' = o1;
+      stack' = s1;
+      i' = i + 1;
+    } else if b == 41 || b == 93 || b == 125 {
+      (o1, s1) = step_any_close(s, i, out, stack);
+      out' = o1;
+      stack' = s1;
+      i' = i + 1;
+    } else {
+      w = utf8_width_at(s, i);
+      out' = out ++ str_slice_bytes(s, i, i + w);
+      i' = i + w;
+    };
+  }.out
+}
+
+/// Handles `,` inside [normalize_any_canon], duplicating `k` as `k=>k,` when top frame is `#afSet`.
+local step_any_comma(out: Utf8String, stack: [AnyFrame]) -> (Utf8String, [AnyFrame]) = if stack.len == 0 {
+  (out ++ ",", stack)
+} else {
+  empty_af: [AnyFrame] = [];
+  (rest, top) = stack.pop() else #empty -> (empty_af, #afPlain);
+  match top {
+    #afSet(st) -> {
+      item = str_slice_bytes(out, st, out.byte_len);
+      out1 = out ++ "=>" ++ item ++ ",";
+      (out1, rest.push(#afSet(out1.byte_len)))
+    },
+    _ -> (out ++ ",", stack),
+  }
+};
+
+/// Handles `)` / `]` / `}` inside [normalize_any_canon].
+local step_any_close(s: Utf8String, pos: int, out: Utf8String, stack: [AnyFrame]) -> (
+  Utf8String,
+  [AnyFrame],
+) = if stack.len == 0 { (out ++ str_slice_bytes(s, pos, pos + 1), stack) } else {
+  empty_af: [AnyFrame] = [];
+  (rest, top) = stack.pop() else #empty -> (empty_af, #afPlain);
+  match top {
+    #afArr -> (out ++ ")", rest),
+    #afSet(st) -> {
+      item = str_slice_bytes(out, st, out.byte_len);
+      (out ++ "=>" ++ item ++ "}", rest)
+    },
+    #afPlain -> (out ++ str_slice_bytes(s, pos, pos + 1), rest),
+  }
+};

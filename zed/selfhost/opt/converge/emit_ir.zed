@@ -1,0 +1,313 @@
+//! Batched `O(V + E)` RVSDG canonical fixpoint `#theta` and bounded `#gamma`+`#theta` emission.
+//!
+//! Mirrors: crates/zed-opt/src/converge/emit.rs in pure `SyntaxMode::DotAssign` Zed directly over live
+//! `zir.*` and `opt.converge.compact`, rewriting every matched function into its exact canonical RVSDG form
+//! followed by one dense compaction pass.
+//!
+//! ## Invariants
+//! - Each matched function body is replaced by its canonical unbounded `#theta` or `par.len`-bounded
+//!   `#gamma`+`#theta` form while preserving its exact parameter and result signature.
+//! - Stale pre-convergence alias annotations on matched function parameters are reset to `#unknown`.
+
+import opt.converge.compact.{compact_converged_module};
+
+import opt.converge.types.{ArgSlot, FixpointMatch, fixpoint_match_none};
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{concat_ints, get_int};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.hash.util.{default_func_def, default_region};
+
+import zir.ir.{FuncDef, Node, Region, RegionKind, ValueDef, ValueOrigin, ZirModule};
+
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
+
+/// Builds the step-callee argument `ValueId` list from [arg_map], [fn_params], and [p_cur].
+local build_call_ins(arg_map: [ArgSlot], fn_params: [int], p_cur: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < arg_map.len;
+  sl: ArgSlot = arg_map[i] else #outOfBounds -> #curState;
+  v = match sl { #curState -> p_cur, #outerParam(idx) -> get_int(fn_params, idx, p_cur) };
+  out' = out.push(v);
+}.out;
+
+/// Appends an empty `Region` of [kind] onto [m], returning `(updated_module, new_region_id)`.
+local push_empty_region(m: ZirModule, kind: RegionKind) -> (ZirModule, int) {
+  rid = m.regions.len;
+  reg = Region(kind:, params: [], nodes: [], results: []);
+  (m with { regions = m.regions.push(reg) }, rid)
+}
+
+/// Allocates one `ValueDef` with [origin] and [fact] inside [region], returning `(updated_module, vid)`.
+local alloc_value(m: ZirModule, region: int, origin: ValueOrigin, fact: EdgeFact) -> (ZirModule, int) {
+  vid = m.values.len;
+  vd = ValueDef(region:, origin:, name: #none);
+  (m with { values = m.values.push(vd), edge_facts = m.edge_facts.push(fact) }, vid)
+}
+
+/// Allocates one region parameter value at slot [index] of [region].
+local alloc_reg_param(m: ZirModule, region: int, index: int, fact: EdgeFact) -> (
+  ZirModule,
+  int,
+) = alloc_value(m, region, #regionParam(region, index), fact);
+
+/// Appends [vals] onto `m.value_pool` and returns `(updated_module, span)`.
+local push_val_span(m: ZirModule, vals: [int]) -> (ZirModule, IdSpan) {
+  start = m.value_pool.len;
+  (m with { value_pool = concat_ints(m.value_pool, vals) }, IdSpan(start:, len: vals.len))
+}
+
+/// Allocates a single-output RVSDG node in [region], returning `(updated_module, node_id, output_vid)`.
+local alloc_node_1out(
+  m0: ZirModule,
+  region: int,
+  kind: NodeKind,
+  inputs: [int],
+  out_fact: EdgeFact,
+  span: Span,
+) -> (ZirModule, int, int) {
+  (m1, in_span) = push_val_span(m0, inputs);
+  nid = m1.nodes.len;
+  (m2, out_vid) = alloc_value(m1, region, #nodeOutput(nid, 0), out_fact);
+  (m3, out_span) = push_val_span(m2, [out_vid]);
+  nd = Node(region:, kind:, inputs: in_span, outputs: out_span);
+  (m3 with { nodes = m3.nodes.push(nd), node_spans = m3.node_spans.push(span) }, nid, out_vid)
+}
+
+/// Allocates a two-output RVSDG node in [region], returning `(updated_module, node_id, out0, out1)`.
+local alloc_node_2out(
+  m0: ZirModule,
+  region: int,
+  kind: NodeKind,
+  inputs: [int],
+  out_fact0: EdgeFact,
+  out_fact1: EdgeFact,
+  span: Span,
+) -> (ZirModule, int, int, int) {
+  (m1, in_span) = push_val_span(m0, inputs);
+  nid = m1.nodes.len;
+  (m2, o0) = alloc_value(m1, region, #nodeOutput(nid, 0), out_fact0);
+  (m3, o1) = alloc_value(m2, region, #nodeOutput(nid, 1), out_fact1);
+  (m4, out_span) = push_val_span(m3, [o0, o1]);
+  nd = Node(region:, kind:, inputs: in_span, outputs: out_span);
+  (m4 with { nodes = m4.nodes.push(nd), node_spans = m4.node_spans.push(span) }, nid, o0, o1)
+}
+
+/// Allocates a zero-output `#returnNode` forwarding [results] in [region].
+local alloc_return_node(m0: ZirModule, region: int, results: [int], span: Span) -> (ZirModule, int) {
+  (m1, in_span) = push_val_span(m0, results);
+  out_span = IdSpan(start: m1.value_pool.len, len: 0);
+  nid = m1.nodes.len;
+  nd = Node(region:, kind: #returnNode, inputs: in_span, outputs: out_span);
+  (m1 with { nodes = m1.nodes.push(nd), node_spans = m1.node_spans.push(span) }, nid)
+}
+
+/// Replaces `nodes` and `results` of region [rid] (keeping its existing `params`).
+local replace_region_body(m: ZirModule, rid: int, nodes: [int], results: [int]) -> ZirModule = if rid >= 0
+  && rid < m.regions.len {
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  regs2 = m.regions.set(rid, reg with { nodes = nodes, results = results }) else #outOfBounds -> [];
+  m with { regions = regs2 }
+} else { m };
+
+/// Replaces `params`, `nodes`, and `results` of region [rid].
+local set_region_full(
+  m: ZirModule,
+  rid: int,
+  params: [int],
+  nodes: [int],
+  results: [int],
+) -> ZirModule = if rid >= 0 && rid < m.regions.len {
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  regs2 = m.regions.set(rid, reg with { params = params, nodes = nodes, results = results })
+    else #outOfBounds -> [];
+  m with { regions = regs2 }
+} else { m };
+
+/// Builds the canonical unbounded fixpoint `ThetaBody` (`next = step(...); cont = next != cur`).
+local build_unbounded_theta_body(
+  m0: ZirModule,
+  fm: FixpointMatch,
+  fn_params: [int],
+  cur_fact: EdgeFact,
+  span: Span,
+) -> (ZirModule, int) {
+  bool_fact = edge_fact_typed(#bool);
+  (m1, tbody) = push_empty_region(m0, #thetaBody);
+  (m2, p_cur) = alloc_reg_param(m1, tbody, 0, cur_fact);
+  call_ins = build_call_ins(fm.call_arg_map, fn_params, p_cur);
+  (m3, apply_nid, next_v) = alloc_node_1out(
+    m2,
+    tbody,
+    #apply(#direct(fm.step_callee)),
+    call_ins,
+    cur_fact,
+    span,
+  );
+  (m4, ne_nid, cont) = alloc_node_1out(m3, tbody, #prim(#ne), [next_v, p_cur], bool_fact, span);
+  (m5, ret_nid) = alloc_return_node(m4, tbody, [cont, next_v], span);
+  m6 = set_region_full(m5, tbody, [p_cur], [apply_nid, ne_nid, ret_nid], [cont, next_v]);
+  (m6, tbody)
+}
+
+/// Emits the canonical unbounded fixpoint `#theta` directly into function body [fbody].
+local emit_unbounded_canonical_body(
+  m0: ZirModule,
+  fbody: int,
+  fm: FixpointMatch,
+  fn_params: [int],
+  cur_param: int,
+  cur_fact: EdgeFact,
+  span: Span,
+) -> ZirModule {
+  (m1, tbody) = build_unbounded_theta_body(m0, fm, fn_params, cur_fact, span);
+  (m2, theta_nid, theta_out) = alloc_node_1out(m1, fbody, #theta(tbody), [cur_param], cur_fact, span);
+  (m3, ret_nid) = alloc_return_node(m2, fbody, [theta_out], span);
+  replace_region_body(m3, fbody, [theta_nid, ret_nid], [theta_out])
+}
+
+/// Builds the canonical `par.len`-bounded `ThetaBody` (`next = step; t' = t+1; cont = t'<len && next!=cur`).
+local build_bounded_theta_body(
+  m0: ZirModule,
+  fm: FixpointMatch,
+  fn_params: [int],
+  len_v: int,
+  cur_fact: EdgeFact,
+  span: Span,
+) -> (ZirModule, int) {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (m1, tbody) = push_empty_region(m0, #thetaBody);
+  (m2, p_t) = alloc_reg_param(m1, tbody, 0, int_f);
+  (m3, p_cur) = alloc_reg_param(m2, tbody, 1, cur_fact);
+  call_ins = build_call_ins(fm.call_arg_map, fn_params, p_cur);
+  (m4, apply_nid, next_v) = alloc_node_1out(
+    m3,
+    tbody,
+    #apply(#direct(fm.step_callee)),
+    call_ins,
+    cur_fact,
+    span,
+  );
+  one_cid = m4.consts.len;
+  m5 = m4 with { consts = m4.consts.push(#int(1)) };
+  (m6, one_nid, one_v) = alloc_node_1out(m5, tbody, #constVal(one_cid), [], int_f, span);
+  (m7, add_nid, next_t) = alloc_node_1out(m6, tbody, #prim(#add), [p_t, one_v], int_f, span);
+  (m8, lt_nid, lt_v) = alloc_node_1out(m7, tbody, #prim(#lt), [next_t, len_v], bool_f, span);
+  (m9, ne_nid, ne_v) = alloc_node_1out(m8, tbody, #prim(#ne), [next_v, p_cur], bool_f, span);
+  (m10, and_nid, cont) = alloc_node_1out(m9, tbody, #prim(#and), [lt_v, ne_v], bool_f, span);
+  (m11, ret_nid) = alloc_return_node(m10, tbody, [cont, next_t, next_v], span);
+  m12 = set_region_full(
+    m11,
+    tbody,
+    [p_t, p_cur],
+    [apply_nid, one_nid, add_nid, lt_nid, ne_nid, and_nid, ret_nid],
+    [cont, next_t, next_v],
+  );
+  (m12, tbody)
+}
+
+/// Emits the canonical `par.len`-bounded `if 0 < len(par) { Theta(...) } else { v }` body into [fbody].
+local emit_bounded_canonical_body(
+  m0: ZirModule,
+  fbody: int,
+  fm: FixpointMatch,
+  fn_params: [int],
+  cur_param: int,
+  bound_par_idx: int,
+  len_op: PrimOp,
+  cur_fact: EdgeFact,
+  span: Span,
+) -> ZirModule {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  bound_par = get_int(fn_params, bound_par_idx, -1);
+  (m1, len_nid, len_v) = alloc_node_1out(m0, fbody, #prim(len_op), [bound_par], int_f, span);
+  z_cid = m1.consts.len;
+  m2 = m1 with { consts = m1.consts.push(#int(0)) };
+  (m3, z_nid, zero_v) = alloc_node_1out(m2, fbody, #constVal(z_cid), [], int_f, span);
+  (m4, lt0_nid, has_steps) = alloc_node_1out(m3, fbody, #prim(#lt), [zero_v, len_v], bool_f, span);
+  (m5, br_zero) = push_empty_region(m4, #gammaBranch);
+  (m6, br0_ret) = alloc_return_node(m5, br_zero, [cur_param], span);
+  m7 = replace_region_body(m6, br_zero, [br0_ret], [cur_param]);
+  (m8, br_run) = push_empty_region(m7, #gammaBranch);
+  (m9, tbody) = build_bounded_theta_body(m8, fm, fn_params, len_v, cur_fact, span);
+  (m10, th_nid, _th0, th_cur) = alloc_node_2out(
+    m9,
+    br_run,
+    #theta(tbody),
+    [zero_v, cur_param],
+    int_f,
+    cur_fact,
+    span,
+  );
+  (m11, br1_ret) = alloc_return_node(m10, br_run, [th_cur], span);
+  m12 = replace_region_body(m11, br_run, [th_nid, br1_ret], [th_cur]);
+  br_start = m12.region_pool.len;
+  m13 = m12 with { region_pool = m12.region_pool.push(br_zero).push(br_run) };
+  branches = IdSpan(start: br_start, len: 2);
+  (m14, g_nid, g_out) = alloc_node_1out(m13, fbody, #gamma(branches), [has_steps], cur_fact, span);
+  (m15, fret_nid) = alloc_return_node(m14, fbody, [g_out], span);
+  replace_region_body(m15, fbody, [len_nid, z_nid, lt0_nid, g_nid, fret_nid], [g_out])
+}
+
+/// Rewrites one matched function body in [m0] and resets stale pre-convergence param aliases to `#unknown`.
+local rewrite_single_func_body(m0: ZirModule, fm: FixpointMatch) -> ZirModule = if fm.fid < 0
+  || fm.fid >= m0.funcs.len { m0 } else {
+  fdef: FuncDef = m0.funcs[fm.fid] else #outOfBounds -> default_func_def();
+  fbody = fdef.body;
+  freg: Region = m0.regions[fbody] else #outOfBounds -> default_region();
+  if fm.cur_param_idx < 0 || fm.cur_param_idx >= freg.params.len { m0 } else {
+    fn_params = freg.params;
+    cur_param = get_int(fn_params, fm.cur_param_idx, -1);
+    facts1 = loop i {
+      initial .fs = m0.edge_facts;
+      while i < fn_params.len;
+      p = get_int(fn_params, i, -1);
+      if p >= 0 && p < fs.len {
+        ef: EdgeFact = fs[p] else #outOfBounds -> edge_fact_unknown();
+        fs' = fs.set(p, ef with { alias = #unknown }) else #outOfBounds -> [];
+      };
+    }.fs;
+    m1 = m0 with { edge_facts = facts1 };
+    span = span_synthetic();
+    cur_fact = edge_fact_typed(fm.cur_ty);
+    match fm.target {
+      #unbounded -> emit_unbounded_canonical_body(m1, fbody, fm, fn_params, cur_param, cur_fact, span),
+      #boundedLen(bound_par_idx, len_op) -> emit_bounded_canonical_body(
+        m1,
+        fbody,
+        fm,
+        fn_params,
+        cur_param,
+        bound_par_idx,
+        len_op,
+        cur_fact,
+        span,
+      ),
+    }
+  }
+};
+
+/// Rewrites every matched function in [matches] into canonical RVSDG form in ONE `O(V + E)` pass.
+///
+/// Mirrors `apply_convergence_matches` in `crates/zed-opt/src/converge/emit.rs`.
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [matches]: Verified `FixpointMatch` list.
+///
+/// ## Returns
+/// Compacted canonical `ZirModule`.
+apply_convergence_matches(module: ZirModule, matches: [FixpointMatch]) -> ZirModule {
+  rewritten = loop i {
+    initial .m = module;
+    while i < matches.len;
+    fm: FixpointMatch = matches[i] else #outOfBounds -> fixpoint_match_none();
+    m' = rewrite_single_func_body(m, fm);
+  }.m;
+  compact_converged_module(rewritten)
+}

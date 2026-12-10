@@ -1,0 +1,243 @@
+//! `Rounds` (synchronous Jacobi) and `Chaotic(seed)` (`SplitMix64`) schedule runners for definedness `fix`
+//! cones (`zed/selfhost/kernel/fix_schedules.zed`).
+//!
+//! Extracted from `crates/zed-kernel/src/fix.rs` to keep every module under 500 LOC and every function under
+//! 80 LOC.
+
+import hash.util.{SplitMix64, splitmix64_new};
+
+import kernel.eval_hooks.{EvalHooks, call_attempt_definedness_key};
+
+import kernel.eval_state.{EvalSession};
+
+import kernel.eval_types.{DefinednessSpec, EvalBreak};
+
+import kernel.family_trie.{val_cache_key};
+
+import kernel.fix_tx.{session_insert_defined_entry, session_lookup_defined_entry};
+
+import kernel.fix_waiter.{
+  CommittedPortBatch,
+  WaiterGraph,
+  waiter_graph_cycle_keys,
+  waiter_graph_mark_defined,
+  waiter_graph_new,
+  waiter_graph_register_deferred,
+};
+
+import kernel.port.{BufferedPush};
+
+import kernel.value_types.{FamilyId, ValId};
+
+/// Result of running one definedness `fix` schedule over a demanded cone.
+type ConeRunRes = #ok(s: EvalSession, batches: [CommittedPortBatch]) | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Pending definition buffered during one synchronous Jacobi round.
+struct RoundDef { key: ValId, val: ValId, pushes: [BufferedPush] }
+
+/// Result of evaluating all keys in one synchronous Jacobi round.
+type RoundEvalRes = #ok(s: EvalSession, wg: WaiterGraph, next_rdy: [ValId], defs: [RoundDef])
+  | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Loop state for [step_definedness_round].
+local struct RoundInnerSt {
+  s: EvalSession,
+  wg: WaiterGraph,
+  nrdy: [ValId],
+  defs: [RoundDef],
+  has_brk: bool,
+  brk_v: EvalBreak,
+}
+
+/// Steps [step_definedness_round] once for key [key].
+local step_round_key(
+  st: RoundInnerSt,
+  h: EvalHooks,
+  fix_id: FamilyId,
+  spec: DefinednessSpec,
+  key: ValId,
+) -> RoundInnerSt = match call_attempt_definedness_key(st.s, h, fix_id, spec, key) {
+  #brk(s1, b) -> st with { s = s1, has_brk = true, brk_v = b },
+  #ok(s1, #defined(val, pushes)) -> st with { s = s1, defs = st.defs.push(RoundDef(key:, val:, pushes:)) },
+  #ok(s1, #deferred(deps)) -> {
+    undef = loop j {
+      initial .u: [ValId] = [];
+      while j < deps.len;
+      d = deps[j] else #outOfBounds -> ValId(raw: 0);
+      u' = if !session_lookup_defined_entry(s1, fix_id, d).valid then u.push(d) else u;
+    }.u;
+    (wg2, r2) = waiter_graph_register_deferred(s1, st.wg, key, undef, st.nrdy);
+    st with { s = s1, wg = wg2, nrdy = r2 }
+  },
+};
+
+/// Evaluates all keys in [cur_round] before committing any of them (`step_definedness_round`).
+local step_definedness_round(
+  s: EvalSession,
+  h: EvalHooks,
+  fix_id: FamilyId,
+  spec: DefinednessSpec,
+  wg_in: WaiterGraph,
+  cur_round: [ValId],
+) -> RoundEvalRes {
+  inner = loop i {
+    initial .cur = RoundInnerSt(
+      s:,
+      wg: wg_in with { in_ready = Map() },
+      nrdy: [],
+      defs: [],
+      has_brk: false,
+      brk_v: #err(#outOfFuel),
+    );
+    while i < cur_round.len && !cur.has_brk;
+    cur' = step_round_key(cur, h, fix_id, spec, cur_round[i] else #outOfBounds -> ValId(raw: 0));
+  }.cur;
+  if inner.has_brk then #brk(inner.s, inner.brk_v) else #ok(inner.s, inner.wg, inner.nrdy, inner.defs)
+}
+
+/// Loop state for [run_definedness_rounds].
+local struct RoundsLoopSt {
+  s: EvalSession,
+  batches: [CommittedPortBatch],
+  wg: WaiterGraph,
+  ready: [ValId],
+  has_brk: bool,
+  brk_v: EvalBreak,
+}
+
+/// Commits one [RoundDef] into [st].
+local commit_round_def(st: RoundsLoopSt, fix_id: FamilyId, rd: RoundDef) -> RoundsLoopSt {
+  s3 = session_insert_defined_entry(st.s, fix_id, rd.key, rd.val);
+  bs3 = if rd.pushes.len > 0 || s3.provenance.active {
+    st.batches.push(CommittedPortBatch(key: rd.key, pushes: rd.pushes))
+  } else { st.batches };
+  (wg3, r3) = waiter_graph_mark_defined(s3, st.wg, rd.key, st.ready);
+  st with { s = s3, batches = bs3, wg = wg3, ready = r3 }
+}
+
+/// Steps [run_definedness_rounds] once per wave.
+local step_rounds_wave(
+  st: RoundsLoopSt,
+  h: EvalHooks,
+  fix_id: FamilyId,
+  spec: DefinednessSpec,
+) -> RoundsLoopSt {
+  empty_bp: [BufferedPush] = [];
+  drd = RoundDef(key: ValId(raw: 0), val: ValId(raw: 0), pushes: empty_bp);
+  match step_definedness_round(st.s, h, fix_id, spec, st.wg, st.ready) {
+    #brk(s1, b) -> st with { s = s1, has_brk = true, brk_v = b },
+    #ok(s1, wga, nrdy, defs) -> loop i {
+      initial .cur = st with { s = s1, wg = wga, ready = nrdy };
+      while i < defs.len;
+      cur' = commit_round_def(cur, fix_id, defs[i] else #outOfBounds -> drd);
+    }.cur,
+  }
+}
+
+/// Evaluates the demanded cone under `FixSchedule::Rounds` (`run_definedness_rounds`).
+run_definedness_rounds(
+  s: EvalSession,
+  h: EvalHooks,
+  fix_id: FamilyId,
+  spec: DefinednessSpec,
+  target: ValId,
+) -> ConeRunRes {
+  (wg0, rdy0) = waiter_graph_new(s, target);
+  st = loop {
+    initial .cur = RoundsLoopSt(
+      s:,
+      batches: [],
+      wg: wg0,
+      ready: rdy0,
+      has_brk: false,
+      brk_v: #err(#outOfFuel),
+    );
+    while cur.ready.len > 0 && !cur.has_brk;
+    cur' = step_rounds_wave(cur, h, fix_id, spec);
+  }.cur;
+  if st.has_brk { #brk(st.s, st.brk_v) } else if st.wg.cone.keys.len > 0 {
+    #brk(st.s, #err(#undefinedCycle(waiter_graph_cycle_keys(st.s, st.wg))))
+  } else { #ok(st.s, st.batches) }
+}
+
+/// Swap-removes element [idx] from non-empty array [xs] in `O(1)`.
+local swap_remove_val(xs: [ValId], idx: int) -> ([ValId], ValId) {
+  empty_v: [ValId] = [];
+  chosen = xs[idx] else #outOfBounds -> ValId(raw: 0);
+  (rest, last) = xs.pop() else #empty -> (empty_v, chosen);
+  if idx < rest.len then (rest.set(idx, last) else #outOfBounds -> rest, chosen) else (rest, chosen)
+}
+
+/// Loop state for [run_definedness_chaotic].
+local struct ChaoticLoopSt {
+  s: EvalSession,
+  batches: [CommittedPortBatch],
+  wg: WaiterGraph,
+  ready: [ValId],
+  rng: SplitMix64,
+  has_brk: bool,
+  brk_v: EvalBreak,
+}
+
+/// Steps [run_definedness_chaotic] once.
+local step_chaotic_key(
+  st: ChaoticLoopSt,
+  h: EvalHooks,
+  fix_id: FamilyId,
+  spec: DefinednessSpec,
+) -> ChaoticLoopSt {
+  (rng1, raw_u) = st.rng.next_u64;
+  raw_rem = raw_u mod st.ready.len else #divByZero -> 0;
+  idx = if raw_rem < 0 then raw_rem + st.ready.len else raw_rem;
+  (r1, key) = swap_remove_val(st.ready, idx);
+  wg_pop = st.wg with { in_ready = st.wg.in_ready.remove(val_cache_key(st.s.store.vals, key)) };
+  match call_attempt_definedness_key(st.s, h, fix_id, spec, key) {
+    #brk(s1, b) -> st with { s = s1, wg = wg_pop, ready = r1, rng = rng1, has_brk = true, brk_v = b },
+    #ok(s1, #defined(val, pushes)) -> {
+      s2 = session_insert_defined_entry(s1, fix_id, key, val);
+      bs2 = if pushes.len > 0 || s2.provenance.active {
+        st.batches.push(CommittedPortBatch(key:, pushes:))
+      } else { st.batches };
+      (wg2, ra) = waiter_graph_mark_defined(s2, wg_pop, key, r1);
+      st with { s = s2, batches = bs2, wg = wg2, ready = ra, rng = rng1 }
+    },
+    #ok(s1, #deferred(deps)) -> {
+      undef = loop i {
+        initial .u: [ValId] = [];
+        while i < deps.len;
+        d = deps[i] else #outOfBounds -> ValId(raw: 0);
+        u' = if !session_lookup_defined_entry(s1, fix_id, d).valid then u.push(d) else u;
+      }.u;
+      (wg2, ra) = waiter_graph_register_deferred(s1, wg_pop, key, undef, r1);
+      st with { s = s1, wg = wg2, ready = ra, rng = rng1 }
+    },
+  }
+}
+
+/// Evaluates the demanded cone under `FixSchedule::Chaotic(seed)` (`run_definedness_chaotic`).
+run_definedness_chaotic(
+  s: EvalSession,
+  h: EvalHooks,
+  fix_id: FamilyId,
+  spec: DefinednessSpec,
+  target: ValId,
+  seed: int,
+) -> ConeRunRes {
+  (wg0, rdy0) = waiter_graph_new(s, target);
+  st = loop {
+    initial .cur = ChaoticLoopSt(
+      s:,
+      batches: [],
+      wg: wg0,
+      ready: rdy0,
+      rng: splitmix64_new(seed),
+      has_brk: false,
+      brk_v: #err(#outOfFuel),
+    );
+    while cur.ready.len > 0 && !cur.has_brk;
+    cur' = step_chaotic_key(cur, h, fix_id, spec);
+  }.cur;
+  if st.has_brk { #brk(st.s, st.brk_v) } else if st.wg.cone.keys.len > 0 {
+    #brk(st.s, #err(#undefinedCycle(waiter_graph_cycle_keys(st.s, st.wg))))
+  } else { #ok(st.s, st.batches) }
+}

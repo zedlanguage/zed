@@ -1,0 +1,142 @@
+//! Bounds-checked, variant-checked execution methods on `CompiledQuantKernel`.
+//!
+//! Mirrors: crates/zed-codegen/src/quant_simd/exec.rs
+
+import codegen.quant_simd.emit_qs.{CompiledQuantKernel};
+
+import codegen.quant_simd.reference.{
+  eval_fixed_i16_ref,
+  eval_fixed_i32_ref,
+  eval_i1_xnor_dot_ref,
+  eval_i8_dot_ss_ref,
+  eval_i8_dot_su_ref,
+  eval_i8_dot_uu_ref,
+  eval_lut_quant_dot_ref,
+  eval_t1_58_dot_ref,
+};
+
+import codegen.quant_simd.types.{QuantLowerError, fixed_format_storage};
+
+import codegen.s2_core.bits.{div_ceil_nonneg, i16_wrap, i32_wrap, u8_wrap};
+
+import ds.id.{set_int};
+
+/// Executes a compiled `#i1` bit-packed XNOR + POPCNT binary dot product over [n_bits].
+exec_i1_xnor_dot(kernel: CompiledQuantKernel, a: [int], b: [int], n_bits: int) -> #ok(int)
+  | #err(QuantLowerError) {
+  match kernel.plan.op {
+    #binaryI1XnorDot -> eval_i1_xnor_dot_ref(a, b, n_bits),
+    _ -> #err(#executionMismatch("kernel is not a BinaryI1XnorDot kernel")),
+  }
+}
+
+/// Executes a compiled `#t1_58` ternary dot product (`TwoBit` or `Base3FivePerByte`).
+exec_t1_58_dot(kernel: CompiledQuantKernel, weights: [int], acts: [int]) -> #ok(int) | #err(QuantLowerError) {
+  match kernel.plan.op {
+    #ternaryT158LutDot(pack) -> eval_t1_58_dot_ref(pack, weights, acts),
+    _ -> #err(#executionMismatch("kernel is not a TernaryT158LutDot kernel")),
+  }
+}
+
+/// Executes a compiled 1D `QuantLutDot` kernel (`#t1_58`/`#i2`/`#u2`/`#i4`/`#u4`).
+exec_lut_quant_dot(kernel: CompiledQuantKernel, weights: [int], acts: [int]) -> #ok(int)
+  | #err(QuantLowerError) {
+  match kernel.plan.op {
+    #quantLutDot(fmt) -> eval_lut_quant_dot_ref(fmt, weights, acts),
+    _ -> #err(#executionMismatch("kernel is not a QuantLutDot kernel")),
+  }
+}
+
+/// Executes a compiled T-MAC dynamic split-`i16` `swizzle` LUT quantized matvec kernel.
+exec_lut_matvec(
+  kernel: CompiledQuantKernel,
+  rows: int,
+  n_groups: int,
+  packed_w: [int],
+  lut_bytes: [int],
+  out: [int],
+) -> #ok([int]) | #err(QuantLowerError) {
+  match kernel.plan.op {
+    #quantLutMatvec(_) -> {
+      n_pairs = div_ceil_nonneg(n_groups, 2);
+      if out.len != rows {
+        #err(#executionMismatch("matvec output slice length must equal rows"))
+      } else if packed_w.len < n_pairs * rows {
+        #err(#executionMismatch("packed_w buffer shorter than ceil(n_groups / 2) * rows"))
+      } else if lut_bytes.len < n_groups * 32 {
+        #err(#executionMismatch("lut_bytes buffer shorter than n_groups * 32"))
+      } else {
+        res = loop r {
+          initial .buf = out;
+          while r < rows;
+          acc = loop g {
+            initial .s = 0;
+            while g < n_groups;
+            wb = u8_wrap(packed_w[g div 2 * rows + r] else #outOfBounds -> 0);
+            nib = if g mod 2 == 0 then bitAnd(wb, 15) else bitAnd(shr(wb, 4), 15);
+            lbase = g * 32;
+            lo_b = u8_wrap(lut_bytes[lbase + nib] else #outOfBounds -> 0);
+            hi_b = u8_wrap(lut_bytes[lbase + 16 + nib] else #outOfBounds -> 0);
+            val = i16_wrap(bitOr(lo_b, shl(hi_b, 8)));
+            s' = i32_wrap(s + val);
+          }.s;
+          buf' = set_int(buf, r, acc);
+        }.buf;
+        #ok(res)
+      }
+    },
+    _ -> #err(#executionMismatch("kernel is not a QuantLutMatvec kernel")),
+  }
+}
+
+/// Executes a compiled signed `i8` x signed `i8` wide widening dot product.
+exec_i8_dot_ss(kernel: CompiledQuantKernel, a: [int], b: [int]) -> #ok(int) | #err(QuantLowerError) {
+  match kernel.plan.op {
+    #int8WideDot(mode, _) -> if mode == #signedSigned { eval_i8_dot_ss_ref(a, b) } else {
+      #err(#executionMismatch("kernel is not a SignedSigned Int8WideDot kernel"))
+    },
+    _ -> #err(#executionMismatch("kernel is not a SignedSigned Int8WideDot kernel")),
+  }
+}
+
+/// Executes a compiled signed `i8` x unsigned `u8` wide widening dot product.
+exec_i8_dot_su(kernel: CompiledQuantKernel, a: [int], b: [int]) -> #ok(int) | #err(QuantLowerError) {
+  match kernel.plan.op {
+    #int8WideDot(mode, _) -> if mode == #signedUnsigned { eval_i8_dot_su_ref(a, b) } else {
+      #err(#executionMismatch("kernel is not a SignedUnsigned Int8WideDot kernel"))
+    },
+    _ -> #err(#executionMismatch("kernel is not a SignedUnsigned Int8WideDot kernel")),
+  }
+}
+
+/// Executes a compiled unsigned `u8` x unsigned `u8` wide widening dot product.
+exec_i8_dot_uu(kernel: CompiledQuantKernel, a: [int], b: [int]) -> #ok(int) | #err(QuantLowerError) {
+  match kernel.plan.op {
+    #int8WideDot(mode, _) -> if mode == #unsignedUnsigned { eval_i8_dot_uu_ref(a, b) } else {
+      #err(#executionMismatch("kernel is not an UnsignedUnsigned Int8WideDot kernel"))
+    },
+    _ -> #err(#executionMismatch("kernel is not an UnsignedUnsigned Int8WideDot kernel")),
+  }
+}
+
+/// Executes a compiled 16-bit `Fixed(m, n)` SIMD kernel (`I16X8`).
+exec_fixed_i16(kernel: CompiledQuantKernel, a: [int], b: [int], out: [int]) -> #ok([int])
+  | #err(QuantLowerError) {
+  match kernel.plan.op {
+    #fixedSimdBinOp(fmt, op, ovf) -> if fixed_format_storage(fmt) != #i16 {
+      #err(#executionMismatch("FixedSimdBinOp kernel storage is i32, not i16"))
+    } else { eval_fixed_i16_ref(fmt, op, ovf, a, b, out) },
+    _ -> #err(#executionMismatch("kernel is not a FixedSimdBinOp kernel")),
+  }
+}
+
+/// Executes a compiled 32-bit `Fixed(m, n)` SIMD kernel (`I32X4`).
+exec_fixed_i32(kernel: CompiledQuantKernel, a: [int], b: [int], out: [int]) -> #ok([int])
+  | #err(QuantLowerError) {
+  match kernel.plan.op {
+    #fixedSimdBinOp(fmt, op, ovf) -> if fixed_format_storage(fmt) != #i32 {
+      #err(#executionMismatch("FixedSimdBinOp kernel storage is i16, not i32"))
+    } else { eval_fixed_i32_ref(fmt, op, ovf, a, b, out) },
+    _ -> #err(#executionMismatch("kernel is not a FixedSimdBinOp kernel")),
+  }
+}

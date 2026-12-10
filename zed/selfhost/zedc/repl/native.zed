@@ -1,0 +1,190 @@
+//! Checked REPL native evaluation results, leak assertions, and runtime failure atom classification.
+//!
+//! Mirrors: crates/zedc/src/repl/native.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.model.{diag_error};
+
+import diag.render_text.{render_plain};
+
+import span.source.{SourceMap};
+
+import span.types.{Span};
+
+/// Evaluated native result returned by `repl::native::call`.
+///
+/// Mirrors `NativeValue`.
+///
+/// ## Fields
+/// - [text]: Formatted surface string of the returned value.
+/// - [boolean]: Optional boolean truth value when the result is a `bool`.
+/// - [failure]: `true` when the result is a runtime failure atom.
+struct NativeValue { text: Utf8String, boolean: bool | #none, failure: bool }
+
+/// Compact table of all 23 runtime failure atom IDs matching `zed_codegen::AtomTable`.
+///
+/// ## Fields
+/// - [div_by_zero]: `#divByZero` atom ID.
+/// - [int_overflow]: `#intOverflow` atom ID.
+/// - [out_of_bounds]: `#outOfBounds` atom ID.
+/// - [invalid]: `#invalid` atom ID.
+/// - [stack_overflow]: `#stackOverflow` atom ID.
+/// - [type_mismatch]: `#typeMismatch` atom ID.
+/// - [arity_mismatch]: `#arityMismatch` atom ID.
+/// - [alloc_failed]: `#allocFailed` atom ID.
+/// - [errs]: `#errs` atom ID.
+/// - [invalid_utf8]: `#invalidUtf8` atom ID.
+/// - [timeout]: `#timeout` atom ID.
+/// - [permission_denied]: `#permissionDenied` atom ID.
+/// - [io_error]: `#ioError` atom ID.
+/// - [replay_mismatch]: `#replayMismatch` atom ID.
+/// - [not_found]: `#notFound` atom ID.
+/// - [empty]: `#empty` atom ID.
+/// - [collision]: `#collision` atom ID.
+/// - [boundary]: `#boundary` atom ID.
+/// - [assert_empty]: `#assertEmpty` atom ID.
+/// - [invalid_limit]: `#invalidLimit` atom ID.
+/// - [fuel_exhausted]: `#fuelExhausted` atom ID.
+/// - [bad_encoding]: `#badEncoding` atom ID.
+/// - [not_finite]: `#notFinite` atom ID.
+struct RuntimeFailureAtoms {
+  div_by_zero: int,
+  int_overflow: int,
+  out_of_bounds: int,
+  invalid: int,
+  stack_overflow: int,
+  type_mismatch: int,
+  arity_mismatch: int,
+  alloc_failed: int,
+  errs: int,
+  invalid_utf8: int,
+  timeout: int,
+  permission_denied: int,
+  io_error: int,
+  replay_mismatch: int,
+  not_found: int,
+  empty: int,
+  collision: int,
+  boundary: int,
+  assert_empty: int,
+  invalid_limit: int,
+  fuel_exhausted: int,
+  bad_encoding: int,
+  not_finite: int,
+}
+
+/// Returns `true` iff atom ID [id] matches any of the 23 runtime failure atoms in [a].
+///
+/// Mirrors `native::is_runtime_failure` 1-to-1.
+///
+/// ## Params
+/// - [a]: Table of runtime failure atom IDs.
+/// - [id]: Observed atom ID.
+///
+/// ## Returns
+/// `true` when [id] is a runtime failure atom.
+is_runtime_failure_atom(a: RuntimeFailureAtoms, id: int) -> bool {
+  g1 = id == a.div_by_zero
+    || id == a.int_overflow
+    || id == a.out_of_bounds
+    || id == a.invalid
+    || id == a.stack_overflow
+    || id == a.type_mismatch
+    || id == a.arity_mismatch
+    || id == a.alloc_failed;
+  g2 = id == a.errs
+    || id == a.invalid_utf8
+    || id == a.timeout
+    || id == a.permission_denied
+    || id == a.io_error
+    || id == a.replay_mismatch
+    || id == a.not_found
+    || id == a.empty;
+  g3 = id == a.collision
+    || id == a.boundary
+    || id == a.assert_empty
+    || id == a.invalid_limit
+    || id == a.fuel_exhausted
+    || id == a.bad_encoding
+    || id == a.not_finite;
+  g1 || g2 || g3
+}
+
+/// Returns `true` iff atom name [name] (without leading `#`) is one of the 23 runtime failure atoms.
+///
+/// ## Params
+/// - [name]: Atom name string.
+///
+/// ## Returns
+/// `true` for any canonical runtime failure atom.
+is_runtime_failure_name(name: Utf8String) -> bool = match name {
+  "divByZero" -> true,
+  "intOverflow" -> true,
+  "outOfBounds" -> true,
+  "invalid" -> true,
+  "stackOverflow" -> true,
+  "typeMismatch" -> true,
+  "arityMismatch" -> true,
+  "allocFailed" -> true,
+  "errs" -> true,
+  "invalidUtf8" -> true,
+  "timeout" -> true,
+  "permissionDenied" -> true,
+  "ioError" -> true,
+  "replayMismatch" -> true,
+  "notFound" -> true,
+  "empty" -> true,
+  "collision" -> true,
+  "boundary" -> true,
+  "assertEmpty" -> true,
+  "invalidLimit" -> true,
+  "fuelExhausted" -> true,
+  "badEncoding" -> true,
+  "notFinite" -> true,
+  _ -> false,
+};
+
+/// Enforces `live_objects == 0` after a native call, mirroring `native::check_heap`.
+///
+/// ## Params
+/// - [live_objects]: Remaining live Perceus heap object count.
+///
+/// ## Returns
+/// `#ok` when zero, else `#err("JIT evaluation leaked heap objects")`.
+check_heap_zero(live_objects: int) -> #ok | #err(Utf8String) {
+  if live_objects == 0 then #ok else #err("JIT evaluation leaked heap objects")
+}
+
+/// Formats a runtime failure message as a plain-text `E_REPL_RUNTIME` diagnostic.
+///
+/// Mirrors `native::evaluate` error formatting.
+///
+/// ## Params
+/// - [span]: Failing query expression span.
+/// - [failure]: Failure text or atom surface spelling.
+/// - [sources]: Session [SourceMap].
+///
+/// ## Returns
+/// Rendered plain-text diagnostic string.
+format_repl_runtime_error(span: Span, failure: Utf8String, sources: SourceMap) -> Utf8String {
+  diag = diag_error("E_REPL_RUNTIME", span, failure);
+  render_plain(diag, sources)
+}
+
+/// Converts a native evaluation result into either `#ok(surface_text)` or an `E_REPL_RUNTIME` diagnostic.
+///
+/// Mirrors `native::evaluate`.
+///
+/// ## Params
+/// - [val_res]: Native call outcome.
+/// - [span]: Source span of the evaluated expression.
+/// - [sources]: Session [SourceMap].
+///
+/// ## Returns
+/// `#ok(text)` on non-failure value, else `#err(rendered_diag)`.
+evaluate_native_result(val_res: #ok(NativeValue) | #err(Utf8String), span: Span, sources: SourceMap) -> #ok(
+  Utf8String,
+)
+  | #err(Utf8String) = match val_res {
+  #ok(nv) -> if nv.failure then #err(format_repl_runtime_error(span, nv.text, sources)) else #ok(nv.text),
+  #err(msg) -> #err(format_repl_runtime_error(span, msg, sources)),
+};

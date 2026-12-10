@@ -1,0 +1,254 @@
+//! Flat spanning-forest proof edge log for e-graph merge-explanation extraction.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/proof.rs in pure `SyntaxMode::DotAssign` Zed. Every non-trivial union
+//! appends one [ProofEdge] and two intrusive half-edges in strictly $O(1)$ amortized time. Because edges are
+//! only added between distinct classes, connected components equal e-classes and every intra-class node pair
+//! has a unique simple explanation path extracted strictly iteratively via BFS with zero recursion.
+//!
+//! Invariants: edges are added only between distinct classes, so the log is a spanning forest and any two
+//! connected nodes have exactly one simple path; edge ids are assigned in insertion order; each edge has
+//! exactly two half-edges. Complexity: $O(1)$ amortized per merge; $O(V)$ per path extraction.
+
+import ds.id.{set_int};
+
+import opt.egraph.analysis.{MergeReason, mr_congruence};
+
+import zir.arr.{get_int};
+
+/// Sentinel indicating the end of an intrusive adjacency half-edge list (`-1`).
+no_half_edge() -> int = -1;
+
+/// One undirected merge justification edge connecting two witness e-nodes.
+///
+/// ## Fields
+/// - [id]: dense index of this proof edge.
+/// - [lhs]: left-hand witness `ENodeId` in [lhs_class] at merge time.
+/// - [rhs]: right-hand witness `ENodeId` in [rhs_class] at merge time.
+/// - [lhs_class]: left-hand canonical `EClassId` immediately prior to merge.
+/// - [rhs_class]: right-hand canonical `EClassId` immediately prior to merge.
+/// - [reason]: justification provenance (`MergeReason`).
+struct ProofEdge { id: int, lhs: int, rhs: int, lhs_class: int, rhs_class: int, reason: MergeReason }
+
+/// Returns an empty sentinel [ProofEdge] for typed array-indexing fallbacks.
+proof_edge_empty() -> ProofEdge = ProofEdge(
+  id: -1,
+  lhs: 0,
+  rhs: 0,
+  lhs_class: 0,
+  rhs_class: 0,
+  reason: mr_congruence(),
+);
+
+/// One oriented step along a proof-forest equivalence path from `src` to `dst`.
+///
+/// ## Fields
+/// - [edge_id]: underlying [ProofEdge] index traversed by this step.
+/// - [forward]: `true` for `edge.lhs -> edge.rhs`; `false` for `edge.rhs -> edge.lhs`.
+struct ProofStep { edge_id: int, forward: bool }
+
+/// Returns an empty sentinel [ProofStep] for typed array-indexing fallbacks.
+proof_step_empty() -> ProofStep = ProofStep(edge_id: -1, forward: true);
+
+/// Intrusive directed half-edge entry inside [ProofForest].
+///
+/// ## Fields
+/// - [to]: destination `ENodeId`.
+/// - [edge_id]: owning undirected [ProofEdge] index.
+/// - [forward]: traversal direction relative to the underlying [ProofEdge].
+/// - [next]: next half-edge index in the source node's adjacency chain (or `-1`).
+struct HalfEdge { to: int, edge_id: int, forward: bool, next: int }
+
+/// Returns an empty sentinel [HalfEdge] for typed array-indexing fallbacks.
+local half_edge_empty() -> HalfEdge = HalfEdge(to: 0, edge_id: -1, forward: true, next: -1);
+
+/// Flat intrusive-adjacency spanning forest recording every e-graph merge edge.
+///
+/// ## Fields
+/// - [adj_head]: head half-edge index per `ENodeId` (`-1` for isolated vertices).
+/// - [half_edges]: intrusive half-edge arena (two per recorded merge edge).
+/// - [edges]: chronological list of undirected [ProofEdge]s.
+struct ProofForest { adj_head: [int], half_edges: [HalfEdge], edges: [ProofEdge] }
+
+/// Creates an empty [ProofForest].
+pf_new() -> ProofForest = ProofForest(adj_head: [], half_edges: [], edges: []);
+
+/// Registers a newly interned `ENodeId` as an isolated singleton vertex in $O(1)$ time.
+///
+/// ## Params
+/// - [pf]: existing [ProofForest].
+///
+/// ## Returns
+/// Updated [ProofForest] with one new adjacency head initialized to `-1`.
+pf_add_node(pf: ProofForest) -> ProofForest {
+  ah = pf.adj_head;
+  he = pf.half_edges;
+  ed = pf.edges;
+  ProofForest(adj_head: ah.push(-1), half_edges: he, edges: ed)
+}
+
+/// Prepends one directed [HalfEdge] onto vertex [from]'s intrusive adjacency list in $O(1)$ time.
+///
+/// ## Params
+/// - [pf]: active [ProofForest].
+/// - [from]: source `ENodeId`.
+/// - [to]: destination `ENodeId`.
+/// - [edge_id]: owning [ProofEdge] index.
+/// - [forward]: direction flag.
+///
+/// ## Returns
+/// Updated [ProofForest].
+local pf_push_half_edge(pf: ProofForest, from: int, to: int, edge_id: int, forward: bool) -> ProofForest {
+  ah = pf.adj_head;
+  he_arr = pf.half_edges;
+  ed = pf.edges;
+  idx = he_arr.len;
+  head = get_int(ah, from, -1);
+  he = HalfEdge(to:, edge_id:, forward:, next: head);
+  ProofForest(adj_head: set_int(ah, from, idx), half_edges: he_arr.push(he), edges: ed)
+}
+
+/// Records one undirected merge edge linking [lhs] and [rhs] in $O(1)$ amortized time.
+///
+/// ## Params
+/// - [pf]: active [ProofForest].
+/// - [lhs]: left witness `ENodeId`.
+/// - [rhs]: right witness `ENodeId`.
+/// - [lhs_class]: left canonical `EClassId` before merge.
+/// - [rhs_class]: right canonical `EClassId` before merge.
+/// - [reason]: merge provenance (`MergeReason`).
+///
+/// ## Returns
+/// Tuple `(updated_forest, edge_id)`.
+pf_record_merge(pf: ProofForest, lhs: int, rhs: int, lhs_class: int, rhs_class: int, reason: MergeReason) -> (
+  ProofForest,
+  int,
+) {
+  ah = pf.adj_head;
+  he = pf.half_edges;
+  ed = pf.edges;
+  id = ed.len;
+  edge = ProofEdge(id:, lhs:, rhs:, lhs_class:, rhs_class:, reason:);
+  pf1 = ProofForest(adj_head: ah, half_edges: he, edges: ed.push(edge));
+  // Insert both forward (`lhs -> rhs`) and backward (`rhs -> lhs`) half-edges.
+  pf2 = pf_push_half_edge(pf1, lhs, rhs, id, true);
+  pf3 = pf_push_half_edge(pf2, rhs, lhs, id, false);
+  (pf3, id)
+}
+
+/// Returns all recorded [ProofEdge]s in chronological insertion order.
+///
+/// ## Params
+/// - [pf]: target [ProofForest].
+///
+/// ## Returns
+/// Edge array.
+pf_edges(pf: ProofForest) -> [ProofEdge] = pf.edges;
+
+/// Looks up [ProofEdge] by index [id], returning `(found, edge)`.
+///
+/// ## Params
+/// - [pf]: target [ProofForest].
+/// - [id]: proof edge index.
+///
+/// ## Returns
+/// Tuple `(true, edge)` when in bounds, else `(false, proof_edge_empty())`.
+pf_edge(pf: ProofForest, id: int) -> (bool, ProofEdge) {
+  if id >= 0 && id < pf.edges.len { (true, pf.edges[id] else #outOfBounds -> proof_edge_empty()) } else {
+    (false, proof_edge_empty())
+  }
+}
+
+/// Reverses a [ProofStep] array iteratively in $O(n)$ time.
+///
+/// ## Params
+/// - [steps]: path steps collected from destination back to source.
+///
+/// ## Returns
+/// Path steps ordered from source to destination.
+local reverse_steps(steps: [ProofStep]) -> [ProofStep] {
+  n = steps.len;
+  loop i {
+    initial .out: [ProofStep] = [];
+    while i < n;
+    st = steps[n - 1 - i] else #outOfBounds -> proof_step_empty();
+    out' = out.push(st);
+  }.out
+}
+
+/// Extracts the unique simple path of oriented [ProofStep]s from [src] to [dst] via iterative BFS.
+///
+/// Visits only vertices in [src]'s connected component using a `int ->? int` parent map so queries take
+/// $O(|\text{component}|)$ time without allocating per-graph arrays.
+///
+/// ## Params
+/// - [pf]: spanning [ProofForest].
+/// - [src]: starting `ENodeId`.
+/// - [dst]: target `ENodeId`.
+///
+/// ## Returns
+/// Tuple `(true, path)` when connected, else `(false, [])`.
+pf_explain_path(pf: ProofForest, src: int, dst: int) -> (bool, [ProofStep]) {
+  if src == dst { (true, []) } else {
+    // Iterative BFS with `pmap: node -> slot_idx` indexing `prev_nodes` and `prev_steps`.
+    bfs = loop {
+      initial queue = [src];
+      initial head = 0;
+      initial .pmap: int ->? int = Map();
+      initial .prev_nodes: [int] = [];
+      initial .prev_steps: [ProofStep] = [];
+      initial .found = false;
+      while head < queue.len && !found;
+      cur = get_int(queue, head, src);
+      // Scan all half-edges incident to `cur`.
+      scan = loop {
+        initial e_idx = get_int(pf.adj_head, cur, -1);
+        initial .q = queue;
+        initial .pm = pmap;
+        initial .pn = prev_nodes;
+        initial .ps = prev_steps;
+        initial .hit = false;
+        while e_idx != -1 && !hit;
+        he = pf.half_edges[e_idx] else #outOfBounds -> half_edge_empty();
+        e_idx' = he.next;
+        seen = match pm.get(he.to) { #notFound -> false, v -> v >= 0 };
+        if he.to != src && !seen {
+          slot = pn.len;
+          st = ProofStep(edge_id: he.edge_id, forward: he.forward);
+          pm' = pm.set(he.to, slot);
+          pn' = pn.push(cur);
+          ps' = ps.push(st);
+          if he.to == dst {
+            hit' = true;
+          } else {
+            q' = q.push(he.to);
+          };
+        };
+      };
+      queue' = scan.q;
+      pmap' = scan.pm;
+      prev_nodes' = scan.pn;
+      prev_steps' = scan.ps;
+      found' = scan.hit;
+      head' = head + 1;
+    };
+    if !bfs.found { (false, []) } else {
+      // Walk parent pointers backward from `dst` to `src`, then reverse into forward order.
+      rev = loop {
+        initial cur = dst;
+        initial .acc: [ProofStep] = [];
+        initial done = false;
+        while cur != src && !done;
+        slot = bfs.pmap.get(cur) else #notFound -> -1;
+        if slot < 0 {
+          done' = true;
+        } else {
+          st = bfs.prev_steps[slot] else #outOfBounds -> proof_step_empty();
+          prev = get_int(bfs.prev_nodes, slot, src);
+          acc' = acc.push(st);
+          cur' = prev;
+        };
+      }.acc;
+      (true, reverse_steps(rev))
+    }
+  }
+}

@@ -1,0 +1,140 @@
+//! Strictly iterative authority-constrained min-cut auto-RPC keypath cut solver.
+//!
+//! Mirrors: crates/zed-opt/src/rpc_cut.rs (`design/05-04 §4.6`, `design/05-05 §6.3`) in pure
+//! `SyntaxMode::DotAssign` Zed, exposing unified entry points over `opt.rpc_cut.model`, `opt.rpc_cut.dinic`,
+//! `opt.rpc_cut.solver`, `opt.rpc_cut.verify`, and `opt.rpc_cut.zir_bridge`.
+//!
+//! ## Invariants
+//! - Partitions Client/Server authority domains via exact iterative Dinic `s-t` min-cut.
+//! - Fails closed whenever `#secret`, linear capabilities, or non-serializable edges would cross.
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import opt.rpc_cut.model.{
+  CutEdge,
+  RpcCutError,
+  RpcCutPlan,
+  RpcGraph,
+  hash_cut_plan,
+  hash_handshake,
+  max_rpc_edges,
+  max_wire_cost,
+  rpc_cut_plan_domain,
+  rpc_graph_new,
+  rpc_handshake_domain,
+};
+
+import opt.rpc_cut.solver.{solve_rpc_cut};
+
+import opt.rpc_cut.verify.{check_contract_handshake, verify_rpc_cut};
+
+import opt.rpc_cut.zir_bridge.{build_rpc_graph_from_zir};
+
+import zir.ir.{ZirModule};
+
+/// Returns the canonical BLAKE3 domain tag for RPC handshake digests.
+///
+/// ## Returns
+/// `"zed.opt.rpc_contract_handshake.v1"`.
+rpc_handshake_tag() -> Utf8String = rpc_handshake_domain();
+
+/// Returns the canonical BLAKE3 domain tag for RPC cut plan digests.
+///
+/// ## Returns
+/// `"zed.opt.rpc_cut_plan.v1"`.
+rpc_plan_tag() -> Utf8String = rpc_cut_plan_domain();
+
+/// Returns maximum finite wire cost per edge (`1 << 30`).
+///
+/// ## Returns
+/// `1073741824`.
+rpc_max_wire_cost() -> int = max_wire_cost();
+
+/// Returns maximum accepted graph edge count (`1_000_000`).
+///
+/// ## Returns
+/// `1000000`.
+rpc_max_edges() -> int = max_rpc_edges();
+
+/// Creates a new empty `RpcGraph`.
+///
+/// ## Returns
+/// Empty `RpcGraph`.
+rpc_new_graph() -> RpcGraph = rpc_graph_new();
+
+/// Computes canonical `#contractMismatch` handshake digest over [cut_edges].
+///
+/// ## Params
+/// - [cut_edges]: Canonically sorted `CutEdge` array.
+///
+/// ## Returns
+/// 32-byte `Digest`.
+rpc_hash_handshake(cut_edges: [CutEdge]) -> Digest = hash_handshake(cut_edges);
+
+/// Computes canonical framed BLAKE3 digest over [plan].
+///
+/// ## Params
+/// - [plan]: `RpcCutPlan` to hash.
+///
+/// ## Returns
+/// 32-byte `Digest`.
+rpc_hash_plan(plan: RpcCutPlan) -> Digest = hash_cut_plan(plan);
+
+/// Solves exact minimum-wire-cost Client/Server RPC keypath cut over [graph].
+///
+/// ## Params
+/// - [graph]: Candidate `RpcGraph`.
+///
+/// ## Returns
+/// Certified `RpcCutPlan` or fail-closed `RpcCutError`.
+rpc_solve(graph: RpcGraph) -> RpcCutPlan | RpcCutError = solve_rpc_cut(graph);
+
+/// Independently verifies every authority, hard-constraint, cut-cost, and digest invariant on [plan].
+///
+/// ## Params
+/// - [graph]: Source `RpcGraph`.
+/// - [plan]: Candidate `RpcCutPlan`.
+///
+/// ## Returns
+/// `#ok` iff valid, else `RpcCutError`.
+rpc_verify(graph: RpcGraph, plan: RpcCutPlan) -> #ok | RpcCutError = verify_rpc_cut(graph, plan);
+
+/// Validates a Client/Server boundary schema handshake digest pair.
+///
+/// ## Params
+/// - [client]: Client-side handshake `Digest`.
+/// - [server]: Server-side handshake `Digest`.
+///
+/// ## Returns
+/// `#ok` on match or `#contractMismatch`.
+rpc_check_handshake(client: Digest, server: Digest) -> #ok | RpcCutError = check_contract_handshake(
+  client,
+  server,
+);
+
+/// Builds an `RpcGraph` from [module], authority pin sets, and `#secret` markers.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [client_pins]: Client-pinned `ValueId` set.
+/// - [server_pins]: Server-pinned `ValueId` set.
+/// - [secret_values]: Secret-tainted `ValueId` set.
+///
+/// ## Returns
+/// Populated `RpcGraph` or `RpcCutError`.
+rpc_from_zir(
+  module: ZirModule,
+  interner: StringInterner,
+  client_pins: Map(int, bool),
+  server_pins: Map(int, bool),
+  secret_values: Map(int, bool),
+) -> RpcGraph | RpcCutError = build_rpc_graph_from_zir(
+  module,
+  interner,
+  client_pins,
+  server_pins,
+  secret_values,
+);

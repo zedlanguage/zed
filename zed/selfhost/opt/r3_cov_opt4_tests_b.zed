@@ -1,0 +1,409 @@
+//! Builder helpers and fusion/aliasing fixtures for `opt.r3_cov_opt4_tests`.
+//!
+//! Mirrors: crates/zed-opt/src/r3_cov_opt4_tests.rs
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import opt.laws.{apply_law};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span, span_synthetic};
+
+import verify.cert.{AlgebraLawId};
+
+import zir.arr.{get_int};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{
+  builder_emit_const,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_lambda,
+  builder_emit_load_param,
+  builder_emit_port_call,
+  builder_emit_prim,
+  builder_emit_theta,
+};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{Node, RegionKind, ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, OptRegionId, PortOp, PrimOp, id_span_new};
+
+import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
+
+/// Module builder wrapper tracking whether every builder call succeeded.
+///
+/// ## Fields
+/// - [b]: Underlying `ModuleBuilder`.
+/// - [ok]: `true` while no builder operation has returned `#err(_)`.
+struct Opt4Build { b: ModuleBuilder, ok: bool }
+
+/// Creates an empty [Opt4Build] with `ok = true`.
+tb_new() -> Opt4Build = Opt4Build(b: builder_new(), ok: true);
+
+/// Extracts the completed `ZirModule` from [t].
+tb_finish(t: Opt4Build) -> ZirModule = builder_finish(t.b);
+
+/// Sets the designated entry function of [t] to [fid].
+tb_entry(t: Opt4Build, fid: FuncId) -> Opt4Build = t with { b = builder_set_entry(t.b, fid) };
+
+/// Returns the synthetic `Span` used by test builders.
+sp() -> Span = span_synthetic();
+
+/// Returns `EdgeFact` typed as `#int`.
+f_int() -> EdgeFact = edge_fact_typed(#int);
+
+/// Returns `EdgeFact` typed as `#bool`.
+f_bool() -> EdgeFact = edge_fact_typed(#bool);
+
+/// Returns `EdgeFact` typed as `#array(#int)`.
+f_arr_int() -> EdgeFact = edge_fact_typed(#array(#int));
+
+/// Returns `EdgeFact` typed as `#map(#int, #int)`.
+f_map_int() -> EdgeFact = edge_fact_typed(#map(#int, #int));
+
+/// Returns `EdgeFact` typed as `#range(#int)`.
+f_range_int() -> EdgeFact = edge_fact_typed(#range(#int));
+
+/// Converts an array of `EdgeFact`s into unnamed `ParamSpec` descriptors.
+local facts_to_specs(facts: [EdgeFact]) = loop i {
+  initial .acc = [];
+  while i < facts.len;
+  acc' = acc.push(param_spec_new(facts[i] else #outOfBounds -> edge_fact_unknown()));
+}.acc;
+
+/// Begins a top-level function on [t] with parameter [facts].
+tb_func(t: Opt4Build, name: SymId, facts: [EdgeFact], exported: bool) -> (
+  Opt4Build,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match builder_begin_function(t.b, name, facts_to_specs(facts), exported, sp()) {
+  #err(_) -> (t with { ok = false }, 0, 0, []),
+  (b1, fid, rid, ps) -> (t with { b = b1 }, fid, rid, ps),
+};
+
+/// Creates a child region of [kind] with parameter [facts].
+tb_region(t: Opt4Build, kind: RegionKind, facts: [EdgeFact]) -> (
+  Opt4Build,
+  RegionId,
+  [ValueId],
+) = match builder_create_region(t.b, kind, facts_to_specs(facts)) {
+  #err(_) -> (t with { ok = false }, 0, []),
+  (b1, rid, ps) -> (t with { b = b1 }, rid, ps),
+};
+
+/// Sets the exit result values of [rid] on [t].
+tb_results(t: Opt4Build, rid: RegionId, res: [ValueId]) -> Opt4Build = match builder_set_region_results(
+  t.b,
+  rid,
+  res,
+) {
+  #err(_) -> t with { ok = false },
+  b1 -> t with { b = b1 },
+};
+
+/// Emits a constant literal node into [rid].
+tb_const(t: Opt4Build, rid: RegionId, val: ConstVal, fact: EdgeFact) -> (
+  Opt4Build,
+  NodeId,
+  ValueId,
+) = match builder_emit_const(t.b, rid, val, fact, sp()) {
+  #err(_) -> (t with { ok = false }, 0, 0),
+  (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
+};
+
+/// Emits a primitive operation node into [rid].
+tb_prim(t: Opt4Build, rid: RegionId, op: PrimOp, ins: [ValueId], fact: EdgeFact) -> (
+  Opt4Build,
+  NodeId,
+  ValueId,
+) = match builder_emit_prim(t.b, rid, op, ins, fact, sp()) {
+  #err(_) -> (t with { ok = false }, 0, 0),
+  (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
+};
+
+/// Emits a `#lambda` closure node into [rid].
+tb_lambda(t: Opt4Build, rid: RegionId, body: RegionId, pc: int, rc: int, caps: [ValueId], fact: EdgeFact) -> (
+  Opt4Build,
+  NodeId,
+  ValueId,
+) = match builder_emit_lambda(t.b, rid, body, pc, rc, caps, fact, sp()) {
+  #err(_) -> (t with { ok = false }, 0, 0),
+  (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
+};
+
+/// Emits a `#theta` loop node into [rid].
+tb_theta(t: Opt4Build, rid: RegionId, body: RegionId, carried: [ValueId], out_facts: [EdgeFact]) -> (
+  Opt4Build,
+  NodeId,
+  [ValueId],
+) = match builder_emit_theta(t.b, rid, body, carried, out_facts, sp()) {
+  #err(_) -> (t with { ok = false }, 0, []),
+  (b1, nid, outs) -> (t with { b = b1 }, nid, outs),
+};
+
+/// Emits a `#gamma` multi-way branch node into [rid].
+tb_gamma(
+  t: Opt4Build,
+  rid: RegionId,
+  pred: ValueId,
+  fwd: [ValueId],
+  brs: [RegionId],
+  out_facts: [EdgeFact],
+) -> (Opt4Build, NodeId, [ValueId]) = match builder_emit_gamma(t.b, rid, pred, fwd, brs, out_facts, sp()) {
+  #err(_) -> (t with { ok = false }, 0, []),
+  (b1, nid, outs) -> (t with { b = b1 }, nid, outs),
+};
+
+/// Emits an `#elseHandle` node into [rid].
+tb_else_handle(
+  t: Opt4Build,
+  rid: RegionId,
+  body: RegionId,
+  arms: [ElseArm],
+  def_arm: OptRegionId,
+  ins: [ValueId],
+  out_facts: [EdgeFact],
+) -> (Opt4Build, NodeId, [ValueId]) = match builder_emit_else_handle(
+  t.b,
+  rid,
+  body,
+  arms,
+  def_arm,
+  ins,
+  out_facts,
+  sp(),
+) {
+  #err(_) -> (t with { ok = false }, 0, []),
+  (b1, nid, outs) -> (t with { b = b1 }, nid, outs),
+};
+
+/// Emits a `#portCall` node into [rid].
+tb_port_call(t: Opt4Build, rid: RegionId, port: SymId, op: PortOp, ins: [ValueId], out_facts: [EdgeFact]) -> (
+  Opt4Build,
+  NodeId,
+  [ValueId],
+) = match builder_emit_port_call(t.b, rid, port, op, ins, out_facts, sp()) {
+  #err(_) -> (t with { ok = false }, 0, []),
+  (b1, nid, outs) -> (t with { b = b1 }, nid, outs),
+};
+
+/// Emits an explicit `#loadParam` node into [rid].
+tb_load_param(t: Opt4Build, rid: RegionId, idx: int, fact: EdgeFact) -> (
+  Opt4Build,
+  NodeId,
+  ValueId,
+) = match builder_emit_load_param(t.b, rid, idx, fact, sp()) {
+  #err(_) -> (t with { ok = false }, 0, 0),
+  (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
+};
+
+/// Replaces node [nid]'s input span length with [len] in [m].
+mod_set_node_in_len(m: ZirModule, nid: NodeId, len: int) -> ZirModule = if nid < 0 || nid >= m.nodes.len {
+  m
+} else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  empty_n: [Node] = [];
+  sp_in = id_span_new(nd.inputs.start, len);
+  m with { nodes = m.nodes.set(nid, nd with { inputs = sp_in }) else #outOfBounds -> empty_n }
+};
+
+/// Replaces slot [pos] of `m.region_pool` with [rid].
+mod_set_region_pool(m: ZirModule, pos: int, rid: RegionId) -> ZirModule = if pos < 0
+  || pos >= m.region_pool.len { m } else {
+  empty_r: [RegionId] = [];
+  m with { region_pool = m.region_pool.set(pos, rid) else #outOfBounds -> empty_r }
+};
+
+/// Returns `1 << bit` when [passed] is `true` and [bit] is non-negative, else `0`.
+bit_if(passed: bool, bit: int) -> int = if passed && bit >= 0 then shl(1, bit) else 0;
+
+/// Returns `true` iff SSA value [vid] in [m] carries `#shared` alias classification.
+alias_is_shared(m: ZirModule, vid: ValueId) -> bool = match zir_edge_fact(m, vid) {
+  #some(ef) -> ef.alias is #shared,
+  #none -> false,
+};
+
+/// Returns `true` iff SSA value [vid] in [m] carries `#unique` alias classification.
+alias_is_unique(m: ZirModule, vid: ValueId) -> bool = match zir_edge_fact(m, vid) {
+  #some(ef) -> ef.alias is #unique,
+  #none -> false,
+};
+
+/// Runs `apply_law` and returns `cert.steps.len`, or `-1` on `OptError`.
+apply_law_steps(
+  m: ZirModule,
+  interner: StringInterner,
+  law_id: AlgebraLawId,
+  cfg: LawConfig,
+) -> int = match apply_law(m, interner, law_id, cfg) {
+  #invalidZir(_) -> -1,
+  #invalidCert(_) -> -1,
+  res -> res.cert.steps.len,
+};
+
+/// Fixture for `acc_used_only_at_sites` covering `LoadParam(1)` and `ElseHandle` forwarding.
+///
+/// ## Fields
+/// - [m]: Built `ZirModule`.
+/// - [ok]: `true` iff all builder operations succeeded.
+/// - [tb]: `ThetaBody` `RegionId`.
+/// - [acc_param]: Accumulator parameter `ValueId` (`tp[1]`).
+/// - [push_n]: `#arrayPush` `NodeId` inside `ElseBody`.
+/// - [eh_n]: `#elseHandle` `NodeId` forwarding `lp_acc`.
+struct AccSitesFixture { m: ZirModule, ok: bool, tb: int, acc_param: int, push_n: int, eh_n: int }
+
+/// Builds the `acc_used_only_at_sites` fixture mirroring `r3_cov_opt4_tests.rs` lines 52-93.
+build_acc_sites_fixture() -> AccSitesFixture {
+  (i1, f) = interner_intern(interner_new(), "opt4_fuse");
+  (_, boom) = interner_intern(i1, "boom");
+  (t1, fid, rid, ps) = tb_func(tb_new(), f, [f_arr_int()], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, c0) = tb_const(t2, rid, #int(0), f_int());
+  (t4, tb, tp) = tb_region(t3, #thetaBody, [f_int(), f_arr_int()]);
+  tp0 = get_int(tp, 0, 0);
+  tp1 = get_int(tp, 1, 0);
+  (t5, _, lp_acc) = tb_load_param(t4, tb, 1, f_arr_int());
+  (t6, eb, _ep) = tb_region(t5, #elseBody, [f_arr_int()]);
+  (t7, _, lp_eb) = tb_load_param(t6, eb, 0, f_arr_int());
+  (t8, push_n, pv) = tb_prim(t7, eb, #arrayPush, [lp_eb, tp0], f_arr_int());
+  t9 = tb_results(t8, eb, [pv]);
+  (t10, ha, hp) = tb_region(t9, #elseHandler, [f_int(), f_arr_int()]);
+  t11 = tb_results(t10, ha, [get_int(hp, 1, 0)]);
+  arms = [ElseArm(atom: boom, handler: ha)];
+  (t12, eh_n, eh_v) = tb_else_handle(t11, tb, eb, arms, #none, [lp_acc], [f_arr_int()]);
+  (t13, _, fls) = tb_const(t12, tb, #bool(false), f_bool());
+  t14 = tb_results(t13, tb, [fls, tp0, get_int(eh_v, 0, 0)]);
+  (t15, _, th) = tb_theta(t14, rid, tb, [c0, get_int(ps, 0, 0)], [f_int(), f_arr_int()]);
+  t16 = tb_results(t15, rid, [get_int(th, 1, 0)]);
+  AccSitesFixture(m: tb_finish(t16), ok: t16.ok, tb:, acc_param: tp1, push_n:, eh_n:)
+}
+
+/// Bundle of local unique-alias handles emitted inside the local-unique fixture.
+///
+/// ## Fields
+/// - [m]: Built `ZirModule` with keypath attached.
+/// - [ok]: `true` iff all builder operations succeeded.
+/// - [fid]: Top-level `FuncId`.
+/// - [c0]: Zero integer constant `ValueId`.
+/// - [cb]: Boolean `true` constant `ValueId`.
+/// - [ps_bfl]: `PrefixScan` `NodeId` with non-integer boolean flags.
+/// - [u_bor]: Borrowed-only unique array `ValueId`.
+/// - [u_kp]: Keypath-aliased unique array `ValueId`.
+/// - [u_th]: Theta-captured unique array `ValueId`.
+/// - [u_2g]: Cross-gamma-consumed unique array `ValueId`.
+struct LocalUniqueFixture {
+  m: ZirModule,
+  ok: bool,
+  fid: int,
+  c0: int,
+  cb: int,
+  ps_bfl: int,
+  u_bor: int,
+  u_kp: int,
+  u_th: int,
+  u_2g: int,
+}
+
+/// Emits one gamma-pair iteration (`gi == 0` or `gi == 1`) for [build_local_unique_fixture].
+local emit_unique_gamma_iter(
+  t0: Opt4Build,
+  rid: int,
+  cond: int,
+  c0: int,
+  u_2g: int,
+  u_nest: int,
+  u_same: int,
+  u_disj: int,
+  gi: int,
+) -> Opt4Build {
+  (t1, b0, _) = tb_region(t0, #gammaBranch, []);
+  (t2, _, p0) = tb_prim(t1, b0, #arrayPush, [u_2g, c0], f_arr_int());
+  t3 = if gi == 0 {
+    (ta, _, _) = tb_prim(t2, b0, #arrayPush, [u_same, c0], f_arr_int());
+    (tb, _, _) = tb_prim(ta, b0, #arrayPush, [u_same, c0], f_arr_int());
+    (tc, _, _) = tb_prim(tb, b0, #arrayPush, [u_disj, c0], f_arr_int());
+    tc
+  } else { t2 };
+  t4 = tb_results(t3, b0, [p0]);
+  (t5, b1, _) = tb_region(t4, #gammaBranch, []);
+  t6 = if gi == 0 {
+    (ta, _, _) = tb_prim(t5, b1, #arrayPush, [u_disj, c0], f_arr_int());
+    ta
+  } else { t5 };
+  (t7, nb0, _) = tb_region(t6, #gammaBranch, []);
+  (t8, _, np0) = tb_prim(t7, nb0, #arrayPush, [u_nest, c0], f_arr_int());
+  t9 = tb_results(t8, nb0, [np0]);
+  (t10, nb1, _) = tb_region(t9, #gammaBranch, []);
+  (t11, _, np1) = tb_prim(t10, nb1, #arrayPush, [u_nest, c0], f_arr_int());
+  t12 = tb_results(t11, nb1, [np1]);
+  (t13, _, ng) = tb_gamma(t12, b1, cond, [], [nb0, nb1], [f_arr_int()]);
+  t14 = tb_results(t13, b1, [get_int(ng, 0, 0)]);
+  (t15, _, _) = tb_gamma(t14, rid, cond, [], [b0, b1], [f_arr_int()]);
+  t15
+}
+
+/// Builds the local unique `ArrayMake` / `downgrade_shared_container_aliases` fixture.
+build_local_unique_fixture() -> LocalUniqueFixture {
+  (_, f) = interner_intern(interner_new(), "opt4_fuse");
+  uniq_arr = f_arr_int() with { alias = #unique };
+  (t1, fid, rid, ps) = tb_func(tb_new(), f, [f_bool()], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, c0) = tb_const(t2, rid, #int(0), f_int());
+  (t4, _, cb) = tb_const(t3, rid, #bool(true), f_bool());
+  (t5, _, u_bor) = tb_prim(t4, rid, #arrayMake, [c0], uniq_arr);
+  (t6, _, _) = tb_prim(t5, rid, #arrayLen, [u_bor], f_int());
+  (t7, _, u_kp) = tb_prim(t6, rid, #arrayMake, [c0], uniq_arr);
+  (t8, _, u_th) = tb_prim(t7, rid, #arrayMake, [c0], uniq_arr);
+  (t9, _, u_2g) = tb_prim(t8, rid, #arrayMake, [c0], uniq_arr);
+  (t10, _, u_nest) = tb_prim(t9, rid, #arrayMake, [c0], uniq_arr);
+  (t11, _, u_same) = tb_prim(t10, rid, #arrayMake, [c0], uniq_arr);
+  (t12, _, u_disj) = tb_prim(t11, rid, #arrayMake, [c0], uniq_arr);
+  (t13, _, u_r2) = tb_prim(t12, rid, #arrayMake, [c0], uniq_arr);
+  (t14, _, _) = tb_prim(t13, rid, #arrayPush, [u_r2, c0], f_arr_int());
+  (t15, _, _) = tb_prim(t14, rid, #arrayPush, [u_r2, c0], f_arr_int());
+  (t16, ps_bfl, _) = tb_prim(t15, rid, #prefixScan, [c0, cb, c0, c0], f_arr_int());
+  (t17, tb, tp) = tb_region(t16, #thetaBody, [f_int(), uniq_arr]);
+  tp0 = get_int(tp, 0, 0);
+  tp1 = get_int(tp, 1, 0);
+  (t18, _, _) = tb_prim(t17, tb, #arrayPush, [u_th, tp0], f_arr_int());
+  (t19, _, _) = tb_prim(t18, tb, #arrayPush, [u_th, tp0], f_arr_int());
+  (t20, _, _) = tb_prim(t19, tb, #arrayLen, [tp1], f_int());
+  (t21, _, tp_next) = tb_prim(t20, tb, #arrayPush, [tp1, tp0], f_arr_int());
+  (t22, _, fls) = tb_const(t21, tb, #bool(false), f_bool());
+  t23 = tb_results(t22, tb, [fls, tp0, tp_next]);
+  (t24, _, u_th_in) = tb_prim(t23, rid, #arrayMake, [c0], uniq_arr);
+  (t25, _, _) = tb_theta(t24, rid, tb, [c0, u_th_in], [f_int(), f_arr_int()]);
+  p0 = get_int(ps, 0, 0);
+  t26 = emit_unique_gamma_iter(t25, rid, p0, c0, u_2g, u_nest, u_same, u_disj, 0);
+  t27 = emit_unique_gamma_iter(t26, rid, p0, c0, u_2g, u_nest, u_same, u_disj, 1);
+  t28 = tb_results(t27, rid, [c0]);
+  kp = ValueKeyPath(
+    value: c0,
+    source: #some(u_kp),
+    transform: #preserve,
+    keypath: keypath_from_steps([#dynamicKey(u_kp)]),
+    origin: origin_new(#none, sp()),
+  );
+  m0 = tb_finish(t28);
+  m = m0 with { keypaths = m0.keypaths.push(kp) };
+  LocalUniqueFixture(m:, ok: t28.ok, fid:, c0:, cb:, ps_bfl:, u_bor:, u_kp:, u_th:, u_2g:)
+}

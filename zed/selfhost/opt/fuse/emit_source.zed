@@ -1,0 +1,294 @@
+//! Source collection iteration setup (`Array`, `Range`, `Map`) backing `opt.fuse.emit_common`.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/emit_common.rs (`SourceKind`, `SourceIter`, `source_kind_of`,
+//! `emit_source_setup`, `emit_map_source_setup`, `emit_source_elem`) so both `emit_source.zed` and
+//! `emit_common.zed` remain under 400 LOC.
+//!
+//! ## Invariants
+//! - [emit_source_setup] emits loop-invariant length and `MapKeys`/`MapValues` once before `anchor`.
+//! - [emit_source_elem] returns `(idx, elem)` for arrays, `(elem, elem)` for ranges, and `(k, v)` for maps.
+
+import opt.fuse.ir_util.{has_edge_fact, read_edge_fact};
+
+import opt.laws.index_batch.{RewriteBatch, batch_resolve};
+
+import opt.laws.index_emit.{batch_emit_prim};
+
+import span.types.{Span};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+/// Source collection kind recognized for Weld counted-loop iteration (`SourceKind`).
+///
+/// ## Variants
+/// - [#srcArray]: Dense indexed array (`ArrayLen` / `ArrayGet`).
+/// - [#srcRange]: Lazy integer range (`RangeLen` / `RangeGet`).
+/// - [#srcMap]: Persistent map lowered via `MapLen`, `MapKeys`, and `MapValues`.
+type SourceKind = #srcArray | #srcRange | #srcMap;
+
+/// Prepared iteration header over an `Array`, `Range`, or `Map` root source (`SourceIter`).
+///
+/// ## Fields
+/// - [src]: Resolved root collection `ValueId`.
+/// - [len_val]: Loop-invariant length `ValueId`.
+/// - [kind]: [SourceKind].
+/// - [keys_arr]: Materialized `MapKeys` array `ValueId` (`-1` for non-maps).
+/// - [vals_arr]: Materialized `MapValues` array `ValueId` (`-1` for non-maps).
+/// - [key_fact]: Static `EdgeFact` of logical iteration keys.
+/// - [elem_fact]: Static `EdgeFact` of iteration element values.
+struct SourceIter {
+  src: int,
+  len_val: int,
+  kind: SourceKind,
+  keys_arr: int,
+  vals_arr: int,
+  key_fact: EdgeFact,
+  elem_fact: EdgeFact,
+}
+
+/// Returns a default sentinel [SourceIter] for absent [SourceSetupOut] fallback.
+///
+/// ## Returns
+/// Default sentinel [SourceIter].
+empty_source_iter() -> SourceIter = SourceIter(
+  src: -1,
+  len_val: -1,
+  kind: #srcArray,
+  keys_arr: -1,
+  vals_arr: -1,
+  key_fact: edge_fact_unknown(),
+  elem_fact: edge_fact_unknown(),
+);
+
+/// Result of [source_kind_of].
+///
+/// ## Fields
+/// - [ok]: `true` when the source is an `Array`, `Range`, or `Map`.
+/// - [kind]: Matched [SourceKind] when [ok] is `true`.
+struct SourceKindOut { ok: bool, kind: SourceKind }
+
+/// Purely classifies [src] in [m] without emitting any IR nodes (`source_kind_of`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [src]: Candidate collection `ValueId`.
+///
+/// ## Returns
+/// [SourceKindOut] with `ok = true` iff [src] has `Array`, `Range`, or `Map` type.
+source_kind_of(m: ZirModule, src: int) -> SourceKindOut = if !has_edge_fact(m, src) {
+  SourceKindOut(ok: false, kind: #srcArray)
+} else {
+  match read_edge_fact(m, src).ty {
+    #array(_) -> SourceKindOut(ok: true, kind: #srcArray),
+    #range(_) -> SourceKindOut(ok: true, kind: #srcRange),
+    #map(_, _) -> SourceKindOut(ok: true, kind: #srcMap),
+    _ -> SourceKindOut(ok: false, kind: #srcArray),
+  }
+};
+
+/// Output returned by [emit_source_setup].
+///
+/// ## Fields
+/// - [ok]: `true` when the root source was classified and setup nodes were emitted.
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [iter]: Populated [SourceIter] when [ok] is `true`.
+struct SourceSetupOut { ok: bool, module: ZirModule, batch: RewriteBatch, iter: SourceIter }
+
+/// Emits `MapLen`, `MapKeys`, and `MapValues` once outside the fused loop for a `Map` source.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId`.
+/// - [src]: Resolved map `ValueId`.
+/// - [k_ty]: Static map key `ZirType`.
+/// - [v_ty]: Static map value `ZirType`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// Populated [SourceSetupOut] with `ok = true`.
+local emit_map_source_setup(
+  m: ZirModule,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  src: int,
+  k_ty: ZirType,
+  v_ty: ZirType,
+  span: Span,
+) -> SourceSetupOut {
+  (m1, b1, _, len_val) = batch_emit_prim(m, batch, rid, anchor, #mapLen, [src], edge_fact_typed(#int), span);
+  (m2, b2, _, keys_arr) = batch_emit_prim(
+    m1,
+    b1,
+    rid,
+    anchor,
+    #mapKeys,
+    [src],
+    edge_fact_typed(#array(k_ty)),
+    span,
+  );
+  (m3, b3, _, vals_arr) = batch_emit_prim(
+    m2,
+    b2,
+    rid,
+    anchor,
+    #mapValues,
+    [src],
+    edge_fact_typed(#array(v_ty)),
+    span,
+  );
+  iter = SourceIter(
+    src:,
+    len_val:,
+    kind: #srcMap,
+    keys_arr:,
+    vals_arr:,
+    key_fact: edge_fact_typed(k_ty),
+    elem_fact: edge_fact_typed(v_ty),
+  );
+  SourceSetupOut(ok: true, module: m3, batch: b3, iter:)
+}
+
+/// Classifies [root_src] and emits its loop-invariant `len` (plus `MapKeys`/`MapValues` for `Map` sources)
+/// before [anchor] in [rid] (`emit_source_setup`).
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId`.
+/// - [root_src]: Unresolved source collection `ValueId`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [SourceSetupOut] with `ok = true` on success.
+emit_source_setup(
+  m: ZirModule,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  root_src: int,
+  span: Span,
+) -> SourceSetupOut {
+  src = batch_resolve(batch, root_src);
+  if !has_edge_fact(m, src) { SourceSetupOut(ok: false, module: m, batch:, iter: empty_source_iter()) } else {
+    int_fact = edge_fact_typed(#int);
+    match read_edge_fact(m, src).ty {
+      #array(elem_ty) -> {
+        (m1, b1, _, len_val) = batch_emit_prim(m, batch, rid, anchor, #arrayLen, [src], int_fact, span);
+        iter = SourceIter(
+          src:,
+          len_val:,
+          kind: #srcArray,
+          keys_arr: -1,
+          vals_arr: -1,
+          key_fact: int_fact,
+          elem_fact: edge_fact_typed(elem_ty),
+        );
+        SourceSetupOut(ok: true, module: m1, batch: b1, iter:)
+      },
+      #range(elem_ty) -> {
+        (m1, b1, _, len_val) = batch_emit_prim(m, batch, rid, anchor, #rangeLen, [src], int_fact, span);
+        iter = SourceIter(
+          src:,
+          len_val:,
+          kind: #srcRange,
+          keys_arr: -1,
+          vals_arr: -1,
+          key_fact: int_fact,
+          elem_fact: edge_fact_typed(elem_ty),
+        );
+        SourceSetupOut(ok: true, module: m1, batch: b1, iter:)
+      },
+      #map(k_ty, v_ty) -> emit_map_source_setup(m, batch, rid, anchor, src, k_ty, v_ty, span),
+      _ -> SourceSetupOut(ok: false, module: m, batch:, iter: empty_source_iter()),
+    }
+  }
+}
+
+/// Output returned by [emit_source_elem].
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [key_val]: Logical iteration key `ValueId`.
+/// - [elem_val]: Loaded element `ValueId`.
+struct SourceElemOut { module: ZirModule, batch: RewriteBatch, key_val: int, elem_val: int }
+
+/// Emits `(key_val, elem_val)` for induction index [idx_val] inside [body] (`emit_source_elem`).
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [body]: Loop body `RegionId`.
+/// - [iter]: Prepared [SourceIter].
+/// - [idx_val]: Current induction index `ValueId`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [SourceElemOut] carrying updated module/batch and `(key_val, elem_val)`.
+emit_source_elem(
+  m: ZirModule,
+  batch: RewriteBatch,
+  body: int,
+  iter: SourceIter,
+  idx_val: int,
+  span: Span,
+) -> SourceElemOut = match iter.kind {
+  #srcArray -> {
+    (m1, b1, _, elem_val) = batch_emit_prim(
+      m,
+      batch,
+      body,
+      -1,
+      #arrayGet,
+      [iter.src, idx_val],
+      iter.elem_fact,
+      span,
+    );
+    SourceElemOut(module: m1, batch: b1, key_val: idx_val, elem_val:)
+  },
+  #srcRange -> {
+    (m1, b1, _, elem_val) = batch_emit_prim(
+      m,
+      batch,
+      body,
+      -1,
+      #rangeGet,
+      [iter.src, idx_val],
+      iter.elem_fact,
+      span,
+    );
+    SourceElemOut(module: m1, batch: b1, key_val: elem_val, elem_val:)
+  },
+  #srcMap -> {
+    keys = if iter.keys_arr >= 0 then iter.keys_arr else iter.src;
+    vals = if iter.vals_arr >= 0 then iter.vals_arr else iter.src;
+    (m1, b1, _, key_val) = batch_emit_prim(
+      m,
+      batch,
+      body,
+      -1,
+      #arrayGet,
+      [keys, idx_val],
+      iter.key_fact,
+      span,
+    );
+    (m2, b2, _, elem_val) = batch_emit_prim(
+      m1,
+      b1,
+      body,
+      -1,
+      #arrayGet,
+      [vals, idx_val],
+      iter.elem_fact,
+      span,
+    );
+    SourceElemOut(module: m2, batch: b2, key_val:, elem_val:)
+  },
+};

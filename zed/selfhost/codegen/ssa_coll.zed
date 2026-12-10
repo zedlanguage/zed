@@ -1,0 +1,414 @@
+//! Tuple, array, record, and failure-atom primitive SSA lowering helpers.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_coll.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  box_to_word_ir,
+  convert_repr_ir,
+  func_val_map_get,
+  ir_alloc_slot,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  unbox_from_word_ir,
+};
+
+import intern.interner.{SymId};
+
+import zir.ir_ids.{ValueId};
+
+/// Packs a list of [SsaVal]s as 16-byte `Word`s into a temporary stack slot, returning `(ptr, len)`.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [vals]: Values to pack.
+///
+/// ## Returns
+/// Pair `(updated_func, (ptr_reg, len_reg))`.
+pack_words_to_slot_ir(f: IrFunc, vals: [SsaVal]) -> (IrFunc, (int, int)) {
+  if vals.len == 0 {
+    p1 = ir_iconst(f, #i64, 0);
+    (f1, z1) = p1;
+    p2 = ir_iconst(f1, #i64, 0);
+    (f2, z2) = p2;
+    (f2, (z1, z2))
+  } else {
+    sp = ir_alloc_slot(f, vals.len * 16, 3);
+    (f1, slot) = sp;
+    f2 = loop i {
+      initial .cur = f1;
+      while i < vals.len;
+      sv = vals[i] else #outOfBounds -> #unit;
+      pw = box_to_word_ir(cur, sv);
+      (fa, wp) = pw;
+      (wt, wp_r) = wp;
+      fb = ir_emit0(fa, "stack_store", #i64, [wt], slot, "tag");
+      cur' = ir_emit0(fb, "stack_store", #i64, [wp_r], slot, "pay");
+    }.cur;
+    p_addr = ir_emit1(f2, "stack_addr", #i64, [], slot, "");
+    (f3, ptr) = p_addr;
+    p_len = ir_iconst(f3, #i64, vals.len);
+    (f4, len_r) = p_len;
+    (f4, (ptr, len_r))
+  }
+}
+
+/// Resolves a list of `ValueId`s from [vmap] (defaulting to `#unit`).
+///
+/// ## Params
+/// - [vmap]: SSA value map.
+/// - [vids]: Value IDs.
+///
+/// ## Returns
+/// Matching `[SsaVal]` list.
+local lookup_vals(vmap: FuncValMap, vids: [ValueId]) -> [SsaVal] {
+  loop i {
+    initial .out: [SsaVal] = [];
+    while i < vids.len;
+    sv = match func_val_map_get(vmap, vids[i] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+    out' = out.push(sv);
+  }.out
+}
+
+/// Lowers `TupleMake` or `ArrayMake` (with optional Perceus `TryReuse`).
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [inputs]: Element `ValueId`s.
+/// - [reuse_from]: Optional dying RC `ValueId` (`-1` for none).
+/// - [is_tuple]: `true` for tuple, `false` for array.
+///
+/// ## Returns
+/// Pair `(updated_func, word_ssa_val)`.
+emit_word_seq_alloc(
+  f: IrFunc,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  inputs: [ValueId],
+  reuse_from: int,
+  is_tuple: bool,
+) -> (IrFunc, SsaVal) {
+  pk = pack_words_to_slot_ir(f, lookup_vals(vmap, inputs));
+  (f1, pl) = pk;
+  (ptr, len_r) = pl;
+  if reuse_from >= 0 {
+    old_sv = match func_val_map_get(vmap, reuse_from) { #some(v) -> v, #none -> #unit };
+    pw = box_to_word_ir(f1, old_sv);
+    (f2, ow) = pw;
+    (ot, op) = ow;
+    sym = if is_tuple then "zed_jit_tuple_reuse_owned" else "zed_jit_array_reuse_owned";
+    pc = ir_emit_inst(f2, "call", #i64, [ctx_reg, atoms_reg, ot, op, ptr, len_r], 0, sym, 2);
+    (f3, rs) = pc;
+    (f3, #wordReg(rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0))
+  } else {
+    sym = if is_tuple then "zed_jit_tuple_new_owned" else "zed_jit_array_new_owned";
+    pc = ir_emit_inst(f1, "call", #i64, [ctx_reg, atoms_reg, ptr, len_r], 0, sym, 2);
+    (f2, rs) = pc;
+    (f2, #wordReg(rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0))
+  }
+}
+
+/// Lowers `TupleGet(idx)` (choosing `tuple_take` when `dismantle_take` is active).
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [inputs]: Node inputs (`[tuple]`).
+/// - [idx]: Tuple slot index.
+/// - [out_repr]: Target return representation.
+/// - [dismantle_take]: `true` to move field from dying shell (§2.4.2).
+///
+/// ## Returns
+/// Pair `(updated_func, result_ssa_val)`.
+emit_tuple_get(
+  f: IrFunc,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  inputs: [ValueId],
+  idx: int,
+  out_repr: ValRepr,
+  dismantle_take: bool,
+) -> (IrFunc, SsaVal) {
+  tup_sv = if inputs.len > 0 {
+    match func_val_map_get(vmap, inputs[0] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit }
+  } else { #unit };
+  pw = box_to_word_ir(f, tup_sv);
+  (f1, tw) = pw;
+  (tt, tp) = tw;
+  pi = ir_iconst(f1, #i64, idx);
+  (f2, idx_r) = pi;
+  sym = if dismantle_take then "zed_jit_tuple_take_owned" else "zed_jit_tuple_get_owned";
+  pc = ir_emit_inst(f2, "call", #i64, [ctx_reg, atoms_reg, tt, tp, idx_r], 0, sym, 2);
+  (f3, rs) = pc;
+  unbox_from_word_ir(f3, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+}
+
+/// Lowers `ArrayGet`, selecting the unchecked fast path when [elide_bounds] is proved.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [inputs]: Node inputs `[arr, idx]`.
+/// - [out_repr]: Target return representation.
+/// - [elide_bounds]: `true` when static domain proves `0 <= idx < len`.
+///
+/// ## Returns
+/// Pair `(updated_func, result_ssa_val)`.
+emit_array_get(
+  f: IrFunc,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+  elide_bounds: bool,
+) -> (IrFunc, SsaVal) {
+  vs = lookup_vals(vmap, inputs);
+  arr_sv = vs[0] else #outOfBounds -> #unit;
+  idx_sv = vs[1] else #outOfBounds -> #unit;
+  p1 = box_to_word_ir(f, arr_sv);
+  (f1, aw) = p1;
+  (at, ap) = aw;
+  if elide_bounds {
+    p2 = convert_repr_ir(f1, idx_sv, #unboxedI64);
+    (f2, i_unbox) = p2;
+    idx_r = match i_unbox { #i64Reg(r) -> r, _ -> 0 };
+    pc = ir_emit_inst(f2, "call", #i64, [ctx_reg, at, ap, idx_r], 0, "zed_jit_array_get_unchecked_owned", 2);
+    (f3, rs) = pc;
+    unbox_from_word_ir(f3, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+  } else {
+    p2 = box_to_word_ir(f1, idx_sv);
+    (f2, iw) = p2;
+    (it, ip) = iw;
+    pc = ir_emit_inst(
+      f2,
+      "call",
+      #i64,
+      [ctx_reg, atoms_reg, at, ap, it, ip],
+      0,
+      "zed_jit_array_get_owned",
+      2,
+    );
+    (f3, rs) = pc;
+    unbox_from_word_ir(f3, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+  }
+}
+
+/// Lowers `ArraySlice` via `zed_jit_array_slice_owned`.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [inputs]: Node inputs `[arr, start, end]`.
+/// - [out_repr]: Target return representation.
+///
+/// ## Returns
+/// Pair `(updated_func, result_ssa_val)`.
+emit_array_slice(
+  f: IrFunc,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  vs = lookup_vals(vmap, inputs);
+  p1 = box_to_word_ir(f, vs[0] else #outOfBounds -> #unit);
+  (f1, w0) = p1;
+  (t0, p0) = w0;
+  p2 = box_to_word_ir(f1, vs[1] else #outOfBounds -> #unit);
+  (f2, w1) = p2;
+  (t1, p1_r) = w1;
+  p3 = box_to_word_ir(f2, vs[2] else #outOfBounds -> #unit);
+  (f3, w2) = p3;
+  (t2, p2_r) = w2;
+  pc = ir_emit_inst(
+    f3,
+    "call",
+    #i64,
+    [ctx_reg, atoms_reg, t0, p0, t1, p1_r, t2, p2_r],
+    0,
+    "zed_jit_array_slice_owned",
+    2,
+  );
+  (f4, rs) = pc;
+  unbox_from_word_ir(f4, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+}
+
+/// Lowers `AtomWrap(tag)` with optional Perceus reuse.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [tag]: Atom symbol.
+/// - [inputs]: Payload `ValueId`s.
+/// - [reuse_from]: Optional dying RC `ValueId` (`-1` for none).
+///
+/// ## Returns
+/// Pair `(updated_func, word_ssa_val)`.
+emit_atom_wrap(
+  f: IrFunc,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  tag: SymId,
+  inputs: [ValueId],
+  reuse_from: int,
+) -> (IrFunc, SsaVal) {
+  pk = pack_words_to_slot_ir(f, lookup_vals(vmap, inputs));
+  (f1, pl) = pk;
+  (ptr, len_r) = pl;
+  pt = ir_iconst(f1, #i32, tag.raw);
+  (f2, tag_r) = pt;
+  if reuse_from >= 0 {
+    old_sv = match func_val_map_get(vmap, reuse_from) { #some(v) -> v, #none -> #unit };
+    pw = box_to_word_ir(f2, old_sv);
+    (f3, ow) = pw;
+    (ot, op) = ow;
+    pc = ir_emit_inst(
+      f3,
+      "call",
+      #i64,
+      [ctx_reg, atoms_reg, ot, op, tag_r, ptr, len_r],
+      0,
+      "zed_jit_atom_wrap_reuse_owned",
+      2,
+    );
+    (f4, rs) = pc;
+    (f4, #wordReg(rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0))
+  } else {
+    pc = ir_emit_inst(
+      f2,
+      "call",
+      #i64,
+      [ctx_reg, atoms_reg, tag_r, ptr, len_r],
+      0,
+      "zed_jit_atom_wrap_owned",
+      2,
+    );
+    (f3, rs) = pc;
+    (f3, #wordReg(rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0))
+  }
+}
+
+/// Lowers `AtomIs(tag)` returning `#boolReg` or converted [out_repr].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [inputs]: Node inputs `[val]`.
+/// - [tag]: Target atom symbol.
+/// - [out_repr]: Target output representation.
+///
+/// ## Returns
+/// Pair `(updated_func, result_ssa_val)`.
+emit_atom_is(f: IrFunc, vmap: FuncValMap, ctx_reg: int, inputs: [ValueId], tag: SymId, out_repr: ValRepr) -> (
+  IrFunc,
+  SsaVal,
+) {
+  vs = lookup_vals(vmap, inputs);
+  pw = box_to_word_ir(f, vs[0] else #outOfBounds -> #unit);
+  (f1, w) = pw;
+  (wt, wp) = w;
+  pt = ir_iconst(f1, #i32, tag.raw);
+  (f2, tr) = pt;
+  pc = ir_emit1(f2, "call", #i8, [ctx_reg, wt, wp, tr], 0, "zed_jit_atom_is");
+  (f3, b) = pc;
+  convert_repr_ir(f3, #boolReg(b), out_repr)
+}
+
+/// Lowers `IsAnyAtom` checking `zed_jit_user_atom_id(ctx, w) != -1`.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [inputs]: Node inputs `[val]`.
+/// - [out_repr]: Target output representation.
+///
+/// ## Returns
+/// Pair `(updated_func, result_ssa_val)`.
+emit_is_any_atom(f: IrFunc, vmap: FuncValMap, ctx_reg: int, inputs: [ValueId], out_repr: ValRepr) -> (
+  IrFunc,
+  SsaVal,
+) {
+  vs = lookup_vals(vmap, inputs);
+  pw = box_to_word_ir(f, vs[0] else #outOfBounds -> #unit);
+  (f1, w) = pw;
+  (wt, wp) = w;
+  pc = ir_emit1(f1, "call", #i64, [ctx_reg, wt, wp], 0, "zed_jit_user_atom_id");
+  (f2, aid) = pc;
+  pb = ir_emit1(f2, "icmp_imm", #i8, [aid], -1, "ne");
+  (f3, b) = pb;
+  convert_repr_ir(f3, #boolReg(b), out_repr)
+}
+
+/// Lowers `RecordMake`, `RecordGet(field)`, and `RecordWith(field)`.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [sym_name]: Runtime shim symbol name.
+/// - [inputs]: Input `ValueId`s.
+/// - [field]: Field symbol (`0` when unused).
+/// - [out_repr]: Target output representation.
+///
+/// ## Returns
+/// Pair `(updated_func, result_ssa_val)`.
+emit_record_op(
+  f: IrFunc,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  sym_name: Utf8String,
+  inputs: [ValueId],
+  field: SymId,
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  vs = lookup_vals(vmap, inputs);
+  if sym_name == "zed_jit_record_make_owned" {
+    pk = pack_words_to_slot_ir(f, vs);
+    (f1, pl) = pk;
+    (ptr, len_r) = pl;
+    pc = ir_emit_inst(f1, "call", #i64, [ctx_reg, atoms_reg, ptr, len_r], 0, sym_name, 2);
+    (f2, rs) = pc;
+    unbox_from_word_ir(f2, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+  } else {
+    p1 = box_to_word_ir(f, vs[0] else #outOfBounds -> #unit);
+    (f1, rw) = p1;
+    (rt, rp) = rw;
+    pf = ir_iconst(f1, #i32, field.raw);
+    (f2, fid_r) = pf;
+    args = if vs.len > 1 {
+      p2 = box_to_word_ir(f2, vs[1] else #outOfBounds -> #unit);
+      (f3, vw) = p2;
+      (vt, vp) = vw;
+      (f3, [ctx_reg, atoms_reg, rt, rp, fid_r, vt, vp])
+    } else { (f2, [ctx_reg, atoms_reg, rt, rp, fid_r]) };
+    (f_call, call_args) = args;
+    pc = ir_emit_inst(f_call, "call", #i64, call_args, 0, sym_name, 2);
+    (f4, rs) = pc;
+    unbox_from_word_ir(f4, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+  }
+}

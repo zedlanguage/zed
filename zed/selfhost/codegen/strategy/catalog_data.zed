@@ -1,0 +1,485 @@
+//! Exhaustive pass descriptors, dual-path ZIR construct mappings, and canonical catalog digest.
+//!
+//! Mirrors: crates/zed-codegen/src/strategy/catalog_data.rs
+
+import codegen.strategy.catalog.{
+  ComplexityClass,
+  ConstructLoweringEntry,
+  LoweringPassId,
+  LoweringPhase,
+  PassDescriptor,
+  ProofImpact,
+  ZirConstruct,
+  all_zir_constructs,
+  complexity_class_tag,
+  cranelift_default_pipeline,
+  lowering_pass_payload_u32,
+  lowering_phase_rank,
+  mlir_default_pipeline,
+  proof_impact_tag,
+};
+
+import codegen.strategy.targets.{BackendKind, backend_kind_tag};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+/// Constructs a [PassDescriptor] from its 9 explicit metadata fields.
+///
+/// ## Params
+/// - [id]: Pass identifier.
+/// - [backend]: Primary backend.
+/// - [name]: Stable pass name.
+/// - [phase]: Ordered lowering phase.
+/// - [proof_impact]: Proof impact classification.
+/// - [complexity]: Complexity class.
+/// - [requires_fpu]: Hardware FPU requirement flag.
+/// - [secret_safe]: `@cryptosafe` admissibility flag.
+/// - [mlir_dialect]: Optional MLIR dialect name.
+///
+/// ## Returns
+/// Populated [PassDescriptor].
+local mk_desc(
+  id: LoweringPassId,
+  backend: BackendKind,
+  name: Utf8String,
+  phase: LoweringPhase,
+  proof_impact: ProofImpact,
+  complexity: ComplexityClass,
+  requires_fpu: bool,
+  secret_safe: bool,
+  mlir_dialect: Utf8String | #none,
+) -> PassDescriptor = PassDescriptor(
+  id:,
+  backend:,
+  name:,
+  phase:,
+  proof_impact:,
+  complexity:,
+  requires_fpu:,
+  secret_safe:,
+  mlir_dialect:,
+);
+
+/// Concise builder for Cranelift secret-safe non-FPU passes.
+///
+/// ## Params
+/// - [id]: Pass ID.
+/// - [name]: Pass name.
+/// - [phase]: Phase.
+/// - [imp]: Proof impact.
+/// - [cx]: Complexity class.
+///
+/// ## Returns
+/// Populated [PassDescriptor].
+local mk_clif(
+  id: LoweringPassId,
+  name: Utf8String,
+  phase: LoweringPhase,
+  imp: ProofImpact,
+  cx: ComplexityClass,
+) -> PassDescriptor = mk_desc(id, #cranelift, name, phase, imp, cx, false, true, #none);
+
+/// Concise builder for MLIR secret-safe non-FPU passes.
+///
+/// ## Params
+/// - [id]: Pass ID.
+/// - [name]: Pass name.
+/// - [phase]: Phase.
+/// - [imp]: Proof impact.
+/// - [cx]: Complexity class.
+/// - [dia]: MLIR dialect name.
+///
+/// ## Returns
+/// Populated [PassDescriptor].
+local mk_mlir(
+  id: LoweringPassId,
+  name: Utf8String,
+  phase: LoweringPhase,
+  imp: ProofImpact,
+  cx: ComplexityClass,
+  dia: Utf8String,
+) -> PassDescriptor = mk_desc(id, #mlirLlvm, name, phase, imp, cx, false, true, dia);
+
+/// Concise builder for forbidden `#midEndOpt` MLIR passes.
+///
+/// ## Params
+/// - [id]: Pass ID.
+/// - [name]: Pass name.
+/// - [cx]: Complexity class.
+/// - [dia]: MLIR dialect name.
+///
+/// ## Returns
+/// Populated [PassDescriptor].
+local mk_forb(id: LoweringPassId, name: Utf8String, cx: ComplexityClass, dia: Utf8String) -> PassDescriptor {
+  mk_desc(id, #mlirLlvm, name, #midEndOpt, #disabledUnderCryptosafe, cx, false, false, dia)
+}
+
+/// Helper returning Cranelift pass descriptors.
+///
+/// ## Params
+/// - [p]: Cranelift pass ID.
+///
+/// ## Returns
+/// Matching [PassDescriptor].
+local pass_desc_clif(p: LoweringPassId) -> PassDescriptor = match p {
+  #clifPreopt -> mk_clif(p, "clif.preopt", #midZirLegalize, #trivialized, #oN),
+  #clifEgraphMidEnd -> mk_clif(p, "clif.egraph_gvn_licm_remat", #midEndOpt, #accelerated, #oNLogN),
+  #clifIsleSelect -> mk_clif(p, "clif.isle_isel", #instructionSelect, #accelerated, #oN),
+  #clifRegalloc2Backtrack -> mk_clif(
+    p,
+    "clif.regalloc2_backtracking",
+    #registerAllocate,
+    #unchanged,
+    #oNLogN,
+  ),
+  #clifRegalloc2Fastalloc -> mk_clif(p, "clif.regalloc2_fastalloc", #registerAllocate, #unchanged, #oN),
+  #clifFrameSlotLower -> mk_clif(p, "clif.frame_slot_lower", #frameAbiEmit, #trivialized, #oN),
+  _ -> mk_clif(p, "clif.abi_tail_call", #frameAbiEmit, #accelerated, #oN),
+};
+
+/// Helper returning MLIR pass descriptors.
+///
+/// ## Params
+/// - [p]: MLIR pass ID.
+///
+/// ## Returns
+/// Matching [PassDescriptor].
+local pass_desc_mlir(p: LoweringPassId) -> PassDescriptor = match p {
+  #mlirZirToLinalgScfArith -> mk_mlir(
+    p,
+    "mlir.zir_to_linalg_scf_arith",
+    #dialectConvert,
+    #trivialized,
+    #oN,
+    "linalg+scf+arith",
+  ),
+  #mlirLinalgTileToVector -> mk_mlir(
+    p,
+    "mlir.linalg_tile_to_vector",
+    #tileAndVectorize,
+    #accelerated,
+    #oNLogN,
+    "vector",
+  ),
+  #mlirLinalgToGpu -> mk_mlir(p, "mlir.linalg_to_gpu", #tileAndVectorize, #accelerated, #oNLogN, "gpu"),
+  #mlirScfVectorToLlvm -> mk_mlir(p, "mlir.scf_vector_to_llvm", #instructionSelect, #unchanged, #oN, "llvm"),
+  #mlirGpuToDeviceBinary -> mk_mlir(p, "mlir.gpu_to_device_binary", #frameAbiEmit, #unchanged, #oN, "gpu"),
+  _ -> mk_mlir(p, "mlir.cryptosafe_ct_guard", #midEndOpt, #trivialized, #oN, "arith"),
+};
+
+/// Helper returning target-checked and forbidden pass descriptors.
+///
+/// ## Params
+/// - [p]: Checked or forbidden pass ID.
+///
+/// ## Returns
+/// Matching [PassDescriptor].
+local pass_desc_checked(p: LoweringPassId) -> PassDescriptor = match p {
+  #emitHwFpuOps -> mk_desc(
+    p,
+    #cranelift,
+    "codegen.emit_hw_fpu",
+    #instructionSelect,
+    #disabledUnderCryptosafe,
+    #o1,
+    true,
+    false,
+    "arith",
+  ),
+  #emitParFork(_) -> mk_desc(
+    p,
+    #cranelift,
+    "codegen.emit_par_fork",
+    #tileAndVectorize,
+    #disabledUnderCryptosafe,
+    #oN,
+    false,
+    false,
+    "scf",
+  ),
+  #emitAffineStrideStep(_) -> mk_desc(
+    p,
+    #cranelift,
+    "codegen.emit_affine_stride_step",
+    #tileAndVectorize,
+    #accelerated,
+    #oN,
+    false,
+    true,
+    "linalg",
+  ),
+  #emitExactAffineXorSwizzle -> mk_desc(
+    p,
+    #cranelift,
+    "codegen.emit_exact_affine_xor_swizzle",
+    #tileAndVectorize,
+    #trivialized,
+    #oN,
+    false,
+    true,
+    "arith",
+  ),
+  #secretBranchIfConvert -> mk_forb(p, "forbidden.secret_branch_if_convert", #oN, "scf"),
+  #secretIndexedLookup -> mk_forb(p, "forbidden.secret_indexed_lookup", #o1, "arith"),
+  #secretAbsorbingZeroShortCircuit -> mk_forb(
+    p,
+    "forbidden.secret_absorbing_zero_short_circuit",
+    #o1,
+    "arith",
+  ),
+  #compileTimeTensorRankSearch -> mk_forb(p, "forbidden.tensor_rank_search", #oNLogN, "linalg"),
+  #borderRankDegeneration -> mk_forb(p, "forbidden.border_rank_degeneration", #oNLogN, "linalg"),
+  _ -> mk_forb(p, "forbidden.galactic_matmul_crossover", #oNLogN, "linalg"),
+};
+
+/// Exhaustive wildcard-free `O(1)` descriptor lookup for [pass].
+///
+/// ## Params
+/// - [pass]: Lowering pass identifier.
+///
+/// ## Returns
+/// Complete [PassDescriptor].
+pass_descriptor(pass: LoweringPassId) -> PassDescriptor = match pass {
+  (#clifPreopt
+  | #clifEgraphMidEnd
+  | #clifIsleSelect
+  | #clifRegalloc2Backtrack
+  | #clifRegalloc2Fastalloc
+  | #clifFrameSlotLower
+  | #clifAbiTailCall) -> pass_desc_clif(pass),
+  (#mlirZirToLinalgScfArith
+  | #mlirLinalgTileToVector
+  | #mlirLinalgToGpu
+  | #mlirScfVectorToLlvm
+  | #mlirGpuToDeviceBinary
+  | #mlirCryptosafeCtGuard) -> pass_desc_mlir(pass),
+  _ -> pass_desc_checked(pass),
+};
+
+/// Concise builder for a [ConstructLoweringEntry].
+///
+/// ## Params
+/// - [construct]: Construct kind.
+/// - [name]: Stable name.
+/// - [cranelift_passes]: Cranelift pass list.
+/// - [mlir_passes]: MLIR pass list.
+/// - [proof_unlock]: Static proof unlock note.
+/// - [cryptosafe_restriction]: Optional `@cryptosafe` restriction.
+///
+/// ## Returns
+/// Populated [ConstructLoweringEntry].
+local mk_entry(
+  construct: ZirConstruct,
+  name: Utf8String,
+  cranelift_passes: [LoweringPassId],
+  mlir_passes: [LoweringPassId],
+  proof_unlock: Utf8String,
+  cryptosafe_restriction: Utf8String | #none,
+) -> ConstructLoweringEntry = ConstructLoweringEntry(
+  construct:,
+  name:,
+  cranelift_passes:,
+  mlir_passes:,
+  proof_unlock:,
+  cryptosafe_restriction:,
+);
+
+/// Returns one of the 7 static helper pipelines (`0..=6`) used in construct mappings.
+///
+/// ## Params
+/// - [kind]: Pipeline selector (`0`..`6`).
+///
+/// ## Returns
+/// Static pass array.
+local pipe_of(kind: int) -> [LoweringPassId] = match kind {
+  0 -> [#clifPreopt, #clifIsleSelect, #clifRegalloc2Fastalloc, #clifFrameSlotLower, #clifAbiTailCall],
+  1 -> [#clifEgraphMidEnd, #emitAffineStrideStep(true), #clifIsleSelect, #clifRegalloc2Backtrack],
+  2 -> [#clifEgraphMidEnd, #emitExactAffineXorSwizzle, #clifIsleSelect, #clifRegalloc2Backtrack],
+  3 -> [#emitParFork(30), #clifIsleSelect, #clifRegalloc2Backtrack, #clifAbiTailCall],
+  4 -> [#mlirZirToLinalgScfArith, #mlirLinalgToGpu, #mlirScfVectorToLlvm, #mlirGpuToDeviceBinary],
+  5 -> [#mlirZirToLinalgScfArith, #emitExactAffineXorSwizzle, #mlirLinalgTileToVector, #mlirScfVectorToLlvm],
+  _ -> [#mlirZirToLinalgScfArith, #mlirCryptosafeCtGuard, #mlirScfVectorToLlvm],
+};
+
+/// Helper building first 6 construct lowering entries (`#fam`..`#parFork`).
+///
+/// ## Params
+/// - [c]: Construct kind.
+///
+/// ## Returns
+/// [ConstructLoweringEntry].
+local construct_entry_a(c: ZirConstruct) -> ConstructLoweringEntry {
+  cd = cranelift_default_pipeline();
+  md = mlir_default_pipeline();
+  match c {
+    #fam -> mk_entry(
+      c,
+      "Fam",
+      cd,
+      md,
+      "Alias-free pure loop + EVL masked vector tail",
+      "Public static loop bound required under @cryptosafe",
+    ),
+    #reindex -> mk_entry(
+      c,
+      "Reindex",
+      pipe_of(1),
+      md,
+      "Injective affine index map eliminates scatter conflict checks",
+      "No secret-dependent reindex permutation",
+    ),
+    #fold -> mk_entry(
+      c,
+      "Fold",
+      cd,
+      pipe_of(4),
+      "Canonical balanced-tree reduction guarantees bit-exact f64 parity",
+      "No secret early-exit or absorbing-zero short-circuit",
+    ),
+    #gen -> mk_entry(
+      c,
+      "Gen",
+      cd,
+      md,
+      "DdgEdgeRank + TraceOrderCert unlock hyperplane wavefront tiling",
+      "Fixed padded iteration count with ctselect updates",
+    ),
+    #parBool -> mk_entry(
+      c,
+      "ParBool",
+      pipe_of(3),
+      md,
+      "CancelGroup atomic winner claim + SharePlan AcqRel RC",
+      "Forbidden on #secret operands; must evaluate both arms",
+    ),
+    _ -> mk_entry(
+      c,
+      "ParFork",
+      pipe_of(3),
+      md,
+      "EdgeFact.cost W_lb >= tau_fork_us eliminates sub-quantum forks",
+      "Forbidden on secret-dependent work splits",
+    ),
+  }
+}
+
+/// Helper building remaining 6 construct lowering entries (`#dagSchedule`..`#perceusRcTrmcReuse`).
+///
+/// ## Params
+/// - [c]: Construct kind.
+///
+/// ## Returns
+/// [ConstructLoweringEntry].
+local construct_entry_b(c: ZirConstruct) -> ConstructLoweringEntry {
+  cd = cranelift_default_pipeline();
+  md = mlir_default_pipeline();
+  match c {
+    #dagSchedule -> mk_entry(
+      c,
+      "DagSchedule",
+      pipe_of(3),
+      pipe_of(4),
+      "Transitive-reduced HEFT chunk DAG with zero-alloc readiness counters",
+      "Schedule shape must depend only on public metadata",
+    ),
+    #zirLayoutAffine -> mk_entry(
+      c,
+      "ZirLayout(is_affine=true)",
+      pipe_of(1),
+      md,
+      "Hong-Kung 3-level cache-blocked affine stride-stepping",
+      #none,
+    ),
+    #zirLayoutSwizzled -> mk_entry(
+      c,
+      "ZirLayout(is_affine=false)",
+      pipe_of(2),
+      pipe_of(5),
+      "Exact two-level affine+GF(2) XOR addressing; rejects stride-step",
+      #none,
+    ),
+    #fixedQuantBilinear -> mk_entry(
+      c,
+      "Fixed/Quant/BilinearCert",
+      cd,
+      md,
+      "FPTaylor error cert + BilinearCert unlock verified VNNI/SDOT/CORDIC",
+      "Fixed(m, n) allowed; hardware f32/f64 forbidden",
+    ),
+    #cryptosafeCt -> mk_entry(
+      c,
+      "@cryptosafe",
+      pipe_of(0),
+      pipe_of(6),
+      "select_spectre_guard + DOIT/DIT/Zkt + post-link machine-code audit",
+      "No secret branch, secret lookup, or hardware FPU",
+    ),
+    _ -> mk_entry(
+      c,
+      "PerceusRC/TRMC/Reuse",
+      cd,
+      md,
+      "Exact static ownership eliminates GC pauses and enables in-place reuse",
+      "No secret-dependent drop/reuse timing differences",
+    ),
+  }
+}
+
+/// Exhaustive wildcard-free `O(1)` dual-path lowering entry for [construct].
+///
+/// ## Params
+/// - [construct]: Surveyed ZIR construct.
+///
+/// ## Returns
+/// Complete [ConstructLoweringEntry].
+construct_lowering(construct: ZirConstruct) -> ConstructLoweringEntry = match construct {
+  (#fam | #reindex | #fold | #gen | #parBool | #parFork) -> construct_entry_a(construct),
+  _ -> construct_entry_b(construct),
+};
+
+/// Folds a slice of passes into [h] matching Rust `catalog_digest`.
+///
+/// ## Params
+/// - [h]: Active framed [Hasher].
+/// - [passes]: Pass slice.
+///
+/// ## Returns
+/// Updated [Hasher].
+local hash_pass_list(h: Hasher, passes: [LoweringPassId]) -> Hasher {
+  loop j {
+    initial .cur = h;
+    while j < passes.len;
+    p = passes[j] else #outOfBounds -> #clifPreopt;
+    d = pass_descriptor(p);
+    bs = [
+      backend_kind_tag(d.backend),
+      lowering_phase_rank(d.phase),
+      proof_impact_tag(d.proof_impact),
+      complexity_class_tag(d.complexity),
+      if d.requires_fpu then 1 else 0,
+      if d.secret_safe then 1 else 0,
+    ];
+    cur' = cur.write_bytes(bs).write_u32(lowering_pass_payload_u32(p)).write_str(d.name);
+  }.cur
+}
+
+/// Computes the deterministic canonical BLAKE3 digest over all 12 constructs and pass descriptors.
+///
+/// Matches Rust `zed_codegen::strategy::catalog_digest` byte-for-byte.
+///
+/// ## Returns
+/// 32-byte BLAKE3 [Digest].
+catalog_digest() -> Digest {
+  cs = all_zir_constructs();
+  h = loop i {
+    initial .cur = hasher_with_domain("zed.codegen.lowering_catalog.v1");
+    while i < cs.len;
+    e = construct_lowering(cs[i] else #outOfBounds -> #fam);
+    h1 = cur.write_str(e.name);
+    h2 = hash_pass_list(h1, e.cranelift_passes);
+    cur' = hash_pass_list(h2, e.mlir_passes);
+  }.cur;
+  h.finish
+}

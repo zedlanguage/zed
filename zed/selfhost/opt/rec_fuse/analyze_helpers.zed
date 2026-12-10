@@ -1,0 +1,450 @@
+//! Shared RVSDG traversal, nil-dispatch matching, and cons-unpack helpers for `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_analyze.rs (`topo_nodes`, `collect_children`, `region_has_meta`,
+//! `region_uses_except`, `region_has_self`, `const_atom_node`, `detect_nil_dispatch`, `nil_dispatch_body_ok`,
+//! `extract_cons_unpack`).
+//!
+//! ## Invariants
+//! - All region tree walks are strictly iterative with explicit stacks.
+//! - [collect_children] includes `#parBool`, `#parFork`, and `#dagSchedule` child regions so parallel/DAG
+//!   nodes never hide nested calls or metadata.
+
+import intern.interner.{SymId, sym_id};
+
+import opt.rec_fuse.analyze_core.{AnalyzeIdx};
+
+import opt.rec_fuse.zir_ops.{
+  opt_int_at,
+  pop_int,
+  rf_const_val,
+  rf_else_arms,
+  rf_empty_node,
+  rf_empty_region,
+  rf_empty_val_def,
+  rf_node_inputs,
+  rf_node_outputs,
+  rf_region_slice,
+  zir_const_atom_sym,
+};
+
+import zir.arr.{OptInt, contains_int, get_bool, get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, NodeKind};
+
+/// Returns the precomputed topological `NodeId` schedule for region [rid].
+///
+/// ## Params
+/// - [region_orders]: Per-region topological node orders.
+/// - [rid]: Target `RegionId`.
+///
+/// ## Returns
+/// Ordered `[NodeId]` schedule (empty if out of bounds).
+topo_nodes(region_orders: [[NodeId]], rid: RegionId) -> [NodeId] {
+  empty_ids: [NodeId] = [];
+  region_orders[rid] else #outOfBounds -> empty_ids
+}
+
+/// Appends all direct child `RegionId`s owned by node [kind] onto [out].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [kind]: Structural `NodeKind`.
+/// - [out]: Existing region accumulator stack.
+///
+/// ## Returns
+/// Extended array including every direct child `RegionId` of [kind].
+collect_children(m: ZirModule, kind: NodeKind, out: [RegionId]) -> [RegionId] = match kind {
+  #lambda(body, _, _) -> out.push(body),
+  #theta(body) -> out.push(body),
+  #gamma(branches) -> {
+    brs = rf_region_slice(m, branches);
+    loop i {
+      initial .acc = out;
+      while i < brs.len;
+      acc' = acc.push(get_int(brs, i, -1));
+    }.acc
+  },
+  #parBool(_, _, branches) -> {
+    brs = rf_region_slice(m, branches);
+    loop i {
+      initial .acc = out;
+      while i < brs.len;
+      acc' = acc.push(get_int(brs, i, -1));
+    }.acc
+  },
+  #parFork(_, _, _, branches) -> {
+    brs = rf_region_slice(m, branches);
+    loop i {
+      initial .acc = out;
+      while i < brs.len;
+      acc' = acc.push(get_int(brs, i, -1));
+    }.acc
+  },
+  #dagSchedule(_, chunks, _) -> {
+    brs = rf_region_slice(m, chunks);
+    loop i {
+      initial .acc = out;
+      while i < brs.len;
+      acc' = acc.push(get_int(brs, i, -1));
+    }.acc
+  },
+  #elseHandle(body, arms, def_arm) -> {
+    o1 = out.push(body);
+    arm_list = rf_else_arms(m, arms);
+    def_a = ElseArm(atom: sym_id(-1), handler: -1);
+    o2 = loop i {
+      initial .acc = o1;
+      while i < arm_list.len;
+      a = arm_list[i] else #outOfBounds -> def_a;
+      acc' = acc.push(a.handler);
+    }.acc;
+    match def_arm { #some(d) -> o2.push(d), #none -> o2 }
+  },
+  _ -> out,
+};
+
+/// Returns `true` iff any region or node in [root]'s subtree carries remap or keypath metadata.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [root]: Root `RegionId`.
+///
+/// ## Returns
+/// `true` when any remap or keypath annotation exists inside [root].
+region_has_meta(m: ZirModule, idx: AnalyzeIdx, root: RegionId) -> bool = loop {
+  initial stack: [RegionId] = [root];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  p = pop_int(stack);
+  rid = p.val;
+  if get_bool(idx.keypath_regions, rid, false) {
+    found' = true;
+    stack' = p.rest;
+  } else {
+    reg = m.regions[rid] else #outOfBounds -> rf_empty_region();
+    scan = loop i {
+      initial .st = p.rest;
+      initial .hit = false;
+      while i < reg.nodes.len && !hit;
+      nid = get_int(reg.nodes, i, -1);
+      if !(opt_int_at(idx.remap_index, nid) is #none) {
+        hit' = true;
+      } else {
+        nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+        st' = collect_children(m, nd.kind, st);
+      };
+    };
+    found' = scan.hit;
+    stack' = scan.st;
+  };
+}.found;
+
+/// Returns `true` iff [target] is used anywhere inside [root]'s subtree other than [allowed].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [root]: Root `RegionId`.
+/// - [target]: SSA `ValueId` to search for.
+/// - [allowed]: Optional single permitted consumer `NodeId`.
+///
+/// ## Returns
+/// `true` when any disallowed node input or nested region result references [target].
+region_uses_except(m: ZirModule, root: RegionId, target: ValueId, allowed: OptInt) -> bool = loop {
+  initial stack: [RegionId] = [root];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  p = pop_int(stack);
+  rid = p.val;
+  reg = m.regions[rid] else #outOfBounds -> rf_empty_region();
+  if rid != root && contains_int(reg.results, target) {
+    found' = true;
+    stack' = p.rest;
+  } else {
+    scan = loop i {
+      initial .st = p.rest;
+      initial .hit = false;
+      while i < reg.nodes.len && !hit;
+      nid = get_int(reg.nodes, i, -1);
+      nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+      is_allowed = match allowed { #some(a) -> a == nid, #none -> false };
+      if !is_allowed && contains_int(rf_node_inputs(m, nid), target) {
+        hit' = true;
+      } else {
+        st' = collect_children(m, nd.kind, st);
+      };
+    };
+    found' = scan.hit;
+    stack' = scan.st;
+  };
+}.found;
+
+/// Returns `true` iff any node inside [root]'s subtree directly calls function [fid].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [fid]: Target `FuncId`.
+/// - [root]: Root `RegionId`.
+///
+/// ## Returns
+/// `true` when a direct call to [fid] exists in [root].
+region_has_self(m: ZirModule, fid: FuncId, root: RegionId) -> bool = loop {
+  initial stack: [RegionId] = [root];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  p = pop_int(stack);
+  reg = m.regions[p.val] else #outOfBounds -> rf_empty_region();
+  scan = loop i {
+    initial .st = p.rest;
+    initial .hit = false;
+    while i < reg.nodes.len && !hit;
+    nid = get_int(reg.nodes, i, -1);
+    nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+    is_self = match nd.kind { #apply(#direct(c)) -> c == fid, _ -> false };
+    if is_self {
+      hit' = true;
+    } else {
+      st' = collect_children(m, nd.kind, st);
+    };
+  };
+  found' = scan.hit;
+  stack' = scan.st;
+}.found;
+
+/// Matched constant atom result `(has, node, sym)`.
+///
+/// ## Fields
+/// - [has]: `true` when the queried value originates from a constant `#atom` node.
+/// - [node]: Defining `NodeId`.
+/// - [sym]: Interned atom `SymId`.
+struct ConstAtomMatch { has: bool, node: NodeId, sym: SymId }
+
+/// Checks whether SSA value [v] originates from output `0` of a `#constVal(#atom(sym))`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// [ConstAtomMatch] with `has = true` on match.
+const_atom_node(m: ZirModule, v: ValueId) -> ConstAtomMatch {
+  none = ConstAtomMatch(has: false, node: -1, sym: sym_id(-1));
+  vdef = m.values[v] else #outOfBounds -> rf_empty_val_def();
+  match vdef.origin {
+    #nodeOutput(nid, idx) -> if idx == 0 {
+      nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+      match nd.kind {
+        #constVal(cid) -> match zir_const_atom_sym(rf_const_val(m, cid)) {
+          #some(sym) -> ConstAtomMatch(has: true, node: nid, sym:),
+          #none -> none,
+        },
+        _ -> none,
+      }
+    } else { none },
+    _ -> none,
+  }
+}
+
+/// Result of matching a nil-dispatch predicate feeding a `Gamma` node ([detect_nil_dispatch]).
+///
+/// ## Fields
+/// - [has]: `true` when a valid `#nil` dispatch was recognized.
+/// - [nil_tag]: Interned nil atom `SymId`.
+/// - [is_eq]: `true` for `AtomIs`/`Eq`, `false` for `Ne`.
+/// - [pred_node]: Predicate `NodeId`.
+/// - [has_nil_const]: `true` when comparing against an explicit `#constVal(#atom)` literal.
+/// - [nil_node]: Constant atom `NodeId` when [has_nil_const] is `true`.
+/// - [nil_val]: Constant atom `ValueId` when [has_nil_const] is `true`.
+struct NilDispatchMatch {
+  has: bool,
+  nil_tag: SymId,
+  is_eq: bool,
+  pred_node: NodeId,
+  has_nil_const: bool,
+  nil_node: NodeId,
+  nil_val: ValueId,
+}
+
+/// Sentinel absent [NilDispatchMatch].
+///
+/// ## Returns
+/// Absent [NilDispatchMatch].
+local nil_dispatch_none() -> NilDispatchMatch = NilDispatchMatch(
+  has: false,
+  nil_tag: sym_id(-1),
+  is_eq: false,
+  pred_node: -1,
+  has_nil_const: false,
+  nil_node: -1,
+  nil_val: -1,
+);
+
+/// Helper checking `Eq`/`Ne` binary operands `(target, const_atom)` in either order.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Comparison `NodeId`.
+/// - [ins]: Comparison input `ValueId`s.
+/// - [target]: Discriminated list `ValueId`.
+/// - [is_eq]: `true` for `#eq`, `false` for `#ne`.
+///
+/// ## Returns
+/// Populated [NilDispatchMatch] on match.
+local match_nil_cmp_inputs(
+  m: ZirModule,
+  nid: NodeId,
+  ins: [ValueId],
+  target: ValueId,
+  is_eq: bool,
+) -> NilDispatchMatch {
+  if ins.len != 2 { nil_dispatch_none() } else {
+    i0 = get_int(ins, 0, -1);
+    i1 = get_int(ins, 1, -1);
+    nil_v = if i0 == target then i1 else if i1 == target then i0 else -1;
+    if nil_v < 0 { nil_dispatch_none() } else {
+      cm = const_atom_node(m, nil_v);
+      if cm.has {
+        NilDispatchMatch(
+          has: true,
+          nil_tag: cm.sym,
+          is_eq:,
+          pred_node: nid,
+          has_nil_const: true,
+          nil_node: cm.node,
+          nil_val: nil_v,
+        )
+      } else { nil_dispatch_none() }
+    }
+  }
+}
+
+/// Matches a `Gamma` predicate testing whether [target] equals/differs from a nil atom.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [gamma_node]: Dispatch `Gamma` `NodeId`.
+/// - [target]: Discriminated list `ValueId`.
+///
+/// ## Returns
+/// [NilDispatchMatch] populated on match.
+detect_nil_dispatch(m: ZirModule, gamma_node: NodeId, target: ValueId) -> NilDispatchMatch {
+  g_ins = rf_node_inputs(m, gamma_node);
+  if g_ins.len == 0 { nil_dispatch_none() } else {
+    pred = get_int(g_ins, 0, -1);
+    vdef = m.values[pred] else #outOfBounds -> rf_empty_val_def();
+    match vdef.origin {
+      #nodeOutput(nid, oidx) -> if oidx != 0 { nil_dispatch_none() } else {
+        pnd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+        ins = rf_node_inputs(m, nid);
+        match pnd.kind {
+          #prim(op) -> match op {
+            #atomIs(sym) -> if ins.len == 1 && get_int(ins, 0, -1) == target {
+              NilDispatchMatch(
+                has: true,
+                nil_tag: sym,
+                is_eq: true,
+                pred_node: nid,
+                has_nil_const: false,
+                nil_node: -1,
+                nil_val: -1,
+              )
+            } else { nil_dispatch_none() },
+            #eq -> match_nil_cmp_inputs(m, nid, ins, target, true),
+            #ne -> match_nil_cmp_inputs(m, nid, ins, target, false),
+            _ -> nil_dispatch_none(),
+          },
+          _ -> nil_dispatch_none(),
+        }
+      },
+      _ -> nil_dispatch_none(),
+    }
+  }
+}
+
+/// Verifies that function root region [body] contains ONLY the nil-dispatch predicate and `Gamma`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [use_counts]: Per-value use counts.
+/// - [body]: Function root `RegionId`.
+/// - [dm]: Matched [NilDispatchMatch].
+///
+/// ## Returns
+/// `true` iff [body] has exact node structure and single-use predicate/nil literal.
+nil_dispatch_body_ok(m: ZirModule, use_counts: [int], body: RegionId, dm: NilDispatchMatch) -> bool {
+  reg = m.regions[body] else #outOfBounds -> rf_empty_region();
+  pnd = m.nodes[dm.pred_node] else #outOfBounds -> rf_empty_node();
+  p_outs = rf_node_outputs(m, dm.pred_node);
+  if p_outs.len == 0 || pnd.region != body || get_int(use_counts, get_int(p_outs, 0, -1), 0) != 1 {
+    false
+  } else if dm.has_nil_const {
+    nnd = m.nodes[dm.nil_node] else #outOfBounds -> rf_empty_node();
+    nnd.region == body && get_int(use_counts, dm.nil_val, 0) == 1 && reg.nodes.len == 3
+  } else { reg.nodes.len == 2 }
+}
+
+/// Matched cons-cell unpack `(TupleGet(0), TupleGet(1))` in a recursive branch.
+///
+/// ## Fields
+/// - [has]: `true` when unique head and tail projections were found.
+/// - [hd_node]: `TupleGet(0)` `NodeId`.
+/// - [hd_val]: Head `ValueId`.
+/// - [tl_node]: `TupleGet(1)` `NodeId`.
+/// - [tl_val]: Tail `ValueId`.
+struct ConsUnpackMatch { has: bool, hd_node: NodeId, hd_val: ValueId, tl_node: NodeId, tl_val: ValueId }
+
+/// Extracts unique `TupleGet(0)` (head) and `TupleGet(1)` (tail) projections of [xs_fwd] in [br].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [br]: Recursive branch `RegionId`.
+/// - [xs_fwd]: Forwarded cons-cell parameter `ValueId`.
+/// - [allowed_tl]: Sole permitted consumer `NodeId` of the unpacked tail.
+///
+/// ## Returns
+/// Populated [ConsUnpackMatch] when valid and tail has no disallowed uses.
+extract_cons_unpack(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  br: RegionId,
+  xs_fwd: ValueId,
+  allowed_tl: NodeId,
+) -> ConsUnpackMatch {
+  ord = topo_nodes(region_orders, br);
+  scan = loop i {
+    initial .ok = true;
+    initial .hn = -1;
+    initial .hv = -1;
+    initial .tn = -1;
+    initial .tv = -1;
+    while i < ord.len && ok;
+    nid = get_int(ord, i, -1);
+    nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+    if contains_int(rf_node_inputs(m, nid), xs_fwd) {
+      outs = rf_node_outputs(m, nid);
+      o0 = get_int(outs, 0, -1);
+      match nd.kind {
+        #prim(#tupleGet(slot)) -> if slot == 0 && hn < 0 {
+          hn' = nid;
+          hv' = o0;
+        } else if slot == 1 && tn < 0 {
+          tn' = nid;
+          tv' = o0;
+        } else {
+          ok' = false;
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+  };
+  if scan.ok && scan.hn >= 0 && scan.tn >= 0 && !region_uses_except(m, br, scan.tv, #some(allowed_tl)) {
+    ConsUnpackMatch(has: true, hd_node: scan.hn, hd_val: scan.hv, tl_node: scan.tn, tl_val: scan.tv)
+  } else { ConsUnpackMatch(has: false, hd_node: -1, hd_val: -1, tl_node: -1, tl_val: -1) }
+}

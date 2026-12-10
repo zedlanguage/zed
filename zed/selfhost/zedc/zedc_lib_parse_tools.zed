@@ -1,0 +1,445 @@
+//! Linear `O(n)` subcommand flag parsers for `ToolingCommand` (`doc`, `diff`, `merge-driver`, `lsp`, `proof`,
+//! `abi`, `cover`, `ports`, `mcp`, `kernel`, `info`).
+//!
+//! Mirrors: crates/zedc/src/lib.rs (`ToolingCommand` CLI flag parsing).
+
+import syntax.format.doc.{canon_line_width};
+
+import zedc.abi_and_proof.{AbiArgs, AbiDumpArgs, ProofAction, ProofActionArgs, ProofArgs};
+
+import zedc.core.text.{parse_uint_dec};
+
+import zedc.cover_and_ports.{CoverArgs, PortsArgs};
+
+import zedc.diff_commands.{DiffArgs};
+
+import zedc.doc_commands.{DocArgs};
+
+import zedc.info_and_test.{InfoArgs};
+
+import zedc.lsp_commands.{LspArgs};
+
+import zedc.merge_driver.{MergeDriverArgs};
+
+import zedc.protocol_commands.{KernelArgs, McpArgs};
+
+import zedc.zedc_lib_types.{ToolingCommand};
+
+/// Reads the next CLI value at `args[i]` or returns a missing-value error.
+///
+/// ## Params
+/// - [args]: Argument slice.
+/// - [i]: Index of expected value.
+/// - [flag]: Flag name for error reporting.
+///
+/// ## Returns
+/// `#ok(value)` or `#err(reason)`.
+cli_need_val(args: [Utf8String], i: int, flag: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
+  if i >= args.len then #err("missing value for `" ++ flag ++ "`") else #ok(args[i] else #outOfBounds -> "")
+}
+
+/// Parses `<file> [--json] [--dot-assign]` flags shared by `cover`, `ports`, `dev`, `mem`, `size`, `explain`.
+///
+/// ## Params
+/// - [args]: Subcommand argument slice.
+/// - [cmd]: Subcommand name for error text.
+///
+/// ## Returns
+/// `#ok((file, json, dot_assign))` or `#err(reason)`.
+parse_file_json_dot(args: [Utf8String], cmd: Utf8String) -> #ok((Utf8String, bool, bool)) | #err(Utf8String) {
+  st = loop i {
+    initial .file: Utf8String | #none = #none;
+    initial .json = false;
+    initial .dot = false;
+    while i < args.len;
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--json" {
+      json' = true;
+    } else if tok == "--dot-assign" {
+      dot' = true;
+    } else {
+      file' = tok;
+    };
+  };
+  match st.file { #none -> #err("`zedc " ++ cmd ++ "` requires `<FILE>`"), f -> #ok((f, st.json, st.dot)) }
+}
+
+/// Parses `zedc doc` flags in `O(n)` time.
+local parse_doc_args(args: [Utf8String]) -> #ok(DocArgs) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .file: Utf8String | #none = #none;
+    initial .out: Utf8String | #none = #none;
+    initial .run_tests = false;
+    initial .json = false;
+    initial .doc_priv = false;
+    initial .strict = false;
+    initial .dot = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--out" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> {
+          out' = v;
+          i' = i + 2;
+        },
+      };
+    } else if tok == "--test" {
+      run_tests' = true;
+      i' = i + 1;
+    } else if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if tok == "--document-private" {
+      doc_priv' = true;
+      i' = i + 1;
+    } else if tok == "--strict-links" {
+      strict' = true;
+      i' = i + 1;
+    } else if tok == "--dot-assign" {
+      dot' = true;
+      i' = i + 1;
+    } else if tok == "--no-cache" {
+      i' = i + 1;
+    } else if tok == "--cache-dir" {
+      i' = i + 2;
+    } else {
+      file' = tok;
+      i' = i + 1;
+    };
+  };
+  match st.err {
+    #none -> match st.file {
+      #none -> #err("`zedc doc` requires a `<FILE>` path"),
+      f -> #ok(
+        DocArgs(
+          file: f,
+          out: st.out,
+          run_tests: st.run_tests,
+          json: st.json,
+          document_private: st.doc_priv,
+          strict_links: st.strict,
+          dot_assign: st.dot,
+        ),
+      ),
+    },
+    e -> #err(e),
+  }
+}
+
+/// Parses `zedc diff` flags in `O(n)` time.
+local parse_diff_args(args: [Utf8String]) -> #ok(DiffArgs) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .old: Utf8String | #none = #none;
+    initial .new_p: Utf8String | #none = #none;
+    initial .impact = false;
+    initial .json = false;
+    initial .dot = false;
+    while i < args.len;
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--impact" {
+      impact' = true;
+    } else if tok == "--json" {
+      json' = true;
+    } else if tok == "--dot-assign" {
+      dot' = true;
+    } else {
+      match old {
+        #none -> {
+          old' = tok;
+        },
+        _ -> {
+          new_p' = tok;
+        },
+      };
+    };
+    i' = i + 1;
+  };
+  match st.old {
+    #none -> #err("`zedc diff` requires `<old>`"),
+    o -> #ok(DiffArgs(old: o, new_path: st.new_p, impact: st.impact, json: st.json, dot_assign: st.dot)),
+  }
+}
+
+/// Parses `zedc merge-driver` flags in `O(n)` time.
+local parse_merge_driver_args(args: [Utf8String]) -> #ok(MergeDriverArgs) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .items: [Utf8String] = [];
+    initial .output: Utf8String | #none = #none;
+    initial .json = false;
+    initial .dot = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "-o" || tok == "--output" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> {
+          output' = v;
+          i' = i + 2;
+        },
+      };
+    } else if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if tok == "--dot-assign" {
+      dot' = true;
+      i' = i + 1;
+    } else {
+      items' = items.push(tok);
+      i' = i + 1;
+    };
+  };
+  match st.err {
+    #none -> if st.items.len < 3 { #err("`zedc merge-driver` requires `<base> <ours> <theirs>`") } else {
+      #ok(
+        MergeDriverArgs(
+          base: st.items[0] else #outOfBounds -> "",
+          ours: st.items[1] else #outOfBounds -> "",
+          theirs: st.items[2] else #outOfBounds -> "",
+          output: st.output,
+          json: st.json,
+          dot_assign: st.dot,
+        ),
+      )
+    },
+    e -> #err(e),
+  }
+}
+
+/// Parses `zedc lsp` flags in `O(n)` time.
+local parse_lsp_args(args: [Utf8String]) -> #ok(LspArgs) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .max_w = canon_line_width();
+    initial .dot = false;
+    initial .once = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--max-width" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> match parse_uint_dec(v) {
+          #none -> {
+            err' = "invalid `--max-width` integer";
+          },
+          n -> {
+            max_w' = n;
+            i' = i + 2;
+          },
+        },
+      };
+    } else if tok == "--dot-assign" {
+      dot' = true;
+      i' = i + 1;
+    } else if tok == "--once" {
+      once' = true;
+      i' = i + 1;
+    } else {
+      err' = "unknown `lsp` flag `" ++ tok ++ "`";
+    };
+  };
+  match st.err { #none -> #ok(LspArgs(max_width: st.max_w, dot_assign: st.dot, once: st.once)), e -> #err(e) }
+}
+
+/// Parses `zedc proof update|check|inspect` flags in `O(n)` time.
+local parse_proof_args(args: [Utf8String]) -> #ok(ProofArgs) | #err(Utf8String) {
+  if args.len == 0 { #err("`zedc proof` requires subcommand `update`, `check`, or `inspect`") } else {
+    sub = args[0] else #outOfBounds -> "";
+    st = loop {
+      initial i = 1;
+      initial .file: Utf8String | #none = #none;
+      initial .pfile: Utf8String | #none = #none;
+      initial .json = false;
+      initial .dot = false;
+      initial .err: Utf8String | #none = #none;
+      while i < args.len && match err { #none -> true, _ -> false };
+      tok = args[i] else #outOfBounds -> "";
+      if tok == "--proof-file" {
+        match cli_need_val(args, i + 1, tok) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok(v) -> {
+            pfile' = v;
+            i' = i + 2;
+          },
+        };
+      } else if tok == "--json" {
+        json' = true;
+        i' = i + 1;
+      } else if tok == "--dot-assign" {
+        dot' = true;
+        i' = i + 1;
+      } else {
+        file' = tok;
+        i' = i + 1;
+      };
+    };
+    match st.err {
+      #none -> match st.file {
+        #none -> #err("`zedc proof` requires a `<FILE>`"),
+        f -> {
+          pa = ProofActionArgs(file: f, proof_file: st.pfile, json: st.json, dot_assign: st.dot);
+          act: ProofAction | #none = match sub {
+            "update" -> #proofUpdate(pa),
+            "check" -> #proofCheck(pa),
+            "inspect" -> #proofInspect(pa),
+            _ -> #none,
+          };
+          match act {
+            #none -> #err("unknown `proof` subcommand `" ++ sub ++ "`"),
+            a -> #ok(ProofArgs(action: a)),
+          }
+        },
+      },
+      e -> #err(e),
+    }
+  }
+}
+
+/// Parses `zedc abi dump` flags in `O(n)` time.
+local parse_abi_args(args: [Utf8String]) -> #ok(AbiArgs) | #err(Utf8String) {
+  if args.len == 0 || (args[0] else #outOfBounds -> "") != "dump" {
+    #err("`zedc abi` requires subcommand `dump`")
+  } else {
+    st = loop {
+      initial i = 1;
+      initial .file: Utf8String | #none = #none;
+      initial .prefix: Utf8String | #none = #none;
+      initial .header = false;
+      initial .json = false;
+      initial .dot = false;
+      initial .err: Utf8String | #none = #none;
+      while i < args.len && match err { #none -> true, _ -> false };
+      tok = args[i] else #outOfBounds -> "";
+      if tok == "--prefix" {
+        match cli_need_val(args, i + 1, tok) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok(v) -> {
+            prefix' = v;
+            i' = i + 2;
+          },
+        };
+      } else if tok == "--header" {
+        header' = true;
+        i' = i + 1;
+      } else if tok == "--json" {
+        json' = true;
+        i' = i + 1;
+      } else if tok == "--dot-assign" {
+        dot' = true;
+        i' = i + 1;
+      } else {
+        file' = tok;
+        i' = i + 1;
+      };
+    };
+    match st.err {
+      #none -> match st.file {
+        #none -> #err("`zedc abi dump` requires a `<FILE>`"),
+        f -> {
+          d = AbiDumpArgs(file: f, prefix: st.prefix, header: st.header, json: st.json, dot_assign: st.dot);
+          #ok(AbiArgs(action: #abiDump(d)))
+        },
+      },
+      e -> #err(e),
+    }
+  }
+}
+
+/// Parses `zedc mcp`, `zedc kernel`, and `zedc info` flags.
+local parse_proto_or_info(name: Utf8String, args: [Utf8String]) -> #ok(ToolingCommand) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .opt_path: Utf8String | #none = #none;
+    initial .once = false;
+    initial .json = false;
+    initial .dot = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--once" {
+      once' = true;
+      i' = i + 1;
+    } else if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if tok == "--dot-assign" {
+      dot' = true;
+      i' = i + 1;
+    } else if tok == "--root" || tok == "--connection-file" || tok == "--path" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> {
+          opt_path' = v;
+          i' = i + 2;
+        },
+      };
+    } else {
+      err' = "unknown `" ++ name ++ "` flag `" ++ tok ++ "`";
+    };
+  };
+  match st.err {
+    #none -> if name == "mcp" { #ok(#toolMcp(McpArgs(once: st.once, root: st.opt_path))) } else if name
+      == "kernel" {
+      #ok(#toolKernel(KernelArgs(connection_file: st.opt_path, once: st.once, dot_assign: st.dot)))
+    } else { #ok(#toolInfo(InfoArgs(path: st.opt_path, json: st.json))) },
+    e -> #err(e),
+  }
+}
+
+/// Parses `ToolingCommand` subcommands (`doc`, `diff`, `mcp`, `lsp`, `merge-driver`, `proof`, `abi`, `cover`,
+/// `ports`, `kernel`, `info`).
+///
+/// ## Params
+/// - [name]: Subcommand token.
+/// - [rest]: Remaining subcommand arguments.
+///
+/// ## Returns
+/// `#ok(ToolingCommand)` or `#err(reason)`.
+parse_tooling_subcommand(name: Utf8String, rest: [Utf8String]) -> #ok(ToolingCommand)
+  | #err(Utf8String) = match name {
+  "doc" -> match parse_doc_args(rest) { #err(e) -> #err(e), #ok(a) -> #ok(#toolDoc(a)) },
+  "diff" -> match parse_diff_args(rest) { #err(e) -> #err(e), #ok(a) -> #ok(#toolDiff(a)) },
+  "merge-driver" -> match parse_merge_driver_args(rest) {
+    #err(e) -> #err(e),
+    #ok(a) -> #ok(#toolMergeDriver(a)),
+  },
+  "lsp" -> match parse_lsp_args(rest) { #err(e) -> #err(e), #ok(a) -> #ok(#toolLsp(a)) },
+  "proof" -> match parse_proof_args(rest) { #err(e) -> #err(e), #ok(a) -> #ok(#toolProof(a)) },
+  "abi" -> match parse_abi_args(rest) { #err(e) -> #err(e), #ok(a) -> #ok(#toolAbi(a)) },
+  "cover" -> match parse_file_json_dot(rest, "cover") {
+    #err(e) -> #err(e),
+    #ok(t) -> {
+      (f, j, d) = t;
+      #ok(#toolCover(CoverArgs(file: f, json: j, dot_assign: d)))
+    },
+  },
+  "ports" -> match parse_file_json_dot(rest, "ports") {
+    #err(e) -> #err(e),
+    #ok(t) -> {
+      (f, j, d) = t;
+      #ok(#toolPorts(PortsArgs(file: f, json: j, dot_assign: d)))
+    },
+  },
+  "mcp" -> parse_proto_or_info("mcp", rest),
+  "kernel" -> parse_proto_or_info("kernel", rest),
+  "info" -> parse_proto_or_info("info", rest),
+  _ -> #err("unknown tooling subcommand `" ++ name ++ "`"),
+};

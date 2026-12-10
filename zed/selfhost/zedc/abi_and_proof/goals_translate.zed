@@ -1,0 +1,183 @@
+//! Iterative surface AST-to-`ProofExpr` contract translator for `zedc.abi_and_proof.goals`.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/goals.rs (`translate` and constant integer evaluation).
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops as ast_ops;
+
+import syntax.ast.ids.{ExprId};
+
+import verify.proof_kernel.expr.{
+  BinOp,
+  ProofExpr,
+  UnOp,
+  expr_binary,
+  expr_bool,
+  expr_int,
+  expr_unary,
+  expr_var,
+};
+
+import zedc.core.text.{parse_int_dec};
+
+/// Returns `true` iff [v] occurs in symbol list [vars].
+local sym_in_list(v: SymId, vars: [SymId]) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < vars.len && !hit;
+    eq = match vars[i] { #outOfBounds -> false, s -> s.raw == v.raw };
+    if eq {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Evaluates an integer literal AST node (or negated integer literal) to an exact integer, or `#none`.
+local eval_ast_const_int(ast: AstArena, it: StringInterner, id: ExprId) -> int | #none = match arena_expr(
+  ast,
+  id,
+) {
+  #int(sym) -> match interner_resolve(it, sym) { #none -> #none, raw -> parse_int_dec(raw) },
+  #unary(u) -> match u.op {
+    #neg -> match arena_expr(ast, u.operand) {
+      #int(sym) -> match interner_resolve(it, sym) {
+        #none -> #none,
+        raw -> match parse_int_dec(raw) { #none -> #none, v -> -v },
+      },
+      _ -> #none,
+    },
+    #not -> #none,
+  },
+  _ -> #none,
+};
+
+/// Maps an AST binary operator to a proof-kernel [BinOp], or `#none` when unsupported.
+local map_ast_binop(op: ast_ops.BinOp) -> BinOp | #none = match op {
+  #ge -> #ge,
+  #gt -> #gt,
+  #le -> #le,
+  #lt -> #lt,
+  #eq -> #eq,
+  #ne -> #ne,
+  #add -> #add,
+  #sub -> #sub,
+  #mul -> #mul,
+  #and -> #and,
+  #or -> #or,
+  _ -> #none,
+};
+
+/// Explicit work item for iterative AST-to-[ProofExpr] translation.
+local type TransStep = #visit(ExprId) | #applyUnary(UnOp) | #applyBinary(BinOp);
+
+/// Advances one `#visit(eid)` step of [translate_contract_expr].
+local visit_contract_node(
+  ast: AstArena,
+  it: StringInterner,
+  eid: ExprId,
+  vars: [SymId],
+  rest: [TransStep],
+  vals: [ProofExpr],
+) -> #ok(([TransStep], [ProofExpr])) | #err(Utf8String) = match arena_expr(ast, eid) {
+  #none -> #err("missing contract expression"),
+  #bool(b) -> #ok((rest, vals.push(expr_bool(b)))),
+  #int(_) -> match eval_ast_const_int(ast, it, eid) {
+    #none -> #err("invalid integer literal"),
+    iv -> #ok((rest, vals.push(expr_int(iv)))),
+  },
+  #name(v) -> if sym_in_list(v, vars) { #ok((rest, vals.push(expr_var(v)))) } else {
+    #err("contract expression has no replayable lowering")
+  },
+  #unary(u) -> {
+    uop: UnOp = match u.op { #neg -> #neg, #not -> #not };
+    #ok((rest.push(#applyUnary(uop)).push(#visit(u.operand)), vals))
+  },
+  #binary(bin) -> {
+    lhs_none = match eval_ast_const_int(ast, it, bin.lhs) { #none -> true, _ -> false };
+    rhs_none = match eval_ast_const_int(ast, it, bin.rhs) { #none -> true, _ -> false };
+    if bin.op == #mul && vars.len > 0 && lhs_none && rhs_none {
+      #err("non-linear goal cannot be certified by the linear integer proof kernel")
+    } else {
+      match map_ast_binop(bin.op) {
+        #none -> #err("unsupported binary contract operator"),
+        kop -> #ok((rest.push(#applyBinary(kop)).push(#visit(bin.rhs)).push(#visit(bin.lhs)), vals)),
+      }
+    }
+  },
+  _ -> #err("contract expression has no replayable lowering"),
+};
+
+/// Iteratively translates surface AST expression [root] into a kernel [ProofExpr].
+///
+/// Mirrors `translate` in `crates/zedc/src/abi_and_proof/goals.rs`, rejecting non-linear multiplication
+/// between non-constant operands fail-closed.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [it]: Symbol interner.
+/// - [root]: Root contract expression ID.
+/// - [vars]: In-scope binder symbols.
+///
+/// ## Returns
+/// `#ok(ProofExpr)` or `#err(reason)`.
+translate_contract_expr(ast: AstArena, it: StringInterner, root: ExprId, vars: [SymId]) -> #ok(ProofExpr)
+  | #err(Utf8String) {
+  st = loop {
+    initial .work: [TransStep] = [#visit(root)];
+    initial .vals: [ProofExpr] = [];
+    initial .err: Utf8String | #none = #none;
+    initial .done = false;
+    while !done;
+    match work.pop() {
+      #empty -> {
+        done' = true;
+      },
+      (rest, step) -> match step {
+        #visit(eid) -> match visit_contract_node(ast, it, eid, vars, rest, vals) {
+          #err(e) -> {
+            err' = e;
+            done' = true;
+          },
+          #ok(pair) -> {
+            (w2, v2) = pair;
+            work' = w2;
+            vals' = v2;
+          },
+        },
+        #applyUnary(uop) -> match vals.pop() {
+          #empty -> {
+            err' = "missing operand";
+            done' = true;
+          },
+          (vrest, arg) -> {
+            work' = rest;
+            vals' = vrest.push(expr_unary(uop, arg));
+          },
+        },
+        #applyBinary(bop) -> match vals.pop() {
+          #empty -> {
+            err' = "missing right operand";
+            done' = true;
+          },
+          (v1, rhs) -> match v1.pop() {
+            #empty -> {
+              err' = "missing left operand";
+              done' = true;
+            },
+            (v2, lhs) -> {
+              work' = rest;
+              vals' = v2.push(expr_binary(bop, lhs, rhs));
+            },
+          },
+        },
+      },
+    };
+  };
+  match st.err {
+    #none -> match st.vals.pop() { #empty -> #err("missing proposition"), (_, e) -> #ok(e) },
+    e -> #err(e),
+  }
+}

@@ -1,0 +1,458 @@
+//! Unified [LivePatchEngine] orchestrating atomic 3-checkpoint diffing, reconciliation, and 4-tier recovery.
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/engine.rs (`design/05-08`).
+
+import driver.live_patch.code_table.{
+  LiveCodeTable,
+  code_table_drain_retired,
+  code_table_is_alpha_cutoff_o1,
+  code_table_tombstone_slot,
+  code_table_unpin_epoch,
+  live_code_table_new,
+  verify_patch_authority,
+};
+
+import driver.live_patch.diff.{ReactiveDiffPlan, SlotEdit, apply_reactive_specs};
+
+import driver.live_patch.reconcile.{
+  LiveValueStore,
+  live_value_store_new,
+  value_store_active_handles,
+  value_store_migrate_record,
+  value_store_reconcile_cells,
+};
+
+import driver.live_patch.reconcile_handles.{
+  value_store_clear_all,
+  value_store_reconcile_closures,
+  value_store_reconcile_handles,
+};
+
+import driver.live_patch.recovery.{RecoveryContext, recover_paused_stack};
+
+import driver.live_patch.stack_osr.{
+  LiveStackSnapshot,
+  OsrTargetSpec,
+  PortReplayEntry,
+  SafepointBarrier,
+  WaveCheckpoint,
+  live_stack_clear_all,
+  safepoint_barrier_new,
+  safepoint_cancel_speculative_lanes,
+  safepoint_clear_request,
+  safepoint_request_patch,
+};
+
+import driver.live_patch.txn.{RecordMigrateReq, patch_undo_begin, patch_undo_rollback, preflight_patch};
+
+import driver.live_patch.types.{
+  FnSlotId,
+  IrreversibleEffectPolicy,
+  LiveHeapState,
+  LivePatchCap,
+  LivePatchError,
+  LivePatchReport,
+  LiveWord,
+  SandboxedReplayHost,
+  live_patch_report_new,
+};
+
+import hash.digest.{Digest};
+
+import resolve.deps.text.{int_to_str};
+
+import zir.arr.{get_int};
+
+/// Bundled live patch transaction request applied atomically at a clean safepoint.
+///
+/// ## Fields
+/// - [cap]: Capability token authorizing splice and capability containment.
+/// - [edits]: Candidate edited function specifications.
+/// - [removed_slots]: Function slots explicitly removed by this patch.
+/// - [schema_migrations]: Structural record schema migrations.
+/// - [new_capture_layouts]: Updated closure capture layouts keyed by slot.
+/// - [new_handle_descriptors]: Updated static descriptors for diffable handles.
+/// - [osr_targets]: Static OSR proofs for Tier-1 in-place stack migration.
+/// - [preserved_idempotent_writes]: Preserved `idempotentWrite` key sets per slot.
+/// - [effect_policy]: Policy governing Tier-3 frames with irreversible external writes.
+/// - [wave_checkpoint]: Optional wave checkpoint for Tier-3 Policy B replay.
+/// - [replay_log]: Recorded deterministic port stream.
+/// - [speculative_lane_counts]: Active speculative `ParFork` group lane counts.
+/// - [policy_b_sandbox]: Optional sandbox witness authorizing Policy B replay.
+/// - [downstream_alphas]: Precomputed downstream recheck map `slot -> new_alpha`.
+/// - [reeval_words]: Precomputed re-evaluated cell words `val_id -> LiveWord`.
+/// - [has_wind_forward]: True when a wind-forward port replayer is supplied.
+/// - [has_osr_init]: True when an OSR pure-local initializer is supplied.
+struct PatchRequest {
+  cap: LivePatchCap,
+  edits: [SlotEdit],
+  removed_slots: [FnSlotId],
+  schema_migrations: [RecordMigrateReq],
+  new_capture_layouts: Map(int, Digest),
+  new_handle_descriptors: Map(int, Digest),
+  osr_targets: Map(int, OsrTargetSpec),
+  preserved_idempotent_writes: Map(int, Set(Utf8String)),
+  effect_policy: IrreversibleEffectPolicy,
+  wave_checkpoint: WaveCheckpoint | #none,
+  replay_log: [PortReplayEntry],
+  speculative_lane_counts: [int],
+  policy_b_sandbox: SandboxedReplayHost | #none,
+  downstream_alphas: Map(int, Digest),
+  reeval_words: Map(int, LiveWord),
+  has_wind_forward: bool,
+  has_osr_init: bool,
+}
+
+/// Complete reactive live runtime evolution engine (`LivePatchEngine`).
+///
+/// ## Fields
+/// - [code]: Indirect slot table, reverse call graph, and QSBR W^X code page reclamation.
+/// - [values]: Provenance-coned Perceus RC memo, record, closure, and retained-handle store.
+/// - [barrier]: Cooperative safepoint barrier for pause and speculative lane cancellation.
+struct LivePatchEngine { code: LiveCodeTable, values: LiveValueStore, barrier: SafepointBarrier }
+
+/// Creates an empty [LivePatchEngine].
+///
+/// ## Returns
+/// Empty [LivePatchEngine].
+live_patch_engine_new() -> LivePatchEngine = LivePatchEngine(
+  code: live_code_table_new(),
+  values: live_value_store_new(),
+  barrier: safepoint_barrier_new(),
+);
+
+/// Checks if every edit in [req] cuts off in `O(1)` at Checkpoint 1 (identical signature and alpha hash).
+///
+/// ## Params
+/// - [code]: Live code table.
+/// - [req]: Patch request.
+///
+/// ## Returns
+/// `true` when Checkpoint-1 fast path applies.
+local is_fast_alpha_cutoff(code: LiveCodeTable, req: PatchRequest) -> bool {
+  if req.removed_slots.len > 0 || req.schema_migrations.len > 0 || req.edits.len == 0 { false } else {
+    loop i {
+      initial .ok = true;
+      while i < req.edits.len && ok;
+      ok' = match req.edits[i] {
+        #outOfBounds -> ok,
+        ed -> if !code_table_is_alpha_cutoff_o1(code, ed.slot, ed.spec.sig_hash, ed.spec.alpha_hash) {
+          false
+        } else { ok },
+      };
+    }.ok
+  }
+}
+
+/// Return type alias for [run_reconcile_phase].
+local type ReconcilePhaseRes = #ok((LiveValueStore, LiveHeapState, LivePatchReport, Set(int), Set(int)))
+  | #err(LivePatchError);
+
+/// Runs schema migrations, closure reconciliation, and handle reconciliation for one paused transaction.
+///
+/// ## Params
+/// - [values]: Value store.
+/// - [heap]: Live heap tracker.
+/// - [code]: Updated code table.
+/// - [diff]: Reactive diff plan.
+/// - [removed_set]: Set of removed function slots.
+/// - [req]: Patch request.
+/// - [report]: Telemetry report.
+///
+/// ## Returns
+/// [ReconcilePhaseRes].
+local run_reconcile_phase(
+  values: LiveValueStore,
+  heap: LiveHeapState,
+  code: LiveCodeTable,
+  diff: ReactiveDiffPlan,
+  removed_set: Set(int),
+  req: PatchRequest,
+  report: LivePatchReport,
+) -> ReconcilePhaseRes = match value_store_reconcile_cells(
+  values,
+  heap,
+  code,
+  diff.changed_slots,
+  removed_set,
+  req.reeval_words,
+  report,
+) {
+  #err(e) -> #err(e),
+  #ok(t1) -> {
+    (v1, h1, r1) = t1;
+    mig_st = loop i {
+      initial .cv = v1;
+      initial .ch = h1;
+      initial .cr = r1;
+      initial .incompat: Set(int) = Set();
+      initial .err: LivePatchError | #none = #none;
+      while i < req.schema_migrations.len && match err { #none -> true, _ -> false };
+      (ncv, nch, ncr, ninc, nerr) = match req.schema_migrations[i] {
+        #outOfBounds -> (cv, ch, cr, incompat, err),
+        mr -> match value_store_migrate_record(cv, ch, mr.val_id, mr.plan, cr) {
+          #err(e) -> (cv, ch, cr, incompat, e),
+          #ok(q) -> {
+            (v2, h2, r2, out) = q;
+            inc2 = match out { #incompatible(_, _) -> incompat.insert(mr.plan.old_schema_id), _ -> incompat };
+            (v2, h2, r2, inc2, err)
+          },
+        },
+      };
+      cv' = ncv;
+      ch' = nch;
+      cr' = ncr;
+      incompat' = ninc;
+      err' = nerr;
+    };
+    match mig_st.err {
+      #none -> match value_store_reconcile_closures(
+        mig_st.cv,
+        mig_st.ch,
+        code,
+        diff.changed_slots,
+        removed_set,
+        req.new_capture_layouts,
+        mig_st.cr,
+      ) {
+        #err(e) -> #err(e),
+        #ok(q2) -> {
+          (v3, h3, r3, stale_list) = q2;
+          stale_set = loop i {
+            initial .s: Set(int) = Set();
+            while i < stale_list.len;
+            s' = s.insert(get_int(stale_list, i, -1));
+          }.s;
+          (v4, r4) = value_store_reconcile_handles(
+            v3,
+            diff.invalidated_retained_ports,
+            removed_set,
+            req.new_handle_descriptors,
+            r3,
+          );
+          #ok((v4, h3, r4, stale_set, mig_st.incompat))
+        },
+      },
+      e -> #err(e),
+    }
+  },
+};
+
+/// Executes a complete, atomic cooperative live patch transaction (`design/05-08 §4`).
+///
+/// ## Params
+/// - [engine]: Live patch engine.
+/// - [heap]: Live heap tracker.
+/// - [stack]: Paused stack snapshot.
+/// - [req]: Patch request.
+///
+/// ## Returns
+/// `#ok((LivePatchEngine, LiveHeapState, LiveStackSnapshot, LivePatchReport))` or `#err`.
+engine_apply_patch_transaction(
+  engine: LivePatchEngine,
+  heap: LiveHeapState,
+  stack: LiveStackSnapshot,
+  req: PatchRequest,
+) -> #ok((LivePatchEngine, LiveHeapState, LiveStackSnapshot, LivePatchReport)) | #err(LivePatchError) {
+  auth_err = loop i {
+    initial .err: LivePatchError | #none = #none;
+    while i < req.edits.len && match err { #none -> true, _ -> false };
+    err' = match req.edits[i] {
+      #outOfBounds -> err,
+      ed -> match verify_patch_authority(req.cap, ed.spec) { #err(e) -> e, #ok -> err },
+    };
+  }.err;
+  match auth_err {
+    #none -> if is_fast_alpha_cutoff(engine.code, req) {
+      rep = live_patch_report_new(#alphaCutoff, #tier0ZeroRewind) with {
+        alpha_cutoff_count = req.edits.len,
+        values_reused_o1 = engine.values.cells.len,
+        live_objects_after = heap.live_objects,
+      };
+      #ok((engine, heap, stack, rep))
+    } else {
+      b1 = safepoint_request_patch(engine.barrier);
+      cancelled = safepoint_cancel_speculative_lanes(req.speculative_lane_counts);
+      b2 = safepoint_clear_request(b1);
+      undo = patch_undo_begin(engine.code, engine.values, heap);
+      match run_paused_body(engine with { barrier = b2 }, heap, stack, req, cancelled) {
+        #err(e) -> {
+          (c0, v0, h0) = patch_undo_rollback(undo);
+          _ = (c0, v0, h0);
+          #err(e)
+        },
+        #ok(quad) -> #ok(quad),
+      }
+    },
+    e -> #err(e),
+  }
+}
+
+/// Tombstones all slots listed in [removed_slots] against [code].
+local tombstone_removed_slots(code: LiveCodeTable, cap: LivePatchCap, removed_slots: [FnSlotId]) -> #ok(
+  (LiveCodeTable, Set(int)),
+)
+  | #err(LivePatchError) {
+  st = loop i {
+    initial .c = code;
+    initial .rset: Set(int) = Set();
+    initial .err: LivePatchError | #none = #none;
+    while i < removed_slots.len && match err { #none -> true, _ -> false };
+    slot = get_int(removed_slots, i, -1);
+    (nc, nr, ne) = match code_table_tombstone_slot(c, cap, slot) {
+      #err(e) -> (c, rset, e),
+      #ok(c2) -> (c2, rset.insert(slot), err),
+    };
+    c' = nc;
+    rset' = nr;
+    err' = ne;
+  };
+  match st.err { #none -> #ok((st.c, st.rset)), e -> #err(e) }
+}
+
+/// Runs the paused patch stages (preflight, tombstones, reactive diff, reconcile, 4-tier recovery, drain).
+local run_paused_body(
+  engine: LivePatchEngine,
+  heap: LiveHeapState,
+  stack: LiveStackSnapshot,
+  req: PatchRequest,
+  cancelled: int,
+) -> #ok((LivePatchEngine, LiveHeapState, LiveStackSnapshot, LivePatchReport))
+  | #err(LivePatchError) = match preflight_patch(
+  engine.code,
+  engine.values,
+  req.cap,
+  req.edits,
+  req.removed_slots,
+  req.schema_migrations,
+) {
+  #err(e) -> #err(e),
+  #ok -> match tombstone_removed_slots(engine.code, req.cap, req.removed_slots) {
+    #err(e) -> #err(e),
+    #ok(tr) -> {
+      (c0, rset) = tr;
+      match apply_reactive_specs(c0, req.cap, req.edits, req.downstream_alphas) {
+        #err(e) -> #err(e),
+        #ok(dp) -> {
+          (c1, diff) = dp;
+          rep0 = live_patch_report_new(diff.checkpoint, #tier0ZeroRewind) with {
+            cancelled_speculative_lanes = cancelled,
+            alpha_cutoff_count = diff.alpha_cutoff.len + diff.downstream_alpha_cutoffs.len,
+            sig_cutoff_count = diff.body_only_changed.len,
+            recompiled_count = diff.changed_slots.len,
+            invalidated_specializations = diff.invalidated_specializations.len,
+            invalidated_retained_ports = diff.invalidated_retained_ports.len,
+          };
+          match run_reconcile_phase(engine.values, heap, c1, diff, rset, req, rep0) {
+            #err(e) -> #err(e),
+            #ok(rec5) -> {
+              (v1, h1, rep1, stale_cl, incompat_sch) = rec5;
+              rec_ctx = RecoveryContext(
+                changed_slots: diff.changed_slots.union(rset),
+                stale_closures: stale_cl,
+                incompatible_schemas: incompat_sch,
+                osr_targets: req.osr_targets,
+                preserved_idempotent_writes: req.preserved_idempotent_writes,
+                replay_log: req.replay_log,
+                policy: req.effect_policy,
+                wave_checkpoint: req.wave_checkpoint,
+                policy_b_sandbox: req.policy_b_sandbox,
+                has_wind_forward: req.has_wind_forward,
+                has_osr_init: req.has_osr_init,
+              );
+              match recover_paused_stack(h1, c1, stack, rec_ctx, rep1) {
+                #err(e) -> #err(e),
+                #ok(r5) -> {
+                  (h2, c2, s2, rep2, _tier) = r5;
+                  (c3, reclaimed) = code_table_drain_retired(c2);
+                  retained = c3.retired_pages.len;
+                  leaked_pages = if s2.deferred_epochs.len == 0 then retained else 0;
+                  fin_rep = rep2 with {
+                    reclaimed_code_pages = reclaimed,
+                    old_versions_retained = retained,
+                    live_objects_after = h2.live_objects,
+                    leaked_code_pages = leaked_pages,
+                  };
+                  #ok((engine with { code = c3, values = v1 }, h2, s2, fin_rep))
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  },
+};
+
+/// Completes all in-flight Tier-3 Policy-A deferred frames on return, reclaiming superseded pages.
+///
+/// ## Params
+/// - [engine]: Live patch engine.
+/// - [stack]: Active stack snapshot.
+///
+/// ## Returns
+/// `(LivePatchEngine, LiveStackSnapshot, int)` with total reclaimed code pages.
+engine_complete_deferred_frames(engine: LivePatchEngine, stack: LiveStackSnapshot) -> (
+  LivePatchEngine,
+  LiveStackSnapshot,
+  int,
+) {
+  st = loop i {
+    initial .c = engine.code;
+    initial .reclaimed = 0;
+    while i < stack.deferred_epochs.len;
+    (nc, nrec) = match stack.deferred_epochs[i] {
+      #outOfBounds -> (c, reclaimed),
+      pair -> {
+        (_, ep) = pair;
+        (c2, rec) = code_table_unpin_epoch(c, ep);
+        (c2, reclaimed + rec)
+      },
+    };
+    c' = nc;
+    reclaimed' = nrec;
+  };
+  (engine with { code = st.c }, stack with { deferred_epochs = [] }, st.reclaimed)
+}
+
+/// Releases every owned word across values and stack, verifying zero leaked objects/pages/handles.
+///
+/// ## Params
+/// - [engine]: Live patch engine.
+/// - [heap]: Live heap tracker.
+/// - [stack]: Active stack snapshot.
+///
+/// ## Returns
+/// `#ok((LivePatchEngine, LiveHeapState, LiveStackSnapshot))` or `#err(LivePatchError)`.
+engine_shutdown_and_verify_zero_leaks(
+  engine: LivePatchEngine,
+  heap: LiveHeapState,
+  stack: LiveStackSnapshot,
+) -> #ok((LivePatchEngine, LiveHeapState, LiveStackSnapshot)) | #err(LivePatchError) {
+  (e1, s1, _) = engine_complete_deferred_frames(engine, stack);
+  match live_stack_clear_all(s1, heap) {
+    #err(e) -> #err(e),
+    #ok(p1) -> {
+      (s2, h1) = p1;
+      match value_store_clear_all(e1.values, h1) {
+        #err(e) -> #err(e),
+        #ok(p2) -> {
+          (v2, h2) = p2;
+          (c2, _) = code_table_drain_retired(e1.code);
+          live = h2.live_objects;
+          leaked_pages = c2.retired_pages.len;
+          live_handles = value_store_active_handles(v2);
+          if live != 0 || leaked_pages != 0 || live_handles != 0 {
+            msg = "teardown conservation failed: live_objects="
+              ++ int_to_str(live)
+              ++ ", retired_pages="
+              ++ int_to_str(leaked_pages)
+              ++ ", active_handles="
+              ++ int_to_str(live_handles);
+            #err(#lpIntegrityViolation(msg))
+          } else { #ok((e1 with { code = c2, values = v2 }, h2, s2)) }
+        },
+      }
+    },
+  }
+}

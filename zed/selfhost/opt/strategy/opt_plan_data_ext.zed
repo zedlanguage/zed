@@ -1,0 +1,138 @@
+//! Static `OptStageDescriptor` definitions (`8..16`) split cleanly from `opt.strategy.opt_plan_data`.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/opt_plan_data.rs (`8..16`) verbatim so every `.zed` file stays well
+//! under 500 LOC.
+//!
+//! ## Invariants
+//! - Every stage name, phase, complexity, flag, prerequisite, linked classical pass list, and linked proof
+//!   unlock list matches Rust `opt_plan_data.rs` byte-for-byte.
+
+import opt.strategy.opt_plan_types.{OptStageDescriptor};
+
+/// Returns the descriptor for `TrapAndBoundsElision`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#trapAndBoundsElision`.
+s_trap_and_bounds_elision() -> OptStageDescriptor = OptStageDescriptor(
+  id: #trapAndBoundsElision,
+  phase: #proofDrivenUnlocks,
+  name: "trap_and_bounds_elision",
+  complexity: #oN,
+  debug_safe: true,
+  cryptosafe_safe: true,
+  requires_stages: [#tier1LinearCanonicalizer],
+  linked_classical_passes: [#correlatedValuePropVrp, #boundsCheckElim],
+  linked_proof_unlocks: [#trapElisionDivOverflowNan, #boundsCheckElisionOrSingleBranch],
+);
+
+/// Returns the descriptor for `EvlSimdAndQuantLower`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#evlSimdAndQuantLower`.
+s_evl_simd_and_quant_lower() -> OptStageDescriptor = OptStageDescriptor(
+  id: #evlSimdAndQuantLower,
+  phase: #simdQuantApprox,
+  name: "evl_simd_and_quant_lower",
+  complexity: #oNLogN,
+  debug_safe: false,
+  cryptosafe_safe: true,
+  requires_stages: [#trapAndBoundsElision],
+  linked_classical_passes: [#loopVectorize, #slpVectorizer],
+  linked_proof_unlocks: [#aliasFreeVectorization],
+);
+
+/// Returns the descriptor for `FastDivInvariantHoist`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#fastDivInvariantHoist`.
+s_fast_div_invariant_hoist() -> OptStageDescriptor = OptStageDescriptor(
+  id: #fastDivInvariantHoist,
+  phase: #simdQuantApprox,
+  name: "fast_div_invariant_hoist",
+  complexity: #oN,
+  debug_safe: false,
+  cryptosafe_safe: true,
+  requires_stages: [#trapAndBoundsElision],
+  linked_classical_passes: [#strengthReductionFastDiv],
+  linked_proof_unlocks: [#fastDivInvariantHoist],
+);
+
+/// Returns the descriptor for `BoundaryUnswitchTiling`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#boundaryUnswitchTiling`.
+s_boundary_unswitch_tiling() -> OptStageDescriptor = OptStageDescriptor(
+  id: #boundaryUnswitchTiling,
+  phase: #simdQuantApprox,
+  name: "boundary_unswitch_tiling",
+  complexity: #oN,
+  debug_safe: false,
+  cryptosafe_safe: false,
+  requires_stages: [#trapAndBoundsElision],
+  linked_classical_passes: [#loopUnswitch],
+  linked_proof_unlocks: [#boundsCheckElisionOrSingleBranch],
+);
+
+/// Returns the descriptor for `ParForkAndDagSchedulePlan`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#parForkAndDagSchedulePlan`.
+s_par_fork_and_dag_schedule_plan() -> OptStageDescriptor = OptStageDescriptor(
+  id: #parForkAndDagSchedulePlan,
+  phase: #parallelAndSpecPlan,
+  name: "par_fork_and_dag_schedule_plan",
+  complexity: #oNLogN,
+  debug_safe: false,
+  cryptosafe_safe: false,
+  requires_stages: [#trapAndBoundsElision],
+  linked_classical_passes: [#licm],
+  linked_proof_unlocks: [#calmBarrierElimination],
+);
+
+/// Returns the descriptor for `SpeculativeSelectPlan`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#speculativeSelectPlan`.
+s_speculative_select_plan() -> OptStageDescriptor = OptStageDescriptor(
+  id: #speculativeSelectPlan,
+  phase: #parallelAndSpecPlan,
+  name: "speculative_select_plan",
+  complexity: #oN,
+  debug_safe: false,
+  cryptosafe_safe: false,
+  requires_stages: [#parForkAndDagSchedulePlan],
+  linked_classical_passes: [#speculativeExecution],
+  linked_proof_unlocks: [#pureSpeculativeHoist],
+);
+
+/// Returns the descriptor for `PureZedSsaLinearScanPrep`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#pureZedSsaLinearScanPrep`.
+s_pure_zed_ssa_linear_scan_prep() -> OptStageDescriptor = OptStageDescriptor(
+  id: #pureZedSsaLinearScanPrep,
+  phase: #verifyAndEmit,
+  name: "pure_zed_ssa_linear_scan_prep",
+  complexity: #oNLogN,
+  debug_safe: true,
+  cryptosafe_safe: true,
+  requires_stages: [#tier1LinearCanonicalizer],
+  linked_classical_passes: [#instructionSelect, #registerAlloc],
+  linked_proof_unlocks: [#defunctionalizeAndTrmc, #cryptosafeBranchlessGuard],
+);
+
+/// Returns the descriptor for `ZedVerifyCertEmit`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#zedVerifyCertEmit`.
+s_zed_verify_cert_emit() -> OptStageDescriptor = OptStageDescriptor(
+  id: #zedVerifyCertEmit,
+  phase: #verifyAndEmit,
+  name: "zed_verify_cert_emit",
+  complexity: #oN,
+  debug_safe: true,
+  cryptosafe_safe: true,
+  requires_stages: [#tier1LinearCanonicalizer],
+  linked_classical_passes: [#ifConversion],
+  linked_proof_unlocks: [#cryptosafeBranchlessGuard],
+);

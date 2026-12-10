@@ -1,0 +1,157 @@
+//! `O(n log n)` `KpTrie`-backed key-transforming `Reindex` materialization
+//! (`zed/selfhost/kernel/family_reindex.zed`).
+//!
+//! Extracted from `crates/zed-kernel/src/family_fold.rs` (`ensure_reindex_materialized`) to keep every module
+//! under 500 LOC.
+
+import intern.interner.{SymId};
+
+import kernel.eval_hooks.{EvalBreakUnitRes, EvalBreakValRes, EvalHooks, call_materialize_family_id};
+
+import kernel.eval_prov.{session_record_reindex_prov};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
+
+import kernel.eval_types.{EvalBreak};
+
+import kernel.family.{family_get, family_is_unbounded, opt_family_id_some};
+
+import kernel.family_discard.{eval_entry_body};
+
+import kernel.family_mat.{normalize_key_if_lazy};
+
+import kernel.family_ops.{FlatKeyPathEntry, cut_unbound_keypath, flatten_keypaths};
+
+import kernel.family_trie.{KpTrie, kp_trie_insert, kp_trie_new, kp_trie_to_entries};
+
+import kernel.fix_tx.{session_cache_reindex_map, session_in_fix_discovery};
+
+import kernel.lineage.{OptSym};
+
+import kernel.lineage_hooks.{OptTermId};
+
+import kernel.value_types.{FamilyId, RecordEntry, TermId, ValId, val_get};
+
+/// Processes one flattened `(path, leaf)` entry during [ensure_reindex_materialized].
+local step_reindex_entry(
+  s: EvalSession,
+  h: EvalHooks,
+  fid: FamilyId,
+  source: FamilyId,
+  kv: SymId,
+  vv: OptSym,
+  new_key: TermId,
+  new_val: OptTermId,
+  fe: FlatKeyPathEntry,
+  trie: KpTrie,
+) -> #ok(s: EvalSession, trie: KpTrie) | #brk(s: EvalSession, brk: EvalBreak) {
+  (s1, key_arg) = if fe.path.len == 1 { (s, fe.path[0] else #outOfBounds -> ValId(raw: 0)) } else {
+    session_alloc_val(s, #keyPath(fe.path))
+  };
+  b0 = [RecordEntry(key: kv, val: key_arg)];
+  binds = if vv.valid then b0.push(RecordEntry(key: vv.sym, val: fe.leaf)) else b0;
+  match eval_entry_body(s1, h, #reindex, fid, key_arg, binds, new_key) {
+    #brk(s2, b) -> #brk(s2, b),
+    #ok(s2, raw_nk) -> match normalize_key_if_lazy(s2, h, raw_nk) {
+      #brk(s3, b) -> #brk(s3, b),
+      #ok(s3, nk) -> {
+        cut = cut_unbound_keypath(s3.store.vals, nk);
+        if !cut.valid { #ok(s3, trie) } else {
+          leaf_res: EvalBreakValRes = if cut.hit_unbound
+            || match val_get(s3.store.vals, fe.leaf) { #unboundKey -> true, _ -> false } {
+            (s4, emp) = session_alloc_val(s3, #family([]));
+            #ok(s4, emp)
+          } else if new_val.valid {
+            eval_entry_body(s3, h, #reindex, fid, key_arg, binds, new_val.tid)
+          } else { #ok(s3, fe.leaf) };
+          match leaf_res {
+            #brk(s4, b) -> #brk(s4, b),
+            #ok(s4, out_leaf) -> match kp_trie_insert(s4.store.vals, trie, cut.kept, out_leaf) {
+              #err(va5, e) -> #brk(session_with_va(s4, va5), #err(e)),
+              #ok(va5, t5) -> {
+                s5 = session_with_va(s4, va5);
+                s6 = if s5.provenance.active && !session_in_fix_discovery(s5) {
+                  session_record_reindex_prov(
+                    s5,
+                    opt_family_id_some(source),
+                    new_key,
+                    fe.path,
+                    cut.kept,
+                    out_leaf,
+                  )
+                } else { s5 };
+                #ok(s6, t5)
+              },
+            },
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Loop state for [ensure_reindex_materialized].
+local struct ReindexLoopSt { s: EvalSession, trie: KpTrie, has_brk: bool, brk_v: EvalBreak }
+
+/// Steps [ensure_reindex_materialized] once for flattened entry [fe].
+local step_reindex_loop(
+  st: ReindexLoopSt,
+  h: EvalHooks,
+  fid: FamilyId,
+  source: FamilyId,
+  kv: SymId,
+  vv: OptSym,
+  new_key: TermId,
+  new_val: OptTermId,
+  fe: FlatKeyPathEntry,
+) -> ReindexLoopSt = match step_reindex_entry(st.s, h, fid, source, kv, vv, new_key, new_val, fe, st.trie) {
+  #brk(s3, b) -> st with { s = s3, has_brk = true, brk_v = b },
+  #ok(s3, t3) -> st with { s = s3, trie = t3 },
+};
+
+/// Materializes a key-transforming `Reindex` node in place once (`ensure_reindex_materialized`).
+ensure_reindex_materialized(s: EvalSession, h: EvalHooks, fid: FamilyId) -> EvalBreakUnitRes {
+  nd = family_get(s.families, fid);
+  if !nd.valid { #brk(s, #err(#typeMismatch(#at))) } else {
+    match nd.node {
+      #reindex(source, kv, vv, new_key, new_val, _, _, mat) -> if mat.valid {
+        #ok(s)
+      } else if family_is_unbounded(s.families, source) { #brk(s, #err(#unboundedFamily("reindex"))) } else {
+        match call_materialize_family_id(s, h, source) {
+          #brk(s1, b) -> #brk(s1, b),
+          #ok(s1, src_map) -> {
+            (va2, flat) = flatten_keypaths(s1.store.vals, src_map, s1.interner);
+            s2 = session_with_va(s1, va2);
+            empty_v: [ValId] = [];
+            d_fe = FlatKeyPathEntry(path: empty_v, leaf: ValId(raw: 0));
+            st = loop i {
+              initial .cur = ReindexLoopSt(
+                s: s2,
+                trie: kp_trie_new(),
+                has_brk: false,
+                brk_v: #err(#outOfFuel),
+              );
+              while i < flat.len && !cur.has_brk;
+              cur' = step_reindex_loop(
+                cur,
+                h,
+                fid,
+                source,
+                kv,
+                vv,
+                new_key,
+                new_val,
+                flat[i] else #outOfBounds -> d_fe,
+              );
+            }.cur;
+            if st.has_brk { #brk(st.s, st.brk_v) } else {
+              (va3, out_es) = kp_trie_to_entries(st.s.store.vals, st.trie);
+              #ok(session_cache_reindex_map(session_with_va(st.s, va3), fid, out_es))
+            }
+          },
+        }
+      },
+      _ -> #brk(s, #err(#typeMismatch(#at))),
+    }
+  }
+}

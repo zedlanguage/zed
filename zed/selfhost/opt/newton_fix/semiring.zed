@@ -1,0 +1,366 @@
+//! Exact 64-bit unsigned and 128-bit signed helpers, unified semiring types, and built-in `BoolSemiring` and
+//! `TropicalU64` implementations.
+//!
+//! Mirrors: crates/zed-opt/src/newton_fix/semiring.rs (core traits, `BoolSemiring`, and `TropicalU64`) in
+//! pure `SyntaxMode::DotAssign` Zed. Remaining concrete built-ins (`TropicalI64`, `MinMaxBottleneck`,
+//! `TropicalWeighted`, `BitsetSemiring`, and `Trop128` ops) live in `opt.newton_fix.semiring_ext`, and
+//! unified dispatch lives in `opt.newton_fix.semiring_ops`.
+//!
+//! ## Invariants
+//! - Unsigned 64-bit values (`u64`) live directly in `[0, 2^64 - 1]` inside Zed's exact `int`
+//!   (`u64::MAX == 18446744073709551615`), with exact unsigned comparison ([u64_cmp]) and exact saturating
+//!   addition ([u64_sat_add]).
+//! - Exact 128-bit signed arithmetic ([i128_checked_add]) enforces Rust's exact `[-2^127, 2^127 - 1]` range
+//!   directly over Zed's arbitrary-precision `int`.
+
+/// Three-way comparison ordering mirroring `std::cmp::Ordering`.
+///
+/// ## Variants
+/// - [#ordLt]: Left operand precedes (or is strictly better than) right operand.
+/// - [#ordEq]: Operands compare equal.
+/// - [#ordGt]: Left operand follows (or is strictly worse than) right operand.
+type SemiOrdering = #ordLt | #ordEq | #ordGt;
+
+/// Exact signed 128-bit tropical payload mirroring Rust `Option<i128>` (`None` = `-∞`).
+///
+/// ## Variants
+/// - [#signedNegInf]: Unbounded negative-cycle limit (`-∞`).
+/// - [#signedFin]: Exact finite signed 128-bit weight stored in Zed's arbitrary-precision `int`.
+type SignedI128Val = #signedNegInf | #signedFin(int);
+
+/// Optional signed-tropical decoding hook result mirroring `Option<Option<i128>>`.
+///
+/// ## Variants
+/// - [#noSignedTrop]: Not a signed-tropical semiring, or value is `+∞` (`zero`).
+/// - [#hasSignedTrop]: Decoded [SignedI128Val] (`-∞` or finite `i128`).
+type OptSignedI128 = #noSignedTrop | #hasSignedTrop(SignedI128Val);
+
+/// Tag identifying which concrete closed idempotent semiring governs a polynomial system.
+///
+/// ## Variants
+/// - [#boolSemi]: Boolean reachability semiring `(bool, ||, &&, false, true)`.
+/// - [#tropicalU64]: Non-negative min-plus tropical semiring `(u64 ∪ {+∞}, min, +, +∞, 0)`.
+/// - [#tropicalI64]: Signed extended tropical semiring `(i64 ∪ {-∞, +∞}, min, +, +∞, 0)`.
+/// - [#minMaxBottleneck]: Widest-path bottleneck semiring `(u64, max, min, 0, u64::MAX)`.
+/// - [#tropicalWeighted]: Lexicographic `(cost, weight)` tropical semiring.
+/// - [#bitsetSemi]: 64-lane provenance/capability bitset semiring `(u64, |, &, 0, u64::MAX)`.
+/// - [#trop128]: Internal exact `i128` signed tropical semiring used by `tropical_exact`.
+type SemiringKind = #boolSemi
+  | #tropicalU64
+  | #tropicalI64
+  | #minMaxBottleneck
+  | #tropicalWeighted
+  | #bitsetSemi
+  | #trop128;
+
+/// Unified value carrier for all built-in idempotent semirings and exact `Trop128`.
+///
+/// ## Variants
+/// - [#boolSemi]: Element of [BoolSemiring].
+/// - [#tropU64Fin]: Finite `u64` element of [TropicalU64] stored as raw 64-bit word.
+/// - [#tropU64Inf]: Additive identity (`+∞`) of [TropicalU64].
+/// - [#tropI64NegInf]: Unbounded negative limit (`-∞`) of `TropicalI64`.
+/// - [#tropI64Fin]: Finite signed `i64` element of `TropicalI64`.
+/// - [#tropI64Overflow]: Sticky overflow poison outside the signed 64-bit output range.
+/// - [#tropI64Inf]: Additive identity (`+∞`) of `TropicalI64`.
+/// - [#minMax]: Capacity `u64` element of `MinMaxBottleneck` stored as raw 64-bit word.
+/// - [#tropWFin]: Finite `(primary_cost, secondary_weight)` element of `TropicalWeighted`.
+/// - [#tropWInf]: Additive identity (`+∞`) of `TropicalWeighted`.
+/// - [#bitset]: 64-lane mask element of `BitsetSemiring` stored as raw 64-bit word.
+/// - [#trop128NegInf]: Unbounded negative limit (`-∞`) of exact `Trop128`.
+/// - [#trop128Fin]: Finite exact `i128` weight in `[-2^127, 2^127 - 1]`.
+/// - [#trop128Overflow]: Sticky overflow poison outside `[-2^127, 2^127 - 1]`.
+/// - [#trop128Inf]: Additive identity (`+∞`) of exact `Trop128`.
+type SemiVal = #boolSemi(bool)
+  | #tropU64Fin(int)
+  | #tropU64Inf
+  | #tropI64NegInf
+  | #tropI64Fin(int)
+  | #tropI64Overflow
+  | #tropI64Inf
+  | #minMax(int)
+  | #tropWFin(int, int)
+  | #tropWInf
+  | #bitset(int)
+  | #trop128NegInf
+  | #trop128Fin(int)
+  | #trop128Overflow
+  | #trop128Inf;
+
+/// Optional [SemiVal] result mirroring Rust `Option<S>` without bare `#none` mixing.
+///
+/// ## Variants
+/// - [#noSemiVal]: Absent value (`None`).
+/// - [#someSemiVal]: Present [SemiVal] (`Some(v)`).
+type OptSemiVal = #noSemiVal | #someSemiVal(SemiVal);
+
+/// Returns the canonical unsigned 64-bit maximum `u64::MAX = 2^64 - 1` (`0xFFFF_FFFF_FFFF_FFFF`).
+///
+/// ## Returns
+/// `18446744073709551615`.
+u64_max_bits() -> int = 18446744073709551615;
+
+/// Compares two unsigned 64-bit integers [a] and [b] masked to `[0, 2^64 - 1]`.
+///
+/// ## Params
+/// - [a]: Left unsigned 64-bit integer.
+/// - [b]: Right unsigned 64-bit integer.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b` under unsigned 64-bit order.
+u64_cmp(a: int, b: int) -> int {
+  // Mask to 64 unsigned bits so two's-complement bit patterns and positive `u64` values agree.
+  m = u64_max_bits();
+  ua = bitAnd(a, m);
+  ub = bitAnd(b, m);
+  if ua < ub { -1 } else if ua > ub { 1 } else { 0 }
+}
+
+/// Compares two unsigned 64-bit integers [a] and [b], returning a [SemiOrdering].
+///
+/// ## Params
+/// - [a]: Left unsigned 64-bit integer.
+/// - [b]: Right unsigned 64-bit integer.
+///
+/// ## Returns
+/// `#ordLt`, `#ordEq`, or `#ordGt`.
+u64_cmp_ord(a: int, b: int) -> SemiOrdering {
+  c = u64_cmp(a, b);
+  if c < 0 then #ordLt else if c > 0 then #ordGt else #ordEq
+}
+
+/// Returns the unsigned 64-bit minimum of [a] and [b].
+///
+/// ## Params
+/// - [a]: Left unsigned 64-bit integer.
+/// - [b]: Right unsigned 64-bit integer.
+///
+/// ## Returns
+/// Smaller unsigned 64-bit value in `[0, 2^64 - 1]`.
+u64_min(a: int, b: int) -> int {
+  m = u64_max_bits();
+  ua = bitAnd(a, m);
+  ub = bitAnd(b, m);
+  if ua <= ub then ua else ub
+}
+
+/// Returns the unsigned 64-bit maximum of [a] and [b].
+///
+/// ## Params
+/// - [a]: Left unsigned 64-bit integer.
+/// - [b]: Right unsigned 64-bit integer.
+///
+/// ## Returns
+/// Larger unsigned 64-bit value in `[0, 2^64 - 1]`.
+u64_max(a: int, b: int) -> int {
+  m = u64_max_bits();
+  ua = bitAnd(a, m);
+  ub = bitAnd(b, m);
+  if ua >= ub then ua else ub
+}
+
+/// Performs exact unsigned 64-bit saturating addition `a.saturating_add(b)`.
+///
+/// Masks both operands to `[0, 2^64 - 1]` and saturates sums exceeding `2^64 - 1` to [u64_max_bits], matching
+/// Rust `u64::saturating_add` across the entire unsigned 64-bit range.
+///
+/// ## Params
+/// - [a]: Left unsigned 64-bit integer.
+/// - [b]: Right unsigned 64-bit integer.
+///
+/// ## Returns
+/// `min(a + b, u64::MAX)` in `[0, 2^64 - 1]`.
+u64_sat_add(a: int, b: int) -> int {
+  m = u64_max_bits();
+  sum = bitAnd(a, m) + bitAnd(b, m);
+  if sum > m then m else sum
+}
+
+/// Lexicographically compares unsigned pairs `(c1, w1)` and `(c2, w2)`.
+///
+/// ## Params
+/// - [c1]: Left primary cost (`u64`).
+/// - [w1]: Left secondary weight (`u64`).
+/// - [c2]: Right primary cost (`u64`).
+/// - [w2]: Right secondary weight (`u64`).
+///
+/// ## Returns
+/// [SemiOrdering] matching Rust `(c1, w1).cmp(&(c2, w2))`.
+u64_pair_cmp_ord(c1: int, w1: int, c2: int, w2: int) -> SemiOrdering {
+  oc = u64_cmp(c1, c2);
+  if oc < 0 { #ordLt } else if oc > 0 { #ordGt } else { u64_cmp_ord(w1, w2) }
+}
+
+/// Returns exact `i128::MIN = -2^127` in Zed's arbitrary-precision `int`.
+///
+/// ## Returns
+/// Exact integer `-170141183460469231731687303715884105728`.
+i128_min() -> int = -shl(1, 127);
+
+/// Returns exact `i128::MAX = 2^127 - 1` in Zed's arbitrary-precision `int`.
+///
+/// ## Returns
+/// Exact integer `170141183460469231731687303715884105727`.
+i128_max() -> int = shl(1, 127) - 1;
+
+/// Performs exact checked 128-bit signed addition matching Rust `i128::checked_add`.
+///
+/// ## Params
+/// - [a]: Left `i128` value.
+/// - [b]: Right `i128` value.
+///
+/// ## Returns
+/// Exact sum if in `[i128::MIN, i128::MAX]`, or `#overflow`.
+i128_checked_add(a: int, b: int) -> int | #overflow {
+  sum = a + b;
+  if sum < i128_min() || sum > i128_max() { #overflow } else { sum }
+}
+
+/// Boolean reachability semiring `(bool, ||, &&, false, true)` (`zed_opt::newton_fix::BoolSemiring`).
+///
+/// ## Fields
+/// - [val]: Reachability flag (`false` = `0`, `true` = `1`).
+struct BoolSemiring { val: bool }
+
+/// Additive identity (`false`) for [BoolSemiring].
+///
+/// ## Returns
+/// `BoolSemiring(val: false)`.
+bool_semi_zero() -> BoolSemiring = BoolSemiring(val: false);
+
+/// Multiplicative identity (`true`) for [BoolSemiring].
+///
+/// ## Returns
+/// `BoolSemiring(val: true)`.
+bool_semi_one() -> BoolSemiring = BoolSemiring(val: true);
+
+/// Semiring addition (`a || b`) for [BoolSemiring].
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Disjunction of [a] and [b].
+bool_semi_add(a: BoolSemiring, b: BoolSemiring) -> BoolSemiring = BoolSemiring(val: a.val || b.val);
+
+/// Semiring multiplication (`a && b`) for [BoolSemiring].
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Conjunction of [a] and [b].
+bool_semi_mul(a: BoolSemiring, b: BoolSemiring) -> BoolSemiring = BoolSemiring(val: a.val && b.val);
+
+/// Kleene star closure (`true`) for [BoolSemiring].
+///
+/// ## Params
+/// - [_a]: Input element (unused; `a* = 1`).
+///
+/// ## Returns
+/// `BoolSemiring(val: true)`.
+bool_semi_star(_a: BoolSemiring) -> BoolSemiring = BoolSemiring(val: true);
+
+/// Selective-superior priority comparison for [BoolSemiring] (`true` is better than `false`).
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// `#ordLt` when `a == true && b == false`, `#ordGt` when `a == false && b == true`, else `#ordEq`.
+bool_semi_cmp_better(a: BoolSemiring, b: BoolSemiring) -> SemiOrdering = if a.val
+  == b.val then #ordEq else if a.val then #ordLt else #ordGt;
+
+/// Converts [BoolSemiring] to unified [SemiVal].
+///
+/// ## Params
+/// - [v]: Concrete [BoolSemiring].
+///
+/// ## Returns
+/// `#boolSemi(v.val)`.
+bool_semi_to_semi(v: BoolSemiring) -> SemiVal = #boolSemi(v.val);
+
+/// Non-negative tropical min-plus semiring `(u64 ∪ {+∞}, min, +, +∞, 0)`.
+///
+/// ## Variants
+/// - [#tu64Fin]: Finite non-negative `u64` cost stored as a raw 64-bit word.
+/// - [#tu64Inf]: Additive identity (`+∞`, unreachable).
+type TropicalU64 = #tu64Fin(int) | #tu64Inf;
+
+/// Additive identity (`+∞`) for [TropicalU64].
+///
+/// ## Returns
+/// `#tu64Inf`.
+tropical_u64_zero() -> TropicalU64 = #tu64Inf;
+
+/// Multiplicative identity (`0`) for [TropicalU64].
+///
+/// ## Returns
+/// `#tu64Fin(0)`.
+tropical_u64_one() -> TropicalU64 = #tu64Fin(0);
+
+/// Semiring addition (`min`) for [TropicalU64].
+///
+/// ## Params
+/// - [a]: Left cost.
+/// - [b]: Right cost.
+///
+/// ## Returns
+/// Smaller cost under unsigned 64-bit order (`+∞` is identity).
+tropical_u64_add(a: TropicalU64, b: TropicalU64) -> TropicalU64 = match (a, b) {
+  (#tu64Inf, y) -> y,
+  (x, #tu64Inf) -> x,
+  (#tu64Fin(x), #tu64Fin(y)) -> #tu64Fin(u64_min(x, y)),
+};
+
+/// Semiring multiplication (saturating `u64` addition) for [TropicalU64].
+///
+/// ## Params
+/// - [a]: Left cost.
+/// - [b]: Right cost.
+///
+/// ## Returns
+/// Saturating sum of finite costs, or `#tu64Inf` if either operand is `+∞`.
+tropical_u64_mul(a: TropicalU64, b: TropicalU64) -> TropicalU64 = match (a, b) {
+  (#tu64Fin(x), #tu64Fin(y)) -> #tu64Fin(u64_sat_add(x, y)),
+  _ -> #tu64Inf,
+};
+
+/// Kleene star closure (`0`) for [TropicalU64].
+///
+/// ## Params
+/// - [_a]: Input element (non-negative weights always satisfy `a* = 0`).
+///
+/// ## Returns
+/// `#tu64Fin(0)`.
+tropical_u64_star(_a: TropicalU64) -> TropicalU64 = #tu64Fin(0);
+
+/// Selective-superior priority comparison for [TropicalU64] (smaller cost is better).
+///
+/// ## Params
+/// - [a]: Left cost.
+/// - [b]: Right cost.
+///
+/// ## Returns
+/// [SemiOrdering] with finite costs strictly better (`#ordLt`) than `+∞`.
+tropical_u64_cmp_better(a: TropicalU64, b: TropicalU64) -> SemiOrdering = match (a, b) {
+  (#tu64Fin(x), #tu64Fin(y)) -> u64_cmp_ord(x, y),
+  (#tu64Fin(_), #tu64Inf) -> #ordLt,
+  (#tu64Inf, #tu64Fin(_)) -> #ordGt,
+  (#tu64Inf, #tu64Inf) -> #ordEq,
+};
+
+/// Converts [TropicalU64] to unified [SemiVal].
+///
+/// ## Params
+/// - [v]: Concrete [TropicalU64].
+///
+/// ## Returns
+/// Corresponding `#tropU64Fin` or `#tropU64Inf` [SemiVal].
+tropical_u64_to_semi(v: TropicalU64) -> SemiVal = match v {
+  #tu64Fin(x) -> #tropU64Fin(x),
+  #tu64Inf -> #tropU64Inf,
+};

@@ -1,0 +1,108 @@
+//! Target-parameterized C11/C++11 ABI layout solver, call classifier, header emitter, and digests.
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi.rs
+
+import codegen.c_abi.classify.{classify_call_abi};
+
+import codegen.c_abi.classify_targets.{CallAbiPlan};
+
+import codegen.c_abi.emit_cg.{
+  compute_call_abi_digest,
+  compute_type_abi_digest,
+  emit_abi_hash_define,
+  emit_static_asserts,
+};
+
+import codegen.c_abi.emit_decl.{emit_c_type_decl};
+
+import codegen.c_abi.emit_declarator.{c_type_reference, emit_c_declarator};
+
+import codegen.c_abi.error.{CLayoutError, c_layout_error_show};
+
+import codegen.c_abi.layout.{
+  LayoutCache,
+  layout_cache_check_addr_aligned,
+  layout_cache_field_offset,
+  layout_cache_new,
+  layout_cache_solve_type,
+  solve_all_layouts,
+  solve_type_layout,
+};
+
+import codegen.c_abi.target.{AbiStandard, CAbiTarget};
+
+import codegen.c_abi.types.{CFnPtrSig, CTypeArena, CTypeId, TypeLayout};
+
+import hash.digest.{Digest};
+
+/// Solved C11/C++11 type artifact bundle: layout, declaration, `_Static_assert`s, and ABI digest.
+struct CAbiTypeBundle {
+  layout: TypeLayout,
+  type_decl: Utf8String,
+  static_asserts: Utf8String,
+  digest: Digest,
+  hash_define: Utf8String,
+}
+
+/// Solves [tid] and emits its complete C11/C++11 declaration, assertions, and BLAKE3 digest.
+c_abi_build_type_bundle(
+  arena: CTypeArena,
+  tid: CTypeId,
+  target: CAbiTarget,
+  standard: AbiStandard,
+  prefix: Utf8String,
+) -> #ok(CAbiTypeBundle) | #err(CLayoutError) {
+  match layout_cache_solve_type(layout_cache_new(target, standard), arena, tid) {
+    #err(e) -> #err(e),
+    #ok((cache, layout)) -> match emit_c_type_decl(arena, cache, tid) {
+      #err(e) -> #err(e),
+      #ok(type_decl) -> match emit_static_asserts(arena, cache, tid) {
+        #err(e) -> #err(e),
+        #ok(static_asserts) -> match compute_type_abi_digest(arena, cache, tid) {
+          #err(e) -> #err(e),
+          #ok(digest) -> {
+            hash_define = emit_abi_hash_define(prefix, digest);
+            #ok(CAbiTypeBundle(layout:, type_decl:, static_asserts:, digest:, hash_define:))
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Classifies a C function call [sig] and computes its canonical BLAKE3 call ABI digest.
+c_abi_plan_and_hash_call(arena: CTypeArena, sig: CFnPtrSig, target: CAbiTarget, standard: AbiStandard) -> #ok(
+  (CallAbiPlan, Digest),
+)
+  | #err(CLayoutError) {
+  match classify_call_abi(arena, layout_cache_new(target, standard), sig) {
+    #err(e) -> #err(e),
+    #ok((cache, plan)) -> match compute_call_abi_digest(arena, cache, sig.ret, plan) {
+      #err(e2) -> #err(e2),
+      #ok(dig) -> #ok((plan, dig)),
+    },
+  }
+}
+
+/// Solves all types in [arena] and inspects field offset, alignment, declarator, and error formatting.
+c_abi_inspect_arena(
+  arena: CTypeArena,
+  tid: CTypeId,
+  target: CAbiTarget,
+  standard: AbiStandard,
+  sample_addr: int,
+) -> #ok((TypeLayout, int | #none, bool | #none, Utf8String, Utf8String)) | #err(Utf8String) {
+  match solve_all_layouts(arena, target, standard) {
+    #err(e) -> #err(c_layout_error_show(e)),
+    #ok(cache) -> match solve_type_layout(arena, tid, target, standard) {
+      #err(e2) -> #err(c_layout_error_show(e2)),
+      #ok(lay) -> {
+        foff = layout_cache_field_offset(cache, tid, 0);
+        aligned = layout_cache_check_addr_aligned(cache, tid, sample_addr);
+        decl = emit_c_declarator(arena, tid, "v", standard);
+        cref = c_type_reference(arena, tid, standard);
+        #ok((lay, foff, aligned, decl, cref))
+      },
+    },
+  }
+}

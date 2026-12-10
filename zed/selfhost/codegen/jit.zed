@@ -1,0 +1,184 @@
+//! Pure-Zed JIT compilation plan, parameter expectation validation, and entrypoint dispatch model.
+//!
+//! Mirrors: crates/zed-codegen/src/jit.rs
+
+import codegen.abi_map.{ConstBlobPool, ValRepr, const_blob_pool_new};
+
+import codegen.atom_table.{AtomTable, atom_table_default};
+
+import codegen.closure_gen.{declare_lambdas};
+
+import codegen.code_inspect.{OptStatsSummary, opt_stats_zero};
+
+import codegen.s1_core.clif_ir.{CodegenError, OptLevel};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import intern.interner.{SymId, sym_id};
+
+import rt.word.{Word, word_is_unit};
+
+import rt.word_atoms.{tag_atom, tag_bool, tag_f64, tag_int, u64_bits_to_i64};
+
+import span.types.{span_synthetic};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_func_params};
+
+import zir.rc_plan.{OwnershipMode};
+
+import zir.validate.{validate_module};
+
+/// Configuration for [jit_compile_plan] mirroring `zed_codegen::jit::JitConfig`.
+struct JitConfig { opt_level: OptLevel, enable_proof_opts: bool, atoms: AtomTable }
+
+/// Default [JitConfig] (`#fast`, proof opts enabled, default [AtomTable]).
+jit_config_default() -> JitConfig = JitConfig(
+  opt_level: #fast,
+  enable_proof_opts: true,
+  atoms: atom_table_default(),
+);
+
+/// Compiled parameter expectation used for boundary `Word` validation before entering native code.
+struct ParamExpectation { repr: ValRepr, bounds: #none | #some((int, int)) }
+
+/// Validates that an incoming runtime [Word] argument satisfies [spec] (`jit::validate_arg_word`).
+validate_arg_word(arg: Word, spec: ParamExpectation) -> #ok | #err(CodegenError) = match spec.repr {
+  #unboxedUnit -> if !word_is_unit(arg) {
+    #err(#runtime("expected unit argument, got tag " ++ fmt_int(arg.tag)))
+  } else { #ok },
+  #unboxedBool -> if arg.tag != tag_bool() || arg.payload > 1 {
+    #err(#runtime("expected bool argument, got tag " ++ fmt_int(arg.tag)))
+  } else { #ok },
+  #unboxedI64 -> if arg.tag != tag_int() {
+    #err(#runtime("expected int argument, got tag " ++ fmt_int(arg.tag)))
+  } else {
+    match spec.bounds {
+      #none -> #ok,
+      #some((lo, hi)) -> {
+        v = u64_bits_to_i64(arg.payload);
+        if v < lo || v > hi {
+          #err(#runtime("int argument " ++ fmt_int(v) ++ " outside compiled domain"))
+        } else { #ok }
+      },
+    }
+  },
+  #unboxedF32 -> if arg.tag != tag_f64() {
+    #err(#runtime("expected float argument, got tag " ++ fmt_int(arg.tag)))
+  } else { #ok },
+  #unboxedF64 -> if arg.tag != tag_f64() {
+    #err(#runtime("expected float argument, got tag " ++ fmt_int(arg.tag)))
+  } else { #ok },
+  #unboxedAtom -> if arg.tag != tag_atom() {
+    #err(#runtime("expected bare atom argument, got tag " ++ fmt_int(arg.tag)))
+  } else { #ok },
+  #boxedWord -> #ok,
+};
+
+/// Pure-Zed compiled JIT module descriptor mirroring `zed_codegen::jit::JitModule`.
+struct JitModulePlan {
+  entry: #none | #some(FuncId),
+  func_count: int,
+  param_modes: Map(FuncId, [OwnershipMode]),
+  param_specs: Map(FuncId, [ParamExpectation]),
+  names: Map(int, #none | #some(FuncId)),
+  has_lambdas: bool,
+  has_indirect_apply: bool,
+  stats: OptStatsSummary,
+  atoms: AtomTable,
+  blobs: ConstBlobPool,
+}
+
+/// Validates [zir] and builds a deterministic [JitModulePlan] with symbol resolution and param guards.
+jit_compile_plan(zir: ZirModule, rc: ModuleRcPlan, config: JitConfig) -> #ok(JitModulePlan)
+  | #err(CodegenError) {
+  match validate_module(zir) {
+    #err(ze) -> #err(#invalidZir(zir_error_show(ze))),
+    #ok -> {
+      lams, _ = declare_lambdas(zir);
+      has_ind = loop nid {
+        initial .hit = false;
+        while nid < zir.nodes.len && !hit;
+        nd = zir.nodes[nid]
+          else #outOfBounds -> Node(
+            region: 0,
+            kind: #returnNode,
+            inputs: IdSpan(start: 0, len: 0),
+            outputs: IdSpan(start: 0, len: 0),
+          );
+        is_ind = match nd.kind { #apply(#indirect) -> true, _ -> false };
+        if is_ind {
+          hit' = true;
+        };
+      }.hit;
+      fr = loop fid {
+        initial .pmodes: Map(FuncId, [OwnershipMode]) = Map();
+        initial .pspecs: Map(FuncId, [ParamExpectation]) = Map();
+        initial .names: Map(int, #none | #some(FuncId)) = Map();
+        while fid < zir.funcs.len;
+        fdef = zir.funcs[fid]
+          else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+        modes = rc_plan_func_params(rc, fid);
+        reg = if fdef.body >= 0 && fdef.body < zir.regions.len {
+          zir.regions[fdef.body]
+            else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: [])
+        } else { Region(kind: #function, params: [], nodes: [], results: []) };
+        specs = for _p in 0..<reg.params.len { ParamExpectation(repr: #boxedWord, bounds: #none) };
+        pmodes' = pmodes.set(fid, modes);
+        pspecs' = pspecs.set(fid, specs);
+        nm_raw = fdef.name.raw;
+        names' = if names.contains(nm_raw) { names.set(nm_raw, #none) } else {
+          names.set(nm_raw, #some(fid))
+        };
+      };
+      #ok(
+        JitModulePlan(
+          entry: zir.entry,
+          func_count: zir.funcs.len,
+          param_modes: fr.pmodes,
+          param_specs: fr.pspecs,
+          names: fr.names,
+          has_lambdas: lams.len > 0,
+          has_indirect_apply: has_ind,
+          stats: opt_stats_zero(),
+          atoms: config.atoms,
+          blobs: const_blob_pool_new(),
+        ),
+      )
+    },
+  }
+}
+
+/// Resolves a unique top-level `FuncId` by interned [name], failing on missing or ambiguous symbols.
+jit_resolve_unique_func(plan: JitModulePlan, name: SymId) -> #ok(FuncId) | #err(CodegenError) {
+  match plan.names.get(name.raw) {
+    #notFound -> #err(#missingFunction(name.raw)),
+    #none -> #err(#backend("ambiguous top-level function symbol " ++ fmt_int(name.raw))),
+    #some(fid) -> #ok(fid),
+  }
+}
+
+/// Validates call arity and argument `Word` expectations for invoking [func] on [plan].
+jit_validate_call_args(plan: JitModulePlan, func: FuncId, args: [Word]) -> #ok | #err(CodegenError) {
+  if func < 0 || func >= plan.func_count { #err(#invalidFuncId(func)) } else {
+    empty_specs: [ParamExpectation] = [];
+    specs = plan.param_specs.get(func) else #notFound -> empty_specs;
+    if args.len != specs.len { #err(#arityMismatch(func, specs.len, args.len)) } else {
+      err = loop i {
+        initial .e: #none | #some(CodegenError) = #none;
+        while i < args.len && match e { #none -> true, #some(_) -> false };
+        arg = args[i] else #outOfBounds -> Word(tag: 0, payload: 0);
+        sp = specs[i] else #outOfBounds -> ParamExpectation(repr: #boxedWord, bounds: #none);
+        e' = match validate_arg_word(arg, sp) { #err(ce) -> #some(ce), #ok -> e };
+      }.e;
+      match err { #some(ce) -> #err(ce), #none -> #ok }
+    }
+  }
+}

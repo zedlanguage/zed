@@ -1,0 +1,385 @@
+//! Outcome-conditioned restitution companion declaration, mask computation, and guarded drops (§2.4.1).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_restitute.rs
+
+import codegen.s3_core.abi.{ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  IrSig,
+  IrType,
+  box_to_word_ir,
+  func_val_map_get,
+  func_val_map_new,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_func_new,
+  ir_iconst,
+  ir_module_declare_func,
+  ir_seal_block,
+  ir_switch_to_block,
+};
+
+import codegen.s3_core.error.{CodegenError, codegen_backend_err};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_push_child_regions, s3_region_at};
+
+import codegen.ssa_restitute_ops.{
+  emit_else_unhandled_drops,
+  emit_pvec_pop_restitute,
+  emit_pvec_set_restitute,
+  emit_region_refills,
+  has_dismantle_take,
+};
+
+import ds.id.{fill_ints, set_int};
+
+import num.error.{int_dec_str};
+
+import zir.arr.{sort_ints};
+
+import zir.ir.{ZirModule, zir_module_new};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.rc_model.{ModuleRcPlan, RestitutedCallEntry, module_rc_plan_empty, rc_plan_restituted_call};
+
+import zir.rc_outcomes_types.{RestitutedCallSite};
+
+/// Maps every `RegionId` to its owning top-level `FuncId` (`-1` if unowned).
+///
+/// ## Params
+/// - [zir]: ZIR module.
+///
+/// ## Returns
+/// Dense array indexed by `RegionId`.
+local map_regions_to_funcs(zir: ZirModule) -> [int] {
+  init_owner = fill_ints(zir.regions.len, -1);
+  seed = loop fid {
+    initial .own = init_owner;
+    initial .stk: [(RegionId, FuncId)] = [];
+    while fid < zir.funcs.len;
+    body = s3_func_at(zir, fid).body;
+    own' = set_int(own, body, fid);
+    stk' = stk.push((body, fid));
+  };
+  loop {
+    initial .own = seed.own;
+    initial stk = seed.stk;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, pair) -> {
+        (rid, fid) = pair;
+        reg = s3_region_at(zir, rid);
+        st = loop i {
+          initial .om = own;
+          initial .sk = rest;
+          while i < reg.nodes.len;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          if nid >= 0 && nid < zir.nodes.len {
+            kids = s3_push_child_regions(zir, s3_node_at(zir, nid).kind, []);
+            r2 = loop j {
+              initial .om2 = om;
+              initial .sk2 = sk;
+              while j < kids.len;
+              kr = kids[j] else #outOfBounds -> -1;
+              om2' = set_int(om2, kr, fid);
+              sk2' = sk2.push((kr, fid));
+            };
+            om' = r2.om2;
+            sk' = r2.sk2;
+          };
+        };
+        own' = st.om;
+        stk' = st.sk;
+      },
+    };
+  }.own
+}
+
+/// Fallback empty [RestitutedCallSite] with concrete field types.
+local empty_rest_site() -> RestitutedCallSite = RestitutedCallSite(
+  slot_mask: 0,
+  tags: [],
+  unhandled_drops: [],
+);
+
+/// Collects the sorted list of `FuncId`s requiring `zed_fn_{fid}_rest` companion emission.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [rc]: Verified Perceus RC plan.
+///
+/// ## Returns
+/// Sorted ascending list of `FuncId`s.
+collect_needed_restitute_funcs(zir: ZirModule, rc: ModuleRcPlan) -> [FuncId] {
+  def_ent = RestitutedCallEntry(node: -1, site: empty_rest_site());
+  seed = loop i {
+    initial .seen: Map(int, bool) = Map();
+    initial .list: [FuncId] = [];
+    while i < rc.restituted_calls.len;
+    ent = rc.restituted_calls[i] else #outOfBounds -> def_ent;
+    if ent.node >= 0 && ent.node < zir.nodes.len {
+      (sn2, ls2) = match s3_node_at(zir, ent.node).kind {
+        #apply(#direct(fid)) -> if !seen.contains(fid) { (seen.set(fid, true), list.push(fid)) } else {
+          (seen, list)
+        },
+        _ -> (seen, list),
+      };
+      seen' = sn2;
+      list' = ls2;
+    };
+  };
+  if seed.list.len == 0 { [] } else {
+    owner = map_regions_to_funcs(zir);
+    empty_fids: [FuncId] = [];
+    // Walk propagated call edges iteratively over direct calls in ZIR.
+    edges = loop nid {
+      initial .em: Map(int, [FuncId]) = Map();
+      while nid < zir.nodes.len;
+      nd = s3_node_at(zir, nid);
+      em' = match nd.kind {
+        #apply(#direct(callee_fid)) -> {
+          caller_fid = if nd.region >= 0 && nd.region < owner.len {
+            owner[nd.region] else #outOfBounds -> -1
+          } else { -1 };
+          if caller_fid >= 0 {
+            has_prop = loop s {
+              initial .hit = false;
+              while s < 64 && !hit;
+              if rc.callee_restitute.propagated_calls.contains((nid, s)) {
+                hit' = true;
+              };
+            }.hit;
+            if has_prop {
+              cur = em.get(caller_fid) else #notFound -> empty_fids;
+              em.set(caller_fid, cur.push(callee_fid))
+            } else { em }
+          } else { em }
+        },
+        _ -> em,
+      };
+    }.em;
+    res = loop {
+      initial .seen = seed.seen;
+      initial .list = seed.list;
+      initial work = seed.list;
+      while work.len > 0;
+      match work.pop() {
+        #empty -> {
+          work' = [];
+        },
+        (rest, cfid) -> {
+          nexts = edges.get(cfid) else #notFound -> empty_fids;
+          st = loop i {
+            initial .sn = seen;
+            initial .ls = list;
+            initial .wk = rest;
+            while i < nexts.len;
+            tf = nexts[i] else #outOfBounds -> -1;
+            if tf >= 0 && !sn.contains(tf) {
+              sn' = sn.set(tf, true);
+              ls' = ls.push(tf);
+              wk' = wk.push(tf);
+            };
+          };
+          seen' = st.sn;
+          list' = st.ls;
+          work' = st.wk;
+        },
+      };
+    };
+    sort_ints(res.list)
+  }
+}
+
+/// Appends IR parameter types for [r].
+///
+/// ## Params
+/// - [r]: Value representation.
+/// - [out]: Type slice.
+///
+/// ## Returns
+/// Extended type slice.
+local push_repr(r: ValRepr, out: [IrType]) -> [IrType] = match r {
+  #unboxedUnit -> out,
+  #unboxedBool -> out.push(#i8),
+  #unboxedI64 -> out.push(#i64),
+  #unboxedAtom -> out.push(#i64),
+  #unboxedF32 -> out.push(#f32),
+  #unboxedF64 -> out.push(#f64),
+  #boxedWord -> out.push(#i64).push(#i64),
+};
+
+/// Declares companion `zed_fn_{fid}_rest(..., restitute_mask: I64)` functions in [m].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [rc]: Verified RC plan.
+/// - [opt]: Optimization plan.
+/// - [m]: Target [IrModule].
+///
+/// ## Returns
+/// `#ok((updated_module, map_fid_to_rest_id))` or `#err(CodegenError)`.
+declare_restitute_funcs(zir: ZirModule, rc: ModuleRcPlan, opt: ModuleOptPlan, m: IrModule) -> #ok(
+  (IrModule, Map(int, int)),
+)
+  | #err(CodegenError) {
+  needed = collect_needed_restitute_funcs(zir, rc);
+  res = loop i {
+    initial .mod_cur = m;
+    initial .tbl: Map(int, int) = Map();
+    initial .err: #none | #some(CodegenError) = #none;
+    while i < needed.len && match err { #none -> true, #some(_) -> false };
+    fid = needed[i] else #outOfBounds -> -1;
+    if fid >= 0 && fid < zir.funcs.len {
+      reg = s3_region_at(zir, s3_func_at(zir, fid).body);
+      if reg.params.len >= 64 {
+        err' = #some(
+          codegen_backend_err(
+            "restitution requires fewer than 64 parameters (got " ++ int_dec_str(reg.params.len) ++ ")",
+          ),
+        );
+      } else {
+        ps = loop j {
+          initial .acc: [IrType] = [#i64];
+          while j < reg.params.len;
+          acc' = push_repr(module_opt_plan_repr(opt, reg.params[j] else #outOfBounds -> 0), acc);
+        }.acc;
+        rs = loop j {
+          initial .acc: [IrType] = [];
+          while j < reg.results.len;
+          acc' = push_repr(module_opt_plan_repr(opt, reg.results[j] else #outOfBounds -> 0), acc);
+        }.acc;
+        sig = IrSig(params: ps.push(#i64), returns: rs);
+        p = ir_module_declare_func(mod_cur, "zed_fn_" ++ int_dec_str(fid) ++ "_rest", sig, false);
+        (m2, cid) = p;
+        mod_cur' = m2;
+        tbl' = tbl.set(fid, cid);
+      };
+    };
+  };
+  match res.err { #some(e) -> #err(e), #none -> #ok((res.mod_cur, res.tbl)) }
+}
+
+/// Computes the 64-bit runtime `restitute_mask` passed to a restituting callee at call [nid].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [rc]: Verified RC plan.
+/// - [nid]: Direct call `NodeId`.
+/// - [parent_mask_reg]: Optional parent `restitute_mask` register (`-1` when absent).
+/// - [arg_count]: Number of arguments passed at [nid].
+///
+/// ## Returns
+/// Pair `(updated_func, mask_reg)`.
+compute_call_restitute_mask(
+  f: IrFunc,
+  rc: ModuleRcPlan,
+  nid: NodeId,
+  parent_mask_reg: int,
+  arg_count: int,
+) -> (IrFunc, int) {
+  static_mask = match rc_plan_restituted_call(rc, nid) { #some(site) -> site.slot_mask, #none -> 0 };
+  p0 = ir_iconst(f, #i64, static_mask);
+  (f0, m0) = p0;
+  if parent_mask_reg < 0 { (f0, m0) } else {
+    lim = if arg_count < 64 then arg_count else 64;
+    r = loop s {
+      initial .cur = f0;
+      initial .acc = m0;
+      while s < lim;
+      pp = rc.callee_restitute.propagated_calls.get((nid, s)) else #notFound -> -1;
+      if pp >= 0 && pp < 64 {
+        p1 = ir_emit1(cur, "ushr_imm", #i64, [parent_mask_reg], pp, "");
+        (f1, sh) = p1;
+        p2 = ir_emit1(f1, "band_imm", #i64, [sh], 1, "");
+        (f2, bit) = p2;
+        p3 = ir_emit1(f2, "ishl_imm", #i64, [bit], s, "");
+        (f3, shifted) = p3;
+        p4 = ir_emit1(f3, "bor", #i64, [acc, shifted], 0, "");
+        (f4, next_m) = p4;
+        cur' = f4;
+        acc' = next_m;
+      };
+    };
+    (r.cur, r.acc)
+  }
+}
+
+/// Emits a guarded drop for `(rid, vid)` inside a `zed_fn_*_rest` companion.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [rc]: Verified RC plan.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [rid]: Enclosing region ID.
+/// - [vid]: Value ID being dropped.
+/// - [rest_mask_reg]: Active `restitute_mask` register (`-1` when absent).
+/// - [dec_sym]: Runtime `dec_rc` symbol name.
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_guarded_drop(
+  f: IrFunc,
+  rc: ModuleRcPlan,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  rid: RegionId,
+  vid: ValueId,
+  rest_mask_reg: int,
+  dec_sym: Utf8String,
+) -> IrFunc {
+  sv = match func_val_map_get(vmap, vid) { #some(v) -> v, #none -> #unit };
+  wp = box_to_word_ir(f, sv);
+  (f1, pair) = wp;
+  (wt, wp_r) = pair;
+  gp = rc.callee_restitute.guarded_drops.get((rid, vid)) else #notFound -> -1;
+  if rest_mask_reg >= 0 && gp >= 0 && gp < 64 {
+    p1 = ir_iconst(f1, #i64, shl(1, gp));
+    (f2, bit_r) = p1;
+    p2 = ir_emit1(f2, "band", #i64, [rest_mask_reg, bit_r], 0, "");
+    (f3, masked) = p2;
+    p3 = ir_emit1(f3, "icmp_imm", #i8, [masked], 0, "eq");
+    (f4, do_drop) = p3;
+    bd = ir_create_block(f4);
+    (f5, dblk) = bd;
+    bc = ir_create_block(f5);
+    (f6, cblk) = bc;
+    f7 = ir_emit0(f6, "brif", #i8, [do_drop], dblk, "skip_rest");
+    f8 = ir_seal_block(ir_switch_to_block(f7, dblk), dblk);
+    f9 = ir_emit0(f8, "call", #i64, [ctx_reg, wt, wp_r], 0, dec_sym);
+    f10 = ir_emit0(f9, "jump", #i64, [], cblk, "");
+    ir_seal_block(ir_switch_to_block(f10, cblk), cblk)
+  } else { ir_emit0(f1, "call", #i64, [ctx_reg, wt, wp_r], 0, dec_sym) }
+}
+
+/// Facade touchpoint ensuring all restitution ops helpers stay wired cleanly.
+///
+/// ## Returns
+/// Always `true`.
+restitute_ops_wired() -> bool {
+  z = zir_module_new();
+  rc = module_rc_plan_empty();
+  vm = func_val_map_new();
+  f0 = ir_func_new("rest_sm", IrSig(params: [#i64], returns: []));
+  b0 = ir_create_block(f0);
+  (f1, blk) = b0;
+  f2 = ir_switch_to_block(f1, blk);
+  f3 = emit_region_refills(f2, rc, vm, 0, 0);
+  f4 = emit_else_unhandled_drops(f3, z, rc, vm, 0, 0, 0, 0, -1, "dec");
+  p1 = emit_pvec_set_restitute(f4, 0, 0, #unit, #unit, #unit, #boxedWord, 1);
+  (f5, _sv1) = p1;
+  p2 = emit_pvec_pop_restitute(f5, 0, 0, #unit, #boxedWord, 1);
+  (f6, _sv2) = p2;
+  !has_dismantle_take(rc, 0) && f6.blocks.len >= 1
+}

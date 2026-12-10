@@ -1,0 +1,175 @@
+//! Calibrated speculative-branch policy and fail-closed admission rules across all 12 targets.
+//!
+//! Mirrors: crates/zed-codegen/src/strategy/spec_policy.rs
+
+import hash.hasher.{Hasher};
+
+/// Calibrated minimum parallel fork-quantum threshold in microseconds (`>= 30`).
+SPEC_MIN_TAU_FORK_US = 30;
+
+/// Default speculative heap headroom cap as a percentage of remaining `MainLimits` budget.
+DEFAULT_SPEC_MEM_HEADROOM_PCT = 25;
+
+/// Hard maximum speculative heap headroom percentage (`1..=50`).
+MAX_SPEC_MEM_HEADROOM_PCT = 50;
+
+/// Default maximum speculative branch arm count (`if` / bounded 2-arm `match`).
+DEFAULT_MAX_SPEC_ARMS = 2;
+
+/// Target-specific speculative `if` / `match` admission thresholds (`design/05-05 §3.5(3)`).
+///
+/// ## Fields
+/// - [tau_spec_cond_us]: Minimum condition work quantum in microseconds.
+/// - [tau_spec_arm_us]: Minimum speculative branch arm work quantum in microseconds.
+/// - [spec_mem_headroom_pct]: Maximum speculative heap headroom percentage (`1..=50`, `0` disabled).
+/// - [max_spec_arms]: Maximum speculative arm count (`>= 2`, `0` disabled).
+/// - [speculation_supported]: `true` iff scheduler is `HeartbeatWorkStealing`.
+struct SpeculationPolicy {
+  tau_spec_cond_us: int,
+  tau_spec_arm_us: int,
+  spec_mem_headroom_pct: int,
+  max_spec_arms: int,
+  speculation_supported: bool,
+}
+
+/// Returns the canonical speculative-branch policy for multicore `HeartbeatWorkStealing` CPUs.
+///
+/// ## Returns
+/// Enabled [SpeculationPolicy].
+spec_multicore_cpu() -> SpeculationPolicy = SpeculationPolicy(
+  tau_spec_cond_us: SPEC_MIN_TAU_FORK_US,
+  tau_spec_arm_us: SPEC_MIN_TAU_FORK_US,
+  spec_mem_headroom_pct: DEFAULT_SPEC_MEM_HEADROOM_PCT,
+  max_spec_arms: DEFAULT_MAX_SPEC_ARMS,
+  speculation_supported: true,
+);
+
+/// Returns the disabled speculative-branch policy for serial/MCU/Wasm/HDL/GPU targets.
+///
+/// ## Returns
+/// Zeroed disabled [SpeculationPolicy].
+spec_disabled() -> SpeculationPolicy = SpeculationPolicy(
+  tau_spec_cond_us: 0,
+  tau_spec_arm_us: 0,
+  spec_mem_headroom_pct: 0,
+  max_spec_arms: 0,
+  speculation_supported: false,
+);
+
+/// Candidate `if` / bounded `match` site evaluated against the four-condition admission policy.
+///
+/// ## Fields
+/// - [is_cryptosafe_or_secret]: Enclosing region is `@cryptosafe` or touches `#secret`.
+/// - [has_external_side_effect]: Any speculated arm writes or reads order-dependent external ports.
+/// - [guard_independent_trap_free]: Every trap/bounds assumption holds guard-independently.
+/// - [disabled_by_flag]: `--no-speculate` or `@hint(speculate: #off)` is active.
+/// - [cond_est_us]: Estimated condition work in microseconds.
+/// - [arm_est_us]: Estimated work of heaviest speculative arm in microseconds.
+/// - [arm_count]: Number of arms (`>= 2`).
+/// - [mem_headroom_pct_needed]: Estimated speculative heap footprint percentage.
+struct SpeculativeSelectCandidate {
+  is_cryptosafe_or_secret: bool,
+  has_external_side_effect: bool,
+  guard_independent_trap_free: bool,
+  disabled_by_flag: bool,
+  cond_est_us: int,
+  arm_est_us: int,
+  arm_count: int,
+  mem_headroom_pct_needed: int,
+}
+
+/// Fail-closed rejection reason explaining why a site remains sequential `Gamma`.
+///
+/// ## Variants
+/// - [#disabledOrUnsupportedTarget]: Target does not support speculation or flag disables it.
+/// - [#forbiddenUnderCryptosafe]: `@cryptosafe` / `#secret` forbids speculation.
+/// - [#impureExternalEffect]: Demand cone contains external effects.
+/// - [#guardDependentTrapHazard]: Arm relies on guard-dependent trap or bounds elision.
+/// - [#conditionBelowQuantum]: Condition work below `tau_spec_cond_us`.
+/// - [#armBelowQuantum]: Arm work below `tau_spec_arm_us`.
+/// - [#armCountOutOfRange]: Arm count outside `2..=max_spec_arms`.
+/// - [#memoryHeadroomExceeded]: Required memory headroom exceeds cap.
+type SpeculativeRejectReason = #disabledOrUnsupportedTarget
+  | #forbiddenUnderCryptosafe
+  | #impureExternalEffect
+  | #guardDependentTrapHazard
+  | #conditionBelowQuantum
+  | #armBelowQuantum
+  | #armCountOutOfRange
+  | #memoryHeadroomExceeded;
+
+/// Zero-allocation `O(1)` invariant check on [s] given scheduler flag [is_heartbeat] and [tau_fork_us].
+///
+/// ## Params
+/// - [s]: Speculation policy to check.
+/// - [is_heartbeat]: `true` iff target uses `HeartbeatWorkStealing`.
+/// - [tau_fork_us]: Target fork quantum in microseconds.
+///
+/// ## Returns
+/// `#ok` or `#err(reason)`.
+validate_speculation_fields(s: SpeculationPolicy, is_heartbeat: bool, tau_fork_us: int) -> #ok
+  | #err(Utf8String) {
+  if s.speculation_supported {
+    min_tau = if tau_fork_us < SPEC_MIN_TAU_FORK_US then SPEC_MIN_TAU_FORK_US else tau_fork_us;
+    if !is_heartbeat {
+      #err("speculation requires HeartbeatWorkStealing scheduler")
+    } else if s.tau_spec_cond_us < min_tau {
+      #err("tau_spec_cond_us must be >= tau_fork_us and >= 30 us")
+    } else if s.tau_spec_arm_us < min_tau {
+      #err("tau_spec_arm_us must be >= tau_fork_us and >= 30 us")
+    } else if s.spec_mem_headroom_pct == 0 || s.spec_mem_headroom_pct > MAX_SPEC_MEM_HEADROOM_PCT {
+      #err("spec_mem_headroom_pct must lie in 1..=50 when speculation is enabled")
+    } else if s.max_spec_arms < 2 { #err("max_spec_arms must be >= 2 when speculation is enabled") } else {
+      #ok
+    }
+  } else {
+    any_nz = s.tau_spec_cond_us != 0 || s.tau_spec_arm_us != 0;
+    any_nz2 = s.spec_mem_headroom_pct != 0 || s.max_spec_arms != 0;
+    if any_nz || any_nz2 then #err("disabled speculation policy must zero all thresholds") else #ok
+  }
+}
+
+/// Evaluates the four-condition `SpeculativeSelect` admission check against [s].
+///
+/// ## Params
+/// - [s]: Target [SpeculationPolicy].
+/// - [is_heartbeat]: `true` iff target uses `HeartbeatWorkStealing`.
+/// - [tau_fork_us]: Target fork quantum in microseconds.
+/// - [cand]: Candidate site metadata.
+///
+/// ## Returns
+/// `#ok` or `#err(SpeculativeRejectReason)`.
+evaluate_speculative_select_fields(
+  s: SpeculationPolicy,
+  is_heartbeat: bool,
+  tau_fork_us: int,
+  cand: SpeculativeSelectCandidate,
+) -> #ok | #err(SpeculativeRejectReason) {
+  pol_bad = match validate_speculation_fields(s, is_heartbeat, tau_fork_us) { #ok -> false, #err(_) -> true };
+  if cand.is_cryptosafe_or_secret { #err(#forbiddenUnderCryptosafe) } else if cand.disabled_by_flag
+    || !s.speculation_supported
+    || pol_bad { #err(#disabledOrUnsupportedTarget) } else if cand.has_external_side_effect {
+    #err(#impureExternalEffect)
+  } else if !cand.guard_independent_trap_free { #err(#guardDependentTrapHazard) } else if cand.cond_est_us
+    < s.tau_spec_cond_us { #err(#conditionBelowQuantum) } else if cand.arm_est_us < s.tau_spec_arm_us {
+    #err(#armBelowQuantum)
+  } else if cand.arm_count < 2 || cand.arm_count > s.max_spec_arms {
+    #err(#armCountOutOfRange)
+  } else if cand.mem_headroom_pct_needed > s.spec_mem_headroom_pct { #err(#memoryHeadroomExceeded) } else {
+    #ok
+  }
+}
+
+/// Folds [spec] into framed BLAKE3 [h] matching Rust `hash_speculation` byte-for-byte.
+///
+/// ## Params
+/// - [h]: Active framed [Hasher].
+/// - [spec]: Speculation policy.
+///
+/// ## Returns
+/// Updated [Hasher].
+hash_speculation(h: Hasher, spec: SpeculationPolicy) -> Hasher {
+  h1 = h.write_u32(spec.tau_spec_cond_us).write_u32(spec.tau_spec_arm_us);
+  sup = if spec.speculation_supported then 1 else 0;
+  h1.write_bytes([spec.spec_mem_headroom_pct, spec.max_spec_arms, sup])
+}

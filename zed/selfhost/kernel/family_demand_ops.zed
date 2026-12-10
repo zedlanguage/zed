@@ -1,0 +1,300 @@
+//! Classification and range-domain collapsing helpers for `kernel.family_demand`
+//! (`zed/selfhost/kernel/family_demand_ops.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/family_demand_ops.rs` 1-to-1 (progressive `Take`/`Slice` scan cache split
+//! to `kernel.family_slice_cache`).
+
+import intern.interner.{SymId};
+
+import kernel.eval_hooks.{EvalBreakValRes, EvalHooks, call_ensure_reindex_materialized};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_miss_atom_for, session_with_va};
+
+import kernel.family.{family_get};
+
+import kernel.family_discard.{decision_to_value};
+
+import kernel.family_range_slice.{OptRange};
+
+import kernel.family_trie.{val_cache_key};
+
+import kernel.lineage.{OptSym};
+
+import kernel.pmap.{pmap_contains_key, pmap_get};
+
+import kernel.term.{DiscardMode};
+
+import kernel.value_coll_sort.{val_family_get};
+
+import kernel.value_types.{FamilyId, IntRange, TermId, ValId, int_range_contains_int, val_get};
+
+import num.error.{ord_is_lt};
+
+import num.int.{int_add, int_cmp, int_from_zed, int_one};
+
+/// Classification of one `family_contains_key` step (`family_demand_ops.rs::ContainsTag`).
+type ContainsTag = #known(flag: bool)
+  | #delegate(next: FamilyId)
+  | #discard(source: FamilyId, kv: SymId, vv: SymId, pred: TermId, mode: DiscardMode)
+  | #reindex(tag: int)
+  | #takeSlice(source: FamilyId, start: int, end: int)
+  | #drop(tag: int)
+  | #gen(tag: int);
+
+/// Classification of one deferred `demand_lookup` action (`family_demand_ops.rs::LookupAction`).
+type LookupAction = #fam(domain: FamilyId, key_var: SymId, body: TermId)
+  | #map(source: FamilyId, key_var: SymId, val_var: OptSym, new_val: TermId)
+  | #reindex(tag: int)
+  | #discard(source: FamilyId, kv: SymId, vv: SymId, pred: TermId, mode: DiscardMode)
+  | #takeSlice(source: FamilyId, start: int, end: int)
+  | #dropScan(tag: int)
+  | #gen(tag: int);
+
+/// Top-level plan for one `demand_lookup` step (`family_demand_ops.rs::LookupPlan`).
+type LookupPlan = #ready(s: EvalSession, val: ValId) | #fix(tag: int) | #defer(action: LookupAction);
+
+/// Classifies one key-membership step on [fid] (`classify_contains_key`).
+classify_contains_key(s: EvalSession, fid: FamilyId, key: ValId) -> ContainsTag {
+  nd = family_get(s.families, fid);
+  if !nd.valid { #known(false) } else {
+    va = s.store.vals;
+    match nd.node {
+      #concrete(entries, _) -> #known(match val_family_get(va, entries, key) { #none -> false, _ -> true }),
+      #pmap(root) -> #known(pmap_contains_key(s.store.pmaps, va, root, key)),
+      #pvec(_) -> #known(false),
+      #pbytes(_) -> #known(false),
+      #range(r) -> #known(match val_get(va, key) { #int(k) -> int_range_contains_int(r, k), _ -> false }),
+      #fam(domain, _, _, _, _) -> #delegate(domain),
+      #map(source, _, _, _, _, _) -> #delegate(source),
+      #definednessFix(_, _, domain, _, _, defined, _) -> {
+        ks = val_cache_key(va, key);
+        if ks in defined { #known(true) } else if domain.valid { #delegate(domain.fid) } else { #known(true) }
+      },
+      #discard(source, kv, vv, pred, mode, _, decided) -> {
+        ks = val_cache_key(va, key);
+        if ks in decided {
+          dec = decided.get(ks) else #notFound -> #drop;
+          #known(match dec { #drop -> false, _ -> true })
+        } else { #discard(source, kv, vv, pred, mode) }
+      },
+      #reindex(_, _, _, _, _, _, _, mat) -> if mat.valid {
+        #known(match val_family_get(va, mat.entries, key) { #none -> false, _ -> true })
+      } else { #reindex(0) },
+      #take(source, limit) -> #takeSlice(source, 0, limit),
+      #slice(source, start, end) -> #takeSlice(source, start, end),
+      #drop(_, _) -> #drop(0),
+      #gen(_, _, _, _, _, _, _, _, _) -> #gen(0),
+    }
+  }
+}
+
+/// Strips domain-preserving `Fam`/`Map`/`DefinednessFix` wrappers (`domain_source_of`).
+domain_source_of(s: EvalSession, fid: FamilyId) -> FamilyId = loop {
+  initial .cur = fid;
+  initial done = false;
+  while !done;
+  nd = family_get(s.families, cur);
+  if !nd.valid {
+    done' = true;
+  } else {
+    match nd.node {
+      #fam(domain, _, _, _, _) -> {
+        cur' = domain;
+      },
+      #map(source, _, _, _, _, _) -> {
+        cur' = source;
+      },
+      #definednessFix(_, _, domain, _, _, _, _) -> if domain.valid {
+        cur' = domain.fid;
+      } else {
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+}.cur;
+
+/// Recorded range-window transform `(skip, has_take, take_len)`.
+struct RangeWinOp { skip: int, has_take: bool, take_len: int }
+
+/// Collapses a chain of `Fam`/`Map`/`Drop`/`Take`/`Slice` over a `Range` into one [IntRange]
+/// (`try_range_domain`).
+try_range_domain(s: EvalSession, fid: FamilyId) -> OptRange {
+  d_rng = IntRange(start: int_from_zed(0), end: #none, inclusive: false);
+  walk = loop {
+    initial cur = fid;
+    initial .ops: [RangeWinOp] = [];
+    initial done = false;
+    initial .ok = false;
+    initial .base = d_rng;
+    while !done;
+    nd = family_get(s.families, cur);
+    if !nd.valid {
+      done' = true;
+    } else {
+      match nd.node {
+        #range(r) -> {
+          done' = true;
+          ok' = true;
+          base' = r;
+        },
+        #fam(domain, _, _, _, _) -> {
+          cur' = domain;
+        },
+        #map(source, _, _, _, _, _) -> {
+          cur' = source;
+        },
+        #definednessFix(_, _, domain, _, _, _, _) -> if domain.valid {
+          cur' = domain.fid;
+        } else {
+          done' = true;
+        },
+        #drop(source, skip) -> {
+          ops' = ops.push(RangeWinOp(skip:, has_take: false, take_len: 0));
+          cur' = source;
+        },
+        #take(source, limit) -> {
+          ops' = ops.push(RangeWinOp(skip: 0, has_take: true, take_len: limit));
+          cur' = source;
+        },
+        #slice(source, start, end) -> {
+          len = if end > start then end - start else 0;
+          ops' = ops.push(RangeWinOp(skip: start, has_take: true, take_len: len));
+          cur' = source;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    };
+  };
+  if !walk.ok { OptRange(valid: false, range: d_rng) } else {
+    dop = RangeWinOp(skip: 0, has_take: false, take_len: 0);
+    r_fin = loop i {
+      initial .r = walk.base;
+      while i < walk.ops.len;
+      op = walk.ops[walk.ops.len - 1 - i] else #outOfBounds -> dop;
+      ns = int_add(r.start, int_from_zed(op.skip));
+      if op.has_take {
+        lim = int_add(ns, int_from_zed(op.take_len));
+        ne = match r.end {
+          #none -> lim,
+          old -> {
+            old_excl = if r.inclusive then int_add(old, int_one()) else old;
+            if ord_is_lt(int_cmp(lim, old_excl)) then lim else old_excl
+          },
+        };
+        r' = IntRange(start: ns, end: ne, inclusive: false);
+      } else {
+        r' = IntRange(start: ns, end: r.end, inclusive: r.inclusive);
+      };
+    }.r;
+    OptRange(valid: true, range: r_fin)
+  }
+}
+
+/// Classifies one `demand_lookup` step (`classify_lookup`).
+classify_lookup(s: EvalSession, fid: FamilyId, key: ValId) -> LookupPlan {
+  nd = family_get(s.families, fid);
+  if !nd.valid {
+    (s1, nf) = session_alloc_val(s, #atom(s.atoms.not_found, []));
+    #ready(s1, nf)
+  } else {
+    va = s.store.vals;
+    match nd.node {
+      #concrete(entries, is_iv) -> match val_family_get(va, entries, key) {
+        #none -> {
+          sym = if is_iv then s.atoms.out_of_bounds else s.atoms.not_found;
+          (s1, av) = session_alloc_val(s, #atom(sym, []));
+          #ready(s1, av)
+        },
+        v -> #ready(s, v),
+      },
+      #pmap(root) -> match pmap_get(s.store.pmaps, va, root, key) {
+        #none -> {
+          (s1, av) = session_miss_atom_for(s, fid);
+          #ready(s1, av)
+        },
+        v -> #ready(s, v),
+      },
+      #range(r) -> match val_get(va, key) {
+        #int(k) -> if int_range_contains_int(r, k) { #ready(s, key) } else {
+          (s1, av) = session_alloc_val(s, #atom(s.atoms.out_of_bounds, []));
+          #ready(s1, av)
+        },
+        _ -> {
+          (s1, av) = session_alloc_val(s, #atom(s.atoms.out_of_bounds, []));
+          #ready(s1, av)
+        },
+      },
+      #fam(domain, kv, body, _, cache) -> {
+        ks = val_cache_key(va, key);
+        if ks in cache { #ready(s, cache.get(ks) else #notFound -> ValId(raw: 0)) } else {
+          #defer(#fam(domain, kv, body))
+        }
+      },
+      #map(src, kv, vv, nv, _, cache) -> {
+        ks = val_cache_key(va, key);
+        if ks in cache { #ready(s, cache.get(ks) else #notFound -> ValId(raw: 0)) } else {
+          #defer(#map(src, kv, vv, nv))
+        }
+      },
+      #reindex(_, _, _, _, _, _, _, mat) -> if mat.valid {
+        match val_family_get(va, mat.entries, key) {
+          #none -> {
+            (s1, av) = session_alloc_val(s, #atom(s.atoms.not_found, []));
+            #ready(s1, av)
+          },
+          v -> #ready(s, v),
+        }
+      } else { #defer(#reindex(0)) },
+      #discard(src, kv, vv, pred, mode, _, decided) -> {
+        ks = val_cache_key(va, key);
+        if ks in decided {
+          dec = decided.get(ks) else #notFound -> #drop;
+          (va1, v) = decision_to_value(va, dec, s.atoms.not_found);
+          #ready(session_with_va(s, va1), v)
+        } else { #defer(#discard(src, kv, vv, pred, mode)) }
+      },
+      #take(src, limit) -> #defer(#takeSlice(src, 0, limit)),
+      #slice(src, start, end) -> #defer(#takeSlice(src, start, end)),
+      #drop(_, _) -> #defer(#dropScan(0)),
+      #gen(_, _, _, _, _, _, _, _, _) -> #defer(#gen(0)),
+      #definednessFix(_, _, _, _, _, _, _) -> #fix(0),
+      _ -> {
+        (s1, av) = session_alloc_val(s, #atom(s.atoms.not_found, []));
+        #ready(s1, av)
+      },
+    }
+  }
+}
+
+/// Materializes `Reindex` node [fid] once and looks up [key] (`finish_reindex_lookup`).
+finish_reindex_lookup(
+  s: EvalSession,
+  h: EvalHooks,
+  fid: FamilyId,
+  key: ValId,
+) -> EvalBreakValRes = match call_ensure_reindex_materialized(s, h, fid) {
+  #brk(s1, b) -> #brk(s1, b),
+  #ok(s1) -> match family_get(s1.families, fid).node {
+    #reindex(_, _, _, _, _, _, _, mat) -> if mat.valid {
+      match val_family_get(s1.store.vals, mat.entries, key) {
+        #none -> {
+          (s2, nf) = session_alloc_val(s1, #atom(s1.atoms.not_found, []));
+          #ok(s2, nf)
+        },
+        v -> #ok(s1, v),
+      }
+    } else {
+      (s2, nf) = session_alloc_val(s1, #atom(s1.atoms.not_found, []));
+      #ok(s2, nf)
+    },
+    _ -> {
+      (s2, nf) = session_alloc_val(s1, #atom(s1.atoms.not_found, []));
+      #ok(s2, nf)
+    },
+  },
+};

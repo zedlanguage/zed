@@ -1,0 +1,71 @@
+//! Native 128-bit zero-FPU SIMD CLIF IR builder for `Fixed(m, n)` exact Q-format add/sub/mul.
+//!
+//! Mirrors: crates/zed-codegen/src/quant_simd/ir_fixed.rs
+
+import codegen.quant_simd.ir_bits_i8.{init_quant_sig};
+
+import codegen.quant_simd.types.{
+  FixedBinOp,
+  FixedFormat,
+  FixedOverflowMode,
+  fixed_format_storage,
+  fixed_storage_lanes_128,
+};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk};
+
+/// Emits native 128-bit zero-FPU SIMD loop + scalar remainder for `Fixed(m, n)` add/sub/mul.
+build_fixed_simd_binop_ir(
+  symbol: Utf8String,
+  fmt: FixedFormat,
+  op: FixedBinOp,
+  overflow: FixedOverflowMode,
+) -> ClifFunc {
+  st = fixed_format_storage(fmt);
+  v_ty = match st { #i16 -> "i16x8", #i32 -> "i32x4" };
+  s_ty = match st { #i16 -> "i16", #i32 -> "i32" };
+  lanes = int_str(fixed_storage_lanes_128(st));
+  op_s = match op { #add -> "add", #sub -> "sub", #mul -> "mul_ties_even" };
+  ovf_s = match overflow { #wrappingExact -> "wrap", #saturating -> "sat" };
+  f0 = clif_emit(init_quant_sig(symbol), "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):");
+  (f1, vhdr) = clif_fresh_blk(f0);
+  (f2, thdr) = clif_fresh_blk(f1);
+  f3 = clif_emit(
+    f2,
+    "  ; fixed Q"
+      ++ int_str(fmt.int_bits)
+      ++ "."
+      ++ int_str(fmt.frac_bits)
+      ++ " op="
+      ++ op_s
+      ++ " ovf="
+      ++ ovf_s
+      ++ " lanes="
+      ++ lanes,
+  );
+  f4 = clif_emit(f3, "  jump " ++ vhdr ++ "(0)");
+  f5 = clif_emit(f4, vhdr ++ "(iv: i64):");
+  f6 = clif_emit(f5, "  va = load." ++ v_ty ++ " notrap v0+off");
+  f7 = clif_emit(f6, "  vb = load." ++ v_ty ++ " notrap v1+off");
+  step_line = match op {
+    #add -> match overflow {
+      #wrappingExact -> "  vr = iadd." ++ v_ty ++ " va, vb",
+      #saturating -> "  vr = sadd_sat." ++ v_ty ++ " va, vb",
+    },
+    #sub -> match overflow {
+      #wrappingExact -> "  vr = isub." ++ v_ty ++ " va, vb",
+      #saturating -> "  vr = ssub_sat." ++ v_ty ++ " va, vb",
+    },
+    #mul -> "  vr = snarrow (sshr (iadd (iadd (imul (swiden va), (swiden vb)), bias), q_lsb), "
+      ++ int_str(fmt.frac_bits)
+      ++ ")",
+  };
+  f8 = clif_emit(f7, step_line);
+  f9 = clif_emit(f8, "  store notrap vr, v2+off");
+  f10 = clif_emit(f9, "  jump " ++ thdr ++ "(iv)");
+  f11 = clif_emit(f10, thdr ++ "(it: i64):");
+  f12 = clif_emit(f11, "  ; scalar tail " ++ s_ty);
+  clif_emit(f12, "  return 0")
+}

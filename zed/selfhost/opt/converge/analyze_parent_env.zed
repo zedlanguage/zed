@@ -1,0 +1,121 @@
+//! Guard-mask and nested region-environment helpers for `opt.converge` parent-lookup checks.
+//!
+//! Mirrors: crates/zed-opt/src/converge/analyze_parent.rs (`else_handle_guard_mask`, `resolve_child_val`, and
+//! `resolve_env_chain`) in pure `SyntaxMode::DotAssign` Zed directly over live `zir.*`.
+//!
+//! ## Invariants
+//! - A frame stack is resolved from the innermost frame outward, peeling `#loadParam` at every step.
+//! - Complexity: `else_handle_guard_mask` is `O(A)` in arm count; `resolve_env_chain` is `O(F)` in frames.
+
+import opt.converge.analyze_util.{guard_not_found, guard_oob, peel_load_param};
+
+import opt.laws.op_mask.{default_else_arm, else_arms_arr};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_value_def};
+
+import zir.ir.{ValueDef, ZirModule};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+/// Computes which lookup failure atoms an `#elseHandle` catches (`#outOfBounds` / `#notFound`).
+///
+/// Mirrors `else_handle_guard_mask` in `crates/zed-opt/src/converge/analyze_parent.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [arms_span]: `IdSpan` into `module.else_arm_pool`.
+/// - [default_arm]: Optional fallback `OptRegionId`.
+/// - [oob_sym]: Raw `SymId` for `"outOfBounds"` (`-1` when absent).
+/// - [not_found_sym]: Raw `SymId` for `"notFound"` (`-1` when absent).
+///
+/// ## Returns
+/// Guard bitmask (`0..=3`).
+else_handle_guard_mask(
+  module: ZirModule,
+  arms_span: IdSpan,
+  default_arm: OptRegionId,
+  oob_sym: int,
+  not_found_sym: int,
+) -> int = match default_arm {
+  #some(_) -> bitOr(guard_oob(), guard_not_found()),
+  #none -> {
+    arms = else_arms_arr(module, arms_span);
+    loop i {
+      initial .mask = 0;
+      while i < arms.len;
+      arm: ElseArm = arms[i] else #outOfBounds -> default_else_arm();
+      m1 = if oob_sym >= 0 && arm.atom.raw == oob_sym then bitOr(mask, guard_oob()) else mask;
+      mask' = if not_found_sym >= 0 && arm.atom.raw == not_found_sym then bitOr(
+        m1,
+        guard_not_found(),
+      ) else m1;
+    }.mask
+  },
+};
+
+/// Resolves [vid] across one child region boundary (`#elseHandle` handler skips param 0 atom payload).
+///
+/// Mirrors `resolve_child_val` in `crates/zed-opt/src/converge/analyze_parent.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [child_rid]: Child `RegionId`.
+/// - [vid]: Value inside [child_rid].
+/// - [fwd_inputs]: Forwarded outer inputs.
+/// - [skip_first_param]: `true` for `#elseHandle` handler regions whose slot 0 is the failure atom.
+///
+/// ## Returns
+/// Mapped outer `ValueId` or peeled [vid].
+resolve_child_val(
+  module: ZirModule,
+  def_node: [int],
+  child_rid: int,
+  vid: int,
+  fwd_inputs: [int],
+  skip_first_param: bool,
+) -> int {
+  v = peel_load_param(module, def_node, vid);
+  if v < 0 || v >= module.values.len { v } else {
+    vd: ValueDef = module.values[v] else #outOfBounds -> default_value_def();
+    match vd.origin {
+      #regionParam(origin_reg, index) -> if origin_reg == child_rid {
+        idx = if skip_first_param then index - 1 else index;
+        if idx >= 0 && idx < fwd_inputs.len then get_int(fwd_inputs, idx, v) else v
+      } else { v },
+      #nodeOutput(_, _) -> v,
+    }
+  }
+}
+
+/// One frame in a nested region substitution chain for `verify_parent_lookup_func`.
+///
+/// ## Fields
+/// - [rid]: Child `RegionId`.
+/// - [fwd]: Forwarded outer `ValueId`s.
+/// - [skip_first]: `true` when region param 0 is an `#elseHandle` atom.
+struct ChildEnvFrame { rid: int, fwd: [int], skip_first: bool }
+
+/// Resolves [vid] outward through [env] frames from innermost to outermost.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [vid]: Starting `ValueId`.
+/// - [env]: Nested [ChildEnvFrame] stack.
+///
+/// ## Returns
+/// Outer resolved `ValueId`.
+resolve_env_chain(module: ZirModule, def_node: [int], vid: int, env: [ChildEnvFrame]) -> int {
+  v_end = loop {
+    initial idx = env.len - 1;
+    initial .cur = vid;
+    while idx >= 0;
+    fr: ChildEnvFrame = env[idx] else #outOfBounds -> ChildEnvFrame(rid: -1, fwd: [], skip_first: false);
+    cur' = resolve_child_val(module, def_node, fr.rid, cur, fr.fwd, fr.skip_first);
+    idx' = idx - 1;
+  }.cur;
+  peel_load_param(module, def_node, v_end)
+}

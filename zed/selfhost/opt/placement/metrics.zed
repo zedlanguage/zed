@@ -1,0 +1,457 @@
+//! Strictly iterative `O(V + E)` DDG CSR builder, Kahn antichain leveler, HEFT upward priority ranker, and
+//! proof-unlock set indexing.
+//!
+//! Mirrors: crates/zed-opt/src/placement/metrics.rs in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - [compute_antichains_and_ranks] computes longest-path antichain levels via Kahn BFS, propagates secret
+//!   taint forward along DDG edges, and computes HEFT upward priority ranks in reverse topological order in
+//!   strictly $O(V + E)$ time.
+
+import ds.id.{fill_ints, set_bool, set_int};
+
+import intern.interner.{sym_id};
+
+import opt.placement.input.{
+  PlacementUnlockReport,
+  WorkOverride,
+  collect_non_affine_nodes,
+  empty_hyperplane_unlock,
+  empty_value_ddg_rank,
+  sat_add_u64,
+  sat_mul_u64,
+};
+
+import opt.placement.model.{PlacementConfig};
+
+import opt.placement.taint.{propagate_secret_taint};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+/// Compressed sparse row representation of `module.ddg_ranks` dependence edges.
+///
+/// ## Fields
+/// - [offsets]: Prefix-sum CSR offsets (`len = n + 1`).
+/// - [succs]: Packed successor rank indices.
+/// - [in_deg]: Incoming edge count per rank entry.
+struct DdgCsr { offsets: [int], succs: [int], in_deg: [int] }
+
+/// Builds a deterministic CSR graph over `module.ddg_ranks` in $O(V + E)$ time.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+///
+/// ## Returns
+/// Populated [DdgCsr].
+build_ddg_csr(module: ZirModule) -> DdgCsr {
+  n = module.ddg_ranks.len;
+  val_to_idx = loop idx {
+    initial .mp: Map(int, int) = Map();
+    while idx < n;
+    r = module.ddg_ranks[idx] else #outOfBounds -> empty_value_ddg_rank();
+    mp' = mp.set(r.value, idx);
+  }.mp;
+  degs = loop idx {
+    initial .out_d = fill_ints(n, 0);
+    initial .in_d = fill_ints(n, 0);
+    while idx < n;
+    r = module.ddg_ranks[idx] else #outOfBounds -> empty_value_ddg_rank();
+    src = match r.source { #none -> -1, #some(v) -> v };
+    if src >= 0 && val_to_idx.contains(src) {
+      sidx = val_to_idx[src] else #notFound -> -1;
+      if sidx >= 0 {
+        out_d' = set_int(out_d, sidx, get_int(out_d, sidx, 0) + 1);
+        in_d' = set_int(in_d, idx, get_int(in_d, idx, 0) + 1);
+      };
+    };
+  };
+  offs = loop i {
+    initial acc = 0;
+    initial .arr = [0];
+    while i < n;
+    nxt = acc + get_int(degs.out_d, i, 0);
+    arr' = arr.push(nxt);
+    acc' = nxt;
+  }.arr;
+  succs = loop idx {
+    initial cur = offs;
+    initial .s = fill_ints(get_int(offs, n, 0), 0);
+    while idx < n;
+    r = module.ddg_ranks[idx] else #outOfBounds -> empty_value_ddg_rank();
+    src = match r.source { #none -> -1, #some(v) -> v };
+    if src >= 0 && val_to_idx.contains(src) {
+      sidx = val_to_idx[src] else #notFound -> -1;
+      if sidx >= 0 {
+        pos = get_int(cur, sidx, 0);
+        s' = set_int(s, pos, idx);
+        cur' = set_int(cur, sidx, pos + 1);
+      };
+    };
+  }.s;
+  DdgCsr(offsets: offs, succs:, in_deg: degs.in_d)
+}
+
+/// Default transfer byte size modeled from static [ty].
+///
+/// ## Params
+/// - [ty]: Value's `ZirType`.
+///
+/// ## Returns
+/// Calibrated default payload bytes matching `metrics.rs::default_transfer_bytes`.
+local default_transfer_bytes(ty: ZirType) -> int = match ty {
+  #unit -> 8,
+  #bool -> 8,
+  #f32 -> 8,
+  #atomAny -> 8,
+  #atomSym(_) -> 8,
+  #state(_) -> 8,
+  #int -> 16,
+  #f64 -> 16,
+  #unknown -> 16,
+  #rat -> 256,
+  #str -> 256,
+  #bytes -> 256,
+  #range(_) -> 256,
+  #array(_) -> 4096,
+  #map(_, _) -> 4096,
+  #set(_) -> 4096,
+  #tuple(elems) -> max(sat_mul_u64(elems.len, 16), 16),
+  #record(fields) -> max(sat_mul_u64(fields.len, 16), 16),
+  #func(_, _) -> 32,
+  #union(_) -> 32,
+};
+
+/// Estimates `(work_us, transfer_bytes)` for SSA value [val] from overrides and live edge facts.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [val]: Target `ValueId`.
+/// - [config]: `PlacementConfig` with optional `work_overrides`.
+///
+/// ## Returns
+/// `(work_us, transfer_bytes)` tuple with `work_us >= 1`.
+local estimate_work_and_transfer(module: ZirModule, val: int, config: PlacementConfig) -> (int, int) {
+  def_ov = WorkOverride(work_us: 1, transfer_bytes: 8);
+  if config.work_overrides.contains(val) {
+    ov = config.work_overrides[val] else #notFound -> def_ov;
+    (max(ov.work_us, 1), ov.transfer_bytes)
+  } else {
+    match zir_edge_fact(module, val) {
+      #none -> (1, 8),
+      #some(fact) -> {
+        base_bytes = default_transfer_bytes(fact.ty);
+        match fact.cost {
+          #unknown -> (4, base_bytes),
+          #constant(steps) -> (max(steps, 1), base_bytes),
+          #linear -> (64, max(base_bytes, 4096)),
+          #linearLog -> (192, max(base_bytes, 8192)),
+          #bounded(work, alloc_bytes) -> (max(work, 1), max(alloc_bytes, 8)),
+          #workSpan(work_lb, work_ub, _, alloc_bytes_ub, _) -> (
+            max(max(work_lb, work_ub div 2), 1),
+            max(alloc_bytes_ub, 8),
+          ),
+        }
+      },
+    }
+  }
+}
+
+/// Checks whether [val] is produced by a `#parBool` node (`-1` = no, `0` = false, `1` = true).
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [val]: Target `ValueId`.
+///
+/// ## Returns
+/// `-1` if not `#parBool`, `0` if `full_scan == false`, `1` if `full_scan == true`.
+value_par_bool_code(module: ZirModule, val: int) -> int = if val < 0 || val >= module.values.len { -1 } else {
+  match module.values[val] {
+    #outOfBounds -> -1,
+    vdef -> match vdef.origin {
+      #nodeOutput(nid, _) -> match module.nodes[nid] {
+        #outOfBounds -> -1,
+        nd -> match nd.kind { #parBool(_, full_scan, _) -> if full_scan then 1 else 0, _ -> -1 },
+      },
+      _ -> -1,
+    },
+  }
+};
+
+/// Pops top `ZirType` from type stack [xs] into a typed record.
+///
+/// ## Params
+/// - [xs]: Type stack array.
+///
+/// ## Returns
+/// Record with `.rest` and `.val`.
+local pop_type_item(xs: [ZirType]) -> { rest: [ZirType], val: ZirType } {
+  empty_ts: [ZirType] = [];
+  (.rest, .val) = xs.pop() else #empty -> (empty_ts, #unknown);
+}
+
+/// Appends all `ZirType` elements from [src] onto [dst].
+///
+/// ## Params
+/// - [dst]: Target type stack.
+/// - [src]: Child types.
+///
+/// ## Returns
+/// Extended `[ZirType]` stack.
+local push_types(dst: [ZirType], src: [ZirType]) -> [ZirType] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> #unknown);
+}.out;
+
+/// Appends all record field types from [fields] onto [dst].
+///
+/// ## Params
+/// - [dst]: Target type stack.
+/// - [fields]: `ZirRecordField` entries.
+///
+/// ## Returns
+/// Extended `[ZirType]` stack.
+local push_record_types(dst: [ZirType], fields: [ZirRecordField]) -> [ZirType] {
+  def_f = ZirRecordField(field: sym_id(0), ty: #unknown);
+  loop i {
+    initial .out = dst;
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> def_f;
+    out' = out.push(f.ty);
+  }.out
+}
+
+/// Returns `true` iff static type [ty] transitively contains IEEE binary64 `#f64`.
+///
+/// ## Params
+/// - [ty]: Root `ZirType`.
+///
+/// ## Returns
+/// `true` when any nested component is `#f64`.
+type_uses_f64(ty: ZirType) -> bool = loop {
+  initial stack: [ZirType] = [ty];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  popped = pop_type_item(stack);
+  rest = popped.rest;
+  match popped.val {
+    #f64 -> {
+      found' = true;
+      stack' = rest;
+    },
+    #array(inner) -> {
+      stack' = rest.push(inner);
+    },
+    #set(inner) -> {
+      stack' = rest.push(inner);
+    },
+    #range(inner) -> {
+      stack' = rest.push(inner);
+    },
+    #map(k, v) -> {
+      stack' = rest.push(k).push(v);
+    },
+    #tuple(elems) -> {
+      stack' = push_types(rest, elems);
+    },
+    #union(elems) -> {
+      stack' = push_types(rest, elems);
+    },
+    #record(fields) -> {
+      stack' = push_record_types(rest, fields);
+    },
+    #func(params, results) -> {
+      stack' = push_types(push_types(rest, params), results);
+    },
+    _ -> {
+      stack' = rest;
+    },
+  };
+}.found;
+
+/// Precomputed per-rank topological order, antichain levels, taint, work, and HEFT ranks.
+///
+/// ## Fields
+/// - [topo_order]: Kahn topological order of rank indices `0..<n`.
+/// - [levels]: Longest-path antichain level per rank index.
+/// - [max_level]: Maximum antichain level across all entries.
+/// - [secret]: Final propagated secret taint flag per rank index.
+/// - [work_us]: Modeled CPU work per rank index.
+/// - [transfer_bytes]: Modeled transfer bytes per rank index.
+/// - [upward_rank]: HEFT upward priority rank per rank index.
+/// - [critical_path_us]: Maximum `upward_rank` across all entries.
+struct NodeMetrics {
+  topo_order: [int],
+  levels: [int],
+  max_level: int,
+  secret: [bool],
+  work_us: [int],
+  transfer_bytes: [int],
+  upward_rank: [int],
+  critical_path_us: int,
+}
+
+/// Computes HEFT upward priority ranks and critical path span in reverse topological order.
+///
+/// ## Params
+/// - [n]: Number of DDG rank entries.
+/// - [topo]: Kahn topological order.
+/// - [csr]: Precomputed [DdgCsr].
+/// - [work]: Modeled work array.
+/// - [bytes]: Modeled transfer bytes array.
+///
+/// ## Returns
+/// Record with `.upward_rank` array and `.critical_path_us` scalar.
+local compute_upward_ranks(n: int, topo: [int], csr: DdgCsr, work: [int], bytes: [int]) -> {
+  upward_rank: [int],
+  critical_path_us: int,
+} {
+  up = loop i {
+    initial .ur = fill_ints(n, 0);
+    initial .crit = 0;
+    while i < topo.len;
+    u = get_int(topo, topo.len - 1 - i, 0);
+    comm = min(get_int(bytes, u, 0) div 16384, 16);
+    start = get_int(csr.offsets, u, 0);
+    end = get_int(csr.offsets, u + 1, 0);
+    max_succ = loop {
+      initial p = start;
+      initial .ms = 0;
+      while p < end;
+      v = get_int(csr.succs, p, 0);
+      ms' = max(ms, sat_add_u64(get_int(ur, v, 0), comm));
+      p' = p + 1;
+    }.ms;
+    rank_u = sat_add_u64(get_int(work, u, 0), max_succ);
+    ur' = set_int(ur, u, rank_u);
+    crit' = max(crit, rank_u);
+  };
+  .upward_rank = up.ur;
+  .critical_path_us = up.crit;
+}
+
+/// Computes Kahn antichain levels, secret closure, and HEFT upward priority ranks in $O(V + E)$.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [csr]: Precomputed [DdgCsr].
+/// - [config]: `PlacementConfig`.
+///
+/// ## Returns
+/// Populated [NodeMetrics].
+compute_antichains_and_ranks(module: ZirModule, csr: DdgCsr, config: PlacementConfig) -> NodeMetrics {
+  n = module.ddg_ranks.len;
+  sec0 = propagate_secret_taint(module, config);
+  // Seed ready list with zero-indegree entries and compute per-entry work/transfer estimates.
+  init = loop idx {
+    initial .topo: [int] = [];
+    initial .work = fill_ints(n, 0);
+    initial .bytes = fill_ints(n, 0);
+    while idx < n;
+    if get_int(csr.in_deg, idx, 0) == 0 {
+      topo' = topo.push(idx);
+    };
+    r = module.ddg_ranks[idx] else #outOfBounds -> empty_value_ddg_rank();
+    (w, b) = estimate_work_and_transfer(module, r.value, config);
+    work' = set_int(work, idx, w);
+    bytes' = set_int(bytes, idx, b);
+  };
+  // Forward Kahn BFS for longest-path antichain levels and DDG secret propagation.
+  kahn = loop {
+    initial .topo = init.topo;
+    initial in_d = csr.in_deg;
+    initial .lvls = fill_ints(n, 0);
+    initial .sec = sec0;
+    initial .max_lvl = 0;
+    initial head = 0;
+    while head < topo.len;
+    u = get_int(topo, head, 0);
+    next_lvl = get_int(lvls, u, 0) + 1;
+    su = get_bool(sec, u, false);
+    start = get_int(csr.offsets, u, 0);
+    end = get_int(csr.offsets, u + 1, 0);
+    step = loop {
+      initial p = start;
+      initial .tp = topo;
+      initial .id = in_d;
+      initial .lv = lvls;
+      initial .sc = sec;
+      initial .ml = max_lvl;
+      while p < end;
+      v = get_int(csr.succs, p, 0);
+      if next_lvl > get_int(lv, v, 0) {
+        lv' = set_int(lv, v, next_lvl);
+        ml' = max(ml, next_lvl);
+      };
+      if su {
+        sc' = set_bool(sc, v, true);
+      };
+      nd = get_int(id, v, 0) - 1;
+      id' = set_int(id, v, nd);
+      if nd == 0 {
+        tp' = tp.push(v);
+      };
+      p' = p + 1;
+    };
+    topo' = step.tp;
+    in_d' = step.id;
+    lvls' = step.lv;
+    sec' = step.sc;
+    max_lvl' = step.ml;
+    head' = head + 1;
+  };
+  up = compute_upward_ranks(n, kahn.topo, csr, init.work, init.bytes);
+  NodeMetrics(
+    topo_order: kahn.topo,
+    levels: kahn.lvls,
+    max_level: kahn.max_lvl,
+    secret: kahn.sec,
+    work_us: init.work,
+    transfer_bytes: init.bytes,
+    upward_rank: up.upward_rank,
+    critical_path_us: up.critical_path_us,
+  )
+}
+
+/// Indexed lookup sets extracted from `PlacementUnlockReport` and `ZirModule.remaps`.
+///
+/// ## Fields
+/// - [vectorizable]: Certified vectorizable `ValueId` set.
+/// - [hyperplane_by_val]: Map from `target_value` to verified hyperplane `schedule_id`.
+/// - [non_affine_nodes]: Set of non-affine swizzle `NodeId`s.
+struct UnlockSets {
+  vectorizable: Map(int, bool),
+  hyperplane_by_val: Map(int, int),
+  non_affine_nodes: Map(int, bool),
+}
+
+/// Indexes vectorizable values, hyperplane wavefront schedules, and non-affine nodes in $O(V)$.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [unlocks]: `PlacementUnlockReport`.
+///
+/// ## Returns
+/// Populated [UnlockSets].
+collect_unlock_sets(module: ZirModule, unlocks: PlacementUnlockReport) -> UnlockSets {
+  vec_set = loop i {
+    initial .mp: Map(int, bool) = Map();
+    while i < unlocks.vectorizable_values.len;
+    mp' = mp.set(get_int(unlocks.vectorizable_values, i, -1), true);
+  }.mp;
+  hp_map = loop i {
+    initial .mp: Map(int, int) = Map();
+    while i < unlocks.hyperplane_unlocks.len;
+    hp = unlocks.hyperplane_unlocks[i] else #outOfBounds -> empty_hyperplane_unlock();
+    mp' = mp.set(hp.target_value, hp.schedule_id);
+  }.mp;
+  UnlockSets(
+    vectorizable: vec_set,
+    hyperplane_by_val: hp_map,
+    non_affine_nodes: collect_non_affine_nodes(module.remaps),
+  )
+}

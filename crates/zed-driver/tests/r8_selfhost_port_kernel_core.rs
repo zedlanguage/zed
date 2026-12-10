@@ -20,7 +20,7 @@ use support::{TestRes, four_way, mutated_case, probe_header, run_jit_cases};
 use zed_driver::SyntaxMode::DotAssign;
 use zed_driver::{DiagFormat, LoadedUnit, load_workspace_from_file};
 use zed_resolve::{DefId, Resolution, ResolvedWorkspace};
-use zed_syntax::ast::{Decl, ExprId};
+use zed_syntax::ast::{Decl, Expr, ExprId};
 
 const ALL_PROBES: &[(&str, &str)] = &[
     ("probe_fold", "probe_fold"),
@@ -43,7 +43,49 @@ const ALL_PROBES: &[(&str, &str)] = &[
     ("probe_joins", "probe_join_nway"),
     ("probe_ports_lineage", "probe_ports_and_analysis"),
     ("probe_lineage", "probe_lineage_ops"),
+    ("probe_eval_core", "probe_eval_trampoline"),
+    ("probe_eval_core", "probe_eval_fuel_and_par"),
+    ("probe_eval_family", "probe_eval_fam_ops"),
+    ("probe_eval_family", "probe_eval_fold_and_r3"),
+    ("probe_eval_fix_gen", "probe_eval_fix_all"),
+    ("probe_eval_fix_gen", "probe_eval_gen_ops"),
+    ("probe_eval_four_way", "probe_eval_four_way"),
+    ("probe_eval_aot", "probe_fw_eval_frames_fuel"),
+    ("probe_eval_aot_fam", "probe_fw_family_ops"),
+    ("probe_eval_aot_trie", "probe_fw_trie"),
+    ("probe_eval_aot", "probe_fw_fix_tx_pending"),
+    ("probe_eval_scaling", "make_fam_fold_case"),
+    ("probe_eval_scaling", "make_fix_chain_case"),
+    ("probe_eval_scaling", "make_gen_case"),
+    ("probe_eval_scaling", "make_lazy_handle"),
+    ("probe_eval_scaling", "make_concrete_handle"),
+    ("probe_eval_scaling", "eval_case_run"),
+    ("probe_eval_scaling", "eval_lazy_demand_o1"),
+    ("probe_eval_scaling", "eval_lazy_unbounded_o1"),
+    ("probe_eval_scaling", "eval_concrete_lookup_log"),
+    ("probe_eval_scaling", "eval_case_quadratic"),
 ];
+
+fn record_res(
+    resolved: &ResolvedWorkspace,
+    targets: &mut BTreeSet<DefId>,
+    res: Option<&Resolution>,
+) {
+    match res {
+        Some(Resolution::Single(d)) => {
+            targets.insert(*d);
+        }
+        Some(
+            Resolution::Overload(set)
+            | Resolution::Ufcs {
+                candidates: set, ..
+            },
+        ) => {
+            targets.extend(resolved.overload_candidates(*set).iter());
+        }
+        _ => {}
+    }
+}
 
 fn collect_edges(
     unit: &LoadedUnit,
@@ -67,17 +109,17 @@ fn collect_edges(
             continue;
         }
         let targets = edges.entry(caller).or_default();
-        match ur.expr_resolution(e) {
-            Some(Resolution::Single(d)) => {
-                targets.insert(*d);
+        record_res(resolved, targets, ur.expr_resolution(e));
+        match arena.expr(e) {
+            Some(Expr::Call { args, .. } | Expr::MethodCall { args, .. }) => {
+                for idx in 0..args.len() {
+                    record_res(resolved, targets, ur.call_arg_pun_resolution(e, idx));
+                }
             }
-            Some(
-                Resolution::Overload(set)
-                | Resolution::Ufcs {
-                    candidates: set, ..
-                },
-            ) => {
-                targets.extend(resolved.overload_candidates(*set).iter());
+            Some(Expr::Record(fields)) => {
+                for idx in 0..fields.len() {
+                    record_res(resolved, targets, ur.record_field_pun_resolution(e, idx));
+                }
             }
             _ => {}
         }

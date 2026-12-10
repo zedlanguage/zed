@@ -1,0 +1,330 @@
+//! DWARF Version 5 debug section encoder (`.debug_line`, `.debug_info`, `.debug_frame`, relocations).
+//!
+//! Mirrors: crates/zed-codegen/src/dwarf5.rs
+
+import codegen.dwarf5.frame.{
+  CommonInfoEntry,
+  SysVUnwindRecord,
+  build_frame_table,
+  frame_base_cfa_expr,
+  write_debug_frame_bytes,
+};
+
+import codegen.s1_core.bytes_util.{
+  patch_u32_le,
+  push_bytes,
+  push_cstr,
+  push_sleb128,
+  push_u16_le,
+  push_u32_le,
+  push_u64_le,
+  push_u8,
+  push_uleb128,
+};
+
+import codegen.s1_core.clif_ir.{CodegenError};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import span.types.{Span, span_synthetic};
+
+import zir.ir_ids.{FuncId};
+
+/// Summary counts of emitted DWARF5 debug entries for one AOT object.
+struct DwarfSummary { functions: int, line_rows: int, files: int }
+
+/// One decoded DWARF5 `.debug_line` mapping from machine PC to source location.
+struct DecodedLineEntry { file: Utf8String, line: int, column: int, address: int }
+
+/// One resolved `(pc_offset, file_idx, line, col)` source line sample attached to a function.
+struct FuncLineLoc { pc_offset: int, file_idx: int, line: int, column: int }
+
+/// Debug metadata for one lowered function mirroring `ssa_lower::FuncDebugInfo`.
+struct FuncDebugRecord {
+  func_id: FuncId,
+  name: Utf8String,
+  code_base: int,
+  code_size: int,
+  decl_file: int,
+  decl_line: int,
+  decl_col: int,
+  span: Span,
+  line_locs: [FuncLineLoc],
+}
+
+/// Relocation target recorded by [ElfDwarfWriter].
+type DwarfRelocTarget = #sym(int) | #section(Utf8String);
+
+/// Single DWARF section relocation entry.
+struct DwarfReloc { offset: int, target: DwarfRelocTarget, size: int, addend: int }
+
+/// Emitted DWARF5 debug sections and relocation lists for an AOT object.
+struct DwarfSectionsBundle {
+  debug_line: [int],
+  debug_info: [int],
+  debug_abbrev: [int],
+  debug_str: [int],
+  debug_frame: [int],
+  relocs: [DwarfReloc],
+  summary: DwarfSummary,
+}
+
+/// Strips NUL bytes from [s], returning [fallback] when empty.
+sanitize_dwarf_str(s: Utf8String, fallback: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  cleaned = loop i {
+    initial .out = "";
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    if b != 0 && b <= 127 {
+      out' = out ++ from_codepoint(b);
+    };
+  }.out;
+  if cleaned == "" then fallback else cleaned
+}
+
+/// Merges two `pc_offset`-sorted [FuncLineLoc] slices in linear time.
+local merge_locs(a: [FuncLineLoc], b: [FuncLineLoc]) -> [FuncLineLoc] {
+  def = FuncLineLoc(pc_offset: 0, file_idx: 0, line: 1, column: 1);
+  total = a.len + b.len;
+  loop step {
+    initial ia = 0;
+    initial ib = 0;
+    initial .out: [FuncLineLoc] = [];
+    while step < total;
+    if ia < a.len && ib < b.len {
+      va = a[ia] else #outOfBounds -> def;
+      vb = b[ib] else #outOfBounds -> def;
+      if va.pc_offset <= vb.pc_offset {
+        ia' = ia + 1;
+        out' = out.push(va);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(vb);
+      };
+    } else if ia < a.len {
+      out' = out.push(a[ia] else #outOfBounds -> def);
+      ia' = ia + 1;
+    } else {
+      out' = out.push(b[ib] else #outOfBounds -> def);
+      ib' = ib + 1;
+    };
+  }.out
+}
+
+/// Slices [xs] from `start` to `end`.
+local slice_locs(xs: [FuncLineLoc], start: int, end: int) -> [FuncLineLoc] {
+  def = FuncLineLoc(pc_offset: 0, file_idx: 0, line: 1, column: 1);
+  len = if end > start then end - start else 0;
+  loop i {
+    initial .out: [FuncLineLoc] = [];
+    while i < len;
+    out' = out.push(xs[start + i] else #outOfBounds -> def);
+  }.out
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort of [FuncLineLoc] by `pc_offset` (`O(n)` if already sorted).
+local sort_locs(xs: [FuncLineLoc]) -> [FuncLineLoc] {
+  n = xs.len;
+  def = FuncLineLoc(pc_offset: 0, file_idx: 0, line: 1, column: 1);
+  already = loop i {
+    initial .ok = true;
+    while i + 1 < n && ok;
+    a = xs[i] else #outOfBounds -> def;
+    b = xs[i + 1] else #outOfBounds -> def;
+    if a.pc_offset > b.pc_offset {
+      ok' = false;
+    };
+  }.ok;
+  if n <= 1 || already { xs } else {
+    loop {
+      initial .cur = xs;
+      initial w = 1;
+      while w < n;
+      nxt = loop {
+        initial pos = 0;
+        initial .built: [FuncLineLoc] = [];
+        while pos < n;
+        mid = if pos + w < n then pos + w else n;
+        end = if pos + w * 2 < n then pos + w * 2 else n;
+        m = merge_locs(slice_locs(cur, pos, mid), slice_locs(cur, mid, end));
+        def_loc = FuncLineLoc(pc_offset: 0, file_idx: 0, line: 1, column: 1);
+        built' = loop j {
+          initial .acc = built;
+          while j < m.len;
+          acc' = acc.push(m[j] else #outOfBounds -> def_loc);
+        }.acc;
+        pos' = end;
+      }.built;
+      cur' = nxt;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Encodes DWARF5 `.debug_line` header (version 5, address_size 8, directory + file tables).
+local encode_line_header(dir_clean: Utf8String, files: [Utf8String]) -> [int] {
+  b0 = push_u32_le([], 0);
+  b1 = push_u16_le(b0, 5);
+  b2 = push_u8(b1, 8);
+  b3 = push_u8(b2, 0);
+  hdr_len_pos = b3.len;
+  b4 = push_u32_le(b3, 0);
+  hdr_start = b4.len;
+  // min_inst_len=1, max_ops=1, default_is_stmt=1, line_base=-5, line_range=14, opcode_base=13.
+  b5 = push_bytes(b4, [1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
+  // Directory format: 1 entry (DW_LNCT_path=1, DW_FORM_string=8), 1 directory.
+  b6 = push_cstr(push_bytes(b5, [1, 1, 8, 1]), dir_clean);
+  // File name format: 2 entries (DW_LNCT_path=1/FORM_string=8, DW_LNCT_directory_index=2/FORM_udata=15).
+  fcount = if files.len == 0 then 1 else files.len;
+  b7 = push_uleb128(push_bytes(b6, [2, 1, 8, 2, 15]), fcount);
+  b8 = if files.len == 0 { push_uleb128(push_cstr(b7, "<zed>"), 0) } else {
+    loop i {
+      initial .acc = b7;
+      while i < files.len;
+      nm = sanitize_dwarf_str(files[i] else #outOfBounds -> "<zed>", "<zed>");
+      acc' = push_uleb128(push_cstr(acc, nm), 0);
+    }.acc
+  };
+  patch_u32_le(b8, hdr_len_pos, b8.len - hdr_start)
+}
+
+/// Emits one function's DWARF5 line-number program sequence onto [buf0], returning `(buf, relocs, rows)`.
+local encode_func_line_seq(buf0: [int], relocs0: [DwarfReloc], fdbg: FuncDebugRecord, sym_idx: int) -> (
+  [int],
+  [DwarfReloc],
+  int,
+) {
+  def_loc = FuncLineLoc(pc_offset: 0, file_idx: fdbg.decl_file, line: fdbg.decl_line, column: fdbg.decl_col);
+  filtered = loop i {
+    initial .acc: [FuncLineLoc] = [];
+    while i < fdbg.line_locs.len;
+    loc = fdbg.line_locs[i] else #outOfBounds -> def_loc;
+    if loc.pc_offset >= 0 && loc.pc_offset < fdbg.code_size {
+      acc' = acc.push(loc);
+    };
+  }.acc;
+  fb_line = if fdbg.decl_line > 0 then fdbg.decl_line else 1;
+  fb_col = if fdbg.decl_col > 0 then fdbg.decl_col else 1;
+  sorted: [FuncLineLoc] = if filtered.len == 0 {
+    [FuncLineLoc(pc_offset: 0, file_idx: fdbg.decl_file, line: fb_line, column: fb_col)]
+  } else { sort_locs(filtered) };
+  // Extended opcode DW_LNE_set_address (0, len=9, op=2, u64 addr).
+  addr_off = buf0.len + 3;
+  b1 = push_u64_le(push_bytes(buf0, [0, 9, 2]), fdbg.code_base);
+  r1 = relocs0.push(DwarfReloc(offset: addr_off, target: #sym(sym_idx), size: 8, addend: 0));
+  em = loop i {
+    initial .buf = b1;
+    initial .cur_pc = 0;
+    initial cur_file = 1;
+    initial cur_line = 1;
+    initial cur_col = 0;
+    initial prev_f = -1;
+    initial prev_l = -1;
+    initial prev_c = -1;
+    initial .rows = 0;
+    while i < sorted.len;
+    loc = sorted[i] else #outOfBounds -> def_loc;
+    if loc.file_idx != prev_f || loc.line != prev_l || loc.column != prev_c {
+      d_pc = loc.pc_offset - cur_pc;
+      b_pc = if d_pc > 0 then push_uleb128(push_u8(buf, 2), d_pc) else buf;
+      b_fl = if loc.file_idx != cur_file then push_uleb128(push_u8(b_pc, 4), loc.file_idx) else b_pc;
+      d_ln = loc.line - cur_line;
+      b_ln = if d_ln != 0 then push_sleb128(push_u8(b_fl, 3), d_ln) else b_fl;
+      b_cl = if loc.column != cur_col then push_uleb128(push_u8(b_ln, 5), loc.column) else b_ln;
+      buf' = push_u8(b_cl, 1);
+      cur_pc' = loc.pc_offset;
+      cur_file' = loc.file_idx;
+      cur_line' = loc.line;
+      cur_col' = loc.column;
+      prev_f' = loc.file_idx;
+      prev_l' = loc.line;
+      prev_c' = loc.column;
+      rows' = rows + 1;
+    };
+  };
+  tail_adv = fdbg.code_size - em.cur_pc;
+  b_end0 = if tail_adv > 0 then push_uleb128(push_u8(em.buf, 2), tail_adv) else em.buf;
+  // Extended opcode DW_LNE_end_sequence (0, len=1, op=1).
+  b_end = push_bytes(b_end0, [0, 1, 1]);
+  (b_end, r1, em.rows)
+}
+
+/// Resolves a [DwarfRelocTarget] against symbol and section tables.
+resolve_reloc_symbol(target: DwarfRelocTarget, sym_table: [int], sec_syms: Map(Utf8String, int)) -> #ok(int)
+  | #err(CodegenError) = match target {
+  #sym(idx) -> if idx >= 0 && idx < sym_table.len { #ok(sym_table[idx] else #outOfBounds -> 0) } else {
+    #err(#dwarf("missing DWARF symbol index " ++ fmt_int(idx)))
+  },
+  #section(name) -> match sec_syms.get(name) {
+    #notFound -> #err(#dwarf("missing target DWARF section " ++ name)),
+    sid -> #ok(sid),
+  },
+};
+
+/// Emits DWARF Version 5 `.debug_line`, `.debug_info`, `.debug_abbrev`, `.debug_str`, and `.debug_frame`.
+emit_dwarf5_sections(
+  funcs: [FuncDebugRecord],
+  source_files: [Utf8String],
+  comp_dir: Utf8String,
+  module_name: Utf8String,
+  cie_opt: #none | #some(CommonInfoEntry),
+  unwinds: Map(FuncId, SysVUnwindRecord),
+) -> DwarfSectionsBundle {
+  dir_clean = sanitize_dwarf_str(comp_dir, ".");
+  primary = if source_files.len > 0 then (source_files[0] else #outOfBounds -> module_name) else module_name;
+  file_clean = sanitize_dwarf_str(primary, "<zed>");
+  files_tbl = if source_files.len > 0 then source_files else [file_clean];
+  line_hdr = encode_line_header(dir_clean, files_tbl);
+  res = loop i {
+    initial .line_buf = line_hdr;
+    initial .relocs: [DwarfReloc] = [];
+    initial .frame_entries: [(FuncId, int)] = [];
+    initial .fn_cnt = 0;
+    initial .row_cnt = 0;
+    initial .str_buf = push_cstr(push_cstr(push_cstr([], "zedc"), file_clean), dir_clean);
+    while i < funcs.len;
+    fdbg = funcs[i]
+      else #outOfBounds -> FuncDebugRecord(
+        func_id: 0,
+        name: "",
+        code_base: 0,
+        code_size: 0,
+        decl_file: 0,
+        decl_line: 1,
+        decl_col: 1,
+        span: span_synthetic(),
+        line_locs: [],
+      );
+    if fdbg.code_size > 0 {
+      sym_idx = fn_cnt;
+      lb, rl, rc = encode_func_line_seq(line_buf, relocs, fdbg, sym_idx);
+      line_buf' = lb;
+      relocs' = rl;
+      frame_entries' = frame_entries.push((fdbg.func_id, sym_idx));
+      fn_cnt' = fn_cnt + 1;
+      row_cnt' = row_cnt + rc;
+      str_buf' = push_cstr(str_buf, sanitize_dwarf_str(fdbg.name, "<fn>"));
+    };
+  };
+  debug_line = patch_u32_le(res.line_buf, 0, res.line_buf.len - 4);
+  // Minimal valid DWARF5 CU header in `.debug_info` (version=5, DW_UT_compile=1, addr_size=8, abbrev=0).
+  cfa = frame_base_cfa_expr();
+  info0 = push_u32_le(push_u8(push_u8(push_u16_le(push_u32_le([], 0), 5), 1), 8), 0);
+  info1 = push_bytes(push_u8(info0, 1), cfa);
+  debug_info = patch_u32_le(info1, 0, info1.len - 4);
+  debug_abbrev = [1, 17, 0, 0, 0, 0];
+  debug_frame = match build_frame_table(cie_opt, res.frame_entries, unwinds) {
+    #none -> [],
+    ft -> write_debug_frame_bytes(ft),
+  };
+  DwarfSectionsBundle(
+    debug_line:,
+    debug_info:,
+    debug_abbrev:,
+    debug_str: res.str_buf,
+    debug_frame:,
+    relocs: res.relocs,
+    summary: DwarfSummary(functions: res.fn_cnt, line_rows: res.row_cnt, files: files_tbl.len),
+  )
+}

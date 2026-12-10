@@ -1,0 +1,120 @@
+//! Canonical framed BLAKE3 hashing for `PlacementPlan`.
+//!
+//! Mirrors: crates/zed-opt/src/placement/model.rs (`hash_placement_plan`) bit-for-bit in pure
+//! `SyntaxMode::DotAssign` Zed, split from `opt.placement.model` so every file remains strictly `<= 500` LOC
+//! and every function strictly `<= 80` LOC.
+//!
+//! ## Invariants
+//! - Encodes every field under `hasher_with_domain("zed.opt.placement_plan.v1")`.
+//! - Encodes `plan.unlock_digest` via `write_bytes` (`KIND_BYTES`) identically to Rust.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+import opt.placement.model.{
+  AntichainLevel,
+  NodePlacement,
+  PlacementPlan,
+  PlacementProfile,
+  device_assignment_tag,
+  empty_antichain_level,
+  empty_node_placement,
+  exec_strategy_tag,
+  placement_plan_domain,
+  placement_reason_tag,
+  target_kind_tag,
+};
+
+import zir.arr.{get_int};
+
+/// Hashes [p] profile fields and [plan] summary scalar fields into [h].
+///
+/// ## Params
+/// - [h]: Freshly domain-initialized `Hasher`.
+/// - [p]: `PlacementProfile`.
+/// - [plan]: `PlacementPlan`.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_plan_header(h: Hasher, p: PlacementProfile, plan: PlacementPlan) -> Hasher {
+  h1 = h.write_tag(target_kind_tag(p.target));
+  h2 = h1.write_u32(p.cpu_workers).write_bool(p.gpu_enabled);
+  h3 = h2.write_u64(p.gpu_launch_overhead_us).write_u64(p.pcie_bandwidth_bytes_per_us);
+  h4 = h3.write_u32(p.gpu_speedup_x).write_u64(p.tau_fork_us);
+  h5 = h4.write_bool(p.allow_f64_on_gpu).write_bool(p.cryptosafe_lock_cpu);
+  h6 = h5.write_bytes(plan.unlock_digest.bytes).write_u64(plan.max_antichain_width);
+  h7 = h6.write_u64(plan.total_work_us).write_u64(plan.critical_path_us);
+  h8 = h7.write_u64(plan.estimated_makespan_us).write_u64(plan.brent_speedup_x100);
+  h9 = h8.write_u64(plan.gpu_offloaded_count).write_u64(plan.cpu_parallel_count);
+  h9.write_u64(plan.cryptosafe_pinned_count)
+}
+
+/// Hashes all `AntichainLevel` entries of [levels] into [h].
+///
+/// ## Params
+/// - [h]: Active `Hasher`.
+/// - [levels]: Ordered `AntichainLevel` array.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_plan_levels(h: Hasher, levels: [AntichainLevel]) -> Hasher {
+  h0 = h.write_u64(levels.len);
+  loop i {
+    initial .cur = h0;
+    while i < levels.len;
+    lvl = levels[i] else #outOfBounds -> empty_antichain_level();
+    ha = cur.write_u32(lvl.level).write_u64(lvl.total_work_us);
+    hb = ha.write_u64(lvl.max_work_us).write_u64(lvl.parallel_width);
+    hc = hb.write_u64(lvl.gpu_offloaded).write_u64(lvl.cpu_parallel);
+    cur' = loop j {
+      initial .hv = hc;
+      while j < lvl.values.len;
+      hv' = hv.write_u32(get_int(lvl.values, j, 0));
+    }.hv;
+  }.cur
+}
+
+/// Hashes all `NodePlacement` entries of [placements] into [h].
+///
+/// ## Params
+/// - [h]: Active `Hasher`.
+/// - [placements]: Ordered `NodePlacement` array.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_plan_nodes(h: Hasher, placements: [NodePlacement]) -> Hasher {
+  h0 = h.write_u64(placements.len);
+  loop i {
+    initial .cur = h0;
+    while i < placements.len;
+    np = placements[i] else #outOfBounds -> empty_node_placement();
+    ha = cur.write_u32(np.value).write_u32(np.level).write_u64(np.upward_rank);
+    hb = ha.write_u64(np.work_us).write_u64(np.transfer_bytes);
+    hc = hb.write_tag(device_assignment_tag(np.device));
+    hd = match np.device {
+      #cpuSerial -> hc,
+      #cpuWorker(lane) -> hc.write_u32(lane),
+      #gpuKernel(stream, has_wf, wf_id) -> {
+        hs = hc.write_u32(stream).write_bool(has_wf);
+        if has_wf then hs.write_u32(wf_id) else hs
+      },
+    };
+    cur' = hd.write_tag(exec_strategy_tag(np.strategy)).write_tag(placement_reason_tag(np.reason));
+  }.cur
+}
+
+/// Computes the canonical framed BLAKE3 digest over [plan].
+///
+/// Matches `crates/zed-opt/src/placement/model.rs::hash_placement_plan` bit-for-bit.
+///
+/// ## Params
+/// - [plan]: Candidate `PlacementPlan`.
+///
+/// ## Returns
+/// 32-byte `Digest`.
+hash_placement_plan(plan: PlacementPlan) -> Digest {
+  h0 = hash_plan_header(hasher_with_domain(placement_plan_domain()), plan.profile, plan);
+  h1 = hash_plan_levels(h0, plan.levels);
+  hash_plan_nodes(h1, plan.placements).finish
+}

@@ -1,0 +1,469 @@
+//! Mandatory algebraic rewrite side-condition analyzers and safety guards.
+//!
+//! Mirrors: crates/zed-opt/src/laws/guards.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed: iterative IEEE-754
+//! and atom type guards, nonzero integer witnesses, `O(1)` cached region purity/totality queries, strict
+//! boolean selector checks, proven-`Map` representation checks, hard failure-bubbling boundaries
+//! (`design/03-02 §2.6`), and the `--debug` location-preservation filter (`§8`).
+
+import intern.interner.{SymId};
+
+import opt.laws.index.{ModuleIndex, idx_producer};
+
+import opt.laws.op_mask.{
+  edge_fact_of,
+  is_float_type_impl,
+  node_inputs_arr,
+  span_is_empty,
+  type_admits_atom_impl,
+  zir_type_eq,
+};
+
+import opt.laws.purity_node.{lambda_body_of_raw, node_pure_total_with_table, static_failure_atom_raw};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span, span_eq, span_synthetic};
+
+import verify.cert.{AlgebraLawId};
+
+import verify.domain_fact_problems.{proved_nonzero_int_value};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{EdgeFact, ZirType};
+
+import zir.hash.util.{default_func_def, default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{ApplyTarget, PrimOp};
+
+/// Iteratively returns `true` iff [ty] contains or is an IEEE float (`#f64`/`#f32`).
+///
+/// ## Params
+/// - [ty]: Candidate `ZirType`.
+///
+/// ## Returns
+/// `true` iff `#f64` or `#f32` appears anywhere inside [ty].
+is_float_type(ty: ZirType) -> bool = is_float_type_impl(ty);
+
+/// Iteratively returns `true` iff [ty] may hold a bare or payloaded failure atom.
+///
+/// ## Params
+/// - [ty]: Candidate `ZirType`.
+///
+/// ## Returns
+/// `true` for `#unknown`, `#atomAny`, `#atomSym(_)`, or any `#union` admitting one.
+type_admits_atom(ty: ZirType) -> bool = type_admits_atom_impl(ty);
+
+/// Returns the static failure-atom `SymId` if [vid] is produced by `#constVal(#atom)` or `#atomWrap`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(SymId)` or `#none`.
+static_failure_atom(m: ZirModule, idx: ModuleIndex, vid: int) -> #none
+  | #some(SymId) = static_failure_atom_raw(m, idx.value_producer, vid);
+
+/// Returns `#some(witness)` if [vid] is proved nonzero via literal, length, or sound interval.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(witness)` (`witness != 0`) or `#none`.
+proved_nonzero_int_witness(m: ZirModule, idx: ModuleIndex, vid: int) -> #none | #some(int) = if idx.op_mask
+  >= 0 { proved_nonzero_int_value(m, vid) } else { #none };
+
+/// Returns `true` iff [val] is proved nonzero via literal, length, or sound interval.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [val]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff a nonzero witness is proved for [val].
+proved_nonzero_int(m: ZirModule, idx: ModuleIndex, val: int) -> bool = !(proved_nonzero_int_witness(
+  m,
+  idx,
+  val,
+) is #none);
+
+/// Returns `true` iff [fact] carries a sound non-bottom `#int` interval strictly excluding `0`.
+///
+/// ## Params
+/// - [fact]: Candidate `EdgeFact`.
+///
+/// ## Returns
+/// `true` iff `fact.ty is #int` and its interval proves `x > 0` or `x < 0`.
+proved_nonzero_int_fact(fact: EdgeFact) -> bool = if !(fact.ty is #int) { false } else {
+  match fact.domain {
+    #none -> false,
+    dom -> if dom.is_bottom { false } else {
+      match dom.interval {
+        #none -> false,
+        iv -> {
+          inverted = match iv.lo {
+            #none -> false,
+            #some(l) -> match iv.hi { #none -> false, #some(h) -> l > h },
+          };
+          if inverted { false } else {
+            pos = match iv.lo { #some(l) -> l > 0, #none -> false };
+            neg = match iv.hi { #some(h) -> h < 0, #none -> false };
+            pos || neg
+          }
+        },
+      }
+    },
+  }
+};
+
+/// Returns the body `RegionId` when [val] is produced by a `#lambda` node, or `-1`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// Body `RegionId` or `-1`.
+lambda_body_of(m: ZirModule, idx: ModuleIndex, val: int) -> int = lambda_body_of_raw(
+  m,
+  idx.value_producer,
+  val,
+);
+
+/// Returns `#some((param_count, result_count))` when [val] is produced by a `#lambda` node.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `#some((param_count, result_count))` or `#none`.
+lambda_arity(m: ZirModule, idx: ModuleIndex, val: int) -> #none | #some((int, int)) {
+  prod = idx_producer(idx, val);
+  if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    match nd.kind { #lambda(_, pc, rc) -> #some((pc, rc)), _ -> #none }
+  }
+}
+
+/// Returns `true` iff [nid] is pure and guaranteed not to fail or touch ports (`O(deg(nid))`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `true` iff [nid] is pure and total.
+is_pure_total_node(m: ZirModule, idx: ModuleIndex, nid: int) -> bool = node_pure_total_with_table(
+  m,
+  idx.value_producer,
+  idx.value_const,
+  idx.remap_by_node,
+  nid,
+  idx.purity.region_pure_total,
+);
+
+/// Returns `true` iff every node in [root] (and nested regions) is pure and total (`O(1)`).
+///
+/// ## Params
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [root]: Target `RegionId`.
+///
+/// ## Returns
+/// Cached purity flag.
+is_pure_total_region(idx: ModuleIndex, root: int) -> bool = get_bool(
+  idx.purity.region_pure_total,
+  root,
+  false,
+);
+
+/// Returns `true` iff [val] is a `#lambda` whose body is strictly pure and total (`O(1)`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `true` iff [val] is a pure-total lambda.
+is_pure_total_lambda_val(m: ZirModule, idx: ModuleIndex, val: int) -> bool {
+  b = lambda_body_of(m, idx, val);
+  b >= 0 && is_pure_total_region(idx, b)
+}
+
+/// Returns `true` iff [root] is pure-total and none of its result types admit atoms (`O(1)`).
+///
+/// ## Params
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [root]: Target `RegionId`.
+///
+/// ## Returns
+/// Cached non-failure flag.
+region_cannot_fail(idx: ModuleIndex, root: int) -> bool = get_bool(
+  idx.purity.region_cannot_fail,
+  root,
+  false,
+);
+
+/// Returns `true` iff [v] is pure, total, and provably cannot carry a failure atom.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff [v] is atom-free and pure-total.
+value_non_atom_pure(m: ZirModule, idx: ModuleIndex, v: int) -> bool = if !(static_failure_atom(
+  m,
+  idx,
+  v,
+) is #none)
+  || v < 0
+  || v >= m.edge_facts.len { false } else if type_admits_atom(edge_fact_of(m, v).ty) { false } else {
+  prod = idx_producer(idx, v);
+  prod < 0 || is_pure_total_node(m, idx, prod)
+};
+
+/// Returns `true` iff [val] is a pure, total, atom-free `#lambda` whose single result is `#bool`.
+///
+/// Rejects `#boundary` and arbitrary atom-returning discard selectors.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [val]: Candidate selector closure `ValueId`.
+///
+/// ## Returns
+/// `true` iff [val] is a strict boolean selector lambda.
+is_bool_selector_lambda(m: ZirModule, idx: ModuleIndex, val: int) -> bool {
+  body = lambda_body_of(m, idx, val);
+  if body < 0 || body >= m.regions.len || !region_cannot_fail(idx, body) { false } else {
+    reg: Region = m.regions[body] else #outOfBounds -> default_region();
+    if reg.results.len != 1 { false } else {
+      res0 = get_int(reg.results, 0, -1);
+      if !(static_failure_atom(m, idx, res0) is #none) || res0 < 0 || res0 >= m.edge_facts.len {
+        false
+      } else { edge_fact_of(m, res0).ty is #bool }
+    }
+  }
+}
+
+/// Checks whether parameter slot [slot] of region [rid] admits failure atoms (conservative `true`).
+local region_param_admits_atom(m: ZirModule, rid: int, slot: int) -> bool = if rid < 0
+  || rid >= m.regions.len { true } else {
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  if slot < 0 || slot >= reg.params.len { true } else {
+    p = get_int(reg.params, slot, -1);
+    p < 0 || p >= m.edge_facts.len || type_admits_atom(edge_fact_of(m, p).ty)
+  }
+};
+
+/// Checks whether parameter slot [input_idx] of an `#apply` node [nid] admits failure atoms.
+local apply_param_admits_atom(
+  m: ZirModule,
+  idx: ModuleIndex,
+  nid: int,
+  target: ApplyTarget,
+  input_idx: int,
+) -> bool = match target {
+  #direct(fid) -> if fid < 0 || fid >= m.funcs.len { true } else {
+    fn_def = m.funcs[fid] else #outOfBounds -> default_func_def();
+    region_param_admits_atom(m, fn_def.body, input_idx)
+  },
+  #indirect -> if input_idx == 0 { false } else {
+    arg_idx = input_idx - 1;
+    ins = node_inputs_arr(m, nid);
+    if ins.len == 0 { true } else {
+      callee = get_int(ins, 0, -1);
+      body = lambda_body_of(m, idx, callee);
+      if body >= 0 && body < m.regions.len { region_param_admits_atom(m, body, arg_idx) } else if callee < 0
+        || callee >= m.edge_facts.len { true } else {
+        match edge_fact_of(m, callee).ty {
+          #func(ps, _) -> if arg_idx < 0 || arg_idx >= ps.len { true } else {
+            type_admits_atom(ps[arg_idx] else #outOfBounds -> #unknown)
+          },
+          _ -> true,
+        }
+      }
+    }
+  },
+};
+
+/// Scalar primitives that return an atom operand unchanged in every operand position.
+local prim_strict_in_atoms(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #div -> true,
+  #mod -> true,
+  #pow -> true,
+  #neg -> true,
+  #abs -> true,
+  #not -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #tupleGet(_) -> true,
+  #strLen -> true,
+  _ -> false,
+};
+
+/// Enforces the hard failure-bubbling boundaries of `design/03-02 §2.6` (Law 16).
+///
+/// A failure atom bubbles only through an `#apply` whose parameter rejects atoms or through a scalar
+/// primitive in [prim_strict_in_atoms]; every other node is a boundary.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [nid]: Consumer `NodeId`.
+/// - [input_idx]: Operand index receiving the failure atom.
+///
+/// ## Returns
+/// `true` iff bubbling across `(nid, input_idx)` is forbidden.
+is_hard_bubbling_boundary(m: ZirModule, idx: ModuleIndex, nid: int, input_idx: int) -> bool = if nid < 0
+  || nid >= m.nodes.len { true } else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind {
+    #apply(target) -> apply_param_admits_atom(m, idx, nid, target, input_idx),
+    #prim(op) -> !prim_strict_in_atoms(op),
+    _ -> true,
+  }
+};
+
+/// Returns `true` iff [op] constructs a non-`Map` collection representation (array, seq, set, or range).
+local is_non_map_coll_prim(op: PrimOp) -> bool = match op {
+  #arrayMake -> true,
+  #arrayPush -> true,
+  #arraySet -> true,
+  #arrayConcat -> true,
+  #arraySlice -> true,
+  #seqMake -> true,
+  #seqConcat -> true,
+  #seqSlice -> true,
+  #seqSliceByKey -> true,
+  #seqSort -> true,
+  #seqChunkBy -> true,
+  #seqOrderedValues -> true,
+  #setMake -> true,
+  #setInsert -> true,
+  #setRemove -> true,
+  #setUnion -> true,
+  #setInter -> true,
+  #setDiff -> true,
+  #rangeMake(_) -> true,
+  #rangeMakeOpen -> true,
+  #rangeSlice -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [val] is proven to carry a `Map` (`PMap`) runtime representation.
+///
+/// Checks that `edge_fact(val).ty` is `#map(_, _)` and its producer is not an array, seq, set, or range
+/// constructor whose runtime container representation differs from `PMap`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [val]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` iff [val] is proven to be a `Map` representation.
+is_proven_map_value(m: ZirModule, idx: ModuleIndex, val: int) -> bool = if val < 0
+  || val >= m.edge_facts.len { false } else {
+  match edge_fact_of(m, val).ty {
+    #map(_, _) -> {
+      prod = idx_producer(idx, val);
+      if prod < 0 || prod >= m.nodes.len { true } else {
+        nd = m.nodes[prod] else #outOfBounds -> default_node();
+        match nd.kind { #prim(op) -> !is_non_map_coll_prim(op), _ -> true }
+      }
+    },
+    _ -> false,
+  }
+};
+
+/// Returns `true` iff eliding `reindex(src, k -> k)` preserves the runtime `Map` representation and types.
+///
+/// Mirrors `guards.rs::reindex_identity_preserves_repr`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [src]: Input collection `ValueId`.
+/// - [out]: Output `Reindex` `ValueId`.
+///
+/// ## Returns
+/// `true` iff [src] is a proven `Map` with identical key and value types to [out].
+reindex_identity_preserves_repr(m: ZirModule, idx: ModuleIndex, src: int, out: int) -> bool = if src < 0
+  || src >= m.edge_facts.len
+  || out < 0
+  || out >= m.edge_facts.len { false } else {
+  is_proven_map_value(m, idx, src) && zir_type_eq(edge_fact_of(m, src).ty, edge_fact_of(m, out).ty)
+};
+
+/// Implements the `--debug` location-preservation filter (`design/05-03 §8`).
+///
+/// Under `#release`, every rewrite is permitted. Under `#fast`, port commutation is suppressed, dead pruning
+/// preserves non-empty spans when configured, and multi-span rewrites require all non-empty spans to match.
+///
+/// ## Params
+/// - [law_id]: Applied `AlgebraLawId`.
+/// - [spans]: Source `Span`s of all nodes touched by the rewrite.
+/// - [config]: Active `LawConfig`.
+///
+/// ## Returns
+/// `true` iff the rewrite is permitted under [config].
+debug_filter_allows(law_id: AlgebraLawId, spans: [Span], config: LawConfig) -> bool = match config.opt_level {
+  #release -> true,
+  #fast -> match law_id {
+    #portCommutationBarrier -> false,
+    #deadPruning -> if !config.preserve_debug_bindings { true } else {
+      loop i {
+        initial .all_empty = true;
+        while i < spans.len && all_empty;
+        sp = spans[i] else #outOfBounds -> span_synthetic();
+        if !span_is_empty(sp) {
+          all_empty' = false;
+        };
+      }.all_empty
+    },
+    #elseRecovery -> true,
+    #emptyFold -> true,
+    #emptySingletonFam -> true,
+    _ -> loop i {
+      initial has_first = false;
+      initial first = span_synthetic();
+      initial .ok = true;
+      while i < spans.len && ok;
+      sp = spans[i] else #outOfBounds -> span_synthetic();
+      if !span_is_empty(sp) {
+        if has_first {
+          if !span_eq(first, sp) {
+            ok' = false;
+          };
+        } else {
+          has_first' = true;
+          first' = sp;
+        };
+      };
+    }.ok,
+  },
+};

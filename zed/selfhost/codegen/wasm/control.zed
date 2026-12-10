@@ -1,0 +1,393 @@
+//! Structured Wasm32 control-flow work-stack planner (`Gamma`, `Theta`, `ElseHandle`, `ParBool`, `ParFork`).
+//!
+//! Mirrors: crates/zed-codegen/src/wasm/control.rs
+
+import codegen.s3_core.zir_nav.{s3_branches, s3_else_arms, s3_region_at};
+
+import codegen.wasm.simd.{WasmFuncState, WasmLowerError, wf_atom_word, wf_get, wf_ins, wf_set, wf_word};
+
+import intern.interner.{sym_id};
+
+import num.error.{int_dec_str};
+
+import zir.ir.{ZirModule, node_id_show};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+/// Iterative work item driving strictly stack-safe structured Wasm32 emission.
+///
+/// ## Variants
+/// - [#enterRegion]: Lower every scheduled node in `RegionId`.
+/// - [#exitRegion]: Decrement nesting depth after a region completes.
+/// - [#emitIns]: Append one raw WAT instruction line.
+/// - [#emitGet]: Emit `local.get $vN`.
+/// - [#emitSet]: Emit `local.set $vN`.
+/// - [#emitWord]: Emit `i64.const <n>`.
+/// - [#assignVals]: Emit parallel assignment `dest = src`.
+/// - [#broadcastVal]: Broadcast single `ValueId` to every output register.
+/// - [#bindRegion]: Assign params, lower `RegionId`, assign results to `out`.
+type WasmWork = #enterRegion(RegionId)
+  | #exitRegion
+  | #emitIns(Utf8String)
+  | #emitGet(ValueId)
+  | #emitSet(ValueId)
+  | #emitWord(int)
+  | #assignVals([ValueId], [ValueId])
+  | #broadcastVal([ValueId], ValueId)
+  | #bindRegion(RegionId, [ValueId], [ValueId]);
+
+/// Reverses [items] and pushes them onto LIFO stack [stk] so `items[0]` executes first.
+///
+/// ## Params
+/// - [stk]: Active LIFO work stack.
+/// - [items]: Ordered sequence of work items to execute front-to-back.
+///
+/// ## Returns
+/// Updated work stack.
+wasm_push_seq(stk: [WasmWork], items: [WasmWork]) -> [WasmWork] {
+  n = items.len;
+  loop i {
+    initial .out = stk;
+    while i < n;
+    out' = out.push(items[n - 1 - i] else #outOfBounds -> #exitRegion);
+  }.out
+}
+
+/// Builds a `br_table` multi-way switch work sequence matching Rust `Function::switch`.
+///
+/// ## Params
+/// - [id]: Node ID (emitted in trailing comment `;; n<id>`).
+/// - [arms]: Ordered arm `RegionId`s.
+/// - [sel]: Selector `ValueId`.
+/// - [args]: Forwarded arguments.
+/// - [out]: Output `ValueId`s.
+///
+/// ## Returns
+/// `#ok(work_items)` or `#err(WasmLowerError)`.
+local plan_switch(id: NodeId, arms: [RegionId], sel: ValueId, args: [ValueId], out: [ValueId]) -> #ok(
+  [WasmWork],
+)
+  | #err(WasmLowerError) {
+  if arms.len == 0 { #err(#invalid("empty switch")) } else {
+    last = arms.len - 1;
+    w1 = loop i {
+      initial .acc: [WasmWork] = [];
+      while i < arms.len;
+      acc' = acc.push(#emitIns("block"));
+    }.acc;
+    w2 = w1
+      .push(#emitGet(sel))
+      .push(#emitIns("call $selector"))
+      .push(#emitWord(last))
+      .push(#emitIns("i64.ge_u if (result i32)"))
+      .push(#emitIns("i32.const " ++ int_dec_str(last) ++ " else"))
+      .push(#emitGet(sel))
+      .push(#emitIns("call $selector i32.wrap_i64 end"));
+    br_line = loop i {
+      initial .s = "br_table ";
+      while i <= last;
+      s' = s ++ int_dec_str(i) ++ " ";
+    }.s
+      ++ int_dec_str(last)
+      ++ " ;; "
+      ++ node_id_show(id);
+    w3 = w2.push(#emitIns(br_line));
+    w4 = loop i {
+      initial .acc = w3;
+      while i < arms.len;
+      arm = arms[i] else #outOfBounds -> 0;
+      acc' = acc
+        .push(#emitIns("end"))
+        .push(#bindRegion(arm, args, out))
+        .push(#emitIns("br " ++ int_dec_str(last - i)));
+    }.acc;
+    #ok(w4)
+  }
+}
+
+/// Builds a `Gamma` branch or switch work sequence matching Rust `Function::gamma`.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [id]: Node ID.
+/// - [arms_span]: Branch region span.
+/// - [a]: Node inputs (`a[0]` selector, `a[1..]` captures).
+/// - [out]: Node outputs.
+///
+/// ## Returns
+/// `#ok(work_items)` or `#err(WasmLowerError)`.
+local plan_gamma(zir: ZirModule, id: NodeId, arms_span: IdSpan, a: [ValueId], out: [ValueId]) -> #ok(
+  [WasmWork],
+)
+  | #err(WasmLowerError) {
+  regions = s3_branches(zir, arms_span);
+  sel = a[0] else #outOfBounds -> 0;
+  captures = loop i {
+    initial .cs: [ValueId] = [];
+    while i + 1 < a.len;
+    cs' = cs.push(a[i + 1] else #outOfBounds -> 0);
+  }.cs;
+  head: [WasmWork] = [
+    #emitIns("block"),
+    #emitGet(sel),
+    #emitIns("call $is_atom if"),
+    #broadcastVal(out, sel),
+    #emitIns("br 1 end"),
+  ];
+  if regions.len == 2 {
+    no_r = regions[0] else #outOfBounds -> 0;
+    yes_r = regions[1] else #outOfBounds -> 0;
+    #ok(
+      head
+        .push(#emitGet(sel))
+        .push(#emitIns("call $selector i64.eqz if"))
+        .push(#bindRegion(no_r, captures, out))
+        .push(#emitIns("else"))
+        .push(#bindRegion(yes_r, captures, out))
+        .push(#emitIns("end"))
+        .push(#emitIns("end")),
+    )
+  } else {
+    match plan_switch(id, regions, sel, captures, out) {
+      #err(e) -> #err(e),
+      #ok(sw) -> {
+        merged = loop i {
+          initial .acc = head;
+          while i < sw.len;
+          acc' = acc.push(sw[i] else #outOfBounds -> #exitRegion);
+        }.acc;
+        #ok(merged.push(#emitIns("end")))
+      },
+    }
+  }
+}
+
+/// Builds a short-circuit or full-scan boolean work sequence matching Rust `Function::boolean`.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [arms_span]: Operand region span.
+/// - [absorb]: Absorbing boolean (`true` for `or`, `false` for `and`).
+/// - [full]: `true` when full-scan combination is required.
+/// - [a]: Node inputs.
+/// - [out]: Node outputs.
+///
+/// ## Returns
+/// Ordered work sequence.
+local plan_boolean(
+  zir: ZirModule,
+  arms_span: IdSpan,
+  absorb: bool,
+  full: bool,
+  a: [ValueId],
+  out: [ValueId],
+) -> [WasmWork] {
+  regions = s3_branches(zir, arms_span);
+  o0 = out[0] else #outOfBounds -> 0;
+  init_items: [WasmWork] = [#emitIns("block"), #emitWord(if absorb then 2 else 18), #emitSet(o0)];
+  w1 = loop i {
+    initial .acc = init_items;
+    while i < regions.len;
+    arm = regions[i] else #outOfBounds -> 0;
+    reg = s3_region_at(zir, arm);
+    r0 = reg.results[0] else #outOfBounds -> 0;
+    a1 = acc.push(#assignVals(reg.params, a)).push(#enterRegion(arm));
+    acc' = if full {
+      cmb = if absorb then "i32.const 1 call $combine_bool" else "i32.const 0 call $combine_bool";
+      a1.push(#emitGet(o0)).push(#emitGet(r0)).push(#emitIns(cmb)).push(#emitSet(o0))
+    } else {
+      a2 = a1
+        .push(#assignVals(out, reg.results))
+        .push(#emitGet(o0))
+        .push(#emitIns("call $is_atom br_if 0"))
+        .push(#emitGet(o0))
+        .push(#emitIns("call $truth"));
+      a3 = if !absorb then a2.push(#emitIns("i32.eqz")) else a2;
+      a3.push(#emitIns("br_if 0"))
+    };
+  }.acc;
+  w1.push(#emitIns("end"))
+}
+
+/// Plans `ParFork` structured lowering (`#all`, `#cancelOnFalse`, `#cancelOnTrue`, `#speculativeSelect`).
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [id]: Node ID.
+/// - [branches]: Branch region span.
+/// - [join_mode]: Join mode tag.
+/// - [a]: Forwarded inputs (with guard input already sliced off if `#guarded`).
+/// - [out]: Node outputs.
+///
+/// ## Returns
+/// `#ok(work_items)` or `#err(WasmLowerError)`.
+local plan_fork(
+  zir: ZirModule,
+  id: NodeId,
+  branches: IdSpan,
+  join_mode: #all | #cancelOnFalse | #cancelOnTrue | #speculativeSelect,
+  a: [ValueId],
+  out: [ValueId],
+) -> #ok([WasmWork]) | #err(WasmLowerError) {
+  regions = s3_branches(zir, branches);
+  match join_mode {
+    #all -> {
+      n = if regions.len < out.len then regions.len else out.len;
+      w1 = loop i {
+        initial .acc: [WasmWork] = [#emitIns("block")];
+        while i < n;
+        r = regions[i] else #outOfBounds -> 0;
+        v = out[i] else #outOfBounds -> 0;
+        acc' = acc
+          .push(#bindRegion(r, a, [v]))
+          .push(#emitGet(v))
+          .push(#emitIns("call $is_atom if"))
+          .push(#broadcastVal(out, v))
+          .push(#emitIns("br 1 end"));
+      }.acc;
+      #ok(w1.push(#emitIns("end")))
+    },
+    #cancelOnFalse -> #ok(plan_boolean(zir, branches, false, false, a, out)),
+    #cancelOnTrue -> #ok(plan_boolean(zir, branches, true, false, a, out)),
+    #speculativeSelect -> {
+      cond = regions[0] else #outOfBounds -> 0;
+      arms = loop i {
+        initial .xs: [RegionId] = [];
+        while i + 1 < regions.len;
+        xs' = xs.push(regions[i + 1] else #outOfBounds -> 0);
+      }.xs;
+      creg = s3_region_at(zir, cond);
+      sel = creg.results[0] else #outOfBounds -> 0;
+      head: [WasmWork] = [
+        #assignVals(creg.params, a),
+        #enterRegion(cond),
+        #emitIns("block"),
+        #emitGet(sel),
+        #emitIns("call $is_atom if"),
+        #broadcastVal(out, sel),
+        #emitIns("br 1 end"),
+        #emitGet(sel),
+        #emitIns("call $tag i32.const 2 i32.eq if"),
+        #emitGet(sel),
+        #emitIns("call $truth i32.eqz i64.extend_i32_u call $int"),
+        #emitSet(sel),
+        #emitIns("end"),
+        #emitGet(sel),
+        #emitIns("call $integer"),
+        #emitWord(arms.len),
+        #emitIns("i64.ge_u if unreachable end"),
+      ];
+      match plan_switch(id, arms, sel, a, out) {
+        #err(e) -> #err(e),
+        #ok(sw) -> {
+          merged = loop i {
+            initial .acc = head;
+            while i < sw.len;
+            acc' = acc.push(sw[i] else #outOfBounds -> #exitRegion);
+          }.acc;
+          #ok(merged.push(#emitIns("end")))
+        },
+      }
+    },
+  }
+}
+
+/// Plans structured Wasm32 control-flow work items for one control [NodeKind].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [id]: Node ID.
+/// - [kind]: Control [NodeKind].
+/// - [a]: Node inputs.
+/// - [out]: Node outputs.
+///
+/// ## Returns
+/// `#ok(work_items)` or `#err(WasmLowerError)`.
+wasm_plan_control(zir: ZirModule, id: NodeId, kind: NodeKind, a: [ValueId], out: [ValueId]) -> #ok([WasmWork])
+  | #err(WasmLowerError) = match kind {
+  #gamma(branches) -> plan_gamma(zir, id, branches, a, out),
+  #theta(body) -> {
+    reg = s3_region_at(zir, body);
+    cond = reg.results[0] else #outOfBounds -> 0;
+    next_vals = loop i {
+      initial .xs: [ValueId] = [];
+      while i + 1 < reg.results.len;
+      xs' = xs.push(reg.results[i + 1] else #outOfBounds -> 0);
+    }.xs;
+    #ok(
+      [
+        #assignVals(reg.params, a),
+        #emitIns("loop"),
+        #enterRegion(body),
+        #assignVals(out, next_vals),
+        #emitGet(cond),
+        #emitIns("call $truth"),
+        #assignVals(reg.params, out),
+        #emitIns("br_if 0 end"),
+      ],
+    )
+  },
+  #elseHandle(body, arms, def_arm) -> {
+    breg = s3_region_at(zir, body);
+    caught = breg.results[0] else #outOfBounds -> 0;
+    hargs = loop i {
+      initial .xs: [ValueId] = [caught];
+      while i < a.len;
+      xs' = xs.push(a[i] else #outOfBounds -> 0);
+    }.xs;
+    w1: [WasmWork] = [
+      #bindRegion(body, a, out),
+      #emitIns("block"),
+      #emitGet(caught),
+      #emitIns("call $is_atom i32.eqz br_if 0"),
+    ];
+    alist = s3_else_arms(zir, arms);
+    w2 = loop i {
+      initial .acc = w1;
+      while i < alist.len;
+      arm = alist[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+      acc' = acc
+        .push(#emitGet(caught))
+        .push(#emitIns("call $atom_tag"))
+        .push(#emitWord(wf_atom_word(arm.atom.raw)))
+        .push(#emitIns("i64.eq if"))
+        .push(#bindRegion(arm.handler, hargs, out))
+        .push(#emitIns("br 1 end"));
+    }.acc;
+    w3 = match def_arm { #some(dr) -> w2.push(#bindRegion(dr, hargs, out)), #none -> w2 };
+    #ok(w3.push(#emitIns("end")))
+  },
+  #parBool(op, full_scan, branches) -> {
+    absorb = match op { #or -> true, #and -> false };
+    #ok(plan_boolean(zir, branches, absorb, full_scan, a, out))
+  },
+  #parFork(join_mode, fork_mode, _, branches) -> {
+    skip = if fork_mode == #guarded then 1 else 0;
+    fa = loop i {
+      initial .xs: [ValueId] = [];
+      while i + skip < a.len;
+      xs' = xs.push(a[i + skip] else #outOfBounds -> 0);
+    }.xs;
+    plan_fork(zir, id, branches, join_mode, fa, out)
+  },
+  _ -> #err(#unsupported(id, kind)),
+};
+
+/// Executes a broadcast work item onto [st].
+///
+/// ## Params
+/// - [st]: Function state.
+/// - [out]: Target output registers.
+/// - [v]: Source value ID.
+///
+/// ## Returns
+/// Updated [WasmFuncState].
+wasm_broadcast_vals(st: WasmFuncState, out: [ValueId], v: ValueId) -> WasmFuncState {
+  loop i {
+    initial .cur = st;
+    while i < out.len;
+    cur' = wf_set(wf_get(cur, v), out[i] else #outOfBounds -> 0);
+  }.cur
+}

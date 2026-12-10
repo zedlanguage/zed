@@ -1,0 +1,95 @@
+//! Shared codegen error union and formatting helpers for `zed/selfhost/codegen/` Shard 3.
+
+import intern.interner.{SymId};
+
+import num.error.{int_dec_str};
+
+import zir.error.{ZirError};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{func_id_show};
+
+import zir.ir_ids.{FuncId};
+
+import zir.rc_model.{RcPlanError};
+
+import zir.rc_model_show.{rc_plan_error_show};
+
+import zir.share_error.{ShareError, format_share_error};
+
+/// Code generation or lowering error mirroring `zed_codegen::CodegenError`.
+///
+/// ## Variants
+/// - [#invalidZir]: Underlying ZIR graph failed structural validation.
+/// - [#invalidRcPlan]: Perceus RC plan failed balance verification.
+/// - [#invalidSharePlan]: Static share-analysis plan failed verification.
+/// - [#targetErr]: Unsupported target configuration message.
+/// - [#backend]: Backend lowering or validation failure message.
+/// - [#unsupportedOp]: Unsupported ZIR operation description.
+/// - [#missingResult]: Root region has no return node.
+/// - [#missingEntry]: Module has no designated entry function.
+/// - [#missingFunction]: Requested top-level function symbol was absent.
+/// - [#invalidFuncId]: Requested `FuncId` is out of bounds.
+/// - [#arityMismatch]: Function `(func, expected, got)` arity mismatch.
+/// - [#runtimeErr]: Runtime heap error during execution.
+/// - [#ioErr]: I/O failure description.
+/// - [#dwarfErr]: DWARF5 emission or parsing error.
+/// - [#linkErr]: Native linking failure description.
+/// - [#unencodableCaps]: Capability grants exceed encodable mask.
+type CodegenError = #invalidZir(ZirError)
+  | #invalidRcPlan(RcPlanError)
+  | #invalidSharePlan(ShareError)
+  | #targetErr(Utf8String)
+  | #backend(Utf8String)
+  | #unsupportedOp(Utf8String)
+  | #missingResult
+  | #missingEntry
+  | #missingFunction(SymId)
+  | #invalidFuncId(FuncId)
+  | #arityMismatch(FuncId, int, int)
+  | #runtimeErr(Utf8String)
+  | #ioErr(Utf8String)
+  | #dwarfErr(Utf8String)
+  | #linkErr(Utf8String)
+  | #unencodableCaps;
+
+/// Constructs a `#backend` [CodegenError] with [msg].
+///
+/// ## Params
+/// - [msg]: Diagnostic message text.
+///
+/// ## Returns
+/// `#backend(msg)`.
+codegen_backend_err(msg: Utf8String) -> CodegenError = #backend(msg);
+
+/// Formats a [CodegenError] as a human-readable diagnostic string.
+///
+/// ## Params
+/// - [err]: Codegen error to render.
+///
+/// ## Returns
+/// Formatted diagnostic text matching Rust `Display for CodegenError`.
+codegen_error_show(err: CodegenError) -> Utf8String = match err {
+  #invalidZir(e) -> "invalid ZIR graph: " ++ zir_error_show(e),
+  #invalidRcPlan(e) -> "invalid ZIR RC plan: " ++ rc_plan_error_show(e),
+  #invalidSharePlan(e) -> "invalid ZIR share plan: " ++ format_share_error(e),
+  #targetErr(s) -> "unsupported host target: " ++ s,
+  #backend(s) -> "cranelift backend error: " ++ s,
+  #unsupportedOp(s) -> "unsupported ZIR operation in native i64 backend: " ++ s,
+  #missingResult -> "root ZIR region has no result node",
+  #missingEntry -> "ZIR module has no designated entry function",
+  #missingFunction(sym) -> "compiled module contains no function named SymId(" ++ int_dec_str(sym.raw) ++ ")",
+  #invalidFuncId(fid) -> "invalid ZIR function handle " ++ func_id_show(fid),
+  #arityMismatch(fid, expected, got) -> "function "
+    ++ func_id_show(fid)
+    ++ " expected "
+    ++ int_dec_str(expected)
+    ++ " argument(s), got "
+    ++ int_dec_str(got),
+  #runtimeErr(s) -> "runtime error during JIT invocation: " ++ s,
+  #ioErr(s) -> "AOT I/O error: " ++ s,
+  #dwarfErr(s) -> "DWARF5 debug error: " ++ s,
+  #linkErr(s) -> "native link error: " ++ s,
+  #unencodableCaps -> "AOT cannot encode capability grants beyond stdin/stdout/stderr/clock",
+};

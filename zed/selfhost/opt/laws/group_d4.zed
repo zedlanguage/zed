@@ -1,0 +1,315 @@
+//! Group D4 algebraic law (Law 26: `OrderPreservingReindex`) and shared `#seqSort` flag/carrier helpers used
+//! by Law 27 (`opt.laws.group_d4_rank`) and Law 28 (`opt.laws.group_d4b`).
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_d4.rs (`SORT_FLAG_*`, `apply_order_preserving_reindex`,
+//! `commute_order_preserving`, `emit_commuted_sort_reindex`, `match_order_preserving_reindex`,
+//! `inner_already_sorted`, `same_concrete_carrier`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+
+import opt.laws.clone.{node_span};
+
+import opt.laws.group_b2.{b2_const_i64, b2_zir_type_eq};
+
+import opt.laws.guards.{debug_filter_allows, is_pure_total_lambda_val};
+
+import opt.laws.index.{
+  ModuleIndex,
+  RegionNodePair,
+  collect_prim_nodes_raw,
+  idx_is_single_use,
+  idx_producer,
+  idx_remap_of,
+  prim_op_eq,
+};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_visit,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{batch_emit_prim};
+
+import opt.laws.op_mask.{default_remap_info, edge_fact_of, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import verify.cert.{AlgebraLawId};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.remap.{NodeRemapInfo};
+
+/// `#seqSort` flag: descending order (`SORT_FLAG_DESC`).
+local sort_flag_desc() -> int = 1;
+
+/// `#seqSort` flag: reverse the input order without comparing (`SORT_FLAG_REVERSE_ONLY`).
+sort_flag_reverse_only() -> int = 2;
+
+/// `#seqSort` flag: a key function operand is present (`SORT_FLAG_HAS_KEY_FN`).
+sort_flag_has_key_fn() -> int = 4;
+
+/// `#seqSort` flag: the sort is statically known to be a no-op (`SORT_FLAG_ELIDE_NOOP`).
+sort_flag_elide_noop() -> int = 8;
+
+/// Returns `true` iff [a] and [b] carry equal, concrete (non-`#unknown`) types (`same_concrete_carrier`).
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [a]: First `ValueId`.
+/// - [b]: Second `ValueId`.
+///
+/// ## Returns
+/// `false` when either value lacks an edge fact or has `#unknown` type.
+same_concrete_carrier(m: ZirModule, a: int, b: int) -> bool = if a < 0
+  || a >= m.edge_facts.len
+  || b < 0
+  || b >= m.edge_facts.len { false } else {
+  ta = edge_fact_of(m, a).ty;
+  tb = edge_fact_of(m, b).ty;
+  !(ta is #unknown) && b2_zir_type_eq(ta, tb)
+};
+
+/// Returns `true` iff node [nid] exists and is `#prim(op)`.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [nid]: `NodeId`.
+/// - [op]: Expected `PrimOp`.
+///
+/// ## Returns
+/// Kind test result.
+node_is_prim(m: ZirModule, nid: int, op: PrimOp) -> bool = if nid < 0 || nid >= m.nodes.len { false } else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind { #prim(p) -> prim_op_eq(p, op), _ -> false }
+};
+
+/// Reads the `i64` constant bound to input slot [slot] of node [nid].
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [nid]: `NodeId`.
+/// - [slot]: Input position.
+///
+/// ## Returns
+/// `#some(value)` or `#none`.
+input_const_i64(m: ZirModule, idx: ModuleIndex, nid: int, slot: int) -> #none | #some(int) {
+  ins = node_inputs_arr(m, nid);
+  if slot >= 0 && slot < ins.len then b2_const_i64(m, idx, get_int(ins, slot, -1)) else #none
+}
+
+/// Records a `#substitute` fire of [law_id] on [nid] replacing [out_v] by [repl].
+///
+/// ## Params
+/// - [b]: Active `RewriteBatch`.
+/// - [nid]: Rewritten `NodeId`.
+/// - [law_id]: Fired `AlgebraLawId`.
+/// - [out_v]: Replaced output `ValueId`.
+/// - [repl]: Replacement `ValueId`.
+///
+/// ## Returns
+/// Updated `RewriteBatch` with [nid] dead.
+fire_substitute(b: RewriteBatch, nid: int, law_id: AlgebraLawId, out_v: int, repl: int) -> RewriteBatch {
+  b1 = batch_mark_dead(batch_substitute(b, out_v, repl), nid);
+  batch_record_fire(b1, nid, law_id, #substitute(nid, repl), #none)
+}
+
+/// Law 26 (`OrderPreservingReindex`): idempotent `#seqSort` and strictly order-preserving `#reindex` sort
+/// elimination or commutation.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_order_preserving_reindex(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes_raw(m, #seqSort);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if can_v {
+      (m2, b2) = try_order_preserving_one(cur_m, idx, config, b1, p.region, p.node);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Attempts Law 26 on one `#seqSort` node [nid] in region [rid].
+local try_order_preserving_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  nid: int,
+) -> (ZirModule, RewriteBatch) {
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  in0 = get_int(inputs, 0, -1);
+  out0 = get_int(outputs, 0, -1);
+  sp_n = node_span(m, nid);
+  if inputs.len < 2 || outputs.len != 1 { (m, batch) } else {
+    match b2_const_i64(m, idx, get_int(inputs, 1, -1)) {
+      #none -> (m, batch),
+      #some(flags) -> {
+        disallowed = sort_flag_reverse_only() + sort_flag_elide_noop() + sort_flag_has_key_fn();
+        plain = bitAnd(flags, disallowed) == 0;
+        inner = if plain then idx_producer(idx, in0) else -1;
+        sp_i = node_span(m, inner);
+        ok = inner >= 0
+          && !batch_is_dead(batch, inner)
+          && debug_filter_allows(#orderPreservingReindex, [sp_i, sp_n], config);
+        if !ok { (m, batch) } else if node_is_prim(m, inner, #seqSort) {
+          match input_const_i64(m, idx, inner, 1) {
+            #some(i_flags) -> if same_concrete_carrier(m, out0, in0) && i_flags == flags {
+              repl = batch_resolve(batch, in0);
+              (m, fire_substitute(batch_add_matched(batch, inner), nid, #orderPreservingReindex, out0, repl))
+            } else { (m, batch) },
+            #none -> (m, batch),
+          }
+        } else if node_is_prim(m, inner, #reindex) {
+          flags_val = get_int(inputs, 1, -1);
+          commute_order_preserving(m, idx, batch, rid, nid, inner, in0, flags_val, flags, out0, sp_n, sp_i)
+        } else { (m, batch) }
+      },
+    }
+  }
+}
+
+/// Elides or commutes `#seqSort` over a dense-identity `#reindex` (`commute_order_preserving`).
+local commute_order_preserving(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  n_sort: int,
+  n_reidx: int,
+  reidx_val: int,
+  flags_val: int,
+  flags: int,
+  out_v: int,
+  sp_s: Span,
+  sp_r: Span,
+) -> (ZirModule, RewriteBatch) {
+  (ok_r, r_info, r_in) = match_order_preserving_reindex(m, idx, n_reidx);
+  r0 = get_int(r_in, 0, -1);
+  is_arr = out_v >= 0
+    && out_v < m.edge_facts.len
+    && match edge_fact_of(m, out_v).ty { #array(_) -> true, _ -> false };
+  if !ok_r || !is_arr || !same_concrete_carrier(m, out_v, reidx_val) || !same_concrete_carrier(m, out_v, r0) {
+    (m, batch)
+  } else if inner_already_sorted(m, idx, r0, flags) {
+    repl = batch_resolve(batch, reidx_val);
+    (m, fire_substitute(batch_add_matched(batch, n_reidx), n_sort, #orderPreservingReindex, out_v, repl))
+  } else {
+    emit_commuted_sort_reindex(
+      m,
+      idx,
+      batch,
+      rid,
+      n_sort,
+      n_reidx,
+      reidx_val,
+      r_in,
+      r_info,
+      flags_val,
+      out_v,
+      sp_s,
+      sp_r,
+    )
+  }
+}
+
+/// Emits `Reindex(SeqSort(f), r)` in place of `SeqSort(Reindex(f, r))` (`emit_commuted_sort_reindex`).
+local emit_commuted_sort_reindex(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  n_sort: int,
+  n_reidx: int,
+  reidx_val: int,
+  r_in: [int],
+  r_info: NodeRemapInfo,
+  flags_val: int,
+  out_v: int,
+  sp_s: Span,
+  sp_r: Span,
+) -> (ZirModule, RewriteBatch) {
+  r0 = get_int(r_in, 0, -1);
+  f_fact = edge_fact_of(m, r0);
+  sort_args = [batch_resolve(batch, r0), batch_resolve(batch, flags_val)];
+  (m1, b1, _, sorted_f) = batch_emit_prim(m, batch, rid, n_sort, #seqSort, sort_args, f_fact, sp_s);
+  out_fact = edge_fact_of(m1, out_v);
+  r_args = [sorted_f, batch_resolve(b1, get_int(r_in, 1, -1))];
+  (m2, b2, new_r_nid, new_r_val) = batch_emit_prim(m1, b1, rid, n_sort, #reindex, r_args, out_fact, sp_r);
+  m3 = m2 with { remaps = m2.remaps.push(r_info with { node = new_r_nid }) };
+  b3 = batch_add_matched(batch_mark_dead(batch_substitute(b2, out_v, new_r_val), n_sort), n_reidx);
+  b4 = if idx_is_single_use(idx, reidx_val) then batch_mark_dead(b3, n_reidx) else b3;
+  (m3, batch_record_fire(b4, n_sort, #orderPreservingReindex, #distribute(n_sort, n_reidx), #none))
+}
+
+/// Matches a collision-free, value-function-free, dense-identity `#reindex` with pure-total key lambda.
+local match_order_preserving_reindex(m: ZirModule, idx: ModuleIndex, n_reidx: int) -> (
+  bool,
+  NodeRemapInfo,
+  [int],
+) = match idx_remap_of(idx, m, n_reidx) {
+  #none -> (false, default_remap_info(), []),
+  #some(info) -> {
+    r_in = node_inputs_arr(m, n_reidx);
+    plain_reidx = match info.op { #reindex(meta) -> !meta.has_val_fn, _ -> false };
+    dense = match info.cert {
+      #some(c) -> match c.detail {
+        #identity -> true,
+        #monotoneIntAffine(s, o) -> s == 1 && o == 0,
+        _ -> false,
+      },
+      #none -> false,
+    };
+    ok = !info.may_collide
+      && dense
+      && plain_reidx
+      && r_in.len == 2
+      && is_pure_total_lambda_val(m, idx, get_int(r_in, 1, -1));
+    (ok, info, r_in)
+  },
+};
+
+/// Returns `true` iff [v] is produced by a plain `#seqSort` with the same direction as [flags].
+local inner_already_sorted(m: ZirModule, idx: ModuleIndex, v: int, flags: int) -> bool {
+  src = idx_producer(idx, v);
+  if src < 0 || !node_is_prim(m, src, #seqSort) { false } else {
+    match input_const_i64(m, idx, src, 1) {
+      #some(sf) -> bitAnd(sf, sort_flag_reverse_only() + sort_flag_has_key_fn()) == 0
+        && bitAnd(sf, sort_flag_desc()) == bitAnd(flags, sort_flag_desc()),
+      #none -> false,
+    }
+  }
+}

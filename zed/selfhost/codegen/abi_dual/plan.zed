@@ -1,0 +1,436 @@
+//! Strictly iterative `O(V + E)` module-wide Dual-Strategy lowering planner and independent plan audit.
+//!
+//! Mirrors: crates/zed-codegen/src/abi_dual/plan.rs
+
+import codegen.abi_dual.model.{
+  AbiDualError,
+  DualFuncPlan,
+  DualLoweringConfig,
+  DualLoweringPlan,
+  DualNicheContext,
+  DualNicheKind,
+  DualNichePlan,
+  LayoutWitnessTable,
+  LoweringStrategy,
+  SealedResultRow,
+  ValueLoweringEntry,
+  abi_boundary_allows_niche,
+  build_profile_strategy,
+  dual_niche_context_default,
+  hash_dual_plan,
+  hash_layout_witness,
+};
+
+import codegen.abi_dual.niche.{
+  classify_dual_niche,
+  compute_layout_witness,
+  seal_result_row,
+  standard_word_dual_plan,
+};
+
+import codegen.s1_core.bytes_util.{bytes_eq};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{contains_int};
+
+import zir.error_show.{zir_error_show};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{FuncDef, Region, ZirModule};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+import zir.validate.{validate_module};
+
+/// Typed empty [Region] fallback preventing `[never; 0]` union widening.
+local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Typed empty [LayoutWitnessTable] fallback for unreachable bounds arms.
+local empty_witness() -> LayoutWitnessTable = LayoutWitnessTable(
+  size: 16,
+  align: 8,
+  ownership_slots: 1,
+  needs_drop: true,
+  needs_dup: true,
+  has_eq: true,
+  has_cmp: false,
+  pass_by_address: true,
+  layout_digest: [],
+);
+
+/// Typed empty [SealedResultRow] fallback for unreachable bounds arms.
+local empty_sealed_row() -> SealedResultRow = SealedResultRow(
+  niche_plan: standard_word_dual_plan(),
+  is_sealed_monomorphic: false,
+  requires_witness_table: false,
+);
+
+/// Typed empty [ValueLoweringEntry] fallback for unreachable bounds arms.
+local empty_value_entry(value: ValueId) -> ValueLoweringEntry = ValueLoweringEntry(
+  value:,
+  witness: empty_witness(),
+  niche: standard_word_dual_plan(),
+);
+
+/// Typed empty [DualFuncPlan] fallback preventing `[never; 0]` union widening.
+local empty_dual_func_plan() -> DualFuncPlan = DualFuncPlan(
+  func: -1,
+  is_polymorphic: false,
+  strategy: #monomorphizedSpeed,
+  uses_witness_table_params: false,
+  param_witnesses: [],
+  sealed_results: [],
+);
+
+/// Structural equality for [LayoutWitnessTable].
+local witness_eq(a: LayoutWitnessTable, b: LayoutWitnessTable) -> bool = a.size == b.size
+  && a.align == b.align
+  && a.ownership_slots == b.ownership_slots
+  && a.needs_drop == b.needs_drop
+  && a.needs_dup == b.needs_dup
+  && a.has_eq == b.has_eq
+  && a.has_cmp == b.has_cmp
+  && a.pass_by_address == b.pass_by_address
+  && bytes_eq(a.layout_digest, b.layout_digest);
+
+/// Structural equality for [DualNicheKind].
+local niche_kind_eq(a: DualNicheKind, b: DualNicheKind) -> bool = match (a, b) {
+  (#nichedI64(x), #nichedI64(y)) -> x == y,
+  (#nichedPtr(x), #nichedPtr(y)) -> x == y,
+  (#nichedF64, #nichedF64) -> true,
+  (#unboxedSingleton, #unboxedSingleton) -> true,
+  (#unboxedScalar, #unboxedScalar) -> true,
+  (#standardWord, #standardWord) -> true,
+  _ -> false,
+};
+
+/// Structural equality for [DualNichePlan].
+local niche_plan_eq(a: DualNichePlan, b: DualNichePlan) -> bool = niche_kind_eq(a.kind, b.kind)
+  && a.register_bytes == b.register_bytes
+  && a.tag_bits_eliminated == b.tag_bits_eliminated
+  && a.skips_rc_on_sentinels == b.skips_rc_on_sentinels
+  && a.abi_boundary_materializes_word == b.abi_boundary_materializes_word
+  && a.inline_atom_len == b.inline_atom_len
+  && a.singleton_wrapper_tag == b.singleton_wrapper_tag
+  && a.scalar_word_tag == b.scalar_word_tag
+  && a.scalar_is_f32 == b.scalar_is_f32
+  && bytes_eq(a.inline_atoms, b.inline_atoms);
+
+/// Structural equality for [DualFuncPlan].
+local dual_func_plan_eq(a: DualFuncPlan, b: DualFuncPlan) -> bool {
+  if a.func != b.func
+    || a.is_polymorphic != b.is_polymorphic
+    || a.strategy != b.strategy
+    || a.uses_witness_table_params != b.uses_witness_table_params
+    || a.param_witnesses.len != b.param_witnesses.len
+    || a.sealed_results.len != b.sealed_results.len { false } else {
+    w_ok = loop i {
+      initial .ok = true;
+      while i < a.param_witnesses.len && ok;
+      wa = a.param_witnesses[i] else #outOfBounds -> empty_witness();
+      wb = b.param_witnesses[i] else #outOfBounds -> empty_witness();
+      if !witness_eq(wa, wb) {
+        ok' = false;
+      };
+    }.ok;
+    if !w_ok { false } else {
+      loop i {
+        initial .ok = true;
+        while i < a.sealed_results.len && ok;
+        sa = a.sealed_results[i] else #outOfBounds -> empty_sealed_row();
+        sb = b.sealed_results[i] else #outOfBounds -> empty_sealed_row();
+        if sa.is_sealed_monomorphic != sb.is_sealed_monomorphic
+          || sa.requires_witness_table != sb.requires_witness_table
+          || !niche_plan_eq(sa.niche_plan, sb.niche_plan) {
+          ok' = false;
+        };
+      }.ok
+    }
+  }
+}
+
+/// Returns `(d_i64, d_ptr, d_f64, d_sing)` counter deltas for one [DualNicheKind].
+local niche_kind_deltas(kind: DualNicheKind) -> (int, int, int, int) = match kind {
+  #nichedI64(_) -> (1, 0, 0, 0),
+  #nichedPtr(_) -> (0, 1, 0, 0),
+  #nichedF64 -> (0, 0, 1, 0),
+  #unboxedSingleton -> (0, 0, 0, 1),
+  _ -> (0, 0, 0, 0),
+};
+
+/// Collects all parameter and result `ValueId`s belonging to exported functions.
+local collect_export_boundary_values(module: ZirModule, config: DualLoweringConfig) -> Map(ValueId, bool) {
+  loop i {
+    initial .out: Map(ValueId, bool) = Map();
+    while i < config.abi_export_funcs.len;
+    fid = config.abi_export_funcs[i] else #outOfBounds -> -1;
+    if fid >= 0 && fid < module.funcs.len {
+      fdef = module.funcs[fid]
+        else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+      if fdef.body >= 0 && fdef.body < module.regions.len {
+        reg = module.regions[fdef.body] else #outOfBounds -> empty_region();
+        m1 = loop pi {
+          initial .m = out;
+          while pi < reg.params.len;
+          m' = m.set(reg.params[pi] else #outOfBounds -> 0, true);
+        }.m;
+        out' = loop ri {
+          initial .m = m1;
+          while ri < reg.results.len;
+          m' = m.set(reg.results[ri] else #outOfBounds -> 0, true);
+        }.m;
+      };
+    };
+  }.out
+}
+
+/// Computes the effective [DualNicheContext] for [vid] forcing `#externalCAbi` on export boundaries.
+local effective_value_ctx(
+  vid: ValueId,
+  config: DualLoweringConfig,
+  export_vals: Map(ValueId, bool),
+) -> DualNicheContext {
+  base = config.value_contexts.get(vid) else #notFound -> dual_niche_context_default();
+  is_exp = export_vals.get(vid) else #notFound -> false;
+  if is_exp then base with { boundary = #externalCAbi } else base
+}
+
+/// Reads the [EdgeFact] of [vid] in [module], defaulting to `#unknown`.
+local module_edge_fact(module: ZirModule, vid: ValueId) -> EdgeFact {
+  if vid >= 0 && vid < module.edge_facts.len {
+    module.edge_facts[vid] else #outOfBounds -> edge_fact_unknown()
+  } else { edge_fact_unknown() }
+}
+
+/// Plans Dual-Strategy decisions for one top-level function [fid].
+local plan_single_func(
+  module: ZirModule,
+  fid: FuncId,
+  primary_strategy: LoweringStrategy,
+  value_entries: [ValueLoweringEntry],
+  config: DualLoweringConfig,
+  export_vals: Map(ValueId, bool),
+) -> DualFuncPlan | #none {
+  if fid < 0 || fid >= module.funcs.len { #none } else {
+    fdef = module.funcs[fid]
+      else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+    if fdef.body < 0 || fdef.body >= module.regions.len { #none } else {
+      reg = module.regions[fdef.body] else #outOfBounds -> empty_region();
+      is_poly = contains_int(config.polymorphic_funcs, fid);
+      strategy = if is_poly then primary_strategy else #monomorphizedSpeed;
+      uses_wt = is_poly && strategy == #layoutPolymorphicWitness;
+      p_wits = loop pi {
+        initial .acc: [LayoutWitnessTable] = [];
+        while pi < reg.params.len;
+        pv = reg.params[pi] else #outOfBounds -> -1;
+        if pv >= 0 && pv < value_entries.len {
+          entry = value_entries[pv] else #outOfBounds -> empty_value_entry(0);
+          acc' = acc.push(entry.witness);
+        };
+      }.acc;
+      s_res = loop ri {
+        initial .acc: [SealedResultRow] = [];
+        while ri < reg.results.len;
+        rv = reg.results[ri] else #outOfBounds -> 0;
+        fact = module_edge_fact(module, rv);
+        rctx = effective_value_ctx(rv, config, export_vals);
+        acc' = acc.push(seal_result_row(fact.ty, fact.domain, rctx));
+      }.acc;
+      DualFuncPlan(
+        func: fid,
+        is_polymorphic: is_poly,
+        strategy:,
+        uses_witness_table_params: uses_wt,
+        param_witnesses: p_wits,
+        sealed_results: s_res,
+      )
+    }
+  }
+}
+
+/// Computes a deterministic `O(V + E)` Dual-Strategy & Safe Niche lowering plan for [module].
+plan_module_dual_lowering(module: ZirModule, config: DualLoweringConfig) -> #ok(DualLoweringPlan)
+  | #err(AbiDualError) {
+  match validate_module(module) {
+    #err(ze) -> #err(#invalidZir(zir_error_show(ze))),
+    #ok -> {
+      primary = build_profile_strategy(config.profile);
+      export_vals = collect_export_boundary_values(module, config);
+      vr = loop vid {
+        initial .entries: [ValueLoweringEntry] = [];
+        initial .ni64 = 0;
+        initial .nptr = 0;
+        initial .nf64 = 0;
+        initial .nsing = 0;
+        while vid < module.values.len;
+        fact = module_edge_fact(module, vid);
+        ctx = effective_value_ctx(vid, config, export_vals);
+        witness = compute_layout_witness(fact.ty, fact.domain);
+        niche = classify_dual_niche(fact.ty, fact.domain, ctx);
+        d_i64, d_ptr, d_f64, d_sing = niche_kind_deltas(niche.kind);
+        ni64' = ni64 + d_i64;
+        nptr' = nptr + d_ptr;
+        nf64' = nf64 + d_f64;
+        nsing' = nsing + d_sing;
+        entries' = entries.push(ValueLoweringEntry(value: vid, witness:, niche:));
+      };
+      fr = loop fid {
+        initial .fps: [DualFuncPlan] = [];
+        initial .wt = 0;
+        initial .mono = 0;
+        while fid < module.funcs.len;
+        n_fps, n_wt, n_mono = match plan_single_func(module, fid, primary, vr.entries, config, export_vals) {
+          #none -> (fps, wt, mono),
+          fp -> (
+            fps.push(fp),
+            if fp.uses_witness_table_params then wt + 1 else wt,
+            if fp.uses_witness_table_params then mono else mono + 1,
+          ),
+        };
+        fps' = n_fps;
+        wt' = n_wt;
+        mono' = n_mono;
+      };
+      base = DualLoweringPlan(
+        profile: config.profile,
+        strategy: primary,
+        func_plans: fr.fps,
+        value_entries: vr.entries,
+        niched_i64_count: vr.ni64,
+        niched_ptr_count: vr.nptr,
+        niched_f64_count: vr.nf64,
+        unboxed_singleton_count: vr.nsing,
+        witness_table_func_count: fr.wt,
+        monomorphized_func_count: fr.mono,
+        plan_digest: [],
+      );
+      #ok(base with { plan_digest = hash_dual_plan(base) })
+    },
+  }
+}
+
+/// Verifies the One Representation Per Type invariant across speed and witness plans.
+verify_one_repr_per_type(speed_plan: DualLoweringPlan, witness_plan: DualLoweringPlan) -> #ok
+  | #err(AbiDualError) {
+  if speed_plan.value_entries.len != witness_plan.value_entries.len {
+    #err(#invariantViolation("value count diverged between speed and witness plans"))
+  } else {
+    bad = loop i {
+      initial .mismatch = false;
+      while i < speed_plan.value_entries.len && !mismatch;
+      s = speed_plan.value_entries[i] else #outOfBounds -> empty_value_entry(-1);
+      w = witness_plan.value_entries[i] else #outOfBounds -> empty_value_entry(-2);
+      if s.value != w.value || !witness_eq(s.witness, w.witness) {
+        mismatch' = true;
+      };
+    }.mismatch;
+    if bad {
+      #err(#invariantViolation("One Representation Per Type violated across lowering strategies"))
+    } else { #ok }
+  }
+}
+
+/// Independently audits [plan] against `(module, config)` in `O(V + E)` time.
+verify_dual_lowering_plan(module: ZirModule, plan: DualLoweringPlan, config: DualLoweringConfig) -> #ok
+  | #err(AbiDualError) {
+  match validate_module(module) {
+    #err(ze) -> #err(#invalidZir(zir_error_show(ze))),
+    #ok -> if plan.profile != config.profile {
+      #err(#invariantViolation("dual-strategy plan profile disagrees with caller config"))
+    } else if plan.strategy != build_profile_strategy(config.profile) {
+      #err(#invariantViolation("dual-strategy plan strategy disagrees with build profile"))
+    } else if !bytes_eq(hash_dual_plan(plan), plan.plan_digest) {
+      #err(#invariantViolation("dual-strategy plan digest mismatch"))
+    } else if plan.value_entries.len != module.values.len {
+      #err(#invariantViolation("value_entries length does not match module values"))
+    } else if plan.func_plans.len != module.funcs.len {
+      #err(#invariantViolation("func_plans length does not match module functions"))
+    } else {
+      export_vals = collect_export_boundary_values(module, config);
+      verr = verify_entries(module, plan, config, export_vals);
+      match verr { #err(e) -> #err(e), #ok -> verify_funcs(module, plan, config, export_vals) }
+    },
+  }
+}
+
+/// Re-derives and checks all value entries and niche summary counts.
+local verify_entries(
+  module: ZirModule,
+  plan: DualLoweringPlan,
+  config: DualLoweringConfig,
+  export_vals: Map(ValueId, bool),
+) -> #ok | #err(AbiDualError) {
+  r = loop i {
+    initial .err = "";
+    initial .ni64 = 0;
+    initial .nptr = 0;
+    initial .nf64 = 0;
+    initial .nsing = 0;
+    while i < plan.value_entries.len && err == "";
+    e = plan.value_entries[i] else #outOfBounds -> empty_value_entry(-1);
+    ctx = effective_value_ctx(e.value, config, export_vals);
+    fact = module_edge_fact(module, e.value);
+    if e.value != i {
+      err' = "value_entries out of canonical ValueId order";
+    } else if !bytes_eq(hash_layout_witness(e.witness), e.witness.layout_digest) {
+      err' = "value LayoutWitnessTable digest mismatch";
+    } else if !e.niche.abi_boundary_materializes_word {
+      err' = "value niche plan broke abi_boundary_materializes_word invariant";
+    } else if !abi_boundary_allows_niche(ctx.boundary) && e.niche.kind != #standardWord {
+      err' = "external ABI boundary value did not materialize StandardWord";
+    } else if !witness_eq(e.witness, compute_layout_witness(fact.ty, fact.domain))
+      || !niche_plan_eq(e.niche, classify_dual_niche(fact.ty, fact.domain, ctx)) {
+      err' = "value witness or niche plan disagrees with module type and domain";
+    } else {
+      d_i64, d_ptr, d_f64, d_sing = niche_kind_deltas(e.niche.kind);
+      ni64' = ni64 + d_i64;
+      nptr' = nptr + d_ptr;
+      nf64' = nf64 + d_f64;
+      nsing' = nsing + d_sing;
+    };
+  };
+  if r.err != "" { #err(#invariantViolation(r.err)) } else if r.ni64 != plan.niched_i64_count
+    || r.nptr != plan.niched_ptr_count
+    || r.nf64 != plan.niched_f64_count
+    || r.nsing != plan.unboxed_singleton_count {
+    #err(#invariantViolation("value niche summary counts disagree with value_entries"))
+  } else { #ok }
+}
+
+/// Re-derives and checks all per-function plans and witness/monomorphized summary counts.
+local verify_funcs(
+  module: ZirModule,
+  plan: DualLoweringPlan,
+  config: DualLoweringConfig,
+  export_vals: Map(ValueId, bool),
+) -> #ok | #err(AbiDualError) {
+  primary = build_profile_strategy(config.profile);
+  r = loop i {
+    initial .err = "";
+    initial .wt = 0;
+    initial .mono = 0;
+    while i < plan.func_plans.len && err == "";
+    fp = plan.func_plans[i] else #outOfBounds -> empty_dual_func_plan();
+    exp = plan_single_func(module, i, primary, plan.value_entries, config, export_vals);
+    match exp {
+      #none -> {
+        err' = "func_plan references missing module function or body region";
+      },
+      expected -> if !dual_func_plan_eq(fp, expected) {
+        err' = "func_plan disagrees with module function config or sealed results";
+      } else if fp.uses_witness_table_params {
+        wt' = wt + 1;
+      } else {
+        mono' = mono + 1;
+      },
+    };
+  };
+  if r.err != "" { #err(#invariantViolation(r.err)) } else if r.wt != plan.witness_table_func_count
+    || r.mono != plan.monomorphized_func_count {
+    #err(#invariantViolation("function lowering summary counts disagree with func_plans"))
+  } else { #ok }
+}

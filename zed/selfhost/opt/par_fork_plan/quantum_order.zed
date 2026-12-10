@@ -1,0 +1,171 @@
+//! Strictly iterative bottom-up region postorder traversal for `opt.par_fork_plan.quantum`.
+//!
+//! Mirrors: crates/zed-opt/src/par_fork_plan/quantum.rs (`region_postorder` and
+//! `push_direct_region_children`) in pure `SyntaxMode::DotAssign` Zed, split cleanly so every `.zed` file
+//! remains strictly `<= 500` LOC.
+//!
+//! ## Invariants
+//! - Visits every child region and direct callee body before its enclosing parent in $O(V + E)$.
+//! - Uses explicit 3-state DFS coloring (`0` unvisited, `1` active, `2` finished) with zero recursion.
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, id_span_empty};
+
+/// Sentinel `Node` used for safe out-of-bounds arena reads.
+pf_empty_node() -> Node = Node(
+  region: -1,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Sentinel `Region` used for safe out-of-bounds arena reads.
+pf_empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Sentinel `FuncDef` used for safe out-of-bounds arena reads.
+pf_empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+
+/// Sentinel `ValueDef` used for safe out-of-bounds arena reads.
+pf_empty_value_def() -> ValueDef = ValueDef(region: -1, origin: #regionParam(-1, -1), name: #none);
+
+/// Iterative DFS frame for bottom-up region postorder discovery.
+///
+/// ## Fields
+/// - [rid]: Target `RegionId`.
+/// - [expanded]: `true` on post-visit emit frame, `false` on first entry.
+struct PostFrame { rid: int, expanded: bool }
+
+/// Pushes an unvisited child region [child] onto [stack] when `state[child] == 0`.
+///
+/// ## Params
+/// - [child]: Candidate child `RegionId`.
+/// - [state]: 3-color visit state array (`0` unvisited, `1` active, `2` done).
+/// - [stack]: Iterative DFS stack.
+///
+/// ## Returns
+/// Updated `[PostFrame]` stack.
+local push_if_unvisited(child: int, state: [int], stack: [PostFrame]) -> [PostFrame] = if child >= 0
+  && child < state.len
+  && get_int(state, child, 2) == 0 { stack.push(PostFrame(rid: child, expanded: false)) } else { stack };
+
+/// Pushes all unvisited regions referenced by pool span [sp] onto [stack].
+local push_span_unvisited(module: ZirModule, sp: IdSpan, state: [int], stack: [PostFrame]) -> [PostFrame] {
+  match zir_region_pool_slice(module, sp) {
+    #some(brs) -> loop i {
+      initial .st = stack;
+      while i < brs.len;
+      st' = push_if_unvisited(get_int(brs, i, -1), state, st);
+    }.st,
+    #none -> stack,
+  }
+}
+
+/// Pushes direct child regions and direct callee bodies of [kind] onto [stack].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [kind]: Structural `NodeKind`.
+/// - [state]: 3-color region visit state.
+/// - [stack]: Iterative DFS stack.
+///
+/// ## Returns
+/// Updated `[PostFrame]` stack.
+local push_direct_region_children(
+  module: ZirModule,
+  kind: NodeKind,
+  state: [int],
+  stack: [PostFrame],
+) -> [PostFrame] {
+  def_arm = ElseArm(atom: sym_id(0), handler: -1);
+  match kind {
+    #lambda(body, _, _) -> push_if_unvisited(body, state, stack),
+    #theta(body) -> push_if_unvisited(body, state, stack),
+    #gamma(branches) -> push_span_unvisited(module, branches, state, stack),
+    #parBool(_, _, branches) -> push_span_unvisited(module, branches, state, stack),
+    #parFork(_, _, _, branches) -> push_span_unvisited(module, branches, state, stack),
+    #dagSchedule(_, chunks, _) -> push_span_unvisited(module, chunks, state, stack),
+    #elseHandle(body, arms_sp, default_arm) -> {
+      s1 = push_if_unvisited(body, state, stack);
+      s2 = match zir_else_arms(module, arms_sp) {
+        #some(arms) -> loop i {
+          initial .st = s1;
+          while i < arms.len;
+          arm = arms[i] else #outOfBounds -> def_arm;
+          st' = push_if_unvisited(arm.handler, state, st);
+        }.st,
+        #none -> s1,
+      };
+      match default_arm { #some(def_r) -> push_if_unvisited(def_r, state, s2), #none -> s2 }
+    },
+    #apply(target) -> match target {
+      #direct(fid) -> if fid >= 0 && fid < module.funcs.len {
+        fdef = module.funcs[fid] else #outOfBounds -> pf_empty_func();
+        push_if_unvisited(fdef.body, state, stack)
+      } else { stack },
+      #indirect -> stack,
+    },
+    _ -> stack,
+  }
+}
+
+/// Computes strictly iterative bottom-up postorder over all regions of [module] in $O(V + E)$.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+///
+/// ## Returns
+/// Array of `RegionId`s in postorder.
+region_postorder(module: ZirModule) -> [int] {
+  r_count = module.regions.len;
+  empty_st: [PostFrame] = [];
+  def_fr = PostFrame(rid: -1, expanded: false);
+  loop idx {
+    initial state = fill_ints(r_count, 0);
+    initial .order: [int] = [];
+    while idx < r_count;
+    if get_int(state, idx, 2) == 0 {
+      dfs = loop {
+        initial st = [PostFrame(rid: idx, expanded: false)];
+        initial .vis = state;
+        initial .ord = order;
+        while st.len > 0;
+        (rest, fr) = st.pop() else #empty -> (empty_st, def_fr);
+        ri = fr.rid;
+        if fr.expanded {
+          if get_int(vis, ri, 2) != 2 {
+            vis' = set_int(vis, ri, 2);
+            ord' = ord.push(ri);
+          };
+          st' = rest;
+        } else if get_int(vis, ri, 2) != 0 {
+          st' = rest;
+        } else {
+          vis1 = set_int(vis, ri, 1);
+          st1 = rest.push(PostFrame(rid: ri, expanded: true));
+          reg = module.regions[ri] else #outOfBounds -> pf_empty_region();
+          st' = loop ni {
+            initial .cur = st1;
+            while ni < reg.nodes.len;
+            nid = get_int(reg.nodes, ni, -1);
+            if nid >= 0 && nid < module.nodes.len {
+              nd = module.nodes[nid] else #outOfBounds -> pf_empty_node();
+              cur' = push_direct_region_children(module, nd.kind, vis1, cur);
+            };
+          }.cur;
+          vis' = vis1;
+        };
+      };
+      state' = dfs.vis;
+      order' = dfs.ord;
+    };
+  }.order
+}

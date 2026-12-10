@@ -1,0 +1,126 @@
+//! Flat binary min-heap keyed lexicographically by `(cost, node_idx)` for Knuth-Dijkstra.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/extract/knuth.rs (`BinaryHeap<Reverse<(u64, usize)>>`).
+//!
+//! Companion module to `opt.egraph.extract.knuth` implementing strictly iterative $O(\log n)$ `heap_push` and
+//! `heap_pop` over parallel `[int]` arrays with zero `RC=2` array copies.
+//!
+//! Invariants: the parallel `cost` and `node` arrays always satisfy the min-heap order on `(cost, node_idx)`,
+//! so equal costs pop in ascending node order; `heap_pop` is called only on a non-empty heap. Complexity:
+//! $O(\log n)$ per push and pop.
+
+import ds.id.{set_int};
+
+import zir.arr.{get_int};
+
+/// Flat binary min-heap keyed lexicographically by `(cost, node_idx)`.
+///
+/// ## Fields
+/// - [costs]: heap key cost array.
+/// - [nodes]: parallel heap payload snapshot node index array.
+/// - [len]: logical number of live entries in the heap.
+struct MinHeap { costs: [int], nodes: [int], len: int }
+
+/// Creates an empty [MinHeap].
+heap_new() -> MinHeap = MinHeap(costs: [], nodes: [], len: 0);
+
+/// Returns `true` iff `(ca, na) < (cb, nb)` under lexicographic min-heap order.
+///
+/// ## Params
+/// - [ca]: first cost.
+/// - [na]: first node index.
+/// - [cb]: second cost.
+/// - [nb]: second node index.
+///
+/// ## Returns
+/// `true` when `(ca, na)` has strictly higher priority than `(cb, nb)`.
+local heap_lt(ca: int, na: int, cb: int, nb: int) -> bool = ca < cb || ca == cb && na < nb;
+
+/// Pushes `(cost, node_idx)` onto [h] in $O(\log n)$ time with zero `RC=2` array copies.
+///
+/// ## Params
+/// - [h]: active [MinHeap].
+/// - [cost]: candidate tree cost.
+/// - [node_idx]: candidate snapshot node index.
+///
+/// ## Returns
+/// Updated [MinHeap].
+heap_push(h: MinHeap, cost: int, node_idx: int) -> MinHeap {
+  pos0 = h.len;
+  cs0 = if pos0 < h.costs.len then set_int(h.costs, pos0, cost) else h.costs.push(cost);
+  ns0 = if pos0 < h.nodes.len then set_int(h.nodes, pos0, node_idx) else h.nodes.push(node_idx);
+  // Sift new entry upward until min-heap invariant holds.
+  up = loop {
+    initial idx = pos0;
+    initial .cs = cs0;
+    initial .ns = ns0;
+    initial done = false;
+    while idx > 0 && !done;
+    parent = (idx - 1) div 2;
+    pc = get_int(cs, parent, 0);
+    pn = get_int(ns, parent, 0);
+    if heap_lt(cost, node_idx, pc, pn) {
+      cs1 = set_int(cs, idx, pc);
+      ns1 = set_int(ns, idx, pn);
+      cs' = set_int(cs1, parent, cost);
+      ns' = set_int(ns1, parent, node_idx);
+      idx' = parent;
+    } else {
+      done' = true;
+    };
+  };
+  MinHeap(costs: up.cs, nodes: up.ns, len: pos0 + 1)
+}
+
+/// Pops the minimum `(cost, node_idx)` entry from non-empty [h] in $O(\log n)$ time.
+///
+/// ## Params
+/// - [h]: non-empty [MinHeap].
+///
+/// ## Returns
+/// Tuple `(updated_heap, min_cost, min_node_idx)`.
+heap_pop(h: MinHeap) -> (MinHeap, int, int) {
+  top_c = get_int(h.costs, 0, 0);
+  top_n = get_int(h.nodes, 0, 0);
+  n_last = h.len - 1;
+  if n_last <= 0 { (MinHeap(costs: h.costs, nodes: h.nodes, len: 0), top_c, top_n) } else {
+    last_c = get_int(h.costs, n_last, 0);
+    last_n = get_int(h.nodes, n_last, 0);
+    cs0 = set_int(h.costs, 0, last_c);
+    ns0 = set_int(h.nodes, 0, last_n);
+    // Sift moved leaf downward to restore binary min-heap invariant.
+    dn = loop {
+      initial idx = 0;
+      initial .cs = cs0;
+      initial .ns = ns0;
+      initial done = false;
+      while !done;
+      l = idx * 2 + 1;
+      if l >= n_last {
+        done' = true;
+      } else {
+        r = l + 1;
+        lc = get_int(cs, l, 0);
+        ln = get_int(ns, l, 0);
+        // Select the smaller child between left `l` and optional right `r`.
+        best_ch = if r < n_last {
+          rc = get_int(cs, r, 0);
+          rn = get_int(ns, r, 0);
+          if heap_lt(rc, rn, lc, ln) then r else l
+        } else { l };
+        bc = get_int(cs, best_ch, 0);
+        bn = get_int(ns, best_ch, 0);
+        if heap_lt(bc, bn, last_c, last_n) {
+          cs1 = set_int(cs, idx, bc);
+          ns1 = set_int(ns, idx, bn);
+          cs' = set_int(cs1, best_ch, last_c);
+          ns' = set_int(ns1, best_ch, last_n);
+          idx' = best_ch;
+        } else {
+          done' = true;
+        };
+      };
+    };
+    (MinHeap(costs: dn.cs, nodes: dn.ns, len: n_last), top_c, top_n)
+  }
+}

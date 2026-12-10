@@ -1,0 +1,480 @@
+//! Iterative reference `f64` executors and re-exported drivers for `FoldPlan`s.
+//!
+//! Mirrors: crates/zed-opt/src/fold_plan_exec.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed alongside
+//! `opt.fold_plan_exec_tree` (generic tree/plan drivers), `opt.fold_plan_exec_neumaier` (Neumaier compensated
+//! `f64` tree), and `opt.fold_plan_f32` (`f32` tree/driver).
+//!
+//! ## Invariants
+//! - Every `f64` tree block write uses `set_f64` to preserve Perceus `RC=1` in-place mutation.
+//! - IEEE 754-2019 `minimum`/`maximum` propagate `NaN` and order `-0.0 < +0.0`.
+//! - [neumaier_f64_tree_finish] preserves `-0.0` whenever `sum` is non-finite or `comp == 0.0`.
+
+import num.float.{CANON_F64_NAN_BITS, f64_from_bits};
+
+import opt.fold_plan.{FoldPlan, FoldPlanError, MonoidOp};
+
+import opt.fold_plan_exact.{exact_f64_identity, exact_f64_push, exact_f64_to_f64};
+
+import opt.fold_plan_exec_neumaier as neu;
+
+import opt.fold_plan_exec_neumaier.{
+  NeumaierF64Tree,
+  NeumaierPair,
+  OptNeumaierPair,
+  f64_is_nan,
+  f64_is_sign_neg,
+  fill_f64s,
+  get_f64,
+  set_f64,
+};
+
+import opt.fold_plan_exec_tree as tree_exec;
+
+import opt.fold_plan_exec_tree.{FoldExecError, FoldVal, OptFoldVal};
+
+import opt.fold_plan_f32 as f32_exec;
+
+import opt.fold_plan_f32.{OptF32};
+
+/// Optional `f64` value avoiding mixed `HeapRc | #none` signatures.
+///
+/// ## Fields
+/// - [has_val]: `true` when [val] is present.
+/// - [val]: Stored IEEE `f64` value when [has_val] is `true`.
+struct OptF64 { has_val: bool, val: f64 }
+
+/// Constructs an absent [OptF64].
+///
+/// ## Returns
+/// Absent [OptF64].
+opt_f64_none() -> OptF64 = OptF64(has_val: false, val: 0.0);
+
+/// Constructs a present [OptF64] carrying [v].
+///
+/// ## Params
+/// - [v]: IEEE `f64` payload.
+///
+/// ## Returns
+/// Present [OptF64].
+opt_f64_some(v: f64) -> OptF64 = OptF64(has_val: true, val: v);
+
+/// Allocation-free canonical balanced-tree `f64` reducer for a fixed combiner (`CanonicalF64Tree`).
+///
+/// ## Fields
+/// - [blocks]: 64-slot height-indexed active block array (`n < 2^64`).
+/// - [mask]: Unsigned 64-bit occupancy bitmask (also equals the pushed element count).
+/// - [op]: Binary `f64` combiner function.
+struct CanonicalF64Tree { blocks: [f64], mask: int, op: (f64, f64) -> f64 }
+
+/// Optional `f64` binary combiner wrapper for safe dispatch.
+///
+/// ## Fields
+/// - [has_op]: `true` when [op] is a supported `f64` monoid combiner.
+/// - [op]: Selected binary `f64` combiner function.
+local struct OptF64Op { has_op: bool, op: (f64, f64) -> f64 }
+
+/// Re-exported wrapper for `opt.fold_plan_exec_tree.canonical_tree_reverses`.
+///
+/// ## Params
+/// - [plan]: Canonical `FoldPlan`.
+///
+/// ## Returns
+/// `true` iff canonical-tree execution reverses leaf order.
+canonical_tree_reverses(plan: FoldPlan) -> bool = tree_exec.canonical_tree_reverses(plan);
+
+/// Re-exported wrapper for `opt.fold_plan_exec_tree.reduce_canonical_tree`.
+///
+/// ## Params
+/// - [items]: Input `FoldVal` slice.
+/// - [combine]: Fallible binary combiner.
+///
+/// ## Returns
+/// Reduced `OptFoldVal` or `#combine(msg)`.
+reduce_canonical_tree(
+  items: [FoldVal],
+  combine: (FoldVal, FoldVal) -> FoldVal | #combine(Utf8String),
+) -> OptFoldVal | #combine(Utf8String) = tree_exec.reduce_canonical_tree(items, combine);
+
+/// Re-exported wrapper for `opt.fold_plan_exec_tree.reduce_left_to_right`.
+///
+/// ## Params
+/// - [items]: Input `FoldVal` slice.
+/// - [combine]: Fallible binary combiner.
+///
+/// ## Returns
+/// Reduced `OptFoldVal` or `#combine(msg)`.
+reduce_left_to_right(
+  items: [FoldVal],
+  combine: (FoldVal, FoldVal) -> FoldVal | #combine(Utf8String),
+) -> OptFoldVal | #combine(Utf8String) = tree_exec.reduce_left_to_right(items, combine);
+
+/// Re-exported wrapper for `opt.fold_plan_exec_tree.execute_plan`.
+///
+/// ## Params
+/// - [plan]: Validated `FoldPlan`.
+/// - [items]: Input `FoldVal` slice.
+/// - [init]: Optional initial accumulator `OptFoldVal`.
+/// - [combine]: Fallible binary combiner.
+///
+/// ## Returns
+/// Final `OptFoldVal` or `FoldExecError`.
+execute_plan(
+  plan: FoldPlan,
+  items: [FoldVal],
+  init: OptFoldVal,
+  combine: (FoldVal, FoldVal) -> FoldVal | #combine(Utf8String),
+) -> OptFoldVal | FoldExecError = tree_exec.execute_plan(plan, items, init, combine);
+
+/// Re-exported wrapper for `opt.fold_plan_f32.fold_f32`.
+///
+/// ## Params
+/// - [plan]: Validated `FoldPlan` targeting `#f32`.
+/// - [values]: Input `f32` slice.
+/// - [init]: Optional initial accumulator `OptF32`.
+///
+/// ## Returns
+/// Final `OptF32` or `FoldPlanError`.
+fold_f32(plan: FoldPlan, values: [f32], init: OptF32) -> OptF32 | FoldPlanError = f32_exec.fold_f32(
+  plan,
+  values,
+  init,
+);
+
+/// Re-exported wrapper for `opt.fold_plan_exec_neumaier.neumaier_f64_tree_new`.
+///
+/// ## Returns
+/// Empty `NeumaierF64Tree`.
+neumaier_f64_tree_new() -> NeumaierF64Tree = neu.neumaier_f64_tree_new();
+
+/// Re-exported wrapper for `opt.fold_plan_exec_neumaier.neumaier_f64_tree_len`.
+///
+/// ## Params
+/// - [tree]: Active `NeumaierF64Tree`.
+///
+/// ## Returns
+/// Number of pushed elements.
+neumaier_f64_tree_len(tree: NeumaierF64Tree) -> int = neu.neumaier_f64_tree_len(tree);
+
+/// Re-exported wrapper for `opt.fold_plan_exec_neumaier.neumaier_f64_tree_is_empty`.
+///
+/// ## Params
+/// - [tree]: Active `NeumaierF64Tree`.
+///
+/// ## Returns
+/// `true` iff empty.
+neumaier_f64_tree_is_empty(tree: NeumaierF64Tree) -> bool = neu.neumaier_f64_tree_is_empty(tree);
+
+/// Re-exported wrapper for `opt.fold_plan_exec_neumaier.neumaier_f64_tree_push`.
+///
+/// ## Params
+/// - [tree]: Current `NeumaierF64Tree`.
+/// - [value]: Next sequence `f64` value.
+///
+/// ## Returns
+/// Updated `NeumaierF64Tree`.
+neumaier_f64_tree_push(tree: NeumaierF64Tree, value: f64) -> NeumaierF64Tree = neu.neumaier_f64_tree_push(
+  tree,
+  value,
+);
+
+/// Re-exported wrapper for `opt.fold_plan_exec_neumaier.neumaier_f64_tree_finish_pair`.
+///
+/// ## Params
+/// - [tree]: Finalized `NeumaierF64Tree`.
+///
+/// ## Returns
+/// Optional unrounded `OptNeumaierPair`.
+neumaier_f64_tree_finish_pair(tree: NeumaierF64Tree) -> OptNeumaierPair = neu.neumaier_f64_tree_finish_pair(
+  tree,
+);
+
+/// Combines active blocks of [tree] right to left and applies final compensation (`NeumaierF64Tree::finish`).
+///
+/// ## Params
+/// - [tree]: Finalized `NeumaierF64Tree`.
+///
+/// ## Returns
+/// Present [OptF64] when non-empty, else absent [OptF64].
+neumaier_f64_tree_finish(tree: NeumaierF64Tree) -> OptF64 {
+  out = neu.neumaier_f64_tree_finish_pair(tree);
+  if out.has_pair then opt_f64_some(neu.finalize_neumaier(out.pair)) else opt_f64_none()
+}
+
+/// Returns the number of trailing zero bits of positive integer [x] (`x > 0`).
+///
+/// ## Params
+/// - [x]: Strictly positive integer bitmask.
+///
+/// ## Returns
+/// Zero-based index of the lowest set bit.
+local trailing_zeros_pos(x: int) -> int = loop {
+  initial cur = x;
+  initial tz = 0;
+  while cur > 0 && bitAnd(cur, 1) == 0;
+  cur' = shr(cur, 1);
+  tz' = tz + 1;
+  tz
+};
+
+/// Canonicalizes any IEEE `f64` `NaN` to canonical quiet `NaN` (`CanonF64::new(v).get()`).
+///
+/// ## Params
+/// - [value]: Input `f64`.
+///
+/// ## Returns
+/// Canonical quiet `NaN` if `f64_is_nan(value)`, otherwise [value].
+local canon_f64(value: f64) -> f64 = if f64_is_nan(value) then f64_from_bits(CANON_F64_NAN_BITS) else value;
+
+/// Creates an empty [CanonicalF64Tree] combining with [op] (`CanonicalF64Tree::new`).
+///
+/// ## Params
+/// - [op]: Binary `f64` combiner function.
+///
+/// ## Returns
+/// Empty [CanonicalF64Tree].
+canonical_f64_tree_new(op: (f64, f64) -> f64) -> CanonicalF64Tree = CanonicalF64Tree(
+  blocks: fill_f64s(64, 0.0),
+  mask: 0,
+  op:,
+);
+
+/// Returns the number of elements pushed into [tree] (`CanonicalF64Tree::len`).
+///
+/// ## Params
+/// - [tree]: Active [CanonicalF64Tree].
+///
+/// ## Returns
+/// Element count stored in `tree.mask`.
+canonical_f64_tree_len(tree: CanonicalF64Tree) -> int = tree.mask;
+
+/// Returns `true` when zero elements have been pushed into [tree] (`CanonicalF64Tree::is_empty`).
+///
+/// ## Params
+/// - [tree]: Active [CanonicalF64Tree].
+///
+/// ## Returns
+/// `true` iff `tree.mask == 0`.
+canonical_f64_tree_is_empty(tree: CanonicalF64Tree) -> bool = tree.mask == 0;
+
+/// Pushes [value] into [tree] in sequence order, merging equal-height blocks (`CanonicalF64Tree::push`).
+///
+/// ## Params
+/// - [tree]: Current [CanonicalF64Tree].
+/// - [value]: Next sequence element.
+///
+/// ## Returns
+/// Updated [CanonicalF64Tree].
+canonical_f64_tree_push(tree: CanonicalF64Tree, value: f64) -> CanonicalF64Tree {
+  combine = tree.op;
+  merged = loop h {
+    initial cur = canon_f64(value);
+    initial m = tree.mask;
+    initial bit = 1;
+    initial final_h = 0;
+    while h < 64 && bitAnd(m, bit) != 0;
+    m' = m - bit;
+    cur' = canon_f64(combine(get_f64(tree.blocks, h, 0.0), cur));
+    bit' = bit * 2;
+    final_h' = h + 1;
+    { cur:, m:, bit:, final_h: }
+  };
+  if merged.final_h < 64 {
+    next_blocks = set_f64(tree.blocks, merged.final_h, merged.cur);
+    tree with { blocks = next_blocks, mask = bitOr(merged.m, merged.bit) }
+  } else { tree with { mask = merged.m } }
+}
+
+/// Combines active blocks of [tree] right to left (`CanonicalF64Tree::finish`).
+///
+/// ## Params
+/// - [tree]: Finalized [CanonicalF64Tree].
+///
+/// ## Returns
+/// Present [OptF64] when non-empty, or absent [OptF64] when empty.
+canonical_f64_tree_finish(tree: CanonicalF64Tree) -> OptF64 = if tree.mask == 0 { opt_f64_none() } else {
+  combine = tree.op;
+  h0 = trailing_zeros_pos(tree.mask);
+  acc0 = get_f64(tree.blocks, h0, 0.0);
+  rem0 = bitAnd(tree.mask, tree.mask - 1);
+  final_acc = loop {
+    initial rem = rem0;
+    initial acc = acc0;
+    while rem != 0;
+    h = trailing_zeros_pos(rem);
+    rem' = bitAnd(rem, rem - 1);
+    acc' = canon_f64(combine(get_f64(tree.blocks, h, 0.0), acc));
+    acc
+  };
+  opt_f64_some(final_acc)
+};
+
+/// IEEE binary64 addition (`f64_add`).
+///
+/// ## Params
+/// - [a]: Left addend.
+/// - [b]: Right addend.
+///
+/// ## Returns
+/// `a + b`.
+f64_add(a: f64, b: f64) -> f64 = a + b;
+
+/// IEEE binary64 multiplication (`f64_mul`).
+///
+/// ## Params
+/// - [a]: Left factor.
+/// - [b]: Right factor.
+///
+/// ## Returns
+/// `a * b`.
+f64_mul(a: f64, b: f64) -> f64 = a * b;
+
+/// IEEE 754-2019 binary64 `minimum`: NaN-propagating with `-0.0 < +0.0` (`f64_min`).
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// IEEE 754-2019 minimum of [a] and [b].
+f64_min(a: f64, b: f64) -> f64 = if f64_is_nan(a) || f64_is_nan(b) {
+  f64_from_bits(CANON_F64_NAN_BITS)
+} else if a < b || a == b && f64_is_sign_neg(a) { a } else { b };
+
+/// IEEE 754-2019 binary64 `maximum`: NaN-propagating with `-0.0 < +0.0` (`f64_max`).
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// IEEE 754-2019 maximum of [a] and [b].
+f64_max(a: f64, b: f64) -> f64 = if f64_is_nan(a) || f64_is_nan(b) {
+  f64_from_bits(CANON_F64_NAN_BITS)
+} else if a > b || a == b && !f64_is_sign_neg(a) { a } else { b };
+
+/// Resolves [op] to its concrete binary `f64` combiner (`f64_op`).
+///
+/// ## Params
+/// - [op]: Requested `MonoidOp`.
+///
+/// ## Returns
+/// [OptF64Op] with `has_op = true` for `#add`, `#mul`, `#min`, `#max`.
+local f64_op(op: MonoidOp) -> OptF64Op = match op {
+  #add -> OptF64Op(has_op: true, op: f64_add),
+  #mul -> OptF64Op(has_op: true, op: f64_mul),
+  #min -> OptF64Op(has_op: true, op: f64_min),
+  #max -> OptF64Op(has_op: true, op: f64_max),
+  _ -> OptF64Op(has_op: false, op: f64_add),
+};
+
+/// Returns the canonical empty-input identity for `f64` combiner [op] (`empty_identity`).
+///
+/// ## Params
+/// - [op]: Active `MonoidOp`.
+///
+/// ## Returns
+/// `-0.0` for `#add`, `1.0` for `#mul`, absent [OptF64] otherwise.
+local empty_identity(op: MonoidOp) -> OptF64 = match op {
+  #add -> opt_f64_some(-0.0),
+  #mul -> opt_f64_some(1.0),
+  _ -> opt_f64_none(),
+};
+
+/// Executes a compensated `#add` `f64` fold using `NeumaierF64Tree`.
+///
+/// ## Params
+/// - [values]: Input `f64` array.
+/// - [init]: Optional initial accumulator [OptF64].
+///
+/// ## Returns
+/// Present [OptF64] result.
+local exec_f64_compensated(values: [f64], init: OptF64) -> OptF64 {
+  tree = loop i {
+    initial t = neu.neumaier_f64_tree_new();
+    while i < values.len;
+    t' = neu.neumaier_f64_tree_push(t, get_f64(values, i, 0.0));
+    t
+  };
+  fp = neu.neumaier_f64_tree_finish_pair(tree);
+  if init.has_val && fp.has_pair {
+    init_pair = NeumaierPair(sum: canon_f64(init.val), comp: 0.0);
+    opt_f64_some(neu.finalize_neumaier(neu.neumaier_combine(init_pair, fp.pair)))
+  } else if init.has_val { opt_f64_some(canon_f64(init.val)) } else if fp.has_pair {
+    opt_f64_some(neu.finalize_neumaier(fp.pair))
+  } else { opt_f64_some(-0.0) }
+}
+
+/// Executes an `f64` `FoldPlan` bit-identically to the kernel and runtime reducers (`fold_f64`).
+///
+/// ## Params
+/// - [plan]: Validated `FoldPlan` targeting `#f64`.
+/// - [values]: Input `f64` slice.
+/// - [init]: Optional initial accumulator [OptF64].
+///
+/// ## Returns
+/// Final [OptF64] or `FoldPlanError`.
+fold_f64(plan: FoldPlan, values: [f64], init: OptF64) -> OptF64 | FoldPlanError {
+  spec = plan.spec;
+  if spec.carrier != #f64 { #carrierMismatch(#f64, spec.carrier) } else {
+    resolved = f64_op(spec.op);
+    if !resolved.has_op { #unsupportedCombiner(spec.op, spec.carrier) } else {
+      combine = resolved.op;
+      match plan.policy {
+        #leftToRight -> {
+          seed = if init.has_val then opt_f64_some(canon_f64(init.val)) else opt_f64_none();
+          acc = loop i {
+            initial cur = seed;
+            while i < values.len;
+            x = get_f64(values, i, 0.0);
+            cur' = if cur.has_val { opt_f64_some(canon_f64(combine(cur.val, x))) } else {
+              opt_f64_some(canon_f64(x))
+            };
+            cur
+          };
+          if acc.has_val then acc else empty_identity(spec.op)
+        },
+        #exactAccumulator -> if spec.op != #add {
+          #policyRejected(
+            plan.policy,
+            spec.op,
+            spec.carrier,
+            "compensated and exact accumulation apply only to f64 addition",
+          )
+        } else {
+          acc0 = if init.has_val { exact_f64_push(exact_f64_identity(), init.val) } else {
+            exact_f64_identity()
+          };
+          acc = loop i {
+            initial a = acc0;
+            while i < values.len;
+            a' = exact_f64_push(a, get_f64(values, i, 0.0));
+            a
+          };
+          opt_f64_some(exact_f64_to_f64(acc))
+        },
+        #compensatedFloat -> if spec.op != #add {
+          #policyRejected(
+            plan.policy,
+            spec.op,
+            spec.carrier,
+            "compensated and exact accumulation apply only to f64 addition",
+          )
+        } else { exec_f64_compensated(values, init) },
+        _ -> {
+          tree = loop i {
+            initial t = canonical_f64_tree_new(combine);
+            while i < values.len;
+            t' = canonical_f64_tree_push(t, get_f64(values, i, 0.0));
+            t
+          };
+          reduced = canonical_f64_tree_finish(tree);
+          if init.has_val && reduced.has_val {
+            opt_f64_some(canon_f64(combine(canon_f64(init.val), reduced.val)))
+          } else if init.has_val { opt_f64_some(canon_f64(init.val)) } else if reduced.has_val {
+            reduced
+          } else { empty_identity(spec.op) }
+        },
+      }
+    }
+  }
+}

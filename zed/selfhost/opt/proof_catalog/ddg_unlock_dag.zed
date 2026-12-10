@@ -1,0 +1,333 @@
+//! Iterative $O(V + E)$ Tarjan SCC cycle detection and witness validators for `ddg_unlock`.
+//!
+//! Mirrors: crates/zed-opt/src/proof_catalog/ddg_unlock.rs (`is_theta_grounded_value`,
+//! `verify_hyperplane_witness`, `validate_disjoint_witness`, and `check_ddg_rank_dag`) directly over live
+//! `ds.graph`, `ds.scc`, `zir.ir`, `zir.ddg_rank`, and `verify.trace_order_types`.
+//!
+//! Invariants: duplicate rank values and duplicate hyperplane schedules are rejected before any source edge
+//! is read; self-loops and unranked sources are rejected in index order before the Tarjan SCC cycle check;
+//! cycle reporting delegates directly to live `tarjan_scc`; hyperplane dot products are exact and rejected
+//! outside the signed 128-bit range. Complexity: $O(V + E)$ for graph construction, Tarjan SCC, and
+//! version-monotonicity verification; $O(d \cdot k)$ per hyperplane witness with $d$ dimensions and $k$
+//! dependence vectors.
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{NodeId, node_id};
+
+import ds.scc.{tarjan_scc};
+
+import opt.proof_catalog.ddg_unlock_types.{DdgUnlockError};
+
+import verify.trace_order_types.{DisjointWriteWitness, HyperplaneWitness};
+
+import zir.arr.{get_int};
+
+import zir.ddg_rank.{ValueDdgRank, VersionRank, version_rank_strictly_precedes};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{id_span_empty};
+
+/// Returns a zeroed default `ValueDdgRank`.
+local ddg_rank_empty() -> ValueDdgRank = ValueDdgRank(
+  value: 0,
+  source: #none,
+  edge_rank: #tier1Static,
+  version_rank: VersionRank(epoch: 0, step: 0),
+);
+
+/// Returns a default `ValueDef` for typed array-indexing fallbacks.
+local vdef_empty() -> ValueDef = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+
+/// Returns a default `Node` for typed array-indexing fallbacks.
+local node_empty() -> Node = Node(
+  region: -1,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Returns a default `Region` for typed array-indexing fallbacks.
+local region_empty() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Returns `true` iff SSA value [value] in [module] is structurally grounded in a `Theta` loop.
+///
+/// Mirrors `is_theta_grounded_value` in `crates/zed-opt/src/proof_catalog/ddg_unlock.rs`.
+///
+/// ## Params
+/// - [module]: enclosing `ZirModule`.
+/// - [value]: candidate `ValueId`.
+///
+/// ## Returns
+/// `true` iff [value] is produced by a `Theta` node or a non-trivial node inside a `ThetaBody`.
+is_theta_grounded_value(module: ZirModule, value: ValueId) -> bool {
+  if value < 0 || value >= module.values.len { false } else {
+    vdef = module.values[value] else #outOfBounds -> vdef_empty();
+    match vdef.origin {
+      #regionParam(_, _) -> false,
+      #nodeOutput(nid, _) -> if nid < 0 || nid >= module.nodes.len { false } else {
+        nd = module.nodes[nid] else #outOfBounds -> node_empty();
+        match nd.kind {
+          #constVal(_) -> false,
+          #loadParam(_) -> false,
+          #returnNode -> false,
+          #theta(_) -> true,
+          _ -> if vdef.region < 0 || vdef.region >= module.regions.len { false } else {
+            reg = module.regions[vdef.region] else #outOfBounds -> region_empty();
+            match reg.kind { #thetaBody -> true, _ -> false }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Result of [verify_hyperplane_witness].
+///
+/// ## Variants
+/// - [#ok]: Verified minimum exact dot product $\min_k (n \cdot d_k) \ge 1$.
+/// - [#err]: Fail-closed `DdgUnlockError`.
+type HyperplaneCheckRes = #ok(int) | #err(DdgUnlockError);
+
+/// Result of [validate_disjoint_witness] or unit DAG checks.
+///
+/// ## Variants
+/// - [#ok]: Check succeeded.
+/// - [#err]: Fail-closed `DdgUnlockError`.
+type DdgUnitRes = #ok | #err(DdgUnlockError);
+
+/// Result of [check_ddg_rank_dag].
+///
+/// ## Variants
+/// - [#ok]: Active `schedule_id -> target_value` map for `#tier3Hyperplane` entries.
+/// - [#err]: Fail-closed `DdgUnlockError`.
+type DdgDagCheckRes = #ok(Map(int, int)) | #err(DdgUnlockError);
+
+/// Evaluates `normal . dep` across all dependence vectors in [w], enforcing `>= 1` and `i128` range.
+local check_hyperplane_dots(w: HyperplaneWitness) -> HyperplaneCheckRes {
+  i128_max = shl(1, 127) - 1;
+  i128_min = 0 - shl(1, 127);
+  d = w.normal.len;
+  scan = loop k {
+    initial .ok = true;
+    initial .min_dot = i128_max;
+    initial .reason = "";
+    while k < w.deps.len && ok;
+    dep: [int] = w.deps[k] else #outOfBounds -> [];
+    if dep.len != d {
+      ok' = false;
+      reason' = "dependence vector dimension mismatch";
+    } else {
+      dp = loop j {
+        initial .sum = 0;
+        initial .ovf = false;
+        while j < d && !ovf;
+        nxt = sum + get_int(w.normal, j, 0) * get_int(dep, j, 0);
+        if nxt > i128_max || nxt < i128_min {
+          ovf' = true;
+        } else {
+          sum' = nxt;
+        };
+      };
+      if dp.ovf {
+        ok' = false;
+        reason' = "hyperplane dot product overflow";
+      } else if dp.sum < 1 {
+        ok' = false;
+        reason' = "normal dot dependence < 1 violates wavefront monotonicity";
+      } else if dp.sum < min_dot {
+        min_dot' = dp.sum;
+      };
+    };
+  };
+  if scan.ok { #ok(scan.min_dot) } else { #err(#invalidHyperplaneSchedule(w.schedule_id, scan.reason)) }
+}
+
+/// Verifies one `HyperplaneWitness` [w] against [module] using exact `i128`-checked dot products.
+///
+/// Mirrors `verify_hyperplane_witness` in `crates/zed-opt/src/proof_catalog/ddg_unlock.rs`.
+///
+/// ## Params
+/// - [module]: enclosing `ZirModule`.
+/// - [w]: candidate `HyperplaneWitness`.
+///
+/// ## Returns
+/// [HyperplaneCheckRes] carrying `min_dot >= 1` or exact rejection reason.
+verify_hyperplane_witness(module: ZirModule, w: HyperplaneWitness) -> HyperplaneCheckRes {
+  if w.target_value < 0 || w.target_value >= module.values.len {
+    #err(#invalidHyperplaneSchedule(w.schedule_id, "target value out of bounds"))
+  } else {
+    vdef = module.values[w.target_value] else #outOfBounds -> vdef_empty();
+    if vdef.region != w.region {
+      #err(#invalidHyperplaneSchedule(w.schedule_id, "target value region mismatch"))
+    } else if !is_theta_grounded_value(module, w.target_value) {
+      #err(
+        #invalidHyperplaneSchedule(w.schedule_id, "hyperplane target value is not produced by a Theta loop"),
+      )
+    } else if w.normal.len == 0 {
+      #err(#invalidHyperplaneSchedule(w.schedule_id, "empty wavefront normal vector"))
+    } else if w.deps.len == 0 {
+      #err(#invalidHyperplaneSchedule(w.schedule_id, "empty dependence vector list"))
+    } else { check_hyperplane_dots(w) }
+  }
+}
+
+/// Validates a `DisjointWriteWitness` [w] against [module].
+///
+/// Mirrors `validate_disjoint_witness` in `crates/zed-opt/src/proof_catalog/ddg_unlock.rs`.
+///
+/// ## Params
+/// - [module]: enclosing `ZirModule`.
+/// - [w]: candidate `DisjointWriteWitness`.
+///
+/// ## Returns
+/// [DdgUnitRes] (`#ok` on success or `#err` on violation).
+validate_disjoint_witness(module: ZirModule, w: DisjointWriteWitness) -> DdgUnitRes {
+  if w.target_value < 0 || w.target_value >= module.values.len {
+    #err(#invalidDisjointWriteWitness(w.witness_id, "target value out of bounds"))
+  } else {
+    vdef = module.values[w.target_value] else #outOfBounds -> vdef_empty();
+    if vdef.region != w.region {
+      #err(#invalidDisjointWriteWitness(w.witness_id, "target value region mismatch"))
+    } else if !is_theta_grounded_value(module, w.target_value) {
+      #err(
+        #invalidDisjointWriteWitness(
+          w.witness_id,
+          "disjoint write target value is not produced by a Theta loop",
+        ),
+      )
+    } else if w.partition_keys.len < 2 {
+      #err(#invalidDisjointWriteWitness(w.witness_id, "requires at least 2 partition keys"))
+    } else {
+      // Confirm partition keys are strictly ascending.
+      is_asc = loop i {
+        initial .ok = true;
+        while i + 1 < w.partition_keys.len && ok;
+        a = get_int(w.partition_keys, i, 0);
+        b = get_int(w.partition_keys, i + 1, 0);
+        if a >= b {
+          ok' = false;
+        };
+      }.ok;
+      if is_asc { #ok } else {
+        #err(#invalidDisjointWriteWitness(w.witness_id, "partition keys must be strictly ascending"))
+      }
+    }
+  }
+}
+
+/// Returns the smallest `ValueId` among vertices of Tarjan SCC component [comp].
+local min_scc_sample_value(ranks: [ValueDdgRank], comp: [NodeId]) -> ValueId {
+  loop j {
+    initial .has_min = false;
+    initial .best = 0;
+    while j < comp.len;
+    u = comp[j] else #outOfBounds -> node_id(0);
+    rv = (ranks[u.raw] else #outOfBounds -> ddg_rank_empty()).value;
+    if !has_min || rv < best {
+      has_min' = true;
+      best' = rv;
+    };
+  }.best
+}
+
+/// Builds the rank dependency graph over [ranks] and runs live `tarjan_scc` to reject any cycle.
+local check_ddg_scc_acyclic(ranks: [ValueDdgRank], val_to_idx: Map(int, int)) -> DdgUnitRes {
+  n = ranks.len;
+  edge_pass = loop i {
+    initial .gb = digraph_builder_with_nodes(n);
+    initial .err: DdgUnitRes = #ok;
+    while i < n && match err { #ok -> true, #err(_) -> false };
+    r = ranks[i] else #outOfBounds -> ddg_rank_empty();
+    (gb1, e1) = match r.source {
+      #none -> (gb, err),
+      #some(src) -> if src == r.value {
+        (gb, #err(#ddgRankCycleDetected(1, r.value)))
+      } else if !val_to_idx.contains(src) { (gb, #err(#unrankedDdgSource(r.value, src))) } else {
+        src_idx = val_to_idx.get(src) else #notFound -> 0;
+        (digraph_builder_add_edge(gb, node_id(src_idx), node_id(i)), err)
+      },
+    };
+    gb' = gb1;
+    err' = e1;
+  };
+  match edge_pass.err {
+    #err(e) -> #err(e),
+    #ok -> {
+      scc = tarjan_scc(digraph_builder_build(edge_pass.gb));
+      loop ci {
+        initial .res: DdgUnitRes = #ok;
+        while ci < scc.components.len && match res { #ok -> true, #err(_) -> false };
+        comp: [NodeId] = scc.components[ci] else #outOfBounds -> [];
+        if comp.len > 1 {
+          res' = #err(#ddgRankCycleDetected(comp.len, min_scc_sample_value(ranks, comp)));
+        };
+      }.res
+    },
+  }
+}
+
+/// Checks strict lexicographic `VersionRank` monotonicity along every ranked source edge.
+local check_ddg_version_monotonicity(ranks: [ValueDdgRank], val_to_idx: Map(int, int)) -> DdgUnitRes {
+  loop i {
+    initial .res: DdgUnitRes = #ok;
+    while i < ranks.len && match res { #ok -> true, #err(_) -> false };
+    r = ranks[i] else #outOfBounds -> ddg_rank_empty();
+    res' = match r.source {
+      #none -> res,
+      #some(src) -> if val_to_idx.contains(src) {
+        si = val_to_idx.get(src) else #notFound -> 0;
+        rs = ranks[si] else #outOfBounds -> ddg_rank_empty();
+        if !version_rank_strictly_precedes(rs.version_rank, r.version_rank) {
+          #err(#nonMonotoneVersionRank(r.value, src))
+        } else { res }
+      } else { res },
+    };
+  }.res
+}
+
+/// Checks DDG rank uniqueness, source existence, cycle freedom, and strict `VersionRank` monotonicity.
+///
+/// Mirrors `check_ddg_rank_dag` in `crates/zed-opt/src/proof_catalog/ddg_unlock.rs`.
+///
+/// ## Params
+/// - [module]: live `ZirModule` carrying `module.ddg_ranks`.
+///
+/// ## Returns
+/// [DdgDagCheckRes] with active hyperplane schedule map or fail-closed error.
+check_ddg_rank_dag(module: ZirModule) -> DdgDagCheckRes {
+  ranks = module.ddg_ranks;
+  idx_pass = loop i {
+    initial .vmap: Map(int, int) = Map();
+    initial .hmap: Map(int, int) = Map();
+    initial .err: DdgUnitRes = #ok;
+    while i < ranks.len && match err { #ok -> true, #err(_) -> false };
+    r = ranks[i] else #outOfBounds -> ddg_rank_empty();
+    if vmap.contains(r.value) {
+      err' = #err(#duplicateDdgRankValue(r.value));
+    } else {
+      vmap' = vmap.set(r.value, i);
+      (h1, e1) = match r.edge_rank {
+        #tier3Hyperplane(schedule_id) -> if hmap.contains(schedule_id) {
+          (hmap, #err(#duplicateHyperplaneSchedule(schedule_id)))
+        } else { (hmap.set(schedule_id, r.value), err) },
+        _ -> (hmap, err),
+      };
+      hmap' = h1;
+      err' = e1;
+    };
+  };
+  match idx_pass.err {
+    #err(e) -> #err(e),
+    #ok -> match check_ddg_scc_acyclic(ranks, idx_pass.vmap) {
+      #err(e) -> #err(e),
+      #ok -> match check_ddg_version_monotonicity(ranks, idx_pass.vmap) {
+        #err(e) -> #err(e),
+        #ok -> #ok(idx_pass.hmap),
+      },
+    },
+  }
+}

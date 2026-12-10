@@ -1,0 +1,292 @@
+//! Core CLI AST types (`Cli`, `Command`, `ToolingCommand`, `BuildCliArgs`) and subcommand lookup enum.
+//!
+//! Mirrors: crates/zedc/src/lib.rs (`Cli`, `Command`, `BuildCliArgs`, `ToolingCommand`, `syntax_mode_flag`).
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import zedc.abi_and_proof.{AbiArgs, ProofArgs};
+
+import zedc.agent_commands.{DevArgs, EditArgs, QueryArgs, SkillsArgs, ViewArgs};
+
+import zedc.commands.{CliDiagFormat, CliOptLevel, CliOutputMode};
+
+import zedc.cover_and_ports.{CoverArgs, PortsArgs};
+
+import zedc.diff_commands.{DiffArgs};
+
+import zedc.doc_commands.{DocArgs};
+
+import zedc.gpu_commands.{DeviceArgs};
+
+import zedc.info_and_test.{InfoArgs, TestArgs};
+
+import zedc.inspect_commands.{ExplainArgs, InspectArgs, MemArgs, SizeArgs, TargetsArgs};
+
+import zedc.lsp_commands.{LspArgs};
+
+import zedc.merge_driver.{MergeDriverArgs};
+
+import zedc.protocol_commands.{KernelArgs, McpArgs};
+
+import zedc.rewrite_commands.{RewriteArgs};
+
+/// Closed 29-variant tag for `O(1)` zero-allocation `zedc` subcommand lookup.
+type SubcommandKind = #cmdRun
+  | #cmdBuild
+  | #cmdCheck
+  | #cmdPin
+  | #cmdFmt
+  | #cmdTest
+  | #cmdReplay
+  | #cmdSkills
+  | #cmdView
+  | #cmdQuery
+  | #cmdEdit
+  | #cmdDev
+  | #cmdMem
+  | #cmdSize
+  | #cmdTargets
+  | #cmdExplain
+  | #cmdInspect
+  | #cmdRewrite
+  | #cmdDoc
+  | #cmdDiff
+  | #cmdMcp
+  | #cmdLsp
+  | #cmdMergeDriver
+  | #cmdProof
+  | #cmdAbi
+  | #cmdCover
+  | #cmdPorts
+  | #cmdKernel
+  | #cmdInfo
+  | #cmdRepl;
+
+/// Payload of `Command::Run`.
+///
+/// ## Fields
+/// - [file]: Entry `.zed` file path.
+/// - [stack_limit]: Maximum recursion depth.
+/// - [replay_record]: Optional replay recording file path.
+/// - [opt]: CLI optimization tier.
+/// - [no_proof_opts]: Disable proof-driven optimizations.
+/// - [verify_pins]: Audit `@hash` pins and `zed.pins`.
+/// - [remarks]: Optional remarks filter string.
+/// - [deny_warnings]: Fail on compiler warnings.
+/// - [dot_assign]: Parse using `#dotAssign`.
+/// - [interp]: Execute via kernel interpreter.
+/// - [diff_interp]: Run 4-way differential verification.
+/// - [debug_nan_origin]: Emit debug NaN provenance tracing.
+/// - [args]: Trailing program arguments after `--`.
+struct RunCliArgs {
+  file: Utf8String,
+  stack_limit: int,
+  replay_record: Utf8String | #none,
+  opt: CliOptLevel,
+  no_proof_opts: bool,
+  verify_pins: bool,
+  remarks: Utf8String | #none,
+  deny_warnings: bool,
+  dot_assign: bool,
+  interp: bool,
+  diff_interp: bool,
+  debug_nan_origin: bool,
+  args: [Utf8String],
+}
+
+/// Payload of `Command::Build`.
+///
+/// Mirrors `BuildCliArgs`.
+///
+/// ## Fields
+/// - [file]: Entry `.zed` file path.
+/// - [output]: Destination executable/library path.
+/// - [strip]: Strip ELF symbols.
+/// - [no_dwarf]: Omit DWARF 5 sections.
+/// - [opt]: CLI optimization tier.
+/// - [stack_limit]: Maximum recursion depth.
+/// - [output_mode]: Executable output presentation mode.
+/// - [target]: Optional target slug (`--target`).
+/// - [backend]: Optional backend slug (`--backend`).
+/// - [json]: Emit JSON diagnostics/output.
+/// - [verify_pins]: Audit pins before building.
+/// - [remarks]: Optional remarks filter.
+/// - [deny_warnings]: Fail on compiler warnings.
+/// - [cpu_tiers]: Optional multi-tier CPU spec.
+/// - [dot_assign]: Parse using `#dotAssign`.
+/// - [c_library]: Build a C library artifact.
+/// - [debug]: Build in `--debug` mode.
+/// - [debug_info]: Emit DWARF 5 debug info on optimized builds.
+/// - [strict]: Enforce strict build tier.
+struct BuildCliArgs {
+  file: Utf8String,
+  output: Utf8String,
+  strip: bool,
+  no_dwarf: bool,
+  opt: CliOptLevel,
+  stack_limit: int,
+  output_mode: CliOutputMode,
+  target: Utf8String | #none,
+  backend: Utf8String | #none,
+  json: bool,
+  verify_pins: bool,
+  remarks: Utf8String | #none,
+  deny_warnings: bool,
+  cpu_tiers: Utf8String | #none,
+  dot_assign: bool,
+  c_library: bool,
+  debug: bool,
+  debug_info: bool,
+  strict: bool,
+}
+
+/// Payload of `Command::Check`.
+///
+/// ## Fields
+/// - [file]: Entry `.zed` file path.
+/// - [format]: Diagnostic format (`plain`, `ansi`, `json`).
+/// - [json]: Emit JSON diagnostics.
+/// - [fix_plan]: Emit verified repair plan.
+/// - [max_safety]: Optional safety ceiling for `--fix-plan`.
+/// - [verify_pins]: Audit pins.
+/// - [opt]: Optimization tier.
+/// - [remarks]: Optional remarks filter.
+/// - [deny_warnings]: Fail on compiler warnings.
+/// - [dot_assign]: Parse using `#dotAssign`.
+struct CheckCliArgs {
+  file: Utf8String,
+  format: CliDiagFormat,
+  json: bool,
+  fix_plan: bool,
+  max_safety: Utf8String | #none,
+  verify_pins: bool,
+  opt: CliOptLevel,
+  remarks: Utf8String | #none,
+  deny_warnings: bool,
+  dot_assign: bool,
+}
+
+/// Payload of `Command::Pin`.
+///
+/// ## Fields
+/// - [path]: Package or `.zed` path.
+/// - [check]: Verify existing pins without modifying files.
+/// - [repin]: Force recomputation of all pins.
+struct PinCliArgs { path: Utf8String, check: bool, repin: bool }
+
+/// Payload of `Command::Fmt`.
+///
+/// ## Fields
+/// - [file]: Target `.zed` file or directory.
+/// - [check]: Exit non-zero on drift without modifying disk.
+struct FmtCliArgs { file: Utf8String, check: bool }
+
+/// Payload of `Command::Replay`.
+///
+/// ## Fields
+/// - [file]: Entry `.zed` file.
+/// - [log]: Path to recorded `ZEDRLOG2` log.
+/// - [stack_limit]: Maximum recursion depth.
+struct ReplayCliArgs { file: Utf8String, log: Utf8String, stack_limit: int }
+
+/// Extended analysis, docs, diff, ABI, proof, merge, protocol, and info subcommands.
+///
+/// Mirrors `ToolingCommand`.
+type ToolingCommand = #toolDoc(DocArgs)
+  | #toolDiff(DiffArgs)
+  | #toolMcp(McpArgs)
+  | #toolLsp(LspArgs)
+  | #toolMergeDriver(MergeDriverArgs)
+  | #toolProof(ProofArgs)
+  | #toolAbi(AbiArgs)
+  | #toolCover(CoverArgs)
+  | #toolPorts(PortsArgs)
+  | #toolKernel(KernelArgs)
+  | #toolInfo(InfoArgs);
+
+/// Top-level `zedc` subcommand union.
+///
+/// Mirrors `Command`.
+type Command = #run(RunCliArgs)
+  | #build(BuildCliArgs)
+  | #check(CheckCliArgs)
+  | #pin(PinCliArgs)
+  | #fmt(FmtCliArgs)
+  | #testCmd(TestArgs)
+  | #replay(ReplayCliArgs)
+  | #skills(SkillsArgs)
+  | #view(ViewArgs)
+  | #query(QueryArgs)
+  | #edit(EditArgs)
+  | #dev(DevArgs)
+  | #mem(MemArgs)
+  | #size(SizeArgs)
+  | #targets(TargetsArgs)
+  | #explain(ExplainArgs)
+  | #inspect(InspectArgs)
+  | #rewrite(RewriteArgs)
+  | #tooling(ToolingCommand);
+
+/// Top-level parsed `zedc` CLI invocation.
+///
+/// Mirrors `Cli`.
+///
+/// ## Fields
+/// - [target]: Optional global `--target`.
+/// - [device]: Global device/backend flags.
+/// - [wasi]: Global `--wasi` flag.
+/// - [standalone]: Global `--standalone` flag.
+/// - [command]: Selected [Command].
+struct Cli { target: Utf8String | #none, device: DeviceArgs, wasi: bool, standalone: bool, command: Command }
+
+/// Converts a `--dot-assign` boolean flag into [SyntaxMode].
+///
+/// Mirrors `syntax_mode_flag`.
+///
+/// ## Params
+/// - [dot_assign]: `true` for `#dotAssign`, `false` for `#legacy`.
+///
+/// ## Returns
+/// Corresponding [SyntaxMode].
+syntax_mode_flag(dot_assign: bool) -> SyntaxMode = if dot_assign then #dotAssign else #legacy;
+
+/// Resolves a CLI subcommand name to its [SubcommandKind] in `O(1)` time with zero heap allocation.
+///
+/// ## Params
+/// - [name]: Subcommand token (e.g. `"check"`, `"merge-driver"`, `"lsp"`).
+///
+/// ## Returns
+/// Matching [SubcommandKind], or `#none` when unrecognized.
+lookup_subcommand_kind(name: Utf8String) -> SubcommandKind | #none = match name {
+  "run" -> #cmdRun,
+  "build" -> #cmdBuild,
+  "check" -> #cmdCheck,
+  "pin" -> #cmdPin,
+  "fmt" -> #cmdFmt,
+  "test" -> #cmdTest,
+  "replay" -> #cmdReplay,
+  "skills" -> #cmdSkills,
+  "view" -> #cmdView,
+  "query" -> #cmdQuery,
+  "edit" -> #cmdEdit,
+  "dev" -> #cmdDev,
+  "mem" -> #cmdMem,
+  "size" -> #cmdSize,
+  "targets" -> #cmdTargets,
+  "explain" -> #cmdExplain,
+  "inspect" -> #cmdInspect,
+  "rewrite" -> #cmdRewrite,
+  "doc" -> #cmdDoc,
+  "diff" -> #cmdDiff,
+  "mcp" -> #cmdMcp,
+  "lsp" -> #cmdLsp,
+  "merge-driver" -> #cmdMergeDriver,
+  "proof" -> #cmdProof,
+  "abi" -> #cmdAbi,
+  "cover" -> #cmdCover,
+  "ports" -> #cmdPorts,
+  "kernel" -> #cmdKernel,
+  "info" -> #cmdInfo,
+  "repl" -> #cmdRepl,
+  _ -> #none,
+};

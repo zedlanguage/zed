@@ -1,0 +1,406 @@
+//! Strictly iterative AST-to-linear-inequality lowering for Layer-4 Farkas and Omega/Presburger discharge.
+//!
+//! Mirrors: crates/zed-driver/src/proof_discharge/linear_ast.rs over live `verify.linear`.
+
+import resolve.deps.sort.{sort_dedup_ints};
+
+import verify.linear.{LinearIneq, LinearTerm};
+
+import zir.arr.{get_int};
+
+/// Binary operator subset admitted by the tractable linear integer fragment.
+///
+/// ## Variants
+/// - [#laAdd]: Integer addition `+`.
+/// - [#laSub]: Integer subtraction `-`.
+/// - [#laMul]: Linear scaling `*` (at least one operand constant).
+/// - [#laLe]: `<=`.
+/// - [#laLt]: `<`.
+/// - [#laGe]: `>=`.
+/// - [#laGt]: `>`.
+/// - [#laEq]: `==`.
+/// - [#laNe]: `!=`.
+/// - [#laAnd]: Conjunction `&&`.
+/// - [#laOr]: Disjunction `||`.
+type LinAstOp = #laAdd | #laSub | #laMul | #laLe | #laLt | #laGe | #laGt | #laEq | #laNe | #laAnd | #laOr;
+
+/// Flat arena expression node for iterative linear AST lowering.
+///
+/// ## Variants
+/// - [#leInt(int)]: Integer constant literal.
+/// - [#leBool(bool)]: Boolean literal.
+/// - [#leVar(int)]: Symbol ID reference.
+/// - [#leNeg(int)]: Unary negation `-operand`.
+/// - [#leNot(int)]: Boolean negation `!operand`.
+/// - [#leBin(LinAstOp, int, int)]: Binary expression `(op, lhs_id, rhs_id)`.
+type LinAstNode = #leInt(int)
+  | #leBool(bool)
+  | #leVar(int)
+  | #leNeg(int)
+  | #leNot(int)
+  | #leBin(LinAstOp, int, int);
+
+/// Flat arena storing [LinAstNode]s addressed by integer node ID.
+///
+/// ## Fields
+/// - [nodes]: Contiguous expression node table.
+struct LinAstArena { nodes: [LinAstNode] }
+
+/// Creates an empty [LinAstArena].
+///
+/// ## Returns
+/// Empty [LinAstArena].
+lin_ast_arena_new() -> LinAstArena = LinAstArena(nodes: []);
+
+/// Appends [node] to [arena] and returns `(updated_arena, node_id)`.
+///
+/// ## Params
+/// - [arena]: Active arena.
+/// - [node]: Expression node.
+///
+/// ## Returns
+/// `(LinAstArena, int)`.
+lin_ast_alloc(arena: LinAstArena, node: LinAstNode) -> (LinAstArena, int) {
+  id = arena.nodes.len;
+  (LinAstArena(nodes: arena.nodes.push(node)), id)
+}
+
+/// Canonical sparse affine form `sum(c_i * x_i) + constant` (`LinForm`).
+///
+/// ## Fields
+/// - [coeffs]: Map `var_idx -> nonzero_coeff`.
+/// - [constant]: Constant affine term.
+struct LinForm { coeffs: Map(int, int), constant: int }
+
+/// Constructs a constant [LinForm] equal to [c].
+///
+/// ## Params
+/// - [c]: Constant integer.
+///
+/// ## Returns
+/// Constant [LinForm].
+lin_form_constant(c: int) -> LinForm = LinForm(coeffs: Map(), constant: c);
+
+/// Constructs a unit-variable [LinForm] equal to `1 * x[idx]`.
+///
+/// ## Params
+/// - [idx]: Variable index.
+///
+/// ## Returns
+/// Variable [LinForm].
+lin_form_var(idx: int) -> LinForm = LinForm(coeffs: Map().set(idx, 1), constant: 0);
+
+/// Negates [f] (`-f`).
+///
+/// ## Params
+/// - [f]: Input [LinForm].
+///
+/// ## Returns
+/// Negated [LinForm].
+lin_form_neg(f: LinForm) -> LinForm {
+  ks = f.coeffs.keys();
+  nc = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < ks.len;
+    v = get_int(ks, i, 0);
+    c = f.coeffs.get(v) else #notFound -> 0;
+    m' = m.set(v, -c);
+  }.m;
+  LinForm(coeffs: nc, constant: -f.constant)
+}
+
+/// Scales [f] by integer [factor].
+///
+/// ## Params
+/// - [f]: Input [LinForm].
+/// - [factor]: Integer multiplier.
+///
+/// ## Returns
+/// Scaled [LinForm].
+lin_form_scale(f: LinForm, factor: int) -> LinForm = if factor == 0 { lin_form_constant(0) } else {
+  ks = f.coeffs.keys();
+  nc = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < ks.len;
+    v = get_int(ks, i, 0);
+    c = f.coeffs.get(v) else #notFound -> 0;
+    m' = m.set(v, c * factor);
+  }.m;
+  LinForm(coeffs: nc, constant: f.constant * factor)
+};
+
+/// Adds two [LinForm] values (`a + b`), pruning exact zero coefficients.
+///
+/// ## Params
+/// - [a]: Left affine form.
+/// - [b]: Right affine form.
+///
+/// ## Returns
+/// Sum [LinForm].
+lin_form_add(a: LinForm, b: LinForm) -> LinForm {
+  bks = b.coeffs.keys();
+  nc = loop i {
+    initial .m = a.coeffs;
+    while i < bks.len;
+    v = get_int(bks, i, 0);
+    bc = b.coeffs.get(v) else #notFound -> 0;
+    prev = m.get(v) else #notFound -> 0;
+    sum = prev + bc;
+    m' = if sum == 0 then m.remove(v) else m.set(v, sum);
+  }.m;
+  LinForm(coeffs: nc, constant: a.constant + b.constant)
+}
+
+/// Converts `f <= 0` (`sum c_i * x_i <= -constant`) into a canonical sorted [LinearIneq].
+///
+/// ## Params
+/// - [f]: Sparse affine form.
+///
+/// ## Returns
+/// Canonical [LinearIneq] with strictly ascending variable indices.
+lin_form_into_le_zero(f: LinForm) -> LinearIneq {
+  ks = sort_dedup_ints(f.coeffs.keys());
+  terms = loop i {
+    initial .out: [LinearTerm] = [];
+    while i < ks.len;
+    v = get_int(ks, i, 0);
+    c = f.coeffs.get(v) else #notFound -> 0;
+    out' = if c != 0 then out.push(LinearTerm(var: v, coeff: c)) else out;
+  }.out;
+  LinearIneq(terms:, bound: -f.constant)
+}
+
+/// Converts `f < 0` (`sum c_i * x_i <= -constant - 1`) into a canonical sorted [LinearIneq].
+///
+/// ## Params
+/// - [f]: Sparse affine form.
+///
+/// ## Returns
+/// Canonical strict integer [LinearIneq].
+lin_form_into_lt_zero(f: LinForm) -> LinearIneq {
+  row = lin_form_into_le_zero(f);
+  row with { bound = row.bound - 1 }
+}
+
+/// Iterative lowering step for [ast_to_lin_form].
+local type LinStep = #lsVisit(int) | #lsNeg | #lsBin(LinAstOp);
+
+/// Iteratively translates linear integer expression [root] in [arena] to `#some((LinForm, used_var))`.
+///
+/// ## Params
+/// - [arena]: Expression arena.
+/// - [root]: Root node ID.
+/// - [var_idx]: Map `sym_id -> variable_index`.
+///
+/// ## Returns
+/// `#some((LinForm, bool))` or `#none` when non-linear or unsupported.
+ast_to_lin_form(arena: LinAstArena, root: int, var_idx: Map(int, int)) -> #none | #some((LinForm, bool)) {
+  st = loop {
+    initial work: [LinStep] = [#lsVisit(root)];
+    initial .vals: [LinForm] = [];
+    initial .used_var = false;
+    initial .ok = true;
+    while work.len > 0 && ok;
+    empty_w: [LinStep] = [];
+    (rest, step) = work.pop() else #empty -> (empty_w, #lsNeg);
+    (nw, nv, nu, nok) = match step {
+      #lsVisit(id) -> match arena.nodes[id] {
+        #outOfBounds -> (rest, vals, used_var, false),
+        #leInt(n) -> (rest, vals.push(lin_form_constant(n)), used_var, true),
+        #leVar(sym) -> match var_idx.get(sym) {
+          #notFound -> (rest, vals, used_var, false),
+          idx -> (rest, vals.push(lin_form_var(idx)), true, true),
+        },
+        #leNeg(opnd) -> (rest.push(#lsNeg).push(#lsVisit(opnd)), vals, used_var, true),
+        #leBin(op, lhs, rhs) -> match op {
+          #laAdd -> (rest.push(#lsBin(#laAdd)).push(#lsVisit(rhs)).push(#lsVisit(lhs)), vals, used_var, true),
+          #laSub -> (rest.push(#lsBin(#laSub)).push(#lsVisit(rhs)).push(#lsVisit(lhs)), vals, used_var, true),
+          #laMul -> (rest.push(#lsBin(#laMul)).push(#lsVisit(rhs)).push(#lsVisit(lhs)), vals, used_var, true),
+          _ -> (rest, vals, used_var, false),
+        },
+        _ -> (rest, vals, used_var, false),
+      },
+      #lsNeg -> match vals.pop() {
+        #empty -> (rest, vals, used_var, false),
+        p -> {
+          (vrest, a) = p;
+          (rest, vrest.push(lin_form_neg(a)), used_var, true)
+        },
+      },
+      #lsBin(op) -> match vals.pop() {
+        #empty -> (rest, vals, used_var, false),
+        pb -> {
+          (v1, b) = pb;
+          match v1.pop() {
+            #empty -> (rest, v1, used_var, false),
+            pa -> {
+              (v2, a) = pa;
+              match op {
+                #laAdd -> (rest, v2.push(lin_form_add(a, b)), used_var, true),
+                #laSub -> (rest, v2.push(lin_form_add(a, lin_form_neg(b))), used_var, true),
+                #laMul -> if a.coeffs.len == 0 {
+                  (rest, v2.push(lin_form_scale(b, a.constant)), used_var, true)
+                } else if b.coeffs.len == 0 {
+                  (rest, v2.push(lin_form_scale(a, b.constant)), used_var, true)
+                } else { (rest, v2, used_var, false) },
+                _ -> (rest, v2, used_var, false),
+              }
+            },
+          }
+        },
+      },
+    };
+    work' = nw;
+    vals' = nv;
+    used_var' = nu;
+    ok' = nok;
+  };
+  if !st.ok { #none } else {
+    match st.vals.pop() {
+      #empty -> #none,
+      p -> {
+        (_, f) = p;
+        #some((f, st.used_var))
+      },
+    }
+  }
+}
+
+/// Lowers comparison `lhs <op> rhs` (`diff = lhs - rhs`) into canonical [LinearIneq] rows.
+///
+/// ## Params
+/// - [op]: Comparison operator (`#laLe`, `#laLt`, `#laGe`, `#laGt`, `#laEq`).
+/// - [diff]: Affine form `lhs - rhs`.
+///
+/// ## Returns
+/// `#some([LinearIneq])` or `#none`.
+cmp_to_rows(op: LinAstOp, diff: LinForm) -> #none | #some([LinearIneq]) = match op {
+  #laLe -> #some([lin_form_into_le_zero(diff)]),
+  #laLt -> #some([lin_form_into_lt_zero(diff)]),
+  #laGe -> #some([lin_form_into_le_zero(lin_form_neg(diff))]),
+  #laGt -> #some([lin_form_into_lt_zero(lin_form_neg(diff))]),
+  #laEq -> #some([lin_form_into_le_zero(diff), lin_form_into_le_zero(lin_form_neg(diff))]),
+  _ -> #none,
+};
+
+/// Lowers negated comparison `!(lhs <op> rhs)` (`diff = lhs - rhs`) into canonical [LinearIneq] rows.
+///
+/// ## Params
+/// - [op]: Comparison operator (`#laLe`, `#laLt`, `#laGe`, `#laGt`, `#laNe`).
+/// - [diff]: Affine form `lhs - rhs`.
+///
+/// ## Returns
+/// `#some([LinearIneq])` or `#none`.
+negated_cmp_to_rows(op: LinAstOp, diff: LinForm) -> #none | #some([LinearIneq]) = match op {
+  #laLe -> #some([lin_form_into_lt_zero(lin_form_neg(diff))]),
+  #laLt -> #some([lin_form_into_le_zero(lin_form_neg(diff))]),
+  #laGe -> #some([lin_form_into_lt_zero(diff)]),
+  #laGt -> #some([lin_form_into_le_zero(diff)]),
+  #laNe -> #some([lin_form_into_le_zero(diff), lin_form_into_le_zero(lin_form_neg(diff))]),
+  _ -> #none,
+};
+
+/// Lowers a conjunction of linear integer comparisons into canonical [LinearIneq] rows.
+///
+/// ## Params
+/// - [arena]: Expression arena.
+/// - [root]: Conjunction root node ID.
+/// - [var_idx]: Map `sym_id -> variable_index`.
+///
+/// ## Returns
+/// `#some(([LinearIneq], used_var))` or `#none`.
+ast_conj_to_linear_rows(arena: LinAstArena, root: int, var_idx: Map(int, int)) -> #none
+  | #some(([LinearIneq], bool)) {
+  st = loop {
+    initial stack: [int] = [root];
+    initial .rows: [LinearIneq] = [];
+    initial .used = false;
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    empty_s: [int] = [];
+    (rest, id) = stack.pop() else #empty -> (empty_s, -1);
+    (ns, nr, nu, nok) = match arena.nodes[id] {
+      #outOfBounds -> (rest, rows, used, false),
+      #leBin(#laAnd, lhs, rhs) -> (rest.push(rhs).push(lhs), rows, used, true),
+      #leBin(op, lhs, rhs) -> match ast_to_lin_form(arena, lhs, var_idx) {
+        #none -> (rest, rows, used, false),
+        #some(lp) -> {
+          (lf, lu) = lp;
+          match ast_to_lin_form(arena, rhs, var_idx) {
+            #none -> (rest, rows, used, false),
+            #some(rp) -> {
+              (rf, ru) = rp;
+              match cmp_to_rows(op, lin_form_add(lf, lin_form_neg(rf))) {
+                #none -> (rest, rows, used, false),
+                #some(rs) -> (rest, rows.concat(rs), used || lu || ru, true),
+              }
+            },
+          }
+        },
+      },
+      _ -> (rest, rows, used, false),
+    };
+    stack' = ns;
+    rows' = nr;
+    used' = nu;
+    ok' = nok;
+  };
+  if st.ok then #some((st.rows, st.used)) else #none
+}
+
+/// Extracts linear inequalities whose infeasibility proves [root] (`!(C_1 && ...)` or `L_1 || ...`).
+///
+/// ## Params
+/// - [arena]: Expression arena.
+/// - [root]: Root node ID.
+/// - [var_idx]: Map `sym_id -> variable_index`.
+///
+/// ## Returns
+/// `#some([LinearIneq])` or `#none`.
+extract_negated_contradiction_rows(arena: LinAstArena, root: int, var_idx: Map(int, int)) -> #none
+  | #some([LinearIneq]) {
+  st = loop {
+    initial stack: [int] = [root];
+    initial .rows: [LinearIneq] = [];
+    initial saw_disj = false;
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    empty_s: [int] = [];
+    (rest, id) = stack.pop() else #empty -> (empty_s, -1);
+    (ns, nr, nsd, nok) = match arena.nodes[id] {
+      #outOfBounds -> (rest, rows, saw_disj, false),
+      #leBin(#laOr, lhs, rhs) -> (rest.push(rhs).push(lhs), rows, true, true),
+      #leNot(opnd) -> match ast_conj_to_linear_rows(arena, opnd, var_idx) {
+        #none -> (rest, rows, saw_disj, false),
+        #some(p) -> {
+          (rs, _) = p;
+          (rest, rows.concat(rs), saw_disj, true)
+        },
+      },
+      #leBin(op, lhs, rhs) -> if !saw_disj { (rest, rows, saw_disj, false) } else {
+        match ast_to_lin_form(arena, lhs, var_idx) {
+          #none -> (rest, rows, saw_disj, false),
+          #some(lp) -> {
+            (lf, _) = lp;
+            match ast_to_lin_form(arena, rhs, var_idx) {
+              #none -> (rest, rows, saw_disj, false),
+              #some(rp) -> {
+                (rf, _) = rp;
+                match negated_cmp_to_rows(op, lin_form_add(lf, lin_form_neg(rf))) {
+                  #none -> (rest, rows, saw_disj, false),
+                  #some(rs) -> (rest, rows.concat(rs), saw_disj, true),
+                }
+              },
+            }
+          },
+        }
+      },
+      _ -> (rest, rows, saw_disj, false),
+    };
+    stack' = ns;
+    rows' = nr;
+    saw_disj' = nsd;
+    ok' = nok;
+  };
+  if st.ok && st.rows.len > 0 then #some(st.rows) else #none
+}

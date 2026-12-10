@@ -1,0 +1,96 @@
+//! Conditional branch helpers for `Gamma` selectors and `Theta` loop conditions.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_ctrl_branch.rs
+
+import codegen.s3_core.abi.{SsaVal};
+
+import codegen.s3_core.clif_ir.{IrFunc, box_to_word_ir, ir_emit0, ir_emit1, ir_iconst};
+
+/// Extracts an `i8` boolean register from [sv] (`#boolReg` directly, or `payload != 0` on `Word`).
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [sv]: Condition SSA value.
+///
+/// ## Returns
+/// Pair `(updated_func, bool_reg)`.
+extract_cond_bool_ir(f: IrFunc, sv: SsaVal) -> (IrFunc, int) = match sv {
+  #boolReg(b) -> (f, b),
+  #i64Reg(v) -> ir_emit1(f, "icmp_imm", #i8, [v], 0, "ne"),
+  #wordReg(_, p) -> ir_emit1(f, "icmp_imm", #i8, [p], 0, "ne"),
+  other -> {
+    pw = box_to_word_ir(f, other);
+    (f1, pair) = pw;
+    (_t, p) = pair;
+    ir_emit1(f1, "icmp_imm", #i8, [p], 0, "ne")
+  },
+};
+
+/// Emits a `Gamma` 2-way selector branch (`sel != 0 ? true_blk : false_blk`).
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [sel]: Selector [SsaVal].
+/// - [true_blk]: Block ID when selector is truthy (`1`).
+/// - [false_blk]: Block ID when selector is falsy (`0`).
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_gamma_two_way_branch(f: IrFunc, sel: SsaVal, true_blk: int, false_blk: int) -> IrFunc {
+  p = extract_cond_bool_ir(f, sel);
+  (f1, cond_r) = p;
+  ir_emit0(f1, "brif", #i8, [cond_r, true_blk, false_blk], true_blk, "gamma2")
+}
+
+/// Emits a multi-way `br_table` switch dispatch over [arm_blks] using integer selector [sel].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [sel]: Selector [SsaVal].
+/// - [arm_blks]: Target block IDs (`arm_blks[0..N]`).
+/// - [default_blk]: Fallback block ID for out-of-range selectors.
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_gamma_br_table(f: IrFunc, sel: SsaVal, arm_blks: [int], default_blk: int) -> IrFunc {
+  idx_p = match sel {
+    #i64Reg(v) -> (f, v),
+    #boolReg(b) -> ir_emit1(f, "uextend", #i64, [b], 0, ""),
+    #wordReg(_, p) -> (f, p),
+    other -> {
+      pw = box_to_word_ir(f, other);
+      (f1, wp) = pw;
+      (_t, p) = wp;
+      (f1, p)
+    },
+  };
+  (f1, idx_r) = idx_p;
+  p_max = ir_iconst(f1, #i64, arm_blks.len);
+  (f2, max_r) = p_max;
+  p_oob = ir_emit1(f2, "icmp", #i8, [idx_r, max_r], 0, "uge");
+  (f3, _oob) = p_oob;
+  ir_emit0(f3, "br_table", #i64, [idx_r], default_blk, "switch")
+}
+
+/// Emits a `Theta` loop continuation branch (`cond != 0 ? header_blk : exit_blk`).
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [cond]: Loop continuation condition [SsaVal].
+/// - [header_blk]: Loop header block ID.
+/// - [exit_blk]: Loop exit block ID.
+/// - [back_args]: Loop-carried SSA registers passed to [header_blk].
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_theta_cond_branch(f: IrFunc, cond: SsaVal, header_blk: int, exit_blk: int, back_args: [int]) -> IrFunc {
+  p = extract_cond_bool_ir(f, cond);
+  (f1, cond_r) = p;
+  args = [cond_r, header_blk, exit_blk];
+  all_a = loop i {
+    initial .acc = args;
+    while i < back_args.len;
+    acc' = acc.push(back_args[i] else #outOfBounds -> 0);
+  }.acc;
+  ir_emit0(f1, "brif", #i8, all_a, header_blk, "theta_cond")
+}

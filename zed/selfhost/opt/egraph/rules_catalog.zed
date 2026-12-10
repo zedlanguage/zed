@@ -1,0 +1,434 @@
+//! Standard weakly term-acyclic algebraic, Boolean, bitwise, `ctselect`, factoring, opt-in float, and
+//! distributive rewrite rule catalogs.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/rules_catalog.rs in pure `SyntaxMode::DotAssign` Zed, preserving exact
+//! rule identifiers (`1..=19`, `100`), names, `@cryptosafe` safety levels, carrier guards, and `ProofLawFlag`
+//! requirements.
+//!
+//! Invariants: the standard catalog has exactly `19` rules with ids `1..=19` in Rust order, plus the
+//! distributive rule with id `100`; every rule's patterns pass validation and the catalog is weakly
+//! term-acyclic. Complexity: $O(1)$, since the catalog has a fixed size.
+
+import opt.egraph.analysis.{rs_public_only, rs_secret_safe};
+
+import opt.egraph.node.{
+  eac_add,
+  eac_and,
+  eac_bit_and,
+  eac_bit_or,
+  eac_bit_xor,
+  eac_mul,
+  ebop_sub,
+  euop_abs,
+  euop_neg,
+  euop_not,
+};
+
+import opt.egraph.pat_builder.{
+  epb_ac_multi,
+  epb_binary,
+  epb_const_bool,
+  epb_const_f64,
+  epb_const_int,
+  epb_ct_select,
+  epb_finish_valid,
+  epb_new,
+  epb_unary,
+  epb_var,
+};
+
+import opt.egraph.rules.{
+  EGraphRewriteRule,
+  plf_approx_reals,
+  plf_distributive,
+  plf_exact_bool_bit,
+  plf_exact_int,
+  rg_always,
+  rg_float_only,
+  rg_non_float,
+  rule_from_valid,
+};
+
+import num.float.{canon_f64_from_bits};
+
+// --- Rule Pattern Construction Helpers ---
+
+/// Builds `AcMulti(op, [?v0, ConstInt(val)]) -> ?v0`.
+///
+/// ## Params
+/// - [id]: rule identifier.
+/// - [name]: rule name.
+/// - [op]: `EAcOp` tag.
+/// - [val]: integer identity constant.
+/// - [safety]: `RewriteSafety` tag.
+/// - [guard]: `RuleGuard` tag.
+/// - [flag]: required `ProofLawFlag` bit.
+///
+/// ## Returns
+/// Constructed `EGraphRewriteRule`.
+local make_ac_const_to_var(
+  id: int,
+  name: Utf8String,
+  op: int,
+  val: int,
+  safety: int,
+  guard: int,
+  flag: int,
+) -> EGraphRewriteRule {
+  (b1, x) = epb_var(epb_new(), 0);
+  (b2, k) = epb_const_int(b1, val);
+  (b3, root) = epb_ac_multi(b2, op, [x, k]);
+  lhs = epb_finish_valid(b3, root);
+  (r1, rx) = epb_var(epb_new(), 0);
+  rhs = epb_finish_valid(r1, rx);
+  rule_from_valid(id, name, lhs, rhs, safety, guard, true, flag)
+}
+
+/// Builds `AcMulti(op, [?v0, ConstInt(val)]) -> ConstInt(val)`.
+///
+/// ## Params
+/// - [id]: rule identifier.
+/// - [name]: rule name.
+/// - [op]: `EAcOp` tag.
+/// - [val]: integer annihilator constant.
+/// - [safety]: `RewriteSafety` tag.
+/// - [guard]: `RuleGuard` tag.
+/// - [flag]: required `ProofLawFlag` bit.
+///
+/// ## Returns
+/// Constructed `EGraphRewriteRule`.
+local make_ac_const_to_const(
+  id: int,
+  name: Utf8String,
+  op: int,
+  val: int,
+  safety: int,
+  guard: int,
+  flag: int,
+) -> EGraphRewriteRule {
+  (b1, x) = epb_var(epb_new(), 0);
+  (b2, k) = epb_const_int(b1, val);
+  (b3, root) = epb_ac_multi(b2, op, [x, k]);
+  lhs = epb_finish_valid(b3, root);
+  (r1, rk) = epb_const_int(epb_new(), val);
+  rhs = epb_finish_valid(r1, rk);
+  rule_from_valid(id, name, lhs, rhs, safety, guard, true, flag)
+}
+
+/// Builds `Unary(op, Unary(op, ?v0)) -> Unary(op, ?v0)` (when [keep_one]) or `?v0`.
+///
+/// ## Params
+/// - [id]: rule identifier.
+/// - [name]: rule name.
+/// - [op]: `EUnaryOp` tag.
+/// - [keep_one]: `true` for idempotent unary ops (`abs`), `false` for involutions (`neg`, `not`).
+/// - [guard]: `RuleGuard` tag.
+/// - [flag]: required `ProofLawFlag` bit.
+///
+/// ## Returns
+/// Constructed `EGraphRewriteRule`.
+local make_double_unary_rule(
+  id: int,
+  name: Utf8String,
+  op: int,
+  keep_one: bool,
+  guard: int,
+  flag: int,
+) -> EGraphRewriteRule {
+  (b1, x) = epb_var(epb_new(), 0);
+  (b2, inner) = epb_unary(b1, op, x);
+  (b3, outer) = epb_unary(b2, op, inner);
+  lhs = epb_finish_valid(b3, outer);
+  (r1, rx) = epb_var(epb_new(), 0);
+  (r2, rroot) = if keep_one then epb_unary(r1, op, rx) else (r1, rx);
+  rhs = epb_finish_valid(r2, rroot);
+  rule_from_valid(id, name, lhs, rhs, rs_secret_safe(), guard, true, flag)
+}
+
+/// Builds `AcMulti(op, [?v0, ?v0]) -> ?v0` for idempotent bitwise ops.
+///
+/// ## Params
+/// - [id]: rule identifier.
+/// - [name]: rule name.
+/// - [op]: `EAcOp` tag (`BitAnd` or `BitOr`).
+///
+/// ## Returns
+/// Constructed `EGraphRewriteRule`.
+local make_ac_self_idempotent(id: int, name: Utf8String, op: int) -> EGraphRewriteRule {
+  (b1, x) = epb_var(epb_new(), 0);
+  (b2, root) = epb_ac_multi(b1, op, [x, x]);
+  lhs = epb_finish_valid(b2, root);
+  (r1, rx) = epb_var(epb_new(), 0);
+  rhs = epb_finish_valid(r1, rx);
+  rule_from_valid(id, name, lhs, rhs, rs_secret_safe(), rg_always(), true, plf_exact_bool_bit())
+}
+
+/// Builds `CtSelect(ConstBool(cond_val), ?v0, ?v1) -> ?v{pick_var}`.
+///
+/// ## Params
+/// - [id]: rule identifier.
+/// - [name]: rule name.
+/// - [cond_val]: constant boolean selector condition.
+/// - [pick_var]: `0` (`then`) or `1` (`else`).
+///
+/// ## Returns
+/// Constructed `EGraphRewriteRule`.
+local make_ctselect_const(id: int, name: Utf8String, cond_val: bool, pick_var: int) -> EGraphRewriteRule {
+  (b1, sc) = epb_const_bool(epb_new(), cond_val);
+  (b2, sa) = epb_var(b1, 0);
+  (b3, sb) = epb_var(b2, 1);
+  (b4, root) = epb_ct_select(b3, sc, sa, sb);
+  lhs = epb_finish_valid(b4, root);
+  (r1, picked) = epb_var(epb_new(), pick_var);
+  rhs = epb_finish_valid(r1, picked);
+  rule_from_valid(id, name, lhs, rhs, rs_public_only(), rg_always(), true, plf_exact_bool_bit())
+}
+
+/// Builds `AcMulti(op, [?v0, ConstF64(bits)]) -> ?v0` guarded by `ApproxOrReals` and `FloatClassOnly`.
+///
+/// ## Params
+/// - [id]: rule identifier.
+/// - [name]: rule name.
+/// - [op]: `EAcOp` tag.
+/// - [f64_bits]: IEEE-754 `f64` bit pattern.
+///
+/// ## Returns
+/// Constructed `EGraphRewriteRule`.
+local make_float_ac_identity(id: int, name: Utf8String, op: int, f64_bits: int) -> EGraphRewriteRule {
+  (b1, x) = epb_var(epb_new(), 0);
+  (b2, k) = epb_const_f64(b1, canon_f64_from_bits(f64_bits));
+  (b3, root) = epb_ac_multi(b2, op, [x, k]);
+  lhs = epb_finish_valid(b3, root);
+  (r1, rx) = epb_var(epb_new(), 0);
+  rhs = epb_finish_valid(r1, rx);
+  rule_from_valid(id, name, lhs, rhs, rs_secret_safe(), rg_float_only(), true, plf_approx_reals())
+}
+
+// --- Rule Group Builders ---
+
+/// Appends the 6 exact integer ring rules (`ids 1..=6`) onto [out].
+///
+/// ## Params
+/// - [out]: rule accumulator array.
+///
+/// ## Returns
+/// Extended rule array.
+local push_int_ring_rules(out: [EGraphRewriteRule]) -> [EGraphRewriteRule] {
+  fl = plf_exact_int();
+  g = rg_non_float();
+  o1 = out.push(make_ac_const_to_var(1, "add_zero", eac_add(), 0, rs_secret_safe(), g, fl));
+  o2 = o1.push(make_ac_const_to_var(2, "mul_one", eac_mul(), 1, rs_secret_safe(), g, fl));
+  o3 = o2.push(make_ac_const_to_const(3, "mul_zero", eac_mul(), 0, rs_public_only(), g, fl));
+  // Rule 4: `x - x -> 0` (`SecretSafe`, `NonFloatClass`).
+  (b1, x) = epb_var(epb_new(), 0);
+  (b2, root) = epb_binary(b1, ebop_sub(), x, x);
+  (r1, z) = epb_const_int(epb_new(), 0);
+  r4 = rule_from_valid(
+    4,
+    "sub_self",
+    epb_finish_valid(b2, root),
+    epb_finish_valid(r1, z),
+    rs_secret_safe(),
+    g,
+    true,
+    fl,
+  );
+  o4 = o3.push(r4);
+  o5 = o4.push(make_double_unary_rule(5, "neg_neg", euop_neg(), false, g, fl));
+  o5.push(make_double_unary_rule(6, "abs_abs", euop_abs(), true, g, fl))
+}
+
+/// Appends integer doubling and factoring rules (`ids 7, 16`) onto [out].
+///
+/// ## Params
+/// - [out]: rule accumulator array.
+///
+/// ## Returns
+/// Extended rule array.
+local push_int_factor_rules(out: [EGraphRewriteRule]) -> [EGraphRewriteRule] {
+  fl = plf_exact_int();
+  g = rg_non_float();
+  // Rule 7: `x + x -> 2 * x`.
+  (b1, x) = epb_var(epb_new(), 0);
+  (b2, lroot) = epb_ac_multi(b1, eac_add(), [x, x]);
+  (r1, two) = epb_const_int(epb_new(), 2);
+  (r2, rx) = epb_var(r1, 0);
+  (r3, rroot) = epb_ac_multi(r2, eac_mul(), [two, rx]);
+  r7 = rule_from_valid(
+    7,
+    "add_self_double",
+    epb_finish_valid(b2, lroot),
+    epb_finish_valid(r3, rroot),
+    rs_secret_safe(),
+    g,
+    true,
+    fl,
+  );
+  // Rule 16: `a * b + a * c -> a * (b + c)`.
+  (f1, a) = epb_var(epb_new(), 0);
+  (f2, b) = epb_var(f1, 1);
+  (f3, c) = epb_var(f2, 2);
+  (f4, ab) = epb_ac_multi(f3, eac_mul(), [a, b]);
+  (f5, ac) = epb_ac_multi(f4, eac_mul(), [a, c]);
+  (f6, flroot) = epb_ac_multi(f5, eac_add(), [ab, ac]);
+  (fr1, ra) = epb_var(epb_new(), 0);
+  (fr2, rb) = epb_var(fr1, 1);
+  (fr3, rc) = epb_var(fr2, 2);
+  (fr4, sum) = epb_ac_multi(fr3, eac_add(), [rb, rc]);
+  (fr5, frroot) = epb_ac_multi(fr4, eac_mul(), [ra, sum]);
+  r16 = rule_from_valid(
+    16,
+    "factor_mul_add",
+    epb_finish_valid(f6, flroot),
+    epb_finish_valid(fr5, frroot),
+    rs_secret_safe(),
+    g,
+    true,
+    fl,
+  );
+  out.push(r7).push(r16)
+}
+
+/// Appends exact Boolean and bitwise rules (`ids 8..=12`) onto [out].
+///
+/// ## Params
+/// - [out]: rule accumulator array.
+///
+/// ## Returns
+/// Extended rule array.
+local push_bitwise_rules(out: [EGraphRewriteRule]) -> [EGraphRewriteRule] {
+  fl = plf_exact_bool_bit();
+  o1 = out.push(make_ac_self_idempotent(8, "bitand_self", eac_bit_and()));
+  o2 = o1.push(make_ac_self_idempotent(9, "bitor_self", eac_bit_or()));
+  // Rule 10: `x ^ x -> 0` (`NonFloatClass`).
+  (b1, x) = epb_var(epb_new(), 0);
+  (b2, xroot) = epb_ac_multi(b1, eac_bit_xor(), [x, x]);
+  (r1, z) = epb_const_int(epb_new(), 0);
+  r10 = rule_from_valid(
+    10,
+    "bitxor_self",
+    epb_finish_valid(b2, xroot),
+    epb_finish_valid(r1, z),
+    rs_secret_safe(),
+    rg_non_float(),
+    true,
+    fl,
+  );
+  o3 = o2.push(r10);
+  o4 = o3.push(make_double_unary_rule(11, "not_not", euop_not(), false, rg_always(), fl));
+  // Rule 12: `x && false -> false` (`PublicOnly`).
+  (a1, ax) = epb_var(epb_new(), 0);
+  (a2, af) = epb_const_bool(a1, false);
+  (a3, aroot) = epb_ac_multi(a2, eac_and(), [ax, af]);
+  (ar1, rf) = epb_const_bool(epb_new(), false);
+  r12 = rule_from_valid(
+    12,
+    "and_false",
+    epb_finish_valid(a3, aroot),
+    epb_finish_valid(ar1, rf),
+    rs_public_only(),
+    rg_always(),
+    true,
+    fl,
+  );
+  o4.push(r12)
+}
+
+/// Appends constant-time `ctselect` rules (`ids 13..=15`) onto [out].
+///
+/// ## Params
+/// - [out]: rule accumulator array.
+///
+/// ## Returns
+/// Extended rule array.
+local push_select_rules(out: [EGraphRewriteRule]) -> [EGraphRewriteRule] {
+  (b1, c) = epb_var(epb_new(), 0);
+  (b2, x) = epb_var(b1, 1);
+  (b3, root) = epb_ct_select(b2, c, x, x);
+  (r1, rx) = epb_var(epb_new(), 1);
+  r13 = rule_from_valid(
+    13,
+    "ctselect_same",
+    epb_finish_valid(b3, root),
+    epb_finish_valid(r1, rx),
+    rs_secret_safe(),
+    rg_always(),
+    true,
+    plf_exact_bool_bit(),
+  );
+  o1 = out.push(r13);
+  o2 = o1.push(make_ctselect_const(14, "ctselect_true", true, 0));
+  o2.push(make_ctselect_const(15, "ctselect_false", false, 1))
+}
+
+/// Appends explicit opt-in IEEE float `@approx` / `#reals` rules (`ids 17..=19`) onto [out].
+///
+/// ## Params
+/// - [out]: rule accumulator array.
+///
+/// ## Returns
+/// Extended rule array.
+local push_float_approx_rules(out: [EGraphRewriteRule]) -> [EGraphRewriteRule] {
+  o1 = out.push(make_float_ac_identity(17, "float_add_zero", eac_add(), 0));
+  o2 = o1.push(make_float_ac_identity(18, "float_mul_one", eac_mul(), 0x3FF0_0000_0000_0000));
+  // Rule 19: `x - x -> 0.0_f64` (`FloatClassOnly`, `ApproxOrReals`).
+  (b1, x) = epb_var(epb_new(), 0);
+  (b2, root) = epb_binary(b1, ebop_sub(), x, x);
+  (r1, z) = epb_const_f64(epb_new(), canon_f64_from_bits(0));
+  r19 = rule_from_valid(
+    19,
+    "float_sub_self",
+    epb_finish_valid(b2, root),
+    epb_finish_valid(r1, z),
+    rs_secret_safe(),
+    rg_float_only(),
+    true,
+    plf_approx_reals(),
+  );
+  o2.push(r19)
+}
+
+// --- Public Rule Catalogs ---
+
+/// Returns the standard 19-rule weakly term-acyclic algebraic, Boolean, bitwise, `ctselect`, factoring, and
+/// opt-in `ApproxOrReals` float rewrite catalog.
+///
+/// ## Returns
+/// Array of `19` validated `EGraphRewriteRule`s in canonical catalog order.
+standard_algebraic_rules() -> [EGraphRewriteRule] {
+  r1 = push_int_ring_rules([]);
+  r2 = push_int_factor_rules(r1);
+  r3 = push_bitwise_rules(r2);
+  r4 = push_select_rules(r3);
+  push_float_approx_rules(r4)
+}
+
+/// Returns the optional expanding distributive rule `a * (b + c) -> a * b + a * c` (`id = 100`).
+///
+/// Guarded by `ProofLawFlag::Distributive` (`8`) and `RuleGuard::NonFloatClass` (`1`).
+///
+/// ## Returns
+/// Validated `EGraphRewriteRule`.
+distributive_rule() -> EGraphRewriteRule {
+  (l1, a) = epb_var(epb_new(), 0);
+  (l2, b) = epb_var(l1, 1);
+  (l3, c) = epb_var(l2, 2);
+  (l4, sum) = epb_ac_multi(l3, eac_add(), [b, c]);
+  (l5, lroot) = epb_ac_multi(l4, eac_mul(), [a, sum]);
+  (r1, ra) = epb_var(epb_new(), 0);
+  (r2, rb) = epb_var(r1, 1);
+  (r3, rc) = epb_var(r2, 2);
+  (r4, ab) = epb_ac_multi(r3, eac_mul(), [ra, rb]);
+  (r5, ac) = epb_ac_multi(r4, eac_mul(), [ra, rc]);
+  (r6, rroot) = epb_ac_multi(r5, eac_add(), [ab, ac]);
+  rule_from_valid(
+    100,
+    "mul_distribute_add",
+    epb_finish_valid(l5, lroot),
+    epb_finish_valid(r6, rroot),
+    rs_secret_safe(),
+    rg_non_float(),
+    true,
+    plf_distributive(),
+  )
+}

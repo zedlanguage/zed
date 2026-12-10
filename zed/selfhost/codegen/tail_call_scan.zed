@@ -1,0 +1,191 @@
+//! Non-tail call scanning and contification per-function statistics backing `codegen.tail_call`.
+//!
+//! Mirrors: crates/zed-codegen/src/tail_call.rs
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_node};
+
+import codegen.s3_core.zir_nav.{
+  s3_branches,
+  s3_func_at,
+  s3_node_at,
+  s3_push_all_children,
+  s3_push_reg_span,
+  s3_region_at,
+};
+
+import codegen.tail_call.{FuncTailPlan, func_tail_plan_is_self_tail};
+
+import intern.interner.{sym_id};
+
+import zir.contify_types.{ContifyPlan, contify_decision_is_contified};
+
+import zir.contify_types_ops.{contify_plan_decision};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+/// Selects reachable `Gamma` branches for [nid] under optional static choice in [opt].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [opt]: Optional optimization plan.
+/// - [nid]: `Gamma` node ID.
+/// - [brs]: Region pool span.
+///
+/// ## Returns
+/// Reachable branch region IDs.
+local scan_gamma_targets(
+  zir: ZirModule,
+  opt: #none | #some(ModuleOptPlan),
+  nid: NodeId,
+  brs: IdSpan,
+) -> [RegionId] {
+  all_brs = s3_branches(zir, brs);
+  chosen: #none | #some(int) = match opt {
+    #some(o) -> module_opt_plan_node(o, nid).static_gamma_branch,
+    #none -> #none,
+  };
+  match chosen {
+    #some(c) -> if c >= 0 && c < all_brs.len then [all_brs[c] else #outOfBounds -> 0] else all_brs,
+    #none -> all_brs,
+  }
+}
+
+/// Counts contified lambdas per top-level function in [zir] according to [plan].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [plan]: Contification plan.
+///
+/// ## Returns
+/// Dense array of counts indexed by `FuncId`.
+count_contified_per_func(zir: ZirModule, plan: ContifyPlan) -> [int] {
+  loop fid {
+    initial .counts: [int] = [];
+    while fid < zir.funcs.len;
+    cnt = loop {
+      initial stk: [RegionId] = [s3_func_at(zir, fid).body];
+      initial .acc = 0;
+      while stk.len > 0;
+      match stk.pop() {
+        #empty -> {
+          stk' = [];
+        },
+        (rest, rid) -> {
+          reg = s3_region_at(zir, rid);
+          st = loop i {
+            initial .wk = rest;
+            initial .c = acc;
+            while i < reg.nodes.len;
+            nid = reg.nodes[i] else #outOfBounds -> -1;
+            is_c = match contify_plan_decision(plan, nid) {
+              #some(d) -> contify_decision_is_contified(d),
+              #none -> false,
+            };
+            if is_c {
+              c' = c + 1;
+            };
+            if nid >= 0 && nid < zir.nodes.len {
+              wk' = s3_push_all_children(zir, s3_node_at(zir, nid).kind, wk);
+            };
+          };
+          stk' = st.wk;
+          acc' = st.c;
+        },
+      };
+    }.acc;
+    counts' = counts.push(cnt);
+  }.counts
+}
+
+/// Returns `true` when [root] can execute at least one call that is NOT a self-tail-call in [tail_plan].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [opt]: Optional optimization plan.
+/// - [root]: Root region ID.
+/// - [tail_plan]: Function tail plan.
+///
+/// ## Returns
+/// `true` if a non-tail call is reachable.
+region_has_non_tail_calls(
+  zir: ZirModule,
+  opt: #none | #some(ModuleOptPlan),
+  root: RegionId,
+  tail_plan: FuncTailPlan,
+) -> bool {
+  loop {
+    initial stk: [RegionId] = [root];
+    initial .found = false;
+    while stk.len > 0 && !found;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, rid) -> {
+        reg = s3_region_at(zir, rid);
+        st = loop i {
+          initial .wk = rest;
+          initial .hit = false;
+          while i < reg.nodes.len && !hit;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          dead = match opt { #some(o) -> module_opt_plan_node(o, nid).is_dead, #none -> false };
+          if !dead && !func_tail_plan_is_self_tail(tail_plan, nid) && nid >= 0 && nid < zir.nodes.len {
+            (wk2, hit2) = match s3_node_at(zir, nid).kind {
+              #apply(_) -> (wk, true),
+              #gamma(brs) -> match zir_region_pool_slice(zir, brs) {
+                #none -> (wk, true),
+                #some(_) -> {
+                  ts = scan_gamma_targets(zir, opt, nid, brs);
+                  nwk = loop j {
+                    initial .acc = wk;
+                    while j < ts.len;
+                    acc' = acc.push(ts[j] else #outOfBounds -> 0);
+                  }.acc;
+                  (nwk, hit)
+                },
+              },
+              #parBool(_, _, brs) -> match zir_region_pool_slice(zir, brs) {
+                #none -> (wk, true),
+                #some(_) -> (s3_push_reg_span(zir, brs, wk), hit),
+              },
+              #parFork(_, _, _, brs) -> match zir_region_pool_slice(zir, brs) {
+                #none -> (wk, true),
+                #some(_) -> (s3_push_reg_span(zir, brs, wk), hit),
+              },
+              #dagSchedule(_, brs, _) -> match zir_region_pool_slice(zir, brs) {
+                #none -> (wk, true),
+                #some(_) -> (s3_push_reg_span(zir, brs, wk), hit),
+              },
+              #theta(body) -> (wk.push(body), hit),
+              #elseHandle(body, arms, def_arm) -> match zir_else_arms(zir, arms) {
+                #none -> (wk, true),
+                #some(alist) -> {
+                  a1 = wk.push(body);
+                  a2 = loop j {
+                    initial .acc = a1;
+                    while j < alist.len;
+                    arm = alist[j] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+                    acc' = acc.push(arm.handler);
+                  }.acc;
+                  nwk = match def_arm { #some(dr) -> a2.push(dr), #none -> a2 };
+                  (nwk, hit)
+                },
+              },
+              _ -> (wk, hit),
+            };
+            wk' = wk2;
+            hit' = hit2;
+          };
+        };
+        stk' = st.wk;
+        if st.hit {
+          found' = true;
+        };
+      },
+    };
+  }.found
+}

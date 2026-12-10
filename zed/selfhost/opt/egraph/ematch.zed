@@ -1,0 +1,439 @@
+//! Compiled bytecode pattern e-matcher (`EmatchProgram`, `EmatchInst`, `EmatchConfig`, `ConstPat`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/ematch.rs in pure `SyntaxMode::DotAssign` Zed. Strictly iterative
+//! explicit-stack VM execution and canonical operator indexing live in `opt.egraph.ematch_vm`.
+//!
+//! Invariants: a pattern is validated before compilation; registers are assigned in BFS order, so equal
+//! patterns give identical programs; repeated pattern variables compile to `CheckEq`; every `EmatchConfig`
+//! bound must be at least `1`. Complexity: $O(p)$ to compile a pattern of $p$ nodes.
+
+import opt.egraph.node.{ENode};
+
+import opt.egraph.pat.{
+  EPat,
+  EPatNode,
+  EmatchError,
+  default_max_pat_nodes,
+  em_err_invalid_limit,
+  em_err_is_ok,
+  em_err_ok,
+  epat_node_empty,
+  epat_root_node,
+};
+
+import opt.egraph.pat_ops.{epat_collect_vars, epat_validate};
+
+import ds.id.{fill_ints, set_int};
+
+import num.rat.{Rat, rat_eq, rat_zero};
+
+import zir.arr.{get_int};
+
+// --- E-Matcher Resource Config ---
+
+/// Resource bounds enforced by the iterative e-matching VM.
+///
+/// ## Fields
+/// - [max_matches_per_rule]: maximum matches returned for a single program invocation.
+/// - [max_vm_steps]: maximum VM instruction steps before stopping deterministically.
+struct EmatchConfig { max_matches_per_rule: int, max_vm_steps: int }
+
+/// Returns default [EmatchConfig] (`10_000` matches, `200_000` VM steps).
+ematch_config_default() -> EmatchConfig = EmatchConfig(max_matches_per_rule: 10000, max_vm_steps: 200000);
+
+/// Validates that every bound in [cfg] is strictly positive (`>= 1`).
+///
+/// ## Params
+/// - [cfg]: candidate [EmatchConfig].
+///
+/// ## Returns
+/// `em_err_ok()` when valid, otherwise `InvalidLimit`.
+ematch_config_validate(cfg: EmatchConfig) -> EmatchError {
+  if cfg.max_matches_per_rule <= 0 { em_err_invalid_limit("max_matches_per_rule") } else if cfg.max_vm_steps
+    <= 0 { em_err_invalid_limit("max_vm_steps") } else { em_err_ok() }
+}
+
+// --- Constant Pattern Payload (`ConstPat`, 1..=5) ---
+
+/// Constant payload matched by `EmatchInst::MatchConst`.
+///
+/// Tag encoding: `1=Int`, `2=Rat`, `3=F64`, `4=F32`, `5=Bool`.
+///
+/// ## Fields
+/// - [tag]: constant kind (`1..=5`).
+/// - [i_val]: exact integer (`tag == 1`) or canonical IEEE float bits (`tag == 3, 4`).
+/// - [r_val]: canonical `Rat` (`tag == 2`).
+/// - [b_val]: boolean value (`tag == 5`).
+struct ConstPat { tag: int, i_val: int, r_val: Rat, b_val: bool }
+
+/// Returns an empty sentinel [ConstPat].
+const_pat_empty() -> ConstPat = ConstPat(tag: 0, i_val: 0, r_val: rat_zero(), b_val: false);
+
+/// Returns `true` iff [cp] matches constant e-node [node].
+///
+/// ## Params
+/// - [cp]: expected [ConstPat].
+/// - [node]: candidate canonical `ENode`.
+///
+/// ## Returns
+/// `true` iff [node] carries the identical constant variant and payload.
+const_pat_matches_node(cp: ConstPat, node: ENode) -> bool {
+  if cp.tag != node.tag { false } else if cp.tag == 1 || cp.tag == 3 || cp.tag == 4 {
+    cp.i_val == node.i_val
+  } else if cp.tag == 2 { rat_eq(cp.r_val, node.r_val) } else if cp.tag == 5 { cp.b_val == node.b_val } else {
+    false
+  }
+}
+
+// --- Bytecode Instructions (`EmatchInst`, 1..=8) ---
+
+/// `EmatchInst::BindRoot` (`1`).
+ei_bind_root() -> int = 1;
+
+/// `EmatchInst::MatchConst` (`2`).
+ei_match_const() -> int = 2;
+
+/// `EmatchInst::MatchUnary` (`3`).
+ei_match_unary() -> int = 3;
+
+/// `EmatchInst::MatchBinary` (`4`).
+ei_match_binary() -> int = 4;
+
+/// `EmatchInst::MatchAc` (`5`).
+ei_match_ac() -> int = 5;
+
+/// `EmatchInst::MatchCtSelect` (`6`).
+ei_match_ct_select() -> int = 6;
+
+/// `EmatchInst::MatchOp` (`7`).
+ei_match_op() -> int = 7;
+
+/// `EmatchInst::CheckEq` (`8`).
+ei_check_eq() -> int = 8;
+
+/// Flat-arena bytecode instruction executed by the iterative e-matching VM.
+///
+/// ## Fields
+/// - [tag]: opcode (`1=BindRoot..8=CheckEq`).
+/// - [reg]: inspected register (or `reg_a` for `CheckEq`).
+/// - [op]: required operator discriminant (`EUnaryOp`, `EBinOp`, `EAcOp`, or `Op` tag).
+/// - [r1]: first destination register (`child_reg`, `lhs_reg`, `cond_reg`, or `reg_b` for `CheckEq`).
+/// - [r2]: second destination register (`rhs_reg` or `then_reg`).
+/// - [r3]: third destination register (`else_reg`).
+/// - [regs]: destination registers for `MatchAc` and `MatchOp`.
+/// - [expected]: constant payload for `MatchConst`.
+struct EmatchInst { tag: int, reg: int, op: int, r1: int, r2: int, r3: int, regs: [int], expected: ConstPat }
+
+/// Returns an empty sentinel [EmatchInst] for typed array-indexing fallbacks.
+ematch_inst_empty() -> EmatchInst = EmatchInst(
+  tag: 0,
+  reg: 0,
+  op: 0,
+  r1: 0,
+  r2: 0,
+  r3: 0,
+  regs: [],
+  expected: const_pat_empty(),
+);
+
+/// Constructs `EmatchInst::BindRoot`.
+inst_bind_root() -> EmatchInst = EmatchInst(
+  tag: 1,
+  reg: 0,
+  op: 0,
+  r1: 0,
+  r2: 0,
+  r3: 0,
+  regs: [],
+  expected: const_pat_empty(),
+);
+
+/// Constructs `EmatchInst::MatchConst { reg, expected }`.
+///
+/// ## Params
+/// - [reg]: target register.
+/// - [expected]: [ConstPat] to match.
+///
+/// ## Returns
+/// Encoded [EmatchInst].
+inst_match_const(reg: int, expected: ConstPat) -> EmatchInst = EmatchInst(
+  tag: 2,
+  reg:,
+  op: 0,
+  r1: 0,
+  r2: 0,
+  r3: 0,
+  regs: [],
+  expected:,
+);
+
+/// Constructs `EmatchInst::CheckEq { reg_a, reg_b }`.
+///
+/// ## Params
+/// - [reg_a]: first occurrence register.
+/// - [reg_b]: repeated occurrence register.
+///
+/// ## Returns
+/// Encoded [EmatchInst].
+inst_check_eq(reg_a: int, reg_b: int) -> EmatchInst = EmatchInst(
+  tag: 8,
+  reg: reg_a,
+  op: 0,
+  r1: reg_b,
+  r2: 0,
+  r3: 0,
+  regs: [],
+  expected: const_pat_empty(),
+);
+
+// --- Root Operator Filter (`RootFilter`, 0..=10) ---
+
+/// Root operator key used to filter candidate e-classes in $O(\text{matching classes})$ time.
+///
+/// Tag encoding: `0=Any`, `1=ConstInt`, `2=ConstRat`, `3=ConstF64`, `4=ConstF32`, `5=ConstBool`, `6=Unary`,
+/// `7=Binary`, `8=AcMulti`, `9=CtSelect`, `10=Op`.
+///
+/// ## Fields
+/// - [tag]: root filter kind (`0..=10`).
+/// - [aux]: operator tag (`tag == 6, 7, 8, 10`) or `0`.
+struct RootFilter { tag: int, aux: int }
+
+/// Packs [rf] injectively into a single integer key for $O(1)$ map lookup.
+///
+/// ## Params
+/// - [rf]: [RootFilter] to encode.
+///
+/// ## Returns
+/// Injective integer key.
+rf_to_key(rf: RootFilter) -> int = rf.tag * 4294967296 + bitAnd(rf.aux, 4294967295);
+
+/// Extracts the [RootFilter] of canonical e-node [node], returning `(false, ...)` for `Var`.
+///
+/// ## Params
+/// - [node]: canonical `ENode`.
+///
+/// ## Returns
+/// Tuple `(has_filter, root_filter)`.
+rf_from_node(node: ENode) -> (bool, RootFilter) {
+  if node.tag == 6 { (false, RootFilter(tag: 0, aux: 0)) } else if node.tag >= 1 && node.tag <= 5 {
+    (true, RootFilter(tag: node.tag, aux: 0))
+  } else if node.tag == 7 { (true, RootFilter(tag: 6, aux: node.op)) } else if node.tag == 8 {
+    (true, RootFilter(tag: 7, aux: node.op))
+  } else if node.tag == 9 { (true, RootFilter(tag: 8, aux: node.op)) } else if node.tag == 10 {
+    (true, RootFilter(tag: 9, aux: 0))
+  } else { (true, RootFilter(tag: 10, aux: node.op)) }
+}
+
+/// Extracts the [RootFilter] of pattern root node [node] (`Any` for `Var`).
+///
+/// ## Params
+/// - [node]: root `EPatNode`.
+///
+/// ## Returns
+/// Matching [RootFilter].
+rf_from_pat(node: EPatNode) -> RootFilter {
+  if node.tag == 1 { RootFilter(tag: 0, aux: 0) } else if node.tag >= 2 && node.tag <= 6 {
+    RootFilter(tag: node.tag - 1, aux: 0)
+  } else if node.tag == 7 { RootFilter(tag: 6, aux: node.op) } else if node.tag == 8 {
+    RootFilter(tag: 7, aux: node.op)
+  } else if node.tag == 9 { RootFilter(tag: 8, aux: node.op) } else if node.tag == 10 {
+    RootFilter(tag: 9, aux: 0)
+  } else { RootFilter(tag: 10, aux: node.op) }
+}
+
+// --- Compiled Bytecode Program (`EmatchProgram`) ---
+
+/// Compiled flat-arena bytecode e-matching program for one `EPat`.
+///
+/// ## Fields
+/// - [instructions]: flat bytecode stream starting with `BindRoot`.
+/// - [num_regs]: total register count required by the VM.
+/// - [vars]: distinct LHS `PatVar` indices in ascending canonical order.
+/// - [var_regs]: first bound VM register for each variable slot in [vars].
+/// - [var_slots]: `int ->? int` map from `PatVar` index to slot index in [vars].
+/// - [root_filter]: [RootFilter] restricting candidate root e-classes.
+struct EmatchProgram {
+  instructions: [EmatchInst],
+  num_regs: int,
+  vars: [int],
+  var_regs: [int],
+  var_slots: int ->? int,
+  root_filter: RootFilter,
+}
+
+/// Result of compiling an `EPat` into an [EmatchProgram].
+///
+/// ## Fields
+/// - [program]: compiled [EmatchProgram] (empty sentinel on error).
+/// - [err]: `EmatchError` (`tag == 0` on success).
+struct EmatchCompileResult { program: EmatchProgram, err: EmatchError }
+
+/// Returns an empty sentinel [EmatchProgram].
+ematch_program_empty() -> EmatchProgram = EmatchProgram(
+  instructions: [],
+  num_regs: 0,
+  vars: [],
+  var_regs: [],
+  var_slots: Map(),
+  root_filter: RootFilter(tag: 0, aux: 0),
+);
+
+/// Mutable compiler state for BFS bytecode emission.
+///
+/// ## Fields
+/// - [var_first_reg]: first assigned register per variable slot (`-1` if unseen).
+/// - [insts]: emitted [EmatchInst] stream.
+/// - [next_reg]: next free VM register index.
+/// - [q_pid]: BFS queue of `PatId`s.
+/// - [q_reg]: parallel BFS queue of target register indices.
+struct CompileState { var_first_reg: [int], insts: [EmatchInst], next_reg: int, q_pid: [int], q_reg: [int] }
+
+/// Allocates sequential VM registers for all children in [cs] and enqueues them for BFS emission.
+///
+/// ## Params
+/// - [st]: active [CompileState].
+/// - [cs]: child `PatId` array.
+///
+/// ## Returns
+/// Tuple `(updated_state, allocated_regs)`.
+local alloc_child_regs(st: CompileState, cs: [int]) -> (CompileState, [int]) {
+  res = loop i {
+    initial .nr = st.next_reg;
+    initial .qp = st.q_pid;
+    initial .qr = st.q_reg;
+    initial .out: [int] = [];
+    while i < cs.len;
+    cid = get_int(cs, i, 0);
+    qp' = qp.push(cid);
+    qr' = qr.push(nr);
+    out' = out.push(nr);
+    nr' = nr + 1;
+  };
+  (st with { next_reg = res.nr, q_pid = res.qp, q_reg = res.qr }, res.out)
+}
+
+/// Emits bytecode for one pattern node [node] bound to register [reg].
+///
+/// ## Params
+/// - [st]: active [CompileState].
+/// - [var_slots]: `PatVar -> slot` lookup map.
+/// - [node]: `EPatNode` being compiled.
+/// - [reg]: VM register holding the matched e-class.
+///
+/// ## Returns
+/// Updated [CompileState].
+local emit_pat_node(st: CompileState, var_slots: int ->? int, node: EPatNode, reg: int) -> CompileState {
+  if node.tag == 1 {
+    slot = var_slots.get(node.op) else #notFound -> 0;
+    first = get_int(st.var_first_reg, slot, -1);
+    if first >= 0 { st with { insts = st.insts.push(inst_check_eq(first, reg)) } } else {
+      st with { var_first_reg = set_int(st.var_first_reg, slot, reg) }
+    }
+  } else if node.tag >= 2 && node.tag <= 6 {
+    cp = ConstPat(tag: node.tag - 1, i_val: node.i_val, r_val: node.r_val, b_val: node.b_val);
+    st with { insts = st.insts.push(inst_match_const(reg, cp)) }
+  } else {
+    (st1, cregs) = alloc_child_regs(st, node.children);
+    inst = if node.tag == 7 {
+      EmatchInst(
+        tag: 3,
+        reg:,
+        op: node.op,
+        r1: get_int(cregs, 0, 0),
+        r2: 0,
+        r3: 0,
+        regs: [],
+        expected: const_pat_empty(),
+      )
+    } else if node.tag == 8 {
+      EmatchInst(
+        tag: 4,
+        reg:,
+        op: node.op,
+        r1: get_int(cregs, 0, 0),
+        r2: get_int(cregs, 1, 0),
+        r3: 0,
+        regs: [],
+        expected: const_pat_empty(),
+      )
+    } else if node.tag == 9 {
+      EmatchInst(tag: 5, reg:, op: node.op, r1: 0, r2: 0, r3: 0, regs: cregs, expected: const_pat_empty())
+    } else if node.tag == 10 {
+      EmatchInst(
+        tag: 6,
+        reg:,
+        op: 0,
+        r1: get_int(cregs, 0, 0),
+        r2: get_int(cregs, 1, 0),
+        r3: get_int(cregs, 2, 0),
+        regs: [],
+        expected: const_pat_empty(),
+      )
+    } else {
+      EmatchInst(tag: 7, reg:, op: node.op, r1: 0, r2: 0, r3: 0, regs: cregs, expected: const_pat_empty())
+    };
+    st1 with { insts = st1.insts.push(inst) }
+  }
+}
+
+/// Compiles an already-validated `EPat` into a flat-arena bytecode [EmatchProgram].
+///
+/// ## Params
+/// - [pat]: validated `EPat`.
+///
+/// ## Returns
+/// Compiled [EmatchProgram].
+ematch_compile_valid(pat: EPat) -> EmatchProgram {
+  vars = epat_collect_vars(pat);
+  var_slots = loop i {
+    initial .m: int ->? int = Map();
+    while i < vars.len;
+    m' = m.set(get_int(vars, i, 0), i);
+  }.m;
+  init_st = CompileState(
+    var_first_reg: fill_ints(vars.len, -1),
+    insts: [inst_bind_root()],
+    next_reg: 1,
+    q_pid: [pat.root],
+    q_reg: [0],
+  );
+  // BFS traversal emitting match and non-linear equality check instructions.
+  done_st = loop {
+    initial head = 0;
+    initial .st = init_st;
+    while head < st.q_pid.len;
+    pid = get_int(st.q_pid, head, 0);
+    reg = get_int(st.q_reg, head, 0);
+    nd = pat.nodes[pid] else #outOfBounds -> epat_node_empty();
+    st' = emit_pat_node(st, var_slots, nd, reg);
+    head' = head + 1;
+  }.st;
+  var_regs = loop i {
+    initial .out: [int] = [];
+    while i < done_st.var_first_reg.len;
+    r = get_int(done_st.var_first_reg, i, -1);
+    out' = out.push(if r >= 0 then r else 0);
+  }.out;
+  EmatchProgram(
+    instructions: done_st.insts,
+    num_regs: done_st.next_reg,
+    vars:,
+    var_regs:,
+    var_slots:,
+    root_filter: rf_from_pat(epat_root_node(pat)),
+  )
+}
+
+/// Validates [pat] and compiles it into a flat-arena bytecode [EmatchProgram].
+///
+/// ## Params
+/// - [pat]: candidate `EPat`.
+///
+/// ## Returns
+/// [EmatchCompileResult] with `err.tag == 0` on success.
+ematch_compile(pat: EPat) -> EmatchCompileResult {
+  verr = epat_validate(pat, default_max_pat_nodes());
+  if !em_err_is_ok(verr) { EmatchCompileResult(program: ematch_program_empty(), err: verr) } else {
+    EmatchCompileResult(program: ematch_compile_valid(pat), err: em_err_ok())
+  }
+}

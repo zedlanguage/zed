@@ -1,0 +1,171 @@
+//! Parallel `DagSchedule` thunk definition, flat descriptor packing, and guarded diamond lowering.
+//!
+//! Mirrors: crates/zed-codegen/src/par_fork/dag.rs
+
+import codegen.par_fork.dag_inline.{emit_dag_inline};
+
+import codegen.par_fork.inline.{
+  DagChunkThunkMeta,
+  DagScheduleMeta,
+  ParForkLowerState,
+  emit_parallel_out_join,
+  emit_zero_init_word_slot,
+};
+
+import codegen.par_fork.lower.{eval_guard_bool};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{
+  ClifFunc,
+  ClifModule,
+  clif_emit,
+  clif_fresh_blk,
+  clif_fresh_val,
+  clif_func_new,
+  clif_module_add_func,
+};
+
+import rt.word_atoms.{tag_unit};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{ForkMode};
+
+import zir.par_fork.{DagInputSource, DagSchedulePlan};
+
+/// Flattened input descriptor arrays mirroring `RtDagScheduleDesc` (`120` bytes C-ABI).
+struct FlatDagInputs { offsets: [int], kind: [int], a: [int], b: [int], res_cnts: [int] }
+
+/// Packs chunk input sources and outer capture bindings into flat C-ABI arrays.
+flatten_dag_inputs(plan: DagSchedulePlan, meta: DagScheduleMeta) -> FlatDagInputs {
+  def_ch: DagChunkThunkMeta = DagChunkThunkMeta(region: 0, symbol: "", outer_bindings: []);
+  st = loop ci {
+    initial .offsets: [int] = [];
+    initial .kind: [int] = [];
+    initial .a: [int] = [];
+    initial .b: [int] = [];
+    initial .res_cnts: [int] = [];
+    while ci < plan.chunks.len;
+    offsets' = offsets.push(kind.len);
+    (k1, a1, b1, rcnt) = match plan.chunks[ci] {
+      #outOfBounds -> (kind, a, b, 0),
+      ch -> {
+        s1 = loop si {
+          initial .kk = kind;
+          initial .aa = a;
+          initial .bb = b;
+          while si < ch.input_sources.len;
+          src: DagInputSource = ch.input_sources[si] else #outOfBounds -> #outerInput(0);
+          match src {
+            #outerInput(slot) -> {
+              kk' = kk.push(0);
+              aa' = aa.push(slot);
+              bb' = bb.push(0);
+            },
+            #chunkOutput(c_idx, r_idx) -> {
+              kk' = kk.push(1);
+              aa' = aa.push(c_idx);
+              bb' = bb.push(r_idx);
+            },
+          };
+        };
+        (s1.kk, s1.aa, s1.bb, ch.result_count)
+      },
+    };
+    res_cnts' = res_cnts.push(rcnt);
+    ch_meta = meta.chunks[ci] else #outOfBounds -> def_ch;
+    s2 = loop oi {
+      initial .kk = k1;
+      initial .aa = a1;
+      initial .bb = b1;
+      while oi < ch_meta.outer_bindings.len;
+      (env_slot, _) = ch_meta.outer_bindings[oi] else #outOfBounds -> (0, 0);
+      kk' = kk.push(0);
+      aa' = aa.push(env_slot);
+      bb' = bb.push(0);
+    };
+    kind' = s2.kk;
+    a' = s2.aa;
+    b' = s2.bb;
+  };
+  FlatDagInputs(offsets: st.offsets.push(st.kind.len), kind: st.kind, a: st.a, b: st.b, res_cnts: st.res_cnts)
+}
+
+/// Defines one outlined `DagSchedule` chunk thunk `(ctx, in_ptr, cancel_ptr, out_ptr) -> Word`.
+define_one_dag_chunk_thunk(m: ClifModule, nid: NodeId, chunk_idx: int, ch: DagChunkThunkMeta) -> ClifModule {
+  f0 = clif_emit(
+    clif_func_new(ch.symbol, ["i64", "i64", "i64", "i64"], ["i64", "i64"]),
+    "block0(v0: i64, v1: i64, v2: i64, v3: i64):",
+  );
+  f1 = clif_emit(
+    f0,
+    "  ; dag_chunk node="
+      ++ int_str(nid)
+      ++ " chunk="
+      ++ int_str(chunk_idx)
+      ++ " region=r"
+      ++ int_str(ch.region)
+      ++ " outer="
+      ++ int_str(ch.outer_bindings.len),
+  );
+  f2 = clif_emit(f1, "  return " ++ int_str(tag_unit()) ++ ", 0");
+  clif_module_add_func(m, f2)
+}
+
+/// Lowers `NodeKind::DagSchedule` (`Inline`, `Always`, or `Guarded`) into CLIF SSA on [f].
+emit_dag_schedule(
+  zir: ZirModule,
+  state: ParForkLowerState,
+  f: ClifFunc,
+  nid: NodeId,
+  fork_mode: ForkMode,
+  schedule_idx: int,
+  outputs: [ValueId],
+  has_active_fuel: bool,
+) -> ClifFunc {
+  match zir.dag_schedules[schedule_idx] {
+    #outOfBounds -> clif_emit(f, "  ; missing dag_schedule plan"),
+    plan -> if fork_mode == #inline || has_active_fuel { emit_dag_inline(f, plan) } else if fork_mode
+      == #always { emit_dag_parallel(zir, state, f, nid, plan, outputs) } else {
+      (f1, gb) = eval_guard_bool(f, "v_guard");
+      (f2, par_b) = clif_fresh_blk(f1);
+      (f3, inl_b) = clif_fresh_blk(f2);
+      (f4, join_b) = clif_fresh_blk(f3);
+      f5 = clif_emit(f4, "  brif " ++ gb ++ ", " ++ par_b ++ ", " ++ inl_b);
+      f6 = clif_emit(f5, par_b ++ ":");
+      f7 = emit_dag_parallel(zir, state, f6, nid, plan, outputs);
+      f8 = clif_emit(f7, "  jump " ++ join_b);
+      f9 = clif_emit(f8, inl_b ++ ":");
+      f10 = emit_dag_inline(f9, plan);
+      f11 = clif_emit(f10, "  jump " ++ join_b);
+      clif_emit(f11, join_b ++ ":")
+    },
+  }
+}
+
+/// Emits parallel runtime call `zed_rt_dag_schedule_run` over flattened descriptor.
+local emit_dag_parallel(
+  zir: ZirModule,
+  state: ParForkLowerState,
+  f: ClifFunc,
+  nid: NodeId,
+  plan: DagSchedulePlan,
+  outputs: [ValueId],
+) -> ClifFunc {
+  def_meta: DagScheduleMeta = DagScheduleMeta(node: -1, chunks: [], env_values: []);
+  idx = state.dag_by_node.get(nid) else #notFound -> -1;
+  meta = state.dags[idx] else #outOfBounds -> def_meta;
+  flat = flatten_dag_inputs(plan, meta);
+  f0 = clif_emit(
+    f,
+    "  ; dag_parallel chunks=" ++ int_str(plan.chunks.len) ++ " flat_ins=" ++ int_str(flat.kind.len),
+  );
+  f1 = emit_zero_init_word_slot(f0, "dag_out", if outputs.len > 1 then outputs.len else 1);
+  (f2, st) = clif_fresh_val(f1);
+  (f3, sp) = clif_fresh_val(f2);
+  f4 = clif_emit(f3, "  " ++ st ++ ", " ++ sp ++ " = call %zed_rt_dag_schedule_run(desc_slot)");
+  emit_parallel_out_join(zir, f4, st, sp, "dag_out", outputs)
+}

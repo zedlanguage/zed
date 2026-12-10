@@ -1,0 +1,327 @@
+//! First-pass compaction helpers: splicing, substitution flattening, BFS IDs, and arena allocation.
+//!
+//! Mirrors: crates/zed-opt/src/laws/compact.rs (`splice_insertions`, `flatten_substitutions`,
+//! `assign_reachable_ids`, `remap_edge_fact`, `allocate_empty_arenas`) in pure `SyntaxMode::DotAssign` Zed
+//! directly over live `ZirModule` in strictly `O(V + E)` iterative time.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import opt.laws.compact_plans.{enqueue_child_regions, visit_region};
+
+import opt.laws.index_batch.{InsertBefore, RewriteBatch, batch_is_dead};
+
+import opt.laws.op_mask.{edge_fact_of, node_outputs_arr};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{AliasClass, EdgeFact};
+
+import zir.hash.util.{default_func_def, default_node, default_region, default_value_def};
+
+import zir.ir.{Region, ValueDef, ZirModule};
+
+/// Dense pre-to-post compaction identifier tables built in one BFS pass.
+///
+/// ## Fields
+/// - [region_map]: `old_rid -> new_rid` (`-1` when unreachable).
+/// - [node_map]: `old_nid -> new_nid` (`-1` when dead or unreachable).
+/// - [value_map]: `old_vid -> new_vid` (`-1` when dead or unreachable).
+/// - [reachable_regions]: Ordered list of surviving source `RegionId`s.
+struct CompactMaps { region_map: [int], node_map: [int], value_map: [int], reachable_regions: [int] }
+
+/// Splices deferred [insertions] immediately before their anchor nodes in `O(V + E)` FIFO order.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [insertions]: Deferred `InsertBefore` list.
+///
+/// ## Returns
+/// Updated `ZirModule` with inserted nodes spliced into `regions[r].nodes`.
+splice_insertions(m: ZirModule, insertions: [InsertBefore]) -> ZirModule = if insertions.len == 0 { m } else {
+  lists = loop i {
+    initial .hd = fill_ints(m.nodes.len, -1);
+    initial .tl = fill_ints(m.nodes.len, -1);
+    initial .vals: [int] = [];
+    initial .nx: [int] = [];
+    initial .rcnt = fill_ints(m.regions.len, 0);
+    while i < insertions.len;
+    ins = insertions[i] else #outOfBounds -> InsertBefore(region: -1, anchor: -1, new_nid: -1);
+    if ins.anchor >= 0 && ins.anchor < hd.len && ins.region >= 0 && ins.region < rcnt.len {
+      idx = vals.len;
+      vals' = vals.push(ins.new_nid);
+      nx1 = nx.push(-1);
+      prev_tl = get_int(tl, ins.anchor, -1);
+      if prev_tl < 0 {
+        hd' = set_int(hd, ins.anchor, idx);
+        tl' = set_int(tl, ins.anchor, idx);
+        nx' = nx1;
+      } else {
+        nx' = set_int(nx1, prev_tl, idx);
+        tl' = set_int(tl, ins.anchor, idx);
+      };
+      rcnt' = set_int(rcnt, ins.region, get_int(rcnt, ins.region, 0) + 1);
+    };
+  };
+  regs2 = loop rid {
+    initial .rs = m.regions;
+    while rid < m.regions.len;
+    if get_int(lists.rcnt, rid, 0) > 0 {
+      reg: Region = rs[rid] else #outOfBounds -> default_region();
+      rebuilt = loop ni {
+        initial .out: [int] = [];
+        while ni < reg.nodes.len;
+        nid = get_int(reg.nodes, ni, -1);
+        with_ins = loop {
+          initial cur = get_int(lists.hd, nid, -1);
+          initial .acc = out;
+          while cur >= 0;
+          acc' = acc.push(get_int(lists.vals, cur, -1));
+          cur' = get_int(lists.nx, cur, -1);
+        }.acc;
+        out' = with_ins.push(nid);
+      }.out;
+      rs' = rs.set(rid, reg with { nodes = rebuilt }) else #outOfBounds -> [];
+    };
+  }.rs;
+  m with { regions = regs2 }
+};
+
+/// Path-compresses substitution chains in [subst] in `O(|V|)` time (cycle-safe).
+///
+/// Mirrors `compact.rs::flatten_substitutions`.
+///
+/// ## Params
+/// - [subst]: `ValueId -> replacement ValueId` (`-1` when unmapped).
+///
+/// ## Returns
+/// Flattened substitution array.
+flatten_substitutions_impl(subst: [int]) -> [int] {
+  lim = subst.len;
+  loop start {
+    initial .s = subst;
+    initial done = fill_bools(lim, false);
+    while start < lim;
+    if !get_bool(done, start, false) {
+      first = get_int(s, start, -1);
+      if first < 0 {
+        done' = set_bool(done, start, true);
+      } else {
+        walk = loop {
+          initial .cur = first;
+          initial .trail: [int] = [start];
+          initial stopped = false;
+          while !stopped;
+          nxt = get_int(s, cur, -1);
+          if nxt < 0 {
+            stopped' = true;
+          } else if get_bool(done, cur, false) {
+            cur' = nxt;
+            stopped' = true;
+          } else if nxt == cur || trail.len >= lim {
+            stopped' = true;
+          } else {
+            trail' = trail.push(cur);
+            cur' = nxt;
+          };
+        };
+        upd = loop ti {
+          initial .su = s;
+          initial .du = done;
+          while ti < walk.trail.len;
+          idx = get_int(walk.trail, ti, -1);
+          su' = set_int(su, idx, walk.cur);
+          du' = set_bool(du, idx, true);
+        };
+        s' = upd.su;
+        done' = upd.du;
+      };
+    };
+  }.s
+}
+
+/// Assigns dense IDs to params and live nodes of one BFS region [rid], enqueueing child regions.
+local assign_region_ids(
+  m: ZirModule,
+  batch: RewriteBatch,
+  rid: int,
+  rm: [int],
+  nm: [int],
+  vm: [int],
+  nr: int,
+  nn: int,
+  nv: int,
+  q: [int],
+) -> ([int], [int], [int], int, int, int, [int]) {
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  p_upd = loop pi {
+    initial .vm1 = vm;
+    initial .nv1 = nv;
+    while pi < reg.params.len;
+    vm1' = set_int(vm1, get_int(reg.params, pi, -1), nv1);
+    nv1' = nv1 + 1;
+  };
+  n_upd = loop ni {
+    initial .rm2 = rm;
+    initial .nm2 = nm;
+    initial .vm2 = p_upd.vm1;
+    initial .nr2 = nr;
+    initial .nn2 = nn;
+    initial .nv2 = p_upd.nv1;
+    initial .q2 = q;
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    if !batch_is_dead(batch, nid) {
+      nm2' = set_int(nm2, nid, nn2);
+      nn2' = nn2 + 1;
+      outs = node_outputs_arr(m, nid);
+      o_upd = loop oi {
+        initial .vmo = vm2;
+        initial .nvo = nv2;
+        while oi < outs.len;
+        vmo' = set_int(vmo, get_int(outs, oi, -1), nvo);
+        nvo' = nvo + 1;
+      };
+      vm2' = o_upd.vmo;
+      nv2' = o_upd.nvo;
+      if nid >= 0 && nid < m.nodes.len {
+        k = (m.nodes[nid] else #outOfBounds -> default_node()).kind;
+        (rm3, nr3, q3) = enqueue_child_regions(m, k, rm2, nr2, q2);
+        rm2' = rm3;
+        nr2' = nr3;
+        q2' = q3;
+      };
+    };
+  };
+  (n_upd.rm2, n_upd.nm2, n_upd.vm2, n_upd.nr2, n_upd.nn2, n_upd.nv2, n_upd.q2)
+}
+
+/// Assigns dense post-compaction region, node, and value IDs via BFS from module functions.
+///
+/// ## Params
+/// - [m]: Spliced `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Populated [CompactMaps].
+assign_reachable_ids(m: ZirModule, batch: RewriteBatch) -> CompactMaps {
+  seed = loop fi {
+    initial .rm = fill_ints(m.regions.len, -1);
+    initial .nr = 0;
+    initial .q: [int] = [];
+    while fi < m.funcs.len;
+    fd = m.funcs[fi] else #outOfBounds -> default_func_def();
+    (rm2, nr2, q2) = visit_region(fd.body, rm, nr, q);
+    rm' = rm2;
+    nr' = nr2;
+    q' = q2;
+  };
+  res = loop {
+    initial head = 0;
+    initial .rm = seed.rm;
+    initial .nm = fill_ints(m.nodes.len, -1);
+    initial .vm = fill_ints(m.values.len, -1);
+    initial .reach: [int] = [];
+    initial nr = seed.nr;
+    initial nn = 0;
+    initial nv = 0;
+    initial q = seed.q;
+    while head < q.len;
+    rid = get_int(q, head, -1);
+    head' = head + 1;
+    reach' = reach.push(rid);
+    (rm2, nm2, vm2, nr2, nn2, nv2, q2) = assign_region_ids(m, batch, rid, rm, nm, vm, nr, nn, nv, q);
+    rm' = rm2;
+    nm' = nm2;
+    vm' = vm2;
+    nr' = nr2;
+    nn' = nn2;
+    nv' = nv2;
+    q' = q2;
+  };
+  CompactMaps(region_map: res.rm, node_map: res.nm, value_map: res.vm, reachable_regions: res.reach)
+}
+
+/// Remaps `#region(old_r)` on [fact] through [region_map] (falling back to `#unknown`).
+local remap_edge_fact(fact: EdgeFact, region_map: [int]) -> EdgeFact = match fact.alias {
+  #region(old_r) -> {
+    new_r = get_int(region_map, old_r, -1);
+    al: AliasClass = if new_r >= 0 then #region(new_r) else #unknown;
+    fact with { alias = al }
+  },
+  _ -> fact,
+};
+
+/// Allocates empty `Region`, parameter values, and live node output values for [old_rid].
+local allocate_one_region(
+  src: ZirModule,
+  maps: CompactMaps,
+  old_rid: int,
+  regs: [Region],
+  vals: [ValueDef],
+  facts: [EdgeFact],
+) -> ([Region], [ValueDef], [EdgeFact]) {
+  old_reg: Region = src.regions[old_rid] else #outOfBounds -> default_region();
+  mapped_r = get_int(maps.region_map, old_rid, -1);
+  new_rid = if mapped_r >= 0 then mapped_r else old_rid;
+  p_res = loop pi {
+    initial .v = vals;
+    initial .f = facts;
+    initial .ps: [int] = [];
+    while pi < old_reg.params.len;
+    old_p = get_int(old_reg.params, pi, -1);
+    ef = remap_edge_fact(edge_fact_of(src, old_p), maps.region_map);
+    old_vd = src.values[old_p] else #outOfBounds -> default_value_def();
+    new_vid = v.len;
+    v' = v.push(ValueDef(region: new_rid, origin: #regionParam(new_rid, pi), name: old_vd.name));
+    f' = f.push(ef);
+    ps' = ps.push(new_vid);
+  };
+  regs2 = regs.push(Region(kind: old_reg.kind, params: p_res.ps, nodes: [], results: []));
+  n_res = loop ni {
+    initial .v = p_res.v;
+    initial .f = p_res.f;
+    while ni < old_reg.nodes.len;
+    old_nid = get_int(old_reg.nodes, ni, -1);
+    new_nid = get_int(maps.node_map, old_nid, -1);
+    if new_nid >= 0 {
+      outs = node_outputs_arr(src, old_nid);
+      o_res = loop oi {
+        initial .vo = v;
+        initial .fo = f;
+        while oi < outs.len;
+        old_v = get_int(outs, oi, -1);
+        ef = remap_edge_fact(edge_fact_of(src, old_v), maps.region_map);
+        old_vd = src.values[old_v] else #outOfBounds -> default_value_def();
+        vo' = vo.push(ValueDef(region: new_rid, origin: #nodeOutput(new_nid, oi), name: old_vd.name));
+        fo' = fo.push(ef);
+      };
+      v' = o_res.vo;
+      f' = o_res.fo;
+    };
+  };
+  (regs2, n_res.v, n_res.f)
+}
+
+/// Populates dense `regions`, `values`, and `edge_facts` arenas in [out] in exact BFS order.
+///
+/// ## Params
+/// - [src]: Spliced source `ZirModule`.
+/// - [maps]: Precomputed [CompactMaps].
+/// - [out]: Destination `ZirModule`.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+allocate_empty_arenas(src: ZirModule, maps: CompactMaps, out: ZirModule) -> ZirModule {
+  res = loop ri {
+    initial .regs = out.regions;
+    initial .vals = out.values;
+    initial .facts = out.edge_facts;
+    while ri < maps.reachable_regions.len;
+    old_rid = get_int(maps.reachable_regions, ri, -1);
+    (r2, v2, f2) = allocate_one_region(src, maps, old_rid, regs, vals, facts);
+    regs' = r2;
+    vals' = v2;
+    facts' = f2;
+  };
+  out with { regions = res.regs, values = res.vals, edge_facts = res.facts }
+}

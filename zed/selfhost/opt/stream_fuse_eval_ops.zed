@@ -1,0 +1,464 @@
+//! Per-operator stateless evaluation kernels and exact `FoldAcc` for `StreamPlanExecutor`.
+//!
+//! Mirrors: crates/zed-opt/src/stream_fuse_eval_ops.rs (`failure_tag_of`, `expect_batch`, `apply_map_row`,
+//! `eval_pred_row`, `eval_map_batch`, `eval_where_batch`, `eval_flatmap_batch`, `eval_fused_batch`,
+//! `eval_fold_batch`, `FoldAcc`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed, plus
+//! `eval_fused_push_pull_fold_zero_alloc` from `crates/zed-opt/src/stream_fuse_eval.rs`. Stateful kernels
+//! live in `opt.stream_fuse_eval_state`.
+//!
+//! ## Invariants
+//! - Exact arbitrary-precision `sum` inside [FoldAcc] guarantees order-independent weighted sum and count
+//!   folds across `i64::MIN * i64::MIN` cancellations before checking `[i64::MIN, i64::MAX]`.
+//! - Every row-level map, predicate, flatmap, and fused batch matches Rust failure atoms identically.
+
+import num.int.{I64_MAX, I64_MIN};
+
+import opt.stream_fuse_eval_types.{
+  StreamEvalError,
+  StreamEvalOutcome,
+  StreamRow,
+  canonicalize_rows,
+  checked_add_i64,
+  checked_div_i64,
+  checked_mul_i64,
+  default_overflow_atom,
+  empty_batch_outcome,
+  empty_stream_row,
+  rem_euclid_i64,
+};
+
+import zir.stream_ir_ops.{
+  FusedChainStep,
+  FusedTerminalFold,
+  StreamEffect,
+  StreamFoldOp,
+  StreamMapOp,
+  StreamPredOp,
+  fused_chain_step_effect,
+};
+
+/// Returns the deterministic failure atom tag associated with [effect].
+///
+/// ## Params
+/// - [effect]: Stage `StreamEffect`.
+///
+/// ## Returns
+/// `failure_tag` for `#mayFailPure(failure_tag)`, or `default_overflow_atom` (`1`) otherwise.
+failure_tag_of(effect: StreamEffect) -> int = match effect {
+  #mayFailPure(tag) -> tag,
+  #pure -> default_overflow_atom(),
+  #impure(_) -> default_overflow_atom(),
+};
+
+/// Extracts a Z-set batch from `values[idx]`, propagating failure atoms or rejecting scalars.
+///
+/// ## Params
+/// - [values]: Evaluated outcomes for earlier stages in the current wave.
+/// - [idx]: Upstream stage index.
+/// - [consumer_stage]: Consumer stage ID for error diagnostics.
+///
+/// ## Returns
+/// `#batchOk([StreamRow])`, `#propagatedAtom(tag)`, or `#expectedBatchInput(consumer_stage)`.
+expect_batch(values: [StreamEvalOutcome], idx: int, consumer_stage: int) -> #batchOk([StreamRow])
+  | #propagatedAtom(int)
+  | StreamEvalError {
+  // Explicitly match `#outOfBounds` so tagged-union variants are never caught by `else _`.
+  outcome = values[idx] else #outOfBounds -> empty_batch_outcome();
+  match outcome {
+    #value(v) -> match v {
+      #batch(rows) -> #batchOk(rows),
+      #scalar(_) -> #expectedBatchInput(consumer_stage),
+    },
+    #failureAtom(tag) -> #propagatedAtom(tag),
+  }
+}
+
+/// Applies one `StreamMapOp` to [row] under [effect], reporting `#failAtom(tag)` on overflow/div0.
+///
+/// ## Params
+/// - [row]: Input `StreamRow`.
+/// - [op]: Typed `StreamMapOp`.
+/// - [effect]: Enclosing stage `StreamEffect`.
+///
+/// ## Returns
+/// Mapped `StreamRow` or `#failAtom(tag)`.
+apply_map_row(row: StreamRow, op: StreamMapOp, effect: StreamEffect) -> StreamRow | #failAtom(int) {
+  tag = failure_tag_of(effect);
+  match op {
+    #identity -> row,
+    #addConst(c) -> match checked_add_i64(row.val, c) {
+      #overflow -> #failAtom(tag),
+      val -> StreamRow(key: row.key, val:, weight: row.weight),
+    },
+    #mulConst(c) -> match checked_mul_i64(row.val, c) {
+      #overflow -> #failAtom(tag),
+      val -> StreamRow(key: row.key, val:, weight: row.weight),
+    },
+    #checkedDivConst(d) -> match checked_div_i64(row.val, d) {
+      #overflow -> #failAtom(tag),
+      val -> StreamRow(key: row.key, val:, weight: row.weight),
+    },
+    #keyAffine(slope, offset) -> match checked_mul_i64(row.key, slope) {
+      #overflow -> #failAtom(tag),
+      prod -> match checked_add_i64(prod, offset) {
+        #overflow -> #failAtom(tag),
+        key -> StreamRow(key:, val: row.val, weight: row.weight),
+      },
+    },
+    #keyMod(modulus) -> match rem_euclid_i64(row.key, modulus) {
+      #overflow -> #failAtom(tag),
+      key -> StreamRow(key:, val: row.val, weight: row.weight),
+    },
+    #tagValue(mix) -> StreamRow(
+      key: row.key,
+      val: bitXor(row.val, bitAnd(mix, 4294967295)),
+      weight: row.weight,
+    ),
+    #externalPort(port_id) -> match checked_add_i64(row.val, bitAnd(port_id, 4294967295)) {
+      #overflow -> #failAtom(tag),
+      val -> StreamRow(key: row.key, val:, weight: row.weight),
+    },
+  }
+}
+
+/// Evaluates one `StreamPredOp` on [row] under [effect].
+///
+/// ## Params
+/// - [row]: Input `StreamRow`.
+/// - [pred]: Typed `StreamPredOp`.
+/// - [effect]: Enclosing stage `StreamEffect`.
+///
+/// ## Returns
+/// `#predPass`, `#predDrop`, or `#failAtom(tag)`.
+eval_pred_row(row: StreamRow, pred: StreamPredOp, effect: StreamEffect) -> #predPass
+  | #predDrop
+  | #failAtom(int) {
+  tag = failure_tag_of(effect);
+  match pred {
+    #alwaysTrue -> #predPass,
+    #valueGt(t) -> if row.val > t then #predPass else #predDrop,
+    #valueLt(t) -> if row.val < t then #predPass else #predDrop,
+    #valueModEq(modulus, rem) -> match rem_euclid_i64(row.val, modulus) {
+      #overflow -> #failAtom(tag),
+      r -> if r == rem then #predPass else #predDrop,
+    },
+    #keyGe(t) -> if row.key >= t then #predPass else #predDrop,
+    #keyLt(t) -> if row.key < t then #predPass else #predDrop,
+  }
+}
+
+/// Evaluates a standalone `Map` stage over [rows], canonicalizing the output Z-set batch.
+///
+/// ## Params
+/// - [rows]: Canonical upstream batch.
+/// - [op]: Map operator.
+/// - [effect]: Stage `StreamEffect`.
+///
+/// ## Returns
+/// `StreamEvalOutcome` (`#value(#batch(...))` or `#failureAtom(tag)`).
+eval_map_batch(rows: [StreamRow], op: StreamMapOp, effect: StreamEffect) -> StreamEvalOutcome {
+  def_r = empty_stream_row();
+  res = loop i {
+    initial .out: [StreamRow] = [];
+    initial .failed = false;
+    initial .atom = 0;
+    while i < rows.len && !failed;
+    row = rows[i] else #outOfBounds -> def_r;
+    match apply_map_row(row, op, effect) {
+      StreamRow(key:, val:, weight:) -> {
+        out' = out.push(StreamRow(key:, val:, weight:));
+      },
+      #failAtom(a) -> {
+        failed' = true;
+        atom' = a;
+      },
+    };
+  };
+  if res.failed { #failureAtom(res.atom) } else {
+    match canonicalize_rows(res.out, failure_tag_of(effect)) {
+      #okBatch(canon) -> #value(#batch(canon)),
+      #failAtom(a) -> #failureAtom(a),
+    }
+  }
+}
+
+/// Evaluates a standalone `Where` filter stage over [rows].
+///
+/// ## Params
+/// - [rows]: Canonical upstream batch.
+/// - [pred]: Filter predicate.
+/// - [effect]: Stage `StreamEffect`.
+///
+/// ## Returns
+/// `StreamEvalOutcome` (`#value(#batch(...))` or `#failureAtom(tag)`).
+eval_where_batch(rows: [StreamRow], pred: StreamPredOp, effect: StreamEffect) -> StreamEvalOutcome {
+  def_r = empty_stream_row();
+  res = loop i {
+    initial .out: [StreamRow] = [];
+    initial .failed = false;
+    initial .atom = 0;
+    while i < rows.len && !failed;
+    row = rows[i] else #outOfBounds -> def_r;
+    v = eval_pred_row(row, pred, effect);
+    // `#predPass` keeps the row, `#predDrop` skips it, and a failure atom stops the batch.
+    out' = match v { #predPass -> out.push(row), _ -> out };
+    failed' = match v { #failAtom(_) -> true, _ -> false };
+    atom' = match v { #failAtom(a) -> a, _ -> atom };
+  };
+  if res.failed then #failureAtom(res.atom) else #value(#batch(res.out))
+}
+
+/// Evaluates a `FlatMap` stage replicating each mapped row [fanout] times (`val + rep`).
+///
+/// ## Params
+/// - [rows]: Canonical upstream batch.
+/// - [fanout]: Replication count per input row.
+/// - [op]: Per-row base map operator.
+/// - [effect]: Stage `StreamEffect`.
+///
+/// ## Returns
+/// `StreamEvalOutcome` (`#value(#batch(...))` or `#failureAtom(tag)`).
+eval_flatmap_batch(
+  rows: [StreamRow],
+  fanout: int,
+  op: StreamMapOp,
+  effect: StreamEffect,
+) -> StreamEvalOutcome {
+  def_r = empty_stream_row();
+  tag = failure_tag_of(effect);
+  res = loop i {
+    initial .out: [StreamRow] = [];
+    initial .failed = false;
+    initial .atom = 0;
+    while i < rows.len && !failed;
+    row = rows[i] else #outOfBounds -> def_r;
+    match apply_map_row(row, op, effect) {
+      #failAtom(a) -> {
+        failed' = true;
+        atom' = a;
+      },
+      StreamRow(key:, val: base_val, weight:) -> {
+        rep_res = loop rep {
+          initial .acc = out;
+          initial .rep_fail = false;
+          while rep < fanout && !rep_fail;
+          match checked_add_i64(base_val, rep) {
+            #overflow -> {
+              rep_fail' = true;
+            },
+            v -> {
+              acc' = acc.push(StreamRow(key:, val: v, weight:));
+            },
+          };
+        };
+        if rep_res.rep_fail {
+          failed' = true;
+          atom' = tag;
+        } else {
+          out' = rep_res.acc;
+        };
+      },
+    };
+  };
+  if res.failed { #failureAtom(res.atom) } else {
+    match canonicalize_rows(res.out, tag) {
+      #okBatch(canon) -> #value(#batch(canon)),
+      #failAtom(a) -> #failureAtom(a),
+    }
+  }
+}
+
+/// Runs all fused [steps] over a single [row] in strict order without allocating batches.
+///
+/// ## Params
+/// - [row]: Starting `StreamRow`.
+/// - [steps]: Ordered `FusedChainStep` list.
+///
+/// ## Returns
+/// `#rowKeep(StreamRow)`, `#rowDrop`, or `#failAtom(tag)`.
+eval_fused_steps_row(row: StreamRow, steps: [FusedChainStep]) -> #rowKeep(StreamRow)
+  | #rowDrop
+  | #failAtom(int) {
+  def_step: FusedChainStep = #mapStep(#identity, #pure);
+  res = loop j {
+    initial .cur = row;
+    initial .status = 0;
+    initial .atom = 0;
+    while j < steps.len && status == 0;
+    step = steps[j] else #outOfBounds -> def_step;
+    match step {
+      #mapStep(op, eff) -> match apply_map_row(cur, op, eff) {
+        StreamRow(key:, val:, weight:) -> {
+          cur' = StreamRow(key:, val:, weight:);
+        },
+        #failAtom(a) -> {
+          status' = 2;
+          atom' = a;
+        },
+      },
+      #whereStep(pred, eff) -> {
+        v = eval_pred_row(cur, pred, eff);
+        // Status codes: `0` keeps the row flowing, `1` drops it, `2` carries a failure atom.
+        status' = match v { #predPass -> 0, #predDrop -> 1, #failAtom(_) -> 2 };
+        atom' = match v { #failAtom(a) -> a, _ -> atom };
+      },
+    };
+  };
+  if res.status == 0 { #rowKeep(res.cur) } else if res.status == 1 { #rowDrop } else { #failAtom(res.atom) }
+}
+
+/// Evaluates a batch-producing `FusedPushPull` stage (without terminal fold) over [rows].
+///
+/// ## Params
+/// - [rows]: Canonical upstream batch.
+/// - [steps]: Ordered fused `Map` / `Where` steps.
+/// - [effect]: Enclosing stage `StreamEffect`.
+///
+/// ## Returns
+/// `StreamEvalOutcome` (`#value(#batch(...))` or `#failureAtom(tag)`).
+eval_fused_batch(rows: [StreamRow], steps: [FusedChainStep], effect: StreamEffect) -> StreamEvalOutcome {
+  def_r = empty_stream_row();
+  def_step: FusedChainStep = #mapStep(#identity, #pure);
+  res = loop i {
+    initial .out: [StreamRow] = [];
+    initial .failed = false;
+    initial .atom = 0;
+    while i < rows.len && !failed;
+    row = rows[i] else #outOfBounds -> def_r;
+    v = eval_fused_steps_row(row, steps);
+    // `#rowKeep` appends the mapped row, `#rowDrop` skips it, and a failure atom stops the batch.
+    out' = match v { #rowKeep(mapped) -> out.push(mapped), _ -> out };
+    failed' = match v { #failAtom(_) -> true, _ -> false };
+    atom' = match v { #failAtom(a) -> a, _ -> atom };
+  };
+  if res.failed { #failureAtom(res.atom) } else {
+    // Consolidation overflow belongs to the final fused step (only non-pair-injective tail).
+    collapse_eff = if steps.len > 0 {
+      fused_chain_step_effect(steps[steps.len - 1] else #outOfBounds -> def_step)
+    } else { effect };
+    match canonicalize_rows(res.out, failure_tag_of(collapse_eff)) {
+      #okBatch(canon) -> #value(#batch(canon)),
+      #failAtom(a) -> #failureAtom(a),
+    }
+  }
+}
+
+/// Exact order-independent fold accumulator (`FoldAcc`).
+///
+/// ## Fields
+/// - [op]: Terminal `StreamFoldOp`.
+/// - [sum]: Exact arbitrary-precision running sum for weighted sum / count.
+/// - [min_max]: Running minimum or maximum value across positive-weight rows (`0` if empty).
+/// - [seen]: `true` once at least one positive-weight row has been observed.
+struct FoldAcc { op: StreamFoldOp, sum: int, min_max: int, seen: bool }
+
+/// Initializes a fresh [FoldAcc] for [op].
+///
+/// ## Params
+/// - [op]: Terminal `StreamFoldOp`.
+///
+/// ## Returns
+/// Zeroed [FoldAcc].
+fold_acc_new(op: StreamFoldOp) -> FoldAcc = FoldAcc(op:, sum: 0, min_max: 0, seen: false);
+
+/// Accumulates one [row] into [acc] using exact integer arithmetic with zero intermediate overflow.
+///
+/// ## Params
+/// - [acc]: Current [FoldAcc].
+/// - [row]: Incoming `StreamRow`.
+///
+/// ## Returns
+/// Updated [FoldAcc].
+fold_acc_push(acc: FoldAcc, row: StreamRow) -> FoldAcc = match acc.op {
+  #sumWeighted -> acc with { sum = acc.sum + row.val * row.weight },
+  #countWeighted -> acc with { sum = acc.sum + row.weight },
+  #minValue -> if row.weight > 0 {
+    acc with { min_max = if acc.seen then min(acc.min_max, row.val) else row.val, seen = true }
+  } else { acc },
+  #maxValue -> if row.weight > 0 {
+    acc with { min_max = if acc.seen then max(acc.min_max, row.val) else row.val, seen = true }
+  } else { acc },
+};
+
+/// Finalizes [acc] into a signed 64-bit scalar or `#failAtom(tag)` on range overflow.
+///
+/// ## Params
+/// - [acc]: Completed [FoldAcc].
+/// - [effect]: Terminal fold `StreamEffect`.
+///
+/// ## Returns
+/// `#scalarOk(int)` or `#failAtom(tag)`.
+fold_acc_finish(acc: FoldAcc, effect: StreamEffect) -> #scalarOk(int) | #failAtom(int) {
+  tag = failure_tag_of(effect);
+  match acc.op {
+    #sumWeighted -> if acc.sum < I64_MIN || acc.sum > I64_MAX { #failAtom(tag) } else { #scalarOk(acc.sum) },
+    #countWeighted -> if acc.sum < I64_MIN || acc.sum > I64_MAX { #failAtom(tag) } else {
+      #scalarOk(acc.sum)
+    },
+    #minValue -> #scalarOk(acc.min_max),
+    #maxValue -> #scalarOk(acc.min_max),
+  }
+}
+
+/// Evaluates a standalone terminal `Fold` stage over [rows].
+///
+/// ## Params
+/// - [rows]: Canonical upstream batch.
+/// - [op]: Fold operator.
+/// - [effect]: Stage `StreamEffect`.
+///
+/// ## Returns
+/// `StreamEvalOutcome` (`#value(#scalar(...))` or `#failureAtom(tag)`).
+eval_fold_batch(rows: [StreamRow], op: StreamFoldOp, effect: StreamEffect) -> StreamEvalOutcome {
+  def_r = empty_stream_row();
+  acc = loop i {
+    initial .a = fold_acc_new(op);
+    while i < rows.len;
+    a' = fold_acc_push(a, rows[i] else #outOfBounds -> def_r);
+  }.a;
+  match fold_acc_finish(acc, effect) {
+    #scalarOk(v) -> #value(#scalar(v)),
+    #failAtom(tag) -> #failureAtom(tag),
+  }
+}
+
+/// Runs a fused chain with a terminal fold over [input] without building any batch.
+///
+/// Rows with weight `0` are skipped. A `Map` failure stops the scan and returns its atom; a failing `Where`
+/// predicate drops the row. Surviving rows feed the fold accumulator.
+///
+/// ## Params
+/// - [input]: Canonical upstream batch.
+/// - [steps]: Ordered fused `Map` / `Where` steps.
+/// - [fold]: Terminal fold operator and effect.
+///
+/// ## Returns
+/// `#value(#scalar(v))` or `#failureAtom(tag)`.
+eval_fused_push_pull_fold_zero_alloc(
+  input: [StreamRow],
+  steps: [FusedChainStep],
+  fold: FusedTerminalFold,
+) -> StreamEvalOutcome {
+  def_r = empty_stream_row();
+  res = loop i {
+    initial .acc = fold_acc_new(fold.op);
+    initial .failed = false;
+    initial .atom = 0;
+    while i < input.len && !failed;
+    row = input[i] else #outOfBounds -> def_r;
+    // Zero-weight rows carry no multiplicity and never reach the chain.
+    if row.weight != 0 {
+      v = eval_fused_steps_row(row, steps);
+      // `#rowKeep` feeds the accumulator, `#rowDrop` skips the row, an atom stops the scan.
+      acc' = match v { #rowKeep(cur) -> fold_acc_push(acc, cur), _ -> acc };
+      failed' = match v { #failAtom(_) -> true, _ -> false };
+      atom' = match v { #failAtom(a) -> a, _ -> atom };
+    };
+  };
+  if res.failed { #failureAtom(res.atom) } else {
+    match fold_acc_finish(res.acc, fold.effect) {
+      #scalarOk(v) -> #value(#scalar(v)),
+      #failAtom(a) -> #failureAtom(a),
+    }
+  }
+}

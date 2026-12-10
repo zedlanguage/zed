@@ -1,0 +1,135 @@
+//! Emits ISO C11 canonical helper definitions (`_abi_hash`, `_str_of`, `_str_cmp`, `_free`, UTF-8 check).
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_export/emit_helpers.rs
+
+import codegen.c_abi.classify_targets.{CallAbiPlan};
+
+import codegen.ffi_export.spec.{BoundaryCheckStep, ExportFnSpec, ExportManifest, ExportedFnPlan};
+
+import codegen.s1_core.str_util.{str_to_upper_ascii};
+
+import hash.digest.{digest_zero};
+
+/// Emits static RFC 3629 UTF-8 validator helper `<prefix>__valid_utf8`.
+local emit_utf8_validator(pfx: Utf8String) -> Utf8String {
+  "static int "
+    ++ pfx
+    ++ "__valid_utf8(const uint8_t *p, size_t n) {\n"
+    ++ "    size_t i = 0U;\n    while (i < n) {\n        uint8_t b0 = p[i];\n"
+    ++ "        if (b0 < 0x80U) {\n            i += 1U;\n"
+    ++ "        } else if (b0 >= 0xC2U && b0 <= 0xDFU) {\n"
+    ++ "            if (i + 1U >= n || (p[i + 1U] & 0xC0U) != 0x80U) { return 0; }\n"
+    ++ "            i += 2U;\n        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {\n"
+    ++ "            if (i + 2U >= n) { return 0; }\n            uint8_t b1 = p[i + 1U];\n"
+    ++ "            uint8_t b2 = p[i + 2U];\n"
+    ++ "            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) { return 0; }\n"
+    ++ "            if ((b0 == 0xE0U && b1 < 0xA0U) || (b0 == 0xEDU && b1 >= 0xA0U)) { return 0; }\n"
+    ++ "            i += 3U;\n        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {\n"
+    ++ "            if (i + 3U >= n) { return 0; }\n            uint8_t b1 = p[i + 1U];\n"
+    ++ "            uint8_t b2 = p[i + 2U];\n            uint8_t b3 = p[i + 3U];\n"
+    ++ "            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U)"
+    ++ " { return 0; }\n"
+    ++ "            if ((b0 == 0xF0U && b1 < 0x90U) || (b0 == 0xF4U && b1 >= 0x90U)) { return 0; }\n"
+    ++ "            i += 4U;\n        } else {\n            return 0;\n        }\n    }\n    return 1;\n}\n\n"
+}
+
+/// Default empty [ExportedFnPlan] for unreachable bounds arms.
+local empty_fp(manifest: ExportManifest) -> ExportedFnPlan = ExportedFnPlan(
+  spec: ExportFnSpec(
+    c_symbol: "",
+    zed_name: "",
+    kind: #cExport,
+    params: [],
+    ret_c_ty: 0,
+    ret_mode: #directValue,
+    monomorph_args: [],
+    failure_atoms: [],
+  ),
+  call_abi: CallAbiPlan(
+    target: manifest.target,
+    ret: #void,
+    params: [],
+    shadow_space_bytes: 0,
+    stack_arg_bytes: 0,
+    variadic: false,
+  ),
+  call_digest: digest_zero(),
+  boundary_checks: [],
+  fp_isolation: #saveRestoreMxcsr,
+  opts_struct_name: #none,
+  result_struct_name: "",
+  needs_arena_return: false,
+  needs_dlpack: false,
+);
+
+/// Emits C11 definitions for every canonical helper declared in `<prefix>.h`.
+emit_c_helper_bodies(manifest: ExportManifest) -> Utf8String {
+  pfx = manifest.prefix;
+  upper = str_to_upper_ascii(pfx);
+  base = "const char *"
+    ++ pfx
+    ++ "_abi_hash(void) {\n    return "
+    ++ upper
+    ++ "_ABI_HASH;\n}\n\n"
+    ++ "struct "
+    ++ pfx
+    ++ "_str "
+    ++ pfx
+    ++ "_str_of(const char *cstr) {\n    struct "
+    ++ pfx
+    ++ "_str s;\n    s.len = cstr ? strlen(cstr) : 0U;\n    s.ptr = cstr;\n    return s;\n}\n\n"
+    ++ "int "
+    ++ pfx
+    ++ "_str_cmp(struct "
+    ++ pfx
+    ++ "_str a, struct "
+    ++ pfx
+    ++ "_str b) {\n    size_t n = a.len < b.len ? a.len : b.len;\n"
+    ++ "    if (n > 0U && a.ptr != NULL && b.ptr != NULL) {\n"
+    ++ "        int c = memcmp(a.ptr, b.ptr, n);\n        if (c != 0) { return c; }\n    }\n"
+    ++ "    return (a.len > b.len) - (a.len < b.len);\n}\n\n"
+    ++ "void "
+    ++ pfx
+    ++ "_free(void *root) {\n    free(root);\n}\n\n";
+  needs_utf8 = loop fi {
+    initial .hit = false;
+    while fi < manifest.functions.len && !hit;
+    f = manifest.functions[fi] else #outOfBounds -> empty_fp(manifest);
+    inner = loop ci {
+      initial .h = false;
+      while ci < f.boundary_checks.len && !h;
+      bc = f.boundary_checks[ci]
+        else #outOfBounds -> BoundaryCheckStep(
+          param_index: 0,
+          param_name: "",
+          field_path: [],
+          kind: #nonNullIfNonEmpty,
+        );
+      if bc.kind == #utf8AndTrailingNul {
+        h' = true;
+      };
+    }.h;
+    if inner {
+      hit' = true;
+    };
+  }.hit;
+  utf8_txt = if needs_utf8 then emit_utf8_validator(pfx) else "";
+  frees = loop fi {
+    initial .acc = "";
+    while fi < manifest.functions.len;
+    f = manifest.functions[fi] else #outOfBounds -> empty_fp(manifest);
+    if f.needs_arena_return {
+      r = f.result_struct_name;
+      acc' = acc
+        ++ "void "
+        ++ r
+        ++ "_free(struct "
+        ++ r
+        ++ " *res) {\n    if (res != NULL && res->arena_root != NULL) {\n        "
+        ++ pfx
+        ++ "_free(res->arena_root);\n        res->arena_root = NULL;\n"
+        ++ "        res->arena_bytes = 0U;\n    }\n}\n\n";
+    };
+  }.acc;
+  base ++ utf8_txt ++ frees
+}

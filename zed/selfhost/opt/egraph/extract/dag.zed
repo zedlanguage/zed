@@ -1,0 +1,189 @@
+//! Deterministic DAG-sharing-aware bottom-up extraction refinement (`extract_dag_aware`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/extract/dag.rs in pure `SyntaxMode::DotAssign` Zed
+//! (`R7-02a/cost-extract`). Starts from the Knuth-Dijkstra tree-optimal acyclic selection and refines active
+//! classes bottom-up to reuse already-materialized shared subexpressions at `0` marginal cost while
+//! guaranteeing strict acyclicity, `@cryptosafe`/`Wipe` preservation, and
+//! `total_dag_cost <= total_tree_cost`. Helper primitives live in `opt.egraph.extract.dag_ops`.
+//!
+//! Invariants: a swap is applied only when it is strictly cheaper and the cycle guard proves it adds no
+//! cycle, so the selection stays acyclic after every pass; the number of passes is capped by
+//! `dag_refine_passes`. Complexity: $O(P \cdot (V + E) \cdot C)$ for $P$ passes and cycle-check budget
+//! $C = 256$.
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.extract.dag_ops.{
+  CycleGuardState,
+  all_children_settled,
+  apply_swap_ref_counts,
+  can_swap_without_cycle,
+  collect_active_dag,
+  cycle_guard_new,
+  is_strictly_deeper,
+  marginal_cost_candidate,
+  marginal_cost_current,
+};
+
+import opt.egraph.extract.knuth.{KnuthSolution, materialize_dag, run_knuth_dijkstra};
+
+import opt.egraph.extract.knuth_snap.{ExtractSnapshot, build_snapshot};
+
+import opt.egraph.extract.model.{DefaultCostModel, ExtractConfig, ex_err_is_ok, ex_err_no_acyclic};
+
+import opt.egraph.extract.model_dag.{ExtractResult, extracted_dag_empty};
+
+import ds.id.{set_int};
+
+import zir.arr.{get_int, sorted_contains_int};
+
+/// Searches alternative admissible nodes in class [c_idx] for a strictly cheaper cycle-free swap.
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [sol]: settled `KnuthSolution`.
+/// - [selected]: active selection array.
+/// - [d_root]: active root-depth table.
+/// - [ref_count]: active child reference counts.
+/// - [c_idx]: target dense class index.
+/// - [non_monotone]: `true` when an earlier swap in this pass violated `d_root` monotonicity.
+/// - [guard]: reusable `CycleGuardState`.
+///
+/// ## Returns
+/// Tuple `(best_alt_node, best_strictly_deeper, updated_guard)`.
+local find_best_swap_for_class(
+  snap: ExtractSnapshot,
+  sol: KnuthSolution,
+  selected: [int],
+  d_root: [int],
+  ref_count: [int],
+  c_idx: int,
+  non_monotone: bool,
+  guard: CycleGuardState,
+) -> (int, bool, CycleGuardState) {
+  cur_n = get_int(selected, c_idx, 0);
+  start = get_int(snap.class_node_start, c_idx, 0);
+  end = get_int(snap.class_node_end, c_idx, 0);
+  if end - start <= 1 { (cur_n, true, guard) } else {
+    cur_m = marginal_cost_current(snap, cur_n, ref_count, sol.best_cost);
+    res = loop {
+      initial alt_n = start;
+      initial .best_alt = cur_n;
+      initial .best_m = cur_m;
+      initial .best_deep = true;
+      initial .g = guard;
+      while alt_n < end;
+      alt_ch = snap.node_unique_children[alt_n] else #outOfBounds -> [];
+      eligible = alt_n != cur_n
+        && all_children_settled(snap, alt_n, sol.settled)
+        && !sorted_contains_int(alt_ch, c_idx);
+      if eligible {
+        alt_m = marginal_cost_candidate(snap, cur_n, alt_n, ref_count, sol.best_cost);
+        if alt_m < best_m {
+          deep = is_strictly_deeper(snap, alt_n, c_idx, d_root);
+          (g2, ok) = if non_monotone || !deep {
+            can_swap_without_cycle(snap, selected, c_idx, alt_n, g)
+          } else { (g, true) };
+          g' = g2;
+          if ok {
+            best_m' = alt_m;
+            best_alt' = alt_n;
+            best_deep' = deep;
+          };
+        };
+      };
+      alt_n' = alt_n + 1;
+    };
+    (res.best_alt, res.best_deep, res.g)
+  }
+}
+
+/// Runs one bottom-up DAG-sharing refinement pass over active classes in [selected].
+///
+/// ## Params
+/// - [snap]: canonical `ExtractSnapshot`.
+/// - [sol]: settled `KnuthSolution`.
+/// - [selected]: active selection array (consumed uniquely).
+/// - [guard]: reusable `CycleGuardState`.
+///
+/// ## Returns
+/// Tuple `(updated_selected, updated_guard, any_swap_applied)`.
+local run_dag_refine_pass(
+  snap: ExtractSnapshot,
+  sol: KnuthSolution,
+  selected: [int],
+  guard: CycleGuardState,
+) -> ([int], CycleGuardState, bool) {
+  (active_order, d_root, ref_count0) = collect_active_dag(snap, selected);
+  res = loop i {
+    initial .sel = selected;
+    initial .rc = ref_count0;
+    initial .g = guard;
+    initial .swapped = false;
+    initial .non_mono = false;
+    while i < active_order.len;
+    c_idx = get_int(active_order, i, 0);
+    cur_n = get_int(sel, c_idx, 0);
+    (best_alt, best_deep, g2) = find_best_swap_for_class(snap, sol, sel, d_root, rc, c_idx, non_mono, g);
+    g' = g2;
+    if best_alt != cur_n {
+      rc' = apply_swap_ref_counts(snap, cur_n, best_alt, rc);
+      sel' = set_int(sel, c_idx, best_alt);
+      swapped' = true;
+      if !best_deep {
+        non_mono' = true;
+      };
+    };
+  };
+  (res.sel, res.g, res.swapped)
+}
+
+/// Extracts a strictly acyclic `ExtractedDag` accounting for shared subexpressions at `0` marginal reuse
+/// cost, guaranteeing `total_dag_cost <= total_tree_cost`.
+///
+/// ## Params
+/// - [eg]: clean `EGraph`.
+/// - [root]: target root `EClassId`.
+/// - [model]: active `DefaultCostModel`.
+/// - [config]: extraction and refinement settings (`ExtractConfig`).
+///
+/// ## Returns
+/// `ExtractResult` with `err.tag == 0` on success.
+extract_dag_aware(eg: EGraph, root: int, model: DefaultCostModel, config: ExtractConfig) -> ExtractResult {
+  sres = build_snapshot(eg, root, model, config);
+  if !ex_err_is_ok(sres.err) { ExtractResult(dag: extracted_dag_empty(), err: sres.err) } else {
+    snap = sres.snap;
+    sol = run_knuth_dijkstra(snap, model);
+    root_settled = sol.settled[snap.root_dense] else #outOfBounds -> false;
+    if !root_settled {
+      root_cid = get_int(snap.live_classes, snap.root_dense, root);
+      ExtractResult(dag: extracted_dag_empty(), err: ex_err_no_acyclic(root_cid))
+    } else {
+      base = materialize_dag(snap, sol.best_node, model, config);
+      if !ex_err_is_ok(base.err) || config.dag_refine_passes <= 0 { base } else {
+        // Run up to `dag_refine_passes` bottom-up DAG sharing passes until fixpoint.
+        ref = loop pass {
+          initial .sel = sol.best_node;
+          initial .guard = cycle_guard_new(snap.live_classes.len);
+          initial .any_swap = false;
+          initial done = false;
+          while pass < config.dag_refine_passes && !done;
+          (sel2, g2, sw) = run_dag_refine_pass(snap, sol, sel, guard);
+          sel' = sel2;
+          guard' = g2;
+          if sw {
+            any_swap' = true;
+          } else {
+            done' = true;
+          };
+        };
+        if !ref.any_swap { base } else {
+          refined = materialize_dag(snap, ref.sel, model, config);
+          if ex_err_is_ok(refined.err) && refined.dag.total_dag_cost <= base.dag.total_dag_cost {
+            refined
+          } else { base }
+        }
+      }
+    }
+  }
+}

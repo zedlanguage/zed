@@ -1,0 +1,119 @@
+//! Plan, operation, PWL LUT table, inspection, and fail-closed error model for `approx_math`.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math/model.rs
+
+import codegen.approx_math.types.{
+  ApproxBudget,
+  ApproxDomain,
+  ApproxFloatKind,
+  BilinearKernelKind,
+  NewtonFuncKind,
+  NewtonStrategy,
+  PolyEvalScheme,
+  RemezFuncKind,
+  f64_is_finite,
+  float_kind_unit_roundoff,
+};
+
+import codegen.s1_core.target_info.{TargetKind};
+
+/// Precomputed uniform piecewise-linear (PWL) LUT packed as interleaved `[y0_i, dy_i]`.
+struct PwlTable { lo: f64, hi: f64, inv_step: f64, segments: int, entries_f64: [f64], entries_f32: [f64] }
+
+/// Payload for a vectorized Remez minimax polynomial operation.
+struct RemezOpData {
+  func: RemezFuncKind,
+  float_kind: ApproxFloatKind,
+  domain: ApproxDomain,
+  elide_range_reduction: bool,
+  degree: int,
+  coeffs_bits: [int],
+  scheme: PolyEvalScheme,
+  proved_max_abs_err: f64,
+  proved_max_rel_err: f64,
+}
+
+/// Payload for a vectorized PWL LUT operation.
+struct PwlOpData {
+  func: RemezFuncKind,
+  float_kind: ApproxFloatKind,
+  domain: ApproxDomain,
+  table: PwlTable,
+  proved_max_abs_err: f64,
+}
+
+/// Payload for a vectorized Newton-Raphson refinement operation.
+struct NewtonOpData {
+  func: NewtonFuncKind,
+  float_kind: ApproxFloatKind,
+  strategy: NewtonStrategy,
+  proved_max_rel_err: f64,
+}
+
+/// Payload for a native bilinear multiplication kernel.
+struct BilinearOpData { kind: BilinearKernelKind, approx_opt_in: bool }
+
+/// Lowered operation encoded inside a validated [ApproxMathPlan].
+type ApproxMathOp = #remezPoly(RemezOpData)
+  | #pwlLut(PwlOpData)
+  | #newtonRefine(NewtonOpData)
+  | #bilinear(BilinearOpData);
+
+/// Content-addressed, target-validated `@approx` math & bilinear codegen plan.
+struct ApproxMathPlan {
+  symbol: Utf8String,
+  target: TargetKind,
+  op: ApproxMathOp,
+  is_cryptosafe: bool,
+  plan_digest: [int],
+}
+
+/// Compiler-side read-only CLIF + native `vcode` inspection report for an [ApproxMathPlan].
+struct ApproxCodegenInspection {
+  symbol: Utf8String,
+  clif: Utf8String,
+  vcode: Utf8String,
+  code_bytes: int,
+  uses_simd_types: bool,
+  uses_native_fma: bool,
+  has_unaligned_vec_mem: bool,
+  has_trusted_vec_mem: bool,
+  scalar_mul_count: int,
+}
+
+/// Fail-closed validation, planning, compilation, and execution errors for `approx_math`.
+type ApproxMathError = #codegen(Utf8String)
+  | #invalidSymbol(Utf8String)
+  | #invalidBudget(f64)
+  | #budgetBelowUnitRoundoff(ApproxFloatKind, f64, f64)
+  | #invalidDomain(f64, f64)
+  | #errorExceedsBudget(f64)
+  | #strictFloatBilinearForbidden(BilinearKernelKind)
+  | #cryptosafeApproxForbidden
+  | #targetBlocker(TargetKind, Utf8String, Utf8String)
+  | #kernelMismatch(Utf8String, Utf8String)
+  | #sliceLengthMismatch(int, int);
+
+/// Constructs a validated finite [ApproxDomain] with `lo <= hi`.
+approx_domain_new(lo: f64, hi: f64) -> #ok(ApproxDomain) | #err(ApproxMathError) {
+  if !f64_is_finite(lo) || !f64_is_finite(hi) || lo > hi { #err(#invalidDomain(lo, hi)) } else {
+    #ok(ApproxDomain(lo:, hi:))
+  }
+}
+
+/// Checks one budget scalar against positivity, finiteness, and unit roundoff `u`.
+local check_budget_scalar(val: f64, fk: ApproxFloatKind) -> #ok | #err(ApproxMathError) {
+  u = float_kind_unit_roundoff(fk);
+  if !f64_is_finite(val) || val <= 0.0 { #err(#invalidBudget(val)) } else if val < u {
+    #err(#budgetBelowUnitRoundoff(fk, val, u))
+  } else { #ok }
+}
+
+/// Validates every component of [budget] against carrier unit roundoff `u`.
+approx_budget_validate(budget: ApproxBudget, fk: ApproxFloatKind) -> #ok | #err(ApproxMathError) {
+  match budget {
+    #abs(a) -> check_budget_scalar(a, fk),
+    #rel(r) -> check_budget_scalar(r, fk),
+    #both(a, r) -> match check_budget_scalar(a, fk) { #err(e) -> #err(e), #ok -> check_budget_scalar(r, fk) },
+  }
+}

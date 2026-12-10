@@ -1,0 +1,318 @@
+//! Canonical operator snapshot index (`EGraphIndex`) and open-addressed `EmatchHit` set.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/ematch_vm.rs.
+//!
+//! Companion submodule to `opt.egraph.ematch_vm` (mirroring `EGraphIndex` and `EmatchHit` in
+//! `crates/zed-opt/src/egraph/ematch_vm.rs`) keeping each `.zed` file strictly under `500` LOC.
+//!
+//! Invariants: the index is a read-only snapshot of live canonical classes; root lists and candidate lists
+//! are ascending; the hit set keeps its load factor below one half and compares hits exactly, so it never
+//! drops a distinct hit. Complexity: $O(N)$ to build the index; $O(1)$ amortized per hit insertion.
+
+import opt.egraph.analysis.{EClassData, eclass_data_empty};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.core_map.{enmap_get, enmap_insert, enmap_new};
+
+import opt.egraph.ematch.{RootFilter, rf_from_node, rf_to_key};
+
+import opt.egraph.node.{ENode, enode_empty};
+
+import opt.egraph.node_ops.{enode_canonicalize_imm};
+
+import ds.id.{fill_bools, ints_eq, set_bool};
+
+import ds.union_find.{uf_find_immutable};
+
+import zir.arr.{get_int};
+
+// --- E-Match Substitution Hit & Open-Addressed Deduplication Set ---
+
+/// One e-match substitution hit associating a root `EClassId` with canonical variable bindings.
+///
+/// ## Fields
+/// - [root]: canonical root `EClassId` where the pattern matched.
+/// - [subst]: bound canonical `EClassId` per LHS pattern-variable slot.
+struct EmatchHit { root: int, subst: [int] }
+
+/// Returns an empty sentinel [EmatchHit] for typed array-indexing fallbacks.
+ematch_hit_empty() -> EmatchHit = EmatchHit(root: 0, subst: []);
+
+/// Tests exact equality of two [EmatchHit]s.
+///
+/// ## Params
+/// - [a]: first hit.
+/// - [b]: second hit.
+///
+/// ## Returns
+/// `true` iff both `root` and `subst` match identically.
+ematch_hit_eq(a: EmatchHit, b: EmatchHit) -> bool = a.root == b.root && ints_eq(a.subst, b.subst);
+
+/// Computes a fast 64-bit structural hash for [hit].
+///
+/// ## Params
+/// - [hit]: target [EmatchHit].
+///
+/// ## Returns
+/// Unsigned 64-bit hash integer.
+local ematch_hit_hash(hit: EmatchHit) -> int {
+  mask = shl(1, 64) - 1;
+  h0 = bitAnd(bitXor(14695981039346656037, hit.root) * 11400714819323198485, mask);
+  loop i {
+    initial .h = h0;
+    while i < hit.subst.len;
+    x = bitAnd(bitXor(h, get_int(hit.subst, i, 0)), mask);
+    y = bitAnd(x * 11400714819323198485 + 1442695040888963407, mask);
+    h' = bitAnd(bitXor(y, shr(y, 29)), mask);
+  }.h
+}
+
+/// Open-addressed hash set of [EmatchHit]s for $O(1)$ amortized duplicate-hit filtering.
+///
+/// ## Fields
+/// - [keys]: power-of-two array of stored [EmatchHit]s.
+/// - [used]: parallel slot occupancy flags.
+/// - [len]: count of distinct stored hits.
+struct HitSet { keys: [EmatchHit], used: [bool], len: int }
+
+/// Replaces element [idx] of [xs] with [val] without `RC=2` fallback.
+///
+/// ## Params
+/// - [xs]: uniquely owned [EmatchHit] array.
+/// - [idx]: zero-based index.
+/// - [val]: replacement [EmatchHit].
+///
+/// ## Returns
+/// Updated [EmatchHit] array.
+local hit_arr_set(xs: [EmatchHit], idx: int, val: EmatchHit) -> [EmatchHit] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Allocates an [EmatchHit] array of length [n] filled with empty sentinels.
+///
+/// ## Params
+/// - [n]: desired array length.
+///
+/// ## Returns
+/// Fresh sentinel array.
+local hit_arr_fill(n: int) -> [EmatchHit] {
+  e = ematch_hit_empty();
+  loop i {
+    initial .out: [EmatchHit] = [];
+    while i < n;
+    out' = out.push(e);
+  }.out
+}
+
+/// Creates an empty [HitSet] with initial power-of-two capacity `16`.
+hit_set_new() -> HitSet = HitSet(keys: hit_arr_fill(16), used: fill_bools(16, false), len: 0);
+
+/// Inserts [hit] directly into [s] assuming load factor `< 0.5`.
+///
+/// ## Params
+/// - [s]: target [HitSet].
+/// - [hit]: [EmatchHit] to insert.
+///
+/// ## Returns
+/// Tuple `(updated_set, inserted_new)`.
+local hit_set_put_raw(s: HitSet, hit: EmatchHit) -> (HitSet, bool) {
+  mask = s.used.len - 1;
+  start = bitAnd(ematch_hit_hash(hit), mask);
+  probe = loop {
+    initial .idx = start;
+    initial .existed = false;
+    initial done = false;
+    while !done;
+    if !(s.used[idx] else #outOfBounds -> false) {
+      done' = true;
+    } else if ematch_hit_eq(s.keys[idx] else #outOfBounds -> ematch_hit_empty(), hit) {
+      existed' = true;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  };
+  if probe.existed { (s, false) } else {
+    k2 = hit_arr_set(s.keys, probe.idx, hit);
+    u2 = set_bool(s.used, probe.idx, true);
+    (HitSet(keys: k2, used: u2, len: s.len + 1), true)
+  }
+}
+
+/// Inserts [hit] into [s] in $O(1)$ amortized time, returning `(updated_set, inserted_new)`.
+///
+/// ## Params
+/// - [s]: active [HitSet].
+/// - [hit]: candidate [EmatchHit].
+///
+/// ## Returns
+/// Tuple `(updated_set, true)` iff [hit] was newly inserted.
+hit_set_insert(s: HitSet, hit: EmatchHit) -> (HitSet, bool) {
+  base = if (s.len + 1) * 2 >= s.used.len {
+    cap2 = s.used.len * 2;
+    fresh = HitSet(keys: hit_arr_fill(cap2), used: fill_bools(cap2, false), len: 0);
+    loop i {
+      initial .acc = fresh;
+      while i < s.used.len;
+      if s.used[i] else #outOfBounds -> false {
+        k = s.keys[i] else #outOfBounds -> ematch_hit_empty();
+        (acc2, _) = hit_set_put_raw(acc, k);
+        acc' = acc2;
+      };
+    }.acc
+  } else { s };
+  hit_set_put_raw(base, hit)
+}
+
+// --- Canonical Operator Snapshot Index (`EGraphIndex`) ---
+
+/// Read-only per-iteration canonical snapshot indexing live e-classes by root operator.
+///
+/// ## Fields
+/// - [live_roots]: all live canonical `EClassId`s in ascending order.
+/// - [class_nodes_map]: `int ->? int` map from live `EClassId` to index in [class_nodes_buf].
+/// - [class_nodes_buf]: deduplicated canonical `ENode` arrays per live class.
+/// - [by_root_op_map]: `int ->? int` map from `rf_to_key(rf)` to index in [by_root_op_buf].
+/// - [by_root_op_buf]: ascending candidate `EClassId` arrays per root operator.
+struct EGraphIndex {
+  live_roots: [int],
+  class_nodes_map: int ->? int,
+  class_nodes_buf: [[ENode]],
+  by_root_op_map: int ->? int,
+  by_root_op_buf: [[int]],
+}
+
+/// Replaces bucket [idx] of `[[int]]` array [xs] with [val] without `RC=2` fallback.
+///
+/// ## Params
+/// - [xs]: uniquely owned bucket array.
+/// - [idx]: zero-based bucket index.
+/// - [val]: replacement bucket array.
+///
+/// ## Returns
+/// Updated bucket array.
+local int_buckets_set(xs: [[int]], idx: int, val: [int]) -> [[int]] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Appends [root] to the candidate bucket for root-filter key [rf_key].
+///
+/// ## Params
+/// - [op_map]: `int ->? int` map from `rf_to_key` to bucket index.
+/// - [op_buf]: bucket storage array.
+/// - [rf_key]: packed `RootFilter` key.
+/// - [root]: canonical `EClassId` to append.
+///
+/// ## Returns
+/// Tuple `(updated_op_map, updated_op_buf)`.
+local push_root_op(op_map: int ->? int, op_buf: [[int]], rf_key: int, root: int) -> (int ->? int, [[int]]) {
+  bidx = op_map.get(rf_key) else #notFound -> -1;
+  if bidx < 0 {
+    new_idx = op_buf.len;
+    (op_map.set(rf_key, new_idx), op_buf.push([root]))
+  } else {
+    cur: [int] = op_buf[bidx] else #outOfBounds -> [];
+    (op_map, int_buckets_set(op_buf, bidx, cur.push(root)))
+  }
+}
+
+/// Builds a deterministic canonical [EGraphIndex] over all live e-classes of [eg] in $O(N)$ time.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+///
+/// ## Returns
+/// Populated [EGraphIndex] snapshot.
+egraph_index_build(eg: EGraph) -> EGraphIndex {
+  total = eg.classes.len;
+  res = loop raw_idx {
+    initial .live: [int] = [];
+    initial .cn_map: int ->? int = Map();
+    initial .cn_buf: [[ENode]] = [];
+    initial .op_map: int ->? int = Map();
+    initial .op_buf: [[int]] = [];
+    while raw_idx < total;
+    if uf_find_immutable(eg.uf, raw_idx) == raw_idx {
+      data: EClassData = eg.classes[raw_idx] else #outOfBounds -> eclass_data_empty();
+      // Canonicalize and deduplicate all member e-nodes of live root `raw_idx`.
+      scan = loop j {
+        initial dedup = enmap_new(data.nodes.len + 4);
+        initial ops_seen: int ->? int = Map();
+        initial .nodes: [ENode] = [];
+        initial .om = op_map;
+        initial .ob = op_buf;
+        while j < data.nodes.len;
+        nid = get_int(data.nodes, j, 0);
+        raw = eg.raw_nodes[nid] else #outOfBounds -> enode_empty();
+        canon = enode_canonicalize_imm(raw, eg.uf);
+        hit = enmap_get(dedup, canon);
+        if !hit.found {
+          dedup' = enmap_insert(dedup, canon, 1, 0);
+          nodes' = nodes.push(canon);
+          (has_rf, rf) = rf_from_node(canon);
+          if has_rf {
+            rk = rf_to_key(rf);
+            seen_rk = match ops_seen.get(rk) { #notFound -> false, v -> v >= 0 };
+            if !seen_rk {
+              ops_seen' = ops_seen.set(rk, 1);
+              (om2, ob2) = push_root_op(om, ob, rk, raw_idx);
+              om' = om2;
+              ob' = ob2;
+            };
+          };
+        };
+      };
+      slot = cn_buf.len;
+      live' = live.push(raw_idx);
+      cn_map' = cn_map.set(raw_idx, slot);
+      cn_buf' = cn_buf.push(scan.nodes);
+      op_map' = scan.om;
+      op_buf' = scan.ob;
+    };
+  };
+  EGraphIndex(
+    live_roots: res.live,
+    class_nodes_map: res.cn_map,
+    class_nodes_buf: res.cn_buf,
+    by_root_op_map: res.op_map,
+    by_root_op_buf: res.op_buf,
+  )
+}
+
+/// Returns all live canonical root `EClassId`s in ascending order.
+///
+/// ## Params
+/// - [index]: snapshot [EGraphIndex].
+///
+/// ## Returns
+/// Ascending root array.
+egraph_index_live_roots(index: EGraphIndex) -> [int] = index.live_roots;
+
+/// Returns deduplicated canonical `ENode`s belonging to live class [root].
+///
+/// ## Params
+/// - [index]: snapshot [EGraphIndex].
+/// - [root]: canonical `EClassId`.
+///
+/// ## Returns
+/// Deduplicated `ENode` array (or `[]` when absent).
+egraph_index_nodes_of(index: EGraphIndex, root: int) -> [ENode] {
+  slot = index.class_nodes_map.get(root) else #notFound -> -1;
+  if slot < 0 then [] else (index.class_nodes_buf[slot] else #outOfBounds -> [])
+}
+
+/// Returns ascending candidate root `EClassId`s matching [filter].
+///
+/// ## Params
+/// - [index]: snapshot [EGraphIndex].
+/// - [filter]: `RootFilter` from an `EmatchProgram`.
+///
+/// ## Returns
+/// Candidate root `EClassId` array.
+egraph_index_candidates(index: EGraphIndex, filter: RootFilter) -> [int] {
+  if filter.tag == 0 { index.live_roots } else {
+    slot = index.by_root_op_map.get(rf_to_key(filter)) else #notFound -> -1;
+    if slot < 0 then [] else (index.by_root_op_buf[slot] else #outOfBounds -> [])
+  }
+}

@@ -1,0 +1,301 @@
+//! Operand sorting, node decoding, and bottom-up `ZirType` derivation helpers for ZIR re-emission.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/zir_bridge/emit.rs (`extracted_const`, `decode_extracted_prim`,
+//! `derive_prim_output_type`, `bin_op_to_prim`, AC op decoding, and `(Digest, ValueId)` ordering) in pure
+//! `SyntaxMode::DotAssign` Zed directly over live `zir.facts.ZirType`, `zir.ir_ops.{ConstVal, PrimOp}`,
+//! `num.float`, `num.float32`, and `hash.digest`.
+//!
+//! Invariants:
+//! - Every decoding or type-derivation mismatch fails closed with `ZirBridgeError::Reconstruct` (`tag == 8`).
+//! - [sort_ordered_operands] runs iterative bottom-up merge sort in $O(k \log k)$ time, breaking equal digest
+//!   ties by ascending `ValueId` so commutative re-orderings emit identical binary chains.
+//!
+//! Complexity: $O(k \log k)$ for sorting `k` AC operands; $O(A)$ for prim type checks; $O(1)$ for decoding.
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import num.float.{canon_f64_from_bits};
+
+import num.float32.{canon_f32_from_bits};
+
+import opt.egraph.extract.model_dag.{ExtractedNode};
+
+import opt.egraph.zir_bridge.types.{
+  ZirBridgeError,
+  tag_ieee_fabs,
+  tag_ieee_fadd,
+  tag_ieee_fdiv,
+  tag_ieee_fmul,
+  tag_ieee_fneg,
+  tag_ieee_fsub,
+  zbe_ok,
+  zbe_reconstruct,
+  zir_type_scalar_tag,
+  zty_bool,
+  zty_int,
+  zty_is_float,
+};
+
+import zir.facts.{ZirType};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+// --- AC Operand Sorting ---
+
+/// Pair of structural operand digest and emitted `ValueId` for canonical AC chain ordering.
+///
+/// ## Fields
+/// - [digest]: structural BLAKE3 digest of the emitted operand.
+/// - [vid]: emitted `ValueId`.
+struct OrderedOperand { digest: Digest, vid: int }
+
+/// Returns a sentinel [OrderedOperand] for typed array fallbacks.
+ordered_operand_empty() -> OrderedOperand = OrderedOperand(digest: digest_zero(), vid: 0);
+
+/// Replaces slot [idx] of [xs] with [val] without creating an `RC=2` fallback copy.
+local operand_set(xs: [OrderedOperand], idx: int, val: OrderedOperand) -> [OrderedOperand] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Allocates an [OrderedOperand] array of length [n] filled with [ordered_operand_empty].
+local operand_fill(n: int) -> [OrderedOperand] {
+  z = ordered_operand_empty();
+  loop i {
+    initial .out: [OrderedOperand] = [];
+    while i < n;
+    out' = out.push(z);
+  }.out
+}
+
+/// Returns `true` iff [a] precedes or equals [b] by `(digest, vid)`.
+local operand_le(a: OrderedOperand, b: OrderedOperand) -> bool {
+  c = digest_cmp(a.digest, b.digest);
+  c < 0 || c == 0 && a.vid <= b.vid
+}
+
+/// Merges two adjacent ascending [OrderedOperand] runs `[l0..mid)` and `[mid..r0)` into [dst].
+local merge_operand_runs(
+  src: [OrderedOperand],
+  dst: [OrderedOperand],
+  l0: int,
+  mid: int,
+  r0: int,
+) -> [OrderedOperand] {
+  loop {
+    initial i = l0;
+    initial j = mid;
+    initial w = l0;
+    initial .out = dst;
+    while w < r0;
+    dl = src[i] else #outOfBounds -> ordered_operand_empty();
+    dr = src[j] else #outOfBounds -> ordered_operand_empty();
+    if j >= r0 || i < mid && operand_le(dl, dr) {
+      out' = operand_set(out, w, dl);
+      i' = i + 1;
+    } else {
+      out' = operand_set(out, w, dr);
+      j' = j + 1;
+    };
+    w' = w + 1;
+  }.out
+}
+
+/// Sorts [xs] ascending by `(digest, vid)` via iterative bottom-up merge sort in $O(n \log n)$ time.
+///
+/// ## Params
+/// - [xs]: unsorted [OrderedOperand] array.
+///
+/// ## Returns
+/// Sorted [OrderedOperand] array.
+sort_ordered_operands(xs: [OrderedOperand]) -> [OrderedOperand] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      next_buf = loop {
+        initial start = 0;
+        initial .dst = operand_fill(n);
+        while start < n;
+        mid = if start + width < n then start + width else n;
+        r0 = if start + width * 2 < n then start + width * 2 else n;
+        dst' = merge_operand_runs(cur, dst, start, mid, r0);
+        start' = start + width * 2;
+      }.dst;
+      cur' = next_buf;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+// --- Extracted Node Decoding & Type Derivation ---
+
+/// Decodes a constant `ExtractedNode` (`tag` in `1..=5`) into live `(is_const, ConstVal, ZirType)`.
+///
+/// Mirrors `emit.rs::extracted_const`.
+///
+/// ## Params
+/// - [node]: extracted node.
+///
+/// ## Returns
+/// Tuple `(is_const, const_val, zir_type)`.
+extracted_const(node: ExtractedNode) -> (bool, ConstVal, ZirType) = match node.tag {
+  1 -> (true, #int(node.i_val), #int),
+  2 -> (true, #rat(node.r_val), #rat),
+  3 -> (true, #f64(canon_f64_from_bits(node.i_val)), #f64),
+  4 -> (true, #f32(canon_f32_from_bits(node.i_val)), #f32),
+  5 -> (true, #bool(node.b_val), #bool),
+  _ -> (false, #unit, #unknown),
+};
+
+/// Maps an `EBinOp` tag (`1..=12`) to its live `PrimOp` (`bin_op_to_prim`).
+///
+/// ## Params
+/// - [op]: `EBinOp` tag.
+///
+/// ## Returns
+/// Tuple `(valid, prim_op)`.
+bin_op_to_prim(op: int) -> (bool, PrimOp) = match op {
+  1 -> (true, #sub),
+  2 -> (true, #div),
+  3 -> (true, #mod),
+  4 -> (true, #pow),
+  5 -> (true, #shl),
+  6 -> (true, #shr),
+  7 -> (true, #eq),
+  8 -> (true, #ne),
+  9 -> (true, #lt),
+  10 -> (true, #le),
+  11 -> (true, #gt),
+  12 -> (true, #ge),
+  _ -> (false, #sub),
+};
+
+/// Decodes an IEEE custom `Op` tag and operand count [n] into `(valid, PrimOp)`.
+local decode_ieee_op(tag: int, n: int) -> (bool, PrimOp) {
+  if n == 2 && tag == tag_ieee_fadd() { (true, #add) } else if n == 2 && tag == tag_ieee_fsub() {
+    (true, #sub)
+  } else if n == 2 && tag == tag_ieee_fmul() { (true, #mul) } else if n == 2 && tag == tag_ieee_fdiv() {
+    (true, #div)
+  } else if n == 1 && tag == tag_ieee_fneg() { (true, #neg) } else if n == 1 && tag == tag_ieee_fabs() {
+    (true, #abs)
+  } else { (false, #add) }
+}
+
+/// Decodes a unary, binary, or IEEE `Op` extracted node to `(PrimOp, arg_ids, is_ieee, err)`.
+///
+/// Mirrors `emit.rs::decode_extracted_prim`.
+///
+/// ## Params
+/// - [node]: extracted node.
+///
+/// ## Returns
+/// Tuple `(prim_op, arg_ids, is_ieee, err)`.
+decode_extracted_prim(node: ExtractedNode) -> (PrimOp, [int], bool, ZirBridgeError) {
+  if node.tag == 7 {
+    match node.op {
+      1 -> (#neg, node.children.slice(0, 1), false, zbe_ok()),
+      2 -> (#not, node.children.slice(0, 1), false, zbe_ok()),
+      3 -> (#bitNot, node.children.slice(0, 1), false, zbe_ok()),
+      4 -> (#abs, node.children.slice(0, 1), false, zbe_ok()),
+      _ -> (#neg, [], false, zbe_reconstruct("unsupported extracted unary op")),
+    }
+  } else if node.tag == 8 {
+    (ok, pop) = bin_op_to_prim(node.op);
+    if ok { (pop, node.children.slice(0, 2), false, zbe_ok()) } else {
+      (#sub, [], false, zbe_reconstruct("unsupported extracted node"))
+    }
+  } else if node.tag == 11 {
+    (ok, pop) = decode_ieee_op(node.op, node.children.len);
+    if ok { (pop, node.children, true, zbe_ok()) } else {
+      (#add, [], true, zbe_reconstruct("unsupported custom op tag"))
+    }
+  } else { (#add, [], false, zbe_reconstruct("unsupported extracted node")) }
+}
+
+/// Maps an `EAcOp` tag (`1..=5`, `8`, `9`) to its `(valid, PrimOp, expected_ZirType)`.
+///
+/// Mirrors the `EAcOp` dispatch in `emit.rs::emit_ac_chain`.
+///
+/// ## Params
+/// - [op]: `EAcOp` tag.
+///
+/// ## Returns
+/// Tuple `(valid, prim_op, expected_type)`.
+ac_op_to_prim(op: int) -> (bool, PrimOp, ZirType) = match op {
+  1 -> (true, #add, #int),
+  2 -> (true, #mul, #int),
+  3 -> (true, #bitAnd, #int),
+  4 -> (true, #bitOr, #int),
+  5 -> (true, #bitXor, #int),
+  8 -> (true, #and, #bool),
+  9 -> (true, #or, #bool),
+  _ -> (false, #add, #unknown),
+};
+
+/// Returns `true` iff [pop] is a unary integer arithmetic op (`Neg`, `Abs`, `BitNot`).
+local is_int_unary(pop: PrimOp) -> bool = match pop {
+  #neg -> true,
+  #abs -> true,
+  #bitNot -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [pop] is a non-AC binary integer arithmetic op (`Sub`/`Div`/`Mod`/`Pow`/`Shl`/`Shr`).
+local is_int_arith_bin(pop: PrimOp) -> bool = match pop {
+  #sub -> true,
+  #div -> true,
+  #mod -> true,
+  #pow -> true,
+  #shl -> true,
+  #shr -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [pop] is an ordered integer comparison (`Lt`, `Le`, `Gt`, `Ge`).
+local is_int_order_cmp(pop: PrimOp) -> bool = match pop {
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  _ -> false,
+};
+
+/// Derives the output `ZirType` of prim [pop] from its operand types (`derive_prim_output_type`).
+///
+/// ## Params
+/// - [pop]: live `PrimOp`.
+/// - [tys]: operand `ZirType`s.
+/// - [is_ieee]: `true` for IEEE-tagged float ops.
+///
+/// ## Returns
+/// Tuple `(out_type, err)`; fails closed with `Reconstruct` on any operand mismatch.
+derive_prim_output_type(pop: PrimOp, tys: [ZirType], is_ieee: bool) -> (ZirType, ZirBridgeError) {
+  n = tys.len;
+  a = tys[0] else #outOfBounds -> #unknown;
+  b = tys[1] else #outOfBounds -> #unknown;
+  ta = zir_type_scalar_tag(a);
+  tb = zir_type_scalar_tag(b);
+  homog = loop i {
+    initial .ok = true;
+    while i < n && ok;
+    ti = zir_type_scalar_tag(tys[i] else #outOfBounds -> #unknown);
+    ok' = ti == ta;
+  }.ok;
+  int1 = n == 1 && ta == zty_int();
+  int2 = n == 2 && ta == zty_int() && tb == zty_int();
+  if is_ieee {
+    if n > 0 && zty_is_float(ta) && homog then (a, zbe_ok()) else (
+      #unknown,
+      zbe_reconstruct("heterogeneous ieee float operands"),
+    )
+  } else if pop is #not && n == 1 && ta == zty_bool() { (#bool, zbe_ok()) } else if (pop is #eq || pop is #ne)
+    && n == 2
+    && ta == tb
+    && (ta == zty_int() || ta == zty_bool()) { (#bool, zbe_ok()) } else if is_int_order_cmp(pop) && int2 {
+    (#bool, zbe_ok())
+  } else if is_int_unary(pop) && int1 { (#int, zbe_ok()) } else if is_int_arith_bin(pop) && int2 {
+    (#int, zbe_ok())
+  } else { (#unknown, zbe_reconstruct("extracted prim operand type mismatch")) }
+}

@@ -1,0 +1,278 @@
+//! Deterministic integer property generation and `O(n log n)` coordinate-wise shrinking for `zedc test`.
+//!
+//! Mirrors: crates/zedc/src/info_and_test/property.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.text_util.{diag_int_dec};
+
+import domains.interval.{iv_closed, iv_meet};
+
+import domains.product.{IntDomain, idom_reduce};
+
+import ds.id.{set_int};
+
+import hash.util.{splitmix64_new};
+
+import zedc.core.text.{str_join};
+
+/// CLI options for seeded integer property tests.
+///
+/// Mirrors `PropertyOptions`.
+///
+/// ## Fields
+/// - [seed]: Deterministic SplitMix64 seed (default `0`).
+/// - [trials]: Number of generated examples per property (default `100`).
+struct PropertyOptions { seed: int, trials: int }
+
+/// Returns default [PropertyOptions] (`seed = 0`, `trials = 100`).
+///
+/// ## Returns
+/// Default [PropertyOptions].
+property_options_default() -> PropertyOptions = PropertyOptions(seed: 0, trials: 100);
+
+/// Signed 64-bit minimum value (`-2^63`).
+local i64_min_val() -> int = -9223372036854775807 - 1;
+
+/// Signed 64-bit maximum value (`2^63 - 1`).
+local i64_max_val() -> int = 9223372036854775807;
+
+/// Ranked sample space intersecting an inferred `IntDomain` with signed 64-bit range.
+///
+/// Mirrors `property::IntegerSamples`.
+///
+/// ## Fields
+/// - [finite]: Explicit finite-set values when bounded by a `FiniteSet` (empty for strided ranges).
+/// - [first]: Lower endpoint for strided interval sampling.
+/// - [step]: Positive congruence stride (`>= 1`).
+/// - [count]: Total number of ranked points (`>= 1`).
+/// - [origin]: Rank closest to `0` serving as the shrinking target.
+struct IntegerSamples { finite: [int], first: int, step: int, count: int, origin: int }
+
+/// Computes exact absolute value of integer [x].
+local iabs(x: int) -> int = if x < 0 then -x else x;
+
+/// Constructs a ranked [IntegerSamples] space from an [IntDomain].
+///
+/// Mirrors `IntegerSamples::new` 1-to-1.
+///
+/// ## Params
+/// - [d]: Inferred integer parameter domain.
+///
+/// ## Returns
+/// `#ok(IntegerSamples)` or `#err(reason)`.
+integer_samples_new(d: IntDomain) -> #ok(IntegerSamples) | #err(Utf8String) {
+  i64_iv = iv_closed(#finite(v: i64_min_val()), #finite(v: i64_max_val()));
+  clipped = iv_meet(d.interval, i64_iv);
+  match idom_reduce(clipped, d.congruence, d.finite) {
+    #none -> #err("property domain has no signed 64-bit examples"),
+    rd -> match rd.finite {
+      #some(fset) -> {
+        fin = loop i {
+          initial .acc: [int] = [];
+          while i < fset.elems.len;
+          v = fset.elems[i] else #outOfBounds -> 0;
+          if v >= i64_min_val() && v <= i64_max_val() {
+            acc' = acc.push(v);
+          };
+        }.acc;
+        if fin.len == 0 { #err("empty finite property domain") } else {
+          orig = loop i {
+            initial .best_idx = 0;
+            initial .best_abs = iabs(fin[0] else #outOfBounds -> 0);
+            while i < fin.len;
+            v = iabs(fin[i] else #outOfBounds -> 0);
+            if v < best_abs {
+              best_idx' = i;
+              best_abs' = v;
+            };
+          }.best_idx;
+          #ok(IntegerSamples(finite: fin, first: 0, step: 1, count: fin.len, origin: orig))
+        }
+      },
+      #none -> match rd.interval {
+        #empty -> #err("missing lower property bound"),
+        #range(lo, hi) -> match lo {
+          #finite(first) -> match hi {
+            #finite(last) -> {
+              step = rd.congruence.modulus;
+              if step <= 0 { #err("property stride exceeds native range") } else {
+                count = (last - first) div step + 1;
+                raw_orig = (-first + step div 2) div step;
+                orig = if raw_orig < 0 { 0 } else if raw_orig >= count { count - 1 } else { raw_orig };
+                #ok(IntegerSamples(finite: [], first:, step:, count:, origin: orig))
+              }
+            },
+            _ -> #err("missing upper property bound"),
+          },
+          _ -> #err("missing lower property bound"),
+        },
+      },
+    },
+  }
+}
+
+/// Decodes ranked index [rank] inside [samples] into its concrete integer value.
+///
+/// Mirrors `IntegerSamples::value`.
+///
+/// ## Params
+/// - [samples]: Sample space.
+/// - [rank]: Zero-based rank in `0..<samples.count`.
+///
+/// ## Returns
+/// Concrete integer value.
+integer_samples_value(samples: IntegerSamples, rank: int) -> int {
+  if samples.finite.len == 0 { samples.first + samples.step * rank } else {
+    samples.finite[rank] else #outOfBounds -> 0
+  }
+}
+
+/// Converts a rank vector [positions] into concrete integer parameter values using [bounds].
+///
+/// ## Params
+/// - [positions]: Rank per parameter.
+/// - [bounds]: Sample space per parameter.
+///
+/// ## Returns
+/// Concrete integer argument vector.
+ranks_to_values(positions: [int], bounds: [IntegerSamples]) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < positions.len;
+    r = positions[i] else #outOfBounds -> 0;
+    v = match bounds[i] { #outOfBounds -> r, dom -> integer_samples_value(dom, r) };
+    out' = out.push(v);
+  }.out
+}
+
+/// Formats an integer array `[a, b, c]` matching Rust `Debug` formatting for `Vec<i64>`.
+local format_int_vec(xs: [int]) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < xs.len;
+    acc' = acc.push(diag_int_dec(xs[i] else #outOfBounds -> 0));
+  }.acc;
+  "[" ++ str_join(parts, ", ") ++ "]"
+}
+
+/// Shrinks failing rank vector [xs_in] coordinate-wise toward each domain's `origin` via binary search.
+///
+/// Mirrors `property::shrink` in `O(d * log(|span|))` predicate calls using Perceus `RC=1` `set_int`.
+///
+/// ## Params
+/// - [xs_in]: Initial failing rank vector.
+/// - [bounds]: Per-coordinate [IntegerSamples] domains.
+/// - [fails]: Pure predicate returning `true` when the candidate rank vector still fails.
+///
+/// ## Returns
+/// Minimal failing rank vector.
+shrink_coordinates(xs_in: [int], bounds: [IntegerSamples], fails: [int] -> bool) -> [int] {
+  loop {
+    initial .xs = xs_in;
+    initial changed = true;
+    while changed;
+    pass = loop i {
+      initial .cur = xs;
+      initial .ch = false;
+      while i < bounds.len;
+      (cur', ch') = match bounds[i] {
+        #outOfBounds -> (cur, ch),
+        dom -> {
+          origin = dom.origin;
+          start = cur[i] else #outOfBounds -> origin;
+          if start != origin {
+            at_origin = set_int(cur, i, origin);
+            if fails(at_origin) { (at_origin, true) } else {
+              diff = start - origin;
+              sign = if diff < 0 then -1 else 1;
+              bs = loop {
+                initial good = 0;
+                initial .bad = iabs(diff);
+                initial .arr = at_origin;
+                while bad - good > 1;
+                mid = good + (bad - good) div 2;
+                cand = set_int(arr, i, origin + sign * mid);
+                if fails(cand) {
+                  bad' = mid;
+                } else {
+                  good' = mid;
+                };
+                arr' = cand;
+              };
+              final_val = origin + sign * bs.bad;
+              (set_int(bs.arr, i, final_val), ch || final_val != start)
+            }
+          } else { (cur, ch) }
+        },
+      };
+    };
+    xs' = pass.cur;
+    changed' = pass.ch;
+  }.xs
+}
+
+/// Result of executing seeded property trials against a pure integer predicate.
+///
+/// ## Fields
+/// - [name]: Property function name.
+/// - [passed]: `true` when every trial passed.
+/// - [actual]: `"true"` or shrunk counterexample summary matching Rust formatting.
+/// - [expected]: Always `"true"`.
+struct PropertyOutcome { name: Utf8String, passed: bool, actual: Utf8String, expected: Utf8String }
+
+/// Runs deterministic SplitMix64 trials over [bounds] and shrinks the first failing witness.
+///
+/// Mirrors `property::run` 1-to-1.
+///
+/// ## Params
+/// - [name_text]: Property name.
+/// - [bounds]: Ranked parameter domains.
+/// - [opts]: Seed and trial count options.
+/// - [predicate]: Property function mapping concrete integer arguments to `bool` (`true` = pass).
+///
+/// ## Returns
+/// `#ok(PropertyOutcome)` or `#err(reason)`.
+run_property_trials(
+  name_text: Utf8String,
+  bounds: [IntegerSamples],
+  opts: PropertyOptions,
+  predicate: [int] -> bool,
+) -> #ok(PropertyOutcome) | #err(Utf8String) {
+  if opts.trials <= 0 { #err("--trials must be positive") } else {
+    fails = (ranks: [int]) -> !predicate(ranks_to_values(ranks, bounds));
+    st = loop trial {
+      initial rng = splitmix64_new(opts.seed);
+      initial .found: PropertyOutcome | #none = #none;
+      while trial < opts.trials && match found { #none -> true, _ -> false };
+      drawn = loop j {
+        initial .r = rng;
+        initial .ranks: [int] = [];
+        while j < bounds.len;
+        cnt = match bounds[j] { #outOfBounds -> 1, dom -> dom.count };
+        step = r.next_u64;
+        (r2, word) = step;
+        r' = r2;
+        ranks' = ranks.push(word mod cnt else #divByZero -> 0);
+      };
+      rng' = drawn.r;
+      if fails(drawn.ranks) {
+        original = ranks_to_values(drawn.ranks, bounds);
+        shrunk_ranks = shrink_coordinates(drawn.ranks, bounds, fails);
+        shrunk = ranks_to_values(shrunk_ranks, bounds);
+        msg = "counterexample "
+          ++ format_int_vec(shrunk)
+          ++ " (original "
+          ++ format_int_vec(original)
+          ++ ", seed "
+          ++ diag_int_dec(opts.seed)
+          ++ ", trial "
+          ++ diag_int_dec(trial + 1)
+          ++ ")";
+        found' = PropertyOutcome(name: name_text, passed: false, actual: msg, expected: "true");
+      };
+    };
+    match st.found {
+      #none -> #ok(PropertyOutcome(name: name_text, passed: true, actual: "true", expected: "true")),
+      hit -> #ok(hit),
+    }
+  }
+}

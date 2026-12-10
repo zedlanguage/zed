@@ -1,0 +1,28 @@
+//! Native 128-bit SIMD CLIF IR builder for `#i1` bit-packed binary XNOR + POPCNT dot product.
+//!
+//! Mirrors: crates/zed-codegen/src/quant_simd/ir_i1.rs
+
+import codegen.quant_simd.ir_bits_i8.{init_quant_sig};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk};
+
+/// Emits native 128-bit SIMD `#i1` XNOR + POPCNT dot product (`2 * popcnt(xnor(a, b)) - n_bits`).
+build_i1_xnor_dot_ir(symbol: Utf8String) -> ClifFunc {
+  f0 = clif_emit(init_quant_sig(symbol), "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):");
+  (f1, vhdr) = clif_fresh_blk(f0);
+  (f2, thdr) = clif_fresh_blk(f1);
+  f3 = clif_emit(f2, "  full_bytes = ushr_imm v4, 3");
+  f4 = clif_emit(f3, "  rem_bits = band_imm v4, 7");
+  f5 = clif_emit(f4, "  jump " ++ vhdr ++ "(0, splat.i64x2 0)");
+  f6 = clif_emit(f5, vhdr ++ "(iv: i64, acc_v: i64x2):");
+  f7 = clif_emit(f6, "  va = load.i8x16 notrap v0+iv");
+  f8 = clif_emit(f7, "  vb = load.i8x16 notrap v1+iv");
+  f9 = clif_emit(f8, "  xnor = bnot (bxor va, vb)");
+  f10 = clif_emit(f9, "  pc8 = popcnt.i8x16 xnor");
+  f11 = clif_emit(f10, "  acc_next = iadd.i64x2 acc_v, (uwiden_sum_to_i64x2 pc8)");
+  f12 = clif_emit(f11, "  jump " ++ thdr ++ "(iv, hsum(acc_next))");
+  f13 = clif_emit(f12, thdr ++ "(it: i64, matches: i64):");
+  f14 = clif_emit(f13, "  ; scalar tail + rem_bits bitmask popcnt");
+  f15 = clif_emit(f14, "  dot = isub (ishl_imm matches, 1), v4");
+  clif_emit(f15, "  return dot")
+}

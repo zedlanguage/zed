@@ -1,0 +1,244 @@
+//! 3-region boundary-unswitched tiling and exact Granlund-Montgomery `FastDiv` planners.
+//!
+//! Mirrors: crates/zed-opt/src/vectorize/transforms.rs (boundary-unswitching and `FastDivPlan` sections,
+//! `design/05-03 §6.4(2)-(3)`), cleanly split from `opt.vectorize.transforms` to keep every module under 500
+//! LOC.
+//!
+//! ## Invariants
+//! - [tile_middle_unswitch_boundaries] partitions `[0..len)` into exact disjoint spans `left_boundary`,
+//!   `interior_middle`, and `right_boundary` with `interior_vec_end` aligned to a multiple of `vf`.
+//! - [fast_div_div_rem_euclid] computes `(a.div_euclid(d), a.rem_euclid(d))` identically to Rust across all
+//!   `a in [i64::MIN..=i64::MAX]` and `d in [1..=i64::MAX]` using ONLY shifts, masks, additions,
+//!   subtractions, and multiplications (zero division or remainder ops).
+
+import opt.vectorize.types.{VecError};
+
+/// Exact disjoint 3-region partition of `[0..len)` for a tiled stencil loop (`UnswitchedLoopRegions`).
+///
+/// ## Fields
+/// - [len]: Total logical iteration length.
+/// - [left_start]: Inclusive start of left boundary region (`0`).
+/// - [left_end]: Exclusive end of left boundary region (`min(left_halo, len)`).
+/// - [mid_start]: Inclusive start of branchless interior region (`== left_end`).
+/// - [mid_end]: Exclusive end of branchless interior region.
+/// - [interior_vec_end]: Exclusive upper index of full `vf`-wide SIMD iterations.
+/// - [tail_start]: Inclusive start of interior remainder tail (`== interior_vec_end`).
+/// - [tail_end]: Exclusive end of interior remainder tail (`== mid_end`).
+/// - [right_start]: Inclusive start of right boundary region (`== mid_end`).
+/// - [right_end]: Exclusive end of right boundary region (`== len`).
+/// - [vf]: Vector width `vf >= 1` used to align [interior_vec_end].
+/// - [interior_in_bounds_proved]: Always `true`; certifies halo bounds inside interior.
+struct UnswitchedLoopRegions {
+  len: int,
+  left_start: int,
+  left_end: int,
+  mid_start: int,
+  mid_end: int,
+  interior_vec_end: int,
+  tail_start: int,
+  tail_end: int,
+  right_start: int,
+  right_end: int,
+  vf: int,
+  interior_in_bounds_proved: bool,
+}
+
+/// Returns the number of full `vf`-wide SIMD iterations inside `r.interior_middle`.
+///
+/// ## Params
+/// - [r]: Computed [UnswitchedLoopRegions] partition.
+///
+/// ## Returns
+/// Non-negative count `(r.interior_vec_end - r.mid_start) div r.vf`.
+unswitched_interior_vector_iters(r: UnswitchedLoopRegions) -> int {
+  vf = r.vf;
+  if vf > 0 then (r.interior_vec_end - r.mid_start) div vf else 0
+}
+
+/// Returns the number of scalar/EVL tail elements inside `r.interior_middle` (`< vf`).
+///
+/// ## Params
+/// - [r]: Computed [UnswitchedLoopRegions] partition.
+///
+/// ## Returns
+/// Tail length `r.tail_end - r.tail_start`.
+unswitched_interior_tail_len(r: UnswitchedLoopRegions) -> int = r.tail_end - r.tail_start;
+
+/// Zero-allocation $O(1)$ 3-region boundary-unswitching partition (`design/05-03 §6.4(2)`).
+///
+/// Splits `[0..len)` into disjoint `left_boundary`, vector-aligned `interior_middle`, and `right_boundary`
+/// regions, failing closed with `#invalidVectorWidth(vf)` when `vf <= 0`.
+///
+/// ## Params
+/// - [len]: Total loop length (`>= 0`).
+/// - [left_halo]: Left stencil halo radius (`>= 0`).
+/// - [right_halo]: Right stencil halo radius (`>= 0`).
+/// - [vf]: Target vector factor (`>= 1`).
+///
+/// ## Returns
+/// Exact [UnswitchedLoopRegions] or `VecError`.
+tile_middle_unswitch_boundaries(len: int, left_halo: int, right_halo: int, vf: int) -> UnswitchedLoopRegions
+  | VecError = if vf <= 0 { #invalidVectorWidth(vf) } else {
+  // Clamp left boundary to `[0..min(left_halo, len))` and right boundary via saturating sub.
+  left_end = if left_halo < len then left_halo else len;
+  mid_start = left_end;
+  right_start_raw = if len > right_halo then len - right_halo else 0;
+  mid_end = if right_start_raw > mid_start then right_start_raw else mid_start;
+  // Align full vector iterations down to an exact multiple of `vf`.
+  mid_len = mid_end - mid_start;
+  vec_elems = mid_len div vf * vf;
+  interior_vec_end = mid_start + vec_elems;
+  UnswitchedLoopRegions(
+    len:,
+    left_start: 0,
+    left_end:,
+    mid_start:,
+    mid_end:,
+    interior_vec_end:,
+    tail_start: interior_vec_end,
+    tail_end: mid_end,
+    right_start: mid_end,
+    right_end: len,
+    vf:,
+    interior_in_bounds_proved: true,
+  )
+};
+
+/// Loop-invariant multiply-shift Euclidean `div`/`mod` parameters for proved positive `d >= 1`.
+///
+/// Uses exact arbitrary-precision `int` fields for unsigned 64-bit values (`magic_mul`, `bias_quot`,
+/// `bias_rem`) so every value in `[0 .. 2^64)` — including `bias_quot = 2^63` at `d = 1` — is represented
+/// exactly without signed 64-bit overflow (`design/05-03 §6.4(3)`).
+///
+/// ## Fields
+/// - [divisor]: Proved positive signed 64-bit divisor (`1 <= d <= i64::MAX`).
+/// - [is_power_of_two]: `true` iff `divisor == 1 << pow2_shift`.
+/// - [pow2_shift]: Exact log2 shift (`0..=62`) when [is_power_of_two] is `true`, else `0`.
+/// - [magic_mul]: Unsigned 64-bit Granlund-Montgomery ceiling multiplier `(m_full - 2^64)`.
+/// - [post_shift]: Post-multiply shift `l - 1` (`1..=62`) when `!is_power_of_two`.
+/// - [bias_quot]: Exact unsigned `floor(2^63 / divisor)`.
+/// - [bias_rem]: Exact unsigned `2^63 mod divisor`.
+struct FastDivPlan {
+  divisor: int,
+  is_power_of_two: bool,
+  pow2_shift: int,
+  magic_mul: int,
+  post_shift: int,
+  bias_quot: int,
+  bias_rem: int,
+}
+
+/// Computes `bit_length(x)` (`64 - leading_zeros(x)`) for positive signed 64-bit [x].
+///
+/// ## Params
+/// - [x]: Positive 64-bit integer (`x >= 1`).
+///
+/// ## Returns
+/// Bit width `l` satisfying $2^{l-1} \le x < 2^l$.
+local bit_len_pos(x: int) -> int = loop {
+  initial cur = x;
+  initial .bits = 0;
+  while cur > 0;
+  cur' = shr(cur, 1);
+  bits' = bits + 1;
+}.bits;
+
+/// Computes exact trailing zero count for a positive power-of-two integer [x].
+///
+/// ## Params
+/// - [x]: Positive power-of-two integer (`x >= 1`).
+///
+/// ## Returns
+/// Exact shift `k` satisfying `x == 1 << k`.
+local trailing_zeros_pos(x: int) -> int = loop {
+  initial cur = x;
+  initial .tz = 0;
+  while cur > 1 && bitAnd(cur, 1) == 0;
+  cur' = shr(cur, 1);
+  tz' = tz + 1;
+}.tz;
+
+/// Computes exact multiply-shift parameters for [divisor] in $O(1)$ time (`FastDivPlan::compute`).
+///
+/// Fails closed with `#nonPositiveFastDivisor(divisor)` whenever `divisor <= 0`.
+///
+/// ## Params
+/// - [divisor]: Positive signed 64-bit divisor (`1 <= divisor <= i64::MAX`).
+///
+/// ## Returns
+/// Certified [FastDivPlan] or `VecError`.
+fast_div_compute(divisor: int) -> FastDivPlan | VecError = if divisor <= 0 {
+  #nonPositiveFastDivisor(divisor)
+} else {
+  // Precompute exact unsigned bias quotient/remainder for `2^63 div d`.
+  bias = shl(1, 63);
+  bias_quot = bias div divisor;
+  bias_rem = bias mod divisor;
+  is_pow2 = bitAnd(divisor, divisor - 1) == 0;
+  if is_pow2 {
+    FastDivPlan(
+      divisor:,
+      is_power_of_two: true,
+      pow2_shift: trailing_zeros_pos(divisor),
+      magic_mul: 0,
+      post_shift: 0,
+      bias_quot:,
+      bias_rem:,
+    )
+  } else {
+    // Non-power-of-two `d` in `[3..=2^63-1]`: `l = ceil(log2(d))` in `[2..=63]`.
+    l = bit_len_pos(divisor - 1);
+    sh = if l >= 0 then 64 + l else 64;
+    m_full = shl(1, sh) div divisor + 1;
+    magic_mul = m_full - shl(1, 64);
+    FastDivPlan(
+      divisor:,
+      is_power_of_two: false,
+      pow2_shift: 0,
+      magic_mul:,
+      post_shift: l - 1,
+      bias_quot:,
+      bias_rem:,
+    )
+  }
+};
+
+/// Evaluates `(dividend.div_euclid(d), dividend.rem_euclid(d))` with zero division or remainder ops.
+///
+/// Uses arithmetic shift + mask for powers of two, and exact Granlund-Montgomery multiply-high + shift + bias
+/// adjustment for non-power-of-two divisors.
+///
+/// ## Params
+/// - [plan]: Certified [FastDivPlan].
+/// - [dividend]: Any signed 64-bit integer in `[i64::MIN..=i64::MAX]`.
+///
+/// ## Returns
+/// Record with exact Euclidean `.quot` and `.rem` (`0 <= rem < plan.divisor`).
+fast_div_div_rem_euclid(plan: FastDivPlan, dividend: int) -> {
+  quot: int,
+  rem: int,
+} = if plan.is_power_of_two {
+  // Arithmetic right shift implements exact floor division for powers of two.
+  s = plan.pow2_shift;
+  q = if s >= 0 then shr(dividend, s) else dividend;
+  {
+    .quot = q;
+    .rem = bitAnd(dividend, plan.divisor - 1);
+  }
+} else {
+  // Biased unsigned operand `u = dividend + 2^63` lies strictly in `[0 .. 2^64)`.
+  u = dividend + shl(1, 63);
+  t = shr(u * plan.magic_mul, 64);
+  half_diff = shr(u - t, 1);
+  ps = plan.post_shift;
+  q_u = if ps >= 0 then shr(half_diff + t, ps) else half_diff + t;
+  r_u = u - q_u * plan.divisor;
+  needs_borrow = r_u < plan.bias_rem;
+  borrow = if needs_borrow then 1 else 0;
+  q = q_u - plan.bias_quot - borrow;
+  r = if needs_borrow then r_u - plan.bias_rem + plan.divisor else r_u - plan.bias_rem;
+  {
+    .quot = q;
+    .rem = r;
+  }
+};

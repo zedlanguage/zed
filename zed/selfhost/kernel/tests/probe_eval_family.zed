@@ -1,0 +1,171 @@
+//! Differential probes for lazy families, streams, reindex, discard, slicing, folding, and R3 evaluator
+//! callbacks (`zed/selfhost/kernel/tests/probe_eval_family.zed`).
+
+import kernel.eval_state.{eval_session_new, eval_session_with_codec};
+
+import kernel.eval_types.{eval_config_default};
+
+import kernel.eval_wire.{eval_session_eval, kernel_eval, kernel_eval_with_interner};
+
+import kernel.port.{memory_ports_new};
+
+import kernel.tests.probe_eval_util.{
+  EvalCtx,
+  ctx_bool,
+  ctx_f64_bits,
+  ctx_int,
+  ctx_new,
+  ctx_sym,
+  ctx_term,
+  encode_eval_res,
+};
+
+import kernel.value_types.{TermId, val_i64};
+
+/// Builds lazy `Fam`, chained `Map`, `Discard`, `Reindex`, `Take`/`Drop`/`Slice`, `At`/`ContainsKey`/
+/// `Count`/`Union`/`First`/`Last`/`OrderedValues`/`Sum`, and unbounded range query terms (`build_fam_terms`).
+local build_fam_terms(c0: EvalCtx, n: int) -> (EvalCtx, TermId, TermId, TermId) {
+  (c1, sk) = ctx_sym(c0, "k");
+  (c2, sv) = ctx_sym(c1, "v");
+  (c3, sf) = ctx_sym(c2, "f");
+  (c4, t_0) = ctx_int(c3, 0);
+  (c5, t_1) = ctx_int(c4, 1);
+  (c6, t_2) = ctx_int(c5, 2);
+  (c7, t_3) = ctx_int(c6, 3);
+  (c8, t_n) = ctx_int(c7, n);
+  (c9, t_rng) = ctx_term(c8, #range(t_0, t_n, false));
+  (c10, t_vk) = ctx_term(c9, #var(sk));
+  (c11, t_vv) = ctx_term(c10, #var(sv));
+  (c12, t_vf) = ctx_term(c11, #var(sf));
+  (c13, t_k2) = ctx_term(c12, #prim(#mul, [t_vk, t_2]));
+  (c14, t_fam) = ctx_term(c13, #fam(t_rng, sk, t_k2));
+  (c15, t_vp1) = ctx_term(c14, #prim(#add, [t_vv, t_1]));
+  (c16, t_map) = ctx_term(c15, #reindex(t_fam, sk, sv, t_vk, t_vp1, #identity));
+  (c17, t_mod) = ctx_term(c16, #prim(#mod, [t_vk, t_2]));
+  (c18, t_pred) = ctx_term(c17, #prim(#eq, [t_mod, t_0]));
+  (c19, t_disc) = ctx_term(c18, #discard(t_map, sk, sv, t_pred, #shallow));
+  (c20, t_sl) = ctx_term(c19, #prim(#slice, [t_disc, t_1, t_3]));
+  (c21, t_at1) = ctx_term(c20, #prim(#at, [t_vf, t_3]));
+  (c22, t_ck) = ctx_term(c21, #prim(#containsKey, [t_3, t_vf]));
+  (c23, t_cnt) = ctx_term(c22, #prim(#count, [t_disc]));
+  (c24, t_fst) = ctx_term(c23, #prim(#first, [t_disc]));
+  (c25, t_lst) = ctx_term(c24, #prim(#last, [t_disc]));
+  (c26, t_sum) = ctx_term(c25, #prim(#sum, [t_disc]));
+  (c27, t_ord) = ctx_term(c26, #prim(#orderedValues, [t_sl]));
+  (c28, t_nk) = ctx_term(c27, #prim(#add, [t_vk, t_n]));
+  (c29, t_reidx) = ctx_term(c28, #reindex(t_sl, sk, sv, t_nk, t_vv, #residue));
+  (c30, t_uni) = ctx_term(c29, #prim(#union, [t_sl, t_reidx]));
+  (c31, t_inf) = ctx_term(c30, #range(t_0, #none, false));
+  (c32, t_inf_tk) = ctx_term(c31, #prim(#take, [t_inf, t_3]));
+  (c33, t_inf_at) = ctx_term(c32, #prim(#at, [t_inf, t_n]));
+  (c34, t_drp) = ctx_term(c33, #prim(#drop, [t_fam, t_2]));
+  (c35, t_drp_cnt) = ctx_term(c34, #prim(#count, [t_drp]));
+  (c36, t_all) = ctx_term(
+    c35,
+    #tuple([t_at1, t_ck, t_cnt, t_fst, t_lst, t_sum, t_ord, t_uni, t_inf_tk, t_inf_at, t_drp_cnt]),
+  );
+  (c37, t_ok) = ctx_term(c36, #letBind(sf, t_sl, t_all));
+  (c38, t_inf_cnt) = ctx_term(c37, #prim(#count, [t_inf]));
+  (c39, t_col) = ctx_term(c38, #reindex(t_fam, sk, sv, t_0, t_vv, #residue));
+  (c39, t_ok, t_inf_cnt, t_col)
+}
+
+/// Probes all lazy family operations, progressive slicing, infinite range demand, `UnboundedFamily`, and
+/// `KeyCollision` (`probe_eval_fam_ops`).
+probe_eval_fam_ops(n: int) -> [int] {
+  (c, t_ok, t_inf, t_col) = build_fam_terms(ctx_new(), n);
+  r_ok = encode_eval_res(kernel_eval_with_interner(c.ta, c.va, t_ok, Map(), c.atoms, c.it));
+  r_unb = encode_eval_res(kernel_eval(c.ta, c.va, t_inf, Map(), c.atoms));
+  r_col = encode_eval_res(kernel_eval(c.ta, c.va, t_col, Map(), c.atoms));
+  r_ok.concat(r_unb).concat(r_col)
+}
+
+/// Builds flat prim, closure (`Seq`/`CanonicalTree`/`Compensated`), and depth-2 nested fold terms.
+local build_fold_terms(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
+  (c1, sa) = ctx_sym(c0, "a");
+  (c2, sb) = ctx_sym(c1, "b");
+  (c3, sk) = ctx_sym(c2, "k");
+  (c4, sj) = ctx_sym(c3, "j");
+  (c5, t_0) = ctx_int(c4, 0);
+  (c6, t_1) = ctx_int(c5, 1);
+  (c7, t_2) = ctx_int(c6, 2);
+  (c8, t_n) = ctx_int(c7, n);
+  (c9, t_va) = ctx_term(c8, #var(sa));
+  (c10, t_vb) = ctx_term(c9, #var(sb));
+  (c11, t_vk) = ctx_term(c10, #var(sk));
+  (c12, t_vj) = ctx_term(c11, #var(sj));
+  (c13, t_add) = ctx_term(c12, #prim(#add, [t_va, t_vb]));
+  (c14, t_fn) = ctx_term(c13, #lambda([sa, sb], t_add));
+  (c15, t_r) = ctx_term(c14, #range(t_1, t_n, true));
+  (c16, t_fp) = ctx_term(c15, #fold(t_r, #prim(#add), t_0, 1, #default));
+  (c17, t_fc) = ctx_term(c16, #fold(t_r, #func(t_fn, false), t_0, 1, #canonicalTree));
+  (c18, t_r2) = ctx_term(c17, #range(t_0, t_2, false));
+  (c19, t_kj) = ctx_term(c18, #prim(#add, [t_vk, t_vj]));
+  (c20, t_in) = ctx_term(c19, #fam(t_r, sj, t_kj));
+  (c21, t_out) = ctx_term(c20, #fam(t_r2, sk, t_in));
+  (c22, t_fn2) = ctx_term(c21, #fold(t_out, #func(t_fn, false), t_0, 2, #default));
+  (c23, t_f1) = ctx_f64_bits(c22, 4852822699180752896);
+  (c24, t_f2) = ctx_f64_bits(c23, 4607182418800017408);
+  (c25, t_f3) = ctx_f64_bits(c24, -4370549337674022912);
+  (c26, t_fseq) = ctx_term(c25, #prim(#seqMake, [t_f1, t_f2, t_f3, t_f2]));
+  (c26b, t_ffam) = ctx_term(c26, #prim(#arrayToFamily, [t_fseq]));
+  (c27, t_fcomp) = ctx_term(c26b, #fold(t_ffam, #prim(#add), #none, 1, #compensated));
+  ctx_term(c27, #tuple([t_fp, t_fc, t_fn2, t_fcomp]))
+}
+
+/// Builds R3 evaluator-callback primitive terms (`Refine`, `Find`, `Any`, `All`, `Group`, `SeqSort`,
+/// `SeqChunkBy`, `SeqSliceByKey`, `PrefixScan`, `CodecApply`, `Eq` over lazy families).
+local build_r3_terms(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
+  (c1, sk) = ctx_sym(c0, "k");
+  (c2, sv) = ctx_sym(c1, "v");
+  (c3, sa) = ctx_sym(c2, "a");
+  (c4, sb) = ctx_sym(c3, "b");
+  (c5, t_0) = ctx_int(c4, 0);
+  (c6, t_1) = ctx_int(c5, 1);
+  (c7, t_2) = ctx_int(c6, 2);
+  (c7b, t_4) = ctx_int(c7, 4);
+  (c7c, t_16) = ctx_int(c7b, 16);
+  (c8, t_n) = ctx_int(c7c, n);
+  (c9, t_r) = ctx_term(c8, #range(t_0, t_n, false));
+  (c11, t_vv) = ctx_term(c9, #var(sv));
+  (c12, t_va) = ctx_term(c11, #var(sa));
+  (c13, t_vb) = ctx_term(c12, #var(sb));
+  (c14, t_gt1) = ctx_term(c13, #prim(#gt, [t_vv, t_1]));
+  (c15, t_pred) = ctx_term(c14, #lambda([sv], t_gt1));
+  (c16, t_mod2) = ctx_term(c15, #prim(#mod, [t_vv, t_2]));
+  (c17, t_kfn) = ctx_term(c16, #lambda([sk, sv], t_mod2));
+  (c18, t_neg) = ctx_term(c17, #prim(#neg, [t_vv]));
+  (c19, t_sfn) = ctx_term(c18, #lambda([sk, sv], t_neg));
+  (c20, t_add) = ctx_term(c19, #prim(#add, [t_va, t_vb]));
+  (c21, t_afn) = ctx_term(c20, #lambda([sa, sb], t_add));
+  (c22, t_ref) = ctx_term(c21, #prim(#refine, [t_n, t_pred]));
+  (c23, t_fnd) = ctx_term(c22, #prim(#find, [t_r, t_pred]));
+  (c24, t_any) = ctx_term(c23, #prim(#any, [t_r, t_pred]));
+  (c25, t_all) = ctx_term(c24, #prim(#all, [t_r, t_pred]));
+  (c26, t_grp) = ctx_term(c25, #prim(#group, [t_r, t_kfn]));
+  (c27, t_srt) = ctx_term(c26, #prim(#seqSort, [t_r, t_4, t_sfn]));
+  (c28, t_chk) = ctx_term(c27, #prim(#seqChunkBy, [t_r, t_kfn]));
+  (c29, t_slk) = ctx_term(c28, #prim(#seqSliceByKey, [t_r, t_0, t_1, t_2]));
+  (c30, t_scn) = ctx_term(c29, #prim(#prefixScan, [t_r, t_16, t_afn, t_0]));
+  (c31, t_eq) = ctx_term(c30, #prim(#eq, [t_r, t_r]));
+  (c32, t_cod) = ctx_term(c31, #prim(#codecApply, [t_1, t_2, t_n]));
+  (c33, t_f) = ctx_bool(c32, false);
+  (c34, t_ne) = ctx_term(c33, #prim(#ne, [t_eq, t_f]));
+  ctx_term(c34, #tuple([t_ref, t_fnd, t_any, t_all, t_grp, t_srt, t_chk, t_slk, t_scn, t_eq, t_ne, t_cod]))
+}
+
+/// Probes flat/nested/compensated folds and all R3 closure callbacks (`probe_eval_fold_and_r3`).
+probe_eval_fold_and_r3(n: int) -> [int] {
+  (c1, t_fold) = build_fold_terms(ctx_new(), n);
+  r_fold = encode_eval_res(kernel_eval(c1.ta, c1.va, t_fold, Map(), c1.atoms));
+  (c2, t_r3) = build_r3_terms(ctx_new(), n);
+  s0 = eval_session_with_codec(
+    eval_session_new(c2.ta, c2.va, Map(), memory_ports_new(), c2.atoms, eval_config_default()),
+    (va, op, param, _v, _at) -> {
+      (va1, iv) = val_i64(va, op * 100 + param);
+      #ok(va1, iv)
+    },
+  );
+  r_r3 = encode_eval_res(eval_session_eval(s0, t_r3));
+  r_fold.concat(r_r3)
+}

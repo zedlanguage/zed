@@ -1,0 +1,370 @@
+//! Deterministic client-stub and server-dispatcher artifact generation plus Corpus `#30` Zed emission.
+//!
+//! Mirrors: crates/zed-driver/src/rpc_split/codegen.rs byte-for-byte in pure `DotAssign` Zed.
+
+import driver.rpc_split.types.{
+  ClientStubArtifact,
+  CompiledRouteCodec,
+  RpcSplitPlan,
+  RpcStorePin,
+  RpcWireSchemaDigest,
+  ServerDispatchArtifact,
+  dom_rpc_artifact,
+  rpc_wire_digest_hex,
+};
+
+import driver.s2_core.text.{uint_to_hex_padded, utf8_width_at};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import resolve.deps.text.{
+  int_to_str,
+  is_ascii_alnum,
+  is_ascii_digit,
+  is_ascii_upper,
+  str_byte,
+  str_join,
+  str_slice_bytes,
+};
+
+import zir.arr.{get_str};
+
+/// Sanitizes [raw] into a valid lowercase Zed identifier (`[a-z_][a-z0-9_]*`, `'r'` prefix if empty/digit).
+///
+/// Mirrors `crates/zed-driver/src/rpc_split/codegen.rs::sanitize_ident` byte-for-byte.
+///
+/// ## Params
+/// - [raw]: Arbitrary route identifier string.
+///
+/// ## Returns
+/// Sanitized Zed identifier string.
+sanitize_ident(raw: Utf8String) -> Utf8String {
+  s = loop {
+    initial i = 0;
+    initial .out = "";
+    while i < raw.byte_len;
+    b = str_byte(raw, i);
+    if b < 128 {
+      piece = if is_ascii_alnum(b) {
+        c = if is_ascii_upper(b) then b + 32 else b;
+        from_codepoint(if c >= 0 && c <= 127 then c else 95)
+      } else { "_" };
+      out' = out ++ piece;
+      i' = i + 1;
+    } else {
+      w = utf8_width_at(raw, i);
+      out' = out ++ "_";
+      i' = i + w;
+    };
+  }.out;
+  if s.byte_len == 0 || is_ascii_digit(str_byte(s, 0)) then "r" ++ s else s
+}
+
+/// Replaces `\r` and `\n` with spaces for single-line generated comments.
+local sanitize_comment_line(raw: Utf8String) -> Utf8String = loop {
+  initial i = 0;
+  initial .out = "";
+  while i < raw.byte_len;
+  b = str_byte(raw, i);
+  if b == 13 || b == 10 {
+    out' = out ++ " ";
+    i' = i + 1;
+  } else {
+    w = utf8_width_at(raw, i);
+    out' = out ++ str_slice_bytes(raw, i, i + w);
+    i' = i + w;
+  };
+}.out;
+
+/// Escapes every character that could break out of or interpolate inside a generated double-quoted string
+/// (`\`, `"`, `$`, `\r`, `\n`), matching Rust `escape_zed_string_lit` byte-for-byte.
+///
+/// ## Params
+/// - [raw]: Raw string value.
+///
+/// ## Returns
+/// Escaped Zed double-quoted string body.
+escape_zed_string_lit(raw: Utf8String) -> Utf8String = loop {
+  initial i = 0;
+  initial .out = "";
+  while i < raw.byte_len;
+  b = str_byte(raw, i);
+  if b == 92 {
+    out' = out ++ "\\\\";
+    i' = i + 1;
+  } else if b == 34 {
+    out' = out ++ "\\\"";
+    i' = i + 1;
+  } else if b == 36 {
+    out' = out ++ "\\$";
+    i' = i + 1;
+  } else if b == 13 || b == 10 {
+    out' = out ++ " ";
+    i' = i + 1;
+  } else {
+    w = utf8_width_at(raw, i);
+    out' = out ++ str_slice_bytes(raw, i, i + w);
+    i' = i + w;
+  };
+}.out;
+
+/// Computes the canonical BLAKE3 artifact digest (`dom_rpc_artifact`) matching Rust `hash_artifact`.
+local hash_artifact(
+  role_tag: int,
+  service_name: Utf8String,
+  wire_schema_digest: RpcWireSchemaDigest,
+  handshake_digest: Digest,
+  route_ids: [Utf8String],
+  caps: [Utf8String],
+  zed_source: Utf8String,
+) -> Digest {
+  h0 = hasher_with_domain(dom_rpc_artifact())
+    .write_tag(role_tag)
+    .write_str(service_name)
+    .write_bytes(wire_schema_digest.digest.as_bytes)
+    .write_bytes(handshake_digest.as_bytes)
+    .write_u64(route_ids.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < route_ids.len;
+    h' = h.write_str(get_str(route_ids, i, ""));
+  }.h;
+  h2 = h1.write_u64(caps.len);
+  h3 = loop i {
+    initial .h = h2;
+    while i < caps.len;
+    h' = h.write_str(get_str(caps, i, ""));
+  }.h;
+  h3.write_str(zed_source).finish
+}
+
+/// Renders deterministic Client RPC stub Zed source matching Rust `render_client_stub_zed`.
+local render_client_stub_zed(
+  service_name: Utf8String,
+  routes: [CompiledRouteCodec],
+  wire_schema_digest: RpcWireSchemaDigest,
+  client_caps: [Utf8String],
+) -> Utf8String {
+  shex = rpc_wire_digest_hex(wire_schema_digest);
+  hdr = "// Auto-generated Client RPC stub for `"
+    ++ sanitize_comment_line(service_name)
+    ++ "`\n// Pinned wire schema digest: "
+    ++ shex
+    ++ "\n// Client capabilities: "
+    ++ sanitize_comment_line(str_join(client_caps, ", "))
+    ++ "\nclient_wire_schema_digest() -> Utf8String = \""
+    ++ shex
+    ++ "\";\nclient_verify_schema(peer: Utf8String) -> bool = peer == \""
+    ++ shex
+    ++ "\";\n";
+  loop i {
+    initial .out = hdr;
+    while i < routes.len;
+    out' = match routes[i] {
+      #outOfBounds -> out,
+      r -> {
+        fn_name = "client_call_" ++ sanitize_ident(r.route_id);
+        mode_lbl = match r.wire_mode { #rpcTextGrammar -> "text", #rpcBinaryGrammar -> "binary" };
+        rhex = rpc_wire_digest_hex(r.wire_schema_digest);
+        out
+          ++ fn_name
+          ++ "(wire_payload: Utf8String) -> Utf8String = \""
+          ++ mode_lbl
+          ++ ":"
+          ++ rhex
+          ++ ":\${wire_payload}\";\n"
+      },
+    };
+  }.out
+}
+
+/// Renders sanitize, handle, and dispatch functions for one server route [r].
+local render_one_server_route(r: CompiledRouteCodec) -> Utf8String {
+  id = sanitize_ident(r.route_id);
+  rhex = rpc_wire_digest_hex(r.wire_schema_digest);
+  req_r = escape_zed_string_lit(r.request_rule);
+  resp_r = escape_zed_string_lit(r.response_rule);
+  rid = escape_zed_string_lit(r.route_id);
+  rcap = escape_zed_string_lit(r.required_server_cap);
+  l1 = "server_sanitize_"
+    ++ id
+    ++ "(payload: Utf8String) -> Utf8String = if payload == \"\" "
+    ++ "{ \"#rpcUntrustedPayload\" } else { payload };\n";
+  l2 = "server_handle_"
+    ++ id
+    ++ "(clean_payload: Utf8String) -> Utf8String = \"handled:"
+    ++ rid
+    ++ ":"
+    ++ req_r
+    ++ "->"
+    ++ resp_r
+    ++ ":\${clean_payload}\";\n";
+  l3 = "server_dispatch_"
+    ++ id
+    ++ "(peer: Utf8String, cap: Utf8String, nonce: int, last_nonce: int, payload: Utf8String) "
+    ++ "-> Utf8String = if peer != \""
+    ++ rhex
+    ++ "\" { \"#rpcSchemaMismatch\" } else if cap != \""
+    ++ rcap
+    ++ "\" { \"#rpcCapabilityDenied\" } else if nonce <= 0 || nonce <= last_nonce "
+    ++ "{ \"#rpcReplayDetected\" } else { clean = server_sanitize_"
+    ++ id
+    ++ "(payload); if clean == \"#rpcUntrustedPayload\" { \"#rpcUntrustedPayload\" } "
+    ++ "else { server_handle_"
+    ++ id
+    ++ "(clean) } };\n";
+  l1 ++ l2 ++ l3
+}
+
+/// Renders deterministic Server RPC dispatcher Zed source matching Rust `render_server_dispatch_zed`.
+local render_server_dispatch_zed(
+  service_name: Utf8String,
+  routes: [CompiledRouteCodec],
+  wire_schema_digest: RpcWireSchemaDigest,
+  server_caps: [Utf8String],
+  store_pins: [RpcStorePin],
+) -> Utf8String {
+  shex = rpc_wire_digest_hex(wire_schema_digest);
+  p0 = "// Auto-generated Server RPC dispatcher for `"
+    ++ sanitize_comment_line(service_name)
+    ++ "`\n// Pinned wire schema digest: "
+    ++ shex
+    ++ "\n// Server capabilities: "
+    ++ sanitize_comment_line(str_join(server_caps, ", "))
+    ++ "\n";
+  p1 = loop i {
+    initial .out = p0;
+    while i < store_pins.len;
+    out' = match store_pins[i] {
+      #outOfBounds -> out,
+      pin -> out
+        ++ "// Server-pinned store: `"
+        ++ sanitize_comment_line(pin.table_name)
+        ++ "` v"
+        ++ int_to_str(pin.schema_version)
+        ++ " fp=0x"
+        ++ uint_to_hex_padded(pin.schema_fingerprint, 16)
+        ++ " cap="
+        ++ sanitize_comment_line(pin.capability_name)
+        ++ "\n",
+    };
+  }.out;
+  p2 = p1
+    ++ "server_wire_schema_digest() -> Utf8String = \""
+    ++ shex
+    ++ "\";\nserver_accept_untrusted(peer: Utf8String, payload: Utf8String) -> Utf8String = "
+    ++ "if peer == \""
+    ++ shex
+    ++ "\" { payload } else { \"#rpcSchemaMismatch\" };\n";
+  p3 = loop i {
+    initial .out = p2;
+    while i < routes.len;
+    out' = match routes[i] { #outOfBounds -> out, r -> out ++ render_one_server_route(r) };
+  }.out;
+  disp_head = p3
+    ++ "server_dispatch_route(route_id: Utf8String, peer: Utf8String, cap: Utf8String, "
+    ++ "nonce: int, last_nonce: int, payload: Utf8String) -> Utf8String = ";
+  disp_body = loop i {
+    initial .out = disp_head;
+    while i < routes.len;
+    out' = match routes[i] {
+      #outOfBounds -> out,
+      r -> {
+        id = sanitize_ident(r.route_id);
+        rid = escape_zed_string_lit(r.route_id);
+        sep = if i > 0 then " else " else "";
+        out
+          ++ sep
+          ++ "if route_id == \""
+          ++ rid
+          ++ "\" { server_dispatch_"
+          ++ id
+          ++ "(peer, cap, nonce, last_nonce, payload) }"
+      },
+    };
+  }.out;
+  disp_body ++ " else { \"#rpcUnknownRoute\" };\n"
+}
+
+/// Emits deterministic [ClientStubArtifact] and [ServerDispatchArtifact] for a certified split plan.
+///
+/// ## Params
+/// - [service_name]: Logical service identifier.
+/// - [routes]: Sorted compiled route codecs.
+/// - [wire_schema_digest]: Global pinned [RpcWireSchemaDigest].
+/// - [handshake_digest]: Cut handshake [Digest].
+/// - [client_caps]: Validated client capabilities.
+/// - [server_caps]: Validated server capabilities.
+/// - [store_pins]: Validated server store pins.
+///
+/// ## Returns
+/// `(ClientStubArtifact, ServerDispatchArtifact)`.
+emit_split_artifacts(
+  service_name: Utf8String,
+  routes: [CompiledRouteCodec],
+  wire_schema_digest: RpcWireSchemaDigest,
+  handshake_digest: Digest,
+  client_caps: [Utf8String],
+  server_caps: [Utf8String],
+  store_pins: [RpcStorePin],
+) -> (ClientStubArtifact, ServerDispatchArtifact) {
+  route_ids = loop i {
+    initial .out: [Utf8String] = [];
+    while i < routes.len;
+    out' = match routes[i] { #outOfBounds -> out, r -> out.push(r.route_id) };
+  }.out;
+  c_src = render_client_stub_zed(service_name, routes, wire_schema_digest, client_caps);
+  s_src = render_server_dispatch_zed(service_name, routes, wire_schema_digest, server_caps, store_pins);
+  c_dig = hash_artifact(1, service_name, wire_schema_digest, handshake_digest, route_ids, client_caps, c_src);
+  s_dig = hash_artifact(2, service_name, wire_schema_digest, handshake_digest, route_ids, server_caps, s_src);
+  c_art = ClientStubArtifact(
+    service_name:,
+    route_ids:,
+    client_capabilities: client_caps,
+    wire_schema_digest:,
+    handshake_digest:,
+    zed_source: c_src,
+    artifact_digest: c_dig,
+  );
+  s_art = ServerDispatchArtifact(
+    service_name:,
+    route_ids:,
+    server_capabilities: server_caps,
+    store_pins:,
+    wire_schema_digest:,
+    handshake_digest:,
+    taint_boundary_enforced: true,
+    zed_source: s_src,
+    artifact_digest: s_dig,
+  );
+  (c_art, s_art)
+}
+
+/// Emits the compilable monolithic single-process Corpus `#30` Zed program (`DotAssign` syntax).
+///
+/// ## Returns
+/// Compilable Zed program string.
+emit_corpus_30_monolithic_zed() -> Utf8String = "lookup_price(item: Utf8String) -> int = "
+  ++ "if item == \"apple\" then 3 else if item == \"pear\" then 5 else if item == \"plum\" then 2 else -1;\n"
+  ++ "main() -> int = lookup_price(\"apple\") + lookup_price(\"pear\") * 4 + lookup_price(\"plum\") * 10;\n";
+
+/// Emits the compilable auto-split Corpus `#30` Zed program pinned to `plan.wire_schema_digest`.
+///
+/// ## Params
+/// - [plan]: Certified [RpcSplitPlan].
+///
+/// ## Returns
+/// Compilable Zed program string with schema digest pin embedded.
+emit_corpus_30_split_zed(plan: RpcSplitPlan) -> Utf8String {
+  shex = rpc_wire_digest_hex(plan.wire_schema_digest);
+  "server_handle(peer: Utf8String, cap: bool, nonce: int, last_n: int, qty: int) -> int = "
+    ++ "if peer != \""
+    ++ shex
+    ++ "\" then -1 else if !cap then -2 else if nonce <= 0 || nonce <= last_n then -3 "
+    ++ "else if qty < 0 then -4 else qty;\n"
+    ++ "main() -> int = server_handle(\""
+    ++ shex
+    ++ "\", true, 1, 0, 43);\n"
+}

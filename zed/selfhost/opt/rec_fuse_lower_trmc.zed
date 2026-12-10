@@ -1,0 +1,458 @@
+//! Two-phase Value-Hole TRMC stage-fusion emitter for `#trmcStageFuse` in `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_lower_trmc.rs (`emit_opt_trmc_stage`, `build_opt_trmc_header`,
+//! `emit_opt_trmc_gamma`, `emit_opt_trmc_base`, `emit_opt_trmc_rec`); Phase 2 lives in
+//! `opt.rec_fuse_lower_trmc_phase2`.
+//!
+//! ## Invariants
+//! - Phase 1 runs `stage1` and `stage2` element-by-element inside ONE `O(1)`-stack `Theta`, pushing
+//!   transformed output heads into a flat `frames` buffer with zero intermediate cons cells.
+//! - Phase 2 reconstructs the final cons list right-to-left from `frames` atop `final_base`.
+
+import opt.rec_fuse.analyze_core.{TrmcStageCand};
+
+import opt.rec_fuse.analyze_helpers.{topo_nodes};
+
+import opt.rec_fuse.zir_ops.{rf_edge_fact, rf_empty_region, rf_node_inputs, rf_node_outputs};
+
+import opt.rec_fuse_builder.{
+  OptCloneScratch,
+  OptEmitter,
+  opt_emitter_create_region,
+  opt_emitter_emit_const,
+  opt_emitter_emit_gamma,
+  opt_emitter_emit_prim,
+  opt_emitter_emit_theta,
+  opt_emitter_map_val,
+  opt_emitter_set_region_results,
+};
+
+import opt.rec_fuse_lower.{clone_node_opt};
+
+import opt.rec_fuse_lower_trmc_phase2.{emit_opt_trmc_phase2};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Builds initial carried inputs and facts for the Phase-1 TRMC `Theta` (`build_opt_trmc_header`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [e]: Active `OptEmitter`.
+/// - [dst_r]: Destination patch `RegionId`.
+/// - [c]: Matched `TrmcStageCand`.
+/// - [frames_fact]: `EdgeFact` of the explicit frame-stack array.
+/// - [sc]: Current `OptCloneScratch` old-to-new ID tables.
+///
+/// ## Returns
+/// Record of the updated emitter, `k`, `m_cnt`, the initial carried inputs, their facts, and the stage-1
+/// params.
+local build_opt_trmc_header(
+  m: ZirModule,
+  e: OptEmitter,
+  dst_r: RegionId,
+  c: TrmcStageCand,
+  frames_fact: EdgeFact,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, k: int, m_cnt: int, inits: [ValueId], theta_facts: [EdgeFact], st1_params: [ValueId] } {
+  sp = span_synthetic();
+  st1_ins = rf_node_inputs(m, c.stage1_call);
+  s2_ins = rf_node_inputs(m, c.stage2_call);
+  .k = st1_ins.len;
+  .m_cnt = max(0, s2_ins.len - 1);
+  base_fact = edge_fact_typed(#unknown);
+  efr = opt_emitter_emit_prim(e, dst_r, #arrayMake, [], frames_fact, sp);
+  eba = opt_emitter_emit_const(efr.e, dst_r, #unit, base_fact, sp);
+  m1 = loop i {
+    initial .em = eba.e;
+    initial .vals: [ValueId] = [];
+    while i < st1_ins.len;
+    mv = opt_emitter_map_val(em, sc.vmap, get_int(st1_ins, i, -1));
+    em' = mv.e;
+    vals' = vals.push(mv.val);
+  };
+  m2 = loop i {
+    initial .em = m1.em;
+    initial .vals = m1.vals;
+    while i + 1 < s2_ins.len;
+    mv = opt_emitter_map_val(em, sc.vmap, get_int(s2_ins, i + 1, -1));
+    em' = mv.e;
+    vals' = vals.push(mv.val);
+  };
+  .inits = m2.vals.push(efr.val_id).push(eba.val_id);
+  .st1_params = (m.regions[c.stage1.body] else #outOfBounds -> rf_empty_region()).params;
+  s2_params = (m.regions[c.stage2.trmc.body] else #outOfBounds -> rf_empty_region()).params;
+  tf1 = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < st1_params.len;
+    fs' = fs.push(rf_edge_fact(m, get_int(st1_params, i, -1)));
+  }.fs;
+  tf2 = loop i {
+    initial .fs = tf1;
+    while i + 1 < s2_params.len;
+    fs' = fs.push(rf_edge_fact(m, get_int(s2_params, i + 1, -1)));
+  }.fs;
+  .e = m2.em;
+  .theta_facts = tf2.push(frames_fact).push(base_fact);
+}
+
+/// Emits the base branch of the fused Phase-1 TRMC `Gamma` (`emit_opt_trmc_base`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [region_orders]: Per-region topological node schedules of [m].
+/// - [e]: Active `OptEmitter`.
+/// - [g_specs]: Forwarded branch `ParamSpec` list.
+/// - [fwd_len]: Count of forwarded values passed into each `Gamma` branch.
+/// - [k]: Stage-1 loop arity (count of stage-1 carried parameters).
+/// - [m_cnt]: Count of extra stage-2 arguments beyond the threaded value.
+/// - [c]: Matched `TrmcStageCand`.
+/// - [sc]: Current `OptCloneScratch` old-to-new ID tables.
+///
+/// ## Returns
+/// Record of the updated emitter, scratch tables, and the base branch `RegionId`.
+local emit_opt_trmc_base(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  g_specs: [ParamSpec],
+  fwd_len: int,
+  k: int,
+  m_cnt: int,
+  c: TrmcStageCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch, rid: RegionId } {
+  sp = span_synthetic();
+  cr = opt_emitter_create_region(e, #gammaBranch, g_specs);
+  nb = cr.region_id;
+  bp = cr.param_vals;
+  vm1 = loop i {
+    initial .vm = sc.vmap;
+    while i < c.stage2.base_extra_params.len && i < m_cnt;
+    vm' = vm.set(get_int(c.stage2.base_extra_params, i, -1), get_int(bp, fwd_len + k + i, 0));
+  }.vm;
+  ord = topo_nodes(region_orders, c.stage2.trmc.base_br);
+  cl = loop i {
+    initial .em = cr.e;
+    initial .cur_sc = sc with { vmap = vm1 };
+    while i < ord.len;
+    st = clone_node_opt(m, region_orders, em, nb, get_int(ord, i, -1), cur_sc);
+    em' = st.e;
+    cur_sc' = st.sc;
+  };
+  s2_base_reg = m.regions[c.stage2.trmc.base_br] else #outOfBounds -> rf_empty_region();
+  mr = opt_emitter_map_val(cl.em, cl.cur_sc.vmap, get_int(s2_base_reg.results, 0, 0));
+  cf = opt_emitter_emit_const(mr.e, nb, #bool(false), edge_fact_typed(#bool), sp);
+  b_res0 = loop i {
+    initial .out: [ValueId] = [cf.val_id];
+    while i < k + m_cnt;
+    out' = out.push(get_int(bp, fwd_len + i, 0));
+  }.out;
+  b_res = b_res0.push(get_int(bp, fwd_len + k + m_cnt, 0)).push(mr.val);
+  e_fin = opt_emitter_set_region_results(cf.e, nb, b_res);
+  .e = e_fin;
+  .sc = cl.cur_sc;
+  .rid = nb;
+}
+
+/// Clones the stage-1 recursive branch into [nr], skipping its self-call and constructor nodes.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [e]: Active `OptEmitter`.
+/// - [nr]: Destination recursive `GammaBranch` `RegionId`.
+/// - [rp]: Parameter `ValueId`s of [nr].
+/// - [fwd_len]: Number of forwarded parameters.
+/// - [c]: Matched `TrmcStageCand`.
+/// - [sc]: Active `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with updated `.e` and `.sc`, the mapped stage-1 constructor head `.hd`, and the mapped stage-1
+/// self-call arguments `.call_args`.
+local clone_trmc_stage1(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  nr: RegionId,
+  rp: [ValueId],
+  fwd_len: int,
+  c: TrmcStageCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch, hd: ValueId, call_args: [ValueId] } {
+  orig_r1 = m.regions[c.stage1.rec_br] else #outOfBounds -> rf_empty_region();
+  vm1 = loop i {
+    initial .vm = sc.vmap;
+    while i < orig_r1.params.len && i < fwd_len;
+    vm' = vm.set(get_int(orig_r1.params, i, -1), get_int(rp, i, 0));
+  }.vm;
+  ord1 = topo_nodes(region_orders, c.stage1.rec_br);
+  cl1 = loop i {
+    initial .em = e;
+    initial .cur_sc = sc with { vmap = vm1 };
+    while i < ord1.len;
+    nid = get_int(ord1, i, -1);
+    if nid != c.stage1.call_node && nid != c.stage1.ctor_node {
+      st = clone_node_opt(m, region_orders, em, nr, nid, cur_sc);
+      em' = st.e;
+      cur_sc' = st.sc;
+    };
+  };
+  st1_cins = rf_node_inputs(m, c.stage1.ctor_node);
+  m_e1 = opt_emitter_map_val(cl1.em, cl1.cur_sc.vmap, get_int(st1_cins, 0, -1));
+  st1_call_ins = rf_node_inputs(m, c.stage1.call_node);
+  m_ns1 = loop i {
+    initial .em = m_e1.e;
+    initial .vals: [ValueId] = [];
+    while i < st1_call_ins.len;
+    mv = opt_emitter_map_val(em, cl1.cur_sc.vmap, get_int(st1_call_ins, i, -1));
+    em' = mv.e;
+    vals' = vals.push(mv.val);
+  };
+  .e = m_ns1.em;
+  .sc = cl1.cur_sc;
+  .hd = m_e1.val;
+  .call_args = m_ns1.vals;
+}
+
+/// Emits the recursive branch composing stage-1 -> stage-2 (`emit_opt_trmc_rec`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [region_orders]: Per-region topological node schedules of [m].
+/// - [e]: Active `OptEmitter`.
+/// - [g_specs]: Forwarded branch `ParamSpec` list.
+/// - [frames_fact]: `EdgeFact` of the explicit frame-stack array.
+/// - [fwd_len]: Count of forwarded values passed into each `Gamma` branch.
+/// - [k]: Stage-1 loop arity (count of stage-1 carried parameters).
+/// - [m_cnt]: Count of extra stage-2 arguments beyond the threaded value.
+/// - [c]: Matched `TrmcStageCand`.
+/// - [sc]: Current `OptCloneScratch` old-to-new ID tables.
+///
+/// ## Returns
+/// Record of the updated emitter, scratch tables, and the recursive branch `RegionId`.
+local emit_opt_trmc_rec(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  g_specs: [ParamSpec],
+  frames_fact: EdgeFact,
+  fwd_len: int,
+  k: int,
+  m_cnt: int,
+  c: TrmcStageCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch, rid: RegionId } {
+  sp = span_synthetic();
+  cr = opt_emitter_create_region(e, #gammaBranch, g_specs);
+  nr = cr.region_id;
+  rp = cr.param_vals;
+  s1 = clone_trmc_stage1(m, region_orders, cr.e, nr, rp, fwd_len, c, sc);
+  vm2 = loop i {
+    initial .vm = s1.sc.vmap.set(c.stage2.hd_val, s1.hd);
+    while i < c.stage2.rec_extra_params.len && i < m_cnt;
+    vm' = vm.set(get_int(c.stage2.rec_extra_params, i, -1), get_int(rp, fwd_len + k + i, 0));
+  }.vm;
+  ord2 = topo_nodes(region_orders, c.stage2.trmc.rec_br);
+  cl2 = loop i {
+    initial .em = s1.e;
+    initial .cur_sc = s1.sc with { vmap = vm2 };
+    while i < ord2.len;
+    nid = get_int(ord2, i, -1);
+    if nid != c.stage2.hd_node
+      && nid != c.stage2.tl_node
+      && nid != c.stage2.trmc.call_node
+      && nid != c.stage2.trmc.ctor_node {
+      st = clone_node_opt(m, region_orders, em, nr, nid, cur_sc);
+      em' = st.e;
+      cur_sc' = st.sc;
+    };
+  };
+  s2_cins = rf_node_inputs(m, c.stage2.trmc.ctor_node);
+  m_e2 = opt_emitter_map_val(cl2.em, cl2.cur_sc.vmap, get_int(s2_cins, 0, -1));
+  epush = opt_emitter_emit_prim(
+    m_e2.e,
+    nr,
+    #arrayPush,
+    [get_int(rp, fwd_len + k + m_cnt, 0), m_e2.val],
+    frames_fact,
+    sp,
+  );
+  ct = opt_emitter_emit_const(epush.e, nr, #bool(true), edge_fact_typed(#bool), sp);
+  r_res1 = loop i {
+    initial .out: [ValueId] = [ct.val_id];
+    while i < s1.call_args.len;
+    out' = out.push(get_int(s1.call_args, i, 0));
+  }.out;
+  r_res2 = loop i {
+    initial .out = r_res1;
+    while i < m_cnt;
+    out' = out.push(get_int(rp, fwd_len + k + i, 0));
+  }.out;
+  r_res = r_res2.push(epush.val_id).push(get_int(rp, fwd_len + k + m_cnt + 1, 0));
+  e_fin = opt_emitter_set_region_results(ct.e, nr, r_res);
+  .e = e_fin;
+  .sc = cl2.cur_sc;
+  .rid = nr;
+}
+
+/// Emits the Phase-1 composed `Gamma` inside [tb1] (`emit_opt_trmc_gamma`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [region_orders]: Per-region topological node schedules of [m].
+/// - [e]: Active `OptEmitter`.
+/// - [tb1]: Phase-1 `ThetaBody` `RegionId`.
+/// - [tp1]: Parameter `ValueId`s of [tb1].
+/// - [theta_facts]: `EdgeFact` list for the carried `Theta` slots.
+/// - [frames_fact]: `EdgeFact` of the explicit frame-stack array.
+/// - [k]: Stage-1 loop arity (count of stage-1 carried parameters).
+/// - [m_cnt]: Count of extra stage-2 arguments beyond the threaded value.
+/// - [c]: Matched `TrmcStageCand`.
+/// - [sc]: Current `OptCloneScratch` old-to-new ID tables.
+///
+/// ## Returns
+/// Record of the updated emitter, scratch tables, and the `Gamma` output `ValueId`s.
+local emit_opt_trmc_gamma(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  tb1: RegionId,
+  tp1: [ValueId],
+  theta_facts: [EdgeFact],
+  frames_fact: EdgeFact,
+  k: int,
+  m_cnt: int,
+  c: TrmcStageCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch, outputs: [ValueId] } {
+  g1_ins = rf_node_inputs(m, c.stage1.gamma_node);
+  mp = opt_emitter_map_val(e, sc.vmap, get_int(g1_ins, 0, -1));
+  orig_fwds = slice_ints(g1_ins, 1, g1_ins.len);
+  mf = loop i {
+    initial .em = mp.e;
+    initial .vals: [ValueId] = [];
+    while i < orig_fwds.len;
+    mv = opt_emitter_map_val(em, sc.vmap, get_int(orig_fwds, i, -1));
+    em' = mv.e;
+    vals' = vals.push(mv.val);
+  };
+  fwd_len = mf.vals.len;
+  g_fwds = loop i {
+    initial .out = mf.vals;
+    while i < tp1.len;
+    out' = out.push(get_int(tp1, i, 0));
+  }.out;
+  g_specs0 = loop i {
+    initial .ss: [ParamSpec] = [];
+    while i < orig_fwds.len;
+    ss' = ss.push(param_spec_new(rf_edge_fact(m, get_int(orig_fwds, i, -1))));
+  }.ss;
+  g_specs = loop i {
+    initial .ss = g_specs0;
+    while i < theta_facts.len;
+    ss' = ss.push(param_spec_new(theta_facts[i] else #outOfBounds -> rf_edge_fact(m, -1)));
+  }.ss;
+  g_facts = loop i {
+    initial .fs = [edge_fact_typed(#bool)];
+    while i < theta_facts.len;
+    fs' = fs.push(theta_facts[i] else #outOfBounds -> rf_edge_fact(m, -1));
+  }.fs;
+  bb = emit_opt_trmc_base(m, region_orders, mf.em, g_specs, fwd_len, k, m_cnt, c, sc);
+  br = emit_opt_trmc_rec(m, region_orders, bb.e, g_specs, frames_fact, fwd_len, k, m_cnt, c, bb.sc);
+  brs = if c.stage1.base_bi == 0 then [bb.rid, br.rid] else [br.rid, bb.rid];
+  gm = opt_emitter_emit_gamma(br.e, tb1, mp.val, g_fwds, brs, g_facts, span_synthetic());
+  .e = gm.e;
+  .sc = br.sc;
+  .outputs = gm.outputs;
+}
+
+/// Emits the fused two-phase Value-Hole TRMC `Theta` replacing `(stage1_call, stage2_call)`.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [e]: Active `OptEmitter`.
+/// - [dst_r]: Destination caller `RegionId`.
+/// - [c]: Matched `TrmcStageCand`.
+/// - [sc]: Active `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with updated `.e`, `.sc`, and emitted Phase-1 `.theta_nid`.
+emit_opt_trmc_stage(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  dst_r: RegionId,
+  c: TrmcStageCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch, theta_nid: NodeId } {
+  sp = span_synthetic();
+  frames_fact = edge_fact_typed(#array(#unknown));
+  hdr = build_opt_trmc_header(m, e, dst_r, c, frames_fact, sc);
+  theta_specs = loop i {
+    initial .ss: [ParamSpec] = [];
+    while i < hdr.theta_facts.len;
+    ss' = ss.push(param_spec_new(hdr.theta_facts[i] else #outOfBounds -> rf_edge_fact(m, -1)));
+  }.ss;
+  cr = opt_emitter_create_region(hdr.e, #thetaBody, theta_specs);
+  tb1 = cr.region_id;
+  tp1 = cr.param_vals;
+  vm1 = loop i {
+    initial .vm = sc.vmap;
+    while i < hdr.st1_params.len && i < hdr.k;
+    vm' = vm.set(get_int(hdr.st1_params, i, -1), get_int(tp1, i, 0));
+  }.vm;
+  ord = topo_nodes(region_orders, c.stage1.body);
+  cl = loop i {
+    initial .em = cr.e;
+    initial .cur_sc = sc with { vmap = vm1 };
+    initial done = false;
+    while i < ord.len && !done;
+    nid = get_int(ord, i, -1);
+    if nid == c.stage1.gamma_node {
+      done' = true;
+    } else {
+      st = clone_node_opt(m, region_orders, em, tb1, nid, cur_sc);
+      em' = st.e;
+      cur_sc' = st.sc;
+    };
+  };
+  gm = emit_opt_trmc_gamma(
+    m,
+    region_orders,
+    cl.em,
+    tb1,
+    tp1,
+    hdr.theta_facts,
+    frames_fact,
+    hdr.k,
+    hdr.m_cnt,
+    c,
+    cl.cur_sc,
+  );
+  e_res = opt_emitter_set_region_results(gm.e, tb1, gm.outputs);
+  th1 = opt_emitter_emit_theta(e_res, dst_r, tb1, hdr.inits, hdr.theta_facts, sp);
+  s2_outs = rf_node_outputs(m, c.stage2_call);
+  ret_fact = if s2_outs.len > 0 { rf_edge_fact(m, get_int(s2_outs, 0, -1)) } else { rf_edge_fact(m, -1) };
+  p2 = emit_opt_trmc_phase2(
+    th1.e,
+    dst_r,
+    get_int(th1.outputs, hdr.k + hdr.m_cnt, 0),
+    get_int(th1.outputs, hdr.k + hdr.m_cnt + 1, 0),
+    ret_fact,
+  );
+  vm2 = if s2_outs.len > 0 { gm.sc.vmap.set(get_int(s2_outs, 0, -1), p2.val_id) } else { gm.sc.vmap };
+  .e = p2.e;
+  .sc = gm.sc with { vmap = vm2, nmap = gm.sc.nmap.set(c.stage2_call, th1.node_id) };
+  .theta_nid = th1.node_id;
+}

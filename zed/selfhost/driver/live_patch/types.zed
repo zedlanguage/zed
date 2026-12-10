@@ -1,0 +1,390 @@
+//! Core domain types, capability tokens, errors, and structured telemetry for `live_patch`.
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/types.rs (`design/05-08 §§2-4`).
+
+import driver.s2_core.types.{PortCaps, port_caps_contains};
+
+import hash.digest.{Digest, digest_eq};
+
+import resolve.deps.sort.{sort_dedup_strs};
+
+import zir.arr.{get_str};
+
+/// Stable logical identifier for a live-evolvable function slot (`FnSlotId`).
+type FnSlotId = int;
+
+/// Monotonic QSBR code-page reclamation epoch (`Epoch`).
+type Epoch = int;
+
+/// Unique identifier for a cached memo / reactive value cell (`ValId`).
+type ValId = int;
+
+/// Unique identifier for a linear capability or external `RetainedHandle` (`HandleId`).
+type HandleId = int;
+
+/// Execution tier of a live function slot.
+///
+/// ## Variants
+/// - [#interpretedZir]: Verified canonical ZIR evaluated directly by the ZIR interpreter.
+/// - [#nativeCodePage]: Sealed immutable RX native code page (`WxCodePage`).
+type CodeTier = #interpretedZir | #nativeCodePage;
+
+/// Explicit capability token authorizing runtime code splicing and patching.
+///
+/// ## Fields
+/// - [granted_caps]: Allowed port capabilities that patched functions must stay within.
+/// - [allow_splice]: Whether this capability authorizes splicing/mutating live function slots.
+struct LivePatchCap { granted_caps: PortCaps, allow_splice: bool }
+
+/// Constructs a [LivePatchCap] with explicit port capability grants.
+///
+/// ## Params
+/// - [granted_caps]: Allowed port capabilities.
+/// - [allow_splice]: Whether slot mutation is authorized.
+///
+/// ## Returns
+/// Configured [LivePatchCap].
+live_patch_cap_new(granted_caps: PortCaps, allow_splice: bool) -> LivePatchCap = LivePatchCap(
+  granted_caps:,
+  allow_splice:,
+);
+
+/// Returns `true` iff [required] port capabilities are contained in [cap].
+///
+/// ## Params
+/// - [cap]: Active live-patch capability token.
+/// - [required]: Port capabilities required by a candidate function.
+///
+/// ## Returns
+/// `true` when `required <= cap.granted_caps`.
+live_patch_cap_contains(cap: LivePatchCap, required: PortCaps) -> bool = port_caps_contains(
+  cap.granted_caps,
+  required,
+);
+
+/// Which of the three reactive `Source -> ZIR -> Native` early-cutoff checkpoints fired.
+///
+/// ## Variants
+/// - [#alphaCutoff]: Checkpoint 1: formatting/comment/alpha-rename only (`0` compiles, `0` swaps).
+/// - [#bodyOnlyCutoff]: Checkpoint 2: body changed with identical signature (`O(|f|)` single-slot swap).
+/// - [#interfaceDirtyCone]: Checkpoint 3: interface/layout/effect changed (reverse-dependency dirty cone).
+type ChangeCheckpoint = #alphaCutoff | #bodyOnlyCutoff | #interfaceDirtyCone;
+
+/// Which tier of the 4-tier deterministic stack recovery ladder was selected.
+///
+/// ## Variants
+/// - [#tier0ZeroRewind]: No active stack frame overlapped changed slots/schemas.
+/// - [#tier1StructuralOsr]: In-place OSR preserving loop/execution progress.
+/// - [#tier2PureRewindReplay]: Pure/transactional unwind to `k*` entry + replay-then-live wind-forward.
+/// - [#tier3DeferToBoundary]: Policy A: pin old epoch for in-flight irreversible frame, swap slot.
+/// - [#tier3WaveCheckpoint]: Policy B: sandboxed rollback to wave checkpoint + deterministic replay.
+type RecoveryTier = #tier0ZeroRewind
+  | #tier1StructuralOsr
+  | #tier2PureRewindReplay
+  | #tier3DeferToBoundary
+  | #tier3WaveCheckpoint;
+
+/// Policy applied when Tier 3 detects a committed irreversible external write.
+///
+/// ## Variants
+/// - [#deferToSafepointBoundary]: Policy A: defer reclamation until in-flight return.
+/// - [#replayFromWaveCheckpoint]: Policy B: roll back to wave checkpoint under sandbox witness.
+type IrreversibleEffectPolicy = #deferToSafepointBoundary | #replayFromWaveCheckpoint;
+
+/// Capability witness proving Tier-3 Policy-B wave-checkpoint replay executes against a sandboxed host.
+///
+/// ## Fields
+/// - [sandbox_kind]: Witness origin tag (`#memoryHost` or `#recordingHost`).
+struct SandboxedReplayHost { sandbox_kind: #memoryHost | #recordingHost }
+
+/// Constructs a sandbox witness backed by a deterministic in-memory host.
+///
+/// ## Returns
+/// [SandboxedReplayHost] witness.
+sandbox_from_memory_host() -> SandboxedReplayHost = SandboxedReplayHost(sandbox_kind: #memoryHost);
+
+/// Constructs a sandbox witness backed by a deterministic recording host.
+///
+/// ## Returns
+/// [SandboxedReplayHost] witness.
+sandbox_from_recording_host() -> SandboxedReplayHost = SandboxedReplayHost(sandbox_kind: #recordingHost);
+
+/// Semantic structural type tag used for sound schema migration and OSR checks.
+///
+/// ## Variants
+/// - [#ftNever]: Bottom type (`Never`), subtype of all types.
+/// - [#ftInt]: Integer scalar (`int`).
+/// - [#ftBool]: Boolean scalar (`bool`).
+/// - [#ftFloat]: IEEE-754 float (`f64`).
+/// - [#ftStr]: UTF-8 string (`Utf8String`).
+/// - [#ftRecord(Digest)]: Structural record identified by its canonical schema digest.
+/// - [#ftUnion([Utf8String])]: Closed tagged union with sorted active variant tags.
+/// - [#ftAny]: Top type (`Any`), supertype of all types.
+type FieldTypeTag = #ftNever
+  | #ftInt
+  | #ftBool
+  | #ftFloat
+  | #ftStr
+  | #ftRecord(Digest)
+  | #ftUnion([Utf8String])
+  | #ftAny;
+
+/// Returns `true` iff every tag in [sub] appears in [sup].
+///
+/// ## Params
+/// - [sub]: Candidate subset of union variant names.
+/// - [sup]: Target superset of union variant names.
+///
+/// ## Returns
+/// `true` when `sub <= sup`.
+local tags_is_subset(sub: [Utf8String], sup: [Utf8String]) -> bool {
+  s_sup = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < sup.len;
+    s' = s.insert(get_str(sup, i, ""));
+  }.s;
+  loop i {
+    initial .ok = true;
+    while i < sub.len && ok;
+    if !s_sup.contains(get_str(sub, i, "")) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Returns `true` iff two [FieldTypeTag] values are structurally identical.
+///
+/// ## Params
+/// - [a]: Left type tag.
+/// - [b]: Right type tag.
+///
+/// ## Returns
+/// `true` iff `a == b`.
+field_type_eq(a: FieldTypeTag, b: FieldTypeTag) -> bool = match a {
+  #ftNever -> match b { #ftNever -> true, _ -> false },
+  #ftInt -> match b { #ftInt -> true, _ -> false },
+  #ftBool -> match b { #ftBool -> true, _ -> false },
+  #ftFloat -> match b { #ftFloat -> true, _ -> false },
+  #ftStr -> match b { #ftStr -> true, _ -> false },
+  #ftAny -> match b { #ftAny -> true, _ -> false },
+  #ftRecord(da) -> match b { #ftRecord(db) -> digest_eq(da, db), _ -> false },
+  #ftUnion(ta) -> match b {
+    #ftUnion(tb) -> {
+      sa = sort_dedup_strs(ta);
+      sb = sort_dedup_strs(tb);
+      sa.len == sb.len && tags_is_subset(sa, sb)
+    },
+    _ -> false,
+  },
+};
+
+/// Semantic subtype relation `sub <: target` (strictly fail-closed on narrowing).
+///
+/// ## Params
+/// - [sub]: Source [FieldTypeTag].
+/// - [target]: Target [FieldTypeTag].
+///
+/// ## Returns
+/// `true` iff `sub <: target`.
+field_type_is_subtype(sub: FieldTypeTag, target: FieldTypeTag) -> bool {
+  if field_type_eq(sub, target) { true } else {
+    match sub {
+      #ftNever -> true,
+      #ftUnion(old_tags) -> match target {
+        #ftAny -> true,
+        #ftUnion(new_tags) -> tags_is_subset(old_tags, new_tags),
+        _ -> false,
+      },
+      _ -> match target { #ftAny -> true, _ -> false },
+    }
+  }
+}
+
+/// Pure-Zed live runtime word value tracked by `LiveValueStore` and `LiveStackSnapshot`.
+///
+/// ## Variants
+/// - [#lwInt(int)]: Immediate unboxed integer (`0` heap objects).
+/// - [#lwBool(bool)]: Immediate unboxed boolean (`0` heap objects).
+/// - [#lwStr(Utf8String)]: Heap-allocated UTF-8 rope (`1` live heap object).
+/// - [#lwBytes([int])]: Heap-allocated raw byte buffer (`1` live heap object).
+/// - [#lwAtom(int)]: Immediate unboxed atom (`0` heap objects).
+type LiveWord = #lwInt(int) | #lwBool(bool) | #lwStr(Utf8String) | #lwBytes([int]) | #lwAtom(int);
+
+/// Returns `1` when [w] represents a heap-allocated object, or `0` for immediate unboxed scalars.
+///
+/// ## Params
+/// - [w]: Live runtime word.
+///
+/// ## Returns
+/// `1` for heap-allocated words, `0` for immediate scalars.
+live_word_heap_cost(w: LiveWord) -> int = match w {
+  #lwInt(_) -> 0,
+  #lwBool(_) -> 0,
+  #lwAtom(_) -> 0,
+  #lwStr(_) -> 1,
+  #lwBytes(_) -> 1,
+};
+
+/// Pure Perceus reference-count heap tracker mirroring `RtHeap::live_objects()`.
+///
+/// ## Fields
+/// - [live_objects]: Current count of retained heap objects (`0` on clean teardown).
+struct LiveHeapState { live_objects: int }
+
+/// Creates an empty [LiveHeapState] with zero live objects.
+///
+/// ## Returns
+/// Empty [LiveHeapState].
+live_heap_new() -> LiveHeapState = LiveHeapState(live_objects: 0);
+
+/// Retains [w] in [heap], incrementing `live_objects` by its heap object cost.
+///
+/// ## Params
+/// - [heap]: Current heap tracker.
+/// - [w]: Word being retained.
+///
+/// ## Returns
+/// Updated [LiveHeapState].
+live_heap_retain(heap: LiveHeapState, w: LiveWord) -> LiveHeapState = LiveHeapState(
+  live_objects: heap.live_objects + live_word_heap_cost(w),
+);
+
+/// Releases [w] from [heap], decrementing `live_objects` and failing closed on underflow.
+///
+/// ## Params
+/// - [heap]: Current heap tracker.
+/// - [w]: Word being released.
+///
+/// ## Returns
+/// `#ok(LiveHeapState)` or `#err(LivePatchError)`.
+live_heap_release(heap: LiveHeapState, w: LiveWord) -> #ok(LiveHeapState) | #err(LivePatchError) {
+  cost = live_word_heap_cost(w);
+  if heap.live_objects < cost { #err(#lpHeapError("Perceus RC underflow on release")) } else {
+    #ok(LiveHeapState(live_objects: heap.live_objects - cost))
+  }
+}
+
+/// Errors emitted by `live_patch` operations (all fail-closed, zero panics).
+///
+/// ## Variants
+/// - [#lpCapabilityDenied(Utf8String)]: Splice authority missing or capability escalation attempted.
+/// - [#lpInvalidZir(Utf8String, Utf8String)]: `(name, reason)` unverified or invalid ZIR.
+/// - [#lpDuplicateSlot(Utf8String)]: Function slot name already registered.
+/// - [#lpUnknownSlot(FnSlotId)]: Referenced function slot does not exist.
+/// - [#lpFunctionRemoved(FnSlotId)]: Dynamic call targeted tombstoned slot (`#fnRemoved`).
+/// - [#lpIncompatibleMigration(Utf8String, Utf8String)]: `(field, reason)` schema migration rejected.
+/// - [#lpHeapError(Utf8String)]: Runtime heap RC error.
+/// - [#lpCompileError(Utf8String)]: Source compilation failed while extracting ZIR.
+/// - [#lpNoWaveCheckpoint(int)]: Policy B checkpoint replay requested without matching wave epoch.
+/// - [#lpIntegrityViolation(Utf8String)]: Conservation or tamper check violation.
+type LivePatchError = #lpCapabilityDenied(Utf8String)
+  | #lpInvalidZir(Utf8String, Utf8String)
+  | #lpDuplicateSlot(Utf8String)
+  | #lpUnknownSlot(FnSlotId)
+  | #lpFunctionRemoved(FnSlotId)
+  | #lpIncompatibleMigration(Utf8String, Utf8String)
+  | #lpHeapError(Utf8String)
+  | #lpCompileError(Utf8String)
+  | #lpNoWaveCheckpoint(int)
+  | #lpIntegrityViolation(Utf8String);
+
+/// Structured post-patch telemetry and conservation proof (`design/05-08 §4.4`).
+///
+/// ## Fields
+/// - [checkpoint]: Highest reactive checkpoint triggered during diff planning.
+/// - [selected_tier]: Selected stack recovery tier.
+/// - [alpha_cutoff_count]: Functions cut off at Checkpoint 1.
+/// - [sig_cutoff_count]: Functions whose callers cut off at Checkpoint 2.
+/// - [recompiled_count]: Functions recompiled and swapped.
+/// - [reclaimed_code_pages]: Old code pages retired and reclaimed after epoch drain.
+/// - [old_versions_retained]: Superseded code versions still retained.
+/// - [invalidated_specializations]: Dependent `PeSpecialize`/`MixResidual` entries invalidated.
+/// - [invalidated_retained_ports]: Dependent `RetainedPort` descriptors invalidated.
+/// - [values_reused_o1]: Clean cached values reused in place in `O(1)`.
+/// - [values_early_cutoff]: Dirty values whose re-evaluation cut off on identical digest.
+/// - [values_migrated]: Cached values updated or schema-migrated in place.
+/// - [values_dropped_perceus]: Stale/orphan values and dropped fields released via Perceus RC.
+/// - [closures_upgraded_in_place]: Live closures transparently upgraded in place.
+/// - [closures_stale_dropped]: Stale/capture-changed closures dropped via Perceus RC.
+/// - [retained_handles_patched]: External `RetainedHandle`s diff-patched in place.
+/// - [retained_handles_released]: External `RetainedHandle`s explicitly released.
+/// - [cancelled_speculative_lanes]: Speculative `ParFork` lanes cancelled during safepoint pause.
+/// - [frames_unwound]: Stack frames unwound during Tier 2 / Tier 3 Policy B recovery.
+/// - [osr_migrated_frames]: Stack frames migrated in place via Tier 1 OSR.
+/// - [port_replays_served]: Recorded port reads replayed deterministically.
+/// - [live_objects_after]: Live heap objects after patch and reconciliation.
+/// - [leaked_objects]: Heap objects leaked relative to exact new-version reachability.
+/// - [leaked_handles]: External handles leaked relative to active handles.
+/// - [leaked_code_pages]: Code pages leaked after full epoch drain.
+/// - [duplicated_external_writes]: Duplicated irreversible external writes (must be `0`).
+/// - [idempotent_tier2_promotions]: Frames with committed `idempotentWrite` promoted to Tier 2.
+struct LivePatchReport {
+  checkpoint: ChangeCheckpoint,
+  selected_tier: RecoveryTier,
+  alpha_cutoff_count: int,
+  sig_cutoff_count: int,
+  recompiled_count: int,
+  reclaimed_code_pages: int,
+  old_versions_retained: int,
+  invalidated_specializations: int,
+  invalidated_retained_ports: int,
+  values_reused_o1: int,
+  values_early_cutoff: int,
+  values_migrated: int,
+  values_dropped_perceus: int,
+  closures_upgraded_in_place: int,
+  closures_stale_dropped: int,
+  retained_handles_patched: int,
+  retained_handles_released: int,
+  cancelled_speculative_lanes: int,
+  frames_unwound: int,
+  osr_migrated_frames: int,
+  port_replays_served: int,
+  live_objects_after: int,
+  leaked_objects: int,
+  leaked_handles: int,
+  leaked_code_pages: int,
+  duplicated_external_writes: int,
+  idempotent_tier2_promotions: int,
+}
+
+/// Creates a zeroed baseline [LivePatchReport] for [checkpoint] and [selected_tier].
+///
+/// ## Params
+/// - [checkpoint]: Highest reactive checkpoint triggered.
+/// - [selected_tier]: Selected stack recovery tier.
+///
+/// ## Returns
+/// Zeroed [LivePatchReport].
+live_patch_report_new(
+  checkpoint: ChangeCheckpoint,
+  selected_tier: RecoveryTier,
+) -> LivePatchReport = LivePatchReport(
+  checkpoint:,
+  selected_tier:,
+  alpha_cutoff_count: 0,
+  sig_cutoff_count: 0,
+  recompiled_count: 0,
+  reclaimed_code_pages: 0,
+  old_versions_retained: 0,
+  invalidated_specializations: 0,
+  invalidated_retained_ports: 0,
+  values_reused_o1: 0,
+  values_early_cutoff: 0,
+  values_migrated: 0,
+  values_dropped_perceus: 0,
+  closures_upgraded_in_place: 0,
+  closures_stale_dropped: 0,
+  retained_handles_patched: 0,
+  retained_handles_released: 0,
+  cancelled_speculative_lanes: 0,
+  frames_unwound: 0,
+  osr_migrated_frames: 0,
+  port_replays_served: 0,
+  live_objects_after: 0,
+  leaked_objects: 0,
+  leaked_handles: 0,
+  leaked_code_pages: 0,
+  duplicated_external_writes: 0,
+  idempotent_tier2_promotions: 0,
+);

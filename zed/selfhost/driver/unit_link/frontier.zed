@@ -1,0 +1,108 @@
+//! Unit-local linker frontier batching on resolved acyclic import graphs.
+//!
+//! Mirrors: crates/zed-driver/src/unit_link/frontier.rs in pure `DotAssign` Zed (`PortCaps = []`), computing
+//! topological import depth levels and parallel frontier batches in `O(V + E)` time.
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int};
+
+/// Computed import-frontier batch schedule for parallel unit-local link preparation (`FrontierPlan`).
+///
+/// ## Fields
+/// - [levels]: Depth level indexed by `unit_id` (`0` for leaf units with no internal imports).
+/// - [batches]: Units grouped by level `batches[depth]`, preserving topological order within each depth.
+/// - [max_width]: Maximum batch width across all depth levels (`>= 1`).
+/// - [effective_workers]: Clamped worker count `min(workers, min(max_width, 256))` (`1` when sequential).
+/// - [parallel_submitted]: Total units eligible for parallel batching (`batch.len > 1 && workers > 1`).
+struct FrontierPlan {
+  levels: [int],
+  batches: [[int]],
+  max_width: int,
+  effective_workers: int,
+  parallel_submitted: int,
+}
+
+/// Extends [batches] with empty `[int]` buckets until `batches.len > depth`.
+local grow_batches(batches: [[int]], depth: int) -> [[int]] = loop {
+  initial .cur = batches;
+  while cur.len <= depth;
+  empty: [int] = [];
+  cur' = cur.push(empty);
+}.cur;
+
+/// Computes exact import-frontier depth levels and parallel batch partitioning in `O(V + E)` time.
+///
+/// Mirrors `crates/zed-driver/src/unit_link/frontier.rs::prepare` level calculation 1-to-1.
+///
+/// ## Params
+/// - [unit_count]: Total unit count `V`.
+/// - [compile_order]: Dependency-first topological order of unit IDs (`0..<unit_count`).
+/// - [imports_by_unit]: Direct internal dependency unit IDs indexed by `unit_id`.
+/// - [workers]: Requested parallel worker count (`>= 1`).
+///
+/// ## Returns
+/// Deterministic [FrontierPlan].
+compute_import_frontiers(
+  unit_count: int,
+  compile_order: [int],
+  imports_by_unit: [[int]],
+  workers: int,
+) -> FrontierPlan {
+  st = loop i {
+    initial .lvls = fill_ints(unit_count, 0);
+    initial .batches: [[int]] = [];
+    while i < compile_order.len;
+    uid = get_int(compile_order, i, -1);
+    if uid >= 0 && uid < unit_count {
+      deps: [int] = imports_by_unit[uid] else #outOfBounds -> [];
+      depth = loop j {
+        initial .d = 0;
+        while j < deps.len;
+        dep = get_int(deps, j, -1);
+        if dep >= 0 && dep < unit_count {
+          cand = get_int(lvls, dep, 0) + 1;
+          if cand > d {
+            d' = cand;
+          };
+        };
+      }.d;
+      lvls' = set_int(lvls, uid, depth);
+      b1 = grow_batches(batches, depth);
+      prev_b: [int] = b1[depth] else #outOfBounds -> [];
+      b2 = if depth >= 0 && depth < b1.len { b1.set(depth, prev_b.push(uid)) else #outOfBounds -> [] } else {
+        b1
+      };
+      batches' = b2;
+    };
+  };
+  mw = loop i {
+    initial .m = 1;
+    while i < st.batches.len;
+    blen = match st.batches[i] { #outOfBounds -> 0, b -> b.len };
+    if blen > m {
+      m' = blen;
+    };
+  }.m;
+  eff_w = if mw > 1 && workers > 1 {
+    w1 = if workers < mw then workers else mw;
+    if w1 < 256 then w1 else 256
+  } else { 1 };
+  submitted = if eff_w > 1 {
+    loop i {
+      initial .s = 0;
+      while i < st.batches.len;
+      blen = match st.batches[i] { #outOfBounds -> 0, b -> b.len };
+      if blen > 1 {
+        s' = s + blen;
+      };
+    }.s
+  } else { 0 };
+  FrontierPlan(
+    levels: st.lvls,
+    batches: st.batches,
+    max_width: mw,
+    effective_workers: eff_w,
+    parallel_submitted: submitted,
+  )
+}

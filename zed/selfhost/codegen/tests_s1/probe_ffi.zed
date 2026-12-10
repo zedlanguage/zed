@@ -1,0 +1,212 @@
+//! Pure-Zed differential & scaling probes for `ffi_call/*` and `ffi_export/*`.
+
+import codegen.c_abi.layout.{layout_cache_new};
+
+import codegen.c_abi.types.{
+  CFnPtrSig,
+  c_arena_prim,
+  c_arena_ptr,
+  c_arena_struct,
+  c_field_new,
+  c_type_arena_new,
+  layout_attr_default,
+};
+
+import codegen.ffi_call.{
+  ffi_call_audit_closure_and_note,
+  ffi_call_audit_sealed_link,
+  ffi_call_lower_and_cache,
+  ffi_call_verify_variant,
+};
+
+import codegen.ffi_call.native_lock.{NativeLibraryArtifact, hash_native_bytes};
+
+import codegen.ffi_call.plan_types.{ForeignImportDecl, OwnedHandleReturn};
+
+import codegen.ffi_call.seal.{ObjectSymbolRecord, sealed_policy_with_standard_os_abi};
+
+import codegen.ffi_call.variants.{VariantExportSig, parse_variants_spec, variant_table_lookup};
+
+import codegen.ffi_export.{ffi_export_build_all};
+
+import codegen.ffi_export.spec.{
+  DlDataType,
+  DlPackReturnInfo,
+  ExportFnSpec,
+  ExportModuleSpec,
+  ExportParam,
+  dl_device_cpu,
+  export_param_plain,
+};
+
+import codegen.s1_core.str_util.{fmt_int, str_contains};
+
+import hash.digest.{digest_from_bytes};
+
+/// Lowers a canonical `@foreign("sqlite3", "sqlite3_open")` call and returns `"<pro>:<epi>:<64-hex>"`.
+probe_ffi_call_plan_digest() -> Utf8String {
+  a0, t_i8 = c_arena_prim(c_type_arena_new(), #i8);
+  a1, t_cstr = c_arena_ptr(a0, t_i8, true, true);
+  a2, t_i32 = c_arena_prim(a1, #i32);
+  decl = ForeignImportDecl(
+    library: "sqlite3",
+    symbol: "sqlite3_open",
+    sig: CFnPtrSig(params: [t_cstr], ret: t_i32, variadic: false),
+    execution: #dedicatedThread("sqlite"),
+    commutes_all: false,
+    param_marshaling: [#borrowedPtr(1, false)],
+    return_marshaling: #ownedHandle(
+      OwnedHandleReturn(
+        release_fn: #some("sqlite3_close"),
+        must_consume_by: [],
+        on_abort: #none,
+        keeps_param_indices: [],
+        required_align: 1,
+      ),
+    ),
+    includes_lost_atom: true,
+    requires_fp_isolation: true,
+  );
+  match ffi_call_lower_and_cache(a2, layout_cache_new(#sysVAmd64, #c11), decl) {
+    #err(_) -> "err",
+    #ok((plan, _)) -> fmt_int(plan.prologue.len)
+      ++ ":"
+      ++ fmt_int(plan.epilogue.len)
+      ++ ":"
+      ++ plan.plan_digest.to_hex,
+  }
+}
+
+/// Audits a 2-library transitive `DT_NEEDED` closure with `--strict` lockfile and returns closure hex.
+probe_ffi_call_closure_digest() -> Utf8String {
+  b1 = [1, 2, 3, 4];
+  b2 = [5, 6, 7, 8];
+  d1 = hash_native_bytes(b1);
+  d2 = hash_native_bytes(b2);
+  pins = "native x86_64-linux liba.so.1 "
+    ++ d1.to_hex
+    ++ "\nnative x86_64-linux libb.so.1 "
+    ++ d2.to_hex
+    ++ "\n";
+  art_a = NativeLibraryArtifact(soname: "liba.so.1", bytes: b1, dt_needed: ["libb.so.1", "libc.so.6"]);
+  art_b = NativeLibraryArtifact(soname: "libb.so.1", bytes: b2, dt_needed: ["libc.so.6"]);
+  arts = Map().set("liba.so.1", art_a).set("libb.so.1", art_b);
+  match ffi_call_audit_closure_and_note("x86_64-linux", pins, ["liba.so.1"], arts, #strictMode, #little) {
+    #err(_) -> "err",
+    #ok((rep, note, _)) -> fmt_int(rep.entries.len) ++ ":" ++ note.closure_digest.to_hex,
+  }
+}
+
+/// Audits Sealed Object Boundary, rejects host-path leak, and checks `variants = "..."` parity.
+probe_ffi_call_seal_and_variants() -> Utf8String {
+  pol = sealed_policy_with_standard_os_abi(["my_api"], ["sqlite3_open"]);
+  s0 = ObjectSymbolRecord(name: "my_api", binding: #globalBind, visibility: #defaultVis, is_defined: true);
+  s1 = ObjectSymbolRecord(
+    name: "sqlite3_open",
+    binding: #globalBind,
+    visibility: #defaultVis,
+    is_defined: false,
+  );
+  s2 = ObjectSymbolRecord(
+    name: "zed_rt_heap_alloc",
+    binding: #localBind,
+    visibility: #defaultVis,
+    is_defined: true,
+  );
+  syms = [s0, s1, s2];
+  seal_hex = match ffi_call_audit_sealed_link(syms, ["$ORIGIN/lib"], ["-L/usr/lib", "-lsqlite3"], pol) {
+    #ok(rep) -> rep.digest.to_hex,
+    #err(_) -> "err",
+  };
+  leak_rej = match ffi_call_audit_sealed_link(syms, [], ["-L/tmp/evil"], pol) { #err(_) -> 1, #ok(_) -> 0 };
+  d0 = digest_from_bytes(for i in 0..<32 { i });
+  v_res = ffi_call_verify_variant(
+    "variants = \"x86_64-linux = linux, wasm32 = wasm;\";",
+    "x86_64-linux",
+    [VariantExportSig(name: "open_file", signature_hash: d0)],
+    [VariantExportSig(name: "open_file", signature_hash: d0)],
+    [65, 66],
+    [67, 68],
+  );
+  v_ok = match v_res { #ok((dir, _, vdig)) -> dir ++ ":" ++ vdig.to_hex, #err(_) -> "err" };
+  fmt_int(leak_rej) ++ ":" ++ seal_hex ++ ":" ++ v_ok
+}
+
+/// Plans and emits a `--c-library` export bundle (`header`, `wrappers`, `abi_json`) and returns manifest hex.
+probe_ffi_export_bundle_digest() -> Utf8String {
+  a0, t_i64 = c_arena_prim(c_type_arena_new(), #i64);
+  a1, t_size = c_arena_prim(a0, #sizeT);
+  a2, t_i8 = c_arena_prim(a1, #i8);
+  a3, t_cstr = c_arena_ptr(a2, t_i8, true, true);
+  a4, t_str = c_arena_struct(
+    a3,
+    "mylib_str",
+    [c_field_new("len", t_size), c_field_new("ptr", t_cstr)],
+    layout_attr_default(),
+  );
+  a5, t_void = c_arena_prim(a4, #void);
+  a6, t_vptr = c_arena_ptr(a5, t_void, false, true);
+  spec = ExportModuleSpec(
+    prefix: "mylib",
+    version: "1.2.3",
+    target: #sysVAmd64,
+    standard: #c11,
+    exported_types: [t_str],
+    functions: [
+      ExportFnSpec(
+        c_symbol: "mylib_sum",
+        zed_name: "sum",
+        kind: #cExport,
+        params: [
+          ExportParam(name: "msg", c_ty: t_str, contract: #lentUtf8String, has_default: false),
+          ExportParam(name: "scale", c_ty: t_i64, contract: #byValueScalarOrStruct, has_default: true),
+        ],
+        ret_c_ty: t_i64,
+        ret_mode: #directValue,
+        monomorph_args: [],
+        failure_atoms: ["overflow"],
+      ),
+      ExportFnSpec(
+        c_symbol: "mylib_tensor",
+        zed_name: "tensor",
+        kind: #dlPackExport,
+        params: [export_param_plain("n", t_i64)],
+        ret_c_ty: t_vptr,
+        ret_mode: #dlPackReadOnlyTensor(
+          DlPackReturnInfo(
+            dtype: DlDataType(code: 2, bits: 64, lanes: 1),
+            device: dl_device_cpu(),
+            rank: 2,
+            read_only: true,
+            held_by_param: #none,
+          ),
+        ),
+        monomorph_args: [],
+        failure_atoms: [],
+      ),
+    ],
+  );
+  match ffi_export_build_all(a6, spec) {
+    #err(_) -> "err",
+    #ok(b) -> {
+      ok_h = str_contains(b.header_c, "MYLIB_ABI_HASH")
+        && str_contains(b.header_c, "DLManagedTensorVersioned");
+      ok_c = str_contains(b.wrappers_c, "mylib__valid_utf8") && str_contains(b.wrappers_c, "fegetenv");
+      ok_j = str_contains(b.abi_json, "\"mylib_sum\"");
+      (if ok_h && ok_c && ok_j then "1:" else "0:") ++ b.manifest.abi_hash.to_hex
+    },
+  }
+}
+
+/// Builds a `VariantTable` with [n] entries and performs `O(log n)` lookup (or `O(1)` fixed-table lookup).
+probe_variant_lookup_fixed(idx: int) -> int {
+  spec = "variants = \"t00 = d00, t01 = d01, t02 = d02, t03 = d03, "
+    ++ "t04 = d04, t05 = d05, t06 = d06, t07 = d07;\";";
+  match parse_variants_spec(spec) {
+    #err(_) -> -1,
+    #ok(tbl) -> {
+      key = "t0" ++ fmt_int(idx mod 8);
+      match variant_table_lookup(tbl, key) { #none -> -1, d -> d.byte_len }
+    },
+  }
+}

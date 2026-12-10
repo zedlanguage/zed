@@ -1,0 +1,271 @@
+//! Algebraic ZIR rewriter root, constant-folding pass, and rewrite certificate emission.
+//!
+//! Mirrors: crates/zed-opt/src/lib.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed. Every constant-folding pass
+//! records its `(before, after, rule)` step in a [RewriteCertificate] whose framed BLAKE3 content addresses
+//! match Rust `zed_opt` bit-for-bit.
+//!
+//! ## Invariants
+//! - [fold_constants] validates the input `ZirGraph` fail-closed before transforming.
+//! - Every region in `graph.regions` is folded with a fresh constant table, preserving multi-region graphs.
+//! - Overflowing 64-bit integer arithmetic (`i64::MAX + 1`, `i64::MIN - 1`, etc.) is never folded and leaves
+//!   the original binary node intact.
+//! - Running [fold_constants] a second time on an already-folded graph is idempotent and emits zero
+//!   [RewriteStep]s.
+
+import hash.digest.{Digest, digest_eq};
+
+import num.int.{I64_MAX, I64_MIN};
+
+import zir.arr.{get_int};
+
+import zir.rc_plan.{ZirGraph, ZirNode, ZirOp, ZirRegion, zir_graph_content_address, zir_graph_validate};
+
+/// Named algebraic rewrite rule recorded in certificates (`zed_opt::RewriteRule`).
+///
+/// ## Variants
+/// - [#constFoldI64]: Constant 64-bit signed integer folding (`ConstI64 op ConstI64 -> ConstI64`).
+type RewriteRule = #constFoldI64;
+
+/// One atomic verified rewrite step connecting two ZIR content addresses (`zed_opt::RewriteStep`).
+///
+/// ## Fields
+/// - [rule]: [RewriteRule] applied in this step.
+/// - [before]: Graph content address prior to the step.
+/// - [after]: Graph content address after the step.
+struct RewriteStep { rule: RewriteRule, before: Digest, after: Digest }
+
+/// Chain of rewrite steps emitted by an optimization pipeline (`zed_opt::RewriteCertificate`).
+///
+/// ## Fields
+/// - [initial_addr]: Initial unoptimized graph content address.
+/// - [final_addr]: Final optimized graph content address.
+/// - [steps]: Ordered [RewriteStep]s linking [initial_addr] to [final_addr].
+struct RewriteCertificate { initial_addr: Digest, final_addr: Digest, steps: [RewriteStep] }
+
+/// Errors returned by top-level optimization passes (`zed_opt::OptError`).
+///
+/// ## Variants
+/// - [#invalidZir]: Input ZIR graph failed structural validation.
+/// - [#invalidCert]: Emitted rewrite certificate failed structural validation.
+type OptError = #invalidZir(Utf8String) | #invalidCert(Utf8String);
+
+/// Optional 64-bit constant evaluation result used while scanning a flat region.
+///
+/// ## Fields
+/// - [has_val]: `true` when [val] holds an exact folded 64-bit constant.
+/// - [val]: Folded 64-bit signed integer constant when [has_val] is `true`.
+struct OptI64 { has_val: bool, val: int }
+
+/// Output record returned by [fold_constants].
+///
+/// ## Fields
+/// - [graph]: Optimized `ZirGraph`.
+/// - [cert]: Emitted [RewriteCertificate].
+struct FoldConstantsOut { graph: ZirGraph, cert: RewriteCertificate }
+
+/// Sentinel absent [OptI64] value (`has_val = false`).
+///
+/// ## Returns
+/// Empty [OptI64].
+local opt_i64_none() -> OptI64 = OptI64(has_val: false, val: 0);
+
+/// Wraps an arbitrary-precision integer into [OptI64] iff it lies within signed 64-bit bounds.
+///
+/// ## Params
+/// - [val]: Exact integer result.
+///
+/// ## Returns
+/// Present [OptI64] when `I64_MIN <= val <= I64_MAX`, absent otherwise.
+local checked_i64(val: int) -> OptI64 = if val >= I64_MIN && val <= I64_MAX {
+  OptI64(has_val: true, val:)
+} else { opt_i64_none() };
+
+/// Default fallback `ZirNode` used on unreachable bounds guards.
+local empty_zir_node() -> ZirNode = ZirNode(op: #addI64, inputs: []);
+
+/// Default fallback `ZirRegion` used on unreachable bounds guards.
+local empty_zir_region() -> ZirRegion = ZirRegion(nodes: [], result: #none);
+
+/// Evaluates a single `ZirNode` to an exact 64-bit integer constant if all operands are known constants and
+/// no signed 64-bit overflow occurs (`eval_const_i64_node`).
+///
+/// ## Params
+/// - [node]: Candidate flat `ZirNode`.
+/// - [consts]: Parallel table of previously folded constants for nodes `0..<node_idx`.
+///
+/// ## Returns
+/// [OptI64] carrying the folded value, or absent when non-constant or overflowing.
+local eval_const_i64_node(node: ZirNode, consts: [OptI64]) -> OptI64 = match node.op {
+  #constI64(v) -> if node.inputs.len == 0 then checked_i64(v) else opt_i64_none(),
+  #addI64 -> if node.inputs.len == 2 {
+    a = consts[get_int(node.inputs, 0, -1)] else #outOfBounds -> opt_i64_none();
+    b = consts[get_int(node.inputs, 1, -1)] else #outOfBounds -> opt_i64_none();
+    if a.has_val && b.has_val then checked_i64(a.val + b.val) else opt_i64_none()
+  } else { opt_i64_none() },
+  #subI64 -> if node.inputs.len == 2 {
+    a = consts[get_int(node.inputs, 0, -1)] else #outOfBounds -> opt_i64_none();
+    b = consts[get_int(node.inputs, 1, -1)] else #outOfBounds -> opt_i64_none();
+    if a.has_val && b.has_val then checked_i64(a.val - b.val) else opt_i64_none()
+  } else { opt_i64_none() },
+  #mulI64 -> if node.inputs.len == 2 {
+    a = consts[get_int(node.inputs, 0, -1)] else #outOfBounds -> opt_i64_none();
+    b = consts[get_int(node.inputs, 1, -1)] else #outOfBounds -> opt_i64_none();
+    if a.has_val && b.has_val then checked_i64(a.val * b.val) else opt_i64_none()
+  } else { opt_i64_none() },
+  _ -> opt_i64_none(),
+};
+
+/// Returns `true` iff [op] is already a `#constI64` literal node.
+///
+/// ## Params
+/// - [op]: Candidate `ZirOp`.
+///
+/// ## Returns
+/// `true` for `#constI64(_)`, `false` otherwise.
+local is_const_i64_op(op: ZirOp) -> bool = match op { #constI64(_) -> true, _ -> false };
+
+/// Folds constant arithmetic inside one `ZirRegion` using a fresh constant table.
+///
+/// ## Params
+/// - [reg]: Input `ZirRegion`.
+///
+/// ## Returns
+/// Pair `(folded_region, changed)`.
+local fold_region(reg: ZirRegion) -> (ZirRegion, bool) {
+  pass = loop i {
+    initial consts: [OptI64] = [];
+    initial .new_nodes: [ZirNode] = [];
+    initial .changed = false;
+    while i < reg.nodes.len;
+    nd = reg.nodes[i] else #outOfBounds -> empty_zir_node();
+    folded = eval_const_i64_node(nd, consts);
+    consts' = consts.push(folded);
+    if folded.has_val && !is_const_i64_op(nd.op) {
+      changed' = true;
+      new_nodes' = new_nodes.push(ZirNode(op: #constI64(folded.val), inputs: []));
+    } else {
+      new_nodes' = new_nodes.push(nd);
+    };
+  };
+  (ZirRegion(nodes: pass.new_nodes, result: reg.result), pass.changed)
+}
+
+/// Folds pure 64-bit integer constant arithmetic nodes in every region of [graph] when no overflow occurs and
+/// emits a [RewriteCertificate] (`zed_opt::fold_constants`).
+///
+/// ## Params
+/// - [graph]: Input flat `ZirGraph`.
+///
+/// ## Returns
+/// [FoldConstantsOut] containing the optimized graph and certificate, or [OptError] on invalid ZIR.
+fold_constants(graph: ZirGraph) -> FoldConstantsOut | OptError = match zir_graph_validate(graph) {
+  #err(e) -> match e {
+    #emptyGraph -> #invalidZir("empty ZIR graph"),
+    #arityMismatch(_, _, _, _) -> #invalidZir("ZIR node arity mismatch"),
+    #nonTopologicalInput(_, _, _) -> #invalidZir("non-topological ZIR input"),
+    #invalidResult(_, _) -> #invalidZir("invalid ZIR region result"),
+    _ -> #invalidZir("invalid ZIR graph"),
+  },
+  #ok -> {
+    before = zir_graph_content_address(graph);
+    all_regs = loop r_idx {
+      initial .regions: [ZirRegion] = [];
+      initial .changed = false;
+      while r_idx < graph.regions.len;
+      reg = graph.regions[r_idx] else #outOfBounds -> empty_zir_region();
+      res = fold_region(reg);
+      regions' = regions.push(res[0]);
+      if res[1] {
+        changed' = true;
+      };
+    };
+    out_graph = ZirGraph(regions: all_regs.regions);
+    after = zir_graph_content_address(out_graph);
+    steps: [RewriteStep] = if all_regs.changed { [RewriteStep(rule: #constFoldI64, before:, after:)] } else {
+      []
+    };
+    FoldConstantsOut(
+      graph: out_graph,
+      cert: RewriteCertificate(initial_addr: before, final_addr: after, steps:),
+    )
+  },
+};
+
+/// Runs the unit-test parity scenarios from `crates/zed-opt/src/lib.rs` (add/sub/mul, multi-region fold,
+/// idempotence, `i64::MAX + 1` overflow preservation, and invalid empty graph rejection).
+///
+/// ## Returns
+/// `0` when every assertion passes, or a non-zero failure code.
+lib_fold_constants_self_check() -> int {
+  g = ZirGraph(
+    regions: [
+      ZirRegion(
+        nodes: [
+          ZirNode(op: #constI64(19), inputs: []),
+          ZirNode(op: #constI64(23), inputs: []),
+          ZirNode(op: #addI64, inputs: [0, 1]),
+          ZirNode(op: #subI64, inputs: [2, 0]),
+          ZirNode(op: #mulI64, inputs: [3, 0]),
+          ZirNode(op: #constBool(true), inputs: []),
+        ],
+        result: #some(4),
+      ),
+      ZirRegion(
+        nodes: [
+          ZirNode(op: #constI64(10), inputs: []),
+          ZirNode(op: #constI64(5), inputs: []),
+          ZirNode(op: #addI64, inputs: [0, 1]),
+        ],
+        result: #some(2),
+      ),
+    ],
+  );
+  match fold_constants(g) {
+    #invalidZir(_) -> 1,
+    #invalidCert(_) -> 2,
+    r1 -> {
+      reg1 = r1.graph.regions[0] else #outOfBounds -> empty_zir_region();
+      reg2 = r1.graph.regions[1] else #outOfBounds -> empty_zir_region();
+      n2 = reg1.nodes[2] else #outOfBounds -> empty_zir_node();
+      n3 = reg1.nodes[3] else #outOfBounds -> empty_zir_node();
+      n4 = reg1.nodes[4] else #outOfBounds -> empty_zir_node();
+      r2n2 = reg2.nodes[2] else #outOfBounds -> empty_zir_node();
+      v2 = match n2.op { #constI64(x) -> x, _ -> -1 };
+      v3 = match n3.op { #constI64(x) -> x, _ -> -1 };
+      v4 = match n4.op { #constI64(x) -> x, _ -> -1 };
+      v5 = match r2n2.op { #constI64(x) -> x, _ -> -1 };
+      if v2 != 42
+        || v3 != 23
+        || v4 != 437
+        || v5 != 15
+        || r1.graph.regions.len != 2
+        || r1.cert.steps.len != 1 { 3 } else if !digest_eq(r1.cert.initial_addr, zir_graph_content_address(g))
+        || !digest_eq(r1.cert.final_addr, zir_graph_content_address(r1.graph)) { 4 } else {
+        idemp_ok = match fold_constants(r1.graph) {
+          #invalidZir(_) -> false,
+          #invalidCert(_) -> false,
+          r2 -> r2.cert.steps.len == 0,
+        };
+        ovf_g = ZirGraph(
+          regions: [
+            ZirRegion(
+              nodes: [
+                ZirNode(op: #constI64(9223372036854775807), inputs: []),
+                ZirNode(op: #constI64(1), inputs: []),
+                ZirNode(op: #addI64, inputs: [0, 1]),
+              ],
+              result: #some(2),
+            ),
+          ],
+        );
+        ovf_ok = match fold_constants(ovf_g) {
+          #invalidZir(_) -> false,
+          #invalidCert(_) -> false,
+          ro -> ro.cert.steps.len == 0,
+        };
+        empty_ok = match fold_constants(ZirGraph(regions: [])) { #invalidZir(_) -> true, _ -> false };
+        if idemp_ok && ovf_ok && empty_ok then 0 else 5
+      }
+    },
+  }
+}

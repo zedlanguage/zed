@@ -1,0 +1,372 @@
+//! External `libzed` package resolution, import-path canonicalization, manifest prefixing, and reachability.
+//!
+//! Mirrors: crates/zed-driver/src/workspace_ext.rs 1-to-1 in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.workspace_fs.{TextSpanEdit, resolve_unit_file};
+
+import resolve.deps.text.{str_join};
+
+import resolve.grants_model.{GrantViolation, cap_canonical_key};
+
+import resolve.manifest.{manifest_format_grant_addition, manifest_granted_for_unit};
+
+import resolve.manifest_model.{Capability, GrantEntry, PackageManifest, is_valid_zed_name, manifest_default};
+
+import resolve.model.{UnitId};
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{get_int, get_str};
+
+/// Logical package prefix identifying the external standard library package (`"libzed"`).
+///
+/// ## Returns
+/// `"libzed"`.
+libzed_pkg_name() -> Utf8String = "libzed";
+
+/// Canonicalizes an import segment path so `libzed.<domain>.<mod>` and internal `src.<domain>.<mod>` imports
+/// inside `libzed` converge on `libzed.src.<domain>.<mod>`.
+///
+/// Mirrors `crates/zed-driver/src/workspace_ext.rs::canonicalize_import_segs` 1-to-1.
+///
+/// ## Params
+/// - [cur_unit_path]: Current unit's dotted path segments.
+/// - [dep_segs]: Raw imported path segments.
+///
+/// ## Returns
+/// Canonicalized path segments.
+canonicalize_import_segs(cur_unit_path: [Utf8String], dep_segs: [Utf8String]) -> [Utf8String] {
+  d0 = get_str(dep_segs, 0, "");
+  d1 = get_str(dep_segs, 1, "");
+  c0 = get_str(cur_unit_path, 0, "");
+  if d0 == libzed_pkg_name() {
+    if dep_segs.len >= 2 && d1 != "src" {
+      loop {
+        initial i = 1;
+        initial .out: [Utf8String] = [libzed_pkg_name(), "src"];
+        while i < dep_segs.len;
+        out' = out.push(get_str(dep_segs, i, ""));
+        i' = i + 1;
+      }.out
+    } else { dep_segs }
+  } else if c0 == libzed_pkg_name() && d0 == "src" {
+    loop i {
+      initial .out: [Utf8String] = [libzed_pkg_name()];
+      while i < dep_segs.len;
+      out' = out.push(get_str(dep_segs, i, ""));
+    }.out
+  } else { dep_segs }
+}
+
+/// Validates and resolves a dependency unit path strictly confined within its owning package root.
+///
+/// Mirrors `crates/zed-driver/src/workspace_ext.rs::resolve_dep_unit_file_with_env`.
+///
+/// ## Params
+/// - [package_root]: Canonical root package directory.
+/// - [dep_segs]: Canonicalized dependency unit path segments.
+/// - [libzed_root]: Optional discovered `libzed` root directory.
+/// - [known_files]: Set of existing canonical file paths.
+///
+/// ## Returns
+/// Resolved canonical file path, or `#none` when invalid or missing.
+resolve_dep_unit_file_virtual(
+  package_root: Utf8String,
+  dep_segs: [Utf8String],
+  libzed_root: #none | #some(Utf8String),
+  known_files: Set(Utf8String),
+) -> Utf8String | #none {
+  all_valid = dep_segs.len > 0
+    && loop i {
+      initial .ok = true;
+      while i < dep_segs.len && ok;
+      if !is_valid_zed_name(get_str(dep_segs, i, "")) {
+        ok' = false;
+      };
+    }.ok;
+  if !all_valid { #none } else if get_str(dep_segs, 0, "") == libzed_pkg_name() {
+    if dep_segs.len < 4 || get_str(dep_segs, 1, "") != "src" { #none } else {
+      match libzed_root {
+        #none -> #none,
+        #some(lroot) -> {
+          rel = loop {
+            initial i = 1;
+            initial .out: [Utf8String] = [];
+            while i < dep_segs.len;
+            out' = out.push(get_str(dep_segs, i, ""));
+            i' = i + 1;
+          }.out;
+          cand = resolve_unit_file(lroot, rel);
+          if known_files.contains(cand) then cand else #none
+        },
+      }
+    }
+  } else {
+    cand = resolve_unit_file(package_root, dep_segs);
+    if known_files.contains(cand) then cand else #none
+  }
+}
+
+/// Formats the expected filesystem path for missing-unit diagnostics (`expected_dep_display`).
+///
+/// ## Params
+/// - [package_root]: Root package directory.
+/// - [dep_segs]: Canonicalized dependency segments.
+/// - [libzed_root]: Optional discovered `libzed` root.
+///
+/// ## Returns
+/// Expected path display string (with domain-qualified hint for flat `libzed.<mod>` paths).
+expected_dep_display(
+  package_root: Utf8String,
+  dep_segs: [Utf8String],
+  libzed_root: #none | #some(Utf8String),
+) -> Utf8String {
+  if get_str(dep_segs, 0, "") == libzed_pkg_name() && dep_segs.len >= 2 {
+    root = match libzed_root { #none -> libzed_pkg_name(), #some(r) -> r };
+    rel = loop {
+      initial i = 1;
+      initial .out: [Utf8String] = [];
+      while i < dep_segs.len;
+      out' = out.push(get_str(dep_segs, i, ""));
+      i' = i + 1;
+    }.out;
+    path = resolve_unit_file(root, rel);
+    if dep_segs.len == 3 && get_str(dep_segs, 1, "") == "src" {
+      path
+        ++ "; flat `libzed."
+        ++ get_str(dep_segs, 2, "")
+        ++ "` paths are unsupported, use domain-qualified `libzed.<domain>.<mod>`"
+    } else { path }
+  } else { resolve_unit_file(package_root, dep_segs) }
+}
+
+/// Prefixes grant target paths inside an external [PackageManifest] with [dep_key].
+///
+/// ## Params
+/// - [dep_key]: External package prefix (e.g. `"libzed"`).
+/// - [manifest]: Parsed external package manifest.
+///
+/// ## Returns
+/// Prefixed [PackageManifest].
+prefix_external_manifest(dep_key: Utf8String, manifest: PackageManifest) -> PackageManifest {
+  next_grants = loop i {
+    initial .out: [GrantEntry] = [];
+    while i < manifest.grants.len;
+    out' = match manifest.grants[i] {
+      #outOfBounds -> out,
+      g -> if get_str(g.target, 0, "") == dep_key { out.push(g) } else {
+        pref = loop j {
+          initial .t: [Utf8String] = [dep_key];
+          while j < g.target.len;
+          t' = t.push(get_str(g.target, j, ""));
+        }.t;
+        out.push(g with { target = pref })
+      },
+    };
+  }.out;
+  manifest with { grants = next_grants }
+}
+
+/// External unit descriptor checked for least-privilege capability subsetting.
+///
+/// ## Fields
+/// - [unit_id]: Unit handle.
+/// - [path]: Canonical dotted path segments.
+/// - [package_root]: Owning package root.
+/// - [is_dependency]: True if loaded from a dependency package.
+/// - [is_prelude]: True if unit is the configured prelude.
+/// - [import_span]: First import site span referencing this unit.
+struct ExternalUnitGrantInfo {
+  unit_id: UnitId,
+  path: [Utf8String],
+  package_root: Utf8String,
+  is_dependency: bool,
+  is_prelude: bool,
+  import_span: Span,
+}
+
+/// Enforces least-privilege manifest capability subsetting for external `libzed` units.
+///
+/// ## Params
+/// - [entry_dotted]: Entry unit dotted path.
+/// - [root_manifest]: Optional root [PackageManifest].
+/// - [units]: External unit descriptors.
+/// - [dep_manifests]: Dependency manifests keyed by `package_root`.
+///
+/// ## Returns
+/// Array of [GrantViolation]s for capabilities declared by `libzed` not granted by root manifest.
+check_external_manifest_grants(
+  entry_dotted: Utf8String,
+  root_manifest: PackageManifest | #none,
+  units: [ExternalUnitGrantInfo],
+  dep_manifests: Map(Utf8String, PackageManifest),
+) -> [GrantViolation] {
+  active_root = match root_manifest { #none -> manifest_default(), m -> m };
+  loop i {
+    initial .out: [GrantViolation] = [];
+    while i < units.len;
+    out' = match units[i] {
+      #outOfBounds -> out,
+      u -> if !u.is_dependency || u.is_prelude || get_str(u.path, 0, "") != libzed_pkg_name() { out } else {
+        match dep_manifests.get(u.package_root) {
+          #notFound -> out,
+          dep_m -> {
+            declared = manifest_granted_for_unit(dep_m, u.path);
+            root_caps = manifest_granted_for_unit(active_root, u.path);
+            root_set = loop k {
+              initial .s: Set(Utf8String) = Set();
+              while k < root_caps.len;
+              s' = match root_caps[k] { #outOfBounds -> s, c -> s.insert(cap_canonical_key(c)) };
+            }.s;
+            dotted = str_join(u.path, ".");
+            loop j {
+              initial .acc = out;
+              while j < declared.len;
+              acc' = match declared[j] {
+                #outOfBounds -> acc,
+                cap -> if root_set.contains(cap_canonical_key(cap)) { acc } else {
+                  v = GrantViolation(
+                    unit: u.unit_id,
+                    unit_path: dotted,
+                    capability: cap,
+                    decl_name: dotted,
+                    call_chain: [entry_dotted, dotted],
+                    span: u.import_span,
+                    has_denying_package: false,
+                    denying_package: "",
+                    suggested_grant_line: manifest_format_grant_addition(active_root, dotted, cap),
+                  );
+                  acc.push(v)
+                },
+              };
+            }.acc
+          },
+        }
+      },
+    };
+  }.out
+}
+
+/// Computes reachable definition IDs via iterative BFS from [seeds] along adjacency map [edges].
+///
+/// ## Params
+/// - [seeds]: Initial entry-unit referenced `DefId` integers.
+/// - [edges]: Map `owner_def -> [callee_defs]`.
+///
+/// ## Returns
+/// Reachable `Set(int)` of live definition IDs.
+compute_reachable_defs_bfs(seeds: [int], edges: Map(int, [int])) -> Set(int) {
+  init = loop i {
+    initial .reach: Set(int) = Set();
+    initial .q: [int] = [];
+    while i < seeds.len;
+    d = get_int(seeds, i, -1);
+    if !reach.contains(d) {
+      reach' = reach.insert(d);
+      q' = q.push(d);
+    };
+  };
+  loop {
+    initial .reach = init.reach;
+    initial queue = init.q;
+    initial head = 0;
+    while head < queue.len;
+    cur = get_int(queue, head, -1);
+    head' = head + 1;
+    nxts: [int] = edges.get(cur) else #notFound -> [];
+    step = loop j {
+      initial .r = reach;
+      initial .q = queue;
+      while j < nxts.len;
+      d = get_int(nxts, j, -1);
+      if !r.contains(d) {
+        r' = r.insert(d);
+        q' = q.push(d);
+      };
+    };
+    reach' = step.r;
+    queue' = step.q;
+  }.reach
+}
+
+/// Returns `true` iff byte range `[s, e)` overlaps or sits strictly inside any sorted span in [erased].
+///
+/// Mirrors `crates/zed-driver/src/workspace_ext.rs::span_in_erased` in `O(log n)` via binary search.
+///
+/// ## Params
+/// - [erased]: Sorted non-overlapping erased byte spans `(start, end)`.
+/// - [s]: Candidate span start.
+/// - [e]: Candidate span end.
+///
+/// ## Returns
+/// `true` when `[s, e)` falls inside an erased declaration span.
+span_in_erased(erased: [(int, int)], s: int, e: int) -> bool {
+  lo_idx = loop {
+    initial .lo = 0;
+    initial hi = erased.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    pe = match erased[mid] {
+      #outOfBounds -> 0,
+      pair -> {
+        (_, b) = pair;
+        b
+      },
+    };
+    if pe < s {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  loop {
+    initial i = lo_idx;
+    initial .hit = false;
+    initial done = false;
+    while i < erased.len && !hit && !done;
+    (nh, nd) = match erased[i] {
+      #outOfBounds -> (hit, true),
+      pair -> {
+        (ps, pe) = pair;
+        if ps > e { (hit, true) } else if s == e && ps < s && s < pe || s != e && s < pe && e > ps {
+          (true, true)
+        } else { (hit, false) }
+      },
+    };
+    hit' = nh;
+    done' = nd;
+    i' = i + 1;
+  }.hit
+}
+
+/// Drops edits overlapping [erased] and appends empty erasure replacements (`apply_erased_decl_spans`).
+///
+/// ## Params
+/// - [erased]: Sorted erased declaration spans.
+/// - [edits]: Candidate text edits.
+///
+/// ## Returns
+/// Updated edit list with dead declarations cleanly erased.
+apply_erased_decl_spans(erased: [(int, int)], edits: [TextSpanEdit]) -> [TextSpanEdit] {
+  if erased.len == 0 { edits } else {
+    kept = loop i {
+      initial .out: [TextSpanEdit] = [];
+      while i < edits.len;
+      out' = match edits[i] {
+        #outOfBounds -> out,
+        ed -> if span_in_erased(erased, ed.start, ed.end) then out else out.push(ed),
+      };
+    }.out;
+    loop i {
+      initial .out = kept;
+      while i < erased.len;
+      out' = match erased[i] {
+        #outOfBounds -> out,
+        pair -> {
+          (s, e) = pair;
+          out.push(TextSpanEdit(start: s, end: e, replacement: ""))
+        },
+      };
+    }.out
+  }
+}

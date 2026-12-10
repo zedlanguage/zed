@@ -1,0 +1,175 @@
+//! Uniform power-of-two piecewise-linear (PWL) LUT synthesis with error bounds.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math/plan_pwl.rs
+
+import codegen.approx_math.model.{
+  ApproxMathError,
+  ApproxMathPlan,
+  PwlOpData,
+  PwlTable,
+  approx_budget_validate,
+  approx_domain_new,
+};
+
+import codegen.approx_math.plan.{check_symbol, check_target_float_simd, finish_plan};
+
+import codegen.approx_math.reference.{eval_approx_func_exact, ref_exp_f64};
+
+import codegen.approx_math.types.{
+  ApproxBudget,
+  ApproxDomain,
+  ApproxFloatKind,
+  RemezFuncKind,
+  approx_budget_abs_limit,
+  approx_budget_rel_limit,
+  f64_abs,
+  f64_is_finite,
+  float_kind_unit_roundoff,
+};
+
+import codegen.s1_core.target_info.{TargetKind};
+
+import num.float.{int_to_f64_exact};
+
+/// Conservative upper bound `M_1` on `|f'(x)|` over [domain].
+local first_deriv_bound(func: RemezFuncKind, domain: ApproxDomain) -> f64 = match func {
+  #exp -> if domain.hi <= 700.0 then ref_exp_f64(domain.hi) else 1.0 / 0.0,
+  #sin -> 1.0,
+  #cos -> 1.0,
+  #tanh -> 1.0,
+  #sigmoid -> 0.25,
+  #gelu -> 1.13,
+};
+
+/// Conservative upper bound `M_2` on `|f''(x)|` over [domain].
+local second_deriv_bound(func: RemezFuncKind, domain: ApproxDomain) -> f64 = match func {
+  #exp -> if domain.hi <= 700.0 then ref_exp_f64(domain.hi) else 1.0 / 0.0,
+  #sin -> 1.0,
+  #cos -> 1.0,
+  #tanh -> 0.78,
+  #sigmoid -> 0.10,
+  #gelu -> 0.80,
+};
+
+/// Builds the interleaved `(y0, dy)` PWL table for [func] over [domain] with [segments] pieces.
+build_pwl_table(func: RemezFuncKind, domain: ApproxDomain, segments: int) -> PwlTable {
+  width = domain.hi - domain.lo;
+  sf = int_to_f64_exact(segments);
+  step = width / sf;
+  inv_step = sf / width;
+  entries = loop i {
+    initial .out: [f64] = [];
+    while i < segments;
+    x0 = domain.lo + int_to_f64_exact(i) * step;
+    x1 = if i + 1 == segments then domain.hi else domain.lo + int_to_f64_exact(i + 1) * step;
+    y0 = eval_approx_func_exact(func, x0);
+    dy = eval_approx_func_exact(func, x1) - y0;
+    out' = out.push(y0).push(dy);
+  }.out;
+  PwlTable(lo: domain.lo, hi: domain.hi, inv_step:, segments:, entries_f64: entries, entries_f32: entries)
+}
+
+/// Computes range-reduction error contribution for PWL synthesis on [domain].
+local pwl_range_reduction_error(
+  float_kind: ApproxFloatKind,
+  domain: ApproxDomain,
+  segments: int,
+  m1: f64,
+) -> f64 {
+  width = domain.hi - domain.lo;
+  sf = int_to_f64_exact(segments);
+  h = width / sf;
+  inv_step = sf / width;
+  u = float_kind_unit_roundoff(float_kind);
+  if !f64_is_finite(inv_step) { 1.0 / 0.0 } else {
+    alo = f64_abs(domain.lo);
+    ahi = f64_abs(domain.hi);
+    same_sign = domain.lo != 0.0
+      && domain.lo > 0.0 == domain.hi > 0.0
+      && alo <= 2.0 * ahi
+      && ahi <= 2.0 * alo;
+    x_abs_max = if alo > ahi then alo else ahi;
+    x_sub_err = if same_sign then u * width else u * (x_abs_max + alo + width);
+    t_err = h * (2.0 * u * sf);
+    m1 * (x_sub_err + t_err) + 4.0 * u * h * m1
+  }
+}
+
+/// Synthesizes a uniform power-of-two PWL LUT (`4..=4096` segments) proving `err <= budget`.
+synthesize_pwl_lut(
+  symbol: Utf8String,
+  func: RemezFuncKind,
+  float_kind: ApproxFloatKind,
+  domain: ApproxDomain,
+  budget: ApproxBudget,
+  target: TargetKind,
+  is_cryptosafe: bool,
+) -> #ok(ApproxMathPlan) | #err(ApproxMathError) {
+  match check_symbol(symbol) {
+    #err(e) -> #err(e),
+    #ok -> if is_cryptosafe { #err(#cryptosafeApproxForbidden) } else {
+      match approx_budget_validate(budget, float_kind) {
+        #err(e) -> #err(e),
+        #ok -> match check_target_float_simd(target, float_kind, true) {
+          #err(e) -> #err(e),
+          #ok -> match approx_domain_new(domain.lo, domain.hi) {
+            #err(e) -> #err(e),
+            #ok(_) -> if domain.hi <= domain.lo { #err(#invalidDomain(domain.lo, domain.hi)) } else {
+              select_pwl_segments(symbol, func, float_kind, domain, budget, target)
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Searches power-of-two segment counts `4..=4096` for the smallest satisfying [budget].
+local select_pwl_segments(
+  symbol: Utf8String,
+  func: RemezFuncKind,
+  float_kind: ApproxFloatKind,
+  domain: ApproxDomain,
+  budget: ApproxBudget,
+  target: TargetKind,
+) -> #ok(ApproxMathPlan) | #err(ApproxMathError) {
+  match (approx_budget_abs_limit(budget), approx_budget_rel_limit(budget)) {
+    (al_opt, #none) -> match al_opt {
+      #none -> #err(#errorExceedsBudget(1.0 / 0.0)),
+      abs_limit -> {
+        m1 = first_deriv_bound(func, domain);
+        m2 = second_deriv_bound(func, domain);
+        e0 = f64_abs(eval_approx_func_exact(func, domain.lo));
+        e1 = f64_abs(eval_approx_func_exact(func, domain.hi));
+        m0_a = if e0 > e1 then e0 else e1;
+        m0 = if m0_a > 1.0 then m0_a else 1.0;
+        u = float_kind_unit_roundoff(float_kind);
+        width = domain.hi - domain.lo;
+        r = loop {
+          initial seg = 4;
+          initial .best = 1.0 / 0.0;
+          initial .chosen_seg = 0;
+          initial .chosen_err = 0.0;
+          while seg <= 4096 && chosen_seg == 0;
+          h = width / int_to_f64_exact(seg);
+          r_err = pwl_range_reduction_error(float_kind, domain, seg, m1);
+          bound = 0.125 * h * h * m2 + r_err + 8.0 * u * m0;
+          if bound < best {
+            best' = bound;
+          };
+          if bound <= abs_limit {
+            chosen_seg' = seg;
+            chosen_err' = bound;
+          };
+          seg' = seg * 2;
+        };
+        if r.chosen_seg == 0 { #err(#errorExceedsBudget(r.best)) } else {
+          tbl = build_pwl_table(func, domain, r.chosen_seg);
+          op = #pwlLut(PwlOpData(func:, float_kind:, domain:, table: tbl, proved_max_abs_err: r.chosen_err));
+          #ok(finish_plan(symbol, target, false, op))
+        }
+      },
+    },
+    _ -> #err(#errorExceedsBudget(1.0 / 0.0)),
+  }
+}

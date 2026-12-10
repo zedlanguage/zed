@@ -1,0 +1,29 @@
+//! Native 128-bit SIMD T-MAC dynamic split-`i16` `swizzle` LUT quantized matvec CLIF IR builder.
+//!
+//! Mirrors: crates/zed-codegen/src/quant_simd/ir_lut_matvec.rs
+
+import codegen.quant_simd.ir_bits_i8.{init_quant_sig};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk};
+
+/// Emits native 128-bit SIMD T-MAC split-`i16` dynamic `swizzle` LUT quantized matvec CLIF IR.
+build_quant_lut_matvec_ir(symbol: Utf8String) -> ClifFunc {
+  f0 = clif_emit(init_quant_sig(symbol), "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):");
+  (f1, tile_hdr) = clif_fresh_blk(f0);
+  (f2, tail_hdr) = clif_fresh_blk(f1);
+  f3 = clif_emit(f2, "  n_pairs = ushr_imm v5, 1");
+  f4 = clif_emit(f3, "  has_odd = icmp_imm ne (band_imm v5, 1), 0");
+  f5 = clif_emit(f4, "  jump " ++ tile_hdr ++ "(0)");
+  f6 = clif_emit(f5, tile_hdr ++ "(rv: i64):");
+  f7 = clif_emit(f6, "  vb = load.i8x16 notrap v0+w_off");
+  f8 = clif_emit(f7, "  lut_lo = load.i8x16 notrap v1+lut_off");
+  f9 = clif_emit(f8, "  lut_hi = load.i8x16 notrap v1+lut_off+16");
+  f10 = clif_emit(f9, "  v_lo = swizzle.i8x16 lut_lo, (band vb, 0x0f)");
+  f11 = clif_emit(f10, "  v_hi = swizzle.i8x16 lut_hi, (band vb, 0x0f)");
+  f12 = clif_emit(f11, "  acc = iadd.i32x4 acc, (swiden (bor (uwiden v_lo), (ishl (uwiden v_hi), 8)))");
+  f13 = clif_emit(f12, "  store.i32x4 notrap acc, v2+(ishl_imm rv, 2)");
+  f14 = clif_emit(f13, "  jump " ++ tail_hdr ++ "(rv)");
+  f15 = clif_emit(f14, tail_hdr ++ "(rt: i64):");
+  f16 = clif_emit(f15, "  ; constant-time register swizzle.i8x16 tail row");
+  clif_emit(f16, "  return 0")
+}

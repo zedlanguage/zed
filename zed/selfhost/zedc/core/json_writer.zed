@@ -1,0 +1,209 @@
+//! Deterministic RFC-8259 streaming JSON writer for `zedc` subcommands.
+//!
+//! Mirrors: crates/zedc/src/commands.rs (JSON rendering helpers backed by `zed_driver::JsonWriter`).
+//!
+//! Accumulates chunks in an array and merges them in `O(n log k)` via balanced concatenation so building
+//! arbitrarily large JSON payloads never suffers quadratic string copying.
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+
+import ds.id.{set_bool};
+
+import syntax.format.text_util.{join_balanced};
+
+/// Deterministic RFC-8259 JSON builder tracking comma state across nested objects and arrays.
+///
+/// ## Fields
+/// - [chunks]: Emitted JSON fragments joined on [jw_finish].
+/// - [needs_comma]: Stack of per-container comma flags (`true` after emitting an entry).
+struct JsonWriter { chunks: [Utf8String], needs_comma: [bool] }
+
+/// Creates a fresh empty [JsonWriter].
+///
+/// ## Returns
+/// Empty [JsonWriter].
+jw_new() -> JsonWriter = JsonWriter(chunks: [], needs_comma: []);
+
+/// Emits a comma if the innermost open container already has an element, then marks it populated.
+local jw_sep(w: JsonWriter) -> JsonWriter {
+  depth = w.needs_comma.len;
+  if depth == 0 { w } else {
+    top_idx = depth - 1;
+    has_prev = w.needs_comma[top_idx] else #outOfBounds -> false;
+    c1 = if has_prev then w.chunks.push(",") else w.chunks;
+    flags = set_bool(w.needs_comma, top_idx, true);
+    JsonWriter(chunks: c1, needs_comma: flags)
+  }
+}
+
+/// Opens a JSON object `{`.
+///
+/// ## Params
+/// - [w]: Active writer.
+///
+/// ## Returns
+/// Updated writer inside the new object.
+jw_begin_obj(w: JsonWriter) -> JsonWriter {
+  w1 = jw_sep(w);
+  JsonWriter(chunks: w1.chunks.push("{"), needs_comma: w1.needs_comma.push(false))
+}
+
+/// Closes the innermost JSON object `}`.
+///
+/// ## Params
+/// - [w]: Active writer.
+///
+/// ## Returns
+/// Updated writer after closing `}`.
+jw_end_obj(w: JsonWriter) -> JsonWriter {
+  popped = match w.needs_comma.pop() { #empty -> [], (rest, _) -> rest };
+  JsonWriter(chunks: w.chunks.push("}"), needs_comma: popped)
+}
+
+/// Opens a JSON array `[`.
+///
+/// ## Params
+/// - [w]: Active writer.
+///
+/// ## Returns
+/// Updated writer inside the new array.
+jw_begin_arr(w: JsonWriter) -> JsonWriter {
+  w1 = jw_sep(w);
+  JsonWriter(chunks: w1.chunks.push("["), needs_comma: w1.needs_comma.push(false))
+}
+
+/// Closes the innermost JSON array `]`.
+///
+/// ## Params
+/// - [w]: Active writer.
+///
+/// ## Returns
+/// Updated writer after closing `]`.
+jw_end_arr(w: JsonWriter) -> JsonWriter {
+  popped = match w.needs_comma.pop() { #empty -> [], (rest, _) -> rest };
+  JsonWriter(chunks: w.chunks.push("]"), needs_comma: popped)
+}
+
+/// Emits an object field prefix `"key":` with leading comma when required.
+local jw_field_key(w: JsonWriter, key: Utf8String) -> JsonWriter {
+  w1 = jw_sep(w);
+  w1 with { chunks = w1.chunks.push(json_quote_str(key)).push(":") }
+}
+
+/// Writes an escaped JSON string field `"key":"val"`.
+///
+/// ## Params
+/// - [w]: Active writer.
+/// - [key]: Object key.
+/// - [val]: Unescaped string value.
+///
+/// ## Returns
+/// Updated writer.
+jw_field_str(w: JsonWriter, key: Utf8String, val: Utf8String) -> JsonWriter {
+  w1 = jw_field_key(w, key);
+  w1 with { chunks = w1.chunks.push(json_quote_str(val)) }
+}
+
+/// Writes an integer field `"key":123`.
+///
+/// ## Params
+/// - [w]: Active writer.
+/// - [key]: Object key.
+/// - [val]: Signed or unsigned integer value.
+///
+/// ## Returns
+/// Updated writer.
+jw_field_int(w: JsonWriter, key: Utf8String, val: int) -> JsonWriter {
+  w1 = jw_field_key(w, key);
+  w1 with { chunks = w1.chunks.push(diag_int_dec(val)) }
+}
+
+/// Writes a boolean field `"key":true` or `"key":false`.
+///
+/// ## Params
+/// - [w]: Active writer.
+/// - [key]: Object key.
+/// - [val]: Boolean value.
+///
+/// ## Returns
+/// Updated writer.
+jw_field_bool(w: JsonWriter, key: Utf8String, val: bool) -> JsonWriter {
+  w1 = jw_field_key(w, key);
+  lit = if val then "true" else "false";
+  w1 with { chunks = w1.chunks.push(lit) }
+}
+
+/// Writes a pre-formatted raw JSON value field `"key":<raw>`.
+///
+/// ## Params
+/// - [w]: Active writer.
+/// - [key]: Object key.
+/// - [raw]: Pre-formatted valid JSON fragment (e.g. `"null"` or a number).
+///
+/// ## Returns
+/// Updated writer.
+jw_field_raw(w: JsonWriter, key: Utf8String, raw: Utf8String) -> JsonWriter {
+  w1 = jw_field_key(w, key);
+  w1 with { chunks = w1.chunks.push(raw) }
+}
+
+/// Opens a nested JSON object field `"key":{`.
+///
+/// ## Params
+/// - [w]: Active writer.
+/// - [key]: Object key.
+///
+/// ## Returns
+/// Updated writer inside the nested object.
+jw_begin_field_obj(w: JsonWriter, key: Utf8String) -> JsonWriter {
+  w1 = jw_field_key(w, key);
+  JsonWriter(chunks: w1.chunks.push("{"), needs_comma: w1.needs_comma.push(false))
+}
+
+/// Opens a nested JSON array field `"key":[`.
+///
+/// ## Params
+/// - [w]: Active writer.
+/// - [key]: Object key.
+///
+/// ## Returns
+/// Updated writer inside the nested array.
+jw_begin_field_arr(w: JsonWriter, key: Utf8String) -> JsonWriter {
+  w1 = jw_field_key(w, key);
+  JsonWriter(chunks: w1.chunks.push("["), needs_comma: w1.needs_comma.push(false))
+}
+
+/// Appends an escaped JSON string element to the current array.
+///
+/// ## Params
+/// - [w]: Active writer.
+/// - [val]: Unescaped string element.
+///
+/// ## Returns
+/// Updated writer.
+jw_str_val(w: JsonWriter, val: Utf8String) -> JsonWriter {
+  w1 = jw_sep(w);
+  w1 with { chunks = w1.chunks.push(json_quote_str(val)) }
+}
+
+/// Appends a raw JSON element to the current array.
+///
+/// ## Params
+/// - [w]: Active writer.
+/// - [raw]: Pre-formatted valid JSON fragment.
+///
+/// ## Returns
+/// Updated writer.
+jw_raw_val(w: JsonWriter, raw: Utf8String) -> JsonWriter {
+  w1 = jw_sep(w);
+  w1 with { chunks = w1.chunks.push(raw) }
+}
+
+/// Joins all accumulated JSON fragments into the final RFC-8259 string in `O(n log k)`.
+///
+/// ## Params
+/// - [w]: Completed writer.
+///
+/// ## Returns
+/// Deterministic JSON string.
+jw_finish(w: JsonWriter) -> Utf8String = join_balanced(w.chunks);

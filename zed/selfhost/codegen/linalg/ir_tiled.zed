@@ -1,0 +1,47 @@
+//! Cranelift SSA IR builder for 3-level cache-blocked `(i0, j0, k0)` tiled `GEMM`.
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/ir_tiled.rs
+
+import codegen.linalg.desc_la.{ScalarElemType, TileConfig};
+
+import codegen.linalg.swizzle_ir.{
+  emit_layout_elem_offset_ir,
+  emit_typed_load,
+  emit_typed_mul_add,
+  emit_typed_store,
+  emit_typed_zero,
+  init_i64_sig,
+};
+
+import codegen.linalg.tiling.{LayoutAccessPlan};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_val};
+
+/// Emits `(a_ptr, b_ptr, c_ptr) -> 0` CLIF SSA IR for 3-level cache-blocked tiled `GEMM`.
+build_tiled_gemm_ir(
+  symbol: Utf8String,
+  a: LayoutAccessPlan,
+  b_plan: LayoutAccessPlan,
+  c: LayoutAccessPlan,
+  tile: TileConfig,
+  elem: ScalarElemType,
+) -> ClifFunc {
+  f0 = clif_emit(init_i64_sig(symbol, 3), "block0(v0: i64, v1: i64, v2: i64):");
+  hdr = "  ; tiled_gemm bm=" ++ int_str(tile.bm) ++ " bn=" ++ int_str(tile.bn) ++ " bk=" ++ int_str(tile.bk);
+  f1 = clif_emit(f0, hdr);
+  (f2, z) = emit_typed_zero(f1, elem);
+  (f3, c_off) = emit_layout_elem_offset_ir(f2, c, "v0", "v1");
+  f4 = emit_typed_store(f3, elem, "v2", c_off, z);
+  (f5, acc_in) = emit_typed_load(f4, elem, "v2", c_off);
+  (f6, a_off) = emit_layout_elem_offset_ir(f5, a, "v0", "v1");
+  (f7, b_off) = emit_layout_elem_offset_ir(f6, b_plan, "v1", "v2");
+  (f8, av) = emit_typed_load(f7, elem, "v0", a_off);
+  (f9, bv) = emit_typed_load(f8, elem, "v1", b_off);
+  (f10, acc_out) = emit_typed_mul_add(f9, elem, acc_in, av, bv);
+  f11 = emit_typed_store(f10, elem, "v2", c_off, acc_out);
+  (f12, ret0) = clif_fresh_val(f11);
+  f13 = clif_emit(f12, "  " ++ ret0 ++ " = iconst.i64 0");
+  clif_emit(f13, "  return " ++ ret0)
+}

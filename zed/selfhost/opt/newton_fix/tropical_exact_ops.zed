@@ -1,0 +1,88 @@
+//! Top-level exact `i128` signed-tropical matrix closure, Newtonian SCC, and naive Kleene entry points.
+//!
+//! Mirrors: crates/zed-opt/src/newton_fix/tropical_exact.rs (`kleene_star_matrix_tropical_i128`,
+//! `solve_newton_tropical_i128`, and `solve_kleene_naive_tropical_i128`) in pure `SyntaxMode::DotAssign` Zed,
+//! delegating through `opt.newton_fix.solver` and `opt.newton_fix.solver_ops`.
+//!
+//! ## Invariants
+//! - Every entry point lifts `TropicalI64` inputs into `#trop128`, enforces exact `max_rounds` and
+//!   `max_scc_dim` caps, and fails closed with `#overflow` on sticky `#trop128Overflow`.
+
+import opt.newton_fix.poly.{NewtonConfig, NewtonError, NewtonSolveOut, PolySystem};
+
+import opt.newton_fix.semiring.{SemiVal, SemiringKind};
+
+import opt.newton_fix.solver.{solve_kleene_naive, solve_newton};
+
+import opt.newton_fix.solver_ops.{kleene_star_matrix_tropical_i128};
+
+import opt.newton_fix.tropical_exact.{lift_system, project_trop128};
+
+/// Computes exact Kleene star closure of a validated signed-tropical matrix via `#trop128` lifting.
+///
+/// Mirrors `tropical_exact::kleene_star_matrix_tropical_i128` line-for-line.
+///
+/// ## Params
+/// - [mat]: Flat row-major `dim × dim` signed-tropical matrix.
+/// - [dim]: Square matrix dimension (`dim * dim == mat.len`).
+/// - [kind]: Governing signed-tropical `SemiringKind`.
+///
+/// ## Returns
+/// Projected `dim × dim` matrix `A*`, or `#overflow` (`NewtonError`).
+exact_kleene_star_matrix_tropical_i128(mat: [SemiVal], dim: int, kind: SemiringKind) -> [SemiVal]
+  | NewtonError = kleene_star_matrix_tropical_i128(mat, dim, kind);
+
+/// Solves a signed-tropical (`TropicalI64`) polynomial system via exact `#trop128` lifting, Tarjan-SCC Newton
+/// iteration, and fail-closed overflow projection.
+///
+/// Mirrors `tropical_exact::solve_newton_tropical_i128` line-for-line.
+///
+/// ## Params
+/// - [sys]: Validated signed-tropical `PolySystem`.
+/// - [config]: Solver caps (`NewtonConfig`).
+///
+/// ## Returns
+/// `NewtonSolveOut` on success, or `NewtonError` (`#sccDimExceeded`, `#overflow`, etc.).
+solve_newton_tropical_i128(sys: PolySystem, config: NewtonConfig) -> NewtonSolveOut
+  | NewtonError = match solve_newton(lift_system(sys), config) {
+  #overflow -> #overflow,
+  #invalidConfig(f) -> #invalidConfig(f),
+  #invalidVar(v, nv) -> #invalidVar(v, nv),
+  #sccDimExceeded(d, lim) -> #sccDimExceeded(d, lim),
+  #matrixDimMismatch(d, len) -> #matrixDimMismatch(d, len),
+  out -> match project_trop128(out.values, sys.kind) {
+    #overflow -> #overflow,
+    #invalidConfig(f) -> #invalidConfig(f),
+    #invalidVar(v, nv) -> #invalidVar(v, nv),
+    #sccDimExceeded(d, lim) -> #sccDimExceeded(d, lim),
+    #matrixDimMismatch(d, len) -> #matrixDimMismatch(d, len),
+    vals -> NewtonSolveOut(values: vals, report: out.report),
+  },
+};
+
+/// Reference naive Kleene fixpoint iteration lifted to exact `#trop128` with fail-closed overflow projection.
+///
+/// Mirrors `tropical_exact::solve_kleene_naive_tropical_i128` line-for-line.
+///
+/// ## Params
+/// - [sys]: Validated signed-tropical `PolySystem`.
+/// - [max_rounds]: Strictly positive maximum Kleene round budget (`>= 1`).
+///
+/// ## Returns
+/// `NewtonSolveOut` on success, or `NewtonError` (`#invalidConfig`, `#overflow`, etc.).
+solve_kleene_naive_tropical_i128(sys: PolySystem, max_rounds: int) -> NewtonSolveOut
+  | NewtonError = match solve_kleene_naive(lift_system(sys), max_rounds) {
+  #overflow -> #overflow,
+  #invalidConfig(f) -> #invalidConfig(f),
+  #invalidVar(v, nv) -> #invalidVar(v, nv),
+  #sccDimExceeded(d, lim) -> #sccDimExceeded(d, lim),
+  #matrixDimMismatch(d, len) -> #matrixDimMismatch(d, len),
+  out -> match project_trop128(out.values, sys.kind) {
+    #overflow -> #overflow,
+    #invalidConfig(f) -> #invalidConfig(f),
+    #invalidVar(v, nv) -> #invalidVar(v, nv),
+    #sccDimExceeded(d, lim) -> #sccDimExceeded(d, lim),
+    #matrixDimMismatch(d, len) -> #matrixDimMismatch(d, len),
+    vals -> NewtonSolveOut(values: vals, report: out.report),
+  },
+};

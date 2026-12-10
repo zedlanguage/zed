@@ -1,0 +1,122 @@
+//! Shared `#gamma`+`#theta` array-fold branch matcher used by Law 9 (`FoldDisjointUnion`).
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_c1b.rs (`match_fold_branches` and `out0`) 1-to-1 in pure
+//! `SyntaxMode::DotAssign` Zed directly over live `ZirModule`.
+
+import opt.laws.group_b2.{b2_const_i64};
+
+import opt.laws.group_b2_helpers.{prim_inputs};
+
+import opt.laws.index.{ModuleIndex};
+
+import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Returns the first output `ValueId` of [nid], or `-1`.
+local out0(m: ZirModule, nid: int) -> int = get_int(node_outputs_arr(m, nid), 0, -1);
+
+/// Returns `true` iff [a] is exactly `[x, y]`.
+local is_pair(a: [int], x: int, y: int) -> bool = a.len == 2
+  && get_int(a, 0, -1) == x
+  && get_int(a, 1, -1) == y;
+
+/// Returns `true` iff [nid] is `#prim(op)` with inputs exactly `[x, y]`.
+local prim_pair(m: ZirModule, nid: int, op: PrimOp, x: int, y: int) -> bool {
+  (ok, ins) = prim_inputs(m, nid, op);
+  ok && is_pair(ins, x, y)
+}
+
+/// Matches the 5-node `#theta` body of a Law 9 array fold.
+local match_fold_theta_body(m: ZirModule, idx: ModuleIndex, body: int, pl_s: int, l_len: int) -> #none
+  | #some(PrimOp) {
+  if body < 0 || body >= m.regions.len { #none } else {
+    tb: Region = m.regions[body] else #outOfBounds -> default_region();
+    ns = tb.nodes;
+    if tb.params.len != 2 || ns.len != 5 || tb.results.len != 3 { #none } else {
+      ti = get_int(tb.params, 0, -1);
+      tacc = get_int(tb.params, 1, -1);
+      n0 = get_int(ns, 0, -1);
+      n1 = get_int(ns, 1, -1);
+      n2 = get_int(ns, 2, -1);
+      n3 = get_int(ns, 3, -1);
+      n4 = get_int(ns, 4, -1);
+      elem = out0(m, n0);
+      acc1 = out0(m, n1);
+      one = out0(m, n2);
+      i1 = out0(m, n3);
+      cont = out0(m, n4);
+      one_ok = match b2_const_i64(m, idx, one) { #some(1) -> true, _ -> false };
+      res_ok = get_int(tb.results, 0, -1) == cont
+        && get_int(tb.results, 1, -1) == i1
+        && get_int(tb.results, 2, -1) == acc1;
+      shape_ok = prim_pair(m, n0, #arrayGet, pl_s, ti)
+        && is_pair(node_inputs_arr(m, n1), tacc, elem)
+        && one_ok
+        && prim_pair(m, n3, #add, ti, one)
+        && prim_pair(m, n4, #lt, i1, l_len)
+        && res_ok;
+      if !shape_ok || n1 < 0 || n1 >= m.nodes.len { #none } else {
+        comb_nd = m.nodes[n1] else #outOfBounds -> default_node();
+        match comb_nd.kind { #prim(op) -> #some(op), _ -> #none }
+      }
+    }
+  }
+}
+
+/// Matches the loop branch of a `#gamma`+`#theta` array fold (`match_fold_branches`).
+///
+/// Recognizes `br_empty = |s, z| z` and the 3-node loop branch
+/// `len = ArrayLen(s); 0; Theta(0, z) { e = s[i]; acc' = acc ⊕ e; i' = i + 1; i' < len }`.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [br_empty]: Empty-input branch `RegionId`.
+/// - [br_loop]: Loop branch `RegionId`.
+///
+/// ## Returns
+/// `#some(comb_prim)` on an exact match, else `#none`.
+match_fold_branches(m: ZirModule, idx: ModuleIndex, br_empty: int, br_loop: int) -> #none | #some(PrimOp) {
+  in_range = br_empty >= 0 && br_empty < m.regions.len && br_loop >= 0 && br_loop < m.regions.len;
+  if !in_range { #none } else {
+    r0: Region = m.regions[br_empty] else #outOfBounds -> default_region();
+    r1: Region = m.regions[br_loop] else #outOfBounds -> default_region();
+    r0_ok = r0.params.len == 2
+      && r0.nodes.len == 0
+      && r0.results.len == 1
+      && get_int(r0.results, 0, -1) == get_int(r0.params, 1, -1);
+    r1_ok = r1.params.len == 2 && r1.nodes.len == 3 && r1.results.len == 1;
+    if !r0_ok || !r1_ok { #none } else {
+      pl_s = get_int(r1.params, 0, -1);
+      pl_z = get_int(r1.params, 1, -1);
+      n_len = get_int(r1.nodes, 0, -1);
+      n_zero = get_int(r1.nodes, 1, -1);
+      n_th = get_int(r1.nodes, 2, -1);
+      (len_ok, len_in) = prim_inputs(m, n_len, #arrayLen);
+      l_len = out0(m, n_len);
+      l_0 = out0(m, n_zero);
+      z_ok = match b2_const_i64(m, idx, l_0) { #some(0) -> true, _ -> false };
+      r1_res = get_int(r1.results, 0, -1);
+      head_ok = len_ok
+        && len_in.len == 1
+        && get_int(len_in, 0, -1) == pl_s
+        && z_ok
+        && is_pair(node_inputs_arr(m, n_th), l_0, pl_z)
+        && r1_res >= 0
+        && get_int(node_outputs_arr(m, n_th), 1, -1) == r1_res
+        && n_th >= 0
+        && n_th < m.nodes.len;
+      if !head_ok { #none } else {
+        th_nd = m.nodes[n_th] else #outOfBounds -> default_node();
+        match th_nd.kind { #theta(body) -> match_fold_theta_body(m, idx, body, pl_s, l_len), _ -> #none }
+      }
+    }
+  }
+}

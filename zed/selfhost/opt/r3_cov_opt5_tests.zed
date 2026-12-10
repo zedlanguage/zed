@@ -1,0 +1,66 @@
+//! Targeted coverage tests for `PrefixScan` sequentialization guards and Group D1/D2/D3 edge branches.
+//!
+//! Mirrors: crates/zed-opt/src/r3_cov_opt5_tests.rs
+
+import opt.fuse.guards.{prefix_scan_sound_to_sequentialize};
+
+import opt.fuse.types.{fuse_config_default};
+
+import opt.laws.index.{module_index_build};
+
+import opt.laws.types.{law_config_release};
+
+import opt.r3_cov_opt5_tests_b.{Opt5Fixture, build_opt5_fixture, o5_apply_law_ok, o5_bit_if};
+
+/// Evaluates all 9 `prefix_scan_sound_to_sequentialize` cases (7 negative, 2 positive) on [fx].
+///
+/// Sets bits `0..=8` (expected `511`).
+local check_prefix_scan_guards(fx: Opt5Fixture) -> int {
+  idx = module_index_build(fx.m);
+  fcfg = fuse_config_default();
+  c0 = fx.ok && !prefix_scan_sound_to_sequentialize(fx.m, idx, fx.ps_par, fcfg);
+  c1 = !prefix_scan_sound_to_sequentialize(fx.m, idx, fx.ps_retp, fcfg);
+  c2 = !prefix_scan_sound_to_sequentialize(fx.m, idx, fx.ps_aa, fcfg);
+  c3 = !prefix_scan_sound_to_sequentialize(fx.m, idx, fx.ps_bi, fcfg);
+  c4 = !prefix_scan_sound_to_sequentialize(fx.m, idx, fx.ps_1p, fcfg);
+  c5 = !prefix_scan_sound_to_sequentialize(fx.m, idx, fx.ps_np, fcfg);
+  c6 = !prefix_scan_sound_to_sequentialize(fx.m, idx, fx.ps_sub, fcfg);
+  c7 = prefix_scan_sound_to_sequentialize(fx.m, idx, fx.ps_ba, fcfg);
+  c8 = prefix_scan_sound_to_sequentialize(fx.m, idx, fx.ps_ab, fcfg);
+  lo = bitOr(
+    bit_or4(o5_bit_if(c0, 0), o5_bit_if(c1, 1), o5_bit_if(c2, 2), o5_bit_if(c3, 3)),
+    o5_bit_if(c4, 4),
+  );
+  hi = bit_or4(o5_bit_if(c5, 5), o5_bit_if(c6, 6), o5_bit_if(c7, 7), o5_bit_if(c8, 8));
+  bitOr(lo, hi)
+}
+
+/// Combines four integer bitmasks via bitwise OR.
+local bit_or4(a: int, b: int, c: int, d: int) -> int = bitOr(bitOr(a, b), bitOr(c, d));
+
+/// Evaluates Laws 19, 20, 22, and 24 (`EmptySingletonFam`, `DiscardFamFusion`, `PredicatePushdown`,
+/// `LookupThroughFam`) on the edge-branch fixture [fx].
+///
+/// Sets bits `9..=12` (expected `7680`).
+local check_laws_d1_d2_d3_edges(fx: Opt5Fixture) -> int {
+  cfg = law_config_release();
+  c9 = o5_apply_law_ok(fx.m, fx.interner, #emptySingletonFam, cfg);
+  c10 = o5_apply_law_ok(fx.m, fx.interner, #discardFamFusion, cfg);
+  c11 = o5_apply_law_ok(fx.m, fx.interner, #predicatePushdown, cfg);
+  c12 = o5_apply_law_ok(fx.m, fx.interner, #lookupThroughFam, cfg);
+  bit_or4(o5_bit_if(c9, 9), o5_bit_if(c10, 10), o5_bit_if(c11, 11), o5_bit_if(c12, 12))
+}
+
+/// Runs the `PrefixScan` guard matrix and Group D1/D2/D3 edge-branch sweeps.
+///
+/// Sets bits `0..=12` (expected `8191`).
+cov_opt_fuse_guards_scan_and_laws_d1_d2_d3_edge_branches() -> int {
+  fx = build_opt5_fixture();
+  bitOr(check_prefix_scan_guards(fx), check_laws_d1_d2_d3_edges(fx))
+}
+
+/// Runs all 13 sub-checks ported from `crates/zed-opt/src/r3_cov_opt5_tests.rs`.
+///
+/// ## Returns
+/// 13-bit passing mask (`8191` when every sub-check passes).
+run_r3_cov_opt5_tests() -> int = cov_opt_fuse_guards_scan_and_laws_d1_d2_d3_edge_branches();

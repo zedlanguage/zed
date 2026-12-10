@@ -1,0 +1,160 @@
+//! Pure-Zed SIMD lowering, module registration, and CLIF/`vcode` inspection driver.
+//!
+//! Mirrors: crates/zed-codegen/src/simd/emit.rs
+
+import codegen.s3_core.abi.{OptLevel};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  IrModule,
+  ir_empty_block,
+  ir_empty_inst,
+  ir_func_dump,
+  ir_func_inst_count,
+  ir_module_declare_func,
+  ir_module_define_func,
+  ir_module_new,
+};
+
+import codegen.simd.ir_fastdiv_bounds.{
+  build_fastdiv_loop_ir,
+  build_slp_packed_ir,
+  build_unsigned_bounds_read_ir,
+};
+
+import codegen.simd.ir_reduce_evl.{build_canonical_tree_reduce_ir, build_masked_evl_ir};
+
+import codegen.simd.ir_vec.{build_axpy_ir, build_map_affine_ir, build_stencil_1d_ir, simd_kernel_sig};
+
+import codegen.simd.plan.{SimdCodegenInspection, SimdKernelPlan, simd_kernel_plan_validate};
+
+import codegen.simd.types.{SimdKernelOp, SimdLowerError};
+
+/// Compiled pure-Zed SIMD kernel holding its validated [SimdKernelPlan] and lowered [IrFunc].
+///
+/// ## Fields
+/// - [plan]: Validated target-checked kernel plan.
+/// - [func]: Lowered SSA IR function.
+/// - [opt_level]: Selected [OptLevel].
+struct CompiledSimdKernel { plan: SimdKernelPlan, func: IrFunc, opt_level: OptLevel }
+
+/// Lowers one [SimdKernelOp] into a pure-Zed SSA [IrFunc].
+///
+/// ## Params
+/// - [sym]: Exported kernel symbol.
+/// - [op]: SIMD kernel operation.
+///
+/// ## Returns
+/// Lowered [IrFunc].
+build_simd_op_ir(sym: Utf8String, op: SimdKernelOp) -> IrFunc = match op {
+  #mapAffine(elem, scale_bits, bias_bits, _) -> build_map_affine_ir(sym, elem, scale_bits, bias_bits),
+  #axpy(elem, _) -> build_axpy_ir(sym, elem),
+  #stencil1D3Pt(elem, wl, wc, wr, _) -> build_stencil_1d_ir(sym, elem, wl, wc, wr),
+  #canonicalTreeReduceSum(elem) -> build_canonical_tree_reduce_ir(sym, elem),
+  #slpPackedBinOp(elem, bop, lanes) -> build_slp_packed_ir(sym, elem, bop, lanes),
+  #maskedEvlCopyScale(elem, scale_bits) -> build_masked_evl_ir(sym, elem, scale_bits),
+  #fastDivLoop(params) -> build_fastdiv_loop_ir(sym, params),
+  #unsignedBoundsRead(elem_is_i64) -> build_unsigned_bounds_read_ir(sym, elem_is_i64),
+};
+
+/// Declares and defines a validated [SimdKernelPlan] inside [m].
+///
+/// ## Params
+/// - [m]: Target [IrModule].
+/// - [plan]: Validated [SimdKernelPlan].
+///
+/// ## Returns
+/// `#ok((updated_module, func_id))` or `#err(SimdLowerError)`.
+lower_simd_plan_into_module(m: IrModule, plan: SimdKernelPlan) -> #ok((IrModule, int))
+  | #err(SimdLowerError) {
+  match simd_kernel_plan_validate(plan) {
+    #err(e) -> #err(e),
+    #ok -> {
+      p = ir_module_declare_func(m, plan.symbol, simd_kernel_sig(), true);
+      (m1, fid) = p;
+      func = build_simd_op_ir(plan.symbol, plan.op);
+      #ok((ir_module_define_func(m1, fid, func), fid))
+    },
+  }
+}
+
+/// Compiles a validated [SimdKernelPlan] into a [CompiledSimdKernel].
+///
+/// ## Params
+/// - [plan]: Validated [SimdKernelPlan].
+/// - [opt_level]: Optimization level.
+///
+/// ## Returns
+/// `#ok(CompiledSimdKernel)` or `#err(SimdLowerError)`.
+compile_simd_kernel(plan: SimdKernelPlan, opt_level: OptLevel) -> #ok(CompiledSimdKernel)
+  | #err(SimdLowerError) {
+  match simd_kernel_plan_validate(plan) {
+    #err(e) -> #err(e),
+    #ok -> #ok(CompiledSimdKernel(plan:, func: build_simd_op_ir(plan.symbol, plan.op), opt_level:)),
+  }
+}
+
+/// Emits a standalone [IrModule] containing only [plan] (pure-Zed mirror of `emit_simd_kernel_object`).
+///
+/// ## Params
+/// - [plan]: Validated [SimdKernelPlan].
+///
+/// ## Returns
+/// `#ok(IrModule)` or `#err(SimdLowerError)`.
+emit_simd_kernel_module(plan: SimdKernelPlan) -> #ok(IrModule) | #err(SimdLowerError) {
+  match lower_simd_plan_into_module(ir_module_new(), plan) { #err(e) -> #err(e), #ok(pair) -> #ok(pair[0]) }
+}
+
+/// Inspects lowered SSA IR for [plan], reporting SIMD type usage, division-freedom, and `icmp ult`.
+///
+/// ## Params
+/// - [plan]: Validated [SimdKernelPlan].
+///
+/// ## Returns
+/// `#ok(SimdCodegenInspection)` or `#err(SimdLowerError)`.
+inspect_simd_kernel_codegen(plan: SimdKernelPlan) -> #ok(SimdCodegenInspection) | #err(SimdLowerError) {
+  match compile_simd_kernel(plan, #speed) {
+    #err(e) -> #err(e),
+    #ok(k) -> {
+      f = k.func;
+      clif = ir_func_dump(f);
+      flags = loop bi {
+        initial .uses_simd = false;
+        initial .has_div = false;
+        initial .has_ult = false;
+        while bi < f.blocks.len;
+        blk = f.blocks[bi] else #outOfBounds -> ir_empty_block();
+        st = loop ii {
+          initial .s = uses_simd;
+          initial .d = has_div;
+          initial .u = has_ult;
+          while ii < blk.insts.len;
+          ins = blk.insts[ii] else #outOfBounds -> ir_empty_inst();
+          if ins.ty == #f64x2 || ins.ty == #f32x4 || ins.ty == #i64x2 || ins.ty == #i32x4 {
+            s' = true;
+          };
+          if ins.op == "sdiv" || ins.op == "udiv" || ins.op == "srem" || ins.op == "urem" {
+            d' = true;
+          };
+          if ins.op == "icmp ult" || ins.sym == "ult" {
+            u' = true;
+          };
+        };
+        uses_simd' = st.s;
+        has_div' = st.d;
+        has_ult' = st.u;
+      };
+      #ok(
+        SimdCodegenInspection(
+          symbol: plan.symbol,
+          clif:,
+          vcode: clif,
+          code_bytes: ir_func_inst_count(f) * 4,
+          uses_simd_types: flags.uses_simd,
+          has_hw_div_op: flags.has_div,
+          has_unsigned_bounds_cmp: flags.has_ult,
+        ),
+      )
+    },
+  }
+}

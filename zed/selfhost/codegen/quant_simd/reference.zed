@@ -1,0 +1,324 @@
+//! Bit-exact scalar reference oracles for quantized integer/sub-byte and `Fixed(m, n)` SIMD kernels.
+//!
+//! Mirrors: crates/zed-codegen/src/quant_simd/reference.rs
+
+import codegen.quant_simd.types.{
+  FixedBinOp,
+  FixedFormat,
+  FixedOverflowMode,
+  LutQuantFormat,
+  QuantLowerError,
+  TernaryPack,
+  fixed_format_storage,
+  fixed_format_validate,
+  lut_format_decode_nibble_scalar,
+  lut_format_decode_nibble_weights,
+  lut_format_decode_two_bit,
+  lut_format_elems_per_byte,
+  lut_format_elems_per_nibble,
+  ternary_pack_elems_per_byte,
+};
+
+import codegen.s2_core.bits.{
+  div_ceil_nonneg,
+  i16_max,
+  i16_min,
+  i16_wrap,
+  i32_max,
+  i32_min,
+  i32_wrap,
+  i64_wrap,
+  popcount_u8,
+  u8_wrap,
+};
+
+import ds.id.{set_int};
+
+/// Bit-exact scalar reference oracle for `#i1` XNOR + POPCNT binary dot product.
+eval_i1_xnor_dot_ref(a: [int], b: [int], n_bits: int) -> #ok(int) | #err(QuantLowerError) {
+  need_bytes = div_ceil_nonneg(n_bits, 8);
+  if a.len < need_bytes || b.len < need_bytes {
+    #err(#executionMismatch("i1 bit-packed input shorter than ceil(n_bits / 8)"))
+  } else {
+    full_bytes = n_bits div 8;
+    rem_bits = n_bits mod 8;
+    m0 = loop i {
+      initial .acc = 0;
+      while i < full_bytes;
+      av = u8_wrap(a[i] else #outOfBounds -> 0);
+      bv = u8_wrap(b[i] else #outOfBounds -> 0);
+      xnor = bitXor(255, bitXor(av, bv));
+      acc' = acc + popcount_u8(xnor);
+    }.acc;
+    matches = if rem_bits > 0 {
+      mask = shl(1, rem_bits) - 1;
+      av = u8_wrap(a[full_bytes] else #outOfBounds -> 0);
+      bv = u8_wrap(b[full_bytes] else #outOfBounds -> 0);
+      xnor = bitAnd(bitXor(255, bitXor(av, bv)), mask);
+      m0 + popcount_u8(xnor)
+    } else { m0 };
+    #ok(2 * matches - n_bits)
+  }
+}
+
+/// Decodes one base-3 packed byte (`0..243`) into 5 signed trits in `{-1, 0, +1}`.
+decode_base3_byte(byte_in: int) -> [int] {
+  loop k {
+    initial b = u8_wrap(byte_in);
+    initial .out: [int] = [];
+    while k < 5;
+    q = shr(b * 171, 9);
+    r = b - 3 * q;
+    out' = out.push(r - 1);
+    b' = q;
+  }.out
+}
+
+/// Bit-exact scalar reference oracle for `#t1_58` ternary dot product (`TwoBit` or `Base3`).
+eval_t1_58_dot_ref(pack: TernaryPack, weights: [int], acts: [int]) -> #ok(int) | #err(QuantLowerError) {
+  epb = ternary_pack_elems_per_byte(pack);
+  need_bytes = div_ceil_nonneg(acts.len, epb);
+  if weights.len < need_bytes {
+    #err(#executionMismatch("packed ternary weight slice shorter than required bytes"))
+  } else {
+    bad_b3 = pack == #base3FivePerByte
+      && loop i {
+        initial .hit = false;
+        while i < need_bytes && !hit;
+        if (weights[i] else #outOfBounds -> 0) >= 243 {
+          hit' = true;
+        };
+      }.hit;
+    if bad_b3 { #err(#invalidPackData("base-3 packed byte must be strictly less than 243")) } else {
+      sum = match pack {
+        #twoBit -> loop idx {
+          initial .s = 0;
+          while idx < acts.len;
+          wb = weights[idx div 4] else #outOfBounds -> 0;
+          code = bitAnd(shr(wb, idx mod 4 * 2), 3);
+          w = lut_format_decode_two_bit(#t158Pair, code);
+          s' = s + w * (acts[idx] else #outOfBounds -> 0);
+        }.s,
+        #base3FivePerByte -> loop b_idx {
+          initial .s = 0;
+          while b_idx < need_bytes;
+          trits = decode_base3_byte(weights[b_idx] else #outOfBounds -> 0);
+          s' = loop lane {
+            initial .acc = s;
+            while lane < 5;
+            eidx = b_idx * 5 + lane;
+            if eidx < acts.len {
+              acc' = acc + (trits[lane] else #outOfBounds -> 0) * (acts[eidx] else #outOfBounds -> 0);
+            };
+          }.acc;
+        }.s,
+      };
+      #ok(sum)
+    }
+  }
+}
+
+/// Bit-exact scalar reference oracle for 1D `QuantLutDot`.
+eval_lut_quant_dot_ref(fmt: LutQuantFormat, weights: [int], acts: [int]) -> #ok(int) | #err(QuantLowerError) {
+  epb = lut_format_elems_per_byte(fmt);
+  need_bytes = div_ceil_nonneg(acts.len, epb);
+  if weights.len < need_bytes {
+    #err(#executionMismatch("packed LUT weight slice shorter than required bytes"))
+  } else {
+    bits = 8 div epb else #divByZero -> 2;
+    mask = if bits >= 0 then shl(1, bits) - 1 else 0;
+    sum = loop idx {
+      initial .s = 0;
+      while idx < acts.len;
+      bi = idx div epb else #divByZero -> 0;
+      sh = (if epb >= 1 then idx mod epb else 0) * bits;
+      sh_nn = if sh >= 0 then sh else 0;
+      code = bitAnd(shr(weights[bi] else #outOfBounds -> 0, sh_nn), mask);
+      w = if epb == 4 { lut_format_decode_two_bit(fmt, code) } else {
+        lut_format_decode_nibble_scalar(fmt, code)
+      };
+      s' = s + w * (acts[idx] else #outOfBounds -> 0);
+    }.s;
+    #ok(sum)
+  }
+}
+
+/// Bit-exact scalar reference oracle for `QuantLutMatvec` directly from packed weights and `acts`.
+eval_lut_matvec_ref(
+  fmt: LutQuantFormat,
+  rows: int,
+  cols: int,
+  packed_w: [int],
+  acts: [int],
+  out: [int],
+) -> #ok([int]) | #err(QuantLowerError) {
+  if acts.len != cols || out.len != rows {
+    #err(#executionMismatch("matvec acts/out slice length mismatch"))
+  } else {
+    epn = lut_format_elems_per_nibble(fmt);
+    n_groups = div_ceil_nonneg(cols, epn);
+    n_pairs = div_ceil_nonneg(n_groups, 2);
+    if packed_w.len < n_pairs * rows {
+      #err(#executionMismatch("packed_w buffer shorter than ceil(n_groups / 2) * rows"))
+    } else {
+      res = loop r {
+        initial .buf = out;
+        while r < rows;
+        acc = loop g {
+          initial .s = 0;
+          while g < n_groups;
+          byte = packed_w[g div 2 * rows + r] else #outOfBounds -> 0;
+          nib = if g mod 2 == 0 then bitAnd(byte, 15) else bitAnd(shr(byte, 4), 15);
+          (w0, w1) = lut_format_decode_nibble_weights(fmt, nib);
+          c0 = g * epn;
+          s1 = if c0 < cols { i32_wrap(s + w0 * (acts[c0] else #outOfBounds -> 0)) } else { s };
+          s' = if epn == 2 && c0 + 1 < cols {
+            i32_wrap(s1 + w1 * (acts[c0 + 1] else #outOfBounds -> 0))
+          } else { s1 };
+        }.s;
+        buf' = set_int(buf, r, acc);
+      }.buf;
+      #ok(res)
+    }
+  }
+}
+
+/// Bit-exact scalar reference oracle for signed `i8` x signed `i8` wide dot product.
+eval_i8_dot_ss_ref(a: [int], b: [int]) -> #ok(int) | #err(QuantLowerError) {
+  if a.len != b.len { #err(#executionMismatch("i8 dot input length mismatch")) } else {
+    sum = loop i {
+      initial .acc = 0;
+      while i < a.len;
+      acc' = acc + (a[i] else #outOfBounds -> 0) * (b[i] else #outOfBounds -> 0);
+    }.acc;
+    #ok(sum)
+  }
+}
+
+/// Bit-exact scalar reference oracle for signed `i8` x unsigned `u8` wide dot product.
+eval_i8_dot_su_ref(a: [int], b: [int]) -> #ok(int) | #err(QuantLowerError) {
+  if a.len != b.len { #err(#executionMismatch("i8/u8 dot input length mismatch")) } else {
+    sum = loop i {
+      initial .acc = 0;
+      while i < a.len;
+      acc' = acc + (a[i] else #outOfBounds -> 0) * u8_wrap(b[i] else #outOfBounds -> 0);
+    }.acc;
+    #ok(sum)
+  }
+}
+
+/// Bit-exact scalar reference oracle for unsigned `u8` x unsigned `u8` wide dot product.
+eval_i8_dot_uu_ref(a: [int], b: [int]) -> #ok(int) | #err(QuantLowerError) {
+  if a.len != b.len { #err(#executionMismatch("u8/u8 dot input length mismatch")) } else {
+    sum = loop i {
+      initial .acc = 0;
+      while i < a.len;
+      acc' = acc + u8_wrap(a[i] else #outOfBounds -> 0) * u8_wrap(b[i] else #outOfBounds -> 0);
+    }.acc;
+    #ok(sum)
+  }
+}
+
+/// Exact floor arithmetic right shift `floor(x / 2^s)` for signed arbitrary-precision `int`.
+local floor_shr_signed(x: int, s: int) -> int {
+  if s <= 0 { x } else {
+    d = shl(1, s);
+    q = x div d else #divByZero -> 0;
+    r = x - q * d;
+    if r < 0 then q - 1 else q
+  }
+}
+
+/// Exact unbiased ties-to-even arithmetic right shift for 32-bit widening products (`0 <= shift <= 15`).
+round_shift_ties_to_even_i32(acc: int, shift: int) -> int {
+  if shift <= 0 { i32_wrap(acc) } else {
+    s = if shift >= 31 then 31 else shift;
+    bias = shl(1, s - 1) - 1;
+    q_lsb = bitAnd(floor_shr_signed(acc, s), 1);
+    i32_wrap(floor_shr_signed(acc + bias + q_lsb, s))
+  }
+}
+
+/// Exact unbiased ties-to-even arithmetic right shift for 64-bit widening products (`0 <= shift <= 31`).
+round_shift_ties_to_even_i64(acc: int, shift: int) -> int {
+  if shift <= 0 { i64_wrap(acc) } else {
+    s = if shift >= 63 then 63 else shift;
+    bias64 = shl(1, s - 1) - 1;
+    q_lsb = bitAnd(floor_shr_signed(acc, s), 1);
+    i64_wrap(floor_shr_signed(acc + bias64 + q_lsb, s))
+  }
+}
+
+/// Bit-exact scalar reference oracle for 16-bit `Fixed(m, n)` (`m + n == 16`) add/sub/mul.
+eval_fixed_i16_ref(
+  fmt: FixedFormat,
+  op: FixedBinOp,
+  overflow: FixedOverflowMode,
+  a: [int],
+  b: [int],
+  out: [int],
+) -> #ok([int]) | #err(QuantLowerError) {
+  match fixed_format_validate(fmt) {
+    #err(e) -> #err(e),
+    #ok -> if fixed_format_storage(fmt) != #i16 {
+      #err(#executionMismatch("eval_fixed_i16_ref requires 16-bit FixedFormat"))
+    } else if a.len != b.len || a.len != out.len {
+      #err(#executionMismatch("Fixed i16 slice length mismatch"))
+    } else {
+      res = loop i {
+        initial .buf = out;
+        while i < a.len;
+        va = i16_wrap(a[i] else #outOfBounds -> 0);
+        vb = i16_wrap(b[i] else #outOfBounds -> 0);
+        wide = match op {
+          #add -> va + vb,
+          #sub -> va - vb,
+          #mul -> round_shift_ties_to_even_i32(va * vb, fmt.frac_bits),
+        };
+        narrow = match overflow {
+          #wrappingExact -> i16_wrap(wide),
+          #saturating -> if wide < i16_min() then i16_min() else if wide > i16_max() then i16_max() else wide,
+        };
+        buf' = set_int(buf, i, narrow);
+      }.buf;
+      #ok(res)
+    },
+  }
+}
+
+/// Bit-exact scalar reference oracle for 32-bit `Fixed(m, n)` (`m + n == 32`) add/sub/mul.
+eval_fixed_i32_ref(
+  fmt: FixedFormat,
+  op: FixedBinOp,
+  overflow: FixedOverflowMode,
+  a: [int],
+  b: [int],
+  out: [int],
+) -> #ok([int]) | #err(QuantLowerError) {
+  match fixed_format_validate(fmt) {
+    #err(e) -> #err(e),
+    #ok -> if fixed_format_storage(fmt) != #i32 {
+      #err(#executionMismatch("eval_fixed_i32_ref requires 32-bit FixedFormat"))
+    } else if a.len != b.len || a.len != out.len {
+      #err(#executionMismatch("Fixed i32 slice length mismatch"))
+    } else {
+      res = loop i {
+        initial .buf = out;
+        while i < a.len;
+        va = i32_wrap(a[i] else #outOfBounds -> 0);
+        vb = i32_wrap(b[i] else #outOfBounds -> 0);
+        wide = match op {
+          #add -> va + vb,
+          #sub -> va - vb,
+          #mul -> round_shift_ties_to_even_i64(va * vb, fmt.frac_bits),
+        };
+        narrow = match overflow {
+          #wrappingExact -> i32_wrap(wide),
+          #saturating -> if wide < i32_min() then i32_min() else if wide > i32_max() then i32_max() else wide,
+        };
+        buf' = set_int(buf, i, narrow);
+      }.buf;
+      #ok(res)
+    },
+  }
+}

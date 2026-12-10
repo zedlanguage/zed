@@ -1,0 +1,305 @@
+//! Linear `O(n)` top-level `zedc` CLI parser assembling global flags and all subcommands.
+//!
+//! Mirrors: crates/zedc/src/lib.rs (`Cli::try_parse_from` with `normalize_top_level_format_args`).
+
+import zedc.commands.{default_stack_limit, normalize_top_level_format_args};
+
+import zedc.core.text.{parse_uint_dec};
+
+import zedc.gpu_commands.{DeviceArgs, DeviceKind, device_kind_parse};
+
+import zedc.info_and_test.{TestArgs};
+
+import zedc.zedc_lib_parse_agent.{parse_agent_subcommand};
+
+import zedc.zedc_lib_parse_core.{parse_build_cmd, parse_check_cmd, parse_run_cmd};
+
+import zedc.zedc_lib_parse_inspect.{parse_inspect_subcommand};
+
+import zedc.zedc_lib_parse_tools.{cli_need_val, parse_tooling_subcommand};
+
+import zedc.zedc_lib_types.{Cli, Command, FmtCliArgs, PinCliArgs, ReplayCliArgs, lookup_subcommand_kind};
+
+/// Parses `zedc test` flags in `O(n)` time.
+local parse_test_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .file: Utf8String | #none = #none;
+    initial .sl = default_stack_limit();
+    initial .only: Utf8String | #none = #none;
+    initial .skip: Utf8String | #none = #none;
+    initial .rep_only = false;
+    initial .mut_flag = false;
+    initial .json = false;
+    initial .dot = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--replay-only" {
+      rep_only' = true;
+      i' = i + 1;
+    } else if tok == "--mutate" {
+      mut_flag' = true;
+      i' = i + 1;
+    } else if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if tok == "--dot-assign" {
+      dot' = true;
+      i' = i + 1;
+    } else if tok == "--no-cache" {
+      i' = i + 1;
+    } else if tok == "--cache-dir" || tok == "--seed" || tok == "--trials" {
+      i' = i + 2;
+    } else if tok == "--only" || tok == "--skip" || tok == "--stack-limit" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> {
+          if tok == "--only" {
+            only' = v;
+            i' = i + 2;
+          } else if tok == "--skip" {
+            skip' = v;
+            i' = i + 2;
+          } else {
+            match parse_uint_dec(v) {
+              #none -> {
+                err' = "invalid `--stack-limit`";
+              },
+              n -> {
+                sl' = n;
+                i' = i + 2;
+              },
+            };
+          };
+        },
+      };
+    } else {
+      file' = tok;
+      i' = i + 1;
+    };
+  };
+  match st.err {
+    #none -> match st.file {
+      #none -> #err("`zedc test` requires `<FILE>`"),
+      f -> {
+        ta = TestArgs(
+          file: f,
+          stack_limit: st.sl,
+          only: st.only,
+          skip: st.skip,
+          replay_only: st.rep_only,
+          mutate: st.mut_flag,
+          json: st.json,
+          dot_assign: st.dot,
+        );
+        #ok(#testCmd(ta))
+      },
+    },
+    e -> #err(e),
+  }
+}
+
+/// Parses `pin`, `fmt`, and `replay` subcommands.
+local parse_simple_cmd(name: Utf8String, args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .p1: Utf8String | #none = #none;
+    initial .p2: Utf8String | #none = #none;
+    initial .chk = false;
+    initial .repin = false;
+    initial .sl = default_stack_limit();
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--check" {
+      chk' = true;
+      i' = i + 1;
+    } else if tok == "--repin" {
+      repin' = true;
+      i' = i + 1;
+    } else if tok == "--stack-limit" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> match parse_uint_dec(v) {
+          #none -> {
+            err' = "invalid `--stack-limit`";
+          },
+          n -> {
+            sl' = n;
+            i' = i + 2;
+          },
+        },
+      };
+    } else {
+      match p1 {
+        #none -> {
+          p1' = tok;
+        },
+        _ -> {
+          p2' = tok;
+        },
+      };
+      i' = i + 1;
+    };
+  };
+  match st.err {
+    #none -> if name == "pin" {
+      match st.p1 {
+        #none -> #err("`zedc pin` requires `<PATH>`"),
+        p -> #ok(#pin(PinCliArgs(path: p, check: st.chk, repin: st.repin))),
+      }
+    } else if name == "fmt" {
+      match st.p1 {
+        #none -> #err("`zedc fmt` requires `<FILE>`"),
+        f -> #ok(#fmt(FmtCliArgs(file: f, check: st.chk))),
+      }
+    } else {
+      match st.p1 {
+        #none -> #err("`zedc replay` requires `<FILE> <LOG>`"),
+        f -> match st.p2 {
+          #none -> #err("`zedc replay` requires `<LOG>`"),
+          lg -> #ok(#replay(ReplayCliArgs(file: f, log: lg, stack_limit: st.sl))),
+        },
+      }
+    },
+    e -> #err(e),
+  }
+}
+
+/// Dispatches a recognized subcommand [name] and its argument slice [rest].
+local dispatch_subcommand_parse(
+  name: Utf8String,
+  rest: [Utf8String],
+  g_target: Utf8String | #none,
+  g_backend: Utf8String | #none,
+  g_nan: bool,
+) -> #ok(Command) | #err(Utf8String) = match lookup_subcommand_kind(name) {
+  #none -> #err("unknown subcommand `" ++ name ++ "`"),
+  #cmdRun -> parse_run_cmd(rest, g_nan),
+  #cmdBuild -> parse_build_cmd(rest, g_target, g_backend),
+  #cmdCheck -> parse_check_cmd(rest),
+  #cmdPin -> parse_simple_cmd("pin", rest),
+  #cmdFmt -> parse_simple_cmd("fmt", rest),
+  #cmdTest -> parse_test_cmd(rest),
+  #cmdReplay -> parse_simple_cmd("replay", rest),
+  #cmdSkills -> parse_agent_subcommand(name, rest),
+  #cmdView -> parse_agent_subcommand(name, rest),
+  #cmdQuery -> parse_agent_subcommand(name, rest),
+  #cmdEdit -> parse_agent_subcommand(name, rest),
+  #cmdDev -> parse_agent_subcommand(name, rest),
+  #cmdMem -> parse_inspect_subcommand(name, rest),
+  #cmdSize -> parse_inspect_subcommand(name, rest),
+  #cmdTargets -> parse_inspect_subcommand(name, rest),
+  #cmdExplain -> parse_inspect_subcommand(name, rest),
+  #cmdInspect -> parse_inspect_subcommand(name, rest),
+  #cmdRewrite -> parse_inspect_subcommand(name, rest),
+  #cmdRepl -> #err("`repl` is dispatched via `repl.cli`"),
+  _ -> match parse_tooling_subcommand(name, rest) { #err(e) -> #err(e), #ok(tc) -> #ok(#tooling(tc)) },
+};
+
+/// Global pre-subcommand CLI scan state.
+local struct GlobalScan {
+  target: Utf8String | #none,
+  backend: Utf8String | #none,
+  gpu_be: DeviceKind | #none,
+  nan: bool,
+  wasi: bool,
+  standalone: bool,
+  sub: Utf8String | #none,
+  sub_rest: [Utf8String],
+}
+
+/// Applies one token at [i] to [g] during global `zedc` scanning.
+local step_global_tok(g: GlobalScan, argv: [Utf8String], i: int) -> #ok((GlobalScan, int))
+  | #err(Utf8String) {
+  tok = argv[i] else #outOfBounds -> "";
+  match g.sub {
+    #none -> if tok == "--target" || tok == "--backend" || tok == "--gpu-backend" {
+      match cli_need_val(argv, i + 1, tok) {
+        #err(e) -> #err(e),
+        #ok(v) -> if tok == "--target" { #ok((g with { target = v }, i + 2)) } else if tok == "--backend" {
+          #ok((g with { backend = v }, i + 2))
+        } else {
+          match device_kind_parse(v) {
+            #none -> #err("invalid `--gpu-backend` `" ++ v ++ "`"),
+            dk -> #ok((g with { gpu_be = dk }, i + 2)),
+          }
+        },
+      }
+    } else if tok == "--debug-nan-origin" { #ok((g with { nan = true }, i + 1)) } else if tok == "--wasi" {
+      #ok((g with { wasi = true }, i + 1))
+    } else if tok == "--standalone" { #ok((g with { standalone = true }, i + 1)) } else {
+      #ok((g with { sub = tok }, i + 1))
+    },
+    _ -> #ok((g with { sub_rest = g.sub_rest.push(tok) }, i + 1)),
+  }
+}
+
+/// Parses a complete `argv` array (including `argv[0]`) into a [Cli] value in `O(|argv|)` time.
+///
+/// Mirrors `Cli::try_parse_from(normalize_top_level_format_args(argv))`.
+///
+/// ## Params
+/// - [raw_argv]: Full argument vector (`["zedc", ...]`).
+///
+/// ## Returns
+/// `#ok(Cli)` or `#err(reason)`.
+parse_cli_args(raw_argv: [Utf8String]) -> #ok(Cli) | #err(Utf8String) {
+  argv = normalize_top_level_format_args(raw_argv);
+  if argv.len < 2 { #err("missing subcommand (try `zedc --help`)") } else {
+    init = GlobalScan(
+      target: #none,
+      backend: #none,
+      gpu_be: #none,
+      nan: false,
+      wasi: false,
+      standalone: false,
+      sub: #none,
+      sub_rest: [],
+    );
+    st = loop {
+      initial i = 1;
+      initial .cur = init;
+      initial .err: Utf8String | #none = #none;
+      while i < argv.len && match err { #none -> true, _ -> false };
+      match step_global_tok(cur, argv, i) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(pair) -> {
+          (c2, i2) = pair;
+          cur' = c2;
+          i' = i2;
+        },
+      };
+    };
+    g = st.cur;
+    if g.wasi && g.standalone {
+      #err("conflicting flags: `--wasi` cannot be combined with `--standalone`")
+    } else {
+      match st.err {
+        #none -> match g.sub {
+          #none -> #err("missing subcommand"),
+          name -> match dispatch_subcommand_parse(name, g.sub_rest, g.target, g.backend, g.nan) {
+            #err(e) -> #err(e),
+            #ok(cmd) -> #ok(
+              Cli(
+                target: g.target,
+                device: DeviceArgs(backend: g.backend, gpu_backend: g.gpu_be, debug_nan_origin: g.nan),
+                wasi: g.wasi,
+                standalone: g.standalone,
+                command: cmd,
+              ),
+            ),
+          },
+        },
+        e -> #err(e),
+      }
+    }
+  }
+}

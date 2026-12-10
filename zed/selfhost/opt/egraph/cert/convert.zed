@@ -1,0 +1,498 @@
+//! Term-arena hashconsing and operator, safety, rule, and pattern conversion for certificates.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/convert.rs (`CertTermBuilder`, `materialize_raw_node`,
+//! `raw_enode_to_cert`, `*_to_cert`, `rule_to_verified_custom`, `epat_to_cert_pat`) and
+//! `crates/zed-opt/src/egraph/cert.rs` (`rules_to_verified_custom`). Invariants: the term arena is hashconsed
+//! and post-ordered (`child < parent`), failing with `LimitExceeded` past `max_terms`; materialization is
+//! strictly iterative. Complexity: $O(1)$ amortized per interned term, $O(n)$ to materialize or convert $n$
+//! nodes.
+
+import ds.id.{fill_ints, set_int};
+
+import opt.egraph.analysis.{EClassData, eclass_data_empty};
+
+import opt.egraph.cert.policy.{cert_guard_of_tag, cert_safety_of_tag};
+
+import opt.egraph.cert.term.{
+  cert_ac_op,
+  cert_bin_op,
+  cert_unary_op,
+  cn_ac_multi,
+  cn_binary,
+  cn_const_bool,
+  cn_const_f32,
+  cn_const_f64,
+  cn_const_int,
+  cn_const_rat,
+  cn_ct_select,
+  cn_empty,
+  cn_eq,
+  cn_hash_key,
+  cn_op,
+  cn_unary,
+  cn_var,
+};
+
+import opt.egraph.cert.types.{
+  CertEmitError,
+  ce_err_egraph,
+  ce_err_is_ok,
+  ce_err_limit_exceeded,
+  ce_err_ok,
+  cert_flags_from_law_set,
+};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.core_ops.{eg_raw_node};
+
+import opt.egraph.node.{ENode};
+
+import opt.egraph.node_limits.{eg_err_is_ok};
+
+import opt.egraph.pat.{EPat, EPatNode, epat_node_empty};
+
+import opt.egraph.rules.{EGraphRewriteRule, ProofLawSet, rule_empty};
+
+import verify.egraph_verify.policy.{
+  CertPat,
+  CertPatNode,
+  PatAc,
+  PatBinary,
+  PatCtSelect,
+  PatOp,
+  PatUnary,
+  VerifiedCustomRule,
+};
+
+import verify.egraph_verify.term.{CertNode};
+
+import zir.arr.{OptInt, get_int};
+
+// --- Hashconsed Term Builder (`CertTermBuilder`) ---
+
+/// Hashconsed post-ordered builder for `EGraphCert.terms`.
+///
+/// ## Fields
+/// - [terms]: interned `CertNode` arena; index `i` is `CertTermId(i)`.
+/// - [slots]: open-addressed power-of-two table holding `tid + 1` (`0` marks an empty slot).
+/// - [max_terms]: maximum arena length before interning fails closed.
+struct CertTermBuilder { terms: [CertNode], slots: [int], max_terms: int }
+
+/// Creates an empty [CertTermBuilder] with term cap [max_terms].
+///
+/// ## Params
+/// - [max_terms]: maximum number of distinct interned terms.
+///
+/// ## Returns
+/// Empty builder with a 16-slot table.
+ctb_new(max_terms: int) -> CertTermBuilder = CertTermBuilder(terms: [], slots: fill_ints(16, 0), max_terms:);
+
+/// Returns the interned term arena of [b] (`terms()` / `into_terms()`).
+///
+/// ## Params
+/// - [b]: builder to read.
+///
+/// ## Returns
+/// Post-ordered `CertNode` arena.
+ctb_terms(b: CertTermBuilder) -> [CertNode] = b.terms;
+
+/// Finds the slot index holding a term equal to [node], or the first empty slot on its probe chain.
+///
+/// ## Params
+/// - [terms]: interned arena.
+/// - [slots]: open-addressed table over [terms].
+/// - [node]: probe key.
+///
+/// ## Returns
+/// Slot index; `slots[idx] == 0` means [node] is absent.
+local ctb_probe(terms: [CertNode], slots: [int], node: CertNode) -> int {
+  mask = slots.len - 1;
+  // Linear probing from the masked structural hash until a hit or an empty slot.
+  loop {
+    initial .idx = bitAnd(cn_hash_key(node), mask);
+    initial done = false;
+    while !done;
+    occ = get_int(slots, idx, 0);
+    if occ == 0 {
+      done' = true;
+    } else if cn_eq(terms[occ - 1] else #outOfBounds -> cn_empty(), node) {
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  }.idx
+}
+
+/// Rebuilds a slot table of capacity [cap] over every term of [terms].
+///
+/// ## Params
+/// - [terms]: interned arena (already duplicate-free).
+/// - [cap]: new power-of-two capacity.
+///
+/// ## Returns
+/// Fresh slot table.
+local ctb_rehash(terms: [CertNode], cap: int) -> [int] {
+  // Reinsert each term id in arena order.
+  loop i {
+    initial .slots = fill_ints(cap, 0);
+    while i < terms.len;
+    node = terms[i] else #outOfBounds -> cn_empty();
+    slots' = set_int(slots, ctb_probe(terms, slots, node), i + 1);
+  }.slots
+}
+
+/// Interns [node] into [b], returning its existing or fresh `CertTermId`.
+///
+/// ## Params
+/// - [b]: builder (consumed uniquely).
+/// - [node]: term whose children are already interned.
+///
+/// ## Returns
+/// Tuple `(builder, tid, err)`.
+///
+/// ## Fails
+/// `LimitExceeded { field: "terms", count: len + 1, limit: max_terms }` when a fresh term would exceed the
+/// cap; `tid` is then `0`.
+ctb_intern(b: CertTermBuilder, node: CertNode) -> (CertTermBuilder, int, CertEmitError) {
+  slot = ctb_probe(b.terms, b.slots, node);
+  hit = get_int(b.slots, slot, 0);
+  if hit > 0 { (b, hit - 1, ce_err_ok()) } else if b.terms.len >= b.max_terms {
+    (b, 0, ce_err_limit_exceeded("terms", b.terms.len + 1, b.max_terms))
+  } else {
+    tid = b.terms.len;
+    terms = b.terms.push(node);
+    // Keep the load factor below one half so probe chains stay short.
+    slots = if terms.len * 2 >= b.slots.len { ctb_rehash(terms, b.slots.len * 2) } else {
+      set_int(b.slots, slot, tid + 1)
+    };
+    (CertTermBuilder(terms:, slots:, max_terms: b.max_terms), tid, ce_err_ok())
+  }
+}
+
+// --- Raw E-Node Materialization ---
+
+/// Returns the cached term id of the representative raw node of e-class [c].
+///
+/// ## Params
+/// - [classes]: e-class table.
+/// - [cache]: per-raw-node term cache (`-1` when absent).
+/// - [c]: child `EClassId`.
+///
+/// ## Returns
+/// Cached `CertTermId`, or `-1` when the representative is not yet materialized.
+local rep_term(classes: [EClassData], cache: [int], c: int) -> int {
+  cls = classes[c] else #outOfBounds -> eclass_data_empty();
+  get_int(cache, cls.rep_node, -1)
+}
+
+/// Converts immutable raw e-node [raw] into a `CertNode` using cached child term ids.
+///
+/// ## Params
+/// - [raw]: insertion-time `ENode`.
+/// - [classes]: e-class table used to resolve each child's representative raw node.
+/// - [cache]: per-raw-node term cache; a missing child maps to `CertTermId(0)` as in Rust.
+///
+/// ## Returns
+/// Equivalent `CertNode` (`cn_empty()` for the impossible tag `0`).
+raw_enode_to_cert(raw: ENode, classes: [EClassData], cache: [int]) -> CertNode {
+  // Resolve every child class to its materialized term id.
+  tids = loop i {
+    initial .out: [int] = [];
+    while i < raw.children.len;
+    t = rep_term(classes, cache, get_int(raw.children, i, 0));
+    out' = out.push(if t >= 0 then t else 0);
+  }.out;
+  cert_node_with_children(raw, tids)
+}
+
+/// Converts raw e-node [raw] into a `CertNode` whose children are the explicit term ids [tids]
+/// (`rebuild_cert_node_with_children`).
+///
+/// ## Params
+/// - [raw]: insertion-time `ENode` supplying the head (tag, operator, constant payload).
+/// - [tids]: child `CertTermId`s in raw child order; a missing entry maps to `CertTermId(0)`.
+///
+/// ## Returns
+/// Equivalent `CertNode` (`cn_empty()` for the impossible tag `0`).
+cert_node_with_children(raw: ENode, tids: [int]) -> CertNode {
+  t0 = get_int(tids, 0, 0);
+  t1 = get_int(tids, 1, 0);
+  if raw.tag == 1 { cn_const_int(raw.i_val) } else if raw.tag == 2 { cn_const_rat(raw.r_val) } else if raw.tag
+    == 3 { cn_const_f64(raw.i_val) } else if raw.tag == 4 { cn_const_f32(raw.i_val) } else if raw.tag == 5 {
+    cn_const_bool(raw.b_val)
+  } else if raw.tag == 6 { cn_var(raw.op) } else if raw.tag == 7 {
+    cn_unary(unary_to_cert(raw.op), t0)
+  } else if raw.tag == 8 { cn_binary(bin_to_cert(raw.op), t0, t1) } else if raw.tag == 9 {
+    cn_ac_multi(ac_to_cert(raw.op), tids)
+  } else if raw.tag == 10 { cn_ct_select(t0, t1, get_int(tids, 2, 0)) } else if raw.tag == 11 {
+    cn_op(raw.op, tids)
+  } else { cn_empty() }
+}
+
+/// Pushes `2 * rep` for every child representative of [raw] whose term is not yet cached.
+///
+/// ## Params
+/// - [classes]: e-class table.
+/// - [cache]: per-raw-node term cache.
+/// - [raw]: parent raw node.
+/// - [st]: DFS stack of `2 * nid + ready` entries.
+///
+/// ## Returns
+/// Stack with missing children pushed in reverse order, so the first child is popped first.
+local push_missing_children(classes: [EClassData], cache: [int], raw: ENode, st: [int]) -> [int] {
+  // Collect missing child representatives in child order.
+  missing = loop i {
+    initial .out: [int] = [];
+    while i < raw.children.len;
+    c = get_int(raw.children, i, 0);
+    if rep_term(classes, cache, c) < 0 {
+      cls = classes[c] else #outOfBounds -> eclass_data_empty();
+      out' = out.push(cls.rep_node);
+    };
+  }.out;
+  // Push in reverse so DFS visits children left to right.
+  loop j {
+    initial .out = st;
+    while j < missing.len;
+    out' = out.push(2 * get_int(missing, missing.len - 1 - j, 0));
+  }.out
+}
+
+/// Strictly iterative post-order materialization of raw e-node [root] into [builder].
+///
+/// Memoizes in [cache]; relies on `classes[c].rep_node < nid` for every child class `c`.
+///
+/// ## Params
+/// - [eg]: clean read-only `EGraph`.
+/// - [builder]: term builder (consumed uniquely).
+/// - [cache]: per-raw-node term cache (`-1` when absent; consumed uniquely).
+/// - [root]: raw `ENodeId` to materialize.
+///
+/// ## Returns
+/// Tuple `(builder, cache, tid, err)`; `tid` is `0` on error.
+///
+/// ## Fails
+/// `EGraph(InvalidNode)` for an out-of-range node id, or `LimitExceeded` from [ctb_intern].
+materialize_raw_node(eg: EGraph, builder: CertTermBuilder, cache: [int], root: int) -> (
+  CertTermBuilder,
+  [int],
+  int,
+  CertEmitError,
+) {
+  hit = get_int(cache, root, -1);
+  if hit >= 0 { (builder, cache, hit, ce_err_ok()) } else {
+    // Stack entries encode `2 * nid + ready`.
+    res = loop {
+      initial .b = builder;
+      initial .c = cache;
+      initial .err = ce_err_ok();
+      initial st: [int] = [2 * root];
+      while st.len > 0 && ce_err_is_ok(err);
+      top = get_int(st, st.len - 1, 0);
+      rest = st.slice(0, st.len - 1);
+      nid = shr(top, 1);
+      (raw, rerr) = eg_raw_node(eg, nid);
+      if get_int(c, nid, -1) >= 0 {
+        st' = rest;
+      } else if !eg_err_is_ok(rerr) {
+        err' = ce_err_egraph(rerr);
+        st' = rest;
+      } else if bitAnd(top, 1) == 0 {
+        st' = push_missing_children(eg.classes, c, raw, rest.push(top + 1));
+      } else {
+        (b2, tid, ierr) = ctb_intern(b, raw_enode_to_cert(raw, eg.classes, c));
+        b' = b2;
+        err' = ierr;
+        c' = if ce_err_is_ok(ierr) then set_int(c, nid, tid) else c;
+        st' = rest;
+      };
+    };
+    tid = if ce_err_is_ok(res.err) then get_int(res.c, root, 0) else 0;
+    (res.b, res.c, if tid >= 0 then tid else 0, res.err)
+  }
+}
+
+// --- Operator, Safety, Guard, and Law-Flag Mappings ---
+
+/// Maps an `EUnaryOp` tag to its `CertUnaryOp` tag (`Neg=1` .. `Wipe=9`, identical numbering).
+///
+/// ## Params
+/// - [op]: `EUnaryOp` tag.
+///
+/// ## Returns
+/// `CertUnaryOp` tag.
+unary_to_cert(op: int) -> int = op;
+
+/// Maps an `EBinOp` tag to its `CertBinOp` tag (`Sub=1` .. `Ge=12`, identical numbering).
+///
+/// ## Params
+/// - [op]: `EBinOp` tag.
+///
+/// ## Returns
+/// `CertBinOp` tag.
+bin_to_cert(op: int) -> int = op;
+
+/// Maps an `EAcOp` tag to its `CertAcOp` tag (`Add=1` .. `SetInter=11`, identical numbering).
+///
+/// ## Params
+/// - [op]: `EAcOp` tag.
+///
+/// ## Returns
+/// `CertAcOp` tag.
+ac_to_cert(op: int) -> int = op;
+
+/// Maps a `RewriteSafety` tag to its `CertRewriteSafety` tag (`0..=2`, identical numbering).
+///
+/// ## Params
+/// - [s]: `RewriteSafety` tag.
+///
+/// ## Returns
+/// `CertRewriteSafety` tag.
+safety_to_cert(s: int) -> int = s;
+
+/// Maps a `RuleGuard` tag to its `CertRuleGuard` tag (`0..=3`, identical numbering).
+///
+/// ## Params
+/// - [g]: `RuleGuard` tag.
+///
+/// ## Returns
+/// `CertRuleGuard` tag.
+guard_to_cert(g: int) -> int = g;
+
+/// Maps one `ProofLawFlag` bit to its `CertLawFlags` bit (`1, 2, 4, 8`, identical values).
+///
+/// ## Params
+/// - [flag]: `ProofLawFlag` bit.
+///
+/// ## Returns
+/// `CertLawFlags` bit.
+proof_flag_to_cert_bit(flag: int) -> int = flag;
+
+/// Maps a `ProofLawSet` to a `CertLawFlags` bitmask (`flags_to_cert`).
+///
+/// ## Params
+/// - [laws]: active `ProofLawSet`.
+///
+/// ## Returns
+/// `CertLawFlags` bitmask; shares its body with `cert_flags_from_law_set` in `cert.types`.
+flags_to_cert(laws: ProofLawSet) -> int = cert_flags_from_law_set(laws);
+
+// --- Custom Rule and Pattern Conversion ---
+
+/// Converts a custom `EGraphRewriteRule` into a live `VerifiedCustomRule` for `VerifyPolicy`.
+///
+/// ## Params
+/// - [rule]: optimizer rewrite rule.
+///
+/// ## Returns
+/// Live policy-level rule with post-ordered patterns and mapped safety, guard, and flag bit.
+rule_to_verified_custom(rule: EGraphRewriteRule) -> VerifiedCustomRule {
+  req_flag: OptInt = if rule.has_proof_flag then #some(proof_flag_to_cert_bit(rule.proof_flag)) else #none;
+  VerifiedCustomRule(
+    rule_id: rule.id,
+    lhs: epat_to_cert_pat(rule.lhs),
+    rhs: epat_to_cert_pat(rule.rhs),
+    safety: cert_safety_of_tag(safety_to_cert(rule.safety)),
+    guard: cert_guard_of_tag(guard_to_cert(rule.guard)),
+    required_flag_bit: req_flag,
+  )
+}
+
+/// Converts every rule of [rules] with [rule_to_verified_custom], preserving order.
+///
+/// ## Params
+/// - [rules]: optimizer rewrite rules.
+///
+/// ## Returns
+/// Parallel `VerifiedCustomRule` array.
+rules_to_verified_custom(rules: [EGraphRewriteRule]) -> [VerifiedCustomRule] {
+  // Map each rule in input order.
+  loop i {
+    initial .out: [VerifiedCustomRule] = [];
+    while i < rules.len;
+    r = rules[i] else #outOfBounds -> rule_empty();
+    out' = out.push(rule_to_verified_custom(r));
+  }.out
+}
+
+/// Converts one pattern node, remapping child indices through [remap].
+///
+/// ## Params
+/// - [node]: source `EPatNode`.
+/// - [remap]: old-index to new-index table (`-1` when unvisited).
+///
+/// ## Returns
+/// Equivalent live `CertPatNode`.
+local convert_pat_node(node: EPatNode, remap: [int]) -> CertPatNode {
+  kids = loop i {
+    initial .out: [int] = [];
+    while i < node.children.len;
+    out' = out.push(get_int(remap, get_int(node.children, i, 0), -1));
+  }.out;
+  k0 = get_int(kids, 0, -1);
+  k1 = get_int(kids, 1, -1);
+  if node.tag == 1 { #cpVar(node.op) } else if node.tag == 2 { #cpConstInt(node.i_val) } else if node.tag
+    == 3 { #cpConstRat(node.r_val) } else if node.tag == 4 { #cpConstF64(node.i_val) } else if node.tag == 5 {
+    #cpConstF32(node.i_val)
+  } else if node.tag == 6 { #cpConstBool(node.b_val) } else if node.tag == 7 {
+    #cpUnary(PatUnary(op: cert_unary_op(node.op), arg: k0))
+  } else if node.tag == 8 {
+    #cpBinary(PatBinary(op: cert_bin_op(node.op), lhs: k0, rhs: k1))
+  } else if node.tag == 9 { #cpAcMulti(PatAc(op: cert_ac_op(node.op), args: kids)) } else if node.tag == 10 {
+    #cpCtSelect(PatCtSelect(cond: k0, then_val: k1, else_val: get_int(kids, 2, -1)))
+  } else { #cpOp(PatOp(tag: node.op, args: kids)) }
+}
+
+/// Pushes every unvisited child index of [node] onto [st] in reverse order.
+///
+/// ## Params
+/// - [node]: parent pattern node.
+/// - [remap]: visited table (`-1` when unvisited).
+/// - [st]: DFS stack of `2 * idx + ready` entries.
+///
+/// ## Returns
+/// Updated stack.
+local push_pat_children(node: EPatNode, remap: [int], st: [int]) -> [int] {
+  // Reverse order keeps a left-to-right post-order.
+  loop j {
+    initial .out = st;
+    while j < node.children.len;
+    c = get_int(node.children, node.children.len - 1 - j, 0);
+    if get_int(remap, c, 0) == -1 {
+      out' = out.push(2 * c);
+    };
+  }.out
+}
+
+/// Converts an acyclic `EPat` into a post-ordered `CertPat` strictly iteratively.
+///
+/// ## Params
+/// - [pat]: validated acyclic pattern with in-range child indices.
+///
+/// ## Returns
+/// Post-ordered `CertPat` whose root is the remapped pattern root.
+epat_to_cert_pat(pat: EPat) -> CertPat {
+  n = pat.nodes.len;
+  res = loop {
+    initial .remap = fill_ints(n, -1);
+    initial .out: [CertPatNode] = [];
+    initial st: [int] = [2 * pat.root];
+    while st.len > 0;
+    top = get_int(st, st.len - 1, 0);
+    rest = st.slice(0, st.len - 1);
+    idx = shr(top, 1);
+    node = pat.nodes[idx] else #outOfBounds -> epat_node_empty();
+    // Out-of-range indices cannot occur for builder-validated patterns; drop them.
+    if idx >= n || get_int(remap, idx, 0) != -1 {
+      st' = rest;
+    } else if bitAnd(top, 1) == 0 {
+      st' = push_pat_children(node, remap, rest.push(top + 1));
+    } else {
+      remap' = set_int(remap, idx, out.len);
+      out' = out.push(convert_pat_node(node, remap));
+      st' = rest;
+    };
+  };
+  CertPat(nodes: res.out, root: get_int(res.remap, pat.root, -1))
+}

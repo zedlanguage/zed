@@ -1,0 +1,114 @@
+//! Lightweight `O(V + E)` per-function optimization summary extraction (`A2`).
+//!
+//! Mirrors: crates/zed-codegen/src/opt_summary.rs
+
+import codegen.proof_fold.{OptStats, opt_stats_zero};
+
+import codegen.proof_fold_cfg.{push_child_regions_rev};
+
+import codegen.proof_opts.{ModuleOptPlan, analyze_module_opts, module_opt_node, module_opt_repr};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.ir.{Node, Region, ZirModule, zir_node_outputs};
+
+import zir.ir_ids.{RegionId};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_model.{ModuleRcPlan};
+
+/// Per-function optimization summary paired with its declaration span.
+struct FuncOptSummary { name: SymId, span: Span, stats: OptStats }
+
+/// Accumulates [OptStats] iteratively across the region subtree rooted at [root].
+collect_func_region_stats(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  root: RegionId,
+  tail_calls_lowered: int,
+) -> OptStats {
+  empty_r: [RegionId] = [];
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop {
+    initial stk: [RegionId] = [root];
+    initial .st = opt_stats_zero() with { tail_calls_lowered = tail_calls_lowered };
+    while stk.len > 0;
+    (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
+    if rid < 0 || rid >= zir.regions.len {
+      stk' = rest;
+    } else {
+      reg = zir.regions[rid] else #outOfBounds -> def_reg;
+      unb_p = loop i {
+        initial .c = 0;
+        while i < reg.params.len;
+        if module_opt_repr(opt, reg.params[i] else #outOfBounds -> -1) != #boxedWord {
+          c' = c + 1;
+        };
+      }.c;
+      ns = loop i {
+        initial .cur = st with { unboxed_scalars = st.unboxed_scalars + unb_p };
+        initial .s = rest;
+        while i < reg.nodes.len;
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        info = module_opt_node(opt, nid);
+        outs: [int] = match zir_node_outputs(zir, nid) { #none -> [], #some(xs) -> xs };
+        unb_o = loop j {
+          initial .c = 0;
+          while j < outs.len;
+          if module_opt_repr(opt, outs[j] else #outOfBounds -> -1) != #boxedWord {
+            c' = c + 1;
+          };
+        }.c;
+        reuse_inc = match info.reuse_from { #some(_) -> 1, #none -> 0 };
+        cf_inc = match info.const_fold { #some(_) -> 1, #none -> 0 };
+        br_inc = match info.static_gamma_branch { #some(_) -> 1, #none -> 0 };
+        cse_inc = match info.cse_alias { #some(_) -> 1, #none -> 0 };
+        cur' = cur with {
+          unboxed_scalars = cur.unboxed_scalars + unb_o,
+          reuse_sites = cur.reuse_sites + reuse_inc,
+          elided_bounds_checks = cur.elided_bounds_checks + (if info.elide_bounds then 1 else 0),
+          elided_div_zero_checks = cur.elided_div_zero_checks + (if info.elide_div_zero then 1 else 0),
+          elided_overflow_checks = cur.elided_overflow_checks + (if info.elide_overflow then 1 else 0),
+          const_folded = cur.const_folded + cf_inc,
+          eliminated_branches = cur.eliminated_branches + br_inc,
+          dce_eliminated = cur.dce_eliminated + (if info.is_dead then 1 else 0),
+          lvn_eliminated = cur.lvn_eliminated + cse_inc,
+        };
+        nd = zir.nodes[nid] else #outOfBounds -> def_nd;
+        s' = push_child_regions_rev(zir, nd.kind, s);
+      };
+      st' = ns.cur;
+      stk' = ns.s;
+    };
+  }.st
+}
+
+/// Computes module-wide and per-function optimization counters in pure `O(V + E)` time.
+summarize_func_opt_stats(zir: ZirModule, rc: ModuleRcPlan, enable_proof_opts: bool) -> (
+  OptStats,
+  [FuncOptSummary],
+) {
+  opt_plan = analyze_module_opts(zir, rc, enable_proof_opts);
+  funcs = loop fid {
+    initial .out: [FuncOptSummary] = [];
+    while fid < zir.funcs.len;
+    next_out = match zir.funcs[fid] {
+      #outOfBounds -> out,
+      fdef -> {
+        stats = collect_func_region_stats(zir, opt_plan, fdef.body, 0);
+        out.push(FuncOptSummary(name: fdef.name, span: fdef.span, stats:))
+      },
+    };
+    out' = next_out;
+  }.out;
+  (opt_plan.stats, funcs)
+}

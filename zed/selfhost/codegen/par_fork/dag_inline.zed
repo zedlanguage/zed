@@ -1,0 +1,81 @@
+//! Inline sequential lowering and Kahn topological ordering for `NodeKind::DagSchedule`.
+//!
+//! Mirrors: crates/zed-codegen/src/par_fork/dag_inline.rs
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.par_fork.{DagChunkEdge, DagChunkMeta, DagSchedulePlan};
+
+/// Computes deterministic Kahn topological order over `plan.chunks` in `O(V + E)`.
+dag_plan_topo_order(plan: DagSchedulePlan) -> [int] {
+  n = plan.chunks.len;
+  def_e = DagChunkEdge(from_chunk: 0, to_chunk: 0);
+  adj0 = loop i {
+    initial .out: [[int]] = [];
+    while i < n;
+    out' = out.push([]);
+  }.out;
+  empty_row: [int] = [];
+  empty_tbl: [[int]] = [];
+  g = loop i {
+    initial .adj = adj0;
+    initial .indeg = fill_ints(n, 0);
+    while i < plan.edges.len;
+    e = plan.edges[i] else #outOfBounds -> def_e;
+    u = e.from_chunk;
+    v = e.to_chunk;
+    if u >= 0 && u < n && v >= 0 && v < n {
+      row = adj[u] else #outOfBounds -> empty_row;
+      adj' = adj.set(u, row.push(v)) else #outOfBounds -> empty_tbl;
+      indeg' = set_int(indeg, v, (indeg[v] else #outOfBounds -> 0) + 1);
+    };
+  };
+  q0 = loop i {
+    initial .q: [int] = [];
+    while i < n;
+    if (g.indeg[i] else #outOfBounds -> 1) == 0 {
+      q' = q.push(i);
+    };
+  }.q;
+  loop {
+    initial q = q0;
+    initial head = 0;
+    initial indeg = g.indeg;
+    initial .topo: [int] = [];
+    while head < q.len;
+    u = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    topo' = topo.push(u);
+    nbrs = g.adj[u] else #outOfBounds -> empty_row;
+    ns = loop j {
+      initial .cur_q = q;
+      initial .cur_in = indeg;
+      while j < nbrs.len;
+      v = nbrs[j] else #outOfBounds -> 0;
+      nv = (cur_in[v] else #outOfBounds -> 1) - 1;
+      cur_in' = set_int(cur_in, v, nv);
+      if nv == 0 {
+        cur_q' = cur_q.push(v);
+      };
+    };
+    q' = ns.cur_q;
+    indeg' = ns.cur_in;
+  }.topo
+}
+
+/// Lowers `DagSchedule` sequentially inline in deterministic topological chunk order.
+emit_dag_inline(f: ClifFunc, plan: DagSchedulePlan) -> ClifFunc {
+  topo = dag_plan_topo_order(plan);
+  f0 = clif_emit(f, "  ; dag_inline chunks=" ++ int_str(plan.chunks.len));
+  loop i {
+    initial .cur = f0;
+    while i < topo.len;
+    ci = topo[i] else #outOfBounds -> 0;
+    reg_id = match plan.chunks[ci] { #outOfBounds -> 0, cm -> cm.region };
+    cur' = clif_emit(cur, "  ; eval_dag_chunk[" ++ int_str(ci) ++ "] r" ++ int_str(reg_id));
+  }.cur
+}

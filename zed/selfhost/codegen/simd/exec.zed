@@ -1,0 +1,270 @@
+//! Bounds-checked, variant-checked pure-Zed execution methods on `CompiledSimdKernel`.
+//!
+//! Mirrors: crates/zed-codegen/src/simd/exec.rs
+
+import codegen.simd.emit_simd.{CompiledSimdKernel};
+
+import codegen.simd.reference.{
+  eval_axpy_ref_f64,
+  eval_axpy_ref_i32,
+  eval_axpy_ref_i64,
+  eval_canonical_tree_reduce_ref_f64,
+  eval_canonical_tree_reduce_ref_i32,
+  eval_canonical_tree_reduce_ref_i64,
+  eval_map_affine_ref_f64,
+  eval_map_affine_ref_i32,
+  eval_map_affine_ref_i64,
+  eval_slp_ref_f64,
+  eval_slp_ref_i32,
+  eval_slp_ref_i64,
+  eval_stencil_1d_ref_f64,
+  eval_stencil_1d_ref_i32,
+  eval_stencil_1d_ref_i64,
+};
+
+import codegen.simd.types.{SimdElem, SimdLowerError, fast_div_params_eval_ref};
+
+import rt.word_atoms.{i64_max};
+
+/// Checks that two slice lengths agree and fit in signed 64-bit length bounds.
+///
+/// ## Params
+/// - [a]: First length.
+/// - [b]: Second length.
+/// - [reason]: Mismatch error reason.
+///
+/// ## Returns
+/// `#ok(a)` or `#err(#executionMismatch(reason))`.
+local check_eq_len(a: int, b: int, reason: Utf8String) -> #ok(int) | #err(SimdLowerError) {
+  if a != b { #err(#executionMismatch(reason)) } else if a > i64_max() {
+    #err(#executionMismatch("slice length exceeds i64::MAX"))
+  } else { #ok(a) }
+}
+
+/// Executes a `MapAffine` kernel on `[int]` (`#i64` or `#i32`).
+///
+/// ## Params
+/// - [k]: Compiled SIMD kernel.
+/// - [expected]: Expected integer [SimdElem].
+/// - [src]: Input slice.
+///
+/// ## Returns
+/// `#ok(output_slice)` or `#err(SimdLowerError)`.
+exec_map_affine_int(k: CompiledSimdKernel, expected: SimdElem, src: [int]) -> #ok([int])
+  | #err(SimdLowerError) = match k.plan.op {
+  #mapAffine(elem, scale_bits, bias_bits, _) -> if elem != expected {
+    #err(#executionMismatch("kernel element does not match MapAffine executor"))
+  } else if elem == #i64 { #ok(eval_map_affine_ref_i64(src, scale_bits, bias_bits)) } else if elem == #i32 {
+    #ok(eval_map_affine_ref_i32(src, scale_bits, bias_bits))
+  } else { #err(#executionMismatch("expected integer element carrier")) },
+  _ -> #err(#executionMismatch("kernel op is not MapAffine")),
+};
+
+/// Executes a `MapAffine` kernel on `[f64]` with explicit `scale` and `bias`.
+///
+/// ## Params
+/// - [k]: Compiled SIMD kernel.
+/// - [src]: Input `[f64]` slice.
+/// - [scale]: Multiplier.
+/// - [bias]: Offset.
+///
+/// ## Returns
+/// `#ok(output_slice)` or `#err(SimdLowerError)`.
+exec_map_affine_f64(k: CompiledSimdKernel, src: [f64], scale: f64, bias: f64) -> #ok([f64])
+  | #err(SimdLowerError) = match k.plan.op {
+  #mapAffine(#f64, _, _, _) -> #ok(eval_map_affine_ref_f64(src, scale, bias)),
+  _ -> #err(#executionMismatch("kernel op is not f64 MapAffine")),
+};
+
+/// Executes an `Axpy` kernel on `[f64]` (`a * x[i] + y[i]`).
+///
+/// ## Params
+/// - [k]: Compiled SIMD kernel.
+/// - [a]: Scalar multiplier.
+/// - [x]: Left vector.
+/// - [y]: Right vector.
+///
+/// ## Returns
+/// `#ok(output_slice)` or `#err(SimdLowerError)`.
+exec_axpy_f64(k: CompiledSimdKernel, a: f64, x: [f64], y: [f64]) -> #ok([f64])
+  | #err(SimdLowerError) = match k.plan.op {
+  #axpy(#f64, _) -> match check_eq_len(x.len, y.len, "x/y length mismatch") {
+    #err(e) -> #err(e),
+    #ok(_) -> #ok(eval_axpy_ref_f64(a, x, y)),
+  },
+  _ -> #err(#executionMismatch("kernel op is not f64 Axpy")),
+};
+
+/// Executes an `Axpy` kernel on `[int]` (`#i64` or `#i32`).
+///
+/// ## Params
+/// - [k]: Compiled SIMD kernel.
+/// - [expected]: Expected integer [SimdElem].
+/// - [a]: Scalar multiplier.
+/// - [x]: Left vector.
+/// - [y]: Right vector.
+///
+/// ## Returns
+/// `#ok(output_slice)` or `#err(SimdLowerError)`.
+exec_axpy_int(k: CompiledSimdKernel, expected: SimdElem, a: int, x: [int], y: [int]) -> #ok([int])
+  | #err(SimdLowerError) = match k.plan.op {
+  #axpy(elem, _) -> if elem != expected {
+    #err(#executionMismatch("kernel element does not match Axpy executor"))
+  } else {
+    match check_eq_len(x.len, y.len, "x/y length mismatch") {
+      #err(e) -> #err(e),
+      #ok(_) -> if elem == #i64 { #ok(eval_axpy_ref_i64(a, x, y)) } else { #ok(eval_axpy_ref_i32(a, x, y)) },
+    }
+  },
+  _ -> #err(#executionMismatch("kernel op is not integer Axpy")),
+};
+
+/// Executes a `Stencil1D3Pt` kernel on `[f64]`.
+///
+/// ## Params
+/// - [k]: Compiled SIMD kernel.
+/// - [src]: Input slice.
+/// - [wl]: Left weight.
+/// - [wc]: Center weight.
+/// - [wr]: Right weight.
+///
+/// ## Returns
+/// `#ok(output_slice)` or `#err(SimdLowerError)`.
+exec_stencil_1d_f64(k: CompiledSimdKernel, src: [f64], wl: f64, wc: f64, wr: f64) -> #ok([f64])
+  | #err(SimdLowerError) = match k.plan.op {
+  #stencil1D3Pt(#f64, _, _, _, _) -> #ok(eval_stencil_1d_ref_f64(src, wl, wc, wr)),
+  _ -> #err(#executionMismatch("kernel op is not f64 Stencil1D3Pt")),
+};
+
+/// Executes a `Stencil1D3Pt` kernel on `[int]` (`#i64` or `#i32`).
+///
+/// ## Params
+/// - [k]: Compiled SIMD kernel.
+/// - [expected]: Expected integer [SimdElem].
+/// - [src]: Input slice.
+///
+/// ## Returns
+/// `#ok(output_slice)` or `#err(SimdLowerError)`.
+exec_stencil_1d_int(k: CompiledSimdKernel, expected: SimdElem, src: [int]) -> #ok([int])
+  | #err(SimdLowerError) = match k.plan.op {
+  #stencil1D3Pt(elem, wl, wc, wr, _) -> if elem != expected {
+    #err(#executionMismatch("kernel element does not match Stencil1D3Pt"))
+  } else if elem == #i64 { #ok(eval_stencil_1d_ref_i64(src, wl, wc, wr)) } else {
+    #ok(eval_stencil_1d_ref_i32(src, wl, wc, wr))
+  },
+  _ -> #err(#executionMismatch("kernel op is not integer Stencil1D3Pt")),
+};
+
+/// Executes a `CanonicalTreeReduceSum` kernel on `[f64]`.
+///
+/// ## Params
+/// - [k]: Compiled SIMD kernel.
+/// - [src]: Input slice.
+///
+/// ## Returns
+/// `#ok(sum)` or `#err(SimdLowerError)`.
+exec_reduce_f64(k: CompiledSimdKernel, src: [f64]) -> #ok(f64) | #err(SimdLowerError) = match k.plan.op {
+  #canonicalTreeReduceSum(#f64) -> #ok(eval_canonical_tree_reduce_ref_f64(src)),
+  _ -> #err(#executionMismatch("kernel op is not f64 CanonicalTreeReduceSum")),
+};
+
+/// Executes a `CanonicalTreeReduceSum` kernel on `[int]` (`#i64` or `#i32`).
+///
+/// ## Params
+/// - [k]: Compiled SIMD kernel.
+/// - [expected]: Expected integer [SimdElem].
+/// - [src]: Input slice.
+///
+/// ## Returns
+/// `#ok(sum)` or `#err(SimdLowerError)`.
+exec_reduce_int(k: CompiledSimdKernel, expected: SimdElem, src: [int]) -> #ok(int)
+  | #err(SimdLowerError) = match k.plan.op {
+  #canonicalTreeReduceSum(elem) -> if elem != expected {
+    #err(#executionMismatch("kernel element mismatch for CanonicalTreeReduceSum"))
+  } else if elem == #i64 { #ok(eval_canonical_tree_reduce_ref_i64(src)) } else {
+    #ok(eval_canonical_tree_reduce_ref_i32(src))
+  },
+  _ -> #err(#executionMismatch("kernel op is not integer CanonicalTreeReduceSum")),
+};
+
+/// Executes an `SlpPackedBinOp` kernel on `[f64]`.
+///
+/// ## Params
+/// - [k]: Compiled SIMD kernel.
+/// - [lhs]: Left lanes.
+/// - [rhs]: Right lanes.
+///
+/// ## Returns
+/// `#ok(output_lanes)` or `#err(SimdLowerError)`.
+exec_slp_f64(k: CompiledSimdKernel, lhs: [f64], rhs: [f64]) -> #ok([f64]) | #err(SimdLowerError) {
+  match k.plan.op {
+    #slpPackedBinOp(#f64, bop, lanes) -> if lhs.len != lanes || rhs.len != lanes {
+      #err(#executionMismatch("SLP slice length does not match planned lane count"))
+    } else { #ok(eval_slp_ref_f64(bop, lhs, rhs)) },
+    _ -> #err(#executionMismatch("kernel op is not f64 SlpPackedBinOp")),
+  }
+}
+
+/// Executes an `SlpPackedBinOp` kernel on `[int]` (`#i64` or `#i32`).
+///
+/// ## Params
+/// - [k]: Compiled SIMD kernel.
+/// - [expected]: Expected integer [SimdElem].
+/// - [lhs]: Left lanes.
+/// - [rhs]: Right lanes.
+///
+/// ## Returns
+/// `#ok(output_lanes)` or `#err(SimdLowerError)`.
+exec_slp_int(k: CompiledSimdKernel, expected: SimdElem, lhs: [int], rhs: [int]) -> #ok([int])
+  | #err(SimdLowerError) = match k.plan.op {
+  #slpPackedBinOp(elem, bop, lanes) -> if elem != expected {
+    #err(#executionMismatch("kernel element mismatch for SlpPackedBinOp"))
+  } else if lhs.len != lanes || rhs.len != lanes {
+    #err(#executionMismatch("SLP slice length does not match planned lane count"))
+  } else if elem == #i64 { #ok(eval_slp_ref_i64(bop, lhs, rhs)) } else {
+    #ok(eval_slp_ref_i32(bop, lhs, rhs))
+  },
+  _ -> #err(#executionMismatch("kernel op is not integer SlpPackedBinOp")),
+};
+
+/// Executes a `FastDivLoop` kernel over [dividends], returning `(quotients, remainders)`.
+///
+/// ## Params
+/// - [k]: Compiled SIMD kernel.
+/// - [dividends]: Signed 64-bit dividends.
+///
+/// ## Returns
+/// `#ok((quotients, remainders))` or `#err(SimdLowerError)`.
+exec_fastdiv_loop(k: CompiledSimdKernel, dividends: [int]) -> #ok(([int], [int]))
+  | #err(SimdLowerError) = match k.plan.op {
+  #fastDivLoop(params) -> {
+    r = loop i {
+      initial .qs: [int] = [];
+      initial .rs: [int] = [];
+      while i < dividends.len;
+      qr = fast_div_params_eval_ref(params, dividends[i] else #outOfBounds -> 0);
+      (q, rem) = qr;
+      qs' = qs.push(q);
+      rs' = rs.push(rem);
+    };
+    #ok((r.qs, r.rs))
+  },
+  _ -> #err(#executionMismatch("kernel op is not FastDivLoop")),
+};
+
+/// Executes a single-branch unsigned bounds-checked read (`idx < len` unsigned) over [xs].
+///
+/// ## Params
+/// - [k]: Compiled SIMD kernel.
+/// - [xs]: Backing integer array.
+/// - [idx]: Signed index (negative or `>= xs.len` yields `#outOfBounds`).
+///
+/// ## Returns
+/// `#ok(val)` or `#err(#outOfBounds(idx, xs.len))` / `#err(#executionMismatch(...))`.
+exec_unsigned_bounds_read(k: CompiledSimdKernel, xs: [int], idx: int) -> #ok(int)
+  | #err(SimdLowerError) = match k.plan.op {
+  #unsignedBoundsRead(_) -> if idx < 0 || idx >= xs.len { #err(#outOfBounds(idx, xs.len)) } else {
+    #ok(xs[idx] else #outOfBounds -> 0)
+  },
+  _ -> #err(#executionMismatch("kernel op is not UnsignedBoundsRead")),
+};

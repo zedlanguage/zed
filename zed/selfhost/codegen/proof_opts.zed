@@ -1,0 +1,401 @@
+//! Proof-driven lowering optimization analysis over `ZirModule` and `ModuleRcPlan`.
+//!
+//! Mirrors: crates/zed-codegen/src/proof_opts.rs
+
+import codegen.proof_fold.{
+  ConstScalar,
+  IntBounds,
+  NodeOptInfo,
+  OptStats,
+  domain_fits_signed_i64,
+  domain_i128_bounds,
+  domain_singleton_i64,
+  node_opt_info_default,
+  opt_stats_zero,
+  record_const_val,
+  static_gamma_choice,
+};
+
+import codegen.proof_fold_cfg.{compute_region_has_calls, region_preorder};
+
+import codegen.proof_opts_prim.{OptPassState, analyze_prim_node, opt_dec_use};
+
+import codegen.proof_taint.{analyze_taint_and_calls};
+
+import codegen.s2_core.abi.{ValRepr};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.facts.{EdgeFact};
+
+import zir.facts_repr.{edge_fact_needs_rc};
+
+import zir.ir.{
+  Node,
+  Region,
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.rc_model.{ModuleRcPlan, NodeRcOps, RcOp, rc_plan_node, rc_plan_region};
+
+/// Complete module-wide proof optimization plan.
+struct ModuleOptPlan {
+  enabled: bool,
+  val_reprs: [ValRepr],
+  node_opts: [NodeOptInfo],
+  stats: OptStats,
+  region_calls: [bool],
+}
+
+/// Returns the chosen [ValRepr] for [vid] (defaulting to `#boxedWord`).
+module_opt_repr(plan: ModuleOptPlan, vid: ValueId) -> ValRepr {
+  if vid < 0 || vid >= plan.val_reprs.len { #boxedWord } else {
+    plan.val_reprs[vid] else #outOfBounds -> #boxedWord
+  }
+}
+
+/// Returns the [NodeOptInfo] for [nid].
+module_opt_node(plan: ModuleOptPlan, nid: NodeId) -> NodeOptInfo {
+  def = node_opt_info_default();
+  if nid < 0 || nid >= plan.node_opts.len { def } else { plan.node_opts[nid] else #outOfBounds -> def }
+}
+
+/// Returns `true` iff [rid] or a nested non-lambda child region contains an `#apply`.
+module_opt_region_has_calls(plan: ModuleOptPlan, rid: RegionId) -> bool {
+  plan.region_calls[rid] else #outOfBounds -> true
+}
+
+/// `RC=1` in-place setter for `[NodeOptInfo]`.
+local set_node_opt(xs: [NodeOptInfo], idx: int, val: NodeOptInfo) -> [NodeOptInfo] {
+  empty: [NodeOptInfo] = [];
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> empty } else { xs }
+}
+
+/// Selects the native register representation for [fact_opt].
+local select_val_repr(fact_opt: #none | #some(EdgeFact)) -> ValRepr {
+  match fact_opt {
+    #none -> #boxedWord,
+    #some(f) -> if edge_fact_needs_rc(f) { #boxedWord } else {
+      match f.ty {
+        #unit -> #unboxedUnit,
+        #state(_) -> #unboxedUnit,
+        #bool -> #unboxedBool,
+        #f32 -> #unboxedF32,
+        #f64 -> #unboxedF64,
+        #atomSym(_) -> #unboxedAtom,
+        #int -> match f.domain {
+          #none -> #boxedWord,
+          dom -> if domain_fits_signed_i64(dom) then #unboxedI64 else #boxedWord,
+        },
+        _ -> #boxedWord,
+      }
+    },
+  }
+}
+
+/// Counts total direct uses of every `ValueId` across region results and node inputs.
+count_value_uses(m: ZirModule) -> [int] {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  u1 = loop rid {
+    initial .uses = fill_ints(m.values.len, 0);
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    uses' = loop i {
+      initial .cur = uses;
+      while i < reg.results.len;
+      v = reg.results[i] else #outOfBounds -> -1;
+      cur' = set_int(cur, v, (cur[v] else #outOfBounds -> 0) + 1);
+    }.cur;
+  }.uses;
+  loop nid {
+    initial .uses = u1;
+    while nid < m.nodes.len;
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+    uses' = loop i {
+      initial .cur = uses;
+      while i < ins.len;
+      v = ins[i] else #outOfBounds -> -1;
+      cur' = set_int(cur, v, (cur[v] else #outOfBounds -> 0) + 1);
+    }.cur;
+  }.uses
+}
+
+/// Returns `true` iff node has empty RC ops, borrowed-only inputs, and scalar outputs.
+local is_rc_free_node(m: ZirModule, nops: #none | #some(NodeRcOps), outs: [ValueId]) -> bool {
+  ops_ok = match nops {
+    #none -> true,
+    #some(o) -> o.pre.len == 0
+      && o.post.len == 0
+      && loop i {
+        initial .ok = true;
+        while i < o.input_modes.len && ok;
+        if (o.input_modes[i] else #outOfBounds -> #owned) != #borrowed {
+          ok' = false;
+        };
+      }.ok,
+  };
+  if !ops_ok { false } else {
+    loop i {
+      initial .ok = true;
+      while i < outs.len && ok;
+      v = outs[i] else #outOfBounds -> -1;
+      sc = match zir_edge_fact(m, v) { #none -> false, #some(f) -> !edge_fact_needs_rc(f) };
+      if !sc {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Returns `true` iff a pure node with zero live uses is eligible for dead-code elimination.
+local is_pure_dce_eligible(m: ZirModule, kind: NodeKind, outs: [ValueId], uses: [int]) -> bool {
+  if outs.len == 0 { false } else {
+    is_pure_k = match kind { #constVal(_) -> true, #prim(_) -> true, #loadParam(_) -> true, _ -> false };
+    if !is_pure_k { false } else {
+      loop i {
+        initial .ok = true;
+        while i < outs.len && ok;
+        v = outs[i] else #outOfBounds -> -1;
+        u = uses[v] else #outOfBounds -> 1;
+        p = match zir_edge_fact(m, v) { #none -> false, #some(f) -> f.purity == #pure };
+        if u > 0 || !p {
+          ok' = false;
+        };
+      }.ok
+    }
+  }
+}
+
+/// Extracts a matching `#tryReuse(from, nid)` annotation from [nops].
+local find_reuse_from(nops: #none | #some(NodeRcOps), nid: NodeId) -> #none | #some(ValueId) {
+  def_op: RcOp = #dup(0);
+  match nops {
+    #none -> #none,
+    #some(o) -> loop i {
+      initial .hit: #none | #some(ValueId) = #none;
+      while i < o.pre.len;
+      op = o.pre[i] else #outOfBounds -> def_op;
+      next_h: #none | #some(ValueId) = match op {
+        #tryReuse(from, target) -> if target == nid then #some(from) else hit,
+        _ -> hit,
+      };
+      hit' = next_h;
+    }.hit,
+  }
+}
+
+/// Analyzes one region in topological `node_order`, updating [st0].
+local analyze_region(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  val_reprs: [ValRepr],
+  forced_boxed: [bool],
+  rid: RegionId,
+  st0: OptPassState,
+) -> OptPassState {
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  match rc_plan_region(rc, rid) {
+    #none -> st0,
+    #some(rplan) -> {
+      empty_lvn: Utf8String ->? ValueId = Map();
+      loop i {
+        initial .st = st0;
+        initial lvn = empty_lvn;
+        while i < rplan.node_order.len;
+        nid = rplan.node_order[i] else #outOfBounds -> -1;
+        nd = m.nodes[nid] else #outOfBounds -> def_nd;
+        ins: [ValueId] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+        outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+        nops = rc_plan_node(rc, nid);
+        reuse = find_reuse_from(nops, nid);
+        info0 = node_opt_info_default() with { reuse_from = reuse };
+        s0 = match reuse {
+          #some(_) -> st.stats with { reuse_sites = st.stats.reuse_sites + 1 },
+          #none -> st.stats,
+        };
+        st_r = st with { stats = s0 };
+        rc_free = is_rc_free_node(m, nops, outs);
+        (lvn2, info2, st2) = match nd.kind {
+          #constVal(cid) -> {
+            st_c = if outs.len > 0 {
+              out0 = outs[0] else #outOfBounds -> -1;
+              match zir_const_val(m, cid) {
+                #none -> st_r,
+                #some(cv) -> {
+                  (cs, bs) = record_const_val(cv);
+                  kc = match cs { #some(c) -> st_r.known_consts.set(out0, c), #none -> st_r.known_consts };
+                  kb = match bs { #some(b) -> st_r.known_bounds.set(out0, b), #none -> st_r.known_bounds };
+                  st_r with { known_consts = kc, known_bounds = kb }
+                },
+              }
+            } else { st_r };
+            (lvn, info0, st_c)
+          },
+          #prim(op) -> analyze_prim_node(val_reprs, forced_boxed, op, ins, outs, rc_free, lvn, info0, st_r),
+          #gamma(brs) -> {
+            bc = match zir_region_pool_slice(m, brs) { #none -> 0, #some(xs) -> xs.len };
+            if ins.len > 0 {
+              sel = ins[0] else #outOfBounds -> -1;
+              sel_t = forced_boxed[sel] else #outOfBounds -> false;
+              match if !sel_t then static_gamma_choice(st_r.known_consts, sel, bc) else #none {
+                #some(ch) -> {
+                  elim = if bc > 0 then bc - 1 else 0;
+                  sn = st_r.stats with { eliminated_branches = st_r.stats.eliminated_branches + elim };
+                  (lvn, info0 with { static_gamma_branch = #some(ch) }, st_r with { stats = sn })
+                },
+                #none -> (lvn, info0, st_r),
+              }
+            } else { (lvn, info0, st_r) }
+          },
+          _ -> (lvn, info0, st_r),
+        };
+        lvn' = lvn2;
+        st' = st2 with { node_opts = set_node_opt(st2.node_opts, nid, info2) };
+      }.st
+    },
+  }
+}
+
+/// Reverse-order cascading pure dead-code elimination over `order`.
+local cascade_pure_dce(m: ZirModule, rc: ModuleRcPlan, order: [RegionId], st0: OptPassState) -> OptPassState {
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_info = node_opt_info_default();
+  loop ri {
+    initial .st = st0;
+    while ri < order.len;
+    rid = order[order.len - 1 - ri] else #outOfBounds -> -1;
+    st' = match rc_plan_region(rc, rid) {
+      #none -> st,
+      #some(rplan) -> loop ni {
+        initial .cur = st;
+        while ni < rplan.node_order.len;
+        nid = rplan.node_order[rplan.node_order.len - 1 - ni] else #outOfBounds -> -1;
+        nd = m.nodes[nid] else #outOfBounds -> def_nd;
+        ins: [ValueId] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+        outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+        if is_rc_free_node(m, rc_plan_node(rc, nid), outs)
+          && is_pure_dce_eligible(m, nd.kind, outs, cur.uses) {
+          old = cur.node_opts[nid] else #outOfBounds -> def_info;
+          upd = old with { is_dead = true };
+          u2 = match upd.cse_alias {
+            #some(prev) -> opt_dec_use(cur.uses, prev),
+            #none -> match upd.const_fold {
+              #some(_) -> cur.uses,
+              #none -> loop k {
+                initial .us = cur.uses;
+                while k < ins.len;
+                us' = opt_dec_use(us, ins[k] else #outOfBounds -> -1);
+              }.us,
+            },
+          };
+          s2 = cur.stats with { dce_eliminated = cur.stats.dce_eliminated + 1 };
+          cur' = cur with { uses = u2, node_opts = set_node_opt(cur.node_opts, nid, upd), stats = s2 };
+        };
+      }.cur,
+    };
+  }.st
+}
+
+/// Computes a deterministic `O(V + E)` [ModuleOptPlan] for [m] and [rc].
+analyze_module_opts(m: ZirModule, rc: ModuleRcPlan, enabled: bool) -> ModuleOptPlan {
+  order = region_preorder(m);
+  empty_b: [bool] = [];
+  (forced, reg_calls) = if enabled {
+    ta = analyze_taint_and_calls(m, rc, order);
+    (ta.forced_boxed, ta.region_has_calls)
+  } else { (empty_b, compute_region_has_calls(m, order)) };
+  vr_st = loop vid {
+    initial .vr: [ValRepr] = [];
+    initial .unb = 0;
+    while vid < m.values.len;
+    r = if enabled && !(forced[vid] else #outOfBounds -> false) {
+      select_val_repr(zir_edge_fact(m, vid))
+    } else { #boxedWord };
+    vr' = vr.push(r);
+    if r != #boxedWord {
+      unb' = unb + 1;
+    };
+  };
+  nopts0 = loop nid {
+    initial .out: [NodeOptInfo] = [];
+    while nid < m.nodes.len;
+    out' = out.push(node_opt_info_default());
+  }.out;
+  stats0 = opt_stats_zero() with { unboxed_scalars = vr_st.unb };
+  if !enabled {
+    ModuleOptPlan(enabled:, val_reprs: vr_st.vr, node_opts: nopts0, stats: stats0, region_calls: reg_calls)
+  } else {
+    seeded = seed_domain_facts(m, forced);
+    st0 = OptPassState(
+      uses: count_value_uses(m),
+      known_consts: seeded[0],
+      known_bounds: seeded[1],
+      known_arr_len: Map(),
+      node_opts: nopts0,
+      stats: stats0,
+    );
+    st1 = loop i {
+      initial .cur = st0;
+      while i < order.len;
+      rid = order[i] else #outOfBounds -> -1;
+      cur' = analyze_region(m, rc, vr_st.vr, forced, rid, cur);
+    }.cur;
+    st2 = cascade_pure_dce(m, rc, order, st1);
+    ModuleOptPlan(
+      enabled:,
+      val_reprs: vr_st.vr,
+      node_opts: st2.node_opts,
+      stats: st2.stats,
+      region_calls: reg_calls,
+    )
+  }
+}
+
+/// Seeds initial singleton constants and integer bounds from `EdgeFact.domain`.
+local seed_domain_facts(m: ZirModule, forced: [bool]) -> (int ->? ConstScalar, int ->? IntBounds) {
+  empty_c: int ->? ConstScalar = Map();
+  empty_b: int ->? IntBounds = Map();
+  st = loop vid {
+    initial .kc = empty_c;
+    initial .kb = empty_b;
+    while vid < m.values.len;
+    if !(forced[vid] else #outOfBounds -> false) {
+      (kc2, kb2) = match zir_edge_fact(m, vid) {
+        #some(f) -> match f.ty {
+          #int -> match f.domain {
+            #none -> (kc, kb),
+            dom -> {
+              nb = match domain_i128_bounds(dom) { #some(b) -> kb.set(vid, b), #none -> kb };
+              nc = match domain_singleton_i64(dom) { #some(k) -> kc.set(vid, #int(k)), #none -> kc };
+              (nc, nb)
+            },
+          },
+          _ -> (kc, kb),
+        },
+        #none -> (kc, kb),
+      };
+      kc' = kc2;
+      kb' = kb2;
+    };
+  };
+  (st.kc, st.kb)
+}

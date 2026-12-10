@@ -1,0 +1,142 @@
+//! Group B2 Law 11 (`DeadPruning`): demand-honest removal of pure nodes with no live outputs.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_b2.rs (`apply_dead_pruning`) in pure `SyntaxMode::DotAssign` Zed
+//! directly over live `ZirModule`. Split from `group_b2` to keep each file under 500 LOC.
+
+import ds.id.{set_int};
+
+import opt.laws.clone.{node_span};
+
+import opt.laws.guards.{debug_filter_allows, is_pure_total_node, proved_nonzero_int_witness};
+
+import opt.laws.index.{ModuleIndex};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_can_accept_linear,
+  batch_can_visit,
+  batch_mark_dead,
+  batch_record_fire,
+};
+
+import opt.laws.linear.{prove_nonzero_int};
+
+import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import verify.cert.{OptLinearWitness};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+/// Decrements `uses[vid]` saturating at zero when [vid] is in bounds.
+local dec_use_sat(uses: [int], vid: int) -> [int] = if vid >= 0 && vid < uses.len {
+  cur = get_int(uses, vid, 0);
+  set_int(uses, vid, if cur > 0 then cur - 1 else 0)
+} else { uses };
+
+/// Returns `true` iff any output value in [outs] still has a positive live use count in [uses].
+local any_output_live(outs: [int], uses: [int]) -> bool = loop i {
+  initial .live = false;
+  while i < outs.len && !live;
+  if get_int(uses, get_int(outs, i, -1), 0) > 0 {
+    live' = true;
+  };
+}.live;
+
+/// Attempts Law 11 dead pruning on one node [nid] in region [rid], updating [uses] and [batch].
+local try_prune_dead_node(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  rid: int,
+  nid: int,
+  uses: [int],
+  batch: RewriteBatch,
+) -> ([int], RewriteBatch) {
+  (b1, can_v) = batch_can_visit(batch, nid);
+  if !can_v || nid < 0 || nid >= m.nodes.len { (uses, b1) } else {
+    nd = m.nodes[nid] else #outOfBounds -> default_node();
+    outs = node_outputs_arr(m, nid);
+    is_protected = match nd.kind { #returnNode -> true, #portCall(_, _) -> true, _ -> false };
+    if is_protected
+      || outs.len == 0
+      || any_output_live(outs, uses)
+      || !is_pure_total_node(m, idx, nid)
+      || !debug_filter_allows(#deadPruning, [node_span(m, nid)], config) { (uses, b1) } else {
+      ins = node_inputs_arr(m, nid);
+      // Attach a Farkas nonzero witness when pruning pure `#div` or `#mod` nodes.
+      is_div_mod = match nd.kind { #prim(#div) -> true, #prim(#mod) -> true, _ -> false };
+      lin_w: OptLinearWitness = if is_div_mod && ins.len >= 2 {
+        match proved_nonzero_int_witness(m, idx, get_int(ins, 1, -1)) {
+          #some(nz_val) -> prove_nonzero_int(nz_val),
+          #none -> #none,
+        }
+      } else { #none };
+      can_acc = match lin_w { #some(lw) -> batch_can_accept_linear(b1, lw), #none -> true };
+      if !can_acc { (uses, b1) } else {
+        // Release parameter use on `#loadParam` and all explicit operand uses.
+        u1 = match nd.kind {
+          #loadParam(pidx) -> {
+            reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+            if pidx >= 0 && pidx < reg.params.len { dec_use_sat(uses, get_int(reg.params, pidx, -1)) } else {
+              uses
+            }
+          },
+          _ -> uses,
+        };
+        u2 = loop ii {
+          initial .u = u1;
+          while ii < ins.len;
+          u' = dec_use_sat(u, get_int(ins, ii, -1));
+        }.u;
+        b2 = batch_record_fire(batch_mark_dead(b1, nid), nid, #deadPruning, #prune(nid), lin_w);
+        (u2, b2)
+      }
+    }
+  }
+}
+
+/// Law 11 (`DeadPruning`): demand-honest elimination of unused pure, total, non-barrier nodes.
+///
+/// Mirrors `group_b2.rs::apply_dead_pruning`, walking regions and nodes in reverse order so chains of pure
+/// dead definitions cascade within a single `O(V + E)` sweep.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_dead_pruning(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  res = loop ri {
+    initial .uses = idx.use_counts;
+    initial .cur_b = batch;
+    while ri < m.regions.len;
+    // Walk regions from highest id down to 0 matching `(0..regions.len()).rev()`.
+    rid = m.regions.len - 1 - ri;
+    reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+    inner = loop ni {
+      initial .u = uses;
+      initial .b = cur_b;
+      while ni < reg.nodes.len;
+      // Walk nodes in reverse region order for single-sweep dead-chain cascading.
+      nid = get_int(reg.nodes, reg.nodes.len - 1 - ni, -1);
+      (u2, b2) = try_prune_dead_node(m, idx, config, rid, nid, u, b);
+      u' = u2;
+      b' = b2;
+    };
+    uses' = inner.u;
+    cur_b' = inner.b;
+  };
+  (m, res.cur_b)
+}

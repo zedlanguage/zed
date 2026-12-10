@@ -1,0 +1,309 @@
+//! Multi-target `--cpu-tiers` top-of-function runtime feature dispatcher planning and liveness analysis.
+//!
+//! Mirrors: crates/zed-codegen/src/intrinsics_emit/dispatch.rs
+
+import codegen.s1_core.clif_ir.{ClifBlock, ClifFunction, ClifInst, clif_sig_sysv};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import ds.id.{set_bool};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{contains_int};
+
+import zir.intrinsics.{cpu_feat_dit_doit};
+
+import zir.intrinsics_tiers.{CpuTierSpec, TierVariantEntry, cpu_tier_baseline, target_arch_host};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+/// One sorted dispatch branch `(tier_idx, variant_func, effective_mask)` in descending priority order.
+struct TierDispatchArm { tier_idx: int, variant_func: FuncId, eff_mask: int }
+
+/// Complete multi-target dispatcher plan for a `--cpu-tiers` base function.
+struct TierDispatcherPlan {
+  base_func: FuncId,
+  is_cryptosafe: bool,
+  arms: [TierDispatchArm],
+  fallback_func: FuncId,
+}
+
+/// Inserts `(tier_idx, var_fid)` descending by `tier_idx` into a small tier list (`<= 16` tiers).
+local sort_variants_desc(vs: [(int, FuncId)]) -> [(int, FuncId)] {
+  loop i {
+    initial .out: [(int, FuncId)] = [];
+    while i < vs.len;
+    item = vs[i] else #outOfBounds -> (0, 0);
+    ti, _ = item;
+    pos = loop {
+      initial .k = 0;
+      initial done = false;
+      while k < out.len && !done;
+      kti, _ = out[k] else #outOfBounds -> (-1, 0);
+      if kti > ti {
+        k' = k + 1;
+      } else {
+        done' = true;
+      };
+    }.k;
+    out' = loop j {
+      initial .acc: [(int, FuncId)] = [];
+      while j <= out.len;
+      if j < pos {
+        acc' = acc.push(out[j] else #outOfBounds -> (0, 0));
+      } else if j == pos {
+        acc' = acc.push(item);
+      } else {
+        acc' = acc.push(out[j - 1] else #outOfBounds -> (0, 0));
+      };
+    }.acc;
+  }.out
+}
+
+/// Plans a top-of-function runtime feature dispatcher for [base_func], or `#none` if not multi-tiered.
+plan_tier_dispatcher(zir: ZirModule, base_func: FuncId) -> TierDispatcherPlan | #none {
+  raw = loop i {
+    initial .acc: [(int, FuncId)] = [];
+    while i < zir.tier_variants.len;
+    tv = zir.tier_variants[i]
+      else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
+    if tv.base_func == base_func {
+      acc' = acc.push((tv.tier_idx, tv.variant_func));
+    };
+  }.acc;
+  if raw.len == 0 { #none } else {
+    sorted = sort_variants_desc(raw);
+    is_cs = contains_int(zir.cryptosafe_funcs, base_func);
+    _, def_fb = sorted[sorted.len - 1] else #outOfBounds -> (0, base_func);
+    r = loop i {
+      initial .arms: [TierDispatchArm] = [];
+      initial .fb = def_fb;
+      while i < sorted.len;
+      tidx, vfid = sorted[i] else #outOfBounds -> (0, base_func);
+      if tidx >= 0 && tidx < zir.cpu_tiers.len {
+        tier = zir.cpu_tiers[tidx] else #outOfBounds -> cpu_tier_baseline(target_arch_host());
+        if tidx == 0 {
+          fb' = vfid;
+        } else if !is_cs || tier.ct_dit_active {
+          eff = if is_cs then bitOr(tier.req_mask, cpu_feat_dit_doit()) else tier.req_mask;
+          arms' = arms.push(TierDispatchArm(tier_idx: tidx, variant_func: vfid, eff_mask: eff));
+        };
+      };
+    };
+    TierDispatcherPlan(base_func:, is_cryptosafe: is_cs, arms: r.arms, fallback_func: r.fb)
+  }
+}
+
+/// Emits a pure-Zed CLIF top-of-function feature dispatcher from [plan].
+emit_tier_dispatcher_clif(name: Utf8String, plan: TierDispatcherPlan) -> ClifFunction {
+  sig = clif_sig_sysv([#i64], [#i64, #i64]);
+  entry = ClifBlock(
+    id: 0,
+    params: [#i64],
+    insts: [
+      ClifInst(results: [1], opcode: "call", operands: ["zed_rt_cpu_features_mask()"]),
+      ClifInst(results: [], opcode: "jump", operands: ["block1"]),
+    ],
+  );
+  arm_blks = loop i {
+    initial .blks: [ClifBlock] = [entry];
+    while i < plan.arms.len;
+    arm = plan.arms[i] else #outOfBounds -> TierDispatchArm(tier_idx: 0, variant_func: 0, eff_mask: 0);
+    bid = 1 + i * 2;
+    hit = bid + 1;
+    nxt = bid + 2;
+    check_b = ClifBlock(
+      id: bid,
+      params: [],
+      insts: [
+        ClifInst(results: [10 + i * 3], opcode: "iconst.i64", operands: [fmt_int(arm.eff_mask)]),
+        ClifInst(results: [11 + i * 3], opcode: "band", operands: ["v1", "v" ++ fmt_int(10 + i * 3)]),
+        ClifInst(
+          results: [12 + i * 3],
+          opcode: "icmp eq",
+          operands: ["v" ++ fmt_int(11 + i * 3), "v" ++ fmt_int(10 + i * 3)],
+        ),
+        ClifInst(
+          results: [],
+          opcode: "brif",
+          operands: ["v" ++ fmt_int(12 + i * 3), "block" ++ fmt_int(hit), "block" ++ fmt_int(nxt)],
+        ),
+      ],
+    );
+    hit_b = ClifBlock(
+      id: hit,
+      params: [],
+      insts: [
+        ClifInst(results: [100 + i, 101 + i], opcode: "call", operands: ["f" ++ fmt_int(arm.variant_func)]),
+        ClifInst(results: [], opcode: "return", operands: ["v" ++ fmt_int(100 + i), "v" ++ fmt_int(101 + i)]),
+      ],
+    );
+    blks' = blks.push(check_b).push(hit_b);
+  }.blks;
+  fb_id = 1 + plan.arms.len * 2;
+  fb_blk = ClifBlock(
+    id: fb_id,
+    params: [],
+    insts: [
+      ClifInst(results: [200, 201], opcode: "call", operands: ["f" ++ fmt_int(plan.fallback_func)]),
+      ClifInst(results: [], opcode: "return", operands: ["v200", "v201"]),
+    ],
+  );
+  ClifFunction(name:, sig:, blocks: arm_blks.push(fb_blk))
+}
+
+/// Pushes child regions of [nd.kind] from `zir.region_pool` / `else_arm_pool` onto [rs0].
+local push_node_child_regions(zir: ZirModule, nd: Node, rs0: [RegionId]) -> [RegionId] {
+  push_span = (rs: [RegionId], sp: IdSpan) -> loop i {
+    initial .acc = rs;
+    while i < sp.len;
+    acc' = acc.push(zir.region_pool[sp.start + i] else #outOfBounds -> -1);
+  }.acc;
+  match nd.kind {
+    #lambda(body, _, _) -> rs0.push(body),
+    #theta(body) -> rs0.push(body),
+    #gamma(sp) -> push_span(rs0, sp),
+    #parBool(_, _, sp) -> push_span(rs0, sp),
+    #parFork(_, _, _, sp) -> push_span(rs0, sp),
+    #dagSchedule(_, sp, _) -> push_span(rs0, sp),
+    #elseHandle(body, arms_sp, def_opt) -> {
+      r1 = rs0.push(body);
+      r2 = loop i {
+        initial .acc = r1;
+        while i < arms_sp.len;
+        arm = zir.else_arm_pool[arms_sp.start + i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+        acc' = acc.push(arm.handler);
+      }.acc;
+      match def_opt { #none -> r2, #some(d) -> r2.push(d) }
+    },
+    _ -> rs0,
+  }
+}
+
+/// Typed empty [Region] fallback preventing `[never; 0]` union widening.
+local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Walks regions reachable from [fid]'s body marking directly applied non-omitted callees live.
+local walk_func_body(zir: ZirModule, omitted: [bool], fid: FuncId, lv0: [bool], work0: [FuncId]) -> (
+  [bool],
+  [FuncId],
+) {
+  n = zir.funcs.len;
+  empty_rstack: [RegionId] = [];
+  fdef = zir.funcs[fid]
+    else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+  rstep = loop {
+    initial rstack: [RegionId] = [fdef.body];
+    initial .l = lv0;
+    initial .w = work0;
+    while rstack.len > 0;
+    rr, rid = rstack.pop() else #empty -> (empty_rstack, -1);
+    if rid >= 0 && rid < zir.regions.len {
+      reg = zir.regions[rid] else #outOfBounds -> empty_region();
+      ns = loop ni {
+        initial .rs = rr;
+        initial .l2 = l;
+        initial .w2 = w;
+        while ni < reg.nodes.len;
+        nid = reg.nodes[ni] else #outOfBounds -> -1;
+        if nid >= 0 && nid < zir.nodes.len {
+          nd = zir.nodes[nid]
+            else #outOfBounds -> Node(
+              region: 0,
+              kind: #returnNode,
+              inputs: IdSpan(start: 0, len: 0),
+              outputs: IdSpan(start: 0, len: 0),
+            );
+          n_l2, n_w2 = match nd.kind {
+            #apply(#direct(callee)) -> if callee >= 0
+              && callee < n
+              && !(omitted[callee] else #outOfBounds -> false)
+              && !(l2[callee] else #outOfBounds -> true) {
+              (set_bool(l2, callee, true), w2.push(callee))
+            } else { (l2, w2) },
+            _ -> (l2, w2),
+          };
+          l2' = n_l2;
+          w2' = n_w2;
+          rs' = push_node_child_regions(zir, nd, rs);
+        };
+      };
+      rstack' = ns.rs;
+      l' = ns.l2;
+      w' = ns.w2;
+    } else {
+      rstack' = rr;
+    };
+  };
+  (rstep.l, rstep.w)
+}
+
+/// Computes reachable top-level functions in [zir] after omitting `omitted[fid]` native intrinsics.
+compute_live_top_funcs(zir: ZirModule, omitted: [bool]) -> [bool] {
+  n = zir.funcs.len;
+  any_om = loop i {
+    initial .f = false;
+    while i < omitted.len && !f;
+    if omitted[i] else #outOfBounds -> false {
+      f' = true;
+    };
+  }.f;
+  if !any_om { for _i in 0..<n { true } } else {
+    live0 = for _i in 0..<n { false };
+    seed = loop fid {
+      initial .lv = live0;
+      initial .wk: [FuncId] = [];
+      while fid < n;
+      fdef = zir.funcs[fid]
+        else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+      is_ent = match zir.entry { #some(e) -> e == fid, #none -> false };
+      if (is_ent || fdef.exported) && !(omitted[fid] else #outOfBounds -> false) {
+        lv' = set_bool(lv, fid, true);
+        wk' = wk.push(fid);
+      };
+    };
+    if seed.wk.len == 0 { for _i in 0..<n { true } } else {
+      empty_work: [FuncId] = [];
+      loop {
+        initial .lv = seed.lv;
+        initial work = seed.wk;
+        while work.len > 0;
+        rest, fid = work.pop() else #empty -> (empty_work, -1);
+        tstep = loop ti {
+          initial .l = lv;
+          initial .w = rest;
+          initial .is_disp = false;
+          while ti < zir.tier_variants.len;
+          tv = zir.tier_variants[ti]
+            else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
+          if tv.base_func == fid {
+            is_disp' = true;
+            vf = tv.variant_func;
+            if vf >= 0
+              && vf < n
+              && !(omitted[vf] else #outOfBounds -> false)
+              && !(l[vf] else #outOfBounds -> true) {
+              l' = set_bool(l, vf, true);
+              w' = w.push(vf);
+            };
+          };
+        };
+        if tstep.is_disp {
+          lv' = tstep.l;
+          work' = tstep.w;
+        } else {
+          nl, nw = walk_func_body(zir, omitted, fid, tstep.l, tstep.w);
+          lv' = nl;
+          work' = nw;
+        };
+      }.lv
+    }
+  }
+}

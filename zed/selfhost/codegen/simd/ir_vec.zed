@@ -1,0 +1,269 @@
+//! Pure-Zed SSA IR emitters for vectorized `MapAffine`, `Axpy`, and 3-region `Stencil1D3Pt`.
+//!
+//! Mirrors: crates/zed-codegen/src/simd/ir_vec.rs
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  IrSig,
+  IrType,
+  ir_append_block_param,
+  ir_append_entry_params,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_func_new,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+};
+
+import codegen.simd.types.{SimdElem, simd_elem_byte_size, simd_elem_is_float, simd_elem_lanes_128};
+
+/// Returns the canonical 6-argument C-ABI signature for all lowered SIMD kernels.
+///
+/// ## Returns
+/// `(i64, i64, i64, i64, i64, i64) -> (i64)`.
+simd_kernel_sig() -> IrSig = IrSig(params: [#i64, #i64, #i64, #i64, #i64, #i64], returns: [#i64]);
+
+/// Maps [elem] to its 128-bit SIMD vector [IrType].
+///
+/// ## Params
+/// - [elem]: Scalar SIMD element type.
+///
+/// ## Returns
+/// `#f64x2`, `#f32x4`, `#i64x2`, or `#i32x4`.
+simd_vec_type(elem: SimdElem) -> IrType = match elem {
+  #f64 -> #f64x2,
+  #f32 -> #f32x4,
+  #i64 -> #i64x2,
+  #i32 -> #i32x4,
+};
+
+/// Maps [elem] to its scalar [IrType].
+///
+/// ## Params
+/// - [elem]: Scalar SIMD element type.
+///
+/// ## Returns
+/// `#f64`, `#f32`, `#i64`, or `#i32`.
+simd_scalar_type(elem: SimdElem) -> IrType = match elem {
+  #f64 -> #f64,
+  #f32 -> #f32,
+  #i64 -> #i64,
+  #i32 -> #i32,
+};
+
+/// Builds a vectorized `MapAffine` SSA IR function (`dst[i] = scale * src[i] + bias`) with scalar tail.
+///
+/// ## Params
+/// - [sym]: Kernel symbol name.
+/// - [elem]: Element carrier.
+/// - [scale_bits]: Raw bit pattern of `scale`.
+/// - [bias_bits]: Raw bit pattern of `bias`.
+///
+/// ## Returns
+/// Lowered [IrFunc].
+build_map_affine_ir(sym: Utf8String, elem: SimdElem, scale_bits: int, bias_bits: int) -> IrFunc {
+  vty = simd_vec_type(elem);
+  sty = simd_scalar_type(elem);
+  lanes = simd_elem_lanes_128(elem);
+  esize = simd_elem_byte_size(elem);
+  mul_op = if simd_elem_is_float(elem) then "fmul" else "imul";
+  add_op = if simd_elem_is_float(elem) then "fadd" else "iadd";
+  f0 = ir_func_new(sym, simd_kernel_sig());
+  b0 = ir_create_block(f0);
+  (f1, entry) = b0;
+  ep = ir_append_entry_params(f1, entry);
+  (f2, ps) = ep;
+  f3 = ir_seal_block(ir_switch_to_block(f2, entry), entry);
+  src_p = ps[0] else #outOfBounds -> 0;
+  dst_p = ps[2] else #outOfBounds -> 0;
+  len_r = ps[4] else #outOfBounds -> 0;
+  p_sc = ir_emit1(f3, "splat", vty, [], scale_bits, "scale");
+  (f4, v_scale) = p_sc;
+  p_bi = ir_emit1(f4, "splat", vty, [], bias_bits, "bias");
+  (f5, v_bias) = p_bi;
+  p_z = ir_iconst(f5, #i64, 0);
+  (f6, zero) = p_z;
+  bv = ir_create_block(f6);
+  (f7, vec_hdr) = bv;
+  bp = ir_append_block_param(f7, vec_hdr, #i64);
+  (f8, idx_v) = bp;
+  bb = ir_create_block(f8);
+  (f9, vec_body) = bb;
+  bt = ir_create_block(f9);
+  (f10, tail_blk) = bt;
+  bd = ir_create_block(f10);
+  (f11, done_blk) = bd;
+  f12 = ir_emit0(f11, "jump", #i64, [zero], vec_hdr, "");
+  // Vector loop header.
+  f13 = ir_switch_to_block(f12, vec_hdr);
+  p_nx = ir_emit1(f13, "iadd_imm", #i64, [idx_v], lanes, "");
+  (f14, next_v) = p_nx;
+  p_ok = ir_emit1(f14, "icmp", #i8, [next_v, len_r], 0, "sle");
+  (f15, can_vec) = p_ok;
+  f16 = ir_emit0(f15, "brif", #i8, [can_vec], vec_body, "tail");
+  // Vector body.
+  f17 = ir_seal_block(ir_switch_to_block(f16, vec_body), vec_body);
+  p_off = ir_emit1(f17, "imul_imm", #i64, [idx_v], esize, "");
+  (f18, off) = p_off;
+  p_sa = ir_emit1(f18, "iadd", #i64, [src_p, off], 0, "");
+  (f19, s_addr) = p_sa;
+  p_da = ir_emit1(f19, "iadd", #i64, [dst_p, off], 0, "");
+  (f20, d_addr) = p_da;
+  p_ld = ir_emit1(f20, "load", vty, [s_addr], 0, "");
+  (f21, v_in) = p_ld;
+  p_m = ir_emit1(f21, mul_op, vty, [v_in, v_scale], 0, "");
+  (f22, v_mul) = p_m;
+  p_a = ir_emit1(f22, add_op, vty, [v_mul, v_bias], 0, "");
+  (f23, v_out) = p_a;
+  f24 = ir_emit0(f23, "store", vty, [v_out, d_addr], 0, "");
+  f25 = ir_seal_block(ir_emit0(f24, "jump", #i64, [next_v], vec_hdr, ""), vec_hdr);
+  // Scalar remainder epilogue.
+  f26 = ir_seal_block(ir_switch_to_block(f25, tail_blk), tail_blk);
+  p_tl = ir_emit1(f26, "load", sty, [src_p], 0, "tail");
+  (f27, t_v) = p_tl;
+  f28 = ir_emit0(f27, "store", sty, [t_v, dst_p], 0, "tail");
+  f29 = ir_emit0(f28, "jump", #i64, [], done_blk, "");
+  f30 = ir_seal_block(ir_switch_to_block(f29, done_blk), done_blk);
+  ir_emit0(f30, "return", #i64, [zero], 0, "")
+}
+
+/// Builds a vectorized `Axpy` SSA IR function (`out[i] = a * x[i] + y[i]`) with scalar tail.
+///
+/// ## Params
+/// - [sym]: Kernel symbol name.
+/// - [elem]: Element carrier.
+///
+/// ## Returns
+/// Lowered [IrFunc].
+build_axpy_ir(sym: Utf8String, elem: SimdElem) -> IrFunc {
+  vty = simd_vec_type(elem);
+  lanes = simd_elem_lanes_128(elem);
+  esize = simd_elem_byte_size(elem);
+  mul_op = if simd_elem_is_float(elem) then "fmul" else "imul";
+  add_op = if simd_elem_is_float(elem) then "fadd" else "iadd";
+  f0 = ir_func_new(sym, simd_kernel_sig());
+  b0 = ir_create_block(f0);
+  (f1, entry) = b0;
+  ep = ir_append_entry_params(f1, entry);
+  (f2, ps) = ep;
+  f3 = ir_seal_block(ir_switch_to_block(f2, entry), entry);
+  x_p = ps[0] else #outOfBounds -> 0;
+  y_p = ps[1] else #outOfBounds -> 0;
+  o_p = ps[2] else #outOfBounds -> 0;
+  len_r = ps[4] else #outOfBounds -> 0;
+  a_bits = ps[5] else #outOfBounds -> 0;
+  p_va = ir_emit1(f3, "splat", vty, [a_bits], 0, "alpha");
+  (f4, v_a) = p_va;
+  p_z = ir_iconst(f4, #i64, 0);
+  (f5, zero) = p_z;
+  bv = ir_create_block(f5);
+  (f6, hdr) = bv;
+  bp = ir_append_block_param(f6, hdr, #i64);
+  (f7, iv) = bp;
+  bb = ir_create_block(f7);
+  (f8, body) = bb;
+  bd = ir_create_block(f8);
+  (f9, done) = bd;
+  f10 = ir_emit0(f9, "jump", #i64, [zero], hdr, "");
+  f11 = ir_switch_to_block(f10, hdr);
+  p_nx = ir_emit1(f11, "iadd_imm", #i64, [iv], lanes, "");
+  (f12, nx) = p_nx;
+  p_ok = ir_emit1(f12, "icmp", #i8, [nx, len_r], 0, "sle");
+  (f13, ok) = p_ok;
+  f14 = ir_emit0(f13, "brif", #i8, [ok], body, "done");
+  f15 = ir_seal_block(ir_switch_to_block(f14, body), body);
+  p_off = ir_emit1(f15, "imul_imm", #i64, [iv], esize, "");
+  (f16, off) = p_off;
+  p_vx = ir_emit1(f16, "load", vty, [x_p, off], 0, "");
+  (f17, vx) = p_vx;
+  p_vy = ir_emit1(f17, "load", vty, [y_p, off], 0, "");
+  (f18, vy) = p_vy;
+  p_m = ir_emit1(f18, mul_op, vty, [v_a, vx], 0, "");
+  (f19, vm) = p_m;
+  p_s = ir_emit1(f19, add_op, vty, [vm, vy], 0, "");
+  (f20, vs) = p_s;
+  f21 = ir_emit0(f20, "store", vty, [vs, o_p, off], 0, "");
+  f22 = ir_seal_block(ir_emit0(f21, "jump", #i64, [nx], hdr, ""), hdr);
+  f23 = ir_seal_block(ir_switch_to_block(f22, done), done);
+  ir_emit0(f23, "return", #i64, [zero], 0, "")
+}
+
+/// Builds a 3-region boundary-unswitched 3-point 1D stencil SSA IR function.
+///
+/// ## Params
+/// - [sym]: Kernel symbol name.
+/// - [elem]: Element carrier.
+/// - [wl_bits]: Left weight bits.
+/// - [wc_bits]: Center weight bits.
+/// - [wr_bits]: Right weight bits.
+///
+/// ## Returns
+/// Lowered [IrFunc].
+build_stencil_1d_ir(sym: Utf8String, elem: SimdElem, wl_bits: int, wc_bits: int, wr_bits: int) -> IrFunc {
+  vty = simd_vec_type(elem);
+  lanes = simd_elem_lanes_128(elem);
+  esize = simd_elem_byte_size(elem);
+  mul_op = if simd_elem_is_float(elem) then "fmul" else "imul";
+  add_op = if simd_elem_is_float(elem) then "fadd" else "iadd";
+  f0 = ir_func_new(sym, simd_kernel_sig());
+  b0 = ir_create_block(f0);
+  (f1, entry) = b0;
+  ep = ir_append_entry_params(f1, entry);
+  (f2, ps) = ep;
+  f3 = ir_seal_block(ir_switch_to_block(f2, entry), entry);
+  src_p = ps[0] else #outOfBounds -> 0;
+  dst_p = ps[2] else #outOfBounds -> 0;
+  len_r = ps[4] else #outOfBounds -> 0;
+  p_wl = ir_emit1(f3, "splat", vty, [], wl_bits, "wl");
+  (f4, v_wl) = p_wl;
+  p_wc = ir_emit1(f4, "splat", vty, [], wc_bits, "wc");
+  (f5, v_wc) = p_wc;
+  p_wr = ir_emit1(f5, "splat", vty, [], wr_bits, "wr");
+  (f6, v_wr) = p_wr;
+  p_one = ir_iconst(f6, #i64, 1);
+  (f7, one) = p_one;
+  p_end = ir_emit1(f7, "iadd_imm", #i64, [len_r], -1, "");
+  (f8, interior_end) = p_end;
+  bh = ir_create_block(f8);
+  (f9, hdr) = bh;
+  bp = ir_append_block_param(f9, hdr, #i64);
+  (f10, iv) = bp;
+  bb = ir_create_block(f10);
+  (f11, body) = bb;
+  bd = ir_create_block(f11);
+  (f12, done) = bd;
+  f13 = ir_emit0(f12, "jump", #i64, [one], hdr, "interior");
+  f14 = ir_switch_to_block(f13, hdr);
+  p_nx = ir_emit1(f14, "iadd_imm", #i64, [iv], lanes, "");
+  (f15, nx) = p_nx;
+  p_ok = ir_emit1(f15, "icmp", #i8, [nx, interior_end], 0, "sle");
+  (f16, ok) = p_ok;
+  f17 = ir_emit0(f16, "brif", #i8, [ok], body, "right_edge");
+  f18 = ir_seal_block(ir_switch_to_block(f17, body), body);
+  p_off = ir_emit1(f18, "imul_imm", #i64, [iv], esize, "");
+  (f19, off) = p_off;
+  p_vl = ir_emit1(f19, "load", vty, [src_p, off], -esize, "left");
+  (f20, vl) = p_vl;
+  p_vc = ir_emit1(f20, "load", vty, [src_p, off], 0, "center");
+  (f21, vc) = p_vc;
+  p_vr = ir_emit1(f21, "load", vty, [src_p, off], esize, "right");
+  (f22, vr) = p_vr;
+  p_t1 = ir_emit1(f22, mul_op, vty, [v_wl, vl], 0, "");
+  (f23, t1) = p_t1;
+  p_t2 = ir_emit1(f23, mul_op, vty, [v_wc, vc], 0, "");
+  (f24, t2) = p_t2;
+  p_t3 = ir_emit1(f24, mul_op, vty, [v_wr, vr], 0, "");
+  (f25, t3) = p_t3;
+  p_s1 = ir_emit1(f25, add_op, vty, [t1, t2], 0, "");
+  (f26, s1) = p_s1;
+  p_s2 = ir_emit1(f26, add_op, vty, [s1, t3], 0, "");
+  (f27, s2) = p_s2;
+  f28 = ir_emit0(f27, "store", vty, [s2, dst_p, off], 0, "");
+  f29 = ir_seal_block(ir_emit0(f28, "jump", #i64, [nx], hdr, ""), hdr);
+  f30 = ir_seal_block(ir_switch_to_block(f29, done), done);
+  p_z = ir_iconst(f30, #i64, 0);
+  (f31, zero) = p_z;
+  ir_emit0(f31, "return", #i64, [zero], 0, "")
+}

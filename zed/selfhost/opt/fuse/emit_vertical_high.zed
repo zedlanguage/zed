@@ -1,0 +1,192 @@
+//! High-ZIR consumer vertical fusion (`PrefixScan`, `Group`, `Reindex`, `Discard`).
+//!
+//! Mirrors: crates/zed-opt/src/fuse/emit_vertical_high.rs 1-to-1. Fuses an upstream producer chain into a
+//! High-ZIR terminal consumer (`PrefixScan`, `Group`, `Reindex`, or `Discard`) inside ONE guarded counted
+//! `Theta` loop, deforesting every intermediate container.
+//!
+//! ## Invariants
+//! - `PrefixScan` and `Group` require `chain.order_preserving`; `Group` also requires `chain.key_valid`.
+//! - `HighAppender` rejects unknown or `Set` output types and requires dense-identity proofs for `Array`
+//!   outputs of `HighReindex`.
+//! - Consumer preparation lives in `opt.fuse.emit_vertical_prepare`; this module emits the fused loop,
+//!   propagates `prep.batch.budget_hit` on zero-budget probes, and retires the consumer and producers.
+
+import opt.fuse.analyze_types.{HighNode, ModuleFuseView, high_op_src};
+
+import opt.fuse.emit_common.{GuardedThetaOut, close_guarded_theta, open_guarded_theta};
+
+import opt.fuse.emit_source.{emit_source_elem, emit_source_setup, source_kind_of};
+
+import opt.fuse.emit_stages.{emit_pipeline_body};
+
+import opt.fuse.emit_vertical_chain.{collect_producer_chain, mark_claimed};
+
+import opt.fuse.emit_vertical_prepare.{PreparedHigh, prepare_high_consumer};
+
+import opt.fuse.types.{PendingFusion};
+
+import opt.laws.clone.{node_span};
+
+import opt.laws.index.{ModuleIndex};
+
+import opt.laws.index_batch.{RewriteBatch, batch_mark_dead, batch_resolve, batch_substitute};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+/// Result returned by vertical consumer fusion attempts (`FuseTryOut`).
+///
+/// ## Fields
+/// - [ok]: `true` when fusion succeeded and [pending] is populated.
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [claimed]: Updated claimed node bitset.
+/// - [pending]: Emitted `PendingFusion` descriptor when [ok] is `true`.
+struct FuseTryOut {
+  ok: bool,
+  module: ZirModule,
+  batch: RewriteBatch,
+  claimed: [bool],
+  pending: PendingFusion,
+}
+
+/// Constructs an empty sentinel `PendingFusion` for absent [FuseTryOut] results.
+///
+/// ## Returns
+/// Default sentinel `PendingFusion`.
+empty_pending_fusion() -> PendingFusion = PendingFusion(
+  builder: #appender,
+  direction: #vertical,
+  producers: [],
+  consumers: [],
+  pre_compact_theta: -1,
+  deforested_intermediates: [],
+  has_layout_bijection: false,
+  is_affine_layout: true,
+  linear_stride_eligible: true,
+  preserves_unique_reuse: false,
+  fold_plans: [],
+);
+
+/// Retires [hn] and every producer node after the fused `Theta` is closed.
+///
+/// Substitutes the consumer output with the fused output slot, marks the consumer and producers dead and
+/// claimed, and builds the `PendingFusion` record (the tail of Rust `try_fuse_high_consumer`).
+///
+/// ## Params
+/// - [closed]: Closed guarded `Theta` (`GuardedThetaOut`).
+/// - [hn]: Target consumer `HighNode`.
+/// - [prep]: Successful `PreparedHigh`.
+/// - [claimed]: Per-node claimed bitset before this fusion.
+///
+/// ## Returns
+/// Successful [FuseTryOut].
+local finish_high_fusion(
+  closed: GuardedThetaOut,
+  hn: HighNode,
+  prep: PreparedHigh,
+  claimed: [bool],
+) -> FuseTryOut {
+  // The consumer output now reads the fused `Gamma` output at `prep.out_slot`.
+  b1 = batch_mark_dead(
+    batch_substitute(closed.batch, hn.out_val, get_int(closed.gamma_outs, prep.out_slot, -1)),
+    hn.node,
+  );
+  cl1 = mark_claimed(claimed, hn.node);
+  // Every producer node is deforested: tombstone it, claim it, and record it in order.
+  fin = loop i {
+    initial .b = b1;
+    initial .c = cl1;
+    initial .pids: [int] = [];
+    while i < prep.chain.producer_nodes.len;
+    pn = get_int(prep.chain.producer_nodes, i, -1);
+    b' = batch_mark_dead(b, pn);
+    c' = mark_claimed(c, pn);
+    pids' = pids.push(pn);
+  };
+  pf = PendingFusion(
+    builder: prep.builder,
+    direction: #vertical,
+    producers: fin.pids,
+    consumers: [hn.node],
+    pre_compact_theta: closed.theta_nid,
+    deforested_intermediates: fin.pids,
+    has_layout_bijection: prep.chain.layout.has_bijection,
+    is_affine_layout: prep.chain.layout.is_affine,
+    linear_stride_eligible: prep.chain.layout.linear_stride_eligible,
+    preserves_unique_reuse: prep.unique_reuse,
+    fold_plans: [],
+  );
+  FuseTryOut(ok: true, module: closed.module, batch: fin.b, claimed: fin.c, pending: pf)
+}
+
+/// Attempts to vertically fuse High-ZIR consumer [hn] with its upstream producer chain.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [hn]: Target consumer `HighNode`.
+/// - [claimed]: Per-node claimed bitset.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// [FuseTryOut] with `ok = true` and a `PendingFusion` on success.
+try_fuse_high_consumer(
+  m: ZirModule,
+  idx: ModuleIndex,
+  view: ModuleFuseView,
+  hn: HighNode,
+  claimed: [bool],
+  batch: RewriteBatch,
+) -> FuseTryOut {
+  miss = FuseTryOut(ok: false, module: m, batch:, claimed:, pending: empty_pending_fusion());
+  ch = collect_producer_chain(m, idx, view, hn.region, high_op_src(hn.op), 1, claimed, batch);
+  if !ch.ok || !source_kind_of(m, batch_resolve(batch, ch.chain.root_src)).ok { miss } else {
+    span = node_span(m, hn.node);
+    prep = prepare_high_consumer(m, batch, hn, ch.chain, span);
+    if !prep.ok {
+      FuseTryOut(ok: false, module: prep.module, batch: prep.batch, claimed:, pending: empty_pending_fusion())
+    } else {
+      setup = emit_source_setup(prep.module, prep.batch, hn.region, hn.node, prep.chain.root_src, span);
+      if !setup.ok {
+        FuseTryOut(
+          ok: false,
+          module: setup.module,
+          batch: setup.batch,
+          claimed:,
+          pending: empty_pending_fusion(),
+        )
+      } else {
+        hdr = open_guarded_theta(
+          setup.module,
+          setup.batch,
+          hn.region,
+          hn.node,
+          setup.iter,
+          prep.init_accs,
+          prep.acc_facts,
+          span,
+        );
+        el = emit_source_elem(hdr.module, hdr.batch, hdr.theta_body, setup.iter, hdr.idx_param, span);
+        body = emit_pipeline_body(
+          el.module,
+          el.batch,
+          idx,
+          hdr.theta_body,
+          hdr.idx_param,
+          el.key_val,
+          el.elem_val,
+          hdr.acc_params,
+          prep.acc_facts,
+          prep.chain.stages,
+          prep.terminal,
+          span,
+        );
+        closed = close_guarded_theta(body.module, body.batch, hdr, body.next_accs, span);
+        finish_high_fusion(closed, hn, prep, claimed)
+      }
+    }
+  }
+}

@@ -1,0 +1,185 @@
+//! Deterministic structural record field-name migration (`SchemaMigratePlan`, `design/05-08 §3.2(1)`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/migrate.rs 1-to-1.
+
+import driver.live_patch.types.{
+  FieldTypeTag,
+  LiveHeapState,
+  LivePatchError,
+  LivePatchReport,
+  LiveWord,
+  field_type_is_subtype,
+  live_heap_release,
+  live_heap_retain,
+};
+
+import resolve.deps.text.{int_to_str};
+
+import zir.arr.{get_str};
+
+/// Structural record field specification for deterministic [SchemaMigratePlan].
+///
+/// ## Fields
+/// - [name]: Structural field name.
+/// - [ty]: Semantic field [FieldTypeTag].
+/// - [default_int]: Optional scalar initializer when a field is newly added.
+struct SchemaFieldSpec { name: Utf8String, ty: FieldTypeTag, default_int: #none | #some(int) }
+
+/// Deterministic structural record migration plan (`design/05-08 §3.2(1)`).
+///
+/// ## Fields
+/// - [old_schema_id]: Old schema identifier.
+/// - [new_schema_id]: New schema identifier.
+/// - [target_fields]: Ordered field definitions of the target schema.
+struct SchemaMigratePlan { old_schema_id: int, new_schema_id: int, target_fields: [SchemaFieldSpec] }
+
+/// Typed live record field holding a semantic type tag and owned [LiveWord].
+///
+/// ## Fields
+/// - [ty]: Semantic [FieldTypeTag].
+/// - [word]: Owned [LiveWord] residing in [LiveHeapState].
+struct TypedFieldWord { ty: FieldTypeTag, word: LiveWord }
+
+/// Live structural record holding named Perceus-RC [TypedFieldWord] fields.
+///
+/// ## Fields
+/// - [schema_id]: Current schema identifier.
+/// - [fields]: Named fields carrying exact semantic type tags and owned values.
+struct LiveRecordValue { schema_id: int, fields: Map(Utf8String, TypedFieldWord) }
+
+/// Outcome of applying a [SchemaMigratePlan] to a [LiveRecordValue].
+///
+/// ## Variants
+/// - [#migrated(int, int, int)]: `(fields_transferred, fields_added, fields_dropped)`.
+/// - [#incompatible(Utf8String, Utf8String)]: `(field, reason)` — original record preserved untouched.
+type MigrateOutcome = #migrated(int, int, int) | #incompatible(Utf8String, Utf8String);
+
+/// Validates field-name uniqueness, type subtyping, and default initializers before mutating [old_fields].
+///
+/// ## Params
+/// - [old_fields]: Current record fields.
+/// - [plan]: Candidate [SchemaMigratePlan].
+///
+/// ## Returns
+/// `#none` when compatible, or `#some((field, reason))` on the first incompatibility.
+validate_migration_compatibility(
+  old_fields: Map(Utf8String, TypedFieldWord),
+  plan: SchemaMigratePlan,
+) -> #none | #some((Utf8String, Utf8String)) {
+  loop i {
+    initial seen: Set(Utf8String) = Set();
+    initial .err: #none | #some((Utf8String, Utf8String)) = #none;
+    while i < plan.target_fields.len && match err { #none -> true, _ -> false };
+    (next_seen, next_err) = match plan.target_fields[i] {
+      #outOfBounds -> (seen, err),
+      spec -> if seen.contains(spec.name) { (seen, #some((spec.name, "duplicate target field name"))) } else {
+        s1 = seen.insert(spec.name);
+        e1 = match old_fields.get(spec.name) {
+          #notFound -> match spec.default_int {
+            #none -> #some((spec.name, "new field lacks deterministic default initializer")),
+            #some(_) -> if !field_type_is_subtype(#ftInt, spec.ty) {
+              #some((spec.name, "integer default incompatible with target type"))
+            } else { err },
+          },
+          prev -> if !field_type_is_subtype(prev.ty, spec.ty) {
+            #some((spec.name, "incompatible type narrowing"))
+          } else { err },
+        };
+        (s1, e1)
+      },
+    };
+    seen' = next_seen;
+    err' = next_err;
+  }.err
+}
+
+/// Releases every leftover dropped field word in [rem] from [heap].
+local release_dropped_fields(heap: LiveHeapState, rem: Map(Utf8String, TypedFieldWord)) -> #ok(
+  (LiveHeapState, int),
+)
+  | #err(LivePatchError) {
+  drop_keys = rem.keys();
+  st = loop i {
+    initial .h = heap;
+    initial .err: LivePatchError | #none = #none;
+    while i < drop_keys.len && match err { #none -> true, _ -> false };
+    k = get_str(drop_keys, i, "");
+    (nh, ne) = match rem.get(k) {
+      #notFound -> (h, err),
+      fw -> match live_heap_release(h, fw.word) { #err(e) -> (h, e), #ok(h2) -> (h2, err) },
+    };
+    h' = nh;
+    err' = ne;
+  };
+  match st.err { #none -> #ok((st.h, drop_keys.len)), e -> #err(e) }
+}
+
+/// Applies [plan] to [rec], moving surviving fields in `O(1)` and releasing removed fields via Perceus RC.
+apply_record_migration(
+  heap: LiveHeapState,
+  rec: LiveRecordValue,
+  plan: SchemaMigratePlan,
+  report: LivePatchReport,
+) -> #ok((LiveHeapState, LiveRecordValue, LivePatchReport, MigrateOutcome)) | #err(LivePatchError) {
+  if rec.schema_id != plan.old_schema_id {
+    reason = "expected schema " ++ int_to_str(plan.old_schema_id) ++ ", found " ++ int_to_str(rec.schema_id);
+    #ok((heap, rec, report, #incompatible("<schema>", reason)))
+  } else {
+    match validate_migration_compatibility(rec.fields, plan) {
+      #some(pair) -> {
+        (field, reason) = pair;
+        #ok((heap, rec, report, #incompatible(field, reason)))
+      },
+      #none -> {
+        built = loop i {
+          initial .cur_h = heap;
+          initial .rem = rec.fields;
+          initial .next_f: Map(Utf8String, TypedFieldWord) = Map();
+          initial .transferred = 0;
+          initial .added = 0;
+          while i < plan.target_fields.len;
+          (nh, nrem, nf, ntr, nadd) = match plan.target_fields[i] {
+            #outOfBounds -> (cur_h, rem, next_f, transferred, added),
+            spec -> match rem.get(spec.name) {
+              #notFound -> {
+                init_val = match spec.default_int { #none -> 0, #some(v) -> v };
+                w = #lwInt(init_val);
+                (
+                  live_heap_retain(cur_h, w),
+                  rem,
+                  next_f.set(spec.name, TypedFieldWord(ty: spec.ty, word: w)),
+                  transferred,
+                  added + 1,
+                )
+              },
+              existing -> (
+                cur_h,
+                rem.remove(spec.name),
+                next_f.set(spec.name, TypedFieldWord(ty: spec.ty, word: existing.word)),
+                transferred + 1,
+                added,
+              ),
+            },
+          };
+          cur_h' = nh;
+          rem' = nrem;
+          next_f' = nf;
+          transferred' = ntr;
+          added' = nadd;
+        };
+        match release_dropped_fields(built.cur_h, built.rem) {
+          #err(e) -> #err(e),
+          #ok(pair) -> {
+            (h2, dropped) = pair;
+            next_rec = LiveRecordValue(schema_id: plan.new_schema_id, fields: built.next_f);
+            next_rep = report with {
+              values_dropped_perceus = report.values_dropped_perceus + dropped,
+              values_migrated = report.values_migrated + 1,
+            };
+            #ok((h2, next_rec, next_rep, #migrated(built.transferred, built.added, dropped)))
+          },
+        }
+      },
+    }
+  }
+}

@@ -1,0 +1,175 @@
+//! Re-entrant `@fuel(n)` public trampolines and post-external-call exhaustion checks.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_lower_fuel/trampoline.rs
+
+import codegen.s3_core.abi.{ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  IrModule,
+  IrSig,
+  ir_alloc_slot,
+  ir_append_entry_params,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_func_new,
+  ir_iconst,
+  ir_module_define_func,
+  ir_seal_block,
+  ir_switch_to_block,
+};
+
+import codegen.ssa_lower_fuel.cleanup.{emit_fuel_exhausted_return};
+
+/// Byte offset of the `tripped: u64` flag inside the 16-byte stack fuel counter `[rem, tripped]`.
+FUEL_TRIPPED_OFFSET = 8;
+
+/// Marks `tripped = 1` at `fuel_ptr + FUEL_TRIPPED_OFFSET` in [f].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [fuel_ptr]: Stack fuel slot address register.
+///
+/// ## Returns
+/// Updated [IrFunc].
+mark_fuel_tripped_ir(f: IrFunc, fuel_ptr: int) -> IrFunc {
+  p1 = ir_iconst(f, #i64, 1);
+  (f1, one) = p1;
+  ir_emit0(f1, "store", #i64, [one, fuel_ptr], FUEL_TRIPPED_OFFSET, "tripped")
+}
+
+/// Emits one `@fuel(n)` step decrement check branching to [exhaust_blk] when `rem == 0`.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [fuel_ptr]: Stack fuel slot address register.
+/// - [exhaust_blk]: Target block on fuel exhaustion.
+///
+/// ## Returns
+/// Pair `(updated_func, continue_block_id)`.
+emit_fuel_step_branch_ir(f: IrFunc, fuel_ptr: int, exhaust_blk: int) -> (IrFunc, int) {
+  p1 = ir_emit1(f, "load", #i64, [fuel_ptr], 0, "fuel_rem");
+  (f1, rem) = p1;
+  p2 = ir_emit1(f1, "icmp_imm", #i8, [rem], 0, "eq");
+  (f2, is_zero) = p2;
+  b1 = ir_create_block(f2);
+  (f3, cont_blk) = b1;
+  f4 = ir_emit0(f3, "brif", #i8, [is_zero], exhaust_blk, "fuel_step");
+  f5 = ir_seal_block(ir_switch_to_block(f4, cont_blk), cont_blk);
+  p3 = ir_emit1(f5, "iadd_imm", #i64, [rem], -1, "");
+  (f6, dec_rem) = p3;
+  f7 = ir_emit0(f6, "store", #i64, [dec_rem, fuel_ptr], 0, "fuel_rem");
+  (f7, cont_blk)
+}
+
+/// Defines a re-entrant `@fuel(n)` public trampoline (`zed_fn_{fid}` or `zed_fn_{fid}_rest`) in [m].
+///
+/// ## Params
+/// - [m]: Target [IrModule].
+/// - [target_id]: Declared trampoline function ID.
+/// - [name]: Trampoline symbol name.
+/// - [sig]: Trampoline signature.
+/// - [worker_name]: Companion worker symbol name (`zed_fn_{fid}_fueled`).
+/// - [scc_id]: Dense SCC identifier.
+/// - [limit]: Configured `@fuel(limit)` step budget.
+/// - [fuel_atom]: Raw `SymId` of `#fuelExhausted`.
+/// - [result_reprs]: Declared return value representations.
+///
+/// ## Returns
+/// Updated [IrModule] with the trampoline defined.
+define_fuel_trampoline_sig(
+  m: IrModule,
+  target_id: int,
+  name: Utf8String,
+  sig: IrSig,
+  worker_name: Utf8String,
+  scc_id: int,
+  limit: int,
+  fuel_atom: int,
+  result_reprs: [ValRepr],
+) -> IrModule {
+  f0 = ir_func_new(name, sig);
+  b0 = ir_create_block(f0);
+  (f1, entry) = b0;
+  ep = ir_append_entry_params(f1, entry);
+  (f2, raw_params) = ep;
+  f3 = ir_seal_block(ir_switch_to_block(f2, entry), entry);
+  ctx_reg = raw_params[0] else #outOfBounds -> 0;
+  sp = ir_alloc_slot(f3, 16, 3);
+  (f4, slot_id) = sp;
+  p_rem = ir_iconst(f4, #i64, limit);
+  (f5, init_rem) = p_rem;
+  p_trp = ir_iconst(f5, #i64, 0);
+  (f6, init_trp) = p_trp;
+  f7 = ir_emit0(f6, "stack_store", #i64, [init_rem], slot_id, "0");
+  f8 = ir_emit0(f7, "stack_store", #i64, [init_trp], slot_id, "8");
+  p_addr = ir_emit1(f8, "stack_addr", #i64, [], slot_id, "");
+  (f9, slot_ptr) = p_addr;
+  p_scc = ir_iconst(f9, #i32, scc_id);
+  (f10, scc_reg) = p_scc;
+  p_ent = ir_emit1(f10, "call", #i64, [ctx_reg, scc_reg, slot_ptr], 0, "zed_rt_fuel_enter");
+  (f11, active_ptr) = p_ent;
+  p_eq = ir_emit1(f11, "icmp", #i8, [active_ptr, slot_ptr], 0, "eq");
+  (f12, is_fresh) = p_eq;
+  bf = ir_create_block(f12);
+  (f13, fresh_blk) = bf;
+  br = ir_create_block(f13);
+  (f14, reenter_blk) = br;
+  f15 = ir_emit0(f14, "brif", #i8, [is_fresh], fresh_blk, "reenter");
+  // Fresh SCC entry path: invoke worker, pop scope, return.
+  f16 = ir_seal_block(ir_switch_to_block(f15, fresh_blk), fresh_blk);
+  w_args = raw_params.push(active_ptr);
+  wc = ir_emit_inst(f16, "call", #i64, w_args, 0, worker_name, sig.returns.len);
+  (f17, rets) = wc;
+  f18 = ir_emit0(f17, "call", #i64, [ctx_reg, scc_reg], 0, "zed_rt_fuel_exit");
+  f19 = ir_emit0(f18, "return", #i64, rets, 0, "");
+  // Re-entry path: charge one step on outer counter, return `#fuelExhausted` on exhaustion.
+  f20 = ir_seal_block(ir_switch_to_block(f19, reenter_blk), reenter_blk);
+  be = ir_create_block(f20);
+  (f21, exhaust_blk) = be;
+  stp = emit_fuel_step_branch_ir(f21, active_ptr, exhaust_blk);
+  (f22, _cont_blk) = stp;
+  wc2 = ir_emit_inst(f22, "call", #i64, w_args, 0, worker_name, sig.returns.len);
+  (f23, rets2) = wc2;
+  f24 = ir_emit0(f23, "return", #i64, rets2, 0, "");
+  f25 = ir_seal_block(ir_switch_to_block(f24, exhaust_blk), exhaust_blk);
+  f26 = mark_fuel_tripped_ir(f25, active_ptr);
+  f27 = emit_fuel_exhausted_return(f26, fuel_atom, result_reprs);
+  ir_module_define_func(m, target_id, f27)
+}
+
+/// Emits a post-external-call check testing whether the active SCC fuel counter tripped during a call.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [fuel_ptr]: Active stack fuel pointer register.
+/// - [exhaust_blk]: Early-exit cleanup block on trip.
+///
+/// ## Returns
+/// Pair `(updated_func, continue_block_id)`.
+emit_post_external_direct_fuel_check(f: IrFunc, fuel_ptr: int, exhaust_blk: int) -> (IrFunc, int) {
+  p1 = ir_emit1(f, "load", #i64, [fuel_ptr], FUEL_TRIPPED_OFFSET, "tripped");
+  (f1, trp) = p1;
+  p2 = ir_emit1(f1, "icmp_imm", #i8, [trp], 0, "ne");
+  (f2, is_trp) = p2;
+  bc = ir_create_block(f2);
+  (f3, cont_blk) = bc;
+  f4 = ir_emit0(f3, "brif", #i8, [is_trp], exhaust_blk, "post_fuel");
+  f5 = ir_seal_block(ir_switch_to_block(f4, cont_blk), cont_blk);
+  (f5, cont_blk)
+}
+
+/// Emits a post-non-SCC-call fuel trip check identical to [emit_post_external_direct_fuel_check].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [fuel_ptr]: Active stack fuel pointer register.
+/// - [exhaust_blk]: Early-exit cleanup block on trip.
+///
+/// ## Returns
+/// Pair `(updated_func, continue_block_id)`.
+emit_post_non_scc_fuel_check(f: IrFunc, fuel_ptr: int, exhaust_blk: int) -> (IrFunc, int) {
+  emit_post_external_direct_fuel_check(f, fuel_ptr, exhaust_blk)
+}

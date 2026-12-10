@@ -1,0 +1,340 @@
+//! RVSDG `Theta` stream-to-fold emitter for `ThetaStreamToFold` in `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_lower_stream.rs (`emit_opt_stream_theta`,
+//! `opt_gamma_branches_for_push`, `emit_opt_filter_gamma`, `inline_opt_fold_step`).
+//!
+//! ## Invariants
+//! - Replaces the array-building producer `Theta` + guarded consumer fold `Gamma` with ONE `Theta` loop
+//!   carrying the scalar fold accumulator directly in place of the intermediate array.
+//! - Supports both direct `ArrayPush` inside `prod_body` and filter-guarded `ArrayPush` inside a nested
+//!   `Gamma` branch.
+
+import opt.rec_fuse.analyze_core.{ThetaStreamCand};
+
+import opt.rec_fuse.analyze_helpers.{topo_nodes};
+
+import opt.rec_fuse.zir_ops.{
+  index_of_int,
+  rf_edge_fact,
+  rf_empty_node,
+  rf_empty_region,
+  rf_node_inputs,
+  rf_node_outputs,
+  rf_region_slice,
+};
+
+import opt.rec_fuse_builder.{
+  OptCloneScratch,
+  OptEmitter,
+  opt_emitter_create_region,
+  opt_emitter_emit_gamma,
+  opt_emitter_emit_theta,
+  opt_emitter_map_val,
+  opt_emitter_set_region_results,
+};
+
+import opt.rec_fuse_lower.{clone_node_opt};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{contains_int, get_int, slice_ints};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Inlines the consumer fold-body step in place of `ArrayPush(acc, elem)` (`inline_opt_fold_step`).
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [e]: Active `OptEmitter`.
+/// - [dst_r]: Destination region (`ThetaBody` or filter `GammaBranch`).
+/// - [push_nid]: Replaced `ArrayPush` `NodeId`.
+/// - [c]: Matched `ThetaStreamCand`.
+/// - [sc]: Active `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with updated `.e` and `.sc`.
+local inline_opt_fold_step(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  dst_r: RegionId,
+  push_nid: NodeId,
+  c: ThetaStreamCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch } {
+  push_ins = rf_node_inputs(m, push_nid);
+  m_acc = opt_emitter_map_val(e, sc.vmap, get_int(push_ins, 0, -1));
+  m_el = opt_emitter_map_val(m_acc.e, sc.vmap, get_int(push_ins, 1, -1));
+  vm1 = sc.vmap.set(c.cons_acc_param, m_acc.val).set(c.cons_elem_val, m_el.val);
+  ord = topo_nodes(region_orders, c.cons_body);
+  cl = loop i {
+    initial .em = m_el.e;
+    initial .cur_sc = sc with { vmap = vm1 };
+    while i < ord.len;
+    cnid = get_int(ord, i, -1);
+    if cnid != c.cons_get_node && !contains_int(c.cons_step_skip, cnid) {
+      st = clone_node_opt(m, region_orders, em, dst_r, cnid, cur_sc);
+      em' = st.e;
+      cur_sc' = st.sc;
+    };
+  };
+  m_nxt = opt_emitter_map_val(cl.em, cl.cur_sc.vmap, c.cons_next_acc);
+  p_outs = rf_node_outputs(m, push_nid);
+  vm2 = if p_outs.len > 0 { cl.cur_sc.vmap.set(get_int(p_outs, 0, -1), m_nxt.val) } else { cl.cur_sc.vmap };
+  .e = m_nxt.e;
+  .sc = cl.cur_sc with { vmap = vm2 };
+}
+
+/// Returns the branch list of [nid] if it is a `Gamma` directly containing [push_node].
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [nid]: Candidate `Gamma` `NodeId`.
+/// - [push_node]: Target `ArrayPush` `NodeId`.
+///
+/// ## Returns
+/// Record with `.has` and `.brs`.
+local opt_gamma_branches_for_push(m: ZirModule, nid: NodeId, push_node: NodeId) -> {
+  has: bool,
+  brs: [RegionId],
+} {
+  nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+  brs = match nd.kind { #gamma(b) -> rf_region_slice(m, b), _ -> [] };
+  target_r = (m.nodes[push_node] else #outOfBounds -> rf_empty_node()).region;
+  if brs.len > 0 && contains_int(brs, target_r) {
+    .has = true;
+    .brs = brs;
+  } else {
+    .has = false;
+    .brs = [];
+  }
+}
+
+/// Clones one filter branch [br] into a fresh `GammaBranch` region of the fused `ThetaBody`.
+///
+/// The producer's `ArrayPush` node is replaced by the inlined fold step; every other node is cloned as is.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [e]: Active `OptEmitter`.
+/// - [br]: Original branch `RegionId`.
+/// - [specs]: Parameter specs of the new branch region.
+/// - [c]: Matched `ThetaStreamCand`.
+/// - [sc]: Active `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with updated `.e`, `.sc`, and the new branch `.region_id`.
+local emit_opt_filter_branch(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  br: RegionId,
+  specs: [ParamSpec],
+  c: ThetaStreamCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch, region_id: RegionId } {
+  cr = opt_emitter_create_region(e, #gammaBranch, specs);
+  orig_b = m.regions[br] else #outOfBounds -> rf_empty_region();
+  vm1 = loop j {
+    initial .vm = sc.vmap;
+    while j < orig_b.params.len && j < cr.param_vals.len;
+    vm' = vm.set(get_int(orig_b.params, j, -1), get_int(cr.param_vals, j, 0));
+  }.vm;
+  bord = topo_nodes(region_orders, br);
+  bcl = loop j {
+    initial .ee = cr.e;
+    initial .bsc = sc with { vmap = vm1 };
+    while j < bord.len;
+    cnid = get_int(bord, j, -1);
+    st = if cnid == c.prod_push_node {
+      inline_opt_fold_step(m, region_orders, ee, cr.region_id, cnid, c, bsc)
+    } else { clone_node_opt(m, region_orders, ee, cr.region_id, cnid, bsc) };
+    ee' = st.e;
+    bsc' = st.sc;
+  };
+  rm = loop j {
+    initial .ee = bcl.ee;
+    initial .rs: [ValueId] = [];
+    while j < orig_b.results.len;
+    mv = opt_emitter_map_val(ee, bcl.bsc.vmap, get_int(orig_b.results, j, -1));
+    ee' = mv.e;
+    rs' = rs.push(mv.val);
+  };
+  .e = opt_emitter_set_region_results(rm.ee, cr.region_id, rm.rs);
+  .sc = bcl.bsc;
+  .region_id = cr.region_id;
+}
+
+/// Rewrites a filter `Gamma` inside `ThetaStreamToFold`, replacing `ArrayPush` with the fold step.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [e]: Active `OptEmitter`.
+/// - [tb_f]: Fused `ThetaBody` `RegionId`.
+/// - [gamma_nid]: Original filter `Gamma` `NodeId`.
+/// - [brs]: Original branch `RegionId`s.
+/// - [arr_orig_param]: Original array loop-param `ValueId`.
+/// - [acc_fact]: Scalar accumulator `EdgeFact`.
+/// - [c]: Matched `ThetaStreamCand`.
+/// - [sc]: Active `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with updated `.e` and `.sc`.
+local emit_opt_filter_gamma(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  tb_f: RegionId,
+  gamma_nid: NodeId,
+  brs: [RegionId],
+  arr_orig_param: ValueId,
+  acc_fact: EdgeFact,
+  c: ThetaStreamCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch } {
+  sp = span_synthetic();
+  g_ins = rf_node_inputs(m, gamma_nid);
+  g_outs_orig = rf_node_outputs(m, gamma_nid);
+  mp = opt_emitter_map_val(e, sc.vmap, get_int(g_ins, 0, -1));
+  orig_fwds = slice_ints(g_ins, 1, g_ins.len);
+  mf = loop i {
+    initial .em = mp.e;
+    initial .vals: [ValueId] = [];
+    while i < orig_fwds.len;
+    mv = opt_emitter_map_val(em, sc.vmap, get_int(orig_fwds, i, -1));
+    em' = mv.e;
+    vals' = vals.push(mv.val);
+  };
+  arr_fwd_idx = index_of_int(orig_fwds, arr_orig_param);
+  specs = loop i {
+    initial .ss: [ParamSpec] = [];
+    while i < orig_fwds.len;
+    f = if i == arr_fwd_idx then acc_fact else rf_edge_fact(m, get_int(orig_fwds, i, -1));
+    ss' = ss.push(param_spec_new(f));
+  }.ss;
+  prod_reg = m.regions[c.prod_body] else #outOfBounds -> rf_empty_region();
+  arr_orig_res = get_int(prod_reg.results, 1 + c.prod_arr_slot, -1);
+  out_facts = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < g_outs_orig.len;
+    ov = get_int(g_outs_orig, i, -1);
+    fs' = fs.push(if ov == arr_orig_res then acc_fact else rf_edge_fact(m, ov));
+  }.fs;
+  built_brs = loop bi {
+    initial .em = mf.em;
+    initial .cur_sc = sc;
+    initial .nbrs: [RegionId] = [];
+    while bi < brs.len;
+    br = get_int(brs, bi, -1);
+    eb = emit_opt_filter_branch(m, region_orders, em, br, specs, c, cur_sc);
+    em' = eb.e;
+    cur_sc' = eb.sc;
+    nbrs' = nbrs.push(eb.region_id);
+  };
+  gm = opt_emitter_emit_gamma(built_brs.em, tb_f, mp.val, mf.vals, built_brs.nbrs, out_facts, sp);
+  vm_fin = loop i {
+    initial .vm = built_brs.cur_sc.vmap;
+    while i < g_outs_orig.len && i < gm.outputs.len;
+    vm' = vm.set(get_int(g_outs_orig, i, -1), get_int(gm.outputs, i, 0));
+  }.vm;
+  .e = gm.e;
+  .sc = built_brs.cur_sc with { vmap = vm_fin, nmap = built_brs.cur_sc.nmap.set(gamma_nid, gm.node_id) };
+}
+
+/// Emits the single fused `Theta` replacing `prod_theta` + guarded `cons_gamma`.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [e]: Active `OptEmitter`.
+/// - [dst_r]: Destination caller `RegionId`.
+/// - [c]: Matched `ThetaStreamCand`.
+/// - [sc]: Active `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with updated `.e`, `.sc`, and emitted `.theta_nid`.
+emit_opt_stream_theta(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  dst_r: RegionId,
+  c: ThetaStreamCand,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch, theta_nid: NodeId } {
+  sp = span_synthetic();
+  prod_ins = rf_node_inputs(m, c.prod_theta);
+  k = c.prod_arr_slot;
+  m_acc = opt_emitter_map_val(e, sc.vmap, c.cons_init_acc);
+  acc_fact = rf_edge_fact(m, c.cons_init_acc);
+  m_inits = loop i {
+    initial .em = m_acc.e;
+    initial .vals: [ValueId] = [];
+    while i < k;
+    mv = opt_emitter_map_val(em, sc.vmap, get_int(prod_ins, i, -1));
+    em' = mv.e;
+    vals' = vals.push(mv.val);
+  };
+  inits = m_inits.vals.push(m_acc.val);
+  orig_tb = m.regions[c.prod_body] else #outOfBounds -> rf_empty_region();
+  theta_facts0 = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < k;
+    fs' = fs.push(rf_edge_fact(m, get_int(orig_tb.params, i, -1)));
+  }.fs;
+  theta_facts = theta_facts0.push(acc_fact);
+  theta_specs = loop i {
+    initial .ss: [ParamSpec] = [];
+    while i < theta_facts.len;
+    ss' = ss.push(param_spec_new(theta_facts[i] else #outOfBounds -> rf_edge_fact(m, -1)));
+  }.ss;
+  cr = opt_emitter_create_region(m_inits.em, #thetaBody, theta_specs);
+  tb_f = cr.region_id;
+  tp_f = cr.param_vals;
+  vm1 = loop i {
+    initial .vm = sc.vmap;
+    while i < orig_tb.params.len && i < tp_f.len;
+    vm' = vm.set(get_int(orig_tb.params, i, -1), get_int(tp_f, i, 0));
+  }.vm;
+  arr_orig_param = get_int(orig_tb.params, k, -1);
+  pord = topo_nodes(region_orders, c.prod_body);
+  cl = loop i {
+    initial .em = cr.e;
+    initial .cur_sc = sc with { vmap = vm1 };
+    while i < pord.len;
+    nid = get_int(pord, i, -1);
+    gb = opt_gamma_branches_for_push(m, nid, c.prod_push_node);
+    st = if nid == c.prod_push_node {
+      inline_opt_fold_step(m, region_orders, em, tb_f, nid, c, cur_sc)
+    } else if gb.has {
+      emit_opt_filter_gamma(m, region_orders, em, tb_f, nid, gb.brs, arr_orig_param, acc_fact, c, cur_sc)
+    } else { clone_node_opt(m, region_orders, em, tb_f, nid, cur_sc) };
+    em' = st.e;
+    cur_sc' = st.sc;
+  };
+  rm = loop i {
+    initial .em = cl.em;
+    initial .rs: [ValueId] = [];
+    while i < orig_tb.results.len;
+    mv = opt_emitter_map_val(em, cl.cur_sc.vmap, get_int(orig_tb.results, i, -1));
+    em' = mv.e;
+    rs' = rs.push(mv.val);
+  };
+  e_res = opt_emitter_set_region_results(rm.em, tb_f, rm.rs);
+  th = opt_emitter_emit_theta(e_res, dst_r, tb_f, inits, theta_facts, sp);
+  c_outs = rf_node_outputs(m, c.cons_gamma);
+  vm2 = if c_outs.len > 0 { cl.cur_sc.vmap.set(get_int(c_outs, 0, -1), get_int(th.outputs, k, 0)) } else {
+    cl.cur_sc.vmap
+  };
+  .e = th.e;
+  .sc = cl.cur_sc with { vmap = vm2, nmap = cl.cur_sc.nmap.set(c.cons_gamma, th.node_id) };
+  .theta_nid = th.node_id;
+}

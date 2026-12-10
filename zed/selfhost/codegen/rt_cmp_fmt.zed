@@ -1,0 +1,152 @@
+//! Iterative canonical string formatting for runtime `Word` values.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_cmp.rs
+
+import codegen.s2_core.abi.{internal_multi_payload_tag};
+
+import codegen.s2_core.bits.{int_str, u64_to_hex16};
+
+import codegen.s2_core.clif.{SimEntry, SimField, SimHeap, sim_get_slot};
+
+import num.int.{Int, int_from_zed, int_to_string};
+
+import rt.word.{Word, word_as_atom, word_as_bool, word_as_int, word_is_unit};
+
+import rt.word_atoms.{tag_f64};
+
+/// Decodes an inline `Int` or heap `#bigint` [Word] into exact `Int`.
+local fmt_word_to_int(h: SimHeap, w: Word) -> #none | #some(Int) {
+  match word_as_int(w) {
+    #none -> match sim_get_slot(h, w) {
+      #some(sl) -> match sl.obj { #bigint(n) -> #some(n), _ -> #none },
+      #none -> #none,
+    },
+    n -> #some(int_from_zed(n)),
+  }
+}
+
+/// Worklist step for iterative canonical `Word` formatting.
+local type FmtStep = #wordStep(Word) | #textStep(Utf8String);
+
+/// Formats any runtime [Word] into deterministic canonical string encoding exact identity.
+format_word_canonical_impl(h: SimHeap, word: Word) -> Utf8String {
+  empty_w: [FmtStep] = [];
+  loop {
+    initial work: [FmtStep] = [#wordStep(word)];
+    initial .out = "";
+    while work.len > 0;
+    (rest, step) = work.pop() else #empty -> (empty_w, #textStep(""));
+    match step {
+      #textStep(s) -> {
+        out' = out ++ s;
+        work' = rest;
+      },
+      #wordStep(w) -> {
+        (add_s, next_w) = format_one_word(h, w, rest);
+        out' = out ++ add_s;
+        work' = next_w;
+      },
+    };
+  }.out
+}
+
+/// Formats one [Word] step onto `(text_prefix, updated_worklist)`.
+local format_one_word(h: SimHeap, w: Word, work: [FmtStep]) -> (Utf8String, [FmtStep]) {
+  if word_is_unit(w) { ("unit", work) } else {
+    match word_as_bool(w) {
+      #none -> match fmt_word_to_int(h, w) {
+        #some(n) -> ("int:" ++ int_to_string(n), work),
+        #none -> if w.tag == tag_f64() { ("f64:0x" ++ u64_to_hex16(w.payload), work) } else {
+          match word_as_atom(w) {
+            #none -> format_heap_word(h, w, work),
+            id -> ("atom:" ++ int_str(id), work),
+          }
+        },
+      },
+      b -> (if b then "bool:true" else "bool:false", work),
+    }
+  }
+}
+
+/// Formats one heap-allocated [Word] step onto `(prefix, work)`.
+local format_heap_word(h: SimHeap, w: Word, work: [FmtStep]) -> (Utf8String, [FmtStep]) {
+  def_w = Word(tag: 0, payload: 0);
+  def_f = SimField(key: 0, value: def_w);
+  def_e = SimEntry(key: def_w, value: def_w);
+  match sim_get_slot(h, w) {
+    #none -> ("closure", work),
+    #some(sl) -> match sl.obj {
+      #rat(r) -> ("rat:" ++ int_to_string(r.num) ++ "/" ++ int_to_string(r.den), work),
+      #rope(s) -> ("str:\"" ++ s ++ "\"", work),
+      #bytes(bs) -> (fmt_bytes_canon(bs), work),
+      #tuple(xs) -> ("tuple:(", push_seq_fmt(xs, ")", work)),
+      #array(xs) -> ("array:[", push_seq_fmt(xs, "]", work)),
+      #pvec(xs) -> ("array:[", push_seq_fmt(xs, "]", work)),
+      #pset(xs) -> ("set:{", push_seq_fmt(xs, "}", work)),
+      #record(fs) -> {
+        w1 = loop i {
+          initial .wk = work.push(#textStep("}"));
+          while i < fs.len;
+          idx = fs.len - 1 - i;
+          f = fs[idx] else #outOfBounds -> def_f;
+          wk1 = wk.push(#wordStep(f.value)).push(#textStep("=")).push(#textStep(int_str(f.key)));
+          wk' = if idx > 0 then wk1.push(#textStep(",")) else wk1;
+        }.wk;
+        ("record:{", w1)
+      },
+      #pmap(es) -> {
+        w1 = loop i {
+          initial .wk = work.push(#textStep("}"));
+          while i < es.len;
+          idx = es.len - 1 - i;
+          e = es[idx] else #outOfBounds -> def_e;
+          wk1 = wk.push(#wordStep(e.value)).push(#textStep("=>")).push(#wordStep(e.key));
+          wk' = if idx > 0 then wk1.push(#textStep(",")) else wk1;
+        }.wk;
+        ("map:{", w1)
+      },
+      #atomPayload(id, pay) -> {
+        hdr = "atom:" ++ int_str(id) ++ "(";
+        match sim_get_slot(h, pay) {
+          #some(msl) -> match msl.obj {
+            #atomPayload(mid, inner) -> if mid == internal_multi_payload_tag() {
+              match sim_get_slot(h, inner) {
+                #some(tsl) -> match tsl.obj {
+                  #tuple(xs) -> (hdr, push_seq_fmt(xs, ")", work)),
+                  _ -> (hdr, work.push(#textStep(")")).push(#wordStep(pay))),
+                },
+                #none -> (hdr, work.push(#textStep(")")).push(#wordStep(pay))),
+              }
+            } else { (hdr, work.push(#textStep(")")).push(#wordStep(pay))) },
+            _ -> (hdr, work.push(#textStep(")")).push(#wordStep(pay))),
+          },
+          #none -> (hdr, work.push(#textStep(")")).push(#wordStep(pay))),
+        }
+      },
+      _ -> ("closure", work),
+    },
+  }
+}
+
+/// Formats raw byte list canonically as `"bytes:[b0,b1,...]"`.
+local fmt_bytes_canon(bs: [int]) -> Utf8String {
+  body = loop i {
+    initial .s = "bytes:[";
+    while i < bs.len;
+    v = int_str(bs[i] else #outOfBounds -> 0);
+    s' = if i == 0 then s ++ v else s ++ "," ++ v;
+  }.s;
+  body ++ "]"
+}
+
+/// Pushes a sequence of words followed by closing delimiter onto [work].
+local push_seq_fmt(items: [Word], close: Utf8String, work: [FmtStep]) -> [FmtStep] {
+  def_w = Word(tag: 0, payload: 0);
+  loop i {
+    initial .wk = work.push(#textStep(close));
+    while i < items.len;
+    idx = items.len - 1 - i;
+    w1 = wk.push(#wordStep(items[idx] else #outOfBounds -> def_w));
+    wk' = if idx > 0 then w1.push(#textStep(",")) else w1;
+  }.wk
+}

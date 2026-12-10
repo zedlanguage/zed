@@ -1,0 +1,281 @@
+//! ANF monomial representation, $O(n \log n)$ ordering, and $O(1)$ parity hash map.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/bool_anf.rs (companion `AnfMono`, `AnfPoly`, canonical
+//! descending-length-then-lexicographic sorting `cmp_anf_mono`, and `AnfParityMap` for $O(1)$ GF(2) product
+//! parity accumulation under `WorkBudget`).
+//!
+//! Invariants: each `AnfMono` holds strictly ascending atom `SymId` values; the parity map keeps one entry
+//! per distinct monomial, and its slot table stays below 50% load; `anf_pmap_finish` returns only odd-parity
+//! monomials, sorted by `cmp_anf_mono`. Complexity: $O(1)$ expected per toggle plus $O(\text{atoms})$ for
+//! hashing and comparison; amortized $O(1)$ table doubling; $O(n \log n)$ comparisons for the final sort.
+
+import ds.id.{fill_ints, ints_eq, set_int};
+
+import zir.arr.{get_int};
+
+// --- ANF Monomial & Sorting ---
+
+/// Lexicographically compares two integer arrays [a] and [b] (`-1`, `0`, `1`).
+local ints_cmp(a: [int], b: [int]) -> int {
+  lim = if a.len < b.len then a.len else b.len;
+  ord = loop i {
+    initial .res = 0;
+    while i < lim && res == 0;
+    va = get_int(a, i, 0);
+    vb = get_int(b, i, 0);
+    if va < vb {
+      res' = -1;
+    } else if va > vb {
+      res' = 1;
+    };
+  }.res;
+  if ord != 0 { ord } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Positive conjunction of strictly ascending atom `SymId`s (`[]` represents constant `1`).
+///
+/// ## Fields
+/// - [atoms]: strictly ascending deduplicated `SymId` array.
+struct AnfMono { atoms: [int] }
+
+/// Returns the constant-true ANF monomial `1` (`atoms == []`).
+anf_mono_one() -> AnfMono = AnfMono(atoms: []);
+
+/// Wrapper storing a sorted array of [AnfMono]s for memo tables.
+///
+/// ## Fields
+/// - [monos]: canonical sorted [AnfMono] list.
+struct AnfPoly { monos: [AnfMono] }
+
+/// Returns the zero ANF polynomial (`[]`).
+anf_poly_empty() -> AnfPoly = AnfPoly(monos: []);
+
+/// Compares two [AnfMono]s matching Rust `bool_anf::cmp_anf_mono`.
+///
+/// Orders longer conjunctions first (`b.len.cmp(a.len)`), breaking ties lexicographically by ascending atom
+/// `SymId` (`ints_cmp(a, b)`).
+///
+/// ## Params
+/// - [a]: left monomial.
+/// - [b]: right monomial.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+cmp_anf_mono(a: AnfMono, b: AnfMono) -> int {
+  if b.atoms.len < a.atoms.len { -1 } else if b.atoms.len > a.atoms.len { 1 } else {
+    ints_cmp(a.atoms, b.atoms)
+  }
+}
+
+/// Tests exact equality of two canonical [AnfMono]s [a] and [b].
+///
+/// ## Params
+/// - [a]: first monomial.
+/// - [b]: second monomial.
+///
+/// ## Returns
+/// `true` iff both atom arrays are identical.
+anf_mono_eq(a: AnfMono, b: AnfMono) -> bool = ints_eq(a.atoms, b.atoms);
+
+/// Computes a fast 64-bit hash key for [m].
+///
+/// ## Params
+/// - [m]: canonical [AnfMono].
+///
+/// ## Returns
+/// Deterministic non-negative 64-bit hash.
+anf_mono_hash(m: AnfMono) -> int {
+  mask64 = shl(1, 64) - 1;
+  loop i {
+    initial .h = bitAnd(m.atoms.len * 2654435761 + 1013904223, mask64);
+    while i < m.atoms.len;
+    a = get_int(m.atoms, i, 0);
+    h1 = bitXor(h, a * 2246822519);
+    h' = bitAnd(bitXor(h1, shr(h1, 17)) * 3266489917, mask64);
+  }.h
+}
+
+/// Replaces element [idx] of [xs] with [val] without RC=2 fallback.
+local anf_mono_set(xs: [AnfMono], idx: int, val: AnfMono) -> [AnfMono] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Allocates an [AnfMono] buffer of length [n].
+local anf_mono_fill(n: int) -> [AnfMono] {
+  z = anf_mono_one();
+  loop i {
+    initial .out: [AnfMono] = [];
+    while i < n;
+    out' = out.push(z);
+  }.out
+}
+
+/// Merges adjacent sorted [AnfMono] runs `[l0..mid)` and `[mid..r0)`.
+local merge_anf_runs(src: [AnfMono], dst: [AnfMono], l0: int, mid: int, r0: int) -> [AnfMono] {
+  loop {
+    initial i = l0;
+    initial j = mid;
+    initial w = l0;
+    initial .out = dst;
+    while w < r0;
+    ml = src[i] else #outOfBounds -> anf_mono_one();
+    mr = src[j] else #outOfBounds -> anf_mono_one();
+    take_left = j >= r0 || i < mid && cmp_anf_mono(ml, mr) <= 0;
+    if take_left {
+      out' = anf_mono_set(out, w, ml);
+      i' = i + 1;
+    } else {
+      out' = anf_mono_set(out, w, mr);
+      j' = j + 1;
+    };
+    w' = w + 1;
+  }.out
+}
+
+/// Sorts [monos] under [cmp_anf_mono] in $O(n \log n)$ iterative time.
+///
+/// ## Params
+/// - [monos]: unsorted [AnfMono] array.
+///
+/// ## Returns
+/// Canonically sorted [AnfMono] array.
+sort_anf_monos(monos: [AnfMono]) -> [AnfMono] {
+  n = monos.len;
+  if n <= 1 { monos } else {
+    loop {
+      initial width = 1;
+      initial .cur = monos;
+      while width < n;
+      next_buf = loop {
+        initial start = 0;
+        initial .dst = anf_mono_fill(n);
+        while start < n;
+        mr = start + width;
+        mid = if mr < n then mr else n;
+        er = start + width * 2;
+        r0 = if er < n then er else n;
+        dst' = merge_anf_runs(cur, dst, start, mid, r0);
+        start' = start + width * 2;
+      }.dst;
+      cur' = next_buf;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+// --- Open-Addressed GF(2) Parity Map (`AnfParityMap`) ---
+
+/// Entry pairing an [AnfMono] with its GF(2) parity bit (`odd == true` survives).
+///
+/// ## Fields
+/// - [mono]: canonical [AnfMono] key.
+/// - [odd]: `true` when encountered an odd number of times.
+struct AnfParityEntry { mono: AnfMono, odd: bool }
+
+/// Returns a default [AnfParityEntry] for typed array-indexing fallbacks.
+local anf_pe_empty() -> AnfParityEntry = AnfParityEntry(mono: anf_mono_one(), odd: false);
+
+/// Replaces element [idx] of [xs] with [val] without RC=2 fallback.
+local anf_pe_set(xs: [AnfParityEntry], idx: int, val: AnfParityEntry) -> [AnfParityEntry] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Open-addressed hash map tracking GF(2) parity per distinct [AnfMono].
+///
+/// ## Fields
+/// - [entries]: dense array of distinct [AnfParityEntry] items.
+/// - [slots]: power-of-two slot table storing indices into [entries] (`-1` = empty).
+struct AnfParityMap { entries: [AnfParityEntry], slots: [int] }
+
+/// Creates an empty [AnfParityMap].
+anf_pmap_new() -> AnfParityMap = AnfParityMap(entries: [], slots: fill_ints(16, -1));
+
+/// Inserts entry index [idx] with key [m] into [slots] assuming load factor `< 0.5`.
+local anf_pmap_slot_put(slots: [int], m: AnfMono, idx: int) -> [int] {
+  mask = slots.len - 1;
+  start = bitAnd(anf_mono_hash(m), mask);
+  pos = loop {
+    initial .p = start;
+    initial done = false;
+    while !done;
+    if get_int(slots, p, -1) < 0 {
+      done' = true;
+    } else {
+      p' = bitAnd(p + 1, mask);
+    };
+  }.p;
+  set_int(slots, pos, idx)
+}
+
+/// Doubles the slot table and rehashes all entries of [entries].
+local anf_pmap_grow(entries: [AnfParityEntry], old_cap: int) -> [int] {
+  fresh = fill_ints(old_cap * 2, -1);
+  loop i {
+    initial .acc = fresh;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> anf_pe_empty();
+    acc' = anf_pmap_slot_put(acc, e.mono, i);
+  }.acc
+}
+
+/// Toggles the GF(2) parity of [m] in [pm], returning `(updated_map, exceeded_limit)`.
+///
+/// ## Params
+/// - [pm]: active [AnfParityMap].
+/// - [m]: canonical [AnfMono] key.
+/// - [limit]: maximum permitted distinct entries (`WorkBudget.limit`).
+///
+/// ## Returns
+/// Tuple `(updated_map, exceeded_budget)`.
+anf_pmap_toggle(pm: AnfParityMap, m: AnfMono, limit: int) -> (AnfParityMap, bool) {
+  mask = pm.slots.len - 1;
+  start = bitAnd(anf_mono_hash(m), mask);
+  hit = loop {
+    initial p = start;
+    initial .found = -1;
+    initial done = false;
+    while !done;
+    cand = get_int(pm.slots, p, -1);
+    if cand < 0 {
+      done' = true;
+    } else {
+      cur = pm.entries[cand] else #outOfBounds -> anf_pe_empty();
+      if anf_mono_eq(cur.mono, m) {
+        found' = cand;
+        done' = true;
+      } else {
+        p' = bitAnd(p + 1, mask);
+      };
+    };
+  }.found;
+  if hit >= 0 {
+    prev = pm.entries[hit] else #outOfBounds -> anf_pe_empty();
+    upd = AnfParityEntry(mono: prev.mono, odd: !prev.odd);
+    (pm with { entries = anf_pe_set(pm.entries, hit, upd) }, false)
+  } else {
+    idx = pm.entries.len;
+    slots0 = if (idx + 1) * 2 >= pm.slots.len { anf_pmap_grow(pm.entries, pm.slots.len) } else { pm.slots };
+    slots1 = anf_pmap_slot_put(slots0, m, idx);
+    next = AnfParityMap(entries: pm.entries.push(AnfParityEntry(mono: m, odd: true)), slots: slots1);
+    (next, next.entries.len > limit)
+  }
+}
+
+/// Extracts all odd-parity [AnfMono]s from [pm] sorted canonically by [cmp_anf_mono].
+///
+/// ## Params
+/// - [pm]: populated [AnfParityMap].
+///
+/// ## Returns
+/// Canonically sorted surviving [AnfMono] array.
+anf_pmap_finish(pm: AnfParityMap) -> [AnfMono] {
+  surv = loop i {
+    initial .out: [AnfMono] = [];
+    while i < pm.entries.len;
+    e = pm.entries[i] else #outOfBounds -> anf_pe_empty();
+    if e.odd {
+      out' = out.push(e.mono);
+    };
+  }.out;
+  sort_anf_monos(surv)
+}

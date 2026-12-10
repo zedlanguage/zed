@@ -1,0 +1,161 @@
+//! Shared incremental `O(V + E)` module index construction and per-function role refresh.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_analyze.rs (`AnalyzeIdx::build`, `AnalyzeIdx::refresh_func_roles`,
+//! `detect_stage2_opt`). Shared data structures live in `opt.rec_fuse.analyze_core` and graph helpers live in
+//! `opt.rec_fuse.analyze_helpers`.
+//!
+//! ## Invariants
+//! - [analyze_idx_build] builds topological region orders, use counts (including keypath references),
+//!   remap/keypath indices, impurity masks, and per-function TRMC/fold/stage-2 classifications ONCE in
+//!   strictly `O(V + E)` time via `verify.rec_fuse_check_splice`.
+//! - [analyze_idx_refresh_func_roles] updates only function `fid` in `O(|fid|)` time.
+
+import opt.rec_fuse.analyze_core.{
+  AnalyzeIdx,
+  OptFoldOpt,
+  OptStage2Opt,
+  OptTrmcOpt,
+  opt_stage2_none,
+  opt_trmc_none,
+};
+
+import opt.rec_fuse.types.{RecFuseError};
+
+import opt.rec_fuse_analyze_effects.{compute_func_impure_mask};
+
+import opt.rec_fuse_analyze_rec.{detect_fold_consumer, detect_trmc_list, detect_trmc_stage2};
+
+import verify.rec_fuse_check_splice.{
+  compute_metadata_indices,
+  compute_module_region_orders,
+  compute_value_use_counts,
+};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Updates slot [idx] of `[OptTrmcOpt]` with Perceus `RC=1` ownership.
+///
+/// ## Params
+/// - [xs]: Owned TRMC role array.
+/// - [idx]: Function index.
+/// - [v]: Replacement `OptTrmcOpt`.
+///
+/// ## Returns
+/// Updated array.
+local set_trmc_opt(xs: [OptTrmcOpt], idx: int, v: OptTrmcOpt) -> [OptTrmcOpt] = if idx >= 0 && idx < xs.len {
+  empty_xs: [OptTrmcOpt] = [];
+  xs.set(idx, v) else #outOfBounds -> empty_xs
+} else { xs };
+
+/// Updates slot [idx] of `[OptFoldOpt]` with Perceus `RC=1` ownership.
+///
+/// ## Params
+/// - [xs]: Owned fold role array.
+/// - [idx]: Function index.
+/// - [v]: Replacement `OptFoldOpt`.
+///
+/// ## Returns
+/// Updated array.
+local set_fold_opt(xs: [OptFoldOpt], idx: int, v: OptFoldOpt) -> [OptFoldOpt] = if idx >= 0 && idx < xs.len {
+  empty_xs: [OptFoldOpt] = [];
+  xs.set(idx, v) else #outOfBounds -> empty_xs
+} else { xs };
+
+/// Updates slot [idx] of `[OptStage2Opt]` with Perceus `RC=1` ownership.
+///
+/// ## Params
+/// - [xs]: Owned stage-2 role array.
+/// - [idx]: Function index.
+/// - [v]: Replacement `OptStage2Opt`.
+///
+/// ## Returns
+/// Updated array.
+local set_stage2_opt(xs: [OptStage2Opt], idx: int, v: OptStage2Opt) -> [OptStage2Opt] = if idx >= 0
+  && idx < xs.len {
+  empty_xs: [OptStage2Opt] = [];
+  xs.set(idx, v) else #outOfBounds -> empty_xs
+} else { xs };
+
+/// Detects TRMC stage-2 role for [fid] when [trmc] is present (`detect_stage2_opt`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [fid]: Target `FuncId`.
+/// - [trmc]: Optional TRMC producer classification of [fid].
+///
+/// ## Returns
+/// Present `OptStage2Opt` when [trmc] also matches stage-2 map invariants.
+detect_stage2_opt(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  fid: FuncId,
+  trmc: OptTrmcOpt,
+) -> OptStage2Opt = if trmc.has then detect_trmc_stage2(m, idx, fid, trmc.val) else opt_stage2_none();
+
+/// Builds the full incremental `O(V + E)` `AnalyzeIdx` over [m] (`AnalyzeIdx::build`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Populated `AnalyzeIdx` or `#invalidZir` if topological scheduling fails.
+analyze_idx_build(m: ZirModule) -> AnalyzeIdx | RecFuseError = match compute_module_region_orders(m) {
+  #err(e) -> #invalidZir(e),
+  #ok(region_orders) -> {
+    use_counts = compute_value_use_counts(m);
+    meta = compute_metadata_indices(m);
+    func_impure = compute_func_impure_mask(m);
+    base_idx = AnalyzeIdx(
+      region_orders:,
+      use_counts:,
+      remap_index: meta.remap_index,
+      keypath_index: meta.keypath_index,
+      keypath_regions: meta.keypath_regions,
+      func_impure:,
+      trmcs: [],
+      folds: [],
+      stage2s: [],
+    );
+    fcount = m.funcs.len;
+    trmcs = loop fi {
+      initial .out: [OptTrmcOpt] = [];
+      while fi < fcount;
+      out' = out.push(detect_trmc_list(m, base_idx, fi));
+    }.out;
+    folds = loop fi {
+      initial .out: [OptFoldOpt] = [];
+      while fi < fcount;
+      out' = out.push(detect_fold_consumer(m, base_idx, fi));
+    }.out;
+    stage2s = loop fi {
+      initial .out: [OptStage2Opt] = [];
+      while fi < fcount;
+      t = trmcs[fi] else #outOfBounds -> opt_trmc_none();
+      out' = out.push(detect_stage2_opt(m, base_idx, fi, t));
+    }.out;
+    base_idx with { trmcs = trmcs, folds = folds, stage2s = stage2s }
+  },
+};
+
+/// Refreshes TRMC/fold/stage-2 roles for rewritten function [fid] in `O(|fid|)` time.
+///
+/// ## Params
+/// - [idx]: Current `AnalyzeIdx`.
+/// - [m]: Updated `ZirModule`.
+/// - [fid]: Rewritten `FuncId`.
+///
+/// ## Returns
+/// Updated `AnalyzeIdx`.
+analyze_idx_refresh_func_roles(idx: AnalyzeIdx, m: ZirModule, fid: FuncId) -> AnalyzeIdx {
+  t = detect_trmc_list(m, idx, fid);
+  f = detect_fold_consumer(m, idx, fid);
+  s2 = detect_stage2_opt(m, idx, fid, t);
+  idx with {
+    trmcs = set_trmc_opt(idx.trmcs, fid, t),
+    folds = set_fold_opt(idx.folds, fid, f),
+    stage2s = set_stage2_opt(idx.stage2s, fid, s2),
+  }
+}

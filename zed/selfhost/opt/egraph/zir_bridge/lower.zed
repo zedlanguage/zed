@@ -1,0 +1,475 @@
+//! Strictly iterative `O(N)` ZIR-to-`EGraph` lowering with maximal-tree AC flattening (`R7-02a`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/zir_bridge/lower.rs (`resolve_single_result_func`, `checked_scalar_ty`,
+//! `lower_zir_func_to_egraph`, `analyze_ac_trees`, `collect_maximal_ac_leaves`, `lower_const_node`,
+//! `lower_prim_node`) in pure `SyntaxMode::DotAssign` Zed directly over live `zir.ir.ZirModule`. Per-type
+//! prim/const lowerings and `classify_pure_ac_op` live in `opt.egraph.zir_bridge.lower_prim`.
+//!
+//! Invariants enforced (each violation fails closed with the exact Rust `ZirBridgeError` variant and detail):
+//! - Every parameter and node output carries a `#pure` edge fact with a scalar `ZirType` (`Int`, `Bool`,
+//!   `F64`, `F32`, `Rat`); `#unknown`, `#union`, atoms, and aggregates are rejected.
+//! - Maximal single-use associative-commutative trees are flattened in a single $O(N)$ pass via explicit DFS
+//!   stacks so long `Add`/`Mul`/bitwise/logical chains never materialize quadratic prefix multisets.
+//! - Homogeneous `f64`/`f32` prims stay on non-associative IEEE-tagged `ENode::Op` nodes.
+//! - Partial integer ops are admitted only with total constant right operands (`Div` non-zero, `Mod`
+//!   positive, `Shr` non-negative, `Shl`/`Pow` in `0..=64`).
+//! - Parameters listed in `secret_params` are marked `@cryptosafe` secret in the e-graph.
+//!
+//! Complexity: $O(V + N \cdot A + P \cdot S)$ for `V` values, `N` body nodes, max arity `A`, `P` params, and
+//! `S` secret params.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import intern.interner.{sym_id};
+
+import opt.egraph.core.{EGraph, EgErrResult, eg_add, eg_mark_secret};
+
+import opt.egraph.node.{ENode, enode_ac_multi, enode_empty, enode_var};
+
+import opt.egraph.node_limits.{eg_err_ac_arity_limit, eg_err_is_ok, eg_err_ok};
+
+import opt.egraph.zir_bridge.lower_prim.{zb_classify_pure_ac_op, zb_lower_const_val, zb_lower_prim_operands};
+
+import opt.egraph.zir_bridge.types.{
+  ZirBridgeError,
+  zbe_egraph,
+  zbe_invalid_function,
+  zbe_is_ok,
+  zbe_ok,
+  zbe_unsupported,
+  zir_type_scalar_tag,
+  zty_is_scalar,
+};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{FuncDef, Region, ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Dense lowering environment mirroring Rust `LowerEnv` (`vals` and `const_ints` maps).
+///
+/// ## Fields
+/// - [cls]: bound `EClassId` per `ValueId` (`-1` when unbound).
+/// - [ty]: scalar type tag per `ValueId` (`0` when unbound).
+/// - [has_ci]: `true` where the value is an integer `Const` node output.
+/// - [ci]: integer constant per `ValueId` (valid where [has_ci] holds).
+local struct LowerEnv { cls: [int], ty: [int], has_ci: [bool], ci: [int] }
+
+/// Pre-lowering maximal AC-tree metadata indexed densely by `ValueId`.
+///
+/// ## Fields
+/// - [val_tys]: verified scalar type tag per `ValueId` (`0` when unbound).
+/// - [uses]: total use count per `ValueId` (including `region.results[0]`).
+/// - [ac_op]: `EAcOp` tag per AC-producing `ValueId` (`0` otherwise).
+/// - [ac_lhs]: left input `ValueId` for each AC-producing value.
+/// - [ac_rhs]: right input `ValueId` for each AC-producing value.
+/// - [same_op_uses]: count of uses by same-op AC parents per `ValueId`.
+local struct AcTreeAnalysis {
+  val_tys: [int],
+  uses: [int],
+  ac_op: [int],
+  ac_lhs: [int],
+  ac_rhs: [int],
+  same_op_uses: [int],
+}
+
+/// Allocates an empty [LowerEnv] with [n] unbound slots.
+local env_new(n: int) -> LowerEnv = LowerEnv(
+  cls: fill_ints(n, -1),
+  ty: fill_ints(n, 0),
+  has_ci: fill_bools(n, false),
+  ci: fill_ints(n, 0),
+);
+
+/// Binds value [vid] to class [cls] of scalar type [ty].
+local env_bind(env: LowerEnv, vid: int, cls: int, ty: int) -> LowerEnv = env with {
+  cls = set_int(env.cls, vid, cls),
+  ty = set_int(env.ty, vid, ty),
+};
+
+/// Returns `true` iff [xs] contains [x].
+local int_list_contains(xs: [int], x: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  found' = get_int(xs, i, x - 1) == x;
+}.found;
+
+/// Pushes [val] onto an $O(1)$-amortized explicit integer stack `(buf, top)`.
+local istack_push(buf: [int], top: int, val: int) -> ([int], int) {
+  if top < buf.len { (set_int(buf, top, val), top + 1) } else { (buf.push(val), top + 1) }
+}
+
+/// Increments slot [idx] of dense counter array [xs] by `1` when in bounds.
+local inc_slot(xs: [int], idx: int) -> [int] {
+  if idx >= 0 && idx < xs.len { set_int(xs, idx, get_int(xs, idx, 0) + 1) } else { xs }
+}
+
+/// Returns `true` iff [vid] is a single-use internal AC node of operator [op].
+local is_internal_ac(an: AcTreeAnalysis, vid: int, op: int) -> bool = get_int(an.ac_op, vid, 0) == op
+  && get_int(an.uses, vid, 0) == 1
+  && get_int(an.same_op_uses, vid, 0) == 1;
+
+/// Resolves [func] to its live `FuncDef` and body `Region`, requiring exactly one result value.
+///
+/// ## Params
+/// - [m]: source `ZirModule`.
+/// - [func]: target `FuncId`.
+///
+/// ## Returns
+/// Tuple `(func_def, body_region, err)`.
+///
+/// ## Fails
+/// `InvalidFunction` when [func] or its body is missing or the body does not yield exactly one value.
+zb_resolve_single_result_func(m: ZirModule, func: FuncId) -> (FuncDef, Region, ZirBridgeError) {
+  none = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  fdef = m.funcs[func] else #outOfBounds -> none;
+  body_ok = fdef.body >= 0 && fdef.body < m.regions.len;
+  region = m.regions[fdef.body] else #outOfBounds -> default_region();
+  if func < 0 || func >= m.funcs.len || !body_ok || region.results.len != 1 {
+    (fdef, region, zbe_invalid_function(func))
+  } else { (fdef, region, zbe_ok()) }
+}
+
+/// Returns the scalar type tag of value [vid], requiring a `#pure`, scalar-typed `EdgeFact`.
+///
+/// ## Params
+/// - [m]: source `ZirModule`.
+/// - [vid]: `ValueId` to inspect.
+///
+/// ## Returns
+/// Tuple `(type_tag, err)`.
+///
+/// ## Fails
+/// `UnsupportedNode` with detail `missing edge fact`, `non-pure edge fact`, or `unsupported value type`.
+zb_checked_scalar_ty(m: ZirModule, vid: int) -> (int, ZirBridgeError) {
+  if vid < 0 || vid >= m.edge_facts.len { (0, zbe_unsupported("missing edge fact")) } else {
+    fact = m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
+    if !(fact.purity is #pure) { (0, zbe_unsupported("non-pure edge fact")) } else {
+      tag = zir_type_scalar_tag(fact.ty);
+      if zty_is_scalar(tag) then (tag, zbe_ok()) else (0, zbe_unsupported("unsupported value type"))
+    }
+  }
+}
+
+/// Lowers pure, statically typed, total scalar single-result function [func] into [eg] (`O(N)`).
+///
+/// Mirrors `lower.rs::lower_zir_func_to_egraph`. Flattens only maximal single-use AC trees in `O(N)` work.
+///
+/// ## Params
+/// - [m]: source `ZirModule`.
+/// - [func]: target `FuncId`.
+/// - [eg]: destination `EGraph`.
+/// - [secret_params]: zero-based parameter indices to mark `@cryptosafe` secret.
+///
+/// ## Returns
+/// Tuple `(updated_eg, root_class, err)`.
+///
+/// ## Fails
+/// `InvalidFunction`, `UnsupportedNode`, or a wrapped `EGraph` error.
+zb_lower_zir_func_to_egraph(m: ZirModule, func: FuncId, eg: EGraph, secret_params: [int]) -> (
+  EGraph,
+  int,
+  ZirBridgeError,
+) {
+  (_, region, rerr) = zb_resolve_single_result_func(m, func);
+  if !zbe_is_ok(rerr) { (eg, 0, rerr) } else {
+    n_vals = if m.values.len > m.edge_facts.len then m.values.len else m.edge_facts.len;
+    (g1, env1, vt1, perr) = lower_params(m, region, eg, secret_params, n_vals);
+    if !zbe_is_ok(perr) { (g1, 0, perr) } else {
+      (an, aerr) = analyze_ac_trees(m, region, vt1, n_vals);
+      if !zbe_is_ok(aerr) { (g1, 0, aerr) } else {
+        (g2, env2, nerr) = lower_nodes(m, region, g1, env1, an);
+        if !zbe_is_ok(nerr) { (g2, 0, nerr) } else {
+          res_vid = get_int(region.results, 0, -1);
+          (_, terr) = zb_checked_scalar_ty(m, res_vid);
+          root = get_int(env2.cls, res_vid, -1);
+          if !zbe_is_ok(terr) { (g2, 0, terr) } else if root < 0 {
+            (g2, 0, zbe_invalid_function(func))
+          } else { (g2, root, zbe_ok()) }
+        }
+      }
+    }
+  }
+}
+
+/// Alias matching Rust `lower::lower_zir_func_to_egraph`.
+///
+/// ## Params
+/// - [m]: source `ZirModule`.
+/// - [func]: target `FuncId`.
+/// - [eg]: destination `EGraph`.
+/// - [secret_params]: zero-based parameter indices to mark `@cryptosafe` secret.
+///
+/// ## Returns
+/// Tuple `(updated_eg, root_class, err)`.
+lower_zir_func_to_egraph(m: ZirModule, func: FuncId, eg: EGraph, secret_params: [int]) -> (
+  EGraph,
+  int,
+  ZirBridgeError,
+) = zb_lower_zir_func_to_egraph(m, func, eg, secret_params);
+
+/// Adds one `Var(idx)` class per parameter of [region], marking secret parameters and recording types.
+local lower_params(m: ZirModule, region: Region, eg: EGraph, secret_params: [int], n_vals: int) -> (
+  EGraph,
+  LowerEnv,
+  [int],
+  ZirBridgeError,
+) {
+  res = loop idx {
+    initial .g = eg;
+    initial .env = env_new(n_vals);
+    initial .vt = fill_ints(n_vals, 0);
+    initial .err = zbe_ok();
+    while idx < region.params.len && zbe_is_ok(err);
+    pvid = get_int(region.params, idx, -1);
+    (ty, terr) = zb_checked_scalar_ty(m, pvid);
+    if !zbe_is_ok(terr) {
+      err' = terr;
+    } else {
+      a = eg_add(g, enode_var(idx));
+      if !eg_err_is_ok(a.err) {
+        g' = a.eg;
+        err' = zbe_egraph(a.err);
+      } else {
+        ms = if int_list_contains(secret_params, idx) then eg_mark_secret(a.eg, a.id) else EgErrResult(
+          eg: a.eg,
+          err: eg_err_ok(),
+        );
+        g' = ms.eg;
+        if !eg_err_is_ok(ms.err) {
+          err' = zbe_egraph(ms.err);
+        } else {
+          env' = env_bind(env, pvid, a.id, ty);
+          vt' = set_int(vt, pvid, ty);
+        };
+      };
+    };
+  };
+  (res.g, res.env, res.vt, res.err)
+}
+
+/// Records input use counts and pure binary AC definition links for one `#prim` node.
+local record_prim_ac(
+  an: AcTreeAnalysis,
+  op: PrimOp,
+  ins: [int],
+  out_vid: int,
+  out_ty: int,
+) -> AcTreeAnalysis {
+  uses1 = loop j {
+    initial .u = an.uses;
+    while j < ins.len;
+    u' = inc_slot(u, get_int(ins, j, -1));
+  }.u;
+  if ins.len == 2 {
+    a = get_int(ins, 0, -1);
+    b = get_int(ins, 1, -1);
+    ta = get_int(an.val_tys, a, 0);
+    tb = get_int(an.val_tys, b, 0);
+    ac_op = if ta != 0 && tb != 0 then zb_classify_pure_ac_op(op, ta, tb, out_ty) else 0;
+    if ac_op != 0 {
+      su1 = if get_int(an.ac_op, a, 0) == ac_op then inc_slot(an.same_op_uses, a) else an.same_op_uses;
+      su2 = if get_int(an.ac_op, b, 0) == ac_op then inc_slot(su1, b) else su1;
+      an with {
+        uses = uses1,
+        ac_op = set_int(an.ac_op, out_vid, ac_op),
+        ac_lhs = set_int(an.ac_lhs, out_vid, a),
+        ac_rhs = set_int(an.ac_rhs, out_vid, b),
+        same_op_uses = su2,
+      }
+    } else { an with { uses = uses1 } }
+  } else { an with { uses = uses1 } }
+}
+
+/// Scans [region] once in $O(N)$ to validate output types and identify maximal single-use AC trees.
+local analyze_ac_trees(m: ZirModule, region: Region, init_vt: [int], n_vals: int) -> (
+  AcTreeAnalysis,
+  ZirBridgeError,
+) {
+  base = AcTreeAnalysis(
+    val_tys: init_vt,
+    uses: fill_ints(n_vals, 0),
+    ac_op: fill_ints(n_vals, 0),
+    ac_lhs: fill_ints(n_vals, -1),
+    ac_rhs: fill_ints(n_vals, -1),
+    same_op_uses: fill_ints(n_vals, 0),
+  );
+  res = loop i {
+    initial .an = base;
+    initial .err = zbe_ok();
+    while i < region.nodes.len && zbe_is_ok(err);
+    nid = get_int(region.nodes, i, -1);
+    if nid < 0 || nid >= m.nodes.len {
+      err' = zbe_unsupported("missing node");
+    } else {
+      outs = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+      if outs.len != 1 {
+        err' = zbe_unsupported("non-single-output node");
+      } else {
+        out_vid = get_int(outs, 0, -1);
+        (out_ty, terr) = zb_checked_scalar_ty(m, out_vid);
+        if !zbe_is_ok(terr) {
+          err' = terr;
+        } else {
+          an1 = an with { val_tys = set_int(an.val_tys, out_vid, out_ty) };
+          nd = m.nodes[nid] else #outOfBounds -> default_node();
+          an' = match nd.kind {
+            #prim(op) -> {
+              ins = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+              record_prim_ac(an1, op, ins, out_vid, out_ty)
+            },
+            _ -> an1,
+          };
+        };
+      };
+    };
+  };
+  an_fin = res.an with { uses = inc_slot(res.an.uses, get_int(region.results, 0, -1)) };
+  (an_fin, res.err)
+}
+
+/// Iteratively collects the leaf `EClassId`s of the maximal same-op AC tree rooted at [root].
+local collect_maximal_ac_leaves(root: int, op: int, an: AcTreeAnalysis, env: LowerEnv, max_arity: int) -> (
+  [int],
+  ZirBridgeError,
+) {
+  if get_int(an.ac_op, root, 0) == 0 { ([], zbe_unsupported("unbound input value")) } else {
+    lhs = get_int(an.ac_lhs, root, -1);
+    rhs = get_int(an.ac_rhs, root, -1);
+    res = loop {
+      initial .sbuf = [rhs, lhs];
+      initial stop = 2;
+      initial .leaves: [int] = [];
+      initial .err = zbe_ok();
+      while stop > 0 && zbe_is_ok(err);
+      vid = get_int(sbuf, stop - 1, -1);
+      t_pop = stop - 1;
+      if is_internal_ac(an, vid, op) {
+        projected = leaves.len + t_pop + 2;
+        if projected > max_arity {
+          err' = zbe_egraph(eg_err_ac_arity_limit(projected, max_arity));
+        } else {
+          (b1, t1) = istack_push(sbuf, t_pop, get_int(an.ac_rhs, vid, -1));
+          (b2, t2) = istack_push(b1, t1, get_int(an.ac_lhs, vid, -1));
+          sbuf' = b2;
+          stop' = t2;
+        };
+      } else {
+        cls = get_int(env.cls, vid, -1);
+        if cls < 0 {
+          err' = zbe_unsupported("unbound input value");
+        } else {
+          leaves2 = leaves.push(cls);
+          if leaves2.len > max_arity {
+            err' = zbe_egraph(eg_err_ac_arity_limit(leaves2.len, max_arity));
+          } else {
+            leaves' = leaves2;
+            stop' = t_pop;
+          };
+        };
+      };
+    };
+    (res.leaves, res.err)
+  }
+}
+
+/// Lowers every node of [region] in body order, materializing only maximal AC tree roots.
+local lower_nodes(m: ZirModule, region: Region, eg: EGraph, env: LowerEnv, an: AcTreeAnalysis) -> (
+  EGraph,
+  LowerEnv,
+  ZirBridgeError,
+) {
+  res = loop i {
+    initial .g = eg;
+    initial .e = env;
+    initial .err = zbe_ok();
+    while i < region.nodes.len && zbe_is_ok(err);
+    nid = get_int(region.nodes, i, -1);
+    if nid < 0 || nid >= m.nodes.len {
+      err' = zbe_unsupported("missing node");
+    } else {
+      outs = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+      out_vid = get_int(outs, 0, -1);
+      out_ty = get_int(an.val_tys, out_vid, 0);
+      def_op = get_int(an.ac_op, out_vid, 0);
+      // Skip internal single-use AC nodes; they are folded into their maximal parent tree.
+      if !(def_op != 0 && is_internal_ac(an, out_vid, def_op)) {
+        (enode, e1, lerr) = if def_op != 0 {
+          (leaves, cerr) = collect_maximal_ac_leaves(out_vid, def_op, an, e, g.limits.max_ac_arity);
+          (enode_ac_multi(def_op, leaves), e, cerr)
+        } else { lower_non_ac_node(m, nid, out_vid, out_ty, e) };
+        if !zbe_is_ok(lerr) {
+          err' = lerr;
+        } else {
+          a = eg_add(g, enode);
+          g' = a.eg;
+          if !eg_err_is_ok(a.err) {
+            err' = zbe_egraph(a.err);
+          } else {
+            e' = env_bind(e1, out_vid, a.id, out_ty);
+          };
+        };
+      };
+    };
+  };
+  (res.g, res.e, res.err)
+}
+
+/// Lowers one non-AC `#constVal` or `#prim` node [nid] to an `ENode`.
+local lower_non_ac_node(m: ZirModule, nid: int, out_vid: int, out_ty: int, env: LowerEnv) -> (
+  ENode,
+  LowerEnv,
+  ZirBridgeError,
+) {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind {
+    #constVal(const_id) -> match zir_const_val(m, const_id) {
+      #none -> (enode_empty(), env, zbe_unsupported("missing constant")),
+      #some(cv) -> {
+        (en, is_int, iv, cerr) = zb_lower_const_val(cv, out_ty);
+        env2 = if is_int {
+          env with { has_ci = set_bool(env.has_ci, out_vid, true), ci = set_int(env.ci, out_vid, iv) }
+        } else { env };
+        (en, env2, cerr)
+      },
+    },
+    #prim(op) -> {
+      ins = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+      (en, perr) = lower_prim_node(op, ins, out_ty, env);
+      (en, env, perr)
+    },
+    _ -> (enode_empty(), env, zbe_unsupported("non-pure node kind")),
+  }
+}
+
+/// Lowers `#prim(op)` over inputs [ins] to an `ENode`, dispatching on the first operand type.
+local lower_prim_node(op: PrimOp, ins: [int], out_ty: int, env: LowerEnv) -> (ENode, ZirBridgeError) {
+  col = loop i {
+    initial .args: [int] = [];
+    initial .tys: [int] = [];
+    initial .ok = true;
+    while i < ins.len && ok;
+    iv = get_int(ins, i, -1);
+    cls = get_int(env.cls, iv, -1);
+    if cls < 0 {
+      ok' = false;
+    } else {
+      args' = args.push(cls);
+      tys' = tys.push(get_int(env.ty, iv, 0));
+    };
+  };
+  rhs_vid = get_int(ins, 1, -1);
+  has_rhs = get_bool(env.has_ci, rhs_vid, false);
+  if !col.ok { (enode_empty(), zbe_unsupported("unbound input value")) } else {
+    zb_lower_prim_operands(op, col.args, col.tys, out_ty, has_rhs, get_int(env.ci, rhs_vid, 0))
+  }
+}

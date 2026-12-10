@@ -1,0 +1,301 @@
+//! Strictly `O(V + E)` iterative two-pass RVSDG `ZirModule` compactor.
+//!
+//! Mirrors: crates/zed-opt/src/laws/compact.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed: splices deferred
+//! insertions, flattens substitution chains, rebuilds dense arenas/pools, keeps `#returnNode` inputs
+//! synchronized with `region.results`, remaps `remaps`, `keypaths`, `par_fork_plans`, `dag_schedules`,
+//! `ddg_ranks`, and all module side tables, and downgrades shared unique container aliases.
+
+import ds.id.{fill_bools, set_bool};
+
+import opt.laws.compact_pass.{
+  CompactMaps,
+  allocate_empty_arenas,
+  assign_reachable_ids,
+  flatten_substitutions_impl,
+  splice_insertions,
+};
+
+import opt.laws.compact_plans.{
+  map_live_value,
+  preserve_module_side_tables,
+  remap_dag_schedule_kind,
+  remap_else_handle_kind,
+  remap_par_fork_kind,
+  remap_par_fork_plans,
+};
+
+import opt.laws.index_batch.{RewriteBatch};
+
+import opt.laws.op_mask.{
+  default_keypath,
+  default_remap_info,
+  empty_span,
+  node_inputs_arr,
+  node_outputs_arr,
+  region_slice_arr,
+};
+
+import opt.laws.unique_alias.{downgrade_shared_container_aliases};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.hash.util.{default_func_def, default_node, default_region};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_module_new};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Path-compresses substitution chains in [subst] in `O(|V|)` time (cycle-safe).
+///
+/// Mirrors `compact.rs::flatten_substitutions`.
+///
+/// ## Params
+/// - [subst]: `ValueId -> replacement ValueId` (`-1` when unmapped).
+///
+/// ## Returns
+/// Flattened substitution array.
+flatten_substitutions(subst: [int]) -> [int] = flatten_substitutions_impl(subst);
+
+/// Remaps branch region list [sp] into `out.region_pool`, returning `(updated_out, new_span)`.
+local remap_region_span(src: ZirModule, sp: IdSpan, region_map: [int], out: ZirModule) -> (
+  ZirModule,
+  IdSpan,
+) {
+  start = out.region_pool.len;
+  brs = region_slice_arr(src, sp);
+  pool2 = loop i {
+    initial .p = out.region_pool;
+    while i < brs.len;
+    br = get_int(brs, i, -1);
+    m = get_int(region_map, br, -1);
+    p' = p.push(if m >= 0 then m else br);
+  }.p;
+  (out with { region_pool = pool2 }, IdSpan(start:, len: pool2.len - start))
+}
+
+/// Remaps structured child-region references inside [kind] into [out].
+local remap_node_kind(src: ZirModule, old_nid: int, kind: NodeKind, maps: CompactMaps, out: ZirModule) -> (
+  ZirModule,
+  NodeKind,
+) = match kind {
+  #lambda(body, pc, rc) -> {
+    m = get_int(maps.region_map, body, -1);
+    (out, #lambda(if m >= 0 then m else body, pc, rc))
+  },
+  #theta(body) -> {
+    m = get_int(maps.region_map, body, -1);
+    (out, #theta(if m >= 0 then m else body))
+  },
+  #gamma(brs) -> {
+    (out2, sp) = remap_region_span(src, brs, maps.region_map, out);
+    (out2, #gamma(sp))
+  },
+  #parBool(op, fs, brs) -> {
+    (out2, sp) = remap_region_span(src, brs, maps.region_map, out);
+    (out2, #parBool(op, fs, sp))
+  },
+  #elseHandle(body, arms, def_arm) -> remap_else_handle_kind(src, body, arms, def_arm, maps.region_map, out),
+  #parFork(jm, fm, mask, brs) -> remap_par_fork_kind(src, jm, fm, mask, brs, maps.region_map, out),
+  #dagSchedule(fm, chs, sidx) -> remap_dag_schedule_kind(
+    src,
+    old_nid,
+    fm,
+    chs,
+    sidx,
+    maps.region_map,
+    maps.node_map,
+    out,
+  ),
+  other -> (out, other),
+};
+
+/// Resolves [v] through flattened [subst] and [value_map], falling back to resolved [v].
+local map_val_total(subst: [int], value_map: [int], v: int) -> int {
+  s = get_int(subst, v, -1);
+  resolved = if s >= 0 then s else v;
+  m = get_int(value_map, resolved, -1);
+  if m >= 0 then m else resolved
+}
+
+/// Materializes surviving nodes and exit results for one reachable region [old_rid].
+local materialize_one_region(
+  src: ZirModule,
+  subst: [int],
+  maps: CompactMaps,
+  old_rid: int,
+  cur: ZirModule,
+) -> ZirModule {
+  old_reg: Region = src.regions[old_rid] else #outOfBounds -> default_region();
+  mapped_r = get_int(maps.region_map, old_rid, -1);
+  new_rid = if mapped_r >= 0 then mapped_r else old_rid;
+  new_results = loop i {
+    initial .rs: [int] = [];
+    while i < old_reg.results.len;
+    rs' = rs.push(map_val_total(subst, maps.value_map, get_int(old_reg.results, i, -1)));
+  }.rs;
+  n_res = loop ni {
+    initial .c = cur;
+    initial .nids: [int] = [];
+    while ni < old_reg.nodes.len;
+    old_nid = get_int(old_reg.nodes, ni, -1);
+    if get_int(maps.node_map, old_nid, -1) >= 0 && old_nid >= 0 && old_nid < src.nodes.len {
+      old_nd = src.nodes[old_nid] else #outOfBounds -> default_node();
+      (c1, new_kind) = remap_node_kind(src, old_nid, old_nd.kind, maps, c);
+      in_start = c1.value_pool.len;
+      vp1 = if new_kind is #returnNode {
+        loop k {
+          initial .vp = c1.value_pool;
+          while k < new_results.len;
+          vp' = vp.push(get_int(new_results, k, -1));
+        }.vp
+      } else {
+        old_ins = node_inputs_arr(src, old_nid);
+        loop k {
+          initial .vp = c1.value_pool;
+          while k < old_ins.len;
+          vp' = vp.push(map_val_total(subst, maps.value_map, get_int(old_ins, k, -1)));
+        }.vp
+      };
+      in_len = vp1.len - in_start;
+      out_start = vp1.len;
+      old_outs = node_outputs_arr(src, old_nid);
+      vp2 = loop k {
+        initial .vp = vp1;
+        while k < old_outs.len;
+        ov = get_int(old_outs, k, -1);
+        mv = get_int(maps.value_map, ov, -1);
+        vp' = vp.push(if mv >= 0 then mv else ov);
+      }.vp;
+      out_len = vp2.len - out_start;
+      new_nid = c1.nodes.len;
+      nd2 = Node(
+        region: new_rid,
+        kind: new_kind,
+        inputs: IdSpan(start: in_start, len: in_len),
+        outputs: IdSpan(start: out_start, len: out_len),
+      );
+      sp = src.node_spans[old_nid] else #outOfBounds -> empty_span();
+      c' = c1 with { value_pool = vp2, nodes = c1.nodes.push(nd2), node_spans = c1.node_spans.push(sp) };
+      nids' = nids.push(new_nid);
+    };
+  };
+  regs2 = if new_rid >= 0 && new_rid < n_res.c.regions.len {
+    reg_now: Region = n_res.c.regions[new_rid] else #outOfBounds -> default_region();
+    reg_upd = reg_now with { nodes = n_res.nids, results = new_results };
+    n_res.c.regions.set(new_rid, reg_upd) else #outOfBounds -> []
+  } else { n_res.c.regions };
+  n_res.c with { regions = regs2 }
+}
+
+/// Remaps surviving `m.keypaths` entries, dropping any with dead source or dynamic keys.
+local remap_keypaths(src: ZirModule, subst: [int], maps: CompactMaps) -> [ValueKeyPath] = loop i {
+  initial .acc: [ValueKeyPath] = [];
+  while i < src.keypaths.len;
+  kp: ValueKeyPath = src.keypaths[i] else #outOfBounds -> default_keypath();
+  new_val = get_int(maps.value_map, kp.value, -1);
+  if new_val >= 0 {
+    src_res = match kp.source {
+      #none -> (true, #none),
+      #some(sv) -> {
+        ns = map_live_value(subst, maps.value_map, sv);
+        if ns >= 0 then (true, #some(ns)) else (false, #none)
+      },
+    };
+    (src_ok, new_src) = src_res;
+    if src_ok {
+      st_res = loop si {
+        initial .steps: [KeyStep] = [];
+        initial .valid = true;
+        while si < kp.keypath.steps.len && valid;
+        st: KeyStep = kp.keypath.steps[si] else #outOfBounds -> #rank(0);
+        match st {
+          #dynamicKey(dv) -> {
+            nv = map_live_value(subst, maps.value_map, dv);
+            if nv >= 0 {
+              steps' = steps.push(#dynamicKey(nv));
+            } else {
+              valid' = false;
+            };
+          },
+          other -> {
+            steps' = steps.push(other);
+          },
+        };
+      };
+      if st_res.valid {
+        kp2 = kp with { value = new_val, source = new_src, keypath = KeyPath(steps: st_res.steps) };
+        acc' = acc.push(kp2);
+      };
+    };
+  };
+}.acc;
+
+/// Remaps surviving `remaps`, `keypaths`, `par_fork_plans`, and all module side tables.
+local remap_metadata(src: ZirModule, subst: [int], maps: CompactMaps, out: ZirModule) -> ZirModule {
+  remaps2 = loop i {
+    initial .acc = out.remaps;
+    initial seen = fill_bools(out.nodes.len, false);
+    while i < src.remaps.len;
+    info: NodeRemapInfo = src.remaps[i] else #outOfBounds -> default_remap_info();
+    new_nid = get_int(maps.node_map, info.node, -1);
+    if new_nid >= 0 && new_nid < seen.len && !get_bool(seen, new_nid, true) {
+      seen' = set_bool(seen, new_nid, true);
+      acc' = acc.push(info with { node = new_nid });
+    };
+  }.acc;
+  kps2 = remap_keypaths(src, subst, maps);
+  out1 = out with { remaps = remaps2, keypaths = kps2 };
+  out2 = remap_par_fork_plans(src, maps.node_map, subst, maps.value_map, out1);
+  preserve_module_side_tables(src, subst, maps.value_map, out2)
+}
+
+/// Applies pending edits in [batch] and returns `(compacted_module, node_map)` in `O(V + E)`.
+///
+/// Mirrors `compact.rs::compact_module_with_node_map`.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [batch]: `RewriteBatch` containing insertions, substitutions, and dead tombstones.
+///
+/// ## Returns
+/// Pair `(compacted_module, pre_to_post_node_map)`.
+compact_module_with_node_map(m: ZirModule, batch: RewriteBatch) -> (ZirModule, [int]) {
+  spliced = splice_insertions(m, batch.insert_before);
+  flat_subst = flatten_substitutions_impl(batch.subst);
+  maps = assign_reachable_ids(spliced, batch);
+  funcs2 = loop fi {
+    initial .fs: [FuncDef] = [];
+    while fi < spliced.funcs.len;
+    fd = spliced.funcs[fi] else #outOfBounds -> default_func_def();
+    nb = get_int(maps.region_map, fd.body, -1);
+    fs' = fs.push(fd with { body = if nb >= 0 then nb else fd.body });
+  }.fs;
+  out0 = zir_module_new() with { entry = spliced.entry, consts = spliced.consts, funcs = funcs2 };
+  out1 = allocate_empty_arenas(spliced, maps, out0);
+  out2 = loop ri {
+    initial .cur = out1;
+    while ri < maps.reachable_regions.len;
+    cur' = materialize_one_region(spliced, flat_subst, maps, get_int(maps.reachable_regions, ri, -1), cur);
+  }.cur;
+  out3 = remap_metadata(spliced, flat_subst, maps, out2);
+  (downgrade_shared_container_aliases(out3), maps.node_map)
+}
+
+/// Applies pending edits in [batch] and rebuilds a dense orphan-free `ZirModule` in `O(V + E)`.
+///
+/// Mirrors `compact.rs::compact_module`.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [batch]: `RewriteBatch`.
+///
+/// ## Returns
+/// Compacted `ZirModule`.
+compact_module(m: ZirModule, batch: RewriteBatch) -> ZirModule {
+  (out, _) = compact_module_with_node_map(m, batch);
+  out
+}

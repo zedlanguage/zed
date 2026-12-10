@@ -1,0 +1,203 @@
+//! Native SSA lowering and C-ABI symbol declarations for `Utf8String` and cast primitives (`R9-04`).
+//!
+//! Mirrors: crates/zed-codegen/src/str_ops.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  IrSig,
+  IrType,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_emit_inst,
+  ir_iconst,
+  ir_module_declare_func,
+  unbox_from_word_ir,
+};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Declared `IrModule` handles for `Utf8String` and cast runtime shims (`StrRtSymbols`).
+///
+/// ## Fields
+/// - [from_codepoint]..[trim]: All 17 C-ABI symbol IDs matching `zed_codegen::str_ops::StrRtSymbols`.
+struct StrRtSymbols {
+  from_codepoint: int,
+  char_at: int,
+  slice: int,
+  byte_at: int,
+  len: int,
+  byte_len: int,
+  bytes: int,
+  from_bytes: int,
+  cast_to_int: int,
+  cast_to_f64: int,
+  cast_to_f32: int,
+  cast_to_str: int,
+  codepoints: int,
+  split: int,
+  lower: int,
+  upper: int,
+  trim: int,
+}
+
+/// Returns the 17 canonical `(symbol_name, param_types, return_types)` specs for string & cast shims.
+///
+/// ## Returns
+/// 17-element specification array matching `STR_DECL_SPECS`.
+str_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
+  w: [IrType] = [#i64, #i64];
+  w1: [IrType] = [#i64, #i64, #i64, #i64];
+  w1b: [IrType] = [#i64, #i64, #i64, #i64, #i8];
+  w2: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64];
+  w3: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64];
+  [
+    ("zed_jit_str_from_codepoint_owned", w1, w),
+    ("zed_jit_str_char_at_owned", w2, w),
+    ("zed_jit_str_slice_owned", w3, w),
+    ("zed_jit_str_byte_at", w2, w),
+    ("zed_jit_str_len", w1, w),
+    ("zed_jit_str_byte_len", w1, w),
+    ("zed_jit_str_bytes_owned", w1, w),
+    ("zed_jit_str_from_bytes_owned", w1, w),
+    ("zed_jit_cast_to_int_owned", w1, w),
+    ("zed_jit_cast_to_f64", w1, w),
+    ("zed_jit_cast_to_f32", w1, w),
+    ("zed_jit_cast_to_str_owned", w1b, w),
+    ("zed_jit_str_codepoints_owned", w1, w),
+    ("zed_jit_str_split_owned", w2, w),
+    ("zed_jit_str_lower_owned", w1, w),
+    ("zed_jit_str_upper_owned", w1, w),
+    ("zed_jit_str_trim_owned", w1, w),
+  ]
+}
+
+/// Declares all 17 string and cast runtime symbols in [m].
+///
+/// ## Params
+/// - [m]: Target [IrModule].
+///
+/// ## Returns
+/// Pair `(updated_module, StrRtSymbols)`.
+declare_str_rt_symbols(m: IrModule) -> (IrModule, StrRtSymbols) {
+  specs = str_rt_symbol_specs();
+  r = loop i {
+    initial .mc = m;
+    initial .ids: [int] = [];
+    while i < specs.len;
+    sp = specs[i] else #outOfBounds -> ("", [], []);
+    (name, ps, rs) = sp;
+    p = ir_module_declare_func(mc, name, IrSig(params: ps, returns: rs), false);
+    (m2, fid) = p;
+    mc' = m2;
+    ids' = ids.push(fid);
+  };
+  g = (k: int) -> r.ids[k] else #outOfBounds -> 0;
+  syms = StrRtSymbols(
+    from_codepoint: g(0),
+    char_at: g(1),
+    slice: g(2),
+    byte_at: g(3),
+    len: g(4),
+    byte_len: g(5),
+    bytes: g(6),
+    from_bytes: g(7),
+    cast_to_int: g(8),
+    cast_to_f64: g(9),
+    cast_to_f32: g(10),
+    cast_to_str: g(11),
+    codepoints: g(12),
+    split: g(13),
+    lower: g(14),
+    upper: g(15),
+    trim: g(16),
+  );
+  (r.mc, syms)
+}
+
+/// Maps a string/cast [PrimOp] to its runtime shim symbol name, or `#none` for non-string ops.
+///
+/// ## Params
+/// - [op]: Candidate [PrimOp].
+///
+/// ## Returns
+/// `#some(symbol_name)` or `#none`.
+str_prim_symbol(op: PrimOp) -> #none | #some(Utf8String) = match op {
+  #strFromCodepoint -> #some("zed_jit_str_from_codepoint_owned"),
+  #strCharAt -> #some("zed_jit_str_char_at_owned"),
+  #strSlice -> #some("zed_jit_str_slice_owned"),
+  #strByteAt -> #some("zed_jit_str_byte_at"),
+  #strLen -> #some("zed_jit_str_len"),
+  #strByteLen -> #some("zed_jit_str_byte_len"),
+  #strBytes -> #some("zed_jit_str_bytes_owned"),
+  #strFromBytes -> #some("zed_jit_str_from_bytes_owned"),
+  #castToInt -> #some("zed_jit_cast_to_int_owned"),
+  #castToF64 -> #some("zed_jit_cast_to_f64"),
+  #castToF32 -> #some("zed_jit_cast_to_f32"),
+  #castToStr -> #some("zed_jit_cast_to_str_owned"),
+  #castF32ToStr -> #some("zed_jit_cast_to_str_owned"),
+  #strCodepoints -> #some("zed_jit_str_codepoints_owned"),
+  #strSplit -> #some("zed_jit_str_split_owned"),
+  #strLower -> #some("zed_jit_str_lower_owned"),
+  #strUpper -> #some("zed_jit_str_upper_owned"),
+  #strTrim -> #some("zed_jit_str_trim_owned"),
+  _ -> #none,
+};
+
+/// Attempts to lower a `PrimOp::Str*` or `PrimOp::CastTo*` node into SSA IR.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [op]: Candidate [PrimOp].
+/// - [inputs]: Node input `ValueId`s.
+/// - [out_repr]: Target return representation.
+///
+/// ## Returns
+/// `#some((updated_func, result_ssa_val))` when handled, else `#none`.
+try_emit_str_prim(
+  f: IrFunc,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  op: PrimOp,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) = match str_prim_symbol(op) {
+  #none -> #none,
+  #some(sym) -> {
+    ar = loop i {
+      initial .cur = f;
+      initial .args: [int] = [ctx_reg, atoms_reg];
+      while i < inputs.len;
+      sv = match func_val_map_get(vmap, inputs[i] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+      pw = box_to_word_ir(cur, sv);
+      (fa, wp) = pw;
+      (wt, wp_r) = wp;
+      cur' = fa;
+      args' = args.push(wt).push(wp_r);
+    };
+    p_fin = match op {
+      #castToStr -> {
+        (fb, fr) = ir_iconst(ar.cur, #i8, 0);
+        (fb, ar.args.push(fr))
+      },
+      #castF32ToStr -> {
+        (fb, fr) = ir_iconst(ar.cur, #i8, 1);
+        (fb, ar.args.push(fr))
+      },
+      _ -> (ar.cur, ar.args),
+    };
+    (f1, call_args) = p_fin;
+    pc = ir_emit_inst(f1, "call", #i64, call_args, 0, sym, 2);
+    (f2, rs) = pc;
+    #some(unbox_from_word_ir(f2, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr))
+  },
+};

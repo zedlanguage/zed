@@ -1,0 +1,321 @@
+//! Byte encoding, LEB128 varint codecs, hex conversion, and alignment utilities for `codegen` Shard 1.
+
+import ds.id.{set_int};
+
+import num.int.{I64_MAX, I64_MIN};
+
+import zir.arr.{get_int};
+
+import zir.bytes.{int_to_le_bytes, le_bytes_to_sint, le_bytes_to_uint};
+
+/// Appends one unsigned byte (`0..=255`) onto [out].
+push_u8(out: [int], v: int) -> [int] = out.push(bitAnd(v, 255));
+
+/// Appends a 16-bit little-endian unsigned integer onto [out].
+push_u16_le(out: [int], v: int) -> [int] {
+  b0 = bitAnd(v, 255);
+  b1 = bitAnd(shr(bitAnd(v, 65535), 8), 255);
+  out.push(b0).push(b1)
+}
+
+/// Appends a 32-bit little-endian unsigned integer onto [out].
+push_u32_le(out: [int], v: int) -> [int] {
+  le = int_to_le_bytes(bitAnd(v, 4294967295), 4);
+  push_bytes(out, le)
+}
+
+/// Appends a 64-bit little-endian integer onto [out].
+push_u64_le(out: [int], v: int) -> [int] {
+  le = int_to_le_bytes(v, 8);
+  push_bytes(out, le)
+}
+
+/// Appends a signed 32-bit little-endian integer onto [out].
+push_i32_le(out: [int], v: int) -> [int] {
+  le = int_to_le_bytes(v, 4);
+  push_bytes(out, le)
+}
+
+/// Appends a signed 64-bit little-endian integer onto [out].
+push_i64_le(out: [int], v: int) -> [int] {
+  le = int_to_le_bytes(v, 8);
+  push_bytes(out, le)
+}
+
+/// Appends every byte in [extra] onto [out] in linear time.
+push_bytes(out: [int], extra: [int]) -> [int] {
+  loop i {
+    initial .acc = out;
+    while i < extra.len;
+    acc' = acc.push(bitAnd(extra[i] else #outOfBounds -> 0, 255));
+  }.acc
+}
+
+/// Appends raw UTF-8 bytes of [text] onto [out] in linear time.
+push_str_bytes(out: [int], text: Utf8String) -> [int] {
+  n = text.byte_len;
+  loop i {
+    initial .acc = out;
+    while i < n;
+    b = text.byte_at(i) else #outOfBounds -> 0;
+    acc' = acc.push(b);
+  }.acc
+}
+
+/// Appends raw UTF-8 bytes of [text] followed by a NUL terminator byte (`0`).
+push_cstr(out: [int], text: Utf8String) -> [int] = push_str_bytes(out, text).push(0);
+
+/// Converts [text] into a fresh `[int]` list of UTF-8 bytes (`0..=255`).
+str_to_byte_list(text: Utf8String) -> [int] = push_str_bytes([], text);
+
+/// Reads an unsigned byte from [bs] at [off], or `#outOfBounds` if invalid.
+read_u8(bs: [int], off: int) -> int | #outOfBounds {
+  if off < 0 || off >= bs.len { #outOfBounds } else { bitAnd(bs[off] else #outOfBounds -> 0, 255) }
+}
+
+/// Reads an unsigned 16-bit little-endian integer from [bs] at [off].
+read_u16_le(bs: [int], off: int) -> int | #outOfBounds {
+  if off < 0 || off + 2 > bs.len { #outOfBounds } else { le_bytes_to_uint(bs, off, 2) }
+}
+
+/// Reads an unsigned 32-bit little-endian integer from [bs] at [off].
+read_u32_le(bs: [int], off: int) -> int | #outOfBounds {
+  if off < 0 || off + 4 > bs.len { #outOfBounds } else { le_bytes_to_uint(bs, off, 4) }
+}
+
+/// Reads an unsigned 64-bit little-endian integer from [bs] at [off].
+read_u64_le(bs: [int], off: int) -> int | #outOfBounds {
+  if off < 0 || off + 8 > bs.len { #outOfBounds } else { le_bytes_to_uint(bs, off, 8) }
+}
+
+/// Reads a signed 32-bit little-endian integer from [bs] at [off].
+read_i32_le(bs: [int], off: int) -> int | #outOfBounds {
+  if off < 0 || off + 4 > bs.len { #outOfBounds } else { le_bytes_to_sint(bs, off, 4) }
+}
+
+/// Reads a signed 64-bit little-endian integer from [bs] at [off].
+read_i64_le(bs: [int], off: int) -> int | #outOfBounds {
+  if off < 0 || off + 8 > bs.len { #outOfBounds } else { le_bytes_to_sint(bs, off, 8) }
+}
+
+/// Encodes non-negative [val] as unsigned LEB128 and appends bytes onto [out].
+push_uleb128(out: [int], val: int) -> [int] {
+  v0 = if val < 0 then 0 else val;
+  loop {
+    initial cur = v0;
+    initial .acc = out;
+    initial done = false;
+    while !done;
+    lo = bitAnd(cur, 127);
+    nxt = shr(cur, 7);
+    if nxt == 0 {
+      acc' = acc.push(lo);
+      done' = true;
+    } else {
+      acc' = acc.push(bitOr(lo, 128));
+      cur' = nxt;
+    };
+  }.acc
+}
+
+/// Encodes signed [val] as signed LEB128 and appends bytes onto [out].
+push_sleb128(out: [int], val: int) -> [int] {
+  loop {
+    initial cur = val;
+    initial .acc = out;
+    initial done = false;
+    while !done;
+    lo = bitAnd(cur, 127);
+    nxt = if cur >= 0 then shr(cur, 7) else (cur - lo) div 128;
+    sign_bit = bitAnd(lo, 64);
+    if nxt == 0 && sign_bit == 0 || nxt == -1 && sign_bit != 0 {
+      acc' = acc.push(lo);
+      done' = true;
+    } else {
+      acc' = acc.push(bitOr(lo, 128));
+      cur' = nxt;
+    };
+  }.acc
+}
+
+/// Decoded LEB128 result pair `(value, next_offset)`.
+struct LebDecoded { val: int, next_off: int }
+
+/// Decodes an unsigned LEB128 integer from [bs] starting at [off] (max 10 bytes).
+decode_uleb128(bs: [int], off: int) -> #ok(LebDecoded) | #err(Utf8String) {
+  r = loop {
+    initial .pos = off;
+    initial shift = 0;
+    initial .acc = 0;
+    initial .err = "";
+    initial done = false;
+    while !done;
+    if pos < 0 || pos >= bs.len {
+      err' = "truncated uleb128";
+      done' = true;
+    } else if shift >= 64 {
+      err' = "uleb128 overflow";
+      done' = true;
+    } else {
+      b = bitAnd(bs[pos] else #outOfBounds -> 0, 255);
+      lo = bitAnd(b, 127);
+      s = if shift < 0 then 0 else shift;
+      acc' = bitOr(acc, shl(lo, s));
+      pos' = pos + 1;
+      shift' = shift + 7;
+      if bitAnd(b, 128) == 0 {
+        done' = true;
+      };
+    };
+  };
+  if r.err != "" { #err(r.err) } else { #ok(LebDecoded(val: r.acc, next_off: r.pos)) }
+}
+
+/// Decodes a signed LEB128 integer from [bs] starting at [off] (max 10 bytes).
+decode_sleb128(bs: [int], off: int) -> #ok(LebDecoded) | #err(Utf8String) {
+  r = loop {
+    initial .pos = off;
+    initial shift = 0;
+    initial .acc = 0;
+    initial .err = "";
+    initial done = false;
+    while !done;
+    if pos < 0 || pos >= bs.len {
+      err' = "truncated sleb128";
+      done' = true;
+    } else if shift >= 64 {
+      err' = "sleb128 overflow";
+      done' = true;
+    } else {
+      b = bitAnd(bs[pos] else #outOfBounds -> 0, 255);
+      lo = bitAnd(b, 127);
+      s = if shift < 0 then 0 else shift;
+      nxt_acc = bitOr(acc, shl(lo, s));
+      nxt_shift = s + 7;
+      pos' = pos + 1;
+      shift' = nxt_shift;
+      if bitAnd(b, 128) == 0 {
+        if bitAnd(b, 64) != 0 && nxt_shift < 64 {
+          acc' = nxt_acc - shl(1, nxt_shift);
+        } else {
+          acc' = nxt_acc;
+        };
+        done' = true;
+      } else {
+        acc' = nxt_acc;
+      };
+    };
+  };
+  if r.err != "" { #err(r.err) } else { #ok(LebDecoded(val: r.acc, next_off: r.pos)) }
+}
+
+/// Checks exact byte-for-byte equality of [a] and [b].
+bytes_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .same = true;
+      while i < a.len && same;
+      va = a[i] else #outOfBounds -> 0;
+      vb = b[i] else #outOfBounds -> 0;
+      if va != vb {
+        same' = false;
+      };
+    }.same
+  }
+}
+
+/// Formats one nibble (`0..=15`) as a lowercase hexadecimal character.
+nibble_hex(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
+
+/// Formats one byte (`0..=255`) as two lowercase hexadecimal characters.
+byte_hex(b: int) -> Utf8String {
+  u = bitAnd(b, 255);
+  hi = bitAnd(shr(u, 4), 15);
+  lo = bitAnd(u, 15);
+  nibble_hex(hi) ++ nibble_hex(lo)
+}
+
+/// Encodes byte list [bs] as lowercase hexadecimal text.
+bytes_to_hex(bs: [int]) -> Utf8String {
+  loop i {
+    initial .out = "";
+    while i < bs.len;
+    out' = out ++ byte_hex(bs[i] else #outOfBounds -> 0);
+  }.out
+}
+
+/// Parses one ASCII hex digit into `0..=15`, or `#err` if invalid.
+local parse_hex_nibble(b: int) -> int | #badHex {
+  if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 {
+    b - 55
+  } else { #badHex }
+}
+
+/// Decodes even-length ASCII hexadecimal [hex] into a byte list `[int]`.
+hex_to_bytes(hex: Utf8String) -> #ok([int]) | #err(Utf8String) {
+  n = hex.byte_len;
+  if n mod 2 != 0 { #err("odd hex length") } else {
+    half = n div 2;
+    r = loop i {
+      initial .out: [int] = [];
+      initial .bad = false;
+      while i < half && !bad;
+      b0 = hex.byte_at(i * 2) else #outOfBounds -> 0;
+      b1 = hex.byte_at(i * 2 + 1) else #outOfBounds -> 0;
+      h0 = parse_hex_nibble(b0);
+      h1 = parse_hex_nibble(b1);
+      match h0 {
+        #badHex -> {
+          bad' = true;
+        },
+        v0 -> match h1 {
+          #badHex -> {
+            bad' = true;
+          },
+          v1 -> {
+            out' = out.push(v0 * 16 + v1);
+          },
+        },
+      };
+    };
+    if r.bad { #err("invalid hex digit") } else { #ok(r.out) }
+  }
+}
+
+/// Pads [out] with zero bytes until `out.len` is a multiple of [align] (`align >= 1`).
+pad_to_align(out: [int], align: int) -> [int] {
+  a = if align < 1 then 1 else align;
+  rem = out.len mod a;
+  if rem == 0 { out } else {
+    need = a - rem;
+    loop i {
+      initial .acc = out;
+      while i < need;
+      acc' = acc.push(0);
+    }.acc
+  }
+}
+
+/// Rounds [val] up to the next multiple of power-of-two [align] (`>= 1`).
+align_up(val: int, align: int) -> int {
+  if align <= 1 { val } else {
+    rem = val mod align;
+    if rem == 0 then val else val + (align - rem)
+  }
+}
+
+/// Returns `true` iff [n] is a positive power of two.
+is_pow2(n: int) -> bool = n > 0 && bitAnd(n, n - 1) == 0;
+
+/// Overwrites 4 bytes at [off] in [buf] with little-endian [val] using `RC=1` `.set`.
+patch_u32_le(buf: [int], off: int, val: int) -> [int] {
+  le = int_to_le_bytes(bitAnd(val, 4294967295), 4);
+  loop i {
+    initial .acc = buf;
+    while i < 4;
+    acc' = set_int(acc, off + i, get_int(le, i, 0));
+  }.acc
+}
+
+/// Clamps signed integer [v] to `i64` range check.
+fits_signed_i64(v: int) -> bool = v >= I64_MIN && v <= I64_MAX;

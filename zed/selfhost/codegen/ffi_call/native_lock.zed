@@ -1,0 +1,394 @@
+//! Cryptographic native-bundle lockfile (`zed.pins`) and iterative `O(V + E)` `DT_NEEDED` closure auditor.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call/native_lock.rs
+
+import codegen.ffi_call.error.{FfiCallError};
+
+import codegen.s1_core.bytes_util.{bytes_eq};
+
+import codegen.s1_core.str_util.{is_ascii_alnum, sort_dedup_strs, str_cmp, str_contains, str_starts_with};
+
+import hash.digest.{Digest, digest_from_hex, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+/// Framed BLAKE3 domain tag for [compute_native_closure_digest].
+native_closure_hash_domain() -> Utf8String = "zed.codegen.ffi_call.native_closure.v1";
+
+/// Built-in fixed OS ABI system libc/loader sonames exempted from mandatory pinning.
+system_libc_allowlist() -> [Utf8String] = [
+  "libc.so.6",
+  "libm.so.6",
+  "libpthread.so.0",
+  "libdl.so.2",
+  "librt.so.1",
+  "libgcc_s.so.1",
+  "ld-linux-x86-64.so.2",
+  "ld-linux-aarch64.so.1",
+  "libc.musl-x86_64.so.1",
+  "libc.musl-aarch64.so.1",
+];
+
+/// Returns `true` iff [soname] is a built-in fixed OS ABI system libc/loader entry.
+is_system_libc(soname: Utf8String) -> bool {
+  list = system_libc_allowlist();
+  loop i {
+    initial .hit = false;
+    while i < list.len && !hit;
+    if (list[i] else #outOfBounds -> "") == soname {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Validates a lockfile target or library identifier token.
+is_valid_lock_token(raw: Utf8String) -> bool {
+  n = raw.byte_len;
+  bad_p = raw == "." || str_contains(raw, "..") || str_starts_with(raw, "/") || str_starts_with(raw, "\\");
+  if n == 0 || bad_p { false } else {
+    loop i {
+      initial .ok = true;
+      while i < n && ok;
+      b = raw.byte_at(i) else #outOfBounds -> 0;
+      good = is_ascii_alnum(b) || b == 95 || b == 45 || b == 46 || b == 43;
+      if !good {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Single parsed `native <target> <lib> <64-hex-blake3>` entry from `zed.pins`.
+struct NativePinEntry { target: Utf8String, library: Utf8String, digest: Digest }
+
+/// Parsed collection of `native <target> <lib> <blake3>` pins keyed by `"target\tlibrary"`.
+struct NativeBundleLock { map: Map(Utf8String, Digest), entries: [NativePinEntry] }
+
+/// Creates an empty [NativeBundleLock].
+native_bundle_lock_new() -> NativeBundleLock = NativeBundleLock(map: Map(), entries: []);
+
+/// Composite map key `"<target>\t<library>"`.
+local lock_key(target: Utf8String, library: Utf8String) -> Utf8String = target ++ "\t" ++ library;
+
+/// Inserts a validated `(target, library) -> digest` pin, rejecting duplicates.
+native_bundle_lock_insert(lock: NativeBundleLock, entry: NativePinEntry) -> #ok(NativeBundleLock)
+  | #err(FfiCallError) {
+  if !is_valid_lock_token(entry.target) {
+    #err(#invalidIdentifier("target", entry.target))
+  } else if !is_valid_lock_token(entry.library) { #err(#invalidIdentifier("library", entry.library)) } else {
+    k = lock_key(entry.target, entry.library);
+    if lock.map.contains(k) { #err(#duplicateNativePin(entry.target, entry.library)) } else {
+      #ok(NativeBundleLock(map: lock.map.set(k, entry.digest), entries: lock.entries.push(entry)))
+    }
+  }
+}
+
+/// Looks up the pinned BLAKE3 digest for `(target, library)` in `O(log N)`.
+native_bundle_lock_get(lock: NativeBundleLock, target: Utf8String, library: Utf8String) -> Digest | #none {
+  match lock.map.get(lock_key(target, library)) { #notFound -> #none, d -> d }
+}
+
+/// Strictness policy for native-bundle closure auditing (`design/05-06 §10.1(1)`).
+type NativeAuditMode = #defaultMode | #strictMode;
+
+/// Raw shared library artifact supplied to [audit_dt_needed_closure].
+struct NativeLibraryArtifact { soname: Utf8String, bytes: [int], dt_needed: [Utf8String] }
+
+/// One audited library inside a transitive `DT_NEEDED` closure.
+struct NativeClosureEntry {
+  soname: Utf8String,
+  file_digest: Digest,
+  dt_needed: [Utf8String],
+  pinned: bool,
+  is_system_libc: bool,
+}
+
+/// Certified transitive loader-closure audit result ready to embed in `.note.zed.native`.
+struct NativeClosureReport {
+  target: Utf8String,
+  mode: NativeAuditMode,
+  entries: [NativeClosureEntry],
+  closure_digest: Digest,
+}
+
+/// Computes the framed BLAKE3 content digest of a native library binary matching Rust bit-for-bit.
+hash_native_bytes(bytes: [int]) -> Digest = hasher_new(#module)
+  .write_str("zed.native.binary.v1")
+  .write_bytes(bytes).finish;
+
+/// Splits a trimmed ASCII line into whitespace-delimited non-empty tokens.
+local split_ascii_ws(line: Utf8String) -> [Utf8String] {
+  raw = line.split(" ");
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < raw.len;
+    tok = (raw[i] else #outOfBounds -> "").trim;
+    if tok != "" {
+      out' = out.push(tok);
+    };
+  }.out
+}
+
+/// Checks that [hex] is strictly 64 lowercase hexadecimal ASCII characters.
+local is_strict_lower_hex64(hex: Utf8String) -> bool {
+  if hex.byte_len != 64 { false } else {
+    loop i {
+      initial .ok = true;
+      while i < 64 && ok;
+      b = hex.byte_at(i) else #outOfBounds -> 0;
+      good = b >= 48 && b <= 57 || b >= 97 && b <= 102;
+      if !good {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Parses `native <target> <lib> <64-lowercase-hex>` lines from a `zed.pins` text buffer.
+parse_native_bundle_lock(text: Utf8String) -> #ok(NativeBundleLock) | #err(FfiCallError) {
+  lines = text.split("\n");
+  r = loop idx {
+    initial .lock = native_bundle_lock_new();
+    initial .err: #none | #some(FfiCallError) = #none;
+    while idx < lines.len && match err { #none -> true, #some(_) -> false };
+    line_no = idx + 1;
+    line = (lines[idx] else #outOfBounds -> "").trim;
+    if line != "" && !str_starts_with(line, "#") {
+      parts = split_ascii_ws(line);
+      if parts.len > 0 && (parts[0] else #outOfBounds -> "") == "native" {
+        if parts.len != 4 {
+          err' = #some(#malformedNativePin(line_no, "expected `native <target> <lib> <blake3>`"));
+        } else {
+          target = parts[1] else #outOfBounds -> "";
+          lib = parts[2] else #outOfBounds -> "";
+          hex = parts[3] else #outOfBounds -> "";
+          if !is_valid_lock_token(target) {
+            err' = #some(#malformedNativePin(line_no, "invalid target token `" ++ target ++ "`"));
+          } else if !is_valid_lock_token(lib) {
+            err' = #some(#malformedNativePin(line_no, "invalid library token `" ++ lib ++ "`"));
+          } else if !is_strict_lower_hex64(hex) {
+            err' = #some(#malformedNativePin(line_no, "expected 64 lowercase hex chars"));
+          } else {
+            match digest_from_hex(hex) {
+              #invalidLength(_) -> {
+                err' = #some(#malformedNativePin(line_no, "invalid hex length"));
+              },
+              #invalidHexByte(_, _) -> {
+                err' = #some(#malformedNativePin(line_no, "invalid hex byte"));
+              },
+              dig -> {
+                ent = NativePinEntry(target:, library: lib, digest: dig);
+                match native_bundle_lock_insert(lock, ent) {
+                  #err(e) -> {
+                    err' = #some(e);
+                  },
+                  #ok(nl) -> {
+                    lock' = nl;
+                  },
+                };
+              },
+            };
+          };
+        };
+      };
+    };
+  };
+  match r.err { #some(e) -> #err(e), #none -> #ok(r.lock) }
+}
+
+/// Serializes [lock] in canonical `(target, library)` ascending `zed.pins` format.
+format_native_bundle_lock(lock: NativeBundleLock) -> Utf8String {
+  keys = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < lock.entries.len;
+    e = lock.entries[i] else #outOfBounds -> NativePinEntry(target: "", library: "", digest: digest_zero());
+    acc' = acc.push(lock_key(e.target, e.library));
+  }.acc;
+  sorted_keys = sort_dedup_strs(keys);
+  loop i {
+    initial .out = "";
+    while i < sorted_keys.len;
+    k = sorted_keys[i] else #outOfBounds -> "";
+    ps = k.split("\t");
+    t = ps[0] else #outOfBounds -> "";
+    l = ps[1] else #outOfBounds -> "";
+    dig = lock.map.get(k) else #notFound -> digest_zero();
+    out' = out ++ "native " ++ t ++ " " ++ l ++ " " ++ dig.to_hex ++ "\n";
+  }.out
+}
+
+/// Computes the deterministic 32-byte BLAKE3 closure digest embedded into `.note.zed.native`.
+compute_native_closure_digest(target: Utf8String, entries: [NativeClosureEntry]) -> Digest {
+  def_e: NativeClosureEntry = NativeClosureEntry(
+    soname: "",
+    file_digest: digest_zero(),
+    dt_needed: [],
+    pinned: false,
+    is_system_libc: false,
+  );
+  h0 = hasher_new(#module).write_str(native_closure_hash_domain()).write_str(target).write_u64(entries.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    he = h
+      .write_str(e.soname)
+      .write_bytes(e.file_digest.bytes)
+      .write_bool(e.pinned)
+      .write_bool(e.is_system_libc)
+      .write_u64(e.dt_needed.len);
+    h' = loop j {
+      initial .hd = he;
+      while j < e.dt_needed.len;
+      hd' = hd.write_str(e.dt_needed[j] else #outOfBounds -> "");
+    }.hd;
+  }.h;
+  h1.finish
+}
+
+/// Audits one library artifact against [lock] and [mode].
+local audit_one_library(
+  target: Utf8String,
+  lib_name: Utf8String,
+  artifacts: Map(Utf8String, NativeLibraryArtifact),
+  lock: NativeBundleLock,
+  mode: NativeAuditMode,
+  allow_system_libc: bool,
+) -> #ok(NativeClosureEntry) | #err(FfiCallError) {
+  sys_libc = allow_system_libc && is_system_libc(lib_name);
+  pin_opt = native_bundle_lock_get(lock, target, lib_name);
+  match artifacts.get(lib_name) {
+    #notFound -> if sys_libc && match pin_opt { #none -> true, _ -> false } {
+      #ok(
+        NativeClosureEntry(
+          soname: lib_name,
+          file_digest: digest_zero(),
+          dt_needed: [],
+          pinned: false,
+          is_system_libc: true,
+        ),
+      )
+    } else { #err(#missingNativeLibrary(target, lib_name)) },
+    art -> {
+      fdig = hash_native_bytes(art.bytes);
+      pin_res = match pin_opt {
+        #none -> if mode == #strictMode && !sys_libc { #err(#unpinnedNativeLibrary(target, lib_name)) } else {
+          #ok(false)
+        },
+        expected -> if !bytes_eq(expected.bytes, fdig.bytes) {
+          #err(#nativeHashMismatch(target, lib_name, expected.to_hex, fdig.to_hex))
+        } else { #ok(true) },
+      };
+      match pin_res {
+        #err(e) -> #err(e),
+        #ok(pinned) -> {
+          needed = sort_dedup_strs(art.dt_needed);
+          #ok(
+            NativeClosureEntry(
+              soname: lib_name,
+              file_digest: fdig,
+              dt_needed: needed,
+              pinned:,
+              is_system_libc: sys_libc,
+            ),
+          )
+        },
+      }
+    },
+  }
+}
+
+/// Validates and seeds initial BFS queue from [root_libraries].
+local seed_closure_queue(root_libraries: [Utf8String]) -> #ok(([Utf8String], Map(Utf8String, bool)))
+  | #err(FfiCallError) {
+  r = loop i {
+    initial .q: [Utf8String] = [];
+    initial .vis: Map(Utf8String, bool) = Map();
+    initial .err: #none | #some(FfiCallError) = #none;
+    while i < root_libraries.len && match err { #none -> true, #some(_) -> false };
+    root = root_libraries[i] else #outOfBounds -> "";
+    if !is_valid_lock_token(root) {
+      err' = #some(#invalidIdentifier("library", root));
+    } else if !vis.contains(root) {
+      vis' = vis.set(root, true);
+      q' = q.push(root);
+    };
+  };
+  match r.err { #some(e) -> #err(e), #none -> #ok((r.q, r.vis)) }
+}
+
+/// Performs a strictly iterative `O(V + E)` transitive `DT_NEEDED` closure audit for [target].
+audit_dt_needed_closure(
+  target: Utf8String,
+  root_libraries: [Utf8String],
+  artifacts: Map(Utf8String, NativeLibraryArtifact),
+  lock: NativeBundleLock,
+  mode: NativeAuditMode,
+  allow_system_libc: bool,
+) -> #ok(NativeClosureReport) | #err(FfiCallError) {
+  if !is_valid_lock_token(target) { #err(#invalidIdentifier("target", target)) } else {
+    match seed_closure_queue(root_libraries) {
+      #err(e) -> #err(e),
+      #ok((init_q, init_vis)) -> {
+        bfs = loop {
+          initial queue = init_q;
+          initial head = 0;
+          initial vis = init_vis;
+          initial .emap: Map(Utf8String, NativeClosureEntry) = Map();
+          initial .names: [Utf8String] = [];
+          initial .err: #none | #some(FfiCallError) = #none;
+          while head < queue.len && match err { #none -> true, #some(_) -> false };
+          lib = queue[head] else #outOfBounds -> "";
+          head' = head + 1;
+          match audit_one_library(target, lib, artifacts, lock, mode, allow_system_libc) {
+            #err(e) -> {
+              err' = #some(e);
+            },
+            #ok(entry) -> {
+              emap' = emap.set(entry.soname, entry);
+              names' = names.push(entry.soname);
+              enq = loop di {
+                initial .q2 = queue;
+                initial .v2 = vis;
+                initial .e2: #none | #some(FfiCallError) = #none;
+                while di < entry.dt_needed.len && match e2 { #none -> true, #some(_) -> false };
+                dep = entry.dt_needed[di] else #outOfBounds -> "";
+                if !is_valid_lock_token(dep) {
+                  e2' = #some(#invalidIdentifier("library", dep));
+                } else if !v2.contains(dep) {
+                  v2' = v2.set(dep, true);
+                  q2' = q2.push(dep);
+                };
+              };
+              queue' = enq.q2;
+              vis' = enq.v2;
+              err' = enq.e2;
+            },
+          };
+        };
+        match bfs.err {
+          #some(e) -> #err(e),
+          #none -> {
+            def_e = NativeClosureEntry(
+              soname: "",
+              file_digest: digest_zero(),
+              dt_needed: [],
+              pinned: false,
+              is_system_libc: false,
+            );
+            sorted_names = sort_dedup_strs(bfs.names);
+            entries = loop i {
+              initial .out: [NativeClosureEntry] = [];
+              while i < sorted_names.len;
+              nm = sorted_names[i] else #outOfBounds -> "";
+              out' = out.push(bfs.emap.get(nm) else #notFound -> def_e);
+            }.out;
+            _ = str_cmp("", "");
+            cdig = compute_native_closure_digest(target, entries);
+            #ok(NativeClosureReport(target:, mode:, entries:, closure_digest: cdig))
+          },
+        }
+      },
+    }
+  }
+}

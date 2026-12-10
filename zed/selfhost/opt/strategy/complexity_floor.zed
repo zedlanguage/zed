@@ -1,0 +1,238 @@
+//! Executable algebraic and I/O complexity-floor policy validator.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/complexity_floor.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed,
+//! enforcing:
+//! 1. Kerr's $\Omega(n^3)$ semiring lower bound when additive inverses are absent,
+//! 2. Strict IEEE 754 `matmul` $\Theta(n^3)$ default unless certified via `BilinearCert` and either
+//!    exact-ring `@equivalent` or explicit `@approx` + `FPTaylor`,
+//! 3. Hong-Kung $\Omega(n^3 / \sqrt{M})$ hierarchical cache/register tiling,
+//! 4. Exact $O(n \log n)$ NTT + CRT convolution over exact `Int`/`Rat`,
+//! 5. Hard rejection of compile-time NP-hard tensor-rank search, border-rank $\varepsilon \to 0$
+//!    degenerations, and galactic crossovers above $2^{48}$.
+//!
+//! ## Invariants
+//! - [validate_complexity_floor] runs in strictly $O(1)$ time with zero allocations.
+
+/// Returns the maximum spec-admissible materialized collection size exponent (`48` for $2^{48}$).
+///
+/// ## Returns
+/// `48`.
+max_collection_log2() -> int = 48;
+
+/// Normative algebraic and I/O complexity-floor policy for `zed-opt`.
+///
+/// ## Fields
+/// - [max_collection_log2]: Spec maximum materialized collection size exponent ($2^{48}$).
+/// - [semiring_kerr_cubic_floor]: Enforces Kerr's $\Omega(n^3)$ ringless semiring lower bound.
+/// - [strict_ieee_matmul_cubic_default]: Keeps strict IEEE 754 `matmul` at $\Theta(n^3)$ without `@approx`.
+/// - [hong_kung_cache_tiling_primary]: Prioritizes Hong-Kung cache/register tiling.
+/// - [forbid_tensor_rank_search]: Hard-forbids compile-time NP-hard tensor-rank search.
+/// - [forbid_border_rank_degeneration]: Hard-forbids border-rank ($\varepsilon \to 0$) degenerations.
+/// - [forbid_galactic_crossover_above_bound]: Hard-forbids galactic crossovers exceeding $2^{48}$.
+struct ComplexityFloorSpec {
+  max_collection_log2: int,
+  semiring_kerr_cubic_floor: bool,
+  strict_ieee_matmul_cubic_default: bool,
+  hong_kung_cache_tiling_primary: bool,
+  forbid_tensor_rank_search: bool,
+  forbid_border_rank_degeneration: bool,
+  forbid_galactic_crossover_above_bound: bool,
+}
+
+/// Returns the canonical complexity-floor specification enforced across all `zed-opt` pipelines.
+///
+/// ## Returns
+/// Canonical [ComplexityFloorSpec] with `max_collection_log2 = 48` and all invariants enabled.
+canonical_opt_complexity_floor() -> ComplexityFloorSpec = ComplexityFloorSpec(
+  max_collection_log2: max_collection_log2(),
+  semiring_kerr_cubic_floor: true,
+  strict_ieee_matmul_cubic_default: true,
+  hong_kung_cache_tiling_primary: true,
+  forbid_tensor_rank_search: true,
+  forbid_border_rank_degeneration: true,
+  forbid_galactic_crossover_above_bound: true,
+);
+
+/// Exhaustive algebraic/linear-algebra lowering proposal checked by [validate_complexity_floor].
+///
+/// ## Variants
+/// - [#semiringClosure]: `(scc_dim, max_scc_dim, has_additive_inverse)` cyclic semiring closure.
+/// - [#strictIeeeMatmul]: Default strict IEEE 754 $\Theta(n^3)$ cache-blocked matrix multiply.
+/// - [#fastBilinearMatmul]:
+///   `(exact_ring, has_bilinear_cert, has_equivalent_crossover, has_approx_and_fptaylor, log2_crossover)`
+///   finite bilinear contraction scheme.
+/// - [#exactNttCrtConvolution]: `(n_log2, exact_int_or_rat, crt_modulus_bits_sufficient)` NTT+CRT.
+/// - [#hongKungCacheBlocking]: `(tile_dim, is_affine_or_exact_swizzle)` cache/register tiling.
+/// - [#compileTimeTensorRankSearch]: Forbidden compile-time NP-hard tensor-rank search.
+/// - [#borderRankDegeneration]: Forbidden approximate border-rank ($\varepsilon \to 0$) degeneration.
+/// - [#galacticAsymptoticCrossover]: `(log2_crossover)` asymptotic crossover at $2^{\text{log2}}$.
+type AlgebraicRewriteKind = #semiringClosure(int, int, bool)
+  | #strictIeeeMatmul
+  | #fastBilinearMatmul(bool, bool, bool, bool, int)
+  | #exactNttCrtConvolution(int, bool, bool)
+  | #hongKungCacheBlocking(int, bool)
+  | #compileTimeTensorRankSearch
+  | #borderRankDegeneration
+  | #galacticAsymptoticCrossover(int);
+
+/// Fail-closed violation returned by [validate_complexity_floor].
+///
+/// ## Variants
+/// - [#invalidKerrCap]: Kerr `max_scc_dim` ceiling was zero.
+/// - [#kerrSemiringSccExceeded]: `(scc_dim, max_scc_dim)` exceeded Kerr cap without additive inverses.
+/// - [#missingBilinearCert]: Fast bilinear contraction lacked a verified `BilinearCert`.
+/// - [#missingExactRingEquivalentCrossover]: Exact-ring bilinear rewrite lacked `@equivalent` crossover.
+/// - [#strictIeeeMatmulForbiddenWithoutApproxAndFpTaylor]: Float bilinear rewrite lacked `@approx` +
+///   `FPTaylor`.
+/// - [#galacticCrossoverExceedsCollectionBound]: `(log2_crossover, max_collection_log2)` exceeded bound.
+/// - [#invalidNttCrtConvolution]: `(reason)` NTT+CRT failed carrier, modulus, or bound checks.
+/// - [#invalidCacheBlockingTile]: `(reason)` cache blocking failed tile size or swizzle/affine checks.
+/// - [#forbiddenTensorRankSearch]: Compile-time NP-hard tensor-rank search is forbidden.
+/// - [#forbiddenBorderRankDegeneration]: Border-rank ($\varepsilon \to 0$) degeneration is forbidden.
+type ComplexityFloorError = #invalidKerrCap
+  | #kerrSemiringSccExceeded(int, int)
+  | #missingBilinearCert
+  | #missingExactRingEquivalentCrossover
+  | #strictIeeeMatmulForbiddenWithoutApproxAndFpTaylor
+  | #galacticCrossoverExceedsCollectionBound(int, int)
+  | #invalidNttCrtConvolution(Utf8String)
+  | #invalidCacheBlockingTile(Utf8String)
+  | #forbiddenTensorRankSearch
+  | #forbiddenBorderRankDegeneration;
+
+/// Computes the effective collection-size log2 ceiling clamped at [max_collection_log2].
+///
+/// ## Params
+/// - [policy]: Active [ComplexityFloorSpec].
+///
+/// ## Returns
+/// `min(policy.max_collection_log2, 48)`.
+local effective_collection_bound(policy: ComplexityFloorSpec) -> int = if policy.max_collection_log2
+  < max_collection_log2() { policy.max_collection_log2 } else { max_collection_log2() };
+
+/// Validates a `#fastBilinearMatmul` proposal under [policy].
+///
+/// ## Params
+/// - [policy]: Active [ComplexityFloorSpec].
+/// - [exact_ring]: `true` for exact `Int`/`Rat` rings; `false` for IEEE floats.
+/// - [has_bilinear_cert]: `true` when backed by a verified `BilinearCert`.
+/// - [has_equivalent_crossover]: `true` when an `@equivalent` crossover manifest exists.
+/// - [has_approx_and_fptaylor]: `true` when `@approx` + `FPTaylor` error bound is proved.
+/// - [log2_crossover]: Base-2 logarithm of crossover dimension.
+///
+/// ## Returns
+/// `true` if admitted, or [ComplexityFloorError].
+local check_fast_bilinear(
+  policy: ComplexityFloorSpec,
+  exact_ring: bool,
+  has_bilinear_cert: bool,
+  has_equivalent_crossover: bool,
+  has_approx_and_fptaylor: bool,
+  log2_crossover: int,
+) -> bool | ComplexityFloorError {
+  if !has_bilinear_cert { #missingBilinearCert } else {
+    bound = effective_collection_bound(policy);
+    if log2_crossover > bound {
+      #galacticCrossoverExceedsCollectionBound(log2_crossover, bound)
+    } else if exact_ring {
+      // Exact-ring bilinear contractions still require a checked-in `@equivalent` crossover.
+      if !has_equivalent_crossover then #missingExactRingEquivalentCrossover else true
+    } else if policy.strict_ieee_matmul_cubic_default && !has_approx_and_fptaylor {
+      // Strict IEEE floats reject reassociation without explicit `@approx` + `FPTaylor`.
+      #strictIeeeMatmulForbiddenWithoutApproxAndFpTaylor
+    } else { true }
+  }
+}
+
+/// Validates an `#exactNttCrtConvolution` proposal under [policy].
+///
+/// ## Params
+/// - [policy]: Active [ComplexityFloorSpec].
+/// - [n_log2]: Base-2 logarithm of transform length.
+/// - [exact_int_or_rat]: `true` iff operand carrier is exact `Int` or `Rat`.
+/// - [crt_modulus_bits_sufficient]: `true` iff prime product exceeds $2 n M_a M_b$.
+///
+/// ## Returns
+/// `true` if admitted, or `#invalidNttCrtConvolution(reason)`.
+local check_ntt_crt(
+  policy: ComplexityFloorSpec,
+  n_log2: int,
+  exact_int_or_rat: bool,
+  crt_modulus_bits_sufficient: bool,
+) -> bool | ComplexityFloorError {
+  if !exact_int_or_rat {
+    #invalidNttCrtConvolution("NTT+CRT requires exact Int or Rat carrier")
+  } else if !crt_modulus_bits_sufficient {
+    #invalidNttCrtConvolution("CRT prime product does not exceed 2*n*M_a*M_b")
+  } else {
+    bound = effective_collection_bound(policy);
+    if n_log2 > bound { #invalidNttCrtConvolution("transform length exceeds 2^48 collection bound") } else {
+      true
+    }
+  }
+}
+
+/// Validates a `#hongKungCacheBlocking` proposal for tile positivity and certified addressing.
+///
+/// ## Params
+/// - [tile_dim]: Static tile edge length (`>= 1`).
+/// - [is_affine_or_exact_swizzle]: `true` iff `is_affine == true` or exact two-level XOR swizzle.
+///
+/// ## Returns
+/// `true` if admitted, or `#invalidCacheBlockingTile(reason)`.
+local check_cache_blocking(tile_dim: int, is_affine_or_exact_swizzle: bool) -> bool
+  | ComplexityFloorError = if tile_dim == 0 {
+  #invalidCacheBlockingTile("tile_dim must be at least 1")
+} else if !is_affine_or_exact_swizzle {
+  #invalidCacheBlockingTile("requires cert.is_affine==true or exact two-level affine+XOR swizzle")
+} else { true };
+
+/// Strictly $O(1)$ zero-allocation complexity-floor validator enforcing Kerr, Hong-Kung, strict IEEE 754,
+/// NTT+CRT, and anti-galactic invariants.
+///
+/// ## Params
+/// - [policy]: Active [ComplexityFloorSpec].
+/// - [proposal]: Candidate [AlgebraicRewriteKind].
+///
+/// ## Returns
+/// `true` iff admitted under [policy], or [ComplexityFloorError] on rejection.
+validate_complexity_floor(policy: ComplexityFloorSpec, proposal: AlgebraicRewriteKind) -> bool
+  | ComplexityFloorError = match proposal {
+  #semiringClosure(scc_dim, max_scc_dim, has_additive_inverse) -> if max_scc_dim == 0 {
+    #invalidKerrCap
+  } else if policy.semiring_kerr_cubic_floor && !has_additive_inverse && scc_dim > max_scc_dim {
+    #kerrSemiringSccExceeded(scc_dim, max_scc_dim)
+  } else { true },
+  #strictIeeeMatmul -> true,
+  #fastBilinearMatmul(exact_ring, has_cert, has_eq, has_approx, log2_x) -> check_fast_bilinear(
+    policy,
+    exact_ring,
+    has_cert,
+    has_eq,
+    has_approx,
+    log2_x,
+  ),
+  #exactNttCrtConvolution(n_log2, exact_carrier, crt_ok) -> check_ntt_crt(
+    policy,
+    n_log2,
+    exact_carrier,
+    crt_ok,
+  ),
+  #hongKungCacheBlocking(tile_dim, affine_or_swizzle) -> check_cache_blocking(tile_dim, affine_or_swizzle),
+  #compileTimeTensorRankSearch -> #forbiddenTensorRankSearch,
+  #borderRankDegeneration -> #forbiddenBorderRankDegeneration,
+  #galacticAsymptoticCrossover(log2_x) -> {
+    bound = effective_collection_bound(policy);
+    if log2_x > bound then #galacticCrossoverExceedsCollectionBound(log2_x, bound) else true
+  },
+};
+
+/// Convenience $O(1)$ zero-allocation check against [canonical_opt_complexity_floor].
+///
+/// ## Params
+/// - [proposal]: Candidate [AlgebraicRewriteKind].
+///
+/// ## Returns
+/// `true` iff admitted under the canonical floor, or [ComplexityFloorError].
+validate_complexity_floor_canonical(proposal: AlgebraicRewriteKind) -> bool
+  | ComplexityFloorError = validate_complexity_floor(canonical_opt_complexity_floor(), proposal);

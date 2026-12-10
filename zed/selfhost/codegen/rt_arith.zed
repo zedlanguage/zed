@@ -1,0 +1,368 @@
+//! Exact arithmetic, rational blob encoding, and boxed primitive dispatch runtime helpers.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_arith.rs
+
+import codegen.rt_atoms.{user_atom_id_of};
+
+import codegen.rt_cmp.{
+  eval_order_binary,
+  is_rope,
+  word_bool_rt,
+  word_surface_eq,
+  word_to_int_sim,
+  word_to_rat_sim,
+};
+
+import codegen.s2_core.abi.{AtomTable, f32_op_flag};
+
+import codegen.s2_core.bits.{
+  i64_wrapping_div_euclid,
+  i64_wrapping_rem_euclid,
+  push_u32_le,
+  push_u64_le,
+  read_u32_le,
+  read_u64_le,
+};
+
+import codegen.s2_core.clif.{SimHeap, sim_alloc, sim_get_slot, sim_inc_rc};
+
+import num.float.{canon_f64_new, f64_from_bits, f64_to_bits};
+
+import num.float.pow.{float_pow_int};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_f64};
+
+import num.int.{
+  DEFAULT_POW_MAX_BITS,
+  Int,
+  int_abs,
+  int_add,
+  int_as_small,
+  int_from_zed,
+  int_is_negative,
+  int_is_zero,
+  int_mul,
+  int_neg,
+  int_sub,
+  int_to_zed,
+};
+
+import num.int.convert.{int_pow_checked, int_to_u64};
+
+import num.int.ops.{int_div_euclid, int_rem_positive};
+
+import num.rat.{Rat, rat_abs, rat_add, rat_div, rat_mul, rat_neg, rat_new, rat_sub};
+
+import rt.word.{Word, word_as_bool, word_as_f64_bits, word_atom, word_int};
+
+import rt.word_atoms.{tag_f64};
+
+/// Constructs a canonical `f64` [Word].
+local word_f64_rt(v: f64) -> Word = Word(tag: tag_f64(), payload: f64_to_bits(v));
+
+/// Converts an exact `Int` into a runtime [Word] (inline `i64` or heap `#bigint`).
+int_to_word_sim(h: SimHeap, value: Int) -> (SimHeap, Word) {
+  match int_as_small(value) { #none -> sim_alloc(h, #bigint(value)), small -> (h, word_int(small)) }
+}
+
+/// Converts an exact `Rat` into a heap-allocated [Word].
+rat_to_word_sim(h: SimHeap, value: Rat) -> (SimHeap, Word) = sim_alloc(h, #rat(value));
+
+/// Converts a non-negative integer into little-endian 64-bit unsigned magnitude limbs.
+local nonneg_to_u64_limbs(n: int) -> [int] {
+  if n <= 0 { [] } else {
+    mask = shl(1, 64) - 1;
+    loop {
+      initial rem = n;
+      initial .out: [int] = [];
+      while rem > 0;
+      out' = out.push(bitAnd(rem, mask));
+      rem' = shr(rem, 64);
+    }.out
+  }
+}
+
+/// Reconstructs a non-negative integer from little-endian 64-bit unsigned magnitude limbs.
+local u64_limbs_to_nonneg(limbs: [int]) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < limbs.len;
+    v = limbs[i] else #outOfBounds -> 0;
+    acc' = acc + shl(v, i * 64);
+  }.acc
+}
+
+/// Encodes [r] into compact binary blob `[sign_n: u8, n_limbs: u32, d_limbs: u32, ...limbs]`.
+encode_rat_blob(r: Rat) -> [int] {
+  nz = int_to_zed(r.num);
+  dz = int_to_zed(r.den);
+  sign_byte = if nz < 0 then 2 else if nz > 0 then 1 else 0;
+  dn = nonneg_to_u64_limbs(if nz < 0 then -nz else nz);
+  dd = nonneg_to_u64_limbs(if dz < 0 then -dz else dz);
+  b0 = push_u32_le(push_u32_le([sign_byte], dn.len), dd.len);
+  b1 = loop i {
+    initial .out = b0;
+    while i < dn.len;
+    out' = push_u64_le(out, dn[i] else #outOfBounds -> 0);
+  }.out;
+  loop i {
+    initial .out = b1;
+    while i < dd.len;
+    out' = push_u64_le(out, dd[i] else #outOfBounds -> 0);
+  }.out
+}
+
+/// Decodes a binary blob produced by [encode_rat_blob] back into an exact [Rat].
+decode_rat_blob(raw: [int]) -> #none | #some(Rat) {
+  if raw.len < 9 { #none } else {
+    sb = raw[0] else #outOfBounds -> 0;
+    n_len = read_u32_le(raw, 1);
+    d_len = read_u32_le(raw, 5);
+    if raw.len != 9 + (n_len + d_len) * 8 { #none } else {
+      n_limbs = loop i {
+        initial .out: [int] = [];
+        while i < n_len;
+        out' = out.push(read_u64_le(raw, 9 + i * 8));
+      }.out;
+      d_limbs = loop i {
+        initial .out: [int] = [];
+        while i < d_len;
+        out' = out.push(read_u64_le(raw, 9 + (n_len + i) * 8));
+      }.out;
+      n_mag = u64_limbs_to_nonneg(n_limbs);
+      n_val = if sb == 2 then -n_mag else if sb == 1 then n_mag else 0;
+      d_val = u64_limbs_to_nonneg(d_limbs);
+      match rat_new(int_from_zed(n_val), int_from_zed(d_val)) {
+        #divByZero -> #none,
+        #nonPositiveModulus -> #none,
+        #negativeExponent -> #none,
+        #negativeRoot -> #none,
+        #nonPositiveDegree -> #none,
+        #exponentOverflow(_) -> #none,
+        #modulusOverflow(_) -> #none,
+        #invalidFloat -> #none,
+        r -> #some(r),
+      }
+    }
+  }
+}
+
+/// Fast-path Euclidean integer division for proved non-zero, non-overflowing `i64` operands.
+rt_i64_div_euclid(a: int, b: int) -> int = i64_wrapping_div_euclid(a, b);
+
+/// Fast-path positive-modulus remainder for proved `b >= 1` `i64` operands.
+rt_i64_rem_pos(a: int, b: int) -> int = if b == 0 then 0 else i64_wrapping_rem_euclid(a, b);
+
+/// Evaluates unary primitive opcode [op] (`6` neg, `7` abs, `17` not, `22` bitNot).
+rt_prim_unary(h: SimHeap, op: int, at: AtomTable, a: Word) -> (SimHeap, Word) {
+  match user_atom_id_of(h, a) {
+    #some(_) -> (sim_inc_rc(h, a), a),
+    #none -> {
+      base_op = bitAnd(op, bitXor(f32_op_flag(), 65535));
+      if base_op == 6 { eval_unary_num(h, at, a, false) } else if base_op == 7 {
+        eval_unary_num(h, at, a, true)
+      } else if base_op == 17 {
+        match word_as_bool(a) { #none -> (h, word_atom(at.type_mismatch)), b -> (h, word_bool_rt(!b)) }
+      } else if base_op == 22 {
+        match word_to_int_sim(h, a) {
+          #none -> (h, word_atom(at.type_mismatch)),
+          #some(n) -> int_to_word_sim(h, int_from_zed(-int_to_zed(n) - 1)),
+        }
+      } else { (h, word_atom(at.type_mismatch)) }
+    },
+  }
+}
+
+/// Evaluates numeric unary negation or absolute value across `Int`, `f64`, and `Rat`.
+local eval_unary_num(h: SimHeap, at: AtomTable, a: Word, is_abs: bool) -> (SimHeap, Word) {
+  match word_to_int_sim(h, a) {
+    #some(n) -> int_to_word_sim(h, if is_abs then int_abs(n) else int_neg(n)),
+    #none -> match word_as_f64_bits(a) {
+      #none -> match word_to_rat_sim(h, a) {
+        #some(r) -> rat_to_word_sim(h, if is_abs then rat_abs(r) else rat_neg(r)),
+        #none -> (h, word_atom(at.type_mismatch)),
+      },
+      bits -> {
+        f = f64_from_bits(bits);
+        out = if is_abs then if f < 0.0 then -f else f else -f;
+        (h, word_f64_rt(out))
+      },
+    },
+  }
+}
+
+/// Evaluates binary primitive opcode [op] on `(a, b)` matching `zed_jit_prim_binary`.
+rt_prim_binary(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+  base_op = bitAnd(op, bitXor(f32_op_flag(), 65535));
+  if base_op == 9 { (h, word_bool_rt(word_surface_eq(h, a, b))) } else if base_op == 10 {
+    (h, word_bool_rt(!word_surface_eq(h, a, b)))
+  } else {
+    a_at = match user_atom_id_of(h, a) { #some(_) -> true, #none -> false };
+    b_at = match user_atom_id_of(h, b) { #some(_) -> true, #none -> false };
+    if a_at || b_at {
+      winner = if a_at then a else b;
+      (sim_inc_rc(h, winner), winner)
+    } else if base_op >= 1 && base_op <= 5 || base_op == 8 {
+      eval_arith_binary(h, base_op, at, a, b)
+    } else if base_op >= 11 && base_op <= 14 { (h, eval_order_binary(h, base_op, at, a, b)) } else if base_op
+      >= 15
+      && base_op <= 24 { eval_logic_bit_binary(h, base_op, at, a, b) } else {
+      (h, word_atom(at.type_mismatch))
+    }
+  }
+}
+
+/// Evaluates binary arithmetic (`+`, `-`, `*`, `div`, `mod`, `^`) and string concat (`+`).
+local eval_arith_binary(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+  if op == 1 && is_rope(h, a) && is_rope(h, b) {
+    sa = match sim_get_slot(h, a) { #some(s) -> match s.obj { #rope(t) -> t, _ -> "" }, #none -> "" };
+    sb = match sim_get_slot(h, b) { #some(s) -> match s.obj { #rope(t) -> t, _ -> "" }, #none -> "" };
+    sim_alloc(h, #rope(sa ++ sb))
+  } else {
+    match word_to_int_sim(h, a) {
+      #some(x) -> match word_to_int_sim(h, b) {
+        #some(y) -> eval_int_arith(h, op, at, x, y),
+        #none -> (h, word_atom(at.type_mismatch)),
+      },
+      #none -> match word_as_f64_bits(a) {
+        #none -> match word_to_rat_sim(h, a) {
+          #some(rx) -> match word_to_rat_sim(h, b) {
+            #some(ry) -> eval_rat_arith(h, op, at, rx, ry),
+            #none -> (h, word_atom(at.type_mismatch)),
+          },
+          #none -> (h, word_atom(at.type_mismatch)),
+        },
+        abits -> {
+          fx = f64_from_bits(abits);
+          match word_as_f64_bits(b) {
+            #none -> if op == 8 {
+              match word_to_int_sim(h, b) {
+                #some(exp) -> {
+                  _ = canon_f64_new(fx);
+                  _ = canon_f32_to_f64(canon_f32_from_bits(0));
+                  (h, word_f64_rt(float_pow_int(fx, exp)))
+                },
+                #none -> (h, word_atom(at.type_mismatch)),
+              }
+            } else { (h, word_atom(at.type_mismatch)) },
+            bbits -> {
+              fy = f64_from_bits(bbits);
+              if op == 1 { (h, word_f64_rt(fx + fy)) } else if op == 2 {
+                (h, word_f64_rt(fx - fy))
+              } else if op == 3 { (h, word_f64_rt(fx * fy)) } else if op == 4 {
+                (h, word_f64_rt(fx / fy))
+              } else { (h, word_atom(at.type_mismatch)) }
+            },
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Evaluates exact integer arithmetic (`1..=5`, `8`).
+local eval_int_arith(h: SimHeap, op: int, at: AtomTable, x: Int, y: Int) -> (SimHeap, Word) {
+  if op == 1 { int_to_word_sim(h, int_add(x, y)) } else if op == 2 {
+    int_to_word_sim(h, int_sub(x, y))
+  } else if op == 3 { int_to_word_sim(h, int_mul(x, y)) } else if op == 4 {
+    match int_div_euclid(x, y) {
+      #divByZero -> (h, word_atom(at.div_by_zero)),
+      #nonPositiveModulus -> (h, word_atom(at.div_by_zero)),
+      #negativeExponent -> (h, word_atom(at.div_by_zero)),
+      #negativeRoot -> (h, word_atom(at.div_by_zero)),
+      #nonPositiveDegree -> (h, word_atom(at.div_by_zero)),
+      #exponentOverflow(_) -> (h, word_atom(at.div_by_zero)),
+      #modulusOverflow(_) -> (h, word_atom(at.div_by_zero)),
+      #invalidFloat -> (h, word_atom(at.div_by_zero)),
+      v -> int_to_word_sim(h, v),
+    }
+  } else if op == 5 {
+    match int_rem_positive(x, y) {
+      #divByZero -> (h, word_atom(at.div_by_zero)),
+      #nonPositiveModulus -> (h, word_atom(at.div_by_zero)),
+      #negativeExponent -> (h, word_atom(at.div_by_zero)),
+      #negativeRoot -> (h, word_atom(at.div_by_zero)),
+      #nonPositiveDegree -> (h, word_atom(at.div_by_zero)),
+      #exponentOverflow(_) -> (h, word_atom(at.div_by_zero)),
+      #modulusOverflow(_) -> (h, word_atom(at.div_by_zero)),
+      #invalidFloat -> (h, word_atom(at.div_by_zero)),
+      v -> int_to_word_sim(h, v),
+    }
+  } else {
+    match int_pow_checked(x, y, DEFAULT_POW_MAX_BITS) {
+      #negativeExponent -> (h, word_atom(at.invalid)),
+      #divByZero -> (h, word_atom(at.int_overflow)),
+      #nonPositiveModulus -> (h, word_atom(at.int_overflow)),
+      #negativeRoot -> (h, word_atom(at.int_overflow)),
+      #nonPositiveDegree -> (h, word_atom(at.int_overflow)),
+      #exponentOverflow(_) -> (h, word_atom(at.int_overflow)),
+      #modulusOverflow(_) -> (h, word_atom(at.int_overflow)),
+      #invalidFloat -> (h, word_atom(at.int_overflow)),
+      v -> int_to_word_sim(h, v),
+    }
+  }
+}
+
+/// Evaluates exact rational arithmetic (`1..=4`).
+local eval_rat_arith(h: SimHeap, op: int, at: AtomTable, x: Rat, y: Rat) -> (SimHeap, Word) {
+  if op == 1 { rat_to_word_sim(h, rat_add(x, y)) } else if op == 2 {
+    rat_to_word_sim(h, rat_sub(x, y))
+  } else if op == 3 { rat_to_word_sim(h, rat_mul(x, y)) } else if op == 4 {
+    match rat_div(x, y) {
+      #divByZero -> (h, word_atom(at.div_by_zero)),
+      #nonPositiveModulus -> (h, word_atom(at.div_by_zero)),
+      #negativeExponent -> (h, word_atom(at.div_by_zero)),
+      #negativeRoot -> (h, word_atom(at.div_by_zero)),
+      #nonPositiveDegree -> (h, word_atom(at.div_by_zero)),
+      #exponentOverflow(_) -> (h, word_atom(at.div_by_zero)),
+      #modulusOverflow(_) -> (h, word_atom(at.div_by_zero)),
+      #invalidFloat -> (h, word_atom(at.div_by_zero)),
+      v -> rat_to_word_sim(h, v),
+    }
+  } else { (h, word_atom(at.type_mismatch)) }
+}
+
+/// Evaluates boolean logic (`15`, `16`, `18`) and integer bitwise ops (`19..=21`, `23`, `24`).
+local eval_logic_bit_binary(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+  match word_as_bool(a) {
+    #none -> match word_to_int_sim(h, a) {
+      #some(x) -> match word_to_int_sim(h, b) {
+        #some(y) -> {
+          xz = int_to_zed(x);
+          yz = int_to_zed(y);
+          if op == 19 { int_to_word_sim(h, int_from_zed(bitAnd(xz, yz))) } else if op == 20 {
+            int_to_word_sim(h, int_from_zed(bitOr(xz, yz)))
+          } else if op == 21 { int_to_word_sim(h, int_from_zed(bitXor(xz, yz))) } else if op == 23 {
+            if int_is_negative(y) { (h, word_atom(at.invalid)) } else if int_is_zero(x) {
+              (h, word_int(0))
+            } else {
+              match int_to_u64(y) {
+                #none -> (h, word_atom(at.int_overflow)),
+                sh -> if sh < 0 || sh > DEFAULT_POW_MAX_BITS { (h, word_atom(at.int_overflow)) } else {
+                  int_to_word_sim(h, int_from_zed(shl(xz, sh)))
+                },
+              }
+            }
+          } else if op == 24 {
+            if int_is_negative(y) { (h, word_atom(at.invalid)) } else {
+              match int_to_u64(y) {
+                #none -> (h, word_int(if int_is_negative(x) then -1 else 0)),
+                sh -> if sh < 0 { (h, word_atom(at.invalid)) } else {
+                  int_to_word_sim(h, int_from_zed(shr(xz, sh)))
+                },
+              }
+            }
+          } else { (h, word_atom(at.type_mismatch)) }
+        },
+        #none -> (h, word_atom(at.type_mismatch)),
+      },
+      #none -> (h, word_atom(at.type_mismatch)),
+    },
+    ba -> match word_as_bool(b) {
+      #none -> (h, word_atom(at.type_mismatch)),
+      bb -> if op == 15 { (h, word_bool_rt(ba && bb)) } else if op == 16 {
+        (h, word_bool_rt(ba || bb))
+      } else if op == 18 { (h, word_bool_rt(ba != bb)) } else { (h, word_atom(at.type_mismatch)) },
+    },
+  }
+}

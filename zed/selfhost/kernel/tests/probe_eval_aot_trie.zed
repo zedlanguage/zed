@@ -1,0 +1,17 @@
+//! Focused `< 1 MB` 4-way (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`) probe for
+//! `family_trie` (`zed/selfhost/kernel/tests/probe_eval_aot_trie.zed`).
+
+import kernel.family_trie.{val_cache_key};
+
+import kernel.value_types.{val_arena_new, val_i64};
+
+/// Probes `family_trie` (`val_cache_key`) key separation and determinism under 4-way `< 1 MB` AOT parity
+/// (`probe_fw_trie`).
+probe_fw_trie(n: int) -> [int] {
+  (va0, k0) = val_i64(val_arena_new(), n);
+  (va1, k1) = val_i64(va0, n + 1);
+  (va2, k0_dup) = val_i64(va1, n);
+  ck_ne = if val_cache_key(va2, k0) != val_cache_key(va2, k1) then 1 else 0;
+  ck_eq = if val_cache_key(va2, k0) == val_cache_key(va2, k0_dup) then 1 else 0;
+  [ck_ne, ck_eq]
+}

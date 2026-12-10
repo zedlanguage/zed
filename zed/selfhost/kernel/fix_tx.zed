@@ -1,0 +1,403 @@
+//! Speculative `fix` transaction journaling, multi-dependency discovery, active-fix tracking, free-variable
+//! capture, and zero-clone lexical variable lookup (`zed/selfhost/kernel/fix_tx.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/fix_tx.rs` 1-to-1.
+
+import intern.interner.{SymId};
+
+import kernel.analysis.{free_vars_memoized, sym_in_list};
+
+import kernel.error.{OptVal, opt_val_none, opt_val_some};
+
+import kernel.eval_state.{EvalSession, session_alloc_val};
+
+import kernel.eval_types.{ActiveFixEntry, CacheUndo, FixDiscovery, OptFixDiscovery};
+
+import kernel.family.{
+  DiscardDecision,
+  FamilyArena,
+  LazyFamilyNode,
+  family_captures_of,
+  family_get,
+  family_set,
+  opt_fam_map_none,
+  opt_fam_map_some,
+  opt_family_id_none,
+};
+
+import kernel.family_trie.{val_cache_key};
+
+import kernel.value_coll_sort.{sort_dedup_records};
+
+import kernel.value_types.{FamilyEntry, FamilyId, RecordEntry, TermId, ValArena, ValId, val_get};
+
+/// Internal non-user sentinel symbol (`u32::MAX`) returned during multi-dependency discovery
+/// (`fix_tx.rs::FIX_PENDING_SYM`).
+FIX_PENDING_SYM_RAW = 4294967295;
+
+/// Returns `true` when [vid] is the internal multi-dependency discovery sentinel (`is_fix_pending`).
+is_fix_pending(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) {
+  #atom(name, _) -> name.raw == FIX_PENDING_SYM_RAW,
+  _ -> false,
+};
+
+/// Allocates the internal discovery placeholder atom (`fix_pending_atom`).
+session_fix_pending_atom(s: EvalSession) -> (EvalSession, ValId) = session_alloc_val(
+  s,
+  #atom(SymId(raw: FIX_PENDING_SYM_RAW), []),
+);
+
+/// Iteratively checks whether [root] or any nested compound sub-value contains `FIX_PENDING_SYM`
+/// (`value_contains_fix_pending`).
+value_contains_fix_pending(va: ValArena, root: ValId) -> bool {
+  empty_v: [ValId] = [];
+  dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  loop {
+    initial .stack: [ValId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, cur) = stack.pop() else #empty -> (empty_v, ValId(raw: 0));
+    match val_get(va, cur) {
+      #atom(name, payload) -> if name.raw == FIX_PENDING_SYM_RAW {
+        found' = true;
+        stack' = rest;
+      } else {
+        stack' = rest.concat(payload);
+      },
+      #tuple(xs) -> {
+        stack' = rest.concat(xs);
+      },
+      #keyPath(xs) -> {
+        stack' = rest.concat(xs);
+      },
+      #record(fs) -> {
+        stack' = loop i {
+          initial .st = rest;
+          while i < fs.len;
+          st' = st.push((fs[i] else #outOfBounds -> dr).val);
+        }.st;
+      },
+      #family(es) -> {
+        stack' = loop i {
+          initial .st = rest;
+          while i < es.len;
+          e = es[i] else #outOfBounds -> df;
+          st' = st.push(e.key).push(e.val);
+        }.st;
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.found
+}
+
+/// Restores a single lexical variable binding in [env] (`restore_env_binding`).
+restore_env_binding(env: Map(int, ValId), key: SymId, prev: OptVal) -> Map(int, ValId) = if prev.valid {
+  env.set(key.raw, prev.val)
+} else { env.remove(key.raw) };
+
+/// Looks up [sym] in `s.env` first, then in the active family's arena-owned captures (`lookup_var_ref`).
+session_lookup_var(s: EvalSession, sym: SymId) -> OptVal = if sym.raw in s.env {
+  opt_val_some(s.env.get(sym.raw) else #notFound -> ValId(raw: 0))
+} else if s.active_cap_fids.len == 0 { opt_val_none() } else {
+  top = s.active_cap_fids[s.active_cap_fids.len - 1] else #outOfBounds -> opt_family_id_none();
+  if !top.valid { opt_val_none() } else {
+    cm = family_captures_of(s.families, top.fid);
+    if cm.valid && sym.raw in cm.caps {
+      opt_val_some(cm.caps.get(sym.raw) else #notFound -> ValId(raw: 0))
+    } else { opt_val_none() }
+  }
+};
+
+/// Computes and caches intrinsic free variables for [root] and captures bindings excluding [bound] into a
+/// `Map(int, ValId)` (`capture_free_vars`).
+session_capture_free_vars(s: EvalSession, root: TermId, bound: [SymId]) -> (EvalSession, Map(int, ValId)) {
+  (memo1, fvs) = free_vars_memoized(s.arena, root, s.intrinsic_fv_cache);
+  s1 = s with { intrinsic_fv_cache = memo1 };
+  caps = loop i {
+    initial .m: Map(int, ValId) = Map();
+    while i < fvs.len;
+    raw = fvs[i] else #outOfBounds -> -1;
+    sym = SymId(raw:);
+    if !sym_in_list(sym, bound) {
+      lv = session_lookup_var(s1, sym);
+      if lv.valid {
+        m' = m.set(raw, lv.val);
+      };
+    };
+  }.m;
+  (s1, caps)
+}
+
+/// Captures free variables of [root] excluding [bound] into canonical sorted `[RecordEntry]` for `Closure`.
+session_capture_closure_records(s: EvalSession, root: TermId, bound: [SymId]) -> (
+  EvalSession,
+  [RecordEntry],
+) {
+  (s1, m) = session_capture_free_vars(s, root, bound);
+  ks = m.keys;
+  raw = loop i {
+    initial .out: [RecordEntry] = [];
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> 0;
+    v = m.get(k) else #notFound -> ValId(raw: 0);
+    out' = out.push(RecordEntry(key: SymId(raw: k), val: v));
+  }.out;
+  (s1, sort_dedup_records(raw))
+}
+
+/// Returns `true` when [fid] is currently active on `s.active_fixes` (`is_fix_active`).
+session_is_fix_active(s: EvalSession, fid: FamilyId) -> bool {
+  da = ActiveFixEntry(fix_id: FamilyId(raw: -1), key: ValId(raw: 0));
+  loop i {
+    initial .hit = false;
+    while i < s.active_fixes.len && !hit;
+    if (s.active_fixes[i] else #outOfBounds -> da).fix_id.raw == fid.raw {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Returns `true` once the current or any enclosing `fix` attempt has discovered an undefined dependency
+/// (`in_fix_discovery`).
+session_in_fix_discovery(s: EvalSession) -> bool = s.outer_pending_count > 0
+  || s.fix_discovery.active && s.fix_discovery.disc.deps.len > 0;
+
+/// Records [key] as an undefined dependency of [fix_id] if multi-dep discovery is active for [fix_id]
+/// (`try_record_fix_dep`).
+session_try_record_fix_dep(s: EvalSession, fix_id: FamilyId, key: ValId) -> (
+  EvalSession,
+  bool,
+) = if s.fix_discovery.active && s.fix_discovery.disc.fix_id.raw == fix_id.raw {
+  disc = s.fix_discovery.disc;
+  was_empty = disc.deps.len == 0;
+  ks = val_cache_key(s.store.vals, key);
+  disc1 = if !value_contains_fix_pending(s.store.vals, key) && !(ks in disc.seen) {
+    FixDiscovery(fix_id: disc.fix_id, deps: disc.deps.push(key), seen: disc.seen.set(ks, true))
+  } else { disc };
+  opc1 = if was_empty && disc1.deps.len > 0 then s.outer_pending_count + 1 else s.outer_pending_count;
+  (s with { fix_discovery = OptFixDiscovery(active: true, disc: disc1), outer_pending_count = opc1 }, true)
+} else { (s, false) };
+
+/// Looks up a previously defined entry in a `DefinednessFix` node (`lookup_defined_entry`).
+session_lookup_defined_entry(s: EvalSession, fix_id: FamilyId, key: ValId) -> OptVal {
+  nd = family_get(s.families, fix_id);
+  if !nd.valid { opt_val_none() } else {
+    match nd.node {
+      #definednessFix(_, _, _, _, _, defined, _) -> {
+        ks = val_cache_key(s.store.vals, key);
+        if ks in defined { opt_val_some(defined.get(ks) else #notFound -> ValId(raw: 0)) } else {
+          opt_val_none()
+        }
+      },
+      _ -> opt_val_none(),
+    }
+  }
+}
+
+/// Inserts `key -> val` into a `DefinednessFix` node, journaling undo if inside a `fix` transaction.
+session_insert_defined_entry(s: EvalSession, fix_id: FamilyId, key: ValId, val: ValId) -> EvalSession {
+  nd = family_get(s.families, fix_id);
+  if !nd.valid { s } else {
+    match nd.node {
+      #definednessFix(sv, kv, dom, st, caps, defined, sched) -> {
+        ks = val_cache_key(s.store.vals, key);
+        was_absent = !(ks in defined);
+        fa1 = family_set(
+          s.families,
+          fix_id,
+          #definednessFix(sv, kv, dom, st, caps, defined.set(ks, val), sched),
+        );
+        j1 = if was_absent && s.tx_journal_depth > 0 {
+          s.cache_journal.push(#fixDefinedInsert(fix_id, ks))
+        } else { s.cache_journal };
+        s with { families = fa1, cache_journal = j1 }
+      },
+      _ -> s,
+    }
+  }
+}
+
+/// Inserts `key -> val` into a `Fam` cache with transactional undo journaling (`cache_fam_entry`).
+session_cache_fam_entry(
+  s: EvalSession,
+  fid: FamilyId,
+  key: ValId,
+  val: ValId,
+) -> EvalSession = if session_in_fix_discovery(s) || is_fix_pending(s.store.vals, val) { s } else {
+  nd = family_get(s.families, fid);
+  if !nd.valid { s } else {
+    match nd.node {
+      #fam(dom, kv, body, caps, cache) -> {
+        ks = val_cache_key(s.store.vals, key);
+        was_absent = !(ks in cache);
+        fa1 = family_set(s.families, fid, #fam(dom, kv, body, caps, cache.set(ks, val)));
+        j1 = if was_absent && s.tx_journal_depth > 0 { s.cache_journal.push(#famInsert(fid, ks)) } else {
+          s.cache_journal
+        };
+        s with { families = fa1, cache_journal = j1 }
+      },
+      _ -> s,
+    }
+  }
+};
+
+/// Inserts `key -> val` into a `Map` cache with transactional undo journaling (`cache_map_entry`).
+session_cache_map_entry(
+  s: EvalSession,
+  fid: FamilyId,
+  key: ValId,
+  val: ValId,
+) -> EvalSession = if session_in_fix_discovery(s) || is_fix_pending(s.store.vals, val) { s } else {
+  nd = family_get(s.families, fid);
+  if !nd.valid { s } else {
+    match nd.node {
+      #map(src, kv, vv, nv, caps, cache) -> {
+        ks = val_cache_key(s.store.vals, key);
+        was_absent = !(ks in cache);
+        fa1 = family_set(s.families, fid, #map(src, kv, vv, nv, caps, cache.set(ks, val)));
+        j1 = if was_absent && s.tx_journal_depth > 0 { s.cache_journal.push(#mapInsert(fid, ks)) } else {
+          s.cache_journal
+        };
+        s with { families = fa1, cache_journal = j1 }
+      },
+      _ -> s,
+    }
+  }
+};
+
+/// Inserts a `Discard` decision with transactional undo journaling (`cache_discard_entry`).
+session_cache_discard_entry(
+  s: EvalSession,
+  fid: FamilyId,
+  key: ValId,
+  dec: DiscardDecision,
+) -> EvalSession = if session_in_fix_discovery(s) { s } else {
+  nd = family_get(s.families, fid);
+  if !nd.valid { s } else {
+    match nd.node {
+      #discard(src, kv, vv, pred, mode, caps, decided) -> {
+        ks = val_cache_key(s.store.vals, key);
+        was_absent = !(ks in decided);
+        fa1 = family_set(s.families, fid, #discard(src, kv, vv, pred, mode, caps, decided.set(ks, dec)));
+        j1 = if was_absent && s.tx_journal_depth > 0 { s.cache_journal.push(#discardInsert(fid, ks)) } else {
+          s.cache_journal
+        };
+        s with { families = fa1, cache_journal = j1 }
+      },
+      _ -> s,
+    }
+  }
+};
+
+/// Stores a materialized `Reindex` map with transactional undo journaling (`cache_reindex_map`).
+session_cache_reindex_map(
+  s: EvalSession,
+  fid: FamilyId,
+  out: [FamilyEntry],
+) -> EvalSession = if session_in_fix_discovery(s) { s } else {
+  nd = family_get(s.families, fid);
+  if !nd.valid { s } else {
+    match nd.node {
+      #reindex(src, kv, vv, nk, nv, wit, caps, mat) -> {
+        j1 = if !mat.valid && s.tx_journal_depth > 0 {
+          s.cache_journal.push(#reindexMaterialized(fid))
+        } else { s.cache_journal };
+        fa1 = family_set(s.families, fid, #reindex(src, kv, vv, nk, nv, wit, caps, opt_fam_map_some(out)));
+        s with { families = fa1, cache_journal = j1 }
+      },
+      _ -> s,
+    }
+  }
+};
+
+/// Caches the first kept key of a `Drop` node with transactional undo journaling (`cache_drop_first_kept`).
+session_cache_drop_first_kept(
+  s: EvalSession,
+  fid: FamilyId,
+  first: OptVal,
+) -> EvalSession = if session_in_fix_discovery(s) { s } else {
+  was_absent = !(fid.raw in s.families.drop_first_kept);
+  fa1 = s.families with { drop_first_kept = s.families.drop_first_kept.set(fid.raw, first) };
+  j1 = if was_absent && s.tx_journal_depth > 0 { s.cache_journal.push(#dropFirstKept(fid)) } else {
+    s.cache_journal
+  };
+  s with { families = fa1, cache_journal = j1 }
+};
+
+/// Records a `Gen` frame snapshot in the undo journal when inside a `fix` transaction
+/// (`journal_gen_snapshot`).
+session_journal_gen_snapshot(s: EvalSession, fid: FamilyId) -> EvalSession = if s.tx_journal_depth == 0 {
+  s
+} else {
+  nd = family_get(s.families, fid);
+  if !nd.valid { s } else {
+    match nd.node {
+      #gen(_, _, _, _, _, _, _, flen, fin) -> s with {
+        cache_journal = s.cache_journal.push(#genTruncate(fid, flen, fin)),
+      },
+      _ -> s,
+    }
+  }
+};
+
+/// Applies one [CacheUndo] entry to [fa].
+local undo_one_cache_entry(fa: FamilyArena, entry: CacheUndo) -> FamilyArena = match entry {
+  #famInsert(fid, ks) -> match family_get(fa, fid).node {
+    #fam(d, kv, b, c, cache) -> family_set(fa, fid, #fam(d, kv, b, c, cache.remove(ks))),
+    _ -> fa,
+  },
+  #mapInsert(fid, ks) -> match family_get(fa, fid).node {
+    #map(sr, kv, vv, nv, c, cache) -> family_set(fa, fid, #map(sr, kv, vv, nv, c, cache.remove(ks))),
+    _ -> fa,
+  },
+  #discardInsert(fid, ks) -> match family_get(fa, fid).node {
+    #discard(sr, kv, vv, pr, md, c, dec) -> family_set(
+      fa,
+      fid,
+      #discard(sr, kv, vv, pr, md, c, dec.remove(ks)),
+    ),
+    _ -> fa,
+  },
+  #reindexMaterialized(fid) -> match family_get(fa, fid).node {
+    #reindex(sr, kv, vv, nk, nv, w, c, _) -> family_set(
+      fa,
+      fid,
+      #reindex(sr, kv, vv, nk, nv, w, c, opt_fam_map_none()),
+    ),
+    _ -> fa,
+  },
+  #dropFirstKept(fid) -> fa with { drop_first_kept = fa.drop_first_kept.remove(fid.raw) },
+  #fixDefinedInsert(fid, ks) -> match family_get(fa, fid).node {
+    #definednessFix(sv, kv, d, st, c, def, sc) -> family_set(
+      fa,
+      fid,
+      #definednessFix(sv, kv, d, st, c, def.remove(ks), sc),
+    ),
+    _ -> fa,
+  },
+  #genTruncate(fid, prev_len, prev_fin) -> match family_get(fa, fid).node {
+    #gen(sv, stv, st, g, gp, c, frs, _, _) -> family_set(
+      fa,
+      fid,
+      #gen(sv, stv, st, g, gp, c, frs, prev_len, prev_fin),
+    ),
+    _ -> fa,
+  },
+};
+
+/// Undoes all cache and inner-`fix` mutations recorded since [mark] (`rollback_cache_journal`).
+session_rollback_cache_journal(s: EvalSession, mark: int) -> EvalSession {
+  empty_j: [CacheUndo] = [];
+  st = loop {
+    initial .fa = s.families;
+    initial .j = s.cache_journal;
+    while j.len > mark;
+    (rest, entry) = j.pop() else #empty -> (empty_j, #dropFirstKept(FamilyId(raw: 0)));
+    fa' = undo_one_cache_entry(fa, entry);
+    j' = rest;
+  };
+  s with { families = st.fa, cache_journal = st.j }
+}

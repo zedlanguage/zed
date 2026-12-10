@@ -1,0 +1,374 @@
+//! Single-function `O(|caller|)` batched rewrite dispatcher for `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_lower_dispatch.rs (`BuiltOptBatch`, `build_batch_patch`,
+//! `canonical_node`, `candidate_caller`, `register_cand_nodes`, `emit_cand`, `build_witness`).
+//!
+//! ## Invariants
+//! - Rewrites every disjoint candidate in a batch in ONE `O(|caller|)` pass into an isolated single-function
+//!   patch module, producing exact canonical compacted `NodeId` witnesses via `FuncNodeFenwick`.
+//! - Sets `uses_linear_stride = is_affine_layout && allow_affine_stride` (never `true` on Entry-10 non-affine
+//!   XOR bit-swizzles).
+
+import ds.id.{fill_ints, set_int};
+
+import opt.rec_fuse.analyze_core.{AnalyzeIdx, FusionCandidate, empty_fusion_candidate, fusion_candidate_kind};
+
+import opt.rec_fuse.analyze_helpers.{topo_nodes};
+
+import opt.rec_fuse.types.{RecFuseError};
+
+import opt.rec_fuse.zir_ops.{rf_edge_fact, rf_node_outputs, rf_node_span};
+
+import opt.rec_fuse_builder.{OptCloneScratch, OptEmitter, opt_emitter_emit_prim, opt_emitter_map_val};
+
+import opt.rec_fuse_lower.{begin_single_func_patch, clone_node_opt, finish_single_func_patch};
+
+import opt.rec_fuse_lower_emit.{emit_opt_deforest_theta};
+
+import opt.rec_fuse_lower_stream.{emit_opt_stream_theta};
+
+import opt.rec_fuse_lower_trmc.{emit_opt_trmc_stage};
+
+import verify.rec_fuse_check_splice.{FuncNodeFenwick, fenwick_prefix_sum};
+
+import verify.rec_fuse_check_types.{
+  RecContainerFuseWitness,
+  RecDeforestWitness,
+  RecFuseKind,
+  RecFuseWitness,
+  TrmcStageFuseWitness,
+};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+/// One `(kind, witness)` pair produced for a rewritten candidate.
+///
+/// ## Fields
+/// - [kind]: `RecFuseKind` discriminant.
+/// - [witness]: Structural `RecFuseWitness` with canonical compacted `NodeId`.
+struct KindWitness { kind: RecFuseKind, witness: RecFuseWitness }
+
+/// Built single-function batched patch ready for ONE `O(|patch| + log F)` splice (`BuiltOptBatch`).
+///
+/// ## Fields
+/// - [caller_func]: Rewritten caller `FuncId`.
+/// - [old_body]: Original body `RegionId`.
+/// - [patch]: Isolated single-function patch `ZirModule`.
+/// - [witnesses]: Ordered [KindWitness] list matching the batch.
+/// - [scratch]: Returned reusable `OptCloneScratch`.
+struct BuiltOptBatch {
+  caller_func: FuncId,
+  old_body: RegionId,
+  patch: ZirModule,
+  witnesses: [KindWitness],
+  scratch: OptCloneScratch,
+}
+
+/// Computes the canonical compacted `NodeId` from Fenwick prefix sum + patch-local `NodeId`.
+///
+/// ## Params
+/// - [fenwick]: Live function node count `FuncNodeFenwick`.
+/// - [caller_func]: Rewritten caller `FuncId`.
+/// - [local_nid]: Patch-local `NodeId`.
+///
+/// ## Returns
+/// Canonical compacted `NodeId`.
+local canonical_node(
+  fenwick: FuncNodeFenwick,
+  caller_func: FuncId,
+  local_nid: NodeId,
+) -> NodeId = fenwick_prefix_sum(fenwick, caller_func) + local_nid;
+
+/// Extracts `(caller_func, caller_region)` from [cand].
+///
+/// ## Params
+/// - [cand]: Target `FusionCandidate`.
+///
+/// ## Returns
+/// Record with `.caller_func` and `.caller_region`.
+local candidate_caller(cand: FusionCandidate) -> {
+  caller_func: FuncId,
+  caller_region: RegionId,
+} = match cand {
+  #candDeforest(c) -> {
+    .caller_func = c.caller_func;
+    .caller_region = c.caller_region;
+  },
+  #candTrmcStage(c) -> {
+    .caller_func = c.caller_func;
+    .caller_region = c.caller_region;
+  },
+  #candThetaStream(c) -> {
+    .caller_func = c.caller_func;
+    .caller_region = c.caller_region;
+  },
+  #candReindexMap(c) -> {
+    .caller_func = c.caller_func;
+    .caller_region = c.caller_region;
+  },
+};
+
+/// Registers skipped, replaced, and dropped-remap `NodeId`s for candidate [cand] at batch index [j].
+///
+/// ## Params
+/// - [cand]: Target `FusionCandidate`.
+/// - [j]: Index of [cand] in the batch.
+/// - [skip]: `NodeId`s the copy pass omits.
+/// - [repl]: `NodeId -> batch index` of nodes replaced by a fused node.
+/// - [dropped]: Reindex `NodeId`s whose remap entries are dropped.
+///
+/// ## Returns
+/// Record of the updated [skip], [repl], and [dropped] tables.
+local register_cand_nodes(
+  cand: FusionCandidate,
+  j: int,
+  skip: Map(int, bool),
+  repl: Map(int, int),
+  dropped: [NodeId],
+) -> { skip: Map(int, bool), repl: Map(int, int), dropped: [NodeId] } = match cand {
+  #candDeforest(c) -> {
+    .skip = skip.set(c.prod_call, true);
+    .repl = repl.set(c.cons_call, j);
+    .dropped = dropped;
+  },
+  #candTrmcStage(c) -> {
+    .skip = skip.set(c.stage1_call, true);
+    .repl = repl.set(c.stage2_call, j);
+    .dropped = dropped;
+  },
+  #candThetaStream(c) -> {
+    .skip = skip
+      .set(c.arr_init_node, true)
+      .set(c.prod_theta, true)
+      .set(c.len_node, true)
+      .set(c.guard_cmp_node, true);
+    .repl = repl.set(c.cons_gamma, j);
+    .dropped = dropped;
+  },
+  #candReindexMap(c) -> {
+    s1 = skip.set(c.reindex_node, true);
+    s2 = match c.drop_key_fn_node { #some(kf) -> s1.set(kf, true), #none -> s1 };
+    .skip = s2;
+    .repl = repl.set(c.map_vals_node, j);
+    .dropped = dropped.push(c.reindex_node);
+  },
+};
+
+/// Emits the fused replacement for [cand] into [dst_r] and returns its patch-local `NodeId`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [orders]: Per-region topological node schedules of [m].
+/// - [e]: Active `OptEmitter`.
+/// - [dst_r]: Destination patch `RegionId`.
+/// - [cand]: Target `FusionCandidate`.
+/// - [sc]: Current `OptCloneScratch` old-to-new ID tables.
+///
+/// ## Returns
+/// Record of the updated emitter, scratch tables, and the patch-local `NodeId` of the fused node.
+local emit_cand(
+  m: ZirModule,
+  orders: [[NodeId]],
+  e: OptEmitter,
+  dst_r: RegionId,
+  cand: FusionCandidate,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch, local_nid: NodeId } = match cand {
+  #candDeforest(c) -> {
+    r = emit_opt_deforest_theta(m, orders, e, dst_r, c, sc);
+    .e = r.e;
+    .sc = r.sc;
+    .local_nid = r.theta_nid;
+  },
+  #candTrmcStage(c) -> {
+    r = emit_opt_trmc_stage(m, orders, e, dst_r, c, sc);
+    .e = r.e;
+    .sc = r.sc;
+    .local_nid = r.theta_nid;
+  },
+  #candThetaStream(c) -> {
+    r = emit_opt_stream_theta(m, orders, e, dst_r, c, sc);
+    .e = r.e;
+    .sc = r.sc;
+    .local_nid = r.theta_nid;
+  },
+  #candReindexMap(c) -> {
+    nid = c.map_vals_node;
+    ms = opt_emitter_map_val(e, sc.vmap, c.src_map_val);
+    outs = rf_node_outputs(m, nid);
+    fact = if outs.len > 0 then rf_edge_fact(m, get_int(outs, 0, -1)) else rf_edge_fact(m, -1);
+    sp = rf_node_span(m, nid);
+    em = opt_emitter_emit_prim(ms.e, dst_r, #mapValues, [ms.val], fact, sp);
+    vm2 = if outs.len > 0 then sc.vmap.set(get_int(outs, 0, -1), em.val_id) else sc.vmap;
+    .e = em.e;
+    .sc = sc with { vmap = vm2, nmap = sc.nmap.set(nid, em.node_id) };
+    .local_nid = em.node_id;
+  },
+};
+
+/// Constructs the canonical `RecFuseWitness` for [cand] with compacted target `NodeId` [canon].
+///
+/// ## Params
+/// - [cand]: Target `FusionCandidate`.
+/// - [canon]: Fused target `NodeId` after compaction.
+/// - [allow_affine_stride]: Config flag permitting stride-stepping on affine bijections.
+///
+/// ## Returns
+/// `RecFuseWitness` for [cand].
+local build_witness(
+  cand: FusionCandidate,
+  canon: NodeId,
+  allow_affine_stride: bool,
+) -> RecFuseWitness = match cand {
+  #candDeforest(c) -> #witDeforest(
+    RecDeforestWitness(
+      caller_func: c.caller_func,
+      caller_region: c.caller_region,
+      producer_func: c.producer_func,
+      consumer_func: c.consumer_func,
+      producer_call: c.prod_call,
+      consumer_call: c.cons_call,
+      intermediate_value: c.mid_val,
+      consumer_list_slot: c.cons.list_slot,
+      fused_theta: canon,
+      deforested_allocs: 1,
+    ),
+  ),
+  #candTrmcStage(c) -> #witTrmcStage(
+    TrmcStageFuseWitness(
+      caller_func: c.caller_func,
+      caller_region: c.caller_region,
+      stage1_func: c.stage1_func,
+      stage2_func: c.stage2_func,
+      stage1_call: c.stage1_call,
+      stage2_call: c.stage2_call,
+      intermediate_value: c.mid_val,
+      hole_field_index: 1,
+      fused_theta: canon,
+      deforested_allocs: 1,
+    ),
+  ),
+  #candThetaStream(c) -> #witContainer(
+    RecContainerFuseWitness(
+      sub_kind: #thetaStreamToFold,
+      caller_func: c.caller_func,
+      caller_region: c.caller_region,
+      producer_node: c.prod_theta,
+      consumer_node: c.cons_gamma,
+      intermediate_value: c.mid_arr,
+      aux_node: #some(c.len_node),
+      fused_node: canon,
+      is_affine_layout: false,
+      uses_linear_stride: false,
+      deforested_allocs: 1,
+    ),
+  ),
+  #candReindexMap(c) -> #witContainer(
+    RecContainerFuseWitness(
+      sub_kind: #reindexMapFold,
+      caller_func: c.caller_func,
+      caller_region: c.caller_region,
+      producer_node: c.reindex_node,
+      consumer_node: c.map_vals_node,
+      intermediate_value: c.mid_map,
+      aux_node: #some(c.fold_gamma),
+      fused_node: canon,
+      is_affine_layout: c.is_affine_layout,
+      uses_linear_stride: c.is_affine_layout && allow_affine_stride,
+      deforested_allocs: 1,
+    ),
+  ),
+};
+
+/// Builds an isolated single-function patch rewriting all disjoint candidates in [batch] (`O(|caller|)`).
+///
+/// ## Params
+/// - [m]: Current `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [fenwick]: Live function node count `FuncNodeFenwick`.
+/// - [batch]: Non-empty list of pairwise-disjoint same-caller `FusionCandidate`s.
+/// - [allow_affine_stride]: Config flag permitting stride-stepping on affine bijections.
+/// - [scratch]: Reusable `OptCloneScratch`.
+///
+/// ## Returns
+/// Populated [BuiltOptBatch], or `#invalidZir` on builder failure.
+build_batch_patch(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  fenwick: FuncNodeFenwick,
+  batch: [FusionCandidate],
+  allow_affine_stride: bool,
+  scratch: OptCloneScratch,
+) -> BuiltOptBatch | RecFuseError {
+  first = batch[0] else #outOfBounds -> empty_fusion_candidate();
+  caller = candidate_caller(first);
+  reg = loop j {
+    initial .skip: Map(int, bool) = Map();
+    initial .repl: Map(int, int) = Map();
+    initial .dropped: [NodeId] = [];
+    while j < batch.len;
+    cand = batch[j] else #outOfBounds -> empty_fusion_candidate();
+    st = register_cand_nodes(cand, j, skip, repl, dropped);
+    skip' = st.skip;
+    repl' = st.repl;
+    dropped' = st.dropped;
+  };
+  beg = begin_single_func_patch(m, caller.caller_func, caller.caller_region, scratch);
+  ord = topo_nodes(idx.region_orders, caller.caller_region);
+  body_out = loop i {
+    initial .em = beg.e;
+    initial .sc = beg.sc;
+    initial .locals = fill_ints(batch.len, 0);
+    while i < ord.len;
+    nid = get_int(ord, i, -1);
+    if !reg.skip.contains(nid) {
+      if reg.repl.contains(nid) {
+        j = reg.repl[nid] else #notFound -> 0;
+        cand = batch[j] else #outOfBounds -> empty_fusion_candidate();
+        st = emit_cand(m, idx.region_orders, em, beg.nbody, cand, sc);
+        em' = st.e;
+        sc' = st.sc;
+        locals' = set_int(locals, j, st.local_nid);
+      } else {
+        st = clone_node_opt(m, idx.region_orders, em, beg.nbody, nid, sc);
+        em' = st.e;
+        sc' = st.sc;
+      };
+    };
+  };
+  match finish_single_func_patch(
+    m,
+    caller.caller_region,
+    beg.nbody,
+    body_out.em,
+    body_out.sc,
+    idx.remap_index,
+    idx.keypath_index,
+    reg.dropped,
+  ) {
+    #invalidZir(err) -> #invalidZir(err),
+    #verifyFailed(err) -> #verifyFailed(err),
+    #parityMismatch(msg) -> #parityMismatch(msg),
+    patch_mod -> {
+      witnesses = loop j {
+        initial .ws: [KindWitness] = [];
+        while j < batch.len;
+        cand = batch[j] else #outOfBounds -> empty_fusion_candidate();
+        canon = canonical_node(fenwick, caller.caller_func, get_int(body_out.locals, j, 0));
+        w = build_witness(cand, canon, allow_affine_stride);
+        ws' = ws.push(KindWitness(kind: fusion_candidate_kind(cand), witness: w));
+      }.ws;
+      BuiltOptBatch(
+        caller_func: caller.caller_func,
+        old_body: caller.caller_region,
+        patch: patch_mod,
+        witnesses:,
+        scratch: body_out.sc,
+      )
+    },
+  }
+}

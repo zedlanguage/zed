@@ -1,0 +1,379 @@
+//! Shared fold/scan monoid helpers, constant queries, and collection matchers for Group B/C/D.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_b2.rs (`L280-488`) plus `fold_plan_zir_map::init_is_identity` in
+//! pure `SyntaxMode::DotAssign` Zed directly over live `ZirModule`. The monoid classifiers live in
+//! `opt.laws.group_b2_monoid` so each file stays under 500 LOC with zero circular imports.
+
+import num.float.{canon_f64_is_neg_zero};
+
+import num.float32.{canon_f32_is_neg_zero};
+
+import num.rat.{rat_eq, rat_is_zero, rat_one};
+
+import opt.fold_plan.{FoldIdentity};
+
+import opt.laws.guards.{lambda_arity};
+
+import opt.laws.index.{ModuleIndex, idx_const_i64, idx_const_of, idx_producer, prim_op_eq};
+
+import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, zir_type_eq};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// IEEE 754 `f64` bit pattern for `1.0` (`0x3ff0_0000_0000_0000`).
+local f64_one_bits() -> int = 4607182418800017408;
+
+/// IEEE 754 `f32` bit pattern for `1.0` (`0x3f80_0000`).
+local f32_one_bits() -> int = 1065353216;
+
+/// Owning region, node id, and body region triple for a `#theta` loop.
+///
+/// ## Fields
+/// - [region]: Enclosing `RegionId`.
+/// - [node]: `#theta` `NodeId`.
+/// - [body]: Loop body `RegionId`.
+struct ThetaNodeTriple { region: int, node: int, body: int }
+
+/// Decoded fast-op `#prefixScan` primitive descriptor.
+///
+/// ## Fields
+/// - [found]: `true` when the packed `fast_op` code maps to a single ZIR primitive.
+/// - [prim_op]: Live `PrimOp`.
+/// - [carrier]: Scalar `ZirType` (`#bool`, `#int`, or `#f64`).
+/// - [is_exact]: `true` for exact integer/boolean ops; `false` for IEEE floats.
+struct FastScanPrim { found: bool, prim_op: PrimOp, carrier: ZirType, is_exact: bool }
+
+/// Reads an `i64`-range integer constant bound to [vid] in [m].
+///
+/// Mirrors `group_b2.rs::const_i64`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(v)` or `#none`.
+const_i64(m: ZirModule, idx: ModuleIndex, vid: int) -> #none | #some(int) = idx_const_i64(idx, m, vid);
+
+/// Iteratively returns `true` iff [ty] is a collection or union containing one.
+///
+/// Mirrors `group_b2.rs::is_collection_type` in `O(|T|)` time with `O(1)` call depth.
+///
+/// ## Params
+/// - [ty]: Candidate `ZirType`.
+///
+/// ## Returns
+/// `true` iff `#array`, `#map`, `#set`, or `#range` is reachable through `#union` arms.
+is_collection_type(ty: ZirType) -> bool = loop {
+  initial stack: [ZirType] = [ty];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  top = stack.len - 1;
+  cur = stack[top] else #outOfBounds -> #unknown;
+  rest = stack.slice(0, top);
+  match cur {
+    #array(_) -> {
+      found' = true;
+      stack' = rest;
+    },
+    #map(_, _) -> {
+      found' = true;
+      stack' = rest;
+    },
+    #set(_) -> {
+      found' = true;
+      stack' = rest;
+    },
+    #range(_) -> {
+      found' = true;
+      stack' = rest;
+    },
+    #union(arms) -> {
+      stack' = loop j {
+        initial .st = rest;
+        while j < arms.len;
+        st' = st.push(arms[j] else #outOfBounds -> #unknown);
+      }.st;
+    },
+    _ -> {
+      stack' = rest;
+    },
+  };
+}.found;
+
+/// Returns `true` iff [ty] is a concrete non-atom type (cannot hold a failure atom).
+///
+/// Mirrors `group_b2.rs::is_concrete_non_atom_type`, rejecting `#unknown`, `#atomAny`, `#atomSym`, `#state`,
+/// and `#union`.
+///
+/// ## Params
+/// - [ty]: Candidate `ZirType`.
+///
+/// ## Returns
+/// `true` for concrete scalar, aggregate, collection, and function types.
+is_concrete_non_atom_type(ty: ZirType) -> bool = match ty {
+  #unit -> true,
+  #bool -> true,
+  #int -> true,
+  #rat -> true,
+  #f64 -> true,
+  #f32 -> true,
+  #str -> true,
+  #bytes -> true,
+  #array(_) -> true,
+  #map(_, _) -> true,
+  #set(_) -> true,
+  #range(_) -> true,
+  #tuple(_) -> true,
+  #record(_) -> true,
+  #func(_, _) -> true,
+  _ -> false,
+};
+
+/// Maps a packed `#prefixScan` `fast_op` code (`1..=15`) to its single ZIR primitive descriptor.
+///
+/// Mirrors `group_b2.rs::fast_scan_prim`.
+///
+/// ## Params
+/// - [fast_op]: 5-bit `fast_op` field `(flags >> 5) & 0x1F`.
+///
+/// ## Returns
+/// Populated [FastScanPrim] (`found == false` for non-primitive codes).
+fast_scan_prim(fast_op: int) -> FastScanPrim = match fast_op {
+  1 -> FastScanPrim(found: true, prim_op: #add, carrier: #int, is_exact: true),
+  2 -> FastScanPrim(found: true, prim_op: #mul, carrier: #int, is_exact: true),
+  5 -> FastScanPrim(found: true, prim_op: #bitAnd, carrier: #int, is_exact: true),
+  6 -> FastScanPrim(found: true, prim_op: #bitOr, carrier: #int, is_exact: true),
+  7 -> FastScanPrim(found: true, prim_op: #bitXor, carrier: #int, is_exact: true),
+  8 -> FastScanPrim(found: true, prim_op: #and, carrier: #bool, is_exact: true),
+  9 -> FastScanPrim(found: true, prim_op: #or, carrier: #bool, is_exact: true),
+  10 -> FastScanPrim(found: true, prim_op: #xor, carrier: #bool, is_exact: true),
+  11 -> FastScanPrim(found: true, prim_op: #add, carrier: #f64, is_exact: false),
+  12 -> FastScanPrim(found: true, prim_op: #mul, carrier: #f64, is_exact: false),
+  _ -> FastScanPrim(found: false, prim_op: #add, carrier: #unknown, is_exact: false),
+};
+
+/// Returns `true` iff [step_fn] is a valid fast-op scan sentinel (`#constVal(#unit)` or `#lambda`).
+///
+/// Mirrors `group_b2.rs::is_fast_step_sentinel`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [step_fn]: `#prefixScan` step operand `ValueId`.
+///
+/// ## Returns
+/// `true` when [step_fn] is `#constVal(#unit)` or produced by a `#lambda` node.
+is_fast_step_sentinel(m: ZirModule, idx: ModuleIndex, step_fn: int) -> bool {
+  is_u = match idx_const_of(idx, m, step_fn) { #some(#unit) -> true, _ -> false };
+  if is_u { true } else {
+    prod = idx_producer(idx, step_fn);
+    if prod < 0 || prod >= m.nodes.len { false } else {
+      nd = m.nodes[prod] else #outOfBounds -> default_node();
+      match nd.kind { #lambda(_, _, _) -> true, _ -> false }
+    }
+  }
+}
+
+/// Returns `true` iff [step_fn] is a non-constant callable 2-arg, 1-result function or lambda.
+///
+/// Mirrors `group_b2.rs::is_callable_binary_fn`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [step_fn]: Candidate binary step function `ValueId`.
+///
+/// ## Returns
+/// `true` when callable with arity `(2, 1)`.
+is_callable_binary_fn(m: ZirModule, idx: ModuleIndex, step_fn: int) -> bool {
+  if !(idx_const_of(idx, m, step_fn) is #none) { false } else {
+    lam_ok = match lambda_arity(m, idx, step_fn) { #some((2, 1)) -> true, _ -> false };
+    if lam_ok { true } else if step_fn < 0 || step_fn >= m.edge_facts.len { false } else {
+      match edge_fact_of(m, step_fn).ty { #func(ps, rs) -> ps.len == 2 && rs.len == 1, _ -> false }
+    }
+  }
+}
+
+/// Recognizes a statically empty collection (`#arrayMake`/`#seqMake`/`#mapMake`/`#setMake`/`#rangeMake`).
+///
+/// Mirrors `group_b2.rs::static_empty_collection`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [vid]: Collection `ValueId`.
+///
+/// ## Returns
+/// `#some(PrimOp)` or `#none`.
+static_empty_collection(m: ZirModule, idx: ModuleIndex, vid: int) -> #none | #some(PrimOp) {
+  prod = idx_producer(idx, vid);
+  if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    match nd.kind {
+      #prim(op) -> {
+        ins = node_inputs_arr(m, prod);
+        match op {
+          #arrayMake -> if ins.len == 0 then #some(op) else #none,
+          #seqMake -> if ins.len == 0 then #some(op) else #none,
+          #mapMake -> if ins.len == 0 then #some(op) else #none,
+          #setMake -> if ins.len == 0 then #some(op) else #none,
+          #rangeMake(inclusive) -> if ins.len != 2 { #none } else {
+            match (const_i64(m, idx, get_int(ins, 0, -1)), const_i64(m, idx, get_int(ins, 1, -1))) {
+              (#some(lo), #some(hi)) -> {
+                empty = if inclusive then lo > hi else lo >= hi;
+                if empty then #some(op) else #none
+              },
+              _ -> #none,
+            }
+          },
+          _ -> #none,
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Collects all `(region, node, body)` triples for `#theta` nodes across [m].
+///
+/// Mirrors `group_b2.rs::collect_theta_nodes`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Ordered [ThetaNodeTriple] list across all regions.
+collect_theta_nodes(m: ZirModule) -> [ThetaNodeTriple] = loop rid {
+  initial .out: [ThetaNodeTriple] = [];
+  while rid < m.regions.len;
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  out' = loop ni {
+    initial .acc = out;
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> default_node();
+      acc' = match nd.kind {
+        #theta(body) -> acc.push(ThetaNodeTriple(region: rid, node: nid, body:)),
+        _ -> acc,
+      };
+    };
+  }.acc;
+}.out;
+
+/// Returns `true` when constant [cv] equals the exact identity element [id].
+local const_matches_identity(cv: ConstVal, id: FoldIdentity) -> bool = match id {
+  #intZero -> match cv { #int(v) -> v == 0, _ -> false },
+  #intOne -> match cv { #int(v) -> v == 1, _ -> false },
+  #intMinusOne -> match cv { #int(v) -> v == -1, _ -> false },
+  #ratZero -> match cv { #rat(r) -> rat_is_zero(r), _ -> false },
+  #ratOne -> match cv { #rat(r) -> rat_eq(r, rat_one()), _ -> false },
+  #boolTrue -> match cv { #bool(b) -> b, _ -> false },
+  #boolFalse -> match cv { #bool(b) -> !b, _ -> false },
+  #floatNegZero -> match cv {
+    #f64(f) -> canon_f64_is_neg_zero(f),
+    #f32(f) -> canon_f32_is_neg_zero(f),
+    _ -> false,
+  },
+  #floatOne -> match cv {
+    #f64(f) -> f.bits == f64_one_bits(),
+    #f32(f) -> f.bits == f32_one_bits(),
+    _ -> false,
+  },
+  #emptyStr -> match cv { #str(s) -> s.byte_len == 0, _ -> false },
+  #emptyBytes -> match cv { #bytes(bs) -> bs.len == 0, _ -> false },
+  _ -> false,
+};
+
+/// Checks whether SSA value [init_v] in [m] is the exact identity element for [id].
+///
+/// Mirrors `fold_plan_zir_map.rs::init_is_identity` and `const_matches_identity`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [init_v]: Initial accumulator `ValueId`.
+/// - [id]: Classified `FoldIdentity`.
+///
+/// ## Returns
+/// `true` iff [init_v] is statically the exact identity element.
+init_is_identity_val(m: ZirModule, idx: ModuleIndex, init_v: int, id: FoldIdentity) -> bool {
+  prod = idx_producer(idx, init_v);
+  if prod < 0 || prod >= m.nodes.len { false } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    match nd.kind {
+      #constVal(cid) -> if cid < 0 || cid >= m.consts.len { false } else {
+        cv = m.consts[cid] else #outOfBounds -> #unit;
+        const_matches_identity(cv, id)
+      },
+      #prim(#arrayMake) -> id == #emptyArray && nd.inputs.len == 0,
+      _ -> false,
+    }
+  }
+}
+
+/// Returns `(true, inputs)` iff node [nid] in [m] is `#prim(op)`.
+///
+/// Mirrors `group_b2.rs::prim_inputs`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [nid]: Target `NodeId`.
+/// - [op]: Expected `PrimOp`.
+///
+/// ## Returns
+/// Pair `(matched, input_vids)`.
+prim_inputs(m: ZirModule, nid: int, op: PrimOp) -> (bool, [int]) {
+  if nid < 0 || nid >= m.nodes.len { (false, []) } else {
+    nd = m.nodes[nid] else #outOfBounds -> default_node();
+    match nd.kind {
+      #prim(p) -> if prim_op_eq(p, op) then (true, node_inputs_arr(m, nid)) else (false, []),
+      _ -> (false, []),
+    }
+  }
+}
+
+/// Returns `true` iff [cond] computes `0 < ArrayLen(src)` for canonical array folds.
+///
+/// Mirrors `group_b2.rs::is_nonempty_array_cond`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [cond]: `#gamma` predicate `ValueId`.
+/// - [src]: Expected array `ValueId`.
+///
+/// ## Returns
+/// `true` when [cond] is `#lt(0, #arrayLen(src))`.
+is_nonempty_array_cond(m: ZirModule, idx: ModuleIndex, cond: int, src: int) -> bool {
+  c_nid = idx_producer(idx, cond);
+  (is_lt, lt_ins) = prim_inputs(m, c_nid, #lt);
+  if !is_lt || lt_ins.len != 2 { false } else {
+    is_zero = match const_i64(m, idx, get_int(lt_ins, 0, -1)) { #some(0) -> true, _ -> false };
+    if !is_zero { false } else {
+      ln_nid = idx_producer(idx, get_int(lt_ins, 1, -1));
+      (is_len, len_ins) = prim_inputs(m, ln_nid, #arrayLen);
+      is_len && len_ins.len == 1 && get_int(len_ins, 0, -1) == src
+    }
+  }
+}
+
+/// Re-exports structural `ZirType` equality for Group B/C/D helpers.
+///
+/// ## Params
+/// - [a]: Left `ZirType`.
+/// - [b]: Right `ZirType`.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are structurally identical.
+b2_type_eq(a: ZirType, b: ZirType) -> bool = zir_type_eq(a, b);

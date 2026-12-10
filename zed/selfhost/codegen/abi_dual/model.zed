@@ -1,0 +1,340 @@
+//! Data model, errors, and framed BLAKE3 digests for Dual-Strategy Lowering and safe niche unboxing.
+//!
+//! Mirrors: crates/zed-codegen/src/abi_dual/model.rs
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+/// Canonical BLAKE3 domain tag for `LayoutWitnessTable.layout_digest`.
+layout_witness_domain() -> Utf8String = "zed.codegen.layout_witness.v1";
+
+/// Canonical BLAKE3 domain tag for `DualLoweringPlan.plan_digest`.
+abi_dual_plan_domain() -> Utf8String = "zed.codegen.abi_dual_plan.v1";
+
+/// Maximum bare atoms packable into null + low 3 alignment bits of a heap pointer (`7`).
+max_niched_ptr_atoms() -> int = 7;
+
+/// Inline zero-allocation bare-atom table capacity stored inside [DualNichePlan] (`32`).
+max_inline_niche_atoms() -> int = 32;
+
+/// Build profile governing Dual-Strategy Lowering selection (`design/05-04 §1.5`).
+type BuildProfile = #speed | #fast | #size | #check | #test | #lsp;
+
+/// Dual-Strategy lowering path (`design/05-04 §1.5`).
+type LoweringStrategy = #monomorphizedSpeed | #layoutPolymorphicWitness;
+
+/// Deterministically selects the [LoweringStrategy] for [profile].
+build_profile_strategy(profile: BuildProfile) -> LoweringStrategy = match profile {
+  #speed -> #monomorphizedSpeed,
+  #fast -> #layoutPolymorphicWitness,
+  #size -> #layoutPolymorphicWitness,
+  #check -> #layoutPolymorphicWitness,
+  #test -> #layoutPolymorphicWitness,
+  #lsp -> #layoutPolymorphicWitness,
+};
+
+/// Stable discriminant tag of [profile] for framed BLAKE3 hashing.
+build_profile_tag(profile: BuildProfile) -> int = match profile {
+  #speed -> 1,
+  #fast -> 2,
+  #size -> 3,
+  #check -> 4,
+  #test -> 5,
+  #lsp -> 6,
+};
+
+/// Stable discriminant tag of [strategy] for framed BLAKE3 hashing.
+lowering_strategy_tag(strategy: LoweringStrategy) -> int = match strategy {
+  #monomorphizedSpeed -> 1,
+  #layoutPolymorphicWitness -> 2,
+};
+
+/// Pointer-sized runtime layout witness descriptor obeying One Representation Per Type.
+struct LayoutWitnessTable {
+  size: int,
+  align: int,
+  ownership_slots: int,
+  needs_drop: bool,
+  needs_dup: bool,
+  has_eq: bool,
+  has_cmp: bool,
+  pass_by_address: bool,
+  layout_digest: [int],
+}
+
+/// ABI boundary classification governing niche unboxing vs. `Word` materialization.
+type AbiBoundaryKind = #internalSsa | #externalCAbi | #foreignCall | #genericWordAbi;
+
+/// Returns `true` when internal single-register niche encoding is permitted at [boundary].
+abi_boundary_allows_niche(boundary: AbiBoundaryKind) -> bool = boundary == #internalSsa;
+
+/// Stable discriminant tag of [boundary] for framed BLAKE3 hashing.
+abi_boundary_tag(boundary: AbiBoundaryKind) -> int = match boundary {
+  #internalSsa -> 1,
+  #externalCAbi -> 2,
+  #foreignCall -> 3,
+  #genericWordAbi -> 4,
+};
+
+/// Compiler-derived internal Low-ZIR / register niche representation (`design/05-01 §3.1`).
+type DualNicheKind = #nichedI64(int)
+  | #nichedPtr(int)
+  | #nichedF64
+  | #unboxedSingleton
+  | #unboxedScalar
+  | #standardWord;
+
+/// Stable discriminant tag of [kind] for framed BLAKE3 hashing.
+dual_niche_kind_tag(kind: DualNicheKind) -> int = match kind {
+  #nichedI64(_) -> 1,
+  #nichedPtr(_) -> 2,
+  #nichedF64 -> 3,
+  #unboxedSingleton -> 4,
+  #unboxedScalar -> 5,
+  #standardWord -> 6,
+};
+
+/// Static proof side-channel flags for `classify_dual_niche`.
+struct DualNicheContext {
+  non_nan_proved: bool,
+  sole_singleton_wrapper: bool,
+  singleton_wrapper_tag: int,
+  boundary: AbiBoundaryKind,
+}
+
+/// Default empty [DualNicheContext] at `#internalSsa`.
+dual_niche_context_default() -> DualNicheContext = DualNicheContext(
+  non_nan_proved: false,
+  sole_singleton_wrapper: false,
+  singleton_wrapper_tag: 0,
+  boundary: #internalSsa,
+);
+
+/// Strictly value-typed safe niche lowering plan.
+struct DualNichePlan {
+  kind: DualNicheKind,
+  register_bytes: int,
+  tag_bits_eliminated: bool,
+  skips_rc_on_sentinels: bool,
+  abi_boundary_materializes_word: bool,
+  inline_atoms: [int],
+  inline_atom_len: int,
+  singleton_wrapper_tag: int,
+  scalar_word_tag: int,
+  scalar_is_f32: bool,
+}
+
+/// Returns the active sorted bare-atom IDs mapped to sentinel slots in [plan].
+dual_niche_plan_atoms(plan: DualNichePlan) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < plan.inline_atom_len;
+    out' = out.push(plan.inline_atoms[i] else #outOfBounds -> 0);
+  }.out
+}
+
+/// Sealed positive-position failure-atom return row (`design/05-04 §1.5(3)`).
+struct SealedResultRow {
+  niche_plan: DualNichePlan,
+  is_sealed_monomorphic: bool,
+  requires_witness_table: bool,
+}
+
+/// Per-value lowering entry in [DualLoweringPlan].
+struct ValueLoweringEntry { value: ValueId, witness: LayoutWitnessTable, niche: DualNichePlan }
+
+/// Per-function Dual-Strategy lowering decision.
+struct DualFuncPlan {
+  func: FuncId,
+  is_polymorphic: bool,
+  strategy: LoweringStrategy,
+  uses_witness_table_params: bool,
+  param_witnesses: [LayoutWitnessTable],
+  sealed_results: [SealedResultRow],
+}
+
+/// Configuration for `plan_module_dual_lowering`.
+struct DualLoweringConfig {
+  profile: BuildProfile,
+  value_contexts: Map(ValueId, DualNicheContext),
+  polymorphic_funcs: [FuncId],
+  abi_export_funcs: [FuncId],
+}
+
+/// Creates a default [DualLoweringConfig] for [profile].
+dual_lowering_config_new(profile: BuildProfile) -> DualLoweringConfig = DualLoweringConfig(
+  profile:,
+  value_contexts: Map(),
+  polymorphic_funcs: [],
+  abi_export_funcs: [],
+);
+
+/// Complete certified Dual-Strategy & Safe Niche lowering plan for a `ZirModule`.
+struct DualLoweringPlan {
+  profile: BuildProfile,
+  strategy: LoweringStrategy,
+  func_plans: [DualFuncPlan],
+  value_entries: [ValueLoweringEntry],
+  niched_i64_count: int,
+  niched_ptr_count: int,
+  niched_f64_count: int,
+  unboxed_singleton_count: int,
+  witness_table_func_count: int,
+  monomorphized_func_count: int,
+  plan_digest: [int],
+}
+
+/// Fail-closed errors returned by Dual-Strategy planning, niche codecs, and CLIF emission.
+type AbiDualError = #invalidZir(Utf8String)
+  | #invalidNicheValue(Utf8String)
+  | #invalidNicheRaw(Utf8String)
+  | #invariantViolation(Utf8String)
+  | #clifVerification(Utf8String);
+
+/// Computes the canonical framed BLAKE3 digest for [w] bit-for-bit identical to Rust.
+hash_layout_witness(w: LayoutWitnessTable) -> [int] {
+  h = hasher_with_domain(layout_witness_domain())
+    .write_u32(w.size)
+    .write_u32(w.align)
+    .write_u32(w.ownership_slots)
+    .write_bool(w.needs_drop)
+    .write_bool(w.needs_dup)
+    .write_bool(w.has_eq)
+    .write_bool(w.has_cmp)
+    .write_bool(w.pass_by_address);
+  h.finish.bytes
+}
+
+/// Hashes one [DualNichePlan] into [h0] matching `hash_dual_plan`.
+local hash_niche_plan_into(h0: Hasher, np: DualNichePlan) -> Hasher {
+  h1 = h0
+    .write_tag(dual_niche_kind_tag(np.kind))
+    .write_u8(np.register_bytes)
+    .write_bool(np.abi_boundary_materializes_word)
+    .write_u32(np.singleton_wrapper_tag)
+    .write_u64(np.scalar_word_tag)
+    .write_bool(np.scalar_is_f32)
+    .write_u8(np.inline_atom_len);
+  atoms = dual_niche_plan_atoms(np);
+  loop i {
+    initial .h = h1;
+    while i < atoms.len;
+    h' = h.write_u32(atoms[i] else #outOfBounds -> 0);
+  }.h
+}
+
+/// Hashes one [DualFuncPlan] into [h0] matching `hash_dual_plan`.
+local hash_func_plan_into(h0: Hasher, f: DualFuncPlan) -> Hasher {
+  h1 = h0
+    .write_u32(f.func)
+    .write_bool(f.is_polymorphic)
+    .write_tag(lowering_strategy_tag(f.strategy))
+    .write_bool(f.uses_witness_table_params)
+    .write_u64(f.param_witnesses.len);
+  h2 = loop i {
+    initial .h = h1;
+    while i < f.param_witnesses.len;
+    pw = f.param_witnesses[i]
+      else #outOfBounds -> LayoutWitnessTable(
+        size: 0,
+        align: 1,
+        ownership_slots: 0,
+        needs_drop: false,
+        needs_dup: false,
+        has_eq: false,
+        has_cmp: false,
+        pass_by_address: false,
+        layout_digest: [],
+      );
+    h' = h.write_bytes(pw.layout_digest);
+  }.h;
+  h3 = h2.write_u64(f.sealed_results.len);
+  loop j {
+    initial .h = h3;
+    while j < f.sealed_results.len;
+    sr = f.sealed_results[j]
+      else #outOfBounds -> SealedResultRow(
+        niche_plan: DualNichePlan(
+          kind: #standardWord,
+          register_bytes: 16,
+          tag_bits_eliminated: false,
+          skips_rc_on_sentinels: false,
+          abi_boundary_materializes_word: true,
+          inline_atoms: [],
+          inline_atom_len: 0,
+          singleton_wrapper_tag: 0,
+          scalar_word_tag: 0,
+          scalar_is_f32: false,
+        ),
+        is_sealed_monomorphic: false,
+        requires_witness_table: false,
+      );
+    hn = hash_niche_plan_into(h, sr.niche_plan);
+    h' = hn.write_bool(sr.is_sealed_monomorphic).write_bool(sr.requires_witness_table);
+  }.h
+}
+
+/// Computes the canonical framed BLAKE3 digest for [plan] bit-for-bit identical to Rust.
+hash_dual_plan(plan: DualLoweringPlan) -> [int] {
+  h0 = hasher_with_domain(abi_dual_plan_domain())
+    .write_tag(build_profile_tag(plan.profile))
+    .write_tag(lowering_strategy_tag(plan.strategy))
+    .write_u64(plan.func_plans.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < plan.func_plans.len;
+    fp = plan.func_plans[i]
+      else #outOfBounds -> DualFuncPlan(
+        func: 0,
+        is_polymorphic: false,
+        strategy: #monomorphizedSpeed,
+        uses_witness_table_params: false,
+        param_witnesses: [],
+        sealed_results: [],
+      );
+    h' = hash_func_plan_into(h, fp);
+  }.h;
+  h2 = h1.write_u64(plan.value_entries.len);
+  h3 = loop j {
+    initial .h = h2;
+    while j < plan.value_entries.len;
+    v = plan.value_entries[j]
+      else #outOfBounds -> ValueLoweringEntry(
+        value: 0,
+        witness: LayoutWitnessTable(
+          size: 0,
+          align: 1,
+          ownership_slots: 0,
+          needs_drop: false,
+          needs_dup: false,
+          has_eq: false,
+          has_cmp: false,
+          pass_by_address: false,
+          layout_digest: [],
+        ),
+        niche: DualNichePlan(
+          kind: #standardWord,
+          register_bytes: 16,
+          tag_bits_eliminated: false,
+          skips_rc_on_sentinels: false,
+          abi_boundary_materializes_word: true,
+          inline_atoms: [],
+          inline_atom_len: 0,
+          singleton_wrapper_tag: 0,
+          scalar_word_tag: 0,
+          scalar_is_f32: false,
+        ),
+      );
+    hv = h.write_u32(v.value).write_bytes(v.witness.layout_digest);
+    h' = hash_niche_plan_into(hv, v.niche);
+  }.h;
+  h4 = h3
+    .write_u64(plan.niched_i64_count)
+    .write_u64(plan.niched_ptr_count)
+    .write_u64(plan.niched_f64_count)
+    .write_u64(plan.unboxed_singleton_count)
+    .write_u64(plan.witness_table_func_count)
+    .write_u64(plan.monomorphized_func_count);
+  h4.finish.bytes
+}

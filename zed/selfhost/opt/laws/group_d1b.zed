@@ -1,0 +1,268 @@
+//! Group D1b algebraic law (Law 21): `JoinEquivalence` (`#join3`, `#joinDiff`, `#joinNWay`).
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_d1b.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed, eliminating
+//! empty `#join3` sides while respecting `#assertEmpty` and handler flags, simplifying `#joinDiff(A, A) ≡ ∅`,
+//! and reducing idempotent/self-difference `#joinNWay`.
+
+import opt.laws.clone.{node_span};
+
+import opt.laws.group_a1.{collect_prim_nodes};
+
+import opt.laws.group_d1.{d1_static_empty_collection};
+
+import opt.laws.guards.{debug_filter_allows, value_non_atom_pure};
+
+import opt.laws.index.{ModuleIndex, RegionNodePair, idx_const_i64, idx_producer};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_can_visit,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{batch_emit_prim};
+
+import opt.laws.linear.{
+  linear_decode_join3_flags,
+  linear_policy_assert_empty,
+  linear_policy_drop,
+  linear_policy_keep,
+};
+
+import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+/// Returns `true` iff [v] is pure, non-atom, and carries concrete type `#map(_, _)`.
+local is_non_atom_map(m: ZirModule, idx: ModuleIndex, v: int) -> bool = if !value_non_atom_pure(m, idx, v)
+  || v < 0
+  || v >= m.edge_facts.len { false } else { match edge_fact_of(m, v).ty { #map(_, _) -> true, _ -> false } };
+
+/// Returns `true` iff [v] is pure, non-atom, and carries `#map(_, _)` or `#set(_)`.
+local is_non_atom_map_or_set(m: ZirModule, idx: ModuleIndex, v: int) -> bool = if !value_non_atom_pure(
+  m,
+  idx,
+  v,
+)
+  || v < 0
+  || v >= m.edge_facts.len { false } else {
+  match edge_fact_of(m, v).ty { #map(_, _) -> true, #set(_) -> true, _ -> false }
+};
+
+/// Returns `true` iff [v] is produced by an empty `#seqMake` or range-algebra `#joinNWay` (`4..=6`).
+local is_canonical_range_seq(m: ZirModule, idx: ModuleIndex, v: int) -> bool {
+  prod = idx_producer(idx, v);
+  if prod < 0 || prod >= m.nodes.len { false } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    ins = node_inputs_arr(m, prod);
+    match nd.kind {
+      #prim(#seqMake) -> ins.len == 0,
+      #prim(#joinNWay) -> ins.len > 0
+        && match idx_const_i64(idx, m, get_int(ins, 0, -1)) {
+          #some(mode) -> mode >= 4 && mode <= 6,
+          #none -> false,
+        },
+      _ -> false,
+    }
+  }
+}
+
+/// Records a Law 21 substitution rewrite on [nid] replacing [old_out] with [new_v].
+local finish_join_subst(batch: RewriteBatch, nid: int, old_out: int, new_v: int) -> RewriteBatch {
+  b1 = batch_mark_dead(batch_substitute(batch, old_out, new_v), nid);
+  batch_record_fire(b1, nid, #joinEquivalence, #substitute(nid, new_v), #none)
+}
+
+/// Simplifies one candidate `#join3` node [nid] in [rid] when either input is statically empty.
+local try_join3_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  nid: int,
+) -> (ZirModule, RewriteBatch) {
+  ins = node_inputs_arr(m, nid);
+  outs = node_outputs_arr(m, nid);
+  sp = node_span(m, nid);
+  if ins.len < 3 || outs.len != 1 || !debug_filter_allows(#joinEquivalence, [sp], config) {
+    (m, batch)
+  } else {
+    match idx_const_i64(idx, m, get_int(ins, 2, -1)) {
+      #none -> (m, batch),
+      #some(raw) -> {
+        f = linear_decode_join3_flags(raw);
+        if f.has_handlers || f.left_semi { (m, batch) } else {
+          in0 = get_int(ins, 0, -1);
+          in1 = get_int(ins, 1, -1);
+          out0 = get_int(outs, 0, -1);
+          l_empty = !(d1_static_empty_collection(m, idx, in0) is #none);
+          r_empty = !(d1_static_empty_collection(m, idx, in1) is #none);
+          out_fact = edge_fact_of(m, out0);
+          p_drop = linear_policy_drop();
+          p_keep = linear_policy_keep();
+          p_assert = linear_policy_assert_empty();
+          empty_drop = l_empty && f.rp == p_drop && f.lp != p_assert && value_non_atom_pure(m, idx, in1)
+            || r_empty && f.lp == p_drop && f.rp != p_assert && value_non_atom_pure(m, idx, in0);
+          if empty_drop {
+            (m1, b1, _, empty_m) = batch_emit_prim(m, batch, rid, nid, #mapMake, [], out_fact, sp);
+            (m1, finish_join_subst(b1, nid, out0, empty_m))
+          } else if l_empty
+            && f.rp == p_keep
+            && f.bp == p_drop
+            && f.lp == p_drop
+            && f.ra == 0
+            && is_non_atom_map(m, idx, in1) {
+            (m, finish_join_subst(batch, nid, out0, batch_resolve(batch, in1)))
+          } else if r_empty
+            && f.lp == p_keep
+            && f.bp == p_drop
+            && f.rp == p_drop
+            && f.la == 0
+            && is_non_atom_map(m, idx, in0) {
+            (m, finish_join_subst(batch, nid, out0, batch_resolve(batch, in0)))
+          } else { (m, batch) }
+        }
+      },
+    }
+  }
+}
+
+/// Sweeps all `#join3` nodes for Law 21 empty-side equivalences.
+local apply_join3_equiv(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes(m, #join3);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if can_v {
+      (m2, b2) = try_join3_one(cur_m, idx, config, b1, p.region, p.node);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Sweeps all `#joinDiff` nodes for self-difference elimination `JoinDiff(A, A) ≡ ∅`.
+local apply_join_diff_equiv(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes(m, #joinDiff);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if !can_v {
+      cur_b' = b1;
+    } else {
+      ins = node_inputs_arr(cur_m, p.node);
+      outs = node_outputs_arr(cur_m, p.node);
+      sp = node_span(cur_m, p.node);
+      in0 = get_int(ins, 0, -1);
+      mode_ok = ins.len < 3 || value_non_atom_pure(cur_m, idx, get_int(ins, 2, -1));
+      if ins.len >= 2
+        && outs.len == 1
+        && in0 == get_int(ins, 1, -1)
+        && is_non_atom_map_or_set(cur_m, idx, in0)
+        && mode_ok
+        && debug_filter_allows(#joinEquivalence, [sp], config) {
+        out0 = get_int(outs, 0, -1);
+        out_fact = edge_fact_of(cur_m, out0);
+        (m2, b2, _, empty_m) = batch_emit_prim(cur_m, b1, p.region, p.node, #mapMake, [], out_fact, sp);
+        cur_m' = m2;
+        cur_b' = finish_join_subst(b2, p.node, out0, empty_m);
+      } else {
+        cur_b' = b1;
+      };
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Sweeps all `#joinNWay` nodes for range-algebra self-idempotence (`4|5`) and self-diff (`6`).
+local apply_join_nway_equiv(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes(m, #joinNWay);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if !can_v {
+      cur_b' = b1;
+    } else {
+      ins = node_inputs_arr(cur_m, p.node);
+      outs = node_outputs_arr(cur_m, p.node);
+      sp = node_span(cur_m, p.node);
+      same_ops = ins.len == 3 && get_int(ins, 1, -1) == get_int(ins, 2, -1);
+      if outs.len == 1 && same_ops && debug_filter_allows(#joinEquivalence, [sp], config) {
+        match idx_const_i64(idx, cur_m, get_int(ins, 0, -1)) {
+          #none -> {
+            cur_b' = b1;
+          },
+          #some(mode) -> {
+            in1 = get_int(ins, 1, -1);
+            out0 = get_int(outs, 0, -1);
+            if (mode == 4 || mode == 5) && is_canonical_range_seq(cur_m, idx, in1) {
+              cur_b' = finish_join_subst(b1, p.node, out0, batch_resolve(b1, in1));
+            } else if mode == 6 && value_non_atom_pure(cur_m, idx, in1) {
+              out_fact = edge_fact_of(cur_m, out0);
+              (m2, b2, _, empty_s) = batch_emit_prim(cur_m, b1, p.region, p.node, #seqMake, [], out_fact, sp);
+              cur_m' = m2;
+              cur_b' = finish_join_subst(b2, p.node, out0, empty_s);
+            } else {
+              cur_b' = b1;
+            };
+          },
+        };
+      } else {
+        cur_b' = b1;
+      };
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Law 21 (`JoinEquivalence`): canonical `#join3`, `#joinDiff`, and `#joinNWay` equivalences.
+///
+/// Mirrors `group_d1b.rs::apply_join_equivalence`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_join_equivalence(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  (m1, b1) = apply_join3_equiv(m, idx, config, batch);
+  (m2, b2) = apply_join_diff_equiv(m1, idx, config, b1);
+  apply_join_nway_equiv(m2, idx, config, b2)
+}

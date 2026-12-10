@@ -1,0 +1,405 @@
+//! Canonical Boolean literals, clauses, sorting, merging, and open-addressed clause sets.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/bool_nf.rs (companion `Lit`, `Clause`, `ClauseList`, $O(n \log n)$
+//! iterative merge sorts matching Rust's derived `Ord`, complementary-pair elimination `merge_clause`, and
+//! $O(1)$ amortized `ClauseSet` deduplication).
+//!
+//! Invariants: a canonical clause is sorted by `lit_cmp` with no duplicate literal; `merge_clause` returns
+//! `#complementary` when the merged clause would hold both `x` and `!x`, so no output clause contains a
+//! complementary pair; the clause set holds each canonical clause once and its slot table stays below 50%
+//! load. Complexity: $O(|a| + |b|)$ per clause merge; $O(n \log n)$ comparisons per sort; $O(1)$ expected per
+//! set insert plus $O(|c|)$ for hashing and equality.
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int};
+
+// --- Literal (`Lit`) & Iterative Sorting ---
+
+/// Signed Boolean/bit-word literal (`atom` with polarity `negated`).
+///
+/// Ordering matches Rust `#[derive(Ord)]`: `atom` ascending, then `false < true`.
+///
+/// ## Fields
+/// - [atom]: leaf `SymId`.
+/// - [negated]: `true` when negated (`!atom`).
+struct Lit { atom: int, negated: bool }
+
+/// Returns a default [Lit] for typed array-indexing fallbacks.
+lit_empty() -> Lit = Lit(atom: 0, negated: false);
+
+/// Constructs a positive [Lit] for [atom].
+///
+/// ## Params
+/// - [atom]: leaf `SymId`.
+///
+/// ## Returns
+/// Positive [Lit].
+lit_pos(atom: int) -> Lit = Lit(atom:, negated: false);
+
+/// Constructs a negated [Lit] for [atom].
+///
+/// ## Params
+/// - [atom]: leaf `SymId`.
+///
+/// ## Returns
+/// Negated [Lit].
+lit_neg(atom: int) -> Lit = Lit(atom:, negated: true);
+
+/// Returns the logical complement of [l].
+///
+/// ## Params
+/// - [l]: source [Lit].
+///
+/// ## Returns
+/// Complemented [Lit].
+lit_complement(l: Lit) -> Lit = Lit(atom: l.atom, negated: !l.negated);
+
+/// Compares two [Lit]s matching Rust derived `Ord` (`-1`, `0`, `1`).
+///
+/// ## Params
+/// - [a]: left literal.
+/// - [b]: right literal.
+///
+/// ## Returns
+/// Three-way ordering.
+lit_cmp(a: Lit, b: Lit) -> int {
+  if a.atom < b.atom { -1 } else if a.atom > b.atom { 1 } else if !a.negated && b.negated {
+    -1
+  } else if a.negated && !b.negated { 1 } else { 0 }
+}
+
+/// Replaces element [idx] of [xs] with [val] without RC=2 fallback.
+local lit_set(xs: [Lit], idx: int, val: Lit) -> [Lit] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Allocates a [Lit] buffer of length [n].
+local lit_fill(n: int) -> [Lit] {
+  z = lit_empty();
+  loop i {
+    initial .out: [Lit] = [];
+    while i < n;
+    out' = out.push(z);
+  }.out
+}
+
+/// Merges two adjacent sorted [Lit] runs `[l0..mid)` and `[mid..r0)`.
+local merge_lit_runs(src: [Lit], dst: [Lit], l0: int, mid: int, r0: int) -> [Lit] {
+  loop {
+    initial i = l0;
+    initial j = mid;
+    initial w = l0;
+    initial .out = dst;
+    while w < r0;
+    vl = src[i] else #outOfBounds -> lit_empty();
+    vr = src[j] else #outOfBounds -> lit_empty();
+    take_left = j >= r0 || i < mid && lit_cmp(vl, vr) <= 0;
+    if take_left {
+      out' = lit_set(out, w, vl);
+      i' = i + 1;
+    } else {
+      out' = lit_set(out, w, vr);
+      j' = j + 1;
+    };
+    w' = w + 1;
+  }.out
+}
+
+/// Sorts [lits] in canonical ascending order in $O(n \log n)$ iterative time.
+///
+/// ## Params
+/// - [lits]: unsorted [Lit] array.
+///
+/// ## Returns
+/// Sorted [Lit] array.
+local sort_lits(lits: [Lit]) -> [Lit] {
+  n = lits.len;
+  if n <= 1 { lits } else {
+    loop {
+      initial width = 1;
+      initial .cur = lits;
+      while width < n;
+      next_buf = loop {
+        initial start = 0;
+        initial .dst = lit_fill(n);
+        while start < n;
+        mr = start + width;
+        mid = if mr < n then mr else n;
+        er = start + width * 2;
+        r0 = if er < n then er else n;
+        dst' = merge_lit_runs(cur, dst, start, mid, r0);
+        start' = start + width * 2;
+      }.dst;
+      cur' = next_buf;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+// --- Clause & ClauseList ---
+
+/// Canonical sorted deduplicated clause of [Lit]s (AND-term in DNF, OR-clause in CNF).
+///
+/// ## Fields
+/// - [lits]: strictly ascending [Lit] array free of complementary pairs.
+struct Clause { lits: [Lit] }
+
+/// Returns the empty [Clause] (`[]`).
+clause_empty() -> Clause = Clause(lits: []);
+
+/// Wrapper holding an array of [Clause]s (for memo table storage).
+///
+/// ## Fields
+/// - [clauses]: sorted deduplicated [Clause] list.
+struct ClauseList { clauses: [Clause] }
+
+/// Returns an empty [ClauseList].
+clause_list_empty() -> ClauseList = ClauseList(clauses: []);
+
+/// Tests exact equality of two canonical [Clause]s [a] and [b].
+///
+/// ## Params
+/// - [a]: first clause.
+/// - [b]: second clause.
+///
+/// ## Returns
+/// `true` iff identical.
+clause_eq(a: Clause, b: Clause) -> bool {
+  if a.lits.len != b.lits.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.lits.len && eq;
+      la = a.lits[i] else #outOfBounds -> lit_empty();
+      lb = b.lits[i] else #outOfBounds -> lit_empty();
+      if la.atom != lb.atom || la.negated != lb.negated {
+        eq' = false;
+      };
+    }.eq
+  }
+}
+
+/// Compares two canonical [Clause]s lexicographically matching Rust `Vec<Lit>::Ord`.
+///
+/// ## Params
+/// - [a]: left clause.
+/// - [b]: right clause.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+clause_cmp(a: Clause, b: Clause) -> int {
+  lim = if a.lits.len < b.lits.len then a.lits.len else b.lits.len;
+  ord = loop i {
+    initial .res = 0;
+    while i < lim && res == 0;
+    la = a.lits[i] else #outOfBounds -> lit_empty();
+    lb = b.lits[i] else #outOfBounds -> lit_empty();
+    c = lit_cmp(la, lb);
+    if c != 0 {
+      res' = c;
+    };
+  }.res;
+  if ord != 0 { ord } else if a.lits.len < b.lits.len { -1 } else if a.lits.len > b.lits.len { 1 } else { 0 }
+}
+
+/// Computes a fast 64-bit hash key for [c].
+///
+/// ## Params
+/// - [c]: canonical [Clause].
+///
+/// ## Returns
+/// Deterministic non-negative hash key.
+clause_hash(c: Clause) -> int {
+  mask64 = shl(1, 64) - 1;
+  loop i {
+    initial .h = bitAnd(c.lits.len * 2654435761 + 374761393, mask64);
+    while i < c.lits.len;
+    l = c.lits[i] else #outOfBounds -> lit_empty();
+    h1 = bitXor(h, l.atom * 2246822519 + (if l.negated then 668265263 else 0));
+    h' = bitAnd(bitXor(h1, shr(h1, 17)) * 3266489917, mask64);
+  }.h
+}
+
+/// Merges two canonical clauses [a] and [b], returning `#complementary` if `x` and `!x` collide.
+///
+/// Mirrors Rust `bool_nf::merge_clause`.
+///
+/// ## Params
+/// - [a]: first [Clause].
+/// - [b]: second [Clause].
+///
+/// ## Returns
+/// Sorted deduplicated [Clause] or `#complementary`.
+merge_clause(a: Clause, b: Clause) -> Clause | #complementary {
+  combined = loop i {
+    initial .out = a.lits;
+    while i < b.lits.len;
+    out' = out.push(b.lits[i] else #outOfBounds -> lit_empty());
+  }.out;
+  sorted = sort_lits(combined);
+  // Deduplicate adjacent identical literals and detect complementary pairs `x` / `!x`.
+  res = loop i {
+    initial .ded: [Lit] = [];
+    initial .clash = false;
+    while i < sorted.len && !clash;
+    cur = sorted[i] else #outOfBounds -> lit_empty();
+    if ded.len == 0 {
+      ded' = ded.push(cur);
+    } else {
+      prev = ded[ded.len - 1] else #outOfBounds -> lit_empty();
+      if prev.atom == cur.atom {
+        if prev.negated != cur.negated {
+          clash' = true;
+        };
+      } else {
+        ded' = ded.push(cur);
+      };
+    };
+  };
+  if res.clash then #complementary else Clause(lits: res.ded)
+}
+
+/// Replaces element [idx] of [xs] with [val] without RC=2 fallback.
+local clause_set_idx(xs: [Clause], idx: int, val: Clause) -> [Clause] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Allocates a [Clause] buffer of length [n].
+local clause_fill(n: int) -> [Clause] {
+  z = clause_empty();
+  loop i {
+    initial .out: [Clause] = [];
+    while i < n;
+    out' = out.push(z);
+  }.out
+}
+
+/// Merges adjacent sorted [Clause] runs `[l0..mid)` and `[mid..r0)`.
+local merge_clause_runs(src: [Clause], dst: [Clause], l0: int, mid: int, r0: int) -> [Clause] {
+  loop {
+    initial i = l0;
+    initial j = mid;
+    initial w = l0;
+    initial .out = dst;
+    while w < r0;
+    cl = src[i] else #outOfBounds -> clause_empty();
+    cr = src[j] else #outOfBounds -> clause_empty();
+    take_left = j >= r0 || i < mid && clause_cmp(cl, cr) <= 0;
+    if take_left {
+      out' = clause_set_idx(out, w, cl);
+      i' = i + 1;
+    } else {
+      out' = clause_set_idx(out, w, cr);
+      j' = j + 1;
+    };
+    w' = w + 1;
+  }.out
+}
+
+/// Sorts [clauses] in canonical lexicographic order in $O(n \log n)$ iterative time.
+///
+/// ## Params
+/// - [clauses]: unsorted [Clause] array.
+///
+/// ## Returns
+/// Sorted [Clause] array.
+sort_clauses(clauses: [Clause]) -> [Clause] {
+  n = clauses.len;
+  if n <= 1 { clauses } else {
+    loop {
+      initial width = 1;
+      initial .cur = clauses;
+      while width < n;
+      next_buf = loop {
+        initial start = 0;
+        initial .dst = clause_fill(n);
+        while start < n;
+        mr = start + width;
+        mid = if mr < n then mr else n;
+        er = start + width * 2;
+        r0 = if er < n then er else n;
+        dst' = merge_clause_runs(cur, dst, start, mid, r0);
+        start' = start + width * 2;
+      }.dst;
+      cur' = next_buf;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+// --- Open-Addressed Clause Deduplication Set (`ClauseSet`) ---
+
+/// Open-addressed hash set of unique canonical [Clause]s.
+///
+/// ## Fields
+/// - [items]: dense array of unique inserted [Clause]s.
+/// - [slots]: power-of-two slot array pointing into [items] (`-1` = empty).
+struct ClauseSet { items: [Clause], slots: [int] }
+
+/// Creates an empty [ClauseSet].
+cset_new() -> ClauseSet = ClauseSet(items: [], slots: fill_ints(16, -1));
+
+/// Inserts index [idx] with key [c] into [slots] assuming load factor `< 0.5`.
+local cset_slot_put(slots: [int], c: Clause, idx: int) -> [int] {
+  mask = slots.len - 1;
+  start = bitAnd(clause_hash(c), mask);
+  pos = loop {
+    initial .p = start;
+    initial done = false;
+    while !done;
+    if get_int(slots, p, -1) < 0 {
+      done' = true;
+    } else {
+      p' = bitAnd(p + 1, mask);
+    };
+  }.p;
+  set_int(slots, pos, idx)
+}
+
+/// Doubles the slot table and rehashes all clauses in [items].
+local cset_grow(items: [Clause], old_cap: int) -> [int] {
+  fresh = fill_ints(old_cap * 2, -1);
+  loop i {
+    initial .acc = fresh;
+    while i < items.len;
+    c = items[i] else #outOfBounds -> clause_empty();
+    acc' = cset_slot_put(acc, c, i);
+  }.acc
+}
+
+/// Inserts [c] into [s] if not already present, returning `(updated_set, inserted)`.
+///
+/// ## Params
+/// - [s]: target [ClauseSet].
+/// - [c]: canonical [Clause] to insert.
+///
+/// ## Returns
+/// Tuple `(updated_set, was_new)`.
+cset_insert(s: ClauseSet, c: Clause) -> (ClauseSet, bool) {
+  mask = s.slots.len - 1;
+  start = bitAnd(clause_hash(c), mask);
+  exists = loop {
+    initial p = start;
+    initial .hit = false;
+    initial done = false;
+    while !done;
+    cand = get_int(s.slots, p, -1);
+    if cand < 0 {
+      done' = true;
+    } else {
+      cur = s.items[cand] else #outOfBounds -> clause_empty();
+      if clause_eq(cur, c) {
+        hit' = true;
+        done' = true;
+      } else {
+        p' = bitAnd(p + 1, mask);
+      };
+    };
+  }.hit;
+  if exists { (s, false) } else {
+    idx = s.items.len;
+    slots0 = if (idx + 1) * 2 >= s.slots.len { cset_grow(s.items, s.slots.len) } else { s.slots };
+    slots1 = cset_slot_put(slots0, c, idx);
+    (ClauseSet(items: s.items.push(c), slots: slots1), true)
+  }
+}

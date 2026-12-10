@@ -291,7 +291,7 @@ local lower_bound(xs: [int], x: int) -> int {
 ///
 /// ## Returns
 /// The entry time.
-local use_time(enc: int, stride: int) -> int = enc / stride else #divByZero -> 0;
+local use_time(enc: int, stride: int) -> int = enc div stride else #divByZero -> 0;
 
 /// Maps each direct child of [rid] to the sorted, deduplicated [tracked] values used in its subtree (Rust
 /// `collect_child_uses_for_tracked`). For each value, the first hit in a child skips to the end of that

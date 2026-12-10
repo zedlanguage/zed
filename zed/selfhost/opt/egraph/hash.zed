@@ -1,0 +1,412 @@
+//! Framed BLAKE3 content-addressed canonical hashing for `EGraph`.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/hash.rs in pure `SyntaxMode::DotAssign` Zed under domain tag
+//! `"zed.opt.egraph.v1"`. Digests never include raw `EClassId` or `ENodeId` arena indices, ensuring exact
+//! alpha-invariance and insertion/merge-order invariance. Strictly iterative Tarjan SCC condensation visits
+//! strongly connected components in reverse topological order (children before parents): acyclic SCCs receive
+//! an exact Merkle digest, while cyclic SCCs run `3` bounded synchronous Weisfeiler-Lehman rounds.
+//!
+//! Invariants: digests never include raw `EClassId` or `ENodeId` values, so they do not depend on insertion
+//! or merge order; acyclic classes are hashed in one Merkle pass and each cyclic SCC with `3` synchronous
+//! Weisfeiler-Lehman rounds; an invalid class id fails closed. Complexity: $O((V + E) \log V)$, dominated by
+//! digest sorting.
+
+import opt.egraph.analysis.{EClassData, eclass_data_empty};
+
+import opt.egraph.core.{EGraph, eg_find_imm};
+
+import opt.egraph.hash_ops.{
+  digest_arr_fill,
+  digest_arr_set,
+  digest_sort,
+  egraph_hash_domain,
+  hash_class,
+  hash_cyclic_seed,
+  hasher_write_digest_slice,
+  tag_graph,
+};
+
+import opt.egraph.node.{enode_empty};
+
+import opt.egraph.node_limits.{EGraphError, eg_err_invalid_class, eg_err_is_ok, eg_err_ok};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import ds.union_find.{uf_find_immutable};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_with_domain};
+
+import zir.arr.{get_int};
+
+/// Number of synchronous Weisfeiler-Lehman refinement rounds per cyclic SCC (`3`).
+local cyclic_wl_rounds() -> int = 3;
+
+/// Insertion-order-invariant canonical BLAKE3 digests for an `EGraph`.
+///
+/// ## Fields
+/// - [root_to_dense]: maps canonical `EClassId` to dense index in [class_digests] (`-1` if dead).
+/// - [class_digests]: canonical 32-byte `Digest` per live equivalence class.
+/// - [graph_digest]: whole-graph canonical 32-byte `Digest`.
+struct CanonicalDigests { root_to_dense: [int], class_digests: [Digest], graph_digest: Digest }
+
+/// Returns the canonical BLAKE3 digest of [id]'s live equivalence class, failing closed if invalid.
+///
+/// ## Params
+/// - [cd]: computed [CanonicalDigests] snapshot.
+/// - [eg]: corresponding `EGraph`.
+/// - [id]: target `EClassId`.
+///
+/// ## Returns
+/// Tuple `(digest, err)`.
+cd_class_digest(cd: CanonicalDigests, eg: EGraph, id: int) -> (Digest, EGraphError) {
+  (root, err) = eg_find_imm(eg, id);
+  if !eg_err_is_ok(err) { (digest_zero(), err) } else if root < 0 || root >= cd.root_to_dense.len {
+    (digest_zero(), eg_err_invalid_class(id, cd.root_to_dense.len))
+  } else {
+    dense = get_int(cd.root_to_dense, root, -1);
+    if dense < 0 || dense >= cd.class_digests.len {
+      (digest_zero(), eg_err_invalid_class(id, cd.root_to_dense.len))
+    } else { (cd.class_digests[dense] else #outOfBounds -> digest_zero(), eg_err_ok()) }
+  }
+}
+
+/// Returns the whole-graph canonical BLAKE3 digest stored in [cd].
+///
+/// ## Params
+/// - [cd]: computed [CanonicalDigests].
+///
+/// ## Returns
+/// 32-byte whole-graph `Digest`.
+cd_graph_digest(cd: CanonicalDigests) -> Digest = cd.graph_digest;
+
+/// Returns the number of live canonical e-classes hashed in [cd].
+///
+/// ## Params
+/// - [cd]: computed [CanonicalDigests].
+///
+/// ## Returns
+/// Live e-class count.
+cd_live_class_count(cd: CanonicalDigests) -> int = cd.class_digests.len;
+
+// --- Dense Child Dependency Graph & Iterative Tarjan SCC ---
+
+/// Compact dense child adjacency graph over live canonical e-classes.
+///
+/// ## Fields
+/// - [root_to_dense]: canonical `EClassId -> dense` index (`-1` when not a live root).
+/// - [dense_roots]: dense index -> canonical `EClassId`.
+/// - [has_self_loop]: `true` when dense vertex has a direct self-loop edge.
+/// - [child_head]: intrusive adjacency head edge index per dense vertex (`-1` if none).
+/// - [child_to]: target dense vertex per edge.
+/// - [child_next]: next edge index in adjacency chain (`-1` at end).
+struct ChildGraph {
+  root_to_dense: [int],
+  dense_roots: [int],
+  has_self_loop: [bool],
+  child_head: [int],
+  child_to: [int],
+  child_next: [int],
+}
+
+/// Mutable state threaded through iterative Tarjan SCC condensation.
+///
+/// ## Fields
+/// - [index]: DFS discovery index per vertex (`-1` if unvisited).
+/// - [lowlink]: lowest reachable discovery index per vertex.
+/// - [on_stack]: whether vertex is currently on [t_stack].
+/// - [t_stack]: Tarjan SCC vertex stack buffer.
+/// - [t_top]: logical height of [t_stack].
+/// - [c_nodes]: explicit call stack vertex array.
+/// - [c_edges]: explicit call stack next-edge cursor array.
+/// - [c_top]: logical height of call stack.
+/// - [next_index]: next discovery timestamp.
+/// - [digests]: output canonical digests populated in reverse topological SCC order.
+struct TarjanHashState {
+  index: [int],
+  lowlink: [int],
+  on_stack: [bool],
+  t_stack: [int],
+  t_top: int,
+  c_nodes: [int],
+  c_edges: [int],
+  c_top: int,
+  next_index: int,
+  digests: [Digest],
+}
+
+/// Builds the deduplicated dense child adjacency graph over live roots of [eg].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+///
+/// ## Returns
+/// Constructed [ChildGraph].
+local build_child_graph(eg: EGraph) -> ChildGraph {
+  total = eg.classes.len;
+  // Map every live canonical root to a dense index `0..k`.
+  roots = loop raw {
+    initial .r2d = fill_ints(total, -1);
+    initial .dr: [int] = [];
+    while raw < total;
+    if uf_find_immutable(eg.uf, raw) == raw {
+      dense = dr.len;
+      r2d' = set_int(r2d, raw, dense);
+      dr' = dr.push(raw);
+    };
+  };
+  k = roots.dr.len;
+  // Build deduplicated outgoing child edges per live class using timestamp stamping.
+  adj = loop u_idx {
+    initial .self_loop = fill_bools(k, false);
+    initial .head = fill_ints(k, -1);
+    initial .to: [int] = [];
+    initial .next: [int] = [];
+    initial seen = fill_ints(k, 0);
+    while u_idx < k;
+    stamp = u_idx + 1;
+    root = get_int(roots.dr, u_idx, 0);
+    cdata: EClassData = eg.classes[root] else #outOfBounds -> eclass_data_empty();
+    // Scan every member node and every child reference of class `root`.
+    e_scan = loop ni {
+      initial .sl = self_loop;
+      initial .hd = head;
+      initial .t_arr = to;
+      initial .nx_arr = next;
+      initial .sn = seen;
+      while ni < cdata.nodes.len;
+      nid = get_int(cdata.nodes, ni, 0);
+      nd = eg.canon_nodes[nid] else #outOfBounds -> enode_empty();
+      c_scan = loop ci {
+        initial .sl2 = sl;
+        initial .hd2 = hd;
+        initial .t2 = t_arr;
+        initial .nx2 = nx_arr;
+        initial .sn2 = sn;
+        while ci < nd.children.len;
+        c_root = uf_find_immutable(eg.uf, get_int(nd.children, ci, 0));
+        v_idx = get_int(roots.r2d, c_root, 0);
+        if v_idx == u_idx {
+          sl2' = set_bool(sl2, u_idx, true);
+        } else if get_int(sn2, v_idx, 0) != stamp {
+          sn2' = set_int(sn2, v_idx, stamp);
+          e_id = t2.len;
+          t2' = t2.push(v_idx);
+          nx2' = nx2.push(get_int(hd2, u_idx, -1));
+          hd2' = set_int(hd2, u_idx, e_id);
+        };
+      };
+      sl' = c_scan.sl2;
+      hd' = c_scan.hd2;
+      t_arr' = c_scan.t2;
+      nx_arr' = c_scan.nx2;
+      sn' = c_scan.sn2;
+    };
+    self_loop' = e_scan.sl;
+    head' = e_scan.hd;
+    to' = e_scan.t_arr;
+    next' = e_scan.nx_arr;
+    seen' = e_scan.sn;
+  };
+  ChildGraph(
+    root_to_dense: roots.r2d,
+    dense_roots: roots.dr,
+    has_self_loop: adj.self_loop,
+    child_head: adj.head,
+    child_to: adj.to,
+    child_next: adj.next,
+  )
+}
+
+/// Pushes an integer onto an $O(1)$-amortized explicit stack buffer `(buf, top)`.
+///
+/// ## Params
+/// - [buf]: backing array.
+/// - [top]: logical stack height.
+/// - [val]: value to push.
+///
+/// ## Returns
+/// Tuple `(updated_buf, top + 1)`.
+local spush(buf: [int], top: int, val: int) -> ([int], int) {
+  if top < buf.len then (set_int(buf, top, val), top + 1) else (buf.push(val), top + 1)
+}
+
+/// Pushes vertex [v] onto Tarjan's discovery stack and explicit DFS call stack.
+///
+/// ## Params
+/// - [st]: active [TarjanHashState].
+/// - [g]: [ChildGraph].
+/// - [v]: dense vertex id to discover.
+///
+/// ## Returns
+/// Updated [TarjanHashState].
+local push_tarjan_vertex(st: TarjanHashState, g: ChildGraph, v: int) -> TarjanHashState {
+  idx = st.next_index;
+  (ts2, tt2) = spush(st.t_stack, st.t_top, v);
+  (cn2, ct2) = spush(st.c_nodes, st.c_top, v);
+  (ce2, _) = spush(st.c_edges, st.c_top, get_int(g.child_head, v, -1));
+  st with {
+    index = set_int(st.index, v, idx),
+    lowlink = set_int(st.lowlink, v, idx),
+    on_stack = set_bool(st.on_stack, v, true),
+    t_stack = ts2,
+    t_top = tt2,
+    c_nodes = cn2,
+    c_edges = ce2,
+    c_top = ct2,
+    next_index = idx + 1,
+  }
+}
+
+/// Pops the SCC rooted at [root_u] and hashes it (single Merkle pass or `3` cyclic WL rounds).
+///
+/// ## Params
+/// - [st]: active [TarjanHashState].
+/// - [eg]: read-only `EGraph`.
+/// - [g]: [ChildGraph].
+/// - [root_u]: dense SCC root vertex.
+///
+/// ## Returns
+/// Updated [TarjanHashState] with finalized digests for all SCC members.
+local pop_and_hash_scc(st: TarjanHashState, eg: EGraph, g: ChildGraph, root_u: int) -> TarjanHashState {
+  // Pop members off `t_stack` until reaching `root_u`.
+  popped = loop {
+    initial .tt = st.t_top;
+    initial .on = st.on_stack;
+    initial .scc: [int] = [];
+    initial done = false;
+    while tt > 0 && !done;
+    w = get_int(st.t_stack, tt - 1, 0);
+    tt' = tt - 1;
+    on' = set_bool(on, w, false);
+    scc' = scc.push(w);
+    if w == root_u {
+      done' = true;
+    };
+  };
+  is_acyclic_single = popped.scc.len == 1 && !(g.has_self_loop[root_u] else #outOfBounds -> false);
+  if is_acyclic_single {
+    root_cid = get_int(g.dense_roots, root_u, 0);
+    d = hash_class(eg, g.root_to_dense, st.digests, root_cid);
+    st with { t_top = popped.tt, on_stack = popped.on, digests = digest_arr_set(st.digests, root_u, d) }
+  } else {
+    // Seed cyclic SCC members locally, then run 3 synchronous WL rounds.
+    seeded = loop i {
+      initial .ds = st.digests;
+      while i < popped.scc.len;
+      u = get_int(popped.scc, i, 0);
+      seed = hash_cyclic_seed(eg, get_int(g.dense_roots, u, 0));
+      ds' = digest_arr_set(ds, u, seed);
+    }.ds;
+    refined = loop r {
+      initial .ds = seeded;
+      while r < cyclic_wl_rounds();
+      next_vals = loop i {
+        initial .nv: [Digest] = [];
+        while i < popped.scc.len;
+        u = get_int(popped.scc, i, 0);
+        nv' = nv.push(hash_class(eg, g.root_to_dense, ds, get_int(g.dense_roots, u, 0)));
+      }.nv;
+      ds' = loop i {
+        initial .ds2 = ds;
+        while i < popped.scc.len;
+        u = get_int(popped.scc, i, 0);
+        ds2' = digest_arr_set(ds2, u, next_vals[i] else #outOfBounds -> digest_zero());
+      }.ds2;
+    }.ds;
+    st with { t_top = popped.tt, on_stack = popped.on, digests = refined }
+  }
+}
+
+/// Runs strictly iterative Tarjan SCC condensation to compute all live e-class digests.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [g]: dense [ChildGraph].
+///
+/// ## Returns
+/// Array of canonical 32-byte `Digest`s indexed by dense vertex id.
+local hash_by_tarjan_sccs(eg: EGraph, g: ChildGraph) -> [Digest] {
+  k = g.dense_roots.len;
+  init_st = TarjanHashState(
+    index: fill_ints(k, -1),
+    lowlink: fill_ints(k, -1),
+    on_stack: fill_bools(k, false),
+    t_stack: [],
+    t_top: 0,
+    c_nodes: [],
+    c_edges: [],
+    c_top: 0,
+    next_index: 0,
+    digests: digest_arr_fill(k),
+  );
+  // Visit every unvisited dense root using an explicit call stack.
+  loop start {
+    initial .st = init_st;
+    while start < k;
+    if get_int(st.index, start, -1) == -1 {
+      st' = loop {
+        initial .s = push_tarjan_vertex(st, g, start);
+        while s.c_top > 0;
+        top_i = s.c_top - 1;
+        u = get_int(s.c_nodes, top_i, 0);
+        e_idx = get_int(s.c_edges, top_i, -1);
+        if e_idx != -1 {
+          ce2 = set_int(s.c_edges, top_i, get_int(g.child_next, e_idx, -1));
+          v = get_int(g.child_to, e_idx, 0);
+          s1 = s with { c_edges = ce2 };
+          if get_int(s1.index, v, -1) == -1 {
+            s' = push_tarjan_vertex(s1, g, v);
+          } else if s1.on_stack[v] else #outOfBounds -> false {
+            lu = get_int(s1.lowlink, u, 0);
+            iv = get_int(s1.index, v, 0);
+            s' = if iv < lu then s1 with { lowlink = set_int(s1.lowlink, u, iv) } else s1;
+          } else {
+            s' = s1;
+          };
+        } else {
+          new_top = top_i;
+          s1 = if new_top > 0 {
+            p = get_int(s.c_nodes, new_top - 1, 0);
+            lp = get_int(s.lowlink, p, 0);
+            lu = get_int(s.lowlink, u, 0);
+            ll2 = if lu < lp then set_int(s.lowlink, p, lu) else s.lowlink;
+            s with { c_top = new_top, lowlink = ll2 }
+          } else { s with { c_top = new_top } };
+          if get_int(s1.lowlink, u, 0) == get_int(s1.index, u, -1) {
+            s' = pop_and_hash_scc(s1, eg, g, u);
+          } else {
+            s' = s1;
+          };
+        };
+      }.s;
+    };
+  }.st.digests
+}
+
+/// Computes canonical framed BLAKE3 digests for all live e-classes and the whole [eg].
+///
+/// Runs strictly iteratively in $O((V + E) \log V)$ time via Tarjan SCC condensation.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+///
+/// ## Returns
+/// [CanonicalDigests] snapshot matching Rust `compute_canonical_digests` byte-for-byte.
+compute_canonical_digests(eg: EGraph) -> CanonicalDigests {
+  g = build_child_graph(eg);
+  digests = hash_by_tarjan_sccs(eg, g);
+  sorted_all = digest_sort(digests);
+  gh = hasher_write_digest_slice(hasher_with_domain(egraph_hash_domain()).write_tag(tag_graph()), sorted_all);
+  CanonicalDigests(root_to_dense: g.root_to_dense, class_digests: digests, graph_digest: gh.finish)
+}
+
+/// Computes the whole-graph alpha-invariant BLAKE3 content digest of [eg].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+///
+/// ## Returns
+/// Canonical 32-byte whole-graph `Digest`.
+eg_canonical_digest(eg: EGraph) -> Digest = compute_canonical_digests(eg).graph_digest;

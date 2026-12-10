@@ -1,0 +1,288 @@
+//! Explicit-rule witness plans for `Explicit` rule proof edges (`R7-02a/egraph-cert`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/witness.rs.
+//!
+//! Holds the planning half of `crates/zed-opt/src/egraph/cert/witness.rs` (`RulePlan`, `plan_rule_edge`,
+//! `try_match_rule_dir`, `collect_matched_pat_subpaths`) in pure `SyntaxMode::DotAssign` Zed; the frame
+//! search itself lives in `opt.egraph.cert.witness_rule_search`. The Rust `FastHashMap<u32, ENodeId>` of
+//! variable bindings becomes the parallel arrays `var_ids` and `var_nodes` in first-binding order.
+//!
+//! Invariants: an explicit-rule plan is returned only when every pattern slot was matched; an unknown rule id
+//! fails with `UnknownRuleId`; the forward direction is tried before the backward one. Complexity: bounded by
+//! `MAX_WITNESS_SEARCH_FRAMES` frames, each $O(p \cdot n)$ for pattern size $p$ and component size $n$.
+
+import opt.egraph.cert.convert.{safety_to_cert};
+
+import opt.egraph.cert.lca.{ProofTreeIndex};
+
+import opt.egraph.cert.types.{CertEmitError, ce_err_ok, ce_err_unknown_rule_id, ce_err_witness_not_found};
+
+import opt.egraph.cert.witness_fold.{anchor_subpaths, raw_child_reps};
+
+import opt.egraph.cert.witness_rule_search.{
+  MatchedPat,
+  PatSearchFrame,
+  matched_pat_empty,
+  run_pat_search_frame,
+  var_index,
+};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.core_ops.{eg_raw_node};
+
+import opt.egraph.node_limits.{eg_err_is_ok};
+
+import opt.egraph.proof_log.{ProofEdge};
+
+import opt.egraph.rules.{EGraphRewriteRule, rule_empty};
+
+import zir.arr.{get_int};
+
+/// Explicit-rule witness plan for one proof edge.
+///
+/// ## Fields
+/// - [rule_id]: applied rule id.
+/// - [safety]: `CertRewriteSafety` tag.
+/// - [forward]: `true` when the plan rewrites `edge.lhs` into `edge.rhs`.
+/// - [l_anchor]: raw node matched by the rule's left-hand root.
+/// - [r_anchor]: raw node matched by the rule's right-hand root.
+/// - [l_nodes]: matched left-hand pattern tree (root at slot [l_root]).
+/// - [l_root]: left root slot (always `0`).
+/// - [r_nodes]: matched right-hand pattern tree (root at slot [r_root]).
+/// - [r_root]: right root slot (always `0`).
+/// - [var_ids]: bound pattern variables in first-binding order.
+/// - [var_nodes]: canonical raw node per entry of [var_ids].
+struct RulePlan {
+  rule_id: int,
+  safety: int,
+  forward: bool,
+  l_anchor: int,
+  r_anchor: int,
+  l_nodes: [MatchedPat],
+  l_root: int,
+  r_nodes: [MatchedPat],
+  r_root: int,
+  var_ids: [int],
+  var_nodes: [int],
+}
+
+/// Returns a sentinel [RulePlan] for non-rule edge plans.
+///
+/// ## Returns
+/// Empty plan.
+rule_plan_empty() -> RulePlan = RulePlan(
+  rule_id: 0,
+  safety: 0,
+  forward: true,
+  l_anchor: 0,
+  r_anchor: 0,
+  l_nodes: [],
+  l_root: 0,
+  r_nodes: [],
+  r_root: 0,
+  var_ids: [],
+  var_nodes: [],
+);
+
+/// Returns the raw node anchoring a matched slot (`MatchedPat::anchor`).
+///
+/// ## Params
+/// - [mp]: matched slot.
+///
+/// ## Returns
+/// Anchor `ENodeId`.
+matched_pat_anchor(mp: MatchedPat) -> int = mp.node;
+
+/// Appends every sub-path a matched pattern tree needs to [out].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [nodes]: matched pattern slots.
+/// - [var_ids]: bound variables.
+/// - [var_nodes]: canonical node per bound variable.
+/// - [out]: interleaved sub-path list.
+///
+/// ## Returns
+/// Extended sub-path list.
+collect_matched_pat_subpaths(
+  eg: EGraph,
+  nodes: [MatchedPat],
+  var_ids: [int],
+  var_nodes: [int],
+  out: [int],
+) -> [int] {
+  loop s {
+    initial .acc = out;
+    while s < nodes.len;
+    mp = nodes[s] else #outOfBounds -> matched_pat_empty();
+    (_raw, err) = eg_raw_node(eg, mp.node);
+    if mp.is_var {
+      // A variable occurrence bridges to the variable's canonical binding.
+      vi = var_index(var_ids, mp.var);
+      canon = get_int(var_nodes, vi, -1);
+      if vi >= 0 && mp.node != canon {
+        acc' = acc.push(mp.node).push(canon);
+      };
+    } else if eg_err_is_ok(err) {
+      // Each matched child bridges from the raw child representative to its match anchor.
+      reps = raw_child_reps(eg, mp.node);
+      acc' = loop j {
+        initial .a = acc;
+        while j < mp.child_raw.len;
+        raw_rep = get_int(reps, get_int(mp.child_raw, j, 0), 0);
+        mc = nodes[get_int(mp.child_slot, j, 0)] else #outOfBounds -> matched_pat_empty();
+        if raw_rep != mc.node {
+          a' = a.push(raw_rep).push(mc.node);
+        };
+      }.a;
+    };
+  }.acc
+}
+
+/// Appends every sub-path this rule plan needs to [out].
+///
+/// ## Params
+/// - [p]: rule plan.
+/// - [eg]: read-only `EGraph`.
+/// - [edge]: proof edge being explained.
+/// - [out]: interleaved sub-path list.
+///
+/// ## Returns
+/// Extended sub-path list.
+rule_collect_subpaths(p: RulePlan, eg: EGraph, edge: ProofEdge, out: [int]) -> [int] {
+  o1 = anchor_subpaths(edge, p.forward, p.l_anchor, p.r_anchor, out);
+  o2 = collect_matched_pat_subpaths(eg, p.l_nodes, p.var_ids, p.var_nodes, o1);
+  collect_matched_pat_subpaths(eg, p.r_nodes, p.var_ids, p.var_nodes, o2)
+}
+
+/// Plans an explicit-rule witness for [edge], trying forward then backward.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [edge]: `Explicit` proof edge.
+/// - [rule_id]: applied rule id.
+/// - [safety]: `RewriteSafety` tag (converted with `safety_to_cert`).
+/// - [rules]: rule catalog.
+/// - [rule_map]: rule id → index into [rules].
+///
+/// ## Returns
+/// Tuple `(plan, err)`.
+///
+/// ## Fails
+/// - `UnknownRuleId { rule_id }` when [rule_id] is absent from [rule_map].
+/// - `WitnessNotFound { edge_id }` when neither direction matches.
+plan_rule_edge(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  edge: ProofEdge,
+  rule_id: int,
+  safety: int,
+  rules: [EGraphRewriteRule],
+  rule_map: int ->? int,
+) -> (RulePlan, CertEmitError) {
+  ri = rule_map.get(rule_id) else #notFound -> -1;
+  rule = rules[ri] else #outOfBounds -> rule_empty();
+  if ri < 0 { (rule_plan_empty(), ce_err_unknown_rule_id(rule_id)) } else {
+    limit = edge.id;
+    cs = safety_to_cert(safety);
+    (f_ok, f_plan) = try_match_rule_dir(eg, lca, rule, limit, edge.lhs, edge.rhs, true, cs);
+    (b_ok, b_plan) = if f_ok { (false, f_plan) } else {
+      try_match_rule_dir(eg, lca, rule, limit, edge.rhs, edge.lhs, false, cs)
+    };
+    if f_ok { (f_plan, ce_err_ok()) } else if b_ok { (b_plan, ce_err_ok()) } else {
+      (rule_plan_empty(), ce_err_witness_not_found(limit))
+    }
+  }
+}
+
+/// Returns `true` when every slot in [xs] is set.
+///
+/// ## Params
+/// - [xs]: slot array.
+///
+/// ## Returns
+/// Whether no Rust `None` slot remains.
+local all_slots_set(xs: [MatchedPat]) -> bool {
+  // Stop at the first empty slot.
+  loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    ok' = (xs[i] else #outOfBounds -> matched_pat_empty()).set;
+  }.ok
+}
+
+/// Runs the bounded depth-first pattern search in one direction.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [rule]: applied rule.
+/// - [limit]: exclusive proof-edge id bound.
+/// - [src_seed]: node matched by the left-hand root.
+/// - [dst_seed]: node matched by the right-hand root.
+/// - [forward]: direction recorded in the plan.
+/// - [safety]: `CertRewriteSafety` tag.
+///
+/// ## Returns
+/// Tuple `(found, plan)`; a finished frame with an empty slot aborts the search, as Rust's `?` does.
+local try_match_rule_dir(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  rule: EGraphRewriteRule,
+  limit: int,
+  src_seed: int,
+  dst_seed: int,
+  forward: bool,
+  safety: int,
+) -> (bool, RulePlan) {
+  // The right-hand root is pushed first, so the left-hand root is matched first.
+  init = PatSearchFrame(
+    work: [1, 0, rule.rhs.root, dst_seed, 0, 0, rule.lhs.root, src_seed],
+    l_slots: [matched_pat_empty()],
+    r_slots: [matched_pat_empty()],
+    var_ids: [],
+    var_nodes: [],
+  );
+  res = loop {
+    initial .frames: [PatSearchFrame] = [init];
+    initial .spawned = 1;
+    initial .done = false;
+    initial .found = false;
+    initial .plan = rule_plan_empty();
+    while !done && frames.len > 0;
+    frame = frames[frames.len - 1] else #outOfBounds -> init;
+    (ok, fin, frames2, sp2) = run_pat_search_frame(
+      eg,
+      lca,
+      rule,
+      limit,
+      frame,
+      frames.slice(0, frames.len - 1),
+      spawned,
+    );
+    frames' = frames2;
+    spawned' = sp2;
+    if ok {
+      done' = true;
+      found' = all_slots_set(fin.l_slots) && all_slots_set(fin.r_slots);
+      l0 = fin.l_slots[0] else #outOfBounds -> matched_pat_empty();
+      r0 = fin.r_slots[0] else #outOfBounds -> matched_pat_empty();
+      plan' = RulePlan(
+        rule_id: rule.id,
+        safety:,
+        forward:,
+        l_anchor: l0.node,
+        r_anchor: r0.node,
+        l_nodes: fin.l_slots,
+        l_root: 0,
+        r_nodes: fin.r_slots,
+        r_root: 0,
+        var_ids: fin.var_ids,
+        var_nodes: fin.var_nodes,
+      );
+    };
+  };
+  (res.found, res.plan)
+}

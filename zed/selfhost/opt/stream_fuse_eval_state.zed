@@ -1,0 +1,398 @@
+//! Stateful operator and join/arrangement evaluation kernels for `StreamPlanExecutor`.
+//!
+//! Mirrors: crates/zed-opt/src/stream_fuse_eval_ops.rs (`eval_distinct_trace`, `eval_delay_ring`,
+//! `eval_integrate_trace`, `eval_differentiate`, and `eval_tumbling_window`) 1-to-1 in pure
+//! `SyntaxMode::DotAssign` Zed. `eval_arrangement` and `eval_join_stage` live in `opt.stream_fuse_eval_join`.
+//!
+//! ## Invariants
+//! - Sorted Z-set traces for `Distinct` and `Integrate` preserve canonical `(key, val)` ordering.
+//! - [DelayRing] implements exact $O(1)$ FIFO `z^{-depth}` buffering without shifting.
+//! - [eval_tumbling_window] maintains ascending `win_start` buckets matching `BTreeMap<i64, Vec>`.
+
+import opt.stream_fuse_eval_ops.{failure_tag_of};
+
+import opt.stream_fuse_eval_types.{
+  StreamEvalOutcome,
+  StreamRow,
+  canonicalize_rows,
+  checked_add_i64,
+  checked_neg_i64,
+  empty_batch_outcome,
+  empty_stream_row,
+  sat_add_i64,
+  sat_mul_i64,
+  sat_sub_i64,
+  stream_row_cmp_kv,
+};
+
+import zir.stream_ir_ops.{StreamEffect};
+
+/// $O(1)$ circular FIFO ring buffer backing `Delay` and `NestedFixFeedback` stages.
+///
+/// ## Fields
+/// - [buf]: Fixed-length circular buffer of length `max(depth, 1)`.
+/// - [head]: Zero-based index of the oldest entry to be emitted next.
+struct DelayRing { buf: [StreamEvalOutcome], head: int }
+
+/// One event-time tumbling window bucket keyed by `win_start`.
+///
+/// ## Fields
+/// - [win_start]: Window start timestamp `floor(t / width) * width`.
+/// - [rows]: Accumulated rows belonging to this window.
+struct WindowBucket { win_start: int, rows: [StreamRow] }
+
+/// Mutable-style state of a `TumblingWindow` stage across waves.
+///
+/// ## Fields
+/// - [has_max]: `true` once at least one event has arrived.
+/// - [max_time]: Maximum event-time key observed so far.
+/// - [buckets]: Open [WindowBucket]s sorted strictly ascending by `win_start`.
+struct WindowState { has_max: bool, max_time: int, buckets: [WindowBucket] }
+
+/// Output of evaluating a trace-backed `Distinct`, `Integrate`, or `Differentiate` stage.
+///
+/// ## Fields
+/// - [trace]: Updated canonical sorted trace rows.
+/// - [outcome]: Emitted wave `StreamEvalOutcome`.
+struct TraceStepOut { trace: [StreamRow], outcome: StreamEvalOutcome }
+
+/// Output of stepping an acyclic [DelayRing].
+///
+/// ## Fields
+/// - [ring]: Updated [DelayRing].
+/// - [outcome]: Emitted delayed `StreamEvalOutcome`.
+struct DelayStepOut { ring: DelayRing, outcome: StreamEvalOutcome }
+
+/// Output of stepping a `TumblingWindow` stage.
+///
+/// ## Fields
+/// - [state]: Updated [WindowState].
+/// - [outcome]: Emitted closed-window `StreamEvalOutcome`.
+struct WindowStepOut { state: WindowState, outcome: StreamEvalOutcome }
+
+/// Constructs a [DelayRing] pre-filled with `max(depth, 1)` empty batch outcomes.
+///
+/// ## Params
+/// - [depth]: Delay lookback depth (`>= 1`).
+///
+/// ## Returns
+/// Initialized [DelayRing].
+delay_ring_new(depth: int) -> DelayRing {
+  cnt = if depth > 1 then depth else 1;
+  buf = loop i {
+    initial .out: [StreamEvalOutcome] = [];
+    while i < cnt;
+    out' = out.push(empty_batch_outcome());
+  }.out;
+  DelayRing(buf:, head: 0)
+}
+
+/// Pops the oldest outcome from [ring] and pushes [incoming] at the tail in $O(1)$ time.
+///
+/// ## Params
+/// - [ring]: Active [DelayRing].
+/// - [incoming]: New wave outcome to enqueue.
+///
+/// ## Returns
+/// [DelayStepOut] carrying updated ring and emitted outcome.
+delay_ring_step(ring: DelayRing, incoming: StreamEvalOutcome) -> DelayStepOut {
+  n = ring.buf.len;
+  if n == 0 { DelayStepOut(ring:, outcome: empty_batch_outcome()) } else {
+    empty_o: [StreamEvalOutcome] = [];
+    emitted = ring.buf[ring.head] else #outOfBounds -> empty_batch_outcome();
+    next_buf = ring.buf.set(ring.head, incoming) else #outOfBounds -> empty_o;
+    next_head = if ring.head + 1 == n then 0 else ring.head + 1;
+    DelayStepOut(ring: DelayRing(buf: next_buf, head: next_head), outcome: emitted)
+  }
+}
+
+/// Evaluates an acyclic `Delay` stage over canonical batch [rows].
+///
+/// ## Params
+/// - [ring]: Current [DelayRing].
+/// - [rows]: Canonical current-wave batch.
+///
+/// ## Returns
+/// [DelayStepOut] with emitted delayed outcome and updated ring.
+eval_delay_ring(ring: DelayRing, rows: [StreamRow]) -> DelayStepOut = delay_ring_step(
+  ring,
+  #value(#batch(rows)),
+);
+
+/// Evaluates DBSP single-arrangement `diff_distinct` over sorted [trace] and [delta].
+///
+/// ## Params
+/// - [trace]: Canonical sorted integrated trace prior to this wave.
+/// - [delta]: Canonical sorted incoming wave delta.
+/// - [effect]: Stage `StreamEffect`.
+///
+/// ## Returns
+/// [TraceStepOut] carrying updated trace and emitted `+-1` set delta (or failure atom).
+eval_distinct_trace(trace: [StreamRow], delta: [StreamRow], effect: StreamEffect) -> TraceStepOut {
+  def_r = empty_stream_row();
+  tag = failure_tag_of(effect);
+  // Two-pointer merge over canonical sorted `trace` and `delta` in O(|trace| + |delta|).
+  res = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .nt: [StreamRow] = [];
+    initial .out: [StreamRow] = [];
+    initial .ovf = false;
+    while (i < trace.len || j < delta.len) && !ovf;
+    if i >= trace.len {
+      dr = delta[j] else #outOfBounds -> def_r;
+      if dr.weight != 0 {
+        nt' = nt.push(dr);
+      };
+      if dr.weight > 0 {
+        out' = out.push(StreamRow(key: dr.key, val: dr.val, weight: 1));
+      };
+      j' = j + 1;
+    } else if j >= delta.len {
+      nt' = nt.push(trace[i] else #outOfBounds -> def_r);
+      i' = i + 1;
+    } else {
+      tr = trace[i] else #outOfBounds -> def_r;
+      dr = delta[j] else #outOfBounds -> def_r;
+      c = stream_row_cmp_kv(tr, dr);
+      if c < 0 {
+        nt' = nt.push(tr);
+        i' = i + 1;
+      } else if c > 0 {
+        if dr.weight != 0 {
+          nt' = nt.push(dr);
+        };
+        if dr.weight > 0 {
+          out' = out.push(StreamRow(key: dr.key, val: dr.val, weight: 1));
+        };
+        j' = j + 1;
+      } else {
+        match checked_add_i64(tr.weight, dr.weight) {
+          #overflow -> {
+            ovf' = true;
+          },
+          nw -> {
+            if nw != 0 {
+              nt' = nt.push(StreamRow(key: tr.key, val: tr.val, weight: nw));
+            };
+            d = (if nw > 0 then 1 else 0) - (if tr.weight > 0 then 1 else 0);
+            if d != 0 {
+              out' = out.push(StreamRow(key: tr.key, val: tr.val, weight: d));
+            };
+            i' = i + 1;
+            j' = j + 1;
+          },
+        };
+      };
+    };
+  };
+  if res.ovf { TraceStepOut(trace:, outcome: #failureAtom(tag)) } else {
+    TraceStepOut(trace: res.nt, outcome: #value(#batch(res.out)))
+  }
+}
+
+/// Evaluates DBSP temporal integration `I(delta)` over sorted [trace] and [delta].
+///
+/// ## Params
+/// - [trace]: Canonical sorted cumulative state prior to this wave.
+/// - [delta]: Canonical sorted incoming wave delta.
+/// - [effect]: Stage `StreamEffect`.
+///
+/// ## Returns
+/// [TraceStepOut] carrying updated trace and full cumulative snapshot (or failure atom).
+eval_integrate_trace(trace: [StreamRow], delta: [StreamRow], effect: StreamEffect) -> TraceStepOut {
+  def_r = empty_stream_row();
+  tag = failure_tag_of(effect);
+  res = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .nt: [StreamRow] = [];
+    initial .ovf = false;
+    while (i < trace.len || j < delta.len) && !ovf;
+    if i >= trace.len {
+      dr = delta[j] else #outOfBounds -> def_r;
+      if dr.weight != 0 {
+        nt' = nt.push(dr);
+      };
+      j' = j + 1;
+    } else if j >= delta.len {
+      nt' = nt.push(trace[i] else #outOfBounds -> def_r);
+      i' = i + 1;
+    } else {
+      tr = trace[i] else #outOfBounds -> def_r;
+      dr = delta[j] else #outOfBounds -> def_r;
+      c = stream_row_cmp_kv(tr, dr);
+      if c < 0 {
+        nt' = nt.push(tr);
+        i' = i + 1;
+      } else if c > 0 {
+        if dr.weight != 0 {
+          nt' = nt.push(dr);
+        };
+        j' = j + 1;
+      } else {
+        match checked_add_i64(tr.weight, dr.weight) {
+          #overflow -> {
+            ovf' = true;
+          },
+          nw -> {
+            if nw != 0 {
+              nt' = nt.push(StreamRow(key: tr.key, val: tr.val, weight: nw));
+            };
+            i' = i + 1;
+            j' = j + 1;
+          },
+        };
+      };
+    };
+  };
+  if res.ovf { TraceStepOut(trace:, outcome: #failureAtom(tag)) } else {
+    TraceStepOut(trace: res.nt, outcome: #value(#batch(res.nt)))
+  }
+}
+
+/// Evaluates DBSP temporal differentiation `D(snapshot) = snapshot - prev`.
+///
+/// ## Params
+/// - [prev]: Committed snapshot from the previous wave.
+/// - [snapshot]: Current-wave canonical snapshot.
+/// - [effect]: Stage `StreamEffect`.
+///
+/// ## Returns
+/// [TraceStepOut] with updated `prev` snapshot (only on success) and emitted delta.
+eval_differentiate(prev: [StreamRow], snapshot: [StreamRow], effect: StreamEffect) -> TraceStepOut {
+  def_r = empty_stream_row();
+  tag = failure_tag_of(effect);
+  neg_res = loop i {
+    initial .comb = snapshot;
+    initial .ovf = false;
+    while i < prev.len && !ovf;
+    pr = prev[i] else #outOfBounds -> def_r;
+    match checked_neg_i64(pr.weight) {
+      #overflow -> {
+        ovf' = true;
+      },
+      nw -> {
+        comb' = comb.push(StreamRow(key: pr.key, val: pr.val, weight: nw));
+      },
+    };
+  };
+  if neg_res.ovf { TraceStepOut(trace: prev, outcome: #failureAtom(tag)) } else {
+    match canonicalize_rows(neg_res.comb, tag) {
+      #okBatch(delta) -> TraceStepOut(trace: snapshot, outcome: #value(#batch(delta))),
+      #failAtom(a) -> TraceStepOut(trace: prev, outcome: #failureAtom(a)),
+    }
+  }
+}
+
+/// Inserts [row] into sorted window bucket array [buckets] at key [win_start].
+///
+/// ## Params
+/// - [buckets]: Ascending-sorted [WindowBucket] array.
+/// - [win_start]: Target window start timestamp.
+/// - [row]: Event row to append.
+///
+/// ## Returns
+/// Updated sorted [WindowBucket] array.
+local insert_window_bucket(buckets: [WindowBucket], win_start: int, row: StreamRow) -> [WindowBucket] {
+  // Typed empty row list so the default bucket has the same element type as real buckets.
+  no_rows: [StreamRow] = [];
+  def_b = WindowBucket(win_start: 0, rows: no_rows);
+  empty_bs: [WindowBucket] = [];
+  // Locate insertion point or existing matching bucket.
+  pos = loop i {
+    initial .p = 0;
+    while i < buckets.len && (buckets[i] else #outOfBounds -> def_b).win_start < win_start;
+    p' = i + 1;
+  }.p;
+  if pos < buckets.len && (buckets[pos] else #outOfBounds -> def_b).win_start == win_start {
+    cur = buckets[pos] else #outOfBounds -> def_b;
+    // Append to the existing bucket for this window start (`entry(win_start).or_default().push`).
+    buckets.set(pos, cur with { rows = cur.rows.push(row) }) else #outOfBounds -> empty_bs
+  } else {
+    // Insert new bucket preserving strict ascending `win_start` order.
+    loop i {
+      initial .out: [WindowBucket] = [];
+      while i <= buckets.len;
+      if i == pos {
+        out' = out.push(WindowBucket(win_start:, rows: [row]));
+      } else {
+        src_i = if i < pos then i else i - 1;
+        out' = out.push(buckets[src_i] else #outOfBounds -> def_b);
+      };
+    }.out
+  }
+}
+
+/// Evaluates an event-time `TumblingWindow` stage with watermark closure.
+///
+/// ## Params
+/// - [state]: Current [WindowState].
+/// - [rows]: Canonical current-wave event batch (`row.key` = event timestamp).
+/// - [width]: Strictly positive window width (`>= 1`).
+/// - [allowed_lateness]: Non-negative allowed lateness (`>= 0`).
+/// - [effect]: Stage `StreamEffect`.
+///
+/// ## Returns
+/// [WindowStepOut] carrying updated state and closed-window batch (or failure atom).
+eval_tumbling_window(
+  state: WindowState,
+  rows: [StreamRow],
+  width: int,
+  allowed_lateness: int,
+  effect: StreamEffect,
+) -> WindowStepOut {
+  def_r = empty_stream_row();
+  // Typed empty row list so the default bucket has the same element type as real buckets.
+  no_rows: [StreamRow] = [];
+  def_b = WindowBucket(win_start: 0, rows: no_rows);
+  tag = failure_tag_of(effect);
+  // Ingest current wave rows and advance maximum observed event timestamp.
+  ing = loop i {
+    initial .hm = state.has_max;
+    initial .mt = state.max_time;
+    initial .bkts = state.buckets;
+    while i < rows.len;
+    row = rows[i] else #outOfBounds -> def_r;
+    t = row.key;
+    next_mt = if hm then max(mt, t) else t;
+    hm' = true;
+    mt' = next_mt;
+    // `div` is Euclidean, matching `t.div_euclid(width)`. Plan validation requires `width >= 1`; Rust panics
+    // on `width == 0`, and this port yields window start `0` there.
+    q = t div width else #divByZero -> 0;
+    ws = sat_mul_i64(q, width);
+    bkts' = insert_window_bucket(bkts, ws, row);
+  };
+  if !ing.hm {
+    WindowStepOut(
+      state: WindowState(has_max: false, max_time: 0, buckets: ing.bkts),
+      outcome: empty_batch_outcome(),
+    )
+  } else {
+    wm = sat_sub_i64(ing.mt, allowed_lateness);
+    // Emit prefix of buckets whose end `win_start + width <= watermark`.
+    split = loop i {
+      initial .closed: [StreamRow] = [];
+      initial .open: [WindowBucket] = [];
+      initial closing = true;
+      while i < ing.bkts.len;
+      b = ing.bkts[i] else #outOfBounds -> def_b;
+      if closing && sat_add_i64(b.win_start, width) <= wm {
+        closed' = loop j {
+          initial .c = closed;
+          while j < b.rows.len;
+          c' = c.push(b.rows[j] else #outOfBounds -> def_r);
+        }.c;
+      } else {
+        closing' = false;
+        open' = open.push(b);
+      };
+    };
+    next_st = WindowState(has_max: true, max_time: ing.mt, buckets: split.open);
+    match canonicalize_rows(split.closed, tag) {
+      #okBatch(canon) -> WindowStepOut(state: next_st, outcome: #value(#batch(canon))),
+      #failAtom(a) -> WindowStepOut(state: next_st, outcome: #failureAtom(a)),
+    }
+  }
+}

@@ -1,0 +1,106 @@
+//! Minimal standalone static runtime archive (`libzed_aot_rt.a`) cache-key and path planner.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_archive.rs
+
+import codegen.rt_archive_src.{render_archive_cargo_toml, render_archive_lib_rs};
+
+import hash.hasher.{hasher_new};
+
+/// Configuration for locating or building the standalone static runtime archive.
+struct RuntimeArchiveConfig {
+  cache_dir: #none | #some(Utf8String),
+  workspace_root: #none | #some(Utf8String),
+}
+
+/// Handle to a verified standalone `libzed_aot_rt.a` static archive.
+struct RuntimeArchive { archive_path: Utf8String, cache_key: Utf8String, cached_hit: bool }
+
+/// Named source file snapshot `(rel_path, bytes)` hashed into the archive key.
+struct ArchiveSourceFile { rel_path: Utf8String, bytes: [int] }
+
+/// Caller-owned archive lookup cache avoiding repeated probes across links.
+struct RuntimeArchiveCache {
+  rustc_version: #none | #some([int]),
+  last_ws: Utf8String,
+  last_cache: Utf8String,
+  last_arch: #none | #some(RuntimeArchive),
+}
+
+/// Creates a default empty [RuntimeArchiveConfig].
+runtime_archive_config_default() -> RuntimeArchiveConfig {
+  RuntimeArchiveConfig(cache_dir: #none, workspace_root: #none)
+}
+
+/// Creates an empty [RuntimeArchiveCache].
+runtime_archive_cache_new() -> RuntimeArchiveCache {
+  RuntimeArchiveCache(rustc_version: #none, last_ws: "", last_cache: "", last_arch: #none)
+}
+
+/// Clears the memoized archive entry while keeping the cached `rustc` version.
+runtime_archive_cache_invalidate(cache: RuntimeArchiveCache) -> RuntimeArchiveCache {
+  cache with { last_arch = #none }
+}
+
+/// Resolves `(ws_root, cache_root)` from [cfg] with fallback [default_ws].
+resolve_archive_dirs(cfg: RuntimeArchiveConfig, default_ws: Utf8String) -> (Utf8String, Utf8String) {
+  ws = match cfg.workspace_root { #some(p) -> p, #none -> default_ws };
+  cr = match cfg.cache_dir { #some(p) -> p, #none -> ws ++ "/build/cargo/zed-aot-rt" };
+  (ws, cr)
+}
+
+/// Computes the deterministic `Domain::Module` BLAKE3 hex cache key matching `compute_archive_key`.
+compute_archive_key_from_inputs(
+  ws_root: Utf8String,
+  rustc_ver: [int],
+  rt_files: [ArchiveSourceFile],
+  num_files: [ArchiveSourceFile],
+  extra_files: [ArchiveSourceFile],
+) -> Utf8String {
+  cargo_toml = render_archive_cargo_toml(ws_root);
+  lib_rs = render_archive_lib_rs(ws_root);
+  h0 = hasher_new(#module)
+    .write_str("zed-aot-rt-v2")
+    .write_bytes(rustc_ver)
+    .write_str(cargo_toml)
+    .write_str(lib_rs);
+  def_f = ArchiveSourceFile(rel_path: "", bytes: []);
+  h1 = loop i {
+    initial .h = h0.write_str("zed-rt");
+    while i < rt_files.len;
+    f = rt_files[i] else #outOfBounds -> def_f;
+    h' = h.write_str(f.rel_path).write_bytes(f.bytes);
+  }.h;
+  h2 = loop i {
+    initial .h = h1.write_str("zed-num");
+    while i < num_files.len;
+    f = num_files[i] else #outOfBounds -> def_f;
+    h' = h.write_str(f.rel_path).write_bytes(f.bytes);
+  }.h;
+  h3 = loop i {
+    initial .h = h2;
+    while i < extra_files.len;
+    f = extra_files[i] else #outOfBounds -> def_f;
+    h' = h.write_str(f.rel_path).write_bytes(f.bytes);
+  }.h;
+  h3.finish.to_hex
+}
+
+/// Computes the canonical cached archive file path `<cache_root>/zed-aot-rt-<key16>/libzed_aot_rt.a`.
+archive_output_path(cache_root: Utf8String, cache_key: Utf8String) -> Utf8String {
+  klen = if cache_key.byte_len < 16 then cache_key.byte_len else 16;
+  prefix = loop i {
+    initial .s = "";
+    while i < klen;
+    b = bitAnd(cache_key.byte_at(i) else #outOfBounds -> 48, 127);
+    s' = s ++ from_codepoint(b);
+  }.s;
+  cache_root ++ "/zed-aot-rt-" ++ prefix ++ "/libzed_aot_rt.a"
+}
+
+/// Looks up a cached [RuntimeArchive] hit in [cache] when directories match.
+archive_cache_lookup(cache: RuntimeArchiveCache, ws_root: Utf8String, cache_root: Utf8String) -> #none
+  | #some(RuntimeArchive) {
+  if cache.last_ws == ws_root && cache.last_cache == cache_root {
+    match cache.last_arch { #some(a) -> #some(a with { cached_hit = true }), #none -> #none }
+  } else { #none }
+}

@@ -1,0 +1,311 @@
+//! Fixpoint `loop { until }` and counted `par.len`-bounded `loop t { while t < par.len }` matchers.
+//!
+//! Mirrors: crates/zed-opt/src/converge/analyze_loop.rs in pure `SyntaxMode::DotAssign` Zed directly over
+//! live `zir.*`, unifying generation-buffer fixpoint loops and counted parent-chain loops into canonical
+//! RVSDG form.
+//!
+//! ## Invariants
+//! - Both matchers return a match only when the loop header, step call, and stop or bound predicate verify.
+
+import opt.converge.analyze_loop_step.{
+  extract_array_elem_init,
+  extract_gen_theta_step,
+  extract_gen_var_result,
+  extract_theta_from_gen_buf,
+  is_fixpoint_continue_pred,
+};
+
+import opt.converge.analyze_util.{
+  def_of,
+  find_pos,
+  match_container_len,
+  match_int_const,
+  node_ins,
+  node_kind_opt,
+  node_outs,
+  peel_load_param,
+  resolve_in_region,
+};
+
+import opt.converge.types.{ArgSlot, FixpointMatch, ModuleSummary, fixpoint_match_none};
+
+import opt.laws.op_mask.{edge_fact_of, region_slice_arr};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Result bundle for `extract_bounded_loop_gamma` / `extract_bounded_gamma_theta`.
+///
+/// ## Fields
+/// - [ok]: `true` when the bounded loop `#gamma` + `#theta` pattern matched.
+/// - [th_nid]: Matched `#theta` `NodeId`.
+/// - [tbody]: `ThetaBody` `RegionId`.
+/// - [gs_slot]: Generation-buffer slot index in `#theta` inputs/outputs.
+/// - [init_gs]: Initial generation-buffer `ValueId`.
+/// - [par_vid]: Bounding container `ValueId`.
+/// - [len_op]: Live `PrimOp` (`#arrayLen` or `#mapLen`).
+struct BoundedGammaTheta {
+  ok: bool,
+  th_nid: int,
+  tbody: int,
+  gs_slot: int,
+  init_gs: int,
+  par_vid: int,
+  len_op: PrimOp,
+}
+
+/// Returns a failed [BoundedGammaTheta].
+local bounded_gamma_none() -> BoundedGammaTheta = BoundedGammaTheta(
+  ok: false,
+  th_nid: -1,
+  tbody: -1,
+  gs_slot: 0,
+  init_gs: -1,
+  par_vid: -1,
+  len_op: #arrayLen,
+);
+
+/// Checks whether counted `ThetaBody` [treg] increments `t' = t + 1` and continues while `t' < len(bound)`.
+local is_counted_while_lt_bound(
+  module: ZirModule,
+  def_node: [int],
+  treg: Region,
+  bound_par_vid: int,
+) -> bool = if treg.params.len < 1 || treg.results.len < 2 { false } else {
+  p_t = get_int(treg.params, 0, -1);
+  next_t = get_int(treg.results, 1, -1);
+  nt_nid = def_of(def_node, next_t);
+  nti = node_ins(module, nt_nid);
+  step_ok = match node_kind_opt(module, nt_nid) {
+    #some(#prim(#add)) -> if nti.len == 2 {
+      (ok_one, one_v) = match_int_const(module, def_node, get_int(nti, 1, -1));
+      peel_load_param(module, def_node, get_int(nti, 0, -1)) == p_t && ok_one && one_v == 1
+    } else { false },
+    _ -> false,
+  };
+  if !step_ok { false } else {
+    c_nid = def_of(def_node, get_int(treg.results, 0, -1));
+    ci = node_ins(module, c_nid);
+    match node_kind_opt(module, c_nid) {
+      #some(#prim(#lt)) -> if ci.len == 2 && peel_load_param(module, def_node, get_int(ci, 0, -1)) == next_t {
+        match match_container_len(module, def_node, get_int(ci, 1, -1)) {
+          #some((pv, _)) -> pv == bound_par_vid,
+          #none -> false,
+        }
+      } else { false },
+      _ -> false,
+    }
+  }
+};
+
+/// Verifies the two branches of the outer `if 0 < len(par)` `#gamma` wrapping a counted `#theta`.
+local extract_bounded_gamma_theta(
+  module: ZirModule,
+  summary: ModuleSummary,
+  brs: [int],
+  g_fwd: [int],
+  pos: int,
+  par_vid: int,
+  len_op: PrimOp,
+) -> BoundedGammaTheta {
+  br0 = get_int(brs, 0, -1);
+  br1 = get_int(brs, 1, -1);
+  r0: Region = module.regions[br0] else #outOfBounds -> default_region();
+  r1: Region = module.regions[br1] else #outOfBounds -> default_region();
+  if pos < 0 || pos >= r0.results.len || pos >= r1.results.len { bounded_gamma_none() } else {
+    z_gs = resolve_in_region(module, summary.def_node, br0, get_int(r0.results, pos, -1), g_fwd);
+    r_gs = get_int(r1.results, pos, -1);
+    th_nid = def_of(summary.def_node, r_gs);
+    match node_kind_opt(module, th_nid) {
+      #some(#theta(tbody)) -> {
+        th_ins = node_ins(module, th_nid);
+        t0_ok = if th_ins.len >= 1 {
+          t0 = resolve_in_region(module, summary.def_node, br1, get_int(th_ins, 0, -1), g_fwd);
+          (ok_z, zv) = match_int_const(module, summary.def_node, t0);
+          ok_z && zv == 0
+        } else { false };
+        gs_slot = find_pos(node_outs(module, th_nid), r_gs);
+        if !t0_ok || gs_slot < 0 || gs_slot >= th_ins.len { bounded_gamma_none() } else {
+          init_gs = resolve_in_region(module, summary.def_node, br1, get_int(th_ins, gs_slot, -1), g_fwd);
+          if z_gs == init_gs {
+            BoundedGammaTheta(ok: true, th_nid:, tbody:, gs_slot:, init_gs:, par_vid:, len_op:)
+          } else { bounded_gamma_none() }
+        }
+      },
+      _ -> bounded_gamma_none(),
+    }
+  }
+}
+
+/// Extracts the `if 0 < len(par)` `#gamma` guarding a counted parent-chain `#theta`.
+local extract_bounded_loop_gamma(
+  module: ZirModule,
+  summary: ModuleSummary,
+  gen_buf_v: int,
+) -> BoundedGammaTheta {
+  g_nid = def_of(summary.def_node, gen_buf_v);
+  match node_kind_opt(module, g_nid) {
+    #some(#gamma(branches)) -> {
+      g_ins = node_ins(module, g_nid);
+      brs = region_slice_arr(module, branches);
+      pos = find_pos(node_outs(module, g_nid), gen_buf_v);
+      if brs.len != 2 || g_ins.len < 1 || pos < 0 { bounded_gamma_none() } else {
+        pred_nid = def_of(summary.def_node, get_int(g_ins, 0, -1));
+        pins = node_ins(module, pred_nid);
+        match node_kind_opt(module, pred_nid) {
+          #some(#prim(#lt)) -> if pins.len != 2 { bounded_gamma_none() } else {
+            (ok_z, zv) = match_int_const(module, summary.def_node, get_int(pins, 0, -1));
+            if !ok_z || zv != 0 { bounded_gamma_none() } else {
+              match match_container_len(module, summary.def_node, get_int(pins, 1, -1)) {
+                #some((par_vid, len_op)) -> extract_bounded_gamma_theta(
+                  module,
+                  summary,
+                  brs,
+                  g_ins.slice(1, g_ins.len),
+                  pos,
+                  par_vid,
+                  len_op,
+                ),
+                #none -> bounded_gamma_none(),
+              }
+            }
+          },
+          _ -> bounded_gamma_none(),
+        }
+      }
+    },
+    _ -> bounded_gamma_none(),
+  }
+}
+
+/// Attempts to match a fixpoint `loop { initial cur = v; cur' = step(...); until cur' == cur; }`.
+///
+/// Mirrors `match_loop_until_fixpoint` in `crates/zed-opt/src/converge/analyze_loop.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [summary]: Precomputed `ModuleSummary`.
+/// - [fid]: Candidate `FuncId`.
+/// - [fbody]: Body `RegionId` of [fid].
+///
+/// ## Returns
+/// `FixpointMatch` (`found == true` on match).
+match_loop_until_fixpoint(module: ZirModule, summary: ModuleSummary, fid: int, fbody: int) -> FixpointMatch {
+  reg: Region = module.regions[fbody] else #outOfBounds -> default_region();
+  if reg.results.len != 1 { fixpoint_match_none() } else {
+    ret_v = get_int(reg.results, 0, -1);
+    (ok_g, gen_buf_v, slot_idx) = extract_gen_var_result(module, summary, ret_v);
+    if !ok_g { fixpoint_match_none() } else {
+      (ok_th, th_nid, tbody, gs_slot, cur_idx) = extract_theta_from_gen_buf(
+        module,
+        summary,
+        reg.params,
+        gen_buf_v,
+        slot_idx,
+      );
+      if !ok_th { fixpoint_match_none() } else {
+        (ok_st, step_callee, slots, old_cur, next_v) = extract_gen_theta_step(
+          module,
+          summary,
+          fid,
+          reg.params,
+          tbody,
+          gs_slot,
+          slot_idx,
+        );
+        treg: Region = module.regions[tbody] else #outOfBounds -> default_region();
+        if !ok_st || treg.results.len < 1 { fixpoint_match_none() } else if is_fixpoint_continue_pred(
+          module,
+          summary.def_node,
+          get_int(treg.results, 0, -1),
+          old_cur,
+          next_v,
+        ) {
+          FixpointMatch(
+            found: true,
+            fid:,
+            step_callee:,
+            cur_param_idx: cur_idx,
+            call_arg_map: slots,
+            cur_ty: edge_fact_of(module, ret_v).ty,
+            kind: #loopUntilFixpoint,
+            target: #unbounded,
+            allowed_map_get: -1,
+            matched_theta: th_nid,
+            matched_rec_apply: -1,
+          )
+        } else { fixpoint_match_none() }
+      }
+    }
+  }
+}
+
+/// Attempts to match a counted parent-chain loop `loop t { while t < par.len; cur' = up(par, cur); }`.
+///
+/// Mirrors `match_bounded_ancestor_loop` in `crates/zed-opt/src/converge/analyze_loop.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [summary]: Precomputed `ModuleSummary`.
+/// - [fid]: Candidate `FuncId`.
+/// - [fbody]: Body `RegionId` of [fid].
+///
+/// ## Returns
+/// `FixpointMatch` (`found == true` on match).
+match_bounded_ancestor_loop(
+  module: ZirModule,
+  summary: ModuleSummary,
+  fid: int,
+  fbody: int,
+) -> FixpointMatch {
+  reg: Region = module.regions[fbody] else #outOfBounds -> default_region();
+  if reg.results.len != 1 { fixpoint_match_none() } else {
+    ret_v = get_int(reg.results, 0, -1);
+    (ok_g, gen_buf_v, slot_idx) = extract_gen_var_result(module, summary, ret_v);
+    if !ok_g { fixpoint_match_none() } else {
+      bg = extract_bounded_loop_gamma(module, summary, gen_buf_v);
+      bound_idx = if bg.ok then find_pos(reg.params, bg.par_vid) else -1;
+      cur_vid = if bg.ok { extract_array_elem_init(module, summary.def_node, bg.init_gs, slot_idx) } else {
+        -1
+      };
+      cur_idx = if cur_vid >= 0 then find_pos(reg.params, cur_vid) else -1;
+      if !bg.ok || bound_idx < 0 || cur_idx < 0 { fixpoint_match_none() } else {
+        (ok_st, step_callee, slots, _old, _nv) = extract_gen_theta_step(
+          module,
+          summary,
+          fid,
+          reg.params,
+          bg.tbody,
+          bg.gs_slot,
+          slot_idx,
+        );
+        treg: Region = module.regions[bg.tbody] else #outOfBounds -> default_region();
+        par_slot = get_int(summary.parent_par_slot, step_callee, -1);
+        par_arg_ok = if ok_st && par_slot >= 0 && par_slot < slots.len {
+          sl: ArgSlot = slots[par_slot] else #outOfBounds -> #curState;
+          match sl { #outerParam(pidx) -> pidx == bound_idx, #curState -> false }
+        } else { false };
+        if ok_st && par_arg_ok && is_counted_while_lt_bound(module, summary.def_node, treg, bg.par_vid) {
+          FixpointMatch(
+            found: true,
+            fid:,
+            step_callee:,
+            cur_param_idx: cur_idx,
+            call_arg_map: slots,
+            cur_ty: edge_fact_of(module, ret_v).ty,
+            kind: #boundedAncestorLoop,
+            target: #boundedLen(bound_idx, bg.len_op),
+            allowed_map_get: -1,
+            matched_theta: bg.th_nid,
+            matched_rec_apply: -1,
+          )
+        } else { fixpoint_match_none() }
+      }
+    }
+  }
+}

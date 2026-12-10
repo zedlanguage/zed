@@ -1,0 +1,418 @@
+//! Bounded depth-first rule-pattern search frames for `Explicit` rule witnesses (`R7-02a/egraph-cert`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/witness.rs.
+//!
+//! Holds the search half of `crates/zed-opt/src/egraph/cert/witness.rs` (`MatchedPat`, `PatSearchFrame`,
+//! `run_pat_search_frame`, `set_slot`, `find_matching_candidates`, `apply_pat_candidate`) in pure
+//! `SyntaxMode::DotAssign` Zed. `Option<MatchedPat>` slots become [MatchedPat] records with a `set` flag, the
+//! variable map becomes parallel `var_ids` / `var_nodes` arrays in first-binding order, and work items are
+//! flat stride-4 `[is_rhs, slot, pat_id, seed]` integer runs.
+//!
+//! Invariants: at most `MAX_WITNESS_SEARCH_FRAMES` alternative frames are spawned per direction; a repeated
+//! pattern variable must be provably equal to its first binding below the edge limit. Complexity:
+//! $O(F \cdot p \cdot n)$ for $F$ frames, pattern size $p$, and component size $n$.
+
+import opt.egraph.cert.lca.{ProofTreeIndex, pti_component_nodes_below, pti_path_max_edge_below};
+
+import opt.egraph.cert.witness_fold.{raw_child_reps};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.core_ops.{eg_raw_node};
+
+import opt.egraph.node.{ENode};
+
+import opt.egraph.node_limits.{eg_err_is_ok};
+
+import opt.egraph.pat.{EPatNode, epat_node_empty};
+
+import opt.egraph.rules.{EGraphRewriteRule};
+
+import num.rat.{rat_eq};
+
+import zir.arr.{get_int};
+
+/// Upper bound on alternative search frames spawned per direction (`MAX_WITNESS_SEARCH_FRAMES`).
+max_witness_search_frames() -> int = 256;
+
+/// One node in a concrete matched pattern tree (parallel to `pat.nodes` slots).
+///
+/// ## Fields
+/// - [set]: `false` for a still-empty Rust `None` slot.
+/// - [is_var]: `true` for Rust `MatchedPat::Var`, `false` for `MatchedPat::Node`.
+/// - [var]: pattern variable index (`is_var`).
+/// - [node]: matched raw `ENodeId` (the slot anchor).
+/// - [child_raw]: per pattern child `j`, the raw child index it matched.
+/// - [child_slot]: per pattern child `j`, the slot holding its match.
+struct MatchedPat { set: bool, is_var: bool, var: int, node: int, child_raw: [int], child_slot: [int] }
+
+/// One pattern-search candidate: a raw node and the raw child index matched by each pattern child.
+///
+/// ## Fields
+/// - [nid]: candidate raw node.
+/// - [order]: `order[j]` is the raw child index matched by pattern child `j`.
+struct PatCand { nid: int, order: [int] }
+
+/// Depth-first pattern-search frame.
+///
+/// ## Fields
+/// - [work]: pending stride-4 `[is_rhs, slot, pat_id, seed]` items (top at the end).
+/// - [l_slots]: left-hand matched slots.
+/// - [r_slots]: right-hand matched slots.
+/// - [var_ids]: bound pattern variables in first-binding order.
+/// - [var_nodes]: bound raw node per entry of [var_ids].
+struct PatSearchFrame {
+  work: [int],
+  l_slots: [MatchedPat],
+  r_slots: [MatchedPat],
+  var_ids: [int],
+  var_nodes: [int],
+}
+
+/// Returns an empty (unset) [MatchedPat] slot.
+///
+/// ## Returns
+/// Unset slot.
+matched_pat_empty() -> MatchedPat = MatchedPat(
+  set: false,
+  is_var: false,
+  var: 0,
+  node: 0,
+  child_raw: [],
+  child_slot: [],
+);
+
+/// Returns the index of [var] in [ids], or `-1`.
+///
+/// ## Params
+/// - [ids]: bound variable ids.
+/// - [var]: variable to look up.
+///
+/// ## Returns
+/// Position in [ids], or `-1`.
+var_index(ids: [int], var: int) -> int {
+  // Bindings are few (bounded by pattern size), so a linear scan suffices.
+  loop i {
+    initial .hit = -1;
+    while i < ids.len && hit < 0;
+    if get_int(ids, i, -1) == var {
+      hit' = i;
+    };
+  }.hit
+}
+
+/// Replaces slot [idx] of [xs] with [val] when in range, keeping `RC=1` on the hot path.
+///
+/// ## Params
+/// - [xs]: slot array.
+/// - [idx]: slot index.
+/// - [val]: replacement.
+///
+/// ## Returns
+/// Updated slot array ([xs] unchanged when [idx] is out of range).
+local mp_set(xs: [MatchedPat], idx: int, val: MatchedPat) -> [MatchedPat] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Drains one frame's work list, spawning alternative frames for extra candidates.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [rule]: applied rule.
+/// - [limit]: exclusive proof-edge id bound.
+/// - [frame]: frame to run.
+/// - [frames]: pending frame stack.
+/// - [spawned]: frames spawned so far.
+///
+/// ## Returns
+/// Tuple `(matched, frame, frames, spawned)`.
+run_pat_search_frame(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  rule: EGraphRewriteRule,
+  limit: int,
+  frame: PatSearchFrame,
+  frames: [PatSearchFrame],
+  spawned: int,
+) -> (bool, PatSearchFrame, [PatSearchFrame], int) {
+  res = loop {
+    initial .ok = true;
+    initial .f = frame;
+    initial .fs = frames;
+    initial .sp = spawned;
+    while ok && f.work.len >= 4;
+    n = f.work.len;
+    is_rhs = get_int(f.work, n - 4, 0) == 1;
+    slot = get_int(f.work, n - 3, 0);
+    pid = get_int(f.work, n - 2, 0);
+    seed = get_int(f.work, n - 1, 0);
+    popped = f with { work = f.work.slice(0, n - 4) };
+    pat = if is_rhs then rule.rhs else rule.lhs;
+    pnode = pat.nodes[pid] else #outOfBounds -> epat_node_empty();
+    if pnode.tag == 1 {
+      (v_ok, vf) = bind_pat_var(lca, limit, popped, is_rhs, slot, pnode.op, seed);
+      ok' = v_ok;
+      f' = vf;
+    } else {
+      cands = find_matching_candidates(eg, lca, pnode, seed, limit);
+      if cands.len == 0 {
+        ok' = false;
+      } else {
+        (fs2, sp2) = spawn_alternatives(eg, popped, is_rhs, slot, pnode, cands, fs, sp);
+        c0 = cands[0] else #outOfBounds -> PatCand(nid: 0, order: []);
+        f' = apply_pat_candidate(eg, popped, is_rhs, slot, pnode, c0.nid, c0.order);
+        fs' = fs2;
+        sp' = sp2;
+      };
+    };
+  };
+  (res.ok, res.f, res.fs, res.sp)
+}
+
+/// Binds or re-checks pattern variable [var] at [seed] and records the `Var` slot.
+///
+/// ## Params
+/// - [lca]: proof-tree index.
+/// - [limit]: exclusive proof-edge id bound.
+/// - [f]: current frame.
+/// - [is_rhs]: right-hand side flag.
+/// - [slot]: slot to fill.
+/// - [var]: pattern variable index.
+/// - [seed]: raw node matched by this occurrence.
+///
+/// ## Returns
+/// Tuple `(ok, frame)`; `ok == false` when an earlier binding is not provably equal below [limit].
+local bind_pat_var(
+  lca: ProofTreeIndex,
+  limit: int,
+  f: PatSearchFrame,
+  is_rhs: bool,
+  slot: int,
+  var: int,
+  seed: int,
+) -> (bool, PatSearchFrame) {
+  vi = var_index(f.var_ids, var);
+  prev = get_int(f.var_nodes, vi, -1);
+  if vi >= 0 && !pti_path_max_edge_below(lca, prev, seed, limit) { (false, f) } else {
+    bound = if vi >= 0 { f } else {
+      f with { var_ids = f.var_ids.push(var), var_nodes = f.var_nodes.push(seed) }
+    };
+    mp = matched_pat_empty() with { set = true, is_var = true, var = var, node = seed };
+    (true, set_slot(bound, is_rhs, slot, mp))
+  }
+}
+
+/// Pushes one cloned frame per candidate after the first, until the spawn budget runs out.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [frame]: frame after popping the current work item.
+/// - [is_rhs]: right-hand side flag.
+/// - [slot]: slot being matched.
+/// - [pnode]: pattern node being matched.
+/// - [cands]: matching candidates (non-empty).
+/// - [frames]: pending frame stack.
+/// - [spawned]: frames spawned so far.
+///
+/// ## Returns
+/// Tuple `(frames, spawned)`.
+local spawn_alternatives(
+  eg: EGraph,
+  frame: PatSearchFrame,
+  is_rhs: bool,
+  slot: int,
+  pnode: EPatNode,
+  cands: [PatCand],
+  frames: [PatSearchFrame],
+  spawned: int,
+) -> ([PatSearchFrame], int) {
+  res = loop k {
+    initial .fs = frames;
+    initial .sp = spawned;
+    initial .stop = false;
+    while k + 1 < cands.len && !stop;
+    if sp >= max_witness_search_frames() {
+      stop' = true;
+    } else {
+      c = cands[k + 1] else #outOfBounds -> PatCand(nid: 0, order: []);
+      fs' = fs.push(apply_pat_candidate(eg, frame, is_rhs, slot, pnode, c.nid, c.order));
+      sp' = sp + 1;
+    };
+  };
+  (res.fs, res.sp)
+}
+
+/// Stores [val] into slot [slot] of the left- or right-hand slot array of [f].
+///
+/// ## Params
+/// - [f]: frame.
+/// - [is_rhs]: right-hand side flag.
+/// - [slot]: slot index.
+/// - [val]: matched value.
+///
+/// ## Returns
+/// Updated frame.
+local set_slot(f: PatSearchFrame, is_rhs: bool, slot: int, val: MatchedPat) -> PatSearchFrame {
+  if is_rhs { f with { r_slots = mp_set(f.r_slots, slot, val) } } else {
+    f with { l_slots = mp_set(f.l_slots, slot, val) }
+  }
+}
+
+/// Returns `[0, 1, ..., n - 1]`.
+///
+/// ## Params
+/// - [n]: length.
+///
+/// ## Returns
+/// Identity child order.
+local iota(n: int) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+  }.out
+}
+
+/// Returns the child orders under which raw node [raw] matches the head of pattern node [p].
+///
+/// ## Params
+/// - [p]: non-variable pattern node.
+/// - [raw]: raw candidate node.
+///
+/// ## Returns
+/// Zero, one, or (for a binary `AcMulti`) two child orders.
+local head_orders(p: EPatNode, raw: ENode) -> [[int]] {
+  same_op = p.op == raw.op;
+  same_len = p.children.len == raw.children.len;
+  if p.tag == 2 && raw.tag == 1 && p.i_val == raw.i_val { [[]] } else if p.tag == 3
+    && raw.tag == 2
+    && rat_eq(p.r_val, raw.r_val) { [[]] } else if (p.tag == 4 && raw.tag == 3 || p.tag == 5 && raw.tag == 4)
+    && p.i_val == raw.i_val { [[]] } else if p.tag == 6 && raw.tag == 5 && p.b_val == raw.b_val {
+    [[]]
+  } else if p.tag == 7 && raw.tag == 7 && same_op { [[0]] } else if p.tag == 8 && raw.tag == 8 && same_op {
+    [[0, 1]]
+  } else if p.tag == 10 && raw.tag == 10 { [[0, 1, 2]] } else if p.tag == 11
+    && raw.tag == 11
+    && same_op
+    && same_len { [iota(p.children.len)] } else if p.tag == 9 && raw.tag == 9 && same_op && same_len {
+    if p.children.len == 2 { [[0, 1], [1, 0]] } else { [iota(p.children.len)] }
+  } else { [] }
+}
+
+/// Lists raw nodes below [limit] in [seed]'s component whose head matches [pnode].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [pnode]: non-variable pattern node.
+/// - [seed]: raw node whose component is scanned.
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Candidates in component order (both orders of a binary `AcMulti`).
+local find_matching_candidates(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  pnode: EPatNode,
+  seed: int,
+  limit: int,
+) -> [PatCand] {
+  nodes = pti_component_nodes_below(lca, seed, limit);
+  loop i {
+    initial .out: [PatCand] = [];
+    while i < nodes.len;
+    nid = get_int(nodes, i, 0);
+    (raw, err) = eg_raw_node(eg, nid);
+    orders: [[int]] = if eg_err_is_ok(err) then head_orders(pnode, raw) else [];
+    // Emit one candidate per admissible child order.
+    out' = loop k {
+      initial .o = out;
+      while k < orders.len;
+      o' = o.push(PatCand(nid:, order: orders[k] else #outOfBounds -> []));
+    }.o;
+  }.out
+}
+
+/// Applies candidate [cand] to slot [slot]: allocates child slots and queues their work items.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [f]: frame.
+/// - [is_rhs]: right-hand side flag.
+/// - [slot]: slot being matched.
+/// - [pnode]: pattern node being matched.
+/// - [cand]: candidate raw node.
+/// - [order]: raw child index per pattern child.
+///
+/// ## Returns
+/// Updated frame.
+local apply_pat_candidate(
+  eg: EGraph,
+  f: PatSearchFrame,
+  is_rhs: bool,
+  slot: int,
+  pnode: EPatNode,
+  cand: int,
+  order: [int],
+) -> PatSearchFrame {
+  raw_children = raw_child_reps(eg, cand);
+  base = if is_rhs then f.r_slots.len else f.l_slots.len;
+  // Child `j` lands in slot `base + j`, in pattern-child order.
+  res = loop j {
+    initial .work = f.work;
+    initial .links: [int] = [];
+    initial .slots_n = 0;
+    while j < order.len;
+    raw_idx = get_int(order, j, 0);
+    work' = work
+      .push(if is_rhs then 1 else 0)
+      .push(base + j)
+      .push(get_int(pnode.children, j, 0))
+      .push(get_int(raw_children, raw_idx, 0));
+    links' = links.push(raw_idx);
+    slots_n' = slots_n + 1;
+  };
+  grown = if is_rhs { f with { r_slots = pad_slots(f.r_slots, res.slots_n) } } else {
+    f with { l_slots = pad_slots(f.l_slots, res.slots_n) }
+  };
+  mp = matched_pat_empty() with {
+    set = true,
+    node = cand,
+    child_raw = res.links,
+    child_slot = slot_range(base, res.slots_n),
+  };
+  set_slot(grown with { work = res.work }, is_rhs, slot, mp)
+}
+
+/// Appends [n] empty slots to [xs].
+///
+/// ## Params
+/// - [xs]: slot array.
+/// - [n]: number of slots to add.
+///
+/// ## Returns
+/// Extended slot array.
+local pad_slots(xs: [MatchedPat], n: int) -> [MatchedPat] {
+  loop i {
+    initial .acc = xs;
+    while i < n;
+    acc' = acc.push(matched_pat_empty());
+  }.acc
+}
+
+/// Returns `[base, base + 1, ..., base + n - 1]`.
+///
+/// ## Params
+/// - [base]: first slot.
+/// - [n]: count.
+///
+/// ## Returns
+/// Consecutive slot indices.
+local slot_range(base: int, n: int) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(base + i);
+  }.out
+}

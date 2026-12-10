@@ -1,0 +1,310 @@
+//! Derive expected proof witness subjects, issue canonical `ZedProofArtifact` bundles, and replay-verify.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/bundle.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest, digest_cmp, digest_eq};
+
+import intern.interner.{StringInterner};
+
+import verify.cert.{LinearWitness};
+
+import verify.cert_codec.{decode_linear_witness};
+
+import verify.cert_codec_enc.{encode_linear_witness};
+
+import verify.cost_cert.{cost_digest, cost_encode};
+
+import verify.cost_cert.types.{CostCert};
+
+import verify.fptaylor.{certify_fptaylor, decode_fptaylor_cert, encode_fptaylor_cert};
+
+import verify.fptaylor.model.{ErrorBudget, FpTaylorDag};
+
+import verify.farkas.{verify_farkas};
+
+import verify.proof_kernel.{kernel_law_context_new};
+
+import verify.proof_kernel.context.{LawContext};
+
+import verify.proof_replay.{
+  replay_build_artifact,
+  replay_cache_key,
+  replay_new_context,
+  replay_proof_kernel_version,
+  replay_verify_only,
+  replay_witness_block,
+};
+
+import verify.proof_replay.context.{
+  ProofKernelReplayInput,
+  ReplayContext,
+  TraceOrderReplayInput,
+  replay_context_with_cost_cert_input,
+  replay_context_with_expected_subject,
+  replay_context_with_fptaylor_dag,
+  replay_context_with_proof_kernel_input,
+  replay_context_with_trace_order_input,
+};
+
+import verify.proof_replay.types.{ProofCacheKey, WitnessBlock, WitnessKind, ZedProofArtifact};
+
+import verify.trace_order.{trace_order_encode_cert};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zedc.abi_and_proof.goals.{Goal, goal_witness_bytes};
+
+import zir.ir.{ZirModule};
+
+/// Discriminated proof verification subject stored inside [Subjects].
+///
+/// Mirrors `bundle::Subject`.
+///
+/// ## Variants
+/// - `#subjTrace`: Whole-module DDG trace-order certificate.
+/// - `#subjContract(Goal)`: Sealed proof-kernel contract goal.
+/// - `#subjLinear(LinearWitness)`: Farkas/Chvatal linear contradiction witness.
+/// - `#subjNumeric(FpTaylorDag, ErrorBudget)`: Symbolic Taylor numeric error bound.
+/// - `#subjCost(CostCert)`: Symbolic cost/depth/memory certificate.
+type ProofSubject = #subjTrace
+  | #subjContract(Goal)
+  | #subjLinear(LinearWitness)
+  | #subjNumeric(FpTaylorDag, ErrorBudget)
+  | #subjCost(CostCert);
+
+/// Single `(digest, subject)` binding maintained in ascending [Digest] order.
+///
+/// ## Fields
+/// - [id]: Canonical subject digest.
+/// - [subject]: Associated [ProofSubject].
+struct SubjectEntry { id: Digest, subject: ProofSubject }
+
+/// Ordered map of proof subjects keyed by canonical BLAKE3 [Digest].
+///
+/// Mirrors `bundle::Subjects(BTreeMap<Digest, Subject>)`.
+///
+/// ## Fields
+/// - [entries]: Sorted unique [SubjectEntry] rows in ascending `digest_cmp` order.
+struct Subjects { entries: [SubjectEntry] }
+
+/// Constructs the canonical [ProofCacheKey] for subject [id].
+///
+/// Mirrors `bundle::key`.
+///
+/// ## Params
+/// - [id]: Subject BLAKE3 digest.
+///
+/// ## Returns
+/// Canonical [ProofCacheKey].
+proof_cache_key_for(id: Digest) -> ProofCacheKey {
+  replay_cache_key(id, replay_proof_kernel_version(), [], [])
+}
+
+/// Creates an empty [Subjects] table.
+///
+/// ## Returns
+/// Empty [Subjects].
+subjects_new() -> Subjects = Subjects(entries: []);
+
+/// Inserts `(id, subject)` into [s] keeping `entries` sorted and deduplicated by [Digest].
+///
+/// ## Params
+/// - [s]: Existing subject table.
+/// - [id]: Subject digest key.
+/// - [subject]: Subject payload.
+///
+/// ## Returns
+/// Updated [Subjects].
+subjects_insert(s: Subjects, id: Digest, subject: ProofSubject) -> Subjects {
+  st = loop i {
+    initial .out: [SubjectEntry] = [];
+    initial .inserted = false;
+    while i < s.entries.len;
+    (out', inserted') = match s.entries[i] {
+      #outOfBounds -> (out, inserted),
+      e -> {
+        cmp = digest_cmp(e.id, id);
+        if cmp < 0 { (out.push(e), inserted) } else if cmp == 0 {
+          (out.push(SubjectEntry(id:, subject:)), true)
+        } else if !inserted { (out.push(SubjectEntry(id:, subject:)).push(e), true) } else {
+          (out.push(e), inserted)
+        }
+      },
+    };
+  };
+  final_entries = if st.inserted then st.out else st.out.push(SubjectEntry(id:, subject:));
+  Subjects(entries: final_entries)
+}
+
+/// Binary-searches [witnesses] by ascending `witness_digest`.
+local find_witness_by_digest(witnesses: [WitnessBlock], target: Digest) -> WitnessBlock | #none {
+  lo_hi = loop {
+    initial lo = 0;
+    initial hi = witnesses.len;
+    initial .hit = -1;
+    while lo < hi && hit < 0;
+    mid = lo + (hi - lo) div 2;
+    cmp = match witnesses[mid] { #outOfBounds -> 1, w -> digest_cmp(w.witness_digest, target) };
+    if cmp < 0 {
+      lo' = mid + 1;
+    } else if cmp > 0 {
+      hi' = mid;
+    } else {
+      hit' = mid;
+    };
+  }.hit;
+  if lo_hi < 0 then #none else witnesses[lo_hi] else #outOfBounds -> #none
+}
+
+/// Issues a canonical [ZedProofArtifact] covering every subject in [s].
+///
+/// Mirrors `Subjects::issue`.
+///
+/// ## Params
+/// - [s]: Collected proof subjects.
+/// - [trace_cert]: Optional module [TraceOrderCert] required when `#subjTrace` is present.
+///
+/// ## Returns
+/// `#ok(ZedProofArtifact)` or `#err(reason)`.
+subjects_issue(s: Subjects, trace_cert: TraceOrderCert | #none) -> #ok(ZedProofArtifact) | #err(Utf8String) {
+  laws = kernel_law_context_new();
+  st = loop i {
+    initial .entries: [(Digest, ProofCacheKey, WitnessBlock)] = [];
+    initial .err: Utf8String | #none = #none;
+    while i < s.entries.len && match err { #none -> true, _ -> false };
+    (entries', err') = match s.entries[i] {
+      #outOfBounds -> (entries, err),
+      e -> {
+        built: #ok((WitnessKind, [int])) | #err(Utf8String) = match e.subject {
+          #subjTrace -> match trace_cert {
+            #none -> #err("missing trace certificate"),
+            tc -> #ok((#traceOrderCert, trace_order_encode_cert(tc))),
+          },
+          #subjContract(g) -> match goal_witness_bytes(g, laws) {
+            #err(msg) -> #err(msg),
+            #ok(bs) -> #ok((#proofKernel, bs)),
+          },
+          #subjLinear(w) -> #ok((#linearCert, encode_linear_witness(w))),
+          #subjCost(c) -> #ok((#costCert, cost_encode(c))),
+          #subjNumeric(d, b) -> match certify_fptaylor(d, b) {
+            #err(_) -> #err("fptaylor certification failed"),
+            #ok(cert) -> #ok((#fpTaylorCert, encode_fptaylor_cert(cert))),
+          },
+        };
+        match built {
+          #err(msg) -> (entries, msg),
+          #ok(pair) -> {
+            (kind, payload) = pair;
+            wb = replay_witness_block(kind, payload);
+            (entries.push((e.id, proof_cache_key_for(e.id), wb)), err)
+          },
+        }
+      },
+    };
+  };
+  match st.err {
+    #none -> match replay_build_artifact(replay_proof_kernel_version(), st.entries) {
+      #ok(art) -> #ok(art),
+      #err(_) -> #err("failed to build proof artifact"),
+    },
+    msg -> #err(msg),
+  }
+}
+
+/// Checks whether two [WitnessKind] tags match.
+local witness_kind_eq(a: WitnessKind, b: WitnessKind) -> bool = match a {
+  #proofKernel -> b is #proofKernel,
+  #linearCert -> b is #linearCert,
+  #bilinearCert -> b is #bilinearCert,
+  #fpTaylorCert -> b is #fpTaylorCert,
+  #costCert -> b is #costCert,
+  #traceOrderCert -> b is #traceOrderCert,
+  #terminationCert -> b is #terminationCert,
+  #combinedOptCert -> b is #combinedOptCert,
+};
+
+/// Registers one verified subject into replay context [ctx1] and returns its expected [WitnessKind].
+local register_replay_subject(
+  ctx1: ReplayContext,
+  id: Digest,
+  subject: ProofSubject,
+  wb: WitnessBlock,
+  module: ZirModule,
+  it: StringInterner,
+  laws: LawContext,
+) -> #ok((ReplayContext, WitnessKind)) | #err(Utf8String) = match subject {
+  #subjTrace -> #ok(
+    (
+      replay_context_with_trace_order_input(ctx1, id, TraceOrderReplayInput(module:, interner: it)),
+      #traceOrderCert,
+    ),
+  ),
+  #subjContract(g) -> {
+    inp = ProofKernelReplayInput(ctx: laws, goal: g.proposition);
+    #ok((replay_context_with_proof_kernel_input(ctx1, id, inp), #proofKernel))
+  },
+  #subjLinear(_expected) -> match decode_linear_witness(wb.payload) {
+    #err(_) -> #err("linear witness decode failed"),
+    #ok(dec) -> match verify_farkas(dec.problem, dec.cert) {
+      #err(_) -> #err("linear certificate verification failed"),
+      #ok(_) -> #ok((ctx1, #linearCert)),
+    },
+  },
+  #subjCost(c) -> #ok((replay_context_with_cost_cert_input(ctx1, id, cost_digest(c)), #costCert)),
+  #subjNumeric(d, _budget) -> match decode_fptaylor_cert(wb.payload) {
+    #err(_) -> #err("numeric certificate decode failed"),
+    #ok(_cert) -> #ok((replay_context_with_fptaylor_dag(ctx1, id, d), #fpTaylorCert)),
+  },
+};
+
+/// Replays and independently verifies [bundle] against every subject in [s].
+///
+/// Mirrors `Subjects::replay`.
+///
+/// ## Params
+/// - [s]: Expected proof subjects.
+/// - [module]: Target residual [ZirModule].
+/// - [it]: Symbol interner matching [module].
+/// - [bundle]: Candidate [ZedProofArtifact] to replay.
+///
+/// ## Returns
+/// `#ok` when all witnesses replay cleanly, else `#err(reason)`.
+subjects_replay(s: Subjects, module: ZirModule, it: StringInterner, bundle: ZedProofArtifact) -> #ok
+  | #err(Utf8String) {
+  if bundle.subjects.len != s.entries.len { #err("proof subject count mismatch") } else {
+    laws = kernel_law_context_new();
+    st = loop i {
+      initial .ctx = replay_new_context();
+      initial .err: Utf8String | #none = #none;
+      while i < s.entries.len && match err { #none -> true, _ -> false };
+      (ctx', err') = match s.entries[i] {
+        #outOfBounds -> (ctx, err),
+        e -> match bundle.subjects[i] {
+          #outOfBounds -> (ctx, "proof subject count mismatch"),
+          binding -> if !digest_eq(binding.subject_digest, e.id) { (ctx, "wrong proof subject") } else {
+            ctx1 = replay_context_with_expected_subject(ctx, e.id);
+            match find_witness_by_digest(bundle.witnesses, binding.witness_digest) {
+              #none -> (ctx, "missing proof witness"),
+              wb -> match register_replay_subject(ctx1, e.id, e.subject, wb, module, it, laws) {
+                #err(msg) -> (ctx, msg),
+                #ok(pair) -> {
+                  (ctx2, exp_kind) = pair;
+                  if !witness_kind_eq(wb.kind, exp_kind) { (ctx, "wrong certificate kind") } else {
+                    (ctx2, err)
+                  }
+                },
+              },
+            }
+          },
+        },
+      };
+    };
+    match st.err {
+      #none -> match replay_verify_only(bundle, st.ctx) {
+        #ok(_) -> #ok,
+        #err(_) -> #err("cold-cache proof replay failed"),
+      },
+      msg -> #err(msg),
+    }
+  }
+}

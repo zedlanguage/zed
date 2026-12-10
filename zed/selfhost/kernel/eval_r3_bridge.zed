@@ -1,0 +1,401 @@
+//! Session-level bridge connecting `EvalSession` to Half 1's pure-Zed collection, sequence, scan, and
+//! relational-join primitives (`zed/selfhost/kernel/eval_r3_bridge.zed`).
+//!
+//! Pre-materializes lazy non-`PMap`/`PVec`/`PBytes` family arguments, normalizes lazy keys, dispatches
+//! `O(log n)` `Range` `SeqSliceByKey` via `kernel.family_range_slice`, and threads full closure evaluation
+//! via `apply_closure_with_fuel` while keeping `CollStore` and `FamilyArena` synchronized 1-to-1.
+
+import kernel.coll_prims.{eval_codec_apply, eval_coll_prim};
+
+import kernel.coll_store.{CollRes, CollStore, coll_store_pbytes_root, coll_store_pvec_root};
+
+import kernel.error.{OptVal, ValRes, opt_val_none, opt_val_some};
+
+import kernel.eval_frames.{break_to_outcome};
+
+import kernel.eval_fuel.{apply_closure_with_fuel};
+
+import kernel.eval_hooks.{
+  EvalBreakOutcomeRes,
+  EvalBreakValRes,
+  EvalHooks,
+  EvalOutcomeRes,
+  call_materialize_family_id,
+};
+
+import kernel.eval_state.{EvalSession, session_with_va};
+
+import kernel.eval_types.{EvalBreak};
+
+import kernel.family.{family_get, family_is_unbounded, family_sync_store};
+
+import kernel.family_mat.{materialize_value, normalize_key_if_lazy};
+
+import kernel.family_range_slice.{as_range_val, slice_range_by_key};
+
+import kernel.join_diff.{eval_join_diff};
+
+import kernel.join_nway_prims.{eval_join_nway};
+
+import kernel.join_prims.{eval_join3_with};
+
+import kernel.scan_prims.{check_scan_arg_atoms, eval_prefix_scan_elems, expect_i64, scan_cfg_decode};
+
+import kernel.seq_prims.{
+  eval_seq_concat,
+  eval_seq_make,
+  eval_seq_ordered_values,
+  eval_seq_range_summary,
+  eval_seq_slice,
+  extract_ordered_elems,
+};
+
+import kernel.seq_slice_key.{
+  SLICE_KEY_FLAG_DESC,
+  SLICE_KEY_FLAG_HAS_KEY_FN,
+  SLICE_KEY_FLAG_INCLUSIVE_HI,
+  SLICE_KEY_FLAG_RANGE_ARG,
+  eval_seq_slice_by_key_with,
+  parse_key_slice_args,
+};
+
+import kernel.seq_sort_prims.{eval_seq_chunk_by_with, eval_seq_sort_with};
+
+import kernel.term_prim.{Prim, prim_is_coll_prim};
+
+import kernel.value.{merge_failure_atoms};
+
+import kernel.value_types.{ValArena, ValId, val_family_raw, val_get, val_is_atom};
+
+/// Materializes [val] into a concrete `Value::Family` when it is a non-`PMap`/`PVec`/`PBytes` lazy family.
+local materialize_lazy_non_coll(
+  s: EvalSession,
+  h: EvalHooks,
+  val: ValId,
+  op_name: Utf8String,
+) -> EvalBreakValRes = match val_get(s.store.vals, val) {
+  #lazy(fid) -> {
+    nd = family_get(s.families, fid);
+    is_coll = coll_store_pvec_root(s.store, fid).valid
+      || coll_store_pbytes_root(s.store, fid).valid
+      || nd.valid && match nd.node { #pmap(_) -> true, #range(_) -> true, _ -> false };
+    if is_coll { #ok(s, val) } else if family_is_unbounded(s.families, fid) {
+      #brk(s, #err(#unboundedFamily(op_name)))
+    } else {
+      match call_materialize_family_id(s, h, fid) {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, entries) -> {
+          (va2, fv) = val_family_raw(s1.store.vals, entries);
+          #ok(session_with_va(s1, va2), fv)
+        },
+      }
+    }
+  },
+  _ -> #ok(s, val),
+};
+
+/// Materializes every lazy non-collection argument in [args].
+local prepare_lazy_args(s: EvalSession, h: EvalHooks, args: [ValId], op_name: Utf8String) -> #ok(
+  s: EvalSession,
+  args: [ValId],
+)
+  | #brk(s: EvalSession, brk: EvalBreak) {
+  st = loop i {
+    initial .cs = s;
+    initial .out: [ValId] = [];
+    initial .has_brk = false;
+    initial .brk_v: EvalBreak = #err(#outOfFuel);
+    while i < args.len && !has_brk;
+    a = args[i] else #outOfBounds -> ValId(raw: 0);
+    match materialize_lazy_non_coll(cs, h, a, op_name) {
+      #brk(s1, b) -> {
+        cs' = s1;
+        has_brk' = true;
+        brk_v' = b;
+      },
+      #ok(s1, a1) -> {
+        cs' = s1;
+        out' = out.push(a1);
+      },
+    };
+  };
+  if st.has_brk then #brk(st.cs, st.brk_v) else #ok(st.cs, st.out)
+}
+
+/// Normalizes key arguments for `MapGet`/`MapSet`/`MapRemove`/`SetInsert`/`SetRemove`/`MapMake`/`SetMake`.
+local normalize_coll_keys(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> #ok(
+  s: EvalSession,
+  args: [ValId],
+)
+  | #brk(s: EvalSession, brk: EvalBreak) = match prim {
+  #mapGet -> if args.len == 2 {
+    match normalize_key_if_lazy(s, h, args[1] else #outOfBounds -> ValId(raw: 0)) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, k1) -> #ok(s1, [args[0] else #outOfBounds -> ValId(raw: 0), k1]),
+    }
+  } else { #ok(s, args) },
+  #mapSet -> if args.len == 3 {
+    match normalize_key_if_lazy(s, h, args[1] else #outOfBounds -> ValId(raw: 0)) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, k1) -> #ok(
+        s1,
+        [args[0] else #outOfBounds -> ValId(raw: 0), k1, args[2] else #outOfBounds -> ValId(raw: 0)],
+      ),
+    }
+  } else { #ok(s, args) },
+  #mapRemove -> if args.len == 2 {
+    match normalize_key_if_lazy(s, h, args[1] else #outOfBounds -> ValId(raw: 0)) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, k1) -> #ok(s1, [args[0] else #outOfBounds -> ValId(raw: 0), k1]),
+    }
+  } else { #ok(s, args) },
+  #setInsert -> if args.len == 2 {
+    match normalize_key_if_lazy(s, h, args[1] else #outOfBounds -> ValId(raw: 0)) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, k1) -> #ok(s1, [args[0] else #outOfBounds -> ValId(raw: 0), k1]),
+    }
+  } else { #ok(s, args) },
+  #setRemove -> if args.len == 2 {
+    match normalize_key_if_lazy(s, h, args[1] else #outOfBounds -> ValId(raw: 0)) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, k1) -> #ok(s1, [args[0] else #outOfBounds -> ValId(raw: 0), k1]),
+    }
+  } else { #ok(s, args) },
+  _ -> #ok(s, args),
+};
+
+/// Invokes a 1-or-2-argument closure `(key, elem)` from a `CollStore` callback (`key_cb`).
+local make_key_cb(s_base: EvalSession, h: EvalHooks) -> (CollStore, ValId, ValId, ValId) -> CollRes = (
+  st: CollStore,
+  kf: ValId,
+  k: ValId,
+  v: ValId,
+) -> {
+  s0 = s_base with { store = st, families = family_sync_store(s_base.families, st) };
+  two_arg = match val_get(st.vals, kf) { #closure(c) -> c.params.len == 2, _ -> false };
+  call_args = if two_arg then [k, v] else [v];
+  match apply_closure_with_fuel(s0, h, kf, call_args) {
+    #err(e) -> #err(e),
+    #ok(_, #undefinedDep(_, _)) -> #err(#notYetRunnable("fix")),
+    #ok(s1, #value(rv)) -> match normalize_key_if_lazy(s1, h, rv) {
+      #brk(_, #err(e)) -> #err(e),
+      #brk(s2, #genAtom(a)) -> #ok(s2.store, a),
+      #brk(_, #undefinedDep(_, _)) -> #err(#notYetRunnable("fix")),
+      #ok(s2, nk) -> #ok(s2.store, nk),
+    },
+  }
+};
+
+/// Invokes an arbitrary closure `fn_val(call_args...)` from a `CollStore` callback (`call_cb`).
+local make_call_cb(s_base: EvalSession, h: EvalHooks) -> (CollStore, ValId, [ValId]) -> CollRes = (
+  st: CollStore,
+  fn_v: ValId,
+  call_args: [ValId],
+) -> {
+  s0 = s_base with { store = st, families = family_sync_store(s_base.families, st) };
+  match apply_closure_with_fuel(s0, h, fn_v, call_args) {
+    #err(e) -> #err(e),
+    #ok(_, #undefinedDep(_, _)) -> #err(#notYetRunnable("fix")),
+    #ok(s1, #value(rv)) -> #ok(s1.store, rv),
+  }
+};
+
+/// Invokes a binary step closure `(acc, elem)` from a `ValArena` callback (`step_cb`).
+local make_step_cb(s_base: EvalSession, h: EvalHooks) -> (ValArena, ValId, ValId, ValId) -> ValRes = (
+  va: ValArena,
+  step_fn: ValId,
+  a: ValId,
+  b: ValId,
+) -> {
+  s0 = session_with_va(s_base, va);
+  match apply_closure_with_fuel(s0, h, step_fn, [a, b]) {
+    #err(e) -> #err(e),
+    #ok(_, #undefinedDep(_, _)) -> #err(#notYetRunnable("fix")),
+    #ok(s1, #value(rv)) -> #ok(s1.store.vals, rv),
+  }
+};
+
+/// Converts a `CollRes` back into an `EvalBreakOutcomeRes`, syncing `FamilyArena` with `CollStore`.
+local finish_coll_res(s: EvalSession, res: CollRes) -> EvalBreakOutcomeRes = match res {
+  #err(e) -> #brk(s, #err(e)),
+  #ok(st1, v) -> #ok(s with { store = st1, families = family_sync_store(s.families, st1) }, #value(v)),
+};
+
+/// Handles `Prim::SeqSliceByKey`, taking the `O(log n)` range fast path when `coll` is a `Range`.
+local eval_r3_slice_by_key(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len
+  < 3
+  || args.len > 5 { #brk(s, #err(#typeMismatch(#seqSliceByKey))) } else {
+  coll = args[0] else #outOfBounds -> ValId(raw: 0);
+  fv = args[1] else #outOfBounds -> ValId(raw: 0);
+  rng_opt = as_range_val(s, coll);
+  if rng_opt.valid {
+    rest = args.slice(2, args.len);
+    match expect_i64(s.store.vals, fv, #seqSliceByKey) {
+      #err(e) -> #brk(s, #err(e)),
+      #ok(flags) -> {
+        found_a = loop i {
+          initial .fs: [ValId] = [];
+          while i < rest.len;
+          v = rest[i] else #outOfBounds -> ValId(raw: 0);
+          if val_is_atom(s.store.vals, v) {
+            fs' = fs.push(v);
+          };
+        }.fs;
+        if found_a.len > 0 {
+          (va1, av) = merge_failure_atoms(s.store.vals, found_a, s.atoms);
+          #ok(session_with_va(s, va1), #value(av))
+        } else {
+          has_kf = bitAnd(flags, SLICE_KEY_FLAG_HAS_KEY_FN) != 0;
+          is_rng = bitAnd(flags, SLICE_KEY_FLAG_RANGE_ARG) != 0;
+          inc_hi = bitAnd(flags, SLICE_KEY_FLAG_INCLUSIVE_HI) != 0;
+          is_desc = bitAnd(flags, SLICE_KEY_FLAG_DESC) != 0;
+          match parse_key_slice_args(s.store.vals, rest, has_kf, is_rng, inc_hi, is_desc, #seqSliceByKey) {
+            #err(e) -> #brk(s, #err(e)),
+            #ok(va1, bounds, kf_opt) -> slice_range_by_key(
+              session_with_va(s, va1),
+              h,
+              rng_opt.range,
+              bounds,
+              kf_opt,
+            ),
+          }
+        }
+      },
+    }
+  } else {
+    match prepare_lazy_args(s, h, args, "sliceByKey") {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, args1) -> finish_coll_res(
+        s1,
+        eval_seq_slice_by_key_with(s1.store, args1, s1.atoms, s1.interner, make_key_cb(s1, h)),
+      ),
+    }
+  }
+};
+
+/// Handles `Prim::PrefixScan` bridging `EvalSession` closures to `eval_prefix_scan_elems`.
+local eval_r3_prefix_scan(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len
+  != 3
+  && args.len != 4 { #brk(s, #err(#typeMismatch(#prefixScan))) } else {
+  match prepare_lazy_args(s, h, args, "prefixScan") {
+    #brk(s1, b) -> #brk(s1, b),
+    #ok(s1, args1) -> {
+      coll = args1[0] else #outOfBounds -> ValId(raw: 0);
+      fv = args1[1] else #outOfBounds -> ValId(raw: 0);
+      step_fn = args1[2] else #outOfBounds -> ValId(raw: 0);
+      init_opt = if args1.len == 4 { opt_val_some(args1[3] else #outOfBounds -> ValId(raw: 0)) } else {
+        opt_val_none()
+      };
+      match expect_i64(s1.store.vals, fv, #prefixScan) {
+        #err(e) -> #brk(s1, #err(e)),
+        #ok(flags) -> {
+          cfg = scan_cfg_decode(flags);
+          (va_a, atom_opt) = check_scan_arg_atoms(
+            s1.store.vals,
+            coll,
+            step_fn,
+            init_opt,
+            cfg.allow_atom_acc,
+            s1.atoms,
+          );
+          s2 = session_with_va(s1, va_a);
+          if atom_opt.valid { #ok(s2, #value(atom_opt.val)) } else {
+            match extract_ordered_elems(s2.store, #prefixScan, "prefixScan", coll, s2.interner) {
+              #err(e) -> #brk(s2, #err(e)),
+              #ok(va3, elems) -> {
+                s3 = session_with_va(s2, va3);
+                finish_coll_res(
+                  s3,
+                  eval_prefix_scan_elems(
+                    s3.store,
+                    elems,
+                    flags,
+                    step_fn,
+                    init_opt,
+                    s3.atoms,
+                    make_step_cb(s3, h),
+                  ),
+                )
+              },
+            }
+          }
+        },
+      }
+    },
+  }
+};
+
+/// Dispatches all `is_coll_prim()` and `is_r3_prim()` primitives for `EvalSession` (`eval_prim_coll_r3`).
+eval_prim_coll_r3(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalOutcomeRes {
+  res: EvalBreakOutcomeRes = if match prim { #codecApply -> true, _ -> false } {
+    if args.len != 3 || !s.codec_enabled { #brk(s, #err(#typeMismatch(#codecApply))) } else {
+      match materialize_value(s, h, args[2] else #outOfBounds -> ValId(raw: 0)) {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, mv) -> finish_coll_res(
+          s1,
+          eval_codec_apply(
+            s1.store,
+            [args[0] else #outOfBounds -> ValId(raw: 0), args[1] else #outOfBounds -> ValId(raw: 0), mv],
+            s1.atoms,
+            s1.codec_eval,
+          ),
+        ),
+      }
+    }
+  } else if prim_is_coll_prim(prim) {
+    match normalize_coll_keys(s, h, prim, args) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, args1) -> match prepare_lazy_args(s1, h, args1, "collection") {
+        #brk(s2, b) -> #brk(s2, b),
+        #ok(s2, args2) -> finish_coll_res(s2, eval_coll_prim(s2.store, prim, args2, s2.atoms, s2.interner)),
+      },
+    }
+  } else {
+    match prim {
+      #seqMake -> finish_coll_res(s, eval_seq_make(s.store, args)),
+      #seqConcat -> finish_coll_res(s, eval_seq_concat(s.store, args, s.atoms)),
+      #seqSlice -> match prepare_lazy_args(s, h, args, "seqSlice") {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, a1) -> finish_coll_res(s1, eval_seq_slice(s1.store, a1, s1.atoms, s1.interner)),
+      },
+      #seqSliceByKey -> eval_r3_slice_by_key(s, h, args),
+      #seqSort -> match prepare_lazy_args(s, h, args, "sort") {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, a1) -> finish_coll_res(s1, eval_seq_sort_with(s1.store, a1, s1.interner, make_key_cb(s1, h))),
+      },
+      #seqChunkBy -> match prepare_lazy_args(s, h, args, "chunkBy") {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, a1) -> finish_coll_res(
+          s1,
+          eval_seq_chunk_by_with(s1.store, a1, s1.atoms, s1.interner, make_key_cb(s1, h)),
+        ),
+      },
+      #seqRangeSummary -> match prepare_lazy_args(s, h, args, "rangeSummary") {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, a1) -> finish_coll_res(s1, eval_seq_range_summary(s1.store, a1, s1.atoms, s1.interner)),
+      },
+      #seqOrderedValues -> match prepare_lazy_args(s, h, args, "orderedValues") {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, a1) -> finish_coll_res(s1, eval_seq_ordered_values(s1.store, a1, s1.interner)),
+      },
+      #prefixScan -> eval_r3_prefix_scan(s, h, args),
+      #join3 -> match prepare_lazy_args(s, h, args, "join") {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, a1) -> finish_coll_res(
+          s1,
+          eval_join3_with(s1.store, a1, s1.atoms, s1.interner, make_call_cb(s1, h)),
+        ),
+      },
+      #joinDiff -> match prepare_lazy_args(s, h, args, "joinDiff") {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, a1) -> finish_coll_res(s1, eval_join_diff(s1.store, a1, s1.atoms, s1.interner)),
+      },
+      #joinNWay -> match prepare_lazy_args(s, h, args, "joinNWay") {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, a1) -> finish_coll_res(s1, eval_join_nway(s1.store, a1, s1.atoms, s1.interner)),
+      },
+      _ -> #brk(s, #err(#typeMismatch(prim))),
+    }
+  };
+  break_to_outcome(res)
+}

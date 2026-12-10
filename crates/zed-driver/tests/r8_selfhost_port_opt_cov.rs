@@ -1,0 +1,75 @@
+//! Native Cranelift JIT execution of all 5 ported pure-Zed coverage suites
+//! (`r3_cov_opt_tests.zed` .. `r3_cov_opt5_tests.zed`), verifying every assertion bit and
+//! `live_objects() == 0`.
+
+#![forbid(unsafe_code)]
+
+#[expect(dead_code, reason = "shared test helper module")]
+#[path = "r8_selfhost_port_opt/corpus.rs"]
+mod corpus;
+#[expect(dead_code, reason = "shared test helper module")]
+#[path = "r8_selfhost_port_opt/helpers.rs"]
+mod helpers;
+
+use corpus::{Oracle, wrap_glue};
+use helpers::TestRes;
+
+#[test]
+fn ported_r3_cov_opt_suites_1_through_5_all_pass_under_jit() -> TestRes {
+    let glue = wrap_glue(
+        "import opt.r3_cov_opt2_tests.{run_r3_cov_opt2_tests};\n\
+         import opt.r3_cov_opt3_tests.{run_r3_cov_opt3_tests};\n\
+         import opt.r3_cov_opt4_tests.{run_r3_cov_opt4_tests};\n\
+         import opt.r3_cov_opt5_tests.{run_r3_cov_opt5_tests};\n\
+         import opt.r3_cov_opt_tests.{run_r3_cov_opt_tests};\n",
+        r#"
+/// Runs ported `r3_cov_opt_tests.zed` (6 checks, expected mask 63).
+cov_suite_1() -> int = run_r3_cov_opt_tests();
+
+/// Runs ported `r3_cov_opt2_tests.zed` (6 checks, expected mask 63).
+cov_suite_2() -> int = run_r3_cov_opt2_tests();
+
+/// Runs ported `r3_cov_opt3_tests.zed` (5 checks, expected mask 31).
+cov_suite_3() -> int = run_r3_cov_opt3_tests();
+
+/// Runs ported `r3_cov_opt4_tests.zed` (19 checks incl. forged interval guard, expected mask 524287).
+cov_suite_4() -> int = run_r3_cov_opt4_tests();
+
+/// Runs ported `r3_cov_opt5_tests.zed` (13 checks, expected mask 8191).
+cov_suite_5() -> int = run_r3_cov_opt5_tests();
+"#,
+    );
+    let oracle = Oracle::compile(
+        "r3_cov_opt_all",
+        &glue,
+        &[
+            "cov_suite_1",
+            "cov_suite_2",
+            "cov_suite_3",
+            "cov_suite_4",
+            "cov_suite_5",
+        ],
+    )?;
+    assert_eq!(oracle.call_int("cov_suite_1", &[])?, 63, "r3_cov_opt_tests");
+    assert_eq!(
+        oracle.call_int("cov_suite_2", &[])?,
+        63,
+        "r3_cov_opt2_tests"
+    );
+    assert_eq!(
+        oracle.call_int("cov_suite_3", &[])?,
+        31,
+        "r3_cov_opt3_tests"
+    );
+    assert_eq!(
+        oracle.call_int("cov_suite_4", &[])?,
+        524_287,
+        "r3_cov_opt4_tests"
+    );
+    assert_eq!(
+        oracle.call_int("cov_suite_5", &[])?,
+        8_191,
+        "r3_cov_opt5_tests"
+    );
+    Ok(())
+}

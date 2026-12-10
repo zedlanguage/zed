@@ -1,0 +1,461 @@
+//! Hard security/capability feasibility pre-check and exact min-cut RPC partition solver.
+//!
+//! Mirrors: crates/zed-opt/src/rpc_cut/solver.rs (`check_hard_constraint_feasibility`, `build_cut_plan`, and
+//! `solve_rpc_cut`) in pure `SyntaxMode::DotAssign` Zed, backed by `opt.rpc_cut.dinic`. Handshake checking
+//! and independent verification live in `opt.rpc_cut.verify`.
+//!
+//! ## Invariants
+//! - [check_hard_constraint_feasibility] runs $O(V + E)$ BFS over uncuttable edges before max-flow,
+//!   prioritizing `#secret` conflict witnesses identically to Rust.
+//! - [solve_rpc_cut] returns the unique minimal minimum-cut partition sorted by `cut_edge_cmp`.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import hash.digest.{digest_zero};
+
+import opt.rpc_cut.dinic.{
+  dinic_add_directed,
+  dinic_add_undirected,
+  dinic_inf_cap,
+  dinic_max_flow,
+  dinic_new,
+  dinic_reachable_from,
+};
+
+import opt.rpc_cut.model.{
+  CutDirection,
+  CutEdge,
+  RpcCutError,
+  RpcCutPlan,
+  RpcEdge,
+  RpcGraph,
+  RpcNode,
+  RpcSide,
+  cut_edge_cmp,
+  empty_cut_edge,
+  empty_rpc_edge,
+  empty_rpc_node,
+  hash_cut_plan,
+  hash_handshake,
+  rpc_graph_validate,
+  sat_add_u64,
+};
+
+import zir.arr.{get_bool, get_int};
+
+/// Uncuttable edge hard-constraint class (`0` = cuttable, `1` = secret, `2` = capability, `3` = non-ser).
+///
+/// ## Params
+/// - [nodes]: Graph node array.
+/// - [edge]: Candidate `RpcEdge`.
+///
+/// ## Returns
+/// `0` if cuttable, `1` for secret, `2` for capability, `3` for non-serializable.
+edge_hard_constraint_code(nodes: [RpcNode], edge: RpcEdge) -> int {
+  u = nodes[edge.src] else #outOfBounds -> empty_rpc_node();
+  v = nodes[edge.dst] else #outOfBounds -> empty_rpc_node();
+  if edge.secret_payload || u.secret || v.secret { 1 } else if u.capability_bearing || v.capability_bearing {
+    2
+  } else if !edge.grammar_serializable { 3 } else { 0 }
+}
+
+/// Converts hard constraint code [code] (`1..=3`) and witness [edge_index] into its `RpcCutError`.
+///
+/// ## Params
+/// - [code]: Hard constraint code (`1` secret, `2` capability, `3` non-serializable).
+/// - [edge_index]: Witness edge index in `graph.edges`.
+///
+/// ## Returns
+/// Exact fail-closed `RpcCutError`.
+hard_constraint_error(code: int, edge_index: int) -> RpcCutError = if code == 1 {
+  #secretLeakAcrossBoundary(edge_index)
+} else if code == 2 { #capabilityLeakAcrossBoundary(edge_index) } else {
+  #uncuttableGrammarBoundary(edge_index)
+};
+
+/// Returns `true` iff two `RpcSide` values are identical.
+///
+/// ## Params
+/// - [a]: Left side.
+/// - [b]: Right side.
+///
+/// ## Returns
+/// `true` if both are `#client` or both are `#server`.
+side_eq(a: RpcSide, b: RpcSide) -> bool = match a {
+  #client -> match b { #client -> true, #server -> false },
+  #server -> match b { #client -> false, #server -> true },
+};
+
+/// CSR adjacency list over undirected hard-constraint edges for exact $O(V + E)$ BFS.
+///
+/// ## Fields
+/// - [offsets]: Prefix-sum CSR offsets (`len = n + 1`).
+/// - [nbr_to]: Adjacent vertex IDs.
+/// - [nbr_eidx]: Original edge indices.
+/// - [nbr_kind]: Hard constraint codes (`1..=3`).
+struct HardAdjCsr { offsets: [int], nbr_to: [int], nbr_eidx: [int], nbr_kind: [int] }
+
+/// Builds deterministic ascending-order CSR adjacency over all uncuttable edges of [graph].
+///
+/// ## Params
+/// - [graph]: Validated `RpcGraph`.
+///
+/// ## Returns
+/// Populated [HardAdjCsr].
+local build_hard_adj_csr(graph: RpcGraph) -> HardAdjCsr {
+  n = graph.nodes.len;
+  // Pass 1: count undirected hard-constraint degree per vertex.
+  deg = loop ei {
+    initial .d = fill_ints(n, 0);
+    while ei < graph.edges.len;
+    e = graph.edges[ei] else #outOfBounds -> empty_rpc_edge();
+    if edge_hard_constraint_code(graph.nodes, e) > 0 {
+      d1 = set_int(d, e.src, get_int(d, e.src, 0) + 1);
+      d' = set_int(d1, e.dst, get_int(d1, e.dst, 0) + 1);
+    };
+  }.d;
+  // Pass 2: prefix-sum offsets.
+  offs = loop i {
+    initial acc = 0;
+    initial .arr = [0];
+    while i < n;
+    nxt = acc + get_int(deg, i, 0);
+    arr' = arr.push(nxt);
+    acc' = nxt;
+  }.arr;
+  tot = get_int(offs, n, 0);
+  // Pass 3: scatter both endpoints in ascending edge_index order.
+  filled = loop ei {
+    initial cur = offs;
+    initial .nto = fill_ints(tot, 0);
+    initial .ne = fill_ints(tot, 0);
+    initial .nk = fill_ints(tot, 0);
+    while ei < graph.edges.len;
+    e = graph.edges[ei] else #outOfBounds -> empty_rpc_edge();
+    k = edge_hard_constraint_code(graph.nodes, e);
+    if k > 0 {
+      pu = get_int(cur, e.src, 0);
+      cur1 = set_int(cur, e.src, pu + 1);
+      pv = get_int(cur1, e.dst, 0);
+      cur' = set_int(cur1, e.dst, pv + 1);
+      nto' = set_int(set_int(nto, pu, e.dst), pv, e.src);
+      ne' = set_int(set_int(ne, pu, ei), pv, ei);
+      nk' = set_int(set_int(nk, pu, k), pv, k);
+    };
+  };
+  HardAdjCsr(offsets: offs, nbr_to: filled.nto, nbr_eidx: filled.ne, nbr_kind: filled.nk)
+}
+
+/// Prioritizes Secret (`1`) conflict witnesses along a BFS path, matching Rust precedence.
+///
+/// ## Params
+/// - [prev_e]: Prior witness edge index (`-1` if none).
+/// - [prev_k]: Prior witness kind (`0` if none).
+/// - [eidx]: Current edge index.
+/// - [kind]: Current edge hard constraint code (`1..=3`).
+///
+/// ## Returns
+/// Selected `(edge_index, kind)` tuple.
+local select_hard_witness(prev_e: int, prev_k: int, eidx: int, kind: int) -> (int, int) = if prev_k == 1 {
+  (prev_e, 1)
+} else if prev_k > 0 && kind != 1 { (prev_e, prev_k) } else { (eidx, kind) };
+
+/// Fail-closed $O(V + E)$ BFS over uncuttable edges verifying no `#clientOnly` node reaches `#serverOnly`.
+///
+/// ## Params
+/// - [graph]: Validated `RpcGraph`.
+///
+/// ## Returns
+/// `#ok` if hard constraints are satisfiable, else the exact conflict `RpcCutError`.
+local check_hard_constraint_feasibility(graph: RpcGraph) -> #ok | RpcCutError {
+  n = graph.nodes.len;
+  csr = build_hard_adj_csr(graph);
+  // Seed BFS queue with all ClientOnly nodes and no prior witness (`wit_kind = 0`).
+  seed = loop idx {
+    initial .vis = fill_bools(n, false);
+    initial .qv: [int] = [];
+    initial .qwe: [int] = [];
+    initial .qwk: [int] = [];
+    while idx < n;
+    nd = graph.nodes[idx] else #outOfBounds -> empty_rpc_node();
+    is_cli = match nd.authority { #clientOnly -> true, _ -> false };
+    if is_cli {
+      vis' = set_bool(vis, idx, true);
+      qv' = qv.push(idx);
+      qwe' = qwe.push(-1);
+      qwk' = qwk.push(0);
+    };
+  };
+  run = loop {
+    initial vis = seed.vis;
+    initial qv = seed.qv;
+    initial qwe = seed.qwe;
+    initial qwk = seed.qwk;
+    initial qhead = 0;
+    initial .err_kind = 0;
+    initial .err_eidx = -1;
+    while qhead < qv.len && err_kind == 0;
+    u = get_int(qv, qhead, 0);
+    prev_e = get_int(qwe, qhead, -1);
+    prev_k = get_int(qwk, qhead, 0);
+    start = get_int(csr.offsets, u, 0);
+    end = get_int(csr.offsets, u + 1, 0);
+    step = loop {
+      initial p = start;
+      initial .vs = vis;
+      initial .nqv = qv;
+      initial .nqwe = qwe;
+      initial .nqwk = qwk;
+      initial .ek = 0;
+      initial .ee = -1;
+      while p < end && ek == 0;
+      v = get_int(csr.nbr_to, p, 0);
+      (we, wk) = select_hard_witness(
+        prev_e,
+        prev_k,
+        get_int(csr.nbr_eidx, p, 0),
+        get_int(csr.nbr_kind, p, 0),
+      );
+      vnd = graph.nodes[v] else #outOfBounds -> empty_rpc_node();
+      is_srv = match vnd.authority { #serverOnly -> true, _ -> false };
+      if is_srv {
+        ek' = wk;
+        ee' = we;
+      } else if !get_bool(vs, v, false) {
+        vs' = set_bool(vs, v, true);
+        nqv' = nqv.push(v);
+        nqwe' = nqwe.push(we);
+        nqwk' = nqwk.push(wk);
+      };
+      p' = p + 1;
+    };
+    vis' = step.vs;
+    qv' = step.nqv;
+    qwe' = step.nqwe;
+    qwk' = step.nqwk;
+    err_kind' = step.ek;
+    err_eidx' = step.ee;
+    qhead' = qhead + 1;
+  };
+  if run.err_kind > 0 then hard_constraint_error(run.err_kind, run.err_eidx) else #ok
+}
+
+/// Concatenates two `CutEdge` arrays preserving element order.
+///
+/// ## Params
+/// - [a]: Prefix array.
+/// - [b]: Suffix array.
+///
+/// ## Returns
+/// Combined `[CutEdge]`.
+local concat_cut_edges(a: [CutEdge], b: [CutEdge]) -> [CutEdge] = loop i {
+  initial .out = a;
+  while i < b.len;
+  out' = out.push(b[i] else #outOfBounds -> empty_cut_edge());
+}.out;
+
+/// Merges two sorted runs `[lo..mid)` and `[mid..hi)` of `CutEdge` via `cut_edge_cmp`.
+///
+/// ## Params
+/// - [xs]: Source array containing both sorted halves.
+/// - [lo]: Start index of left run.
+/// - [mid]: End of left run / start of right run.
+/// - [hi]: End index of right run.
+///
+/// ## Returns
+/// Merged sorted slice of length `hi - lo`.
+local merge_cut_runs(xs: [CutEdge], lo: int, mid: int, hi: int) -> [CutEdge] = loop {
+  initial l = lo;
+  initial r = mid;
+  initial .out: [CutEdge] = [];
+  while l < mid || r < hi;
+  el = xs[l] else #outOfBounds -> empty_cut_edge();
+  er = xs[r] else #outOfBounds -> empty_cut_edge();
+  take_left = r >= hi || l < mid && cut_edge_cmp(el, er) <= 0;
+  if take_left {
+    out' = out.push(el);
+    l' = l + 1;
+  } else {
+    out' = out.push(er);
+    r' = r + 1;
+  };
+}.out;
+
+/// Sorts [xs] in canonical order via strictly iterative $O(m \log m)$ merge sort.
+///
+/// ## Params
+/// - [xs]: Unsorted `CutEdge` array.
+///
+/// ## Returns
+/// Canonically sorted `CutEdge` array.
+local sort_cut_edges(xs: [CutEdge]) -> [CutEdge] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      cur' = loop {
+        initial pos = 0;
+        initial .out: [CutEdge] = [];
+        while pos < n;
+        mid = min(pos + w, n);
+        hi = min(pos + w * 2, n);
+        out' = concat_cut_edges(out, merge_cut_runs(cur, pos, mid, hi));
+        pos' = hi;
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Assembles a certified `RpcCutPlan` with sorted cut edges, handshake digest, and plan digest.
+///
+/// ## Params
+/// - [graph]: Validated `RpcGraph`.
+/// - [sides]: Partition assignment per node.
+///
+/// ## Returns
+/// Populated `RpcCutPlan`.
+local build_cut_plan(graph: RpcGraph, sides: [RpcSide]) -> RpcCutPlan {
+  cnts = loop i {
+    initial .cc = 0;
+    initial .sc = 0;
+    while i < sides.len;
+    s = sides[i] else #outOfBounds -> #client;
+    match s {
+      #client -> {
+        cc' = cc + 1;
+      },
+      #server -> {
+        sc' = sc + 1;
+      },
+    };
+  };
+  crossed = loop ei {
+    initial .ces: [CutEdge] = [];
+    initial .cost = 0;
+    while ei < graph.edges.len;
+    e = graph.edges[ei] else #outOfBounds -> empty_rpc_edge();
+    ss = sides[e.src] else #outOfBounds -> #client;
+    ds = sides[e.dst] else #outOfBounds -> #client;
+    if !side_eq(ss, ds) {
+      dir: CutDirection = match ss { #client -> #clientToServer, #server -> #serverToClient };
+      cost' = sat_add_u64(cost, e.wire_cost);
+      ces' = ces.push(
+        CutEdge(
+          edge_index: ei,
+          src: e.src,
+          dst: e.dst,
+          direction: dir,
+          keypath: e.keypath,
+          schema_tag: e.schema_tag,
+          wire_cost: e.wire_cost,
+        ),
+      );
+    };
+  };
+  sorted = sort_cut_edges(crossed.ces);
+  hs = hash_handshake(sorted);
+  draft = RpcCutPlan(
+    sides:,
+    cut_edges: sorted,
+    total_wire_cost: crossed.cost,
+    client_count: cnts.cc,
+    server_count: cnts.sc,
+    handshake_digest: hs,
+    plan_digest: digest_zero(),
+  );
+  draft with { plan_digest = hash_cut_plan(draft) }
+}
+
+/// Allocates an `[RpcSide]` array of length [n] filled with [side].
+///
+/// ## Params
+/// - [n]: Length.
+/// - [side]: Repeated `RpcSide`.
+///
+/// ## Returns
+/// Filled `[RpcSide]` array.
+local fill_sides(n: int, side: RpcSide) -> [RpcSide] = loop i {
+  initial .out: [RpcSide] = [];
+  while i < n;
+  out' = out.push(side);
+}.out;
+
+/// Solves the Dinic flow network for a graph containing both ClientOnly and ServerOnly pins.
+///
+/// ## Params
+/// - [graph]: Validated feasible `RpcGraph`.
+///
+/// ## Returns
+/// Optimal `RpcCutPlan`.
+local solve_dinic_partition(graph: RpcGraph) -> RpcCutPlan {
+  n = graph.nodes.len;
+  src = n;
+  sink = n + 1;
+  inf = dinic_inf_cap();
+  // Wire source/sink authority pin capacities.
+  net1 = loop idx {
+    initial .net = dinic_new(n + 2);
+    while idx < n;
+    nd = graph.nodes[idx] else #outOfBounds -> empty_rpc_node();
+    net' = match nd.authority {
+      #clientOnly -> dinic_add_directed(net, src, idx, inf),
+      #serverOnly -> dinic_add_directed(net, idx, sink, inf),
+      #flexible -> net,
+    };
+  }.net;
+  // Wire undirected edge capacities (`INF_CAP` for hard constraints, `wire_cost` otherwise).
+  net2 = loop ei {
+    initial .net = net1;
+    while ei < graph.edges.len;
+    e = graph.edges[ei] else #outOfBounds -> empty_rpc_edge();
+    if e.src != e.dst {
+      cap = if edge_hard_constraint_code(graph.nodes, e) > 0 then inf else e.wire_cost;
+      if cap > 0 {
+        net' = dinic_add_undirected(net, e.src, e.dst, cap);
+      };
+    };
+  }.net;
+  solved = dinic_max_flow(net2, src, sink);
+  on_client = dinic_reachable_from(solved.net, src, n);
+  sides = loop i {
+    initial .out: [RpcSide] = [];
+    while i < n;
+    s: RpcSide = if get_bool(on_client, i, false) then #client else #server;
+    out' = out.push(s);
+  }.out;
+  build_cut_plan(graph, sides)
+}
+
+/// Computes the exact minimum-wire-cost Client/Server RPC keypath cut over [graph].
+///
+/// Honors all authority pins, `#secret` isolation, capability-handle pinning, and bijective struct-grammar
+/// serializability constraints.
+///
+/// ## Params
+/// - [graph]: Candidate `RpcGraph`.
+///
+/// ## Returns
+/// Optimal certified `RpcCutPlan` or a fail-closed `RpcCutError`.
+solve_rpc_cut(graph: RpcGraph) -> RpcCutPlan | RpcCutError = match rpc_graph_validate(graph) {
+  #ok -> match check_hard_constraint_feasibility(graph) {
+    #ok -> {
+      n = graph.nodes.len;
+      flags = loop i {
+        initial .has_c = false;
+        initial .has_s = false;
+        while i < n;
+        nd = graph.nodes[i] else #outOfBounds -> empty_rpc_node();
+        has_c' = match nd.authority { #clientOnly -> true, _ -> has_c };
+        has_s' = match nd.authority { #serverOnly -> true, _ -> has_s };
+      };
+      if !flags.has_s { build_cut_plan(graph, fill_sides(n, #client)) } else if !flags.has_c {
+        build_cut_plan(graph, fill_sides(n, #server))
+      } else { solve_dinic_partition(graph) }
+    },
+    err -> err,
+  },
+  err -> err,
+};

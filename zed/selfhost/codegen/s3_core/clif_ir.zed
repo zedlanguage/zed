@@ -1,0 +1,342 @@
+//! Pure-Zed flat-arena SSA IR builder mirroring Cranelift CLIF for Shard 3 lowering modules.
+
+import codegen.s3_core.abi.{SsaVal, ValRepr, ssa_val_repr};
+
+import ds.id.{set_int};
+
+import num.error.{int_dec_str};
+
+/// Scalar or vector SSA IR type mirroring Cranelift `ir::Type`.
+type IrType = #i8 | #i32 | #i64 | #f32 | #f64 | #f64x2 | #f32x4 | #i64x2 | #i32x4;
+
+/// Formats [ty] in canonical CLIF syntax (`"i8"`, `"i64"`, `"f64x2"`, etc.).
+ir_type_name(ty: IrType) -> Utf8String = match ty {
+  #i8 -> "i8",
+  #i32 -> "i32",
+  #i64 -> "i64",
+  #f32 -> "f32",
+  #f64 -> "f64",
+  #f64x2 -> "f64x2",
+  #f32x4 -> "f32x4",
+  #i64x2 -> "i64x2",
+  #i32x4 -> "i32x4",
+};
+
+/// Function signature in pure-Zed SSA IR.
+struct IrSig { params: [IrType], returns: [IrType] }
+
+/// Declared function symbol in an [IrModule].
+struct IrFuncDecl { id: int, name: Utf8String, sig: IrSig, exported: bool }
+
+/// Declared static `.rodata` item in an [IrModule].
+struct IrDataDecl { id: int, name: Utf8String, bytes: [int] }
+
+/// Stack slot declaration inside an [IrFunc].
+struct IrStackSlot { id: int, size: int, align_shift: int }
+
+/// Single SSA instruction emitted into an [IrBlock].
+struct IrInst { op: Utf8String, ty: IrType, args: [int], imm: int, sym: Utf8String, results: [int] }
+
+/// Basic block in an [IrFunc] carrying block parameters and sequential SSA instructions.
+struct IrBlock { id: int, params: [(int, IrType)], insts: [IrInst], sealed: bool }
+
+/// Complete lowered SSA function mirroring a Cranelift `ir::Function`.
+struct IrFunc {
+  name: Utf8String,
+  sig: IrSig,
+  blocks: [IrBlock],
+  slots: [IrStackSlot],
+  next_val: int,
+  cur_block: int,
+}
+
+/// Complete lowered SSA module mirroring Cranelift `JITModule` / `ObjectModule`.
+struct IrModule {
+  decls: [IrFuncDecl],
+  data: [IrDataDecl],
+  defined: [(int, IrFunc)],
+  name_to_id: Map(Utf8String, int),
+}
+
+/// Creates an empty [IrModule].
+ir_module_new() -> IrModule = IrModule(decls: [], data: [], defined: [], name_to_id: Map());
+
+/// Declares or reuses a function symbol [name] with signature [sig] in [m].
+ir_module_declare_func(m: IrModule, name: Utf8String, sig: IrSig, exported: bool) -> (IrModule, int) {
+  match m.name_to_id.get(name) {
+    #notFound -> {
+      id = m.decls.len;
+      decl = IrFuncDecl(id:, name:, sig:, exported:);
+      next = m with { decls = m.decls.push(decl), name_to_id = m.name_to_id.set(name, id) };
+      (next, id)
+    },
+    existing -> (m, existing),
+  }
+}
+
+/// Declares a static data buffer [bytes] named [name] in [m].
+ir_module_declare_data(m: IrModule, name: Utf8String, bytes: [int]) -> (IrModule, int) {
+  id = m.data.len;
+  (m with { data = m.data.push(IrDataDecl(id:, name:, bytes:)) }, id)
+}
+
+/// Records completed function body [func] under [decl_id] in [m].
+ir_module_define_func(m: IrModule, decl_id: int, func: IrFunc) -> IrModule = m with {
+  defined = m.defined.push((decl_id, func)),
+};
+
+/// Creates a new empty [IrFunc] named [name] with signature [sig].
+ir_func_new(name: Utf8String, sig: IrSig) -> IrFunc = IrFunc(
+  name:,
+  sig:,
+  blocks: [],
+  slots: [],
+  next_val: 0,
+  cur_block: -1,
+);
+
+/// Updates `blocks[idx]` in place (`RC=1`) with [blk].
+local set_block(blocks: [IrBlock], idx: int, blk: IrBlock) -> [IrBlock] = if idx >= 0 && idx < blocks.len {
+  blocks.set(idx, blk) else #outOfBounds -> []
+} else { blocks };
+
+/// Fallback empty [IrBlock] with concrete element types.
+ir_empty_block() -> IrBlock = IrBlock(id: 0, params: [], insts: [], sealed: false);
+
+/// Fallback empty [IrInst] with concrete element types.
+ir_empty_inst() -> IrInst = IrInst(op: "", ty: #i64, args: [], imm: 0, sym: "", results: []);
+
+/// Appends a new basic block to [f] and returns `(updated_func, block_id)`.
+ir_create_block(f: IrFunc) -> (IrFunc, int) {
+  id = f.blocks.len;
+  blk = IrBlock(id:, params: [], insts: [], sealed: false);
+  (f with { blocks = f.blocks.push(blk) }, id)
+}
+
+/// Switches the active insertion point of [f] to [blk_id].
+ir_switch_to_block(f: IrFunc, blk_id: int) -> IrFunc = f with { cur_block = blk_id };
+
+/// Marks block [blk_id] sealed in [f].
+ir_seal_block(f: IrFunc, blk_id: int) -> IrFunc = if blk_id >= 0 && blk_id < f.blocks.len {
+  b = f.blocks[blk_id] else #outOfBounds -> ir_empty_block();
+  f with { blocks = set_block(f.blocks, blk_id, b with { sealed = true }) }
+} else { f };
+
+/// Appends one typed block parameter to [blk_id] and returns `(updated_func, reg_id)`.
+ir_append_block_param(f: IrFunc, blk_id: int, ty: IrType) -> (IrFunc, int) {
+  reg = f.next_val;
+  if blk_id >= 0 && blk_id < f.blocks.len {
+    b = f.blocks[blk_id] else #outOfBounds -> ir_empty_block();
+    b2 = b with { params = b.params.push((reg, ty)) };
+    (f with { blocks = set_block(f.blocks, blk_id, b2), next_val = reg + 1 }, reg)
+  } else { (f with { next_val = reg + 1 }, reg) }
+}
+
+/// Appends function entry parameters from `f.sig.params` onto [entry_blk].
+ir_append_entry_params(f: IrFunc, entry_blk: int) -> (IrFunc, [int]) {
+  ps = f.sig.params;
+  res = loop i {
+    initial .cur = f;
+    initial .regs: [int] = [];
+    while i < ps.len;
+    pair = ir_append_block_param(cur, entry_blk, ps[i] else #outOfBounds -> #i64);
+    (next_f, r) = pair;
+    cur' = next_f;
+    regs' = regs.push(r);
+  };
+  (res.cur, res.regs)
+}
+
+/// Allocates a stack slot of [size] bytes and `2^align_shift` alignment in [f].
+ir_alloc_slot(f: IrFunc, size: int, align_shift: int) -> (IrFunc, int) {
+  id = f.slots.len;
+  (f with { slots = f.slots.push(IrStackSlot(id:, size:, align_shift:)) }, id)
+}
+
+/// Emits an instruction producing [n_results] fresh SSA values into `f.cur_block`.
+ir_emit_inst(
+  f: IrFunc,
+  op: Utf8String,
+  ty: IrType,
+  args: [int],
+  imm: int,
+  sym: Utf8String,
+  n_results: int,
+) -> (IrFunc, [int]) {
+  base = f.next_val;
+  results = loop i {
+    initial .out: [int] = [];
+    while i < n_results;
+    out' = out.push(base + i);
+  }.out;
+  inst = IrInst(op:, ty:, args:, imm:, sym:, results:);
+  if f.cur_block >= 0 && f.cur_block < f.blocks.len {
+    b = f.blocks[f.cur_block] else #outOfBounds -> ir_empty_block();
+    b2 = b with { insts = b.insts.push(inst) };
+    (f with { blocks = set_block(f.blocks, f.cur_block, b2), next_val = base + n_results }, results)
+  } else { (f with { next_val = base + n_results }, results) }
+}
+
+/// Emits a 1-result instruction into `f.cur_block`.
+ir_emit1(f: IrFunc, op: Utf8String, ty: IrType, args: [int], imm: int, sym: Utf8String) -> (IrFunc, int) {
+  pair = ir_emit_inst(f, op, ty, args, imm, sym, 1);
+  (f2, rs) = pair;
+  (f2, rs[0] else #outOfBounds -> 0)
+}
+
+/// Emits a 0-result instruction into `f.cur_block`.
+ir_emit0(f: IrFunc, op: Utf8String, ty: IrType, args: [int], imm: int, sym: Utf8String) -> IrFunc {
+  pair = ir_emit_inst(f, op, ty, args, imm, sym, 0);
+  (f2, _rs) = pair;
+  f2
+}
+
+/// Emits an integer constant `iconst.<ty> <val>` into `f.cur_block`.
+ir_iconst(f: IrFunc, ty: IrType, val: int) -> (IrFunc, int) = ir_emit1(f, "iconst", ty, [], val, "");
+
+/// Counts total SSA instructions across all blocks of [f].
+ir_func_inst_count(f: IrFunc) -> int = loop i {
+  initial .acc = 0;
+  while i < f.blocks.len;
+  b = f.blocks[i] else #outOfBounds -> ir_empty_block();
+  acc' = acc + b.insts.len;
+}.acc;
+
+/// Renders [f] into deterministic CLIF-like textual IR for inspection and parity checks.
+ir_func_dump(f: IrFunc) -> Utf8String {
+  head = "function %" ++ f.name ++ "() {\n";
+  body = loop bi {
+    initial .out = head;
+    while bi < f.blocks.len;
+    blk = f.blocks[bi] else #outOfBounds -> ir_empty_block();
+    bhead = out ++ "block" ++ int_dec_str(blk.id) ++ ":\n";
+    btext = loop ii {
+      initial .cur = bhead;
+      while ii < blk.insts.len;
+      ins = blk.insts[ii] else #outOfBounds -> ir_empty_inst();
+      cur' = cur ++ "  " ++ ins.op ++ "." ++ ir_type_name(ins.ty) ++ "\n";
+    }.cur;
+    out' = btext;
+  }.out;
+  body ++ "}\n"
+}
+
+/// Converts [sv] into a boxed `Word` `(tag_reg, payload_reg)` inside [f].
+box_to_word_ir(f: IrFunc, sv: SsaVal) -> (IrFunc, (int, int)) {
+  match sv {
+    #wordReg(t, p) -> (f, (t, p)),
+    #unit -> {
+      p1 = ir_iconst(f, #i64, 0);
+      (f1, t) = p1;
+      p2 = ir_iconst(f1, #i64, 0);
+      (f2, p) = p2;
+      (f2, (t, p))
+    },
+    #boolReg(b) -> {
+      p1 = ir_iconst(f, #i64, 1);
+      (f1, t) = p1;
+      p2 = ir_emit1(f1, "uextend", #i64, [b], 0, "");
+      (f2, p) = p2;
+      (f2, (t, p))
+    },
+    #i64Reg(v) -> {
+      p1 = ir_iconst(f, #i64, 2);
+      (f1, t) = p1;
+      (f1, (t, v))
+    },
+    #f64Reg(v) -> {
+      p1 = ir_iconst(f, #i64, 3);
+      (f1, t) = p1;
+      p2 = ir_emit1(f1, "bitcast", #i64, [v], 0, "f64");
+      (f2, p) = p2;
+      (f2, (t, p))
+    },
+    #f32Reg(v) -> {
+      p1 = ir_emit1(f, "fpromote", #f64, [v], 0, "");
+      (f1, f64v) = p1;
+      p2 = ir_iconst(f1, #i64, 3);
+      (f2, t) = p2;
+      p3 = ir_emit1(f2, "bitcast", #i64, [f64v], 0, "f64");
+      (f3, p) = p3;
+      (f3, (t, p))
+    },
+    #atomReg(a) -> {
+      p1 = ir_iconst(f, #i64, 5);
+      (f1, t) = p1;
+      (f1, (t, a))
+    },
+  }
+}
+
+/// Unboxes `(tag_reg, pay_reg)` into representation [target] inside [f].
+unbox_from_word_ir(f: IrFunc, tag_reg: int, pay_reg: int, target: ValRepr) -> (IrFunc, SsaVal) {
+  match target {
+    #unboxedUnit -> (f, #unit),
+    #unboxedBool -> {
+      p1 = ir_emit1(f, "ireduce", #i8, [pay_reg], 0, "");
+      (f1, r) = p1;
+      (f1, #boolReg(r))
+    },
+    #unboxedI64 -> (f, #i64Reg(pay_reg)),
+    #unboxedAtom -> (f, #atomReg(pay_reg)),
+    #unboxedF64 -> {
+      p1 = ir_emit1(f, "bitcast", #f64, [pay_reg], 0, "i64");
+      (f1, r) = p1;
+      (f1, #f64Reg(r))
+    },
+    #unboxedF32 -> {
+      p1 = ir_emit1(f, "bitcast", #f64, [pay_reg], 0, "i64");
+      (f1, f64v) = p1;
+      p2 = ir_emit1(f1, "fdemote", #f32, [f64v], 0, "");
+      (f2, r) = p2;
+      (f2, #f32Reg(r))
+    },
+    #boxedWord -> (f, #wordReg(tag_reg, pay_reg)),
+  }
+}
+
+/// Converts [sv] to representation [target] inside [f], emitting zero instructions on match.
+convert_repr_ir(f: IrFunc, sv: SsaVal, target: ValRepr) -> (IrFunc, SsaVal) {
+  if ssa_val_repr(sv) == target { (f, sv) } else {
+    p1 = box_to_word_ir(f, sv);
+    (f1, wp) = p1;
+    (t, p) = wp;
+    unbox_from_word_ir(f1, t, p, target)
+  }
+}
+
+/// Reusable O(1) dense per-function `ValueId -> SsaVal` mapping mirroring `FuncValMap`.
+struct FuncValMap { vals: [SsaVal], epochs: [int], epoch: int }
+
+/// Creates an empty [FuncValMap].
+func_val_map_new() -> FuncValMap = FuncValMap(vals: [], epochs: [], epoch: 1);
+
+/// Clears [m] in O(1) by advancing its epoch counter.
+func_val_map_clear(m: FuncValMap) -> FuncValMap = m with { epoch = m.epoch + 1 };
+
+/// Updates `vals[idx]` in place (`RC=1`).
+local set_ssa_val(xs: [SsaVal], idx: int, v: SsaVal) -> [SsaVal] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Inserts `(vid -> sv)` into [m] in amortized O(1).
+func_val_map_insert(m: FuncValMap, vid: int, sv: SsaVal) -> FuncValMap {
+  if vid < 0 { m } else {
+    grown = loop {
+      initial .vs = m.vals;
+      initial .es = m.epochs;
+      while vs.len <= vid;
+      vs' = vs.push(#unit);
+      es' = es.push(0);
+    };
+    FuncValMap(vals: set_ssa_val(grown.vs, vid, sv), epochs: set_int(grown.es, vid, m.epoch), epoch: m.epoch)
+  }
+}
+
+/// Looks up [vid] in [m] in O(1).
+func_val_map_get(m: FuncValMap, vid: int) -> #none | #some(SsaVal) {
+  if vid >= 0 && vid < m.epochs.len {
+    ep = m.epochs[vid] else #outOfBounds -> 0;
+    if ep == m.epoch { #some(m.vals[vid] else #outOfBounds -> #unit) } else { #none }
+  } else { #none }
+}

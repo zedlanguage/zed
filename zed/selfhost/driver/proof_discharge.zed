@@ -1,0 +1,214 @@
+//! Layer-4 Farkas and Omega/Presburger residual obligation discharge coordinator and diagnostics updater.
+//!
+//! Mirrors: crates/zed-driver/src/proof_discharge.rs (`R3-03b1/farkas-cert`, `R6-03/tactics-audit`).
+
+import diag.bag.{DiagBag, diag_bag_new, diag_bag_push};
+
+import diag.model.{DiagDoc, diag_with_note};
+
+import driver.proof_discharge.callsites.{RelationalAdmission, admit_relational_callee};
+
+import driver.proof_discharge.linear_ast.{LinAstArena};
+
+import driver.proof_discharge.solver.{
+  ParamIntDomain,
+  extract_contradiction_problem,
+  verify_linear_certificate,
+};
+
+import hash.digest.{Digest};
+
+import span.types.{Span, span_synthetic};
+
+import verify.cert.{LinearWitness};
+
+import verify.farkas.{FarkasConclusion};
+
+/// Diagnostic code emitted for unproved residual obligations (`"E_OBLIGATION_UNPROVED"`).
+///
+/// ## Returns
+/// `"E_OBLIGATION_UNPROVED"`.
+e_obligation_unproved() -> Utf8String = "E_OBLIGATION_UNPROVED";
+
+/// Diagnostic code emitted for refuted obligations (`"E_OBLIGATION_REFUTED"`).
+///
+/// ## Returns
+/// `"E_OBLIGATION_REFUTED"`.
+e_obligation_refuted() -> Utf8String = "E_OBLIGATION_REFUTED";
+
+/// Independently verified certificate produced by Layer-4 residual discharge (`DischargedCert`).
+///
+/// ## Variants
+/// - [#dcProofKernel]: `(subject_digest, theorem_digest, witness, conclusion)` sealed kernel derivation.
+/// - [#dcFarkasContradiction]: `(subject_digest, witness, conclusion)` direct Farkas contradiction witness.
+type DischargedCert = #dcProofKernel(Digest, Digest, LinearWitness, FarkasConclusion)
+  | #dcFarkasContradiction(Digest, LinearWitness, FarkasConclusion);
+
+/// One residual contract obligation or precondition call site discharged at Layer 4.
+///
+/// ## Fields
+/// - [name]: Human-readable obligation identifier (e.g. `cut_sum::ensure#1`).
+/// - [span]: Source span of the obligation annotation or call site.
+/// - [cert]: Verified [DischargedCert] backing this discharge.
+struct DischargedObligation { name: Utf8String, span: Span, cert: DischargedCert }
+
+/// Summary counters and verified certificates emitted by Layer-4 discharge (`ProofDischargeReport`).
+///
+/// ## Fields
+/// - [residual_checked]: Residual obligations inspected.
+/// - [omega_proved]: Subgoals proved via Rung-2 Omega/Presburger.
+/// - [farkas_verified]: Direct `verify_farkas` checks that succeeded.
+/// - [relational_requires_verified]: Relational linear `@require` annotations admitted.
+/// - [diagnostics_cleared]: Residual `E_OBLIGATION_UNPROVED` diagnostics cleared.
+/// - [residual_rejected]: Residual obligations rejected fail-closed.
+/// - [certificates]: Independently verified [DischargedObligation] certificates.
+struct ProofDischargeReport {
+  residual_checked: int,
+  omega_proved: int,
+  farkas_verified: int,
+  relational_requires_verified: int,
+  diagnostics_cleared: int,
+  residual_rejected: int,
+  certificates: [DischargedObligation],
+}
+
+/// Creates a zeroed default [ProofDischargeReport].
+///
+/// ## Returns
+/// Empty [ProofDischargeReport].
+proof_discharge_report_default() -> ProofDischargeReport = ProofDischargeReport(
+  residual_checked: 0,
+  omega_proved: 0,
+  farkas_verified: 0,
+  relational_requires_verified: 0,
+  diagnostics_cleared: 0,
+  residual_rejected: 0,
+  certificates: [],
+);
+
+/// Fast-path `O(n)` check whether [bag] contains any `E_OBLIGATION_UNPROVED` error diagnostic.
+///
+/// ## Params
+/// - [bag]: Checked unit [DiagBag].
+///
+/// ## Returns
+/// `true` iff at least one unproved obligation error exists.
+has_unproved_obligation_error(bag: DiagBag) -> bool = loop i {
+  initial .found = false;
+  while i < bag.items.len && !found;
+  found' = match bag.items[i] {
+    #outOfBounds -> found,
+    d -> match d.severity { #error -> d.code.raw == e_obligation_unproved(), _ -> false },
+  };
+}.found;
+
+/// Encodes a primary [Span] into a canonical lookup key `(file, start, end)`.
+local span_key(sp: Span) -> (int, int, int) = (sp.file.raw, sp.start.raw, sp.end.raw);
+
+/// Extracts the primary span of [doc] (first primary label span), or `#none`.
+local doc_primary_span(doc: DiagDoc) -> Span | #none = loop i {
+  initial .hit: Span | #none = #none;
+  while i < doc.labels.len && match hit { #none -> true, _ -> false };
+  hit' = match doc.labels[i] { #outOfBounds -> hit, lbl -> if lbl.primary then lbl.span else hit };
+}.hit;
+
+/// Clears discharged `E_OBLIGATION_UNPROVED`/`E_OBLIGATION_REFUTED` diagnostics in [bag] and attaches
+/// explanatory notes to rejected spans (`apply_diag_updates`).
+///
+/// ## Params
+/// - [bag]: Original [DiagBag].
+/// - [cleared_spans]: Spans of independently verified obligations.
+/// - [notes]: Map `(file, start, end) -> note` for rejected obligations.
+///
+/// ## Returns
+/// `(updated_bag, cleared_count)`.
+apply_diag_updates(bag: DiagBag, cleared_spans: [Span], notes: Map((int, int, int), Utf8String)) -> (
+  DiagBag,
+  int,
+) {
+  if cleared_spans.len == 0 && notes.len == 0 { (bag, 0) } else {
+    cset = loop i {
+      initial .s: Set((int, int, int)) = Set();
+      while i < cleared_spans.len;
+      s' = match cleared_spans[i] { #outOfBounds -> s, sp -> s.insert(span_key(sp)) };
+    }.s;
+    st = loop i {
+      initial .kept = diag_bag_new();
+      initial .cleared = 0;
+      while i < bag.items.len;
+      (nk, nc) = match bag.items[i] {
+        #outOfBounds -> (kept, cleared),
+        doc -> {
+          is_err = match doc.severity { #error -> true, _ -> false };
+          is_ob = is_err
+            && (doc.code.raw == e_obligation_unproved() || doc.code.raw == e_obligation_refuted());
+          if is_ob {
+            match doc_primary_span(doc) {
+              #none -> (diag_bag_push(kept, doc), cleared),
+              sp -> {
+                k = span_key(sp);
+                if cset.contains(k) { (kept, cleared + 1) } else {
+                  next_doc = match notes.get(k) { #notFound -> doc, note -> diag_with_note(doc, note) };
+                  (diag_bag_push(kept, next_doc), cleared)
+                }
+              },
+            }
+          } else { (diag_bag_push(kept, doc), cleared) }
+        },
+      };
+      kept' = nk;
+      cleared' = nc;
+    };
+    (st.kept, st.cleared)
+  }
+}
+
+/// Verifies a candidate [LinearWitness] for an obligation at [sp], recording it in [report] when valid.
+///
+/// ## Params
+/// - [name]: Obligation label.
+/// - [sp]: Obligation [Span].
+/// - [subject_digest]: Canonical witness digest.
+/// - [witness]: Candidate [LinearWitness].
+/// - [require_infeasible]: Require `#infeasible` contradiction conclusion.
+/// - [report]: Current [ProofDischargeReport].
+///
+/// ## Returns
+/// `(updated_report, cleared_ok)`.
+discharge_linear_witness(
+  name: Utf8String,
+  sp: Span,
+  subject_digest: Digest,
+  witness: LinearWitness,
+  require_infeasible: bool,
+  report: ProofDischargeReport,
+) -> (ProofDischargeReport, bool) {
+  r0 = report with { residual_checked = report.residual_checked + 1 };
+  match verify_linear_certificate(witness, require_infeasible) {
+    #err(_) -> (r0 with { residual_rejected = r0.residual_rejected + 1 }, false),
+    #ok(concl) -> {
+      ob = DischargedObligation(
+        name:,
+        span: sp,
+        cert: #dcFarkasContradiction(subject_digest, witness, concl),
+      );
+      r1 = r0 with { farkas_verified = r0.farkas_verified + 1, certificates = r0.certificates.push(ob) };
+      (r1, true)
+    },
+  }
+}
+
+/// Runs a compact self-check linking `linear_ast`, `solver`, `callsites`, and `verify.farkas`.
+///
+/// ## Returns
+/// `1` when extraction and admission helpers succeed, `0` otherwise.
+proof_discharge_smoke() -> int {
+  a0 = LinAstArena(nodes: [#leVar(1), #leInt(0), #leBin(#laGe, 0, 1), #leBool(false)]);
+  p = ParamIntDomain(sym_id: 1, lo: #some(0), hi: #none);
+  prob_ok = match extract_contradiction_problem(a0, [p], [2], 3) { #none -> false, #some(_) -> true };
+  adm_ok = match admit_relational_callee(a0, 1, "f", [p], [(span_synthetic(), 2)], [5]) {
+    #none -> false,
+    #some(_) -> true,
+  };
+  if prob_ok && adm_ok then 1 else 0
+}

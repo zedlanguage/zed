@@ -1,0 +1,298 @@
+//! Extracted post-order DAG arena: `ExtractedNode`, `ExtractedDag`, and `ExtractResult`.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/extract/model.rs (`ExtractedNode`, `ExtractedDag`, `ExtractResult`) in
+//! pure `SyntaxMode::DotAssign` Zed. Split from `opt.egraph.extract.model`, which keeps the cost model and
+//! the structured errors, so each file stays under 500 lines.
+//!
+//! Invariants: the arena is post-ordered, so every child id of `nodes[i]` is less than `i`, and
+//! `source_classes` has one entry per node. Complexity: every constructor here is $O(1)$ apart from copying
+//! the child list.
+
+import opt.egraph.extract.model.{ExtractError};
+
+import num.float.{CanonF64, canon_f64_from_bits};
+
+import num.float32.{CanonF32, canon_f32_from_bits};
+
+import num.rat.{Rat, rat_zero};
+
+// --- Extracted DAG Nodes & Arena ---
+
+/// `ExtractedNode::ConstInt` tag (`1`).
+exn_const_int() -> int = 1;
+
+/// `ExtractedNode::ConstRat` tag (`2`).
+exn_const_rat() -> int = 2;
+
+/// `ExtractedNode::ConstF64` tag (`3`).
+exn_const_f64() -> int = 3;
+
+/// `ExtractedNode::ConstF32` tag (`4`).
+exn_const_f32() -> int = 4;
+
+/// `ExtractedNode::ConstBool` tag (`5`).
+exn_const_bool() -> int = 5;
+
+/// `ExtractedNode::Var` tag (`6`).
+exn_var() -> int = 6;
+
+/// `ExtractedNode::Unary` tag (`7`).
+exn_unary() -> int = 7;
+
+/// `ExtractedNode::Binary` tag (`8`).
+exn_binary() -> int = 8;
+
+/// `ExtractedNode::AcMulti` tag (`9`).
+exn_ac_multi() -> int = 9;
+
+/// `ExtractedNode::CtSelect` tag (`10`).
+exn_ct_select() -> int = 10;
+
+/// `ExtractedNode::Op` tag (`11`).
+exn_op() -> int = 11;
+
+/// One node inside a strictly acyclic [ExtractedDag].
+///
+/// Variant encoding mirrors `ENode`: `1=ConstInt`, `2=ConstRat`, `3=ConstF64`, `4=ConstF32`, `5=ConstBool`,
+/// `6=Var`, `7=Unary`, `8=Binary`, `9=AcMulti`, `10=CtSelect`, `11=Op`.
+///
+/// ## Fields
+/// - [tag]: variant discriminant (`1..=11`).
+/// - [op]: variable index (`tag == 6`) or operator discriminant (`tag == 7, 8, 9, 11`).
+/// - [i_val]: exact integer (`tag == 1`) or canonical IEEE float bits (`tag == 3, 4`).
+/// - [r_val]: exact canonical `Rat` payload (`tag == 2`).
+/// - [b_val]: boolean payload (`tag == 5`).
+/// - [children]: child `ExtractedId` handles (`c < self_idx` in post-order).
+struct ExtractedNode { tag: int, op: int, i_val: int, r_val: Rat, b_val: bool, children: [int] }
+
+/// Returns an empty sentinel [ExtractedNode] for typed array-indexing fallbacks.
+extracted_node_empty() -> ExtractedNode = ExtractedNode(
+  tag: 0,
+  op: 0,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [],
+);
+
+/// Constructs a `ConstInt` [ExtractedNode].
+///
+/// ## Params
+/// - [v]: exact integer value.
+///
+/// ## Returns
+/// Encoded [ExtractedNode].
+extracted_node_const_int(v: int) -> ExtractedNode = ExtractedNode(
+  tag: 1,
+  op: 0,
+  i_val: v,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [],
+);
+
+/// Constructs a `ConstRat` [ExtractedNode].
+///
+/// ## Params
+/// - [r]: canonical `Rat` value.
+///
+/// ## Returns
+/// Encoded [ExtractedNode].
+extracted_node_const_rat(r: Rat) -> ExtractedNode = ExtractedNode(
+  tag: 2,
+  op: 0,
+  i_val: 0,
+  r_val: r,
+  b_val: false,
+  children: [],
+);
+
+/// Constructs a `ConstF64` [ExtractedNode] with canonical NaN normalization.
+///
+/// ## Params
+/// - [f]: canonical `CanonF64` value.
+///
+/// ## Returns
+/// Encoded [ExtractedNode].
+extracted_node_const_f64(f: CanonF64) -> ExtractedNode {
+  c = canon_f64_from_bits(f.bits);
+  ExtractedNode(tag: 3, op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
+}
+
+/// Constructs a `ConstF32` [ExtractedNode] with canonical NaN normalization.
+///
+/// ## Params
+/// - [f]: canonical `CanonF32` value.
+///
+/// ## Returns
+/// Encoded [ExtractedNode].
+extracted_node_const_f32(f: CanonF32) -> ExtractedNode {
+  c = canon_f32_from_bits(f.bits);
+  ExtractedNode(tag: 4, op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
+}
+
+/// Constructs a `ConstBool` [ExtractedNode].
+///
+/// ## Params
+/// - [b]: boolean literal value.
+///
+/// ## Returns
+/// Encoded [ExtractedNode].
+extracted_node_const_bool(b: bool) -> ExtractedNode = ExtractedNode(
+  tag: 5,
+  op: 0,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: b,
+  children: [],
+);
+
+/// Constructs a `Var` [ExtractedNode].
+///
+/// ## Params
+/// - [idx]: zero-based variable index.
+///
+/// ## Returns
+/// Encoded [ExtractedNode].
+extracted_node_var(idx: int) -> ExtractedNode = ExtractedNode(
+  tag: 6,
+  op: idx,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [],
+);
+
+/// Constructs a `Unary` [ExtractedNode].
+///
+/// ## Params
+/// - [op]: `EUnaryOp` tag (`1..=9`).
+/// - [arg]: child `ExtractedId`.
+///
+/// ## Returns
+/// Encoded [ExtractedNode].
+extracted_node_unary(op: int, arg: int) -> ExtractedNode = ExtractedNode(
+  tag: 7,
+  op:,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [arg],
+);
+
+/// Constructs a `Binary` [ExtractedNode].
+///
+/// ## Params
+/// - [op]: `EBinOp` tag (`1..=12`).
+/// - [lhs]: left child `ExtractedId`.
+/// - [rhs]: right child `ExtractedId`.
+///
+/// ## Returns
+/// Encoded [ExtractedNode].
+extracted_node_binary(op: int, lhs: int, rhs: int) -> ExtractedNode = ExtractedNode(
+  tag: 8,
+  op:,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [lhs, rhs],
+);
+
+/// Constructs an `AcMulti` [ExtractedNode].
+///
+/// ## Params
+/// - [op]: `EAcOp` tag (`1..=11`).
+/// - [args]: operand `ExtractedId` array.
+///
+/// ## Returns
+/// Encoded [ExtractedNode].
+extracted_node_ac_multi(op: int, args: [int]) -> ExtractedNode = ExtractedNode(
+  tag: 9,
+  op:,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: args,
+);
+
+/// Constructs a `CtSelect` [ExtractedNode].
+///
+/// ## Params
+/// - [cond]: selector condition `ExtractedId`.
+/// - [then_val]: true-branch `ExtractedId`.
+/// - [else_val]: false-branch `ExtractedId`.
+///
+/// ## Returns
+/// Encoded [ExtractedNode].
+extracted_node_ct_select(cond: int, then_val: int, else_val: int) -> ExtractedNode = ExtractedNode(
+  tag: 10,
+  op: 0,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [cond, then_val, else_val],
+);
+
+/// Constructs an extensible tagged `Op` [ExtractedNode].
+///
+/// ## Params
+/// - [op_tag]: stable operator tag.
+/// - [args]: operand `ExtractedId` array.
+///
+/// ## Returns
+/// Encoded [ExtractedNode].
+extracted_node_op(op_tag: int, args: [int]) -> ExtractedNode = ExtractedNode(
+  tag: 11,
+  op: op_tag,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: args,
+);
+
+/// Returns `true` when [n] is a `@cryptosafe` `Wipe` barrier node (`Unary(Wipe, _)`).
+///
+/// ## Params
+/// - [n]: candidate [ExtractedNode].
+///
+/// ## Returns
+/// `true` iff `n.tag == 7 && n.op == 9`.
+extracted_node_is_wipe(n: ExtractedNode) -> bool = n.tag == 7 && n.op == 9;
+
+/// Strictly acyclic, topologically post-ordered extracted DAG arena.
+///
+/// ## Fields
+/// - [nodes]: post-ordered [ExtractedNode] arena (`c < i` for every child `c` of `nodes[i]`).
+/// - [source_classes]: canonical source `EClassId` per extracted node (`1:1` with [nodes]).
+/// - [root]: root `ExtractedId` of the extracted expression.
+/// - [total_tree_cost]: tree cost counting shared subexpressions per occurrence.
+/// - [total_dag_cost]: true DAG cost counting each materialized node exactly once.
+/// - [root_is_secret]: `true` iff the canonical root e-class carries the `@cryptosafe` secret bit.
+/// - [contains_wipe]: `true` iff the DAG contains at least one `@cryptosafe` `Wipe` barrier.
+struct ExtractedDag {
+  nodes: [ExtractedNode],
+  source_classes: [int],
+  root: int,
+  total_tree_cost: int,
+  total_dag_cost: int,
+  root_is_secret: bool,
+  contains_wipe: bool,
+}
+
+/// Returns an empty sentinel [ExtractedDag] for typed fallbacks and error results.
+extracted_dag_empty() -> ExtractedDag = ExtractedDag(
+  nodes: [],
+  source_classes: [],
+  root: 0,
+  total_tree_cost: 0,
+  total_dag_cost: 0,
+  root_is_secret: false,
+  contains_wipe: false,
+);
+
+/// Result wrapper pairing an [ExtractedDag] with a structured `ExtractError`.
+///
+/// ## Fields
+/// - [dag]: extracted DAG (empty sentinel on error).
+/// - [err]: `ExtractError` (`tag == 0` on success).
+struct ExtractResult { dag: ExtractedDag, err: ExtractError }

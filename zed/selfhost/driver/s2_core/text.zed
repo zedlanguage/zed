@@ -1,0 +1,333 @@
+//! Shared pure-Zed byte-slice, substring search, big-endian framing, and decimal parsing helpers for Shard 2.
+//!
+//! Pure compiler module (`PortCaps = []`) extending `resolve.deps.text` and `diag.text_util` with zero
+//! duplication and strictly linear/log-linear iterative loops.
+
+import resolve.deps.text.{is_ascii_digit, is_ascii_upper, str_byte, str_slice_bytes};
+
+import zir.arr.{get_int};
+
+/// Returns `true` iff [s] contains [needle] starting at byte offset [pos].
+///
+/// ## Params
+/// - [s]: Haystack UTF-8 string.
+/// - [pos]: Zero-based byte offset in [s].
+/// - [needle]: Pattern UTF-8 string.
+///
+/// ## Returns
+/// `true` iff `pos >= 0` and `s[pos..pos + needle.byte_len] == needle`.
+str_starts_with_at(s: Utf8String, pos: int, needle: Utf8String) -> bool {
+  nlen = needle.byte_len;
+  if pos < 0 || pos + nlen > s.byte_len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < nlen && ok;
+      if str_byte(s, pos + i) != str_byte(needle, i) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Finds the first occurrence of ASCII byte [target] in [s] at or after [from], or `-1`.
+///
+/// ## Params
+/// - [s]: Input string.
+/// - [from]: Starting byte offset.
+/// - [target]: Byte value `0..=255`.
+///
+/// ## Returns
+/// First matching byte offset, or `-1`.
+str_find_byte_from(s: Utf8String, from: int, target: int) -> int {
+  start = if from < 0 then 0 else from;
+  loop {
+    initial i = start;
+    initial .hit = -1;
+    while i < s.byte_len && hit < 0;
+    if str_byte(s, i) == target {
+      hit' = i;
+    };
+    i' = i + 1;
+  }.hit
+}
+
+/// Finds the last occurrence of ASCII byte [target] in [s], or `-1`.
+///
+/// ## Params
+/// - [s]: Input string.
+/// - [target]: Byte value `0..=255`.
+///
+/// ## Returns
+/// Last matching byte offset, or `-1`.
+str_rfind_byte(s: Utf8String, target: int) -> int {
+  loop {
+    initial i = s.byte_len - 1;
+    initial .hit = -1;
+    while i >= 0 && hit < 0;
+    if str_byte(s, i) == target {
+      hit' = i;
+    };
+    i' = i - 1;
+  }.hit
+}
+
+/// Finds the first occurrence of [needle] in [s] at or after [from], or `-1`.
+///
+/// ## Params
+/// - [s]: Haystack string.
+/// - [from]: Starting byte offset.
+/// - [needle]: Substring to locate.
+///
+/// ## Returns
+/// Byte offset of first match, or `-1`.
+str_find_substr_from(s: Utf8String, from: int, needle: Utf8String) -> int {
+  nlen = needle.byte_len;
+  start = if from < 0 then 0 else from;
+  if nlen == 0 { if start <= s.byte_len then start else -1 } else if start + nlen > s.byte_len { -1 } else {
+    limit = s.byte_len - nlen;
+    loop {
+      initial i = start;
+      initial .hit = -1;
+      while i <= limit && hit < 0;
+      if str_starts_with_at(s, i, needle) {
+        hit' = i;
+      };
+      i' = i + 1;
+    }.hit
+  }
+}
+
+/// Returns `true` iff [s] contains substring [needle].
+///
+/// ## Params
+/// - [s]: Haystack string.
+/// - [needle]: Substring to search for.
+///
+/// ## Returns
+/// `true` iff [needle] occurs inside [s].
+str_contains_substr(s: Utf8String, needle: Utf8String) -> bool = str_find_substr_from(s, 0, needle) >= 0;
+
+/// Lowercases ASCII `'A'..='Z'` bytes in [s], preserving all other bytes.
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+///
+/// ## Returns
+/// ASCII-lowercased string.
+str_to_ascii_lower(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  loop {
+    initial i = 0;
+    initial .out = "";
+    while i < n;
+    b = str_byte(s, i);
+    if b < 128 {
+      c = if is_ascii_upper(b) then b + 32 else b;
+      cp = if c >= 0 && c <= 127 then c else 0;
+      out' = out ++ from_codepoint(cp);
+      i' = i + 1;
+    } else {
+      w = utf8_width_at(s, i);
+      out' = out ++ str_slice_bytes(s, i, i + w);
+      i' = i + w;
+    };
+  }.out
+}
+
+/// Returns the UTF-8 byte width (`1..=4`) of the scalar starting at byte offset [pos] in [s].
+///
+/// ## Params
+/// - [s]: Valid UTF-8 string.
+/// - [pos]: Byte offset.
+///
+/// ## Returns
+/// Byte width in `1..=4`.
+utf8_width_at(s: Utf8String, pos: int) -> int {
+  b0 = str_byte(s, pos);
+  if b0 < 0 || b0 < 128 { 1 } else if b0 < 224 { 2 } else if b0 < 240 { 3 } else { 4 }
+}
+
+/// Converts UTF-8 string [s] into its raw byte array (`0..=255`).
+///
+/// ## Params
+/// - [s]: UTF-8 string.
+///
+/// ## Returns
+/// Array of unsigned UTF-8 bytes.
+str_to_byte_list(s: Utf8String) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < s.byte_len;
+  out' = out.push(bitAnd(str_byte(s, i), 255));
+}.out;
+
+/// Returns `true` iff integer byte arrays [a] and [b] are element-for-element equal.
+///
+/// ## Params
+/// - [a]: Left byte array.
+/// - [b]: Right byte array.
+///
+/// ## Returns
+/// `true` when lengths and every element match.
+bytes_list_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if get_int(a, i, 0) != get_int(b, i, 0) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Encodes unsigned integer [v] as [width] big-endian bytes (`0..=255`).
+///
+/// ## Params
+/// - [v]: Non-negative integer value.
+/// - [width]: Byte width (`1`, `2`, `4`, or `8`).
+///
+/// ## Returns
+/// Big-endian `[int]` byte vector of length [width].
+uint_to_be_bytes(v: int, width: int) -> [int] {
+  w = if width < 1 then 1 else width;
+  loop i {
+    initial .out: [int] = [];
+    while i < w;
+    raw_shift = (w - 1 - i) * 8;
+    shift = if raw_shift >= 0 then raw_shift else 0;
+    out' = out.push(bitAnd(shr(v, shift), 255));
+  }.out
+}
+
+/// Decodes [width] big-endian unsigned bytes from [bs] starting at [off].
+///
+/// ## Params
+/// - [bs]: Byte array (`0..=255`).
+/// - [off]: Starting byte index.
+/// - [width]: Byte count (`1..=8`).
+///
+/// ## Returns
+/// Decoded non-negative integer.
+be_bytes_to_uint(bs: [int], off: int, width: int) -> int = loop i {
+  initial .acc = 0;
+  while i < width;
+  b = bitAnd(get_int(bs, off + i, 0), 255);
+  acc' = shl(acc, 8) + b;
+}.acc;
+
+/// Parses a non-empty ASCII unsigned decimal integer string [s].
+///
+/// ## Params
+/// - [s]: Candidate decimal digit string.
+///
+/// ## Returns
+/// `#some(int)` on valid digits, or `#none`.
+parse_dec_uint(s: Utf8String) -> #some(int) | #none = if s.byte_len == 0 { #none } else {
+  st = loop i {
+    initial .ok = true;
+    initial .acc = 0;
+    while i < s.byte_len && ok;
+    b = str_byte(s, i);
+    if is_ascii_digit(b) {
+      acc' = acc * 10 + (b - 48);
+    } else {
+      ok' = false;
+    };
+  };
+  if st.ok then #some(st.acc) else #none
+};
+
+/// Parses an ASCII signed decimal integer string [s] (optional leading `'-'`).
+///
+/// ## Params
+/// - [s]: Candidate signed decimal string.
+///
+/// ## Returns
+/// `#some(int)` on valid signed digits, or `#none`.
+parse_dec_int(s: Utf8String) -> #some(int) | #none = if s.byte_len == 0 { #none } else if str_byte(s, 0)
+  == 45 {
+  match parse_dec_uint(str_slice_bytes(s, 1, s.byte_len)) { #none -> #none, #some(v) -> #some(-v) }
+} else { parse_dec_uint(s) };
+
+/// Trims trailing `'\n'` bytes from [s] (matching Rust `trim_end_matches('\n')`).
+///
+/// ## Params
+/// - [s]: Input string.
+///
+/// ## Returns
+/// Substring with trailing `'\n'` stripped.
+str_trim_end_nl(s: Utf8String) -> Utf8String {
+  end = loop {
+    initial .j = s.byte_len;
+    while j > 0 && str_byte(s, j - 1) == 10;
+    j' = j - 1;
+  }.j;
+  str_slice_bytes(s, 0, end)
+}
+
+/// Strips trailing `\r` from [s] if present.
+///
+/// ## Params
+/// - [s]: Input line string.
+///
+/// ## Returns
+/// Line without trailing carriage return.
+str_strip_trailing_cr(s: Utf8String) -> Utf8String = if s.byte_len > 0 && str_byte(s, s.byte_len - 1) == 13 {
+  str_slice_bytes(s, 0, s.byte_len - 1)
+} else { s };
+
+/// Trims trailing ASCII whitespace from [s] (matching Rust `str::trim_end`).
+///
+/// ## Params
+/// - [s]: Input string.
+///
+/// ## Returns
+/// String with trailing ASCII spaces/tabs/newlines removed.
+str_trim_end_ascii(s: Utf8String) -> Utf8String {
+  end = loop {
+    initial .j = s.byte_len;
+    while j > 0;
+    b = str_byte(s, j - 1);
+    if b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12 {
+      j' = j - 1;
+    } else {
+      break;
+    };
+  }.j;
+  str_slice_bytes(s, 0, end)
+}
+
+/// Returns `true` iff [s] is empty or contains only ASCII whitespace.
+///
+/// ## Params
+/// - [s]: Input string.
+///
+/// ## Returns
+/// `true` when blank.
+str_is_blank(s: Utf8String) -> bool = loop i {
+  initial .ok = true;
+  while i < s.byte_len && ok;
+  b = str_byte(s, i);
+  if !(b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12) {
+    ok' = false;
+  };
+}.ok;
+
+/// Formats a non-negative integer [v] as a fixed [width]-digit lowercase hex string with leading zeros.
+///
+/// ## Params
+/// - [v]: Non-negative integer value.
+/// - [width]: Exact hex digit count (`>= 1`).
+///
+/// ## Returns
+/// Zero-padded lowercase hex string.
+uint_to_hex_padded(v: int, width: int) -> Utf8String {
+  w = if width < 1 then 1 else width;
+  loop i {
+    initial .out = "";
+    while i < w;
+    raw_shift = (w - 1 - i) * 4;
+    shift = if raw_shift >= 0 then raw_shift else 0;
+    nib = bitAnd(shr(v, shift), 15);
+    cp = if nib >= 0 && nib <= 9 then 48 + nib else if nib >= 10 && nib <= 15 then 87 + nib else 48;
+    out' = out ++ from_codepoint(if cp >= 48 && cp <= 102 then cp else 48);
+  }.out
+}

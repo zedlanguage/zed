@@ -1,0 +1,137 @@
+//! Deterministic multi-unit linker facade unifying frontiers, mangling, shims, interp, and origin maps.
+//!
+//! Mirrors: crates/zed-driver/src/unit_link.rs (`R2-03`) in pure `DotAssign` Zed (`PortCaps = []`).
+
+import diag.bag.{DiagBag, diag_bag_error_count, diag_bag_has_errors};
+
+import driver.s2_core.types.{DriverError};
+
+import driver.unit_link.frontier.{FrontierPlan, compute_import_frontiers};
+
+import driver.unit_link.interp.{InterpShimLines, collect_import_erasure_edits, interp_shims_render};
+
+import driver.unit_link_map.{LinkedSpanMap};
+
+import driver.unit_link_shims.{OverloadShimRegistry};
+
+import driver.unit_link_ufcs.{
+  FieldUfcsCandidate,
+  MangleDefInfo,
+  UnitDraftSpec,
+  assemble_draft_mapped,
+  build_mangle_table,
+};
+
+import driver.workspace_ext.{apply_erased_decl_spans};
+
+import driver.workspace_fs.{TextSpanEdit};
+
+import zir.arr.{get_int};
+
+/// Complete multi-unit compilation output summary (`CompiledWorkspace`).
+///
+/// ## Fields
+/// - [unit_count]: Number of loaded units (`1` on single-file fast path).
+/// - [linked_source]: Linked canonical source text fed into the `Check <-> PE` pipeline.
+/// - [parallel_link_units]: Units prepared in parallel import frontier batches.
+/// - [has_compiled]: `true` when downstream compilation completed.
+/// - [diagnostics]: Unified diagnostics across workspace and linked compilation.
+struct CompiledWorkspaceSummary {
+  unit_count: int,
+  linked_source: Utf8String | #none,
+  parallel_link_units: int,
+  has_compiled: bool,
+  diagnostics: DiagBag,
+}
+
+/// Returns `true` if any error diagnostic prevented compilation (`CompiledWorkspace::has_errors`).
+///
+/// ## Params
+/// - [cw]: Compiled workspace summary.
+///
+/// ## Returns
+/// `true` iff `cw.diagnostics` has errors.
+compiled_workspace_has_errors(cw: CompiledWorkspaceSummary) -> bool = diag_bag_has_errors(cw.diagnostics);
+
+/// Verifies compilation succeeded cleanly, returning `#err(#errCompileFailed)` or `#err(#errMissingEntry)`.
+///
+/// ## Params
+/// - [cw]: Compiled workspace summary.
+///
+/// ## Returns
+/// `#ok(Utf8String)` linked source or `#err(DriverError)`.
+compiled_workspace_require_linked(cw: CompiledWorkspaceSummary) -> #ok(Utf8String)
+  | #err(DriverError) = if compiled_workspace_has_errors(cw) {
+  #err(#errCompileFailed(diag_bag_error_count(cw.diagnostics), "workspace compilation failed"))
+} else if !cw.has_compiled { #err(#errMissingEntry) } else {
+  match cw.linked_source { #none -> #err(#errMissingEntry), src -> #ok(src) }
+};
+
+/// Input unit bundle for [link_workspace_units_mapped].
+///
+/// ## Fields
+/// - [draft]: Base [UnitDraftSpec].
+/// - [import_spans]: Import spans `(start, end, is_top_level)` to erase.
+/// - [erased_decls]: Unreachable declaration byte spans `(start, end)` to prune.
+struct LinkUnitBundle { draft: UnitDraftSpec, import_spans: [(int, int, bool)], erased_decls: [(int, int)] }
+
+/// Executes the pure multi-unit linking pipeline: frontier batching, import erasure, dead-decl pruning, draft
+/// assembly, shim emission, and origin span-map construction.
+///
+/// ## Params
+/// - [entry_unit]: Entry unit ID.
+/// - [compile_order]: Dependency-first topological unit IDs.
+/// - [imports_by_unit]: Direct internal import adjacency indexed by unit ID.
+/// - [bundles]: Per-unit [LinkUnitBundle] indexed by unit ID.
+/// - [defs]: Workspace definitions for symbol mangling.
+/// - [field_cands]: Field-vs-UFCS candidates.
+/// - [is_ufcs]: UFCS decision flags per candidate.
+/// - [interp_shims]: Accumulated string-interpolation overload shims.
+/// - [extra_shim_code]: Rendered overload forwarding shims.
+/// - [workers]: Requested parallel worker count.
+///
+/// ## Returns
+/// `(linked_source, LinkedSpanMap, FrontierPlan, mangle_map)`.
+link_workspace_units_mapped(
+  entry_unit: int,
+  compile_order: [int],
+  imports_by_unit: [[int]],
+  bundles: [LinkUnitBundle],
+  defs: [MangleDefInfo],
+  field_cands: [FieldUfcsCandidate],
+  is_ufcs: [bool],
+  interp_shims: InterpShimLines,
+  extra_shim_code: Utf8String,
+  workers: int,
+) -> (Utf8String, LinkedSpanMap, FrontierPlan, Map(int, Utf8String)) {
+  (mangled, _used_ov) = build_mangle_table(entry_unit, defs);
+  frontier = compute_import_frontiers(bundles.len, compile_order, imports_by_unit, workers);
+  drafts = loop i {
+    initial .out: [UnitDraftSpec] = [];
+    while i < compile_order.len;
+    uid = get_int(compile_order, i, -1);
+    out' = match bundles[uid] {
+      #outOfBounds -> out,
+      b -> {
+        e1 = collect_import_erasure_edits(b.draft.source, b.import_spans, b.draft.base_edits);
+        e2 = apply_erased_decl_spans(b.erased_decls, e1);
+        out.push(b.draft with { base_edits = e2 })
+      },
+    };
+  }.out;
+  interp_tail = interp_shims_render(interp_shims);
+  combined_shims = if interp_tail.byte_len == 0 { extra_shim_code } else if extra_shim_code.byte_len == 0 {
+    interp_tail
+  } else { extra_shim_code ++ "\n" ++ interp_tail };
+  (linked, _ends, span_map, _rws) = assemble_draft_mapped(drafts, field_cands, is_ufcs, combined_shims);
+  (linked, span_map, frontier, mangled)
+}
+
+/// Checks whether an [OverloadShimRegistry] holds zero forwarding groups.
+///
+/// ## Params
+/// - [reg]: Overload shim registry.
+///
+/// ## Returns
+/// `true` when empty.
+overload_registry_is_empty(reg: OverloadShimRegistry) -> bool = reg.groups.len == 0;

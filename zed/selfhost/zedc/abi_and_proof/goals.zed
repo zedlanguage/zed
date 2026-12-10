@@ -1,0 +1,405 @@
+//! Translate checked integer and boolean surface propositions into sealed replay goals.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/goals.rs 1-to-1 with conjunction/equality splitting and
+//! `verify.tactics` / `verify.discharge` witness generation.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId};
+
+import verify.discharge.{discharge_run};
+
+import verify.discharge.types.{BinderDomain, ObligationBinder, OptProofTerm};
+
+import verify.discharge.types_ops.{
+  discharge_config_default,
+  discharge_request_soundness,
+  obligation_binder_new,
+};
+
+import verify.proof_kernel.{kernel_encode_proof_term, kernel_max_eval_points, kernel_verify};
+
+import verify.proof_kernel.context.{LawContext};
+
+import verify.proof_kernel.expr.{ProofExpr, expr_bool, expr_eq, expr_implies, expr_le, expr_or, expr_var};
+
+import verify.proof_kernel.term.{EvalBinding, EvalTerm, ImpliesTerm, ProofTerm};
+
+import verify.tactics.{tactics_default_budget, tactics_prove_with_kernel};
+
+import zedc.abi_and_proof.goals_translate.{translate_contract_expr};
+
+/// Surface contract obligation kind eligible for replayable certificate lowering.
+///
+/// Mirrors `SurfaceObligationKind`.
+type SurfaceObligationKind = #ensure | #loopInvariant | #structInvariant | #law | #other;
+
+/// Sealed contract replay goal lowered from checked surface contracts.
+///
+/// Mirrors `Goal`.
+///
+/// ## Fields
+/// - [proposition]: Full implication `p1 => (p2 => ... => conclusion)`.
+/// - [premises]: Active precondition and domain-bound premises.
+/// - [conclusion]: Target atomic conclusion proposition.
+/// - [vars]: Integer variable binders.
+/// - [bools]: Boolean variable binders.
+/// - [cached_term]: Optional pre-verified `ProofTerm`.
+struct Goal {
+  proposition: ProofExpr,
+  premises: [ProofExpr],
+  conclusion: ProofExpr,
+  vars: [SymId],
+  bools: [SymId],
+  cached_term: OptProofTerm,
+}
+
+/// Returns `true` iff [kind] is eligible for certificate lowering.
+///
+/// ## Params
+/// - [kind]: Surface obligation kind.
+///
+/// ## Returns
+/// `true` for `#ensure`, `#loopInvariant`, `#structInvariant`, and `#law`.
+obligation_kind_supported(kind: SurfaceObligationKind) -> bool = match kind {
+  #ensure -> true,
+  #loopInvariant -> true,
+  #structInvariant -> true,
+  #law -> true,
+  #other -> false,
+};
+
+/// Re-exports `translate_contract_expr` from `zedc.abi_and_proof.goals_translate`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [it]: Symbol interner.
+/// - [root]: Contract expression handle.
+/// - [vars]: In-scope binder symbols.
+///
+/// ## Returns
+/// `#ok(ProofExpr)` or `#err(reason)`.
+goal_translate_expr(ast: AstArena, it: StringInterner, root: ExprId, vars: [SymId]) -> #ok(ProofExpr)
+  | #err(Utf8String) = translate_contract_expr(ast, it, root, vars);
+
+/// Extracts integer and boolean binder lists from [params] using surface type names.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [it]: Symbol interner.
+/// - [params]: Parameter declarations.
+///
+/// ## Returns
+/// `(int_vars, bool_vars)` pair.
+binder_vars_from_params(ast: AstArena, it: StringInterner, params: [Param]) -> ([SymId], [SymId]) {
+  st = loop i {
+    initial .ints: [SymId] = [];
+    initial .bools: [SymId] = [];
+    while i < params.len;
+    (ints', bools') = match params[i] {
+      #outOfBounds -> (ints, bools),
+      p -> match p.ty {
+        #none -> (ints, bools),
+        tid -> match arena_ty(ast, tid) {
+          #name(path) -> if path.len == 1 {
+            nm = match path[0] {
+              #outOfBounds -> "",
+              s -> match interner_resolve(it, s) { #none -> "", x -> x },
+            };
+            if nm == "int" { (ints.push(p.name), bools) } else if nm == "bool" {
+              (ints, bools.push(p.name))
+            } else { (ints, bools) }
+          } else { (ints, bools) },
+          #range(_) -> (ints.push(p.name), bools),
+          _ -> (ints, bools),
+        },
+      },
+    };
+  };
+  (st.ints, st.bools)
+}
+
+/// Splits conjunctions and integer equalities into individual replay goals matching `lower_goals`.
+local split_conclusions(target: ProofExpr, has_ints: bool, has_bools: bool) -> [ProofExpr] {
+  can_split = has_ints && !has_bools;
+  loop {
+    initial stk: [ProofExpr] = [target];
+    initial .out: [ProofExpr] = [];
+    while stk.len > 0;
+    empty_stk: [ProofExpr] = [];
+    (stk', out') = match stk.pop() {
+      #empty -> (empty_stk, out),
+      (rest, node) -> match node {
+        #binary(b) -> if can_split && b.op == #and { (rest.push(b.rhs).push(b.lhs), out) } else if can_split
+          && b.op == #eq { (rest, out.push(expr_le(b.lhs, b.rhs)).push(expr_le(b.rhs, b.lhs))) } else {
+          (rest, out.push(node))
+        },
+        _ -> (rest, out.push(node)),
+      },
+    };
+  }.out
+}
+
+/// Builds a right-nested implication chain `p0 => (p1 => ... => concl)`.
+local fold_implies_expr(premises: [ProofExpr], concl: ProofExpr) -> ProofExpr {
+  loop {
+    initial i = premises.len - 1;
+    initial .acc = concl;
+    while i >= 0;
+    acc' = match premises[i] { #outOfBounds -> acc, p -> expr_implies(p, acc) };
+    i' = i - 1;
+  }.acc
+}
+
+/// Peels chained `.implies(rhs)` method calls off [expr], returning `(inner_expr, extra_antecedents)`.
+local peel_implies_chain(ast: AstArena, it: StringInterner, expr: ExprId) -> (ExprId, [ExprId]) {
+  st = loop {
+    initial .cur = expr;
+    initial .extra: [ExprId] = [];
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #methodCall(mc) -> {
+        is_imp = match interner_resolve(it, mc.method) { #none -> false, nm -> nm == "implies" };
+        if is_imp && mc.args.len == 1 {
+          match mc.args[0] {
+            #outOfBounds -> {
+              done' = true;
+            },
+            arg -> match arg.value {
+              #none -> {
+                done' = true;
+              },
+              rhs -> {
+                extra' = extra.push(mc.receiver);
+                cur' = rhs;
+              },
+            },
+          };
+        } else {
+          done' = true;
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (st.cur, st.extra)
+}
+
+/// Lowers a surface contract expression and `@require(...)` annotations into replayable [Goal] values.
+///
+/// Mirrors `lower_goals`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [it]: Symbol interner.
+/// - [params]: Enclosing callable parameters.
+/// - [annots]: Enclosing annotations (extracting `@require` preconditions).
+/// - [expr]: Target contract expression ID.
+///
+/// ## Returns
+/// `#ok([Goal])` or `#err(reason)`.
+lower_contract_goals(
+  ast: AstArena,
+  it: StringInterner,
+  params: [Param],
+  annots: [Annot],
+  expr: ExprId,
+) -> #ok([Goal]) | #err(Utf8String) {
+  (vars, bools) = binder_vars_from_params(ast, it, params);
+  names = vars ++ bools;
+  (inner_expr, extra_prems) = peel_implies_chain(ast, it, expr);
+  match translate_contract_expr(ast, it, inner_expr, names) {
+    #err(e) -> #err(e),
+    #ok(target) -> match collect_require_premises(ast, it, annots, extra_prems, names, bools) {
+      #err(e) -> #err(e),
+      #ok(premises) -> {
+        concls = split_conclusions(target, vars.len > 0, bools.len > 0);
+        goals = loop i {
+          initial .out: [Goal] = [];
+          while i < concls.len;
+          out' = match concls[i] {
+            #outOfBounds -> out,
+            c -> out.push(
+              Goal(
+                proposition: fold_implies_expr(premises, c),
+                premises:,
+                conclusion: c,
+                vars:,
+                bools:,
+                cached_term: #ptNone,
+              ),
+            ),
+          };
+        }.out;
+        #ok(goals)
+      },
+    },
+  }
+}
+
+/// Translates `@require(...)` annotations, peeled `.implies(...)` antecedents, and boolean exclusions.
+local collect_require_premises(
+  ast: AstArena,
+  it: StringInterner,
+  annots: [Annot],
+  extra_prems: [ExprId],
+  names: [SymId],
+  bools: [SymId],
+) -> #ok([ProofExpr]) | #err(Utf8String) {
+  s1 = loop i {
+    initial .out: [ProofExpr] = [];
+    initial .err: Utf8String | #none = #none;
+    while i < annots.len && match err { #none -> true, _ -> false };
+    (out', err') = match annots[i] {
+      #outOfBounds -> (out, err),
+      a -> {
+        is_req = match interner_resolve(it, a.name) { #none -> false, nm -> nm == "require" };
+        if is_req {
+          arg0 = match a.args[0] { #outOfBounds -> #none, ca -> ca.value };
+          match arg0 {
+            #none -> (out, "missing precondition"),
+            eid -> match translate_contract_expr(ast, it, eid, names) {
+              #err(e) -> (out, e),
+              #ok(pe) -> (out.push(pe), err),
+            },
+          }
+        } else { (out, err) }
+      },
+    };
+  };
+  match s1.err {
+    #none -> append_extra_and_bool_premises(ast, it, s1.out, extra_prems, names, bools),
+    e -> #err(e),
+  }
+}
+
+/// Appends peeled `.implies` expressions and boolean excluded-middle axioms onto [base].
+local append_extra_and_bool_premises(
+  ast: AstArena,
+  it: StringInterner,
+  base: [ProofExpr],
+  extra_prems: [ExprId],
+  names: [SymId],
+  bools: [SymId],
+) -> #ok([ProofExpr]) | #err(Utf8String) {
+  s2 = loop j {
+    initial .out = base;
+    initial .err: Utf8String | #none = #none;
+    while j < extra_prems.len && match err { #none -> true, _ -> false };
+    eid = extra_prems[j] else #outOfBounds -> -1;
+    match translate_contract_expr(ast, it, eid, names) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(pe) -> {
+        out' = out.push(pe);
+      },
+    };
+  };
+  match s2.err {
+    #none -> {
+      all = loop k {
+        initial .out = s2.out;
+        while k < bools.len;
+        out' = match bools[k] {
+          #outOfBounds -> out,
+          b -> {
+            v = expr_var(b);
+            out.push(expr_or(expr_eq(v, expr_bool(false)), expr_eq(v, expr_bool(true))))
+          },
+        };
+      }.out;
+      #ok(all)
+    },
+    e -> #err(e),
+  }
+}
+
+/// Synthesizes a candidate [ProofTerm] for [goal] using either `#eval` or Omega/Presburger.
+local build_candidate_proof_term(goal: Goal, laws: LawContext) -> #ok(ProofTerm) | #err(Utf8String) {
+  if goal.vars.len == 0 {
+    doms = loop i {
+      initial .acc: [EvalBinding] = [];
+      while i < goal.bools.len;
+      acc' = match goal.bools[i] { #outOfBounds -> acc, v -> acc.push(EvalBinding(var: v, domain: #bool)) };
+    }.acc;
+    eval_t: ProofTerm = #eval(EvalTerm(domains: doms, max_points: kernel_max_eval_points()));
+    wrapped = loop {
+      initial i = goal.premises.len - 1;
+      initial .t = eval_t;
+      while i >= 0;
+      t' = match goal.premises[i] { #outOfBounds -> t, p -> #implies(ImpliesTerm(assume: p, then_proof: t)) };
+      i' = i - 1;
+    }.t;
+    #ok(wrapped)
+  } else {
+    match tactics_prove_with_kernel(
+      laws,
+      goal.vars,
+      goal.premises,
+      goal.conclusion,
+      tactics_default_budget(),
+    ) {
+      #ok(#proved(_thm, pt, _fc)) -> #ok(pt),
+      _ -> #err("integer contract has no checked certificate"),
+    }
+  }
+}
+
+/// Synthesizes and verifies an encoded `ProofTerm` witness for [goal] against [laws].
+///
+/// Mirrors `Goal::witness`.
+///
+/// ## Params
+/// - [goal]: Lowered contract goal.
+/// - [laws]: Sealed law context.
+///
+/// ## Returns
+/// `#ok(encoded_proof_bytes)` or `#err(reason)`.
+goal_witness_bytes(goal: Goal, laws: LawContext) -> #ok([int]) | #err(Utf8String) {
+  match goal.cached_term {
+    #ptSome(term) -> match kernel_verify(laws, goal.proposition, term) {
+      #err(_) -> #err("cached contract witness failed kernel verification"),
+      #ok(_) -> #ok(kernel_encode_proof_term(term)),
+    },
+    #ptNone -> match build_candidate_proof_term(goal, laws) {
+      #err(e) -> #err(e),
+      #ok(term) -> {
+        b1 = loop i {
+          initial .acc: [ObligationBinder] = [];
+          while i < goal.vars.len;
+          dom: BinderDomain = #bdInt;
+          acc' = match goal.vars[i] { #outOfBounds -> acc, v -> acc.push(obligation_binder_new(v, dom)) };
+        }.acc;
+        binders = loop j {
+          initial .acc = b1;
+          while j < goal.bools.len;
+          dom: BinderDomain = #bdBool;
+          acc' = match goal.bools[j] { #outOfBounds -> acc, v -> acc.push(obligation_binder_new(v, dom)) };
+        }.acc;
+        req = discharge_request_soundness("contract", binders, goal.conclusion) with {
+          premises = goal.premises,
+          rung8_proof = #ptSome(term),
+          law_ctx = #lcSome(laws),
+        };
+        verdict = discharge_run(req, discharge_config_default());
+        ok_r8 = match verdict.rung8_verified { #r8Ok(_) -> true, _ -> false };
+        if ok_r8 {
+          match verdict.witness_term {
+            #ptSome(wt) -> #ok(kernel_encode_proof_term(wt)),
+            #ptNone -> #err("missing contract witness"),
+          }
+        } else { #err("contract proof failed kernel discharge") }
+      },
+    },
+  }
+}

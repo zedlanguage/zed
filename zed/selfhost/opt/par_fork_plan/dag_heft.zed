@@ -1,0 +1,300 @@
+//! Communication-aware HEFT upward ranking, LPT work ranking, and greedy EFT lane assignment for chunks.
+//!
+//! Mirrors: crates/zed-opt/src/par_fork_plan/dag_coarsen.rs (`compute_heft_lpt_schedule` and
+//! `choose_dag_fork_mode`) in pure `SyntaxMode::DotAssign` Zed, split from `opt.par_fork_plan.dag_coarsen` so
+//! every file stays `<= 500` LOC and every fn `<= 80` LOC.
+//!
+//! ## Invariants
+//! - Schedules over all direct quotient transfers, charging `comm_cost_us` between distinct lanes (`0` on
+//!   same lane).
+//! - List scheduling order matches Rust `(heft_rank DESC, lpt_rank DESC, chunk_id ASC)`.
+//! - Greedy EFT assignment breaks ties toward the smallest worker lane index.
+
+import ds.id.{fill_ints, iota_ints, set_int};
+
+import num.int.convert.{U64_MAX};
+
+import opt.par_fork_plan.dag_coarsen_types.{
+  ChunkTransfer,
+  CoarsenedChunk,
+  empty_chunk_transfer,
+  empty_coarsened_chunk,
+};
+
+import opt.par_fork_plan.types.{PlanWorkQuantum, sat_add_u64, wq_zero};
+
+import zir.arr.{concat_ints, get_int};
+
+import zir.ir_ops.{ForkMode};
+
+/// Incoming quotient transfer predecessor `(src_chunk, comm_cost_us)`.
+///
+/// ## Fields
+/// - [src]: Predecessor chunk index.
+/// - [cost]: Cross-lane communication latency (`us`).
+struct PredTransfer { src: int, cost: int }
+
+/// Output of deterministic HEFT upward ranking, LPT ranking, and greedy EFT lane assignment.
+///
+/// ## Fields
+/// - [heft_rank]: Upward critical-path rank per chunk.
+/// - [lpt_rank]: LPT work rank per chunk.
+/// - [heft_lane]: Assigned virtual worker lane per chunk.
+/// - [est_finish]: Estimated earliest finish time per chunk.
+struct HeftSchedule { heft_rank: [int], lpt_rank: [int], heft_lane: [int], est_finish: [int] }
+
+/// Allocates an array of [n] empty `[PredTransfer]` lists.
+local make_empty_pred_lists(n: int) -> [[PredTransfer]] {
+  empty_row: [PredTransfer] = [];
+  loop i {
+    initial .out: [[PredTransfer]] = [];
+    while i < n;
+    out' = out.push(empty_row);
+  }.out
+}
+
+/// Appends [pt] to nested list `lists[idx]` preserving Perceus `RC=1` ownership.
+local push_nested_pred(lists: [[PredTransfer]], idx: int, pt: PredTransfer) -> [[PredTransfer]] = if idx >= 0
+  && idx < lists.len {
+  empty_row: [PredTransfer] = [];
+  empty_all: [[PredTransfer]] = [];
+  cur = lists[idx] else #outOfBounds -> empty_row;
+  lists.set(idx, cur.push(pt)) else #outOfBounds -> empty_all
+} else { lists };
+
+/// Sorts chunk IDs `0..<c_count` descending by `(heft_rank, lpt_rank)` and ascending by `chunk_id`.
+///
+/// ## Params
+/// - [c_count]: Chunk count.
+/// - [heft_rank]: HEFT upward ranks.
+/// - [lpt_rank]: LPT work ranks.
+///
+/// ## Returns
+/// Deterministic HEFT list-scheduling order.
+local sort_heft_order(c_count: int, heft_rank: [int], lpt_rank: [int]) -> [int] {
+  xs = iota_ints(c_count);
+  if c_count <= 1 { xs } else {
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < c_count;
+      cur' = loop {
+        initial pos = 0;
+        initial .out: [int] = [];
+        while pos < c_count;
+        mid = min(pos + w, c_count);
+        hi = min(pos + w * 2, c_count);
+        merged = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .m: [int] = [];
+          while l < mid || r < hi;
+          a = get_int(cur, l, 0);
+          b = get_int(cur, r, 0);
+          ha = get_int(heft_rank, a, 0);
+          hb = get_int(heft_rank, b, 0);
+          la = get_int(lpt_rank, a, 0);
+          lb = get_int(lpt_rank, b, 0);
+          le = ha > hb || ha == hb && (la > lb || la == lb && a <= b);
+          if r >= hi || l < mid && le {
+            m' = m.push(a);
+            l' = l + 1;
+          } else {
+            m' = m.push(b);
+            r' = r + 1;
+          };
+        }.m;
+        out' = concat_ints(out, merged);
+        pos' = hi;
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Builds incoming transfer predecessor lists and FIFO Kahn topological order from quotient [transfers].
+///
+/// ## Params
+/// - [c_count]: Chunk count.
+/// - [transfers]: Direct quotient outgoing transfer lists sorted ascending by `dst`.
+///
+/// ## Returns
+/// Record carrying `.preds` and `.topo`.
+local build_chunk_topo(c_count: int, transfers: [[ChunkTransfer]]) -> {
+  preds: [[PredTransfer]],
+  topo: [int],
+} {
+  empty_tr: [ChunkTransfer] = [];
+  prep = loop u {
+    initial .indeg = fill_ints(c_count, 0);
+    initial .preds = make_empty_pred_lists(c_count);
+    while u < c_count;
+    out_u = transfers[u] else #outOfBounds -> empty_tr;
+    inner = loop j {
+      initial .ci = indeg;
+      initial .cp = preds;
+      while j < out_u.len;
+      tr = out_u[j] else #outOfBounds -> empty_chunk_transfer();
+      cp' = push_nested_pred(cp, tr.dst, PredTransfer(src: u, cost: tr.cost));
+      ci' = set_int(ci, tr.dst, get_int(ci, tr.dst, 0) + 1);
+    };
+    indeg' = inner.ci;
+    preds' = inner.cp;
+  };
+  q0 = loop i {
+    initial .q: [int] = [];
+    while i < c_count;
+    if get_int(prep.indeg, i, 0) == 0 {
+      q' = q.push(i);
+    };
+  }.q;
+  ord = loop {
+    initial q = q0;
+    initial indeg = prep.indeg;
+    initial .res: [int] = [];
+    initial head = 0;
+    while head < q.len;
+    u = get_int(q, head, 0);
+    out_u = transfers[u] else #outOfBounds -> empty_tr;
+    step = loop j {
+      initial .cq = q;
+      initial .ci = indeg;
+      while j < out_u.len;
+      v = (out_u[j] else #outOfBounds -> empty_chunk_transfer()).dst;
+      nd = get_int(ci, v, 0) - 1;
+      ci' = set_int(ci, v, nd);
+      if nd == 0 {
+        cq' = cq.push(v);
+      };
+    };
+    res' = res.push(u);
+    q' = step.cq;
+    indeg' = step.ci;
+    head' = head + 1;
+  }.res;
+  .preds = prep.preds;
+  .topo = ord;
+}
+
+/// Assigns greedy earliest-finish-time worker lanes in deterministic HEFT [order], charging cross-lane
+/// communication latency for predecessors placed on a different lane.
+///
+/// ## Params
+/// - [c_count]: Chunk count.
+/// - [order]: HEFT-sorted chunk order.
+/// - [quanta]: Chunk quanta.
+/// - [preds]: Incoming [PredTransfer] lists per chunk.
+/// - [workers]: Logical worker count (`1..=c_count`).
+///
+/// ## Returns
+/// Record with `.lanes` and `.efts`.
+local assign_heft_lanes(
+  c_count: int,
+  order: [int],
+  quanta: [PlanWorkQuantum],
+  preds: [[PredTransfer]],
+  workers: int,
+) -> { lanes: [int], efts: [int] } {
+  empty_ps: [PredTransfer] = [];
+  def_pt = PredTransfer(src: 0, cost: 0);
+  sched = loop oi {
+    initial lane_avail = fill_ints(workers, 0);
+    initial .lanes = fill_ints(c_count, 0);
+    initial .efts = fill_ints(c_count, 0);
+    while oi < order.len;
+    u = get_int(order, oi, 0);
+    ps = preds[u] else #outOfBounds -> empty_ps;
+    w = max((quanta[u] else #outOfBounds -> wq_zero()).work_ub_us, 1);
+    best = loop l {
+      initial .bl = 0;
+      initial .be = U64_MAX;
+      while l < workers;
+      ready_t = loop j {
+        initial .rt = 0;
+        while j < ps.len;
+        pt = ps[j] else #outOfBounds -> def_pt;
+        comm = if get_int(lanes, pt.src, 0) == l then 0 else pt.cost;
+        rt' = max(rt, get_int(efts, pt.src, 0) + comm);
+      }.rt;
+      eft = sat_add_u64(max(get_int(lane_avail, l, 0), ready_t), w);
+      if eft < be {
+        be' = eft;
+        bl' = l;
+      };
+    };
+    lane_avail' = set_int(lane_avail, best.bl, best.be);
+    lanes' = set_int(lanes, u, best.bl);
+    efts' = set_int(efts, u, best.be);
+  };
+  .lanes = sched.lanes;
+  .efts = sched.efts;
+}
+
+/// Computes communication-aware HEFT upward ranks, LPT ranks, and virtual EFT worker lane assignments.
+///
+/// ## Params
+/// - [quanta]: Aggregated `PlanWorkQuantum` per chunk.
+/// - [transfers]: Direct quotient outgoing `ChunkTransfer` lists per chunk.
+/// - [workers]: Logical worker lane count (`1..=quanta.len`).
+///
+/// ## Returns
+/// Populated [HeftSchedule].
+compute_heft_lpt_schedule(
+  quanta: [PlanWorkQuantum],
+  transfers: [[ChunkTransfer]],
+  workers: int,
+) -> HeftSchedule {
+  c_count = quanta.len;
+  empty_tr: [ChunkTransfer] = [];
+  kt = build_chunk_topo(c_count, transfers);
+  // Reverse topological sweep for communication-aware HEFT upward rank and LPT work rank.
+  ranks = loop i {
+    initial .hr = fill_ints(c_count, 0);
+    initial .lr = fill_ints(c_count, 0);
+    while i < kt.topo.len;
+    u = get_int(kt.topo, kt.topo.len - 1 - i, 0);
+    w = max((quanta[u] else #outOfBounds -> wq_zero()).work_ub_us, 1);
+    out_u = transfers[u] else #outOfBounds -> empty_tr;
+    max_s = loop j {
+      initial .ms = 0;
+      while j < out_u.len;
+      tr = out_u[j] else #outOfBounds -> empty_chunk_transfer();
+      ms' = max(ms, get_int(hr, tr.dst, 0) + tr.cost);
+    }.ms;
+    lr' = set_int(lr, u, w);
+    hr' = set_int(hr, u, sat_add_u64(w, max_s));
+  };
+  order = sort_heft_order(c_count, ranks.hr, ranks.lr);
+  assigned = assign_heft_lanes(c_count, order, quanta, kt.preds, workers);
+  HeftSchedule(heft_rank: ranks.hr, lpt_rank: ranks.lr, heft_lane: assigned.lanes, est_finish: assigned.efts)
+}
+
+/// Chooses the overall `ForkMode` for a coarsened DAG from total work, critical path, and [thresh].
+///
+/// ## Params
+/// - [chunks]: Final `CoarsenedChunk` list.
+/// - [total_work_us]: Sum of `work_ub_us` across all chunks.
+/// - [critical_path_us]: Maximum `heft_rank`.
+/// - [thresh]: Calibrated minimum fork quantum threshold.
+///
+/// ## Returns
+/// `#inline`, `#always`, or `#guarded`.
+choose_dag_fork_mode(
+  chunks: [CoarsenedChunk],
+  total_work_us: int,
+  critical_path_us: int,
+  thresh: int,
+) -> ForkMode = if chunks.len < 2 || total_work_us <= critical_path_us { #inline } else {
+  off_critical = max(total_work_us - critical_path_us, 0);
+  if off_critical < thresh { #inline } else {
+    always_h = loop i {
+      initial .c = 0;
+      while i < chunks.len;
+      ch = chunks[i] else #outOfBounds -> empty_coarsened_chunk();
+      if ch.quantum.work_lb_us >= thresh {
+        c' = c + 1;
+      };
+    }.c;
+    if always_h >= 2 then #always else #guarded
+  }
+};

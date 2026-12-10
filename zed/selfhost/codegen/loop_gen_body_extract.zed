@@ -1,0 +1,430 @@
+//! Fail-closed extractor lowering a validated ZIR scalar loop-body region into `LoopBodyProgram`.
+//!
+//! Mirrors: crates/zed-codegen/src/loop_gen_body_extract.rs
+
+import codegen.loop_gen.{LoopGenPlan, classify_loop_exec_plan};
+
+import codegen.loop_gen_body.{
+  BodyInst,
+  LoopBodyKind,
+  LoopBodyProgram,
+  LoopDependenceSpec,
+  LoopGenError,
+  ZirLoopBodyRef,
+  compute_loop_body_digest,
+  compute_loop_gen_digest_with_body,
+  loop_body_kind_allows_fail,
+  loop_body_kind_expected_params,
+  loop_body_kind_from_exec_plan,
+};
+
+import codegen.loop_gen_body_check.{check_scalar_bin_op, check_scalar_un_op, fits_i64_bounds};
+
+import codegen.loop_gen_body_ssa.{BodyValType, ThetaScalarBody, map_bin_op, map_un_op};
+
+import codegen.proof_fold.{IntBounds, domain_i128_bounds};
+
+import codegen.proof_opts.{ModuleOptPlan, analyze_module_opts, module_opt_node, module_opt_repr};
+
+import codegen.s2_core.bits.{fits_i64};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import zir.frames.{FrameWindowPlan};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{Node, Region, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.patch.{PatchPlan, SplicePlan};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_region};
+
+import zir.theta.{ThetaLoopPlan};
+
+import zir.validate.{validate_module};
+
+/// Extracts signed `i64` bounds from an edge fact, or `#none`.
+local edge_i64_bounds(m: ZirModule, vid: ValueId) -> #none | #some(IntBounds) {
+  match zir_edge_fact(m, vid) {
+    #none -> #none,
+    #some(ef) -> match ef.domain {
+      #none -> #none,
+      dom -> match domain_i128_bounds(dom) {
+        #none -> #none,
+        #some(b) -> if fits_i64_bounds(b) then #some(b) else #none,
+      },
+    },
+  }
+}
+
+/// Mutable-by-value state of the flat body extractor.
+local struct ExtState {
+  insts: [BodyInst],
+  slot_types: [BodyValType],
+  slot_bounds: [#none | #some(IntBounds)],
+  val_slots: int ->? int,
+  has_guard_fail: bool,
+}
+
+/// Creates an empty [ExtState].
+local ext_state_empty() -> ExtState {
+  empty_m: int ->? int = Map();
+  ExtState(insts: [], slot_types: [], slot_bounds: [], val_slots: empty_m, has_guard_fail: false)
+}
+
+/// Appends one instruction to [es] and returns `(updated, slot_idx)`.
+local ext_push(es: ExtState, inst: BodyInst, ty: BodyValType, b: #none | #some(IntBounds)) -> (
+  ExtState,
+  int,
+) {
+  idx = es.insts.len;
+  (
+    es with {
+      insts = es.insts.push(inst),
+      slot_types = es.slot_types.push(ty),
+      slot_bounds = es.slot_bounds.push(b),
+    },
+    idx,
+  )
+}
+
+/// Lowers nodes of flat region [rid] into [es0].
+local lower_flat_region(
+  m: ZirModule,
+  opt: ModuleOptPlan,
+  rc: ModuleRcPlan,
+  rid: RegionId,
+  allow_fail: bool,
+  es0: ExtState,
+) -> #ok(ExtState) | #err(LoopGenError) {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  reg = m.regions[rid] else #outOfBounds -> def_reg;
+  nodes: [NodeId] = match rc_plan_region(rc, rid) { #some(rp) -> rp.node_order, #none -> reg.nodes };
+  st = loop i {
+    initial .es = es0;
+    initial .failed = false;
+    initial .err: LoopGenError = #invalidSpec("");
+    while i < nodes.len && !failed;
+    nid = nodes[i] else #outOfBounds -> -1;
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+    outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+    if outs.len != 1 {
+      failed' = true;
+      err' = #invalidSpec("ZIR loop body node must produce exactly 1 output");
+    } else {
+      out0 = outs[0] else #outOfBounds -> -1;
+      match resolve_in_slots(es.val_slots, ins) {
+        #err(e) -> {
+          failed' = true;
+          err' = e;
+        },
+        #ok(in_slots) -> match lower_one_body_node(m, opt, nid, nd.kind, in_slots, allow_fail, es) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          #ok(p) -> {
+            (es1, slot) = p;
+            es' = es1 with { val_slots = es1.val_slots.set(out0, slot) };
+          },
+        },
+      };
+    };
+  };
+  if st.failed then #err(st.err) else #ok(st.es)
+}
+
+/// Resolves input `ValueId`s to instruction slot indices.
+local resolve_in_slots(vslots: int ->? int, ins: [ValueId]) -> #ok([int]) | #err(LoopGenError) {
+  st = loop i {
+    initial .out: [int] = [];
+    initial .ok = true;
+    while i < ins.len && ok;
+    match vslots.get(ins[i] else #outOfBounds -> -1) {
+      #notFound -> {
+        ok' = false;
+      },
+      s -> {
+        out' = out.push(s);
+      },
+    };
+  };
+  if st.ok then #ok(st.out) else #err(#invalidSpec("ZIR loop body references unbound value outside region"))
+}
+
+/// Lowers one `Const` or `Prim` node into [es].
+local lower_one_body_node(
+  m: ZirModule,
+  opt: ModuleOptPlan,
+  nid: NodeId,
+  kind: NodeKind,
+  in_slots: [int],
+  allow_fail: bool,
+  es: ExtState,
+) -> #ok((ExtState, int)) | #err(LoopGenError) {
+  match kind {
+    #constVal(cid) -> match zir_const_val(m, cid) {
+      #some(cv) -> match cv {
+        #int(n) -> if fits_i64(n) {
+          #ok(ext_push(es, #constInt(n), #intTy, #some(IntBounds(lo: n, hi: n))))
+        } else { #err(#invalidSpec("ZIR loop body integer constant overflows i64")) },
+        #bool(b) -> #ok(ext_push(es, #constBool(b), #boolTy, #none)),
+        _ -> #err(#invalidSpec("unsupported constant kind in scalar loop body")),
+      },
+      #none -> #err(#invalidSpec("missing constant")),
+    },
+    #prim(op) -> {
+      nopt = module_opt_node(opt, nid);
+      match map_un_op(op) {
+        #some(uop) -> if in_slots.len != 1 { #err(#invalidSpec("unary prim requires 1 input")) } else {
+          a = in_slots[0] else #outOfBounds -> 0;
+          ta = es.slot_types[a] else #outOfBounds -> #intTy;
+          ba = es.slot_bounds[a] else #outOfBounds -> #none;
+          match check_scalar_un_op(uop, ta, ba, nopt.elide_overflow) {
+            #err(e) -> #err(e),
+            #ok(r) -> #ok(ext_push(es, #un(uop, a), r[0], r[1])),
+          }
+        },
+        #none -> match map_bin_op(op) {
+          #none -> #err(#invalidSpec("unsupported prim op in scalar loop body")),
+          #some(bop) -> if in_slots.len != 2 { #err(#invalidSpec("binary prim requires 2 inputs")) } else {
+            a = in_slots[0] else #outOfBounds -> 0;
+            b = in_slots[1] else #outOfBounds -> 0;
+            ta = es.slot_types[a] else #outOfBounds -> #intTy;
+            tb = es.slot_types[b] else #outOfBounds -> #intTy;
+            ba = es.slot_bounds[a] else #outOfBounds -> #none;
+            bb = es.slot_bounds[b] else #outOfBounds -> #none;
+            match check_scalar_bin_op(es.insts, bop, b, ta, tb, ba, bb, nopt, allow_fail) {
+              #err(e) -> #err(e),
+              #ok(r) -> {
+                (ty, nb, gf) = r;
+                es1 = es with { has_guard_fail = es.has_guard_fail || gf };
+                #ok(ext_push(es1, #bin(bop, a, b), ty, nb))
+              },
+            }
+          },
+        },
+      }
+    },
+    _ -> #err(#invalidSpec("unsupported ZIR node kind in scalar loop body")),
+  }
+}
+
+/// Extracts and validates [reg] body params and lowers the region into a [LoopBodyProgram].
+local extract_verified_region(
+  m: ZirModule,
+  opt: ModuleOptPlan,
+  rc: ModuleRcPlan,
+  region: RegionId,
+  kind: LoopBodyKind,
+  alpha: Digest,
+) -> #ok(LoopBodyProgram) | #err(LoopGenError) {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  reg = m.regions[region] else #outOfBounds -> def_reg;
+  if reg.params.len != loop_body_kind_expected_params(kind) || reg.results.len != 1 {
+    #err(#invalidSpec("loop body param or result count mismatch"))
+  } else {
+    p_st = loop idx {
+      initial .es = ext_state_empty();
+      initial .failed = false;
+      initial .err: LoopGenError = #invalidSpec("");
+      while idx < reg.params.len && !failed;
+      pv = reg.params[idx] else #outOfBounds -> -1;
+      is_int = match zir_edge_fact(m, pv) {
+        #some(ef) -> match ef.ty { #int -> true, _ -> false },
+        #none -> false,
+      };
+      if !is_int {
+        failed' = true;
+        err' = #invalidSpec("loop body param must be Int");
+      } else {
+        match edge_i64_bounds(m, pv) {
+          #none -> {
+            failed' = true;
+            err' = #invalidSpec("loop param lacks i64 bounds");
+          },
+          #some(b) -> {
+            (es1, s) = ext_push(es, #param(idx), #intTy, #some(b));
+            es' = es1 with { val_slots = es1.val_slots.set(pv, s) };
+          },
+        };
+      };
+    };
+    if p_st.failed { #err(p_st.err) } else {
+      match lower_flat_region(m, opt, rc, region, loop_body_kind_allows_fail(kind), p_st.es) {
+        #err(e) -> #err(e),
+        #ok(es_fin) -> finish_loop_body(reg, es_fin, kind, alpha),
+      }
+    }
+  }
+}
+
+/// Validates result slot type and hashes the extracted [LoopBodyProgram].
+local finish_loop_body(reg: Region, es_fin: ExtState, kind: LoopBodyKind, alpha: Digest) -> #ok(
+  LoopBodyProgram,
+)
+  | #err(LoopGenError) {
+  res_v = reg.results[0] else #outOfBounds -> -1;
+  match es_fin.val_slots.get(res_v) {
+    #notFound -> #err(#invalidSpec("loop body result unbound")),
+    res_slot -> if (es_fin.slot_types[res_slot] else #outOfBounds -> #boolTy) != #intTy {
+      #err(#invalidSpec("loop body must yield Int"))
+    } else {
+      pcnt = reg.params.len;
+      dig = compute_loop_body_digest(kind, pcnt, es_fin.insts, res_slot, es_fin.has_guard_fail, alpha);
+      #ok(
+        LoopBodyProgram(
+          kind:,
+          param_count: pcnt,
+          insts: es_fin.insts,
+          result_slot: res_slot,
+          has_guard_fail: es_fin.has_guard_fail,
+          module_alpha_digest: alpha,
+          digest: dig,
+        ),
+      )
+    },
+  }
+}
+
+/// Extracts a verified scalar [LoopBodyProgram] from ZIR [region].
+extract_loop_body(m: ZirModule, region: RegionId, kind: LoopBodyKind, interner: StringInterner) -> #ok(
+  LoopBodyProgram,
+)
+  | #err(LoopGenError) {
+  match validate_module(m) {
+    #err(_) -> #err(#codegenErr(#zir("invalid ZIR module"))),
+    #ok -> match plan_module_rc(m) {
+      #err(_) -> #err(#codegenErr(#rc("rc plan failed"))),
+      #ok(rc) -> match alpha_hash_module(m, interner) {
+        #err(_) -> #err(#codegenErr(#zir("alpha hash failed"))),
+        alpha -> if region < 0 || region >= m.regions.len { #err(#invalidSpec("region id oob")) } else {
+          opt = analyze_module_opts(m, rc, true);
+          extract_verified_region(m, opt, rc, region, kind, alpha)
+        },
+      },
+    },
+  }
+}
+
+/// Attempts extraction of an unboxed scalar `Theta` body for direct SSA lowering.
+try_extract_theta_scalar_body(m: ZirModule, opt: ModuleOptPlan, rc: ModuleRcPlan, body: RegionId) -> #none
+  | #some(ThetaScalarBody) {
+  if !opt.enabled || body < 0 || body >= m.regions.len { #none } else {
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    reg = m.regions[body] else #outOfBounds -> def_reg;
+    if reg.results.len != reg.params.len + 1 { #none } else {
+      p_st = loop idx {
+        initial .es = ext_state_empty();
+        initial .ptys: [BodyValType] = [];
+        initial .ok = true;
+        while idx < reg.params.len && ok;
+        pv = reg.params[idx] else #outOfBounds -> -1;
+        r = module_opt_repr(opt, pv);
+        if r == #unboxedI64 {
+          match edge_i64_bounds(m, pv) {
+            #none -> {
+              ok' = false;
+            },
+            #some(b) -> {
+              (es1, s) = ext_push(es, #param(idx), #intTy, #some(b));
+              es' = es1 with { val_slots = es1.val_slots.set(pv, s) };
+              ptys' = ptys.push(#intTy);
+            },
+          };
+        } else if r == #unboxedBool {
+          (es1, s) = ext_push(es, #param(idx), #boolTy, #none);
+          es' = es1 with { val_slots = es1.val_slots.set(pv, s) };
+          ptys' = ptys.push(#boolTy);
+        } else {
+          ok' = false;
+        };
+      };
+      if !p_st.ok { #none } else {
+        match lower_flat_region(m, opt, rc, body, false, p_st.es) {
+          #err(_) -> #none,
+          #ok(es_fin) -> finish_theta_scalar(reg, es_fin, p_st.ptys),
+        }
+      }
+    }
+  }
+}
+
+/// Validates result types of an extracted scalar `Theta` body.
+local finish_theta_scalar(reg: Region, es_fin: ExtState, ptys: [BodyValType]) -> #none
+  | #some(ThetaScalarBody) {
+  r_st = loop i {
+    initial .slots: [int] = [];
+    initial .tys: [BodyValType] = [];
+    initial .ok = true;
+    while i < reg.results.len && ok;
+    rv = reg.results[i] else #outOfBounds -> -1;
+    match es_fin.val_slots.get(rv) {
+      #notFound -> {
+        ok' = false;
+      },
+      sl -> {
+        ty = es_fin.slot_types[sl] else #outOfBounds -> #intTy;
+        exp = if i == 0 then #boolTy else (ptys[i - 1] else #outOfBounds -> #intTy);
+        if ty != exp {
+          ok' = false;
+        } else {
+          slots' = slots.push(sl);
+          tys' = tys.push(ty);
+        };
+      },
+    };
+  };
+  if !r_st.ok { #none } else {
+    #some(
+      ThetaScalarBody(insts: es_fin.insts, captures: [], result_slots: r_st.slots, result_types: r_st.tys),
+    )
+  }
+}
+
+/// Classifies a loop plan AND binds a validated ZIR scalar body directly into its BLAKE3 digest.
+classify_loop_body_exec_plan(
+  body_ref: ZirLoopBodyRef,
+  theta: ThetaLoopPlan,
+  frames: FrameWindowPlan,
+  patch: #none | #some(PatchPlan),
+  splice: #none | #some(SplicePlan),
+  dep_spec: LoopDependenceSpec,
+  interner: StringInterner,
+) -> #ok(LoopGenPlan) | #err(LoopGenError) {
+  match classify_loop_exec_plan(theta, frames, patch, splice, dep_spec, interner) {
+    #err(e) -> #err(e),
+    #ok(plan) -> {
+      kind = loop_body_kind_from_exec_plan(plan.exec_plan);
+      match extract_loop_body(body_ref.module, body_ref.region, kind, interner) {
+        #err(e) -> #err(e),
+        #ok(body) -> {
+          dig = compute_loop_gen_digest_with_body(
+            plan.exec_plan,
+            plan.theta_digest,
+            plan.frame_digest,
+            plan.patch_digest,
+            #some(body.digest),
+          );
+          #ok(plan with { body = #some(body), digest = dig })
+        },
+      }
+    },
+  }
+}

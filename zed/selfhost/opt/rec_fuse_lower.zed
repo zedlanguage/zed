@@ -1,0 +1,432 @@
+//! Strictly `O(|func|)` iterative single-function RVSDG cloner for `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_lower.rs (`rewrite_single_func_opt`, `clone_region_opt`,
+//! `clone_node_opt`, `alloc_child_opt`, `emit_cloned_node_opt`, `emit_compound_opt`), paired with
+//! `opt.rec_fuse.lower_meta` for metadata remapping and `#unique` alias conservation.
+//!
+//! ## Invariants
+//! - All region cloning walks are strictly iterative ([CloneFrame] stack).
+//! - Handles `#parBool`, `#parFork`, and `#dagSchedule` compound cloning without dropping nodes.
+
+import intern.interner.{sym_id};
+
+import opt.rec_fuse.analyze_helpers.{collect_children, topo_nodes};
+
+import opt.rec_fuse.builder_ext.{opt_emitter_emit_else_handle, opt_emitter_emit_par_compound};
+
+import opt.rec_fuse.lower_meta.{finalize_opt_patch};
+
+import opt.rec_fuse.types.{RecFuseError};
+
+import opt.rec_fuse.zir_ops.{
+  rf_const_val,
+  rf_edge_fact,
+  rf_else_arms,
+  rf_empty_func,
+  rf_empty_node,
+  rf_empty_region,
+  rf_node_inputs,
+  rf_node_outputs,
+  rf_node_span,
+  rf_region_slice,
+};
+
+import opt.rec_fuse_builder.{
+  EmitNodeRes,
+  OptCloneScratch,
+  OptEmitter,
+  opt_clone_scratch_clear,
+  opt_emitter_begin_function,
+  opt_emitter_create_region,
+  opt_emitter_emit_apply,
+  opt_emitter_emit_const,
+  opt_emitter_emit_gamma,
+  opt_emitter_emit_lambda,
+  opt_emitter_emit_load_param,
+  opt_emitter_emit_port_call,
+  opt_emitter_emit_prim,
+  opt_emitter_emit_return,
+  opt_emitter_emit_theta,
+  opt_emitter_map_val,
+  opt_emitter_new,
+  opt_emitter_set_region_results,
+};
+
+import span.types.{Span};
+
+import zir.arr.{OptInt, get_int, slice_ints};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId};
+
+/// Allocates a fresh destination region mirroring [c_src] and registers parameter mappings.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [e]: Active `OptEmitter`.
+/// - [c_src]: Source child `RegionId`.
+/// - [vmap]: Current `ValueId` remap table.
+///
+/// ## Returns
+/// Record with updated `.e`, `.vmap`, and allocated `.dst_r`.
+local alloc_child_opt(m: ZirModule, e: OptEmitter, c_src: RegionId, vmap: Map(int, int)) -> {
+  e: OptEmitter,
+  vmap: Map(int, int),
+  dst_r: RegionId,
+} {
+  reg = m.regions[c_src] else #outOfBounds -> rf_empty_region();
+  specs = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < reg.params.len;
+    pv = get_int(reg.params, i, -1);
+    out' = out.push(param_spec_new(rf_edge_fact(m, pv)));
+  }.out;
+  cr = opt_emitter_create_region(e, reg.kind, specs);
+  vm2 = loop i {
+    initial .vm = vmap;
+    while i < reg.params.len && i < cr.param_vals.len;
+    vm' = vm.set(get_int(reg.params, i, -1), get_int(cr.param_vals, i, 0));
+  }.vm;
+  .e = cr.e;
+  .vmap = vm2;
+  .dst_r = cr.region_id;
+}
+
+/// Remaps an array of branch `RegionId`s through [rmap].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [span]: `IdSpan` of the branch list in `m.region_pool`.
+/// - [rmap]: Old `RegionId -> new patch RegionId`.
+///
+/// ## Returns
+/// Remapped branch `RegionId`s.
+local map_branch_regions(m: ZirModule, span: IdSpan, rmap: Map(int, int)) -> [RegionId] {
+  orig = rf_region_slice(m, span);
+  loop i {
+    initial .out: [RegionId] = [];
+    while i < orig.len;
+    br = get_int(orig, i, 0);
+    out' = out.push(rmap[br] else #notFound -> 0);
+  }.out
+}
+
+/// Clones a compound node (`#lambda`, `#gamma`, `#theta`, `#elseHandle`, `#par*`, `#dagSchedule`).
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [e]: Active `OptEmitter`.
+/// - [dst_r]: Destination `RegionId`.
+/// - [kind]: Compound `NodeKind`.
+/// - [ins]: Remapped input `ValueId`s.
+/// - [out_facts]: Output `EdgeFact`s.
+/// - [sp]: Node `Span`.
+/// - [sc]: Current `OptCloneScratch`.
+///
+/// ## Returns
+/// `EmitNodeRes` with updated emitter, `node_id`, and `outputs`.
+local emit_compound_opt(
+  m: ZirModule,
+  e: OptEmitter,
+  dst_r: RegionId,
+  kind: NodeKind,
+  ins: [ValueId],
+  out_facts: [EdgeFact],
+  sp: Span,
+  sc: OptCloneScratch,
+) -> EmitNodeRes = match kind {
+  #lambda(body, pcnt, rcnt) -> {
+    nb = sc.rmap[body] else #notFound -> 0;
+    f0 = out_facts[0] else #outOfBounds -> rf_edge_fact(m, -1);
+    r = opt_emitter_emit_lambda(e, dst_r, nb, pcnt, rcnt, ins, f0, sp);
+    EmitNodeRes(e: r.e, node_id: r.node_id, outputs: [r.val_id])
+  },
+  #gamma(branches) -> {
+    brs = map_branch_regions(m, branches, sc.rmap);
+    pred = get_int(ins, 0, 0);
+    fwds = slice_ints(ins, 1, ins.len);
+    opt_emitter_emit_gamma(e, dst_r, pred, fwds, brs, out_facts, sp)
+  },
+  #theta(body) -> {
+    nb = sc.rmap[body] else #notFound -> 0;
+    opt_emitter_emit_theta(e, dst_r, nb, ins, out_facts, sp)
+  },
+  #elseHandle(body, arms, def_arm) -> {
+    nb = sc.rmap[body] else #notFound -> 0;
+    orig_arms = rf_else_arms(m, arms);
+    def_a = ElseArm(atom: sym_id(-1), handler: -1);
+    new_arms = loop i {
+      initial .out: [ElseArm] = [];
+      while i < orig_arms.len;
+      a = orig_arms[i] else #outOfBounds -> def_a;
+      nh = sc.rmap[a.handler] else #notFound -> 0;
+      out' = out.push(ElseArm(atom: a.atom, handler: nh));
+    }.out;
+    ndef: OptRegionId = match def_arm { #some(d) -> #some(sc.rmap[d] else #notFound -> 0), #none -> #none };
+    opt_emitter_emit_else_handle(e, dst_r, nb, new_arms, ndef, ins, out_facts, sp)
+  },
+  #parBool(op, sc_flag, branches) -> {
+    brs = map_branch_regions(m, branches, sc.rmap);
+    opt_emitter_emit_par_compound(e, dst_r, 0, op, sc_flag, #all, #inline, 0, brs, ins, out_facts, sp)
+  },
+  #parFork(jm, fm, thresh, branches) -> {
+    brs = map_branch_regions(m, branches, sc.rmap);
+    opt_emitter_emit_par_compound(e, dst_r, 1, #and, false, jm, fm, thresh, brs, ins, out_facts, sp)
+  },
+  #dagSchedule(fm, chunks, sched_idx) -> {
+    brs = map_branch_regions(m, chunks, sc.rmap);
+    opt_emitter_emit_par_compound(e, dst_r, 2, #and, false, #all, fm, sched_idx, brs, ins, out_facts, sp)
+  },
+  _ -> EmitNodeRes(e:, node_id: 0, outputs: []),
+};
+
+/// Clones a single already-remapped node [nid] into [dst_r] and updates `sc.{nmap, vmap}`.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [e]: Active `OptEmitter`.
+/// - [dst_r]: Destination `RegionId`.
+/// - [nid]: Source `NodeId`.
+/// - [sc]: Active `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with updated `.e` and `.sc`.
+local emit_cloned_node_opt(
+  m: ZirModule,
+  e: OptEmitter,
+  dst_r: RegionId,
+  nid: NodeId,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch } {
+  nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+  sp = rf_node_span(m, nid);
+  orig_ins = rf_node_inputs(m, nid);
+  mapped = loop i {
+    initial .em = e;
+    initial .ins: [ValueId] = [];
+    while i < orig_ins.len;
+    mv = opt_emitter_map_val(em, sc.vmap, get_int(orig_ins, i, -1));
+    em' = mv.e;
+    ins' = ins.push(mv.val);
+  };
+  orig_outs = rf_node_outputs(m, nid);
+  out_facts = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < orig_outs.len;
+    fs' = fs.push(rf_edge_fact(m, get_int(orig_outs, i, -1)));
+  }.fs;
+  f0 = out_facts[0] else #outOfBounds -> rf_edge_fact(m, -1);
+  emitted = match nd.kind {
+    #constVal(cid) -> {
+      cv = rf_const_val(m, cid);
+      r = opt_emitter_emit_const(mapped.em, dst_r, cv, f0, sp);
+      EmitNodeRes(e: r.e, node_id: r.node_id, outputs: [r.val_id])
+    },
+    #prim(op) -> {
+      r = opt_emitter_emit_prim(mapped.em, dst_r, op, mapped.ins, f0, sp);
+      EmitNodeRes(e: r.e, node_id: r.node_id, outputs: [r.val_id])
+    },
+    #loadParam(idx) -> {
+      r = opt_emitter_emit_load_param(mapped.em, dst_r, idx, f0, sp);
+      EmitNodeRes(e: r.e, node_id: r.node_id, outputs: [r.val_id])
+    },
+    #returnNode -> opt_emitter_emit_return(mapped.em, dst_r, mapped.ins, sp),
+    #apply(target) -> opt_emitter_emit_apply(mapped.em, dst_r, target, mapped.ins, out_facts, sp),
+    #portCall(port, op) -> opt_emitter_emit_port_call(mapped.em, dst_r, port, op, mapped.ins, out_facts, sp),
+    _ -> emit_compound_opt(m, mapped.em, dst_r, nd.kind, mapped.ins, out_facts, sp, sc),
+  };
+  vm2 = loop i {
+    initial .vm = sc.vmap;
+    while i < orig_outs.len && i < emitted.outputs.len;
+    vm' = vm.set(get_int(orig_outs, i, -1), get_int(emitted.outputs, i, 0));
+  }.vm;
+  .e = emitted.e;
+  .sc = sc with { vmap = vm2, nmap = sc.nmap.set(nid, emitted.node_id) };
+}
+
+/// Frame record for iterative [clone_region_opt] traversal.
+///
+/// ## Fields
+/// - [src_r]: Source `RegionId` being cloned.
+/// - [dst_r]: Destination `RegionId` receiving the clones.
+/// - [cursor]: Index of the next node in the topological order of [src_r].
+/// - [child_idx]: Index of the next child region of the node at [cursor] still to allocate.
+struct CloneFrame { src_r: RegionId, dst_r: RegionId, cursor: int, child_idx: int }
+
+/// Iteratively clones [src_root] and all nested child regions into [dst_root] (`clone_region_opt`).
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [e]: Active `OptEmitter`.
+/// - [src_root]: Source `RegionId`.
+/// - [dst_root]: Pre-allocated destination `RegionId`.
+/// - [sc]: Active `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with updated `.e` and `.sc`.
+clone_region_opt(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  src_root: RegionId,
+  dst_root: RegionId,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch } {
+  def_fr = CloneFrame(src_r: -1, dst_r: -1, cursor: 0, child_idx: 0);
+  empty_fs: [CloneFrame] = [];
+  res = loop {
+    initial stack = [CloneFrame(src_r: src_root, dst_r: dst_root, cursor: 0, child_idx: 0)];
+    initial .em = e;
+    initial .cur_sc = sc;
+    while stack.len > 0;
+    (rest, top) = stack.pop() else #empty -> (empty_fs, def_fr);
+    nodes = topo_nodes(region_orders, top.src_r);
+    if top.cursor < nodes.len {
+      nid = get_int(nodes, top.cursor, -1);
+      nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+      kids = collect_children(m, nd.kind, []);
+      if top.child_idx < kids.len {
+        c_src = get_int(kids, top.child_idx, -1);
+        al = alloc_child_opt(m, em, c_src, cur_sc.vmap);
+        em' = al.e;
+        cur_sc' = cur_sc with { vmap = al.vmap, rmap = cur_sc.rmap.set(c_src, al.dst_r) };
+        st1 = rest.push(top with { child_idx = top.child_idx + 1 });
+        stack' = st1.push(CloneFrame(src_r: c_src, dst_r: al.dst_r, cursor: 0, child_idx: 0));
+      } else {
+        cl = emit_cloned_node_opt(m, em, top.dst_r, nid, cur_sc);
+        em' = cl.e;
+        cur_sc' = cl.sc;
+        stack' = rest.push(top with { cursor = top.cursor + 1, child_idx = 0 });
+      };
+    } else {
+      orig_res = (m.regions[top.src_r] else #outOfBounds -> rf_empty_region()).results;
+      rmap_res = loop i {
+        initial .ee = em;
+        initial .rs: [ValueId] = [];
+        while i < orig_res.len;
+        mv = opt_emitter_map_val(ee, cur_sc.vmap, get_int(orig_res, i, -1));
+        ee' = mv.e;
+        rs' = rs.push(mv.val);
+      };
+      em' = opt_emitter_set_region_results(rmap_res.ee, top.dst_r, rmap_res.rs);
+      stack' = rest;
+    };
+  };
+  .e = res.em;
+  .sc = res.cur_sc;
+}
+
+/// Clones one node [nid] and all of its child regions into [dst_r] (`clone_node_opt`).
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [e]: Active `OptEmitter`.
+/// - [dst_r]: Destination `RegionId`.
+/// - [nid]: Source `NodeId`.
+/// - [sc]: Active `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with updated `.e` and `.sc`.
+clone_node_opt(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  e: OptEmitter,
+  dst_r: RegionId,
+  nid: NodeId,
+  sc: OptCloneScratch,
+) -> { e: OptEmitter, sc: OptCloneScratch } {
+  nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+  kids = collect_children(m, nd.kind, []);
+  cloned_kids = loop i {
+    initial .em = e;
+    initial .cur_sc = sc;
+    while i < kids.len;
+    c_src = get_int(kids, i, -1);
+    al = alloc_child_opt(m, em, c_src, cur_sc.vmap);
+    sc1 = cur_sc with { vmap = al.vmap, rmap = cur_sc.rmap.set(c_src, al.dst_r) };
+    cr = clone_region_opt(m, region_orders, al.e, c_src, al.dst_r, sc1);
+    em' = cr.e;
+    cur_sc' = cr.sc;
+  };
+  emit_cloned_node_opt(m, cloned_kids.em, dst_r, nid, cloned_kids.cur_sc)
+}
+
+/// Starts a single-function patch rewrite for `(target_func, target_region)`.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [target_func]: Rewritten `FuncId`.
+/// - [target_region]: Original body `RegionId`.
+/// - [sc]: Reusable `OptCloneScratch`.
+///
+/// ## Returns
+/// Record with initialized `.e`, `.sc`, and new body region `.nbody`.
+begin_single_func_patch(m: ZirModule, target_func: FuncId, target_region: RegionId, sc: OptCloneScratch) -> {
+  e: OptEmitter,
+  sc: OptCloneScratch,
+  nbody: RegionId,
+} {
+  sc0 = opt_clone_scratch_clear(sc);
+  fdef = m.funcs[target_func] else #outOfBounds -> rf_empty_func();
+  orig_reg = m.regions[target_region] else #outOfBounds -> rf_empty_region();
+  specs = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < orig_reg.params.len;
+    out' = out.push(param_spec_new(rf_edge_fact(m, get_int(orig_reg.params, i, -1))));
+  }.out;
+  bf = opt_emitter_begin_function(opt_emitter_new(), fdef.name, specs, fdef.exported, fdef.span);
+  vm = loop i {
+    initial .v = sc0.vmap;
+    while i < orig_reg.params.len && i < bf.param_vals.len;
+    v' = v.set(get_int(orig_reg.params, i, -1), get_int(bf.param_vals, i, 0));
+  }.v;
+  .e = bf.e;
+  .sc = sc0 with { vmap = vm, rmap = sc0.rmap.set(target_region, bf.body_region) };
+  .nbody = bf.body_region;
+}
+
+/// Closes a single-function patch rewrite by setting body results and finalizing metadata.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [target_region]: Original body `RegionId`.
+/// - [nbody]: New patch body `RegionId`.
+/// - [e]: Populated `OptEmitter`.
+/// - [sc]: Populated `OptCloneScratch`.
+/// - [remap_index]: `NodeId -> index in m.remaps`.
+/// - [keypath_index]: `ValueId -> index in m.keypaths`.
+/// - [dropped_remaps]: Dropped remap `NodeId`s.
+///
+/// ## Returns
+/// Finalized `ZirModule` or `#invalidZir`.
+finish_single_func_patch(
+  m: ZirModule,
+  target_region: RegionId,
+  nbody: RegionId,
+  e: OptEmitter,
+  sc: OptCloneScratch,
+  remap_index: [OptInt],
+  keypath_index: [OptInt],
+  dropped_remaps: [NodeId],
+) -> ZirModule | RecFuseError {
+  orig_res = (m.regions[target_region] else #outOfBounds -> rf_empty_region()).results;
+  rm = loop i {
+    initial .ee = e;
+    initial .rs: [ValueId] = [];
+    while i < orig_res.len;
+    mv = opt_emitter_map_val(ee, sc.vmap, get_int(orig_res, i, -1));
+    ee' = mv.e;
+    rs' = rs.push(mv.val);
+  };
+  e2 = opt_emitter_set_region_results(rm.ee, nbody, rm.rs);
+  finalize_opt_patch(m, target_region, e2, sc, remap_index, keypath_index, dropped_remaps)
+}

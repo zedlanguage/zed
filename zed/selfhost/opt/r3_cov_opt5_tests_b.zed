@@ -1,0 +1,389 @@
+//! Builder helpers and fixture constructor for `opt.r3_cov_opt5_tests`.
+//!
+//! Mirrors: crates/zed-opt/src/r3_cov_opt5_tests.rs
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import num.int.{I64_MAX};
+
+import opt.laws.{apply_law};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span, span_synthetic};
+
+import verify.cert.{AlgebraLawId};
+
+import zir.arr.{get_int};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_lambda, builder_emit_prim};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{RegionKind, ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Module builder wrapper tracking whether every builder call succeeded.
+///
+/// ## Fields
+/// - [b]: Underlying `ModuleBuilder`.
+/// - [ok]: `true` while no builder operation has returned `#err(_)`.
+struct Opt5Build { b: ModuleBuilder, ok: bool }
+
+/// Creates an empty [Opt5Build] with `ok = true`.
+local o5_new() -> Opt5Build = Opt5Build(b: builder_new(), ok: true);
+
+/// Returns the synthetic `Span` used by opt5 test builders.
+local o5_sp() -> Span = span_synthetic();
+
+/// Returns `EdgeFact` typed as `#int`.
+local o5_int() -> EdgeFact = edge_fact_typed(#int);
+
+/// Returns `EdgeFact` typed as `#bool`.
+local o5_bool() -> EdgeFact = edge_fact_typed(#bool);
+
+/// Returns `EdgeFact` typed as `#array(#int)`.
+local o5_arr_int() -> EdgeFact = edge_fact_typed(#array(#int));
+
+/// Returns `EdgeFact` typed as `#range(#int)`.
+local o5_range_int() -> EdgeFact = edge_fact_typed(#range(#int));
+
+/// Converts an array of `EdgeFact`s into unnamed `ParamSpec` descriptors.
+local o5_specs(facts: [EdgeFact]) = loop i {
+  initial .acc = [];
+  while i < facts.len;
+  acc' = acc.push(param_spec_new(facts[i] else #outOfBounds -> edge_fact_unknown()));
+}.acc;
+
+/// Begins a top-level function on [t] with parameter [facts].
+local o5_func(t: Opt5Build, name: SymId, facts: [EdgeFact], exported: bool) -> (
+  Opt5Build,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match builder_begin_function(t.b, name, o5_specs(facts), exported, o5_sp()) {
+  #err(_) -> (t with { ok = false }, 0, 0, []),
+  (b1, fid, rid, ps) -> (t with { b = b1 }, fid, rid, ps),
+};
+
+/// Creates a child region of [kind] with parameter [facts].
+local o5_region(t: Opt5Build, kind: RegionKind, facts: [EdgeFact]) -> (
+  Opt5Build,
+  RegionId,
+  [ValueId],
+) = match builder_create_region(t.b, kind, o5_specs(facts)) {
+  #err(_) -> (t with { ok = false }, 0, []),
+  (b1, rid, ps) -> (t with { b = b1 }, rid, ps),
+};
+
+/// Sets the exit result values of [rid] on [t].
+local o5_results(t: Opt5Build, rid: RegionId, res: [ValueId]) -> Opt5Build = match builder_set_region_results(
+  t.b,
+  rid,
+  res,
+) {
+  #err(_) -> t with { ok = false },
+  b1 -> t with { b = b1 },
+};
+
+/// Emits a constant literal node into [rid].
+local o5_const(t: Opt5Build, rid: RegionId, val: ConstVal, fact: EdgeFact) -> (
+  Opt5Build,
+  NodeId,
+  ValueId,
+) = match builder_emit_const(t.b, rid, val, fact, o5_sp()) {
+  #err(_) -> (t with { ok = false }, 0, 0),
+  (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
+};
+
+/// Emits a primitive operation node into [rid].
+local o5_prim(t: Opt5Build, rid: RegionId, op: PrimOp, ins: [ValueId], fact: EdgeFact) -> (
+  Opt5Build,
+  NodeId,
+  ValueId,
+) = match builder_emit_prim(t.b, rid, op, ins, fact, o5_sp()) {
+  #err(_) -> (t with { ok = false }, 0, 0),
+  (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
+};
+
+/// Emits a `#lambda` closure node into [rid].
+local o5_lambda(
+  t: Opt5Build,
+  rid: RegionId,
+  body: RegionId,
+  pc: int,
+  rc: int,
+  caps: [ValueId],
+  fact: EdgeFact,
+) -> (Opt5Build, NodeId, ValueId) = match builder_emit_lambda(t.b, rid, body, pc, rc, caps, fact, o5_sp()) {
+  #err(_) -> (t with { ok = false }, 0, 0),
+  (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
+};
+
+/// Emits a binary `int -> int -> int` primitive lambda `λ(a, b) -> op(a_or_b, b_or_a)`.
+local emit_bin_int_lam(t0: Opt5Build, rid: int, op: PrimOp, lhs_idx: int, rhs_idx: int) -> (
+  Opt5Build,
+  ValueId,
+) {
+  (t1, lr, lp) = o5_region(t0, #lambda, [o5_int(), o5_int()]);
+  a = get_int(lp, lhs_idx, 0);
+  b = get_int(lp, rhs_idx, 0);
+  (t2, _, rv) = o5_prim(t1, lr, op, [a, b], o5_int());
+  t3 = o5_results(t2, lr, [rv]);
+  fn_ef = edge_fact_typed(#func([#int, #int], [#int]));
+  (t4, _, lam) = o5_lambda(t3, rid, lr, 2, 1, [], fn_ef);
+  (t4, lam)
+}
+
+/// Emits a `> 0` selector lambda of arity `1` or `2` over `#int` parameters.
+local emit_gt_zero_pred(t0: Opt5Build, rid: int, arity: int) -> (Opt5Build, ValueId) {
+  ps_f = if arity == 2 then [o5_int(), o5_int()] else [o5_int()];
+  ptys = if arity == 2 then [#int, #int] else [#int];
+  (t1, lr, lp) = o5_region(t0, #lambda, ps_f);
+  (t2, _, cz) = o5_const(t1, lr, #int(0), o5_int());
+  (t3, _, gt) = o5_prim(t2, lr, #gt, [get_int(lp, 0, 0), cz], o5_bool());
+  t4 = o5_results(t3, lr, [gt]);
+  (t5, _, lam) = o5_lambda(t4, rid, lr, arity, 1, [], edge_fact_typed(#func(ptys, [#bool])));
+  (t5, lam)
+}
+
+/// Base constants and parameters emitted at the start of [build_opt5_fixture].
+///
+/// ## Fields
+/// - [t]: Builder state.
+/// - [rid]: Entry function `RegionId`.
+/// - [p0]: Scalar `#int` parameter `ValueId`.
+/// - [p1]: `#array(#int)` parameter `ValueId`.
+/// - [c0]: Constant `0`.
+/// - [c1]: Constant `1`.
+/// - [c5]: Constant `5`.
+/// - [c10]: Constant `10`.
+/// - [cneg]: Constant `-1`.
+/// - [cbig]: Constant `I64_MAX + 10`.
+/// - [cb]: Constant `true`.
+/// - [fl_dyn]: Dynamic scan flags `20`.
+/// - [fl4]: Join3 flags `4`.
+local struct Opt5Base {
+  t: Opt5Build,
+  rid: int,
+  p0: int,
+  p1: int,
+  c0: int,
+  c1: int,
+  c5: int,
+  c10: int,
+  cneg: int,
+  cbig: int,
+  cb: int,
+  fl_dyn: int,
+  fl4: int,
+}
+
+/// Emits the top-level function and all scalar constants for `opt5_d`.
+local build_opt5_base(fn_sym: SymId) -> Opt5Base {
+  (t1, fid, rid, ps) = o5_func(o5_new(), fn_sym, [o5_int(), o5_arr_int()], true);
+  t2 = t1 with { b = builder_set_entry(t1.b, fid) };
+  (t3, _, c0) = o5_const(t2, rid, #int(0), o5_int());
+  (t4, _, c1) = o5_const(t3, rid, #int(1), o5_int());
+  (t5, _, c5) = o5_const(t4, rid, #int(5), o5_int());
+  (t6, _, c10) = o5_const(t5, rid, #int(10), o5_int());
+  (t7, _, cneg) = o5_const(t6, rid, #int(-1), o5_int());
+  (t8, _, cbig) = o5_const(t7, rid, #int(I64_MAX + 10), o5_int());
+  (t9, _, cb) = o5_const(t8, rid, #bool(true), o5_bool());
+  (t10, _, fl_dyn) = o5_const(t9, rid, #int(20), o5_int());
+  (t11, _, fl4) = o5_const(t10, rid, #int(4), o5_int());
+  Opt5Base(
+    t: t11,
+    rid:,
+    p0: get_int(ps, 0, 0),
+    p1: get_int(ps, 1, 0),
+    c0:,
+    c1:,
+    c5:,
+    c10:,
+    cneg:,
+    cbig:,
+    cb:,
+    fl_dyn:,
+    fl4:,
+  )
+}
+
+/// Intermediate state after emitting the 9 `PrefixScan` probe nodes.
+///
+/// ## Fields
+/// - [t]: Updated builder state.
+/// - [ps_par]: Scan with parameter step function.
+/// - [ps_retp]: Scan with `λ(a, b) -> a`.
+/// - [ps_aa]: Scan with `λ(a, b) -> a + a`.
+/// - [ps_bi]: Scan with `#bool` initial accumulator.
+/// - [ps_1p]: Scan with 1-parameter step lambda.
+/// - [ps_np]: Scan with non-primitive result lambda.
+/// - [ps_sub]: Scan with non-associative `λ(a, b) -> a - b`.
+/// - [ps_ba]: Scan with associative `λ(a, b) -> b + a`.
+/// - [ps_ab]: Scan with associative `λ(a, b) -> a + b`.
+local struct Opt5Scans {
+  t: Opt5Build,
+  ps_par: int,
+  ps_retp: int,
+  ps_aa: int,
+  ps_bi: int,
+  ps_1p: int,
+  ps_np: int,
+  ps_sub: int,
+  ps_ba: int,
+  ps_ab: int,
+}
+
+/// Emits the 7 step lambdas and 9 `PrefixScan` probe nodes onto [base].
+local emit_opt5_scans(base: Opt5Base) -> Opt5Scans {
+  r = base.rid;
+  fn2_ef = edge_fact_typed(#func([#int, #int], [#int]));
+  fn1_ef = edge_fact_typed(#func([#int], [#int]));
+  (t1, lr_p, lp_p) = o5_region(base.t, #lambda, [o5_int(), o5_int()]);
+  t2 = o5_results(t1, lr_p, [get_int(lp_p, 0, 0)]);
+  (t3, _, lam_p) = o5_lambda(t2, r, lr_p, 2, 1, [], fn2_ef);
+  (t4, lam_aa) = emit_bin_int_lam(t3, r, #add, 0, 0);
+  (t5, lam_ab) = emit_bin_int_lam(t4, r, #add, 0, 1);
+  (t6, ps_par, _) = o5_prim(t5, r, #prefixScan, [base.p1, base.fl_dyn, base.p0, base.c0], o5_int());
+  (t7, ps_retp, _) = o5_prim(t6, r, #prefixScan, [base.p1, base.fl_dyn, lam_p, base.c0], o5_int());
+  (t8, ps_aa, _) = o5_prim(t7, r, #prefixScan, [base.p1, base.fl_dyn, lam_aa, base.c0], o5_int());
+  (t9, ps_bi, _) = o5_prim(t8, r, #prefixScan, [base.p1, base.fl_dyn, lam_ab, base.cb], o5_int());
+  (t10, lr_1p, lp_1p) = o5_region(t9, #lambda, [o5_int()]);
+  t11 = o5_results(t10, lr_1p, [get_int(lp_1p, 0, 0)]);
+  (t12, _, lam_1p) = o5_lambda(t11, r, lr_1p, 1, 1, [], fn1_ef);
+  (t13, lr_np, _) = o5_region(t12, #lambda, [o5_int(), o5_int()]);
+  (t14, lr_in, lp_in) = o5_region(t13, #lambda, [o5_int()]);
+  t15 = o5_results(t14, lr_in, [get_int(lp_in, 0, 0)]);
+  (t16, _, in_lam) = o5_lambda(t15, lr_np, lr_in, 1, 1, [], fn1_ef);
+  t17 = o5_results(t16, lr_np, [in_lam]);
+  np_ef = edge_fact_typed(#func([#int, #int], [#func([#int], [#int])]));
+  (t18, _, lam_np) = o5_lambda(t17, r, lr_np, 2, 1, [], np_ef);
+  (t19, lam_ba) = emit_bin_int_lam(t18, r, #add, 1, 0);
+  (t20, ps_1p, _) = o5_prim(t19, r, #prefixScan, [base.p1, base.fl_dyn, lam_1p, base.c0], o5_int());
+  (t21, ps_np, _) = o5_prim(t20, r, #prefixScan, [base.p1, base.fl_dyn, lam_np, base.c0], o5_int());
+  (t22, ps_ba, _) = o5_prim(t21, r, #prefixScan, [base.p1, base.fl_dyn, lam_ba, base.c0], o5_int());
+  (t23, lam_sub) = emit_bin_int_lam(t22, r, #sub, 0, 1);
+  (t24, ps_sub, _) = o5_prim(t23, r, #prefixScan, [base.p1, base.fl_dyn, lam_sub, base.c0], o5_int());
+  (t25, ps_ab, _) = o5_prim(t24, r, #prefixScan, [base.p1, base.fl_dyn, lam_ab, base.c0], o5_int());
+  Opt5Scans(t: t25, ps_par:, ps_retp:, ps_aa:, ps_bi:, ps_1p:, ps_np:, ps_sub:, ps_ba:, ps_ab:)
+}
+
+/// Complete fixture for `opt.r3_cov_opt5_tests`.
+///
+/// ## Fields
+/// - [m]: Built `ZirModule` with 5 discard `NodeRemapInfo` records attached.
+/// - [interner]: Populated `StringInterner`.
+/// - [ok]: `true` iff every builder call succeeded.
+/// - [ps_par]: Scan node with parameter step function.
+/// - [ps_retp]: Scan node returning param 0.
+/// - [ps_aa]: Scan node computing `Add(a, a)`.
+/// - [ps_bi]: Scan node with `#bool` initial accumulator.
+/// - [ps_1p]: Scan node with 1-param lambda.
+/// - [ps_np]: Scan node with non-primitive body result.
+/// - [ps_sub]: Scan node computing `Sub(a, b)`.
+/// - [ps_ba]: Scan node computing `Add(b, a)`.
+/// - [ps_ab]: Scan node computing `Add(a, b)`.
+struct Opt5Fixture {
+  m: ZirModule,
+  interner: StringInterner,
+  ok: bool,
+  ps_par: int,
+  ps_retp: int,
+  ps_aa: int,
+  ps_bi: int,
+  ps_1p: int,
+  ps_np: int,
+  ps_sub: int,
+  ps_ba: int,
+  ps_ab: int,
+}
+
+/// Appends `#discard(false)` `NodeRemapInfo` entries for each `NodeId` in [nodes] onto [m].
+local attach_discard_remaps(m: ZirModule, nodes: [int]) -> ZirModule = loop i {
+  initial .cur = m;
+  while i < nodes.len;
+  nid = get_int(nodes, i, -1);
+  rm = NodeRemapInfo(
+    node: nid,
+    op: #discard(false),
+    cert: #none,
+    lineage: #preserve,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  cur' = cur with { remaps = cur.remaps.push(rm) };
+}.cur;
+
+/// Builds the full `opt5_d` module fixture mirroring `crates/zed-opt/src/r3_cov_opt5_tests.rs`.
+build_opt5_fixture() -> Opt5Fixture {
+  (it, fn_sym) = interner_intern(interner_new(), "opt5_d");
+  base = build_opt5_base(fn_sym);
+  sc = emit_opt5_scans(base);
+  r = base.rid;
+  (t1, _, a2) = o5_prim(sc.t, r, #arrayMake, [base.c0, base.c1], o5_arr_int());
+  (t2, _, _) = o5_prim(t1, r, #arrayConcat, [a2, a2], o5_arr_int());
+  (t3, _, _) = o5_prim(t2, r, #mapGet, [a2, base.c0], o5_int());
+  (t4, _, _) = o5_prim(t3, r, #arrayGet, [a2, base.c10], o5_int());
+  (t5, _, r05) = o5_prim(t4, r, #rangeMake(false), [base.c0, base.c5], o5_range_int());
+  (t6, _, rbl) = o5_prim(t5, r, #rangeMake(false), [base.cbig, base.c5], o5_range_int());
+  (t7, _, rbh) = o5_prim(t6, r, #rangeMake(false), [base.c0, base.cbig], o5_range_int());
+  (t8, _, _) = o5_prim(t7, r, #rangeGet, [r05, base.cneg], o5_int());
+  (t9, _, _) = o5_prim(t8, r, #rangeGet, [rbl, base.c0], o5_int());
+  (t10, _, _) = o5_prim(t9, r, #rangeGet, [rbh, base.c0], o5_int());
+  (t11, pred2) = emit_gt_zero_pred(t10, r, 2);
+  (t12, pred1) = emit_gt_zero_pred(t11, r, 1);
+  (t13, d_a2k, _) = o5_prim(t12, r, #discard, [a2, pred2], o5_arr_int());
+  (t14, d_a2n, _) = o5_prim(t13, r, #discard, [a2, base.p0], o5_arr_int());
+  (t15, _, jv) = o5_prim(t14, r, #join3, [base.p1, base.p1, base.fl4], o5_arr_int());
+  (t16, dj_nl, _) = o5_prim(t15, r, #discard, [jv, base.p0], o5_arr_int());
+  (t17, dj_1p, _) = o5_prim(t16, r, #discard, [jv, pred1], o5_arr_int());
+  (t18, dj_pa, _) = o5_prim(t17, r, #discard, [base.p1, pred2], o5_arr_int());
+  t19 = o5_results(t18, r, [base.c0]);
+  m = attach_discard_remaps(builder_finish(t19.b), [d_a2k, d_a2n, dj_nl, dj_1p, dj_pa]);
+  Opt5Fixture(
+    m:,
+    interner: it,
+    ok: t19.ok,
+    ps_par: sc.ps_par,
+    ps_retp: sc.ps_retp,
+    ps_aa: sc.ps_aa,
+    ps_bi: sc.ps_bi,
+    ps_1p: sc.ps_1p,
+    ps_np: sc.ps_np,
+    ps_sub: sc.ps_sub,
+    ps_ba: sc.ps_ba,
+    ps_ab: sc.ps_ab,
+  )
+}
+
+/// Returns `1 << bit` when [passed] is `true` and [bit] is non-negative, else `0`.
+o5_bit_if(passed: bool, bit: int) -> int = if passed && bit >= 0 then shl(1, bit) else 0;
+
+/// Runs `apply_law` and returns `true` iff it succeeded without `OptError`.
+o5_apply_law_ok(
+  m: ZirModule,
+  interner: StringInterner,
+  law_id: AlgebraLawId,
+  cfg: LawConfig,
+) -> bool = match apply_law(m, interner, law_id, cfg) {
+  #invalidZir(_) -> false,
+  #invalidCert(_) -> false,
+  _ -> true,
+};

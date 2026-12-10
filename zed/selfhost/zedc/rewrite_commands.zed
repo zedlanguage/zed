@@ -1,0 +1,273 @@
+//! Proof-backed structural rewrite CLI arguments, input validation, and JSON/text renderers (`zedc rewrite`).
+//!
+//! Mirrors: crates/zedc/src/rewrite_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec};
+
+import hash.digest.{Digest};
+
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+  jw_str_val,
+};
+
+import zedc.core.text.{str_join};
+
+/// Default partial-evaluation work bound `W` matching `zed_stage::DEFAULT_WORK_LIMIT`.
+///
+/// ## Returns
+/// Constant `100_000_000`.
+default_work_limit() -> int = 100000000;
+
+/// Default partial-evaluation memory bound `M` in bytes matching `zed_stage::DEFAULT_MEM_LIMIT_BYTES`.
+///
+/// ## Returns
+/// Constant `67_108_864` (`64 MiB`).
+default_mem_limit_bytes() -> int = 67108864;
+
+/// CLI arguments for `zedc rewrite`.
+///
+/// Mirrors `RewriteArgs`.
+///
+/// ## Fields
+/// - [target]: Structural `$A..$Z` pattern or target `.zed` file when `--after-file` is used.
+/// - [file]: Target `.zed` source file for `<pattern> --to <template>`.
+/// - [to]: Optional replacement template with `$A..$Z` metavariables.
+/// - [after_file]: Optional candidate rewritten `.zed` file.
+/// - [scope]: Optional declaration name scoping rewrite and verification.
+/// - [verify_equiv]: Certify semantic equivalence via partial evaluation.
+/// - [apply]: Atomically write rewritten source to disk when verified.
+/// - [work_limit]: Explicit partial-evaluation work bound `W`.
+/// - [mem_limit]: Explicit partial-evaluation memory bound `M` in bytes.
+/// - [json]: Emit deterministic `zedc.rewrite.v1` JSON.
+struct RewriteArgs {
+  target: Utf8String,
+  file: Utf8String | #none,
+  to: Utf8String | #none,
+  after_file: Utf8String | #none,
+  scope: Utf8String | #none,
+  verify_equiv: bool,
+  apply: bool,
+  work_limit: int,
+  mem_limit: int,
+  json: bool,
+}
+
+/// Resolved rewrite input mode from [RewriteArgs].
+///
+/// ## Variants
+/// - `#afterFileMode(Utf8String, Utf8String)`: File-to-file `(before_file, after_file)` verification.
+/// - `#patternMode(Utf8String, Utf8String, Utf8String)`: Structural `(file, pattern, template)` rewrite.
+type RewriteInputMode = #afterFileMode(Utf8String, Utf8String)
+  | #patternMode(Utf8String, Utf8String, Utf8String);
+
+/// Equivalence certification status for one function.
+///
+/// Mirrors `zed_stage::EquivStatus`.
+type EquivStatus = #alphaIdentical | #residualAlphaIdentical | #exhaustiveDomainVerified(int);
+
+/// Per-function equivalence proof record inside [EquivalenceCert].
+///
+/// ## Fields
+/// - [func_name]: Verified function name.
+/// - [status]: Achieved [EquivStatus].
+/// - [before_residual_hash]: Residual alpha-ZIR digest before rewrite.
+/// - [after_residual_hash]: Residual alpha-ZIR digest after rewrite.
+struct FuncEquivProof {
+  func_name: Utf8String,
+  status: EquivStatus,
+  before_residual_hash: Digest,
+  after_residual_hash: Digest,
+}
+
+/// Complete equivalence certificate emitted by `--verify-equiv`.
+///
+/// Mirrors `zed_stage::EquivalenceCert`.
+///
+/// ## Fields
+/// - [cert_digest]: Content-addressed certificate digest.
+/// - [proofs]: Per-function [FuncEquivProof] entries.
+struct EquivalenceCert { cert_digest: Digest, proofs: [FuncEquivProof] }
+
+/// Counterexample mismatch reported when `--verify-equiv` detects divergence.
+///
+/// Mirrors `zed_stage::EquivalenceMismatch`.
+///
+/// ## Variants
+/// - `#valueDivergence(Utf8String, [Utf8String], Utf8String, Utf8String, Utf8String)`:
+///   `(func_name, inputs, before_val, after_val, message)`.
+/// - `#otherMismatch(Utf8String)`: Non-value divergence reason.
+type EquivalenceMismatch = #valueDivergence(Utf8String, [Utf8String], Utf8String, Utf8String, Utf8String)
+  | #otherMismatch(Utf8String);
+
+/// Validates [args] and resolves whether rewrite runs in file-to-file or pattern-template mode.
+///
+/// Mirrors `resolve_rewrite_inputs` argument validation.
+///
+/// ## Params
+/// - [args]: Parsed [RewriteArgs].
+///
+/// ## Returns
+/// `#ok(RewriteInputMode)` or `#err(reason)`.
+resolve_rewrite_mode(args: RewriteArgs) -> #ok(RewriteInputMode) | #err(Utf8String) = match args.after_file {
+  #none -> match args.to {
+    #none -> #err("rewrite requires either `--to <template>` or `--after-file <path>`"),
+    template -> match args.file {
+      #none -> #err("rewrite `<pattern> --to <template>` requires a target `<FILE>`"),
+      fp -> #ok(#patternMode(fp, args.target, template)),
+    },
+  },
+  after_p -> {
+    before_p = match args.file { #none -> args.target, fp -> fp };
+    #ok(#afterFileMode(before_p, after_p))
+  },
+};
+
+/// Maps an [EquivStatus] to its canonical CLI/JSON label.
+///
+/// Mirrors `status_label` byte-for-byte.
+///
+/// ## Params
+/// - [status]: Achieved equivalence status.
+///
+/// ## Returns
+/// Canonical kebab-case status string.
+equiv_status_label(status: EquivStatus) -> Utf8String = match status {
+  #alphaIdentical -> "alpha-identical",
+  #residualAlphaIdentical -> "residual-alpha-identical",
+  #exhaustiveDomainVerified(_) -> "exhaustive-domain-verified",
+};
+
+/// Renders plain-text output for `zedc rewrite`.
+///
+/// Mirrors `render_rewrite_text` byte-for-byte.
+///
+/// ## Params
+/// - [file]: Target `.zed` file path.
+/// - [match_count]: Number of matched rewrite sites.
+/// - [changed]: `true` when source changed.
+/// - [applied]: `true` when written to disk (`--apply`).
+/// - [cert]: Optional [EquivalenceCert].
+///
+/// ## Returns
+/// Formatted plain-text summary.
+render_rewrite_text(
+  file: Utf8String,
+  match_count: int,
+  changed: bool,
+  applied: bool,
+  cert: EquivalenceCert | #none,
+) -> Utf8String {
+  mode = if applied then "applied" else "dry-run";
+  chg = if changed then "true" else "false";
+  hdr = "rewrite "
+    ++ file
+    ++ " ("
+    ++ mode
+    ++ ", matches="
+    ++ diag_int_dec(match_count)
+    ++ ", changed="
+    ++ chg
+    ++ ")";
+  match cert {
+    #none -> hdr,
+    c -> {
+      lines = loop i {
+        initial .acc: [Utf8String] = [hdr, "equiv-verified cert=" ++ c.cert_digest.to_hex];
+        while i < c.proofs.len;
+        acc' = match c.proofs[i] {
+          #outOfBounds -> acc,
+          p -> acc.push("  " ++ p.func_name ++ " " ++ equiv_status_label(p.status)),
+        };
+      }.acc;
+      str_join(lines, "\n")
+    },
+  }
+}
+
+/// Renders deterministic `zedc.rewrite.v1` JSON output for `zedc rewrite --json`.
+///
+/// Mirrors `render_rewrite_json` byte-for-byte.
+///
+/// ## Params
+/// - [file]: Target `.zed` file path.
+/// - [match_count]: Number of matched rewrite sites.
+/// - [changed]: `true` when source changed.
+/// - [applied]: `true` when written to disk.
+/// - [cert]: Optional [EquivalenceCert].
+/// - [rewritten_source]: Candidate rewritten source text.
+///
+/// ## Returns
+/// Deterministic RFC-8259 JSON string.
+render_rewrite_json(
+  file: Utf8String,
+  match_count: int,
+  changed: bool,
+  applied: bool,
+  cert: EquivalenceCert | #none,
+  rewritten_source: Utf8String,
+) -> Utf8String {
+  verified = match cert { #none -> false, _ -> true };
+  w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.rewrite.v1"), "file", file);
+  w1 = jw_field_bool(jw_field_int(w0, "matches", match_count), "changed", changed);
+  w2 = jw_field_bool(jw_field_bool(w1, "applied", applied), "verified", verified);
+  w3 = match cert {
+    #none -> w2,
+    c -> {
+      c0 = jw_begin_field_arr(jw_field_str(w2, "cert_digest", c.cert_digest.to_hex), "proofs");
+      c1 = loop i {
+        initial .w = c0;
+        while i < c.proofs.len;
+        w' = match c.proofs[i] {
+          #outOfBounds -> w,
+          p -> {
+            a0 = jw_field_str(jw_begin_obj(w), "func", p.func_name);
+            a1 = jw_field_str(a0, "status", equiv_status_label(p.status));
+            a2 = jw_field_str(a1, "before_hash", p.before_residual_hash.to_hex);
+            jw_end_obj(jw_field_str(a2, "after_hash", p.after_residual_hash.to_hex))
+          },
+        };
+      }.w;
+      jw_end_arr(c1)
+    },
+  };
+  jw_finish(jw_end_obj(jw_field_str(w3, "rewritten_source", rewritten_source)))
+}
+
+/// Renders deterministic `zedc.rewrite.error.v1` JSON for an equivalence [mismatch].
+///
+/// Mirrors `render_mismatch_json` byte-for-byte.
+///
+/// ## Params
+/// - [file]: Target `.zed` file path.
+/// - [mismatch]: Detected [EquivalenceMismatch].
+///
+/// ## Returns
+/// Deterministic RFC-8259 JSON error string.
+render_mismatch_json(file: Utf8String, mismatch: EquivalenceMismatch) -> Utf8String {
+  err_msg = match mismatch { #valueDivergence(_, _, _, _, msg) -> msg, #otherMismatch(msg) -> msg };
+  w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.rewrite.error.v1"), "file", file);
+  w1 = jw_field_str(jw_field_bool(w0, "verified", false), "error", err_msg);
+  w2 = match mismatch {
+    #otherMismatch(_) -> w1,
+    #valueDivergence(func_name, inputs, before_val, after_val, _) -> {
+      d0 = jw_begin_field_arr(jw_field_str(w1, "func", func_name), "counterexample_inputs");
+      d1 = loop i {
+        initial .w = d0;
+        while i < inputs.len;
+        w' = jw_str_val(w, inputs[i] else #outOfBounds -> "");
+      }.w;
+      d2 = jw_field_str(jw_end_arr(d1), "before_val", before_val);
+      jw_field_str(d2, "after_val", after_val)
+    },
+  };
+  jw_finish(jw_end_obj(w2))
+}

@@ -1,0 +1,124 @@
+//! Shared scalar + 128-bit SIMD CLIF signature, lane descriptors, and loop IR helpers for `approx_math`.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math/ir_common.rs
+
+import codegen.approx_math.types.{
+  ApproxFloatKind,
+  RemezFuncKind,
+  float_kind_lanes_128,
+  float_kind_log2_bytes,
+};
+
+import codegen.s1_core.clif_ir.{ClifBlock, ClifFunction, ClifInst, ClifSignature, ClifType, clif_sig_sysv};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+/// Uniform 6-parameter C-ABI signature shared by every `approx_math` JIT kernel.
+init_approx_sig() -> ClifSignature = clif_sig_sysv([#i64, #i64, #i64, #i64, #i64, #i64], [#i64]);
+
+/// Unified scalar / 128-bit SIMD lane descriptor for pure-Zed CLIF IR construction.
+struct LaneCtx { float_kind: ApproxFloatKind, is_vec: bool, use_fma: bool, f_ty: ClifType, i_ty: ClifType }
+
+/// Constructs a [LaneCtx] matching `approx_math::ir_common::LaneCtx::new`.
+lane_ctx_new(float_kind: ApproxFloatKind, is_vec: bool, use_fma: bool) -> LaneCtx {
+  f_ty, i_ty = match (float_kind, is_vec) {
+    (#f64, false) -> (#f64, #i64),
+    (#f64, true) -> (#f64x2, #i64x2),
+    (#f32, false) -> (#f32, #i32),
+    (#f32, true) -> (#f32x4, #i32),
+  };
+  LaneCtx(float_kind:, is_vec:, use_fma:, f_ty:, i_ty:)
+}
+
+/// Returns the canonical CLIF vector load opcode (`load.f64x2 notrap` or `load.f32x4 notrap`).
+approx_vec_load_op(fk: ApproxFloatKind) -> Utf8String = match fk {
+  #f64 -> "load.f64x2 notrap",
+  #f32 -> "load.f32x4 notrap",
+};
+
+/// Returns the canonical CLIF vector store opcode (`store.f64x2 notrap` or `store.f32x4 notrap`).
+approx_vec_store_op(fk: ApproxFloatKind) -> Utf8String = match fk {
+  #f64 -> "store.f64x2 notrap",
+  #f32 -> "store.f32x4 notrap",
+};
+
+/// Returns the canonical CLIF fused multiply-add or mul/add opcode pair tag for [ctx].
+approx_fma_opcode(ctx: LaneCtx) -> Utf8String = if ctx.use_fma {
+  match (ctx.float_kind, ctx.is_vec) {
+    (#f64, true) -> "fma.f64x2",
+    (#f32, true) -> "fma.f32x4",
+    (#f64, false) -> "fma.f64",
+    (#f32, false) -> "fma.f32",
+  }
+} else {
+  match (ctx.float_kind, ctx.is_vec) {
+    (#f64, true) -> "fmul.f64x2",
+    (#f32, true) -> "fmul.f32x4",
+    (#f64, false) -> "fmul.f64",
+    (#f32, false) -> "fmul.f32",
+  }
+};
+
+/// Returns the canonical IEEE special-value fixup tag for [func].
+elementary_specials_tag(func: RemezFuncKind) -> Utf8String = match func {
+  #exp -> "specials.exp",
+  #sin -> "specials.sin",
+  #cos -> "specials.cos",
+  #tanh -> "specials.tanh",
+  #sigmoid -> "specials.sigmoid",
+  #gelu -> "specials.gelu",
+};
+
+/// Builds the canonical 128-bit SIMD main loop + scalar remainder epilogue [ClifFunction].
+build_unary_simd_loop_clif(
+  symbol: Utf8String,
+  float_kind: ApproxFloatKind,
+  use_fma: bool,
+  lane_insts: [ClifInst],
+) -> ClifFunction {
+  sig = init_approx_sig();
+  lanes = float_kind_lanes_128(float_kind);
+  shift = float_kind_log2_bytes(float_kind);
+  v_ctx = lane_ctx_new(float_kind, true, use_fma);
+  entry_blk = ClifBlock(
+    id: 0,
+    params: sig.params,
+    insts: [
+      ClifInst(results: [6], opcode: "iconst.i64", operands: ["0"]),
+      ClifInst(results: [], opcode: "jump", operands: ["block1(v6)"]),
+    ],
+  );
+  vec_hdr = ClifBlock(
+    id: 1,
+    params: [#i64],
+    insts: [
+      ClifInst(results: [7], opcode: "iadd_imm", operands: ["v0", fmt_int(lanes)]),
+      ClifInst(results: [8], opcode: "icmp sle", operands: ["v7", "v4"]),
+      ClifInst(results: [], opcode: "brif", operands: ["v8", "block2", "block3(v0)"]),
+    ],
+  );
+  base_body = [
+    ClifInst(results: [9], opcode: "ishl_imm", operands: ["v0", fmt_int(shift)]),
+    ClifInst(results: [10], opcode: "iadd", operands: ["v0", "v9"]),
+    ClifInst(results: [11], opcode: approx_vec_load_op(float_kind), operands: ["v10"]),
+    ClifInst(results: [12], opcode: approx_fma_opcode(v_ctx), operands: ["v11", "v11", "v11"]),
+  ];
+  with_lane = loop i {
+    initial .acc = base_body;
+    while i < lane_insts.len;
+    acc' = acc.push(lane_insts[i] else #outOfBounds -> ClifInst(results: [], opcode: "nop", operands: []));
+  }.acc;
+  vec_body = ClifBlock(
+    id: 2,
+    params: [],
+    insts: with_lane
+      .push(ClifInst(results: [], opcode: approx_vec_store_op(float_kind), operands: ["v12", "v10"]))
+      .push(ClifInst(results: [], opcode: "jump", operands: ["block1(v7)"])),
+  );
+  tail_hdr = ClifBlock(
+    id: 3,
+    params: [#i64],
+    insts: [ClifInst(results: [], opcode: "return", operands: ["v6"])],
+  );
+  ClifFunction(name: symbol, sig:, blocks: [entry_blk, vec_hdr, vec_body, tail_hdr])
+}

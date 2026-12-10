@@ -1,0 +1,462 @@
+//! Complete 28-law algebraic RVSDG rewrite engine with `VerifyCert` emission (`opt.laws`).
+//!
+//! Mirrors: crates/zed-opt/src/laws.rs (`design/03-01 §1.6`, `design/03-02 §2.6`, `design/05-03`) in pure
+//! `SyntaxMode::DotAssign` Zed, running bounded deterministic `O(V + E)` sweeps over all 28 normative laws,
+//! preserving `validate_module`, and emitting contiguous BLAKE3 `VerifyCert`s.
+//!
+//! ## Invariants
+//! - Input and every post-sweep compacted `ZirModule` must pass `validate_module`, else `#invalidZir`.
+//! - Each accepted sweep appends one `RewriteStep` with strictly ascending `matched` IDs, canonical
+//!   digest-sorted multi-side `LinearWitness`es, and contiguous `before`/`after` α-invariant digests.
+//! - Stops after `config.max_passes` rounds, after a quiet round, or when `config.max_rewrites` is spent.
+
+import hash.digest.{Digest, digest_cmp, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import opt.laws.compact.{compact_module};
+
+import opt.laws.group_a1.{apply_fam_reindex_fusion, apply_identity_reindex, apply_reindex_fusion};
+
+import opt.laws.group_a2.{apply_discard_identity_fusion, apply_discard_reindex_commutation};
+
+import opt.laws.group_a3.{apply_disjoint_union_distribution};
+
+import opt.laws.group_b1.{apply_empty_fold, apply_singleton_fold};
+
+import opt.laws.group_b1_union.{apply_fold_disjoint_union};
+
+import opt.laws.group_b2.{apply_map_reduce_fusion};
+
+import opt.laws.group_b2_prune.{apply_dead_pruning};
+
+import opt.laws.group_c1.{apply_fix_unfolding};
+
+import opt.laws.group_c1_fuse.{apply_fix_fusion};
+
+import opt.laws.group_c1b.{apply_gen_key_only_split, apply_gen_unfolding_peel};
+
+import opt.laws.group_c2.{apply_conditional_commuting, apply_else_recovery, apply_failure_bubbling};
+
+import opt.laws.group_d1.{apply_discard_fam_fusion, apply_empty_singleton_fam};
+
+import opt.laws.group_d1b.{apply_join_equivalence};
+
+import opt.laws.group_d2.{apply_predicate_pushdown};
+
+import opt.laws.group_d2_port.{apply_port_commutation_barrier};
+
+import opt.laws.group_d3.{apply_lookup_through_fam};
+
+import opt.laws.group_d3_group.{apply_lookup_through_group};
+
+import opt.laws.group_d4.{apply_order_preserving_reindex};
+
+import opt.laws.group_d4_rank.{apply_rank_pass_bijection};
+
+import opt.laws.group_d4b.{apply_order_reversal_dual_fold};
+
+import opt.laws.index.{ModuleIndex, module_index_build};
+
+import opt.laws.index_batch.{RewriteBatch, batch_new};
+
+import opt.laws.linear.{law_may_apply};
+
+import opt.laws.types.{
+  LawConfig,
+  LawPassResult,
+  LawStats,
+  LawWitness,
+  law_config_debug,
+  law_config_debug_fast,
+  law_config_default,
+  law_config_is_enabled,
+  law_config_only_law,
+  law_config_release,
+  law_schedule,
+  law_stats_bump,
+  law_stats_default,
+};
+
+import opt.lib.{OptError};
+
+import verify.cert.{
+  AlgebraLawId,
+  LawJust,
+  LawMultiJust,
+  LinearWitness,
+  RewriteStep,
+  StepJustification,
+  VerifyCert,
+  linear_witness_default,
+};
+
+import verify.cert_codec_enc.{linear_witness_digest};
+
+import verify.cert_validate.{validate_verify_cert};
+
+import zir.arr.{sort_dedup_ints};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.validate.{validate_module};
+
+/// Dispatches Group A and Group B algebraic laws (`1..=11`).
+local dispatch_law_ab(
+  law_id: AlgebraLawId,
+  m: ZirModule,
+  idx: ModuleIndex,
+  it: StringInterner,
+  cfg: LawConfig,
+  batch: RewriteBatch,
+) -> (ZirModule, RewriteBatch) = match law_id {
+  #identityReindex -> apply_identity_reindex(m, idx, cfg, batch),
+  #reindexFusion -> apply_reindex_fusion(m, idx, it, cfg, batch),
+  #famReindexFusion -> apply_fam_reindex_fusion(m, idx, cfg, batch),
+  #discardIdentityFusion -> apply_discard_identity_fusion(m, idx, cfg, batch),
+  #discardReindexCommutation -> apply_discard_reindex_commutation(m, idx, cfg, batch),
+  #disjointUnionDistribution -> apply_disjoint_union_distribution(m, idx, cfg, batch),
+  #emptyFold -> apply_empty_fold(m, idx, cfg, batch),
+  #singletonFold -> apply_singleton_fold(m, idx, cfg, batch),
+  #foldDisjointUnion -> apply_fold_disjoint_union(m, idx, cfg, batch),
+  #mapReduceFusion -> apply_map_reduce_fusion(m, idx, cfg, batch),
+  #deadPruning -> apply_dead_pruning(m, idx, cfg, batch),
+  _ -> (m, batch),
+};
+
+/// Dispatches Group C and Group D algebraic laws (`12..=28`).
+local dispatch_law_cd(
+  law_id: AlgebraLawId,
+  m: ZirModule,
+  idx: ModuleIndex,
+  cfg: LawConfig,
+  batch: RewriteBatch,
+) -> (ZirModule, RewriteBatch) = match law_id {
+  #fixUnfolding -> apply_fix_unfolding(m, idx, cfg, batch),
+  #fixFusion -> apply_fix_fusion(m, idx, cfg, batch),
+  #genUnfoldingPeel -> apply_gen_unfolding_peel(m, idx, cfg, batch),
+  #genKeyOnlySplit -> apply_gen_key_only_split(m, idx, cfg, batch),
+  #failureBubbling -> apply_failure_bubbling(m, idx, cfg, batch),
+  #elseRecovery -> apply_else_recovery(m, idx, cfg, batch),
+  #conditionalCommuting -> apply_conditional_commuting(m, idx, cfg, batch),
+  #emptySingletonFam -> apply_empty_singleton_fam(m, idx, cfg, batch),
+  #discardFamFusion -> apply_discard_fam_fusion(m, idx, cfg, batch),
+  #joinEquivalence -> apply_join_equivalence(m, idx, cfg, batch),
+  #predicatePushdown -> apply_predicate_pushdown(m, idx, cfg, batch),
+  #portCommutationBarrier -> apply_port_commutation_barrier(m, idx, cfg, batch),
+  #lookupThroughFam -> apply_lookup_through_fam(m, idx, cfg, batch),
+  #lookupThroughGroup -> apply_lookup_through_group(m, idx, cfg, batch),
+  #orderPreservingReindex -> apply_order_preserving_reindex(m, idx, cfg, batch),
+  #rankPassBijection -> apply_rank_pass_bijection(m, idx, cfg, batch),
+  #orderReversalDualFold -> apply_order_reversal_dual_fold(m, idx, cfg, batch),
+  _ -> (m, batch),
+};
+
+/// Dispatches one normative `AlgebraLawId` (`1..=28`) onto its implementing group pass.
+local dispatch_law(
+  law_id: AlgebraLawId,
+  m: ZirModule,
+  idx: ModuleIndex,
+  it: StringInterner,
+  cfg: LawConfig,
+  batch: RewriteBatch,
+) -> (ZirModule, RewriteBatch) = match law_id {
+  #identityReindex -> dispatch_law_ab(law_id, m, idx, it, cfg, batch),
+  #reindexFusion -> dispatch_law_ab(law_id, m, idx, it, cfg, batch),
+  #famReindexFusion -> dispatch_law_ab(law_id, m, idx, it, cfg, batch),
+  #discardIdentityFusion -> dispatch_law_ab(law_id, m, idx, it, cfg, batch),
+  #discardReindexCommutation -> dispatch_law_ab(law_id, m, idx, it, cfg, batch),
+  #disjointUnionDistribution -> dispatch_law_ab(law_id, m, idx, it, cfg, batch),
+  #emptyFold -> dispatch_law_ab(law_id, m, idx, it, cfg, batch),
+  #singletonFold -> dispatch_law_ab(law_id, m, idx, it, cfg, batch),
+  #foldDisjointUnion -> dispatch_law_ab(law_id, m, idx, it, cfg, batch),
+  #mapReduceFusion -> dispatch_law_ab(law_id, m, idx, it, cfg, batch),
+  #deadPruning -> dispatch_law_ab(law_id, m, idx, it, cfg, batch),
+  _ -> dispatch_law_cd(law_id, m, idx, cfg, batch),
+};
+
+/// Tagged linear witness paired with its canonical BLAKE3 digest for sorting and deduplication.
+local struct DigestedWitness { lw: LinearWitness, digest: Digest }
+
+/// Returns a sentinel [DigestedWitness] for safe bounds fallbacks.
+local default_digested_witness() -> DigestedWitness = DigestedWitness(
+  lw: linear_witness_default(),
+  digest: digest_zero(),
+);
+
+/// Merges two digest-sorted [DigestedWitness] runs `[lo..mid)` and `[mid..hi)` from [src].
+local merge_witness_run(src: [DigestedWitness], lo: int, mid: int, hi: int) -> [DigestedWitness] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .out: [DigestedWitness] = [];
+  while i < mid || j < hi;
+  if i >= mid {
+    out' = out.push(src[j] else #outOfBounds -> default_digested_witness());
+    j' = j + 1;
+  } else if j >= hi {
+    out' = out.push(src[i] else #outOfBounds -> default_digested_witness());
+    i' = i + 1;
+  } else {
+    a = src[i] else #outOfBounds -> default_digested_witness();
+    b = src[j] else #outOfBounds -> default_digested_witness();
+    if digest_cmp(a.digest, b.digest) <= 0 {
+      out' = out.push(a);
+      i' = i + 1;
+    } else {
+      out' = out.push(b);
+      j' = j + 1;
+    };
+  };
+}.out;
+
+/// Sorts [raw_sides] in strictly ascending `linear_witness_digest` order and deduplicates equal digests.
+local canonicalize_law_sides(raw_sides: [LinearWitness]) -> [LinearWitness] {
+  tagged = loop i {
+    initial .out: [DigestedWitness] = [];
+    while i < raw_sides.len;
+    w = raw_sides[i] else #outOfBounds -> linear_witness_default();
+    out' = out.push(DigestedWitness(lw: w, digest: linear_witness_digest(w)));
+  }.out;
+  sorted = loop {
+    initial width = 1;
+    initial .arr = tagged;
+    while width < arr.len;
+    arr' = loop {
+      initial lo = 0;
+      initial .next: [DigestedWitness] = [];
+      while lo < arr.len;
+      mid = if lo + width < arr.len then lo + width else arr.len;
+      hi = if lo + width * 2 < arr.len then lo + width * 2 else arr.len;
+      merged = merge_witness_run(arr, lo, mid, hi);
+      next' = loop k {
+        initial .acc = next;
+        while k < merged.len;
+        acc' = acc.push(merged[k] else #outOfBounds -> default_digested_witness());
+      }.acc;
+      lo' = hi;
+    }.next;
+    width' = width * 2;
+  }.arr;
+  loop i {
+    initial .out: [LinearWitness] = [];
+    initial prev = digest_zero();
+    initial has_prev = false;
+    while i < sorted.len;
+    cur = sorted[i] else #outOfBounds -> default_digested_witness();
+    if !has_prev || digest_cmp(prev, cur.digest) != 0 {
+      out' = out.push(cur.lw);
+      prev' = cur.digest;
+      has_prev' = true;
+    };
+  }.out
+}
+
+/// Builds a canonical `StepJustification` mirroring `StepJustification::law_with_sides`.
+local law_with_sides(law_id: AlgebraLawId, raw_sides: [LinearWitness]) -> StepJustification {
+  sides = canonicalize_law_sides(raw_sides);
+  if sides.len == 0 { #justLaw(LawJust(law_id:, side: #none)) } else if sides.len == 1 {
+    w0 = sides[0] else #outOfBounds -> linear_witness_default();
+    #justLaw(LawJust(law_id:, side: #some(w0)))
+  } else { #justLawMulti(LawMultiJust(law_id:, sides:)) }
+}
+
+/// Returns a sentinel `LawWitness` fallback.
+local law_witness_empty() -> LawWitness = LawWitness(
+  law_id: #identityReindex,
+  detail: #prune(-1),
+  linear: #none,
+);
+
+/// Appends every `LawWitness` in [src] onto [dst].
+local append_witnesses(dst: [LawWitness], src: [LawWitness]) -> [LawWitness] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  w: LawWitness = src[i] else #outOfBounds -> law_witness_empty();
+  out' = out.push(w);
+}.out;
+
+/// Optional error state threaded through [LawRunState].
+local type OptRunError = #none | #some(OptError);
+
+/// Mutable state threaded across outer rounds and inner law sweeps of [optimize_laws].
+///
+/// ## Fields
+/// - [m]: Current `ZirModule`.
+/// - [idx]: Current `ModuleIndex`.
+/// - [cursor]: α-invariant `Digest` of [m].
+/// - [remaining_budget]: Remaining rewrite applications.
+/// - [steps]: Accumulated `RewriteStep` chain.
+/// - [witnesses]: Accumulated `LawWitness` records.
+/// - [stats]: Execution `LawStats`.
+/// - [changed]: `true` if any law fired in the current round.
+/// - [err]: `#none` while valid, or `#some(OptError)` on validation failure.
+struct LawRunState {
+  m: ZirModule,
+  idx: ModuleIndex,
+  cursor: Digest,
+  remaining_budget: int,
+  steps: [RewriteStep],
+  witnesses: [LawWitness],
+  stats: LawStats,
+  changed: bool,
+  err: OptRunError,
+}
+
+/// Runs a single law sweep for [law_id], compacting, validating, and certifying if any node matched.
+local run_single_law(
+  st: LawRunState,
+  law_id: AlgebraLawId,
+  it: StringInterner,
+  cfg: LawConfig,
+) -> LawRunState {
+  b0 = batch_new(st.m, st.remaining_budget);
+  (m1, b1) = dispatch_law(law_id, st.m, st.idx, it, cfg, b0);
+  stats1 = if b1.budget_hit then st.stats with { budget_exhausted = true } else st.stats;
+  if b1.matched.len == 0 { st with { stats = stats1 } } else {
+    applied = b1.witnesses.len;
+    compacted = compact_module(m1, b1);
+    match validate_module(compacted) {
+      #err(_) -> st with { stats = stats1, err = #some(#invalidZir("compacted ZIR failed validation")) },
+      #ok -> match alpha_hash_module(compacted, it) {
+        #err(_) -> st with { stats = stats1, err = #some(#invalidZir("alpha hashing failed")) },
+        after -> {
+          matched = sort_dedup_ints(b1.matched);
+          just = law_with_sides(law_id, b1.side_witnesses);
+          step = RewriteStep(before: st.cursor, after:, matched:, justification: just);
+          stats2 = law_stats_bump(stats1, law_id, applied);
+          LawRunState(
+            m: compacted,
+            idx: module_index_build(compacted),
+            cursor: after,
+            remaining_budget: b1.remaining_budget,
+            steps: st.steps.push(step),
+            witnesses: append_witnesses(st.witnesses, b1.witnesses),
+            stats: stats2,
+            changed: true,
+            err: #none,
+          )
+        },
+      },
+    }
+  }
+}
+
+/// Executes one full round of [sched] over [st0].
+local run_law_round(
+  st0: LawRunState,
+  sched: [AlgebraLawId],
+  it: StringInterner,
+  cfg: LawConfig,
+) -> LawRunState = loop si {
+  initial .rs = st0;
+  initial hit_zero = false;
+  while si < sched.len && !hit_zero && rs.err is #none;
+  lid = sched[si] else #outOfBounds -> #identityReindex;
+  if law_config_is_enabled(cfg, lid) && law_may_apply(lid, rs.idx) {
+    if rs.remaining_budget == 0 {
+      rs' = rs with { stats = rs.stats with { budget_exhausted = true } };
+      hit_zero' = true;
+    } else {
+      rs' = run_single_law(rs, lid, it, cfg);
+    };
+  };
+}.rs;
+
+/// Runs the bounded deterministic 28-law algebraic rewrite fixpoint over [module].
+///
+/// Mirrors `optimize_laws` in `crates/zed-opt/src/laws.rs`, validating the input `ZirModule`, iterating
+/// `law_schedule()` for up to `config.max_passes` rounds under `config.max_rewrites`, and returning a
+/// validated contiguous BLAKE3 `VerifyCert`.
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Deterministic `LawConfig`.
+///
+/// ## Returns
+/// `LawPassResult` on success, or `OptError` on invalid ZIR or certificate validation failure.
+optimize_laws(module: ZirModule, interner: StringInterner, config: LawConfig) -> LawPassResult
+  | OptError = match validate_module(module) {
+  #err(_) -> #invalidZir("input ZIR module failed validation"),
+  #ok -> match alpha_hash_module(module, interner) {
+    #err(_) -> #invalidZir("input ZIR alpha hashing failed"),
+    initial_addr -> {
+      sched = law_schedule();
+      fin = loop round {
+        initial .st = LawRunState(
+          m: module,
+          idx: module_index_build(module),
+          cursor: initial_addr,
+          remaining_budget: config.max_rewrites,
+          steps: [],
+          witnesses: [],
+          stats: law_stats_default(),
+          changed: true,
+          err: #none,
+        );
+        initial stop = false;
+        while round < config.max_passes && !stop && st.err is #none;
+        if st.remaining_budget == 0 {
+          st' = st with { stats = st.stats with { budget_exhausted = true } };
+          stop' = true;
+        } else {
+          st0 = st with { stats = st.stats with { passes_run = st.stats.passes_run + 1 }, changed = false };
+          after_round = run_law_round(st0, sched, interner, config);
+          st' = after_round;
+          if !after_round.changed {
+            stop' = true;
+          };
+        };
+      }.st;
+      match fin.err {
+        #some(e) -> e,
+        #none -> {
+          st_f = if fin.remaining_budget == 0 && fin.stats.rewrites_applied > 0 {
+            fin.stats with { budget_exhausted = true }
+          } else { fin.stats };
+          cert = VerifyCert(initial_addr:, final_addr: fin.cursor, steps: fin.steps);
+          match validate_verify_cert(cert) {
+            #err(_) -> #invalidCert("emitted law VerifyCert failed validation"),
+            #ok -> {
+              st_out = st_f with { cert_steps = cert.steps.len };
+              LawPassResult(module: fin.m, cert:, witnesses: fin.witnesses, stats: st_out)
+            },
+          }
+        },
+      }
+    },
+  },
+};
+
+/// Runs a single pass of one specific normative [law_id] (`AlgebraLawId`) over [module].
+///
+/// Mirrors `apply_law` in `crates/zed-opt/src/laws.rs`.
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [law_id]: Normative `AlgebraLawId`.
+/// - [config]: Base `LawConfig`.
+///
+/// ## Returns
+/// `LawPassResult` or `OptError`.
+apply_law(
+  module: ZirModule,
+  interner: StringInterner,
+  law_id: AlgebraLawId,
+  config: LawConfig,
+) -> LawPassResult | OptError = optimize_laws(module, interner, law_config_only_law(config, law_id));
+
+/// Facade alias returning the default release `LawConfig`.
+laws_config_release() -> LawConfig = law_config_release();
+
+/// Facade alias returning the `--debug` fast `LawConfig`.
+laws_config_debug_fast() -> LawConfig = law_config_debug_fast();
+
+/// Facade alias returning the `--debug` `LawConfig`.
+laws_config_debug() -> LawConfig = law_config_debug();
+
+/// Facade alias returning the default `LawConfig`.
+laws_config_default() -> LawConfig = law_config_default();

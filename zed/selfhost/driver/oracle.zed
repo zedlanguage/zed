@@ -1,0 +1,268 @@
+//! Permanent 4-way differential verification oracle configuration, parity assertions, and reports.
+//!
+//! Mirrors: crates/zed-driver/src/oracle.rs (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`).
+
+import driver.middle_end.{MiddleEndLevel};
+
+import driver.oracle.errs_norm.{normalize_any_canon, normalize_errs_set_canonical};
+
+import driver.oracle.wire_norm.{normalize_canonical_typed};
+
+import driver.s2_core.text.{str_trim_end_nl};
+
+import driver.s2_core.types.{
+  DriverError,
+  OptLevel,
+  PortCaps,
+  default_stack_limit,
+  max_standalone_aot_bytes,
+  port_caps_deny_all,
+};
+
+import driver.value_codec_typed.{values_bit_identical};
+
+import kernel.value_types.{ValArena, ValId};
+
+import resolve.deps.text.{int_to_str, is_ascii_alnum, str_byte, str_slice_bytes};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Configuration for 4-way differential verification (`zed_driver::OracleConfig`).
+///
+/// ## Fields
+/// - [stack_limit]: Maximum runtime recursion depth passed to JIT and AOT runs.
+/// - [opt_level]: Backend optimization level.
+/// - [enable_proof_opts]: Enables proof-driven lowering optimizations.
+/// - [strip_aot]: Strips the linked AOT executable and enforces `< 1 MB`.
+/// - [port_caps]: Port capabilities granted to JIT and AOT runs.
+/// - [middle_end]: Middle-end optimization level.
+struct OracleConfig {
+  stack_limit: int,
+  opt_level: OptLevel,
+  enable_proof_opts: bool,
+  strip_aot: bool,
+  port_caps: PortCaps,
+  middle_end: MiddleEndLevel,
+}
+
+/// Returns default [OracleConfig].
+///
+/// ## Returns
+/// Default release [OracleConfig].
+oracle_config_default() -> OracleConfig = OracleConfig(
+  stack_limit: default_stack_limit(),
+  opt_level: #optSpeed,
+  enable_proof_opts: true,
+  strip_aot: true,
+  port_caps: port_caps_deny_all(),
+  middle_end: #meRelease,
+);
+
+/// Verified parity report returned by 4-way differential verification (`zed_driver::OracleReport`).
+///
+/// ## Fields
+/// - [kernel_canonical]: Canonical value produced by `zed-kernel`.
+/// - [jit_pre_pe_canonical]: Canonical value produced by Pre-PE JIT.
+/// - [jit_post_pe_canonical]: Canonical value produced by Post-PE JIT.
+/// - [aot_canonical]: Canonical value printed by the standalone AOT ELF binary.
+/// - [aot_size_bytes]: Linked AOT executable byte size on disk.
+/// - [max_check_executions]: Maximum per-node checker execution count (`<= 1`).
+/// - [folded_values]: Values folded into `ResidualZir` during interleaved staging.
+/// - [pruned_branches]: Dead branches pruned before checking.
+struct OracleReport {
+  kernel_canonical: Utf8String,
+  jit_pre_pe_canonical: Utf8String,
+  jit_post_pe_canonical: Utf8String,
+  aot_canonical: Utf8String,
+  aot_size_bytes: int,
+  max_check_executions: int,
+  folded_values: int,
+  pruned_branches: int,
+}
+
+/// Sanitizes a temporary workspace tag to `[A-Za-z0-9_-]` truncated to 64 ASCII bytes (`"unit"` if empty).
+///
+/// ## Params
+/// - [tag]: Raw tag string.
+///
+/// ## Returns
+/// Sanitized safe filename tag matching Rust `oracle::sanitize_tag`.
+sanitize_oracle_tag(tag: Utf8String) -> Utf8String {
+  s = loop i {
+    initial .out = "";
+    initial cnt = 0;
+    while i < tag.byte_len && cnt < 64;
+    b = str_byte(tag, i);
+    ch = if is_ascii_alnum(b) || b == 95 || b == 45 { str_slice_bytes(tag, i, i + 1) } else { "_" };
+    out' = out ++ ch;
+    cnt' = cnt + 1;
+  }.out;
+  if s.byte_len == 0 then "unit" else s
+}
+
+/// Decodes trimmed stdout text by stripping trailing `'\n'` bytes.
+///
+/// ## Params
+/// - [raw]: Raw stdout string.
+///
+/// ## Returns
+/// Trimmed string matching Rust `decode_utf8_trimmed`.
+trim_aot_stdout(raw: Utf8String) -> Utf8String = str_trim_end_nl(raw);
+
+/// Asserts exact string equality between [expected] and [actual] at [stage].
+///
+/// ## Params
+/// - [stage]: Comparison stage label.
+/// - [expected]: Expected canonical string.
+/// - [actual]: Observed canonical string.
+///
+/// ## Returns
+/// `#ok` or `#err(#errOracleMismatch(...))`.
+assert_parity(stage: Utf8String, expected: Utf8String, actual: Utf8String) -> #ok
+  | #err(DriverError) = if expected == actual { #ok } else {
+  #err(#errOracleMismatch(stage, expected, actual))
+};
+
+/// Verifies kernel vs JIT canonical wire parity with per-path type exactness.
+///
+/// ## Params
+/// - [errs_id]: Builtin `#errs` atom ID.
+/// - [kernel_canonical]: Kernel canonical wire string.
+/// - [post_pe]: Post-PE JIT canonical wire string.
+/// - [exact_wire_tags]: `true` when every container carrier was uniquely typed.
+/// - [ret_ty]: Optional return [TypeId].
+/// - [arena]: Owning [TypeArena].
+///
+/// ## Returns
+/// `#ok(Utf8String)` canonical output or `#err(DriverError)`.
+verify_kernel_wire_parity_typed(
+  errs_id: int,
+  kernel_canonical: Utf8String,
+  post_pe: Utf8String,
+  exact_wire_tags: bool,
+  ret_ty: TypeId | #none,
+  arena: TypeArena,
+) -> #ok(Utf8String) | #err(DriverError) {
+  if exact_wire_tags || kernel_canonical == post_pe {
+    match assert_parity("kernel vs JIT canonical", kernel_canonical, post_pe) {
+      #err(e) -> #err(e),
+      #ok -> #ok(kernel_canonical),
+    }
+  } else {
+    norm_k = normalize_canonical_typed(kernel_canonical, ret_ty, arena, errs_id);
+    norm_p = normalize_canonical_typed(post_pe, ret_ty, arena, errs_id);
+    match assert_parity("kernel vs JIT canonical", norm_k, norm_p) { #err(e) -> #err(e), #ok -> #ok(post_pe) }
+  }
+}
+
+/// Verifies untyped kernel vs JIT canonical wire parity via `#errs` + `Any` normalization.
+///
+/// ## Params
+/// - [errs_id]: Builtin `#errs` atom ID.
+/// - [kernel_canonical]: Kernel canonical wire string.
+/// - [post_pe]: Post-PE JIT canonical wire string.
+/// - [exact_wire_tags]: `true` to disable ambiguous container normalization.
+///
+/// ## Returns
+/// `#ok(Utf8String)` or `#err(DriverError)`.
+verify_kernel_wire_parity_untyped(
+  errs_id: int,
+  kernel_canonical: Utf8String,
+  post_pe: Utf8String,
+  exact_wire_tags: bool,
+) -> #ok(Utf8String) | #err(DriverError) {
+  if exact_wire_tags || kernel_canonical == post_pe {
+    match assert_parity("kernel vs JIT canonical", kernel_canonical, post_pe) {
+      #err(e) -> #err(e),
+      #ok -> #ok(kernel_canonical),
+    }
+  } else {
+    k_errs = normalize_errs_set_canonical(kernel_canonical, errs_id);
+    if k_errs == post_pe { #ok(k_errs) } else {
+      match assert_parity(
+        "kernel vs JIT canonical",
+        normalize_any_canon(k_errs),
+        normalize_any_canon(post_pe),
+      ) {
+        #err(e) -> #err(e),
+        #ok -> #ok(post_pe),
+      }
+    }
+  }
+}
+
+/// Verifies zero-duplication check invariant (`max_check <= 1`), 3-way native parity, and bit-exact kernel vs
+/// JIT value identity (`verify_oracle_invariants`).
+///
+/// ## Params
+/// - [max_check]: Maximum per-node checker execution count.
+/// - [va]: Owning [ValArena].
+/// - [kernel_val]: Optional kernel [ValId].
+/// - [jit_val]: Optional decoded JIT [ValId].
+/// - [pre_pe]: Pre-PE canonical string.
+/// - [post_pe]: Post-PE canonical string.
+/// - [aot]: AOT canonical string.
+///
+/// ## Returns
+/// `#ok` or `#err(DriverError)`.
+verify_oracle_invariants(
+  max_check: int,
+  va: ValArena,
+  kernel_val: ValId | #none,
+  jit_val: ValId | #none,
+  pre_pe: Utf8String,
+  post_pe: Utf8String,
+  aot: Utf8String,
+) -> #ok | #err(DriverError) {
+  if max_check > 1 {
+    #err(
+      #errOracleMismatch(
+        "zero-duplication",
+        "max_check_executions <= 1",
+        "max_check_executions == " ++ int_to_str(max_check),
+      ),
+    )
+  } else {
+    match assert_parity("pre-PE vs post-PE JIT", pre_pe, post_pe) {
+      #err(e) -> #err(e),
+      #ok -> match assert_parity("AOT vs JIT", post_pe, aot) {
+        #err(e) -> #err(e),
+        #ok -> match kernel_val {
+          #none -> match jit_val {
+            #none -> #ok,
+            _ -> #err(#errOracleMismatch("JIT vs kernel presence", "None", "Some")),
+          },
+          kv -> match jit_val {
+            #none -> #err(#errOracleMismatch("JIT vs kernel presence", "Some", "None")),
+            jv -> if values_bit_identical(va, kv, jv) { #ok } else {
+              #err(#errOracleMismatch("JIT vs kernel", "bit-identical", "diverged"))
+            },
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Validates that stripped AOT binary size [aot_size_bytes] stays strictly below `1_000_000` bytes.
+///
+/// ## Params
+/// - [strip_aot]: Whether AOT binary was stripped.
+/// - [aot_size_bytes]: Binary byte size on disk.
+///
+/// ## Returns
+/// `#ok` or `#err(DriverError)`.
+check_standalone_aot_size(strip_aot: bool, aot_size_bytes: int) -> #ok | #err(DriverError) {
+  max_b = max_standalone_aot_bytes();
+  if strip_aot && aot_size_bytes >= max_b {
+    #err(
+      #errRuntime(
+        "stripped AOT executable exceeded "
+          ++ int_to_str(max_b)
+          ++ " bytes ("
+          ++ int_to_str(aot_size_bytes)
+          ++ ")",
+      ),
+    )
+  } else { #ok }
+}

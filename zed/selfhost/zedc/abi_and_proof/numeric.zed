@@ -1,0 +1,154 @@
+//! Lower checked numeric DAGs and `@approx` error budgets into `verify.fptaylor`.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/numeric.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import num.rat.{Rat};
+
+import verify.fptaylor.format.{FixedFormat, FpFormat};
+
+import verify.fptaylor.interval_base.{RatInterval};
+
+import verify.fptaylor.model.{
+  BothBudget,
+  ErrorBudget,
+  FpBinOp,
+  FpFmaOp,
+  FpInputOp,
+  FpNode,
+  FpOp,
+  FpTaylorDag,
+  OptRat,
+  fp_node_new,
+};
+
+/// Numeric rounding carrier lowered from `zed-check::error_bounds`.
+///
+/// Mirrors `zed_check::error_bounds::NumericCarrier`.
+///
+/// ## Variants
+/// - `#ncExact`: Exact arithmetic without rounding error.
+/// - `#ncF16`: IEEE-754 binary16.
+/// - `#ncBf16`: BFloat16.
+/// - `#ncF32`: IEEE-754 binary32.
+/// - `#ncF64`: IEEE-754 binary64.
+/// - `#ncFixed(int, int, bool)`: Fixed-point `(int_bits, frac_bits, signed)`.
+type NumericCarrier = #ncExact | #ncF16 | #ncBf16 | #ncF32 | #ncF64 | #ncFixed(int, int, bool);
+
+/// Lowered operation inside a `zed-check` numeric error-bound DAG.
+///
+/// Mirrors `zed_check::error_bounds::LoweredOp`.
+type LoweredOp = #loInput(int, RatInterval)
+  | #loConst(Rat)
+  | #loNeg(int)
+  | #loAbs(int)
+  | #loAdd(int, int)
+  | #loSub(int, int)
+  | #loMul(int, int)
+  | #loDiv(int, int)
+  | #loFma(int, int, int)
+  | #loSqrt(int)
+  | #loExp(int)
+  | #loLog(int)
+  | #loSin(int)
+  | #loCos(int);
+
+/// One node in a lowered numeric DAG.
+///
+/// ## Fields
+/// - [op]: Lowered operation.
+/// - [carrier]: Target rounding carrier.
+struct LoweredNode { op: LoweredOp, carrier: NumericCarrier }
+
+/// Topologically ordered numeric DAG emitted by `zed-check`.
+///
+/// Mirrors `zed_check::error_bounds::LoweredNumericDag`.
+///
+/// ## Fields
+/// - [nodes]: Lowered nodes in topological order.
+struct LoweredNumericDag { nodes: [LoweredNode] }
+
+/// Source `@approx(absErr:, relErr:)` error specification.
+///
+/// Mirrors `zed_check::error_bounds::ApproxSpec`.
+///
+/// ## Fields
+/// - [abs_err]: Optional absolute error ceiling.
+/// - [rel_err]: Optional relative error ceiling.
+struct ApproxSpec { abs_err: OptRat, rel_err: OptRat }
+
+/// Converts a [NumericCarrier] into an `FpFormat`.
+///
+/// Mirrors `to_fp_format`.
+///
+/// ## Params
+/// - [c]: Numeric carrier.
+///
+/// ## Returns
+/// Matching [FpFormat].
+to_fp_format(c: NumericCarrier) -> FpFormat = match c {
+  #ncExact -> #fmtExact,
+  #ncF16 -> #fmtF16,
+  #ncBf16 -> #fmtBf16,
+  #ncF32 -> #fmtF32,
+  #ncF64 -> #fmtF64,
+  #ncFixed(int_bits, frac_bits, signed) -> #fmtFixed(FixedFormat(int_bits:, frac_bits:, signed:)),
+};
+
+/// Translates a single [LoweredOp] into a verifier [FpOp].
+local to_fp_op(op: LoweredOp) -> FpOp = match op {
+  #loInput(index, domain) -> #opInput(FpInputOp(index:, domain:)),
+  #loConst(c) -> #opConst(c),
+  #loNeg(a) -> #opNeg(a),
+  #loAbs(a) -> #opAbs(a),
+  #loAdd(a, b) -> #opAdd(FpBinOp(a:, b:)),
+  #loSub(a, b) -> #opSub(FpBinOp(a:, b:)),
+  #loMul(a, b) -> #opMul(FpBinOp(a:, b:)),
+  #loDiv(a, b) -> #opDiv(FpBinOp(a:, b:)),
+  #loFma(a, b, c) -> #opFma(FpFmaOp(a:, b:, c:)),
+  #loSqrt(a) -> #opSqrt(a),
+  #loExp(a) -> #opExp(a),
+  #loLog(a) -> #opLog(a),
+  #loSin(a) -> #opSin(a),
+  #loCos(a) -> #opCos(a),
+};
+
+/// Lowers a [LoweredNumericDag] into a verifier [FpTaylorDag] in `O(n)` time.
+///
+/// Mirrors `lowered_to_fptaylor`.
+///
+/// ## Params
+/// - [dag]: Checked numeric DAG.
+///
+/// ## Returns
+/// Equivalent [FpTaylorDag].
+lowered_to_fptaylor(dag: LoweredNumericDag) -> FpTaylorDag {
+  nodes = loop i {
+    initial .out: [FpNode] = [];
+    while i < dag.nodes.len;
+    out' = match dag.nodes[i] {
+      #outOfBounds -> out,
+      n -> out.push(fp_node_new(to_fp_op(n.op), to_fp_format(n.carrier))),
+    };
+  }.out;
+  FpTaylorDag(nodes:)
+}
+
+/// Converts an [ApproxSpec] into an [ErrorBudget], failing closed when both ceilings are omitted.
+///
+/// Mirrors `spec_to_budget`.
+///
+/// ## Params
+/// - [spec]: Source `@approx` error specification.
+///
+/// ## Returns
+/// `#ok(ErrorBudget)` or `#err("missing source error budget")`.
+spec_to_budget(spec: ApproxSpec) -> #ok(ErrorBudget) | #err(Utf8String) = match spec.abs_err {
+  #some(abs_err) -> match spec.rel_err {
+    #some(rel_err) -> #ok(#budgetBoth(BothBudget(abs_err:, rel_err:))),
+    #none -> #ok(#budgetAbs(abs_err)),
+  },
+  #none -> match spec.rel_err {
+    #some(rel_err) -> #ok(#budgetRel(rel_err)),
+    #none -> #err("missing source error budget"),
+  },
+};

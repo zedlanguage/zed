@@ -1,0 +1,428 @@
+//! `#elseHandle`, `#parFork`, `#dagSchedule`, and side-table compaction and cloning helpers.
+//!
+//! Mirrors: crates/zed-opt/src/laws/compact_plans.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed, handling
+//! child-region BFS enqueuing, branch/arm/chunk span remapping, attached `ParForkPlan` / `DagSchedulePlan`
+//! cloning and preservation, and `ddg_ranks` / side-table preservation across compaction.
+
+import ds.id.{set_int};
+
+import opt.laws.index_batch.{RewriteBatch, batch_resolve};
+
+import opt.laws.op_mask.{default_else_arm, else_arms_arr, region_slice_arr};
+
+import zir.arr.{get_int};
+
+import zir.ddg_rank.{ValueDdgRank, value_ddg_rank_new, version_rank_default};
+
+import zir.ir.{ZirModule, zir_dag_schedule_plan, zir_par_fork_plan_for};
+
+import zir.ir_ops.{ElseArm, ForkMode, IdSpan, JoinMode, NodeKind, OptRegionId};
+
+import zir.par_fork.{DagChunkMeta, DagSchedulePlan, ParForkPlan, work_quantum_zero};
+
+/// Marks [child] reachable in [region_map] if unvisited, assigning [next_r] and enqueuing it.
+///
+/// ## Params
+/// - [child]: Candidate `RegionId`.
+/// - [region_map]: `old_rid -> new_rid` (`-1` when unvisited).
+/// - [next_r]: Next sequential destination `RegionId`.
+/// - [queue]: BFS queue of reachable source `RegionId`s.
+///
+/// ## Returns
+/// Triple `(updated_region_map, updated_next_r, updated_queue)`.
+visit_region(child: int, region_map: [int], next_r: int, queue: [int]) -> ([int], int, [int]) = if child >= 0
+  && child < region_map.len
+  && get_int(region_map, child, -1) < 0 {
+  (set_int(region_map, child, next_r), next_r + 1, queue.push(child))
+} else { (region_map, next_r, queue) };
+
+/// Maps old region [r] through [region_map], falling back to [r] if unmapped.
+local map_region(region_map: [int], r: int) -> int {
+  m = get_int(region_map, r, -1);
+  if m >= 0 then m else r
+}
+
+/// Remaps an `#elseHandle` node's handler-region span into [out].
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [body]: Guarded body `RegionId`.
+/// - [arms_sp]: Handler arm `IdSpan`.
+/// - [def_arm]: Optional default handler `OptRegionId`.
+/// - [region_map]: `old_rid -> new_rid` table.
+/// - [out]: Destination `ZirModule`.
+///
+/// ## Returns
+/// Pair `(updated_out, remapped_node_kind)`.
+remap_else_handle_kind(
+  src: ZirModule,
+  body: int,
+  arms_sp: IdSpan,
+  def_arm: OptRegionId,
+  region_map: [int],
+  out: ZirModule,
+) -> (ZirModule, NodeKind) {
+  start = out.else_arm_pool.len;
+  arms = else_arms_arr(src, arms_sp);
+  pool2 = loop i {
+    initial .p = out.else_arm_pool;
+    while i < arms.len;
+    arm = arms[i] else #outOfBounds -> default_else_arm();
+    p' = p.push(ElseArm(atom: arm.atom, handler: map_region(region_map, arm.handler)));
+  }.p;
+  span_len = pool2.len - start;
+  new_def: OptRegionId = match def_arm { #none -> #none, #some(d) -> #some(map_region(region_map, d)) };
+  (
+    out with { else_arm_pool = pool2 },
+    #elseHandle(map_region(region_map, body), IdSpan(start:, len: span_len), new_def),
+  )
+}
+
+/// Visits every region in [rids] during compaction BFS.
+local visit_region_list(rids: [int], region_map: [int], next_r: int, queue: [int]) -> ([int], int, [int]) {
+  res = loop i {
+    initial .rm = region_map;
+    initial .nr = next_r;
+    initial .q = queue;
+    while i < rids.len;
+    (rm2, nr2, q2) = visit_region(get_int(rids, i, -1), rm, nr, q);
+    rm' = rm2;
+    nr' = nr2;
+    q' = q2;
+  };
+  (res.rm, res.nr, res.q)
+}
+
+/// Enqueues all child regions referenced by structured node [kind] during compaction BFS.
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [kind]: Node's `NodeKind`.
+/// - [region_map]: `old_rid -> new_rid` table.
+/// - [next_r]: Next destination `RegionId`.
+/// - [queue]: BFS region queue.
+///
+/// ## Returns
+/// Triple `(updated_region_map, updated_next_r, updated_queue)`.
+enqueue_child_regions(src: ZirModule, kind: NodeKind, region_map: [int], next_r: int, queue: [int]) -> (
+  [int],
+  int,
+  [int],
+) = match kind {
+  #lambda(body, _, _) -> visit_region(body, region_map, next_r, queue),
+  #theta(body) -> visit_region(body, region_map, next_r, queue),
+  #gamma(brs) -> visit_region_list(region_slice_arr(src, brs), region_map, next_r, queue),
+  #parBool(_, _, brs) -> visit_region_list(region_slice_arr(src, brs), region_map, next_r, queue),
+  #parFork(_, _, _, brs) -> visit_region_list(region_slice_arr(src, brs), region_map, next_r, queue),
+  #dagSchedule(_, chs, _) -> visit_region_list(region_slice_arr(src, chs), region_map, next_r, queue),
+  #elseHandle(body, arms_sp, def_arm) -> {
+    (rm0, nr0, q0) = visit_region(body, region_map, next_r, queue);
+    arms = else_arms_arr(src, arms_sp);
+    res = loop i {
+      initial .rm = rm0;
+      initial .nr = nr0;
+      initial .q = q0;
+      while i < arms.len;
+      arm = arms[i] else #outOfBounds -> default_else_arm();
+      (rm2, nr2, q2) = visit_region(arm.handler, rm, nr, q);
+      rm' = rm2;
+      nr' = nr2;
+      q' = q2;
+    };
+    match def_arm { #some(d) -> visit_region(d, res.rm, res.nr, res.q), #none -> (res.rm, res.nr, res.q) }
+  },
+  _ -> (region_map, next_r, queue),
+};
+
+/// Remaps a `#parFork` node's branch-region span into [out].
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [jm]: `JoinMode`.
+/// - [fm]: `ForkMode`.
+/// - [mask]: Speculative arm mask.
+/// - [brs_sp]: Original branch `IdSpan`.
+/// - [region_map]: `old_rid -> new_rid` table.
+/// - [out]: Destination `ZirModule`.
+///
+/// ## Returns
+/// Pair `(updated_out, remapped_node_kind)`.
+remap_par_fork_kind(
+  src: ZirModule,
+  jm: JoinMode,
+  fm: ForkMode,
+  mask: int,
+  brs_sp: IdSpan,
+  region_map: [int],
+  out: ZirModule,
+) -> (ZirModule, NodeKind) {
+  start = out.region_pool.len;
+  brs = region_slice_arr(src, brs_sp);
+  pool2 = loop i {
+    initial .p = out.region_pool;
+    while i < brs.len;
+    p' = p.push(map_region(region_map, get_int(brs, i, -1)));
+  }.p;
+  span_len = pool2.len - start;
+  (out with { region_pool = pool2 }, #parFork(jm, fm, mask, IdSpan(start:, len: span_len)))
+}
+
+/// Sentinel fallback `DagChunkMeta` for typed `#outOfBounds` guards.
+local default_dag_chunk_meta() -> DagChunkMeta = DagChunkMeta(
+  region: -1,
+  quantum: work_quantum_zero(),
+  heft_rank: 0,
+  lpt_rank: 0,
+  heft_lane: 0,
+  input_sources: [],
+  result_count: 0,
+);
+
+/// Sentinel fallback `ParForkPlan` for typed `#outOfBounds` guards.
+local default_par_fork_plan() -> ParForkPlan = ParForkPlan(
+  node: -1,
+  branch_quanta: [],
+  guard: #none,
+  spec_mem_headroom_pct: 0,
+  cryptosafe: false,
+);
+
+/// Sentinel fallback `DagSchedulePlan` for typed `#outOfBounds` guards.
+local default_dag_schedule_plan() -> DagSchedulePlan = DagSchedulePlan(
+  node: -1,
+  fork_mode: #inline,
+  chunks: [],
+  edges: [],
+  output_sources: [],
+);
+
+/// Remaps a `#dagSchedule` node's chunk-region span and pushes its remapped `DagSchedulePlan`.
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [old_nid]: Pre-compaction `NodeId`.
+/// - [fm]: `ForkMode`.
+/// - [chunks_sp]: Original chunk `IdSpan`.
+/// - [sched_idx]: Original `schedule_idx`.
+/// - [region_map]: `old_rid -> new_rid` table.
+/// - [node_map]: `old_nid -> new_nid` table.
+/// - [out]: Destination `ZirModule`.
+///
+/// ## Returns
+/// Pair `(updated_out, remapped_node_kind)`.
+remap_dag_schedule_kind(
+  src: ZirModule,
+  old_nid: int,
+  fm: ForkMode,
+  chunks_sp: IdSpan,
+  sched_idx: int,
+  region_map: [int],
+  node_map: [int],
+  out: ZirModule,
+) -> (ZirModule, NodeKind) {
+  start = out.region_pool.len;
+  chs = region_slice_arr(src, chunks_sp);
+  pool2 = loop i {
+    initial .p = out.region_pool;
+    while i < chs.len;
+    p' = p.push(map_region(region_map, get_int(chs, i, -1)));
+  }.p;
+  span_len = pool2.len - start;
+  new_idx = out.dag_schedules.len;
+  scheds2 = match zir_dag_schedule_plan(src, sched_idx) {
+    #none -> out.dag_schedules,
+    #some(plan) -> {
+      mapped_nid = get_int(node_map, old_nid, -1);
+      new_nid = if mapped_nid >= 0 then mapped_nid else old_nid;
+      new_chunks = loop ci {
+        initial .cs: [DagChunkMeta] = [];
+        while ci < plan.chunks.len;
+        cm: DagChunkMeta = plan.chunks[ci] else #outOfBounds -> default_dag_chunk_meta();
+        cs' = cs.push(cm with { region = map_region(region_map, cm.region) });
+      }.cs;
+      out.dag_schedules.push(plan with { node = new_nid, chunks = new_chunks })
+    },
+  };
+  (
+    out with { region_pool = pool2, dag_schedules = scheds2 },
+    #dagSchedule(fm, IdSpan(start:, len: span_len), new_idx),
+  )
+}
+
+/// Maps a pre-compaction `ValueId` [v] through flattened [subst] and [value_map] (`-1` if dead).
+///
+/// ## Params
+/// - [subst]: Flattened substitution table (`-1` when identity).
+/// - [value_map]: `old_vid -> new_vid` (`-1` when dead).
+/// - [v]: Source `ValueId`.
+///
+/// ## Returns
+/// Surviving destination `ValueId` or `-1`.
+map_live_value(subst: [int], value_map: [int], v: int) -> int {
+  s = get_int(subst, v, -1);
+  resolved = if s >= 0 then s else v;
+  get_int(value_map, resolved, -1)
+}
+
+/// Remaps attached `ParForkPlan` metadata for all surviving `#parFork` nodes into [out].
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [node_map]: `old_nid -> new_nid` (`-1` when dead).
+/// - [subst]: Flattened substitution table.
+/// - [value_map]: `old_vid -> new_vid` (`-1` when dead).
+/// - [out]: Destination `ZirModule`.
+///
+/// ## Returns
+/// Updated `ZirModule` with remapped `par_fork_plans`.
+remap_par_fork_plans(
+  src: ZirModule,
+  node_map: [int],
+  subst: [int],
+  value_map: [int],
+  out: ZirModule,
+) -> ZirModule {
+  plans2 = loop i {
+    initial .ps = out.par_fork_plans;
+    while i < src.par_fork_plans.len;
+    plan: ParForkPlan = src.par_fork_plans[i] else #outOfBounds -> default_par_fork_plan();
+    new_nid = get_int(node_map, plan.node, -1);
+    if new_nid >= 0 {
+      new_guard: #none | #some(int) = match plan.guard {
+        #none -> #none,
+        #some(gv) -> {
+          mg = map_live_value(subst, value_map, gv);
+          if mg >= 0 then #some(mg) else #none
+        },
+      };
+      ps' = ps.push(plan with { node = new_nid, guard = new_guard });
+    };
+  }.ps;
+  out with { par_fork_plans = plans2 }
+}
+
+/// Preserves module-level side tables (`ddg_ranks`, attached loop/frame/patch/splice/stream plans, and
+/// intrinsic/`@cryptosafe`/`--cpu-tiers` metadata) across compaction.
+///
+/// Mirrors `compact_plans.rs::preserve_module_side_tables`.
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [subst]: Flattened substitution table.
+/// - [value_map]: `old_vid -> new_vid` (`-1` when dead).
+/// - [out]: Destination `ZirModule`.
+///
+/// ## Returns
+/// Updated `ZirModule` with all module side tables preserved.
+preserve_module_side_tables(src: ZirModule, subst: [int], value_map: [int], out: ZirModule) -> ZirModule {
+  ranks2 = loop i {
+    initial .acc = out.ddg_ranks;
+    while i < src.ddg_ranks.len;
+    rk: ValueDdgRank = src.ddg_ranks[i]
+      else #outOfBounds -> value_ddg_rank_new(-1, #none, #tier1Static, version_rank_default());
+    new_val = get_int(value_map, rk.value, -1);
+    if new_val >= 0 {
+      match rk.source {
+        #none -> {
+          acc' = acc.push(value_ddg_rank_new(new_val, #none, rk.edge_rank, rk.version_rank));
+        },
+        #some(sv) -> {
+          ns = map_live_value(subst, value_map, sv);
+          if ns >= 0 {
+            acc' = acc.push(value_ddg_rank_new(new_val, #some(ns), rk.edge_rank, rk.version_rank));
+          };
+        },
+      };
+    };
+  }.acc;
+  out with {
+    ddg_ranks = ranks2,
+    theta_plans = src.theta_plans,
+    frame_plans = src.frame_plans,
+    patch_plans = src.patch_plans,
+    splice_plans = src.splice_plans,
+    stream_plans = src.stream_plans,
+    intrinsics = src.intrinsics,
+    cryptosafe_funcs = src.cryptosafe_funcs,
+    cpu_tiers = src.cpu_tiers,
+    tier_variants = src.tier_variants,
+  }
+}
+
+/// Clones the attached `DagSchedulePlan` for a cloned `#dagSchedule` node, updating chunk region handles to
+/// [new_chunks] and returning `(updated_module, new_schedule_idx)`.
+///
+/// Mirrors `compact_plans.rs::clone_dag_schedule_plan`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [old_idx]: Original `schedule_idx`.
+/// - [new_chunks]: Cloned chunk `IdSpan`.
+///
+/// ## Returns
+/// Pair `(updated_module, new_schedule_idx)`.
+clone_dag_schedule_plan(m: ZirModule, old_idx: int, new_chunks: IdSpan) -> (ZirModule, int) {
+  new_idx = m.dag_schedules.len;
+  cloned_regions = region_slice_arr(m, new_chunks);
+  m2 = match zir_dag_schedule_plan(m, old_idx) {
+    #none -> m,
+    #some(plan) -> {
+      chunks2 = loop i {
+        initial .cs: [DagChunkMeta] = [];
+        while i < plan.chunks.len;
+        cm: DagChunkMeta = plan.chunks[i] else #outOfBounds -> default_dag_chunk_meta();
+        nr = get_int(cloned_regions, i, cm.region);
+        cs' = cs.push(cm with { region = nr });
+      }.cs;
+      cloned = DagSchedulePlan(
+        node: 0,
+        fork_mode: plan.fork_mode,
+        chunks: chunks2,
+        edges: plan.edges,
+        output_sources: plan.output_sources,
+      );
+      m with { dag_schedules = m.dag_schedules.push(cloned) }
+    },
+  };
+  (m2, new_idx)
+}
+
+/// Clones any `ParForkPlan` or updates the owner node of a cloned `DagSchedulePlan`.
+///
+/// Mirrors `compact_plans.rs::attach_cloned_parallel_plan`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [src_nid]: Original `NodeId`.
+/// - [new_nid]: Cloned `NodeId`.
+/// - [new_kind]: Cloned `NodeKind`.
+/// - [val_map]: Active source-to-clone `ValueId` map.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+attach_cloned_parallel_plan(
+  m: ZirModule,
+  batch: RewriteBatch,
+  src_nid: int,
+  new_nid: int,
+  new_kind: NodeKind,
+  val_map: Map(int, int),
+) -> ZirModule = match new_kind {
+  #parFork(_, _, _, _) -> match zir_par_fork_plan_for(m, src_nid) {
+    #none -> m,
+    #some(plan) -> {
+      new_guard: #none | #some(int) = match plan.guard {
+        #none -> #none,
+        #some(gv) -> #some(val_map.get(gv) else #notFound -> batch_resolve(batch, gv)),
+      };
+      m with { par_fork_plans = m.par_fork_plans.push(plan with { node = new_nid, guard = new_guard }) }
+    },
+  },
+  #dagSchedule(_, _, sched_idx) -> if sched_idx >= 0 && sched_idx < m.dag_schedules.len {
+    plan = m.dag_schedules[sched_idx] else #outOfBounds -> default_dag_schedule_plan();
+    scheds2 = m.dag_schedules.set(sched_idx, plan with { node = new_nid }) else #outOfBounds -> [];
+    m with { dag_schedules = scheds2 }
+  } else { m },
+  _ -> m,
+};

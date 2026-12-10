@@ -1,0 +1,232 @@
+//! RVSDG `NodeKind::PortCall` SSA lowering with target-port validation and atom translation.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_ports.rs
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_emit0,
+  ir_emit_inst,
+  unbox_from_word_ir,
+};
+
+import codegen.s3_core.error.{CodegenError, codegen_backend_err};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.ssa_share.{ShareLowerIndex, emit_port_promotions, share_rc_dec_sym};
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId};
+
+import num.error.{int_dec_str};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PortOp};
+
+/// Translates a runtime `Word` from `zed-rt` builtin atoms into the module's [AtomTable].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [wt]: Raw word tag register.
+/// - [wp]: Raw word payload register.
+///
+/// ## Returns
+/// Pair `(updated_func, (translated_tag, translated_payload))`.
+local translate_port_word(f: IrFunc, atoms_reg: int, wt: int, wp: int) -> (IrFunc, (int, int)) {
+  p = ir_emit_inst(f, "call", #i64, [atoms_reg, wt, wp], 0, "zed_jit_translate_port_word", 2);
+  (f1, rs) = p;
+  (f1, (rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0))
+}
+
+/// Emits `PortOp::Read` lowering for [port].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [opt]: Optimization plan.
+/// - [atoms]: Atom table.
+/// - [ctx_reg]: Context register.
+/// - [atoms_reg]: Atom table register.
+/// - [port]: Port symbol.
+/// - [outputs]: Node outputs.
+///
+/// ## Returns
+/// `#ok((updated_func, output_ssa_vals))` or `#err(CodegenError)`.
+local emit_port_read(
+  f: IrFunc,
+  opt: ModuleOptPlan,
+  atoms: AtomTable,
+  ctx_reg: int,
+  atoms_reg: int,
+  port: SymId,
+  outputs: [ValueId],
+) -> #ok((IrFunc, [SsaVal])) | #err(CodegenError) {
+  umax = u32_max();
+  sym_opt: #none | #some(Utf8String) = if atoms.clock_port != umax && port.raw == atoms.clock_port {
+    #some("zed_rt_port_clock_now")
+  } else if atoms.stdin_port == umax || port.raw == atoms.stdin_port || port.raw == atoms.stdio_port {
+    #some("zed_rt_port_stdin_read_line")
+  } else { #none };
+  match sym_opt {
+    #none -> #err(codegen_backend_err("unsupported PortOp::Read target port " ++ int_dec_str(port.raw))),
+    #some(sym) -> {
+      p1 = ir_emit_inst(f, "call", #i64, [ctx_reg], 0, sym, 2);
+      (f1, rs) = p1;
+      pt = translate_port_word(f1, atoms_reg, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0);
+      (f2, tw) = pt;
+      (r0, r1) = tw;
+      v_repr = if outputs.len > 0 { module_opt_plan_repr(opt, outputs[0] else #outOfBounds -> 0) } else {
+        #boxedWord
+      };
+      pu = unbox_from_word_ir(f2, r0, r1, v_repr);
+      (f3, val) = pu;
+      #ok((f3, [val, #unit]))
+    },
+  }
+}
+
+/// Emits `PortOp::Push` lowering for [port].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [zir]: ZIR module.
+/// - [share]: Share index.
+/// - [atoms]: Atom table.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Context register.
+/// - [port]: Port symbol.
+/// - [inputs]: Node inputs.
+///
+/// ## Returns
+/// `#ok((updated_func, output_ssa_vals))` or `#err(CodegenError)`.
+local emit_port_push(
+  f: IrFunc,
+  zir: ZirModule,
+  share: ShareLowerIndex,
+  atoms: AtomTable,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  port: SymId,
+  inputs: [ValueId],
+) -> #ok((IrFunc, [SsaVal])) | #err(CodegenError) {
+  umax = u32_max();
+  sym_opt: #none | #some(Utf8String) = if port.raw == atoms.stderr_port {
+    #some("zed_rt_port_stderr_write")
+  } else if atoms.stdout_port == umax || port.raw == atoms.stdout_port || port.raw == atoms.stdio_port {
+    #some("zed_rt_port_stdout_write")
+  } else { #none };
+  match sym_opt {
+    #none -> #err(codegen_backend_err("unsupported PortOp::Push target port " ++ int_dec_str(port.raw))),
+    #some(sym) -> {
+      pv = if inputs.len > 1 {
+        match func_val_map_get(vmap, inputs[1] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit }
+      } else { #unit };
+      pw = box_to_word_ir(f, pv);
+      (f1, wp) = pw;
+      (wt, wp_r) = wp;
+      p2 = ir_emit_inst(f1, "call", #i64, [ctx_reg, wt, wp_r], 0, sym, 2);
+      (f2, rs) = p2;
+      f3 = emit_port_promotions(f2, share, vmap, ctx_reg, inputs);
+      dec_sym = if inputs.len > 1 { share_rc_dec_sym(share, zir, inputs[1] else #outOfBounds -> 0) } else {
+        "zed_rt_dec_rc_atomic"
+      };
+      f4 = ir_emit0(f3, "call", #i64, [ctx_reg, wt, wp_r], 0, dec_sym);
+      r0 = rs[0] else #outOfBounds -> 0;
+      r1 = rs[1] else #outOfBounds -> 0;
+      f5 = ir_emit0(f4, "call", #i64, [ctx_reg, r0, r1], 0, "zed_rt_dec_rc_atomic");
+      #ok((f5, [#unit]))
+    },
+  }
+}
+
+/// Lowers `NodeKind::PortCall` (`#read`, `#push`, `#sync`) to `zed_rt_port_*` C-ABI calls.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [zir]: ZIR module.
+/// - [opt]: Optimization plan.
+/// - [share]: Verified [ShareLowerIndex].
+/// - [atoms]: Built-in failure and port [AtomTable].
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [port]: Target port symbol.
+/// - [op]: [PortOp] kind.
+/// - [inputs]: Node input `ValueId`s.
+/// - [outputs]: Node output `ValueId`s.
+///
+/// ## Returns
+/// `#ok((updated_func, output_ssa_vals))` or `#err(CodegenError)`.
+emit_port_call(
+  f: IrFunc,
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  share: ShareLowerIndex,
+  atoms: AtomTable,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  port: SymId,
+  op: PortOp,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok((IrFunc, [SsaVal])) | #err(CodegenError) {
+  umax = u32_max();
+  match op {
+    #read -> emit_port_read(f, opt, atoms, ctx_reg, atoms_reg, port, outputs),
+    #push -> emit_port_push(f, zir, share, atoms, vmap, ctx_reg, port, inputs),
+    #sync -> {
+      bad_sync = atoms.clock_port != umax
+        && port.raw != atoms.clock_port
+        && port.raw != atoms.stdio_port
+        && port.raw != atoms.stderr_port
+        && port.raw != atoms.stdout_port;
+      if bad_sync {
+        #err(codegen_backend_err("unsupported PortOp::Sync target port " ++ int_dec_str(port.raw)))
+      } else {
+        p1 = ir_emit_inst(f, "call", #i64, [ctx_reg], 0, "zed_rt_port_clock_monotonic_ns", 2);
+        (f1, rs) = p1;
+        f2 = emit_port_promotions(f1, share, vmap, ctx_reg, inputs);
+        f3 = loop i {
+          initial .cur = f2;
+          while i + 1 < inputs.len;
+          iv = inputs[i + 1] else #outOfBounds -> -1;
+          sv = match func_val_map_get(vmap, iv) { #some(v) -> v, #none -> #unit };
+          pw = box_to_word_ir(cur, sv);
+          (fa, wp) = pw;
+          (wt, wp_r) = wp;
+          cur' = ir_emit0(fa, "call", #i64, [ctx_reg, wt, wp_r], 0, share_rc_dec_sym(share, zir, iv));
+        }.cur;
+        pt = translate_port_word(f3, atoms_reg, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0);
+        (f4, tw) = pt;
+        (r0, r1) = tw;
+        if outputs.len <= 1 {
+          f5 = ir_emit0(f4, "call", #i64, [ctx_reg, r0, r1], 0, "zed_rt_dec_rc_atomic");
+          #ok((f5, [#unit]))
+        } else {
+          res = loop i {
+            initial .cur = f4;
+            initial .outs: [SsaVal] = [#unit];
+            while i + 1 < outputs.len;
+            ov = outputs[i + 1] else #outOfBounds -> 0;
+            rp: ValRepr = module_opt_plan_repr(opt, ov);
+            pu = unbox_from_word_ir(cur, r0, r1, rp);
+            (fn, sv) = pu;
+            cur' = fn;
+            outs' = outs.push(sv);
+          };
+          #ok((res.cur, res.outs))
+        }
+      }
+    },
+  }
+}

@@ -1,0 +1,206 @@
+//! Pure-Zed runtime shim for `PrefixScan` (`#sequential`, `#canonicalTree`, `#parallel`) and IEEE min/max.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_join_scan.rs
+
+import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms};
+
+import codegen.rt_join_scan_par.{blelloch_par_tuple_smoke, try_blelloch_fast_scan};
+
+import codegen.rt_join_seq.{conv_err_word, extract_seq_words_res};
+
+import codegen.rt_owned.{user_atom_id_of, word_to_int};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.heap.{heap_retain_live};
+
+import rt.heap_pam_seq.{heap_alloc_pam_seq};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.word.{Word, word_int, word_unit};
+
+import rt.word_atoms.{Ord, canon_nan_bits};
+
+import rt.word_f64.{f64_bits_total_cmp, f64_to_bits};
+
+/// Returns `true` iff 64-bit IEEE-754 bit pattern [bits] represents NaN.
+///
+/// ## Params
+/// - [bits]: Unsigned 64-bit IEEE bit pattern.
+///
+/// ## Returns
+/// `true` for quiet or signaling NaN.
+local is_nan_bits(bits: int) -> bool {
+  exp = bitAnd(shr(bits, 52), 2047);
+  frac = bitAnd(bits, shl(1, 52) - 1);
+  exp == 2047 && frac != 0
+}
+
+/// Bit-exact IEEE-754 `min` on `f64` bit patterns matching Rust `ieee_min_f64`.
+///
+/// Propagates canonical quiet NaN and prefers `-0.0` over `+0.0`.
+///
+/// ## Params
+/// - [a_bits]: Left `f64` bit pattern.
+/// - [b_bits]: Right `f64` bit pattern.
+///
+/// ## Returns
+/// Resulting canonical `f64` bit pattern.
+ieee_min_f64_bits(a_bits: int, b_bits: int) -> int {
+  if is_nan_bits(a_bits) || is_nan_bits(b_bits) { canon_nan_bits() } else {
+    neg_zero = shl(1, 63);
+    a_zero = a_bits == 0 || a_bits == neg_zero;
+    b_zero = b_bits == 0 || b_bits == neg_zero;
+    if a_zero && b_zero { if a_bits == neg_zero || b_bits == neg_zero then neg_zero else 0 } else {
+      o: Ord = f64_bits_total_cmp(a_bits, b_bits);
+      if o == #gt then b_bits else a_bits
+    }
+  }
+}
+
+/// Bit-exact IEEE-754 `max` on `f64` bit patterns matching Rust `ieee_max_f64`.
+///
+/// Propagates canonical quiet NaN and prefers `+0.0` over `-0.0`.
+///
+/// ## Params
+/// - [a_bits]: Left `f64` bit pattern.
+/// - [b_bits]: Right `f64` bit pattern.
+///
+/// ## Returns
+/// Resulting canonical `f64` bit pattern.
+ieee_max_f64_bits(a_bits: int, b_bits: int) -> int {
+  if is_nan_bits(a_bits) || is_nan_bits(b_bits) { canon_nan_bits() } else {
+    neg_zero = shl(1, 63);
+    a_zero = a_bits == 0 || a_bits == neg_zero;
+    b_zero = b_bits == 0 || b_bits == neg_zero;
+    if a_zero && b_zero { if a_bits == 0 || b_bits == 0 then 0 else neg_zero } else {
+      o: Ord = f64_bits_total_cmp(a_bits, b_bits);
+      if o == #lt then b_bits else a_bits
+    }
+  }
+}
+
+/// Computes IEEE-754 `min` over native `f64` operands matching Rust `ieee_min_f64`.
+///
+/// ## Params
+/// - [a]: Left `f64`.
+/// - [b]: Right `f64`.
+///
+/// ## Returns
+/// Minimum `f64` (`-0.0 < +0.0`).
+ieee_min_f64(a: f64, b: f64) -> f64 {
+  ab = f64_to_bits(a);
+  bb = f64_to_bits(b);
+  rb = ieee_min_f64_bits(ab, bb);
+  if rb == bb then b else a
+}
+
+/// Computes IEEE-754 `max` over native `f64` operands matching Rust `ieee_max_f64`.
+///
+/// ## Params
+/// - [a]: Left `f64`.
+/// - [b]: Right `f64`.
+///
+/// ## Returns
+/// Maximum `f64` (`+0.0 > -0.0`).
+ieee_max_f64(a: f64, b: f64) -> f64 {
+  ab = f64_to_bits(a);
+  bb = f64_to_bits(b);
+  rb = ieee_max_f64_bits(ab, bb);
+  if rb == bb then b else a
+}
+
+/// Executes `PrimOp::PrefixScan` over [coll] from [init] with step callback [step_fn].
+///
+/// Supports both inclusive (`bit 0 == 1`) and exclusive (`bit 0 == 0`) modes; empty input never raises
+/// `#empty` (`design/06-04 §4.2`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [coll]: Input sequence word.
+/// - [flags]: Packed scan flags (`bit 0`: inclusive, `bits 2..=3`: strategy).
+/// - [init]: Initial accumulator word.
+/// - [step_fn]: Binary step function `(RtHeap, Word, Word) -> (RtHeap, Word)`.
+///
+/// ## Returns
+/// Pair `(updated_heap, scanned_pam_seq_or_atom)`.
+zed_jit_prefix_scan_owned(
+  heap: RtHeap,
+  at: AtomTable,
+  coll: Word,
+  flags: int,
+  init: Word,
+  step_fn: (RtHeap, Word, Word) -> (RtHeap, Word),
+) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [coll, init]) {
+    #some(p) -> p,
+    #none -> match extract_seq_words_res(heap, coll) {
+      #err(e) -> (heap, conv_err_word(at, e)),
+      #ok(xs) -> {
+        inclusive = bitAnd(flags, 1) != 0;
+        st = loop i {
+          initial .h = heap_retain_live(heap, init);
+          initial .acc = init;
+          initial .out: [Word] = [];
+          initial .fail: #none | #some(Word) = #none;
+          while i < xs.len && match fail { #none -> true, #some(_) -> false };
+          el = xs[i] else #outOfBounds -> word_unit();
+          sr = step_fn(h, acc, el);
+          (h1, nxt) = sr;
+          h' = h1;
+          match user_atom_id_of(h1, nxt) {
+            #some(_) -> {
+              fail' = #some(nxt);
+            },
+            #none -> {
+              out' = out.push(if inclusive then nxt else acc);
+              acc' = nxt;
+            },
+          };
+        };
+        match st.fail {
+          #some(fw) -> (st.h, fw),
+          #none -> or_rt_err(st.h, at, heap_alloc_pam_seq(st.h, st.out)),
+        }
+      },
+    },
+  }
+}
+
+/// Fast-path integer addition prefix scan delegating to Blelloch `try_blelloch_fast_scan`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [coll]: Integer sequence word.
+/// - [init_int]: Initial integer accumulator.
+/// - [inclusive]: `true` for inclusive scan.
+///
+/// ## Returns
+/// Pair `(updated_heap, scanned_pam_seq_or_atom)`.
+prefix_scan_int_add_fast(heap: RtHeap, at: AtomTable, coll: Word, init_int: int, inclusive: bool) -> (
+  RtHeap,
+  Word,
+) {
+  _ = blelloch_par_tuple_smoke();
+  match extract_seq_words_res(heap, coll) {
+    #err(e) -> (heap, conv_err_word(at, e)),
+    #ok(xs) -> {
+      ints = loop i {
+        initial .out: [int] = [];
+        while i < xs.len;
+        v = match word_to_int(heap, xs[i] else #outOfBounds -> word_unit()) { #some(n) -> n, #none -> 0 };
+        out' = out.push(v);
+      }.out;
+      scanned = try_blelloch_fast_scan(#add, init_int, ints, inclusive);
+      ws = loop i {
+        initial .out: [Word] = [];
+        while i < scanned.len;
+        out' = out.push(word_int(scanned[i] else #outOfBounds -> 0));
+      }.out;
+      or_rt_err(heap, at, heap_alloc_pam_seq(heap, ws))
+    },
+  }
+}

@@ -1051,6 +1051,7 @@ dependencies = [
  "zed-types",
  "zed-verify",
  "zed-zir",
+ "zedc",
 ]
 
 [[package]]

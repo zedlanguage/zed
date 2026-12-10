@@ -1,0 +1,229 @@
+//! Pure-Zed Cranelift CLIF SSA IR builder and deterministic `SimHeap` word model for Shard 2.
+//!
+//! Provides textual CLIF SSA construction (`ClifFunc`, `ClifModule`) and pure RC `SimHeap` (`PortCaps = []`).
+
+import codegen.s2_core.bits.{int_str, str_join};
+
+import num.int.{Int};
+
+import num.rat.{Rat};
+
+import rt.word.{Word, word_from_addr, word_is_heap_ptr};
+
+/// Named read-only data blob emitted alongside a lowered CLIF module.
+struct ClifRodata { name: Utf8String, align: int, bytes: [int] }
+
+/// Structured textual Cranelift CLIF SSA function builder.
+struct ClifFunc {
+  symbol: Utf8String,
+  param_types: [Utf8String],
+  ret_types: [Utf8String],
+  next_val: int,
+  next_blk: int,
+  lines: [Utf8String],
+}
+
+/// Complete lowered CLIF module with exported functions and `.rodata` blobs.
+struct ClifModule { unit_name: Utf8String, funcs: [ClifFunc], rodata: [ClifRodata] }
+
+/// Creates an empty [ClifFunc] with `(param_types) -> (ret_types)`.
+clif_func_new(symbol: Utf8String, param_types: [Utf8String], ret_types: [Utf8String]) -> ClifFunc {
+  ClifFunc(symbol:, param_types:, ret_types:, next_val: param_types.len, next_blk: 1, lines: [])
+}
+
+/// Allocates a fresh SSA value name `"v<id>"` and updated [ClifFunc].
+clif_fresh_val(f: ClifFunc) -> (ClifFunc, Utf8String) {
+  name = "v" ++ int_str(f.next_val);
+  (f with { next_val = f.next_val + 1 }, name)
+}
+
+/// Allocates a fresh block name `"block<id>"` and updated [ClifFunc].
+clif_fresh_blk(f: ClifFunc) -> (ClifFunc, Utf8String) {
+  name = "block" ++ int_str(f.next_blk);
+  (f with { next_blk = f.next_blk + 1 }, name)
+}
+
+/// Appends one formatted CLIF instruction or block header line to [f].
+clif_emit(f: ClifFunc, line: Utf8String) -> ClifFunc {
+  f with { lines = f.lines.push(line) }
+}
+
+/// Renders [f] into canonical Cranelift CLIF text.
+clif_render_func(f: ClifFunc) -> Utf8String {
+  ps = loop i {
+    initial .out: [Utf8String] = [];
+    while i < f.param_types.len;
+    ty = f.param_types[i] else #outOfBounds -> "i64";
+    out' = out.push("v" ++ int_str(i) ++ ": " ++ ty);
+  }.out;
+  rets = if f.ret_types.len == 0 { "" } else { " -> " ++ str_join(f.ret_types, ", ") };
+  hdr = "; " ++ f.symbol ++ "\nfunction %" ++ f.symbol ++ "(" ++ str_join(ps, ", ") ++ ")" ++ rets ++ " {\n";
+  body = if f.lines.len == 0 { "" } else { str_join(f.lines, "\n") ++ "\n" };
+  hdr ++ body ++ "}\n"
+}
+
+/// Creates an empty [ClifModule] named [unit_name].
+clif_module_new(unit_name: Utf8String) -> ClifModule {
+  ClifModule(unit_name:, funcs: [], rodata: [])
+}
+
+/// Appends a finalized [ClifFunc] to [m].
+clif_module_add_func(m: ClifModule, f: ClifFunc) -> ClifModule {
+  m with { funcs = m.funcs.push(f) }
+}
+
+/// Appends a `.rodata` constant pool blob to [m].
+clif_module_add_rodata(m: ClifModule, name: Utf8String, align: int, bytes: [int]) -> ClifModule {
+  m with { rodata = m.rodata.push(ClifRodata(name:, align:, bytes:)) }
+}
+
+/// Renders every function in [m] into concatenated canonical CLIF text.
+clif_render_module(m: ClifModule) -> Utf8String {
+  def_f = clif_func_new("", [], []);
+  loop i {
+    initial .out = "";
+    while i < m.funcs.len;
+    f = m.funcs[i] else #outOfBounds -> def_f;
+    out' = out ++ clif_render_func(f);
+  }.out
+}
+
+/// Record field `(key_sym, value)` stored inside `SimHeap`.
+struct SimField { key: int, value: Word }
+
+/// Map entry `(key_word, val_word)` stored inside `SimHeap`.
+struct SimEntry { key: Word, value: Word }
+
+/// Half-open or closed integer interval stored inside `SimHeap`.
+struct SimInterval { lo: int, hi: int }
+
+/// Heap object payload variants stored inside pure-Zed [SimHeap].
+type SimObj = #freed
+  | #bigint(Int)
+  | #rat(Rat)
+  | #rope(Utf8String)
+  | #bytes([int])
+  | #tuple([Word])
+  | #array([Word])
+  | #pvec([Word])
+  | #record([SimField])
+  | #pmap([SimEntry])
+  | #pset([Word])
+  | #range(int, int, int, int)
+  | #intervalSet([SimInterval])
+  | #atomPayload(int, Word)
+  | #closure(int, int, [Word]);
+
+/// One RC-managed heap slot inside [SimHeap].
+struct SimSlot { rc: int, atomic: bool, obj: SimObj }
+
+/// Deterministic pure-Zed Perceus RC heap mirror (`PortCaps = []`).
+struct SimHeap { slots: [SimSlot], live_count: int }
+
+/// Creates an empty [SimHeap] with zero live objects.
+sim_heap_new() -> SimHeap {
+  SimHeap(slots: [], live_count: 0)
+}
+
+/// `RC=1` in-place setter for `[SimSlot]`.
+local set_slot(xs: [SimSlot], idx: int, val: SimSlot) -> [SimSlot] {
+  empty: [SimSlot] = [];
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> empty } else { xs }
+}
+
+/// Allocates a new heap slot holding [obj] at `rc = 1` and returns `(heap, Word)`.
+sim_alloc(h: SimHeap, obj: SimObj) -> (SimHeap, Word) {
+  addr = h.slots.len + 1;
+  slot = SimSlot(rc: 1, atomic: false, obj:);
+  (SimHeap(slots: h.slots.push(slot), live_count: h.live_count + 1), word_from_addr(addr))
+}
+
+/// Reads the live [SimSlot] addressed by [w], or `#none` when scalar or freed.
+sim_get_slot(h: SimHeap, w: Word) -> #none | #some(SimSlot) {
+  if !word_is_heap_ptr(w) { #none } else {
+    idx = w.payload - 1;
+    if idx < 0 || idx >= h.slots.len { #none } else {
+      sl = h.slots[idx] else #outOfBounds -> SimSlot(rc: 0, atomic: false, obj: #freed);
+      if sl.rc <= 0 then #none else #some(sl)
+    }
+  }
+}
+
+/// Increments the reference count of [w] when it is a live heap pointer.
+sim_inc_rc(h: SimHeap, w: Word) -> SimHeap {
+  match sim_get_slot(h, w) {
+    #none -> h,
+    #some(sl) -> h with { slots = set_slot(h.slots, w.payload - 1, sl with { rc = sl.rc + 1 }) },
+  }
+}
+
+/// Promotes [w] to atomic RC mode (`atomic = true`).
+sim_promote_atomic(h: SimHeap, w: Word) -> SimHeap {
+  match sim_get_slot(h, w) {
+    #none -> h,
+    #some(sl) -> h with { slots = set_slot(h.slots, w.payload - 1, sl with { atomic = true }) },
+  }
+}
+
+/// Overwrites [w]'s slot object in place (`slots[w.payload - 1].obj = obj`).
+sim_replace_obj(h: SimHeap, w: Word, obj: SimObj) -> SimHeap {
+  match sim_get_slot(h, w) {
+    #none -> h,
+    #some(sl) -> h with { slots = set_slot(h.slots, w.payload - 1, sl with { obj = obj }) },
+  }
+}
+
+/// Collects direct child [Word] references owned by [obj] for iterative RC teardown.
+local sim_obj_children(obj: SimObj) -> [Word] {
+  empty: [Word] = [];
+  match obj {
+    #tuple(xs) -> xs,
+    #array(xs) -> xs,
+    #pvec(xs) -> xs,
+    #pset(xs) -> xs,
+    #atomPayload(_, p) -> [p],
+    #closure(_, _, caps) -> caps,
+    #record(fs) -> loop i {
+      initial .out: [Word] = [];
+      while i < fs.len;
+      f = fs[i] else #outOfBounds -> SimField(key: 0, value: Word(tag: 0, payload: 0));
+      out' = out.push(f.value);
+    }.out,
+    #pmap(es) -> loop i {
+      initial .out: [Word] = [];
+      while i < es.len;
+      e = es[i] else #outOfBounds -> SimEntry(key: Word(tag: 0, payload: 0), value: Word(tag: 0, payload: 0));
+      out' = out.push(e.key).push(e.value);
+    }.out,
+    _ -> empty,
+  }
+}
+
+/// Iteratively decrements the RC of [w], freeing reachable dead subgraphs without recursion.
+sim_dec_rc(h: SimHeap, w: Word) -> SimHeap {
+  empty_w: [Word] = [];
+  def_w = Word(tag: 0, payload: 0);
+  loop {
+    initial .heap = h;
+    initial stk: [Word] = [w];
+    while stk.len > 0;
+    (rest, cur) = stk.pop() else #empty -> (empty_w, def_w);
+    match sim_get_slot(heap, cur) {
+      #none -> {
+        stk' = rest;
+      },
+      #some(sl) -> {
+        idx = cur.payload - 1;
+        if sl.rc > 1 {
+          heap' = heap with { slots = set_slot(heap.slots, idx, sl with { rc = sl.rc - 1 }) };
+          stk' = rest;
+        } else {
+          kids = sim_obj_children(sl.obj);
+          freed = SimSlot(rc: 0, atomic: false, obj: #freed);
+          heap' = SimHeap(slots: set_slot(heap.slots, idx, freed), live_count: heap.live_count - 1);
+          stk' = rest.concat(kids);
+        };
+      },
+    };
+  }.heap
+}

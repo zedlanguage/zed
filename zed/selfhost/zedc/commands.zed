@@ -1,0 +1,445 @@
+//! Subcommand helpers for `zedc` (`fmt`, `replay`, CLI enums, arg normalization, and Wasm option guards).
+//!
+//! Mirrors: crates/zedc/src/commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec, str_trim};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.format.text_util.{str_ends_with, str_starts_with, str_strip_prefix};
+
+import zedc.core.json_writer.{jw_begin_obj, jw_end_obj, jw_field_str, jw_finish, jw_new};
+
+/// Default recursion stack frame limit matching `zed_driver::DEFAULT_STACK_LIMIT`.
+///
+/// ## Returns
+/// Constant `4096`.
+default_stack_limit() -> int = 4096;
+
+/// Compiler crate version string matching `env!("CARGO_PKG_VERSION")`.
+///
+/// ## Returns
+/// Version string `"0.1.0"`.
+zedc_version() -> Utf8String = "0.1.0";
+
+/// Diagnostic rendering format selectable via `zedc check --format`.
+///
+/// Mirrors `CliDiagFormat`.
+///
+/// ## Variants
+/// - `#plain`: Plain text without ANSI escapes.
+/// - `#ansi`: Terminal ANSI-highlighted diagnostics.
+/// - `#json`: Structured RFC-8259 JSON diagnostics.
+type CliDiagFormat = #plain | #ansi | #json;
+
+/// Parses a CLI diagnostic format token (`plain`, `ansi`, or `json`).
+///
+/// ## Params
+/// - [raw]: Flag argument text.
+///
+/// ## Returns
+/// Matching [CliDiagFormat], or `#none`.
+cli_diag_format_parse(raw: Utf8String) -> CliDiagFormat | #none = match raw {
+  "plain" -> #plain,
+  "ansi" -> #ansi,
+  "json" -> #json,
+  _ -> #none,
+};
+
+/// Optimization level accepted by `--opt`.
+///
+/// Mirrors `CliOptLevel`.
+///
+/// ## Variants
+/// - `#off`: Disable middle-end optimizations.
+/// - `#debug`: Debug-safe optimization tier.
+/// - `#release`: Full release optimization tier.
+/// - `#fast`: Fast codegen tier.
+/// - `#speed`: Maximum-speed codegen tier.
+type CliOptLevel = #off | #debug | #release | #fast | #speed;
+
+/// Middle-end optimization level matching `zed_driver::MiddleEndLevel`.
+///
+/// ## Variants
+/// - `#meOff`: Middle-end disabled.
+/// - `#meDebug`: Debug-safe middle-end.
+/// - `#meRelease`: Full release middle-end.
+type MiddleEndLevel = #meOff | #meDebug | #meRelease;
+
+/// Backend codegen optimization level matching `zed_driver::OptLevel`.
+///
+/// ## Variants
+/// - `#optFast`: Fast Cranelift lowering.
+/// - `#optSpeed`: Full speed-optimized Cranelift lowering.
+type OptLevel = #optFast | #optSpeed;
+
+/// Parses a CLI `--opt` value string.
+///
+/// ## Params
+/// - [raw]: Flag argument text.
+///
+/// ## Returns
+/// Matching [CliOptLevel], or `#none`.
+cli_opt_level_parse(raw: Utf8String) -> CliOptLevel | #none = match raw {
+  "off" -> #off,
+  "debug" -> #debug,
+  "release" -> #release,
+  "fast" -> #fast,
+  "speed" -> #speed,
+  _ -> #none,
+};
+
+/// Maps a [CliOptLevel] onto its backend [OptLevel].
+///
+/// Mirrors `From<CliOptLevel> for OptLevel`.
+///
+/// ## Params
+/// - [level]: CLI optimization tier.
+///
+/// ## Returns
+/// Corresponding [OptLevel].
+cli_opt_to_opt_level(level: CliOptLevel) -> OptLevel = match level {
+  #off -> #optFast,
+  #debug -> #optFast,
+  #fast -> #optFast,
+  #release -> #optSpeed,
+  #speed -> #optSpeed,
+};
+
+/// Maps a [CliOptLevel] onto its [MiddleEndLevel].
+///
+/// Mirrors `CliOptLevel::middle_end`.
+///
+/// ## Params
+/// - [level]: CLI optimization tier.
+///
+/// ## Returns
+/// Corresponding [MiddleEndLevel].
+cli_opt_to_middle_end(level: CliOptLevel) -> MiddleEndLevel = match level {
+  #off -> #meOff,
+  #debug -> #meDebug,
+  #fast -> #meDebug,
+  #release -> #meRelease,
+  #speed -> #meRelease,
+};
+
+/// Output presentation mode for compiled AOT executables (`--output-mode`).
+///
+/// Mirrors `CliOutputMode`.
+///
+/// ## Variants
+/// - `#print`: Print returned result value.
+/// - `#silent`: Suppress printed result value.
+/// - `#exitCode`: Map returned integer directly to exit code.
+type CliOutputMode = #print | #silent | #exitCode;
+
+/// Parses a CLI `--output-mode` string.
+///
+/// ## Params
+/// - [raw]: Flag argument text.
+///
+/// ## Returns
+/// Matching [CliOutputMode], or `#none`.
+cli_output_mode_parse(raw: Utf8String) -> CliOutputMode | #none = match raw {
+  "print" -> #print,
+  "silent" -> #silent,
+  "exit-code" -> #exitCode,
+  _ -> #none,
+};
+
+/// Carries a non-zero exit code propagated silently from `zedc run`.
+///
+/// Mirrors `CliExitCode(u8)`.
+///
+/// ## Fields
+/// - [code]: Unsigned 8-bit exit status (`0..=255`).
+struct CliExitCode { code: int[0..=255] }
+
+/// Formats a human-readable display string for [exit_code].
+///
+/// Mirrors `fmt::Display for CliExitCode`.
+///
+/// ## Params
+/// - [exit_code]: Exit code wrapper.
+///
+/// ## Returns
+/// `"program exited with status <code>"`.
+cli_exit_code_display(exit_code: CliExitCode) -> Utf8String {
+  "program exited with status " ++ diag_int_dec(exit_code.code)
+}
+
+/// Capability port grants enabled for a CLI execution session.
+///
+/// Mirrors `zed_driver::PortCaps`.
+///
+/// ## Fields
+/// - [stdin]: Standard input stream read capability.
+/// - [stdout]: Standard output stream write capability.
+/// - [stderr]: Standard error stream write capability.
+/// - [clock]: Monotonic/wall clock capability.
+/// - [fs]: Filesystem capability.
+/// - [net]: Network capability.
+/// - [proc_cap]: Subprocess spawn capability.
+struct PortCaps { stdin: bool, stdout: bool, stderr: bool, clock: bool, fs: bool, net: bool, proc_cap: bool }
+
+/// Returns empty [PortCaps] with every capability disabled.
+///
+/// ## Returns
+/// Pure [PortCaps] (all fields `false`).
+port_caps_empty() -> PortCaps {
+  PortCaps(stdin: false, stdout: false, stderr: false, clock: false, fs: false, net: false, proc_cap: false)
+}
+
+/// Returns the default CLI [PortCaps] (`stdin`, `stdout`, `stderr`, `clock` enabled).
+///
+/// Mirrors `default_cli_caps`.
+///
+/// ## Returns
+/// Default interactive [PortCaps].
+default_cli_caps() -> PortCaps {
+  PortCaps(stdin: true, stdout: true, stderr: true, clock: true, fs: false, net: false, proc_cap: false)
+}
+
+/// Wraps a CLI error message in `zedc.error.v1` JSON unless [msg] is already a JSON object or array.
+///
+/// Mirrors `format_json_error_payload` byte-for-byte.
+///
+/// ## Params
+/// - [msg]: Raw error message text.
+///
+/// ## Returns
+/// Valid JSON error payload string.
+format_json_error_payload(msg: Utf8String) -> Utf8String {
+  trimmed = str_trim(msg);
+  is_obj = str_starts_with(trimmed, "{") && str_ends_with(trimmed, "}");
+  is_arr = str_starts_with(trimmed, "[") && str_ends_with(trimmed, "]");
+  if is_obj || is_arr { trimmed } else {
+    w0 = jw_begin_obj(jw_new());
+    w1 = jw_field_str(w0, "schema", "zedc.error.v1");
+    w2 = jw_field_str(w1, "error", trimmed);
+    jw_finish(jw_end_obj(w2))
+  }
+}
+
+/// Appends slice `raw[from..]` onto [dst] in `O(n)` time.
+local push_tail_args(dst: [Utf8String], raw: [Utf8String], from: int) -> [Utf8String] {
+  loop {
+    initial i = from;
+    initial .out = dst;
+    while i < raw.len;
+    out' = out.push(raw[i] else #outOfBounds -> "");
+    i' = i + 1;
+  }.out
+}
+
+/// Normalizes top-level `--format` / `--check --format` CLI shorthand into canonical `fmt` subcommand form.
+///
+/// Mirrors `normalize_top_level_format_args` across all six flag permutations.
+///
+/// ## Params
+/// - [raw]: Raw `argv` tokens including `argv[0]` program name.
+///
+/// ## Returns
+/// Normalized `argv` array.
+normalize_top_level_format_args(raw: [Utf8String]) -> [Utf8String] {
+  if raw.len < 2 { raw } else {
+    prog = raw[0] else #outOfBounds -> "zedc";
+    first = raw[1] else #outOfBounds -> "";
+    if first == "--format" { push_tail_args([prog, "fmt"], raw, 2) } else {
+      match str_strip_prefix(first, "--format=") {
+        #none -> normalize_check_then_format(raw, prog, first),
+        rest -> {
+          base = if rest == "" then [prog, "fmt"] else [prog, "fmt", rest];
+          push_tail_args(base, raw, 2)
+        },
+      }
+    }
+  }
+}
+
+/// Handles `--check --format` and `--check --format=<path>` shorthand permutations.
+local normalize_check_then_format(raw: [Utf8String], prog: Utf8String, first: Utf8String) -> [Utf8String] {
+  if first != "--check" || raw.len < 3 { raw } else {
+    second = raw[2] else #outOfBounds -> "";
+    if second == "--format" { push_tail_args([prog, "fmt", "--check"], raw, 3) } else {
+      match str_strip_prefix(second, "--format=") {
+        #none -> raw,
+        rest -> {
+          base = if rest == "" then [prog, "fmt", "--check"] else [prog, "fmt", "--check", rest];
+          push_tail_args(base, raw, 3)
+        },
+      }
+    }
+  }
+}
+
+/// Structured options passed to `zedc run`.
+///
+/// Mirrors `RunArgs`.
+///
+/// ## Fields
+/// - [file]: Entry `.zed` path.
+/// - [stack_limit]: Maximum recursion depth.
+/// - [replay_record]: Optional replay recording path.
+/// - [opt]: Backend optimization level.
+/// - [middle_end]: Middle-end optimization level.
+/// - [enable_proof_opts]: Whether proof-driven optimizations are active.
+/// - [remarks]: Optional remarks filter string.
+/// - [deny_warnings]: Whether warnings fail compilation.
+/// - [syntax_mode]: Surface syntax polarity.
+/// - [interp]: Execute via kernel interpreter.
+/// - [diff_interp]: Run 4-way differential verification.
+/// - [debug_nan_origin]: Emit debug NaN provenance trace.
+/// - [cli_args]: Program arguments after `--`.
+struct RunArgs {
+  file: Utf8String,
+  stack_limit: int,
+  replay_record: Utf8String | #none,
+  opt: OptLevel,
+  middle_end: MiddleEndLevel,
+  enable_proof_opts: bool,
+  remarks: Utf8String | #none,
+  deny_warnings: bool,
+  syntax_mode: SyntaxMode,
+  interp: bool,
+  diff_interp: bool,
+  debug_nan_origin: bool,
+  cli_args: [Utf8String],
+}
+
+/// Structured options passed to `zedc build`.
+///
+/// Mirrors `BuildArgs`.
+///
+/// ## Fields
+/// - [file]: Entry `.zed` path.
+/// - [output]: Destination executable/library path.
+/// - [strip]: Whether to strip symbols from ELF output.
+/// - [emit_dwarf]: Whether to emit DWARF 5 sections.
+/// - [no_dwarf_explicit]: Whether `--no-dwarf` was passed explicitly.
+/// - [opt]: Backend optimization level.
+/// - [middle_end]: Middle-end optimization level.
+/// - [enable_proof_opts]: Whether proof-driven optimizations are active.
+/// - [stack_limit]: Maximum recursion depth.
+/// - [output_mode]: Executable result presentation mode.
+/// - [remarks]: Optional remarks filter string.
+/// - [deny_warnings]: Whether warnings fail compilation.
+/// - [cpu_tiers]: Optional multi-tier CPU dispatch spec.
+/// - [syntax_mode]: Surface syntax polarity.
+/// - [c_library]: Whether `--c-library` was requested.
+/// - [debug]: Whether `--debug` build mode is active.
+/// - [debug_info]: Whether `--debug-info` was requested.
+/// - [strict]: Whether `--strict` mode is active.
+struct BuildArgs {
+  file: Utf8String,
+  output: Utf8String,
+  strip: bool,
+  emit_dwarf: bool,
+  no_dwarf_explicit: bool,
+  opt: OptLevel,
+  middle_end: MiddleEndLevel,
+  enable_proof_opts: bool,
+  stack_limit: int,
+  output_mode: CliOutputMode,
+  remarks: Utf8String | #none,
+  deny_warnings: bool,
+  cpu_tiers: Utf8String | #none,
+  syntax_mode: SyntaxMode,
+  c_library: bool,
+  debug: bool,
+  debug_info: bool,
+  strict: bool,
+}
+
+/// Per-file outcome of canonical formatting (`zedc fmt`).
+///
+/// Mirrors `zed_driver::FormatFileStatus`.
+///
+/// ## Variants
+/// - `#formatted`: File was rewritten to canonical form.
+/// - `#unchanged`: File already matched canonical form.
+/// - `#needsFormat`: File differed under `--check` mode.
+/// - `#failed(Utf8String)`: Parse or verification failure message.
+type FormatFileStatus = #formatted | #unchanged | #needsFormat | #failed(Utf8String);
+
+/// Renders the single-file outcome of `cmd_fmt`.
+///
+/// Mirrors the single-file branch of `cmd_fmt`.
+///
+/// ## Params
+/// - [path]: Formatted file path.
+/// - [status]: File formatting status.
+/// - [check]: `true` when invoked with `--check`.
+///
+/// ## Returns
+/// `#ok(message)` on success or `#err(error_message)` on check/format failure.
+format_single_file_result(path: Utf8String, status: FormatFileStatus, check: bool) -> #ok(Utf8String)
+  | #err(Utf8String) = match status {
+  #formatted -> #ok("formatted " ++ path),
+  #unchanged -> if check then #ok(path ++ " is formatted") else #ok(path ++ " unchanged"),
+  #needsFormat -> #err("formatting check failed: `" ++ path ++ "` needs formatting"),
+  #failed(msg) -> #err(msg),
+};
+
+/// Validates Wasm build flag combinations against `build_wasm` rules.
+///
+/// Mirrors `build_wasm` option guard in `crates/zedc/src/commands.rs`.
+///
+/// ## Params
+/// - [b]: Build arguments.
+///
+/// ## Returns
+/// `#ok` when supported for `--target wasm`, else `#err(reason)`.
+validate_wasm_build_options(b: BuildArgs) -> #ok | #err(Utf8String) {
+  no_tiers = match b.cpu_tiers { #none -> true, _ -> false };
+  no_rem = match b.remarks { #none -> true, _ -> false };
+  ok = !b.c_library
+    && no_tiers
+    && !b.debug
+    && !b.debug_info
+    && no_rem
+    && b.stack_limit == default_stack_limit()
+    && b.output_mode == #print;
+  if ok then #ok else #err("unsupported build option for --target wasm")
+}
+
+/// Validates Wasm run flag combinations against `run_wasm` rules.
+///
+/// Mirrors `run_wasm` option guard in `crates/zedc/src/commands.rs`.
+///
+/// ## Params
+/// - [args]: Run arguments.
+///
+/// ## Returns
+/// `#ok` when supported for WASI command host, else `#err(reason)`.
+validate_wasm_run_options(args: RunArgs) -> #ok | #err(Utf8String) {
+  no_rec = match args.replay_record { #none -> true, _ -> false };
+  no_rem = match args.remarks { #none -> true, _ -> false };
+  ok = !args.interp
+    && !args.diff_interp
+    && no_rec
+    && no_rem
+    && !args.debug_nan_origin
+    && args.enable_proof_opts
+    && args.stack_limit == default_stack_limit();
+  if ok then #ok else #err("unsupported run option for the WASI command host")
+}
+
+/// Validates global `--wasi` / `--standalone` flags against target selection.
+///
+/// Mirrors `execute_target` Wasm host guard.
+///
+/// ## Params
+/// - [wasi]: Whether `--wasi` was supplied.
+/// - [standalone]: Whether `--standalone` was supplied.
+/// - [is_wasm]: Whether the resolved target is `"wasm"`.
+/// - [is_run]: Whether the subcommand is `run`.
+///
+/// ## Returns
+/// `#ok` when valid, else `#err(reason)`.
+validate_wasm_host_flags(wasi: bool, standalone: bool, is_wasm: bool, is_run: bool) -> #ok
+  | #err(Utf8String) {
+  if (wasi || standalone) && !is_wasm { #err("Wasm host options require --target wasm") } else if is_wasm
+    && is_run
+    && standalone { #err("run requires the WASI command host") } else { #ok }
+}

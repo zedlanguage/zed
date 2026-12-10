@@ -1,0 +1,321 @@
+//! Monotone e-class analysis lattice and `@cryptosafe` secret-bit invariants.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/analysis.rs in pure `SyntaxMode::DotAssign` Zed. Every e-class carries
+//! a monotone secret bit (`false -> true` only), a monotone `Wipe`-barrier flag, and a flat constant-folding
+//! lattice ($\bot < c < \top$). Rewrites flagged `PublicOnly` or `EliminatesWipe` are refused fail-closed
+//! before mutating union-find state whenever a secret or wipe-protected e-class is involved.
+//!
+//! Invariants: the secret bit and the `Wipe` flag only go from false to true; `cl_join` is commutative,
+//! associative, and idempotent; a merge that would let a `PublicOnly` or `EliminatesWipe` rewrite touch a
+//! secret or `Wipe`-protected class is refused before any state changes. Complexity: $O(1)$ for every
+//! function.
+
+import num.float.{CanonF64, canon_f64_from_bits};
+
+import num.float32.{CanonF32, canon_f32_from_bits};
+
+import num.rat.{Rat, rat_eq, rat_zero};
+
+import opt.egraph.node.{ENode, enode_is_wipe};
+
+import opt.egraph.node_limits.{
+  EGraphError,
+  eg_err_ok,
+  eg_err_secret_violation,
+  svk_unsafe_rewrite,
+  svk_wipe_elision,
+};
+
+// --- RewriteSafety Constants (`0..=2`) ---
+
+/// Safe on both public and `@cryptosafe` secret classes (DIT-preserving, branch-free).
+rs_secret_safe() -> int = 0;
+
+/// Forbidden on secret classes (branches, lookups, short-circuits, or non-DIT ops).
+rs_public_only() -> int = 1;
+
+/// Deletes or bypasses a `@cryptosafe` `Wipe` barrier; always refused on wipe/secret classes.
+rs_eliminates_wipe() -> int = 2;
+
+// --- MergeReason (`1..=4`) ---
+
+/// `MergeReason::Explicit` tag (`1`).
+mr_tag_explicit() -> int = 1;
+
+/// `MergeReason::Congruence` tag (`2`).
+mr_tag_congruence() -> int = 2;
+
+/// `MergeReason::AcCanonicalize` tag (`3`).
+mr_tag_ac_canon() -> int = 3;
+
+/// `MergeReason::ConstantFold` tag (`4`).
+mr_tag_const_fold() -> int = 4;
+
+/// Provenance reason attached to every proof-forest merge edge.
+///
+/// ## Fields
+/// - [tag]: reason discriminant (`1=Explicit, 2=Congruence, 3=AcCanonicalize, 4=ConstantFold`).
+/// - [rule_id]: stable rewrite rule identifier (`tag == 1`).
+/// - [safety]: `RewriteSafety` tag (`0..=2`; always `0` for `Congruence`/`AcCanonicalize`).
+struct MergeReason { tag: int, rule_id: int, safety: int }
+
+/// Constructs `MergeReason::Explicit { rule_id, safety }`.
+///
+/// ## Params
+/// - [rule_id]: stable rewrite rule id.
+/// - [safety]: `RewriteSafety` tag (`0..=2`).
+///
+/// ## Returns
+/// Encoded [MergeReason].
+mr_explicit(rule_id: int, safety: int) -> MergeReason = MergeReason(tag: 1, rule_id:, safety:);
+
+/// Constructs `MergeReason::Congruence`.
+mr_congruence() -> MergeReason = MergeReason(tag: 2, rule_id: 0, safety: 0);
+
+/// Constructs `MergeReason::AcCanonicalize`.
+mr_ac_canon() -> MergeReason = MergeReason(tag: 3, rule_id: 0, safety: 0);
+
+/// Constructs `MergeReason::ConstantFold { safety }`.
+///
+/// ## Params
+/// - [safety]: `RewriteSafety` tag (`0..=2`).
+///
+/// ## Returns
+/// Encoded [MergeReason].
+mr_const_fold(safety: int) -> MergeReason = MergeReason(tag: 4, rule_id: 0, safety:);
+
+/// Returns the `@cryptosafe` `RewriteSafety` classification of [reason].
+///
+/// ## Params
+/// - [reason]: merge provenance record.
+///
+/// ## Returns
+/// `RewriteSafety` tag (`0`, `1`, or `2`).
+mr_safety(reason: MergeReason) -> int = if reason.tag == 1 || reason.tag == 4 then reason.safety else 0;
+
+// --- Flat Monotone Constant Lattice (`ConstLattice`, 0..=6) ---
+
+/// `ConstLattice::Unknown` tag (`0`, lattice $\bot$).
+cl_tag_unknown() -> int = 0;
+
+/// `ConstLattice::Int` tag (`1`).
+cl_tag_int() -> int = 1;
+
+/// `ConstLattice::Rat` tag (`2`).
+cl_tag_rat() -> int = 2;
+
+/// `ConstLattice::F64` tag (`3`).
+cl_tag_f64() -> int = 3;
+
+/// `ConstLattice::F32` tag (`4`).
+cl_tag_f32() -> int = 4;
+
+/// `ConstLattice::Bool` tag (`5`).
+cl_tag_bool() -> int = 5;
+
+/// `ConstLattice::Conflict` tag (`6`, lattice $\top$).
+cl_tag_conflict() -> int = 6;
+
+/// Flat monotone constant-value lattice tracked per e-class.
+///
+/// Join satisfies commutativity, associativity, and idempotence with bottom `Unknown` (`0`) and top
+/// `Conflict` (`6`).
+///
+/// ## Fields
+/// - [tag]: lattice discriminant (`0..=6`).
+/// - [i_val]: exact integer (`tag == 1`) or canonical IEEE float bits (`tag == 3, 4`).
+/// - [r_val]: canonical `Rat` value (`tag == 2`).
+/// - [b_val]: boolean value (`tag == 5`).
+struct ConstLattice { tag: int, i_val: int, r_val: Rat, b_val: bool }
+
+/// Returns `ConstLattice::Unknown` ($\bot$).
+cl_unknown() -> ConstLattice = ConstLattice(tag: 0, i_val: 0, r_val: rat_zero(), b_val: false);
+
+/// Returns `ConstLattice::Int(v)`.
+///
+/// ## Params
+/// - [v]: exact arbitrary-precision integer.
+///
+/// ## Returns
+/// Constant lattice entry.
+cl_int(v: int) -> ConstLattice = ConstLattice(tag: 1, i_val: v, r_val: rat_zero(), b_val: false);
+
+/// Returns `ConstLattice::Rat(r)`.
+///
+/// ## Params
+/// - [r]: exact canonical rational.
+///
+/// ## Returns
+/// Constant lattice entry.
+cl_rat(r: Rat) -> ConstLattice = ConstLattice(tag: 2, i_val: 0, r_val: r, b_val: false);
+
+/// Returns `ConstLattice::F64(f)` with canonical NaN normalization.
+///
+/// ## Params
+/// - [f]: canonical `CanonF64`.
+///
+/// ## Returns
+/// Constant lattice entry.
+cl_f64(f: CanonF64) -> ConstLattice {
+  c = canon_f64_from_bits(f.bits);
+  ConstLattice(tag: 3, i_val: c.bits, r_val: rat_zero(), b_val: false)
+}
+
+/// Returns `ConstLattice::F32(f)` with canonical NaN normalization.
+///
+/// ## Params
+/// - [f]: canonical `CanonF32`.
+///
+/// ## Returns
+/// Constant lattice entry.
+cl_f32(f: CanonF32) -> ConstLattice {
+  c = canon_f32_from_bits(f.bits);
+  ConstLattice(tag: 4, i_val: c.bits, r_val: rat_zero(), b_val: false)
+}
+
+/// Returns `ConstLattice::Bool(b)`.
+///
+/// ## Params
+/// - [b]: boolean literal.
+///
+/// ## Returns
+/// Constant lattice entry.
+cl_bool(b: bool) -> ConstLattice = ConstLattice(tag: 5, i_val: 0, r_val: rat_zero(), b_val: b);
+
+/// Returns `ConstLattice::Conflict` ($\top$).
+cl_conflict() -> ConstLattice = ConstLattice(tag: 6, i_val: 0, r_val: rat_zero(), b_val: false);
+
+/// Tests exact equality of two [ConstLattice] values.
+///
+/// ## Params
+/// - [a]: first lattice element.
+/// - [b]: second lattice element.
+///
+/// ## Returns
+/// `true` iff tags and payloads are identical.
+cl_eq(a: ConstLattice, b: ConstLattice) -> bool {
+  if a.tag != b.tag { false } else if a.tag == 0 || a.tag == 6 { true } else if a.tag == 1
+    || a.tag == 3
+    || a.tag == 4 { a.i_val == b.i_val } else if a.tag == 2 { rat_eq(a.r_val, b.r_val) } else {
+    a.b_val == b.b_val
+  }
+}
+
+/// Extracts the initial [ConstLattice] value for a newly interned `ENode`.
+///
+/// ## Params
+/// - [node]: newly interned e-node.
+///
+/// ## Returns
+/// Matching constant lattice value, or `Unknown` for non-constant e-nodes.
+cl_from_node(node: ENode) -> ConstLattice {
+  if node.tag == 1 { cl_int(node.i_val) } else if node.tag == 2 { cl_rat(node.r_val) } else if node.tag == 3 {
+    ConstLattice(tag: 3, i_val: node.i_val, r_val: rat_zero(), b_val: false)
+  } else if node.tag == 4 {
+    ConstLattice(tag: 4, i_val: node.i_val, r_val: rat_zero(), b_val: false)
+  } else if node.tag == 5 { cl_bool(node.b_val) } else { cl_unknown() }
+}
+
+/// Computes the commutative, associative, idempotent lattice join $a \sqcup b$.
+///
+/// ## Params
+/// - [a]: left [ConstLattice] value.
+/// - [b]: right [ConstLattice] value.
+///
+/// ## Returns
+/// Least upper bound $a \sqcup b$.
+cl_join(a: ConstLattice, b: ConstLattice) -> ConstLattice {
+  if a.tag == 0 { b } else if b.tag == 0 { a } else if cl_eq(a, b) { a } else { cl_conflict() }
+}
+
+// --- Per-E-Class Metadata & Secret Merge Guard ---
+
+/// Parent reference pairing a parent `ENodeId` with its containing `EClassId`.
+///
+/// ## Fields
+/// - [node]: parent e-node handle.
+/// - [class_id]: e-class handle containing [node] at registration/repair time.
+struct ParentRef { node: int, class_id: int }
+
+/// Returns an empty sentinel [ParentRef] for typed array-indexing fallbacks.
+parent_ref_empty() -> ParentRef = ParentRef(node: 0, class_id: 0);
+
+/// Per-e-class metadata stored in the flat e-class arena.
+///
+/// ## Fields
+/// - [rep_node]: canonical creator representative `ENodeId` originally assigned to this class.
+/// - [secret]: monotone `@cryptosafe` secret bit (`false -> true` only).
+/// - [has_wipe]: monotone flag recording whether any member e-node is a `Wipe` barrier.
+/// - [const_val]: monotone [ConstLattice] value.
+/// - [nodes]: all `ENodeId`s belonging to this class (valid on canonical roots).
+/// - [parents]: parent [ParentRef] entries pointing into this class.
+struct EClassData {
+  rep_node: int,
+  secret: bool,
+  has_wipe: bool,
+  const_val: ConstLattice,
+  nodes: [int],
+  parents: [ParentRef],
+}
+
+/// Returns an empty sentinel [EClassData] with typed empty arrays.
+eclass_data_empty() -> EClassData = EClassData(
+  rep_node: 0,
+  secret: false,
+  has_wipe: false,
+  const_val: cl_unknown(),
+  nodes: [],
+  parents: [],
+);
+
+/// Creates a singleton [EClassData] record for a freshly interned e-node.
+///
+/// ## Params
+/// - [node_id]: freshly allocated `ENodeId`.
+/// - [node]: canonicalized `ENode`.
+/// - [secret]: initial `@cryptosafe` secret taint flag.
+///
+/// ## Returns
+/// Initialized singleton [EClassData].
+eclass_data_singleton(node_id: int, node: ENode, secret: bool) -> EClassData = EClassData(
+  rep_node: node_id,
+  secret:,
+  has_wipe: enode_is_wipe(node),
+  const_val: cl_from_node(node),
+  nodes: [node_id],
+  parents: [],
+);
+
+/// Checks the normative `@cryptosafe` secret-bit and `Wipe`-preservation guard before any merge.
+///
+/// Refuses fail-closed without mutating union-find state whenever a `PublicOnly` rewrite touches a secret
+/// class or an `EliminatesWipe` rewrite touches any secret or wipe-protected class.
+///
+/// ## Params
+/// - [lhs_id]: left canonical e-class id.
+/// - [rhs_id]: right canonical e-class id.
+/// - [lhs]: left class metadata.
+/// - [rhs]: right class metadata.
+/// - [reason]: merge justification carrying `RewriteSafety`.
+///
+/// ## Returns
+/// `eg_err_ok()` when permitted, otherwise `SecretInvariantViolation`.
+check_merge_secret_invariant(
+  lhs_id: int,
+  rhs_id: int,
+  lhs: EClassData,
+  rhs: EClassData,
+  reason: MergeReason,
+) -> EGraphError {
+  either_secret = lhs.secret || rhs.secret;
+  either_wipe = lhs.has_wipe || rhs.has_wipe;
+  safety = mr_safety(reason);
+  // SecretSafe rewrites are always allowed; PublicOnly/EliminatesWipe fail closed.
+  if safety == 0 { eg_err_ok() } else if safety == 1 {
+    if either_secret { eg_err_secret_violation(lhs_id, rhs_id, svk_unsafe_rewrite()) } else { eg_err_ok() }
+  } else {
+    if either_secret || either_wipe { eg_err_secret_violation(lhs_id, rhs_id, svk_wipe_elision()) } else {
+      eg_err_ok()
+    }
+  }
+}

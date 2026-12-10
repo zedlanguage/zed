@@ -1,0 +1,179 @@
+//! Proof-unlock identifier and static-proof-source types bridging `opt.strategy.opt_plan` to
+//! `crates/zed-opt/src/proof_catalog` for bit-exact `opt_strategy_digest()` parity.
+//!
+//! Mirrors: crates/zed-opt/src/proof_catalog/types.rs inside `opt.strategy` so `opt_plan` and `opt_plan_data`
+//! link all 18 [OptimizationUnlockId] values and compute the exact BLAKE3 `proof_catalog_digest` without
+//! modifying files outside `opt/strategy/`.
+//!
+//! ## Invariants
+//! - All 9 [StaticProofSource] tags (`1..=9`) and all 18 [OptimizationUnlockId] indices (`0..=17`) match Rust
+//!   `crates/zed-opt/src/proof_catalog/types.rs` verbatim.
+
+import opt.strategy.types.{ClassicalPassId, PassComplexity};
+
+/// Exhaustive source of static compiler proof enabling an optimization unlock.
+///
+/// ## Variants
+/// - [#edgeFactDomain]: Carried `EdgeFact.domain` intervals, congruences, non-zero/non-NaN facts.
+/// - [#carrierMask]: Exhaustive `CarrierMask` / union-carrier and singleton-tag discrimination.
+/// - [#perceusAliasUnique]: $O(V + E)$ Perceus RC, `AliasClass::Unique`, outcome restitution.
+/// - [#rvsdgStructure]: Structured RVSDG `Gamma`/`Theta`/`Fam`/`Fold` regions.
+/// - [#purityAndLinearState]: Explicit `Purity`, linear `State` tokens, failure-atom absence.
+/// - [#ddgEdgeRankAndTraceOrder]: Algebraic DDG Tiers 1-3 and `TraceOrderCert` witnesses.
+/// - [#injectivityWitness]: `ZirInjectivityCert`, Remap Conservation Law, `cert.is_affine`.
+/// - [#terminationAndFuel]: `TerminationCert`, well-founded measures, `@total`/`@fuel`.
+/// - [#cryptosafeBarrier]: `@cryptosafe` constant-time barrier and `SecretSafe` guards.
+type StaticProofSource = #edgeFactDomain
+  | #carrierMask
+  | #perceusAliasUnique
+  | #rvsdgStructure
+  | #purityAndLinearState
+  | #ddgEdgeRankAndTraceOrder
+  | #injectivityWitness
+  | #terminationAndFuel
+  | #cryptosafeBarrier;
+
+/// Returns the canonical byte tag (`1..=9`) for [src].
+///
+/// ## Params
+/// - [src]: Target [StaticProofSource].
+///
+/// ## Returns
+/// Byte tag in `1..=9`.
+static_proof_source_tag(src: StaticProofSource) -> int[1..=9] = match src {
+  #edgeFactDomain -> 1,
+  #carrierMask -> 2,
+  #perceusAliasUnique -> 3,
+  #rvsdgStructure -> 4,
+  #purityAndLinearState -> 5,
+  #ddgEdgeRankAndTraceOrder -> 6,
+  #injectivityWitness -> 7,
+  #terminationAndFuel -> 8,
+  #cryptosafeBarrier -> 9,
+};
+
+/// Exhaustive catalog of 18 proof-trivialized or $O(n \log n)$-accelerated optimizations.
+///
+/// ## Variants
+/// - [#aliasFreeVectorization]: Alias-free EVL predicated-tail SIMD vectorization.
+/// - [#hyperplaneWavefrontTiling]: Lock-free $d$-D hyperplane wavefront tiling.
+/// - [#zeroCheckBoundedLookback]: Zero-check bounded `SliceLastK`/`DynamicLookback` ring access.
+/// - [#nicheUnboxingI64]: Single-register `NichedI64` unboxing.
+/// - [#nicheUnboxingPtr]: Single-register `NichedPtr` unboxing.
+/// - [#nicheUnboxingF64]: Single-register `NichedF64` unboxing via canonical qNaN sentinel.
+/// - [#unboxedSingletonWrapper]: Zero-tag `UnboxedSingleton` erasure for sole-constructor wrappers.
+/// - [#fastDivInvariantHoist]: Loop-invariant positive divisor `FastDiv` magic-multiply hoisting.
+/// - [#boundsCheckElisionOrSingleBranch]: Static bounds-check elision or unsigned single-branch check.
+/// - [#trapElisionDivOverflowNan]: Static `#divByZero`, `#intOverflow`, and non-NaN trap elision.
+/// - [#perceusInPlaceReuse]: Perceus `TryReuse`, `DismantleTake`, restitution, `REFCOUNT_FRAME`.
+/// - [#bijectiveSwizzleFusion]: Bijective `ZirLayout` swizzle fusion and deforestation.
+/// - [#pureSpeculativeHoist]: Trap-free pure LICM and speculative hoisting.
+/// - [#structuralRvsdgControl]: Structured `Gamma`/`Theta` control eliminating CFG/phi/LCSSA.
+/// - [#calmBarrierElimination]: CALM monotonicity coordination-free parallel execution.
+/// - [#eGraphAcFlattening]: $O(m \log m)$ flattened sorted AC multisets and congruence closure.
+/// - [#defunctionalizeAndTrmc]: Finite closure-family defunctionalization, TRMC, contification.
+/// - [#cryptosafeBranchlessGuard]: Mandatory branchless `CtSelect` lowering in `@cryptosafe`.
+type OptimizationUnlockId = #aliasFreeVectorization
+  | #hyperplaneWavefrontTiling
+  | #zeroCheckBoundedLookback
+  | #nicheUnboxingI64
+  | #nicheUnboxingPtr
+  | #nicheUnboxingF64
+  | #unboxedSingletonWrapper
+  | #fastDivInvariantHoist
+  | #boundsCheckElisionOrSingleBranch
+  | #trapElisionDivOverflowNan
+  | #perceusInPlaceReuse
+  | #bijectiveSwizzleFusion
+  | #pureSpeculativeHoist
+  | #structuralRvsdgControl
+  | #calmBarrierElimination
+  | #eGraphAcFlattening
+  | #defunctionalizeAndTrmc
+  | #cryptosafeBranchlessGuard;
+
+/// Returns the total number of [OptimizationUnlockId] catalog entries (`18`).
+///
+/// ## Returns
+/// `18`.
+optimization_unlock_count() -> int = 18;
+
+/// Returns the exhaustive ordered array of all 18 [OptimizationUnlockId] variants.
+///
+/// ## Returns
+/// Array of length `18` matching `ALL_OPTIMIZATION_UNLOCKS`.
+all_optimization_unlocks() -> [OptimizationUnlockId] = [
+  #aliasFreeVectorization,
+  #hyperplaneWavefrontTiling,
+  #zeroCheckBoundedLookback,
+  #nicheUnboxingI64,
+  #nicheUnboxingPtr,
+  #nicheUnboxingF64,
+  #unboxedSingletonWrapper,
+  #fastDivInvariantHoist,
+  #boundsCheckElisionOrSingleBranch,
+  #trapElisionDivOverflowNan,
+  #perceusInPlaceReuse,
+  #bijectiveSwizzleFusion,
+  #pureSpeculativeHoist,
+  #structuralRvsdgControl,
+  #calmBarrierElimination,
+  #eGraphAcFlattening,
+  #defunctionalizeAndTrmc,
+  #cryptosafeBranchlessGuard,
+];
+
+/// Returns the dense zero-based index (`0..=17`) of [id].
+///
+/// ## Params
+/// - [id]: Target [OptimizationUnlockId].
+///
+/// ## Returns
+/// Dense integer index in `0..=17`.
+optimization_unlock_index(id: OptimizationUnlockId) -> int[0..=17] = match id {
+  #aliasFreeVectorization -> 0,
+  #hyperplaneWavefrontTiling -> 1,
+  #zeroCheckBoundedLookback -> 2,
+  #nicheUnboxingI64 -> 3,
+  #nicheUnboxingPtr -> 4,
+  #nicheUnboxingF64 -> 5,
+  #unboxedSingletonWrapper -> 6,
+  #fastDivInvariantHoist -> 7,
+  #boundsCheckElisionOrSingleBranch -> 8,
+  #trapElisionDivOverflowNan -> 9,
+  #perceusInPlaceReuse -> 10,
+  #bijectiveSwizzleFusion -> 11,
+  #pureSpeculativeHoist -> 12,
+  #structuralRvsdgControl -> 13,
+  #calmBarrierElimination -> 14,
+  #eGraphAcFlattening -> 15,
+  #defunctionalizeAndTrmc -> 16,
+  #cryptosafeBranchlessGuard -> 17,
+};
+
+/// Executable survey descriptor linking one Zed proof-unlocked optimization to its static proof sources,
+/// complexity drop, and replaced classical passes.
+///
+/// ## Fields
+/// - [id]: Exhaustive [OptimizationUnlockId].
+/// - [name]: Stable canonical machine name.
+/// - [primary_proof]: Primary [StaticProofSource].
+/// - [supporting_proofs]: Additional supporting proof sources.
+/// - [classical_cost]: Classical C/C++ worst-case `PassComplexity`.
+/// - [zed_cost]: Zed RVSDG ZIR `PassComplexity`.
+/// - [linked_classical_passes]: Classical passes eliminated or simplified by this unlock.
+/// - [requires_affine_layout]: Whether linear stride-stepping requires `cert.is_affine == true`.
+/// - [cryptosafe_admissible]: Whether admissible inside `@cryptosafe` regions.
+/// - [summary]: Concise normative justification citing the Zed static invariant.
+struct ProofUnlockEntry {
+  id: OptimizationUnlockId,
+  name: Utf8String,
+  primary_proof: StaticProofSource,
+  supporting_proofs: [StaticProofSource],
+  classical_cost: PassComplexity,
+  zed_cost: PassComplexity,
+  linked_classical_passes: [ClassicalPassId],
+  requires_affine_layout: bool,
+  cryptosafe_admissible: bool,
+  summary: Utf8String,
+}

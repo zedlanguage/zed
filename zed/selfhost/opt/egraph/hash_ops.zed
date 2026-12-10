@@ -1,0 +1,303 @@
+//! Canonical node/class BLAKE3 hashing and iterative digest sorting helpers.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/hash.rs.
+//!
+//! Companion submodule to `opt.egraph.hash` (mirroring helper functions in
+//! `crates/zed-opt/src/egraph/hash.rs`), producing byte-for-byte identical framed BLAKE3-256 digests under
+//! custom domain `"zed.opt.egraph.v1"`.
+//!
+//! Invariants: framing, tags (`0x10`, `0x20`, `0x21`, `0x30`), and integer encoding match Rust byte for byte;
+//! member node digests are sorted and deduplicated before a class digest is finalized, so class digests do
+//! not depend on node order. Complexity: $O(n \log n)$ for sorting $n$ digests; $O(1)$ per framed word.
+
+import ds.id.{int_to_str};
+
+import ds.union_find.{uf_find_immutable};
+
+import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+import num.int.{int_to_zed};
+
+import opt.egraph.analysis.{ConstLattice, EClassData, eclass_data_empty};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.node.{ENode, enode_empty};
+
+import zir.arr.{get_int};
+
+/// Framed BLAKE3 domain separation tag for canonical e-graph digests (`"zed.opt.egraph.v1"`).
+egraph_hash_domain() -> Utf8String = "zed.opt.egraph.v1";
+
+/// Framed BLAKE3 tag for an interned e-node (`0x10`).
+tag_node() -> int = 16;
+
+/// Framed BLAKE3 tag for a canonical e-class (`0x20`).
+tag_class() -> int = 32;
+
+/// Framed BLAKE3 tag for a cyclic SCC seed (`0x21`).
+tag_cyclic_seed() -> int = 33;
+
+/// Framed BLAKE3 tag for the whole e-graph digest (`0x30`).
+tag_graph() -> int = 48;
+
+// --- Iterative Digest Array Sorting & Deduplication ---
+
+/// Replaces element [idx] of `Digest` array [xs] with [val] without `RC=2` fallback.
+///
+/// ## Params
+/// - [xs]: uniquely owned `Digest` array.
+/// - [idx]: zero-based index.
+/// - [val]: replacement `Digest`.
+///
+/// ## Returns
+/// Updated `Digest` array.
+digest_arr_set(xs: [Digest], idx: int, val: Digest) -> [Digest] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Allocates a `Digest` array of length [n] filled with `digest_zero()`.
+///
+/// ## Params
+/// - [n]: desired array length.
+///
+/// ## Returns
+/// Fresh zero-initialized `Digest` array.
+digest_arr_fill(n: int) -> [Digest] {
+  z = digest_zero();
+  loop i {
+    initial .out: [Digest] = [];
+    while i < n;
+    out' = out.push(z);
+  }.out
+}
+
+/// Merges two adjacent ascending `Digest` runs `[l0..mid)` and `[mid..r0)` into [dst].
+///
+/// ## Params
+/// - [src]: source `Digest` array.
+/// - [dst]: destination buffer.
+/// - [l0]: inclusive left run start.
+/// - [mid]: split point.
+/// - [r0]: exclusive right run end.
+///
+/// ## Returns
+/// Updated destination buffer.
+local merge_digest_runs(src: [Digest], dst: [Digest], l0: int, mid: int, r0: int) -> [Digest] {
+  loop {
+    initial i = l0;
+    initial j = mid;
+    initial w = l0;
+    initial .out = dst;
+    while w < r0;
+    dl = src[i] else #outOfBounds -> digest_zero();
+    dr = src[j] else #outOfBounds -> digest_zero();
+    take_left = j >= r0 || i < mid && digest_cmp(dl, dr) <= 0;
+    if take_left {
+      out' = digest_arr_set(out, w, dl);
+      i' = i + 1;
+    } else {
+      out' = digest_arr_set(out, w, dr);
+      j' = j + 1;
+    };
+    w' = w + 1;
+  }.out
+}
+
+/// Sorts [ds] lexicographically in $O(n \log n)$ time using iterative bottom-up merge sort.
+///
+/// ## Params
+/// - [ds]: unsorted `Digest` array.
+///
+/// ## Returns
+/// Ascending sorted `Digest` array.
+digest_sort(ds: [Digest]) -> [Digest] {
+  n = ds.len;
+  if n <= 1 { ds } else {
+    loop {
+      initial width = 1;
+      initial .cur = ds;
+      while width < n;
+      next_buf = loop {
+        initial start = 0;
+        initial .dst = digest_arr_fill(n);
+        while start < n;
+        mid_raw = start + width;
+        mid = if mid_raw < n then mid_raw else n;
+        end_raw = start + width * 2;
+        r0 = if end_raw < n then end_raw else n;
+        dst' = merge_digest_runs(cur, dst, start, mid, r0);
+        start' = start + width * 2;
+      }.dst;
+      cur' = next_buf;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Deduplicates a sorted ascending `Digest` array [ds] in $O(n)$ time.
+///
+/// ## Params
+/// - [ds]: ascending sorted `Digest` array.
+///
+/// ## Returns
+/// Strictly ascending `Digest` array without consecutive duplicates.
+digest_dedup_sorted(ds: [Digest]) -> [Digest] {
+  loop i {
+    initial .out: [Digest] = [];
+    while i < ds.len;
+    d = ds[i] else #outOfBounds -> digest_zero();
+    prev = out[out.len - 1] else #outOfBounds -> digest_zero();
+    if out.len == 0 || !digest_eq(d, prev) {
+      out' = out.push(d);
+    };
+  }.out
+}
+
+// --- Framed BLAKE3 Structured Encoders ---
+
+/// Writes a framed slice of `Digest`s matching Rust `Hasher::write_slice(ds, write_digest)`.
+///
+/// ## Params
+/// - [h]: active `Hasher`.
+/// - [ds]: `Digest` slice to encode.
+///
+/// ## Returns
+/// Updated `Hasher`.
+hasher_write_digest_slice(h: Hasher, ds: [Digest]) -> Hasher {
+  h.write_slice(ds.len, (hh, i) -> hh.write_digest(ds[i] else #outOfBounds -> digest_zero()))
+}
+
+/// Encodes exact integer [v] identically to Rust `hash_int_canon` (`i64` inline vs bigint string).
+///
+/// ## Params
+/// - [h]: active `Hasher`.
+/// - [v]: exact integer value.
+///
+/// ## Returns
+/// Updated `Hasher`.
+hash_int_canon(h: Hasher, v: int) -> Hasher {
+  i64_min = 0 - shl(1, 63);
+  i64_max = shl(1, 63) - 1;
+  if v >= i64_min && v <= i64_max { h.write_tag(0).write_i64(v) } else {
+    h.write_tag(1).write_str(int_to_str(v))
+  }
+}
+
+/// Hashes the local (child-id-independent) header and payload of [node] into [h].
+///
+/// ## Params
+/// - [h]: active `Hasher`.
+/// - [node]: canonical `ENode`.
+///
+/// ## Returns
+/// Updated `Hasher`.
+hash_node_local(h: Hasher, node: ENode) -> Hasher {
+  h.write_variant(
+    node.tag,
+    h1 -> {
+      if node.tag == 1 { hash_int_canon(h1, node.i_val) } else if node.tag == 2 {
+        hash_int_canon(hash_int_canon(h1, int_to_zed(node.r_val.num)), int_to_zed(node.r_val.den))
+      } else if node.tag == 3 { h1.write_u64(node.i_val) } else if node.tag == 4 {
+        h1.write_u32(node.i_val)
+      } else if node.tag == 5 { h1.write_bool(node.b_val) } else if node.tag == 6 {
+        h1.write_u32(node.op)
+      } else if node.tag == 7 || node.tag == 8 { h1.write_u8(node.op) } else if node.tag == 9 {
+        h1.write_u8(node.op).write_u64(node.children.len)
+      } else if node.tag == 10 { h1.write_u8(3) } else { h1.write_u32(node.op).write_u64(node.children.len) }
+    },
+  )
+}
+
+/// Hashes a `ConstLattice` value [cl] identically to Rust `hash_const_lattice`.
+///
+/// ## Params
+/// - [h]: active `Hasher`.
+/// - [cl]: `ConstLattice` value.
+///
+/// ## Returns
+/// Updated `Hasher`.
+hash_const_lattice(h: Hasher, cl: ConstLattice) -> Hasher {
+  h.write_variant(
+    cl.tag,
+    h1 -> {
+      if cl.tag == 0 || cl.tag == 6 { h1 } else if cl.tag == 1 { hash_int_canon(h1, cl.i_val) } else if cl.tag
+        == 2 {
+        hash_int_canon(hash_int_canon(h1, int_to_zed(cl.r_val.num)), int_to_zed(cl.r_val.den))
+      } else if cl.tag == 3 { h1.write_u64(cl.i_val) } else if cl.tag == 4 { h1.write_u32(cl.i_val) } else {
+        h1.write_bool(cl.b_val)
+      }
+    },
+  )
+}
+
+/// Finalizes an e-class digest from discriminant [tag], class metadata [data], and [node_digests].
+///
+/// ## Params
+/// - [tag]: `tag_class()` (`0x20`) or `tag_cyclic_seed()` (`0x21`).
+/// - [data]: e-class metadata (`EClassData`).
+/// - [node_digests]: sorted, deduplicated member node digests.
+///
+/// ## Returns
+/// Canonical 32-byte `Digest`.
+finalize_class_hash(tag: int, data: EClassData, node_digests: [Digest]) -> Digest {
+  h0 = hasher_with_domain(egraph_hash_domain()).write_tag(tag);
+  h1 = h0.write_bool(data.secret).write_bool(data.has_wipe);
+  h2 = hash_const_lattice(h1, data.const_val);
+  hasher_write_digest_slice(h2, node_digests).finish
+}
+
+/// Computes the child-independent local seed digest for a cyclic SCC member [root].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [root]: canonical `EClassId`.
+///
+/// ## Returns
+/// Seed 32-byte `Digest` used to initialize synchronous WL refinement.
+hash_cyclic_seed(eg: EGraph, root: int) -> Digest {
+  data: EClassData = eg.classes[root] else #outOfBounds -> eclass_data_empty();
+  ds = loop i {
+    initial .out: [Digest] = [];
+    while i < data.nodes.len;
+    nid = get_int(data.nodes, i, 0);
+    nd = eg.canon_nodes[nid] else #outOfBounds -> enode_empty();
+    h0 = hasher_with_domain(egraph_hash_domain()).write_tag(tag_cyclic_seed());
+    out' = out.push(hash_node_local(h0, nd).finish);
+  }.out;
+  finalize_class_hash(tag_cyclic_seed(), data, digest_dedup_sorted(digest_sort(ds)))
+}
+
+/// Computes the Merkle canonical digest of e-class [root] from current child [digests].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [root_to_dense]: mapping from canonical `EClassId` to dense index in [digests].
+/// - [digests]: current per-dense-class `Digest` array.
+/// - [root]: canonical `EClassId` to hash.
+///
+/// ## Returns
+/// Canonical 32-byte `Digest` of [root].
+hash_class(eg: EGraph, root_to_dense: [int], digests: [Digest], root: int) -> Digest {
+  data: EClassData = eg.classes[root] else #outOfBounds -> eclass_data_empty();
+  ds = loop i {
+    initial .out: [Digest] = [];
+    while i < data.nodes.len;
+    nid = get_int(data.nodes, i, 0);
+    nd = eg.canon_nodes[nid] else #outOfBounds -> enode_empty();
+    h0 = hash_node_local(hasher_with_domain(egraph_hash_domain()).write_tag(tag_node()), nd);
+    // Gather child digests through canonical union-find leaders; sort for AC multisets.
+    c_raw = loop j {
+      initial .cs: [Digest] = [];
+      while j < nd.children.len;
+      c_root = uf_find_immutable(eg.uf, get_int(nd.children, j, 0));
+      dense = get_int(root_to_dense, c_root, 0);
+      cs' = cs.push(digests[dense] else #outOfBounds -> digest_zero());
+    }.cs;
+    c_ds = if nd.tag == 9 then digest_sort(c_raw) else c_raw;
+    out' = out.push(hasher_write_digest_slice(h0, c_ds).finish);
+  }.out;
+  finalize_class_hash(tag_class(), data, digest_dedup_sorted(digest_sort(ds)))
+}

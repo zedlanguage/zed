@@ -1,0 +1,174 @@
+//! Pure-Zed runtime shims for `Seq` filter and `Discard` (`where` / key-selector pruning).
+//!
+//! Mirrors: crates/zed-codegen/src/rt_discard.rs
+
+import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms, rt_err_atom, seq_items_vec};
+
+import codegen.rt_owned.{user_atom_id_of};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.heap.{heap_header};
+
+import rt.heap_pam_seq.{heap_alloc_pam_seq, heap_pam_seq_to_vec};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{obj_tag_array, obj_tag_pam_seq, obj_tag_pmap, obj_tag_pset, obj_tag_pvec_root};
+
+import rt.pmap.{heap_alloc_pmap, heap_pmap_entries};
+
+import rt.pset.{heap_alloc_pset, heap_pset_to_vec};
+
+import rt.pvec.{heap_alloc_pvec};
+
+import rt.word.{Word, word_as_bool, word_atom, word_unit};
+
+/// Filters a sequence (`Array`, `PVec`, or `PamSeq`) using pure predicate callback [pred].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [coll]: Target sequence word.
+/// - [pred]: Predicate `(RtHeap, Word) -> (RtHeap, Word)` returning `bool` or failure atom.
+///
+/// ## Returns
+/// Pair `(updated_heap, filtered_collection_or_atom)`.
+zed_jit_seq_filter_owned(heap: RtHeap, at: AtomTable, coll: Word, pred: (RtHeap, Word) -> (RtHeap, Word)) -> (
+  RtHeap,
+  Word,
+) {
+  match propagate_borrowed_atoms(heap, at, [coll]) {
+    #some(p) -> p,
+    #none -> match heap_header(heap, coll) {
+      #rtErr(e) -> (heap, rt_err_atom(at, e)),
+      hdr -> {
+        is_pam = hdr.tag == obj_tag_pam_seq();
+        is_seq = is_pam || hdr.tag == obj_tag_array() || hdr.tag == obj_tag_pvec_root();
+        if !is_seq { (heap, word_atom(at.type_mismatch)) } else {
+          xs: [Word] = if is_pam {
+            match heap_pam_seq_to_vec(heap, coll) { #rtErr(_) -> [], ys -> ys }
+          } else { seq_items_vec(heap, coll) };
+          st = loop i {
+            initial .h = heap;
+            initial .kept: [Word] = [];
+            initial .fail: #none | #some(Word) = #none;
+            while i < xs.len && match fail { #none -> true, #some(_) -> false };
+            el = xs[i] else #outOfBounds -> word_unit();
+            pr = pred(h, el);
+            (h1, res_w) = pr;
+            h' = h1;
+            match user_atom_id_of(h1, res_w) {
+              #some(_) -> {
+                fail' = #some(res_w);
+              },
+              #none -> match word_as_bool(res_w) {
+                #none -> {
+                  fail' = #some(word_atom(at.type_mismatch));
+                },
+                keep -> if keep {
+                  kept' = kept.push(el);
+                },
+              },
+            };
+          };
+          match st.fail {
+            #some(fw) -> (st.h, fw),
+            #none -> if is_pam { or_rt_err(st.h, at, heap_alloc_pam_seq(st.h, st.kept)) } else {
+              or_rt_err(st.h, at, heap_alloc_pvec(st.h, st.kept))
+            },
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Applies `PrimOp::Discard` over `PMap`, `PSet`, `Array`, `PVec`, or `PamSeq` via [pred].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [coll]: Target collection word.
+/// - [pred]: Filter predicate `(RtHeap, Word) -> (RtHeap, Word)` returning `bool` or failure atom.
+///
+/// ## Returns
+/// Pair `(updated_heap, filtered_collection_or_atom)`.
+zed_jit_discard_owned(heap: RtHeap, at: AtomTable, coll: Word, pred: (RtHeap, Word) -> (RtHeap, Word)) -> (
+  RtHeap,
+  Word,
+) {
+  match propagate_borrowed_atoms(heap, at, [coll]) {
+    #some(p) -> p,
+    #none -> match heap_header(heap, coll) {
+      #rtErr(e) -> (heap, rt_err_atom(at, e)),
+      hdr -> if hdr.tag == obj_tag_pmap() {
+        match heap_pmap_entries(heap, coll) {
+          #rtErr(e) -> (heap, rt_err_atom(at, e)),
+          es -> {
+            st = loop i {
+              initial .h = heap;
+              initial .kept: [(Word, Word)] = [];
+              initial .fail: #none | #some(Word) = #none;
+              while i < es.len && match fail { #none -> true, #some(_) -> false };
+              ep = es[i] else #outOfBounds -> (word_unit(), word_unit());
+              pr = pred(h, ep[1]);
+              (h1, res_w) = pr;
+              h' = h1;
+              match user_atom_id_of(h1, res_w) {
+                #some(_) -> {
+                  fail' = #some(res_w);
+                },
+                #none -> match word_as_bool(res_w) {
+                  #none -> {
+                    fail' = #some(word_atom(at.type_mismatch));
+                  },
+                  keep -> if keep {
+                    kept' = kept.push(ep);
+                  },
+                },
+              };
+            };
+            match st.fail {
+              #some(fw) -> (st.h, fw),
+              #none -> or_rt_err(st.h, at, heap_alloc_pmap(st.h, st.kept)),
+            }
+          },
+        }
+      } else if hdr.tag == obj_tag_pset() {
+        match heap_pset_to_vec(heap, coll) {
+          #rtErr(e) -> (heap, rt_err_atom(at, e)),
+          xs -> {
+            st = loop i {
+              initial .h = heap;
+              initial .kept: [Word] = [];
+              initial .fail: #none | #some(Word) = #none;
+              while i < xs.len && match fail { #none -> true, #some(_) -> false };
+              el = xs[i] else #outOfBounds -> word_unit();
+              pr = pred(h, el);
+              (h1, res_w) = pr;
+              h' = h1;
+              match user_atom_id_of(h1, res_w) {
+                #some(_) -> {
+                  fail' = #some(res_w);
+                },
+                #none -> match word_as_bool(res_w) {
+                  #none -> {
+                    fail' = #some(word_atom(at.type_mismatch));
+                  },
+                  keep -> if keep {
+                    kept' = kept.push(el);
+                  },
+                },
+              };
+            };
+            match st.fail {
+              #some(fw) -> (st.h, fw),
+              #none -> or_rt_err(st.h, at, heap_alloc_pset(st.h, st.kept)),
+            }
+          },
+        }
+      } else { zed_jit_seq_filter_owned(heap, at, coll, pred) },
+    },
+  }
+}

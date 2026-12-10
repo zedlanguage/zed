@@ -1,0 +1,214 @@
+//! Parameterized hardware-PMU `1x -> 8x` scaling workloads and pre-builders for the Half-2 kernel evaluator
+//! (`zed/selfhost/kernel/tests/probe_eval_scaling.zed`).
+//!
+//! All ASTs, arenas, and pre-built lazy families are constructed strictly outside measured closures as pure
+//! closure-free data handles.
+
+import kernel.coll_store.{CollStore};
+
+import kernel.error.{BuiltinAtoms};
+
+import kernel.eval_hooks.{EvalValRes};
+
+import kernel.eval_lite.{eval_hooks_lite, eval_session_eval_lite, eval_session_eval_raw_lite};
+
+import kernel.eval_state.{eval_session_new, eval_session_with_families};
+
+import kernel.eval_types.{EvalConfig, eval_config_default};
+
+import kernel.family.{FamilyArena, family_is_unbounded};
+
+import kernel.family_demand.{demand_lookup};
+
+import kernel.port.{memory_ports_new};
+
+import kernel.term.{TermArena};
+
+import kernel.tests.probe_eval_util.{ctx_int, ctx_new, ctx_sym, ctx_term};
+
+import kernel.value_coll_sort.{val_family_get};
+
+import kernel.value_types.{
+  FamilyEntry,
+  FamilyId,
+  TermId,
+  ValArena,
+  ValId,
+  val_arena_new,
+  val_family_raw,
+  val_get,
+  val_i64,
+};
+
+import num.int.convert.{int_to_i64};
+
+/// Pure closure-free pre-built evaluator AST and arenas constructed outside timed closures.
+struct EvalBenchCase { ta: TermArena, va: ValArena, atoms: BuiltinAtoms, root: TermId }
+
+/// Pure closure-free pre-built lazy family handle for `O(1)` demand lookup and zero-alloc flag queries.
+struct LazyBenchHandle {
+  ta: TermArena,
+  va: ValArena,
+  atoms: BuiltinAtoms,
+  store: CollStore,
+  families: FamilyArena,
+  fid: FamilyId,
+  target_key: ValId,
+}
+
+/// Pre-built concrete sorted family handle for `O(log n)` binary-search lookup.
+struct ConcreteLookupHandle { va: ValArena, entries: [FamilyEntry], target_key: ValId }
+
+/// Extracts an `int` from an [EvalValRes] (returning `-1` on error/non-int).
+local unpack_eval_int(res: EvalValRes) -> int = match res {
+  #err(_) -> -1,
+  #ok(s, v) -> match val_get(s.store.vals, v) { #int(n) -> int_to_i64(n) else #none -> -1, _ -> -2 },
+};
+
+/// Pre-builds `Fold(Fam(0..n, k -> k * 3 + 1), Add, 0)` outside measurement (`make_fam_fold_case`).
+make_fam_fold_case(n: int) -> EvalBenchCase {
+  (c1, sk) = ctx_sym(ctx_new(), "k");
+  (c2, t_0) = ctx_int(c1, 0);
+  (c3, t_1) = ctx_int(c2, 1);
+  (c4, t_3) = ctx_int(c3, 3);
+  (c5, t_n) = ctx_int(c4, n);
+  (c6, t_rng) = ctx_term(c5, #range(t_0, t_n, false));
+  (c7, t_vk) = ctx_term(c6, #var(sk));
+  (c8, t_mul) = ctx_term(c7, #prim(#mul, [t_vk, t_3]));
+  (c9, t_add) = ctx_term(c8, #prim(#add, [t_mul, t_1]));
+  (c10, t_fam) = ctx_term(c9, #fam(t_rng, sk, t_add));
+  (c11, t_fold) = ctx_term(c10, #fold(t_fam, #prim(#add), t_0, 1, #default));
+  EvalBenchCase(ta: c11.ta, va: c11.va, atoms: c11.atoms, root: t_fold)
+}
+
+/// Pre-builds an `n`-node forward `DefinednessFix` chain under `#pull` outside measurement
+/// (`make_fix_chain_case`).
+make_fix_chain_case(n: int) -> EvalBenchCase {
+  (c1, sf) = ctx_sym(ctx_new(), "f");
+  (c2, sk) = ctx_sym(c1, "k");
+  (c3, t_0) = ctx_int(c2, 0);
+  (c4, t_1) = ctx_int(c3, 1);
+  (c5, t_n) = ctx_int(c4, n);
+  (c6, t_dom) = ctx_term(c5, #range(t_0, t_n, false));
+  (c7, t_vf) = ctx_term(c6, #var(sf));
+  (c8, t_vk) = ctx_term(c7, #var(sk));
+  (c9, t_eq0) = ctx_term(c8, #prim(#eq, [t_vk, t_0]));
+  (c10, t_km1) = ctx_term(c9, #prim(#sub, [t_vk, t_1]));
+  (c11, t_prev) = ctx_term(c10, #prim(#at, [t_vf, t_km1]));
+  (c12, t_inc) = ctx_term(c11, #prim(#add, [t_prev, t_1]));
+  (c13, t_step) = ctx_term(c12, #ifExpr(t_eq0, t_1, t_inc));
+  (va_e, v_ef) = val_family_raw(c13.va, []);
+  (c13b, t_ef) = ctx_term(c13 with { va = va_e }, #lit(v_ef));
+  (c14, t_fix) = ctx_term(c13b, #fix(sf, t_ef, t_step, #definedness(sk, t_dom)));
+  (c15, t_last) = ctx_term(c14, #prim(#last, [t_fix]));
+  EvalBenchCase(ta: c15.ta, va: c15.va, atoms: c15.atoms, root: t_last)
+}
+
+/// Pre-builds an `n`-step `Gen` + `Sum` benchmark case outside measurement (`make_gen_case`).
+make_gen_case(n: int) -> EvalBenchCase {
+  (c1, ss) = ctx_sym(ctx_new(), "s");
+  (c2, t_0) = ctx_int(c1, 0);
+  (c3, t_1) = ctx_int(c2, 1);
+  (c4, t_n) = ctx_int(c3, n);
+  (c5, t_vs) = ctx_term(c4, #var(ss));
+  (c6, t_inc) = ctx_term(c5, #prim(#add, [t_vs, t_1]));
+  (c7, t_lt) = ctx_term(c6, #prim(#lt, [t_vs, t_n]));
+  (c8, t_gen) = ctx_term(c7, #gen(ss, #none, t_0, t_inc, t_lt, #before));
+  (c9, t_sum) = ctx_term(c8, #prim(#sum, [t_gen]));
+  EvalBenchCase(ta: c9.ta, va: c9.va, atoms: c9.atoms, root: t_sum)
+}
+
+/// Pre-builds a live lazy `Fam(0..n, k -> k * 3 + 1)` handle outside measurement (`make_lazy_handle`).
+make_lazy_handle(n: int) -> LazyBenchHandle {
+  (c1, sk) = ctx_sym(ctx_new(), "k");
+  (c2, t_0) = ctx_int(c1, 0);
+  (c3, t_1) = ctx_int(c2, 1);
+  (c4, t_3) = ctx_int(c3, 3);
+  (c5, t_n) = ctx_int(c4, n);
+  (c6, t_rng) = ctx_term(c5, #range(t_0, t_n, false));
+  (c7, t_vk) = ctx_term(c6, #var(sk));
+  (c8, t_mul) = ctx_term(c7, #prim(#mul, [t_vk, t_3]));
+  (c9, t_add) = ctx_term(c8, #prim(#add, [t_mul, t_1]));
+  (c10, t_fam) = ctx_term(c9, #fam(t_rng, sk, t_add));
+  (va1, tk) = val_i64(c10.va, n / 2);
+  s0 = eval_session_new(c10.ta, va1, Map(), memory_ports_new(), c10.atoms, eval_config_default());
+  match eval_session_eval_raw_lite(s0, t_fam) {
+    #ok(s1, v) -> {
+      fid = match val_get(s1.store.vals, v) { #lazy(f) -> f, _ -> FamilyId(raw: 0) };
+      LazyBenchHandle(
+        ta: s1.arena,
+        va: s1.store.vals,
+        atoms: s1.atoms,
+        store: s1.store,
+        families: s1.families,
+        fid:,
+        target_key: tk,
+      )
+    },
+    #err(_) -> LazyBenchHandle(
+      ta: s0.arena,
+      va: s0.store.vals,
+      atoms: s0.atoms,
+      store: s0.store,
+      families: s0.families,
+      fid: FamilyId(raw: 0),
+      target_key: tk,
+    ),
+  }
+}
+
+/// Pre-builds a sorted concrete family of `n` integer keys outside measurement (`make_concrete_handle`).
+make_concrete_handle(n: int) -> ConcreteLookupHandle {
+  st = loop i {
+    initial .va = val_arena_new();
+    initial .es: [FamilyEntry] = [];
+    while i < n;
+    (va1, kv) = val_i64(va, i * 2);
+    (va2, vv) = val_i64(va1, i * 5 + 3);
+    va' = va2;
+    es' = es.push(FamilyEntry(key: kv, val: vv));
+  };
+  (va3, tk) = val_i64(st.va, n / 2 * 2);
+  ConcreteLookupHandle(va: va3, entries: st.es, target_key: tk)
+}
+
+/// Linear `O(n)` workload: evaluates a pre-built lazy `Fam`/`Fold` or `Fix` or `Gen` case (`eval_case_run`).
+eval_case_run(c: EvalBenchCase) -> int {
+  cfg = EvalConfig(has_fuel: false, fuel: 0, fix_schedule: #pull);
+  s = eval_session_new(c.ta, c.va, Map(), memory_ports_new(), c.atoms, cfg);
+  unpack_eval_int(eval_session_eval_lite(s, c.root))
+}
+
+/// Constant `O(1)` allocating demand lookup of one key on a pre-built lazy `Fam(0..n)`
+/// (`eval_lazy_demand_o1`).
+eval_lazy_demand_o1(h: LazyBenchHandle) -> int {
+  s0 = eval_session_with_families(
+    eval_session_new(h.ta, h.va, Map(), memory_ports_new(), h.atoms, eval_config_default()),
+    h.store,
+    h.families,
+  );
+  match demand_lookup(s0, eval_hooks_lite(), h.fid, h.target_key) {
+    #ok(s1, v) -> match val_get(s1.store.vals, v) { #int(n) -> int_to_i64(n) else #none -> -1, _ -> -2 },
+    #brk(_, _) -> -3,
+  }
+}
+
+/// Constant `O(1)` zero-allocation boundedness check on a pre-built lazy family (`eval_lazy_unbounded_o1`).
+eval_lazy_unbounded_o1(h: LazyBenchHandle) -> int = if family_is_unbounded(h.families, h.fid) then 1 else 0;
+
+/// Sublinear `O(log n)` binary-search lookup on a pre-built concrete family (`eval_concrete_lookup_log`).
+eval_concrete_lookup_log(h: ConcreteLookupHandle) -> int = match val_family_get(
+  h.va,
+  h.entries,
+  h.target_key,
+) {
+  #none -> -1,
+  v -> match val_get(h.va, v) { #int(n) -> int_to_i64(n) else #none -> -1, _ -> -2 },
+};
+
+/// Quadratic `O(n^2)` negative control running linear `eval_case_run` `reps` times (`eval_case_quadratic`).
+eval_case_quadratic(c: EvalBenchCase, reps: int) -> int = loop i {
+  initial .acc = 0;
+  while i < reps;
+  acc' = acc + eval_case_run(c);
+}.acc;

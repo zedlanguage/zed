@@ -1,0 +1,106 @@
+//! Phase-2 right-to-left cons-list rebuild for the two-phase Value-Hole TRMC stage fusion.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_lower_trmc.rs (`emit_opt_trmc_phase2`).
+//!
+//! ## Invariants
+//! - Emits one `Gamma` on `len(frames) > 0`; the empty branch returns `final_base` unchanged.
+//! - The non-empty branch runs one `Theta` that conses `frames[i]` onto the accumulator for `i = len - 1`
+//!   down to `0`, so the rebuilt list keeps Phase-1 element order in `O(len)` steps.
+
+import opt.rec_fuse_builder.{
+  OptEmitter,
+  opt_emitter_create_region,
+  opt_emitter_emit_const,
+  opt_emitter_emit_gamma,
+  opt_emitter_emit_prim,
+  opt_emitter_emit_theta,
+  opt_emitter_set_region_results,
+};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Emits Phase-2 right-to-left cons-list reconstruction over [final_frames] (`emit_opt_trmc_phase2`).
+///
+/// ## Params
+/// - [e]: Active `OptEmitter`.
+/// - [dst_r]: Destination patch `RegionId`.
+/// - [final_frames]: Final frame-stack array `ValueId` from Phase 1.
+/// - [final_base]: Base-case result `ValueId` from Phase 1.
+/// - [ret_fact]: `EdgeFact` of the reconstructed result.
+///
+/// ## Returns
+/// Record of the updated emitter and the reconstructed result `ValueId`.
+emit_opt_trmc_phase2(
+  e: OptEmitter,
+  dst_r: RegionId,
+  final_frames: ValueId,
+  final_base: ValueId,
+  ret_fact: EdgeFact,
+) -> { e: OptEmitter, val_id: ValueId } {
+  sp = span_synthetic();
+  f_int = edge_fact_typed(#int);
+  f_bool = edge_fact_typed(#bool);
+  frames_fact = edge_fact_typed(#array(#unknown));
+  base_fact = edge_fact_typed(#unknown);
+  flen = opt_emitter_emit_prim(e, dst_r, #arrayLen, [final_frames], f_int, sp);
+  zero = opt_emitter_emit_const(flen.e, dst_r, #int(0), f_int, sp);
+  has_f = opt_emitter_emit_prim(zero.e, dst_r, #gt, [flen.val_id, zero.val_id], f_bool, sp);
+  br_specs = [param_spec_new(frames_fact), param_spec_new(base_fact), param_spec_new(f_int)];
+  eb = opt_emitter_create_region(has_f.e, #gammaBranch, br_specs);
+  e1 = opt_emitter_set_region_results(eb.e, eb.region_id, [get_int(eb.param_vals, 1, 0)]);
+  fb = opt_emitter_create_region(e1, #gammaBranch, br_specs);
+  one_f = opt_emitter_emit_const(fb.e, fb.region_id, #int(1), f_int, sp);
+  sidx = opt_emitter_emit_prim(
+    one_f.e,
+    fb.region_id,
+    #sub,
+    [get_int(fb.param_vals, 2, 0), one_f.val_id],
+    f_int,
+    sp,
+  );
+  tb2 = opt_emitter_create_region(sidx.e, #thetaBody, [param_spec_new(f_int), param_spec_new(base_fact)]);
+  tp2_0 = get_int(tb2.param_vals, 0, 0);
+  tp2_1 = get_int(tb2.param_vals, 1, 0);
+  el = opt_emitter_emit_prim(
+    tb2.e,
+    tb2.region_id,
+    #arrayGet,
+    [get_int(fb.param_vals, 0, 0), tp2_0],
+    base_fact,
+    sp,
+  );
+  cell = opt_emitter_emit_prim(el.e, tb2.region_id, #tupleMake, [el.val_id, tp2_1], ret_fact, sp);
+  one_t = opt_emitter_emit_const(cell.e, tb2.region_id, #int(1), f_int, sp);
+  nidx = opt_emitter_emit_prim(one_t.e, tb2.region_id, #sub, [tp2_0, one_t.val_id], f_int, sp);
+  z_t = opt_emitter_emit_const(nidx.e, tb2.region_id, #int(0), f_int, sp);
+  cont2 = opt_emitter_emit_prim(z_t.e, tb2.region_id, #ge, [nidx.val_id, z_t.val_id], f_bool, sp);
+  e2 = opt_emitter_set_region_results(cont2.e, tb2.region_id, [cont2.val_id, nidx.val_id, cell.val_id]);
+  t2 = opt_emitter_emit_theta(
+    e2,
+    fb.region_id,
+    tb2.region_id,
+    [sidx.val_id, get_int(fb.param_vals, 1, 0)],
+    [f_int, base_fact],
+    sp,
+  );
+  e3 = opt_emitter_set_region_results(t2.e, fb.region_id, [get_int(t2.outputs, 1, 0)]);
+  gm = opt_emitter_emit_gamma(
+    e3,
+    dst_r,
+    has_f.val_id,
+    [final_frames, final_base, flen.val_id],
+    [eb.region_id, fb.region_id],
+    [ret_fact],
+    sp,
+  );
+  .e = gm.e;
+  .val_id = get_int(gm.outputs, 0, 0);
+}

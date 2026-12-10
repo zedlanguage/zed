@@ -1,0 +1,388 @@
+//! Structured RVSDG control-flow SSA lowering (`Gamma`, `Theta`, `ElseHandle`, `Apply`, `ParBool`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_ctrl.rs
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr, atom_table_default};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrSig,
+  box_to_word_ir,
+  convert_repr_ir,
+  func_val_map_get,
+  func_val_map_insert,
+  func_val_map_new,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_func_new,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_default, module_opt_plan_repr};
+
+import codegen.s3_core.zir_nav.{s3_region_at};
+
+import codegen.ssa_ctrl_branch.{emit_gamma_br_table, emit_gamma_two_way_branch, emit_theta_cond_branch};
+
+import codegen.ssa_lower_par_bool.{emit_par_bool_dispatch};
+
+import codegen.ssa_ports.{emit_port_call};
+
+import codegen.ssa_restitute_ops.{emit_else_unhandled_drops};
+
+import codegen.ssa_share.{share_lower_index_build};
+
+import intern.interner.{sym_id};
+
+import num.error.{int_dec_str};
+
+import zir.ir.{ZirModule, zir_module_new};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm};
+
+import zir.rc_model.{module_rc_plan_empty};
+
+/// Binds region [rid] formal parameters to [vals] inside [vmap] (converting to planned reprs).
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [zir]: ZIR module.
+/// - [opt]: Optimization plan.
+/// - [vmap]: SSA value map.
+/// - [rid]: Target region ID.
+/// - [vals]: Incoming argument [SsaVal]s.
+///
+/// ## Returns
+/// Pair `(updated_func, updated_vmap)`.
+bind_region_params(
+  f: IrFunc,
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  vmap: FuncValMap,
+  rid: RegionId,
+  vals: [SsaVal],
+) -> (IrFunc, FuncValMap) {
+  ps = s3_region_at(zir, rid).params;
+  n = if ps.len < vals.len then ps.len else vals.len;
+  r = loop i {
+    initial .cur_f = f;
+    initial .cur_m = vmap;
+    while i < n;
+    pvid = ps[i] else #outOfBounds -> 0;
+    rp = module_opt_plan_repr(opt, pvid);
+    pc = convert_repr_ir(cur_f, vals[i] else #outOfBounds -> #unit, rp);
+    (nf, sv) = pc;
+    cur_f' = nf;
+    cur_m' = func_val_map_insert(cur_m, pvid, sv);
+  };
+  (r.cur_f, r.cur_m)
+}
+
+/// Emits a direct call to `zed_fn_{fid}` (or companion `zed_fn_{fid}_rest` when [rest_mask_reg] >= 0).
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [zir]: ZIR module.
+/// - [opt]: Optimization plan.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [fid]: Target `FuncId`.
+/// - [inputs]: Argument `ValueId`s.
+/// - [outputs]: Result `ValueId`s.
+/// - [rest_mask_reg]: Optional restitution mask register (`-1` for standard call).
+///
+/// ## Returns
+/// Pair `(updated_func, result_ssa_vals)`.
+emit_direct_apply(
+  f: IrFunc,
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  fid: FuncId,
+  inputs: [ValueId],
+  outputs: [ValueId],
+  rest_mask_reg: int,
+) -> (IrFunc, [SsaVal]) {
+  a_res = loop i {
+    initial .cur = f;
+    initial .args: [int] = [ctx_reg];
+    while i < inputs.len;
+    iv = inputs[i] else #outOfBounds -> -1;
+    sv = match func_val_map_get(vmap, iv) { #some(v) -> v, #none -> #unit };
+    rp = module_opt_plan_repr(opt, iv);
+    pc = convert_repr_ir(cur, sv, rp);
+    (nf, cv) = pc;
+    cur' = nf;
+    args' = match cv {
+      #unit -> args,
+      #boolReg(r) -> args.push(r),
+      #i64Reg(r) -> args.push(r),
+      #f32Reg(r) -> args.push(r),
+      #f64Reg(r) -> args.push(r),
+      #atomReg(r) -> args.push(r),
+      #wordReg(t, p) -> args.push(t).push(p),
+    };
+  };
+  final_args = if rest_mask_reg >= 0 then a_res.args.push(rest_mask_reg) else a_res.args;
+  cname = "zed_fn_" ++ int_dec_str(fid) ++ (if rest_mask_reg >= 0 then "_rest" else "");
+  n_ret_regs = loop i {
+    initial .acc = 0;
+    while i < outputs.len;
+    rp = module_opt_plan_repr(opt, outputs[i] else #outOfBounds -> 0);
+    acc' = acc + match rp { #unboxedUnit -> 0, #boxedWord -> 2, _ -> 1 };
+  }.acc;
+  pc = ir_emit_inst(a_res.cur, "call", #i64, final_args, fid, cname, n_ret_regs);
+  (f1, raw_rets) = pc;
+  u_res = loop i {
+    initial .pos = 0;
+    initial .outs: [SsaVal] = [];
+    while i < outputs.len;
+    rp = module_opt_plan_repr(opt, outputs[i] else #outOfBounds -> 0);
+    match rp {
+      #unboxedUnit -> {
+        outs' = outs.push(#unit);
+      },
+      #boxedWord -> {
+        t = raw_rets[pos] else #outOfBounds -> 0;
+        p = raw_rets[pos + 1] else #outOfBounds -> 0;
+        outs' = outs.push(#wordReg(t, p));
+        pos' = pos + 2;
+      },
+      _ -> {
+        r = raw_rets[pos] else #outOfBounds -> 0;
+        sv = match rp {
+          #unboxedBool -> #boolReg(r),
+          #unboxedI64 -> #i64Reg(r),
+          #unboxedF32 -> #f32Reg(r),
+          #unboxedF64 -> #f64Reg(r),
+          #unboxedAtom -> #atomReg(r),
+        };
+        outs' = outs.push(sv);
+        pos' = pos + 1;
+      },
+    };
+  };
+  (f1, u_res.outs)
+}
+
+/// Emits a structured `Gamma` skeleton (2-way `brif` or N-way `br_table`) plus merge block.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [sel]: Selector [SsaVal].
+/// - [arm_count]: Number of branch arms (`>= 1`).
+/// - [out_reprs]: Result [ValRepr]s merged at exit.
+///
+/// ## Returns
+/// `(updated_func, arm_block_ids, merge_block_id, merge_ssa_vals)`.
+emit_gamma_skeleton(f: IrFunc, sel: SsaVal, arm_count: int, out_reprs: [ValRepr]) -> (
+  IrFunc,
+  [int],
+  int,
+  [SsaVal],
+) {
+  ar = loop i {
+    initial .cur = f;
+    initial .blks: [int] = [];
+    while i < arm_count;
+    pb = ir_create_block(cur);
+    (nf, bid) = pb;
+    cur' = nf;
+    blks' = blks.push(bid);
+  };
+  pm = ir_create_block(ar.cur);
+  (f1, merge_blk) = pm;
+  mr = loop i {
+    initial .cur = f1;
+    initial .svs: [SsaVal] = [];
+    while i < out_reprs.len;
+    rp = out_reprs[i] else #outOfBounds -> #boxedWord;
+    match rp {
+      #unboxedUnit -> {
+        svs' = svs.push(#unit);
+      },
+      #boxedWord -> {
+        p1 = ir_append_block_param(cur, merge_blk, #i64);
+        (fa, t) = p1;
+        p2 = ir_append_block_param(fa, merge_blk, #i64);
+        (fb, p) = p2;
+        cur' = fb;
+        svs' = svs.push(#wordReg(t, p));
+      },
+      _ -> {
+        ty = match rp { #unboxedBool -> #i8, #unboxedF32 -> #f32, #unboxedF64 -> #f64, _ -> #i64 };
+        p1 = ir_append_block_param(cur, merge_blk, ty);
+        (fa, r) = p1;
+        cur' = fa;
+        sv = match rp {
+          #unboxedBool -> #boolReg(r),
+          #unboxedF32 -> #f32Reg(r),
+          #unboxedF64 -> #f64Reg(r),
+          #unboxedAtom -> #atomReg(r),
+          _ -> #i64Reg(r),
+        };
+        svs' = svs.push(sv);
+      },
+    };
+  };
+  f2 = if arm_count == 2 {
+    b0 = ar.blks[0] else #outOfBounds -> merge_blk;
+    b1 = ar.blks[1] else #outOfBounds -> merge_blk;
+    emit_gamma_two_way_branch(mr.cur, sel, b1, b0)
+  } else { emit_gamma_br_table(mr.cur, sel, ar.blks, merge_blk) };
+  (f2, ar.blks, merge_blk, mr.svs)
+}
+
+/// Emits a structured `Theta` loop header + exit block skeleton with loop-carried block params.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [init_vals]: Initial loop-carried [SsaVal]s.
+/// - [param_reprs]: Loop-carried [ValRepr]s.
+///
+/// ## Returns
+/// `(updated_func, header_blk, exit_blk, header_param_vals)`.
+emit_theta_skeleton(f: IrFunc, init_vals: [SsaVal], param_reprs: [ValRepr]) -> (IrFunc, int, int, [SsaVal]) {
+  ph = ir_create_block(f);
+  (f1, hdr) = ph;
+  pe = ir_create_block(f1);
+  (f2, exit_blk) = pe;
+  pr = loop i {
+    initial .cur = f2;
+    initial .hp: [SsaVal] = [];
+    initial .jargs: [int] = [];
+    while i < param_reprs.len;
+    rp = param_reprs[i] else #outOfBounds -> #boxedWord;
+    iv = init_vals[i] else #outOfBounds -> #unit;
+    pc = convert_repr_ir(cur, iv, rp);
+    (fa, cv) = pc;
+    match rp {
+      #unboxedUnit -> {
+        cur' = fa;
+        hp' = hp.push(#unit);
+      },
+      #boxedWord -> {
+        (t, p) = match cv { #wordReg(wt, wp) -> (wt, wp), _ -> (0, 0) };
+        b1 = ir_append_block_param(fa, hdr, #i64);
+        (fb, ht) = b1;
+        b2 = ir_append_block_param(fb, hdr, #i64);
+        (fc, hp_r) = b2;
+        cur' = fc;
+        hp' = hp.push(#wordReg(ht, hp_r));
+        jargs' = jargs.push(t).push(p);
+      },
+      _ -> {
+        ty = match rp { #unboxedBool -> #i8, #unboxedF32 -> #f32, #unboxedF64 -> #f64, _ -> #i64 };
+        r_in = match cv {
+          #boolReg(x) -> x,
+          #i64Reg(x) -> x,
+          #f32Reg(x) -> x,
+          #f64Reg(x) -> x,
+          #atomReg(x) -> x,
+          _ -> 0,
+        };
+        b1 = ir_append_block_param(fa, hdr, ty);
+        (fb, hr) = b1;
+        cur' = fb;
+        sv = match rp {
+          #unboxedBool -> #boolReg(hr),
+          #unboxedF32 -> #f32Reg(hr),
+          #unboxedF64 -> #f64Reg(hr),
+          #unboxedAtom -> #atomReg(hr),
+          _ -> #i64Reg(hr),
+        };
+        hp' = hp.push(sv);
+        jargs' = jargs.push(r_in);
+      },
+    };
+  };
+  f3 = ir_switch_to_block(ir_emit0(pr.cur, "jump", #i64, pr.jargs, hdr, "theta_enter"), hdr);
+  (f3, hdr, exit_blk, pr.hp)
+}
+
+/// Emits the `ElseHandle` atom-dispatch ladder over [arms] for body result [body_res].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [ctx_reg]: Runtime context register.
+/// - [body_res]: Guarded body output [SsaVal].
+/// - [arms]: Ordered [ElseArm] handlers.
+/// - [out_repr]: Target merged return representation.
+///
+/// ## Returns
+/// Pair `(updated_func, merge_ssa_val)`.
+emit_else_dispatch(f: IrFunc, ctx_reg: int, body_res: SsaVal, arms: [ElseArm], out_repr: ValRepr) -> (
+  IrFunc,
+  SsaVal,
+) {
+  pw = box_to_word_ir(f, body_res);
+  (f1, wp) = pw;
+  (bt, bp) = wp;
+  pa = ir_emit1(f1, "call", #i64, [ctx_reg, bt, bp], 0, "zed_jit_user_atom_id");
+  (f2, aid) = pa;
+  pm = ir_create_block(f2);
+  (f3, merge_blk) = pm;
+  f4 = loop i {
+    initial .cur = f3;
+    while i < arms.len;
+    arm = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+    pt = ir_iconst(cur, #i64, arm.atom.raw);
+    (fa, tr) = pt;
+    pe = ir_emit1(fa, "icmp", #i8, [aid, tr], 0, "eq");
+    (fb, hit) = pe;
+    bn = ir_create_block(fb);
+    (fc, next_blk) = bn;
+    fd = ir_emit0(fc, "brif", #i8, [hit], merge_blk, "else_arm");
+    cur' = ir_seal_block(ir_switch_to_block(fd, next_blk), next_blk);
+  }.cur;
+  f5 = ir_switch_to_block(ir_emit0(f4, "jump", #i64, [], merge_blk, ""), merge_blk);
+  f6 = ir_seal_block(f5, merge_blk);
+  unbox_from_word_ir(f6, bt, bp, out_repr)
+}
+
+/// Verifies `ssa_ctrl` helper references (`emit_theta_cond_branch`, `emit_par_bool_dispatch`).
+///
+/// ## Returns
+/// Always `true`.
+ssa_ctrl_helpers_wired() -> bool {
+  z = zir_module_new();
+  f0 = ir_func_new("ctrl_sm", IrSig(params: [#i64], returns: []));
+  b0 = ir_create_block(f0);
+  (f1, blk) = b0;
+  f2 = ir_switch_to_block(f1, blk);
+  f3 = emit_theta_cond_branch(f2, #boolReg(0), blk, blk, []);
+  p4 = emit_par_bool_dispatch(f3, 0, #and, true, [], 0, #unboxedBool, false);
+  (f4, _sv) = p4;
+  f5 = emit_else_unhandled_drops(f4, z, module_rc_plan_empty(), func_val_map_new(), 0, 0, 0, 0, -1, "dec");
+  ok_port = match share_lower_index_build(z, #none, false) {
+    #err(_) -> false,
+    #ok(sh) -> match emit_port_call(
+      f5,
+      z,
+      module_opt_plan_default(z, false),
+      sh,
+      atom_table_default(),
+      func_val_map_new(),
+      0,
+      0,
+      sym_id(0),
+      #read,
+      [],
+      [],
+    ) {
+      #ok(_) -> true,
+      #err(_) -> false,
+    },
+  };
+  ok_port && f5.blocks.len >= 1
+}

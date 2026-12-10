@@ -1,0 +1,201 @@
+//! Per-primitive proof optimization helpers (bounds elision, folding, trap elision, LVN).
+//!
+//! Mirrors: crates/zed-codegen/src/proof_opts.rs
+
+import codegen.proof_fold.{ConstScalar, IntBounds, NodeOptInfo, OptStats, check_arith_traps, try_fold_prim};
+
+import codegen.s2_core.abi.{ValRepr};
+
+import codegen.s2_core.bits.{int_str};
+
+import ds.id.{set_int};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Threading state across the single-pass region analyzer.
+struct OptPassState {
+  uses: [int],
+  known_consts: int ->? ConstScalar,
+  known_bounds: int ->? IntBounds,
+  known_arr_len: int ->? int,
+  node_opts: [NodeOptInfo],
+  stats: OptStats,
+}
+
+/// Decrements `uses[vid]` saturating at `0`.
+opt_dec_use(uses: [int], vid: ValueId) -> [int] {
+  c = uses[vid] else #outOfBounds -> 0;
+  set_int(uses, vid, if c > 0 then c - 1 else 0)
+}
+
+/// Increments `uses[vid]`.
+opt_inc_use(uses: [int], vid: ValueId) -> [int] {
+  c = uses[vid] else #outOfBounds -> 0;
+  set_int(uses, vid, c + 1)
+}
+
+/// Builds a canonical LVN lookup key for a 1- or 2-input primitive op.
+local lvn_key(op: PrimOp, ins: [ValueId]) -> Utf8String {
+  op_s = match op {
+    #add -> "add",
+    #sub -> "sub",
+    #mul -> "mul",
+    #div -> "div",
+    #mod -> "mod",
+    #neg -> "neg",
+    #abs -> "abs",
+    #eq -> "eq",
+    #ne -> "ne",
+    #lt -> "lt",
+    #le -> "le",
+    #gt -> "gt",
+    #ge -> "ge",
+    #and -> "and",
+    #or -> "or",
+    #not -> "not",
+    #xor -> "xor",
+    #bitAnd -> "band",
+    #bitOr -> "bor",
+    #bitXor -> "bxor",
+    #bitNot -> "bnot",
+    #shl -> "shl",
+    #shr -> "shr",
+    _ -> "other",
+  };
+  i0 = ins[0] else #outOfBounds -> -1;
+  if ins.len == 1 { op_s ++ ":" ++ int_str(i0) } else {
+    i1 = ins[1] else #outOfBounds -> -1;
+    op_s ++ ":" ++ int_str(i0) ++ ":" ++ int_str(i1)
+  }
+}
+
+/// Analyzes one `PrimOp` node: array-len tracking, bounds elision, folding, trap elision, LVN.
+analyze_prim_node(
+  val_reprs: [ValRepr],
+  forced_boxed: [bool],
+  op: PrimOp,
+  ins: [ValueId],
+  outs: [ValueId],
+  rc_free: bool,
+  lvn: Utf8String ->? ValueId,
+  info0: NodeOptInfo,
+  st: OptPassState,
+) -> (Utf8String ->? ValueId, NodeOptInfo, OptPassState) {
+  if outs.len == 0 { (lvn, info0, st) } else {
+    out = outs[0] else #outOfBounds -> -1;
+    is_arr_make = match op { #arrayMake -> true, _ -> false };
+    if is_arr_make { (lvn, info0, st with { known_arr_len = st.known_arr_len.set(out, ins.len) }) } else {
+      tainted = (forced_boxed[out] else #outOfBounds -> false)
+        || loop i {
+          initial .t = false;
+          while i < ins.len && !t;
+          if forced_boxed[ins[i] else #outOfBounds -> -1] else #outOfBounds -> false {
+            t' = true;
+          };
+        }.t;
+      if tainted { (lvn, info0, st) } else {
+        (info1, stats1) = check_array_bounds(
+          val_reprs,
+          op,
+          ins,
+          st.known_arr_len,
+          st.known_bounds,
+          info0,
+          st.stats,
+        );
+        st1 = st with { stats = stats1 };
+        if rc_free {
+          match try_fold_prim(op, ins, st1.known_consts) {
+            #some(folded) -> {
+              kc2 = st1.known_consts.set(out, folded);
+              kb2 = match folded {
+                #int(k) -> st1.known_bounds.set(out, IntBounds(lo: k, hi: k)),
+                _ -> st1.known_bounds,
+              };
+              u2 = loop i {
+                initial .us = st1.uses;
+                while i < ins.len;
+                us' = opt_dec_use(us, ins[i] else #outOfBounds -> -1);
+              }.us;
+              s2 = st1.stats with { const_folded = st1.stats.const_folded + 1 };
+              st2 = st1 with { uses = u2, known_consts = kc2, known_bounds = kb2, stats = s2 };
+              (lvn, info1 with { const_fold = #some(folded) }, st2)
+            },
+            #none -> finish_prim_traps_lvn(val_reprs, op, ins, out, rc_free, lvn, info1, st1),
+          }
+        } else { finish_prim_traps_lvn(val_reprs, op, ins, out, rc_free, lvn, info1, st1) }
+      }
+    }
+  }
+}
+
+/// Checks `#arrayGet` bounds-check elision from known array length and index domain.
+local check_array_bounds(
+  val_reprs: [ValRepr],
+  op: PrimOp,
+  ins: [ValueId],
+  arr_len: int ->? int,
+  bounds: int ->? IntBounds,
+  info: NodeOptInfo,
+  stats: OptStats,
+) -> (NodeOptInfo, OptStats) {
+  is_arr_get = match op { #arrayGet -> true, _ -> false };
+  if is_arr_get && ins.len == 2 {
+    arr = ins[0] else #outOfBounds -> -1;
+    idx = ins[1] else #outOfBounds -> -1;
+    idx_i64 = (val_reprs[idx] else #outOfBounds -> #boxedWord) == #unboxedI64;
+    if idx_i64 {
+      match arr_len.get(arr) {
+        #notFound -> (info, stats),
+        len -> match bounds.get(idx) {
+          #notFound -> (info, stats),
+          b -> if b.lo >= 0 && b.hi < len {
+            i2 = info with { elide_bounds = true };
+            s2 = stats with { elided_bounds_checks = stats.elided_bounds_checks + 1 };
+            (i2, s2)
+          } else { (info, stats) },
+        },
+      }
+    } else { (info, stats) }
+  } else { (info, stats) }
+}
+
+/// Runs arithmetic trap elision and local value numbering (LVN/CSE) on one primitive node.
+local finish_prim_traps_lvn(
+  val_reprs: [ValRepr],
+  op: PrimOp,
+  ins: [ValueId],
+  out: ValueId,
+  rc_free: bool,
+  lvn: Utf8String ->? ValueId,
+  info0: NodeOptInfo,
+  st0: OptPassState,
+) -> (Utf8String ->? ValueId, NodeOptInfo, OptPassState) {
+  (kb2, info1, stats1) = check_arith_traps(op, ins, out, st0.known_bounds, info0, st0.stats);
+  st1 = st0 with { known_bounds = kb2, stats = stats1 };
+  all_unboxed = loop i {
+    initial .ok = true;
+    while i < ins.len && ok;
+    if (val_reprs[ins[i] else #outOfBounds -> -1] else #outOfBounds -> #boxedWord) == #boxedWord {
+      ok' = false;
+    };
+  }.ok;
+  if rc_free && all_unboxed && (ins.len == 1 || ins.len == 2) {
+    key = lvn_key(op, ins);
+    match lvn.get(key) {
+      #notFound -> (lvn.set(key, out), info1, st1),
+      prev -> {
+        u1 = opt_inc_use(st1.uses, prev);
+        u2 = loop i {
+          initial .us = u1;
+          while i < ins.len;
+          us' = opt_dec_use(us, ins[i] else #outOfBounds -> -1);
+        }.us;
+        s2 = st1.stats with { lvn_eliminated = st1.stats.lvn_eliminated + 1 };
+        (lvn, info1 with { cse_alias = #some(prev) }, st1 with { uses = u2, stats = s2 })
+      },
+    }
+  } else { (lvn, info1, st1) }
+}

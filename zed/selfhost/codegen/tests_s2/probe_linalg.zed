@@ -1,0 +1,140 @@
+//! Pure-Zed differential probes exercising all 10 `codegen.linalg` modules.
+//!
+//! Reaches `linalg`, `desc_la`, `tiling`, `plan`, `reference`, `swizzle_ir`, `ir_*`, and `emit_la`.
+
+import codegen.linalg.{linalg_module_smoke};
+
+import codegen.linalg.desc_la.{
+  batched_mat_contiguous,
+  dense_mat_col_major,
+  dense_mat_row_major,
+  tile_config_default,
+  vec_desc_contiguous,
+};
+
+import codegen.linalg.emit_la.{
+  compile_linalg_kernel_jit,
+  dump_linalg_kernel_clif,
+  emit_linalg_bundle_object,
+  emit_linalg_kernel_object,
+};
+
+import codegen.linalg.plan.{
+  BufferSpan,
+  check_non_aliasing_output,
+  linalg_kernel_plan_new,
+  plan_swizzle_addr_eval,
+  plan_tiled_matmul,
+};
+
+import codegen.linalg.reference.{
+  eval_batched_gemm_f64_ref,
+  eval_dot_f64_ref,
+  eval_gemm_f64_ref,
+  eval_gemm_i64_ref,
+  eval_gemv_f64_ref,
+  eval_layout_gemm_f64_ref,
+  eval_outer_f64_ref,
+  eval_structured_matmul_f64_ref,
+  eval_structured_matvec_f64_ref,
+  layout_eval_idx,
+};
+
+import codegen.linalg.tiling.{
+  build_blocked_tiled_layout,
+  check_tile_and_stride_zero_alloc,
+  plan_layout_access,
+  validate_stride_step_eligible,
+  verify_tiled_layout_partition,
+};
+
+import codegen.s2_core.bits.{fill_f64s, str_contains};
+
+import zir.layout.core.{zir_layout_new, zir_layout_with_swizzle};
+
+import zir.layout.dim.{layout_dim_from_usize};
+
+import zir.layout.mode.{layout_mode_leaf};
+
+import zir.layout.swizzle.{layout_swizzle_from_spec, swizzle_spec_new};
+
+/// Probes dense `i64` and `f64` strided GEMM, GEMV, dot, outer, and structured matmul/matvec.
+probe_linalg_dense_and_structured() -> int {
+  a_d = dense_mat_row_major(2, 2, #i64);
+  b_d = dense_mat_col_major(2, 2, #i64);
+  c_d = dense_mat_row_major(2, 2, #i64);
+  ri = match eval_gemm_i64_ref(a_d, b_d, c_d, [1, 2, 3, 4], [5, 7, 6, 8], [0, 0, 0, 0]) {
+    #ok(out) -> (out[0] else #outOfBounds -> 0) + (out[3] else #outOfBounds -> 0),
+    #err(_) -> -1,
+  };
+  u_d = vec_desc_contiguous(3, #f64);
+  dot_ok = match eval_dot_f64_ref(u_d, u_d, [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]) {
+    #ok(v) -> if v == 32.0 then 1 else 0,
+    #err(_) -> 0,
+  };
+  af = dense_mat_row_major(2, 2, #f64);
+  diag_ok = match eval_structured_matmul_f64_ref(
+    #diagonal,
+    af,
+    af,
+    af,
+    [2.0, 99.0, 99.0, 3.0],
+    [1.0, 2.0, 3.0, 4.0],
+    fill_f64s(4, 0.0),
+  ) {
+    #ok(out) -> if (out[0] else #outOfBounds -> 0.0) == 2.0
+      && (out[3] else #outOfBounds -> 0.0) == 12.0 then 1 else 0,
+    #err(_) -> 0,
+  };
+  s_in = BufferSpan(base_addr: 100, byte_len: 32);
+  s_out = BufferSpan(base_addr: 116, byte_len: 16);
+  alias_rej = match check_non_aliasing_output([s_in], s_out) { #err(#outputAliasing(0)) -> 1, _ -> 0 };
+  ri + dot_ok + diag_ok + alias_rej
+}
+
+/// Probes non-affine GF(2) XOR swizzle rejection under `LinearStrideStep` vs `ExactAffineXor`.
+probe_linalg_swizzle_and_tiling() -> int {
+  m0 = layout_mode_leaf(layout_dim_from_usize(4), layout_dim_from_usize(4));
+  m1 = layout_mode_leaf(layout_dim_from_usize(4), layout_dim_from_usize(1));
+  base_lay = zir_layout_new(#tuple(#none, [m0, m1]));
+  sw_ok = match swizzle_spec_new(2, 0, 2, 4) {
+    #err(_) -> 0,
+    sp -> match layout_swizzle_from_spec(sp) {
+      #err(_) -> 0,
+      sw -> {
+        sw_lay = zir_layout_with_swizzle(base_lay, sw);
+        rej = match validate_stride_step_eligible(sw_lay) {
+          #err(#nonAffineSwizzleStrideStep(4)) -> 1,
+          _ -> 0,
+        };
+        acc_ok = match plan_layout_access(sw_lay, #exactAffineXor) {
+          #err(_) -> 0,
+          #ok(lp) -> {
+            idx11 = layout_eval_idx(lp, 1, 1);
+            if idx11 == bitXor(5, 1) then 1 else 0
+          },
+        };
+        clif_ok = match plan_swizzle_addr_eval("swz_eval", sw_lay, #exactAffineXor) {
+          #err(_) -> 0,
+          #ok(p) -> match dump_linalg_kernel_clif(p) {
+            #ok(txt) -> if str_contains(txt, "bxor") then 1 else 0,
+            #err(_) -> 0,
+          },
+        };
+        rej + acc_ok + clif_ok
+      },
+    },
+  };
+  sm = match linalg_module_smoke() { #ok(s) -> if s.byte_len > 0 then 1 else 0, #err(_) -> 0 };
+  chk = match check_tile_and_stride_zero_alloc(
+    dense_mat_row_major(4, 4, #f64),
+    dense_mat_row_major(4, 4, #f64),
+    dense_mat_row_major(4, 4, #f64),
+    tile_config_default(),
+    true,
+  ) {
+    #ok -> 0,
+    #err(_) -> 0,
+  };
+  sw_ok + sm + chk
+}

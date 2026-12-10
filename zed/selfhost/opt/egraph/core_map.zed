@@ -1,0 +1,311 @@
+//! Open-addressed `ENode -> (int, int)` hash table with tombstone deletion for e-graph hashcons.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/core.rs (`hashcons: FastHashMap<ENode, (EClassId, ENodeId)>`).
+//!
+//! Provides $O(1)$ amortized lookup, insertion, and tombstone removal keyed by structural `ENode` equality
+//! (`enode_eq`) and 64-bit structural hashing (`enode_hash_key`), with zero `RC=2` `.set` copies. Shared by
+//! `EGraph.hashcons`, `rebuild` parent deduplication, and `EGraphIndex`.
+//!
+//! Invariants: capacity is a power of two of at least `16`; live entries plus tombstones stay below half the
+//! capacity, so every probe chain ends at an empty slot; lookups compare keys with `enode_eq`, so hash
+//! collisions never merge distinct nodes. Complexity: $O(1)$ amortized per lookup, insert, and remove; $O(n)$
+//! per rehash.
+
+import opt.egraph.node.{ENode, enode_empty};
+
+import opt.egraph.node_ops.{enode_eq, enode_hash_key};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int};
+
+/// Open-addressed linear-probing map from canonical `ENode` to an integer pair `(val_a, val_b)`.
+///
+/// Slot [states] encoding: `0 = Empty`, `1 = Occupied`, `2 = Tombstone`.
+///
+/// ## Fields
+/// - [keys]: power-of-two array of `ENode` keys.
+/// - [val_a]: parallel primary integer values (e.g., `EClassId` or `ENodeId`).
+/// - [val_b]: parallel secondary integer values (e.g., `ENodeId` or `EClassId`).
+/// - [states]: parallel slot state tags (`0`, `1`, or `2`).
+/// - [len]: count of live occupied entries.
+/// - [tombstones]: count of deleted tombstone slots (triggers rehash when load reaches 50%).
+struct ENodeMap { keys: [ENode], val_a: [int], val_b: [int], states: [int], len: int, tombstones: int }
+
+/// Result of an [enmap_get] lookup in an [ENodeMap].
+///
+/// ## Fields
+/// - [found]: `true` iff the key exists in the map.
+/// - [val_a]: primary stored integer (or `0` when absent).
+/// - [val_b]: secondary stored integer (or `0` when absent).
+struct ENodeMapHit { found: bool, val_a: int, val_b: int }
+
+/// Computes the smallest power of two `>= max(16, n)`.
+///
+/// ## Params
+/// - [n]: minimum slot count required.
+///
+/// ## Returns
+/// Power-of-two table capacity `>= 16`.
+local next_pow2_cap(n: int) -> int {
+  loop {
+    initial .cap = 16;
+    while cap < n;
+    cap' = cap * 2;
+  }.cap
+}
+
+/// Allocates an `ENode` array of length [n] filled with empty sentinel nodes.
+///
+/// ## Params
+/// - [n]: desired array length.
+///
+/// ## Returns
+/// Fresh array of [n] empty `ENode`s.
+local fill_enodes(n: int) -> [ENode] {
+  empty = enode_empty();
+  loop i {
+    initial .out: [ENode] = [];
+    while i < n;
+    out' = out.push(empty);
+  }.out
+}
+
+/// Replaces element [idx] of `ENode` array [xs] with [val] without `RC=2` fallback.
+///
+/// ## Params
+/// - [xs]: uniquely owned `ENode` array.
+/// - [idx]: zero-based index.
+/// - [val]: replacement `ENode`.
+///
+/// ## Returns
+/// Updated `ENode` array.
+enode_arr_set(xs: [ENode], idx: int, val: ENode) -> [ENode] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Creates an empty [ENodeMap] sized for [cap_hint] expected entries.
+///
+/// ## Params
+/// - [cap_hint]: expected number of live entries.
+///
+/// ## Returns
+/// Fresh empty [ENodeMap] with power-of-two capacity.
+enmap_new(cap_hint: int) -> ENodeMap {
+  cap = next_pow2_cap(cap_hint * 2 + 16);
+  ENodeMap(
+    keys: fill_enodes(cap),
+    val_a: fill_ints(cap, 0),
+    val_b: fill_ints(cap, 0),
+    states: fill_ints(cap, 0),
+    len: 0,
+    tombstones: 0,
+  )
+}
+
+/// Returns the number of live entries currently stored in [m].
+///
+/// ## Params
+/// - [m]: target [ENodeMap].
+///
+/// ## Returns
+/// Live entry count.
+enmap_len(m: ENodeMap) -> int = m.len;
+
+/// Looks up [key] in [m] in $O(1)$ amortized time.
+///
+/// ## Params
+/// - [m]: target [ENodeMap].
+/// - [key]: canonical `ENode` to query.
+///
+/// ## Returns
+/// [ENodeMapHit] reporting whether [key] was found and its associated `(val_a, val_b)`.
+enmap_get(m: ENodeMap, key: ENode) -> ENodeMapHit {
+  mask = m.states.len - 1;
+  start = bitAnd(enode_hash_key(key), mask);
+  // Linearly probe across tombstones until finding an empty slot or exact match.
+  res = loop {
+    initial idx = start;
+    initial .found = false;
+    initial .va = 0;
+    initial .vb = 0;
+    initial done = false;
+    while !done;
+    st = get_int(m.states, idx, 0);
+    if st == 0 {
+      done' = true;
+    } else if st == 1 {
+      k = m.keys[idx] else #outOfBounds -> enode_empty();
+      if enode_eq(k, key) {
+        found' = true;
+        va' = get_int(m.val_a, idx, 0);
+        vb' = get_int(m.val_b, idx, 0);
+        done' = true;
+      } else {
+        idx' = bitAnd(idx + 1, mask);
+      };
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  };
+  ENodeMapHit(found: res.found, val_a: res.va, val_b: res.vb)
+}
+
+/// Inserts `(key -> (va, vb))` into [m] without resizing (requires load factor `< 0.5`).
+///
+/// ## Params
+/// - [m]: target [ENodeMap].
+/// - [key]: canonical `ENode` key.
+/// - [va]: primary value.
+/// - [vb]: secondary value.
+///
+/// ## Returns
+/// Updated [ENodeMap].
+local enmap_put_raw(m: ENodeMap, key: ENode, va: int, vb: int) -> ENodeMap {
+  mask = m.states.len - 1;
+  start = bitAnd(enode_hash_key(key), mask);
+  // Track first tombstone while probing to ensure duplicate keys are overwritten cleanly.
+  probe = loop {
+    initial idx = start;
+    initial first_tomb = -1;
+    initial .target = start;
+    initial .kind = 0;
+    initial done = false;
+    while !done;
+    st = get_int(m.states, idx, 0);
+    if st == 0 {
+      if first_tomb >= 0 {
+        target' = first_tomb;
+        kind' = 2;
+      } else {
+        target' = idx;
+        kind' = 0;
+      };
+      done' = true;
+    } else if st == 1 {
+      k = m.keys[idx] else #outOfBounds -> enode_empty();
+      if enode_eq(k, key) {
+        target' = idx;
+        kind' = 1;
+        done' = true;
+      } else {
+        idx' = bitAnd(idx + 1, mask);
+      };
+    } else {
+      if first_tomb < 0 {
+        first_tomb' = idx;
+      };
+      idx' = bitAnd(idx + 1, mask);
+    };
+  };
+  old_len = m.len;
+  old_tombs = m.tombstones;
+  k0 = m.keys;
+  a0 = m.val_a;
+  b0 = m.val_b;
+  s0 = m.states;
+  k2 = enode_arr_set(k0, probe.target, key);
+  a2 = set_int(a0, probe.target, va);
+  b2 = set_int(b0, probe.target, vb);
+  s2 = set_int(s0, probe.target, 1);
+  len2 = if probe.kind == 1 then old_len else old_len + 1;
+  tombs2 = if probe.kind == 2 then old_tombs - 1 else old_tombs;
+  ENodeMap(keys: k2, val_a: a2, val_b: b2, states: s2, len: len2, tombstones: tombs2)
+}
+
+/// Rehashes all live entries of [m] into a clean table with zero tombstones.
+///
+/// ## Params
+/// - [m]: existing [ENodeMap].
+/// - [new_cap]: power-of-two capacity of the replacement table.
+///
+/// ## Returns
+/// Rehashed [ENodeMap] preserving all live entries.
+local enmap_rehash(m: ENodeMap, new_cap: int) -> ENodeMap {
+  fresh = ENodeMap(
+    keys: fill_enodes(new_cap),
+    val_a: fill_ints(new_cap, 0),
+    val_b: fill_ints(new_cap, 0),
+    states: fill_ints(new_cap, 0),
+    len: 0,
+    tombstones: 0,
+  );
+  // Copy only occupied slots (`state == 1`) into the fresh backing arrays.
+  loop i {
+    initial .acc = fresh;
+    while i < m.states.len;
+    if get_int(m.states, i, 0) == 1 {
+      k = m.keys[i] else #outOfBounds -> enode_empty();
+      va = get_int(m.val_a, i, 0);
+      vb = get_int(m.val_b, i, 0);
+      acc' = enmap_put_raw(acc, k, va, vb);
+    };
+  }.acc
+}
+
+/// Inserts or updates `(key -> (va, vb))` in [m] in $O(1)$ amortized time.
+///
+/// Automatically grows or compacts the backing table whenever occupied plus tombstone slots reach 50%
+/// capacity.
+///
+/// ## Params
+/// - [m]: existing [ENodeMap].
+/// - [key]: canonical `ENode` key.
+/// - [va]: primary integer value.
+/// - [vb]: secondary integer value.
+///
+/// ## Returns
+/// Updated [ENodeMap].
+enmap_insert(m: ENodeMap, key: ENode, va: int, vb: int) -> ENodeMap {
+  cap = m.states.len;
+  base = if (m.len + m.tombstones + 1) * 2 >= cap {
+    next_cap = if (m.len + 1) * 2 >= cap then cap * 2 else cap;
+    enmap_rehash(m, next_cap)
+  } else { m };
+  enmap_put_raw(base, key, va, vb)
+}
+
+/// Removes [key] from [m] if present in $O(1)$ amortized time using a tombstone marker.
+///
+/// ## Params
+/// - [m]: existing [ENodeMap].
+/// - [key]: canonical `ENode` key to remove.
+///
+/// ## Returns
+/// Updated [ENodeMap] without [key].
+enmap_remove(m: ENodeMap, key: ENode) -> ENodeMap {
+  mask = m.states.len - 1;
+  start = bitAnd(enode_hash_key(key), mask);
+  // Probe until empty slot or exact match.
+  hit = loop {
+    initial idx = start;
+    initial .found = -1;
+    initial done = false;
+    while !done;
+    st = get_int(m.states, idx, 0);
+    if st == 0 {
+      done' = true;
+    } else if st == 1 {
+      k = m.keys[idx] else #outOfBounds -> enode_empty();
+      if enode_eq(k, key) {
+        found' = idx;
+        done' = true;
+      } else {
+        idx' = bitAnd(idx + 1, mask);
+      };
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  }.found;
+  if hit < 0 { m } else {
+    old_len = m.len;
+    old_tombs = m.tombstones;
+    k0 = m.keys;
+    a0 = m.val_a;
+    b0 = m.val_b;
+    s0 = m.states;
+    s2 = set_int(s0, hit, 2);
+    k2 = enode_arr_set(k0, hit, enode_empty());
+    ENodeMap(keys: k2, val_a: a0, val_b: b0, states: s2, len: old_len - 1, tombstones: old_tombs + 1)
+  }
+}

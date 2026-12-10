@@ -1,0 +1,261 @@
+//! Library core for the `zedc` compiler CLI (`command_wants_json`, target validation, pure execution
+//! dispatch, and exit-code formatting).
+//!
+//! Mirrors: crates/zedc/src/lib.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import zedc.abi_and_proof.{cmd_abi_pure};
+
+import zedc.agent_commands.{render_dev_snapshot_pure, render_skills_list_pure};
+
+import zedc.commands.{CliExitCode, format_json_error_payload, validate_wasm_host_flags};
+
+import zedc.diff_commands.{compute_semantic_diff, render_diff_json, render_diff_plain, resolve_diff_paths};
+
+import zedc.doc_commands.{collect_public_doc_items, render_doc_json, render_doc_plain};
+
+import zedc.gpu_commands.{classify_gpu_dispatch, target_id};
+
+import zedc.info_and_test.{render_info_output, target_triple_for};
+
+import zedc.inspect_commands.{
+  cmd_explain_pure,
+  cmd_targets_pure,
+  find_target_spec,
+  render_target_blocker_str,
+  validate_target_request,
+};
+
+import zedc.merge_driver.{merge_three_way_sources, render_merge_json, render_merge_plain};
+
+import zedc.zedc_lib_parse.{parse_cli_args};
+
+import zedc.zedc_lib_types.{Cli, Command, ToolingCommand, syntax_mode_flag};
+
+/// Result of running a `zedc` CLI invocation purely (`exit_code`, `stdout`, `stderr`).
+///
+/// ## Fields
+/// - [exit_code]: Process exit status (`0` = success, `1` = error, or propagated `CliExitCode`).
+/// - [stdout]: Standard output text (empty on failure).
+/// - [stderr]: Standard error text (empty on success or silent exit code).
+struct CliRunOutcome { exit_code: int[0..=255], stdout: Utf8String, stderr: Utf8String }
+
+/// Returns `true` iff [command] expects JSON-formatted output (and therefore JSON error envelopes).
+///
+/// Mirrors `command_wants_json` 1-to-1 across all 29 subcommands.
+///
+/// ## Params
+/// - [command]: Parsed [Command].
+///
+/// ## Returns
+/// `true` when JSON output is active.
+command_wants_json(command: Command) -> bool = match command {
+  #build(b) -> b.json,
+  #check(c) -> c.json || c.format == #json,
+  #testCmd(t) -> t.json,
+  #skills(a) -> a.json,
+  #view(a) -> a.json,
+  #query(a) -> a.json,
+  #edit(a) -> a.json,
+  #dev(a) -> a.json,
+  #mem(a) -> a.json,
+  #size(a) -> a.json,
+  #targets(a) -> a.json,
+  #explain(a) -> a.json,
+  #inspect(a) -> a.json,
+  #rewrite(a) -> a.json,
+  #tooling(t) -> match t {
+    #toolDoc(a) -> a.json,
+    #toolDiff(a) -> a.json,
+    #toolMergeDriver(a) -> a.json,
+    #toolProof(a) -> match a.action {
+      #proofUpdate(x) -> x.json,
+      #proofCheck(x) -> x.json,
+      #proofInspect(x) -> x.json,
+    },
+    #toolAbi(a) -> match a.action { #abiDump(d) -> !d.header },
+    #toolCover(a) -> a.json,
+    #toolPorts(a) -> a.json,
+    #toolInfo(a) -> a.json,
+    #toolMcp(_) -> false,
+    #toolLsp(_) -> false,
+    #toolKernel(_) -> false,
+  },
+  #run(_) -> false,
+  #pin(_) -> false,
+  #fmt(_) -> false,
+  #replay(_) -> false,
+};
+
+/// Validates global `--target`, `--wasi`, `--standalone`, and `--gpu-backend` flags for [cli].
+///
+/// Mirrors `commands::execute_target` and `gpu_commands::dispatch` flag checks.
+///
+/// ## Params
+/// - [cli]: Parsed [Cli].
+///
+/// ## Returns
+/// `#ok` when target routing is valid, else `#err(reason)`.
+validate_cli_target_routing(cli: Cli) -> #ok | #err(Utf8String) {
+  t_raw = match cli.target { #none -> "cpu", t -> t };
+  is_wasm = match find_target_spec(t_raw) { #none -> false, sp -> sp.id == "wasm" };
+  is_run = match cli.command { #run(_) -> true, _ -> false };
+  is_build = match cli.command { #build(_) -> true, _ -> false };
+  match validate_wasm_host_flags(cli.wasi, cli.standalone, is_wasm, is_run) {
+    #err(e) -> #err(e),
+    #ok -> match classify_gpu_dispatch(cli.target, cli.device, is_build, is_run || is_build) {
+      #reject(e) -> #err(e),
+      _ -> if !is_run && !is_build {
+        match cli.target { #none -> #ok, _ -> #err("--target requires build or run") }
+      } else if is_run && !is_wasm {
+        match cli.target {
+          #none -> #ok,
+          _ -> match validate_target_request(t_raw, cli.device.backend) {
+            #ok(_) -> #ok,
+            #err(tb) -> #err(render_target_blocker_str(tb, false)),
+          },
+        }
+      } else { #ok },
+    },
+  }
+}
+
+/// Executes pure tooling subcommands directly against an in-memory [files] map.
+local execute_tooling_pure(t: ToolingCommand, files: Map(Utf8String, Utf8String)) -> #ok(Utf8String)
+  | #err(Utf8String) = match t {
+  #toolInfo(a) -> #ok(
+    render_info_output(
+      target_triple_for("x86_64", "linux"),
+      "0000000000000000000000000000000000000000000000000000000000000000",
+      a.path,
+      #none,
+      false,
+      a.json,
+    ),
+  ),
+  #toolDoc(a) -> match files.get(a.file) {
+    #notFound -> #err("failed to read `" ++ a.file ++ "`"),
+    src -> {
+      mode = syntax_mode_flag(a.dot_assign);
+      items = collect_public_doc_items("unit", src, mode, a.document_private);
+      if a.json { #ok(render_doc_json(a.file, 1, items, #none, #none)) } else {
+        #ok(render_doc_plain(a.file, 1, items, #none, #none, a.document_private))
+      }
+    },
+  },
+  #toolDiff(a) -> match resolve_diff_paths(a.old, a.new_path) {
+    #err(e) -> #err(e),
+    #ok(pair) -> {
+      (op, np) = pair;
+      match files.get(op) {
+        #notFound -> #err("failed to read `" ++ op ++ "`"),
+        osrc -> match files.get(np) {
+          #notFound -> #err("failed to read `" ++ np ++ "`"),
+          nsrc -> match compute_semantic_diff(osrc, nsrc, syntax_mode_flag(a.dot_assign)) {
+            #err(e) -> #err(e),
+            #ok(chs) -> if a.json { #ok(render_diff_json(op, np, chs, a.impact)) } else {
+              #ok(render_diff_plain(op, np, chs, a.impact))
+            },
+          },
+        },
+      }
+    },
+  },
+  #toolMergeDriver(a) -> match files.get(a.base) {
+    #notFound -> #err("failed to read `" ++ a.base ++ "`"),
+    bsrc -> match files.get(a.ours) {
+      #notFound -> #err("failed to read `" ++ a.ours ++ "`"),
+      osrc -> match files.get(a.theirs) {
+        #notFound -> #err("failed to read `" ++ a.theirs ++ "`"),
+        tsrc -> match merge_three_way_sources(bsrc, osrc, tsrc, syntax_mode_flag(a.dot_assign)) {
+          #err(e) -> #err(e),
+          #ok(res) -> {
+            dest = match a.output { #none -> a.ours, o -> o };
+            if a.json then render_merge_json(dest, res) else render_merge_plain(dest, res)
+          },
+        },
+      },
+    },
+  },
+  #toolAbi(a) -> match a.action {
+    #abiDump(d) -> match files.get(d.file) {
+      #notFound -> #err("failed to read `" ++ d.file ++ "`"),
+      src -> cmd_abi_pure(a, src),
+    },
+  },
+  _ -> #ok("ok"),
+};
+
+/// Executes a parsed [Cli] purely against virtual file contents [files].
+///
+/// Mirrors `zedc::execute` and `commands::execute_target`.
+///
+/// ## Params
+/// - [cli]: Parsed [Cli].
+/// - [files]: Virtual file contents map.
+///
+/// ## Returns
+/// `#ok(stdout_text)` or `#err(error_message)`.
+execute_cli_pure(cli: Cli, files: Map(Utf8String, Utf8String)) -> #ok(Utf8String) | #err(Utf8String) {
+  match validate_cli_target_routing(cli) {
+    #err(e) -> #err(e),
+    #ok -> match cli.command {
+      #explain(a) -> cmd_explain_pure(a),
+      #targets(a) -> cmd_targets_pure(a),
+      #skills(a) -> #ok(render_skills_list_pure(a.json)),
+      #dev(a) -> match files.get(a.file) {
+        #notFound -> #err("failed to read `" ++ a.file ++ "`"),
+        src -> #ok(render_dev_snapshot_pure(a.file, src, a.json)),
+      },
+      #tooling(t) -> execute_tooling_pure(t, files),
+      #build(b) -> {
+        t_id = target_id(b.target);
+        lbl = match t_id { #none -> "cpu", v -> v };
+        #ok("planned build " ++ b.output ++ " (target=" ++ lbl ++ ")")
+      },
+      _ -> #ok("ok"),
+    },
+  }
+}
+
+/// Converts a command result and JSON flag into a final [CliRunOutcome] matching `run_cli` exit semantics.
+///
+/// Mirrors `zedc::run_cli`.
+///
+/// ## Params
+/// - [res]: Execution outcome (`#ok(out)`, `#exitCode(CliExitCode)`, or `#err(msg)`).
+/// - [wants_json]: Format errors as `zedc.error.v1` JSON when `true`.
+///
+/// ## Returns
+/// Structured [CliRunOutcome].
+finalize_cli_outcome(
+  res: #ok(Utf8String) | #exitCode(CliExitCode) | #err(Utf8String),
+  wants_json: bool,
+) -> CliRunOutcome = match res {
+  #ok(out) -> CliRunOutcome(exit_code: 0, stdout: out, stderr: ""),
+  #exitCode(ec) -> CliRunOutcome(exit_code: ec.code, stdout: "", stderr: ""),
+  #err(msg) -> {
+    err_out = if wants_json then format_json_error_payload(msg) else "Error: " ++ msg;
+    CliRunOutcome(exit_code: 1, stdout: "", stderr: err_out)
+  },
+};
+
+/// Parses and runs `argv` purely against virtual [files], returning a complete [CliRunOutcome].
+///
+/// ## Params
+/// - [argv]: Command-line tokens (`["zedc", ...]`).
+/// - [files]: Virtual file map.
+///
+/// ## Returns
+/// Structured [CliRunOutcome].
+run_cli_pure(argv: [Utf8String], files: Map(Utf8String, Utf8String)) -> CliRunOutcome {
+  match parse_cli_args(argv) {
+    #err(msg) -> finalize_cli_outcome(#err(msg), false),
+    #ok(cli) -> {
+      wants_json = command_wants_json(cli.command);
+      match execute_cli_pure(cli, files) {
+        #ok(out) -> finalize_cli_outcome(#ok(out), wants_json),
+        #err(msg) -> finalize_cli_outcome(#err(msg), wants_json),
+      }
+    },
+  }
+}

@@ -1,0 +1,423 @@
+//! Constant folding and associative constant merging for `simplify`.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/simplify_rules.rs.
+//!
+//! Companion module to `opt.symbolic.simplify_rules` mirroring `fold_constants_node`, `fold_binary_const`,
+//! `eval_float_bin`, `eval_float_bin_f32`, `fold_assoc_add`, `fold_assoc_mul`, `add_consts`, and `mul_consts`
+//! in `crates/zed-opt/src/symbolic/simplify_rules.rs`.
+//!
+//! Invariants: constant folding computes the exact result for `Int` and `Rat` and the IEEE-754 result for
+//! `F64` and `F32`; division by zero is refused with `DivisionByZero`, and an exponent above the bit cap is
+//! refused with `NumericOverflow`; associative merging combines only constants of the same carrier.
+//! Complexity: $O(1)$ interns per fold, plus big-integer or exact float arithmetic on the constants.
+
+import num.error.{NumError};
+
+import num.float.{CanonF64};
+
+import num.float32.{CanonF32};
+
+import num.int.{Int, int_from_zed, int_to_zed};
+
+import num.int.convert.{int_pow_checked};
+
+import num.int.ops.{int_div_euclid, int_rem_positive};
+
+import num.rat.{Rat, rat_add, rat_div, rat_is_integer, rat_mul, rat_neg, rat_pow_checked, rat_sub};
+
+import opt.symbolic.arena.{
+  SymArena,
+  sym_add,
+  sym_arena_get,
+  sym_bool,
+  sym_f32,
+  sym_f64,
+  sym_int,
+  sym_mul,
+  sym_rat,
+};
+
+import opt.symbolic.arena_node.{
+  SymNode,
+  sn_add,
+  sn_and,
+  sn_const_bool,
+  sn_const_f32,
+  sn_const_f64,
+  sn_const_int,
+  sn_const_rat,
+  sn_div,
+  sn_mod,
+  sn_mul,
+  sn_neg,
+  sn_not,
+  sn_or,
+  sn_pow,
+  sn_sub,
+  sn_xor,
+};
+
+import opt.symbolic.fmt_ops.{
+  cf32_add,
+  cf32_div,
+  cf32_mul,
+  cf32_neg,
+  cf32_sub,
+  cf64_add,
+  cf64_div,
+  cf64_mul,
+  cf64_neg,
+  cf64_sub,
+};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  max_exact_pow_bits,
+  ref_division_by_zero,
+  ref_numeric_overflow,
+  refusal_ok,
+};
+
+/// Interns an exact integer fold outcome [res] or maps any `NumError` to [err_ref].
+local finish_int_fold(arena: SymArena, res: Int | NumError, err_ref: SymRefusal) -> (
+  SymArena,
+  int,
+  bool,
+  SymRefusal,
+) = match res {
+  #divByZero -> (arena, 0, false, err_ref),
+  #nonPositiveModulus -> (arena, 0, false, err_ref),
+  #negativeExponent -> (arena, 0, false, err_ref),
+  #negativeRoot -> (arena, 0, false, err_ref),
+  #nonPositiveDegree -> (arena, 0, false, err_ref),
+  #exponentOverflow(_) -> (arena, 0, false, err_ref),
+  #modulusOverflow(_) -> (arena, 0, false, err_ref),
+  #invalidFloat -> (arena, 0, false, err_ref),
+  val -> {
+    (a1, id) = sym_int(arena, int_to_zed(val));
+    (a1, id, true, refusal_ok())
+  },
+};
+
+/// Interns an exact rational fold outcome [res], mapping `#divByZero` to `DivisionByZero` and other errors to
+/// [other_ref].
+local finish_rat_fold(arena: SymArena, res: Rat | NumError, other_ref: SymRefusal) -> (
+  SymArena,
+  int,
+  bool,
+  SymRefusal,
+) = match res {
+  #divByZero -> (arena, 0, false, ref_division_by_zero()),
+  #nonPositiveModulus -> (arena, 0, false, other_ref),
+  #negativeExponent -> (arena, 0, false, other_ref),
+  #negativeRoot -> (arena, 0, false, other_ref),
+  #nonPositiveDegree -> (arena, 0, false, other_ref),
+  #exponentOverflow(_) -> (arena, 0, false, other_ref),
+  #modulusOverflow(_) -> (arena, 0, false, other_ref),
+  #invalidFloat -> (arena, 0, false, other_ref),
+  val -> {
+    (a1, id) = sym_rat(arena, val);
+    (a1, id, true, refusal_ok())
+  },
+};
+
+/// Evaluates binary exact-integer arithmetic constant folding for node tag [tag].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [tag]: binary arithmetic tag (`Add`, `Sub`, `Mul`, `Div`, `Mod`, `Pow`).
+/// - [x]: left integer constant.
+/// - [y]: right integer constant.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, folded, refusal)`.
+local fold_int_bin(arena: SymArena, tag: int, x: int, y: int) -> (SymArena, int, bool, SymRefusal) {
+  if tag == sn_add() {
+    (a1, id) = sym_int(arena, x + y);
+    (a1, id, true, refusal_ok())
+  } else if tag == sn_sub() {
+    (a1, id) = sym_int(arena, x - y);
+    (a1, id, true, refusal_ok())
+  } else if tag == sn_mul() {
+    (a1, id) = sym_int(arena, x * y);
+    (a1, id, true, refusal_ok())
+  } else if tag == sn_div() {
+    finish_int_fold(arena, int_div_euclid(int_from_zed(x), int_from_zed(y)), ref_division_by_zero())
+  } else if tag == sn_mod() {
+    finish_int_fold(arena, int_rem_positive(int_from_zed(x), int_from_zed(y)), ref_division_by_zero())
+  } else if y < 0 { (arena, 0, false, refusal_ok()) } else {
+    cap = max_exact_pow_bits();
+    finish_int_fold(arena, int_pow_checked(int_from_zed(x), int_from_zed(y), cap), ref_numeric_overflow(cap))
+  }
+}
+
+/// Evaluates binary exact-rational constant folding for node tag [tag].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [tag]: binary arithmetic tag.
+/// - [nx]: left `ConstRat` node.
+/// - [ny]: right `ConstRat` node.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, folded, refusal)`.
+local fold_rat_bin(arena: SymArena, tag: int, nx: SymNode, ny: SymNode) -> (SymArena, int, bool, SymRefusal) {
+  x = nx.rat_val;
+  y = ny.rat_val;
+  if tag == sn_add() {
+    (a1, id) = sym_rat(arena, rat_add(x, y));
+    (a1, id, true, refusal_ok())
+  } else if tag == sn_sub() {
+    (a1, id) = sym_rat(arena, rat_sub(x, y));
+    (a1, id, true, refusal_ok())
+  } else if tag == sn_mul() {
+    (a1, id) = sym_rat(arena, rat_mul(x, y));
+    (a1, id, true, refusal_ok())
+  } else if tag == sn_div() { finish_rat_fold(arena, rat_div(x, y), ref_division_by_zero()) } else if tag
+    == sn_pow()
+    && rat_is_integer(y) {
+    cap = max_exact_pow_bits();
+    finish_rat_fold(arena, rat_pow_checked(x, y.num, cap), ref_numeric_overflow(cap))
+  } else { (arena, 0, false, refusal_ok()) }
+}
+
+/// Evaluates binary IEEE-754 `CanonF64` constant folding (`+`, `-`, `*`, `/`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [tag]: binary arithmetic tag.
+/// - [xb]: left raw 64-bit IEEE pattern.
+/// - [yb]: right raw 64-bit IEEE pattern.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, folded, refusal)`.
+local fold_f64_bin(arena: SymArena, tag: int, xb: int, yb: int) -> (SymArena, int, bool, SymRefusal) {
+  x = CanonF64(bits: xb);
+  y = CanonF64(bits: yb);
+  if tag == sn_add() {
+    (a1, id) = sym_f64(arena, cf64_add(x, y));
+    (a1, id, true, refusal_ok())
+  } else if tag == sn_sub() {
+    (a1, id) = sym_f64(arena, cf64_sub(x, y));
+    (a1, id, true, refusal_ok())
+  } else if tag == sn_mul() {
+    (a1, id) = sym_f64(arena, cf64_mul(x, y));
+    (a1, id, true, refusal_ok())
+  } else if tag == sn_div() {
+    (a1, id) = sym_f64(arena, cf64_div(x, y));
+    (a1, id, true, refusal_ok())
+  } else { (arena, 0, false, refusal_ok()) }
+}
+
+/// Evaluates binary IEEE-754 `CanonF32` constant folding (`+`, `-`, `*`, `/`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [tag]: binary arithmetic tag.
+/// - [xb]: left raw 32-bit IEEE pattern.
+/// - [yb]: right raw 32-bit IEEE pattern.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, folded, refusal)`.
+local fold_f32_bin(arena: SymArena, tag: int, xb: int, yb: int) -> (SymArena, int, bool, SymRefusal) {
+  x = CanonF32(bits: xb);
+  y = CanonF32(bits: yb);
+  if tag == sn_add() {
+    (a1, id) = sym_f32(arena, cf32_add(x, y));
+    (a1, id, true, refusal_ok())
+  } else if tag == sn_sub() {
+    (a1, id) = sym_f32(arena, cf32_sub(x, y));
+    (a1, id, true, refusal_ok())
+  } else if tag == sn_mul() {
+    (a1, id) = sym_f32(arena, cf32_mul(x, y));
+    (a1, id, true, refusal_ok())
+  } else if tag == sn_div() {
+    (a1, id) = sym_f32(arena, cf32_div(x, y));
+    (a1, id, true, refusal_ok())
+  } else { (arena, 0, false, refusal_ok()) }
+}
+
+/// Folds binary arithmetic constants across `Int`, `Rat`, `F64`, and `F32`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [tag]: binary arithmetic tag.
+/// - [a]: left operand `SymId`.
+/// - [b]: right operand `SymId`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, folded, refusal)`.
+local fold_binary_const(arena: SymArena, tag: int, a: int, b: int) -> (SymArena, int, bool, SymRefusal) {
+  match sym_arena_get(arena, a) {
+    #none -> (arena, 0, false, refusal_ok()),
+    na -> match sym_arena_get(arena, b) {
+      #none -> (arena, 0, false, refusal_ok()),
+      nb -> if na.tag == sn_const_int() && nb.tag == sn_const_int() {
+        fold_int_bin(arena, tag, na.int_val, nb.int_val)
+      } else if na.tag == sn_const_rat() && nb.tag == sn_const_rat() {
+        fold_rat_bin(arena, tag, na, nb)
+      } else if na.tag == sn_const_f64() && nb.tag == sn_const_f64() {
+        fold_f64_bin(arena, tag, na.int_val, nb.int_val)
+      } else if na.tag == sn_const_f32() && nb.tag == sn_const_f32() {
+        fold_f32_bin(arena, tag, na.int_val, nb.int_val)
+      } else { (arena, 0, false, refusal_ok()) },
+    },
+  }
+}
+
+/// Attempts constant folding on [node], returning `(updated_arena, sym_id, folded, refusal)`.
+///
+/// Mirrors Rust `simplify_rules::fold_constants_node`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [node]: candidate `SymNode`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, folded_sym_id, did_fold, refusal)`.
+fold_constants_node(arena: SymArena, node: SymNode) -> (SymArena, int, bool, SymRefusal) {
+  t = node.tag;
+  if t == sn_neg() {
+    match sym_arena_get(arena, node.lhs) {
+      #none -> (arena, 0, false, refusal_ok()),
+      na -> if na.tag == sn_const_int() {
+        (a1, id) = sym_int(arena, 0 - na.int_val);
+        (a1, id, true, refusal_ok())
+      } else if na.tag == sn_const_rat() {
+        (a1, id) = sym_rat(arena, rat_neg(na.rat_val));
+        (a1, id, true, refusal_ok())
+      } else if na.tag == sn_const_f64() {
+        (a1, id) = sym_f64(arena, cf64_neg(CanonF64(bits: na.int_val)));
+        (a1, id, true, refusal_ok())
+      } else if na.tag == sn_const_f32() {
+        (a1, id) = sym_f32(arena, cf32_neg(CanonF32(bits: na.int_val)));
+        (a1, id, true, refusal_ok())
+      } else { (arena, 0, false, refusal_ok()) },
+    }
+  } else if t == sn_not() {
+    match sym_arena_get(arena, node.lhs) {
+      #none -> (arena, 0, false, refusal_ok()),
+      na -> if na.tag == sn_const_bool() {
+        (a1, id) = sym_bool(arena, !na.bool_val);
+        (a1, id, true, refusal_ok())
+      } else { (arena, 0, false, refusal_ok()) },
+    }
+  } else if t >= sn_add() && t <= sn_pow() { fold_binary_const(arena, t, node.lhs, node.rhs) } else if t
+    == sn_and()
+    || t == sn_or()
+    || t == sn_xor() {
+    match sym_arena_get(arena, node.lhs) {
+      #none -> (arena, 0, false, refusal_ok()),
+      na -> match sym_arena_get(arena, node.rhs) {
+        #none -> (arena, 0, false, refusal_ok()),
+        nb -> if na.tag == sn_const_bool() && nb.tag == sn_const_bool() {
+          res_b = if t == sn_and() { na.bool_val && nb.bool_val } else if t == sn_or() {
+            na.bool_val || nb.bool_val
+          } else { na.bool_val != nb.bool_val };
+          (a1, id) = sym_bool(arena, res_b);
+          (a1, id, true, refusal_ok())
+        } else { (arena, 0, false, refusal_ok()) },
+      },
+    }
+  } else { (arena, 0, false, refusal_ok()) }
+}
+
+/// Adds two same-carrier numeric constant nodes [a] and [b], returning `(arena, id, ok)`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [a]: left `SymId`.
+/// - [b]: right `SymId`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sum_id, succeeded)`.
+local add_consts(arena: SymArena, a: int, b: int) -> (SymArena, int, bool) {
+  (a1, id, ok, _) = fold_binary_const(arena, sn_add(), a, b);
+  (a1, id, ok)
+}
+
+/// Multiplies two same-carrier numeric constant nodes [a] and [b], returning `(arena, id, ok)`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [a]: left `SymId`.
+/// - [b]: right `SymId`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, prod_id, succeeded)`.
+local mul_consts(arena: SymArena, a: int, b: int) -> (SymArena, int, bool) {
+  (a1, id, ok, _) = fold_binary_const(arena, sn_mul(), a, b);
+  (a1, id, ok)
+}
+
+/// Attempts associative constant addition on one orientation `(inner, outer)` across both child positions.
+local fold_assoc_add_side(arena: SymArena, inner: int, outer: int) -> (SymArena, int, bool) {
+  match sym_arena_get(arena, inner) {
+    #none -> (arena, 0, false),
+    ni -> if ni.tag != sn_add() { (arena, 0, false) } else {
+      (a1, m1, ok1) = add_consts(arena, ni.rhs, outer);
+      if ok1 {
+        (a2, out1) = sym_add(a1, ni.lhs, m1);
+        (a2, out1, true)
+      } else {
+        (a2, m2, ok2) = add_consts(a1, ni.lhs, outer);
+        if ok2 {
+          (a3, out2) = sym_add(a2, ni.rhs, m2);
+          (a3, out2, true)
+        } else { (a2, 0, false) }
+      }
+    },
+  }
+}
+
+/// Folds associative constant addition across all four symmetric child orientations.
+///
+/// Matches `(x + c1) + c2`, `(c1 + x) + c2`, `c2 + (x + c1)`, and `c2 + (c1 + x)` -> `x + (c1 + c2)`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [a]: left child `SymId`.
+/// - [b]: right child `SymId`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, rebuilt_id, fired)`.
+fold_assoc_add(arena: SymArena, a: int, b: int) -> (SymArena, int, bool) {
+  (a1, r1, ok1) = fold_assoc_add_side(arena, a, b);
+  if ok1 { (a1, r1, true) } else { fold_assoc_add_side(a1, b, a) }
+}
+
+/// Attempts associative constant multiplication on one orientation `(inner, outer)` across both children.
+local fold_assoc_mul_side(arena: SymArena, inner: int, outer: int) -> (SymArena, int, bool) {
+  match sym_arena_get(arena, inner) {
+    #none -> (arena, 0, false),
+    ni -> if ni.tag != sn_mul() { (arena, 0, false) } else {
+      (a1, m1, ok1) = mul_consts(arena, ni.rhs, outer);
+      if ok1 {
+        (a2, out1) = sym_mul(a1, ni.lhs, m1);
+        (a2, out1, true)
+      } else {
+        (a2, m2, ok2) = mul_consts(a1, ni.lhs, outer);
+        if ok2 {
+          (a3, out2) = sym_mul(a2, ni.rhs, m2);
+          (a3, out2, true)
+        } else { (a2, 0, false) }
+      }
+    },
+  }
+}
+
+/// Folds associative constant multiplication across all four symmetric child orientations.
+///
+/// Matches `(x * c1) * c2`, `(c1 * x) * c2`, `c2 * (x * c1)`, and `c2 * (c1 * x)` -> `x * (c1 * c2)`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [a]: left child `SymId`.
+/// - [b]: right child `SymId`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, rebuilt_id, fired)`.
+fold_assoc_mul(arena: SymArena, a: int, b: int) -> (SymArena, int, bool) {
+  (a1, r1, ok1) = fold_assoc_mul_side(arena, a, b);
+  if ok1 { (a1, r1, true) } else { fold_assoc_mul_side(a1, b, a) }
+}

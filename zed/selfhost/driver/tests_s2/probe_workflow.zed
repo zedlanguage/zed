@@ -1,0 +1,314 @@
+//! Pure-Zed differential and reachability probes for `pin_*`, `pipeline`, `port_replay*`, `replay_host`,
+//! `prelude*`, `proof_discharge*`, `remarks`, `rt_compile_jit*`, `skills`, and `test_runner` (18 modules).
+//!
+//! Pure compiler test probe (`PortCaps = []`) consumed by `r8_selfhost_port_driver_s2*.rs`.
+
+import diag.bag.{diag_bag_new};
+
+import driver.middle_end.{compile_config_default};
+
+import driver.pin_ops.{
+  UnitImportPinSite,
+  UnitPinMeta,
+  compute_package_bytes_digest,
+  splice_inline_hash_pins,
+  verify_workspace_pins_pure,
+};
+
+import driver.pin_workflow.{check_blocking_pin_errors, plan_pin_workspace};
+
+import driver.pipeline.{
+  CompiledUnitSummary,
+  build_config_new,
+  check_zero_leaks,
+  compile_config_uses_prelude,
+  run_config_default,
+  select_unit_zir_tier,
+};
+
+import driver.port_replay.{WaveBatch, classify_continue_tier, record_waves, replay_waves};
+
+import driver.port_replay.exec.{ReplayWaveStamp, mock_host_new};
+
+import driver.prelude.{
+  PreludeDeclItem,
+  embedded_prelude_exports,
+  embedded_prelude_hash,
+  prepare_source_with_prelude_items,
+};
+
+import driver.prelude_scan.{might_reference_embedded_prelude, rewrite_prelude_decl};
+
+import driver.proof_discharge.{
+  apply_diag_updates,
+  discharge_linear_witness,
+  has_unproved_obligation_error,
+  proof_discharge_report_default,
+  proof_discharge_smoke,
+};
+
+import driver.proof_discharge.callsites.{
+  admit_relational_callee,
+  instantiate_callsite_requires,
+  report_first_class_escape,
+};
+
+import driver.proof_discharge.linear_ast.{LinAstArena, lin_ast_alloc, lin_ast_arena_new};
+
+import driver.proof_discharge.solver.{
+  ParamIntDomain,
+  extract_contradiction_problem,
+  verify_linear_certificate,
+};
+
+import driver.remarks.{FuncCodegenInfo, remark_filter_parse, remarks_from_opt_stats, render_inspect_report};
+
+import driver.replay_host.{
+  port_recorder_new,
+  port_recorder_push,
+  port_replayer_finish,
+  port_replayer_new,
+  port_replayer_stdout,
+};
+
+import driver.rt_compile_jit.{
+  rt_jit_admit_surface_smoke,
+  rt_jit_compile_or_fetch,
+  rt_jit_engine_new,
+  rt_jit_resolve_call_args,
+};
+
+import driver.rt_compile_jit.invoke.{
+  classify_zir_family_type,
+  classify_zir_seq_type,
+  extract_module_param_types,
+  host_default_target,
+};
+
+import driver.rt_compile_jit.surface.{parse_and_admit_compile_expr};
+
+import driver.s2_core.types.{OptStats, port_caps_deny_all};
+
+import driver.skills.{extract_doc_fences, get_skill_topic, render_skill_slice, render_skills_list};
+
+import driver.test_runner.{
+  TestCaseOutcome,
+  TestDeclSpec,
+  TestRowSpec,
+  build_test_harness,
+  summarize_test_outcomes,
+};
+
+import hash.digest.{digest_zero};
+
+import hash.hasher.{hasher_hash_str};
+
+import resolve.pins.{pin_file_new};
+
+import resolve.pins_hash.{PackageByteEntry};
+
+import span.types.{BytePos, FileId, span_new, span_synthetic};
+
+import verify.cert.{LinearWitness};
+
+import verify.linear.{Combine, FarkasCert, LinearIneq, LinearProblem, LinearTerm};
+
+import zir.ir.{zir_module_new};
+
+/// Differential probe exercising `pin_ops`, `pin_workflow`, `pipeline`, `port_replay`, and `replay_host`.
+///
+/// ## Returns
+/// `1` when all checks succeed, `0` otherwise.
+probe_wf_pins_and_replay() -> int {
+  ent = PackageByteEntry(rel_path: "a.zed", kind: #byteEntryFile, content: [1]);
+  d_pkg = compute_package_bytes_digest([ent]);
+  src = "import geo.shapes;\nmain() -> int = 1;\n";
+  imp_sp = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 18));
+  imp = UnitImportPinSite(dotted: "geo.shapes", span: imp_sp, pin_literal: #none);
+  (spliced, cnt) = splice_inline_hash_pins(src, [imp], Map().set("geo.shapes", d_pkg), false);
+  u = UnitPinMeta(
+    dotted: "main",
+    file_id: FileId(raw: 0),
+    source: src,
+    imports: [imp],
+    export_address: d_pkg,
+    is_prelude: false,
+  );
+  (mms, _) = verify_workspace_pins_pure(#none, FileId(raw: 1), [u], Map(), false);
+  wp = plan_pin_workspace("/pkg/zed.pins", pin_file_new(), #none, [u], #none, Map(), [], false, false);
+  pin_ok = cnt == 1 && spliced.byte_len > src.byte_len && mms.len == 0 && wp.report.pins_file_changed;
+
+  w0 = WaveBatch(
+    stamp: ReplayWaveStamp(wave_epoch: 1, arrival_seq: 0),
+    input_digest: 11,
+    steps: [#wsStdout([65, 66]), #wsClock],
+  );
+  w1 = WaveBatch(
+    stamp: ReplayWaveStamp(wave_epoch: 2, arrival_seq: 0),
+    input_digest: 22,
+    steps: [#wsStdout([67])],
+  );
+  rep_ok = match record_waves(mock_host_new(100, 10, 7), [w0, w1]) {
+    #err(_) -> false,
+    #ok(t3) -> {
+      (_, log, _) = t3;
+      match replay_waves(log, [w0, w1], #rbmReplay, #none, #none) {
+        #err(_) -> false,
+        #ok(r) -> r.waves_replayed == 2 && r.live_waves_continued == 0,
+      }
+    },
+  };
+  caps = port_caps_deny_all() with { stdout = true };
+  rh_ok = match port_recorder_push(port_recorder_new(caps, 0), #reStdout([1, 2])) {
+    #err(_) -> false,
+    #ok(rec) -> {
+      v = port_replayer_finish(port_replayer_stdout(port_replayer_new(caps, rec.events), [1, 2]));
+      match v.error { #none -> v.events_consumed == 1, _ -> false }
+    },
+  };
+  unit_sum = CompiledUnitSummary(
+    file_id: FileId(raw: 0),
+    diagnostics: diag_bag_new(),
+    prelude_used: false,
+    has_pre_spec: true,
+    has_residual: true,
+    max_check_executions: 1,
+    middle_end: #none,
+  );
+  pipe_ok = match select_unit_zir_tier(unit_sum, true) { #ok(#residual) -> true, _ -> false }
+    && match check_zero_leaks(0) { #ok(0) -> true, _ -> false }
+    && match check_blocking_pin_errors([]) { #ok -> true, _ -> false }
+    && build_config_new("a.out").strip
+    && run_config_default().enable_proof_opts
+    && compile_config_uses_prelude(compile_config_default())
+    && match classify_continue_tier(1, 2, 3, 3) { #ctRecomputeDownstream -> true, _ -> false };
+  if pin_ok && rep_ok && rh_ok && pipe_ok then 1 else 0
+}
+
+/// Helper checking `remarks`, `rt_compile_jit*`, `skills`, and `test_runner`.
+local probe_wf_rt_skills_tests() -> bool {
+  stats = OptStats(
+    unboxed_scalars: 1,
+    elided_bounds_checks: 1,
+    reuse_sites: 2,
+    contified_lambdas: 0,
+    tail_calls_lowered: 1,
+  );
+  rem_ok = match remark_filter_parse("all") {
+    #err(_) -> false,
+    #ok(rf) -> remarks_from_opt_stats(span_synthetic(), "f", stats, #optSpeed, rf).len == 3,
+  }
+    && render_inspect_report(
+      [FuncCodegenInfo(name: "f", code_bytes: 32, clif: "function f()", vcode: #none, opt_stats: stats)],
+      #emitClif,
+      true,
+    ).byte_len
+      > 0;
+  hd = hasher_hash_str(#zir, "pre");
+  rd = hasher_hash_str(#zir, "res");
+  rt_ok = match rt_jit_compile_or_fetch(
+    rt_jit_engine_new(2),
+    hd,
+    rd,
+    #some(0),
+    [#siConst(5), #siDynamic],
+    [1],
+    host_default_target(),
+    #none,
+    false,
+  ) {
+    #err(_) -> false,
+    #ok(pair) -> {
+      (_, out) = pair;
+      match rt_jit_resolve_call_args(out, [#siConst(5), #siDynamic], [9]) {
+        #ok(args) -> args.len == 1,
+        #err(_) -> false,
+      }
+    },
+  }
+    && rt_jit_admit_surface_smoke("compile(f, 1)", Set().insert("f"))
+    && match parse_and_admit_compile_expr("compile(f, 1)", true, true, 1024, Set().insert("f")) {
+      #ok(_) -> true,
+      #err(_) -> false,
+    };
+  _ = (
+    classify_zir_seq_type(#array(#int), 1),
+    classify_zir_family_type(#set(#int)),
+    extract_module_param_types(zir_module_new()),
+  );
+  sk_ok = render_skills_list("0.1.0", digest_zero().to_hex, true).byte_len > 0
+    && match get_skill_topic("core", #none) {
+      #err(_) -> false,
+      #ok(sl) -> render_skill_slice(sl, "0.1.0", digest_zero().to_hex, false).byte_len > 0
+        && extract_doc_fences("core", sl.content).len == 1,
+    };
+  row = TestRowSpec(input_items: ["1"], expected_expr: "2");
+  (hsrc, planned) = build_test_harness(
+    "inc(x: int) -> int = x + 1;",
+    [TestDeclSpec(receiver_name: #none, name: "inc", param_count: 1, rows: [row])],
+    Set(),
+  );
+  out_c = TestCaseOutcome(name: "inc[0]", passed: true, actual: "2", expected: "2");
+  tr_ok = hsrc.byte_len > 20 && planned.len == 1 && summarize_test_outcomes([out_c]).passed == 1;
+  rem_ok && rt_ok && sk_ok && tr_ok
+}
+
+/// Differential probe exercising `prelude*`, `proof_discharge*`, `remarks`, `rt_compile_jit*`, `skills`, and
+/// `test_runner`.
+probe_wf_tooling_and_discharge() -> int {
+  item = PreludeDeclItem(
+    name: "abs_diff",
+    kind: #pdkValue,
+    is_local: false,
+    source: "abs_diff(a: int, b: int) = a;",
+  );
+  pre_ok = might_reference_embedded_prelude("main() = abs_diff(1, 2);")
+    && rewrite_prelude_decl("local foo(x) = x;", Set().insert("foo")) == "__zed_prel_foo(x) = x;"
+    && embedded_prelude_exports().len > 0
+    && embedded_prelude_hash(["core"]).to_hex.byte_len == 64
+    && prepare_source_with_prelude_items(
+      "main() = abs_diff(1, 2);",
+      true,
+      [item],
+      ["abs_diff"],
+      Set(),
+      Set(),
+    ).prelude_used;
+
+  (la0, v0) = lin_ast_alloc(lin_ast_arena_new(), #leVar(1));
+  (la1, c0) = lin_ast_alloc(la0, #leInt(0));
+  (la2, cmp0) = lin_ast_alloc(la1, #leBin(#laGe, v0, c0));
+  (la3, fls) = lin_ast_alloc(la2, #leBool(false));
+  p0 = ParamIntDomain(sym_id: 1, lo: #some(0), hi: #none);
+  prob = LinearProblem(
+    domains: [#intDom],
+    premises: [
+      LinearIneq(terms: [LinearTerm(var: 0, coeff: 1)], bound: 0),
+      LinearIneq(terms: [LinearTerm(var: 0, coeff: -1)], bound: -1),
+    ],
+    goal: #none,
+  );
+  comb = Combine(w1: 1, r1: 0, w2: 1, r2: 1, divisor: #none);
+  wit = LinearWitness(problem: prob, cert: FarkasCert(steps: [#premise(0), #premise(1), #combine(comb)]));
+  pd_ok = proof_discharge_smoke() == 1
+    && match extract_contradiction_problem(la3, [p0], [cmp0], fls) { #some(_) -> true, #none -> false }
+    && match verify_linear_certificate(wit, true) { #ok(#infeasible) -> true, _ -> false }
+    && !has_unproved_obligation_error(diag_bag_new());
+  (_, cleared_ok) = discharge_linear_witness(
+    "ob",
+    span_synthetic(),
+    digest_zero(),
+    wit,
+    true,
+    proof_discharge_report_default(),
+  );
+  _ = apply_diag_updates(diag_bag_new(), [span_synthetic()], Map());
+  cs_ok = match admit_relational_callee(la3, 1, "f", [p0], [(span_synthetic(), cmp0)], [3]) {
+    #none -> false,
+    #some(rc) -> {
+      _ = report_first_class_escape(rc, span_synthetic(), diag_bag_new());
+      match instantiate_callsite_requires(la3, rc, [c0]) { #some(_) -> true, #none -> false }
+    },
+  };
+  if pre_ok && pd_ok && cleared_ok && cs_ok && probe_wf_rt_skills_tests() then 1 else 0
+}

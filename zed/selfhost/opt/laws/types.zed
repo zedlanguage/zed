@@ -1,0 +1,277 @@
+//! Shared configuration, witness, statistics, schedule, and result types for the 28-law engine.
+//!
+//! Mirrors: crates/zed-opt/src/laws.rs (`design/03-01 §1.6`, `design/03-02 §2.6`, `design/05-03`) in pure
+//! `SyntaxMode::DotAssign` Zed, decoupled from group modules so `laws.zed` and `group_{a,b,c,d}*` import
+//! cleanly without cycles.
+//!
+//! ## Invariants
+//! - Law numbers are `1..=28` (`AlgebraLawId`); law `l` is enabled by bit `l - 1` of `enabled_mask`.
+//! - [law_schedule] returns each law once in the exact deterministic order of Rust `LAW_SCHEDULE`.
+//! - [LawStats] keeps 28 per-law counters indexed by `algebra_law_number(law_id) - 1`.
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{SymId};
+
+import opt.fold_plan.{Determinism};
+
+import verify.cert.{AlgebraLawId, OptLinearWitness, VerifyCert, algebra_law_number};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+/// Bitmask enabling all 28 algebraic laws (`(1 << 28) - 1 = 268435455`).
+///
+/// ## Returns
+/// Full 28-bit law enable mask.
+all_laws_mask() -> int = 268435455;
+
+/// Returns the deterministic 28-law fixpoint schedule matching `laws.rs::LAW_SCHEDULE`.
+///
+/// ## Returns
+/// Ordered 28-element array of `AlgebraLawId` values.
+law_schedule() -> [AlgebraLawId] = [
+  #identityReindex,
+  #rankPassBijection,
+  #famReindexFusion,
+  #reindexFusion,
+  #discardIdentityFusion,
+  #discardFamFusion,
+  #discardReindexCommutation,
+  #disjointUnionDistribution,
+  #emptySingletonFam,
+  #lookupThroughFam,
+  #lookupThroughGroup,
+  #joinEquivalence,
+  #predicatePushdown,
+  #orderPreservingReindex,
+  #orderReversalDualFold,
+  #emptyFold,
+  #singletonFold,
+  #foldDisjointUnion,
+  #mapReduceFusion,
+  #failureBubbling,
+  #elseRecovery,
+  #conditionalCommuting,
+  #fixUnfolding,
+  #fixFusion,
+  #genUnfoldingPeel,
+  #genKeyOnlySplit,
+  #portCommutationBarrier,
+  #deadPruning,
+];
+
+/// Optimization level governing the `--debug` location-preservation filter (`design/05-03 §8`).
+///
+/// ## Variants
+/// - [#release]: Full release algebraic optimization (`OptLevel::Release`).
+/// - [#fast]: Debug / fast-compile mode suppressing multi-span merges and port reorders.
+type OptLevel = #release | #fast;
+
+/// Declared commutativity contract for a named port (`design/03-01 §1.6` Law 23).
+///
+/// ## Variants
+/// - [#none]: Operations on this port never commute (default).
+/// - [#all]: All independent operations on this port commute freely.
+/// - [#interchangeable]: Independent calls commute outside loops and are never CSEd.
+/// - [#distinctKeys]: Calls commute only when statically proved to touch distinct keys.
+/// - [#keypath]: Calls commute only when statically proved to touch disjoint keypaths.
+type PortCommutativity = #none | #all | #interchangeable | #distinctKeys | #keypath;
+
+/// Deterministic configuration for the 28-law algebraic rewrite engine.
+///
+/// ## Fields
+/// - [opt_level]: Optimization level ([OptLevel]).
+/// - [determinism]: Numerical `Determinism` policy (`#bitIdentical` by default).
+/// - [max_passes]: Maximum outer fixpoint rounds (`0` performs no rewrites).
+/// - [max_rewrites]: Global hard cap on total law applications.
+/// - [max_unfold_nodes]: Maximum `Theta` body node count eligible for Law 12 unfolding.
+/// - [enabled_mask]: 28-bit mask over laws `1..=28` (bit `n - 1` enables law `n`).
+/// - [port_commutativity]: Map from port `SymId.raw` to declared [PortCommutativity] policy.
+/// - [not_found_atom]: Optional interned `#notFound` symbol for Law 19 synthesis.
+/// - [preserve_debug_bindings]: Under `#fast`, retain dead nodes with non-empty spans.
+struct LawConfig {
+  opt_level: OptLevel,
+  determinism: Determinism,
+  max_passes: int,
+  max_rewrites: int,
+  max_unfold_nodes: int,
+  enabled_mask: int,
+  port_commutativity: Map(int, PortCommutativity),
+  not_found_atom: #none | #some(SymId),
+  preserve_debug_bindings: bool,
+}
+
+/// Returns the default `#release` [LawConfig] enabling all 28 laws.
+///
+/// ## Returns
+/// Default release [LawConfig].
+law_config_default() -> LawConfig {
+  empty_ports: Map(int, PortCommutativity) = Map();
+  LawConfig(
+    opt_level: #release,
+    determinism: #bitIdentical,
+    max_passes: 8,
+    max_rewrites: 16384,
+    max_unfold_nodes: 16,
+    enabled_mask: all_laws_mask(),
+    port_commutativity: empty_ports,
+    not_found_atom: #none,
+    preserve_debug_bindings: true,
+  )
+}
+
+/// Returns a configuration with all 28 laws enabled at `#release`.
+///
+/// ## Returns
+/// Release [LawConfig].
+law_config_release() -> LawConfig = law_config_default();
+
+/// Returns a `--debug` (`#fast`) configuration enforcing §8 location preservation.
+///
+/// ## Returns
+/// Debug-mode [LawConfig].
+law_config_debug() -> LawConfig = law_config_default() with { opt_level = #fast };
+
+/// Alias for [law_config_debug] matching Rust `LawConfig::debug_fast`.
+///
+/// ## Returns
+/// Debug-mode [LawConfig].
+law_config_debug_fast() -> LawConfig = law_config_debug();
+
+/// Returns `true` iff [law_id] is enabled in [cfg].
+///
+/// ## Params
+/// - [cfg]: Active [LawConfig].
+/// - [law_id]: Target `AlgebraLawId`.
+///
+/// ## Returns
+/// `true` when bit `algebra_law_number(law_id) - 1` of `cfg.enabled_mask` is set.
+law_config_is_enabled(cfg: LawConfig, law_id: AlgebraLawId) -> bool {
+  num = algebra_law_number(law_id);
+  if num < 1 || num > 28 { false } else { bitAnd(cfg.enabled_mask, shl(1, num - 1)) != 0 }
+}
+
+/// Returns a copy of [cfg] enabling only [law_id] for a single pass.
+///
+/// ## Params
+/// - [cfg]: Base [LawConfig].
+/// - [law_id]: Target `AlgebraLawId`.
+///
+/// ## Returns
+/// Single-law, single-pass [LawConfig].
+law_config_only_law(cfg: LawConfig, law_id: AlgebraLawId) -> LawConfig {
+  num = algebra_law_number(law_id);
+  mask = if num >= 1 && num <= 28 then shl(1, num - 1) else 0;
+  cfg with { enabled_mask = mask, max_passes = 1 }
+}
+
+/// Looks up the declared [PortCommutativity] policy for [port] in [cfg].
+///
+/// ## Params
+/// - [cfg]: Active [LawConfig].
+/// - [port]: Interned port `SymId`.
+///
+/// ## Returns
+/// Declared [PortCommutativity] policy, or `#none` if undeclared.
+law_config_port_policy(cfg: LawConfig, port: SymId) -> PortCommutativity = cfg.port_commutativity.get(
+  port.raw,
+)
+  else #notFound -> #none;
+
+/// Returns a copy of [cfg] with [port] bound to commutativity [policy].
+///
+/// ## Params
+/// - [cfg]: Base [LawConfig].
+/// - [port]: Interned port `SymId`.
+/// - [policy]: Declared [PortCommutativity] policy.
+///
+/// ## Returns
+/// Updated [LawConfig].
+law_config_with_port_policy(cfg: LawConfig, port: SymId, policy: PortCommutativity) -> LawConfig = cfg with {
+  port_commutativity = cfg.port_commutativity.set(port.raw, policy),
+};
+
+/// Machine-readable witness summary attached to a single law application.
+///
+/// ## Variants
+/// - [#substitute]: Direct value substitution `(node, replacement)`.
+/// - [#fuse]: Producer-consumer fusion `(outer, inner)`.
+/// - [#distribute]: Structural distribution or pushdown `(root, child)`.
+/// - [#prune]: Dead pure node elimination `(node)`.
+/// - [#controlRewrite]: Control-flow rewrite `(node, partner)`.
+/// - [#portCommute]: Verified port commutation swap `(first, second, policy)`.
+type LawWitnessDetail = #substitute(int, int)
+  | #fuse(int, int)
+  | #distribute(int, int)
+  | #prune(int)
+  | #controlRewrite(int, #none | #some(int))
+  | #portCommute(int, int, PortCommutativity);
+
+/// Detailed witness record emitted for each individual law application.
+///
+/// ## Fields
+/// - [law_id]: Catalog `AlgebraLawId` applied.
+/// - [detail]: Structural [LawWitnessDetail].
+/// - [linear]: Optional exact Farkas `OptLinearWitness` backing a side condition.
+struct LawWitness { law_id: AlgebraLawId, detail: LawWitnessDetail, linear: OptLinearWitness }
+
+/// Summary counters for an optimization run.
+///
+/// ## Fields
+/// - [passes_run]: Number of outer fixpoint rounds executed.
+/// - [rewrites_applied]: Total individual law applications performed.
+/// - [cert_steps]: Number of distinct `VerifyCert` steps recorded.
+/// - [budget_exhausted]: `true` iff `max_rewrites` terminated execution.
+/// - [per_law]: 28-element per-law fire count indexed by `algebra_law_number(law_id) - 1`.
+struct LawStats {
+  passes_run: int,
+  rewrites_applied: int,
+  cert_steps: int,
+  budget_exhausted: bool,
+  per_law: [int],
+}
+
+/// Returns a zero-initialized [LawStats] with 28 per-law counters.
+///
+/// ## Returns
+/// Empty [LawStats].
+law_stats_empty() -> LawStats = LawStats(
+  passes_run: 0,
+  rewrites_applied: 0,
+  cert_steps: 0,
+  budget_exhausted: false,
+  per_law: fill_ints(28, 0),
+);
+
+/// Alias for [law_stats_empty].
+///
+/// ## Returns
+/// Empty [LawStats].
+law_stats_default() -> LawStats = law_stats_empty();
+
+/// Increments the fire count for [law_id] by [delta] in [stats].
+///
+/// ## Params
+/// - [stats]: Current [LawStats].
+/// - [law_id]: Applied `AlgebraLawId`.
+/// - [delta]: Number of newly applied rewrites.
+///
+/// ## Returns
+/// Updated [LawStats].
+law_stats_bump(stats: LawStats, law_id: AlgebraLawId, delta: int) -> LawStats {
+  slot = algebra_law_number(law_id) - 1;
+  cur = get_int(stats.per_law, slot, 0);
+  next_pl = set_int(stats.per_law, slot, cur + delta);
+  stats with { rewrites_applied = stats.rewrites_applied + delta, per_law = next_pl }
+}
+
+/// Output of `optimize_laws` or `apply_law`.
+///
+/// ## Fields
+/// - [module]: Validated rewritten `ZirModule`.
+/// - [cert]: Self-contained contiguous BLAKE3 `VerifyCert`.
+/// - [witnesses]: Ordered [LawWitness] records for downstream law replay.
+/// - [stats]: Execution [LawStats].
+struct LawPassResult { module: ZirModule, cert: VerifyCert, witnesses: [LawWitness], stats: LawStats }

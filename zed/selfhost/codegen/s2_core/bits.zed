@@ -1,0 +1,357 @@
+//! Pure-Zed bit manipulation, wrapping integer arithmetic, byte codecs, and `RC=1` array helpers.
+//!
+//! Shared boundary utilities for `zed/selfhost/codegen/` Shard 2 (`PortCaps = []`).
+
+import num.error.{int_dec_str};
+
+/// Returns `2^64 - 1`.
+u64_max() -> int = shl(1, 64) - 1;
+
+/// Returns `2^63 - 1` (`i64::MAX`).
+i64_max() -> int = 9223372036854775807;
+
+/// Returns `-2^63` (`i64::MIN`).
+i64_min() -> int = -9223372036854775808;
+
+/// Returns `2^32 - 1` (`u32::MAX`).
+u32_max() -> int = 4294967295;
+
+/// Returns `2^31 - 1` (`i32::MAX`).
+i32_max() -> int = 2147483647;
+
+/// Returns `-2^31` (`i32::MIN`).
+i32_min() -> int = -2147483648;
+
+/// Returns `32767` (`i16::MAX`).
+i16_max() -> int = 32767;
+
+/// Returns `-32768` (`i16::MIN`).
+i16_min() -> int = -32768;
+
+/// Masks [x] to unsigned 8 bits (`0..=255`).
+u8_wrap(x: int) -> int = bitAnd(x, 255);
+
+/// Masks [x] to unsigned 16 bits (`0..=65535`).
+u16_wrap(x: int) -> int = bitAnd(x, 65535);
+
+/// Masks [x] to unsigned 32 bits (`0..=u32::MAX`).
+u32_wrap(x: int) -> int = bitAnd(x, 4294967295);
+
+/// Masks [x] to unsigned 64 bits (`0..=u64::MAX`).
+u64_wrap(x: int) -> int = bitAnd(x, shl(1, 64) - 1);
+
+/// Wraps [x] to two's-complement signed `i8` (`-128..=127`).
+i8_wrap(x: int) -> int {
+  u = bitAnd(x, 255);
+  if u >= 128 then u - 256 else u
+}
+
+/// Wraps [x] to two's-complement signed `i16` (`-32768..=32767`).
+i16_wrap(x: int) -> int {
+  u = bitAnd(x, 65535);
+  if u >= 32768 then u - 65536 else u
+}
+
+/// Wraps [x] to two's-complement signed `i32` (`-2^31..=2^31 - 1`).
+i32_wrap(x: int) -> int {
+  u = bitAnd(x, 4294967295);
+  if u >= 2147483648 then u - 4294967296 else u
+}
+
+/// Wraps [x] to two's-complement signed `i64` (`-2^63..=2^63 - 1`).
+i64_wrap(x: int) -> int {
+  u = bitAnd(x, shl(1, 64) - 1);
+  if u >= shl(1, 63) then u - shl(1, 64) else u
+}
+
+/// Returns `true` iff [x] fits in signed 64-bit `i64`.
+fits_i64(x: int) -> bool = x >= -9223372036854775808 && x <= 9223372036854775807;
+
+/// Wrapping 64-bit signed addition.
+i64_wrapping_add(a: int, b: int) -> int = i64_wrap(a + b);
+
+/// Wrapping 64-bit signed subtraction.
+i64_wrapping_sub(a: int, b: int) -> int = i64_wrap(a - b);
+
+/// Wrapping 64-bit signed multiplication.
+i64_wrapping_mul(a: int, b: int) -> int = i64_wrap(a * b);
+
+/// Wrapping 64-bit Euclidean integer division (`b == 0` returns `0`).
+i64_wrapping_div_euclid(a: int, b: int) -> int {
+  if b == 0 { 0 } else if a == i64_min() && b == -1 { i64_min() } else {
+    q = a div b;
+    r = a - q * b;
+    if r < 0 then if b > 0 then i64_wrap(q - 1) else i64_wrap(q + 1) else i64_wrap(q)
+  }
+}
+
+/// Wrapping 64-bit Euclidean integer remainder for positive divisor `b > 0`.
+i64_wrapping_rem_euclid(a: int, b: int) -> int {
+  if b == 0 { 0 } else {
+    q = i64_wrapping_div_euclid(a, b);
+    i64_wrap(a - q * b)
+  }
+}
+
+/// Truncating signed 64-bit division toward zero matching Rust `/` on `i64`.
+i64_trunc_div(a: int, b: int) -> int {
+  if b == 0 { 0 } else if a == i64_min() && b == -1 { i64_min() } else {
+    neg = a < 0 != b < 0;
+    aa = if a < 0 then -a else a;
+    bb = if b < 0 then -b else b;
+    q = aa div bb else #divByZero -> 0;
+    if neg then i64_wrap(-q) else i64_wrap(q)
+  }
+}
+
+/// Wrapping 64-bit left shift (`shift` masked mod 64).
+i64_wrapping_shl(a: int, shift: int) -> int {
+  s = bitAnd(shift, 63);
+  i64_wrap(shl(u64_wrap(a), s))
+}
+
+/// Wrapping 64-bit arithmetic right shift (`shift` masked mod 64).
+i64_wrapping_shr(a: int, shift: int) -> int {
+  s = bitAnd(shift, 63);
+  x = i64_wrap(a);
+  if x >= 0 { shr(x, s) } else {
+    hi = shl(u64_max(), 64 - s);
+    i64_wrap(bitOr(shr(u64_wrap(x), s), hi))
+  }
+}
+
+/// Logical unsigned 64-bit right shift (`shift` in `0..=63`).
+u64_ushr(a: int, shift: int) -> int {
+  s = bitAnd(shift, 63);
+  shr(u64_wrap(a), s)
+}
+
+/// Counts set bits in byte [b] (`0..=255`).
+popcount_u8(b: int) -> int {
+  x = bitAnd(b, 255);
+  a = x - bitAnd(shr(x, 1), 85);
+  c = bitAnd(a, 51) + bitAnd(shr(a, 2), 51);
+  bitAnd(c + shr(c, 4), 15)
+}
+
+/// Counts set bits in unsigned 64-bit value [x].
+popcount_u64(x: int) -> int {
+  u = u64_wrap(x);
+  loop i {
+    initial .acc = 0;
+    while i < 8;
+    acc' = acc + popcount_u8(shr(u, i * 8));
+  }.acc
+}
+
+/// Appends 4 little-endian bytes of [v] onto [dst].
+push_u32_le(dst: [int], v: int) -> [int] {
+  u = u32_wrap(v);
+  dst
+    .push(bitAnd(u, 255))
+    .push(bitAnd(shr(u, 8), 255))
+    .push(bitAnd(shr(u, 16), 255))
+    .push(bitAnd(shr(u, 24), 255))
+}
+
+/// Appends 8 little-endian bytes of [v] onto [dst].
+push_u64_le(dst: [int], v: int) -> [int] {
+  u = u64_wrap(v);
+  loop i {
+    initial .out = dst;
+    while i < 8;
+    out' = out.push(bitAnd(shr(u, i * 8), 255));
+  }.out
+}
+
+/// Decodes an unsigned 32-bit little-endian integer at [off] in [bs].
+read_u32_le(bs: [int], off: int) -> int {
+  b0 = bitAnd(bs[off] else #outOfBounds -> 0, 255);
+  b1 = bitAnd(bs[off + 1] else #outOfBounds -> 0, 255);
+  b2 = bitAnd(bs[off + 2] else #outOfBounds -> 0, 255);
+  b3 = bitAnd(bs[off + 3] else #outOfBounds -> 0, 255);
+  bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+}
+
+/// Decodes an unsigned 64-bit little-endian integer at [off] in [bs].
+read_u64_le(bs: [int], off: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < 8;
+    b = bitAnd(bs[off + i] else #outOfBounds -> 0, 255);
+    acc' = bitOr(acc, shl(b, i * 8));
+  }.acc
+}
+
+/// `RC=1` in-place setter for `[f64]`.
+set_f64(xs: [f64], idx: int, val: f64) -> [f64] {
+  empty: [f64] = [];
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> empty } else { xs }
+}
+
+/// `RC=1` in-place setter for `[Utf8String]`.
+set_str(xs: [Utf8String], idx: int, val: Utf8String) -> [Utf8String] {
+  empty: [Utf8String] = [];
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> empty } else { xs }
+}
+
+/// Allocates a length-[n] `[f64]` filled with [val].
+fill_f64s(n: int, val: f64) -> [f64] {
+  loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    out' = out.push(val);
+  }.out
+}
+
+/// Returns `true` iff [hay] starts with byte prefix [pref].
+str_starts_with(hay: Utf8String, pref: Utf8String) -> bool {
+  if pref.byte_len > hay.byte_len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < pref.byte_len && ok;
+      a = hay.byte_at(i) else #outOfBounds -> -1;
+      b = pref.byte_at(i) else #outOfBounds -> -2;
+      if a != b {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Returns `true` iff [hay] contains substring [needle].
+str_contains(hay: Utf8String, needle: Utf8String) -> bool {
+  nlen = needle.byte_len;
+  hlen = hay.byte_len;
+  if nlen == 0 { true } else if nlen > hlen { false } else {
+    limit = hlen - nlen + 1;
+    loop i {
+      initial .found = false;
+      while i < limit && !found;
+      hit = loop j {
+        initial .eq = true;
+        while j < nlen && eq;
+        a = hay.byte_at(i + j) else #outOfBounds -> -1;
+        b = needle.byte_at(j) else #outOfBounds -> -2;
+        if a != b {
+          eq' = false;
+        };
+      }.eq;
+      if hit {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Returns `true` iff byte [b] is an ASCII letter or underscore.
+is_ascii_ident_start(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+
+/// Returns `true` iff byte [b] is an ASCII alphanumeric or underscore.
+is_ascii_ident_char(b: int) -> bool = is_ascii_ident_start(b) || b >= 48 && b <= 57;
+
+/// Returns `true` iff [s] is non-empty and every byte satisfies `is_ascii_ident_char`.
+str_is_ascii_ident(s: Utf8String) -> bool {
+  if s.byte_len == 0 { false } else {
+    loop i {
+      initial .ok = true;
+      while i < s.byte_len && ok;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      if !is_ascii_ident_char(b) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Joins [parts] with separator [sep] in linear time.
+str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String {
+  loop i {
+    initial .out = "";
+    while i < parts.len;
+    p = parts[i] else #outOfBounds -> "";
+    out' = if i == 0 then p else out ++ sep ++ p;
+  }.out
+}
+
+/// Formats nibble `n` (`0..=15`) as a lowercase hex character.
+hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
+
+/// Formats unsigned 64-bit [v] as 16 lowercase hex digits.
+u64_to_hex16(v: int) -> Utf8String {
+  u = u64_wrap(v);
+  loop i {
+    initial .out = "";
+    while i < 16;
+    sh = (15 - i) * 4;
+    nib = if sh >= 0 then bitAnd(shr(u, sh), 15) else 0;
+    d = if nib >= 0 && nib <= 15 then hex_nibble(nib) else "0";
+    out' = out ++ d;
+  }.out
+}
+
+/// Formats an integer with optional decimal prefix for debug strings.
+int_str(n: int) -> Utf8String = int_dec_str(n);
+
+/// Sorts `(key, val)` pairs ascending by key (`O(N log N)` iterative bottom-up merge sort).
+sort_int_pairs(xs: [(int, int)]) -> [(int, int)] {
+  if xs.len <= 1 { xs } else {
+    loop {
+      initial run = 1;
+      initial .cur = xs;
+      while run < cur.len;
+      cur' = merge_pair_pass(cur, run);
+      run' = run * 2;
+    }.cur
+  }
+}
+
+/// One bottom-up merge-sort pass over `(key, val)` pairs.
+local merge_pair_pass(xs: [(int, int)], run: int) -> [(int, int)] {
+  n = xs.len;
+  loop {
+    initial pos = 0;
+    initial .out: [(int, int)] = [];
+    while pos < n;
+    mid = if pos + run < n then pos + run else n;
+    hi = if pos + 2 * run < n then pos + 2 * run else n;
+    out' = out.concat(merge_pair_two(xs, pos, mid, hi));
+    pos' = hi;
+  }.out
+}
+
+/// Merges sorted `(key, val)` slices `xs[lo..mid]` and `xs[mid..hi]`.
+local merge_pair_two(xs: [(int, int)], lo: int, mid: int, hi: int) -> [(int, int)] {
+  total = hi - lo;
+  loop step {
+    initial ia = lo;
+    initial ib = mid;
+    initial .out: [(int, int)] = [];
+    while step < total;
+    if ia < mid && ib < hi {
+      pa = xs[ia] else #outOfBounds -> (0, 0);
+      pb = xs[ib] else #outOfBounds -> (0, 0);
+      if pa[0] <= pb[0] {
+        ia' = ia + 1;
+        out' = out.push(pa);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(pb);
+      };
+    } else if ia < mid {
+      out' = out.push(xs[ia] else #outOfBounds -> (0, 0));
+      ia' = ia + 1;
+    } else {
+      out' = out.push(xs[ib] else #outOfBounds -> (0, 0));
+      ib' = ib + 1;
+    };
+  }.out
+}
+
+/// Ceiling integer division `(a + b - 1) div b` for `a >= 0, b >= 1`.
+div_ceil_nonneg(a: int, b: int) -> int {
+  if a <= 0 || b <= 0 { 0 } else {
+    num = a + b - 1;
+    num div b
+  }
+}

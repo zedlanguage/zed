@@ -1,0 +1,373 @@
+//! $O(V + E)$ RVSDG producer/consumer analysis for Weld builder loop fusion.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/analyze.rs 1-to-1 on top of `opt.fuse.analyze_types`,
+//! `opt.fuse.analyze_loop`, `opt.fuse.analyze_high`, and `opt.fuse.analyze_roles`. Recognizes counted `Theta`
+//! loops (empty-guarded by `Gamma`, or bare `Theta` with statically proved `len >= 1`) across all 5 Weld
+//! `BuilderKind`s and High-ZIR morphism/scan combinators.
+//!
+//! ## Invariants
+//! - Scans every region and node once in strictly $O(V + E)$ time.
+//! - Bare `Theta` loops are accepted ONLY when `proved_positive_int(len_val)` holds so fusion never alters
+//!   `#outOfBounds` behavior on empty inputs.
+
+import ds.id.{fill_ints, ints_eq, set_int};
+
+import intern.interner.{StringInterner};
+
+import opt.fuse.analyze_high.{try_analyze_high_node};
+
+import opt.fuse.analyze_loop.{
+  body_uses_idx_outside_skip,
+  find_sole_theta_in_region,
+  match_induction_step,
+  match_len_positive_guard,
+  match_source_read,
+};
+
+import opt.fuse.analyze_roles.{classify_loop_role};
+
+import opt.fuse.analyze_types.{CountedLoop, HighNode, ModuleFuseView, empty_counted_loop};
+
+import opt.fuse.guards.{const_i64_val, proved_positive_int, region_is_fuse_safe};
+
+import opt.fuse.ir_util.{gamma_brs, node_ins, node_outs, read_edge_fact};
+
+import opt.fuse.types.{FuseConfig};
+
+import opt.laws.index.{ModuleIndex, idx_producer};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.facts.{EdgeFact};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+/// Descriptor of a candidate `Theta` site (either bare `Theta` or empty-guarded `Gamma`).
+///
+/// ## Fields
+/// - [rid]: Enclosing `RegionId`.
+/// - [outer_node]: Guarding `Gamma` or bare `Theta` `NodeId`.
+/// - [pos]: Position of [outer_node] inside `region.nodes`.
+/// - [theta_nid]: Inner `Theta` `NodeId`.
+/// - [body]: `ThetaBody` `RegionId`.
+/// - [expected_len]: Guarded expected length `ValueId`, or `-1` for bare `Theta`.
+/// - [guard_val]: Guard boolean `ValueId`, or `-1` for bare `Theta`.
+/// - [has_override_outs]: `true` when [override_outs] supplies the outer `Gamma` outputs.
+/// - [override_outs]: Outer `Gamma` output `ValueId`s when guarded.
+local struct ThetaSite {
+  rid: int,
+  outer_node: int,
+  pos: int,
+  theta_nid: int,
+  body: int,
+  expected_len: int,
+  guard_val: int,
+  has_override_outs: bool,
+  override_outs: [int],
+}
+
+/// Optional analyzed `CountedLoop` output.
+///
+/// ## Fields
+/// - [ok]: `true` when [cl] is a validated fuse-safe `CountedLoop`.
+/// - [cl]: Matched `CountedLoop`.
+local struct CountedLoopOut { ok: bool, cl: CountedLoop }
+
+/// Returns an unmatched [CountedLoopOut].
+///
+/// ## Returns
+/// Absent [CountedLoopOut].
+local loop_none() -> CountedLoopOut = CountedLoopOut(ok: false, cl: empty_counted_loop());
+
+/// Validates the header arity and zero-initialized induction slot of [site].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [site]: Candidate [ThetaSite].
+///
+/// ## Returns
+/// `true` iff `t_in.len >= 2`, `params/results` arities match, and `t_in[0] == 0`.
+local validate_theta_header(m: ZirModule, idx: ModuleIndex, site: ThetaSite) -> bool = if site.body < 0
+  || site.body >= m.regions.len { false } else {
+  t_in = node_ins(m, site.theta_nid);
+  reg = m.regions[site.body] else #outOfBounds -> default_region();
+  c0_is_0 = t_in.len >= 1
+    && match const_i64_val(m, idx, get_int(t_in, 0, -1)) { #some(0) -> true, _ -> false };
+  t_in.len >= 2 && reg.params.len == t_in.len && reg.results.len == t_in.len + 1 && c0_is_0
+};
+
+/// Core analyzer validating induction step, source read, builder role, and fuse-safety of [site].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Active `FuseConfig`.
+/// - [site]: Candidate [ThetaSite].
+///
+/// ## Returns
+/// [CountedLoopOut] with `ok = true` on valid fuse-safe counted loop.
+local analyze_theta_core(
+  m: ZirModule,
+  idx: ModuleIndex,
+  interner: StringInterner,
+  config: FuseConfig,
+  site: ThetaSite,
+) -> CountedLoopOut {
+  if !validate_theta_header(m, idx, site) { loop_none() } else {
+    t_in = node_ins(m, site.theta_nid);
+    t_out = node_outs(m, site.theta_nid);
+    reg = m.regions[site.body] else #outOfBounds -> default_region();
+    idx_param = get_int(reg.params, 0, -1);
+    ind = match_induction_step(m, idx, site.body, reg, idx_param);
+    if !ind.ok || site.expected_len >= 0 && site.expected_len != ind.len_val { loop_none() } else {
+      sr = match_source_read(m, idx, site.body, reg, idx_param, ind.len_val);
+      if !sr.ok { loop_none() } else {
+        s0 = [sr.elem_get_nid, ind.next_i_nid, ind.cont_nid];
+        skip_nodes = if ind.one_nid >= 0 then s0.push(ind.one_nid) else s0;
+        is_guarded = site.expected_len >= 0;
+        acc_params = slice_ints(reg.params, 1, reg.params.len);
+        acc_inits = slice_ints(t_in, 1, t_in.len);
+        acc_nexts = slice_ints(reg.results, 2, reg.results.len);
+        out_vals = if site.has_override_outs { site.override_outs } else { slice_ints(t_out, 1, t_out.len) };
+        cr = classify_loop_role(
+          m,
+          idx,
+          interner,
+          config,
+          site.body,
+          is_guarded,
+          acc_params,
+          acc_inits,
+          acc_nexts,
+        );
+        allowed_prims = cr.allowed_prims.push(sr.elem_get_nid);
+        if !region_is_fuse_safe(m, idx, site.body, allowed_prims, cr.allowed_else, cr.allow_inner_theta) {
+          loop_none()
+        } else {
+          acc_facts = loop i {
+            initial .fs: [EdgeFact] = [];
+            while i < out_vals.len;
+            fs' = fs.push(read_edge_fact(m, get_int(out_vals, i, -1)));
+          }.fs;
+          uses_idx = body_uses_idx_outside_skip(m, site.body, idx_param, skip_nodes);
+          cl = CountedLoop(
+            region: site.rid,
+            outer_node: site.outer_node,
+            pos_in_region: site.pos,
+            theta_body: site.body,
+            src: sr.src,
+            len_val: ind.len_val,
+            guard_val: site.guard_val,
+            is_guarded:,
+            elem_val: sr.elem_val,
+            uses_idx_in_body: uses_idx,
+            skip_nodes:,
+            acc_params:,
+            acc_inits:,
+            acc_nexts:,
+            acc_facts:,
+            out_vals:,
+            src_internal_uses: sr.src_internal_uses,
+            role: cr.role,
+          );
+          CountedLoopOut(ok: true, cl:)
+        }
+      }
+    }
+  }
+}
+
+/// Analyzes an empty-guarded counted loop wrapped in a two-branch `Gamma` node.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Active `FuseConfig`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [gamma_nid]: Guarding `Gamma` `NodeId`.
+/// - [pos]: Position of [gamma_nid] in [rid].
+/// - [branches]: Branch `IdSpan` of [gamma_nid].
+///
+/// ## Returns
+/// [CountedLoopOut] with `ok = true` on valid guarded counted loop.
+local analyze_guarded_loop(
+  m: ZirModule,
+  idx: ModuleIndex,
+  interner: StringInterner,
+  config: FuseConfig,
+  rid: int,
+  gamma_nid: int,
+  pos: int,
+  branches: IdSpan,
+) -> CountedLoopOut {
+  brs = gamma_brs(m, branches);
+  g_in = node_ins(m, gamma_nid);
+  if brs.len != 2 || g_in.len != 1 { loop_none() } else {
+    g_outs = node_outs(m, gamma_nid);
+    cond_nid = idx_producer(idx, get_int(g_in, 0, -1));
+    br0 = get_int(brs, 0, -1);
+    br1 = get_int(brs, 1, -1);
+    match match_len_positive_guard(m, idx, cond_nid) {
+      #none -> loop_none(),
+      #some(exp_len) -> if br0 < 0 || br0 >= m.regions.len || br1 < 0 || br1 >= m.regions.len {
+        loop_none()
+      } else {
+        empty_br = m.regions[br0] else #outOfBounds -> default_region();
+        loop_br = m.regions[br1] else #outOfBounds -> default_region();
+        empty_only_ret = loop i {
+          initial .ok = true;
+          while i < empty_br.nodes.len && ok;
+          nid = get_int(empty_br.nodes, i, -1);
+          is_r = nid >= 0
+            && nid < m.nodes.len
+            && (m.nodes[nid] else #outOfBounds -> default_node()).kind is #returnNode;
+          if !is_r {
+            ok' = false;
+          };
+        }.ok;
+        if empty_br.params.len != 0
+          || loop_br.params.len != 0
+          || empty_br.results.len != g_outs.len
+          || loop_br.results.len != g_outs.len
+          || !empty_only_ret { loop_none() } else {
+          st = find_sole_theta_in_region(m, loop_br);
+          if !st.found { loop_none() } else {
+            t_outs = node_outs(m, st.theta_nid);
+            if t_outs.len != g_outs.len + 1 || !ints_eq(loop_br.results, slice_ints(t_outs, 1, t_outs.len)) {
+              loop_none()
+            } else {
+              site = ThetaSite(
+                rid:,
+                outer_node: gamma_nid,
+                pos:,
+                theta_nid: st.theta_nid,
+                body: st.theta_body,
+                expected_len: exp_len,
+                guard_val: get_int(g_in, 0, -1),
+                has_override_outs: true,
+                override_outs: g_outs,
+              );
+              res = analyze_theta_core(m, idx, interner, config, site);
+              if res.ok && ints_eq(empty_br.results, res.cl.acc_inits) then res else loop_none()
+            }
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Attempts to recognize node [nid] at position [pos] in [rid] as a counted loop.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Active `FuseConfig`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Candidate `NodeId`.
+/// - [pos]: Position inside `region.nodes`.
+///
+/// ## Returns
+/// [CountedLoopOut] with `ok = true` on valid guarded or positive-length bare counted loop.
+local try_analyze_counted_loop(
+  m: ZirModule,
+  idx: ModuleIndex,
+  interner: StringInterner,
+  config: FuseConfig,
+  rid: int,
+  nid: int,
+  pos: int,
+) -> CountedLoopOut = if nid < 0 || nid >= m.nodes.len { loop_none() } else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind {
+    #gamma(branches) -> analyze_guarded_loop(m, idx, interner, config, rid, nid, pos, branches),
+    #theta(body) -> {
+      site = ThetaSite(
+        rid:,
+        outer_node: nid,
+        pos:,
+        theta_nid: nid,
+        body:,
+        expected_len: -1,
+        guard_val: -1,
+        has_override_outs: false,
+        override_outs: [],
+      );
+      res = analyze_theta_core(m, idx, interner, config, site);
+      // Bare do-while Theta traps on empty inputs; accept ONLY when `len_val >= 1` is proved.
+      if res.ok && proved_positive_int(m, idx, res.cl.len_val) then res else loop_none()
+    },
+    _ -> loop_none(),
+  }
+};
+
+/// Scans [m] once in $O(V + E)$ to index all fuse-safe counted loops and High-ZIR combinators.
+///
+/// Mirrors `ModuleFuseView::build`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Read-only `ModuleIndex`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Active `FuseConfig`.
+///
+/// ## Returns
+/// Populated `ModuleFuseView`.
+module_fuse_view_build(
+  m: ZirModule,
+  idx: ModuleIndex,
+  interner: StringInterner,
+  config: FuseConfig,
+) -> ModuleFuseView {
+  res = loop rid {
+    initial .loops: [CountedLoop] = [];
+    initial .high_nodes: [HighNode] = [];
+    initial .loop_by_out = fill_ints(m.values.len, -1);
+    initial .high_by_out = fill_ints(m.values.len, -1);
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> default_region();
+    step = loop pos {
+      initial .ls = loops;
+      initial .hs = high_nodes;
+      initial .lbo = loop_by_out;
+      initial .hbo = high_by_out;
+      while pos < reg.nodes.len;
+      nid = get_int(reg.nodes, pos, -1);
+      cl_out = try_analyze_counted_loop(m, idx, interner, config, rid, nid, pos);
+      if cl_out.ok {
+        li = ls.len;
+        lbo' = loop oi {
+          initial .t = lbo;
+          while oi < cl_out.cl.out_vals.len;
+          t' = set_int(t, get_int(cl_out.cl.out_vals, oi, -1), li);
+        }.t;
+        ls' = ls.push(cl_out.cl);
+      } else {
+        hn_out = try_analyze_high_node(m, idx, config, rid, nid);
+        if hn_out.ok {
+          hi = hs.len;
+          hbo' = set_int(hbo, hn_out.node.out_val, hi);
+          hs' = hs.push(hn_out.node);
+        };
+      };
+    };
+    loops' = step.ls;
+    high_nodes' = step.hs;
+    loop_by_out' = step.lbo;
+    high_by_out' = step.hbo;
+  };
+  ModuleFuseView(
+    loops: res.loops,
+    high_nodes: res.high_nodes,
+    loop_by_out: res.loop_by_out,
+    high_by_out: res.high_by_out,
+  )
+}

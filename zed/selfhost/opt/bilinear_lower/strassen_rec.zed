@@ -1,0 +1,218 @@
+//! Exact rational multi-level recursive Strassen–Winograd floating-point rounding error bounds
+//! (`R7-02b/approx-math`).
+//!
+//! Mirrors: crates/zed-opt/src/bilinear_lower/strassen_rec.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed,
+//! implementing Higham recursive Winograd error amplification, worst-case corner witnesses, and budget
+//! verification.
+//!
+//! ## Invariants
+//! - Recursion depth is strictly iterative (`levels <= 64`) with `leaf_dim = ceil(n / 2^levels)`.
+//! - Whenever $2 b u \ge 1$ at leaf dimension $b$, fails closed with `#budgetExceeded`.
+//! - Relative error bounds require strictly nonzero sign-uniform input enclosures for both `A` and `B`.
+
+import num.rat.{Rat, rat_abs, rat_add, rat_is_negative, rat_is_positive, rat_mul, rat_one, rat_sub};
+
+import opt.bilinear_lower.num_ext.{rat_cmp_z, rat_div_opt, rat_from_z, rat_max_z, rat_min_z, u64_max_limit};
+
+import opt.bilinear_lower.types.{BilinearLowerError, FloatStrassenSpec};
+
+import verify.fptaylor.{ErrorBudget, FpTaylorError, OptRat, fp_format_unit_roundoff};
+
+import verify.fptaylor.model.{BudgetExceededErr, DerivSingErr, WitnessEntry, WitnessPoint};
+
+/// Output record returned by [recursive_strassen_error_bounds].
+///
+/// ## Fields
+/// - [total_abs]: Exact rational entrywise upper bound on absolute rounding error.
+/// - [total_rel]: Optional exact rational upper bound on relative rounding error.
+struct StrassenRecBounds { total_abs: Rat, total_rel: OptRat }
+
+/// Computes `ceil(n / 2)` for non-negative integer [n].
+///
+/// ## Params
+/// - [n]: Non-negative dimension.
+///
+/// ## Returns
+/// Ceiling half dimension `(n + 1) div 2`.
+local div_ceil_2(n: int) -> int = (n + 1) div 2;
+
+/// Returns the display budget scalar for error reporting on leaf blow-up (`2*b*u >= 1`).
+///
+/// ## Params
+/// - [budget]: Declared `ErrorBudget`.
+///
+/// ## Returns
+/// Absolute cap for `#budgetAbs`/`#budgetBoth`, or relative cap for `#budgetRel`.
+local budget_display_limit(budget: ErrorBudget) -> Rat = match budget {
+  #budgetAbs(a) -> a,
+  #budgetBoth(b) -> b.abs_err,
+  #budgetRel(r) -> r,
+};
+
+/// Constructs a worst-case corner `WitnessPoint` picking max-magnitude endpoints of `A` and `B`.
+///
+/// Mirrors `strassen_corner_witness` (`inputs: [(0, a_w), (4, b_w)]`).
+///
+/// ## Params
+/// - [spec]: Float Strassen specification.
+///
+/// ## Returns
+/// Two-entry corner `WitnessPoint`.
+local strassen_corner_witness(spec: FloatStrassenSpec) -> WitnessPoint {
+  a_w = if rat_cmp_z(rat_abs(spec.a_domain.hi), rat_abs(spec.a_domain.lo)) >= 0 { spec.a_domain.hi } else {
+    spec.a_domain.lo
+  };
+  b_w = if rat_cmp_z(rat_abs(spec.b_domain.hi), rat_abs(spec.b_domain.lo)) >= 0 { spec.b_domain.hi } else {
+    spec.b_domain.lo
+  };
+  WitnessPoint(inputs: [WitnessEntry(index: 0, value: a_w), WitnessEntry(index: 4, value: b_w)])
+}
+
+/// Computes the exact relative error bound for recursive Strassen when both domains avoid zero.
+///
+/// Mirrors `recursive_strassen_rel_bound`.
+///
+/// ## Params
+/// - [spec]: Float Strassen specification.
+/// - [problem_size]: Matrix dimension $n$.
+/// - [total_abs]: Proved absolute rounding error bound.
+///
+/// ## Returns
+/// `#some(rel)` when both `A` and `B` have strict uniform signs, else `#none`.
+local recursive_strassen_rel_bound(spec: FloatStrassenSpec, problem_size: int, total_abs: Rat) -> OptRat {
+  a_nonzero = rat_is_positive(spec.a_domain.lo) || rat_is_negative(spec.a_domain.hi);
+  b_nonzero = rat_is_positive(spec.b_domain.lo) || rat_is_negative(spec.b_domain.hi);
+  if !a_nonzero || !b_nonzero { #none } else {
+    // Same-sign product terms guarantee `|C_ij| >= n * min|A| * min|B|`.
+    min_a = rat_min_z(rat_abs(spec.a_domain.lo), rat_abs(spec.a_domain.hi));
+    min_b = rat_min_z(rat_abs(spec.b_domain.lo), rat_abs(spec.b_domain.hi));
+    min_entry = rat_mul(rat_mul(rat_from_z(problem_size), min_a), min_b);
+    rat_div_opt(total_abs, min_entry)
+  }
+}
+
+/// Computes an exact rational entrywise upper bound on the rounding error of recursive Strassen–Winograd
+/// matrix multiplication of dimension [problem_size] with leaf crossover [crossover_n] (Higham recursive
+/// Winograd amplification).
+///
+/// Mirrors `recursive_strassen_error_bounds` 1-to-1.
+///
+/// ## Params
+/// - [spec]: `@approx` float Strassen specification.
+/// - [problem_size]: Square matrix dimension $n$.
+/// - [crossover_n]: Configured `@equivalent` Strassen crossover dimension.
+/// - [base_2x2_abs]: Base 2x2 `FPTaylor` absolute rounding error floor.
+///
+/// ## Returns
+/// [StrassenRecBounds] on success, or `#fpTaylorVerification(#budgetExceeded(...))` if $2 b u \ge 1$.
+recursive_strassen_error_bounds(
+  spec: FloatStrassenSpec,
+  problem_size: int,
+  crossover_n: int,
+  base_2x2_abs: Rat,
+) -> StrassenRecBounds | #fpTaylorVerification(FpTaylorError) {
+  max_a = rat_max_z(rat_abs(spec.a_domain.lo), rat_abs(spec.a_domain.hi));
+  max_b = rat_max_z(rat_abs(spec.b_domain.lo), rat_abs(spec.b_domain.hi));
+  mag_ab = rat_mul(max_a, max_b);
+  u = fp_format_unit_roundoff(spec.format);
+  leaf_cap = max(crossover_n div 2, 1);
+  // Compute recursion depth and leaf block dimension by repeated ceiling halving.
+  split = loop {
+    initial .levels = 0;
+    initial .leaf_dim = problem_size;
+    while leaf_dim > leaf_cap && levels < 64;
+    leaf_dim' = div_ceil_2(leaf_dim);
+    levels' = levels + 1;
+  };
+  levels = if split.levels == 0 then 1 else split.levels;
+  leaf_dim = if split.levels == 0 then div_ceil_2(problem_size) else split.leaf_dim;
+  // Exact schoolbook leaf error coefficient: `gamma_b * b` where `gamma_b = (b * u) / (1 - b * u)`.
+  b_rat = rat_from_z(leaf_dim);
+  bu = rat_mul(b_rat, u);
+  one = rat_one();
+  if rat_cmp_z(rat_add(bu, bu), one) >= 0 {
+    huge = rat_from_z(problem_size);
+    #fpTaylorVerification(
+      #budgetExceeded(
+        BudgetExceededErr(
+          proved: huge,
+          budget: budget_display_limit(spec.budget),
+          witness: strassen_corner_witness(spec),
+        ),
+      ),
+    )
+  } else {
+    denom = rat_sub(one, bu);
+    gamma_b = match rat_div_opt(bu, denom) { #some(g) -> g, #none -> rat_add(bu, bu) };
+    init_coeff = rat_mul(gamma_b, b_rat);
+    // Exact Winograd per-level amplification: 4 of 7 products with entry magnification `1 + 9 + 4 + 4 = 18`
+    // plus S/T formation and recombination rounding `(89*u + 29*u^2) * m`.
+    c18 = rat_from_z(18);
+    c89 = rat_from_z(89);
+    c29 = rat_from_z(29);
+    u_sq = rat_mul(u, u);
+    level_add_factor = rat_add(rat_mul(c89, u), rat_mul(c29, u_sq));
+    half_max = u64_max_limit() div 2;
+    coeff = loop step {
+      initial .c = init_coeff;
+      initial cur_dim = leaf_dim;
+      while step < levels;
+      m_rat = rat_from_z(cur_dim);
+      c' = rat_add(rat_mul(c18, c), rat_mul(m_rat, level_add_factor));
+      // Saturating double mirrors `cur_dim.saturating_mul(2)`.
+      cur_dim' = if cur_dim > half_max then u64_max_limit() else cur_dim * 2;
+    }.c;
+    scaled_abs = rat_mul(coeff, mag_ab);
+    total_abs = if rat_cmp_z(base_2x2_abs, scaled_abs) > 0 then base_2x2_abs else scaled_abs;
+    total_rel = recursive_strassen_rel_bound(spec, problem_size, total_abs);
+    StrassenRecBounds(total_abs:, total_rel:)
+  }
+}
+
+/// Checks one proved error bound [proved] against scalar [limit], returning a corner witness on failure.
+///
+/// ## Params
+/// - [spec]: Float Strassen specification.
+/// - [proved]: Proved exact rational error bound.
+/// - [limit]: Permitted exact rational cap.
+///
+/// ## Returns
+/// `#ok` or `#fpTaylorVerification(#budgetExceeded(...))`.
+local check_limit(spec: FloatStrassenSpec, proved: Rat, limit: Rat) -> #ok
+  | BilinearLowerError = if rat_cmp_z(proved, limit) > 0 {
+  #fpTaylorVerification(
+    #budgetExceeded(BudgetExceededErr(proved:, budget: limit, witness: strassen_corner_witness(spec))),
+  )
+} else { #ok };
+
+/// Checks recursive Strassen error bounds `(total_abs, total_rel)` against `spec.budget`.
+///
+/// Mirrors `check_recursive_budget` 1-to-1, returning `#derivativeSingularity("strassen_rel_budget", ...)`
+/// when a relative budget is requested over a zero-straddling domain.
+///
+/// ## Params
+/// - [spec]: Float Strassen specification.
+/// - [total_abs]: Proved absolute error bound.
+/// - [total_rel]: Optional proved relative error bound.
+///
+/// ## Returns
+/// `#ok` when all budget components hold, or `BilinearLowerError`.
+check_recursive_budget(spec: FloatStrassenSpec, total_abs: Rat, total_rel: OptRat) -> #ok
+  | BilinearLowerError = match spec.budget {
+  #budgetAbs(limit) -> check_limit(spec, total_abs, limit),
+  #budgetRel(limit) -> match total_rel {
+    #none -> #fpTaylorVerification(
+      #derivativeSingularity(DerivSingErr(op: "strassen_rel_budget", node: 0, interval: spec.a_domain)),
+    ),
+    #some(rel) -> check_limit(spec, rel, limit),
+  },
+  #budgetBoth(both) -> match check_limit(spec, total_abs, both.abs_err) {
+    #ok -> match total_rel {
+      #none -> #fpTaylorVerification(
+        #derivativeSingularity(DerivSingErr(op: "strassen_rel_budget", node: 0, interval: spec.a_domain)),
+      ),
+      #some(rel) -> check_limit(spec, rel, both.rel_err),
+    },
+    e -> e,
+  },
+};

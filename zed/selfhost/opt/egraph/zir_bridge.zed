@@ -1,0 +1,315 @@
+//! Total, fail-closed ZIR <-> E-Graph <-> canonical ZIR convergence bridge (`R7-02a/egraph-scale`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/zir_bridge.rs (`ZirConvergeResult`, `converge_zir_func`, and re-exports
+//! of `lower_zir_func_to_egraph`, `emit_extracted_to_zir_module`, and `splice_extracted_funcs_into_module`)
+//! in pure `SyntaxMode::DotAssign` Zed directly over live `zir.ir.ZirModule`,
+//! `intern.interner.StringInterner`, and `verify.egraph_verify.types.EGraphCert`.
+//!
+//! Invariants:
+//! - Every stage either succeeds or returns the first failure wrapped in its `ZirBridgeError` variant
+//!   (`InvalidFunction`, `UnsupportedNode`, `EGraph`, `Ematch`, `Saturation`, `Extract`, `CertEmit`,
+//!   `Reconstruct`, or `Zir`); no partial result escapes.
+//! - The rule list handed to the scheduler is the same list handed to the certificate emitter, so every proof
+//!   step names a rule that actually ran.
+//! - The certificate's secret variable set is the sorted, deduplicated union of the configured extra secrets
+//!   and `ZirConvergeConfig.secret_params`.
+//!
+//! Complexity: dominated by bounded saturation (`scheduler` limits), plus $O(N)$ lowering and emission for
+//! `N` function nodes.
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner, SymId};
+
+import opt.egraph.cert.emitter.{emit_egraph_cert_for_extracted};
+
+import opt.egraph.cert.policy.{egraph_cert_empty};
+
+import opt.egraph.cert.types.{ce_err_is_ok};
+
+import opt.egraph.core.{EGraph, eg_with_capacity};
+
+import opt.egraph.extract.knuth.{extract_acyclic};
+
+import opt.egraph.extract.model.{default_cost_model, ex_err_is_ok};
+
+import opt.egraph.extract.model_dag.{ExtractedDag, extracted_dag_empty};
+
+import opt.egraph.fold_ops.{SaturationReport, sat_err_is_ok, saturation_report_zero};
+
+import opt.egraph.hash.{cd_class_digest, compute_canonical_digests};
+
+import opt.egraph.node_limits.{eg_err_is_ok};
+
+import opt.egraph.pat.{em_err_is_ok};
+
+import opt.egraph.rebuild.{eg_rebuild};
+
+import opt.egraph.rules.{EGraphRewriteRule};
+
+import opt.egraph.rules_catalog.{distributive_rule, standard_algebraic_rules};
+
+import opt.egraph.scheduler.{backoff_saturate, backoff_scheduler_new};
+
+import opt.egraph.zir_bridge.emitter as zb_emit;
+
+import opt.egraph.zir_bridge.lower as zb_lower;
+
+import opt.egraph.zir_bridge.types.{
+  ZirBridgeError,
+  ZirConvergeConfig,
+  zbe_cert_emit,
+  zbe_egraph,
+  zbe_ematch,
+  zbe_extract,
+  zbe_is_ok,
+  zbe_ok,
+  zbe_saturation,
+};
+
+import verify.egraph_verify.types.{EGraphCert};
+
+import zir.arr.{get_int, sort_dedup_ints};
+
+import zir.facts.{ZirType, edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_module_new};
+
+import zir.ir_ids.{FuncId};
+
+/// Fully converged single-function result (`ZirConvergeResult`).
+///
+/// ## Fields
+/// - [canonical_module]: reconstructed canonical single-function `ZirModule`.
+/// - [canonical_digest]: α-invariant framed BLAKE3 digest of [canonical_module].
+/// - [extracted]: cost-optimal extracted acyclic `ExtractedDag`.
+/// - [cert]: compact proof certificate (`EGraphCert`) connecting the input expression to [extracted].
+/// - [egraph_digest]: insertion-order-invariant canonical digest of the saturated root class.
+/// - [saturation]: deterministic backoff saturation telemetry (`SaturationReport`).
+struct ZirConvergeResult {
+  canonical_module: ZirModule,
+  canonical_digest: Digest,
+  extracted: ExtractedDag,
+  cert: EGraphCert,
+  egraph_digest: Digest,
+  saturation: SaturationReport,
+}
+
+/// Returns the empty [ZirConvergeResult] carried alongside a failure.
+///
+/// ## Returns
+/// Result with an empty module, zero digests, empty DAG, empty certificate, and zero telemetry.
+zir_converge_result_empty() -> ZirConvergeResult = ZirConvergeResult(
+  canonical_module: zir_module_new(),
+  canonical_digest: digest_zero(),
+  extracted: extracted_dag_empty(),
+  cert: egraph_cert_empty(),
+  egraph_digest: digest_zero(),
+  saturation: saturation_report_zero(),
+);
+
+/// Lowers pure, statically typed, total scalar single-result function [func] into [eg] (`O(N)`).
+///
+/// Re-exports `opt.egraph.zir_bridge.lower.zb_lower_zir_func_to_egraph`.
+///
+/// ## Params
+/// - [m]: source `ZirModule`.
+/// - [func]: target `FuncId`.
+/// - [eg]: destination `EGraph`.
+/// - [secret_params]: zero-based parameter indices marked `@cryptosafe` secret.
+///
+/// ## Returns
+/// Tuple `(updated_eg, root_class, err)`.
+lower_zir_func_to_egraph(m: ZirModule, func: FuncId, eg: EGraph, secret_params: [int]) -> (
+  EGraph,
+  int,
+  ZirBridgeError,
+) = zb_lower.zb_lower_zir_func_to_egraph(m, func, eg, secret_params);
+
+/// Lowers post-ordered [extracted] into a canonical single-function `ZirModule` and its α-digest.
+///
+/// Re-exports `opt.egraph.zir_bridge.emitter.zb_emit_extracted_to_zir_module`.
+///
+/// ## Params
+/// - [extracted]: post-order `ExtractedDag`.
+/// - [fn_name]: function name `SymId`.
+/// - [param_types]: live parameter `ZirType`s.
+/// - [result_type]: expected live root `ZirType`.
+/// - [interner]: live `StringInterner`.
+///
+/// ## Returns
+/// Tuple `(module, digest, err)`.
+emit_extracted_to_zir_module(
+  extracted: ExtractedDag,
+  fn_name: SymId,
+  param_types: [ZirType],
+  result_type: ZirType,
+  interner: StringInterner,
+) -> (ZirModule, Digest, ZirBridgeError) = zb_emit.zb_emit_extracted_to_zir_module(
+  extracted,
+  fn_name,
+  param_types,
+  result_type,
+  interner,
+);
+
+/// Splices verified extracted function bodies into [m] and compacts dead nodes in `O(V + E)`.
+///
+/// Re-exports `opt.egraph.zir_bridge.emitter.splice_extracted_funcs_into_module`.
+///
+/// ## Params
+/// - [m]: source `ZirModule`.
+/// - [replacements]: list of `(FuncId, ExtractedDag)` pairs to splice.
+/// - [interner]: live `StringInterner`.
+///
+/// ## Returns
+/// Tuple `(spliced_module, err)`.
+splice_extracted_funcs_into_module(
+  m: ZirModule,
+  replacements: [(FuncId, ExtractedDag)],
+  interner: StringInterner,
+) -> (ZirModule, ZirBridgeError) = zb_emit.splice_extracted_funcs_into_module(m, replacements, interner);
+
+/// Maps a live `ZirType` to its `CertSort` wire tag (`Int=1`, `Rat=2`, `F64=3`, `F32=4`, `Bool=5`), or `0`.
+local cert_sort_of_zir_type(ty: ZirType) -> int = match ty {
+  #int -> 1,
+  #rat -> 2,
+  #f64 -> 3,
+  #f32 -> 4,
+  #bool -> 5,
+  _ -> 0,
+};
+
+/// Builds the converge rule list: the standard catalog, the optional distributive rule, then extras.
+local converge_rules(cfg: ZirConvergeConfig) -> [EGraphRewriteRule] {
+  base = standard_algebraic_rules();
+  with_dist = if cfg.include_distributive then base.push(distributive_rule()) else base;
+  loop i {
+    initial .rules = with_dist;
+    while i < cfg.extra_rules.len;
+    rules' = rules.push(cfg.extra_rules[i] else #outOfBounds -> distributive_rule());
+  }.rules
+}
+
+/// Fully converges pure single-result function [func] of [m] (`converge_zir_func`).
+///
+/// ## Params
+/// - [m]: source `ZirModule`.
+/// - [func]: target `FuncId`.
+/// - [cfg]: convergence configuration (`ZirConvergeConfig`).
+/// - [interner]: live `StringInterner` used for constant/prim hashing and α-hashing.
+///
+/// ## Returns
+/// Tuple `(result, err)`; on failure `result` is [zir_converge_result_empty].
+///
+/// ## Fails
+/// `InvalidFunction`, `UnsupportedNode`, `EGraph`, `Ematch`, `Saturation`, `Extract`, `CertEmit`,
+/// `Reconstruct`, or `Zir`.
+converge_zir_func(m: ZirModule, func: FuncId, cfg: ZirConvergeConfig, interner: StringInterner) -> (
+  ZirConvergeResult,
+  ZirBridgeError,
+) {
+  (fdef, region, rerr) = zb_lower.zb_resolve_single_result_func(m, func);
+  created = eg_with_capacity(region.nodes.len * 4 + 16, cfg.limits);
+  if !zbe_is_ok(rerr) { (zir_converge_result_empty(), rerr) } else if !eg_err_is_ok(created.err) {
+    (zir_converge_result_empty(), zbe_egraph(created.err))
+  } else {
+    (eg1, root, lerr) = zb_lower.zb_lower_zir_func_to_egraph(m, func, created.eg, cfg.secret_params);
+    rebuilt = eg_rebuild(eg1);
+    if !zbe_is_ok(lerr) { (zir_converge_result_empty(), lerr) } else if !eg_err_is_ok(rebuilt.err) {
+      (zir_converge_result_empty(), zbe_egraph(rebuilt.err))
+    } else {
+      param_types = loop i {
+        initial .tys: [ZirType] = [];
+        while i < region.params.len;
+        pvid = get_int(region.params, i, -1);
+        fact = m.edge_facts[pvid] else #outOfBounds -> edge_fact_unknown();
+        tys' = tys.push(fact.ty);
+      }.tys;
+      res_vid = get_int(region.results, 0, -1);
+      result_type = (m.edge_facts[res_vid] else #outOfBounds -> edge_fact_unknown()).ty;
+      converge_saturated(rebuilt.eg, root, fdef.name, param_types, result_type, cfg, interner)
+    }
+  }
+}
+
+/// Saturates, digests, extracts, certifies, and re-emits the lowered e-graph (second half of
+/// [converge_zir_func]).
+local converge_saturated(
+  eg: EGraph,
+  root: int,
+  fn_name: SymId,
+  param_types: [ZirType],
+  result_type: ZirType,
+  cfg: ZirConvergeConfig,
+  interner: StringInterner,
+) -> (ZirConvergeResult, ZirBridgeError) {
+  rules = converge_rules(cfg);
+  (sched, serr) = backoff_scheduler_new(cfg.scheduler);
+  if !em_err_is_ok(serr) { (zir_converge_result_empty(), zbe_ematch(serr)) } else {
+    sat = backoff_saturate(sched, eg, rules);
+    if !sat_err_is_ok(sat.err) { (zir_converge_result_empty(), zbe_saturation(sat.err)) } else {
+      (egraph_digest, derr) = cd_class_digest(compute_canonical_digests(sat.eg), sat.eg, root);
+      ex = extract_acyclic(sat.eg, root, default_cost_model(), cfg.extract);
+      if !eg_err_is_ok(derr) { (zir_converge_result_empty(), zbe_egraph(derr)) } else if !ex_err_is_ok(
+        ex.err,
+      ) { (zir_converge_result_empty(), zbe_extract(ex.err)) } else {
+        partial = zir_converge_result_empty() with {
+          extracted = ex.dag,
+          egraph_digest = egraph_digest,
+          saturation = sat.report,
+        };
+        certify_and_emit(sat.eg, root, partial, rules, fn_name, param_types, result_type, cfg, interner)
+      }
+    }
+  }
+}
+
+/// Emits the proof certificate and canonical module for an extracted result (tail of [converge_zir_func]).
+local certify_and_emit(
+  eg: EGraph,
+  root: int,
+  partial: ZirConvergeResult,
+  rules: [EGraphRewriteRule],
+  fn_name: SymId,
+  param_types: [ZirType],
+  result_type: ZirType,
+  cfg: ZirConvergeConfig,
+  interner: StringInterner,
+) -> (ZirConvergeResult, ZirBridgeError) {
+  secrets = loop i {
+    initial .xs = cfg.cert.extra_secret_vars;
+    while i < cfg.secret_params.len;
+    xs' = xs.push(get_int(cfg.secret_params, i, 0));
+  }.xs;
+  defaulted = cfg.cert.var_sort_ids.len == 0;
+  sorts = loop i {
+    initial .ids: [int] = [];
+    initial .vals: [int] = [];
+    while i < param_types.len && defaulted;
+    ty = param_types[i] else #outOfBounds -> #unknown;
+    s = cert_sort_of_zir_type(ty);
+    if s != 0 {
+      ids' = ids.push(i);
+      vals' = vals.push(s);
+    };
+  };
+  cert_cfg = cfg.cert with {
+    extra_secret_vars = sort_dedup_ints(secrets),
+    var_sort_ids = if defaulted then sorts.ids else cfg.cert.var_sort_ids,
+    var_sort_vals = if defaulted then sorts.vals else cfg.cert.var_sort_vals,
+  };
+  cr = emit_egraph_cert_for_extracted(eg, root, partial.extracted, rules, cert_cfg);
+  if !ce_err_is_ok(cr.err) { (zir_converge_result_empty(), zbe_cert_emit(cr.err)) } else {
+    (cm, cd, eerr) = zb_emit.zb_emit_extracted_to_zir_module(
+      partial.extracted,
+      fn_name,
+      param_types,
+      result_type,
+      interner,
+    );
+    if !zbe_is_ok(eerr) { (zir_converge_result_empty(), eerr) } else {
+      (partial with { canonical_module = cm, canonical_digest = cd, cert = cr.cert }, zbe_ok())
+    }
+  }
+}

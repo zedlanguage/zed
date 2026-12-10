@@ -1,0 +1,230 @@
+//! Demand-driven transitive embedded prelude dependency extractor and hygienic source linker.
+//!
+//! Mirrors: crates/zed-driver/src/prelude.rs (`R2-04` `prelude-load`) over live `resolve.prelude_names`,
+//! `resolve.prelude_load`, and `driver.prelude_scan`.
+
+import driver.prelude_scan.{
+  might_reference_embedded_prelude,
+  prelude_mangle_prefix,
+  rewrite_prelude_decl,
+  scan_code_ident_tokens,
+};
+
+import hash.digest.{Digest};
+
+import resolve.deps.sort.{sort_dedup_ints};
+
+import resolve.deps.text.{str_trim};
+
+import resolve.prelude_load.{compute_embedded_prelude_hash};
+
+import resolve.prelude_names.{embedded_prelude_export_names};
+
+import zir.arr.{get_int, get_str};
+
+/// Result of preparing a Zed source string with the embedded standard prelude (`PreparedPreludeSource`).
+///
+/// ## Fields
+/// - [source]: Effective source text passed to downstream compilation.
+/// - [prelude_used]: `true` when at least one embedded prelude declaration was linked.
+/// - [included_decls]: Number of embedded prelude declarations appended.
+/// - [trusted_prelude_start]: Byte offset where compiler-linked prelude begins, or `#none`.
+struct PreparedPreludeSource {
+  source: Utf8String,
+  prelude_used: bool,
+  included_decls: int,
+  trusted_prelude_start: #none | #some(int),
+}
+
+/// Kind of one indexed embedded prelude declaration.
+///
+/// ## Variants
+/// - [#pdkValue]: Function, method, or value binding.
+/// - [#pdkTypeAlias]: Non-struct type alias.
+/// - [#pdkStruct]: Struct declaration (occupies both type and value constructor namespaces).
+type PreludeDeclKind = #pdkValue | #pdkTypeAlias | #pdkStruct;
+
+/// Indexed embedded prelude declaration item for transitive BFS closure.
+///
+/// ## Fields
+/// - [name]: Declaration name.
+/// - [kind]: [PreludeDeclKind].
+/// - [is_local]: `true` for unit-private prelude helpers.
+/// - [source]: Raw declaration source text.
+struct PreludeDeclItem { name: Utf8String, kind: PreludeDeclKind, is_local: bool, source: Utf8String }
+
+/// Computes the deterministic framed BLAKE3 content hash of embedded standard prelude [sources].
+///
+/// ## Params
+/// - [sources]: Embedded prelude unit source strings in canonical order.
+///
+/// ## Returns
+/// 256-bit prelude [Digest].
+embedded_prelude_hash(sources: [Utf8String]) -> Digest = compute_embedded_prelude_hash(sources);
+
+/// Returns the sorted canonical public export names exposed by the embedded standard Zed prelude.
+///
+/// ## Returns
+/// Sorted `[Utf8String]` array of prelude exports.
+embedded_prelude_exports() -> [Utf8String] = embedded_prelude_export_names();
+
+/// Selects sorted unique prelude declaration indices transitively reachable from [needed_public].
+local collect_transitive_indices(items: [PreludeDeclItem], needed_public: [Utf8String]) -> [int] {
+  by_name = loop i {
+    initial .m: Map(Utf8String, [int]) = Map();
+    while i < items.len;
+    m' = match items[i] {
+      #outOfBounds -> m,
+      it -> {
+        prev: [int] = m.get(it.name) else #notFound -> [];
+        m.set(it.name, prev.push(i))
+      },
+    };
+  }.m;
+  init_vis = loop i {
+    initial .v: Set(Utf8String) = Set();
+    while i < needed_public.len;
+    v' = v.insert(get_str(needed_public, i, ""));
+  }.v;
+  bfs = loop {
+    initial .visited = init_vis;
+    initial queue = needed_public;
+    initial head = 0;
+    initial .sel: [int] = [];
+    while head < queue.len;
+    name = get_str(queue, head, "");
+    head' = head + 1;
+    idxs: [int] = by_name.get(name) else #notFound -> [];
+    step = loop j {
+      initial .v = visited;
+      initial .q = queue;
+      initial .s = sel;
+      while j < idxs.len;
+      idx = get_int(idxs, j, -1);
+      (nv, nq, ns) = match items[idx] {
+        #outOfBounds -> (v, q, s),
+        item -> {
+          toks = scan_code_ident_tokens(item.source);
+          t_st = loop ti {
+            initial .tv = v;
+            initial .tq = q;
+            while ti < toks.len;
+            (ntv, ntq) = match toks[ti] {
+              #outOfBounds -> (tv, tq),
+              tok -> if by_name.contains(tok.text) && !tv.contains(tok.text) {
+                (tv.insert(tok.text), tq.push(tok.text))
+              } else { (tv, tq) },
+            };
+            tv' = ntv;
+            tq' = ntq;
+          };
+          (t_st.tv, t_st.tq, s.push(idx))
+        },
+      };
+      v' = nv;
+      q' = nq;
+      s' = ns;
+    };
+    visited' = step.v;
+    queue' = step.q;
+    sel' = step.s;
+  };
+  sort_dedup_ints(bfs.sel)
+}
+
+/// Computes the transitive closure of required prelude declarations starting from [needed_public],
+/// hygienically mangling `local` helpers and user-shadowed names, and emits the linked suffix.
+emit_transitive_prelude(
+  items: [PreludeDeclItem],
+  needed_public: [Utf8String],
+  user_top_vals: Set(Utf8String),
+  user_top_types: Set(Utf8String),
+  forced_vals: Set(Utf8String),
+  forced_types: Set(Utf8String),
+) -> (Utf8String, int) {
+  selected = collect_transitive_indices(items, needed_public);
+  mangled = loop i {
+    initial .ms: Set(Utf8String) = Set();
+    while i < selected.len;
+    idx = get_int(selected, i, -1);
+    ms' = match items[idx] {
+      #outOfBounds -> ms,
+      item -> {
+        need_mangle = item.is_local
+          || match item.kind {
+            #pdkValue -> user_top_vals.contains(item.name) || forced_vals.contains(item.name),
+            #pdkTypeAlias -> user_top_types.contains(item.name) || forced_types.contains(item.name),
+            #pdkStruct -> user_top_types.contains(item.name)
+              || user_top_vals.contains(item.name)
+              || forced_types.contains(item.name)
+              || forced_vals.contains(item.name),
+          };
+        if need_mangle then ms.insert(item.name) else ms
+      },
+    };
+  }.ms;
+  rendered = loop i {
+    initial .out = "";
+    while i < selected.len;
+    idx = get_int(selected, i, -1);
+    out' = match items[idx] {
+      #outOfBounds -> out,
+      item -> {
+        rw = str_trim(rewrite_prelude_decl(item.source, mangled));
+        o1 = if out.byte_len == 0 then rw else out ++ "\n" ++ rw;
+        is_struct = match item.kind { #pdkStruct -> true, _ -> false };
+        if is_struct && !item.is_local && mangled.contains(item.name) && !user_top_types.contains(item.name) {
+          o1 ++ "\ntype " ++ item.name ++ " = " ++ prelude_mangle_prefix() ++ item.name ++ ";"
+        } else { o1 }
+      },
+    };
+  }.out;
+  (rendered ++ "\n", selected.len)
+}
+
+/// Combines user [source] with demand-linked prelude [items], preserving user byte offsets unchanged.
+///
+/// ## Params
+/// - [source]: User Zed source text.
+/// - [use_prelude]: Enables embedded prelude linking when `true`.
+/// - [items]: Embedded prelude declaration table.
+/// - [needed_public]: Referenced public prelude names.
+/// - [user_top_vals]: User top-level value names.
+/// - [user_top_types]: User top-level type names.
+///
+/// ## Returns
+/// [PreparedPreludeSource] (fast-path unchanged when unused).
+prepare_source_with_prelude_items(
+  source: Utf8String,
+  use_prelude: bool,
+  items: [PreludeDeclItem],
+  needed_public: [Utf8String],
+  user_top_vals: Set(Utf8String),
+  user_top_types: Set(Utf8String),
+) -> PreparedPreludeSource {
+  if !use_prelude || !might_reference_embedded_prelude(source) || needed_public.len == 0 {
+    PreparedPreludeSource(source:, prelude_used: false, included_decls: 0, trusted_prelude_start: #none)
+  } else {
+    (emitted, count) = emit_transitive_prelude(
+      items,
+      needed_public,
+      user_top_vals,
+      user_top_types,
+      Set(),
+      Set(),
+    );
+    if count == 0 {
+      PreparedPreludeSource(source:, prelude_used: false, included_decls: 0, trusted_prelude_start: #none)
+    } else {
+      nl = if source.byte_len > 0 && (source.byte_at(source.byte_len - 1) else #outOfBounds -> 0) == 10 {
+        "\n"
+      } else { "\n\n" };
+      PreparedPreludeSource(
+        source: source ++ nl ++ emitted,
+        prelude_used: true,
+        included_decls: count,
+        trusted_prelude_start: #some(source.byte_len),
+      )
+    }
+  }
+}

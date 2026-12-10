@@ -1,0 +1,227 @@
+//! Pure-Zed differential probes for `abi_dual`, `abi_map`, `atom_table`, `closure_gen`, and `jit`.
+
+import codegen.abi_dual.{
+  abi_dual_classify_default,
+  abi_dual_config_strategy,
+  abi_dual_plan_and_emit,
+  abi_dual_roundtrip_word,
+  abi_dual_verify_module_pair,
+};
+
+import codegen.abi_dual.codec.{tagged_word_atom, tagged_word_int};
+
+import codegen.abi_dual.model.{dual_lowering_config_new, dual_niche_context_default};
+
+import codegen.abi_dual.niche.{compute_layout_witness};
+
+import codegen.abi_map.{
+  aot_run_sig,
+  closure_trampoline_sig,
+  const_blob_pool_intern,
+  const_blob_pool_len,
+  const_blob_pool_new,
+  entry_wrapper_sig,
+  f32_op_flag,
+  internal_rat_tag,
+  ssa_val_from_slice,
+  val_repr_reg_count,
+};
+
+import codegen.atom_table.{
+  atom_table_byte_len,
+  atom_table_default,
+  atom_table_from_interner,
+  atom_table_to_le_bytes,
+};
+
+import codegen.closure_gen.{
+  LambdaMeta,
+  declare_lambdas,
+  emit_lambda_trampoline_clif,
+  plan_indirect_apply_clif,
+  plan_pack_words_to_slot,
+};
+
+import codegen.code_inspect.{
+  emit_kind_as_str,
+  emit_kind_parse,
+  inspect_config_default,
+  inspect_function_codegen,
+  inspect_module_codegen,
+};
+
+import codegen.codegen_lib.{RootI64Graph, detect_linker_in_paths, eval_root_i64, lower_root_i64_clif};
+
+import codegen.coll_ops.{coll_decl_specs, coll_prim_target};
+
+import codegen.jit.{
+  ParamExpectation,
+  jit_compile_plan,
+  jit_config_default,
+  jit_resolve_unique_func,
+  jit_validate_call_args,
+  validate_arg_word,
+};
+
+import codegen.join_ops.{
+  classes_mode_for_node,
+  discard_flags_for_node,
+  is_callback_join_prim,
+  join_decl_specs,
+  join_prim_symbol,
+  zir_coll_elem_carrier_hint,
+};
+
+import codegen.s1_core.bytes_util.{bytes_to_hex};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import intern.interner.{interner_intern, interner_new, sym_id};
+
+import rt.word.{word_int};
+
+import span.types.{span_synthetic};
+
+import zir.facts.{domain_summary_from_interval, edge_fact_unknown, int_interval_closed};
+
+import zir.ir.{FuncDef, Region, ZirModule, zir_module_new};
+
+import zir.rc_model.{module_rc_plan_empty};
+
+/// Returns the 272-char lowercase hex encoding of `AtomTable::default().to_le_bytes()`.
+probe_atom_table_default_hex() -> Utf8String = bytes_to_hex(atom_table_to_le_bytes(atom_table_default()));
+
+/// Interns all built-in atoms in a fresh interner and returns `to_le_bytes()` lowercase hex.
+probe_atom_table_interned_hex() -> Utf8String {
+  _, tbl = atom_table_from_interner(interner_new());
+  bytes_to_hex(atom_table_to_le_bytes(tbl))
+}
+
+/// Returns the 64-char hex `LayoutWitnessTable.layout_digest` for `int[0..=100]`.
+probe_abi_dual_witness_hex(kind_id: int) -> Utf8String {
+  no_dom = edge_fact_unknown().domain;
+  w = match kind_id {
+    0 -> compute_layout_witness(#int, domain_summary_from_interval(int_interval_closed(0, 100))),
+    1 -> compute_layout_witness(#f64, no_dom),
+    2 -> compute_layout_witness(#array(#int), no_dom),
+    _ -> compute_layout_witness(#unknown, no_dom),
+  };
+  bytes_to_hex(w.layout_digest)
+}
+
+/// Round-trips `NichedI64` (`int[0..=i64::MAX] | #atom(7)`) and returns `"<raw>:<tag>:<pay>:<skips>"`.
+probe_abi_dual_niche_roundtrip(is_atom: bool, val: int) -> Utf8String {
+  ty = #union([#int, #atomSym(sym_id(7))]);
+  dom = domain_summary_from_interval(int_interval_closed(0, 1000000));
+  plan = abi_dual_classify_default(ty, dom);
+  w = if is_atom then tagged_word_atom(val) else tagged_word_int(val);
+  match abi_dual_roundtrip_word(plan, w) {
+    #err(_) -> "err",
+    #ok((raw, dec, skips)) -> fmt_int(raw)
+      ++ ":"
+      ++ fmt_int(dec.tag)
+      ++ ":"
+      ++ fmt_int(dec.payload)
+      ++ ":"
+      ++ (if skips then "1" else "0"),
+  }
+}
+
+/// Sub-probe exercising `closure_gen`, `coll_ops`, `join_ops`, `codegen_lib`, and `abi_map`.
+local probe_runtime_surfaces_part(zm: ZirModule) -> (int, int, int, int, int) {
+  pool1, _, _ = const_blob_pool_intern(const_blob_pool_new(), [1, 2, 3]);
+  unp_ok = match ssa_val_from_slice(#boxedWord, [10, 20], 0) { #ok(u) -> u.next_pos, #err(_) -> 0 };
+  _, _ = declare_lambdas(zm);
+  lam_f = emit_lambda_trampoline_clif(
+    LambdaMeta(node: 0, body: 0, param_count: 1, capture_count: 0, clif_sym_name: "zed_lam_0", clif_id: 0),
+    true,
+    9,
+    5,
+  );
+  _ = plan_indirect_apply_clif(1, #boxedWord);
+  _ = plan_pack_words_to_slot([#i64(1)]);
+  g = RootI64Graph(ops: [#constI64(10), #constI64(32), #addI64(0, 1)], result: #some(2));
+  ev = match eval_root_i64(g) { #ok(v) -> v, #err(_) -> -1 };
+  cl_ok = match lower_root_i64_clif(g, true, #fast) { #ok(_) -> 1, #err(_) -> 0 };
+  lk = detect_linker_in_paths(["/usr/bin"], [true]);
+  coll_hit = match coll_prim_target(#arrayPush) { #none -> 0, _ -> 1 };
+  join_hit = match join_prim_symbol(#join3) { #none -> 0, _ -> 1 };
+  hint = zir_coll_elem_carrier_hint(#array(#int));
+  _ = (
+    atom_table_byte_len(),
+    aot_run_sig().params.len,
+    closure_trampoline_sig().params.len,
+    entry_wrapper_sig().params.len,
+    f32_op_flag(),
+    internal_rat_tag(),
+    val_repr_reg_count(#boxedWord),
+    const_blob_pool_len(pool1),
+    lam_f.blocks.len,
+    discard_flags_for_node(zm, 0),
+    classes_mode_for_node(zm, 0),
+    is_callback_join_prim(#join3),
+    lk,
+  );
+  (unp_ok, ev, cl_ok, coll_decl_specs().len, join_decl_specs().len + coll_hit + join_hit + hint)
+}
+
+/// Exercises `abi_dual`, `abi_map`, `closure_gen`, `coll_ops`, `join_ops`, `code_inspect`, `jit`, and `lib`.
+probe_abi_and_runtime_surfaces() -> Utf8String {
+  ty = #union([#int, #atomSym(sym_id(7))]);
+  dom = domain_summary_from_interval(int_interval_closed(0, 100));
+  b_ok = match abi_dual_plan_and_emit("f_niche", #fast, ty, dom, dual_niche_context_default()) {
+    #ok((_, _, a1, a2)) -> if a1.verified && a2.verified then 1 else 0,
+    #err(_) -> 0,
+  };
+  _ = match abi_dual_config_strategy(dual_lowering_config_new(#speed)) {
+    #monomorphizedSpeed -> 1,
+    #layoutPolymorphicWitness -> 0,
+  };
+  it0, s_main = interner_intern(interner_new(), "main");
+  zm = zir_module_new() with {
+    entry = #some(0),
+    regions = [Region(kind: #function, params: [], nodes: [], results: [])],
+    funcs = [FuncDef(name: s_main, body: 0, exported: true, span: span_synthetic())],
+  };
+  pair_ok = match abi_dual_verify_module_pair(zm) { #ok(_) -> 1, #err(_) -> 0 };
+  ek_ok = match emit_kind_parse("vcode") { #ok(k) -> emit_kind_as_str(k), #err(_) -> "err" };
+  im = inspect_module_codegen(zm, #some(it0), inspect_config_default());
+  if_ok = match inspect_function_codegen(zm, #some(it0), s_main, inspect_config_default()) {
+    #ok(_) -> 1,
+    #err(_) -> 0,
+  };
+  jp_ok = match jit_compile_plan(zm, module_rc_plan_empty(), jit_config_default()) {
+    #ok(jp) -> {
+      r1 = match jit_resolve_unique_func(jp, s_main) { #ok(_) -> 1, #err(_) -> 0 };
+      r2 = match jit_validate_call_args(jp, 0, []) { #ok -> 1, #err(_) -> 0 };
+      r3 = match validate_arg_word(word_int(5), ParamExpectation(repr: #unboxedI64, bounds: #some((0, 10)))) {
+        #ok -> 1,
+        #err(_) -> 0,
+      };
+      r1 + r2 + r3
+    },
+    #err(_) -> 0,
+  };
+  unp_ok, ev, cl_ok, c_len, j_sum = probe_runtime_surfaces_part(zm);
+  fmt_int(b_ok)
+    ++ ":"
+    ++ fmt_int(pair_ok)
+    ++ ":"
+    ++ fmt_int(unp_ok)
+    ++ ":"
+    ++ ek_ok
+    ++ ":"
+    ++ fmt_int(im.len)
+    ++ ":"
+    ++ fmt_int(if_ok)
+    ++ ":"
+    ++ fmt_int(jp_ok)
+    ++ ":"
+    ++ fmt_int(ev)
+    ++ ":"
+    ++ fmt_int(cl_ok)
+    ++ ":"
+    ++ fmt_int(c_len)
+    ++ ":"
+    ++ fmt_int(j_sum)
+}

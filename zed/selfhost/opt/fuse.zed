@@ -1,0 +1,335 @@
+//! Weld builder loop and map-filter-fold fusion engine over RVSDG `ZirModule` with self-contained
+//! `verify.cert.VerifyCert` (`#justFusion`) emission.
+//!
+//! Mirrors: crates/zed-opt/src/fuse.rs 1-to-1: [fuse_module] runs bounded fixpoint rounds (horizontal sweeps
+//! per enabled builder followed by vertical sweeps per enabled builder in `builder_order()`), committing each
+//! non-empty sweep as one contiguous BLAKE3 certificate step, and [optimize_module] chains `optimize_laws`
+//! followed by [fuse_module] under one validated `VerifyCert`.
+//!
+//! ## Invariants
+//! - A committed sweep prunes orphaned pure definitions, compacts the module with a node map, downgrades
+//!   shared container aliases, validates the module, and chains the step from the previous `after` digest.
+//! - Earlier plans' `final_fused` ids are remapped through every later compaction node map.
+//! - Zero-budget rounds probe the final graph without emitting so `budget_exhausted` is `true` iff another
+//!   real fusion opportunity remains on the final module.
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import opt.fuse.analyze.{module_fuse_view_build};
+
+import opt.fuse.commit.{FuseRunState, commit_fusion_sweep, empty_pending, plan_from_pending};
+
+import opt.fuse.emit_horizontal.{run_horizontal_fusion_sweep};
+
+import opt.fuse.emit_vertical.{run_vertical_fusion_sweep};
+
+import opt.fuse.guards.{debug_fusion_allowed};
+
+import opt.fuse.types.{
+  FuseConfig,
+  FusePassResult,
+  FusePlan,
+  PendingFusion,
+  PipelineOptConfig,
+  PipelineOptResult,
+  builder_order,
+  fuse_config_is_builder_enabled,
+  fuse_stats_default,
+};
+
+import opt.laws.{optimize_laws};
+
+import opt.laws.index.{module_index_build};
+
+import opt.laws.index_batch.{RewriteBatch, batch_new};
+
+import opt.lib.{OptError};
+
+import verify.cert.{BuilderKind, RewriteStep, VerifyCert};
+
+import verify.cert_validate.{validate_verify_cert};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.validate.{validate_module};
+
+/// Result of one sweep pass or one builder-ordered group of sweep passes.
+///
+/// ## Fields
+/// - [st]: Updated `FuseRunState`.
+/// - [changed]: `true` iff at least one sweep was committed.
+struct PassOut { st: FuseRunState, changed: bool }
+
+/// Marks [st] as having exhausted its fusion budget.
+///
+/// ## Params
+/// - [st]: Current `FuseRunState`.
+///
+/// ## Returns
+/// [st] with `stats.budget_exhausted = true`.
+local mark_exhausted(st: FuseRunState) -> FuseRunState = st with {
+  stats = st.stats with { budget_exhausted = true },
+};
+
+/// Shared tail of [run_horizontal_pass] / [run_vertical_pass] after the sweep ran.
+///
+/// ## Params
+/// - [st]: `FuseRunState` holding the sweep's module.
+/// - [interner]: Symbol `StringInterner`.
+/// - [batch]: Sweep `RewriteBatch`.
+/// - [pending]: Emitted pending fusions.
+///
+/// ## Returns
+/// [PassOut] with `changed = true` iff [pending] was non-empty and committed.
+local finish_sweep_pass(
+  st: FuseRunState,
+  interner: StringInterner,
+  batch: RewriteBatch,
+  pending: [PendingFusion],
+) -> PassOut {
+  st1 = if batch.budget_hit then mark_exhausted(st) else st;
+  if pending.len == 0 { PassOut(st: st1, changed: false) } else {
+    committed = commit_fusion_sweep(
+      st1 with { remaining = batch.remaining_budget },
+      interner,
+      batch,
+      pending,
+    );
+    PassOut(st: committed, changed: true)
+  }
+}
+
+/// Runs one horizontal sweep for [builder] and commits it when non-empty (`run_horizontal_pass`).
+///
+/// ## Params
+/// - [st]: Current `FuseRunState`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [builder]: Target `BuilderKind`.
+/// - [config]: Active `FuseConfig`.
+///
+/// ## Returns
+/// [PassOut].
+local run_horizontal_pass(
+  st: FuseRunState,
+  interner: StringInterner,
+  builder: BuilderKind,
+  config: FuseConfig,
+) -> PassOut {
+  idx = module_index_build(st.module);
+  view = module_fuse_view_build(st.module, idx, interner, config);
+  batch = batch_new(st.module, st.remaining);
+  sw = run_horizontal_fusion_sweep(st.module, idx, view, builder, config, batch);
+  finish_sweep_pass(st with { module = sw.module }, interner, sw.batch, sw.pending)
+}
+
+/// Runs one vertical sweep for [builder] and commits it when non-empty (`run_vertical_pass`).
+///
+/// ## Params
+/// - [st]: Current `FuseRunState`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [builder]: Target `BuilderKind`.
+/// - [config]: Active `FuseConfig`.
+///
+/// ## Returns
+/// [PassOut].
+local run_vertical_pass(
+  st: FuseRunState,
+  interner: StringInterner,
+  builder: BuilderKind,
+  config: FuseConfig,
+) -> PassOut {
+  idx = module_index_build(st.module);
+  view = module_fuse_view_build(st.module, idx, interner, config);
+  batch = batch_new(st.module, st.remaining);
+  sw = run_vertical_fusion_sweep(st.module, idx, view, builder, config, batch);
+  finish_sweep_pass(st with { module = sw.module }, interner, sw.batch, sw.pending)
+}
+
+/// Runs one sweep per enabled builder in `builder_order()` (one `for builder in BUILDER_ORDER` loop).
+///
+/// ## Params
+/// - [start]: Incoming [PassOut].
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Active `FuseConfig`.
+/// - [horizontal]: `true` for horizontal sweeps, `false` for vertical sweeps.
+///
+/// ## Returns
+/// [PassOut] with `changed` or-ed across all committed sweeps.
+local run_builder_sweeps(
+  start: PassOut,
+  interner: StringInterner,
+  config: FuseConfig,
+  horizontal: bool,
+) -> PassOut {
+  order = builder_order();
+  loop bi {
+    initial .acc = start;
+    // An `InvalidZir` error aborts the round like the Rust `?`.
+    while bi < order.len && acc.st.err == "";
+    builder = order[bi] else #outOfBounds -> #appender;
+    if fuse_config_is_builder_enabled(config, builder) {
+      r = if horizontal { run_horizontal_pass(acc.st, interner, builder, config) } else {
+        run_vertical_pass(acc.st, interner, builder, config)
+      };
+      acc' = PassOut(st: r.st, changed: acc.changed || r.changed);
+    };
+  }.acc
+}
+
+/// Runs one fixpoint round: horizontal sweeps when enabled, then vertical sweeps (`run_fuse_round`).
+///
+/// ## Params
+/// - [st]: Current `FuseRunState`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Active `FuseConfig`.
+///
+/// ## Returns
+/// [PassOut] whose `changed` mirrors the Rust `round_changed`.
+local run_fuse_round(st: FuseRunState, interner: StringInterner, config: FuseConfig) -> PassOut {
+  start = PassOut(st:, changed: false);
+  horiz = if config.enable_horizontal then run_builder_sweeps(start, interner, config, true) else start;
+  run_builder_sweeps(horiz, interner, config, false)
+}
+
+/// Runs up to `max_passes` fixpoint rounds, probing the final graph at zero budget without emitting.
+///
+/// ## Params
+/// - [st0]: Initial `FuseRunState`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Active `FuseConfig`.
+///
+/// ## Returns
+/// Final `FuseRunState`.
+local run_fixpoint(st0: FuseRunState, interner: StringInterner, config: FuseConfig) -> FuseRunState = loop {
+  initial .st = st0;
+  initial .done = false;
+  while !done;
+  if st.remaining > 0 && st.stats.passes_run == config.max_passes {
+    done' = true;
+  } else {
+    next_passes = if st.remaining > 0 then st.stats.passes_run + 1 else st.stats.passes_run;
+    // At zero budget the sweep probes the final graph without emitting.
+    probe_st = st with { stats = st.stats with { passes_run = next_passes, budget_exhausted = false } };
+    r = run_fuse_round(probe_st, interner, config);
+    st' = r.st;
+    // A quiet round, or an `InvalidZir` error, ends the fixpoint.
+    done' = !r.changed || r.st.err != "";
+  };
+}.st;
+
+/// Builds and validates the final `VerifyCert` (tail of `fuse_module`).
+///
+/// ## Params
+/// - [st]: Final `FuseRunState`.
+/// - [start_digest]: Initial module `Digest`.
+///
+/// ## Returns
+/// `FusePassResult`, or `OptError` on an invalid module or certificate.
+local finish_fuse_module(st: FuseRunState, start_digest: Digest) -> FusePassResult | OptError = if st.err
+  != "" { #invalidZir(st.err) } else {
+  cert = VerifyCert(initial_addr: start_digest, final_addr: st.cursor, steps: st.steps);
+  match validate_verify_cert(cert) {
+    #err(_) -> #invalidCert("emitted fusion VerifyCert failed validation"),
+    #ok -> FusePassResult(
+      module: st.module,
+      cert:,
+      plans: st.plans,
+      stats: st.stats with { cert_steps = cert.steps.len },
+    ),
+  }
+};
+
+/// Runs bounded deterministic Weld builder loop and map-filter-fold fusion on [m] (`fuse_module`).
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Active `FuseConfig`.
+///
+/// ## Returns
+/// `FusePassResult`, or `#invalidZir` / `#invalidCert`.
+fuse_module(m: ZirModule, interner: StringInterner, config: FuseConfig) -> FusePassResult
+  | OptError = match validate_module(m) {
+  #err(_) -> #invalidZir("input ZIR module failed validation"),
+  #ok -> match alpha_hash_module(m, interner) {
+    #err(_) -> #invalidZir("input ZIR alpha hashing failed"),
+    start_digest -> {
+      no_steps: [RewriteStep] = [];
+      no_plans: [FusePlan] = [];
+      st0 = FuseRunState(
+        module: m,
+        remaining: config.max_fusions,
+        cursor: start_digest,
+        steps: no_steps,
+        plans: no_plans,
+        stats: fuse_stats_default(),
+        err: "",
+      );
+      // Debug builds and `max_passes <= 0` skip fusion entirely.
+      st1 = if debug_fusion_allowed(config) && config.max_passes > 0 {
+        run_fixpoint(st0, interner, config)
+      } else { st0 };
+      finish_fuse_module(st1, start_digest)
+    },
+  },
+};
+
+/// Shifts every plan's `step_index` by [offset] (law steps precede fusion steps).
+///
+/// ## Params
+/// - [plans]: Fusion plans.
+/// - [offset]: Number of law steps.
+///
+/// ## Returns
+/// Shifted plans.
+local shift_step_indices(plans: [FusePlan], offset: int) -> [FusePlan] = loop i {
+  initial .out = plans;
+  while i < out.len;
+  p = out[i] else #outOfBounds -> plan_from_pending(empty_pending(), 0, [], [], [], -1);
+  empty_plans: [FusePlan] = [];
+  out' = out.set(i, p with { step_index = p.step_index + offset }) else #outOfBounds -> empty_plans;
+}.out;
+
+/// Runs `optimize_laws` followed by [fuse_module] and merges both certificates into one validated
+/// `VerifyCert` (`optimize_module`).
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Combined `PipelineOptConfig`.
+///
+/// ## Returns
+/// `PipelineOptResult`, or `#invalidZir` / `#invalidCert`.
+optimize_module(m: ZirModule, interner: StringInterner, config: PipelineOptConfig) -> PipelineOptResult
+  | OptError = match optimize_laws(m, interner, config.laws) {
+  #invalidZir(msg) -> #invalidZir(msg),
+  #invalidCert(msg) -> #invalidCert(msg),
+  law_res -> match fuse_module(law_res.module, interner, config.fuse) {
+    #invalidZir(msg) -> #invalidZir(msg),
+    #invalidCert(msg) -> #invalidCert(msg),
+    fuse_res -> {
+      offset = law_res.cert.steps.len;
+      steps = law_res.cert.steps ++ fuse_res.cert.steps;
+      cert = VerifyCert(
+        initial_addr: law_res.cert.initial_addr,
+        final_addr: fuse_res.cert.final_addr,
+        steps:,
+      );
+      match validate_verify_cert(cert) {
+        #err(_) -> #invalidCert("combined pipeline VerifyCert failed validation"),
+        #ok -> PipelineOptResult(
+          module: fuse_res.module,
+          cert:,
+          law_witnesses: law_res.witnesses,
+          law_stats: law_res.stats,
+          fuse_plans: shift_step_indices(fuse_res.plans, offset),
+          fuse_stats: fuse_res.stats,
+        ),
+      }
+    },
+  },
+};

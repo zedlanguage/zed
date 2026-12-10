@@ -1,0 +1,481 @@
+//! Strictly iterative `O(V + E)` trap-safe RVSDG hoisting driver and region splicer.
+//!
+//! Mirrors: crates/zed-opt/src/hoist/pass.rs in pure `SyntaxMode::DotAssign` Zed, pairing with
+//! `opt.hoist.checks` for safety, trap, and input-remapping validation.
+//!
+//! ## Invariants
+//! - Validates the input `ZirModule` before transforming and re-validates after splicing.
+//! - Every array update preserves Perceus `RC=1` linear ownership.
+//! - Region node lists are rebuilt in a single $O(V)$ pass when any node is hoisted.
+
+import ds.id.{fill_bools, set_bool, u32_max};
+
+import opt.hoist.checks.{
+  SingleOutcome,
+  check_node_safety,
+  check_trap_safety,
+  find_hoist_target,
+  hoist_set_node,
+  hoist_set_region,
+  hoist_update_output_regions,
+  remap_inputs_for_target,
+};
+
+import opt.hoist.model.{
+  HoistDirective,
+  HoistError,
+  HoistOutcome,
+  HoistPlan,
+  HoistRefusal,
+  HoistReport,
+  HoistWitness,
+  empty_hoist_directive,
+};
+
+import opt.hoist.region.{
+  RegionTree,
+  build_region_tree,
+  build_theta_invariant_param_map,
+  compute_hoist_digest,
+  compute_region_topo_orders,
+  hoist_empty_node,
+  hoist_empty_region,
+};
+
+import zir.arr.{concat_ints, get_bool, get_int};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.validate.{validate_module};
+
+/// Result of indexing plan directives by `NodeId` and collecting immediate bounds/duplicate refusals.
+///
+/// ## Fields
+/// - [by_node]: Map from valid unique `NodeId` to its `HoistDirective`.
+/// - [refusals]: Immediate `#nodeOutOfBounds` and `#duplicateDirective` refusals.
+struct IndexDirectivesOut { by_node: Map(int, HoistDirective), refusals: [HoistRefusal] }
+
+/// Mutable splice accumulator threaded across preorder traversal.
+///
+/// ## Fields
+/// - [module]: Rewritten `ZirModule` with updated node regions and input spans.
+/// - [removed_from_orig]: Per-node flag indicating removal from its original region node list.
+/// - [hoist_before]: Map from anchor `Theta` `NodeId` to hoisted nodes spliced immediately before it.
+/// - [has_hoists]: `true` when at least one node was spliced.
+struct SpliceState {
+  module: ZirModule,
+  removed_from_orig: [bool],
+  hoist_before: Map(int, [int]),
+  has_hoists: bool,
+}
+
+/// Result of evaluating and optionally splicing one candidate directive.
+///
+/// ## Fields
+/// - [state]: Updated [SpliceState].
+/// - [outcome]: `SingleOutcome` for reporting.
+struct EvalSingleOut { state: SpliceState, outcome: SingleOutcome }
+
+/// Accumulator returned after scanning one region's topological node order.
+///
+/// ## Fields
+/// - [state]: Updated [SpliceState].
+/// - [witnesses]: Accumulated `HoistWitness` array.
+/// - [refusals]: Accumulated `HoistRefusal` array.
+/// - [lazy_guarded]: Accumulated lazy-guarded `NodeId` array.
+/// - [init_cnt]: Running count of `#initOnce` hoists.
+/// - [loop_cnt]: Running count of `#loopInvariant` hoists.
+/// - [err_msg]: Non-empty pool-overflow error message if splicing failed.
+struct RegionRunAcc {
+  state: SpliceState,
+  witnesses: [HoistWitness],
+  refusals: [HoistRefusal],
+  lazy_guarded: [int],
+  init_cnt: int,
+  loop_cnt: int,
+  err_msg: Utf8String,
+}
+
+/// Indexes [plan].`directives` by `NodeId`, rejecting out-of-bounds and duplicate entries fail-closed.
+///
+/// ## Params
+/// - [module]: Validated `ZirModule`.
+/// - [plan]: Candidate `HoistPlan`.
+///
+/// ## Returns
+/// [IndexDirectivesOut] with unique in-bounds directives and initial refusals.
+local index_directives(module: ZirModule, plan: HoistPlan) -> IndexDirectivesOut {
+  res = loop i {
+    initial .mp: Map(int, HoistDirective) = Map();
+    initial .refs: [HoistRefusal] = [];
+    while i < plan.directives.len;
+    dir = plan.directives[i] else #outOfBounds -> empty_hoist_directive();
+    if dir.node < 0 || dir.node >= module.nodes.len {
+      refs' = refs.push(HoistRefusal(node: dir.node, reason: #nodeOutOfBounds));
+    } else if mp.contains(dir.node) {
+      refs' = refs.push(HoistRefusal(node: dir.node, reason: #duplicateDirective));
+    } else {
+      mp' = mp.set(dir.node, dir);
+    };
+  };
+  IndexDirectivesOut(by_node: res.mp, refusals: res.refs)
+}
+
+/// Applies the verified hoist splice for [nid] into [state] without yet rebuilding region lists.
+///
+/// ## Params
+/// - [state]: Current [SpliceState].
+/// - [nid]: Hoisted `NodeId`.
+/// - [target_region]: Destination ancestor `RegionId`.
+/// - [anchor_theta]: Anchor `Theta` `NodeId` before which [nid] will be placed.
+/// - [remapped_inputs]: Rewritten input `ValueId` list.
+///
+/// ## Returns
+/// Updated [SpliceState] or `#capacityOverflow("value_pool")` if pool exceeds `u32::MAX`.
+local apply_hoist_splice(
+  state: SpliceState,
+  nid: int,
+  target_region: int,
+  anchor_theta: int,
+  remapped_inputs: [int],
+) -> SpliceState | HoistError {
+  max_u32 = u32_max();
+  out = state.module;
+  if out.value_pool.len > max_u32 || remapped_inputs.len > max_u32 { #capacityOverflow("value_pool") } else {
+    start = out.value_pool.len;
+    out_vids = match zir_node_outputs(out, nid) { #some(xs) -> xs, #none -> [] };
+    vp1 = concat_ints(out.value_pool, remapped_inputs);
+    m1 = out with { value_pool = vp1 };
+    nd = m1.nodes[nid] else #outOfBounds -> hoist_empty_node();
+    m2 = hoist_set_node(
+      m1,
+      nid,
+      nd with { region = target_region, inputs = IdSpan(start:, len: remapped_inputs.len) },
+    );
+    m3 = hoist_update_output_regions(m2, out_vids, target_region);
+    empty_lifted: [int] = [];
+    prev_list = state.hoist_before[anchor_theta] else #notFound -> empty_lifted;
+    next_hb = state.hoist_before.set(anchor_theta, prev_list.push(nid));
+    SpliceState(
+      module: m3,
+      removed_from_orig: set_bool(state.removed_from_orig, nid, true),
+      hoist_before: next_hb,
+      has_hoists: true,
+    )
+  }
+}
+
+/// Remaps inputs for [dir].`node` and commits the hoist splice if all inputs dominate [target_region].
+///
+/// ## Params
+/// - [state]: Current [SpliceState].
+/// - [dir]: Candidate `HoistDirective`.
+/// - [from_region]: Original enclosing `RegionId`.
+/// - [from_depth]: Original loop depth.
+/// - [target_depth]: Destination loop depth.
+/// - [target_region]: Destination dominating `RegionId`.
+/// - [anchor_theta]: Anchor `Theta` `NodeId`.
+/// - [crossed_regions]: Set of crossed `#thetaBody` regions.
+/// - [inv_param_map]: Invariant `Theta` parameter map.
+/// - [tree]: Precomputed `RegionTree`.
+///
+/// ## Returns
+/// [EvalSingleOut] or `HoistError`.
+local remap_and_splice(
+  state: SpliceState,
+  dir: HoistDirective,
+  from_region: int,
+  from_depth: int,
+  target_depth: int,
+  target_region: int,
+  anchor_theta: int,
+  crossed_regions: Map(int, bool),
+  inv_param_map: Map(int, int),
+  tree: RegionTree,
+) -> EvalSingleOut | HoistError {
+  nid = dir.node;
+  orig_inputs = match zir_node_inputs(state.module, nid) { #some(xs) -> xs, #none -> [] };
+  rm = remap_inputs_for_target(
+    state.module,
+    orig_inputs,
+    target_region,
+    crossed_regions,
+    inv_param_map,
+    tree,
+  );
+  if !rm.ok { EvalSingleOut(state:, outcome: #refused(#loopVariantDependency)) } else {
+    match apply_hoist_splice(state, nid, target_region, anchor_theta, rm.remapped) {
+      #capacityOverflow(msg) -> #capacityOverflow(msg),
+      #invalidInputModule(msg) -> #invalidInputModule(msg),
+      #postHoistValidationFailed(msg) -> #postHoistValidationFailed(msg),
+      next_state -> EvalSingleOut(
+        state: next_state,
+        outcome: #hoisted(
+          HoistWitness(
+            node: nid,
+            from_region:,
+            to_region: target_region,
+            from_depth:,
+            to_depth: target_depth,
+            kind: dir.kind,
+            remapped_inputs: rm.remap_count,
+          ),
+        ),
+      ),
+    }
+  }
+}
+
+/// Evaluates all safety, trap, and invariance checks for [dir] and splices [dir].`node` if valid.
+///
+/// ## Params
+/// - [state]: Current [SpliceState].
+/// - [dir]: Candidate `HoistDirective`.
+/// - [node_kind]: Structural `NodeKind` of [dir].`node`.
+/// - [from_region]: Current enclosing `RegionId`.
+/// - [tree]: Precomputed `RegionTree`.
+/// - [inv_param_map]: Invariant `Theta` parameter map.
+/// - [plan]: Safety side tables.
+///
+/// ## Returns
+/// [EvalSingleOut] or a `HoistError` on pool overflow.
+local evaluate_and_apply_hoist(
+  state: SpliceState,
+  dir: HoistDirective,
+  node_kind: NodeKind,
+  from_region: int,
+  tree: RegionTree,
+  inv_param_map: Map(int, int),
+  plan: HoistPlan,
+) -> EvalSingleOut | HoistError {
+  nid = dir.node;
+  from_depth = get_int(tree.loop_depth, from_region, 0);
+  (target_depth, lazy_guarded) = match dir.kind {
+    #initOnce -> (0, false),
+    #loopInvariant(td, lg) -> (td, lg),
+  };
+  if from_depth == 0 { EvalSingleOut(state:, outcome: #refused(#notInLoop)) } else if target_depth
+    >= from_depth { EvalSingleOut(state:, outcome: #refused(#targetDepthNotShallower)) } else {
+    match check_node_safety(state.module, nid, node_kind, from_region, tree, plan) {
+      #okSafety -> {
+        tgt = find_hoist_target(state.module, from_region, target_depth, tree);
+        if !tgt.ok { EvalSingleOut(state:, outcome: #refused(#conditionalRegion)) } else {
+          match check_trap_safety(nid, node_kind, lazy_guarded, tgt.crossed_thetas, plan) {
+            #okTrap -> remap_and_splice(
+              state,
+              dir,
+              from_region,
+              from_depth,
+              target_depth,
+              tgt.target_region,
+              tgt.anchor_theta,
+              tgt.crossed_regions,
+              inv_param_map,
+              tree,
+            ),
+            #hoisted(w) -> EvalSingleOut(state:, outcome: #hoisted(w)),
+            #lazyGuarded -> EvalSingleOut(state:, outcome: #lazyGuarded),
+            #refused(r) -> EvalSingleOut(state:, outcome: #refused(r)),
+          }
+        }
+      },
+      reason -> EvalSingleOut(state:, outcome: #refused(reason)),
+    }
+  }
+}
+
+/// Rebuilds every region's `nodes` array in $O(V)$ time, splicing hoisted nodes before their anchor `Theta`.
+///
+/// ## Params
+/// - [out]: `ZirModule` after node-level splice updates.
+/// - [removed_from_orig]: Flags marking hoisted nodes removed from their original regions.
+/// - [hoist_before]: Map from anchor `Theta` `NodeId` to hoisted nodes placed immediately before it.
+///
+/// ## Returns
+/// Updated `ZirModule` with consistent region node lists.
+local rebuild_region_node_lists(
+  out: ZirModule,
+  removed_from_orig: [bool],
+  hoist_before: Map(int, [int]),
+) -> ZirModule {
+  empty_lifted: [int] = [];
+  loop rid {
+    initial .m = out;
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> hoist_empty_region();
+    next_nodes = loop i {
+      initial .acc: [int] = [];
+      while i < reg.nodes.len;
+      nid = get_int(reg.nodes, i, -1);
+      acc1 = if hoist_before.contains(nid) {
+        concat_ints(acc, hoist_before[nid] else #notFound -> empty_lifted)
+      } else { acc };
+      acc' = if !get_bool(removed_from_orig, nid, false) then acc1.push(nid) else acc1;
+    }.acc;
+    m' = hoist_set_region(m, rid, reg with { nodes = next_nodes });
+  }.m
+}
+
+/// Processes all directives in region [rid] along its intra-region topological order.
+///
+/// ## Params
+/// - [acc]: Running [RegionRunAcc].
+/// - [rid]: Target `RegionId`.
+/// - [order]: Topologically ordered `NodeId`s in [rid].
+/// - [directives_by_node]: Indexed candidate directives.
+/// - [tree]: Precomputed `RegionTree`.
+/// - [inv_param_map]: Invariant `Theta` parameter map.
+/// - [plan]: Safety side tables.
+///
+/// ## Returns
+/// Updated [RegionRunAcc].
+local process_region_hoists(
+  acc: RegionRunAcc,
+  rid: int,
+  order: [int],
+  directives_by_node: Map(int, HoistDirective),
+  tree: RegionTree,
+  inv_param_map: Map(int, int),
+  plan: HoistPlan,
+) -> RegionRunAcc {
+  res = loop idx {
+    initial .st = acc.state;
+    initial .ws = acc.witnesses;
+    initial .rs = acc.refusals;
+    initial .lg = acc.lazy_guarded;
+    initial .ic = acc.init_cnt;
+    initial .lc = acc.loop_cnt;
+    initial .err = acc.err_msg;
+    while idx < order.len && err == "";
+    nid = get_int(order, idx, -1);
+    if directives_by_node.contains(nid) && nid >= 0 && nid < st.module.nodes.len {
+      dir = directives_by_node[nid] else #notFound -> empty_hoist_directive();
+      nd = st.module.nodes[nid] else #outOfBounds -> hoist_empty_node();
+      match evaluate_and_apply_hoist(st, dir, nd.kind, rid, tree, inv_param_map, plan) {
+        #capacityOverflow(msg) -> {
+          err' = msg;
+        },
+        #invalidInputModule(msg) -> {
+          err' = msg;
+        },
+        #postHoistValidationFailed(msg) -> {
+          err' = msg;
+        },
+        ev -> {
+          st' = ev.state;
+          match ev.outcome {
+            #hoisted(w) -> {
+              ws' = ws.push(w);
+              match w.kind {
+                #initOnce -> {
+                  ic' = ic + 1;
+                },
+                #loopInvariant(_, _) -> {
+                  lc' = lc + 1;
+                },
+              };
+            },
+            #lazyGuarded -> {
+              lg' = lg.push(nid);
+            },
+            #refused(reason) -> {
+              rs' = rs.push(HoistRefusal(node: nid, reason:));
+            },
+          };
+        },
+      };
+    };
+  };
+  RegionRunAcc(
+    state: res.st,
+    witnesses: res.ws,
+    refusals: res.rs,
+    lazy_guarded: res.lg,
+    init_cnt: res.ic,
+    loop_cnt: res.lc,
+    err_msg: res.err,
+  )
+}
+
+/// Finalizes the hoisting pass after preorder traversal: rebuilds region lists, validates, and hashes.
+///
+/// ## Params
+/// - [run]: Completed [RegionRunAcc].
+///
+/// ## Returns
+/// `HoistOutcome` or `HoistError`.
+local finalize_hoist_run(run: RegionRunAcc) -> HoistOutcome | HoistError = if run.err_msg != "" {
+  #capacityOverflow(run.err_msg)
+} else {
+  rebuilt = if run.state.has_hoists {
+    rebuild_region_node_lists(run.state.module, run.state.removed_from_orig, run.state.hoist_before)
+  } else { run.state.module };
+  match validate_module(rebuilt) {
+    #err(ze) -> #postHoistValidationFailed(zir_error_show(ze)),
+    #ok -> {
+      hoist_digest = compute_hoist_digest(run.witnesses, run.lazy_guarded, run.refusals);
+      report = HoistReport(
+        witnesses: run.witnesses,
+        refusals: run.refusals,
+        lazy_guarded_nodes: run.lazy_guarded,
+        hoisted_init_once: run.init_cnt,
+        hoisted_loop_invariant: run.loop_cnt,
+        refused_unsafe_count: run.refusals.len,
+        hoist_digest:,
+      );
+      HoistOutcome(module: rebuilt, report:)
+    },
+  }
+};
+
+/// Runs strictly iterative $O(V + E)$ soft-reactive hoisting over [module] according to [plan].
+///
+/// Independently re-verifies purity, `@cryptosafe`/`#secret` ceilings, conditional boundaries, trap safety,
+/// and loop invariance before moving any node, and validates both input and output modules.
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [plan]: Candidate `HoistPlan` with directives and safety side tables.
+///
+/// ## Returns
+/// `HoistOutcome` carrying the validated rewritten module and canonical report, or a `HoistError` if
+/// validation fails or pool capacity overflows.
+hoist_invariant_subgraphs(module: ZirModule, plan: HoistPlan) -> HoistOutcome
+  | HoistError = match validate_module(module) {
+  #err(ze) -> #invalidInputModule(zir_error_show(ze)),
+  #ok -> {
+    tree = build_region_tree(module);
+    inv_param_map = build_theta_invariant_param_map(module);
+    region_orders = compute_region_topo_orders(module);
+    idx_out = index_directives(module, plan);
+    empty_ord: [int] = [];
+    st0 = SpliceState(
+      module:,
+      removed_from_orig: fill_bools(module.nodes.len, false),
+      hoist_before: Map(),
+      has_hoists: false,
+    );
+    acc0 = RegionRunAcc(
+      state: st0,
+      witnesses: [],
+      refusals: idx_out.refusals,
+      lazy_guarded: [],
+      init_cnt: 0,
+      loop_cnt: 0,
+      err_msg: "",
+    );
+    // Traverse regions outermost-first and nodes in intra-region topological order.
+    run = loop pi {
+      initial .acc = acc0;
+      while pi < tree.preorder.len && acc.err_msg == "";
+      rid = get_int(tree.preorder, pi, -1);
+      ord = region_orders[rid] else #outOfBounds -> empty_ord;
+      acc' = process_region_hoists(acc, rid, ord, idx_out.by_node, tree, inv_param_map, plan);
+    }.acc;
+    finalize_hoist_run(run)
+  },
+};

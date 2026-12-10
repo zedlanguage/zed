@@ -1,0 +1,292 @@
+//! Flat-trampoline `Prim::Group` (with `O(1)` linked-list buckets) and monotone join-semilattice `fix`
+//! evaluation (`zed/selfhost/kernel/eval_group_lattice.zed`).
+//!
+//! Extracted from `crates/zed-kernel/src/eval_trampoline.rs` to keep every module under 500 LOC.
+
+import intern.interner.{SymId};
+
+import kernel.coll_store.{coll_store_pvec_root};
+
+import kernel.error.{opt_val_none, opt_val_some};
+
+import kernel.eval_fuel.{invoke_closure_with_fuel};
+
+import kernel.eval_hooks.{
+  EvalBreakFrameRes,
+  EvalBreakMapRes,
+  EvalHooks,
+  FrameStepRes,
+  call_materialize_family_id,
+};
+
+import kernel.eval_state.{
+  EvalSession,
+  session_alloc_val,
+  session_consume_fuel,
+  session_push_pure_ctx,
+  session_with_va,
+};
+
+import kernel.eval_types.{Frame, GroupStepState, LatticeFixState};
+
+import kernel.family.{family_ensure_id, family_is_family_value, family_is_unbounded};
+
+import kernel.family_mat.{materialize_finite_lazy_deep, normalize_key_if_lazy};
+
+import kernel.family_prims_win.{propagate_two_atoms};
+
+import kernel.family_trie.{val_cache_key};
+
+import kernel.pseq.{pseq_to_vec};
+
+import kernel.value_coll_sort.{val_family_new};
+
+import kernel.value_ord_traits.{val_eq};
+
+import kernel.value_types.{FamilyEntry, TermId, ValId, val_get, val_is_atom};
+
+import num.int.{int_from_zed};
+
+/// Materializes a family, range, tuple, or `PVec` into `[FamilyEntry]` for `Prim::Group`.
+local materialize_group_entries(s: EvalSession, h: EvalHooks, val: ValId) -> EvalBreakMapRes = match val_get(
+  s.store.vals,
+  val,
+) {
+  #family(es) -> #ok(s, es),
+  #tuple(xs) -> {
+    st = loop i {
+      initial .cs = s;
+      initial .es: [FamilyEntry] = [];
+      while i < xs.len;
+      (s1, ik) = session_alloc_val(cs, #int(int_from_zed(i)));
+      cs' = s1;
+      es' = es.push(FamilyEntry(key: ik, val: xs[i] else #outOfBounds -> ValId(raw: 0)));
+    };
+    #ok(st.cs, st.es)
+  },
+  #lazy(fid) -> {
+    pv = coll_store_pvec_root(s.store, fid);
+    if pv.valid {
+      raw_ids = pseq_to_vec(s.store.pvecs, pv.root);
+      st = loop i {
+        initial .cs = s;
+        initial .es: [FamilyEntry] = [];
+        while i < raw_ids.len;
+        (s1, ik) = session_alloc_val(cs, #int(int_from_zed(i)));
+        cs' = s1;
+        es' = es.push(FamilyEntry(key: ik, val: ValId(raw: raw_ids[i] else #outOfBounds -> 0)));
+      };
+      #ok(st.cs, st.es)
+    } else if family_is_unbounded(s.families, fid) { #brk(s, #err(#unboundedFamily("group"))) } else {
+      (st1, fa1, cid) = family_ensure_id(s.store, s.families, val);
+      s1 = s with { store = st1, families = fa1 };
+      if !cid.valid { #brk(s1, #err(#typeMismatch(#group))) } else {
+        call_materialize_family_id(s1, h, cid.fid)
+      }
+    }
+  },
+  _ -> {
+    (st1, fa1, cid) = family_ensure_id(s.store, s.families, val);
+    s1 = s with { store = st1, families = fa1 };
+    if !cid.valid { #brk(s1, #err(#typeMismatch(#group))) } else if family_is_unbounded(
+      s1.families,
+      cid.fid,
+    ) { #brk(s1, #err(#unboundedFamily("group"))) } else { call_materialize_family_id(s1, h, cid.fid) }
+  },
+};
+
+/// Starts `Prim::Group` on the flat trampoline (`start_prim_group`).
+start_prim_group(
+  s: EvalSession,
+  h: EvalHooks,
+  args: [ValId],
+  frames: [Frame],
+) -> EvalBreakFrameRes = if args.len != 2 { #brk(s, #err(#typeMismatch(#group)), frames) } else {
+  fam_val = args[0] else #outOfBounds -> ValId(raw: 0);
+  key_fn = args[1] else #outOfBounds -> ValId(raw: 0);
+  va = s.store.vals;
+  if val_is_atom(va, fam_val) || val_is_atom(va, key_fn) {
+    fam_ok = family_is_family_value(s.families, va, fam_val)
+      || match val_get(va, fam_val) {
+        #tuple(_) -> true,
+        #lazy(fid) -> coll_store_pvec_root(s.store, fid).valid,
+        _ -> false,
+      };
+    is_cl = match val_get(va, key_fn) { #closure(_) -> true, _ -> false };
+    match propagate_two_atoms(s, #group, fam_val, key_fn, fam_ok, is_cl) {
+      #brk(s1, b) -> #brk(s1, b, frames),
+      #ok(s1, v) -> #ok(s1, #next(#apply(v)), frames),
+    }
+  } else {
+    match materialize_group_entries(s, h, fam_val) {
+      #brk(s1, b) -> #brk(s1, b, frames),
+      #ok(s1, entries) -> if entries.len == 0 {
+        (s2, emp) = session_alloc_val(s1, #family([]));
+        #ok(s2, #next(#apply(emp)), frames)
+      } else {
+        two_arg = match val_get(s1.store.vals, key_fn) { #closure(c) -> c.params.len == 2, _ -> false };
+        df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+        e0 = entries[0] else #outOfBounds -> df;
+        call_args = if two_arg then [e0.key, e0.val] else [e0.val];
+        gs = GroupStepState(
+          entries:,
+          pos: 1,
+          key_fn:,
+          two_arg:,
+          cur_k: e0.key,
+          cur_v: e0.val,
+          bucket_keys: [],
+          bucket_head: [],
+          bucket_tail: [],
+          bucket_by_ks: Map(),
+          item_entry: [],
+          item_next: [],
+        );
+        fs1 = frames.push(#groupStep(gs));
+        match invoke_closure_with_fuel(s1, key_fn, call_args, fs1) {
+          #err(e) -> #brk(s1, #err(e), fs1),
+          #ok(s2, fr, fs2) -> #ok(s2, fr, fs2),
+        }
+      },
+    }
+  }
+};
+
+/// Materializes all `GroupStepState` flat bucket lists into the canonical outer `Value::Family`.
+local finish_group_buckets(s: EvalSession, st: GroupStepState) -> (EvalSession, ValId) {
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  lp = loop i {
+    initial .va = s.store.vals;
+    initial .outer: [FamilyEntry] = [];
+    while i < st.bucket_keys.len;
+    gk = st.bucket_keys[i] else #outOfBounds -> ValId(raw: 0);
+    head = st.bucket_head[i] else #outOfBounds -> -1;
+    inner = loop {
+      initial idx = head;
+      initial .es: [FamilyEntry] = [];
+      while idx >= 0;
+      es' = es.push(st.item_entry[idx] else #outOfBounds -> df);
+      idx' = st.item_next[idx] else #outOfBounds -> -1;
+    }.es;
+    (va1, iv) = val_family_new(va, inner);
+    va' = va1;
+    outer' = outer.push(FamilyEntry(key: gk, val: iv));
+  };
+  (va_fin, out_v) = val_family_new(lp.va, lp.outer);
+  (session_with_va(s, va_fin), out_v)
+}
+
+/// Steps one `GroupStep` entry in `O(1)` using flat linked-list buckets (`step_group_entry`).
+step_group_entry(
+  s: EvalSession,
+  h: EvalHooks,
+  st: GroupStepState,
+  gv: ValId,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match normalize_key_if_lazy(s, h, gv) {
+  #brk(s1, b) -> #brk(s1, b, frames),
+  #ok(s1, gk) -> {
+    ks = val_cache_key(s1.store.vals, gk);
+    item_idx = st.item_entry.len;
+    ie1 = st.item_entry.push(FamilyEntry(key: st.cur_k, val: st.cur_v));
+    in1 = st.item_next.push(-1);
+    st1 = if ks in st.bucket_by_ks {
+      bidx = st.bucket_by_ks.get(ks) else #notFound -> 0;
+      tail = st.bucket_tail[bidx] else #outOfBounds -> -1;
+      in2 = if tail >= 0 then (in1.set(tail, item_idx) else #outOfBounds -> in1) else in1;
+      bt1 = st.bucket_tail.set(bidx, item_idx) else #outOfBounds -> st.bucket_tail;
+      st with { bucket_tail = bt1, item_entry = ie1, item_next = in2 }
+    } else {
+      bidx = st.bucket_keys.len;
+      st with {
+        bucket_keys = st.bucket_keys.push(gk),
+        bucket_head = st.bucket_head.push(item_idx),
+        bucket_tail = st.bucket_tail.push(item_idx),
+        bucket_by_ks = st.bucket_by_ks.set(ks, bidx),
+        item_entry = ie1,
+        item_next = in1,
+      }
+    };
+    if st1.pos < st1.entries.len {
+      df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+      nxt = st1.entries[st1.pos] else #outOfBounds -> df;
+      call_args = if st1.two_arg then [nxt.key, nxt.val] else [nxt.val];
+      st2 = st1 with { pos = st1.pos + 1, cur_k = nxt.key, cur_v = nxt.val };
+      fs1 = frames.push(#groupStep(st2));
+      match invoke_closure_with_fuel(s1, st2.key_fn, call_args, fs1) {
+        #err(e) -> #brk(s1, #err(e), fs1),
+        #ok(s2, fr, fs2) -> #ok(s2, fr, fs2),
+      }
+    } else {
+      (s2, out_v) = finish_group_buckets(s1, st1);
+      #ok(s2, #next(#apply(out_v)), frames)
+    }
+  },
+};
+
+/// Starts a monotone join-semilattice `fix` on the flat trampoline (`start_lattice_fix`).
+start_lattice_fix(
+  s: EvalSession,
+  h: EvalHooks,
+  self_var: SymId,
+  init_val: ValId,
+  step: TermId,
+  join: ValId,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match session_consume_fuel(s) {
+  #err(e) -> #brk(s, #err(e), frames),
+  #ok(s0) -> match materialize_finite_lazy_deep(s0, h, init_val) {
+    #brk(s1, b) -> #brk(s1, b, frames),
+    #ok(s1, current) -> {
+      s2 = session_push_pure_ctx(s1, #fix, [], false);
+      prev = if self_var.raw in s2.env {
+        opt_val_some(s2.env.get(self_var.raw) else #notFound -> ValId(raw: 0))
+      } else { opt_val_none() };
+      s3 = s2 with { env = s2.env.set(self_var.raw, current) };
+      fs1 = frames
+        .push(#popPureCtx(0))
+        .push(#latticeStep(LatticeFixState(self_var:, current:, step:, join:)))
+        .push(#restoreBind(self_var, prev));
+      #ok(s3, #next(#eval(step)), fs1)
+    },
+  },
+};
+
+/// Applies `Frame::LatticeStep`, invoking `join(current, next_raw)` (`step_lattice_step`).
+step_lattice_step(
+  s: EvalSession,
+  st: LatticeFixState,
+  next_raw: ValId,
+  frames: [Frame],
+) -> FrameStepRes = invoke_closure_with_fuel(
+  s,
+  st.join,
+  [st.current, next_raw],
+  frames.push(#latticeJoin(st)),
+);
+
+/// Applies `Frame::LatticeJoin`, looping until `joined == current` (`step_lattice_join`).
+step_lattice_join(
+  s: EvalSession,
+  h: EvalHooks,
+  st: LatticeFixState,
+  joined_raw: ValId,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match materialize_finite_lazy_deep(s, h, joined_raw) {
+  #brk(s1, b) -> #brk(s1, b, frames),
+  #ok(s1, joined) -> if val_eq(s1.store.vals, joined, st.current) {
+    #ok(s1, #next(#apply(st.current)), frames)
+  } else {
+    match session_consume_fuel(s1) {
+      #err(e) -> #brk(s1, #err(e), frames),
+      #ok(s2) -> {
+        prev = if st.self_var.raw in s2.env {
+          opt_val_some(s2.env.get(st.self_var.raw) else #notFound -> ValId(raw: 0))
+        } else { opt_val_none() };
+        s3 = s2 with { env = s2.env.set(st.self_var.raw, joined) };
+        fs1 = frames.push(#latticeStep(st with { current = joined })).push(#restoreBind(st.self_var, prev));
+        #ok(s3, #next(#eval(st.step)), fs1)
+      },
+    }
+  },
+};

@@ -1,0 +1,57 @@
+//! Native 128-bit SIMD `swizzle` LUT 1D dot product CLIF IR builder (`#t1_58`/`#i2`/`#u2`/`#i4`/`#u4`).
+//!
+//! Mirrors: crates/zed-codegen/src/quant_simd/ir_lut.rs
+
+import codegen.quant_simd.ir_bits_i8.{emit_i8x16_dot_step, init_quant_sig};
+
+import codegen.quant_simd.types.{
+  LutQuantFormat,
+  lut_format_decode_nibble_scalar,
+  lut_format_decode_two_bit,
+  lut_format_elems_per_byte,
+};
+
+import codegen.s2_core.bits.{int_str, u8_wrap};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk};
+
+/// Builds the 16-byte `(even, odd)` decode LUT tables for 2-bit formats (`4` elems/byte).
+two_bit_nibble_luts(fmt: LutQuantFormat) -> ([int], [int]) {
+  st = loop nib {
+    initial .even: [int] = [];
+    initial .odd: [int] = [];
+    while nib < 16;
+    even' = even.push(u8_wrap(lut_format_decode_two_bit(fmt, bitAnd(nib, 3))));
+    odd' = odd.push(u8_wrap(lut_format_decode_two_bit(fmt, shr(nib, 2))));
+  };
+  (st.even, st.odd)
+}
+
+/// Builds the 16-byte nibble decode LUT table for 4-bit formats (`2` elems/byte).
+four_bit_nibble_lut(fmt: LutQuantFormat) -> [int] {
+  loop nib {
+    initial .out: [int] = [];
+    while nib < 16;
+    out' = out.push(u8_wrap(lut_format_decode_nibble_scalar(fmt, nib)));
+  }.out
+}
+
+/// Emits native 128-bit SIMD `swizzle` LUT 1D dot product CLIF IR for [fmt].
+build_quant_lut_dot_ir(symbol: Utf8String, fmt: LutQuantFormat) -> ClifFunc {
+  is_four = lut_format_elems_per_byte(fmt) == 4;
+  step = if is_four then 64 else 32;
+  f0 = clif_emit(init_quant_sig(symbol), "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):");
+  (f1, vhdr) = clif_fresh_blk(f0);
+  (f2, thdr) = clif_fresh_blk(f1);
+  f3 = clif_emit(f2, "  ; quant_lut_dot elem_step=" ++ int_str(step));
+  f4 = clif_emit(f3, "  jump " ++ vhdr ++ "(0, 0)");
+  f5 = clif_emit(f4, vhdr ++ "(ie: i64, acc: i64):");
+  f6 = clif_emit(f5, "  w_vec = load.i8x16 notrap v0+byte_off");
+  f7 = clif_emit(f6, "  d_lo = swizzle.i8x16 lut_a, (band w_vec, 0x0f)");
+  f8 = clif_emit(f7, "  d_hi = swizzle.i8x16 lut_b, (band (ushr w_vec, 4), 0x0f)");
+  f9 = clif_emit(f8, "  a0 = load.i8x16 notrap v1+ie");
+  (f10, dot_v) = emit_i8x16_dot_step(f9, #signedSigned, "d_lo", "a0", "splat.i32x4 0");
+  f11 = clif_emit(f10, "  jump " ++ thdr ++ "(ie, iadd acc, hsum(" ++ dot_v ++ "))");
+  f12 = clif_emit(f11, thdr ++ "(it: i64, sum: i64):");
+  clif_emit(f12, "  return sum")
+}

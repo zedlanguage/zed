@@ -1,0 +1,210 @@
+//! Static catalog entries (`19..29`) covering `LoopAndRegion` and `Vectorize` phases.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/catalog_loop.rs (`19..29`) verbatim; entries `29..38` live in
+//! `opt.strategy.catalog_loop_mem` so every file stays well under 500 LOC.
+//!
+//! ## Invariants
+//! - Every string, complexity class, prerequisite slice, conflict slice, and safety flag matches Rust
+//!   `crates/zed-opt/src/strategy/catalog_loop.rs` byte-for-byte.
+
+import opt.strategy.types.{ClassicalPassEntry};
+
+/// Returns the survey entry for `Licm` (`licm` | `lim`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#licm`.
+e_licm() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #licm,
+  origin: #shared,
+  phase: #loopAndRegion,
+  llvm_name: "licm",
+  gcc_name: "lim",
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  disposition: #simplifiedToLinearProof,
+  zed_static_proof: "Pure Theta dataflow edges + failure-atom typing certify exact invariant hoisting",
+  requires_phases: [#loopSimplifyLcssa, #functionAttrs],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `IndVarSimplifyScev` (`indvars/scalar-evolution` | `ivcanon/scev`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#indVarSimplifyScev`.
+e_ind_var_simplify_scev() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #indVarSimplifyScev,
+  origin: #shared,
+  phase: #loopAndRegion,
+  llvm_name: "indvars/scalar-evolution",
+  gcc_name: "ivcanon/scev",
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  disposition: #simplifiedToLinearProof,
+  zed_static_proof: "Declarative Fam/Gen index bounds + carried EdgeFact interval/UTVPI summaries",
+  requires_phases: [#loopSimplifyLcssa],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `LoopUnswitch` (`simple-loop-unswitch` | `unswitch`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#loopUnswitch`.
+e_loop_unswitch() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #loopUnswitch,
+  origin: #shared,
+  phase: #loopAndRegion,
+  llvm_name: "simple-loop-unswitch",
+  gcc_name: "unswitch",
+  classical_cost: #exponentialWorstCase,
+  zed_cost: #oN,
+  disposition: #retainedInZedOpt,
+  zed_static_proof: "Three-region tile_middle_unswitch_boundaries yields branchless interior loops",
+  requires_phases: [#loopSimplifyLcssa],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: false,
+);
+
+/// Returns the survey entry for `LoopFusionDeforest` (`loop-fusion` | `ldist`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#loopFusionDeforest`.
+e_loop_fusion_deforest() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #loopFusionDeforest,
+  origin: #shared,
+  phase: #loopAndRegion,
+  llvm_name: "loop-fusion",
+  gcc_name: "ldist",
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  disposition: #handledByWeldFusion,
+  zed_static_proof: "Weld Appender/Merger/DictMerger/VecMerger fusion + zero-materialization deforestation",
+  requires_phases: [#loopSimplifyLcssa],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `LoopIdiomRecognize` (`loop-idiom` | `ldist-pattern`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#loopIdiomRecognize`.
+e_loop_idiom_recognize() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #loopIdiomRecognize,
+  origin: #shared,
+  phase: #loopAndRegion,
+  llvm_name: "loop-idiom",
+  gcc_name: "ldist-pattern",
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  disposition: #retainedInZedOpt,
+  zed_static_proof: "Closed dispatch table for Fold, ScanFSM, NTT+CRT convolution, and Newton fixpoints",
+  requires_phases: [#indVarSimplifyScev],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: false,
+);
+
+/// Returns the survey entry for `LoopUnroll` (`loop-unroll` | `cunroll/unroll`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#loopUnroll`.
+e_loop_unroll() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #loopUnroll,
+  origin: #shared,
+  phase: #loopAndRegion,
+  llvm_name: "loop-unroll",
+  gcc_name: "cunroll/unroll",
+  classical_cost: #oNLogN,
+  zed_cost: #oN,
+  disposition: #handledByLowerOrCodegen,
+  zed_static_proof: "Checked-in reproducible autotune manifests select register-tiling unroll factors",
+  requires_phases: [#indVarSimplifyScev],
+  invalidates_or_conflicts: [#loopVectorize],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `PolyhedralPollyGraphite` (`polly` | `graphite`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#polyhedralPollyGraphite`.
+e_polyhedral_polly_graphite() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #polyhedralPollyGraphite,
+  origin: #shared,
+  phase: #loopAndRegion,
+  llvm_name: "polly",
+  gcc_name: "graphite",
+  classical_cost: #exponentialWorstCase,
+  zed_cost: #oNLogN,
+  disposition: #simplifiedToLinearProof,
+  zed_static_proof: "Declarative Fam/Reindex + DdgEdgeRank wavefronts + bijective ZirLayout swizzles",
+  requires_phases: [#indVarSimplifyScev],
+  invalidates_or_conflicts: [#loopUnroll],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `FastMathReassoc` (`fast-math` | `funsafe-math-optimizations`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#fastMathReassoc`.
+e_fast_math_reassoc() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #fastMathReassoc,
+  origin: #shared,
+  phase: #loopAndRegion,
+  llvm_name: "fast-math",
+  gcc_name: "funsafe-math-optimizations",
+  classical_cost: #oN,
+  zed_cost: #o1,
+  disposition: #rejectedForSoundness,
+  zed_static_proof: "Strict IEEE 754 default forbids silent FP drift without explicit @approx + FPTaylor",
+  requires_phases: [],
+  invalidates_or_conflicts: [#reassociate],
+  debug_safe: false,
+  cryptosafe_safe: false,
+);
+
+/// Returns the survey entry for `LoopVectorize` (`loop-vectorize` | `vect`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#loopVectorize`.
+e_loop_vectorize() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #loopVectorize,
+  origin: #shared,
+  phase: #vectorize,
+  llvm_name: "loop-vectorize",
+  gcc_name: "vect",
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  disposition: #handledByLowerOrCodegen,
+  zed_static_proof: "Alias-free Fam/Fold data parallelism + EVL masked tails guarded by cert.is_affine",
+  requires_phases: [#indVarSimplifyScev],
+  invalidates_or_conflicts: [#loopUnroll],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `SlpVectorizer` (`slp-vectorizer` | `slp-vect`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#slpVectorizer`.
+e_slp_vectorizer() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #slpVectorizer,
+  origin: #shared,
+  phase: #vectorize,
+  llvm_name: "slp-vectorizer",
+  gcc_name: "slp-vect",
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  disposition: #handledByLowerOrCodegen,
+  zed_static_proof: "Structured tensor/tuple lanes + certified bijective AoS-to-SoA ZirLayout remaps",
+  requires_phases: [#instCombineMatchPd],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);

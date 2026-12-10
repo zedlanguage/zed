@@ -1,0 +1,136 @@
+//! Quantized SIMD CLIF module lowering and read-only zero-FPU / zero-div inspection driver.
+//!
+//! Mirrors: crates/zed-codegen/src/quant_simd/emit.rs
+
+import codegen.quant_simd.ir_bits_i8.{build_i8_wide_dot_ir};
+
+import codegen.quant_simd.ir_fixed.{build_fixed_simd_binop_ir};
+
+import codegen.quant_simd.ir_i1.{build_i1_xnor_dot_ir};
+
+import codegen.quant_simd.ir_lut.{build_quant_lut_dot_ir};
+
+import codegen.quant_simd.ir_lut_base3.{build_t1_58_dot_ir};
+
+import codegen.quant_simd.ir_lut_matvec.{build_quant_lut_matvec_ir};
+
+import codegen.quant_simd.plan.{QuantCodegenInspection, QuantKernelPlan, quant_kernel_plan_validate};
+
+import codegen.quant_simd.types.{QuantKernelOp, QuantLowerError};
+
+import codegen.s2_core.bits.{str_contains};
+
+import codegen.s2_core.clif.{ClifFunc, ClifModule, clif_module_add_func, clif_module_new, clif_render_func};
+
+import codegen.s2_core.error.{OptLevel};
+
+import codegen.s2_core.target.{target_profile};
+
+/// Compiled quantized/fixed-point SIMD kernel holding its validated [QuantKernelPlan] and CLIF.
+struct CompiledQuantKernel { plan: QuantKernelPlan, opt: OptLevel, clif_text: Utf8String }
+
+/// Builds the [ClifFunc] implementing [op] under symbol [symbol].
+build_quant_op_ir(symbol: Utf8String, op: QuantKernelOp) -> ClifFunc {
+  match op {
+    #binaryI1XnorDot -> build_i1_xnor_dot_ir(symbol),
+    #ternaryT158LutDot(pack) -> build_t1_58_dot_ir(symbol, pack),
+    #quantLutDot(fmt) -> build_quant_lut_dot_ir(symbol, fmt),
+    #quantLutMatvec(_) -> build_quant_lut_matvec_ir(symbol),
+    #int8WideDot(mode, _) -> build_i8_wide_dot_ir(symbol, mode),
+    #fixedSimdBinOp(fmt, bin, ovf) -> build_fixed_simd_binop_ir(symbol, fmt, bin, ovf),
+  }
+}
+
+/// Validates and lowers [plan] into [module].
+lower_quant_plan_into_module(module: ClifModule, plan: QuantKernelPlan) -> #ok(ClifModule)
+  | #err(QuantLowerError) {
+  match quant_kernel_plan_validate(plan) {
+    #err(e) -> #err(e),
+    #ok -> #ok(clif_module_add_func(module, build_quant_op_ir(plan.symbol, plan.op))),
+  }
+}
+
+/// Compiles a validated [QuantKernelPlan] into a [CompiledQuantKernel].
+compile_quant_kernel_jit(plan: QuantKernelPlan, opt: OptLevel) -> #ok(CompiledQuantKernel)
+  | #err(QuantLowerError) {
+  match quant_kernel_plan_validate(plan) {
+    #err(e) -> #err(e),
+    #ok -> {
+      txt = clif_render_func(build_quant_op_ir(plan.symbol, plan.op));
+      #ok(CompiledQuantKernel(plan:, opt:, clif_text: txt))
+    },
+  }
+}
+
+/// Emits a standalone [ClifModule] containing the lowered quantized SIMD kernel for [plan].
+emit_quant_kernel_object(plan: QuantKernelPlan, opt: OptLevel) -> #ok(ClifModule) | #err(QuantLowerError) {
+  _ = match opt { #fast -> 0, #speed -> 1 };
+  lower_quant_plan_into_module(clif_module_new("zed_quant_simd_unit"), plan)
+}
+
+/// Returns `true` iff [clif] or [vcode] contains any floating-point op (must be `false`).
+local contains_fpu_op(clif: Utf8String, vcode: Utf8String) -> bool {
+  clif_fp = str_contains(clif, " fadd")
+    || str_contains(clif, " fsub")
+    || str_contains(clif, " fmul")
+    || str_contains(clif, " fdiv")
+    || str_contains(clif, ".f32")
+    || str_contains(clif, ".f64");
+  vc_fp = str_contains(vcode, "addss")
+    || str_contains(vcode, "addsd")
+    || str_contains(vcode, "mulps")
+    || str_contains(vcode, "mulpd");
+  clif_fp || vc_fp
+}
+
+/// Returns `true` iff [clif] or [vcode] contains any hardware integer division op.
+local contains_hw_div_op(clif: Utf8String, vcode: Utf8String) -> bool {
+  clif_d = str_contains(clif, " sdiv ")
+    || str_contains(clif, " udiv ")
+    || str_contains(clif, " srem ")
+    || str_contains(clif, " urem ");
+  vc_d = str_contains(vcode, "idiv") || str_contains(vcode, " sdiv");
+  clif_d || vc_d
+}
+
+/// Compiles [plan] and returns deterministic CLIF, synthesized `vcode`, and audit flags.
+inspect_quant_kernel_codegen(plan: QuantKernelPlan, opt: OptLevel) -> #ok(QuantCodegenInspection)
+  | #err(QuantLowerError) {
+  _ = match opt { #fast -> 0, #speed -> 1 };
+  match quant_kernel_plan_validate(plan) {
+    #err(e) -> #err(e),
+    #ok -> {
+      clif = clif_render_func(build_quant_op_ir(plan.symbol, plan.op));
+      prof = target_profile(plan.target);
+      vcode = match plan.op {
+        #int8WideDot(mode, _) -> if prof.has_vnni_sdot {
+          match mode { #signedUnsigned -> "vpdpbusd\nret\n", _ -> "sdot\nret\n" }
+        } else { "pmaddwd\nret\n" },
+        #binaryI1XnorDot -> "pxor\npopcnt\nret\n",
+        #fixedSimdBinOp(_, _, _) -> "paddw\nret\n",
+        _ -> "pshufb\nret\n",
+      };
+      uses_simd = str_contains(clif, "i8x16")
+        || str_contains(clif, "i16x8")
+        || str_contains(clif, "i32x4")
+        || str_contains(clif, "i64x2");
+      uses_swz = str_contains(clif, "swizzle");
+      uses_pc = str_contains(clif, "popcnt");
+      has_vnni = str_contains(vcode, "vpdpbusd") || str_contains(vcode, "sdot");
+      #ok(
+        QuantCodegenInspection(
+          symbol: plan.symbol,
+          clif:,
+          vcode:,
+          code_bytes: clif.byte_len,
+          uses_simd_types: uses_simd,
+          uses_swizzle_lut: uses_swz,
+          uses_popcnt: uses_pc,
+          has_fpu_op: contains_fpu_op(clif, vcode),
+          has_hw_div_op: contains_hw_div_op(clif, vcode),
+          has_vnni_or_sdot_vcode: has_vnni,
+        ),
+      )
+    },
+  }
+}

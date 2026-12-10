@@ -1,0 +1,252 @@
+//! Zero-allocation stack `@fuel(n)` runtime counter lowering and ZIR return-type widening.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_lower_fuel.rs
+
+import codegen.s3_core.abi.{ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrModule,
+  IrSig,
+  IrType,
+  func_val_map_new,
+  ir_create_block,
+  ir_func_new,
+  ir_module_declare_func,
+  ir_module_new,
+  ir_switch_to_block,
+};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_node_outs, s3_region_at};
+
+import codegen.ssa_lower_fuel.cleanup.{
+  emit_apply_early_exit,
+  emit_fuel_exhausted_return,
+  emit_fuel_shadow_drops,
+  emit_fuel_shadow_inc,
+  emit_theta_early_exit,
+};
+
+import codegen.ssa_lower_fuel.ledger.{FuelRcLedger, fuel_rc_ledger_new};
+
+import codegen.ssa_lower_fuel.scc.{FuelLimits, FuelSccPlan, fuel_limits_limit_of, fuel_scc_plan_build};
+
+import codegen.ssa_lower_fuel.trampoline.{
+  FUEL_TRIPPED_OFFSET,
+  define_fuel_trampoline_sig,
+  emit_fuel_step_branch_ir,
+  emit_post_external_direct_fuel_check,
+  emit_post_non_scc_fuel_check,
+  mark_fuel_tripped_ir,
+};
+
+import intern.interner.{sym_id};
+
+import num.error.{int_dec_str};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+/// Active per-function fuel lowering context held while lowering a fueled worker.
+///
+/// ## Fields
+/// - [func_id]: Active ZIR `FuncId`.
+/// - [fuel_ptr]: SSA register holding the 16-byte stack counter pointer.
+/// - [needs_stack_guard]: Whether stack guard enter/leave is active.
+/// - [fuel_shadow_mask]: Bitmask of parameters carrying guarded entry shadow refs.
+struct ActiveFuelCtx { func_id: FuncId, fuel_ptr: int, needs_stack_guard: bool, fuel_shadow_mask: int }
+
+/// Updates `edge_facts[vid]` in place (`RC=1`) to admit `#atomSym(fuel_atom)`.
+///
+/// ## Params
+/// - [efs]: Edge fact array.
+/// - [vid]: Target `ValueId`.
+/// - [fuel_atom]: Raw `SymId` of `#fuelExhausted`.
+///
+/// ## Returns
+/// Updated edge fact array.
+local widen_edge_fact(efs: [EdgeFact], vid: ValueId, fuel_atom: int) -> [EdgeFact] {
+  if vid < 0 || vid >= efs.len { efs } else {
+    ef = efs[vid] else #outOfBounds -> edge_fact_unknown();
+    atom_ty = #atomSym(sym_id(fuel_atom));
+    next_ty = match ef.ty {
+      #unknown -> #unknown,
+      #state(s) -> #state(s),
+      #union(arms) -> {
+        has = loop i {
+          initial .hit = false;
+          while i < arms.len && !hit;
+          hit' = match arms[i] else #outOfBounds -> #unknown {
+            #atomSym(s) -> if s.raw == fuel_atom then true else hit,
+            _ -> hit,
+          };
+        }.hit;
+        if has then #union(arms) else #union(arms.push(atom_ty))
+      },
+      other -> #union([other, atom_ty]),
+    };
+    efs.set(vid, ef with { ty = next_ty }) else #outOfBounds -> []
+  }
+}
+
+/// Widens return `EdgeFact`s of fueled functions and direct call sites to admit `#fuelExhausted`.
+///
+/// Matches Rust `zed_codegen::ssa_lower_fuel::widen_zir_for_fuel` 1-to-1.
+///
+/// ## Params
+/// - [zir]: Source ZIR module.
+/// - [fuel]: Configured [FuelLimits].
+/// - [fuel_atom]: Raw `SymId` of `#fuelExhausted`.
+///
+/// ## Returns
+/// Widened [ZirModule].
+widen_zir_for_fuel(zir: ZirModule, fuel: FuelLimits, fuel_atom: int) -> ZirModule {
+  scc_plan = fuel_scc_plan_build(zir, fuel);
+  eff = scc_plan.effective;
+  efs1 = loop fid {
+    initial .efs = zir.edge_facts;
+    while fid < zir.funcs.len;
+    is_f = match fuel_limits_limit_of(eff, fid) { #some(_) -> true, #none -> false };
+    if is_f {
+      reg = s3_region_at(zir, s3_func_at(zir, fid).body);
+      efs' = loop j {
+        initial .cur = efs;
+        while j < reg.results.len;
+        cur' = widen_edge_fact(cur, reg.results[j] else #outOfBounds -> -1, fuel_atom);
+      }.cur;
+    };
+  }.efs;
+  efs2 = loop nid {
+    initial .efs = efs1;
+    while nid < zir.nodes.len;
+    efs' = match s3_node_at(zir, nid).kind {
+      #apply(#direct(cfid)) -> {
+        is_f = match fuel_limits_limit_of(eff, cfid) { #some(_) -> true, #none -> false };
+        if is_f {
+          outs = s3_node_outs(zir, nid);
+          loop j {
+            initial .cur = efs;
+            while j < outs.len;
+            cur' = widen_edge_fact(cur, outs[j] else #outOfBounds -> -1, fuel_atom);
+          }.cur
+        } else { efs }
+      },
+      _ -> efs,
+    };
+  }.efs;
+  zir with { edge_facts = efs2 }
+}
+
+/// Maps one [ValRepr] to its IR parameter types (`0`, `1`, or `2`).
+///
+/// ## Params
+/// - [r]: Value representation.
+/// - [out]: Target type array.
+///
+/// ## Returns
+/// Extended type array.
+local push_repr_types(r: ValRepr, out: [IrType]) -> [IrType] = match r {
+  #unboxedUnit -> out,
+  #unboxedBool -> out.push(#i8),
+  #unboxedI64 -> out.push(#i64),
+  #unboxedAtom -> out.push(#i64),
+  #unboxedF32 -> out.push(#f32),
+  #unboxedF64 -> out.push(#f64),
+  #boxedWord -> out.push(#i64).push(#i64),
+};
+
+/// Builds the specialized signature for fueled worker `zed_fn_{fid}_fueled(ctx, params..., fuel_ptr)`.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [opt]: Optimization plan.
+/// - [fid]: Target `FuncId`.
+///
+/// ## Returns
+/// Worker [IrSig].
+fuel_worker_sig(zir: ZirModule, opt: ModuleOptPlan, fid: FuncId) -> IrSig {
+  reg = s3_region_at(zir, s3_func_at(zir, fid).body);
+  ps = loop i {
+    initial .out: [IrType] = [#i64];
+    while i < reg.params.len;
+    rp = module_opt_plan_repr(opt, reg.params[i] else #outOfBounds -> 0);
+    out' = push_repr_types(rp, out);
+  }.out;
+  rs = loop i {
+    initial .out: [IrType] = [];
+    while i < reg.results.len;
+    rp = module_opt_plan_repr(opt, reg.results[i] else #outOfBounds -> 0);
+    out' = push_repr_types(rp, out);
+  }.out;
+  IrSig(params: ps.push(#i64), returns: rs)
+}
+
+/// Declares companion `zed_fn_{fid}_fueled` workers in [m] for every fueled function in [fuel].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [opt]: Optimization plan.
+/// - [m]: Target [IrModule].
+/// - [fuel]: Effective [FuelLimits].
+///
+/// ## Returns
+/// Pair `(updated_module, map_fid_to_worker_decl_id)`.
+declare_fueled_workers(zir: ZirModule, opt: ModuleOptPlan, m: IrModule, fuel: FuelLimits) -> (
+  IrModule,
+  Map(int, int),
+) {
+  r = loop fid {
+    initial .mod_cur = m;
+    initial .tbl: Map(int, int) = Map();
+    while fid < zir.funcs.len;
+    is_f = match fuel_limits_limit_of(fuel, fid) { #some(_) -> true, #none -> false };
+    if is_f {
+      sig = fuel_worker_sig(zir, opt, fid);
+      wname = "zed_fn_" ++ int_dec_str(fid) ++ "_fueled";
+      p = ir_module_declare_func(mod_cur, wname, sig, false);
+      (m2, wid) = p;
+      mod_cur' = m2;
+      tbl' = tbl.set(fid, wid);
+    };
+  };
+  (r.mod_cur, r.tbl)
+}
+
+/// Summary helper verifying fuel submodule wiring (`scc`, `ledger`, `cleanup`, `trampoline`).
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [fuel]: Configured [FuelLimits].
+///
+/// ## Returns
+/// `(effective_count, offset, ledger_active)` summary triple.
+fuel_subsystem_summary(zir: ZirModule, fuel: FuelLimits) -> (int, int, bool) {
+  plan = fuel_scc_plan_build(zir, fuel);
+  led = fuel_rc_ledger_new(true);
+  sig = IrSig(params: [#i64], returns: [#i64, #i64]);
+  f0 = ir_func_new("fuel_sm", sig);
+  b0 = ir_create_block(f0);
+  (f1, blk) = b0;
+  f2 = ir_switch_to_block(f1, blk);
+  f3 = emit_fuel_shadow_inc(f2, zir, func_val_map_new(), 0, [], 0, 0, "inc");
+  f4 = emit_fuel_shadow_drops(f3, zir, func_val_map_new(), 0, [], 0, 0, "dec");
+  f5 = emit_theta_early_exit(f4, zir, led, func_val_map_new(), 0, "dec", [], [], 32, [#boxedWord]);
+  f6 = emit_apply_early_exit(f5, led, func_val_map_new(), 0, "dec", 32, [#boxedWord], 0);
+  f7 = emit_fuel_exhausted_return(f6, 32, [#boxedWord]);
+  f8 = mark_fuel_tripped_ir(f7, 0);
+  p1 = emit_fuel_step_branch_ir(f8, 0, blk);
+  (f9, _cb1) = p1;
+  p2 = emit_post_external_direct_fuel_check(f9, 0, blk);
+  (f10, _cb2) = p2;
+  p3 = emit_post_non_scc_fuel_check(f10, 0, blk);
+  (_f11, _cb3) = p3;
+  m0 = ir_module_new();
+  dm = ir_module_declare_func(m0, "f_tramp", sig, false);
+  (m1, tid) = dm;
+  _m2 = define_fuel_trampoline_sig(m1, tid, "f_tramp", sig, "f_wrk", 0, 10, 32, [#boxedWord]);
+  (plan.effective.limit_keys.len, FUEL_TRIPPED_OFFSET, led.active)
+}

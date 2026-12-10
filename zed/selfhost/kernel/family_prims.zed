@@ -1,0 +1,339 @@
+//! Family-oriented kernel primitives (`At`, `ContainsKey`, `Count`, `Union`, `First`, `Last`, and dispatch
+//! into `family_prims_win` for `Take`/`Drop`/`Slice`/`OrderedValues`/`Sum`)
+//! (`zed/selfhost/kernel/family_prims.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/family_prims.rs` 1-to-1.
+
+import kernel.eval_frames.{break_to_outcome};
+
+import kernel.eval_hooks.{
+  EvalBreakOutcomeRes,
+  EvalHooks,
+  EvalOutcomeRes,
+  call_count_family_domain,
+  call_demand_lookup,
+  call_family_contains_key,
+  call_last_family_value,
+  call_materialize_family_id,
+  call_next_cursor_item,
+  call_open_cursor,
+};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
+
+import kernel.family.{family_ensure_id, family_get, family_is_family_value};
+
+import kernel.family_mat.{normalize_key_if_lazy};
+
+import kernel.family_ops.{disjoint_union_maps, is_contiguous_int_interval};
+
+import kernel.family_prims_win.{
+  eval_prim_ordered_values,
+  eval_prim_slice,
+  eval_prim_sum,
+  eval_prim_take_drop,
+  propagate_two_atoms,
+};
+
+import kernel.interval_set.{kernel_intervals_contains, kernel_intervals_total_len};
+
+import kernel.pmap.{pmap_first};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_coll_sort.{val_family_get};
+
+import kernel.value_ord_sort.{canonical_first_entry, canonical_last_entry};
+
+import kernel.value_types.{
+  ValId,
+  int_range_contains_int,
+  int_range_is_unbounded,
+  int_range_last,
+  int_range_len,
+  int_range_nth,
+  val_family_raw,
+  val_get,
+  val_is_atom,
+  val_variant_rank,
+};
+
+import num.int.{int_from_zed};
+
+import num.int.convert.{int_to_i64};
+
+/// Evaluates `Prim::At` (`eval_prim_at`).
+local eval_prim_at(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len != 2 {
+  #brk(s, #err(#typeMismatch(#at)))
+} else {
+  fam_val = args[0] else #outOfBounds -> ValId(raw: 0);
+  raw_key = args[1] else #outOfBounds -> ValId(raw: 0);
+  if val_is_atom(s.store.vals, fam_val) { #ok(s, #value(fam_val)) } else {
+    match normalize_key_if_lazy(s, h, raw_key) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, key) -> match val_get(s1.store.vals, fam_val) {
+        #family(entries) -> match val_family_get(s1.store.vals, entries, key) {
+          #none -> {
+            miss = if is_contiguous_int_interval(s1.store.vals, entries) { s1.atoms.out_of_bounds } else {
+              s1.atoms.not_found
+            };
+            (s2, av) = session_alloc_val(s1, #atom(miss, []));
+            #ok(s2, #value(av))
+          },
+          v -> #ok(s1, #value(v)),
+        },
+        #range(r) -> match val_get(s1.store.vals, key) {
+          #int(k) -> if int_range_contains_int(r, k) { #ok(s1, #value(key)) } else {
+            (s2, oob) = session_alloc_val(s1, #atom(s1.atoms.out_of_bounds, []));
+            #ok(s2, #value(oob))
+          },
+          _ -> {
+            (s2, oob) = session_alloc_val(s1, #atom(s1.atoms.out_of_bounds, []));
+            #ok(s2, #value(oob))
+          },
+        },
+        #lazy(fid) -> if family_is_family_value(s1.families, s1.store.vals, fam_val) {
+          match call_demand_lookup(s1, h, fid, key) {
+            #brk(s2, b) -> #brk(s2, b),
+            #ok(s2, v) -> #ok(s2, #value(v)),
+          }
+        } else { #brk(s1, #err(#typeMismatch(#at))) },
+        _ -> #brk(s1, #err(#typeMismatch(#at))),
+      },
+    }
+  }
+};
+
+/// Evaluates `Prim::ContainsKey` (`eval_prim_contains_key`).
+local eval_prim_contains_key(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len
+  != 2 { #brk(s, #err(#typeMismatch(#containsKey))) } else {
+  raw_key = args[0] else #outOfBounds -> ValId(raw: 0);
+  fam_val = args[1] else #outOfBounds -> ValId(raw: 0);
+  if val_is_atom(s.store.vals, fam_val) { #ok(s, #value(fam_val)) } else {
+    match normalize_key_if_lazy(s, h, raw_key) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, key) -> match val_get(s1.store.vals, fam_val) {
+        #family(entries) -> {
+          hit = match val_family_get(s1.store.vals, entries, key) { #none -> false, _ -> true };
+          (s2, bv) = session_alloc_val(s1, #bool(hit));
+          #ok(s2, #value(bv))
+        },
+        #range(r) -> if val_is_atom(s1.store.vals, key) { #ok(s1, #value(key)) } else {
+          hit = match val_get(s1.store.vals, key) { #int(k) -> int_range_contains_int(r, k), _ -> false };
+          (s2, bv) = session_alloc_val(s1, #bool(hit));
+          #ok(s2, #value(bv))
+        },
+        #intervalSet(ivs) -> if val_is_atom(s1.store.vals, key) { #ok(s1, #value(key)) } else {
+          hit = match val_get(s1.store.vals, key) {
+            #int(k) -> match int_to_i64(k) { #none -> false, x -> kernel_intervals_contains(ivs, x) },
+            _ -> false,
+          };
+          (s2, bv) = session_alloc_val(s1, #bool(hit));
+          #ok(s2, #value(bv))
+        },
+        #lazy(fid) -> if family_is_family_value(s1.families, s1.store.vals, fam_val) {
+          match call_family_contains_key(s1, h, fid, key) {
+            #brk(s2, b) -> #brk(s2, b),
+            #ok(s2, b) -> {
+              (s3, bv) = session_alloc_val(s2, #bool(b));
+              #ok(s3, #value(bv))
+            },
+          }
+        } else { #brk(s1, #err(#typeMismatch(#containsKey))) },
+        _ -> #brk(s1, #err(#typeMismatch(#containsKey))),
+      },
+    }
+  }
+};
+
+/// Evaluates `Prim::Count` (`eval_prim_count`).
+local eval_prim_count(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len != 1 {
+  #brk(s, #err(#typeMismatch(#count)))
+} else {
+  fam_val = args[0] else #outOfBounds -> ValId(raw: 0);
+  if val_is_atom(s.store.vals, fam_val) { #ok(s, #value(fam_val)) } else {
+    match val_get(s.store.vals, fam_val) {
+      #family(entries) -> {
+        (s1, iv) = session_alloc_val(s, #int(int_from_zed(entries.len)));
+        #ok(s1, #value(iv))
+      },
+      #range(r) -> match int_range_len(r) {
+        #none -> #brk(s, #err(#unboundedFamily("count"))),
+        n -> {
+          (s1, iv) = session_alloc_val(s, #int(n));
+          #ok(s1, #value(iv))
+        },
+      },
+      #intervalSet(ivs) -> {
+        (s1, iv) = session_alloc_val(s, #int(kernel_intervals_total_len(ivs)));
+        #ok(s1, #value(iv))
+      },
+      #lazy(fid) -> if family_is_family_value(s.families, s.store.vals, fam_val) {
+        match call_count_family_domain(s, h, fid) {
+          #brk(s1, b) -> #brk(s1, b),
+          #ok(s1, n) -> {
+            (s2, iv) = session_alloc_val(s1, #int(n));
+            #ok(s2, #value(iv))
+          },
+        }
+      } else { #brk(s, #err(#typeMismatch(#count))) },
+      _ -> #brk(s, #err(#typeMismatch(#count))),
+    }
+  }
+};
+
+/// Evaluates `Prim::Union` (`eval_prim_union`).
+local eval_prim_union(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len != 2 {
+  #brk(s, #err(#typeMismatch(#union)))
+} else {
+  lhs = args[0] else #outOfBounds -> ValId(raw: 0);
+  rhs = args[1] else #outOfBounds -> ValId(raw: 0);
+  if val_is_atom(s.store.vals, lhs) || val_is_atom(s.store.vals, rhs) {
+    match propagate_two_atoms(
+      s,
+      #union,
+      lhs,
+      rhs,
+      family_is_family_value(s.families, s.store.vals, lhs),
+      family_is_family_value(s.families, s.store.vals, rhs),
+    ) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, v) -> #ok(s1, #value(v)),
+    }
+  } else {
+    (st1, fa1, lid) = family_ensure_id(s.store, s.families, lhs);
+    (st2, fa2, rid) = family_ensure_id(st1, fa1, rhs);
+    s1 = s with { store = st2, families = fa2 };
+    if !lid.valid || !rid.valid { #brk(s1, #err(#typeMismatch(#union))) } else {
+      match call_materialize_family_id(s1, h, lid.fid) {
+        #brk(s2, b) -> #brk(s2, b),
+        #ok(s2, lm) -> match call_materialize_family_id(s2, h, rid.fid) {
+          #brk(s3, b) -> #brk(s3, b),
+          #ok(s3, rm) -> match disjoint_union_maps(s3.store.vals, lm, rm) {
+            #err(e) -> #brk(s3, #err(e)),
+            #ok(va4, merged) -> {
+              (va5, fv) = val_family_raw(va4, merged);
+              #ok(session_with_va(s3, va5), #value(fv))
+            },
+          },
+        },
+      }
+    }
+  }
+};
+
+/// Evaluates `Prim::First` (`eval_prim_first`).
+local eval_prim_first(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len != 1 {
+  #brk(s, #err(#typeMismatch(#first)))
+} else {
+  fam_val = args[0] else #outOfBounds -> ValId(raw: 0);
+  if val_is_atom(s.store.vals, fam_val) { #ok(s, #value(fam_val)) } else {
+    match val_get(s.store.vals, fam_val) {
+      #family(entries) -> {
+        fe = canonical_first_entry(s.store.vals, entries, s.interner);
+        if fe.valid { #ok(s, #value(fe.entry.val)) } else {
+          (s1, nv) = session_alloc_val(s, #atom(s.atoms.none, []));
+          #ok(s1, #value(nv))
+        }
+      },
+      #range(r) -> match int_range_nth(r, 0) {
+        #none -> {
+          (s1, nv) = session_alloc_val(s, #atom(s.atoms.none, []));
+          #ok(s1, #value(nv))
+        },
+        iv -> {
+          (s1, v) = session_alloc_val(s, #int(iv));
+          #ok(s1, #value(v))
+        },
+      },
+      #lazy(fid) -> if family_is_family_value(s.families, s.store.vals, fam_val) {
+        pm_fast = match family_get(s.families, fid).node {
+          #pmap(root) -> match pmap_first(s.store.pmaps, root) {
+            #none -> 1,
+            fe -> if !s.interner.has || val_variant_rank(s.store.vals, fe.key) < 7 then 2 else 0,
+          },
+          _ -> 0,
+        };
+        if pm_fast == 1 {
+          (s1, nv) = session_alloc_val(s, #atom(s.atoms.none, []));
+          #ok(s1, #value(nv))
+        } else if pm_fast == 2 {
+          v = match family_get(s.families, fid).node {
+            #pmap(root) -> match pmap_first(s.store.pmaps, root) { #none -> ValId(raw: 0), fe -> fe.val },
+            _ -> ValId(raw: 0),
+          };
+          #ok(s, #value(v))
+        } else {
+          match call_open_cursor(s, h, fid) {
+            #brk(s1, b) -> #brk(s1, b),
+            #ok(s1, cur) -> match call_next_cursor_item(s1, h, cur) {
+              #brk(s2, b) -> #brk(s2, b),
+              #ok(s2, _, has_it, _, v) -> if has_it { #ok(s2, #value(v)) } else {
+                (s3, nv) = session_alloc_val(s2, #atom(s2.atoms.none, []));
+                #ok(s3, #value(nv))
+              },
+            },
+          }
+        }
+      } else { #brk(s, #err(#typeMismatch(#first))) },
+      _ -> #brk(s, #err(#typeMismatch(#first))),
+    }
+  }
+};
+
+/// Evaluates `Prim::Last` (`eval_prim_last`).
+local eval_prim_last(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len != 1 {
+  #brk(s, #err(#typeMismatch(#last)))
+} else {
+  fam_val = args[0] else #outOfBounds -> ValId(raw: 0);
+  if val_is_atom(s.store.vals, fam_val) { #ok(s, #value(fam_val)) } else {
+    match val_get(s.store.vals, fam_val) {
+      #family(entries) -> {
+        le = canonical_last_entry(s.store.vals, entries, s.interner);
+        if le.valid { #ok(s, #value(le.entry.val)) } else {
+          (s1, nv) = session_alloc_val(s, #atom(s.atoms.none, []));
+          #ok(s1, #value(nv))
+        }
+      },
+      #range(r) -> if int_range_is_unbounded(r) { #brk(s, #err(#unboundedFamily("last"))) } else {
+        match int_range_last(r) {
+          #none -> {
+            (s1, nv) = session_alloc_val(s, #atom(s.atoms.none, []));
+            #ok(s1, #value(nv))
+          },
+          iv -> {
+            (s1, v) = session_alloc_val(s, #int(iv));
+            #ok(s1, #value(v))
+          },
+        }
+      },
+      #lazy(fid) -> if family_is_family_value(s.families, s.store.vals, fam_val) {
+        match call_last_family_value(s, h, fid) {
+          #brk(s1, b) -> #brk(s1, b),
+          #ok(s1, v) -> #ok(s1, #value(v)),
+        }
+      } else { #brk(s, #err(#typeMismatch(#last))) },
+      _ -> #brk(s, #err(#typeMismatch(#last))),
+    }
+  }
+};
+
+/// Dispatches family-oriented kernel primitives and translates `EvalBreak` to `EvalOutcomeRes`
+/// (`eval_family_prim`).
+eval_family_prim(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalOutcomeRes {
+  res: EvalBreakOutcomeRes = match prim {
+    #at -> eval_prim_at(s, h, args),
+    #containsKey -> eval_prim_contains_key(s, h, args),
+    #count -> eval_prim_count(s, h, args),
+    #union -> eval_prim_union(s, h, args),
+    #first -> eval_prim_first(s, h, args),
+    #last -> eval_prim_last(s, h, args),
+    #take -> eval_prim_take_drop(s, #take, true, args),
+    #drop -> eval_prim_take_drop(s, #drop, false, args),
+    #slice -> eval_prim_slice(s, args),
+    #orderedValues -> eval_prim_ordered_values(s, h, args),
+    #sum -> eval_prim_sum(s, h, args),
+    _ -> #brk(s, #err(#typeMismatch(prim))),
+  };
+  break_to_outcome(res)
+}

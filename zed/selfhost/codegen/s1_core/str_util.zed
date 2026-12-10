@@ -1,0 +1,290 @@
+//! String predicates, C escaping, hex formatting, binary search, and `O(n log n)` string sorting.
+
+import ds.id.{int_to_str};
+
+import zir.arr.{get_int, get_str};
+
+import codegen.s1_core.bytes_util.{nibble_hex};
+
+/// Returns `true` iff [b] is an ASCII uppercase letter `'A'..'Z'`.
+is_ascii_upper(b: int) -> bool = b >= 65 && b <= 90;
+
+/// Returns `true` iff [b] is an ASCII lowercase letter `'a'..'z'`.
+is_ascii_lower(b: int) -> bool = b >= 97 && b <= 122;
+
+/// Returns `true` iff [b] is an ASCII letter `'A'..'Z'` or `'a'..'z'`.
+is_ascii_alpha(b: int) -> bool = is_ascii_upper(b) || is_ascii_lower(b);
+
+/// Returns `true` iff [b] is an ASCII digit `'0'..'9'`.
+is_ascii_digit(b: int) -> bool = b >= 48 && b <= 57;
+
+/// Returns `true` iff [b] is an ASCII alphanumeric character.
+is_ascii_alnum(b: int) -> bool = is_ascii_alpha(b) || is_ascii_digit(b);
+
+/// Returns `true` iff [b] is a valid C identifier start character (`[A-Za-z_]`).
+is_c_ident_start(b: int) -> bool = is_ascii_alpha(b) || b == 95;
+
+/// Returns `true` iff [b] is a valid C identifier continuation character (`[A-Za-z0-9_]`).
+is_c_ident_continue(b: int) -> bool = is_ascii_alnum(b) || b == 95;
+
+/// Returns `true` iff [s] starts with [prefix].
+str_starts_with(s: Utf8String, prefix: Utf8String) -> bool {
+  plen = prefix.byte_len;
+  if plen > s.byte_len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < plen && ok;
+      bs = s.byte_at(i) else #outOfBounds -> 0;
+      bp = prefix.byte_at(i) else #outOfBounds -> 0;
+      if bs != bp {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Returns `true` iff [s] ends with [suffix].
+str_ends_with(s: Utf8String, suffix: Utf8String) -> bool {
+  slen = s.byte_len;
+  xlen = suffix.byte_len;
+  if xlen > slen { false } else {
+    off = slen - xlen;
+    loop i {
+      initial .ok = true;
+      while i < xlen && ok;
+      bs = s.byte_at(off + i) else #outOfBounds -> 0;
+      bx = suffix.byte_at(i) else #outOfBounds -> 0;
+      if bs != bx {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Returns the first byte offset of [needle] in [haystack], or `#none` if absent.
+str_find(haystack: Utf8String, needle: Utf8String) -> int | #none {
+  hlen = haystack.byte_len;
+  nlen = needle.byte_len;
+  if nlen == 0 { 0 } else if nlen > hlen { #none } else {
+    limit = hlen - nlen + 1;
+    r = loop i {
+      initial .found = -1;
+      while i < limit && found < 0;
+      matched = loop j {
+        initial .eq = true;
+        while j < nlen && eq;
+        bh = haystack.byte_at(i + j) else #outOfBounds -> 0;
+        bn = needle.byte_at(j) else #outOfBounds -> 0;
+        if bh != bn {
+          eq' = false;
+        };
+      }.eq;
+      if matched {
+        found' = i;
+      };
+    }.found;
+    if r < 0 then #none else r
+  }
+}
+
+/// Returns `true` iff [haystack] contains [needle].
+str_contains(haystack: Utf8String, needle: Utf8String) -> bool = match str_find(haystack, needle) {
+  #none -> false,
+  _ -> true,
+};
+
+/// Lexicographically compares UTF-8 strings [a] and [b], returning `-1`, `0`, or `1`.
+str_cmp(a: Utf8String, b: Utf8String) -> int {
+  la = a.byte_len;
+  lb = b.byte_len;
+  n = if la < lb then la else lb;
+  diff = loop i {
+    initial .res = 0;
+    while i < n && res == 0;
+    ba = a.byte_at(i) else #outOfBounds -> 0;
+    bb = b.byte_at(i) else #outOfBounds -> 0;
+    if ba < bb {
+      res' = -1;
+    } else if ba > bb {
+      res' = 1;
+    };
+  }.res;
+  if diff != 0 { diff } else if la < lb { -1 } else if la > lb { 1 } else { 0 }
+}
+
+/// Joins [parts] with separator [sep] in linear time.
+str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String {
+  loop i {
+    initial .out = "";
+    while i < parts.len;
+    item = get_str(parts, i, "");
+    out' = if i == 0 then item else out ++ sep ++ item;
+  }.out
+}
+
+/// Converts ASCII lowercase letters in [s] to uppercase, leaving other bytes unchanged.
+str_to_upper_ascii(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  loop i {
+    initial .out = "";
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    u = if b >= 97 && b <= 122 then b - 32 else b;
+    ch = if u >= 0 && u <= 127 then from_codepoint(u) else "?";
+    out' = out ++ ch;
+  }.out
+}
+
+/// Formats [val] as lowercase `0x` + 8-digit hex string (32-bit unsigned).
+fmt_hex_u32(val: int) -> Utf8String {
+  u = bitAnd(val, 4294967295);
+  loop i {
+    initial .out = "0x";
+    while i < 8;
+    shift = (7 - i) * 4;
+    s = if shift < 0 then 0 else shift;
+    nib = bitAnd(shr(u, s), 15);
+    out' = out ++ nibble_hex(nib);
+  }.out
+}
+
+/// Formats [val] as lowercase `0x` + 16-digit hex string (64-bit unsigned).
+fmt_hex_u64(val: int) -> Utf8String {
+  mask = shl(1, 64) - 1;
+  u = bitAnd(val, mask);
+  loop i {
+    initial .out = "0x";
+    while i < 16;
+    shift = (15 - i) * 4;
+    s = if shift < 0 then 0 else shift;
+    nib = bitAnd(shr(u, s), 15);
+    out' = out ++ nibble_hex(nib);
+  }.out
+}
+
+/// Formats signed integer [n] in base-10 decimal.
+fmt_int(n: int) -> Utf8String = int_to_str(n);
+
+/// Iterative `O(log n)` binary search for [target] in strictly ascending [sorted].
+binary_search_int(sorted: [int], target: int) -> int | #none {
+  r = loop {
+    initial lo = 0;
+    initial hi = sorted.len;
+    initial .found = -1;
+    while lo < hi && found < 0;
+    mid = lo + (hi - lo) div 2;
+    v = get_int(sorted, mid, 0);
+    if v == target {
+      found' = mid;
+    } else if v < target {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.found;
+  if r < 0 then #none else r
+}
+
+/// Merges two ascending sorted string slices `[a]` and `[b]` in `O(|a| + |b|)`.
+local merge_strs(a: [Utf8String], b: [Utf8String]) -> [Utf8String] {
+  total = a.len + b.len;
+  loop step {
+    initial ia = 0;
+    initial ib = 0;
+    initial .out: [Utf8String] = [];
+    while step < total;
+    if ia < a.len && ib < b.len {
+      va = get_str(a, ia, "");
+      vb = get_str(b, ib, "");
+      if str_cmp(va, vb) <= 0 {
+        ia' = ia + 1;
+        out' = out.push(va);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(vb);
+      };
+    } else if ia < a.len {
+      out' = out.push(get_str(a, ia, ""));
+      ia' = ia + 1;
+    } else {
+      out' = out.push(get_str(b, ib, ""));
+      ib' = ib + 1;
+    };
+  }.out
+}
+
+/// Extracts half-open string slice `xs[lo..hi]`.
+local slice_strs(xs: [Utf8String], start: int, end: int) -> [Utf8String] {
+  lo = if start < 0 then 0 else start;
+  hi = if end > xs.len then xs.len else end;
+  len = if hi > lo then hi - lo else 0;
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < len;
+    out' = out.push(get_str(xs, lo + i, ""));
+  }.out
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort for `[Utf8String]`.
+sort_strs(xs: [Utf8String]) -> [Utf8String] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next_cur = loop {
+        initial pos = 0;
+        initial .built: [Utf8String] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        left = slice_strs(cur, pos, mid);
+        right = slice_strs(cur, mid, end);
+        merged = merge_strs(left, right);
+        built' = loop j {
+          initial .acc = built;
+          while j < merged.len;
+          acc' = acc.push(get_str(merged, j, ""));
+        }.acc;
+        pos' = end;
+      }.built;
+      cur' = next_cur;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Sorts [xs] in ascending order and removes adjacent duplicates in `O(n log n)`.
+sort_dedup_strs(xs: [Utf8String]) -> [Utf8String] {
+  sorted = sort_strs(xs);
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < sorted.len;
+    s = get_str(sorted, i, "");
+    keep = if out.len == 0 then true else get_str(out, out.len - 1, "") != s;
+    if keep {
+      out' = out.push(s);
+    };
+  }.out
+}
+
+/// Returns `true` iff [s] is present in ascending sorted [sorted] in `O(log n)`.
+binary_search_str(sorted: [Utf8String], target: Utf8String) -> int | #none {
+  r = loop {
+    initial lo = 0;
+    initial hi = sorted.len;
+    initial .found = -1;
+    while lo < hi && found < 0;
+    mid = lo + (hi - lo) div 2;
+    c = str_cmp(get_str(sorted, mid, ""), target);
+    if c == 0 {
+      found' = mid;
+    } else if c < 0 {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.found;
+  if r < 0 then #none else r
+}

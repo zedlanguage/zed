@@ -1,0 +1,129 @@
+//! Checked-in `BilinearCert` template dispatch, full replay wrapper, and exact evaluation.
+//!
+//! Mirrors: crates/zed-opt/src/bilinear_lower/templates.rs (`checked_in_template_cert`,
+//! `eval_bilinear_cert_exact`) on top of `opt.bilinear_lower.templates_data` and live `verify.bilinear`.
+//!
+//! ## Invariants
+//! - [eval_bilinear_cert_exact] independently replays `verify_bilinear_cert` before evaluating any input
+//!   vectors, rejecting unverified or dimension-mismatched inputs.
+//! - Every accumulator array update preserves Perceus `RC=1` linear ownership.
+
+import ds.id.{fill_ints, set_int};
+
+import opt.bilinear_lower.num_ext.{int_div_exact_floor};
+
+import opt.bilinear_lower.templates_data.{
+  de_groote_quat_8mul_cert,
+  gauss_complex_cert,
+  karatsuba_2limb_cert,
+  strassen_winograd_2x2_cert,
+  toom_cook_3way_cert,
+};
+
+import opt.bilinear_lower.types.{BilinearCertReport, BilinearLowerError, BilinearSchemeKind};
+
+import verify.bilinear.{verify_bilinear_cert};
+
+import verify.bilinear.types.{BilinearCert, BilinearError, FactorEntry};
+
+/// Returns the checked-in exact-integer `BilinearCert` template for [scheme].
+///
+/// Mirrors `checked_in_template_cert`.
+///
+/// ## Params
+/// - [scheme]: Requested `BilinearSchemeKind`.
+///
+/// ## Returns
+/// Static canonical `BilinearCert` for [scheme].
+checked_in_template_cert(scheme: BilinearSchemeKind) -> BilinearCert = match scheme {
+  #gaussComplex3Mul -> gauss_complex_cert(),
+  #deGrooteQuat8Mul -> de_groote_quat_8mul_cert(),
+  #karatsuba2Limb -> karatsuba_2limb_cert(),
+  #toomCook3Way -> toom_cook_3way_cert(),
+  #strassenWinograd2x2 -> strassen_winograd_2x2_cert(),
+};
+
+/// Independently replays [cert] via live `verify.bilinear.verify_bilinear_cert` and returns its verified
+/// `BilinearCertReport` with canonical `Domain::Cert` BLAKE3 digest.
+///
+/// ## Params
+/// - [cert]: Candidate `BilinearCert`.
+///
+/// ## Returns
+/// `BilinearCertReport` on exact verification, or `#certVerification(err)` on failure.
+verify_bilinear_cert_full(cert: BilinearCert) -> BilinearCertReport
+  | #certVerification(BilinearError) = match verify_bilinear_cert(cert) {
+  #ok(rep) -> rep,
+  #err(e) -> #certVerification(e),
+};
+
+/// Evaluates sparse factor projection $p_r = \sum_i M[i, r] \cdot x[i]$ for `U` or `V`.
+///
+/// ## Params
+/// - [entries]: Sparse `FactorEntry` list.
+/// - [xs]: Input vector of exact integers.
+/// - [rank_count]: Output rank dimension $R$.
+///
+/// ## Returns
+/// Rank projection vector of length [rank_count].
+local eval_factor_proj(entries: [FactorEntry], xs: [int], rank_count: int) -> [int] {
+  def_fe = FactorEntry(rank: 0, index: 0, value: 0);
+  loop i {
+    initial .acc = fill_ints(rank_count, 0);
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_fe;
+    xv = xs[e.index] else #outOfBounds -> 0;
+    prev = acc[e.rank] else #outOfBounds -> 0;
+    acc' = set_int(acc, e.rank, prev + e.value * xv);
+  }.acc
+}
+
+/// Evaluates a verified `BilinearCert` over arbitrary-precision integers [a] and [b], returning exact outputs
+/// $c[k] = (\sum_r w[k, r] \cdot (u_r \cdot a) \cdot (v_r \cdot b)) / D$.
+///
+/// Mirrors `eval_bilinear_cert_exact` 1-to-1.
+///
+/// ## Params
+/// - [cert]: Candidate `BilinearCert` (independently verified before evaluation).
+/// - [a]: Left input vector of length `cert.dim_a`.
+/// - [b]: Right input vector of length `cert.dim_b`.
+///
+/// ## Returns
+/// Exact `[int]` output vector of length `cert.dim_c`, or `BilinearLowerError`.
+eval_bilinear_cert_exact(cert: BilinearCert, a: [int], b: [int]) -> [int]
+  | BilinearLowerError = match verify_bilinear_cert_full(cert) {
+  #certVerification(e) -> #certVerification(e),
+  _ -> if a.len != cert.dim_a || b.len != cert.dim_b { #invalidProblemSize(max(a.len, b.len)) } else {
+    def_fe = FactorEntry(rank: 0, index: 0, value: 0);
+    // Compute linear projections `u_r . a` and `v_r . b` for each rank `r in 0..R`.
+    u_vals = eval_factor_proj(cert.u, a, cert.rank_count);
+    v_vals = eval_factor_proj(cert.v, b, cert.rank_count);
+    // Recombine rank products `m_r = u_vals[r] * v_vals[r]` through `W`.
+    c_scaled = loop i {
+      initial .acc = fill_ints(cert.dim_c, 0);
+      while i < cert.w.len;
+      e = cert.w[i] else #outOfBounds -> def_fe;
+      ur = u_vals[e.rank] else #outOfBounds -> 0;
+      vr = v_vals[e.rank] else #outOfBounds -> 0;
+      term = e.value * (ur * vr);
+      prev = acc[e.index] else #outOfBounds -> 0;
+      acc' = set_int(acc, e.index, prev + term);
+    }.acc;
+    // Divide every scaled numerator exactly by `cert.scale`.
+    res = loop i {
+      initial .out: [int] = [];
+      initial .bad = false;
+      while i < c_scaled.len && !bad;
+      num = c_scaled[i] else #outOfBounds -> 0;
+      match int_div_exact_floor(num, cert.scale) {
+        #divByZero -> {
+          bad' = true;
+        },
+        q -> {
+          out' = out.push(q);
+        },
+      };
+    };
+    if res.bad then #invalidProblemSize(0) else res.out
+  },
+};

@@ -1,0 +1,315 @@
+//! Fold-family algebra laws: Law 7 (`EmptyFold`) and Law 8 (`SingletonFold`).
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_b1.rs (`apply_empty_fold`, `apply_singleton_fold`) 1-to-1 in pure
+//! `SyntaxMode::DotAssign` Zed directly over live `ZirModule`. Law 9 (`FoldDisjointUnion`) lives in
+//! `opt.laws.group_b1_union`.
+
+import opt.laws.clone.{inline_region_into, node_span};
+
+import opt.laws.group_b1_scan.{simplify_singleton_step, singleton_step_fact};
+
+import opt.laws.group_b2.{b2_const_i64, b2_is_collection_type};
+
+import opt.laws.group_b2_helpers.{ThetaNodeTriple, collect_theta_nodes, static_empty_collection};
+
+import opt.laws.guards.{
+  debug_filter_allows,
+  is_float_type,
+  static_failure_atom,
+  type_admits_atom,
+  value_non_atom_pure,
+};
+
+import opt.laws.index.{ModuleIndex, RegionNodePair, collect_prim_nodes_raw, idx_const_of, idx_producer};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_can_visit,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{batch_emit_prim};
+
+import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// `#prefixScan` flag value selecting an exclusive scan (`SCAN_FLAG_EXCLUSIVE`).
+local scan_flag_exclusive() -> int = 1;
+
+/// `#prefixScan` flag bit marking an explicit init input (`SCAN_FLAG_HAS_INIT`).
+local scan_flag_has_init() -> int = 16;
+
+/// Returns `true` iff value [v] has a recorded edge fact in [m].
+local has_fact(m: ZirModule, v: int) -> bool = v >= 0 && v < m.edge_facts.len;
+
+/// Returns `true` iff the optional input at index 3 is absent or satisfies `value_non_atom_pure`.
+local init_absent_or_pure(m: ZirModule, idx: ModuleIndex, inputs: [int]) -> bool = inputs.len < 4
+  || value_non_atom_pure(m, idx, get_int(inputs, 3, -1));
+
+/// Attempts Law 7 on one `#prefixScan` node [nid] in region [rid].
+local try_empty_fold_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  nid: int,
+) -> (ZirModule, RewriteBatch) {
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  sp = node_span(m, nid);
+  flags_ok = !(b2_const_i64(m, idx, get_int(inputs, 1, -1)) is #none);
+  guards_ok = (inputs.len == 3 || inputs.len == 4)
+    && outputs.len == 1
+    && flags_ok
+    && value_non_atom_pure(m, idx, get_int(inputs, 2, -1))
+    && init_absent_or_pure(m, idx, inputs)
+    && debug_filter_allows(#emptyFold, [sp], config);
+  if !guards_ok { (m, batch) } else {
+    match static_empty_collection(m, idx, get_int(inputs, 0, -1)) {
+      #none -> (m, batch),
+      #some(empty_op) -> {
+        out_v = get_int(outputs, 0, -1);
+        out_fact = edge_fact_of(m, out_v);
+        if !b2_is_collection_type(out_fact.ty) { (m, batch) } else {
+          make_op: PrimOp = if empty_op is #seqMake then #seqMake else #arrayMake;
+          (m1, b1, _, repl) = batch_emit_prim(m, batch, rid, nid, make_op, [], out_fact, sp);
+          b2 = batch_mark_dead(batch_substitute(b1, out_v, repl), nid);
+          (m1, batch_record_fire(b2, nid, #emptyFold, #substitute(nid, repl), #none))
+        }
+      },
+    }
+  }
+}
+
+/// Applies Law 7 (`EmptyFold`): `scan([], f, init?)` -> empty collection (`apply_empty_fold`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_empty_fold(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes_raw(m, #prefixScan);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if can_v {
+      (m2, b2) = try_empty_fold_one(cur_m, idx, config, b1, p.region, p.node);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Returns `#some((make_op, elem))` when [vid] is produced by a one-element `#arrayMake`/`#seqMake`.
+local static_singleton_collection(m: ZirModule, idx: ModuleIndex, vid: int) -> #none | #some((PrimOp, int)) {
+  prod = idx_producer(idx, vid);
+  if prod < 0 || prod >= m.nodes.len { #none } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    match nd.kind {
+      #prim(#arrayMake) -> {
+        ins = node_inputs_arr(m, prod);
+        if ins.len == 1 then #some((#arrayMake, get_int(ins, 0, -1))) else #none
+      },
+      #prim(#seqMake) -> {
+        ins = node_inputs_arr(m, prod);
+        if ins.len == 1 then #some((#seqMake, get_int(ins, 0, -1))) else #none
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Returns `true` iff value [v] is not a static failure atom and has an atom-free recorded fact.
+local input_atom_free(m: ZirModule, idx: ModuleIndex, v: int) -> bool = static_failure_atom(
+  m,
+  idx,
+  v,
+) is #none
+  && has_fact(m, v)
+  && !type_admits_atom(edge_fact_of(m, v).ty);
+
+/// Returns `true` iff no singleton-scan input can carry a failure atom (`singleton_inputs_non_atom`).
+local singleton_inputs_non_atom(
+  m: ZirModule,
+  idx: ModuleIndex,
+  elem: int,
+  elem_fact: EdgeFact,
+  inputs: [int],
+  exclusive: bool,
+) -> bool = static_failure_atom(m, idx, elem) is #none
+  && !type_admits_atom(elem_fact.ty)
+  && (!exclusive || value_non_atom_pure(m, idx, elem))
+  && input_atom_free(m, idx, get_int(inputs, 2, -1))
+  && (inputs.len < 4 || input_atom_free(m, idx, get_int(inputs, 3, -1)));
+
+/// Attempts Law 8 on one `#prefixScan` node [nid] (`try_singleton_scan_one`).
+local try_singleton_scan_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  nid: int,
+) -> (ZirModule, RewriteBatch) {
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  sp = node_span(m, nid);
+  shape_ok = (inputs.len == 3 || inputs.len == 4)
+    && outputs.len == 1
+    && debug_filter_allows(#singletonFold, [sp], config);
+  if !shape_ok { (m, batch) } else {
+    match (
+      static_singleton_collection(m, idx, get_int(inputs, 0, -1)),
+      b2_const_i64(m, idx, get_int(inputs, 1, -1)),
+    ) {
+      (#some((make_op, elem)), #some(flags)) -> {
+        exclusive = bitAnd(flags, 3) == scan_flag_exclusive();
+        has_init = bitAnd(flags, scan_flag_has_init()) != 0;
+        out_v = get_int(outputs, 0, -1);
+        out_fact = edge_fact_of(m, out_v);
+        elem_fact = edge_fact_of(m, elem);
+        pre_ok = has_init == (inputs.len == 4)
+          && !(exclusive && !has_init)
+          && b2_is_collection_type(out_fact.ty)
+          && singleton_inputs_non_atom(m, idx, elem, elem_fact, inputs, exclusive);
+        (step_ok, step_fact) = if pre_ok { singleton_step_fact(out_fact, elem_fact) } else {
+          (false, elem_fact)
+        };
+        if !step_ok { (m, batch) } else {
+          x = batch_resolve(batch, elem);
+          st = simplify_singleton_step(
+            m,
+            idx,
+            batch,
+            rid,
+            nid,
+            inputs,
+            flags,
+            x,
+            elem_fact.ty,
+            step_fact,
+            is_float_type(out_fact.ty),
+            sp,
+          );
+          if !st.ok { (m, batch) } else {
+            (m1, b1, _, repl) = batch_emit_prim(st.m, st.b, rid, nid, make_op, [st.val], out_fact, sp);
+            b2 = batch_mark_dead(batch_substitute(b1, out_v, repl), nid);
+            (m1, batch_record_fire(b2, nid, #singletonFold, #substitute(nid, repl), #none))
+          }
+        }
+      },
+      _ -> (m, batch),
+    }
+  }
+}
+
+/// Attempts the one-shot `#theta` form of Law 8 on [t].
+local try_singleton_theta_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  t: ThetaNodeTriple,
+) -> (ZirModule, RewriteBatch) {
+  sp = node_span(m, t.node);
+  body: Region = m.regions[t.body] else #outOfBounds -> default_region();
+  is_false = body.results.len > 0
+    && match idx_const_of(idx, m, get_int(body.results, 0, -1)) { #some(#bool(b)) -> !b, _ -> false };
+  if !is_false || !debug_filter_allows(#singletonFold, [sp], config) { (m, batch) } else {
+    inputs = node_inputs_arr(m, t.node);
+    outputs = node_outputs_arr(m, t.node);
+    (m1, b1, inlined) = inline_region_into(m, batch, idx, t.body, t.region, t.node, inputs);
+    if inlined.len != outputs.len + 1 { (m1, b1) } else {
+      subst = loop k {
+        initial .cur = b1;
+        while k < outputs.len;
+        cur' = batch_substitute(cur, get_int(outputs, k, -1), get_int(inlined, k + 1, -1));
+      };
+      b2 = batch_mark_dead(subst.cur, t.node);
+      (m1, batch_record_fire(b2, t.node, #singletonFold, #controlRewrite(t.node, #none), #none))
+    }
+  }
+}
+
+/// Inlines every `#theta` whose body continuation result is the constant `#bool(false)`.
+local apply_singleton_theta(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_theta_nodes(m);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    t = cands[i] else #outOfBounds -> ThetaNodeTriple(region: -1, node: -1, body: -1);
+    (b1, can_v) = batch_can_visit(cur_b, t.node);
+    if can_v {
+      (m2, b2) = try_singleton_theta_one(cur_m, idx, config, b1, t);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Applies Law 8 (`SingletonFold`) to `#prefixScan` nodes, then to one-shot `#theta` loops.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_singleton_fold(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes_raw(m, #prefixScan);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if can_v {
+      (m2, b2) = try_singleton_scan_one(cur_m, idx, config, b1, p.region, p.node);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  apply_singleton_theta(res.cur_m, idx, config, res.cur_b)
+}

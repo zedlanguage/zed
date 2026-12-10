@@ -1,0 +1,25 @@
+//! Thin pure entrypoint for the `zedc` compiler CLI.
+//!
+//! Mirrors: crates/zedc/src/main.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import zedc.repl.cli.{dispatch_cli_pure};
+
+import zedc.zedc_lib.{CliRunOutcome, finalize_cli_outcome};
+
+/// Runs the `zedc` CLI entrypoint purely against command-line tokens [argv] and virtual [files].
+///
+/// Mirrors `crates/zedc/src/main.rs::main` delegating directly to `zedc::run_cli` / `repl::cli::dispatch`.
+///
+/// ## Params
+/// - [argv]: Command-line arguments including program name (`["zedc", ...]`).
+/// - [files]: Virtual in-memory file map for pure CLI invocations.
+///
+/// ## Returns
+/// [CliRunOutcome] carrying exit code (`0..=255`), `stdout`, and `stderr`.
+zedc_main_run(argv: [Utf8String], files: Map(Utf8String, Utf8String)) -> CliRunOutcome {
+  (res, wants_json) = dispatch_cli_pure(argv, files);
+  match res {
+    #ok(out) -> finalize_cli_outcome(#ok(out), wants_json),
+    #err(msg) -> finalize_cli_outcome(#err(msg), wants_json),
+  }
+}

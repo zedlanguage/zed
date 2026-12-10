@@ -1,0 +1,343 @@
+//! Strictly iterative $O(V + E)$ phase-ordering pipeline validator, policy filters (`--debug`, `@cryptosafe`,
+//! RVSDG mode, complexity ceiling), and reduction metrics.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/validate.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed (with Tarjan
+//! SCC graph routines split into `opt.strategy.validate_dag` so every file stays well under 500 LOC).
+//!
+//! ## Invariants
+//! - Zero recursion anywhere; all loops run in strictly $O(V + E)$ time.
+//! - [validate_phase_pipeline_with_deps] produces a bit-exact `pipeline_digest` matching Rust.
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+import opt.strategy.catalog.{pass_entry};
+
+import opt.strategy.policy.{
+  PhaseValidationError,
+  PipelineComparison,
+  PipelinePolicy,
+  ValidatedPhasePipeline,
+  pipeline_digest_domain,
+};
+
+import opt.strategy.types.{
+  ClassicalPassId,
+  MiddleEndPhase,
+  PassComplexity,
+  classical_pass_bit,
+  classical_pass_index,
+  middle_end_phase_tag,
+  pass_complexity_exceeds_nlogn,
+  pass_complexity_max,
+  pass_complexity_tag,
+  zed_disposition_eq,
+};
+
+import opt.strategy.validate_dag.{
+  OptPhaseErr,
+  StageDepEdge,
+  check_stage_dependency_dag,
+  no_phase_err,
+  some_phase_err,
+};
+
+/// Incremental bitmask and phase state carried across the linear pass scan.
+///
+/// ## Fields
+/// - [has_prev]: `true` after the first pass has been validated.
+/// - [prev_pass]: Immediately preceding `ClassicalPassId`.
+/// - [prev_phase]: `MiddleEndPhase` of [prev_pass].
+/// - [seen_mask]: Bitmask of all passes scheduled at earlier indices.
+/// - [blocked_mask]: Bitmask of passes invalidated/conflicted by earlier passes.
+local struct ScanState {
+  has_prev: bool,
+  prev_pass: ClassicalPassId,
+  prev_phase: MiddleEndPhase,
+  seen_mask: int,
+  blocked_mask: int,
+}
+
+/// Compares a classical baseline pipeline against a reduced Zed pipeline in $O(N)$ time.
+///
+/// ## Params
+/// - [baseline]: Classical baseline pass sequence (e.g. LLVM `-O3` or GCC `-O3`).
+/// - [reduced]: Reduced Zed RVSDG pass sequence.
+///
+/// ## Returns
+/// `PipelineComparison` reporting lengths, eliminated pass counts, and super-$O(n \log n)$ counts.
+compare_pipelines(baseline: [ClassicalPassId], reduced: [ClassicalPassId]) -> PipelineComparison {
+  // Scan baseline for eliminated-by-construction passes and classical superlinear costs.
+  base = loop i {
+    initial .elim = 0;
+    initial .super_c = 0;
+    while i < baseline.len;
+    p = baseline[i] else #outOfBounds -> #mem2RegSroa;
+    e = pass_entry(p);
+    if zed_disposition_eq(e.disposition, #eliminatedByConstruction) {
+      elim' = elim + 1;
+    };
+    if pass_complexity_exceeds_nlogn(e.classical_cost) {
+      super_c' = super_c + 1;
+    };
+  };
+  // Scan reduced pipeline under Zed RVSDG pass costs.
+  red_super = loop i {
+    initial .cnt = 0;
+    while i < reduced.len;
+    p = reduced[i] else #outOfBounds -> #mem2RegSroa;
+    if pass_complexity_exceeds_nlogn(pass_entry(p).zed_cost) {
+      cnt' = cnt + 1;
+    };
+  }.cnt;
+  PipelineComparison(
+    baseline_len: baseline.len,
+    reduced_len: reduced.len,
+    baseline_eliminated_passes: base.elim,
+    baseline_superlinear_count: base.super_c,
+    reduced_superlinear_count: red_super,
+  )
+}
+
+/// Checks whether [pass] appears inside [list].
+///
+/// ## Params
+/// - [list]: Candidate pass array.
+/// - [pass]: Target `ClassicalPassId`.
+///
+/// ## Returns
+/// `true` iff [pass] is present in [list].
+local list_contains_pass(list: [ClassicalPassId], pass: ClassicalPassId) -> bool {
+  want = classical_pass_index(pass);
+  loop i {
+    initial .hit = false;
+    while i < list.len && !hit;
+    cur = list[i] else #outOfBounds -> #mem2RegSroa;
+    if classical_pass_index(cur) == want {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Verifies prerequisites and bidirectional conflicts for [pass] at [index].
+///
+/// ## Params
+/// - [passes]: Full pipeline sequence (needed to identify the earlier conflicting pass).
+/// - [index]: Zero-based position of [pass].
+/// - [pass]: Pass under inspection.
+/// - [state]: Accumulated [ScanState] from `0..<index`.
+/// - [policy]: Active `PipelinePolicy`.
+///
+/// ## Returns
+/// `OptPhaseErr` describing the first violated prerequisite or conflict, if any.
+local check_prereqs_and_conflicts(
+  passes: [ClassicalPassId],
+  index: int,
+  pass: ClassicalPassId,
+  state: ScanState,
+  policy: PipelinePolicy,
+) -> OptPhaseErr {
+  entry = pass_entry(pass);
+  // Check every declared prerequisite pass unless statically discharged in RVSDG mode.
+  req_err = loop i {
+    initial .e = no_phase_err();
+    while i < entry.requires_phases.len && !e.has_err;
+    req = entry.requires_phases[i] else #outOfBounds -> #mem2RegSroa;
+    static_ok = policy.zed_rvsdg_mode
+      && zed_disposition_eq(pass_entry(req).disposition, #eliminatedByConstruction);
+    if !static_ok && bitAnd(state.seen_mask, classical_pass_bit(req)) == 0 {
+      e' = some_phase_err(#missingPrerequisite(index, pass, req));
+    };
+  }.e;
+  if req_err.has_err { req_err } else {
+    // Check conflicts declared by the current pass against earlier passes.
+    fwd_err = loop i {
+      initial .e = no_phase_err();
+      while i < entry.invalidates_or_conflicts.len && !e.has_err;
+      conf = entry.invalidates_or_conflicts[i] else #outOfBounds -> #mem2RegSroa;
+      if bitAnd(state.seen_mask, classical_pass_bit(conf)) != 0 {
+        e' = some_phase_err(#conflictingPasses(index, conf, pass));
+      };
+    }.e;
+    if fwd_err.has_err { fwd_err } else if bitAnd(state.blocked_mask, classical_pass_bit(pass)) != 0 {
+      // Recover the earliest scheduled pass that invalidated or blocked `pass`.
+      loop i {
+        initial .e = no_phase_err();
+        while i < index && !e.has_err;
+        earlier = passes[i] else #outOfBounds -> #mem2RegSroa;
+        if list_contains_pass(pass_entry(earlier).invalidates_or_conflicts, pass) {
+          e' = some_phase_err(#conflictingPasses(index, earlier, pass));
+        };
+      }.e
+    } else { no_phase_err() }
+  }
+}
+
+/// Validates soundness, policy filters, complexity cap, phase monotonicity, and prerequisites/conflicts for a
+/// single scheduled pass [pass] at [index].
+///
+/// ## Params
+/// - [passes]: Full pipeline sequence.
+/// - [index]: Zero-based position of [pass].
+/// - [pass]: Pass under inspection.
+/// - [state]: Accumulated [ScanState] from `0..<index`.
+/// - [policy]: Active `PipelinePolicy`.
+///
+/// ## Returns
+/// `OptPhaseErr` carrying the first violation or `has_err = false`.
+local check_single_pass(
+  passes: [ClassicalPassId],
+  index: int,
+  pass: ClassicalPassId,
+  state: ScanState,
+  policy: PipelinePolicy,
+) -> OptPhaseErr {
+  entry = pass_entry(pass);
+  effective_cost = if policy.zed_rvsdg_mode then entry.zed_cost else entry.classical_cost;
+  if zed_disposition_eq(entry.disposition, #rejectedForSoundness) {
+    some_phase_err(#rejectedForSoundness(index, pass))
+  } else if policy.zed_rvsdg_mode && zed_disposition_eq(entry.disposition, #eliminatedByConstruction) {
+    some_phase_err(#redundantEliminatedPass(index, pass))
+  } else if policy.debug_mode && !entry.debug_safe {
+    some_phase_err(#debugUnsafePass(index, pass))
+  } else if policy.cryptosafe_mode && !entry.cryptosafe_safe {
+    some_phase_err(#cryptosafeUnsafePass(index, pass))
+  } else if pass_complexity_tag(effective_cost) > pass_complexity_tag(policy.max_complexity) {
+    some_phase_err(#complexityCapExceeded(index, pass, effective_cost, policy.max_complexity))
+  } else if state.has_prev && middle_end_phase_tag(entry.phase) < middle_end_phase_tag(state.prev_phase) {
+    some_phase_err(#illegalPhaseOrder(index, state.prev_pass, state.prev_phase, pass, entry.phase))
+  } else { check_prereqs_and_conflicts(passes, index, pass, state, policy) }
+}
+
+/// Computes the updated blocked-pass bitmask after scheduling [pass].
+///
+/// ## Params
+/// - [blocked_mask]: Current blocked bitmask.
+/// - [pass]: Newly scheduled `ClassicalPassId`.
+///
+/// ## Returns
+/// Updated bitmask incorporating all `invalidates_or_conflicts` targets of [pass].
+local add_blocked_conflicts(blocked_mask: int, pass: ClassicalPassId) -> int {
+  confs = pass_entry(pass).invalidates_or_conflicts;
+  loop i {
+    initial .mask = blocked_mask;
+    while i < confs.len;
+    conf = confs[i] else #outOfBounds -> #mem2RegSroa;
+    mask' = bitOr(mask, classical_pass_bit(conf));
+  }.mask
+}
+
+/// Seeds the framed BLAKE3 pipeline hasher with [policy] flags and [pass_count].
+///
+/// ## Params
+/// - [policy]: Active `PipelinePolicy`.
+/// - [pass_count]: Number of scheduled passes.
+///
+/// ## Returns
+/// Initialized `Hasher` ready for per-pass streaming.
+local seed_pipeline_hasher(policy: PipelinePolicy, pass_count: int) -> Hasher {
+  pol_bytes = [
+    if policy.debug_mode then 1 else 0,
+    if policy.cryptosafe_mode then 1 else 0,
+    if policy.zed_rvsdg_mode then 1 else 0,
+    pass_complexity_tag(policy.max_complexity),
+  ];
+  hasher_with_domain(pipeline_digest_domain()).write_bytes(pol_bytes).write_u64(pass_count)
+}
+
+/// Appends explicit stage dependency pairs [extra_deps] to pipeline hasher [h].
+///
+/// ## Params
+/// - [h]: Active `Hasher` positioned after all passes.
+/// - [extra_deps]: Explicit stage dependency edges.
+///
+/// ## Returns
+/// Finalized `Hasher` ready for `.finish`.
+local hash_extra_stage_deps(h: Hasher, extra_deps: [StageDepEdge]) -> Hasher = loop i {
+  initial .cur = h.write_u64(extra_deps.len);
+  while i < extra_deps.len;
+  e = extra_deps[i] else #outOfBounds -> StageDepEdge(from_stage: 0, to_stage: 0);
+  cur' = cur.write_u64(e.from_stage).write_u64(e.to_stage);
+}.cur;
+
+/// Validates an optimization pipeline under [policy] in strictly $O(V + E)$ time.
+///
+/// ## Params
+/// - [passes]: Candidate ordered pass sequence.
+/// - [policy]: Active `PipelinePolicy`.
+///
+/// ## Returns
+/// Certified `ValidatedPhasePipeline` or `PhaseValidationError`.
+validate_phase_pipeline(passes: [ClassicalPassId], policy: PipelinePolicy) -> ValidatedPhasePipeline
+  | PhaseValidationError = validate_phase_pipeline_with_deps(passes, [], policy);
+
+/// Validates an optimization pipeline and explicit stage-to-stage dependency constraints [extra_deps] in
+/// strictly $O(V + E)$ time, rejecting cycles via Tarjan SCC.
+///
+/// ## Params
+/// - [passes]: Candidate ordered pass sequence.
+/// - [extra_deps]: Explicit stage precedence constraints (`from_stage < to_stage`).
+/// - [policy]: Active `PipelinePolicy`.
+///
+/// ## Returns
+/// Certified `ValidatedPhasePipeline` with bit-exact BLAKE3 digest, or `PhaseValidationError`.
+validate_phase_pipeline_with_deps(
+  passes: [ClassicalPassId],
+  extra_deps: [StageDepEdge],
+  policy: PipelinePolicy,
+) -> ValidatedPhasePipeline | PhaseValidationError = if passes.len == 0 { #emptyPipeline } else {
+  dag_err = check_stage_dependency_dag(passes, extra_deps);
+  if dag_err.has_err { dag_err.err } else {
+    h0 = seed_pipeline_hasher(policy, passes.len);
+    init_st = ScanState(
+      has_prev: false,
+      prev_pass: #mem2RegSroa,
+      prev_phase: #canonicalize,
+      seen_mask: 0,
+      blocked_mask: 0,
+    );
+    scan = loop index {
+      initial st = init_st;
+      initial .phases_mask = 0;
+      initial .elim_cnt = 0;
+      initial .max_cls: PassComplexity = #o1;
+      initial .max_zed: PassComplexity = #o1;
+      initial .out: [ClassicalPassId] = [];
+      initial .h = h0;
+      initial .err = no_phase_err();
+      while index < passes.len && !err.has_err;
+      pass = passes[index] else #outOfBounds -> #mem2RegSroa;
+      chk = check_single_pass(passes, index, pass, st, policy);
+      if chk.has_err {
+        err' = chk;
+      } else {
+        entry = pass_entry(pass);
+        st' = ScanState(
+          has_prev: true,
+          prev_pass: pass,
+          prev_phase: entry.phase,
+          seen_mask: bitOr(st.seen_mask, classical_pass_bit(pass)),
+          blocked_mask: add_blocked_conflicts(st.blocked_mask, pass),
+        );
+        phases_mask' = bitOr(phases_mask, shl(1, middle_end_phase_tag(entry.phase)));
+        if zed_disposition_eq(entry.disposition, #eliminatedByConstruction) {
+          elim_cnt' = elim_cnt + 1;
+        };
+        max_cls' = pass_complexity_max(max_cls, entry.classical_cost);
+        max_zed' = pass_complexity_max(max_zed, entry.zed_cost);
+        h' = h.write_bytes([classical_pass_index(pass), middle_end_phase_tag(entry.phase)]);
+        out' = out.push(pass);
+      };
+    };
+    if scan.err.has_err { scan.err.err } else {
+      ValidatedPhasePipeline(
+        policy:,
+        passes: scan.out,
+        phases_mask: scan.phases_mask,
+        eliminated_count: scan.elim_cnt,
+        max_classical_cost: scan.max_cls,
+        max_zed_cost: scan.max_zed,
+        pipeline_digest: hash_extra_stage_deps(scan.h, extra_deps).finish,
+      )
+    }
+  }
+};

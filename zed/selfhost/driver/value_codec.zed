@@ -1,0 +1,275 @@
+//! Canonical wire and human-readable surface value formatting for `zed-kernel` values.
+//!
+//! Mirrors: crates/zed-driver/src/value_codec.rs 1-to-1 in pure `DotAssign` Zed (`PortCaps = []`), sharing
+//! exact wire tags (`unit`, `bool`, `int`, `f64`, `str`, `bytes`, `atom`, `tuple`, `record`, `map`).
+
+import diag.text_util.{json_quote_str};
+
+import driver.s2_core.text.{uint_to_hex_padded};
+
+import driver.value_codec_typed.{values_bit_identical, write_bytes_surface, write_interval_set_surface};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import kernel.value_types.{ClosedI64, FamilyEntry, IntRange, RecordEntry, ValArena, ValId, val_get};
+
+import num.float.{canon_f64_to_bits};
+
+import num.float.display.{canon_f64_to_string};
+
+import num.int.{int_to_string};
+
+import num.rat.{rat_den, rat_num};
+
+import resolve.deps.text.{byte_hex, int_to_str};
+
+import zir.arr.{get_int};
+
+/// Runtime range body mirroring `zed_rt::RangeBody` for surface formatting.
+///
+/// ## Fields
+/// - [start]: Range starting bound.
+/// - [end]: Range ending bound.
+/// - [step]: Step size (`1` for unit-step ranges).
+/// - [inclusive]: True for `..=`.
+/// - [open]: True for open-ended `..`.
+struct RangeBodySpec { start: int, end: int, step: int, inclusive: bool, open: bool }
+
+/// Formats a [RangeBodySpec] as Zed surface syntax (`a..`, `a..=b`, `a..<b`, plus ` by step`).
+///
+/// ## Params
+/// - [b]: Range descriptor.
+///
+/// ## Returns
+/// Surface range string.
+format_range_surface(b: RangeBodySpec) -> Utf8String {
+  core = if b.open { int_to_str(b.start) ++ ".." } else if b.inclusive {
+    int_to_str(b.start) ++ "..=" ++ int_to_str(b.end)
+  } else { int_to_str(b.start) ++ "..<" ++ int_to_str(b.end) };
+  if b.step != 1 then core ++ " by " ++ int_to_str(b.step) else core
+}
+
+/// Formats an atom name via [interner] (`#name` or `#<id>` fallback).
+///
+/// ## Params
+/// - [interner]: String interner.
+/// - [id]: Raw `SymId` integer.
+///
+/// ## Returns
+/// Surface atom string.
+format_atom_name(interner: StringInterner, id: int) -> Utf8String = match interner_resolve(
+  interner,
+  SymId(raw: id),
+) {
+  #none -> "#" ++ int_to_str(id),
+  name -> "#" ++ name,
+};
+
+/// Iterative emission step for canonical and surface value formatters.
+local type FmtStep = #fsVal(ValId) | #fsText(Utf8String);
+
+/// Formats a `ValArena` value [root] in canonical wire syntax (`int:...`, `f64:0x...`, `tuple:(...)`, etc.).
+///
+/// ## Params
+/// - [va]: Owning [ValArena].
+/// - [root]: Target [ValId].
+///
+/// ## Returns
+/// Canonical wire string matching `zed_driver::format_word_canonical`.
+format_val_canonical(va: ValArena, root: ValId) -> Utf8String {
+  loop {
+    initial stack: [FmtStep] = [#fsVal(root)];
+    initial .out = "";
+    while stack.len > 0;
+    (rest, step) = stack.pop() else #empty -> ([], #fsText(""));
+    (ns, nout) = match step {
+      #fsText(t) -> (rest, out ++ t),
+      #fsVal(vid) -> match val_get(va, vid) {
+        #unit -> (rest, out ++ "unit"),
+        #bool(b) -> (rest, out ++ (if b then "bool:true" else "bool:false")),
+        #int(n) -> (rest, out ++ "int:" ++ int_to_string(n)),
+        #rat(r) -> (rest, out ++ "rat:" ++ int_to_string(rat_num(r)) ++ "/" ++ int_to_string(rat_den(r))),
+        #f64(f) -> (rest, out ++ "f64:0x" ++ uint_to_hex_padded(canon_f64_to_bits(f), 16)),
+        #str(s) -> (rest, out ++ "str:" ++ json_quote_str(s)),
+        #bytes(bs) -> (rest, out ++ "bytes:" ++ format_hex_bytes(bs)),
+        #atom(name, payload) -> push_canon_atom(rest, out, name.raw, payload),
+        #tuple(xs) -> (push_delimited_vals(rest, xs, ")", ","), out ++ "tuple:("),
+        #record(fs) -> (push_canon_record(rest, fs), out ++ "record:{"),
+        #family(es) -> (push_canon_map(rest, es), out ++ "map:{"),
+        #range(r) -> (rest, out ++ "range:" ++ format_int_range_canon(r)),
+        #intervalSet(ivs) -> (rest, out ++ "interval_set:[" ++ format_ivs_canon(ivs) ++ "]"),
+        _ -> (rest, out ++ "<fn>"),
+      },
+    };
+    stack' = ns;
+    out' = nout;
+  }.out
+}
+
+/// Formats raw unsigned bytes as lowercase hex pairs.
+local format_hex_bytes(bs: [int]) -> Utf8String = loop i {
+  initial .out = "";
+  while i < bs.len;
+  out' = out ++ byte_hex(get_int(bs, i, 0));
+}.out;
+
+/// Formats canonical `IntRange` payload.
+local format_int_range_canon(r: IntRange) -> Utf8String = match r.end {
+  #none -> int_to_string(r.start) ++ "..",
+  hi -> int_to_string(r.start) ++ (if r.inclusive then "..=" else "..<") ++ int_to_string(hi),
+};
+
+/// Formats canonical `IntervalSet` elements.
+local format_ivs_canon(ivs: [ClosedI64]) -> Utf8String = loop i {
+  initial .out = "";
+  while i < ivs.len;
+  iv = ivs[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
+  piece = int_to_str(iv.lo) ++ "..=" ++ int_to_str(iv.hi);
+  out' = if i == 0 then piece else out ++ "," ++ piece;
+}.out;
+
+/// Pushes canonical atom prefix and optional parenthesized payload steps onto [stack].
+local push_canon_atom(stack: [FmtStep], out: Utf8String, id: int, payload: [ValId]) -> (
+  [FmtStep],
+  Utf8String,
+) {
+  head = out ++ "atom:" ++ int_to_str(id);
+  if payload.len == 0 { (stack, head) } else { (push_delimited_vals(stack, payload, ")", ","), head ++ "(") }
+}
+
+/// Pushes value steps separated by [sep] followed by closing token [close] in reverse order onto [stack].
+local push_delimited_vals(stack: [FmtStep], xs: [ValId], close: Utf8String, sep: Utf8String) -> [FmtStep] {
+  s0 = stack.push(#fsText(close));
+  loop {
+    initial i = xs.len - 1;
+    initial .s = s0;
+    while i >= 0;
+    v = xs[i] else #outOfBounds -> ValId(raw: 0);
+    s1 = s.push(#fsVal(v));
+    s' = if i > 0 then s1.push(#fsText(sep)) else s1;
+    i' = i - 1;
+  }.s
+}
+
+/// Pushes canonical record field steps `id=val,...}` onto [stack].
+local push_canon_record(stack: [FmtStep], fs: [RecordEntry]) -> [FmtStep] {
+  s0 = stack.push(#fsText("}"));
+  loop {
+    initial i = fs.len - 1;
+    initial .s = s0;
+    while i >= 0;
+    e = fs[i] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    s1 = s.push(#fsVal(e.val)).push(#fsText(int_to_str(e.key.raw) ++ "="));
+    s' = if i > 0 then s1.push(#fsText(",")) else s1;
+    i' = i - 1;
+  }.s
+}
+
+/// Pushes canonical map entries `k=>v,...}` onto [stack].
+local push_canon_map(stack: [FmtStep], es: [FamilyEntry]) -> [FmtStep] {
+  s0 = stack.push(#fsText("}"));
+  loop {
+    initial i = es.len - 1;
+    initial .s = s0;
+    while i >= 0;
+    e = es[i] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    s1 = s.push(#fsVal(e.val)).push(#fsText("=>")).push(#fsVal(e.key));
+    s' = if i > 0 then s1.push(#fsText(",")) else s1;
+    i' = i - 1;
+  }.s
+}
+
+/// Formats a `ValArena` value [root] in human-readable Zed surface syntax using [interner].
+///
+/// ## Params
+/// - [va]: Owning [ValArena].
+/// - [root]: Target [ValId].
+/// - [interner]: String interner for atom and record field names.
+///
+/// ## Returns
+/// Surface representation matching `zed_driver::format_word_surface`.
+format_val_surface(va: ValArena, root: ValId, interner: StringInterner) -> Utf8String {
+  loop {
+    initial stack: [FmtStep] = [#fsVal(root)];
+    initial .out = "";
+    while stack.len > 0;
+    (rest, step) = stack.pop() else #empty -> ([], #fsText(""));
+    (ns, nout) = match step {
+      #fsText(t) -> (rest, out ++ t),
+      #fsVal(vid) -> match val_get(va, vid) {
+        #unit -> (rest, out ++ "()"),
+        #bool(b) -> (rest, out ++ (if b then "true" else "false")),
+        #int(n) -> (rest, out ++ int_to_string(n)),
+        #rat(r) -> (rest, out ++ int_to_string(rat_num(r)) ++ "/" ++ int_to_string(rat_den(r)) ++ "r"),
+        #f64(f) -> (rest, out ++ canon_f64_to_string(f)),
+        #str(s) -> (rest, out ++ json_quote_str(s)),
+        #bytes(bs) -> (rest, out ++ write_bytes_surface(bs)),
+        #atom(name, payload) -> {
+          head = out ++ format_atom_name(interner, name.raw);
+          if payload.len == 0 { (rest, head) } else {
+            (push_delimited_vals(rest, payload, ")", ", "), head ++ "(")
+          }
+        },
+        #tuple(xs) -> (push_delimited_vals(rest, xs, ")", ", "), out ++ "("),
+        #record(fs) -> if fs.len == 0 { (rest, out ++ "{}") } else {
+          (push_surface_record(rest, fs, interner), out ++ "{ ")
+        },
+        #family(es) -> (push_surface_map(rest, es), out ++ "Map("),
+        #range(r) -> (rest, out ++ format_int_range_canon(r)),
+        #intervalSet(ivs) -> (rest, out ++ write_interval_set_surface(ivs)),
+        _ -> (rest, out ++ "<fn>"),
+      },
+    };
+    stack' = ns;
+    out' = nout;
+  }.out
+}
+
+/// Pushes surface record fields `name: val, ... }` onto [stack].
+local push_surface_record(stack: [FmtStep], fs: [RecordEntry], interner: StringInterner) -> [FmtStep] {
+  s0 = stack.push(#fsText(" }"));
+  loop {
+    initial i = fs.len - 1;
+    initial .s = s0;
+    while i >= 0;
+    e = fs[i] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    fname = match interner_resolve(interner, e.key) { #none -> "f" ++ int_to_str(e.key.raw), nm -> nm };
+    s1 = s.push(#fsVal(e.val)).push(#fsText(fname ++ ": "));
+    s' = if i > 0 then s1.push(#fsText(", ")) else s1;
+    i' = i - 1;
+  }.s
+}
+
+/// Pushes surface map entries `(k, v), ...)` onto [stack].
+local push_surface_map(stack: [FmtStep], es: [FamilyEntry]) -> [FmtStep] {
+  s0 = stack.push(#fsText(")"));
+  loop {
+    initial i = es.len - 1;
+    initial .s = s0;
+    while i >= 0;
+    e = es[i] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    s1 = s.push(#fsText(")")).push(#fsVal(e.val)).push(#fsText(", ")).push(#fsVal(e.key)).push(#fsText("("));
+    s' = if i > 0 then s1.push(#fsText(", ")) else s1;
+    i' = i - 1;
+  }.s
+}
+
+/// Compares [lhs] and [rhs] for exact bit identity and returns `(eq, surface_lhs, surface_rhs)`.
+///
+/// ## Params
+/// - [va]: Owning [ValArena].
+/// - [lhs]: Left [ValId].
+/// - [rhs]: Right [ValId].
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `(bool, Utf8String, Utf8String)`.
+surface_eq_and_format(va: ValArena, lhs: ValId, rhs: ValId, interner: StringInterner) -> (
+  bool,
+  Utf8String,
+  Utf8String,
+) = (
+  values_bit_identical(va, lhs, rhs),
+  format_val_surface(va, lhs, interner),
+  format_val_surface(va, rhs, interner),
+);

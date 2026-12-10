@@ -1,0 +1,379 @@
+//! Flat-arena pattern AST (`EPat`, `EPatNode`) and pattern errors (`EmatchError`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/pat.rs (data definitions) in pure `SyntaxMode::DotAssign` Zed.
+//! Iterative validation, variable collection, and RHS instantiation live in `opt.egraph.pat_ops`. The
+//! `EPatBuilder` lives in `opt.egraph.pat_builder`.
+//!
+//! Invariants: an `EmatchError` with `tag == 0` means success, and every `EPatNode` tag lies in `1..=11`.
+//! Complexity: every constructor and `epat_node_eq` is $O(k)$ in the operand count.
+
+import ds.id.{ints_eq};
+
+import num.float.{CanonF64, canon_f64_from_bits};
+
+import num.float32.{CanonF32, canon_f32_from_bits};
+
+import num.rat.{Rat, rat_eq, rat_zero};
+
+/// Default maximum node count permitted in any single [EPat] (`128`).
+default_max_pat_nodes() -> int = 128;
+
+// --- E-Matcher & Pattern Validation Errors (`EmatchError`, 0..=6) ---
+
+/// Structured error returned by pattern validation, compilation, and e-matcher config checks.
+///
+/// Tag encoding: `0=Ok`, `1=EmptyPattern`, `2=PatternTooLarge`, `3=InvalidPatId`, `4=CyclicPattern`,
+/// `5=UnboundRhsVar`, `6=InvalidLimit`.
+///
+/// ## Fields
+/// - [tag]: error discriminant (`0` means success).
+/// - [field]: invalid limit field name (`tag == 6`).
+/// - [id]: offending `PatId` or `PatVar` index (`tag == 3, 4, 5`).
+/// - [len]: pattern node count (`tag == 2, 3`).
+/// - [limit]: configured maximum bound (`tag == 2`).
+struct EmatchError { tag: int, field: Utf8String, id: int, len: int, limit: int }
+
+/// Constructs a no-error sentinel [EmatchError] (`tag == 0`).
+em_err_ok() -> EmatchError = EmatchError(tag: 0, field: "", id: 0, len: 0, limit: 0);
+
+/// Returns `true` iff [err] represents success (`err.tag == 0`).
+///
+/// ## Params
+/// - [err]: [EmatchError] to inspect.
+///
+/// ## Returns
+/// `true` on success.
+em_err_is_ok(err: EmatchError) -> bool = err.tag == 0;
+
+/// Constructs `EmatchError::EmptyPattern` (`tag == 1`).
+em_err_empty_pattern() -> EmatchError = EmatchError(tag: 1, field: "", id: 0, len: 0, limit: 0);
+
+/// Constructs `EmatchError::PatternTooLarge` (`tag == 2`).
+///
+/// ## Params
+/// - [len]: actual node/tree size.
+/// - [limit]: configured maximum node bound.
+///
+/// ## Returns
+/// Error value with `tag == 2`.
+em_err_pattern_too_large(len: int, limit: int) -> EmatchError = EmatchError(
+  tag: 2,
+  field: "",
+  id: 0,
+  len:,
+  limit:,
+);
+
+/// Constructs `EmatchError::InvalidPatId` (`tag == 3`).
+///
+/// ## Params
+/// - [id]: out-of-bounds `PatId`.
+/// - [len]: arena length.
+///
+/// ## Returns
+/// Error value with `tag == 3`.
+em_err_invalid_pat_id(id: int, len: int) -> EmatchError = EmatchError(tag: 3, field: "", id:, len:, limit: 0);
+
+/// Constructs `EmatchError::CyclicPattern` (`tag == 4`).
+///
+/// ## Params
+/// - [id]: `PatId` on the detected cycle.
+///
+/// ## Returns
+/// Error value with `tag == 4`.
+em_err_cyclic_pattern(id: int) -> EmatchError = EmatchError(tag: 4, field: "", id:, len: 0, limit: 0);
+
+/// Constructs `EmatchError::UnboundRhsVar` (`tag == 5`).
+///
+/// ## Params
+/// - [var_id]: unbound `PatVar` index.
+///
+/// ## Returns
+/// Error value with `tag == 5`.
+em_err_unbound_rhs_var(var_id: int) -> EmatchError = EmatchError(
+  tag: 5,
+  field: "",
+  id: var_id,
+  len: 0,
+  limit: 0,
+);
+
+/// Constructs `EmatchError::InvalidLimit` (`tag == 6`).
+///
+/// ## Params
+/// - [field]: zero-valued configuration field name.
+///
+/// ## Returns
+/// Error value with `tag == 6`.
+em_err_invalid_limit(field: Utf8String) -> EmatchError = EmatchError(tag: 6, field:, id: 0, len: 0, limit: 0);
+
+// --- Pattern Node Tags (`1..=11`) & Struct ---
+
+/// `EPatNode::Var` tag (`1`).
+epn_var() -> int = 1;
+
+/// `EPatNode::ConstInt` tag (`2`).
+epn_const_int() -> int = 2;
+
+/// `EPatNode::ConstRat` tag (`3`).
+epn_const_rat() -> int = 3;
+
+/// `EPatNode::ConstF64` tag (`4`).
+epn_const_f64() -> int = 4;
+
+/// `EPatNode::ConstF32` tag (`5`).
+epn_const_f32() -> int = 5;
+
+/// `EPatNode::ConstBool` tag (`6`).
+epn_const_bool() -> int = 6;
+
+/// `EPatNode::Unary` tag (`7`).
+epn_unary() -> int = 7;
+
+/// `EPatNode::Binary` tag (`8`).
+epn_binary() -> int = 8;
+
+/// `EPatNode::AcMulti` tag (`9`).
+epn_ac_multi() -> int = 9;
+
+/// `EPatNode::CtSelect` tag (`10`).
+epn_ct_select() -> int = 10;
+
+/// `EPatNode::Op` tag (`11`).
+epn_op() -> int = 11;
+
+/// Structural node inside a flat-arena [EPat].
+///
+/// Variant encoding by [tag]: `1=Var`, `2=ConstInt`, `3=ConstRat`, `4=ConstF64`, `5=ConstF32`, `6=ConstBool`,
+/// `7=Unary`, `8=Binary`, `9=AcMulti`, `10=CtSelect`, `11=Op`.
+///
+/// ## Fields
+/// - [tag]: variant discriminant (`1..=11`).
+/// - [op]: `PatVar` index (`tag == 1`) or operator discriminant (`tag == 7, 8, 9, 11`).
+/// - [i_val]: exact integer (`tag == 2`) or canonical IEEE float bits (`tag == 4, 5`).
+/// - [r_val]: canonical `Rat` literal (`tag == 3`).
+/// - [b_val]: boolean literal (`tag == 6`).
+/// - [children]: ordered child `PatId` indices.
+struct EPatNode { tag: int, op: int, i_val: int, r_val: Rat, b_val: bool, children: [int] }
+
+/// Returns an empty sentinel [EPatNode] for typed array-indexing fallbacks.
+epat_node_empty() -> EPatNode = EPatNode(
+  tag: 0,
+  op: 0,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [],
+);
+
+/// Constructs a pattern metavariable node `?v{idx}`.
+///
+/// ## Params
+/// - [idx]: `PatVar` index.
+///
+/// ## Returns
+/// `Var` [EPatNode].
+epat_node_var(idx: int) -> EPatNode = EPatNode(
+  tag: 1,
+  op: idx,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [],
+);
+
+/// Constructs an exact integer literal [EPatNode].
+///
+/// ## Params
+/// - [v]: exact integer value.
+///
+/// ## Returns
+/// `ConstInt` [EPatNode].
+epat_node_const_int(v: int) -> EPatNode = EPatNode(
+  tag: 2,
+  op: 0,
+  i_val: v,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [],
+);
+
+/// Constructs an exact rational literal [EPatNode].
+///
+/// ## Params
+/// - [r]: canonical `Rat` value.
+///
+/// ## Returns
+/// `ConstRat` [EPatNode].
+epat_node_const_rat(r: Rat) -> EPatNode = EPatNode(
+  tag: 3,
+  op: 0,
+  i_val: 0,
+  r_val: r,
+  b_val: false,
+  children: [],
+);
+
+/// Constructs a canonical `f64` literal [EPatNode].
+///
+/// ## Params
+/// - [f]: canonical `CanonF64`.
+///
+/// ## Returns
+/// `ConstF64` [EPatNode].
+epat_node_const_f64(f: CanonF64) -> EPatNode {
+  c = canon_f64_from_bits(f.bits);
+  EPatNode(tag: 4, op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
+}
+
+/// Constructs a canonical `f32` literal [EPatNode].
+///
+/// ## Params
+/// - [f]: canonical `CanonF32`.
+///
+/// ## Returns
+/// `ConstF32` [EPatNode].
+epat_node_const_f32(f: CanonF32) -> EPatNode {
+  c = canon_f32_from_bits(f.bits);
+  EPatNode(tag: 5, op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
+}
+
+/// Constructs a Boolean literal [EPatNode].
+///
+/// ## Params
+/// - [b]: boolean literal.
+///
+/// ## Returns
+/// `ConstBool` [EPatNode].
+epat_node_const_bool(b: bool) -> EPatNode = EPatNode(
+  tag: 6,
+  op: 0,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: b,
+  children: [],
+);
+
+/// Constructs a unary operator [EPatNode].
+///
+/// ## Params
+/// - [op]: `EUnaryOp` tag (`1..=9`).
+/// - [arg]: child `PatId`.
+///
+/// ## Returns
+/// `Unary` [EPatNode].
+epat_node_unary(op: int, arg: int) -> EPatNode = EPatNode(
+  tag: 7,
+  op:,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [arg],
+);
+
+/// Constructs a non-AC binary operator [EPatNode].
+///
+/// ## Params
+/// - [op]: `EBinOp` tag (`1..=12`).
+/// - [lhs]: left child `PatId`.
+/// - [rhs]: right child `PatId`.
+///
+/// ## Returns
+/// `Binary` [EPatNode].
+epat_node_binary(op: int, lhs: int, rhs: int) -> EPatNode = EPatNode(
+  tag: 8,
+  op:,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [lhs, rhs],
+);
+
+/// Constructs an associative-commutative multiset [EPatNode].
+///
+/// ## Params
+/// - [op]: `EAcOp` tag (`1..=11`).
+/// - [args]: operand `PatId` list.
+///
+/// ## Returns
+/// `AcMulti` [EPatNode].
+epat_node_ac_multi(op: int, args: [int]) -> EPatNode = EPatNode(
+  tag: 9,
+  op:,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: args,
+);
+
+/// Constructs a constant-time selection [EPatNode].
+///
+/// ## Params
+/// - [cond]: condition `PatId`.
+/// - [then_val]: true-branch `PatId`.
+/// - [else_val]: false-branch `PatId`.
+///
+/// ## Returns
+/// `CtSelect` [EPatNode].
+epat_node_ct_select(cond: int, then_val: int, else_val: int) -> EPatNode = EPatNode(
+  tag: 10,
+  op: 0,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: [cond, then_val, else_val],
+);
+
+/// Constructs an extensible tagged n-ary operator [EPatNode].
+///
+/// ## Params
+/// - [op_tag]: operator discriminant.
+/// - [args]: ordered operand `PatId` list.
+///
+/// ## Returns
+/// `Op` [EPatNode].
+epat_node_op(op_tag: int, args: [int]) -> EPatNode = EPatNode(
+  tag: 11,
+  op: op_tag,
+  i_val: 0,
+  r_val: rat_zero(),
+  b_val: false,
+  children: args,
+);
+
+/// Tests exact structural equality between two [EPatNode]s.
+///
+/// ## Params
+/// - [a]: first [EPatNode].
+/// - [b]: second [EPatNode].
+///
+/// ## Returns
+/// `true` iff both nodes are structurally identical.
+epat_node_eq(a: EPatNode, b: EPatNode) -> bool {
+  if a.tag != b.tag { false } else if a.tag == 1 { a.op == b.op } else if a.tag == 2
+    || a.tag == 4
+    || a.tag == 5 { a.i_val == b.i_val } else if a.tag == 3 { rat_eq(a.r_val, b.r_val) } else if a.tag == 6 {
+    a.b_val == b.b_val
+  } else if a.tag == 10 { ints_eq(a.children, b.children) } else {
+    a.op == b.op && ints_eq(a.children, b.children)
+  }
+}
+
+/// Validated flat-arena pattern AST with explicit root handle.
+///
+/// ## Fields
+/// - [nodes]: flat arena of [EPatNode]s.
+/// - [root]: root `PatId` index into [nodes].
+struct EPat { nodes: [EPatNode], root: int }
+
+/// Returns an empty sentinel [EPat] for typed fallbacks.
+epat_empty() -> EPat = EPat(nodes: [], root: 0);
+
+/// Returns the root [EPatNode] of [pat].
+///
+/// ## Params
+/// - [pat]: validated [EPat].
+///
+/// ## Returns
+/// Root [EPatNode].
+epat_root_node(pat: EPat) -> EPatNode = pat.nodes[pat.root] else #outOfBounds -> epat_node_empty();

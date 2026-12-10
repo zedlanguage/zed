@@ -1,0 +1,246 @@
+//! Device/MLIR target dispatch, option validation, NaN-origin float detection, and bilinear cert admission.
+//!
+//! Mirrors: crates/zedc/src/gpu_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import verify.bilinear.{bilinear_encode, verify_bilinear_cert};
+
+import verify.bilinear.types.{BilinearCert};
+
+import verify.tactics.{tactics_karatsuba_cert};
+
+import zedc.commands.{BuildArgs, RunArgs, default_stack_limit};
+
+import zedc.core.json_writer.{jw_begin_obj, jw_end_obj, jw_field_str, jw_finish, jw_new};
+
+import zedc.core.text.{eq_ascii_ci, str_to_ascii_lower};
+
+import zir.ir.{ZirModule};
+
+/// Device execution format selected via `--gpu-backend`.
+///
+/// Mirrors `gpu_commands::Device`.
+///
+/// ## Variants
+/// - `#cuda`: NVIDIA CUDA executable target.
+/// - `#spirv`: Validated Vulkan SPIR-V shader binary target.
+type DeviceKind = #cuda | #spirv;
+
+/// Global device/backend CLI flags flattened onto `Cli`.
+///
+/// Mirrors `DeviceArgs`.
+///
+/// ## Fields
+/// - [backend]: Optional compiler backend slug (`cranelift`, `mlir-llvm`, `wami`).
+/// - [gpu_backend]: Optional GPU target format (`#cuda` or `#spirv`).
+/// - [debug_nan_origin]: Whether `--debug-nan-origin` tracing is enabled.
+struct DeviceArgs { backend: Utf8String | #none, gpu_backend: DeviceKind | #none, debug_nan_origin: bool }
+
+/// Decision produced by GPU/MLIR command dispatch analysis.
+///
+/// ## Variants
+/// - `#delegateDefault`: Route to standard CPU/Wasm pipeline.
+/// - `#routeDevice(bool)`: Route to MLIR/GPU pipeline (`is_gpu`).
+/// - `#reject(Utf8String)`: Fail closed with an error message.
+type GpuDispatchDecision = #delegateDefault | #routeDevice(bool) | #reject(Utf8String);
+
+/// Parses a `--gpu-backend` token (`cuda` or `spirv`).
+///
+/// ## Params
+/// - [raw]: CLI value string.
+///
+/// ## Returns
+/// Matching [DeviceKind], or `#none`.
+device_kind_parse(raw: Utf8String) -> DeviceKind | #none = match str_to_ascii_lower(raw) {
+  "cuda" -> #cuda,
+  "spirv" -> #spirv,
+  _ -> #none,
+};
+
+/// Canonicalizes a target slug (`cpu`, `gpu`, `wasm`, `c-library`, `cluster`, `mcu`, `browser`) or `#none`.
+///
+/// Mirrors `gpu_commands::target_id`.
+///
+/// ## Params
+/// - [target]: Optional CLI `--target` value.
+///
+/// ## Returns
+/// Canonical target ID string, or `#none` when absent or unknown.
+target_id(target: Utf8String | #none) -> Utf8String | #none = match target {
+  #none -> #none,
+  raw -> match str_to_ascii_lower(raw) {
+    "cpu" -> "cpu",
+    "#cpu" -> "cpu",
+    "gpu" -> "gpu",
+    "#gpu" -> "gpu",
+    "wasm" -> "wasm",
+    "#wasm" -> "wasm",
+    "c-library" -> "c-library",
+    "clib" -> "c-library",
+    "#clibrary" -> "c-library",
+    "cluster" -> "cluster",
+    "#cluster" -> "cluster",
+    "mcu" -> "mcu",
+    "#mcu" -> "mcu",
+    "browser" -> "browser",
+    "#browser" -> "browser",
+    _ -> #none,
+  },
+};
+
+/// Returns `true` when [backend] names `"mlir-llvm"` (ASCII case-insensitive).
+///
+/// Mirrors `gpu_commands::is_mlir`.
+///
+/// ## Params
+/// - [backend]: Optional `--backend` value.
+///
+/// ## Returns
+/// `true` iff [backend] equals `"mlir-llvm"`.
+is_mlir(backend: Utf8String | #none) -> bool = match backend {
+  #none -> false,
+  b -> eq_ascii_ci(b, "mlir-llvm"),
+};
+
+/// Classifies whether a `run` or `build` invocation routes through the MLIR/GPU device pipeline.
+///
+/// Mirrors `gpu_commands::dispatch`.
+///
+/// ## Params
+/// - [target]: Optional `--target` string.
+/// - [device]: Parsed [DeviceArgs].
+/// - [is_build]: `true` for `build`, `false` for `run`.
+/// - [is_build_or_run]: `true` when the active subcommand is `build` or `run`.
+///
+/// ## Returns
+/// [GpuDispatchDecision].
+classify_gpu_dispatch(
+  target: Utf8String | #none,
+  device: DeviceArgs,
+  is_build: bool,
+  is_build_or_run: bool,
+) -> GpuDispatchDecision {
+  if !is_build_or_run { #delegateDefault } else {
+    gpu = match target_id(target) { #none -> false, tid -> tid == "gpu" };
+    has_gpu_be = match device.gpu_backend { #none -> false, _ -> true };
+    if has_gpu_be && !gpu { #reject("--gpu-backend requires --target gpu") } else if is_build
+      && !has_gpu_be
+      && !device.debug_nan_origin { #delegateDefault } else if gpu
+      || is_mlir(device.backend)
+      || device.debug_nan_origin && is_build { #routeDevice(gpu) } else { #delegateDefault }
+  }
+}
+
+/// Validates that [b] carries no flags unsupported by MLIR/GPU numerical builds.
+///
+/// Mirrors the `Sub::Build` guard inside `gpu_commands::load`.
+///
+/// ## Params
+/// - [b]: Build arguments.
+///
+/// ## Returns
+/// `#ok` when supported, else `#err("unsupported numerical build option")`.
+validate_gpu_build_opts(b: BuildArgs) -> #ok | #err(Utf8String) {
+  no_tiers = match b.cpu_tiers { #none -> true, _ -> false };
+  no_rem = match b.remarks { #none -> true, _ -> false };
+  ok = !b.c_library
+    && !b.debug
+    && !b.debug_info
+    && no_tiers
+    && no_rem
+    && b.stack_limit == default_stack_limit()
+    && b.output_mode == #print;
+  if ok then #ok else #err("unsupported numerical build option")
+}
+
+/// Validates that [args] carries no flags unsupported by MLIR/GPU numerical runs.
+///
+/// Mirrors the `Sub::Run` guard inside `gpu_commands::load`.
+///
+/// ## Params
+/// - [args]: Run arguments.
+///
+/// ## Returns
+/// `#ok` when supported, else `#err("unsupported numerical run option")`.
+validate_gpu_run_opts(args: RunArgs) -> #ok | #err(Utf8String) {
+  no_rec = match args.replay_record { #none -> true, _ -> false };
+  no_rem = match args.remarks { #none -> true, _ -> false };
+  ok = args.cli_args.len == 0
+    && !args.interp
+    && !args.diff_interp
+    && no_rec
+    && no_rem
+    && args.enable_proof_opts
+    && args.stack_limit == default_stack_limit();
+  if ok then #ok else #err("unsupported numerical run option")
+}
+
+/// Independently verifies [cert] via `verify.bilinear` and encodes its canonical certificate bytes.
+///
+/// Mirrors `gpu_commands::admit` (used to validate GPU bilinear contraction admission).
+///
+/// ## Params
+/// - [cert]: Candidate [BilinearCert].
+///
+/// ## Returns
+/// `#ok(encoded_bytes)` when verified, else `#err(reason)`.
+admit_bilinear_cert(cert: BilinearCert) -> #ok([int]) | #err(Utf8String) = match verify_bilinear_cert(cert) {
+  #err(_) -> #err("bilinear certificate rejected by verifier"),
+  #ok(_) -> #ok(bilinear_encode(cert)),
+};
+
+/// Admits the checked-in Karatsuba 2-limb certificate through [admit_bilinear_cert].
+///
+/// ## Returns
+/// `#ok(encoded_bytes)` or `#err(reason)`.
+admit_karatsuba_cert() -> #ok([int]) | #err(Utf8String) = admit_bilinear_cert(tactics_karatsuba_cert());
+
+/// Returns `true` iff [m] contains any floating-point edge facts or floating-point constants.
+///
+/// Mirrors the `numeric` float check in `gpu_commands::run_cpu`.
+///
+/// ## Params
+/// - [m]: Elaborated ZIR module.
+///
+/// ## Returns
+/// `true` when `F64` or `F32` facts or constants are present.
+zir_has_float_ops(m: ZirModule) -> bool {
+  edge_fp = loop i {
+    initial .hit = false;
+    while i < m.edge_facts.len && !hit;
+    is_fp = match m.edge_facts[i] {
+      #outOfBounds -> false,
+      ef -> match ef.ty { #f64 -> true, #f32 -> true, _ -> false },
+    };
+    if is_fp {
+      hit' = true;
+    };
+  }.hit;
+  if edge_fp { true } else {
+    loop j {
+      initial .hit = false;
+      while j < m.consts.len && !hit;
+      is_fp = match m.consts[j] {
+        #outOfBounds -> false,
+        cv -> match cv { #f64(_) -> true, #f32(_) -> true, _ -> false },
+      };
+      if is_fp {
+        hit' = true;
+      };
+    }.hit
+  }
+}
+
+/// Renders the JSON summary emitted by `zedc build --target gpu --json`.
+///
+/// ## Params
+/// - [path]: Emitted artifact path.
+/// - [target]: Target ID string (`"cpu"` or `"gpu"`).
+/// - [backend]: Backend slug (`"mlir-llvm"`).
+///
+/// ## Returns
+/// RFC-8259 JSON string.
+render_gpu_built_json(path: Utf8String, target: Utf8String, backend: Utf8String) -> Utf8String {
+  w0 = jw_field_str(jw_begin_obj(jw_new()), "built", path);
+  w1 = jw_field_str(jw_field_str(w0, "target", target), "backend", backend);
+  jw_finish(jw_end_obj(w1))
+}

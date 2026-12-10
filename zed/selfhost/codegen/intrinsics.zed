@@ -1,0 +1,303 @@
+//! Exhaustive target-architecture intrinsic lowering manifest, `@cryptosafe` gating, and tier ISA configs.
+//!
+//! Mirrors: crates/zed-codegen/src/intrinsics.rs
+
+import codegen.s1_core.clif_ir.{OptLevel};
+
+import rt.word_atoms.{u64_max};
+
+import zir.intrinsics.{
+  IntrinsicId,
+  cpu_feat_avx,
+  cpu_feat_avx2,
+  cpu_feat_avx512f,
+  cpu_feat_bmi1,
+  cpu_feat_bmi2,
+  cpu_feat_fma,
+  cpu_feat_lzcnt,
+  cpu_feat_popcnt,
+  cpu_feat_sse41,
+  cpu_feat_sse42,
+  intrinsic_signature,
+};
+
+import zir.intrinsics_tiers.{
+  CpuTierSpec,
+  TargetArch,
+  TierVariantEntry,
+  cpu_tier_baseline,
+  cpu_tier_from_host_mask,
+  target_arch_host,
+};
+
+import zir.intrinsics_tiers_mask.{required_feature_mask};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Native instruction lowering details for one `(TargetArch, CpuTierSpec, IntrinsicId)` site.
+struct NativeInstInfo { clif_mnemonic: Utf8String, req_mask: int, const_time_safe: bool, dit_required: bool }
+
+/// Lowering disposition for a single `(TargetArch, CpuTierSpec, IntrinsicId)` call site.
+type TargetIntrinsicLowering = #nativeInst(NativeInstInfo) | #fallbackToZedBody;
+
+/// Returns `true` when [low] emits a native hardware instruction.
+target_intrinsic_is_native(low: TargetIntrinsicLowering) -> bool = match low {
+  #nativeInst(_) -> true,
+  #fallbackToZedBody -> false,
+};
+
+/// Constructs `#nativeInst` iff `tier_mask` satisfies `req_mask`, else `#fallbackToZedBody`.
+local make_lowering(
+  tier_mask: int,
+  req_mask: int,
+  clif_mnemonic: Utf8String,
+  const_time_safe: bool,
+  dit_required: bool,
+) -> TargetIntrinsicLowering {
+  if req_mask != u64_max() && bitAnd(tier_mask, req_mask) == req_mask {
+    #nativeInst(NativeInstInfo(clif_mnemonic:, req_mask:, const_time_safe:, dit_required:))
+  } else { #fallbackToZedBody }
+}
+
+/// x86-64 exhaustive intrinsic lowering table across all 26 `IntrinsicId` variants.
+local lowering_x86_64(mask: int, id: IntrinsicId) -> TargetIntrinsicLowering {
+  req = required_feature_mask(#x86_64, id);
+  ct = intrinsic_signature(id).const_time_safe;
+  match id {
+    #bitPopcount -> make_lowering(mask, req, "popcnt", ct, true),
+    #bitClz -> make_lowering(mask, req, "clz", ct, true),
+    #bitCtz -> make_lowering(mask, req, "ctz", ct, true),
+    #bitRotl -> make_lowering(mask, req, "rotl", ct, true),
+    #bitRotr -> make_lowering(mask, req, "rotr", ct, true),
+    #bitBswap -> make_lowering(mask, req, "bswap", ct, true),
+    #bitBitreverse -> make_lowering(mask, req, "bitrev", ct, true),
+    #mathSqrt -> make_lowering(mask, req, "sqrt", false, true),
+    #mathFma -> make_lowering(mask, req, "fma", ct, true),
+    #mathAbs -> make_lowering(mask, req, "fabs", ct, true),
+    #mathFloor -> make_lowering(mask, req, "floor", ct, true),
+    #mathCeil -> make_lowering(mask, req, "ceil", ct, true),
+    #mathTrunc -> make_lowering(mask, req, "trunc", ct, true),
+    #mathRoundEven -> make_lowering(mask, req, "nearest", ct, true),
+    #mathCopysign -> make_lowering(mask, req, "fcopysign", ct, true),
+    #mathMinIeee -> make_lowering(mask, req, "fmin", ct, true),
+    #mathMaxIeee -> make_lowering(mask, req, "fmax", ct, true),
+    #cryptoCrc32cStep -> make_lowering(mask, req, "crc32", ct, true),
+    #cryptoAesEncRound -> make_lowering(mask, req, "aesenc", ct, true),
+    #cryptoAesDecRound -> make_lowering(mask, req, "aesdec", ct, true),
+    #cryptoSha256Compress -> make_lowering(mask, req, "sha256rnds2", ct, true),
+    #cryptoClmul -> make_lowering(mask, req, "pclmulqdq", ct, true),
+    #bytesMemchr -> make_lowering(mask, req, "vpcmpeqb", ct, false),
+    #bytesUtf8Validate -> make_lowering(mask, req, "vpshufb", ct, false),
+    #simdSwizzleU8x16 -> make_lowering(mask, req, "swizzle", ct, true),
+    #simdDotI8 -> make_lowering(mask, req, "vpmaddubsw", ct, true),
+  }
+}
+
+/// AArch64 exhaustive intrinsic lowering table across all 26 `IntrinsicId` variants.
+local lowering_aarch64(mask: int, id: IntrinsicId) -> TargetIntrinsicLowering {
+  req = required_feature_mask(#aarch64, id);
+  ct = intrinsic_signature(id).const_time_safe;
+  match id {
+    #bitPopcount -> make_lowering(mask, req, "cnt", ct, true),
+    #bitClz -> make_lowering(mask, req, "clz", ct, true),
+    #bitCtz -> make_lowering(mask, req, "rbit+clz", ct, true),
+    #bitRotl -> make_lowering(mask, req, "ror", ct, true),
+    #bitRotr -> make_lowering(mask, req, "ror", ct, true),
+    #bitBswap -> make_lowering(mask, req, "rev", ct, true),
+    #bitBitreverse -> make_lowering(mask, req, "rbit", ct, true),
+    #mathSqrt -> make_lowering(mask, req, "fsqrt", false, true),
+    #mathFma -> make_lowering(mask, req, "fmadd", ct, true),
+    #mathAbs -> make_lowering(mask, req, "fabs", ct, true),
+    #mathFloor -> make_lowering(mask, req, "frintm", ct, true),
+    #mathCeil -> make_lowering(mask, req, "frintp", ct, true),
+    #mathTrunc -> make_lowering(mask, req, "frintz", ct, true),
+    #mathRoundEven -> make_lowering(mask, req, "frintn", ct, true),
+    #mathCopysign -> make_lowering(mask, req, "fcopysign", ct, true),
+    #mathMinIeee -> make_lowering(mask, req, "fmin", ct, true),
+    #mathMaxIeee -> make_lowering(mask, req, "fmax", ct, true),
+    #cryptoCrc32cStep -> make_lowering(mask, req, "crc32c", ct, true),
+    #cryptoAesEncRound -> make_lowering(mask, req, "aese+aesmc", ct, true),
+    #cryptoAesDecRound -> make_lowering(mask, req, "aesd+aesimc", ct, true),
+    #cryptoSha256Compress -> make_lowering(mask, req, "sha256h", ct, true),
+    #cryptoClmul -> make_lowering(mask, req, "pmull", ct, true),
+    #bytesMemchr -> make_lowering(mask, req, "cmeq", ct, false),
+    #bytesUtf8Validate -> make_lowering(mask, req, "tbl", ct, false),
+    #simdSwizzleU8x16 -> make_lowering(mask, req, "tbl", ct, true),
+    #simdDotI8 -> make_lowering(mask, req, "sdot", ct, true),
+  }
+}
+
+/// ARMv7 softfp exhaustive intrinsic lowering table across all 26 `IntrinsicId` variants.
+local lowering_arm_softfp(mask: int, id: IntrinsicId) -> TargetIntrinsicLowering {
+  req = required_feature_mask(#armSoftfp, id);
+  ct = intrinsic_signature(id).const_time_safe;
+  match id {
+    #bitPopcount -> make_lowering(mask, req, "vcnt", ct, true),
+    #bitClz -> make_lowering(mask, req, "clz", ct, true),
+    #bitCtz -> make_lowering(mask, req, "rbit+clz", ct, true),
+    #bitRotl -> make_lowering(mask, req, "ror", ct, true),
+    #bitRotr -> make_lowering(mask, req, "ror", ct, true),
+    #bitBswap -> make_lowering(mask, req, "rev", ct, true),
+    #bitBitreverse -> make_lowering(mask, req, "rbit", ct, true),
+    #mathSqrt -> make_lowering(mask, req, "vsqrt.f64", false, true),
+    #mathFma -> make_lowering(mask, req, "vfma.f64", ct, true),
+    #mathAbs -> make_lowering(mask, req, "vabs.f64", ct, true),
+    #mathFloor -> make_lowering(mask, req, "vrintm.f64", ct, true),
+    #mathCeil -> make_lowering(mask, req, "vrintp.f64", ct, true),
+    #mathTrunc -> make_lowering(mask, req, "vrintz.f64", ct, true),
+    #mathRoundEven -> make_lowering(mask, req, "vrintn.f64", ct, true),
+    #mathCopysign -> make_lowering(mask, req, "vbsl", ct, true),
+    #mathMinIeee -> make_lowering(mask, req, "vminnm.f64", ct, true),
+    #mathMaxIeee -> make_lowering(mask, req, "vmaxnm.f64", ct, true),
+    #bytesMemchr -> make_lowering(mask, req, "vceq.i8", ct, false),
+    #bytesUtf8Validate -> make_lowering(mask, req, "vtbl.8", ct, false),
+    #simdSwizzleU8x16 -> make_lowering(mask, req, "vtbl.8", ct, true),
+    #simdDotI8 -> make_lowering(mask, req, "vmlal.s8", ct, true),
+    _ -> #fallbackToZedBody,
+  }
+}
+
+/// Wasm32 exhaustive intrinsic lowering table across all 26 `IntrinsicId` variants.
+local lowering_wasm32(mask: int, id: IntrinsicId) -> TargetIntrinsicLowering {
+  req = required_feature_mask(#wasm32, id);
+  ct = intrinsic_signature(id).const_time_safe;
+  match id {
+    #bitPopcount -> make_lowering(mask, req, "i64.popcnt", ct, true),
+    #bitClz -> make_lowering(mask, req, "i64.clz", ct, true),
+    #bitCtz -> make_lowering(mask, req, "i64.ctz", ct, true),
+    #bitRotl -> make_lowering(mask, req, "i64.rotl", ct, true),
+    #bitRotr -> make_lowering(mask, req, "i64.rotr", ct, true),
+    #mathSqrt -> make_lowering(mask, req, "f64.sqrt", false, true),
+    #mathAbs -> make_lowering(mask, req, "f64.abs", ct, true),
+    #mathFloor -> make_lowering(mask, req, "f64.floor", ct, true),
+    #mathCeil -> make_lowering(mask, req, "f64.ceil", ct, true),
+    #mathTrunc -> make_lowering(mask, req, "f64.trunc", ct, true),
+    #mathRoundEven -> make_lowering(mask, req, "f64.nearest", ct, true),
+    #mathCopysign -> make_lowering(mask, req, "f64.copysign", ct, true),
+    #mathMinIeee -> make_lowering(mask, req, "f64.min", ct, true),
+    #mathMaxIeee -> make_lowering(mask, req, "f64.max", ct, true),
+    #bytesMemchr -> make_lowering(mask, req, "i8x16.eq", ct, false),
+    #bytesUtf8Validate -> make_lowering(mask, req, "i8x16.swizzle", ct, false),
+    #simdSwizzleU8x16 -> make_lowering(mask, req, "i8x16.swizzle", ct, true),
+    #simdDotI8 -> make_lowering(mask, req, "i32x4.dot_i16x8_s", ct, true),
+    _ -> #fallbackToZedBody,
+  }
+}
+
+/// RISC-V 64 exhaustive intrinsic lowering table across all 26 `IntrinsicId` variants.
+local lowering_riscv64(mask: int, id: IntrinsicId) -> TargetIntrinsicLowering {
+  req = required_feature_mask(#riscv64, id);
+  ct = intrinsic_signature(id).const_time_safe;
+  match id {
+    #bitPopcount -> make_lowering(mask, req, "cpop", ct, true),
+    #bitClz -> make_lowering(mask, req, "clz", ct, true),
+    #bitCtz -> make_lowering(mask, req, "ctz", ct, true),
+    #bitRotl -> make_lowering(mask, req, "rol", ct, true),
+    #bitRotr -> make_lowering(mask, req, "ror", ct, true),
+    #bitBswap -> make_lowering(mask, req, "rev8", ct, true),
+    #bitBitreverse -> make_lowering(mask, req, "brev8+rev8", ct, true),
+    #mathSqrt -> make_lowering(mask, req, "fsqrt.d", false, true),
+    #mathFma -> make_lowering(mask, req, "fmadd.d", ct, true),
+    #mathAbs -> make_lowering(mask, req, "fabs.d", ct, true),
+    #mathCopysign -> make_lowering(mask, req, "fsgnj.d", ct, true),
+    #mathMinIeee -> make_lowering(mask, req, "fmin.d", ct, true),
+    #mathMaxIeee -> make_lowering(mask, req, "fmax.d", ct, true),
+    _ -> #fallbackToZedBody,
+  }
+}
+
+/// Exhaustive, wildcard-free lowering decision for `(arch, tier_mask, id)` across all 5 arches & 26 IDs.
+target_intrinsic_lowering(arch: TargetArch, tier_mask: int, id: IntrinsicId) -> TargetIntrinsicLowering {
+  match arch {
+    #x86_64 -> lowering_x86_64(tier_mask, id),
+    #aarch64 -> lowering_aarch64(tier_mask, id),
+    #armSoftfp -> lowering_arm_softfp(tier_mask, id),
+    #wasm32 -> lowering_wasm32(tier_mask, id),
+    #riscv64 -> lowering_riscv64(tier_mask, id),
+  }
+}
+
+/// Computes effective lowering enforcing `@cryptosafe` / `#secret` DOIT/DIT/`Zkt` discipline.
+effective_intrinsic_lowering(
+  arch: TargetArch,
+  tier: CpuTierSpec,
+  id: IntrinsicId,
+  in_cryptosafe_or_secret: bool,
+) -> TargetIntrinsicLowering = match target_intrinsic_lowering(arch, tier.req_mask, id) {
+  #nativeInst(info) -> if in_cryptosafe_or_secret
+    && (!info.const_time_safe || info.dit_required && !tier.ct_dit_active) { #fallbackToZedBody } else {
+    #nativeInst(info)
+  },
+  #fallbackToZedBody -> #fallbackToZedBody,
+};
+
+/// Returns the tier index (`0` for baseline/dispatchers, `k > 0` for `fn__tierK`).
+func_tier_index(zir: ZirModule, fid: FuncId) -> int {
+  loop i {
+    initial .tidx = 0;
+    initial found = false;
+    while i < zir.tier_variants.len && !found;
+    tv = zir.tier_variants[i]
+      else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
+    if tv.variant_func == fid {
+      tidx' = tv.tier_idx;
+      found' = true;
+    };
+  }.tidx
+}
+
+/// Resolves the active [CpuTierSpec] governing function [fid] inside [zir] given [host_mask].
+active_tier_for_func(zir: ZirModule, fid: FuncId, host_mask: int) -> CpuTierSpec {
+  tidx = func_tier_index(zir, fid);
+  if tidx > 0 && tidx < zir.cpu_tiers.len {
+    zir.cpu_tiers[tidx] else #outOfBounds -> cpu_tier_baseline(target_arch_host())
+  } else if zir.cpu_tiers.len > 0 {
+    zir.cpu_tiers[0] else #outOfBounds -> cpu_tier_baseline(target_arch_host())
+  } else { cpu_tier_from_host_mask(target_arch_host(), host_mask) }
+}
+
+/// Per-tier x86-64 ISA feature flag descriptor mirroring `apply_x86_64_mask_flags`.
+struct X86IsaFlags {
+  opt: OptLevel,
+  is_pic: bool,
+  has_sse3: bool,
+  has_ssse3: bool,
+  has_sse41: bool,
+  has_sse42: bool,
+  has_popcnt: bool,
+  has_lzcnt: bool,
+  has_bmi1: bool,
+  has_bmi2: bool,
+  has_avx: bool,
+  has_avx2: bool,
+  has_fma: bool,
+  has_avx512f: bool,
+}
+
+/// Derives exact Cranelift x86-64 ISA feature flags from [mask], [opt], and [is_pic].
+build_x86_isa_flags(opt: OptLevel, is_pic: bool, mask: int) -> X86IsaFlags {
+  sse41 = bitAnd(mask, cpu_feat_sse41()) == cpu_feat_sse41();
+  sse42 = sse41 && bitAnd(mask, cpu_feat_sse42()) == cpu_feat_sse42();
+  avx = sse42 && bitAnd(mask, cpu_feat_avx()) == cpu_feat_avx();
+  avx2 = avx && bitAnd(mask, cpu_feat_avx2()) == cpu_feat_avx2();
+  fma = avx && bitAnd(mask, cpu_feat_fma()) == cpu_feat_fma();
+  avx512f = avx2 && bitAnd(mask, cpu_feat_avx512f()) == cpu_feat_avx512f();
+  X86IsaFlags(
+    opt:,
+    is_pic:,
+    has_sse3: sse41,
+    has_ssse3: sse41,
+    has_sse41: sse41,
+    has_sse42: sse42,
+    has_popcnt: bitAnd(mask, cpu_feat_popcnt()) == cpu_feat_popcnt(),
+    has_lzcnt: bitAnd(mask, cpu_feat_lzcnt()) == cpu_feat_lzcnt(),
+    has_bmi1: bitAnd(mask, cpu_feat_bmi1()) == cpu_feat_bmi1(),
+    has_bmi2: bitAnd(mask, cpu_feat_bmi2()) == cpu_feat_bmi2(),
+    has_avx: avx,
+    has_avx2: avx2,
+    has_fma: fma,
+    has_avx512f: avx512f,
+  )
+}

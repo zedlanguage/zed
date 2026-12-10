@@ -1,0 +1,190 @@
+//! Static catalog entries (`29..38`) covering `MemoryAndAlias` and `CodegenPrep` phases.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/catalog_loop.rs (`29..38`) verbatim, split from
+//! `opt.strategy.catalog_loop` so every file stays well under 500 LOC.
+//!
+//! ## Invariants
+//! - Every string, complexity class, prerequisite slice, conflict slice, and safety flag matches Rust
+//!   `crates/zed-opt/src/strategy/catalog_loop.rs` byte-for-byte.
+
+import opt.strategy.types.{ClassicalPassEntry};
+
+/// Returns the survey entry for `AliasAnalysisAndersenSteensgaard` (`cfl-anders-aa/tbaa`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#aliasAnalysisAndersenSteensgaard`.
+e_alias_analysis() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #aliasAnalysisAndersenSteensgaard,
+  origin: #shared,
+  phase: #memoryAndAlias,
+  llvm_name: "cfl-anders-aa/tbaa",
+  gcc_name: "ipa-pta/tbaa",
+  classical_cost: #oN3,
+  zed_cost: #oN,
+  disposition: #eliminatedByConstruction,
+  zed_static_proof: "Immutable heap + O(V+E) Perceus AliasClass::Unique + explicit State edges",
+  requires_phases: [#mem2RegSroa],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `DeadStoreElim` (`dse` | `dse`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#deadStoreElim`.
+e_dead_store_elim() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #deadStoreElim,
+  origin: #shared,
+  phase: #memoryAndAlias,
+  llvm_name: "dse",
+  gcc_name: "dse",
+  classical_cost: #oN2,
+  zed_cost: #o1,
+  disposition: #eliminatedByConstruction,
+  zed_static_proof: "Pure immutable SSA values + Perceus exact in-place TryReuse eliminate dead stores",
+  requires_phases: [#aliasAnalysisAndersenSteensgaard],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `MemCpyOpt` (`memcpyopt` | `memcpy-fold`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#memCpyOpt`.
+e_memcpy_opt() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #memCpyOpt,
+  origin: #shared,
+  phase: #memoryAndAlias,
+  llvm_name: "memcpyopt",
+  gcc_name: "memcpy-fold",
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  disposition: #handledByWeldFusion,
+  zed_static_proof: "Zero-materialization deforestation + Perceus TryReuse + TRMC value holes",
+  requires_phases: [#aliasAnalysisAndersenSteensgaard],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `EscapeAnalysisStackAlloc` (`heap-to-stack`, LLVM-only).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#escapeAnalysisStackAlloc`.
+e_escape_analysis_stack_alloc() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #escapeAnalysisStackAlloc,
+  origin: #llvm,
+  phase: #memoryAndAlias,
+  llvm_name: "heap-to-stack",
+  gcc_name: "",
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  disposition: #simplifiedToLinearProof,
+  zed_static_proof: "O(V+E) Perceus RC + REFCOUNT_FRAME + FrameCallable stack-slot lowering",
+  requires_phases: [#aliasAnalysisAndersenSteensgaard],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `InstructionSelect` (`isel/globalisel` | `expand`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#instructionSelect`.
+e_instruction_select() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #instructionSelect,
+  origin: #shared,
+  phase: #codegenPrep,
+  llvm_name: "isel/globalisel",
+  gcc_name: "expand",
+  classical_cost: #oNLogN,
+  zed_cost: #oN,
+  disposition: #handledByLowerOrCodegen,
+  zed_static_proof: "Cranelift ISLE, MLIR llvm dialect, or pure-Zed R9 declarative instruction selection",
+  requires_phases: [],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `GccRtlCombine` (`combine`, GCC-only).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#gccRtlCombine`.
+e_gcc_rtl_combine() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #gccRtlCombine,
+  origin: #gcc,
+  phase: #codegenPrep,
+  llvm_name: "",
+  gcc_name: "combine",
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  disposition: #handledByLowerOrCodegen,
+  zed_static_proof: "ISLE pattern DAG selection + e-graph algebraic normalization supersede RTL combine",
+  requires_phases: [#instructionSelect],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `IfConversion` (`early-ifcvt` | `ce1/ce2`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#ifConversion`.
+e_if_conversion() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #ifConversion,
+  origin: #shared,
+  phase: #codegenPrep,
+  llvm_name: "early-ifcvt",
+  gcc_name: "ce1/ce2",
+  classical_cost: #oN,
+  zed_cost: #oN,
+  disposition: #handledByLowerOrCodegen,
+  zed_static_proof: "Mandatory branchless CtSelect lowering inside @cryptosafe regions",
+  requires_phases: [],
+  invalidates_or_conflicts: [#speculativeExecution],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `RegisterAlloc` (`regalloc-greedy` | `ira/lra`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#registerAlloc`.
+e_register_alloc() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #registerAlloc,
+  origin: #shared,
+  phase: #codegenPrep,
+  llvm_name: "regalloc-greedy",
+  gcc_name: "ira/lra",
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  disposition: #handledByLowerOrCodegen,
+  zed_static_proof: "Structured SSA live ranges enable O(n log n) regalloc2 or linear-scan allocation",
+  requires_phases: [#instructionSelect],
+  invalidates_or_conflicts: [],
+  debug_safe: true,
+  cryptosafe_safe: true,
+);
+
+/// Returns the survey entry for `PeepholeMachineSink` (`peephole-opt/machine-sink` | `peephole2`).
+///
+/// ## Returns
+/// Populated `ClassicalPassEntry` for `#peepholeMachineSink`.
+e_peephole_machine_sink() -> ClassicalPassEntry = ClassicalPassEntry(
+  id: #peepholeMachineSink,
+  origin: #shared,
+  phase: #codegenPrep,
+  llvm_name: "peephole-opt/machine-sink",
+  gcc_name: "peephole2",
+  classical_cost: #oNLogN,
+  zed_cost: #oN,
+  disposition: #handledByLowerOrCodegen,
+  zed_static_proof: "Local machine peepholes + unsigned single-branch bounds check + FastDiv mul-hi",
+  requires_phases: [#instructionSelect],
+  invalidates_or_conflicts: [],
+  debug_safe: false,
+  cryptosafe_safe: false,
+);

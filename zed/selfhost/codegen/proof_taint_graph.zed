@@ -1,0 +1,222 @@
+//! Reverse consumer graph construction (`ConsumerGraph`) for `O(V + E)` forward taint analysis.
+//!
+//! Mirrors: crates/zed-codegen/src/proof_taint.rs
+
+import intern.interner.{sym_id};
+
+import zir.ir.{
+  Node,
+  Region,
+  ZirModule,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+/// Parent classification for each `RegionId`.
+type RegionParent = #none
+  | #func(FuncId)
+  | #gammaBranch(NodeId)
+  | #thetaBody(NodeId)
+  | #elseBody(NodeId, RegionId, IdSpan, #none | #some(RegionId))
+  | #elseHandler(NodeId);
+
+/// Consumer edge `(node, input_slot)`.
+struct UseSite { node: NodeId, slot: int }
+
+/// Region result site `(region, result_slot)`.
+struct ResSite { region: RegionId, slot: int }
+
+/// Precomputed reverse consumer graph enabling `O(V + E)` forward taint propagation.
+struct ConsumerGraph {
+  direct_calls: [[NodeId]],
+  input_uses: [[UseSite]],
+  region_parent: [RegionParent],
+  value_res_sites: [[ResSite]],
+  param_loads: [[ValueId]],
+}
+
+/// `RC=1` in-place setter for `[RegionParent]`.
+local set_parent(xs: [RegionParent], idx: int, val: RegionParent) -> [RegionParent] {
+  empty: [RegionParent] = [];
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> empty } else { xs }
+}
+
+/// `RC=1` in-place push helper for `[[int]]`.
+local push_int_adj(tbl: [[int]], idx: int, item: int) -> [[int]] {
+  empty_row: [int] = [];
+  empty_tbl: [[int]] = [];
+  if idx < 0 || idx >= tbl.len { tbl } else {
+    row = tbl[idx] else #outOfBounds -> empty_row;
+    tbl.set(idx, row.push(item)) else #outOfBounds -> empty_tbl
+  }
+}
+
+/// `RC=1` in-place push helper for `[[UseSite]]`.
+local push_use_adj(tbl: [[UseSite]], idx: int, item: UseSite) -> [[UseSite]] {
+  empty_row: [UseSite] = [];
+  empty_tbl: [[UseSite]] = [];
+  if idx < 0 || idx >= tbl.len { tbl } else {
+    row = tbl[idx] else #outOfBounds -> empty_row;
+    tbl.set(idx, row.push(item)) else #outOfBounds -> empty_tbl
+  }
+}
+
+/// `RC=1` in-place push helper for `[[ResSite]]`.
+local push_res_adj(tbl: [[ResSite]], idx: int, item: ResSite) -> [[ResSite]] {
+  empty_row: [ResSite] = [];
+  empty_tbl: [[ResSite]] = [];
+  if idx < 0 || idx >= tbl.len { tbl } else {
+    row = tbl[idx] else #outOfBounds -> empty_row;
+    tbl.set(idx, row.push(item)) else #outOfBounds -> empty_tbl
+  }
+}
+
+/// Builds the flat `O(V + E)` [ConsumerGraph] for [m].
+build_consumer_graph(m: ZirModule) -> ConsumerGraph {
+  n_f = m.funcs.len;
+  n_v = m.values.len;
+  n_r = m.regions.len;
+  dc0 = loop i {
+    initial .out: [[NodeId]] = [];
+    while i < n_f;
+    out' = out.push([]);
+  }.out;
+  iu0 = loop i {
+    initial .out: [[UseSite]] = [];
+    while i < n_v;
+    out' = out.push([]);
+  }.out;
+  pl0 = loop i {
+    initial .out: [[ValueId]] = [];
+    while i < n_v;
+    out' = out.push([]);
+  }.out;
+  vr0 = loop i {
+    initial .out: [[ResSite]] = [];
+    while i < n_v;
+    out' = out.push([]);
+  }.out;
+  rp0 = loop i {
+    initial .out: [RegionParent] = [];
+    while i < n_r;
+    out' = out.push(#none);
+  }.out;
+  rp1 = loop fid {
+    initial .rp = rp0;
+    while fid < n_f;
+    body = match m.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+    rp' = set_parent(rp, body, #func(fid));
+  }.rp;
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  vr1 = loop rid {
+    initial .vr = vr0;
+    while rid < n_r;
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    vr' = loop slot {
+      initial .cur = vr;
+      while slot < reg.results.len;
+      rv = reg.results[slot] else #outOfBounds -> -1;
+      cur' = push_res_adj(cur, rv, ResSite(region: rid, slot:));
+    }.cur;
+  }.vr;
+  record_all_node_edges(m, dc0, iu0, rp1, vr1, pl0)
+}
+
+/// Populates node input, call, region-parent, and `LoadParam` edges in `O(V + E)`.
+local record_all_node_edges(
+  m: ZirModule,
+  dc0: [[NodeId]],
+  iu0: [[UseSite]],
+  rp0: [RegionParent],
+  vr0: [[ResSite]],
+  pl0: [[ValueId]],
+) -> ConsumerGraph {
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_arm = ElseArm(atom: sym_id(0), handler: 0);
+  st = loop nid {
+    initial .dc = dc0;
+    initial .iu = iu0;
+    initial .rp = rp0;
+    initial .pl = pl0;
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+    iu' = loop s {
+      initial .cur = iu;
+      while s < ins.len;
+      cur' = push_use_adj(cur, ins[s] else #outOfBounds -> -1, UseSite(node: nid, slot: s));
+    }.cur;
+    (dc2, rp2, pl2) = match nd.kind {
+      #apply(tgt) -> match tgt {
+        #direct(fid) -> (push_int_adj(dc, fid, nid), rp, pl),
+        #indirect -> (dc, rp, pl),
+      },
+      #gamma(brs) -> (dc, set_span_parent(m, brs, #gammaBranch(nid), rp), pl),
+      #parBool(_, _, brs) -> (dc, set_span_parent(m, brs, #gammaBranch(nid), rp), pl),
+      #parFork(_, _, _, brs) -> (dc, set_span_parent(m, brs, #gammaBranch(nid), rp), pl),
+      #theta(body) -> (dc, set_parent(rp, body, #thetaBody(nid)), pl),
+      #elseHandle(body, arms, def_a) -> {
+        r1 = set_parent(rp, body, #elseBody(nid, body, arms, def_a));
+        r2 = match zir_else_arms(m, arms) {
+          #none -> r1,
+          #some(list) -> loop i {
+            initial .cur = r1;
+            while i < list.len;
+            a = list[i] else #outOfBounds -> def_arm;
+            cur' = set_parent(cur, a.handler, #elseHandler(nid));
+          }.cur,
+        };
+        r3 = match def_a { #some(d) -> set_parent(r2, d, #elseHandler(nid)), #none -> r2 };
+        (dc, r3, pl)
+      },
+      #loadParam(idx) -> {
+        reg = m.regions[nd.region] else #outOfBounds -> def_reg;
+        pl_next = if idx >= 0 && idx < reg.params.len {
+          pvid = reg.params[idx] else #outOfBounds -> -1;
+          outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+          loop oi {
+            initial .cur = pl;
+            while oi < outs.len;
+            cur' = push_int_adj(cur, pvid, outs[oi] else #outOfBounds -> -1);
+          }.cur
+        } else { pl };
+        (dc, rp, pl_next)
+      },
+      _ -> (dc, rp, pl),
+    };
+    dc' = dc2;
+    rp' = rp2;
+    pl' = pl2;
+  };
+  ConsumerGraph(
+    direct_calls: st.dc,
+    input_uses: st.iu,
+    region_parent: st.rp,
+    value_res_sites: vr0,
+    param_loads: st.pl,
+  )
+}
+
+/// Sets [parent] for every branch region in pool span [sp].
+local set_span_parent(m: ZirModule, sp: IdSpan, parent: RegionParent, rp: [RegionParent]) -> [RegionParent] {
+  match zir_region_pool_slice(m, sp) {
+    #none -> rp,
+    #some(brs) -> loop i {
+      initial .cur = rp;
+      while i < brs.len;
+      cur' = set_parent(cur, brs[i] else #outOfBounds -> -1, parent);
+    }.cur,
+  }
+}

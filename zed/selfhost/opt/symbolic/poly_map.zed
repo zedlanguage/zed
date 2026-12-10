@@ -1,0 +1,412 @@
+//! Open-addressed `Monomial -> Rat` accumulator map, $O(n \log n)$ grlex sort, and term emitter.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/poly.rs.
+//!
+//! Companion module to `opt.symbolic.poly` and `opt.symbolic.poly_expand` providing $O(1)$ amortized
+//! polynomial term accumulation, iterative descending grlex merge-sort, and canonical
+//! polynomial-to-`SymArena` term emission with zero circular imports.
+//!
+//! Invariants: the map holds one entry per distinct monomial and its slot table stays below 50% load;
+//! `mrmap_add_checked` reports overflow instead of inserting once the entry count reaches the cap; sorted
+//! output is strictly descending in grlex order; emitted terms build the same arena expression as Rust
+//! `Poly::to_sym_expr`. Complexity: $O(1)$ expected per insert plus monomial hashing; amortized $O(1)$
+//! doubling; $O(n \log n)$ comparisons per sort.
+
+import ds.id.{fill_ints, set_int};
+
+import num.float.{canon_f64_new};
+
+import num.float32.{canon_f32_from_bits};
+
+import num.int.{int_from_zed, int_to_zed};
+
+import num.rat.{
+  Rat,
+  rat_abs,
+  rat_add,
+  rat_eq,
+  rat_from_int,
+  rat_is_integer,
+  rat_is_negative,
+  rat_one,
+  rat_zero,
+};
+
+import num.rat.float_conv.{rat_to_f32_rne_bits, rat_to_f64_rne};
+
+import opt.symbolic.arena.{
+  SymArena,
+  sym_f32,
+  sym_f64,
+  sym_int,
+  sym_mul,
+  sym_neg,
+  sym_one_of,
+  sym_pow,
+  sym_rat,
+  sym_var,
+};
+
+import opt.symbolic.poly_mono.{
+  Monomial,
+  mono_cmp_grlex_desc,
+  mono_eq,
+  mono_factor_empty,
+  mono_hash,
+  mono_is_one,
+  mono_one,
+};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  carrier_f32,
+  carrier_f64,
+  carrier_int,
+  carrier_rat,
+  ref_carrier_mismatch,
+  refusal_is_err,
+  refusal_ok,
+};
+
+import zir.arr.{get_int};
+
+// --- Polynomial Term & Iterative Descending Grlex Merge Sort ---
+
+/// Single nonzero `(monomial, rational_coeff)` term of a sparse multivariate polynomial.
+///
+/// ## Fields
+/// - [mono]: canonical power-product `Monomial`.
+/// - [coeff]: exact canonical `Rat` coefficient.
+struct PolyTerm { mono: Monomial, coeff: Rat }
+
+/// Returns a default [PolyTerm] for typed array-indexing fallbacks.
+poly_term_empty() -> PolyTerm = PolyTerm(mono: mono_one(), coeff: rat_zero());
+
+/// Replaces element [idx] of [PolyTerm] array [xs] with [val] without RC=2 fallback.
+///
+/// ## Params
+/// - [xs]: uniquely owned term array.
+/// - [idx]: zero-based index.
+/// - [val]: replacement [PolyTerm].
+///
+/// ## Returns
+/// Updated [PolyTerm] array.
+local poly_term_set(xs: [PolyTerm], idx: int, val: PolyTerm) -> [PolyTerm] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+/// Allocates a [PolyTerm] array of length [n] filled with default terms.
+///
+/// ## Params
+/// - [n]: desired array length.
+///
+/// ## Returns
+/// Fresh buffer of length `max(0, n)`.
+local poly_term_fill(n: int) -> [PolyTerm] {
+  z = poly_term_empty();
+  loop i {
+    initial .out: [PolyTerm] = [];
+    while i < n;
+    out' = out.push(z);
+  }.out
+}
+
+/// Merges adjacent descending-grlex runs `[l0..mid)` and `[mid..r0)` from [src] into [dst].
+///
+/// ## Params
+/// - [src]: source term array.
+/// - [dst]: destination scratch buffer.
+/// - [l0]: inclusive left start.
+/// - [mid]: split point.
+/// - [r0]: exclusive right end.
+///
+/// ## Returns
+/// Updated destination buffer with `[l0..r0)` sorted descending by grlex.
+local merge_term_runs(src: [PolyTerm], dst: [PolyTerm], l0: int, mid: int, r0: int) -> [PolyTerm] {
+  loop {
+    initial i = l0;
+    initial j = mid;
+    initial w = l0;
+    initial .out = dst;
+    while w < r0;
+    tl = src[i] else #outOfBounds -> poly_term_empty();
+    tr = src[j] else #outOfBounds -> poly_term_empty();
+    take_left = j >= r0 || i < mid && mono_cmp_grlex_desc(tl.mono, tr.mono) <= 0;
+    if take_left {
+      out' = poly_term_set(out, w, tl);
+      i' = i + 1;
+    } else {
+      out' = poly_term_set(out, w, tr);
+      j' = j + 1;
+    };
+    w' = w + 1;
+  }.out
+}
+
+/// Sorts [terms] in descending graded lexicographic order in $O(n \log n)$ iterative time.
+///
+/// ## Params
+/// - [terms]: unsorted [PolyTerm] array.
+///
+/// ## Returns
+/// Sorted [PolyTerm] array ordered by `mono_cmp_grlex_desc`.
+sort_poly_terms(terms: [PolyTerm]) -> [PolyTerm] {
+  n = terms.len;
+  if n <= 1 { terms } else {
+    loop {
+      initial width = 1;
+      initial .cur = terms;
+      while width < n;
+      next_buf = loop {
+        initial start = 0;
+        initial .dst = poly_term_fill(n);
+        while start < n;
+        mid_raw = start + width;
+        mid = if mid_raw < n then mid_raw else n;
+        end_raw = start + width * 2;
+        r0 = if end_raw < n then end_raw else n;
+        dst' = merge_term_runs(cur, dst, start, mid, r0);
+        start' = start + width * 2;
+      }.dst;
+      cur' = next_buf;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+// --- Open-Addressed `Monomial -> Rat` Hash Map (`MonoRatMap`) ---
+
+/// Open-addressed hash map accumulating exact `Rat` coefficients per distinct `Monomial`.
+///
+/// ## Fields
+/// - [entries]: dense array of distinct `(mono, coeff)` [PolyTerm] entries.
+/// - [slots]: power-of-two slot table storing index into [entries] or `-1` when empty.
+struct MonoRatMap { entries: [PolyTerm], slots: [int] }
+
+/// Creates an empty [MonoRatMap] with initial slot capacity `16`.
+mrmap_new() -> MonoRatMap = MonoRatMap(entries: [], slots: fill_ints(16, -1));
+
+/// Inserts entry index [idx] with monomial [m] into [slots] assuming load factor `< 0.5`.
+///
+/// ## Params
+/// - [slots]: destination slot array.
+/// - [m]: key `Monomial`.
+/// - [idx]: dense index in `entries`.
+///
+/// ## Returns
+/// Updated slot array.
+local mrmap_slot_insert(slots: [int], m: Monomial, idx: int) -> [int] {
+  mask = slots.len - 1;
+  start = bitAnd(mono_hash(m), mask);
+  pos = loop {
+    initial .p = start;
+    initial done = false;
+    while !done;
+    if get_int(slots, p, -1) < 0 {
+      done' = true;
+    } else {
+      p' = bitAnd(p + 1, mask);
+    };
+  }.p;
+  set_int(slots, pos, idx)
+}
+
+/// Doubles the slot table and rehashes all entries of [entries].
+///
+/// ## Params
+/// - [entries]: existing [PolyTerm] array.
+/// - [old_cap]: previous slot capacity.
+///
+/// ## Returns
+/// Doubled rehashed slot array.
+local mrmap_grow(entries: [PolyTerm], old_cap: int) -> [int] {
+  fresh = fill_ints(old_cap * 2, -1);
+  loop i {
+    initial .acc = fresh;
+    while i < entries.len;
+    t = entries[i] else #outOfBounds -> poly_term_empty();
+    acc' = mrmap_slot_insert(acc, t.mono, i);
+  }.acc
+}
+
+/// Adds `(mono, coeff)` into [m] subject to distinct-entry cap [limit].
+///
+/// If [mono] is already present, accumulates `slot + coeff` in place; otherwise checks
+/// `m.entries.len < limit` before inserting a new entry.
+///
+/// ## Params
+/// - [m]: target [MonoRatMap].
+/// - [mono]: key `Monomial`.
+/// - [coeff]: `Rat` increment to add.
+/// - [limit]: maximum permitted distinct monomials (`WorkBudget.limit`).
+///
+/// ## Returns
+/// Tuple `(updated_map, exceeded_budget)`.
+mrmap_add_checked(m: MonoRatMap, mono: Monomial, coeff: Rat, limit: int) -> (MonoRatMap, bool) {
+  mask = m.slots.len - 1;
+  start = bitAnd(mono_hash(mono), mask);
+  hit = loop {
+    initial p = start;
+    initial .found = -1;
+    initial done = false;
+    while !done;
+    cand = get_int(m.slots, p, -1);
+    if cand < 0 {
+      done' = true;
+    } else {
+      t = m.entries[cand] else #outOfBounds -> poly_term_empty();
+      if mono_eq(t.mono, mono) {
+        found' = cand;
+        done' = true;
+      } else {
+        p' = bitAnd(p + 1, mask);
+      };
+    };
+  }.found;
+  if hit >= 0 {
+    prev = m.entries[hit] else #outOfBounds -> poly_term_empty();
+    updated = PolyTerm(mono: prev.mono, coeff: rat_add(prev.coeff, coeff));
+    (m with { entries = poly_term_set(m.entries, hit, updated) }, false)
+  } else if m.entries.len >= limit { (m, true) } else {
+    idx = m.entries.len;
+    slots0 = if (idx + 1) * 2 >= m.slots.len { mrmap_grow(m.entries, m.slots.len) } else { m.slots };
+    slots1 = mrmap_slot_insert(slots0, mono, idx);
+    (MonoRatMap(entries: m.entries.push(PolyTerm(mono:, coeff:)), slots: slots1), false)
+  }
+}
+
+// --- Canonical Polynomial Term Emission into `SymArena` ---
+
+/// Emits rational constant [r] into [arena] under scalar [carrier].
+///
+/// Mirrors Rust `poly_expand::emit_rat_const`: requires `r` to be an integer for `Int`, converts `F64` and
+/// `F32` via direct single-step RNE, and refuses incompatible carriers with `CarrierMismatch`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag.
+/// - [r]: exact canonical `Rat`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, refusal)`.
+emit_rat_const(arena: SymArena, carrier: int, r: Rat) -> (SymArena, int, SymRefusal) {
+  if carrier == carrier_int() && rat_is_integer(r) {
+    (a1, id) = sym_int(arena, int_to_zed(r.num));
+    (a1, id, refusal_ok())
+  } else if carrier == carrier_rat() {
+    (a1, id) = sym_rat(arena, r);
+    (a1, id, refusal_ok())
+  } else if carrier == carrier_f64() {
+    (a1, id) = sym_f64(arena, canon_f64_new(rat_to_f64_rne(r)));
+    (a1, id, refusal_ok())
+  } else if carrier == carrier_f32() {
+    (a1, id) = sym_f32(arena, canon_f32_from_bits(rat_to_f32_rne_bits(r)));
+    (a1, id, refusal_ok())
+  } else { (arena, 0, ref_carrier_mismatch(carrier, carrier_rat())) }
+}
+
+/// Emits variable power $v_{\text{var}}^{\text{exp}}$ into [arena] under [carrier].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag.
+/// - [var_idx]: binder variable index.
+/// - [exp]: positive integer exponent (`>= 1`).
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, refusal)`.
+local emit_var_pow(arena: SymArena, carrier: int, var_idx: int, exp: int) -> (SymArena, int, SymRefusal) {
+  (a1, v) = sym_var(arena, var_idx, carrier);
+  if exp == 1 { (a1, v, refusal_ok()) } else {
+    (a2, e, err) = emit_rat_const(a1, carrier, rat_from_int(int_from_zed(exp)));
+    if refusal_is_err(err) { (a2, 0, err) } else {
+      (a3, p) = sym_pow(a2, v, e);
+      (a3, p, refusal_ok())
+    }
+  }
+}
+
+/// Emits canonical power-product [m] into [arena] under [carrier].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag.
+/// - [m]: `Monomial` to emit.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, refusal)`.
+local emit_monomial(arena: SymArena, carrier: int, m: Monomial) -> (SymArena, int, SymRefusal) {
+  if m.factors.len == 0 {
+    (a1, id) = sym_one_of(arena, carrier);
+    (a1, id, refusal_ok())
+  } else {
+    f0 = m.factors[0] else #outOfBounds -> mono_factor_empty();
+    (a0, acc0, e0) = emit_var_pow(arena, carrier, f0.var_idx, f0.exp);
+    if refusal_is_err(e0) { (a0, 0, e0) } else {
+      res = loop {
+        initial i = 1;
+        initial .ar = a0;
+        initial .acc = acc0;
+        initial .err = refusal_ok();
+        while i < m.factors.len && !refusal_is_err(err);
+        fi = m.factors[i] else #outOfBounds -> mono_factor_empty();
+        (a1, fac, e1) = emit_var_pow(ar, carrier, fi.var_idx, fi.exp);
+        if refusal_is_err(e1) {
+          ar' = a1;
+          err' = e1;
+        } else {
+          (a2, acc1) = sym_mul(a1, acc, fac);
+          ar' = a2;
+          acc' = acc1;
+          i' = i + 1;
+        };
+      };
+      (res.ar, res.acc, res.err)
+    }
+  }
+}
+
+/// Emits positive term `c * m` into [arena] under [carrier] (`c > 0`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag.
+/// - [m]: `Monomial` factor.
+/// - [c]: strictly positive `Rat` coefficient.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, refusal)`.
+emit_positive_term(arena: SymArena, carrier: int, m: Monomial, c: Rat) -> (SymArena, int, SymRefusal) {
+  if mono_is_one(m) { emit_rat_const(arena, carrier, c) } else {
+    (a1, mono_id, e1) = emit_monomial(arena, carrier, m);
+    if refusal_is_err(e1) { (a1, 0, e1) } else if rat_eq(c, rat_one()) { (a1, mono_id, refusal_ok()) } else {
+      (a2, c_id, e2) = emit_rat_const(a1, carrier, c);
+      if refusal_is_err(e2) { (a2, 0, e2) } else {
+        (a3, pid) = sym_mul(a2, c_id, mono_id);
+        (a3, pid, refusal_ok())
+      }
+    }
+  }
+}
+
+/// Emits leading signed term `c * m` into [arena] under [carrier].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag.
+/// - [m]: `Monomial` factor.
+/// - [c]: nonzero `Rat` coefficient.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, refusal)`.
+emit_signed_term(arena: SymArena, carrier: int, m: Monomial, c: Rat) -> (SymArena, int, SymRefusal) {
+  if rat_is_negative(c) {
+    if mono_is_one(m) { emit_rat_const(arena, carrier, c) } else {
+      (a1, pos, err) = emit_positive_term(arena, carrier, m, rat_abs(c));
+      if refusal_is_err(err) { (a1, 0, err) } else {
+        (a2, nid) = sym_neg(a1, pos);
+        (a2, nid, refusal_ok())
+      }
+    }
+  } else { emit_positive_term(arena, carrier, m, c) }
+}

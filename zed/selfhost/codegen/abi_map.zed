@@ -1,0 +1,155 @@
+//! Zed 16-byte `Word` Cranelift ABI mapping, SSA register boxing/unboxing, and constant blob pool.
+//!
+//! Mirrors: crates/zed-codegen/src/abi_map.rs
+
+import codegen.s1_core.clif_ir.{ClifSignature, ClifType, CodegenError, clif_sig_sysv};
+
+import ds.id.{u32_max};
+
+import num.float.{CANON_F32_NAN_BITS, CANON_F64_NAN_BITS};
+
+import rt.word_atoms.{tag_atom, tag_bool, tag_f64, tag_int, tag_unit};
+
+/// Reserved internal `ObjTag::AtomPayload` tag for exact rational values (`u32::MAX - 1`).
+internal_rat_tag() -> int = u32_max() - 1;
+
+/// Reserved internal `ObjTag::AtomPayload` tag for raw byte buffers (`u32::MAX - 2`).
+internal_bytes_tag() -> int = u32_max() - 2;
+
+/// Reserved internal tag distinguishing multi-element atom payloads (`u32::MAX - 3`).
+internal_multi_payload_tag() -> int = u32_max() - 3;
+
+/// Reserved internal sentinel atom tag for `IntervalSet` allocation (`u32::MAX - 4`).
+internal_interval_set_tag() -> int = u32_max() - 4;
+
+/// Bit flag ORed into C-ABI primitive opcodes when arithmetic must round in IEEE-754 `f32`.
+f32_op_flag() -> int = 256;
+
+/// Canonical quiet NaN bit pattern for `f32` (`0x7fc0_0000`).
+abi_canon_f32_nan_bits() -> int = CANON_F32_NAN_BITS;
+
+/// Canonical quiet NaN bit pattern for `f64` (`0x7ff8_0000_0000_0000`).
+abi_canon_f64_nan_bits() -> int = CANON_F64_NAN_BITS;
+
+/// Native SSA register representation selected for one ZIR `ValueId`.
+type ValRepr = #unboxedUnit
+  | #unboxedBool
+  | #unboxedI64
+  | #unboxedF32
+  | #unboxedF64
+  | #unboxedAtom
+  | #boxedWord;
+
+/// Returns the Cranelift IR register types carrying a value of representation [r].
+val_repr_clif_types(r: ValRepr) -> [ClifType] = match r {
+  #unboxedUnit -> [],
+  #unboxedBool -> [#i8],
+  #unboxedI64 -> [#i64],
+  #unboxedAtom -> [#i64],
+  #unboxedF32 -> [#f32],
+  #unboxedF64 -> [#f64],
+  #boxedWord -> [#i64, #i64],
+};
+
+/// Returns the number of SSA registers occupied by [r] (`0`, `1`, or `2`).
+val_repr_reg_count(r: ValRepr) -> int = match r { #unboxedUnit -> 0, #boxedWord -> 2, _ -> 1 };
+
+/// Appends the CLIF types of [r] onto [out].
+val_repr_push_types(out: [ClifType], r: ValRepr) -> [ClifType] {
+  ts = val_repr_clif_types(r);
+  loop i {
+    initial .acc = out;
+    while i < ts.len;
+    acc' = acc.push(ts[i] else #outOfBounds -> #i64);
+  }.acc
+}
+
+/// SSA virtual register value(s) corresponding to one ZIR `ValueId`.
+type SsaVal = #unit | #bool(int) | #i64(int) | #f32(int) | #f64(int) | #atom(int) | #word(int, int);
+
+/// Returns the [ValRepr] corresponding to [v].
+ssa_val_repr(v: SsaVal) -> ValRepr = match v {
+  #unit -> #unboxedUnit,
+  #bool(_) -> #unboxedBool,
+  #i64(_) -> #unboxedI64,
+  #f32(_) -> #unboxedF32,
+  #f64(_) -> #unboxedF64,
+  #atom(_) -> #unboxedAtom,
+  #word(_, _) -> #boxedWord,
+};
+
+/// Appends the raw SSA register handles of [v] onto [out].
+ssa_val_push_regs(out: [int], v: SsaVal) -> [int] = match v {
+  #unit -> out,
+  #bool(r) -> out.push(r),
+  #i64(r) -> out.push(r),
+  #f32(r) -> out.push(r),
+  #f64(r) -> out.push(r),
+  #atom(r) -> out.push(r),
+  #word(t, p) -> out.push(t).push(p),
+};
+
+/// Unpacked `(ssa_val, next_pos)` cursor result for [ssa_val_from_slice].
+struct SsaUnpack { val: SsaVal, next_pos: int }
+
+/// Reconstructs an [SsaVal] of shape [repr] from `regs[pos..]`.
+ssa_val_from_slice(repr: ValRepr, regs: [int], pos: int) -> #ok(SsaUnpack) | #err(CodegenError) {
+  need = val_repr_reg_count(repr);
+  if pos < 0 || pos + need > regs.len { #err(#backend("missing SSA value in unpack")) } else {
+    r0 = regs[pos] else #outOfBounds -> 0;
+    r1 = regs[pos + 1] else #outOfBounds -> 0;
+    val = match repr {
+      #unboxedUnit -> #unit,
+      #unboxedBool -> #bool(r0),
+      #unboxedI64 -> #i64(r0),
+      #unboxedF32 -> #f32(r0),
+      #unboxedF64 -> #f64(r0),
+      #unboxedAtom -> #atom(r0),
+      #boxedWord -> #word(r0, r1),
+    };
+    #ok(SsaUnpack(val:, next_pos: pos + need))
+  }
+}
+
+/// Describes the tag/payload boxing step from [repr] into a 16-byte `(tag, payload)` `Word`.
+struct BoxWordPlan { repr: ValRepr, const_tag: int, needs_fpromote: bool, needs_bitcast: bool }
+
+/// Plans SSA boxing from [repr] to `(tag: I64, payload: I64)`.
+plan_box_to_word(repr: ValRepr) -> BoxWordPlan = match repr {
+  #unboxedUnit -> BoxWordPlan(repr:, const_tag: tag_unit(), needs_fpromote: false, needs_bitcast: false),
+  #unboxedBool -> BoxWordPlan(repr:, const_tag: tag_bool(), needs_fpromote: false, needs_bitcast: false),
+  #unboxedI64 -> BoxWordPlan(repr:, const_tag: tag_int(), needs_fpromote: false, needs_bitcast: false),
+  #unboxedF32 -> BoxWordPlan(repr:, const_tag: tag_f64(), needs_fpromote: true, needs_bitcast: true),
+  #unboxedF64 -> BoxWordPlan(repr:, const_tag: tag_f64(), needs_fpromote: false, needs_bitcast: true),
+  #unboxedAtom -> BoxWordPlan(repr:, const_tag: tag_atom(), needs_fpromote: false, needs_bitcast: false),
+  #boxedWord -> BoxWordPlan(repr:, const_tag: -1, needs_fpromote: false, needs_bitcast: false),
+};
+
+/// Constant byte blob pool mirroring `zed_codegen::abi_map::ConstBlobPool`.
+struct ConstBlobPool { blobs: [[int]] }
+
+/// Creates an empty [ConstBlobPool].
+const_blob_pool_new() -> ConstBlobPool = ConstBlobPool(blobs: []);
+
+/// Interns [bytes] into [pool], returning `(updated_pool, blob_id, byte_len)`.
+const_blob_pool_intern(pool: ConstBlobPool, bytes: [int]) -> (ConstBlobPool, int, int) {
+  if bytes.len == 0 { (pool, 0, 0) } else {
+    id = pool.blobs.len + 1;
+    (ConstBlobPool(blobs: pool.blobs.push(bytes)), id, bytes.len)
+  }
+}
+
+/// Returns the number of interned constant blobs in [pool].
+const_blob_pool_len(pool: ConstBlobPool) -> int = pool.blobs.len;
+
+/// Returns `true` when [pool] holds no blobs.
+const_blob_pool_is_empty(pool: ConstBlobPool) -> bool = pool.blobs.len == 0;
+
+/// Uniform C-ABI signature for closure trampolines: `(ctx, clo_tag, clo_pay, args_ptr, args_len) -> Word`.
+closure_trampoline_sig() -> ClifSignature = clif_sig_sysv([#i64, #i64, #i64, #i64, #i64], [#i64, #i64]);
+
+/// Uniform C-ABI signature for entry wrappers: `(ctx, args_ptr, args_len) -> (I64, I64)`.
+entry_wrapper_sig() -> ClifSignature = clif_sig_sysv([#i64, #i64, #i64], [#i64, #i64]);
+
+/// C-ABI signature for AOT runtime driver `zed_aot_run`: `(I64, I32, I32, I32, I64, I32, I64) -> (I32)`.
+aot_run_sig() -> ClifSignature = clif_sig_sysv([#i64, #i32, #i32, #i32, #i64, #i32, #i64], [#i32]);

@@ -1,0 +1,458 @@
+//! Static `TargetProfile` definitions for all 12 exhaustive `TargetKind` variants and manifest hashing.
+//!
+//! Mirrors: crates/zed-codegen/src/strategy/profiles.rs
+
+import codegen.strategy.spec_policy.{hash_speculation, spec_disabled, spec_multicore_cpu};
+
+import codegen.strategy.targets.{
+  MIN_TAU_FORK_US,
+  TargetHooks,
+  TargetKind,
+  TargetProfile,
+  all_carriers,
+  all_targets,
+  backend_kind_tag,
+  canonical_complexity_floor,
+  dit_support_tag,
+  fp8_support_tag,
+  hash_coarsen,
+  hash_support,
+  scheduler_allows_parallel_fork,
+  scheduler_model_tag,
+  target_hooks_support_for,
+  target_kind_tag,
+};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+/// Converts a boolean to `1` or `0` for canonical manifest byte encoding.
+///
+/// ## Params
+/// - [b]: Boolean flag.
+///
+/// ## Returns
+/// `1` when `b` is `true`, else `0`.
+local b2i(b: bool) -> int = if b then 1 else 0;
+
+/// Returns CPU per-carrier hooks.
+///
+/// ## Returns
+/// CPU [TargetHooks].
+local cpu_hooks() -> TargetHooks = TargetHooks(
+  i64_ops: #native,
+  f64_ops: #native,
+  f32_ops: #native,
+  fp8_ops: #verifiedEmulation,
+  fixed_point_ops: #native,
+  quant_i4_ops: #native,
+);
+
+/// Returns scalar Wasm per-carrier hooks.
+///
+/// ## Returns
+/// Wasm scalar [TargetHooks].
+local wasm_scalar_hooks() -> TargetHooks = TargetHooks(
+  i64_ops: #native,
+  f64_ops: #native,
+  f32_ops: #native,
+  fp8_ops: #verifiedEmulation,
+  fixed_point_ops: #native,
+  quant_i4_ops: #verifiedEmulation,
+);
+
+/// Returns FPU-less MCU per-carrier hooks.
+///
+/// ## Returns
+/// MCU [TargetHooks].
+local mcu_hooks() -> TargetHooks = TargetHooks(
+  i64_ops: #native,
+  f64_ops: #targetBlocker("FPU-less MCU rejects hardware f64; use Fixed(m, n)"),
+  f32_ops: #targetBlocker("FPU-less MCU rejects hardware f32; use Fixed(m, n)"),
+  fp8_ops: #targetBlocker("FPU-less MCU rejects fp8; use Fixed(m, n)"),
+  fixed_point_ops: #native,
+  quant_i4_ops: #verifiedEmulation,
+);
+
+/// Returns HDL per-carrier hooks.
+///
+/// ## Returns
+/// HDL [TargetHooks].
+local hdl_hooks() -> TargetHooks = TargetHooks(
+  i64_ops: #native,
+  f64_ops: #targetBlocker("HDL target rejects floating-point f64; use Fixed(m, n)"),
+  f32_ops: #targetBlocker("HDL target rejects floating-point f32; use Fixed(m, n)"),
+  fp8_ops: #targetBlocker("HDL target rejects fp8; use Fixed(m, n)"),
+  fixed_point_ops: #native,
+  quant_i4_ops: #native,
+);
+
+/// Returns native FP64 GPU per-carrier hooks (CUDA / ROCm).
+///
+/// ## Returns
+/// GPU FP64 [TargetHooks].
+local gpu_fp64_hooks() -> TargetHooks = TargetHooks(
+  i64_ops: #native,
+  f64_ops: #native,
+  f32_ops: #native,
+  fp8_ops: #native,
+  fixed_point_ops: #native,
+  quant_i4_ops: #native,
+);
+
+/// Returns Apple Metal GPU per-carrier hooks.
+///
+/// ## Returns
+/// Metal [TargetHooks].
+local metal_hooks() -> TargetHooks = TargetHooks(
+  i64_ops: #native,
+  f64_ops: #verifiedEmulation,
+  f32_ops: #native,
+  fp8_ops: #verifiedEmulation,
+  fixed_point_ops: #native,
+  quant_i4_ops: #native,
+);
+
+/// Builds the [TargetProfile] for `x86_64-avx2` or `x86_64-avx512`.
+///
+/// ## Params
+/// - [avx512]: `true` for AVX-512, `false` for AVX2.
+///
+/// ## Returns
+/// Matching x86-64 [TargetProfile].
+local profile_x86(avx512: bool) -> TargetProfile = TargetProfile(
+  kind: if avx512 then #x86_64Avx512 else #x86_64Avx2,
+  name: if avx512 then "x86_64-avx512" else "x86_64-avx2",
+  primary_backend: if avx512 then #mlirLlvm else #cranelift,
+  simd_lane_bits: if avx512 then 512 else 256,
+  has_evl_predication: avx512,
+  has_hw_fpu: true,
+  supports_f64: true,
+  flushes_subnormals: false,
+  has_vnni_sdot: avx512,
+  has_pshufb_tbl: true,
+  fp8_support: #emulated,
+  has_cdna3_fp8_fnuz: false,
+  has_generic_addrspace: true,
+  has_hw_swizzle_addr: true,
+  dit_support: #intelDoit,
+  scheduler: #heartbeatWorkStealing,
+  tau_fork_us: MIN_TAU_FORK_US,
+  coarsen: #heartbeatDynamic(MIN_TAU_FORK_US, 8),
+  speculation: spec_multicore_cpu(),
+  complexity_floor: canonical_complexity_floor(),
+  hooks: cpu_hooks(),
+);
+
+/// Builds the [TargetProfile] for `aarch64-neon` or `aarch64-sve`.
+///
+/// ## Params
+/// - [sve]: `true` for SVE, `false` for NEON.
+///
+/// ## Returns
+/// Matching AArch64 [TargetProfile].
+local profile_arm64(sve: bool) -> TargetProfile = TargetProfile(
+  kind: if sve then #arm64Sve else #arm64Neon,
+  name: if sve then "aarch64-sve" else "aarch64-neon",
+  primary_backend: if sve then #mlirLlvm else #cranelift,
+  simd_lane_bits: if sve then 256 else 128,
+  has_evl_predication: sve,
+  has_hw_fpu: true,
+  supports_f64: true,
+  flushes_subnormals: false,
+  has_vnni_sdot: true,
+  has_pshufb_tbl: true,
+  fp8_support: #emulated,
+  has_cdna3_fp8_fnuz: false,
+  has_generic_addrspace: true,
+  has_hw_swizzle_addr: true,
+  dit_support: #armDit,
+  scheduler: #heartbeatWorkStealing,
+  tau_fork_us: MIN_TAU_FORK_US,
+  coarsen: #heartbeatDynamic(MIN_TAU_FORK_US, 8),
+  speculation: spec_multicore_cpu(),
+  complexity_floor: canonical_complexity_floor(),
+  hooks: cpu_hooks(),
+);
+
+/// Builds the [TargetProfile] for `wasm32-simd128` or `wasm32-scalar`.
+///
+/// ## Params
+/// - [simd]: `true` for SIMD128, `false` for scalar Wasm32.
+///
+/// ## Returns
+/// Matching Wasm [TargetProfile].
+local profile_wasm(simd: bool) -> TargetProfile = TargetProfile(
+  kind: if simd then #wasmSimd128 else #wasmScalar,
+  name: if simd then "wasm32-simd128" else "wasm32-scalar",
+  primary_backend: #wami,
+  simd_lane_bits: if simd then 128 else 0,
+  has_evl_predication: false,
+  has_hw_fpu: true,
+  supports_f64: true,
+  flushes_subnormals: false,
+  has_vnni_sdot: false,
+  has_pshufb_tbl: simd,
+  fp8_support: #emulated,
+  has_cdna3_fp8_fnuz: false,
+  has_generic_addrspace: true,
+  has_hw_swizzle_addr: true,
+  dit_support: #softwareBranchless,
+  scheduler: #serialCooperative,
+  tau_fork_us: 60,
+  coarsen: #serialInlineOnly,
+  speculation: spec_disabled(),
+  complexity_floor: canonical_complexity_floor(),
+  hooks: if simd then cpu_hooks() else wasm_scalar_hooks(),
+);
+
+/// Builds the [TargetProfile] for `mcu-cortex-m` or `mcu-rv32im`.
+///
+/// ## Params
+/// - [rv32]: `true` for RV32IM, `false` for Cortex-M.
+///
+/// ## Returns
+/// Matching MCU [TargetProfile].
+local profile_mcu(rv32: bool) -> TargetProfile = TargetProfile(
+  kind: if rv32 then #mcuRv32im else #mcuCortexM,
+  name: if rv32 then "mcu-rv32im" else "mcu-cortex-m",
+  primary_backend: #pureZed,
+  simd_lane_bits: 0,
+  has_evl_predication: false,
+  has_hw_fpu: false,
+  supports_f64: false,
+  flushes_subnormals: false,
+  has_vnni_sdot: false,
+  has_pshufb_tbl: false,
+  fp8_support: #none,
+  has_cdna3_fp8_fnuz: false,
+  has_generic_addrspace: true,
+  has_hw_swizzle_addr: true,
+  dit_support: if rv32 then #riscvZkt else #softwareBranchless,
+  scheduler: #serialCooperative,
+  tau_fork_us: 100,
+  coarsen: #serialInlineOnly,
+  speculation: spec_disabled(),
+  complexity_floor: canonical_complexity_floor(),
+  hooks: mcu_hooks(),
+);
+
+/// Builds the [TargetProfile] for `hdl-systemverilog`.
+///
+/// ## Returns
+/// HDL [TargetProfile].
+local profile_hdl() -> TargetProfile = TargetProfile(
+  kind: #hdlVerilog,
+  name: "hdl-systemverilog",
+  primary_backend: #pureZed,
+  simd_lane_bits: 0,
+  has_evl_predication: false,
+  has_hw_fpu: false,
+  supports_f64: false,
+  flushes_subnormals: false,
+  has_vnni_sdot: false,
+  has_pshufb_tbl: false,
+  fp8_support: #none,
+  has_cdna3_fp8_fnuz: false,
+  has_generic_addrspace: false,
+  has_hw_swizzle_addr: true,
+  dit_support: #hardwareClockedIso,
+  scheduler: #staticClockedPipeline,
+  tau_fork_us: 100,
+  coarsen: #staticClockedSdf,
+  speculation: spec_disabled(),
+  complexity_floor: canonical_complexity_floor(),
+  hooks: hdl_hooks(),
+);
+
+/// Builds the [TargetProfile] for `gpu-cuda-ptx` or `gpu-rocm-cdna`.
+///
+/// ## Params
+/// - [rocm]: `true` for ROCm CDNA, `false` for CUDA PTX.
+///
+/// ## Returns
+/// Matching GPU [TargetProfile].
+local profile_gpu_fp64(rocm: bool) -> TargetProfile = TargetProfile(
+  kind: if rocm then #gpuRocm else #gpuCuda,
+  name: if rocm then "gpu-rocm-cdna" else "gpu-cuda-ptx",
+  primary_backend: #mlirLlvm,
+  simd_lane_bits: if rocm then 2048 else 1024,
+  has_evl_predication: true,
+  has_hw_fpu: true,
+  supports_f64: true,
+  flushes_subnormals: false,
+  has_vnni_sdot: true,
+  has_pshufb_tbl: true,
+  fp8_support: if rocm then #cdna3Fnuz else #e4m3E5m2,
+  has_cdna3_fp8_fnuz: rocm,
+  has_generic_addrspace: true,
+  has_hw_swizzle_addr: true,
+  dit_support: #softwareBranchless,
+  scheduler: #gpuPipelineBarrier,
+  tau_fork_us: 50,
+  coarsen: #gpuOccupancySwitch(50, if rocm then 64 else 32),
+  speculation: spec_disabled(),
+  complexity_floor: canonical_complexity_floor(),
+  hooks: gpu_fp64_hooks(),
+);
+
+/// Builds the [TargetProfile] for `gpu-metal-msl`.
+///
+/// ## Returns
+/// Metal [TargetProfile].
+local profile_gpu_metal() -> TargetProfile = TargetProfile(
+  kind: #gpuMetal,
+  name: "gpu-metal-msl",
+  primary_backend: #mlirLlvm,
+  simd_lane_bits: 1024,
+  has_evl_predication: true,
+  has_hw_fpu: true,
+  supports_f64: false,
+  flushes_subnormals: true,
+  has_vnni_sdot: false,
+  has_pshufb_tbl: true,
+  fp8_support: #emulated,
+  has_cdna3_fp8_fnuz: false,
+  has_generic_addrspace: false,
+  has_hw_swizzle_addr: true,
+  dit_support: #softwareBranchless,
+  scheduler: #gpuPipelineBarrier,
+  tau_fork_us: 50,
+  coarsen: #gpuOccupancySwitch(50, 32),
+  speculation: spec_disabled(),
+  complexity_floor: canonical_complexity_floor(),
+  hooks: metal_hooks(),
+);
+
+/// Returns the native SIMD lane bit width of [kind] in `O(1)` with zero heap allocation.
+///
+/// ## Params
+/// - [kind]: Target architecture kind.
+///
+/// ## Returns
+/// Native SIMD lane bit width (`0`, `128`, `256`, `512`, `1024`, or `2048`).
+target_simd_lane_bits(kind: TargetKind) -> int = match kind {
+  #x86_64Avx2 -> 256,
+  #x86_64Avx512 -> 512,
+  #arm64Neon -> 128,
+  #arm64Sve -> 256,
+  #wasmSimd128 -> 128,
+  #wasmScalar -> 0,
+  #mcuCortexM -> 0,
+  #mcuRv32im -> 0,
+  #hdlVerilog -> 0,
+  #gpuCuda -> 1024,
+  #gpuRocm -> 2048,
+  #gpuMetal -> 1024,
+};
+
+/// Returns the exhaustive, wildcard-free [TargetProfile] for [kind] in `O(1)`.
+///
+/// ## Params
+/// - [kind]: Target architecture kind.
+///
+/// ## Returns
+/// Complete [TargetProfile].
+target_profile(kind: TargetKind) -> TargetProfile = match kind {
+  #x86_64Avx2 -> profile_x86(false),
+  #x86_64Avx512 -> profile_x86(true),
+  #arm64Neon -> profile_arm64(false),
+  #arm64Sve -> profile_arm64(true),
+  #wasmSimd128 -> profile_wasm(true),
+  #wasmScalar -> profile_wasm(false),
+  #mcuCortexM -> profile_mcu(false),
+  #mcuRv32im -> profile_mcu(true),
+  #hdlVerilog -> profile_hdl(),
+  #gpuCuda -> profile_gpu_fp64(false),
+  #gpuRocm -> profile_gpu_fp64(true),
+  #gpuMetal -> profile_gpu_metal(),
+};
+
+/// Returns `true` iff [kind] admits parallel fork emission for chunk cost [est_us].
+///
+/// ## Params
+/// - [kind]: Target kind.
+/// - [est_us]: Estimated chunk cost in microseconds.
+///
+/// ## Returns
+/// `true` if parallel fork is permitted.
+supports_par_fork(kind: TargetKind, est_us: int) -> bool {
+  p = target_profile(kind);
+  scheduler_allows_parallel_fork(p.scheduler) && est_us >= p.tau_fork_us
+}
+
+/// Returns `true` iff [kind] has a hardware FPU.
+///
+/// ## Params
+/// - [kind]: Target kind.
+///
+/// ## Returns
+/// `true` when hardware FPU is available.
+supports_fpu(kind: TargetKind) -> bool = target_profile(kind).has_hw_fpu;
+
+/// Returns `true` iff [kind] admits speculative branch execution for `(cond_us, arm_us)`.
+///
+/// ## Params
+/// - [kind]: Target kind.
+/// - [cond_us]: Estimated condition work in microseconds.
+/// - [arm_us]: Estimated arm work in microseconds.
+///
+/// ## Returns
+/// `true` if speculative select is permitted.
+supports_speculative_select(kind: TargetKind, cond_us: int, arm_us: int) -> bool {
+  s = target_profile(kind).speculation;
+  s.speculation_supported && cond_us >= s.tau_spec_cond_us && arm_us >= s.tau_spec_arm_us
+}
+
+/// Computes the deterministic canonical BLAKE3 digest across all 12 exhaustive [TargetProfile] entries.
+///
+/// Matches Rust `zed_codegen::strategy::manifest_digest` byte-for-byte.
+///
+/// ## Returns
+/// 32-byte BLAKE3 [Digest].
+manifest_digest() -> Digest {
+  ts = all_targets();
+  cs = all_carriers();
+  h = loop i {
+    initial .cur = hasher_with_domain("zed.codegen.target_manifest.v1");
+    while i < ts.len;
+    p = target_profile(ts[i] else #outOfBounds -> #x86_64Avx2);
+    h1 = cur.write_u8(target_kind_tag(p.kind)).write_u8(backend_kind_tag(p.primary_backend));
+    h2 = h1.write_str(p.name).write_u32(p.simd_lane_bits);
+    flags = [
+      b2i(p.has_evl_predication),
+      b2i(p.has_hw_fpu),
+      b2i(p.supports_f64),
+      b2i(p.flushes_subnormals),
+      b2i(p.has_vnni_sdot),
+      b2i(p.has_pshufb_tbl),
+      fp8_support_tag(p.fp8_support),
+      b2i(p.has_cdna3_fp8_fnuz),
+      b2i(p.has_generic_addrspace),
+      b2i(p.has_hw_swizzle_addr),
+      dit_support_tag(p.dit_support),
+      scheduler_model_tag(p.scheduler),
+    ];
+    h2c = hash_coarsen(h2.write_bytes(flags).write_u32(p.tau_fork_us), p.coarsen);
+    h3 = hash_speculation(h2c, p.speculation);
+    h4 = loop j {
+      initial .ch = h3;
+      while j < cs.len;
+      carrier = cs[j] else #outOfBounds -> #i64;
+      ch' = hash_support(ch, target_hooks_support_for(p.hooks, carrier));
+    }.ch;
+    cf = p.complexity_floor;
+    cbytes = [
+      cf.max_collection_log2,
+      b2i(cf.semiring_kerr_cubic_floor),
+      b2i(cf.strict_ieee_matmul_cubic_default),
+      b2i(cf.hong_kung_cache_tiling_primary),
+      b2i(cf.forbid_tensor_rank_search),
+      b2i(cf.forbid_border_rank_degeneration),
+      b2i(cf.forbid_galactic_crossover_above_bound),
+    ];
+    cur' = h4.write_bytes(cbytes);
+  }.cur;
+  h.finish
+}

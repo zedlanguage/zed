@@ -1,0 +1,384 @@
+//! Reverse-mode AD cleanup, binomial Revolve checkpointing, and higher-order HVP composition.
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt.rs 1-to-1 (`design/04-05 §9.3`), composing `hvp(f) = jvp(gradient(f))`
+//! directly over live `zir.ad_vjp.gradient_function` and `zir.ad_jvp.jvp_function`, with intermediate/post AD
+//! cleanup and projection wrapper construction, while exposing clean facade entries over
+//! `opt.ad_opt.{cleanup,revolve,types}`.
+//!
+//! ## Invariants
+//! - [build_hvp_projection_wrapper] preserves all existing functions 1-to-1 and appends a wrapper projecting
+//!   element `1` (`H(x) * v`) from `(grad(x), H(x) * v)`.
+//! - [hvp_function] validates every intermediate and final module fail-closed.
+
+import intern.interner.{sym_id};
+
+import opt.ad_opt.builder.{
+  AdBuilder,
+  ad_builder_begin_function,
+  ad_builder_emit_apply,
+  ad_builder_emit_prim,
+  ad_builder_finish,
+  ad_builder_set_entry,
+  ad_builder_set_region_results,
+  empty_zir_region,
+  region_param_specs,
+};
+
+import opt.ad_opt.cleanup.{optimize_ad_module};
+
+import opt.ad_opt.rebuild.{copy_module_into_builder};
+
+import opt.ad_opt.revolve.{
+  plan_revolve,
+  plan_tape_strategy,
+  revolve_beta,
+  revolve_min_reps,
+  revolve_num_forward_steps,
+  simulate_revolve_plan,
+};
+
+import opt.ad_opt.types.{
+  AdOptConfig,
+  AdOptError,
+  AdOptResult,
+  HvpConfig,
+  HvpResult,
+  OptAdOptStats,
+  RevolvePlan,
+  RevolveSimReport,
+  TapeStrategy,
+  ad_opt_stats_new,
+};
+
+import span.types.{span_synthetic};
+
+import zir.ad_jvp.{jvp_function};
+
+import zir.ad_jvp.types.{JvpConfig, JvpResult, jvp_result_func_of};
+
+import zir.ad_vjp.{gradient_function};
+
+import zir.ad_vjp.types.{VjpResult, vjp_result_vjp_func_of};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ir.{FuncDef, ZirModule, zir_edge_fact};
+
+import zir.validate.{validate_module};
+
+/// Returns a default empty `FuncDef` sentinel for safe out-of-bounds reads.
+local empty_zir_func() -> FuncDef = FuncDef(
+  name: sym_id(0),
+  body: 0,
+  exported: false,
+  span: span_synthetic(),
+);
+
+/// Builds a projection wrapper around [jvp_func] returning element `1` (`H(x) * v`).
+///
+/// Mirrors `ad_opt::build_hvp_projection_wrapper` verbatim: allocates a fresh `SymId` strictly larger than
+/// every existing function name, copies [src] into a fresh `AdBuilder`, emits a direct `#apply` of
+/// [jvp_func], projects `#tupleGet(1)`, and sets module entry.
+///
+/// ## Params
+/// - [src]: Post-JVP `ZirModule` containing [jvp_func].
+/// - [jvp_func]: `FuncId` computing `(grad(x), H(x) * v)`.
+///
+/// ## Returns
+/// Record with `.builder` and newly created wrapper `.wrap_fid`.
+build_hvp_projection_wrapper(src: ZirModule, jvp_func: int) -> { builder: AdBuilder, wrap_fid: int } {
+  fdef = src.funcs[jvp_func] else #outOfBounds -> empty_zir_func();
+  jvp_body = src.regions[fdef.body] else #outOfBounds -> empty_zir_region();
+  pair_ty: ZirType = if jvp_body.results.len > 0 {
+    match zir_edge_fact(src, get_int(jvp_body.results, 0, -1)) { #none -> #unknown, #some(ef) -> ef.ty }
+  } else { #unknown };
+  hvp_ty: ZirType = match pair_ty { #tuple(es) -> es[1] else #outOfBounds -> #unknown, _ -> pair_ty };
+  specs = region_param_specs(src, fdef.body);
+  max_sym = loop f {
+    initial .mx = 0;
+    while f < src.funcs.len;
+    fd = src.funcs[f] else #outOfBounds -> empty_zir_func();
+    if fd.name.raw > mx {
+      mx' = fd.name.raw;
+    };
+  }.mx
+    + 1;
+  b0 = copy_module_into_builder(src);
+  bf = ad_builder_begin_function(b0, sym_id(max_sym), specs, true, fdef.span);
+  sp = span_synthetic();
+  ap = ad_builder_emit_apply(
+    bf.builder,
+    bf.body_region,
+    #direct(jvp_func),
+    bf.params,
+    [edge_fact_typed(pair_ty)],
+    sp,
+  );
+  pr = ad_builder_emit_prim(
+    ap.builder,
+    bf.body_region,
+    #tupleGet(1),
+    [get_int(ap.outs, 0, 0)],
+    edge_fact_typed(hvp_ty),
+    sp,
+  );
+  b1 = ad_builder_set_region_results(pr.builder, bf.body_region, [pr.val]);
+  b2 = ad_builder_set_entry(b1, bf.func_id);
+  .builder = b2;
+  .wrap_fid = bf.func_id;
+}
+
+/// Splits an `AdOptResult | AdOptError` into explicit fields for clean HVP sequencing.
+///
+/// ## Params
+/// - [res]: Output of `optimize_ad_module`.
+/// - [fallback_mod]: Fallback module carried only on error path.
+///
+/// ## Returns
+/// Record with `.has_err`, `.err`, and `.val`.
+local split_ad_opt_res(res: AdOptResult | AdOptError, fallback_mod: ZirModule) -> {
+  has_err: bool,
+  err: AdOptError,
+  val: AdOptResult,
+} {
+  def_res = AdOptResult(module: fallback_mod, stats: ad_opt_stats_new(0));
+  match res {
+    #invalidZir(e) -> {
+      .has_err = true;
+      .err = #invalidZir(e);
+      .val = def_res;
+    },
+    #vjpError(e) -> {
+      .has_err = true;
+      .err = #vjpError(e);
+      .val = def_res;
+    },
+    #jvpError(e) -> {
+      .has_err = true;
+      .err = #jvpError(e);
+      .val = def_res;
+    },
+    #invalidRevolveBudget(s, c) -> {
+      .has_err = true;
+      .err = #invalidRevolveBudget(s, c);
+      .val = def_res;
+    },
+    #invalidRevolveSchedule(m) -> {
+      .has_err = true;
+      .err = #invalidRevolveSchedule(m);
+      .val = def_res;
+    },
+    ok -> {
+      .has_err = false;
+      .err = #invalidZir(#emptyGraph);
+      .val = ok;
+    },
+  }
+}
+
+/// Projects and finalizes the `jvp(gradient(root))` result (the tail of `ad_opt::hvp_function`).
+///
+/// Unless `config.return_grad_and_hvp`, wraps the `jvp` function so it returns only `H(x) * v`, then sets the
+/// module entry and either re-runs AD cleanup or validates the module.
+///
+/// ## Params
+/// - [config]: Active `HvpConfig`.
+/// - [ad_opt_cfg]: `AdOptConfig` for the optional final cleanup.
+/// - [grad_res]: Reverse-mode `VjpResult`.
+/// - [grad_func]: Resolved gradient `FuncId`.
+/// - [mid_opt_st]: Statistics of the intermediate cleanup (`OptAdOptStats`).
+/// - [jvp_res]: Forward-mode `JvpResult`.
+///
+/// ## Returns
+/// Validated `HvpResult` or `AdOptError`.
+local hvp_project_and_finish(
+  config: HvpConfig,
+  ad_opt_cfg: AdOptConfig,
+  grad_res: VjpResult,
+  grad_func: int,
+  mid_opt_st: OptAdOptStats,
+  jvp_res: JvpResult,
+) -> HvpResult | AdOptError {
+  jvp_func = match jvp_result_func_of(jvp_res, grad_func) { #none -> grad_func, #some(jf) -> jf };
+  proj = if config.return_grad_and_hvp {
+    {
+      .has_err = false;
+      .err = #invalidZir(#emptyGraph);
+      .fm = jvp_res.module;
+      .hf = jvp_func;
+    }
+  } else {
+    w = build_hvp_projection_wrapper(jvp_res.module, jvp_func);
+    match ad_builder_finish(w.builder) {
+      #err(e) -> {
+        .has_err = true;
+        .err = #invalidZir(e);
+        .fm = jvp_res.module;
+        .hf = w.wrap_fid;
+      },
+      wm -> {
+        .has_err = false;
+        .err = #invalidZir(#emptyGraph);
+        .fm = wm;
+        .hf = w.wrap_fid;
+      },
+    }
+  };
+  if proj.has_err { proj.err } else {
+    m_entry = proj.fm with { entry = #some(proj.hf) };
+    if config.run_ad_opt {
+      fin = split_ad_opt_res(optimize_ad_module(m_entry, ad_opt_cfg), m_entry);
+      if fin.has_err { fin.err } else {
+        HvpResult(
+          module: fin.val.module,
+          grad_func:,
+          hvp_func: proj.hf,
+          vjp_stats: grad_res.stats,
+          opt_stats: mid_opt_st,
+          jvp_stats: jvp_res.stats,
+        )
+      }
+    } else {
+      match validate_module(m_entry) {
+        #err(e) -> #invalidZir(e),
+        #ok -> HvpResult(
+          module: m_entry,
+          grad_func:,
+          hvp_func: proj.hf,
+          vjp_stats: grad_res.stats,
+          opt_stats: mid_opt_st,
+          jvp_stats: jvp_res.stats,
+        ),
+      }
+    }
+  }
+}
+
+/// Composes `hvp(root) = jvp(gradient(root))` over [module] (`ad_opt::hvp_function`).
+///
+/// Invokes live `zir.ad_vjp.gradient_function` followed by optional intermediate `optimize_ad_module`, live
+/// `zir.ad_jvp.jvp_function`, optional projection wrapper construction, and final cleanup/validation.
+///
+/// ## Params
+/// - [module]: Input primal `ZirModule`.
+/// - [root]: Root `FuncId` to differentiate twice.
+/// - [config]: Active `HvpConfig`.
+///
+/// ## Returns
+/// Validated `HvpResult` or `AdOptError`.
+hvp_function(module: ZirModule, root: int, config: HvpConfig) -> HvpResult
+  | AdOptError = match gradient_function(module, root, config.vjp) {
+  #err(e) -> #vjpError(e),
+  #ok(grad_res) -> {
+    grad_func = match vjp_result_vjp_func_of(grad_res, root) { #none -> root, #some(gf) -> gf };
+    ad_opt_cfg = AdOptConfig(mode: config.vjp.mode, fold_tuple_projections: true, eliminate_dead_nodes: true);
+    mid = if config.run_ad_opt {
+      s = split_ad_opt_res(optimize_ad_module(grad_res.module, ad_opt_cfg), grad_res.module);
+      {
+        .has_err = s.has_err;
+        .err = s.err;
+        .gm = s.val.module;
+        .opt_st = #some(s.val.stats);
+      }
+    } else {
+      {
+        .has_err = false;
+        .err = #invalidZir(#emptyGraph);
+        .gm = grad_res.module;
+        .opt_st = #none;
+      }
+    };
+    if mid.has_err { mid.err } else {
+      jvp_cfg = JvpConfig(
+        mode: config.vjp.mode,
+        kink_policy: config.vjp.kink_policy,
+        math: grad_res.primal_math_catalog,
+      );
+      match jvp_function(mid.gm, grad_func, jvp_cfg) {
+        #err(e) -> #jvpError(e),
+        #ok(jvp_res) -> hvp_project_and_finish(config, ad_opt_cfg, grad_res, grad_func, mid.opt_st, jvp_res),
+      }
+    }
+  },
+};
+
+/// Composes `hvp` for the entry function of [module] (defaulting to `0` when `entry` is `#none`).
+///
+/// Mirrors `ad_opt::hvp_module`.
+///
+/// ## Params
+/// - [module]: Input primal `ZirModule`.
+/// - [config]: Active `HvpConfig`.
+///
+/// ## Returns
+/// Validated `HvpResult` or `AdOptError`.
+hvp_module(module: ZirModule, config: HvpConfig) -> HvpResult | AdOptError {
+  root = match module.entry { #none -> 0, #some(ef) -> ef };
+  hvp_function(module, root, config)
+}
+
+/// Facade helper re-exposing `optimize_ad_module` directly from `opt.ad_opt`.
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [config]: Active `AdOptConfig`.
+///
+/// ## Returns
+/// Optimized `AdOptResult` or `AdOptError`.
+ad_optimize_module(module: ZirModule, config: AdOptConfig) -> AdOptResult | AdOptError = optimize_ad_module(
+  module,
+  config,
+);
+
+/// Facade helper re-exposing `plan_revolve` directly from `opt.ad_opt`.
+///
+/// ## Params
+/// - [steps]: Loop step count $T \ge 1$.
+/// - [max_slots]: Checkpoint slot bound $c \ge 1$.
+///
+/// ## Returns
+/// Optimal `RevolvePlan` or `AdOptError`.
+ad_plan_revolve(steps: int, max_slots: int) -> RevolvePlan | AdOptError = plan_revolve(steps, max_slots);
+
+/// Facade helper re-exposing `simulate_revolve_plan` directly from `opt.ad_opt`.
+///
+/// ## Params
+/// - [plan]: Candidate `RevolvePlan`.
+///
+/// ## Returns
+/// Verified `RevolveSimReport` or `AdOptError`.
+ad_simulate_revolve(plan: RevolvePlan) -> RevolveSimReport | AdOptError = simulate_revolve_plan(plan);
+
+/// Facade helper re-exposing `plan_tape_strategy` directly from `opt.ad_opt`.
+///
+/// ## Params
+/// - [steps]: Loop iterations.
+/// - [bytes_per_step]: Estimated bytes per step.
+/// - [tape_budget_bytes]: Allowed byte budget.
+/// - [max_slots_cap]: Maximum allowed checkpoint slots.
+///
+/// ## Returns
+/// Selected `TapeStrategy` or `AdOptError`.
+ad_plan_tape_strategy(
+  steps: int,
+  bytes_per_step: int,
+  tape_budget_bytes: int,
+  max_slots_cap: int,
+) -> TapeStrategy | AdOptError = plan_tape_strategy(steps, bytes_per_step, tape_budget_bytes, max_slots_cap);
+
+/// Facade helper re-exposing Revolve math `(beta, min_reps, num_forward_steps)`.
+///
+/// ## Params
+/// - [steps]: Loop iteration count.
+/// - [slots]: Checkpoint slot count.
+///
+/// ## Returns
+/// Record with `.beta`, `.min_reps`, and `.forward_steps`.
+ad_revolve_bounds(steps: int, slots: int) -> { beta: int, min_reps: int, forward_steps: int } {
+  r = revolve_min_reps(steps, slots);
+  .beta = revolve_beta(slots, r);
+  .min_reps = r;
+  .forward_steps = revolve_num_forward_steps(steps, slots);
+}

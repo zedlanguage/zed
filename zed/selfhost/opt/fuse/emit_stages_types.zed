@@ -1,0 +1,118 @@
+//! Leaf stage-cursor, producer-stage, and open-frame types shared by `emit_stages` and `emit_stages_ext`.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/emit_stages.rs data structures so `opt.fuse.emit_stages_ext` and
+//! `opt.fuse.emit_stages` remain strictly acyclic while preserving exact Rust field parity.
+//!
+//! ## Invariants
+//! - `StageCursor.frames` behaves as an explicit LIFO stack unwound iteratively after terminal emission.
+//! - [lookup_mapped] checks the local clone map first and falls back to `batch_resolve`.
+
+import opt.fuse.analyze_types.{CountedLoop};
+
+import opt.laws.clone.{set_region_results};
+
+import opt.laws.clone_ctx.{map_or_resolve};
+
+import opt.laws.index_batch.{RewriteBatch};
+
+import opt.laws.index_emit.{batch_create_region};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo};
+
+/// One producer stage in a vertical fusion pipeline ordered from source to consumer (`ProducerStage`).
+///
+/// ## Variants
+/// - [#stageThetaApp]: Counted `#appender` producer `CountedLoop` (`Map`, `FilterMap`, or `FlatMap`).
+/// - [#stageHighReindex]: `(key_fn, val_fn_or_neg1, info, affine_stride_ok, is_array_out)`.
+/// - [#stageHighDiscard]: `(pred_fn, pred_arity, is_array_out)`.
+type ProducerStage = #stageThetaApp(CountedLoop)
+  | #stageHighReindex(int, int, NodeRemapInfo, bool, bool)
+  | #stageHighDiscard(int, int, bool);
+
+/// Open nested `Theta` frame pushed by a `FlatMap` producer stage (`FlatMapFrame`).
+///
+/// ## Fields
+/// - [parent_region]: Enclosing `RegionId` receiving the outer empty-subsequence `Gamma`.
+/// - [has_sub]: Boolean guard `0 < inner_len` `ValueId`.
+/// - [skip_br]: Empty-subsequence branch `RegionId`.
+/// - [loop_br]: Non-empty subsequence branch `RegionId`.
+/// - [inner_theta_body]: Inner `ThetaBody` `RegionId`.
+/// - [inner_zero]: Inner induction initial constant `0` `ValueId`.
+/// - [inner_len]: Subsequence length `ValueId`.
+/// - [inner_idx_param]: Inner induction parameter `ValueId`.
+/// - [outer_accs]: Outer accumulator `ValueId`s threading into the inner `Theta`.
+struct FlatMapFrame {
+  parent_region: int,
+  has_sub: int,
+  skip_br: int,
+  loop_br: int,
+  inner_theta_body: int,
+  inner_zero: int,
+  inner_len: int,
+  inner_idx_param: int,
+  outer_accs: [int],
+}
+
+/// Deferred control-flow frame unwound after emitting the terminal consumer (`OpenFrame`).
+///
+/// ## Variants
+/// - [#frameFilterGamma]: `(parent_region, sel, skip_br, keep_br)`.
+/// - [#frameFlatMapTheta]: Nested [FlatMapFrame].
+type OpenFrame = #frameFilterGamma(int, int, int, int) | #frameFlatMapTheta(FlatMapFrame);
+
+/// Mutable-by-return cursor threading stream state through an iterative stage chain (`StageCursor`).
+///
+/// ## Fields
+/// - [region]: Currently active emission `RegionId`.
+/// - [idx]: Ordinal loop index `ValueId` (`0..len-1`) passed to `ThetaLoop` `idx_param`.
+/// - [key]: Logical collection key `ValueId` passed to High-ZIR `Reindex`/`Discard`/`Group`/`MapSet`.
+/// - [elem]: Active stream element `ValueId`.
+/// - [accs]: Active accumulator `ValueId`s in [region].
+/// - [frames]: Explicit LIFO stack of [OpenFrame]s awaiting closing.
+struct StageCursor { region: int, idx: int, key: int, elem: int, accs: [int], frames: [OpenFrame] }
+
+/// Return bundle threaded through single-stage emitters (`StageStepOut`).
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [cursor]: Updated [StageCursor].
+struct StageStepOut { module: ZirModule, batch: RewriteBatch, cursor: StageCursor }
+
+/// Output returned by [open_filter_branches].
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [skip_br]: False-branch `RegionId` returning unchanged `cur_accs`.
+/// - [keep_br]: True-branch `RegionId` awaiting downstream stage emission.
+struct FilterBranchesOut { module: ZirModule, batch: RewriteBatch, skip_br: int, keep_br: int }
+
+/// Looks up [v] in local clone map [val_map], falling back to `batch_resolve(batch, v)`.
+///
+/// ## Params
+/// - [val_map]: Active local `ValueId -> ValueId` clone map.
+/// - [batch]: Active `RewriteBatch`.
+/// - [v]: Source `ValueId`.
+///
+/// ## Returns
+/// Mapped or resolved `ValueId`.
+lookup_mapped(val_map: Map(int, int), batch: RewriteBatch, v: int) -> int = map_or_resolve(batch, val_map, v);
+
+/// Allocates paired `(skip_br, keep_br)` `GammaBranch` regions with `skip_br` returning [cur_accs].
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [cur_accs]: Current accumulator `ValueId`s passed through unchanged on the skip branch.
+///
+/// ## Returns
+/// [FilterBranchesOut] carrying `(skip_br, keep_br)`.
+open_filter_branches(m: ZirModule, batch: RewriteBatch, cur_accs: [int]) -> FilterBranchesOut {
+  (m1, b1, skip_br, _) = batch_create_region(m, batch, #gammaBranch, []);
+  m2 = set_region_results(m1, skip_br, cur_accs);
+  (m3, b3, keep_br, _) = batch_create_region(m2, b1, #gammaBranch, []);
+  FilterBranchesOut(module: m3, batch: b3, skip_br:, keep_br:)
+}

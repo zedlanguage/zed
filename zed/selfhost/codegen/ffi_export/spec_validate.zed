@@ -1,0 +1,362 @@
+//! Fail-closed identifier, signature, contract, and lifetime validation for `@export`.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_export/spec_validate.rs
+
+import codegen.c_abi.target.{is_valid_alignment};
+
+import codegen.c_abi.types.{CTypeArena, c_type_arena_get};
+
+import codegen.ffi_export.spec.{
+  ExportFnSpec,
+  ExportModuleSpec,
+  ExportParam,
+  FfiExportError,
+  dl_dtype_valid,
+  export_param_plain,
+  max_dlpack_rank,
+};
+
+import codegen.s1_core.str_util.{binary_search_str, is_ascii_upper, is_c_ident_continue, is_c_ident_start};
+
+/// First half of sorted reserved ISO C11/C++23 keyword table (`_Alignas..=mutable`).
+local reserved_kw_part1() -> [Utf8String] = [
+  "_Alignas",
+  "_Alignof",
+  "_Atomic",
+  "_Bool",
+  "_Complex",
+  "_Generic",
+  "_Imaginary",
+  "_Noreturn",
+  "_Static_assert",
+  "_Thread_local",
+  "alignas",
+  "alignof",
+  "and",
+  "and_eq",
+  "asm",
+  "auto",
+  "bitand",
+  "bitor",
+  "bool",
+  "break",
+  "case",
+  "catch",
+  "char",
+  "char16_t",
+  "char32_t",
+  "char8_t",
+  "class",
+  "co_await",
+  "co_return",
+  "co_yield",
+  "compl",
+  "concept",
+  "const",
+  "const_cast",
+  "consteval",
+  "constexpr",
+  "constinit",
+  "continue",
+  "decltype",
+  "default",
+  "delete",
+  "do",
+  "double",
+  "dynamic_cast",
+  "else",
+  "enum",
+  "explicit",
+  "export",
+  "extern",
+  "false",
+  "float",
+  "for",
+  "friend",
+  "goto",
+  "if",
+  "inline",
+  "int",
+  "long",
+  "mutable",
+];
+
+/// Second half of sorted reserved ISO C11/C++23 keyword table (`namespace..=xor_eq`).
+local reserved_kw_part2() -> [Utf8String] = [
+  "namespace",
+  "new",
+  "noexcept",
+  "not",
+  "not_eq",
+  "nullptr",
+  "operator",
+  "or",
+  "or_eq",
+  "private",
+  "protected",
+  "public",
+  "register",
+  "reinterpret_cast",
+  "requires",
+  "restrict",
+  "return",
+  "short",
+  "signed",
+  "sizeof",
+  "static",
+  "static_assert",
+  "static_cast",
+  "struct",
+  "switch",
+  "template",
+  "this",
+  "thread_local",
+  "throw",
+  "true",
+  "try",
+  "typedef",
+  "typeid",
+  "typename",
+  "union",
+  "unsigned",
+  "using",
+  "virtual",
+  "void",
+  "volatile",
+  "wchar_t",
+  "while",
+  "xor",
+  "xor_eq",
+];
+
+/// Sorted reserved ISO C11/C++23 keyword table rejected as exported identifiers.
+reserved_c_cpp_keywords() -> [Utf8String] {
+  p1 = reserved_kw_part1();
+  p2 = reserved_kw_part2();
+  loop i {
+    initial .acc = p1;
+    while i < p2.len;
+    acc' = acc.push(p2[i] else #outOfBounds -> "");
+  }.acc
+}
+
+/// Returns `true` iff [name] is a valid non-reserved ASCII C11/C++23 identifier.
+is_valid_c_ident(name: Utf8String) -> bool {
+  n = name.byte_len;
+  if n == 0 { false } else {
+    b0 = name.byte_at(0) else #outOfBounds -> 0;
+    if !is_c_ident_start(b0) { false } else {
+      reserved_under = if b0 == 95 && n >= 2 {
+        b1 = name.byte_at(1) else #outOfBounds -> 0;
+        b1 == 95 || is_ascii_upper(b1)
+      } else { false };
+      if reserved_under { false } else {
+        ok_chars = loop i {
+          initial .ok = true;
+          while i < n && ok;
+          if !is_c_ident_continue(name.byte_at(i) else #outOfBounds -> 0) {
+            ok' = false;
+          };
+        }.ok;
+        if !ok_chars { false } else {
+          match binary_search_str(reserved_c_cpp_keywords(), name) { #none -> true, _ -> false }
+        }
+      }
+    }
+  }
+}
+
+/// Validates parameter contract invariants on [p] inside [f].
+local validate_param_contract(f: ExportFnSpec, p: ExportParam, param_names: Map(Utf8String, bool)) -> #ok
+  | #err(FfiExportError) = match p.contract {
+  #lentTaggedUnion(tags) -> if tags.len == 0 {
+    #err(#invalidUnionContract(f.c_symbol, p.name, "valid_tags must be non-empty"))
+  } else {
+    dup = loop i {
+      initial seen: Map(int, bool) = Map();
+      initial .hit = false;
+      while i < tags.len && !hit;
+      t = tags[i] else #outOfBounds -> 0;
+      if seen.contains(t) {
+        hit' = true;
+      } else {
+        seen' = seen.set(t, true);
+      };
+    }.hit;
+    if dup { #err(#invalidUnionContract(f.c_symbol, p.name, "duplicate discriminant tag")) } else { #ok }
+  },
+  #heldTensorInput(_, held_opt, aligned) -> if !is_valid_alignment(aligned) {
+    #err(#invalidAlignment(f.c_symbol, aligned))
+  } else {
+    match held_opt {
+      #none -> #ok,
+      #some(holder) -> if holder == p.name || !param_names.contains(holder) {
+        #err(#unknownHeldByHolder(f.c_symbol, holder))
+      } else { #ok },
+    }
+  },
+  _ -> #ok,
+};
+
+/// Validates return mode invariants including mandatory DLPack read-only enforcement.
+local validate_return_mode(f: ExportFnSpec, param_names: Map(Utf8String, bool)) -> #ok
+  | #err(FfiExportError) {
+  is_dl_ret = match f.ret_mode { #dlPackReadOnlyTensor(_) -> true, _ -> false };
+  if f.kind == #dlPackExport && !is_dl_ret {
+    #err(#invalidDlPackSpec(f.c_symbol, "dlpack export must return DlPackReadOnlyTensor"))
+  } else {
+    match f.ret_mode {
+      #dlPackReadOnlyTensor(info) -> if !info.read_only {
+        #err(#dlPackMustBeReadOnly(f.c_symbol))
+      } else if info.rank < 0 || info.rank > max_dlpack_rank() {
+        #err(#invalidDlPackSpec(f.c_symbol, "tensor rank exceeds MAX_DLPACK_RANK"))
+      } else if !dl_dtype_valid(info.dtype) {
+        #err(#invalidDlPackSpec(f.c_symbol, "invalid DLDataType bits or lanes"))
+      } else {
+        match info.held_by_param {
+          #none -> #ok,
+          #some(holder) -> if !param_names.contains(holder) {
+            #err(#unknownHeldByHolder(f.c_symbol, holder))
+          } else { #ok },
+        }
+      },
+      _ -> #ok,
+    }
+  }
+}
+
+/// Validates parameters, default field collisions, return type, and failure atoms for [f].
+local validate_fn_spec(arena: CTypeArena, f: ExportFnSpec) -> #ok | #err(FfiExportError) {
+  zn_bad = f.zed_name == ""
+    || loop i {
+      initial .hit = false;
+      while i < f.zed_name.byte_len && !hit;
+      b = f.zed_name.byte_at(i) else #outOfBounds -> 0;
+      if b < 32 || b == 127 {
+        hit' = true;
+      };
+    }.hit;
+  if zn_bad { #err(#invalidIdentifier("zed_name", f.zed_name)) } else {
+    pr = loop i {
+      initial .pnames: Map(Utf8String, bool) = Map();
+      initial .dnames: [Utf8String] = [];
+      initial .dmap: Map(Utf8String, bool) = Map();
+      initial .err: #none | #some(FfiExportError) = #none;
+      while i < f.params.len && match err { #none -> true, #some(_) -> false };
+      p = f.params[i] else #outOfBounds -> export_param_plain("", 0);
+      if !is_valid_c_ident(p.name) {
+        err' = #some(#invalidIdentifier("param", p.name));
+      } else if pnames.contains(p.name) {
+        err' = #some(#duplicateParamName(f.c_symbol, p.name));
+      } else {
+        pnames' = pnames.set(p.name, true);
+        if p.has_default {
+          dnames' = dnames.push(p.name);
+          dmap' = dmap.set(p.name, true);
+        };
+        err' = match c_type_arena_get(arena, p.c_ty) {
+          #opaque(nm) -> #some(#opaqueByValue(f.c_symbol, nm)),
+          #prim(#void) -> #some(
+            #invalidParamType(f.c_symbol, p.name, "void parameter is forbidden in C ABI"),
+          ),
+          _ -> err,
+        };
+      };
+    };
+    match pr.err {
+      #some(e) -> #err(e),
+      #none -> {
+        def_col = loop i {
+          initial .hit: #none | #some(Utf8String) = #none;
+          while i < pr.dnames.len && match hit { #none -> true, #some(_) -> false };
+          hf = "has_" ++ (pr.dnames[i] else #outOfBounds -> "");
+          if pr.dmap.contains(hf) {
+            hit' = #some(hf);
+          };
+        }.hit;
+        match def_col {
+          #some(hf) -> #err(#duplicateParamName(f.c_symbol, hf)),
+          #none -> match c_type_arena_get(arena, f.ret_c_ty) {
+            #opaque(nm) -> #err(#opaqueByValue(f.c_symbol, nm)),
+            _ -> validate_fn_contracts_and_atoms(f, pr.pnames),
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Validates parameter contracts, return mode, and failure atom uniqueness for [f].
+local validate_fn_contracts_and_atoms(f: ExportFnSpec, pnames: Map(Utf8String, bool)) -> #ok
+  | #err(FfiExportError) {
+  pc_err = loop i {
+    initial .err: #none | #some(FfiExportError) = #none;
+    while i < f.params.len && match err { #none -> true, #some(_) -> false };
+    p = f.params[i] else #outOfBounds -> export_param_plain("", 0);
+    err' = match validate_param_contract(f, p, pnames) { #err(e) -> #some(e), #ok -> err };
+  }.err;
+  match pc_err {
+    #some(e) -> #err(e),
+    #none -> match validate_return_mode(f, pnames) {
+      #err(e) -> #err(e),
+      #ok -> {
+        a_err = loop i {
+          initial seen: Map(Utf8String, bool) = Map();
+          initial .err: #none | #some(FfiExportError) = #none;
+          while i < f.failure_atoms.len && match err { #none -> true, #some(_) -> false };
+          atom = f.failure_atoms[i] else #outOfBounds -> "";
+          if !is_valid_c_ident(atom) || atom == "ok" || atom == "invalidArgument" {
+            err' = #some(#invalidIdentifier("failure_atom", atom));
+          } else if seen.contains(atom) {
+            err' = #some(#duplicateFailureAtom(f.c_symbol, atom));
+          } else {
+            seen' = seen.set(atom, true);
+          };
+        }.err;
+        match a_err { #some(e) -> #err(e), #none -> #ok }
+      },
+    },
+  }
+}
+
+/// Validates an entire [ExportModuleSpec] fail-closed prior to C ABI layout & export planning.
+validate_module_spec(arena: CTypeArena, spec: ExportModuleSpec) -> #ok | #err(FfiExportError) {
+  ver_bad = spec.version == ""
+    || loop i {
+      initial .hit = false;
+      while i < spec.version.byte_len && !hit;
+      b = spec.version.byte_at(i) else #outOfBounds -> 0;
+      if b < 32 || b == 34 || b == 92 || b > 126 {
+        hit' = true;
+      };
+    }.hit;
+  if !is_valid_c_ident(spec.prefix) { #err(#invalidIdentifier("prefix", spec.prefix)) } else if ver_bad {
+    #err(#invalidVersion(spec.version))
+  } else {
+    r = loop i {
+      initial seen: Map(Utf8String, bool) = Map();
+      initial .err: #none | #some(FfiExportError) = #none;
+      while i < spec.functions.len && match err { #none -> true, #some(_) -> false };
+      f = spec.functions[i]
+        else #outOfBounds -> ExportFnSpec(
+          c_symbol: "",
+          zed_name: "",
+          kind: #cExport,
+          params: [],
+          ret_c_ty: 0,
+          ret_mode: #directValue,
+          monomorph_args: [],
+          failure_atoms: [],
+        );
+      if !is_valid_c_ident(f.c_symbol) {
+        err' = #some(#invalidIdentifier("c_symbol", f.c_symbol));
+      } else if seen.contains(f.c_symbol) {
+        err' = #some(#duplicateExportSymbol(f.c_symbol));
+      } else {
+        seen' = seen.set(f.c_symbol, true);
+        err' = match validate_fn_spec(arena, f) { #err(e) -> #some(e), #ok -> err };
+      };
+    }.err;
+    match r { #some(e) -> #err(e), #none -> #ok }
+  }
+}

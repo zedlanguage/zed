@@ -1,0 +1,429 @@
+//! Griewank-Walther binomial Revolve checkpointing planner and exact schedule simulator.
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt/revolve.rs 1-to-1 (`Algorithm 799: Revolve`, `design/04-05 §9.3`) using
+//! a strictly iterative explicit frame stack (zero native recursion) and exact integer binomial arithmetic
+//! saturating cleanly at `usize::MAX`.
+//!
+//! ## Invariants
+//! - Achieves the provably optimal forward recomputation step count
+//!   $p(T, c) = r \cdot T - \beta(c + 1, r - 1)$ for every $(T \ge 1, c \ge 1)$.
+//! - [simulate_revolve_plan] proves exact state continuity, `peak_live_slots <= max_slots`, and reverse
+//!   differentiation order `T-1, T-2, ..., 0`.
+
+import ds.id.{fill_ints, set_int};
+
+import opt.ad_opt.diff_types.{sat_add_u64, sat_mul_u64, sat_sub_nonneg, u64_max_val};
+
+import opt.ad_opt.types.{AdOptError, RevolveAction, RevolvePlan, RevolveSimReport, TapeStrategy};
+
+import zir.arr.{get_int};
+
+/// Exact saturating binomial coefficient $\beta(c, r) = \binom{c + r}{r}$ (`revolve_beta`).
+///
+/// Gives the maximum loop length reversible with [slots] checkpoints and at most [reps] forward recomputation
+/// passes per step, saturating at `usize::MAX`.
+///
+/// ## Params
+/// - [slots]: Available checkpoint slots $c \ge 0$.
+/// - [reps]: Maximum recomputation passes $r \ge 0$.
+///
+/// ## Returns
+/// $\min(\binom{c + r}{r}, \text{usize::MAX})$.
+revolve_beta(slots: int, reps: int) -> int {
+  n = sat_add_u64(max(0, slots), max(0, reps));
+  k = min(max(0, slots), max(0, reps));
+  // Each exact division yields the next integer binomial coefficient.
+  loop idx {
+    initial .acc = 1;
+    while idx < k && acc < u64_max_val();
+    i = idx + 1;
+    // The numerator may require two machine words before division.
+    acc' = min(u64_max_val(), acc * (n - k + i) div i);
+  }.acc
+}
+
+/// Smallest recomputation tier $r \ge 0$ satisfying $\beta(\text{slots}, r) \ge \text{steps}$.
+///
+/// ## Params
+/// - [steps]: Loop iteration count $T$.
+/// - [slots]: Available checkpoint slots $c$.
+///
+/// ## Returns
+/// Minimal tier $r$ (`0` for `steps <= 1`, `usize::MAX` for `slots <= 0`).
+revolve_min_reps(steps: int, slots: int) -> int = if steps <= 1 { 0 } else if slots <= 0 {
+  u64_max_val()
+} else {
+  loop {
+    initial .r = 0;
+    while revolve_beta(slots, r) < steps;
+    r' = sat_add_u64(r, 1);
+  }.r
+};
+
+/// Theoretical minimum forward-only `Advance` steps $p(T, c) = r \cdot T - \beta(c + 1, r - 1)$.
+///
+/// ## Params
+/// - [steps]: Loop iteration count $T$.
+/// - [slots]: Available simultaneous checkpoint slots $c$.
+///
+/// ## Returns
+/// Optimal forward step count `p(steps, slots)`.
+revolve_num_forward_steps(steps: int, slots: int) -> int = if steps <= 1 || slots <= 0 { 0 } else {
+  r = revolve_min_reps(steps, slots);
+  if r == 0 { 0 } else {
+    r_times_t = sat_mul_u64(r, steps);
+    sub = revolve_beta(sat_add_u64(slots, 1), r - 1);
+    sat_sub_nonneg(r_times_t, sub)
+  }
+};
+
+/// Computes optimal Griewank-Walther split distance `delta` (`1 <= delta < n`) for `n >= 2, slots >= 2`.
+///
+/// ## Params
+/// - [n]: Segment length (`>= 2`).
+/// - [slots]: Available checkpoint slots (`>= 2`).
+///
+/// ## Returns
+/// Optimal forward split step count `delta`.
+local revolve_split_delta(n: int, slots: int) -> int {
+  r = revolve_min_reps(n, slots);
+  b_s_rm1 = revolve_beta(slots, sat_sub_nonneg(r, 1));
+  b_sm1_r = revolve_beta(slots - 1, r);
+  b_sm1_rm1 = revolve_beta(slots - 1, sat_sub_nonneg(r, 1));
+  b_s_rm2 = if r >= 2 then revolve_beta(slots, r - 2) else 0;
+  lo = max(1, max(b_s_rm2, sat_sub_nonneg(n, b_sm1_r)));
+  hi = min(n - 1, min(b_s_rm1, sat_sub_nonneg(n, b_sm1_rm1)));
+  if lo <= hi then hi else max(1, min(lo, n - 1))
+}
+
+/// Explicit iterative stack frame for `plan_revolve` (zero native recursion).
+///
+/// ## Variants
+/// - [#solve]: Solve segment `(start, end, slot_base, avail_slots, start_saved)`.
+/// - [#restoreThenLeft]: Restore `(slot, start)` then solve left half `(start, mid, slot_base, avail_slots)`.
+type RevolveFrame = #solve(int, int, int, int, bool) | #restoreThenLeft(int, int, int, int, int);
+
+/// Mutable planner state threaded across iterative [RevolveFrame] transitions.
+///
+/// ## Fields
+/// - [first_turn]: `true` until the initial `#firstTurn` has been emitted.
+/// - [actions]: Accumulated `RevolveAction` schedule.
+/// - [stack]: Explicit LIFO [RevolveFrame] worklist.
+struct PlanState { first_turn: bool, actions: [RevolveAction], stack: [RevolveFrame] }
+
+/// Appends `#firstTurn(step)` on the first reverse turn and `#youTurn(step)` thereafter.
+///
+/// ## Params
+/// - [step]: Step index being differentiated.
+/// - [first_turn]: Whether no turn has been emitted yet.
+/// - [actions]: Action buffer.
+///
+/// ## Returns
+/// Record with updated `.first_turn` and `.actions`.
+local emit_turn(step: int, first_turn: bool, actions: [RevolveAction]) -> {
+  first_turn: bool,
+  actions: [RevolveAction],
+} = if first_turn {
+  {
+    .first_turn = false;
+    .actions = actions.push(#firstTurn(step));
+  }
+} else {
+  {
+    .first_turn = false;
+    .actions = actions.push(#youTurn(step));
+  }
+};
+
+/// Processes one `#solve` frame inside the strictly iterative Revolve planner.
+///
+/// ## Params
+/// - [start]: Segment start step.
+/// - [end]: Exclusive segment end step.
+/// - [slot_base]: First available checkpoint slot index.
+/// - [avail_slots]: Remaining checkpoint slot count (`>= 1`).
+/// - [start_saved]: `true` when primal state at [start] is already stored in [slot_base].
+/// - [st]: Incoming [PlanState].
+///
+/// ## Returns
+/// Updated [PlanState].
+local step_revolve_solve(
+  start: int,
+  end: int,
+  slot_base: int,
+  avail_slots: int,
+  start_saved: bool,
+  st: PlanState,
+) -> PlanState {
+  n = sat_sub_nonneg(end, start);
+  if n <= 1 {
+    t = emit_turn(start, st.first_turn, st.actions);
+    st with { first_turn = t.first_turn, actions = t.actions }
+  } else {
+    acts1 = if start_saved { st.actions } else { st.actions.push(#takeCheckpoint(slot_base, start)) };
+    if avail_slots == 1 {
+      // Base case with 1 slot: sweep `end - 1` down to `start + 1`, restoring `start` each time.
+      sweep = loop i {
+        initial .ft = st.first_turn;
+        initial .as_buf = acts1;
+        while i < n - 1;
+        t_step = end - 1 - i;
+        a1 = as_buf.push(#advance(start, t_step));
+        tr = emit_turn(t_step, ft, a1);
+        ft' = tr.first_turn;
+        as_buf' = tr.actions.push(#restore(slot_base, start));
+      };
+      fin = emit_turn(start, sweep.ft, sweep.as_buf);
+      st with { first_turn = fin.first_turn, actions = fin.actions }
+    } else {
+      // Optimal binomial split: advance to `mid`, solve right subproblem first, then restore left.
+      delta = revolve_split_delta(n, avail_slots);
+      mid = start + delta;
+      acts2 = acts1.push(#advance(start, mid));
+      st1 = st.stack.push(#restoreThenLeft(slot_base, start, mid, slot_base, avail_slots));
+      st2 = st1.push(#solve(mid, end, slot_base + 1, avail_slots - 1, false));
+      PlanState(first_turn: st.first_turn, actions: acts2, stack: st2)
+    }
+  }
+}
+
+/// Builds an optimal strictly iterative Griewank-Walther binomial `RevolvePlan` (`plan_revolve`).
+///
+/// Fails closed with `#invalidRevolveBudget(steps, max_slots)` when `steps <= 0` or `max_slots <= 0`.
+///
+/// ## Params
+/// - [steps]: Total loop iterations $T \ge 1$.
+/// - [max_slots]: Maximum simultaneous checkpoint slots $c \ge 1$.
+///
+/// ## Returns
+/// Certified `RevolvePlan` or `AdOptError`.
+plan_revolve(steps: int, max_slots: int) -> RevolvePlan | AdOptError = if steps <= 0 || max_slots <= 0 {
+  #invalidRevolveBudget(steps, max_slots)
+} else {
+  optimal_reps = revolve_min_reps(steps, max_slots);
+  total_forward_steps = revolve_num_forward_steps(steps, max_slots);
+  empty_frames: [RevolveFrame] = [];
+  init_stack: [RevolveFrame] = [#solve(0, steps, 0, max_slots, false)];
+  fin = loop {
+    initial .st = PlanState(first_turn: true, actions: [], stack: init_stack);
+    while st.stack.len > 0;
+    (rest, frame) = st.stack.pop() else #empty -> (empty_frames, #solve(0, 0, 0, 0, true));
+    base = st with { stack = rest };
+    st' = match frame {
+      #restoreThenLeft(slot, start, mid, slot_base, avail_slots) -> PlanState(
+        first_turn: base.first_turn,
+        actions: base.actions.push(#restore(slot, start)),
+        stack: base.stack.push(#solve(start, mid, slot_base, avail_slots, true)),
+      ),
+      #solve(start, end, slot_base, avail_slots, start_saved) -> step_revolve_solve(
+        start,
+        end,
+        slot_base,
+        avail_slots,
+        start_saved,
+        base,
+      ),
+    };
+  }.st;
+  RevolvePlan(steps:, max_slots:, optimal_reps:, total_forward_steps:, actions: fin.actions)
+};
+
+/// Internal execution state of `simulate_revolve_plan` (`-1` denotes absent slot/step).
+///
+/// ## Fields
+/// - [slots]: Stored primal step per slot (`-1` when unoccupied).
+/// - [live_slots]: Current number of occupied checkpoint slots.
+/// - [peak_live_slots]: High-water mark of simultaneously occupied slots.
+/// - [cur_step]: Current primal step index (`-1` when invalidated after a turn).
+/// - [expected_turn]: Next expected step count (`step` must equal `expected_turn - 1`).
+/// - [steps_differentiated]: Count of completed reverse turns.
+/// - [forward_steps_executed]: Total forward `Advance` steps accumulated.
+/// - [exact_reverse_order]: `true` iff every turn matched exact descending order.
+/// - [saw_first_turn]: `true` after `#firstTurn` has executed.
+struct SimState {
+  slots: [int],
+  live_slots: int,
+  peak_live_slots: int,
+  cur_step: int,
+  expected_turn: int,
+  steps_differentiated: int,
+  forward_steps_executed: int,
+  exact_reverse_order: bool,
+  saw_first_turn: bool,
+}
+
+/// Validates and executes one `#firstTurn` or `#youTurn` action inside [sim].
+///
+/// ## Params
+/// - [sim]: Current [SimState].
+/// - [step]: Step index differentiated.
+/// - [is_first]: `true` for `#firstTurn`, `false` for `#youTurn`.
+///
+/// ## Returns
+/// Updated [SimState] or `#invalidRevolveSchedule`.
+local step_sim_turn(sim: SimState, step: int, is_first: bool) -> SimState | AdOptError = if is_first
+  == sim.saw_first_turn { #invalidRevolveSchedule("FirstTurn/YouTurn sequencing error") } else if sim.cur_step
+  != step { #invalidRevolveSchedule("Turn executed at wrong primal step") } else {
+  in_order = sim.expected_turn > 0 && step == sim.expected_turn - 1;
+  next_exp = if in_order then sim.expected_turn - 1 else sim.expected_turn;
+  next_rev = sim.exact_reverse_order && in_order;
+  // Free any checkpoint slot holding this now-differentiated primal step.
+  freed = loop i {
+    initial .sl = sim.slots;
+    initial .lv = sim.live_slots;
+    while i < sl.len;
+    if get_int(sl, i, -1) == step {
+      sl' = set_int(sl, i, -1);
+      lv' = sat_sub_nonneg(lv, 1);
+    };
+  };
+  SimState(
+    slots: freed.sl,
+    live_slots: freed.lv,
+    peak_live_slots: sim.peak_live_slots,
+    cur_step: -1,
+    expected_turn: next_exp,
+    steps_differentiated: sim.steps_differentiated + 1,
+    forward_steps_executed: sim.forward_steps_executed,
+    exact_reverse_order: next_rev,
+    saw_first_turn: true,
+  )
+};
+
+/// Validates and executes one `RevolveAction` against [sim] (`step_sim_action`).
+///
+/// ## Params
+/// - [sim]: Current [SimState].
+/// - [max_slots]: Configured checkpoint slot bound.
+/// - [act]: Next `RevolveAction`.
+///
+/// ## Returns
+/// Updated [SimState] or `AdOptError`.
+local step_sim_action(sim: SimState, max_slots: int, act: RevolveAction) -> SimState
+  | AdOptError = match act {
+  #takeCheckpoint(slot, step) -> if slot < 0 || slot >= max_slots {
+    #invalidRevolveSchedule("checkpoint slot out of bounds")
+  } else if sim.cur_step != step { #invalidRevolveSchedule("TakeCheckpoint step mismatch") } else {
+    was_empty = get_int(sim.slots, slot, -1) < 0;
+    next_live = if was_empty then sim.live_slots + 1 else sim.live_slots;
+    sim with {
+      slots = set_int(sim.slots, slot, step),
+      live_slots = next_live,
+      peak_live_slots = max(sim.peak_live_slots, next_live),
+    }
+  },
+  #advance(from_step, to_step) -> if to_step <= from_step || sim.cur_step != from_step {
+    #invalidRevolveSchedule("Advance state discontinuity")
+  } else {
+    sim with {
+      forward_steps_executed = sat_add_u64(sim.forward_steps_executed, to_step - from_step),
+      cur_step = to_step,
+    }
+  },
+  #firstTurn(step) -> step_sim_turn(sim, step, true),
+  #youTurn(step) -> step_sim_turn(sim, step, false),
+  #restore(slot, step) -> if slot < 0 || slot >= max_slots || get_int(sim.slots, slot, -1) != step {
+    #invalidRevolveSchedule("Restore slot missing expected step")
+  } else { sim with { cur_step = step } },
+};
+
+/// Independently simulates [plan], proving continuity, slot bounds, and exact reverse order.
+///
+/// Mirrors `zed_opt::ad_opt::simulate_revolve_plan`.
+///
+/// ## Params
+/// - [plan]: Candidate `RevolvePlan`.
+///
+/// ## Returns
+/// Verified `RevolveSimReport` or `AdOptError`.
+simulate_revolve_plan(plan: RevolvePlan) -> RevolveSimReport | AdOptError = if plan.steps <= 0
+  || plan.max_slots <= 0 { #invalidRevolveBudget(plan.steps, plan.max_slots) } else {
+  init_sim = SimState(
+    slots: fill_ints(plan.max_slots, -1),
+    live_slots: 0,
+    peak_live_slots: 0,
+    cur_step: 0,
+    expected_turn: plan.steps,
+    steps_differentiated: 0,
+    forward_steps_executed: 0,
+    exact_reverse_order: true,
+    saw_first_turn: false,
+  );
+  res = loop i {
+    initial .sim = init_sim;
+    initial .has_err = false;
+    initial .err_msg = "";
+    while i < plan.actions.len && !has_err;
+    act: RevolveAction = plan.actions[i] else #outOfBounds -> #firstTurn(-1);
+    match step_sim_action(sim, plan.max_slots, act) {
+      #invalidRevolveSchedule(msg) -> {
+        has_err' = true;
+        err_msg' = msg;
+      },
+      #invalidRevolveBudget(_, _) -> {
+        has_err' = true;
+        err_msg' = "invalid Revolve budget";
+      },
+      #invalidZir(_) -> {
+        has_err' = true;
+        err_msg' = "invalid ZIR error";
+      },
+      #vjpError(_) -> {
+        has_err' = true;
+        err_msg' = "VJP error";
+      },
+      #jvpError(_) -> {
+        has_err' = true;
+        err_msg' = "JVP error";
+      },
+      next_sim -> {
+        sim' = next_sim;
+      },
+    };
+  };
+  if res.has_err { #invalidRevolveSchedule(res.err_msg) } else if res.sim.steps_differentiated != plan.steps
+    || !res.sim.exact_reverse_order {
+    #invalidRevolveSchedule("plan did not differentiate all steps in reverse order")
+  } else {
+    RevolveSimReport(
+      steps_differentiated: res.sim.steps_differentiated,
+      forward_steps_executed: res.sim.forward_steps_executed,
+      peak_live_slots: res.sim.peak_live_slots,
+      exact_reverse_order: res.sim.exact_reverse_order,
+    )
+  }
+};
+
+/// Chooses between `#linear` tape and optimal `#checkpointedPlan` Revolve schedule (`plan_tape_strategy`).
+///
+/// ## Params
+/// - [steps]: Loop iteration count $T \ge 1$.
+/// - [bytes_per_step]: Estimated tape bytes per step.
+/// - [tape_budget_bytes]: Allowed memory budget in bytes.
+/// - [max_slots_cap]: Maximum allowed checkpoint slots.
+///
+/// ## Returns
+/// Selected `TapeStrategy` or `AdOptError`.
+plan_tape_strategy(
+  steps: int,
+  bytes_per_step: int,
+  tape_budget_bytes: int,
+  max_slots_cap: int,
+) -> TapeStrategy | AdOptError = if steps <= 0 { #invalidRevolveBudget(steps, max_slots_cap) } else {
+  estimated_bytes = sat_mul_u64(steps, max(0, bytes_per_step));
+  if estimated_bytes <= tape_budget_bytes { #linear(estimated_bytes) } else if max_slots_cap <= 0 {
+    #invalidRevolveBudget(steps, 0)
+  } else {
+    bps = bytes_per_step;
+    budget_slots = if bps > 0 then max(1, max(0, tape_budget_bytes) div bps) else max_slots_cap;
+    effective_slots = min(min(budget_slots, max_slots_cap), steps);
+    match plan_revolve(steps, effective_slots) {
+      #invalidRevolveBudget(s, m) -> #invalidRevolveBudget(s, m),
+      #invalidRevolveSchedule(msg) -> #invalidRevolveSchedule(msg),
+      #invalidZir(e) -> #invalidZir(e),
+      #vjpError(e) -> #vjpError(e),
+      #jvpError(e) -> #jvpError(e),
+      plan -> #checkpointedPlan(plan),
+    }
+  }
+};

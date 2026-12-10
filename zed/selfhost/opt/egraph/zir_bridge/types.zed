@@ -1,0 +1,293 @@
+//! Shared tags, errors, configuration, and scalar type helpers of the ZIR <-> e-graph convergence bridge.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/zir_bridge.rs (`TAG_IEEE_*`, `ZirBridgeError`, `ZirConvergeConfig`, and
+//! scalar type classifiers) in pure `SyntaxMode::DotAssign` Zed directly over live `zir.facts.ZirType` and
+//! `zir.error.ZirError`.
+//!
+//! Encodings:
+//! - Scalar `ZirType` variants map to compact tags (`2=Bool`, `3=Int`, `4=Rat`, `5=F64`, `6=F32`, `0=other`)
+//!   for `O(1)` dense array storage during lowering.
+//! - [ZirBridgeError] carries discriminant `tag` (`0=Ok`, `1=InvalidFunction`, `2=UnsupportedNode`,
+//!   `3=EGraph`, `4=Ematch`, `5=Saturation`, `6=Extract`, `7=CertEmit`, `8=Reconstruct`, `9=Zir`).
+//!
+//! Invariants:
+//! - `tag == 0` means success and every nested error field is its own success sentinel.
+//! - The IEEE op tags (`0x1001..=0x1006`) never collide with `EAcOp`, `EBinOp`, or `EUnaryOp` tags because
+//!   they are only carried in `ENode::Op` (`tag == 11`) nodes.
+//!
+//! Complexity: every function in this module runs in $O(1)$ time apart from record copies.
+
+import opt.egraph.cert.types.{CertEmitConfig, CertEmitError, ce_err_ok, cert_emit_config_default};
+
+import opt.egraph.extract.model.{ExtractConfig, ExtractError, ex_err_ok, extract_config_default};
+
+import opt.egraph.fold_ops.{SaturationError, SchedulerConfig, sat_err_ok, scheduler_config_default};
+
+import opt.egraph.node_limits.{EGraphError, EGraphLimits, eg_err_ok, egraph_limits_default};
+
+import opt.egraph.pat.{EmatchError, em_err_ok};
+
+import opt.egraph.rules.{EGraphRewriteRule};
+
+import zir.error.{ZirError};
+
+import zir.facts.{ZirType};
+
+// --- Non-Associative IEEE 754 Op Tags ---
+
+/// Non-associative IEEE 754 float addition op tag (`0x1001`, never flattened into `AcMulti`).
+tag_ieee_fadd() -> int = 4097;
+
+/// Non-associative IEEE 754 float subtraction op tag (`0x1002`, never matched by exact `x - x -> 0`).
+tag_ieee_fsub() -> int = 4098;
+
+/// Non-associative IEEE 754 float multiplication op tag (`0x1003`, never flattened into `AcMulti`).
+tag_ieee_fmul() -> int = 4099;
+
+/// Non-associative IEEE 754 float division op tag (`0x1004`).
+tag_ieee_fdiv() -> int = 4100;
+
+/// IEEE 754 float unary negation op tag (`0x1005`).
+tag_ieee_fneg() -> int = 4101;
+
+/// IEEE 754 float unary absolute value op tag (`0x1006`).
+tag_ieee_fabs() -> int = 4102;
+
+// --- Scalar Type Tags (`ScalarTy`) ---
+
+/// Compact scalar tag for `ZirType::Bool` (`2`).
+zty_bool() -> int = 2;
+
+/// Compact scalar tag for `ZirType::Int` (`3`).
+zty_int() -> int = 3;
+
+/// Compact scalar tag for `ZirType::Rat` (`4`).
+zty_rat() -> int = 4;
+
+/// Compact scalar tag for `ZirType::F64` (`5`).
+zty_f64() -> int = 5;
+
+/// Compact scalar tag for `ZirType::F32` (`6`).
+zty_f32() -> int = 6;
+
+/// Returns `true` iff [tag] is one of the five scalar type tags accepted by the bridge.
+///
+/// ## Params
+/// - [tag]: compact scalar type tag.
+///
+/// ## Returns
+/// `true` for `Bool`, `Int`, `Rat`, `F64`, or `F32`.
+zty_is_scalar(tag: int) -> bool = tag >= 2 && tag <= 6;
+
+/// Returns `true` iff [tag] is an IEEE float type tag (`F64` or `F32`).
+///
+/// ## Params
+/// - [tag]: compact scalar type tag.
+///
+/// ## Returns
+/// `true` for `F64` or `F32`.
+zty_is_float(tag: int) -> bool = tag == 5 || tag == 6;
+
+/// Maps live `ZirType` [ty] to its compact scalar tag (`2..=6`), or `0` for non-scalar types.
+///
+/// ## Params
+/// - [ty]: live `ZirType` value.
+///
+/// ## Returns
+/// `2=Bool`, `3=Int`, `4=Rat`, `5=F64`, `6=F32`, or `0` otherwise.
+zir_type_scalar_tag(ty: ZirType) -> int = match ty {
+  #bool -> 2,
+  #int -> 3,
+  #rat -> 4,
+  #f64 -> 5,
+  #f32 -> 6,
+  _ -> 0,
+};
+
+/// Maps a compact scalar tag (`2..=6`) back to live `ZirType` (`#unknown` otherwise).
+///
+/// ## Params
+/// - [tag]: compact scalar type tag.
+///
+/// ## Returns
+/// Matching live `ZirType`.
+scalar_tag_to_zir_type(tag: int) -> ZirType = match tag {
+  2 -> #bool,
+  3 -> #int,
+  4 -> #rat,
+  5 -> #f64,
+  6 -> #f32,
+  _ -> #unknown,
+};
+
+// --- Errors ---
+
+/// Optional live `ZirError` carried on `ZirBridgeError::Zir` (`tag == 9`).
+type OptZirError = #none | #some(ZirError);
+
+/// Fail-closed error from ZIR <-> e-graph lowering, convergence, and re-emission (`ZirBridgeError`).
+///
+/// Tag encoding: `0=Ok`, `1=InvalidFunction`, `2=UnsupportedNode`, `3=EGraph`, `4=Ematch`, `5=Saturation`,
+/// `6=Extract`, `7=CertEmit`, `8=Reconstruct`, `9=Zir`.
+///
+/// ## Fields
+/// - [tag]: error discriminant (`0` means success).
+/// - [func]: offending `FuncId` (`tag == 1`).
+/// - [detail]: short description of the rejected construct or reconstruction failure (`tag == 2` or `8`).
+/// - [eg_err]: wrapped `EGraphError` (`tag == 3`).
+/// - [em_err]: wrapped `EmatchError` (`tag == 4`).
+/// - [sat_err]: wrapped `SaturationError` (`tag == 5`).
+/// - [ex_err]: wrapped `ExtractError` (`tag == 6`).
+/// - [ce_err]: wrapped `CertEmitError` (`tag == 7`).
+/// - [zir_err]: optional wrapped `ZirError` (`tag == 9`).
+struct ZirBridgeError {
+  tag: int,
+  func: int,
+  detail: Utf8String,
+  eg_err: EGraphError,
+  em_err: EmatchError,
+  sat_err: SaturationError,
+  ex_err: ExtractError,
+  ce_err: CertEmitError,
+  zir_err: OptZirError,
+}
+
+/// Constructs the no-error sentinel [ZirBridgeError] (`tag == 0`).
+zbe_ok() -> ZirBridgeError = ZirBridgeError(
+  tag: 0,
+  func: 0,
+  detail: "",
+  eg_err: eg_err_ok(),
+  em_err: em_err_ok(),
+  sat_err: sat_err_ok(),
+  ex_err: ex_err_ok(),
+  ce_err: ce_err_ok(),
+  zir_err: #none,
+);
+
+/// Returns `true` iff [err] represents success.
+///
+/// ## Params
+/// - [err]: [ZirBridgeError] to inspect.
+///
+/// ## Returns
+/// `true` when `err.tag == 0`.
+zbe_is_ok(err: ZirBridgeError) -> bool = err.tag == 0;
+
+/// Constructs `InvalidFunction { func }` (`tag == 1`).
+///
+/// ## Params
+/// - [func]: offending `FuncId`.
+///
+/// ## Returns
+/// [ZirBridgeError] with `tag == 1`.
+zbe_invalid_function(func: int) -> ZirBridgeError = zbe_ok() with { tag = 1, func = func };
+
+/// Constructs `UnsupportedNode { detail }` (`tag == 2`).
+///
+/// ## Params
+/// - [detail]: short description of the rejected construct.
+///
+/// ## Returns
+/// [ZirBridgeError] with `tag == 2`.
+zbe_unsupported(detail: Utf8String) -> ZirBridgeError = zbe_ok() with { tag = 2, detail = detail };
+
+/// Wraps an `EGraphError` (`tag == 3`).
+///
+/// ## Params
+/// - [e]: underlying arena insertion or rebuild error.
+///
+/// ## Returns
+/// [ZirBridgeError] with `tag == 3`.
+zbe_egraph(e: EGraphError) -> ZirBridgeError = zbe_ok() with { tag = 3, eg_err = e };
+
+/// Wraps an `EmatchError` (`tag == 4`).
+///
+/// ## Params
+/// - [e]: underlying e-matching or scheduler configuration error.
+///
+/// ## Returns
+/// [ZirBridgeError] with `tag == 4`.
+zbe_ematch(e: EmatchError) -> ZirBridgeError = zbe_ok() with { tag = 4, em_err = e };
+
+/// Wraps a `SaturationError` (`tag == 5`).
+///
+/// ## Params
+/// - [e]: underlying equality saturation error.
+///
+/// ## Returns
+/// [ZirBridgeError] with `tag == 5`.
+zbe_saturation(e: SaturationError) -> ZirBridgeError = zbe_ok() with { tag = 5, sat_err = e };
+
+/// Wraps an `ExtractError` (`tag == 6`).
+///
+/// ## Params
+/// - [e]: underlying acyclic extraction error.
+///
+/// ## Returns
+/// [ZirBridgeError] with `tag == 6`.
+zbe_extract(e: ExtractError) -> ZirBridgeError = zbe_ok() with { tag = 6, ex_err = e };
+
+/// Wraps a `CertEmitError` (`tag == 7`).
+///
+/// ## Params
+/// - [e]: underlying proof certificate emission error.
+///
+/// ## Returns
+/// [ZirBridgeError] with `tag == 7`.
+zbe_cert_emit(e: CertEmitError) -> ZirBridgeError = zbe_ok() with { tag = 7, ce_err = e };
+
+/// Constructs `Reconstruct { detail }` (`tag == 8`).
+///
+/// ## Params
+/// - [detail]: short description of the post-extraction ZIR reconstruction failure.
+///
+/// ## Returns
+/// [ZirBridgeError] with `tag == 8`.
+zbe_reconstruct(detail: Utf8String) -> ZirBridgeError = zbe_ok() with { tag = 8, detail = detail };
+
+/// Wraps a live `ZirError` (`tag == 9`).
+///
+/// ## Params
+/// - [e]: underlying ZIR builder, validation, or α-hashing error.
+///
+/// ## Returns
+/// [ZirBridgeError] with `tag == 9`.
+zbe_zir(e: ZirError) -> ZirBridgeError = zbe_ok() with { tag = 9, zir_err = #some(e) };
+
+// --- Configuration ---
+
+/// Configuration for `converge_zir_func` (`ZirConvergeConfig`).
+///
+/// ## Fields
+/// - [limits]: e-graph arena limits.
+/// - [scheduler]: backoff equality-saturation scheduler settings.
+/// - [extract]: cost-guided acyclic extraction settings.
+/// - [cert]: certificate emitter settings (`extra_secret_vars` is unioned with [secret_params]).
+/// - [extra_rules]: additional verified rewrite rules appended to the standard catalog.
+/// - [secret_params]: zero-based parameter indices marked `@cryptosafe` secret.
+/// - [include_distributive]: include the optional expanding distributive rule (`id = 100`).
+struct ZirConvergeConfig {
+  limits: EGraphLimits,
+  scheduler: SchedulerConfig,
+  extract: ExtractConfig,
+  cert: CertEmitConfig,
+  extra_rules: [EGraphRewriteRule],
+  secret_params: [int],
+  include_distributive: bool,
+}
+
+/// Returns the default [ZirConvergeConfig] (`ZirConvergeConfig::default()`).
+///
+/// ## Returns
+/// Default limits, scheduler, extraction, and certificate settings with no extra rules, no secret parameters,
+/// and the distributive rule disabled.
+zir_converge_config_default() -> ZirConvergeConfig = ZirConvergeConfig(
+  limits: egraph_limits_default(),
+  scheduler: scheduler_config_default(),
+  extract: extract_config_default(),
+  cert: cert_emit_config_default(),
+  extra_rules: [],
+  secret_params: [],
+  include_distributive: false,
+);

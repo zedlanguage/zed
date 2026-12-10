@@ -1,0 +1,244 @@
+//! CLI `MainArgs` execution models, exit-code classification, and 4-way stdio parity checks.
+//!
+//! Mirrors: crates/zed-driver/src/oracle_cli.rs (`R9-05/aot-cli-stdio`, `design/03-06 §6.4`).
+
+import driver.oracle.{assert_parity, check_standalone_aot_size};
+
+import driver.s2_core.types.{DriverError, OptStats, PortCaps};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import kernel.value_types.{RecordEntry, ValArena, ValId, val_family_raw, val_record_raw, val_str, val_tuple};
+
+import resolve.deps.text.{int_to_str};
+
+import zir.arr.{get_str};
+
+import zir.ir.{ZirModule};
+
+/// Standard JIT execution result (`zed_driver::RunOutput`).
+///
+/// ## Fields
+/// - [canonical]: Canonical wire string matching AOT `PrintResult` output.
+/// - [surface]: Human-readable surface formatting of the returned value.
+/// - [opt_stats]: Proof-driven optimization counters collected during JIT lowering.
+/// - [live_objects]: Live heap objects after releasing return value (`0`).
+struct CliRunBase { canonical: Utf8String, surface: Utf8String, opt_stats: OptStats, live_objects: int }
+
+/// Execution output from running a compiled unit with CLI arguments (`zed_driver::CliRunOutput`).
+///
+/// ## Fields
+/// - [run]: Standard JIT execution result.
+/// - [exit_code]: Process-equivalent exit status (`0` on `Unit`, `n` on `Int`, `1` on failure atom).
+/// - [cli_entry]: `true` when `main` accepted 1 `MainArgs` parameter.
+/// - [suppress_return_print]: `true` when CLI return printing should be suppressed.
+struct CliRunOutput { run: CliRunBase, exit_code: int, cli_entry: bool, suppress_return_print: bool }
+
+/// Verified 4-way CLI/stdio parity report (`zed_driver::CliOracleReport`).
+///
+/// ## Fields
+/// - [kernel_stdout]: Raw UTF-8 `stdout` from `zed-kernel`.
+/// - [jit_pre_pe_stdout]: Raw UTF-8 `stdout` from Pre-PE JIT.
+/// - [jit_post_pe_stdout]: Raw UTF-8 `stdout` from Post-PE JIT.
+/// - [aot_stdout]: Raw UTF-8 `stdout` from standalone AOT ELF.
+/// - [kernel_stderr]: Raw UTF-8 `stderr` from `zed-kernel`.
+/// - [jit_pre_pe_stderr]: Raw UTF-8 `stderr` from Pre-PE JIT.
+/// - [jit_post_pe_stderr]: Raw UTF-8 `stderr` from Post-PE JIT.
+/// - [aot_stderr]: Raw UTF-8 `stderr` from standalone AOT ELF.
+/// - [exit_code]: Agreed process exit code (`0..=255`) across all 4 tiers.
+/// - [aot_size_bytes]: Linked stripped AOT executable byte size (`< 1 MB`).
+/// - [max_check_executions]: Maximum per-node checker execution count (`<= 1`).
+struct CliOracleReport {
+  kernel_stdout: Utf8String,
+  jit_pre_pe_stdout: Utf8String,
+  jit_post_pe_stdout: Utf8String,
+  aot_stdout: Utf8String,
+  kernel_stderr: Utf8String,
+  jit_pre_pe_stderr: Utf8String,
+  jit_post_pe_stderr: Utf8String,
+  aot_stderr: Utf8String,
+  exit_code: int,
+  aot_size_bytes: int,
+  max_check_executions: int,
+}
+
+/// Returns the parameter count of [zir_mod]'s entry function (`0` for `main()`, `1` for `main(m: MainArgs)`).
+///
+/// ## Params
+/// - [zir_mod]: Compiled [ZirModule].
+///
+/// ## Returns
+/// `#some(arity)` or `#none` when no compiled entry exists.
+entry_arity_zir(zir_mod: ZirModule) -> #none | #some(int) = match zir_mod.entry {
+  #none -> #none,
+  #some(fid) -> match zir_mod.funcs[fid] {
+    #outOfBounds -> #none,
+    fdef -> match zir_mod.regions[fdef.body] { #outOfBounds -> #none, reg -> #some(reg.params.len) },
+  },
+};
+
+/// Return value shape classification for [classify_cli_exit].
+///
+/// ## Variants
+/// - [#cliRetUnit]: Unit return value `()`.
+/// - [#cliRetInt(int)]: Integer return value `n`.
+/// - [#cliRetAtom]: User or failure atom return value.
+/// - [#cliRetOther]: Any other compound value.
+type CliReturnKind = #cliRetUnit | #cliRetInt(int) | #cliRetAtom | #cliRetOther;
+
+/// Computes `(exit_code, suppress_return_print)` for a CLI entry return value (`classify_cli_exit`).
+///
+/// ## Params
+/// - [ret_kind]: Return value classification.
+/// - [cli_entry]: `true` when `main` took 1 `MainArgs` argument.
+///
+/// ## Returns
+/// `(exit_code, suppress_return_print)`.
+classify_cli_exit(ret_kind: CliReturnKind, cli_entry: bool) -> (int, bool) {
+  if !cli_entry { (0, false) } else {
+    match ret_kind {
+      #cliRetUnit -> (0, true),
+      #cliRetInt(n) -> (n, true),
+      #cliRetAtom -> (1, true),
+      #cliRetOther -> (0, false),
+    }
+  }
+}
+
+/// Zero-allocation scalar `O(1)` CLI exit-code classifier (`0=Unit`, `1=Atom`, `2=Int`, `3=Other`).
+///
+/// ## Params
+/// - [tag]: Return kind discriminant.
+/// - [int_val]: Integer exit value used when `tag == 2`.
+/// - [cli_entry]: `true` when `main` took 1 `MainArgs` argument.
+///
+/// ## Returns
+/// Process exit status integer (`0`, `1`, or [int_val]).
+cli_exit_code_o1(tag: int, int_val: int, cli_entry: bool) -> int = if !cli_entry { 0 } else if tag == 1 {
+  1
+} else if tag == 2 { int_val } else { 0 };
+
+/// Enables `stdout` and `stderr` capabilities atop [base] for captured CLI differential execution.
+///
+/// ## Params
+/// - [base]: Base [PortCaps].
+///
+/// ## Returns
+/// Updated [PortCaps] with `stdout = true` and `stderr = true`.
+stdio_caps(base: PortCaps) -> PortCaps = base with { stdout = true, stderr = true };
+
+/// Constructs a `ValArena` `MainArgs` record matching Rust `build_kernel_main_args`.
+///
+/// ## Params
+/// - [va]: Value arena.
+/// - [interner]: String interner.
+/// - [cli_args]: Command-line arguments (`argv[0..]`).
+///
+/// ## Returns
+/// `(ValArena, StringInterner, ValId)`.
+build_kernel_main_args(va: ValArena, interner: StringInterner, cli_args: [Utf8String]) -> (
+  ValArena,
+  StringInterner,
+  ValId,
+) {
+  st = loop i {
+    initial .a = va;
+    initial .ids: [ValId] = [];
+    while i < cli_args.len;
+    (a1, sid) = val_str(a, get_str(cli_args, i, ""));
+    a' = a1;
+    ids' = ids.push(sid);
+  };
+  (va1, args_id) = val_tuple(st.a, st.ids);
+  (va2, env_id) = val_family_raw(va1, []);
+  (va3, empty_out) = val_tuple(va2, []);
+  (i1, s_args) = interner_intern(interner, "args");
+  (i2, s_env) = interner_intern(i1, "env");
+  (i3, s_stderr) = interner_intern(i2, "stderr");
+  (i4, s_stdin) = interner_intern(i3, "stdin");
+  (i5, s_stdout) = interner_intern(i4, "stdout");
+  fields = [
+    RecordEntry(key: s_args, val: args_id),
+    RecordEntry(key: s_env, val: env_id),
+    RecordEntry(key: s_stderr, val: empty_out),
+    RecordEntry(key: s_stdin, val: empty_out),
+    RecordEntry(key: s_stdout, val: empty_out),
+  ];
+  (va4, rec_id) = val_record_raw(va3, fields);
+  (va4, i5, rec_id)
+}
+
+/// Asserts exact 4-way parity across `stdout`, `stderr`, exit codes (`& 0xff`), and `< 1 MB` AOT budget.
+///
+/// ## Params
+/// - [rep]: Candidate [CliOracleReport] with raw 4-tier outputs.
+/// - [k_code]: Kernel exit code.
+/// - [pre_code]: Pre-PE JIT exit code.
+/// - [post_code]: Post-PE JIT exit code.
+/// - [aot_code]: AOT ELF exit code.
+/// - [strip_aot]: Whether AOT binary was stripped.
+///
+/// ## Returns
+/// `#ok(CliOracleReport)` or `#err(DriverError)`.
+assert_cli_four_way_parity(
+  rep: CliOracleReport,
+  k_code: int,
+  pre_code: int,
+  post_code: int,
+  aot_code: int,
+  strip_aot: bool,
+) -> #ok(CliOracleReport) | #err(DriverError) {
+  match check_standalone_aot_size(strip_aot, rep.aot_size_bytes) {
+    #err(e) -> #err(e),
+    #ok -> match assert_parity("kernel vs Pre-PE JIT stdout", rep.kernel_stdout, rep.jit_pre_pe_stdout) {
+      #err(e) -> #err(e),
+      #ok -> match assert_parity(
+        "Pre-PE vs Post-PE JIT stdout",
+        rep.jit_pre_pe_stdout,
+        rep.jit_post_pe_stdout,
+      ) {
+        #err(e) -> #err(e),
+        #ok -> match assert_parity("Post-PE JIT vs AOT stdout", rep.jit_post_pe_stdout, rep.aot_stdout) {
+          #err(e) -> #err(e),
+          #ok -> match assert_parity(
+            "kernel vs Pre-PE JIT stderr",
+            rep.kernel_stderr,
+            rep.jit_pre_pe_stderr,
+          ) {
+            #err(e) -> #err(e),
+            #ok -> match assert_parity(
+              "Pre-PE vs Post-PE JIT stderr",
+              rep.jit_pre_pe_stderr,
+              rep.jit_post_pe_stderr,
+            ) {
+              #err(e) -> #err(e),
+              #ok -> match assert_parity(
+                "Post-PE JIT vs AOT stderr",
+                rep.jit_post_pe_stderr,
+                rep.aot_stderr,
+              ) {
+                #err(e) -> #err(e),
+                #ok -> {
+                  c0 = int_to_str(bitAnd(k_code, 255));
+                  c1 = int_to_str(bitAnd(pre_code, 255));
+                  c2 = int_to_str(bitAnd(post_code, 255));
+                  c3 = int_to_str(bitAnd(aot_code, 255));
+                  match assert_parity("kernel vs Pre-PE JIT exit_code", c0, c1) {
+                    #err(e) -> #err(e),
+                    #ok -> match assert_parity("Pre-PE vs Post-PE JIT exit_code", c1, c2) {
+                      #err(e) -> #err(e),
+                      #ok -> match assert_parity("Post-PE JIT vs AOT exit_code", c2, c3) {
+                        #err(e) -> #err(e),
+                        #ok -> #ok(rep with { exit_code = bitAnd(aot_code, 255) }),
+                      },
+                    },
+                  }
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}

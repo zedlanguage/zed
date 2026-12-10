@@ -1,0 +1,368 @@
+//! Strictly iterative Dinic `s-t` max-flow / min-cut engine using flat forward-star arrays.
+//!
+//! Mirrors: crates/zed-opt/src/rpc_cut/solver.rs (`DinicNet`) in pure `SyntaxMode::DotAssign` Zed with zero
+//! native recursion and Perceus `RC=1` linear in-place capacity updates.
+//!
+//! ## Invariants
+//! - Forward and reverse edges occupy adjacent slots `2k` and `2k + 1`, so the reverse of edge `ei` is always
+//!   `bitXor(ei, 1)`.
+//! - [dinic_reachable_from] returns the unique minimal minimum-cut source partition `S*` independent of
+//!   augmenting-path discovery order (Picard-Queyranne lattice theorem).
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import num.int.{I64_MAX};
+
+import opt.rpc_cut.model.{sat_add_u64};
+
+import zir.arr.{get_bool, get_int};
+
+/// Sentinel capacity strictly above any valid finite cut sum (`max_rpc_edges * max_wire_cost`).
+///
+/// ## Returns
+/// `1 << 54` (`18014398509481984`).
+dinic_inf_cap() -> int = 18014398509481984;
+
+/// Flat forward-star residual flow network for strictly iterative Dinic max-flow.
+///
+/// ## Fields
+/// - [num_verts]: Total vertex count (`0..<num_verts`).
+/// - [head]: First outgoing edge index per vertex (`-1` if none).
+/// - [edge_to]: Destination vertex per directed residual half-edge.
+/// - [edge_cap]: Residual capacity per half-edge.
+/// - [edge_next]: Next outgoing half-edge index in adjacency chain (`-1` terminates).
+/// - [level]: BFS level graph distance per vertex (`-1` = unreachable).
+/// - [cur_arc]: Current-arc pointer per vertex for dead-end pruning during blocking flow.
+struct DinicNet {
+  num_verts: int,
+  head: [int],
+  edge_to: [int],
+  edge_cap: [int],
+  edge_next: [int],
+  level: [int],
+  cur_arc: [int],
+}
+
+/// Result of running [dinic_bfs_levels] on a [DinicNet].
+///
+/// ## Fields
+/// - [net]: Updated [DinicNet] with populated `level` array.
+/// - [reached]: `true` iff `sink` is reachable from `src` in the residual graph.
+struct BfsLevelOut { net: DinicNet, reached: bool }
+
+/// Result of augmenting one `src -> sink` path in the level graph.
+///
+/// ## Fields
+/// - [net]: Updated [DinicNet] with adjusted forward and reverse residual capacities.
+/// - [bottleneck]: Flow pushed along the path.
+/// - [first_sat]: Path edge index of the first saturated edge.
+struct AugmentOut { net: DinicNet, bottleneck: int, first_sat: int }
+
+/// Result of one blocking-flow or full max-flow phase.
+///
+/// ## Fields
+/// - [net]: Updated [DinicNet] residual network.
+/// - [flow]: Total flow pushed.
+struct FlowOut { net: DinicNet, flow: int }
+
+/// Constructs an empty [DinicNet] with [num_verts] vertices and zero edges.
+///
+/// ## Params
+/// - [num_verts]: Total vertex count.
+///
+/// ## Returns
+/// Initialized [DinicNet].
+dinic_new(num_verts: int) -> DinicNet = DinicNet(
+  num_verts:,
+  head: fill_ints(num_verts, -1),
+  edge_to: [],
+  edge_cap: [],
+  edge_next: [],
+  level: fill_ints(num_verts, -1),
+  cur_arc: fill_ints(num_verts, -1),
+);
+
+/// Adds one residual half-edge pair `(u -> v, fwd_cap)` and `(v -> u, rev_cap)`.
+///
+/// ## Params
+/// - [net]: Target [DinicNet].
+/// - [u]: Source vertex.
+/// - [v]: Destination vertex.
+/// - [fwd_cap]: Forward capacity `u -> v`.
+/// - [rev_cap]: Reverse capacity `v -> u`.
+///
+/// ## Returns
+/// Updated [DinicNet] with paired indices `(eid, eid + 1)`.
+local dinic_add_pair(net: DinicNet, u: int, v: int, fwd_cap: int, rev_cap: int) -> DinicNet {
+  e_fwd = net.edge_to.len;
+  e_rev = e_fwd + 1;
+  h_u = get_int(net.head, u, -1);
+  h_v = get_int(net.head, v, -1);
+  h1 = set_int(net.head, u, e_fwd);
+  h2 = set_int(h1, v, e_rev);
+  net with {
+    head = h2,
+    edge_to = net.edge_to.push(v).push(u),
+    edge_cap = net.edge_cap.push(fwd_cap).push(rev_cap),
+    edge_next = net.edge_next.push(h_u).push(h_v),
+  }
+}
+
+/// Adds a directed edge `u -> v` of capacity [cap] (reverse residual capacity `0`).
+///
+/// ## Params
+/// - [net]: Target [DinicNet].
+/// - [u]: Source vertex.
+/// - [v]: Destination vertex.
+/// - [cap]: Non-negative forward capacity.
+///
+/// ## Returns
+/// Updated [DinicNet].
+dinic_add_directed(net: DinicNet, u: int, v: int, cap: int) -> DinicNet = dinic_add_pair(net, u, v, cap, 0);
+
+/// Adds an undirected edge `u <-> v` of symmetric capacity [cap].
+///
+/// ## Params
+/// - [net]: Target [DinicNet].
+/// - [u]: First endpoint.
+/// - [v]: Second endpoint.
+/// - [cap]: Non-negative symmetric capacity.
+///
+/// ## Returns
+/// Updated [DinicNet].
+dinic_add_undirected(net: DinicNet, u: int, v: int, cap: int) -> DinicNet = dinic_add_pair(
+  net,
+  u,
+  v,
+  cap,
+  cap,
+);
+
+/// Builds the BFS shortest-path level graph from [src] to [sink] over positive residual edges.
+///
+/// ## Params
+/// - [net]: Current [DinicNet].
+/// - [src]: Source vertex.
+/// - [sink]: Sink vertex.
+///
+/// ## Returns
+/// [BfsLevelOut] indicating whether [sink] is reachable.
+local dinic_bfs_levels(net: DinicNet, src: int, sink: int) -> BfsLevelOut {
+  lvl0 = set_int(fill_ints(net.num_verts, -1), src, 0);
+  res = loop {
+    initial .lvl = lvl0;
+    initial queue = [src];
+    initial qhead = 0;
+    while qhead < queue.len;
+    u = get_int(queue, qhead, 0);
+    next_lvl = get_int(lvl, u, 0) + 1;
+    step = loop {
+      initial ei = get_int(net.head, u, -1);
+      initial .l = lvl;
+      initial .q = queue;
+      while ei >= 0;
+      to = get_int(net.edge_to, ei, 0);
+      if get_int(net.edge_cap, ei, 0) > 0 && get_int(l, to, -1) < 0 {
+        l' = set_int(l, to, next_lvl);
+        q' = q.push(to);
+      };
+      ei' = get_int(net.edge_next, ei, -1);
+    };
+    lvl' = step.l;
+    queue' = step.q;
+    qhead' = qhead + 1;
+  };
+  BfsLevelOut(net: net with { level = res.lvl }, reached: get_int(res.lvl, sink, -1) >= 0)
+}
+
+/// Augments flow along the active edge path [path_edges] and returns bottleneck plus first saturated index.
+///
+/// ## Params
+/// - [net]: Current [DinicNet].
+/// - [path_edges]: Sequence of half-edge indices from `src` to `sink`.
+///
+/// ## Returns
+/// [AugmentOut] with updated residual capacities, pushed bottleneck, and truncation depth.
+local dinic_augment_path(net: DinicNet, path_edges: [int]) -> AugmentOut {
+  // Pass 1: find minimum residual capacity along the path.
+  bn = loop i {
+    initial .m = I64_MAX;
+    while i < path_edges.len;
+    ei = get_int(path_edges, i, 0);
+    m' = min(m, get_int(net.edge_cap, ei, 0));
+  }.m;
+  // Pass 2: subtract bottleneck on forward half-edges, add on reverse half-edges `ei ^ 1`.
+  upd = loop i {
+    initial .caps = net.edge_cap;
+    initial .first_sat = path_edges.len;
+    while i < path_edges.len;
+    ei = get_int(path_edges, i, 0);
+    rev = bitXor(ei, 1);
+    nf = get_int(caps, ei, 0) - bn;
+    nr = get_int(caps, rev, 0) + bn;
+    caps' = set_int(set_int(caps, ei, nf), rev, nr);
+    if nf == 0 && first_sat == path_edges.len {
+      first_sat' = i;
+    };
+  };
+  AugmentOut(net: net with { edge_cap = upd.caps }, bottleneck: bn, first_sat: upd.first_sat)
+}
+
+/// Truncates integer array [xs] to its first [new_len] elements.
+///
+/// ## Params
+/// - [xs]: Source array.
+/// - [new_len]: Target prefix length.
+///
+/// ## Returns
+/// Prefix slice `xs[0..new_len]`.
+local truncate_ints(xs: [int], new_len: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < new_len && i < xs.len;
+  out' = out.push(get_int(xs, i, 0));
+}.out;
+
+/// Pops the top element of integer stack [xs], returning remaining stack.
+///
+/// ## Params
+/// - [xs]: Stack array.
+///
+/// ## Returns
+/// Array with last element removed (or empty if empty).
+local pop_rest(xs: [int]) -> [int] {
+  empty_xs: [int] = [];
+  (rest, _) = xs.pop() else #empty -> (empty_xs, 0);
+  rest
+}
+
+/// Strictly iterative Dinic blocking flow using explicit path stacks and `cur_arc` dead-end pruning.
+///
+/// ## Params
+/// - [net]: [DinicNet] with freshly computed `level` array.
+/// - [src]: Source vertex.
+/// - [sink]: Sink vertex.
+///
+/// ## Returns
+/// [FlowOut] carrying the updated residual network and total blocking flow pushed.
+local dinic_blocking_flow(net: DinicNet, src: int, sink: int) -> FlowOut {
+  net0 = net with { cur_arc = net.head };
+  run = loop {
+    initial .cur_net = net0;
+    initial path_nodes = [src];
+    initial path_edges: [int] = [];
+    initial .pushed = 0;
+    while path_nodes.len > 0;
+    u = get_int(path_nodes, path_nodes.len - 1, src);
+    if u == sink {
+      aug = dinic_augment_path(cur_net, path_edges);
+      cur_net' = aug.net;
+      pushed' = sat_add_u64(pushed, aug.bottleneck);
+      path_edges' = truncate_ints(path_edges, aug.first_sat);
+      path_nodes' = truncate_ints(path_nodes, aug.first_sat + 1);
+    } else {
+      // Advance u's current-arc pointer until an admissible level-graph edge is found.
+      lvl_u = get_int(cur_net.level, u, -1);
+      scan = loop {
+        initial .ei = get_int(cur_net.cur_arc, u, -1);
+        initial .found = false;
+        while ei >= 0 && !found;
+        to = get_int(cur_net.edge_to, ei, 0);
+        if get_int(cur_net.edge_cap, ei, 0) > 0 && get_int(cur_net.level, to, -1) == lvl_u + 1 {
+          found' = true;
+        } else {
+          ei' = get_int(cur_net.edge_next, ei, -1);
+        };
+      };
+      ca1 = set_int(cur_net.cur_arc, u, scan.ei);
+      if scan.found {
+        to = get_int(cur_net.edge_to, scan.ei, 0);
+        cur_net' = cur_net with { cur_arc = ca1 };
+        path_edges' = path_edges.push(scan.ei);
+        path_nodes' = path_nodes.push(to);
+      } else {
+        // Dead end: mark u unreachable in current level graph and backtrack one edge.
+        lvl1 = set_int(cur_net.level, u, -1);
+        pn1 = pop_rest(path_nodes);
+        pe1 = pop_rest(path_edges);
+        ca2 = if path_edges.len > 0 && pn1.len > 0 {
+          parent = get_int(pn1, pn1.len - 1, 0);
+          p_arc = get_int(ca1, parent, -1);
+          next_p_arc = if p_arc >= 0 then get_int(cur_net.edge_next, p_arc, -1) else -1;
+          set_int(ca1, parent, next_p_arc)
+        } else { ca1 };
+        cur_net' = cur_net with { cur_arc = ca2, level = lvl1 };
+        path_nodes' = pn1;
+        path_edges' = pe1;
+      };
+    };
+  };
+  FlowOut(net: run.cur_net, flow: run.pushed)
+}
+
+/// Computes exact maximum `src -> sink` flow over [net] via iterative Dinic phases.
+///
+/// ## Params
+/// - [net]: Initialized [DinicNet].
+/// - [src]: Source vertex.
+/// - [sink]: Sink vertex.
+///
+/// ## Returns
+/// [FlowOut] carrying the final residual network and total max-flow value.
+dinic_max_flow(net: DinicNet, src: int, sink: int) -> FlowOut {
+  res = loop {
+    initial .cur_net = net;
+    initial .total = 0;
+    initial done = false;
+    while !done;
+    bfs = dinic_bfs_levels(cur_net, src, sink);
+    if !bfs.reached {
+      cur_net' = bfs.net;
+      done' = true;
+    } else {
+      bf = dinic_blocking_flow(bfs.net, src, sink);
+      cur_net' = bf.net;
+      total' = sat_add_u64(total, bf.flow);
+    };
+  };
+  FlowOut(net: res.cur_net, flow: res.total)
+}
+
+/// Computes vertices in `0..<limit` reachable from [src] via strictly positive residual edges.
+///
+/// ## Params
+/// - [net]: Residual [DinicNet] after [dinic_max_flow].
+/// - [src]: Source vertex.
+/// - [limit]: Prefix length of vertices to return (`<= num_verts`).
+///
+/// ## Returns
+/// Boolean array of length [limit] where `true` marks the Client (`S`) min-cut side.
+dinic_reachable_from(net: DinicNet, src: int, limit: int) -> [bool] {
+  seen0 = set_bool(fill_bools(net.num_verts, false), src, true);
+  seen = loop {
+    initial .s = seen0;
+    initial queue = [src];
+    initial qhead = 0;
+    while qhead < queue.len;
+    u = get_int(queue, qhead, 0);
+    step = loop {
+      initial ei = get_int(net.head, u, -1);
+      initial .sv = s;
+      initial .q = queue;
+      while ei >= 0;
+      to = get_int(net.edge_to, ei, 0);
+      if get_int(net.edge_cap, ei, 0) > 0 && !get_bool(sv, to, false) {
+        sv' = set_bool(sv, to, true);
+        q' = q.push(to);
+      };
+      ei' = get_int(net.edge_next, ei, -1);
+    };
+    s' = step.sv;
+    queue' = step.q;
+    qhead' = qhead + 1;
+  }.s;
+  loop i {
+    initial .out: [bool] = [];
+    while i < limit && i < seen.len;
+    out' = out.push(get_bool(seen, i, false));
+  }.out
+}

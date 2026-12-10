@@ -1,0 +1,46 @@
+//! Shared codegen error, optimization level, and linker selection boundary types for Shard 2.
+//!
+//! Pure boundary definitions (`PortCaps = []`) matching `crates/zed-codegen/src/lib.rs` exports.
+
+/// Optimization tier selected for native lowering.
+///
+/// ## Variants
+/// - [#fast]: Minimal optimization for fast incremental edit-compile-run turnaround.
+/// - [#speed]: Full instruction selection, GVN, LICM, and vectorization optimizations.
+type OptLevel = #fast | #speed;
+
+/// Returns the canonical name of [level].
+opt_level_as_str(level: OptLevel) -> Utf8String = match level { #fast -> "fast", #speed -> "speed" };
+
+/// Native executable linker backend selection.
+///
+/// ## Variants
+/// - [#lld]: LLVM `ld.lld` driver with `--icf=safe` and `--gc-sections`.
+/// - [#systemDriver]: System `cc` driver fallback with `--gc-sections`.
+type LinkerKind = #lld | #systemDriver;
+
+/// Returns the canonical name of [kind].
+linker_kind_as_str(kind: LinkerKind) -> Utf8String = match kind {
+  #lld -> "lld",
+  #systemDriver -> "system-driver",
+};
+
+/// Shared codegen boundary error union mirroring `zed_codegen::CodegenError`.
+///
+/// ## Variants
+/// - [#zir]: Underlying ZIR structural/validation error text.
+/// - [#rc]: Underlying Perceus RC verification error text.
+/// - [#missingEntry]: Module lacks an entry function for executable emission.
+/// - [#unencodableCaps]: Port capability grant table cannot be encoded losslessly.
+/// - [#backend]: Backend lowering or ELF inspection failure message.
+/// - [#runtime]: Runtime execution or heap release error message.
+/// - [#link]: Linker driver invocation failure message.
+/// - [#io]: Filesystem or artifact I/O error message.
+type CodegenError = #zir(Utf8String)
+  | #rc(Utf8String)
+  | #missingEntry
+  | #unencodableCaps
+  | #backend(Utf8String)
+  | #runtime(Utf8String)
+  | #link(Utf8String)
+  | #io(Utf8String);

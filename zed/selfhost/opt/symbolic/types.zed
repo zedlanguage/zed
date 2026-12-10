@@ -1,0 +1,458 @@
+//! Core symbolic algebra types, carrier tags, rewrite rules, traces, and refusals.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic.rs (`R6-02b/sym-expr`,
+//! `design/04-type-system-and-verification/05-numerics-and-approx.md §9.1–§9.2`) in pure
+//! `SyntaxMode::DotAssign` Zed with exact discriminant parity and complete implementation.
+//!
+//! Invariants: carrier tags, rule tags and refusal tags have the fixed values of the Rust enum discriminants,
+//! so digests and traces agree between Rust and Zed; `sem_join` returns `FloatRealLaws` when either input is
+//! `FloatRealLaws`; a refusal with tag `0` means success. Complexity: $O(1)$ for every constructor and query.
+
+import hash.digest.{Digest, digest_zero};
+
+import num.int.{DEFAULT_POW_MAX_BITS};
+
+import zir.facts.{ZirType};
+
+// --- Constants & Scalar Carriers (`SymCarrier`) ---
+
+/// Default bit-width cap for exact constant integer and rational exponentiation (`1048576`).
+max_exact_pow_bits() -> int = DEFAULT_POW_MAX_BITS;
+
+/// Scalar carrier tag for exact arbitrary-precision integers (`SymCarrier::Int`).
+carrier_int() -> int = 0;
+
+/// Scalar carrier tag for exact canonical rationals (`SymCarrier::Rat`).
+carrier_rat() -> int = 1;
+
+/// Scalar carrier tag for canonical IEEE 754 binary64 floats (`SymCarrier::F64`).
+carrier_f64() -> int = 2;
+
+/// Scalar carrier tag for canonical IEEE 754 binary32 floats (`SymCarrier::F32`).
+carrier_f32() -> int = 3;
+
+/// Scalar carrier tag for Booleans (`SymCarrier::Bool`).
+carrier_bool() -> int = 4;
+
+/// Returns `true` for IEEE floating-point carriers (`F64` or `F32`).
+///
+/// ## Params
+/// - [c]: scalar carrier tag (`0..=4`).
+///
+/// ## Returns
+/// `true` iff [c] is `F64` or `F32`.
+carrier_is_float(c: int) -> bool = c == 2 || c == 3;
+
+/// Returns `true` for exact numeric carriers (`Int` or `Rat`).
+///
+/// ## Params
+/// - [c]: scalar carrier tag (`0..=4`).
+///
+/// ## Returns
+/// `true` iff [c] is `Int` or `Rat`.
+carrier_is_exact_numeric(c: int) -> bool = c == 0 || c == 1;
+
+/// Returns `true` for any numeric carrier (`Int`, `Rat`, `F64`, or `F32`).
+///
+/// ## Params
+/// - [c]: scalar carrier tag (`0..=4`).
+///
+/// ## Returns
+/// `true` iff [c] is not `Bool`.
+carrier_is_numeric(c: int) -> bool = c != 4;
+
+/// Returns the canonical BLAKE3 byte tag of carrier [c] (`0..=4`).
+///
+/// ## Params
+/// - [c]: scalar carrier tag.
+///
+/// ## Returns
+/// Byte discriminant matching Rust `SymCarrier::tag()`.
+carrier_tag(c: int) -> int = c;
+
+/// Converts scalar carrier [c] into its corresponding live `ZirType`.
+///
+/// ## Params
+/// - [c]: scalar carrier tag (`0..=4`).
+///
+/// ## Returns
+/// Corresponding scalar `ZirType` (`#int`, `#rat`, `#f64`, `#f32`, or `#bool`).
+carrier_to_zir_type(c: int) -> ZirType = match c { 0 -> #int, 1 -> #rat, 2 -> #f64, 3 -> #f32, _ -> #bool };
+
+/// Extracts a scalar carrier tag from a live `ZirType`, returning `-1` for non-scalar types.
+///
+/// ## Params
+/// - [ty]: live `ZirType` value.
+///
+/// ## Returns
+/// Scalar carrier tag (`0..=4`) or `-1` when non-scalar.
+carrier_from_zir_type(ty: ZirType) -> int = match ty {
+  #int -> 0,
+  #rat -> 1,
+  #f64 -> 2,
+  #f32 -> 3,
+  #bool -> 4,
+  _ -> -1,
+};
+
+// --- Algebra Laws, Semantic Change & Work Budget ---
+
+/// Normative default floating-point law set: strict IEEE 754 (`AlgebraLaws::StrictIeee`).
+laws_strict_ieee() -> int = 0;
+
+/// Explicit opt-in real-algebra law set for floats (`AlgebraLaws::Reals`).
+laws_reals() -> int = 1;
+
+/// Exact / bit-identical semantic preservation (`SemanticChange::Exact`).
+sem_exact() -> int = 0;
+
+/// Opt-in real-algebra rewrite applied to float expressions (`SemanticChange::FloatRealLaws`).
+sem_float_real_laws() -> int = 1;
+
+/// Joins two semantic-change classifications (`FloatRealLaws` dominates `Exact`).
+///
+/// ## Params
+/// - [a]: first semantic-change tag.
+/// - [b]: second semantic-change tag.
+///
+/// ## Returns
+/// `0` iff both [a] and [b] are exact; otherwise `1`.
+sem_join(a: int, b: int) -> int = if a == 0 && b == 0 then 0 else 1;
+
+/// Deterministic structural work and term-count budget $W$ (`§9.2`).
+///
+/// ## Fields
+/// - [limit]: maximum permitted term, clause, or node count.
+struct WorkBudget { limit: int }
+
+/// Returns the default [WorkBudget] (`4096` terms/nodes).
+work_budget_default() -> WorkBudget = WorkBudget(limit: 4096);
+
+/// Constructs a [WorkBudget] capped at [limit] terms/clauses/nodes.
+///
+/// ## Params
+/// - [limit]: deterministic work limit $W$.
+///
+/// ## Returns
+/// Configured [WorkBudget].
+work_budget_new(limit: int) -> WorkBudget = WorkBudget(limit:);
+
+/// Returns the numeric limit $W$ of [budget].
+///
+/// ## Params
+/// - [budget]: configured [WorkBudget].
+///
+/// ## Returns
+/// Integer cap `budget.limit`.
+work_budget_limit(budget: WorkBudget) -> int = budget.limit;
+
+// --- Proof-Carrying Rewrite Rules (`SymRewriteRule`) ---
+
+/// Sentinel indicating no rewrite rule fired (`None`).
+rule_none() -> int = -1;
+
+/// `SymRewriteRule::ConstantFold`.
+rule_constant_fold() -> int = 0;
+
+/// `SymRewriteRule::AlgebraicIdentity`.
+rule_algebraic_identity() -> int = 1;
+
+/// `SymRewriteRule::CommRingExpand`.
+rule_comm_ring_expand() -> int = 2;
+
+/// `SymRewriteRule::DomainNonZeroCancel`.
+rule_domain_nonzero_cancel() -> int = 3;
+
+/// `SymRewriteRule::FloatRealLaw`.
+rule_float_real_law() -> int = 4;
+
+/// `SymRewriteRule::DerivConst`.
+rule_deriv_const() -> int = 5;
+
+/// `SymRewriteRule::DerivVar`.
+rule_deriv_var() -> int = 6;
+
+/// `SymRewriteRule::DerivNeg`.
+rule_deriv_neg() -> int = 7;
+
+/// `SymRewriteRule::DerivSum`.
+rule_deriv_sum() -> int = 8;
+
+/// `SymRewriteRule::DerivDiff`.
+rule_deriv_diff() -> int = 9;
+
+/// `SymRewriteRule::DerivProduct`.
+rule_deriv_product() -> int = 10;
+
+/// `SymRewriteRule::DerivQuotient`.
+rule_deriv_quotient() -> int = 11;
+
+/// `SymRewriteRule::DerivPower`.
+rule_deriv_power() -> int = 12;
+
+/// `SymRewriteRule::DerivExp`.
+rule_deriv_exp() -> int = 13;
+
+/// `SymRewriteRule::DerivLog`.
+rule_deriv_log() -> int = 14;
+
+/// `SymRewriteRule::DerivSin`.
+rule_deriv_sin() -> int = 15;
+
+/// `SymRewriteRule::DerivCos`.
+rule_deriv_cos() -> int = 16;
+
+/// `SymRewriteRule::BoolDeMorgan`.
+rule_bool_de_morgan() -> int = 17;
+
+/// `SymRewriteRule::BoolDoubleNeg`.
+rule_bool_double_neg() -> int = 18;
+
+/// `SymRewriteRule::BoolIdentity`.
+rule_bool_identity() -> int = 19;
+
+/// `SymRewriteRule::BoolAnf`.
+rule_bool_anf() -> int = 20;
+
+/// `SymRewriteRule::BoolDnf`.
+rule_bool_dnf() -> int = 21;
+
+/// `SymRewriteRule::BoolCnf`.
+rule_bool_cnf() -> int = 22;
+
+/// `SymRewriteRule::BoolCollect`.
+rule_bool_collect() -> int = 23;
+
+/// One atomic proof-carrying symbolic rewrite step (`§9.1` Rule 1).
+///
+/// ## Fields
+/// - [rule]: named `SymRewriteRule` tag (`0..=23`).
+/// - [before]: alpha-invariant BLAKE3 `Digest` before this step.
+/// - [after]: alpha-invariant BLAKE3 `Digest` after this step.
+/// - [semantic_change]: semantic-change classification (`0=Exact`, `1=FloatRealLaws`).
+struct SymRewriteStep { rule: int, before: Digest, after: Digest, semantic_change: int }
+
+/// Ordered proof-carrying rewrite trace linking initial and final digests.
+///
+/// ## Fields
+/// - [initial_digest]: initial expression content address (`Digest`).
+/// - [final_digest]: final expression content address (`Digest`).
+/// - [semantic_change]: joined semantic change across all applied steps.
+/// - [steps]: ordered [SymRewriteStep] records applied during transformation.
+struct SymRewriteTrace {
+  initial_digest: Digest,
+  final_digest: Digest,
+  semantic_change: int,
+  steps: [SymRewriteStep],
+}
+
+/// Result of a proof-carrying symbolic transformation.
+///
+/// ## Fields
+/// - [expr]: transformed root `SymId` handle inside the symbolic arena.
+/// - [trace]: proof-carrying [SymRewriteTrace] and semantic-change flag.
+struct SymTransformResult { expr: int, trace: SymRewriteTrace }
+
+/// Constructs an empty default [SymRewriteTrace].
+sym_trace_empty() -> SymRewriteTrace = SymRewriteTrace(
+  initial_digest: digest_zero(),
+  final_digest: digest_zero(),
+  semantic_change: 0,
+  steps: [],
+);
+
+/// Constructs an empty default [SymTransformResult].
+sym_transform_result_empty() -> SymTransformResult = SymTransformResult(expr: 0, trace: sym_trace_empty());
+
+// --- Deterministic Structural Refusals (`SymRefusal`) ---
+
+/// No refusal (`Ok`).
+refusal_none() -> int = 0;
+
+/// `SymRefusal::BudgetExceeded`.
+refusal_budget_exceeded() -> int = 1;
+
+/// `SymRefusal::FloatRealLawsRequired`.
+refusal_float_real_laws_required() -> int = 2;
+
+/// `SymRefusal::CarrierMismatch`.
+refusal_carrier_mismatch() -> int = 3;
+
+/// `SymRefusal::NonPolynomialExpr`.
+refusal_non_polynomial_expr() -> int = 4;
+
+/// `SymRefusal::MayFailOperand`.
+refusal_may_fail_operand() -> int = 5;
+
+/// `SymRefusal::DivisionByZero`.
+refusal_division_by_zero() -> int = 6;
+
+/// `SymRefusal::NumericOverflow`.
+refusal_numeric_overflow() -> int = 7;
+
+/// `SymRefusal::InvalidSymId`.
+refusal_invalid_sym_id() -> int = 8;
+
+/// `SymRefusal::UnsupportedZirNode`.
+refusal_unsupported_zir_node() -> int = 9;
+
+/// `SymRefusal::UnsupportedZirRegion`.
+refusal_unsupported_zir_region() -> int = 10;
+
+/// `SymRefusal::InvalidZir`.
+refusal_invalid_zir() -> int = 11;
+
+/// Deterministic structural refusal or error produced by symbolic operations.
+///
+/// Tag encoding: `0=Ok`, `1=BudgetExceeded`, `2=FloatRealLawsRequired`, `3=CarrierMismatch`,
+/// `4=NonPolynomialExpr`, `5=MayFailOperand`, `6=DivisionByZero`, `7=NumericOverflow`, `8=InvalidSymId`,
+/// `9=UnsupportedZirNode`, `10=UnsupportedZirRegion`, `11=InvalidZir`.
+///
+/// ## Fields
+/// - [tag]: refusal discriminant (`0..=11`).
+/// - [op]: operation name for `BudgetExceeded`, `FloatRealLawsRequired`, or `MayFailOperand`.
+/// - [reason]: human-readable detail for `UnsupportedZirNode`, `UnsupportedZirRegion`, `InvalidZir`.
+/// - [a]: primary integer payload (`predicted`, `expected`, `sym_id`, `max_bits`, `node`, `region`).
+/// - [b]: secondary integer payload (`limit` or `found`).
+struct SymRefusal { tag: int, op: Utf8String, reason: Utf8String, a: int, b: int }
+
+/// Returns the `Ok` sentinel [SymRefusal] (`tag == 0`).
+refusal_ok() -> SymRefusal = SymRefusal(tag: 0, op: "", reason: "", a: 0, b: 0);
+
+/// Returns `true` iff [r] represents a refusal (`r.tag != 0`).
+///
+/// ## Params
+/// - [r]: [SymRefusal] record to inspect.
+///
+/// ## Returns
+/// `r.tag != 0`.
+refusal_is_err(r: SymRefusal) -> bool = r.tag != 0;
+
+/// Constructs `SymRefusal::BudgetExceeded`.
+///
+/// ## Params
+/// - [op]: refused operation name.
+/// - [predicted]: deterministic predicted output size.
+/// - [limit]: configured [WorkBudget] limit.
+///
+/// ## Returns
+/// Populated [SymRefusal].
+ref_budget_exceeded(op: Utf8String, predicted: int, limit: int) -> SymRefusal = SymRefusal(
+  tag: 1,
+  op:,
+  reason: "",
+  a: predicted,
+  b: limit,
+);
+
+/// Constructs `SymRefusal::FloatRealLawsRequired`.
+///
+/// ## Params
+/// - [op]: operation name requiring `#reals`.
+///
+/// ## Returns
+/// Populated [SymRefusal].
+ref_float_real_laws_required(op: Utf8String) -> SymRefusal = SymRefusal(tag: 2, op:, reason: "", a: 0, b: 0);
+
+/// Constructs `SymRefusal::CarrierMismatch`.
+///
+/// ## Params
+/// - [expected]: expected scalar carrier tag.
+/// - [found]: actual scalar carrier tag encountered.
+///
+/// ## Returns
+/// Populated [SymRefusal].
+ref_carrier_mismatch(expected: int, found: int) -> SymRefusal = SymRefusal(
+  tag: 3,
+  op: "",
+  reason: "",
+  a: expected,
+  b: found,
+);
+
+/// Constructs `SymRefusal::NonPolynomialExpr`.
+///
+/// ## Params
+/// - [id]: offending `SymId`.
+///
+/// ## Returns
+/// Populated [SymRefusal].
+ref_non_polynomial_expr(id: int) -> SymRefusal = SymRefusal(tag: 4, op: "", reason: "", a: id, b: 0);
+
+/// Constructs `SymRefusal::MayFailOperand`.
+///
+/// ## Params
+/// - [op]: refused Boolean normalization pass name.
+/// - [id]: potentially failing expression `SymId`.
+///
+/// ## Returns
+/// Populated [SymRefusal].
+ref_may_fail_operand(op: Utf8String, id: int) -> SymRefusal = SymRefusal(
+  tag: 5,
+  op:,
+  reason: "",
+  a: id,
+  b: 0,
+);
+
+/// Constructs `SymRefusal::DivisionByZero`.
+ref_division_by_zero() -> SymRefusal = SymRefusal(tag: 6, op: "", reason: "", a: 0, b: 0);
+
+/// Constructs `SymRefusal::NumericOverflow`.
+///
+/// ## Params
+/// - [max_bits]: configured bit-width ceiling.
+///
+/// ## Returns
+/// Populated [SymRefusal].
+ref_numeric_overflow(max_bits: int) -> SymRefusal = SymRefusal(tag: 7, op: "", reason: "", a: max_bits, b: 0);
+
+/// Constructs `SymRefusal::InvalidSymId`.
+///
+/// ## Params
+/// - [id]: out-of-bounds `SymId`.
+///
+/// ## Returns
+/// Populated [SymRefusal].
+ref_invalid_sym_id(id: int) -> SymRefusal = SymRefusal(tag: 8, op: "", reason: "", a: id, b: 0);
+
+/// Constructs `SymRefusal::UnsupportedZirNode`.
+///
+/// ## Params
+/// - [node]: offending `NodeId` (or `4294967295` when lowering from symbolic).
+/// - [reason]: human-readable refusal reason.
+///
+/// ## Returns
+/// Populated [SymRefusal].
+ref_unsupported_zir_node(node: int, reason: Utf8String) -> SymRefusal = SymRefusal(
+  tag: 9,
+  op: "",
+  reason:,
+  a: node,
+  b: 0,
+);
+
+/// Constructs `SymRefusal::UnsupportedZirRegion`.
+///
+/// ## Params
+/// - [region]: offending `RegionId`.
+/// - [reason]: human-readable refusal reason.
+///
+/// ## Returns
+/// Populated [SymRefusal].
+ref_unsupported_zir_region(region: int, reason: Utf8String) -> SymRefusal = SymRefusal(
+  tag: 10,
+  op: "",
+  reason:,
+  a: region,
+  b: 0,
+);
+
+/// Constructs `SymRefusal::InvalidZir`.
+///
+/// ## Params
+/// - [reason]: ZIR validation or builder failure detail.
+///
+/// ## Returns
+/// Populated [SymRefusal].
+ref_invalid_zir(reason: Utf8String) -> SymRefusal = SymRefusal(tag: 11, op: "", reason:, a: 0, b: 0);

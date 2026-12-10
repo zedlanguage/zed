@@ -1,0 +1,461 @@
+//! Version-matched embedded agent skills (`zedc skills`) and executable doc-fence extraction.
+//!
+//! Mirrors: crates/zed-driver/src/skills.rs (`R3-02h/diag-cli-agent`) in pure `DotAssign` Zed.
+
+import driver.s2_core.json.{
+  json_begin_field_arr,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_int,
+  json_field_opt_str,
+  json_field_str,
+  json_finish,
+  json_str_val,
+  json_writer_new,
+};
+
+import driver.s2_core.text.{str_contains_substr, str_strip_trailing_cr, str_to_ascii_lower, str_trim_end_nl};
+
+import driver.s2_core.types.{DriverError};
+
+import resolve.deps.text.{
+  int_to_str,
+  is_ascii_alnum,
+  str_byte,
+  str_join,
+  str_slice_bytes,
+  str_split_byte,
+  str_strip_prefix,
+  str_trim,
+};
+
+import zir.arr.{get_str};
+
+/// Active compiler ring served by embedded skills (`"R3"`).
+active_ring() -> Utf8String = "R3";
+
+/// Static metadata and Markdown payload for one embedded skill topic (`SkillTopic`).
+struct SkillTopic { id: Utf8String, title: Utf8String, summary: Utf8String, content: Utf8String }
+
+/// Result of `zedc skills get <topic> [--section <prefix>]` (`SkillSlice`).
+struct SkillSlice {
+  topic: Utf8String,
+  title: Utf8String,
+  section: Utf8String | #none,
+  content: Utf8String,
+  sections: [Utf8String],
+}
+
+/// Execution mode for a fenced ```` ```zed ```` documentation block (`DocFenceMode`).
+type DocFenceMode = #dfCheck | #dfNoRun | #dfExpectFail | #dfPseudo;
+
+/// Single extracted ```` ```zed ```` code fence from an embedded skill document (`DocFence`).
+struct DocFence { topic: Utf8String, index: int, line: int, mode: DocFenceMode, source: Utf8String }
+
+/// Deterministic token-budget estimate `ceil(bytes / 4)` (`SkillTopic::approx_tokens`).
+approx_tokens(byte_len: int) -> int = (byte_len + 3) div 4;
+
+/// Authoritative ordered table of embedded agent skill topics (`EMBEDDED_SKILLS`).
+embedded_skills() -> [SkillTopic] = [
+  SkillTopic(
+    id: "core",
+    title: "Core Language",
+    summary: "Functions, local helpers, control flow, Euclidean div/mod, and inline test tables",
+    content: "## Functions\n```zed\nadd(a: int, b: int) -> int = a + b;\n```\n",
+  ),
+  SkillTopic(
+    id: "types",
+    title: "Types, Structs, and Failure Atoms",
+    summary: "Set-theoretic unions, failure atoms, structs with updates, and domain narrowing",
+    content: "## Failure Atoms\n```zed\n"
+      ++ "safe_div(a: int, b: int) -> int = a div b else #divByZero -> 0;\n```\n",
+  ),
+  SkillTopic(
+    id: "collections",
+    title: "Persistent Collections",
+    summary: "Vec(T), Map, Set, and Ranges with explicit bounds/lookup atom handling",
+    content: "## Arrays\n```zed\nfirst_or(xs: [int], d: int) -> int = xs[0] else #outOfBounds -> d;\n```\n",
+  ),
+  SkillTopic(
+    id: "diagnostics",
+    title: "Diagnostics and RepairSafety",
+    summary: "4-part diagnostic contract, 7 RepairSafety tiers, and failure-atom fixes",
+    content: "## Contract\nDiagnostics emit code, primary label, derivation, and verified repairs.\n",
+  ),
+  SkillTopic(
+    id: "cli",
+    title: "Agent CLI Workflow",
+    summary: "Plain-text-first and --json workflow across dev, view, query, edit, mem, size, targets",
+    content: "## Workflow\nUse `zedc dev --json` and `zedc check --fix-plan`.\n",
+  ),
+  SkillTopic(
+    id: "prelude",
+    title: "Embedded Standard Prelude",
+    summary: "Demand-linked core and math prelude types, structs, and functions",
+    content: "## Prelude\nDemand-linked `zed/prelude/*.zed` exports.\n",
+  ),
+];
+
+/// Splits [text] into lines (stripping trailing `\r` and omitting trailing empty line after `\n`).
+local md_lines(text: Utf8String) -> [Utf8String] {
+  if text.byte_len == 0 { [] } else {
+    raw = str_split_byte(text, 10);
+    lim = if str_byte(text, text.byte_len - 1) == 10 then raw.len - 1 else raw.len;
+    loop i {
+      initial .out: [Utf8String] = [];
+      while i < lim;
+      out' = out.push(str_strip_trailing_cr(get_str(raw, i, "")));
+    }.out
+  }
+}
+
+/// Lists all `##` / `###` section headings inside [markdown] in source order (`SkillTopic::sections`).
+///
+/// ## Params
+/// - [markdown]: Markdown content.
+///
+/// ## Returns
+/// Ordered heading strings.
+skill_topic_sections(markdown: Utf8String) -> [Utf8String] {
+  lines = md_lines(markdown);
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < lines.len;
+    line = get_str(lines, i, "");
+    out' = match str_strip_prefix(line, "## ") {
+      #none -> match str_strip_prefix(line, "### ") { #none -> out, h -> out.push(str_trim(h)) },
+      h -> out.push(str_trim(h)),
+    };
+  }.out
+}
+
+/// Looks up an embedded skill topic by exact ASCII case-insensitive slug (`find_skill_topic`).
+///
+/// ## Params
+/// - [topic]: Topic slug.
+///
+/// ## Returns
+/// Matching [SkillTopic] or `#none`.
+find_skill_topic(topic: Utf8String) -> SkillTopic | #none {
+  needle = str_to_ascii_lower(topic);
+  skills = embedded_skills();
+  loop i {
+    initial .hit: SkillTopic | #none = #none;
+    while i < skills.len && match hit { #none -> true, _ -> false };
+    hit' = match skills[i] {
+      #outOfBounds -> hit,
+      item -> if str_to_ascii_lower(item.id) == needle then item else hit,
+    };
+  }.hit
+}
+
+/// Parses a `##`/`###`/`####` Markdown heading line into `#some((level, heading))` or `#none`.
+local parse_heading(line: Utf8String) -> #none | #some((int, Utf8String)) {
+  hashes = loop i {
+    initial .c = 0;
+    while i < line.byte_len && str_byte(line, i) == 35;
+    c' = c + 1;
+  }.c;
+  if hashes >= 2 && hashes <= 4 && str_byte(line, hashes) == 32 {
+    #some((hashes, str_trim(str_slice_bytes(line, hashes + 1, line.byte_len))))
+  } else { #none }
+}
+
+/// Checks if [heading] matches lowercased [needle] by prefix, slug prefix, or substring.
+local heading_matches(heading: Utf8String, needle_lower: Utf8String) -> bool {
+  if needle_lower.byte_len == 0 { true } else {
+    lower = str_to_ascii_lower(heading);
+    slug = loop i {
+      initial .s = "";
+      while i < lower.byte_len;
+      b = str_byte(lower, i);
+      s' = s ++ (if is_ascii_alnum(b) then str_slice_bytes(lower, i, i + 1) else "-");
+    }.s;
+    match str_strip_prefix(lower, needle_lower) {
+      #none -> match str_strip_prefix(slug, needle_lower) {
+        #none -> str_contains_substr(lower, needle_lower),
+        _ -> true,
+      },
+      _ -> true,
+    }
+  }
+}
+
+/// Extracts all Markdown sections from [markdown] whose headings match [prefix].
+///
+/// ## Params
+/// - [markdown]: Source Markdown body.
+/// - [prefix]: Case-insensitive heading prefix/substring.
+///
+/// ## Returns
+/// Extracted Markdown text (empty when no section matches).
+extract_matching_sections(markdown: Utf8String, prefix: Utf8String) -> Utf8String {
+  needle = str_to_ascii_lower(str_trim(prefix));
+  lines = md_lines(markdown);
+  loop i {
+    initial .out = "";
+    initial cap_lvl = 0;
+    initial in_fence = false;
+    while i < lines.len;
+    line = get_str(lines, i, "");
+    is_fence = match str_strip_prefix(str_trim(line), "```") { #none -> false, _ -> true };
+    next_fence = if is_fence then !in_fence else in_fence;
+    next_lvl = if !next_fence {
+      match parse_heading(line) {
+        #none -> cap_lvl,
+        #some(pair) -> {
+          (lvl, hdr) = pair;
+          base = if cap_lvl > 0 && lvl <= cap_lvl then 0 else cap_lvl;
+          if base == 0 && heading_matches(hdr, needle) then lvl else base
+        },
+      }
+    } else { cap_lvl };
+    in_fence' = next_fence;
+    cap_lvl' = next_lvl;
+    if next_lvl > 0 {
+      out' = out ++ line ++ "\n";
+    };
+  }.out
+}
+
+/// Retrieves an embedded skill topic, optionally narrowed to [section_prefix] (`get_skill_topic`).
+///
+/// ## Params
+/// - [topic]: Topic slug.
+/// - [section_prefix]: Optional section heading filter.
+///
+/// ## Returns
+/// `#ok(SkillSlice)` or `#err(DriverError)`.
+get_skill_topic(topic: Utf8String, section_prefix: #none | #some(Utf8String)) -> #ok(SkillSlice)
+  | #err(DriverError) = match find_skill_topic(topic) {
+  #none -> {
+    skills = embedded_skills();
+    ids = loop i {
+      initial .o: [Utf8String] = [];
+      while i < skills.len;
+      o' = match skills[i] { #outOfBounds -> o, s -> o.push(s.id) };
+    }.o;
+    #err(#errRuntime("unknown skill topic `" ++ topic ++ "`; available topics: " ++ str_join(ids, ", ")))
+  },
+  item -> {
+    secs = skill_topic_sections(item.content);
+    match section_prefix {
+      #none -> #ok(
+        SkillSlice(topic: item.id, title: item.title, section: #none, content: item.content, sections: secs),
+      ),
+      #some(pref) -> {
+        filtered = extract_matching_sections(item.content, pref);
+        if filtered.byte_len == 0 {
+          #err(
+            #errRuntime(
+              "no section matching `"
+                ++ pref
+                ++ "` in topic `"
+                ++ item.id
+                ++ "`; available sections: "
+                ++ str_join(secs, ", "),
+            ),
+          )
+        } else {
+          #ok(SkillSlice(topic: item.id, title: item.title, section: pref, content: filtered, sections: secs))
+        }
+      },
+    }
+  },
+};
+
+/// Renders the embedded skill catalog in plain text or deterministic JSON (`render_skills_list`).
+///
+/// ## Params
+/// - [version]: Compiler version string.
+/// - [prelude_hex]: 64-char hex prelude digest.
+/// - [json]: Emit RFC 8259 JSON when `true`.
+///
+/// ## Returns
+/// Rendered catalog string.
+render_skills_list(version: Utf8String, prelude_hex: Utf8String, json: bool) -> Utf8String {
+  skills = embedded_skills();
+  if !json {
+    short_p = str_slice_bytes(prelude_hex, 0, 12);
+    hdr = "zedc skills (version=" ++ version ++ ", ring=" ++ active_ring() ++ ", prelude=" ++ short_p ++ ")";
+    loop i {
+      initial .out = hdr;
+      while i < skills.len;
+      out' = match skills[i] {
+        #outOfBounds -> out,
+        it -> out
+          ++ "\n  "
+          ++ it.id
+          ++ " "
+          ++ int_to_str(it.content.byte_len)
+          ++ " B (~"
+          ++ int_to_str(approx_tokens(it.content.byte_len))
+          ++ " tok)  "
+          ++ it.summary,
+      };
+    }.out
+  } else {
+    w0 = json_begin_field_arr(
+      json_field_str(
+        json_field_str(
+          json_field_str(
+            json_field_str(json_begin_obj(json_writer_new()), "schema", "zedc.skills.list.v1"),
+            "version",
+            version,
+          ),
+          "ring",
+          active_ring(),
+        ),
+        "prelude_hash",
+        prelude_hex,
+      ),
+      "topics",
+    );
+    w1 = loop i {
+      initial .w = w0;
+      while i < skills.len;
+      w' = match skills[i] {
+        #outOfBounds -> w,
+        it -> {
+          secs = skill_topic_sections(it.content);
+          a = json_begin_field_arr(
+            json_field_int(
+              json_field_int(
+                json_field_str(
+                  json_field_str(json_field_str(json_begin_obj(w), "id", it.id), "title", it.title),
+                  "summary",
+                  it.summary,
+                ),
+                "bytes",
+                it.content.byte_len,
+              ),
+              "approx_tokens",
+              approx_tokens(it.content.byte_len),
+            ),
+            "sections",
+          );
+          b = loop j {
+            initial .jw = a;
+            while j < secs.len;
+            jw' = json_str_val(jw, get_str(secs, j, ""));
+          }.jw;
+          json_end_obj(json_end_arr(b))
+        },
+      };
+    }.w;
+    json_finish(json_end_obj(json_end_arr(w1)))
+  }
+}
+
+/// Renders a retrieved [SkillSlice] in plain text or deterministic JSON (`render_skill_slice`).
+///
+/// ## Params
+/// - [slice]: Retrieved [SkillSlice].
+/// - [version]: Compiler version string.
+/// - [prelude_hex]: 64-char hex prelude digest.
+/// - [json]: Emit RFC 8259 JSON when `true`.
+///
+/// ## Returns
+/// Rendered skill slice string.
+render_skill_slice(
+  slice: SkillSlice,
+  version: Utf8String,
+  prelude_hex: Utf8String,
+  json: bool,
+) -> Utf8String {
+  if !json { str_trim_end_nl(slice.content) } else {
+    w0 = json_begin_field_arr(
+      json_field_int(
+        json_field_int(
+          json_field_opt_str(
+            json_field_str(
+              json_field_str(
+                json_field_str(
+                  json_field_str(
+                    json_field_str(
+                      json_field_str(json_begin_obj(json_writer_new()), "schema", "zedc.skills.get.v1"),
+                      "version",
+                      version,
+                    ),
+                    "ring",
+                    active_ring(),
+                  ),
+                  "prelude_hash",
+                  prelude_hex,
+                ),
+                "topic",
+                slice.topic,
+              ),
+              "title",
+              slice.title,
+            ),
+            "section",
+            slice.section,
+          ),
+          "bytes",
+          slice.content.byte_len,
+        ),
+        "approx_tokens",
+        approx_tokens(slice.content.byte_len),
+      ),
+      "sections",
+    );
+    w1 = loop j {
+      initial .jw = w0;
+      while j < slice.sections.len;
+      jw' = json_str_val(jw, get_str(slice.sections, j, ""));
+    }.jw;
+    json_finish(json_end_obj(json_field_str(json_end_arr(w1), "content", slice.content)))
+  }
+}
+
+/// Extracts all ```` ```zed ```` code fences from [markdown] (`extract_doc_fences`).
+///
+/// Mirrors `crates/zed-driver/src/skills.rs::extract_doc_fences` 1-to-1.
+///
+/// ## Params
+/// - [topic]: Owning skill topic slug.
+/// - [markdown]: Markdown document body.
+///
+/// ## Returns
+/// Ordered `[DocFence]` array.
+extract_doc_fences(topic: Utf8String, markdown: Utf8String) -> [DocFence] {
+  lines = md_lines(markdown);
+  loop i {
+    initial .out: [DocFence] = [];
+    initial active = false;
+    initial start_line = 0;
+    initial mode: DocFenceMode = #dfCheck;
+    initial buf = "";
+    while i < lines.len;
+    line = get_str(lines, i, "");
+    trimmed = str_trim(line);
+    if active {
+      if trimmed == "```" {
+        out' = out.push(DocFence(topic:, index: out.len, line: start_line, mode:, source: buf));
+        active' = false;
+        buf' = "";
+      } else {
+        buf' = buf ++ line ++ "\n";
+      };
+    } else {
+      (na, nsl, nm, nb) = match str_strip_prefix(trimmed, "```zed") {
+        #none -> (active, start_line, mode, buf),
+        tag_raw -> {
+          tag = str_trim(tag_raw);
+          parsed_mode = if tag == "" { #some(#dfCheck) } else if tag == ",no-run" {
+            #some(#dfNoRun)
+          } else if tag == ",fail" { #some(#dfExpectFail) } else if tag == ",pseudo" {
+            #some(#dfPseudo)
+          } else { #none };
+          match parsed_mode { #none -> (active, start_line, mode, buf), #some(m) -> (true, i + 1, m, "") }
+        },
+      };
+      active' = na;
+      start_line' = nsl;
+      mode' = nm;
+      buf' = nb;
+    };
+  }.out
+}

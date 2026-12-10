@@ -1,0 +1,140 @@
+//! Reactive `Source -> ZIR -> Native` live patching, provenance-coned reconciliation, and 4-tier recovery.
+//!
+//! Mirrors: crates/zed-driver/src/live_patch.rs (`design/05-08`), unifying all 13 `live_patch.*` submodules.
+
+import driver.live_patch.code_table.{
+  FnPatchSpec,
+  LiveCodeTable,
+  LiveFnSlot,
+  WxCodePage,
+  code_table_live_add_fn,
+  live_code_table_new,
+};
+
+import driver.live_patch.diff.{ReactiveDiffPlan, SlotEdit, apply_reactive_specs};
+
+import driver.live_patch.digest.{
+  compute_body_alpha_hash,
+  compute_code_page_digest,
+  compute_sig_hash,
+  compute_word_digest,
+};
+
+import driver.live_patch.engine.{
+  LivePatchEngine,
+  PatchRequest,
+  engine_apply_patch_transaction,
+  engine_complete_deferred_frames,
+  engine_shutdown_and_verify_zero_leaks,
+  live_patch_engine_new,
+};
+
+import driver.live_patch.migrate.{
+  LiveRecordValue,
+  MigrateOutcome,
+  SchemaFieldSpec,
+  SchemaMigratePlan,
+  TypedFieldWord,
+};
+
+import driver.live_patch.reconcile.{
+  LiveClosure,
+  LiveValueStore,
+  MemoCell,
+  RetainedHandleEntry,
+  ValuePartition,
+  live_value_store_new,
+};
+
+import driver.live_patch.reconcile_handles.{value_store_reconcile_closures, value_store_reconcile_handles};
+
+import driver.live_patch.recovery.{RecoveryContext, recover_paused_stack};
+
+import driver.live_patch.stack_osr.{
+  ExternalWriteRecord,
+  LiveFrame,
+  LiveStackSnapshot,
+  LocalBinding,
+  OsrLocalSpec,
+  OsrTargetSpec,
+  PortReplayEntry,
+  SafepointBarrier,
+  WaveCheckpoint,
+  find_outermost_overlap,
+  live_stack_new,
+};
+
+import driver.live_patch.txn.{RecordMigrateReq, patch_undo_begin, preflight_patch};
+
+import driver.live_patch.types.{
+  ChangeCheckpoint,
+  CodeTier,
+  Epoch,
+  FieldTypeTag,
+  FnSlotId,
+  HandleId,
+  IrreversibleEffectPolicy,
+  LiveHeapState,
+  LivePatchCap,
+  LivePatchError,
+  LivePatchReport,
+  LiveWord,
+  RecoveryTier,
+  SandboxedReplayHost,
+  ValId,
+  field_type_is_subtype,
+  live_heap_new,
+  live_patch_cap_new,
+};
+
+import driver.live_patch.zir_extract.{ExtractedFnSpec, extract_validated_zir_specs};
+
+import driver.live_patch.zir_hash.{compute_local_func_alpha_hash};
+
+import driver.s2_core.types.{port_caps_deny_all};
+
+/// Runs a compact self-check exercising core `live_patch` digest, slot-table, and diff invariants.
+///
+/// ## Returns
+/// `1` when all checks pass, `0` otherwise.
+live_patch_self_check() -> int {
+  caps = port_caps_deny_all();
+  sig = compute_sig_hash("f:(int)->int", false, false, caps);
+  a1 = compute_body_alpha_hash([1, 2, 3]);
+  a2 = compute_body_alpha_hash([1, 2, 4]);
+  cap = live_patch_cap_new(caps, true);
+  spec1 = FnPatchSpec(
+    name: "f",
+    sig_hash: sig,
+    alpha_hash: a1,
+    verified_zir_digest: a1,
+    tier: #nativeCodePage,
+    required_caps: caps,
+    reads_external: false,
+    writes_external: false,
+    code_bytes: 64,
+    callees: [],
+  );
+  match code_table_live_add_fn(live_code_table_new(), cap, spec1) {
+    #err(_) -> 0,
+    #ok(p) -> {
+      (t1, s0) = p;
+      spec2 = spec1 with { alpha_hash = a2, verified_zir_digest = a2 };
+      match apply_reactive_specs(t1, cap, [SlotEdit(slot: s0, spec: spec2)], Map()) {
+        #err(_) -> 0,
+        #ok(dp) -> {
+          (_, plan) = dp;
+          cp_ok = match plan.checkpoint { #bodyOnlyCutoff -> true, _ -> false };
+          sub_ok = field_type_is_subtype(#ftNever, #ftInt) && !field_type_is_subtype(#ftInt, #ftBool);
+          w_ok = compute_word_digest(#lwInt(42)).to_hex.byte_len == 64;
+          p_ok = compute_code_page_digest(s0, 1, a1).to_hex.byte_len == 64;
+          eng_ok = live_patch_engine_new().code.next_slot_id == 0
+            && live_value_store_new().next_val_id == 0
+            && live_stack_new().frames.len == 0
+            && live_heap_new().live_objects == 0;
+          if cp_ok && sub_ok && w_ok && p_ok && eng_ok then 1 else 0
+        },
+      }
+    },
+  }
+}

@@ -1,0 +1,233 @@
+//! Cohesive orchestration helpers for stack `FrameCallable` scopes and runtime `@fuel(n)` lowering.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_lower_ext.rs
+
+import codegen.s3_core.abi.{SsaVal};
+
+import codegen.s3_core.clif_ir.{FuncValMap, IrFunc, IrModule, ir_emit_inst};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan};
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_node_ins, s3_region_at};
+
+import codegen.ssa_coll.{pack_words_to_slot_ir};
+
+import codegen.ssa_lower_frame.{
+  FrameLowerIndex,
+  FuncFrameSlots,
+  declare_fueled_rest_workers,
+  drop_frame_scope_slots,
+  emit_frame_callable_alloc,
+  frame_lower_index_build,
+  frame_lower_is_frame_callable,
+  func_frame_slots_new,
+  func_frame_slots_push_scope,
+};
+
+import codegen.ssa_lower_fuel.{ActiveFuelCtx, declare_fueled_workers};
+
+import codegen.ssa_lower_fuel.scc.{FuelLimits, FuelSccPlan, fuel_limits_new, fuel_scc_plan_build};
+
+import ds.id.{set_bool};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, ValueId};
+
+/// Combined per-module `FrameCallable` and `@fuel(n)` lowering state.
+///
+/// ## Fields
+/// - [frame_index]: Non-escaping `FrameCallable` eligibility index.
+/// - [active_frame_slots]: Active lexical stack slots in the function being lowered.
+/// - [fuel_limits]: Effective SCC-propagated fuel limits.
+/// - [fuel_scc]: Call-graph fuel SCC partition.
+/// - [fueled_workers]: Map from `FuncId` to declared `zed_fn_{fid}_fueled` handle.
+/// - [fueled_rest_workers]: Map from `FuncId` to declared `zed_fn_{fid}_rest_fueled` handle.
+/// - [active_fuel]: Optional active [ActiveFuelCtx].
+/// - [active_func_id]: Active ZIR `FuncId` (`-1` when none).
+struct LowerExtState {
+  frame_index: FrameLowerIndex,
+  active_frame_slots: FuncFrameSlots,
+  fuel_limits: FuelLimits,
+  fuel_scc: FuelSccPlan,
+  fueled_workers: Map(int, int),
+  fueled_rest_workers: Map(int, int),
+  active_fuel: #none | #some(ActiveFuelCtx),
+  active_func_id: int,
+}
+
+/// Disables `FrameCallable` for any lambda passed directly as an argument to a self-tail call.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [is_frame]: Dense `FrameCallable` flag array.
+///
+/// ## Returns
+/// Updated flag array.
+disable_self_tail_arg_lambdas(zir: ZirModule, is_frame: [bool]) -> [bool] {
+  loop fid {
+    initial .flags = is_frame;
+    while fid < zir.funcs.len;
+    reg = s3_region_at(zir, s3_func_at(zir, fid).body);
+    flags' = loop i {
+      initial .cur = flags;
+      while i < reg.nodes.len;
+      nid = reg.nodes[i] else #outOfBounds -> -1;
+      cur' = match s3_node_at(zir, nid).kind {
+        #apply(#direct(tfid)) -> if tfid == fid {
+          ins = s3_node_ins(zir, nid);
+          loop j {
+            initial .f2 = cur;
+            while j < ins.len;
+            v = ins[j] else #outOfBounds -> -1;
+            if v >= 0 && v < zir.nodes.len {
+              f2' = set_bool(f2, v, false);
+            };
+          }.f2
+        } else { cur },
+        _ -> cur,
+      };
+    }.cur;
+  }.flags
+}
+
+/// Builds a [LowerExtState] for [zir], declaring all fueled workers in [m].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [opt]: Optimization plan.
+/// - [rest_funcs]: Active restitution companion map.
+/// - [raw_fuel]: Optional raw [FuelLimits].
+/// - [m]: Target [IrModule].
+///
+/// ## Returns
+/// Pair `(updated_module, LowerExtState)`.
+lower_ext_state_build(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  rest_funcs: Map(int, int),
+  raw_fuel: #none | #some(FuelLimits),
+  m: IrModule,
+) -> (IrModule, LowerExtState) {
+  fl0 = match raw_fuel { #some(f) -> f, #none -> fuel_limits_new() };
+  fuel_scc = fuel_scc_plan_build(zir, fl0);
+  eff = fuel_scc.effective;
+  fi0 = frame_lower_index_build(zir);
+  fi = fi0 with { is_frame = disable_self_tail_arg_lambdas(zir, fi0.is_frame) };
+  p1 = declare_fueled_workers(zir, opt, m, eff);
+  (m1, fw) = p1;
+  p2 = declare_fueled_rest_workers(zir, opt, rest_funcs, eff, m1);
+  (m2, frw) = p2;
+  st = LowerExtState(
+    frame_index: fi,
+    active_frame_slots: func_frame_slots_new(),
+    fuel_limits: eff,
+    fuel_scc:,
+    fueled_workers: fw,
+    fueled_rest_workers: frw,
+    active_fuel: #none,
+    active_func_id: -1,
+  );
+  (m2, st)
+}
+
+/// Resets per-function active fuel and frame-slot state on [ext].
+///
+/// ## Params
+/// - [ext]: Extension state.
+///
+/// ## Returns
+/// Cleared [LowerExtState].
+lower_ext_clear_func(ext: LowerExtState) -> LowerExtState = ext with {
+  active_fuel = #none,
+  active_func_id = -1,
+  active_frame_slots = func_frame_slots_new(),
+};
+
+/// Enters a new lexical frame-slot scope for a nested region.
+///
+/// ## Params
+/// - [ext]: Extension state.
+///
+/// ## Returns
+/// Updated [LowerExtState].
+enter_lambda_frame_scope(ext: LowerExtState) -> LowerExtState = ext with {
+  active_frame_slots = func_frame_slots_push_scope(ext.active_frame_slots),
+};
+
+/// Exits a lexical frame-slot scope, dropping any stack `FrameCallable` captures.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [ext]: Extension state.
+/// - [ctx_reg]: Runtime context register.
+///
+/// ## Returns
+/// Pair `(updated_func, updated_ext)`.
+exit_lambda_frame_scope(f: IrFunc, ext: LowerExtState, ctx_reg: int) -> (IrFunc, LowerExtState) {
+  p = drop_frame_scope_slots(f, ext.active_frame_slots, ctx_reg);
+  (f1, fs1) = p;
+  (f1, ext with { active_frame_slots = fs1 })
+}
+
+/// Lowers one `NodeKind::Lambda` node as either stack `FrameCallable` or heap `zed_jit_closure_new_owned`.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [ext]: Extension state.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [nid]: `Lambda` `NodeId`.
+/// - [fn_id]: Declared trampoline function handle.
+/// - [arity]: Parameter arity.
+/// - [captures]: Captured outer `ValueId`s.
+///
+/// ## Returns
+/// `(updated_func, updated_ext, closure_ssa_val)`.
+lower_lambda_node(
+  f: IrFunc,
+  ext: LowerExtState,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  nid: NodeId,
+  fn_id: int,
+  arity: int,
+  captures: [ValueId],
+) -> (IrFunc, LowerExtState, SsaVal) {
+  if frame_lower_is_frame_callable(ext.frame_index, nid) {
+    t = emit_frame_callable_alloc(f, ext.active_frame_slots, vmap, fn_id, arity, captures);
+    (f1, fs1, sv) = t;
+    fi2 = ext.frame_index with { lowered_count = ext.frame_index.lowered_count + 1 };
+    (f1, ext with { frame_index = fi2, active_frame_slots = fs1 }, sv)
+  } else {
+    vals = loop i {
+      initial .out: [SsaVal] = [];
+      while i < captures.len;
+      v = captures[i] else #outOfBounds -> -1;
+      sv: SsaVal = match vmap.epochs.len > v && v >= 0 {
+        true -> {
+          ep = vmap.epochs[v] else #outOfBounds -> 0;
+          if ep == vmap.epoch then (vmap.vals[v] else #outOfBounds -> #unit) else #unit
+        },
+        false -> #unit,
+      };
+      out' = out.push(sv);
+    }.out;
+    pk = pack_words_to_slot_ir(f, vals);
+    (f1, pl) = pk;
+    (ptr, len_r) = pl;
+    pc = ir_emit_inst(
+      f1,
+      "call",
+      #i64,
+      [ctx_reg, atoms_reg, fn_id, arity, ptr, len_r],
+      0,
+      "zed_jit_closure_new_owned",
+      2,
+    );
+    (f2, rs) = pc;
+    (f2, ext, #wordReg(rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0))
+  }
+}

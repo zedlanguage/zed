@@ -1,0 +1,112 @@
+//! Strictly iterative ZIR type equality, constant zero/one, and atom-union predicates.
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt/cleanup.rs (`same_edge_type`, `is_const_zero`, `is_const_one`,
+//! `any_atom_union`, and `has_atom_union`), delegating structural `ZirType` equality and atom-union traversal
+//! directly to live `zir.ad_jvp.shared_ty` and `zir.ad_jvp.shared`.
+//!
+//! ## Invariants
+//! - [is_const_zero] recognizes `+0.0`, `-0.0`, `+0.0f32`, `-0.0f32`, exact `0/1`, and `0`.
+//! - [is_const_one] recognizes `1.0`, `1.0f32`, exact `1/1`, and `1`.
+
+import num.float.{F32_SIGN_MASK, F64_SIGN_MASK, canon_f64_to_bits};
+
+import num.float32.{canon_f32_to_bits};
+
+import num.rat.{rat_eq, rat_is_zero, rat_one};
+
+import zir.ad_jvp.shared.{type_has_atom_union};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ops.{ConstVal};
+
+/// Returns `true` iff values [a] and [b] in [src] carry identical static `ZirType`s.
+///
+/// ## Params
+/// - [src]: Owning `ZirModule`.
+/// - [a]: First `ValueId`.
+/// - [b]: Second `ValueId`.
+///
+/// ## Returns
+/// `true` when both values are in bounds and share identical `EdgeFact.ty`.
+same_edge_type(src: ZirModule, a: int, b: int) -> bool = match zir_edge_fact(src, a) {
+  #none -> false,
+  #some(fa) -> match zir_edge_fact(src, b) { #none -> false, #some(fb) -> zir_type_eq(fa.ty, fb.ty) },
+};
+
+/// Returns `true` iff [v] maps to a numeric zero constant in [consts] (`+0.0`, `-0.0`, `0/1`, `0`).
+///
+/// ## Params
+/// - [consts]: Region-local constant table.
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `true` when [v] is a numeric zero literal.
+is_const_zero(consts: Map(int, ConstVal), v: int) -> bool = if !consts.contains(v) { false } else {
+  cv: ConstVal = consts[v] else #notFound -> #unit;
+  match cv {
+    #f64(f) -> {
+      b = canon_f64_to_bits(f);
+      b == 0 || b == F64_SIGN_MASK
+    },
+    #f32(f) -> {
+      b = canon_f32_to_bits(f);
+      b == 0 || b == F32_SIGN_MASK
+    },
+    #rat(r) -> rat_is_zero(r),
+    #int(i) -> i == 0,
+    _ -> false,
+  }
+};
+
+/// Returns `true` iff [v] maps to a numeric unit constant `1` in [consts] (`1.0`, `1/1`, `1`).
+///
+/// ## Params
+/// - [consts]: Region-local constant table.
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `true` when [v] is a numeric unit literal `1`.
+is_const_one(consts: Map(int, ConstVal), v: int) -> bool = if !consts.contains(v) { false } else {
+  cv: ConstVal = consts[v] else #notFound -> #unit;
+  match cv {
+    #f64(f) -> canon_f64_to_bits(f) == 4607182418800017408,
+    #f32(f) -> canon_f32_to_bits(f) == 1065353216,
+    #rat(r) -> rat_eq(r, rat_one()),
+    #int(i) -> i == 1,
+    _ -> false,
+  }
+};
+
+/// Strictly iterative check returning `true` iff [ty] contains any atom member (`has_atom_union`).
+///
+/// ## Params
+/// - [ty]: Candidate static `ZirType`.
+///
+/// ## Returns
+/// `true` when any nested atom appears inside `Atom`, `Union`, `Tuple`, `Record`, or `Array`.
+has_atom_union(ty: ZirType) -> bool = type_has_atom_union(ty);
+
+/// Returns `true` iff any `ValueId` in [vals] has an atom-bearing `ZirType` (`any_atom_union`).
+///
+/// ## Params
+/// - [src]: Owning `ZirModule`.
+/// - [vals]: Candidate `ValueId` list.
+///
+/// ## Returns
+/// `true` if any element satisfies [has_atom_union].
+any_atom_union(src: ZirModule, vals: [int]) -> bool = loop i {
+  initial .found = false;
+  while i < vals.len && !found;
+  v = get_int(vals, i, -1);
+  hit = match zir_edge_fact(src, v) { #none -> false, #some(ef) -> has_atom_union(ef.ty) };
+  if hit {
+    found' = true;
+  };
+}.found;

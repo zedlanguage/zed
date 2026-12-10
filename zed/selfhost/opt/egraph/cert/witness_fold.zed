@@ -1,0 +1,406 @@
+//! Constant-fold proof-edge witness planning (`MergeReason::ConstantFold`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/witness_fold.rs in pure `SyntaxMode::DotAssign` Zed. A fold edge
+//! is explained by one raw operator node below the edge on the source side whose constant operands, also
+//! found below the edge, evaluate to a raw constant on the target side.
+//!
+//! Sub-path lists are flat interleaved `[int]` arrays `[u0, v0, u1, v1, ...]` of raw node pairs.
+//!
+//! Invariants: a fold plan uses only constants and operator nodes found below the edge id, and its folded
+//! value must equal the target constant; the forward direction is tried before the backward one. Complexity:
+//! $O(n \cdot a)$ for $n$ component nodes and $a$ operands.
+
+import opt.egraph.analysis.{eclass_data_empty};
+
+import opt.egraph.cert.convert.{safety_to_cert};
+
+import opt.egraph.cert.lca.{ProofTreeIndex, pti_component_nodes_below};
+
+import opt.egraph.cert.types.{CertEmitError, ce_err_ok, ce_err_witness_not_found};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.core_ops.{eg_raw_node};
+
+import opt.egraph.node.{ENode, enode_empty};
+
+import opt.egraph.node_limits.{eg_err_is_ok};
+
+import opt.egraph.proof_log.{ProofEdge};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int};
+
+/// Constant-fold witness plan for one proof edge.
+///
+/// ## Fields
+/// - [safety]: `CertRewriteSafety` tag of the fold.
+/// - [forward]: `true` when the fold rewrites `edge.lhs` into `edge.rhs`.
+/// - [l_anchor]: raw operator node on the source side.
+/// - [r_anchor]: raw constant node on the target side.
+/// - [child_targets]: per-operand raw constant node (`-1` for an operand left unexplained).
+struct FoldPlan { safety: int, forward: bool, l_anchor: int, r_anchor: int, child_targets: [int] }
+
+/// Returns a sentinel [FoldPlan] for non-fold edge plans.
+///
+/// ## Returns
+/// Empty [FoldPlan].
+fold_plan_empty() -> FoldPlan = FoldPlan(
+  safety: 0,
+  forward: true,
+  l_anchor: 0,
+  r_anchor: 0,
+  child_targets: [],
+);
+
+/// Returns the representative raw node of e-class [c] in [eg].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [c]: `EClassId`.
+///
+/// ## Returns
+/// Representative `ENodeId`.
+class_rep(eg: EGraph, c: int) -> int = (eg.classes[c] else #outOfBounds -> eclass_data_empty()).rep_node;
+
+/// Returns the representative raw nodes of every child class of raw node [nid].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [nid]: raw `ENodeId`.
+///
+/// ## Returns
+/// Child representatives in child order (empty when [nid] is invalid).
+raw_child_reps(eg: EGraph, nid: int) -> [int] {
+  (raw, err) = eg_raw_node(eg, nid);
+  kids = if eg_err_is_ok(err) then raw.children else [];
+  // Map every child class to its representative raw node.
+  loop i {
+    initial .out: [int] = [];
+    while i < kids.len;
+    out' = out.push(class_rep(eg, get_int(kids, i, 0)));
+  }.out
+}
+
+/// Appends the edge-endpoint sub-paths shared by rule, fold, and AC plans.
+///
+/// ## Params
+/// - [edge]: proof edge being explained.
+/// - [forward]: plan direction.
+/// - [l_anchor]: source-side anchor.
+/// - [r_anchor]: target-side anchor.
+/// - [out]: interleaved sub-path list.
+///
+/// ## Returns
+/// [out] extended with `(e_src, l_anchor)` and `(r_anchor, e_dst)` when they differ.
+anchor_subpaths(edge: ProofEdge, forward: bool, l_anchor: int, r_anchor: int, out: [int]) -> [int] {
+  e_src = if forward then edge.lhs else edge.rhs;
+  e_dst = if forward then edge.rhs else edge.lhs;
+  o1 = if e_src != l_anchor then out.push(e_src).push(l_anchor) else out;
+  if r_anchor != e_dst then o1.push(r_anchor).push(e_dst) else o1
+}
+
+/// Appends every sub-path this fold plan needs to [out].
+///
+/// ## Params
+/// - [p]: fold plan.
+/// - [eg]: read-only `EGraph`.
+/// - [edge]: proof edge being explained.
+/// - [out]: interleaved sub-path list.
+///
+/// ## Returns
+/// Extended sub-path list.
+fold_collect_subpaths(p: FoldPlan, eg: EGraph, edge: ProofEdge, out: [int]) -> [int] {
+  o1 = anchor_subpaths(edge, p.forward, p.l_anchor, p.r_anchor, out);
+  reps = raw_child_reps(eg, p.l_anchor);
+  // Pair operand representatives with their explained constant targets.
+  loop i {
+    initial .acc = o1;
+    while i < reps.len && i < p.child_targets.len;
+    r = get_int(reps, i, 0);
+    t = get_int(p.child_targets, i, -1);
+    if t >= 0 && r != t {
+      acc' = acc.push(r).push(t);
+    };
+  }.acc
+}
+
+/// Finds the first raw node below [limit] in [seed]'s component with tag [tag].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [seed]: raw node whose component is scanned.
+/// - [limit]: exclusive proof-edge id bound.
+/// - [tag]: `ENode` tag to find (`1` integer or `5` boolean constant).
+///
+/// ## Returns
+/// Tuple `(nid, node)`; `nid == -1` when absent.
+local find_const_below(eg: EGraph, lca: ProofTreeIndex, seed: int, limit: int, tag: int) -> (int, ENode) {
+  nodes = pti_component_nodes_below(lca, seed, limit);
+  // Scan in component order and stop at the first matching constant.
+  res = loop i {
+    initial .nid = -1;
+    initial .node = enode_empty();
+    while i < nodes.len && nid < 0;
+    cand = get_int(nodes, i, 0);
+    (raw, err) = eg_raw_node(eg, cand);
+    if eg_err_is_ok(err) && raw.tag == tag {
+      nid' = cand;
+      node' = raw;
+    };
+  };
+  (res.nid, res.node)
+}
+
+/// Folds the integer operands of an `AcMulti(Add)` node.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [args]: operand `EClassId`s (non-empty).
+/// - [want]: expected integer result.
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Tuple `(ok, targets)`.
+local match_ac_add_fold(eg: EGraph, lca: ProofTreeIndex, args: [int], want: int, limit: int) -> (
+  bool,
+  [int],
+) {
+  res = loop i {
+    initial .ok = true;
+    initial .acc = 0;
+    initial .targets: [int] = [];
+    while i < args.len && ok;
+    (kn, k) = find_const_below(eg, lca, class_rep(eg, get_int(args, i, 0)), limit, 1);
+    if kn < 0 {
+      ok' = false;
+    } else {
+      acc' = acc + k.i_val;
+      targets' = targets.push(kn);
+    };
+  };
+  (res.ok && res.acc == want, res.targets)
+}
+
+/// Folds the integer operands of an `AcMulti(Mul)` node, accepting a zero annihilator.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [args]: operand `EClassId`s (non-empty).
+/// - [want]: expected integer result.
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Tuple `(ok, targets)`; an annihilator match explains only the last zero operand.
+local match_ac_mul_fold(eg: EGraph, lca: ProofTreeIndex, args: [int], want: int, limit: int) -> (
+  bool,
+  [int],
+) {
+  res = loop i {
+    initial .all_const = true;
+    initial .acc = 1;
+    initial .targets: [int] = [];
+    initial .zero_i = -1;
+    initial .zero_kn = -1;
+    while i < args.len;
+    (kn, k) = find_const_below(eg, lca, class_rep(eg, get_int(args, i, 0)), limit, 1);
+    if kn >= 0 {
+      if k.i_val == 0 {
+        zero_i' = i;
+        zero_kn' = kn;
+      };
+      acc' = acc * k.i_val;
+      targets' = targets.push(kn);
+    } else {
+      all_const' = false;
+      targets' = targets.push(-1);
+    };
+  };
+  if res.all_const && res.acc == want { (true, res.targets) } else if want == 0 && res.zero_i >= 0 {
+    (true, set_int(fill_ints(args.len, -1), res.zero_i, res.zero_kn))
+  } else { (false, []) }
+}
+
+/// Folds the boolean operands of an `AcMulti(And | Or)` node, accepting an annihilator.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [is_and]: `true` for `And`, `false` for `Or`.
+/// - [args]: operand `EClassId`s (non-empty).
+/// - [want]: expected boolean result.
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Tuple `(ok, targets)`; an annihilator match explains only the last annihilating operand.
+local match_ac_bool_fold(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  is_and: bool,
+  args: [int],
+  want: bool,
+  limit: int,
+) -> (bool, [int]) {
+  annihilator = !is_and;
+  res = loop i {
+    initial .all_const = true;
+    initial .acc = is_and;
+    initial .targets: [int] = [];
+    initial .ann_i = -1;
+    initial .ann_kn = -1;
+    while i < args.len;
+    (kn, k) = find_const_below(eg, lca, class_rep(eg, get_int(args, i, 0)), limit, 5);
+    if kn >= 0 {
+      if k.b_val == annihilator {
+        ann_i' = i;
+        ann_kn' = kn;
+      };
+      acc' = if is_and then acc && k.b_val else acc || k.b_val;
+      targets' = targets.push(kn);
+    } else {
+      all_const' = false;
+      targets' = targets.push(-1);
+    };
+  };
+  if res.all_const && res.acc == want { (true, res.targets) } else if want == annihilator && res.ann_i >= 0 {
+    (true, set_int(fill_ints(args.len, -1), res.ann_i, res.ann_kn))
+  } else { (false, []) }
+}
+
+/// Matches unary `Neg`/`Abs`/`Not` and binary `Sub` folds of [raw] against [expected].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [raw]: source-side raw operator node.
+/// - [expected]: target-side raw constant node.
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Tuple `(ok, targets)`.
+local match_scalar_fold(eg: EGraph, lca: ProofTreeIndex, raw: ENode, expected: ENode, limit: int) -> (
+  bool,
+  [int],
+) {
+  a = class_rep(eg, get_int(raw.children, 0, 0));
+  want_int = expected.tag == 1;
+  if raw.tag == 7 && (raw.op == 1 || raw.op == 4) && want_int {
+    // `Neg` is op 1 and `Abs` is op 4.
+    (kn, k) = find_const_below(eg, lca, a, limit, 1);
+    v = if raw.op == 1 then 0 - k.i_val else if k.i_val < 0 then 0 - k.i_val else k.i_val;
+    (kn >= 0 && v == expected.i_val, [kn])
+  } else if raw.tag == 7 && raw.op == 2 && expected.tag == 5 {
+    (kn, k) = find_const_below(eg, lca, a, limit, 5);
+    (kn >= 0 && !k.b_val == expected.b_val, [kn])
+  } else if raw.tag == 8 && raw.op == 1 && want_int {
+    (ka, va) = find_const_below(eg, lca, a, limit, 1);
+    b = class_rep(eg, get_int(raw.children, 1, 0));
+    (kb, vb) = find_const_below(eg, lca, b, limit, 1);
+    (ka >= 0 && kb >= 0 && va.i_val - vb.i_val == expected.i_val, [ka, kb])
+  } else { (false, []) }
+}
+
+/// Matches raw node [l_nid] as a fold whose result is [expected].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [l_nid]: candidate source-side raw node.
+/// - [expected]: target-side raw constant node.
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Tuple `(ok, child_targets)`.
+local match_fold_node(eg: EGraph, lca: ProofTreeIndex, l_nid: int, expected: ENode, limit: int) -> (
+  bool,
+  [int],
+) {
+  (raw, err) = eg_raw_node(eg, l_nid);
+  ac = raw.tag == 9 && raw.children.len > 0;
+  if !eg_err_is_ok(err) { (false, []) } else if ac && raw.op == 1 && expected.tag == 1 {
+    match_ac_add_fold(eg, lca, raw.children, expected.i_val, limit)
+  } else if ac && raw.op == 2 && expected.tag == 1 {
+    match_ac_mul_fold(eg, lca, raw.children, expected.i_val, limit)
+  } else if ac && (raw.op == 8 || raw.op == 9) && expected.tag == 5 {
+    // `And` is op 8 and `Or` is op 9.
+    match_ac_bool_fold(eg, lca, raw.op == 8, raw.children, expected.b_val, limit)
+  } else { match_scalar_fold(eg, lca, raw, expected, limit) }
+}
+
+/// Searches one direction for a fold plan from [src_seed] to [dst_seed].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [src_seed]: source-side edge endpoint.
+/// - [dst_seed]: target-side edge endpoint.
+/// - [limit]: exclusive proof-edge id bound.
+/// - [forward]: direction recorded in the plan.
+/// - [safety]: `CertRewriteSafety` tag.
+///
+/// ## Returns
+/// Tuple `(found, plan)`.
+local try_plan_fold_dir(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  src_seed: int,
+  dst_seed: int,
+  limit: int,
+  forward: bool,
+  safety: int,
+) -> (bool, FoldPlan) {
+  dst_nodes = pti_component_nodes_below(lca, dst_seed, limit);
+  src_nodes = pti_component_nodes_below(lca, src_seed, limit);
+  // Try every target constant against every source node, in component order.
+  res = loop ri {
+    initial .found = false;
+    initial .plan = fold_plan_empty();
+    while ri < dst_nodes.len && !found;
+    r_nid = get_int(dst_nodes, ri, 0);
+    (r_raw, r_err) = eg_raw_node(eg, r_nid);
+    if eg_err_is_ok(r_err) && (r_raw.tag == 1 || r_raw.tag == 5) {
+      hit = loop li {
+        initial .ok = false;
+        initial .p = fold_plan_empty();
+        while li < src_nodes.len && !ok;
+        l_nid = get_int(src_nodes, li, 0);
+        (m_ok, targets) = match_fold_node(eg, lca, l_nid, r_raw, limit);
+        if m_ok {
+          ok' = true;
+          p' = FoldPlan(safety:, forward:, l_anchor: l_nid, r_anchor: r_nid, child_targets: targets);
+        };
+      };
+      found' = hit.ok;
+      plan' = hit.p;
+    };
+  };
+  (res.found, res.plan)
+}
+
+/// Plans a constant-fold witness for [edge], trying forward then backward.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [edge]: `ConstantFold` proof edge.
+/// - [safety]: `RewriteSafety` tag of the fold.
+///
+/// ## Returns
+/// Tuple `(plan, err)`.
+///
+/// ## Fails
+/// `WitnessNotFound { edge_id }` when neither direction explains the edge.
+plan_fold_edge(eg: EGraph, lca: ProofTreeIndex, edge: ProofEdge, safety: int) -> (FoldPlan, CertEmitError) {
+  cs = safety_to_cert(safety);
+  (f_ok, f_plan) = try_plan_fold_dir(eg, lca, edge.lhs, edge.rhs, edge.id, true, cs);
+  (b_ok, b_plan) = if f_ok { (false, f_plan) } else {
+    try_plan_fold_dir(eg, lca, edge.rhs, edge.lhs, edge.id, false, cs)
+  };
+  if f_ok { (f_plan, ce_err_ok()) } else if b_ok { (b_plan, ce_err_ok()) } else {
+    (fold_plan_empty(), ce_err_witness_not_found(edge.id))
+  }
+}

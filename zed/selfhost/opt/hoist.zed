@@ -1,0 +1,57 @@
+//! Soft-Reactive Trap-Safe RVSDG Hoisting Pass (`design/05-07 §§4–5`).
+//!
+//! Mirrors: crates/zed-opt/src/hoist.rs in pure `SyntaxMode::DotAssign` Zed, exposing the unified entry point
+//! and canonical helpers over `opt.hoist.model`, `opt.hoist.region`, and `opt.hoist.pass`.
+//!
+//! ## Invariants
+//! - Lifts pure, loop-invariant `#constVal` and `#prim` subgraphs out of nested `Theta` loops into dominating
+//!   ancestor regions while preserving `validate_module`.
+//! - Never unguardedly hoists fallible operations out of unproven zero-trip loops.
+
+import opt.hoist.model.{
+  HoistError,
+  HoistOutcome,
+  HoistPlan,
+  HoistRefusalReason,
+  dom_hoist_report_v1,
+  hoist_plan_default,
+  hoist_refusal_reason_tag,
+};
+
+import opt.hoist.pass.{hoist_invariant_subgraphs};
+
+import zir.ir.{ZirModule};
+
+/// Returns the canonical BLAKE3 domain tag for hoisting reports (`"zed.opt.hoist.report.v1"`).
+///
+/// ## Returns
+/// Canonical domain string matching `DOM_HOIST_REPORT_V1`.
+hoist_report_domain() -> Utf8String = dom_hoist_report_v1();
+
+/// Creates an empty default `HoistPlan` with no directives or safety side-table entries.
+///
+/// ## Returns
+/// Default `HoistPlan`.
+hoist_default_plan() -> HoistPlan = hoist_plan_default();
+
+/// Returns the canonical byte discriminant (`0..=9`) for refusal reason [reason].
+///
+/// ## Params
+/// - [reason]: Fail-closed `HoistRefusalReason`.
+///
+/// ## Returns
+/// Exact discriminant byte matching Rust `HoistRefusalReason as u8`.
+hoist_reason_tag(reason: HoistRefusalReason) -> int = hoist_refusal_reason_tag(reason);
+
+/// Runs strictly iterative $O(V + E)$ trap-safe RVSDG hoisting over [module] using [plan].
+///
+/// ## Params
+/// - [module]: Validated input `ZirModule`.
+/// - [plan]: Hoisting `HoistPlan` with directives and safety side tables.
+///
+/// ## Returns
+/// `HoistOutcome` on success or `HoistError` if validation fails or pool overflows.
+hoist_run(module: ZirModule, plan: HoistPlan) -> HoistOutcome | HoistError = hoist_invariant_subgraphs(
+  module,
+  plan,
+);

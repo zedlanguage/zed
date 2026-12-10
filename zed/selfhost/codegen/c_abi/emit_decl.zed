@@ -1,0 +1,374 @@
+//! Layout-faithful C11/C++11 aggregate declaration emitter (`#pragma pack`, `_Alignas`, explicit `_padN`).
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi/emit_decl.rs
+
+import codegen.c_abi.emit_declarator.{c_type_reference, emit_c_declarator};
+
+import codegen.c_abi.error.{CLayoutError};
+
+import codegen.c_abi.layout.{LayoutCache, layout_cache_get};
+
+import codegen.c_abi.prim.{CPrim, c_prim_name};
+
+import codegen.c_abi.target.{AbiStandard, target_prim_layout};
+
+import codegen.c_abi.types.{
+  CEnumDef,
+  CEnumVariant,
+  CStructDef,
+  CTaggedUnionDef,
+  CTaggedVariant,
+  CTypeArena,
+  CTypeId,
+  CUnionDef,
+  FieldLayout,
+  PaddingGap,
+  TypeLayout,
+  c_field_new,
+  c_type_arena_get,
+};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import num.int.{I64_MIN};
+
+/// Returns the alignment qualifier keyword (`_Alignas` for C11, `alignas` for C++11).
+local align_keyword(std: AbiStandard) -> Utf8String = match std { #c11 -> "_Alignas", #cpp11 -> "alignas" };
+
+/// Returns `true` iff [v] fits in signed 32-bit `int`.
+local fits_i32(v: int) -> bool = v >= -2147483648 && v <= 2147483647;
+
+/// Formats a C integer enumerator literal.
+local format_c_enum_lit(value: int) -> Utf8String {
+  if fits_i32(value) { fmt_int(value) } else if value == I64_MIN {
+    "(-9223372036854775807LL - 1LL)"
+  } else if value < 0 { fmt_int(value) ++ "LL" } else { fmt_int(value) ++ "ULL" }
+}
+
+/// Emits a C11 `typedef` + `enum`/`#define` or C++11 typed `enum` declaration.
+local emit_c_enum_decl(std: AbiStandard, def: CEnumDef) -> Utf8String {
+  repr = if def.repr == #bool && std == #cpp11 then "bool" else c_prim_name(def.repr);
+  if std == #cpp11 {
+    body = loop i {
+      initial .acc = "enum " ++ def.name ++ " : " ++ repr ++ " {\n";
+      while i < def.variants.len;
+      v = def.variants[i] else #outOfBounds -> CEnumVariant(name: "", value: 0);
+      acc' = acc ++ "    " ++ v.name ++ " = " ++ format_c_enum_lit(v.value) ++ ",\n";
+    }.acc;
+    body ++ "};\n"
+  } else {
+    hdr = "typedef " ++ repr ++ " " ++ def.name ++ ";\n";
+    if def.variants.len == 0 { hdr } else {
+      all_i32 = loop i {
+        initial .ok = true;
+        while i < def.variants.len && ok;
+        v = def.variants[i] else #outOfBounds -> CEnumVariant(name: "", value: 0);
+        if !fits_i32(v.value) {
+          ok' = false;
+        };
+      }.ok;
+      if all_i32 {
+        body = loop i {
+          initial .acc = hdr ++ "enum {\n";
+          while i < def.variants.len;
+          v = def.variants[i] else #outOfBounds -> CEnumVariant(name: "", value: 0);
+          acc' = acc ++ "    " ++ v.name ++ " = " ++ fmt_int(v.value) ++ ",\n";
+        }.acc;
+        body ++ "};\n"
+      } else {
+        loop i {
+          initial .acc = hdr;
+          while i < def.variants.len;
+          v = def.variants[i] else #outOfBounds -> CEnumVariant(name: "", value: 0);
+          acc' = acc ++ "#define " ++ v.name ++ " ((" ++ repr ++ ")" ++ format_c_enum_lit(v.value) ++ ")\n";
+        }.acc
+      }
+    }
+  }
+}
+
+/// Filters [req] alignment qualifier to only values strictly exceeding natural field alignment.
+local field_align_spec(cache: LayoutCache, tid: CTypeId, req: #none | #some(int)) -> #none | #some(int) {
+  nat = match layout_cache_get(cache, tid) { #none -> 1, lay -> lay.align };
+  match req { #none -> #none, #some(a) -> if a > nat then #some(a) else #none }
+}
+
+/// Filters [req] alignment qualifier to only values strictly exceeding natural primitive alignment.
+local prim_align_spec(cache: LayoutCache, prim: CPrim, req: #none | #some(int)) -> #none | #some(int) {
+  nat = match target_prim_layout(cache.spec, prim) { #none -> 1, (_, al) -> al };
+  match req { #none -> #none, #some(a) -> if a > nat then #some(a) else #none }
+}
+
+/// Default empty [FieldLayout] for unreachable bounds fallback.
+local empty_fl() -> FieldLayout = FieldLayout(
+  name: "",
+  ty: 0,
+  offset: 0,
+  size: 0,
+  align: 1,
+  bit_field: #none,
+  endian: #native,
+);
+
+/// Emits pending padding gaps preceding byte offset [field_off].
+local drain_padding_gaps(
+  gaps: [PaddingGap],
+  field_off: int,
+  out0: Utf8String,
+  pad_idx0: int,
+  gap_cur0: int,
+  pend0: #none | #some(int),
+  indent: Utf8String,
+) -> (Utf8String, int, int, #none | #some(int)) {
+  r = loop {
+    initial .gout = out0;
+    initial .pi = pad_idx0;
+    initial .gc = gap_cur0;
+    initial .gp = pend0;
+    initial cont = true;
+    while gc < gaps.len && cont;
+    g = gaps[gc] else #outOfBounds -> PaddingGap(offset: 0, size: 0);
+    if g.offset < field_off {
+      pad_s = "uint8_t _pad" ++ fmt_int(pi) ++ "[" ++ fmt_int(g.size) ++ "];\n";
+      line, np = if g.offset == 0 {
+        match gp {
+          #some(a) -> (indent ++ "_Alignas(" ++ fmt_int(a) ++ ") " ++ pad_s, #none),
+          #none -> (indent ++ pad_s, #none),
+        }
+      } else { (indent ++ pad_s, gp) };
+      gout' = gout ++ line;
+      pi' = pi + 1;
+      gc' = gc + 1;
+      gp' = np;
+    } else {
+      cont' = false;
+    };
+  };
+  (r.gout, r.pi, r.gc, r.gp)
+}
+
+/// Emits struct fields interspersed with explicit `uint8_t _padN[k]` padding arrays.
+local emit_struct_members(
+  arena: CTypeArena,
+  cache: LayoutCache,
+  def: CStructDef,
+  layout: TypeLayout,
+  pending_align0: #none | #some(int),
+  indent: Utf8String,
+) -> Utf8String {
+  std = cache.standard;
+  akw = align_keyword(std);
+  r = loop i {
+    initial .out = "";
+    initial .pad_idx = 0;
+    initial .gap_cur = 0;
+    initial .pend = pending_align0;
+    while i < layout.fields.len && i < def.fields.len;
+    f = layout.fields[i] else #outOfBounds -> empty_fl();
+    fd = def.fields[i] else #outOfBounds -> c_field_new("", 0);
+    gout, pi, gc, gp = drain_padding_gaps(layout.padding_gaps, f.offset, out, pad_idx, gap_cur, pend, indent);
+    pad_idx' = pi;
+    gap_cur' = gc;
+    match f.bit_field {
+      #some(bf) -> {
+        fty = c_type_reference(arena, f.ty, std);
+        out' = gout ++ indent ++ fty ++ " " ++ f.name ++ " : " ++ fmt_int(bf.bit_width) ++ ";\n";
+        pend' = gp;
+      },
+      #none -> {
+        raw_req, np2 = if f.offset == 0 {
+          match gp {
+            #some(a) -> {
+              ea = match fd.explicit_align { #some(x) -> x, #none -> 1 };
+              (#some(if ea > a then ea else a), #none)
+            },
+            #none -> (fd.explicit_align, #none),
+          }
+        } else { (fd.explicit_align, gp) };
+        decl = emit_c_declarator(arena, f.ty, f.name, std);
+        line = match field_align_spec(cache, f.ty, raw_req) {
+          #some(a) -> indent ++ akw ++ "(" ++ fmt_int(a) ++ ") " ++ decl ++ ";\n",
+          #none -> indent ++ decl ++ ";\n",
+        };
+        out' = gout ++ line;
+        pend' = np2;
+      },
+    };
+  };
+  if layout.trailing_padding > 0 && layout.fields.len > 0 {
+    pad_n = fmt_int(r.pad_idx);
+    r.out ++ indent ++ "uint8_t _pad" ++ pad_n ++ "[" ++ fmt_int(layout.trailing_padding) ++ "];\n"
+  } else { r.out }
+}
+
+/// Emits a C11/C++11 `struct` declaration matching solved [layout].
+local emit_c_struct_decl(
+  arena: CTypeArena,
+  cache: LayoutCache,
+  def: CStructDef,
+  layout: TypeLayout,
+) -> Utf8String {
+  std = cache.standard;
+  eff_min = match def.attr.min_align {
+    #some(a) -> if a >= layout.align then #some(a) else #none,
+    #none -> #none,
+  };
+  first_is_bf = if layout.fields.len > 0 {
+    match (layout.fields[0] else #outOfBounds -> empty_fl()).bit_field { #some(_) -> true, #none -> false }
+  } else { false };
+  has_pack = match def.attr.pack { #some(_) -> true, #none -> false };
+  has_min = match eff_min { #some(_) -> true, #none -> false };
+  if std == #c11 && def.fields.len > 0 && has_min && (has_pack || first_is_bf) {
+    a_val = match eff_min { #some(a) -> a, #none -> 1 };
+    p_open = match def.attr.pack { #some(p) -> "#pragma pack(push, " ++ fmt_int(p) ++ ")\n", #none -> "" };
+    p_close = if has_pack then "#pragma pack(pop)\n" else "";
+    body = emit_struct_members(arena, cache, def, layout, #none, "            ");
+    "struct "
+      ++ def.name
+      ++ " {\n    union {\n"
+      ++ p_open
+      ++ "        struct {\n"
+      ++ body
+      ++ "        };\n"
+      ++ p_close
+      ++ "        _Alignas("
+      ++ fmt_int(a_val)
+      ++ ") uint8_t _align_storage["
+      ++ fmt_int(layout.size)
+      ++ "];\n    };\n};\n"
+  } else {
+    p_open = match def.attr.pack { #some(p) -> "#pragma pack(push, " ++ fmt_int(p) ++ ")\n", #none -> "" };
+    p_close = if has_pack then "#pragma pack(pop)\n" else "";
+    hdr = if std == #cpp11 {
+      match eff_min {
+        #some(a) -> "struct alignas(" ++ fmt_int(a) ++ ") " ++ def.name ++ " {\n",
+        #none -> "struct " ++ def.name ++ " {\n",
+      }
+    } else { "struct " ++ def.name ++ " {\n" };
+    anchor = if std == #c11 && def.fields.len == 0 {
+      match eff_min {
+        #some(a) -> "    _Alignas(" ++ fmt_int(a) ++ ") uint8_t _align_anchor[0];\n",
+        #none -> "",
+      }
+    } else { "" };
+    c11_min = if std == #c11 then eff_min else #none;
+    body = emit_struct_members(arena, cache, def, layout, c11_min, "    ");
+    p_open ++ hdr ++ anchor ++ body ++ "};\n" ++ p_close
+  }
+}
+
+/// Emits an untagged C11/C++11 `union` declaration matching solved [layout].
+local emit_c_union_decl(
+  arena: CTypeArena,
+  cache: LayoutCache,
+  def: CUnionDef,
+  layout: TypeLayout,
+) -> Utf8String {
+  std = cache.standard;
+  akw = align_keyword(std);
+  eff_min = match def.attr.min_align {
+    #some(a) -> if a >= layout.align then #some(a) else #none,
+    #none -> #none,
+  };
+  p_open = match def.attr.pack { #some(p) -> "#pragma pack(push, " ++ fmt_int(p) ++ ")\n", #none -> "" };
+  p_close = match def.attr.pack { #some(_) -> "#pragma pack(pop)\n", #none -> "" };
+  hdr = if std == #cpp11 {
+    match eff_min {
+      #some(a) -> "union alignas(" ++ fmt_int(a) ++ ") " ++ def.name ++ " {\n",
+      #none -> "union " ++ def.name ++ " {\n",
+    }
+  } else { "union " ++ def.name ++ " {\n" };
+  c11_min = if std == #c11 then eff_min else #none;
+  body = loop i {
+    initial .acc = "";
+    initial pend = c11_min;
+    while i < layout.fields.len && i < def.fields.len;
+    f = layout.fields[i] else #outOfBounds -> empty_fl();
+    fd = def.fields[i] else #outOfBounds -> c_field_new("", 0);
+    raw_req, np = match pend {
+      #some(a) -> {
+        ea = match fd.explicit_align { #some(x) -> x, #none -> 1 };
+        (#some(if ea > a then ea else a), #none)
+      },
+      #none -> (fd.explicit_align, #none),
+    };
+    decl = emit_c_declarator(arena, f.ty, f.name, std);
+    line = match field_align_spec(cache, f.ty, raw_req) {
+      #some(a) -> "    " ++ akw ++ "(" ++ fmt_int(a) ++ ") " ++ decl ++ ";\n",
+      #none -> "    " ++ decl ++ ";\n",
+    };
+    acc' = acc ++ line;
+    pend' = np;
+  }.acc;
+  p_open ++ hdr ++ body ++ "};\n" ++ p_close
+}
+
+/// Emits a foreign tagged-union declaration matching solved [layout].
+local emit_c_tagged_decl(
+  arena: CTypeArena,
+  cache: LayoutCache,
+  def: CTaggedUnionDef,
+  layout: TypeLayout,
+) -> Utf8String {
+  std = cache.standard;
+  eff_min = match def.attr.min_align {
+    #some(a) -> if a >= layout.align then #some(a) else #none,
+    #none -> #none,
+  };
+  p_open = match def.attr.pack { #some(p) -> "#pragma pack(push, " ++ fmt_int(p) ++ ")\n", #none -> "" };
+  p_close = match def.attr.pack { #some(_) -> "#pragma pack(pop)\n", #none -> "" };
+  hdr = if std == #cpp11 {
+    match eff_min {
+      #some(a) -> "struct alignas(" ++ fmt_int(a) ++ ") " ++ def.name ++ " {\n",
+      #none -> "struct " ++ def.name ++ " {\n",
+    }
+  } else { "struct " ++ def.name ++ " {\n" };
+  c11_min = if std == #c11 then eff_min else #none;
+  tag_line = match prim_align_spec(cache, def.tag_repr, c11_min) {
+    #some(a) -> "    _Alignas(" ++ fmt_int(a) ++ ") " ++ c_prim_name(def.tag_repr) ++ " tag;\n",
+    #none -> "    " ++ c_prim_name(def.tag_repr) ++ " tag;\n",
+  };
+  gaps_txt = loop i {
+    initial .acc = "";
+    while i < layout.padding_gaps.len;
+    g = layout.padding_gaps[i] else #outOfBounds -> PaddingGap(offset: 0, size: 0);
+    acc' = acc ++ "    uint8_t _pad" ++ fmt_int(i) ++ "[" ++ fmt_int(g.size) ++ "];\n";
+  }.acc;
+  pay_txt = match layout.payload_offset {
+    #none -> "",
+    #some(_) -> {
+      arms = loop i {
+        initial .acc = "    union {\n";
+        while i < def.variants.len;
+        v = def.variants[i] else #outOfBounds -> CTaggedVariant(name: "", tag: 0, payload: #none);
+        acc' = match v.payload {
+          #some(pid) -> acc ++ "        " ++ emit_c_declarator(arena, pid, v.name, std) ++ ";\n",
+          #none -> acc,
+        };
+      }.acc;
+      arms ++ "    } payload;\n"
+    },
+  };
+  tail = if layout.trailing_padding > 0 {
+    "    uint8_t _pad_tail[" ++ fmt_int(layout.trailing_padding) ++ "];\n"
+  } else { "" };
+  p_open ++ hdr ++ tag_line ++ gaps_txt ++ pay_txt ++ tail ++ "};\n" ++ p_close
+}
+
+/// Emits a self-contained C11/C++11 declaration for [tid] matching solved layout in [cache].
+emit_c_type_decl(arena: CTypeArena, cache: LayoutCache, tid: CTypeId) -> #ok(Utf8String)
+  | #err(CLayoutError) {
+  match c_type_arena_get(arena, tid) {
+    #none -> #err(#unknownTypeId(tid)),
+    ty -> match layout_cache_get(cache, tid) {
+      #none -> #err(#unknownTypeId(tid)),
+      layout -> match ty {
+        #cStruct(def) -> #ok(emit_c_struct_decl(arena, cache, def, layout)),
+        #cUnion(def) -> #ok(emit_c_union_decl(arena, cache, def, layout)),
+        #cEnum(def) -> #ok(emit_c_enum_decl(cache.standard, def)),
+        #taggedUnion(def) -> #ok(emit_c_tagged_decl(arena, cache, def, layout)),
+        _ -> #ok("/* scalar/pointer type: " ++ c_type_reference(arena, tid, cache.standard) ++ " */\n"),
+      },
+    },
+  }
+}

@@ -1,0 +1,350 @@
+//! Strictly iterative $O(V + E)$ RVSDG loop auto-vectorization and EVL tail planner.
+//!
+//! Mirrors: crates/zed-opt/src/vectorize/loop_plan.rs (`design/05-03 §4.3, §6.4`): only `Theta` loops whose
+//! EVERY output is certified by an alias-free acyclic DDG rank, grounded `DisjointWriteWitness`, or
+//! `Tier3Hyperplane` (with zero uncertified DDG ranks, non-affine swizzles, impure operations, or unsupported
+//! control ops anywhere in nested child regions) vectorize, enforcing strict IEEE canonical-tree reduction
+//! ordering and `@cryptosafe` float prohibitions.
+//!
+//! ## Invariants
+//! - Validation precedence matches Rust identically (`CryptosafeFloatForbidden` -> `UnsupportedF64Target` ->
+//!   `ScalarTargetUnsupported` -> `InvalidZir` -> `DdgUnlock`).
+//! - Traversal order and framed BLAKE3 digest match Rust `loop_plan.rs` bit-for-bit.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import opt.vectorize.loop_plan_core.{
+  LoopDdgInput,
+  LoopScanTables,
+  RegionSummary,
+  build_loop_scan_tables,
+  certify_theta_outputs,
+  compute_region_summaries,
+  loop_ddg_input_empty,
+  push_child_regions,
+  region_summary_empty,
+  vec_empty_func,
+  vec_empty_node,
+  vec_empty_region,
+};
+
+import opt.vectorize.types.{
+  LoopVecPlan,
+  RejectedLoopEntry,
+  SimdElemKind,
+  SimdTargetSpec,
+  TailMode,
+  VecError,
+  VecProofBasis,
+  VectorizedLoopEntry,
+  int_to_i128_le_bytes,
+  loop_vec_reject_reason_tag,
+  simd_elem_is_float,
+  simd_elem_tag,
+  simd_isa_tag,
+  simd_target_lanes_for,
+  simd_target_preferred_tail_mode,
+  tail_mode_tag,
+  vectorize_plan_domain,
+};
+
+import zir.arr.{get_int};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{ZirModule};
+
+import zir.validate.{validate_module};
+
+/// Immutable loop vectorization configuration threaded through the `Theta` walker.
+///
+/// ## Fields
+/// - [vf]: Selected SIMD vector factor (`>= 2`).
+/// - [elem]: Requested element carrier `SimdElemKind`.
+/// - [tail_mode]: Preferred `TailMode` for non-multiple trip counts.
+struct LoopVecCfg { vf: int, elem: SimdElemKind, tail_mode: TailMode }
+
+/// Pair of certified and rejected `Theta` loop lists accumulated during traversal.
+///
+/// ## Fields
+/// - [vectorized]: Certified `VectorizedLoopEntry` array.
+/// - [rejected]: Fail-closed `RejectedLoopEntry` array.
+struct LoopWalkAcc { vectorized: [VectorizedLoopEntry], rejected: [RejectedLoopEntry] }
+
+/// Applies fail-closed prioritization rules to classify one `Theta` loop (`record_theta_decision`).
+///
+/// Rejection priority: non-affine swizzle > impure body > unsupported control op > uncertified DDG / missing
+/// proof basis.
+///
+/// ## Params
+/// - [theta_node]: Candidate `Theta` `NodeId`.
+/// - [body_region]: Body `RegionId` of the `Theta` loop.
+/// - [body_sum]: Bottom-up `RegionSummary` for [body_region] (with theta output impurity).
+/// - [has_basis]: `true` when all `Theta` outputs are certified.
+/// - [basis]: Selected `VecProofBasis` when [has_basis] is `true`.
+/// - [cfg]: Target [LoopVecCfg].
+/// - [acc]: Accumulated vectorized/rejected loop lists.
+///
+/// ## Returns
+/// Updated [LoopWalkAcc].
+local record_theta_decision(
+  theta_node: int,
+  body_region: int,
+  body_sum: RegionSummary,
+  has_basis: bool,
+  basis: VecProofBasis,
+  cfg: LoopVecCfg,
+  acc: LoopWalkAcc,
+) -> LoopWalkAcc = if body_sum.has_non_affine {
+  acc with {
+    rejected = acc.rejected.push(
+      RejectedLoopEntry(theta_node:, body_region:, reason: #nonAffineSwizzleGuard),
+    ),
+  }
+} else if body_sum.has_impure {
+  acc with {
+    rejected = acc.rejected.push(RejectedLoopEntry(theta_node:, body_region:, reason: #impureLoopBody)),
+  }
+} else if body_sum.has_unsupported_ctrl {
+  acc with {
+    rejected = acc.rejected.push(RejectedLoopEntry(theta_node:, body_region:, reason: #unsupportedControlOp)),
+  }
+} else if !body_sum.has_uncertified_ddg && has_basis {
+  acc with {
+    vectorized = acc.vectorized.push(
+      VectorizedLoopEntry(
+        theta_node:,
+        body_region:,
+        vector_factor: cfg.vf,
+        elem: cfg.elem,
+        tail_mode: cfg.tail_mode,
+        canonical_tree_order_required: simd_elem_is_float(cfg.elem),
+        body_arith_ops: body_sum.arith_ops,
+        proof_basis: basis,
+      ),
+    ),
+  }
+} else {
+  acc with {
+    rejected = acc.rejected.push(
+      RejectedLoopEntry(theta_node:, body_region:, reason: #unprovenDependenceOrAlias),
+    ),
+  }
+};
+
+/// Iteratively walks all reachable regions and classifies every `Theta` loop node.
+///
+/// Mirrors Rust `walk_module_theta_loops` LIFO stack order exactly for bit-identical traversal and digest
+/// ordering.
+///
+/// ## Params
+/// - [module]: Validated `ZirModule`.
+/// - [tables]: Prebuilt `LoopScanTables`.
+/// - [summaries]: Post-order `RegionSummary` table.
+/// - [cfg]: Active [LoopVecCfg].
+///
+/// ## Returns
+/// Populated [LoopWalkAcc] with vectorized and rejected loops.
+local walk_module_theta_loops(
+  module: ZirModule,
+  tables: LoopScanTables,
+  summaries: [RegionSummary],
+  cfg: LoopVecCfg,
+) -> LoopWalkAcc {
+  seed_stack = loop f {
+    initial .s: [int] = [];
+    while f < module.funcs.len;
+    fd = module.funcs[f] else #outOfBounds -> vec_empty_func();
+    s' = s.push(fd.body);
+  }.s;
+  empty_ints: [int] = [];
+  loop {
+    initial stack = seed_stack;
+    initial visited: Map(int, bool) = Map();
+    initial .acc = LoopWalkAcc(vectorized: [], rejected: []);
+    while stack.len > 0;
+    (rest, rid) = stack.pop() else #empty -> (empty_ints, -1);
+    already = visited[rid] else #notFound -> false;
+    if !already && rid >= 0 && rid < module.regions.len {
+      visited' = visited.set(rid, true);
+      reg = module.regions[rid] else #outOfBounds -> vec_empty_region();
+      // Scan nodes in region order, classifying `Theta` nodes and queuing child regions.
+      step = loop i {
+        initial .st = rest;
+        initial .cur = acc;
+        while i < reg.nodes.len;
+        nid = get_int(reg.nodes, i, -1);
+        nd = module.nodes[nid] else #outOfBounds -> vec_empty_node();
+        next_acc = match nd.kind {
+          #theta(body) -> {
+            base_sum = summaries[body] else #outOfBounds -> region_summary_empty();
+            theta_na = tables.non_affine_nodes[nid] else #notFound -> false;
+            sum1 = base_sum with { has_non_affine = base_sum.has_non_affine || theta_na };
+            cert = certify_theta_outputs(module, nid, tables, sum1.has_impure);
+            sum2 = sum1 with { has_impure = cert.has_impure };
+            record_theta_decision(nid, body, sum2, cert.has_basis, cert.basis, cfg, cur)
+          },
+          _ -> cur,
+        };
+        cur' = next_acc;
+        st' = push_child_regions(module, nd.kind, st);
+      };
+      stack' = step.st;
+      acc' = step.cur;
+    } else {
+      stack' = rest;
+    };
+  }.acc
+}
+
+/// Computes the canonical framed BLAKE3 digest for a `LoopVecPlan` (`VECTORIZE_PLAN_DOMAIN`).
+///
+/// Matches Rust `loop_plan::compute_loop_plan_digest` byte-for-byte including 16-byte little-endian
+/// two's-complement encoding of `min_wave_step`.
+///
+/// ## Params
+/// - [target]: Target `SimdTargetSpec`.
+/// - [elem]: Requested `SimdElemKind`.
+/// - [is_cryptosafe]: Whether `@cryptosafe` mode was active.
+/// - [ddg_digest]: Underlying 32-byte DDG unlock report `Digest`.
+/// - [vectorized]: Certified `VectorizedLoopEntry` list.
+/// - [rejected]: Rejected `RejectedLoopEntry` list.
+///
+/// ## Returns
+/// Canonical 32-byte `Digest`.
+compute_loop_plan_digest(
+  target: SimdTargetSpec,
+  elem: SimdElemKind,
+  is_cryptosafe: bool,
+  ddg_digest: Digest,
+  vectorized: [VectorizedLoopEntry],
+  rejected: [RejectedLoopEntry],
+) -> Digest {
+  cs_b = if is_cryptosafe then 1 else 0;
+  tm_b = tail_mode_tag(simd_target_preferred_tail_mode(target));
+  h1 = hasher_with_domain(vectorize_plan_domain())
+    .write_bytes([simd_isa_tag(target.isa), simd_elem_tag(elem), cs_b, tm_b])
+    .write_u32(target.vector_bits)
+    .write_bytes(ddg_digest.as_bytes)
+    .write_u64(vectorized.len);
+  def_v = VectorizedLoopEntry(
+    theta_node: 0,
+    body_region: 0,
+    vector_factor: 0,
+    elem: #f64,
+    tail_mode: #scalarEpilogue,
+    canonical_tree_order_required: false,
+    body_arith_ops: 0,
+    proof_basis: #aliasFreeDdg(0),
+  );
+  h2 = loop i {
+    initial .h = h1;
+    while i < vectorized.len;
+    e = vectorized[i] else #outOfBounds -> def_v;
+    he = h
+      .write_u32(e.theta_node)
+      .write_u32(e.body_region)
+      .write_u64(e.vector_factor)
+      .write_u8(tail_mode_tag(e.tail_mode))
+      .write_bool(e.canonical_tree_order_required)
+      .write_u64(e.body_arith_ops);
+    h' = match e.proof_basis {
+      #aliasFreeDdg(v) -> he.write_u8(1).write_u32(v),
+      #hyperplaneWavefront(sid, step) -> {
+        sb = int_to_i128_le_bytes(step);
+        he.write_u8(2).write_u32(sid).write_bytes(sb)
+      },
+    };
+  }.h;
+  def_r = RejectedLoopEntry(theta_node: 0, body_region: 0, reason: #impureLoopBody);
+  h3 = loop i {
+    initial .h = h2.write_u64(rejected.len);
+    while i < rejected.len;
+    r = rejected[i] else #outOfBounds -> def_r;
+    h' = h.write_u32(r.theta_node).write_u32(r.body_region).write_u8(loop_vec_reject_reason_tag(r.reason));
+  }.h;
+  h3.finish
+}
+
+/// Strictly iterative $O(V + E)$ RVSDG loop auto-vectorization planner (`plan_module_loop_vectorization`).
+///
+/// Enforces `@cryptosafe` float prohibition, `f64` hardware capability, vector width `vf >= 2`, structural
+/// ZIR validation, and DDG proof unlock verification before classifying all `Theta` loops and hashing the
+/// resulting `LoopVecPlan`.
+///
+/// ## Params
+/// - [module]: Candidate `ZirModule`.
+/// - [ddg]: Verified `LoopDdgInput` proof unlock context.
+/// - [target]: Target `SimdTargetSpec`.
+/// - [elem]: Requested vector element carrier `SimdElemKind`.
+/// - [is_cryptosafe]: `true` when `@cryptosafe` float prohibitions apply.
+///
+/// ## Returns
+/// Certified `LoopVecPlan` or typed `VecError`.
+plan_module_loop_vectorization(
+  module: ZirModule,
+  ddg: LoopDdgInput,
+  target: SimdTargetSpec,
+  elem: SimdElemKind,
+  is_cryptosafe: bool,
+) -> LoopVecPlan | VecError = if (is_cryptosafe || target.is_cryptosafe_target) && simd_elem_is_float(elem) {
+  #cryptosafeFloatForbidden(elem)
+} else if !target.supports_f64 && match elem { #f64 -> true, _ -> false } {
+  #unsupportedF64Target(target.isa)
+} else {
+  vf = simd_target_lanes_for(target, elem);
+  if vf < 2 { #scalarTargetUnsupported(target.isa) } else {
+    match validate_module(module) {
+      #err(ze) -> #invalidZir(zir_error_show(ze)),
+      #ok -> if !ddg.ok { #ddgUnlock(ddg.error_msg) } else {
+        tables = build_loop_scan_tables(module, ddg);
+        summaries = compute_region_summaries(module, tables);
+        cfg = LoopVecCfg(vf:, elem:, tail_mode: simd_target_preferred_tail_mode(target));
+        walked = walk_module_theta_loops(module, tables, summaries, cfg);
+        plan_digest = compute_loop_plan_digest(
+          target,
+          elem,
+          is_cryptosafe,
+          ddg.report_digest,
+          walked.vectorized,
+          walked.rejected,
+        );
+        LoopVecPlan(
+          target:,
+          elem:,
+          is_cryptosafe:,
+          ddg_report_digest: ddg.report_digest,
+          vectorized_loops: walked.vectorized,
+          rejected_loops: walked.rejected,
+          non_affine_swizzle_guards: ddg.non_affine_swizzle_guards,
+          plan_digest:,
+        )
+      },
+    }
+  }
+};
+
+/// Convenience entry point running [plan_module_loop_vectorization] with an empty `LoopDdgInput`.
+///
+/// ## Params
+/// - [module]: Candidate `ZirModule`.
+/// - [target]: Target `SimdTargetSpec`.
+/// - [elem]: Requested element carrier.
+/// - [is_cryptosafe]: Whether `@cryptosafe` mode applies.
+///
+/// ## Returns
+/// Certified `LoopVecPlan` or `VecError`.
+plan_module_loop_vectorization_no_cert(
+  module: ZirModule,
+  target: SimdTargetSpec,
+  elem: SimdElemKind,
+  is_cryptosafe: bool,
+) -> LoopVecPlan | VecError = plan_module_loop_vectorization(
+  module,
+  loop_ddg_input_empty(),
+  target,
+  elem,
+  is_cryptosafe,
+);

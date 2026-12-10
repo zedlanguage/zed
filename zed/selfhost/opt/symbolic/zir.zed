@@ -1,0 +1,430 @@
+//! Iterative lifting from pure numeric/Boolean RVSDG ZIR regions into `SymArena`.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/zir.rs (`§9.1`) in pure `SyntaxMode::DotAssign` Zed, extracting
+//! indexed binder carriers, domain assumptions, debug name hints, and failure-atom union flags directly from
+//! live `zir.ir.ZirModule` while refusing impure, captured, multi-result, or unsupported ZIR nodes.
+//!
+//! Invariants: lifting accepts only a region with exactly one result whose value DAG is pure and uses no
+//! captured outer-region value; any other node is refused with `UnsupportedZirNode` or
+//! `UnsupportedZirRegion`, never skipped; each SSA value is lifted once, and binder positions follow the
+//! region parameter order; `LoadParam` nodes are bounds-checked, carrier-checked, and propagate failure-union
+//! flags back into the extracted binder assumptions. Complexity: $O(|V| + |E|)$ over the reachable value DAG,
+//! with an explicit work stack.
+
+import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_new};
+
+import opt.symbolic.arena.{
+  SymArena,
+  sym_arena_carrier,
+  sym_bool,
+  sym_f32,
+  sym_f64,
+  sym_int,
+  sym_rat,
+  sym_var,
+};
+
+import opt.symbolic.assumptions.{
+  BinderAssumptions,
+  binder_assumptions_get,
+  binder_assumptions_new,
+  binder_assumptions_push,
+  binder_assumptions_set,
+  binder_spec_new,
+  binder_spec_with_domain,
+  binder_spec_with_may_fail,
+  binder_spec_with_name_hint,
+};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  carrier_int,
+  ref_unsupported_zir_node,
+  ref_unsupported_zir_region,
+  refusal_is_err,
+  refusal_ok,
+};
+
+import opt.symbolic.zir_lift_ops.{extract_param_carrier, lift_prim_op};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+};
+
+import zir.ir_ops.{id_span_empty};
+
+/// Output of lifting a single-result pure ZIR region into `SymArena`.
+///
+/// ## Fields
+/// - [expr]: root symbolic expression `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions` extracted from region parameters.
+/// - [result_carrier]: scalar carrier tag of [expr].
+struct ZirSymBundle { expr: int, assumptions: BinderAssumptions, result_carrier: int }
+
+/// Outcome of [from_zir_region] lifting a ZIR region into `SymArena`.
+///
+/// ## Fields
+/// - [arena]: updated `SymArena`.
+/// - [bundle]: lifted [ZirSymBundle] when `refusal.tag == 0`.
+/// - [refusal]: `SymRefusal` (`refusal_ok()` on success).
+struct ZirLiftOutcome { arena: SymArena, bundle: ZirSymBundle, refusal: SymRefusal }
+
+/// Returns a default [ZirSymBundle] for refused outcomes.
+zir_sym_bundle_empty() -> ZirSymBundle = ZirSymBundle(
+  expr: 0,
+  assumptions: binder_assumptions_new(),
+  result_carrier: carrier_int(),
+);
+
+/// Returns a default `ValueDef` for typed array-indexing fallbacks.
+local vdef_empty() -> ValueDef = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+
+/// Returns a default `Node` for typed array-indexing fallbacks.
+local znode_empty() -> Node = Node(
+  region: -1,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Returns a default `Region` for typed array-indexing fallbacks.
+local region_empty() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Lifts a bounds-checked `LoadParam` node [nid] and propagates any failure-union flag into [assumptions].
+///
+/// ## Params
+/// - [module]: source `ZirModule`.
+/// - [nid]: target `NodeId`.
+/// - [index]: parameter slot index carried by `#loadParam`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [arena]: target `SymArena`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, updated_assumptions, sym_id, refusal)`.
+local lift_load_param(
+  module: ZirModule,
+  nid: int,
+  index: int,
+  assumptions: BinderAssumptions,
+  arena: SymArena,
+) -> (SymArena, BinderAssumptions, int, SymRefusal) {
+  match binder_assumptions_get(assumptions, index) {
+    #none -> (
+      arena,
+      assumptions,
+      0,
+      ref_unsupported_zir_node(nid, "LoadParam index outside parameter table"),
+    ),
+    spec -> {
+      out_fact = match zir_node_outputs(module, nid) {
+        #none -> #none,
+        #some(outs) -> if outs.len == 0 then #none else zir_edge_fact(module, get_int(outs, 0, -1)),
+      };
+      match out_fact {
+        #none -> (arena, assumptions, 0, ref_unsupported_zir_node(nid, "unsupported LoadParam carrier")),
+        #some(fact) -> {
+          (carrier, mf, ok) = extract_param_carrier(fact.ty);
+          if !ok {
+            (arena, assumptions, 0, ref_unsupported_zir_node(nid, "unsupported LoadParam carrier"))
+          } else if spec.carrier != carrier {
+            (arena, assumptions, 0, ref_unsupported_zir_node(nid, "LoadParam type disagrees with parameter"))
+          } else {
+            upd = binder_spec_with_may_fail(spec, spec.may_fail || mf);
+            a_next = binder_assumptions_set(assumptions, index, upd);
+            (ar1, id) = sym_var(arena, index, carrier);
+            (ar1, a_next, id, refusal_ok())
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Lifts a numeric or Boolean ZIR `#constVal` node [nid] referencing [cid] into [arena].
+local lift_const_node(module: ZirModule, nid: int, cid: int, arena: SymArena) -> (SymArena, int, SymRefusal) {
+  match zir_const_val(module, cid) {
+    #none -> (arena, 0, ref_unsupported_zir_node(nid, "non-numeric/non-Boolean constant")),
+    #some(cv) -> match cv {
+      #int(n) -> {
+        (a1, id) = sym_int(arena, n);
+        (a1, id, refusal_ok())
+      },
+      #rat(r) -> {
+        (a1, id) = sym_rat(arena, r);
+        (a1, id, refusal_ok())
+      },
+      #f64(f) -> {
+        (a1, id) = sym_f64(arena, f);
+        (a1, id, refusal_ok())
+      },
+      #f32(f) -> {
+        (a1, id) = sym_f32(arena, f);
+        (a1, id, refusal_ok())
+      },
+      #bool(b) -> {
+        (a1, id) = sym_bool(arena, b);
+        (a1, id, refusal_ok())
+      },
+      _ -> (arena, 0, ref_unsupported_zir_node(nid, "non-numeric/non-Boolean constant")),
+    },
+  }
+}
+
+/// Lifts one ZIR node [nid] belonging to [region] into [arena].
+///
+/// ## Params
+/// - [module]: source `ZirModule`.
+/// - [region]: owning `RegionId`.
+/// - [nid]: target `NodeId`.
+/// - [assumptions]: indexed `BinderAssumptions` (updated on `LoadParam` failure-union propagation).
+/// - [lifted]: already-lifted `ValueId -> SymId` map.
+/// - [arena]: target `SymArena`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, updated_assumptions, sym_id, refusal)`.
+local lift_node(
+  module: ZirModule,
+  region: int,
+  nid: int,
+  assumptions: BinderAssumptions,
+  lifted: Map(int, int),
+  arena: SymArena,
+) -> (SymArena, BinderAssumptions, int, SymRefusal) {
+  if nid < 0 || nid >= module.nodes.len {
+    (arena, assumptions, 0, ref_unsupported_zir_node(nid, "node missing or belongs to a different region"))
+  } else {
+    nd = module.nodes[nid] else #outOfBounds -> znode_empty();
+    if nd.region != region {
+      (arena, assumptions, 0, ref_unsupported_zir_node(nid, "node missing or belongs to a different region"))
+    } else {
+      match nd.kind {
+        #loadParam(index) -> lift_load_param(module, nid, index, assumptions, arena),
+        #constVal(cid) -> {
+          (a1, id, err) = lift_const_node(module, nid, cid, arena);
+          (a1, assumptions, id, err)
+        },
+        #prim(op) -> {
+          inputs = match zir_node_inputs(module, nid) { #none -> [], #some(xs) -> xs };
+          (a1, id, err) = lift_prim_op(nid, op, inputs, lifted, arena);
+          (a1, assumptions, id, err)
+        },
+        _ -> (
+          arena,
+          assumptions,
+          0,
+          ref_unsupported_zir_node(nid, "control/port node outside pure symbolic fragment"),
+        ),
+      }
+    }
+  }
+}
+
+/// Lifts a single SSA value [vid] inside [region] into [arena].
+local lift_single_value(
+  module: ZirModule,
+  region: int,
+  vid: int,
+  assumptions: BinderAssumptions,
+  lifted: Map(int, int),
+  arena: SymArena,
+) -> (SymArena, BinderAssumptions, int, SymRefusal) {
+  fact = match zir_edge_fact(module, vid) { #none -> edge_fact_unknown(), #some(f) -> f };
+  is_pure = match fact.purity { #pure -> true, _ -> false };
+  if !is_pure {
+    (
+      arena,
+      assumptions,
+      0,
+      ref_unsupported_zir_region(region, "impure value cannot enter pure symbolic algebra"),
+    )
+  } else if vid < 0 || vid >= module.values.len {
+    (
+      arena,
+      assumptions,
+      0,
+      ref_unsupported_zir_region(region, "captured outer-region or invalid value handle"),
+    )
+  } else {
+    vd = module.values[vid] else #outOfBounds -> vdef_empty();
+    match vd.origin {
+      #regionParam(pr, index) -> if pr == region {
+        c = match binder_assumptions_get(assumptions, index) { #none -> carrier_int(), sp -> sp.carrier };
+        (a1, id) = sym_var(arena, index, c);
+        (a1, assumptions, id, refusal_ok())
+      } else {
+        (
+          arena,
+          assumptions,
+          0,
+          ref_unsupported_zir_region(region, "captured outer-region or invalid value handle"),
+        )
+      },
+      #nodeOutput(nid, _) -> lift_node(module, region, nid, assumptions, lifted, arena),
+    }
+  }
+}
+
+/// Worklist frame for iterative ZIR DAG lifting.
+///
+/// ## Fields
+/// - [vid]: `ValueId` to lift.
+/// - [ready]: `true` when input values have already been scheduled.
+struct LiftFrame { vid: int, ready: bool }
+
+/// Returns a default [LiftFrame] for typed array-indexing fallbacks.
+local lift_frame_empty() -> LiftFrame = LiftFrame(vid: 0, ready: false);
+
+/// Pushes [v] onto an $O(1)$ cursor-indexed [LiftFrame] stack `(stk, sp)`.
+local lstk_push(stk: [LiftFrame], sp: int, v: LiftFrame) -> ([LiftFrame], int) {
+  if sp < stk.len { (stk.set(sp, v) else #outOfBounds -> [], sp + 1) } else { (stk.push(v), sp + 1) }
+}
+
+/// Pushes input operands of value [vid] onto `(stk, sp)` in reverse order when [vid] is a node output.
+local push_value_inputs(module: ZirModule, vid: int, stk: [LiftFrame], sp: int) -> ([LiftFrame], int) {
+  if vid < 0 || vid >= module.values.len { (stk, sp) } else {
+    vd = module.values[vid] else #outOfBounds -> vdef_empty();
+    match vd.origin {
+      #regionParam(_, _) -> (stk, sp),
+      #nodeOutput(nid, _) -> {
+        inps = match zir_node_inputs(module, nid) { #none -> [], #some(xs) -> xs };
+        pushed = loop {
+          initial k = inps.len - 1;
+          initial .s = stk;
+          initial .p = sp;
+          while k >= 0;
+          (s2, p2) = lstk_push(s, p, LiftFrame(vid: get_int(inps, k, 0), ready: false));
+          s' = s2;
+          p' = p2;
+          k' = k - 1;
+        };
+        (pushed.s, pushed.p)
+      },
+    }
+  }
+}
+
+/// Iteratively lifts the pure value DAG rooted at [root] inside [region] into [arena].
+local lift_value_dag(
+  module: ZirModule,
+  region: int,
+  root: int,
+  assumptions: BinderAssumptions,
+  arena: SymArena,
+) -> (SymArena, BinderAssumptions, int, SymRefusal) {
+  res = loop {
+    initial state = fast_set_new();
+    initial stk = [LiftFrame(vid: root, ready: false)];
+    initial sp = 1;
+    initial .lifted: Map(int, int) = Map();
+    initial .ar = arena;
+    initial .assump = assumptions;
+    initial .err = refusal_ok();
+    while sp > 0 && !refusal_is_err(err);
+    sp1 = sp - 1;
+    top = stk[sp1] else #outOfBounds -> lift_frame_empty();
+    if top.ready {
+      (a1, u1, sym, e1) = lift_single_value(module, region, top.vid, assump, lifted, ar);
+      ar' = a1;
+      assump' = u1;
+      if refusal_is_err(e1) {
+        err' = e1;
+      } else {
+        lifted' = lifted.set(top.vid, sym);
+      };
+      sp' = sp1;
+    } else if fast_set_contains(state, top.vid) {
+      sp' = sp1;
+    } else {
+      state' = fast_set_insert(state, top.vid);
+      (s1, p1) = lstk_push(stk, sp1, LiftFrame(vid: top.vid, ready: true));
+      (s2, p2) = push_value_inputs(module, top.vid, s1, p1);
+      stk' = s2;
+      sp' = p2;
+    };
+  };
+  if refusal_is_err(res.err) { (res.ar, res.assump, 0, res.err) } else {
+    (res.ar, res.assump, res.lifted.get(root) else #notFound -> 0, refusal_ok())
+  }
+}
+
+/// Extracts indexed `BinderAssumptions` from every parameter of [reg] inside [module].
+local extract_region_assumptions(module: ZirModule, region: int, reg: Region) -> (
+  BinderAssumptions,
+  SymRefusal,
+) {
+  res = loop i {
+    initial .assump = binder_assumptions_new();
+    initial .err = refusal_ok();
+    while i < reg.params.len && !refusal_is_err(err);
+    pvid = get_int(reg.params, i, -1);
+    fact = match zir_edge_fact(module, pvid) { #none -> edge_fact_unknown(), #some(f) -> f };
+    (carrier, mf, ok) = extract_param_carrier(fact.ty);
+    if !ok {
+      err' = ref_unsupported_zir_region(region, "parameter type is outside numeric/Boolean scalar carriers");
+    } else {
+      s0 = binder_spec_with_may_fail(binder_spec_new(carrier), mf);
+      s1 = match fact.domain { #none -> s0, dom -> binder_spec_with_domain(s0, dom) };
+      s2 = if pvid >= 0 && pvid < module.values.len {
+        vd = module.values[pvid] else #outOfBounds -> vdef_empty();
+        match vd.name { #none -> s1, #some(nm) -> binder_spec_with_name_hint(s1, nm) }
+      } else { s1 };
+      (a_next, _) = binder_assumptions_push(assump, s2);
+      assump' = a_next;
+    };
+  };
+  (res.assump, res.err)
+}
+
+/// Lifts the pure single-result numeric/Boolean subgraph of [region] in [module] into [arena].
+///
+/// Mirrors Rust `zir::from_zir_region`.
+///
+/// ## Params
+/// - [module]: source `ZirModule`.
+/// - [region]: target `RegionId`.
+/// - [arena]: destination `SymArena`.
+///
+/// ## Returns
+/// [ZirLiftOutcome].
+from_zir_region(module: ZirModule, region: int, arena: SymArena) -> ZirLiftOutcome {
+  if region < 0 || region >= module.regions.len {
+    ZirLiftOutcome(
+      arena:,
+      bundle: zir_sym_bundle_empty(),
+      refusal: ref_unsupported_zir_region(region, "region out of bounds"),
+    )
+  } else {
+    reg = module.regions[region] else #outOfBounds -> region_empty();
+    if reg.results.len != 1 {
+      ZirLiftOutcome(
+        arena:,
+        bundle: zir_sym_bundle_empty(),
+        refusal: ref_unsupported_zir_region(region, "symbolic lift requires exactly one region result"),
+      )
+    } else {
+      (init_assump, perr) = extract_region_assumptions(module, region, reg);
+      if refusal_is_err(perr) { ZirLiftOutcome(arena:, bundle: zir_sym_bundle_empty(), refusal: perr) } else {
+        root_vid = get_int(reg.results, 0, 0);
+        (a1, final_assump, expr, lerr) = lift_value_dag(module, region, root_vid, init_assump, arena);
+        if refusal_is_err(lerr) {
+          ZirLiftOutcome(arena: a1, bundle: zir_sym_bundle_empty(), refusal: lerr)
+        } else {
+          rc = sym_arena_carrier(a1, expr) else #none -> carrier_int();
+          bnd = ZirSymBundle(expr:, assumptions: final_assump, result_carrier: rc);
+          ZirLiftOutcome(arena: a1, bundle: bnd, refusal: refusal_ok())
+        }
+      }
+    }
+  }
+}

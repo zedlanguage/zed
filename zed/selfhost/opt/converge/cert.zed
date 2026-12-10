@@ -1,0 +1,214 @@
+//! Independent fail-closed convergence certificate verifier for `opt.converge`.
+//!
+//! Mirrors: crates/zed-opt/src/converge/cert.rs (`verify_converge_cert`, `verify_steps_replay`, and
+//! `verify_signatures_preserved`) in pure `SyntaxMode::DotAssign` Zed directly over live `zir.validate`,
+//! `zir.hash`, `zir.rc_insert`, and `zir.rc_verify`.
+//!
+//! ## Invariants
+//! - Verification runs structural validation, BLAKE3 endpoint hashes, certificate digest integrity, function
+//!   signature preservation, independent step replay, and full Perceus RC balance (`plan_module_rc` +
+//!   `verify_rc_balance`) in strict fail-closed order.
+
+import hash.digest.{Digest, digest_eq};
+
+import intern.interner.{StringInterner};
+
+import opt.converge.analyze.{find_convergence_matches};
+
+import opt.converge.analyze_util.{same_val_type};
+
+import opt.converge.emit_ir.{apply_convergence_matches};
+
+import opt.converge.types.{
+  ConvergeCert,
+  ConvergeError,
+  ConvergeStep,
+  FixpointMatch,
+  compute_converge_cert_digest,
+  converge_kind_eq,
+  converge_step_empty,
+  fixpoint_match_none,
+};
+
+import zir.arr.{get_int};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.hash.util.{default_func_def, default_region};
+
+import zir.ir.{FuncDef, Region, ZirModule};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_verify.{verify_rc_balance};
+
+import zir.validate.{validate_module};
+
+/// Tests equality of two optional `FuncId` entries (`#none | #some(int)`).
+local opt_func_eq(a: #none | #some(int), b: #none | #some(int)) -> bool = match (a, b) {
+  (#none, #none) -> true,
+  (#some(x), #some(y)) -> x == y,
+  _ -> false,
+};
+
+/// Verifies that every function in [before] and [after] preserves export status and exact param/result types.
+local verify_signatures_preserved(before: ZirModule, after: ZirModule) -> #ok | ConvergeError {
+  if before.funcs.len != after.funcs.len || !opt_func_eq(before.entry, after.entry) {
+    #certMismatch("function table or entry mismatch")
+  } else {
+    all_ok = loop fid {
+      initial .ok = true;
+      while fid < before.funcs.len && ok;
+      bf: FuncDef = before.funcs[fid] else #outOfBounds -> default_func_def();
+      af: FuncDef = after.funcs[fid] else #outOfBounds -> default_func_def();
+      if bf.body < 0 || bf.body >= before.regions.len || af.body < 0 || af.body >= after.regions.len {
+        ok' = false;
+      } else {
+        br: Region = before.regions[bf.body] else #outOfBounds -> default_region();
+        ar: Region = after.regions[af.body] else #outOfBounds -> default_region();
+        if bf.exported != af.exported || br.params.len != ar.params.len || br.results.len != ar.results.len {
+          ok' = false;
+        } else {
+          p_ok = loop pi {
+            initial .pok = true;
+            while pi < br.params.len && pok;
+            if !same_val_type(before, get_int(br.params, pi, -1), after, get_int(ar.params, pi, -1)) {
+              pok' = false;
+            };
+          }.pok;
+          r_ok = loop ri {
+            initial .rok = p_ok;
+            while ri < br.results.len && rok;
+            if !same_val_type(before, get_int(br.results, ri, -1), after, get_int(ar.results, ri, -1)) {
+              rok' = false;
+            };
+          }.rok;
+          if !r_ok {
+            ok' = false;
+          };
+        };
+      };
+    }.ok;
+    if all_ok then #ok else #certMismatch("function signature mismatch after convergence")
+  }
+}
+
+/// Checks step index bounds and non-self callee invariant across [steps].
+local verify_step_bounds(steps: [ConvergeStep], fn_count: int) -> #ok | ConvergeError = loop i {
+  initial .res: #ok | ConvergeError = #ok;
+  while i < steps.len && res is #ok;
+  s: ConvergeStep = steps[i] else #outOfBounds -> converge_step_empty();
+  if s.func_index < 0 || s.func_index >= fn_count || s.step_callee < 0 || s.step_callee >= fn_count {
+    res' = #certMismatch("step function or callee index out of bounds");
+  } else if s.func_index == s.step_callee {
+    res' = #certMismatch("step callee cannot equal converged function");
+  };
+}.res;
+
+/// Independently re-runs pattern discovery on [before] and checks every recorded step and final digest.
+local verify_steps_replay(
+  before: ZirModule,
+  after_h: Digest,
+  steps: [ConvergeStep],
+  interner: StringInterner,
+) -> #ok | ConvergeError = match verify_step_bounds(steps, before.funcs.len) {
+  #ok -> if steps.len == 0 { #ok } else {
+    matches = find_convergence_matches(before, interner);
+    empty_by: Map(int, int) = Map();
+    by_func = loop i {
+      initial .mp = empty_by;
+      while i < matches.len;
+      m: FixpointMatch = matches[i] else #outOfBounds -> fixpoint_match_none();
+      mp' = mp.set(m.fid, i);
+    }.mp;
+    empty_seen: Map(int, bool) = Map();
+    checked = loop i {
+      initial seen = empty_seen;
+      initial .replay: [FixpointMatch] = [];
+      initial .res: #ok | ConvergeError = #ok;
+      while i < steps.len && res is #ok;
+      s: ConvergeStep = steps[i] else #outOfBounds -> converge_step_empty();
+      if seen.contains(s.func_index) {
+        res' = #certMismatch("duplicate convergence step for same function");
+      } else {
+        seen' = seen.set(s.func_index, true);
+        midx = by_func.get(s.func_index) else #notFound -> -1;
+        if midx < 0 {
+          res' = #certMismatch("recorded convergence step not independently justified on input ZIR");
+        } else {
+          found: FixpointMatch = matches[midx] else #outOfBounds -> fixpoint_match_none();
+          if found.step_callee != s.step_callee || !converge_kind_eq(found.kind, s.kind) {
+            res' = #certMismatch("recorded convergence step callee or kind mismatch");
+          } else {
+            replay' = replay.push(found);
+          };
+        };
+      };
+    };
+    match checked.res {
+      #ok -> {
+        replayed = apply_convergence_matches(before, checked.replay);
+        match alpha_hash_module(replayed, interner) {
+          #err(e) -> #invalidZir(e),
+          replayed_h -> if !digest_eq(replayed_h, after_h) {
+            #certMismatch("independent convergence replay digest mismatch")
+          } else { #ok },
+        }
+      },
+      err -> err,
+    }
+  },
+  err -> err,
+};
+
+/// Checks full Perceus RC planning and balance invariants on converged module [after].
+local verify_converged_rc_balance(after: ZirModule) -> #ok | ConvergeError = match plan_module_rc(after) {
+  #err(e) -> #rcPlan(e),
+  #ok(rc) -> match verify_rc_balance(after, rc) { #ok -> #ok, #err(e) -> #rcPlan(e) },
+};
+
+/// Independently validates [cert] against `([before], [after])` in fail-closed order.
+///
+/// Mirrors `verify_converge_cert` in `crates/zed-opt/src/converge/cert.rs`.
+///
+/// ## Params
+/// - [before]: Pre-convergence `ZirModule`.
+/// - [after]: Post-convergence `ZirModule`.
+/// - [cert]: `ConvergeCert` to verify.
+/// - [interner]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// `#ok` iff all structural, digest, signature, replay, and Perceus RC checks pass, else `ConvergeError`.
+verify_converge_cert(before: ZirModule, after: ZirModule, cert: ConvergeCert, interner: StringInterner) -> #ok
+  | ConvergeError = match validate_module(before) {
+  #err(e) -> #invalidZir(e),
+  #ok -> match validate_module(after) {
+    #err(e) -> #invalidZir(e),
+    #ok -> match alpha_hash_module(before, interner) {
+      #err(e) -> #invalidZir(e),
+      before_h -> match alpha_hash_module(after, interner) {
+        #err(e) -> #invalidZir(e),
+        after_h -> if !digest_eq(before_h, cert.initial_hash) {
+          #certMismatch("initial module digest mismatch")
+        } else if !digest_eq(after_h, cert.final_addr) {
+          #certMismatch("final module digest mismatch")
+        } else if cert.steps.len == 0 && !digest_eq(before_h, after_h) {
+          #certMismatch("module digest changed with zero recorded convergence steps")
+        } else {
+          want_digest = compute_converge_cert_digest(cert.initial_hash, cert.final_addr, cert.steps);
+          if !digest_eq(want_digest, cert.cert_digest) {
+            #certMismatch("certificate BLAKE3 digest mismatch")
+          } else {
+            match verify_signatures_preserved(before, after) {
+              #ok -> match verify_steps_replay(before, after_h, cert.steps, interner) {
+                #ok -> verify_converged_rc_balance(after),
+                err -> err,
+              },
+              err -> err,
+            }
+          }
+        },
+      },
+    },
+  },
+};

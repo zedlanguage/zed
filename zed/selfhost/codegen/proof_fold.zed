@@ -1,0 +1,452 @@
+//! Domain interval arithmetic, compile-time scalar folding, and region preorder for `proof_opts`.
+//!
+//! Mirrors: crates/zed-codegen/src/proof_fold.rs
+
+import codegen.s2_core.bits.{fits_i64, i64_max, i64_min, i64_wrapping_div_euclid, i64_wrapping_rem_euclid};
+
+import num.float.{CANON_F32_NAN_BITS, canon_f64_to_bits, f64_to_bits};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_bits, canon_f32_to_f64};
+
+import zir.facts.{DomainSummary};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Closed exact integer interval `[lo, hi]` tracked during proof optimization.
+struct IntBounds { lo: int, hi: int }
+
+/// Scalar constant known statically during lowering.
+type ConstScalar = #unit | #bool(bool) | #int(int) | #f32Bits(int) | #f64Bits(int);
+
+/// Counts of proof-driven optimizations applied across a module.
+struct OptStats {
+  unboxed_scalars: int,
+  elided_div_zero_checks: int,
+  elided_overflow_checks: int,
+  elided_bounds_checks: int,
+  const_folded: int,
+  eliminated_branches: int,
+  dce_eliminated: int,
+  lvn_eliminated: int,
+  reuse_sites: int,
+  contified_lambdas: int,
+  tail_calls_lowered: int,
+}
+
+/// Returns zero-initialized [OptStats].
+opt_stats_zero() -> OptStats {
+  OptStats(
+    unboxed_scalars: 0,
+    elided_div_zero_checks: 0,
+    elided_overflow_checks: 0,
+    elided_bounds_checks: 0,
+    const_folded: 0,
+    eliminated_branches: 0,
+    dce_eliminated: 0,
+    lvn_eliminated: 0,
+    reuse_sites: 0,
+    contified_lambdas: 0,
+    tail_calls_lowered: 0,
+  )
+}
+
+/// Per-node optimization decisions consumed by SSA lowering.
+struct NodeOptInfo {
+  is_dead: bool,
+  cse_alias: #none | #some(ValueId),
+  const_fold: #none | #some(ConstScalar),
+  elide_div_zero: bool,
+  elide_overflow: bool,
+  elide_bounds: bool,
+  static_gamma_branch: #none | #some(int),
+  reuse_from: #none | #some(ValueId),
+}
+
+/// Returns default empty [NodeOptInfo].
+node_opt_info_default() -> NodeOptInfo {
+  NodeOptInfo(
+    is_dead: false,
+    cse_alias: #none,
+    const_fold: #none,
+    elide_div_zero: false,
+    elide_overflow: false,
+    elide_bounds: false,
+    static_gamma_branch: #none,
+    reuse_from: #none,
+  )
+}
+
+/// Minimum `i128` representable bound (`-2^127`).
+local i128_min() -> int = -shl(1, 127);
+
+/// Maximum `i128` representable bound (`2^127 - 1`).
+local i128_max() -> int = shl(1, 127) - 1;
+
+/// Returns `true` iff [x] lies within signed 128-bit range.
+local fits_i128(x: int) -> bool = x >= i128_min() && x <= i128_max();
+
+/// Extracts closed signed 128-bit interval bounds from [dom], or `#none`.
+domain_i128_bounds(dom: DomainSummary) -> #none | #some(IntBounds) {
+  if dom.is_bottom { #none } else {
+    cong_b: #none | #some(IntBounds) = match dom.congruence {
+      #none -> #none,
+      c -> if c.modulus == 0 && fits_i128(c.rem) then #some(IntBounds(lo: c.rem, hi: c.rem)) else #none,
+    };
+    match cong_b {
+      #some(b) -> #some(b),
+      #none -> {
+        fs_b: #none | #some(IntBounds) = match dom.finite_set {
+          #none -> #none,
+          #some(vals) -> if vals.len == 0 { #none } else {
+            st = loop i {
+              initial .lo = i128_max();
+              initial .hi = i128_min();
+              initial .ok = true;
+              while i < vals.len && ok;
+              x = vals[i] else #outOfBounds -> 0;
+              if !fits_i128(x) {
+                ok' = false;
+              } else {
+                if x < lo {
+                  lo' = x;
+                };
+                if x > hi {
+                  hi' = x;
+                };
+              };
+            };
+            if st.ok then #some(IntBounds(lo: st.lo, hi: st.hi)) else #none
+          },
+        };
+        match fs_b {
+          #some(b) -> #some(b),
+          #none -> match dom.interval {
+            #none -> #none,
+            iv -> match iv.lo {
+              #none -> #none,
+              #some(lo) -> match iv.hi {
+                #none -> #none,
+                #some(hi) -> if fits_i128(lo) && fits_i128(hi) && lo <= hi {
+                  #some(IntBounds(lo:, hi:))
+                } else { #none },
+              },
+            },
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Returns `true` iff [dom] proves values fit strictly within `[i64::MIN..=i64::MAX]`.
+domain_fits_signed_i64(dom: DomainSummary) -> bool {
+  match domain_i128_bounds(dom) { #none -> false, #some(b) -> b.lo >= i64_min() && b.hi <= i64_max() }
+}
+
+/// Returns `#some(k)` when [dom] denotes a single exact `i64` constant.
+domain_singleton_i64(dom: DomainSummary) -> #none | #some(int) {
+  match domain_i128_bounds(dom) {
+    #none -> #none,
+    #some(b) -> if b.lo == b.hi && fits_i64(b.lo) then #some(b.lo) else #none,
+  }
+}
+
+/// Extracts optional [ConstScalar] and [IntBounds] from a ZIR [ConstVal].
+record_const_val(cv: ConstVal) -> (#none | #some(ConstScalar), #none | #some(IntBounds)) {
+  match cv {
+    #unit -> (#some(#unit), #none),
+    #bool(b) -> (#some(#bool(b)), #none),
+    #int(n) -> {
+      cs = if fits_i64(n) then #some(#int(n)) else #none;
+      bs = if fits_i128(n) then #some(IntBounds(lo: n, hi: n)) else #none;
+      (cs, bs)
+    },
+    #f64(f) -> (#some(#f64Bits(canon_f64_to_bits(f))), #none),
+    #f32(f) -> (#some(#f32Bits(canon_f32_to_bits(f))), #none),
+    _ -> (#none, #none),
+  }
+}
+
+/// Interval arithmetic over closed 128-bit bounds for `#add`, `#sub`, and `#mul`.
+local interval_binop(op: PrimOp, a: IntBounds, b: IntBounds) -> #none | #some(IntBounds) {
+  match op {
+    #add -> {
+      lo = a.lo + b.lo;
+      hi = a.hi + b.hi;
+      if fits_i128(lo) && fits_i128(hi) then #some(IntBounds(lo:, hi:)) else #none
+    },
+    #sub -> {
+      lo = a.lo - b.hi;
+      hi = a.hi - b.lo;
+      if fits_i128(lo) && fits_i128(hi) then #some(IntBounds(lo:, hi:)) else #none
+    },
+    _ -> {
+      p0 = a.lo * b.lo;
+      p1 = a.lo * b.hi;
+      p2 = a.hi * b.lo;
+      p3 = a.hi * b.hi;
+      if !fits_i128(p0) || !fits_i128(p1) || !fits_i128(p2) || !fits_i128(p3) { #none } else {
+        m1 = if p0 < p1 then p0 else p1;
+        m2 = if p2 < p3 then p2 else p3;
+        lo = if m1 < m2 then m1 else m2;
+        x1 = if p0 > p1 then p0 else p1;
+        x2 = if p2 > p3 then p2 else p3;
+        hi = if x1 > x2 then x1 else x2;
+        #some(IntBounds(lo:, hi:))
+      }
+    },
+  }
+}
+
+/// Checks overflow and div-by-zero trap elision for [op], updating bounds, [info], and [stats].
+check_arith_traps(
+  op: PrimOp,
+  inputs: [ValueId],
+  out: ValueId,
+  known_bounds: int ->? IntBounds,
+  info: NodeOptInfo,
+  stats: OptStats,
+) -> (int ->? IntBounds, NodeOptInfo, OptStats) {
+  if inputs.len == 1 {
+    a_id = inputs[0] else #outOfBounds -> -1;
+    check_unary_traps(op, a_id, out, known_bounds, info, stats)
+  } else if inputs.len == 2 {
+    a_id = inputs[0] else #outOfBounds -> -1;
+    b_id = inputs[1] else #outOfBounds -> -1;
+    check_binary_traps(op, a_id, b_id, out, known_bounds, info, stats)
+  } else { (known_bounds, info, stats) }
+}
+
+/// Unary overflow trap elision for `#neg` and `#abs`.
+local check_unary_traps(
+  op: PrimOp,
+  a_id: ValueId,
+  out: ValueId,
+  known_bounds: int ->? IntBounds,
+  info: NodeOptInfo,
+  stats: OptStats,
+) -> (int ->? IntBounds, NodeOptInfo, OptStats) {
+  match known_bounds.get(a_id) {
+    #notFound -> (known_bounds, info, stats),
+    ab -> match op {
+      #neg -> {
+        nlo = -ab.hi;
+        nhi = -ab.lo;
+        if fits_i128(nlo) && fits_i128(nhi) {
+          kb2 = known_bounds.set(out, IntBounds(lo: nlo, hi: nhi));
+          if fits_i64(nlo) && fits_i64(nhi) {
+            i1 = info with { elide_overflow = true };
+            s1 = stats with { elided_overflow_checks = stats.elided_overflow_checks + 1 };
+            (kb2, i1, s1)
+          } else { (kb2, info, stats) }
+        } else { (known_bounds, info, stats) }
+      },
+      #abs -> if ab.lo > i64_min() && ab.hi <= i64_max() {
+        al = if ab.lo < 0 then -ab.lo else ab.lo;
+        ah = if ab.hi < 0 then -ab.hi else ab.hi;
+        nhi = if al > ah then al else ah;
+        kb2 = known_bounds.set(out, IntBounds(lo: 0, hi: nhi));
+        i1 = info with { elide_overflow = true };
+        s1 = stats with { elided_overflow_checks = stats.elided_overflow_checks + 1 };
+        (kb2, i1, s1)
+      } else { (known_bounds, info, stats) },
+      _ -> (known_bounds, info, stats),
+    },
+  }
+}
+
+/// Binary overflow and div-by-zero trap elision for `#add`, `#sub`, `#mul`, `#div`, and `#mod`.
+local check_binary_traps(
+  op: PrimOp,
+  a_id: ValueId,
+  b_id: ValueId,
+  out: ValueId,
+  known_bounds: int ->? IntBounds,
+  info: NodeOptInfo,
+  stats: OptStats,
+) -> (int ->? IntBounds, NodeOptInfo, OptStats) {
+  match op {
+    #add -> check_bin_ovf(op, a_id, b_id, out, known_bounds, info, stats),
+    #sub -> check_bin_ovf(op, a_id, b_id, out, known_bounds, info, stats),
+    #mul -> check_bin_ovf(op, a_id, b_id, out, known_bounds, info, stats),
+    #div -> match known_bounds.get(b_id) {
+      #notFound -> (known_bounds, info, stats),
+      bb -> if bb.lo > 0 || bb.hi < 0 {
+        i1 = info with { elide_div_zero = true };
+        s1 = stats with { elided_div_zero_checks = stats.elided_div_zero_checks + 1 };
+        a_safe = match known_bounds.get(a_id) { #notFound -> false, ab -> ab.lo > i64_min() }
+          || bb.lo > -1
+          || bb.hi < -1;
+        if a_safe {
+          i2 = i1 with { elide_overflow = true };
+          s2 = s1 with { elided_overflow_checks = s1.elided_overflow_checks + 1 };
+          (known_bounds, i2, s2)
+        } else { (known_bounds, i1, s1) }
+      } else { (known_bounds, info, stats) },
+    },
+    #mod -> match known_bounds.get(b_id) {
+      #notFound -> (known_bounds, info, stats),
+      bb -> if bb.lo >= 1 {
+        i1 = info with { elide_div_zero = true, elide_overflow = true };
+        s1 = stats with { elided_div_zero_checks = stats.elided_div_zero_checks + 1 };
+        (known_bounds, i1, s1)
+      } else { (known_bounds, info, stats) },
+    },
+    _ -> (known_bounds, info, stats),
+  }
+}
+
+/// Interval-bounds overflow elision for `#add`, `#sub`, and `#mul`.
+local check_bin_ovf(
+  op: PrimOp,
+  a_id: ValueId,
+  b_id: ValueId,
+  out: ValueId,
+  known_bounds: int ->? IntBounds,
+  info: NodeOptInfo,
+  stats: OptStats,
+) -> (int ->? IntBounds, NodeOptInfo, OptStats) {
+  match known_bounds.get(a_id) {
+    #notFound -> (known_bounds, info, stats),
+    ab -> match known_bounds.get(b_id) {
+      #notFound -> (known_bounds, info, stats),
+      bb -> match interval_binop(op, ab, bb) {
+        #none -> (known_bounds, info, stats),
+        #some(rb) -> {
+          kb2 = known_bounds.set(out, rb);
+          if fits_i64(rb.lo) && fits_i64(rb.hi) {
+            i1 = info with { elide_overflow = true };
+            s1 = stats with { elided_overflow_checks = stats.elided_overflow_checks + 1 };
+            (kb2, i1, s1)
+          } else { (kb2, info, stats) }
+        },
+      },
+    },
+  }
+}
+
+/// Attempts compile-time constant folding of a pure unary or binary [PrimOp].
+try_fold_prim(op: PrimOp, inputs: [ValueId], consts: int ->? ConstScalar) -> #none | #some(ConstScalar) {
+  if inputs.len == 1 {
+    a_id = inputs[0] else #outOfBounds -> -1;
+    match consts.get(a_id) { #notFound -> #none, ca -> fold_unary_scalar(op, ca) }
+  } else if inputs.len == 2 {
+    a_id = inputs[0] else #outOfBounds -> -1;
+    b_id = inputs[1] else #outOfBounds -> -1;
+    match consts.get(a_id) {
+      #notFound -> #none,
+      ca -> match consts.get(b_id) { #notFound -> #none, cb -> fold_binary_scalar(op, ca, cb) },
+    }
+  } else { #none }
+}
+
+/// Folds a single-operand scalar constant operation.
+local fold_unary_scalar(op: PrimOp, ca: ConstScalar) -> #none | #some(ConstScalar) {
+  match ca {
+    #int(x) -> match op {
+      #neg -> if fits_i64(-x) then #some(#int(-x)) else #none,
+      #abs -> {
+        ax = if x < 0 then -x else x;
+        if fits_i64(ax) then #some(#int(ax)) else #none
+      },
+      #bitNot -> #some(#int(-x - 1)),
+      _ -> #none,
+    },
+    #bool(b) -> match op { #not -> #some(#bool(!b)), _ -> #none },
+    #f32Bits(bits) -> {
+      f = canon_f32_from_bits(bits);
+      match op {
+        #neg -> {
+          raw = canon_f32_to_bits(f);
+          if raw == CANON_F32_NAN_BITS { #some(#f32Bits(raw)) } else {
+            #some(#f32Bits(bitXor(raw, shl(1, 31))))
+          }
+        },
+        #abs -> {
+          raw = canon_f32_to_bits(f);
+          if raw == CANON_F32_NAN_BITS { #some(#f32Bits(raw)) } else {
+            #some(#f32Bits(bitAnd(raw, shl(1, 31) - 1)))
+          }
+        },
+        _ -> #none,
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Folds a two-operand scalar constant operation.
+local fold_binary_scalar(op: PrimOp, ca: ConstScalar, cb: ConstScalar) -> #none | #some(ConstScalar) {
+  match ca {
+    #int(x) -> match cb { #int(y) -> fold_int_bin(op, x, y), _ -> #none },
+    #bool(x) -> match cb { #bool(y) -> fold_bool_bin(op, x, y), _ -> #none },
+    #f32Bits(xb) -> match cb { #f32Bits(yb) -> fold_f32_cmp(op, xb, yb), _ -> #none },
+    _ -> #none,
+  }
+}
+
+/// Folds exact `i64` binary operations without overflow.
+local fold_int_bin(op: PrimOp, x: int, y: int) -> #none | #some(ConstScalar) {
+  match op {
+    #add -> if fits_i64(x + y) then #some(#int(x + y)) else #none,
+    #sub -> if fits_i64(x - y) then #some(#int(x - y)) else #none,
+    #mul -> if fits_i64(x * y) then #some(#int(x * y)) else #none,
+    #div -> if y != 0 && !(x == i64_min() && y == -1) { #some(#int(i64_wrapping_div_euclid(x, y))) } else {
+      #none
+    },
+    #mod -> if y >= 1 then #some(#int(i64_wrapping_rem_euclid(x, y))) else #none,
+    #eq -> #some(#bool(x == y)),
+    #ne -> #some(#bool(x != y)),
+    #lt -> #some(#bool(x < y)),
+    #le -> #some(#bool(x <= y)),
+    #gt -> #some(#bool(x > y)),
+    #ge -> #some(#bool(x >= y)),
+    #bitAnd -> #some(#int(bitAnd(x, y))),
+    #bitOr -> #some(#int(bitOr(x, y))),
+    #bitXor -> #some(#int(bitXor(x, y))),
+    _ -> #none,
+  }
+}
+
+/// Folds boolean binary operations.
+local fold_bool_bin(op: PrimOp, x: bool, y: bool) -> #none | #some(ConstScalar) {
+  match op {
+    #and -> #some(#bool(x && y)),
+    #or -> #some(#bool(x || y)),
+    #xor -> #some(#bool(x != y)),
+    #eq -> #some(#bool(x == y)),
+    #ne -> #some(#bool(x != y)),
+    _ -> #none,
+  }
+}
+
+/// Folds canonical `f32` relational operations via widened `f64` values.
+local fold_f32_cmp(op: PrimOp, xb: int, yb: int) -> #none | #some(ConstScalar) {
+  x = canon_f32_to_f64(canon_f32_from_bits(xb));
+  y = canon_f32_to_f64(canon_f32_from_bits(yb));
+  _ = f64_to_bits(x);
+  match op {
+    #eq -> #some(#bool(x == y)),
+    #ne -> #some(#bool(x != y)),
+    #lt -> #some(#bool(x < y)),
+    #le -> #some(#bool(x <= y)),
+    #gt -> #some(#bool(x > y)),
+    #ge -> #some(#bool(x >= y)),
+    _ -> #none,
+  }
+}
+
+/// Resolves a statically known `Gamma` branch selector index, or `#none`.
+static_gamma_choice(consts: int ->? ConstScalar, sel: ValueId, br_count: int) -> #none | #some(int) {
+  match consts.get(sel) {
+    #notFound -> #none,
+    #bool(b) -> {
+      idx = if b then 1 else 0;
+      if idx < br_count then #some(idx) else #none
+    },
+    #int(k) -> if k >= 0 && k < br_count then #some(k) else #none,
+    _ -> #none,
+  }
+}

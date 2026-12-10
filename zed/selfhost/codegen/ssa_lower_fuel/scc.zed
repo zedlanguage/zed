@@ -1,0 +1,407 @@
+//! `O(V + E)` call-graph SCC analysis for shared `@fuel(n)` runtime counters across recursive SCCs.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_lower_fuel/scc.rs
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_push_all_children, s3_region_at};
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{NodeId, node_id};
+
+import ds.scc.{tarjan_scc};
+
+import zir.arr.{OptInt};
+
+import zir.intrinsics_tiers.{TierVariantEntry};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+/// Per-function runtime `@fuel(n)` execution step budgets mirroring `zed_codegen::FuelLimits`.
+///
+/// ## Fields
+/// - [limits]: Map from `FuncId` to step budget.
+/// - [limit_keys]: Insertion-ordered `FuncId` keys present in [limits].
+/// - [scc_overrides]: Optional precomputed `FuncId -> scc_id` overrides.
+/// - [override_keys]: Insertion-ordered `FuncId` keys present in [scc_overrides].
+struct FuelLimits {
+  limits: Map(int, int),
+  limit_keys: [FuncId],
+  scc_overrides: Map(int, int),
+  override_keys: [FuncId],
+}
+
+/// Creates an empty [FuelLimits] table.
+///
+/// ## Returns
+/// Empty [FuelLimits].
+fuel_limits_new() -> FuelLimits = FuelLimits(
+  limits: Map(),
+  limit_keys: [],
+  scc_overrides: Map(),
+  override_keys: [],
+);
+
+/// Inserts or replaces the runtime `@fuel(limit)` budget for [func] in `O(1)`.
+///
+/// ## Params
+/// - [fl]: Target [FuelLimits].
+/// - [func]: Target `FuncId`.
+/// - [limit]: Step budget.
+///
+/// ## Returns
+/// Updated [FuelLimits].
+fuel_limits_insert(fl: FuelLimits, func: FuncId, limit: int) -> FuelLimits {
+  keys = if fl.limits.contains(func) then fl.limit_keys else fl.limit_keys.push(func);
+  fl with { limits = fl.limits.set(func, limit), limit_keys = keys }
+}
+
+/// Inserts [limit] for [func] only if not already configured.
+///
+/// ## Params
+/// - [fl]: Target [FuelLimits].
+/// - [func]: Target `FuncId`.
+/// - [limit]: Step budget.
+///
+/// ## Returns
+/// Updated [FuelLimits].
+fuel_limits_insert_if_absent(fl: FuelLimits, func: FuncId, limit: int) -> FuelLimits {
+  if fl.limits.contains(func) then fl else fuel_limits_insert(fl, func, limit)
+}
+
+/// Returns the configured fuel budget for [func], or `#none`.
+///
+/// ## Params
+/// - [fl]: Target [FuelLimits].
+/// - [func]: Target `FuncId`.
+///
+/// ## Returns
+/// `#some(limit)` or `#none`.
+fuel_limits_limit_of(fl: FuelLimits, func: FuncId) -> #none | #some(int) = match fl.limits.get(func) {
+  #notFound -> #none,
+  v -> #some(v),
+};
+
+/// Returns `true` when [fl] has no configured fuel budgets.
+///
+/// ## Params
+/// - [fl]: Target [FuelLimits].
+///
+/// ## Returns
+/// `true` iff empty.
+fuel_limits_is_empty(fl: FuelLimits) -> bool = fl.limits.len == 0;
+
+/// Returns the number of configured fuel budgets in [fl].
+///
+/// ## Params
+/// - [fl]: Target [FuelLimits].
+///
+/// ## Returns
+/// Count of configured functions.
+fuel_limits_len(fl: FuelLimits) -> int = fl.limits.len;
+
+/// Remaps all `FuncId` keys in [fl] through a dense tree-shaking [func_remap] table in `O(|fl|)`.
+///
+/// ## Params
+/// - [fl]: Source [FuelLimits].
+/// - [func_remap]: Dense remap from old `FuncId` to `OptInt`.
+///
+/// ## Returns
+/// Remapped [FuelLimits].
+fuel_limits_remap(fl: FuelLimits, func_remap: [OptInt]) -> FuelLimits {
+  s1 = loop i {
+    initial .acc = fuel_limits_new();
+    while i < fl.limit_keys.len;
+    old = fl.limit_keys[i] else #outOfBounds -> -1;
+    if old >= 0 && old < func_remap.len {
+      acc' = match func_remap[old] else #outOfBounds -> #none {
+        #some(nf) -> match fl.limits.get(old) { #notFound -> acc, lim -> fuel_limits_insert(acc, nf, lim) },
+        #none -> acc,
+      };
+    };
+  }.acc;
+  r = loop i {
+    initial .ov = s1.scc_overrides;
+    initial .ok = s1.override_keys;
+    while i < fl.override_keys.len;
+    old = fl.override_keys[i] else #outOfBounds -> -1;
+    if old >= 0 && old < func_remap.len {
+      (ov2, ok2) = match func_remap[old] else #outOfBounds -> #none {
+        #some(nf) -> match fl.scc_overrides.get(old) {
+          #notFound -> (ov, ok),
+          scc -> (ov.set(nf, scc), if !ov.contains(nf) then ok.push(nf) else ok),
+        },
+        #none -> (ov, ok),
+      };
+      ov' = ov2;
+      ok' = ok2;
+    };
+  };
+  s1 with { scc_overrides = r.ov, override_keys = r.ok }
+}
+
+/// Module-wide fueled SCC partition and SCC-expanded [FuelLimits].
+///
+/// ## Fields
+/// - [effective]: Effective per-function entry fuel budgets propagated across mutual SCCs.
+/// - [scc_of]: Map from fueled `FuncId` to its dense SCC ID.
+/// - [scc_keys]: Insertion-ordered `FuncId` keys in [scc_of].
+struct FuelSccPlan { effective: FuelLimits, scc_of: Map(int, int), scc_keys: [FuncId] }
+
+/// Creates an empty [FuelSccPlan].
+///
+/// ## Returns
+/// Empty [FuelSccPlan].
+fuel_scc_plan_empty() -> FuelSccPlan = FuelSccPlan(effective: fuel_limits_new(), scc_of: Map(), scc_keys: []);
+
+/// Attaches a canonical [FuelSccPlan] onto [fl] so every lowering tier shares one SCC map.
+///
+/// ## Params
+/// - [fl]: Base [FuelLimits].
+/// - [plan]: Precomputed [FuelSccPlan].
+///
+/// ## Returns
+/// Updated [FuelLimits].
+fuel_limits_with_scc_plan(fl: FuelLimits, plan: FuelSccPlan) -> FuelLimits = fl with {
+  scc_overrides = plan.scc_of,
+  override_keys = plan.scc_keys,
+};
+
+/// Propagates fuel limits and SCC IDs from base functions to per-tier variants.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [plan]: Current [FuelSccPlan].
+///
+/// ## Returns
+/// Updated [FuelSccPlan].
+local propagate_tier_variants(zir: ZirModule, plan: FuelSccPlan) -> FuelSccPlan {
+  r = loop i {
+    initial .eff = plan.effective;
+    initial .sm = plan.scc_of;
+    initial .sk = plan.scc_keys;
+    while i < zir.tier_variants.len;
+    tv = zir.tier_variants[i]
+      else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
+    (eff2, sm2, sk2) = match fuel_limits_limit_of(eff, tv.base_func) {
+      #none -> (eff, sm, sk),
+      #some(lim) -> {
+        sid = sm.get(tv.base_func) else #notFound -> tv.base_func;
+        sk1 = if sm.contains(tv.base_func) then sk else sk.push(tv.base_func);
+        sm1 = sm.set(tv.base_func, sid);
+        sk_n = if sm1.contains(tv.variant_func) then sk1 else sk1.push(tv.variant_func);
+        (fuel_limits_insert_if_absent(eff, tv.variant_func, lim), sm1.set(tv.variant_func, sid), sk_n)
+      },
+    };
+    eff' = eff2;
+    sm' = sm2;
+    sk' = sk2;
+  };
+  FuelSccPlan(effective: r.eff, scc_of: r.sm, scc_keys: r.sk)
+}
+
+/// Builds a [FuelSccPlan] from precomputed canonical SCC overrides on [fuel].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [fuel]: Fuel limits with non-empty `scc_overrides`.
+///
+/// ## Returns
+/// Constructed [FuelSccPlan].
+local build_from_overrides(zir: ZirModule, fuel: FuelLimits) -> FuelSccPlan {
+  n = zir.funcs.len;
+  min_by_scc = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < fuel.override_keys.len;
+    fid = fuel.override_keys[i] else #outOfBounds -> -1;
+    if fid >= 0 && fid < n {
+      scc_id = fuel.scc_overrides.get(fid) else #notFound -> -1;
+      m' = match fuel_limits_limit_of(fuel, fid) {
+        #none -> m,
+        #some(lim) -> {
+          cur = m.get(scc_id) else #notFound -> lim;
+          m.set(scc_id, if lim < cur then lim else cur)
+        },
+      };
+    };
+  }.m;
+  st = loop i {
+    initial .eff = fuel;
+    initial .sm: Map(int, int) = Map();
+    initial .sk: [FuncId] = [];
+    while i < fuel.override_keys.len;
+    fid = fuel.override_keys[i] else #outOfBounds -> -1;
+    if fid >= 0 && fid < n {
+      scc_id = fuel.scc_overrides.get(fid) else #notFound -> -1;
+      (eff2, sm2, sk2) = match min_by_scc.get(scc_id) {
+        #notFound -> (eff, sm, sk),
+        slim -> (
+          fuel_limits_insert_if_absent(eff, fid, slim),
+          sm.set(fid, scc_id),
+          if !sm.contains(fid) then sk.push(fid) else sk,
+        ),
+      };
+      eff' = eff2;
+      sm' = sm2;
+      sk' = sk2;
+    };
+  };
+  propagate_tier_variants(zir, FuelSccPlan(effective: st.eff, scc_of: st.sm, scc_keys: st.sk))
+}
+
+/// Builds the direct-call `DiGraph` over all functions in [zir].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+///
+/// ## Returns
+/// Built call-graph [SccResult] from Tarjan's algorithm.
+local compute_call_sccs(zir: ZirModule) -> [[int]] {
+  n = zir.funcs.len;
+  gb = loop fid {
+    initial .cur_gb = digraph_builder_with_nodes(n);
+    while fid < n;
+    src = node_id(fid);
+    cur_gb' = loop {
+      initial .g = cur_gb;
+      initial work: [RegionId] = [s3_func_at(zir, fid).body];
+      while work.len > 0;
+      match work.pop() {
+        #empty -> {
+          work' = [];
+        },
+        (rest, rid) -> {
+          reg = s3_region_at(zir, rid);
+          st = loop i {
+            initial .gg = g;
+            initial .wk = rest;
+            while i < reg.nodes.len;
+            nid = reg.nodes[i] else #outOfBounds -> -1;
+            if nid >= 0 && nid < zir.nodes.len {
+              match s3_node_at(zir, nid).kind {
+                #apply(#direct(callee)) -> if callee >= 0 && callee < n {
+                  gg' = digraph_builder_add_edge(gg, src, node_id(callee));
+                },
+                k -> {
+                  wk' = s3_push_all_children(zir, k, wk);
+                },
+              };
+            };
+          };
+          g' = st.gg;
+          work' = st.wk;
+        },
+      };
+    }.g;
+  }.cur_gb;
+  sccs = tarjan_scc(digraph_builder_build(gb));
+  empty_nodes: [NodeId] = [];
+  loop ci {
+    initial .out: [[int]] = [];
+    while ci < sccs.components.len;
+    comp = sccs.components[ci] else #outOfBounds -> empty_nodes;
+    ids = loop j {
+      initial .row: [int] = [];
+      while j < comp.len;
+      row' = row.push((comp[j] else #outOfBounds -> node_id(0)).raw);
+    }.row;
+    out' = out.push(ids);
+  }.out
+}
+
+/// Computes call-graph SCCs in `O(V + E)` via Tarjan's algorithm and propagates fuel budgets.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [fuel]: Configured [FuelLimits].
+///
+/// ## Returns
+/// Computed [FuelSccPlan].
+fuel_scc_plan_build(zir: ZirModule, fuel: FuelLimits) -> FuelSccPlan {
+  if fuel_limits_is_empty(fuel) || zir.funcs.len == 0 { fuel_scc_plan_empty() } else if fuel.override_keys.len
+    > 0 { build_from_overrides(zir, fuel) } else {
+    comps = compute_call_sccs(zir);
+    empty_ints: [int] = [];
+    st = loop cidx {
+      initial .eff = fuel;
+      initial .sm: Map(int, int) = Map();
+      initial .sk: [FuncId] = [];
+      while cidx < comps.len;
+      comp = comps[cidx] else #outOfBounds -> empty_ints;
+      min_res = loop j {
+        initial .has = false;
+        initial .mv = 0;
+        while j < comp.len;
+        u = comp[j] else #outOfBounds -> 0;
+        (h2, mv2) = match fuel_limits_limit_of(fuel, u) {
+          #none -> (has, mv),
+          #some(lim) -> if !has || lim < mv then (true, lim) else (has, mv),
+        };
+        has' = h2;
+        mv' = mv2;
+      };
+      if min_res.has {
+        s2 = loop j {
+          initial .e2 = eff;
+          initial .m2 = sm;
+          initial .k2 = sk;
+          while j < comp.len;
+          fid = comp[j] else #outOfBounds -> 0;
+          if !m2.contains(fid) {
+            k2' = k2.push(fid);
+          };
+          m2' = m2.set(fid, cidx);
+          e2' = fuel_limits_insert_if_absent(e2, fid, min_res.mv);
+        };
+        eff' = s2.e2;
+        sm' = s2.m2;
+        sk' = s2.k2;
+      };
+    };
+    propagate_tier_variants(zir, FuelSccPlan(effective: st.eff, scc_of: st.sm, scc_keys: st.sk))
+  }
+}
+
+/// Returns the dense SCC ID assigned to [fid] (defaulting to [fid]).
+///
+/// ## Params
+/// - [plan]: Fuel SCC plan.
+/// - [fid]: Function ID.
+///
+/// ## Returns
+/// Dense SCC ID.
+fuel_scc_id_of(plan: FuelSccPlan, fid: FuncId) -> int = plan.scc_of.get(fid) else #notFound -> fid;
+
+/// Returns the effective SCC-propagated fuel limit for [fid], if fueled.
+///
+/// ## Params
+/// - [plan]: Fuel SCC plan.
+/// - [fid]: Function ID.
+///
+/// ## Returns
+/// `#some(limit)` or `#none`.
+fuel_scc_effective_limit(plan: FuelSccPlan, fid: FuncId) -> #none | #some(int) = fuel_limits_limit_of(
+  plan.effective,
+  fid,
+);
+
+/// Returns `true` when [caller] and [callee] belong to the same fueled SCC.
+///
+/// ## Params
+/// - [plan]: Fuel SCC plan.
+/// - [caller]: Caller `FuncId`.
+/// - [callee]: Callee `FuncId`.
+///
+/// ## Returns
+/// `true` iff both share one stack fuel counter.
+fuel_scc_in_same_scc(plan: FuelSccPlan, caller: FuncId, callee: FuncId) -> bool {
+  if caller == callee {
+    match fuel_limits_limit_of(plan.effective, caller) { #some(_) -> true, #none -> false }
+  } else {
+    match plan.scc_of.get(caller) {
+      #notFound -> false,
+      a -> match plan.scc_of.get(callee) { #notFound -> false, b -> a == b },
+    }
+  }
+}

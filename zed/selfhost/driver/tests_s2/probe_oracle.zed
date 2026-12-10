@@ -1,0 +1,209 @@
+//! Pure-Zed differential probes for `middle_end`, `oracle*`, and `value_codec*` (11 modules).
+//!
+//! Pure compiler test probe (`PortCaps = []`) consumed by `r8_selfhost_port_driver_s2*.rs`.
+
+import driver.middle_end.{
+  compile_config_default,
+  is_skippable_egraph_err,
+  middle_end_report_display,
+  middle_end_report_new,
+  plan_middle_end_run,
+};
+
+import driver.oracle.{
+  sanitize_oracle_tag,
+  verify_kernel_wire_parity_typed,
+  verify_kernel_wire_parity_untyped,
+  verify_oracle_invariants,
+};
+
+import driver.oracle.errs_norm.{normalize_any_canon, normalize_errs_set_canonical};
+
+import driver.oracle.fuel_bridge.{
+  build_scc_fuel_limits,
+  extract_kernel_fuel_entries,
+  fuel_limits_insert,
+  fuel_limits_new,
+};
+
+import driver.oracle.tree_shake_bridge.{
+  build_func_remap_from_reach,
+  has_executable_entry,
+  remap_unit_fuel_limits,
+};
+
+import driver.oracle.wire_norm.{normalize_canonical_typed};
+
+import driver.oracle_cli.{
+  CliOracleReport,
+  assert_cli_four_way_parity,
+  build_kernel_main_args,
+  classify_cli_exit,
+  cli_exit_code_o1,
+  entry_arity_zir,
+};
+
+import driver.oracle_opt.{check_r3_opt_min_steps, ensure_proved_grade, verify_r3_opt_outcomes};
+
+import driver.oracle_port.{verify_port_replay_outputs, verify_print_mode_outputs};
+
+import driver.value_codec.{
+  RangeBodySpec,
+  format_range_surface,
+  format_val_canonical,
+  format_val_surface,
+  surface_eq_and_format,
+};
+
+import driver.value_codec_typed.{
+  classify_family_type,
+  classify_seq_type,
+  values_bit_identical,
+  write_bytes_surface,
+  write_interval_set_surface,
+};
+
+import intern.interner.{interner_new};
+
+import kernel.value_types.{ClosedI64, val_arena_new, val_f64, val_i64, val_tuple};
+
+import num.float.{canon_f64_from_bits, canon_f64_new};
+
+import types.arena_ctors.{arena_array, arena_set, arena_tuple};
+
+import types.arena_intern.{arena_new};
+
+import zir.ir.{zir_module_new};
+
+/// Differential probe invoking `normalize_errs_set_canonical` byte-for-byte.
+///
+/// ## Params
+/// - [canon]: Canonical wire string.
+/// - [errs_id]: Builtin `#errs` atom ID.
+///
+/// ## Returns
+/// Normalized canonical string.
+probe_errs_norm(canon: Utf8String, errs_id: int) -> Utf8String = normalize_errs_set_canonical(canon, errs_id);
+
+/// Differential probe invoking `normalize_any_canon` byte-for-byte.
+///
+/// ## Params
+/// - [canon]: Canonical wire string.
+///
+/// ## Returns
+/// Normalized canonical string.
+probe_any_norm(canon: Utf8String) -> Utf8String = normalize_any_canon(canon);
+
+/// Differential probe invoking `normalize_canonical_typed` over `(Set(int), Any)` tuple type.
+///
+/// ## Params
+/// - [canon]: Canonical wire string.
+/// - [errs_id]: Builtin `#errs` atom ID.
+///
+/// ## Returns
+/// Type-directed normalized canonical string.
+probe_wire_norm_tuple_set_any(canon: Utf8String, errs_id: int) -> Utf8String {
+  a0 = arena_new();
+  r1 = arena_set(a0, a0.int_ty);
+  r2 = arena_tuple(r1.arena, [r1.id, r1.arena.any]);
+  normalize_canonical_typed(canon, r2.id, r2.arena, errs_id)
+}
+
+/// Differential probe checking `values_bit_identical` on `-0.0` vs `+0.0`, canonical NaN, and formatting.
+///
+/// ## Returns
+/// `[neg0_eq_pos0, nan_eq_nan, range_ok, bytes_ok, ivs_ok]`.
+probe_value_codec_parity() -> [int] {
+  va0 = val_arena_new();
+  (va1, p0) = val_f64(va0, canon_f64_from_bits(0));
+  (va2, n0) = val_f64(va1, canon_f64_from_bits(shl(1, 63)));
+  (va3, q1) = val_f64(va2, canon_f64_new(0.0 / 0.0));
+  (va4, q2) = val_f64(va3, canon_f64_new(0.0 / 0.0));
+  (va5, i7) = val_i64(va4, 7);
+  (va6, tup) = val_tuple(va5, [i7, p0]);
+  b_neg = if values_bit_identical(va6, n0, p0) then 1 else 0;
+  b_nan = if values_bit_identical(va6, q1, q2) then 1 else 0;
+  r_ok = if format_range_surface(RangeBodySpec(start: 1, end: 5, step: 2, inclusive: true, open: false))
+    == "1..=5 by 2" { 1 } else { 0 };
+  bs_ok = if write_bytes_surface([0, 255]) == "Bytes(0, 255)" then 1 else 0;
+  iv_ok = if write_interval_set_surface([ClosedI64(lo: 1, hi: 3), ClosedI64(lo: 7, hi: 9)])
+    == "IntervalSet([1..=3, 7..=9])" { 1 } else { 0 };
+  _ = (
+    format_val_canonical(va6, tup),
+    format_val_surface(va6, tup, interner_new()),
+    surface_eq_and_format(va6, i7, i7, interner_new()),
+  );
+  [b_neg, b_nan, r_ok, bs_ok, iv_ok]
+}
+
+/// `O(1)` zero-allocation codec lookup probe for `ExpectZero` PMU scaling benchmark.
+///
+/// ## Params
+/// - [tag]: Integer discriminant `0..=3`.
+///
+/// ## Returns
+/// Deterministic exit-code integer (`0`, `1`, or [tag]).
+bench_codec_lookup_o1(tag: int) -> int = cli_exit_code_o1(tag, tag, true);
+
+/// Full reachability probe touching `middle_end`, `oracle`, `fuel_bridge`, `tree_shake_bridge`, `oracle_cli`,
+/// `oracle_opt`, `oracle_port`, and `value_codec_typed`.
+///
+/// ## Returns
+/// `1` when all checks succeed, `0` otherwise.
+probe_oracle_full_reach() -> int {
+  zm = zir_module_new();
+  me_ok = compile_config_default().use_prelude
+    && is_skippable_egraph_err(#egBudgetExceeded)
+    && !is_skippable_egraph_err(#egIntegrityFailure)
+    && middle_end_report_display(middle_end_report_new(#meRelease, 3)).byte_len > 0
+    && match plan_middle_end_run(zm, #meOff) { #skip(_) -> true, #ready(_, _) -> false };
+  fl = build_scc_fuel_limits(zm, fuel_limits_insert(fuel_limits_new(), 0, 10));
+  rm = build_func_remap_from_reach([true]);
+  fl2 = remap_unit_fuel_limits(fl, true, #some(rm), #none);
+  fb_ok = extract_kernel_fuel_entries(fl2, 1).len == 1 && !has_executable_entry(zm, #none);
+  (va1, v1) = val_i64(val_arena_new(), 1);
+  inv_ok = match verify_oracle_invariants(1, va1, v1, v1, "int:1", "int:1", "int:1") {
+    #ok -> true,
+    _ -> false,
+  };
+  cli_rep = CliOracleReport(
+    kernel_stdout: "hi\n",
+    jit_pre_pe_stdout: "hi\n",
+    jit_post_pe_stdout: "hi\n",
+    aot_stdout: "hi\n",
+    kernel_stderr: "",
+    jit_pre_pe_stderr: "",
+    jit_post_pe_stderr: "",
+    aot_stderr: "",
+    exit_code: 0,
+    aot_size_bytes: 200000,
+    max_check_executions: 1,
+  );
+  (ec0, _) = classify_cli_exit(#cliRetUnit, true);
+  cli_ok = ec0 == 0
+    && match assert_cli_four_way_parity(cli_rep, 0, 0, 0, 0, true) { #ok(_) -> true, _ -> false };
+  (_, _, _) = build_kernel_main_args(va1, interner_new(), ["prog", "10"]);
+  arity_ok = match entry_arity_zir(zm) { #none -> true, #some(_) -> false };
+  opt_ok = match ensure_proved_grade(#proved) { #ok -> true, _ -> false }
+    && match check_r3_opt_min_steps(2, 1) { #ok -> true, _ -> false }
+    && match verify_r3_opt_outcomes(1, va1, v1, v1, "int:1", "int:1", "int:1", "int:1", true) {
+      #ok -> true,
+      _ -> false,
+    };
+  port_ok = match verify_port_replay_outputs("int:1", "int:1", "o", "o", "", "") { #ok -> true, _ -> false }
+    && match verify_print_mode_outputs("oint:1\n", "", "o", "", "int:1", true) { #ok -> true, _ -> false };
+  a0 = arena_new();
+  ra = arena_array(a0, a0.int_ty);
+  cls_ok = match classify_seq_type(ra.id, #none, ra.arena) { #seqArray(_) -> true, _ -> false }
+    && match classify_family_type(ra.arena.any, ra.arena) { #famAmbiguous -> true, _ -> false };
+  kp_ok = match verify_kernel_wire_parity_typed(9, "int:1", "int:1", true, ra.arena.int_ty, ra.arena) {
+    #ok(_) -> true,
+    #err(_) -> false,
+  }
+    && match verify_kernel_wire_parity_untyped(9, "int:1", "int:1", false) {
+      #ok(_) -> true,
+      #err(_) -> false,
+    };
+  _ = sanitize_oracle_tag("ok");
+  if me_ok && fb_ok && inv_ok && cli_ok && arity_ok && opt_ok && port_ok && cls_ok && kp_ok then 1 else 0
+}

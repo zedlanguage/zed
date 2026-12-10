@@ -1,0 +1,276 @@
+//! Side-node and primitive safety verifiers for `opt.converge.analyze_safety`.
+//!
+//! Mirrors: crates/zed-opt/src/converge/analyze_safety.rs (`check_converge_node_safe`,
+//! `check_converge_prim_safe`, and `atom_consts_only_in_record_or_buf`) in pure `SyntaxMode::DotAssign` Zed
+//! directly over live `zir.*`.
+//!
+//! ## Invariants
+//! - A primitive is safe only when it cannot trap under the active guard mask or proven array bounds.
+//! - Atom constants may flow only into `#recordMake`, `#arrayMake`, or `#arraySet`.
+
+import opt.converge.analyze_lens.{array_idx_in_bounds};
+
+import opt.converge.analyze_parent_env.{else_handle_guard_mask};
+
+import opt.converge.analyze_util.{
+  def_of,
+  guard_not_found,
+  match_atom_const,
+  node_ins,
+  node_kind_opt,
+  node_outs,
+  peel_load_param,
+  push_all_child_regions,
+  region_nodes,
+};
+
+import opt.converge.types.{FixpointMatch, ModuleSummary};
+
+import opt.laws.op_mask.{default_else_arm, else_arms_arr, region_slice_arr};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, OptRegionId, PrimOp};
+
+/// Mutable traversal state returned by [check_converge_node_safe].
+///
+/// ## Fields
+/// - [sr]: Region workstack.
+/// - [sm]: Parallel guard-bitmask workstack.
+/// - [am]: Collected atom-constant output `ValueId` set (`Map(int, bool)`).
+/// - [ha]: `true` when at least one atom constant was recorded.
+/// - [rok]: `false` as soon as an unsafe node is detected.
+struct SafeStepState { sr: [int], sm: [int], am: Map(int, bool), ha: bool, rok: bool }
+
+/// Checks whether a primitive node [nid] (`op`) is side-effect-free and total under [gmask].
+local check_converge_prim_safe(
+  module: ZirModule,
+  def_node: [int],
+  known_lens: Map(int, int),
+  is_loop: bool,
+  is_indexed: bool,
+  gmask: int,
+  allowed_map_get: int,
+  nid: int,
+  op: PrimOp,
+) -> bool {
+  ins = node_ins(module, nid);
+  match op {
+    #eq -> true,
+    #ne -> true,
+    #lt -> true,
+    #le -> true,
+    #gt -> true,
+    #ge -> true,
+    #add -> true,
+    #sub -> true,
+    #not -> true,
+    #and -> true,
+    #or -> true,
+    #arrayLen -> true,
+    #mapLen -> true,
+    #arrayMake -> true,
+    #mapMake -> true,
+    #mapSet -> true,
+    #recordMake -> true,
+    #recordGet(field_sym) -> if !is_loop || ins.len != 1 { false } else {
+      rn = def_of(def_node, peel_load_param(module, def_node, get_int(ins, 0, -1)));
+      match node_kind_opt(module, rn) {
+        #some(#prim(#recordMake)) -> {
+          rins = node_ins(module, rn);
+          if rins.len mod 2 != 0 { false } else {
+            loop {
+              initial idx = 0;
+              initial .found = false;
+              while idx + 1 < rins.len && !found;
+              (ok_a, sym) = match_atom_const(module, def_node, get_int(rins, idx, -1));
+              if ok_a && sym == field_sym.raw {
+                found' = true;
+              } else {
+                idx' = idx + 2;
+              };
+            }.found
+          }
+        },
+        _ -> false,
+      }
+    },
+    #arrayGet -> is_loop
+      && ins.len == 2
+      && array_idx_in_bounds(module, def_node, known_lens, get_int(ins, 0, -1), get_int(ins, 1, -1)),
+    #arraySet -> is_loop
+      && ins.len == 3
+      && array_idx_in_bounds(module, def_node, known_lens, get_int(ins, 0, -1), get_int(ins, 1, -1)),
+    #mapGet -> is_indexed
+      && ins.len == 2
+      && (bitAnd(gmask, guard_not_found()) != 0 || allowed_map_get == nid),
+    _ -> false,
+  }
+}
+
+/// Checks that every `#atom` constant output is consumed only by `#recordMake`/`#arrayMake`/`#arraySet`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [root]: Function body `RegionId`.
+/// - [atom_consts]: `Map(int, bool)` set of atom-constant output `ValueId`s.
+///
+/// ## Returns
+/// `true` iff no atom constant escapes into any other node.
+atom_consts_only_in_record_or_buf(module: ZirModule, root: int, atom_consts: Map(int, bool)) -> bool = loop {
+  initial stack: [int] = [root];
+  initial .ok = true;
+  while stack.len > 0 && ok;
+  top = stack.len - 1;
+  rid = get_int(stack, top, -1);
+  s0 = stack.slice(0, top);
+  ns = region_nodes(module, rid);
+  step = loop i {
+    initial .sk = s0;
+    initial .rok = true;
+    while i < ns.len && rok;
+    nid = get_int(ns, i, -1);
+    (next_sk, next_rok) = match node_kind_opt(module, nid) {
+      #none -> (sk, rok),
+      #some(k) -> {
+        ok_user = match k {
+          #prim(#recordMake) -> true,
+          #prim(#arrayMake) -> true,
+          #prim(#arraySet) -> true,
+          _ -> false,
+        };
+        uses_atom = if ok_user { false } else {
+          ins = node_ins(module, nid);
+          loop j {
+            initial .hit = false;
+            while j < ins.len && !hit;
+            if atom_consts.contains(get_int(ins, j, -1)) {
+              hit' = true;
+            };
+          }.hit
+        };
+        (push_all_child_regions(module, k, sk), !uses_atom)
+      },
+    };
+    sk' = next_sk;
+    rok' = next_rok;
+  };
+  stack' = step.sk;
+  ok' = step.rok;
+}.ok;
+
+/// Queues body, handler arms, and optional default arm of an indexed `#elseHandle` onto [st].
+local push_indexed_else_handle(
+  module: ZirModule,
+  summary: ModuleSummary,
+  body: int,
+  arms_span: IdSpan,
+  default_arm: OptRegionId,
+  gmask: int,
+  st: SafeStepState,
+) -> SafeStepState {
+  added = else_handle_guard_mask(module, arms_span, default_arm, summary.oob_sym, summary.not_found_sym);
+  arms = else_arms_arr(module, arms_span);
+  pushed = loop j {
+    initial .pr = st.sr.push(body);
+    initial .pm = st.sm.push(bitOr(gmask, added));
+    while j < arms.len;
+    arm: ElseArm = arms[j] else #outOfBounds -> default_else_arm();
+    pr' = pr.push(arm.handler);
+    pm' = pm.push(gmask);
+  };
+  match default_arm {
+    #some(dr) -> st with { sr = pushed.pr.push(dr), sm = pushed.pm.push(gmask) },
+    #none -> st with { sr = pushed.pr, sm = pushed.pm },
+  }
+}
+
+/// Validates one RVSDG node [nid] inside `region_is_converge_safe_for_kind`.
+///
+/// Mirrors `check_converge_node_safe` in `crates/zed-opt/src/converge/analyze_safety.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [summary]: Precomputed `ModuleSummary`.
+/// - [known_lens]: Proven array lengths map.
+/// - [m]: Candidate `FixpointMatch`.
+/// - [is_loop]: `true` for loop-family match kinds.
+/// - [is_indexed]: `true` for indexed ancestor family.
+/// - [gmask]: Active guard bitmask.
+/// - [nid]: Target `NodeId`.
+/// - [st]: Incoming [SafeStepState].
+///
+/// ## Returns
+/// Updated [SafeStepState].
+check_converge_node_safe(
+  module: ZirModule,
+  summary: ModuleSummary,
+  known_lens: Map(int, int),
+  m: FixpointMatch,
+  is_loop: bool,
+  is_indexed: bool,
+  gmask: int,
+  nid: int,
+  st: SafeStepState,
+) -> SafeStepState = match node_kind_opt(module, nid) {
+  #none -> st,
+  #some(#returnNode) -> st,
+  #some(#loadParam(_)) -> st,
+  #some(#apply(#direct(c))) -> {
+    ok_call = c == m.step_callee || c == m.fid && m.matched_rec_apply == nid;
+    if ok_call then st else st with { rok = false }
+  },
+  #some(#constVal(cid)) -> {
+    cv: ConstVal = module.consts[cid] else #outOfBounds -> #unit;
+    match cv {
+      #atom(_) -> if !is_loop { st with { rok = false } } else {
+        outs = node_outs(module, nid);
+        am2 = loop j {
+          initial .acc = st.am;
+          while j < outs.len;
+          acc' = acc.set(get_int(outs, j, -1), true);
+        }.acc;
+        st with { am = am2, ha = true }
+      },
+      #int(_) -> st,
+      #bool(_) -> st,
+      #unit -> st,
+      #str(_) -> st,
+      _ -> st with { rok = false },
+    }
+  },
+  #some(#gamma(branches)) -> {
+    brs = region_slice_arr(module, branches);
+    pushed = loop j {
+      initial .pr = st.sr;
+      initial .pm = st.sm;
+      while j < brs.len;
+      pr' = pr.push(get_int(brs, j, -1));
+      pm' = pm.push(gmask);
+    };
+    st with { sr = pushed.pr, sm = pushed.pm }
+  },
+  #some(#theta(body)) -> if m.matched_theta == nid {
+    st with { sr = st.sr.push(body), sm = st.sm.push(gmask) }
+  } else { st with { rok = false } },
+  #some(#elseHandle(body, arms_span, default_arm)) -> if !is_indexed { st with { rok = false } } else {
+    push_indexed_else_handle(module, summary, body, arms_span, default_arm, gmask, st)
+  },
+  #some(#prim(op)) -> {
+    ok_p = check_converge_prim_safe(
+      module,
+      summary.def_node,
+      known_lens,
+      is_loop,
+      is_indexed,
+      gmask,
+      m.allowed_map_get,
+      nid,
+      op,
+    );
+    if ok_p then st else st with { rok = false }
+  },
+  _ -> st with { rok = false },
+};

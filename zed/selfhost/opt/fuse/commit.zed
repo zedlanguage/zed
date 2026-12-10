@@ -1,0 +1,292 @@
+//! Commit step of the Weld fusion fixpoint (`commit_fusion_sweep` and `record_pending_plans`).
+//!
+//! Mirrors: crates/zed-opt/src/fuse.rs (`commit_fusion_sweep`, `record_pending_plans`). One non-empty sweep
+//! is pruned, compacted with a node map, alias-downgraded, validated, alpha-hashed, and recorded as exactly
+//! one `verify.cert.RewriteStep` (`#justFusion`) whose `before` digest is the previous `after` digest.
+//!
+//! ## Invariants
+//! - Earlier plans' `final_fused` ids are remapped through the new node map; a removed node clears
+//!   `has_final_fused` (Rust `Option::None`).
+//! - A pending fusion whose `Theta` was removed keeps its pre-compaction id (Rust `unwrap_or`).
+//! - `matched`, `producers` and `consumers` of the step are sorted and deduplicated.
+
+import ds.id.{set_int};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import opt.fuse.prune.{downgrade_shared_container_aliases, prune_orphaned_pure_defs};
+
+import opt.fuse.types.{FusePlan, FuseStats, PendingFusion, builder_slot};
+
+import opt.laws.compact.{compact_module_with_node_map};
+
+import opt.laws.index_batch.{RewriteBatch};
+
+import verify.cert.{BuilderKind, FusionCert, RewriteStep};
+
+import zir.arr.{concat_ints, get_int, sort_dedup_ints};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.validate.{validate_module};
+
+/// Mutable state threaded through the fixpoint (the Rust `&mut` locals of `fuse_module`).
+///
+/// ## Fields
+/// - [module]: Current `ZirModule`.
+/// - [remaining]: Remaining fusion budget.
+/// - [cursor]: `Digest` of [module] after the last committed step.
+/// - [steps]: Committed `RewriteStep` chain.
+/// - [plans]: Exported `FusePlan`s.
+/// - [stats]: Running `FuseStats`.
+/// - [err]: Empty, or the `InvalidZir` message that aborts the pass.
+struct FuseRunState {
+  module: ZirModule,
+  remaining: int,
+  cursor: Digest,
+  steps: [RewriteStep],
+  plans: [FusePlan],
+  stats: FuseStats,
+  err: Utf8String,
+}
+
+/// Result of [record_pending_plans].
+///
+/// ## Fields
+/// - [plans]: Plans with the new `FusePlan`s appended.
+/// - [stats]: Updated `FuseStats`.
+/// - [producers]: Sorted, deduplicated producer `NodeId`s of every pending fusion.
+/// - [consumers]: Sorted, deduplicated consumer `NodeId`s of every pending fusion.
+/// - [primary_fused]: Mapped `Theta` of the first pending fusion, or `-1` when none.
+/// - [primary_builder]: Builder of the first pending fusion (the step builder).
+struct RecordedPlans {
+  plans: [FusePlan],
+  stats: FuseStats,
+  producers: [int],
+  consumers: [int],
+  primary_fused: int,
+  primary_builder: BuilderKind,
+}
+
+/// Default sentinel `PendingFusion` used only as the out-of-bounds fallback of a bounded index.
+///
+/// ## Returns
+/// An empty vertical `#appender` `PendingFusion`.
+empty_pending() -> PendingFusion = PendingFusion(
+  builder: #appender,
+  direction: #vertical,
+  producers: [],
+  consumers: [],
+  pre_compact_theta: -1,
+  deforested_intermediates: [],
+  has_layout_bijection: false,
+  is_affine_layout: false,
+  linear_stride_eligible: false,
+  preserves_unique_reuse: false,
+  fold_plans: [],
+);
+
+/// Builds the exported `FusePlan` for one pending fusion (the `plans.push` body).
+///
+/// ## Params
+/// - [item]: Source `PendingFusion`.
+/// - [step_index]: Certificate step index.
+/// - [producers]: Sorted, deduplicated producers.
+/// - [consumers]: Sorted, deduplicated consumers.
+/// - [deforested]: Sorted, deduplicated deforested intermediates.
+/// - [mapped_theta]: Post-compaction `Theta` id.
+///
+/// ## Returns
+/// New `FusePlan` whose `final_fused` equals `fused`.
+plan_from_pending(
+  item: PendingFusion,
+  step_index: int,
+  producers: [int],
+  consumers: [int],
+  deforested: [int],
+  mapped_theta: int,
+) -> FusePlan = FusePlan(
+  step_index:,
+  builder: item.builder,
+  direction: item.direction,
+  producers:,
+  consumers:,
+  fused: mapped_theta,
+  has_final_fused: true,
+  final_fused: mapped_theta,
+  deforested_intermediates: deforested,
+  has_layout_bijection: item.has_layout_bijection,
+  is_affine_layout: item.is_affine_layout,
+  linear_stride_eligible: item.linear_stride_eligible,
+  preserves_unique_reuse: item.preserves_unique_reuse,
+  fold_plans: item.fold_plans,
+);
+
+/// Adds one fusion's counters to [st] (`fusions_applied`, `horizontal_fusions`, `deforested_intermediates`,
+/// `per_builder`).
+///
+/// ## Params
+/// - [st]: Running `FuseStats`.
+/// - [item]: Recorded `PendingFusion`.
+/// - [deforested_len]: Deduplicated deforested-intermediate count.
+///
+/// ## Returns
+/// Updated `FuseStats`.
+local count_fusion(st: FuseStats, item: PendingFusion, deforested_len: int) -> FuseStats {
+  slot = builder_slot(item.builder);
+  // Zed `int` cannot overflow, so the Rust `saturating_add(1)` is a plain increment here.
+  bumped = get_int(st.per_builder, slot, 0) + 1;
+  horiz = if item.direction == #horizontal then 1 else 0;
+  st with {
+    fusions_applied = st.fusions_applied + 1,
+    horizontal_fusions = st.horizontal_fusions + horiz,
+    deforested_intermediates = st.deforested_intermediates + deforested_len,
+    per_builder = set_int(st.per_builder, slot, bumped),
+  }
+}
+
+/// Appends one `FusePlan` per pending fusion and updates the counters (`record_pending_plans`).
+///
+/// ## Params
+/// - [pending]: Emitted `PendingFusion`s of one sweep.
+/// - [node_map]: Pre-compaction to post-compaction `NodeId` map (`-1` = removed).
+/// - [step_index]: Index of the certificate step being committed.
+/// - [plans]: Existing plans.
+/// - [stats]: Running `FuseStats`.
+///
+/// ## Returns
+/// [RecordedPlans].
+local record_pending_plans(
+  pending: [PendingFusion],
+  node_map: [int],
+  step_index: int,
+  plans: [FusePlan],
+  stats: FuseStats,
+) -> RecordedPlans {
+  no_ints: [int] = [];
+  start = RecordedPlans(
+    plans:,
+    stats:,
+    producers: no_ints,
+    consumers: no_ints,
+    primary_fused: -1,
+    primary_builder: #appender,
+  );
+  rec = loop pi {
+    initial .acc = start;
+    while pi < pending.len;
+    item = pending[pi] else #outOfBounds -> empty_pending();
+    producers = sort_dedup_ints(item.producers);
+    consumers = sort_dedup_ints(item.consumers);
+    deforested = sort_dedup_ints(item.deforested_intermediates);
+    // A removed or out-of-range `Theta` keeps its pre-compaction id (Rust `unwrap_or`).
+    mapped = get_int(node_map, item.pre_compact_theta, -1);
+    mapped_theta = if mapped >= 0 then mapped else item.pre_compact_theta;
+    // The first pending fusion supplies the step's primary `Theta` and builder.
+    first = pi == 0;
+    acc' = RecordedPlans(
+      plans: acc.plans.push(
+        plan_from_pending(item, step_index, producers, consumers, deforested, mapped_theta),
+      ),
+      stats: count_fusion(acc.stats, item, deforested.len),
+      producers: concat_ints(acc.producers, producers),
+      consumers: concat_ints(acc.consumers, consumers),
+      primary_fused: if first then mapped_theta else acc.primary_fused,
+      primary_builder: if first then item.builder else acc.primary_builder,
+    );
+  }.acc;
+  rec with { producers = sort_dedup_ints(rec.producers), consumers = sort_dedup_ints(rec.consumers) }
+}
+
+/// Remaps every earlier plan's surviving `final_fused` through [node_map] (`None` when removed).
+///
+/// ## Params
+/// - [plans]: Previously recorded plans.
+/// - [node_map]: Pre-compaction to post-compaction `NodeId` map (`-1` = removed).
+///
+/// ## Returns
+/// Plans with updated `has_final_fused` / `final_fused`.
+local remap_final_fused(plans: [FusePlan], node_map: [int]) -> [FusePlan] = loop i {
+  initial .out = plans;
+  while i < out.len;
+  p = out[i] else #outOfBounds -> plan_from_pending(empty_pending(), 0, [], [], [], -1);
+  if p.has_final_fused {
+    mapped = get_int(node_map, p.final_fused, -1);
+    empty_plans: [FusePlan] = [];
+    out' = out.set(i, p with { has_final_fused = mapped >= 0, final_fused = mapped })
+      else #outOfBounds -> empty_plans;
+  };
+}.out;
+
+/// Records validated compacted [compacted] as one certificate step (tail of `commit_fusion_sweep`).
+///
+/// ## Params
+/// - [st]: Current [FuseRunState].
+/// - [interner]: Symbol `StringInterner`.
+/// - [compacted]: Validated compacted module.
+/// - [node_map]: Compaction `NodeId` map (`-1` = removed).
+/// - [pending]: Non-empty pending fusions of the sweep.
+///
+/// ## Returns
+/// [st] advanced by one committed step, or with `err` set if alpha hashing fails.
+local commit_validated(
+  st: FuseRunState,
+  interner: StringInterner,
+  compacted: ZirModule,
+  node_map: [int],
+  pending: [PendingFusion],
+) -> FuseRunState = match alpha_hash_module(compacted, interner) {
+  #err(_) -> st with { err = "alpha hashing failed after fusion compaction" },
+  after -> {
+    remapped = remap_final_fused(st.plans, node_map);
+    step_index = st.steps.len;
+    rec = record_pending_plans(pending, node_map, step_index, remapped, st.stats);
+    // `matched` is the sorted union of producers and consumers.
+    matched = sort_dedup_ints(concat_ints(rec.producers, rec.consumers));
+    // Rust `primary_fused.map_or(0, ..)`: `pending` is non-empty here, so `-1` never occurs.
+    fused = if rec.primary_fused >= 0 then rec.primary_fused else 0;
+    cert = FusionCert(
+      builder: rec.primary_builder,
+      producers: rec.producers,
+      consumers: rec.consumers,
+      fused:,
+    );
+    step = RewriteStep(before: st.cursor, after:, matched:, justification: #justFusion(cert));
+    st with {
+      module = compacted,
+      cursor = after,
+      steps = st.steps.push(step),
+      plans = rec.plans,
+      stats = rec.stats,
+    }
+  },
+};
+
+/// Prunes, compacts, downgrades, validates and records one non-empty sweep (`commit_fusion_sweep`).
+///
+/// ## Params
+/// - [st]: Current [FuseRunState] holding the sweep's uncompacted module.
+/// - [interner]: Symbol `StringInterner`.
+/// - [batch]: Sweep `RewriteBatch`.
+/// - [pending]: Non-empty pending fusions.
+///
+/// ## Returns
+/// Advanced [FuseRunState], or [st] with `err` set when the compacted module is invalid.
+commit_fusion_sweep(
+  st: FuseRunState,
+  interner: StringInterner,
+  batch: RewriteBatch,
+  pending: [PendingFusion],
+) -> FuseRunState {
+  pruned = prune_orphaned_pure_defs(st.module, batch);
+  (compacted0, node_map) = compact_module_with_node_map(st.module, pruned);
+  compacted = downgrade_shared_container_aliases(compacted0);
+  match validate_module(compacted) {
+    #err(_) -> st with { err = "compacted fused ZIR failed validation" },
+    #ok -> commit_validated(st, interner, compacted, node_map, pending),
+  }
+}

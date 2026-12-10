@@ -1,0 +1,189 @@
+//! Candidate grouping and independent-cluster partitioning for horizontal Weld loop fusion.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/emit_horizontal.rs (`BTreeMap<(RegionId, ValueId), Vec<usize>>` build,
+//! stable `pos_in_region` sort, `partition_independent_clusters`, `pick_horizontal_builder`).
+//!
+//! ## Invariants
+//! - Groups come out in ascending `(region, src)` order with members in ascending `pos_in_region`; ties keep
+//!   loop order, as in a stable sort.
+//! - A cluster is only emitted with at least two members.
+//! - A candidate joins the open cluster only when no impure node lies between it and the cluster head and its
+//!   position precedes every use of an earlier member's outputs.
+
+import opt.fuse.analyze_types.{CountedLoop, ModuleFuseView, empty_counted_loop, loop_role_builder_kind};
+
+import opt.fuse.emit_horizontal_summary.{
+  ModuleHorizSummary,
+  horiz_barrier_prefix,
+  horiz_earliest_use,
+  no_barrier_between,
+  no_use_pos,
+};
+
+import opt.fuse.types.{FuseConfig, fuse_config_is_builder_enabled};
+
+import opt.laws.index_batch.{RewriteBatch, batch_is_dead};
+
+import verify.cert.{BuilderKind};
+
+import zir.arr.{get_int, sort_ints};
+
+import zir.ir.{ZirModule};
+
+/// Reads loop [li] of [view], or an empty loop when out of range.
+///
+/// ## Params
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [li]: Loop index.
+///
+/// ## Returns
+/// The `CountedLoop` at [li].
+loop_at(view: ModuleFuseView, li: int) -> CountedLoop = view.loops[li]
+  else #outOfBounds -> empty_counted_loop();
+
+/// Groups enabled, live loops by `(region, src)` and sorts each group by `pos_in_region`.
+///
+/// One composite integer key per loop encodes `(region, src, pos, li)` in that priority, so a single
+/// ascending sort reproduces the Rust `BTreeMap` order plus the stable position sort.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [config]: Active `FuseConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Groups of loop indices in key order (groups of every size, including 1).
+group_loops(m: ZirModule, view: ModuleFuseView, config: FuseConfig, batch: RewriteBatch) -> [[int]] {
+  nl = view.loops.len + 1;
+  nv = m.values.len + 2;
+  // The position radix must exceed every `pos_in_region + 1`.
+  np = loop i {
+    initial .mx = 2;
+    while i < view.loops.len;
+    mx' = max(mx, loop_at(view, i).pos_in_region + 2);
+  }.mx;
+  keys = loop li {
+    initial .ks: [int] = [];
+    while li < view.loops.len;
+    cl = loop_at(view, li);
+    if fuse_config_is_builder_enabled(config, loop_role_builder_kind(cl.role))
+      && !batch_is_dead(batch, cl.outer_node) {
+      ks' = ks.push((((cl.region + 1) * nv + cl.src + 1) * np + cl.pos_in_region + 1) * nl + li);
+    };
+  }.ks;
+  sorted = sort_ints(keys);
+  no_ints: [int] = [];
+  // Split the sorted run wherever `(region, src)` changes.
+  res = loop i {
+    initial .groups: [[int]] = [];
+    initial .cur: [int] = [];
+    initial prev_key = -1;
+    while i < sorted.len;
+    c = get_int(sorted, i, 0);
+    // `nl >= 1`, so the remainder never divides by zero.
+    li = c mod nl;
+    gk = c div (nl * np) else #divByZero -> 0;
+    if cur.len > 0 && gk != prev_key {
+      groups' = groups.push(cur);
+      cur' = no_ints.push(li);
+    } else {
+      cur' = cur.push(li);
+    };
+    prev_key' = gk;
+  };
+  if res.cur.len > 0 then res.groups.push(res.cur) else res.groups
+}
+
+/// Returns the smallest earliest-use position over the outputs of [cl].
+///
+/// ## Params
+/// - [s]: Active `ModuleHorizSummary`.
+/// - [cl]: Member `CountedLoop`.
+/// - [start]: Running minimum to lower.
+///
+/// ## Returns
+/// `min(start, earliest_use(ov) for ov in cl.out_vals)`.
+local min_out_use_of(s: ModuleHorizSummary, cl: CountedLoop, start: int) -> int = loop i {
+  initial .mn = start;
+  while i < cl.out_vals.len;
+  mn' = min(mn, horiz_earliest_use(s, get_int(cl.out_vals, i, -1)));
+}.mn;
+
+/// Partitions position-sorted [indices] into independent clusters of size `>= 2`.
+///
+/// `cand.pos_in_region < min_out_use` proves at once that no node between the cluster head and `cand` uses a
+/// cluster output, and that `cand` itself does not depend on one.
+///
+/// ## Params
+/// - [s]: Active `ModuleHorizSummary`.
+/// - [m]: Owning `ZirModule`.
+/// - [rid]: Shared `RegionId`.
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [indices]: Loop indices sorted by `pos_in_region`.
+///
+/// ## Returns
+/// Record with the updated `.summary` and the `.clusters`.
+partition_independent_clusters(
+  s: ModuleHorizSummary,
+  m: ZirModule,
+  rid: int,
+  view: ModuleFuseView,
+  indices: [int],
+) -> { summary: ModuleHorizSummary, clusters: [[int]] } {
+  bp = horiz_barrier_prefix(s, m, rid);
+  no_ints: [int] = [];
+  res = loop i {
+    initial .clusters: [[int]] = [];
+    initial .cur: [int] = [];
+    initial min_out_use = no_use_pos();
+    while i < indices.len;
+    li = get_int(indices, i, -1);
+    cand = loop_at(view, li);
+    head_pos = loop_at(view, get_int(cur, 0, -1)).pos_in_region;
+    can_join = cur.len > 0
+      && no_barrier_between(bp.prefix, head_pos, cand.pos_in_region)
+      && cand.pos_in_region < min_out_use;
+    if cur.len == 0 || can_join {
+      min_out_use' = min_out_use_of(bp.summary, cand, min_out_use);
+      cur' = cur.push(li);
+    } else {
+      if cur.len >= 2 {
+        clusters' = clusters.push(cur);
+      };
+      min_out_use' = min_out_use_of(bp.summary, cand, no_use_pos());
+      cur' = no_ints.push(li);
+    };
+  };
+  .summary = bp.summary;
+  .clusters = if res.cur.len >= 2 then res.clusters.push(res.cur) else res.clusters;
+}
+
+/// Resolves the `BuilderKind` of a cluster (`pick_horizontal_builder`).
+///
+/// Priority: `DictMerger`, then `GroupMerger`, then `VecMerger`, then `Appender`, then `Merger`.
+///
+/// ## Params
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [cluster]: Member loop indices.
+///
+/// ## Returns
+/// The cluster's `BuilderKind`.
+pick_horizontal_builder(view: ModuleFuseView, cluster: [int]) -> BuilderKind {
+  // One presence flag per non-`Merger` builder kind.
+  seen = loop i {
+    initial .has_dict = false;
+    initial .has_group = false;
+    initial .has_vec = false;
+    initial .has_app = false;
+    while i < cluster.len;
+    kind = loop_role_builder_kind(loop_at(view, get_int(cluster, i, -1)).role);
+    has_dict' = has_dict || kind == #dictMerger;
+    has_group' = has_group || kind == #groupMerger;
+    has_vec' = has_vec || kind == #vecMerger;
+    has_app' = has_app || kind == #appender;
+  };
+  if seen.has_dict { #dictMerger } else if seen.has_group { #groupMerger } else if seen.has_vec {
+    #vecMerger
+  } else if seen.has_app { #appender } else { #merger }
+}

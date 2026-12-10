@@ -1,0 +1,299 @@
+//! $O((V + E) \log V)$ Knuth-Dijkstra single-settle best-first solver over selective-superior idempotent
+//! semirings.
+//!
+//! Mirrors: crates/zed-opt/src/newton_fix/solver.rs (`SelectiveWaiters`, `solve_selective_superior`,
+//! `[KnuthDijkstra]`) in pure `SyntaxMode::DotAssign` Zed, pairing with `opt.newton_fix.solver_heap` for the
+//! $O(V)$-space decrease-key heap.
+//!
+//! ## Invariants
+//! - Flat CSR [SelectiveWaiters] tracks remaining unsettled unique factors per monomial; a term fires once
+//!   all its distinct variables have settled.
+//! - Every variable settles at most once; settled owners ignore any subsequent wakeups.
+
+import opt.newton_fix.poly.{
+  NewtonError,
+  PolySystem,
+  PolyVar,
+  empty_poly_term,
+  poly_expr_new,
+  poly_system_validate,
+};
+
+import opt.newton_fix.poly_ops.{poly_term_eval_at};
+
+import opt.newton_fix.semiring.{SemiVal};
+
+import opt.newton_fix.semiring_ops.{
+  fill_semi,
+  get_semi,
+  semi_is_selective_superior,
+  semi_is_zero,
+  semi_zero,
+  set_semi,
+};
+
+import opt.newton_fix.solver_heap.{
+  IndexedMinHeap,
+  heap_new,
+  heap_pop,
+  heap_push_or_decrease,
+  is_strictly_better,
+};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_bool, get_int, sort_dedup_ints};
+
+/// Flat 2-pass CSR waiter structure mapping each variable to the monomials waiting on it.
+///
+/// ## Fields
+/// - [term_owner]: Equation owner variable index for each active non-constant monomial.
+/// - [term_idx_in_eq]: Term index inside `sys.equations[owner].terms`.
+/// - [term_rem]: Count of distinct variables in each monomial not yet settled.
+/// - [offsets]: CSR prefix offsets of length `n + 1`.
+/// - [targets]: Packed `flat_id` waitlist slices indexed by `offsets[u]..offsets[u + 1]`.
+struct SelectiveWaiters {
+  term_owner: [int],
+  term_idx_in_eq: [int],
+  term_rem: [int],
+  offsets: [int],
+  targets: [int],
+}
+
+/// Intermediate output of Pass 1 of waiter construction (seeding constants and counting degrees).
+///
+/// ## Fields
+/// - [best]: Seeded best value vector from constant terms.
+/// - [heap]: Seeded `IndexedMinHeap`.
+/// - [owner]: Monomial owner equation indices.
+/// - [tidx]: Monomial indices within owner equations.
+/// - [rem]: Initial unique-variable wait counts per monomial.
+/// - [deg]: Outgoing waiter degree per variable.
+struct WaiterPass1Out {
+  best: [SemiVal],
+  heap: IndexedMinHeap,
+  owner: [int],
+  tidx: [int],
+  rem: [int],
+  deg: [int],
+}
+
+/// Combined output of [build_selective_waiters] seeding initial constants and CSR waiters.
+///
+/// ## Fields
+/// - [waiters]: Constructed [SelectiveWaiters] CSR table.
+/// - [best]: Initial best assignment vector seeded from constant monomials.
+/// - [heap]: Initialized `IndexedMinHeap` containing all seeded variables.
+struct WaiterBuildOut { waiters: SelectiveWaiters, best: [SemiVal], heap: IndexedMinHeap }
+
+/// Extracts the deduplicated variable indices of a monomial's factor list [vars].
+///
+/// Uses dedicated 1-var and 2-var fast paths matching `for_each_unique_var`, falling back to
+/// `sort_dedup_ints` for degree `>= 3` terms.
+///
+/// ## Params
+/// - [vars]: Monomial variable factors.
+///
+/// ## Returns
+/// Unique variable indices appearing in [vars].
+local unique_term_vars(vars: [PolyVar]) -> [int] {
+  d = vars.len;
+  if d == 0 { [] } else if d == 1 {
+    v0 = vars[0] else #outOfBounds -> PolyVar(id: 0);
+    [v0.id]
+  } else if d == 2 {
+    v0 = vars[0] else #outOfBounds -> PolyVar(id: 0);
+    v1 = vars[1] else #outOfBounds -> PolyVar(id: 0);
+    if v1.id != v0.id then [v0.id, v1.id] else [v0.id]
+  } else {
+    raw = loop i {
+      initial .out: [int] = [];
+      while i < d;
+      pv = vars[i] else #outOfBounds -> PolyVar(id: 0);
+      out' = out.push(pv.id);
+    }.out;
+    sort_dedup_ints(raw)
+  }
+}
+
+/// Pass 1 of CSR waiter construction: seeds constant terms into `best`/`heap` and records non-constant
+/// monomials and per-variable waiter degrees.
+///
+/// ## Params
+/// - [sys]: Validated selective-superior `PolySystem`.
+///
+/// ## Returns
+/// [WaiterPass1Out] feeding Pass 2 CSR prefix-sum and scatter.
+local seed_and_tally_waiters(sys: PolySystem) -> WaiterPass1Out {
+  n = sys.equations.len;
+  z = semi_zero(sys.kind);
+  p1 = loop u {
+    initial .best = fill_semi(n, z);
+    initial .heap = heap_new(n);
+    initial .owner: [int] = [];
+    initial .tidx: [int] = [];
+    initial .rem: [int] = [];
+    initial .deg = fill_ints(n, 0);
+    while u < n;
+    eq = sys.equations[u] else #outOfBounds -> poly_expr_new();
+    row = loop ti {
+      initial .b = best;
+      initial .h = heap;
+      initial .ow = owner;
+      initial .tx = tidx;
+      initial .rm = rem;
+      initial .dg = deg;
+      while ti < eq.terms.len;
+      term = eq.terms[ti] else #outOfBounds -> empty_poly_term();
+      if !semi_is_zero(term.coeff) {
+        if term.vars.len == 0 {
+          if is_strictly_better(term.coeff, get_semi(b, u, z)) {
+            b1 = set_semi(b, u, term.coeff);
+            b' = b1;
+            h' = heap_push_or_decrease(h, u, b1, sys.kind);
+          };
+        } else {
+          uniq = unique_term_vars(term.vars);
+          ow' = ow.push(u);
+          tx' = tx.push(ti);
+          rm' = rm.push(uniq.len);
+          dg' = loop k {
+            initial .d_cur = dg;
+            while k < uniq.len;
+            v = get_int(uniq, k, 0);
+            d_cur' = set_int(d_cur, v, get_int(d_cur, v, 0) + 1);
+          }.d_cur;
+        };
+      };
+    };
+    best' = row.b;
+    heap' = row.h;
+    owner' = row.ow;
+    tidx' = row.tx;
+    rem' = row.rm;
+    deg' = row.dg;
+  };
+  WaiterPass1Out(best: p1.best, heap: p1.heap, owner: p1.owner, tidx: p1.tidx, rem: p1.rem, deg: p1.deg)
+}
+
+/// Pass 2 of CSR waiter construction: computes prefix offsets and scatters flat term IDs.
+///
+/// ## Params
+/// - [sys]: Validated selective-superior `PolySystem`; pass 1 runs [seed_and_tally_waiters] on it.
+///
+/// ## Returns
+/// Completed [WaiterBuildOut] with packed CSR [SelectiveWaiters].
+local build_selective_waiters(sys: PolySystem) -> WaiterBuildOut {
+  n = sys.equations.len;
+  p1 = seed_and_tally_waiters(sys);
+  // Compute CSR prefix sums from waiter degree counts.
+  offs = loop v {
+    initial acc = 0;
+    initial .arr = [0];
+    while v < n;
+    nxt = acc + get_int(p1.deg, v, 0);
+    arr' = arr.push(nxt);
+    acc' = nxt;
+  }.arr;
+  // Scatter each flat term ID into every unique dependency variable's CSR slice.
+  targets = loop flat_id {
+    initial cursor = offs;
+    initial .tgts = fill_ints(get_int(offs, n, 0), 0);
+    while flat_id < p1.owner.len;
+    ow = get_int(p1.owner, flat_id, 0);
+    ti = get_int(p1.tidx, flat_id, 0);
+    eq = sys.equations[ow] else #outOfBounds -> poly_expr_new();
+    term = eq.terms[ti] else #outOfBounds -> empty_poly_term();
+    uniq = unique_term_vars(term.vars);
+    scat = loop k {
+      initial .cur = cursor;
+      initial .t_arr = tgts;
+      while k < uniq.len;
+      v = get_int(uniq, k, 0);
+      pos = get_int(cur, v, 0);
+      t_arr' = set_int(t_arr, pos, flat_id);
+      cur' = set_int(cur, v, pos + 1);
+    };
+    cursor' = scat.cur;
+    tgts' = scat.t_arr;
+  }.tgts;
+  WaiterBuildOut(
+    waiters: SelectiveWaiters(
+      term_owner: p1.owner,
+      term_idx_in_eq: p1.tidx,
+      term_rem: p1.rem,
+      offsets: offs,
+      targets:,
+    ),
+    best: p1.best,
+    heap: p1.heap,
+  )
+}
+
+/// Solves a polynomial equation system over any selective-superior semiring in $O((V + E) \log V)$ time via
+/// Knuth-Dijkstra single-settle best-first propagation.
+///
+/// Mirrors `solver::solve_selective_superior` line-for-line. Fails closed on invalid variable references
+/// (`#invalidVar`) or non-selective semirings (`#invalidConfig`).
+///
+/// ## Params
+/// - [sys]: Polynomial equation system over a selective-superior `SemiringKind`.
+///
+/// ## Returns
+/// Exact least fixpoint vector `[SemiVal]`, or `NewtonError` on invalid input.
+solve_selective_superior(sys: PolySystem) -> [SemiVal] | NewtonError = match poly_system_validate(sys) {
+  #ok -> if !semi_is_selective_superior(sys.kind) { #invalidConfig("semiring") } else {
+    n = sys.equations.len;
+    z = semi_zero(sys.kind);
+    built = build_selective_waiters(sys);
+    w = built.waiters;
+    // Pop highest-priority variable, settle it once, and wake monomials reaching rem == 0.
+    loop {
+      initial .best = built.best;
+      initial settled = fill_bools(n, false);
+      initial heap = built.heap;
+      initial rem = w.term_rem;
+      initial done = false;
+      while !done;
+      popped = heap_pop(heap, best, sys.kind);
+      if !popped.has_val {
+        done' = true;
+      } else {
+        u = popped.val;
+        settled1 = set_bool(settled, u, true);
+        start = get_int(w.offsets, u, 0);
+        end = get_int(w.offsets, u + 1, 0);
+        step = loop {
+          initial e = start;
+          initial .b = best;
+          initial .h = popped.heap;
+          initial .rm = rem;
+          while e < end;
+          flat_id = get_int(w.targets, e, 0);
+          new_rem = get_int(rm, flat_id, 0) - 1;
+          rm' = set_int(rm, flat_id, new_rem);
+          if new_rem == 0 {
+            owner = get_int(w.term_owner, flat_id, 0);
+            if !get_bool(settled1, owner, false) {
+              ti = get_int(w.term_idx_in_eq, flat_id, 0);
+              eq = sys.equations[owner] else #outOfBounds -> poly_expr_new();
+              term = eq.terms[ti] else #outOfBounds -> empty_poly_term();
+              t_val = poly_term_eval_at(term, sys.kind, b);
+              if !semi_is_zero(t_val) && is_strictly_better(t_val, get_semi(b, owner, z)) {
+                b1 = set_semi(b, owner, t_val);
+                b' = b1;
+                h' = heap_push_or_decrease(h, owner, b1, sys.kind);
+              };
+            };
+          };
+          e' = e + 1;
+        };
+        best' = step.b;
+        settled' = settled1;
+        heap' = step.h;
+        rem' = step.rm;
+      };
+    }.best
+  },
+  err -> err,
+};

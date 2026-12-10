@@ -1,0 +1,411 @@
+//! Exhaustive wildcard-free types for the LLVM & GCC middle-end/codegen pass and phase-ordering survey.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/types.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - All 38 [ClassicalPassId] variants map densely to `0..38` via [classical_pass_index].
+//! - Every byte tag function matches Rust `zed_opt::strategy::types` for bit-exact BLAKE3 survey and pipeline
+//!   digests.
+//! - Bitmasks fit cleanly in 64-bit signed integers (`0..38 < 63`).
+
+/// Compiler lineage in which a classical optimization pass originates.
+///
+/// ## Variants
+/// - [#llvm]: LLVM-specific pass with no direct 1:1 GCC equivalent.
+/// - [#gcc]: GCC-specific pass with no direct 1:1 LLVM equivalent.
+/// - [#shared]: Shared classical pass present in both LLVM and GCC pipelines.
+type CompilerOrigin = #llvm | #gcc | #shared;
+
+/// Returns the canonical byte tag for [origin] used in BLAKE3 survey digests.
+///
+/// ## Params
+/// - [origin]: Compiler lineage tag.
+///
+/// ## Returns
+/// `1` for `#llvm`, `2` for `#gcc`, or `3` for `#shared`.
+compiler_origin_tag(origin: CompilerOrigin) -> int[1..=3] = match origin {
+  #llvm -> 1,
+  #gcc -> 2,
+  #shared -> 3,
+};
+
+/// Strictly ordered middle-end and codegen-preparation pipeline phases (`0..=6`).
+///
+/// ## Variants
+/// - [#canonicalize]: SSA construction, CFG cleanup, loop canonicalization, normalization.
+/// - [#simplify]: Constant propagation, value numbering, DCE, VRP, bounds/strength simplification.
+/// - [#inlineAndSpecialize]: Inlining, purity/argument promotion, and tail-call lowering.
+/// - [#loopAndRegion]: LICM, SCEV, unswitching, Weld/loop fusion, and polyhedral transforms.
+/// - [#vectorize]: Loop and superword-level SIMD vectorization.
+/// - [#memoryAndAlias]: Points-to/alias analysis, DSE, memcpy folding, and escape analysis.
+/// - [#codegenPrep]: Instruction selection, if-conversion, register allocation, machine peepholes.
+type MiddleEndPhase = #canonicalize
+  | #simplify
+  | #inlineAndSpecialize
+  | #loopAndRegion
+  | #vectorize
+  | #memoryAndAlias
+  | #codegenPrep;
+
+/// Returns the exhaustive ordered list of all 7 middle-end/codegen phases.
+///
+/// ## Returns
+/// Array of length `7` ordered from `#canonicalize` through `#codegenPrep`.
+all_middle_end_phases() -> [MiddleEndPhase] = [
+  #canonicalize,
+  #simplify,
+  #inlineAndSpecialize,
+  #loopAndRegion,
+  #vectorize,
+  #memoryAndAlias,
+  #codegenPrep,
+];
+
+/// Returns the stable canonical byte tag (`0..=6`) for [phase].
+///
+/// ## Params
+/// - [phase]: Target [MiddleEndPhase].
+///
+/// ## Returns
+/// Integer ordinal in `0..=6`.
+middle_end_phase_tag(phase: MiddleEndPhase) -> int[0..=6] = match phase {
+  #canonicalize -> 0,
+  #simplify -> 1,
+  #inlineAndSpecialize -> 2,
+  #loopAndRegion -> 3,
+  #vectorize -> 4,
+  #memoryAndAlias -> 5,
+  #codegenPrep -> 6,
+};
+
+/// Worst-case compile-time asymptotic complexity class of a compiler pass.
+///
+/// ## Variants
+/// - [#o1]: Constant $O(1)$ lookup or statically eliminated by construction.
+/// - [#oN]: Linear $O(V + E)$ single pass over structured RVSDG ZIR.
+/// - [#oNLogN]: Linearithmic $O(n \log n)$ pass (Zed's strict compile-time ceiling).
+/// - [#oN2]: Quadratic $O(n^2)$ classical pass.
+/// - [#oN3]: Cubic $O(n^3)$ classical pass (e.g. Andersen points-to analysis).
+/// - [#exponentialWorstCase]: Exponential worst-case classical pass.
+type PassComplexity = #o1 | #oN | #oNLogN | #oN2 | #oN3 | #exponentialWorstCase;
+
+/// Returns the canonical byte tag (`0..=5`) for [complexity].
+///
+/// ## Params
+/// - [complexity]: Worst-case [PassComplexity].
+///
+/// ## Returns
+/// Integer ordinal in `0..=5`.
+pass_complexity_tag(complexity: PassComplexity) -> int[0..=5] = match complexity {
+  #o1 -> 0,
+  #oN -> 1,
+  #oNLogN -> 2,
+  #oN2 -> 3,
+  #oN3 -> 4,
+  #exponentialWorstCase -> 5,
+};
+
+/// Returns `true` iff [complexity] exceeds Zed's $O(n \log n)$ scaling ceiling.
+///
+/// ## Params
+/// - [complexity]: Worst-case [PassComplexity].
+///
+/// ## Returns
+/// `true` for `#oN2`, `#oN3`, or `#exponentialWorstCase`.
+pass_complexity_exceeds_nlogn(complexity: PassComplexity) -> bool = match complexity {
+  #o1 -> false,
+  #oN -> false,
+  #oNLogN -> false,
+  #oN2 -> true,
+  #oN3 -> true,
+  #exponentialWorstCase -> true,
+};
+
+/// Returns the larger (worse) of two [PassComplexity] classes.
+///
+/// ## Params
+/// - [a]: First complexity class.
+/// - [b]: Second complexity class.
+///
+/// ## Returns
+/// Whichever of [a] or [b] has the higher ordinal tag.
+pass_complexity_max(a: PassComplexity, b: PassComplexity) -> PassComplexity = if pass_complexity_tag(a)
+  >= pass_complexity_tag(b) then a else b;
+
+/// Disposition of a classical LLVM/GCC optimization pass in Zed's RVSDG ZIR pipeline.
+///
+/// ## Variants
+/// - [#eliminatedByConstruction]: Completely eliminated by RVSDG SSA, immutability, `State`, or Perceus.
+/// - [#simplifiedToLinearProof]: Reduced from heuristic/quadratic analysis to an $O(1)$/$O(V+E)$ proof query.
+/// - [#retainedInZedOpt]: Retained explicitly as a verified pass in `zed-opt`.
+/// - [#handledByEGraph]: Subsumed by Tier-1 canonicalizer + Tier-2 flattened-AC e-graph.
+/// - [#handledByWeldFusion]: Subsumed by Weld loop/builder fusion and deforestation.
+/// - [#handledByLowerOrCodegen]: Handled cleanly during Low-ZIR lowering or backend codegen.
+/// - [#rejectedForSoundness]: Explicitly rejected for semantic soundness (e.g. silent fast-math).
+type ZedDisposition = #eliminatedByConstruction
+  | #simplifiedToLinearProof
+  | #retainedInZedOpt
+  | #handledByEGraph
+  | #handledByWeldFusion
+  | #handledByLowerOrCodegen
+  | #rejectedForSoundness;
+
+/// Returns the canonical byte tag (`1..=7`) for [disp].
+///
+/// ## Params
+/// - [disp]: Target [ZedDisposition].
+///
+/// ## Returns
+/// Integer tag in `1..=7`.
+zed_disposition_tag(disp: ZedDisposition) -> int[1..=7] = match disp {
+  #eliminatedByConstruction -> 1,
+  #simplifiedToLinearProof -> 2,
+  #retainedInZedOpt -> 3,
+  #handledByEGraph -> 4,
+  #handledByWeldFusion -> 5,
+  #handledByLowerOrCodegen -> 6,
+  #rejectedForSoundness -> 7,
+};
+
+/// Compares two [ZedDisposition] values for equality.
+///
+/// ## Params
+/// - [a]: First disposition.
+/// - [b]: Second disposition.
+///
+/// ## Returns
+/// `true` iff both dispositions share the same variant.
+zed_disposition_eq(a: ZedDisposition, b: ZedDisposition) -> bool = zed_disposition_tag(a)
+  == zed_disposition_tag(b);
+
+/// Exhaustive catalog of 38 concrete classical LLVM & GCC middle-end and codegen-preparation passes surveyed
+/// against Zed's static proofs.
+///
+/// ## Variants
+/// - [#mem2RegSroa]: SSA construction and scalar replacement (`mem2reg`/`sroa`).
+/// - [#cfgSimplify]: Control-flow graph simplification (`simplifycfg`).
+/// - [#loopSimplifyLcssa]: Loop canonicalization and LCSSA (`loop-simplify`/`lcssa`).
+/// - [#instCombineMatchPd]: Local algebraic peephole combining (`instcombine`/`match.pd`).
+/// - [#reassociate]: Associative/commutative reassociation (`reassociate`).
+/// - [#sccpIpsccp]: Sparse conditional constant propagation (`sccp`/`ipsccp`).
+/// - [#gvnPre]: Global value numbering and PRE (`gvn`/`fre`).
+/// - [#dceAdce]: Dead / aggressive dead-code elimination (`adce`/`dce`).
+/// - [#jumpThreading]: Branch-correlating jump threading (`jump-threading`).
+/// - [#correlatedValuePropVrp]: Correlated/value range propagation (`cvp`/`vrp`).
+/// - [#boundsCheckElim]: Array/slice bounds-check elimination (`constraint-elimination`).
+/// - [#strengthReductionFastDiv]: Strength reduction and invariant fast division.
+/// - [#functionAttrs]: Interprocedural purity/memory-effect inference (`function-attrs`).
+/// - [#inliner]: Cost-guided function inlining (`inline`).
+/// - [#argPromotion]: LLVM by-reference argument promotion (`argpromotion`).
+/// - [#gccIpaSra]: GCC interprocedural scalar replacement of aggregates (`ipa-sra`).
+/// - [#tailCallElimContify]: Tail-call elimination / contification (`tailcallelim`).
+/// - [#devirtualizeDefunc]: Devirtualization / closure defunctionalization (`wholeprogramdevirt`).
+/// - [#speculativeExecution]: Speculative instruction hoisting (`speculative-execution`).
+/// - [#licm]: Loop-invariant code motion (`licm`/`lim`).
+/// - [#indVarSimplifyScev]: Induction variable simplification and SCEV (`indvars`/`scev`).
+/// - [#loopUnswitch]: Loop unswitching (`simple-loop-unswitch`).
+/// - [#loopFusionDeforest]: Loop fusion and deforestation (`loop-fusion`/`ldist`).
+/// - [#loopIdiomRecognize]: Loop idiom recognition (`loop-idiom`).
+/// - [#loopUnroll]: Loop unrolling (`loop-unroll`).
+/// - [#polyhedralPollyGraphite]: Polyhedral loop-nest scheduling (`polly`/`graphite`).
+/// - [#fastMathReassoc]: Unsafe floating-point fast-math reassociation (`fast-math`).
+/// - [#loopVectorize]: SIMD loop vectorization (`loop-vectorize`).
+/// - [#slpVectorizer]: Superword-level parallelism vectorization (`slp-vectorizer`).
+/// - [#aliasAnalysisAndersenSteensgaard]: Points-to and TBAA alias analysis.
+/// - [#deadStoreElim]: Dead store elimination (`dse`).
+/// - [#memCpyOpt]: Redundant memory-copy elimination (`memcpyopt`).
+/// - [#escapeAnalysisStackAlloc]: Heap-to-stack escape promotion (`heap-to-stack`).
+/// - [#instructionSelect]: Target instruction selection (`isel`/`expand`).
+/// - [#gccRtlCombine]: GCC RTL multi-instruction combiner (`combine`).
+/// - [#ifConversion]: Branch-to-select if-conversion (`early-ifcvt`).
+/// - [#registerAlloc]: Target register allocation (`regalloc-greedy`/`ira`).
+/// - [#peepholeMachineSink]: Machine peephole and code sinking (`peephole-opt`).
+type ClassicalPassId = #mem2RegSroa
+  | #cfgSimplify
+  | #loopSimplifyLcssa
+  | #instCombineMatchPd
+  | #reassociate
+  | #sccpIpsccp
+  | #gvnPre
+  | #dceAdce
+  | #jumpThreading
+  | #correlatedValuePropVrp
+  | #boundsCheckElim
+  | #strengthReductionFastDiv
+  | #functionAttrs
+  | #inliner
+  | #argPromotion
+  | #gccIpaSra
+  | #tailCallElimContify
+  | #devirtualizeDefunc
+  | #speculativeExecution
+  | #licm
+  | #indVarSimplifyScev
+  | #loopUnswitch
+  | #loopFusionDeforest
+  | #loopIdiomRecognize
+  | #loopUnroll
+  | #polyhedralPollyGraphite
+  | #fastMathReassoc
+  | #loopVectorize
+  | #slpVectorizer
+  | #aliasAnalysisAndersenSteensgaard
+  | #deadStoreElim
+  | #memCpyOpt
+  | #escapeAnalysisStackAlloc
+  | #instructionSelect
+  | #gccRtlCombine
+  | #ifConversion
+  | #registerAlloc
+  | #peepholeMachineSink;
+
+/// Returns the total number of surveyed [ClassicalPassId] variants (`38`).
+///
+/// ## Returns
+/// `38`.
+classical_pass_count() -> int = 38;
+
+/// Returns the exhaustive ordered array of all 38 surveyed [ClassicalPassId] variants.
+///
+/// ## Returns
+/// Array of length `38` matching `ALL_CLASSICAL_PASSES` order bit-for-bit.
+all_classical_passes() -> [ClassicalPassId] = [
+  #mem2RegSroa,
+  #cfgSimplify,
+  #loopSimplifyLcssa,
+  #instCombineMatchPd,
+  #reassociate,
+  #sccpIpsccp,
+  #gvnPre,
+  #dceAdce,
+  #jumpThreading,
+  #correlatedValuePropVrp,
+  #boundsCheckElim,
+  #strengthReductionFastDiv,
+  #functionAttrs,
+  #inliner,
+  #argPromotion,
+  #gccIpaSra,
+  #tailCallElimContify,
+  #devirtualizeDefunc,
+  #speculativeExecution,
+  #licm,
+  #indVarSimplifyScev,
+  #loopUnswitch,
+  #loopFusionDeforest,
+  #loopIdiomRecognize,
+  #loopUnroll,
+  #polyhedralPollyGraphite,
+  #fastMathReassoc,
+  #loopVectorize,
+  #slpVectorizer,
+  #aliasAnalysisAndersenSteensgaard,
+  #deadStoreElim,
+  #memCpyOpt,
+  #escapeAnalysisStackAlloc,
+  #instructionSelect,
+  #gccRtlCombine,
+  #ifConversion,
+  #registerAlloc,
+  #peepholeMachineSink,
+];
+
+/// Returns the compact dense zero-based index (`0..=37`) of [id].
+///
+/// ## Params
+/// - [id]: Target [ClassicalPassId].
+///
+/// ## Returns
+/// Dense integer index in `0..=37`.
+classical_pass_index(id: ClassicalPassId) -> int[0..=37] = match id {
+  #mem2RegSroa -> 0,
+  #cfgSimplify -> 1,
+  #loopSimplifyLcssa -> 2,
+  #instCombineMatchPd -> 3,
+  #reassociate -> 4,
+  #sccpIpsccp -> 5,
+  #gvnPre -> 6,
+  #dceAdce -> 7,
+  #jumpThreading -> 8,
+  #correlatedValuePropVrp -> 9,
+  #boundsCheckElim -> 10,
+  #strengthReductionFastDiv -> 11,
+  #functionAttrs -> 12,
+  #inliner -> 13,
+  #argPromotion -> 14,
+  #gccIpaSra -> 15,
+  #tailCallElimContify -> 16,
+  #devirtualizeDefunc -> 17,
+  #speculativeExecution -> 18,
+  #licm -> 19,
+  #indVarSimplifyScev -> 20,
+  #loopUnswitch -> 21,
+  #loopFusionDeforest -> 22,
+  #loopIdiomRecognize -> 23,
+  #loopUnroll -> 24,
+  #polyhedralPollyGraphite -> 25,
+  #fastMathReassoc -> 26,
+  #loopVectorize -> 27,
+  #slpVectorizer -> 28,
+  #aliasAnalysisAndersenSteensgaard -> 29,
+  #deadStoreElim -> 30,
+  #memCpyOpt -> 31,
+  #escapeAnalysisStackAlloc -> 32,
+  #instructionSelect -> 33,
+  #gccRtlCombine -> 34,
+  #ifConversion -> 35,
+  #registerAlloc -> 36,
+  #peepholeMachineSink -> 37,
+};
+
+/// Returns the single-bit mask `1 << classical_pass_index(id)` for $O(1)$ set tracking.
+///
+/// ## Params
+/// - [id]: Target [ClassicalPassId].
+///
+/// ## Returns
+/// Non-negative 64-bit integer with exactly one bit set.
+classical_pass_bit(id: ClassicalPassId) -> int = shl(1, classical_pass_index(id));
+
+/// Compares two [ClassicalPassId] values for equality.
+///
+/// ## Params
+/// - [a]: First pass identifier.
+/// - [b]: Second pass identifier.
+///
+/// ## Returns
+/// `true` iff [a] and [b] identify the same classical pass.
+classical_pass_eq(a: ClassicalPassId, b: ClassicalPassId) -> bool = classical_pass_index(a)
+  == classical_pass_index(b);
+
+/// Complete executable survey entry for one classical LLVM/GCC optimization pass.
+///
+/// ## Fields
+/// - [id]: Exhaustive [ClassicalPassId].
+/// - [origin]: Compiler lineage ([CompilerOrigin]).
+/// - [phase]: Pipeline [MiddleEndPhase] (`0..=6`).
+/// - [llvm_name]: Canonical LLVM pass name (`""` when GCC-only).
+/// - [gcc_name]: Canonical GCC pass name (`""` when LLVM-only).
+/// - [classical_cost]: Classical C/C++ worst-case [PassComplexity].
+/// - [zed_cost]: Zed RVSDG ZIR [PassComplexity].
+/// - [disposition]: [ZedDisposition] in Zed's optimization architecture.
+/// - [zed_static_proof]: Zed IR / `EdgeFact` / RVSDG / DDG invariant justification.
+/// - [requires_phases]: Classical prerequisite passes that must precede [id].
+/// - [invalidates_or_conflicts]: Passes conflicting with or invalidating [id].
+/// - [debug_safe]: Admissible under `--debug` 3-condition source-location preservation filter.
+/// - [cryptosafe_safe]: Admissible inside `@cryptosafe` constant-time secret-bearing regions.
+struct ClassicalPassEntry {
+  id: ClassicalPassId,
+  origin: CompilerOrigin,
+  phase: MiddleEndPhase,
+  llvm_name: Utf8String,
+  gcc_name: Utf8String,
+  classical_cost: PassComplexity,
+  zed_cost: PassComplexity,
+  disposition: ZedDisposition,
+  zed_static_proof: Utf8String,
+  requires_phases: [ClassicalPassId],
+  invalidates_or_conflicts: [ClassicalPassId],
+  debug_safe: bool,
+  cryptosafe_safe: bool,
+}

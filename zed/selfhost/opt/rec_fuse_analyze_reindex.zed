@@ -1,0 +1,383 @@
+//! Strictly `O(|func|)` `ReindexMapFold` matcher with Entry-10 `is_affine` guard.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_analyze_reindex.rs (`match_reindex_map_at`, `match_fold_map_values`,
+//! `match_total_pure_lambda`, `is_commutative_int_fold`).
+//!
+//! ## Invariants
+//! - Verifies structural certificate-to-`key_fn` binding (`verify_reindex_cert_and_key_fn`) AND runtime
+//!   `Map(_, Int)` value & `init_acc` totality (`verify_reindex_map_and_init_pure_int`).
+//! - Records `is_affine_layout` via `node_remap_is_affine_layout_bijection`, rejecting linear stride-stepping
+//!   on non-diagonal Entry-10 XOR bit-swizzles.
+
+import ds.id.{ints_eq};
+
+import intern.interner.{StringInterner};
+
+import opt.rec_fuse.analyze_core.{AnalyzeIdx, ReindexMapCand, opt_effect_eq};
+
+import opt.rec_fuse.analyze_helpers.{region_has_meta, region_uses_except};
+
+import opt.rec_fuse.stream_fold.{extract_fold_theta, match_gt_zero};
+
+import opt.rec_fuse.zir_ops.{
+  opt_int_at,
+  rf_edge_fact,
+  rf_empty_node,
+  rf_empty_region,
+  rf_empty_remap,
+  rf_empty_val_def,
+  rf_node_inputs,
+  rf_region_slice,
+};
+
+import opt.rec_fuse_analyze_effects.{region_effect};
+
+import verify.rec_fuse_check_reindex_bind.{verify_reindex_cert_and_key_fn};
+
+import verify.rec_fuse_check_reindex_int.{verify_reindex_map_and_init_pure_int};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.remap.{
+  NodeRemapInfo,
+  ZirInjectivityCert,
+  node_remap_is_affine_layout_bijection,
+  node_remap_is_layout_bijection,
+};
+
+/// Optional `ReindexMapCand` wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when a sound `ReindexMapFold` candidate matched.
+/// - [val]: Matched `ReindexMapCand`.
+struct OptReindexMap { has: bool, val: ReindexMapCand }
+
+/// Sentinel `ReindexMapCand` for absent returns.
+///
+/// ## Returns
+/// Sentinel `ReindexMapCand`.
+local empty_reindex_map() -> ReindexMapCand = ReindexMapCand(
+  caller_func: -1,
+  caller_region: -1,
+  reindex_node: -1,
+  drop_key_fn_node: #none,
+  map_vals_node: -1,
+  fold_gamma: -1,
+  mid_map: -1,
+  src_map_val: -1,
+  is_affine_layout: false,
+);
+
+/// Checks whether [run_br] performs a commutative/associative exact `Int` fold (`Add|Mul|BitXor`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [run_br]: Non-empty `Gamma` branch `RegionId`.
+/// - [use_counts]: Per-value use counts.
+///
+/// ## Returns
+/// `true` iff [run_br] is a 5-node commutative `#int` fold over `ArrayGet` elements.
+local is_commutative_int_fold(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  run_br: RegionId,
+  use_counts: [int],
+) -> bool {
+  cons = extract_fold_theta(m, region_orders, run_br, use_counts);
+  if !cons.has { false } else {
+    vd = m.values[cons.val.next_acc] else #outOfBounds -> rf_empty_val_def();
+    comb_n = match vd.origin { #nodeOutput(n, idx) -> if idx == 0 then n else -1, _ -> -1 };
+    if comb_n < 0 { false } else {
+      breg = m.regions[cons.val.body] else #outOfBounds -> rf_empty_region();
+      cnd = m.nodes[comb_n] else #outOfBounds -> rf_empty_node();
+      cins = rf_node_inputs(m, comb_n);
+      is_comm = match cnd.kind {
+        #prim(#add) -> true,
+        #prim(#mul) -> true,
+        #prim(#bitXor) -> true,
+        _ -> false,
+      };
+      ap = cons.val.acc_param;
+      ev = cons.val.elem_val;
+      breg.nodes.len == 5
+        && cnd.region == cons.val.body
+        && zir_type_eq(rf_edge_fact(m, ap).ty, #int)
+        && zir_type_eq(rf_edge_fact(m, ev).ty, #int)
+        && zir_type_eq(rf_edge_fact(m, cons.val.next_acc).ty, #int)
+        && is_comm
+        && (ints_eq(cins, [ap, ev]) || ints_eq(cins, [ev, ap]))
+        && !region_uses_except(m, cons.val.body, ap, #some(comb_n))
+        && !region_uses_except(m, cons.val.body, ev, #some(comb_n))
+    }
+  }
+}
+
+/// Matches a `MapValues(mid_map) -> ArrayLen -> Gamma(len > 0, ..., commutative_int_fold)` consumer.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [fold_gamma]: Candidate fold `Gamma` `NodeId`.
+///
+/// ## Returns
+/// Record with `.has`, `.map_vals_node`, `.mid_map`, and `.init_acc`.
+local match_fold_map_values(m: ZirModule, idx: AnalyzeIdx, caller_region: RegionId, fold_gamma: NodeId) -> {
+  has: bool,
+  map_vals_node: NodeId,
+  mid_map: ValueId,
+  init_acc: ValueId,
+} {
+  gnd = m.nodes[fold_gamma] else #outOfBounds -> rf_empty_node();
+  brs = match gnd.kind { #gamma(b) -> rf_region_slice(m, b), _ -> [] };
+  g_ins = rf_node_inputs(m, fold_gamma);
+  if brs.len != 2 || g_ins.len != 4 {
+    .has = false;
+    .map_vals_node = -1;
+    .mid_map = -1;
+    .init_acc = -1;
+  } else {
+    g0 = get_int(g_ins, 0, -1);
+    vals_out = get_int(g_ins, 1, -1);
+    g2 = get_int(g_ins, 2, -1);
+    g3 = get_int(g_ins, 3, -1);
+    vd_len = m.values[g2] else #outOfBounds -> rf_empty_val_def();
+    len_n = match vd_len.origin { #nodeOutput(n, oi) -> if oi == 0 then n else -1, _ -> -1 };
+    lnd = m.nodes[len_n] else #outOfBounds -> rf_empty_node();
+    is_alen = match lnd.kind { #prim(#arrayLen) -> true, _ -> false };
+    len_ok = len_n >= 0
+      && lnd.region == caller_region
+      && is_alen
+      && ints_eq(rf_node_inputs(m, len_n), [vals_out]);
+    empty_reg = m.regions[get_int(brs, 0, -1)] else #outOfBounds -> rf_empty_region();
+    guard_ok = match match_gt_zero(m, g0, g2) {
+      #some(gn) -> (m.nodes[gn] else #outOfBounds -> rf_empty_node()).region == caller_region,
+      #none -> false,
+    };
+    pre_ok = get_int(idx.use_counts, vals_out, 0) == 2
+      && len_ok
+      && empty_reg.nodes.len == 0
+      && ints_eq(empty_reg.results, [get_int(empty_reg.params, 2, -1)])
+      && guard_ok
+      && is_commutative_int_fold(m, idx.region_orders, get_int(brs, 1, -1), idx.use_counts);
+    if !pre_ok {
+      .has = false;
+      .map_vals_node = -1;
+      .mid_map = -1;
+      .init_acc = -1;
+    } else {
+      vd_mv = m.values[vals_out] else #outOfBounds -> rf_empty_val_def();
+      mv_n = match vd_mv.origin { #nodeOutput(n, oi) -> if oi == 0 then n else -1, _ -> -1 };
+      mv_nd = m.nodes[mv_n] else #outOfBounds -> rf_empty_node();
+      mv_ins = rf_node_inputs(m, mv_n);
+      is_mvals = match mv_nd.kind { #prim(#mapValues) -> true, _ -> false };
+      ok = mv_n >= 0
+        && mv_nd.region == caller_region
+        && is_mvals
+        && mv_ins.len == 1
+        && get_int(idx.use_counts, get_int(mv_ins, 0, -1), 0) == 1;
+      if ok {
+        .has = true;
+        .map_vals_node = mv_n;
+        .mid_map = get_int(mv_ins, 0, -1);
+        .init_acc = g3;
+      } else {
+        .has = false;
+        .map_vals_node = -1;
+        .mid_map = -1;
+        .init_acc = -1;
+      }
+    }
+  }
+}
+
+/// Matches a `#totalPure` 1- or 2-param, 1-result `#lambda` defining [v].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [func_impure]: Per-function impurity mask.
+/// - [v]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// Record with `.has`, `.node`, `.body`, and `.param_count`.
+local match_total_pure_lambda(m: ZirModule, func_impure: [bool], v: ValueId) -> {
+  has: bool,
+  node: NodeId,
+  body: RegionId,
+  param_count: int,
+} {
+  vd = m.values[v] else #outOfBounds -> rf_empty_val_def();
+  nid = match vd.origin { #nodeOutput(n, oi) -> if oi == 0 then n else -1, _ -> -1 };
+  if nid < 0 {
+    .has = false;
+    .node = -1;
+    .body = -1;
+    .param_count = 0;
+  } else {
+    nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+    match nd.kind {
+      #lambda(body, pcnt, rcnt) -> {
+        empty_ex: [NodeId] = [];
+        eff = region_effect(m, func_impure, body, #none, empty_ex);
+        if (pcnt == 1 || pcnt == 2) && rcnt == 1 && opt_effect_eq(eff, #totalPure) {
+          .has = true;
+          .node = nid;
+          .body = body;
+          .param_count = pcnt;
+        } else {
+          .has = false;
+          .node = -1;
+          .body = -1;
+          .param_count = 0;
+        }
+      },
+      _ -> {
+        .has = false;
+        .node = -1;
+        .body = -1;
+        .param_count = 0;
+      },
+    }
+  }
+}
+
+/// Verifies `key_fn` cert binding and map/init totality, returning [OptReindexMap].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `AnalyzeIdx` for [m].
+/// - [interner]: Symbol table for certificate digest verification.
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [fold_gamma]: Candidate fold `Gamma` `NodeId`.
+/// - [map_vals_node]: `MapValues` `NodeId` consuming the reindexed map.
+/// - [mid_map]: Single-use reindexed map `ValueId`.
+/// - [init_acc]: Initial fold accumulator `ValueId`.
+/// - [rn]: `Reindex` `NodeId` producing [mid_map].
+/// - [src_map_val]: Source map `ValueId` fed to the `Reindex`.
+/// - [key_fn_val]: Key-function closure `ValueId`.
+/// - [info]: Live `NodeRemapInfo` attached to [rn].
+/// - [cert]: Verified `ZirInjectivityCert` carried by [info].
+///
+/// ## Returns
+/// [OptReindexMap] with `has = true` when every check passes, else the absent sentinel.
+local finish_reindex_cand(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  interner: StringInterner,
+  caller_func: FuncId,
+  caller_region: RegionId,
+  fold_gamma: NodeId,
+  map_vals_node: NodeId,
+  mid_map: ValueId,
+  init_acc: ValueId,
+  rn: NodeId,
+  src_map_val: ValueId,
+  key_fn_val: ValueId,
+  info: NodeRemapInfo,
+  cert: ZirInjectivityCert,
+) -> OptReindexMap {
+  none = OptReindexMap(has: false, val: empty_reindex_map());
+  lam = match_total_pure_lambda(m, idx.func_impure, key_fn_val);
+  if !lam.has
+    || !verify_reindex_cert_and_key_fn(m, lam.node, lam.body, lam.param_count, cert, interner)
+    || !verify_reindex_map_and_init_pure_int(m, caller_region, src_map_val, init_acc, idx.remap_index) {
+    none
+  } else {
+    kf_nd = m.nodes[lam.node] else #outOfBounds -> rf_empty_node();
+    can_drop = get_int(idx.use_counts, key_fn_val, 0) == 1
+      && kf_nd.region == caller_region
+      && !region_has_meta(m, idx, lam.body)
+      && opt_int_at(idx.remap_index, lam.node) is #none;
+    drop_kf: OptInt = if can_drop then #some(lam.node) else #none;
+    OptReindexMap(
+      has: true,
+      val: ReindexMapCand(
+        caller_func:,
+        caller_region:,
+        reindex_node: rn,
+        drop_key_fn_node: drop_kf,
+        map_vals_node:,
+        fold_gamma:,
+        mid_map:,
+        src_map_val:,
+        is_affine_layout: node_remap_is_affine_layout_bijection(info),
+      ),
+    )
+  }
+}
+
+/// Attempts to match a sound `ReindexMapFold` candidate rooted at [fold_gamma].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [interner]: Symbol table for certificate digest verification.
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [fold_gamma]: Candidate fold `Gamma` `NodeId`.
+///
+/// ## Returns
+/// Present [OptReindexMap] on verified match.
+match_reindex_map_at(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  interner: StringInterner,
+  caller_func: FuncId,
+  caller_region: RegionId,
+  fold_gamma: NodeId,
+) -> OptReindexMap {
+  none = OptReindexMap(has: false, val: empty_reindex_map());
+  fm = match_fold_map_values(m, idx, caller_region, fold_gamma);
+  if !fm.has { none } else {
+    vd = m.values[fm.mid_map] else #outOfBounds -> rf_empty_val_def();
+    rn = match vd.origin { #nodeOutput(n, oi) -> if oi == 0 then n else -1, _ -> -1 };
+    match opt_int_at(idx.remap_index, rn) {
+      #none -> none,
+      #some(ri) -> {
+        rnd = m.nodes[rn] else #outOfBounds -> rf_empty_node();
+        info = m.remaps[ri] else #outOfBounds -> rf_empty_remap();
+        r_ins = rf_node_inputs(m, rn);
+        is_reidx_prim = match rnd.kind { #prim(#reindex) -> true, _ -> false };
+        is_reidx_op = match info.op { #reindex(rm) -> !rm.has_val_fn, _ -> false };
+        src_is_int_map = r_ins.len == 2
+          && match rf_edge_fact(m, get_int(r_ins, 0, -1)).ty {
+            #map(_, vt) -> zir_type_eq(vt, #int),
+            _ -> false,
+          };
+        match info.cert {
+          #none -> none,
+          #some(cert) -> if rnd.region == caller_region
+            && is_reidx_prim
+            && is_reidx_op
+            && node_remap_is_layout_bijection(info)
+            && src_is_int_map {
+            finish_reindex_cand(
+              m,
+              idx,
+              interner,
+              caller_func,
+              caller_region,
+              fold_gamma,
+              fm.map_vals_node,
+              fm.mid_map,
+              fm.init_acc,
+              rn,
+              get_int(r_ins, 0, -1),
+              get_int(r_ins, 1, -1),
+              info,
+              cert,
+            )
+          } else { none },
+        }
+      },
+    }
+  }
+}

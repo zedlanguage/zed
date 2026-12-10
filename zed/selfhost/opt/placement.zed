@@ -1,0 +1,166 @@
+//! Strictly iterative `O(V + E)` `DdgEdgeRank` / `TraceOrderCert` antichain-guided multicore CPU and GPU
+//! placement solver (`design/05-05 §2, §3.1, §3.5`).
+//!
+//! Mirrors: crates/zed-opt/src/placement.rs in pure `SyntaxMode::DotAssign` Zed, exposing unified entry
+//! points over `opt.placement.{input,model,hash,taint,metrics,sched,sched_ds,solver,verify}`.
+//!
+//! ## Invariants
+//! - Decomposes verified DDG rank partial orders into exact antichain levels via Kahn leveling.
+//! - Enforces `@cryptosafe`/`#secret` and impure-port CPU pinning fail-closed.
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import opt.placement.hash.{hash_placement_plan};
+
+import opt.placement.input.{PlacementUnlockReport, collect_non_affine_nodes, placement_unlock_report_empty};
+
+import opt.placement.model.{
+  PlacementConfig,
+  PlacementError,
+  PlacementPlan,
+  PlacementProfile,
+  PlacementTargetKind,
+  min_tau_fork_us,
+  placement_config_new,
+  placement_plan_domain,
+  placement_profile_hybrid_cpu_gpu,
+  placement_profile_mcu_preallocated,
+  placement_profile_multicore_cpu,
+  placement_profile_wasm_cooperative,
+};
+
+import opt.placement.solver.{plan_placement, plan_placement_bound};
+
+import opt.placement.verify.{verify_placement_plan};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Returns the canonical BLAKE3 domain tag for placement plans (`"zed.opt.placement_plan.v1"`).
+///
+/// ## Returns
+/// Canonical domain string matching `PLACEMENT_PLAN_DOMAIN`.
+placement_domain() -> Utf8String = placement_plan_domain();
+
+/// Returns the calibrated minimum parallel fork quantum (`30` microseconds).
+///
+/// ## Returns
+/// `30`.
+placement_min_tau_fork_us() -> int = min_tau_fork_us();
+
+/// Creates a calibrated multicore CPU `PlacementProfile` for [cpu_workers].
+///
+/// ## Params
+/// - [cpu_workers]: Worker lane count (`1..=65536`).
+///
+/// ## Returns
+/// Multicore CPU `PlacementProfile`.
+placement_multicore_profile(cpu_workers: int) -> PlacementProfile = placement_profile_multicore_cpu(
+  cpu_workers,
+);
+
+/// Creates a calibrated hybrid CPU + GPU `PlacementProfile`.
+///
+/// ## Params
+/// - [cpu_workers]: CPU worker count (`1..=65536`).
+/// - [target]: GPU `PlacementTargetKind`.
+///
+/// ## Returns
+/// Hybrid `PlacementProfile`.
+placement_hybrid_gpu_profile(
+  cpu_workers: int,
+  target: PlacementTargetKind,
+) -> PlacementProfile = placement_profile_hybrid_cpu_gpu(cpu_workers, target);
+
+/// Creates a WebAssembly cooperative `PlacementProfile`.
+///
+/// ## Returns
+/// Single-threaded Wasm `PlacementProfile`.
+placement_wasm_profile() -> PlacementProfile = placement_profile_wasm_cooperative();
+
+/// Creates a preallocated MCU `PlacementProfile`.
+///
+/// ## Returns
+/// Single-threaded MCU `PlacementProfile`.
+placement_mcu_profile() -> PlacementProfile = placement_profile_mcu_preallocated();
+
+/// Creates a default `PlacementConfig` for [profile].
+///
+/// ## Params
+/// - [profile]: Target `PlacementProfile`.
+///
+/// ## Returns
+/// Default `PlacementConfig`.
+placement_default_config(profile: PlacementProfile) -> PlacementConfig = placement_config_new(profile);
+
+/// Collects every `NodeId` in [remaps] whose injectivity certificate is present and non-affine.
+///
+/// ## Params
+/// - [remaps]: Live `ZirModule.remaps` array of `NodeRemapInfo`.
+///
+/// ## Returns
+/// Map indexing non-affine remap `NodeId`s.
+placement_non_affine_nodes(remaps: [NodeRemapInfo]) -> Map(int, bool) = collect_non_affine_nodes(remaps);
+
+/// Returns an empty `PlacementUnlockReport`.
+///
+/// ## Returns
+/// Empty `PlacementUnlockReport`.
+placement_empty_unlocks() -> PlacementUnlockReport = placement_unlock_report_empty();
+
+/// Computes canonical framed BLAKE3 digest for [plan].
+///
+/// ## Params
+/// - [plan]: `PlacementPlan` to hash.
+///
+/// ## Returns
+/// 32-byte `Digest`.
+placement_hash_plan(plan: PlacementPlan) -> Digest = hash_placement_plan(plan);
+
+/// Plans deterministic antichain multicore CPU / GPU placement over [module], [unlocks], and [config].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [unlocks]: Certified `PlacementUnlockReport`.
+/// - [config]: `PlacementConfig`.
+///
+/// ## Returns
+/// Certified `PlacementPlan` or `PlacementError`.
+placement_plan(module: ZirModule, unlocks: PlacementUnlockReport, config: PlacementConfig) -> PlacementPlan
+  | PlacementError = plan_placement(module, unlocks, config);
+
+/// Module-bound variant of [placement_plan] checking [cert_alpha_hash] fail-closed.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [cert_alpha_hash]: Module alpha-hash from `TraceOrderCert`.
+/// - [interner]: Active `StringInterner` for canonical alpha hashing.
+/// - [unlocks]: Certified `PlacementUnlockReport`.
+/// - [config]: `PlacementConfig`.
+///
+/// ## Returns
+/// Certified `PlacementPlan` or `PlacementError`.
+placement_plan_bound(
+  module: ZirModule,
+  cert_alpha_hash: Digest,
+  interner: StringInterner,
+  unlocks: PlacementUnlockReport,
+  config: PlacementConfig,
+) -> PlacementPlan | PlacementError {
+  plan_placement_bound(module, cert_alpha_hash, interner, unlocks, config)
+}
+
+/// Independently verifies every invariant on [plan] against `(module, config)` in $O(V + E)$.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [plan]: Candidate `PlacementPlan`.
+/// - [config]: Caller `PlacementConfig`.
+///
+/// ## Returns
+/// `#ok` iff valid, else `PlacementError`.
+placement_verify(module: ZirModule, plan: PlacementPlan, config: PlacementConfig) -> #ok
+  | PlacementError = verify_placement_plan(module, plan, config);

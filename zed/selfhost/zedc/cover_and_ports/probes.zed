@@ -1,0 +1,306 @@
+//! Insert isolated kernel output probes on every branch edge and function entry for `zedc cover`.
+//!
+//! Mirrors: crates/zedc/src/cover_and_ports/probes.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{u32_max};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import kernel.term.{MatchArm, Term, TermArena, term_alloc, term_alloc_spanned, term_get, term_len, term_span};
+
+import kernel.value_types.{TermId, ValArena, term_id, val_int};
+
+import num.int.{int_from_zed};
+
+import span.source_file.{SourceFile};
+
+import span.types.{Span, span_eq};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.ids.{DeclId};
+
+import zedc.doc_commands.{unwrap_annotated_id};
+
+/// Single instrumented function-entry or branch coverage site.
+///
+/// Mirrors `probes::Site`.
+///
+/// ## Fields
+/// - [func]: Enclosing function or method name.
+/// - [file]: Source file name.
+/// - [kind]: `"function"` or `"branch"`.
+/// - [arm]: Zero-based arm index.
+/// - [line]: One-based start line.
+/// - [end_line]: One-based end line.
+/// - [start_byte]: Inclusive start UTF-8 byte offset.
+/// - [end_byte]: Exclusive end UTF-8 byte offset.
+/// - [hits]: Recorded runtime hit count.
+struct CoverSite {
+  func: Utf8String,
+  file: Utf8String,
+  kind: Utf8String,
+  arm: int,
+  line: int,
+  end_line: int,
+  start_byte: int,
+  end_byte: int,
+  hits: int,
+}
+
+/// Owned declaration span and name entry inside [OwnersIndex].
+///
+/// ## Fields
+/// - [span]: Byte span of the declaration.
+/// - [name]: Qualified function or `Type.method` name.
+struct DeclOwner { span: Span, name: Utf8String }
+
+/// 64-byte bucketed index mapping any source span to its enclosing function or method in `O(1)` amortized.
+///
+/// Mirrors `probes::Owners`.
+///
+/// ## Fields
+/// - [decls]: Top-level callable declarations in source order.
+/// - [first]: Bucket index mapping `byte_offset div 64` to the earliest overlapping declaration index.
+struct OwnersIndex { decls: [DeclOwner], first: [int] }
+
+/// Builds an [OwnersIndex] over all top-level functions and methods starting before [source_len].
+///
+/// Mirrors `Owners::of`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [it]: Symbol interner.
+/// - [source_len]: Byte cutoff separating user source from linked prelude.
+///
+/// ## Returns
+/// Populated [OwnersIndex].
+owners_of(ast: AstArena, top_decls: [DeclId], it: StringInterner, source_len: int) -> OwnersIndex {
+  st = loop i {
+    initial .decls: [DeclOwner] = [];
+    initial .first: [int] = [];
+    while i < top_decls.len;
+    raw = top_decls[i] else #outOfBounds -> -1;
+    id = unwrap_annotated_id(ast, raw);
+    (decls', first') = match arena_decl_span(ast, id) {
+      #none -> (decls, first),
+      sp -> if sp.start.raw < source_len {
+        nm_opt = match arena_decl(ast, id) {
+          #function(f) -> interner_resolve_or_empty(it, f.name),
+          #method(m) -> interner_resolve_or_empty(it, m.receiver)
+            ++ "."
+            ++ interner_resolve_or_empty(it, m.name),
+          _ -> #none,
+        };
+        match nm_opt {
+          #none -> (decls, first),
+          name -> {
+            target_len = sp.end.raw div 64 + 1;
+            idx = decls.len;
+            next_first = loop {
+              initial .f = first;
+              while f.len < target_len;
+              f' = f.push(idx);
+            }.f;
+            (decls.push(DeclOwner(span: sp, name:)), next_first)
+          },
+        }
+      } else { (decls, first) },
+    };
+  };
+  OwnersIndex(decls: st.decls, first: st.first)
+}
+
+/// Finds the enclosing callable [DeclOwner] covering [sp], or `#none`.
+///
+/// Mirrors `Owners::at`.
+///
+/// ## Params
+/// - [owners]: Prebuilt [OwnersIndex].
+/// - [sp]: Target expression span.
+///
+/// ## Returns
+/// Enclosing [DeclOwner], or `#none`.
+owners_at(owners: OwnersIndex, sp: Span) -> DeclOwner | #none {
+  bucket = sp.start.raw div 64;
+  first_idx = owners.first[bucket] else #outOfBounds -> -1;
+  if first_idx < 0 { #none } else {
+    loop {
+      initial i = first_idx;
+      initial .found: DeclOwner | #none = #none;
+      initial done = false;
+      while i < owners.decls.len && !done;
+      match owners.decls[i] {
+        #outOfBounds -> {
+          done' = true;
+        },
+        d -> if d.span.start.raw > sp.start.raw {
+          done' = true;
+        } else if d.span.file.raw == sp.file.raw && sp.end.raw <= d.span.end.raw {
+          found' = d;
+          done' = true;
+        } else {
+          i' = i + 1;
+        },
+      };
+    }.found
+  }
+}
+
+/// Mutable-by-value state threaded while injecting coverage probe terms.
+local struct ProbeState { va: ValArena, extra: [Term], sites: [CoverSite], base_len: int }
+
+/// Wraps edge [body_id] with a `#port(#push(port, #none, site_index))` probe term.
+local wrap_edge(
+  ps: ProbeState,
+  file: SourceFile,
+  arena: TermArena,
+  port: SymId,
+  body_id: TermId,
+  name: Utf8String,
+  kind: Utf8String,
+  arm: int,
+  fallback: Span,
+) -> (ProbeState, TermId) {
+  sp = match term_span(arena, body_id) {
+    #none -> fallback,
+    s -> if s.file.raw == file.id.raw then s else fallback,
+  };
+  lc_s = file.line_col(sp.start);
+  lc_e = file.line_col(sp.end);
+  first = ps.base_len + ps.extra.len;
+  idx = ps.sites.len;
+  site = CoverSite(
+    func: name,
+    file: file.name,
+    kind:,
+    arm:,
+    line: lc_s.line,
+    end_line: lc_e.line,
+    start_byte: sp.start.raw,
+    end_byte: sp.end.raw,
+    hits: 0,
+  );
+  (va1, idx_val) = val_int(ps.va, int_from_zed(idx));
+  t0: Term = #lit(idx_val);
+  t1: Term = #port(#push(port, #none, term_id(first)));
+  t2: Term = #letBind(port, term_id(first + 1), body_id);
+  extra1 = ps.extra.push(t0).push(t1).push(t2);
+  ps1 = ProbeState(va: va1, extra: extra1, sites: ps.sites.push(site), base_len: ps.base_len);
+  (ps1, term_id(first + 2))
+}
+
+/// Instruments a single kernel [Term] at [span] if it is a function entry, `if`, `match`, or `else`.
+local instrument_term(
+  ps: ProbeState,
+  file: SourceFile,
+  arena: TermArena,
+  port: SymId,
+  term: Term,
+  name: Utf8String,
+  sp: Span,
+  is_entry: bool,
+) -> (ProbeState, Term) = match term {
+  #lambda(params, body) -> if is_entry {
+    (ps1, b1) = wrap_edge(ps, file, arena, port, body, name, "function", 0, sp);
+    (ps1, #lambda(params, b1))
+  } else { (ps, #lambda(params, body)) },
+  #ifExpr(cond, then_br, else_br) -> {
+    (ps1, t1) = wrap_edge(ps, file, arena, port, then_br, name, "branch", 0, sp);
+    (ps2, e1) = wrap_edge(ps1, file, arena, port, else_br, name, "branch", 1, sp);
+    (ps2, #ifExpr(cond, t1, e1))
+  },
+  #matchExpr(scrut, arms) -> {
+    st = loop i {
+      initial .cur = ps;
+      initial .new_arms: [MatchArm] = [];
+      while i < arms.len;
+      (cur', new_arms') = match arms[i] {
+        #outOfBounds -> (cur, new_arms),
+        arm -> {
+          res = wrap_edge(cur, file, arena, port, arm.body, name, "branch", i, sp);
+          (c2, b2) = res;
+          (c2, new_arms.push(MatchArm(pattern: arm.pattern, body: b2)))
+        },
+      };
+    };
+    (st.cur, #matchExpr(scrut, st.new_arms))
+  },
+  #elseExpr(base, atoms, bind, fallback) -> {
+    (ps1, f1) = wrap_edge(ps, file, arena, port, fallback, name, "branch", 0, sp);
+    (ps1, #elseExpr(base, atoms, bind, f1))
+  },
+  other -> (ps, other),
+};
+
+/// Instruments all function entries and branch edges in [arena], returning `(val_arena, term_arena, sites)`.
+///
+/// Mirrors `probes::instrument` 1-to-1.
+///
+/// ## Params
+/// - [va]: Kernel value arena for allocating probe site index integers.
+/// - [arena]: Original kernel term arena.
+/// - [file]: Entry [SourceFile] for line/column mapping.
+/// - [owners]: Precomputed [OwnersIndex].
+/// - [port]: Isolated coverage output port symbol.
+///
+/// ## Returns
+/// `#ok((ValArena, TermArena, [CoverSite]))` or `#err(reason)`.
+instrument_kernel_arena(
+  va: ValArena,
+  arena: TermArena,
+  file: SourceFile,
+  owners: OwnersIndex,
+  port: SymId,
+) -> #ok((ValArena, TermArena, [CoverSite])) | #err(Utf8String) {
+  n = term_len(arena);
+  st = loop i {
+    initial .ps = ProbeState(va:, extra: [], sites: [], base_len: n);
+    initial .out = TermArena(terms: [], spans: [], pats: arena.pats);
+    initial .err: Utf8String | #none = #none;
+    while i < n && match err { #none -> true, _ -> false };
+    tid = term_id(i);
+    match term_get(arena, tid) {
+      #none -> {
+        err' = "incomplete kernel arena";
+      },
+      term -> match term_span(arena, tid) {
+        #none -> {
+          err' = "incomplete kernel arena";
+        },
+        sp -> {
+          res = match owners_at(owners, sp) {
+            #none -> (ps, term),
+            own -> instrument_term(ps, file, arena, port, term, own.name, sp, span_eq(own.span, sp)),
+          };
+          (ps1, t1) = res;
+          allocated = term_alloc_spanned(out, t1, sp);
+          (out1, _id) = allocated;
+          ps' = ps1;
+          out' = out1;
+        },
+      },
+    };
+  };
+  match st.err {
+    #none -> if term_len(st.out) + st.ps.extra.len > u32_max() {
+      #err("instrumented arena exceeds TermId range")
+    } else {
+      final_arena = loop k {
+        initial .a = st.out;
+        while k < st.ps.extra.len;
+        a' = match st.ps.extra[k] {
+          #outOfBounds -> a,
+          t -> {
+            alloc = term_alloc(a, t);
+            (a2, _id) = alloc;
+            a2
+          },
+        };
+      }.a;
+      #ok((st.ps.va, final_arena, st.ps.sites))
+    },
+    e -> #err(e),
+  }
+}

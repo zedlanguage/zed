@@ -1,0 +1,241 @@
+//! Exact `Int`/`Bool` constant folding pass for `BackoffScheduler`.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/fold.rs (constant-folding pass) in pure `SyntaxMode::DotAssign` Zed,
+//! enforcing `@cryptosafe` wipe/secret preservation and strict IEEE float isolation. N-ary AC multiset
+//! reduction lives in `opt.egraph.fold_ac`.
+//!
+//! Invariants: only exact `Int` and `Bool` operators whose operands are all constants are folded;
+//! float-tainted and `Wipe`-tainted classes are skipped; every fold is one union recorded with `ConstantFold`
+//! provenance and counted against the merge limit. Complexity: $O(N \cdot a)$ per pass over $N$ indexed nodes
+//! of arity $a$.
+
+import opt.egraph.analysis.{EClassData, eclass_data_empty, mr_const_fold, rs_secret_safe};
+
+import opt.egraph.core.{EGraph, eg_add};
+
+import opt.egraph.ematch_vm_ops.{EGraphIndex, egraph_index_live_roots, egraph_index_nodes_of};
+
+import opt.egraph.fold_ops.{
+  SaturationError,
+  SaturationReport,
+  SchedulerConfig,
+  TaintState,
+  map_limit_stop,
+  sat_err_egraph,
+  sat_err_is_ok,
+  sat_err_ok,
+  stop_merge_limit,
+  taint_apply_merge_flip_seeds,
+  taint_collect_merge_flip_seeds,
+  taint_is_float,
+  taint_is_wipe,
+};
+
+import opt.egraph.node.{ENode, enode_const_bool, enode_const_int, enode_empty};
+
+import opt.egraph.node_limits.{eg_err_is_ok};
+
+import opt.egraph.rebuild.{eg_union};
+
+import ds.union_find.{uf_find_immutable};
+
+import zir.arr.{get_int};
+
+/// Output of [apply_const_folds] or `apply_nary_ac_reductions`.
+///
+/// ## Fields
+/// - [eg]: updated `EGraph`.
+/// - [taint]: updated `TaintState`.
+/// - [report]: updated `SaturationReport`.
+/// - [merges]: number of non-trivial merges applied in this pass.
+/// - [err]: `SaturationError` (`tag == 0` on success).
+struct FoldPassResult {
+  eg: EGraph,
+  taint: TaintState,
+  report: SaturationReport,
+  merges: int,
+  err: SaturationError,
+}
+
+/// Reads exact integer constant value from [cid]'s canonical `ConstLattice`.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [cid]: operand `EClassId`.
+///
+/// ## Returns
+/// Tuple `(is_int, value)`.
+class_int_const(eg: EGraph, cid: int) -> (bool, int) {
+  r = uf_find_immutable(eg.uf, cid);
+  data: EClassData = eg.classes[r] else #outOfBounds -> eclass_data_empty();
+  if data.const_val.tag == 1 then (true, data.const_val.i_val) else (false, 0)
+}
+
+/// Reads exact boolean constant value from [cid]'s canonical `ConstLattice`.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [cid]: operand `EClassId`.
+///
+/// ## Returns
+/// Tuple `(is_bool, value)`.
+class_bool_const(eg: EGraph, cid: int) -> (bool, bool) {
+  r = uf_find_immutable(eg.uf, cid);
+  data: EClassData = eg.classes[r] else #outOfBounds -> eclass_data_empty();
+  if data.const_val.tag == 5 then (true, data.const_val.b_val) else (false, false)
+}
+
+/// Evaluates an exact `Int` or `Bool` operator [node] whose operands are all constants.
+///
+/// Covers `Neg`, `Abs`, `Not`, `Sub`, and non-empty `AcMulti` for `Add`, `Mul`, `And`, `Or`.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [node]: canonical `ENode` to fold.
+///
+/// ## Returns
+/// Tuple `(folded, constant_node)`.
+local eval_exact_const_node(eg: EGraph, node: ENode) -> (bool, ENode) {
+  if node.tag == 7 && node.op == 1 {
+    (ok, v) = class_int_const(eg, get_int(node.children, 0, 0));
+    if ok then (true, enode_const_int(0 - v)) else (false, enode_empty())
+  } else if node.tag == 7 && node.op == 4 {
+    (ok, v) = class_int_const(eg, get_int(node.children, 0, 0));
+    if ok then (true, enode_const_int(if v < 0 then 0 - v else v)) else (false, enode_empty())
+  } else if node.tag == 7 && node.op == 2 {
+    (ok, b) = class_bool_const(eg, get_int(node.children, 0, 0));
+    if ok then (true, enode_const_bool(!b)) else (false, enode_empty())
+  } else if node.tag == 8 && node.op == 1 {
+    (oka, va) = class_int_const(eg, get_int(node.children, 0, 0));
+    (okb, vb) = class_int_const(eg, get_int(node.children, 1, 0));
+    if oka && okb then (true, enode_const_int(va - vb)) else (false, enode_empty())
+  } else if node.tag == 9 && node.children.len > 0 && (node.op == 1 || node.op == 2) {
+    is_add = node.op == 1;
+    res = loop i {
+      initial .ok = true;
+      initial .acc = if is_add then 0 else 1;
+      while i < node.children.len && ok;
+      (has_v, v) = class_int_const(eg, get_int(node.children, i, 0));
+      if !has_v {
+        ok' = false;
+      } else {
+        acc' = if is_add then acc + v else acc * v;
+      };
+    };
+    if res.ok then (true, enode_const_int(res.acc)) else (false, enode_empty())
+  } else if node.tag == 9 && node.children.len > 0 && (node.op == 8 || node.op == 9) {
+    is_and = node.op == 8;
+    res = loop i {
+      initial .ok = true;
+      initial .acc = is_and;
+      while i < node.children.len && ok;
+      (has_b, b) = class_bool_const(eg, get_int(node.children, i, 0));
+      if !has_b {
+        ok' = false;
+      } else {
+        acc' = if is_and then acc && b else acc || b;
+      };
+    };
+    if res.ok then (true, enode_const_bool(res.acc)) else (false, enode_empty())
+  } else { (false, enode_empty()) }
+}
+
+/// Commits one folded constant [folded] into [root], updating taint and merge limits.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [taint]: active `TaintState`.
+/// - [report]: active `SaturationReport`.
+/// - [merges]: running merge count.
+/// - [config]: `SchedulerConfig`.
+/// - [root]: canonical `EClassId`.
+/// - [folded]: evaluated constant `ENode`.
+///
+/// ## Returns
+/// [FoldPassResult] after committing the fold.
+local commit_const_fold(
+  eg: EGraph,
+  taint: TaintState,
+  report: SaturationReport,
+  merges: int,
+  config: SchedulerConfig,
+  root: int,
+  folded: ENode,
+) -> FoldPassResult {
+  added = eg_add(eg, folded);
+  if !eg_err_is_ok(added.err) {
+    (sr, se) = map_limit_stop(added.err);
+    rep2 = if sat_err_is_ok(se) then report with { stop_reason = sr } else report;
+    FoldPassResult(eg: added.eg, taint:, report: rep2, merges:, err: se)
+  } else {
+    seeds = taint_collect_merge_flip_seeds(taint, added.eg, root, added.id, false, false);
+    u = eg_union(added.eg, root, added.id, mr_const_fold(rs_secret_safe()));
+    if !eg_err_is_ok(u.err) {
+      FoldPassResult(eg: u.eg, taint:, report:, merges:, err: sat_err_egraph(u.err))
+    } else if u.merged {
+      t2 = taint_apply_merge_flip_seeds(taint, u.eg, u.leader, seeds);
+      tm = report.total_merges + 1;
+      sr2 = if tm >= config.max_total_merges then stop_merge_limit() else 0;
+      rep2 = report with { total_merges = tm, stop_reason = sr2 };
+      FoldPassResult(eg: u.eg, taint: t2, report: rep2, merges: merges + 1, err: sat_err_ok())
+    } else { FoldPassResult(eg: u.eg, taint:, report:, merges:, err: sat_err_ok()) }
+  }
+}
+
+/// Applies exact constant folding across all non-float, non-wipe live classes in [index].
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [index]: per-iteration canonical `EGraphIndex`.
+/// - [taint]: active `TaintState`.
+/// - [config]: `SchedulerConfig` (`max_total_merges`).
+/// - [report]: running `SaturationReport`.
+///
+/// ## Returns
+/// [FoldPassResult] with updated state and merge count.
+apply_const_folds(
+  eg: EGraph,
+  index: EGraphIndex,
+  taint: TaintState,
+  config: SchedulerConfig,
+  report: SaturationReport,
+) -> FoldPassResult {
+  roots = egraph_index_live_roots(index);
+  res = loop ri {
+    initial .g = eg;
+    initial .ts = taint;
+    initial .rep = report;
+    initial .merges = 0;
+    initial .err = sat_err_ok();
+    while ri < roots.len && rep.stop_reason == 0 && sat_err_is_ok(err);
+    raw_root = get_int(roots, ri, 0);
+    root = uf_find_immutable(g.uf, raw_root);
+    if !taint_is_float(ts, root) && !taint_is_wipe(ts, root) {
+      nodes = egraph_index_nodes_of(index, raw_root);
+      inner = loop ni {
+        initial .g2 = g;
+        initial .t2 = ts;
+        initial .r2 = rep;
+        initial .m2 = merges;
+        initial .e2 = sat_err_ok();
+        while ni < nodes.len && r2.stop_reason == 0 && sat_err_is_ok(e2);
+        nd = nodes[ni] else #outOfBounds -> enode_empty();
+        (can_fold, folded) = eval_exact_const_node(g2, nd);
+        if can_fold {
+          step = commit_const_fold(g2, t2, r2, m2, config, root, folded);
+          g2' = step.eg;
+          t2' = step.taint;
+          r2' = step.report;
+          m2' = step.merges;
+          e2' = step.err;
+        };
+      };
+      g' = inner.g2;
+      ts' = inner.t2;
+      rep' = inner.r2;
+      merges' = inner.m2;
+      err' = inner.e2;
+    };
+  };
+  FoldPassResult(eg: res.g, taint: res.ts, report: res.rep, merges: res.merges, err: res.err)
+}

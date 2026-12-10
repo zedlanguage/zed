@@ -1,0 +1,356 @@
+//! Live-use counting, dead-subtree seeding, and use-decrement helpers backing `opt.fuse.prune`.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/prune.rs (`index_insertions_by_region`, `compute_live_use_counts`,
+//! `seed_dead_node_inputs`, `decrement_node_uses`) directly over live `zir.ir.ZirModule` and
+//! `opt.laws.index_batch.RewriteBatch`.
+//!
+//! ## Invariants
+//! - All region traversals are strictly iterative BFS/worklist loops in $O(V + E)$ time.
+//! - Live counts account for `reg.results`, non-dead `reg.nodes`, deferred `insert_before` helpers, and
+//!   `m.keypaths`.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import opt.fuse.ir_util.{collect_child_regions, node_ins};
+
+import opt.laws.index_batch.{InsertBefore, RewriteBatch, batch_is_dead, batch_resolve};
+
+import opt.laws.op_mask.{default_keypath};
+
+import zir.arr.{concat_ints, get_bool, get_int};
+
+import zir.hash.util.{default_func_def, default_region};
+
+import zir.ir.{ZirModule};
+
+import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
+
+/// Groups pending `insert_before` helper `NodeId`s by their target `RegionId`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [insertions]: Deferred `InsertBefore` list from the active batch.
+///
+/// ## Returns
+/// Map from `RegionId` to helper `NodeId`s inserted into that region.
+index_insertions_by_region(m: ZirModule, insertions: [InsertBefore]) -> Map(int, [int]) {
+  def_ins = InsertBefore(region: -1, anchor: -1, new_nid: -1);
+  empty_ns: [int] = [];
+  loop i {
+    initial .by_reg: Map(int, [int]) = Map();
+    while i < insertions.len;
+    ins = insertions[i] else #outOfBounds -> def_ins;
+    if ins.region >= 0 && ins.region < m.regions.len {
+      cur = by_reg[ins.region] else #notFound -> empty_ns;
+      by_reg' = by_reg.set(ins.region, cur.push(ins.new_nid));
+    };
+  }.by_reg
+}
+
+/// Increments live use count for resolved value [v] when in bounds.
+///
+/// ## Params
+/// - [live_uses]: Per-value live use-count array.
+/// - [v]: Target `ValueId`.
+///
+/// ## Returns
+/// Updated live use-count array.
+local bump_use(live_uses: [int], v: int) -> [int] = if v >= 0 && v < live_uses.len {
+  set_int(live_uses, v, get_int(live_uses, v, 0) + 1)
+} else { live_uses };
+
+/// Decrements live use count for [v] and pushes [v] onto [worklist] if its count reaches zero.
+///
+/// ## Params
+/// - [live_uses]: Per-value live use-count array.
+/// - [v]: Target `ValueId`.
+/// - [worklist]: Candidate orphan value worklist.
+///
+/// ## Returns
+/// Record with updated `.live_uses` and `.worklist`.
+local dec_use(live_uses: [int], v: int, worklist: [int]) -> { live_uses: [int], worklist: [int] } {
+  c = get_int(live_uses, v, 0);
+  if v >= 0 && v < live_uses.len && c > 0 {
+    nc = c - 1;
+    .live_uses = set_int(live_uses, v, nc);
+    .worklist = if nc == 0 then worklist.push(v) else worklist;
+  } else {
+    .live_uses = live_uses;
+    .worklist = worklist;
+  }
+}
+
+/// Marks region [rid] visited and appends it to BFS [queue] if not yet visited.
+///
+/// ## Params
+/// - [rid]: Candidate `RegionId`.
+/// - [visited]: Per-region visited flags.
+/// - [queue]: BFS queue.
+///
+/// ## Returns
+/// Record with updated `.visited` and `.queue`.
+local enqueue_region(rid: int, visited: [bool], queue: [int]) -> { visited: [bool], queue: [int] } = if rid
+  >= 0
+  && rid < visited.len
+  && !get_bool(visited, rid, false) {
+  .visited = set_bool(visited, rid, true);
+  .queue = queue.push(rid);
+} else {
+  .visited = visited;
+  .queue = queue;
+};
+
+/// Enqueues all direct child regions of node [nid] into BFS [queue].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Parent `NodeId`.
+/// - [visited]: Per-region visited flags.
+/// - [queue]: BFS queue.
+///
+/// ## Returns
+/// Record with updated `.visited` and `.queue`.
+local push_child_regions(m: ZirModule, nid: int, visited: [bool], queue: [int]) -> {
+  visited: [bool],
+  queue: [int],
+} {
+  children = collect_child_regions(m, nid, []);
+  res = loop i {
+    initial .vis = visited;
+    initial .q = queue;
+    while i < children.len;
+    enq = enqueue_region(get_int(children, i, -1), vis, q);
+    vis' = enq.visited;
+    q' = enq.queue;
+  };
+  .visited = res.vis;
+  .queue = res.q;
+}
+
+/// Bumps live use counts for all keypath value, source, and dynamic-key references in [m].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [uses]: Current live use-count array.
+///
+/// ## Returns
+/// Updated live use-count array.
+local bump_keypath_uses(m: ZirModule, batch: RewriteBatch, uses: [int]) -> [int] = loop ki {
+  initial .u = uses;
+  while ki < m.keypaths.len;
+  kp: ValueKeyPath = m.keypaths[ki] else #outOfBounds -> default_keypath();
+  u1 = bump_use(u, batch_resolve(batch, kp.value));
+  u2 = match kp.source { #some(src) -> bump_use(u1, batch_resolve(batch, src)), #none -> u1 };
+  u' = loop si {
+    initial .uu = u2;
+    while si < kp.keypath.steps.len;
+    st = kp.keypath.steps[si] else #outOfBounds -> #rank(0);
+    uu' = match key_step_dynamic_value(st) {
+      #some(dv) -> bump_use(uu, batch_resolve(batch, dv)),
+      #none -> uu,
+    };
+  }.uu;
+}.u;
+
+/// Computes live use counts across all reachable non-dead regions, deferred helpers, and keypaths.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [by_region]: Deferred insertions indexed by `RegionId`.
+///
+/// ## Returns
+/// Record with `.live_uses` and `.live_regions`.
+compute_live_use_counts(m: ZirModule, batch: RewriteBatch, by_region: Map(int, [int])) -> {
+  live_uses: [int],
+  live_regions: [bool],
+} {
+  seed = loop fi {
+    initial .vis = fill_bools(m.regions.len, false);
+    initial .q: [int] = [];
+    while fi < m.funcs.len;
+    fb = (m.funcs[fi] else #outOfBounds -> default_func_def()).body;
+    enq = enqueue_region(fb, vis, q);
+    vis' = enq.visited;
+    q' = enq.queue;
+  };
+  empty_ns: [int] = [];
+  bfs = loop {
+    initial head = 0;
+    initial queue = seed.q;
+    initial .vis = seed.vis;
+    initial .uses = fill_ints(m.values.len, 0);
+    while head < queue.len;
+    rid = get_int(queue, head, -1);
+    reg = m.regions[rid] else #outOfBounds -> default_region();
+    u1 = loop ri {
+      initial .u = uses;
+      while ri < reg.results.len;
+      u' = bump_use(u, batch_resolve(batch, get_int(reg.results, ri, -1)));
+    }.u;
+    all_nids = concat_ints(reg.nodes, by_region[rid] else #notFound -> empty_ns);
+    step = loop ni {
+      initial .u = u1;
+      initial .v = vis;
+      initial .q = queue;
+      while ni < all_nids.len;
+      nid = get_int(all_nids, ni, -1);
+      if !batch_is_dead(batch, nid) {
+        ins = node_ins(m, nid);
+        u' = loop j {
+          initial .uu = u;
+          while j < ins.len;
+          uu' = bump_use(uu, batch_resolve(batch, get_int(ins, j, -1)));
+        }.uu;
+        enq = push_child_regions(m, nid, v, q);
+        v' = enq.visited;
+        q' = enq.queue;
+      };
+    };
+    head' = head + 1;
+    uses' = step.u;
+    vis' = step.v;
+    queue' = step.q;
+  };
+  .live_uses = bump_keypath_uses(m, batch, bfs.uses);
+  .live_regions = bfs.vis;
+}
+
+/// Seeds the orphan-pruning worklist with resolved inputs of all already-dead nodes and subtrees.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Initial candidate `ValueId` worklist.
+seed_dead_node_inputs(m: ZirModule, batch: RewriteBatch) -> [int] {
+  seed = loop nid {
+    initial .wl: [int] = [];
+    initial .drs: [int] = [];
+    while nid < m.nodes.len;
+    if batch_is_dead(batch, nid) {
+      ins = node_ins(m, nid);
+      wl' = loop j {
+        initial .w = wl;
+        while j < ins.len;
+        w' = w.push(batch_resolve(batch, get_int(ins, j, -1)));
+      }.w;
+      drs' = collect_child_regions(m, nid, drs);
+    };
+  };
+  empty_is: [int] = [];
+  loop {
+    initial drs = seed.drs;
+    initial .wl = seed.wl;
+    while drs.len > 0;
+    (rest, rid) = drs.pop() else #empty -> (empty_is, -1);
+    reg = m.regions[rid] else #outOfBounds -> default_region();
+    w1 = loop ri {
+      initial .w = wl;
+      while ri < reg.results.len;
+      w' = w.push(batch_resolve(batch, get_int(reg.results, ri, -1)));
+    }.w;
+    step = loop ni {
+      initial .w = w1;
+      initial .d = rest;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      ins = node_ins(m, nid);
+      w' = loop j {
+        initial .ww = w;
+        while j < ins.len;
+        ww' = ww.push(batch_resolve(batch, get_int(ins, j, -1)));
+      }.ww;
+      d' = collect_child_regions(m, nid, d);
+    };
+    wl' = step.w;
+    drs' = step.d;
+  }.wl
+}
+
+/// Decrements live use counts for all inputs and deadened child subtrees of newly killed [nid].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [nid]: Newly killed `NodeId`.
+/// - [by_region]: Deferred insertions indexed by `RegionId`.
+/// - [live_regions]: Current live region flags.
+/// - [live_uses]: Current live use counts.
+/// - [worklist]: Active zero-use candidate worklist.
+///
+/// ## Returns
+/// Record with updated `.live_regions`, `.live_uses`, and `.worklist`.
+decrement_node_uses(
+  m: ZirModule,
+  batch: RewriteBatch,
+  nid: int,
+  by_region: Map(int, [int]),
+  live_regions: [bool],
+  live_uses: [int],
+  worklist: [int],
+) -> { live_regions: [bool], live_uses: [int], worklist: [int] } {
+  ins = node_ins(m, nid);
+  d0 = loop j {
+    initial .lu = live_uses;
+    initial .wl = worklist;
+    while j < ins.len;
+    st = dec_use(lu, batch_resolve(batch, get_int(ins, j, -1)), wl);
+    lu' = st.live_uses;
+    wl' = st.worklist;
+  };
+  empty_is: [int] = [];
+  res = loop {
+    initial regs = collect_child_regions(m, nid, []);
+    initial .lr = live_regions;
+    initial .lu = d0.lu;
+    initial .wl = d0.wl;
+    while regs.len > 0;
+    (rest, rid) = regs.pop() else #empty -> (empty_is, -1);
+    if rid >= 0 && rid < lr.len && get_bool(lr, rid, false) {
+      lr1 = set_bool(lr, rid, false);
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      d1 = loop ri {
+        initial .lu1 = lu;
+        initial .wl1 = wl;
+        while ri < reg.results.len;
+        st = dec_use(lu1, batch_resolve(batch, get_int(reg.results, ri, -1)), wl1);
+        lu1' = st.live_uses;
+        wl1' = st.worklist;
+      };
+      all_nids = concat_ints(reg.nodes, by_region[rid] else #notFound -> empty_is);
+      d2 = loop ni {
+        initial .lu2 = d1.lu1;
+        initial .wl2 = d1.wl1;
+        initial .rg2 = rest;
+        while ni < all_nids.len;
+        cnid = get_int(all_nids, ni, -1);
+        if !batch_is_dead(batch, cnid) {
+          cins = node_ins(m, cnid);
+          dc = loop j {
+            initial .luc = lu2;
+            initial .wlc = wl2;
+            while j < cins.len;
+            st = dec_use(luc, batch_resolve(batch, get_int(cins, j, -1)), wlc);
+            luc' = st.live_uses;
+            wlc' = st.worklist;
+          };
+          lu2' = dc.luc;
+          wl2' = dc.wlc;
+          rg2' = collect_child_regions(m, cnid, rg2);
+        };
+      };
+      lr' = lr1;
+      lu' = d2.lu2;
+      wl' = d2.wl2;
+      regs' = d2.rg2;
+    } else {
+      regs' = rest;
+    };
+  };
+  .live_regions = res.lr;
+  .live_uses = res.lu;
+  .worklist = res.wl;
+}

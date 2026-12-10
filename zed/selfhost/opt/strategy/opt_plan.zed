@@ -1,0 +1,349 @@
+//! Optimal per-phase optimization strategy validator and canonical BLAKE3 digest for `R7` E-Graph/Speed, `R9`
+//! Pure-Zed self-hosted backend, `--debug`, and `@cryptosafe` modes.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/opt_plan.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - [validate_opt_strategy_plan] executes in strictly $O(N + P)$ time with zero recursion.
+//! - [opt_strategy_digest] binds `survey_digest`, `proof_catalog_digest`, `canonical_opt_complexity_floor`,
+//!   all 16 stage descriptors, and all 4 mode pipelines producing a bit-for-bit identical 32-byte BLAKE3
+//!   digest to Rust `opt_strategy_digest()`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+import opt.strategy.catalog.{survey_digest};
+
+import opt.strategy.complexity_floor.{
+  AlgebraicRewriteKind,
+  canonical_opt_complexity_floor,
+  validate_complexity_floor,
+};
+
+import opt.strategy.opt_plan_data.{opt_pipeline_for_mode, opt_stage_descriptor};
+
+import opt.strategy.opt_plan_types.{
+  OptPhase,
+  OptStageDescriptor,
+  OptStageId,
+  OptStrategyError,
+  OptStrategyMode,
+  ValidatedOptStrategyPlan,
+  all_opt_stages,
+  all_opt_strategy_modes,
+  opt_phase_tag,
+  opt_stage_bit,
+  opt_stage_eq,
+  opt_stage_index,
+  opt_strategy_mode_eq,
+  opt_strategy_mode_tag,
+};
+
+import opt.strategy.proof_unlocks.{proof_catalog_digest};
+
+import opt.strategy.proof_unlocks_types.{optimization_unlock_index};
+
+import opt.strategy.types.{PassComplexity, classical_pass_index, pass_complexity_max, pass_complexity_tag};
+
+/// Returns the canonical BLAKE3 domain tag for [opt_strategy_digest].
+///
+/// ## Returns
+/// `"zed.opt.strategy_catalog.v1"`.
+opt_strategy_catalog_domain() -> Utf8String = "zed.opt.strategy_catalog.v1";
+
+/// Returns the canonical BLAKE3 domain tag for `ValidatedOptStrategyPlan.plan_digest`.
+///
+/// ## Returns
+/// `"zed.opt.strategy_plan.v1"`.
+opt_strategy_plan_domain() -> Utf8String = "zed.opt.strategy_plan.v1";
+
+/// Optional `OptStrategyError` wrapper used inside iterative validation loops.
+///
+/// ## Fields
+/// - [has_err]: `true` when [err] carries an active strategy validation failure.
+/// - [err]: Recorded `OptStrategyError` when [has_err] is `true`.
+local struct OptStratErr { has_err: bool, err: OptStrategyError }
+
+/// Returns a clean absent [OptStratErr].
+///
+/// ## Returns
+/// [OptStratErr] with `has_err = false`.
+local no_strat_err() -> OptStratErr = OptStratErr(has_err: false, err: #emptyPlan);
+
+/// Wraps [err] as an active [OptStratErr].
+///
+/// ## Params
+/// - [err]: Concrete `OptStrategyError`.
+///
+/// ## Returns
+/// [OptStratErr] with `has_err = true`.
+local some_strat_err(err: OptStrategyError) -> OptStratErr = OptStratErr(has_err: true, err:);
+
+/// Encodes one validated `AlgebraicRewriteKind` proposal into framed `Hasher` [h].
+///
+/// Mirrors `hash_rewrite_proposal` in `crates/zed-opt/src/strategy/opt_plan.rs` byte-for-byte.
+///
+/// ## Params
+/// - [h]: Active `Hasher`.
+/// - [p]: Validated `AlgebraicRewriteKind`.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_rewrite_proposal(h: Hasher, p: AlgebraicRewriteKind) -> Hasher = match p {
+  #semiringClosure(scc_dim, max_scc_dim, has_inv) -> h
+    .write_u8(1)
+    .write_u64(scc_dim)
+    .write_u64(max_scc_dim)
+    .write_bool(has_inv),
+  #strictIeeeMatmul -> h.write_u8(2),
+  #fastBilinearMatmul(exact_ring, has_cert, has_eq, has_approx, log2_x) -> h.write_bytes(
+    [
+      3,
+      if exact_ring then 1 else 0,
+      if has_cert then 1 else 0,
+      if has_eq then 1 else 0,
+      if has_approx then 1 else 0,
+      log2_x,
+    ],
+  ),
+  #exactNttCrtConvolution(n_log2, exact_carrier, crt_ok) -> h.write_bytes(
+    [4, n_log2, if exact_carrier then 1 else 0, if crt_ok then 1 else 0],
+  ),
+  #hongKungCacheBlocking(tile_dim, affine_or_swizzle) -> h
+    .write_u8(5)
+    .write_u32(tile_dim)
+    .write_bool(affine_or_swizzle),
+  #compileTimeTensorRankSearch -> h,
+  #borderRankDegeneration -> h,
+  #galacticAsymptoticCrossover(log2_x) -> h.write_bytes([8, log2_x]),
+};
+
+/// Checks a single scheduled [stage] at [index] against [mode], phase ordering, and [seen_mask].
+///
+/// ## Params
+/// - [mode]: Active `OptStrategyMode`.
+/// - [index]: Zero-based stage position.
+/// - [stage]: Candidate `OptStageId`.
+/// - [st_desc]: Descriptor for [stage].
+/// - [has_prev]: `true` after the first stage.
+/// - [prev_stage]: Immediately preceding `OptStageId`.
+/// - [prev_phase]: `OptPhase` of [prev_stage].
+/// - [seen_mask]: Bitmask of already-executed stages.
+///
+/// ## Returns
+/// [OptStratErr] describing any violation, or absent if valid.
+local check_opt_stage(
+  mode: OptStrategyMode,
+  index: int,
+  stage: OptStageId,
+  st_desc: OptStageDescriptor,
+  has_prev: bool,
+  prev_stage: OptStageId,
+  prev_phase: OptPhase,
+  seen_mask: int,
+) -> OptStratErr = if opt_strategy_mode_eq(mode, #debug) && !st_desc.debug_safe {
+  some_strat_err(#debugUnsafeStage(index, stage))
+} else if opt_strategy_mode_eq(mode, #cryptosafe) && !st_desc.cryptosafe_safe {
+  some_strat_err(#cryptosafeUnsafeStage(index, stage))
+} else if has_prev && opt_phase_tag(st_desc.phase) < opt_phase_tag(prev_phase) {
+  some_strat_err(#illegalOptPhaseOrder(index, prev_stage, stage))
+} else {
+  // Verify every prerequisite stage executed earlier in the plan.
+  loop i {
+    initial .e = no_strat_err();
+    while i < st_desc.requires_stages.len && !e.has_err;
+    req = st_desc.requires_stages[i] else #outOfBounds -> #tier1LinearCanonicalizer;
+    if bitAnd(seen_mask, opt_stage_bit(req)) == 0 {
+      e' = some_strat_err(#missingRequiredStage(index, stage, req));
+    };
+  }.e
+};
+
+/// Validates all [proposals] against `canonical_opt_complexity_floor` and hashes them into [h].
+///
+/// ## Params
+/// - [h]: Active `Hasher` positioned after writing stage entries.
+/// - [proposals]: Algebraic/linear-algebra rewrite proposals.
+///
+/// ## Returns
+/// Record with `.h` (final `Hasher`) and `.err` ([OptStratErr]).
+local validate_and_hash_proposals(h: Hasher, proposals: [AlgebraicRewriteKind]) -> {
+  h: Hasher,
+  err: OptStratErr,
+} {
+  floor = canonical_opt_complexity_floor();
+  res = loop i {
+    initial .cur_h = h.write_u64(proposals.len);
+    initial .err = no_strat_err();
+    while i < proposals.len && !err.has_err;
+    prop = proposals[i] else #outOfBounds -> #strictIeeeMatmul;
+    match validate_complexity_floor(floor, prop) {
+      true -> {
+        cur_h' = hash_rewrite_proposal(cur_h, prop);
+      },
+      false -> {
+        cur_h' = hash_rewrite_proposal(cur_h, prop);
+      },
+      cf_err -> {
+        err' = some_strat_err(#complexityFloorViolation(cf_err));
+      },
+    };
+  };
+  .h = res.cur_h;
+  .err = res.err;
+}
+
+/// Validates an optimization strategy stage schedule and algebraic rewrite proposals in strictly $O(N + P)$
+/// time with zero recursion.
+///
+/// ## Params
+/// - [mode]: Target `OptStrategyMode`.
+/// - [stages]: Ordered candidate `OptStageId` sequence.
+/// - [proposals]: Candidate `AlgebraicRewriteKind` rewrite proposals.
+///
+/// ## Returns
+/// Certified `ValidatedOptStrategyPlan` with bit-exact `plan_digest`, or `OptStrategyError`.
+validate_opt_strategy_plan(
+  mode: OptStrategyMode,
+  stages: [OptStageId],
+  proposals: [AlgebraicRewriteKind],
+) -> ValidatedOptStrategyPlan | OptStrategyError = if stages.len == 0 { #emptyPlan } else {
+  h0 = hasher_with_domain(opt_strategy_plan_domain())
+    .write_u8(opt_strategy_mode_tag(mode))
+    .write_u64(stages.len);
+  // Walk all stages once, verifying mode guards, phase monotonicity, and prerequisites.
+  scan = loop index {
+    initial .seen_mask = 0;
+    initial .phases_mask = 0;
+    initial has_prev = false;
+    initial prev_stage: OptStageId = #tier1LinearCanonicalizer;
+    initial prev_phase: OptPhase = #tier1Canonicalize;
+    initial .max_c: PassComplexity = #o1;
+    initial .out: [OptStageId] = [];
+    initial .h = h0;
+    initial .err = no_strat_err();
+    while index < stages.len && !err.has_err;
+    stage = stages[index] else #outOfBounds -> #tier1LinearCanonicalizer;
+    st_desc = opt_stage_descriptor(stage);
+    chk = check_opt_stage(mode, index, stage, st_desc, has_prev, prev_stage, prev_phase, seen_mask);
+    if chk.has_err {
+      err' = chk;
+    } else {
+      seen_mask' = bitOr(seen_mask, opt_stage_bit(stage));
+      phases_mask' = bitOr(phases_mask, shl(1, opt_phase_tag(st_desc.phase)));
+      max_c' = pass_complexity_max(max_c, st_desc.complexity);
+      h' = h.write_bytes([opt_stage_index(stage), opt_phase_tag(st_desc.phase)]);
+      out' = out.push(stage);
+      has_prev' = true;
+      prev_stage' = stage;
+      prev_phase' = st_desc.phase;
+    };
+  };
+  if scan.err.has_err { scan.err.err } else if opt_strategy_mode_eq(mode, #r9PureZedBackend)
+    && bitAnd(scan.seen_mask, opt_stage_bit(#pureZedSsaLinearScanPrep)) == 0 { #missingPureZedPrep } else {
+    last_stage = scan.out[scan.out.len - 1] else #outOfBounds -> #tier1LinearCanonicalizer;
+    if !opt_stage_eq(last_stage, #zedVerifyCertEmit) { #missingFinalVerifyCertEmit } else {
+      pr = validate_and_hash_proposals(scan.h, proposals);
+      if pr.err.has_err { pr.err.err } else {
+        ValidatedOptStrategyPlan(
+          mode:,
+          stages: scan.out,
+          phases_mask: scan.phases_mask,
+          max_complexity: scan.max_c,
+          verified_proposals: proposals.len,
+          plan_digest: pr.h.finish,
+        )
+      }
+    }
+  }
+};
+
+/// Encodes one `OptStageDescriptor` into framed `Hasher` [h] matching Rust byte-for-byte.
+///
+/// ## Params
+/// - [h]: Active `Hasher`.
+/// - [d]: Target `OptStageDescriptor`.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_opt_stage_descriptor(h: Hasher, d: OptStageDescriptor) -> Hasher {
+  hdr = [
+    opt_stage_index(d.id),
+    opt_phase_tag(d.phase),
+    pass_complexity_tag(d.complexity),
+    if d.debug_safe then 1 else 0,
+    if d.cryptosafe_safe then 1 else 0,
+  ];
+  h1 = h.write_bytes(hdr).write_str(d.name);
+  // Hash prerequisite stage indices.
+  h2 = loop i {
+    initial .acc = h1.write_u64(d.requires_stages.len);
+    while i < d.requires_stages.len;
+    req = d.requires_stages[i] else #outOfBounds -> #tier1LinearCanonicalizer;
+    acc' = acc.write_u8(opt_stage_index(req));
+  }.acc;
+  // Hash linked classical pass indices.
+  h3 = loop i {
+    initial .acc = h2.write_u64(d.linked_classical_passes.len);
+    while i < d.linked_classical_passes.len;
+    cp = d.linked_classical_passes[i] else #outOfBounds -> #mem2RegSroa;
+    acc' = acc.write_u8(classical_pass_index(cp));
+  }.acc;
+  // Hash linked proof unlock indices.
+  loop i {
+    initial .acc = h3.write_u64(d.linked_proof_unlocks.len);
+    while i < d.linked_proof_unlocks.len;
+    pu = d.linked_proof_unlocks[i] else #outOfBounds -> #aliasFreeVectorization;
+    acc' = acc.write_u8(optimization_unlock_index(pu));
+  }.acc
+}
+
+/// Computes the deterministic canonical BLAKE3 digest binding all 16 `OptStageDescriptor`s, all 4 mode
+/// pipelines, `canonical_opt_complexity_floor`, `survey_digest`, and `proof_catalog_digest`.
+///
+/// ## Returns
+/// 32-byte `Digest` matching Rust `zed_opt::strategy::opt_strategy_digest()` bit-for-bit.
+opt_strategy_digest() -> Digest {
+  sd = survey_digest();
+  pd = proof_catalog_digest();
+  fl = canonical_opt_complexity_floor();
+  // Note: Rust writes `survey_digest()` and `proof_catalog_digest()` via `write_bytes(&[u8; 32])`.
+  fl_bytes = [
+    fl.max_collection_log2,
+    if fl.semiring_kerr_cubic_floor then 1 else 0,
+    if fl.strict_ieee_matmul_cubic_default then 1 else 0,
+    if fl.hong_kung_cache_tiling_primary then 1 else 0,
+    if fl.forbid_tensor_rank_search then 1 else 0,
+    if fl.forbid_border_rank_degeneration then 1 else 0,
+    if fl.forbid_galactic_crossover_above_bound then 1 else 0,
+  ];
+  h1 = hasher_with_domain(opt_strategy_catalog_domain())
+    .write_bytes(sd.bytes)
+    .write_bytes(pd.bytes)
+    .write_bytes(fl_bytes);
+  // Hash all 16 stage descriptors in canonical ALL_OPT_STAGES order.
+  all_st = all_opt_stages();
+  h2 = loop i {
+    initial .h = h1;
+    while i < all_st.len;
+    id = all_st[i] else #outOfBounds -> #tier1LinearCanonicalizer;
+    h' = hash_opt_stage_descriptor(h, opt_stage_descriptor(id));
+  }.h;
+  // Hash all 4 canonical mode pipelines in OptStrategyMode::ALL order.
+  modes = all_opt_strategy_modes();
+  h3 = loop i {
+    initial .h = h2;
+    while i < modes.len;
+    mode = modes[i] else #outOfBounds -> #r7EGraphSpeed;
+    pipe = opt_pipeline_for_mode(mode);
+    hm = h.write_u8(opt_strategy_mode_tag(mode)).write_u64(pipe.len);
+    h' = loop j {
+      initial .acc = hm;
+      while j < pipe.len;
+      st = pipe[j] else #outOfBounds -> #tier1LinearCanonicalizer;
+      acc' = acc.write_u8(opt_stage_index(st));
+    }.acc;
+  }.h;
+  h3.finish
+}

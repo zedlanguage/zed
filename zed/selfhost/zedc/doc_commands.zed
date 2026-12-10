@@ -1,0 +1,412 @@
+//! Structured `ZedDoc` extraction, `@docHidden` visibility filter, and plain/JSON renderers for `zedc doc`.
+//!
+//! Mirrors: crates/zedc/src/doc_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.text_util.{diag_int_dec, str_trim};
+
+import intern.interner.{StringInterner, interner_new, interner_resolve, interner_resolve_or_empty};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.format.{format_type};
+
+import syntax.format.text_util.{str_starts_with, str_strip_prefix};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+import zedc.core.text.{str_join, str_slice_bytes_safe, str_split_lines};
+
+/// CLI arguments for `zedc doc`.
+///
+/// Mirrors `DocArgs`.
+///
+/// ## Fields
+/// - [file]: Path to a `.zed` file or package directory.
+/// - [out]: Optional static HTML output directory.
+/// - [run_tests]: Whether `--test` fence/link verification is enabled.
+/// - [json]: Whether `--json` output was requested.
+/// - [document_private]: Whether `--document-private` includes `local` declarations.
+/// - [strict_links]: Whether `--strict-links` fails on unresolved cross-links.
+/// - [dot_assign]: Whether `--dot-assign` syntax mode is enabled.
+struct DocArgs {
+  file: Utf8String,
+  out: Utf8String | #none,
+  run_tests: bool,
+  json: bool,
+  document_private: bool,
+  strict_links: bool,
+  dot_assign: bool,
+}
+
+/// Summary of one documented declaration item.
+///
+/// ## Fields
+/// - [module_path]: Owning module path.
+/// - [qualified_name]: Declaration name.
+/// - [kind]: Item kind (`"fn"`, `"method"`, `"struct"`, `"type"`, `"interface"`, `"law"`).
+/// - [signature]: Formatted declaration signature.
+/// - [summary_text]: Leading `///` summary line.
+struct DocItemSummary {
+  module_path: Utf8String,
+  qualified_name: Utf8String,
+  kind: Utf8String,
+  signature: Utf8String,
+  summary_text: Utf8String,
+}
+
+/// Verification counts returned by `zedc doc --test`.
+///
+/// ## Fields
+/// - [fences_ok]: Number of verified executable code fences.
+/// - [directives_ok]: Number of verified inline directives.
+/// - [links_checked]: Number of checked cross-links.
+struct DocTestSummary { fences_ok: int, directives_ok: int, links_checked: int }
+
+/// Static site build counts returned by `zedc doc --out <dir>`.
+///
+/// ## Fields
+/// - [out_dir]: Target output directory path.
+/// - [files_written]: Number of generated site files.
+struct DocBuildSummary { out_dir: Utf8String, files_written: int }
+
+/// Checks whether [annots] contains an `@docHidden` annotation.
+local annots_have_doc_hidden(annots: [Annot], it: StringInterner) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < annots.len && !hit;
+    found = match annots[i] {
+      #outOfBounds -> false,
+      a -> match interner_resolve(it, a.name) { #none -> false, nm -> nm == "docHidden" },
+    };
+    if found {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Returns `true` iff declaration [id] carries `@docHidden` on any wrapping annotation layer in `O(depth)`.
+///
+/// Mirrors `has_doc_hidden`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [id]: Declaration handle.
+/// - [it]: Symbol interner.
+///
+/// ## Returns
+/// `true` when `@docHidden` is attached to [id].
+has_doc_hidden(ast: AstArena, id: DeclId, it: StringInterner) -> bool {
+  loop {
+    initial cur = id;
+    initial .hidden = false;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(ad) -> if annots_have_doc_hidden(ad.annots, it) {
+        hidden' = true;
+        done' = true;
+      } else {
+        cur' = ad.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.hidden
+}
+
+/// Strips any outer `#annotated` wrappers from declaration handle [id].
+///
+/// Mirrors `unwrap_annotated_id`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [id]: Candidate declaration handle.
+///
+/// ## Returns
+/// Innermost unwrapped `DeclId`.
+unwrap_annotated_id(ast: AstArena, id: DeclId) -> DeclId {
+  loop {
+    initial .cur = id;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(ad) -> {
+        cur' = ad.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur
+}
+
+/// Extracts the first non-empty `///` summary line immediately preceding [start_byte] in [source].
+local extract_doc_summary_before(source: Utf8String, start_byte: int) -> Utf8String {
+  prefix = str_slice_bytes_safe(source, 0, start_byte);
+  lines = str_split_lines(prefix);
+  st = loop {
+    initial i = lines.len - 1;
+    initial .first_doc = "";
+    initial done = false;
+    while i >= 0 && !done;
+    t = str_trim(lines[i] else #outOfBounds -> "");
+    match str_strip_prefix(t, "///") {
+      #none -> {
+        done' = true;
+      },
+      rest -> {
+        clean = str_trim(rest);
+        if clean != "" {
+          first_doc' = clean;
+        };
+        i' = i - 1;
+      },
+    };
+  };
+  st.first_doc
+}
+
+/// Formats a function or method return signature cleanly.
+local format_param_sig(
+  ast: AstArena,
+  it: StringInterner,
+  name: Utf8String,
+  ret_ty: int | #none,
+) -> Utf8String {
+  match ret_ty { #none -> name, rt -> name ++ " -> " ++ format_type(ast, it, rt) }
+}
+
+/// Collects public (or all, when [document_private] is `true`) non-`@docHidden` items from [source].
+///
+/// Mirrors `collect_public_doc_items`.
+///
+/// ## Params
+/// - [module_path]: Logical module name.
+/// - [source]: Canonical `.zed` source text.
+/// - [mode]: Surface syntax polarity.
+/// - [document_private]: Include `local` declarations when `true`.
+///
+/// ## Returns
+/// Ordered array of [DocItemSummary] entries.
+collect_public_doc_items(
+  module_path: Utf8String,
+  source: Utf8String,
+  mode: SyntaxMode,
+  document_private: bool,
+) -> [DocItemSummary] {
+  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+  if parsed.errors.len > 0 { [] } else {
+    collect_public_doc_items_from_ast(
+      module_path,
+      source,
+      parsed.arena,
+      parsed.top_decls,
+      it,
+      document_private,
+    )
+  }
+}
+
+/// Collects documented items directly from an already parsed `(ast, top_decls, it)` triple.
+///
+/// ## Params
+/// - [module_path]: Logical module name.
+/// - [source]: Source text for extracting leading `///` comments.
+/// - [ast]: Parsed AST arena.
+/// - [top_decls]: Top-level declaration IDs.
+/// - [it]: Symbol interner.
+/// - [document_private]: Include `local` items when `true`.
+///
+/// ## Returns
+/// Ordered array of [DocItemSummary] entries.
+collect_public_doc_items_from_ast(
+  module_path: Utf8String,
+  source: Utf8String,
+  ast: AstArena,
+  top_decls: [DeclId],
+  it: StringInterner,
+  document_private: bool,
+) -> [DocItemSummary] {
+  loop i {
+    initial .out: [DocItemSummary] = [];
+    while i < top_decls.len;
+    raw = top_decls[i] else #outOfBounds -> -1;
+    if raw >= 0 && !has_doc_hidden(ast, raw, it) {
+      inner = unwrap_annotated_id(ast, raw);
+      start_b = match arena_decl_span(ast, raw) { #none -> 0, sp -> sp.start.raw };
+      doc_line = extract_doc_summary_before(source, start_b);
+      item = build_doc_item(module_path, ast, it, inner, doc_line, document_private);
+      out' = match item { #none -> out, entry -> out.push(entry) };
+    };
+  }.out
+}
+
+/// Converts a single unwrapped declaration into a [DocItemSummary] if visible.
+local build_doc_item(
+  module_path: Utf8String,
+  ast: AstArena,
+  it: StringInterner,
+  id: DeclId,
+  summary_text: Utf8String,
+  document_private: bool,
+) -> DocItemSummary | #none = match arena_decl(ast, id) {
+  #function(f) -> {
+    nm = interner_resolve_or_empty(it, f.name);
+    if f.is_local && !document_private || str_starts_with(nm, "__") { #none } else {
+      sig = format_param_sig(ast, it, nm ++ "(..)", f.ret_ty);
+      DocItemSummary(module_path:, qualified_name: nm, kind: "fn", signature: sig, summary_text:)
+    }
+  },
+  #method(m) -> {
+    recv = interner_resolve_or_empty(it, m.receiver);
+    nm = interner_resolve_or_empty(it, m.name);
+    q = recv ++ "." ++ nm;
+    if m.is_local && !document_private { #none } else {
+      sig = format_param_sig(ast, it, q, m.ret_ty);
+      DocItemSummary(module_path:, qualified_name: q, kind: "method", signature: sig, summary_text:)
+    }
+  },
+  #struct(s) -> {
+    nm = interner_resolve_or_empty(it, s.name);
+    if s.is_local && !document_private { #none } else {
+      DocItemSummary(module_path:, qualified_name: nm, kind: "struct", signature: nm, summary_text:)
+    }
+  },
+  #typeAlias(ta) -> {
+    nm = interner_resolve_or_empty(it, ta.name);
+    if ta.is_local && !document_private { #none } else {
+      sig = nm ++ " = " ++ format_type(ast, it, ta.ty);
+      DocItemSummary(module_path:, qualified_name: nm, kind: "type", signature: sig, summary_text:)
+    }
+  },
+  #interface(iface) -> {
+    nm = interner_resolve_or_empty(it, iface.name);
+    if iface.is_local && !document_private { #none } else {
+      DocItemSummary(module_path:, qualified_name: nm, kind: "interface", signature: nm, summary_text:)
+    }
+  },
+  _ -> #none,
+};
+
+/// Renders plain-text output for `zedc doc`.
+///
+/// Mirrors `render_doc_plain`.
+///
+/// ## Params
+/// - [path]: Documented file or workspace path.
+/// - [module_count]: Number of modules discovered.
+/// - [items]: Extracted items.
+/// - [test_rep]: Optional test report.
+/// - [build_rep]: Optional site build report.
+/// - [document_private]: Whether private items are included.
+///
+/// ## Returns
+/// Formatted plain-text report.
+render_doc_plain(
+  path: Utf8String,
+  module_count: int,
+  items: [DocItemSummary],
+  test_rep: DocTestSummary | #none,
+  build_rep: DocBuildSummary | #none,
+  document_private: bool,
+) -> Utf8String {
+  vis = if document_private then "item" else "public item";
+  h0 = "doc " ++ path ++ ": " ++ diag_int_dec(items.len) ++ " " ++ vis ++ "(s)";
+  h1 = if module_count > 1 then h0 ++ " across " ++ diag_int_dec(module_count) ++ " module(s)" else h0;
+  h2 = match test_rep {
+    #none -> h1,
+    tr -> h1
+      ++ " (fences_ok="
+      ++ diag_int_dec(tr.fences_ok)
+      ++ ", directives_ok="
+      ++ diag_int_dec(tr.directives_ok)
+      ++ ", links_checked="
+      ++ diag_int_dec(tr.links_checked)
+      ++ ")",
+  };
+  header = match build_rep {
+    #none -> h2,
+    br -> h2 ++ " -> site " ++ br.out_dir ++ " (" ++ diag_int_dec(br.files_written) ++ " file(s))",
+  };
+  lines = loop i {
+    initial .acc: [Utf8String] = [header];
+    while i < items.len;
+    line = match items[i] {
+      #outOfBounds -> "",
+      it -> {
+        base = "  " ++ it.kind ++ " " ++ it.signature;
+        if it.summary_text == "" then base else base ++ " -- " ++ it.summary_text
+      },
+    };
+    acc' = acc.push(line);
+  }.acc;
+  str_join(lines, "\n")
+}
+
+/// Renders deterministic `zedc.doc.v1` JSON output for `zedc doc --json`.
+///
+/// Mirrors `render_doc_json`.
+///
+/// ## Params
+/// - [path]: Documented file or workspace path.
+/// - [module_count]: Number of modules discovered.
+/// - [items]: Extracted items.
+/// - [test_rep]: Optional test summary.
+/// - [build_rep]: Optional site build summary.
+///
+/// ## Returns
+/// Deterministic RFC-8259 JSON string.
+render_doc_json(
+  path: Utf8String,
+  module_count: int,
+  items: [DocItemSummary],
+  test_rep: DocTestSummary | #none,
+  build_rep: DocBuildSummary | #none,
+) -> Utf8String {
+  fences = match test_rep { #none -> 0, tr -> tr.fences_ok };
+  dirs = match test_rep { #none -> 0, tr -> tr.directives_ok };
+  links = match test_rep { #none -> 0, tr -> tr.links_checked };
+  w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.doc.v1");
+  w1 = jw_field_int(jw_field_str(w0, "file", path), "modules", module_count);
+  w1a = jw_field_int(jw_field_int(w1, "fences_ok", fences), "directives_ok", dirs);
+  w2 = jw_field_int(w1a, "links_checked", links);
+  w3 = match build_rep {
+    #none -> w2,
+    br -> jw_field_int(jw_field_str(w2, "out_dir", br.out_dir), "files_written", br.files_written),
+  };
+  w4 = jw_begin_field_arr(w3, "items");
+  w5 = loop i {
+    initial .w = w4;
+    while i < items.len;
+    w' = match items[i] {
+      #outOfBounds -> w,
+      it -> {
+        a0 = jw_field_str(jw_begin_obj(w), "module", it.module_path);
+        a1 = jw_field_str(jw_field_str(a0, "name", it.qualified_name), "kind", it.kind);
+        a2 = jw_field_str(jw_field_str(a1, "signature", it.signature), "summary", it.summary_text);
+        jw_end_obj(a2)
+      },
+    };
+  }.w;
+  jw_finish(jw_end_obj(jw_end_arr(w5)))
+}

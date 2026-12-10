@@ -1,0 +1,414 @@
+//! Exact sparse multivariate polynomials over `Rat` in descending grlex order.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/poly.rs (`§9.1` Rule 4) in pure `SyntaxMode::DotAssign` Zed, exposing
+//! polynomial queries, arithmetic (`poly_add`, `poly_sub`, `poly_mul`, `poly_pow`), partial differentiation
+//! (`poly_derivative`), arena emission, and canonical formatting.
+//!
+//! Invariants: every polynomial keeps nonzero terms with distinct monomials in strictly descending grlex
+//! order, so equal polynomials have equal term lists; operands with different carriers are refused with
+//! `CarrierMismatch`; multiplication and powers predict their minimum output size and refuse with
+//! `BudgetExceeded` before allocation when the prediction exceeds `budget.limit`. Complexity: $O(|a| + |b|)$
+//! for addition and subtraction; $O(|a| \cdot |b|)$ term products for multiplication; $O(\log e)$
+//! multiplications for a power; $O(|p|)$ for differentiation.
+
+import num.int.{int_from_zed, int_to_string};
+
+import num.rat.{
+  Rat,
+  rat_abs,
+  rat_eq,
+  rat_from_int,
+  rat_is_integer,
+  rat_is_negative,
+  rat_mul,
+  rat_neg,
+  rat_one,
+  rat_pow_checked,
+  rat_to_string,
+  rat_zero,
+};
+
+import opt.symbolic.arena.{SymArena, sym_add, sym_sub, sym_zero_of};
+
+import opt.symbolic.fmt_ops.{int_to_str};
+
+import opt.symbolic.poly_map.{
+  PolyTerm,
+  emit_positive_term,
+  emit_signed_term,
+  mrmap_new,
+  poly_term_empty,
+  sort_poly_terms,
+};
+
+import opt.symbolic.poly_mono.{MonoFactor, Monomial, mono_checked_pow, mono_factor_empty, mono_is_one};
+
+import opt.symbolic.poly_ops.{
+  Poly,
+  PolyOutcome,
+  check_same_carrier,
+  finish_poly_map,
+  merge_polys,
+  poly_constant,
+  poly_mul_row,
+  poly_zero,
+  predict_pow_terms,
+};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  WorkBudget,
+  carrier_int,
+  carrier_is_numeric,
+  carrier_rat,
+  max_exact_pow_bits,
+  ref_budget_exceeded,
+  ref_carrier_mismatch,
+  ref_numeric_overflow,
+  refusal_is_err,
+  refusal_ok,
+};
+
+/// Returns the scalar carrier tag of [p].
+///
+/// ## Params
+/// - [p]: target `Poly`.
+///
+/// ## Returns
+/// Carrier tag `p.carrier`.
+poly_carrier(p: Poly) -> int = p.carrier;
+
+/// Returns the canonical descending-grlex `PolyTerm` slice of [p].
+///
+/// ## Params
+/// - [p]: target `Poly`.
+///
+/// ## Returns
+/// Canonical term array.
+poly_terms(p: Poly) -> [PolyTerm] = p.terms;
+
+/// Returns `true` iff [p] is identically zero.
+///
+/// ## Params
+/// - [p]: target `Poly`.
+///
+/// ## Returns
+/// `p.terms.len == 0`.
+poly_is_zero(p: Poly) -> bool = p.terms.len == 0;
+
+/// Extracts the constant `Rat` value if [p] has degree `0`, else returns `#none`.
+///
+/// ## Params
+/// - [p]: target `Poly`.
+///
+/// ## Returns
+/// Exact `Rat` or `#none`.
+poly_as_constant(p: Poly) -> Rat | #none {
+  if p.terms.len == 0 { rat_zero() } else if p.terms.len == 1 {
+    t = p.terms[0] else #outOfBounds -> poly_term_empty();
+    if mono_is_one(t.mono) then t.coeff else #none
+  } else { #none }
+}
+
+/// Computes exact unary negation `-p`.
+///
+/// ## Params
+/// - [p]: input `Poly`.
+///
+/// ## Returns
+/// Negated `Poly`.
+poly_neg(p: Poly) -> Poly {
+  out = loop i {
+    initial .acc: [PolyTerm] = [];
+    while i < p.terms.len;
+    t = p.terms[i] else #outOfBounds -> poly_term_empty();
+    acc' = acc.push(PolyTerm(mono: t.mono, coeff: rat_neg(t.coeff)));
+  }.acc;
+  Poly(carrier: p.carrier, terms: out)
+}
+
+/// Exact polynomial addition `a + b` in $O(|a| + |b|)$ time respecting [budget].
+///
+/// ## Params
+/// - [a]: left `Poly`.
+/// - [b]: right `Poly`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `PolyOutcome`.
+poly_add(a: Poly, b: Poly, budget: WorkBudget) -> PolyOutcome {
+  ce = check_same_carrier(a.carrier, b.carrier);
+  if refusal_is_err(ce) { PolyOutcome(poly: poly_zero(a.carrier), refusal: ce) } else {
+    merge_polys(a.carrier, a.terms, b.terms, false, budget)
+  }
+}
+
+/// Exact polynomial subtraction `a - b` in $O(|a| + |b|)$ time respecting [budget].
+///
+/// ## Params
+/// - [a]: minuend `Poly`.
+/// - [b]: subtrahend `Poly`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `PolyOutcome`.
+poly_sub(a: Poly, b: Poly, budget: WorkBudget) -> PolyOutcome {
+  ce = check_same_carrier(a.carrier, b.carrier);
+  if refusal_is_err(ce) { PolyOutcome(poly: poly_zero(a.carrier), refusal: ce) } else {
+    merge_polys(a.carrier, a.terms, b.terms, true, budget)
+  }
+}
+
+/// Exact polynomial multiplication `a * b` with pre-allocation `WorkBudget` refusal.
+///
+/// ## Params
+/// - [a]: left `Poly`.
+/// - [b]: right `Poly`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `PolyOutcome`.
+poly_mul(a: Poly, b: Poly, budget: WorkBudget) -> PolyOutcome {
+  ce = check_same_carrier(a.carrier, b.carrier);
+  if refusal_is_err(ce) { PolyOutcome(poly: poly_zero(a.carrier), refusal: ce) } else if poly_is_zero(a)
+    || poly_is_zero(b) { PolyOutcome(poly: poly_zero(a.carrier), refusal: refusal_ok()) } else {
+    min_out = a.terms.len + b.terms.len - 1;
+    if min_out > budget.limit {
+      PolyOutcome(poly: poly_zero(a.carrier), refusal: ref_budget_exceeded("poly_mul", min_out, budget.limit))
+    } else {
+      res = loop i {
+        initial .mp = mrmap_new();
+        initial .err = refusal_ok();
+        while i < a.terms.len && !refusal_is_err(err);
+        ta = a.terms[i] else #outOfBounds -> poly_term_empty();
+        (mp1, e1) = poly_mul_row(mp, ta, b.terms, budget.limit);
+        mp' = mp1;
+        err' = e1;
+      };
+      if refusal_is_err(res.err) { PolyOutcome(poly: poly_zero(a.carrier), refusal: res.err) } else {
+        PolyOutcome(poly: finish_poly_map(a.carrier, res.mp), refusal: refusal_ok())
+      }
+    }
+  }
+}
+
+/// Computes binary exponentiation `p ^ exp` for multi-term [p] after budget prediction passes.
+///
+/// ## Params
+/// - [p]: multi-term base `Poly`.
+/// - [exp]: integer exponent (`exp >= 2`).
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `PolyOutcome`.
+local poly_pow_square(p: Poly, exp: int, budget: WorkBudget) -> PolyOutcome {
+  res = loop {
+    initial .acc = poly_constant(p.carrier, rat_one());
+    initial base = p;
+    initial e = exp;
+    initial .err = refusal_ok();
+    while e > 0 && !refusal_is_err(err);
+    step_acc = if bitAnd(e, 1) != 0 { poly_mul(acc, base, budget) } else {
+      PolyOutcome(poly: acc, refusal: refusal_ok())
+    };
+    if refusal_is_err(step_acc.refusal) {
+      err' = step_acc.refusal;
+    } else {
+      acc' = step_acc.poly;
+      e_next = shr(e, 1);
+      e' = e_next;
+      if e_next > 0 {
+        sq = poly_mul(base, base, budget);
+        if refusal_is_err(sq.refusal) {
+          err' = sq.refusal;
+        } else {
+          base' = sq.poly;
+        };
+      };
+    };
+  };
+  if refusal_is_err(res.err) { PolyOutcome(poly: poly_zero(p.carrier), refusal: res.err) } else {
+    PolyOutcome(poly: res.acc, refusal: refusal_ok())
+  }
+}
+
+/// Exact non-negative integer power `p ^ exp` with combinatorial pre-allocation budget refusal.
+///
+/// ## Params
+/// - [p]: base `Poly`.
+/// - [exp]: non-negative integer exponent (`exp >= 0`).
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `PolyOutcome`.
+poly_pow(p: Poly, exp: int, budget: WorkBudget) -> PolyOutcome {
+  if exp == 0 { PolyOutcome(poly: poly_constant(p.carrier, rat_one()), refusal: refusal_ok()) } else if exp
+    == 1
+    || poly_is_zero(p) { PolyOutcome(poly: p, refusal: refusal_ok()) } else if p.terms.len == 1 {
+    t0 = p.terms[0] else #outOfBounds -> poly_term_empty();
+    cap = max_exact_pow_bits();
+    match rat_pow_checked(t0.coeff, int_from_zed(exp), cap) {
+      #divByZero -> PolyOutcome(poly: poly_zero(p.carrier), refusal: ref_numeric_overflow(cap)),
+      #nonPositiveModulus -> PolyOutcome(poly: poly_zero(p.carrier), refusal: ref_numeric_overflow(cap)),
+      #negativeExponent -> PolyOutcome(poly: poly_zero(p.carrier), refusal: ref_numeric_overflow(cap)),
+      #negativeRoot -> PolyOutcome(poly: poly_zero(p.carrier), refusal: ref_numeric_overflow(cap)),
+      #nonPositiveDegree -> PolyOutcome(poly: poly_zero(p.carrier), refusal: ref_numeric_overflow(cap)),
+      #exponentOverflow(_) -> PolyOutcome(poly: poly_zero(p.carrier), refusal: ref_numeric_overflow(cap)),
+      #modulusOverflow(_) -> PolyOutcome(poly: poly_zero(p.carrier), refusal: ref_numeric_overflow(cap)),
+      #invalidFloat -> PolyOutcome(poly: poly_zero(p.carrier), refusal: ref_numeric_overflow(cap)),
+      c1 -> match mono_checked_pow(t0.mono, exp) {
+        #overflow -> PolyOutcome(poly: poly_zero(p.carrier), refusal: ref_numeric_overflow(cap)),
+        m1 -> PolyOutcome(
+          poly: Poly(carrier: p.carrier, terms: [PolyTerm(mono: m1, coeff: c1)]),
+          refusal: refusal_ok(),
+        ),
+      },
+    }
+  } else {
+    predicted = predict_pow_terms(p, exp);
+    if predicted > budget.limit {
+      PolyOutcome(
+        poly: poly_zero(p.carrier),
+        refusal: ref_budget_exceeded("poly_pow", predicted, budget.limit),
+      )
+    } else { poly_pow_square(p, exp, budget) }
+  }
+}
+
+/// Computes exact partial derivative $\partial p / \partial v_{\text{var\_idx}}$ in $O(|p|)$ time.
+///
+/// ## Params
+/// - [p]: target `Poly`.
+/// - [var_idx]: binder index to differentiate with respect to.
+///
+/// ## Returns
+/// Canonical partial derivative `Poly`.
+poly_derivative(p: Poly, var_idx: int) -> Poly {
+  raw = loop i {
+    initial .out: [PolyTerm] = [];
+    while i < p.terms.len;
+    t = p.terms[i] else #outOfBounds -> poly_term_empty();
+    hit = loop j {
+      initial .pos = -1;
+      while j < t.mono.factors.len && pos < 0;
+      f = t.mono.factors[j] else #outOfBounds -> mono_factor_empty();
+      if f.var_idx == var_idx {
+        pos' = j;
+      };
+    }.pos;
+    if hit >= 0 {
+      hf = t.mono.factors[hit] else #outOfBounds -> mono_factor_empty();
+      nc = rat_mul(t.coeff, rat_from_int(int_from_zed(hf.exp)));
+      nfacs = loop k {
+        initial .fs: [MonoFactor] = [];
+        while k < t.mono.factors.len;
+        fk = t.mono.factors[k] else #outOfBounds -> mono_factor_empty();
+        if fk.var_idx == var_idx {
+          if fk.exp > 1 {
+            fs' = fs.push(MonoFactor(var_idx: fk.var_idx, exp: fk.exp - 1));
+          };
+        } else {
+          fs' = fs.push(fk);
+        };
+      }.fs;
+      ndeg = if t.mono.total_degree > 0 then t.mono.total_degree - 1 else 0;
+      out' = out.push(PolyTerm(mono: Monomial(factors: nfacs, total_degree: ndeg), coeff: nc));
+    };
+  }.out;
+  Poly(carrier: p.carrier, terms: sort_poly_terms(raw))
+}
+
+/// Emits canonical descending-grlex polynomial [p] back into [arena].
+///
+/// Refuses non-numeric carriers and non-integral coefficients targeting `Int` with `CarrierMismatch`.
+///
+/// ## Params
+/// - [p]: canonical `Poly`.
+/// - [arena]: target `SymArena`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, sym_id, refusal)`.
+poly_to_sym_expr(p: Poly, arena: SymArena) -> (SymArena, int, SymRefusal) {
+  if !carrier_is_numeric(p.carrier) {
+    (arena, 0, ref_carrier_mismatch(carrier_rat(), p.carrier))
+  } else if p.terms.len == 0 {
+    (a1, z) = sym_zero_of(arena, p.carrier);
+    (a1, z, refusal_ok())
+  } else {
+    t0 = p.terms[0] else #outOfBounds -> poly_term_empty();
+    (a0, acc0, e0) = emit_signed_term(arena, p.carrier, t0.mono, t0.coeff);
+    if refusal_is_err(e0) { (a0, 0, e0) } else {
+      res = loop {
+        initial i = 1;
+        initial .ar = a0;
+        initial .acc = acc0;
+        initial .err = refusal_ok();
+        while i < p.terms.len && !refusal_is_err(err);
+        ti = p.terms[i] else #outOfBounds -> poly_term_empty();
+        if rat_is_negative(ti.coeff) {
+          (a1, pt, e1) = emit_positive_term(ar, p.carrier, ti.mono, rat_abs(ti.coeff));
+          if refusal_is_err(e1) {
+            ar' = a1;
+            err' = e1;
+          } else {
+            (a2, acc1) = sym_sub(a1, acc, pt);
+            ar' = a2;
+            acc' = acc1;
+            i' = i + 1;
+          };
+        } else {
+          (a1, pt, e1) = emit_positive_term(ar, p.carrier, ti.mono, ti.coeff);
+          if refusal_is_err(e1) {
+            ar' = a1;
+            err' = e1;
+          } else {
+            (a2, acc1) = sym_add(a1, acc, pt);
+            ar' = a2;
+            acc' = acc1;
+            i' = i + 1;
+          };
+        };
+      };
+      (res.ar, res.acc, res.err)
+    }
+  }
+}
+
+/// Formats [p] in canonical descending graded-lexicographic string notation.
+///
+/// Mirrors Rust `Poly::format_canonical` character-for-character.
+///
+/// ## Params
+/// - [p]: canonical `Poly`.
+///
+/// ## Returns
+/// Canonical string (e.g. `"0"`, `"v0^2 + 2*v0*v1 + v1^2"`).
+poly_format_canonical(p: Poly) -> Utf8String {
+  if p.terms.len == 0 { "0" } else {
+    loop idx {
+      initial .out = "";
+      while idx < p.terms.len;
+      t = p.terms[idx] else #outOfBounds -> poly_term_empty();
+      neg = rat_is_negative(t.coeff);
+      sign_s = if idx == 0 { if neg then "-" else "" } else if neg { " - " } else { " + " };
+      mag = rat_abs(t.coeff);
+      coeff_s = if mono_is_one(t.mono) || !rat_eq(mag, rat_one()) {
+        c_txt = if p.carrier == carrier_int() && rat_is_integer(mag) { int_to_string(mag.num) } else {
+          rat_to_string(mag)
+        };
+        if mono_is_one(t.mono) then c_txt else c_txt ++ "*"
+      } else { "" };
+      mono_s = loop fi {
+        initial .ms = "";
+        while fi < t.mono.factors.len;
+        f = t.mono.factors[fi] else #outOfBounds -> mono_factor_empty();
+        sep = if fi > 0 then "*" else "";
+        part = if f.exp == 1 { "v" ++ int_to_str(f.var_idx) } else {
+          "v" ++ int_to_str(f.var_idx) ++ "^" ++ int_to_str(f.exp)
+        };
+        ms' = ms ++ sep ++ part;
+      }.ms;
+      out' = out ++ sign_s ++ coeff_s ++ mono_s;
+    }.out
+  }
+}

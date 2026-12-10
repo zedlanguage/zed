@@ -1,0 +1,133 @@
+//! Explicit `#untrusted -> #clean` server boundary payload sanitization on every decoded RPC request.
+//!
+//! Mirrors: crates/zed-driver/src/rpc_split/sanitize.rs 1-to-1 in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.rpc_split.types.{RpcSplitError, RpcTaintLabel};
+
+import driver.s2_core.text.{str_is_blank};
+
+import resolve.deps.text.{int_to_str, str_byte};
+
+/// Server-boundary validation policy enforced on every `#rpcUntrusted` decoded client payload.
+///
+/// ## Fields
+/// - [max_leaf_bytes]: Maximum UTF-8 token or raw byte-slice length permitted per leaf (`>= 1`).
+/// - [forbid_negative_ints]: When `true`, rejects negative signed integers on client payloads.
+/// - [forbid_control_chars]: When `true`, rejects ASCII control bytes (`< 0x20` or `0x7F`) in text tokens.
+struct RpcSanitizePolicy { max_leaf_bytes: int, forbid_negative_ints: bool, forbid_control_chars: bool }
+
+/// Returns default strict [RpcSanitizePolicy] (`max_leaf_bytes = 256`, forbid negatives and control chars).
+///
+/// ## Returns
+/// Default [RpcSanitizePolicy].
+rpc_sanitize_policy_default() -> RpcSanitizePolicy = RpcSanitizePolicy(
+  max_leaf_bytes: 256,
+  forbid_negative_ints: true,
+  forbid_control_chars: true,
+);
+
+/// Leaf node carried inside a decoded RPC document for iterative boundary sanitization.
+///
+/// ## Variants
+/// - [#plToken(Utf8String, Utf8String)]: `(rule_name, text)` decoded text token.
+/// - [#plBytes(int)]: Raw byte-slice leaf with `bytes_len`.
+/// - [#plInt(int)]: Decoded signed integer scalar.
+/// - [#plOther]: Non-leaf or structural container node.
+type ParsedLeafNode = #plToken(Utf8String, Utf8String) | #plBytes(int) | #plInt(int) | #plOther;
+
+/// Decoded client RPC document passed across the explicit `#rpcUntrusted -> #rpcClean` boundary.
+///
+/// ## Fields
+/// - [root_rule]: Grammar rule name of the document root.
+/// - [raw_text]: Canonical serialized payload text.
+/// - [leaves]: All parsed leaf nodes subject to sanitization.
+struct RpcParsedDoc { root_rule: Utf8String, raw_text: Utf8String, leaves: [ParsedLeafNode] }
+
+/// Decoded client request proven to have crossed the explicit `#rpcUntrusted -> #rpcClean` sanitizer.
+///
+/// ## Fields
+/// - [route_id]: Validated target route identifier.
+/// - [doc]: Sanitized [RpcParsedDoc].
+/// - [entry_taint]: Original taint label observed on boundary entry.
+/// - [sanitized_taint]: Provenance taint label confirming sanitization completed (`#rpcClean`).
+struct RpcSanitizedRequest {
+  route_id: Utf8String,
+  doc: RpcParsedDoc,
+  entry_taint: RpcTaintLabel,
+  sanitized_taint: RpcTaintLabel,
+}
+
+/// Returns `true` iff [s] contains any ASCII control byte (`< 0x20` or `0x7F`).
+local has_ascii_ctrl(s: Utf8String) -> bool = loop i {
+  initial .bad = false;
+  while i < s.byte_len && !bad;
+  b = str_byte(s, i);
+  if b < 32 || b == 127 {
+    bad' = true;
+  };
+}.bad;
+
+/// Validates [route_id] and every leaf inside [doc] against [policy], failing closed on any violation.
+///
+/// Mirrors `crates/zed-driver/src/rpc_split/sanitize.rs::sanitize_inbound_frame` 1-to-1.
+///
+/// ## Params
+/// - [route_id]: Target route identifier.
+/// - [doc]: Decoded [RpcParsedDoc].
+/// - [entry_taint]: Taint label observed on boundary entry.
+/// - [policy]: Active [RpcSanitizePolicy].
+///
+/// ## Returns
+/// `#ok(RpcSanitizedRequest)` or `#err(RpcSplitError)`.
+sanitize_inbound_frame(
+  route_id: Utf8String,
+  doc: RpcParsedDoc,
+  entry_taint: RpcTaintLabel,
+  policy: RpcSanitizePolicy,
+) -> #ok(RpcSanitizedRequest) | #err(RpcSplitError) {
+  if str_is_blank(route_id) || has_ascii_ctrl(route_id) {
+    #err(#rpcUntrustedPayload(route_id, "route_id", "route_id must be non-empty without ASCII control bytes"))
+  } else {
+    err_opt = loop i {
+      initial .err: RpcSplitError | #none = #none;
+      while i < doc.leaves.len && match err { #none -> true, _ -> false };
+      err' = match doc.leaves[i] {
+        #outOfBounds -> err,
+        #plToken(rule, text) -> if text.byte_len > policy.max_leaf_bytes {
+          #rpcUntrustedPayload(
+            route_id,
+            rule,
+            "token length "
+              ++ int_to_str(text.byte_len)
+              ++ " exceeds max_leaf_bytes "
+              ++ int_to_str(policy.max_leaf_bytes),
+          )
+        } else if policy.forbid_control_chars && has_ascii_ctrl(text) {
+          #rpcUntrustedPayload(route_id, rule, "control byte rejected in untrusted text token")
+        } else { err },
+        #plBytes(blen) -> if blen > policy.max_leaf_bytes {
+          #rpcUntrustedPayload(
+            route_id,
+            "bytes",
+            "byte slice length "
+              ++ int_to_str(blen)
+              ++ " exceeds max_leaf_bytes "
+              ++ int_to_str(policy.max_leaf_bytes),
+          )
+        } else { err },
+        #plInt(v) -> if policy.forbid_negative_ints && v < 0 {
+          #rpcUntrustedPayload(
+            route_id,
+            "int",
+            "negative integer " ++ int_to_str(v) ++ " rejected by sanitizer policy",
+          )
+        } else { err },
+        #plOther -> err,
+      };
+    }.err;
+    match err_opt {
+      #none -> #ok(RpcSanitizedRequest(route_id:, doc:, entry_taint:, sanitized_taint: #rpcClean)),
+      e -> #err(e),
+    }
+  }
+}

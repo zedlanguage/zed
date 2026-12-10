@@ -1,0 +1,375 @@
+//! `O(V + sum |live|)` incremental Perceus RC ledger with region-exit undo log for fueled cleanup.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_lower_fuel/ledger.rs
+
+import codegen.s3_core.abi.{SsaVal};
+
+import zir.arr.{slice_ints, sort_ints};
+
+import zir.ir.{Region, ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
+
+import zir.rc_plan.{OwnershipMode};
+
+/// Fallback empty [Region].
+///
+/// ## Returns
+/// Empty `#function` region.
+local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Incremental RC ownership ledger maintained in lockstep with SSA lowering.
+///
+/// ## Fields
+/// - [active]: `false` for non-fueled functions (zero cost).
+/// - [owned]: Map from `ValueId` to current owned RC count.
+/// - [owned_keys]: Tracked keys for deterministic sorted snapshot iteration.
+/// - [undo_log]: Stack of `(vid, prev_count)` entries for `O(delta)` scope pop.
+/// - [guarded_skipped]: Guarded-drop skipped `(vid, param_idx)` entries.
+/// - [extra_owned_words]: Scoped owned `(tag_reg, pay_reg)` temporaries.
+/// - [scopes]: Stack of `(undo_len, guarded_len, extra_len)` checkpoints.
+struct FuelRcLedger {
+  active: bool,
+  owned: Map(int, int),
+  owned_keys: [ValueId],
+  undo_log: [(ValueId, int)],
+  guarded_skipped: [(ValueId, int)],
+  extra_owned_words: [(int, int)],
+  scopes: [(int, int, int)],
+}
+
+/// Creates a new [FuelRcLedger] (`active = false` for zero-overhead non-fueled lowering).
+///
+/// ## Params
+/// - [active]: Whether ownership tracking is enabled.
+///
+/// ## Returns
+/// Initialized [FuelRcLedger].
+fuel_rc_ledger_new(active: bool) -> FuelRcLedger = FuelRcLedger(
+  active:,
+  owned: Map(),
+  owned_keys: [],
+  undo_log: [],
+  guarded_skipped: [],
+  extra_owned_words: [],
+  scopes: [],
+);
+
+/// Pushes an undo-log checkpoint onto [l].
+///
+/// ## Params
+/// - [l]: Active ledger.
+///
+/// ## Returns
+/// Updated [FuelRcLedger].
+fuel_rc_ledger_push_scope(l: FuelRcLedger) -> FuelRcLedger {
+  if !l.active { l } else {
+    cp = (l.undo_log.len, l.guarded_skipped.len, l.extra_owned_words.len);
+    l with { scopes = l.scopes.push(cp) }
+  }
+}
+
+/// Truncates a pair array to length [n].
+///
+/// ## Params
+/// - [xs]: Pair array.
+/// - [n]: Target length.
+///
+/// ## Returns
+/// Truncated array.
+local trunc_pairs(xs: [(int, int)], n: int) -> [(int, int)] {
+  lim = if n < xs.len then n else xs.len;
+  loop i {
+    initial .out: [(int, int)] = [];
+    while i < lim;
+    out' = out.push(xs[i] else #outOfBounds -> (0, 0));
+  }.out
+}
+
+/// Pops the top scope checkpoint from [l], rolling back ownership counts in `O(delta)`.
+///
+/// ## Params
+/// - [l]: Active ledger.
+///
+/// ## Returns
+/// Restored [FuelRcLedger].
+fuel_rc_ledger_pop_scope(l: FuelRcLedger) -> FuelRcLedger {
+  if !l.active { l } else {
+    match l.scopes.pop() {
+      #empty -> l,
+      (rest_scopes, cp) -> {
+        (u_len, g_len, w_len) = cp;
+        rb = loop {
+          initial .ul = l.undo_log;
+          initial .om = l.owned;
+          while ul.len > u_len;
+          match ul.pop() {
+            #empty -> {
+              ul' = [];
+            },
+            (u_rest, entry) -> {
+              (vid, prev) = entry;
+              ul' = u_rest;
+              om' = if prev == 0 then om.remove(vid) else om.set(vid, prev);
+            },
+          };
+        };
+        l with {
+          owned = rb.om,
+          undo_log = rb.ul,
+          guarded_skipped = trunc_pairs(l.guarded_skipped, g_len),
+          extra_owned_words = trunc_pairs(l.extra_owned_words, w_len),
+          scopes = rest_scopes,
+        }
+      },
+    }
+  }
+}
+
+/// Records an owned `Word` temporary outside `ValueId` tracking for early-exit cleanup.
+///
+/// ## Params
+/// - [l]: Active ledger.
+/// - [val]: Candidate [SsaVal].
+///
+/// ## Returns
+/// Updated [FuelRcLedger].
+fuel_rc_ledger_track_word(l: FuelRcLedger, val: SsaVal) -> FuelRcLedger {
+  if !l.active { l } else {
+    match val {
+      #wordReg(wt, wp) -> l with { extra_owned_words = l.extra_owned_words.push((wt, wp)) },
+      _ -> l,
+    }
+  }
+}
+
+/// Increments the tracked ownership count of [vid] in [l] and records an undo entry.
+///
+/// ## Params
+/// - [l]: Active ledger.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Updated [FuelRcLedger].
+fuel_rc_ledger_inc(l: FuelRcLedger, vid: ValueId) -> FuelRcLedger {
+  if !l.active { l } else {
+    prev = l.owned.get(vid) else #notFound -> 0;
+    keys = if prev == 0 && !l.owned.contains(vid) then l.owned_keys.push(vid) else l.owned_keys;
+    l with { owned = l.owned.set(vid, prev + 1), owned_keys = keys, undo_log = l.undo_log.push((vid, prev)) }
+  }
+}
+
+/// Decrements the tracked ownership count of [vid] in [l] (saturating at 0).
+///
+/// ## Params
+/// - [l]: Active ledger.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Updated [FuelRcLedger].
+fuel_rc_ledger_dec(l: FuelRcLedger, vid: ValueId) -> FuelRcLedger {
+  if !l.active { l } else {
+    prev = l.owned.get(vid) else #notFound -> 0;
+    if prev == 0 { l } else {
+      next = prev - 1;
+      om = if next == 0 then l.owned.remove(vid) else l.owned.set(vid, next);
+      l with { owned = om, undo_log = l.undo_log.push((vid, prev)) }
+    }
+  }
+}
+
+/// Applies a slice of Perceus [RcOp]s to [l].
+///
+/// ## Params
+/// - [l]: Active ledger.
+/// - [ops]: RC operations to apply.
+///
+/// ## Returns
+/// Updated [FuelRcLedger].
+fuel_rc_ledger_apply_ops(l: FuelRcLedger, ops: [RcOp]) -> FuelRcLedger {
+  if !l.active { l } else {
+    loop i {
+      initial .cur = l;
+      while i < ops.len;
+      op = ops[i] else #outOfBounds -> #dup(0);
+      cur' = match op {
+        #dup(v) -> fuel_rc_ledger_inc(cur, v),
+        #drop(v) -> fuel_rc_ledger_dec(cur, v),
+        #tryReuse(v, _) -> fuel_rc_ledger_dec(cur, v),
+        #restitute(v, _, _) -> fuel_rc_ledger_inc(cur, v),
+        #dismantleTake(_, _, _, dst) -> fuel_rc_ledger_inc(cur, dst),
+        #dropResidual(agg, _) -> fuel_rc_ledger_dec(cur, agg),
+      };
+    }.cur
+  }
+}
+
+/// Enters region [rid] in [l], pushing a scope and recording owned params plus `entry_ops`.
+///
+/// ## Params
+/// - [l]: Active ledger.
+/// - [zir]: ZIR module.
+/// - [rc]: Verified RC plan.
+/// - [rid]: Entered region ID.
+///
+/// ## Returns
+/// Updated [FuelRcLedger].
+fuel_rc_ledger_enter_region(
+  l: FuelRcLedger,
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  rid: RegionId,
+) -> FuelRcLedger {
+  if !l.active { l } else {
+    l1 = fuel_rc_ledger_push_scope(l);
+    if rid < 0 || rid >= zir.regions.len { l1 } else {
+      match rc_plan_region(rc, rid) {
+        #none -> l1,
+        #some(rplan) -> {
+          reg = zir.regions[rid] else #outOfBounds -> empty_region();
+          pn = if reg.params.len < rplan.param_modes.len { reg.params.len } else { rplan.param_modes.len };
+          l2 = loop i {
+            initial .cur = l1;
+            while i < pn;
+            pv = reg.params[i] else #outOfBounds -> 0;
+            mode = rplan.param_modes[i] else #outOfBounds -> #borrowed;
+            if mode == #owned && value_needs_rc(zir, pv) {
+              cur' = fuel_rc_ledger_inc(cur, pv);
+            };
+          }.cur;
+          fuel_rc_ledger_apply_ops(l2, rplan.entry_ops)
+        },
+      }
+    }
+  }
+}
+
+/// Consumes `#owned` RC inputs of [nid] starting from slot [skip].
+///
+/// ## Params
+/// - [l]: Active ledger.
+/// - [zir]: ZIR module.
+/// - [nid]: Node ID.
+/// - [modes]: Input ownership modes.
+/// - [skip]: Leading input slots to skip.
+///
+/// ## Returns
+/// Updated [FuelRcLedger].
+local consume_owned_inputs(
+  l: FuelRcLedger,
+  zir: ZirModule,
+  nid: NodeId,
+  modes: [OwnershipMode],
+  skip: int,
+) -> FuelRcLedger {
+  ins: [ValueId] = match zir_node_inputs(zir, nid) { #some(xs) -> xs, #none -> [] };
+  n = if ins.len < modes.len then ins.len else modes.len;
+  loop i {
+    initial .cur = l;
+    while i < n;
+    if i >= skip {
+      iv = ins[i] else #outOfBounds -> 0;
+      m = modes[i] else #outOfBounds -> #borrowed;
+      if m == #owned && value_needs_rc(zir, iv) {
+        cur' = fuel_rc_ledger_dec(cur, iv);
+      };
+    };
+  }.cur
+}
+
+/// Updates [l] before lowering node [nid].
+///
+/// ## Params
+/// - [l]: Active ledger.
+/// - [zir]: ZIR module.
+/// - [rc]: Verified RC plan.
+/// - [nid]: Node ID.
+/// - [consume_inputs]: `true` to consume owned inputs before the node executes.
+///
+/// ## Returns
+/// Updated [FuelRcLedger].
+fuel_rc_ledger_before_node(
+  l: FuelRcLedger,
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  nid: NodeId,
+  consume_inputs: bool,
+) -> FuelRcLedger {
+  if !l.active { l } else {
+    match rc_plan_node(rc, nid) {
+      #none -> l,
+      #some(nops) -> {
+        l1 = fuel_rc_ledger_apply_ops(l, nops.pre);
+        if consume_inputs then consume_owned_inputs(l1, zir, nid, nops.input_modes, 0) else l1
+      },
+    }
+  }
+}
+
+/// Updates [l] after lowering node [nid] (outputs become owned; `post` ops run).
+///
+/// ## Params
+/// - [l]: Active ledger.
+/// - [zir]: ZIR module.
+/// - [rc]: Verified RC plan.
+/// - [nid]: Node ID.
+/// - [inputs_consumed]: `true` when owned inputs were already consumed in `before_node`.
+///
+/// ## Returns
+/// Updated [FuelRcLedger].
+fuel_rc_ledger_after_node(
+  l: FuelRcLedger,
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  nid: NodeId,
+  inputs_consumed: bool,
+) -> FuelRcLedger {
+  if !l.active { l } else {
+    match rc_plan_node(rc, nid) {
+      #none -> l,
+      #some(nops) -> {
+        l1 = if !inputs_consumed then consume_owned_inputs(l, zir, nid, nops.input_modes, 0) else l;
+        outs: [ValueId] = match zir_node_outputs(zir, nid) { #some(xs) -> xs, #none -> [] };
+        l2 = loop i {
+          initial .cur = l1;
+          while i < outs.len;
+          ov = outs[i] else #outOfBounds -> 0;
+          if value_needs_rc(zir, ov) {
+            cur' = fuel_rc_ledger_inc(cur, ov);
+          };
+        }.cur;
+        fuel_rc_ledger_apply_ops(l2, nops.post)
+      },
+    }
+  }
+}
+
+/// Returns deterministic ascending `(ValueId, count)` drops for all live owned RC values in [l].
+///
+/// ## Params
+/// - [l]: Active ledger.
+///
+/// ## Returns
+/// Sorted list of `(vid, drop_count)` with `drop_count > 0`.
+fuel_rc_ledger_live_drops(l: FuelRcLedger) -> [(ValueId, int)] {
+  if !l.active { [] } else {
+    sorted = sort_ints(slice_ints(l.owned_keys, 0, l.owned_keys.len));
+    loop i {
+      initial .out: [(ValueId, int)] = [];
+      initial prev = -1;
+      while i < sorted.len;
+      vid = sorted[i] else #outOfBounds -> -1;
+      if vid != prev {
+        prev' = vid;
+        cnt = l.owned.get(vid) else #notFound -> 0;
+        if cnt > 0 {
+          out' = out.push((vid, cnt));
+        };
+      };
+    }.out
+  }
+}

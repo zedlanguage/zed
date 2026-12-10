@@ -1,0 +1,415 @@
+//! C `struct` and bit-field layout computation for `c_abi.layout`.
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi/layout_struct.rs
+
+import codegen.c_abi.error.{CLayoutError};
+
+import codegen.c_abi.prim.{c_prim_name};
+
+import codegen.c_abi.target.{
+  AbiStandard,
+  TargetAbiSpec,
+  align_up_checked,
+  checked_add_u64,
+  is_valid_alignment,
+  target_int_prim_bits,
+};
+
+import codegen.c_abi.types.{
+  BitFieldPlacement,
+  CFieldDef,
+  CStructDef,
+  CTypeArena,
+  CTypeId,
+  FieldLayout,
+  HfaSummary,
+  LayoutAttr,
+  PaddingGap,
+  TypeLayout,
+  c_type_arena_get,
+};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+/// Active MSVC bit-field storage unit tracker.
+struct ActiveBitUnit { offset: int, unit_bytes: int, used_bits: int }
+
+/// Bit-field placement parameters passed to SysV and MSVC bit-field helpers.
+struct BitFieldReq { bit_w: int, unit_bytes: int, eff_align: int, natural_align: int, has_pack: bool }
+
+/// Iterative accumulator state for struct layout computation.
+struct StructBuilder {
+  cur_offset: int,
+  cur_bit: int,
+  max_align: int,
+  padding_gaps: [PaddingGap],
+  fields_out: [FieldLayout],
+  active_bf: #none | #some(ActiveBitUnit),
+  has_unaligned: bool,
+  hfa_state: #none | #some(HfaSummary),
+  hfa_ok: bool,
+}
+
+/// Creates a fresh [StructBuilder].
+local struct_builder_new() -> StructBuilder = StructBuilder(
+  cur_offset: 0,
+  cur_bit: 0,
+  max_align: 1,
+  padding_gaps: [],
+  fields_out: [],
+  active_bf: #none,
+  has_unaligned: false,
+  hfa_state: #none,
+  hfa_ok: true,
+);
+
+/// Validates `@packed(n)` and `@align(n)` attributes on [attr].
+validate_attr(attr: LayoutAttr, ctx: Utf8String) -> #ok | #err(CLayoutError) {
+  p_ok = match attr.pack {
+    #none -> #ok,
+    #some(p) -> if !is_valid_alignment(p) then #err(#invalidPack(ctx, p)) else #ok,
+  };
+  match p_ok {
+    #err(e) -> #err(e),
+    #ok -> match attr.min_align {
+      #none -> #ok,
+      #some(a) -> if !is_valid_alignment(a) then #err(#invalidAlignment(ctx, a)) else #ok,
+    },
+  }
+}
+
+/// Merges a field's HFA summary into the running aggregate HFA accumulator.
+local merge_hfa(acc: #none | #some(HfaSummary), nxt: #none | #some(HfaSummary), ok: bool) -> (
+  #none | #some(HfaSummary),
+  bool,
+) {
+  if !ok { (acc, false) } else {
+    match nxt {
+      #none -> (acc, false),
+      #some(n) -> match acc {
+        #none -> (#some(n), true),
+        #some(cur) -> if cur.base == n.base && cur.count + n.count <= 4 {
+          (#some(HfaSummary(base: cur.base, count: cur.count + n.count)), true)
+        } else { (acc, false) },
+      },
+    }
+  }
+}
+
+/// Validates a bit-field request against [spec] and [arena].
+local validate_bit_field_req(spec: TargetAbiSpec, arena: CTypeArena, field: CFieldDef, bit_w: int) -> #ok
+  | #err(CLayoutError) {
+  match c_type_arena_get(arena, field.ty) {
+    #prim(p) -> match target_int_prim_bits(spec, p) {
+      #none -> #err(#invalidBitField(field.name, "`" ++ c_prim_name(p) ++ "` is not a valid bit-field type")),
+      max_bits -> if bit_w <= 0 || bit_w > max_bits {
+        #err(#invalidBitField(field.name, "bit width `" ++ fmt_int(bit_w) ++ "` out of range"))
+      } else {
+        match field.explicit_offset {
+          #some(_) -> #err(#invalidBitField(field.name, "bit-fields cannot combine with at(...)")),
+          #none -> #ok,
+        }
+      },
+    },
+    _ -> #err(#invalidBitField(field.name, "bit-field type must be an integer primitive")),
+  }
+}
+
+/// Places one bit-field under SysV AMD64 / AAPCS64 GCC/Clang packing rules.
+local place_sysv_bit_field(field: CFieldDef, req: BitFieldReq, st: StructBuilder) -> #ok(StructBuilder)
+  | #err(CLayoutError) {
+  unit_bits = req.unit_bytes * 8;
+  align_bits = req.eff_align * 8;
+  start_opt = if req.has_pack { #some(st.cur_bit) } else if align_bits > 0
+    && st.cur_bit mod align_bits + req.bit_w > unit_bits {
+    match align_up_checked(st.cur_bit, align_bits) { #none -> #none, v -> #some(v) }
+  } else { #some(st.cur_bit) };
+  match start_opt {
+    #none -> #err(#offsetOverflow(field.name)),
+    #some(start_bit) -> {
+      f_byte_off = start_bit div 8;
+      bit_in_byte = start_bit mod 8;
+      gaps = if f_byte_off > st.cur_offset {
+        st.padding_gaps.push(PaddingGap(offset: st.cur_offset, size: f_byte_off - st.cur_offset))
+      } else { st.padding_gaps };
+      nat_bits = req.natural_align * 8;
+      straddles = nat_bits > 0 && start_bit mod nat_bits + req.bit_w > unit_bits;
+      unaligned = st.has_unaligned || req.has_pack && (req.eff_align < req.natural_align || straddles);
+      match checked_add_u64(start_bit, req.bit_w) {
+        #none -> #err(#offsetOverflow(field.name)),
+        end_bit -> {
+          bf = BitFieldPlacement(
+            bit_offset: bit_in_byte,
+            bit_width: req.bit_w,
+            storage_unit_bytes: req.unit_bytes,
+          );
+          fl = FieldLayout(
+            name: field.name,
+            ty: field.ty,
+            offset: f_byte_off,
+            size: req.unit_bytes,
+            align: req.eff_align,
+            bit_field: #some(bf),
+            endian: field.endian,
+          );
+          #ok(
+            st with {
+              cur_bit = end_bit,
+              cur_offset = (end_bit + 7) div 8,
+              padding_gaps = gaps,
+              fields_out = st.fields_out.push(fl),
+              has_unaligned = unaligned,
+            },
+          )
+        },
+      }
+    },
+  }
+}
+
+/// Places one bit-field under MSVC / Win64 storage-unit rules.
+local place_msvc_bit_field(field: CFieldDef, req: BitFieldReq, st: StructBuilder) -> #ok(StructBuilder)
+  | #err(CLayoutError) {
+  packed = match st.active_bf {
+    #some(u) -> if u.unit_bytes == req.unit_bytes && u.used_bits + req.bit_w <= u.unit_bytes * 8 {
+      bf = BitFieldPlacement(bit_offset: u.used_bits, bit_width: req.bit_w, storage_unit_bytes: u.unit_bytes);
+      fl = FieldLayout(
+        name: field.name,
+        ty: field.ty,
+        offset: u.offset,
+        size: u.unit_bytes,
+        align: req.eff_align,
+        bit_field: #some(bf),
+        endian: field.endian,
+      );
+      nu = u with { used_bits = u.used_bits + req.bit_w };
+      #some(st with { active_bf = #some(nu), fields_out = st.fields_out.push(fl) })
+    } else { #none },
+    #none -> #none,
+  };
+  match packed {
+    #some(next_st) -> #ok(next_st),
+    #none -> match align_up_checked(st.cur_offset, req.eff_align) {
+      #none -> #err(#offsetOverflow(field.name)),
+      placed -> match checked_add_u64(placed, req.unit_bytes) {
+        #none -> #err(#offsetOverflow(field.name)),
+        next_off -> {
+          gaps = if placed > st.cur_offset {
+            st.padding_gaps.push(PaddingGap(offset: st.cur_offset, size: placed - st.cur_offset))
+          } else { st.padding_gaps };
+          unaligned = st.has_unaligned || req.natural_align > 0 && placed mod req.natural_align != 0;
+          bf = BitFieldPlacement(bit_offset: 0, bit_width: req.bit_w, storage_unit_bytes: req.unit_bytes);
+          fl = FieldLayout(
+            name: field.name,
+            ty: field.ty,
+            offset: placed,
+            size: req.unit_bytes,
+            align: req.eff_align,
+            bit_field: #some(bf),
+            endian: field.endian,
+          );
+          au = ActiveBitUnit(offset: placed, unit_bytes: req.unit_bytes, used_bits: req.bit_w);
+          #ok(
+            st with {
+              cur_offset = next_off,
+              cur_bit = next_off * 8,
+              padding_gaps = gaps,
+              fields_out = st.fields_out.push(fl),
+              active_bf = #some(au),
+              has_unaligned = unaligned,
+            },
+          )
+        },
+      },
+    },
+  }
+}
+
+/// Computes placement offset for a non-bit-field struct member.
+local place_normal_offset(field: CFieldDef, eff_align: int, cur_offset: int) -> #ok(int)
+  | #err(CLayoutError) {
+  match field.explicit_offset {
+    #some(req) -> if req < cur_offset {
+      #err(#explicitOffsetOverlap(field.name, req, cur_offset))
+    } else if eff_align > 0 && req mod eff_align != 0 {
+      #err(#explicitOffsetMisaligned(field.name, req, eff_align))
+    } else { #ok(req) },
+    #none -> match align_up_checked(cur_offset, eff_align) {
+      #none -> #err(#offsetOverflow(field.name)),
+      aligned -> #ok(aligned),
+    },
+  }
+}
+
+/// Places one field into [st] with solved field layout [flay].
+local place_struct_field(
+  spec: TargetAbiSpec,
+  arena: CTypeArena,
+  def: CStructDef,
+  field: CFieldDef,
+  flay: TypeLayout,
+  st0: StructBuilder,
+) -> #ok(StructBuilder) | #err(CLayoutError) {
+  ea_ok = match field.explicit_align {
+    #none -> #ok,
+    #some(a) -> if !is_valid_alignment(a) { #err(#invalidAlignment(def.name ++ "." ++ field.name, a)) } else {
+      #ok
+    },
+  };
+  match ea_ok {
+    #err(e) -> #err(e),
+    #ok -> {
+      ea = match field.explicit_align { #none -> 1, #some(a) -> a };
+      nat_align = if flay.align > ea then flay.align else ea;
+      eff_align = match def.attr.pack {
+        #some(p) -> if nat_align < p then nat_align else p,
+        #none -> nat_align,
+      };
+      max_a = if st0.max_align > eff_align then st0.max_align else eff_align;
+      st = st0 with { max_align = max_a };
+      match field.bit_width {
+        #some(bit_w) -> match validate_bit_field_req(spec, arena, field, bit_w) {
+          #err(e) -> #err(e),
+          #ok -> {
+            has_pack = match def.attr.pack { #some(_) -> true, #none -> false };
+            req = BitFieldReq(bit_w:, unit_bytes: flay.size, eff_align:, natural_align: nat_align, has_pack:);
+            st_bf = st with { hfa_ok = false };
+            if spec.msvc_bitfield_rules { place_msvc_bit_field(field, req, st_bf) } else {
+              place_sysv_bit_field(field, req, st_bf)
+            }
+          },
+        },
+        #none -> match place_normal_offset(field, eff_align, st.cur_offset) {
+          #err(e) -> #err(e),
+          #ok(placed) -> match checked_add_u64(placed, flay.size) {
+            #none -> #err(#offsetOverflow(field.name)),
+            next_off -> {
+              gaps = if placed > st.cur_offset {
+                st.padding_gaps.push(PaddingGap(offset: st.cur_offset, size: placed - st.cur_offset))
+              } else { st.padding_gaps };
+              unaligned = st.has_unaligned
+                || flay.has_unaligned_field
+                || nat_align > 0 && placed mod nat_align != 0;
+              hfa_pre = st.hfa_ok && gaps.len == 0 && placed == st.cur_offset;
+              hfa_st, hfa_ok = merge_hfa(st.hfa_state, flay.hfa, hfa_pre);
+              fl = FieldLayout(
+                name: field.name,
+                ty: field.ty,
+                offset: placed,
+                size: flay.size,
+                align: eff_align,
+                bit_field: #none,
+                endian: field.endian,
+              );
+              #ok(
+                st with {
+                  cur_offset = next_off,
+                  cur_bit = next_off * 8,
+                  padding_gaps = gaps,
+                  fields_out = st.fields_out.push(fl),
+                  active_bf = #none,
+                  has_unaligned = unaligned,
+                  hfa_state = hfa_st,
+                  hfa_ok = hfa_ok,
+                },
+              )
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Finalizes [st] into a solved [TypeLayout] with trailing padding and HFA flag.
+local finalize_struct_layout(def: CStructDef, st: StructBuilder) -> #ok(TypeLayout) | #err(CLayoutError) {
+  min_a = match def.attr.min_align { #some(a) -> a, #none -> 1 };
+  final_align = if st.max_align > min_a then st.max_align else min_a;
+  match align_up_checked(st.cur_offset, final_align) {
+    #none -> #err(#sizeOverflow(def.name)),
+    total_size -> {
+      trailing = total_size - st.cur_offset;
+      hfa = if st.hfa_ok && trailing == 0 && !st.has_unaligned then st.hfa_state else #none;
+      #ok(
+        TypeLayout(
+          size: total_size,
+          align: final_align,
+          trailing_padding: trailing,
+          padding_gaps: st.padding_gaps,
+          fields: st.fields_out,
+          tag_size: #none,
+          payload_offset: #none,
+          is_zero_sized: total_size == 0,
+          has_unaligned_field: st.has_unaligned,
+          hfa:,
+        ),
+      )
+    },
+  }
+}
+
+/// Computes the exact C11/C++11 layout of `struct` [def] given already-solved child layouts [solved].
+compute_struct_layout(
+  spec: TargetAbiSpec,
+  standard: AbiStandard,
+  arena: CTypeArena,
+  solved: Map(CTypeId, TypeLayout),
+  def: CStructDef,
+) -> #ok(TypeLayout) | #err(CLayoutError) {
+  match validate_attr(def.attr, def.name) {
+    #err(e) -> #err(e),
+    #ok -> if def.fields.len == 0 {
+      align = match def.attr.min_align { #some(a) -> a, #none -> 1 };
+      size = match standard { #c11 -> 0, #cpp11 -> align };
+      #ok(
+        TypeLayout(
+          size:,
+          align:,
+          trailing_padding: size,
+          padding_gaps: [],
+          fields: [],
+          tag_size: #none,
+          payload_offset: #none,
+          is_zero_sized: size == 0,
+          has_unaligned_field: false,
+          hfa: #none,
+        ),
+      )
+    } else {
+      def_f = CFieldDef(
+        name: "",
+        ty: -1,
+        explicit_offset: #none,
+        explicit_align: #none,
+        bit_width: #none,
+        endian: #native,
+      );
+      r = loop i {
+        initial .st = struct_builder_new();
+        initial seen: Map(Utf8String, bool) = Map();
+        initial .err: #none | #some(CLayoutError) = #none;
+        while i < def.fields.len && match err { #none -> true, #some(_) -> false };
+        field = def.fields[i] else #outOfBounds -> def_f;
+        if seen.contains(field.name) {
+          err' = #some(#duplicateMember(def.name, field.name));
+        } else {
+          seen' = seen.set(field.name, true);
+          match solved.get(field.ty) {
+            #notFound -> {
+              err' = #some(#unknownTypeId(field.ty));
+            },
+            flay -> match place_struct_field(spec, arena, def, field, flay, st) {
+              #err(e) -> {
+                err' = #some(e);
+              },
+              #ok(next_st) -> {
+                st' = next_st;
+              },
+            },
+          };
+        };
+      };
+      match r.err { #some(e) -> #err(e), #none -> finalize_struct_layout(def, r.st) }
+    },
+  }
+}

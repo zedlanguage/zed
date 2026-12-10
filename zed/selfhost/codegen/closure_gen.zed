@@ -1,0 +1,152 @@
+//! Closure environment packing, trampoline declaration planning, and indirect call lowering descriptors.
+//!
+//! Mirrors: crates/zed-codegen/src/closure_gen.rs
+
+import codegen.abi_map.{SsaVal, ValRepr, closure_trampoline_sig, plan_box_to_word};
+
+import codegen.s1_core.clif_ir.{ClifBlock, ClifFunction, ClifInst, ClifSignature};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import rt.word_atoms.{tag_atom, tag_unit};
+
+import zir.ir.{Node, ZirModule, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.ir_ops.{IdSpan};
+
+/// Metadata for one discovered `NodeKind::Lambda` trampoline mirroring `closure_gen::LambdaMeta`.
+struct LambdaMeta {
+  node: NodeId,
+  body: RegionId,
+  param_count: int,
+  capture_count: int,
+  clif_sym_name: Utf8String,
+  clif_id: int,
+}
+
+/// Discovers and declares trampoline metadata for every `#lambda` node in deterministic node-ID order.
+declare_lambdas(zir: ZirModule) -> ([LambdaMeta], Map(NodeId, LambdaMeta)) {
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  r = loop nid {
+    initial .list: [LambdaMeta] = [];
+    initial .by_node: Map(NodeId, LambdaMeta) = Map();
+    while nid < zir.nodes.len;
+    nd = zir.nodes[nid] else #outOfBounds -> def_nd;
+    n_list, n_by = match nd.kind {
+      #lambda(body, pcount, _) -> {
+        cap_cnt = match zir_node_inputs(zir, nid) { #none -> 0, #some(ins) -> ins.len };
+        cid = list.len;
+        meta = LambdaMeta(
+          node: nid,
+          body:,
+          param_count: pcount,
+          capture_count: cap_cnt,
+          clif_sym_name: "zed_lam_" ++ fmt_int(nid),
+          clif_id: cid,
+        );
+        (list.push(meta), by_node.set(nid, meta))
+      },
+      _ -> (list, by_node),
+    };
+    list' = n_list;
+    by_node' = n_by;
+  };
+  (r.list, r.by_node)
+}
+
+/// Stack-slot packing plan for `[Word; N]` closure captures or indirect call arguments.
+struct PackedWordsSlot { word_count: int, byte_size: int, align_log2: int, box_tags: [int] }
+
+/// Plans stack-packed `[Word; N]` storage for [vals] matching `pack_words_to_slot`.
+plan_pack_words_to_slot(vals: [SsaVal]) -> PackedWordsSlot {
+  if vals.len == 0 { PackedWordsSlot(word_count: 0, byte_size: 0, align_log2: 3, box_tags: []) } else {
+    tags = loop i {
+      initial .acc: [int] = [];
+      while i < vals.len;
+      v = vals[i] else #outOfBounds -> #unit;
+      repr = match v {
+        #unit -> #unboxedUnit,
+        #bool(_) -> #unboxedBool,
+        #i64(_) -> #unboxedI64,
+        #f32(_) -> #unboxedF32,
+        #f64(_) -> #unboxedF64,
+        #atom(_) -> #unboxedAtom,
+        #word(_, _) -> #boxedWord,
+      };
+      acc' = acc.push(plan_box_to_word(repr).const_tag);
+    }.acc;
+    PackedWordsSlot(word_count: vals.len, byte_size: vals.len * 16, align_log2: 3, box_tags: tags)
+  }
+}
+
+/// Emits the pure-Zed CLIF trampoline skeleton for [meta] with arity and optional stack guards.
+emit_lambda_trampoline_clif(
+  meta: LambdaMeta,
+  needs_stack_guard: bool,
+  arity_mismatch_atom: int,
+  stack_overflow_atom: int,
+) -> ClifFunction {
+  sig: ClifSignature = closure_trampoline_sig();
+  entry = ClifBlock(
+    id: 0,
+    params: sig.params,
+    insts: [
+      ClifInst(results: [5], opcode: "iconst.i64", operands: [fmt_int(meta.param_count)]),
+      ClifInst(results: [6], opcode: "icmp eq", operands: ["v4", "v5"]),
+      ClifInst(results: [], opcode: "brif", operands: ["v6", "block2", "block1"]),
+    ],
+  );
+  arity_fail = ClifBlock(
+    id: 1,
+    params: [],
+    insts: [
+      ClifInst(results: [], opcode: "call", operands: ["zed_rt_drop_words(v0, v3, v4)"]),
+      ClifInst(results: [7], opcode: "iconst.i64", operands: [fmt_int(tag_atom())]),
+      ClifInst(results: [8], opcode: "iconst.i64", operands: [fmt_int(arity_mismatch_atom)]),
+      ClifInst(results: [], opcode: "return", operands: ["v7", "v8"]),
+    ],
+  );
+  body_insts = if needs_stack_guard {
+    [
+      ClifInst(results: [9, 10], opcode: "call", operands: ["zed_rt_stack_enter(v0)"]),
+      ClifInst(results: [11], opcode: "iconst.i64", operands: [fmt_int(tag_unit())]),
+      ClifInst(results: [12], opcode: "iconst.i64", operands: [fmt_int(stack_overflow_atom)]),
+      ClifInst(results: [], opcode: "call", operands: ["zed_rt_stack_leave(v0)"]),
+      ClifInst(results: [], opcode: "return", operands: ["v9", "v10"]),
+    ]
+  } else {
+    [
+      ClifInst(results: [9], opcode: "iconst.i64", operands: [fmt_int(tag_unit())]),
+      ClifInst(results: [10], opcode: "iconst.i64", operands: ["0"]),
+      ClifInst(results: [], opcode: "return", operands: ["v9", "v10"]),
+    ]
+  };
+  body_blk = ClifBlock(id: 2, params: [], insts: body_insts);
+  ClifFunction(name: meta.clif_sym_name, sig:, blocks: [entry, arity_fail, body_blk])
+}
+
+/// Plans indirect closure application lowering (`zed_rt_closure_fn_ptr` + `call_indirect`).
+plan_indirect_apply_clif(arity: int, out_repr: ValRepr) -> [ClifInst] {
+  slot = plan_pack_words_to_slot(for i in 0..<arity { #i64(i) });
+  [
+    ClifInst(results: [10], opcode: "call", operands: ["zed_rt_closure_fn_ptr(v0, v1, v2)"]),
+    ClifInst(results: [11], opcode: "icmp_imm ne", operands: ["v10", "0"]),
+    ClifInst(
+      results: [12, 13],
+      opcode: "call_indirect",
+      operands: ["v10", "v0", "v1", "v2", fmt_int(slot.byte_size), fmt_int(slot.word_count)],
+    ),
+    ClifInst(
+      results: [14],
+      opcode: "unbox",
+      operands: [fmt_int(plan_box_to_word(out_repr).const_tag), "v12", "v13"],
+    ),
+  ]
+}

@@ -1,0 +1,192 @@
+//! Materialize inline `test { ... }` tables and `test_*` functions as named zero-argument harnesses.
+//!
+//! Mirrors: crates/zedc/src/info_and_test/harness.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{StringInterner, interner_contains, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
+
+import syntax.ast.decl_item.{TestCase};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.format.{format_expr_with_mode};
+
+import syntax.format.text_util.{str_starts_with};
+
+import zedc.core.text.{str_join};
+
+import zedc.doc_commands.{unwrap_annotated_id};
+
+/// One planned zero-argument harness case pairing an actual wrapper and an expected wrapper.
+///
+/// Mirrors `harness::Planned`.
+///
+/// ## Fields
+/// - [label]: Human-readable case label (`fn[i]`, `Type.method[i]`, or `test_*`).
+/// - [actual]: Generated wrapper function name for the actual call.
+/// - [expected]: Generated wrapper function name for the expected expression.
+struct PlannedCase { label: Utf8String, actual: Utf8String, expected: Utf8String }
+
+/// Output of planning executable test wrappers over a parsed module.
+///
+/// ## Fields
+/// - [source_text]: Original source concatenated with generated wrapper definitions.
+/// - [cases]: Ordered array of [PlannedCase] records.
+struct HarnessPlan { source_text: Utf8String, cases: [PlannedCase] }
+
+/// Allocates the next collision-free `(__zed_test_actual_k, __zed_test_expect_k)` symbol pair.
+local next_wrapper_names(it: StringInterner, serial_in: int) -> (int, Utf8String, Utf8String) {
+  st = loop {
+    initial .serial = serial_in;
+    initial .actual = "";
+    initial .expected = "";
+    initial done = false;
+    while !done;
+    a = "__zed_test_actual_" ++ diag_int_dec(serial);
+    e = "__zed_test_expect_" ++ diag_int_dec(serial);
+    serial' = serial + 1;
+    if !interner_contains(it, a) && !interner_contains(it, e) {
+      actual' = a;
+      expected' = e;
+      done' = true;
+    };
+  };
+  (st.serial, st.actual, st.expected)
+}
+
+/// Appends one wrapper pair onto `(chunks, cases, serial)`.
+local append_planned(
+  it: StringInterner,
+  chunks: [Utf8String],
+  cases: [PlannedCase],
+  serial: int,
+  label: Utf8String,
+  call: Utf8String,
+  expect: Utf8String,
+) -> ([Utf8String], [PlannedCase], int) {
+  (next_ser, actual, expected) = next_wrapper_names(it, serial);
+  snippet = "\n" ++ actual ++ "() = " ++ call ++ ";\n" ++ expected ++ "() = " ++ expect ++ ";\n";
+  (chunks.push(snippet), cases.push(PlannedCase(label:, actual:, expected:)), next_ser)
+}
+
+/// Formats argument expressions for one inline [TestCase] row given callable [arity].
+local format_row_args(
+  ast: AstArena,
+  it: StringInterner,
+  row: TestCase,
+  arity: int,
+  mode: SyntaxMode,
+) -> [Utf8String] = match arena_expr(ast, row.input) {
+  #tuple(items) -> if arity > 1 && items.len == arity {
+    loop i {
+      initial .acc: [Utf8String] = [];
+      while i < items.len;
+      eid = items[i] else #outOfBounds -> -1;
+      acc' = acc.push(format_expr_with_mode(ast, it, eid, mode));
+    }.acc
+  } else if arity == 0 { [] } else { [format_expr_with_mode(ast, it, row.input, mode)] },
+  _ -> if arity == 0 { [] } else { [format_expr_with_mode(ast, it, row.input, mode)] },
+};
+
+/// Expands all inline test rows for one callable declaration.
+local expand_callable_tests(
+  ast: AstArena,
+  it: StringInterner,
+  mode: SyntaxMode,
+  name: Utf8String,
+  recv_opt: Utf8String | #none,
+  arity: int,
+  tests: [TestCase],
+  chunks_in: [Utf8String],
+  cases_in: [PlannedCase],
+  serial_in: int,
+) -> ([Utf8String], [PlannedCase], int) {
+  is_zero_arg_test = match recv_opt { #none -> true, _ -> false }
+    && arity == 0
+    && tests.len == 0
+    && str_starts_with(name, "test_");
+  (c0, cs0, s0) = if is_zero_arg_test {
+    append_planned(it, chunks_in, cases_in, serial_in, name, name ++ "()", "true")
+  } else { (chunks_in, cases_in, serial_in) };
+  st = loop idx {
+    initial .chunks = c0;
+    initial .cases = cs0;
+    initial .serial = s0;
+    while idx < tests.len;
+    (chunks', cases', serial') = match tests[idx] {
+      #outOfBounds -> (chunks, cases, serial),
+      row -> {
+        args = format_row_args(ast, it, row, arity, mode);
+        (prefix, call) = match recv_opt {
+          #none -> ("", name ++ "(" ++ str_join(args, ", ") ++ ")"),
+          recv -> {
+            recv_expr = args[0] else #outOfBounds -> "";
+            rest = if args.len > 1 then args.slice(1, args.len) else [];
+            (recv ++ ".", "(" ++ recv_expr ++ ")." ++ name ++ "(" ++ str_join(rest, ", ") ++ ")")
+          },
+        };
+        label = prefix ++ name ++ "[" ++ diag_int_dec(idx) ++ "]";
+        expect = format_expr_with_mode(ast, it, row.expected, mode);
+        append_planned(it, chunks, cases, serial, label, call, expect)
+      },
+    };
+  };
+  (st.chunks, st.cases, st.serial)
+}
+
+/// Plans zero-argument wrapper functions for every user `test_*` function and `test { ... }` table in
+/// [top_decls] starting before `source.byte_len`.
+///
+/// Mirrors `harness::plan` 1-to-1.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [it]: Symbol interner.
+/// - [source]: Original source text.
+/// - [mode]: Surface syntax polarity.
+///
+/// ## Returns
+/// [HarnessPlan] containing augmented source text and planned cases.
+plan_test_harness(
+  ast: AstArena,
+  top_decls: [DeclId],
+  it: StringInterner,
+  source: Utf8String,
+  mode: SyntaxMode,
+) -> HarnessPlan {
+  src_len = source.byte_len;
+  st = loop i {
+    initial .chunks: [Utf8String] = [source];
+    initial .cases: [PlannedCase] = [];
+    initial .serial = 0;
+    while i < top_decls.len;
+    raw = top_decls[i] else #outOfBounds -> -1;
+    in_user = match arena_decl_span(ast, raw) { #none -> false, sp -> sp.start.raw < src_len };
+    if in_user {
+      id = unwrap_annotated_id(ast, raw);
+      (chunks', cases', serial') = match arena_decl(ast, id) {
+        #function(f) -> {
+          nm = interner_resolve_or_empty(it, f.name);
+          if !str_starts_with(nm, "__zed_u") {
+            expand_callable_tests(ast, it, mode, nm, #none, f.params.len, f.tests, chunks, cases, serial)
+          } else { (chunks, cases, serial) }
+        },
+        #method(m) -> {
+          nm = interner_resolve_or_empty(it, m.name);
+          if !str_starts_with(nm, "__zed_u") {
+            recv = interner_resolve_or_empty(it, m.receiver);
+            expand_callable_tests(ast, it, mode, nm, recv, m.params.len + 1, m.tests, chunks, cases, serial)
+          } else { (chunks, cases, serial) }
+        },
+        _ -> (chunks, cases, serial),
+      };
+    };
+  };
+  HarnessPlan(source_text: str_join(st.chunks, ""), cases: st.cases)
+}

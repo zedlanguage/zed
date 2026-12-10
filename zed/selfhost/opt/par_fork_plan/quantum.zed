@@ -1,0 +1,472 @@
+//! Post-fusion/post-vectorization work-quantum estimation, `ForkMode` admission (`tau_fork >= 30 us`), and
+//! cheap-first inline filtering for flat N-ary `ParBool`.
+//!
+//! Mirrors: crates/zed-opt/src/par_fork_plan/quantum.rs (`design/05-05 §3.4–§3.5`) in pure
+//! `SyntaxMode::DotAssign` Zed using strictly iterative bottom-up postorder traversal.
+//!
+//! ## Invariants
+//! - `region_postorder` visits every child region and direct callee body before its parent in strictly
+//!   $O(V + E)$ time via 3-state iterative DFS (`0` unvisited, `1` on-stack, `2` done).
+//! - [classify_fork_mode] forbids `#guarded` dynamic fork guards inside `@cryptosafe`.
+
+import ds.id.{iota_ints};
+
+import intern.interner.{sym_id};
+
+import opt.par_fork_plan.quantum_order.{pf_empty_func, pf_empty_node, pf_empty_region, region_postorder};
+
+import opt.par_fork_plan.types.{
+  ParBoolFilterPlan,
+  PlanWorkQuantum,
+  QuantumCostHint,
+  min_tau_fork_us,
+  sat_mul_u32,
+  sat_mul_u64,
+  wq_constant,
+  wq_saturating_add,
+  wq_zero,
+};
+
+import span.types.{u32_max};
+
+import zir.arr.{concat_ints, get_int};
+
+import zir.facts.{CostHint};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, ForkMode, IdSpan, NodeKind, OptRegionId, PrimOp};
+
+import zir.par_fork.{WorkQuantum};
+
+/// Fallback direct-call quantum when a callee function or body region is absent.
+///
+/// ## Returns
+/// `WorkQuantum(1, 4, 4, 0, false)`.
+default_call_quantum() -> PlanWorkQuantum = WorkQuantum(
+  work_lb_us: 1,
+  work_ub_us: 4,
+  depth_ub_us: 4,
+  alloc_bytes_ub: 0,
+  super_constant: false,
+);
+
+/// Updates element [idx] of `[PlanWorkQuantum]` [xs] with Perceus `RC=1` ownership.
+///
+/// ## Params
+/// - [xs]: Owned `[PlanWorkQuantum]` array.
+/// - [idx]: Target index.
+/// - [v]: Replacement `PlanWorkQuantum`.
+///
+/// ## Returns
+/// Updated `[PlanWorkQuantum]` array.
+local set_wq(xs: [PlanWorkQuantum], idx: int, v: PlanWorkQuantum) -> [PlanWorkQuantum] = if idx >= 0
+  && idx < xs.len {
+  empty_q: [PlanWorkQuantum] = [];
+  xs.set(idx, v) else #outOfBounds -> empty_q
+} else { xs };
+
+/// Allocates a `[PlanWorkQuantum]` array of length [n] filled with `wq_zero()`.
+///
+/// ## Params
+/// - [n]: Array length.
+///
+/// ## Returns
+/// Zero-filled `[PlanWorkQuantum]` array.
+local fill_wq_zero(n: int) -> [PlanWorkQuantum] = loop i {
+  initial .out: [PlanWorkQuantum] = [];
+  while i < n;
+  out' = out.push(wq_zero());
+}.out;
+
+/// Componentwise maximum merge of base quantum [a] with output cost hint [b].
+///
+/// ## Params
+/// - [a]: Base `PlanWorkQuantum`.
+/// - [b]: Cost-hint `PlanWorkQuantum`.
+///
+/// ## Returns
+/// Merged `PlanWorkQuantum`.
+local merge_with_cost_hint(a: PlanWorkQuantum, b: PlanWorkQuantum) -> PlanWorkQuantum = WorkQuantum(
+  work_lb_us: max(a.work_lb_us, b.work_lb_us),
+  work_ub_us: max(a.work_ub_us, b.work_ub_us),
+  depth_ub_us: max(a.depth_ub_us, b.depth_ub_us),
+  alloc_bytes_ub: max(a.alloc_bytes_ub, b.alloc_bytes_ub),
+  super_constant: a.super_constant || b.super_constant,
+);
+
+/// Combines mutually exclusive branch quanta (`Gamma`): min lower bound, max upper bounds.
+///
+/// ## Params
+/// - [brs]: Branch `RegionId` array.
+/// - [quanta]: Per-region `PlanWorkQuantum` table.
+///
+/// ## Returns
+/// Combined choice `PlanWorkQuantum`.
+local combine_choice_quanta(brs: [int], quanta: [PlanWorkQuantum]) -> PlanWorkQuantum = if brs.len == 0 {
+  wq_zero()
+} else {
+  first = quanta[get_int(brs, 0, -1)] else #outOfBounds -> wq_zero();
+  loop i {
+    initial .acc = first;
+    while i + 1 < brs.len;
+    q = quanta[get_int(brs, i + 1, -1)] else #outOfBounds -> wq_zero();
+    acc' = WorkQuantum(
+      work_lb_us: min(acc.work_lb_us, q.work_lb_us),
+      work_ub_us: max(acc.work_ub_us, q.work_ub_us),
+      depth_ub_us: max(acc.depth_ub_us, q.depth_ub_us),
+      alloc_bytes_ub: max(acc.alloc_bytes_ub, q.alloc_bytes_ub),
+      super_constant: acc.super_constant || q.super_constant,
+    );
+  }.acc
+};
+
+/// Combines concurrently/sequentially summed branch quanta (`ParBool`/`ParFork`/`DagSchedule`).
+///
+/// ## Params
+/// - [brs]: Branch or chunk `RegionId` array.
+/// - [quanta]: Per-region `PlanWorkQuantum` table.
+///
+/// ## Returns
+/// Saturating sum `PlanWorkQuantum`.
+local combine_sum_quanta(brs: [int], quanta: [PlanWorkQuantum]) -> PlanWorkQuantum = loop i {
+  initial .acc = wq_zero();
+  while i < brs.len;
+  q = quanta[get_int(brs, i, -1)] else #outOfBounds -> wq_zero();
+  acc' = wq_saturating_add(acc, q);
+}.acc;
+
+/// Base work quantum for one primitive operation [op].
+///
+/// ## Params
+/// - [op]: `PrimOp` opcode.
+///
+/// ## Returns
+/// Calibrated `PlanWorkQuantum`.
+local prim_base_quantum(op: PrimOp) -> PlanWorkQuantum = match op {
+  #arrayMake -> wq_constant(2, 8, 64),
+  #mapMake -> wq_constant(2, 8, 64),
+  #reindex -> wq_constant(2, 8, 64),
+  #tupleMake -> wq_constant(1, 2, 32),
+  #atomWrap(_) -> wq_constant(1, 2, 32),
+  _ -> wq_constant(1, 1, 0),
+};
+
+/// Merges an optional handler quantum [hq] into `#elseHandle` accumulator [acc] keeping `work_lb_us`.
+local merge_else_handler(acc: PlanWorkQuantum, hq: PlanWorkQuantum) -> PlanWorkQuantum = WorkQuantum(
+  work_lb_us: acc.work_lb_us,
+  work_ub_us: max(acc.work_ub_us, hq.work_ub_us),
+  depth_ub_us: max(acc.depth_ub_us, hq.depth_ub_us),
+  alloc_bytes_ub: max(acc.alloc_bytes_ub, hq.alloc_bytes_ub),
+  super_constant: acc.super_constant || hq.super_constant,
+);
+
+/// Estimates work quantum for `#elseHandle(body, arms, default_arm)` taking max over handlers.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [body]: Body `RegionId`.
+/// - [arms_sp]: Handler arms `IdSpan`.
+/// - [default_arm]: Optional default handler `OptRegionId`.
+/// - [region_quanta]: Per-region `PlanWorkQuantum` table.
+///
+/// ## Returns
+/// Combined `PlanWorkQuantum`.
+local estimate_else_quantum(
+  module: ZirModule,
+  body: int,
+  arms_sp: IdSpan,
+  default_arm: OptRegionId,
+  region_quanta: [PlanWorkQuantum],
+) -> PlanWorkQuantum {
+  def_arm = ElseArm(atom: sym_id(0), handler: -1);
+  acc0 = region_quanta[body] else #outOfBounds -> wq_zero();
+  acc1 = match zir_else_arms(module, arms_sp) {
+    #some(arms) -> loop i {
+      initial .acc = acc0;
+      while i < arms.len;
+      arm = arms[i] else #outOfBounds -> def_arm;
+      if arm.handler >= 0 && arm.handler < region_quanta.len {
+        hq = region_quanta[arm.handler] else #outOfBounds -> wq_zero();
+        acc' = merge_else_handler(acc, hq);
+      };
+    }.acc,
+    #none -> acc0,
+  };
+  match default_arm {
+    #some(def_r) -> if def_r >= 0 && def_r < region_quanta.len {
+      dq = region_quanta[def_r] else #outOfBounds -> wq_zero();
+      merge_else_handler(acc1, dq)
+    } else { acc1 },
+    #none -> acc1,
+  }
+}
+
+/// Converts a live `CostHint` into its corresponding `PlanWorkQuantum`.
+///
+/// ## Params
+/// - [ch]: Static `CostHint`.
+///
+/// ## Returns
+/// Calibrated `PlanWorkQuantum`.
+local cost_hint_to_quantum(ch: CostHint) -> PlanWorkQuantum = match ch {
+  #unknown -> wq_zero(),
+  #constant(w) -> {
+    us = min(max(w, 0), u32_max());
+    wq_constant(us, us, 0)
+  },
+  #linear -> WorkQuantum(
+    work_lb_us: 4,
+    work_ub_us: 64,
+    depth_ub_us: 64,
+    alloc_bytes_ub: 256,
+    super_constant: true,
+  ),
+  #linearLog -> WorkQuantum(
+    work_lb_us: 8,
+    work_ub_us: 128,
+    depth_ub_us: 128,
+    alloc_bytes_ub: 512,
+    super_constant: true,
+  ),
+  #bounded(work, alloc_bytes) -> {
+    us = min(max(work, 0), u32_max());
+    wq_constant(us, us, alloc_bytes)
+  },
+  #workSpan(w_lb, w_ub, d_ub, ab_ub, sc) -> {
+    lb = min(max(w_lb, 0), u32_max());
+    ub = max(min(max(w_ub, 0), u32_max()), lb);
+    dp = min(max(d_ub, 0), u32_max());
+    WorkQuantum(work_lb_us: lb, work_ub_us: ub, depth_ub_us: dp, alloc_bytes_ub: ab_ub, super_constant: sc)
+  },
+};
+
+/// Computes merged output cost-hint quantum across all outputs of node [nid].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [nid]: Target `NodeId`.
+/// - [rich_costs]: Optional per-`ValueId` `QuantumCostHint` override map.
+///
+/// ## Returns
+/// Merged output cost-hint `PlanWorkQuantum`.
+local output_cost_hint_quantum(
+  module: ZirModule,
+  nid: int,
+  rich_costs: Map(int, QuantumCostHint),
+) -> PlanWorkQuantum {
+  outs = match zir_node_outputs(module, nid) { #some(xs) -> xs, #none -> [] };
+  loop i {
+    initial .best = wq_zero();
+    while i < outs.len;
+    ov = get_int(outs, i, -1);
+    q = if rich_costs.contains(ov) { cost_hint_to_quantum(rich_costs[ov] else #notFound -> #unknown) } else {
+      match zir_edge_fact(module, ov) { #some(ef) -> cost_hint_to_quantum(ef.cost), #none -> wq_zero() }
+    };
+    best' = merge_with_cost_hint(best, q);
+  }.best
+}
+
+/// Estimates `PlanWorkQuantum` for single node [nid] of [kind] using already-estimated child [region_quanta].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [nid]: Target `NodeId`.
+/// - [kind]: Structural `NodeKind`.
+/// - [region_quanta]: Postorder-populated per-region quanta.
+/// - [rich_costs]: Optional per-`ValueId` `QuantumCostHint` map.
+///
+/// ## Returns
+/// Combined `PlanWorkQuantum` for [nid].
+local estimate_node_quantum(
+  module: ZirModule,
+  nid: int,
+  kind: NodeKind,
+  region_quanta: [PlanWorkQuantum],
+  rich_costs: Map(int, QuantumCostHint),
+) -> PlanWorkQuantum {
+  hint_q = output_cost_hint_quantum(module, nid, rich_costs);
+  base = match kind {
+    #constVal(_) -> wq_zero(),
+    #loadParam(_) -> wq_zero(),
+    #returnNode -> wq_zero(),
+    #prim(op) -> prim_base_quantum(op),
+    #lambda(_, _, _) -> wq_constant(1, 1, 32),
+    #apply(target) -> match target {
+      #direct(fid) -> if fid >= 0 && fid < module.funcs.len {
+        fdef = module.funcs[fid] else #outOfBounds -> pf_empty_func();
+        if fdef.body >= 0 && fdef.body < region_quanta.len {
+          region_quanta[fdef.body] else #outOfBounds -> default_call_quantum()
+        } else { default_call_quantum() }
+      } else { default_call_quantum() },
+      #indirect -> WorkQuantum(
+        work_lb_us: 1,
+        work_ub_us: 128,
+        depth_ub_us: 128,
+        alloc_bytes_ub: 256,
+        super_constant: true,
+      ),
+    },
+    #gamma(branches) -> combine_choice_quanta(
+      match zir_region_pool_slice(module, branches) { #some(xs) -> xs, #none -> [] },
+      region_quanta,
+    ),
+    #parBool(_, _, branches) -> combine_sum_quanta(
+      match zir_region_pool_slice(module, branches) { #some(xs) -> xs, #none -> [] },
+      region_quanta,
+    ),
+    #parFork(_, _, _, branches) -> combine_sum_quanta(
+      match zir_region_pool_slice(module, branches) { #some(xs) -> xs, #none -> [] },
+      region_quanta,
+    ),
+    #dagSchedule(_, chunks, _) -> combine_sum_quanta(
+      match zir_region_pool_slice(module, chunks) { #some(xs) -> xs, #none -> [] },
+      region_quanta,
+    ),
+    #theta(body) -> {
+      bq = region_quanta[body] else #outOfBounds -> wq_zero();
+      WorkQuantum(
+        work_lb_us: bq.work_lb_us,
+        work_ub_us: max(sat_mul_u32(bq.work_ub_us, 64), min_tau_fork_us()),
+        depth_ub_us: max(sat_mul_u32(bq.depth_ub_us, 64), min_tau_fork_us()),
+        alloc_bytes_ub: sat_mul_u64(bq.alloc_bytes_ub, 64),
+        super_constant: true,
+      )
+    },
+    #elseHandle(body, arms, default_arm) -> estimate_else_quantum(
+      module,
+      body,
+      arms,
+      default_arm,
+      region_quanta,
+    ),
+    #portCall(_, _) -> wq_constant(4, 32, 0),
+  };
+  merge_with_cost_hint(base, hint_q)
+}
+
+/// Estimates `PlanWorkQuantum` for every region in [module] with optional [rich_costs] in $O(V + E)$.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [overrides]: Optional per-region `PlanWorkQuantum` override map.
+/// - [rich_costs]: Optional per-`ValueId` `QuantumCostHint` map.
+///
+/// ## Returns
+/// `[PlanWorkQuantum]` indexed by `RegionId`.
+estimate_module_region_quanta_with_costs(
+  module: ZirModule,
+  overrides: Map(int, PlanWorkQuantum),
+  rich_costs: Map(int, QuantumCostHint),
+) -> [PlanWorkQuantum] {
+  order = region_postorder(module);
+  loop i {
+    initial .quanta = fill_wq_zero(module.regions.len);
+    while i < order.len;
+    rid = get_int(order, i, -1);
+    if overrides.contains(rid) {
+      ov = overrides[rid] else #notFound -> wq_zero();
+      quanta' = set_wq(quanta, rid, ov);
+    } else if rid >= 0 && rid < module.regions.len {
+      reg = module.regions[rid] else #outOfBounds -> pf_empty_region();
+      acc = loop ni {
+        initial .a = wq_zero();
+        while ni < reg.nodes.len;
+        nid = get_int(reg.nodes, ni, -1);
+        if nid >= 0 && nid < module.nodes.len {
+          nd = module.nodes[nid] else #outOfBounds -> pf_empty_node();
+          a' = wq_saturating_add(a, estimate_node_quantum(module, nid, nd.kind, quanta, rich_costs));
+        };
+      }.a;
+      quanta' = set_wq(quanta, rid, acc);
+    };
+  }.quanta
+}
+
+/// Estimates `PlanWorkQuantum` for every region in [module] via a single iterative bottom-up pass.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [overrides]: Optional per-region `PlanWorkQuantum` overrides.
+///
+/// ## Returns
+/// `[PlanWorkQuantum]` indexed by `RegionId`.
+estimate_module_region_quanta(
+  module: ZirModule,
+  overrides: Map(int, PlanWorkQuantum),
+) -> [PlanWorkQuantum] = estimate_module_region_quanta_with_costs(module, overrides, Map());
+
+/// Classifies the execution `ForkMode` (`#always`, `#guarded`, `#inline`) of a fork against [tau_fork_us].
+///
+/// ## Params
+/// - [quanta]: Branch `PlanWorkQuantum` array.
+/// - [tau_fork_us]: Target fork threshold (`clamped >= 30 us`).
+/// - [is_cryptosafe]: `true` when inside `@cryptosafe` (forbids `#guarded`).
+///
+/// ## Returns
+/// Normative `ForkMode` matching `design/05-05 §3.4`.
+classify_fork_mode(quanta: [PlanWorkQuantum], tau_fork_us: int, is_cryptosafe: bool) -> ForkMode {
+  thresh = max(tau_fork_us, min_tau_fork_us());
+  cnts = loop i {
+    initial .always_h = 0;
+    initial .maybe_h = 0;
+    while i < quanta.len;
+    q = quanta[i] else #outOfBounds -> wq_zero();
+    if q.work_lb_us >= thresh {
+      always_h' = always_h + 1;
+      maybe_h' = maybe_h + 1;
+    } else if q.work_ub_us >= thresh || q.super_constant {
+      maybe_h' = maybe_h + 1;
+    };
+  };
+  if cnts.maybe_h < 2 { #inline } else if cnts.always_h >= 2 { #always } else if is_cryptosafe {
+    #inline
+  } else { #guarded }
+}
+
+/// Applies cheap-first inline filtering to flat N-ary `ParBool` operands (`design/05-05 §3.4`).
+///
+/// ## Params
+/// - [branch_quanta]: Per-operand `PlanWorkQuantum` array.
+/// - [tau_fork_us]: Calibrated fork threshold.
+/// - [full_scan]: `true` when constant-time full evaluation is required.
+/// - [is_cryptosafe]: `true` when enclosing scope is `@cryptosafe`.
+///
+/// ## Returns
+/// Populated `ParBoolFilterPlan`.
+filter_par_bool_cheap_first(
+  branch_quanta: [PlanWorkQuantum],
+  tau_fork_us: int,
+  full_scan: bool,
+  is_cryptosafe: bool,
+) -> ParBoolFilterPlan = if full_scan || is_cryptosafe {
+  ParBoolFilterPlan(inline_prefix: iota_ints(branch_quanta.len), parallel_tail: [], fork_mode: #inline)
+} else {
+  thresh = max(tau_fork_us, min_tau_fork_us());
+  split = loop idx {
+    initial .inl: [int] = [];
+    initial .tail: [int] = [];
+    initial .tq: [PlanWorkQuantum] = [];
+    while idx < branch_quanta.len;
+    q = branch_quanta[idx] else #outOfBounds -> wq_zero();
+    if q.work_ub_us < thresh && !q.super_constant {
+      inl' = inl.push(idx);
+    } else {
+      tail' = tail.push(idx);
+      tq' = tq.push(q);
+    };
+  };
+  if split.tail.len < 2 {
+    ParBoolFilterPlan(
+      inline_prefix: concat_ints(split.inl, split.tail),
+      parallel_tail: [],
+      fork_mode: #inline,
+    )
+  } else {
+    ParBoolFilterPlan(
+      inline_prefix: split.inl,
+      parallel_tail: split.tail,
+      fork_mode: classify_fork_mode(split.tq, thresh, false),
+    )
+  }
+};

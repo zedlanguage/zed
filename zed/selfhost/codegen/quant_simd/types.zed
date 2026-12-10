@@ -1,0 +1,160 @@
+//! Exhaustive quantized integer/sub-byte and `Fixed(m, n)` Q-format descriptors and errors.
+//!
+//! Mirrors: crates/zed-codegen/src/quant_simd/types.rs
+
+import codegen.s2_core.error.{CodegenError};
+
+import codegen.s2_core.target.{TargetKind};
+
+/// Canonical BLAKE3 domain tag for `QuantKernelPlan.plan_digest`.
+quant_kernel_plan_domain() -> Utf8String = "zed.codegen.quant_kernel_plan.v1";
+
+/// Bit-packing format for `#t1_58` BitNet ternary weights (`{-1, 0, +1}`).
+type TernaryPack = #twoBit | #base3FivePerByte;
+
+/// Number of ternary weights packed into one byte (`4` or `5`).
+ternary_pack_elems_per_byte(p: TernaryPack) -> int = match p { #twoBit -> 4, #base3FivePerByte -> 5 };
+
+/// Canonical byte discriminant for BLAKE3 plan digests.
+ternary_pack_tag(p: TernaryPack) -> int = match p { #twoBit -> 1, #base3FivePerByte -> 2 };
+
+/// 4-bit nibble-indexed sub-byte quantization alphabet lowered via 16-entry SIMD `swizzle` LUTs.
+type LutQuantFormat = #t158Pair | #i2Pair | #u2Pair | #i4 | #u4;
+
+/// Number of logical quantized elements represented by one 4-bit nibble (`1` or `2`).
+lut_format_elems_per_nibble(fmt: LutQuantFormat) -> int = match fmt {
+  #t158Pair -> 2,
+  #i2Pair -> 2,
+  #u2Pair -> 2,
+  #i4 -> 1,
+  #u4 -> 1,
+};
+
+/// Number of logical quantized elements packed into one byte (`2` or `4`).
+lut_format_elems_per_byte(fmt: LutQuantFormat) -> int = lut_format_elems_per_nibble(fmt) * 2;
+
+/// Canonical byte discriminant (`1..=5`) for BLAKE3 plan digests.
+lut_format_tag(fmt: LutQuantFormat) -> int = match fmt {
+  #t158Pair -> 1,
+  #i2Pair -> 2,
+  #u2Pair -> 3,
+  #i4 -> 4,
+  #u4 -> 5,
+};
+
+/// Decodes a 2-bit code (`0..4`) for 2-bit formats (`T158Pair`, `I2Pair`, `U2Pair`).
+lut_format_decode_two_bit(fmt: LutQuantFormat, code: int) -> int {
+  c = bitAnd(code, 3);
+  match fmt {
+    #t158Pair -> if c == 1 then 1 else if c == 2 then -1 else 0,
+    #i2Pair -> if c == 0 then 0 else if c == 1 then 1 else if c == 2 then -2 else -1,
+    #u2Pair -> c,
+    _ -> 0,
+  }
+}
+
+/// Decodes a 4-bit nibble (`0..16`) for 4-bit formats (`I4`, `U4`).
+lut_format_decode_nibble_scalar(fmt: LutQuantFormat, nib: int) -> int {
+  n = bitAnd(nib, 15);
+  match fmt { #i4 -> if n >= 8 then n - 16 else n, #u4 -> n, _ -> lut_format_decode_two_bit(fmt, n) }
+}
+
+/// Decodes a 4-bit nibble into `(lane0, lane1)` weights (`lane1 == 0` for 4-bit formats).
+lut_format_decode_nibble_weights(fmt: LutQuantFormat, nib: int) -> (int, int) {
+  n = bitAnd(nib, 15);
+  match fmt {
+    #i4 -> (lut_format_decode_nibble_scalar(fmt, n), 0),
+    #u4 -> (lut_format_decode_nibble_scalar(fmt, n), 0),
+    _ -> (lut_format_decode_two_bit(fmt, bitAnd(n, 3)), lut_format_decode_two_bit(fmt, shr(n, 2))),
+  }
+}
+
+/// Sign combination for 8-bit wide widening `i32` (chunked `i64`) SIMD dot products.
+type Int8DotMode = #signedSigned | #signedUnsigned | #unsignedUnsigned;
+
+/// Canonical byte discriminant (`1..=3`) for BLAKE3 plan digests.
+int8_dot_mode_tag(m: Int8DotMode) -> int = match m {
+  #signedSigned -> 1,
+  #signedUnsigned -> 2,
+  #unsignedUnsigned -> 3,
+};
+
+/// Physical signed integer storage width for a [FixedFormat] Q-format carrier.
+type FixedStorage = #i16 | #i32;
+
+/// Number of lanes per 128-bit Cranelift SIMD register (`8` or `4`).
+fixed_storage_lanes_128(s: FixedStorage) -> int = match s { #i16 -> 8, #i32 -> 4 };
+
+/// Signed exact Q-format fixed-point descriptor `Fixed(intBits: m, fracBits: n)`.
+struct FixedFormat { int_bits: int, frac_bits: int }
+
+/// Standard 16-bit audio sample format `Q1.15`.
+fixed_q1_15() -> FixedFormat = FixedFormat(int_bits: 1, frac_bits: 15);
+
+/// Standard 32-bit accumulator format `Q9.23`.
+fixed_q9_23() -> FixedFormat = FixedFormat(int_bits: 9, frac_bits: 23);
+
+/// Standard 32-bit balanced format `Q16.16`.
+fixed_q16_16() -> FixedFormat = FixedFormat(int_bits: 16, frac_bits: 16);
+
+/// Fail-closed validation, target capability, packing, or execution error for `quant_simd`.
+type QuantLowerError = #invalidSymbol(Utf8String)
+  | #targetBlocker(TargetKind, Utf8String, Utf8String)
+  | #nonAffineSwizzleBlocked
+  | #invalidFixedFormat(int, int)
+  | #invalidPackData(Utf8String)
+  | #executionMismatch(Utf8String)
+  | #codegenErr(CodegenError);
+
+/// Validates that `int_bits >= 1`, `frac_bits >= 0`, and `int_bits + frac_bits` is `16` or `32`.
+fixed_format_validate(fmt: FixedFormat) -> #ok | #err(QuantLowerError) {
+  total = fmt.int_bits + fmt.frac_bits;
+  if fmt.int_bits <= 0 || fmt.frac_bits < 0 || total != 16 && total != 32 {
+    #err(#invalidFixedFormat(fmt.int_bits, fmt.frac_bits))
+  } else { #ok }
+}
+
+/// Constructs and validates a [FixedFormat].
+fixed_format_new(int_bits: int, frac_bits: int) -> #ok(FixedFormat) | #err(QuantLowerError) {
+  fmt = FixedFormat(int_bits:, frac_bits:);
+  match fixed_format_validate(fmt) { #err(e) -> #err(e), #ok -> #ok(fmt) }
+}
+
+/// Returns physical storage width (`#i16` or `#i32`) for a validated [FixedFormat].
+fixed_format_storage(fmt: FixedFormat) -> FixedStorage {
+  if fmt.int_bits + fmt.frac_bits == 16 then #i16 else #i32
+}
+
+/// Binary arithmetic operation lowered for [FixedFormat] SIMD kernels.
+type FixedBinOp = #add | #sub | #mul;
+
+/// Canonical byte discriminant (`1..=3`) for [FixedBinOp].
+fixed_bin_op_tag(op: FixedBinOp) -> int = match op { #add -> 1, #sub -> 2, #mul -> 3 };
+
+/// Container narrowing/overflow policy for [FixedFormat] SIMD kernels.
+type FixedOverflowMode = #wrappingExact | #saturating;
+
+/// Canonical byte discriminant (`1..=2`) for [FixedOverflowMode].
+fixed_overflow_tag(m: FixedOverflowMode) -> int = match m { #wrappingExact -> 1, #saturating -> 2 };
+
+/// Exhaustive set of native Cranelift quantized and `Fixed(m, n)` SIMD kernels.
+type QuantKernelOp = #binaryI1XnorDot
+  | #ternaryT158LutDot(TernaryPack)
+  | #quantLutDot(LutQuantFormat)
+  | #quantLutMatvec(LutQuantFormat)
+  | #int8WideDot(Int8DotMode, bool)
+  | #fixedSimdBinOp(FixedFormat, FixedBinOp, FixedOverflowMode);
+
+/// Returns `true` iff [op] relies on SIMD 16-byte shuffle LUTs (`PSHUFB`/`VPERMB`/`TBL`).
+quant_op_requires_pshufb_tbl(op: QuantKernelOp) -> bool = match op {
+  #ternaryT158LutDot(_) -> true,
+  #quantLutDot(_) -> true,
+  #quantLutMatvec(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [op] requires native hardware VNNI/SDOT ISA support.
+quant_op_requires_hw_vnni_sdot(op: QuantKernelOp) -> bool = match op {
+  #int8WideDot(_, req) -> req,
+  _ -> false,
+};

@@ -1,0 +1,321 @@
+//! Deterministic in-process framed client/server loopback transport (`RpcLoopbackBus`).
+//!
+//! Mirrors: crates/zed-driver/src/rpc_split/bus.rs (`R7-03b/rpc-split`), enforcing schema handshake,
+//! monotonic replay-protection nonces, capability grants, `#untrusted` sanitization, and atomic rollback.
+
+import driver.rpc_split.frame.{RpcWireFrame, decode_wire_frame, encode_wire_frame};
+
+import driver.rpc_split.sanitize.{
+  RpcParsedDoc,
+  RpcSanitizePolicy,
+  RpcSanitizedRequest,
+  rpc_sanitize_policy_default,
+  sanitize_inbound_frame,
+};
+
+import driver.rpc_split.types.{
+  RpcSplitError,
+  RpcSplitPlan,
+  RpcWireSchemaDigest,
+  rpc_plan_lookup_route,
+  rpc_wire_digest_eq,
+};
+
+import driver.s2_core.text.{str_is_blank, str_to_byte_list};
+
+import resolve.deps.text.{int_to_str};
+
+import zir.arr.{get_str};
+
+/// Telemetry counters collected by [RpcLoopbackBus] (`RpcBusStats`).
+///
+/// ## Fields
+/// - [frames_sent]: Total client request frames encoded.
+/// - [frames_received]: Total valid response frames decoded by the client.
+/// - [wire_bytes_sent]: Cumulative request wire frame bytes sent.
+/// - [wire_bytes_received]: Cumulative response wire frame bytes received.
+/// - [txns_committed]: Server-side store transactions committed.
+/// - [txns_rolled_back]: Server-side store transactions rolled back.
+/// - [rejected_frames]: Frames rejected fail-closed at either boundary.
+struct RpcBusStats {
+  frames_sent: int,
+  frames_received: int,
+  wire_bytes_sent: int,
+  wire_bytes_received: int,
+  txns_committed: int,
+  txns_rolled_back: int,
+  rejected_frames: int,
+}
+
+/// Returns zeroed [RpcBusStats].
+///
+/// ## Returns
+/// Zeroed telemetry counters.
+rpc_bus_stats_zero() -> RpcBusStats = RpcBusStats(
+  frames_sent: 0,
+  frames_received: 0,
+  wire_bytes_sent: 0,
+  wire_bytes_received: 0,
+  txns_committed: 0,
+  txns_rolled_back: 0,
+  rejected_frames: 0,
+);
+
+/// Deterministic in-process client/server RPC transport bound to a certified [RpcSplitPlan].
+///
+/// ## Fields
+/// - [plan]: Certified [RpcSplitPlan].
+/// - [client_digest]: Pinned client wire schema digest.
+/// - [server_digest]: Pinned server wire schema digest.
+/// - [granted_server_caps]: Active server capabilities.
+/// - [sanitize_policy]: Active `#untrusted` server sanitization policy.
+/// - [next_client_nonce]: Next monotonic outbound client nonce (`>= 1`).
+/// - [last_server_rx_nonce]: Highest accepted server inbound nonce (`0` initially).
+/// - [last_client_rx_nonce]: Highest accepted client inbound nonce (`0` initially).
+/// - [stats]: Accumulated [RpcBusStats].
+struct RpcLoopbackBus {
+  plan: RpcSplitPlan,
+  client_digest: RpcWireSchemaDigest,
+  server_digest: RpcWireSchemaDigest,
+  granted_server_caps: Set(Utf8String),
+  sanitize_policy: RpcSanitizePolicy,
+  next_client_nonce: int,
+  last_server_rx_nonce: int,
+  last_client_rx_nonce: int,
+  stats: RpcBusStats,
+}
+
+/// Creates an [RpcLoopbackBus] pinning both sides to `plan.wire_schema_digest` and server capabilities.
+///
+/// ## Params
+/// - [plan]: Certified [RpcSplitPlan].
+///
+/// ## Returns
+/// Fresh [RpcLoopbackBus].
+rpc_bus_new(plan: RpcSplitPlan) -> RpcLoopbackBus {
+  caps = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < plan.server_dispatch.server_capabilities.len;
+    s' = s.insert(get_str(plan.server_dispatch.server_capabilities, i, ""));
+  }.s;
+  RpcLoopbackBus(
+    plan:,
+    client_digest: plan.wire_schema_digest,
+    server_digest: plan.wire_schema_digest,
+    granted_server_caps: caps,
+    sanitize_policy: rpc_sanitize_policy_default(),
+    next_client_nonce: 1,
+    last_server_rx_nonce: 0,
+    last_client_rx_nonce: 0,
+    stats: rpc_bus_stats_zero(),
+  )
+}
+
+/// Client stub: checks payload size, advances monotonic nonce, and encodes a signed [RpcWireFrame].
+///
+/// ## Params
+/// - [bus]: Loopback transport state.
+/// - [route_id]: Target route identifier.
+/// - [canonical_payload]: Canonical grammar-encoded request bytes.
+///
+/// ## Returns
+/// `#ok((RpcLoopbackBus, [int]))` or `#err((RpcLoopbackBus, RpcSplitError))`.
+rpc_bus_encode_client_request(bus: RpcLoopbackBus, route_id: Utf8String, canonical_payload: [int]) -> #ok(
+  (RpcLoopbackBus, [int]),
+)
+  | #err((RpcLoopbackBus, RpcSplitError)) = match rpc_plan_lookup_route(bus.plan, route_id) {
+  #none -> #err((bus, #rpcUnknownRoute(route_id))),
+  route -> if canonical_payload.len > route.max_payload_bytes {
+    b1 = bus with { stats = bus.stats with { rejected_frames = bus.stats.rejected_frames + 1 } };
+    msg = "client request payload "
+      ++ int_to_str(canonical_payload.len)
+      ++ " bytes exceeds max_payload_bytes "
+      ++ int_to_str(route.max_payload_bytes);
+    #err((b1, #rpcWireDecode(route.route_id, msg)))
+  } else {
+    nonce = bus.next_client_nonce;
+    frame = RpcWireFrame(
+      kind: #rfRequest,
+      nonce:,
+      schema_digest: bus.client_digest,
+      route_id: route.route_id,
+      payload: canonical_payload,
+    );
+    match encode_wire_frame(frame) {
+      #err(e) -> #err((bus, e)),
+      #ok(wire) -> {
+        next_bus = bus with {
+          next_client_nonce = nonce + 1,
+          stats = bus.stats with {
+            frames_sent = bus.stats.frames_sent + 1,
+            wire_bytes_sent = bus.stats.wire_bytes_sent + wire.len,
+          },
+        };
+        #ok((next_bus, wire))
+      },
+    }
+  },
+};
+
+/// Server boundary admission: verifies frame checksum, `#rfRequest`, schema digest, route, size bound,
+/// monotonic nonce (`#rpcReplayDetected`), server capability (`#rpcCapabilityDenied`), and sanitization.
+///
+/// ## Params
+/// - [bus]: Loopback transport state.
+/// - [wire_bytes]: Raw wire frame bytes.
+/// - [decoded_doc]: Parsed [RpcParsedDoc] for the request payload.
+///
+/// ## Returns
+/// `#ok((RpcLoopbackBus, int, RpcSanitizedRequest))` with nonce, or `#err((RpcLoopbackBus, RpcSplitError))`.
+rpc_bus_accept_server_frame(bus: RpcLoopbackBus, wire_bytes: [int], decoded_doc: RpcParsedDoc) -> #ok(
+  (RpcLoopbackBus, int, RpcSanitizedRequest),
+)
+  | #err((RpcLoopbackBus, RpcSplitError)) {
+  bump_rej = bus with { stats = bus.stats with { rejected_frames = bus.stats.rejected_frames + 1 } };
+  match decode_wire_frame(wire_bytes) {
+    #err(e) -> #err((bump_rej, e)),
+    #ok(frame) -> {
+      is_req = match frame.kind { #rfRequest -> true, _ -> false };
+      if !is_req {
+        #err((bump_rej, #rpcFrameMalformed("server dispatcher expected Request frame")))
+      } else if !rpc_wire_digest_eq(frame.schema_digest, bus.server_digest) {
+        #err((bump_rej, #rpcSchemaMismatch(bus.server_digest, frame.schema_digest)))
+      } else {
+        match rpc_plan_lookup_route(bus.plan, frame.route_id) {
+          #none -> #err((bump_rej, #rpcUnknownRoute(frame.route_id))),
+          route -> if frame.payload.len > route.max_payload_bytes {
+            #err((bump_rej, #rpcWireDecode(route.route_id, "server payload exceeded max_payload_bytes")))
+          } else if frame.nonce <= 0 || frame.nonce <= bus.last_server_rx_nonce {
+            #err((bump_rej, #rpcReplayDetected(bus.last_server_rx_nonce, frame.nonce)))
+          } else if str_is_blank(route.required_server_cap)
+            || !bus.granted_server_caps.contains(route.required_server_cap) {
+            #err(
+              (
+                bump_rej,
+                #rpcCapabilityDenied(
+                  route.route_id,
+                  "missing required server capability `" ++ route.required_server_cap ++ "`",
+                ),
+              ),
+            )
+          } else {
+            match sanitize_inbound_frame(
+              route.route_id,
+              decoded_doc,
+              route.taint_on_server_entry,
+              bus.sanitize_policy,
+            ) {
+              #err(e) -> #err((bump_rej, e)),
+              #ok(sanitized) -> {
+                next_b = bus with { last_server_rx_nonce = frame.nonce };
+                #ok((next_b, frame.nonce, sanitized))
+              },
+            }
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Validates and encodes a server response frame and records commit/rollback stats in [bus].
+///
+/// ## Params
+/// - [bus]: Loopback transport state.
+/// - [route_id]: Target route identifier.
+/// - [nonce]: Echoed request nonce.
+/// - [resp_rule]: Root rule of response document.
+/// - [resp_text]: Serialized response text.
+/// - [should_commit]: `true` to count as committed transaction, `false` for rollback.
+///
+/// ## Returns
+/// `#ok((RpcLoopbackBus, [int]))` or `#err((RpcLoopbackBus, RpcSplitError))`.
+rpc_bus_encode_server_response(
+  bus: RpcLoopbackBus,
+  route_id: Utf8String,
+  nonce: int,
+  resp_rule: Utf8String,
+  resp_text: Utf8String,
+  should_commit: bool,
+) -> #ok((RpcLoopbackBus, [int])) | #err((RpcLoopbackBus, RpcSplitError)) {
+  bump_rb = bus with {
+    stats = bus.stats with {
+      txns_rolled_back = bus.stats.txns_rolled_back + 1,
+      rejected_frames = bus.stats.rejected_frames + 1,
+    },
+  };
+  match rpc_plan_lookup_route(bus.plan, route_id) {
+    #none -> #err((bump_rb, #rpcUnknownRoute(route_id))),
+    route -> if resp_rule != route.response_rule {
+      #err((bump_rb, #rpcWireDecode(route_id, "response root rule `" ++ resp_rule ++ "` mismatches route")))
+    } else {
+      payload = str_to_byte_list(resp_text);
+      if payload.len > route.max_payload_bytes {
+        #err((bump_rb, #rpcWireDecode(route_id, "server response payload exceeded max_payload_bytes")))
+      } else {
+        frame = RpcWireFrame(
+          kind: #rfResponse,
+          nonce:,
+          schema_digest: bus.server_digest,
+          route_id: route.route_id,
+          payload:,
+        );
+        match encode_wire_frame(frame) {
+          #err(e) -> #err((bump_rb, e)),
+          #ok(wire) -> {
+            next_stats = if should_commit {
+              bus.stats with { txns_committed = bus.stats.txns_committed + 1 }
+            } else { bus.stats with { txns_rolled_back = bus.stats.txns_rolled_back + 1 } };
+            #ok((bus with { stats = next_stats }, wire))
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Client stub: verifies response frame integrity, route, schema digest, size bound, and monotonic nonce.
+///
+/// ## Params
+/// - [bus]: Loopback transport state.
+/// - [expected_route_id]: Expected route identifier.
+/// - [wire_bytes]: Raw wire response bytes.
+///
+/// ## Returns
+/// `#ok((RpcLoopbackBus, [int]))` with payload bytes, or `#err((RpcLoopbackBus, RpcSplitError))`.
+rpc_bus_decode_client_response(bus: RpcLoopbackBus, expected_route_id: Utf8String, wire_bytes: [int]) -> #ok(
+  (RpcLoopbackBus, [int]),
+)
+  | #err((RpcLoopbackBus, RpcSplitError)) {
+  bump_rej = bus with { stats = bus.stats with { rejected_frames = bus.stats.rejected_frames + 1 } };
+  match decode_wire_frame(wire_bytes) {
+    #err(e) -> #err((bump_rej, e)),
+    #ok(frame) -> {
+      is_resp = match frame.kind { #rfResponse -> true, _ -> false };
+      if !is_resp || frame.route_id != expected_route_id {
+        msg = "expected Response frame for route `" ++ expected_route_id ++ "`";
+        #err((bump_rej, #rpcFrameMalformed(msg)))
+      } else if !rpc_wire_digest_eq(frame.schema_digest, bus.client_digest) {
+        #err((bump_rej, #rpcSchemaMismatch(bus.client_digest, frame.schema_digest)))
+      } else {
+        match rpc_plan_lookup_route(bus.plan, expected_route_id) {
+          #none -> #err((bump_rej, #rpcUnknownRoute(expected_route_id))),
+          route -> if frame.payload.len > route.max_payload_bytes {
+            #err((bump_rej, #rpcWireDecode(route.route_id, "response payload exceeded max_payload_bytes")))
+          } else if frame.nonce <= 0 || frame.nonce <= bus.last_client_rx_nonce {
+            #err((bump_rej, #rpcReplayDetected(bus.last_client_rx_nonce, frame.nonce)))
+          } else {
+            next_bus = bus with {
+              last_client_rx_nonce = frame.nonce,
+              stats = bus.stats with {
+                frames_received = bus.stats.frames_received + 1,
+                wire_bytes_received = bus.stats.wire_bytes_received + wire_bytes.len,
+              },
+            };
+            #ok((next_bus, frame.payload))
+          },
+        }
+      }
+    },
+  }
+}

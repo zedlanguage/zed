@@ -1,0 +1,118 @@
+//! Cranelift SSA IR builders for dense strided `GEMM`, batched `GEMM`, `GEMV`, `dot`, and `outer`.
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/ir_dense.rs
+
+import codegen.linalg.desc_la.{BatchedMatDesc, DenseMatDesc, VecDesc, scalar_elem_log2_bytes};
+
+import codegen.linalg.swizzle_ir.{
+  emit_affine_2d_offset,
+  emit_typed_load,
+  emit_typed_mul,
+  emit_typed_mul_add,
+  emit_typed_store,
+  emit_typed_zero,
+  init_i64_sig,
+};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val};
+
+/// Emits 1D strided element offset `idx * stride`.
+local emit_1d_offset(f: ClifFunc, idx: Utf8String, stride: int) -> (ClifFunc, Utf8String) {
+  if stride == 1 { (f, idx) } else {
+    (f1, sv) = clif_fresh_val(f);
+    (f2, out) = clif_fresh_val(f1);
+    f3 = clif_emit(f2, "  " ++ sv ++ " = iconst.i64 " ++ int_str(stride));
+    (clif_emit(f3, "  " ++ out ++ " = imul " ++ idx ++ ", " ++ sv), out)
+  }
+}
+
+/// Emits `(a_ptr, b_ptr, c_ptr) -> 0` CLIF SSA IR for dense strided `GEMM`.
+build_gemm_ir(symbol: Utf8String, a: DenseMatDesc, b_d: DenseMatDesc, c: DenseMatDesc) -> ClifFunc {
+  f0 = clif_emit(init_i64_sig(symbol, 3), "block0(v0: i64, v1: i64, v2: i64):");
+  (f1, z) = emit_typed_zero(f0, a.elem);
+  (f2, a_off) = emit_affine_2d_offset(f1, "v0", "v1", a.row_stride, a.col_stride);
+  (f3, b_off) = emit_affine_2d_offset(f2, "v1", "v2", b_d.row_stride, b_d.col_stride);
+  (f4, av) = emit_typed_load(f3, a.elem, "v0", a_off);
+  (f5, bv) = emit_typed_load(f4, a.elem, "v1", b_off);
+  (f6, acc) = emit_typed_mul_add(f5, a.elem, z, av, bv);
+  (f7, c_off) = emit_affine_2d_offset(f6, "v0", "v2", c.row_stride, c.col_stride);
+  f8 = emit_typed_store(f7, a.elem, "v2", c_off, acc);
+  (f9, ret0) = clif_fresh_val(f8);
+  f10 = clif_emit(f9, "  " ++ ret0 ++ " = iconst.i64 0");
+  clif_emit(f10, "  return " ++ ret0)
+}
+
+/// Emits `(a_ptr, b_ptr, c_ptr) -> 0` CLIF SSA IR for batched 3D `GEMM`.
+build_batched_gemm_ir(
+  symbol: Utf8String,
+  a: BatchedMatDesc,
+  b_d: BatchedMatDesc,
+  c: BatchedMatDesc,
+) -> ClifFunc {
+  f0 = clif_emit(init_i64_sig(symbol, 3), "block0(v0: i64, v1: i64, v2: i64):");
+  (f1, bh) = clif_fresh_blk(f0);
+  (f2, bt) = clif_fresh_val(f1);
+  sh = int_str(scalar_elem_log2_bytes(a.mat.elem));
+  f3 = clif_emit(f2, "  ; batch=" ++ int_str(a.batch) ++ " shift=" ++ sh);
+  f4 = clif_emit(f3, "  jump " ++ bh ++ "(v0)");
+  f5 = clif_emit(f4, bh ++ "(" ++ bt ++ ": i64):");
+  (f6, z) = emit_typed_zero(f5, a.mat.elem);
+  (f7, a_off) = emit_affine_2d_offset(f6, bt, bt, a.mat.row_stride, a.mat.col_stride);
+  (f8, b_off) = emit_affine_2d_offset(f7, bt, bt, b_d.mat.row_stride, b_d.mat.col_stride);
+  (f9, av) = emit_typed_load(f8, a.mat.elem, "v0", a_off);
+  (f10, bv) = emit_typed_load(f9, a.mat.elem, "v1", b_off);
+  (f11, acc) = emit_typed_mul_add(f10, a.mat.elem, z, av, bv);
+  (f12, c_off) = emit_affine_2d_offset(f11, bt, bt, c.mat.row_stride, c.mat.col_stride);
+  f13 = emit_typed_store(f12, a.mat.elem, "v2", c_off, acc);
+  (f14, ret0) = clif_fresh_val(f13);
+  f15 = clif_emit(f14, "  " ++ ret0 ++ " = iconst.i64 0");
+  clif_emit(f15, "  return " ++ ret0)
+}
+
+/// Emits `(a_ptr, x_ptr, y_ptr) -> 0` CLIF SSA IR for dense strided `GEMV`.
+build_gemv_ir(symbol: Utf8String, a: DenseMatDesc, x: VecDesc, y: VecDesc) -> ClifFunc {
+  f0 = clif_emit(init_i64_sig(symbol, 3), "block0(v0: i64, v1: i64, v2: i64):");
+  (f1, z) = emit_typed_zero(f0, a.elem);
+  (f2, a_off) = emit_affine_2d_offset(f1, "v0", "v1", a.row_stride, a.col_stride);
+  (f3, x_off) = emit_1d_offset(f2, "v1", x.stride);
+  (f4, av) = emit_typed_load(f3, a.elem, "v0", a_off);
+  (f5, xv) = emit_typed_load(f4, a.elem, "v1", x_off);
+  (f6, acc) = emit_typed_mul_add(f5, a.elem, z, av, xv);
+  (f7, y_off) = emit_1d_offset(f6, "v0", y.stride);
+  f8 = emit_typed_store(f7, a.elem, "v2", y_off, acc);
+  (f9, ret0) = clif_fresh_val(f8);
+  f10 = clif_emit(f9, "  " ++ ret0 ++ " = iconst.i64 0");
+  clif_emit(f10, "  return " ++ ret0)
+}
+
+/// Emits `(u_ptr, v_ptr, out_ptr) -> 0` CLIF SSA IR for strided inner product `dot(u, v)`.
+build_dot_ir(symbol: Utf8String, u: VecDesc, v: VecDesc) -> ClifFunc {
+  f0 = clif_emit(init_i64_sig(symbol, 3), "block0(v0: i64, v1: i64, v2: i64):");
+  (f1, z) = emit_typed_zero(f0, u.elem);
+  (f2, u_off) = emit_1d_offset(f1, "v0", u.stride);
+  (f3, v_off) = emit_1d_offset(f2, "v1", v.stride);
+  (f4, uv) = emit_typed_load(f3, u.elem, "v0", u_off);
+  (f5, vv) = emit_typed_load(f4, u.elem, "v1", v_off);
+  (f6, acc) = emit_typed_mul_add(f5, u.elem, z, uv, vv);
+  (f7, z_idx) = clif_fresh_val(f6);
+  f8 = clif_emit(f7, "  " ++ z_idx ++ " = iconst.i64 0");
+  f9 = emit_typed_store(f8, u.elem, "v2", z_idx, acc);
+  clif_emit(f9, "  return " ++ z_idx)
+}
+
+/// Emits `(u_ptr, v_ptr, out_ptr) -> 0` CLIF SSA IR for strided outer product.
+build_outer_ir(symbol: Utf8String, u: VecDesc, v: VecDesc, out: DenseMatDesc) -> ClifFunc {
+  f0 = clif_emit(init_i64_sig(symbol, 3), "block0(v0: i64, v1: i64, v2: i64):");
+  (f1, u_off) = emit_1d_offset(f0, "v0", u.stride);
+  (f2, v_off) = emit_1d_offset(f1, "v1", v.stride);
+  (f3, uv) = emit_typed_load(f2, u.elem, "v0", u_off);
+  (f4, vv) = emit_typed_load(f3, u.elem, "v1", v_off);
+  (f5, prod) = emit_typed_mul(f4, u.elem, uv, vv);
+  (f6, o_off) = emit_affine_2d_offset(f5, "v0", "v1", out.row_stride, out.col_stride);
+  f7 = emit_typed_store(f6, u.elem, "v2", o_off, prod);
+  (f8, ret0) = clif_fresh_val(f7);
+  f9 = clif_emit(f8, "  " ++ ret0 ++ " = iconst.i64 0");
+  clif_emit(f9, "  return " ++ ret0)
+}

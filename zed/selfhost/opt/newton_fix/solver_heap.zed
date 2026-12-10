@@ -1,0 +1,162 @@
+//! Indexed $O(\log V)$ binary decrease-key min-heap for Knuth-Dijkstra best-first propagation over
+//! selective-superior idempotent semirings.
+//!
+//! Mirrors: crates/zed-opt/src/newton_fix/solver.rs (`IndexedMinHeap`, `R7-02a/cost-extract`,
+//! `[KnuthDijkstra]`) in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Every variable `0..<n` appears in `heap` at most once (`O(V)` queue space, zero stale duplicate
+//!   entries), with `pos[var] == -1` iff absent.
+//! - Priority ties break deterministically on smaller variable index (`a < b`).
+//! - Every array update uses `set_int` to maintain Perceus `RC=1` in-place writes.
+
+import opt.newton_fix.semiring.{SemiVal, SemiringKind};
+
+import opt.newton_fix.semiring_ops.{get_semi, semi_cmp_better, semi_zero};
+
+import ds.id.{fill_ints, set_int};
+
+import zir.arr.{get_int};
+
+/// Indexed binary min-heap supporting $O(\log V)$ push and decrease-key with zero stale entries.
+///
+/// ## Fields
+/// - [heap]: Packed binary heap storing variable indices.
+/// - [pos]: Inverse index mapping each variable `0..<n` to its heap slot, or `-1` if absent.
+struct IndexedMinHeap { heap: [int], pos: [int] }
+
+/// Output of popping the highest-priority variable from an [IndexedMinHeap].
+///
+/// ## Fields
+/// - [heap]: Updated [IndexedMinHeap] after extraction and sift-down.
+/// - [has_val]: `true` when an element was popped, `false` when the heap was empty.
+/// - [val]: Extracted variable index (`-1` when `has_val == false`).
+struct HeapPopOut { heap: IndexedMinHeap, has_val: bool, val: int }
+
+/// Creates an empty [IndexedMinHeap] sized for [n] variables (`pos` initialized to `-1`).
+///
+/// ## Params
+/// - [n]: Total variable count.
+///
+/// ## Returns
+/// Empty [IndexedMinHeap].
+heap_new(n: int) -> IndexedMinHeap = IndexedMinHeap(heap: [], pos: fill_ints(n, -1));
+
+/// Returns `true` iff [a] is strictly better (`#ordLt`) than [b] under selective-superior order.
+///
+/// ## Params
+/// - [a]: Candidate value.
+/// - [b]: Current best value.
+///
+/// ## Returns
+/// `true` iff `semi_cmp_better(a, b)` is `#ordLt`.
+is_strictly_better(a: SemiVal, b: SemiVal) -> bool = match semi_cmp_better(a, b) {
+  #ordLt -> true,
+  _ -> false,
+};
+
+/// Compares heap priority of variables [a] and [b], breaking ties on smaller index `a < b`.
+///
+/// ## Params
+/// - [best]: Current best values vector.
+/// - [kind]: Governing selective-superior `SemiringKind`.
+/// - [a]: Left variable index.
+/// - [b]: Right variable index.
+///
+/// ## Returns
+/// `true` iff variable [a] precedes variable [b] in min-heap order.
+heap_is_better(best: [SemiVal], kind: SemiringKind, a: int, b: int) -> bool {
+  z = semi_zero(kind);
+  match semi_cmp_better(get_semi(best, a, z), get_semi(best, b, z)) {
+    #ordLt -> true,
+    #ordGt -> false,
+    #ordEq -> a < b,
+  }
+}
+
+/// Inserts [var] into [h] or sifts it upward after its priority in [best] improved.
+///
+/// ## Params
+/// - [h]: Current [IndexedMinHeap].
+/// - [var]: Variable index to push or decrease-key.
+/// - [best]: Current best assignment vector.
+/// - [kind]: Governing selective-superior `SemiringKind`.
+///
+/// ## Returns
+/// Updated [IndexedMinHeap] preserving heap order and `pos` inverse map.
+heap_push_or_decrease(h: IndexedMinHeap, var: int, best: [SemiVal], kind: SemiringKind) -> IndexedMinHeap {
+  idx0 = get_int(h.pos, var, -1);
+  // Append if absent; otherwise begin sift-up from the existing heap slot.
+  (idx1, hp1, pos1) = if idx0 < 0 {
+    n_idx = h.heap.len;
+    (n_idx, h.heap.push(var), set_int(h.pos, var, n_idx))
+  } else { (idx0, h.heap, h.pos) };
+  sift = loop {
+    initial .idx = idx1;
+    initial .hp = hp1;
+    initial .ps = pos1;
+    initial done = false;
+    while idx > 0 && !done;
+    parent = (idx - 1) div 2;
+    p_var = get_int(hp, parent, 0);
+    if heap_is_better(best, kind, var, p_var) {
+      hp' = set_int(hp, idx, p_var);
+      ps' = set_int(ps, p_var, idx);
+      idx' = parent;
+    } else {
+      done' = true;
+    };
+  };
+  IndexedMinHeap(heap: set_int(sift.hp, sift.idx, var), pos: set_int(sift.ps, var, sift.idx))
+}
+
+/// Extracts the highest-priority variable from [h] and restores min-heap invariants.
+///
+/// ## Params
+/// - [h]: Current [IndexedMinHeap].
+/// - [best]: Current best assignment vector.
+/// - [kind]: Governing selective-superior `SemiringKind`.
+///
+/// ## Returns
+/// [HeapPopOut] with the updated heap and extracted variable (if non-empty).
+heap_pop(h: IndexedMinHeap, best: [SemiVal], kind: SemiringKind) -> HeapPopOut = match h.heap.pop() {
+  #empty -> HeapPopOut(heap: h, has_val: false, val: -1),
+  (rest, last) -> if rest.len == 0 {
+    HeapPopOut(heap: IndexedMinHeap(heap: rest, pos: set_int(h.pos, last, -1)), has_val: true, val: last)
+  } else {
+    top = get_int(rest, 0, 0);
+    pos1 = set_int(h.pos, top, -1);
+    len = rest.len;
+    // Sift the former back element down from the root to its proper heap position.
+    sift = loop {
+      initial .idx = 0;
+      initial .hp = rest;
+      initial .ps = pos1;
+      initial done = false;
+      while !done;
+      left = idx * 2 + 1;
+      if left >= len {
+        done' = true;
+      } else {
+        right = left + 1;
+        l_var = get_int(hp, left, 0);
+        child = if right < len && heap_is_better(best, kind, get_int(hp, right, 0), l_var) { right } else {
+          left
+        };
+        c_var = get_int(hp, child, 0);
+        if heap_is_better(best, kind, c_var, last) {
+          hp' = set_int(hp, idx, c_var);
+          ps' = set_int(ps, c_var, idx);
+          idx' = child;
+        } else {
+          done' = true;
+        };
+      };
+    };
+    HeapPopOut(
+      heap: IndexedMinHeap(heap: set_int(sift.hp, sift.idx, last), pos: set_int(sift.ps, last, sift.idx)),
+      has_val: true,
+      val: top,
+    )
+  },
+};

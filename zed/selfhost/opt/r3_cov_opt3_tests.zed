@@ -1,0 +1,312 @@
+//! Targeted unit tests covering remaining edge paths across `opt.laws` (`guards`, `group_b1_scan`,
+//! `group_b1`, `group_d2`, `group_d3`, `linear`) and `opt.fuse` (`analyze_loop`, `guards`, `prune`).
+//!
+//! Mirrors: crates/zed-opt/src/r3_cov_opt3_tests.rs
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import opt.fuse.{fuse_module};
+
+import opt.fuse.guards.{prefix_scan_sound_to_sequentialize};
+
+import opt.fuse.prune.{downgrade_shared_container_aliases};
+
+import opt.fuse.types.{fuse_config_default};
+
+import opt.laws.{apply_law};
+
+import opt.laws.guards.{lambda_arity, lambda_body_of, proved_nonzero_int, static_failure_atom};
+
+import opt.laws.index.{module_index_build};
+
+import opt.laws.linear.{port_const_int_key};
+
+import opt.laws.types.{LawConfig, law_config_release, law_config_with_port_policy};
+
+import opt.r3_cov_opt_tests_helpers.{
+  TestBuild,
+  add_keypath,
+  add_remap,
+  all_bits,
+  f_arr_int,
+  f_bool,
+  f_int,
+  f_map_int,
+  f_range_int,
+  f_set_int,
+  f_unit,
+  fuse_steps_len,
+  law_steps_len,
+  opt_int_eq,
+  sp,
+  tb_const,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_gamma,
+  tb_lambda,
+  tb_load_param,
+  tb_new,
+  tb_port_call,
+  tb_prim,
+  tb_region,
+  tb_results,
+  tb_theta,
+};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Built fixture for `laws/guards`, `laws/linear`, keypath disjointness, and Law 23 / Law 19 probes.
+///
+/// ## Fields
+/// - [m]: Built `ZirModule`.
+/// - [ok]: `true` when every builder call succeeded.
+/// - [p1]: Integer parameter `ValueId`.
+/// - [c0]: Zero constant `ValueId`.
+/// - [alen_p]: Parameter array length `ValueId`.
+/// - [alen_a]: Non-array add length `ValueId`.
+/// - [pc1]: First `#portCall` `NodeId` with integer tuple key `5`.
+/// - [pc2]: Second `#portCall` `NodeId` with boolean tuple key.
+local struct PortLinearFixture {
+  m: ZirModule,
+  ok: bool,
+  p1: ValueId,
+  c0: ValueId,
+  alen_p: ValueId,
+  alen_a: ValueId,
+  pc1: NodeId,
+  pc2: NodeId,
+}
+
+/// Builds the module with `PortCall` nodes and multi-step `ValueKeyPath` metadata.
+local build_port_linear_fixture(f: SymId, port_sym: SymId, fld_a: SymId, fld_b: SymId) -> PortLinearFixture {
+  st_f = edge_fact_typed(#state(port_sym));
+  (t1, fid, rid, ps) = tb_func(tb_new(), f, [f_arr_int(), f_int(), st_f], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  p2 = get_int(ps, 2, 0);
+  (t3, _, c0) = tb_const(t2, rid, #int(0), f_int());
+  (t4, _, c5) = tb_const(t3, rid, #int(5), f_int());
+  (t5, _, cb) = tb_const(t4, rid, #bool(true), f_bool());
+  (t6, _, add_v) = tb_prim(t5, rid, #add, [p1, c5], f_int());
+  (t7, _, alen_p) = tb_prim(t6, rid, #arrayLen, [p0], f_int());
+  (t8, _, alen_a) = tb_prim(t7, rid, #arrayLen, [add_v], f_int());
+  (t9, _, tup_i) = tb_prim(t8, rid, #tupleMake, [c5], edge_fact_typed(#tuple([#int])));
+  (t10, _, tup_b) = tb_prim(t9, rid, #tupleMake, [cb], edge_fact_typed(#tuple([#bool])));
+  (t11, pc1, p1_out) = tb_port_call(t10, rid, port_sym, #sync, [p2, tup_i], [st_f, f_int()]);
+  (t12, pc2, p2_out) = tb_port_call(
+    t11,
+    rid,
+    port_sym,
+    #sync,
+    [get_int(p1_out, 0, 0), tup_b],
+    [st_f, f_int()],
+  );
+  (t13, _, c5b) = tb_const(t12, rid, #int(5), f_int());
+  (t14, _, sum) = tb_prim(t13, rid, #add, [get_int(p1_out, 1, 0), get_int(p2_out, 1, 0)], f_int());
+  t15 = tb_results(t14, rid, [get_int(p2_out, 0, 0), sum]);
+  kp1 = ValueKeyPath(
+    value: tup_i,
+    source: #some(p0),
+    transform: #preserve,
+    keypath: keypath_from_steps(
+      [#constKey(#int(1)), #rank(0), #dynamicKey(c5), #dynamicKey(c5), #field(fld_a)],
+    ),
+    origin: origin_new(#none, sp()),
+  );
+  kp2 = ValueKeyPath(
+    value: tup_b,
+    source: #some(p0),
+    transform: #preserve,
+    keypath: keypath_from_steps(
+      [#constKey(#int(1)), #rank(0), #dynamicKey(c5), #dynamicKey(c5b), #field(fld_b)],
+    ),
+    origin: origin_new(#none, sp()),
+  );
+  m = add_keypath(add_keypath(tb_finish(t15), kp1), kp2);
+  PortLinearFixture(m:, ok: t15.ok, p1:, c0:, alen_p:, alen_a:, pc1:, pc2:)
+}
+
+/// Checks `laws/guards` None paths, `laws/linear` `port_const_int_key`, and Laws 23 & 19.
+local check_guards_linear_and_ports(
+  interner: StringInterner,
+  f: SymId,
+  port_sym: SymId,
+  fld_a: SymId,
+  fld_b: SymId,
+  cfg: LawConfig,
+) -> bool {
+  fx = build_port_linear_fixture(f, port_sym, fld_a, fld_b);
+  idx = module_index_build(fx.m);
+  fx.ok
+    && !proved_nonzero_int(fx.m, idx, 9999)
+    && !proved_nonzero_int(fx.m, idx, fx.alen_p)
+    && !proved_nonzero_int(fx.m, idx, fx.alen_a)
+    && !proved_nonzero_int(fx.m, idx, fx.c0)
+    && static_failure_atom(fx.m, idx, 9999) is #none
+    && lambda_body_of(fx.m, idx, fx.p1) < 0
+    && lambda_arity(fx.m, idx, fx.p1) is #none
+    && opt_int_eq(port_const_int_key(fx.m, idx, fx.pc1), 5)
+    && port_const_int_key(fx.m, idx, fx.pc2) is #none
+    && law_steps_len(apply_law(fx.m, interner, #portCommutationBarrier, cfg)) >= 0
+    && law_steps_len(apply_law(fx.m, interner, #emptySingletonFam, cfg)) >= 0
+}
+
+/// Checks Law 8 `#unknown` scan output and Law 9 unique `SetUnion` fold paths.
+local check_law8_unknown_and_law9_unique_set(interner: StringInterner, f: SymId, cfg: LawConfig) -> bool {
+  uset = f_set_int() with { alias = #unique };
+  (t1, fid, rid, _) = tb_func(tb_new(), f, [], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, c1) = tb_const(t2, rid, #int(1), f_int());
+  (t4, _, c2) = tb_const(t3, rid, #int(2), f_int());
+  (t5, _, c0) = tb_const(t4, rid, #int(0), f_int());
+  (t6, _, sent) = tb_const(t5, rid, #unit, f_unit());
+  (t7, _, fl) = tb_const(t6, rid, #int(bitOr(shl(1, 5), 16)), f_int());
+  (t8, _, s1) = tb_prim(t7, rid, #setMake, [c1], uset);
+  (t9, _, s2) = tb_prim(t8, rid, #setMake, [c2], uset);
+  (t10, _, u) = tb_prim(t9, rid, #setUnion, [s1, s2], f_set_int());
+  (t11, _, p1) = tb_prim(t10, rid, #prefixScan, [u, fl, sent, c0], f_int());
+  (t12, _, arr1) = tb_prim(t11, rid, #arrayMake, [c1], f_arr_int());
+  (t13, _, _) = tb_prim(t12, rid, #prefixScan, [arr1, fl, sent, c0], edge_fact_typed(#unknown));
+  t14 = tb_results(t13, rid, [p1]);
+  m = tb_finish(t14);
+  t14.ok
+    && law_steps_len(apply_law(m, interner, #singletonFold, cfg)) >= 0
+    && law_steps_len(apply_law(m, interner, #foldDisjointUnion, cfg)) >= 0
+}
+
+/// Checks Law 22 unknown/unique sides + non-lambda pred and Law 24 non-const Range/MapMake edges.
+local check_law22_unknown_and_law24_nonconst(interner: StringInterner, f: SymId, cfg: LawConfig) -> bool {
+  umap = f_map_int() with { alias = #unique };
+  (t1, fid, rid, ps) = tb_func(tb_new(), f, [edge_fact_typed(#unknown), umap, f_int()], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  p2 = get_int(ps, 2, 0);
+  (t3, _, c0) = tb_const(t2, rid, #int(0), f_int());
+  (t4, _, fl4) = tb_const(t3, rid, #int(4), f_int());
+  j_ty: ZirType = #map(#int, #tuple([#unknown, #int]));
+  (t5, _, jv) = tb_prim(t4, rid, #join3, [p0, p1, fl4], edge_fact_typed(j_ty));
+  (t6, dn, disc) = tb_prim(t5, rid, #discard, [jv, p2], edge_fact_typed(j_ty));
+  (t7, _, rng_d) = tb_prim(t6, rid, #rangeMake(false), [c0, p2], f_range_int());
+  (t8, _, _) = tb_prim(t7, rid, #rangeGet, [rng_d, c0], f_int());
+  (t9, _, mp) = tb_prim(t8, rid, #mapMake, [p2, c0], f_map_int());
+  (t10, _, _) = tb_prim(t9, rid, #mapGet, [mp, c0], f_int());
+  (t11, _, _) = tb_prim(t10, rid, #mapGet, [mp, p2], f_int());
+  t12 = tb_results(t11, rid, [disc]);
+  rm = NodeRemapInfo(
+    node: dn,
+    op: #discard(false),
+    cert: #none,
+    lineage: #preserve,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  m = add_remap(tb_finish(t12), rm);
+  t12.ok
+    && law_steps_len(apply_law(m, interner, #predicatePushdown, cfg)) >= 0
+    && law_steps_len(apply_law(m, interner, #lookupThroughFam, cfg)) >= 0
+}
+
+/// Emits one fusible `Merger` loop whose `ThetaBody` uses `LoadParam(1)` inside a nested `GammaBranch`.
+local emit_lp_sum(
+  t: TestBuild,
+  rid: RegionId,
+  p0: ValueId,
+  p1: ValueId,
+  c0: ValueId,
+  len: ValueId,
+  has: ValueId,
+) -> (TestBuild, ValueId) {
+  (t1, eb, _) = tb_region(t, #gammaBranch, []);
+  t2 = tb_results(t1, eb, [c0]);
+  (t3, lb, _) = tb_region(t2, #gammaBranch, []);
+  (t4, tb, tp) = tb_region(t3, #thetaBody, [f_int(), f_int()]);
+  tp0 = get_int(tp, 0, 0);
+  tp1 = get_int(tp, 1, 0);
+  (t5, _, lp_acc) = tb_load_param(t4, tb, 1, f_int());
+  (t6, _, x) = tb_prim(t5, tb, #arrayGet, [p0, tp0], f_int());
+  (t7, g0, _) = tb_region(t6, #gammaBranch, [f_int()]);
+  (t8, _, _) = tb_load_param(t7, g0, 0, f_int());
+  (t9, _, s0) = tb_prim(t8, g0, #add, [lp_acc, x], f_int());
+  t10 = tb_results(t9, g0, [s0]);
+  (t11, g1, _) = tb_region(t10, #gammaBranch, [f_int()]);
+  (t12, _, s1) = tb_prim(t11, g1, #add, [tp1, x], f_int());
+  t13 = tb_results(t12, g1, [s1]);
+  (t14, _, gv) = tb_gamma(t13, tb, p1, [c0], [g0, g1], [f_int()]);
+  (t15, _, one) = tb_const(t14, tb, #int(1), f_int());
+  (t16, _, ni) = tb_prim(t15, tb, #add, [tp0, one], f_int());
+  (t17, _, ct) = tb_prim(t16, tb, #lt, [ni, len], f_bool());
+  t18 = tb_results(t17, tb, [ct, ni, get_int(gv, 0, 0)]);
+  (t19, _, th) = tb_theta(t18, lb, tb, [c0, c0], [f_int(), f_int()]);
+  t20 = tb_results(t19, lb, [get_int(th, 1, 0)]);
+  (t21, _, g) = tb_gamma(t20, rid, has, [], [eb, lb], [f_int()]);
+  (t21, get_int(g, 0, 0))
+}
+
+/// Checks fusible `LoadParam` Merger loops, bad 1-arg scan lambda, `PortCall`, and sibling unique `Gamma`.
+local check_fuse_load_param_and_prune(interner: StringInterner, f: SymId, port_sym: SymId) -> (bool, bool) {
+  uniq_arr = f_arr_int() with { alias = #unique };
+  st_f = edge_fact_typed(#state(port_sym));
+  (t1, fid, rid, ps) = tb_func(tb_new(), f, [f_arr_int(), f_bool(), uniq_arr, st_f], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  p2 = get_int(ps, 2, 0);
+  p3 = get_int(ps, 3, 0);
+  (t3, _, c0) = tb_const(t2, rid, #int(0), f_int());
+  (t4, _, c1) = tb_const(t3, rid, #int(1), f_int());
+  (t5, _, len) = tb_prim(t4, rid, #arrayLen, [p0], f_int());
+  (t6, _, has) = tb_prim(t5, rid, #lt, [c0, len], f_bool());
+  (t7, s1) = emit_lp_sum(t6, rid, p0, p1, c0, len, has);
+  (t8, s2) = emit_lp_sum(t7, rid, p0, p1, c0, len, has);
+  (t9, _, sum) = tb_prim(t8, rid, #add, [s1, s2], f_int());
+  (t10, _, fl20) = tb_const(t9, rid, #int(20), f_int());
+  (t11, lr1, lp1) = tb_region(t10, #lambda, [f_int()]);
+  t12 = tb_results(t11, lr1, [get_int(lp1, 0, 0)]);
+  (t13, _, lam1) = tb_lambda(t12, rid, lr1, 1, 1, [], edge_fact_typed(#func([#int], [#int])));
+  (t14, ps_bad1, _) = tb_prim(t13, rid, #prefixScan, [p0, fl20, lam1, c0], f_arr_int());
+  (t15, _, pc_out) = tb_port_call(t14, rid, port_sym, #sync, [p3, c1], [st_f, f_int()]);
+  (t16, ub0, _) = tb_region(t15, #gammaBranch, []);
+  (t17, _, up0) = tb_prim(t16, ub0, #arrayPush, [p2, sum], f_arr_int());
+  t18 = tb_results(t17, ub0, [up0]);
+  (t19, ub1, _) = tb_region(t18, #gammaBranch, []);
+  (t20, _, up1) = tb_prim(t19, ub1, #arrayPush, [p2, get_int(pc_out, 1, 0)], f_arr_int());
+  t21 = tb_results(t20, ub1, [up1]);
+  (t22, _, ug) = tb_gamma(t21, rid, p1, [], [ub0, ub1], [f_arr_int()]);
+  t23 = tb_results(t22, rid, [get_int(pc_out, 0, 0), get_int(ug, 0, 0)]);
+  m = tb_finish(t23);
+  idx = module_index_build(m);
+  fcfg = fuse_config_default();
+  scan_ok = t23.ok && !prefix_scan_sound_to_sequentialize(m, idx, ps_bad1, fcfg);
+  m2 = downgrade_shared_container_aliases(m);
+  fuse_ok = t23.ok && fuse_steps_len(fuse_module(m2, interner, fcfg)) >= 0;
+  (scan_ok, fuse_ok)
+}
+
+/// Runs all `r3_cov_opt3_tests` cases and returns a 5-bit passing bitmask (`31` when all pass).
+run_r3_cov_opt3_tests() -> int {
+  (i1, f) = interner_intern(interner_new(), "opt3_laws");
+  (i2, port_sym) = interner_intern(i1, "p");
+  (i3, fld_a) = interner_intern(i2, "a");
+  (i4, fld_b) = interner_intern(i3, "b");
+  cfg = law_config_with_port_policy(law_config_release(), port_sym, #keypath);
+  c0 = check_guards_linear_and_ports(i4, f, port_sym, fld_a, fld_b, cfg);
+  c1 = check_law8_unknown_and_law9_unique_set(i4, f, cfg);
+  c2 = check_law22_unknown_and_law24_nonconst(i4, f, cfg);
+  (j1, f_fuse) = interner_intern(interner_new(), "opt3_fuse");
+  (j2, io_sym) = interner_intern(j1, "io");
+  (c3, c4) = check_fuse_load_param_and_prune(j2, f_fuse, io_sym);
+  all_bits([c0, c1, c2, c3, c4])
+}

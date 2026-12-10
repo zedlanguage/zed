@@ -1,0 +1,235 @@
+//! Arrangement and join evaluation kernels for the stream plan executor.
+//!
+//! Mirrors: crates/zed-opt/src/stream_fuse_eval_ops.rs (`eval_arrangement` and `eval_join_stage`) 1-to-1 in
+//! pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - The right join input is indexed by key once per wave, in $O(|right|)$ time.
+//! - Join output rows keep the left key; values add and weights multiply, both with overflow checks.
+//! - A semijoin keeps a left row when at least one right row with the same key has positive weight.
+
+import opt.stream_fuse_eval_ops.{expect_batch, failure_tag_of};
+
+import opt.stream_fuse_eval_types.{
+  StreamEvalError,
+  StreamEvalOutcome,
+  StreamRow,
+  canonicalize_rows,
+  checked_add_i64,
+  checked_mul_i64,
+  empty_stream_row,
+  rem_euclid_i64,
+};
+
+import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect};
+
+/// Evaluates an indexed `Arrangement` projection using [extractor] over [rows].
+///
+/// ## Params
+/// - [rows]: Canonical upstream batch.
+/// - [extractor]: Arrangement `KeyExtractorOp`.
+/// - [effect]: Stage `StreamEffect`.
+///
+/// ## Returns
+/// Canonicalized re-keyed `StreamEvalOutcome`.
+eval_arrangement(rows: [StreamRow], extractor: KeyExtractorOp, effect: StreamEffect) -> StreamEvalOutcome {
+  def_r = empty_stream_row();
+  tag = failure_tag_of(effect);
+  res = loop i {
+    initial .out: [StreamRow] = [];
+    initial .failed = false;
+    while i < rows.len && !failed;
+    row = rows[i] else #outOfBounds -> def_r;
+    nk: int | #overflow = match extractor {
+      #identityKey -> row.key,
+      #customKey(_) -> row.key,
+      #valueAsKey -> row.val,
+      #modBucket(modulus) -> rem_euclid_i64(row.key, modulus),
+      #affineKey(slope, offset) -> match checked_mul_i64(row.key, slope) {
+        #overflow -> #overflow,
+        p -> checked_add_i64(p, offset),
+      },
+    };
+    match nk {
+      #overflow -> {
+        failed' = true;
+      },
+      new_key -> {
+        out' = out.push(StreamRow(key: new_key, val: row.val, weight: row.weight));
+      },
+    };
+  };
+  if res.failed { #failureAtom(tag) } else {
+    match canonicalize_rows(res.out, tag) {
+      #okBatch(canon) -> #value(#batch(canon)),
+      #failAtom(a) -> #failureAtom(a),
+    }
+  }
+}
+
+/// Right join input grouped by key.
+///
+/// ## Fields
+/// - [km]: Map from key to bucket index in [bkts].
+/// - [bkts]: Rows of each key, in input order.
+struct JoinIndex { km: Map(int, int), bkts: [[StreamRow]] }
+
+/// Groups the right join input [right] by key.
+///
+/// ## Params
+/// - [right]: Canonical right batch.
+///
+/// ## Returns
+/// [JoinIndex] over [right].
+local index_join_right(right: [StreamRow]) -> JoinIndex {
+  def_r = empty_stream_row();
+  empty_rows: [StreamRow] = [];
+  empty_bkts: [[StreamRow]] = [];
+  // One pass: a new key opens a bucket, a seen key appends to its bucket.
+  idx = loop i {
+    initial .km: Map(int, int) = Map();
+    initial .bkts = empty_bkts;
+    while i < right.len;
+    r = right[i] else #outOfBounds -> def_r;
+    hit = km[r.key] else #notFound -> -1;
+    if hit < 0 {
+      slot = bkts.len;
+      km' = km.set(r.key, slot);
+      bkts' = bkts.push([r]);
+    } else {
+      cur = bkts[hit] else #outOfBounds -> empty_rows;
+      bkts' = bkts.set(hit, cur.push(r)) else #outOfBounds -> empty_bkts;
+    };
+  };
+  JoinIndex(km: idx.km, bkts: idx.bkts)
+}
+
+/// Reports whether any row of [ms] has positive weight.
+///
+/// ## Params
+/// - [ms]: Right rows sharing one key.
+///
+/// ## Returns
+/// `true` when a positive-weight row exists.
+local any_positive_weight(ms: [StreamRow]) -> bool {
+  def_r = empty_stream_row();
+  loop j {
+    initial .hp = false;
+    while j < ms.len && !hp;
+    if (ms[j] else #outOfBounds -> def_r).weight > 0 {
+      hp' = true;
+    };
+  }.hp
+}
+
+/// Appends the join of left row [l] with every right row of [ms] to [out].
+///
+/// ## Params
+/// - [out]: Join rows produced so far.
+/// - [l]: Left row.
+/// - [ms]: Right rows with the same key as [l].
+///
+/// ## Returns
+/// The extended row list, or `#joinOverflow` when a weight product or value sum overflows.
+local join_row_matches(out: [StreamRow], l: StreamRow, ms: [StreamRow]) -> [StreamRow] | #joinOverflow {
+  def_r = empty_stream_row();
+  step = loop j {
+    initial .acc = out;
+    initial .o_err = false;
+    while j < ms.len && !o_err;
+    rr = ms[j] else #outOfBounds -> def_r;
+    match checked_mul_i64(l.weight, rr.weight) {
+      #overflow -> {
+        o_err' = true;
+      },
+      w -> match checked_add_i64(l.val, rr.val) {
+        #overflow -> {
+          o_err' = true;
+        },
+        v -> {
+          acc' = acc.push(StreamRow(key: l.key, val: v, weight: w));
+        },
+      },
+    };
+  };
+  if step.o_err then #joinOverflow else step.acc
+}
+
+/// Probes [idx] with every left row and collects the join or semijoin output.
+///
+/// ## Params
+/// - [left]: Canonical left batch.
+/// - [idx]: Indexed right batch.
+/// - [is_semijoin]: `true` for a semijoin.
+///
+/// ## Returns
+/// Unsorted output rows, or `#joinOverflow`.
+local probe_join(left: [StreamRow], idx: JoinIndex, is_semijoin: bool) -> [StreamRow] | #joinOverflow {
+  def_r = empty_stream_row();
+  empty_rows: [StreamRow] = [];
+  joined = loop i {
+    initial .out: [StreamRow] = [];
+    initial .ovf = false;
+    while i < left.len && !ovf;
+    l = left[i] else #outOfBounds -> def_r;
+    hit = idx.km[l.key] else #notFound -> -1;
+    // A left row whose key is absent on the right contributes nothing.
+    if hit >= 0 {
+      ms = idx.bkts[hit] else #outOfBounds -> empty_rows;
+      if is_semijoin {
+        if any_positive_weight(ms) {
+          out' = out.push(l);
+        };
+      } else {
+        match join_row_matches(out, l, ms) {
+          #joinOverflow -> {
+            ovf' = true;
+          },
+          rows -> {
+            out' = rows;
+          },
+        };
+      };
+    };
+  };
+  if joined.ovf then #joinOverflow else joined.out
+}
+
+/// Evaluates a `StreamJoin` or `StreamSemijoin` stage over wave [values].
+///
+/// ## Params
+/// - [values]: Evaluated outcomes for earlier stages in the current wave.
+/// - [left_idx]: Left input stage index.
+/// - [right_idx]: Right input stage index.
+/// - [sid]: Join stage ID for error diagnostics.
+/// - [is_semijoin]: `true` for `StreamSemijoin`, `false` for `StreamJoin`.
+/// - [effect]: Stage `StreamEffect`.
+///
+/// ## Returns
+/// `StreamEvalOutcome` or `StreamEvalError`.
+eval_join_stage(
+  values: [StreamEvalOutcome],
+  left_idx: int,
+  right_idx: int,
+  sid: int,
+  is_semijoin: bool,
+  effect: StreamEffect,
+) -> StreamEvalOutcome | StreamEvalError = match expect_batch(values, left_idx, sid) {
+  // A failure atom on either input passes through; the left input is checked first.
+  #propagatedAtom(a) -> #failureAtom(a),
+  #batchOk(left) -> match expect_batch(values, right_idx, sid) {
+    #propagatedAtom(a) -> #failureAtom(a),
+    #batchOk(right) -> {
+      tag = failure_tag_of(effect);
+      match probe_join(left, index_join_right(right), is_semijoin) {
+        #joinOverflow -> #failureAtom(tag),
+        rows -> match canonicalize_rows(rows, tag) {
+          #okBatch(canon) -> #value(#batch(canon)),
+          #failAtom(a) -> #failureAtom(a),
+        },
+      }
+    },
+    err -> err,
+  },
+  err -> err,
+};

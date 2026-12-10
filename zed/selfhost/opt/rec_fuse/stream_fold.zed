@@ -1,0 +1,302 @@
+//! Canonical `0..len` indexed `ArrayGet` fold-`Theta` extraction and `len > 0` guard matching.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_analyze_stream.rs (`const_int_node`, `match_gt_zero`,
+//! `match_fold_counter`, `extract_fold_theta`), split cleanly so every module stays strictly below 500 LOC.
+//!
+//! ## Invariants
+//! - Verifies exact single-use counts on the induction index, length, step constant `1`, and continuation
+//!   predicate so eliminating the loop counter is semantics-preserving.
+
+import ds.id.{ints_eq};
+
+import opt.rec_fuse.analyze_core.{ExtractedOptFold};
+
+import opt.rec_fuse.analyze_helpers.{topo_nodes};
+
+import opt.rec_fuse.zir_ops.{
+  rf_const_val,
+  rf_empty_node,
+  rf_empty_region,
+  rf_empty_val_def,
+  rf_node_inputs,
+  rf_node_outputs,
+  zir_const_small_int,
+};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Optional `ExtractedOptFold` wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when canonical `0..len` fold `Theta` matched.
+/// - [val]: Extracted fold metadata.
+struct OptExtractedFold { has: bool, val: ExtractedOptFold }
+
+/// Sentinel `ExtractedOptFold` for absent returns.
+///
+/// ## Returns
+/// Sentinel `ExtractedOptFold`.
+local empty_extracted_fold() -> ExtractedOptFold = ExtractedOptFold(
+  theta_node: -1,
+  body: -1,
+  get_node: -1,
+  elem_val: -1,
+  acc_param: -1,
+  next_acc: -1,
+  step_skip: [],
+);
+
+/// Checks whether [v] originates from output `0` of a `#constVal` equal to integer [expected].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [v]: Candidate `ValueId`.
+/// - [expected]: Expected 64-bit constant integer value.
+///
+/// ## Returns
+/// `#some(nid)` carrying the defining `NodeId`, else `#none`.
+const_int_node(m: ZirModule, v: ValueId, expected: int) -> OptInt {
+  vdef = m.values[v] else #outOfBounds -> rf_empty_val_def();
+  match vdef.origin {
+    #nodeOutput(nid, idx) -> if idx != 0 { #none } else {
+      nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+      match nd.kind {
+        #constVal(cid) -> match zir_const_small_int(rf_const_val(m, cid)) {
+          #some(val) -> if val == expected then #some(nid) else #none,
+          #none -> #none,
+        },
+        _ -> #none,
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Matches a strict `len_v > 0` or `0 < len_v` comparison defining [pred_v].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [pred_v]: Guard predicate `ValueId`.
+/// - [len_v]: Array length `ValueId`.
+///
+/// ## Returns
+/// `#some(nid)` carrying the comparison `NodeId`, else `#none`.
+match_gt_zero(m: ZirModule, pred_v: ValueId, len_v: ValueId) -> OptInt {
+  vdef = m.values[pred_v] else #outOfBounds -> rf_empty_val_def();
+  match vdef.origin {
+    #nodeOutput(nid, idx) -> if idx != 0 { #none } else {
+      nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+      ins = rf_node_inputs(m, nid);
+      ok = ins.len == 2
+        && match nd.kind {
+          #prim(#gt) -> get_int(ins, 0, -1) == len_v && !(const_int_node(m, get_int(ins, 1, -1), 0) is #none),
+          #prim(#lt) -> !(const_int_node(m, get_int(ins, 0, -1), 0) is #none) && get_int(ins, 1, -1) == len_v,
+          _ -> false,
+        };
+      if ok then #some(nid) else #none
+    },
+    _ -> #none,
+  }
+}
+
+/// Matches canonical loop counter `next_idx = idx_p + 1; cont = next_idx < len_p` in [body].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [body]: Fold `ThetaBody` `RegionId`.
+/// - [use_counts]: Per-`ValueId` use counts.
+/// - [idx_p]: Loop index parameter `ValueId`.
+/// - [len_p]: Loop length parameter `ValueId`.
+/// - [cont_v]: Continue-flag result `ValueId`.
+/// - [next_idx_v]: Next-index result `ValueId`.
+///
+/// ## Returns
+/// Record of the match flag `has` and the counter `NodeId`s.
+local match_fold_counter(
+  m: ZirModule,
+  body: RegionId,
+  use_counts: [int],
+  idx_p: ValueId,
+  len_p: ValueId,
+  cont_v: ValueId,
+  next_idx_v: ValueId,
+) -> { has: bool, nodes: [NodeId] } {
+  vd_next = m.values[next_idx_v] else #outOfBounds -> rf_empty_val_def();
+  next_n = match vd_next.origin { #nodeOutput(n, idx) -> if idx == 0 then n else -1, _ -> -1 };
+  vd_cont = m.values[cont_v] else #outOfBounds -> rf_empty_val_def();
+  cont_n = match vd_cont.origin { #nodeOutput(n, idx) -> if idx == 0 then n else -1, _ -> -1 };
+  if next_n < 0 || cont_n < 0 {
+    .has = false;
+    .nodes = [];
+  } else {
+    nnd = m.nodes[next_n] else #outOfBounds -> rf_empty_node();
+    cnd = m.nodes[cont_n] else #outOfBounds -> rf_empty_node();
+    add_ins = rf_node_inputs(m, next_n);
+    is_add = match nnd.kind { #prim(#add) -> true, _ -> false };
+    is_lt = match cnd.kind { #prim(#lt) -> true, _ -> false };
+    one_opt: OptInt = if add_ins.len == 2 { const_int_node(m, get_int(add_ins, 1, -1), 1) } else { #none };
+    match one_opt {
+      #none -> {
+        .has = false;
+        .nodes = [];
+      },
+      #some(one_nid) -> {
+        one_reg = (m.nodes[one_nid] else #outOfBounds -> rf_empty_node()).region;
+        ok = nnd.region == body
+          && is_add
+          && add_ins.len == 2
+          && get_int(add_ins, 0, -1) == idx_p
+          && one_reg == body
+          && cnd.region == body
+          && is_lt
+          && ints_eq(rf_node_inputs(m, cont_n), [next_idx_v, len_p])
+          && get_int(use_counts, get_int(add_ins, 1, -1), 0) == 1
+          && get_int(use_counts, next_idx_v, 0) == 2
+          && get_int(use_counts, cont_v, 0) == 1;
+        if ok {
+          .has = true;
+          .nodes = [one_nid, next_n, cont_n];
+        } else {
+          .has = false;
+          .nodes = [];
+        }
+      },
+    }
+  }
+}
+
+/// Locates the unique `ArrayGet(arr_val, idx_p)` inside fold `Theta` body [body].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [region_orders]: Per-region topological node schedules of [m].
+/// - [body]: Fold `ThetaBody` `RegionId`.
+/// - [arr_val]: Array parameter `ValueId`.
+/// - [idx_p]: Loop index parameter `ValueId`.
+///
+/// ## Returns
+/// Record of the match flag and the `ArrayGet` node and output.
+local find_unique_array_get(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  body: RegionId,
+  arr_val: ValueId,
+  idx_p: ValueId,
+) -> { ok: bool, gn: NodeId, ev: ValueId } {
+  bord = topo_nodes(region_orders, body);
+  scan = loop i {
+    initial .gn = -1;
+    initial .ev = -1;
+    initial .dup = false;
+    while i < bord.len && !dup;
+    nid = get_int(bord, i, -1);
+    nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+    is_get = match nd.kind { #prim(#arrayGet) -> true, _ -> false };
+    if is_get && ints_eq(rf_node_inputs(m, nid), [arr_val, idx_p]) {
+      if gn >= 0 {
+        dup' = true;
+      } else {
+        gn' = nid;
+        ev' = get_int(rf_node_outputs(m, nid), 0, -1);
+      };
+    };
+  };
+  .ok = !scan.dup && scan.gn >= 0;
+  .gn = scan.gn;
+  .ev = scan.ev;
+}
+
+/// Extracts canonical `0..len` `ArrayGet` fold `Theta` inside non-empty branch [run_br].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [region_orders]: Per-region topological schedules.
+/// - [run_br]: Non-empty `Gamma` branch `RegionId`.
+/// - [use_counts]: Per-value use counts.
+///
+/// ## Returns
+/// Present [OptExtractedFold] when [run_br] matches the canonical indexed fold pattern.
+extract_fold_theta(
+  m: ZirModule,
+  region_orders: [[NodeId]],
+  run_br: RegionId,
+  use_counts: [int],
+) -> OptExtractedFold {
+  none = OptExtractedFold(has: false, val: empty_extracted_fold());
+  rreg = m.regions[run_br] else #outOfBounds -> rf_empty_region();
+  ord = topo_nodes(region_orders, run_br);
+  if ord.len == 0 { none } else {
+    theta_node = get_int(ord, ord.len - 1, -1);
+    tnd = m.nodes[theta_node] else #outOfBounds -> rf_empty_node();
+    body = match tnd.kind { #theta(b) -> b, _ -> -1 };
+    tins = rf_node_inputs(m, theta_node);
+    touts = rf_node_outputs(m, theta_node);
+    if body < 0 || tins.len != 2 || touts.len != 2 { none } else {
+      breg = m.regions[body] else #outOfBounds -> rf_empty_region();
+      zero_reg = match const_int_node(m, get_int(tins, 0, -1), 0) {
+        #some(zn) -> (m.nodes[zn] else #outOfBounds -> rf_empty_node()).region,
+        #none -> -1,
+      };
+      hdr_ok = zero_reg == run_br
+        && rreg.params.len == 3
+        && rreg.results.len == 1
+        && rreg.nodes.len == 2
+        && get_int(use_counts, get_int(tins, 0, -1), 0) == 1
+        && get_int(tins, 1, -1) == get_int(rreg.params, 2, -2)
+        && get_int(use_counts, get_int(rreg.params, 2, -1), 0) == 1
+        && get_int(use_counts, get_int(touts, 0, -1), 1) == 0
+        && get_int(touts, 1, -1) == get_int(rreg.results, 0, -2)
+        && get_int(use_counts, get_int(touts, 1, -1), 0) == 1
+        && breg.params.len == 2
+        && breg.results.len == 3;
+      if !hdr_ok { none } else {
+        idx_p = get_int(breg.params, 0, -1);
+        acc_p = get_int(breg.params, 1, -1);
+        rp0 = get_int(rreg.params, 0, -1);
+        rp1 = get_int(rreg.params, 1, -1);
+        ctr = match_fold_counter(
+          m,
+          body,
+          use_counts,
+          idx_p,
+          rp1,
+          get_int(breg.results, 0, -1),
+          get_int(breg.results, 1, -1),
+        );
+        // Scan for the element load only once the counter pattern matched.
+        gscan = if ctr.has {
+          found = find_unique_array_get(m, region_orders, body, rp0, idx_p);
+          .ok = found.ok;
+          .gn = found.gn;
+          .ev = found.ev;
+        } else {
+          .ok = false;
+          .gn = -1;
+          .ev = -1;
+        };
+        counts_ok = gscan.ok
+          && get_int(use_counts, idx_p, 0) == 2
+          && get_int(use_counts, rp0, 0) == 1
+          && get_int(use_counts, rp1, 0) == 1;
+        if counts_ok {
+          OptExtractedFold(
+            has: true,
+            val: ExtractedOptFold(
+              theta_node:,
+              body:,
+              get_node: gscan.gn,
+              elem_val: gscan.ev,
+              acc_param: acc_p,
+              next_acc: get_int(breg.results, 2, -1),
+              step_skip: ctr.nodes,
+            ),
+          )
+        } else { none }
+      }
+    }
+  }
+}

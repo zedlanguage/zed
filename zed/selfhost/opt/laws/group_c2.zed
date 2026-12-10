@@ -1,0 +1,324 @@
+//! Failure-control laws: Law 16 (`FailureBubbling`), Law 17 (`ElseRecovery`), and Law 18
+//! (`ConditionalCommuting`) dispatcher and constant-selector candidate scan.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_c2.rs (`apply_failure_bubbling`, `is_bare_const_atom`,
+//! `apply_else_recovery`, `try_else_recovery_one`, `finish_else_elim`, `apply_conditional_commuting`, and
+//! `apply_const_gamma_elim`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed directly over live `ZirModule`.
+
+import intern.interner.{SymId};
+
+import opt.laws.clone.{inline_region_into, node_span};
+
+import opt.laws.group_c2_commute.{apply_strict_context_commute, subst_zip, try_const_gamma_one};
+
+import opt.laws.guards.{
+  debug_filter_allows,
+  is_hard_bubbling_boundary,
+  is_pure_total_region,
+  region_cannot_fail,
+  static_failure_atom,
+  value_non_atom_pure,
+};
+
+import opt.laws.index.{ModuleIndex, idx_const_of};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_can_visit,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.op_mask.{default_else_arm, else_arms_arr, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{IdSpan, OptRegionId, id_span_empty};
+
+/// `#elseHandle` candidate `(region, node, body, arms, default_arm)`.
+///
+/// ## Fields
+/// - [region]: Enclosing `RegionId`.
+/// - [node]: `#elseHandle` `NodeId`.
+/// - [body]: Guarded body `RegionId`.
+/// - [arms]: Handler arm `IdSpan`.
+/// - [default_arm]: Optional default handler `OptRegionId`.
+struct ElseCand { region: int, node: int, body: int, arms: IdSpan, default_arm: OptRegionId }
+
+/// `#gamma` candidate `(region, node, branches)`.
+///
+/// ## Fields
+/// - [region]: Enclosing `RegionId`.
+/// - [node]: `#gamma` `NodeId`.
+/// - [branches]: Branch `IdSpan`.
+struct GammaCandC2 { region: int, node: int, branches: IdSpan }
+
+/// Collects every `#elseHandle` node in region order.
+local collect_else_handles(m: ZirModule) -> [ElseCand] = loop rid {
+  initial .out: [ElseCand] = [];
+  while rid < m.regions.len;
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  out' = loop ni {
+    initial .acc = out;
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> default_node();
+      acc' = match nd.kind {
+        #elseHandle(body, arms, default_arm) -> acc.push(
+          ElseCand(region: rid, node: nid, body:, arms:, default_arm:),
+        ),
+        _ -> acc,
+      };
+    };
+  }.acc;
+}.out;
+
+/// Collects every `#gamma` node in region order.
+local collect_gammas(m: ZirModule) -> [GammaCandC2] = loop rid {
+  initial .out: [GammaCandC2] = [];
+  while rid < m.regions.len;
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  out' = loop ni {
+    initial .acc = out;
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> default_node();
+      acc' = match nd.kind {
+        #gamma(branches) -> acc.push(GammaCandC2(region: rid, node: nid, branches:)),
+        _ -> acc,
+      };
+    };
+  }.acc;
+}.out;
+
+/// Applies Law 16 (`FailureBubbling`) to every single-output node (`apply_failure_bubbling`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_failure_bubbling(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  b = loop rid {
+    initial .cur_b = batch;
+    while rid < m.regions.len;
+    reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+    cur_b' = loop ni {
+      initial .bb = cur_b;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      (b1, can_v) = batch_can_visit(bb, nid);
+      bb' = if can_v then try_bubble_one(m, idx, config, b1, nid) else b1;
+    }.bb;
+  }.cur_b;
+  (m, b)
+}
+
+/// First failing input of a node: `(found, pos, val, sym)`.
+///
+/// ## Fields
+/// - [found]: `true` when some input is a static failure atom.
+/// - [pos]: Input position.
+/// - [val]: Resolved `ValueId`.
+/// - [sym]: Atom `SymId`.
+struct FailIn { found: bool, pos: int, val: int, sym: SymId }
+
+/// Finds the first input of [inputs] that resolves to a static failure atom.
+local first_fail_input(m: ZirModule, idx: ModuleIndex, b: RewriteBatch, inputs: [int]) -> FailIn = loop i {
+  initial .f = FailIn(found: false, pos: -1, val: -1, sym: SymId(raw: 0));
+  while i < inputs.len && !f.found;
+  rv = batch_resolve(b, get_int(inputs, i, -1));
+  f' = match static_failure_atom(m, idx, rv) {
+    #some(sym) -> FailIn(found: true, pos: i, val: rv, sym:),
+    #none -> f,
+  };
+}.f;
+
+/// Returns `true` iff [v] is the bare constant atom [sym] (`is_bare_const_atom`).
+local is_bare_const_atom(m: ZirModule, idx: ModuleIndex, v: int, sym: SymId) -> bool = match idx_const_of(
+  idx,
+  m,
+  v,
+) {
+  #some(#atom(s)) -> s.raw == sym.raw,
+  _ -> false,
+};
+
+/// Attempts Law 16 on node [nid].
+local try_bubble_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  nid: int,
+) -> RewriteBatch {
+  outputs = node_outputs_arr(m, nid);
+  inputs = node_inputs_arr(m, nid);
+  f = if outputs.len == 1 then first_fail_input(m, idx, batch, inputs) else FailIn(
+    found: false,
+    pos: -1,
+    val: -1,
+    sym: SymId(raw: 0),
+  );
+  if !f.found { batch } else {
+    fail_is_bare = is_bare_const_atom(m, idx, f.val, f.sym);
+    siblings_safe = loop j {
+      initial .ok = true;
+      while j < inputs.len && ok;
+      rv = batch_resolve(batch, get_int(inputs, j, -1));
+      ok' = j == f.pos
+        || value_non_atom_pure(m, idx, rv)
+        || fail_is_bare && is_bare_const_atom(m, idx, rv, f.sym);
+    }.ok;
+    blocked = is_hard_bubbling_boundary(m, idx, nid, f.pos)
+      || !siblings_safe
+      || !debug_filter_allows(#failureBubbling, [node_span(m, nid)], config);
+    if blocked { batch } else {
+      b1 = batch_mark_dead(batch_substitute(batch, get_int(outputs, 0, -1), f.val), nid);
+      batch_record_fire(b1, nid, #failureBubbling, #substitute(nid, f.val), #none)
+    }
+  }
+}
+
+/// Applies Law 17 (`ElseRecovery`) to every `#elseHandle` node (`apply_else_recovery`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_else_recovery(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_else_handles(m);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    c = cands[i]
+      else #outOfBounds -> ElseCand(
+        region: -1,
+        node: -1,
+        body: -1,
+        arms: id_span_empty(),
+        default_arm: #none,
+      );
+    (b1, can_v) = batch_can_visit(cur_b, c.node);
+    if can_v {
+      (m2, b2) = try_else_recovery_one(cur_m, idx, config, b1, c);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Returns the handler for atom [sym]: the first matching arm, else the default arm, else `-1`.
+local handler_for(m: ZirModule, c: ElseCand, sym: SymId) -> int {
+  arms = else_arms_arr(m, c.arms);
+  h = loop i {
+    initial .found = -1;
+    while i < arms.len && found < 0;
+    arm = arms[i] else #outOfBounds -> default_else_arm();
+    if arm.atom.raw == sym.raw {
+      found' = arm.handler;
+    };
+  }.found;
+  if h >= 0 { h } else { match c.default_arm { #some(d) -> d, #none -> -1 } }
+}
+
+/// Attempts Law 17 on `#elseHandle` candidate [c] (`try_else_recovery_one`).
+local try_else_recovery_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  c: ElseCand,
+) -> (ZirModule, RewriteBatch) {
+  inputs = node_inputs_arr(m, c.node);
+  outputs = node_outputs_arr(m, c.node);
+  body: Region = m.regions[c.body] else #outOfBounds -> default_region();
+  allowed = debug_filter_allows(#elseRecovery, [node_span(m, c.node)], config);
+  atom_opt = if body.results.len == 1 { static_failure_atom(m, idx, get_int(body.results, 0, -1)) } else {
+    #none
+  };
+  h_rid = match atom_opt { #some(sym) -> handler_for(m, c, sym), #none -> -1 };
+  if allowed && is_pure_total_region(idx, c.body) && body.results.len == 1 && h_rid >= 0 {
+    (m1, b1, b_inlined) = inline_region_into(m, batch, idx, c.body, c.region, c.node, inputs);
+    h_args = [get_int(b_inlined, 0, -1)].concat(inputs);
+    (m2, b2, h_res) = inline_region_into(m1, b1, idx, h_rid, c.region, c.node, h_args);
+    (m2, finish_else_elim(b2, c.node, outputs, h_res))
+  } else if allowed && region_cannot_fail(idx, c.body) {
+    (m1, b1, b_res) = inline_region_into(m, batch, idx, c.body, c.region, c.node, inputs);
+    (m1, finish_else_elim(b1, c.node, outputs, b_res))
+  } else { (m, batch) }
+}
+
+/// Substitutes zipped outputs, retires [nid], and records the Law 17 fire (`finish_else_elim`).
+local finish_else_elim(batch: RewriteBatch, nid: int, outputs: [int], repls: [int]) -> RewriteBatch {
+  b1 = subst_zip(batch, outputs, repls);
+  batch_record_fire(batch_mark_dead(b1, nid), nid, #elseRecovery, #controlRewrite(nid, #none), #none)
+}
+
+/// Applies Law 18 (`ConditionalCommuting`): constant-selector elimination, then strict-context commuting.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_conditional_commuting(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  (m1, b1) = apply_const_gamma_elim(m, idx, config, batch);
+  apply_strict_context_commute(m1, idx, config, b1)
+}
+
+/// Inlines the statically chosen branch of every `#gamma` with a constant selector.
+local apply_const_gamma_elim(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_gammas(m);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    c = cands[i] else #outOfBounds -> GammaCandC2(region: -1, node: -1, branches: id_span_empty());
+    (b1, can_v) = batch_can_visit(cur_b, c.node);
+    if can_v {
+      (m2, b2) = try_const_gamma_one(cur_m, idx, config, b1, c.region, c.node, c.branches);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}

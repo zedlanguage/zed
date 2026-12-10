@@ -1,0 +1,189 @@
+//! `#contractMismatch` handshake checker and independent $O(V + E)$ RPC cut verifier.
+//!
+//! Mirrors: crates/zed-opt/src/rpc_cut/solver.rs (`check_contract_handshake`, `verify_cut_edges`, and
+//! `verify_rpc_cut`) split into a dedicated module so every `.zed` file remains strictly `<= 500` LOC.
+//!
+//! ## Invariants
+//! - [verify_rpc_cut] independently re-validates the graph, checks framed BLAKE3 digests, authority pins,
+//!   hard constraints, boundary totals, and canonical sorting in $O(V + E)$.
+
+import hash.digest.{Digest, digest_eq};
+
+import opt.rpc_cut.model.{
+  RpcCutError,
+  RpcCutPlan,
+  RpcGraph,
+  cut_edge_cmp,
+  empty_cut_edge,
+  empty_rpc_edge,
+  empty_rpc_node,
+  hash_cut_plan,
+  hash_handshake,
+  rpc_graph_validate,
+  sat_add_u64,
+};
+
+import opt.rpc_cut.solver.{edge_hard_constraint_code, hard_constraint_error, side_eq};
+
+/// Validates a Client/Server boundary schema handshake digest pair (`design/05-05 §6.3`).
+///
+/// ## Params
+/// - [client_digest]: Client-side handshake `Digest`.
+/// - [server_digest]: Server-side handshake `Digest`.
+///
+/// ## Returns
+/// `#ok` on match, or `#contractMismatch(client_digest, server_digest)` on divergence.
+check_contract_handshake(client_digest: Digest, server_digest: Digest) -> #ok | RpcCutError = if digest_eq(
+  client_digest,
+  server_digest,
+) { #ok } else { #contractMismatch(client_digest, server_digest) };
+
+/// Verifies canonical sorting, uniqueness, crossing direction, and metadata of `plan.cut_edges`.
+///
+/// ## Params
+/// - [graph]: Validated `RpcGraph`.
+/// - [plan]: Candidate `RpcCutPlan`.
+///
+/// ## Returns
+/// `#ok` iff every cut-edge invariant holds, else `#planInvariantViolation(msg)`.
+local verify_cut_edges(graph: RpcGraph, plan: RpcCutPlan) -> #ok | RpcCutError {
+  // Check strict ascending canonical order across adjacent pairs.
+  unsorted = loop i {
+    initial .bad = false;
+    while i + 1 < plan.cut_edges.len && !bad;
+    a = plan.cut_edges[i] else #outOfBounds -> empty_cut_edge();
+    b = plan.cut_edges[i + 1] else #outOfBounds -> empty_cut_edge();
+    if cut_edge_cmp(a, b) >= 0 {
+      bad' = true;
+    };
+  }.bad;
+  if unsorted { #planInvariantViolation("cut_edges is not strictly sorted in canonical order") } else {
+    chk = loop i {
+      initial seen: Map(int, bool) = Map();
+      initial .err = "";
+      while i < plan.cut_edges.len && err == "";
+      c = plan.cut_edges[i] else #outOfBounds -> empty_cut_edge();
+      if seen.contains(c.edge_index) {
+        err' = "duplicate edge_index in cut_edges";
+      } else if c.edge_index < 0 || c.edge_index >= graph.edges.len {
+        err' = "cut edge_index out of graph edge bounds";
+      } else {
+        orig = graph.edges[c.edge_index] else #outOfBounds -> empty_rpc_edge();
+        ss = plan.sides[orig.src] else #outOfBounds -> #client;
+        ds = plan.sides[orig.dst] else #outOfBounds -> #client;
+        if side_eq(ss, ds) {
+          err' = "cut_edges contains an edge that does not cross the partition boundary";
+        } else {
+          dir_ok = match ss {
+            #client -> match c.direction { #clientToServer -> true, #serverToClient -> false },
+            #server -> match c.direction { #clientToServer -> false, #serverToClient -> true },
+          };
+          if c.src != orig.src
+            || c.dst != orig.dst
+            || !dir_ok
+            || c.wire_cost != orig.wire_cost
+            || c.keypath != orig.keypath
+            || c.schema_tag != orig.schema_tag {
+            err' = "cut edge entry diverged from graph edge metadata";
+          } else {
+            seen' = seen.set(c.edge_index, true);
+          };
+        };
+      };
+    }.err;
+    if chk == "" then #ok else #planInvariantViolation(chk)
+  }
+}
+
+/// Verifies authority pin compliance and node side counts for [plan] against [graph].
+///
+/// ## Params
+/// - [graph]: Validated `RpcGraph`.
+/// - [plan]: Candidate `RpcCutPlan`.
+///
+/// ## Returns
+/// `#ok` if authority pins and counts match, else `#planInvariantViolation(msg)`.
+local verify_sides_and_pins(graph: RpcGraph, plan: RpcCutPlan) -> #ok | RpcCutError {
+  res = loop idx {
+    initial .cc = 0;
+    initial .sc = 0;
+    initial .bad_pin = false;
+    while idx < graph.nodes.len && !bad_pin;
+    nd = graph.nodes[idx] else #outOfBounds -> empty_rpc_node();
+    side = plan.sides[idx] else #outOfBounds -> #client;
+    forbidden = match nd.authority {
+      #clientOnly -> match side { #server -> true, #client -> false },
+      #serverOnly -> match side { #client -> true, #server -> false },
+      #flexible -> false,
+    };
+    if forbidden {
+      bad_pin' = true;
+    } else {
+      match side {
+        #client -> {
+          cc' = cc + 1;
+        },
+        #server -> {
+          sc' = sc + 1;
+        },
+      };
+    };
+  };
+  if res.bad_pin {
+    #planInvariantViolation("authority-pinned node placed on forbidden side")
+  } else if plan.client_count != res.cc || plan.server_count != res.sc {
+    #planInvariantViolation("client_count or server_count does not match partition sides")
+  } else { #ok }
+}
+
+/// Independently verifies every authority, security, serializability, cut-cost, per-edge fidelity, and digest
+/// invariant on [plan] in strictly iterative $O(V + E)$ time.
+///
+/// ## Params
+/// - [graph]: Candidate `RpcGraph`.
+/// - [plan]: Candidate `RpcCutPlan`.
+///
+/// ## Returns
+/// `#ok` iff every invariant holds, else an `RpcCutError`.
+verify_rpc_cut(graph: RpcGraph, plan: RpcCutPlan) -> #ok | RpcCutError = match rpc_graph_validate(graph) {
+  #ok -> if plan.sides.len != graph.nodes.len {
+    #planInvariantViolation("partition side vector length does not match graph node count")
+  } else if !digest_eq(hash_handshake(plan.cut_edges), plan.handshake_digest) {
+    #planInvariantViolation("RPC boundary handshake digest mismatch")
+  } else if !digest_eq(hash_cut_plan(plan), plan.plan_digest) {
+    #planInvariantViolation("RPC cut plan digest mismatch")
+  } else {
+    match verify_sides_and_pins(graph, plan) {
+      #ok -> {
+        // Verify no hard-constrained edge crosses and tally total crossing count & cost.
+        cross = loop ei {
+          initial .cnt = 0;
+          initial .cost = 0;
+          initial .hc_code = 0;
+          initial .hc_eidx = -1;
+          while ei < graph.edges.len && hc_code == 0;
+          e = graph.edges[ei] else #outOfBounds -> empty_rpc_edge();
+          ss = plan.sides[e.src] else #outOfBounds -> #client;
+          ds = plan.sides[e.dst] else #outOfBounds -> #client;
+          if !side_eq(ss, ds) {
+            k = edge_hard_constraint_code(graph.nodes, e);
+            if k > 0 {
+              hc_code' = k;
+              hc_eidx' = ei;
+            } else {
+              cnt' = cnt + 1;
+              cost' = sat_add_u64(cost, e.wire_cost);
+            };
+          };
+        };
+        if cross.hc_code > 0 {
+          hard_constraint_error(cross.hc_code, cross.hc_eidx)
+        } else if plan.cut_edges.len != cross.cnt || plan.total_wire_cost != cross.cost {
+          #planInvariantViolation("cut_edges or total_wire_cost does not match partition boundary")
+        } else { verify_cut_edges(graph, plan) }
+      },
+      err -> err,
+    }
+  },
+  err -> err,
+};

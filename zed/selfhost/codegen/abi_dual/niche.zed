@@ -1,0 +1,204 @@
+//! Fail-closed safe niche classifier, iterative `LayoutWitnessTable` builder, and `SealedResultRow` planner.
+//!
+//! Mirrors: crates/zed-codegen/src/abi_dual/niche.rs
+
+import codegen.abi_dual.model.{
+  DualNicheContext,
+  DualNicheKind,
+  DualNichePlan,
+  LayoutWitnessTable,
+  SealedResultRow,
+  abi_boundary_allows_niche,
+  hash_layout_witness,
+};
+
+import intern.interner.{sym_id};
+
+import num.int.{I64_MAX, I64_MIN};
+
+import rt.word_atoms.{tag_atom, tag_bool, tag_f64, tag_heap_ptr, tag_int, tag_unit};
+
+import zir.facts.{OptDomainSummary, ZirRecordField, ZirType, value_repr_needs_rc};
+
+import zir.facts_repr.{zir_type_value_repr};
+
+import zir.niche.{
+  CanonicalNicheContext,
+  CanonicalNicheKind,
+  CanonicalScalarKind,
+  classify_canonical_niche,
+  int_domain_fits_bounds,
+  is_sealed_monomorphic_niche_type,
+};
+
+import zir.niche_flatten.{empty_inline_atoms};
+
+/// Returns the fail-closed 16-byte `#standardWord` [DualNichePlan].
+standard_word_dual_plan() -> DualNichePlan = DualNichePlan(
+  kind: #standardWord,
+  register_bytes: 16,
+  tag_bits_eliminated: false,
+  skips_rc_on_sentinels: false,
+  abi_boundary_materializes_word: true,
+  inline_atoms: empty_inline_atoms(),
+  inline_atom_len: 0,
+  singleton_wrapper_tag: 0,
+  scalar_word_tag: tag_unit(),
+  scalar_is_f32: false,
+);
+
+/// Maps [CanonicalNicheKind] to [DualNicheKind].
+local from_canonical_kind(kind: CanonicalNicheKind) -> DualNicheKind = match kind {
+  #nichedI64(k) -> #nichedI64(k),
+  #nichedPtr(k) -> #nichedPtr(k),
+  #nichedF64 -> #nichedF64,
+  #unboxedSingleton -> #unboxedSingleton,
+  #unboxedScalar -> #unboxedScalar,
+  #standardWord -> #standardWord,
+};
+
+/// Maps [CanonicalScalarKind] to its runtime `Word` tag discriminant.
+local word_tag_for_scalar_kind(kind: CanonicalScalarKind) -> int = match kind {
+  #unit -> tag_unit(),
+  #bool -> tag_bool(),
+  #int -> tag_int(),
+  #f64 -> tag_f64(),
+  #f32 -> tag_f64(),
+  #atom -> tag_atom(),
+  #heapPtr -> tag_heap_ptr(),
+};
+
+/// Fail-closed safe niche classifier delegating directly to `zir.niche.classify_canonical_niche`.
+classify_dual_niche(ty: ZirType, domain: OptDomainSummary, ctx: DualNicheContext) -> DualNichePlan {
+  if !abi_boundary_allows_niche(ctx.boundary) { standard_word_dual_plan() } else {
+    cctx = CanonicalNicheContext(
+      non_nan_proved: ctx.non_nan_proved,
+      sole_singleton_wrapper: ctx.sole_singleton_wrapper,
+      singleton_wrapper_tag: ctx.singleton_wrapper_tag,
+    );
+    canonical = classify_canonical_niche(ty, domain, cctx);
+    DualNichePlan(
+      kind: from_canonical_kind(canonical.kind),
+      register_bytes: canonical.register_bytes,
+      tag_bits_eliminated: canonical.tag_bits_eliminated,
+      skips_rc_on_sentinels: canonical.skips_rc_on_sentinels,
+      abi_boundary_materializes_word: canonical.abi_boundary_materializes_word,
+      inline_atoms: canonical.inline_atoms,
+      inline_atom_len: canonical.inline_atom_len,
+      singleton_wrapper_tag: canonical.singleton_wrapper_tag,
+      scalar_word_tag: word_tag_for_scalar_kind(canonical.scalar_kind),
+      scalar_is_f32: canonical.scalar_kind == #f32,
+    )
+  }
+}
+
+/// Seals a positive-position return union into a site-local [SealedResultRow].
+seal_result_row(ty: ZirType, domain: OptDomainSummary, ctx: DualNicheContext) -> SealedResultRow {
+  niche_plan = classify_dual_niche(ty, domain, ctx);
+  is_sealed = is_sealed_monomorphic_niche_type(ty);
+  SealedResultRow(niche_plan:, is_sealed_monomorphic: is_sealed, requires_witness_table: false)
+}
+
+/// Iterative DFS checking whether [root] contains any `#func` type.
+local type_contains_function(root: ZirType) -> bool {
+  empty_stk: [ZirType] = [];
+  loop {
+    initial stack: [ZirType] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    rest, top = stack.pop() else #empty -> (empty_stk, #unknown);
+    match top {
+      #func(_, _) -> {
+        found' = true;
+        stack' = rest;
+      },
+      #array(inner) -> {
+        stack' = rest.push(inner);
+      },
+      #set(inner) -> {
+        stack' = rest.push(inner);
+      },
+      #range(inner) -> {
+        stack' = rest.push(inner);
+      },
+      #map(k, v) -> {
+        stack' = rest.push(k).push(v);
+      },
+      #tuple(es) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < es.len;
+          s' = s.push(es[i] else #outOfBounds -> #unknown);
+        }.s;
+      },
+      #union(es) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < es.len;
+          s' = s.push(es[i] else #outOfBounds -> #unknown);
+        }.s;
+      },
+      #record(fs) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < fs.len;
+          f = fs[i] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unknown);
+          s' = s.push(f.ty);
+        }.s;
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.found
+}
+
+/// Computes `(size, align)` for [ty] and [domain] matching `compute_layout_witness`.
+local layout_size_align(ty: ZirType, domain: OptDomainSummary) -> (int, int) = match ty {
+  #unit -> (0, 1),
+  #state(_) -> (0, 1),
+  #bool -> (1, 1),
+  #f32 -> (4, 4),
+  #f64 -> (8, 8),
+  #atomSym(_) -> (8, 8),
+  #int -> match domain {
+    #none -> (16, 8),
+    d -> if int_domain_fits_bounds(d, I64_MIN, I64_MAX) then (8, 8) else (16, 8),
+  },
+  #rat -> (8, 8),
+  #str -> (8, 8),
+  #bytes -> (8, 8),
+  #tuple(_) -> (8, 8),
+  #record(_) -> (8, 8),
+  #array(_) -> (8, 8),
+  #map(_, _) -> (8, 8),
+  #set(_) -> (8, 8),
+  #range(_) -> (8, 8),
+  #func(_, _) -> (8, 8),
+  #unknown -> (16, 8),
+  #atomAny -> (16, 8),
+  #union(_) -> (16, 8),
+};
+
+/// Computes the canonical One-Representation-Per-Type [LayoutWitnessTable] iteratively.
+compute_layout_witness(ty: ZirType, domain: OptDomainSummary) -> LayoutWitnessTable {
+  repr = zir_type_value_repr(ty, domain);
+  size, align = layout_size_align(ty, domain);
+  needs_rc = value_repr_needs_rc(repr);
+  ownership_slots = if needs_rc then 1 else 0;
+  has_fn = type_contains_function(ty);
+  is_state = match ty { #state(_) -> true, _ -> false };
+  is_unknown = match ty { #unknown -> true, _ -> false };
+  base = LayoutWitnessTable(
+    size:,
+    align:,
+    ownership_slots:,
+    needs_drop: needs_rc,
+    needs_dup: needs_rc,
+    has_eq: !has_fn && !is_state,
+    has_cmp: !has_fn && !is_state && !is_unknown,
+    pass_by_address: size > 0,
+    layout_digest: [],
+  );
+  base with { layout_digest = hash_layout_witness(base) }
+}

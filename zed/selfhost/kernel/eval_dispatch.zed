@@ -1,0 +1,410 @@
+//! Control-term evaluation, primitive dispatch, lazy ordering/equality materialization, and zero-clone
+//! borrowed variable indexing (`zed/selfhost/kernel/eval_dispatch.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/eval_dispatch.rs` 1-to-1.
+
+import intern.interner.{SymId};
+
+import kernel.coll_store.{coll_store_pbytes_root, coll_store_pvec_root};
+
+import kernel.error.{KernelError, opt_val_none, opt_val_some};
+
+import kernel.eval_frames.{break_to_outcome};
+
+import kernel.eval_gen.{step_eval_generator};
+
+import kernel.eval_hooks.{
+  EvalBreakOutcomeRes,
+  EvalHooks,
+  EvalOutcomeRes,
+  FrameStepRes,
+  StepTargetRes,
+  call_eval_family_prim,
+  call_eval_prim_coll_r3,
+};
+
+import kernel.eval_par_fork.{start_dag_schedule, start_par_fork};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
+
+import kernel.eval_types.{EvalBreak, Frame};
+
+import kernel.family_mat.{materialize_finite_lazy_deep, normalize_key_if_lazy};
+
+import kernel.family_ops.{is_contiguous_int_interval};
+
+import kernel.fix_tx.{
+  session_fix_pending_atom,
+  session_in_fix_discovery,
+  session_lookup_var,
+  value_contains_fix_pending,
+};
+
+import kernel.lineage_hooks.{opt_term_id_none, opt_term_id_some};
+
+import kernel.prim.{eval_prim_scalar};
+
+import kernel.pseq.{pseq_get};
+
+import kernel.term.{ParBoolOp, Term, term_get};
+
+import kernel.term_prim.{Prim, prim_is_coll_prim, prim_is_r3_prim};
+
+import kernel.value_coll_sort.{val_family_get};
+
+import kernel.value_ord.{value_has_lazy};
+
+import kernel.value_types.{TermId, ValArena, ValId, int_range_contains_int, val_get, val_is_atom};
+
+import num.int.{int_from_zed};
+
+import num.int.convert.{int_to_i64};
+
+/// Result of parsing a non-negative integer sequence index (`parse_seq_index`).
+type ParseSeqIdxRes = #ok(valid: bool, idx: int) | #err(err: KernelError);
+
+/// Parses a `Value::Int` sequence index into a non-negative `int` (`parse_seq_index`).
+local parse_seq_index(va: ValArena, idx_val: ValId, prim: Prim) -> ParseSeqIdxRes = match val_get(
+  va,
+  idx_val,
+) {
+  #int(n) -> match int_to_i64(n) {
+    #none -> #ok(false, 0),
+    v -> if v >= 0 then #ok(true, v) else #ok(false, 0),
+  },
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Enters control-flow terms (`Range`, `If`, `Else`, `Match`, `ParBool`, `ParFork`, `DagSchedule`) or
+/// delegates to `step_eval_generator` (`step_eval_control`).
+step_eval_control(s: EvalSession, tid: TermId, term: Term, frames: [Frame]) -> StepTargetRes = match term {
+  #range(start, end_opt, inclusive) -> {
+    eo = match end_opt { #none -> opt_term_id_none(), t -> opt_term_id_some(t) };
+    #ok(s, #eval(start), frames.push(#rangeStart(eo, inclusive)))
+  },
+  #ifExpr(cond, then_br, else_br) -> #ok(s, #eval(cond), frames.push(#ifCond(then_br, else_br))),
+  #elseExpr(expr, _, _, _) -> #ok(s, #eval(expr), frames.push(#elseExpr(tid))),
+  #matchExpr(scrutinee, _) -> #ok(s, #eval(scrutinee), frames.push(#matchScrutinee(tid))),
+  #parBool(op, full_scan, operands) -> {
+    ident = match op { #and -> true, #or -> false };
+    if operands.len == 0 {
+      (s1, bv) = session_alloc_val(s, #bool(ident));
+      #ok(s1, #apply(bv), frames)
+    } else {
+      first = operands[0] else #outOfBounds -> TermId(raw: 0);
+      #ok(s, #eval(first), frames.push(#parBool(op, full_scan, tid, 1, ident, opt_val_none())))
+    }
+  },
+  #parFork(join_mode, branches) -> start_par_fork(s, tid, join_mode, branches, frames),
+  #dagSchedule(_, _) -> start_dag_schedule(s, tid, frames),
+  other -> step_eval_generator(s, tid, other, frames),
+};
+
+/// Applies one `Frame::ParBool` evaluation result (`apply_par_bool_frame`).
+apply_par_bool_frame(
+  s: EvalSession,
+  frame: Frame,
+  val: ValId,
+  frames: [Frame],
+) -> FrameStepRes = match frame {
+  #parBool(op, full_scan, tid, next_idx, acc0, atom0) -> if session_in_fix_discovery(s)
+    && value_contains_fix_pending(s.store.vals, val) {
+    (s1, pa) = session_fix_pending_atom(s);
+    #ok(s1, #next(#apply(pa)), frames)
+  } else {
+    absorbing = match op { #or -> true, #and -> false };
+    step = match val_get(s.store.vals, val) {
+      #bool(b) -> {
+        acc1 = match op { #and -> acc0 && b, #or -> acc0 || b };
+        if !full_scan && b == absorbing { (1, acc1, atom0, val) } else { (0, acc1, atom0, val) }
+      },
+      #atom(_, _) -> if !full_scan { (2, acc0, atom0, val) } else {
+        a1 = if atom0.valid then atom0 else opt_val_some(val);
+        (0, acc0, a1, val)
+      },
+      _ -> (3, acc0, atom0, val),
+    };
+    (kind, acc_bool, first_atom, short_v) = step;
+    if kind == 3 { #err(#invalidCondition("par_bool")) } else if kind == 1 {
+      (s1, bv) = session_alloc_val(s, #bool(absorbing));
+      #ok(s1, #next(#apply(bv)), frames)
+    } else if kind == 2 { #ok(s, #next(#apply(short_v)), frames) } else {
+      match term_get(s.arena, tid) {
+        #parBool(_, _, operands) -> if next_idx < operands.len {
+          nxt = operands[next_idx] else #outOfBounds -> TermId(raw: 0);
+          #ok(
+            s,
+            #next(#eval(nxt)),
+            frames.push(#parBool(op, full_scan, tid, next_idx + 1, acc_bool, first_atom)),
+          )
+        } else if first_atom.valid { #ok(s, #next(#apply(first_atom.val)), frames) } else {
+          (s1, bv) = session_alloc_val(s, #bool(acc_bool));
+          #ok(s1, #next(#apply(bv)), frames)
+        },
+        _ -> #err(#invalidTerm(tid)),
+      }
+    }
+  },
+  _ -> #err(#invalidTerm(TermId(raw: 0))),
+};
+
+/// Loop state for [eval_lazy_order_prim].
+local struct LazyOrdMatSt { s: EvalSession, mat: [ValId], has_brk: bool, brk_v: EvalBreak }
+
+/// Steps [eval_lazy_order_prim] once for argument [a].
+local step_lazy_ord_mat(
+  st: LazyOrdMatSt,
+  h: EvalHooks,
+  a: ValId,
+) -> LazyOrdMatSt = match materialize_finite_lazy_deep(st.s, h, a) {
+  #brk(s1, b) -> st with { s = s1, has_brk = true, brk_v = b },
+  #ok(s1, mv) -> st with { s = s1, mat = st.mat.push(mv) },
+};
+
+/// Materializes finite lazy arguments before invoking ordering primitives (`eval_lazy_order_prim`).
+local eval_lazy_order_prim(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalBreakOutcomeRes {
+  st = loop i {
+    initial .cur = LazyOrdMatSt(s:, mat: [], has_brk: false, brk_v: #err(#outOfFuel));
+    while i < args.len && !cur.has_brk;
+    cur' = step_lazy_ord_mat(cur, h, args[i] else #outOfBounds -> ValId(raw: 0));
+  }.cur;
+  if st.has_brk { #brk(st.s, st.brk_v) } else {
+    match eval_prim_scalar(st.s.store.vals, prim, st.mat, st.s.atoms) {
+      #err(e) -> #brk(st.s, #err(e)),
+      #ok(va1, rv) -> #ok(session_with_va(st.s, va1), #value(rv)),
+    }
+  }
+}
+
+/// Evaluates `Prim::TupleGet` with `PVec` fast path (`eval_tuple_get_prim`).
+local eval_tuple_get_prim(s: EvalSession, args: [ValId]) -> EvalOutcomeRes {
+  if args.len == 2 {
+    a0 = args[0] else #outOfBounds -> ValId(raw: 0);
+    idx = args[1] else #outOfBounds -> ValId(raw: 0);
+    match val_get(s.store.vals, a0) {
+      #lazy(fid) -> {
+        pr = coll_store_pvec_root(s.store, fid);
+        if pr.valid {
+          if val_is_atom(s.store.vals, idx) { #ok(s, #value(idx)) } else {
+            match parse_seq_index(s.store.vals, idx, #tupleGet) {
+              #err(e) -> #err(e),
+              #ok(ok, pos) -> if ok {
+                match pseq_get(s.store.pvecs, pr.root, pos) {
+                  #none -> {
+                    (s1, oob) = session_alloc_val(s, #atom(s.atoms.out_of_bounds, []));
+                    #ok(s1, #value(oob))
+                  },
+                  raw_v -> #ok(s, #value(ValId(raw: raw_v))),
+                }
+              } else {
+                (s1, oob) = session_alloc_val(s, #atom(s.atoms.out_of_bounds, []));
+                #ok(s1, #value(oob))
+              },
+            }
+          }
+        } else {
+          match eval_prim_scalar(s.store.vals, #tupleGet, args, s.atoms) {
+            #err(e) -> #err(e),
+            #ok(va1, rv) -> #ok(session_with_va(s, va1), #value(rv)),
+          }
+        }
+      },
+      _ -> match eval_prim_scalar(s.store.vals, #tupleGet, args, s.atoms) {
+        #err(e) -> #err(e),
+        #ok(va1, rv) -> #ok(session_with_va(s, va1), #value(rv)),
+      },
+    }
+  } else {
+    match eval_prim_scalar(s.store.vals, #tupleGet, args, s.atoms) {
+      #err(e) -> #err(e),
+      #ok(va1, rv) -> #ok(session_with_va(s, va1), #value(rv)),
+    }
+  }
+}
+
+/// Evaluates `Prim::Eq` and `Prim::Ne` with finite-lazy deep materialization (`eval_prim_eq_ne`).
+local eval_prim_eq_ne(
+  s: EvalSession,
+  h: EvalHooks,
+  prim: Prim,
+  args: [ValId],
+) -> EvalBreakOutcomeRes = if args.len != 2 { #brk(s, #err(#typeMismatch(prim))) } else {
+  lhs = args[0] else #outOfBounds -> ValId(raw: 0);
+  rhs = args[1] else #outOfBounds -> ValId(raw: 0);
+  match materialize_finite_lazy_deep(s, h, lhs) {
+    #brk(s1, b) -> #brk(s1, b),
+    #ok(s1, lm) -> match materialize_finite_lazy_deep(s1, h, rhs) {
+      #brk(s2, b) -> #brk(s2, b),
+      #ok(s2, rm) -> if session_in_fix_discovery(s2)
+        && (value_contains_fix_pending(s2.store.vals, lm) || value_contains_fix_pending(s2.store.vals, rm)) {
+        (s3, pa) = session_fix_pending_atom(s2);
+        #ok(s3, #value(pa))
+      } else {
+        match eval_prim_scalar(s2.store.vals, prim, [lm, rm], s2.atoms) {
+          #err(e) -> #brk(s2, #err(e)),
+          #ok(va3, rv) -> #ok(session_with_va(s2, va3), #value(rv)),
+        }
+      },
+    },
+  }
+};
+
+/// Returns `true` when [prim] is handled by `eval_family_prim`.
+local is_family_prim(prim: Prim) -> bool = match prim {
+  #at -> true,
+  #containsKey -> true,
+  #count -> true,
+  #union -> true,
+  #first -> true,
+  #last -> true,
+  #take -> true,
+  #drop -> true,
+  #slice -> true,
+  #orderedValues -> true,
+  #sum -> true,
+  _ -> false,
+};
+
+/// Returns `true` when [prim] is an ordering primitive needing lazy-arg materialization.
+local is_order_prim(prim: Prim) -> bool = match prim {
+  #min -> true,
+  #max -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  _ -> false,
+};
+
+/// Top-level primitive dispatcher (`eval_prim_dispatch`).
+eval_prim_dispatch(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalOutcomeRes {
+  has_pend = session_in_fix_discovery(s)
+    && loop i {
+      initial .found = false;
+      while i < args.len && !found;
+      if value_contains_fix_pending(s.store.vals, args[i] else #outOfBounds -> ValId(raw: 0)) {
+        found' = true;
+      };
+    }.found;
+  if has_pend {
+    (s1, pa) = session_fix_pending_atom(s);
+    #ok(s1, #value(pa))
+  } else if match prim { #eq -> true, #ne -> true, _ -> false } {
+    break_to_outcome(eval_prim_eq_ne(s, h, prim, args))
+  } else if is_family_prim(prim) { call_eval_family_prim(s, h, prim, args) } else if prim_is_coll_prim(prim)
+    || prim_is_r3_prim(prim) { call_eval_prim_coll_r3(s, h, prim, args) } else if match prim {
+    #tupleGet -> true,
+    _ -> false,
+  } { eval_tuple_get_prim(s, args) } else if is_order_prim(prim)
+    && loop i {
+      initial .has_lz = false;
+      while i < args.len && !has_lz;
+      if value_has_lazy(s.store.vals, args[i] else #outOfBounds -> ValId(raw: 0)) {
+        has_lz' = true;
+      };
+    }.has_lz { break_to_outcome(eval_lazy_order_prim(s, h, prim, args)) } else {
+    match eval_prim_scalar(s.store.vals, prim, args, s.atoms) {
+      #err(e) -> #err(e),
+      #ok(va1, rv) -> #ok(session_with_va(s, va1), #value(rv)),
+    }
+  }
+}
+
+/// Fast borrowed lookup on concrete family, range, or `PBytes` (`try_var_index_fast_hit`).
+local try_var_index_fast_hit(s1: EvalSession, prim: Prim, base: ValId, idx_val: ValId, frames: [Frame]) -> (
+  bool,
+  FrameStepRes,
+) = if val_is_atom(s1.store.vals, idx_val) { (false, #ok(s1, #next(#apply(base)), frames)) } else {
+  match (prim, val_get(s1.store.vals, base)) {
+    (#at, #family(es)) -> match val_family_get(s1.store.vals, es, idx_val) {
+      #none -> {
+        ms = if is_contiguous_int_interval(s1.store.vals, es) { s1.atoms.out_of_bounds } else {
+          s1.atoms.not_found
+        };
+        (s2, av) = session_alloc_val(s1, #atom(ms, []));
+        (true, #ok(s2, #next(#apply(av)), frames))
+      },
+      v -> (true, #ok(s1, #next(#apply(v)), frames)),
+    },
+    (#mapGet, #family(es)) -> match val_family_get(s1.store.vals, es, idx_val) {
+      #none -> {
+        (s2, av) = session_alloc_val(s1, #atom(s1.atoms.not_found, []));
+        (true, #ok(s2, #next(#apply(av)), frames))
+      },
+      v -> (true, #ok(s1, #next(#apply(v)), frames)),
+    },
+    (#at, #range(r)) -> match val_get(s1.store.vals, idx_val) {
+      #int(k) -> if int_range_contains_int(r, k) { (true, #ok(s1, #next(#apply(idx_val)), frames)) } else {
+        (s2, av) = session_alloc_val(s1, #atom(s1.atoms.out_of_bounds, []));
+        (true, #ok(s2, #next(#apply(av)), frames))
+      },
+      _ -> {
+        (s2, av) = session_alloc_val(s1, #atom(s1.atoms.out_of_bounds, []));
+        (true, #ok(s2, #next(#apply(av)), frames))
+      },
+    },
+    (#bytesGet, #lazy(fid)) -> {
+      pr = coll_store_pbytes_root(s1.store, fid);
+      if !pr.valid { (false, #ok(s1, #next(#apply(base)), frames)) } else {
+        match parse_seq_index(s1.store.vals, idx_val, #bytesGet) {
+          #err(e) -> (true, #err(e)),
+          #ok(ok, pos) -> if ok {
+            match pseq_get(s1.store.pbytes, pr.root, pos) {
+              #none -> {
+                (s2, oob) = session_alloc_val(s1, #atom(s1.atoms.out_of_bounds, []));
+                (true, #ok(s2, #next(#apply(oob)), frames))
+              },
+              b -> {
+                (s2, iv) = session_alloc_val(s1, #int(int_from_zed(b)));
+                (true, #ok(s2, #next(#apply(iv)), frames))
+              },
+            }
+          } else {
+            (s2, oob) = session_alloc_val(s1, #atom(s1.atoms.out_of_bounds, []));
+            (true, #ok(s2, #next(#apply(oob)), frames))
+          },
+        }
+      }
+    },
+    _ -> (false, #ok(s1, #next(#apply(base)), frames)),
+  }
+};
+
+/// Borrowed variable-index fast path (`TupleGet`, `At`, `MapGet`, `BytesGet`) (`apply_var_index_fast`).
+apply_var_index_fast(
+  s: EvalSession,
+  h: EvalHooks,
+  prim: Prim,
+  var: SymId,
+  idx_in: ValId,
+  frames: [Frame],
+) -> FrameStepRes = if session_in_fix_discovery(s) && value_contains_fix_pending(s.store.vals, idx_in) {
+  (s1, pa) = session_fix_pending_atom(s);
+  #ok(s1, #next(#apply(pa)), frames)
+} else {
+  is_key_op = match prim { #at -> true, #mapGet -> true, _ -> false };
+  norm_res: EvalOutcomeRes = if is_key_op && value_has_lazy(s.store.vals, idx_in) {
+    match normalize_key_if_lazy(s, h, idx_in) {
+      #brk(s1, b) -> break_to_outcome(#brk(s1, b)),
+      #ok(s1, nk) -> #ok(s1, #value(nk)),
+    }
+  } else { #ok(s, #value(idx_in)) };
+  match norm_res {
+    #err(e) -> #err(e),
+    #ok(s1, #undefinedDep(fid, dk)) -> #ok(s1, #suspend(#undefinedDep(fid, dk)), frames),
+    #ok(s1, #value(idx_val)) -> {
+      bv = session_lookup_var(s1, var);
+      if !bv.valid { #err(#unboundVar(var)) } else {
+        base = bv.val;
+        (handled, f_res) = try_var_index_fast_hit(s1, prim, base, idx_val, frames);
+        if handled { f_res } else {
+          match eval_prim_dispatch(s1, h, prim, [base, idx_val]) {
+            #err(e) -> #err(e),
+            #ok(s2, #value(v)) -> #ok(s2, #next(#apply(v)), frames),
+            #ok(s2, #undefinedDep(fid, dk)) -> #ok(s2, #suspend(#undefinedDep(fid, dk)), frames),
+          }
+        }
+      }
+    },
+  }
+};

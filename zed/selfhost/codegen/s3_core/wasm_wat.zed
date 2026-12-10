@@ -1,0 +1,125 @@
+//! Embedded WASI, argv, SIMD128, and `f32` WAT templates for `zed/selfhost/codegen/wasm/`.
+
+import codegen.s3_core.wasm_wat_core.{join_wat_chunks, wasm_wat_core};
+
+/// Chunks for `wasi.wat`.
+///
+/// ## Returns
+/// Exact WAT snippet.
+local wat_wasi_chunks() -> [Utf8String] = [
+  "(func $write (param $fd i32) (param $p i32) (param $n i32)\n  (local $k i",
+  "32)\n  block $done loop $again local.get $n i32.eqz br_if $done\n    i32.c",
+  "onst 0 local.get $p i32.store\n    i32.const 4 local.get $n i32.store\n   ",
+  " local.get $fd i32.const 0 i32.const 1 i32.const 8 call $fd_write\n    if",
+  " unreachable end\n    i32.const 8 i32.load local.tee $k i32.eqz if unreac",
+  "hable end\n    local.get $k local.get $n i32.gt_u if unreachable end\n    ",
+  "local.get $p local.get $k i32.add local.set $p\n    local.get $n local.ge",
+  "t $k i32.sub local.set $n br $again\n  end end)\n(func $print_int (param $",
+  "v i64)\n  (local $n i64) (local $p i32)\n  i32.const 63 i32.const 10 i32.s",
+  "tore8 i32.const 63 local.set $p\n  i64.const 0 local.get $v i64.sub local",
+  ".get $v local.get $v i64.const 0 i64.lt_s select local.set $n\n  loop $di",
+  "git\n    local.get $p i32.const 1 i32.sub local.tee $p\n    local.get $n i",
+  "64.const 10 i64.rem_u i32.wrap_i64 i32.const 48 i32.add i32.store8\n    l",
+  "ocal.get $n i64.const 10 i64.div_u local.tee $n i64.eqz i32.eqz br_if $d",
+  "igit end\n  local.get $v i64.const 0 i64.lt_s if\n    local.get $p i32.con",
+  "st 1 i32.sub local.tee $p i32.const 45 i32.store8 end\n  i32.const 1 loca",
+  "l.get $p i32.const 64 local.get $p i32.sub call $write)\n",
+];
+
+/// Chunks for `argv.wat`.
+///
+/// ## Returns
+/// Exact WAT snippet.
+local wat_argv_chunks() -> [Utf8String] = [
+  "(func $argv (result i64)\n  (local $vec i64) (local $ptrs i32) (local $bu",
+  "f i32)\n  (local $i i32) (local $n i32) (local $p i32) (local $len i32) (",
+  "local $s i64)\n  i32.const 0 i32.const 4 call $args_sizes_get if unreacha",
+  "ble end\n  i32.const 0 i32.load local.tee $n i32.const 8 i64.const 7 call",
+  " $seq local.set $vec\n  local.get $n i64.extend_i32_u i64.const 4 i64.mul",
+  " call $alloc local.set $ptrs\n  i32.const 4 i64.load32_u call $alloc loca",
+  "l.set $buf\n  local.get $ptrs local.get $buf call $args_get if unreachabl",
+  "e end\n  block $done loop $arg\n    local.get $i local.get $n i32.ge_u br_",
+  "if $done\n    local.get $ptrs local.get $i i32.const 4 i32.mul i32.add i3",
+  "2.load local.set $p\n    i32.const 0 local.set $len\n    block $end loop $",
+  "scan\n      local.get $p local.get $len i32.add i32.load8_u i32.eqz br_if",
+  " $end\n      local.get $len i32.const 1 i32.add local.set $len br $scan\n ",
+  "   end end\n    local.get $len i32.const 1 i64.const 5 call $seq local.te",
+  "e $s call $data\n    local.get $p local.get $len memory.copy\n    local.ge",
+  "t $vec local.get $i call $slot local.get $s i64.store\n    local.get $i i",
+  "32.const 1 i32.add local.set $i br $arg\n  end end local.get $vec)\n",
+];
+
+/// Chunks for `simd.wat`.
+///
+/// ## Returns
+/// Exact WAT snippet.
+local wat_simd_chunks() -> [Utf8String] = [
+  ";; The canonical byte intrinsics dispatch here for two 16-byte operands.",
+  "\n;; Other lengths retain the function's ordinary ZIR body.\n(func $swizzl",
+  "e16 (param $lut i64) (param $indices i64) (result i64)\n  (local $r i64)\n",
+  "  i32.const 16 i32.const 1 i64.const 6 call $seq local.tee $r call $data",
+  "\n  local.get $lut call $data v128.load local.get $indices call $data v12",
+  "8.load\n  i8x16.swizzle v128.store local.get $r)\n(func $dot16 (param $x i",
+  "64) (param $y i64) (result i64)\n  (local $a v128) (local $b v128) (local",
+  " $pairs v128)\n  local.get $x call $data v128.load local.set $a\n  local.g",
+  "et $y call $data v128.load local.set $b\n  local.get $a i16x8.extend_low_",
+  "i8x16_s local.get $b i16x8.extend_low_i8x16_s i32x4.dot_i16x8_s\n  local.",
+  "get $a i16x8.extend_high_i8x16_s local.get $b i16x8.extend_high_i8x16_s ",
+  "i32x4.dot_i16x8_s\n  i32x4.add local.tee $pairs i64x2.extend_low_i32x4_s\n",
+  "  local.get $pairs i64x2.extend_high_i32x4_s i64x2.add local.tee $pairs\n",
+  "  i64x2.extract_lane 0 local.get $pairs i64x2.extract_lane 1 i64.add cal",
+  "l $int)\n",
+];
+
+/// Chunks for `f32.wat`.
+///
+/// ## Returns
+/// Exact WAT snippet.
+local wat_f32_chunks() -> [Utf8String] = [
+  ";; Four tagged binary32 words occupy 32 bytes; gather their high 32-bit ",
+  "lanes.\n(func $four32 (param $p i32) (result v128)\n  local.get $p v128.lo",
+  "ad align=8 local.get $p v128.load offset=16 align=8\n  i8x16.shuffle 4 5 ",
+  "6 7 12 13 14 15 20 21 22 23 28 29 30 31)\n(func $eq_f32vec (param $a i64)",
+  " (param $b i64) (result i32)\n  (local $n i32) (local $i i32)\n  local.get",
+  " $a call $len local.tee $n local.get $b call $len i32.ne if i32.const 0 ",
+  "return end\n  block $tail loop $chunk\n    local.get $n local.get $i i32.s",
+  "ub i32.const 4 i32.lt_u br_if $tail\n    local.get $a local.get $i call $",
+  "slot call $four32\n    local.get $b local.get $i call $slot call $four32\n",
+  "    f32x4.eq i32x4.all_true i32.eqz if i32.const 0 return end\n    local.",
+  "get $i i32.const 4 i32.add local.set $i br $chunk\n  end end\n  block $don",
+  "e loop $element local.get $i local.get $n i32.eq br_if $done\n    local.g",
+  "et $a local.get $i call $slot i64.load call $as32\n    local.get $b local",
+  ".get $i call $slot i64.load call $as32 f32.ne if i32.const 0 return end\n",
+  "    local.get $i i32.const 1 i32.add local.set $i br $element\n  end end ",
+  "i32.const 1)\n",
+];
+
+/// Returns the exact `runtime.wat` template.
+///
+/// ## Returns
+/// Exact `runtime.wat` text.
+wat_template_core() -> Utf8String = wasm_wat_core();
+
+/// Returns the exact `wasi.wat` template.
+///
+/// ## Returns
+/// Exact `wasi.wat` text.
+wat_template_wasi() -> Utf8String = join_wat_chunks(wat_wasi_chunks());
+
+/// Returns the exact `argv.wat` template.
+///
+/// ## Returns
+/// Exact `argv.wat` text.
+wat_template_argv() -> Utf8String = join_wat_chunks(wat_argv_chunks());
+
+/// Returns the exact `simd.wat` template.
+///
+/// ## Returns
+/// Exact `simd.wat` text.
+wat_template_simd() -> Utf8String = join_wat_chunks(wat_simd_chunks());
+
+/// Returns the exact `f32.wat` template.
+///
+/// ## Returns
+/// Exact `f32.wat` text.
+wat_template_f32() -> Utf8String = join_wat_chunks(wat_f32_chunks());

@@ -1,0 +1,223 @@
+//! Executable Cranelift and MLIR lowering survey types and default pipeline definitions.
+//!
+//! Mirrors: crates/zed-codegen/src/strategy/catalog.rs
+
+import codegen.strategy.targets.{BackendKind};
+
+/// Effect of Zed static proofs on a backend lowering or optimization pass.
+///
+/// ## Variants
+/// - [#trivialized]: Eliminated or reduced to `O(1)` (`1`).
+/// - [#accelerated]: Drops to deterministic `O(n)` / `O(n log n)` (`2`).
+/// - [#unchanged]: Runs as standard target lowering (`3`).
+/// - [#disabledUnderCryptosafe]: Strictly disabled inside `@cryptosafe` (`4`).
+type ProofImpact = #trivialized | #accelerated | #unchanged | #disabledUnderCryptosafe;
+
+/// Returns the canonical discriminant tag (`1..=4`) for [p].
+///
+/// ## Params
+/// - [p]: Proof impact classification.
+///
+/// ## Returns
+/// Tag byte in `1..=4`.
+proof_impact_tag(p: ProofImpact) -> int = match p {
+  #trivialized -> 1,
+  #accelerated -> 2,
+  #unchanged -> 3,
+  #disabledUnderCryptosafe -> 4,
+};
+
+/// Asymptotic compile-time complexity class of a lowering pass.
+///
+/// ## Variants
+/// - [#o1]: Constant time (`1`).
+/// - [#oN]: Linear `O(n)` (`2`).
+/// - [#oNLogN]: Linearithmic `O(n log n)` (`3`).
+type ComplexityClass = #o1 | #oN | #oNLogN;
+
+/// Returns the canonical discriminant tag (`1..=3`) for [c].
+///
+/// ## Params
+/// - [c]: Complexity class.
+///
+/// ## Returns
+/// Tag byte in `1..=3`.
+complexity_class_tag(c: ComplexityClass) -> int = match c { #o1 -> 1, #oN -> 2, #oNLogN -> 3 };
+
+/// Strictly ordered backend lowering phases (`0..=6`).
+///
+/// ## Variants
+/// - [#midZirLegalize]: Phase `0`.
+/// - [#dialectConvert]: Phase `1`.
+/// - [#midEndOpt]: Phase `2`.
+/// - [#tileAndVectorize]: Phase `3`.
+/// - [#instructionSelect]: Phase `4`.
+/// - [#registerAllocate]: Phase `5`.
+/// - [#frameAbiEmit]: Phase `6`.
+type LoweringPhase = #midZirLegalize
+  | #dialectConvert
+  | #midEndOpt
+  | #tileAndVectorize
+  | #instructionSelect
+  | #registerAllocate
+  | #frameAbiEmit;
+
+/// Returns the numeric phase rank (`0..=6`) of [p].
+///
+/// ## Params
+/// - [p]: Lowering phase.
+///
+/// ## Returns
+/// Rank in `0..=6`.
+lowering_phase_rank(p: LoweringPhase) -> int[0..=6] = match p {
+  #midZirLegalize -> 0,
+  #dialectConvert -> 1,
+  #midEndOpt -> 2,
+  #tileAndVectorize -> 3,
+  #instructionSelect -> 4,
+  #registerAllocate -> 5,
+  #frameAbiEmit -> 6,
+};
+
+/// Mid/Low-ZIR construct mapped across both Cranelift and MLIR lowering paths.
+///
+/// ## Variants
+/// - [#fam]..[#perceusRcTrmcReuse]: All 12 surveyed ZIR constructs.
+type ZirConstruct = #fam
+  | #reindex
+  | #fold
+  | #gen
+  | #parBool
+  | #parFork
+  | #dagSchedule
+  | #zirLayoutAffine
+  | #zirLayoutSwizzled
+  | #fixedQuantBilinear
+  | #cryptosafeCt
+  | #perceusRcTrmcReuse;
+
+/// Returns the ordered 12-element list of all [ZirConstruct] variants.
+///
+/// ## Returns
+/// All 12 surveyed [ZirConstruct]s.
+all_zir_constructs() -> [ZirConstruct] = [
+  #fam,
+  #reindex,
+  #fold,
+  #gen,
+  #parBool,
+  #parFork,
+  #dagSchedule,
+  #zirLayoutAffine,
+  #zirLayoutSwizzled,
+  #fixedQuantBilinear,
+  #cryptosafeCt,
+  #perceusRcTrmcReuse,
+];
+
+/// Exhaustive lowering pass identifier spanning Cranelift, MLIR, and forbidden passes.
+///
+/// ## Variants
+/// - [#clifPreopt]..[#galacticMatmulCrossover]: All 23 exhaustive `LoweringPassId` variants.
+type LoweringPassId = #clifPreopt
+  | #clifEgraphMidEnd
+  | #clifIsleSelect
+  | #clifRegalloc2Backtrack
+  | #clifRegalloc2Fastalloc
+  | #clifFrameSlotLower
+  | #clifAbiTailCall
+  | #mlirZirToLinalgScfArith
+  | #mlirLinalgTileToVector
+  | #mlirLinalgToGpu
+  | #mlirScfVectorToLlvm
+  | #mlirGpuToDeviceBinary
+  | #mlirCryptosafeCtGuard
+  | #emitHwFpuOps
+  | #emitParFork(int)
+  | #emitAffineStrideStep(bool)
+  | #emitExactAffineXorSwizzle
+  | #secretBranchIfConvert
+  | #secretIndexedLookup
+  | #secretAbsorbingZeroShortCircuit
+  | #compileTimeTensorRankSearch
+  | #borderRankDegeneration
+  | #galacticMatmulCrossover(int);
+
+/// Returns the exhaustive `u32` payload folded into canonical plan digests for [p].
+///
+/// ## Params
+/// - [p]: Lowering pass identifier.
+///
+/// ## Returns
+/// Payload integer (`est_us`, `is_affine`, `log2_crossover`, or `0`).
+lowering_pass_payload_u32(p: LoweringPassId) -> int = match p {
+  #emitParFork(est_us) -> est_us,
+  #emitAffineStrideStep(is_affine) -> if is_affine then 1 else 0,
+  #galacticMatmulCrossover(log2_x) -> log2_x,
+  _ -> 0,
+};
+
+/// Complete survey metadata for one [LoweringPassId].
+///
+/// ## Fields
+/// - [id]: Pass identifier.
+/// - [backend]: Primary backend path.
+/// - [name]: Canonical stable pass name.
+/// - [phase]: Ordered lowering phase (`0..=6`).
+/// - [proof_impact]: Proof impact classification.
+/// - [complexity]: Compile-time complexity class.
+/// - [requires_fpu]: Whether hardware FPU instructions are required.
+/// - [secret_safe]: Whether pass is admissible under `@cryptosafe`.
+/// - [mlir_dialect]: Optional MLIR dialect name.
+struct PassDescriptor {
+  id: LoweringPassId,
+  backend: BackendKind,
+  name: Utf8String,
+  phase: LoweringPhase,
+  proof_impact: ProofImpact,
+  complexity: ComplexityClass,
+  requires_fpu: bool,
+  secret_safe: bool,
+  mlir_dialect: Utf8String | #none,
+}
+
+/// Dual-path lowering mapping for one [ZirConstruct].
+///
+/// ## Fields
+/// - [construct]: Surveyed ZIR construct.
+/// - [name]: Stable construct name.
+/// - [cranelift_passes]: Ordered Cranelift pass sequence.
+/// - [mlir_passes]: Ordered MLIR pass sequence.
+/// - [proof_unlock]: Static proof unlock description.
+/// - [cryptosafe_restriction]: Optional `@cryptosafe` restriction note.
+struct ConstructLoweringEntry {
+  construct: ZirConstruct,
+  name: Utf8String,
+  cranelift_passes: [LoweringPassId],
+  mlir_passes: [LoweringPassId],
+  proof_unlock: Utf8String,
+  cryptosafe_restriction: Utf8String | #none,
+}
+
+/// Returns the default `OptLevel::Speed` Cranelift pass sequence.
+///
+/// ## Returns
+/// 6-pass Cranelift default pipeline.
+cranelift_default_pipeline() -> [LoweringPassId] = [
+  #clifPreopt,
+  #clifEgraphMidEnd,
+  #clifIsleSelect,
+  #clifRegalloc2Backtrack,
+  #clifFrameSlotLower,
+  #clifAbiTailCall,
+];
+
+/// Returns the default CPU MLIR dialect lowering sequence.
+///
+/// ## Returns
+/// 3-pass MLIR CPU pipeline.
+mlir_default_pipeline() -> [LoweringPassId] = [
+  #mlirZirToLinalgScfArith,
+  #mlirLinalgTileToVector,
+  #mlirScfVectorToLlvm,
+];

@@ -1,0 +1,338 @@
+//! Single-node RVSDG-to-SSA dispatch and parameter unpacking backing `codegen.ssa_lower`.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_lower.rs
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  convert_repr_ir,
+  func_val_map_get,
+  func_val_map_insert,
+  ir_seal_block,
+  ir_switch_to_block,
+};
+
+import codegen.s3_core.error.{CodegenError};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_node, module_opt_plan_repr};
+
+import codegen.s3_core.zir_nav.{s3_else_arms, s3_node_at, s3_node_ins, s3_node_outs, s3_region_at};
+
+import codegen.ssa_ctrl.{emit_direct_apply, emit_else_dispatch, emit_gamma_skeleton, emit_theta_skeleton};
+
+import codegen.ssa_lower_ext.{LowerExtState, lower_lambda_node};
+
+import codegen.ssa_lower_frame.{emit_box_alloc_zeroed, emit_write_hole_slot};
+
+import codegen.ssa_lower_fuel.ledger.{FuelRcLedger, fuel_rc_ledger_after_node, fuel_rc_ledger_before_node};
+
+import codegen.ssa_lower_par_bool.{ParBoolLowerState, emit_par_bool_dispatch};
+
+import codegen.ssa_ports.{emit_port_call};
+
+import codegen.ssa_prim.{emit_const, emit_const_scalar, emit_prim};
+
+import codegen.ssa_share.{ShareLowerIndex, emit_node_promotions};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.rc_model.{ModuleRcPlan};
+
+/// Unpacks raw entry block parameter registers (starting at slot 1 after `ctx`) into [SsaVal]s.
+///
+/// ## Params
+/// - [raw_ps]: Raw entry register IDs (`raw_ps[0] == ctx`).
+/// - [p_reprs]: Declared parameter representations.
+///
+/// ## Returns
+/// Unpacked `[SsaVal]` list matching [p_reprs].
+unpack_entry_vals(raw_ps: [int], p_reprs: [ValRepr]) -> [SsaVal] {
+  loop i {
+    initial .pos = 1;
+    initial .out: [SsaVal] = [];
+    while i < p_reprs.len;
+    rp = p_reprs[i] else #outOfBounds -> #boxedWord;
+    match rp {
+      #unboxedUnit -> {
+        out' = out.push(#unit);
+      },
+      #boxedWord -> {
+        t = raw_ps[pos] else #outOfBounds -> 0;
+        p = raw_ps[pos + 1] else #outOfBounds -> 0;
+        out' = out.push(#wordReg(t, p));
+        pos' = pos + 2;
+      },
+      _ -> {
+        r = raw_ps[pos] else #outOfBounds -> 0;
+        sv = match rp {
+          #unboxedBool -> #boolReg(r),
+          #unboxedF32 -> #f32Reg(r),
+          #unboxedF64 -> #f64Reg(r),
+          #unboxedAtom -> #atomReg(r),
+          _ -> #i64Reg(r),
+        };
+        out' = out.push(sv);
+        pos' = pos + 1;
+      },
+    };
+  }.out
+}
+
+/// Lowers one control-flow node (`Gamma`, `Theta`, `ElseHandle`, `ParBool`).
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [opt]: Optimization plan.
+/// - [pb]: ParBool lower state.
+/// - [nid]: Node ID.
+/// - [ctx_reg]: Runtime context register.
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ins]: Node input `ValueId`s.
+/// - [outs]: Node output `ValueId`s.
+/// - [out_repr]: First output representation.
+///
+/// ## Returns
+/// Pair `(updated_func, output_ssa_vals)`.
+local lower_ctrl_node(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  pb: ParBoolLowerState,
+  nid: NodeId,
+  ctx_reg: int,
+  f: IrFunc,
+  vmap: FuncValMap,
+  ins: [int],
+  outs: [int],
+  out_repr: ValRepr,
+) -> (IrFunc, [SsaVal]) {
+  nd = s3_node_at(zir, nid);
+  orps = loop i {
+    initial .acc: [ValRepr] = [];
+    while i < outs.len;
+    acc' = acc.push(module_opt_plan_repr(opt, outs[i] else #outOfBounds -> 0));
+  }.acc;
+  match nd.kind {
+    #gamma(brs) -> {
+      sel = if ins.len > 0 {
+        match func_val_map_get(vmap, ins[0] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit }
+      } else { #unit };
+      t = emit_gamma_skeleton(f, sel, brs.len, orps);
+      (fa, _ab, mb, msvs) = t;
+      (ir_seal_block(ir_switch_to_block(fa, mb), mb), msvs)
+    },
+    #theta(_) -> {
+      init_vs = loop i {
+        initial .acc: [SsaVal] = [];
+        while i < ins.len;
+        v = ins[i] else #outOfBounds -> -1;
+        acc' = acc.push(match func_val_map_get(vmap, v) { #some(sv) -> sv, #none -> #unit });
+      }.acc;
+      t = emit_theta_skeleton(f, init_vs, orps);
+      (fa, hdr, ex, hvs) = t;
+      (ir_seal_block(ir_switch_to_block(ir_seal_block(fa, hdr), ex), ex), hvs)
+    },
+    #elseHandle(_, arms, _) -> {
+      p = emit_else_dispatch(f, ctx_reg, #unit, s3_else_arms(zir, arms), out_repr);
+      (p[0], [p[1]])
+    },
+    #parBool(op, full_scan, brs) -> {
+      p = emit_par_bool_dispatch(f, ctx_reg, op, full_scan, [], brs.len, out_repr, pb.by_node.contains(nid));
+      (p[0], [p[1]])
+    },
+    _ -> (f, [#unit]),
+  }
+}
+
+/// Dispatches one live non-const-folded node [nid] inside [lower_single_node].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [rc]: Verified RC plan.
+/// - [opt]: Optimization plan.
+/// - [share]: Share lower index.
+/// - [atoms]: Built-in atom table.
+/// - [pb]: ParBool lower state.
+/// - [rid]: Enclosing region ID.
+/// - [nid]: Node ID.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table register.
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ext]: Extension state.
+/// - [ins]: Input value IDs.
+/// - [outs]: Output value IDs.
+/// - [out_repr]: Target output representation.
+///
+/// ## Returns
+/// `#ok((f, ext, out_svs, has_lam, has_ind))` or `#err(CodegenError)`.
+local dispatch_live_node(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  share: ShareLowerIndex,
+  atoms: AtomTable,
+  pb: ParBoolLowerState,
+  rid: RegionId,
+  nid: NodeId,
+  ctx_reg: int,
+  atoms_reg: int,
+  f: IrFunc,
+  vmap: FuncValMap,
+  ext: LowerExtState,
+  ins: [int],
+  outs: [int],
+  out_repr: ValRepr,
+) -> #ok((IrFunc, LowerExtState, [SsaVal], bool, bool)) | #err(CodegenError) {
+  nopt = module_opt_plan_node(opt, nid);
+  match s3_node_at(zir, nid).kind {
+    #constVal(cid) -> match emit_const(f, zir, ctx_reg, atoms_reg, cid, out_repr) {
+      #err(e) -> #err(e),
+      #ok(p) -> #ok((p[0], ext, [p[1]], false, false)),
+    },
+    #loadParam(idx) -> {
+      pv = s3_region_at(zir, rid).params[idx] else #outOfBounds -> -1;
+      sv = match func_val_map_get(vmap, pv) { #some(v) -> v, #none -> #unit };
+      pc = convert_repr_ir(f, sv, out_repr);
+      #ok((pc[0], ext, [pc[1]], false, false))
+    },
+    #returnNode -> #ok((f, ext, [], false, false)),
+    #prim(#boxAllocZeroed) -> {
+      p = emit_box_alloc_zeroed(f, vmap, ctx_reg, atoms_reg, ins);
+      #ok((p[0], ext, [p[1]], false, false))
+    },
+    #prim(#writeHoleSlot) -> {
+      p = emit_write_hole_slot(f, vmap, ctx_reg, atoms_reg, ins);
+      #ok((p[0], ext, [p[1]], false, false))
+    },
+    #prim(op) -> match emit_prim(f, rc, vmap, ctx_reg, atoms_reg, nid, op, ins, nopt, out_repr) {
+      #err(e) -> #err(e),
+      #ok(p) -> #ok((p[0], ext, [p[1]], false, false)),
+    },
+    #apply(#direct(cfid)) -> {
+      p = emit_direct_apply(f, zir, opt, vmap, ctx_reg, cfid, ins, outs, -1);
+      #ok((p[0], ext, p[1], false, false))
+    },
+    #apply(#indirect) -> {
+      p = emit_direct_apply(f, zir, opt, vmap, ctx_reg, 0, ins, outs, -1);
+      #ok((p[0], ext, p[1], false, true))
+    },
+    #lambda(_, arity, _) -> {
+      t = lower_lambda_node(f, ext, vmap, ctx_reg, atoms_reg, nid, nid, arity, ins);
+      (fa, ex2, sv) = t;
+      #ok((fa, ex2, [sv], true, false))
+    },
+    #portCall(port, pop) -> match emit_port_call(
+      f,
+      zir,
+      opt,
+      share,
+      atoms,
+      vmap,
+      ctx_reg,
+      atoms_reg,
+      port,
+      pop,
+      ins,
+      outs,
+    ) {
+      #err(e) -> #err(e),
+      #ok(p) -> #ok((p[0], ext, p[1], false, false)),
+    },
+    _ -> {
+      p = lower_ctrl_node(zir, opt, pb, nid, ctx_reg, f, vmap, ins, outs, out_repr);
+      #ok((p[0], ext, p[1], false, false))
+    },
+  }
+}
+
+/// Lowers one scheduled node [nid] inside region [rid] of [f], updating `(f, vmap, ext, ledger)`.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [rc]: Verified RC plan.
+/// - [opt]: Optimization plan.
+/// - [share]: Share lower index.
+/// - [atoms]: Built-in atom table.
+/// - [pb]: ParBool lower state.
+/// - [rid]: Enclosing region ID.
+/// - [nid]: Node ID to lower.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table register.
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ext]: Extension state.
+/// - [ledger]: Fuel RC ledger.
+///
+/// ## Returns
+/// `#ok((f, vmap, ext, ledger, has_lam, has_ind))` or `#err(CodegenError)`.
+lower_single_node(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  share: ShareLowerIndex,
+  atoms: AtomTable,
+  pb: ParBoolLowerState,
+  rid: RegionId,
+  nid: NodeId,
+  ctx_reg: int,
+  atoms_reg: int,
+  f: IrFunc,
+  vmap: FuncValMap,
+  ext: LowerExtState,
+  ledger: FuelRcLedger,
+) -> #ok((IrFunc, FuncValMap, LowerExtState, FuelRcLedger, bool, bool)) | #err(CodegenError) {
+  nopt = module_opt_plan_node(opt, nid);
+  if nopt.is_dead { #ok((f, vmap, ext, ledger, false, false)) } else {
+    ins = s3_node_ins(zir, nid);
+    outs = s3_node_outs(zir, nid);
+    out_repr = if outs.len > 0 { module_opt_plan_repr(opt, outs[0] else #outOfBounds -> 0) } else {
+      #unboxedUnit
+    };
+    f_p = emit_node_promotions(f, share, vmap, ctx_reg, nid);
+    l1 = fuel_rc_ledger_before_node(ledger, zir, rc, nid, false);
+    step_res = match nopt.const_fold {
+      #some(cs) -> {
+        p = emit_const_scalar(f_p, cs, out_repr);
+        svs: [SsaVal] = [p[1]];
+        #ok((p[0], ext, svs, false, false))
+      },
+      #none -> dispatch_live_node(
+        zir,
+        rc,
+        opt,
+        share,
+        atoms,
+        pb,
+        rid,
+        nid,
+        ctx_reg,
+        atoms_reg,
+        f_p,
+        vmap,
+        ext,
+        ins,
+        outs,
+        out_repr,
+      ),
+    };
+    match step_res {
+      #err(e) -> #err(e),
+      #ok(res) -> {
+        (f1, ex2, out_svs, hl, hi) = res;
+        vm2 = loop i {
+          initial .m = vmap;
+          while i < outs.len;
+          sv = out_svs[i] else #outOfBounds -> #unit;
+          m' = func_val_map_insert(m, outs[i] else #outOfBounds -> 0, sv);
+        }.m;
+        l2 = fuel_rc_ledger_after_node(l1, zir, rc, nid, false);
+        #ok((f1, vm2, ex2, l2, hl, hi))
+      },
+    }
+  }
+}

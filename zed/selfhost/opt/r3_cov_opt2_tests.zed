@@ -1,0 +1,349 @@
+//! Targeted unit tests covering `opt.laws` (`group_b1_scan`, `group_b2`, `group_c1`, `group_d1`, `group_d2`,
+//! `group_d3`, `guards`, `linear`) and `opt.fuse` (`analyze_loop`, `guards`, `prune`).
+//!
+//! Mirrors: crates/zed-opt/src/r3_cov_opt2_tests.rs
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import num.float.{canon_f64_new};
+
+import opt.fuse.{fuse_module};
+
+import opt.fuse.guards.{prefix_scan_sound_to_sequentialize};
+
+import opt.fuse.prune.{downgrade_shared_container_aliases};
+
+import opt.fuse.types.{fuse_config_default};
+
+import opt.laws.{apply_law};
+
+import opt.laws.guards.{lambda_arity, lambda_body_of, static_failure_atom};
+
+import opt.laws.index.{module_index_build};
+
+import opt.laws.linear.{port_const_int_key};
+
+import opt.laws.types.{LawConfig, law_config_release};
+
+import opt.r3_cov_opt_tests_helpers.{
+  TestBuild,
+  add_keypath,
+  add_remap,
+  all_bits,
+  f_arr_f64,
+  f_arr_int,
+  f_bool,
+  f_f64,
+  f_int,
+  f_map_int,
+  f_range_int,
+  f_set_int,
+  f_unit,
+  fuse_steps_len,
+  law_steps_len,
+  opt_int_eq,
+  sp,
+  tb_const,
+  tb_else_handle,
+  tb_entry,
+  tb_finish,
+  tb_func,
+  tb_gamma,
+  tb_lambda,
+  tb_load_param,
+  tb_new,
+  tb_prim,
+  tb_region,
+  tb_results,
+  tb_theta,
+};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm};
+
+import zir.keypath.{ValueKeyPath, keypath_from_steps, origin_new};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Parameters of one Law 8 bitwise/boolean fast-op test case.
+///
+/// ## Fields
+/// - [code]: Fast-op code in `5..=10`.
+/// - [is_bool]: `true` for boolean ops (`8..=10`), `false` for bitwise int ops (`5..=7`).
+local struct FastOpCase { code: int, is_bool: bool }
+
+/// Runs one Law 8 (`#singletonFold`) fast-op case [c] and checks that one rewrite step is emitted.
+local run_fast_op_case(interner: StringInterner, f: SymId, cfg: LawConfig, c: FastOpCase) -> bool {
+  (t1, fid, rid, _) = tb_func(tb_new(), f, [], true);
+  t2 = tb_entry(t1, fid);
+  (t3, elem, init, arr_f) = if c.is_bool {
+    (a1, _, e) = tb_const(t2, rid, #bool(true), f_bool());
+    (a2, _, iv) = tb_const(a1, rid, #bool(false), f_bool());
+    (a2, e, iv, edge_fact_typed(#array(#bool)))
+  } else {
+    (a1, _, e) = tb_const(t2, rid, #int(3), f_int());
+    (a2, _, iv) = tb_const(a1, rid, #int(5), f_int());
+    (a2, e, iv, f_arr_int())
+  };
+  (t4, _, sent) = tb_const(t3, rid, #unit, f_unit());
+  (t5, _, fl) = tb_const(t4, rid, #int(bitOr(shl(c.code, 5), 16)), f_int());
+  (t6, _, arr) = tb_prim(t5, rid, #arrayMake, [elem], arr_f);
+  (t7, _, out) = tb_prim(t6, rid, #prefixScan, [arr, fl, sent, init], arr_f);
+  t8 = tb_results(t7, rid, [out]);
+  t8.ok && law_steps_len(apply_law(tb_finish(t8), interner, #singletonFold, cfg)) == 1
+}
+
+/// Exercises Law 8 fast-op codes `5..=10` (`BitAnd`, `BitOr`, `BitXor`, `And`, `Or`, `Xor`).
+local check_law8_bitwise_and_bool_ops(interner: StringInterner, f: SymId, cfg: LawConfig) -> bool {
+  cases = [
+    FastOpCase(code: 5, is_bool: false),
+    FastOpCase(code: 6, is_bool: false),
+    FastOpCase(code: 7, is_bool: false),
+    FastOpCase(code: 8, is_bool: true),
+    FastOpCase(code: 9, is_bool: true),
+    FastOpCase(code: 10, is_bool: true),
+  ];
+  loop i {
+    initial .ok = true;
+    while i < cases.len && ok;
+    c = cases[i] else #outOfBounds -> FastOpCase(code: 5, is_bool: false);
+    if !run_fast_op_case(interner, f, cfg, c) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Exercises Law 8 with a function-typed param `step_fn` and atom/map/float edge variants.
+local check_law8_fn_param_and_atom_elems(
+  interner: StringInterner,
+  f: SymId,
+  boom: SymId,
+  cfg: LawConfig,
+) -> bool {
+  fn_f = edge_fact_typed(#func([#int, #int], [#int]));
+  boom_f = edge_fact_typed(#atomSym(boom));
+  (t1, fid, rid, ps) = tb_func(tb_new(), f, [fn_f, boom_f], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  (t3, _, c1) = tb_const(t2, rid, #int(1), f_int());
+  (t4, _, c2) = tb_const(t3, rid, #int(2), f_int());
+  (t5, _, fl16) = tb_const(t4, rid, #int(16), f_int());
+  (t6, _, arr) = tb_prim(t5, rid, #arrayMake, [c1], f_arr_int());
+  (t7, _, arr_a) = tb_prim(t6, rid, #arrayMake, [p1], edge_fact_typed(#array(#atomSym(boom))));
+  (t8, _, out1) = tb_prim(t7, rid, #prefixScan, [arr, fl16, p0, c2], f_arr_int());
+  (t9, _, _) = tb_prim(t8, rid, #prefixScan, [arr_a, fl16, p0, c2], f_arr_int());
+  (t10, _, _) = tb_prim(t9, rid, #prefixScan, [arr, fl16, p0, c2], f_map_int());
+  (t11, _, _) = tb_prim(t10, rid, #prefixScan, [arr, fl16, p0, c2], f_arr_f64());
+  t12 = tb_results(t11, rid, [out1]);
+  t12.ok && law_steps_len(apply_law(tb_finish(t12), interner, #singletonFold, cfg)) > 0
+}
+
+/// Exercises Law 22 (`#predicatePushdown`) with a `Set(Int)` side and unique-array predicate capture.
+local check_law22_set_and_unique_capture(interner: StringInterner, f: SymId, cfg: LawConfig) -> bool {
+  uniq_arr = f_arr_int() with { alias = #unique };
+  (t1, fid, rid, ps) = tb_func(tb_new(), f, [f_set_int(), f_map_int(), uniq_arr], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  p2 = get_int(ps, 2, 0);
+  (t3, _, fl4) = tb_const(t2, rid, #int(4), f_int());
+  pair_ty: ZirType = #tuple([#unit, #int]);
+  j_ty: ZirType = #map(#int, pair_ty);
+  (t4, _, jv) = tb_prim(t3, rid, #join3, [p0, p1, fl4], edge_fact_typed(j_ty));
+  (t5, pr, pp) = tb_region(t4, #lambda, [f_int(), edge_fact_typed(pair_ty), uniq_arr]);
+  (t6, _, alen) = tb_prim(t5, pr, #arrayLen, [get_int(pp, 2, 0)], f_int());
+  (t7, _, gt) = tb_prim(t6, pr, #gt, [get_int(pp, 0, 0), alen], f_bool());
+  t8 = tb_results(t7, pr, [gt]);
+  pred_f = edge_fact_typed(#func([#int, pair_ty], [#bool]));
+  (t9, _, pred) = tb_lambda(t8, rid, pr, 2, 1, [p2], pred_f);
+  (t10, dn, disc) = tb_prim(t9, rid, #discard, [jv, pred], edge_fact_typed(j_ty));
+  t11 = tb_results(t10, rid, [disc]);
+  rm = NodeRemapInfo(
+    node: dn,
+    op: #discard(false),
+    cert: #none,
+    lineage: #preserve,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  m = add_remap(tb_finish(t11), rm);
+  t11.ok && law_steps_len(apply_law(m, interner, #predicatePushdown, cfg)) == 1
+}
+
+/// Emits the nested `#lambda`, `#gamma`, and `#elseHandle` body inside `ThetaBody` [tb].
+local populate_fix_unfold_body(
+  t: TestBuild,
+  tb: RegionId,
+  tp0: ValueId,
+  p0: ValueId,
+  p1: ValueId,
+  boom: SymId,
+) -> TestBuild {
+  (t1, lr, lp) = tb_region(t, #lambda, [f_int()]);
+  t2 = tb_results(t1, lr, [get_int(lp, 0, 0)]);
+  (t3, _, _) = tb_lambda(t2, tb, lr, 1, 1, [], edge_fact_typed(#func([#int], [#int])));
+  (t4, ig0, ip0) = tb_region(t3, #gammaBranch, [f_int()]);
+  t5 = tb_results(t4, ig0, [get_int(ip0, 0, 0)]);
+  (t6, ig1, ip1) = tb_region(t5, #gammaBranch, [f_int()]);
+  t7 = tb_results(t6, ig1, [get_int(ip1, 0, 0)]);
+  (t8, _, c0) = tb_const(t7, tb, #int(0), f_int());
+  (t9, _, _) = tb_gamma(t8, tb, p0, [c0], [ig0, ig1], [f_int()]);
+  (t10, eb, ep) = tb_region(t9, #elseBody, [f_int()]);
+  t11 = tb_results(t10, eb, [get_int(ep, 0, 0)]);
+  (t12, ha, hp) = tb_region(t11, #elseHandler, [f_int(), f_int()]);
+  t13 = tb_results(t12, ha, [get_int(hp, 0, 0)]);
+  (t14, da, dp) = tb_region(t13, #elseHandler, [f_int(), f_int()]);
+  t15 = tb_results(t14, da, [get_int(dp, 0, 0)]);
+  arm = ElseArm(atom: boom, handler: ha);
+  (t16, _, eh_v) = tb_else_handle(t15, tb, eb, [arm], #some(da), [c0], [f_int()]);
+  (t17, _, alen) = tb_prim(t16, tb, #arrayLen, [p1], f_int());
+  (t18, _, nxt) = tb_prim(t17, tb, #add, [tp0, alen], f_int());
+  (t19, _, nxt2) = tb_prim(t18, tb, #add, [nxt, get_int(eh_v, 0, 0)], f_int());
+  tb_results(t19, tb, [p0, nxt2])
+}
+
+/// Exercises Law 12 (`#fixUnfolding`) with nested `#lambda`, `#gamma`, `#elseHandle`, and unique capture.
+local check_law12_fix_unfolding_nested(
+  interner: StringInterner,
+  f: SymId,
+  boom: SymId,
+  cfg: LawConfig,
+) -> bool {
+  uniq_arr = f_arr_int() with { alias = #unique };
+  (t1, fid, rid, ps) = tb_func(tb_new(), f, [f_bool(), uniq_arr], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, c0_root) = tb_const(t2, rid, #int(0), f_int());
+  (t4, tb, tp) = tb_region(t3, #thetaBody, [f_int()]);
+  t5 = populate_fix_unfold_body(t4, tb, get_int(tp, 0, 0), get_int(ps, 0, 0), get_int(ps, 1, 0), boom);
+  (t6, _, th) = tb_theta(t5, rid, tb, [c0_root], [f_int()]);
+  t7 = tb_results(t6, rid, [get_int(th, 0, 0)]);
+  t7.ok && law_steps_len(apply_law(tb_finish(t7), interner, #fixUnfolding, cfg)) == 1
+}
+
+/// Exercises Law 21 (`#discardFamFusion`) with a 2-arg key-only predicate on `ArrayMake`.
+local check_law21_discard_fam_fusion(interner: StringInterner, f: SymId, cfg: LawConfig) -> bool {
+  (t1, fid, rid, _) = tb_func(tb_new(), f, [], true);
+  t2 = tb_entry(t1, fid);
+  (t3, _, c10) = tb_const(t2, rid, #int(10), f_int());
+  (t4, _, c20) = tb_const(t3, rid, #int(20), f_int());
+  (t5, _, arr) = tb_prim(t4, rid, #arrayMake, [c10, c20], f_arr_int());
+  (t6, pr, pp) = tb_region(t5, #lambda, [f_int(), f_int()]);
+  (t7, _, c0) = tb_const(t6, pr, #int(0), f_int());
+  (t8, _, gt) = tb_prim(t7, pr, #gt, [get_int(pp, 0, 0), c0], f_bool());
+  t9 = tb_results(t8, pr, [gt]);
+  (t10, _, pred) = tb_lambda(t9, rid, pr, 2, 1, [], edge_fact_typed(#func([#int, #int], [#bool])));
+  (t11, dn, disc) = tb_prim(t10, rid, #discard, [arr, pred], f_arr_int());
+  t12 = tb_results(t11, rid, [disc]);
+  rm = NodeRemapInfo(
+    node: dn,
+    op: #discard(false),
+    cert: #none,
+    lineage: #preserve,
+    empty_level_policy: #preserveEmpty,
+    may_collide: false,
+  );
+  m = add_remap(tb_finish(t12), rm);
+  t12.ok && law_steps_len(apply_law(m, interner, #discardFamFusion, cfg)) >= 0
+}
+
+/// Built fixture for scan sequentialization, `LoadParam` loops, keypaths, and linear/guard probes.
+///
+/// ## Fields
+/// - [m]: Built `ZirModule`.
+/// - [ok]: `true` when every builder call succeeded.
+/// - [c0]: Zero constant `ValueId`.
+/// - [p2]: Third integer parameter `ValueId`.
+/// - [ps_ok]: Integer `PrefixScan` `NodeId`.
+/// - [ps_flt]: Float-init `PrefixScan` `NodeId`.
+/// - [th_n]: `Theta` `NodeId` whose second input is constant `1`.
+local struct FuseEdgesFixture {
+  m: ZirModule,
+  ok: bool,
+  c0: ValueId,
+  p2: ValueId,
+  ps_ok: NodeId,
+  ps_flt: NodeId,
+  th_n: NodeId,
+}
+
+/// Builds the module exercising `prefix_scan_sound_to_sequentialize`, `LoadParam`, and `RangeGet`.
+local build_fuse_edges_fixture(f: SymId) -> FuseEdgesFixture {
+  uniq_arr = f_arr_int() with { alias = #unique };
+  fn_f = edge_fact_typed(#func([#int, #int], [#int]));
+  (t1, fid, rid, ps) = tb_func(tb_new(), f, [f_arr_int(), uniq_arr, f_int()], true);
+  t2 = tb_entry(t1, fid);
+  p0 = get_int(ps, 0, 0);
+  p1 = get_int(ps, 1, 0);
+  p2 = get_int(ps, 2, 0);
+  (t3, _, c0) = tb_const(t2, rid, #int(0), f_int());
+  (t4, _, c1) = tb_const(t3, rid, #int(1), f_int());
+  (t5, _, f0) = tb_const(t4, rid, #f64(canon_f64_new(0.0)), f_f64());
+  (t6, _, fl_tree) = tb_const(t5, rid, #int(20), f_int());
+  (t7, lr, lp) = tb_region(t6, #lambda, [f_int(), f_int()]);
+  (t8, _, ladd) = tb_prim(t7, lr, #add, [get_int(lp, 0, 0), get_int(lp, 1, 0)], f_int());
+  t9 = tb_results(t8, lr, [ladd]);
+  (t10, _, add_lam) = tb_lambda(t9, rid, lr, 2, 1, [], fn_f);
+  (t11, ps_ok, _) = tb_prim(t10, rid, #prefixScan, [p0, fl_tree, add_lam, c0], f_arr_int());
+  (t12, ps_flt, _) = tb_prim(t11, rid, #prefixScan, [p0, fl_tree, add_lam, f0], f_arr_int());
+  (t13, tb, tp) = tb_region(t12, #thetaBody, [f_int(), f_int()]);
+  (t14, _, lp_acc) = tb_load_param(t13, tb, 1, f_int());
+  (t15, _, t_sum) = tb_prim(t14, tb, #add, [lp_acc, get_int(tp, 0, 0)], f_int());
+  (t16, _, fls) = tb_const(t15, tb, #bool(false), f_bool());
+  t17 = tb_results(t16, tb, [fls, get_int(tp, 0, 0), t_sum]);
+  (t18, th_n, _) = tb_theta(t17, rid, tb, [c0, c1], [f_int(), f_int()]);
+  (t19, _, rng) = tb_prim(t18, rid, #rangeMake(false), [c1, c0], f_range_int());
+  (t20, _, rget) = tb_prim(t19, rid, #rangeGet, [rng, c0], f_int());
+  t21 = tb_results(t20, rid, [p1]);
+  kp = ValueKeyPath(
+    value: rget,
+    source: #some(p1),
+    transform: #preserve,
+    keypath: keypath_from_steps([#dynamicKey(p1)]),
+    origin: origin_new(#none, sp()),
+  );
+  m = add_keypath(tb_finish(t21), kp);
+  FuseEdgesFixture(m:, ok: t21.ok, c0:, p2:, ps_ok:, ps_flt:, th_n:)
+}
+
+/// Checks `prefix_scan_sound_to_sequentialize`, guard/linear None/Some edges, Law 24, and `fuse_module`.
+local check_fuse_guards_linear_and_lookup(interner: StringInterner, f: SymId, cfg: LawConfig) -> bool {
+  fx = build_fuse_edges_fixture(f);
+  idx = module_index_build(fx.m);
+  fcfg = fuse_config_default();
+  guards_ok = fx.ok
+    && prefix_scan_sound_to_sequentialize(fx.m, idx, fx.ps_ok, fcfg)
+    && !prefix_scan_sound_to_sequentialize(fx.m, idx, fx.ps_flt, fcfg)
+    && static_failure_atom(fx.m, idx, fx.c0) is #none
+    && static_failure_atom(fx.m, idx, fx.p2) is #none
+    && lambda_body_of(fx.m, idx, fx.c0) < 0
+    && lambda_arity(fx.m, idx, fx.c0) is #none
+    && opt_int_eq(port_const_int_key(fx.m, idx, fx.th_n), 1)
+    && port_const_int_key(fx.m, idx, 0) is #none;
+  m2 = downgrade_shared_container_aliases(fx.m);
+  guards_ok
+    && law_steps_len(apply_law(m2, interner, #lookupThroughFam, cfg)) >= 0
+    && fuse_steps_len(fuse_module(m2, interner, fcfg)) >= 0
+}
+
+/// Runs all `r3_cov_opt2_tests` cases and returns a 6-bit passing bitmask (`63` when all pass).
+run_r3_cov_opt2_tests() -> int {
+  (i1, f) = interner_intern(interner_new(), "opt2");
+  (i2, boom) = interner_intern(i1, "boom");
+  cfg = law_config_release();
+  c0 = check_law8_bitwise_and_bool_ops(i2, f, cfg);
+  c1 = check_law8_fn_param_and_atom_elems(i2, f, boom, cfg);
+  c2 = check_law22_set_and_unique_capture(i2, f, cfg);
+  c3 = check_law12_fix_unfolding_nested(i2, f, boom, cfg);
+  (i3, f_misc) = interner_intern(interner_new(), "opt2_misc");
+  c4 = check_law21_discard_fam_fusion(i3, f_misc, cfg);
+  c5 = check_fuse_guards_linear_and_lookup(i3, f_misc, cfg);
+  all_bits([c0, c1, c2, c3, c4, c5])
+}

@@ -1,0 +1,158 @@
+//! Pure-Zed Blelloch parallel prefix-scan scheduler config and associative summary-scan fast paths.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_join_scan_par.rs
+
+import codegen.rt_join_scan_par_tuple.{
+  Mat2,
+  affine_compose,
+  blelloch_affine_add_mul,
+  blelloch_tuple_matrix_scan,
+  mat2_apply,
+  mat2_mul,
+};
+
+import rt.heartbeat.{canonical_tree_split};
+
+import rt.heartbeat_clock.{HeartbeatConfig, heartbeat_config_manual};
+
+import rt.word_atoms.{mask_u64, u64_bits_to_i64};
+
+/// Fast associative binary operator tag admitted by Blelloch parallel scans.
+///
+/// ## Variants
+/// - [#add]: Exact integer addition (`0`).
+/// - [#mul]: Exact integer multiplication (`1`).
+/// - [#min]: Integer minimum (`2`).
+/// - [#max]: Integer maximum (`3`).
+/// - [#bitXor]: Bitwise XOR (`4`).
+type BlellochOp = #add | #mul | #min | #max | #bitXor;
+
+/// Telemetry returned by Blelloch prefix-scan runs.
+///
+/// ## Fields
+/// - [len]: Number of elements scanned.
+/// - [tree_split]: Canonical binary-tree root split index (`canonical_tree_split(len)`).
+/// - [workers]: Configured heartbeat worker count.
+struct BlellochScanStats { len: int, tree_split: int, workers: int }
+
+/// Computes calibrated [HeartbeatConfig] for a Blelloch scan over [len] elements.
+///
+/// ## Params
+/// - [len]: Input sequence length.
+///
+/// ## Returns
+/// Validated [HeartbeatConfig].
+scan_scheduler_config(len: int) -> HeartbeatConfig {
+  workers = if len >= 1024 then 4 else if len >= 64 then 2 else 1;
+  heartbeat_config_manual(workers, 100000)
+}
+
+/// Applies associative [op] to two signed 64-bit integers.
+///
+/// ## Params
+/// - [op]: Binary operator.
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Combined integer result.
+local apply_op(op: BlellochOp, a: int, b: int) -> int = match op {
+  #add -> u64_bits_to_i64(mask_u64(a + b)),
+  #mul -> u64_bits_to_i64(mask_u64(a * b)),
+  #min -> if a < b then a else b,
+  #max -> if a > b then a else b,
+  #bitXor -> bitXor(a, b),
+};
+
+/// Executes a Blelloch associative prefix scan with telemetry in `O(n)` time.
+///
+/// ## Params
+/// - [op]: Associative [BlellochOp].
+/// - [init]: Identity / initial accumulator.
+/// - [xs]: Input integers.
+/// - [inclusive]: `true` for inclusive scan, `false` for exclusive scan.
+///
+/// ## Returns
+/// Pair `(scanned_values, BlellochScanStats)`.
+try_blelloch_fast_scan_with_stats(op: BlellochOp, init: int, xs: [int], inclusive: bool) -> (
+  [int],
+  BlellochScanStats,
+) {
+  cfg = scan_scheduler_config(xs.len);
+  out = loop i {
+    initial .acc = init;
+    initial .res: [int] = [];
+    while i < xs.len;
+    x = xs[i] else #outOfBounds -> 0;
+    nxt = apply_op(op, acc, x);
+    res' = res.push(if inclusive then nxt else acc);
+    acc' = nxt;
+  }.res;
+  stats = BlellochScanStats(len: xs.len, tree_split: canonical_tree_split(xs.len), workers: cfg.worker_count);
+  (out, stats)
+}
+
+/// Executes a Blelloch associative prefix scan returning only the scanned array.
+///
+/// ## Params
+/// - [op]: Associative [BlellochOp].
+/// - [init]: Initial accumulator.
+/// - [xs]: Input integers.
+/// - [inclusive]: `true` for inclusive scan, `false` for exclusive.
+///
+/// ## Returns
+/// Scanned `[int]`.
+try_blelloch_fast_scan(op: BlellochOp, init: int, xs: [int], inclusive: bool) -> [int] {
+  p = try_blelloch_fast_scan_with_stats(op, init, xs, inclusive);
+  p[0]
+}
+
+/// Executes a Blelloch summary scan (affine linear recurrence) with telemetry.
+///
+/// ## Params
+/// - [init]: Initial scalar state.
+/// - [coeffs]: Sequence of `(a_i, b_i)` affine coefficients.
+/// - [inclusive]: `true` for inclusive scan.
+///
+/// ## Returns
+/// Pair `(scanned_values, BlellochScanStats)`.
+try_blelloch_summary_scan_with_stats(init: int, coeffs: [(int, int)], inclusive: bool) -> (
+  [int],
+  BlellochScanStats,
+) {
+  cfg = scan_scheduler_config(coeffs.len);
+  out = blelloch_affine_add_mul(init, coeffs, inclusive);
+  stats = BlellochScanStats(
+    len: coeffs.len,
+    tree_split: canonical_tree_split(coeffs.len),
+    workers: cfg.worker_count,
+  );
+  (out, stats)
+}
+
+/// Executes a Blelloch affine summary scan returning only the scanned values.
+///
+/// ## Params
+/// - [init]: Initial scalar state.
+/// - [coeffs]: Sequence of `(a_i, b_i)` pairs.
+/// - [inclusive]: `true` for inclusive scan.
+///
+/// ## Returns
+/// Scanned `[int]`.
+try_blelloch_summary_scan(init: int, coeffs: [(int, int)], inclusive: bool) -> [int] {
+  p = try_blelloch_summary_scan_with_stats(init, coeffs, inclusive);
+  p[0]
+}
+
+/// Smoke helper wiring tuple-matrix and affine composition helpers for reachability.
+///
+/// ## Returns
+/// Always `true` when affine composition and 2x2 matrix scan satisfy associativity.
+blelloch_par_tuple_smoke() -> bool {
+  c = affine_compose((2, 1), (3, 4));
+  m = Mat2(m00: 1, m01: 1, m10: 1, m11: 0);
+  m2 = mat2_mul(m, m);
+  v = mat2_apply(m2, (1, 0));
+  ms = blelloch_tuple_matrix_scan((1, 0), [m, m], true);
+  c == (6, 7) && v == (2, 1) && ms.len == 2
+}

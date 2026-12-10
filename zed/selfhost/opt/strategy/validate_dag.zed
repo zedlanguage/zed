@@ -1,0 +1,218 @@
+//! Iterative $O(V + E)$ Tarjan SCC dependency-graph validation helpers for `opt.strategy.validate`.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/validate.rs (graph acyclicity and stage-dependency DAG checks), split
+//! into a clean leaf module so every file stays well under 500 LOC.
+//!
+//! ## Invariants
+//! - Strictly iterative Tarjan SCC via `ds.scc.tarjan_scc` (zero recursion).
+//! - Prerequisite edges `(prereq -> dep)` are reversed when building the SCC graph so Tarjan postorder emits
+//!   prerequisites strictly before dependents.
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{NodeId, fill_ints, node_id, set_int};
+
+import ds.scc.{SccResult, tarjan_scc};
+
+import opt.strategy.catalog.{pass_entry};
+
+import opt.strategy.policy.{PhaseValidationError};
+
+import opt.strategy.types.{ClassicalPassId, all_classical_passes, classical_pass_count, classical_pass_index};
+
+/// Directed prerequisite edge `(prereq -> dep)` between two classical survey passes.
+///
+/// ## Fields
+/// - [prereq]: Pass that must execute earlier.
+/// - [dep]: Pass depending on [prereq].
+struct PassDepEdge { prereq: ClassicalPassId, dep: ClassicalPassId }
+
+/// Directed schedule-order constraint `(from_stage -> to_stage)` over pipeline indices.
+///
+/// ## Fields
+/// - [from_stage]: Zero-based prerequisite stage index.
+/// - [to_stage]: Zero-based dependent stage index (must satisfy `from_stage < to_stage`).
+struct StageDepEdge { from_stage: int, to_stage: int }
+
+/// Optional error wrapper used inside iterative validation loops.
+///
+/// ## Fields
+/// - [has_err]: `true` when [err] carries a live validation failure.
+/// - [err]: Recorded `PhaseValidationError` (valid only when [has_err] is `true`).
+struct OptPhaseErr { has_err: bool, err: PhaseValidationError }
+
+/// Returns an absent [OptPhaseErr] indicating no validation failure so far.
+///
+/// ## Returns
+/// Clean [OptPhaseErr] with `has_err = false`.
+no_phase_err() -> OptPhaseErr = OptPhaseErr(has_err: false, err: #emptyPipeline);
+
+/// Wraps [err] as an active [OptPhaseErr].
+///
+/// ## Params
+/// - [err]: Concrete `PhaseValidationError`.
+///
+/// ## Returns
+/// Active [OptPhaseErr] with `has_err = true`.
+some_phase_err(err: PhaseValidationError) -> OptPhaseErr = OptPhaseErr(has_err: true, err:);
+
+/// Computes the minimum raw vertex index in non-empty SCC member slice [comp], or `0` if empty.
+///
+/// ## Params
+/// - [comp]: SCC member `NodeId` array.
+///
+/// ## Returns
+/// Minimum `.raw` vertex index across [comp].
+local min_node_raw(comp: [NodeId]) -> int = if comp.len == 0 { 0 } else {
+  first = (comp[0] else #outOfBounds -> node_id(0)).raw;
+  loop i {
+    initial .mn = first;
+    while i < comp.len;
+    cur = (comp[i] else #outOfBounds -> node_id(first)).raw;
+    if cur < mn {
+      mn' = cur;
+    };
+  }.mn
+};
+
+/// Finds the first cyclic SCC (size `> 1`) in [scc] in component order.
+///
+/// ## Params
+/// - [scc]: Tarjan `SccResult`.
+///
+/// ## Returns
+/// [OptPhaseErr] carrying `#cyclicPassDependency(scc_len, sample_stage)` if cyclic.
+local find_cyclic_scc(scc: SccResult) -> OptPhaseErr = loop cid {
+  initial .res = no_phase_err();
+  while cid < scc.components.len && !res.has_err;
+  comp: [NodeId] = scc.components[cid] else #outOfBounds -> [];
+  if comp.len > 1 {
+    res' = some_phase_err(#cyclicPassDependency(comp.len, min_node_raw(comp)));
+  };
+}.res;
+
+/// Validates an arbitrary pass-dependency edge list over all 38 passes via Tarjan SCC in $O(V + E)$ time,
+/// rejecting cycles and returning a topological order when acyclic.
+///
+/// ## Params
+/// - [edges]: Prerequisite edges `(prereq -> dep)`.
+///
+/// ## Returns
+/// Topological `ClassicalPassId` order, or `PhaseValidationError` if cyclic.
+validate_dependency_graph(edges: [PassDepEdge]) -> [ClassicalPassId] | PhaseValidationError {
+  n = classical_pass_count();
+  // Build reverse dependency graph (dep -> prereq) so Tarjan postorder emits prereqs first.
+  built = loop i {
+    initial .gb = digraph_builder_with_nodes(n);
+    initial .err = no_phase_err();
+    while i < edges.len && !err.has_err;
+    e = edges[i] else #outOfBounds -> PassDepEdge(prereq: #mem2RegSroa, dep: #mem2RegSroa);
+    src = classical_pass_index(e.prereq);
+    dst = classical_pass_index(e.dep);
+    if src == dst {
+      err' = some_phase_err(#cyclicPassDependency(1, dst));
+    } else {
+      gb' = digraph_builder_add_edge(gb, node_id(dst), node_id(src));
+    };
+  };
+  if built.err.has_err { built.err.err } else {
+    scc = tarjan_scc(digraph_builder_build(built.gb));
+    all_p = all_classical_passes();
+    // Emit singleton SCCs in Tarjan postorder, rejecting any component of size > 1.
+    out = loop cid {
+      initial .ord: [ClassicalPassId] = [];
+      initial .err = no_phase_err();
+      while cid < scc.components.len && !err.has_err;
+      comp: [NodeId] = scc.components[cid] else #outOfBounds -> [];
+      if comp.len > 1 {
+        err' = some_phase_err(#cyclicPassDependency(comp.len, min_node_raw(comp)));
+      } else if comp.len == 1 {
+        idx = (comp[0] else #outOfBounds -> node_id(0)).raw;
+        ord' = ord.push(all_p[idx] else #outOfBounds -> #mem2RegSroa);
+      };
+    };
+    if out.err.has_err then out.err.err else out.ord
+  }
+}
+
+/// Checks acyclicity of the 38-pass built-in catalog prerequisite graph via Tarjan SCC and returns a valid
+/// topological pass ordering.
+///
+/// ## Returns
+/// Acyclic topological `ClassicalPassId` order, or `PhaseValidationError`.
+validate_catalog_acyclic() -> [ClassicalPassId] | PhaseValidationError {
+  all_p = all_classical_passes();
+  // Expand every pass's declared `requires_phases` into directed prerequisite edges.
+  edges = loop i {
+    initial .es: [PassDepEdge] = [];
+    while i < all_p.len;
+    id = all_p[i] else #outOfBounds -> #mem2RegSroa;
+    reqs = pass_entry(id).requires_phases;
+    es' = loop j {
+      initial .cur = es;
+      while j < reqs.len;
+      req = reqs[j] else #outOfBounds -> #mem2RegSroa;
+      cur' = cur.push(PassDepEdge(prereq: req, dep: id));
+    }.cur;
+  }.es;
+  validate_dependency_graph(edges)
+}
+
+/// Verifies that combined implicit prerequisite edges and explicit [extra_deps] over [passes] are in bounds,
+/// acyclic (via Tarjan SCC), and forward-ordered (`from < to`).
+///
+/// ## Params
+/// - [passes]: Non-empty candidate pipeline.
+/// - [extra_deps]: Explicit stage-to-stage dependency constraints.
+///
+/// ## Returns
+/// [OptPhaseErr] describing any bounds, cycle, or order violation.
+check_stage_dependency_dag(passes: [ClassicalPassId], extra_deps: [StageDepEdge]) -> OptPhaseErr {
+  n = passes.len;
+  // Pass 1: link each scheduled pass from the most recent earlier occurrence of each prerequisite.
+  gb_imp = loop idx {
+    initial .gb = digraph_builder_with_nodes(n);
+    initial last_seen = fill_ints(classical_pass_count(), -1);
+    while idx < n;
+    pass = passes[idx] else #outOfBounds -> #mem2RegSroa;
+    reqs = pass_entry(pass).requires_phases;
+    gb' = loop j {
+      initial .cur = gb;
+      while j < reqs.len;
+      req = reqs[j] else #outOfBounds -> #mem2RegSroa;
+      prev = last_seen[classical_pass_index(req)] else #outOfBounds -> -1;
+      if prev >= 0 {
+        cur' = digraph_builder_add_edge(cur, node_id(prev), node_id(idx));
+      };
+    }.cur;
+    last_seen' = set_int(last_seen, classical_pass_index(pass), idx);
+  }.gb;
+  // Pass 2: validate explicit dependency edge bounds and self-loops, adding edges to the DAG.
+  gb_all = loop i {
+    initial .gb = gb_imp;
+    initial .err = no_phase_err();
+    while i < extra_deps.len && !err.has_err;
+    e = extra_deps[i] else #outOfBounds -> StageDepEdge(from_stage: -1, to_stage: -1);
+    if e.from_stage < 0 || e.from_stage >= n || e.to_stage < 0 || e.to_stage >= n {
+      err' = some_phase_err(#invalidDependencyEdge(e.from_stage, e.to_stage, n));
+    } else if e.from_stage == e.to_stage {
+      err' = some_phase_err(#cyclicPassDependency(1, e.from_stage));
+    } else {
+      gb' = digraph_builder_add_edge(gb, node_id(e.from_stage), node_id(e.to_stage));
+    };
+  };
+  if gb_all.err.has_err { gb_all.err } else {
+    // Pass 3: reject multi-node cycles via iterative Tarjan SCC, then verify `from < to`.
+    cyc = find_cyclic_scc(tarjan_scc(digraph_builder_build(gb_all.gb)));
+    if cyc.has_err { cyc } else {
+      loop i {
+        initial .err = no_phase_err();
+        while i < extra_deps.len && !err.has_err;
+        e = extra_deps[i] else #outOfBounds -> StageDepEdge(from_stage: 0, to_stage: 0);
+        if e.from_stage >= e.to_stage {
+          err' = some_phase_err(#dependencyOrderViolated(e.from_stage, e.to_stage));
+        };
+      }.err
+    }
+  }
+}

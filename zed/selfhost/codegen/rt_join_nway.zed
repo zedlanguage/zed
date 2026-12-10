@@ -1,0 +1,180 @@
+//! Pure-Zed runtime shim for N-way relational joins (`JoinNWay`: inner, outer, exact-aligned).
+//!
+//! Mirrors: crates/zed-codegen/src/rt_join_nway.rs
+
+import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms};
+
+import codegen.rt_join_seq.{cmp_words_canon, conv_err_word, extract_sorted_kv_res};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import ds.id.{fill_ints, set_int};
+
+import rt.heap.{heap_release_live};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.objects.{heap_alloc_tuple};
+
+import rt.pmap.{heap_alloc_pmap};
+
+import rt.word.{Word, word_atom, word_unit};
+
+/// Multi-way join mode matching `JoinNWay` flags.
+///
+/// ## Variants
+/// - [#inner]: Keep only keys present in all N inputs (`0`).
+/// - [#outer]: Keep all keys present in any input, filling absent sides with `#none` (`1`).
+/// - [#exact]: Require identical keysets across all N inputs, else `#assertEmpty` (`2`).
+type JoinNWayMode = #inner | #outer | #exact;
+
+/// Finds the smallest next key across all active cursors in [tables].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [tables]: Extracted sorted `(key, val)` arrays per input.
+/// - [cursors]: Current cursor index per input.
+///
+/// ## Returns
+/// `#some(min_key)` or `#none` when all cursors are exhausted.
+local min_active_key(heap: RtHeap, tables: [[(Word, Word)]], cursors: [int]) -> #none | #some(Word) {
+  empty_kv: [(Word, Word)] = [];
+  r = loop t {
+    initial .has = false;
+    initial .best = word_unit();
+    while t < tables.len;
+    tbl = tables[t] else #outOfBounds -> empty_kv;
+    pos = cursors[t] else #outOfBounds -> 0;
+    if pos < tbl.len {
+      k = (tbl[pos] else #outOfBounds -> (word_unit(), word_unit()))[0];
+      if !has || cmp_words_canon(heap, k, best) == #lt {
+        has' = true;
+        best' = k;
+      };
+    };
+  };
+  if r.has then #some(r.best) else #none
+}
+
+/// Releases temporary tuple words allocated during N-way join execution.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [tmps]: Temporary tuple words.
+///
+/// ## Returns
+/// Updated [RtHeap].
+local release_join_tmps(heap: RtHeap, tmps: [Word]) -> RtHeap {
+  loop k {
+    initial .ch = heap;
+    while k < tmps.len;
+    ch' = heap_release_live(ch, tmps[k] else #outOfBounds -> word_unit());
+  }.ch
+}
+
+/// Runs the sorted multi-cursor merge loop over extracted [tables].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [tables]: Sorted `(key, val)` arrays per input.
+/// - [mode]: [JoinNWayMode].
+///
+/// ## Returns
+/// Pair `(updated_heap, joined_pmap_or_atom)`.
+local merge_nway_tables(heap: RtHeap, at: AtomTable, tables: [[(Word, Word)]], mode: JoinNWayMode) -> (
+  RtHeap,
+  Word,
+) {
+  empty_kv: [(Word, Word)] = [];
+  st = loop {
+    initial .h = heap;
+    initial cursors = fill_ints(tables.len, 0);
+    initial .out: [(Word, Word)] = [];
+    initial .tmps: [Word] = [];
+    initial .fail: #none | #some(Word) = #none;
+    initial done = false;
+    while !done && match fail { #none -> true, #some(_) -> false };
+    match min_active_key(h, tables, cursors) {
+      #none -> {
+        done' = true;
+      },
+      #some(mk) -> {
+        step = loop t {
+          initial .nc = cursors;
+          initial .vals: [Word] = [];
+          initial .present = 0;
+          while t < tables.len;
+          tbl = tables[t] else #outOfBounds -> empty_kv;
+          pos = nc[t] else #outOfBounds -> 0;
+          hit = pos < tbl.len
+            && cmp_words_canon(h, (tbl[pos] else #outOfBounds -> (word_unit(), word_unit()))[0], mk) == #eq;
+          if hit {
+            v = (tbl[pos] else #outOfBounds -> (word_unit(), word_unit()))[1];
+            nc' = set_int(nc, t, pos + 1);
+            vals' = vals.push(v);
+            present' = present + 1;
+          } else {
+            vals' = vals.push(word_atom(at.none));
+          };
+        };
+        cursors' = step.nc;
+        all_hit = step.present == tables.len;
+        if mode == #exact && !all_hit {
+          fail' = #some(word_atom(at.assert_empty));
+        } else if mode == #outer || all_hit {
+          match heap_alloc_tuple(h, step.vals) {
+            #rtErr(_) -> {
+              fail' = #some(word_atom(at.alloc_failed));
+            },
+            (h1, tup) -> {
+              h' = h1;
+              out' = out.push((mk, tup));
+              tmps' = tmps.push(tup);
+            },
+          };
+        };
+      },
+    };
+  };
+  match st.fail {
+    #some(fw) -> (release_join_tmps(st.h, st.tmps), fw),
+    #none -> {
+      res = or_rt_err(st.h, at, heap_alloc_pmap(st.h, st.out));
+      (h_fin, out_m) = res;
+      (release_join_tmps(h_fin, st.tmps), out_m)
+    },
+  }
+}
+
+/// Runs an N-way sorted multi-cursor merge join over [colls] in `O(N * sum |colls_i|)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [colls]: Input collection words (`len >= 1`).
+/// - [mode]: [JoinNWayMode] (`#inner`, `#outer`, `#exact`).
+///
+/// ## Returns
+/// Pair `(updated_heap, joined_pmap_or_atom)`.
+zed_jit_join_nway_owned(heap: RtHeap, at: AtomTable, colls: [Word], mode: JoinNWayMode) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, colls) {
+    #some(p) -> p,
+    #none -> if colls.len == 0 { (heap, word_atom(at.type_mismatch)) } else {
+      ex = loop i {
+        initial .tables: [[(Word, Word)]] = [];
+        initial .err: #none | #some(Word) = #none;
+        while i < colls.len && match err { #none -> true, #some(_) -> false };
+        match extract_sorted_kv_res(heap, colls[i] else #outOfBounds -> word_unit()) {
+          #err(e) -> {
+            err' = #some(conv_err_word(at, e));
+          },
+          #ok(ps) -> {
+            tables' = tables.push(ps);
+          },
+        };
+      };
+      match ex.err { #some(ew) -> (heap, ew), #none -> merge_nway_tables(heap, at, ex.tables, mode) }
+    },
+  }
+}

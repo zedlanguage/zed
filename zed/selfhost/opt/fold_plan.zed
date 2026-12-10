@@ -1,0 +1,453 @@
+//! Canonical [FoldPlan] classification, algebraic combiner laws, policy selection, and digests.
+//!
+//! Mirrors: crates/zed-opt/src/fold_plan.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed. Follows
+//! `design/03-core-calculus-and-semantics/03-collections-and-remapping.md` section 3.4: exact carriers reduce
+//! with any association, IEEE floats default to the canonical balanced binary-decomposition tree, Neumaier
+//! compensation and exact superaccumulation are explicit opt-ins for `f64` addition, and arbitrary IEEE
+//! reassociation requires explicit nondeterminism.
+//!
+//! ## Invariants
+//! - Every [MonoidSpec] returned by [classify_monoid] pairs a valid `(op, carrier)` with its exact identity
+//!   descriptor and bit-exact algebraic law flags.
+//! - [fold_plan_digest] emits the exact framed BLAKE3 digest under `Domain::Zir` (`tag = 0xF0`).
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+/// Element carrier of a reduction (`crate::fold_plan::FoldCarrier`).
+///
+/// ## Variants
+/// - [#int]: Arbitrary-precision exact integer.
+/// - [#rat]: Exact canonical rational.
+/// - [#bool]: Boolean.
+/// - [#f64]: IEEE 754 binary64.
+/// - [#f32]: IEEE 754 binary32.
+/// - [#str]: UTF-8 string.
+/// - [#bytes]: Raw byte sequence.
+/// - [#array]: Homogeneous persistent array.
+type FoldCarrier = #int | #rat | #bool | #f64 | #f32 | #str | #bytes | #array;
+
+/// Binary combiner of a reduction (`crate::fold_plan::MonoidOp`).
+///
+/// ## Variants
+/// - [#add]: Addition (`+`).
+/// - [#mul]: Multiplication (`*`).
+/// - [#and]: Boolean conjunction (`&&`).
+/// - [#or]: Boolean disjunction (`||`).
+/// - [#bitAnd]: Unbounded two's-complement bitwise AND.
+/// - [#bitOr]: Bitwise OR.
+/// - [#bitXor]: Bitwise XOR.
+/// - [#concat]: Sequence concatenation (`++`).
+/// - [#min]: Minimum (IEEE 754-2019 `minimum` for floats: NaN-propagating, `-0.0 < +0.0`).
+/// - [#max]: Maximum (IEEE 754-2019 `maximum` for floats: NaN-propagating, `-0.0 < +0.0`).
+type MonoidOp = #add | #mul | #and | #or | #bitAnd | #bitOr | #bitXor | #concat | #min | #max;
+
+/// Explicit identity element `z` of a monoid returned on empty input (`FoldIdentity`).
+///
+/// ## Variants
+/// - [#intZero]: Integer `0`.
+/// - [#intOne]: Integer `1`.
+/// - [#intMinusOne]: Integer `-1` (infinite leading one bits).
+/// - [#ratZero]: Rational `0r`.
+/// - [#ratOne]: Rational `1r`.
+/// - [#boolTrue]: Boolean `true`.
+/// - [#boolFalse]: Boolean `false`.
+/// - [#floatNegZero]: IEEE `-0.0` (unique additive identity).
+/// - [#floatOne]: IEEE `1.0`.
+/// - [#emptyStr]: Empty string `""`.
+/// - [#emptyBytes]: Empty byte sequence.
+/// - [#emptyArray]: Empty array `[]`.
+/// - [#noIdentity]: No identity exists; empty input yields `#empty`.
+type FoldIdentity = #intZero
+  | #intOne
+  | #intMinusOne
+  | #ratZero
+  | #ratOne
+  | #boolTrue
+  | #boolFalse
+  | #floatNegZero
+  | #floatOne
+  | #emptyStr
+  | #emptyBytes
+  | #emptyArray
+  | #noIdentity;
+
+/// Reduction evaluation policy (`crate::fold_plan::FoldPolicy`).
+///
+/// ## Variants
+/// - [#canonicalTree]: Canonical balanced binary-decomposition tree.
+/// - [#compensatedFloat]: Neumaier compensated `(sum, err)` pairs on canonical tree (`f64` `+`).
+/// - [#exactAccumulator]: Exact superaccumulator rounded once to nearest-even (`f64` `+`).
+/// - [#leftToRight]: Strict sequential left-to-right evaluation.
+/// - [#unorderedAssociative]: Arbitrary reassociation and reordering.
+type FoldPolicy = #canonicalTree
+  | #compensatedFloat
+  | #exactAccumulator
+  | #leftToRight
+  | #unorderedAssociative;
+
+/// Determinism contract a reduction must honor (`crate::fold_plan::Determinism`).
+///
+/// ## Variants
+/// - [#bitIdentical]: Results must be bit-identical across every schedule and core count.
+/// - [#nondeterministic]: Explicit opt-in permitting schedule-dependent IEEE rounding.
+type Determinism = #bitIdentical | #nondeterministic;
+
+/// Policy request supplied by the source program or an optimization pass (`PolicyRequest`).
+///
+/// ## Variants
+/// - [#auto]: Select automatically from carrier algebra and [Determinism].
+/// - [#explicit]: Use an explicit [FoldPolicy], validated against the combiner.
+type PolicyRequest = #auto | #explicit(FoldPolicy);
+
+/// Algebraic laws satisfied by a combiner over its carrier (`AlgebraicProps`).
+///
+/// ## Fields
+/// - [associative]: `op(op(a, b), c) == op(a, op(b, c))` bit-for-bit.
+/// - [commutative]: `op(a, b) == op(b, a)` bit-for-bit.
+/// - [idempotent]: `op(a, a) == a`.
+/// - [exact]: The operation never rounds.
+struct AlgebraicProps { associative: bool, commutative: bool, idempotent: bool, exact: bool }
+
+/// Classified combiner pairing operation, carrier, identity, and algebraic laws (`MonoidSpec`).
+///
+/// ## Fields
+/// - [op]: Binary combiner [MonoidOp].
+/// - [carrier]: Element [FoldCarrier].
+/// - [identity]: Exact [FoldIdentity] descriptor.
+/// - [props]: [AlgebraicProps] of [op] over [carrier].
+struct MonoidSpec { op: MonoidOp, carrier: FoldCarrier, identity: FoldIdentity, props: AlgebraicProps }
+
+/// Operand position occupied by the running accumulator in `op` (`AccumulatorSide`).
+///
+/// ## Variants
+/// - [#left]: `acc' = op(acc, x)` (left fold in sequence order).
+/// - [#right]: `acc' = op(x, acc)` (right fold: reversed for non-commutative ops).
+type AccumulatorSide = #left | #right;
+
+/// Canonical reduction plan (`crate::fold_plan::FoldPlan`).
+///
+/// ## Fields
+/// - [spec]: Classified [MonoidSpec].
+/// - [policy]: Selected [FoldPolicy].
+/// - [side]: [AccumulatorSide] operand position.
+/// - [init_is_identity]: `true` when the initial accumulator is provably the identity element.
+struct FoldPlan { spec: MonoidSpec, policy: FoldPolicy, side: AccumulatorSide, init_is_identity: bool }
+
+/// Errors produced while classifying combiners or validating policies (`FoldPlanError`).
+///
+/// ## Variants
+/// - [#unsupportedCombiner]: Operation `(op, carrier)` is not a supported monoid.
+/// - [#policyRejected]: Policy `(policy, op, carrier, reason)` violates algebra or determinism.
+/// - [#carrierMismatch]: Executor expected `(expected, found)` carriers do not match.
+type FoldPlanError = #unsupportedCombiner(MonoidOp, FoldCarrier)
+  | #policyRejected(FoldPolicy, MonoidOp, FoldCarrier, Utf8String)
+  | #carrierMismatch(FoldCarrier, FoldCarrier);
+
+/// Returns `true` for exact (non-IEEE) carriers whose operations never round.
+///
+/// ## Params
+/// - [carrier]: Target [FoldCarrier].
+///
+/// ## Returns
+/// `false` for `#f64` and `#f32`; `true` for all exact carriers.
+fold_carrier_is_exact(carrier: FoldCarrier) -> bool = match carrier {
+  #f64 -> false,
+  #f32 -> false,
+  _ -> true,
+};
+
+/// Returns the stable 1-based discriminant byte tag for [carrier] used in framed digests.
+///
+/// ## Params
+/// - [carrier]: Target [FoldCarrier].
+///
+/// ## Returns
+/// Integer tag in `1..=8` matching `FoldCarrier::tag`.
+local fold_carrier_tag(carrier: FoldCarrier) -> int = match carrier {
+  #int -> 1,
+  #rat -> 2,
+  #bool -> 3,
+  #f64 -> 4,
+  #f32 -> 5,
+  #str -> 6,
+  #bytes -> 7,
+  #array -> 8,
+};
+
+/// Returns the stable 1-based discriminant byte tag for [op] used in framed digests.
+///
+/// ## Params
+/// - [op]: Target [MonoidOp].
+///
+/// ## Returns
+/// Integer tag in `1..=10` matching `MonoidOp::tag`.
+local monoid_op_tag(op: MonoidOp) -> int = match op {
+  #add -> 1,
+  #mul -> 2,
+  #and -> 3,
+  #or -> 4,
+  #bitAnd -> 5,
+  #bitOr -> 6,
+  #bitXor -> 7,
+  #concat -> 8,
+  #min -> 9,
+  #max -> 10,
+};
+
+/// Returns the stable 1-based discriminant byte tag for [id] used in framed digests.
+///
+/// ## Params
+/// - [id]: Target [FoldIdentity].
+///
+/// ## Returns
+/// Integer tag in `1..=13` matching `FoldIdentity::tag`.
+local fold_identity_tag(id: FoldIdentity) -> int = match id {
+  #intZero -> 1,
+  #intOne -> 2,
+  #intMinusOne -> 3,
+  #ratZero -> 4,
+  #ratOne -> 5,
+  #boolTrue -> 6,
+  #boolFalse -> 7,
+  #floatNegZero -> 8,
+  #floatOne -> 9,
+  #emptyStr -> 10,
+  #emptyBytes -> 11,
+  #emptyArray -> 12,
+  #noIdentity -> 13,
+};
+
+/// Returns the stable 1-based discriminant byte tag for [policy] used in framed digests.
+///
+/// ## Params
+/// - [policy]: Target [FoldPolicy].
+///
+/// ## Returns
+/// Integer tag in `1..=5` matching `FoldPolicy::tag`.
+local fold_policy_tag(policy: FoldPolicy) -> int = match policy {
+  #canonicalTree -> 1,
+  #compensatedFloat -> 2,
+  #exactAccumulator -> 3,
+  #leftToRight -> 4,
+  #unorderedAssociative -> 5,
+};
+
+/// Constructs an [AlgebraicProps] record from explicit boolean law flags.
+///
+/// ## Params
+/// - [associative]: Bit-exact associativity flag.
+/// - [commutative]: Bit-exact commutativity flag.
+/// - [idempotent]: Idempotence flag.
+/// - [exact]: Zero-rounding exactness flag.
+///
+/// ## Returns
+/// Populated [AlgebraicProps].
+local make_props(
+  associative: bool,
+  commutative: bool,
+  idempotent: bool,
+  exact: bool,
+) -> AlgebraicProps = AlgebraicProps(associative:, commutative:, idempotent:, exact:);
+
+/// Resolves the exact identity descriptor for `(op, carrier)`, or `#unsupported`.
+///
+/// ## Params
+/// - [op]: Candidate [MonoidOp].
+/// - [carrier]: Candidate [FoldCarrier].
+///
+/// ## Returns
+/// Exact [FoldIdentity] or `#unsupported` for non-monoid pairs.
+local identity_for(op: MonoidOp, carrier: FoldCarrier) -> FoldIdentity | #unsupported = match op {
+  #add -> match carrier {
+    #int -> #intZero,
+    #rat -> #ratZero,
+    #f64 -> #floatNegZero,
+    #f32 -> #floatNegZero,
+    _ -> #unsupported,
+  },
+  #mul -> match carrier {
+    #int -> #intOne,
+    #rat -> #ratOne,
+    #f64 -> #floatOne,
+    #f32 -> #floatOne,
+    _ -> #unsupported,
+  },
+  #bitOr -> if carrier == #int then #intZero else #unsupported,
+  #bitXor -> if carrier == #int then #intZero else #unsupported,
+  #bitAnd -> if carrier == #int then #intMinusOne else #unsupported,
+  #and -> if carrier == #bool then #boolTrue else #unsupported,
+  #or -> if carrier == #bool then #boolFalse else #unsupported,
+  #concat -> match carrier {
+    #str -> #emptyStr,
+    #bytes -> #emptyBytes,
+    #array -> #emptyArray,
+    _ -> #unsupported,
+  },
+  #min -> if carrier == #bool || carrier == #array then #unsupported else #noIdentity,
+  #max -> if carrier == #bool || carrier == #array then #unsupported else #noIdentity,
+};
+
+/// Classifies [op] over [carrier] into a [MonoidSpec] with exact identity and algebraic laws.
+///
+/// ## Params
+/// - [op]: Binary combiner operation.
+/// - [carrier]: Element carrier.
+///
+/// ## Returns
+/// Classified [MonoidSpec], or `#unsupportedCombiner(op, carrier)` for non-monoid pairs.
+classify_monoid(op: MonoidOp, carrier: FoldCarrier) -> MonoidSpec | FoldPlanError = match identity_for(
+  op,
+  carrier,
+) {
+  #unsupported -> #unsupportedCombiner(op, carrier),
+  id -> {
+    exact = fold_carrier_is_exact(carrier);
+    // IEEE `+`/`*` are commutative but non-associative; IEEE `min`/`max` select an operand without rounding
+    // and satisfy associativity, commutativity, and idempotence.
+    laws = match op {
+      #add -> make_props(exact, true, false, exact),
+      #mul -> make_props(exact, true, false, exact),
+      #bitXor -> make_props(true, true, false, true),
+      #and -> make_props(true, true, true, true),
+      #or -> make_props(true, true, true, true),
+      #bitAnd -> make_props(true, true, true, true),
+      #bitOr -> make_props(true, true, true, true),
+      #concat -> make_props(true, false, false, true),
+      #min -> make_props(true, true, true, true),
+      #max -> make_props(true, true, true, true),
+    };
+    MonoidSpec(op:, carrier:, identity: id, props: laws)
+  },
+};
+
+/// Selects the automatic (`Default`) policy for [spec] under [determinism].
+///
+/// Exact associative commutative combiners reduce in any order; IEEE arithmetic reassociates only under
+/// `#nondeterministic`; everything else uses `#canonicalTree`.
+///
+/// ## Params
+/// - [spec]: Classified [MonoidSpec].
+/// - [determinism]: Required [Determinism] contract.
+///
+/// ## Returns
+/// Selected [FoldPolicy].
+auto_policy(spec: MonoidSpec, determinism: Determinism) -> FoldPolicy {
+  p = spec.props;
+  reorder_safe = p.associative && p.exact || determinism == #nondeterministic;
+  if p.commutative && reorder_safe then #unorderedAssociative else #canonicalTree
+}
+
+/// Validates an explicit [policy] against [spec] and [determinism].
+///
+/// ## Params
+/// - [spec]: Classified [MonoidSpec].
+/// - [policy]: Requested explicit [FoldPolicy].
+/// - [determinism]: Required [Determinism] contract.
+///
+/// ## Returns
+/// `true` if valid, or `#policyRejected(policy, op, carrier, reason)` on violation.
+validate_policy(spec: MonoidSpec, policy: FoldPolicy, determinism: Determinism) -> bool | FoldPlanError {
+  f64_add = spec.op == #add && spec.carrier == #f64;
+  // Determine whether the requested policy violates carrier algebra or determinism.
+  reason = match policy {
+    #canonicalTree -> "",
+    #leftToRight -> "",
+    #compensatedFloat -> if !f64_add {
+      "compensated and exact accumulation apply only to f64 addition"
+    } else { "" },
+    #exactAccumulator -> if !f64_add {
+      "compensated and exact accumulation apply only to f64 addition"
+    } else { "" },
+    #unorderedAssociative -> if !spec.props.commutative {
+      "unordered reduction requires a commutative combiner"
+    } else if !(spec.props.associative && spec.props.exact) && determinism == #bitIdentical {
+      "unordered IEEE reassociation violates the bit-identical determinism contract"
+    } else { "" },
+  };
+  if reason == "" { true } else { #policyRejected(policy, spec.op, spec.carrier, reason) }
+}
+
+/// Builds a validated [FoldPlan] from an already classified [MonoidSpec] (`FoldPlan::from_spec`).
+///
+/// ## Params
+/// Builds a validated [FoldPlan], deriving identity and laws from [spec]'s operation and carrier
+/// (`FoldPlan::from_spec`).
+///
+/// ## Params
+/// - [spec]: Supplied [MonoidSpec] (its `op` and `carrier` are re-classified fail-closed).
+/// - [request]: Automatic or explicit [PolicyRequest].
+/// - [determinism]: Required [Determinism] contract.
+///
+/// ## Returns
+/// Validated [FoldPlan] with `#left` side and `init_is_identity = true`, or [FoldPlanError].
+fold_plan_from_spec(spec: MonoidSpec, request: PolicyRequest, determinism: Determinism) -> FoldPlan
+  | FoldPlanError = fold_plan_new(spec.op, spec.carrier, request, determinism);
+
+/// Builds a validated [FoldPlan] for [op] over [carrier] (`FoldPlan::new`).
+///
+/// ## Params
+/// - [op]: Binary combiner operation.
+/// - [carrier]: Element carrier.
+/// - [request]: Automatic or explicit [PolicyRequest].
+/// - [determinism]: Required [Determinism] contract.
+///
+/// ## Returns
+/// Validated [FoldPlan] or [FoldPlanError].
+fold_plan_new(
+  op: MonoidOp,
+  carrier: FoldCarrier,
+  request: PolicyRequest,
+  determinism: Determinism,
+) -> FoldPlan | FoldPlanError = match classify_monoid(op, carrier) {
+  #unsupportedCombiner(o, c) -> #unsupportedCombiner(o, c),
+  #policyRejected(pol, o, c, msg) -> #policyRejected(pol, o, c, msg),
+  #carrierMismatch(e, f) -> #carrierMismatch(e, f),
+  spec -> match request {
+    #auto -> FoldPlan(spec:, policy: auto_policy(spec, determinism), side: #left, init_is_identity: true),
+    #explicit(p) -> match validate_policy(spec, p, determinism) {
+      #unsupportedCombiner(o, c) -> #unsupportedCombiner(o, c),
+      #policyRejected(pol, o, c, msg) -> #policyRejected(pol, o, c, msg),
+      #carrierMismatch(e, f) -> #carrierMismatch(e, f),
+      _ -> FoldPlan(spec:, policy: p, side: #left, init_is_identity: true),
+    },
+  },
+};
+
+/// Returns a copy of [plan] with [side] and [init_is_identity] set (`FoldPlan::with_shape`).
+///
+/// ## Params
+/// - [plan]: Existing [FoldPlan].
+/// - [side]: Accumulator [AccumulatorSide].
+/// - [init_is_identity]: Whether initial accumulator equals the monoid identity.
+///
+/// ## Returns
+/// Updated [FoldPlan].
+fold_plan_with_shape(plan: FoldPlan, side: AccumulatorSide, init_is_identity: bool) -> FoldPlan = plan with {
+  side = side,
+  init_is_identity = init_is_identity,
+};
+
+/// Computes the deterministic framed BLAKE3 digest (`Domain::Zir`) of [plan] (`FoldPlan::digest`).
+///
+/// ## Params
+/// - [plan]: Canonical [FoldPlan].
+///
+/// ## Returns
+/// 32-byte `Digest` matching Rust `FoldPlan::digest` bit-for-bit.
+fold_plan_digest(plan: FoldPlan) -> Digest {
+  // Emit exact field framing: tag 0xF0, op, carrier, identity, 4 law bools, policy, side, init.
+  hasher_new(#zir)
+    .write_tag(240)
+    .write_u8(monoid_op_tag(plan.spec.op))
+    .write_u8(fold_carrier_tag(plan.spec.carrier))
+    .write_u8(fold_identity_tag(plan.spec.identity))
+    .write_bool(plan.spec.props.associative)
+    .write_bool(plan.spec.props.commutative)
+    .write_bool(plan.spec.props.idempotent)
+    .write_bool(plan.spec.props.exact)
+    .write_u8(fold_policy_tag(plan.policy))
+    .write_bool(plan.side == #right)
+    .write_bool(plan.init_is_identity).finish
+}

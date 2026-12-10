@@ -1,0 +1,337 @@
+//! Primitive effect, state-type, shift-safety, and failure-atom bubbling helpers for `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_analyze_effects.rs (`type_has_state`, `shift_amount_is_safe_const`,
+//! `val_is_const_atom`, `val_is_const_or_atom`, `orderable_scalar_tag`, `keys_uniform_orderable`,
+//! `prim_effect`, `prim_strictly_bubbles_operand`).
+//!
+//! ## Invariants
+//! - Only total, non-trapping primitives with statically matched operand types return `#totalPure`.
+//! - `ArrayPush` strictly bubbles failure atoms ONLY on input slot `0` (the target array), never on slot `1`
+//!   (the pushed element).
+
+import intern.interner.{sym_id};
+
+import opt.rec_fuse.analyze_core.{OptEffect};
+
+import opt.rec_fuse.zir_ops.{
+  rf_const_val,
+  rf_edge_fact,
+  rf_empty_node,
+  rf_empty_val_def,
+  rf_node_inputs,
+  zir_const_atom_sym,
+  zir_const_small_int,
+};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirRecordField, ZirType};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Recursively tests whether [ty] directly or transitively contains a `#state(_)` port token.
+///
+/// ## Params
+/// - [ty]: Candidate `ZirType`.
+///
+/// ## Returns
+/// `true` iff any reachable component of [ty] is `#state(_)`.
+type_has_state(ty: ZirType) -> bool = match ty {
+  #state(_) -> true,
+  #tuple(ts) -> types_have_state(ts),
+  #union(ts) -> types_have_state(ts),
+  #record(fs) -> fields_have_state(fs),
+  #array(inner) -> type_has_state(inner),
+  #set(inner) -> type_has_state(inner),
+  #range(inner) -> type_has_state(inner),
+  #map(k, v) -> type_has_state(k) || type_has_state(v),
+  #func(ps, rs) -> types_have_state(ps) || types_have_state(rs),
+  _ -> false,
+};
+
+/// Returns `true` when any element of [ts] satisfies [type_has_state].
+///
+/// ## Params
+/// - [ts]: Type array.
+///
+/// ## Returns
+/// `true` iff any member contains `#state(_)`.
+local types_have_state(ts: [ZirType]) -> bool = loop i {
+  initial .hit = false;
+  while i < ts.len && !hit;
+  t = ts[i] else #outOfBounds -> #unknown;
+  if type_has_state(t) {
+    hit' = true;
+  };
+}.hit;
+
+/// Returns `true` when any record field in [fs] satisfies [type_has_state].
+///
+/// ## Params
+/// - [fs]: Record field array.
+///
+/// ## Returns
+/// `true` iff any field type contains `#state(_)`.
+local fields_have_state(fs: [ZirRecordField]) -> bool {
+  def_f = ZirRecordField(field: sym_id(0), ty: #unknown);
+  loop i {
+    initial .hit = false;
+    while i < fs.len && !hit;
+    f = fs[i] else #outOfBounds -> def_f;
+    if type_has_state(f.ty) {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Checks whether a `#shl` or `#shr` node has an `#int` LHS and constant shift in `0..=63`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Shift `NodeId`.
+///
+/// ## Returns
+/// `true` iff the shift cannot fail at runtime.
+shift_amount_is_safe_const(m: ZirModule, nid: NodeId) -> bool {
+  ins = rf_node_inputs(m, nid);
+  if ins.len != 2 { false } else {
+    t0 = rf_edge_fact(m, get_int(ins, 0, -1)).ty;
+    is_int0 = match t0 { #int -> true, _ -> false };
+    if !is_int0 { false } else {
+      vdef = m.values[get_int(ins, 1, -1)] else #outOfBounds -> rf_empty_val_def();
+      match vdef.origin {
+        #nodeOutput(c_nid, idx) -> if idx != 0 { false } else {
+          cnd = m.nodes[c_nid] else #outOfBounds -> rf_empty_node();
+          match cnd.kind {
+            #constVal(cid) -> match zir_const_small_int(rf_const_val(m, cid)) {
+              #some(s) -> s >= 0 && s <= 63,
+              #none -> false,
+            },
+            _ -> false,
+          }
+        },
+        _ -> false,
+      }
+    }
+  }
+}
+
+/// Returns `true` iff value [v] originates from output `0` of a `#constVal(#atom(_))`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `true` when [v] is a constant atom literal.
+val_is_const_atom(m: ZirModule, v: ValueId) -> bool {
+  vdef = m.values[v] else #outOfBounds -> rf_empty_val_def();
+  match vdef.origin {
+    #nodeOutput(nid, idx) -> if idx != 0 { false } else {
+      nd = m.nodes[nid] else #outOfBounds -> rf_empty_node();
+      match nd.kind { #constVal(cid) -> !(zir_const_atom_sym(rf_const_val(m, cid)) is #none), _ -> false }
+    },
+    _ -> false,
+  }
+}
+
+/// Returns `true` iff value [v] has static `#atomAny`/`#atomSym(_)` type or is a constant atom literal.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `true` when [v] is statically known to be an atom.
+val_is_const_or_atom(m: ZirModule, v: ValueId) -> bool {
+  t = rf_edge_fact(m, v).ty;
+  is_atom = match t { #atomAny -> true, #atomSym(_) -> true, _ -> false };
+  is_atom || val_is_const_atom(m, v)
+}
+
+/// Classifies scalar key types with a total built-in ordering (`1=Int, 2=Bool, 3=Str, 0=none`).
+///
+/// ## Params
+/// - [ty]: Candidate key `ZirType`.
+///
+/// ## Returns
+/// Non-zero tag for orderable scalars, `0` otherwise.
+orderable_scalar_tag(ty: ZirType) -> int = match ty { #int -> 1, #bool -> 2, #str -> 3, _ -> 0 };
+
+/// Checks whether every `step`-th input in [ins] has the same orderable scalar type.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [ins]: Node input `ValueId` list.
+/// - [step]: Stride between key operands (`2` for `MapMake`, `1` for `SetMake`).
+///
+/// ## Returns
+/// `true` iff empty or all key operands share one orderable scalar type tag.
+keys_uniform_orderable(m: ZirModule, ins: [ValueId], step: int) -> bool = if ins.len == 0 { true } else {
+  k0 = orderable_scalar_tag(rf_edge_fact(m, get_int(ins, 0, -1)).ty);
+  if k0 == 0 { false } else {
+    loop {
+      initial pos = step;
+      initial .ok = true;
+      while pos < ins.len && ok;
+      kt = orderable_scalar_tag(rf_edge_fact(m, get_int(ins, pos, -1)).ty);
+      if kt != k0 {
+        ok' = false;
+      };
+      pos' = pos + step;
+    }.ok
+  }
+};
+
+/// Returns `true` when [ty] is a numeric scalar (`#int`, `#f32`, or `#f64`).
+///
+/// ## Params
+/// - [ty]: Candidate `ZirType`.
+///
+/// ## Returns
+/// `true` for `#int | #f32 | #f64`.
+local is_num_scalar(ty: ZirType) -> bool = match ty { #int -> true, #f32 -> true, #f64 -> true, _ -> false };
+
+/// Returns `true` when [ty] supports total built-in equality without atom failure.
+///
+/// ## Params
+/// - [ty]: Candidate `ZirType`.
+///
+/// ## Returns
+/// `true` for `#int | #bool | #f32 | #f64 | #str | #unit`.
+local is_eq_scalar(ty: ZirType) -> bool = match ty {
+  #int -> true,
+  #bool -> true,
+  #f32 -> true,
+  #f64 -> true,
+  #str -> true,
+  #unit -> true,
+  _ -> false,
+};
+
+/// Returns `true` when [ty] supports total built-in relational comparison (`<, <=, >, >=`).
+///
+/// ## Params
+/// - [ty]: Candidate `ZirType`.
+///
+/// ## Returns
+/// `true` for `#int | #f32 | #f64 | #str`.
+local is_ord_scalar(ty: ZirType) -> bool = match ty {
+  #int -> true,
+  #f32 -> true,
+  #f64 -> true,
+  #str -> true,
+  _ -> false,
+};
+
+/// Classifies the worst-case effect of primitive node [nid] with opcode [op] (`prim_effect`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Primitive `NodeId`.
+/// - [op]: `PrimOp` opcode.
+///
+/// ## Returns
+/// `#totalPure` when statically guaranteed total, else `#mayFailPure`.
+prim_effect(m: ZirModule, nid: NodeId, op: PrimOp) -> OptEffect {
+  ins = rf_node_inputs(m, nid);
+  t0 = if ins.len >= 1 then rf_edge_fact(m, get_int(ins, 0, -1)).ty else #unknown;
+  t1 = if ins.len >= 2 then rf_edge_fact(m, get_int(ins, 1, -1)).ty else #unknown;
+  total = match op {
+    #tupleMake -> true,
+    #arrayMake -> true,
+    #atomIs(_) -> true,
+    #isAnyAtom -> true,
+    #recordMake -> ins.len mod 2 == 0
+      && loop {
+        initial pos = 0;
+        initial .ok = true;
+        while pos < ins.len && ok;
+        if !val_is_const_atom(m, get_int(ins, pos, -1)) {
+          ok' = false;
+        };
+        pos' = pos + 2;
+      }.ok,
+    #mapMake -> ins.len mod 2 == 0 && keys_uniform_orderable(m, ins, 2),
+    #setMake -> keys_uniform_orderable(m, ins, 1),
+    #add -> ins.len == 2 && is_num_scalar(t0) && zir_type_eq(t0, t1),
+    #sub -> ins.len == 2 && is_num_scalar(t0) && zir_type_eq(t0, t1),
+    #mul -> ins.len == 2 && is_num_scalar(t0) && zir_type_eq(t0, t1),
+    #neg -> ins.len == 1 && is_num_scalar(t0),
+    #abs -> ins.len == 1 && is_num_scalar(t0),
+    #eq -> ins.len == 2
+      && (val_is_const_or_atom(m, get_int(ins, 0, -1))
+        || val_is_const_or_atom(m, get_int(ins, 1, -1))
+        || is_eq_scalar(t0) && zir_type_eq(t0, t1)),
+    #ne -> ins.len == 2
+      && (val_is_const_or_atom(m, get_int(ins, 0, -1))
+        || val_is_const_or_atom(m, get_int(ins, 1, -1))
+        || is_eq_scalar(t0) && zir_type_eq(t0, t1)),
+    #lt -> ins.len == 2 && is_ord_scalar(t0) && zir_type_eq(t0, t1),
+    #le -> ins.len == 2 && is_ord_scalar(t0) && zir_type_eq(t0, t1),
+    #gt -> ins.len == 2 && is_ord_scalar(t0) && zir_type_eq(t0, t1),
+    #ge -> ins.len == 2 && is_ord_scalar(t0) && zir_type_eq(t0, t1),
+    #and -> ins.len == 2 && zir_type_eq(t0, #bool) && zir_type_eq(t1, #bool),
+    #or -> ins.len == 2 && zir_type_eq(t0, #bool) && zir_type_eq(t1, #bool),
+    #xor -> ins.len == 2 && zir_type_eq(t0, #bool) && zir_type_eq(t1, #bool),
+    #not -> ins.len == 1 && zir_type_eq(t0, #bool),
+    #bitAnd -> ins.len == 2 && zir_type_eq(t0, #int) && zir_type_eq(t1, #int),
+    #bitOr -> ins.len == 2 && zir_type_eq(t0, #int) && zir_type_eq(t1, #int),
+    #bitXor -> ins.len == 2 && zir_type_eq(t0, #int) && zir_type_eq(t1, #int),
+    #bitNot -> ins.len == 1 && zir_type_eq(t0, #int),
+    #tupleGet(slot) -> ins.len == 1 && match t0 { #tuple(es) -> slot >= 0 && slot < es.len, _ -> false },
+    #arrayLen -> ins.len == 1 && match t0 { #array(_) -> true, _ -> false },
+    #arrayPush -> ins.len == 2 && match t0 { #array(_) -> true, _ -> false },
+    #atomTag -> ins.len == 1 && match t0 { #atomAny -> true, #atomSym(_) -> true, _ -> false },
+    #mapLen -> ins.len == 1 && match t0 { #map(_, _) -> true, _ -> false },
+    #mapKeys -> ins.len == 1 && match t0 { #map(_, _) -> true, _ -> false },
+    #mapValues -> ins.len == 1 && match t0 { #map(_, _) -> true, _ -> false },
+    #mapContains -> ins.len == 2
+      && match t0 { #map(kt, _) -> orderable_scalar_tag(kt) != 0 && zir_type_eq(kt, t1), _ -> false },
+    #setLen -> ins.len == 1 && match t0 { #set(_) -> true, _ -> false },
+    _ -> false,
+  };
+  if total then #totalPure else #mayFailPure
+}
+
+/// Operand-specific failure-atom bubbling relation (`prim_strictly_bubbles_operand`).
+///
+/// ## Params
+/// - [op]: Primitive `PrimOp`.
+/// - [input_idx]: Zero-based operand slot index.
+///
+/// ## Returns
+/// `true` iff a failure atom in operand [input_idx] unconditionally bubbles through [op].
+prim_strictly_bubbles_operand(op: PrimOp, input_idx: int) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #div -> true,
+  #mod -> true,
+  #neg -> true,
+  #abs -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #not -> true,
+  #xor -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #shl -> true,
+  #shr -> true,
+  #pow -> true,
+  #tupleGet(_) -> true,
+  #arrayGet -> true,
+  #arrayLen -> true,
+  #arrayPush -> input_idx == 0,
+  _ -> false,
+};

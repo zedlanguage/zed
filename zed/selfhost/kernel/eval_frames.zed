@@ -1,0 +1,400 @@
+//! Stack-frame helpers, sequence/range constructors, record updates, and `PVec`/`PBytes`-aware iterative
+//! pattern matching (`zed/selfhost/kernel/eval_frames.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/eval_frames.rs` 1-to-1.
+
+import intern.interner.{SymId};
+
+import kernel.coll_store.{coll_store_pbytes_root, coll_store_pvec_root};
+
+import kernel.error.{OptVal, opt_val_none, opt_val_some};
+
+import kernel.eval_hooks.{
+  EvalBreakFrameRes,
+  EvalBreakOutcomeRes,
+  EvalHooks,
+  EvalOutcomeRes,
+  FrameStepRes,
+  StepTargetRes,
+};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
+
+import kernel.eval_types.{Frame};
+
+import kernel.lineage_hooks.{OptTermId, opt_term_id_none, opt_term_id_some};
+
+import kernel.pseq.{pseq_get, pseq_len, pseq_to_vec};
+
+import kernel.term.{MatchArm, PatBind, PatWork, TermArena, TermField, match_atom_payload, pat_get, term_get};
+
+import kernel.value.{merge_failure_atoms, surface_eq};
+
+import kernel.value_types.{
+  PatId,
+  RecordEntry,
+  TermId,
+  ValArena,
+  ValId,
+  int_range_closed,
+  int_range_half_open,
+  int_range_open,
+  val_bytes,
+  val_get,
+  val_is_atom,
+  val_tuple,
+};
+
+/// Translates a break-propagating outcome result to [EvalOutcomeRes] (`break_to_outcome`).
+break_to_outcome(res: EvalBreakOutcomeRes) -> EvalOutcomeRes = match res {
+  #ok(s, out) -> #ok(s, out),
+  #brk(_, #err(e)) -> #err(e),
+  #brk(s, #undefinedDep(fix_id, key)) -> #ok(s, #undefinedDep(fix_id, key)),
+  #brk(s, #genAtom(atom)) -> #ok(s, #value(atom)),
+};
+
+/// Translates a break-propagating frame result to [FrameStepRes] (`break_to_frame_result`).
+break_to_frame_result(res: EvalBreakFrameRes) -> FrameStepRes = match res {
+  #ok(s, fr, fs) -> #ok(s, fr, fs),
+  #brk(_, #err(e), _) -> #err(e),
+  #brk(s, #undefinedDep(fix_id, key), fs) -> #ok(s, #suspend(#undefinedDep(fix_id, key)), fs),
+  #brk(s, #genAtom(atom), fs) -> #ok(s, #next(#apply(atom)), fs),
+};
+
+/// Returns `(item_count, opt_item_tid)` for sequential child evaluation of [tid] (`seq_term_len_and_item`).
+seq_term_len_and_item(arena: TermArena, tid: TermId, idx: int) -> (int, OptTermId) {
+  d_tf = TermField(name: SymId(raw: 0), term: TermId(raw: 0));
+  match term_get(arena, tid) {
+    #tuple(xs) -> (
+      xs.len,
+      if idx >= 0 && idx < xs.len then opt_term_id_some(
+        xs[idx] else #outOfBounds -> TermId(raw: 0),
+      ) else opt_term_id_none(),
+    ),
+    #keyPath(xs) -> (
+      xs.len,
+      if idx >= 0 && idx < xs.len then opt_term_id_some(
+        xs[idx] else #outOfBounds -> TermId(raw: 0),
+      ) else opt_term_id_none(),
+    ),
+    #atom(_, xs) -> (
+      xs.len,
+      if idx >= 0 && idx < xs.len then opt_term_id_some(
+        xs[idx] else #outOfBounds -> TermId(raw: 0),
+      ) else opt_term_id_none(),
+    ),
+    #prim(_, xs) -> (
+      xs.len,
+      if idx >= 0 && idx < xs.len then opt_term_id_some(
+        xs[idx] else #outOfBounds -> TermId(raw: 0),
+      ) else opt_term_id_none(),
+    ),
+    #app(_, xs) -> (
+      xs.len,
+      if idx >= 0 && idx < xs.len then opt_term_id_some(
+        xs[idx] else #outOfBounds -> TermId(raw: 0),
+      ) else opt_term_id_none(),
+    ),
+    #record(fields) -> (
+      fields.len,
+      if idx >= 0 && idx < fields.len then opt_term_id_some(
+        (fields[idx] else #outOfBounds -> d_tf).term,
+      ) else opt_term_id_none(),
+    ),
+    #recordWith(target, updates) -> (
+      updates.len + 1,
+      if idx == 0 { opt_term_id_some(target) } else if idx > 0 && idx - 1 < updates.len {
+        opt_term_id_some((updates[idx - 1] else #outOfBounds -> d_tf).term)
+      } else { opt_term_id_none() },
+    ),
+    _ -> (0, opt_term_id_none()),
+  }
+}
+
+/// Starts sequential evaluation of a compound/prim/app term (`start_seq_term`).
+start_seq_term(s: EvalSession, tid: TermId, callee: OptVal, frames: [Frame]) -> StepTargetRes {
+  (_, first) = seq_term_len_and_item(s.arena, tid, 0);
+  if first.valid { #ok(s, #eval(first.tid), frames.push(#seqEval(tid, callee, [], 1))) } else {
+    match term_get(s.arena, tid) {
+      #tuple(_) -> {
+        (s1, v) = session_alloc_val(s, #tuple([]));
+        #ok(s1, #apply(v), frames)
+      },
+      #keyPath(_) -> {
+        (s1, v) = session_alloc_val(s, #keyPath([]));
+        #ok(s1, #apply(v), frames)
+      },
+      #atom(name, _) -> {
+        (s1, v) = session_alloc_val(s, #atom(name, []));
+        #ok(s1, #apply(v), frames)
+      },
+      #record(_) -> {
+        (s1, v) = session_alloc_val(s, #record([]));
+        #ok(s1, #apply(v), frames)
+      },
+      #prim(#mapMake, _) -> {
+        (s1, v) = session_alloc_val(s, #family([]));
+        #ok(s1, #apply(v), frames)
+      },
+      #prim(#setMake, _) -> {
+        (s1, v) = session_alloc_val(s, #family([]));
+        #ok(s1, #apply(v), frames)
+      },
+      #prim(#bytesMake, _) -> {
+        (s1, v) = session_alloc_val(s, #bytes([]));
+        #ok(s1, #apply(v), frames)
+      },
+      #prim(prim, _) -> #err(#typeMismatch(prim)),
+      _ -> #err(#notCallable),
+    }
+  }
+}
+
+/// Applies the evaluated start endpoint of a `Term::Range` (`apply_range_start`).
+apply_range_start(
+  s: EvalSession,
+  val: ValId,
+  end: OptTermId,
+  inclusive: bool,
+  frames: [Frame],
+) -> FrameStepRes = if end.valid {
+  #ok(s, #next(#eval(end.tid)), frames.push(#rangeEnd(val, inclusive)))
+} else if val_is_atom(s.store.vals, val) { #ok(s, #next(#apply(val)), frames) } else {
+  match val_get(s.store.vals, val) {
+    #int(start) -> {
+      (s1, rv) = session_alloc_val(s, #range(int_range_open(start)));
+      #ok(s1, #next(#apply(rv)), frames)
+    },
+    _ -> #err(#typeMismatch(#lt)),
+  }
+};
+
+/// Finishes evaluating a `Term::Range` with both endpoints (`range_end`).
+apply_range_end(
+  s: EvalSession,
+  start: ValId,
+  val: ValId,
+  inclusive: bool,
+  frames: [Frame],
+) -> FrameStepRes = if val_is_atom(s.store.vals, start) || val_is_atom(s.store.vals, val) {
+  f0: [ValId] = [];
+  f1 = if val_is_atom(s.store.vals, start) then f0.push(start) else f0;
+  f2 = if val_is_atom(s.store.vals, val) then f1.push(val) else f1;
+  (va1, merged) = merge_failure_atoms(s.store.vals, f2, s.atoms);
+  #ok(session_with_va(s, va1), #next(#apply(merged)), frames)
+} else {
+  match (val_get(s.store.vals, start), val_get(s.store.vals, val)) {
+    (#int(lo), #int(hi)) -> {
+      r = if inclusive then int_range_closed(lo, hi) else int_range_half_open(lo, hi);
+      (s1, rv) = session_alloc_val(s, #range(r));
+      #ok(s1, #next(#apply(rv)), frames)
+    },
+    _ -> #err(#typeMismatch(#lt)),
+  }
+};
+
+/// Checks literal pattern equality including `Tuple == Lazy(PVec)` and `Bytes == Lazy(PBytes)`.
+local match_lit_with_store(s: EvalSession, lit: ValId, val: ValId) -> (EvalSession, bool) = match (
+  val_get(s.store.vals, lit),
+  val_get(s.store.vals, val),
+) {
+  (#tuple(_), #lazy(fid)) -> {
+    pr = coll_store_pvec_root(s.store, fid);
+    if !pr.valid { (s, false) } else {
+      raw_ids = pseq_to_vec(s.store.pvecs, pr.root);
+      vs = loop i {
+        initial .out: [ValId] = [];
+        while i < raw_ids.len;
+        out' = out.push(ValId(raw: raw_ids[i] else #outOfBounds -> 0));
+      }.out;
+      (va1, tv) = val_tuple(s.store.vals, vs);
+      (session_with_va(s, va1), surface_eq(va1, lit, tv))
+    }
+  },
+  (#bytes(_), #lazy(fid)) -> {
+    pr = coll_store_pbytes_root(s.store, fid);
+    if !pr.valid { (s, false) } else {
+      (va1, bv) = val_bytes(s.store.vals, pseq_to_vec(s.store.pbytes, pr.root));
+      (session_with_va(s, va1), surface_eq(va1, lit, bv))
+    }
+  },
+  _ -> (s, surface_eq(s.store.vals, lit, val)),
+};
+
+/// Steps one tuple pattern against a `Tuple` or `Lazy(PVec)` value.
+local match_tuple_pat(s: EvalSession, pats: [PatId], val: ValId, rest: [PatWork]) -> ([PatWork], bool) {
+  empty_w: [PatWork] = [];
+  match val_get(s.store.vals, val) {
+    #tuple(vals) -> if pats.len != vals.len { (empty_w, false) } else {
+      w1 = loop i {
+        initial .w = rest;
+        while i < pats.len;
+        idx = pats.len - 1 - i;
+        p = pats[idx] else #outOfBounds -> PatId(raw: 0);
+        v = vals[idx] else #outOfBounds -> ValId(raw: 0);
+        w' = w.push(PatWork(pat: p, val: v));
+      }.w;
+      (w1, true)
+    },
+    #lazy(fid) -> {
+      pr = coll_store_pvec_root(s.store, fid);
+      if !pr.valid || pats.len != pseq_len(s.store.pvecs, pr.root) { (empty_w, false) } else {
+        w1 = loop i {
+          initial .w = rest;
+          while i < pats.len;
+          idx = pats.len - 1 - i;
+          p = pats[idx] else #outOfBounds -> PatId(raw: 0);
+          v = ValId(raw: pseq_get(s.store.pvecs, pr.root, idx) else #none -> 0);
+          w' = w.push(PatWork(pat: p, val: v));
+        }.w;
+        (w1, true)
+      }
+    },
+    _ -> (empty_w, false),
+  }
+}
+
+/// Matches [val] iteratively against [root_pat] with `PVec`/`PBytes` support
+/// (`eval_frames.rs::match_pattern`).
+local match_pattern_session(s: EvalSession, root_pat: PatId, val: ValId) -> (EvalSession, [PatBind], bool) {
+  empty_w: [PatWork] = [];
+  st = loop {
+    initial .cur_s = s;
+    initial .work: [PatWork] = [PatWork(pat: root_pat, val:)];
+    initial .binds: [PatBind] = [];
+    initial .ok = true;
+    while work.len > 0 && ok;
+    (rest, item) = work.pop() else #empty -> (empty_w, PatWork(pat: PatId(raw: 0), val: ValId(raw: 0)));
+    match pat_get(cur_s.arena, item.pat) {
+      #wildcard -> {
+        work' = rest;
+      },
+      #bind(sym) -> {
+        work' = rest;
+        binds' = binds.push(PatBind(sym:, val: item.val));
+      },
+      #lit(lit_v) -> {
+        (s1, eq) = match_lit_with_store(cur_s, lit_v, item.val);
+        cur_s' = s1;
+        work' = rest;
+        if !eq {
+          ok' = false;
+        };
+      },
+      #anyAtom(opt_sym) -> if !val_is_atom(cur_s.store.vals, item.val) {
+        work' = empty_w;
+        ok' = false;
+      } else {
+        work' = rest;
+        binds' = match opt_sym { #none -> binds, sym -> binds.push(PatBind(sym:, val: item.val)) };
+      },
+      #atom(pn, pp) -> match val_get(cur_s.store.vals, item.val) {
+        #atom(vn, vp) -> if pn.raw != vn.raw {
+          work' = empty_w;
+          ok' = false;
+        } else {
+          (va1, b1, w1, matched) = match_atom_payload(cur_s.store.vals, cur_s.arena, pp, vp, binds, rest);
+          cur_s' = session_with_va(cur_s, va1);
+          binds' = b1;
+          work' = w1;
+          ok' = matched;
+        },
+        _ -> {
+          work' = empty_w;
+          ok' = false;
+        },
+      },
+      #tuple(pats) -> {
+        (w1, matched) = match_tuple_pat(cur_s, pats, item.val, rest);
+        work' = w1;
+        ok' = matched;
+      },
+    };
+  };
+  (st.cur_s, st.binds, st.ok)
+}
+
+/// Evaluates `Match` arms in order, pushing `#restoreBind` frames for the winning arm (`apply_match_arms`).
+apply_match_arms(s: EvalSession, arms: [MatchArm], val: ValId, frames: [Frame]) -> FrameStepRes {
+  da = MatchArm(pattern: PatId(raw: 0), body: TermId(raw: 0));
+  db = PatBind(sym: SymId(raw: 0), val: ValId(raw: 0));
+  st = loop i {
+    initial .cur_s = s;
+    initial .matched = false;
+    initial .body_tid = TermId(raw: 0);
+    initial .binds: [PatBind] = [];
+    while i < arms.len && !matched;
+    arm = arms[i] else #outOfBounds -> da;
+    (s1, bs, ok) = match_pattern_session(cur_s, arm.pattern, val);
+    cur_s' = s1;
+    if ok {
+      matched' = true;
+      body_tid' = arm.body;
+      binds' = bs;
+    };
+  };
+  if !st.matched { #err(#nonExhaustiveMatch) } else {
+    upd = loop i {
+      initial .env = st.cur_s.env;
+      initial .fs = frames;
+      while i < st.binds.len;
+      b = st.binds[i] else #outOfBounds -> db;
+      prev = if b.sym.raw in env { opt_val_some(env.get(b.sym.raw) else #notFound -> ValId(raw: 0)) } else {
+        opt_val_none()
+      };
+      env' = env.set(b.sym.raw, b.val);
+      fs' = fs.push(#restoreBind(b.sym, prev));
+    };
+    #ok(st.cur_s with { env = upd.env }, #next(#eval(st.body_tid)), upd.fs)
+  }
+}
+
+/// Applies field updates to a `Value::Record` (`apply_record_with`).
+apply_record_with(s: EvalSession, updates: [TermField], vals: [ValId], frames: [Frame]) -> FrameStepRes {
+  d_tf = TermField(name: SymId(raw: 0), term: TermId(raw: 0));
+  first_sym = if updates.len > 0 then (updates[0] else #outOfBounds -> d_tf).name else SymId(raw: 0);
+  if vals.len == 0 { #err(#missingField(first_sym)) } else {
+    base = vals[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(s.store.vals, base) { #ok(s, #next(#apply(base)), frames) } else {
+      match val_get(s.store.vals, base) {
+        #record(entries) -> {
+          dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+          st = loop i {
+            initial .es = entries;
+            initial .has_err = false;
+            initial .miss_sym = first_sym;
+            while i < updates.len && i + 1 < vals.len && !has_err;
+            nm = (updates[i] else #outOfBounds -> d_tf).name;
+            nv = vals[i + 1] else #outOfBounds -> ValId(raw: 0);
+            pos = loop {
+              initial lo = 0;
+              initial hi = es.len;
+              initial .found = -1;
+              while lo < hi && found < 0;
+              mid = lo + (hi - lo) div 2;
+              e = es[mid] else #outOfBounds -> dr;
+              if e.key.raw == nm.raw {
+                found' = mid;
+              } else if e.key.raw < nm.raw {
+                lo' = mid + 1;
+              } else {
+                hi' = mid;
+              };
+            }.found;
+            if pos < 0 {
+              has_err' = true;
+              miss_sym' = nm;
+            } else {
+              es' = es.set(pos, RecordEntry(key: nm, val: nv)) else #outOfBounds -> es;
+            };
+          };
+          if st.has_err { #err(#missingField(st.miss_sym)) } else {
+            (s1, rv) = session_alloc_val(s, #record(st.es));
+            #ok(s1, #next(#apply(rv)), frames)
+          }
+        },
+        _ -> #err(#missingField(first_sym)),
+      }
+    }
+  }
+}

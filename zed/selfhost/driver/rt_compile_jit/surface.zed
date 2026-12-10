@@ -1,0 +1,110 @@
+//! Surface `compile(function, static_args...)` projection parser and admission validator.
+//!
+//! Mirrors: crates/zed-driver/src/rt_compile_jit/surface.rs (`R7-01/rt-compile`).
+
+import driver.s2_core.text.{parse_dec_int, str_find_byte_from, str_rfind_byte};
+
+import resolve.deps.text.{str_slice_bytes, str_split_byte, str_strip_prefix, str_strip_suffix, str_trim};
+
+import zir.arr.{get_str};
+
+/// Static literal value extracted from a surface `compile(f, lit1, lit2, ...)` projection.
+///
+/// ## Variants
+/// - [#slBool(bool)]: Boolean literal.
+/// - [#slInt(int)]: Signed integer literal.
+/// - [#slStr(Utf8String)]: Quoted string literal body.
+type SurfaceStaticLit = #slBool(bool) | #slInt(int) | #slStr(Utf8String);
+
+/// Parsed and admission-validated `compile(target_fn, static_lits...)` projection.
+///
+/// ## Fields
+/// - [target_name]: Exported target function name.
+/// - [static_lits]: Ordered positional static literal arguments.
+struct SurfaceProjection { target_name: Utf8String, static_lits: [SurfaceStaticLit] }
+
+/// Parses one positional static literal token (`true`/`false`, signed integer, or `"..."`), failing closed on
+/// named arguments or dynamic expressions.
+local parse_surface_lit(raw: Utf8String) -> #ok(SurfaceStaticLit) | #err(Utf8String) {
+  t = str_trim(raw);
+  if str_find_byte_from(t, 0, 58) >= 0 && !(t.byte_len >= 2 && (t.byte_at(0) else #outOfBounds -> 0) == 34) {
+    #err("expected a positional static literal")
+  } else if t == "true" { #ok(#slBool(true)) } else if t == "false" { #ok(#slBool(false)) } else {
+    match str_strip_prefix(t, "\"") {
+      #none -> match parse_dec_int(t) {
+        #none -> #err("expected a boolean, string, rational, or integer static literal"),
+        #some(n) -> #ok(#slInt(n)),
+      },
+      after_q -> match str_strip_suffix(after_q, "\"") {
+        #none -> #err("unterminated string literal in compile(...)"),
+        body -> #ok(#slStr(body)),
+      },
+    }
+  }
+}
+
+/// Validates admission constraints (explicit capability grant, clean source taint, memory budget) and parses
+/// a host-provided `compile(f, static_args...)` expression against [exported_funcs].
+///
+/// Mirrors `crates/zed-driver/src/rt_compile_jit/surface.rs::compile_expression` fail-closed checks.
+///
+/// ## Params
+/// - [expression]: Raw `compile(...)` surface expression.
+/// - [is_clean_taint]: `true` iff source taint is `#clean` (`#untrusted` fails closed).
+/// - [has_compile_grant]: `true` iff explicit `CompileCapabilityGrant` is present.
+/// - [mem_limit_bytes]: Staging memory limit in bytes.
+/// - [exported_funcs]: Set of unambiguous exported function names in the unit.
+///
+/// ## Returns
+/// `#ok(SurfaceProjection)` or `#err(Utf8String)`.
+parse_and_admit_compile_expr(
+  expression: Utf8String,
+  is_clean_taint: bool,
+  has_compile_grant: bool,
+  mem_limit_bytes: int,
+  exported_funcs: Set(Utf8String),
+) -> #ok(SurfaceProjection) | #err(Utf8String) {
+  if !has_compile_grant { #err("compile capability grant required") } else if !is_clean_taint {
+    #err("untrusted source taint refused by runtime compile")
+  } else if expression.byte_len > mem_limit_bytes { #err("expression exceeds staging memory limit") } else {
+    trimmed = str_trim(expression);
+    match str_strip_prefix(trimmed, "compile(") {
+      #none -> #err("expected compile(function, static arguments...)"),
+      rest -> {
+        close_idx = str_rfind_byte(rest, 41);
+        if close_idx < 0 || close_idx + 1 != rest.byte_len {
+          #err("expected compile(function, static arguments...)")
+        } else {
+          inner = str_trim(str_slice_bytes(rest, 0, close_idx));
+          if inner.byte_len == 0 { #err("compile requires a declared function") } else {
+            parts = str_split_byte(inner, 44);
+            fn_name = str_trim(get_str(parts, 0, ""));
+            if str_find_byte_from(fn_name, 0, 58) >= 0 {
+              #err("expected compile with a positional function argument")
+            } else if !exported_funcs.contains(fn_name) {
+              #err("target must be an unambiguous exported function")
+            } else {
+              st = loop {
+                initial i = 1;
+                initial .lits: [SurfaceStaticLit] = [];
+                initial .err: Utf8String | #none = #none;
+                while i < parts.len && match err { #none -> true, _ -> false };
+                (nl, ne) = match parse_surface_lit(get_str(parts, i, "")) {
+                  #err(e) -> (lits, e),
+                  #ok(lit) -> (lits.push(lit), err),
+                };
+                lits' = nl;
+                err' = ne;
+                i' = i + 1;
+              };
+              match st.err {
+                #none -> #ok(SurfaceProjection(target_name: fn_name, static_lits: st.lits)),
+                e -> #err(e),
+              }
+            }
+          }
+        }
+      },
+    }
+  }
+}

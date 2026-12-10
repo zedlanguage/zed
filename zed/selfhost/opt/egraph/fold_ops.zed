@@ -1,0 +1,482 @@
+//! Scheduler configuration, reports, errors, and $O(V + E)$ upward float/wipe taint tracking.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/fold.rs and `crates/zed-opt/src/egraph/scheduler.rs`.
+//!
+//! Companion submodule to `opt.egraph.fold` and `opt.egraph.scheduler` (mirroring shared types and
+//! `TaintState` from `crates/zed-opt/src/egraph/{fold.rs,scheduler.rs}`), keeping module imports strictly
+//! acyclic and every file under `500` LOC.
+//!
+//! Invariants: the default configuration equals Rust's `SchedulerConfig::default()`; stop-reason and error
+//! tags follow the Rust variant order; float and `Wipe` taint bitmaps are closed under parent links and only
+//! ever grow during an iteration. Complexity: $O(V + E)$ to build the taint state; $O(p)$ per merge for $p$
+//! affected parents.
+
+import opt.egraph.acyclicity.{RuleAdmissionError, adm_err_ok};
+
+import opt.egraph.analysis.{EClassData, eclass_data_empty, parent_ref_empty};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.node.{enode_empty};
+
+import opt.egraph.node_limits.{EGraphError, eg_err_ok};
+
+import opt.egraph.pat.{EmatchError, em_err_invalid_limit, em_err_ok};
+
+import opt.egraph.rules.{ProofLawSet, pls_exact_default};
+
+import ds.id.{fill_bools, set_bool};
+
+import ds.union_find.{uf_find_immutable};
+
+import zir.arr.{get_int};
+
+// --- Scheduler Configuration (`SchedulerConfig`) ---
+
+/// Configuration for `BackoffScheduler`.
+///
+/// ## Fields
+/// - [max_iterations]: maximum saturation iterations before stopping.
+/// - [max_total_merges]: maximum total e-class merges applied across all iterations.
+/// - [default_match_limit]: initial per-rule match cap before exponential backoff engages.
+/// - [default_ban_length]: initial backoff ban length in iterations.
+/// - [max_ban_length]: upper cap on exponential ban length.
+/// - [max_vm_steps]: maximum VM instruction steps per rule invocation.
+/// - [active_flags]: active proof-grade law capability flags (`ProofLawSet`).
+/// - [enable_const_fold]: enables exact `Int`/`Bool` constant folding via `ConstLattice`.
+/// - [enable_ac_reduce]: enables n-ary (`arity >= 3`) AC identity/annihilator/idempotent folding.
+/// - [check_acyclicity]: when `true`, enforces `check_weak_term_acyclicity` before saturating.
+struct SchedulerConfig {
+  max_iterations: int,
+  max_total_merges: int,
+  default_match_limit: int,
+  default_ban_length: int,
+  max_ban_length: int,
+  max_vm_steps: int,
+  active_flags: ProofLawSet,
+  enable_const_fold: bool,
+  enable_ac_reduce: bool,
+  check_acyclicity: bool,
+}
+
+/// Returns the default [SchedulerConfig] matching Rust `SchedulerConfig::default()`.
+scheduler_config_default() -> SchedulerConfig = SchedulerConfig(
+  max_iterations: 30,
+  max_total_merges: 100000,
+  default_match_limit: 1000,
+  default_ban_length: 5,
+  max_ban_length: 64,
+  max_vm_steps: 200000,
+  active_flags: pls_exact_default(),
+  enable_const_fold: true,
+  enable_ac_reduce: true,
+  check_acyclicity: false,
+);
+
+/// Validates that every numeric limit in [cfg] is strictly positive (`>= 1`).
+///
+/// ## Params
+/// - [cfg]: candidate [SchedulerConfig].
+///
+/// ## Returns
+/// `em_err_ok()` when valid, else `InvalidLimit`.
+scheduler_config_validate(cfg: SchedulerConfig) -> EmatchError {
+  if cfg.max_iterations <= 0 { em_err_invalid_limit("max_iterations") } else if cfg.max_total_merges <= 0 {
+    em_err_invalid_limit("max_total_merges")
+  } else if cfg.default_match_limit <= 0 {
+    em_err_invalid_limit("default_match_limit")
+  } else if cfg.default_ban_length <= 0 {
+    em_err_invalid_limit("default_ban_length")
+  } else if cfg.max_ban_length <= 0 { em_err_invalid_limit("max_ban_length") } else if cfg.max_vm_steps <= 0 {
+    em_err_invalid_limit("max_vm_steps")
+  } else { em_err_ok() }
+}
+
+// --- Stop Reasons, Reports & Errors ---
+
+/// No stop reason set yet (`0`).
+stop_none() -> int = 0;
+
+/// Reached full fixpoint (`1`, `Saturated`).
+stop_saturated() -> int = 1;
+
+/// Reached `max_iterations` (`2`, `IterLimit`).
+stop_iter_limit() -> int = 2;
+
+/// Reached `max_total_merges` (`3`, `MergeLimit`).
+stop_merge_limit() -> int = 3;
+
+/// Hit `EGraphLimits.max_nodes` (`4`, `NodeLimit`).
+stop_node_limit() -> int = 4;
+
+/// Hit `EGraphLimits.max_classes` (`5`, `ClassLimit`).
+stop_class_limit() -> int = 5;
+
+/// Hit `EGraphLimits.max_rebuild_steps` (`6`, `RebuildLimit`).
+stop_rebuild_limit() -> int = 6;
+
+/// Hit `EGraphLimits.max_ac_arity` (`7`, `AcArityLimit`).
+stop_ac_arity_limit() -> int = 7;
+
+/// Hit `SchedulerConfig.max_vm_steps` before reaching fixpoint (`8`, `VmStepLimit`).
+stop_vm_step_limit() -> int = 8;
+
+/// Summary metrics emitted by `BackoffScheduler`.
+///
+/// ## Fields
+/// - [iterations]: number of saturation iterations executed.
+/// - [total_merges]: total non-trivial merges applied (rules + constant folds + AC reductions).
+/// - [rule_merges]: explicit rewrite rule merges applied.
+/// - [skipped_by_guard]: candidate matches skipped due to `@cryptosafe`/flag/float guards.
+/// - [backoff_bans]: total times any rule triggered exponential backoff.
+/// - [stop_reason]: termination reason tag (`0=None`, `1..=8`).
+struct SaturationReport {
+  iterations: int,
+  total_merges: int,
+  rule_merges: int,
+  skipped_by_guard: int,
+  backoff_bans: int,
+  stop_reason: int,
+}
+
+/// Returns zero-initialized [SaturationReport].
+saturation_report_zero() -> SaturationReport = SaturationReport(
+  iterations: 0,
+  total_merges: 0,
+  rule_merges: 0,
+  skipped_by_guard: 0,
+  backoff_bans: 0,
+  stop_reason: 0,
+);
+
+/// Structured error returned by equality saturation (`0=Ok, 1=Ematch, 2=Admission, 3=EGraph`).
+///
+/// ## Fields
+/// - [tag]: error discriminant (`0` means success).
+/// - [ematch_err]: underlying `EmatchError` (`tag == 1`).
+/// - [adm_err]: underlying `RuleAdmissionError` (`tag == 2`).
+/// - [eg_err]: underlying `EGraphError` (`tag == 3`).
+struct SaturationError { tag: int, ematch_err: EmatchError, adm_err: RuleAdmissionError, eg_err: EGraphError }
+
+/// Constructs a no-error sentinel [SaturationError] (`tag == 0`).
+sat_err_ok() -> SaturationError = SaturationError(
+  tag: 0,
+  ematch_err: em_err_ok(),
+  adm_err: adm_err_ok(),
+  eg_err: eg_err_ok(),
+);
+
+/// Returns `true` iff [err] represents success (`err.tag == 0`).
+///
+/// ## Params
+/// - [err]: [SaturationError] to inspect.
+///
+/// ## Returns
+/// `true` on success.
+sat_err_is_ok(err: SaturationError) -> bool = err.tag == 0;
+
+/// Wraps an `EmatchError` into [SaturationError] (`tag == 1`).
+///
+/// ## Params
+/// - [err]: underlying `EmatchError`.
+///
+/// ## Returns
+/// Wrapped [SaturationError].
+sat_err_ematch(err: EmatchError) -> SaturationError = SaturationError(
+  tag: 1,
+  ematch_err: err,
+  adm_err: adm_err_ok(),
+  eg_err: eg_err_ok(),
+);
+
+/// Wraps a `RuleAdmissionError` into [SaturationError] (`tag == 2`).
+///
+/// ## Params
+/// - [err]: underlying `RuleAdmissionError`.
+///
+/// ## Returns
+/// Wrapped [SaturationError].
+sat_err_admission(err: RuleAdmissionError) -> SaturationError = SaturationError(
+  tag: 2,
+  ematch_err: em_err_ok(),
+  adm_err: err,
+  eg_err: eg_err_ok(),
+);
+
+/// Wraps an `EGraphError` into [SaturationError] (`tag == 3`).
+///
+/// ## Params
+/// - [err]: underlying `EGraphError`.
+///
+/// ## Returns
+/// Wrapped [SaturationError].
+sat_err_egraph(err: EGraphError) -> SaturationError = SaturationError(
+  tag: 3,
+  ematch_err: em_err_ok(),
+  adm_err: adm_err_ok(),
+  eg_err: err,
+);
+
+/// Maps resource-limit `EGraphError` variants into graceful stop reasons (`4..=7`).
+///
+/// Non-limit e-graph errors propagate as `SaturationError::EGraph`.
+///
+/// ## Params
+/// - [err]: `EGraphError` to classify.
+///
+/// ## Returns
+/// Tuple `(stop_reason_tag, sat_err)`.
+map_limit_stop(err: EGraphError) -> (int, SaturationError) {
+  if err.tag == 4 { (stop_node_limit(), sat_err_ok()) } else if err.tag == 5 {
+    (stop_class_limit(), sat_err_ok())
+  } else if err.tag == 6 { (stop_rebuild_limit(), sat_err_ok()) } else if err.tag == 7 {
+    (stop_ac_arity_limit(), sat_err_ok())
+  } else { (0, sat_err_egraph(err)) }
+}
+
+// --- Upward Monotone Float & Wipe Taint Tracking (`TaintState`) ---
+
+/// Pre-merge flip seeds collected right before `eg_union` for $O(V + E)$ upward taint updates.
+///
+/// ## Fields
+/// - [mark_float]: `true` when the merged class must be marked float-tainted.
+/// - [mark_wipe]: `true` when the merged class must be marked wipe-tainted.
+/// - [float_parents]: parent `EClassId`s of any side flipping `false -> true` for float taint.
+/// - [wipe_parents]: parent `EClassId`s of any side flipping `false -> true` for wipe taint.
+struct MergeFlipSeeds { mark_float: bool, mark_wipe: bool, float_parents: [int], wipe_parents: [int] }
+
+/// Per-iteration monotone float and `Wipe`-barrier taint bitmaps computed in $O(V + E)$ time.
+///
+/// ## Fields
+/// - [float_map]: boolean bitmap indexed by canonical `EClassId`.
+/// - [wipe_map]: boolean bitmap indexed by canonical `EClassId`.
+struct TaintState { float_map: [bool], wipe_map: [bool] }
+
+/// Returns `true` when class [cid] is IEEE float-tainted in [ts].
+///
+/// ## Params
+/// - [ts]: active [TaintState].
+/// - [cid]: canonical `EClassId`.
+///
+/// ## Returns
+/// Float taint flag.
+taint_is_float(ts: TaintState, cid: int) -> bool = ts.float_map[cid] else #outOfBounds -> false;
+
+/// Returns `true` when class [cid] is `Wipe`-barrier-tainted in [ts].
+///
+/// ## Params
+/// - [ts]: active [TaintState].
+/// - [cid]: canonical `EClassId`.
+///
+/// ## Returns
+/// Wipe taint flag.
+taint_is_wipe(ts: TaintState, cid: int) -> bool = ts.wipe_map[cid] else #outOfBounds -> false;
+
+/// Propagates initial taint marks upward through parent links of [eg] in $O(V + E)$ time.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [tainted_init]: initial boolean taint bitmap of length `eg.classes.len`.
+/// - [wl_init]: initial worklist of seeded canonical root ids.
+///
+/// ## Returns
+/// Upward-closed boolean taint bitmap.
+local propagate_bitmap_upward(eg: EGraph, tainted_init: [bool], wl_init: [int]) -> [bool] {
+  loop {
+    initial head = 0;
+    initial wl = wl_init;
+    initial .bm = tainted_init;
+    while head < wl.len;
+    cur = get_int(wl, head, 0);
+    cdata: EClassData = eg.classes[cur] else #outOfBounds -> eclass_data_empty();
+    scan = loop j {
+      initial .b2 = bm;
+      initial .w2 = wl;
+      while j < cdata.parents.len;
+      pref = cdata.parents[j] else #outOfBounds -> parent_ref_empty();
+      p_root = uf_find_immutable(eg.uf, pref.class_id);
+      if !(b2[p_root] else #outOfBounds -> false) {
+        b2' = set_bool(b2, p_root, true);
+        w2' = w2.push(p_root);
+      };
+    };
+    bm' = scan.b2;
+    wl' = scan.w2;
+    head' = head + 1;
+  }.bm
+}
+
+/// Returns `true` iff live class [data] contains an IEEE float constant (`F64`/`F32`).
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [data]: live class metadata.
+///
+/// ## Returns
+/// `true` when class directly seeds IEEE float taint.
+local is_float_seed(eg: EGraph, data: EClassData) -> bool {
+  if data.const_val.tag == 3 || data.const_val.tag == 4 { true } else {
+    loop i {
+      initial .hit = false;
+      while i < data.nodes.len && !hit;
+      nid = get_int(data.nodes, i, 0);
+      nd = eg.raw_nodes[nid] else #outOfBounds -> enode_empty();
+      if nd.tag == 3 || nd.tag == 4 {
+        hit' = true;
+      };
+    }.hit
+  }
+}
+
+/// Builds per-iteration float and `Wipe`-barrier [TaintState] bitmaps for [eg] in $O(V + E)$ time.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+///
+/// ## Returns
+/// Populated [TaintState].
+taint_build(eg: EGraph) -> TaintState {
+  total = eg.classes.len;
+  seeds = loop raw {
+    initial .fbm = fill_bools(total, false);
+    initial .fwl: [int] = [];
+    initial .wbm = fill_bools(total, false);
+    initial .wwl: [int] = [];
+    while raw < total;
+    if uf_find_immutable(eg.uf, raw) == raw {
+      data: EClassData = eg.classes[raw] else #outOfBounds -> eclass_data_empty();
+      if is_float_seed(eg, data) {
+        fbm' = set_bool(fbm, raw, true);
+        fwl' = fwl.push(raw);
+      };
+      if data.has_wipe {
+        wbm' = set_bool(wbm, raw, true);
+        wwl' = wwl.push(raw);
+      };
+    };
+  };
+  TaintState(
+    float_map: propagate_bitmap_upward(eg, seeds.fbm, seeds.fwl),
+    wipe_map: propagate_bitmap_upward(eg, seeds.wbm, seeds.wwl),
+  )
+}
+
+/// Appends parent class ids of [cid] onto [acc].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [cid]: canonical `EClassId`.
+/// - [acc]: parent accumulator array.
+///
+/// ## Returns
+/// Extended parent class-id array.
+local push_class_parents(eg: EGraph, cid: int, acc: [int]) -> [int] {
+  data: EClassData = eg.classes[cid] else #outOfBounds -> eclass_data_empty();
+  loop i {
+    initial .out = acc;
+    while i < data.parents.len;
+    pref = data.parents[i] else #outOfBounds -> parent_ref_empty();
+    out' = out.push(pref.class_id);
+  }.out
+}
+
+/// Collects pre-merge parent flip seeds for one bitmap [bm] prior to merging [a] and [b].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [bm]: current taint bitmap.
+/// - [a]: left `EClassId`.
+/// - [b]: right `EClassId`.
+/// - [extra]: `true` when the newly instantiated RHS introduces taint.
+///
+/// ## Returns
+/// Tuple `(will_taint, seed_parent_cids)`.
+local collect_bm_seeds(eg: EGraph, bm: [bool], a: int, b: int, extra: bool) -> (bool, [int]) {
+  ra = uf_find_immutable(eg.uf, a);
+  rb = uf_find_immutable(eg.uf, b);
+  ta = bm[ra] else #outOfBounds -> false;
+  tb = bm[rb] else #outOfBounds -> false;
+  if !(extra || ta || tb) { (false, []) } else {
+    p1 = if !ta then push_class_parents(eg, ra, []) else [];
+    p2 = if !tb && rb != ra then push_class_parents(eg, rb, p1) else p1;
+    (true, p2)
+  }
+}
+
+/// Collects pre-merge float and wipe flip seeds right before calling `eg_union`.
+///
+/// ## Params
+/// - [ts]: active [TaintState].
+/// - [eg]: read-only `EGraph`.
+/// - [a]: left `EClassId`.
+/// - [b]: right `EClassId`.
+/// - [extra_float]: `true` when RHS introduces IEEE float taint.
+/// - [extra_wipe]: `true` when RHS introduces `Wipe` taint.
+///
+/// ## Returns
+/// [MergeFlipSeeds] to apply after union succeeds.
+taint_collect_merge_flip_seeds(
+  ts: TaintState,
+  eg: EGraph,
+  a: int,
+  b: int,
+  extra_float: bool,
+  extra_wipe: bool,
+) -> MergeFlipSeeds {
+  (mf, fp) = collect_bm_seeds(eg, ts.float_map, a, b, extra_float);
+  (mw, wp) = collect_bm_seeds(eg, ts.wipe_map, a, b, extra_wipe);
+  MergeFlipSeeds(mark_float: mf, mark_wipe: mw, float_parents: fp, wipe_parents: wp)
+}
+
+/// Extends [bm] to `eg.classes.len`, marks [merged] tainted, and propagates to [seed_parents].
+///
+/// ## Params
+/// - [eg]: updated `EGraph` after union.
+/// - [bm]: taint bitmap to update.
+/// - [merged]: surviving merged `EClassId`.
+/// - [seed_parents]: pre-merge parent class ids collected before union.
+///
+/// ## Returns
+/// Updated upward-closed taint bitmap.
+local apply_bm_seeds(eg: EGraph, bm: [bool], merged: int, seed_parents: [int]) -> [bool] {
+  total = eg.classes.len;
+  // Grow bitmap lazily when newly instantiated RHS classes expanded `eg.classes`.
+  bm0 = loop {
+    initial .b = bm;
+    while b.len < total;
+    b' = b.push(false);
+  }.b;
+  m_root = uf_find_immutable(eg.uf, merged);
+  bm1 = set_bool(bm0, m_root, true);
+  init = loop i {
+    initial .b = bm1;
+    initial .wl: [int] = [];
+    while i < seed_parents.len;
+    p = uf_find_immutable(eg.uf, get_int(seed_parents, i, 0));
+    if !(b[p] else #outOfBounds -> false) {
+      b' = set_bool(b, p, true);
+      wl' = wl.push(p);
+    };
+  };
+  propagate_bitmap_upward(eg, init.b, init.wl)
+}
+
+/// Applies pre-merge [seeds] onto [ts] after `eg_union` produces surviving class [merged].
+///
+/// ## Params
+/// - [ts]: active [TaintState].
+/// - [eg]: updated `EGraph`.
+/// - [merged]: surviving canonical `EClassId`.
+/// - [seeds]: pre-merge [MergeFlipSeeds].
+///
+/// ## Returns
+/// Updated [TaintState].
+taint_apply_merge_flip_seeds(ts: TaintState, eg: EGraph, merged: int, seeds: MergeFlipSeeds) -> TaintState {
+  f2 = if seeds.mark_float { apply_bm_seeds(eg, ts.float_map, merged, seeds.float_parents) } else {
+    ts.float_map
+  };
+  w2 = if seeds.mark_wipe { apply_bm_seeds(eg, ts.wipe_map, merged, seeds.wipe_parents) } else {
+    ts.wipe_map
+  };
+  TaintState(float_map: f2, wipe_map: w2)
+}

@@ -1,0 +1,479 @@
+//! Zero-frame self-tail-call analysis and contification per-function statistics (`R2-04`).
+//!
+//! Mirrors: crates/zed-codegen/src/tail_call.rs
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_node};
+
+import codegen.s3_core.zir_nav.{
+  s3_branches,
+  s3_else_arms,
+  s3_node_at,
+  s3_node_ins,
+  s3_node_outs,
+  s3_region_at,
+};
+
+import intern.interner.{sym_id};
+
+import zir.arr.{OptInt, contains_int};
+
+import zir.contify_types.{ContifyStats};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, RegionRcPlan, rc_plan_node, rc_plan_region};
+
+/// Contified and RC-verified `ZirModule` + `ModuleRcPlan` ready for codegen.
+///
+/// ## Fields
+/// - [zir]: Active ZIR module.
+/// - [rc]: Active verified Perceus RC plan.
+/// - [contify_stats]: Contification counters.
+/// - [per_func_contified]: Per-function count of contified lambdas.
+/// - [shake_remap]: Optional dense `FuncId` remap produced by defensive tree-shaking.
+struct PreparedModule {
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  contify_stats: ContifyStats,
+  per_func_contified: [int],
+  shake_remap: #none | #some([OptInt]),
+}
+
+/// Returns the number of contified lambdas inside function [fid].
+///
+/// ## Params
+/// - [pm]: Prepared module.
+/// - [fid]: Target `FuncId`.
+///
+/// ## Returns
+/// Contified lambda count (`0` if out of range).
+prepared_module_contified_for(pm: PreparedModule, fid: FuncId) -> int {
+  if fid >= 0 && fid < pm.per_func_contified.len { pm.per_func_contified[fid] else #outOfBounds -> 0 } else {
+    0
+  }
+}
+
+/// Per-function plan identifying safe self-recursive tail calls and enclosing tail nodes.
+///
+/// ## Fields
+/// - [tail_nodes]: Map from `RegionId` to its tail-position `NodeId`.
+/// - [self_tail_applies]: Set of self-recursive tail `Apply` node IDs.
+/// - [borrowed_rc_params]: `(param_index, param_vid)` pairs for borrowed RC formal parameters.
+struct FuncTailPlan {
+  tail_nodes: Map(int, int),
+  self_tail_applies: Map(int, bool),
+  borrowed_rc_params: [(int, ValueId)],
+}
+
+/// Creates an empty [FuncTailPlan].
+///
+/// ## Returns
+/// Empty [FuncTailPlan].
+func_tail_plan_empty() -> FuncTailPlan = FuncTailPlan(
+  tail_nodes: Map(),
+  self_tail_applies: Map(),
+  borrowed_rc_params: [],
+);
+
+/// Returns `true` when [plan] has zero lowered self-tail-calls.
+///
+/// ## Params
+/// - [plan]: Function tail plan.
+///
+/// ## Returns
+/// `true` when empty.
+func_tail_plan_is_empty(plan: FuncTailPlan) -> bool = plan.self_tail_applies.len == 0;
+
+/// Returns the number of self-recursive tail `Apply` sites in [plan].
+///
+/// ## Params
+/// - [plan]: Function tail plan.
+///
+/// ## Returns
+/// Tail-call count.
+func_tail_plan_count(plan: FuncTailPlan) -> int = plan.self_tail_applies.len;
+
+/// Returns the tail-position node in [rid], or `#none`.
+///
+/// ## Params
+/// - [plan]: Function tail plan.
+/// - [rid]: Target region ID.
+///
+/// ## Returns
+/// `#some(NodeId)` or `#none`.
+func_tail_plan_node_of(plan: FuncTailPlan, rid: RegionId) -> #none | #some(NodeId) {
+  match plan.tail_nodes.get(rid) { #notFound -> #none, nid -> #some(nid) }
+}
+
+/// Returns `true` iff [nid] is a self-recursive tail `Apply` lowered to a loop jump.
+///
+/// ## Params
+/// - [plan]: Function tail plan.
+/// - [nid]: Node ID.
+///
+/// ## Returns
+/// `true` if scheduled as a self-tail call.
+func_tail_plan_is_self_tail(plan: FuncTailPlan, nid: NodeId) -> bool = plan.self_tail_applies.contains(nid);
+
+/// Returns `true` iff [a] and [b] contain identical integer sequences.
+///
+/// ## Params
+/// - [a]: First slice.
+/// - [b]: Second slice.
+///
+/// ## Returns
+/// `true` on exact equality.
+local ints_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      if (a[i] else #outOfBounds -> 0) != (b[i] else #outOfBounds -> 0) {
+        eq' = false;
+      };
+    }.eq
+  }
+}
+
+/// Checks whether every op in [ops] is a `#drop` or `#dropResidual` of a non-output value.
+///
+/// ## Params
+/// - [ops]: RC operation slice.
+/// - [outputs]: Node output value IDs.
+///
+/// ## Returns
+/// `true` iff every op is a pure non-output drop.
+local ops_pure_drops(ops: [RcOp], outputs: [ValueId]) -> bool {
+  loop i {
+    initial .ok = true;
+    while i < ops.len && ok;
+    op = ops[i] else #outOfBounds -> #dup(0);
+    good = match op {
+      #drop(v) -> !contains_int(outputs, v),
+      #dropResidual(v, _) -> !contains_int(outputs, v),
+      _ -> false,
+    };
+    if !good {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Finds the last non-dead node in [rplan].
+///
+/// ## Params
+/// - [rplan]: Region RC plan.
+/// - [opt]: Optional optimization plan.
+///
+/// ## Returns
+/// `#some(NodeId)` or `#none`.
+local last_live_node(rplan: RegionRcPlan, opt: #none | #some(ModuleOptPlan)) -> #none | #some(NodeId) {
+  n = rplan.node_order.len;
+  idx = loop i {
+    initial .found = -1;
+    while i < n && found < 0;
+    pos = n - 1 - i;
+    nid = rplan.node_order[pos] else #outOfBounds -> -1;
+    dead = match opt { #some(o) -> module_opt_plan_node(o, nid).is_dead, #none -> false };
+    if !dead {
+      found' = pos;
+    };
+  }.found;
+  if idx < 0 { #none } else { #some(rplan.node_order[idx] else #outOfBounds -> 0) }
+}
+
+/// Checks whether [rid] ends in a tail-eligible node whose post/exit ops are pure drops.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [rc]: Verified RC plan.
+/// - [opt]: Optional optimization plan.
+/// - [rid]: Target region ID.
+///
+/// ## Returns
+/// `#some(NodeId)` or `#none`.
+local valid_tail_node(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: #none | #some(ModuleOptPlan),
+  rid: RegionId,
+) -> #none | #some(NodeId) {
+  if rid < 0 || rid >= zir.regions.len { #none } else {
+    match rc_plan_region(rc, rid) {
+      #none -> #none,
+      #some(rplan) -> match last_live_node(rplan, opt) {
+        #none -> #none,
+        #some(nid) -> {
+          reg = s3_region_at(zir, rid);
+          outs = s3_node_outs(zir, nid);
+          if !ints_eq(outs, reg.results) { #none } else {
+            post_ops = match rc_plan_node(rc, nid) { #some(nops) -> nops.post, #none -> [] };
+            if !ops_pure_drops(post_ops, outs) || !ops_pure_drops(rplan.exit_ops, outs) { #none } else {
+              #some(nid)
+            }
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Selects reachable `Gamma` branches for [nid] under optional static choice in [opt].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [opt]: Optional optimization plan.
+/// - [nid]: `Gamma` node ID.
+/// - [brs]: Region pool span.
+///
+/// ## Returns
+/// Reachable branch region IDs.
+local gamma_targets(
+  zir: ZirModule,
+  opt: #none | #some(ModuleOptPlan),
+  nid: NodeId,
+  brs: IdSpan,
+) -> [RegionId] {
+  all_brs = s3_branches(zir, brs);
+  chosen: #none | #some(int) = match opt {
+    #some(o) -> module_opt_plan_node(o, nid).static_gamma_branch,
+    #none -> #none,
+  };
+  match chosen {
+    #some(c) -> if c >= 0 && c < all_brs.len then [all_brs[c] else #outOfBounds -> 0] else all_brs,
+    #none -> all_brs,
+  }
+}
+
+/// Mutable state threaded through iterative tail-region walk.
+///
+/// ## Fields
+/// - [work]: Remaining regions to inspect.
+/// - [cand_keys]: Candidate region keys in discovery order.
+/// - [cand]: Map `RegionId -> NodeId` of candidate tail nodes.
+/// - [applies]: Confirmed self-tail `Apply` node set.
+/// - [edges]: Parent-to-child tail region edges.
+/// - [has_tail]: Regions reaching a confirmed self-tail call.
+local struct TailWalkState {
+  work: [RegionId],
+  cand_keys: [RegionId],
+  cand: Map(int, int),
+  applies: Map(int, bool),
+  edges: [(RegionId, RegionId)],
+  has_tail: Map(int, bool),
+}
+
+/// Appends child tail edges from [par] to every region in [kids].
+///
+/// ## Params
+/// - [st]: Current walk state.
+/// - [par]: Parent region ID.
+/// - [kids]: Child region IDs.
+///
+/// ## Returns
+/// Updated [TailWalkState].
+local push_tail_kids(st: TailWalkState, par: RegionId, kids: [RegionId]) -> TailWalkState {
+  r = loop i {
+    initial .es = st.edges;
+    initial .wk = st.work;
+    while i < kids.len;
+    k = kids[i] else #outOfBounds -> 0;
+    es' = es.push((par, k));
+    wk' = wk.push(k);
+  };
+  st with { edges = r.es, work = r.wk }
+}
+
+/// Expands one candidate tail region [rid] in [st].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [rc]: Verified RC plan.
+/// - [opt]: Optional optimization plan.
+/// - [fid]: Target function ID.
+/// - [plen]: Function parameter arity.
+/// - [rlen]: Function result arity.
+/// - [rid]: Region to inspect.
+/// - [st]: Walk state with [rid] already popped.
+///
+/// ## Returns
+/// Updated [TailWalkState].
+local step_tail_region(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: #none | #some(ModuleOptPlan),
+  fid: FuncId,
+  plen: int,
+  rlen: int,
+  rid: RegionId,
+  st: TailWalkState,
+) -> TailWalkState {
+  match valid_tail_node(zir, rc, opt, rid) {
+    #none -> st,
+    #some(nid) -> if nid < 0 || nid >= zir.nodes.len { st } else {
+      nd = s3_node_at(zir, nid);
+      ins = s3_node_ins(zir, nid);
+      outs = s3_node_outs(zir, nid);
+      ck = if st.cand.contains(rid) then st.cand_keys else st.cand_keys.push(rid);
+      match nd.kind {
+        #apply(#direct(tfid)) -> if tfid == fid && ins.len == plen && outs.len == rlen {
+          st with {
+            cand_keys = ck,
+            cand = st.cand.set(rid, nid),
+            applies = st.applies.set(nid, true),
+            has_tail = st.has_tail.set(rid, true),
+          }
+        } else { st },
+        #gamma(brs) -> {
+          s1 = st with { cand_keys = ck, cand = st.cand.set(rid, nid) };
+          push_tail_kids(s1, rid, gamma_targets(zir, opt, nid, brs))
+        },
+        #elseHandle(_, arms, def_arm) -> {
+          s1 = st with { cand_keys = ck, cand = st.cand.set(rid, nid) };
+          alist = s3_else_arms(zir, arms);
+          k1 = loop i {
+            initial .out: [RegionId] = [];
+            while i < alist.len;
+            arm = alist[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+            out' = out.push(arm.handler);
+          }.out;
+          kids = match def_arm { #some(dr) -> k1.push(dr), #none -> k1 };
+          push_tail_kids(s1, rid, kids)
+        },
+        _ -> st,
+      }
+    },
+  }
+}
+
+/// Core iterative `O(|nodes_in_func|)` self-tail-call analyzer.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [rc]: Verified RC plan.
+/// - [opt]: Optional optimization plan.
+/// - [fid]: Function ID.
+/// - [body_rid]: Function body region ID.
+///
+/// ## Returns
+/// Populated [FuncTailPlan].
+local analyze_func_tail_inner(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: #none | #some(ModuleOptPlan),
+  fid: FuncId,
+  body_rid: RegionId,
+) -> FuncTailPlan {
+  if body_rid < 0 || body_rid >= zir.regions.len { func_tail_plan_empty() } else {
+    match rc_plan_region(rc, body_rid) {
+      #none -> func_tail_plan_empty(),
+      #some(body_rplan) -> {
+        breg = s3_region_at(zir, body_rid);
+        pn = if breg.params.len < body_rplan.param_modes.len { breg.params.len } else {
+          body_rplan.param_modes.len
+        };
+        borrowed_rc = loop i {
+          initial .out: [(int, ValueId)] = [];
+          while i < pn;
+          pvid = breg.params[i] else #outOfBounds -> 0;
+          mode = body_rplan.param_modes[i] else #outOfBounds -> #owned;
+          if mode == #borrowed && value_needs_rc(zir, pvid) {
+            out' = out.push((i, pvid));
+          };
+        }.out;
+        init = TailWalkState(
+          work: [body_rid],
+          cand_keys: [],
+          cand: Map(),
+          applies: Map(),
+          edges: [],
+          has_tail: Map(),
+        );
+        walk = loop {
+          initial .st = init;
+          while st.work.len > 0;
+          match st.work.pop() {
+            #empty -> {
+              st' = st with { work = [] };
+            },
+            (rest, rid) -> {
+              st' = step_tail_region(
+                zir,
+                rc,
+                opt,
+                fid,
+                breg.params.len,
+                breg.results.len,
+                rid,
+                st with { work = rest },
+              );
+            },
+          };
+        }.st;
+        if walk.applies.len == 0 { func_tail_plan_empty() } else {
+          en = walk.edges.len;
+          ht = loop i {
+            initial .m = walk.has_tail;
+            while i < en;
+            ep = walk.edges[en - 1 - i] else #outOfBounds -> (0, 0);
+            (par, ch) = ep;
+            if m.contains(ch) {
+              m' = m.set(par, true);
+            };
+          }.m;
+          tail_nodes = loop i {
+            initial .tm: Map(int, int) = Map();
+            while i < walk.cand_keys.len;
+            rid = walk.cand_keys[i] else #outOfBounds -> 0;
+            if ht.contains(rid) {
+              tm' = tm.set(rid, walk.cand.get(rid) else #notFound -> 0);
+            };
+          }.tm;
+          FuncTailPlan(tail_nodes:, self_tail_applies: walk.applies, borrowed_rc_params: borrowed_rc)
+        }
+      },
+    }
+  }
+}
+
+/// Analyzes function [fid] ([body_rid]) with proof optimization plan [opt] for zero-frame tail calls.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [rc]: Verified RC plan.
+/// - [opt]: Optimization plan.
+/// - [fid]: Function ID.
+/// - [body_rid]: Function body region ID.
+///
+/// ## Returns
+/// Populated [FuncTailPlan].
+analyze_func_tail_calls(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  fid: FuncId,
+  body_rid: RegionId,
+) -> FuncTailPlan = analyze_func_tail_inner(zir, rc, #some(opt), fid, body_rid);
+
+/// Analyzes function [fid] ([body_rid]) without an optimization plan (used by Wasm lowering).
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [rc]: Verified RC plan.
+/// - [fid]: Function ID.
+/// - [body_rid]: Function body region ID.
+///
+/// ## Returns
+/// Populated [FuncTailPlan].
+analyze_func_tail_calls_unopt(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  fid: FuncId,
+  body_rid: RegionId,
+) -> FuncTailPlan = analyze_func_tail_inner(zir, rc, #none, fid, body_rid);

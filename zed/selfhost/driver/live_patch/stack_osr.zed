@@ -1,0 +1,431 @@
+//! Cooperative Perceus safepoint quiescence, stack snapshots, OSR descriptors, and outermost-overlap scan.
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/stack_osr.rs (`design/05-08 §4.1 & §4.2`).
+
+import driver.live_patch.types.{
+  Epoch,
+  FieldTypeTag,
+  FnSlotId,
+  HandleId,
+  LiveHeapState,
+  LivePatchError,
+  LivePatchReport,
+  LiveWord,
+  field_type_is_subtype,
+  live_heap_release,
+  live_heap_retain,
+};
+
+import hash.digest.{Digest, digest_eq};
+
+import zir.arr.{get_int, get_str};
+
+/// Cooperative safepoint epoch barrier coordinating pause and speculative lane cancellation.
+///
+/// ## Fields
+/// - [patch_requested]: `true` while a live patch has parked workers at Perceus safepoints.
+struct SafepointBarrier { patch_requested: bool }
+
+/// Creates an idle [SafepointBarrier] (`patch_requested = false`).
+///
+/// ## Returns
+/// Idle [SafepointBarrier].
+safepoint_barrier_new() -> SafepointBarrier = SafepointBarrier(patch_requested: false);
+
+/// Requests all workers to park at their next clean Perceus safepoint.
+///
+/// ## Params
+/// - [_b]: Current barrier.
+///
+/// ## Returns
+/// Active [SafepointBarrier].
+safepoint_request_patch(_b: SafepointBarrier) -> SafepointBarrier = SafepointBarrier(patch_requested: true);
+
+/// Clears the patch request after resume.
+///
+/// ## Params
+/// - [_b]: Current barrier.
+///
+/// ## Returns
+/// Idle [SafepointBarrier].
+safepoint_clear_request(_b: SafepointBarrier) -> SafepointBarrier = SafepointBarrier(patch_requested: false);
+
+/// `O(1)` zero-allocation safepoint poll checked at loop back-edges and entries.
+///
+/// ## Params
+/// - [b]: Safepoint barrier.
+///
+/// ## Returns
+/// `true` iff a live patch pause is requested.
+safepoint_poll_o1(b: SafepointBarrier) -> bool = b.patch_requested;
+
+/// Sums total speculative lanes cancelled across [group_lane_counts].
+///
+/// ## Params
+/// - [group_lane_counts]: Lane counts of active speculative `ParFork` cancellation groups.
+///
+/// ## Returns
+/// Total cancelled speculative lanes.
+safepoint_cancel_speculative_lanes(group_lane_counts: [int]) -> int = loop i {
+  initial .acc = 0;
+  while i < group_lane_counts.len;
+  acc' = acc + get_int(group_lane_counts, i, 0);
+}.acc;
+
+/// Live local variable binding captured at a clean Perceus safepoint.
+///
+/// ## Fields
+/// - [ty]: Static semantic [FieldTypeTag] of this local variable.
+/// - [slice_hash]: Alpha-invariant hash of this local's backward definition slice.
+/// - [value]: Owned Perceus RC [LiveWord].
+struct LocalBinding { ty: FieldTypeTag, slice_hash: Digest, value: LiveWord }
+
+/// Single committed external write performed by an active frame (`design/05-09 §4(3)`).
+///
+/// ## Fields
+/// - [port_op]: Canonical external port operation name (e.g. `"kv.put"`).
+/// - [arg_digest]: Canonical BLAKE3 digest of the write's deterministic arguments.
+/// - [idempotent_write]: `true` iff this write satisfies `idempotentWrite` (`1 == 2`, `0 != 1`).
+struct ExternalWriteRecord { port_op: Utf8String, arg_digest: Digest, idempotent_write: bool }
+
+/// Canonical composite key string for an [ExternalWriteRecord] (`port_op + "|" + arg_digest.to_hex`).
+///
+/// ## Params
+/// - [port_op]: External port operation name.
+/// - [arg_digest]: Deterministic arguments digest.
+///
+/// ## Returns
+/// Composite set lookup key.
+idempotent_write_key(port_op: Utf8String, arg_digest: Digest) -> Utf8String = port_op
+  ++ "|"
+  ++ arg_digest.to_hex;
+
+/// Self-describing frame snapshot captured at a clean Perceus safepoint (`design/05-08 §4.1(4)`).
+///
+/// ## Fields
+/// - [fn_slot]: Executing function slot.
+/// - [fn_alpha_hash]: Executing alpha-hash version.
+/// - [pinned_epoch]: Code epoch pinned by this activation.
+/// - [zir_pc]: Logical RVSDG safepoint PC.
+/// - [region_skeleton_hash]: Hash of enclosing RVSDG region skeleton at [zir_pc].
+/// - [prefix_effects_hash]: Digest of external port effects executed on prefix `entry -> zir_pc`.
+/// - [entry_args]: Entry arguments owned by caller continuation for Tier-2 wind-forward.
+/// - [live_locals]: Live local variables at [zir_pc].
+/// - [must_consume_handles]: Active linear `mustConsume` handles owned by this frame.
+/// - [has_committed_external_write]: Whether this frame committed an opaque non-idempotent write.
+/// - [committed_external_writes]: Structured external writes committed by this frame.
+/// - [has_uncommitted_txn]: Whether this frame holds an uncommitted rollbackable `StoreTxn`.
+/// - [port_log_cursor]: Cursor into the deterministic `PortReplayLog` captured at frame entry.
+/// - [wave_epoch]: Active reactive wave epoch for Policy B checkpoint replay.
+/// - [active_closures]: Active live closure IDs referenced inside this frame.
+/// - [incompatible_schemas]: Structural schema IDs currently held by this frame's values.
+struct LiveFrame {
+  fn_slot: FnSlotId,
+  fn_alpha_hash: Digest,
+  pinned_epoch: Epoch,
+  zir_pc: int,
+  region_skeleton_hash: Digest,
+  prefix_effects_hash: Digest,
+  entry_args: [LiveWord],
+  live_locals: Map(Utf8String, LocalBinding),
+  must_consume_handles: Set(int),
+  has_committed_external_write: bool,
+  committed_external_writes: [ExternalWriteRecord],
+  has_uncommitted_txn: bool,
+  port_log_cursor: int,
+  wave_epoch: int,
+  active_closures: Set(int),
+  incompatible_schemas: Set(int),
+}
+
+/// Releases only frame-local bindings while keeping `entry_args` intact for Tier-2 replay.
+///
+/// ## Params
+/// - [frame]: Target [LiveFrame].
+/// - [heap]: Live heap tracker.
+///
+/// ## Returns
+/// `#ok((LiveFrame, LiveHeapState, int))` with released local count, or `#err`.
+live_frame_release_locals_only(frame: LiveFrame, heap: LiveHeapState) -> #ok((LiveFrame, LiveHeapState, int))
+  | #err(LivePatchError) {
+  lkeys = frame.live_locals.keys();
+  st = loop i {
+    initial .h = heap;
+    initial .cnt = 0;
+    initial .err: LivePatchError | #none = #none;
+    while i < lkeys.len && match err { #none -> true, _ -> false };
+    (nh, nc, ne) = match frame.live_locals.get(get_str(lkeys, i, "")) {
+      #notFound -> (h, cnt, err),
+      b -> match live_heap_release(h, b.value) { #err(e) -> (h, cnt, e), #ok(h2) -> (h2, cnt + 1, err) },
+    };
+    h' = nh;
+    cnt' = nc;
+    err' = ne;
+  };
+  match st.err { #none -> #ok((frame with { live_locals = Map() }, st.h, st.cnt)), e -> #err(e) }
+}
+
+/// Releases all Perceus RC local variables and entry args owned by [frame].
+///
+/// ## Params
+/// - [frame]: Target [LiveFrame].
+/// - [heap]: Live heap tracker.
+///
+/// ## Returns
+/// `#ok((LiveFrame, LiveHeapState, int))` with released word count, or `#err`.
+live_frame_release_all_words(frame: LiveFrame, heap: LiveHeapState) -> #ok((LiveFrame, LiveHeapState, int))
+  | #err(LivePatchError) = match live_frame_release_locals_only(frame, heap) {
+  #err(e) -> #err(e),
+  #ok(t) -> {
+    (f1, h1, rel1) = t;
+    st = loop i {
+      initial .h = h1;
+      initial .cnt = rel1;
+      initial .err: LivePatchError | #none = #none;
+      while i < f1.entry_args.len && match err { #none -> true, _ -> false };
+      (nh, nc, ne) = match f1.entry_args[i] {
+        #outOfBounds -> (h, cnt, err),
+        w -> match live_heap_release(h, w) { #err(e) -> (h, cnt, e), #ok(h2) -> (h2, cnt + 1, err) },
+      };
+      h' = nh;
+      cnt' = nc;
+      err' = ne;
+    };
+    match st.err { #none -> #ok((f1 with { entry_args = [] }, st.h, st.cnt)), e -> #err(e) }
+  },
+};
+
+/// Complete captured call stack (`0 = outermost .. top = innermost`).
+///
+/// ## Fields
+/// - [frames]: Ordered active frames from outermost to innermost.
+/// - [port_log_cursor]: Current cursor in the thread's deterministic `PortReplayLog`.
+/// - [rolled_back_txns]: Uncommitted transactional write count rolled back during unwind.
+/// - [deferred_epochs]: Deferred `(FnSlotId, Epoch)` pins held by Tier-3 Policy-A frames.
+struct LiveStackSnapshot {
+  frames: [LiveFrame],
+  port_log_cursor: int,
+  rolled_back_txns: int,
+  deferred_epochs: [(FnSlotId, Epoch)],
+}
+
+/// Creates an empty [LiveStackSnapshot].
+///
+/// ## Returns
+/// Empty [LiveStackSnapshot].
+live_stack_new() -> LiveStackSnapshot = LiveStackSnapshot(
+  frames: [],
+  port_log_cursor: 0,
+  rolled_back_txns: 0,
+  deferred_epochs: [],
+);
+
+/// Releases every Perceus RC word across all frames in [stack] (clean teardown).
+///
+/// ## Params
+/// - [stack]: Active stack snapshot.
+/// - [heap]: Live heap tracker.
+///
+/// ## Returns
+/// `#ok((LiveStackSnapshot, LiveHeapState))` or `#err`.
+live_stack_clear_all(stack: LiveStackSnapshot, heap: LiveHeapState) -> #ok((LiveStackSnapshot, LiveHeapState))
+  | #err(LivePatchError) {
+  st = loop i {
+    initial .h = heap;
+    initial .err: LivePatchError | #none = #none;
+    while i < stack.frames.len && match err { #none -> true, _ -> false };
+    (nh, ne) = match stack.frames[i] {
+      #outOfBounds -> (h, err),
+      f -> match live_frame_release_all_words(f, h) {
+        #err(e) -> (h, e),
+        #ok(t) -> {
+          (_, h2, _) = t;
+          (h2, err)
+        },
+      },
+    };
+    h' = nh;
+    err' = ne;
+  };
+  match st.err { #none -> #ok((stack with { frames = [] }, st.h)), e -> #err(e) }
+}
+
+/// Specification of one local variable required at a Tier-1 OSR target PC.
+///
+/// ## Variants
+/// - [#osrSurviving(FieldTypeTag, Digest)]: Surviving local with subtype-compatible type and slice digest.
+/// - [#osrNewPure(FieldTypeTag, int, Digest)]: Newly introduced pure local `(ty, init_val, slice_hash)`.
+type OsrLocalSpec = #osrSurviving(FieldTypeTag, Digest) | #osrNewPure(FieldTypeTag, int, Digest);
+
+/// Static proof descriptor for Tier-1 in-place OSR into a patched function (`design/05-08 §4.3`).
+///
+/// ## Fields
+/// - [new_pc]: Mapped safepoint PC in `new_zir`.
+/// - [region_skeleton_hash]: Expected RVSDG region skeleton hash at [new_pc].
+/// - [prefix_effects_hash]: Expected prefix external effects digest before [new_pc].
+/// - [required_locals]: Required live locals at [new_pc].
+/// - [expected_handles]: Exact 1-to-1 linear `mustConsume` handle set expected at [new_pc].
+struct OsrTargetSpec {
+  new_pc: int,
+  region_skeleton_hash: Digest,
+  prefix_effects_hash: Digest,
+  required_locals: Map(Utf8String, OsrLocalSpec),
+  expected_handles: Set(int),
+}
+
+/// Single deterministic recorded port read in `PortReplayLog`.
+///
+/// ## Fields
+/// - [port_key]: Logical port read sequence key.
+/// - [recorded_value]: Recorded integer payload returned by the port.
+struct PortReplayEntry { port_key: Utf8String, recorded_value: int }
+
+/// Sandboxed wave checkpoint enabling Tier-3 Policy B deterministic rollback and replay.
+///
+/// ## Fields
+/// - [wave_epoch]: Wave epoch identifier matching `LiveFrame.wave_epoch`.
+/// - [port_log_cursor]: Replay cursor at wave start.
+/// - [prior_committed_outputs]: Recorded external outputs before this wave.
+struct WaveCheckpoint { wave_epoch: int, port_log_cursor: int, prior_committed_outputs: int }
+
+/// Returns `true` iff sets [a] and [b] share at least one integer element.
+///
+/// ## Params
+/// - [a]: First integer set.
+/// - [b]: Second integer set.
+///
+/// ## Returns
+/// `true` when `a ∩ b != ∅`.
+local sets_overlap(a: Set(int), b: Set(int)) -> bool = a.inter(b).len > 0;
+
+/// Phase 2 outermost-overlap discovery: returns the lowest frame index `k*` overlapping [changed_slots],
+/// [stale_closures], or [incompatible_schemas] (`design/05-08 §4.2`).
+///
+/// ## Params
+/// - [stack]: Paused stack snapshot.
+/// - [changed_slots]: Changed or removed function slots.
+/// - [stale_closures]: Invalidated closure IDs.
+/// - [incompatible_schemas]: Incompatible structural schema IDs.
+///
+/// ## Returns
+/// `#some(k_star)` or `#none` when Tier 0 applies.
+find_outermost_overlap(
+  stack: LiveStackSnapshot,
+  changed_slots: Set(int),
+  stale_closures: Set(int),
+  incompatible_schemas: Set(int),
+) -> #none | #some(int) {
+  hit = loop i {
+    initial .found = -1;
+    while i < stack.frames.len && found < 0;
+    found' = match stack.frames[i] {
+      #outOfBounds -> found,
+      f -> {
+        hit_slot = changed_slots.contains(f.fn_slot);
+        hit_cl = sets_overlap(f.active_closures, stale_closures);
+        hit_sch = sets_overlap(f.incompatible_schemas, incompatible_schemas);
+        if hit_slot || hit_cl || hit_sch then i else found
+      },
+    };
+  }.found;
+  if hit < 0 then #none else #some(hit)
+}
+
+/// Validates backward-slice preservation and type subtyping for every required local in [target].
+check_osr_locals(frame: LiveFrame, target: OsrTargetSpec, has_osr_init: bool) -> bool {
+  rkeys = target.required_locals.keys();
+  loop i {
+    initial .ok = true;
+    while i < rkeys.len && ok;
+    name = get_str(rkeys, i, "");
+    ok' = match target.required_locals.get(name) {
+      #notFound -> ok,
+      spec -> match spec {
+        #osrSurviving(ty, slice_hash) -> match frame.live_locals.get(name) {
+          #notFound -> false,
+          ex -> field_type_is_subtype(ex.ty, ty) && digest_eq(ex.slice_hash, slice_hash),
+        },
+        #osrNewPure(ty, _, _) -> has_osr_init && field_type_is_subtype(#ftInt, ty),
+      },
+    };
+  }.ok
+}
+
+/// Migrates a single frame [frame] in place via Tier-1 OSR target [target] (`next_alpha`, `next_epoch`).
+apply_one_osr_frame(
+  h: LiveHeapState,
+  fs: [LiveFrame],
+  rep: LivePatchReport,
+  err: LivePatchError | #none,
+  frame: LiveFrame,
+  target: OsrTargetSpec,
+  next_alpha: Digest,
+  next_epoch: Epoch,
+) -> (LiveHeapState, [LiveFrame], LivePatchReport, LivePatchError | #none) {
+  rkeys = target.required_locals.keys();
+  built = loop j {
+    initial .bh = h;
+    initial .old = frame.live_locals;
+    initial .next_l: Map(Utf8String, LocalBinding) = Map();
+    while j < rkeys.len;
+    name = get_str(rkeys, j, "");
+    (nbh, nold, nnl) = match target.required_locals.get(name) {
+      #notFound -> (bh, old, next_l),
+      #osrSurviving(ty, slice_hash) -> match old.get(name) {
+        #notFound -> (bh, old, next_l),
+        ex -> (bh, old.remove(name), next_l.set(name, LocalBinding(ty:, slice_hash:, value: ex.value))),
+      },
+      #osrNewPure(ty, init_val, slice_hash) -> {
+        w = #lwInt(init_val);
+        (live_heap_retain(bh, w), old, next_l.set(name, LocalBinding(ty:, slice_hash:, value: w)))
+      },
+    };
+    bh' = nbh;
+    old' = nold;
+    next_l' = nnl;
+  };
+  drop_ks = built.old.keys();
+  drop_st = loop j {
+    initial .dh = built.bh;
+    initial .derr: LivePatchError | #none = #none;
+    while j < drop_ks.len && match derr { #none -> true, _ -> false };
+    (ndh, nde) = match built.old.get(get_str(drop_ks, j, "")) {
+      #notFound -> (dh, derr),
+      dropped -> match live_heap_release(dh, dropped.value) { #err(e) -> (dh, e), #ok(h2) -> (h2, derr) },
+    };
+    dh' = ndh;
+    derr' = nde;
+  };
+  match drop_st.derr {
+    #none -> {
+      nf = frame with {
+        live_locals = built.next_l,
+        zir_pc = target.new_pc,
+        fn_alpha_hash = next_alpha,
+        pinned_epoch = next_epoch,
+      };
+      r2 = rep with {
+        values_dropped_perceus = rep.values_dropped_perceus + drop_ks.len,
+        osr_migrated_frames = rep.osr_migrated_frames + 1,
+      };
+      (drop_st.dh, fs.push(nf), r2, err)
+    },
+    e -> (drop_st.dh, fs, rep, e),
+  }
+}
+
+/// Counts committed external writes across frames `k_star..frames.len`.
+count_committed_writes(frames: [LiveFrame], k_star: int) -> int = loop {
+  initial i = k_star;
+  initial .acc = 0;
+  while i < frames.len;
+  acc' = match frames[i] {
+    #outOfBounds -> acc,
+    f -> {
+      n_list = f.committed_external_writes.len;
+      flag = if f.has_committed_external_write then 1 else 0;
+      acc + (if n_list > flag then n_list else flag)
+    },
+  };
+  i' = i + 1;
+}.acc;

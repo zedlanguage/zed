@@ -1,0 +1,382 @@
+//! Domain-aware algebraic simplification driver (`§9.1` Rules 1–3).
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/simplify.rs in pure `SyntaxMode::DotAssign` Zed, iterating bottom-up
+//! fixed-point rounds (up to 8) over constant folding, float `StrictIeee` / `Reals` rules, failure-safe
+//! Boolean identities, exact ring identities, and binder-domain non-zero/positive cancellation.
+//!
+//! Invariants: each round rewrites in postorder, so children are simplified before their parents; the loop
+//! stops at a fixed point or after `max_simplify_rounds() = 8` rounds; every applied rule appends a step with
+//! before and after digests, and the semantic change is the join of the step changes; the postorder walk
+//! refuses once it exceeds `max(256, 8 * budget.limit)` nodes. Complexity: at most 8 rounds of
+//! $O(|\text{DAG}|)$ rule applications.
+
+import hash.digest.{digest_zero};
+
+import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_len, fast_set_new};
+
+import opt.symbolic.arena.{
+  SymArena,
+  sym_add,
+  sym_and,
+  sym_arena_carrier,
+  sym_arena_digest,
+  sym_arena_get,
+  sym_cos,
+  sym_div,
+  sym_exp,
+  sym_log,
+  sym_mul,
+  sym_neg,
+  sym_not,
+  sym_or,
+  sym_pow,
+  sym_rem,
+  sym_sin,
+  sym_sub,
+  sym_xor,
+};
+
+import opt.symbolic.arena_node.{
+  SymNode,
+  sn_add,
+  sn_and,
+  sn_cos,
+  sn_div,
+  sn_exp,
+  sn_log,
+  sn_mod,
+  sn_mul,
+  sn_neg,
+  sn_not,
+  sn_or,
+  sn_pow,
+  sn_sin,
+  sn_sub,
+  sn_var,
+  sn_xor,
+  sym_node_children,
+  sym_node_empty,
+};
+
+import opt.symbolic.arena_ops.{domain_proves_nonzero, expr_proves_positive};
+
+import opt.symbolic.arena_pred.{
+  SymTransformOutcome,
+  sym_is_const_nonneg_int,
+  sym_outcome_err,
+  sym_outcome_ok,
+};
+
+import opt.symbolic.assumptions.{BinderAssumptions, binder_assumptions_may_fail};
+
+import opt.symbolic.simplify_exact.{rewrite_node};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  SymRewriteStep,
+  SymRewriteTrace,
+  SymTransformResult,
+  WorkBudget,
+  carrier_int,
+  ref_budget_exceeded,
+  ref_invalid_sym_id,
+  refusal_is_err,
+  refusal_ok,
+  rule_none,
+  sem_exact,
+  sem_join,
+};
+
+import zir.arr.{get_int};
+
+/// Maximum fixed-point simplification rounds matching Rust `MAX_SIMPLIFY_ROUNDS`.
+max_simplify_rounds() -> int = 8;
+
+/// Re-exports `domain_proves_nonzero` matching `symbolic::simplify::domain_proves_nonzero`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: binder `BinderAssumptions`.
+///
+/// ## Returns
+/// `true` iff [root] is statically guaranteed non-zero under [assumptions].
+simplify_domain_proves_nonzero(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+) -> bool = domain_proves_nonzero(arena, root, assumptions);
+
+/// Postorder traversal entry pairing a `SymId` with its original `SymNode`.
+///
+/// ## Fields
+/// - [id]: original `SymId`.
+/// - [ready]: `true` when children have already been pushed.
+/// - [node]: cached `SymNode` payload (valid when `ready == true`).
+struct SimpFrame { id: int, ready: bool, node: SymNode }
+
+/// Returns a default [SimpFrame] for typed array-indexing fallbacks.
+local simp_frame_empty() -> SimpFrame = SimpFrame(id: 0, ready: false, node: sym_node_empty());
+
+/// Pushes [v] onto an $O(1)$ cursor-indexed [SimpFrame] stack `(stk, sp)`.
+local sstk_push(stk: [SimpFrame], sp: int, v: SimpFrame) -> ([SimpFrame], int) {
+  if sp < stk.len { (stk.set(sp, v) else #outOfBounds -> [], sp + 1) } else { (stk.push(v), sp + 1) }
+}
+
+/// Collects reachable `(SymId, SymNode)` entries in postorder with budget enforcement.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(postorder_frames, refusal)`.
+local postorder_nodes(arena: SymArena, root: int, budget: WorkBudget) -> ([SimpFrame], SymRefusal) {
+  cap_raw = budget.limit * 8;
+  node_cap = if cap_raw > 256 then cap_raw else 256;
+  res = loop {
+    initial state = fast_set_new();
+    initial stk = [SimpFrame(id: root, ready: false, node: sym_node_empty())];
+    initial sp = 1;
+    initial .order: [SimpFrame] = [];
+    initial .err = refusal_ok();
+    while sp > 0 && !refusal_is_err(err);
+    sp1 = sp - 1;
+    top = stk[sp1] else #outOfBounds -> simp_frame_empty();
+    if top.ready {
+      order' = order.push(top);
+      sp' = sp1;
+    } else if fast_set_contains(state, top.id) {
+      sp' = sp1;
+    } else {
+      st1 = fast_set_insert(state, top.id);
+      state' = st1;
+      n_seen = fast_set_len(st1);
+      if n_seen > node_cap {
+        err' = ref_budget_exceeded("simplify", n_seen, budget.limit);
+        sp' = sp1;
+      } else {
+        match sym_arena_get(arena, top.id) {
+          #none -> {
+            err' = ref_invalid_sym_id(top.id);
+            sp' = sp1;
+          },
+          nd -> {
+            ch = sym_node_children(nd);
+            (s1, p1) = sstk_push(stk, sp1, SimpFrame(id: top.id, ready: true, node: nd));
+            pushed = loop {
+              initial k = ch.len - 1;
+              initial .s = s1;
+              initial .p = p1;
+              while k >= 0;
+              fr = SimpFrame(id: get_int(ch, k, 0), ready: false, node: sym_node_empty());
+              (s2, p2) = sstk_push(s, p, fr);
+              s' = s2;
+              p' = p2;
+              k' = k - 1;
+            };
+            stk' = pushed.s;
+            sp' = pushed.p;
+          },
+        };
+      };
+    };
+  };
+  (res.order, res.err)
+}
+
+/// Rebuilds [node] by substituting each direct child through [map].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [orig_id]: original `SymId`.
+/// - [node]: original `SymNode`.
+/// - [map]: child rewrite map `old_id -> new_id`.
+///
+/// ## Returns
+/// `(updated_arena, rebuilt_sym_id)`.
+local rebuild_with_children(arena: SymArena, orig_id: int, node: SymNode, map: Map(int, int)) -> (
+  SymArena,
+  int,
+) {
+  a = map.get(node.lhs) else #notFound -> node.lhs;
+  b = map.get(node.rhs) else #notFound -> node.rhs;
+  t = node.tag;
+  if t == sn_neg() { sym_neg(arena, a) } else if t == sn_add() { sym_add(arena, a, b) } else if t
+    == sn_sub() { sym_sub(arena, a, b) } else if t == sn_mul() { sym_mul(arena, a, b) } else if t
+    == sn_div() { sym_div(arena, a, b) } else if t == sn_mod() { sym_rem(arena, a, b) } else if t
+    == sn_pow() { sym_pow(arena, a, b) } else if t == sn_exp() { sym_exp(arena, a) } else if t == sn_log() {
+    sym_log(arena, a)
+  } else if t == sn_sin() { sym_sin(arena, a) } else if t == sn_cos() { sym_cos(arena, a) } else if t
+    == sn_not() { sym_not(arena, a) } else if t == sn_and() { sym_and(arena, a, b) } else if t == sn_or() {
+    sym_or(arena, a, b)
+  } else if t == sn_xor() { sym_xor(arena, a, b) } else { (arena, orig_id) }
+}
+
+/// Determines whether [node] (at [id]) may yield a failure atom using cached child risks.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: node `SymId`.
+/// - [node]: `SymNode` descriptor.
+/// - [assumptions]: binder `BinderAssumptions`.
+/// - [may_fail]: cached child risk map (`1 = risky`).
+///
+/// ## Returns
+/// `true` iff [node] may fail.
+local node_may_fail(
+  arena: SymArena,
+  id: int,
+  node: SymNode,
+  assumptions: BinderAssumptions,
+  may_fail: Map(int, int),
+) -> bool {
+  if may_fail.contains(id) { (may_fail.get(id) else #notFound -> 0) != 0 } else {
+    mfa = (may_fail.get(node.lhs) else #notFound -> 0) != 0;
+    mfb = (may_fail.get(node.rhs) else #notFound -> 0) != 0;
+    t = node.tag;
+    if t == sn_var() { binder_assumptions_may_fail(assumptions, node.var_idx) } else if t == sn_div() {
+      mfa || mfb || !domain_proves_nonzero(arena, node.rhs, assumptions)
+    } else if t == sn_mod() { mfa || mfb || !expr_proves_positive(arena, node.rhs, assumptions) } else if t
+      == sn_log() { true } else if t == sn_pow() {
+      mfa || mfb || !sym_is_const_nonneg_int(arena, node.rhs)
+    } else if t == sn_neg() || t == sn_exp() || t == sn_sin() || t == sn_cos() || t == sn_not() {
+      mfa
+    } else if t == sn_add()
+      || t == sn_sub()
+      || t == sn_mul()
+      || t == sn_and()
+      || t == sn_or()
+      || t == sn_xor() { mfa || mfb } else { false }
+  }
+}
+
+/// Runs one bottom-up postorder simplification pass over [root].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: binder `BinderAssumptions`.
+/// - [laws]: `AlgebraLaws` tag.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, next_root, steps, sem_change, refusal)`.
+local simplify_round(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  laws: int,
+  budget: WorkBudget,
+) -> (SymArena, int, [SymRewriteStep], int, SymRefusal) {
+  (order, oerr) = postorder_nodes(arena, root, budget);
+  if refusal_is_err(oerr) { (arena, root, [], sem_exact(), oerr) } else {
+    res = loop i {
+      initial .ar = arena;
+      initial .map: Map(int, int) = Map();
+      initial may_fail: Map(int, int) = Map();
+      initial .steps: [SymRewriteStep] = [];
+      initial .sem = sem_exact();
+      initial .err = refusal_ok();
+      while i < order.len && !refusal_is_err(err);
+      fr = order[i] else #outOfBounds -> simp_frame_empty();
+      (a1, rebuilt) = rebuild_with_children(ar, fr.id, fr.node, map);
+      bef = sym_arena_digest(a1, rebuilt) else #none -> digest_zero();
+      c = sym_arena_carrier(a1, rebuilt) else #none -> carrier_int();
+      nd = sym_arena_get(a1, rebuilt) else #none -> fr.node;
+      (a2, after_id, rule, step_sem, rerr) = rewrite_node(a1, rebuilt, nd, c, assumptions, laws, may_fail);
+      if refusal_is_err(rerr) {
+        ar' = a2;
+        err' = rerr;
+      } else {
+        if after_id != rebuilt && rule != rule_none() {
+          aft = sym_arena_digest(a2, after_id) else #none -> digest_zero();
+          sem' = sem_join(sem, step_sem);
+          step = SymRewriteStep(rule:, before: bef, after: aft, semantic_change: step_sem);
+          steps' = steps.push(step);
+        };
+        aft_nd = sym_arena_get(a2, after_id) else #none -> nd;
+        fails = node_may_fail(a2, after_id, aft_nd, assumptions, may_fail);
+        ar' = a2;
+        may_fail' = may_fail.set(after_id, if fails then 1 else 0);
+        map' = map.set(fr.id, after_id);
+      };
+    };
+    out_id = res.map.get(root) else #notFound -> root;
+    (res.ar, out_id, res.steps, res.sem, res.err)
+  }
+}
+
+/// Simplifies [root] iteratively under [assumptions], [laws], and [budget].
+///
+/// Mirrors Rust `simplify::simplify`, running up to `max_simplify_rounds()` bottom-up passes until reaching a
+/// fixed point and recording every proof-carrying rewrite step.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId` to simplify.
+/// - [assumptions]: binder `BinderAssumptions`.
+/// - [laws]: `AlgebraLaws` tag (`0=StrictIeee`, `1=Reals`).
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+simplify(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  laws: int,
+  budget: WorkBudget,
+) -> SymTransformOutcome {
+  match sym_arena_digest(arena, root) {
+    #none -> sym_outcome_err(arena, ref_invalid_sym_id(root)),
+    init_d -> {
+      res = loop r {
+        initial .ar = arena;
+        initial .cur = root;
+        initial .steps: [SymRewriteStep] = [];
+        initial .sem = sem_exact();
+        initial done = false;
+        initial .err = refusal_ok();
+        while r < max_simplify_rounds() && !done && !refusal_is_err(err);
+        (a1, nxt, rsteps, rsem, rerr) = simplify_round(ar, cur, assumptions, laws, budget);
+        if refusal_is_err(rerr) {
+          ar' = a1;
+          err' = rerr;
+        } else {
+          steps_next = loop j {
+            initial .acc = steps;
+            while j < rsteps.len;
+            st = rsteps[j]
+              else #outOfBounds -> SymRewriteStep(
+                rule: rule_none(),
+                before: digest_zero(),
+                after: digest_zero(),
+                semantic_change: sem_exact(),
+              );
+            acc' = acc.push(st);
+          }.acc;
+          ar' = a1;
+          steps' = steps_next;
+          sem' = sem_join(sem, rsem);
+          if nxt == cur {
+            done' = true;
+          } else {
+            cur' = nxt;
+          };
+        };
+      };
+      if refusal_is_err(res.err) { sym_outcome_err(res.ar, res.err) } else {
+        final_d = sym_arena_digest(res.ar, res.cur) else #none -> digest_zero();
+        tr = SymRewriteTrace(
+          initial_digest: init_d,
+          final_digest: final_d,
+          semantic_change: res.sem,
+          steps: res.steps,
+        );
+        sym_outcome_ok(res.ar, SymTransformResult(expr: res.cur, trace: tr))
+      }
+    },
+  }
+}

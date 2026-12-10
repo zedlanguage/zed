@@ -1,0 +1,238 @@
+//! Lexer-faithful identifier scanner and hygienic declaration rewriter for the embedded standard prelude.
+//!
+//! Mirrors: crates/zed-driver/src/prelude_scan.rs (`R2-04` `prelude-load`), handling `//` line comments,
+//! nested `/* ... */` block comments, single-line `"..."` strings, triple-quoted `"""..."""` strings,
+//! `${...}` interpolation holes, `#atom` tags, and `@annotation` names identically to `zed-syntax`.
+
+import resolve.deps.sort.{binary_search_str_contains};
+
+import resolve.deps.text.{is_ascii_alnum, is_ascii_alpha, str_byte, str_slice_bytes, str_strip_prefix};
+
+import resolve.prelude_names.{embedded_prelude_export_names};
+
+import span.types.{Span};
+
+/// Hygienic identifier prefix reserved for mangled internal or shadowed prelude items (`"__zed_prel_"`).
+///
+/// ## Returns
+/// `"__zed_prel_"`.
+prelude_mangle_prefix() -> Utf8String = "__zed_prel_";
+
+/// One scanned code-position identifier token `(text, start, end)`.
+///
+/// ## Fields
+/// - [text]: Identifier spelling.
+/// - [start]: Inclusive starting byte offset.
+/// - [end]: Exclusive ending byte offset.
+struct ScannedIdent { text: Utf8String, start: int, end: int }
+
+/// Active `${...}` string interpolation frame during scanning.
+local struct InterpFrame { brace_depth: int, triple: bool }
+
+/// Skips to the newline terminating a `//` line comment.
+local skip_line_comment(source: Utf8String, start: int) -> int = loop {
+  initial .i = start;
+  while i < source.byte_len && str_byte(source, i) != 10;
+  i' = i + 1;
+}.i;
+
+/// Skips a nested `/* ... */` block comment starting immediately after the opening `/*`.
+local skip_block_comment(source: Utf8String, start: int) -> int = loop {
+  initial .i = start;
+  initial depth = 1;
+  while i < source.byte_len && depth > 0;
+  b0 = str_byte(source, i);
+  b1 = str_byte(source, i + 1);
+  if b0 == 47 && b1 == 42 {
+    depth' = depth + 1;
+    i' = i + 2;
+  } else if b0 == 42 && b1 == 47 {
+    depth' = depth - 1;
+    i' = i + 2;
+  } else {
+    i' = i + 1;
+  };
+}.i;
+
+/// Skips identifier continuation bytes `[A-Za-z0-9_]*`.
+local skip_ident_tail(source: Utf8String, start: int) -> int = loop {
+  initial .i = start;
+  while i < source.byte_len && (is_ascii_alnum(str_byte(source, i)) || str_byte(source, i) == 95);
+  i' = i + 1;
+}.i;
+
+/// Scans a string literal body until closing quote, newline (non-triple), or `${` interpolation entry.
+local scan_string_body(source: Utf8String, start: int, triple: bool, interp: [InterpFrame]) -> (
+  int,
+  [InterpFrame],
+) {
+  st = loop {
+    initial .i = start;
+    initial .ist = interp;
+    initial done = false;
+    while i < source.byte_len && !done;
+    b = str_byte(source, i);
+    if triple && b == 34 && str_byte(source, i + 1) == 34 && str_byte(source, i + 2) == 34 {
+      i' = i + 3;
+      done' = true;
+    } else if !triple && (b == 34 || b == 10) {
+      i' = i + 1;
+      done' = true;
+    } else if b == 92 && i + 1 < source.byte_len {
+      i' = i + 2;
+    } else if b == 36 && str_byte(source, i + 1) == 123 {
+      ist' = ist.push(InterpFrame(brace_depth: 1, triple:));
+      i' = i + 2;
+      done' = true;
+    } else {
+      i' = i + 1;
+    };
+  };
+  (st.i, st.ist)
+}
+
+/// Scans every code-position identifier token in [source] in a single `O(|source|)` iterative pass.
+///
+/// ## Params
+/// - [source]: Zed source text.
+///
+/// ## Returns
+/// Ordered `[ScannedIdent]` tokens excluding comments, string text, `#atoms`, and `@annotations`.
+scan_code_ident_tokens(source: Utf8String) -> [ScannedIdent] {
+  n = source.byte_len;
+  loop {
+    initial i = 0;
+    initial ist: [InterpFrame] = [];
+    initial .out: [ScannedIdent] = [];
+    while i < n;
+    b = str_byte(source, i);
+    if ist.len > 0 {
+      empty_ist: [InterpFrame] = [];
+      (rest, top) = ist.pop() else #empty -> (empty_ist, InterpFrame(brace_depth: 0, triple: false));
+      if !top.triple && b == 10 {
+        ist' = rest;
+        i' = i + 1;
+      } else if b == 123 {
+        ist' = rest.push(top with { brace_depth = top.brace_depth + 1 });
+        i' = i + 1;
+      } else if b == 125 {
+        if top.brace_depth <= 1 {
+          (i2, ist2) = scan_string_body(source, i + 1, top.triple, rest);
+          ist' = ist2;
+          i' = i2;
+        } else {
+          ist' = rest.push(top with { brace_depth = top.brace_depth - 1 });
+          i' = i + 1;
+        };
+      } else {
+        (ni, nist, nout) = step_normal_byte(source, i, b, ist, out);
+        i' = ni;
+        ist' = nist;
+        out' = nout;
+      };
+    } else {
+      (ni, nist, nout) = step_normal_byte(source, i, b, ist, out);
+      i' = ni;
+      ist' = nist;
+      out' = nout;
+    };
+  }.out
+}
+
+/// Steps one normal (non-interpolation-delimiter) byte in [scan_code_ident_tokens].
+local step_normal_byte(source: Utf8String, i: int, b: int, ist: [InterpFrame], out: [ScannedIdent]) -> (
+  int,
+  [InterpFrame],
+  [ScannedIdent],
+) {
+  b1 = str_byte(source, i + 1);
+  if b == 47 && b1 == 47 { (skip_line_comment(source, i + 2), ist, out) } else if b == 47 && b1 == 42 {
+    (skip_block_comment(source, i + 2), ist, out)
+  } else if b == 34 {
+    triple = b1 == 34 && str_byte(source, i + 2) == 34;
+    (i2, ist2) = scan_string_body(source, i + (if triple then 3 else 1), triple, ist);
+    (i2, ist2, out)
+  } else if b == 35 || b == 64 { (skip_ident_tail(source, i + 1), ist, out) } else if is_ascii_alpha(b)
+    || b == 95 {
+    end = skip_ident_tail(source, i + 1);
+    tok = str_slice_bytes(source, i, end);
+    (end, ist, out.push(ScannedIdent(text: tok, start: i, end:)))
+  } else { (i + 1, ist, out) }
+}
+
+/// Fast-path `O(|source| log |exports|)` check whether [source] references any embedded prelude export.
+///
+/// Mirrors `crates/zed-driver/src/prelude_scan.rs::might_reference_embedded_prelude` 1-to-1.
+///
+/// ## Params
+/// - [source]: User Zed source text.
+///
+/// ## Returns
+/// `true` iff any code-position identifier matches an embedded prelude export (plain or mangled).
+might_reference_embedded_prelude(source: Utf8String) -> bool {
+  exports = embedded_prelude_export_names();
+  toks = scan_code_ident_tokens(source);
+  loop i {
+    initial .found = false;
+    while i < toks.len && !found;
+    found' = match toks[i] {
+      #outOfBounds -> found,
+      t -> {
+        lookup = match str_strip_prefix(t.text, prelude_mangle_prefix()) { #none -> t.text, orig -> orig };
+        binary_search_str_contains(exports, lookup)
+      },
+    };
+  }.found
+}
+
+/// Extracts byte range covered by [sp] from [source], returning `""` when out of bounds.
+///
+/// ## Params
+/// - [source]: Source text.
+/// - [sp]: Byte [Span].
+///
+/// ## Returns
+/// Substring slice.
+slice_span(source: Utf8String, sp: Span) -> Utf8String = str_slice_bytes(source, sp.start.raw, sp.end.raw);
+
+/// Strips leading `local ` and prefixes every identifier in [mangled_names] with `"__zed_prel_"`.
+///
+/// Mirrors `crates/zed-driver/src/prelude_scan.rs::rewrite_prelude_decl` byte-for-byte.
+///
+/// ## Params
+/// - [raw]: Raw prelude declaration source slice.
+/// - [mangled_names]: Set of prelude names requiring hygienic mangling.
+///
+/// ## Returns
+/// Hygienically rewritten declaration text.
+rewrite_prelude_decl(raw: Utf8String, mangled_names: Set(Utf8String)) -> Utf8String {
+  start = loop {
+    initial .i = 0;
+    while i < raw.byte_len;
+    b = str_byte(raw, i);
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+      i' = i + 1;
+    } else {
+      break;
+    };
+  }.i;
+  trimmed = str_slice_bytes(raw, start, raw.byte_len);
+  stripped = match str_strip_prefix(trimmed, "local ") { #none -> trimmed, rest -> rest };
+  if mangled_names.len == 0 { stripped } else {
+    toks = scan_code_ident_tokens(stripped);
+    st = loop i {
+      initial .cursor = 0;
+      initial .out = "";
+      while i < toks.len;
+      (nc, no) = match toks[i] {
+        #outOfBounds -> (cursor, out),
+        t -> if mangled_names.contains(t.text) {
+          (t.end, out ++ str_slice_bytes(stripped, cursor, t.start) ++ prelude_mangle_prefix() ++ t.text)
+        } else { (cursor, out) },
+      };
+      cursor' = nc;
+      out' = no;
+    };
+    st.out ++ str_slice_bytes(stripped, st.cursor, stripped.byte_len)
+  }
+}

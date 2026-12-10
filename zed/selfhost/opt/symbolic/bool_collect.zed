@@ -1,0 +1,271 @@
+//! Greedy common-literal factoring (`collect`, `§9.2`) for Boolean and bit-word formulas.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/bool_anf.rs.
+//!
+//! Companion module to `opt.symbolic.bool_anf` mirroring `collect`, `flatten_bin`, and `factor_terms` in
+//! `crates/zed-opt/src/symbolic/bool_anf.rs` with $O(|\text{DAG}|)$ shared-node deduplication, failure-safety
+//! checks, and `WorkBudget` refusal.
+//!
+//! Invariants: flattening visits each shared node once, so a term that appears twice in the DAG is listed
+//! once; only a literal that occurs in at least two terms is factored out, and ties go to the smallest
+//! `SymId`, as in Rust; operands that may fail are refused before any rewrite; the flattened list is refused
+//! once it would exceed `budget.limit` terms. Complexity: $O(|\text{DAG}|)$ for flattening; $O(t \cdot f)$
+//! per pivot choice over $t$ terms of at most $f$ factors.
+
+import ds.id.{set_int};
+
+import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_new};
+
+import opt.symbolic.arena.{SymArena, sym_and, sym_arena_digest, sym_arena_get, sym_or};
+
+import opt.symbolic.arena_node.{sn_and, sn_or};
+
+import opt.symbolic.arena_ops.{sym_may_fail_expr};
+
+import opt.symbolic.arena_pred.{SymTransformOutcome, bool_const, sym_outcome_err, sym_outcome_ok};
+
+import opt.symbolic.assumptions.{BinderAssumptions};
+
+import opt.symbolic.bool_nnf.{check_bool_carrier, fold_assoc_bin, make_bool_result, postorder_bool};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  WorkBudget,
+  ref_budget_exceeded,
+  ref_invalid_sym_id,
+  ref_may_fail_operand,
+  refusal_is_err,
+  refusal_ok,
+  rule_bool_collect,
+};
+
+import zir.arr.{concat_ints, get_int};
+
+/// Wrapper holding one flattened factor list for `factor_terms`.
+///
+/// ## Fields
+/// - [factors]: flattened inner operand `SymId` array.
+struct FactorRow { factors: [int] }
+
+/// Returns an empty [FactorRow] for typed array-indexing fallbacks.
+local factor_row_empty() -> FactorRow = FactorRow(factors: []);
+
+/// Pushes [val] onto an $O(1)$ cursor-indexed integer stack `(stk, sp)`.
+local fbin_push(stk: [int], sp: int, val: int) -> ([int], int) {
+  if sp < stk.len { (set_int(stk, sp, val), sp + 1) } else { (stk.push(val), sp + 1) }
+}
+
+/// Flattens associative `Or` (when [is_or]) or `And` DAG chains deduplicating shared nodes.
+///
+/// Mirrors Rust `bool_anf::flatten_bin` in $O(|\text{DAG}|)$ time respecting [budget].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: chain root `SymId`.
+/// - [is_or]: `true` to flatten `Or`, `false` to flatten `And`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(flattened_terms, refusal)`.
+local flatten_bin(arena: SymArena, root: int, is_or: bool, budget: WorkBudget) -> ([int], SymRefusal) {
+  target_tag = if is_or then sn_or() else sn_and();
+  res = loop {
+    initial stk = [root];
+    initial sp = 1;
+    initial seen = fast_set_new();
+    initial .out: [int] = [];
+    initial .err = refusal_ok();
+    while sp > 0 && !refusal_is_err(err);
+    sp1 = sp - 1;
+    id = get_int(stk, sp1, 0);
+    if fast_set_contains(seen, id) {
+      sp' = sp1;
+    } else {
+      seen' = fast_set_insert(seen, id);
+      is_match = match sym_arena_get(arena, id) { #none -> false, nd -> nd.tag == target_tag };
+      if is_match {
+        (s2, p2) = match sym_arena_get(arena, id) {
+          #none -> (stk, sp1),
+          nd -> {
+            (s1, p1) = fbin_push(stk, sp1, nd.rhs);
+            fbin_push(s1, p1, nd.lhs)
+          },
+        };
+        stk' = s2;
+        sp' = p2;
+      } else if out.len >= budget.limit {
+        err' = ref_budget_exceeded("collect", out.len + 1, budget.limit);
+        sp' = sp1;
+      } else {
+        out' = out.push(id);
+        sp' = sp1;
+      };
+    };
+  };
+  (res.out, res.err)
+}
+
+/// Selects the highest-frequency pivot appearing `>= 2` times (ties broken by smallest `SymId`).
+///
+/// ## Params
+/// - [decomposed]: flattened inner factor rows.
+///
+/// ## Returns
+/// Winning pivot `SymId`, or `-1` when no factor occurs at least twice.
+local choose_best_pivot(decomposed: [FactorRow]) -> int {
+  counts = loop i {
+    initial .freq: Map(int, int) = Map();
+    initial .keys: [int] = [];
+    while i < decomposed.len;
+    row = decomposed[i] else #outOfBounds -> factor_row_empty();
+    inner = loop j {
+      initial .f2 = freq;
+      initial .k2 = keys;
+      while j < row.factors.len;
+      fid = get_int(row.factors, j, 0);
+      prev = f2.get(fid) else #notFound -> 0;
+      if prev == 0 {
+        k2' = k2.push(fid);
+      };
+      f2' = f2.set(fid, prev + 1);
+    };
+    freq' = inner.f2;
+    keys' = inner.k2;
+  };
+  // Pick highest count >= 2, breaking ties toward smallest `SymId`.
+  loop i {
+    initial .best_id = -1;
+    initial best_cnt = 1;
+    while i < counts.keys.len;
+    fid = get_int(counts.keys, i, 0);
+    c = counts.freq.get(fid) else #notFound -> 0;
+    if c > best_cnt || c == best_cnt && c >= 2 && (best_id < 0 || fid < best_id) {
+      best_id' = fid;
+      best_cnt' = c;
+    };
+  }.best_id
+}
+
+/// Factors out the most frequent common literal across [terms].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [terms]: flattened outer operands.
+/// - [is_outer_or]: `true` when outer connective is `Or`.
+/// - [carrier]: scalar carrier tag.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, factored_sym_id, refusal)`.
+local factor_terms(arena: SymArena, terms: [int], is_outer_or: bool, carrier: int, budget: WorkBudget) -> (
+  SymArena,
+  int,
+  SymRefusal,
+) {
+  dec = loop i {
+    initial .rows: [FactorRow] = [];
+    initial .err = refusal_ok();
+    while i < terms.len && !refusal_is_err(err);
+    t = get_int(terms, i, 0);
+    (fs, e1) = flatten_bin(arena, t, !is_outer_or, budget);
+    if refusal_is_err(e1) {
+      err' = e1;
+    } else {
+      rows' = rows.push(FactorRow(factors: fs));
+    };
+  };
+  if refusal_is_err(dec.err) { (arena, 0, dec.err) } else {
+    pivot = choose_best_pivot(dec.rows);
+    if pivot < 0 {
+      (a1, folded) = fold_assoc_bin(arena, terms, is_outer_or, carrier);
+      (a1, folded, refusal_ok())
+    } else {
+      part = loop i {
+        initial .ar = arena;
+        initial .with_p: [int] = [];
+        initial .without_p: [int] = [];
+        while i < dec.rows.len;
+        fs = (dec.rows[i] else #outOfBounds -> factor_row_empty()).factors;
+        pos = loop j {
+          initial .hit = -1;
+          while j < fs.len && hit < 0;
+          if get_int(fs, j, 0) == pivot {
+            hit' = j;
+          };
+        }.hit;
+        if pos >= 0 {
+          rem = loop j {
+            initial .out: [int] = [];
+            while j < fs.len;
+            if j != pos {
+              out' = out.push(get_int(fs, j, 0));
+            };
+          }.out;
+          (a1, rem_id) = if rem.len == 0 { bool_const(ar, carrier, is_outer_or) } else {
+            fold_assoc_bin(ar, rem, !is_outer_or, carrier)
+          };
+          ar' = a1;
+          with_p' = with_p.push(rem_id);
+        } else {
+          (a1, fid) = fold_assoc_bin(ar, fs, !is_outer_or, carrier);
+          ar' = a1;
+          without_p' = without_p.push(fid);
+        };
+      };
+      (a1, rhs) = fold_assoc_bin(part.ar, part.with_p, is_outer_or, carrier);
+      (a2, combined) = if is_outer_or then sym_and(a1, pivot, rhs) else sym_or(a1, pivot, rhs);
+      if part.without_p.len == 0 { (a2, combined, refusal_ok()) } else {
+        all_items = concat_ints([combined], part.without_p);
+        (a3, res_id) = fold_assoc_bin(a2, all_items, is_outer_or, carrier);
+        (a3, res_id, refusal_ok())
+      }
+    }
+  }
+}
+
+/// Greedy common-literal factoring (`collect`, `§9.2`).
+///
+/// Transforms e.g. `(a && b) || (a && c) -> a && (b || c)` and `(a || b) && (a || c) -> a || (b && c)` under
+/// failure-safety and budget guards.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+collect_impl(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  budget: WorkBudget,
+) -> SymTransformOutcome {
+  match sym_arena_digest(arena, root) {
+    #none -> sym_outcome_err(arena, ref_invalid_sym_id(root)),
+    init_d -> {
+      (carrier, cerr) = check_bool_carrier(arena, root);
+      if refusal_is_err(cerr) { sym_outcome_err(arena, cerr) } else if sym_may_fail_expr(
+        arena,
+        root,
+        assumptions,
+      ) { sym_outcome_err(arena, ref_may_fail_operand("collect", root)) } else {
+        (_, oerr) = postorder_bool(arena, root, "collect", budget);
+        if refusal_is_err(oerr) { sym_outcome_err(arena, oerr) } else {
+          rtag = match sym_arena_get(arena, root) { #none -> -1, nd -> nd.tag };
+          if rtag == sn_or() || rtag == sn_and() {
+            is_outer_or = rtag == sn_or();
+            (terms, ferr) = flatten_bin(arena, root, is_outer_or, budget);
+            if refusal_is_err(ferr) { sym_outcome_err(arena, ferr) } else {
+              (a1, factored, fac_err) = factor_terms(arena, terms, is_outer_or, carrier, budget);
+              if refusal_is_err(fac_err) { sym_outcome_err(a1, fac_err) } else {
+                sym_outcome_ok(a1, make_bool_result(a1, init_d, factored, rule_bool_collect()))
+              }
+            }
+          } else { sym_outcome_ok(arena, make_bool_result(arena, init_d, root, rule_bool_collect())) }
+        }
+      }
+    },
+  }
+}

@@ -1,0 +1,333 @@
+//! Artifact introspection, target capability matrix, and offline diagnostic catalog (`zedc mem`, `size`,
+//! `targets`, `explain`, `inspect`).
+//!
+//! Mirrors: crates/zedc/src/inspect_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.diag_catalog.{all_rules, lookup_rule, render_all_rules_json};
+
+import diag.diag_catalog_types.{rule_explain_render_json, rule_explain_render_plain};
+
+import diag.target_blocker.{
+  TargetBlocker,
+  target_blocker_new,
+  target_blocker_render_json,
+  target_blocker_stage_as_str,
+  target_blocker_with_required_mode,
+};
+
+import zedc.commands.{CliOptLevel};
+
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+import zedc.core.text.{eq_ascii_ci, str_join, str_to_ascii_lower};
+
+/// CLI arguments for `zedc mem`.
+///
+/// Mirrors `MemArgs`.
+///
+/// ## Fields
+/// - [file]: Path to the canonical `.zed` file.
+/// - [json]: Emit `zedc.mem.v1` JSON.
+struct MemArgs { file: Utf8String, json: bool }
+
+/// CLI arguments for `zedc size`.
+///
+/// Mirrors `SizeArgs`.
+///
+/// ## Fields
+/// - [target]: Path to a `.zed` file or ELF binary/object.
+/// - [json]: Emit `zedc.size.v1` JSON.
+struct SizeArgs { target: Utf8String, json: bool }
+
+/// CLI arguments for `zedc targets`.
+///
+/// Mirrors `TargetsArgs`.
+///
+/// ## Fields
+/// - [check]: Optional target slug to check readiness against.
+/// - [backend]: Optional backend slug paired with `--check`.
+/// - [json]: Emit `zedc.targets.v1` / `zedc.target_check.v1` JSON.
+struct TargetsArgs { check: Utf8String | #none, backend: Utf8String | #none, json: bool }
+
+/// CLI arguments for `zedc explain`.
+///
+/// Mirrors `ExplainArgs`.
+///
+/// ## Fields
+/// - [rule_id]: Permanent diagnostic rule identifier or `"list"`.
+/// - [json]: Emit deterministic JSON.
+struct ExplainArgs { rule_id: Utf8String, json: bool }
+
+/// Output IR tier selectable via `zedc inspect --emit`.
+///
+/// Mirrors `zed_driver::EmitKind`.
+type EmitKind = #clif | #vcode;
+
+/// CLI arguments for `zedc inspect`.
+///
+/// Mirrors `InspectArgs`.
+///
+/// ## Fields
+/// - [emit_kind]: Output tier string (`"clif"` or `"vcode"`).
+/// - [file]: Path to entry `.zed` source.
+/// - [func]: Optional top-level function filter (`--fn`).
+/// - [opt]: Codegen optimization tier.
+/// - [no_proof_opts]: Disable proof-driven lowering optimizations.
+/// - [json]: Emit `zedc.inspect.v1` JSON.
+/// - [cpu_tiers]: Optional comma-separated CPU tier spec.
+struct InspectArgs {
+  emit_kind: Utf8String,
+  file: Utf8String,
+  func: Utf8String | #none,
+  opt: CliOptLevel,
+  no_proof_opts: bool,
+  json: bool,
+  cpu_tiers: Utf8String | #none,
+}
+
+/// Parses an `--emit` tier name (`clif` or `vcode`).
+///
+/// Mirrors `EmitKind::parse`.
+///
+/// ## Params
+/// - [raw]: Tier name string.
+///
+/// ## Returns
+/// `#ok(EmitKind)` or `#err(reason)`.
+parse_emit_kind(raw: Utf8String) -> #ok(EmitKind) | #err(Utf8String) = match str_to_ascii_lower(raw) {
+  "clif" -> #ok(#clif),
+  "vcode" -> #ok(#vcode),
+  _ -> #err("unknown `--emit` kind `" ++ raw ++ "` (expected `clif` or `vcode`)"),
+};
+
+/// Target capability entry from the 7-target matrix (`design/05-04`).
+///
+/// Mirrors `zed_driver::TargetSpec`.
+///
+/// ## Fields
+/// - [id]: Canonical target slug (`"cpu"`, `"wasm"`, `"gpu"`, `"c-library"`, etc.).
+/// - [atom]: Surface target atom (`"#cpu"`, `"#wasm"`, ...).
+/// - [default_backend]: Default backend slug.
+/// - [lifecycle]: Lifecycle status (`"release"` or `"experimental"`).
+/// - [ready]: `true` when buildable on the default host backend.
+struct TargetSpec {
+  id: Utf8String,
+  atom: Utf8String,
+  default_backend: Utf8String,
+  lifecycle: Utf8String,
+  ready: bool,
+}
+
+/// Returns the complete 7-target capability matrix.
+///
+/// ## Returns
+/// 7-element array of [TargetSpec] rows.
+all_target_specs() -> [TargetSpec] = [
+  TargetSpec(id: "cpu", atom: "#cpu", default_backend: "cranelift", lifecycle: "release", ready: true),
+  TargetSpec(id: "wasm", atom: "#wasm", default_backend: "wami", lifecycle: "release", ready: true),
+  TargetSpec(id: "gpu", atom: "#gpu", default_backend: "mlir-llvm", lifecycle: "experimental", ready: true),
+  TargetSpec(
+    id: "c-library",
+    atom: "#cLibrary",
+    default_backend: "cranelift",
+    lifecycle: "experimental",
+    ready: false,
+  ),
+  TargetSpec(
+    id: "cluster",
+    atom: "#cluster",
+    default_backend: "mlir-llvm",
+    lifecycle: "experimental",
+    ready: false,
+  ),
+  TargetSpec(id: "mcu", atom: "#mcu", default_backend: "llvm", lifecycle: "experimental", ready: false),
+  TargetSpec(
+    id: "browser",
+    atom: "#browser",
+    default_backend: "wami",
+    lifecycle: "experimental",
+    ready: false,
+  ),
+];
+
+/// Looks up a target specification by slug or atom name (ASCII case-insensitive).
+///
+/// Mirrors `zed_driver::find_target_spec`.
+///
+/// ## Params
+/// - [raw]: Target name or `#atom`.
+///
+/// ## Returns
+/// Matching [TargetSpec], or `#none`.
+find_target_spec(raw: Utf8String) -> TargetSpec | #none {
+  key = str_to_ascii_lower(raw);
+  specs = all_target_specs();
+  loop i {
+    initial .hit: TargetSpec | #none = #none;
+    while i < specs.len && match hit { #none -> true, _ -> false };
+    hit' = match specs[i] {
+      #outOfBounds -> hit,
+      sp -> if sp.id == key || str_to_ascii_lower(sp.atom) == key then sp else hit,
+    };
+  }.hit
+}
+
+/// Validates a `(target, optional_backend)` request, returning a structured [TargetBlocker] when refused.
+///
+/// Mirrors `zed_driver::validate_target_request`.
+///
+/// ## Params
+/// - [target]: Requested target slug.
+/// - [backend]: Optional explicit backend slug.
+///
+/// ## Returns
+/// `#ok(TargetSpec)` when valid, else `#err(TargetBlocker)`.
+validate_target_request(target: Utf8String, backend: Utf8String | #none) -> #ok(TargetSpec)
+  | #err(TargetBlocker) {
+  match find_target_spec(target) {
+    #none -> #err(target_blocker_new(target, "none", #targetSelection, "unknown target `" ++ target ++ "`")),
+    sp -> {
+      be = match backend { #none -> sp.default_backend, b -> b };
+      if !sp.ready {
+        tb = target_blocker_new(sp.id, be, #buildability, "target `" ++ sp.id ++ "` is not ready");
+        #err(target_blocker_with_required_mode(tb, "release-backend"))
+      } else {
+        ok_be = eq_ascii_ci(be, sp.default_backend) || sp.id == "cpu" && eq_ascii_ci(be, "mlir-llvm");
+        if ok_be { #ok(sp) } else {
+          tb = target_blocker_new(sp.id, be, #backendSelection, "unsupported backend `" ++ be ++ "`");
+          #err(target_blocker_with_required_mode(tb, sp.default_backend))
+        }
+      }
+    },
+  }
+}
+
+/// Renders a [TargetBlocker] as plain text or JSON.
+///
+/// ## Params
+/// - [tb]: Structured blocker payload.
+/// - [json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// Rendered blocker string.
+render_target_blocker_str(tb: TargetBlocker, json: bool) -> Utf8String {
+  if json { target_blocker_render_json(tb) } else {
+    "target blocked ["
+      ++ target_blocker_stage_as_str(tb.stage)
+      ++ "] target="
+      ++ tb.target
+      ++ " backend="
+      ++ tb.backend
+      ++ ": "
+      ++ tb.unsupported_feature
+  }
+}
+
+/// Executes `zedc targets [--check <t>] [--backend <b>] [--json]` purely.
+///
+/// Mirrors `cmd_targets`.
+///
+/// ## Params
+/// - [args]: Parsed [TargetsArgs].
+///
+/// ## Returns
+/// `#ok(output)` or `#err(blocker_output)`.
+cmd_targets_pure(args: TargetsArgs) -> #ok(Utf8String) | #err(Utf8String) = match args.check {
+  #none -> #ok(render_targets_matrix(args.json)),
+  t -> match validate_target_request(t, args.backend) {
+    #err(tb) -> #err(render_target_blocker_str(tb, args.json)),
+    #ok(spec) -> if args.json {
+      w0a = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.target_check.v1");
+      w0 = jw_field_bool(w0a, "ready", true);
+      w1 = jw_field_str(jw_field_str(w0, "target", spec.id), "atom", spec.atom);
+      w2 = jw_field_str(jw_field_str(w1, "backend", spec.default_backend), "lifecycle", spec.lifecycle);
+      #ok(jw_finish(jw_end_obj(w2)))
+    } else {
+      #ok(
+        "target "
+          ++ spec.id
+          ++ " ("
+          ++ spec.atom
+          ++ ") ready on backend "
+          ++ spec.default_backend
+          ++ " (lifecycle="
+          ++ spec.lifecycle
+          ++ ")",
+      )
+    },
+  },
+};
+
+/// Renders the full 7-target matrix in plain text or `zedc.targets.v1` JSON.
+local render_targets_matrix(json: bool) -> Utf8String {
+  specs = all_target_specs();
+  if json {
+    w0 = jw_begin_field_arr(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.targets.v1"), "targets");
+    w1 = loop i {
+      initial .w = w0;
+      while i < specs.len;
+      w' = match specs[i] {
+        #outOfBounds -> w,
+        sp -> {
+          a0 = jw_field_str(jw_field_str(jw_begin_obj(w), "id", sp.id), "atom", sp.atom);
+          a0a = jw_field_str(a0, "default_backend", sp.default_backend);
+          a1 = jw_field_str(a0a, "lifecycle", sp.lifecycle);
+          jw_end_obj(jw_field_bool(a1, "ready", sp.ready))
+        },
+      };
+    }.w;
+    jw_finish(jw_end_obj(jw_end_arr(w1)))
+  } else {
+    lines = loop i {
+      initial .acc: [Utf8String] = ["targets:"];
+      while i < specs.len;
+      acc' = match specs[i] {
+        #outOfBounds -> acc,
+        sp -> {
+          rdy = if sp.ready then "ready" else "blocked";
+          acc.push(
+            "  " ++ sp.id ++ " (" ++ sp.atom ++ ") backend=" ++ sp.default_backend ++ " [" ++ rdy ++ "]",
+          )
+        },
+      };
+    }.acc;
+    str_join(lines, "\n")
+  }
+}
+
+/// Executes `zedc explain [--json] <rule-id>` directly against the self-hosted 123-rule `diag.diag_catalog`.
+///
+/// Mirrors `cmd_explain`.
+///
+/// ## Params
+/// - [args]: Parsed [ExplainArgs].
+///
+/// ## Returns
+/// `#ok(rendered_explanation)` or `#err(reason)`.
+cmd_explain_pure(args: ExplainArgs) -> #ok(Utf8String) | #err(Utf8String) {
+  if eq_ascii_ci(args.rule_id, "list") {
+    if args.json { #ok(render_all_rules_json()) } else {
+      rules = all_rules();
+      lines = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < rules.len;
+        acc' = match rules[i] { #outOfBounds -> acc, r -> acc.push(r.code ++ " - " ++ r.title) };
+      }.acc;
+      #ok(str_join(lines, "\n"))
+    }
+  } else {
+    match lookup_rule(args.rule_id) {
+      #none -> #err("unknown diagnostic rule `" ++ args.rule_id ++ "`"),
+      rule -> if args.json then #ok(rule_explain_render_json(rule)) else #ok(rule_explain_render_plain(rule)),
+    }
+  }
+}

@@ -1,0 +1,432 @@
+//! Hash-consed symbolic expression arena with indexed alpha-invariant BLAKE3 addressing.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/arena.rs (`§9.1` Rule 4) in pure `SyntaxMode::DotAssign` Zed. Every
+//! node's BLAKE3-256 `Digest` is computed once at intern time under domain `"zed.opt.symbolic.v1"`, matching
+//! Rust `SymArena::digest` byte-for-byte, while steady-state cache hits probe the flat open-addressed hash
+//! table in $O(1)$ without hashing BLAKE3.
+//!
+//! Invariants: `nodes`, `carriers` and `digests` always have the same length, and `SymId` values are dense in
+//! insertion order; two structurally equal nodes intern to the same `SymId`; a node is interned only after
+//! its children, so every child `SymId` is smaller than its parent; the slot table length is a power of two
+//! and stays below 50% load, so every probe ends at an empty slot. Complexity: $O(1)$ expected per lookup and
+//! per intern (one BLAKE3 digest per new node); amortized $O(1)$ per intern including table doubling; $O(n)$
+//! per rehash.
+
+import ds.id.{fill_ints, set_int};
+
+import hash.digest.{Digest, digest_zero};
+
+import num.float.{CanonF64};
+
+import num.float32.{CanonF32};
+
+import num.rat.{Rat, rat_one, rat_zero};
+
+import opt.symbolic.arena_node.{
+  SymNode,
+  compute_node_digest,
+  mk_node_binary,
+  mk_node_bool,
+  mk_node_f32,
+  mk_node_f64,
+  mk_node_int,
+  mk_node_rat,
+  mk_node_unary,
+  mk_node_var,
+  sn_add,
+  sn_and,
+  sn_cos,
+  sn_div,
+  sn_exp,
+  sn_log,
+  sn_mod,
+  sn_mul,
+  sn_neg,
+  sn_not,
+  sn_or,
+  sn_pow,
+  sn_sin,
+  sn_sub,
+  sn_xor,
+  sym_node_empty,
+  sym_node_eq,
+  sym_node_hash,
+};
+
+import opt.symbolic.fmt_ops.{f32_one_bits, f64_one_bits};
+
+import opt.symbolic.types.{carrier_bool, carrier_f32, carrier_f64, carrier_int, carrier_rat};
+
+import zir.arr.{get_int};
+
+/// Hash-consed symbolic expression DAG arena with cached carriers and BLAKE3 digests.
+///
+/// ## Fields
+/// - [nodes]: dense arena of distinct interned `SymNode`s indexed by `SymId`.
+/// - [carriers]: cached scalar carrier tag per `SymId`.
+/// - [digests]: cached 32-byte alpha-invariant BLAKE3 `Digest` per `SymId`.
+/// - [slots]: power-of-two open-addressed hash table storing `SymId` or `-1` for empty.
+struct SymArena { nodes: [SymNode], carriers: [int], digests: [Digest], slots: [int] }
+
+/// Computes the smallest power-of-two slot table size `>= max(16, n)`.
+///
+/// ## Params
+/// - [n]: minimum required slot count.
+///
+/// ## Returns
+/// Power-of-two capacity `>= 16`.
+local arena_pow2(n: int) -> int {
+  loop {
+    initial .cap = 16;
+    while cap < n;
+    cap' = cap * 2;
+  }.cap
+}
+
+/// Creates an empty [SymArena].
+sym_arena_new() -> SymArena = SymArena(nodes: [], carriers: [], digests: [], slots: fill_ints(16, -1));
+
+/// Creates an empty [SymArena] sized for [cap] expected nodes.
+///
+/// ## Params
+/// - [cap]: expected node count hint.
+///
+/// ## Returns
+/// Pre-sized empty [SymArena].
+sym_arena_with_capacity(cap: int) -> SymArena = SymArena(
+  nodes: [],
+  carriers: [],
+  digests: [],
+  slots: fill_ints(arena_pow2(cap * 2 + 16), -1),
+);
+
+/// Returns the total number of distinct interned nodes in [arena].
+///
+/// ## Params
+/// - [arena]: target [SymArena].
+///
+/// ## Returns
+/// Node count `arena.nodes.len`.
+sym_arena_len(arena: SymArena) -> int = arena.nodes.len;
+
+/// Returns `true` when [arena] contains zero interned nodes.
+///
+/// ## Params
+/// - [arena]: target [SymArena].
+///
+/// ## Returns
+/// `arena.nodes.len == 0`.
+sym_arena_is_empty(arena: SymArena) -> bool = arena.nodes.len == 0;
+
+/// Returns the `SymNode` stored at [id], or `#none` when out of bounds.
+///
+/// ## Params
+/// - [arena]: target [SymArena].
+/// - [id]: `SymId` handle.
+///
+/// ## Returns
+/// Stored `SymNode` or `#none`.
+sym_arena_get(arena: SymArena, id: int) -> SymNode | #none {
+  if id >= 0 && id < arena.nodes.len { arena.nodes[id] else #outOfBounds -> sym_node_empty() } else { #none }
+}
+
+/// Returns the cached scalar carrier tag of [id] in $O(1)$ time, or `#none` when out of bounds.
+///
+/// ## Params
+/// - [arena]: target [SymArena].
+/// - [id]: `SymId` handle.
+///
+/// ## Returns
+/// Carrier tag (`0..=4`) or `#none`.
+sym_arena_carrier(arena: SymArena, id: int) -> int | #none {
+  if id >= 0 && id < arena.carriers.len { get_int(arena.carriers, id, 0) } else { #none }
+}
+
+/// Returns the cached alpha-invariant BLAKE3 `Digest` of [id] in $O(1)$, or `#none` if invalid.
+///
+/// ## Params
+/// - [arena]: target [SymArena].
+/// - [id]: `SymId` handle.
+///
+/// ## Returns
+/// Cached `Digest` or `#none`.
+sym_arena_digest(arena: SymArena, id: int) -> Digest | #none {
+  if id >= 0 && id < arena.digests.len { arena.digests[id] else #outOfBounds -> digest_zero() } else { #none }
+}
+
+/// Probes [arena]'s open-addressed intern table for [node] in $O(1)$ amortized time.
+///
+/// ## Params
+/// - [arena]: target [SymArena].
+/// - [node]: structural `SymNode` key.
+///
+/// ## Returns
+/// Existing `SymId` or `#none`.
+sym_arena_lookup(arena: SymArena, node: SymNode) -> int | #none {
+  mask = arena.slots.len - 1;
+  start = bitAnd(sym_node_hash(node), mask);
+  hit = loop {
+    initial idx = start;
+    initial .found = -1;
+    initial done = false;
+    while !done;
+    cand = get_int(arena.slots, idx, -1);
+    if cand < 0 {
+      done' = true;
+    } else {
+      cur = arena.nodes[cand] else #outOfBounds -> sym_node_empty();
+      if sym_node_eq(cur, node) {
+        found' = cand;
+        done' = true;
+      } else {
+        idx' = bitAnd(idx + 1, mask);
+      };
+    };
+  }.found;
+  if hit >= 0 then hit else #none
+}
+
+/// Inserts `(node, id)` directly into [slots] assuming load factor `< 0.5`.
+///
+/// ## Params
+/// - [slots]: destination slot array.
+/// - [node]: node being inserted.
+/// - [id]: assigned `SymId`.
+///
+/// ## Returns
+/// Updated slot array.
+local slots_insert_raw(slots: [int], node: SymNode, id: int) -> [int] {
+  mask = slots.len - 1;
+  start = bitAnd(sym_node_hash(node), mask);
+  pos = loop {
+    initial .idx = start;
+    initial done = false;
+    while !done;
+    if get_int(slots, idx, -1) < 0 {
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  }.idx;
+  set_int(slots, pos, id)
+}
+
+/// Doubles the intern table capacity and rehashes all existing nodes of [nodes].
+///
+/// ## Params
+/// - [nodes]: existing `SymNode` array.
+/// - [old_cap]: current slot array capacity.
+///
+/// ## Returns
+/// Rehashed slot array of size `old_cap * 2`.
+local slots_grow(nodes: [SymNode], old_cap: int) -> [int] {
+  fresh = fill_ints(old_cap * 2, -1);
+  loop i {
+    initial .acc = fresh;
+    while i < nodes.len;
+    nd = nodes[i] else #outOfBounds -> sym_node_empty();
+    acc' = slots_insert_raw(acc, nd, i);
+  }.acc
+}
+
+/// Infers the scalar carrier of [node] matching Rust `SymArena::infer_carrier`.
+///
+/// ## Params
+/// - [arena]: existing [SymArena] containing child nodes.
+/// - [node]: newly interned `SymNode`.
+///
+/// ## Returns
+/// Inferred scalar carrier tag (`0..=4`).
+local infer_carrier(arena: SymArena, node: SymNode) -> int = match node.tag {
+  0 -> node.var_carrier,
+  1 -> carrier_int(),
+  2 -> carrier_rat(),
+  3 -> carrier_f64(),
+  4 -> carrier_f32(),
+  5 -> carrier_bool(),
+  _ -> sym_arena_carrier(arena, node.lhs) else #none -> carrier_int(),
+};
+
+/// Interns [node] into [arena], returning `(updated_arena, sym_id)` with $O(1)$ cache hits.
+///
+/// ## Params
+/// - [arena]: target [SymArena].
+/// - [node]: `SymNode` to intern.
+///
+/// ## Returns
+/// Tuple `(updated_arena, canonical_sym_id)`.
+sym_arena_intern(arena: SymArena, node: SymNode) -> (SymArena, int) {
+  match sym_arena_lookup(arena, node) {
+    #none -> {
+      carrier = infer_carrier(arena, node);
+      digest = compute_node_digest(arena.digests, node, carrier);
+      id = arena.nodes.len;
+      // Grow slot table before inserting if load factor would reach 50%.
+      slots0 = if (id + 1) * 2 >= arena.slots.len { slots_grow(arena.nodes, arena.slots.len) } else {
+        arena.slots
+      };
+      slots1 = slots_insert_raw(slots0, node, id);
+      next = SymArena(
+        nodes: arena.nodes.push(node),
+        carriers: arena.carriers.push(carrier),
+        digests: arena.digests.push(digest),
+        slots: slots1,
+      );
+      (next, id)
+    },
+    existing -> (arena, existing),
+  }
+}
+
+// --- Typed Node Interning Builders (1-to-1 with Rust `SymArena::*`) ---
+
+/// Interns binder variable `v_{index}` with [carrier].
+///
+/// ## Params
+/// - [a]: target [SymArena].
+/// - [index]: zero-based binder index.
+/// - [carrier]: scalar carrier tag.
+///
+/// ## Returns
+/// `(updated_arena, sym_id)`.
+sym_var(a: SymArena, index: int, carrier: int) -> (SymArena, int) = sym_arena_intern(
+  a,
+  mk_node_var(index, carrier),
+);
+
+/// Interns exact integer constant [val].
+///
+/// ## Params
+/// - [a]: target [SymArena].
+/// - [val]: exact integer.
+///
+/// ## Returns
+/// `(updated_arena, sym_id)`.
+sym_int(a: SymArena, val: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_int(val));
+
+/// Interns small signed integer constant [val] (alias of [sym_int] matching Rust `SymArena::i64`).
+///
+/// ## Params
+/// - [a]: target [SymArena].
+/// - [val]: integer literal.
+///
+/// ## Returns
+/// `(updated_arena, sym_id)`.
+sym_i64(a: SymArena, val: int) -> (SymArena, int) = sym_int(a, val);
+
+/// Interns exact rational constant [val].
+///
+/// ## Params
+/// - [a]: target [SymArena].
+/// - [val]: canonical `Rat`.
+///
+/// ## Returns
+/// `(updated_arena, sym_id)`.
+sym_rat(a: SymArena, val: Rat) -> (SymArena, int) = sym_arena_intern(a, mk_node_rat(val));
+
+/// Interns canonical IEEE `f64` constant [val].
+///
+/// ## Params
+/// - [a]: target [SymArena].
+/// - [val]: canonical `CanonF64`.
+///
+/// ## Returns
+/// `(updated_arena, sym_id)`.
+sym_f64(a: SymArena, val: CanonF64) -> (SymArena, int) = sym_arena_intern(a, mk_node_f64(val));
+
+/// Interns canonical IEEE `f32` constant [val].
+///
+/// ## Params
+/// - [a]: target [SymArena].
+/// - [val]: canonical `CanonF32`.
+///
+/// ## Returns
+/// `(updated_arena, sym_id)`.
+sym_f32(a: SymArena, val: CanonF32) -> (SymArena, int) = sym_arena_intern(a, mk_node_f32(val));
+
+/// Interns Boolean constant [val].
+///
+/// ## Params
+/// - [a]: target [SymArena].
+/// - [val]: Boolean literal.
+///
+/// ## Returns
+/// `(updated_arena, sym_id)`.
+sym_bool(a: SymArena, val: bool) -> (SymArena, int) = sym_arena_intern(a, mk_node_bool(val));
+
+/// Interns the additive zero constant for [carrier].
+///
+/// ## Params
+/// - [a]: target [SymArena].
+/// - [carrier]: scalar carrier tag (`0..=4`).
+///
+/// ## Returns
+/// `(updated_arena, sym_id)`.
+sym_zero_of(a: SymArena, carrier: int) -> (SymArena, int) = match carrier {
+  0 -> sym_int(a, 0),
+  1 -> sym_rat(a, rat_zero()),
+  2 -> sym_f64(a, CanonF64(bits: 0)),
+  3 -> sym_f32(a, CanonF32(bits: 0)),
+  _ -> sym_bool(a, false),
+};
+
+/// Interns the multiplicative identity constant for [carrier].
+///
+/// ## Params
+/// - [a]: target [SymArena].
+/// - [carrier]: scalar carrier tag (`0..=4`).
+///
+/// ## Returns
+/// `(updated_arena, sym_id)`.
+sym_one_of(a: SymArena, carrier: int) -> (SymArena, int) = match carrier {
+  0 -> sym_int(a, 1),
+  1 -> sym_rat(a, rat_one()),
+  2 -> sym_f64(a, CanonF64(bits: f64_one_bits())),
+  3 -> sym_f32(a, CanonF32(bits: f32_one_bits())),
+  _ -> sym_bool(a, true),
+};
+
+/// Interns unary negation `-x`.
+sym_neg(a: SymArena, x: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_unary(sn_neg(), x));
+
+/// Interns addition `x + y`.
+sym_add(a: SymArena, x: int, y: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_binary(sn_add(), x, y));
+
+/// Interns subtraction `x - y`.
+sym_sub(a: SymArena, x: int, y: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_binary(sn_sub(), x, y));
+
+/// Interns multiplication `x * y`.
+sym_mul(a: SymArena, x: int, y: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_binary(sn_mul(), x, y));
+
+/// Interns division `x / y`.
+sym_div(a: SymArena, x: int, y: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_binary(sn_div(), x, y));
+
+/// Interns remainder/modulo `x mod y`.
+sym_rem(a: SymArena, x: int, y: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_binary(sn_mod(), x, y));
+
+/// Interns exponentiation `x ^ y`.
+sym_pow(a: SymArena, x: int, y: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_binary(sn_pow(), x, y));
+
+/// Interns `exp(x)`.
+sym_exp(a: SymArena, x: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_unary(sn_exp(), x));
+
+/// Interns `log(x)`.
+sym_log(a: SymArena, x: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_unary(sn_log(), x));
+
+/// Interns `sin(x)`.
+sym_sin(a: SymArena, x: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_unary(sn_sin(), x));
+
+/// Interns `cos(x)`.
+sym_cos(a: SymArena, x: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_unary(sn_cos(), x));
+
+/// Interns logical/bitwise NOT `!x`.
+sym_not(a: SymArena, x: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_unary(sn_not(), x));
+
+/// Interns logical/bitwise AND `x && y`.
+sym_and(a: SymArena, x: int, y: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_binary(sn_and(), x, y));
+
+/// Interns logical/bitwise OR `x || y`.
+sym_or(a: SymArena, x: int, y: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_binary(sn_or(), x, y));
+
+/// Interns logical/bitwise XOR `x xor y`.
+sym_xor(a: SymArena, x: int, y: int) -> (SymArena, int) = sym_arena_intern(a, mk_node_binary(sn_xor(), x, y));

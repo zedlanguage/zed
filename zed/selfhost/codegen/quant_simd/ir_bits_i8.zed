@@ -1,0 +1,54 @@
+//! Shared 128-bit SIMD CLIF helpers and `#i8`/`#u8` wide widening `i32` dot product IR builder.
+//!
+//! Mirrors: crates/zed-codegen/src/quant_simd/ir_bits_i8.rs
+
+import codegen.quant_simd.types.{Int8DotMode};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val, clif_func_new};
+
+/// Chunk size in bytes for inner `i32x4` accumulation (`8192 * 16 = 131072`).
+i8_dot_chunk_bytes() -> int = 131072;
+
+/// Creates the uniform 6-register C-ABI signature `(in0, in1, out0, out1, a0, a1) -> i64`.
+init_quant_sig(symbol: Utf8String) -> ClifFunc {
+  clif_func_new(symbol, ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"])
+}
+
+/// Emits one 16-lane `i8`/`u8` widening dot-accumulate step into `i32x4`.
+emit_i8x16_dot_step(f: ClifFunc, mode: Int8DotMode, va: Utf8String, vb: Utf8String, acc: Utf8String) -> (
+  ClifFunc,
+  Utf8String,
+) {
+  (f1, res) = clif_fresh_val(f);
+  (wa, wb) = match mode {
+    #signedSigned -> ("swiden", "swiden"),
+    #signedUnsigned -> ("swiden", "uwiden"),
+    #unsignedUnsigned -> ("uwiden", "uwiden"),
+  };
+  f2 = clif_emit(
+    f1,
+    "  ; i8x16_dot_step " ++ wa ++ "_low/" ++ wb ++ "_low + iadd_pairwise.i32x4(" ++ va ++ ", " ++ vb ++ ")",
+  );
+  (clif_emit(f2, "  " ++ res ++ " = iadd.i32x4 dot4, " ++ acc), res)
+}
+
+/// Builds native 128-bit SIMD `#i8`/`#u8` wide widening `i32` (chunked `i64`) dot product CLIF IR.
+build_i8_wide_dot_ir(symbol: Utf8String, mode: Int8DotMode) -> ClifFunc {
+  f0 = clif_emit(init_quant_sig(symbol), "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):");
+  (f1, ch_hdr) = clif_fresh_blk(f0);
+  (f2, in_hdr) = clif_fresh_blk(f1);
+  (f3, tl_hdr) = clif_fresh_blk(f2);
+  f4 = clif_emit(f3, "  ; chunk_bytes=" ++ int_str(i8_dot_chunk_bytes()));
+  f5 = clif_emit(f4, "  jump " ++ ch_hdr ++ "(0, 0)");
+  f6 = clif_emit(f5, ch_hdr ++ "(ic: i64, total: i64):");
+  f7 = clif_emit(f6, "  jump " ++ in_hdr ++ "(ic, splat.i32x4 0)");
+  f8 = clif_emit(f7, in_hdr ++ "(iv: i64, acc_v: i32x4):");
+  f9 = clif_emit(f8, "  va = load.i8x16 notrap v0+iv");
+  f10 = clif_emit(f9, "  vb = load.i8x16 notrap v1+iv");
+  (f11, acc_n) = emit_i8x16_dot_step(f10, mode, "va", "vb", "acc_v");
+  f12 = clif_emit(f11, "  jump " ++ tl_hdr ++ "(ic, iadd total, hsum(" ++ acc_n ++ "))");
+  f13 = clif_emit(f12, tl_hdr ++ "(it: i64, sum: i64):");
+  clif_emit(f13, "  return sum")
+}

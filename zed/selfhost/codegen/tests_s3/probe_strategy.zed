@@ -1,0 +1,163 @@
+//! Pure-Zed differential probes for `codegen.strategy` (manifest/catalog digests and validators).
+
+import codegen.strategy.{
+  strategy_catalog_digest,
+  strategy_eval_speculation,
+  strategy_manifest_digest,
+  strategy_registry_summary,
+  strategy_validate_carrier,
+  strategy_validate_lowering,
+  strategy_validate_pure_zed,
+};
+
+import codegen.strategy.catalog.{LoweringPassId, cranelift_default_pipeline, mlir_default_pipeline};
+
+import codegen.strategy.profiles.{target_profile, target_simd_lane_bits};
+
+import codegen.strategy.spec_policy.{SpeculativeSelectCandidate};
+
+import codegen.strategy.targets.{NumericCarrier, TargetKind};
+
+/// Maps an integer code (`0..=11`) to its exhaustive [TargetKind].
+///
+/// ## Params
+/// - [code]: Target index in `0..=11`.
+///
+/// ## Returns
+/// Corresponding [TargetKind].
+local target_by_code(code: int) -> TargetKind = match code {
+  0 -> #x86_64Avx2,
+  1 -> #x86_64Avx512,
+  2 -> #arm64Neon,
+  3 -> #arm64Sve,
+  4 -> #wasmSimd128,
+  5 -> #wasmScalar,
+  6 -> #mcuCortexM,
+  7 -> #mcuRv32im,
+  8 -> #hdlVerilog,
+  9 -> #gpuCuda,
+  10 -> #gpuRocm,
+  _ -> #gpuMetal,
+};
+
+/// Maps an integer code (`0..=5`) to its exhaustive [NumericCarrier].
+///
+/// ## Params
+/// - [code]: Carrier index in `0..=5`.
+///
+/// ## Returns
+/// Corresponding [NumericCarrier].
+local carrier_by_code(code: int) -> NumericCarrier = match code {
+  0 -> #i64,
+  1 -> #f64,
+  2 -> #f32,
+  3 -> #fp8,
+  4 -> #fixedPoint,
+  _ -> #quantI4,
+};
+
+/// Returns `"<manifest_hex>|<catalog_hex>"` for direct Rust-vs-Zed BLAKE3 digest parity.
+///
+/// ## Returns
+/// Pipe-delimited 64-char hex digests.
+probe_strategy_digests() -> Utf8String {
+  _ = strategy_registry_summary();
+  strategy_manifest_digest().to_hex ++ "|" ++ strategy_catalog_digest().to_hex
+}
+
+/// Validates Cranelift or MLIR default pipeline on [target_code] and returns `"ok:<hex>"` or `"err"`.
+///
+/// ## Params
+/// - [target_code]: Target index (`0..=11`).
+/// - [use_mlir]: `false` for Cranelift default, `true` for MLIR default.
+/// - [is_ct]: Whether `@cryptosafe` mode is active.
+///
+/// ## Returns
+/// Canonical digest or error tag string.
+probe_strategy_validate_lowering(target_code: int, use_mlir: bool, is_ct: bool) -> Utf8String {
+  t = target_by_code(target_code);
+  passes: [LoweringPassId] = if use_mlir then mlir_default_pipeline() else cranelift_default_pipeline();
+  match strategy_validate_lowering(t, passes, is_ct) {
+    #ok(plan) -> "ok:" ++ plan.plan_digest.to_hex,
+    #err(_) -> "err",
+  }
+}
+
+/// Validates canonical pure-Zed pipeline on [target_code] and returns `"ok:<hex>"` or `"err"`.
+///
+/// ## Params
+/// - [target_code]: Target index (`0..=11`).
+/// - [is_ct]: Whether `@cryptosafe` mode is active.
+///
+/// ## Returns
+/// Canonical digest or error tag string.
+probe_strategy_validate_pure_zed(target_code: int, is_ct: bool) -> Utf8String {
+  t = target_by_code(target_code);
+  match strategy_validate_pure_zed(t, is_ct) {
+    #ok(plan) -> "ok:" ++ plan.plan_digest.to_hex,
+    #err(_) -> "err",
+  }
+}
+
+/// Evaluates carrier admissibility on [target_code] and [carrier_code] (`"native"`, `"emu"`, `"blocked"`).
+///
+/// ## Params
+/// - [target_code]: Target index (`0..=11`).
+/// - [carrier_code]: Carrier index (`0..=5`).
+///
+/// ## Returns
+/// Admissibility classification string.
+probe_strategy_carrier(target_code: int, carrier_code: int) -> Utf8String {
+  t = target_by_code(target_code);
+  c = carrier_by_code(carrier_code);
+  match strategy_validate_carrier(t, c) {
+    #ok(#native) -> "native",
+    #ok(#verifiedEmulation) -> "emu",
+    #ok(#targetBlocker(_)) -> "blocked",
+    #err(_) -> "blocked",
+  }
+}
+
+/// Evaluates `SpeculativeSelect` policy on [target_code] for a candidate site.
+///
+/// ## Params
+/// - [target_code]: Target index (`0..=11`).
+/// - [cond_us]: Condition work in microseconds.
+/// - [arm_us]: Arm work in microseconds.
+/// - [is_ct]: Whether `@cryptosafe` is active.
+///
+/// ## Returns
+/// `"ok"` or rejection tag string.
+probe_strategy_speculation(target_code: int, cond_us: int, arm_us: int, is_ct: bool) -> Utf8String {
+  t = target_by_code(target_code);
+  _p = target_profile(t);
+  cand = SpeculativeSelectCandidate(
+    is_cryptosafe_or_secret: is_ct,
+    has_external_side_effect: false,
+    guard_independent_trap_free: true,
+    disabled_by_flag: false,
+    cond_est_us: cond_us,
+    arm_est_us: arm_us,
+    arm_count: 2,
+    mem_headroom_pct_needed: 10,
+  );
+  match strategy_eval_speculation(t, cand) {
+    #ok -> "ok",
+    #err(#forbiddenUnderCryptosafe) -> "ct",
+    #err(#disabledOrUnsupportedTarget) -> "disabled",
+    #err(#conditionBelowQuantum) -> "cond_low",
+    #err(#armBelowQuantum) -> "arm_low",
+    #err(_) -> "other",
+  }
+}
+
+/// Zero-allocation `O(1)` profile lookup helper for PMU scaling benchmarks.
+///
+/// ## Params
+/// - [target_code]: Target index (`0..=11`).
+///
+/// ## Returns
+/// Target SIMD lane bit width.
+probe_strategy_profile_bits(target_code: int) -> int {
+  target_simd_lane_bits(target_by_code(target_code))
+}

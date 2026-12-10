@@ -1,0 +1,263 @@
+//! Linear `O(n)` subcommand flag parsers for inspect and rewrite subcommands (`mem`, `size`, `targets`,
+//! `explain`, `inspect`, `rewrite`).
+//!
+//! Mirrors: crates/zedc/src/lib.rs (inspect and rewrite subcommand flag parsing).
+
+import zedc.commands.{cli_opt_level_parse};
+
+import zedc.core.text.{parse_uint_dec};
+
+import zedc.inspect_commands.{ExplainArgs, InspectArgs, MemArgs, SizeArgs, TargetsArgs};
+
+import zedc.rewrite_commands.{RewriteArgs, default_mem_limit_bytes, default_work_limit};
+
+import zedc.zedc_lib_parse_tools.{cli_need_val, parse_file_json_dot};
+
+import zedc.zedc_lib_types.{Command};
+
+/// Parses `zedc targets` flags.
+local parse_targets_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .chk: Utf8String | #none = #none;
+    initial .be: Utf8String | #none = #none;
+    initial .json = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if tok == "--check" || tok == "--backend" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> {
+          if tok == "--check" {
+            chk' = v;
+          } else {
+            be' = v;
+          };
+          i' = i + 2;
+        },
+      };
+    } else {
+      err' = "unknown `targets` flag `" ++ tok ++ "`";
+    };
+  };
+  match st.err {
+    #none -> #ok(#targets(TargetsArgs(check: st.chk, backend: st.be, json: st.json))),
+    e -> #err(e),
+  }
+}
+
+/// Parses `zedc inspect` flags.
+local parse_inspect_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .emit_k = "vcode";
+    initial .file: Utf8String | #none = #none;
+    initial .func: Utf8String | #none = #none;
+    initial .opt = #speed;
+    initial .no_p = false;
+    initial .json = false;
+    initial .tiers: Utf8String | #none = #none;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--no-proof-opts" {
+      no_p' = true;
+      i' = i + 1;
+    } else if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if tok == "--emit" || tok == "--fn" || tok == "--opt" || tok == "--cpu-tiers" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> {
+          if tok == "--emit" {
+            emit_k' = v;
+            i' = i + 2;
+          } else if tok == "--fn" {
+            func' = v;
+            i' = i + 2;
+          } else if tok == "--cpu-tiers" {
+            tiers' = v;
+            i' = i + 2;
+          } else {
+            match cli_opt_level_parse(v) {
+              #none -> {
+                err' = "invalid `--opt` value `" ++ v ++ "`";
+              },
+              lv -> {
+                opt' = lv;
+                i' = i + 2;
+              },
+            };
+          };
+        },
+      };
+    } else {
+      file' = tok;
+      i' = i + 1;
+    };
+  };
+  match st.err {
+    #none -> match st.file {
+      #none -> #err("`zedc inspect` requires `<FILE>`"),
+      f -> {
+        ia = InspectArgs(
+          emit_kind: st.emit_k,
+          file: f,
+          func: st.func,
+          opt: st.opt,
+          no_proof_opts: st.no_p,
+          json: st.json,
+          cpu_tiers: st.tiers,
+        );
+        #ok(#inspect(ia))
+      },
+    },
+    e -> #err(e),
+  }
+}
+
+/// Mutable-by-value state while scanning `zedc rewrite` tokens.
+local struct RewriteScan {
+  target: Utf8String | #none,
+  file: Utf8String | #none,
+  to_s: Utf8String | #none,
+  after_f: Utf8String | #none,
+  scope: Utf8String | #none,
+  ver: bool,
+  apply: bool,
+  wl: int,
+  ml: int,
+  json: bool,
+}
+
+/// Applies one token at [i] to [s] during `zedc rewrite` parsing.
+local step_rewrite_tok(s: RewriteScan, args: [Utf8String], i: int) -> #ok((RewriteScan, int))
+  | #err(Utf8String) {
+  tok = args[i] else #outOfBounds -> "";
+  if tok == "--verify-equiv" { #ok((s with { ver = true }, i + 1)) } else if tok == "--apply" {
+    #ok((s with { apply = true }, i + 1))
+  } else if tok == "--json" { #ok((s with { json = true }, i + 1)) } else if tok == "--to"
+    || tok == "--after-file"
+    || tok == "--scope" {
+    match cli_need_val(args, i + 1, tok) {
+      #err(e) -> #err(e),
+      #ok(v) -> if tok == "--to" { #ok((s with { to_s = v }, i + 2)) } else if tok == "--after-file" {
+        #ok((s with { after_f = v }, i + 2))
+      } else { #ok((s with { scope = v }, i + 2)) },
+    }
+  } else if tok == "--work-limit" || tok == "--mem-limit" {
+    match cli_need_val(args, i + 1, tok) {
+      #err(e) -> #err(e),
+      #ok(v) -> match parse_uint_dec(v) {
+        #none -> #err("invalid limit integer `" ++ v ++ "`"),
+        n -> {
+          next = if tok == "--work-limit" then s with { wl = n } else s with { ml = n };
+          #ok((next, i + 2))
+        },
+      },
+    }
+  } else {
+    next = match s.target { #none -> s with { target = tok }, _ -> s with { file = tok } };
+    #ok((next, i + 1))
+  }
+}
+
+/// Parses `zedc rewrite` flags.
+local parse_rewrite_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
+  init = RewriteScan(
+    target: #none,
+    file: #none,
+    to_s: #none,
+    after_f: #none,
+    scope: #none,
+    ver: false,
+    apply: false,
+    wl: default_work_limit(),
+    ml: default_mem_limit_bytes(),
+    json: false,
+  );
+  st = loop {
+    initial i = 0;
+    initial .cur = init;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    match step_rewrite_tok(cur, args, i) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(pair) -> {
+        (c2, i2) = pair;
+        cur' = c2;
+        i' = i2;
+      },
+    };
+  };
+  match st.err {
+    #none -> match st.cur.target {
+      #none -> #err("`zedc rewrite` requires `<PATTERN_OR_FILE>`"),
+      tgt -> #ok(
+        #rewrite(
+          RewriteArgs(
+            target: tgt,
+            file: st.cur.file,
+            to: st.cur.to_s,
+            after_file: st.cur.after_f,
+            scope: st.cur.scope,
+            verify_equiv: st.cur.ver,
+            apply: st.cur.apply,
+            work_limit: st.cur.wl,
+            mem_limit: st.cur.ml,
+            json: st.cur.json,
+          ),
+        ),
+      ),
+    },
+    e -> #err(e),
+  }
+}
+
+/// Dispatches parsing for `mem`, `size`, `targets`, `explain`, `inspect`, and `rewrite`.
+///
+/// ## Params
+/// - [name]: Subcommand token.
+/// - [rest]: Remaining subcommand arguments.
+///
+/// ## Returns
+/// `#ok(Command)` or `#err(reason)`.
+parse_inspect_subcommand(name: Utf8String, rest: [Utf8String]) -> #ok(Command)
+  | #err(Utf8String) = match name {
+  "mem" -> match parse_file_json_dot(rest, "mem") {
+    #err(e) -> #err(e),
+    #ok(t) -> {
+      (f, j, _d) = t;
+      #ok(#mem(MemArgs(file: f, json: j)))
+    },
+  },
+  "size" -> match parse_file_json_dot(rest, "size") {
+    #err(e) -> #err(e),
+    #ok(t) -> {
+      (f, j, _d) = t;
+      #ok(#size(SizeArgs(target: f, json: j)))
+    },
+  },
+  "targets" -> parse_targets_cmd(rest),
+  "explain" -> match parse_file_json_dot(rest, "explain") {
+    #err(e) -> #err(e),
+    #ok(t) -> {
+      (r, j, _d) = t;
+      #ok(#explain(ExplainArgs(rule_id: r, json: j)))
+    },
+  },
+  "inspect" -> parse_inspect_cmd(rest),
+  "rewrite" -> parse_rewrite_cmd(rest),
+  _ -> #err("unknown inspect subcommand `" ++ name ++ "`"),
+};

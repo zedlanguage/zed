@@ -1,0 +1,232 @@
+//! $O(c^3)$ Lehmann Kleene matrix closure, dependency graph construction, and flat CSR Tarjan-SCC grouping
+//! helpers.
+//!
+//! Mirrors: crates/zed-opt/src/newton_fix/solver.rs (`kleene_star_matrix`, `kleene_star_matrix_valid`,
+//! `build_dep_graph`, and SCC component extraction) and `crates/zed-opt/src/newton_fix/tropical_exact.rs`
+//! (`kleene_star_matrix_tropical_i128`) in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - [kleene_star_matrix] fails closed with `#matrixDimMismatch(dim, len)` when `dim < 0` or
+//!   `dim * dim != mat.len`, and automatically lifts signed-tropical (`#tropicalI64`) matrices through exact
+//!   `#trop128` via [kleene_star_matrix_tropical_i128].
+//! - [build_dep_graph] skips zero-coefficient monomials so dead edges never create spurious cyclic SCCs.
+//! - [group_scc_components] produces a flat CSR `SccPartition` in reverse topological order with vertices
+//!   sorted strictly ascending inside every SCC.
+
+import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{fill_bools, fill_ints, node_id, set_bool, set_int};
+
+import ds.scc.{SccResult};
+
+import opt.newton_fix.poly.{NewtonError, PolySystem, PolyVar, SccPartition, empty_poly_term, poly_expr_new};
+
+import opt.newton_fix.semiring.{SemiVal, SemiringKind};
+
+import opt.newton_fix.semiring_ops.{
+  get_semi,
+  semi_add,
+  semi_is_tropical_signed,
+  semi_is_zero,
+  semi_mul,
+  semi_one,
+  semi_star,
+  semi_zero,
+  set_semi,
+};
+
+import opt.newton_fix.tropical_exact.{project_trop128, trop128_from_semi};
+
+import zir.arr.{get_int};
+
+/// Dependency graph and per-variable self-loop flags constructed by [build_dep_graph].
+///
+/// ## Fields
+/// - [graph]: Directed dependency `DiGraph` with edges `u -> v` whenever `x_u` depends on `x_v`.
+/// - [has_self_loop]: `true` at index `u` iff a non-zero monomial in equation `u` references `x_u`.
+struct DepGraphOut { graph: DiGraph, has_self_loop: [bool] }
+
+/// Computes exact $O( ext{dim}^3)$ Lehmann Kleene star closure `A* = I ⊕ A ⊕ A^2 ⊕ ...` assuming [mat]
+/// already has length `dim * dim` (`kleene_star_matrix_valid`).
+///
+/// ## Params
+/// - [mat]: Flat row-major `dim × dim` matrix.
+/// - [dim]: Square matrix dimension (`>= 0`).
+/// - [kind]: Governing `SemiringKind`.
+///
+/// ## Returns
+/// Closed `dim × dim` flat matrix `A*`.
+kleene_star_matrix_valid(mat: [SemiVal], dim: int, kind: SemiringKind) -> [SemiVal] {
+  if dim <= 0 { mat } else {
+    z = semi_zero(kind);
+    // Phase 1: Lehmann A+ closure using alias-free snapshots of pivot row `k` and column `k`.
+    closed_plus = loop k {
+      initial .m = mat;
+      while k < dim;
+      star_kk = semi_star(get_semi(m, k * dim + k, z));
+      row_k = loop j {
+        initial .rk: [SemiVal] = [];
+        while j < dim;
+        rk' = rk.push(semi_mul(star_kk, get_semi(m, k * dim + j, z)));
+      }.rk;
+      col_k = loop i {
+        initial .ck: [SemiVal] = [];
+        while i < dim;
+        ck' = ck.push(get_semi(m, i * dim + k, z));
+      }.ck;
+      m' = loop i {
+        initial .m_row = m;
+        while i < dim;
+        ci = get_semi(col_k, i, z);
+        if !semi_is_zero(ci) {
+          row_off = i * dim;
+          m_row' = loop j {
+            initial .m_cell = m_row;
+            while j < dim;
+            rj = get_semi(row_k, j, z);
+            if !semi_is_zero(rj) {
+              contrib = semi_mul(ci, rj);
+              cur = get_semi(m_cell, row_off + j, z);
+              m_cell' = set_semi(m_cell, row_off + j, semi_add(cur, contrib));
+            };
+          }.m_cell;
+        };
+      }.m_row;
+    }.m;
+    // Phase 2: add multiplicative identity `1` onto every diagonal entry (A* = I ⊕ A+).
+    one = semi_one(kind);
+    loop i {
+      initial .out = closed_plus;
+      while i < dim;
+      diag = i * dim + i;
+      out' = set_semi(out, diag, semi_add(get_semi(out, diag, z), one));
+    }.out
+  }
+}
+
+/// Computes exact Kleene star closure of a validated signed-tropical matrix via `#trop128` lifting.
+///
+/// Mirrors `tropical_exact::kleene_star_matrix_tropical_i128` line-for-line.
+///
+/// ## Params
+/// - [mat]: Flat row-major `dim × dim` signed-tropical matrix.
+/// - [dim]: Square matrix dimension (`dim * dim == mat.len`).
+/// - [kind]: Governing signed-tropical `SemiringKind`.
+///
+/// ## Returns
+/// Projected `dim × dim` matrix `A*`, or `#overflow` (`NewtonError`).
+kleene_star_matrix_tropical_i128(mat: [SemiVal], dim: int, kind: SemiringKind) -> [SemiVal] | NewtonError {
+  z = semi_zero(kind);
+  lifted = loop i {
+    initial .out: [SemiVal] = [];
+    while i < mat.len;
+    out' = out.push(trop128_from_semi(get_semi(mat, i, z)));
+  }.out;
+  closed = kleene_star_matrix_valid(lifted, dim, #trop128);
+  project_trop128(closed, kind)
+}
+
+/// Computes the exact Kleene star closure `A* = I ⊕ A ⊕ A^2 ⊕ ...` of a flat row-major `dim × dim` matrix
+/// over any closed idempotent semiring in $O( ext{dim}^3)$ time.
+///
+/// Fails closed with `#matrixDimMismatch(dim, mat.len)` when `dim < 0` or `dim * dim != mat.len`.
+///
+/// ## Params
+/// - [mat]: Flat row-major matrix of length `dim * dim`.
+/// - [dim]: Declared square matrix dimension.
+/// - [kind]: Governing `SemiringKind`.
+///
+/// ## Returns
+/// Closed `dim × dim` matrix, or `NewtonError` (`#matrixDimMismatch` or `#overflow`).
+kleene_star_matrix(mat: [SemiVal], dim: int, kind: SemiringKind) -> [SemiVal] | NewtonError = if dim < 0
+  || dim * dim != mat.len { #matrixDimMismatch(dim, mat.len) } else if semi_is_tropical_signed(kind) {
+  kleene_star_matrix_tropical_i128(mat, dim, kind)
+} else { kleene_star_matrix_valid(mat, dim, kind) };
+
+/// Builds the variable dependency graph (`u -> var`) and self-loop flags for [sys].
+///
+/// Skips zero-coefficient monomials so dead terms never create spurious cyclic SCCs.
+///
+/// ## Params
+/// - [sys]: Validated `PolySystem`.
+///
+/// ## Returns
+/// [DepGraphOut] containing the directed dependency graph and self-loop mask.
+build_dep_graph(sys: PolySystem) -> DepGraphOut {
+  n = sys.equations.len;
+  res = loop u {
+    initial .gb = digraph_builder_with_nodes(n);
+    initial .self_loop = fill_bools(n, false);
+    while u < n;
+    eq = sys.equations[u] else #outOfBounds -> poly_expr_new();
+    eq_out = loop ti {
+      initial .gb_t = gb;
+      initial .sl_t = self_loop;
+      while ti < eq.terms.len;
+      term = eq.terms[ti] else #outOfBounds -> empty_poly_term();
+      if !semi_is_zero(term.coeff) {
+        v_out = loop vi {
+          initial .gb_v = gb_t;
+          initial .sl_v = sl_t;
+          while vi < term.vars.len;
+          pv = term.vars[vi] else #outOfBounds -> PolyVar(id: 0);
+          if pv.id == u {
+            sl_v' = set_bool(sl_v, u, true);
+          };
+          gb_v' = digraph_builder_add_edge(gb_v, node_id(u), node_id(pv.id));
+        };
+        gb_t' = v_out.gb_v;
+        sl_t' = v_out.sl_v;
+      };
+    };
+    gb' = eq_out.gb_t;
+    self_loop' = eq_out.sl_t;
+  };
+  DepGraphOut(graph: digraph_builder_build(res.gb), has_self_loop: res.self_loop)
+}
+
+/// Groups a Tarjan `SccResult` into a flat CSR `SccPartition` in $O(V)$ time.
+///
+/// Iterating `u = 0..<n` guarantees that each SCC's member slice is already sorted in strictly ascending
+/// vertex order while preserving reverse-topological SCC IDs.
+///
+/// ## Params
+/// - [scc]: Output of `ds.scc.tarjan_scc`.
+///
+/// ## Returns
+/// Flat CSR `SccPartition`.
+group_scc_components(scc: SccResult) -> SccPartition {
+  n = scc.component_of.len;
+  k = scc.components.len;
+  // Pass 1: count vertices belonging to each SCC ID.
+  counts = loop u {
+    initial .cnt = fill_ints(k, 0);
+    while u < n;
+    cid = get_int(scc.component_of, u, -1);
+    if cid >= 0 && cid < k {
+      cnt' = set_int(cnt, cid, get_int(cnt, cid, 0) + 1);
+    };
+  }.cnt;
+  // Pass 2: prefix-sum CSR offsets for each SCC.
+  offsets = loop cid {
+    initial acc = 0;
+    initial .offs = [0];
+    while cid < k;
+    nxt = acc + get_int(counts, cid, 0);
+    offs' = offs.push(nxt);
+    acc' = nxt;
+  }.offs;
+  // Pass 3: scatter vertices in ascending `u` order into each SCC slice.
+  members = loop u {
+    initial cursor = offsets;
+    initial .mem = fill_ints(get_int(offsets, k, 0), 0);
+    while u < n;
+    cid = get_int(scc.component_of, u, -1);
+    if cid >= 0 && cid < k {
+      pos = get_int(cursor, cid, 0);
+      mem' = set_int(mem, pos, u);
+      cursor' = set_int(cursor, cid, pos + 1);
+    };
+  }.mem;
+  SccPartition(offsets:, members:, comp_count: k)
+}

@@ -1,0 +1,280 @@
+//! Iterative extracted-DAG acyclicity verification and canonical `ENode` tie-breaking.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/extract/model.rs.
+//!
+//! Companion module to `opt.egraph.extract.model` mirroring `verify_extracted_dag_acyclic` and
+//! `cmp_enode_canonical` from `crates/zed-opt/src/egraph/extract/model.rs` in pure `SyntaxMode::DotAssign`
+//! Zed (`O(V + E)` iterative 3-color DFS with zero recursion).
+//!
+//! Invariants: a DAG passes only when it is non-empty, every child index is in bounds, the root is valid, and
+//! the 3-color DFS finds no back edge; `cmp_enode_canonical` is a total order that uses the Rust variant
+//! ranks, not hash values. Complexity: $O(V + E)$ for verification; $O(\text{arity})$ per comparison.
+
+import opt.egraph.extract.model.{ExtractError, ex_err_cyclic_dag, ex_err_is_ok, ex_err_ok};
+
+import opt.egraph.extract.model_dag.{ExtractedDag, ExtractedNode, extracted_node_empty};
+
+import ds.id.{fill_ints, ints_eq, set_int};
+
+import num.error.{ord_to_int};
+
+import num.rat.{rat_cmp, rat_eq};
+
+import opt.egraph.node.{ENode};
+
+import opt.egraph.node_ops.{ints_cmp};
+
+import zir.arr.{get_int};
+
+/// Compares two integers, returning `-1`, `0`, or `1`.
+///
+/// ## Params
+/// - [a]: left integer.
+/// - [b]: right integer.
+///
+/// ## Returns
+/// `-1` when `a < b`, `0` when `a == b`, `1` when `a > b`.
+local cmp_int(a: int, b: int) -> int = if a < b then -1 else if a > b then 1 else 0;
+
+// --- Structural Equality on `ExtractedNode` ---
+
+/// Tests exact structural equality between two `ExtractedNode`s in $O(\text{arity})$ time.
+///
+/// ## Params
+/// - [a]: first `ExtractedNode`.
+/// - [b]: second `ExtractedNode`.
+///
+/// ## Returns
+/// `true` iff tags, operator discriminants, literal payloads, and children all match.
+extracted_node_eq(a: ExtractedNode, b: ExtractedNode) -> bool {
+  if a.tag != b.tag { false } else if a.tag == 1 || a.tag == 3 || a.tag == 4 {
+    a.i_val == b.i_val
+  } else if a.tag == 2 { rat_eq(a.r_val, b.r_val) } else if a.tag == 5 { a.b_val == b.b_val } else if a.tag
+    == 6 { a.op == b.op } else if a.tag == 10 { ints_eq(a.children, b.children) } else {
+    a.op == b.op && ints_eq(a.children, b.children)
+  }
+}
+
+/// Returns `true` iff every node in [dag] strictly precedes its parents (`c < i`) and `root` is valid.
+///
+/// ## Params
+/// - [dag]: candidate `ExtractedDag`.
+///
+/// ## Returns
+/// `true` when non-empty, aligned with `source_classes`, and strictly post-ordered.
+extracted_dag_is_postorder(dag: ExtractedDag) -> bool {
+  n = dag.nodes.len;
+  if n == 0 || dag.root < 0 || dag.root >= n || dag.source_classes.len != n { false } else {
+    // Check that every child index of node `i` satisfies `0 <= c < i`.
+    loop i {
+      initial .ok = true;
+      while i < n && ok;
+      nd = dag.nodes[i] else #outOfBounds -> extracted_node_empty();
+      ok' = loop j {
+        initial .child_ok = true;
+        while j < nd.children.len && child_ok;
+        c = get_int(nd.children, j, -1);
+        if c < 0 || c >= i {
+          child_ok' = false;
+        };
+      }.child_ok;
+    }.ok
+  }
+}
+
+// --- Iterative `O(V + E)` 3-Color Acyclicity Verification ---
+
+/// One explicit DFS frame pairing a node index with an enter/exit marker.
+///
+/// ## Fields
+/// - [idx]: `ExtractedId` index in `dag.nodes`.
+/// - [exiting]: `false` on entry, `true` when closing the node after its children finish.
+struct DfsFrame { idx: int, exiting: bool }
+
+/// Returns a sentinel [DfsFrame] for typed array-indexing fallbacks.
+local dfs_frame_empty() -> DfsFrame = DfsFrame(idx: 0, exiting: false);
+
+/// Pushes or overwrites slot [top] of reusable stack buffer [buf] without `RC=2` fallback.
+///
+/// ## Params
+/// - [buf]: uniquely owned [DfsFrame] stack backing array.
+/// - [top]: active stack height where [fr] is written.
+/// - [fr]: frame to push.
+///
+/// ## Returns
+/// Updated stack buffer.
+local dfs_push(buf: [DfsFrame], top: int, fr: DfsFrame) -> [DfsFrame] {
+  if top < buf.len { buf.set(top, fr) else #outOfBounds -> [] } else { buf.push(fr) }
+}
+
+/// Validates that every child handle across all nodes in [dag] falls inside `0..dag.nodes.len`.
+///
+/// ## Params
+/// - [dag]: candidate `ExtractedDag`.
+///
+/// ## Returns
+/// `ex_err_ok()` if every child index is in bounds, else `CyclicExtractedDag` at the offending node.
+local verify_children_in_bounds(dag: ExtractedDag) -> ExtractError {
+  n = dag.nodes.len;
+  loop i {
+    initial .err = ex_err_ok();
+    while i < n && ex_err_is_ok(err);
+    nd = dag.nodes[i] else #outOfBounds -> extracted_node_empty();
+    bad = loop j {
+      initial .found = false;
+      while j < nd.children.len && !found;
+      c = get_int(nd.children, j, -1);
+      if c < 0 || c >= n {
+        found' = true;
+      };
+    }.found;
+    if bad {
+      err' = ex_err_cyclic_dag(i);
+    };
+  }.err
+}
+
+/// Runs iterative 3-color DFS from unvisited node [start] using shared [color] table (`0/1/2`).
+///
+/// ## Params
+/// - [dag]: validated bounds-safe `ExtractedDag`.
+/// - [start]: starting node index (`color[start] == 0`).
+/// - [color]: color array (`0=unvisited`, `1=on-path`, `2=done`, consumed uniquely).
+///
+/// ## Returns
+/// Tuple `(updated_color, err)` with `CyclicExtractedDag(c)` on any back-edge.
+local dfs_check_component(dag: ExtractedDag, start: int, color: [int]) -> ([int], ExtractError) {
+  init_fr = DfsFrame(idx: start, exiting: false);
+  res = loop {
+    initial sbuf: [DfsFrame] = [init_fr];
+    initial stop = 1;
+    initial .col = color;
+    initial .err = ex_err_ok();
+    while stop > 0 && ex_err_is_ok(err);
+    fr = sbuf[stop - 1] else #outOfBounds -> dfs_frame_empty();
+    t0 = stop - 1;
+    if fr.exiting {
+      col' = set_int(col, fr.idx, 2);
+      stop' = t0;
+    } else if get_int(col, fr.idx, 0) == 2 {
+      stop' = t0;
+    } else {
+      // Mark node on active stack (`1`) and push exit marker before reverse-ordered children.
+      col' = set_int(col, fr.idx, 1);
+      sb1 = dfs_push(sbuf, t0, DfsFrame(idx: fr.idx, exiting: true));
+      t1 = t0 + 1;
+      nd = dag.nodes[fr.idx] else #outOfBounds -> extracted_node_empty();
+      nc = nd.children.len;
+      // Push children in reverse order to visit left-to-right matching Rust's `.iter().rev()`.
+      scan = loop j {
+        initial .sb = sb1;
+        initial .st = t1;
+        initial .cerr = ex_err_ok();
+        while j < nc && ex_err_is_ok(cerr);
+        c_idx = get_int(nd.children, nc - 1 - j, 0);
+        c_col = get_int(col, c_idx, 0);
+        if c_col == 1 {
+          cerr' = ex_err_cyclic_dag(c_idx);
+        } else if c_col == 0 {
+          sb' = dfs_push(sb, st, DfsFrame(idx: c_idx, exiting: false));
+          st' = st + 1;
+        };
+      };
+      sbuf' = scan.sb;
+      stop' = scan.st;
+      err' = scan.cerr;
+    };
+  };
+  (res.col, res.err)
+}
+
+/// Verifies strictly iteratively in $O(V + E)$ time that [dag] is non-empty, well-formed, bounds-safe, and
+/// free of any directed cycle.
+///
+/// ## Params
+/// - [dag]: candidate `ExtractedDag`.
+///
+/// ## Returns
+/// `ex_err_ok()` when acyclic and well-formed, else `CyclicExtractedDag`.
+verify_extracted_dag_acyclic(dag: ExtractedDag) -> ExtractError {
+  n = dag.nodes.len;
+  if n == 0 || dag.root < 0 || dag.root >= n || dag.source_classes.len != n {
+    ex_err_cyclic_dag(dag.root)
+  } else {
+    berr = verify_children_in_bounds(dag);
+    if !ex_err_is_ok(berr) { berr } else {
+      // Run iterative 3-color DFS across every connected component.
+      loop start {
+        initial color = fill_ints(n, 0);
+        initial .err = ex_err_ok();
+        while start < n && ex_err_is_ok(err);
+        if get_int(color, start, 0) == 0 {
+          (col2, derr) = dfs_check_component(dag, start, color);
+          color' = col2;
+          err' = derr;
+        };
+      }.err
+    }
+  }
+}
+
+// --- Canonical Hash-Independent Tie-Breaking (`cmp_enode_canonical`) ---
+
+/// Maps an `ENode.tag` (`1..=11`) to Rust's canonical tie-breaking rank (`0..=10`).
+///
+/// Matches `crates/zed-opt/src/egraph/extract/model.rs`:
+/// `ConstBool(0) < ConstInt(1) < ConstRat(2) < ConstF32(3) < ConstF64(4) < Var(5)`, then
+/// `Var(5) < Unary(6) < Binary(7) < CtSelect(8) < AcMulti(9) < Op(10)`.
+///
+/// ## Params
+/// - [tag]: `ENode.tag` (`1..=11`).
+///
+/// ## Returns
+/// Canonical sort rank (`0..=10`).
+local canonical_rank(tag: int) -> int = match tag {
+  5 -> 0,
+  1 -> 1,
+  2 -> 2,
+  4 -> 3,
+  3 -> 4,
+  6 -> 5,
+  7 -> 6,
+  8 -> 7,
+  10 -> 8,
+  9 -> 9,
+  _ -> 10,
+};
+
+/// Deterministic, hash-independent total ordering (`-1`, `0`, `1`) over canonical `ENode`s for extraction
+/// tie-breaking `(op_tag, arity, payload, child_classes)`.
+///
+/// Matches `cmp_enode_canonical` in `crates/zed-opt/src/egraph/extract/model.rs` exactly, including
+/// `to_bits()` float comparison and `(op, arity, children)` order for `AcMulti`/`Op`.
+///
+/// ## Params
+/// - [a]: left canonical `ENode`.
+/// - [b]: right canonical `ENode`.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+cmp_enode_canonical(a: ENode, b: ENode) -> int {
+  rc = cmp_int(canonical_rank(a.tag), canonical_rank(b.tag));
+  if rc != 0 { rc } else if a.tag == 5 {
+    cmp_int(if a.b_val then 1 else 0, if b.b_val then 1 else 0)
+  } else if a.tag == 1 || a.tag == 3 || a.tag == 4 {
+    // Compare exact integers and raw IEEE-754 bit patterns (`to_bits()`).
+    cmp_int(a.i_val, b.i_val)
+  } else if a.tag == 2 { ord_to_int(rat_cmp(a.r_val, b.r_val)) } else if a.tag == 6 {
+    cmp_int(a.op, b.op)
+  } else if a.tag == 7 || a.tag == 8 {
+    oc = cmp_int(a.op, b.op);
+    if oc != 0 then oc else ints_cmp(a.children, b.children)
+  } else if a.tag == 10 { ints_cmp(a.children, b.children) } else {
+    // `AcMulti` (9) and `Op` (11): compare `(op/tag, arity, children)`.
+    oc = cmp_int(a.op, b.op);
+    if oc != 0 { oc } else {
+      lc = cmp_int(a.children.len, b.children.len);
+      if lc != 0 then lc else ints_cmp(a.children, b.children)
+    }
+  }
+}

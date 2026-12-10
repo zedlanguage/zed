@@ -1,0 +1,221 @@
+//! Strictly iterative `O(V + E)` ZIR-to-`RpcGraph` bridge driver and forward secret propagation.
+//!
+//! Mirrors: crates/zed-opt/src/rpc_cut/zir_bridge.rs (`propagate_secret_taint` and
+//! `build_rpc_graph_from_zir`) in pure `SyntaxMode::DotAssign` Zed, pairing with
+//! `opt.rpc_cut.zir_bridge_types`, `opt.rpc_cut.zir_bridge_wire`, and `opt.rpc_cut.zir_bridge_ctrl`.
+//!
+//! ## Invariants
+//! - Rejects conflicting Client/Server pins fail-closed with `#directAuthorityConflict(vid)`.
+//! - Transitive forward secret propagation runs in $O(V + E)$ via CSR adjacency BFS.
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{StringInterner};
+
+import opt.rpc_cut.model.{
+  AuthorityPin,
+  RpcCutError,
+  RpcEdge,
+  RpcGraph,
+  empty_rpc_edge,
+  empty_rpc_node,
+  int_to_dec_str,
+  rpc_graph_add_node,
+  rpc_graph_new,
+};
+
+import opt.rpc_cut.zir_bridge_ctrl.{wire_node_dataflow};
+
+import opt.rpc_cut.zir_bridge_types.{zir_type_contains_state};
+
+import opt.rpc_cut.zir_bridge_wire.{BridgeCtx, rpc_set_node};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.keypath_ops.{keypath_show};
+
+/// Builds a forward CSR adjacency structure `(offsets, neighbors)` over directed edges of [graph].
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+///
+/// ## Returns
+/// Record with `.offsets` and `.neighbors` arrays.
+local build_fwd_csr(graph: RpcGraph) -> { offsets: [int], neighbors: [int] } {
+  n = graph.nodes.len;
+  deg = loop ei {
+    initial .d = fill_ints(n, 0);
+    while ei < graph.edges.len;
+    e = graph.edges[ei] else #outOfBounds -> empty_rpc_edge();
+    d' = set_int(d, e.src, get_int(d, e.src, 0) + 1);
+  }.d;
+  offs = loop i {
+    initial acc = 0;
+    initial .arr = [0];
+    while i < n;
+    nxt = acc + get_int(deg, i, 0);
+    arr' = arr.push(nxt);
+    acc' = nxt;
+  }.arr;
+  nbrs = loop ei {
+    initial cur = offs;
+    initial .arr = fill_ints(get_int(offs, n, 0), 0);
+    while ei < graph.edges.len;
+    e = graph.edges[ei] else #outOfBounds -> empty_rpc_edge();
+    pos = get_int(cur, e.src, 0);
+    arr' = set_int(arr, pos, e.dst);
+    cur' = set_int(cur, e.src, pos + 1);
+  }.arr;
+  .offsets = offs;
+  .neighbors = nbrs;
+}
+
+/// Strictly iterative $O(V + E)$ forward propagation of `#secret` taint across directed edges.
+///
+/// ## Params
+/// - [graph]: Populated `RpcGraph` prior to taint closure.
+///
+/// ## Returns
+/// `RpcGraph` with transitive secret taint propagated to all reachable downstream nodes and edges.
+local propagate_secret_taint(graph: RpcGraph) -> RpcGraph {
+  n = graph.nodes.len;
+  csr = build_fwd_csr(graph);
+  // Seed BFS queue with secret nodes and destinations of secret_payload edges.
+  q0 = loop i {
+    initial .q: [int] = [];
+    while i < n;
+    nd = graph.nodes[i] else #outOfBounds -> empty_rpc_node();
+    if nd.secret {
+      q' = q.push(i);
+    };
+  }.q;
+  seeded = loop ei {
+    initial .g = graph;
+    initial .q = q0;
+    while ei < g.edges.len;
+    e = g.edges[ei] else #outOfBounds -> empty_rpc_edge();
+    dst_nd = g.nodes[e.dst] else #outOfBounds -> empty_rpc_node();
+    if e.secret_payload && !dst_nd.secret {
+      g' = rpc_set_node(g, e.dst, dst_nd with { secret = true });
+      q' = q.push(e.dst);
+    };
+  };
+  // BFS closure along forward edges.
+  closed_g = loop {
+    initial .g = seeded.g;
+    initial q = seeded.q;
+    initial qhead = 0;
+    while qhead < q.len;
+    u = get_int(q, qhead, 0);
+    start = get_int(csr.offsets, u, 0);
+    end = get_int(csr.offsets, u + 1, 0);
+    step = loop {
+      initial p = start;
+      initial .cg = g;
+      initial .cq = q;
+      while p < end;
+      v = get_int(csr.neighbors, p, 0);
+      vnd = cg.nodes[v] else #outOfBounds -> empty_rpc_node();
+      if !vnd.secret {
+        cg' = rpc_set_node(cg, v, vnd with { secret = true });
+        cq' = cq.push(v);
+      };
+      p' = p + 1;
+    };
+    g' = step.cg;
+    q' = step.cq;
+    qhead' = qhead + 1;
+  }.g;
+  // Mark every edge whose source node is secret as secret_payload = true.
+  edges2 = loop ei {
+    initial .es: [RpcEdge] = [];
+    while ei < closed_g.edges.len;
+    e = closed_g.edges[ei] else #outOfBounds -> empty_rpc_edge();
+    src_nd = closed_g.nodes[e.src] else #outOfBounds -> empty_rpc_node();
+    es' = es.push(if src_nd.secret then e with { secret_payload = true } else e);
+  }.es;
+  closed_g with { edges = edges2 }
+}
+
+/// Builds an `RpcGraph` directly from [module] plus Client/Server pins and `#secret` markers in $O(V + E)$.
+///
+/// Mirrors `crates/zed-opt/src/rpc_cut/zir_bridge.rs::build_rpc_graph_from_zir` directly, indexing
+/// `module.keypaths`, `module.par_fork_plans`, and `module.dag_schedules` natively.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [client_pins]: Set of `ValueId`s pinned to `#clientOnly`.
+/// - [server_pins]: Set of `ValueId`s pinned to `#serverOnly`.
+/// - [secret_values]: Set of initially `#secret` `ValueId`s.
+///
+/// ## Returns
+/// Populated `RpcGraph` or `#directAuthorityConflict(vid)`.
+build_rpc_graph_from_zir(
+  module: ZirModule,
+  interner: StringInterner,
+  client_pins: Map(int, bool),
+  server_pins: Map(int, bool),
+  secret_values: Map(int, bool),
+) -> RpcGraph | RpcCutError {
+  val_count = module.values.len;
+  kp_by_val = loop i {
+    initial .mp: Map(int, Utf8String) = Map();
+    while i < module.keypaths.len;
+    mp' = match module.keypaths[i] {
+      #outOfBounds -> mp,
+      kp -> mp.set(kp.value, keypath_show(kp.keypath, interner)),
+    };
+  }.mp;
+  // Create one RpcNode per ZIR ValueId, rejecting conflicting Client/Server pins fail-closed.
+  nodes_res = loop raw {
+    initial .g = rpc_graph_new();
+    initial .conflict = -1;
+    while raw < val_count && conflict < 0;
+    is_cli = client_pins.contains(raw);
+    is_srv = server_pins.contains(raw);
+    if is_cli && is_srv {
+      conflict' = raw;
+    } else {
+      auth: AuthorityPin = if is_cli { #clientOnly } else if is_srv { #serverOnly } else { #flexible };
+      cap_bearing = match zir_edge_fact(module, raw) {
+        #none -> false,
+        #some(f) -> zir_type_contains_state(f.ty),
+      };
+      added = rpc_graph_add_node(
+        g,
+        "v" ++ int_to_dec_str(raw),
+        auth,
+        secret_values.contains(raw),
+        cap_bearing,
+      );
+      g' = added.graph;
+    };
+  };
+  if nodes_res.conflict >= 0 { #directAuthorityConflict(nodes_res.conflict) } else {
+    crypto_par_forks = loop i {
+      initial .mp: Map(int, bool) = Map();
+      while i < module.par_fork_plans.len;
+      mp' = match module.par_fork_plans[i] {
+        #outOfBounds -> mp,
+        p -> if p.cryptosafe then mp.set(p.node, true) else mp,
+      };
+    }.mp;
+    ctx = BridgeCtx(module:, kp_by_val:, secret_values:, crypto_par_forks:);
+    wired = loop nid {
+      initial .g = nodes_res.g;
+      while nid < module.nodes.len;
+      g' = match module.nodes[nid] {
+        #outOfBounds -> g,
+        nd -> {
+          ins: [int] = match zir_node_inputs(module, nid) { #none -> [], #some(xs) -> xs };
+          outs: [int] = match zir_node_outputs(module, nid) { #none -> [], #some(xs) -> xs };
+          wire_node_dataflow(g, ctx, nid, nd, ins, outs)
+        },
+      };
+    }.g;
+    propagate_secret_taint(wired)
+  }
+}

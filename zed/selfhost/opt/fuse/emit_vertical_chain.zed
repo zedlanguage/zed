@@ -1,0 +1,468 @@
+//! Vertical producer-chain walker and stage-property verifier backing `emit_vertical`.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/emit_vertical.rs (`ProducerChain`, `is_claimed`, `mark_claimed`,
+//! `loop_len_and_guard_exclusive`, `collect_producer_chain`, `try_step_high_producer`,
+//! `verify_stage_properties`) so `emit_vertical_high.zed` and `emit_vertical.zed` stay strictly acyclic and
+//! well under 500 LOC.
+//!
+//! ## Invariants
+//! - [collect_producer_chain] runs in $O(\text{chain\_len})$ with an explicit visited set to guarantee
+//!   termination on any malformed cycle.
+//! - [verify_stage_properties] rejects any chain where an index-reading stage follows a non-index-preserving
+//!   stage or an unguarded loop follows a potentially shrinking stage.
+
+import ds.id.{set_bool};
+
+import opt.fuse.analyze_types.{
+  CountedLoop,
+  ModuleFuseView,
+  empty_counted_loop,
+  empty_high_node,
+  view_high_idx_for_val,
+  view_loop_idx_for_val,
+};
+
+import opt.fuse.emit_stages_types.{ProducerStage};
+
+import opt.fuse.guards.{
+  LayoutFlags,
+  layout_flags_merge,
+  layout_flags_none,
+  reindex_is_strictly_order_preserving,
+  remap_layout_flags,
+  value_exclusively_consumed,
+};
+
+import opt.laws.index.{ModuleIndex};
+
+import opt.laws.index_batch.{RewriteBatch, batch_is_dead};
+
+import zir.arr.{get_bool};
+
+import zir.ir.{ZirModule};
+
+/// Maximal chain of exclusively consumed same-region fusible producers (`ProducerChain`).
+///
+/// ## Fields
+/// - [root_src]: Upstream collection `ValueId` feeding the first stage.
+/// - [stages]: Ordered `ProducerStage` pipeline from source toward consumer.
+/// - [producer_nodes]: Deforested producer `NodeId`s along the chain.
+/// - [layout]: Combined `LayoutFlags` across all `HighReindex` stages.
+/// - [index_preserving]: `true` when ordinal indices `0..len-1` are preserved end-to-end.
+/// - [key_valid]: `true` when logical collection keys remain valid at the chain's tail.
+/// - [order_preserving]: `true` when element order is strictly preserved end-to-end.
+/// - [may_shrink_to_empty]: `true` when filtering or flat-mapping can shrink non-empty input to empty.
+struct ProducerChain {
+  root_src: int,
+  stages: [ProducerStage],
+  producer_nodes: [int],
+  layout: LayoutFlags,
+  index_preserving: bool,
+  key_valid: bool,
+  order_preserving: bool,
+  may_shrink_to_empty: bool,
+}
+
+/// Optional output returned by [collect_producer_chain].
+///
+/// ## Fields
+/// - [ok]: `true` when a non-empty valid producer chain was found.
+/// - [chain]: Populated [ProducerChain] when [ok] is `true`.
+struct ProducerChainOut { ok: bool, chain: ProducerChain }
+
+/// Result of [verify_stage_properties].
+///
+/// ## Fields
+/// - [ok]: `true` when every stage satisfies index, key, and empty-guard invariants.
+/// - [index_preserving]: End-to-end ordinal index preservation flag.
+/// - [key_valid]: End-to-end logical key validity flag.
+/// - [may_shrink_to_empty]: End-to-end shrinking possibility flag.
+local struct StagePropsOut { ok: bool, index_preserving: bool, key_valid: bool, may_shrink_to_empty: bool }
+
+/// Result of [try_step_high_producer].
+///
+/// ## Fields
+/// - [ok]: `true` when a fusible `HighReindex` or `HighDiscard` producer was stepped across.
+/// - [next_src]: Upstream source `ValueId` when [ok] is `true`.
+/// - [layout]: Updated `LayoutFlags`.
+/// - [order_preserving]: Updated order-preservation flag.
+/// - [producer_nodes]: Extended producer `NodeId` list.
+/// - [rev_stages]: Extended reverse-ordered `ProducerStage` list.
+local struct HighStepOut {
+  ok: bool,
+  next_src: int,
+  layout: LayoutFlags,
+  order_preserving: bool,
+  producer_nodes: [int],
+  rev_stages: [ProducerStage],
+}
+
+/// Returns an empty sentinel [ProducerChain].
+///
+/// ## Returns
+/// Default sentinel [ProducerChain].
+empty_producer_chain() -> ProducerChain = ProducerChain(
+  root_src: -1,
+  stages: [],
+  producer_nodes: [],
+  layout: layout_flags_none(),
+  index_preserving: false,
+  key_valid: false,
+  order_preserving: false,
+  may_shrink_to_empty: false,
+);
+
+/// Returns `true` iff node [nid] has already been claimed by an earlier fusion in this sweep.
+///
+/// ## Params
+/// - [claimed]: Per-node claimed bitset.
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// `true` when already claimed.
+is_claimed(claimed: [bool], nid: int) -> bool = get_bool(claimed, nid, false);
+
+/// Marks node [nid] as claimed in [claimed].
+///
+/// ## Params
+/// - [claimed]: Per-node claimed bitset.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Updated claimed bitset.
+mark_claimed(claimed: [bool], nid: int) -> [bool] = if nid >= 0 && nid < claimed.len then set_bool(
+  claimed,
+  nid,
+  true,
+) else claimed;
+
+/// Returns `true` iff `cl.len_val` (and `cl.guard_val`, if guarded) has no live uses outside `cl`.
+///
+/// Ensures deforesting `cl.src` cannot leave a dangling `ArrayLen(mid)` or `RangeLen(mid)` alive.
+///
+/// ## Params
+/// - [idx]: Structural `ModuleIndex`.
+/// - [cl]: Candidate `CountedLoop`.
+///
+/// ## Returns
+/// `true` when `len_val` and optional `guard_val` are exclusively consumed by [cl].
+loop_len_and_guard_exclusive(idx: ModuleIndex, cl: CountedLoop) -> bool {
+  expected_len_uses = if cl.is_guarded then 2 else 1;
+  len_ok = value_exclusively_consumed(idx, cl.len_val, expected_len_uses);
+  guard_ok = cl.guard_val < 0 || value_exclusively_consumed(idx, cl.guard_val, 1);
+  len_ok && guard_ok
+}
+
+/// Checks whether [cur_val] is produced by a same-region unclaimed `HighReindex` or `HighDiscard`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [rid]: Target `RegionId`.
+/// - [cur_val]: Candidate producer output `ValueId`.
+/// - [claimed]: Per-node claimed bitset.
+/// - [batch]: Active `RewriteBatch`.
+/// - [layout]: Running `LayoutFlags`.
+/// - [order_preserving]: Running order-preservation flag.
+/// - [producer_nodes]: Accumulated producer `NodeId`s.
+/// - [rev_stages]: Accumulated reverse-ordered `ProducerStage`s.
+///
+/// ## Returns
+/// [HighStepOut] with `ok = true` and the upstream source when a High-ZIR producer matched.
+local try_step_high_producer(
+  m: ZirModule,
+  view: ModuleFuseView,
+  rid: int,
+  cur_val: int,
+  claimed: [bool],
+  batch: RewriteBatch,
+  layout: LayoutFlags,
+  order_preserving: bool,
+  producer_nodes: [int],
+  rev_stages: [ProducerStage],
+) -> HighStepOut {
+  miss = HighStepOut(ok: false, next_src: -1, layout:, order_preserving:, producer_nodes:, rev_stages:);
+  hi = view_high_idx_for_val(view, cur_val);
+  if hi < 0 { miss } else {
+    ph = view.high_nodes[hi] else #outOfBounds -> empty_high_node();
+    if ph.region != rid || batch_is_dead(batch, ph.node) || is_claimed(claimed, ph.node) { miss } else {
+      is_arr_out = match ph.out_fact.ty { #array(_) -> true, _ -> false };
+      match ph.op {
+        #highReindex(src, key_fn, val_fn, info) -> {
+          flags = remap_layout_flags(info);
+          next_layout = layout_flags_merge(layout, flags);
+          next_order = order_preserving && reindex_is_strictly_order_preserving(m, src, info);
+          st: ProducerStage = #stageHighReindex(
+            key_fn,
+            val_fn,
+            info,
+            flags.linear_stride_eligible,
+            is_arr_out,
+          );
+          HighStepOut(
+            ok: true,
+            next_src: src,
+            layout: next_layout,
+            order_preserving: next_order,
+            producer_nodes: producer_nodes.push(ph.node),
+            rev_stages: rev_stages.push(st),
+          )
+        },
+        #highDiscard(src, pred_fn, pred_arity) -> {
+          st: ProducerStage = #stageHighDiscard(pred_fn, pred_arity, is_arr_out);
+          HighStepOut(
+            ok: true,
+            next_src: src,
+            layout:,
+            order_preserving:,
+            producer_nodes: producer_nodes.push(ph.node),
+            rev_stages: rev_stages.push(st),
+          )
+        },
+        _ -> miss,
+      }
+    }
+  }
+}
+
+/// Validates index-preservation, key-validity, and shrinking-safety invariants across [stages].
+///
+/// ## Params
+/// - [stages]: Forward-ordered `ProducerStage` list (source to consumer).
+///
+/// ## Returns
+/// [StagePropsOut] with `ok = true` and final flags when valid.
+local verify_stage_properties(stages: [ProducerStage]) -> StagePropsOut {
+  def_st: ProducerStage = #stageHighDiscard(-1, 1, false);
+  res = loop i {
+    initial .ok = true;
+    initial .idx_pres = true;
+    initial .k_valid = true;
+    initial .shrink = false;
+    while i < stages.len && ok;
+    st = stages[i] else #outOfBounds -> def_st;
+    step = match st {
+      #stageThetaApp(pl) -> if !idx_pres && pl.uses_idx_in_body || !pl.is_guarded && shrink {
+        StagePropsOut(ok: false, index_preserving: idx_pres, key_valid: k_valid, may_shrink_to_empty: shrink)
+      } else {
+        is_map = match pl.role {
+          #roleAppender(shape, _) -> match shape { #mapShape(_, _) -> true, _ -> false },
+          _ -> false,
+        };
+        if is_map {
+          StagePropsOut(
+            ok: true,
+            index_preserving: idx_pres,
+            key_valid: idx_pres,
+            may_shrink_to_empty: shrink,
+          )
+        } else {
+          StagePropsOut(ok: true, index_preserving: false, key_valid: false, may_shrink_to_empty: true)
+        }
+      },
+      #stageHighDiscard(_, pred_arity, is_array_out) -> if pred_arity == 2 && !k_valid {
+        StagePropsOut(ok: false, index_preserving: idx_pres, key_valid: k_valid, may_shrink_to_empty: shrink)
+      } else {
+        StagePropsOut(
+          ok: true,
+          index_preserving: false,
+          key_valid: if is_array_out then false else k_valid,
+          may_shrink_to_empty: true,
+        )
+      },
+      #stageHighReindex(_, _, info, _, is_array_out) -> if !k_valid {
+        StagePropsOut(ok: false, index_preserving: idx_pres, key_valid: k_valid, may_shrink_to_empty: shrink)
+      } else {
+        is_ident = match info.cert {
+          #some(c) -> match c.detail { #identity -> true, _ -> false },
+          #none -> false,
+        };
+        if !is_ident {
+          StagePropsOut(
+            ok: true,
+            index_preserving: false,
+            key_valid: if is_array_out then false else k_valid,
+            may_shrink_to_empty: shrink,
+          )
+        } else {
+          StagePropsOut(ok: true, index_preserving: idx_pres, key_valid: k_valid, may_shrink_to_empty: shrink)
+        }
+      },
+    };
+    ok' = step.ok;
+    idx_pres' = step.index_preserving;
+    k_valid' = step.key_valid;
+    shrink' = step.may_shrink_to_empty;
+  };
+  StagePropsOut(
+    ok: res.ok,
+    index_preserving: res.idx_pres,
+    key_valid: res.k_valid,
+    may_shrink_to_empty: res.shrink,
+  )
+}
+
+/// Checks whether [cur_val] is produced by a same-region unclaimed `#appender` `CountedLoop`.
+///
+/// ## Params
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [rid]: Target `RegionId`.
+/// - [cur_val]: Candidate output `ValueId`.
+/// - [claimed]: Per-node claimed bitset.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Matching loop index in `view.loops`, or `-1` if ineligible.
+local match_theta_appender_producer(
+  view: ModuleFuseView,
+  rid: int,
+  cur_val: int,
+  claimed: [bool],
+  batch: RewriteBatch,
+) -> int {
+  li = view_loop_idx_for_val(view, cur_val);
+  if li < 0 { -1 } else {
+    pl = view.loops[li] else #outOfBounds -> empty_counted_loop();
+    is_app = match pl.role { #roleAppender(_, _) -> true, _ -> false };
+    if pl.region == rid
+      && is_app
+      && pl.out_vals.len == 1
+      && !batch_is_dead(batch, pl.outer_node)
+      && !is_claimed(claimed, pl.outer_node) { li } else { -1 }
+  }
+}
+
+/// Reverses the walked stages into source-to-consumer order and checks the chain properties.
+///
+/// This is the tail of Rust `collect_producer_chain`: an empty walk or a failed `verify_stage_properties`
+/// yields `ok = false`.
+///
+/// ## Params
+/// - [rev_stages]: Walked `ProducerStage`s, nearest-to-consumer first.
+/// - [producer_nodes]: Producer `NodeId`s in walk order.
+/// - [layout]: Accumulated `LayoutFlags`.
+/// - [root_src]: Source `ValueId` where the walk stopped.
+/// - [order_preserving]: `true` iff every walked stage preserves element order.
+///
+/// ## Returns
+/// [ProducerChainOut] with `ok = true` when the chain is non-empty and valid.
+local finish_producer_chain(
+  rev_stages: [ProducerStage],
+  producer_nodes: [int],
+  layout: LayoutFlags,
+  root_src: int,
+  order_preserving: bool,
+) -> ProducerChainOut {
+  if rev_stages.len == 0 { ProducerChainOut(ok: false, chain: empty_producer_chain()) } else {
+    def_st: ProducerStage = #stageHighDiscard(-1, 1, false);
+    stages = loop i {
+      initial .fwd: [ProducerStage] = [];
+      while i < rev_stages.len;
+      rev_i = rev_stages.len - 1 - i;
+      fwd' = fwd.push(rev_stages[rev_i] else #outOfBounds -> def_st);
+    }.fwd;
+    props = verify_stage_properties(stages);
+    if !props.ok { ProducerChainOut(ok: false, chain: empty_producer_chain()) } else {
+      ProducerChainOut(
+        ok: true,
+        chain: ProducerChain(
+          root_src:,
+          stages:,
+          producer_nodes:,
+          layout:,
+          index_preserving: props.index_preserving,
+          key_valid: props.key_valid,
+          order_preserving:,
+          may_shrink_to_empty: props.may_shrink_to_empty,
+        ),
+      )
+    }
+  }
+}
+
+/// Walks backwards from [start_src] collecting a maximal chain of exclusively consumed, same-region,
+/// unclaimed fusible producers in $O(\text{chain\_len})$.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [start_src]: Consumer's upstream source `ValueId`.
+/// - [start_internal_uses]: Consumer's expected exclusive use count on [start_src].
+/// - [claimed]: Per-node claimed bitset.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// [ProducerChainOut] with `ok = true` when a valid non-empty chain was assembled.
+collect_producer_chain(
+  m: ZirModule,
+  idx: ModuleIndex,
+  view: ModuleFuseView,
+  rid: int,
+  start_src: int,
+  start_internal_uses: int,
+  claimed: [bool],
+  batch: RewriteBatch,
+) -> ProducerChainOut {
+  empty_seen: Map(int, bool) = Map();
+  walk = loop {
+    initial .rev_stages: [ProducerStage] = [];
+    initial .producer_nodes: [int] = [];
+    initial .layout = layout_flags_none();
+    initial .order_preserving = true;
+    initial .cur_val = start_src;
+    initial .cur_uses = start_internal_uses;
+    initial seen = empty_seen;
+    initial done = false;
+    while !done;
+    already = seen.contains(cur_val);
+    if already || !value_exclusively_consumed(idx, cur_val, cur_uses) {
+      done' = true;
+    } else {
+      seen' = seen.set(cur_val, true);
+      li = match_theta_appender_producer(view, rid, cur_val, claimed, batch);
+      if li >= 0 {
+        pl = view.loops[li] else #outOfBounds -> empty_counted_loop();
+        producer_nodes' = producer_nodes.push(pl.outer_node);
+        rev_stages' = rev_stages.push(#stageThetaApp(pl));
+        cur_val' = pl.src;
+        if !loop_len_and_guard_exclusive(idx, pl) {
+          done' = true;
+        } else {
+          cur_uses' = pl.src_internal_uses;
+        };
+      } else {
+        hs = try_step_high_producer(
+          m,
+          view,
+          rid,
+          cur_val,
+          claimed,
+          batch,
+          layout,
+          order_preserving,
+          producer_nodes,
+          rev_stages,
+        );
+        if hs.ok {
+          layout' = hs.layout;
+          order_preserving' = hs.order_preserving;
+          producer_nodes' = hs.producer_nodes;
+          rev_stages' = hs.rev_stages;
+          cur_val' = hs.next_src;
+          cur_uses' = 1;
+        } else {
+          done' = true;
+        };
+      };
+    };
+  };
+  finish_producer_chain(
+    walk.rev_stages,
+    walk.producer_nodes,
+    walk.layout,
+    walk.cur_val,
+    walk.order_preserving,
+  )
+}

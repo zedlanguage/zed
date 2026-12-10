@@ -1,0 +1,262 @@
+//! Iterative DAG-to-`Poly` expansion (`expand`) and proof-carrying trace emission.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/poly_expand.rs (`§9.1` Rules 1, 3, 4) in pure `SyntaxMode::DotAssign`
+//! Zed, delegating linear-chain flattening and node evaluation to `poly_expand_eval`.
+//!
+//! Invariants: expansion refuses any expression that contains a float under `StrictIeee` laws
+//! (`FloatRealLawsRequired`), and marks a float expansion under `Reals` as `FloatRealLaws`; each DAG node is
+//! evaluated once and its polynomial memoized; the result polynomial is canonical. Complexity: $O(|V| + |E|)$
+//! worklist steps plus the polynomial arithmetic, which the budget bounds.
+
+import hash.digest.{digest_eq, digest_zero};
+
+import opt.symbolic.arena.{SymArena, sym_arena_digest, sym_arena_get};
+
+import opt.symbolic.arena_node.{sn_add, sn_div, sn_mul, sn_neg, sn_pow, sn_sub};
+
+import opt.symbolic.arena_ops.{sym_contains_float};
+
+import opt.symbolic.poly.{poly_to_sym_expr};
+
+import opt.symbolic.poly_expand_eval.{
+  ChainItem,
+  PolyMemo,
+  chain_item_empty,
+  collect_linear_chain,
+  combine_chain,
+  count_uses,
+  eval_leaf_poly,
+  eval_non_add_poly,
+  pmemo_get,
+  pmemo_insert,
+  pmemo_new,
+};
+
+import opt.symbolic.poly_ops.{Poly, PolyOutcome, poly_empty};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  SymRewriteStep,
+  SymRewriteTrace,
+  SymTransformResult,
+  WorkBudget,
+  laws_strict_ieee,
+  ref_float_real_laws_required,
+  ref_invalid_sym_id,
+  refusal_is_err,
+  refusal_ok,
+  rule_comm_ring_expand,
+  rule_float_real_law,
+  sem_exact,
+  sem_float_real_laws,
+  sym_transform_result_empty,
+};
+
+/// Result of calling [expand] on a symbolic DAG.
+///
+/// ## Fields
+/// - [arena]: updated `SymArena` containing emitted canonical polynomial nodes.
+/// - [poly]: canonical descending-grlex `Poly` (empty on refusal).
+/// - [result]: proof-carrying `SymTransformResult`.
+/// - [refusal]: `SymRefusal` (`refusal_ok()` on success).
+struct ExpandOutcome { arena: SymArena, poly: Poly, result: SymTransformResult, refusal: SymRefusal }
+
+/// Worklist frame for iterative DAG polynomial evaluation (`kind: 0=Enter, 1=CombineChain, 2=Finish`).
+///
+/// ## Fields
+/// - [kind]: frame discriminant (`0=Enter`, `1=CombineChain`, `2=Finish`).
+/// - [id]: target `SymId`.
+/// - [items]: collected `ChainItem`s when `kind == 1`.
+struct ExpandStep { kind: int, id: int, items: [ChainItem] }
+
+/// Returns a default [ExpandStep] for typed array-indexing fallbacks.
+local expand_step_empty() -> ExpandStep = ExpandStep(kind: 0, id: 0, items: []);
+
+/// Pushes [v] onto an $O(1)$ cursor-indexed [ExpandStep] stack `(work, wp)`.
+local estk_push(work: [ExpandStep], wp: int, v: ExpandStep) -> ([ExpandStep], int) {
+  if wp < work.len { (work.set(wp, v) else #outOfBounds -> [], wp + 1) } else { (work.push(v), wp + 1) }
+}
+
+/// Processes one `Enter` step of the iterative polynomial expansion worklist.
+local enter_poly_node(
+  arena: SymArena,
+  id: int,
+  uses: Map(int, int),
+  laws: int,
+  memo: PolyMemo,
+  work: [ExpandStep],
+  wp: int,
+) -> (PolyMemo, [ExpandStep], int, SymRefusal) {
+  if memo.idx.contains(id) { (memo, work, wp, refusal_ok()) } else {
+    match sym_arena_get(arena, id) {
+      #none -> (memo, work, wp, ref_invalid_sym_id(id)),
+      nd -> if nd.tag == sn_add() || nd.tag == sn_sub() {
+        items = collect_linear_chain(arena, id, uses);
+        (w1, p1) = estk_push(work, wp, ExpandStep(kind: 1, id:, items:));
+        pushed = loop {
+          initial k = items.len - 1;
+          initial .s = w1;
+          initial .p = p1;
+          while k >= 0;
+          it = items[k] else #outOfBounds -> chain_item_empty();
+          (s2, p2) = estk_push(s, p, ExpandStep(kind: 0, id: it.id, items: []));
+          s' = s2;
+          p' = p2;
+          k' = k - 1;
+        };
+        (memo, pushed.s, pushed.p, refusal_ok())
+      } else if nd.tag == sn_neg() {
+        (w1, p1) = estk_push(work, wp, ExpandStep(kind: 2, id:, items: []));
+        (w2, p2) = estk_push(w1, p1, ExpandStep(kind: 0, id: nd.lhs, items: []));
+        (memo, w2, p2, refusal_ok())
+      } else if nd.tag == sn_mul() || nd.tag == sn_div() || nd.tag == sn_pow() {
+        (w1, p1) = estk_push(work, wp, ExpandStep(kind: 2, id:, items: []));
+        (w2, p2) = estk_push(w1, p1, ExpandStep(kind: 0, id: nd.rhs, items: []));
+        (w3, p3) = estk_push(w2, p2, ExpandStep(kind: 0, id: nd.lhs, items: []));
+        (memo, w3, p3, refusal_ok())
+      } else {
+        leaf = eval_leaf_poly(arena, id, laws);
+        if refusal_is_err(leaf.refusal) { (memo, work, wp, leaf.refusal) } else {
+          (pmemo_insert(memo, id, leaf.poly), work, wp, refusal_ok())
+        }
+      },
+    }
+  }
+}
+
+/// Evaluates the full polynomial DAG rooted at [root] iteratively in $O(|V| + |E|)$ worklist steps.
+local eval_poly_dag(
+  arena: SymArena,
+  root: int,
+  uses: Map(int, int),
+  laws: int,
+  budget: WorkBudget,
+) -> PolyOutcome {
+  res = loop {
+    initial .memo = pmemo_new();
+    initial work = [ExpandStep(kind: 0, id: root, items: [])];
+    initial wp = 1;
+    initial .err = refusal_ok();
+    while wp > 0 && !refusal_is_err(err);
+    wp1 = wp - 1;
+    top = work[wp1] else #outOfBounds -> expand_step_empty();
+    if top.kind == 0 {
+      (m1, w2, p2, e1) = enter_poly_node(arena, top.id, uses, laws, memo, work, wp1);
+      memo' = m1;
+      work' = w2;
+      wp' = p2;
+      err' = e1;
+    } else if top.kind == 1 {
+      comb = combine_chain(arena, top.id, top.items, memo, budget);
+      if refusal_is_err(comb.refusal) {
+        err' = comb.refusal;
+        wp' = wp1;
+      } else {
+        memo' = pmemo_insert(memo, top.id, comb.poly);
+        wp' = wp1;
+      };
+    } else {
+      match sym_arena_get(arena, top.id) {
+        #none -> {
+          err' = ref_invalid_sym_id(top.id);
+          wp' = wp1;
+        },
+        nd -> {
+          ev = eval_non_add_poly(top.id, nd, memo, budget);
+          if refusal_is_err(ev.refusal) {
+            err' = ev.refusal;
+            wp' = wp1;
+          } else {
+            memo' = pmemo_insert(memo, top.id, ev.poly);
+            wp' = wp1;
+          };
+        },
+      };
+    };
+  };
+  if refusal_is_err(res.err) { PolyOutcome(poly: poly_empty(), refusal: res.err) } else {
+    match pmemo_get(res.memo, root) {
+      #none -> PolyOutcome(poly: poly_empty(), refusal: ref_invalid_sym_id(root)),
+      p -> PolyOutcome(poly: p, refusal: refusal_ok()),
+    }
+  }
+}
+
+/// Expands [root] into its canonical graded-lexicographic `Poly` and proof-carrying result.
+///
+/// Mirrors Rust `poly_expand::expand`: refuses IEEE floats under `AlgebraLaws::StrictIeee`, enforces
+/// `WorkBudget`, and records `FloatRealLaw` or `CommRingExpand` in the trace.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId` to expand.
+/// - [laws]: `AlgebraLaws` tag (`0=StrictIeee`, `1=Reals`).
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// [ExpandOutcome].
+expand(arena: SymArena, root: int, laws: int, budget: WorkBudget) -> ExpandOutcome {
+  match sym_arena_digest(arena, root) {
+    #none -> ExpandOutcome(
+      arena:,
+      poly: poly_empty(),
+      result: sym_transform_result_empty(),
+      refusal: ref_invalid_sym_id(root),
+    ),
+    init_d -> {
+      has_float = sym_contains_float(arena, root);
+      if has_float && laws == laws_strict_ieee() {
+        ExpandOutcome(
+          arena:,
+          poly: poly_empty(),
+          result: sym_transform_result_empty(),
+          refusal: ref_float_real_laws_required("expand"),
+        )
+      } else {
+        (uses, use_err) = count_uses(arena, root, budget);
+        if refusal_is_err(use_err) {
+          ExpandOutcome(arena:, poly: poly_empty(), result: sym_transform_result_empty(), refusal: use_err)
+        } else {
+          ev = eval_poly_dag(arena, root, uses, laws, budget);
+          if refusal_is_err(ev.refusal) {
+            ExpandOutcome(
+              arena:,
+              poly: poly_empty(),
+              result: sym_transform_result_empty(),
+              refusal: ev.refusal,
+            )
+          } else {
+            (a2, expr, emit_err) = poly_to_sym_expr(ev.poly, arena);
+            if refusal_is_err(emit_err) {
+              ExpandOutcome(
+                arena: a2,
+                poly: poly_empty(),
+                result: sym_transform_result_empty(),
+                refusal: emit_err,
+              )
+            } else {
+              final_d = sym_arena_digest(a2, expr) else #none -> digest_zero();
+              sem = if has_float then sem_float_real_laws() else sem_exact();
+              steps = if !digest_eq(final_d, init_d) || has_float {
+                rule = if has_float then rule_float_real_law() else rule_comm_ring_expand();
+                [SymRewriteStep(rule:, before: init_d, after: final_d, semantic_change: sem)]
+              } else { [] };
+              tr = SymRewriteTrace(
+                initial_digest: init_d,
+                final_digest: final_d,
+                semantic_change: sem,
+                steps:,
+              );
+              ExpandOutcome(
+                arena: a2,
+                poly: ev.poly,
+                result: SymTransformResult(expr:, trace: tr),
+                refusal: refusal_ok(),
+              )
+            }
+          }
+        }
+      }
+    },
+  }
+}

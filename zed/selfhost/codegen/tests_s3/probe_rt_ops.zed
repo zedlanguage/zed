@@ -1,0 +1,175 @@
+//! Pure-Zed differential probes for Shard 3 runtime helpers (`rt_*`) and `shard3_umbrella_smoke`.
+
+import codegen.rt_coll.{zed_jit_pvec_concat_owned, zed_jit_pvec_push_owned, zed_jit_pvec_set_owned};
+
+import codegen.rt_coll_map.{
+  fmt_byte_list_canonical,
+  fmt_interval_set_canonical,
+  zed_jit_pmap_contains,
+  zed_jit_pmap_get_owned,
+  zed_jit_pmap_make_owned,
+  zed_jit_pset_binary_owned,
+  zed_jit_pset_make_owned,
+};
+
+import codegen.rt_coll_seq.{
+  zed_jit_bytes_make_owned,
+  zed_jit_range_contains,
+  zed_jit_range_get,
+  zed_jit_range_make_owned,
+};
+
+import codegen.rt_discard.{zed_jit_discard_owned};
+
+import codegen.rt_join_nway.{zed_jit_join_nway_owned};
+
+import codegen.rt_join_ops.{zed_jit_join3_owned, zed_jit_join_diff_owned};
+
+import codegen.rt_join_scan.{ieee_max_f64_bits, ieee_min_f64_bits, prefix_scan_int_add_fast};
+
+import codegen.rt_join_seq.{zed_jit_seq_concat_owned, zed_jit_seq_make_owned};
+
+import codegen.rt_join_seq_ops.{alloc_clamped_int_seq, zed_jit_seq_chunk_by_owned, zed_jit_seq_sort_owned};
+
+import codegen.rt_join_seq_slice.{zed_jit_seq_slice_by_key_owned};
+
+import codegen.rt_join_summary.{zed_jit_seq_range_summary_owned};
+
+import codegen.rt_owned.{word_bool, word_to_int};
+
+import codegen.rt_remap.{zed_jit_map_image_owned, zed_jit_map_inverse_owned};
+
+import codegen.rt_restitute.{zed_jit_pvec_pop_restitute, zed_jit_pvec_set_restitute};
+
+import codegen.rt_shims.{zed_jit_array_new_owned, zed_jit_len, zed_jit_tuple_new_owned};
+
+import codegen.rt_str.{
+  zed_jit_str_byte_at,
+  zed_jit_str_from_bytes_owned,
+  zed_jit_str_from_codepoint_owned,
+  zed_jit_str_len,
+};
+
+import codegen.s3_core.abi.{AtomTable, atom_table_default};
+
+import codegen.shard3.{shard3_umbrella_smoke};
+
+import rt.heap.{heap_new};
+
+import rt.heap_coll.{RtInterval};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.word.{Word, word_as_bool, word_int};
+
+/// Runs string, bytes, tuple, array, `PVec`, and restitution checks, returning `(heap, sum)`.
+///
+/// ## Params
+/// - [at]: Default [AtomTable].
+///
+/// ## Returns
+/// Pair `(updated_heap, partial_checksum)`.
+local probe_rt_part_a(at: AtomTable) -> (RtHeap, int) {
+  h0 = heap_new();
+  p1 = zed_jit_str_from_codepoint_owned(h0, at, word_int(65));
+  (h1, s_a) = p1;
+  slen = match word_to_int(h1, zed_jit_str_len(h1, at, s_a)) { #some(n) -> n, #none -> -1 };
+  b0 = match word_to_int(h1, zed_jit_str_byte_at(h1, at, s_a, word_int(0))) { #some(n) -> n, #none -> -1 };
+  p2 = zed_jit_bytes_make_owned(h1, at, [word_int(122), word_int(101), word_int(100)]);
+  (h2, bs_w) = p2;
+  p3 = zed_jit_str_from_bytes_owned(h2, at, bs_w);
+  (h3, s_zed) = p3;
+  zlen = match word_to_int(h3, zed_jit_len(h3, at, s_zed)) { #some(n) -> n, #none -> -1 };
+  p4 = zed_jit_tuple_new_owned(h3, at, [word_int(10), word_int(20)]);
+  (h4, _tup) = p4;
+  p5 = zed_jit_array_new_owned(h4, at, [word_int(1), word_int(2)]);
+  (h5, arr0) = p5;
+  p6 = zed_jit_pvec_push_owned(h5, at, arr0, word_int(3));
+  (h6, pv1) = p6;
+  p7 = zed_jit_pvec_set_owned(h6, at, pv1, word_int(1), word_int(20));
+  (h7, pv2) = p7;
+  p8 = zed_jit_pvec_concat_owned(h7, at, pv1, pv2);
+  (h8, _pvc) = p8;
+  p9 = zed_jit_pvec_set_restitute(h8, at, pv2, word_int(99), word_int(0), 1);
+  (h9, _oob) = p9;
+  p10 = zed_jit_pvec_pop_restitute(h9, at, pv2, 1);
+  (h10, _popped) = p10;
+  (h10, slen + b0 + zlen)
+}
+
+/// Runs `PMap`, `PSet`, `Range`, `Discard`, `Remap`, `PamSeq`, `Join`, and `PrefixScan` checks.
+///
+/// ## Params
+/// - [heap]: Active [RtHeap].
+/// - [at]: Default [AtomTable].
+///
+/// ## Returns
+/// Deterministic partial checksum.
+local probe_rt_part_b(heap: RtHeap, at: AtomTable) -> int {
+  p11 = zed_jit_pmap_make_owned(heap, at, [word_int(1), word_int(100), word_int(2), word_int(200)]);
+  (h11, m1) = p11;
+  p12 = zed_jit_pmap_get_owned(h11, at, m1, word_int(2));
+  (h12, v2) = p12;
+  got2 = match word_to_int(h12, v2) { #some(n) -> n, #none -> -1 };
+  has1 = match word_as_bool(zed_jit_pmap_contains(h12, at, m1, word_int(1))) {
+    #none -> 0,
+    b -> if b then 1 else 0,
+  };
+  p13 = zed_jit_pset_make_owned(h12, at, [word_int(1), word_int(2)]);
+  (h13, set1) = p13;
+  p14 = zed_jit_pset_binary_owned(h13, at, 0, set1, set1);
+  (h14, _su) = p14;
+  p15 = zed_jit_range_make_owned(h14, at, word_int(10), word_int(20), false);
+  (h15, rng) = p15;
+  p16 = zed_jit_range_get(h15, at, rng, word_int(3));
+  (h16, rg3) = p16;
+  rval = match word_to_int(h16, rg3) { #some(n) -> n, #none -> -1 };
+  _rc = zed_jit_range_contains(h16, at, rng, word_int(15));
+  p17 = zed_jit_discard_owned(h16, at, m1, (hh: RtHeap, _w: Word) -> (hh, word_bool(true)));
+  (h17, _disc) = p17;
+  p18 = zed_jit_map_inverse_owned(h17, at, m1);
+  (h18, _inv) = p18;
+  p19 = zed_jit_map_image_owned(h18, at, m1);
+  (h19, _img) = p19;
+  p20 = zed_jit_seq_make_owned(h19, at, [word_int(4), word_int(2), word_int(9)]);
+  (h20, seq1) = p20;
+  p21 = alloc_clamped_int_seq(h20, at, 1, 5);
+  (h21, seq2) = p21;
+  p22 = zed_jit_seq_concat_owned(h21, at, seq1, seq2);
+  (h22, seq3) = p22;
+  p23 = zed_jit_seq_sort_owned(h22, at, seq3, (hh: RtHeap, w: Word) -> (hh, w), false);
+  (h23, _srt) = p23;
+  p24 = zed_jit_seq_chunk_by_owned(h23, at, seq3, (hh: RtHeap, w: Word) -> (hh, w));
+  (h24, _chk) = p24;
+  p25 = zed_jit_seq_slice_by_key_owned(h24, at, m1, word_int(1), word_int(2), true, true, true, true);
+  (h25, _slk) = p25;
+  p26 = zed_jit_seq_range_summary_owned(h25, at, seq2, word_int(0), word_int(4));
+  (h26, sum_w) = p26;
+  rsum = match word_to_int(h26, sum_w) { #some(n) -> n, #none -> -1 };
+  p27 = zed_jit_join3_owned(h26, at, m1, m1, #drop, #keep, #drop);
+  (h27, _j3) = p27;
+  p28 = zed_jit_join_diff_owned(h27, at, m1, m1);
+  (h28, _jd) = p28;
+  p29 = zed_jit_join_nway_owned(h28, at, [m1, m1], #inner);
+  (h29, _jn) = p29;
+  p30 = prefix_scan_int_add_fast(h29, at, seq2, 0, true);
+  (_h30, _ps) = p30;
+  _fmt1 = fmt_interval_set_canonical([RtInterval(lo: 0, hi: 9)]);
+  _fmt2 = fmt_byte_list_canonical([1, 2]);
+  _mn = ieee_min_f64_bits(0, shl(1, 63));
+  _mx = ieee_max_f64_bits(0, shl(1, 63));
+  got2 + has1 + rval + rsum
+}
+
+/// Runs live pure-Zed `rt_*` collection, string, join, scan, and umbrella checks.
+///
+/// ## Returns
+/// Deterministic positive integer checksum (`1 + 65 + 3 + 200 + 1 + 13 + 10 + 106 = 399`).
+probe_rt_helpers_smoke() -> int {
+  at = atom_table_default();
+  pa = probe_rt_part_a(at);
+  (h1, sa) = pa;
+  sb = probe_rt_part_b(h1, at);
+  umb = shard3_umbrella_smoke();
+  sa + sb + umb
+}

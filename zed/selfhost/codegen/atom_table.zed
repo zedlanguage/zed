@@ -1,0 +1,214 @@
+//! Built-in failure and structural tag atom table shared across JIT execution and AOT `.rodata`.
+//!
+//! Mirrors: crates/zed-codegen/src/atom_table.rs
+
+import codegen.s1_core.bytes_util.{push_u32_le};
+
+import ds.id.{u32_max};
+
+import intern.interner.{StringInterner, interner_intern};
+
+/// Built-in failure and structural atom IDs used by JIT and AOT compiled code (`136` bytes LE).
+struct AtomTable {
+  div_by_zero: int,
+  int_overflow: int,
+  out_of_bounds: int,
+  invalid: int,
+  stack_overflow: int,
+  type_mismatch: int,
+  arity_mismatch: int,
+  alloc_failed: int,
+  errs: int,
+  stderr_port: int,
+  not_found: int,
+  empty: int,
+  invalid_utf8: int,
+  timeout: int,
+  permission_denied: int,
+  io_error: int,
+  replay_mismatch: int,
+  invalid_limit: int,
+  stdout_port: int,
+  stdin_port: int,
+  stdio_port: int,
+  clock_port: int,
+  assert_empty: int,
+  none: int,
+  left: int,
+  right: int,
+  removed: int,
+  changed: int,
+  added: int,
+  collision: int,
+  boundary: int,
+  fuel_exhausted: int,
+  bad_encoding: int,
+  not_finite: int,
+}
+
+/// Exact serialized byte width of [AtomTable] (`34 * 4 = 136` bytes).
+atom_table_byte_len() -> int = 136;
+
+/// Returns the default [AtomTable] matching `zed_codegen::AtomTable::default()`.
+atom_table_default() -> AtomTable {
+  umax = u32_max();
+  AtomTable(
+    div_by_zero: 1,
+    int_overflow: 2,
+    out_of_bounds: 3,
+    invalid: 6,
+    stack_overflow: 5,
+    type_mismatch: 6,
+    arity_mismatch: 9,
+    alloc_failed: 7,
+    errs: 6,
+    stderr_port: umax,
+    not_found: 4,
+    empty: 16,
+    invalid_utf8: 8,
+    timeout: 10,
+    permission_denied: 11,
+    io_error: 12,
+    replay_mismatch: 13,
+    invalid_limit: 14,
+    stdout_port: umax,
+    stdin_port: umax,
+    stdio_port: umax,
+    clock_port: umax,
+    assert_empty: 23,
+    none: 24,
+    left: 25,
+    right: 26,
+    removed: 27,
+    changed: 28,
+    added: 29,
+    collision: 30,
+    boundary: 31,
+    fuel_exhausted: 32,
+    bad_encoding: 33,
+    not_finite: 36,
+  )
+}
+
+/// Interns all 34 built-in atom names in [it] in Rust `AtomTable::from_interner` order.
+atom_table_from_interner(it: StringInterner) -> (StringInterner, AtomTable) {
+  it1, s0 = interner_intern(it, "divByZero");
+  it2, s1 = interner_intern(it1, "intOverflow");
+  it3, s2 = interner_intern(it2, "outOfBounds");
+  it4, s3 = interner_intern(it3, "invalid");
+  it5, s4 = interner_intern(it4, "stackOverflow");
+  it6, s5 = interner_intern(it5, "typeMismatch");
+  it7, s6 = interner_intern(it6, "arityMismatch");
+  it8, s7 = interner_intern(it7, "allocFailed");
+  it9, s8 = interner_intern(it8, "errs");
+  it10, s9 = interner_intern(it9, "stderr");
+  it11, s10 = interner_intern(it10, "notFound");
+  it12, s11 = interner_intern(it11, "empty");
+  it13, s12 = interner_intern(it12, "invalidUtf8");
+  it14, s13 = interner_intern(it13, "timeout");
+  it15, s14 = interner_intern(it14, "permissionDenied");
+  it16, s15 = interner_intern(it15, "ioError");
+  it17, s16 = interner_intern(it16, "replayMismatch");
+  it18, s17 = interner_intern(it17, "invalidLimit");
+  it19, s18 = interner_intern(it18, "stdout");
+  it20, s19 = interner_intern(it19, "stdin");
+  it21, s20 = interner_intern(it20, "stdio");
+  it22, s21 = interner_intern(it21, "clock");
+  it23, s22 = interner_intern(it22, "assertEmpty");
+  it24, s23 = interner_intern(it23, "none");
+  it25, s24 = interner_intern(it24, "left");
+  it26, s25 = interner_intern(it25, "right");
+  it27, s26 = interner_intern(it26, "removed");
+  it28, s27 = interner_intern(it27, "changed");
+  it29, s28 = interner_intern(it28, "added");
+  it30, s29 = interner_intern(it29, "collision");
+  it31, s30 = interner_intern(it30, "boundary");
+  it32, s31 = interner_intern(it31, "fuelExhausted");
+  it33, s32 = interner_intern(it32, "badEncoding");
+  it34, s33 = interner_intern(it33, "notFinite");
+  tbl = AtomTable(
+    div_by_zero: s0.raw,
+    int_overflow: s1.raw,
+    out_of_bounds: s2.raw,
+    invalid: s3.raw,
+    stack_overflow: s4.raw,
+    type_mismatch: s5.raw,
+    arity_mismatch: s6.raw,
+    alloc_failed: s7.raw,
+    errs: s8.raw,
+    stderr_port: s9.raw,
+    not_found: s10.raw,
+    empty: s11.raw,
+    invalid_utf8: s12.raw,
+    timeout: s13.raw,
+    permission_denied: s14.raw,
+    io_error: s15.raw,
+    replay_mismatch: s16.raw,
+    invalid_limit: s17.raw,
+    stdout_port: s18.raw,
+    stdin_port: s19.raw,
+    stdio_port: s20.raw,
+    clock_port: s21.raw,
+    assert_empty: s22.raw,
+    none: s23.raw,
+    left: s24.raw,
+    right: s25.raw,
+    removed: s26.raw,
+    changed: s27.raw,
+    added: s28.raw,
+    collision: s29.raw,
+    boundary: s30.raw,
+    fuel_exhausted: s31.raw,
+    bad_encoding: s32.raw,
+    not_finite: s33.raw,
+  );
+  (it34, tbl)
+}
+
+/// Returns the 34 fields of [t] in exact `#[repr(C)]` declaration order.
+atom_table_fields(t: AtomTable) -> [int] = [
+  t.div_by_zero,
+  t.int_overflow,
+  t.out_of_bounds,
+  t.invalid,
+  t.stack_overflow,
+  t.type_mismatch,
+  t.arity_mismatch,
+  t.alloc_failed,
+  t.errs,
+  t.stderr_port,
+  t.not_found,
+  t.empty,
+  t.invalid_utf8,
+  t.timeout,
+  t.permission_denied,
+  t.io_error,
+  t.replay_mismatch,
+  t.invalid_limit,
+  t.stdout_port,
+  t.stdin_port,
+  t.stdio_port,
+  t.clock_port,
+  t.assert_empty,
+  t.none,
+  t.left,
+  t.right,
+  t.removed,
+  t.changed,
+  t.added,
+  t.collision,
+  t.boundary,
+  t.fuel_exhausted,
+  t.bad_encoding,
+  t.not_finite,
+];
+
+/// Serializes [t] into its exact 136-byte little-endian `.rodata` layout.
+atom_table_to_le_bytes(t: AtomTable) -> [int] {
+  fields = atom_table_fields(t);
+  loop i {
+    initial .out: [int] = [];
+    while i < fields.len;
+    out' = push_u32_le(out, fields[i] else #outOfBounds -> 0);
+  }.out
+}

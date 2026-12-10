@@ -1,0 +1,473 @@
+//! Type-directed value classification, bit-exact value comparison, and surface formatting helpers.
+//!
+//! Mirrors: crates/zed-driver/src/value_codec_typed.rs 1-to-1 over live `types.arena_node` and
+//! `kernel.value_types`.
+
+import driver.s2_core.text.{bytes_list_eq};
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{ClosedI64, FamilyEntry, IntRange, RecordEntry, ValArena, ValId, val_get};
+
+import num.float.{canon_f64_to_bits};
+
+import num.int.{int_eq};
+
+import num.rat.{rat_eq};
+
+import resolve.deps.text.{int_to_str};
+
+import types.arena_node.{TypeArena, TypeId, TypeNode, arena_get, record_type_field, type_id_eq};
+
+import zir.arr.{get_int};
+
+/// Sequence container classification derived from a static [TypeId].
+///
+/// ## Variants
+/// - [#seqArray(TypeId | #none)]: Unambiguously an array with optional unique element type.
+/// - [#seqTuple([TypeId | #none])]: Unambiguously a fixed-arity tuple with per-slot types.
+/// - [#seqAmbiguous]: Mixed array/tuple, `Any`, or unknown.
+type SeqKind = #seqArray(TypeId | #none) | #seqTuple([TypeId | #none]) | #seqAmbiguous;
+
+/// Family container classification derived from a static [TypeId].
+///
+/// ## Variants
+/// - [#famSet(TypeId | #none)]: Unambiguously a `Set(T)`.
+/// - [#famMap(TypeId | #none, TypeId | #none)]: Unambiguously a `Map(K, V)` / morphism.
+/// - [#famAmbiguous]: Mixed set/map, `Any`, or unknown.
+type FamilyKind = #famSet(TypeId | #none) | #famMap(TypeId | #none, TypeId | #none) | #famAmbiguous;
+
+/// Optional-slot state for merging candidate element/field types across union arms.
+///
+/// ## Variants
+/// - [#msUnset]: No candidate seen yet.
+/// - [#msUnique(TypeId)]: Single unique type observed so far.
+/// - [#msConflict]: Two distinct types observed.
+local type MergeSlot = #msUnset | #msUnique(TypeId) | #msConflict;
+
+/// Merges [ty] into a [MergeSlot].
+///
+/// ## Params
+/// - [slot]: Current merge state.
+/// - [ty]: Observed type handle.
+///
+/// ## Returns
+/// Updated [MergeSlot].
+local merge_slot_ty(slot: MergeSlot, ty: TypeId) -> MergeSlot = match slot {
+  #msUnset -> #msUnique(ty),
+  #msUnique(prev) -> if type_id_eq(prev, ty) then #msUnique(prev) else #msConflict,
+  #msConflict -> #msConflict,
+};
+
+/// Projects a [MergeSlot] to an optional unique [TypeId].
+///
+/// ## Params
+/// - [slot]: Final merge state.
+///
+/// ## Returns
+/// Unique [TypeId] or `#none`.
+local merge_slot_finish(slot: MergeSlot) -> TypeId | #none = match slot { #msUnique(t) -> t, _ -> #none };
+
+/// Returns `true` when [node] is `Any` or an unexpanded boolean/mu-var connective.
+///
+/// ## Params
+/// - [node]: Type node.
+///
+/// ## Returns
+/// `true` iff wildcard/boolean.
+is_wildcard_or_bool(node: TypeNode) -> bool = match node {
+  #any -> true,
+  #neg(_) -> true,
+  #inter(_) -> true,
+  #diff(_, _) -> true,
+  #muVar(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` when [ty] contains `Any` or an unexpanded boolean connective across unions/`Mu`.
+///
+/// ## Params
+/// - [ty]: Optional root [TypeId].
+/// - [arena]: Owning [TypeArena].
+///
+/// ## Returns
+/// `true` when [ty] is `#none` or reaches a wildcard/boolean node.
+type_contains_any(ty: TypeId | #none, arena: TypeArena) -> bool = match ty {
+  #none -> true,
+  root -> loop {
+    initial stack: [TypeId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    empty_st: [TypeId] = [];
+    (rest, cur) = stack.pop() else #empty -> (empty_st, root);
+    (ns, nf) = match arena_get(arena, cur) {
+      #none -> (rest, found),
+      #union(members) -> (rest.concat(members), found),
+      #mu(_, body) -> (rest.push(body), found),
+      node -> (rest, if is_wildcard_or_bool(node) then true else found),
+    };
+    stack' = ns;
+    found' = nf;
+  }.found,
+};
+
+/// Sets [slots] at index [idx] to [val] in `O(1)` Perceus `RC=1` in-place reuse.
+local set_merge_slot(slots: [MergeSlot], idx: int, val: MergeSlot) -> [MergeSlot] = if idx >= 0
+  && idx < slots.len { slots.set(idx, val) else #outOfBounds -> [] } else { slots };
+
+/// Extends [slots] with `#msUnset` up to length [target_len].
+local grow_merge_slots(slots: [MergeSlot], target_len: int) -> [MergeSlot] = loop {
+  initial .cur = slots;
+  while cur.len < target_len;
+  cur' = cur.push(#msUnset);
+}.cur;
+
+/// Classifies a static type for sequence conversion and canonical wire normalization.
+///
+/// ## Params
+/// - [ty]: Optional root [TypeId].
+/// - [exact_len]: Optional runtime sequence arity to filter tuple union branches.
+/// - [arena]: Owning [TypeArena].
+///
+/// ## Returns
+/// [SeqKind].
+classify_seq_type(ty: TypeId | #none, exact_len: #none | #some(int), arena: TypeArena) -> SeqKind = match ty {
+  #none -> #seqAmbiguous,
+  root -> {
+    st = loop {
+      initial stack: [TypeId] = [root];
+      initial .has_arr = false;
+      initial .arr_elem: MergeSlot = #msUnset;
+      initial .has_tup = false;
+      initial .slots: [MergeSlot] = [];
+      initial .saw_any = false;
+      while stack.len > 0;
+      empty_st: [TypeId] = [];
+      (rest, cur) = stack.pop() else #empty -> (empty_st, root);
+      (ns, nha, nae, nht, nsl, nsa) = match arena_get(arena, cur) {
+        #none -> (rest, has_arr, arr_elem, has_tup, slots, saw_any),
+        #union(members) -> (rest.concat(members), has_arr, arr_elem, has_tup, slots, saw_any),
+        #mu(_, body) -> (rest.push(body), has_arr, arr_elem, has_tup, slots, saw_any),
+        #array(elem, _) -> (rest, true, merge_slot_ty(arr_elem, elem), has_tup, slots, saw_any),
+        #tuple(elems) -> {
+          len_ok = match exact_len { #none -> true, #some(n) -> elems.len == n };
+          if !len_ok { (rest, has_arr, arr_elem, has_tup, slots, saw_any) } else {
+            s0 = grow_merge_slots(slots, elems.len);
+            s1 = loop i {
+              initial .acc = s0;
+              while i < elems.len;
+              acc' = match elems[i] {
+                #outOfBounds -> acc,
+                et -> {
+                  prev = acc[i] else #outOfBounds -> #msUnset;
+                  set_merge_slot(acc, i, merge_slot_ty(prev, et))
+                },
+              };
+            }.acc;
+            (rest, has_arr, arr_elem, true, s1, saw_any)
+          }
+        },
+        node -> (rest, has_arr, arr_elem, has_tup, slots, saw_any || is_wildcard_or_bool(node)),
+      };
+      stack' = ns;
+      has_arr' = nha;
+      arr_elem' = nae;
+      has_tup' = nht;
+      slots' = nsl;
+      saw_any' = nsa;
+    };
+    if st.saw_any || st.has_arr && st.has_tup || !st.has_arr && !st.has_tup {
+      #seqAmbiguous
+    } else if st.has_arr { #seqArray(merge_slot_finish(st.arr_elem)) } else {
+      out_slots = loop i {
+        initial .out: [TypeId | #none] = [];
+        while i < st.slots.len;
+        ms = st.slots[i] else #outOfBounds -> #msUnset;
+        out' = out.push(merge_slot_finish(ms));
+      }.out;
+      #seqTuple(out_slots)
+    }
+  },
+};
+
+/// Classifies a static type as `Set`, `Map`, or `Ambiguous` for canonical wire normalization.
+///
+/// ## Params
+/// - [ty]: Optional root [TypeId].
+/// - [arena]: Owning [TypeArena].
+///
+/// ## Returns
+/// [FamilyKind].
+classify_family_type(ty: TypeId | #none, arena: TypeArena) -> FamilyKind = match ty {
+  #none -> #famAmbiguous,
+  root -> {
+    st = loop {
+      initial stack: [TypeId] = [root];
+      initial .has_set = false;
+      initial .set_elem: MergeSlot = #msUnset;
+      initial .has_map = false;
+      initial .map_k: MergeSlot = #msUnset;
+      initial .map_v: MergeSlot = #msUnset;
+      initial .saw_any = false;
+      while stack.len > 0;
+      empty_st: [TypeId] = [];
+      (rest, cur) = stack.pop() else #empty -> (empty_st, root);
+      (ns, nhs, nse, nhm, nmk, nmv, nsa) = match arena_get(arena, cur) {
+        #none -> (rest, has_set, set_elem, has_map, map_k, map_v, saw_any),
+        #union(members) -> (rest.concat(members), has_set, set_elem, has_map, map_k, map_v, saw_any),
+        #mu(_, body) -> (rest.push(body), has_set, set_elem, has_map, map_k, map_v, saw_any),
+        #set(elem) -> (rest, true, merge_slot_ty(set_elem, elem), has_map, map_k, map_v, saw_any),
+        #morphism(_, perm, val, _) -> (
+          rest,
+          has_set,
+          set_elem,
+          true,
+          merge_slot_ty(map_k, perm),
+          merge_slot_ty(map_v, val),
+          saw_any,
+        ),
+        node -> (rest, has_set, set_elem, has_map, map_k, map_v, saw_any || is_wildcard_or_bool(node)),
+      };
+      stack' = ns;
+      has_set' = nhs;
+      set_elem' = nse;
+      has_map' = nhm;
+      map_k' = nmk;
+      map_v' = nmv;
+      saw_any' = nsa;
+    };
+    if st.saw_any || st.has_set && st.has_map || !st.has_set && !st.has_map {
+      #famAmbiguous
+    } else if st.has_set { #famSet(merge_slot_finish(st.set_elem)) } else {
+      #famMap(merge_slot_finish(st.map_k), merge_slot_finish(st.map_v))
+    }
+  },
+};
+
+/// Resolves the unique type of record field [field_sym] across unions/`Mu` of [root].
+///
+/// ## Params
+/// - [arena]: Owning [TypeArena].
+/// - [root]: Record or union [TypeId].
+/// - [field_sym]: Interned field name `SymId.raw`.
+///
+/// ## Returns
+/// Unique field [TypeId] or `#none` when missing/ambiguous/open.
+lookup_record_field_ty(arena: TypeArena, root: TypeId, field_sym: int) -> TypeId | #none {
+  st = loop {
+    initial stack: [TypeId] = [root];
+    initial .slot: MergeSlot = #msUnset;
+    while stack.len > 0 && match slot { #msConflict -> false, _ -> true };
+    empty_st: [TypeId] = [];
+    (rest, cur) = stack.pop() else #empty -> (empty_st, root);
+    (ns, nsl) = match arena_get(arena, cur) {
+      #none -> (rest, slot),
+      #union(members) -> (rest.concat(members), slot),
+      #mu(_, body) -> (rest.push(body), slot),
+      #record(rec) -> match record_type_field(rec, field_sym) {
+        #none -> (rest, if rec.open then #msConflict else slot),
+        fty -> (rest, merge_slot_ty(slot, fty)),
+      },
+      node -> (rest, if is_wildcard_or_bool(node) then #msConflict else slot),
+    };
+    stack' = ns;
+    slot' = nsl;
+  };
+  merge_slot_finish(st.slot)
+}
+
+/// Resolves the unique payload type of atom tag [tag_sym] across unions/`Mu` of [root].
+///
+/// ## Params
+/// - [arena]: Owning [TypeArena].
+/// - [root]: Union or atom [TypeId].
+/// - [tag_sym]: Interned atom tag `SymId.raw`.
+///
+/// ## Returns
+/// Unique payload [TypeId] or `#none` when absent/ambiguous.
+lookup_atom_payload_ty(arena: TypeArena, root: TypeId, tag_sym: int) -> TypeId | #none {
+  st = loop {
+    initial stack: [TypeId] = [root];
+    initial .slot: MergeSlot = #msUnset;
+    while stack.len > 0 && match slot { #msConflict -> false, _ -> true };
+    empty_st: [TypeId] = [];
+    (rest, cur) = stack.pop() else #empty -> (empty_st, root);
+    (ns, nsl) = match arena_get(arena, cur) {
+      #none -> (rest, slot),
+      #union(members) -> (rest.concat(members), slot),
+      #mu(_, body) -> (rest.push(body), slot),
+      #atomPayload(t, payload) -> (rest, if t == tag_sym then merge_slot_ty(slot, payload) else slot),
+      #anyAtom -> (rest, #msConflict),
+      node -> (rest, if is_wildcard_or_bool(node) then #msConflict else slot),
+    };
+    stack' = ns;
+    slot' = nsl;
+  };
+  merge_slot_finish(st.slot)
+}
+
+/// Returns `true` iff two [IntRange] values are structurally identical.
+local int_range_eq_exact(a: IntRange, b: IntRange) -> bool {
+  end_ok = match a.end {
+    #none -> match b.end { #none -> true, _ -> false },
+    ae -> match b.end { #none -> false, be -> int_eq(ae, be) },
+  };
+  a.inclusive == b.inclusive && int_eq(a.start, b.start) && end_ok
+}
+
+/// Returns `true` iff two closed interval arrays are equal element-by-element.
+local interval_list_eq(a: [ClosedI64], b: [ClosedI64]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ia = a[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
+    ib = b[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
+    if ia.lo != ib.lo || ia.hi != ib.hi {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Returns `true` iff two `ValArena` values are bit-for-bit identical (`-0.0 != +0.0`, canonical NaN equal)
+/// using an explicit iterative pair stack.
+///
+/// ## Params
+/// - [va]: Owning [ValArena].
+/// - [lhs]: Left [ValId].
+/// - [rhs]: Right [ValId].
+///
+/// ## Returns
+/// `true` iff [lhs] and [rhs] are bit-for-bit identical.
+values_bit_identical(va: ValArena, lhs: ValId, rhs: ValId) -> bool {
+  loop {
+    initial stack: [(ValId, ValId)] = [(lhs, rhs)];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    empty_ps: [(ValId, ValId)] = [];
+    (rest, pair) = stack.pop() else #empty -> (empty_ps, (lhs, rhs));
+    (a, b) = pair;
+    (ns, nok) = match val_get(va, a) {
+      #unit -> (rest, match val_get(va, b) { #unit -> true, _ -> false }),
+      #bool(ba) -> (rest, match val_get(va, b) { #bool(bb) -> ba == bb, _ -> false }),
+      #int(ia) -> (rest, match val_get(va, b) { #int(ib) -> int_eq(ia, ib), _ -> false }),
+      #rat(ra) -> (rest, match val_get(va, b) { #rat(rb) -> rat_eq(ra, rb), _ -> false }),
+      #f64(fa) -> (
+        rest,
+        match val_get(va, b) { #f64(fb) -> canon_f64_to_bits(fa) == canon_f64_to_bits(fb), _ -> false },
+      ),
+      #str(sa) -> (rest, match val_get(va, b) { #str(sb) -> sa == sb, _ -> false }),
+      #bytes(ba) -> (rest, match val_get(va, b) { #bytes(bb) -> bytes_list_eq(ba, bb), _ -> false }),
+      #range(ra) -> (rest, match val_get(va, b) { #range(rb) -> int_range_eq_exact(ra, rb), _ -> false }),
+      #intervalSet(ia) -> (
+        rest,
+        match val_get(va, b) { #intervalSet(ib) -> interval_list_eq(ia, ib), _ -> false },
+      ),
+      #unboundKey -> (rest, match val_get(va, b) { #unboundKey -> true, _ -> false }),
+      #atom(na, pa) -> match val_get(va, b) {
+        #atom(nb, pb) -> if na.raw != nb.raw || pa.len != pb.len { (rest, false) } else {
+          (push_val_pairs(rest, pa, pb), true)
+        },
+        _ -> (rest, false),
+      },
+      #tuple(xa) -> match val_get(va, b) {
+        #tuple(xb) -> if xa.len != xb.len then (rest, false) else (push_val_pairs(rest, xa, xb), true),
+        _ -> (rest, false),
+      },
+      #keyPath(xa) -> match val_get(va, b) {
+        #keyPath(xb) -> if xa.len != xb.len then (rest, false) else (push_val_pairs(rest, xa, xb), true),
+        _ -> (rest, false),
+      },
+      #record(ra) -> match val_get(va, b) {
+        #record(rb) -> push_record_pairs(rest, ra, rb),
+        _ -> (rest, false),
+      },
+      #family(fa) -> match val_get(va, b) {
+        #family(fb) -> push_family_pairs(rest, fa, fb),
+        _ -> (rest, false),
+      },
+      _ -> (rest, a.raw == b.raw),
+    };
+    stack' = ns;
+    ok' = nok;
+  }.ok
+}
+
+/// Pushes zipped `(xs[i], ys[i])` pairs onto [stack].
+local push_val_pairs(stack: [(ValId, ValId)], xs: [ValId], ys: [ValId]) -> [(ValId, ValId)] = loop i {
+  initial .s = stack;
+  while i < xs.len;
+  x = xs[i] else #outOfBounds -> ValId(raw: 0);
+  y = ys[i] else #outOfBounds -> ValId(raw: 0);
+  s' = s.push((x, y));
+}.s;
+
+/// Checks record keys match and pushes value pairs onto [stack].
+local push_record_pairs(stack: [(ValId, ValId)], ra: [RecordEntry], rb: [RecordEntry]) -> (
+  [(ValId, ValId)],
+  bool,
+) = if ra.len != rb.len { (stack, false) } else {
+  st = loop i {
+    initial .s = stack;
+    initial .ok = true;
+    while i < ra.len && ok;
+    ea = ra[i] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    eb = rb[i] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    if ea.key.raw != eb.key.raw {
+      ok' = false;
+    } else {
+      s' = s.push((ea.val, eb.val));
+    };
+  };
+  (st.s, st.ok)
+};
+
+/// Pushes family `(key, key)` and `(val, val)` pairs onto [stack].
+local push_family_pairs(stack: [(ValId, ValId)], fa: [FamilyEntry], fb: [FamilyEntry]) -> (
+  [(ValId, ValId)],
+  bool,
+) = if fa.len != fb.len { (stack, false) } else {
+  s1 = loop i {
+    initial .s = stack;
+    while i < fa.len;
+    ea = fa[i] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    eb = fb[i] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    s' = s.push((ea.key, eb.key)).push((ea.val, eb.val));
+  }.s;
+  (s1, true)
+};
+
+/// Formats a closed interval list as `IntervalSet([lo..=hi, ...])` (`write_interval_set_surface`).
+///
+/// ## Params
+/// - [ivs]: Sorted closed intervals.
+///
+/// ## Returns
+/// Surface representation string.
+write_interval_set_surface(ivs: [ClosedI64]) -> Utf8String {
+  body = loop i {
+    initial .out = "";
+    while i < ivs.len;
+    iv = ivs[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
+    piece = int_to_str(iv.lo) ++ "..=" ++ int_to_str(iv.hi);
+    out' = if i == 0 then piece else out ++ ", " ++ piece;
+  }.out;
+  "IntervalSet([" ++ body ++ "])"
+}
+
+/// Formats raw unsigned bytes as `Bytes(b0, b1, ...)` matching Rust `write_bytes_surface`.
+///
+/// ## Params
+/// - [bs]: Unsigned byte array (`0..=255`).
+///
+/// ## Returns
+/// Surface representation string.
+write_bytes_surface(bs: [int]) -> Utf8String {
+  body = loop i {
+    initial .out = "";
+    while i < bs.len;
+    b = bitAnd(get_int(bs, i, 0), 255);
+    piece = int_to_str(b);
+    out' = if i == 0 then piece else out ++ ", " ++ piece;
+  }.out;
+  "Bytes(" ++ body ++ ")"
+}

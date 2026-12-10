@@ -1,0 +1,107 @@
+//! Exact integer and rational helper wrappers for `opt.bilinear_lower` backed directly by live `num.rat`,
+//! `verify.codec_int`, and `verify.fptaylor`.
+//!
+//! Mirrors: crates/zed-opt/src/bilinear_lower/types.rs (exact coprimality, `u64` saturation cap, and total
+//! rational division helpers used by `types`, `templates`, and `strassen_rec`).
+//!
+//! ## Invariants
+//! - Zero custom big-integer or rational shims; all exact integer arithmetic runs directly on Zed's native
+//!   arbitrary-precision `int` and live `num.rat.Rat`.
+//! - [int_coprime_u64] matches Rust `required_scale.to_u64().is_some_and(|d| gcd_u64(modulus, d) == 1)`.
+
+import num.rat.{Rat, rat_div};
+
+import verify.codec_int.{int_bit_len, int_div_floor, int_gcd, rat_cmp_int, rat_from_zed, rat_max, rat_min};
+
+import verify.fptaylor.model.{OptRat};
+
+/// Returns the canonical unsigned 64-bit maximum `u64::MAX = 2^64 - 1`.
+///
+/// ## Returns
+/// `18446744073709551615`.
+u64_max_limit() -> int = 18446744073709551615;
+
+/// Tests whether positive scale [required_scale] fits in `u64` and is coprime to [modulus] (`modulus >= 2`).
+///
+/// Mirrors `AlgebraicCarrier::supports_exact_scale` for `ModRing`.
+///
+/// ## Params
+/// - [modulus]: Ring modulus `m` (must satisfy `m >= 2`).
+/// - [required_scale]: Required positive scale denominator `D >= 1`.
+///
+/// ## Returns
+/// `true` iff `modulus >= 2`, `required_scale > 0`, and either `D == 1` or (`D < 2^64` and `gcd(m, D) == 1`).
+int_coprime_u64(modulus: int, required_scale: int) -> bool = if modulus < 2 || required_scale <= 0 {
+  false
+} else if required_scale == 1 { true } else if int_bit_len(required_scale) > 64 { false } else {
+  int_gcd(modulus, required_scale) == 1
+};
+
+/// Exact mathematical floor division $\lfloor a / b \rfloor$, failing closed with `#divByZero` if `b == 0`.
+///
+/// ## Params
+/// - [a]: Exact dividend integer.
+/// - [b]: Exact divisor integer.
+///
+/// ## Returns
+/// Exact floor quotient, or `#divByZero`.
+int_div_exact_floor(a: int, b: int) -> int | #divByZero = int_div_floor(a, b);
+
+/// Exact rational division returning `#some(a / b)` when `b != 0` or `#none` on any numeric error.
+///
+/// ## Params
+/// - [a]: Dividend `Rat`.
+/// - [b]: Divisor `Rat`.
+///
+/// ## Returns
+/// `#some(quotient)` on success, or `#none` when `b == 0`.
+rat_div_opt(a: Rat, b: Rat) -> OptRat = match rat_div(a, b) {
+  #divByZero -> #none,
+  #nonPositiveModulus -> #none,
+  #negativeExponent -> #none,
+  #negativeRoot -> #none,
+  #nonPositiveDegree -> #none,
+  #exponentOverflow(_) -> #none,
+  #modulusOverflow(_) -> #none,
+  #invalidFloat -> #none,
+  q -> #some(q),
+};
+
+/// Compares two live `Rat` values, returning `-1`, `0`, or `1`.
+///
+/// ## Params
+/// - [a]: Left `Rat`.
+/// - [b]: Right `Rat`.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+rat_cmp_z(a: Rat, b: Rat) -> int = rat_cmp_int(a, b);
+
+/// Constructs a live `Rat` equal to integer `n / 1`.
+///
+/// ## Params
+/// - [n]: Exact integer numerator.
+///
+/// ## Returns
+/// Canonical `Rat` equal to `n`.
+rat_from_z(n: int) -> Rat = rat_from_zed(n);
+
+/// Returns the smaller of two live `Rat` values.
+///
+/// ## Params
+/// - [a]: Left `Rat`.
+/// - [b]: Right `Rat`.
+///
+/// ## Returns
+/// Minimum of [a] and [b].
+rat_min_z(a: Rat, b: Rat) -> Rat = rat_min(a, b);
+
+/// Returns the larger of two live `Rat` values.
+///
+/// ## Params
+/// - [a]: Left `Rat`.
+/// - [b]: Right `Rat`.
+///
+/// ## Returns
+/// Maximum of [a] and [b].
+rat_max_z(a: Rat, b: Rat) -> Rat = rat_max(a, b);

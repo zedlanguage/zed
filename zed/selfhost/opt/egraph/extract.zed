@@ -1,0 +1,187 @@
+//! Cost-guided acyclic and DAG-sharing e-graph extraction facade (`R7-02a/cost-extract`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/extract.rs in pure `SyntaxMode::DotAssign` Zed, exposing unified entry
+//! points over `opt.egraph.extract.{model,verify,knuth,dag}`:
+//! - Cost models, `ExtractConfig`, `ExtractError`, `ExtractedNode`, `ExtractedDag`
+//! - Iterative $O(V + E)$ `verify_extracted_dag_acyclic` and `cmp_enode_canonical`
+//! - Strictly iterative $O((V + E) \log V)$ Knuth-Dijkstra extraction (`extract_acyclic`)
+//! - Deterministic bottom-up DAG-sharing refinement (`extract_dag_aware`)
+//!
+//! Invariants: every successful extraction returns a non-empty, post-ordered, acyclic `ExtractedDag` whose
+//! root is valid; node costs saturate instead of overflowing; ties between equal costs are broken by
+//! `cmp_enode_canonical`, never by hash order. Complexity: $O((V + E) \log V)$ for acyclic extraction;
+//! DAG-aware extraction adds at most `dag_refine_passes` refinement passes.
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.extract.dag.{extract_dag_aware};
+
+import opt.egraph.extract.knuth.{extract_acyclic};
+
+import opt.egraph.extract.model.{
+  DefaultCostModel,
+  ExtractConfig,
+  ExtractError,
+  cost_model_node_cost,
+  cost_model_op_cost,
+  default_cost_model,
+  ex_err_is_ok,
+  ex_err_ok,
+  extract_config_default,
+  extract_config_validate,
+};
+
+import opt.egraph.extract.model_dag.{
+  ExtractResult,
+  ExtractedDag,
+  ExtractedNode,
+  extracted_dag_empty,
+  extracted_node_is_wipe,
+};
+
+import opt.egraph.extract.verify.{
+  cmp_enode_canonical,
+  extracted_dag_is_postorder,
+  extracted_node_eq,
+  verify_extracted_dag_acyclic,
+};
+
+import opt.egraph.node.{ENode};
+
+/// Returns the default `ExtractConfig` (`max_nodes = 100000`, `dag_refine_passes = 4`).
+extract_default_config() -> ExtractConfig = extract_config_default();
+
+/// Validates extraction configuration [cfg].
+///
+/// ## Params
+/// - [cfg]: `ExtractConfig` to validate.
+///
+/// ## Returns
+/// `ExtractError` (`tag == 0` when valid).
+extract_validate_config(cfg: ExtractConfig) -> ExtractError = extract_config_validate(cfg);
+
+/// Returns the default `DefaultCostModel`.
+extract_default_cost_model() -> DefaultCostModel = default_cost_model();
+
+/// Computes intrinsic local operator cost of `ENode` [node] under [model].
+///
+/// ## Params
+/// - [model]: active `DefaultCostModel`.
+/// - [node]: candidate `ENode`.
+///
+/// ## Returns
+/// Saturated local operator cost.
+extract_op_cost(model: DefaultCostModel, node: ENode) -> int = cost_model_op_cost(model, node);
+
+/// Computes total tree cost of `ENode` [node] given settled [child_costs] under [model].
+///
+/// ## Params
+/// - [model]: active `DefaultCostModel`.
+/// - [node]: candidate `ENode`.
+/// - [child_costs]: settled optimal child costs.
+///
+/// ## Returns
+/// Saturated additive tree cost.
+extract_node_cost(model: DefaultCostModel, node: ENode, child_costs: [int]) -> int = cost_model_node_cost(
+  model,
+  node,
+  child_costs,
+);
+
+/// Returns `true` iff [err] indicates successful extraction (`err.tag == 0`).
+///
+/// ## Params
+/// - [err]: `ExtractError` to inspect.
+///
+/// ## Returns
+/// `true` on success.
+extract_is_ok(err: ExtractError) -> bool = ex_err_is_ok(err);
+
+/// Returns an empty `ExtractError` success sentinel (`tag == 0`).
+extract_ok_err() -> ExtractError = ex_err_ok();
+
+/// Returns an empty sentinel `ExtractedDag`.
+extract_empty_dag() -> ExtractedDag = extracted_dag_empty();
+
+/// Returns `true` iff `ExtractedNode` [n] is a `@cryptosafe` `Wipe` barrier.
+///
+/// ## Params
+/// - [n]: candidate `ExtractedNode`.
+///
+/// ## Returns
+/// `true` for `Unary(Wipe, _)`.
+extract_is_wipe_node(n: ExtractedNode) -> bool = extracted_node_is_wipe(n);
+
+/// Tests exact structural equality between `ExtractedNode`s [a] and [b].
+///
+/// ## Params
+/// - [a]: first `ExtractedNode`.
+/// - [b]: second `ExtractedNode`.
+///
+/// ## Returns
+/// `true` iff structurally identical.
+extract_nodes_eq(a: ExtractedNode, b: ExtractedNode) -> bool = extracted_node_eq(a, b);
+
+/// Returns `true` iff every node in [dag] is strictly post-ordered (`c < i`).
+///
+/// ## Params
+/// - [dag]: candidate `ExtractedDag`.
+///
+/// ## Returns
+/// Post-order validity flag.
+extract_dag_is_postorder(dag: ExtractedDag) -> bool = extracted_dag_is_postorder(dag);
+
+/// Verifies strictly iteratively in $O(V + E)$ time that [dag] is acyclic and well-formed.
+///
+/// ## Params
+/// - [dag]: candidate `ExtractedDag`.
+///
+/// ## Returns
+/// `ExtractError` (`tag == 0` when acyclic).
+extract_verify_dag_acyclic(dag: ExtractedDag) -> ExtractError = verify_extracted_dag_acyclic(dag);
+
+/// Deterministic hash-independent total ordering (`-1`, `0`, `1`) over canonical `ENode`s.
+///
+/// ## Params
+/// - [a]: left canonical `ENode`.
+/// - [b]: right canonical `ENode`.
+///
+/// ## Returns
+/// Three-way ordering.
+extract_cmp_enode(a: ENode, b: ENode) -> int = cmp_enode_canonical(a, b);
+
+/// Extracts a minimum-tree-cost strictly acyclic `ExtractedDag` for [root] in $O((V + E) \log V)$ time.
+///
+/// ## Params
+/// - [eg]: clean `EGraph`.
+/// - [root]: target root `EClassId`.
+/// - [model]: active `DefaultCostModel`.
+/// - [config]: `ExtractConfig`.
+///
+/// ## Returns
+/// `ExtractResult` with `err.tag == 0` on success.
+extract_run_acyclic(
+  eg: EGraph,
+  root: int,
+  model: DefaultCostModel,
+  config: ExtractConfig,
+) -> ExtractResult = extract_acyclic(eg, root, model, config);
+
+/// Extracts a strictly acyclic `ExtractedDag` with bottom-up DAG-sharing refinement.
+///
+/// Guarantees `total_dag_cost <= total_tree_cost` while preserving `@cryptosafe` and `Wipe` invariants.
+///
+/// ## Params
+/// - [eg]: clean `EGraph`.
+/// - [root]: target root `EClassId`.
+/// - [model]: active `DefaultCostModel`.
+/// - [config]: `ExtractConfig`.
+///
+/// ## Returns
+/// `ExtractResult` with `err.tag == 0` on success.
+extract_run_dag_aware(
+  eg: EGraph,
+  root: int,
+  model: DefaultCostModel,
+  config: ExtractConfig,
+) -> ExtractResult = extract_dag_aware(eg, root, model, config);

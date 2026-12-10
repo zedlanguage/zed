@@ -1,0 +1,202 @@
+//! Shared tagged scalar C++ runtime emission and NaN-origin provenance tables for MLIR backend.
+//!
+//! Mirrors: crates/zed-codegen/src/mlir/runtime.rs
+
+import codegen.s2_core.abi.{AtomTable};
+
+import codegen.s2_core.bits.{int_str};
+
+import ds.id.{fill_ints, set_int};
+
+import intern.interner.{StringInterner, interner_len, interner_resolve, sym_id};
+
+import span.types.{Span, span_synthetic};
+
+import zir.ir.{Node, Region, ZirModule, zir_else_arms, zir_intrinsic_of, zir_region_pool_slice};
+
+import zir.ir_ids.{RegionId};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+/// Octal-escapes UTF-8 string [s] as a C string literal matching `mlir/runtime.rs::quote`.
+mlir_quote_c_octal(s: Utf8String) -> Utf8String {
+  body = loop i {
+    initial .out = "\"";
+    while i < s.byte_len;
+    b = bitAnd(s.byte_at(i) else #outOfBounds -> 0, 255);
+    d2 = b div 64;
+    r2 = b mod 64;
+    d1 = r2 div 8;
+    d0 = r2 mod 8;
+    out' = out ++ "\\" ++ int_str(d2) ++ int_str(d1) ++ int_str(d0);
+  }.out;
+  body ++ "\""
+}
+
+/// Emits tagged scalar arithmetic and comparison C++ helper definitions for [atoms].
+mlir_runtime_operations(atoms: AtomTable) -> Utf8String {
+  hdr = "#define BOUNDS "
+    ++ int_str(atoms.out_of_bounds)
+    ++ "\n#define ZERO "
+    ++ int_str(atoms.div_by_zero)
+    ++ "\n";
+  ar_ops = [("add", "+"), ("sub", "-"), ("mul", "*"), ("div", "/")];
+  ar_txt = loop i {
+    initial .s = hdr;
+    while i < ar_ops.len;
+    (name, op) = ar_ops[i] else #outOfBounds -> ("", "");
+    s' = s
+      ++ "FN W z_"
+      ++ name
+      ++ "(W a,W b) {\n if(a.x==4)return a; if(b.x==4)return b;\n"
+      ++ " if(a.x==2 && b.x==2)return fp64(D64(a.y) "
+      ++ op
+      ++ " D64(b.y));\n"
+      ++ " if(a.x==3 && b.x==3)return fp32(D32(a.y) "
+      ++ op
+      ++ " D32(b.y));\n"
+      ++ " if(a.x!=0 || b.x!=0)return fault(); return i_"
+      ++ name
+      ++ "(a.y,b.y);\n}\n";
+  }.s;
+  cmp_ops = [("lt", "<"), ("le", "<="), ("gt", ">"), ("ge", ">=")];
+  cmp_txt = loop i {
+    initial .s = ar_txt;
+    while i < cmp_ops.len;
+    (name, op) = cmp_ops[i] else #outOfBounds -> ("", "");
+    s' = s
+      ++ "FN W z_"
+      ++ name
+      ++ "(W a,W b) { if(a.x==4)return a; if(b.x==4)return b; if(a.x!=b.x)return fault(); "
+      ++ "return flag(a.x==2 ? D64(a.y)"
+      ++ op
+      ++ "D64(b.y) : a.x==3 ? D32(a.y)"
+      ++ op
+      ++ "D32(b.y) : a.y"
+      ++ op
+      ++ "b.y); }\n";
+  }.s;
+  t1 = "FN W z_neg(W a){ if(a.x==2)return fp64(-D64(a.y)); "
+    ++ "if(a.x==3)return fp32(-D32(a.y)); return z_sub(word(0,0),a); }\n";
+  t2 = "FN W z_abs(W a){ if(a.x==2)return fp64(ABS(D64(a.y))); "
+    ++ "if(a.x==3)return fp32(ABS(D32(a.y))); return a.y<0 ? z_neg(a):a; }\n";
+  cmp_txt ++ t1 ++ t2
+}
+
+/// Computes owning `FuncId` (`-1` if orphaned) for every `RegionId` in [z].
+mlir_region_owners(z: ZirModule) -> [int] {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_arm = ElseArm(atom: sym_id(0), handler: 0);
+  empty_r: [RegionId] = [];
+  loop fid {
+    initial .owners = fill_ints(z.regions.len, -1);
+    while fid < z.funcs.len;
+    body = match z.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+    owners' = loop {
+      initial stk: [RegionId] = [body];
+      initial .cur = owners;
+      while stk.len > 0;
+      (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
+      if rid < 0 || rid >= z.regions.len {
+        stk' = rest;
+      } else {
+        cur' = set_int(cur, rid, fid);
+        reg = z.regions[rid] else #outOfBounds -> def_reg;
+        stk' = loop ni {
+          initial .s = rest;
+          while ni < reg.nodes.len;
+          nid = reg.nodes[ni] else #outOfBounds -> -1;
+          nd = z.nodes[nid] else #outOfBounds -> def_nd;
+          s' = match nd.kind {
+            #gamma(brs) -> s.concat(
+              match zir_region_pool_slice(z, brs) { #none -> empty_r, #some(xs) -> xs },
+            ),
+            #parFork(_, _, _, brs) -> s.concat(
+              match zir_region_pool_slice(z, brs) { #none -> empty_r, #some(xs) -> xs },
+            ),
+            #parBool(_, _, brs) -> s.concat(
+              match zir_region_pool_slice(z, brs) { #none -> empty_r, #some(xs) -> xs },
+            ),
+            #theta(tb) -> s.push(tb),
+            #elseHandle(eb, arms, def_a) -> {
+              s1 = s.push(eb);
+              s2 = match def_a { #some(d) -> s1.push(d), #none -> s1 };
+              match zir_else_arms(z, arms) {
+                #none -> s2,
+                #some(list) -> loop ai {
+                  initial .sa = s2;
+                  while ai < list.len;
+                  sa' = sa.push((list[ai] else #outOfBounds -> def_arm).handler);
+                }.sa,
+              }
+            },
+            _ -> s,
+          };
+        }.s;
+      };
+    }.cur;
+  }.owners
+}
+
+/// Emits C++ `atom_name` and optional debug `origin` NaN-provenance table for [z].
+mlir_runtime_host(z: ZirModule, names: StringInterner, debug: bool) -> Utf8String {
+  n_syms = interner_len(names);
+  s1 = loop id {
+    initial .s = "static const char* atom_name(long long n){switch(n){\n";
+    while id < n_syms;
+    nm = interner_resolve(names, sym_id(id)) else #none -> "";
+    s' = s ++ "case " ++ int_str(id) ++ ": return " ++ mlir_quote_c_octal(nm) ++ ";\n";
+  }.s;
+  s2 = s1 ++ "default:return \"?\";}}\nstatic void origin(int n){\n";
+  if !debug { s2 ++ "}\n" } else {
+    owners = mlir_region_owners(z);
+    def_nd = Node(
+      region: 0,
+      kind: #returnNode,
+      inputs: IdSpan(start: 0, len: 0),
+      outputs: IdSpan(start: 0, len: 0),
+    );
+    s3 = loop id {
+      initial .s = s2 ++ "switch(n){\n";
+      while id < z.nodes.len;
+      nd = z.nodes[id] else #outOfBounds -> def_nd;
+      sp = z.node_spans[id] else #outOfBounds -> span_synthetic();
+      fid = owners[nd.region] else #outOfBounds -> -1;
+      fname = if fid >= 0 && fid < z.funcs.len {
+        fsym = match z.funcs[fid] { #outOfBounds -> sym_id(0), f -> f.name };
+        interner_resolve(names, fsym) else #none -> "?"
+      } else { "?" };
+      op_s = match nd.kind {
+        #apply(tgt) -> match tgt {
+          #direct(cf) -> match zir_intrinsic_of(z, cf) {
+            #some(iid) -> if iid == #mathSqrt then "Sqrt" else "Apply",
+            #none -> "Apply",
+          },
+          #indirect -> "Apply",
+        },
+        _ -> "Node",
+      };
+      msg = "function="
+        ++ fname
+        ++ " NodeId="
+        ++ int_str(id)
+        ++ " operation="
+        ++ op_s
+        ++ " file="
+        ++ int_str(sp.file.raw)
+        ++ " span="
+        ++ int_str(sp.start.raw)
+        ++ ".."
+        ++ int_str(sp.end.raw);
+      qmsg = mlir_quote_c_octal(msg);
+      s' = s ++ "case " ++ int_str(id) ++ ": fprintf(stderr,\"nan-origin: %s\\n\"," ++ qmsg ++ ");break;\n";
+    }.s;
+    s3 ++ "default: fputs(\"nan-origins=0\\n\",stderr);break;}\n}\n"
+  }
+}

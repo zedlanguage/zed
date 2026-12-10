@@ -1,0 +1,270 @@
+//! Zero-frame self-tail-call loop-header setup, lazy merge blocks, and back-edge jump emission.
+//!
+//! Mirrors: crates/zed-codegen/src/tail_lower.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  IrType,
+  box_to_word_ir,
+  convert_repr_ir,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+};
+
+import codegen.tail_call.{FuncTailPlan};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.rc_model.{RcOp};
+
+/// Control-flow completion state of lowering one RVSDG region.
+///
+/// ## Variants
+/// - [#value]: At least one path completed normally yielding `[SsaVal]`.
+/// - [#tailJumped]: Every path terminated via a zero-frame self-tail-call back-edge jump.
+type RegionOutcome = #value([SsaVal]) | #tailJumped;
+
+/// Extracts yielded `[SsaVal]` from [o] (empty on `#tailJumped`).
+///
+/// ## Params
+/// - [o]: Region outcome.
+///
+/// ## Returns
+/// Yielded `[SsaVal]`.
+region_outcome_into_values(o: RegionOutcome) -> [SsaVal] = match o { #value(vs) -> vs, #tailJumped -> [] };
+
+/// Loop-carried ownership flag for one RC-tracked `Borrowed` formal parameter.
+///
+/// ## Fields
+/// - [param_idx]: Formal parameter index.
+/// - [param_vid]: Parameter `ValueId`.
+/// - [owned_flag]: `I8` block param on `header_blk` (`0` external caller owns, `1` tail-owned).
+struct BorrowedLoopSlot { param_idx: int, param_vid: ValueId, owned_flag: int }
+
+/// Active loop-header state threaded while lowering a function with self-tail-calls.
+///
+/// ## Fields
+/// - [body_rid]: Root function body `RegionId`.
+/// - [header_blk]: Loop header block ID.
+/// - [param_reprs]: Declared formal parameter [ValRepr]s.
+/// - [borrowed_slots]: Loop-carried ownership flags for borrowed RC parameters.
+/// - [plan]: Function [FuncTailPlan].
+/// - [cleanup_stack]: Nested pending cleanup RC op stacks.
+struct TailLoopState {
+  body_rid: RegionId,
+  header_blk: int,
+  param_reprs: [ValRepr],
+  borrowed_slots: [BorrowedLoopSlot],
+  plan: FuncTailPlan,
+  cleanup_stack: [[RcOp]],
+}
+
+/// Appends block parameters matching [reprs] onto [blk] and returns the created [SsaVal]s.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [blk]: Target merge or header block ID.
+/// - [reprs]: Expected value representations.
+///
+/// ## Returns
+/// Pair `(updated_func, block_param_ssa_vals)`.
+append_merge_params(f: IrFunc, blk: int, reprs: [ValRepr]) -> (IrFunc, [SsaVal]) {
+  r = loop i {
+    initial .cur = f;
+    initial .svs: [SsaVal] = [];
+    while i < reprs.len;
+    rp = reprs[i] else #outOfBounds -> #boxedWord;
+    match rp {
+      #unboxedUnit -> {
+        svs' = svs.push(#unit);
+      },
+      #boxedWord -> {
+        p1 = ir_append_block_param(cur, blk, #i64);
+        (fa, t) = p1;
+        p2 = ir_append_block_param(fa, blk, #i64);
+        (fb, p) = p2;
+        cur' = fb;
+        svs' = svs.push(#wordReg(t, p));
+      },
+      _ -> {
+        ty: IrType = match rp { #unboxedBool -> #i8, #unboxedF32 -> #f32, #unboxedF64 -> #f64, _ -> #i64 };
+        p1 = ir_append_block_param(cur, blk, ty);
+        (fa, reg) = p1;
+        cur' = fa;
+        sv = match rp {
+          #unboxedBool -> #boolReg(reg),
+          #unboxedF32 -> #f32Reg(reg),
+          #unboxedF64 -> #f64Reg(reg),
+          #unboxedAtom -> #atomReg(reg),
+          _ -> #i64Reg(reg),
+        };
+        svs' = svs.push(sv);
+      },
+    };
+  };
+  (r.cur, r.svs)
+}
+
+/// Jumps to [target] passing [vals] converted to [reprs].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [target]: Target block ID.
+/// - [vals]: Outgoing [SsaVal]s.
+/// - [reprs]: Expected target parameter [ValRepr]s.
+///
+/// ## Returns
+/// Updated [IrFunc].
+jump_with_results(f: IrFunc, target: int, vals: [SsaVal], reprs: [ValRepr]) -> IrFunc {
+  r = loop i {
+    initial .cur = f;
+    initial .args: [int] = [];
+    while i < reprs.len;
+    rp = reprs[i] else #outOfBounds -> #boxedWord;
+    sv = vals[i] else #outOfBounds -> #unit;
+    pc = convert_repr_ir(cur, sv, rp);
+    (nf, cv) = pc;
+    cur' = nf;
+    args' = match cv {
+      #unit -> args,
+      #boolReg(x) -> args.push(x),
+      #i64Reg(x) -> args.push(x),
+      #f32Reg(x) -> args.push(x),
+      #f64Reg(x) -> args.push(x),
+      #atomReg(x) -> args.push(x),
+      #wordReg(t, p) -> args.push(t).push(p),
+    };
+  };
+  ir_emit0(r.cur, "jump", #i64, r.args, target, "merge_jump")
+}
+
+/// Creates and enters the zero-frame self-tail-call loop header block for [plan].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [body_rid]: Root function body `RegionId`.
+/// - [init_params]: Initial function entry [SsaVal]s.
+/// - [param_reprs]: Parameter [ValRepr]s.
+/// - [plan]: Function [FuncTailPlan].
+///
+/// ## Returns
+/// `(updated_func, TailLoopState, header_param_vals)`.
+enter_tail_loop_header(
+  f: IrFunc,
+  body_rid: RegionId,
+  init_params: [SsaVal],
+  param_reprs: [ValRepr],
+  plan: FuncTailPlan,
+) -> (IrFunc, TailLoopState, [SsaVal]) {
+  bh = ir_create_block(f);
+  (f1, hdr) = bh;
+  mp = append_merge_params(f1, hdr, param_reprs);
+  (f2, hdr_vals) = mp;
+  br = loop i {
+    initial .cur = f2;
+    initial .slots: [BorrowedLoopSlot] = [];
+    initial .zflags: [int] = [];
+    while i < plan.borrowed_rc_params.len;
+    bp = plan.borrowed_rc_params[i] else #outOfBounds -> (0, 0);
+    (pidx, pvid) = bp;
+    pa = ir_append_block_param(cur, hdr, #i8);
+    (fa, flag_r) = pa;
+    pz = ir_iconst(fa, #i8, 0);
+    (fb, z_r) = pz;
+    cur' = fb;
+    slots' = slots.push(BorrowedLoopSlot(param_idx: pidx, param_vid: pvid, owned_flag: flag_r));
+    zflags' = zflags.push(z_r);
+  };
+  j_args = loop i {
+    initial .cur = br.cur;
+    initial .args: [int] = [];
+    while i < param_reprs.len;
+    rp = param_reprs[i] else #outOfBounds -> #boxedWord;
+    sv = init_params[i] else #outOfBounds -> #unit;
+    pc = convert_repr_ir(cur, sv, rp);
+    (nf, cv) = pc;
+    cur' = nf;
+    args' = match cv {
+      #unit -> args,
+      #boolReg(x) -> args.push(x),
+      #i64Reg(x) -> args.push(x),
+      #f32Reg(x) -> args.push(x),
+      #f64Reg(x) -> args.push(x),
+      #atomReg(x) -> args.push(x),
+      #wordReg(t, p) -> args.push(t).push(p),
+    };
+  };
+  all_args = loop i {
+    initial .acc = j_args.args;
+    while i < br.zflags.len;
+    acc' = acc.push(br.zflags[i] else #outOfBounds -> 0);
+  }.acc;
+  f3 = ir_switch_to_block(ir_emit0(j_args.cur, "jump", #i64, all_args, hdr, "tail_enter"), hdr);
+  tls = TailLoopState(
+    body_rid:,
+    header_blk: hdr,
+    param_reprs:,
+    borrowed_slots: br.slots,
+    plan:,
+    cleanup_stack: [],
+  );
+  (f3, tls, hdr_vals)
+}
+
+/// Emits conditional `dec_rc` drops for tail-owned borrowed RC parameters on normal function exit.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [tls]: Active [TailLoopState].
+/// - [cur_params]: Current header parameter [SsaVal]s.
+/// - [ctx_reg]: Runtime context register.
+/// - [dec_sym]: Runtime `dec_rc` symbol name.
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_tail_borrowed_exit_drops(
+  f: IrFunc,
+  tls: TailLoopState,
+  cur_params: [SsaVal],
+  ctx_reg: int,
+  dec_sym: Utf8String,
+) -> IrFunc {
+  loop i {
+    initial .cur = f;
+    while i < tls.borrowed_slots.len;
+    slot = tls.borrowed_slots[i]
+      else #outOfBounds -> BorrowedLoopSlot(param_idx: 0, param_vid: 0, owned_flag: 0);
+    sv = cur_params[slot.param_idx] else #outOfBounds -> #unit;
+    pc = ir_emit1(cur, "icmp_imm", #i8, [slot.owned_flag], 0, "ne");
+    (f1, owned) = pc;
+    bd = ir_create_block(f1);
+    (f2, dblk) = bd;
+    bn = ir_create_block(f2);
+    (f3, nblk) = bn;
+    f4 = ir_emit0(f3, "brif", #i8, [owned], dblk, "tail_exit_drop");
+    f5 = ir_seal_block(ir_switch_to_block(f4, dblk), dblk);
+    pw = box_to_word_ir(f5, sv);
+    (f6, wp) = pw;
+    (wt, wp_r) = wp;
+    f7 = ir_emit0(f6, "call", #i64, [ctx_reg, wt, wp_r], 0, dec_sym);
+    f8 = ir_emit0(f7, "jump", #i64, [], nblk, "");
+    cur' = ir_seal_block(ir_switch_to_block(f8, nblk), nblk);
+  }.cur
+}
+
+/// Seals the self-tail-call loop header block once all back-edges have been emitted.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [tls]: Active [TailLoopState].
+///
+/// ## Returns
+/// Updated [IrFunc].
+seal_tail_loop_header(f: IrFunc, tls: TailLoopState) -> IrFunc = ir_seal_block(f, tls.header_blk);

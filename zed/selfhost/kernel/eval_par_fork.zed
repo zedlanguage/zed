@@ -1,0 +1,230 @@
+//! Deterministic iterative trampoline evaluation for `Term::ParFork` and `Term::DagSchedule`
+//! (`zed/selfhost/kernel/eval_par_fork.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/eval_par_fork.rs` 1-to-1 (note: alpha-invariant hashing `hash_par_term`
+//! lives in Half 1's `kernel.term_hash_nodes::enter_term_hash_par`).
+
+import intern.interner.{SymId};
+
+import kernel.error.{opt_val_none, opt_val_some};
+
+import kernel.eval_hooks.{FrameStepRes, StepTargetRes};
+
+import kernel.eval_state.{EvalSession, session_alloc_val};
+
+import kernel.eval_types.{Frame};
+
+import kernel.fix_tx.{session_fix_pending_atom, value_contains_fix_pending};
+
+import kernel.term.{KernelDagChunk, ParForkJoinMode, term_get};
+
+import kernel.value_types.{TermId, ValId, val_get, val_is_atom};
+
+import num.int.convert.{int_to_i64};
+
+/// Starts iterative evaluation of `Term::ParFork` (`eval_par_fork.rs::start_par_fork`).
+start_par_fork(
+  s: EvalSession,
+  tid: TermId,
+  join_mode: ParForkJoinMode,
+  branches: [TermId],
+  frames: [Frame],
+) -> StepTargetRes = if branches.len == 0 {
+  match join_mode {
+    #all -> {
+      (s1, v) = session_alloc_val(s, #tuple([]));
+      #ok(s1, #apply(v), frames)
+    },
+    #cancelOnFalse -> {
+      (s1, v) = session_alloc_val(s, #bool(true));
+      #ok(s1, #apply(v), frames)
+    },
+    #cancelOnTrue -> {
+      (s1, v) = session_alloc_val(s, #bool(false));
+      #ok(s1, #apply(v), frames)
+    },
+    #speculativeSelect -> #err(#invalidTerm(tid)),
+  }
+} else if match join_mode { #speculativeSelect -> true, _ -> false } && branches.len < 3 {
+  #err(#invalidTerm(tid))
+} else {
+  first = branches[0] else #outOfBounds -> TermId(raw: 0);
+  #ok(s, #eval(first), frames.push(#parFork(join_mode, tid, 1, [])))
+};
+
+/// Evaluates `ParForkJoinMode::SpeculativeSelect` after condition branch completion (`step_spec_select`).
+local step_spec_select(
+  s: EvalSession,
+  tid: TermId,
+  cond_val: ValId,
+  frames: [Frame],
+) -> FrameStepRes = if val_is_atom(s.store.vals, cond_val) { #ok(s, #next(#apply(cond_val)), frames) } else {
+  match term_get(s.arena, tid) {
+    #parFork(_, branches) -> {
+      arm_idx = match val_get(s.store.vals, cond_val) {
+        #bool(true) -> 1,
+        #bool(false) -> 2,
+        #int(n) -> match int_to_i64(n) { #none -> -1, k -> if k >= 0 then 1 + k else -1 },
+        _ -> -1,
+      };
+      if arm_idx < 0 || arm_idx >= branches.len { #err(#invalidCondition("par_fork_spec_select")) } else {
+        chosen = branches[arm_idx] else #outOfBounds -> TermId(raw: 0);
+        #ok(s, #next(#eval(chosen)), frames)
+      }
+    },
+    _ -> #err(#invalidTerm(tid)),
+  }
+};
+
+/// Evaluates `ParForkJoinMode::All` branch completion (`step_par_fork_all`).
+local step_par_fork_all(
+  s: EvalSession,
+  tid: TermId,
+  next_idx: int,
+  val: ValId,
+  results: [ValId],
+  frames: [Frame],
+) -> FrameStepRes = if val_is_atom(s.store.vals, val) { #ok(s, #next(#apply(val)), frames) } else {
+  res1 = results.push(val);
+  match term_get(s.arena, tid) {
+    #parFork(_, branches) -> if next_idx < branches.len {
+      next_tid = branches[next_idx] else #outOfBounds -> TermId(raw: 0);
+      #ok(s, #next(#eval(next_tid)), frames.push(#parFork(#all, tid, next_idx + 1, res1)))
+    } else {
+      (s1, tv) = session_alloc_val(s, #tuple(res1));
+      #ok(s1, #next(#apply(tv)), frames)
+    },
+    _ -> #err(#invalidTerm(tid)),
+  }
+};
+
+/// Evaluates `ParForkJoinMode::CancelOnFalse` / `CancelOnTrue` branch completion (`step_par_fork_cancel`).
+local step_par_fork_cancel(
+  s: EvalSession,
+  join_mode: ParForkJoinMode,
+  tid: TermId,
+  next_idx: int,
+  val: ValId,
+  frames: [Frame],
+) -> FrameStepRes = if val_is_atom(s.store.vals, val) { #ok(s, #next(#apply(val)), frames) } else {
+  match val_get(s.store.vals, val) {
+    #bool(b) -> {
+      absorb = match join_mode { #cancelOnTrue -> true, _ -> false };
+      if b == absorb {
+        (s1, bv) = session_alloc_val(s, #bool(absorb));
+        #ok(s1, #next(#apply(bv)), frames)
+      } else {
+        match term_get(s.arena, tid) {
+          #parFork(_, branches) -> if next_idx < branches.len {
+            next_tid = branches[next_idx] else #outOfBounds -> TermId(raw: 0);
+            #ok(s, #next(#eval(next_tid)), frames.push(#parFork(join_mode, tid, next_idx + 1, [])))
+          } else {
+            (s1, bv) = session_alloc_val(s, #bool(!absorb));
+            #ok(s1, #next(#apply(bv)), frames)
+          },
+          _ -> #err(#invalidTerm(tid)),
+        }
+      }
+    },
+    _ -> #err(#invalidCondition("par_fork_cancel")),
+  }
+};
+
+/// Applies a completed branch value to a `#parFork` continuation frame (`apply_par_fork_frame`).
+apply_par_fork_frame(
+  s: EvalSession,
+  frame: Frame,
+  val: ValId,
+  frames: [Frame],
+  in_disc: bool,
+) -> FrameStepRes = match frame {
+  #parFork(join_mode, tid, next_idx, results) -> if in_disc && value_contains_fix_pending(s.store.vals, val) {
+    (s1, pa) = session_fix_pending_atom(s);
+    #ok(s1, #next(#apply(pa)), frames)
+  } else {
+    match join_mode {
+      #speculativeSelect -> step_spec_select(s, tid, val, frames),
+      #all -> step_par_fork_all(s, tid, next_idx, val, results, frames),
+      _ -> step_par_fork_cancel(s, join_mode, tid, next_idx, val, frames),
+    }
+  },
+  _ -> #err(#invalidTerm(TermId(raw: 0))),
+};
+
+/// Collects final `DagSchedule` output bindings into a single value or tuple (`collect_dag_outputs`).
+local collect_dag_outputs(s: EvalSession, outputs: [SymId], frames: [Frame]) -> StepTargetRes = if outputs.len
+  == 1 {
+  sym = outputs[0] else #outOfBounds -> SymId(raw: 0);
+  if sym.raw in s.env {
+    v = s.env.get(sym.raw) else #notFound -> ValId(raw: 0);
+    #ok(s, #apply(v), frames)
+  } else { #err(#unboundVar(sym)) }
+} else {
+  st = loop i {
+    initial .vals: [ValId] = [];
+    initial .has_err = false;
+    initial .bad_sym = SymId(raw: 0);
+    while i < outputs.len && !has_err;
+    sym = outputs[i] else #outOfBounds -> SymId(raw: 0);
+    if sym.raw in s.env {
+      vals' = vals.push(s.env.get(sym.raw) else #notFound -> ValId(raw: 0));
+    } else {
+      has_err' = true;
+      bad_sym' = sym;
+    };
+  };
+  if st.has_err { #err(#unboundVar(st.bad_sym)) } else {
+    (s1, tv) = session_alloc_val(s, #tuple(st.vals));
+    #ok(s1, #apply(tv), frames)
+  }
+};
+
+/// Starts iterative evaluation of `Term::DagSchedule` (`start_dag_schedule`).
+start_dag_schedule(s: EvalSession, tid: TermId, frames: [Frame]) -> StepTargetRes = match term_get(
+  s.arena,
+  tid,
+) {
+  #dagSchedule(chunks, outputs) -> if chunks.len > 0 {
+    d = KernelDagChunk(bind: SymId(raw: 0), body: TermId(raw: 0));
+    first = chunks[0] else #outOfBounds -> d;
+    #ok(s, #eval(first.body), frames.push(#dagSchedule(tid, 0, first.bind)))
+  } else { collect_dag_outputs(s, outputs, frames) },
+  _ -> #err(#invalidTerm(tid)),
+};
+
+/// Applies one completed chunk value to a `#dagSchedule` frame (`apply_dag_schedule_frame`).
+apply_dag_schedule_frame(
+  s: EvalSession,
+  frame: Frame,
+  val: ValId,
+  frames: [Frame],
+  in_disc: bool,
+) -> FrameStepRes = match frame {
+  #dagSchedule(tid, cur_idx, bind) -> if in_disc && value_contains_fix_pending(s.store.vals, val) {
+    (s1, pa) = session_fix_pending_atom(s);
+    #ok(s1, #next(#apply(pa)), frames)
+  } else if val_is_atom(s.store.vals, val) { #ok(s, #next(#apply(val)), frames) } else {
+    prev = if bind.raw in s.env { opt_val_some(s.env.get(bind.raw) else #notFound -> ValId(raw: 0)) } else {
+      opt_val_none()
+    };
+    s1 = s with { env = s.env.set(bind.raw, val) };
+    fs1 = frames.push(#restoreBind(bind, prev));
+    match term_get(s1.arena, tid) {
+      #dagSchedule(chunks, outputs) -> {
+        next_idx = cur_idx + 1;
+        if next_idx < chunks.len {
+          d = KernelDagChunk(bind: SymId(raw: 0), body: TermId(raw: 0));
+          nxt = chunks[next_idx] else #outOfBounds -> d;
+          #ok(s1, #next(#eval(nxt.body)), fs1.push(#dagSchedule(tid, next_idx, nxt.bind)))
+        } else {
+          match collect_dag_outputs(s1, outputs, fs1) {
+            #err(e) -> #err(e),
+            #ok(s2, tgt, fs2) -> #ok(s2, #next(tgt), fs2),
+          }
+        }
+      },
+      _ -> #err(#invalidTerm(tid)),
+    }
+  },
+  _ -> #err(#invalidTerm(TermId(raw: 0))),
+};

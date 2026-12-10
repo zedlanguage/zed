@@ -1,0 +1,223 @@
+//! Content-addressed, target-validated `SimdKernelPlan` and read-only `SimdCodegenInspection`.
+//!
+//! Mirrors: crates/zed-codegen/src/simd/plan.rs
+
+import codegen.simd.types.{
+  SIMD_KERNEL_PLAN_DOMAIN,
+  SimdKernelOp,
+  SimdLowerError,
+  fast_div_params_validate,
+  simd_elem_bit_width,
+  simd_elem_is_float,
+  simd_elem_lanes_128,
+  simd_elem_tag,
+  simd_kernel_op_elem,
+  simd_kernel_op_requires_simd,
+  simd_kernel_op_tail_mode,
+  simd_tail_mode_tag,
+  simd_vec_bin_op_tag,
+};
+
+import codegen.strategy.profiles.{target_profile};
+
+import codegen.strategy.targets.{TargetKind, target_kind_tag};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+import rt.word_atoms.{i64_to_u64_bits};
+
+/// Content-addressed, target-validated native SIMD lowering plan.
+///
+/// ## Fields
+/// - [symbol]: Exported C-ABI kernel symbol name.
+/// - [target]: Exhaustive target architecture profile.
+/// - [op]: Lowered SIMD / `FastDiv` / bounds kernel operation.
+/// - [is_cryptosafe]: Whether `@cryptosafe` constant-time rules apply.
+/// - [is_affine_layout]: `true` iff backing storage obeys `is_affine == true`.
+/// - [plan_digest]: Deterministic 32-byte BLAKE3 [Digest].
+struct SimdKernelPlan {
+  symbol: Utf8String,
+  target: TargetKind,
+  op: SimdKernelOp,
+  is_cryptosafe: bool,
+  is_affine_layout: bool,
+  plan_digest: Digest,
+}
+
+/// Compiler-side read-only CLIF + native `vcode` inspection report for a lowered [SimdKernelPlan].
+///
+/// ## Fields
+/// - [symbol]: Exported kernel symbol.
+/// - [clif]: Deterministic SSA IR text.
+/// - [vcode]: Native instruction disassembly summary.
+/// - [code_bytes]: Lowered instruction byte estimate.
+/// - [uses_simd_types]: `true` when IR uses `f64x2`/`f32x4`/`i64x2`/`i32x4`.
+/// - [has_hw_div_op]: `true` when IR contains hardware integer division.
+/// - [has_unsigned_bounds_cmp]: `true` when IR contains unsigned `ult` bounds compare.
+struct SimdCodegenInspection {
+  symbol: Utf8String,
+  clif: Utf8String,
+  vcode: Utf8String,
+  code_bytes: int,
+  uses_simd_types: bool,
+  has_hw_div_op: bool,
+  has_unsigned_bounds_cmp: bool,
+}
+
+/// Validates C identifier syntax for [sym] matching Rust `check_symbol`.
+///
+/// ## Params
+/// - [sym]: Candidate symbol name.
+///
+/// ## Returns
+/// `#ok` or `#err(#invalidSymbol(...))`.
+local check_symbol(sym: Utf8String) -> #ok | #err(SimdLowerError) {
+  n = sym.byte_len;
+  if n == 0 { #err(#invalidSymbol("symbol must not be empty")) } else {
+    b0 = sym.byte_at(0) else #outOfBounds -> 0;
+    first_ok = b0 >= 65 && b0 <= 90 || b0 >= 97 && b0 <= 122 || b0 == 95;
+    if !first_ok { #err(#invalidSymbol("symbol must start with ASCII letter or underscore")) } else {
+      all_ok = loop i {
+        initial .ok = true;
+        while i < n && ok;
+        b = sym.byte_at(i) else #outOfBounds -> 0;
+        good = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95;
+        if !good {
+          ok' = false;
+        };
+      }.ok;
+      if !all_ok { #err(#invalidSymbol("symbol must contain only ASCII alphanumeric or underscore")) } else {
+        #ok
+      }
+    }
+  }
+}
+
+/// Folds [op] into framed BLAKE3 [h] matching Rust `hash_simd_op` byte-for-byte.
+///
+/// ## Params
+/// - [h]: Active framed [Hasher].
+/// - [op]: Kernel operation.
+///
+/// ## Returns
+/// Updated [Hasher].
+local hash_simd_op(h: Hasher, op: SimdKernelOp) -> Hasher = match op {
+  #mapAffine(elem, scale_bits, bias_bits, tail) -> h
+    .write_bytes([1, simd_elem_tag(elem), simd_tail_mode_tag(tail)])
+    .write_u64(scale_bits)
+    .write_u64(bias_bits),
+  #axpy(elem, tail) -> h.write_bytes([2, simd_elem_tag(elem), simd_tail_mode_tag(tail)]),
+  #stencil1D3Pt(elem, wl, wc, wr, tail) -> h
+    .write_bytes([3, simd_elem_tag(elem), simd_tail_mode_tag(tail)])
+    .write_u64(wl)
+    .write_u64(wc)
+    .write_u64(wr),
+  #canonicalTreeReduceSum(elem) -> h.write_bytes([4, simd_elem_tag(elem)]),
+  #slpPackedBinOp(elem, bop, lanes) -> h.write_bytes(
+    [5, simd_elem_tag(elem), simd_vec_bin_op_tag(bop), lanes],
+  ),
+  #maskedEvlCopyScale(elem, scale_bits) -> h.write_bytes([6, simd_elem_tag(elem)]).write_u64(scale_bits),
+  #fastDivLoop(params) -> h
+    .write_u8(7)
+    .write_u64(i64_to_u64_bits(params.divisor))
+    .write_u64(params.magic_mul)
+    .write_bytes([if params.is_power_of_two then 1 else 0, params.pow2_shift, params.post_shift]),
+  #unsignedBoundsRead(elem_is_i64) -> h.write_bytes([8, if elem_is_i64 then 1 else 0]),
+};
+
+/// Re-validates [plan] against `target_profile(plan.target)` fail-closed.
+///
+/// ## Params
+/// - [plan]: Plan to validate.
+///
+/// ## Returns
+/// `#ok` or `#err(SimdLowerError)`.
+simd_kernel_plan_validate(plan: SimdKernelPlan) -> #ok | #err(SimdLowerError) {
+  match check_symbol(plan.symbol) {
+    #err(e) -> #err(e),
+    #ok -> {
+      profile = target_profile(plan.target);
+      if simd_kernel_op_requires_simd(plan.op) && !plan.is_affine_layout {
+        #err(#nonAffineSwizzleBlocked)
+      } else {
+        elem_err: #none | #some(SimdLowerError) = match simd_kernel_op_elem(plan.op) {
+          #none -> #none,
+          #some(elem) -> if plan.is_cryptosafe && simd_elem_is_float(elem) {
+            #some(#cryptosafeFloatForbidden(elem))
+          } else if profile.simd_lane_bits == 0 {
+            #some(#targetBlocker(plan.target, "native_simd", "target has simd_lane_bits == 0"))
+          } else if simd_elem_is_float(elem) && !profile.has_hw_fpu {
+            #some(#targetBlocker(plan.target, "hw_fpu", "target lacks hardware FPU for float SIMD"))
+          } else if elem == #f64 && !profile.supports_f64 {
+            #some(#targetBlocker(plan.target, "native_f64", "target lacks native f64 hardware support"))
+          } else { #none },
+        };
+        match elem_err {
+          #some(e) -> #err(e),
+          #none -> {
+            evl_bad = match simd_kernel_op_tail_mode(plan.op) {
+              #some(#evlPredicated) -> !profile.has_evl_predication,
+              _ -> false,
+            };
+            if evl_bad {
+              #err(
+                #targetBlocker(plan.target, "evl_predication", "target lacks hardware EVL lane predication"),
+              )
+            } else {
+              match plan.op {
+                #slpPackedBinOp(elem, _, lanes) -> {
+                  min_l = simd_elem_lanes_128(elem);
+                  ok_l = (lanes == 2 || lanes == 4 || lanes == 8) && lanes >= min_l && lanes mod min_l == 0;
+                  if !ok_l { #err(#invalidSlpLanes(elem, lanes)) } else if lanes * simd_elem_bit_width(elem)
+                    > profile.simd_lane_bits {
+                    #err(
+                      #targetBlocker(
+                        plan.target,
+                        "simd_width",
+                        "SLP packed width exceeds target native simd_lane_bits",
+                      ),
+                    )
+                  } else { #ok }
+                },
+                #fastDivLoop(params) -> fast_div_params_validate(params),
+                _ -> #ok,
+              }
+            }
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Constructs and immediately validates a [SimdKernelPlan] with exact BLAKE3 `plan_digest`.
+///
+/// Matches Rust `SimdKernelPlan::new` bit-for-bit.
+///
+/// ## Params
+/// - [symbol]: Exported C-ABI symbol name.
+/// - [target]: Target architecture kind.
+/// - [op]: Kernel operation.
+/// - [is_cryptosafe]: Whether `@cryptosafe` rules apply.
+/// - [is_affine_layout]: `true` for affine layouts.
+///
+/// ## Returns
+/// `#ok(SimdKernelPlan)` or `#err(SimdLowerError)`.
+simd_kernel_plan_new(
+  symbol: Utf8String,
+  target: TargetKind,
+  op: SimdKernelOp,
+  is_cryptosafe: bool,
+  is_affine_layout: bool,
+) -> #ok(SimdKernelPlan) | #err(SimdLowerError) {
+  h0 = hasher_with_domain(SIMD_KERNEL_PLAN_DOMAIN)
+    .write_str(symbol)
+    .write_bytes(
+      [target_kind_tag(target), if is_cryptosafe then 1 else 0, if is_affine_layout then 1 else 0],
+    );
+  digest = hash_simd_op(h0, op).finish;
+  plan = SimdKernelPlan(symbol:, target:, op:, is_cryptosafe:, is_affine_layout:, plan_digest: digest);
+  match simd_kernel_plan_validate(plan) { #err(e) -> #err(e), #ok -> #ok(plan) }
+}

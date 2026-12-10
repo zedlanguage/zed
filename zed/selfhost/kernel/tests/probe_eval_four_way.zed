@@ -1,0 +1,71 @@
+//! Lightweight 4-way (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`) probe exercising
+//! all 24 Half-2 modules through `kernel.eval_lite` (`zed/selfhost/kernel/tests/probe_eval_four_way.zed`).
+
+import kernel.eval_lite.{eval_session_eval_lite, eval_session_eval_raw_lite};
+
+import kernel.eval_state.{eval_session_new};
+
+import kernel.eval_types.{EvalConfig, eval_config_default};
+
+import kernel.port.{memory_ports_new};
+
+import kernel.tests.probe_eval_util.{EvalCtx, ctx_int, ctx_new, ctx_sym, ctx_term, encode_eval_res};
+
+import kernel.value_types.{TermId, val_family_raw};
+
+/// Builds a compact multi-generator kernel program combining `Fam`, `Map`, `Discard`, `Fold`, `Fix`, `Gen`,
+/// and `ParFork` for 4-way `< 1 MB` stripped AOT ELF verification (`build_four_way_term`).
+local build_four_way_term(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
+  (c1, sk) = ctx_sym(c0, "k");
+  (c2, sv) = ctx_sym(c1, "v");
+  (c3, sf) = ctx_sym(c2, "f");
+  (c4, ss) = ctx_sym(c3, "s");
+  (c5, t_0) = ctx_int(c4, 0);
+  (c6, t_1) = ctx_int(c5, 1);
+  (c7, t_2) = ctx_int(c6, 2);
+  (c8, t_n) = ctx_int(c7, n);
+  (c9, t_r) = ctx_term(c8, #range(t_0, t_n, false));
+  (c10, t_vk) = ctx_term(c9, #var(sk));
+  (c11, t_vv) = ctx_term(c10, #var(sv));
+  (c12, t_vf) = ctx_term(c11, #var(sf));
+  (c13, t_vs) = ctx_term(c12, #var(ss));
+  (c14, t_fam) = ctx_term(c13, #fam(t_r, sk, t_vk));
+  (c15, t_vp1) = ctx_term(c14, #prim(#add, [t_vv, t_1]));
+  (c16, t_map) = ctx_term(c15, #reindex(t_fam, sk, sv, t_vk, t_vp1, #identity));
+  (c17, t_gt2) = ctx_term(c16, #prim(#gt, [t_vv, t_2]));
+  (c18, t_disc) = ctx_term(c17, #discard(t_map, sk, sv, t_gt2, #shallow));
+  (c19, t_fold) = ctx_term(c18, #fold(t_disc, #prim(#add), t_0, 1, #default));
+  (c20, t_lt2) = ctx_term(c19, #prim(#lt, [t_vk, t_2]));
+  (c21, t_km1) = ctx_term(c20, #prim(#sub, [t_vk, t_1]));
+  (c22, t_km2) = ctx_term(c21, #prim(#sub, [t_vk, t_2]));
+  (c23, t_f1) = ctx_term(c22, #prim(#at, [t_vf, t_km1]));
+  (c24, t_f2) = ctx_term(c23, #prim(#at, [t_vf, t_km2]));
+  (c25, t_fsum) = ctx_term(c24, #prim(#add, [t_f1, t_f2]));
+  (c26, t_fbody) = ctx_term(c25, #ifExpr(t_lt2, t_1, t_fsum));
+  (va_e, v_ef) = val_family_raw(c26.va, []);
+  (c26b, t_ef) = ctx_term(c26 with { va = va_e }, #lit(v_ef));
+  (c27, t_fix) = ctx_term(c26b, #fix(sf, t_ef, t_fbody, #definedness(sk, t_r)));
+  (c28, t_flast) = ctx_term(c27, #prim(#last, [t_fix]));
+  (c29, t_sp1) = ctx_term(c28, #prim(#add, [t_vs, t_1]));
+  (c30, t_glt) = ctx_term(c29, #prim(#lt, [t_vs, t_n]));
+  (c31, t_gen) = ctx_term(c30, #gen(ss, #none, t_0, t_sp1, t_glt, #before));
+  (c32, t_gsum) = ctx_term(c31, #prim(#sum, [t_gen]));
+  (c33, t_pf) = ctx_term(c32, #parFork(#all, [t_fold, t_flast, t_gsum]));
+  ctx_term(c33, #tuple([t_fold, t_flast, t_gsum, t_pf]))
+}
+
+/// Evaluates the multi-generator program through `eval_session_eval_lite` under `Pull` and `Rounds`
+/// schedules, plus a raw lazy family check via `eval_session_eval_raw_lite` (`probe_eval_four_way`).
+probe_eval_four_way(n: int) -> [int] {
+  (c, root) = build_four_way_term(ctx_new(), n);
+  s_pull = eval_session_new(c.ta, c.va, Map(), memory_ports_new(), c.atoms, eval_config_default());
+  r_pull = encode_eval_res(eval_session_eval_lite(s_pull, root));
+  cfg_r = EvalConfig(has_fuel: false, fuel: 0, fix_schedule: #rounds);
+  s_rnd = eval_session_new(c.ta, c.va, Map(), memory_ports_new(), c.atoms, cfg_r);
+  r_rnd = encode_eval_res(eval_session_eval_lite(s_rnd, root));
+  (c2, t_0) = ctx_int(ctx_new(), 0);
+  (c3, t_inf) = ctx_term(c2, #range(t_0, #none, false));
+  s_raw = eval_session_new(c3.ta, c3.va, Map(), memory_ports_new(), c3.atoms, eval_config_default());
+  r_raw = encode_eval_res(eval_session_eval_raw_lite(s_raw, t_inf));
+  r_pull.concat(r_rnd).concat(r_raw)
+}

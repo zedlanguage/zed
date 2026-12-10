@@ -1,0 +1,318 @@
+//! Zhegalkin / `BoolRing` Algebraic Normal Form (`anf`) and greedy literal factoring (`collect`).
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/bool_anf.rs (`§9.2`) in pure `SyntaxMode::DotAssign` Zed with
+//! pre-allocation `WorkBudget` refusal, failure-safety checks (`MayFailOperand`), and greedy common-literal
+//! factoring delegated to `bool_collect`.
+//!
+//! Invariants: ANF polynomials are XORs of distinct monomials in the canonical order of `cmp_anf_mono`, so
+//! equal Boolean functions over the same atoms give the same list; operands that may fail are refused with
+//! `MayFailOperand` before any rewrite; a product whose predicted size exceeds twice the budget is refused
+//! before allocation, and the parity map refuses once it holds more than `budget.limit` monomials.
+//! Complexity: $O(|a| \cdot |b|)$ monomial products per `anf_mul`, each costing $O(\text{atoms})$, bounded by
+//! the budget; $O(|a| + |b|)$ per `anf_xor`.
+
+import opt.symbolic.arena.{SymArena, sym_and, sym_arena_digest, sym_arena_get, sym_xor};
+
+import opt.symbolic.arena_node.{sn_and, sn_not, sn_or, sn_xor};
+
+import opt.symbolic.arena_ops.{sym_may_fail_expr};
+
+import opt.symbolic.arena_pred.{
+  SymTransformOutcome,
+  bool_const,
+  is_bool_false,
+  is_bool_true,
+  sym_outcome_err,
+  sym_outcome_ok,
+};
+
+import opt.symbolic.assumptions.{BinderAssumptions};
+
+import opt.symbolic.bool_anf_map.{
+  AnfMono,
+  AnfPoly,
+  anf_mono_one,
+  anf_pmap_finish,
+  anf_pmap_new,
+  anf_pmap_toggle,
+  anf_poly_empty,
+  cmp_anf_mono,
+};
+
+import opt.symbolic.bool_collect.{collect_impl};
+
+import opt.symbolic.bool_nnf.{check_bool_carrier, make_bool_result, postorder_bool};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  WorkBudget,
+  ref_budget_exceeded,
+  ref_invalid_sym_id,
+  ref_may_fail_operand,
+  refusal_is_err,
+  refusal_ok,
+  rule_bool_anf,
+};
+
+import zir.arr.{concat_ints, get_int, sort_dedup_ints};
+
+/// Memo table mapping `SymId` to evaluated `AnfPoly` in $O(1)$ lookup time.
+///
+/// ## Fields
+/// - [idx]: `Map(int, int)` from `SymId` to dense index in [polys].
+/// - [polys]: dense array of `AnfPoly` values.
+struct AnfMemo { idx: Map(int, int), polys: [AnfPoly] }
+
+/// Inserts `(id -> p)` into [m].
+local amemo_insert(m: AnfMemo, id: int, p: AnfPoly) -> AnfMemo {
+  slot = m.polys.len;
+  AnfMemo(idx: m.idx.set(id, slot), polys: m.polys.push(p))
+}
+
+/// Looks up the `AnfMono` slice for [id] in [m], returning `[]` when absent.
+local amemo_get(m: AnfMemo, id: int) -> [AnfMono] {
+  slot = m.idx.get(id) else #notFound -> -1;
+  if slot >= 0 { (m.polys[slot] else #outOfBounds -> anf_poly_empty()).monos } else { [] }
+}
+
+/// Appends tail slice `src[start..]` onto [out] respecting [limit].
+local anf_xor_tail(out: [AnfMono], src: [AnfMono], start: int, limit: int) -> ([AnfMono], SymRefusal) {
+  res = loop {
+    initial idx = start;
+    initial .acc = out;
+    initial .err = refusal_ok();
+    while idx < src.len && !refusal_is_err(err);
+    if acc.len >= limit {
+      err' = ref_budget_exceeded("anf", acc.len + 1, limit);
+    } else {
+      acc' = acc.push(src[idx] else #outOfBounds -> anf_mono_one());
+      idx' = idx + 1;
+    };
+  };
+  (res.acc, res.err)
+}
+
+/// Computes GF(2) symmetric difference `a xor b` of two sorted `AnfMono` slices under [budget].
+///
+/// ## Params
+/// - [a]: left sorted `AnfMono` array.
+/// - [b]: right sorted `AnfMono` array.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(result_monos, refusal)`.
+local anf_xor(a: [AnfMono], b: [AnfMono], budget: WorkBudget) -> ([AnfMono], SymRefusal) {
+  lim = budget.limit;
+  m = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [AnfMono] = [];
+    initial .err = refusal_ok();
+    while i < a.len && j < b.len && !refusal_is_err(err);
+    ma = a[i] else #outOfBounds -> anf_mono_one();
+    mb = b[j] else #outOfBounds -> anf_mono_one();
+    ord = cmp_anf_mono(ma, mb);
+    if ord < 0 {
+      if out.len >= lim {
+        err' = ref_budget_exceeded("anf", out.len + 1, lim);
+      } else {
+        out' = out.push(ma);
+        i' = i + 1;
+      };
+    } else if ord > 0 {
+      if out.len >= lim {
+        err' = ref_budget_exceeded("anf", out.len + 1, lim);
+      } else {
+        out' = out.push(mb);
+        j' = j + 1;
+      };
+    } else {
+      // Equal monomials cancel mod 2 (`m xor m == 0`).
+      i' = i + 1;
+      j' = j + 1;
+    };
+  };
+  if refusal_is_err(m.err) { ([], m.err) } else {
+    (t1, e1) = anf_xor_tail(m.out, a, m.i, lim);
+    if refusal_is_err(e1) then ([], e1) else anf_xor_tail(t1, b, m.j, lim)
+  }
+}
+
+/// Computes GF(2) Boolean ring product `a * b` (idempotent conjunction) under [budget].
+///
+/// ## Params
+/// - [a]: left sorted `AnfMono` array.
+/// - [b]: right sorted `AnfMono` array.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(result_monos, refusal)`.
+local anf_mul(a: [AnfMono], b: [AnfMono], budget: WorkBudget) -> ([AnfMono], SymRefusal) {
+  if a.len == 0 || b.len == 0 { ([], refusal_ok()) } else {
+    predicted = a.len * b.len;
+    if predicted > budget.limit * 2 { ([], ref_budget_exceeded("anf", predicted, budget.limit)) } else {
+      res = loop i {
+        initial .pm = anf_pmap_new();
+        initial .err = refusal_ok();
+        while i < a.len && !refusal_is_err(err);
+        ma = a[i] else #outOfBounds -> anf_mono_one();
+        inner = loop j {
+          initial .p2 = pm;
+          initial .e2 = refusal_ok();
+          while j < b.len && !refusal_is_err(e2);
+          mb = b[j] else #outOfBounds -> anf_mono_one();
+          prod = AnfMono(atoms: sort_dedup_ints(concat_ints(ma.atoms, mb.atoms)));
+          (p3, over) = anf_pmap_toggle(p2, prod, budget.limit);
+          if over {
+            e2' = ref_budget_exceeded("anf", p3.entries.len, budget.limit);
+          } else {
+            p2' = p3;
+          };
+        };
+        pm' = inner.p2;
+        err' = inner.e2;
+      };
+      if refusal_is_err(res.err) { ([], res.err) } else { (anf_pmap_finish(res.pm), refusal_ok()) }
+    }
+  }
+}
+
+/// Emits a canonical ANF monomial list back into [arena] as XOR of positive conjunctions.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag (`Bool` or `Int`).
+/// - [terms]: sorted `AnfMono` array.
+///
+/// ## Returns
+/// `(updated_arena, root_sym_id)`.
+local emit_anf(arena: SymArena, carrier: int, terms: [AnfMono]) -> (SymArena, int) {
+  if terms.len == 0 { bool_const(arena, carrier, false) } else {
+    built_res = loop i {
+      initial .ar = arena;
+      initial .built: [int] = [];
+      while i < terms.len;
+      m = terms[i] else #outOfBounds -> anf_mono_one();
+      if m.atoms.len == 0 {
+        (a1, c1) = bool_const(ar, carrier, true);
+        ar' = a1;
+        built' = built.push(c1);
+      } else {
+        a0 = get_int(m.atoms, 0, 0);
+        conj = loop {
+          initial j = 1;
+          initial .a_in = ar;
+          initial .acc = a0;
+          while j < m.atoms.len;
+          (a1, nxt) = sym_and(a_in, acc, get_int(m.atoms, j, 0));
+          a_in' = a1;
+          acc' = nxt;
+          j' = j + 1;
+        };
+        ar' = conj.a_in;
+        built' = built.push(conj.acc);
+      };
+    };
+    b0 = get_int(built_res.built, 0, 0);
+    fin = loop {
+      initial k = 1;
+      initial .ar = built_res.ar;
+      initial .acc = b0;
+      while k < built_res.built.len;
+      (a1, nxt) = sym_xor(ar, acc, get_int(built_res.built, k, 0));
+      ar' = a1;
+      acc' = nxt;
+      k' = k + 1;
+    };
+    (fin.ar, fin.acc)
+  }
+}
+
+/// Zhegalkin / `BoolRing` Algebraic Normal Form (`anf`, XOR of sorted positive conjunctions).
+///
+/// Mirrors Rust `bool_anf::anf` with failure-safety check and pre-allocation budget refusal.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+anf(arena: SymArena, root: int, assumptions: BinderAssumptions, budget: WorkBudget) -> SymTransformOutcome {
+  match sym_arena_digest(arena, root) {
+    #none -> sym_outcome_err(arena, ref_invalid_sym_id(root)),
+    init_d -> {
+      (carrier, cerr) = check_bool_carrier(arena, root);
+      if refusal_is_err(cerr) { sym_outcome_err(arena, cerr) } else if sym_may_fail_expr(
+        arena,
+        root,
+        assumptions,
+      ) { sym_outcome_err(arena, ref_may_fail_operand("anf", root)) } else {
+        (order, oerr) = postorder_bool(arena, root, "anf", budget);
+        if refusal_is_err(oerr) { sym_outcome_err(arena, oerr) } else {
+          res = loop i {
+            initial .memo = AnfMemo(idx: Map(), polys: []);
+            initial .err = refusal_ok();
+            while i < order.len && !refusal_is_err(err);
+            id = get_int(order, i, 0);
+            match sym_arena_get(arena, id) {
+              #none -> {
+                err' = ref_invalid_sym_id(id);
+              },
+              nd -> {
+                (poly, e1) = if is_bool_false(arena, carrier, id) { ([], refusal_ok()) } else if is_bool_true(
+                  arena,
+                  carrier,
+                  id,
+                ) { ([anf_mono_one()], refusal_ok()) } else if nd.tag == sn_not() {
+                  anf_xor(amemo_get(memo, nd.lhs), [anf_mono_one()], budget)
+                } else if nd.tag == sn_xor() {
+                  anf_xor(amemo_get(memo, nd.lhs), amemo_get(memo, nd.rhs), budget)
+                } else if nd.tag == sn_and() {
+                  anf_mul(amemo_get(memo, nd.lhs), amemo_get(memo, nd.rhs), budget)
+                } else if nd.tag == sn_or() {
+                  pa = amemo_get(memo, nd.lhs);
+                  pb = amemo_get(memo, nd.rhs);
+                  (prod, ep) = anf_mul(pa, pb, budget);
+                  if refusal_is_err(ep) { ([], ep) } else {
+                    (sum, es) = anf_xor(pa, pb, budget);
+                    if refusal_is_err(es) then ([], es) else anf_xor(sum, prod, budget)
+                  }
+                } else { ([AnfMono(atoms: [id])], refusal_ok()) };
+                if refusal_is_err(e1) {
+                  err' = e1;
+                } else {
+                  memo' = amemo_insert(memo, id, AnfPoly(monos: poly));
+                };
+              },
+            };
+          };
+          if refusal_is_err(res.err) { sym_outcome_err(arena, res.err) } else {
+            terms = amemo_get(res.memo, root);
+            (a1, expr) = emit_anf(arena, carrier, terms);
+            sym_outcome_ok(a1, make_bool_result(a1, init_d, expr, rule_bool_anf()))
+          }
+        }
+      }
+    },
+  }
+}
+
+/// Greedy common-literal factoring (`collect`, `§9.2`), forwarding to `bool_collect`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+collect(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  budget: WorkBudget,
+) -> SymTransformOutcome = collect_impl(arena, root, assumptions, budget);

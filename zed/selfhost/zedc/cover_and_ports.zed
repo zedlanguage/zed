@@ -1,0 +1,302 @@
+//! Runtime branch/failure-site coverage (`zedc cover`) and linear `O(|V| + |E|)` call-graph port auditing
+//! (`zedc ports`).
+//!
+//! Mirrors: crates/zedc/src/cover_and_ports.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+  jw_str_val,
+};
+
+import zedc.core.text.{str_join};
+
+import zedc.cover_and_ports.runtime.{push_zir_child_regions};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.ir_ops.{NodeKind, PortOp};
+
+/// CLI arguments for `zedc cover`.
+///
+/// Mirrors `CoverArgs`.
+///
+/// ## Fields
+/// - [file]: Path to the `.zed` entry source file.
+/// - [json]: Emit `zedc.cover.v1` JSON instead of plain text.
+/// - [dot_assign]: Parse using `#dotAssign`.
+struct CoverArgs { file: Utf8String, json: bool, dot_assign: bool }
+
+/// CLI arguments for `zedc ports`.
+///
+/// Mirrors `PortsArgs`.
+///
+/// ## Fields
+/// - [file]: Path to the `.zed` entry source file.
+/// - [json]: Emit `zedc.ports.v1` JSON instead of plain text.
+/// - [dot_assign]: Parse using `#dotAssign`.
+struct PortsArgs { file: Utf8String, json: bool, dot_assign: bool }
+
+/// One reachable external port call together with its shortest call path from entry.
+///
+/// Mirrors `PortAuditEntry`.
+///
+/// ## Fields
+/// - [port]: External port name.
+/// - [op]: Operation label (`"push"`, `"read"`, or `"sync"`).
+/// - [shortest_path]: Shortest function call chain from entry/root to the invoking function.
+struct PortAuditEntry { port: Utf8String, op: Utf8String, shortest_path: [Utf8String] }
+
+/// Maps a ZIR [PortOp] to its canonical audit label.
+///
+/// Mirrors `port_op_label`.
+///
+/// ## Params
+/// - [op]: ZIR port operation.
+///
+/// ## Returns
+/// `"push"`, `"read"`, or `"sync"`.
+port_op_label(op: PortOp) -> Utf8String = match op { #push -> "push", #read -> "read", #sync -> "sync" };
+
+/// Re-exports `push_zir_child_regions` matching `cover_and_ports::push_child_regions`.
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [kind]: Node kind.
+/// - [stk]: Region traversal stack.
+///
+/// ## Returns
+/// Updated stack.
+push_child_regions(m: ZirModule, kind: NodeKind, stk: [RegionId]) -> [RegionId] {
+  push_zir_child_regions(m, kind, stk)
+}
+
+/// Scans one function body region iteratively for direct call targets and `PortCall` instructions.
+local scan_func_calls_and_ports(m: ZirModule, it: StringInterner, root: RegionId) -> (
+  [FuncId],
+  [(Utf8String, Utf8String)],
+) {
+  st = loop {
+    initial stk: [RegionId] = [root];
+    initial .calls: [FuncId] = [];
+    initial .ports: [(Utf8String, Utf8String)] = [];
+    while stk.len > 0;
+    empty_stk: [RegionId] = [];
+    (stk', calls', ports') = match stk.pop() {
+      #empty -> (empty_stk, calls, ports),
+      (rest, rid) -> match m.regions[rid] {
+        #outOfBounds -> (rest, calls, ports),
+        reg -> {
+          inner = loop ni {
+            initial .s = rest;
+            initial .cs = calls;
+            initial .ps = ports;
+            while ni < reg.nodes.len;
+            nid = reg.nodes[ni] else #outOfBounds -> -1;
+            (s', cs', ps') = match m.nodes[nid] {
+              #outOfBounds -> (s, cs, ps),
+              nd -> {
+                s2 = push_zir_child_regions(m, nd.kind, s);
+                match nd.kind {
+                  #apply(#direct(dst)) -> (s2, cs.push(dst), ps),
+                  #portCall(port, op) -> (
+                    s2,
+                    cs,
+                    ps.push((interner_resolve_or_empty(it, port), port_op_label(op))),
+                  ),
+                  _ -> (s2, cs, ps),
+                }
+              },
+            };
+          };
+          (inner.s, inner.cs, inner.ps)
+        },
+      },
+    };
+  };
+  (st.calls, st.ports)
+}
+
+/// Reconstructs the shortest call chain from root to [leaf] via the BFS [parent] table (`-1` = root).
+local reconstruct_call_path(m: ZirModule, it: StringInterner, parent: [int], leaf: int) -> [Utf8String] {
+  rev = loop {
+    initial cur = leaf;
+    initial .acc: [Utf8String] = [];
+    initial steps = 0;
+    while cur >= 0 && steps <= parent.len;
+    nm = match m.funcs[cur] { #outOfBounds -> "?", f -> interner_resolve_or_empty(it, f.name) };
+    acc' = acc.push(nm);
+    cur' = parent[cur] else #outOfBounds -> -1;
+    steps' = steps + 1;
+  }.acc;
+  loop {
+    initial i = rev.len - 1;
+    initial .out: [Utf8String] = [];
+    while i >= 0;
+    out' = out.push(rev[i] else #outOfBounds -> "?");
+    i' = i - 1;
+  }.out
+}
+
+/// Seeds the BFS root queue and visited vector from `m.entry` (or all exported functions).
+local seed_port_bfs(m: ZirModule, n: int) -> ([int], [bool]) {
+  vis0 = fill_bools(n, false);
+  match m.entry {
+    #some(entry) -> if entry >= 0 && entry < n { ([entry], set_bool(vis0, entry, true)) } else { ([], vis0) },
+    #none -> {
+      st = loop fid {
+        initial .q: [int] = [];
+        initial .vis = vis0;
+        while fid < n;
+        exported = match m.funcs[fid] { #outOfBounds -> false, f -> f.exported };
+        if exported {
+          q' = q.push(fid);
+          vis' = set_bool(vis, fid, true);
+        };
+      };
+      (st.q, st.vis)
+    },
+  }
+}
+
+/// Runs linear `O(|V| + |E|)` call-graph BFS collecting every reachable `PortCall` and its shortest path.
+///
+/// Mirrors `audit_zir_ports` 1-to-1 with Perceus `RC=1` in-place `set_bool`/`set_int` updates.
+///
+/// ## Params
+/// - [m]: Residual ZIR module.
+/// - [it]: Symbol interner.
+///
+/// ## Returns
+/// Deterministic array of [PortAuditEntry] records.
+audit_zir_ports(m: ZirModule, it: StringInterner) -> [PortAuditEntry] {
+  n = m.funcs.len;
+  scanned = loop fid {
+    initial .callees: [[FuncId]] = [];
+    initial .func_ports: [[(Utf8String, Utf8String)]] = [];
+    while fid < n;
+    res = match m.funcs[fid] { #outOfBounds -> ([], []), f -> scan_func_calls_and_ports(m, it, f.body) };
+    (cs, ps) = res;
+    callees' = callees.push(cs);
+    func_ports' = func_ports.push(ps);
+  };
+  (q0, vis0) = seed_port_bfs(m, n);
+  bfs = loop {
+    initial .q = q0;
+    initial .head = 0;
+    initial .vis = vis0;
+    initial .parent = fill_ints(n, -1);
+    while head < q.len;
+    cur = q[head] else #outOfBounds -> -1;
+    empty_adj: [FuncId] = [];
+    adj = scanned.callees[cur] else #outOfBounds -> empty_adj;
+    step = loop k {
+      initial .qq = q;
+      initial .vv = vis;
+      initial .pp = parent;
+      while k < adj.len;
+      dst = adj[k] else #outOfBounds -> -1;
+      if dst >= 0 && dst < n && !(vv[dst] else #outOfBounds -> true) {
+        vv' = set_bool(vv, dst, true);
+        pp' = set_int(pp, dst, cur);
+        qq' = qq.push(dst);
+      };
+    };
+    q' = step.qq;
+    vis' = step.vv;
+    parent' = step.pp;
+    head' = head + 1;
+  };
+  loop fid {
+    initial .out: [PortAuditEntry] = [];
+    while fid < n;
+    visited = bfs.vis[fid] else #outOfBounds -> false;
+    empty_ports: [(Utf8String, Utf8String)] = [];
+    ports = scanned.func_ports[fid] else #outOfBounds -> empty_ports;
+    if visited && ports.len > 0 {
+      path = reconstruct_call_path(m, it, bfs.parent, fid);
+      out' = loop pi {
+        initial .acc = out;
+        while pi < ports.len;
+        pair = ports[pi] else #outOfBounds -> ("", "");
+        (pname, op) = pair;
+        acc' = acc.push(PortAuditEntry(port: pname, op:, shortest_path: path));
+      }.acc;
+    };
+  }.out
+}
+
+/// Renders plain-text output for `zedc ports`.
+///
+/// ## Params
+/// - [file]: Entry file label.
+/// - [entries]: Audited port call entries.
+///
+/// ## Returns
+/// Formatted plain-text capability audit.
+render_ports_plain(file: Utf8String, entries: [PortAuditEntry]) -> Utf8String {
+  if entries.len == 0 { "ports " ++ file ++ ": 0 external ports reachable (pure; host_path_leaks=0)" } else {
+    hdr = "ports "
+      ++ file
+      ++ ": "
+      ++ diag_int_dec(entries.len)
+      ++ " reachable port call(s) (host_path_leaks=0)";
+    lines = loop i {
+      initial .acc: [Utf8String] = [hdr];
+      while i < entries.len;
+      acc' = match entries[i] {
+        #outOfBounds -> acc,
+        e -> acc.push("  port=" ++ e.port ++ " op=" ++ e.op ++ " path=" ++ str_join(e.shortest_path, " -> ")),
+      };
+    }.acc;
+    str_join(lines, "\n")
+  }
+}
+
+/// Renders `zedc.ports.v1` JSON output for `zedc ports --json`.
+///
+/// Mirrors `render_ports_json` byte-for-byte.
+///
+/// ## Params
+/// - [file]: Entry file label.
+/// - [entries]: Audited port call entries.
+///
+/// ## Returns
+/// Deterministic RFC-8259 JSON string.
+render_ports_json(file: Utf8String, entries: [PortAuditEntry]) -> Utf8String {
+  w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.ports.v1"), "file", file);
+  w1 = jw_field_str(jw_field_int(w0, "host_path_leaks", 0), "tcb_scope", "explicit-capability-grants-only");
+  w2 = jw_begin_field_arr(w1, "ports");
+  w3 = loop i {
+    initial .w = w2;
+    while i < entries.len;
+    w' = match entries[i] {
+      #outOfBounds -> w,
+      e -> {
+        p0 = jw_field_str(jw_field_str(jw_begin_obj(w), "port", e.port), "op", e.op);
+        a0 = jw_begin_field_arr(p0, "shortest_path");
+        a1 = loop si {
+          initial .aw = a0;
+          while si < e.shortest_path.len;
+          aw' = jw_str_val(aw, e.shortest_path[si] else #outOfBounds -> "");
+        }.aw;
+        jw_end_obj(jw_end_arr(a1))
+      },
+    };
+  }.w;
+  jw_finish(jw_end_obj(jw_end_arr(w3)))
+}

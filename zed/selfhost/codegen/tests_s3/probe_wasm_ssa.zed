@@ -1,0 +1,180 @@
+//! Pure-Zed differential probes for Wasm WAT lowering, fuel SCCs, tail calls, TRMC, tree-shake, and SSA.
+
+import codegen.rt_symbols.{declare_rt_symbols};
+
+import codegen.s3_core.abi.{atom_table_from_interner};
+
+import codegen.s3_core.clif_ir.{ir_module_new};
+
+import codegen.s3_core.opt_plan.{module_opt_plan_default};
+
+import codegen.s3_core.zir_nav.{s3_func_at};
+
+import codegen.ssa_lower.{lower_module};
+
+import codegen.ssa_lower_fuel.scc.{
+  fuel_limits_insert,
+  fuel_limits_new,
+  fuel_scc_effective_limit,
+  fuel_scc_id_of,
+  fuel_scc_in_same_scc,
+  fuel_scc_plan_build,
+};
+
+import codegen.ssa_prim.{prim_opcode};
+
+import codegen.ssa_share.{analyze_and_verify_share_plan, derive_share_roots};
+
+import codegen.tail_call.{analyze_func_tail_calls_unopt, func_tail_plan_count};
+
+import codegen.tree_shake_cg.{defensive_shake_if_needed, invert_func_remap, prepare_module_with_overrides};
+
+import codegen.trmc_validate.{validate_trmc_hole_ops};
+
+import codegen.wasm.{wasm_error_display, wasm_lower_wat};
+
+import intern.interner.{interner_new};
+
+import num.error.{int_dec_str};
+
+import zir.codec_bin.{decode_binary};
+
+import zir.rc_insert.{plan_module_rc};
+
+/// Decodes binary ZIR bytes and lowers them to exact WebAssembly WAT text (`wasi` or `standalone`).
+///
+/// ## Params
+/// - [bs]: Canonical ZIR binary bytes (`0..=255`).
+/// - [is_wasi]: `true` for `#wasi`, `false` for `#standalone`.
+///
+/// ## Returns
+/// `"ok:" ++ wat_text` or `"err:" ++ error_message`.
+probe_wasm_lower_wat(bs: [int], is_wasi: bool) -> Utf8String {
+  p0 = atom_table_from_interner(interner_new());
+  (it0, atoms) = p0;
+  match decode_binary(bs, it0) {
+    #err(_) -> "err:decode",
+    fx -> {
+      (it1, zir) = fx;
+      host = if is_wasi then #wasi else #standalone;
+      match wasm_lower_wat(zir, it1, atoms, host) {
+        #err(e) -> "err:" ++ wasm_error_display(e),
+        #ok(wat) -> "ok:" ++ wat,
+      }
+    },
+  }
+}
+
+/// Decodes binary ZIR bytes and reports per-function self-tail-call counts (`"c0,c1,..."`).
+///
+/// ## Params
+/// - [bs]: Canonical ZIR binary bytes (`0..=255`).
+///
+/// ## Returns
+/// Comma-separated tail-call counts or `"err"`.
+probe_tail_call_counts(bs: [int]) -> Utf8String {
+  match decode_binary(bs, interner_new()) {
+    #err(_) -> "err",
+    fx -> {
+      zir = fx[1];
+      match plan_module_rc(zir) {
+        #err(_) -> "err:rc",
+        #ok(rc) -> loop fid {
+          initial .s = "";
+          while fid < zir.funcs.len;
+          fbody = s3_func_at(zir, fid).body;
+          tp = analyze_func_tail_calls_unopt(zir, rc, fid, fbody);
+          sep = if fid > 0 then "," else "";
+          s' = s ++ sep ++ int_dec_str(func_tail_plan_count(tp));
+        }.s,
+      }
+    },
+  }
+}
+
+/// Decodes binary ZIR bytes, sets `@fuel(limit)` on `FuncId(0)`, and returns SCC propagation summary.
+///
+/// ## Params
+/// - [bs]: Canonical ZIR binary bytes (`0..=255`).
+/// - [limit]: Fuel step budget attached to function `0`.
+///
+/// ## Returns
+/// `"<eff0>,<same01>|<scc0>,<scc1>"` or `"err"`.
+probe_fuel_scc(bs: [int], limit: int) -> Utf8String {
+  match decode_binary(bs, interner_new()) {
+    #err(_) -> "err",
+    fx -> {
+      zir = fx[1];
+      fl = fuel_limits_insert(fuel_limits_new(), 0, limit);
+      plan = fuel_scc_plan_build(zir, fl);
+      loop fid {
+        initial .s = "";
+        while fid < zir.funcs.len;
+        eff = match fuel_scc_effective_limit(plan, fid) { #some(v) -> int_dec_str(v), #none -> "-" };
+        same = if fuel_scc_in_same_scc(plan, 0, fid) then "1" else "0";
+        sid = int_dec_str(fuel_scc_id_of(plan, fid));
+        sep = if fid > 0 then ";" else "";
+        s' = s ++ sep ++ eff ++ ":" ++ same ++ ":" ++ sid;
+      }.s
+    },
+  }
+}
+
+/// Decodes binary ZIR bytes and validates TRMC hole ops (`"ok"` or `"err"`).
+///
+/// ## Params
+/// - [bs]: Canonical ZIR binary bytes (`0..=255`).
+///
+/// ## Returns
+/// `"ok"` or `"err"`.
+probe_trmc_validate(bs: [int]) -> Utf8String {
+  match decode_binary(bs, interner_new()) {
+    #err(_) -> "err:decode",
+    fx -> match validate_trmc_hole_ops(fx[1]) { #ok -> "ok", #err(_) -> "err" },
+  }
+}
+
+/// Decodes binary ZIR bytes and runs defensive codegen tree-shaking + SSA module lowering.
+///
+/// ## Params
+/// - [bs]: Canonical ZIR binary bytes (`0..=255`).
+///
+/// ## Returns
+/// `"<funcs_after>:<defined_ir_funcs>:<rt_syms>"` or `"err"`.
+probe_tree_shake_and_ssa(bs: [int]) -> Utf8String {
+  p0 = atom_table_from_interner(interner_new());
+  (it0, atoms) = p0;
+  match decode_binary(bs, it0) {
+    #err(_) -> "err:decode",
+    fx -> {
+      (it1, zir) = fx;
+      _ = match defensive_shake_if_needed(zir) { #ok(_) -> 0, #err(_) -> 0 };
+      _ = invert_func_remap([#some(0)], 1);
+      _ = match prim_opcode(#add) { #ok(_) -> 0, #err(_) -> 0 };
+      _ = match analyze_and_verify_share_plan(zir, derive_share_roots(zir)) { #ok(_) -> 0, #err(_) -> 0 };
+      match plan_module_rc(zir) {
+        #err(_) -> "err:rc",
+        #ok(rc) -> match prepare_module_with_overrides(zir, rc, #none, #none, atoms.fuel_exhausted) {
+          #err(_) -> "err:prep",
+          #ok(pc) -> {
+            z2 = pc.prepared.zir;
+            rc2 = pc.prepared.rc;
+            opt = module_opt_plan_default(z2, true);
+            match lower_module(z2, rc2, opt, atoms, #some(it1), #none, #none) {
+              #err(_) -> "err:ssa",
+              #ok(lm) -> {
+                sp = declare_rt_symbols(ir_module_new());
+                (_im, syms) = sp;
+                int_dec_str(z2.funcs.len)
+                  ++ ":"
+                  ++ int_dec_str(lm.ir_module.defined.len)
+                  ++ ":"
+                  ++ int_dec_str(syms.total_declared)
+              },
+            }
+          },
+        },
+      }
+    },
+  }
+}

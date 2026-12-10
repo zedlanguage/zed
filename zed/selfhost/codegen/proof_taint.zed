@@ -1,0 +1,450 @@
+//! Bottom-up call detection and `O(V + E)` forward `BoxedWord` taint analysis over ZIR.
+//!
+//! Mirrors: crates/zed-codegen/src/proof_taint.rs
+
+import codegen.proof_fold_cfg.{compute_region_has_calls};
+
+import codegen.proof_taint_graph.{ConsumerGraph, ResSite, UseSite, build_consumer_graph};
+
+import codegen.proof_taint_refine.{
+  AtomBits,
+  atom_bits_mask_for_type,
+  atom_bits_new,
+  compute_func_needs_stack_guard,
+  compute_par_bool_inline,
+  else_body_uncaught_fact_mask,
+  else_slot0_escape_mask,
+  is_atom_union,
+  is_static_bool,
+  is_static_gamma_selector,
+  is_untyped_any,
+  mark_region_param,
+  mark_taint,
+  mark_taint_slice,
+  seed_lambda_taint,
+  untracked_bit,
+};
+
+import ds.id.{fill_ints};
+
+import intern.interner.{sym_id};
+
+import zir.ir.{
+  Node,
+  Region,
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+import zir.rc_model.{ModuleRcPlan};
+
+/// Result of module-wide call detection and failure-atom boxing analysis.
+struct TaintAnalysis { forced_boxed: [bool], region_has_calls: [bool] }
+
+/// Seeds initial taint masks across functions and nodes.
+local seed_all_taint(m: ZirModule, region_calls: [bool], func_guarded: [bool], par_bool_inline: [bool]) -> (
+  AtomBits,
+  [int],
+  [ValueId],
+) {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  s1 = loop fid {
+    initial .ab = atom_bits_new();
+    initial .masks = fill_ints(m.values.len, 0);
+    initial .work: [ValueId] = [];
+    while fid < m.funcs.len;
+    body = match m.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+    if body >= 0 && body < m.regions.len {
+      reg = m.regions[body] else #outOfBounds -> def_reg;
+      is_g = func_guarded[fid] else #outOfBounds -> true;
+      (ab1, m1, w1) = if is_g {
+        (mx, wx) = mark_taint_slice(reg.results, untracked_bit(), masks, work);
+        (ab, mx, wx)
+      } else {
+        r_st = loop ri {
+          initial .a0 = ab;
+          initial .m0 = masks;
+          initial .w0 = work;
+          while ri < reg.results.len;
+          rv = reg.results[ri] else #outOfBounds -> -1;
+          if is_atom_union(m, rv) {
+            (a2, bits) = match zir_edge_fact(m, rv) {
+              #none -> (a0, untracked_bit()),
+              #some(f) -> atom_bits_mask_for_type(a0, f.ty),
+            };
+            (m2, w2) = mark_taint(rv, bits, m0, w0);
+            a0' = a2;
+            m0' = m2;
+            w0' = w2;
+          };
+        };
+        (r_st.a0, r_st.m0, r_st.w0)
+      };
+      p_st = loop pi {
+        initial .ms = m1;
+        initial .wk = w1;
+        while pi < reg.params.len;
+        pv = reg.params[pi] else #outOfBounds -> -1;
+        if is_untyped_any(m, pv) {
+          (m2, w2) = mark_taint(pv, untracked_bit(), ms, wk);
+          ms' = m2;
+          wk' = w2;
+        };
+      };
+      ab' = ab1;
+      masks' = p_st.ms;
+      work' = p_st.wk;
+    };
+  };
+  seed_node_taint(m, region_calls, func_guarded, par_bool_inline, s1.ab, s1.masks, s1.work)
+}
+
+/// Seeds node-originated taint masks across every node in [m].
+local seed_node_taint(
+  m: ZirModule,
+  region_calls: [bool],
+  func_guarded: [bool],
+  par_bool_inline: [bool],
+  ab0: AtomBits,
+  masks0: [int],
+  work0: [ValueId],
+) -> (AtomBits, [int], [ValueId]) {
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  st = loop nid {
+    initial .ab = ab0;
+    initial .masks = masks0;
+    initial .work = work0;
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> def_nd;
+    outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+    (ab2, m2, w2) = seed_one_node(
+      m,
+      region_calls,
+      func_guarded,
+      par_bool_inline,
+      nid,
+      nd.kind,
+      outs,
+      ab,
+      masks,
+      work,
+    );
+    ab' = ab2;
+    masks' = m2;
+    work' = w2;
+  };
+  (st.ab, st.masks, st.work)
+}
+
+/// Seeds taint for one `PortCall` node's non-state outputs.
+local seed_port_call_taint(m: ZirModule, outs: [ValueId], masks: [int], work: [ValueId]) -> (
+  [int],
+  [ValueId],
+) {
+  ps = loop oi {
+    initial .ms = masks;
+    initial .wk = work;
+    while oi < outs.len;
+    ov = outs[oi] else #outOfBounds -> -1;
+    is_st = match zir_edge_fact(m, ov) {
+      #none -> false,
+      #some(f) -> match f.ty { #state(_) -> true, _ -> false },
+    };
+    if !is_st {
+      (m2, w2) = mark_taint(ov, untracked_bit(), ms, wk);
+      ms' = m2;
+      wk' = w2;
+    };
+  };
+  (ps.ms, ps.wk)
+}
+
+/// Seeds taint for one node [nid], returning `(ab, masks, work)`.
+local seed_one_node(
+  m: ZirModule,
+  region_calls: [bool],
+  func_guarded: [bool],
+  par_bool_inline: [bool],
+  nid: NodeId,
+  kind: NodeKind,
+  outs: [ValueId],
+  ab: AtomBits,
+  masks: [int],
+  work: [ValueId],
+) -> (AtomBits, [int], [ValueId]) {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  match kind {
+    #lambda(body, pcnt, _) -> {
+      (m2, w2) = seed_lambda_taint(m, region_calls, body, pcnt, masks, work);
+      (ab, m2, w2)
+    },
+    #parBool(_, full_scan, _) -> if !full_scan && !(par_bool_inline[nid] else #outOfBounds -> false) {
+      (m2, w2) = mark_taint_slice(outs, untracked_bit(), masks, work);
+      (ab, m2, w2)
+    } else { (ab, masks, work) },
+    #parFork(_, _, _, _) -> {
+      (m2, w2) = mark_taint_slice(outs, untracked_bit(), masks, work);
+      (ab, m2, w2)
+    },
+    #dagSchedule(_, _, _) -> {
+      (m2, w2) = mark_taint_slice(outs, untracked_bit(), masks, work);
+      (ab, m2, w2)
+    },
+    #apply(tgt) -> {
+      need = match tgt { #indirect -> true, #direct(fid) -> func_guarded[fid] else #outOfBounds -> true };
+      if need {
+        (m2, w2) = mark_taint_slice(outs, untracked_bit(), masks, work);
+        (ab, m2, w2)
+      } else { (ab, masks, work) }
+    },
+    #elseHandle(body, arms, def_a) -> match def_a {
+      #none -> {
+        (ab2, unc) = else_body_uncaught_fact_mask(m, body, arms, ab);
+        if outs.len > 0 {
+          (m2, w2) = mark_taint(outs[0] else #outOfBounds -> -1, unc, masks, work);
+          (ab2, m2, w2)
+        } else { (ab2, masks, work) }
+      },
+      #some(_) -> (ab, masks, work),
+    },
+    #portCall(_, _) -> {
+      (m2, w2) = seed_port_call_taint(m, outs, masks, work);
+      (ab, m2, w2)
+    },
+    #gamma(_) -> {
+      ins: [ValueId] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+      if ins.len > 0 && !is_static_gamma_selector(m, ins[0] else #outOfBounds -> -1) {
+        (m2, w2) = mark_taint_slice(outs, untracked_bit(), masks, work);
+        (ab, m2, w2)
+      } else { (ab, masks, work) }
+    },
+    #theta(body) -> {
+      reg = m.regions[body] else #outOfBounds -> def_reg;
+      c_ok = reg.results.len > 0 && is_static_bool(m, reg.results[0] else #outOfBounds -> -1);
+      if !c_ok {
+        (m2, w2) = mark_taint_slice(outs, untracked_bit(), masks, work);
+        (ab, m2, w2)
+      } else { (ab, masks, work) }
+    },
+    _ -> (ab, masks, work),
+  }
+}
+
+/// Propagates taint from a region result `(rid, slot)` to its parent node/calls.
+local propagate_res_site(
+  m: ZirModule,
+  g: ConsumerGraph,
+  ab: AtomBits,
+  rid: RegionId,
+  slot: int,
+  bits: int,
+  masks: [int],
+  work: [ValueId],
+) -> ([int], [ValueId]) {
+  parent = g.region_parent[rid] else #outOfBounds -> #none;
+  match parent {
+    #func(fid) -> {
+      calls: [NodeId] = g.direct_calls[fid] else #outOfBounds -> [];
+      st = loop i {
+        initial .ms = masks;
+        initial .wk = work;
+        while i < calls.len;
+        cnid = calls[i] else #outOfBounds -> -1;
+        outs: [ValueId] = match zir_node_outputs(m, cnid) { #none -> [], #some(xs) -> xs };
+        if slot >= 0 && slot < outs.len {
+          (m2, w2) = mark_taint(outs[slot] else #outOfBounds -> -1, bits, ms, wk);
+          ms' = m2;
+          wk' = w2;
+        };
+      };
+      (st.ms, st.wk)
+    },
+    #gammaBranch(gnid) -> propagate_node_out_slot(m, gnid, slot, bits, masks, work),
+    #elseHandler(gnid) -> propagate_node_out_slot(m, gnid, slot, bits, masks, work),
+    #elseBody(enid, body, arms, def_a) -> if slot > 0 {
+      propagate_node_out_slot(m, enid, slot, bits, masks, work)
+    } else {
+      match def_a {
+        #some(d) -> mark_region_param(m, d, 0, bits, masks, work),
+        #none -> {
+          esc = else_slot0_escape_mask(m, enid, body, arms, bits, ab);
+          propagate_node_out_slot(m, enid, 0, esc, masks, work)
+        },
+      }
+    },
+    #thetaBody(tnid) -> {
+      outs: [ValueId] = match zir_node_outputs(m, tnid) { #none -> [], #some(xs) -> xs };
+      if slot == 0 { mark_taint_slice(outs, bits, masks, work) } else {
+        pslot = slot - 1;
+        (m1, w1) = mark_region_param(m, rid, pslot, bits, masks, work);
+        if pslot >= 0 && pslot < outs.len {
+          mark_taint(outs[pslot] else #outOfBounds -> -1, bits, m1, w1)
+        } else { (m1, w1) }
+      }
+    },
+    #none -> (masks, work),
+  }
+}
+
+/// Marks `node_outputs(nid)[slot]` with [bits].
+local propagate_node_out_slot(
+  m: ZirModule,
+  nid: NodeId,
+  slot: int,
+  bits: int,
+  masks: [int],
+  work: [ValueId],
+) -> ([int], [ValueId]) {
+  outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+  if slot >= 0 && slot < outs.len { mark_taint(outs[slot] else #outOfBounds -> -1, bits, masks, work) } else {
+    (masks, work)
+  }
+}
+
+/// Propagates taint from a consumer node input `(nid, slot)` to its outputs or child regions.
+local propagate_use_site(m: ZirModule, nid: NodeId, slot: int, bits: int, masks: [int], work: [ValueId]) -> (
+  [int],
+  [ValueId],
+) {
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_arm = ElseArm(atom: sym_id(0), handler: 0);
+  nd = m.nodes[nid] else #outOfBounds -> def_nd;
+  outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+  match nd.kind {
+    #prim(op) -> {
+      skip = match op { #eq -> true, #ne -> true, #atomIs(_) -> true, #isAnyAtom -> true, _ -> false };
+      if skip then (masks, work) else mark_taint_slice(outs, bits, masks, work)
+    },
+    #gamma(brs) -> if slot == 0 { mark_taint_slice(outs, bits, masks, work) } else {
+      mark_span_param(m, brs, slot - 1, bits, masks, work)
+    },
+    #parBool(_, _, brs) -> mark_span_param(m, brs, slot, bits, masks, work),
+    #parFork(_, fmode, _, brs) -> {
+      guarded = fmode == #guarded;
+      if guarded && slot == 0 { (masks, work) } else {
+        pidx = if guarded then slot - 1 else slot;
+        mark_span_param(m, brs, pidx, bits, masks, work)
+      }
+    },
+    #theta(body) -> mark_region_param(m, body, slot, bits, masks, work),
+    #elseHandle(body, arms, def_a) -> {
+      (m1, w1) = mark_region_param(m, body, slot, bits, masks, work);
+      st = match zir_else_arms(m, arms) {
+        #none -> {
+          .ms = m1;
+          .wk = w1;
+        },
+        #some(list) -> loop i {
+          initial .ms = m1;
+          initial .wk = w1;
+          while i < list.len;
+          a = list[i] else #outOfBounds -> def_arm;
+          (m2, w2) = mark_region_param(m, a.handler, slot + 1, bits, ms, wk);
+          ms' = m2;
+          wk' = w2;
+        },
+      };
+      match def_a {
+        #some(d) -> mark_region_param(m, d, slot + 1, bits, st.ms, st.wk),
+        #none -> (st.ms, st.wk),
+      }
+    },
+    #lambda(body, pcnt, _) -> mark_region_param(m, body, pcnt + slot, bits, masks, work),
+    #apply(tgt) -> match tgt {
+      #direct(fid) -> {
+        body = match m.funcs[fid] { #outOfBounds -> -1, f -> f.body };
+        mark_region_param(m, body, slot, bits, masks, work)
+      },
+      #indirect -> (masks, work),
+    },
+    _ -> (masks, work),
+  }
+}
+
+/// Marks parameter [pidx] in every branch region of pool span [sp].
+local mark_span_param(m: ZirModule, sp: IdSpan, pidx: int, bits: int, masks: [int], work: [ValueId]) -> (
+  [int],
+  [ValueId],
+) {
+  match zir_region_pool_slice(m, sp) {
+    #none -> (masks, work),
+    #some(brs) -> {
+      st = loop i {
+        initial .ms = masks;
+        initial .wk = work;
+        while i < brs.len;
+        (m2, w2) = mark_region_param(m, brs[i] else #outOfBounds -> -1, pidx, bits, ms, wk);
+        ms' = m2;
+        wk' = w2;
+      };
+      (st.ms, st.wk)
+    },
+  }
+}
+
+/// Runs bottom-up call detection and forward monotone `u64` bitmask worklist taint in `O(V + E)`.
+analyze_taint_and_calls(m: ZirModule, rc: ModuleRcPlan, order: [RegionId]) -> TaintAnalysis {
+  region_has_calls = compute_region_has_calls(m, order);
+  func_guarded = compute_func_needs_stack_guard(m, rc, region_has_calls);
+  par_bool_inline = compute_par_bool_inline(m, order);
+  g = build_consumer_graph(m);
+  (ab, masks0, work0) = seed_all_taint(m, region_has_calls, func_guarded, par_bool_inline);
+  empty_v: [ValueId] = [];
+  def_rs = ResSite(region: -1, slot: 0);
+  def_us = UseSite(node: -1, slot: 0);
+  final_masks = loop {
+    initial .masks = masks0;
+    initial work = work0;
+    while work.len > 0;
+    (rest, v) = work.pop() else #empty -> (empty_v, -1);
+    bits = masks[v] else #outOfBounds -> 0;
+    loads = g.param_loads[v] else #outOfBounds -> empty_v;
+    (m1, w1) = mark_taint_slice(loads, bits, masks, rest);
+    rsites: [ResSite] = g.value_res_sites[v] else #outOfBounds -> [];
+    s_res = loop ri {
+      initial .ms = m1;
+      initial .wk = w1;
+      while ri < rsites.len;
+      rs = rsites[ri] else #outOfBounds -> def_rs;
+      (m2, w2) = propagate_res_site(m, g, ab, rs.region, rs.slot, bits, ms, wk);
+      ms' = m2;
+      wk' = w2;
+    };
+    usites: [UseSite] = g.input_uses[v] else #outOfBounds -> [];
+    s_use = loop ui {
+      initial .ms = s_res.ms;
+      initial .wk = s_res.wk;
+      while ui < usites.len;
+      us = usites[ui] else #outOfBounds -> def_us;
+      (m2, w2) = propagate_use_site(m, us.node, us.slot, bits, ms, wk);
+      ms' = m2;
+      wk' = w2;
+    };
+    masks' = s_use.ms;
+    work' = s_use.wk;
+  }.masks;
+  forced = loop i {
+    initial .out: [bool] = [];
+    while i < final_masks.len;
+    out' = out.push((final_masks[i] else #outOfBounds -> 0) != 0);
+  }.out;
+  TaintAnalysis(forced_boxed: forced, region_has_calls:)
+}

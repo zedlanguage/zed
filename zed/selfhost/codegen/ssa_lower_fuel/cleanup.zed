@@ -1,0 +1,313 @@
+//! Exact Perceus live-RC early-exit cleanup for tripped `@fuel(n)` `Theta` and intra-SCC calls.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_lower_fuel/cleanup.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+};
+
+import codegen.ssa_lower_fuel.ledger.{FuelRcLedger, fuel_rc_ledger_live_drops};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.rc_borrow.{value_needs_rc};
+
+/// Emits an unconditional Perceus `dec_rc` call for one `(tag_reg, pay_reg)` word in [f].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [ctx_reg]: Runtime context pointer register.
+/// - [dec_sym]: Runtime `dec_rc` symbol name.
+/// - [wt]: Word tag register.
+/// - [wp]: Word payload register.
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_dec_word_ir(f: IrFunc, ctx_reg: int, dec_sym: Utf8String, wt: int, wp: int) -> IrFunc {
+  ir_emit0(f, "call", #i64, [ctx_reg, wt, wp], 0, dec_sym)
+}
+
+/// Emits a guarded entry shadow reference increment for RC parameters untouched on `#fuelExhausted`.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [zir]: ZIR module.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [param_vids]: Function parameter `ValueId`s.
+/// - [rest_mask_reg]: Dynamic restitution bitmask register.
+/// - [shadow_mask]: Static bitmask of parameters needing shadow inc.
+/// - [inc_sym]: Runtime `inc_rc` symbol name.
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_fuel_shadow_inc(
+  f: IrFunc,
+  zir: ZirModule,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  param_vids: [ValueId],
+  rest_mask_reg: int,
+  shadow_mask: int,
+  inc_sym: Utf8String,
+) -> IrFunc {
+  loop idx {
+    initial .cur = f;
+    while idx < param_vids.len;
+    pvid = param_vids[idx] else #outOfBounds -> -1;
+    bit_set = idx < 64 && bitAnd(shadow_mask, shl(1, idx)) != 0;
+    if bit_set && value_needs_rc(zir, pvid) {
+      cur' = match func_val_map_get(vmap, pvid) {
+        #none -> cur,
+        #some(sv) -> {
+          p1 = ir_iconst(cur, #i64, shl(1, idx));
+          (f1, bit_r) = p1;
+          p2 = ir_emit1(f1, "band", #i64, [rest_mask_reg, bit_r], 0, "");
+          (f2, masked) = p2;
+          p3 = ir_emit1(f2, "icmp_imm", #i8, [masked], 0, "ne");
+          (f3, is_set) = p3;
+          b1 = ir_create_block(f3);
+          (f4, inc_blk) = b1;
+          b2 = ir_create_block(f4);
+          (f5, cont_blk) = b2;
+          f6 = ir_emit0(f5, "brif", #i8, [is_set], inc_blk, "cont");
+          f7 = ir_seal_block(ir_switch_to_block(f6, inc_blk), inc_blk);
+          wp = box_to_word_ir(f7, sv);
+          (f8, pair) = wp;
+          (wt, wp_r) = pair;
+          f9 = ir_emit0(f8, "call", #i64, [ctx_reg, wt, wp_r], 0, inc_sym);
+          f10 = ir_emit0(f9, "jump", #i64, [], cont_blk, "");
+          ir_seal_block(ir_switch_to_block(f10, cont_blk), cont_blk)
+        },
+      };
+    };
+  }.cur
+}
+
+/// Drops guarded entry shadow references on normal non-tripped return.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [zir]: ZIR module.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [param_vids]: Function parameter `ValueId`s.
+/// - [rest_mask_reg]: Dynamic restitution bitmask register.
+/// - [shadow_mask]: Static bitmask of shadowed parameters.
+/// - [dec_sym]: Runtime `dec_rc` symbol name.
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_fuel_shadow_drops(
+  f: IrFunc,
+  zir: ZirModule,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  param_vids: [ValueId],
+  rest_mask_reg: int,
+  shadow_mask: int,
+  dec_sym: Utf8String,
+) -> IrFunc {
+  loop idx {
+    initial .cur = f;
+    while idx < param_vids.len;
+    pvid = param_vids[idx] else #outOfBounds -> -1;
+    bit_set = idx < 64 && bitAnd(shadow_mask, shl(1, idx)) != 0;
+    if bit_set && value_needs_rc(zir, pvid) {
+      cur' = match func_val_map_get(vmap, pvid) {
+        #none -> cur,
+        #some(sv) -> {
+          p1 = ir_iconst(cur, #i64, shl(1, idx));
+          (f1, bit_r) = p1;
+          p2 = ir_emit1(f1, "band", #i64, [rest_mask_reg, bit_r], 0, "");
+          (f2, masked) = p2;
+          p3 = ir_emit1(f2, "icmp_imm", #i8, [masked], 0, "ne");
+          (f3, is_set) = p3;
+          b1 = ir_create_block(f3);
+          (f4, drop_blk) = b1;
+          b2 = ir_create_block(f4);
+          (f5, cont_blk) = b2;
+          f6 = ir_emit0(f5, "brif", #i8, [is_set], drop_blk, "cont");
+          f7 = ir_seal_block(ir_switch_to_block(f6, drop_blk), drop_blk);
+          wp = box_to_word_ir(f7, sv);
+          (f8, pair) = wp;
+          (wt, wp_r) = pair;
+          f9 = emit_dec_word_ir(f8, ctx_reg, dec_sym, wt, wp_r);
+          f10 = ir_emit0(f9, "jump", #i64, [], cont_blk, "");
+          ir_seal_block(ir_switch_to_block(f10, cont_blk), cont_blk)
+        },
+      };
+    };
+  }.cur
+}
+
+/// Emits `#fuelExhausted` return sequence matching target [result_reprs].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [fuel_atom]: Raw `SymId` of `#fuelExhausted`.
+/// - [result_reprs]: Declared result representations.
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_fuel_exhausted_return(f: IrFunc, fuel_atom: int, result_reprs: [ValRepr]) -> IrFunc {
+  p1 = ir_iconst(f, #i64, 5);
+  (f1, tag_r) = p1;
+  p2 = ir_iconst(f1, #i64, fuel_atom);
+  (f2, pay_r) = p2;
+  r = loop i {
+    initial .cur = f2;
+    initial .regs: [int] = [];
+    while i < result_reprs.len;
+    rp = result_reprs[i] else #outOfBounds -> #boxedWord;
+    (cur2, regs2) = match rp {
+      #boxedWord -> (cur, regs.push(tag_r).push(pay_r)),
+      #unboxedAtom -> (cur, regs.push(pay_r)),
+      #unboxedUnit -> (cur, regs),
+      _ -> {
+        (nf, zr) = ir_iconst(cur, #i64, 0);
+        (nf, regs.push(zr))
+      },
+    };
+    cur' = cur2;
+    regs' = regs2;
+  };
+  ir_emit0(r.cur, "return", #i64, r.regs, 0, "fuel_exhausted")
+}
+
+/// Emits early-exit cleanup for all live owned RC values tracked by [ledger] plus extra words.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [ledger]: Active [FuelRcLedger].
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context pointer register.
+/// - [dec_sym]: Runtime `dec_rc` symbol name.
+/// - [fuel_atom]: Raw `SymId` of `#fuelExhausted`.
+/// - [result_reprs]: Declared return representations.
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_ledger_early_exit(
+  f: IrFunc,
+  ledger: FuelRcLedger,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  dec_sym: Utf8String,
+  fuel_atom: int,
+  result_reprs: [ValRepr],
+) -> IrFunc {
+  drops = fuel_rc_ledger_live_drops(ledger);
+  f1 = loop i {
+    initial .cur = f;
+    while i < drops.len;
+    dp = drops[i] else #outOfBounds -> (0, 0);
+    (vid, cnt) = dp;
+    cur' = match func_val_map_get(vmap, vid) {
+      #none -> cur,
+      #some(sv) -> {
+        wp = box_to_word_ir(cur, sv);
+        (f_w, pair) = wp;
+        (wt, wpr) = pair;
+        loop k {
+          initial .c2 = f_w;
+          while k < cnt;
+          c2' = emit_dec_word_ir(c2, ctx_reg, dec_sym, wt, wpr);
+        }.c2
+      },
+    };
+  }.cur;
+  f2 = loop i {
+    initial .cur = f1;
+    while i < ledger.extra_owned_words.len;
+    ew = ledger.extra_owned_words[i] else #outOfBounds -> (0, 0);
+    (wt, wpr) = ew;
+    cur' = emit_dec_word_ir(cur, ctx_reg, dec_sym, wt, wpr);
+  }.cur;
+  emit_fuel_exhausted_return(f2, fuel_atom, result_reprs)
+}
+
+/// Emits immediate early-exit cleanup on a tripped `Theta` back-edge.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [zir]: ZIR module.
+/// - [ledger]: Active [FuelRcLedger].
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [dec_sym]: Runtime `dec_rc` symbol name.
+/// - [body_params]: `Theta` body parameter `ValueId`s.
+/// - [next_vals]: Next-iteration carried [SsaVal]s.
+/// - [fuel_atom]: Raw `SymId` of `#fuelExhausted`.
+/// - [result_reprs]: Declared return representations.
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_theta_early_exit(
+  f: IrFunc,
+  zir: ZirModule,
+  ledger: FuelRcLedger,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  dec_sym: Utf8String,
+  body_params: [ValueId],
+  next_vals: [SsaVal],
+  fuel_atom: int,
+  result_reprs: [ValRepr],
+) -> IrFunc {
+  n = if body_params.len < next_vals.len then body_params.len else next_vals.len;
+  f1 = loop i {
+    initial .cur = f;
+    while i < n;
+    pvid = body_params[i] else #outOfBounds -> -1;
+    if value_needs_rc(zir, pvid) {
+      sv = next_vals[i] else #outOfBounds -> #unit;
+      wp = box_to_word_ir(cur, sv);
+      (f_w, pair) = wp;
+      (wt, wpr) = pair;
+      cur' = emit_dec_word_ir(f_w, ctx_reg, dec_sym, wt, wpr);
+    };
+  }.cur;
+  emit_ledger_early_exit(f1, ledger, vmap, ctx_reg, dec_sym, fuel_atom, result_reprs)
+}
+
+/// Emits early-exit cleanup for a tripped intra-SCC `Apply` site.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [ledger]: Active [FuelRcLedger].
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [dec_sym]: Runtime `dec_rc` symbol name.
+/// - [fuel_atom]: Raw `SymId` of `#fuelExhausted`.
+/// - [result_reprs]: Declared return representations.
+/// - [rid]: Enclosing region ID (for diagnostic context).
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_apply_early_exit(
+  f: IrFunc,
+  ledger: FuelRcLedger,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  dec_sym: Utf8String,
+  fuel_atom: int,
+  result_reprs: [ValRepr],
+  rid: RegionId,
+) -> IrFunc {
+  _ = rid;
+  emit_ledger_early_exit(f, ledger, vmap, ctx_reg, dec_sym, fuel_atom, result_reprs)
+}

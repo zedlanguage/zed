@@ -1,0 +1,223 @@
+//! Structural equality, ordering, hashing, canonicalization, and validation for `ENode`.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/node.rs.
+//!
+//! Companion submodule to `opt.egraph.node` (mirroring `crates/zed-opt/src/egraph/node.rs`) keeping each
+//! `.zed` module strictly under `500` LOC.
+//!
+//! Invariants: `enode_eq`, `enode_cmp`, and `enode_hash_key` agree, so equal nodes compare `0` and hash
+//! equal; canonicalization sorts `AcMulti` children, so operand order does not matter; every limit and child
+//! id is range-checked. Complexity: $O(\text{arity})$ per comparison and hash; $O(a \log a)$ to canonicalize
+//! an `AcMulti` of arity $a$.
+
+import ds.id.{ints_eq};
+
+import ds.union_find.{UnionFind, uf_find, uf_find_immutable};
+
+import num.error.{ord_to_int};
+
+import num.int.{int_to_zed};
+
+import num.rat.{rat_cmp, rat_eq};
+
+import opt.egraph.node.{ENode};
+
+import opt.egraph.node_limits.{
+  EGraphError,
+  EGraphLimits,
+  eg_err_invalid_class,
+  eg_err_invalid_limits,
+  eg_err_ok,
+};
+
+import zir.arr.{get_int, sort_ints};
+
+/// Compares two integers, returning `-1`, `0`, or `1`.
+///
+/// ## Params
+/// - [a]: left integer.
+/// - [b]: right integer.
+///
+/// ## Returns
+/// `-1` when `a < b`, `0` when `a == b`, `1` when `a > b`.
+local cmp_int(a: int, b: int) -> int = if a < b then -1 else if a > b then 1 else 0;
+
+/// Lexicographically compares two integer arrays, returning `-1`, `0`, or `1`.
+///
+/// ## Params
+/// - [a]: left integer array.
+/// - [b]: right integer array.
+///
+/// ## Returns
+/// `-1` when `a < b`, `0` when `a == b`, `1` when `a > b`.
+ints_cmp(a: [int], b: [int]) -> int {
+  n = if a.len < b.len then a.len else b.len;
+  res = loop i {
+    initial .diff = 0;
+    while i < n && diff == 0;
+    va = get_int(a, i, 0);
+    vb = get_int(b, i, 0);
+    if va != vb {
+      diff' = cmp_int(va, vb);
+    };
+  }.diff;
+  if res != 0 then res else cmp_int(a.len, b.len)
+}
+
+/// Tests exact structural equality of two `ENode`s in $O(\text{arity})$ time.
+///
+/// ## Params
+/// - [a]: first `ENode`.
+/// - [b]: second `ENode`.
+///
+/// ## Returns
+/// `true` iff variant tag, operator, payload, and child ids all match.
+enode_eq(a: ENode, b: ENode) -> bool {
+  if a.tag != b.tag { false } else if a.tag == 1 || a.tag == 3 || a.tag == 4 {
+    a.i_val == b.i_val
+  } else if a.tag == 2 { rat_eq(a.r_val, b.r_val) } else if a.tag == 5 { a.b_val == b.b_val } else if a.tag
+    == 6 { a.op == b.op } else if a.tag == 10 { ints_eq(a.children, b.children) } else {
+    a.op == b.op && ints_eq(a.children, b.children)
+  }
+}
+
+/// Deterministic total ordering `-1`, `0`, `1` between two `ENode`s.
+///
+/// ## Params
+/// - [a]: left `ENode`.
+/// - [b]: right `ENode`.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+enode_cmp(a: ENode, b: ENode) -> int {
+  tc = cmp_int(a.tag, b.tag);
+  if tc != 0 { tc } else if a.tag == 1 || a.tag == 3 || a.tag == 4 { cmp_int(a.i_val, b.i_val) } else if a.tag
+    == 2 { ord_to_int(rat_cmp(a.r_val, b.r_val)) } else if a.tag == 5 {
+    cmp_int(if a.b_val then 1 else 0, if b.b_val then 1 else 0)
+  } else if a.tag == 6 { cmp_int(a.op, b.op) } else if a.tag == 10 { ints_cmp(a.children, b.children) } else {
+    oc = cmp_int(a.op, b.op);
+    if oc != 0 then oc else ints_cmp(a.children, b.children)
+  }
+}
+
+/// Mixes one integer word [v] into 30-bit inline hash state [h] without `BigInt` allocation.
+///
+/// ## Params
+/// - [h]: current 30-bit hash accumulator (`0 <= h < 2^30`).
+/// - [v]: integer value to fold in (low 30 bits mixed).
+///
+/// ## Returns
+/// Updated 30-bit unsigned hash accumulator (`< 2^30`).
+local mix64(h: int, v: int) -> int {
+  mask = 1073741823;
+  // Keep every intermediate product strictly below 2^60 so Zed stays in inline small-int arithmetic.
+  x = bitAnd(bitXor(h, bitAnd(v, mask)), mask);
+  y = bitAnd(x * 506952113 + 1013904223, mask);
+  bitAnd(bitXor(y, shr(y, 13)), mask)
+}
+
+/// Computes a fast deterministic 30-bit structural hash key for [n] in $O(\text{arity})$ time.
+///
+/// ## Params
+/// - [n]: target `ENode`.
+///
+/// ## Returns
+/// Non-negative hash integer suitable for open-addressed hashcons probing.
+enode_hash_key(n: ENode) -> int {
+  h0 = mix64(mix64(81196261, n.tag), n.op);
+  // Fold variant-specific literal payload into `h1`.
+  h1 = if n.tag == 1 || n.tag == 3 || n.tag == 4 { mix64(mix64(h0, n.i_val), shr(n.i_val, 30)) } else if n.tag
+    == 2 { mix64(mix64(h0, int_to_zed(n.r_val.num)), int_to_zed(n.r_val.den)) } else if n.tag == 5 {
+    mix64(h0, if n.b_val then 1 else 0)
+  } else { h0 };
+  // Fold child e-class ids left-to-right.
+  loop i {
+    initial .acc = mix64(h1, n.children.len);
+    while i < n.children.len;
+    acc' = mix64(acc, get_int(n.children, i, 0));
+  }.acc
+}
+
+/// Canonicalizes all child e-class ids of [n] without mutating [uf], sorting `AcMulti` children.
+///
+/// ## Params
+/// - [n]: input `ENode`.
+/// - [uf]: disjoint-set forest (`UnionFind`).
+///
+/// ## Returns
+/// Canonicalized `ENode`.
+enode_canonicalize_imm(n: ENode, uf: UnionFind) -> ENode {
+  if n.children.len == 0 { n } else {
+    // Resolve every child through immutable `uf_find_immutable`.
+    resolved = loop i {
+      initial .out: [int] = [];
+      while i < n.children.len;
+      c = get_int(n.children, i, 0);
+      out' = out.push(uf_find_immutable(uf, c));
+    }.out;
+    final_cs = if n.tag == 9 then sort_ints(resolved) else resolved;
+    n with { children = final_cs }
+  }
+}
+
+/// Canonicalizes all child e-class ids of [n] with path halving on [uf], sorting `AcMulti`.
+///
+/// ## Params
+/// - [n]: input `ENode`.
+/// - [uf]: disjoint-set forest (`UnionFind`, consumed uniquely).
+///
+/// ## Returns
+/// Tuple `(updated_uf, canonical_node)`.
+enode_canonicalize(n: ENode, uf: UnionFind) -> (UnionFind, ENode) {
+  if n.children.len == 0 { (uf, n) } else {
+    // Compress parent paths while resolving each child e-class id.
+    res = loop i {
+      initial .u = uf;
+      initial .out: [int] = [];
+      while i < n.children.len;
+      c = get_int(n.children, i, 0);
+      (u1, root) = uf_find(u, c);
+      u' = u1;
+      out' = out.push(root);
+    };
+    final_cs = if n.tag == 9 then sort_ints(res.out) else res.out;
+    (res.u, n with { children = final_cs })
+  }
+}
+
+/// Validates that every limit in [lim] is strictly positive (`>= 1`).
+///
+/// ## Params
+/// - [lim]: candidate `EGraphLimits`.
+///
+/// ## Returns
+/// `eg_err_ok()` if valid, otherwise `InvalidLimits`.
+egraph_limits_validate(lim: EGraphLimits) -> EGraphError {
+  if lim.max_nodes <= 0 { eg_err_invalid_limits("max_nodes") } else if lim.max_classes <= 0 {
+    eg_err_invalid_limits("max_classes")
+  } else if lim.max_rebuild_steps <= 0 { eg_err_invalid_limits("max_rebuild_steps") } else if lim.max_ac_arity
+    <= 0 { eg_err_invalid_limits("max_ac_arity") } else { eg_err_ok() }
+}
+
+/// Verifies that every child e-class id of [n] falls strictly inside `0..class_count`.
+///
+/// ## Params
+/// - [n]: candidate `ENode`.
+/// - [class_count]: allocated e-class count in the arena.
+///
+/// ## Returns
+/// `eg_err_ok()` when valid, otherwise `InvalidClassId` for the first invalid child.
+enode_validate_children(n: ENode, class_count: int) -> EGraphError {
+  // Scan children left-to-right and stop on the first out-of-range id.
+  res = loop i {
+    initial .bad = -1;
+    initial .has_bad = false;
+    while i < n.children.len && !has_bad;
+    c = get_int(n.children, i, 0);
+    if c < 0 || c >= class_count {
+      bad' = c;
+      has_bad' = true;
+    };
+  };
+  if res.has_bad then eg_err_invalid_class(res.bad, class_count) else eg_err_ok()
+}

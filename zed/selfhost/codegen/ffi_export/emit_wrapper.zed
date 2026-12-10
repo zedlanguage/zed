@@ -1,0 +1,427 @@
+//! ISO C11 entry-trampoline emitter generating FP-isolated, boundary-validated C wrappers.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_export/emit_wrapper.rs
+
+import codegen.c_abi.classify_targets.{CallAbiPlan};
+
+import codegen.c_abi.emit_declarator.{emit_c_declarator};
+
+import codegen.c_abi.layout.{LayoutCache};
+
+import codegen.c_abi.types.{CTypeArena, CTypeId, c_field_new, c_type_arena_get};
+
+import codegen.ffi_export.emit_helpers.{emit_c_helper_bodies};
+
+import codegen.ffi_export.spec.{
+  BoundaryCheckStep,
+  ExportFnSpec,
+  ExportManifest,
+  ExportedFnPlan,
+  FfiExportError,
+  export_param_plain,
+  max_dlpack_rank,
+};
+
+import codegen.s1_core.str_util.{fmt_int, str_join};
+
+import hash.digest.{digest_zero};
+
+/// Formats `(param_decls, param_names)` for a wrapper prototype and inner call.
+local format_param_sig(arena: CTypeArena, manifest: ExportManifest, plan: ExportedFnPlan) -> (
+  Utf8String,
+  Utf8String,
+) {
+  r = loop i {
+    initial .decls = "";
+    initial .names = "";
+    while i < plan.spec.params.len;
+    p = plan.spec.params[i] else #outOfBounds -> export_param_plain("", 0);
+    if !p.has_default {
+      d = emit_c_declarator(arena, p.c_ty, p.name, manifest.standard);
+      decls' = if decls == "" then d else decls ++ ", " ++ d;
+      names' = if names == "" then p.name else names ++ ", " ++ p.name;
+    };
+  };
+  d1, n1 = match plan.opts_struct_name {
+    #none -> (r.decls, r.names),
+    #some(oname) -> {
+      oa = "const struct " ++ oname ++ " *opts";
+      ds = if r.decls == "" then oa else r.decls ++ ", " ++ oa;
+      ns = if r.names == "" then "opts" else r.names ++ ", opts";
+      (ds, ns)
+    },
+  };
+  (if d1 == "" then "void" else d1, n1)
+}
+
+/// Resolves leaf [CTypeId] addressed by `step.param_index` + `step.field_path`.
+local resolve_step_leaf_type(arena: CTypeArena, plan: ExportedFnPlan, step: BoundaryCheckStep) -> CTypeId
+  | #none {
+  if step.param_index < 0 || step.param_index >= plan.spec.params.len { #none } else {
+    p0 = plan.spec.params[step.param_index] else #outOfBounds -> export_param_plain("", -1);
+    r = loop i {
+      initial .cur = p0.c_ty;
+      initial .ok = true;
+      while i < step.field_path.len && ok;
+      seg = step.field_path[i] else #outOfBounds -> "";
+      match c_type_arena_get(arena, cur) {
+        #cStruct(def) -> {
+          hit = loop j {
+            initial .found = -1;
+            while j < def.fields.len && found < 0;
+            f = def.fields[j] else #outOfBounds -> c_field_new("", -1);
+            if f.name == seg {
+              found' = f.ty;
+            };
+          }.found;
+          if hit < 0 {
+            ok' = false;
+          } else {
+            cur' = hit;
+          };
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+    if r.ok then r.cur else #none
+  }
+}
+
+/// Emits failure-return lines restoring FP environment when needed.
+local emit_fail_return(sym: Utf8String, p1: int, needs_fenv: bool, indent: Utf8String) -> Utf8String {
+  fenv = if needs_fenv then indent ++ "fesetenv(&zed_saved_fenv);\n" else "";
+  indent
+    ++ "res.tag = "
+    ++ sym
+    ++ "_result_invalidArgument;\n"
+    ++ indent
+    ++ "res.invalid_param_index = "
+    ++ fmt_int(p1)
+    ++ "U;\n"
+    ++ fenv
+    ++ indent
+    ++ "return res;\n"
+}
+
+/// Returns `true` iff `leaf_tid` is a struct whose [field_name] points to `<pfx>_str`.
+local is_str_elem_slice(
+  arena: CTypeArena,
+  leaf_opt: CTypeId | #none,
+  pfx: Utf8String,
+  field_name: Utf8String,
+) -> bool {
+  match leaf_opt {
+    #none -> false,
+    tid -> match c_type_arena_get(arena, tid) {
+      #cStruct(def) -> {
+        ft = loop i {
+          initial .hit = -1;
+          while i < def.fields.len && hit < 0;
+          f = def.fields[i] else #outOfBounds -> c_field_new("", -1);
+          if f.name == field_name {
+            hit' = f.ty;
+          };
+        }.hit;
+        match c_type_arena_get(arena, ft) {
+          #pointer(pi) -> match c_type_arena_get(arena, pi.pointee) {
+            #cStruct(s) -> s.name == pfx ++ "_str",
+            _ -> false,
+          },
+          _ -> false,
+        }
+      },
+      _ -> false,
+    },
+  }
+}
+
+/// Emits UTF-8 and trailing NUL boundary validation snippet.
+local emit_utf8_check(
+  arena: CTypeArena,
+  leaf: CTypeId | #none,
+  pfx: Utf8String,
+  expr: Utf8String,
+  fail_b: Utf8String,
+  ind: Utf8String,
+) -> Utf8String {
+  is_st = match leaf {
+    #none -> false,
+    t -> match c_type_arena_get(arena, t) { #cStruct(_) -> true, _ -> false },
+  };
+  cond = if is_st {
+    "("
+      ++ expr
+      ++ ".len > 0U && "
+      ++ expr
+      ++ ".ptr == NULL) || ("
+      ++ expr
+      ++ ".ptr != NULL && "
+      ++ expr
+      ++ ".ptr["
+      ++ expr
+      ++ ".len] != '\\0') || ("
+      ++ expr
+      ++ ".len > 0U && !"
+      ++ pfx
+      ++ "__valid_utf8((const uint8_t *)"
+      ++ expr
+      ++ ".ptr, "
+      ++ expr
+      ++ ".len))"
+  } else {
+    expr
+      ++ " == NULL || !"
+      ++ pfx
+      ++ "__valid_utf8((const uint8_t *)"
+      ++ expr
+      ++ ", strlen((const char *)"
+      ++ expr
+      ++ "))"
+  };
+  ind ++ "if (" ++ cond ++ ") {\n" ++ fail_b ++ ind ++ "}\n"
+}
+
+/// Emits DLPack v1.0 tensor boundary check snippet.
+local emit_dlpack_check(
+  expr: Utf8String,
+  ro: bool,
+  al: int,
+  fail_b: Utf8String,
+  ind: Utf8String,
+) -> Utf8String {
+  ps0: [Utf8String] = [
+    "(" ++ expr ++ " == NULL)",
+    "("
+      ++ expr
+      ++ "->dl_tensor.ndim < 0 || "
+      ++ expr
+      ++ "->dl_tensor.ndim > "
+      ++ fmt_int(max_dlpack_rank())
+      ++ ")",
+    "(" ++ expr ++ "->dl_tensor.ndim > 0 && " ++ expr ++ "->dl_tensor.shape == NULL)",
+  ];
+  ro_chk = "((" ++ expr ++ "->flags & DLPACK_FLAG_BITMASK_READ_ONLY) == 0ULL)";
+  ps1 = if ro then ps0.push(ro_chk) else ps0;
+  ps2 = if al > 1 {
+    ps1.push(
+      "("
+        ++ expr
+        ++ "->dl_tensor.data != NULL && ((((uintptr_t)"
+        ++ expr
+        ++ "->dl_tensor.data + (uintptr_t)"
+        ++ expr
+        ++ "->dl_tensor.byte_offset) % "
+        ++ fmt_int(al)
+        ++ "U) != 0U))",
+    )
+  } else { ps1 };
+  ind ++ "if (" ++ str_join(ps2, " || ") ++ ") {\n" ++ fail_b ++ ind ++ "}\n"
+}
+
+/// Emits C validation block for one [BoundaryCheckStep].
+local emit_boundary_step(
+  arena: CTypeArena,
+  pfx: Utf8String,
+  sym: Utf8String,
+  plan: ExportedFnPlan,
+  step: BoundaryCheckStep,
+  needs_fenv: bool,
+) -> Utf8String {
+  is_opt = if step.param_index >= 0 && step.param_index < plan.spec.params.len {
+    (plan.spec.params[step.param_index] else #outOfBounds -> export_param_plain("", 0)).has_default
+  } else { false };
+  expr0 = if is_opt then "opts->" ++ step.param_name else step.param_name;
+  expr = loop i {
+    initial .acc = expr0;
+    while i < step.field_path.len;
+    acc' = acc ++ "." ++ (step.field_path[i] else #outOfBounds -> "");
+  }.acc;
+  leaf = resolve_step_leaf_type(arena, plan, step);
+  p1 = step.param_index + 1;
+  ind = if is_opt then "        " else "    ";
+  fail_b = emit_fail_return(sym, p1, needs_fenv, ind ++ "    ");
+  body = match step.kind {
+    #utf8AndTrailingNul -> emit_utf8_check(arena, leaf, pfx, expr, fail_b, ind),
+    #nonNullIfNonEmpty -> {
+      cond = match leaf {
+        #none -> expr ++ " == NULL",
+        t -> match c_type_arena_get(arena, t) {
+          #cStruct(def) -> {
+            pf = loop i {
+              initial .nm = "items";
+              while i < def.fields.len;
+              f = def.fields[i] else #outOfBounds -> c_field_new("", 0);
+              if f.name == "items" || f.name == "ptr" {
+                nm' = f.name;
+              };
+            }.nm;
+            expr ++ ".len > 0U && " ++ expr ++ "." ++ pf ++ " == NULL"
+          },
+          _ -> expr ++ " == NULL",
+        },
+      };
+      ind ++ "if (" ++ cond ++ ") {\n" ++ fail_b ++ ind ++ "}\n"
+    },
+    #nonNullAndAscendingKeys -> emit_asc_check(arena, leaf, pfx, sym, expr, p1, needs_fenv, ind, false),
+    #nonNullPairAndAscendingKeys -> emit_asc_check(arena, leaf, pfx, sym, expr, p1, needs_fenv, ind, true),
+    #validUnionTag(vtags) -> {
+      cond = if vtags.len == 0 { "1" } else {
+        parts = loop i {
+          initial .ps: [Utf8String] = [];
+          while i < vtags.len;
+          t = vtags[i] else #outOfBounds -> 0;
+          pt = if t >= 0 { "(" ++ expr ++ ".tag == " ++ fmt_int(t) ++ "U)" } else {
+            "((int64_t)" ++ expr ++ ".tag == " ++ fmt_int(t) ++ "LL)"
+          };
+          ps' = ps.push(pt);
+        }.ps;
+        "!(" ++ str_join(parts, " || ") ++ ")"
+      };
+      ind ++ "if (" ++ cond ++ ") {\n" ++ fail_b ++ ind ++ "}\n"
+    },
+    #dlPackTensorBoundary(ro, al) -> emit_dlpack_check(expr, ro, al, fail_b, ind),
+  };
+  if is_opt { "    if (opts != NULL && opts->has_" ++ step.param_name ++ ") {\n" ++ body ++ "    }\n" } else {
+    body
+  }
+}
+
+/// Emits non-NULL + strict ascending key check for lent `Set` or `Map`.
+local emit_asc_check(
+  arena: CTypeArena,
+  leaf: CTypeId | #none,
+  pfx: Utf8String,
+  sym: Utf8String,
+  expr: Utf8String,
+  p1: int,
+  needs_fenv: bool,
+  ind: Utf8String,
+  is_map: bool,
+) -> Utf8String {
+  kf = if is_map then "keys" else "items";
+  is_sk = is_str_elem_slice(arena, leaf, pfx, kf);
+  null_cond = if is_map {
+    expr ++ ".len > 0U && (" ++ expr ++ ".keys == NULL || " ++ expr ++ ".values == NULL)"
+  } else { expr ++ ".len > 0U && " ++ expr ++ ".items == NULL" };
+  cmp_cond = if is_sk {
+    pfx ++ "_str_cmp(" ++ expr ++ "." ++ kf ++ "[zed_i - 1U], " ++ expr ++ "." ++ kf ++ "[zed_i]) >= 0"
+  } else { expr ++ "." ++ kf ++ "[zed_i - 1U] >= " ++ expr ++ "." ++ kf ++ "[zed_i]" };
+  ind
+    ++ "if ("
+    ++ null_cond
+    ++ ") {\n"
+    ++ emit_fail_return(sym, p1, needs_fenv, ind ++ "    ")
+    ++ ind
+    ++ "}\n"
+    ++ ind
+    ++ "for (size_t zed_i = 1U; zed_i < "
+    ++ expr
+    ++ ".len; ++zed_i) {\n"
+    ++ ind
+    ++ "    if ("
+    ++ cmp_cond
+    ++ ") {\n"
+    ++ emit_fail_return(sym, p1, needs_fenv, ind ++ "        ")
+    ++ ind
+    ++ "    }\n"
+    ++ ind
+    ++ "}\n"
+}
+
+/// Emits one complete C11 entry wrapper function definition for [plan].
+local emit_single_wrapper(arena: CTypeArena, manifest: ExportManifest, plan: ExportedFnPlan) -> Utf8String {
+  pfx = manifest.prefix;
+  sym = plan.spec.c_symbol;
+  res_ty = plan.result_struct_name;
+  impl_sym = pfx ++ "__impl_" ++ plan.spec.zed_name;
+  pdecls, pnames = format_param_sig(arena, manifest, plan);
+  needs_fenv = plan.fp_isolation != #wasmFixedIeee;
+  fenv_save = if needs_fenv {
+    "    fenv_t zed_saved_fenv;\n    fegetenv(&zed_saved_fenv);\n    fesetenv(FE_DFL_ENV);\n"
+  } else { "" };
+  fenv_rest = if needs_fenv then "    fesetenv(&zed_saved_fenv);\n" else "";
+  checks = loop i {
+    initial .acc = "";
+    while i < plan.boundary_checks.len;
+    step = plan.boundary_checks[i]
+      else #outOfBounds -> BoundaryCheckStep(
+        param_index: 0,
+        param_name: "",
+        field_path: [],
+        kind: #nonNullIfNonEmpty,
+      );
+    acc' = acc ++ emit_boundary_step(arena, pfx, sym, plan, step, needs_fenv);
+  }.acc;
+  "extern struct "
+    ++ res_ty
+    ++ " "
+    ++ impl_sym
+    ++ "("
+    ++ pdecls
+    ++ ");\nstruct "
+    ++ res_ty
+    ++ " "
+    ++ sym
+    ++ "("
+    ++ pdecls
+    ++ ") {\n    struct "
+    ++ res_ty
+    ++ " res;\n    memset(&res, 0, sizeof(res));\n"
+    ++ fenv_save
+    ++ checks
+    ++ "    res = "
+    ++ impl_sym
+    ++ "("
+    ++ pnames
+    ++ ");\n"
+    ++ fenv_rest
+    ++ "    return res;\n}\n\n"
+}
+
+/// Emits a self-contained ISO C11 `<prefix>.c` translation unit for [manifest].
+emit_c_wrappers(arena: CTypeArena, _cache: LayoutCache, manifest: ExportManifest) -> #ok(Utf8String)
+  | #err(FfiExportError) {
+  pfx = manifest.prefix;
+  def_fp = ExportedFnPlan(
+    spec: ExportFnSpec(
+      c_symbol: "",
+      zed_name: "",
+      kind: #cExport,
+      params: [],
+      ret_c_ty: 0,
+      ret_mode: #directValue,
+      monomorph_args: [],
+      failure_atoms: [],
+    ),
+    call_abi: CallAbiPlan(
+      target: manifest.target,
+      ret: #void,
+      params: [],
+      shadow_space_bytes: 0,
+      stack_arg_bytes: 0,
+      variadic: false,
+    ),
+    call_digest: digest_zero(),
+    boundary_checks: [],
+    fp_isolation: #saveRestoreMxcsr,
+    opts_struct_name: #none,
+    result_struct_name: "",
+    needs_arena_return: false,
+    needs_dlpack: false,
+  );
+  hdr = "/* Generated by Zed C ABI exporter ("
+    ++ pfx
+    ++ ") */\n#include \""
+    ++ pfx
+    ++ ".h\"\n#include <fenv.h>\n#include <stdlib.h>\n#include <string.h>\n\n"
+    ++ emit_c_helper_bodies(manifest);
+  body = loop i {
+    initial .acc = hdr;
+    while i < manifest.functions.len;
+    fp = manifest.functions[i] else #outOfBounds -> def_fp;
+    acc' = acc ++ emit_single_wrapper(arena, manifest, fp);
+  }.acc;
+  #ok(body)
+}

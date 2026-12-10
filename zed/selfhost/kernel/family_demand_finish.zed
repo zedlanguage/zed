@@ -1,0 +1,208 @@
+//! Continuation frames and completion handlers for iterative lazy family demand
+//! (`zed/selfhost/kernel/family_demand_finish.zed`).
+//!
+//! Extracted from `crates/zed-kernel/src/family_demand.rs` to keep every module under 500 LOC.
+
+import intern.interner.{SymId};
+
+import kernel.eval_hooks.{EvalHooks};
+
+import kernel.eval_prov.{
+  session_record_discard_prov,
+  session_record_entry_prov,
+  session_record_entry_prov_from,
+};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_miss_atom_for, session_with_va};
+
+import kernel.eval_types.{EvalBreak};
+
+import kernel.family.{opt_family_id_some};
+
+import kernel.family_discard.{decision_to_value, eval_discard_entry, eval_entry_body};
+
+import kernel.fix_tx.{
+  session_cache_discard_entry,
+  session_cache_fam_entry,
+  session_cache_map_entry,
+  session_in_fix_discovery,
+};
+
+import kernel.keypath.{keypath_from_value};
+
+import kernel.lineage.{OptSym, opt_sym_none};
+
+import kernel.term.{DiscardMode};
+
+import kernel.value_types.{FamilyId, RecordEntry, TermId, ValId};
+
+/// Unpacked `Map` layer descriptor for `O(depth)` map-chain unwinding.
+struct MapLayer { fid: FamilyId, source: FamilyId, key_var: SymId, val_var: OptSym, new_val: TermId }
+
+/// Unpacked `Discard` layer descriptor for iterative demand frames.
+struct DiscardSpec { fid: FamilyId, source: FamilyId, kv: SymId, vv: SymId, pred: TermId, mode: DiscardMode }
+
+/// Intermediate value passed up the iterative demand work stack.
+type DemandResult = #bool(b: bool) | #val(v: ValId);
+
+/// Explicit heap work frame for `run_demand` (`family_demand.rs::DemandFrame`).
+type DemandFrame = #contains(fid: FamilyId)
+  | #lookup(fid: FamilyId)
+  | #finishFam(fid: FamilyId, domain: FamilyId, key_var: SymId, body: TermId)
+  | #finishMapChain(layers: [MapLayer], base: FamilyId)
+  | #finishMapApply(layer: MapLayer)
+  | #finishDiscardContains(spec: DiscardSpec)
+  | #finishDiscardContainsEval(spec: DiscardSpec)
+  | #finishDiscardLookup(spec: DiscardSpec)
+  | #finishDiscardLookupEval(spec: DiscardSpec)
+  | #finishDropLookup(source: FamilyId);
+
+/// Result of one iterative demand step (`#ready` produces a result, `#push` defers to pushed frames).
+type DemandStepRes = #ready(s: EvalSession, res: DemandResult, stack: [DemandFrame])
+  | #push(s: EvalSession, stack: [DemandFrame])
+  | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Finishes discard and drop demand continuations (`step_discard_drop_finish`).
+local step_discard_drop_finish(
+  s: EvalSession,
+  h: EvalHooks,
+  frame: DemandFrame,
+  res: DemandResult,
+  key: ValId,
+  stack: [DemandFrame],
+) -> DemandStepRes = match frame {
+  #finishDiscardContains(sp) -> match res {
+    #bool(true) -> #push(s, stack.push(#finishDiscardContainsEval(sp)).push(#lookup(sp.source))),
+    _ -> #ready(s, #bool(false), stack),
+  },
+  #finishDiscardContainsEval(sp) -> match res {
+    #val(src_v) -> match eval_discard_entry(s, h, sp.fid, key, src_v, sp.kv, sp.vv, sp.pred, sp.mode) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, dec) -> {
+        kept = match dec { #drop -> false, _ -> true };
+        s2 = if s1.provenance.active && !session_in_fix_discovery(s1) && kept {
+          (va2, out_v) = decision_to_value(s1.store.vals, dec, s1.atoms.not_found);
+          session_record_discard_prov(
+            session_with_va(s1, va2),
+            opt_family_id_some(sp.source),
+            sp.pred,
+            key,
+            out_v,
+            false,
+          )
+        } else { s1 };
+        #ready(session_cache_discard_entry(s2, sp.fid, key, dec), #bool(kept), stack)
+      },
+    },
+    _ -> #ready(s, #bool(false), stack),
+  },
+  #finishDiscardLookup(sp) -> match res {
+    #bool(true) -> #push(s, stack.push(#finishDiscardLookupEval(sp)).push(#lookup(sp.source))),
+    _ -> {
+      (s1, nf) = session_alloc_val(s, #atom(s.atoms.not_found, []));
+      #ready(s1, #val(nf), stack)
+    },
+  },
+  #finishDiscardLookupEval(sp) -> match res {
+    #val(src_v) -> match eval_discard_entry(s, h, sp.fid, key, src_v, sp.kv, sp.vv, sp.pred, sp.mode) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, dec) -> {
+        (va2, out_v) = decision_to_value(s1.store.vals, dec, s1.atoms.not_found);
+        s2 = session_with_va(s1, va2);
+        dropped = match dec { #drop -> true, _ -> false };
+        s3 = if s2.provenance.active && !session_in_fix_discovery(s2) {
+          session_record_discard_prov(s2, opt_family_id_some(sp.source), sp.pred, key, out_v, dropped)
+        } else { s2 };
+        #ready(session_cache_discard_entry(s3, sp.fid, key, dec), #val(out_v), stack)
+      },
+    },
+    _ -> {
+      (s1, nf) = session_alloc_val(s, #atom(s.atoms.not_found, []));
+      #ready(s1, #val(nf), stack)
+    },
+  },
+  #finishDropLookup(src) -> match res {
+    #bool(true) -> #push(s, stack.push(#lookup(src))),
+    _ -> {
+      (s1, nf) = session_alloc_val(s, #atom(s.atoms.not_found, []));
+      #ready(s1, #val(nf), stack)
+    },
+  },
+  _ -> #ready(s, res, stack),
+};
+
+/// Finishes `Fam`/`Map` or delegates discard/drop continuations (`step_demand_finish`).
+step_demand_finish(
+  s: EvalSession,
+  h: EvalHooks,
+  frame: DemandFrame,
+  res: DemandResult,
+  key: ValId,
+  stack: [DemandFrame],
+) -> DemandStepRes = match frame {
+  #finishFam(fid, domain, kv, body) -> match res {
+    #bool(true) -> match eval_entry_body(s, h, #fam, fid, key, [RecordEntry(key: kv, val: key)], body) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, val) -> {
+        s2 = if s1.provenance.active && !session_in_fix_discovery(s1) {
+          session_record_entry_prov(s1, body, keypath_from_value(s1.store.vals, key), [], #famEntry, val)
+        } else { s1 };
+        #ready(session_cache_fam_entry(s2, fid, key, val), #val(val), stack)
+      },
+    },
+    _ -> {
+      (s1, miss) = session_miss_atom_for(s, domain);
+      #ready(s1, #val(miss), stack)
+    },
+  },
+  #finishMapChain(layers, base) -> match res {
+    #bool(true) -> {
+      dl = MapLayer(
+        fid: base,
+        source: base,
+        key_var: SymId(raw: 0),
+        val_var: opt_sym_none(),
+        new_val: TermId(raw: 0),
+      );
+      fs1 = loop i {
+        initial .fs = stack;
+        while i < layers.len;
+        fs' = fs.push(#finishMapApply(layers[i] else #outOfBounds -> dl));
+      }.fs;
+      #push(s, fs1.push(#lookup(base)))
+    },
+    _ -> {
+      (s1, miss) = session_miss_atom_for(s, base);
+      #ready(s1, #val(miss), stack)
+    },
+  },
+  #finishMapApply(l) -> match res {
+    #val(src_v) -> {
+      b0 = [RecordEntry(key: l.key_var, val: key)];
+      binds = if l.val_var.valid then b0.push(RecordEntry(key: l.val_var.sym, val: src_v)) else b0;
+      match eval_entry_body(s, h, #reindex, l.fid, key, binds, l.new_val) {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, val) -> {
+          s2 = if s1.provenance.active && !session_in_fix_discovery(s1) {
+            kp = keypath_from_value(s1.store.vals, key);
+            session_record_entry_prov_from(
+              s1,
+              l.new_val,
+              opt_family_id_some(l.source),
+              kp,
+              [kp],
+              #mapEntry,
+              val,
+            )
+          } else { s1 };
+          #ready(session_cache_map_entry(s2, l.fid, key, val), #val(val), stack)
+        },
+      }
+    },
+    _ -> {
+      (s1, nf) = session_alloc_val(s, #atom(s.atoms.not_found, []));
+      #ready(s1, #val(nf), stack)
+    },
+  },
+  other -> step_discard_drop_finish(s, h, other, res, key, stack),
+};

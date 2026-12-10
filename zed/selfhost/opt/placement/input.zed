@@ -1,0 +1,244 @@
+//! DDG rank validation, unlock reports, non-affine remap indexing, and saturating `u64` arithmetic for
+//! `opt.placement`.
+//!
+//! Mirrors: crates/zed-opt/src/placement/solver.rs (supporting DDG unlock and remap helpers split out so
+//! every `.zed` file stays strictly `<= 500` LOC and every function stays strictly `<= 80` LOC).
+//!
+//! ## Invariants
+//! - [validate_ddg_ranks] enforces unique `ValueId`s, ranked sources, and strict acyclicity via
+//!   `ds.scc.tarjan_scc` before scheduling.
+//! - [collect_non_affine_nodes] scans live `ZirModule.remaps` using `zir.remap.zir_cert_is_affine`.
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{NodeId, node_id};
+
+import ds.scc.{tarjan_scc};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import zir.ddg_rank.{ValueDdgRank, version_rank_default};
+
+import zir.remap.{NodeRemapInfo, zir_cert_is_affine};
+
+/// Maximum unsigned 64-bit integer value (`2^64 - 1`).
+///
+/// ## Returns
+/// `18446744073709551615`.
+u64_max_val() -> int = 18446744073709551615;
+
+/// Non-negative saturating 64-bit unsigned addition matching Rust `u64::saturating_add`.
+///
+/// ## Params
+/// - [a]: Left non-negative operand.
+/// - [b]: Right non-negative operand.
+///
+/// ## Returns
+/// `min(max(a, 0) + max(b, 0), u64::MAX)`.
+sat_add_u64(a: int, b: int) -> int {
+  la = if a < 0 then 0 else a;
+  lb = if b < 0 then 0 else b;
+  s = la + lb;
+  if s > u64_max_val() then u64_max_val() else s
+}
+
+/// Non-negative saturating 64-bit unsigned multiplication matching Rust `u64::saturating_mul`.
+///
+/// ## Params
+/// - [a]: Left non-negative operand.
+/// - [b]: Right non-negative operand.
+///
+/// ## Returns
+/// `min(max(a, 0) * max(b, 0), u64::MAX)`.
+sat_mul_u64(a: int, b: int) -> int {
+  la = if a < 0 then 0 else a;
+  lb = if b < 0 then 0 else b;
+  p = la * lb;
+  if p > u64_max_val() then u64_max_val() else p
+}
+
+/// Explicit `(work_us, transfer_bytes)` override entry for a single `ValueId`.
+///
+/// ## Fields
+/// - [work_us]: Modeled CPU work in microseconds.
+/// - [transfer_bytes]: Modeled transfer payload size in bytes.
+struct WorkOverride { work_us: int, transfer_bytes: int }
+
+/// Certified Tier-3 `d`-D hyperplane wavefront unlock entry.
+///
+/// ## Fields
+/// - [schedule_id]: Verified hyperplane schedule identifier.
+/// - [target_value]: SSA `ValueId` governed by this schedule.
+struct HyperplaneUnlock { schedule_id: int, target_value: int }
+
+/// Proof-unlock summary consumed by placement scheduling mirroring `DdgUnlockReport`.
+///
+/// ## Fields
+/// - [vectorizable_values]: Certified alias-free affine-safe vectorizable `ValueId`s.
+/// - [hyperplane_unlocks]: Certified Tier-3 [HyperplaneUnlock] schedules.
+/// - [report_digest]: Canonical 32-byte framed BLAKE3 digest of the unlock report.
+struct PlacementUnlockReport {
+  vectorizable_values: [int],
+  hyperplane_unlocks: [HyperplaneUnlock],
+  report_digest: Digest,
+}
+
+/// Computes the commitment for an empty DDG proof-unlock report.
+///
+/// Mirrors the field order in `proof_catalog::ddg_unlock::hash_ddg_report`.
+///
+/// ## Returns
+/// Empty unlock lists and their domain-separated `Digest`.
+placement_unlock_report_empty() -> PlacementUnlockReport {
+  // Tier counts precede the alias-free vectorization eligibility flag.
+  h = hasher_with_domain("zed.opt.ddg_unlock_report.v1");
+  tiers = h.write_u64(0).write_u64(0).write_u64(0);
+  eligibility = tiers.write_bool(false);
+  // Swizzle count, three list lengths, and the runtime lookback count are all zero.
+  fields = loop i {
+    initial .state = eligibility;
+    while i < 5;
+    state' = state.write_u64(0);
+  }.state;
+  PlacementUnlockReport(vectorizable_values: [], hyperplane_unlocks: [], report_digest: fields.finish)
+}
+
+/// Collects every `NodeId` whose remap certificate is present and non-affine (`collect_non_affine_nodes`).
+///
+/// Mirrors the `module.remaps` scan in Rust `placement::verify::collect_non_affine_nodes` and
+/// `placement::metrics::collect_unlock_sets`: a remap with no certificate is not added.
+///
+/// ## Params
+/// - [remaps]: Live `ZirModule.remaps` table of `NodeRemapInfo` records.
+///
+/// ## Returns
+/// Set of non-affine remap `NodeId`s.
+collect_non_affine_nodes(remaps: [NodeRemapInfo]) -> Map(int, bool) = loop i {
+  initial .set: Map(int, bool) = Map();
+  while i < remaps.len;
+  set' = match remaps[i] {
+    #outOfBounds -> set,
+    r -> match r.cert {
+      #none -> set,
+      // `zir_cert_is_affine` walks the full witness tree, including component sub-witnesses.
+      #some(cert) -> if !zir_cert_is_affine(cert) then set.set(r.node, true) else set,
+    },
+  };
+}.set;
+
+/// Sentinel `ValueDdgRank` for safe out-of-bounds array reads.
+///
+/// ## Returns
+/// Default `ValueDdgRank` with negative `value`.
+empty_value_ddg_rank() -> ValueDdgRank = ValueDdgRank(
+  value: -1,
+  source: #none,
+  edge_rank: #tier1Static,
+  version_rank: version_rank_default(),
+);
+
+/// Sentinel [HyperplaneUnlock] for safe out-of-bounds array reads.
+///
+/// ## Returns
+/// Default [HyperplaneUnlock] with negative fields.
+empty_hyperplane_unlock() -> HyperplaneUnlock = HyperplaneUnlock(schedule_id: -1, target_value: -1);
+
+/// Fail-closed validation error returned by [validate_ddg_ranks].
+///
+/// ## Variants
+/// - [#duplicateDdgRankValue]: Duplicated `ValueId` in `ddg_ranks`.
+/// - [#unrankedDdgSource]: `(value, source)` references an unranked upstream source.
+/// - [#ddgRankCycleDetected]: `(scc_len, sample_value)` cyclic dependency detected.
+type DdgRankCheckError = #duplicateDdgRankValue(int)
+  | #unrankedDdgSource(int, int)
+  | #ddgRankCycleDetected(int, int);
+
+/// Scans Tarjan SCC components for any non-trivial cycle (`len >= 2`) and returns `(scc_len, min_value)`.
+///
+/// ## Params
+/// - [comps]: Tarjan strongly connected components (`[[NodeId]]`).
+/// - [ddg_ranks]: Ranked SSA entries indexed by component member `raw`.
+///
+/// ## Returns
+/// `#ok` when all components are singletons, else `#ddgRankCycleDetected(scc_len, min_value)`.
+local check_scc_cycles(comps: [[NodeId]], ddg_ranks: [ValueDdgRank]) -> #ok | DdgRankCheckError {
+  empty_c: [NodeId] = [];
+  cyc = loop ci {
+    initial .len_c = 0;
+    initial .min_v = -1;
+    while ci < comps.len;
+    comp = comps[ci] else #outOfBounds -> empty_c;
+    if comp.len >= 2 {
+      inner = loop j {
+        initial .mv = min_v;
+        initial .lc = len_c;
+        while j < comp.len;
+        nid = comp[j] else #outOfBounds -> node_id(-1);
+        v = (ddg_ranks[nid.raw] else #outOfBounds -> empty_value_ddg_rank()).value;
+        if mv < 0 || v < mv {
+          mv' = v;
+          lc' = comp.len;
+        };
+      };
+      min_v' = inner.mv;
+      len_c' = inner.lc;
+    };
+  };
+  if cyc.min_v >= 0 then #ddgRankCycleDetected(cyc.len_c, cyc.min_v) else #ok
+}
+
+/// Checks uniqueness, source presence, and strict acyclicity of [ddg_ranks] in $O(V + E)$ time.
+///
+/// ## Params
+/// - [ddg_ranks]: Candidate live `ValueDdgRank` array from `ZirModule.ddg_ranks`.
+///
+/// ## Returns
+/// `#ok` iff valid and acyclic, otherwise a [DdgRankCheckError].
+validate_ddg_ranks(ddg_ranks: [ValueDdgRank]) -> #ok | DdgRankCheckError {
+  n = ddg_ranks.len;
+  // Pass 1: index every ValueId and reject duplicates fail-closed.
+  idx_res = loop i {
+    initial .mp: Map(int, int) = Map();
+    initial .dup = -1;
+    while i < n && dup < 0;
+    r = ddg_ranks[i] else #outOfBounds -> empty_value_ddg_rank();
+    if mp.contains(r.value) {
+      dup' = r.value;
+    } else {
+      mp' = mp.set(r.value, i);
+    };
+  };
+  if idx_res.dup >= 0 { #duplicateDdgRankValue(idx_res.dup) } else {
+    // Pass 2: verify every source is ranked and build directed graph for Tarjan SCC.
+    built = loop i {
+      initial .g = digraph_builder_with_nodes(n);
+      initial .bad_v = -1;
+      initial .bad_src = -1;
+      initial .self_loop = -1;
+      while i < n && bad_v < 0 && self_loop < 0;
+      r = ddg_ranks[i] else #outOfBounds -> empty_value_ddg_rank();
+      src = match r.source { #none -> -1, #some(v) -> v };
+      if src >= 0 {
+        if !idx_res.mp.contains(src) {
+          bad_v' = r.value;
+          bad_src' = src;
+        } else {
+          sidx = idx_res.mp[src] else #notFound -> -1;
+          if sidx == i {
+            self_loop' = r.value;
+          } else {
+            g' = digraph_builder_add_edge(g, node_id(sidx), node_id(i));
+          };
+        };
+      };
+    };
+    if built.bad_v >= 0 { #unrankedDdgSource(built.bad_v, built.bad_src) } else if built.self_loop >= 0 {
+      #ddgRankCycleDetected(1, built.self_loop)
+    } else {
+      scc = tarjan_scc(digraph_builder_build(built.g));
+      check_scc_cycles(scc.components, ddg_ranks)
+    }
+  }
+}

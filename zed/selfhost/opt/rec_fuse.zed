@@ -1,0 +1,456 @@
+//! Recursive deforestation, Value-Hole TRMC stage fusion, and container stage fusion pass.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse.rs (`optimize_rec_fuse`, `run_incremental_fusion`,
+//! `find_first_batch_borrowed`, `apply_caller_batch`) over live `zir.ir.ZirModule` with independent
+//! `RecFuseCert` emission and `verify.rec_fuse_check.verify_rec_fuse_cert` verification (`R4-02b/rec-fuse`,
+//! `design/05-01 §2.4.3`, `design/05-03 §4.3 & §7`).
+//!
+//! ## Invariants
+//! - Validates the input module fail-closed before touching any arenas.
+//! - Rewrites each caller function in batched `O(|caller| + log F)` splices and compacts all live functions
+//!   at the end so dead pre-splice regions never escape.
+//! - Runs independent `verify_rec_fuse_cert` before returning whenever `config.verify_after` holds.
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import opt.rec_fuse.analyze_core.{AnalyzeIdx, FusionCandidate};
+
+import opt.rec_fuse.types.{RecFuseConfig, RecFuseError, RecFuseStats, rec_fuse_stats_empty};
+
+import opt.rec_fuse_analyze.{analyze_idx_build, analyze_idx_refresh_func_roles};
+
+import opt.rec_fuse_batch.{collect_caller_batch};
+
+import opt.rec_fuse_builder.{OptCloneScratch, opt_clone_scratch_new};
+
+import opt.rec_fuse_lower_dispatch.{KindWitness, build_batch_patch};
+
+import verify.rec_fuse_check.{verify_rec_fuse_cert};
+
+import verify.rec_fuse_check_codec.{compute_rec_fuse_cert_digest, encode_rec_fuse_cert};
+
+import verify.rec_fuse_check_hash.{
+  RecFuseModuleHasher,
+  rec_fuse_module_hasher_new,
+  rec_fuse_module_hasher_update_func,
+};
+
+import verify.rec_fuse_check_splice.{
+  FuncNodeFenwick,
+  compact_live_module,
+  compute_func_node_counts,
+  fenwick_new,
+  fenwick_set,
+  splice_func_patch,
+};
+
+import verify.rec_fuse_check_splice_append.{SpliceIndexState};
+
+import verify.rec_fuse_check_types.{
+  RecDeforestWitness,
+  RecFuseCert,
+  RecFuseStep,
+  rec_fuse_witness_deforested_allocs,
+};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.validate.{validate_module};
+
+/// Complete output of [optimize_rec_fuse] (`RecFuseResult`).
+///
+/// ## Fields
+/// - [module]: Fused, compacted, validated `ZirModule`.
+/// - [cert]: Self-contained `RecFuseCert`.
+/// - [cert_bytes]: Optional canonical `ZEDVCERT` binary encoding (`#some(bytes)` when `emit_binary_cert`).
+/// - [stats]: Summary `RecFuseStats`.
+struct RecFuseResult {
+  module: ZirModule,
+  cert: RecFuseCert,
+  cert_bytes: #none | #some([int]),
+  stats: RecFuseStats,
+}
+
+/// Scans functions `0..<fcount` lazily to find the first caller with a non-empty fusion batch.
+///
+/// ## Params
+/// - [m]: Borrowed input `ZirModule`.
+/// - [idx]: Prebuilt `AnalyzeIdx`.
+/// - [interner]: Symbol table.
+/// - [config]: Active `RecFuseConfig`.
+/// - [fcount]: Number of functions in [m].
+///
+/// ## Returns
+/// Record with `.found`, `.fi`, and `.batch`.
+local find_first_batch_borrowed(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  interner: StringInterner,
+  config: RecFuseConfig,
+  fcount: int,
+) -> { found: bool, fi: int, batch: [FusionCandidate] } {
+  res = loop fi {
+    initial .hit = false;
+    initial .hit_fi = 0;
+    initial .hit_batch: [FusionCandidate] = [];
+    while fi < fcount && !hit;
+    b = collect_caller_batch(m, idx, interner, config, fi, config.max_fusions);
+    if b.len > 0 {
+      hit' = true;
+      hit_fi' = fi;
+      hit_batch' = b;
+    };
+  };
+  .found = res.hit;
+  .fi = res.hit_fi;
+  .batch = res.hit_batch;
+}
+
+/// Mutable state threaded through [run_incremental_fusion] and [apply_caller_batch].
+///
+/// ## Fields
+/// - [module]: Current `ZirModule` after every batch applied so far.
+/// - [idx]: `AnalyzeIdx` for [module], updated incrementally after each splice.
+/// - [fenwick]: `FuncNodeFenwick` of per-function node counts for `O(log F)` offset queries.
+/// - [hasher]: `RecFuseModuleHasher` state for incremental module digests.
+/// - [scratch]: Reusable `OptCloneScratch` maps.
+/// - [cursor]: Module digest before the next batch; it starts each recorded step.
+/// - [steps]: Recorded `RecFuseStep` witnesses in application order.
+/// - [stats]: Running `RecFuseStats`.
+struct FusionState {
+  module: ZirModule,
+  idx: AnalyzeIdx,
+  fenwick: FuncNodeFenwick,
+  hasher: RecFuseModuleHasher,
+  scratch: OptCloneScratch,
+  cursor: Digest,
+  steps: [RecFuseStep],
+  stats: RecFuseStats,
+}
+
+/// Records one `RecFuseStep` per witness of a spliced batch and updates the fusion statistics.
+///
+/// Every step starts at [cursor]; only the last step ends at [final_digest], and earlier steps end at
+/// [cursor] because the whole batch is spliced as one patch.
+///
+/// ## Params
+/// - [steps]: Steps recorded so far.
+/// - [stats]: Current `RecFuseStats`.
+/// - [witnesses]: Per-candidate `KindWitness` list of the batch, in application order.
+/// - [cursor]: Module digest before the batch.
+/// - [final_digest]: Module digest after the batch.
+///
+/// ## Returns
+/// Record with the extended `.steps` and updated `.stats`.
+local append_batch_steps(
+  steps: [RecFuseStep],
+  stats: RecFuseStats,
+  witnesses: [KindWitness],
+  cursor: Digest,
+  final_digest: Digest,
+) -> { steps: [RecFuseStep], stats: RecFuseStats } {
+  def_kw = KindWitness(
+    kind: #recDeforest,
+    witness: #witDeforest(
+      RecDeforestWitness(
+        caller_func: 0,
+        caller_region: 0,
+        producer_func: 0,
+        consumer_func: 0,
+        producer_call: 0,
+        consumer_call: 0,
+        intermediate_value: 0,
+        consumer_list_slot: 0,
+        fused_theta: 0,
+        deforested_allocs: 1,
+      ),
+    ),
+  );
+  last_j = witnesses.len - 1;
+  loop j {
+    initial .steps = steps;
+    initial .stats = stats;
+    while j < witnesses.len;
+    kw = witnesses[j] else #outOfBounds -> def_kw;
+    da = rec_fuse_witness_deforested_allocs(kw.witness);
+    stats1 = stats with {
+      steps_applied = stats.steps_applied + 1,
+      deforested_allocs = stats.deforested_allocs + da,
+      deforest_fusions = stats.deforest_fusions + match kw.kind { #recDeforest -> 1, _ -> 0 },
+      trmc_stage_fusions = stats.trmc_stage_fusions + match kw.kind { #trmcStageFuse -> 1, _ -> 0 },
+      container_stage_fusions = stats.container_stage_fusions
+        + match kw.kind { #recContainerFuse -> 1, _ -> 0 },
+    };
+    after_d = if j == last_j then final_digest else cursor;
+    step = RecFuseStep(
+      kind: kw.kind,
+      witness: kw.witness,
+      before_step_digest: cursor,
+      after_step_digest: after_d,
+    );
+    steps' = steps.push(step);
+    stats' = stats1;
+  }
+}
+
+/// Applies ONE batched same-caller rewrite and updates indices, Fenwick tree, hasher, and steps.
+///
+/// ## Params
+/// - [st]: Current [FusionState].
+/// - [batch]: Non-empty disjoint same-caller `FusionCandidate` list.
+/// - [allow_affine_stride]: Affine stride-stepping config flag.
+/// - [interner]: Symbol table for incremental α-invariant hashing.
+///
+/// ## Returns
+/// Updated [FusionState] or `RecFuseError`.
+local apply_caller_batch(
+  st: FusionState,
+  batch: [FusionCandidate],
+  allow_affine_stride: bool,
+  interner: StringInterner,
+) -> FusionState | RecFuseError = match build_batch_patch(
+  st.module,
+  st.idx,
+  st.fenwick,
+  batch,
+  allow_affine_stride,
+  st.scratch,
+) {
+  #invalidZir(err) -> #invalidZir(err),
+  #verifyFailed(err) -> #verifyFailed(err),
+  #parityMismatch(msg) -> #parityMismatch(msg),
+  built -> {
+    sidx = SpliceIndexState(
+      region_orders: st.idx.region_orders,
+      use_counts: st.idx.use_counts,
+      remap_index: st.idx.remap_index,
+      keypath_index: st.idx.keypath_index,
+      keypath_regions: st.idx.keypath_regions,
+    );
+    match splice_func_patch(st.module, built.caller_func, built.old_body, built.patch, sidx) {
+      #err(e) -> #invalidZir(e),
+      #ok(sp) -> {
+        fw2 = fenwick_set(st.fenwick, built.caller_func, sp.new_nodes);
+        idx1 = st.idx with {
+          region_orders = sp.idx.region_orders,
+          use_counts = sp.idx.use_counts,
+          remap_index = sp.idx.remap_index,
+          keypath_index = sp.idx.keypath_index,
+          keypath_regions = sp.idx.keypath_regions,
+        };
+        idx2 = analyze_idx_refresh_func_roles(idx1, sp.module, built.caller_func);
+        match rec_fuse_module_hasher_update_func(
+          st.hasher,
+          sp.module,
+          idx2.region_orders,
+          idx2.remap_index,
+          idx2.keypath_index,
+          built.caller_func,
+          interner,
+        ) {
+          #err(e) -> #invalidZir(e),
+          #ok((h2, next_digest)) -> {
+            acc = append_batch_steps(st.steps, st.stats, built.witnesses, st.cursor, next_digest);
+            FusionState(
+              module: sp.module,
+              idx: idx2,
+              fenwick: fw2,
+              hasher: h2,
+              scratch: built.scratch,
+              cursor: next_digest,
+              steps: acc.steps,
+              stats: acc.stats,
+            )
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Drives the `while fi < fcount` batch loop of [run_incremental_fusion].
+///
+/// ## Params
+/// - [st0]: Initial [FusionState].
+/// - [first_fi]: Caller index of the first non-empty batch.
+/// - [first_batch]: First non-empty batch, consumed on the first iteration.
+/// - [interner]: Symbol table.
+/// - [config]: Active `RecFuseConfig`.
+/// - [fcount]: Number of functions in the module.
+///
+/// ## Returns
+/// Record with the final `.st` and `.err_val` (`#none` on success).
+local fusion_loop(
+  st0: FusionState,
+  first_fi: int,
+  first_batch: [FusionCandidate],
+  interner: StringInterner,
+  config: RecFuseConfig,
+  fcount: int,
+) -> { st: FusionState, err_val: #none | #some(RecFuseError) } = loop {
+  initial .st = st0;
+  initial fi = first_fi;
+  initial has_next = true;
+  initial .err_val: #none | #some(RecFuseError) = #none;
+  initial halted = false;
+  while fi < fcount && err_val is #none && !halted;
+  budget_left = max(0, config.max_fusions - st.steps.len);
+  batch = if has_next { first_batch } else {
+    collect_caller_batch(st.module, st.idx, interner, config, fi, max(1, budget_left))
+  };
+  has_next' = false;
+  if batch.len == 0 {
+    fi' = fi + 1;
+  } else if budget_left == 0 {
+    st' = st with { stats = st.stats with { budget_exhausted = true } };
+    halted' = true;
+  } else {
+    match apply_caller_batch(st, batch, config.allow_affine_stride, interner) {
+      #invalidZir(err) -> {
+        err_val' = #some(#invalidZir(err));
+      },
+      #verifyFailed(err) -> {
+        err_val' = #some(#verifyFailed(err));
+      },
+      #parityMismatch(msg) -> {
+        err_val' = #some(#parityMismatch(msg));
+      },
+      next_st -> {
+        st' = next_st;
+      },
+    };
+  };
+};
+
+/// Compacts the live functions of the final [FusionState] (`compact_live_module`).
+///
+/// ## Params
+/// - [st]: Final [FusionState] after the batch loop.
+///
+/// ## Returns
+/// Record `{ module, cursor, steps, stats }` or `RecFuseError`.
+local finish_fusion(st: FusionState) -> {
+  module: ZirModule,
+  cursor: Digest,
+  steps: [RecFuseStep],
+  stats: RecFuseStats,
+}
+  | RecFuseError = match compact_live_module(
+  st.module,
+  st.idx.region_orders,
+  st.idx.remap_index,
+  st.idx.keypath_index,
+) {
+  #err(e) -> #invalidZir(e),
+  #ok(comp) -> ({ module: comp, cursor: st.cursor, steps: st.steps, stats: st.stats }),
+};
+
+/// Runs incremental batched fusion over [m] and compacts the final module (`run_incremental_fusion`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [before_digest]: Initial alpha digest.
+/// - [interner]: Symbol table.
+/// - [config]: Active `RecFuseConfig`.
+///
+/// ## Returns
+/// Record `{ module, cursor, steps, stats }` or `RecFuseError`.
+run_incremental_fusion(
+  m: ZirModule,
+  before_digest: Digest,
+  interner: StringInterner,
+  config: RecFuseConfig,
+) -> { module: ZirModule, cursor: Digest, steps: [RecFuseStep], stats: RecFuseStats }
+  | RecFuseError = match analyze_idx_build(m) {
+  #invalidZir(err) -> #invalidZir(err),
+  #verifyFailed(err) -> #verifyFailed(err),
+  #parityMismatch(msg) -> #parityMismatch(msg),
+  idx0 -> {
+    fcount = m.funcs.len;
+    first = find_first_batch_borrowed(m, idx0, interner, config, fcount);
+    if !first.found { { module: m, cursor: before_digest, steps: [], stats: rec_fuse_stats_empty() } } else {
+      match rec_fuse_module_hasher_new(
+        m,
+        idx0.region_orders,
+        idx0.remap_index,
+        idx0.keypath_index,
+        before_digest,
+        interner,
+      ) {
+        #err(e) -> #invalidZir(e),
+        #ok(hasher) -> {
+          st0 = FusionState(
+            module: m,
+            idx: idx0,
+            fenwick: fenwick_new(compute_func_node_counts(m)),
+            hasher:,
+            scratch: opt_clone_scratch_new(),
+            cursor: before_digest,
+            steps: [],
+            stats: rec_fuse_stats_empty(),
+          );
+          done = fusion_loop(st0, first.fi, first.batch, interner, config, fcount);
+          match done.err_val { #some(err) -> err, #none -> finish_fusion(done.st) }
+        },
+      }
+    }
+  },
+};
+
+/// Runs certified recursive deforestation, Value-Hole TRMC stage fusion, and container stage fusion over [m]
+/// (`zed_opt::rec_fuse::optimize_rec_fuse`).
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [interner]: Symbol table.
+/// - [config]: Active `RecFuseConfig`.
+///
+/// ## Returns
+/// [RecFuseResult] or `RecFuseError` (`#invalidZir` / `#verifyFailed`).
+optimize_rec_fuse(m: ZirModule, interner: StringInterner, config: RecFuseConfig) -> RecFuseResult
+  | RecFuseError = match validate_module(m) {
+  #err(e) -> #invalidZir(e),
+  #ok -> match alpha_hash_module(m, interner) {
+    #err(e) -> #invalidZir(e),
+    before_digest -> {
+      any_enabled = config.enable_deforest || config.enable_trmc_stage_fuse || config.enable_container_fuse;
+      is_release = match config.opt_level { #release -> true, #fast -> false };
+      ran = if is_release && config.max_fusions > 0 && any_enabled {
+        run_incremental_fusion(m, before_digest, interner, config)
+      } else { { module: m, cursor: before_digest, steps: [], stats: rec_fuse_stats_empty() } };
+      match ran {
+        #invalidZir(err) -> #invalidZir(err),
+        #verifyFailed(err) -> #verifyFailed(err),
+        #parityMismatch(msg) -> #parityMismatch(msg),
+        out -> {
+          raw_cert = RecFuseCert(
+            before_digest:,
+            after_digest: out.cursor,
+            steps: out.steps,
+            cert_digest: digest_zero(),
+          );
+          cert = raw_cert with { cert_digest = compute_rec_fuse_cert_digest(raw_cert) };
+          ver_err: #none | #some(RecFuseError) = if config.verify_after {
+            match verify_rec_fuse_cert(m, out.module, cert, interner) {
+              #err(ce) -> #some(#verifyFailed(ce)),
+              #ok(_) -> #none,
+            }
+          } else { #none };
+          match ver_err {
+            #some(err) -> err,
+            #none -> RecFuseResult(
+              module: out.module,
+              cert:,
+              cert_bytes: if config.emit_binary_cert then #some(encode_rec_fuse_cert(cert)) else #none,
+              stats: out.stats,
+            ),
+          }
+        },
+      }
+    },
+  },
+};

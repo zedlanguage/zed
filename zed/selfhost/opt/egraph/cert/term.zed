@@ -1,0 +1,330 @@
+//! Certificate limits, law-flag and rule-guard constants, and live `CertNode` term helpers.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert.rs (`verify.egraph_verify.term` bridge) in pure
+//! `SyntaxMode::DotAssign` Zed, constructing real `verify.egraph_verify.term.CertNode` terms directly.
+//!
+//! Invariants: the limits and flag values delegate directly to `verify.egraph_verify`; `claw_with_bits` never
+//! sets a bit outside `claw_valid_mask()`; `cn_eq` and `cn_hash_key` agree so equal nodes hash equal.
+//! Complexity: $O(1)$ per constant and constructor; $O(\text{arity})$ for `cn_eq` and `cn_hash_key`.
+
+import num.int.{int_to_zed};
+
+import num.rat.{Rat};
+
+import verify.egraph_verify.term.{
+  CertAcNode,
+  CertAcOp,
+  CertBinOp,
+  CertBinaryNode,
+  CertCtSelectNode,
+  CertNode,
+  CertOpNode,
+  CertSort,
+  CertUnaryNode,
+  CertUnaryOp,
+  cert_ac_from_tag,
+  cert_ac_tag,
+  cert_bin_from_tag,
+  cert_bin_tag,
+  cert_sort_from_tag,
+  cert_unary_from_tag,
+  cert_unary_tag,
+  max_cert_arity,
+  max_cert_steps,
+  max_cert_terms,
+};
+
+import verify.egraph_verify.term_ops.{cert_node_eq};
+
+import verify.egraph_verify.types.{flag_exact_boolean_bitwise_bit, flag_exact_integer_bit, flag_valid_mask};
+
+import zir.arr.{get_int};
+
+// --- Certificate Limits & Law Flag Constants ---
+
+/// Default maximum proof steps permitted in one emitted certificate (`500_000`).
+cert_max_steps() -> int = max_cert_steps();
+
+/// Default maximum terms permitted in one emitted certificate (`250_000`).
+cert_max_terms() -> int = max_cert_terms();
+
+/// Maximum operand arity permitted for an AC or `Op` certificate term node (`4_096`).
+cert_max_arity() -> int = max_cert_arity();
+
+/// Empty `CertLawFlags` bitmask (`0`).
+claw_empty() -> int = 0;
+
+/// Default exact `CertLawFlags` bitmask (`ExactInteger | ExactBooleanBitwise = 3`).
+claw_exact_default() -> int = flag_exact_integer_bit() + flag_exact_boolean_bitwise_bit();
+
+/// Valid bit mask covering all four `CertLawFlags` bits (`15`).
+claw_valid_mask() -> int = flag_valid_mask();
+
+/// Full `CertLawFlags` bitmask with all four capability bits enabled (`15`).
+claw_all() -> int = flag_valid_mask();
+
+/// Enables bitmask [mask] inside [flags], clamping to valid flag bits (`0..=15`).
+///
+/// ## Params
+/// - [flags]: base `CertLawFlags` bitmask.
+/// - [mask]: bits to enable.
+///
+/// ## Returns
+/// Updated `CertLawFlags` bitmask.
+claw_with_bits(flags: int, mask: int) -> int = bitAnd(bitOr(flags, mask), claw_valid_mask());
+
+/// Returns `true` iff every bit in [mask] is set in [flags].
+///
+/// ## Params
+/// - [flags]: `CertLawFlags` bitmask.
+/// - [mask]: required capability bits.
+///
+/// ## Returns
+/// `true` when `(flags & mask) == mask`.
+claw_contains_bits(flags: int, mask: int) -> bool = bitAnd(flags, mask) == mask;
+
+// --- `CertRuleGuard` Constants (`0..=3`) ---
+
+/// `CertRuleGuard::Always` (`0`).
+crg_always() -> int = 0;
+
+/// `CertRuleGuard::NonFloatClass` (`1`).
+crg_non_float() -> int = 1;
+
+/// `CertRuleGuard::FloatClassOnly` (`2`).
+crg_float_only() -> int = 2;
+
+/// `CertRuleGuard::NoWipeInMatched` (`3`).
+crg_no_wipe() -> int = 3;
+
+// --- Tag-to-Sum-Type Operator & Sort Converters ---
+
+/// Converts an integer unary operator tag (`1..=9`) to live `CertUnaryOp`.
+///
+/// ## Params
+/// - [tag]: unary operator tag.
+///
+/// ## Returns
+/// Matching `CertUnaryOp` (defaulting to `#cuNeg` if out of range).
+cert_unary_op(tag: int) -> CertUnaryOp = match cert_unary_from_tag(tag) { #none -> #cuNeg, #some(op) -> op };
+
+/// Converts an integer binary operator tag (`1..=12`) to live `CertBinOp`.
+///
+/// ## Params
+/// - [tag]: binary operator tag.
+///
+/// ## Returns
+/// Matching `CertBinOp` (defaulting to `#cbSub` if out of range).
+cert_bin_op(tag: int) -> CertBinOp = match cert_bin_from_tag(tag) { #none -> #cbSub, #some(op) -> op };
+
+/// Converts an integer AC operator tag (`1..=11`) to live `CertAcOp`.
+///
+/// ## Params
+/// - [tag]: AC operator tag.
+///
+/// ## Returns
+/// Matching `CertAcOp` (defaulting to `#caAdd` if out of range).
+cert_ac_op(tag: int) -> CertAcOp = match cert_ac_from_tag(tag) { #none -> #caAdd, #some(op) -> op };
+
+/// Converts an integer sort tag (`1..=6`) to live `CertSort`.
+///
+/// ## Params
+/// - [tag]: sort wire tag.
+///
+/// ## Returns
+/// Matching `CertSort` (defaulting to `#csOpaque` if out of range).
+cert_sort_of_tag(tag: int) -> CertSort = match cert_sort_from_tag(tag) { #none -> #csOpaque, #some(s) -> s };
+
+// --- Live `CertNode` Constructors ---
+
+/// Returns a sentinel `CertNode` for typed array-indexing fallbacks.
+cn_empty() -> CertNode = #cnConstInt(0);
+
+/// Constructs a `CertNode::ConstInt`.
+///
+/// ## Params
+/// - [v]: exact arbitrary-precision integer value.
+///
+/// ## Returns
+/// Live `CertNode`.
+cn_const_int(v: int) -> CertNode = #cnConstInt(v);
+
+/// Constructs a `CertNode::ConstRat`.
+///
+/// ## Params
+/// - [r]: canonical `Rat` value.
+///
+/// ## Returns
+/// Live `CertNode`.
+cn_const_rat(r: Rat) -> CertNode = #cnConstRat(r);
+
+/// Constructs a `CertNode::ConstF64` from canonical 64-bit IEEE-754 bits.
+///
+/// ## Params
+/// - [bits]: canonical 64-bit IEEE-754 bit pattern.
+///
+/// ## Returns
+/// Live `CertNode`.
+cn_const_f64(bits: int) -> CertNode = #cnConstF64(bits);
+
+/// Constructs a `CertNode::ConstF32` from canonical 32-bit IEEE-754 bits.
+///
+/// ## Params
+/// - [bits]: canonical 32-bit IEEE-754 bit pattern.
+///
+/// ## Returns
+/// Live `CertNode`.
+cn_const_f32(bits: int) -> CertNode = #cnConstF32(bits);
+
+/// Constructs a `CertNode::ConstBool`.
+///
+/// ## Params
+/// - [b]: boolean literal value.
+///
+/// ## Returns
+/// Live `CertNode`.
+cn_const_bool(b: bool) -> CertNode = #cnConstBool(b);
+
+/// Constructs a `CertNode::Var`.
+///
+/// ## Params
+/// - [v]: zero-based variable index.
+///
+/// ## Returns
+/// Live `CertNode`.
+cn_var(v: int) -> CertNode = #cnVar(v);
+
+/// Constructs a `CertNode::Unary`.
+///
+/// ## Params
+/// - [op]: `CertUnaryOp` tag (`1..=9`).
+/// - [a]: operand `CertTermId`.
+///
+/// ## Returns
+/// Live `CertNode`.
+cn_unary(op: int, a: int) -> CertNode = #cnUnary(CertUnaryNode(op: cert_unary_op(op), arg: a));
+
+/// Constructs a `CertNode::Binary`.
+///
+/// ## Params
+/// - [op]: `CertBinOp` tag (`1..=12`).
+/// - [a]: left operand `CertTermId`.
+/// - [b]: right operand `CertTermId`.
+///
+/// ## Returns
+/// Live `CertNode`.
+cn_binary(op: int, a: int, b: int) -> CertNode = #cnBinary(
+  CertBinaryNode(op: cert_bin_op(op), lhs: a, rhs: b),
+);
+
+/// Constructs a `CertNode::AcMulti`.
+///
+/// ## Params
+/// - [op]: `CertAcOp` tag (`1..=11`).
+/// - [args]: operand `CertTermId` array.
+///
+/// ## Returns
+/// Live `CertNode`.
+cn_ac_multi(op: int, args: [int]) -> CertNode = #cnAcMulti(CertAcNode(op: cert_ac_op(op), args:));
+
+/// Constructs a `CertNode::CtSelect`.
+///
+/// ## Params
+/// - [cond]: selector condition `CertTermId`.
+/// - [then_val]: true-branch `CertTermId`.
+/// - [else_val]: false-branch `CertTermId`.
+///
+/// ## Returns
+/// Live `CertNode`.
+cn_ct_select(cond: int, then_val: int, else_val: int) -> CertNode = #cnCtSelect(
+  CertCtSelectNode(cond:, then_val:, else_val:),
+);
+
+/// Constructs a `CertNode::Op`.
+///
+/// ## Params
+/// - [op_tag]: stable operator discriminant.
+/// - [args]: ordered operand `CertTermId` array.
+///
+/// ## Returns
+/// Live `CertNode`.
+cn_op(op_tag: int, args: [int]) -> CertNode = #cnOp(CertOpNode(tag: op_tag, args:));
+
+/// Tests exact structural equality of two live `CertNode`s in $O(\text{arity})$ time.
+///
+/// ## Params
+/// - [a]: first `CertNode`.
+/// - [b]: second `CertNode`.
+///
+/// ## Returns
+/// `true` iff tags, operator payloads, literal payloads, and child term ids all match.
+cn_eq(a: CertNode, b: CertNode) -> bool = cert_node_eq(a, b);
+
+/// Mixes one 64-bit word [v] into unsigned 64-bit hash state [h].
+///
+/// ## Params
+/// - [h]: current unsigned 64-bit hash state.
+/// - [v]: integer value to fold in.
+///
+/// ## Returns
+/// Updated unsigned 64-bit hash state.
+local mix64_cn(h: int, v: int) -> int {
+  mask = shl(1, 64) - 1;
+  // Fold low 64 bits with SplitMix-style avalanche multiplication.
+  x = bitAnd(bitXor(h, bitAnd(v, mask)), mask);
+  y = bitAnd(x * 11400714819323198485 + 1442695040888963407, mask);
+  bitAnd(bitXor(y, shr(y, 29)), mask)
+}
+
+/// Folds child term handles [kids] into hash state [h0].
+///
+/// ## Params
+/// - [h0]: base hash accumulator.
+/// - [kids]: child term handles.
+///
+/// ## Returns
+/// Updated hash accumulator.
+local mix_kids(h0: int, kids: [int]) -> int {
+  loop i {
+    initial .acc = mix64_cn(h0, kids.len);
+    while i < kids.len;
+    acc' = mix64_cn(acc, get_int(kids, i, 0));
+  }.acc
+}
+
+/// Computes a deterministic 64-bit structural hash key for live `CertNode` [n] in $O(\text{arity})$ time.
+///
+/// ## Params
+/// - [n]: target `CertNode`.
+///
+/// ## Returns
+/// Unsigned 64-bit hash integer for open-addressed term hashconsing.
+cn_hash_key(n: CertNode) -> int {
+  base = 14695981039346656037;
+  match n {
+    #cnConstInt(v) -> mix64_cn(mix64_cn(mix64_cn(base, 1), v), shr(v, 64)),
+    #cnConstRat(r) -> mix64_cn(mix64_cn(mix64_cn(base, 2), int_to_zed(r.num)), int_to_zed(r.den)),
+    #cnConstF64(b) -> mix64_cn(mix64_cn(mix64_cn(base, 3), b), shr(b, 64)),
+    #cnConstF32(b) -> mix64_cn(mix64_cn(mix64_cn(base, 4), b), shr(b, 64)),
+    #cnConstBool(b) -> mix64_cn(mix64_cn(base, 5), if b then 1 else 0),
+    #cnVar(v) -> mix64_cn(mix64_cn(base, 6), v),
+    #cnUnary(u) -> mix64_cn(mix64_cn(mix64_cn(base, 7), cert_unary_tag(u.op)), u.arg),
+    #cnBinary(b) -> mix64_cn(mix64_cn(mix64_cn(mix64_cn(base, 8), cert_bin_tag(b.op)), b.lhs), b.rhs),
+    #cnAcMulti(a) -> mix_kids(mix64_cn(mix64_cn(base, 9), cert_ac_tag(a.op)), a.args),
+    #cnCtSelect(s) -> mix64_cn(mix64_cn(mix64_cn(mix64_cn(base, 10), s.cond), s.then_val), s.else_val),
+    #cnOp(o) -> mix_kids(mix64_cn(mix64_cn(base, 11), o.tag), o.args),
+  }
+}
+
+/// Replaces element [idx] of `CertNode` array [xs] with [val] without `RC=2` fallback.
+///
+/// ## Params
+/// - [xs]: uniquely owned `CertNode` array.
+/// - [idx]: zero-based index.
+/// - [val]: replacement `CertNode`.
+///
+/// ## Returns
+/// Updated `CertNode` array.
+cn_arr_set(xs: [CertNode], idx: int, val: CertNode) -> [CertNode] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}

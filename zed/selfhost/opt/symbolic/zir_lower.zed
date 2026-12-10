@@ -1,0 +1,421 @@
+//! Iterative lowering from `SymArena` DAGs back into validated RVSDG `ZirModule` graphs.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/zir_lower.rs (`§9.1`) in pure `SyntaxMode::DotAssign` Zed, enforcing
+//! `MAX_ZIR_PARAMS` (`65536`) sparse-index refusal, indexed carrier agreement, failure-union parameter
+//! round-tripping (`may_fail`), and transcendental leaf rejection (`UnsupportedZirNode`) directly over live
+//! `zir.builder` and `zir.ir.ZirModule`.
+//!
+//! Invariants: nodes are emitted in postorder, so each ZIR operand exists before its user; every variable
+//! index has one carrier, which must agree with the binder assumptions, else `CarrierMismatch`; a parameter
+//! count above `max_zir_params() = 65536` is refused with `BudgetExceeded` before any parameter is allocated;
+//! transcendental leaves are refused with `UnsupportedZirNode`; `may_fail` binders emit
+//! `#union([scalar, #atomAny])`. Complexity: $O(|V| + |E|)$ for the postorder walk and one ZIR node per
+//! emitted symbolic node.
+
+import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_new};
+
+import intern.interner.{SymId};
+
+import num.float.{CanonF64};
+
+import num.float32.{CanonF32};
+
+import opt.symbolic.arena.{SymArena, sym_arena_carrier, sym_arena_get};
+
+import opt.symbolic.arena_node.{
+  SymNode,
+  sn_add,
+  sn_and,
+  sn_const_bool,
+  sn_const_f32,
+  sn_const_f64,
+  sn_const_int,
+  sn_const_rat,
+  sn_cos,
+  sn_div,
+  sn_exp,
+  sn_log,
+  sn_mod,
+  sn_mul,
+  sn_neg,
+  sn_not,
+  sn_or,
+  sn_pow,
+  sn_sin,
+  sn_sub,
+  sn_var,
+  sym_node_children,
+  sym_node_empty,
+};
+
+import opt.symbolic.assumptions.{BinderAssumptions, binder_assumptions_get, binder_assumptions_specs};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  carrier_int,
+  carrier_to_zir_type,
+  ref_budget_exceeded,
+  ref_carrier_mismatch,
+  ref_invalid_sym_id,
+  ref_invalid_zir,
+  ref_unsupported_zir_node,
+  refusal_is_err,
+  refusal_ok,
+};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_named,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+
+import zir.error_show.{zir_error_show};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_with_domain};
+
+import zir.ir.{ZirModule, zir_module_new};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Hard upper bound on indexed parameter table width during ZIR lowering (`65536`).
+max_zir_params() -> int = 65536;
+
+/// Sentinel `NodeId(u32::MAX)` used when refusing symbolic leaves during lowering.
+local synthetic_node_id() -> int = 4294967295;
+
+/// Outcome of [to_zir_region] lowering a symbolic expression into a `ZirModule`.
+///
+/// ## Fields
+/// - [module]: lowered single-function `ZirModule` (empty on refusal).
+/// - [refusal]: `SymRefusal` (`refusal_ok()` on success).
+struct ZirLowerOutcome { module: ZirModule, refusal: SymRefusal }
+
+/// Postorder traversal entry pairing a `SymId` with its fetched `SymNode`.
+///
+/// ## Fields
+/// - [id]: `SymId`.
+/// - [ready]: `true` when children have already been scheduled.
+/// - [node]: cached `SymNode` payload.
+struct LowerFrame { id: int, ready: bool, node: SymNode }
+
+/// Returns a default [LowerFrame] for typed array-indexing fallbacks.
+local lower_frame_empty() -> LowerFrame = LowerFrame(id: 0, ready: false, node: sym_node_empty());
+
+/// Pushes [v] onto an $O(1)$ cursor-indexed [LowerFrame] stack `(stk, sp)`.
+local lowstk_push(stk: [LowerFrame], sp: int, v: LowerFrame) -> ([LowerFrame], int) {
+  if sp < stk.len { (stk.set(sp, v) else #outOfBounds -> [], sp + 1) } else { (stk.push(v), sp + 1) }
+}
+
+/// Collects reachable symbolic nodes rooted at [root] in strict postorder.
+///
+/// ## Params
+/// - [arena]: source `SymArena`.
+/// - [root]: root `SymId`.
+///
+/// ## Returns
+/// Tuple `(postorder_frames, refusal)`.
+local postorder_sym(arena: SymArena, root: int) -> ([LowerFrame], SymRefusal) {
+  res = loop {
+    initial state = fast_set_new();
+    initial stk = [LowerFrame(id: root, ready: false, node: sym_node_empty())];
+    initial sp = 1;
+    initial .order: [LowerFrame] = [];
+    initial .err = refusal_ok();
+    while sp > 0 && !refusal_is_err(err);
+    sp1 = sp - 1;
+    top = stk[sp1] else #outOfBounds -> lower_frame_empty();
+    if top.ready {
+      order' = order.push(top);
+      sp' = sp1;
+    } else if fast_set_contains(state, top.id) {
+      sp' = sp1;
+    } else {
+      state' = fast_set_insert(state, top.id);
+      match sym_arena_get(arena, top.id) {
+        #none -> {
+          err' = ref_invalid_sym_id(top.id);
+          sp' = sp1;
+        },
+        nd -> {
+          ch = sym_node_children(nd);
+          (s1, p1) = lowstk_push(stk, sp1, LowerFrame(id: top.id, ready: true, node: nd));
+          pushed = loop {
+            initial k = ch.len - 1;
+            initial .s = s1;
+            initial .p = p1;
+            while k >= 0;
+            fr = LowerFrame(id: get_int(ch, k, 0), ready: false, node: sym_node_empty());
+            (s2, p2) = lowstk_push(s, p, fr);
+            s' = s2;
+            p' = p2;
+            k' = k - 1;
+          };
+          stk' = pushed.s;
+          sp' = pushed.p;
+        },
+      };
+    };
+  };
+  (res.order, res.err)
+}
+
+/// Collects indexed variable carriers across [order] and verifies agreement with [assumptions].
+///
+/// ## Params
+/// - [order]: postorder node frames.
+/// - [assumptions]: indexed `BinderAssumptions`.
+///
+/// ## Returns
+/// Tuple `(has_max_var, max_var_idx, var_carrier_map, refusal)`.
+local collect_var_carriers(order: [LowerFrame], assumptions: BinderAssumptions) -> (
+  bool,
+  int,
+  Map(int, int),
+  SymRefusal,
+) {
+  res = loop i {
+    initial .has_max = false;
+    initial .max_idx = 0;
+    initial .carriers: Map(int, int) = Map();
+    initial .err = refusal_ok();
+    while i < order.len && !refusal_is_err(err);
+    nd = (order[i] else #outOfBounds -> lower_frame_empty()).node;
+    if nd.tag == sn_var() {
+      idx = nd.var_idx;
+      c = nd.var_carrier;
+      spec_err = match binder_assumptions_get(assumptions, idx) {
+        #none -> refusal_ok(),
+        sp -> if sp.carrier != c then ref_carrier_mismatch(sp.carrier, c) else refusal_ok(),
+      };
+      if refusal_is_err(spec_err) {
+        err' = spec_err;
+      } else if carriers.contains(idx) && (carriers.get(idx) else #notFound -> c) != c {
+        err' = ref_carrier_mismatch(carriers.get(idx) else #notFound -> c, c);
+      } else {
+        carriers' = carriers.set(idx, c);
+        if !has_max || idx > max_idx {
+          has_max' = true;
+          max_idx' = idx;
+        };
+      };
+    };
+  };
+  (res.has_max, res.max_idx, res.carriers, res.err)
+}
+
+/// Maps a binary `SymNode` tag to its corresponding live ZIR `PrimOp` (respecting [bit_mode]).
+///
+/// ## Params
+/// - [tag]: binary `SymNode` tag.
+/// - [bit_mode]: `true` when carrier is `Int` (emits `#bitAnd`/`#bitOr`/`#bitXor`).
+///
+/// ## Returns
+/// Live ZIR `PrimOp`.
+local binary_prim_op(tag: int, bit_mode: bool) -> PrimOp {
+  if tag == sn_add() { #add } else if tag == sn_sub() { #sub } else if tag == sn_mul() { #mul } else if tag
+    == sn_div() { #div } else if tag == sn_mod() { #mod } else if tag == sn_pow() { #pow } else if tag
+    == sn_and() { if bit_mode then #bitAnd else #and } else if tag == sn_or() {
+    if bit_mode then #bitOr else #or
+  } else if bit_mode { #bitXor } else { #xor }
+}
+
+/// Emits one ZIR primitive node into [b] at region [rid], returning `(updated_builder, output_vid, refusal)`.
+local emit_prim_val(b: ModuleBuilder, rid: int, op: PrimOp, args: [int], fact: EdgeFact, span: Span) -> (
+  ModuleBuilder,
+  int,
+  SymRefusal,
+) {
+  match builder_emit_prim(b, rid, op, args, fact, span) {
+    #err(ze) -> (b, 0, ref_invalid_zir(zir_error_show(ze))),
+    (b1, _, vid) -> (b1, vid, refusal_ok()),
+  }
+}
+
+/// Emits one symbolic node [nd] into [b] at region [rid].
+///
+/// ## Params
+/// - [b]: target `ModuleBuilder`.
+/// - [rid]: function body `RegionId`.
+/// - [nd]: `SymNode` to lower.
+/// - [carrier]: scalar carrier tag.
+/// - [fact]: typed `EdgeFact` for the output value.
+/// - [param_vals]: region parameter `ValueId` list.
+/// - [lowered]: already-lowered `SymId -> ValueId` map.
+/// - [span]: source `Span`.
+///
+/// ## Returns
+/// Tuple `(updated_builder, output_vid, refusal)`.
+local emit_sym_node(
+  b: ModuleBuilder,
+  rid: int,
+  nd: SymNode,
+  carrier: int,
+  fact: EdgeFact,
+  param_vals: [int],
+  lowered: Map(int, int),
+  span: Span,
+) -> (ModuleBuilder, int, SymRefusal) {
+  bit_mode = carrier == carrier_int();
+  t = nd.tag;
+  if t == sn_var() { (b, get_int(param_vals, nd.var_idx, 0), refusal_ok()) } else if t >= sn_const_int()
+    && t <= sn_const_bool() {
+    cval: ConstVal = if t == sn_const_int() { #int(nd.int_val) } else if t == sn_const_rat() {
+      #rat(nd.rat_val)
+    } else if t == sn_const_f64() { #f64(CanonF64(bits: nd.int_val)) } else if t == sn_const_f32() {
+      #f32(CanonF32(bits: nd.int_val))
+    } else { #bool(nd.bool_val) };
+    match builder_emit_const(b, rid, cval, fact, span) {
+      #err(ze) -> (b, 0, ref_invalid_zir(zir_error_show(ze))),
+      (b1, _, vid) -> (b1, vid, refusal_ok()),
+    }
+  } else if t == sn_exp() || t == sn_log() || t == sn_sin() || t == sn_cos() {
+    (
+      b,
+      0,
+      ref_unsupported_zir_node(
+        synthetic_node_id(),
+        "transcendental symbolic leaves require R6 AD/math lowering",
+      ),
+    )
+  } else if t == sn_neg() || t == sn_not() {
+    op: PrimOp = if t == sn_neg() { #neg } else if bit_mode { #bitNot } else { #not };
+    va = lowered.get(nd.lhs) else #notFound -> 0;
+    emit_prim_val(b, rid, op, [va], fact, span)
+  } else {
+    op = binary_prim_op(t, bit_mode);
+    va = lowered.get(nd.lhs) else #notFound -> 0;
+    vb = lowered.get(nd.rhs) else #notFound -> 0;
+    emit_prim_val(b, rid, op, [va, vb], fact, span)
+  }
+}
+
+/// Constructs typed `ParamSpec` descriptors for indexed parameters `0..param_count`.
+///
+/// Round-trips `may_fail` binders as `#union([scalar, #atomAny])`, preserves attached domain summaries and
+/// debug name hints, and falls back to inferred variable carriers for unspecified slots.
+///
+/// ## Params
+/// - [param_count]: number of indexed parameters.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [var_carriers]: inferred indexed variable carrier map.
+///
+/// ## Returns
+/// Ordered `[ParamSpec]` array for `builder_begin_function`.
+local build_param_specs(
+  param_count: int,
+  assumptions: BinderAssumptions,
+  var_carriers: Map(int, int),
+) -> [ParamSpec] {
+  loop idx {
+    initial .out: [ParamSpec] = [];
+    while idx < param_count;
+    pspec = match binder_assumptions_get(assumptions, idx) {
+      #none -> {
+        c = var_carriers.get(idx) else #notFound -> carrier_int();
+        param_spec_new(edge_fact_typed(carrier_to_zir_type(c)))
+      },
+      sp -> {
+        scalar = carrier_to_zir_type(sp.carrier);
+        ty = if sp.may_fail then #union([scalar, #atomAny]) else scalar;
+        f0 = edge_fact_typed(ty);
+        fact = match sp.domain { #none -> f0, dom -> edge_fact_with_domain(f0, dom) };
+        match sp.name_hint { #none -> param_spec_new(fact), #some(nm) -> param_spec_named(nm, fact) }
+      },
+    };
+    out' = out.push(pspec);
+  }.out
+}
+
+/// Emits every postorder node in [order] into [b] at region [rid] and sets the region result to [root].
+local emit_lowered_body(
+  arena: SymArena,
+  root: int,
+  order: [LowerFrame],
+  b: ModuleBuilder,
+  rid: int,
+  param_vals: [int],
+  span: Span,
+) -> ZirLowerOutcome {
+  em = loop i {
+    initial .cur = b;
+    initial .lowered: Map(int, int) = Map();
+    initial .err = refusal_ok();
+    while i < order.len && !refusal_is_err(err);
+    fr = order[i] else #outOfBounds -> lower_frame_empty();
+    c = sym_arena_carrier(arena, fr.id) else #none -> carrier_int();
+    fact = edge_fact_typed(carrier_to_zir_type(c));
+    (b2, vid, e1) = emit_sym_node(cur, rid, fr.node, c, fact, param_vals, lowered, span);
+    cur' = b2;
+    if refusal_is_err(e1) {
+      err' = e1;
+    } else {
+      lowered' = lowered.set(fr.id, vid);
+    };
+  };
+  if refusal_is_err(em.err) { ZirLowerOutcome(module: zir_module_new(), refusal: em.err) } else {
+    res_vid = em.lowered.get(root) else #notFound -> 0;
+    match builder_set_region_results(em.cur, rid, [res_vid]) {
+      #err(ze) -> ZirLowerOutcome(module: zir_module_new(), refusal: ref_invalid_zir(zir_error_show(ze))),
+      fin -> ZirLowerOutcome(module: builder_finish(fin), refusal: refusal_ok()),
+    }
+  }
+}
+
+/// Lowers [root] from [arena] back into a single-function `ZirModule`.
+///
+/// Mirrors Rust `zir_lower::to_zir_region` with `max_zir_params()` sparse-index refusal, indexed carrier
+/// conflict checks, and `may_fail` failure-union round-trip.
+///
+/// ## Params
+/// - [arena]: source `SymArena`.
+/// - [root]: root `SymId` to lower.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [func_name]: interned `SymId` for the emitted function.
+/// - [span]: source `Span`.
+///
+/// ## Returns
+/// [ZirLowerOutcome].
+to_zir_region(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  func_name: SymId,
+  span: Span,
+) -> ZirLowerOutcome {
+  (order, oerr) = postorder_sym(arena, root);
+  if refusal_is_err(oerr) { ZirLowerOutcome(module: zir_module_new(), refusal: oerr) } else {
+    (has_max, max_var, var_carriers, cerr) = collect_var_carriers(order, assumptions);
+    if refusal_is_err(cerr) { ZirLowerOutcome(module: zir_module_new(), refusal: cerr) } else {
+      var_span = if has_max then max_var + 1 else 0;
+      spec_len = binder_assumptions_specs(assumptions).len;
+      param_count = if spec_len > var_span then spec_len else var_span;
+      if param_count > max_zir_params() {
+        ZirLowerOutcome(
+          module: zir_module_new(),
+          refusal: ref_budget_exceeded("to_zir_region", param_count, max_zir_params()),
+        )
+      } else {
+        params = build_param_specs(param_count, assumptions, var_carriers);
+        match builder_begin_function(builder_new(), func_name, params, true, span) {
+          #err(ze) -> ZirLowerOutcome(module: zir_module_new(), refusal: ref_invalid_zir(zir_error_show(ze))),
+          (b0, fid, rid, param_vals) -> {
+            b1 = builder_set_entry(b0, fid);
+            emit_lowered_body(arena, root, order, b1, rid, param_vals, span)
+          },
+        }
+      }
+    }
+  }
+}

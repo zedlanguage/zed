@@ -1,0 +1,455 @@
+//! Language Server Protocol session state machine (`zedc lsp`) backed by `zedc.lsp_reflow`.
+//!
+//! Mirrors: crates/zedc/src/lsp_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import span.types.{file_id_new};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.format.canon.{format_source_canonical_with_mode};
+
+import zedc.commands.{zedc_version};
+
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_field_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_str_val,
+};
+
+import zedc.core.text.{str_replace_range};
+
+import zedc.lsp_json.{full_doc_end_position, lsp_pos_to_byte_offset, read_lsp_frame_at, write_lsp_frame_str};
+
+import zedc.lsp_json_lex.{
+  JsonDoc,
+  RpcId,
+  json_as_arr,
+  json_as_str,
+  json_as_usize,
+  json_get,
+  json_is_obj,
+  rpc_id_from_node,
+};
+
+import zedc.lsp_json_parse.{parse_json};
+
+import zedc.lsp_reflow.{
+  LspReflowResult,
+  begin_rpc_response,
+  json_rpc_error,
+  json_rpc_null_result,
+  reflow_comment_for_lsp,
+  write_text_edit,
+};
+
+/// CLI arguments for `zedc lsp`.
+///
+/// Mirrors `LspArgs`.
+///
+/// ## Fields
+/// - [max_width]: Target maximum rendered line width for comment reflow (default `110`).
+/// - [dot_assign]: Format documents using `#dotAssign`.
+/// - [once]: Exit cleanly after handling a single framed message.
+struct LspArgs { max_width: int, dot_assign: bool, once: bool }
+
+/// Stateful LSP session handling framed JSON-RPC 2.0 requests and notifications.
+///
+/// Mirrors `LspServer`.
+///
+/// ## Fields
+/// - [docs]: Open documents keyed by URI.
+/// - [default_max_width]: Configured comment reflow column cap (`>= 20`).
+/// - [syntax_mode]: Active syntax polarity (`#legacy` or `#dotAssign`).
+/// - [shutdown_requested]: `true` after receiving `shutdown`.
+/// - [exited]: `true` after receiving `exit`.
+struct LspServer {
+  docs: Map(Utf8String, Utf8String),
+  default_max_width: int,
+  syntax_mode: SyntaxMode,
+  shutdown_requested: bool,
+  exited: bool,
+}
+
+/// Creates a fresh [LspServer] with the given default comment width and syntax mode.
+///
+/// Mirrors `LspServer::new`.
+///
+/// ## Params
+/// - [default_max_width]: Desired maximum comment column width (clamped to `>= 20`).
+/// - [syntax_mode]: Active surface syntax polarity.
+///
+/// ## Returns
+/// Initialized [LspServer].
+lsp_server_new(default_max_width: int, syntax_mode: SyntaxMode) -> LspServer {
+  w = if default_max_width < 20 then 20 else default_max_width;
+  LspServer(docs: Map(), default_max_width: w, syntax_mode:, shutdown_requested: false, exited: false)
+}
+
+/// Re-exports `reflow_comment_for_lsp` from `zedc.lsp_reflow`.
+///
+/// ## Params
+/// - [source]: Source document text.
+/// - [cursor_line]: Zero-based cursor line.
+/// - [cursor_utf16_char]: Zero-based UTF-16 cursor character offset.
+/// - [max_width]: Maximum column width.
+///
+/// ## Returns
+/// Computed [LspReflowResult], or `#none`.
+lsp_reflow_comment(
+  source: Utf8String,
+  cursor_line: int,
+  cursor_utf16_char: int,
+  max_width: int,
+) -> LspReflowResult | #none = reflow_comment_for_lsp(source, cursor_line, cursor_utf16_char, max_width);
+
+/// Extracts `(line, character)` from an optional JSON position object node.
+local extract_position(doc: JsonDoc, pos_id: int | #none) -> (int, int) | #none = match pos_id {
+  #none -> #none,
+  pid -> match json_get(doc, pid, "line") {
+    #none -> #none,
+    lid -> match json_as_usize(doc, lid) {
+      #none -> #none,
+      line -> match json_get(doc, pid, "character") {
+        #none -> #none,
+        cid -> match json_as_usize(doc, cid) { #none -> #none, ch -> (line, ch) },
+      },
+    },
+  },
+};
+
+/// Extracts nested `"textDocument"."uri"` string from [params_id].
+local extract_doc_uri(doc: JsonDoc, params_id: int | #none) -> Utf8String | #none = match params_id {
+  #none -> #none,
+  pid -> match json_get(doc, pid, "textDocument") {
+    #none -> #none,
+    td -> match json_get(doc, td, "uri") { #none -> #none, uid -> json_as_str(doc, uid) },
+  },
+};
+
+/// Resolves either inline `"text"` or stored document text for `"textDocument"."uri"`.
+local resolve_doc_text(srv: LspServer, doc: JsonDoc, params_id: int | #none) -> Utf8String | #none {
+  inline = match params_id {
+    #none -> #none,
+    pid -> match json_get(doc, pid, "text") { #none -> #none, tid -> json_as_str(doc, tid) },
+  };
+  match inline {
+    #none -> match extract_doc_uri(doc, params_id) {
+      #none -> #none,
+      uri -> match srv.docs.get(uri) { #notFound -> #none, txt -> txt },
+    },
+    txt -> txt,
+  }
+}
+
+/// Applies incremental or full `textDocument/didChange` edits onto [srv].
+local apply_did_change(srv: LspServer, doc: JsonDoc, params_id: int | #none) -> LspServer {
+  match extract_doc_uri(doc, params_id) {
+    #none -> srv,
+    uri -> {
+      empty_ids: [int] = [];
+      changes_arr = match params_id {
+        #none -> empty_ids,
+        pid -> match json_get(doc, pid, "contentChanges") {
+          #none -> empty_ids,
+          cid -> match json_as_arr(doc, cid) { #none -> empty_ids, xs -> xs },
+        },
+      };
+      cur_doc = srv.docs.get(uri) else #notFound -> "";
+      updated = loop i {
+        initial .txt = cur_doc;
+        while i < changes_arr.len;
+        ch_id = changes_arr[i] else #outOfBounds -> -1;
+        new_txt = match json_get(doc, ch_id, "text") { #none -> #none, tid -> json_as_str(doc, tid) };
+        txt' = match new_txt {
+          #none -> txt,
+          nt -> {
+            range_id = json_get(doc, ch_id, "range");
+            rng = match range_id {
+              #none -> #none,
+              rid -> {
+                sp = extract_position(doc, json_get(doc, rid, "start"));
+                ep = extract_position(doc, json_get(doc, rid, "end"));
+                match sp { #none -> #none, spair -> match ep { #none -> #none, epair -> (spair, epair) } }
+              },
+            };
+            match rng {
+              #none -> nt,
+              pair -> {
+                (spair, epair) = pair;
+                (sl, sc) = spair;
+                (el, ec) = epair;
+                sb = lsp_pos_to_byte_offset(txt, sl, sc);
+                eb_raw = lsp_pos_to_byte_offset(txt, el, ec);
+                eb = if eb_raw < sb then sb else eb_raw;
+                str_replace_range(txt, sb, eb, nt)
+              },
+            }
+          },
+        };
+      }.txt;
+      srv with { docs = srv.docs.set(uri, updated) }
+    },
+  }
+}
+
+/// Handles an LSP notification (`initialized`, `exit`, `didOpen`, `didChange`, `didClose`).
+local handle_notification(
+  srv: LspServer,
+  method: Utf8String,
+  doc: JsonDoc,
+  params_id: int | #none,
+) -> LspServer {
+  if method == "exit" { srv with { exited = true } } else if method == "textDocument/didOpen" {
+    uri = extract_doc_uri(doc, params_id);
+    txt = match params_id {
+      #none -> #none,
+      pid -> match json_get(doc, pid, "textDocument") {
+        #none -> #none,
+        td -> match json_get(doc, td, "text") { #none -> #none, tid -> json_as_str(doc, tid) },
+      },
+    };
+    match uri { #none -> srv, u -> match txt { #none -> srv, t -> srv with { docs = srv.docs.set(u, t) } } }
+  } else if method == "textDocument/didChange" { apply_did_change(srv, doc, params_id) } else if method
+    == "textDocument/didClose" {
+    match extract_doc_uri(doc, params_id) { #none -> srv, u -> srv with { docs = srv.docs.remove(u) } }
+  } else { srv }
+}
+
+/// Builds the LSP `initialize` capability response payload.
+local build_initialize_response(srv: LspServer, id: RpcId) -> Utf8String {
+  w0 = jw_begin_field_obj(jw_begin_field_obj(begin_rpc_response(id), "result"), "capabilities");
+  w1 = jw_field_bool(jw_field_int(w0, "textDocumentSync", 1), "documentFormattingProvider", true);
+  w2 = jw_field_str(jw_begin_field_obj(w1, "documentOnTypeFormattingProvider"), "firstTriggerCharacter", " ");
+  w3 = jw_begin_field_arr(w2, "moreTriggerCharacter");
+  triggers = ["\n", ".", ",", ";", ":", ")", "]", "}", "/"];
+  w4 = loop i {
+    initial .w = w3;
+    while i < triggers.len;
+    w' = jw_str_val(w, triggers[i] else #outOfBounds -> "");
+  }.w;
+  w5 = jw_end_obj(jw_end_arr(w4));
+  w6 = jw_begin_field_obj(jw_begin_field_obj(w5, "experimental"), "zedCommentReflow");
+  w6a = jw_field_str(w6, "method", "zed/reflowComment");
+  w7 = jw_field_int(w6a, "defaultMaxWidth", srv.default_max_width);
+  w8 = jw_end_obj(jw_end_obj(jw_end_obj(w7)));
+  w8a = jw_field_str(jw_begin_field_obj(w8, "serverInfo"), "name", "zedc-lsp");
+  w9 = jw_field_str(w8a, "version", zedc_version());
+  jw_finish(jw_end_obj(jw_end_obj(jw_end_obj(w9))))
+}
+
+/// Handles `textDocument/formatting` using canonical 110-column formatting.
+local handle_formatting(srv: LspServer, id: RpcId, doc: JsonDoc, params_id: int | #none) -> Utf8String {
+  match resolve_doc_text(srv, doc, params_id) {
+    #none -> json_rpc_error(id, -32602, "unknown document uri"),
+    src -> match format_source_canonical_with_mode(file_id_new(0), src, srv.syntax_mode) {
+      #parseFailed(_) -> json_rpc_error(id, -32603, "format failed: parse failed"),
+      #reparseFailed(_) -> json_rpc_error(id, -32603, "format failed: reparse failed"),
+      #astMismatch(_) -> json_rpc_error(id, -32603, "format failed: ast mismatch"),
+      #commentRelocated(_) -> json_rpc_error(id, -32603, "format failed: comment relocated"),
+      out -> {
+        w0 = jw_begin_field_arr(begin_rpc_response(id), "result");
+        w1 = if out.formatted != src {
+          (el, ec) = full_doc_end_position(src);
+          write_text_edit(w0, 0, el, ec, out.formatted)
+        } else { w0 };
+        jw_finish(jw_end_obj(jw_end_arr(w1)))
+      },
+    },
+  }
+}
+
+/// Handles `textDocument/onTypeFormatting` for live comment auto-reflow.
+local handle_on_type_formatting(
+  srv: LspServer,
+  id: RpcId,
+  doc: JsonDoc,
+  params_id: int | #none,
+) -> Utf8String {
+  opt_w = match params_id {
+    #none -> #none,
+    pid -> match json_get(doc, pid, "options") {
+      #none -> #none,
+      oid -> match json_get(doc, oid, "maxWidth") { #none -> #none, wid -> json_as_usize(doc, wid) },
+    },
+  };
+  match resolve_doc_text(srv, doc, params_id) {
+    #none -> json_rpc_error(id, -32602, "unknown document uri"),
+    src -> {
+      pos_node = match params_id { #none -> #none, pid -> json_get(doc, pid, "position") };
+      match extract_position(doc, pos_node) {
+        #none -> json_rpc_error(id, -32602, "missing position"),
+        pair -> {
+          (line, u16) = pair;
+          w_lim = match opt_w { #none -> srv.default_max_width, v -> v };
+          w0 = jw_begin_field_arr(begin_rpc_response(id), "result");
+          w1 = match reflow_comment_for_lsp(src, line, u16, w_lim) {
+            #none -> w0,
+            res -> write_text_edit(w0, res.start_line, res.end_line, res.end_utf16_char, res.new_text),
+          };
+          jw_finish(jw_end_obj(jw_end_arr(w1)))
+        },
+      }
+    },
+  }
+}
+
+/// Handles custom `zed/reflowComment` request returning `{ edits, cursor }` or `null`.
+local handle_reflow_comment(srv: LspServer, id: RpcId, doc: JsonDoc, params_id: int | #none) -> Utf8String {
+  opt_w = match params_id {
+    #none -> #none,
+    pid -> match json_get(doc, pid, "maxWidth") { #none -> #none, wid -> json_as_usize(doc, wid) },
+  };
+  match resolve_doc_text(srv, doc, params_id) {
+    #none -> json_rpc_error(id, -32602, "unknown document uri"),
+    src -> {
+      pos_node = match params_id { #none -> #none, pid -> json_get(doc, pid, "position") };
+      match extract_position(doc, pos_node) {
+        #none -> json_rpc_error(id, -32602, "missing position"),
+        pair -> {
+          (line, u16) = pair;
+          w_lim = match opt_w { #none -> srv.default_max_width, v -> v };
+          match reflow_comment_for_lsp(src, line, u16, w_lim) {
+            #none -> json_rpc_null_result(id),
+            res -> {
+              w0 = jw_begin_field_arr(jw_begin_field_obj(begin_rpc_response(id), "result"), "edits");
+              w1 = jw_end_arr(
+                write_text_edit(w0, res.start_line, res.end_line, res.end_utf16_char, res.new_text),
+              );
+              w2 = jw_field_int(jw_begin_field_obj(w1, "cursor"), "line", res.cursor_line);
+              w3 = jw_field_int(w2, "character", res.cursor_utf16_char);
+              jw_finish(jw_end_obj(jw_end_obj(jw_end_obj(w3))))
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Dispatches a read-only JSON-RPC 2.0 request on [srv].
+local dispatch_readonly(
+  srv: LspServer,
+  id: RpcId,
+  method: Utf8String,
+  doc: JsonDoc,
+  params_id: int | #none,
+) -> Utf8String = if method == "initialize" { build_initialize_response(srv, id) } else if method
+  == "textDocument/formatting" { handle_formatting(srv, id, doc, params_id) } else if method
+  == "textDocument/onTypeFormatting" { handle_on_type_formatting(srv, id, doc, params_id) } else if method
+  == "zed/reflowComment" { handle_reflow_comment(srv, id, doc, params_id) } else {
+  json_rpc_error(id, -32601, "method not found")
+};
+
+/// Processes one JSON-RPC 2.0 message on [srv], returning `(next_server, optional_response)`.
+///
+/// Mirrors `LspServer::handle_message`.
+///
+/// ## Params
+/// - [srv]: Active server state.
+/// - [payload]: UTF-8 JSON-RPC 2.0 message body.
+///
+/// ## Returns
+/// Updated [LspServer] paired with optional JSON response (`#none` for notifications).
+lsp_handle_message(srv: LspServer, payload: Utf8String) -> (LspServer, Utf8String | #none) {
+  match parse_json(payload) {
+    #err(_) -> (srv, json_rpc_error(#rpcNull, -32700, "parse error")),
+    #ok(doc) -> if !json_is_obj(doc, doc.root) {
+      (srv, json_rpc_error(#rpcNull, -32600, "invalid request"))
+    } else {
+      id_opt = match json_get(doc, doc.root, "id") { #none -> #none, nid -> rpc_id_from_node(doc, nid) };
+      method = match json_get(doc, doc.root, "method") {
+        #none -> "",
+        mid -> match json_as_str(doc, mid) { #none -> "", s -> s },
+      };
+      params_id = json_get(doc, doc.root, "params");
+      match id_opt {
+        #none -> (handle_notification(srv, method, doc, params_id), #none),
+        req_id -> if method == "shutdown" {
+          (srv with { shutdown_requested = true }, json_rpc_null_result(req_id))
+        } else { (srv, dispatch_readonly(srv, req_id, method, doc, params_id)) },
+      }
+    },
+  }
+}
+
+/// Processes a read-only JSON-RPC 2.0 request without mutating [srv].
+///
+/// Mirrors `LspServer::handle_readonly_request`.
+///
+/// ## Params
+/// - [srv]: Server snapshot.
+/// - [payload]: UTF-8 JSON-RPC 2.0 request body.
+///
+/// ## Returns
+/// JSON-RPC 2.0 response string.
+lsp_handle_readonly_request(srv: LspServer, payload: Utf8String) -> Utf8String {
+  match parse_json(payload) {
+    #err(_) -> json_rpc_error(#rpcNull, -32700, "parse error"),
+    #ok(doc) -> if !json_is_obj(doc, doc.root) { json_rpc_error(#rpcNull, -32600, "invalid request") } else {
+      req_id = match json_get(doc, doc.root, "id") {
+        #none -> #rpcNull,
+        nid -> match rpc_id_from_node(doc, nid) { #none -> #rpcNull, v -> v },
+      };
+      method = match json_get(doc, doc.root, "method") {
+        #none -> "",
+        mid -> match json_as_str(doc, mid) { #none -> "", s -> s },
+      };
+      dispatch_readonly(srv, req_id, method, doc, json_get(doc, doc.root, "params"))
+    },
+  }
+}
+
+/// Processes a framed LSP stdio transcript purely, returning `(framed_output, clean_exit)`.
+///
+/// Mirrors `serve_lsp_io`.
+///
+/// ## Params
+/// - [stream]: Concatenated `Content-Length` framed input messages.
+/// - [max_width]: Default reflow column width.
+/// - [mode]: Syntax mode.
+/// - [once]: Exit after the first frame when `true`.
+///
+/// ## Returns
+/// `(framed_responses, clean_exit)` pair.
+lsp_serve_transcript(stream: Utf8String, max_width: int, mode: SyntaxMode, once: bool) -> (Utf8String, bool) {
+  st = loop {
+    initial .srv = lsp_server_new(max_width, mode);
+    initial .off = 0;
+    initial .out = "";
+    initial .clean = true;
+    initial .done = false;
+    while !done;
+    match read_lsp_frame_at(stream, off) {
+      #eof -> {
+        done' = true;
+      },
+      #err(msg) -> {
+        resp = json_rpc_error(#rpcNull, -32700, msg);
+        out' = out ++ write_lsp_frame_str(resp);
+        clean' = false;
+        done' = true;
+      },
+      #ok(frame) -> {
+        (body, next_off) = frame;
+        res = lsp_handle_message(srv, body);
+        (srv2, opt_resp) = res;
+        srv' = srv2;
+        off' = next_off;
+        out' = match opt_resp { #none -> out, r -> out ++ write_lsp_frame_str(r) };
+        if srv2.exited {
+          clean' = srv2.shutdown_requested;
+          done' = true;
+        } else if once {
+          done' = true;
+        };
+      },
+    };
+  };
+  (st.out, st.clean)
+}

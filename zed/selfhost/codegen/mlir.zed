@@ -1,0 +1,74 @@
+//! Optimizing MLIR/LLVM native backend driver for scheduled ZIR functions and fork-join regions.
+//!
+//! Mirrors: crates/zed-codegen/src/mlir.rs
+
+import codegen.mlir.emit_mlir.{emit_mlir_forks, emit_mlir_module};
+
+import codegen.mlir.graph.{mlir_build_program};
+
+import codegen.mlir.primitive.{MlirLowerError};
+
+import codegen.mlir.runtime.{mlir_runtime_host, mlir_runtime_operations};
+
+import codegen.mlir.tools.{
+  MlirToolStep,
+  ScratchPlan,
+  mlir_link_pipeline_steps,
+  mlir_opt_step,
+  mlir_translate_step,
+  scratch_plan_new,
+};
+
+import codegen.s2_core.abi.{AtomTable};
+
+import codegen.s2_core.bits.{int_str};
+
+import intern.interner.{StringInterner};
+
+import zir.ir.{ZirModule};
+
+/// Complete pure-Zed compilation plan produced for `compile_mlir` (zero ambient OS I/O).
+struct MlirCompilePlan {
+  mlir_text: Utf8String,
+  runtime_cpp: Utf8String,
+  scratch: ScratchPlan,
+  steps: [MlirToolStep],
+  output_path: Utf8String,
+}
+
+/// Emits MLIR text containing all elaborated functions, region transfers, and runtime calls.
+lower_mlir(z: ZirModule, debug: bool) -> #ok(Utf8String) | #err(MlirLowerError) {
+  match mlir_build_program(z, debug) { #err(e) -> #err(e), #ok(prog) -> #ok(emit_mlir_module(prog)) }
+}
+
+/// Builds the complete MLIR text, C++ runtime glue, and LLVM/LLD tool pipeline plan.
+plan_compile_mlir(
+  z: ZirModule,
+  names: StringInterner,
+  atoms: AtomTable,
+  debug: bool,
+  output_path: Utf8String,
+) -> #ok(MlirCompilePlan) | #err(MlirLowerError) {
+  match mlir_build_program(z, debug) {
+    #err(e) -> #err(e),
+    #ok(prog) -> {
+      mlir_text = emit_mlir_module(prog);
+      e_str = int_str(prog.entry);
+      trace_fn = "FN W z_trace(W a,W n){int empty=-1;"
+        ++ "if(nanword(a))first_nan.compare_exchange_strong(empty,int(n.y));return a;}\n";
+      main_fn = "FN W zir"
+        ++ e_str
+        ++ "();int main(){W v=zir"
+        ++ e_str
+        ++ "();origin(first_nan.load());if(!render(v,heap,0))return 2;puts(\"\");return 0;}\n";
+      rt = mlir_runtime_operations(atoms)
+        ++ trace_fn
+        ++ emit_mlir_forks(prog)
+        ++ mlir_runtime_host(z, names, debug)
+        ++ main_fn;
+      steps = [mlir_opt_step(), mlir_translate_step()].concat(mlir_link_pipeline_steps());
+      scratch = scratch_plan_new(".", 1, 0);
+      #ok(MlirCompilePlan(mlir_text:, runtime_cpp: rt, scratch:, steps:, output_path:))
+    },
+  }
+}

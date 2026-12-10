@@ -1,0 +1,189 @@
+//! Stage operations, fold combiners, chain specs, and wrapping 64-bit evaluators for `rec_fuse_eval`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_eval.rs (core evaluator data types and single-element step functions,
+//! split cleanly so every module stays well below the 500 LOC ceiling).
+//!
+//! ## Invariants
+//! - [wrap_i64] reduces exact integer results modulo $2^{64}$ into signed two's-complement range, matching
+//!   Rust `i64::wrapping_add` / `i64::wrapping_mul` bit-for-bit.
+//! - [set_hole_node] preserves Perceus `RC=1` linear ownership via an empty typed fallback.
+
+import zir.arr.{OptInt};
+
+import zir.reuse_loop_eval_types.{ValueHoleNode};
+
+/// Element-level stage operation in a recursive/TRMC fusion chain (`RecFuseStageOp`).
+///
+/// ## Variants
+/// - [#mapAffine]: Total affine transform `x -> scale * x + bias` (wrapping 64-bit).
+/// - [#filterAtLeast]: Filter retaining elements `>= threshold`.
+/// - [#mapFallible]: Fallible transform returning `fail_atom_id` when `x == abort_on`, else `x + bias`.
+type RecFuseStageOp = #mapAffine(int, int) | #filterAtLeast(int) | #mapFallible(int, int, int);
+
+/// Associative scalar fold combiner for deforestation chains (`RecFuseFoldOp`).
+///
+/// ## Variants
+/// - [#foldSum]: Wrapping 64-bit integer sum `acc + x`.
+/// - [#foldWeightedSum]: Wrapping 64-bit affine step `acc * 3 + x`.
+/// - [#foldSumFallible]: Fallible sum aborting on `x == abort_on` with `fail_atom_id`.
+type RecFuseFoldOp = #foldSum | #foldWeightedSum | #foldSumFallible(int, int);
+
+/// Chain workload specification for before-vs-after fusion parity checks (`RecFuseChainSpec`).
+///
+/// ## Variants
+/// - [#deforestMapFold]: Deforested `stage1 -> fold` returning scalar accumulator.
+/// - [#trmcTwoStage]: Chained Value-Hole TRMC `stage2(stage1(xs))` (`input_unique` enables reuse).
+type RecFuseChainSpec = #deforestMapFold(RecFuseStageOp, RecFuseFoldOp, int)
+  | #trmcTwoStage(RecFuseStageOp, RecFuseStageOp, bool);
+
+/// Observable execution metrics for recursive fusion parity and scaling tests (`RecFuseEvalStats`).
+///
+/// ## Fields
+/// - [intermediate_cell_allocs]: Intermediate heap cells materialized (`0` when fused).
+/// - [output_cell_allocs]: Final output heap cells allocated (`0` for deforestation or unique reuse).
+/// - [in_place_reuses]: Count of uniquely owned (`rc == 1`) cells updated in place.
+/// - [stage2_invocations]: Count of stage-2 or fold-step evaluations.
+/// - [max_stack_depth]: Peak logical call-stack depth (`1` for fused `Theta` loop).
+/// - [live_objects]: Live heap objects remaining after teardown (must be `0`).
+struct RecFuseEvalStats {
+  intermediate_cell_allocs: int,
+  output_cell_allocs: int,
+  in_place_reuses: int,
+  stage2_invocations: int,
+  max_stack_depth: int,
+  live_objects: int,
+}
+
+/// Evaluable outcome of a chain execution (`Result<Vec<i64>, u32>`).
+///
+/// ## Variants
+/// - [#evalOk]: Completed output sequence (1-element array for scalar folds).
+/// - [#evalErr]: Short-circuited failure atom identifier.
+type RecFuseOutcome = #evalOk([int]) | #evalErr(int);
+
+/// Scalar outcome of `eval_rec_fuse_deforest_in_place` (`Result<i64, u32>`).
+///
+/// ## Variants
+/// - [#scalarOk]: Completed scalar accumulator value.
+/// - [#scalarErr]: Short-circuited failure atom identifier.
+type RecFuseScalarOutcome = #scalarOk(int) | #scalarErr(int);
+
+/// Arena-head outcome of `eval_rec_fuse_trmc_in_place` (`Result<Option<usize>, u32>`).
+///
+/// ## Variants
+/// - [#headOk]: Optional arena index of the output list head.
+/// - [#headErr]: Short-circuited failure atom identifier.
+type RecFuseHeadOutcome = #headOk(OptInt) | #headErr(int);
+
+/// Result of evaluating a [RecFuseChainSpec] (`RecFuseEvalResult`).
+///
+/// ## Fields
+/// - [outcome]: Resulting sequence or failure atom.
+/// - [stats]: Observable allocation, stack-depth, reuse, and leak statistics.
+struct RecFuseEvalResult { outcome: RecFuseOutcome, stats: RecFuseEvalStats }
+
+/// Verified parity report comparing reference vs fused execution (`RecFuseParityReport`).
+///
+/// ## Fields
+/// - [input_len]: Number of input elements tested.
+/// - [reference]: Reference multi-pass stats.
+/// - [fused]: Fused single-pass stats.
+struct RecFuseParityReport { input_len: int, reference: RecFuseEvalStats, fused: RecFuseEvalStats }
+
+/// Internal element step outcome for stage evaluation (`StepVal`).
+///
+/// ## Variants
+/// - [#keep]: Emit transformed element.
+/// - [#skip]: Filtered out.
+/// - [#fail]: Short-circuit failure atom ID.
+type StepVal = #keep(int) | #skip | #fail(int);
+
+/// Returns zero-initialized [RecFuseEvalStats] with `max_stack_depth = 1`.
+///
+/// ## Returns
+/// Default initial [RecFuseEvalStats].
+eval_stats_init() -> RecFuseEvalStats = RecFuseEvalStats(
+  intermediate_cell_allocs: 0,
+  output_cell_allocs: 0,
+  in_place_reuses: 0,
+  stage2_invocations: 0,
+  max_stack_depth: 1,
+  live_objects: 0,
+);
+
+/// Reduces exact integer [x] modulo $2^{64}$ into signed 64-bit two's-complement range.
+///
+/// ## Params
+/// - [x]: Exact integer result of addition or multiplication.
+///
+/// ## Returns
+/// Signed 64-bit wrapped integer matching Rust `i64::wrapping_*`.
+wrap_i64(x: int) -> int {
+  lo = bitAnd(x, 4294967295);
+  hi = bitAnd(shr(x, 32), 4294967295);
+  if bitAnd(hi, 2147483648) != 0 { shl(hi - 4294967296, 32) + lo } else { shl(hi, 32) + lo }
+}
+
+/// Evaluates one stage operation [op] on element [x].
+///
+/// ## Params
+/// - [op]: [RecFuseStageOp] to apply.
+/// - [x]: Input element.
+///
+/// ## Returns
+/// [StepVal] indicating `#keep(y)`, `#skip`, or `#fail(atom)`.
+eval_stage(op: RecFuseStageOp, x: int) -> StepVal = match op {
+  #mapAffine(scale, bias) -> #keep(wrap_i64(wrap_i64(x * scale) + bias)),
+  #filterAtLeast(threshold) -> if x >= threshold then #keep(x) else #skip,
+  #mapFallible(bias, abort_on, fail_atom_id) -> if x == abort_on { #fail(fail_atom_id) } else {
+    #keep(wrap_i64(x + bias))
+  },
+};
+
+/// Evaluates one fold step [op] combining [acc] and [x].
+///
+/// ## Params
+/// - [op]: [RecFuseFoldOp] combiner.
+/// - [acc]: Running accumulator.
+/// - [x]: Next stream element.
+///
+/// ## Returns
+/// [RecFuseScalarOutcome] carrying the next accumulator or `#scalarErr(atom)`.
+eval_fold(op: RecFuseFoldOp, acc: int, x: int) -> RecFuseScalarOutcome = match op {
+  #foldSum -> #scalarOk(wrap_i64(acc + x)),
+  #foldWeightedSum -> #scalarOk(wrap_i64(wrap_i64(acc * 3) + x)),
+  #foldSumFallible(abort_on, fail_atom_id) -> if x == abort_on { #scalarErr(fail_atom_id) } else {
+    #scalarOk(wrap_i64(acc + x))
+  },
+};
+
+/// Sentinel `ValueHoleNode` for safe bounds-checked arena access.
+///
+/// ## Returns
+/// Zeroed `ValueHoleNode`.
+empty_hole_node() -> ValueHoleNode = ValueHoleNode(head: 0, tail: #none, rc: 0);
+
+/// Updates element [idx] of [arena] to [node] with Perceus `RC=1` ownership.
+///
+/// ## Params
+/// - [arena]: Owned `ValueHoleNode` arena.
+/// - [idx]: Target cell index.
+/// - [node]: Replacement cell.
+///
+/// ## Returns
+/// Updated arena.
+set_hole_node(arena: [ValueHoleNode], idx: int, node: ValueHoleNode) -> [ValueHoleNode] = if idx >= 0
+  && idx < arena.len {
+  empty_a: [ValueHoleNode] = [];
+  arena.set(idx, node) else #outOfBounds -> empty_a
+} else { arena };
+
+/// Appends [node] onto [arena] returning a canonically typed `[ValueHoleNode]`.
+///
+/// ## Params
+/// - [arena]: Owned `ValueHoleNode` arena.
+/// - [node]: New cell to append.
+///
+/// ## Returns
+/// Extended arena.
+push_hole_node(arena: [ValueHoleNode], node: ValueHoleNode) -> [ValueHoleNode] = arena.push(node);

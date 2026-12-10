@@ -1,0 +1,41 @@
+//! Symmetric `O(N)` DAG-preserving `@export("c")` and `@export("dlpack")` ABI exporter umbrella.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_export.rs
+
+import codegen.c_abi.layout.{LayoutCache};
+
+import codegen.c_abi.types.{CTypeArena};
+
+import codegen.ffi_export.emit_wrapper.{emit_c_wrappers};
+
+import codegen.ffi_export.header.{emit_abi_dump_json, emit_c_header};
+
+import codegen.ffi_export.plan.{plan_c_exports};
+
+import codegen.ffi_export.spec.{ExportManifest, ExportModuleSpec, FfiExportError};
+
+/// Complete generated `--c-library` artifact bundle: manifest, `<prefix>.h`, `<prefix>.c`, and ABI JSON.
+struct ExportBundle {
+  cache: LayoutCache,
+  manifest: ExportManifest,
+  header_c: Utf8String,
+  wrappers_c: Utf8String,
+  abi_json: Utf8String,
+}
+
+/// Validates [spec], plans all C exports, and emits `<prefix>.h`, `<prefix>.c`, and `abi dump --json`.
+ffi_export_build_all(arena: CTypeArena, spec: ExportModuleSpec) -> #ok(ExportBundle) | #err(FfiExportError) {
+  match plan_c_exports(arena, spec) {
+    #err(e) -> #err(e),
+    #ok((cache, manifest)) -> match emit_c_header(arena, cache, manifest) {
+      #err(e2) -> #err(e2),
+      #ok(header_c) -> match emit_c_wrappers(arena, cache, manifest) {
+        #err(e3) -> #err(e3),
+        #ok(wrappers_c) -> match emit_abi_dump_json(arena, cache, manifest) {
+          #err(e4) -> #err(e4),
+          #ok(abi_json) -> #ok(ExportBundle(cache:, manifest:, header_c:, wrappers_c:, abi_json:)),
+        },
+      },
+    },
+  }
+}

@@ -1,0 +1,147 @@
+//! Unified public facade for pure-Zed SIMD plans, IR emitters, inspection, and reference oracles.
+//!
+//! Mirrors: crates/zed-codegen/src/simd.rs
+
+import codegen.s3_core.abi.{OptLevel};
+
+import codegen.s3_core.clif_ir.{ir_module_new};
+
+import codegen.simd.emit_simd.{
+  CompiledSimdKernel,
+  compile_simd_kernel,
+  emit_simd_kernel_module,
+  inspect_simd_kernel_codegen,
+  lower_simd_plan_into_module,
+};
+
+import codegen.simd.exec.{
+  exec_axpy_int,
+  exec_fastdiv_loop,
+  exec_map_affine_int,
+  exec_reduce_int,
+  exec_slp_int,
+  exec_stencil_1d_int,
+  exec_unsigned_bounds_read,
+};
+
+import codegen.simd.plan.{
+  SimdCodegenInspection,
+  SimdKernelPlan,
+  simd_kernel_plan_new,
+  simd_kernel_plan_validate,
+};
+
+import codegen.simd.reference.{
+  eval_axpy_ref_i64,
+  eval_canonical_tree_reduce_ref_i64,
+  eval_map_affine_ref_i64,
+  eval_slp_ref_i64,
+  eval_stencil_1d_ref_i64,
+};
+
+import codegen.simd.types.{
+  FastDivParams,
+  SimdKernelOp,
+  SimdLowerError,
+  fast_div_params_compute,
+  fast_div_params_eval_ref,
+  fast_div_params_validate,
+};
+
+import codegen.strategy.targets.{TargetKind};
+
+/// Builds and validates a [SimdKernelPlan] against `target_profile(target)`.
+///
+/// ## Params
+/// - [symbol]: Exported kernel symbol.
+/// - [target]: Target architecture kind.
+/// - [op]: SIMD kernel operation.
+/// - [is_cryptosafe]: Whether `@cryptosafe` rules apply.
+/// - [is_affine_layout]: Whether layout is affine.
+///
+/// ## Returns
+/// `#ok(SimdKernelPlan)` or `#err(SimdLowerError)`.
+simd_plan_create(
+  symbol: Utf8String,
+  target: TargetKind,
+  op: SimdKernelOp,
+  is_cryptosafe: bool,
+  is_affine_layout: bool,
+) -> #ok(SimdKernelPlan) | #err(SimdLowerError) = simd_kernel_plan_new(
+  symbol,
+  target,
+  op,
+  is_cryptosafe,
+  is_affine_layout,
+);
+
+/// Compiles [plan] at [opt_level] into a [CompiledSimdKernel].
+///
+/// ## Params
+/// - [plan]: Validated plan.
+/// - [opt_level]: Optimization level.
+///
+/// ## Returns
+/// `#ok(CompiledSimdKernel)` or `#err(SimdLowerError)`.
+simd_compile(plan: SimdKernelPlan, opt_level: OptLevel) -> #ok(CompiledSimdKernel)
+  | #err(SimdLowerError) = compile_simd_kernel(plan, opt_level);
+
+/// Inspects lowered SSA IR of [plan].
+///
+/// ## Params
+/// - [plan]: Validated plan.
+///
+/// ## Returns
+/// `#ok(SimdCodegenInspection)` or `#err(SimdLowerError)`.
+simd_inspect(plan: SimdKernelPlan) -> #ok(SimdCodegenInspection)
+  | #err(SimdLowerError) = inspect_simd_kernel_codegen(plan);
+
+/// Computes exact Euclidean [FastDivParams] for positive [divisor].
+///
+/// ## Params
+/// - [divisor]: Positive divisor (`>= 1`).
+///
+/// ## Returns
+/// `#ok(FastDivParams)` or `#err(SimdLowerError)`.
+simd_fast_div(divisor: int) -> #ok(FastDivParams) | #err(SimdLowerError) = fast_div_params_compute(divisor);
+
+/// Exercises every exported SIMD entry point in one self-contained smoke check.
+///
+/// ## Returns
+/// `true` when all SIMD plans, inspections, and executors agree with reference oracles.
+simd_facade_smoke() -> bool {
+  ok_ref = eval_map_affine_ref_i64([1, 2], 2, 1) == [3, 5]
+    && eval_axpy_ref_i64(2, [1, 2], [3, 4]) == [5, 8]
+    && eval_stencil_1d_ref_i64([1, 2, 3], 1, 1, 1) == [4, 6, 8]
+    && eval_canonical_tree_reduce_ref_i64([1, 2, 3, 4]) == 10
+    && eval_slp_ref_i64(#add, [1, 2], [3, 4]) == [4, 6];
+  ok_plan = match simd_kernel_plan_new("k_sm", #x86_64Avx2, #unsignedBoundsRead(true), false, true) {
+    #err(_) -> false,
+    #ok(p) -> {
+      v_ok = match simd_kernel_plan_validate(p) { #ok -> true, #err(_) -> false };
+      m_ok = match emit_simd_kernel_module(p) { #ok(_) -> true, #err(_) -> false };
+      l_ok = match lower_simd_plan_into_module(ir_module_new(), p) { #ok(_) -> true, #err(_) -> false };
+      c_ok = match compile_simd_kernel(p, #fast) {
+        #err(_) -> false,
+        #ok(k) -> {
+          _r1 = exec_map_affine_int(k, #i64, [1]);
+          _r2 = exec_axpy_int(k, #i64, 1, [1], [1]);
+          _r3 = exec_stencil_1d_int(k, #i64, [1]);
+          _r4 = exec_reduce_int(k, #i64, [1]);
+          _r5 = exec_slp_int(k, #i64, [1, 2], [1, 2]);
+          _r6 = exec_fastdiv_loop(k, [1]);
+          match exec_unsigned_bounds_read(k, [10, 20], 1) { #ok(v) -> v == 20, #err(_) -> false }
+        },
+      };
+      v_ok && m_ok && l_ok && c_ok
+    },
+  };
+  ok_fd = match fast_div_params_compute(7) {
+    #err(_) -> false,
+    #ok(p) -> {
+      ok_v = match fast_div_params_validate(p) { #ok -> true, #err(_) -> false };
+      ok_v && fast_div_params_eval_ref(p, -10) == (-2, 4)
+    },
+  };
+  ok_ref && ok_plan && ok_fd
+}

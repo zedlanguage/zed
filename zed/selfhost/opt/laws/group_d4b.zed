@@ -1,0 +1,155 @@
+//! Group D4b algebraic law (Law 28: `OrderReversalDualFold`), strictly guarded against IEEE-754 float
+//! reassociation and short-circuiting boolean failure atoms.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_d4b.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed: a scalar
+//! `#prefixScan` fold over `#seqSort(REVERSE_ONLY)(xs)` is rewritten to fold `xs` directly when the step
+//! function is an exact, associative, commutative monoid.
+
+import opt.laws.clone.{node_span};
+
+import opt.laws.group_b2.{b2_classify_scan_monoid, b2_const_i64, b2_is_collection_type};
+
+import opt.laws.group_d4.{
+  input_const_i64,
+  node_is_prim,
+  sort_flag_elide_noop,
+  sort_flag_has_key_fn,
+  sort_flag_reverse_only,
+};
+
+import opt.laws.guards.{debug_filter_allows, is_float_type, type_admits_atom};
+
+import opt.laws.index.{ModuleIndex, RegionNodePair, collect_prim_nodes_raw, idx_is_single_use, idx_producer};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_visit,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{batch_emit_prim};
+
+import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule};
+
+/// Law 28 (`OrderReversalDualFold`): eliminates `#seqSort(REVERSE_ONLY)` feeding a scalar fold over an exact
+/// commutative associative monoid.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_order_reversal_dual_fold(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes_raw(m, #prefixScan);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if can_v {
+      (m2, b2) = try_dual_fold_one(cur_m, idx, config, b1, p.region, p.node);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Returns `true` iff element type of collection value [v] is `#array`/`#set`/`#range` of an atom-free type.
+local elem_type_atom_free(m: ZirModule, v: int) -> bool = if v < 0 || v >= m.edge_facts.len { false } else {
+  match edge_fact_of(m, v).ty {
+    #array(e) -> !type_admits_atom(e),
+    #set(e) -> !type_admits_atom(e),
+    #range(e) -> !type_admits_atom(e),
+    _ -> false,
+  }
+};
+
+/// Matches the reversed-input exact-monoid fold shape (`match_dual_fold`).
+local match_dual_fold(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  inputs: [int],
+  outputs: [int],
+  out_ty: ZirType,
+  sp_n: Span,
+) -> (bool, int, [int]) {
+  shape_ok = inputs.len >= 3 && outputs.len == 1 && !b2_is_collection_type(out_ty) && !is_float_type(out_ty);
+  if !shape_ok { (false, -1, []) } else {
+    flags = match b2_const_i64(m, idx, get_int(inputs, 1, -1)) { #some(f) -> f, #none -> 0 };
+    spec = b2_classify_scan_monoid(m, idx, get_int(inputs, 2, -1), flags, out_ty);
+    in0 = get_int(inputs, 0, -1);
+    elem_safe = !type_admits_atom(out_ty) && elem_type_atom_free(m, in0);
+    monoid_ok = spec.found && spec.exact && spec.associative && spec.commutative && elem_safe;
+    rev_nid = if monoid_ok then idx_producer(idx, in0) else -1;
+    if rev_nid < 0 || batch_is_dead(batch, rev_nid) || !node_is_prim(m, rev_nid, #seqSort) {
+      (false, -1, [])
+    } else {
+      match input_const_i64(m, idx, rev_nid, 1) {
+        #none -> (false, -1, []),
+        #some(rev_flags) -> {
+          rev_in = node_inputs_arr(m, rev_nid);
+          ok = bitAnd(rev_flags, sort_flag_reverse_only()) != 0
+            && bitAnd(rev_flags, sort_flag_has_key_fn() + sort_flag_elide_noop()) == 0
+            && debug_filter_allows(#orderReversalDualFold, [node_span(m, rev_nid), sp_n], config);
+          (ok, rev_nid, rev_in)
+        },
+      }
+    }
+  }
+}
+
+/// Attempts Law 28 on one `#prefixScan` node [nid] in region [rid] (`try_dual_fold_one`).
+local try_dual_fold_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  nid: int,
+) -> (ZirModule, RewriteBatch) {
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  out0 = get_int(outputs, 0, -1);
+  out_fact = edge_fact_of(m, out0);
+  sp_n = node_span(m, nid);
+  (ok, rev_nid, rev_in) = match_dual_fold(m, idx, config, batch, inputs, outputs, out_fact.ty, sp_n);
+  if !ok { (m, batch) } else {
+    base = [
+      batch_resolve(batch, get_int(rev_in, 0, -1)),
+      batch_resolve(batch, get_int(inputs, 1, -1)),
+      batch_resolve(batch, get_int(inputs, 2, -1)),
+    ];
+    new_in = if inputs.len > 3 then base.push(batch_resolve(batch, get_int(inputs, 3, -1))) else base;
+    (m1, b1, _, new_scan) = batch_emit_prim(m, batch, rid, nid, #prefixScan, new_in, out_fact, sp_n);
+    b2 = batch_add_matched(batch_mark_dead(batch_substitute(b1, out0, new_scan), nid), rev_nid);
+    b3 = if idx_is_single_use(idx, get_int(inputs, 0, -1)) then batch_mark_dead(b2, rev_nid) else b2;
+    (m1, batch_record_fire(b3, nid, #orderReversalDualFold, #fuse(nid, rev_nid), #none))
+  }
+}

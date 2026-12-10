@@ -1,0 +1,117 @@
+//! Port-replay differential parity verification helpers (`RecordingHost -> ZEDRLOG -> ReplayHost == AOT`).
+//!
+//! Mirrors: crates/zed-driver/src/oracle_port.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.oracle.{assert_parity, trim_aot_stdout};
+
+import driver.s2_core.types.{DriverError};
+
+import resolve.deps.text.{str_split_once_byte, str_strip_prefix};
+
+/// Verified parity report for port execution, replay log verification, and AOT output (`PortReplayReport`).
+///
+/// ## Fields
+/// - [encoded_log_bytes]: Recorded binary replay log byte length.
+/// - [events_verified]: Number of recorded and verified port events.
+/// - [stdout]: Verified `stdout` produced identically across JIT, Replay, and AOT.
+/// - [stderr]: Verified `stderr` produced identically across JIT, Replay, and AOT.
+/// - [aot_size_bytes]: Linked AOT executable byte size.
+struct PortReplayReport {
+  encoded_log_bytes: int,
+  events_verified: int,
+  stdout: Utf8String,
+  stderr: Utf8String,
+  aot_size_bytes: int,
+}
+
+/// Verifies recorded vs replayed canonical return value and exact `stdout`/`stderr` byte parity.
+///
+/// ## Params
+/// - [rec_canon]: Recorded JIT canonical return value.
+/// - [replay_canon]: Replayed JIT canonical return value.
+/// - [expected_out]: Expected `stdout` text.
+/// - [actual_out]: Observed AOT `stdout` text.
+/// - [expected_err]: Expected `stderr` text.
+/// - [actual_err]: Observed AOT `stderr` text.
+///
+/// ## Returns
+/// `#ok` or `#err(DriverError)`.
+verify_port_replay_outputs(
+  rec_canon: Utf8String,
+  replay_canon: Utf8String,
+  expected_out: Utf8String,
+  actual_out: Utf8String,
+  expected_err: Utf8String,
+  actual_err: Utf8String,
+) -> #ok | #err(DriverError) = match assert_parity("recorded vs replayed result", rec_canon, replay_canon) {
+  #err(e) -> #err(e),
+  #ok -> match assert_parity("port-stdout", expected_out, actual_out) {
+    #err(e) -> #err(e),
+    #ok -> assert_parity("port-stderr", expected_err, actual_err),
+  },
+};
+
+/// Extracts the leading carrier tag before `:` from canonical value [canon].
+local canonical_carrier_tag(canon: Utf8String) -> Utf8String = match str_split_once_byte(canon, 58) {
+  #none -> canon,
+  pair -> {
+    (head, _) = pair;
+    head
+  },
+};
+
+/// Verifies `PrintResult` AOT stdout starts with [expected_stdout] and its trimmed tail matches
+/// [expected_canon] (or carrier tag when `require_exact_return == false`, e.g. live clock runs).
+///
+/// ## Params
+/// - [actual_stdout]: Raw AOT print-mode stdout.
+/// - [expected_stdout]: Expected port stdout prefix.
+/// - [expected_canon]: Expected canonical return value.
+/// - [require_exact_return]: `true` to compare exact canonical value, `false` to compare carrier tag.
+///
+/// ## Returns
+/// `#ok` or `#err(DriverError)`.
+verify_print_stdout_tail(
+  actual_stdout: Utf8String,
+  expected_stdout: Utf8String,
+  expected_canon: Utf8String,
+  require_exact_return: bool,
+) -> #ok | #err(DriverError) = match str_strip_prefix(actual_stdout, expected_stdout) {
+  #none -> #err(#errOracleMismatch("AOT print-mode stdout prefix", expected_stdout, actual_stdout)),
+  ret_tail -> {
+    aot_ret = trim_aot_stdout(ret_tail);
+    if require_exact_return { assert_parity("AOT vs recorded return value", expected_canon, aot_ret) } else {
+      assert_parity(
+        "AOT vs recorded return carrier",
+        canonical_carrier_tag(expected_canon),
+        canonical_carrier_tag(aot_ret),
+      )
+    }
+  },
+};
+
+/// Verifies both `stderr` and `PrintResult` stdout tail for port-replay parity (`verify_print_mode_outputs`).
+///
+/// ## Params
+/// - [actual_stdout]: Raw AOT print-mode stdout.
+/// - [actual_stderr]: Raw AOT print-mode stderr.
+/// - [expected_stdout]: Expected port stdout prefix.
+/// - [expected_stderr]: Expected port stderr.
+/// - [expected_canon]: Expected canonical return value.
+/// - [require_exact_return]: Whether exact return value must match.
+///
+/// ## Returns
+/// `#ok` or `#err(DriverError)`.
+verify_print_mode_outputs(
+  actual_stdout: Utf8String,
+  actual_stderr: Utf8String,
+  expected_stdout: Utf8String,
+  expected_stderr: Utf8String,
+  expected_canon: Utf8String,
+  require_exact_return: bool,
+) -> #ok | #err(DriverError) {
+  match assert_parity("port-stderr (print mode)", expected_stderr, actual_stderr) {
+    #err(e) -> #err(e),
+    #ok -> verify_print_stdout_tail(actual_stdout, expected_stdout, expected_canon, require_exact_return),
+  }
+}

@@ -1,0 +1,324 @@
+//! Strictly iterative $O(V + E)$ AD ZIR cleanup pass (`optimize_ad_module`).
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt/cleanup.rs 1-to-1 (`design/04-05 §9.3`):
+//! 1. Forward per-region algebraic zero/unit cotangent identities and `TupleGet(TupleMake)` projection
+//!    folding (`opt.ad_opt.cleanup_fold`),
+//! 2. Strictly iterative post-order backward liveness DCE over pure nodes,
+//! 3. Clean `AdBuilder` module reconstruction preserving all `FuncId`s 1-to-1 and re-validating the output
+//!    module fail-closed.
+//!
+//! ## Invariants
+//! - Zero native recursion (`regions_postorder` uses an explicit stack).
+//! - Aliased nodes are marked dead without double-counting in `dead_nodes_eliminated`.
+
+import intern.interner.{sym_id};
+
+import opt.ad_opt.builder.{ad_builder_finish, empty_zir_region};
+
+import opt.ad_opt.cleanup_fold.{RegionFoldState, is_dce_safe_node, try_alias_node};
+
+import opt.ad_opt.rebuild.{rebuild_module_into_builder, resolve_alias};
+
+import opt.ad_opt.types.{AdOptConfig, AdOptError, AdOptResult, AdOptStats, ad_opt_stats_new};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  ZirModule,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, id_span_empty};
+
+import zir.validate.{validate_module};
+
+/// Returns a default empty `FuncDef` sentinel for safe out-of-bounds reads.
+local empty_zir_func() -> FuncDef = FuncDef(
+  name: sym_id(0),
+  body: 0,
+  exported: false,
+  span: span_synthetic(),
+);
+
+/// Returns a default empty `Node` sentinel for safe out-of-bounds reads.
+local empty_zir_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Parallel stack carrier for iterative post-order region traversal.
+///
+/// ## Fields
+/// - [st_r]: Region identifier stack.
+/// - [st_e]: Parallel expanded-marker stack.
+struct PostOrderStack { st_r: [int], st_e: [bool] }
+
+/// Appends every region in pool span [brs] onto `(st_r, st_e)` with `expanded = false`.
+///
+/// ## Params
+/// - [src]: Owning `ZirModule`.
+/// - [brs]: Pool `IdSpan` of branch/chunk `RegionId`s.
+/// - [st_r]: Region stack.
+/// - [st_e]: Parallel expanded-flag stack.
+///
+/// ## Returns
+/// Extended [PostOrderStack].
+local push_span_unexpanded(src: ZirModule, brs: IdSpan, st_r: [int], st_e: [bool]) -> PostOrderStack {
+  rids: [int] = match zir_region_pool_slice(src, brs) { #none -> [], #some(xs) -> xs };
+  res = loop i {
+    initial .sr = st_r;
+    initial .se = st_e;
+    while i < rids.len;
+    sr' = sr.push(get_int(rids, i, -1));
+    se' = se.push(false);
+  };
+  PostOrderStack(st_r: res.sr, st_e: res.se)
+}
+
+/// Computes strictly iterative post-order traversal of all reachable regions (`regions_postorder`).
+///
+/// ## Params
+/// - [src]: Target `ZirModule`.
+///
+/// ## Returns
+/// Ordered `[int]` of reachable `RegionId`s in post-order (children before parents).
+local regions_postorder(src: ZirModule) -> [int] {
+  seed = loop f {
+    initial .sr: [int] = [];
+    initial .se: [bool] = [];
+    while f < src.funcs.len;
+    fd = src.funcs[f] else #outOfBounds -> empty_zir_func();
+    sr' = sr.push(fd.body);
+    se' = se.push(false);
+  };
+  empty_ints: [int] = [];
+  empty_bools: [bool] = [];
+  def_arm_sent = ElseArm(atom: sym_id(0), handler: 0);
+  loop {
+    initial st_r = seed.sr;
+    initial st_e = seed.se;
+    initial visited: Map(int, bool) = Map();
+    initial .order: [int] = [];
+    while st_r.len > 0;
+    (r_rest, rid) = st_r.pop() else #empty -> (empty_ints, -1);
+    (e_rest, expanded) = st_e.pop() else #empty -> (empty_bools, false);
+    if expanded {
+      order' = order.push(rid);
+      st_r' = r_rest;
+      st_e' = e_rest;
+    } else if visited[rid] else #notFound -> false {
+      st_r' = r_rest;
+      st_e' = e_rest;
+    } else {
+      visited' = visited.set(rid, true);
+      reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
+      pushed = loop i {
+        initial .sr = r_rest.push(rid);
+        initial .se = e_rest.push(true);
+        while i < reg.nodes.len;
+        nid = get_int(reg.nodes, i, -1);
+        nd = src.nodes[nid] else #outOfBounds -> empty_zir_node();
+        step = match nd.kind {
+          #gamma(brs) -> push_span_unexpanded(src, brs, sr, se),
+          #parBool(_, _, brs) -> push_span_unexpanded(src, brs, sr, se),
+          #parFork(_, _, _, brs) -> push_span_unexpanded(src, brs, sr, se),
+          #dagSchedule(_, brs, _) -> push_span_unexpanded(src, brs, sr, se),
+          #theta(body) -> PostOrderStack(st_r: sr.push(body), st_e: se.push(false)),
+          #lambda(body, _, _) -> PostOrderStack(st_r: sr.push(body), st_e: se.push(false)),
+          #elseHandle(body, arms, def_arm) -> {
+            arm_list: [ElseArm] = match zir_else_arms(src, arms) { #none -> [], #some(xs) -> xs };
+            s1 = loop j {
+              initial .ar = sr.push(body);
+              initial .ae = se.push(false);
+              while j < arm_list.len;
+              arm = arm_list[j] else #outOfBounds -> def_arm_sent;
+              ar' = ar.push(arm.handler);
+              ae' = ae.push(false);
+            };
+            match def_arm {
+              #none -> PostOrderStack(st_r: s1.ar, st_e: s1.ae),
+              #some(d) -> PostOrderStack(st_r: s1.ar.push(d), st_e: s1.ae.push(false)),
+            }
+          },
+          _ -> PostOrderStack(st_r: sr, st_e: se),
+        };
+        sr' = step.st_r;
+        se' = step.st_e;
+      };
+      st_r' = pushed.sr;
+      st_e' = pushed.se;
+    };
+  }.order
+}
+
+/// Backward liveness sweep marking dead pure nodes inside region [rid] (`mark_dead_nodes_in_region`).
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [aliases]: Alias substitution map.
+/// - [live]: Set of live `ValueId`s accumulated across regions.
+/// - [dead_nodes]: Set of dead `NodeId`s accumulated across regions.
+/// - [stats]: Current `AdOptStats`.
+///
+/// ## Returns
+/// Record with updated `.live`, `.dead_nodes`, and `.stats`.
+local mark_dead_nodes_in_region(
+  src: ZirModule,
+  rid: int,
+  aliases: Map(int, int),
+  live: Map(int, bool),
+  dead_nodes: Map(int, bool),
+  stats: AdOptStats,
+) -> { live: Map(int, bool), dead_nodes: Map(int, bool), stats: AdOptStats } {
+  reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
+  live0 = loop i {
+    initial .lv = live;
+    while i < reg.results.len;
+    lv' = lv.set(resolve_alias(aliases, get_int(reg.results, i, -1)), true);
+  }.lv;
+  nlen = reg.nodes.len;
+  res = loop i {
+    initial .lv = live0;
+    initial .dn = dead_nodes;
+    initial .st = stats;
+    while i < nlen;
+    nid = get_int(reg.nodes, nlen - 1 - i, -1);
+    outs: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
+    is_aliased = outs.len == 1 && aliases.contains(get_int(outs, 0, -1));
+    if is_aliased {
+      dn' = dn.set(nid, true);
+    } else {
+      any_live = loop j {
+        initial .hit = false;
+        while j < outs.len && !hit;
+        if lv[get_int(outs, j, -1)] else #notFound -> false {
+          hit' = true;
+        };
+      }.hit;
+      must_keep = !is_dce_safe_node(src, nid) || any_live;
+      if must_keep {
+        ins: [int] = match zir_node_inputs(src, nid) { #none -> [], #some(xs) -> xs };
+        lv' = loop j {
+          initial .l = lv;
+          while j < ins.len;
+          l' = l.set(resolve_alias(aliases, get_int(ins, j, -1)), true);
+        }.l;
+      } else {
+        dn' = dn.set(nid, true);
+        st' = st with { dead_nodes_eliminated = st.dead_nodes_eliminated + 1 };
+      };
+    };
+  };
+  .live = res.lv;
+  .dead_nodes = res.dn;
+  .stats = res.st;
+}
+
+/// Runs forward alias analysis across all regions and optional backward DCE (`analyze_module`).
+///
+/// ## Params
+/// - [src]: Validated source `ZirModule`.
+/// - [config]: Active `AdOptConfig`.
+/// - [stats0]: Initial `AdOptStats`.
+///
+/// ## Returns
+/// Record with `.aliases`, `.dead_nodes`, and updated `.stats`.
+local analyze_module(src: ZirModule, config: AdOptConfig, stats0: AdOptStats) -> {
+  aliases: Map(int, int),
+  dead_nodes: Map(int, bool),
+  stats: AdOptStats,
+} {
+  fwd = loop rid {
+    initial .aliases: Map(int, int) = Map();
+    initial .stats = stats0;
+    while rid < src.regions.len;
+    reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
+    rv0 = loop j {
+      initial .m: Map(int, bool) = Map();
+      while j < reg.params.len;
+      m' = m.set(get_int(reg.params, j, -1), true);
+    }.m;
+    empty_c: Map(int, ConstVal) = Map();
+    empty_t: Map(int, [int]) = Map();
+    empty_n: Map(int, int) = Map();
+    reg_step = loop j {
+      initial rv = rv0;
+      initial .st = RegionFoldState(aliases:, consts: empty_c, tuples: empty_t, negs: empty_n, stats:);
+      while j < reg.nodes.len;
+      nid = get_int(reg.nodes, j, -1);
+      outs: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
+      rv1 = loop k {
+        initial .m = rv;
+        while k < outs.len;
+        m' = m.set(get_int(outs, k, -1), true);
+      }.m;
+      rv' = rv1;
+      st' = try_alias_node(src, nid, config, rv1, st);
+    }.st;
+    aliases' = reg_step.aliases;
+    stats' = reg_step.stats;
+  };
+  if config.eliminate_dead_nodes {
+    postorder = regions_postorder(src);
+    dce = loop i {
+      initial lv: Map(int, bool) = Map();
+      initial .dn: Map(int, bool) = Map();
+      initial .st = fwd.stats;
+      while i < postorder.len;
+      rid = get_int(postorder, i, -1);
+      step = mark_dead_nodes_in_region(src, rid, fwd.aliases, lv, dn, st);
+      lv' = step.live;
+      dn' = step.dead_nodes;
+      st' = step.stats;
+    };
+    {
+      .aliases = fwd.aliases;
+      .dead_nodes = dce.dn;
+      .stats = dce.st;
+    }
+  } else {
+    empty_dn: Map(int, bool) = Map();
+    {
+      .aliases = fwd.aliases;
+      .dead_nodes = empty_dn;
+      .stats = fwd.stats;
+    }
+  }
+}
+
+/// Simplifies AD-generated RVSDG ZIR in strictly iterative $O(V + E)$ time (`optimize_ad_module`).
+///
+/// Preserves all top-level `FuncId`s 1-to-1 and validates both input and output modules fail-closed.
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [config]: Active `AdOptConfig`.
+///
+/// ## Returns
+/// Optimized `AdOptResult` or `AdOptError`.
+optimize_ad_module(module: ZirModule, config: AdOptConfig) -> AdOptResult
+  | AdOptError = match validate_module(module) {
+  #err(e) -> #invalidZir(e),
+  #ok -> {
+    stats0 = ad_opt_stats_new(module.nodes.len);
+    an = analyze_module(module, config, stats0);
+    b = rebuild_module_into_builder(module, an.aliases, an.dead_nodes);
+    match ad_builder_finish(b) {
+      #err(e) -> #invalidZir(e),
+      out -> match validate_module(out) {
+        #err(e) -> #invalidZir(e),
+        #ok -> AdOptResult(module: out, stats: an.stats with { nodes_after = out.nodes.len }),
+      },
+    }
+  },
+};

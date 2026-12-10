@@ -1,0 +1,202 @@
+//! Numeric/string cast shims (`int`, `f64`, `f32`, `Utf8String`) and string methods (`R9-04c`).
+//!
+//! Mirrors: crates/zed-codegen/src/rt_cast_str.rs
+
+import codegen.rt_arith.{int_to_word_sim};
+
+import codegen.rt_atoms.{user_atom_id_of};
+
+import codegen.rt_cmp.{is_rope, word_to_int_sim, word_to_rat_sim};
+
+import codegen.s2_core.abi.{AtomTable};
+
+import codegen.s2_core.clif.{SimHeap, sim_alloc, sim_get_slot, sim_inc_rc};
+
+import num.convert_cast.{
+  f64_to_int_trunc,
+  format_f32_canonical_bits,
+  format_f64_canonical,
+  int_to_f32_round_bits,
+  int_to_f64_round,
+  rat_to_f32_round_bits,
+  rat_to_f64_round,
+  rat_to_int_trunc,
+};
+
+import num.float.{f64_from_bits, f64_to_bits};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_f64};
+
+import num.int.{int_to_string};
+
+import rt.word.{Word, word_as_bool, word_as_f64_bits, word_atom, word_int};
+
+import rt.word_atoms.{tag_f64};
+
+/// Constructs a canonical `f64` [Word].
+local mk_f64_word(v: f64) -> Word = Word(tag: tag_f64(), payload: f64_to_bits(v));
+
+/// Converts a borrowed `int | f64 | f32 | rat` [Word] to `int | #notFinite`.
+rt_cast_to_int(h: SimHeap, at: AtomTable, w: Word) -> (SimHeap, Word) {
+  match user_atom_id_of(h, w) {
+    #some(_) -> (sim_inc_rc(h, w), w),
+    #none -> match word_to_int_sim(h, w) {
+      #some(n) -> int_to_word_sim(h, n),
+      #none -> match word_as_f64_bits(w) {
+        #none -> match word_to_rat_sim(h, w) {
+          #some(r) -> int_to_word_sim(h, rat_to_int_trunc(r)),
+          #none -> (h, word_atom(at.type_mismatch)),
+        },
+        bits -> match f64_to_int_trunc(f64_from_bits(bits)) {
+          #none -> (h, word_atom(at.not_finite)),
+          n -> int_to_word_sim(h, n),
+        },
+      },
+    },
+  }
+}
+
+/// Converts a borrowed `int | f64 | f32 | rat` [Word] to canonical IEEE `f64`.
+rt_cast_to_f64(h: SimHeap, at: AtomTable, w: Word) -> (SimHeap, Word) {
+  match user_atom_id_of(h, w) {
+    #some(_) -> (sim_inc_rc(h, w), w),
+    #none -> match word_as_f64_bits(w) {
+      #none -> match word_to_int_sim(h, w) {
+        #some(n) -> (h, mk_f64_word(int_to_f64_round(n))),
+        #none -> match word_to_rat_sim(h, w) {
+          #some(r) -> (h, mk_f64_word(rat_to_f64_round(r))),
+          #none -> (h, word_atom(at.type_mismatch)),
+        },
+      },
+      bits -> (h, Word(tag: tag_f64(), payload: bits)),
+    },
+  }
+}
+
+/// Converts a borrowed `int | f64 | f32 | rat` [Word] to canonical `f32` widened into `Word::f64`.
+rt_cast_to_f32(h: SimHeap, at: AtomTable, w: Word) -> (SimHeap, Word) {
+  match user_atom_id_of(h, w) {
+    #some(_) -> (sim_inc_rc(h, w), w),
+    #none -> match word_to_int_sim(h, w) {
+      #some(n) -> (h, mk_f64_word(canon_f32_to_f64(canon_f32_from_bits(int_to_f32_round_bits(n))))),
+      #none -> match word_to_rat_sim(h, w) {
+        #some(r) -> (h, mk_f64_word(canon_f32_to_f64(canon_f32_from_bits(rat_to_f32_round_bits(r))))),
+        #none -> match word_as_f64_bits(w) {
+          #none -> (h, word_atom(at.type_mismatch)),
+          bits -> (h, Word(tag: tag_f64(), payload: bits)),
+        },
+      },
+    },
+  }
+}
+
+/// Converts a borrowed scalar or string [Word] into an owned `Utf8String` rope.
+rt_cast_to_str(h: SimHeap, at: AtomTable, w: Word, is_f32: bool) -> (SimHeap, Word) {
+  match user_atom_id_of(h, w) {
+    #some(_) -> (sim_inc_rc(h, w), w),
+    #none -> if is_rope(h, w) { (sim_inc_rc(h, w), w) } else {
+      match word_as_bool(w) {
+        #none -> match word_to_int_sim(h, w) {
+          #some(n) -> sim_alloc(h, #rope(int_to_string(n))),
+          #none -> match word_as_f64_bits(w) {
+            #none -> match word_to_rat_sim(h, w) {
+              #some(r) -> sim_alloc(h, #rope(int_to_string(r.num) ++ "/" ++ int_to_string(r.den))),
+              #none -> (h, word_atom(at.type_mismatch)),
+            },
+            bits -> {
+              txt = if is_f32 { format_f32_canonical_bits(bits) } else {
+                format_f64_canonical(f64_from_bits(bits))
+              };
+              sim_alloc(h, #rope(txt))
+            },
+          },
+        },
+        b -> sim_alloc(h, #rope(if b then "true" else "false")),
+      }
+    },
+  }
+}
+
+/// Extracts UTF-8 text from a rope word, or `#none`.
+local read_rope(h: SimHeap, w: Word) -> #none | #some(Utf8String) {
+  match sim_get_slot(h, w) { #some(sl) -> match sl.obj { #rope(s) -> #some(s), _ -> #none }, #none -> #none }
+}
+
+/// Materializes byte-level ASCII/UTF-8 scalar codepoints of rope [s] into a `PVec`.
+rt_str_codepoints(h: SimHeap, at: AtomTable, s: Word) -> (SimHeap, Word) {
+  match user_atom_id_of(h, s) {
+    #some(_) -> (sim_inc_rc(h, s), s),
+    #none -> match read_rope(h, s) {
+      #none -> (h, word_atom(at.type_mismatch)),
+      #some(txt) -> {
+        cps = loop i {
+          initial .out: [Word] = [];
+          while i < txt.byte_len;
+          out' = out.push(word_int(txt.byte_at(i) else #outOfBounds -> 0));
+        }.out;
+        sim_alloc(h, #pvec(cps))
+      },
+    },
+  }
+}
+
+/// Splits rope [s] by separator rope [sep] into a `PVec` of ropes.
+rt_str_split(h: SimHeap, at: AtomTable, s: Word, sep: Word) -> (SimHeap, Word) {
+  match user_atom_id_of(h, s) {
+    #some(_) -> (sim_inc_rc(h, s), s),
+    #none -> match user_atom_id_of(h, sep) {
+      #some(_) -> (sim_inc_rc(h, sep), sep),
+      #none -> match read_rope(h, s) {
+        #none -> (h, word_atom(at.type_mismatch)),
+        #some(txt) -> match read_rope(h, sep) {
+          #none -> (h, word_atom(at.type_mismatch)),
+          #some(delim) -> {
+            parts = txt.split(delim);
+            st = loop i {
+              initial .cur = h;
+              initial .ws: [Word] = [];
+              while i < parts.len;
+              (h2, w) = sim_alloc(cur, #rope(parts[i] else #outOfBounds -> ""));
+              cur' = h2;
+              ws' = ws.push(w);
+            };
+            sim_alloc(st.cur, #pvec(st.ws))
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Returns Unicode lowercase rope for borrowed [s].
+rt_str_lower(h: SimHeap, at: AtomTable, s: Word) -> (SimHeap, Word) {
+  match user_atom_id_of(h, s) {
+    #some(_) -> (sim_inc_rc(h, s), s),
+    #none -> match read_rope(h, s) {
+      #none -> (h, word_atom(at.type_mismatch)),
+      #some(txt) -> sim_alloc(h, #rope(txt.lower)),
+    },
+  }
+}
+
+/// Returns Unicode uppercase rope for borrowed [s].
+rt_str_upper(h: SimHeap, at: AtomTable, s: Word) -> (SimHeap, Word) {
+  match user_atom_id_of(h, s) {
+    #some(_) -> (sim_inc_rc(h, s), s),
+    #none -> match read_rope(h, s) {
+      #none -> (h, word_atom(at.type_mismatch)),
+      #some(txt) -> sim_alloc(h, #rope(txt.upper)),
+    },
+  }
+}
+
+/// Trims leading and trailing Unicode whitespace from borrowed [s].
+rt_str_trim(h: SimHeap, at: AtomTable, s: Word) -> (SimHeap, Word) {
+  match user_atom_id_of(h, s) {
+    #some(_) -> (sim_inc_rc(h, s), s),
+    #none -> match read_rope(h, s) {
+      #none -> (h, word_atom(at.type_mismatch)),
+      #some(txt) -> sim_alloc(h, #rope(txt.trim)),
+    },
+  }
+}

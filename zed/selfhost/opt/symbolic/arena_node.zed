@@ -1,0 +1,356 @@
+//! Structural `SymNode` representation, tag constants, equality, children, and hashing.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/arena.rs (`SymNode` and `SymArena::compute_digest`, `§9.1` Rule 4).
+//!
+//! Invariants: node tags are the fixed values `0..=20` of the Rust `SymNode` discriminants; a unary node uses
+//! only `lhs`, a binary node uses `lhs` and `rhs`, and a leaf uses neither; `sym_node_eq` and `sym_node_hash`
+//! read the same fields, so equal nodes hash equally; the BLAKE3 digest of a node depends only on its tag,
+//! payload, carrier and child digests, never on `SymId` values. Complexity: $O(1)$ per node for tags,
+//! children, equality and the 64-bit hash, except big-integer payloads, which cost $O(\text{bits})$; one
+//! BLAKE3 call per digest.
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+import num.float.{CanonF64};
+
+import num.float32.{CanonF32};
+
+import num.int.{Int, int_as_small, int_bit_len, int_from_zed, int_to_string, int_to_zed};
+
+import num.rat.{Rat, rat_eq, rat_zero};
+
+import opt.symbolic.types.{carrier_tag};
+
+/// BLAKE3 custom domain separator matching Rust `SYM_HASH_DOMAIN`.
+sym_hash_domain() -> Utf8String = "zed.opt.symbolic.v1";
+
+// --- `SymNode` Discriminant Tags (`0..=20`, matching Rust `SymNode::tag`) ---
+
+/// `SymNode::Var` tag (`0`).
+sn_var() -> int = 0;
+
+/// `SymNode::ConstInt` tag (`1`).
+sn_const_int() -> int = 1;
+
+/// `SymNode::ConstRat` tag (`2`).
+sn_const_rat() -> int = 2;
+
+/// `SymNode::ConstF64` tag (`3`).
+sn_const_f64() -> int = 3;
+
+/// `SymNode::ConstF32` tag (`4`).
+sn_const_f32() -> int = 4;
+
+/// `SymNode::ConstBool` tag (`5`).
+sn_const_bool() -> int = 5;
+
+/// `SymNode::Neg` tag (`6`).
+sn_neg() -> int = 6;
+
+/// `SymNode::Add` tag (`7`).
+sn_add() -> int = 7;
+
+/// `SymNode::Sub` tag (`8`).
+sn_sub() -> int = 8;
+
+/// `SymNode::Mul` tag (`9`).
+sn_mul() -> int = 9;
+
+/// `SymNode::Div` tag (`10`).
+sn_div() -> int = 10;
+
+/// `SymNode::Mod` tag (`11`).
+sn_mod() -> int = 11;
+
+/// `SymNode::Pow` tag (`12`).
+sn_pow() -> int = 12;
+
+/// `SymNode::Exp` tag (`13`).
+sn_exp() -> int = 13;
+
+/// `SymNode::Log` tag (`14`).
+sn_log() -> int = 14;
+
+/// `SymNode::Sin` tag (`15`).
+sn_sin() -> int = 15;
+
+/// `SymNode::Cos` tag (`16`).
+sn_cos() -> int = 16;
+
+/// `SymNode::Not` tag (`17`).
+sn_not() -> int = 17;
+
+/// `SymNode::And` tag (`18`).
+sn_and() -> int = 18;
+
+/// `SymNode::Or` tag (`19`).
+sn_or() -> int = 19;
+
+/// `SymNode::Xor` tag (`20`).
+sn_xor() -> int = 20;
+
+/// Structural symbolic expression node stored inside a hash-consed `SymArena`.
+///
+/// Variables are addressed strictly by binder index [var_idx]; debug names live outside the node and never
+/// affect equality or BLAKE3 content addresses (`§9.1` Rule 4).
+///
+/// ## Fields
+/// - [tag]: node kind discriminant (`0..=20`).
+/// - [var_idx]: binder index (`tag == 0`).
+/// - [var_carrier]: scalar carrier tag (`tag == 0`).
+/// - [int_val]: exact integer (`tag == 1`) or raw IEEE float bits (`tag == 3, 4`).
+/// - [rat_val]: exact canonical `Rat` (`tag == 2`).
+/// - [bool_val]: Boolean literal (`tag == 5`).
+/// - [lhs]: unary operand or left binary child `SymId` (`tag >= 6`).
+/// - [rhs]: right binary child `SymId` (`tag` in binary ops).
+struct SymNode {
+  tag: int,
+  var_idx: int,
+  var_carrier: int,
+  int_val: int,
+  rat_val: Rat,
+  bool_val: bool,
+  lhs: int,
+  rhs: int,
+}
+
+/// Returns a default [SymNode] (`ConstInt(0)`) for typed array-indexing fallbacks.
+sym_node_empty() -> SymNode = SymNode(
+  tag: 1,
+  var_idx: 0,
+  var_carrier: 0,
+  int_val: 0,
+  rat_val: rat_zero(),
+  bool_val: false,
+  lhs: 0,
+  rhs: 0,
+);
+
+/// Builds a `SymNode::Var` for binder [index] with [carrier].
+///
+/// ## Params
+/// - [index]: zero-based binder index.
+/// - [carrier]: scalar carrier tag (`0..=4`).
+///
+/// ## Returns
+/// Encoded [SymNode].
+mk_node_var(index: int, carrier: int) -> SymNode = sym_node_empty() with {
+  tag = 0,
+  var_idx = index,
+  var_carrier = carrier,
+};
+
+/// Builds a `SymNode::ConstInt` for exact integer [val].
+///
+/// ## Params
+/// - [val]: exact integer literal.
+///
+/// ## Returns
+/// Encoded [SymNode].
+mk_node_int(val: int) -> SymNode = sym_node_empty() with { tag = 1, int_val = val };
+
+/// Builds a `SymNode::ConstRat` for canonical `Rat` [val].
+///
+/// ## Params
+/// - [val]: canonical rational literal.
+///
+/// ## Returns
+/// Encoded [SymNode].
+mk_node_rat(val: Rat) -> SymNode = sym_node_empty() with { tag = 2, rat_val = val };
+
+/// Builds a `SymNode::ConstF64` for canonical `CanonF64` [val].
+///
+/// ## Params
+/// - [val]: canonical `CanonF64` literal.
+///
+/// ## Returns
+/// Encoded [SymNode].
+mk_node_f64(val: CanonF64) -> SymNode = sym_node_empty() with { tag = 3, int_val = val.bits };
+
+/// Builds a `SymNode::ConstF32` for canonical `CanonF32` [val].
+///
+/// ## Params
+/// - [val]: canonical `CanonF32` literal.
+///
+/// ## Returns
+/// Encoded [SymNode].
+mk_node_f32(val: CanonF32) -> SymNode = sym_node_empty() with { tag = 4, int_val = val.bits };
+
+/// Builds a `SymNode::ConstBool` for Boolean [val].
+///
+/// ## Params
+/// - [val]: Boolean literal.
+///
+/// ## Returns
+/// Encoded [SymNode].
+mk_node_bool(val: bool) -> SymNode = sym_node_empty() with { tag = 5, bool_val = val };
+
+/// Builds a unary [SymNode] with discriminant [tag] and operand [a].
+///
+/// ## Params
+/// - [tag]: unary node tag (`6, 13, 14, 15, 16, 17`).
+/// - [a]: child `SymId`.
+///
+/// ## Returns
+/// Encoded [SymNode].
+mk_node_unary(tag: int, a: int) -> SymNode = sym_node_empty() with { tag = tag, lhs = a };
+
+/// Builds a binary [SymNode] with discriminant [tag] and operands [a], [b].
+///
+/// ## Params
+/// - [tag]: binary node tag (`7..=12, 18..=20`).
+/// - [a]: left child `SymId`.
+/// - [b]: right child `SymId`.
+///
+/// ## Returns
+/// Encoded [SymNode].
+mk_node_binary(tag: int, a: int, b: int) -> SymNode = sym_node_empty() with { tag = tag, lhs = a, rhs = b };
+
+/// Returns the canonical discriminant tag (`0..=20`) of [node].
+///
+/// ## Params
+/// - [node]: target [SymNode].
+///
+/// ## Returns
+/// Integer tag matching Rust `SymNode::tag()`.
+sym_node_tag(node: SymNode) -> int = node.tag;
+
+/// Returns `true` iff [tag] denotes a unary symbolic operator.
+///
+/// ## Params
+/// - [tag]: node tag (`0..=20`).
+///
+/// ## Returns
+/// `true` for `Neg`, `Exp`, `Log`, `Sin`, `Cos`, `Not`.
+sym_tag_is_unary(tag: int) -> bool = tag == 6 || tag >= 13 && tag <= 17;
+
+/// Returns `true` iff [tag] denotes a binary symbolic operator.
+///
+/// ## Params
+/// - [tag]: node tag (`0..=20`).
+///
+/// ## Returns
+/// `true` for `Add`, `Sub`, `Mul`, `Div`, `Mod`, `Pow`, `And`, `Or`, `Xor`.
+sym_tag_is_binary(tag: int) -> bool = tag >= 7 && tag <= 12 || tag >= 18 && tag <= 20;
+
+/// Returns the direct child `SymId` list of [node] in left-to-right order.
+///
+/// Mirrors Rust `SymNode::push_children`.
+///
+/// ## Params
+/// - [node]: target [SymNode].
+///
+/// ## Returns
+/// `[]` for leaves, `[a]` for unary ops, `[a, b]` for binary ops.
+sym_node_children(node: SymNode) -> [int] {
+  if sym_tag_is_unary(node.tag) { [node.lhs] } else if sym_tag_is_binary(node.tag) {
+    [node.lhs, node.rhs]
+  } else { [] }
+}
+
+/// Tests exact structural equality of two [SymNode]s [a] and [b].
+///
+/// ## Params
+/// - [a]: first node.
+/// - [b]: second node.
+///
+/// ## Returns
+/// `true` iff [a] and [b] represent identical symbolic nodes.
+sym_node_eq(a: SymNode, b: SymNode) -> bool {
+  if a.tag != b.tag { false } else if a.tag == 0 {
+    a.var_idx == b.var_idx && a.var_carrier == b.var_carrier
+  } else if a.tag == 1 || a.tag == 3 || a.tag == 4 { a.int_val == b.int_val } else if a.tag == 2 {
+    rat_eq(a.rat_val, b.rat_val)
+  } else if a.tag == 5 { a.bool_val == b.bool_val } else if sym_tag_is_unary(a.tag) { a.lhs == b.lhs } else {
+    a.lhs == b.lhs && a.rhs == b.rhs
+  }
+}
+
+/// Mixes a signed arbitrary-precision integer [x] into a 64-bit hash key.
+///
+/// ## Params
+/// - [x]: signed integer value.
+///
+/// ## Returns
+/// Non-negative 64-bit mixed hash.
+local hash_big_int(x: int) -> int {
+  mask64 = shl(1, 64) - 1;
+  low = bitAnd(x, mask64);
+  bl = int_bit_len(int_from_zed(x));
+  sgn = if x < 0 then 1 else 0;
+  h0 = bitXor(low, bl * 2654435761 + sgn * 1013904223);
+  bitAnd(bitXor(h0, shr(h0, 17)) * 668265263, mask64)
+}
+
+/// Computes a fast 64-bit structural hash of [node] for $O(1)$ arena interning lookups.
+///
+/// ## Params
+/// - [node]: target [SymNode].
+///
+/// ## Returns
+/// Non-negative 64-bit hash code.
+sym_node_hash(node: SymNode) -> int {
+  mask64 = shl(1, 64) - 1;
+  base = node.tag * 2246822519 + 374761393;
+  raw = if node.tag == 0 {
+    bitXor(base, node.var_idx * 3266489917 + node.var_carrier * 668265263)
+  } else if node.tag == 1 || node.tag == 3 || node.tag == 4 {
+    bitXor(base, hash_big_int(node.int_val))
+  } else if node.tag == 2 {
+    hn = hash_big_int(int_to_zed(node.rat_val.num));
+    hd = hash_big_int(int_to_zed(node.rat_val.den));
+    bitXor(base, hn * 31 + hd)
+  } else if node.tag == 5 {
+    bitXor(base, if node.bool_val then 1140071481 else 2654435761)
+  } else if sym_tag_is_unary(node.tag) { bitXor(base, node.lhs * 3266489917) } else {
+    bitXor(base, node.lhs * 3266489917 + node.rhs * 668265263)
+  };
+  h1 = bitAnd(raw, mask64);
+  bitAnd(bitXor(h1, shr(h1, 16)) * 73244475, mask64)
+}
+
+/// Writes exact `Int` [val] into [h] matching Rust `hash_int_canon`.
+///
+/// Values fitting in signed 64-bit `i64` use tag `0` + 64-bit LE; larger integers use tag `1` + framed
+/// base-10 string matching `zed_num::Int::as_small`.
+///
+/// ## Params
+/// - [h]: active BLAKE3 `Hasher`.
+/// - [val]: exact `Int` to encode.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local hash_int_canon(h: Hasher, val: Int) -> Hasher = match int_as_small(val) {
+  #none -> h.write_tag(1).write_str(int_to_string(val)),
+  small -> h.write_tag(0).write_i64(small),
+};
+
+/// Computes the alpha-invariant BLAKE3-256 `Digest` of [node] using child [digests].
+///
+/// ## Params
+/// - [digests]: cached child digest array indexed by `SymId`.
+/// - [node]: node to hash.
+/// - [carrier]: inferred scalar carrier tag.
+///
+/// ## Returns
+/// 32-byte `Digest` bit-identical to Rust `SymArena::compute_digest`.
+compute_node_digest(digests: [Digest], node: SymNode, carrier: int) -> Digest {
+  h1 = hasher_with_domain(sym_hash_domain()).write_tag(node.tag).write_u8(carrier_tag(carrier));
+  h2 = if node.tag == 0 { h1.write_u32(node.var_idx) } else if node.tag == 1 {
+    hash_int_canon(h1, int_from_zed(node.int_val))
+  } else if node.tag == 2 {
+    hash_int_canon(hash_int_canon(h1, node.rat_val.num), node.rat_val.den)
+  } else if node.tag == 3 { h1.write_u64(node.int_val) } else if node.tag == 4 {
+    h1.write_u32(node.int_val)
+  } else if node.tag == 5 { h1.write_bool(node.bool_val) } else if sym_tag_is_unary(node.tag) {
+    da = digests[node.lhs] else #outOfBounds -> digest_zero();
+    h1.write_digest(da)
+  } else {
+    da = digests[node.lhs] else #outOfBounds -> digest_zero();
+    db = digests[node.rhs] else #outOfBounds -> digest_zero();
+    h1.write_digest(da).write_digest(db)
+  };
+  h2.finish
+}

@@ -1,0 +1,400 @@
+//! DAG task types, Kahn topological sorting, upward levels, and topological chunk coarsening.
+//!
+//! Mirrors: crates/zed-opt/src/par_fork_plan/dag_coarsen.rs (input/output types, `build_and_topo_sort`,
+//! `compute_upward_levels`, `b_level` stable topological re-ranking, `coarsen_chains_and_levels`, and
+//! `compress_chunks_to_cap`) in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Every vertical 1-to-1 chain merge and horizontal same-depth merge strictly preserves acyclicity.
+//! - [sort_topo_by_b_level] stably orders tasks descending by upward `b_level`, retaining Kahn order on ties.
+//! - [compress_chunks_to_cap] packs `> max_chunks` clusters into contiguous topological buckets.
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{fill_ints, node_id, set_bool, set_int};
+
+import ds.topo.{topo_sort};
+
+import opt.par_fork_plan.types.{ForkPlanError, PlanWorkQuantum, sat_add_u64, wq_saturating_add, wq_zero};
+
+import zir.arr.{concat_ints, get_bool, get_int};
+
+import zir.ir_ops.{ForkMode};
+
+import zir.par_fork.{DagChunkEdge};
+
+/// One fine-grained task node fed into `coarsen_and_schedule_dag`.
+///
+/// ## Fields
+/// - [id]: Stable user/IR task identifier.
+/// - [quantum]: Post-fusion/post-vectorization `PlanWorkQuantum` of this task.
+/// - [comm_cost_us]: Communication/synchronization cost paid across workers (`us`).
+struct DagTaskNode { id: int, quantum: PlanWorkQuantum, comm_cost_us: int }
+
+/// Directed task dependency edge `(producer, consumer)` inside a [DagTaskGraph].
+///
+/// ## Fields
+/// - [src]: Producer task index (`0..<tasks.len`).
+/// - [dst]: Consumer task index (`0..<tasks.len`).
+struct DagTaskEdge { src: int, dst: int }
+
+/// Fine-grained task DAG input to `coarsen_and_schedule_dag`.
+///
+/// ## Fields
+/// - [tasks]: Fine-grained [DagTaskNode] list (`0..<tasks.len`).
+/// - [edges]: Directed [DagTaskEdge] dependencies.
+struct DagTaskGraph { tasks: [DagTaskNode], edges: [DagTaskEdge] }
+
+/// Direct quotient-edge transfer latency entry `(dst_chunk, max_comm_cost_us)`.
+///
+/// ## Fields
+/// - [dst]: Destination chunk index (`0..<c_count`).
+/// - [cost]: Maximum cross-lane communication latency (`us`) over all raw edges `cu -> dst`.
+struct ChunkTransfer { dst: int, cost: int }
+
+/// One coarsened chunk produced by `coarsen_and_schedule_dag`.
+///
+/// ## Fields
+/// - [task_indices]: Original fine-grained task indices packed in topological order.
+/// - [quantum]: Aggregated `PlanWorkQuantum` of this chunk.
+/// - [heft_rank]: Deterministic HEFT upward critical-path rank (`us`).
+/// - [lpt_rank]: Deterministic LPT work rank (`us`).
+/// - [heft_lane]: Assigned HEFT virtual worker lane (`0..<worker_count`).
+/// - [est_finish_us]: Estimated earliest finish time under HEFT (`us`).
+struct CoarsenedChunk {
+  task_indices: [int],
+  quantum: PlanWorkQuantum,
+  heft_rank: int,
+  lpt_rank: int,
+  heft_lane: int,
+  est_finish_us: int,
+}
+
+/// Complete coarsened and transitive-reduced DAG schedule.
+///
+/// ## Fields
+/// - [chunks]: Coarsened [CoarsenedChunk] list (`len <= max_dag_chunks <= 256`).
+/// - [edges]: Minimal transitive-reduced partial-order `DagChunkEdge` list.
+/// - [task_to_chunk]: Mapping `original_task_idx -> coarsened_chunk_idx`.
+/// - [fork_mode]: Recommended `ForkMode` (`#always`, `#guarded`, or `#inline`).
+/// - [total_work_us]: Total work across all chunks (`us`).
+/// - [critical_path_us]: Critical-path span (`max heft_rank`, `us`).
+struct CoarsenedDagSchedule {
+  chunks: [CoarsenedChunk],
+  edges: [DagChunkEdge],
+  task_to_chunk: [int],
+  fork_mode: ForkMode,
+  total_work_us: int,
+  critical_path_us: int,
+}
+
+/// Forward/backward adjacency lists and Kahn topological order for a fine-grained task DAG.
+///
+/// ## Fields
+/// - [adj]: Forward outgoing neighbor lists per task.
+/// - [preds]: Backward predecessor lists per task.
+/// - [topo]: Lexicographically smallest Kahn topological order.
+struct TopoAdj { adj: [[int]], preds: [[int]], topo: [int] }
+
+/// Intermediate Phase-1 coarsening clusters before quotient DAG reduction.
+///
+/// ## Fields
+/// - [task_to_chunk]: Task-to-chunk assignment map (`0..<n`).
+/// - [chunk_tasks]: Ordered task indices inside each chunk.
+/// - [chunk_quanta]: Aggregated `PlanWorkQuantum` per chunk.
+struct CoarsenClusters { task_to_chunk: [int], chunk_tasks: [[int]], chunk_quanta: [PlanWorkQuantum] }
+
+/// Sentinel [DagTaskNode] for safe out-of-bounds reads.
+empty_dag_task_node() -> DagTaskNode = DagTaskNode(id: -1, quantum: wq_zero(), comm_cost_us: 0);
+
+/// Sentinel [DagTaskEdge] for safe out-of-bounds reads.
+empty_dag_task_edge() -> DagTaskEdge = DagTaskEdge(src: -1, dst: -1);
+
+/// Sentinel [ChunkTransfer] for safe out-of-bounds reads.
+empty_chunk_transfer() -> ChunkTransfer = ChunkTransfer(dst: -1, cost: 0);
+
+/// Sentinel [CoarsenedChunk] with typed empty `task_indices` array.
+empty_coarsened_chunk() -> CoarsenedChunk = CoarsenedChunk(
+  task_indices: [],
+  quantum: wq_zero(),
+  heft_rank: 0,
+  lpt_rank: 0,
+  heft_lane: 0,
+  est_finish_us: 0,
+);
+
+/// Allocates an array of [n] empty integer arrays.
+make_empty_int_lists(n: int) -> [[int]] {
+  empty_row: [int] = [];
+  loop i {
+    initial .out: [[int]] = [];
+    while i < n;
+    out' = out.push(empty_row);
+  }.out
+}
+
+/// Appends [val] to nested list `lists[idx]` with Perceus `RC=1` linear array update.
+push_nested_int(lists: [[int]], idx: int, val: int) -> [[int]] = if idx >= 0 && idx < lists.len {
+  empty_row: [int] = [];
+  empty_all: [[int]] = [];
+  cur = lists[idx] else #outOfBounds -> empty_row;
+  lists.set(idx, cur.push(val)) else #outOfBounds -> empty_all
+} else { lists };
+
+/// Updates element [idx] of `[PlanWorkQuantum]` [xs] with Perceus `RC=1` ownership.
+local set_wq(xs: [PlanWorkQuantum], idx: int, v: PlanWorkQuantum) -> [PlanWorkQuantum] = if idx >= 0
+  && idx < xs.len {
+  empty_q: [PlanWorkQuantum] = [];
+  xs.set(idx, v) else #outOfBounds -> empty_q
+} else { xs };
+
+/// Validates endpoints/self-loops, constructs adjacency/predecessor lists, and computes Kahn topo order.
+///
+/// ## Params
+/// - [n]: Task count.
+/// - [edges]: Input [DagTaskEdge] array.
+///
+/// ## Returns
+/// [TopoAdj] on acyclic valid input, else `#invalidDagInput(msg)`.
+build_and_topo_sort(n: int, edges: [DagTaskEdge]) -> TopoAdj | ForkPlanError {
+  built = loop i {
+    initial .adj = make_empty_int_lists(n);
+    initial .preds = make_empty_int_lists(n);
+    initial .gb = digraph_builder_with_nodes(n);
+    initial .bad = false;
+    while i < edges.len && !bad;
+    e = edges[i] else #outOfBounds -> empty_dag_task_edge();
+    if e.src < 0 || e.src >= n || e.dst < 0 || e.dst >= n || e.src == e.dst {
+      bad' = true;
+    } else {
+      adj' = push_nested_int(adj, e.src, e.dst);
+      preds' = push_nested_int(preds, e.dst, e.src);
+      gb' = digraph_builder_add_edge(gb, node_id(e.src), node_id(e.dst));
+    };
+  };
+  if built.bad { #invalidDagInput("edge endpoint out of bounds or self-loop") } else {
+    match topo_sort(digraph_builder_build(built.gb)) {
+      #cycle(_) -> #invalidDagInput("cycle detected in task DAG"),
+      #ok(nodes) -> if nodes.len != n { #invalidDagInput("cycle detected in task DAG") } else {
+        order = loop i {
+          initial .out: [int] = [];
+          while i < nodes.len;
+          out' = out.push((nodes[i] else #outOfBounds -> node_id(0)).raw);
+        }.out;
+        TopoAdj(adj: built.adj, preds: built.preds, topo: order)
+      },
+    }
+  }
+}
+
+/// Computes bottom-up critical-path upward levels `b_level` for every task in [tasks].
+///
+/// ## Params
+/// - [tasks]: Fine-grained [DagTaskNode] list.
+/// - [adj]: Forward adjacency lists.
+/// - [topo]: Kahn topological order.
+///
+/// ## Returns
+/// Upward level array `b_level` indexed by task index.
+compute_upward_levels(tasks: [DagTaskNode], adj: [[int]], topo: [int]) -> [int] {
+  empty_row: [int] = [];
+  loop i {
+    initial .bl = fill_ints(tasks.len, 0);
+    while i < topo.len;
+    u = get_int(topo, topo.len - 1 - i, 0);
+    tu = tasks[u] else #outOfBounds -> empty_dag_task_node();
+    nbrs = adj[u] else #outOfBounds -> empty_row;
+    max_succ = loop j {
+      initial .ms = 0;
+      while j < nbrs.len;
+      v = get_int(nbrs, j, 0);
+      cand = sat_add_u64(tu.comm_cost_us, get_int(bl, v, 0));
+      ms' = max(ms, cand);
+    }.ms;
+    bl' = set_int(bl, u, sat_add_u64(tu.quantum.work_ub_us, max_succ));
+  }.bl
+}
+
+/// Stably sorts [topo] descending by `b_level[u]` (`topo.sort_by_key(|&u| Reverse(b_level[u]))`).
+///
+/// Because every predecessor has `b_level[u] >= b_level[v]` and stable merge preserves Kahn order on ties,
+/// the resulting permutation remains a valid topological order even for zero-cost tasks and edges.
+///
+/// ## Params
+/// - [topo]: Input Kahn topological order.
+/// - [b_level]: Precomputed upward levels.
+///
+/// ## Returns
+/// Stably sorted topological order prioritizing longest remaining paths.
+sort_topo_by_b_level(topo: [int], b_level: [int]) -> [int] {
+  n = topo.len;
+  if n <= 1 { topo } else {
+    loop {
+      initial w = 1;
+      initial .cur = topo;
+      while w < n;
+      cur' = loop {
+        initial pos = 0;
+        initial .out: [int] = [];
+        while pos < n;
+        mid = min(pos + w, n);
+        hi = min(pos + w * 2, n);
+        merged = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .m: [int] = [];
+          while l < mid || r < hi;
+          a = get_int(cur, l, 0);
+          b = get_int(cur, r, 0);
+          if r >= hi || l < mid && get_int(b_level, a, 0) >= get_int(b_level, b, 0) {
+            m' = m.push(a);
+            l' = l + 1;
+          } else {
+            m' = m.push(b);
+            r' = r + 1;
+          };
+        }.m;
+        out' = concat_ints(out, merged);
+        pos' = hi;
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Computes longest-path topological layer depth `depth[v] = max_{u -> v}(depth[u] + 1)`.
+local compute_layer_depths(n: int, adj: [[int]], topo: [int]) -> [int] {
+  empty_row: [int] = [];
+  loop i {
+    initial .depth = fill_ints(n, 0);
+    while i < topo.len;
+    u = get_int(topo, i, 0);
+    d = get_int(depth, u, 0) + 1;
+    nbrs = adj[u] else #outOfBounds -> empty_row;
+    depth' = loop j {
+      initial .cur = depth;
+      while j < nbrs.len;
+      v = get_int(nbrs, j, 0);
+      cur' = set_int(cur, v, max(get_int(cur, v, 0), d));
+    }.cur;
+  }.depth
+}
+
+/// Coarsens sub-quantum 1-to-1 chains and same-depth horizontal sibling leaves into acyclic chunks.
+///
+/// ## Params
+/// - [tasks]: Fine-grained [DagTaskNode] list.
+/// - [adj]: Forward adjacency lists.
+/// - [preds]: Predecessor lists.
+/// - [topo]: `b_level`-prioritized topological order.
+/// - [thresh]: Calibrated minimum fork quantum threshold (`>= 30 us`).
+///
+/// ## Returns
+/// Acyclic [CoarsenClusters].
+coarsen_chains_and_levels(
+  tasks: [DagTaskNode],
+  adj: [[int]],
+  preds: [[int]],
+  topo: [int],
+  thresh: int,
+) -> CoarsenClusters {
+  n = tasks.len;
+  depth = compute_layer_depths(n, adj, topo);
+  empty_row: [int] = [];
+  run = loop i {
+    initial .t2c = fill_ints(n, -1);
+    initial .ctasks: [[int]] = [];
+    initial .cquanta: [PlanWorkQuantum] = [];
+    initial open_layer = fill_ints(n + 1, -1);
+    initial is_horiz: [bool] = [];
+    while i < topo.len;
+    u = get_int(topo, i, 0);
+    q = (tasks[u] else #outOfBounds -> empty_dag_task_node()).quantum;
+    pu_list = preds[u] else #outOfBounds -> empty_row;
+    // 1. Vertical merge along strict 1-to-1 single-entry/single-exit chain below quantum.
+    vert_pc = if pu_list.len == 1 {
+      p = get_int(pu_list, 0, -1);
+      pc = get_int(t2c, p, -1);
+      p_adj = adj[p] else #outOfBounds -> empty_row;
+      if p_adj.len == 1
+        && pc >= 0
+        && !get_bool(is_horiz, pc, false)
+        && (cquanta[pc] else #outOfBounds -> wq_zero()).work_ub_us < thresh { pc } else { -1 }
+    } else { -1 };
+    if vert_pc >= 0 {
+      p = get_int(pu_list, 0, 0);
+      pd = get_int(depth, p, 0);
+      t2c' = set_int(t2c, u, vert_pc);
+      ctasks' = push_nested_int(ctasks, vert_pc, u);
+      old_q = cquanta[vert_pc] else #outOfBounds -> wq_zero();
+      cquanta' = set_wq(cquanta, vert_pc, wq_saturating_add(old_q, q));
+      if get_int(open_layer, pd, -1) == vert_pc {
+        open_layer' = set_int(open_layer, pd, -1);
+      };
+    } else {
+      // 2. Horizontal merge of sub-quantum independent siblings at the same depth layer.
+      d = get_int(depth, u, 0);
+      allow_h = q.work_ub_us < thresh && !q.super_constant;
+      h_cid = get_int(open_layer, d, -1);
+      if allow_h && h_cid >= 0 && (cquanta[h_cid] else #outOfBounds -> wq_zero()).work_ub_us < thresh {
+        old_q = cquanta[h_cid] else #outOfBounds -> wq_zero();
+        nq = wq_saturating_add(old_q, q);
+        t2c' = set_int(t2c, u, h_cid);
+        ctasks' = push_nested_int(ctasks, h_cid, u);
+        cquanta' = set_wq(cquanta, h_cid, nq);
+        is_horiz' = set_bool(is_horiz, h_cid, true);
+        if nq.work_ub_us >= thresh {
+          open_layer' = set_int(open_layer, d, -1);
+        };
+      } else {
+        cid = ctasks.len;
+        t2c' = set_int(t2c, u, cid);
+        ctasks' = ctasks.push([u]);
+        cquanta' = cquanta.push(q);
+        is_horiz' = is_horiz.push(false);
+        if allow_h {
+          open_layer' = set_int(open_layer, d, cid);
+        };
+      };
+    };
+  };
+  CoarsenClusters(task_to_chunk: run.t2c, chunk_tasks: run.ctasks, chunk_quanta: run.cquanta)
+}
+
+/// Deterministically compresses `> max_chunks` clusters into contiguous topological buckets in $O(V)$.
+///
+/// ## Params
+/// - [tasks]: Original [DagTaskNode] list.
+/// - [topo]: `b_level`-prioritized topological order.
+/// - [max_chunks]: Hard chunk ceiling (`1..=256`).
+///
+/// ## Returns
+/// Compressed acyclic [CoarsenClusters] with `chunk_tasks.len <= max_chunks`.
+compress_chunks_to_cap(tasks: [DagTaskNode], topo: [int], max_chunks: int) -> CoarsenClusters {
+  total_tasks = topo.len;
+  bucket_size = if total_tasks <= 0 || max_chunks <= 0 { 1 } else {
+    max((total_tasks - 1) div max_chunks + 1, 1)
+  };
+  run = loop pos {
+    initial .t2c = fill_ints(tasks.len, 0);
+    initial .ctasks: [[int]] = [];
+    initial .cquanta: [PlanWorkQuantum] = [];
+    while pos < total_tasks;
+    t = get_int(topo, pos, 0);
+    b = min(pos div bucket_size, max_chunks - 1);
+    grown = loop {
+      initial .ct = ctasks;
+      initial .cq = cquanta;
+      while ct.len <= b;
+      empty_row: [int] = [];
+      ct' = ct.push(empty_row);
+      cq' = cq.push(wq_zero());
+    };
+    tq = (tasks[t] else #outOfBounds -> empty_dag_task_node()).quantum;
+    old_q = grown.cq[b] else #outOfBounds -> wq_zero();
+    t2c' = set_int(t2c, t, b);
+    ctasks' = push_nested_int(grown.ct, b, t);
+    cquanta' = set_wq(grown.cq, b, wq_saturating_add(old_q, tq));
+  };
+  CoarsenClusters(task_to_chunk: run.t2c, chunk_tasks: run.ctasks, chunk_quanta: run.cquanta)
+}

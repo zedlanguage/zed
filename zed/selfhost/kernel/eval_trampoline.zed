@@ -1,0 +1,229 @@
+//! Flat-trampoline evaluation frames for higher-order primitives (`Refine`, `Find`, `Any`, `All`, `Group`)
+//! and trampoline frame dispatch (`zed/selfhost/kernel/eval_trampoline.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/eval_trampoline.rs` 1-to-1 (`Group` and monotone lattice `fix` split to
+//! `kernel.eval_group_lattice`).
+
+import kernel.eval_fold_nested.{step_fold_nested};
+
+import kernel.eval_fold_trampoline.{step_fold_flat};
+
+import kernel.eval_frames.{break_to_frame_result};
+
+import kernel.eval_fuel.{invoke_closure_with_fuel};
+
+import kernel.eval_group_lattice.{start_prim_group, step_group_entry, step_lattice_join, step_lattice_step};
+
+import kernel.eval_hooks.{
+  EvalBreakFrameRes,
+  EvalHooks,
+  FrameStepRes,
+  call_next_cursor_item,
+  call_open_cursor,
+  call_step_apply_generator_frame,
+};
+
+import kernel.eval_par_fork.{apply_dag_schedule_frame, apply_par_fork_frame};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_pop_pure_ctx};
+
+import kernel.eval_types.{CursorPredMode, CursorPredState, Frame};
+
+import kernel.family.{StreamCursor, family_ensure_id, family_is_family_value};
+
+import kernel.family_prims_win.{propagate_two_atoms};
+
+import kernel.fix_tx.{session_fix_pending_atom, session_in_fix_discovery, value_contains_fix_pending};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{ValId, val_get, val_is_atom};
+
+/// Maps a [CursorPredMode] to its corresponding [Prim].
+local cursor_pred_prim(mode: CursorPredMode) -> Prim = match mode {
+  #find -> #find,
+  #any -> #any,
+  #all -> #all,
+};
+
+/// Starts `Prim::Refine` on the trampoline (`start_prim_refine`).
+local start_prim_refine(s: EvalSession, args: [ValId], frames: [Frame]) -> FrameStepRes = if args.len != 2 {
+  #err(#typeMismatch(#refine))
+} else {
+  val = args[0] else #outOfBounds -> ValId(raw: 0);
+  pred = args[1] else #outOfBounds -> ValId(raw: 0);
+  if val_is_atom(s.store.vals, val) { #ok(s, #next(#apply(val)), frames) } else if val_is_atom(
+    s.store.vals,
+    pred,
+  ) { #ok(s, #next(#apply(pred)), frames) } else {
+    invoke_closure_with_fuel(s, pred, [val], frames.push(#refineWait(val)))
+  }
+};
+
+/// Completes `Frame::RefineWait` (`step_refine_wait`).
+local step_refine_wait(
+  s: EvalSession,
+  orig: ValId,
+  res: ValId,
+  frames: [Frame],
+) -> FrameStepRes = match val_get(s.store.vals, res) {
+  #bool(true) -> #ok(s, #next(#apply(orig)), frames),
+  #bool(false) -> {
+    (s1, inv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
+    #ok(s1, #next(#apply(inv)), frames)
+  },
+  #atom(_, _) -> #ok(s, #next(#apply(res)), frames),
+  _ -> #err(#typeMismatch(#refine)),
+};
+
+/// Advances a `Find`/`Any`/`All` stream cursor to its next element (`advance_cursor_pred`).
+local advance_cursor_pred(
+  s: EvalSession,
+  h: EvalHooks,
+  mode: CursorPredMode,
+  cursor: StreamCursor,
+  pred: ValId,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match call_next_cursor_item(s, h, cursor) {
+  #brk(s1, b) -> #brk(s1, b, frames),
+  #ok(s1, c1, has_it, _, val) -> if !has_it {
+    (s2, done) = match mode {
+      #find -> session_alloc_val(s1, #atom(s1.atoms.none, [])),
+      #any -> session_alloc_val(s1, #bool(false)),
+      #all -> session_alloc_val(s1, #bool(true)),
+    };
+    #ok(s2, #next(#apply(done)), frames)
+  } else {
+    fs1 = frames.push(#cursorPred(CursorPredState(mode:, cursor: c1, pred:, cur_val: val)));
+    match invoke_closure_with_fuel(s1, pred, [val], fs1) {
+      #err(e) -> #brk(s1, #err(e), fs1),
+      #ok(s2, fr, fs2) -> #ok(s2, fr, fs2),
+    }
+  },
+};
+
+/// Starts `Find`/`Any`/`All` (`start_cursor_pred`).
+local start_cursor_pred(
+  s: EvalSession,
+  h: EvalHooks,
+  mode: CursorPredMode,
+  args: [ValId],
+  frames: [Frame],
+) -> EvalBreakFrameRes {
+  prim = cursor_pred_prim(mode);
+  if args.len != 2 { #brk(s, #err(#typeMismatch(prim)), frames) } else {
+    fam_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    pred_val = args[1] else #outOfBounds -> ValId(raw: 0);
+    va = s.store.vals;
+    if val_is_atom(va, fam_val) || val_is_atom(va, pred_val) {
+      is_cl = match val_get(va, pred_val) { #closure(_) -> true, _ -> false };
+      match propagate_two_atoms(
+        s,
+        prim,
+        fam_val,
+        pred_val,
+        family_is_family_value(s.families, va, fam_val),
+        is_cl,
+      ) {
+        #brk(s1, b) -> #brk(s1, b, frames),
+        #ok(s1, v) -> #ok(s1, #next(#apply(v)), frames),
+      }
+    } else {
+      (st1, fa1, fid) = family_ensure_id(s.store, s.families, fam_val);
+      s1 = s with { store = st1, families = fa1 };
+      if !fid.valid { #brk(s1, #err(#typeMismatch(prim)), frames) } else {
+        match call_open_cursor(s1, h, fid.fid) {
+          #brk(s2, b) -> #brk(s2, b, frames),
+          #ok(s2, cur) -> advance_cursor_pred(s2, h, mode, cur, pred_val, frames),
+        }
+      }
+    }
+  }
+}
+
+/// Steps a `CursorPred` continuation frame (`step_cursor_pred`).
+local step_cursor_pred(
+  s: EvalSession,
+  h: EvalHooks,
+  st: CursorPredState,
+  res: ValId,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match val_get(s.store.vals, res) {
+  #bool(b) -> match (st.mode, b) {
+    (#find, true) -> #ok(s, #next(#apply(st.cur_val)), frames),
+    (#any, true) -> {
+      (s1, tv) = session_alloc_val(s, #bool(true));
+      #ok(s1, #next(#apply(tv)), frames)
+    },
+    (#all, false) -> {
+      (s1, fv) = session_alloc_val(s, #bool(false));
+      #ok(s1, #next(#apply(fv)), frames)
+    },
+    _ -> advance_cursor_pred(s, h, st.mode, st.cursor, st.pred, frames),
+  },
+  #atom(_, _) -> #ok(s, #next(#apply(res)), frames),
+  _ -> #brk(s, #err(#typeMismatch(cursor_pred_prim(st.mode))), frames),
+};
+
+/// Starts a higher-order trampoline primitive (`Refine`/`Find`/`Any`/`All`/`Group`).
+start_trampoline_prim(
+  s: EvalSession,
+  h: EvalHooks,
+  prim: Prim,
+  args: [ValId],
+  frames: [Frame],
+) -> FrameStepRes {
+  has_pend = session_in_fix_discovery(s)
+    && loop i {
+      initial .found = false;
+      while i < args.len && !found;
+      if value_contains_fix_pending(s.store.vals, args[i] else #outOfBounds -> ValId(raw: 0)) {
+        found' = true;
+      };
+    }.found;
+  if has_pend {
+    (s1, pa) = session_fix_pending_atom(s);
+    #ok(s1, #next(#apply(pa)), frames)
+  } else {
+    match prim {
+      #refine -> start_prim_refine(s, args, frames),
+      #find -> break_to_frame_result(start_cursor_pred(s, h, #find, args, frames)),
+      #any -> break_to_frame_result(start_cursor_pred(s, h, #any, args, frames)),
+      #all -> break_to_frame_result(start_cursor_pred(s, h, #all, args, frames)),
+      _ -> break_to_frame_result(start_prim_group(s, h, args, frames)),
+    }
+  }
+}
+
+/// Applies trampoline, fold, lattice-fix, parallel-fork, and generator frames.
+step_apply_trampoline_frame(
+  s: EvalSession,
+  h: EvalHooks,
+  frame: Frame,
+  val: ValId,
+  frames: [Frame],
+) -> FrameStepRes = match frame {
+  #popPureCtx(_) -> #ok(session_pop_pure_ctx(s), #next(#apply(val)), frames),
+  #refineWait(orig) -> step_refine_wait(s, orig, val, frames),
+  #cursorPred(st) -> break_to_frame_result(step_cursor_pred(s, h, st, val, frames)),
+  #groupStep(st) -> break_to_frame_result(step_group_entry(s, h, st, val, frames)),
+  #foldFlat(st) -> break_to_frame_result(step_fold_flat(s, st, val, frames)),
+  #foldNested(st) -> break_to_frame_result(step_fold_nested(s, h, st, val, frames)),
+  #latticeStep(st) -> step_lattice_step(s, st, val, frames),
+  #latticeJoin(st) -> break_to_frame_result(step_lattice_join(s, h, st, val, frames)),
+  #parFork(jm, tid, ni, res) -> apply_par_fork_frame(
+    s,
+    #parFork(jm, tid, ni, res),
+    val,
+    frames,
+    session_in_fix_discovery(s),
+  ),
+  #dagSchedule(tid, ci, b) -> apply_dag_schedule_frame(
+    s,
+    #dagSchedule(tid, ci, b),
+    val,
+    frames,
+    session_in_fix_discovery(s),
+  ),
+  other -> call_step_apply_generator_frame(s, h, other, val, frames),
+};

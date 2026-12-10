@@ -1,0 +1,465 @@
+//! Framed BLAKE3 `@hash` / `zed.pins` lockfile verification and lossless inline source pin splicing.
+//!
+//! Mirrors: crates/zed-driver/src/pin_ops.rs (`R2-03` `hash-pins`) over live `resolve.pins*`,
+//! `driver.workspace_fs`, and `driver.workspace_diags`.
+
+import diag.model.{DiagDoc, diag_error};
+
+import driver.s2_core.text.{str_find_byte_from, str_rfind_byte};
+
+import driver.workspace_diags.{pin_mismatch_to_doc, pin_parse_error_to_doc};
+
+import driver.workspace_fs.{TextSpanEdit, apply_non_overlapping_edits};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import resolve.deps.text.{str_byte, str_slice_bytes};
+
+import resolve.manifest_parse.{unescape_zed_string};
+
+import resolve.pins.{pin_file_index, pin_file_new, pin_file_parse, pin_index_contains};
+
+import resolve.pins_hash.{PackageByteEntry, hash_package_byte_entries};
+
+import resolve.pins_model.{PinEntry, PinFile, PinMismatch, parse_strict_lowercase_hex};
+
+import span.types.{BytePos, FileId, Span, span_new, span_synthetic};
+
+import zir.arr.{get_str};
+
+/// Summary produced by workspace pinning (`zed_driver::PinReport`).
+struct PinReport {
+  pins_path: Utf8String,
+  entries: [PinEntry],
+  updated_files: [Utf8String],
+  pins_file_changed: bool,
+  mismatches: [PinMismatch],
+}
+
+/// Extracted import pin site inside one unit for lossless splicing and verification.
+struct UnitImportPinSite { dotted: Utf8String, span: Span, pin_literal: Utf8String | #none }
+
+/// Summary of one loaded unit needed by pin verification and inline rewriting.
+struct UnitPinMeta {
+  dotted: Utf8String,
+  file_id: FileId,
+  source: Utf8String,
+  imports: [UnitImportPinSite],
+  export_address: Digest,
+  is_prelude: bool,
+}
+
+/// Computes the canonical framed BLAKE3-256 byte-tree digest of a dependency package's entries.
+compute_package_bytes_digest(entries: [PackageByteEntry]) -> Digest = hash_package_byte_entries(entries);
+
+/// Locates the quoted `"..."` byte range `(abs_start, abs_end)` inside an import's `@hash("...")` clause.
+find_hash_literal_span(import_slice: Utf8String, base_offset: int) -> #none | #some((int, int)) {
+  at_pos = str_rfind_byte(import_slice, 64);
+  if at_pos < 0 { #none } else {
+    q1 = str_find_byte_from(import_slice, at_pos, 34);
+    if q1 < 0 { #none } else {
+      q2 = str_find_byte_from(import_slice, q1 + 1, 34);
+      if q2 < 0 { #none } else { #some((base_offset + q1, base_offset + q2 + 1)) }
+    }
+  }
+}
+
+/// Losslessly splices inline `@hash("<64-hex>")` annotations onto unpinned imports (or re-pins stale ones
+/// when `repin == true`) in `O(n log n)`, preserving all bytes outside edited import spans.
+splice_inline_hash_pins(
+  source: Utf8String,
+  imports: [UnitImportPinSite],
+  target_hashes: Map(Utf8String, Digest),
+  repin: bool,
+) -> (Utf8String, int) {
+  edits = loop i {
+    initial .out: [TextSpanEdit] = [];
+    while i < imports.len;
+    out' = match imports[i] {
+      #outOfBounds -> out,
+      spec -> match target_hashes.get(spec.dotted) {
+        #notFound -> out,
+        digest -> {
+          s = spec.span.start.raw;
+          e = spec.span.end.raw;
+          if s < 0 || e < s || e > source.byte_len { out } else {
+            slice = str_slice_bytes(source, s, e);
+            hex = digest.to_hex;
+            match spec.pin_literal {
+              #none -> {
+                semi_rel = str_rfind_byte(slice, 59);
+                if semi_rel >= 0 {
+                  pos = s + semi_rel;
+                  out.push(TextSpanEdit(start: pos, end: pos, replacement: " @hash(\"" ++ hex ++ "\")"))
+                } else { out }
+              },
+              raw_lit -> if !repin { out } else {
+                same = match unescape_zed_string(raw_lit) {
+                  #strErr(_) -> false,
+                  #strOk(un) -> match parse_strict_lowercase_hex(un) {
+                    #hexErr -> false,
+                    #hexOk(cur_d) -> digest_eq(cur_d, digest),
+                  },
+                };
+                if same { out } else {
+                  match find_hash_literal_span(slice, s) {
+                    #none -> out,
+                    #some(pair) -> {
+                      (ls, le) = pair;
+                      out.push(TextSpanEdit(start: ls, end: le, replacement: "\"" ++ hex ++ "\""))
+                    },
+                  }
+                }
+              },
+            }
+          }
+        },
+      },
+    };
+  }.out;
+  (apply_non_overlapping_edits(source, edits), edits.len)
+}
+
+/// Returns `true` iff [unit_key] equals or sits beneath any tampered dependency package in [tampered_deps].
+is_under_tampered_dep(unit_key: Utf8String, tampered_deps: Set(Utf8String)) -> bool {
+  if tampered_deps.len == 0 { false } else if tampered_deps.contains(unit_key) { true } else {
+    loop i {
+      initial .hit = false;
+      while i < unit_key.byte_len && !hit;
+      if str_byte(unit_key, i) == 46 {
+        pref = str_slice_bytes(unit_key, 0, i);
+        if tampered_deps.contains(pref) {
+          hit' = true;
+        };
+      };
+    }.hit
+  }
+}
+
+/// Pass 1 of lockfile verification: checks `#pinBytes` dependency byte-tree entries first.
+local verify_pin_bytes_pass(entries: [PinEntry], dep_byte_hashes: Map(Utf8String, Digest)) -> (
+  Set(Utf8String),
+  [PinMismatch],
+) {
+  st = loop i {
+    initial .tamp: Set(Utf8String) = Set();
+    initial .mms: [PinMismatch] = [];
+    while i < entries.len;
+    (nt, nm) = match entries[i] {
+      #outOfBounds -> (tamp, mms),
+      e -> match e.kind {
+        #pinBytes -> match dep_byte_hashes.get(e.key) {
+          #notFound -> (tamp, mms),
+          actual -> if digest_eq(actual, e.digest) { (tamp, mms) } else {
+            mm = PinMismatch(
+              kind: #pinBytes,
+              key: e.key,
+              has_expected: true,
+              expected: e.digest,
+              actual:,
+              span: e.span,
+              source: #pinSourceFile,
+            );
+            (tamp.insert(e.key), mms.push(mm))
+          },
+        },
+        _ -> (tamp, mms),
+      },
+    };
+    tamp' = nt;
+    mms' = nm;
+  };
+  (st.tamp, st.mms)
+}
+
+/// Verifies lockfile [pf] entries (bytes pass first, then unit and prelude passes).
+verify_pin_file_entries(
+  pf: PinFile,
+  hash_by_unit: Map(Utf8String, Digest),
+  prelude_unit: #none | #some((Utf8String, Digest)),
+  dep_byte_hashes: Map(Utf8String, Digest),
+) -> (Set(Utf8String), [PinMismatch]) {
+  (tamp, mms1) = verify_pin_bytes_pass(pf.entries, dep_byte_hashes);
+  mms2 = loop i {
+    initial .mms = mms1;
+    while i < pf.entries.len;
+    mms' = match pf.entries[i] {
+      #outOfBounds -> mms,
+      e -> match e.kind {
+        #pinUnit -> if is_under_tampered_dep(e.key, tamp) { mms } else {
+          match hash_by_unit.get(e.key) {
+            #notFound -> mms,
+            actual -> if digest_eq(actual, e.digest) { mms } else {
+              mms.push(
+                PinMismatch(
+                  kind: #pinUnit,
+                  key: e.key,
+                  has_expected: true,
+                  expected: e.digest,
+                  actual:,
+                  span: e.span,
+                  source: #pinSourceFile,
+                ),
+              )
+            },
+          }
+        },
+        #pinPrelude -> match prelude_unit {
+          #none -> mms,
+          #some(pp) -> {
+            (pkey, actual) = pp;
+            if pkey == e.key && !digest_eq(actual, e.digest) {
+              mms.push(
+                PinMismatch(
+                  kind: #pinPrelude,
+                  key: e.key,
+                  has_expected: true,
+                  expected: e.digest,
+                  actual:,
+                  span: e.span,
+                  source: #pinSourceFile,
+                ),
+              )
+            } else { mms }
+          },
+        },
+        _ -> mms,
+      },
+    };
+  }.mms;
+  (tamp, mms2)
+}
+
+/// Checks missing strict lockfile entries across dependencies, prelude, and units.
+check_missing_strict_entries(
+  pf: PinFile,
+  hash_by_unit: Map(Utf8String, Digest),
+  prelude_unit: #none | #some((Utf8String, Digest)),
+  dep_byte_hashes: Map(Utf8String, Digest),
+) -> [PinMismatch] {
+  idx = pin_file_index(pf);
+  dks = dep_byte_hashes.keys();
+  m1 = loop i {
+    initial .out: [PinMismatch] = [];
+    while i < dks.len;
+    dk = get_str(dks, i, "");
+    out' = match dep_byte_hashes.get(dk) {
+      #notFound -> out,
+      actual -> if pin_index_contains(idx, #pinBytes, dk) { out } else {
+        out.push(
+          PinMismatch(
+            kind: #pinBytes,
+            key: dk,
+            has_expected: false,
+            expected: digest_zero(),
+            actual:,
+            span: span_synthetic(),
+            source: #pinSourceFile,
+          ),
+        )
+      },
+    };
+  }.out;
+  m2: [PinMismatch] = match prelude_unit {
+    #none -> m1,
+    #some(pp) -> {
+      (pkey, actual) = pp;
+      if pin_index_contains(idx, #pinPrelude, pkey) { m1 } else {
+        m1.push(
+          PinMismatch(
+            kind: #pinPrelude,
+            key: pkey,
+            has_expected: false,
+            expected: digest_zero(),
+            actual:,
+            span: span_synthetic(),
+            source: #pinSourceFile,
+          ),
+        )
+      }
+    },
+  };
+  uks = hash_by_unit.keys();
+  p_name = match prelude_unit {
+    #none -> "",
+    #some(pp) -> {
+      (pn, _) = pp;
+      pn
+    },
+  };
+  loop i {
+    initial .out = m2;
+    while i < uks.len;
+    uk = get_str(uks, i, "");
+    out' = if uk == p_name || pin_index_contains(idx, #pinUnit, uk) { out } else {
+      match hash_by_unit.get(uk) {
+        #notFound -> out,
+        actual -> out.push(
+          PinMismatch(
+            kind: #pinUnit,
+            key: uk,
+            has_expected: false,
+            expected: digest_zero(),
+            actual:,
+            span: span_synthetic(),
+            source: #pinSourceFile,
+          ),
+        ),
+      }
+    };
+  }.out
+}
+
+/// Verifies inline `@hash("...")` annotations on [u], returning `(mismatches, diags)`.
+verify_unit_inline_pins(
+  u: UnitPinMeta,
+  hash_by_unit: Map(Utf8String, Digest),
+  tampered_deps: Set(Utf8String),
+  strict_verify_pins: bool,
+) -> ([PinMismatch], [DiagDoc]) {
+  st = loop i {
+    initial .mms: [PinMismatch] = [];
+    initial .ds: [DiagDoc] = [];
+    while i < u.imports.len;
+    (nm, nd) = match u.imports[i] {
+      #outOfBounds -> (mms, ds),
+      spec -> if is_under_tampered_dep(spec.dotted, tampered_deps) { (mms, ds) } else {
+        match hash_by_unit.get(spec.dotted) {
+          #notFound -> (mms, ds),
+          actual -> match spec.pin_literal {
+            #none -> if strict_verify_pins {
+              mm = PinMismatch(
+                kind: #pinUnit,
+                key: spec.dotted,
+                has_expected: false,
+                expected: digest_zero(),
+                actual:,
+                span: spec.span,
+                source: #pinSourceInline,
+              );
+              (mms.push(mm), ds)
+            } else { (mms, ds) },
+            raw -> {
+              s = spec.span.start.raw;
+              e = spec.span.end.raw;
+              lit_sp = if s >= 0 && e >= s && e <= u.source.byte_len {
+                match find_hash_literal_span(str_slice_bytes(u.source, s, e), s) {
+                  #none -> spec.span,
+                  #some(pair) -> {
+                    (ls, le) = pair;
+                    span_new(u.file_id, BytePos(raw: ls), BytePos(raw: le))
+                  },
+                }
+              } else { spec.span };
+              parsed = match unescape_zed_string(raw) {
+                #strErr(_) -> #hexErr,
+                #strOk(un) -> parse_strict_lowercase_hex(un),
+              };
+              match parsed {
+                #hexErr -> {
+                  msg = "malformed `@hash` digest "
+                    ++ raw
+                    ++ " on `import "
+                    ++ spec.dotted
+                    ++ "` (expected 64 lowercase hex digits)";
+                  (mms, ds.push(diag_error("E_PIN_DIGEST", lit_sp, msg)))
+                },
+                #hexOk(expected) -> if digest_eq(expected, actual) { (mms, ds) } else {
+                  mm = PinMismatch(
+                    kind: #pinUnit,
+                    key: spec.dotted,
+                    has_expected: true,
+                    expected:,
+                    actual:,
+                    span: lit_sp,
+                    source: #pinSourceInline,
+                  );
+                  (mms.push(mm), ds)
+                },
+              }
+            },
+          },
+        }
+      },
+    };
+    mms' = nm;
+    ds' = nd;
+  };
+  (st.mms, st.ds)
+}
+
+/// Verifies lockfile, dependency byte pins, and inline `@hash` pins across [units].
+verify_workspace_pins_pure(
+  pins_text: #none | #some(Utf8String),
+  pins_file_id: FileId,
+  units: [UnitPinMeta],
+  dep_byte_hashes: Map(Utf8String, Digest),
+  strict_verify_pins: bool,
+) -> ([PinMismatch], [DiagDoc]) {
+  idx_st = loop i {
+    initial .hbu: Map(Utf8String, Digest) = Map();
+    initial .prel: #none | #some((Utf8String, Digest)) = #none;
+    while i < units.len;
+    (nh, np) = match units[i] {
+      #outOfBounds -> (hbu, prel),
+      u -> (
+        hbu.set(u.dotted, u.export_address),
+        if u.is_prelude then #some((u.dotted, u.export_address)) else prel,
+      ),
+    };
+    hbu' = nh;
+    prel' = np;
+  };
+  empty_mm: [PinMismatch] = [];
+  empty_ds: [DiagDoc] = [];
+  empty_set: Set(Utf8String) = Set();
+  lock_st = match pins_text {
+    #none -> {
+      missing: [PinMismatch] = if strict_verify_pins {
+        check_missing_strict_entries(pin_file_new(), idx_st.hbu, idx_st.prel, dep_byte_hashes)
+      } else { empty_mm };
+      (empty_set, missing, empty_ds, #none)
+    },
+    #some(txt) -> match pin_file_parse(pins_file_id, txt) {
+      #pinsErr(errs) -> {
+        eds = loop i {
+          initial .out: [DiagDoc] = [];
+          while i < errs.len;
+          out' = match errs[i] { #outOfBounds -> out, e -> out.push(pin_parse_error_to_doc(e)) };
+        }.out;
+        (empty_set, empty_mm, eds, #none)
+      },
+      #pinsOk(pf) -> {
+        (tamp, lmms) = verify_pin_file_entries(pf, idx_st.hbu, idx_st.prel, dep_byte_hashes);
+        (tamp, lmms, empty_ds, #some(pf))
+      },
+    },
+  };
+  (tampered, mms0, ds0, pf_opt) = lock_st;
+  inl = loop i {
+    initial .mms: [PinMismatch] = mms0;
+    initial .ds: [DiagDoc] = ds0;
+    while i < units.len;
+    (nm, nd) = match units[i] {
+      #outOfBounds -> (mms, ds),
+      u -> {
+        (um, ud) = verify_unit_inline_pins(u, idx_st.hbu, tampered, strict_verify_pins);
+        (mms.concat(um), ds.concat(ud))
+      },
+    };
+    mms' = nm;
+    ds' = nd;
+  };
+  mms_all: [PinMismatch] = match pf_opt {
+    #none -> inl.mms,
+    #some(pf) -> if strict_verify_pins {
+      inl.mms.concat(check_missing_strict_entries(pf, idx_st.hbu, idx_st.prel, dep_byte_hashes))
+    } else { inl.mms },
+  };
+  ds_all = loop i {
+    initial .out: [DiagDoc] = inl.ds;
+    while i < mms_all.len;
+    out' = match mms_all[i] { #outOfBounds -> out, mm -> out.push(pin_mismatch_to_doc(mm)) };
+  }.out;
+  (mms_all, ds_all)
+}

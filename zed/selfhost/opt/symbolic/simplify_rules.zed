@@ -1,0 +1,277 @@
+//! Float `StrictIeee`/`Reals` rewrite rules and failure-safe Boolean identity rules.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/simplify_rules.rs (`§9.1` Rule 3, `§9.2`) in pure
+//! `SyntaxMode::DotAssign` Zed alongside constant folding in `simplify_fold`.
+//!
+//! Invariants: under `StrictIeee`, only rules that keep every IEEE-754 result bit-identical fire, and they
+//! report `Exact`; real-number float rules fire only under `Reals` and report `FloatRealLaws`; a Boolean rule
+//! that drops an operand fires only when that operand cannot fail. Complexity: $O(1)$ interns per rule
+//! application.
+
+import opt.symbolic.arena.{SymArena, sym_arena_get, sym_not, sym_one_of, sym_zero_of};
+
+import opt.symbolic.arena_node.{
+  SymNode,
+  sn_add,
+  sn_and,
+  sn_div,
+  sn_mul,
+  sn_neg,
+  sn_not,
+  sn_or,
+  sn_pow,
+  sn_sub,
+  sn_xor,
+};
+
+import opt.symbolic.arena_ops.{nonzero_under};
+
+import opt.symbolic.arena_pred.{bool_const, is_bool_false, is_bool_true, is_one_const, is_zero_const};
+
+import opt.symbolic.assumptions.{BinderAssumptions};
+
+import opt.symbolic.simplify_fold.{fold_assoc_add, fold_assoc_mul};
+
+import opt.symbolic.types.{
+  carrier_bool,
+  laws_reals,
+  laws_strict_ieee,
+  rule_algebraic_identity,
+  rule_bool_double_neg,
+  rule_bool_identity,
+  rule_float_real_law,
+  rule_none,
+  sem_exact,
+  sem_float_real_laws,
+};
+
+/// Returns `true` iff [k] is statically proved failure-free according to [may_fail].
+///
+/// ## Params
+/// - [may_fail]: map storing `1` for nodes that may yield a failure atom.
+/// - [k]: `SymId` to query.
+///
+/// ## Returns
+/// `true` when `may_fail[k] == 0`.
+local is_pure(may_fail: Map(int, int), k: int) -> bool = (may_fail.get(k) else #notFound -> 0) == 0;
+
+/// Attempts strictly IEEE-754-preserving float identities (`--x -> x`, `1*x -> x`, `x*1 -> x`, `x/1 -> x`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [node]: float `SymNode`.
+///
+/// ## Returns
+/// Tuple `(rewritten_id, fired)`.
+local rewrite_float_strict_ieee(arena: SymArena, node: SymNode) -> (int, bool) {
+  t = node.tag;
+  if t == sn_neg() {
+    match sym_arena_get(arena, node.lhs) {
+      #none -> (0, false),
+      inner -> if inner.tag == sn_neg() then (inner.lhs, true) else (0, false),
+    }
+  } else if t == sn_mul() && is_one_const(arena, node.lhs) { (node.rhs, true) } else if (t == sn_mul()
+    || t == sn_div())
+    && is_one_const(arena, node.rhs) { (node.lhs, true) } else { (0, false) }
+}
+
+/// Attempts opt-in real-algebra float rewrites (`AlgebraLaws::Reals`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [node]: float `SymNode`.
+/// - [carrier]: float carrier tag (`F64` or `F32`).
+/// - [assumptions]: binder `BinderAssumptions`.
+/// - [may_fail]: failure-risk memo map.
+///
+/// ## Returns
+/// Tuple `(updated_arena, rewritten_id, fired)`.
+local rewrite_float_reals(
+  arena: SymArena,
+  node: SymNode,
+  carrier: int,
+  assumptions: BinderAssumptions,
+  may_fail: Map(int, int),
+) -> (SymArena, int, bool) {
+  t = node.tag;
+  a = node.lhs;
+  b = node.rhs;
+  if t == sn_add() {
+    if is_zero_const(arena, a) { (arena, b, true) } else if is_zero_const(arena, b) {
+      (arena, a, true)
+    } else { fold_assoc_add(arena, a, b) }
+  } else if t == sn_sub() {
+    if is_zero_const(arena, b) { (arena, a, true) } else if a == b && is_pure(may_fail, a) {
+      (a1, z) = sym_zero_of(arena, carrier);
+      (a1, z, true)
+    } else { (arena, 0, false) }
+  } else if t == sn_mul() {
+    if is_zero_const(arena, a) && is_pure(may_fail, b) || is_zero_const(arena, b) && is_pure(may_fail, a) {
+      (a1, z) = sym_zero_of(arena, carrier);
+      (a1, z, true)
+    } else { fold_assoc_mul(arena, a, b) }
+  } else if t == sn_div() && is_pure(may_fail, b) && nonzero_under(arena, b, assumptions, laws_reals()) {
+    if a == b {
+      (a1, one) = sym_one_of(arena, carrier);
+      (a1, one, true)
+    } else {
+      match sym_arena_get(arena, a) {
+        #none -> (arena, 0, false),
+        na -> if na.tag == sn_mul() && na.rhs == b { (arena, na.lhs, true) } else if na.tag == sn_mul()
+          && na.lhs == b { (arena, na.rhs, true) } else { (arena, 0, false) },
+      }
+    }
+  } else if t == sn_pow() {
+    if is_zero_const(arena, b) && is_pure(may_fail, a) {
+      (a1, one) = sym_one_of(arena, carrier);
+      (a1, one, true)
+    } else if is_one_const(arena, b) { (arena, a, true) } else { (arena, 0, false) }
+  } else { (arena, 0, false) }
+}
+
+/// Rewrites a floating-point node under [laws] (`StrictIeee` vs `Reals`).
+///
+/// Mirrors Rust `simplify_rules::rewrite_float_node`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: current `SymId`.
+/// - [node]: current `SymNode`.
+/// - [carrier]: float carrier tag (`F64` or `F32`).
+/// - [assumptions]: binder `BinderAssumptions`.
+/// - [laws]: `AlgebraLaws` tag.
+/// - [may_fail]: failure-risk memo map.
+///
+/// ## Returns
+/// Tuple `(updated_arena, out_id, rule_tag, sem_change)`.
+rewrite_float_node(
+  arena: SymArena,
+  id: int,
+  node: SymNode,
+  carrier: int,
+  assumptions: BinderAssumptions,
+  laws: int,
+  may_fail: Map(int, int),
+) -> (SymArena, int, int, int) {
+  (strict_id, strict_ok) = rewrite_float_strict_ieee(arena, node);
+  if strict_ok { (arena, strict_id, rule_algebraic_identity(), sem_exact()) } else if laws
+    == laws_strict_ieee() { (arena, id, rule_none(), sem_exact()) } else {
+    (a1, real_id, real_ok) = rewrite_float_reals(arena, node, carrier, assumptions, may_fail);
+    if real_ok { (a1, real_id, rule_float_real_law(), sem_float_real_laws()) } else {
+      (a1, id, rule_none(), sem_exact())
+    }
+  }
+}
+
+/// Checks whether [id] equals Boolean constant [val] in [carrier].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag.
+/// - [id]: `SymId`.
+/// - [val]: expected truth value.
+///
+/// ## Returns
+/// `true` iff [id] matches [val].
+local is_bool_val(arena: SymArena, carrier: int, id: int, val: bool) -> bool {
+  if val then is_bool_true(arena, carrier, id) else is_bool_false(arena, carrier, id)
+}
+
+/// Applies failure-safe Boolean / bitwise `And`/`Or` identities.
+///
+/// Preserves short-circuit semantics on `Bool` (`false && risky -> false`, `true || risky -> true`) while
+/// requiring purity on strict bit-word `Int` operands and right-hand absorbers.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag (`Bool` or `Int`).
+/// - [may_fail]: failure-risk memo map.
+/// - [a]: left operand `SymId`.
+/// - [b]: right operand `SymId`.
+/// - [is_or]: `true` for `Or`, `false` for `And`.
+///
+/// ## Returns
+/// Tuple `(updated_arena, rewritten_id, fired)`.
+local rewrite_bool_and_or(
+  arena: SymArena,
+  carrier: int,
+  may_fail: Map(int, int),
+  a: int,
+  b: int,
+  is_or: bool,
+) -> (SymArena, int, bool) {
+  id_val = !is_or;
+  abs_val = is_or;
+  if is_bool_val(arena, carrier, a, id_val) { (arena, b, true) } else if is_bool_val(
+    arena,
+    carrier,
+    a,
+    abs_val,
+  )
+    && (carrier == carrier_bool() || is_pure(may_fail, b)) {
+    (a1, c) = bool_const(arena, carrier, abs_val);
+    (a1, c, true)
+  } else if is_bool_val(arena, carrier, b, id_val) { (arena, a, true) } else if is_bool_val(
+    arena,
+    carrier,
+    b,
+    abs_val,
+  )
+    && is_pure(may_fail, a) {
+    (a1, c) = bool_const(arena, carrier, abs_val);
+    (a1, c, true)
+  } else if a == b && is_pure(may_fail, a) { (arena, a, true) } else { (arena, 0, false) }
+}
+
+/// Rewrites Boolean/bitwise nodes (`Not`, `And`, `Or`, `Xor`) under failure-safety rules.
+///
+/// Mirrors Rust `simplify_rules::rewrite_bool_node`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: current `SymId`.
+/// - [node]: current `SymNode`.
+/// - [carrier]: scalar carrier tag.
+/// - [may_fail]: failure-risk memo map.
+///
+/// ## Returns
+/// Tuple `(updated_arena, out_id, rule_tag, sem_change)`.
+rewrite_bool_node(arena: SymArena, id: int, node: SymNode, carrier: int, may_fail: Map(int, int)) -> (
+  SymArena,
+  int,
+  int,
+  int,
+) {
+  t = node.tag;
+  a = node.lhs;
+  b = node.rhs;
+  if t == sn_not() {
+    match sym_arena_get(arena, a) {
+      #none -> (arena, id, rule_none(), sem_exact()),
+      na -> if na.tag == sn_not() { (arena, na.lhs, rule_bool_double_neg(), sem_exact()) } else {
+        (arena, id, rule_none(), sem_exact())
+      },
+    }
+  } else if t == sn_and() {
+    (a1, out, ok) = rewrite_bool_and_or(arena, carrier, may_fail, a, b, false);
+    if ok then (a1, out, rule_bool_identity(), sem_exact()) else (a1, id, rule_none(), sem_exact())
+  } else if t == sn_or() {
+    (a1, out, ok) = rewrite_bool_and_or(arena, carrier, may_fail, a, b, true);
+    if ok then (a1, out, rule_bool_identity(), sem_exact()) else (a1, id, rule_none(), sem_exact())
+  } else if t == sn_xor() {
+    if is_bool_false(arena, carrier, a) {
+      (arena, b, rule_bool_identity(), sem_exact())
+    } else if is_bool_false(arena, carrier, b) {
+      (arena, a, rule_bool_identity(), sem_exact())
+    } else if is_bool_true(arena, carrier, a) {
+      (a1, nb) = sym_not(arena, b);
+      (a1, nb, rule_bool_identity(), sem_exact())
+    } else if is_bool_true(arena, carrier, b) {
+      (a1, na) = sym_not(arena, a);
+      (a1, na, rule_bool_identity(), sem_exact())
+    } else if a == b && is_pure(may_fail, a) {
+      (a1, z) = bool_const(arena, carrier, false);
+      (a1, z, rule_bool_identity(), sem_exact())
+    } else { (arena, id, rule_none(), sem_exact()) }
+  } else { (arena, id, rule_none(), sem_exact()) }
+}

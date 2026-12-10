@@ -1,0 +1,395 @@
+//! Pattern-match `Gamma` decision-chain analysis and RC-preserving switch planning over ZIR.
+//!
+//! Mirrors: crates/zed-codegen/src/match_plan.rs
+
+import codegen.match_plan.pred.{analyze_switch_pred};
+
+import codegen.match_plan.range.{
+  ScrutineeSource,
+  SwitchAnalysisCtx,
+  SwitchKind,
+  is_cryptosafe_switch_scope,
+  max_switch_expanded_keys,
+  scrutinee_source_eq,
+};
+
+import codegen.proof_opts.{module_opt_node};
+
+import zir.arr.{contains_int};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_model.{
+  ModuleRcPlan,
+  RcOp,
+  RegionRcPlan,
+  rc_plan_moved_outer_values,
+  rc_plan_node,
+  rc_plan_region,
+  rc_plan_region_refills,
+};
+
+/// Maximum accumulated outer RC ops allowed while peeling a switch chain (`64`).
+local max_accum_rc_ops() -> int = 64;
+
+/// One flattened arm in a recognized [SwitchPlan].
+struct SwitchArm { keys: [int], then_rid: RegionId, prefix_rc: [RcOp], suffix_rc: [RcOp] }
+
+/// Complete RC-preserving multi-way switch plan peeled from a nested 2-way `Gamma` chain.
+struct SwitchPlan {
+  scrut: ScrutineeSource,
+  kind: SwitchKind,
+  arms: [SwitchArm],
+  default_rid: RegionId,
+  default_prefix_rc: [RcOp],
+  default_suffix_rc: [RcOp],
+}
+
+/// One peeled `else`-region step.
+local struct PeeledElse {
+  keys: [int],
+  then_rid: RegionId,
+  next_else: RegionId,
+  pre_rc: [RcOp],
+  suf_rc: [RcOp],
+}
+
+/// Returns `true` iff [rid] carries restitution ops or shell refills.
+local region_has_restitute(rc: ModuleRcPlan, rid: RegionId) -> bool {
+  if rc_plan_region_refills(rc, rid).len > 0 { true } else {
+    match rc_plan_region(rc, rid) {
+      #none -> false,
+      #some(rp) -> {
+        def_op: RcOp = #dup(0);
+        loop i {
+          initial .hit = false;
+          while i < rp.entry_ops.len && !hit;
+          op = rp.entry_ops[i] else #outOfBounds -> def_op;
+          is_r = match op { #restitute(_, _, _) -> true, _ -> false };
+          if is_r {
+            hit' = true;
+          };
+        }.hit
+      },
+    }
+  }
+}
+
+/// Checks whether [scrut] has an SSA representation compatible with [kind].
+local scrut_compatible_for_switch(ctx: SwitchAnalysisCtx, scrut: ScrutineeSource, kind: SwitchKind) -> bool {
+  match scrut {
+    #value(vid) -> {
+      v = ctx.val_map[vid] else #outOfBounds -> #unit;
+      match kind {
+        #intSwitch -> match v { #i64Val(_) -> true, #wordVal(_, _) -> true, _ -> false },
+        #atomSwitch -> match v { #atomVal(_) -> true, #wordVal(_, _) -> true, _ -> false },
+      }
+    },
+    #recordField(base, _) -> base >= 0 && base < ctx.val_map.len,
+    #tupleElem(base, _) -> base >= 0 && base < ctx.val_map.len,
+  }
+}
+
+/// Attempts to recognize a right-nested 2-way `Gamma` chain testing one scrutinee.
+collect_switch_chain(
+  ctx: SwitchAnalysisCtx,
+  sel0: ValueId,
+  else0: RegionId,
+  then0: RegionId,
+  out_len: int,
+) -> #none | #some(SwitchPlan) {
+  def_v = ValueDef(region: else0, origin: #regionParam(0, 0), name: #none);
+  root_rid = (ctx.zir.values[sel0] else #outOfBounds -> def_v).region;
+  if region_has_restitute(ctx.rc, else0) || region_has_restitute(ctx.rc, then0) { #none } else {
+    match analyze_switch_pred(ctx, root_rid, sel0, true) {
+      #none -> #none,
+      #some(first) -> if !scrut_compatible_for_switch(ctx, first.scrut, first.kind) { #none } else {
+        arm0 = SwitchArm(keys: first.keys, then_rid: then0, prefix_rc: [], suffix_rc: []);
+        st = loop {
+          initial .arms: [SwitchArm] = [arm0];
+          initial .pre: [RcOp] = [];
+          initial .suf: [RcOp] = [];
+          initial .cur_else = else0;
+          initial total_keys = first.keys.len;
+          initial keep = true;
+          while keep;
+          match try_peel_else_region(ctx, cur_else, first.scrut, first.kind, out_len) {
+            #none -> {
+              keep' = false;
+            },
+            #some(step) -> {
+              rc_total = pre.len + step.pre_rc.len + suf.len + step.suf_rc.len;
+              if rc_total > max_accum_rc_ops() || total_keys + step.keys.len > max_switch_expanded_keys() {
+                keep' = false;
+              } else {
+                next_pre = pre.concat(step.pre_rc);
+                next_suf = step.suf_rc.concat(suf);
+                new_arm = SwitchArm(
+                  keys: step.keys,
+                  then_rid: step.then_rid,
+                  prefix_rc: next_pre,
+                  suffix_rc: next_suf,
+                );
+                arms' = arms.push(new_arm);
+                pre' = next_pre;
+                suf' = next_suf;
+                cur_else' = step.next_else;
+                total_keys' = total_keys + step.keys.len;
+              };
+            },
+          };
+        };
+        if st.arms.len < 2 || is_cryptosafe_switch_scope(ctx.zir, root_rid) { #none } else {
+          #some(
+            SwitchPlan(
+              scrut: first.scrut,
+              kind: first.kind,
+              arms: st.arms,
+              default_rid: st.cur_else,
+              default_prefix_rc: st.pre,
+              default_suffix_rc: st.suf,
+            ),
+          )
+        }
+      },
+    }
+  }
+}
+
+/// Validates structural eligibility of a nested 2-way `Gamma` inside a peeled `else` region.
+local check_else_gamma_shape(
+  ctx: SwitchAnalysisCtx,
+  rid: RegionId,
+  reg: Region,
+  gamma_nid: NodeId,
+  brs: [RegionId],
+  g_in: [ValueId],
+  g_out: [ValueId],
+  out_len: int,
+) -> bool {
+  gopt = module_opt_node(ctx.opt, gamma_nid);
+  no_static = match gopt.static_gamma_branch { #none -> true, #some(_) -> false };
+  reg.params.len == 0
+    && reg.results.len == out_len
+    && !gopt.is_dead
+    && no_static
+    && brs.len == 2
+    && !region_has_restitute(ctx.rc, brs[0] else #outOfBounds -> -1)
+    && !region_has_restitute(ctx.rc, brs[1] else #outOfBounds -> -1)
+    && g_in.len == 1
+    && ints_eq(g_out, reg.results)
+    && rc_plan_moved_outer_values(ctx.rc, gamma_nid).len == 0
+    && rc_plan_region_refills(ctx.rc, rid).len == 0
+}
+
+/// Peels one nested `else` region containing strictly predicate nodes plus a 2-way `Gamma`.
+local try_peel_else_region(
+  ctx: SwitchAnalysisCtx,
+  rid: RegionId,
+  want_scrut: ScrutineeSource,
+  want_kind: SwitchKind,
+  out_len: int,
+) -> #none | #some(PeeledElse) {
+  zir = ctx.zir;
+  if rid < 0 || rid >= zir.regions.len { #none } else {
+    match rc_plan_region(ctx.rc, rid) {
+      #none -> #none,
+      #some(rplan) -> if rplan.node_order.len == 0 { #none } else {
+        def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+        reg = zir.regions[rid] else #outOfBounds -> def_reg;
+        last_idx = rplan.node_order.len - 1;
+        gamma_nid = rplan.node_order[last_idx] else #outOfBounds -> -1;
+        pred_slice = rplan.node_order.slice(0, last_idx);
+        def_nd = Node(
+          region: 0,
+          kind: #returnNode,
+          inputs: IdSpan(start: 0, len: 0),
+          outputs: IdSpan(start: 0, len: 0),
+        );
+        match (zir.nodes[gamma_nid] else #outOfBounds -> def_nd).kind {
+          #gamma(branches) -> {
+            brs: [RegionId] = match zir_region_pool_slice(zir, branches) { #none -> [], #some(xs) -> xs };
+            g_in: [ValueId] = match zir_node_inputs(zir, gamma_nid) { #none -> [], #some(xs) -> xs };
+            g_out: [ValueId] = match zir_node_outputs(zir, gamma_nid) { #none -> [], #some(xs) -> xs };
+            if !check_else_gamma_shape(ctx, rid, reg, gamma_nid, brs, g_in, g_out, out_len) { #none } else {
+              match analyze_switch_pred(ctx, rid, g_in[0] else #outOfBounds -> -1, false) {
+                #none -> #none,
+                #some(pm) -> {
+                  all_in_pm = pred_slice.len == pm.pred_node_count
+                    && loop i {
+                      initial .ok = true;
+                      while i < pred_slice.len && ok;
+                      if !pm.pred_nodes.contains(pred_slice[i] else #outOfBounds -> -1) {
+                        ok' = false;
+                      };
+                    }.ok;
+                  if !scrutinee_source_eq(pm.scrut, want_scrut)
+                    || pm.kind != want_kind
+                    || !all_in_pm
+                    || !pred_vals_confined(ctx, rid, pred_slice, gamma_nid) { #none } else {
+                    match collect_else_rc(ctx, rid, rplan, pred_slice, gamma_nid, g_out) {
+                      #none -> #none,
+                      #some(rc_pair) -> {
+                        (pre_rc, suf_rc) = rc_pair;
+                        #some(
+                          PeeledElse(
+                            keys: pm.keys,
+                            then_rid: brs[1] else #outOfBounds -> -1,
+                            next_else: brs[0] else #outOfBounds -> -1,
+                            pre_rc:,
+                            suf_rc:,
+                          ),
+                        )
+                      },
+                    }
+                  }
+                },
+              }
+            }
+          },
+          _ -> #none,
+        }
+      },
+    }
+  }
+}
+
+/// Checks elementwise equality of two integer slices.
+local ints_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      if (a[i] else #outOfBounds -> 0) != (b[i] else #outOfBounds -> 1) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Verifies every output of [pred_slice] is used solely within [pred_slice] and [gamma_nid].
+local pred_vals_confined(
+  ctx: SwitchAnalysisCtx,
+  rid: RegionId,
+  pred_slice: [NodeId],
+  gamma_nid: NodeId,
+) -> bool {
+  zir = ctx.zir;
+  def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+  all_nids = pred_slice.push(gamma_nid);
+  loc_uses = loop i {
+    initial .m: int ->? int = Map();
+    while i < all_nids.len;
+    nid = all_nids[i] else #outOfBounds -> -1;
+    ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+    m' = loop j {
+      initial .cur = m;
+      while j < ins.len;
+      inp = ins[j] else #outOfBounds -> -1;
+      if (zir.values[inp] else #outOfBounds -> def_v).region == rid {
+        cur' = cur.set(inp, (cur.get(inp) else #notFound -> 0) + 1);
+      };
+    }.cur;
+  }.m;
+  loop i {
+    initial .ok = true;
+    while i < pred_slice.len && ok;
+    nid = pred_slice[i] else #outOfBounds -> -1;
+    outs: [ValueId] = match zir_node_outputs(zir, nid) { #none -> [], #some(xs) -> xs };
+    ok' = loop j {
+      initial .good = ok;
+      while j < outs.len && good;
+      ov = outs[j] else #outOfBounds -> -1;
+      tot = ctx.val_uses[ov] else #outOfBounds -> -1;
+      if (loc_uses.get(ov) else #notFound -> 0) != tot {
+        good' = false;
+      };
+    }.good;
+  }.ok
+}
+
+/// Appends outer-only `Dup`/`Drop` ops from [ops] onto [dst], failing if any non-outer op appears.
+local filter_outer_rc(zir: ZirModule, rid: RegionId, g_out: [ValueId], ops: [RcOp], dst: [RcOp]) -> #none
+  | #some([RcOp]) {
+  def_op: RcOp = #dup(0);
+  def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+  st = loop i {
+    initial .ok = true;
+    initial .out = dst;
+    while i < ops.len && ok;
+    op = ops[i] else #outOfBounds -> def_op;
+    vid_opt: #none | #some(ValueId) = match op { #dup(v) -> #some(v), #drop(v) -> #some(v), _ -> #none };
+    match vid_opt {
+      #none -> {
+        ok' = false;
+      },
+      #some(v) -> if contains_int(g_out, v) {
+        ok' = false;
+      } else if (zir.values[v] else #outOfBounds -> def_v).region != rid {
+        out' = out.push(op);
+      },
+    };
+  };
+  if st.ok then #some(st.out) else #none
+}
+
+/// Collects outer prefix/suffix RC ops around a peeled `else` region.
+local collect_else_rc(
+  ctx: SwitchAnalysisCtx,
+  rid: RegionId,
+  rplan: RegionRcPlan,
+  pred_slice: [NodeId],
+  gamma_nid: NodeId,
+  g_out: [ValueId],
+) -> #none | #some(([RcOp], [RcOp])) {
+  zir = ctx.zir;
+  match filter_outer_rc(zir, rid, g_out, rplan.entry_ops, []) {
+    #none -> #none,
+    #some(p0) -> {
+      p_st = loop i {
+        initial .ok = true;
+        initial .pre = p0;
+        while i < pred_slice.len && ok;
+        nid = pred_slice[i] else #outOfBounds -> -1;
+        match rc_plan_node(ctx.rc, nid) {
+          #none -> {
+            ok' = true;
+          },
+          #some(no) -> match filter_outer_rc(zir, rid, g_out, no.pre, pre) {
+            #none -> {
+              ok' = false;
+            },
+            #some(p1) -> match filter_outer_rc(zir, rid, g_out, no.post, p1) {
+              #none -> {
+                ok' = false;
+              },
+              #some(p2) -> {
+                pre' = p2;
+              },
+            },
+          },
+        };
+      };
+      if !p_st.ok { #none } else {
+        (g_pre, g_post) = match rc_plan_node(ctx.rc, gamma_nid) {
+          #none -> ([], []),
+          #some(gn) -> (gn.pre, gn.post),
+        };
+        match filter_outer_rc(zir, rid, g_out, g_pre, p_st.pre) {
+          #none -> #none,
+          #some(pre_fin) -> match filter_outer_rc(zir, rid, g_out, g_post, []) {
+            #none -> #none,
+            #some(s1) -> match filter_outer_rc(zir, rid, g_out, rplan.exit_ops, s1) {
+              #none -> #none,
+              #some(suf_fin) -> #some((pre_fin, suf_fin)),
+            },
+          },
+        }
+      }
+    },
+  }
+}

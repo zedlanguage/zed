@@ -1,0 +1,492 @@
+//! Post-order `ExtractedDag` to canonical α-hashed `ZirModule` emitter and `O(V + E)` module splicer.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/zir_bridge/emit.rs (`emit_extracted_to_zir_module`,
+//! `splice_extracted_funcs_into_module`, `emit_extracted_into_region`, `lookup_vid`, `emit_extracted_node`,
+//! `emit_ac_chain`, and `EmitCtx`) in pure `SyntaxMode::DotAssign` Zed directly over live `zir.ir.ZirModule`,
+//! `zir.builder`, `zir.hash.alpha_hash_module`, `zir.validate.validate_module`, and `opt.laws.compact`.
+//!
+//! The unit is named `emitter` rather than `emit` because `emit` is a reserved word and cannot appear in an
+//! import path; decoding, type derivation, and operand sorting live in `opt.egraph.zir_bridge.emitter_ops`.
+//!
+//! Invariants:
+//! - Nodes are emitted strictly in post-order; out-of-range ids, unknown ops, operand mismatches, and root
+//!   type mismatches fail closed with `ZirBridgeError::Reconstruct` (`tag == 8`).
+//! - `AcMulti` operands are sorted by `(Digest, ValueId)` before left-to-right chaining so commutative
+//!   re-orderings emit identical modules.
+//! - [splice_extracted_funcs_into_module] clears each replaced function body, emits the extracted DAG in
+//!   place, compacts dead nodes/values via `opt.laws.compact.compact_module`, and validates the result.
+//!
+//! Complexity: $O(N + E + A \log A)$ per emitted DAG, plus $O(V + E)$ compaction when splicing.
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId};
+
+import opt.egraph.extract.model_dag.{ExtractedDag, ExtractedNode, extracted_dag_empty, extracted_node_empty};
+
+import opt.egraph.zir_bridge.emitter_ops.{
+  OrderedOperand,
+  ac_op_to_prim,
+  decode_extracted_prim,
+  derive_prim_output_type,
+  extracted_const,
+  ordered_operand_empty,
+  sort_ordered_operands,
+};
+
+import opt.egraph.zir_bridge.types.{
+  ZirBridgeError,
+  zbe_invalid_function,
+  zbe_is_ok,
+  zbe_ok,
+  zbe_reconstruct,
+  zbe_zir,
+  zir_type_scalar_tag,
+};
+
+import opt.laws.compact.{compact_module};
+
+import opt.laws.index_batch.{batch_new, batch_substitute};
+
+import opt.laws.op_mask.{zir_type_eq};
+
+import span.types.{Span, span_synthetic};
+
+import zir.arr.{concat_ints, get_int};
+
+import zir.builder.{
+  ParamSpec,
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  param_spec_new,
+};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.hash.util.{default_func_def, default_region};
+
+import zir.hash_facts.{hash_prim_op};
+
+import zir.hash_facts_core.{hash_const};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_new};
+
+import zir.validate.{validate_module};
+
+/// Mutable region emission state mirroring Rust `EmitCtx`.
+///
+/// ## Fields
+/// - [m]: target `ZirModule` receiving appended constants, nodes, values, and edge facts.
+/// - [body]: destination `RegionId`.
+/// - [params]: parameter `ValueId`s of [body].
+/// - [param_types]: static `ZirType`s of [params].
+/// - [vids]: emitted `ValueId` per extracted node.
+/// - [val_tys]: derived `ZirType` per extracted node.
+/// - [hashes]: structural BLAKE3 digest per extracted node.
+/// - [interner]: shared string interner for constant/prim hashing.
+/// - [sp]: source span attached to newly emitted nodes.
+local struct EmitCtx {
+  m: ZirModule,
+  body: int,
+  params: [int],
+  param_types: [ZirType],
+  vids: [int],
+  val_tys: [ZirType],
+  hashes: [Digest],
+  interner: StringInterner,
+  sp: Span,
+}
+
+/// Replaces slot [idx] of `[Region]` without creating an `RC=2` fallback copy.
+local set_region(rs: [Region], idx: int, val: Region) -> [Region] {
+  if idx < 0 || idx >= rs.len { rs } else { rs.set(idx, val) else #outOfBounds -> [] }
+}
+
+/// Appends one single-output `Node` of [kind] with [ins] and [fact] into `ctx.body` (`EmitCtx::push_node`).
+local ctx_push_node(ctx: EmitCtx, kind: NodeKind, ins: [int], fact: EdgeFact) -> (EmitCtx, int) {
+  m = ctx.m;
+  in_start = m.value_pool.len;
+  vp1 = concat_ints(m.value_pool, ins);
+  inputs = id_span_new(in_start, ins.len);
+  nid = m.nodes.len;
+  vid = m.values.len;
+  out_start = vp1.len;
+  vp2 = vp1.push(vid);
+  nd = Node(region: ctx.body, kind:, inputs:, outputs: id_span_new(out_start, 1));
+  vdef = ValueDef(region: ctx.body, origin: #nodeOutput(nid, 0), name: #none);
+  old_reg = m.regions[ctx.body] else #outOfBounds -> default_region();
+  upd_reg = old_reg with { nodes = old_reg.nodes.push(nid) };
+  m2 = m with {
+    value_pool = vp2,
+    nodes = m.nodes.push(nd),
+    node_spans = m.node_spans.push(ctx.sp),
+    values = m.values.push(vdef),
+    edge_facts = m.edge_facts.push(fact),
+    regions = set_region(m.regions, ctx.body, upd_reg),
+  };
+  (ctx with { m = m2 }, vid)
+}
+
+/// Interns constant [cv] and appends a `#constVal` node with [fact] (`EmitCtx::emit_const`).
+local ctx_emit_const(ctx: EmitCtx, cv: ConstVal, fact: EdgeFact) -> (EmitCtx, int) {
+  cid = ctx.m.consts.len;
+  c1 = ctx with { m = ctx.m with { consts = ctx.m.consts.push(cv) } };
+  ctx_push_node(c1, #constVal(cid), [], fact)
+}
+
+/// Appends a `#prim(op)` node with inputs [ins] and output [fact] (`EmitCtx::emit_prim`).
+local ctx_emit_prim(ctx: EmitCtx, op: PrimOp, ins: [int], fact: EdgeFact) -> (EmitCtx, int) = ctx_push_node(
+  ctx,
+  #prim(op),
+  ins,
+  fact,
+);
+
+/// Returns the emitted `ValueId` of extracted node [id] (`lookup_vid`).
+local lookup_vid(vids: [int], id: int) -> (int, ZirBridgeError) {
+  if id < 0 || id >= vids.len { (0, zbe_reconstruct("invalid extracted node id")) } else {
+    (get_int(vids, id, 0), zbe_ok())
+  }
+}
+
+/// Emits a `Var(idx)` node, returning its parameter value, type, and `0xA1`-tagged digest.
+local emit_var_node(ctx: EmitCtx, idx: int) -> (EmitCtx, int, ZirType, Digest, ZirBridgeError) {
+  if idx < 0 || idx >= ctx.params.len || idx >= ctx.param_types.len {
+    (ctx, 0, #unknown, digest_zero(), zbe_reconstruct("var index out of bounds"))
+  } else {
+    vid = get_int(ctx.params, idx, 0);
+    ty = ctx.param_types[idx] else #outOfBounds -> #unknown;
+    d = hasher_new(#zir).write_tag(161).write_u32(idx).finish;
+    (ctx, vid, ty, d, zbe_ok())
+  }
+}
+
+/// Emits a constant node with `0xA2`-tagged structural digest.
+local emit_const_node(ctx: EmitCtx, cv: ConstVal, ty: ZirType) -> (
+  EmitCtx,
+  int,
+  ZirType,
+  Digest,
+  ZirBridgeError,
+) {
+  d = hash_const(hasher_new(#zir).write_tag(162), cv, ctx.interner).finish;
+  (c1, vid) = ctx_emit_const(ctx, cv, edge_fact_typed(ty));
+  (c1, vid, ty, d, zbe_ok())
+}
+
+/// Emits a unary, binary, or IEEE `Op` node as a single `#prim` with `0xA4`-tagged digest.
+local emit_prim_node(ctx: EmitCtx, node: ExtractedNode) -> (EmitCtx, int, ZirType, Digest, ZirBridgeError) {
+  (pop, arg_ids, is_ieee, derr) = decode_extracted_prim(node);
+  h0 = hash_prim_op(hasher_new(#zir).write_tag(164), pop, ctx.interner);
+  col = loop i {
+    initial .ins: [int] = [];
+    initial .tys: [ZirType] = [];
+    initial .h = h0;
+    initial .err = derr;
+    while i < arg_ids.len && zbe_is_ok(err);
+    id = get_int(arg_ids, i, -1);
+    (vid, lerr) = lookup_vid(ctx.vids, id);
+    if !zbe_is_ok(lerr) {
+      err' = lerr;
+    } else {
+      ins' = ins.push(vid);
+      tys' = tys.push(ctx.val_tys[id] else #outOfBounds -> #unknown);
+      h' = h.write_digest(ctx.hashes[id] else #outOfBounds -> digest_zero());
+    };
+  };
+  (out_ty, terr) = if zbe_is_ok(col.err) then derive_prim_output_type(pop, col.tys, is_ieee) else (
+    #unknown,
+    col.err,
+  );
+  if !zbe_is_ok(terr) { (ctx, 0, #unknown, digest_zero(), terr) } else {
+    (c1, vid) = ctx_emit_prim(ctx, pop, col.ins, edge_fact_typed(out_ty));
+    (c1, vid, out_ty, col.h.finish, zbe_ok())
+  }
+}
+
+/// Emits an `AcMulti` node as a left-leaning chain of binary `#prim`s over digest-sorted operands (`0xA3`).
+local emit_ac_chain(ctx: EmitCtx, op: int, args: [int]) -> (EmitCtx, int, ZirType, Digest, ZirBridgeError) {
+  (ok, pop, expected) = ac_op_to_prim(op);
+  if !ok {
+    (ctx, 0, #unknown, digest_zero(), zbe_reconstruct("unsupported extracted ac op"))
+  } else if args.len == 0 { (ctx, 0, #unknown, digest_zero(), zbe_reconstruct("empty ac arg list")) } else {
+    exp_tag = zir_type_scalar_tag(expected);
+    col = loop i {
+      initial .ord: [OrderedOperand] = [];
+      initial .err = zbe_ok();
+      while i < args.len && zbe_is_ok(err);
+      id = get_int(args, i, -1);
+      (vid, lerr) = lookup_vid(ctx.vids, id);
+      if !zbe_is_ok(lerr) {
+        err' = lerr;
+      } else {
+        ty = ctx.val_tys[id] else #outOfBounds -> #unknown;
+        if zir_type_scalar_tag(ty) != exp_tag {
+          err' = zbe_reconstruct("ac operand type mismatch");
+        } else {
+          d = ctx.hashes[id] else #outOfBounds -> digest_zero();
+          ord' = ord.push(OrderedOperand(digest: d, vid:));
+        };
+      };
+    };
+    if !zbe_is_ok(col.err) { (ctx, 0, #unknown, digest_zero(), col.err) } else {
+      sorted = sort_ordered_operands(col.ord);
+      h0 = hash_prim_op(hasher_new(#zir).write_tag(163), pop, ctx.interner);
+      h1 = h0.write_slice(
+        sorted.len,
+        (hh, i) -> hh.write_digest((sorted[i] else #outOfBounds -> ordered_operand_empty()).digest),
+      );
+      fact = edge_fact_typed(expected);
+      acc0 = (sorted[0] else #outOfBounds -> ordered_operand_empty()).vid;
+      chain = loop i {
+        initial .c = ctx;
+        initial .acc = acc0;
+        while i + 1 < sorted.len;
+        rhs = (sorted[i + 1] else #outOfBounds -> ordered_operand_empty()).vid;
+        (c2, vid2) = ctx_emit_prim(c, pop, [acc, rhs], fact);
+        c' = c2;
+        acc' = vid2;
+      };
+      (chain.c, chain.acc, expected, h1.finish, zbe_ok())
+    }
+  }
+}
+
+/// Emits one extracted node into [ctx] (`emit_extracted_node`).
+local emit_extracted_node(ctx: EmitCtx, node: ExtractedNode) -> (
+  EmitCtx,
+  int,
+  ZirType,
+  Digest,
+  ZirBridgeError,
+) {
+  if node.tag == 6 { emit_var_node(ctx, node.op) } else {
+    (is_const, cv, ty) = extracted_const(node);
+    if is_const { emit_const_node(ctx, cv, ty) } else if node.tag == 9 {
+      emit_ac_chain(ctx, node.op, node.children)
+    } else { emit_prim_node(ctx, node) }
+  }
+}
+
+/// Emits post-ordered [extracted] directly into existing region [body] of [m] (`emit_extracted_into_region`).
+local emit_extracted_into_region(
+  m: ZirModule,
+  body: int,
+  params: [int],
+  param_types: [ZirType],
+  result_type: ZirType,
+  extracted: ExtractedDag,
+  interner: StringInterner,
+  sp: Span,
+) -> (ZirModule, int, ZirBridgeError) {
+  ctx0 = EmitCtx(m:, body:, params:, param_types:, vids: [], val_tys: [], hashes: [], interner:, sp:);
+  res = loop i {
+    initial .ctx = ctx0;
+    initial .err = zbe_ok();
+    while i < extracted.nodes.len && zbe_is_ok(err);
+    node = extracted.nodes[i] else #outOfBounds -> extracted_node_empty();
+    (c2, vid, ty, d, nerr) = emit_extracted_node(ctx, node);
+    ctx' = c2 with { vids = c2.vids.push(vid), val_tys = c2.val_tys.push(ty), hashes = c2.hashes.push(d) };
+    err' = nerr;
+  };
+  ctx = res.ctx;
+  (root_vid, lerr) = lookup_vid(ctx.vids, extracted.root);
+  root_ty = ctx.val_tys[extracted.root] else #outOfBounds -> #unknown;
+  if !zbe_is_ok(res.err) { (ctx.m, 0, res.err) } else if !zbe_is_ok(lerr) {
+    (ctx.m, 0, lerr)
+  } else if !zir_type_eq(root_ty, result_type) {
+    (ctx.m, 0, zbe_reconstruct("extracted root type mismatch"))
+  } else { (ctx.m, root_vid, zbe_ok()) }
+}
+
+/// Lowers post-ordered [extracted] into a canonical single-function `ZirModule` and its α-digest.
+///
+/// Mirrors `emit.rs::emit_extracted_to_zir_module`.
+///
+/// ## Params
+/// - [extracted]: post-order `ExtractedDag`.
+/// - [fn_name]: function name `SymId`.
+/// - [param_types]: live parameter `ZirType`s.
+/// - [result_type]: expected live root `ZirType`.
+/// - [interner]: live `StringInterner`.
+///
+/// ## Returns
+/// Tuple `(module, digest, err)`.
+///
+/// ## Fails
+/// `Reconstruct` for an invalid/unsupported extracted DAG or type mismatch; `Zir` on builder or α-hash error.
+zb_emit_extracted_to_zir_module(
+  extracted: ExtractedDag,
+  fn_name: SymId,
+  param_types: [ZirType],
+  result_type: ZirType,
+  interner: StringInterner,
+) -> (ZirModule, Digest, ZirBridgeError) {
+  sp = span_synthetic();
+  specs = loop i {
+    initial .xs: [ParamSpec] = [];
+    while i < param_types.len;
+    ty = param_types[i] else #outOfBounds -> #unknown;
+    xs' = xs.push(param_spec_new(edge_fact_typed(ty)));
+  }.xs;
+  match builder_begin_function(builder_new(), fn_name, specs, false, sp) {
+    #err(e) -> (zir_module_new(), digest_zero(), zbe_zir(e)),
+    (b1, fid, body, params) -> {
+      m0 = builder_finish(builder_set_entry(b1, fid));
+      (m1, root_vid, eerr) = emit_extracted_into_region(
+        m0,
+        body,
+        params,
+        param_types,
+        result_type,
+        extracted,
+        interner,
+        sp,
+      );
+      if !zbe_is_ok(eerr) { (m1, digest_zero(), eerr) } else {
+        reg = m1.regions[body] else #outOfBounds -> default_region();
+        m2 = m1 with { regions = set_region(m1.regions, body, reg with { results = [root_vid] }) };
+        match alpha_hash_module(m2, interner) {
+          #err(e) -> (m2, digest_zero(), zbe_zir(e)),
+          d -> (m2, d, zbe_ok()),
+        }
+      }
+    },
+  }
+}
+
+/// Alias matching Rust `emit::emit_extracted_to_zir_module`.
+///
+/// ## Params
+/// - [extracted]: post-order `ExtractedDag`.
+/// - [fn_name]: function name `SymId`.
+/// - [param_types]: live parameter `ZirType`s.
+/// - [result_type]: expected live root `ZirType`.
+/// - [interner]: live `StringInterner`.
+///
+/// ## Returns
+/// Tuple `(module, digest, err)`.
+emit_extracted_to_zir_module(
+  extracted: ExtractedDag,
+  fn_name: SymId,
+  param_types: [ZirType],
+  result_type: ZirType,
+  interner: StringInterner,
+) -> (ZirModule, Digest, ZirBridgeError) = zb_emit_extracted_to_zir_module(
+  extracted,
+  fn_name,
+  param_types,
+  result_type,
+  interner,
+);
+
+/// Splices one replacement `(fid, extracted)` into [working], returning `(updated, old_v, new_v, err)`.
+local splice_one_func(working: ZirModule, fid: FuncId, extracted: ExtractedDag, interner: StringInterner) -> (
+  ZirModule,
+  int,
+  int,
+  ZirBridgeError,
+) {
+  if fid < 0 || fid >= working.funcs.len { (working, -1, -1, zbe_invalid_function(fid)) } else {
+    fdef = working.funcs[fid] else #outOfBounds -> default_func_def();
+    if fdef.body < 0 || fdef.body >= working.regions.len {
+      (working, -1, -1, zbe_invalid_function(fid))
+    } else {
+      reg = working.regions[fdef.body] else #outOfBounds -> default_region();
+      if reg.results.len != 1 { (working, -1, -1, zbe_invalid_function(fid)) } else {
+        params = reg.params;
+        old_result = get_int(reg.results, 0, -1);
+        param_types = loop j {
+          initial .tys: [ZirType] = [];
+          while j < params.len;
+          pv = get_int(params, j, -1);
+          fact = working.edge_facts[pv] else #outOfBounds -> edge_fact_unknown();
+          tys' = tys.push(fact.ty);
+        }.tys;
+        result_type = (working.edge_facts[old_result] else #outOfBounds -> edge_fact_unknown()).ty;
+        w1 = working with { regions = set_region(working.regions, fdef.body, reg with { nodes = [] }) };
+        (w2, new_root, eerr) = emit_extracted_into_region(
+          w1,
+          fdef.body,
+          params,
+          param_types,
+          result_type,
+          extracted,
+          interner,
+          fdef.span,
+        );
+        if !zbe_is_ok(eerr) { (w2, -1, -1, eerr) } else {
+          reg2 = w2.regions[fdef.body] else #outOfBounds -> default_region();
+          w3 = w2 with { regions = set_region(w2.regions, fdef.body, reg2 with { results = [new_root] }) };
+          (w3, old_result, new_root, zbe_ok())
+        }
+      }
+    }
+  }
+}
+
+/// Splices a batch of verified extracted function bodies into [m] and compacts dead nodes in `O(V + E)`.
+///
+/// Mirrors `emit.rs::splice_extracted_funcs_into_module`. Validates the compacted module with
+/// `zir.validate.validate_module`, failing closed with `Reconstruct` if compaction integrity fails.
+///
+/// ## Params
+/// - [m]: source `ZirModule`.
+/// - [replacements]: list of `(FuncId, ExtractedDag)` pairs to splice.
+/// - [interner]: live `StringInterner`.
+///
+/// ## Returns
+/// Tuple `(spliced_module, err)`.
+///
+/// ## Fails
+/// `InvalidFunction` for a bad `FuncId` or non-single-result body; `Reconstruct` on emission or compaction
+/// failure.
+splice_extracted_funcs_into_module(
+  m: ZirModule,
+  replacements: [(FuncId, ExtractedDag)],
+  interner: StringInterner,
+) -> (ZirModule, ZirBridgeError) {
+  if replacements.len == 0 { (m, zbe_ok()) } else {
+    res = loop i {
+      initial .cur = m;
+      initial .olds: [int] = [];
+      initial .news: [int] = [];
+      initial .err = zbe_ok();
+      while i < replacements.len && zbe_is_ok(err);
+      (fid, dag) = replacements[i] else #outOfBounds -> (-1, extracted_dag_empty());
+      (w_next, old_v, new_v, serr) = splice_one_func(cur, fid, dag, interner);
+      if !zbe_is_ok(serr) {
+        err' = serr;
+      } else {
+        cur' = w_next;
+        if old_v != new_v {
+          olds' = olds.push(old_v);
+          news' = news.push(new_v);
+        };
+      };
+    };
+    if !zbe_is_ok(res.err) { (m, res.err) } else {
+      budget = if res.olds.len > 0 then res.olds.len else 1;
+      batch = loop k {
+        initial .b = batch_new(res.cur, budget);
+        while k < res.olds.len;
+        b' = batch_substitute(b, get_int(res.olds, k, -1), get_int(res.news, k, -1));
+      }.b;
+      compacted = compact_module(res.cur, batch);
+      match validate_module(compacted) {
+        #ok -> (compacted, zbe_ok()),
+        #err(_) -> (m, zbe_reconstruct("compaction failed after e-graph splice")),
+      }
+    }
+  }
+}

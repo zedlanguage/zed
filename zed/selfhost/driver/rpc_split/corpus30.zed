@@ -1,0 +1,358 @@
+//! Corpus `#30` (`30-client-server`) persistent price store and monolithic vs auto-split equivalence runners.
+//!
+//! Mirrors: crates/zed-driver/src/rpc_split/corpus30.rs (`R7-03b/rpc-split`) in pure `DotAssign` Zed.
+
+import driver.rpc_split.bus.{
+  RpcBusStats,
+  RpcLoopbackBus,
+  rpc_bus_accept_server_frame,
+  rpc_bus_decode_client_response,
+  rpc_bus_encode_client_request,
+  rpc_bus_encode_server_response,
+  rpc_bus_new,
+};
+
+import driver.rpc_split.sanitize.{
+  RpcParsedDoc,
+  RpcSanitizedRequest,
+  rpc_sanitize_policy_default,
+  sanitize_inbound_frame,
+};
+
+import driver.rpc_split.types.{RpcSplitError, RpcSplitPlan};
+
+import driver.s2_core.text.{parse_dec_int, str_strip_trailing_cr, str_to_byte_list};
+
+import resolve.deps.text.{
+  int_to_str,
+  is_ascii_alpha,
+  is_ascii_digit,
+  str_byte,
+  str_slice_bytes,
+  str_split_byte,
+};
+
+import zir.arr.{get_str};
+
+import zir.bytes.{byte_list_to_str};
+
+/// Canonical route identifier for Corpus `#30` (`"api.answer"`).
+///
+/// ## Returns
+/// `"api.answer"`.
+corpus_30_route_id() -> Utf8String = "api.answer";
+
+/// One row `(price, stock)` inside the transactional `prices` KV store.
+///
+/// ## Fields
+/// - [price]: Unit price in integer currency units.
+/// - [stock]: Available inventory units.
+struct PriceRow { price: int, stock: int }
+
+/// Pure transactional KV store backing Corpus `#30`'s `prices` table.
+///
+/// ## Fields
+/// - [rows]: Map `item -> PriceRow`.
+struct PriceStore { rows: Map(Utf8String, PriceRow) }
+
+/// Opens a fresh Corpus `#30` [PriceStore] seeded with `apple=3`, `pear=5`, `plum=2` (stock `100` each).
+///
+/// ## Returns
+/// Seeded [PriceStore].
+open_corpus_30_price_store() -> PriceStore {
+  m = Map()
+    .set("apple", PriceRow(price: 3, stock: 100))
+    .set("pear", PriceRow(price: 5, stock: 100))
+    .set("plum", PriceRow(price: 2, stock: 100));
+  PriceStore(rows: m)
+}
+
+/// Parsed Corpus `#30` request (`get <word>` or `buy <word> <digits>`).
+///
+/// ## Variants
+/// - [#c30Get(Utf8String)]: Price query for `item`.
+/// - [#c30Buy(Utf8String, int)]: Purchase `(item, qty)`.
+/// - [#c30Bad(int)]: Syntax error at 0-based byte position `pos`.
+type Corpus30ParsedLine = #c30Get(Utf8String) | #c30Buy(Utf8String, int) | #c30Bad(int);
+
+/// Scans an `alpha+` identifier starting at [pos], returning exclusive end offset.
+local scan_alpha_end(s: Utf8String, pos: int) -> int = loop {
+  initial .i = pos;
+  while i < s.byte_len && is_ascii_alpha(str_byte(s, i));
+  i' = i + 1;
+}.i;
+
+/// Scans a `digit+` integer starting at [pos], returning exclusive end offset.
+local scan_digit_end(s: Utf8String, pos: int) -> int = loop {
+  initial .i = pos;
+  while i < s.byte_len && is_ascii_digit(str_byte(s, i));
+  i' = i + 1;
+}.i;
+
+/// Parses one Corpus `#30` line under `CORPUS_RPC_GRAMMAR_SOURCE` (`get <alpha+>` / `buy <alpha+> <digit+>`),
+/// returning exact failure byte offset on malformed lines.
+///
+/// ## Params
+/// - [line]: Single input line (without trailing newline).
+///
+/// ## Returns
+/// [Corpus30ParsedLine].
+parse_corpus_30_line(line: Utf8String) -> Corpus30ParsedLine {
+  n = line.byte_len;
+  if n >= 4
+    && str_byte(line, 0) == 103
+    && str_byte(line, 1) == 101
+    && str_byte(line, 2) == 116
+    && str_byte(line, 3) == 32 {
+    e_item = scan_alpha_end(line, 4);
+    if e_item == 4 { #c30Bad(4) } else if e_item != n { #c30Bad(e_item) } else {
+      #c30Get(str_slice_bytes(line, 4, e_item))
+    }
+  } else if n >= 4
+    && str_byte(line, 0) == 98
+    && str_byte(line, 1) == 117
+    && str_byte(line, 2) == 121
+    && str_byte(line, 3) == 32 {
+    e_item = scan_alpha_end(line, 4);
+    if e_item == 4 { #c30Bad(4) } else if str_byte(line, e_item) != 32 { #c30Bad(e_item) } else {
+      q_start = e_item + 1;
+      e_qty = scan_digit_end(line, q_start);
+      if e_qty == q_start { #c30Bad(q_start) } else if e_qty != n { #c30Bad(e_qty) } else {
+        item = str_slice_bytes(line, 4, e_item);
+        match parse_dec_int(str_slice_bytes(line, q_start, e_qty)) {
+          #none -> #c30Bad(q_start),
+          #some(qty) -> #c30Buy(item, qty),
+        }
+      }
+    }
+  } else { #c30Bad(0) }
+}
+
+/// Converts a valid parsed Corpus `#30` line into an [RpcParsedDoc] for boundary sanitization.
+local line_to_rpc_doc(raw: Utf8String, parsed: Corpus30ParsedLine) -> RpcParsedDoc = match parsed {
+  #c30Get(item) -> RpcParsedDoc(root_rule: "Request", raw_text: raw, leaves: [#plToken("item", item)]),
+  #c30Buy(item, qty) -> RpcParsedDoc(
+    root_rule: "Request",
+    raw_text: raw,
+    leaves: [#plToken("item", item), #plInt(qty)],
+  ),
+  #c30Bad(_) -> RpcParsedDoc(root_rule: "Request", raw_text: raw, leaves: []),
+};
+
+/// Server-side Corpus `#30` handler operating strictly on [RpcSanitizedRequest] and [PriceStore].
+///
+/// ## Params
+/// - [req]: Sanitized request witness.
+/// - [store]: Current [PriceStore].
+///
+/// ## Returns
+/// `#ok((next_store, response_text, should_commit))` or `#err(RpcSplitError)`.
+corpus_30_server_handler(req: RpcSanitizedRequest, store: PriceStore) -> #ok((PriceStore, Utf8String, bool))
+  | #err(RpcSplitError) {
+  match parse_corpus_30_line(req.doc.raw_text) {
+    #c30Bad(_) -> #err(#rpcWireDecode(req.route_id, "invalid Corpus #30 request")),
+    #c30Get(item) -> match store.rows.get(item) {
+      #notFound -> #ok((store, "missing:" ++ item, false)),
+      row -> #ok((store, item ++ "=" ++ int_to_str(row.price), false)),
+    },
+    #c30Buy(item, qty) -> match store.rows.get(item) {
+      #notFound -> #ok((store, "missing:" ++ item, false)),
+      row -> {
+        total = row.price * qty;
+        if row.stock >= qty {
+          next_store = PriceStore(rows: store.rows.set(item, row with { stock = row.stock - qty }));
+          #ok((next_store, item ++ "=" ++ int_to_str(total), true))
+        } else { #ok((store, item ++ "=" ++ int_to_str(total), false)) }
+      },
+    },
+  }
+}
+
+/// Summary produced by running Corpus `#30` lines over the auto-split RPC transport.
+///
+/// ## Fields
+/// - [output]: Canonical newline-terminated output matching `30-client-server.out`.
+/// - [rpc_requests]: Number of valid requests sent across the RPC boundary.
+/// - [local_syntax_errors]: Number of malformed input lines rejected locally on the client.
+/// - [bus_stats]: Framed transport and store telemetry.
+struct Corpus30ExecutionReport {
+  output: Utf8String,
+  rpc_requests: int,
+  local_syntax_errors: int,
+  bus_stats: RpcBusStats,
+}
+
+/// Splits [input] into lines matching Rust `str::lines()` (omitting a trailing empty element after `\n`).
+local split_lines_exact(input: Utf8String) -> [Utf8String] {
+  if input.byte_len == 0 { [] } else {
+    raw = str_split_byte(input, 10);
+    ends_nl = str_byte(input, input.byte_len - 1) == 10;
+    lim = if ends_nl then raw.len - 1 else raw.len;
+    loop i {
+      initial .out: [Utf8String] = [];
+      while i < lim;
+      out' = out.push(str_strip_trailing_cr(get_str(raw, i, "")));
+    }.out
+  }
+}
+
+/// Runs Corpus `#30` [input] lines monolithically against [store] (`run_corpus_30_monolithic`).
+///
+/// ## Params
+/// - [store]: Initial [PriceStore].
+/// - [input]: Raw line-delimited commands.
+///
+/// ## Returns
+/// `#ok((PriceStore, Utf8String))` or `#err(RpcSplitError)`.
+run_corpus_30_monolithic(store: PriceStore, input: Utf8String) -> #ok((PriceStore, Utf8String))
+  | #err(RpcSplitError) {
+  lines = split_lines_exact(input);
+  st = loop i {
+    initial .cur = store;
+    initial .out = "";
+    initial .err: RpcSplitError | #none = #none;
+    while i < lines.len && match err { #none -> true, _ -> false };
+    line = get_str(lines, i, "");
+    parsed = parse_corpus_30_line(line);
+    (ns, no, ne) = match parsed {
+      #c30Bad(pos) -> (cur, out ++ "bad request at " ++ int_to_str(pos) ++ "\n", err),
+      _ -> match sanitize_inbound_frame(
+        corpus_30_route_id(),
+        line_to_rpc_doc(line, parsed),
+        #rpcClean,
+        rpc_sanitize_policy_default(),
+      ) {
+        #err(e) -> (cur, out, e),
+        #ok(san) -> match corpus_30_server_handler(san, cur) {
+          #err(e) -> (cur, out, e),
+          #ok(t3) -> {
+            (s2, resp, _) = t3;
+            (s2, out ++ resp ++ "\n", err)
+          },
+        },
+      },
+    };
+    cur' = ns;
+    out' = no;
+    err' = ne;
+  };
+  match st.err { #none -> #ok((st.cur, st.out)), e -> #err(e) }
+}
+
+/// Executes one Corpus `#30` round-trip across [bus] and [store].
+local step_corpus_30_split_line(
+  store: PriceStore,
+  bus: RpcLoopbackBus,
+  line: Utf8String,
+  doc: RpcParsedDoc,
+) -> #ok((PriceStore, RpcLoopbackBus, Utf8String))
+  | #err((PriceStore, RpcLoopbackBus, RpcSplitError)) = match rpc_bus_encode_client_request(
+  bus,
+  corpus_30_route_id(),
+  str_to_byte_list(line),
+) {
+  #err(p) -> {
+    (b1, e) = p;
+    #err((store, b1, e))
+  },
+  #ok(p1) -> {
+    (b1, req_wire) = p1;
+    match rpc_bus_accept_server_frame(b1, req_wire, doc) {
+      #err(p) -> {
+        (b2, e) = p;
+        #err((store, b2, e))
+      },
+      #ok(t3) -> {
+        (b2, nonce, san) = t3;
+        match corpus_30_server_handler(san, store) {
+          #err(e) -> #err((store, b2, e)),
+          #ok(hs) -> {
+            (s2, resp_txt, commit) = hs;
+            match rpc_bus_encode_server_response(
+              b2,
+              corpus_30_route_id(),
+              nonce,
+              "Response",
+              resp_txt,
+              commit,
+            ) {
+              #err(p) -> {
+                (b3, e) = p;
+                #err((store, b3, e))
+              },
+              #ok(p3) -> {
+                (b3, resp_wire) = p3;
+                match rpc_bus_decode_client_response(b3, corpus_30_route_id(), resp_wire) {
+                  #err(p) -> {
+                    (b4, e) = p;
+                    #err((s2, b4, e))
+                  },
+                  #ok(p4) -> {
+                    (b4, payload_bs) = p4;
+                    printed = byte_list_to_str(payload_bs) else #badEncoding -> "";
+                    #ok((s2, b4, printed))
+                  },
+                }
+              },
+            }
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Runs Corpus `#30` [input] lines across the auto-split framed loopback transport (`run_corpus_30_split`).
+run_corpus_30_split(plan: RpcSplitPlan, store: PriceStore, input: Utf8String) -> #ok(
+  (PriceStore, Corpus30ExecutionReport),
+)
+  | #err(RpcSplitError) {
+  lines = split_lines_exact(input);
+  st = loop i {
+    initial .cur = store;
+    initial .bus = rpc_bus_new(plan);
+    initial .out = "";
+    initial .rpc_reqs = 0;
+    initial .syn_errs = 0;
+    initial .err: RpcSplitError | #none = #none;
+    while i < lines.len && match err { #none -> true, _ -> false };
+    line = get_str(lines, i, "");
+    parsed = parse_corpus_30_line(line);
+    (ns, nb, no, nr, nse, ne) = match parsed {
+      #c30Bad(pos) -> {
+        bad_line = out ++ "bad request at " ++ int_to_str(pos) ++ "\n";
+        (cur, bus, bad_line, rpc_reqs, syn_errs + 1, err)
+      },
+      _ -> match step_corpus_30_split_line(cur, bus, line, line_to_rpc_doc(line, parsed)) {
+        #err(t) -> {
+          (s1, b1, e) = t;
+          (s1, b1, out, rpc_reqs + 1, syn_errs, e)
+        },
+        #ok(t) -> {
+          (s2, b2, printed) = t;
+          (s2, b2, out ++ printed ++ "\n", rpc_reqs + 1, syn_errs, err)
+        },
+      },
+    };
+    cur' = ns;
+    bus' = nb;
+    out' = no;
+    rpc_reqs' = nr;
+    syn_errs' = nse;
+    err' = ne;
+  };
+  match st.err {
+    #none -> #ok(
+      (
+        st.cur,
+        Corpus30ExecutionReport(
+          output: st.out,
+          rpc_requests: st.rpc_reqs,
+          local_syntax_errors: st.syn_errs,
+          bus_stats: st.bus.stats,
+        ),
+      ),
+    ),
+    e -> #err(e),
+  }
+}

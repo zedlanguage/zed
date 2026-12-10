@@ -1,0 +1,358 @@
+//! Shared leaf types, calibrated target policies, work quanta, and errors for `opt.par_fork_plan`.
+//!
+//! Mirrors: crates/zed-opt/src/par_fork_plan.rs (`ForkPlanTarget`, `ForkPlanConfig`, `ForkPlanError`,
+//! `ParBoolFilterPlan`, `SpecAdmitReject`, `SpecArmReject`, `SpecAdmitDecision`, `ParForkDecision`, and
+//! `ForkPlanReport`) in a leaf module directly over live `zir.par_fork.WorkQuantum` and `zir.facts.CostHint`
+//! so all submodules remain strictly acyclic.
+//!
+//! ## Invariants
+//! - [wq_saturating_add] delegates directly to `zir.par_fork.work_quantum_saturating_add`.
+//! - [fork_plan_target_validate] enforces every threshold in `design/05-05 §3.4–§3.5` fail-closed.
+
+import num.int.convert.{U64_MAX};
+
+import span.types.{u32_max};
+
+import zir.facts.{CostHint};
+
+import zir.ir_ops.{ForkMode, JoinMode};
+
+import zir.par_fork.{WorkQuantum, work_quantum_constant, work_quantum_saturating_add, work_quantum_zero};
+
+import zir.par_fork_io_dag.{MAX_TRANSITIVE_REDUCE_CHUNKS};
+
+/// Minimum normative parallel fork threshold in microseconds (`design/05-05 §3.4`).
+///
+/// ## Returns
+/// `30`.
+min_tau_fork_us() -> int = 30;
+
+/// Default speculative heap headroom percentage (`1..=50`, `design/05-05 §3.5`).
+///
+/// ## Returns
+/// `25`.
+default_spec_headroom_pct() -> int = 25;
+
+/// Hard maximum speculative heap headroom percentage (`design/05-05 §3.5`).
+///
+/// ## Returns
+/// `50`.
+max_spec_headroom_pct() -> int = 50;
+
+/// Maximum chunk count supported by 256-bit transitive reduction (`MAX_TRANSITIVE_REDUCE_CHUNKS`).
+///
+/// ## Returns
+/// `256`.
+max_transitive_reduce_chunks() -> int = MAX_TRANSITIVE_REDUCE_CHUNKS;
+
+/// Calibrated `u32` saturating addition capped at `u32::MAX`.
+///
+/// ## Params
+/// - [a]: First non-negative integer.
+/// - [b]: Second non-negative integer.
+///
+/// ## Returns
+/// `min(a + b, 4294967295)`.
+sat_add_u32(a: int, b: int) -> int = min(a + b, u32_max());
+
+/// Calibrated `u32` saturating multiplication capped at `u32::MAX`.
+///
+/// ## Params
+/// - [a]: First non-negative factor.
+/// - [b]: Second non-negative factor.
+///
+/// ## Returns
+/// `min(a * b, 4294967295)`.
+sat_mul_u32(a: int, b: int) -> int = if a <= 0 || b <= 0 { 0 } else if a >= u32_max() || b >= u32_max() {
+  u32_max()
+} else { min(a * b, u32_max()) };
+
+/// Calibrated `u64` saturating addition capped at `U64_MAX`.
+///
+/// ## Params
+/// - [a]: First non-negative integer.
+/// - [b]: Second non-negative integer.
+///
+/// ## Returns
+/// `min(a + b, U64_MAX)`.
+sat_add_u64(a: int, b: int) -> int {
+  s = a + b;
+  if s > U64_MAX then U64_MAX else s
+}
+
+/// Calibrated `u64` saturating multiplication capped at `U64_MAX`.
+///
+/// ## Params
+/// - [a]: First non-negative factor.
+/// - [b]: Second non-negative factor.
+///
+/// ## Returns
+/// `min(a * b, U64_MAX)`.
+sat_mul_u64(a: int, b: int) -> int = if a <= 0 || b <= 0 { 0 } else {
+  p = a * b;
+  if p > U64_MAX then U64_MAX else p
+};
+
+/// Direct alias for `zir.par_fork.WorkQuantum`.
+type PlanWorkQuantum = WorkQuantum;
+
+/// Direct alias for `zir.facts.CostHint`.
+type QuantumCostHint = CostHint;
+
+/// Zero work and zero allocation [PlanWorkQuantum] (`WorkQuantum::ZERO`).
+///
+/// ## Returns
+/// Zeroed [PlanWorkQuantum].
+wq_zero() -> PlanWorkQuantum = work_quantum_zero();
+
+/// Constructs a constant-time (`!super_constant`) [PlanWorkQuantum] with `ub >= lb`.
+///
+/// ## Params
+/// - [lb]: Lower-bound microseconds.
+/// - [ub]: Upper-bound microseconds.
+/// - [alloc]: Upper-bound allocation bytes.
+///
+/// ## Returns
+/// Calibrated [PlanWorkQuantum].
+wq_constant(lb: int, ub: int, alloc: int) -> PlanWorkQuantum = work_quantum_constant(lb, ub, alloc);
+
+/// Saturating sequential composition of two [PlanWorkQuantum] values (`WorkQuantum::saturating_add`).
+///
+/// ## Params
+/// - [a]: Left quantum.
+/// - [b]: Right quantum.
+///
+/// ## Returns
+/// Sequentially composed [PlanWorkQuantum].
+wq_saturating_add(a: PlanWorkQuantum, b: PlanWorkQuantum) -> PlanWorkQuantum = work_quantum_saturating_add(
+  a,
+  b,
+);
+
+/// Result of cheap-first inline filtering over a flat N-ary `ParBool` node.
+///
+/// ## Fields
+/// - [inline_prefix]: Operand indices evaluated strictly inline BEFORE any parallel fork.
+/// - [parallel_tail]: Operand indices admitted to a parallel cancel-group tail.
+/// - [fork_mode]: Final `ForkMode` for `parallel_tail`.
+struct ParBoolFilterPlan { inline_prefix: [int], parallel_tail: [int], fork_mode: ForkMode }
+
+/// Sentinel empty [ParBoolFilterPlan].
+///
+/// ## Returns
+/// Sentinel inline [ParBoolFilterPlan].
+empty_par_bool_filter_plan() -> ParBoolFilterPlan = ParBoolFilterPlan(
+  inline_prefix: [],
+  parallel_tail: [],
+  fork_mode: #inline,
+);
+
+/// Fail-closed reason why a candidate `Gamma` stays sequential instead of `SpeculativeSelect`.
+///
+/// ## Variants
+/// - [#disabledOrUnsupported]: Disabled via `--no-speculate`, hint, or unsupported target.
+/// - [#forbiddenUnderCryptosafe]: Enclosing region is `@cryptosafe` or touches `#secret`.
+/// - [#armCountOutOfRange]: Arm count outside `2..=max_spec_arms`.
+/// - [#conditionBelowQuantum]: Condition work quantum below `tau_spec_cond_us`.
+/// - [#noEligibleArm]: No arm passed effect/trap/quantum admission.
+type SpecAdmitReject = #disabledOrUnsupported
+  | #forbiddenUnderCryptosafe
+  | #armCountOutOfRange
+  | #conditionBelowQuantum
+  | #noEligibleArm;
+
+/// Per-arm rejection detail explaining why a specific arm's mask bit stayed `0`.
+///
+/// ## Variants
+/// - [#impureOrUnbounded]: Arm touches ports, unbounded `Theta`, recursion, or indirect apply.
+/// - [#guardDependentTrapHazard]: Arm contains an unproved trap or bounds hazard.
+/// - [#belowArmQuantum]: Arm work quantum fell below `tau_spec_arm_us`.
+/// - [#exceedsHeadroomBudget]: Arm estimated heap allocation exceeded headroom budget.
+type SpecArmReject = #impureOrUnbounded
+  | #guardDependentTrapHazard
+  | #belowArmQuantum
+  | #exceedsHeadroomBudget;
+
+/// Pair recording an excluded speculative arm index and its [SpecArmReject] rationale.
+///
+/// ## Fields
+/// - [arm_idx]: Zero-based arm index.
+/// - [reason]: Exact [SpecArmReject].
+struct ExcludedSpecArm { arm_idx: int, reason: SpecArmReject }
+
+/// Admitted speculative-select decision returned by `admit_speculative_select`.
+///
+/// ## Fields
+/// - [fork_mode]: Execution mode (`#always` or `#guarded`).
+/// - [spec_arm_mask]: Per-arm 32-bit bitmask (`bit i == 1` iff arm `i` is speculated).
+/// - [spec_mem_headroom_pct]: Speculative heap headroom percentage (`1..=50`).
+/// - [excluded_arms]: Rejection details for arms whose mask bit remained `0`.
+struct SpecAdmitDecision {
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  spec_mem_headroom_pct: int,
+  excluded_arms: [ExcludedSpecArm],
+}
+
+/// Target-specific parallel-fork and speculative-branch configuration.
+///
+/// ## Fields
+/// - [tau_fork_us]: Minimum work quantum before spawning a parallel fork (`>= 30` us).
+/// - [tau_spec_cond_us]: Minimum condition quantum for `SpeculativeSelect`.
+/// - [tau_spec_arm_us]: Minimum arm quantum for `SpeculativeSelect`.
+/// - [spec_mem_headroom_pct]: Maximum speculative heap headroom percentage (`1..=50` or `0`).
+/// - [max_spec_arms]: Maximum speculative arm count (`>= 2` or `0`).
+/// - [speculation_supported]: `true` iff target supports `HeartbeatWorkStealing` speculation.
+/// - [worker_count]: Logical worker count for HEFT lane assignment (`>= 1`).
+/// - [max_dag_chunks]: Hard chunk cap for `DagSchedule` (`1..=256`).
+struct ForkPlanTarget {
+  tau_fork_us: int,
+  tau_spec_cond_us: int,
+  tau_spec_arm_us: int,
+  spec_mem_headroom_pct: int,
+  max_spec_arms: int,
+  speculation_supported: bool,
+  worker_count: int,
+  max_dag_chunks: int,
+}
+
+/// Calibrated multicore `HeartbeatWorkStealing` target profile (`tau_fork = 30 us`).
+///
+/// ## Returns
+/// Default multicore [ForkPlanTarget].
+fork_plan_target_multicore_default() -> ForkPlanTarget = ForkPlanTarget(
+  tau_fork_us: min_tau_fork_us(),
+  tau_spec_cond_us: min_tau_fork_us(),
+  tau_spec_arm_us: min_tau_fork_us(),
+  spec_mem_headroom_pct: default_spec_headroom_pct(),
+  max_spec_arms: 2,
+  speculation_supported: true,
+  worker_count: 4,
+  max_dag_chunks: max_transitive_reduce_chunks(),
+);
+
+/// Serial / MCU / Wasm / GPU / HDL profile with speculation disabled.
+///
+/// ## Returns
+/// Serial-only [ForkPlanTarget].
+fork_plan_target_serial_only() -> ForkPlanTarget = ForkPlanTarget(
+  tau_fork_us: min_tau_fork_us(),
+  tau_spec_cond_us: 0,
+  tau_spec_arm_us: 0,
+  spec_mem_headroom_pct: 0,
+  max_spec_arms: 0,
+  speculation_supported: false,
+  worker_count: 1,
+  max_dag_chunks: max_transitive_reduce_chunks(),
+);
+
+/// Typed error returned by the static parallel-fork planner.
+///
+/// ## Variants
+/// - [#invalidTarget]: Target policy thresholds failed fail-closed validation.
+/// - [#invalidZir]: Input `ZirModule` failed structural validation.
+/// - [#invalidDagInput]: Input DAG task graph is empty, malformed, or cyclic.
+type ForkPlanError = #invalidTarget(Utf8String) | #invalidZir(Utf8String) | #invalidDagInput(Utf8String);
+
+/// Fail-closed validation of all normative thresholds on [target].
+///
+/// ## Params
+/// - [target]: Candidate [ForkPlanTarget].
+///
+/// ## Returns
+/// `#ok` iff valid, else `#invalidTarget(reason)`.
+fork_plan_target_validate(target: ForkPlanTarget) -> #ok | ForkPlanError = if target.tau_fork_us
+  < min_tau_fork_us() { #invalidTarget("tau_fork_us must be >= 30 us") } else if target.worker_count <= 0 {
+  #invalidTarget("worker_count must be >= 1")
+} else if target.max_dag_chunks <= 0 || target.max_dag_chunks > max_transitive_reduce_chunks() {
+  #invalidTarget("max_dag_chunks must lie in 1..=256")
+} else if target.speculation_supported {
+  if target.tau_spec_cond_us < target.tau_fork_us || target.tau_spec_arm_us < target.tau_fork_us {
+    #invalidTarget("speculation thresholds must be >= tau_fork_us")
+  } else if target.spec_mem_headroom_pct <= 0 || target.spec_mem_headroom_pct > max_spec_headroom_pct() {
+    #invalidTarget("spec_mem_headroom_pct must lie in 1..=50")
+  } else if target.max_spec_arms < 2 { #invalidTarget("max_spec_arms must be >= 2") } else { #ok }
+} else if target.tau_spec_cond_us != 0
+  || target.tau_spec_arm_us != 0
+  || target.spec_mem_headroom_pct != 0
+  || target.max_spec_arms != 0 {
+  #invalidTarget("disabled speculation target must zero all speculation thresholds")
+} else { #ok };
+
+/// Configuration for `plan_module_par_forks`.
+///
+/// ## Fields
+/// - [target]: Target parallel-fork and speculation policy.
+/// - [no_speculate]: Disables `SpeculativeSelect` globally (`--no-speculate`).
+/// - [cryptosafe_regions]: Set of `RegionId`s inside `@cryptosafe` or touching `#secret`.
+/// - [hint_inline_nodes]: Set of `NodeId`s annotated `@hint(speculate: #off)` / `@hint(fork: #inline)`.
+/// - [work_overrides]: Optional post-fusion cost overrides per `RegionId`.
+/// - [cond_work_overrides]: Optional per-node condition work override for `Gamma` sites.
+/// - [max_spec_alloc_bytes]: Optional hard byte cap per speculated arm (`0` = no static cap).
+struct ForkPlanConfig {
+  target: ForkPlanTarget,
+  no_speculate: bool,
+  cryptosafe_regions: Map(int, bool),
+  hint_inline_nodes: Map(int, bool),
+  work_overrides: Map(int, PlanWorkQuantum),
+  cond_work_overrides: Map(int, PlanWorkQuantum),
+  max_spec_alloc_bytes: int,
+}
+
+/// Default multicore [ForkPlanConfig] with empty override maps.
+///
+/// ## Returns
+/// Default [ForkPlanConfig].
+fork_plan_config_default() -> ForkPlanConfig = ForkPlanConfig(
+  target: fork_plan_target_multicore_default(),
+  no_speculate: false,
+  cryptosafe_regions: Map(),
+  hint_inline_nodes: Map(),
+  work_overrides: Map(),
+  cond_work_overrides: Map(),
+  max_spec_alloc_bytes: 0,
+);
+
+/// Planned lowering decision for one candidate site in a `ZirModule`.
+///
+/// ## Fields
+/// - [node]: Source `NodeId` (`#parBool`, `#gamma`, or `#parFork`).
+/// - [join_mode]: Admitted `JoinMode`.
+/// - [fork_mode]: Admitted `ForkMode`.
+/// - [spec_arm_mask]: Per-arm speculative mask (`0` outside `#speculativeSelect`).
+/// - [has_par_bool_filter]: `true` when [par_bool_filter] is populated.
+/// - [par_bool_filter]: Cheap-first inline [ParBoolFilterPlan] for `#parBool` sites.
+/// - [has_spec_reject]: `true` when [spec_reject] is populated.
+/// - [spec_reject]: [SpecAdmitReject] detail when a `#gamma` stayed sequential.
+struct ParForkDecision {
+  node: int,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  has_par_bool_filter: bool,
+  par_bool_filter: ParBoolFilterPlan,
+  has_spec_reject: bool,
+  spec_reject: SpecAdmitReject,
+}
+
+/// Aggregate planning report returned by `plan_module_par_forks`.
+///
+/// ## Fields
+/// - [region_quanta]: Estimated [PlanWorkQuantum] per `RegionId`.
+/// - [decisions]: Per-site [ParForkDecision] entries in deterministic node order.
+/// - [par_bool_analyzed]: Total `#parBool` nodes analyzed.
+/// - [par_bool_inlined_operands]: Total cheap `#parBool` operands hoisted into inline prefixes.
+/// - [par_bool_parallel]: Total `#parBool` nodes admitted to parallel cancellation.
+/// - [spec_select_admitted]: Total `#gamma` sites admitted to `#speculativeSelect`.
+/// - [spec_select_rejected]: Total `#gamma` sites rejected (kept sequential).
+/// - [par_fork_audited]: Total existing `#parFork` nodes audited.
+struct ForkPlanReport {
+  region_quanta: [PlanWorkQuantum],
+  decisions: [ParForkDecision],
+  par_bool_analyzed: int,
+  par_bool_inlined_operands: int,
+  par_bool_parallel: int,
+  spec_select_admitted: int,
+  spec_select_rejected: int,
+  par_fork_audited: int,
+}

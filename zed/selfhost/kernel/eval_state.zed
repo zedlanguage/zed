@@ -1,0 +1,300 @@
+//! Evaluation session container (`EvalSession`) and pure session state, fuel, pure-region, and key-ordering
+//! helpers (`zed/selfhost/kernel/eval_state.zed`).
+//!
+//! Mirrors `EvalSession` state ownership from `crates/zed-kernel/src/eval.rs` 1-to-1.
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner};
+
+import kernel.coll_store.{CollStore, coll_store_from_vals};
+
+import kernel.error.{BuiltinAtoms, KernelError, OptInterner, ValRes, opt_interner_none, opt_interner_some};
+
+import kernel.eval_types.{
+  ActiveFixEntry,
+  CacheUndo,
+  EvalConfig,
+  FuncFuelTable,
+  OptFixDiscovery,
+  OptFixTrace,
+  OptFuncFuel,
+  OptProvenance,
+  func_fuel_state_new,
+  func_fuel_table_is_empty,
+  func_fuel_table_new,
+  opt_fix_disc_none,
+};
+
+import kernel.family.{
+  FamilyArena,
+  OptFamilyId,
+  family_arena_new,
+  family_is_interval_domain,
+  family_sync_store,
+};
+
+import kernel.lineage.{LineageMap, lineage_new};
+
+import kernel.lineage_hooks.{prov_new};
+
+import kernel.port.{MemoryPorts};
+
+import kernel.prim_str_ext.{store_pvec_vals};
+
+import kernel.term.{TermArena};
+
+import kernel.value_ord.{cmp_keys_opt};
+
+import kernel.value_types.{FamilyId, PureRegionCtx, PureRegionKind, ValArena, ValId, ValNode, val_alloc};
+
+import num.error.{Ord, ord_is_gt};
+
+/// Mutable evaluation session owning the lexical environment, lazy family arena, collection store, port host,
+/// provenance tracker, and fuel/fixpoint state (`eval.rs::EvalSession`).
+struct EvalSession {
+  arena: TermArena,
+  store: CollStore,
+  families: FamilyArena,
+  interner: OptInterner,
+  env: Map(int, ValId),
+  ports: MemoryPorts,
+  atoms: BuiltinAtoms,
+  config: EvalConfig,
+  has_fuel: bool,
+  fuel_left: int,
+  pure_stack: [PureRegionCtx],
+  pure_stack_is_abs: [bool],
+  active_fixes: [ActiveFixEntry],
+  active_cap_fids: [OptFamilyId],
+  fix_discovery: OptFixDiscovery,
+  outer_pending_count: int,
+  fix_trace: OptFixTrace,
+  tx_journal_depth: int,
+  cache_journal: [CacheUndo],
+  intrinsic_fv_cache: Map(int, [int]),
+  provenance: OptProvenance,
+  func_fuel: OptFuncFuel,
+  codec_enabled: bool,
+  codec_eval: (ValArena, int, int, ValId, BuiltinAtoms) -> ValRes,
+}
+
+/// Default placeholder codec evaluator returning `#typeMismatch(#codecApply)`.
+local default_codec_eval(
+  _va: ValArena,
+  _op: int,
+  _param: int,
+  _val: ValId,
+  _atoms: BuiltinAtoms,
+) -> ValRes = #err(#typeMismatch(#codecApply));
+
+/// Creates a fresh [EvalSession] (`EvalSession::new`).
+eval_session_new(
+  arena: TermArena,
+  vals: ValArena,
+  env: Map(int, ValId),
+  ports: MemoryPorts,
+  atoms: BuiltinAtoms,
+  config: EvalConfig,
+) -> EvalSession = EvalSession(
+  arena:,
+  store: coll_store_from_vals(vals),
+  families: family_arena_new(),
+  interner: opt_interner_none(),
+  env:,
+  ports:,
+  atoms:,
+  config:,
+  has_fuel: config.has_fuel,
+  fuel_left: config.fuel,
+  pure_stack: [],
+  pure_stack_is_abs: [],
+  active_fixes: [],
+  active_cap_fids: [],
+  fix_discovery: opt_fix_disc_none(),
+  outer_pending_count: 0,
+  fix_trace: OptFixTrace(active: false, trace: []),
+  tx_journal_depth: 0,
+  cache_journal: [],
+  intrinsic_fv_cache: Map(),
+  provenance: OptProvenance(active: false, tracker: prov_new(digest_zero())),
+  func_fuel: OptFuncFuel(active: false, state: func_fuel_state_new(func_fuel_table_new())),
+  codec_enabled: false,
+  codec_eval: default_codec_eval,
+);
+
+/// Attaches a canonical [StringInterner] to [s] (`EvalSession::with_interner`).
+eval_session_with_interner(s: EvalSession, interner: StringInterner) -> EvalSession = s with {
+  interner = opt_interner_some(interner),
+};
+
+/// Attaches opt-in provenance tracking anchored at [root_addr] (`EvalSession::with_provenance`).
+eval_session_with_provenance(s: EvalSession, root_addr: Digest) -> EvalSession = s with {
+  provenance = OptProvenance(active: true, tracker: prov_new(root_addr)),
+};
+
+/// Attaches a per-function `@fuel(n)` table to [s] (`EvalSession::with_func_fuel`).
+eval_session_with_func_fuel(
+  s: EvalSession,
+  table: FuncFuelTable,
+) -> EvalSession = if func_fuel_table_is_empty(table) { s } else {
+  s with { func_fuel = OptFuncFuel(active: true, state: func_fuel_state_new(table)) }
+};
+
+/// Enables definedness-`fix` attempt order tracing (`EvalSession::with_fix_trace`).
+eval_session_with_fix_trace(s: EvalSession) -> EvalSession = s with {
+  fix_trace = OptFixTrace(active: true, trace: []),
+};
+
+/// Installs a pre-populated [FamilyArena] and synchronized [CollStore] on [s].
+eval_session_with_families(s: EvalSession, store: CollStore, families: FamilyArena) -> EvalSession = s with {
+  store = store,
+  families = family_sync_store(families, store),
+};
+
+/// Installs a custom `CodecApply` callback on [s].
+eval_session_with_codec(
+  s: EvalSession,
+  codec_eval: (ValArena, int, int, ValId, BuiltinAtoms) -> ValRes,
+) -> EvalSession = s with { codec_enabled = true, codec_eval = codec_eval };
+
+/// Extracts the recorded [LineageMap] from [s] (`EvalSession::take_lineage`).
+eval_session_lineage(s: EvalSession) -> LineageMap = if s.provenance.active {
+  s.provenance.tracker.lineage
+} else { lineage_new() };
+
+/// Consumes one global evaluation fuel unit if configured (`EvalSession::consume_fuel`).
+type FuelTickRes = #ok(s: EvalSession) | #err(err: KernelError);
+
+/// Decrements `s.fuel_left` if a fuel budget is active, failing with `#outOfFuel` at zero.
+session_consume_fuel(s: EvalSession) -> FuelTickRes = if !s.has_fuel { #ok(s) } else if s.fuel_left <= 0 {
+  #err(#outOfFuel)
+} else { #ok(s with { fuel_left = s.fuel_left - 1 }) };
+
+/// Pushes an active pure-region context onto [s] (`EvalSession::push_pure_ctx`).
+session_push_pure_ctx(
+  s: EvalSession,
+  kind: PureRegionKind,
+  keypath: [ValId],
+  is_abs: bool,
+) -> EvalSession = s with {
+  pure_stack = s.pure_stack.push(PureRegionCtx(kind:, keypath:)),
+  pure_stack_is_abs = s.pure_stack_is_abs.push(is_abs),
+};
+
+/// Pops the innermost pure-region context from [s] (`EvalSession::pop_pure_ctx`).
+session_pop_pure_ctx(s: EvalSession) -> EvalSession = if s.pure_stack.len == 0 { s } else {
+  s with {
+    pure_stack = s.pure_stack.slice(0, s.pure_stack.len - 1),
+    pure_stack_is_abs = s.pure_stack_is_abs.slice(0, s.pure_stack_is_abs.len - 1),
+  }
+};
+
+/// Computes the current active keypath from the last absolute pure-region marker (`current_keypath`).
+session_current_keypath(s: EvalSession) -> [ValId] {
+  start = loop i {
+    initial .pos = 0;
+    while i < s.pure_stack_is_abs.len;
+    if s.pure_stack_is_abs[i] else #outOfBounds -> false {
+      pos' = i;
+    };
+  }.pos;
+  empty_v: [ValId] = [];
+  d_ctx = PureRegionCtx(kind: #fam, keypath: empty_v);
+  loop {
+    initial idx = start;
+    initial .out: [ValId] = [];
+    while idx < s.pure_stack.len;
+    ctx = s.pure_stack[idx] else #outOfBounds -> d_ctx;
+    out' = out.concat(ctx.keypath);
+    idx' = idx + 1;
+  }.out
+}
+
+/// Allocates a [ValNode] in `s.store.vals`, returning `(updated_session, vid)`.
+session_alloc_val(s: EvalSession, node: ValNode) -> (EvalSession, ValId) {
+  (va1, vid) = val_alloc(s.store.vals, node);
+  st1 = CollStore(
+    vals: va1,
+    pmaps: s.store.pmaps,
+    pvecs: s.store.pvecs,
+    pbytes: s.store.pbytes,
+    handles: s.store.handles,
+  );
+  (s with { store = st1 }, vid)
+}
+
+/// Allocates a `PVec` wrapping [elems] synchronized across `s.store` and `s.families` (`make_pvec`).
+session_make_pvec(s: EvalSession, elems: [ValId]) -> (EvalSession, ValId) {
+  (st1, lv) = store_pvec_vals(s.store, elems);
+  fa1 = family_sync_store(s.families, st1);
+  (s with { store = st1, families = fa1 }, lv)
+}
+
+/// Returns the missing-key atom (`#outOfBounds` vs `#notFound`) for [fid] (`miss_atom_for`).
+session_miss_atom_for(s: EvalSession, fid: FamilyId) -> (EvalSession, ValId) {
+  sym = if family_is_interval_domain(s.store, s.families, fid) { s.atoms.out_of_bounds } else {
+    s.atoms.not_found
+  };
+  session_alloc_val(s, #atom(sym, []))
+}
+
+/// Compares two keys using the session's optional interner (`EvalSession::cmp_keys`).
+session_cmp_keys(s: EvalSession, a: ValId, b: ValId) -> Ord = cmp_keys_opt(s.store.vals, a, b, s.interner);
+
+/// Sorts [keys] in ascending canonical order under [s] (`EvalSession::sort_keys`).
+session_sort_keys(s: EvalSession, keys: [ValId]) -> [ValId] {
+  n = keys.len;
+  if n <= 1 { keys } else {
+    loop {
+      initial .cur = keys;
+      initial width = 1;
+      while width < n;
+      next_a = loop {
+        initial pos = 0;
+        initial .out: [ValId] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .acc = out;
+          while l < mid || r < end;
+          take_l = if l >= mid { false } else if r >= end { true } else {
+            ka = cur[l] else #outOfBounds -> ValId(raw: 0);
+            kb = cur[r] else #outOfBounds -> ValId(raw: 0);
+            !ord_is_gt(session_cmp_keys(s, ka, kb))
+          };
+          if take_l {
+            acc' = acc.push(cur[l] else #outOfBounds -> ValId(raw: 0));
+            l' = l + 1;
+          } else {
+            acc' = acc.push(cur[r] else #outOfBounds -> ValId(raw: 0));
+            r' = r + 1;
+          };
+        }.acc;
+        pos' = end;
+      }.out;
+      cur' = next_a;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Wraps a `ValArena` update back into [s].
+session_with_va(s: EvalSession, va: ValArena) -> EvalSession = s with {
+  store = CollStore(
+    vals: va,
+    pmaps: s.store.pmaps,
+    pvecs: s.store.pvecs,
+    pbytes: s.store.pbytes,
+    handles: s.store.handles,
+  ),
+};
+
+/// Wraps a `CollStore` update back into [s] and synchronizes `s.families`.
+session_with_store(s: EvalSession, st: CollStore) -> EvalSession = s with {
+  store = st,
+  families = family_sync_store(s.families, st),
+};

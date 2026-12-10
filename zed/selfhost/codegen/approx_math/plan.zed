@@ -1,0 +1,315 @@
+//! Fail-closed Remez polynomial selection, Newton-Raphson planning, and bilinear kernel admission.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math/plan.rs
+
+import codegen.approx_math.coeffs.{PolyTier, poly_tiers};
+
+import codegen.approx_math.model.{
+  ApproxMathError,
+  ApproxMathOp,
+  ApproxMathPlan,
+  BilinearOpData,
+  NewtonOpData,
+  RemezOpData,
+  approx_budget_validate,
+  approx_domain_new,
+};
+
+import codegen.approx_math.reference.{ref_exp_f64};
+
+import codegen.approx_math.types.{
+  ApproxBudget,
+  ApproxDomain,
+  ApproxFloatKind,
+  BilinearKernelKind,
+  NewtonFuncKind,
+  NewtonStrategy,
+  RemezFuncKind,
+  RemezSpec,
+  approx_budget_abs_limit,
+  approx_budget_is_satisfied,
+  approx_budget_rel_limit,
+  approx_math_plan_domain,
+  bilinear_float_kind,
+  bilinear_kind_tag,
+  f64_abs,
+  float_kind_tag,
+  float_kind_unit_roundoff,
+  newton_func_tag,
+  poly_eval_scheme_tag,
+  remez_fits_primary_domain,
+  remez_func_tag,
+};
+
+import codegen.s1_core.str_util.{is_c_ident_continue, is_c_ident_start};
+
+import codegen.s1_core.target_info.{TargetKind, target_capability_info, target_kind_tag};
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+import num.float.{f64_to_bits};
+
+/// Validates that [sym] is a non-empty ASCII C identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+check_symbol(sym: Utf8String) -> #ok | #err(ApproxMathError) {
+  n = sym.byte_len;
+  if n == 0 { #err(#invalidSymbol("symbol must not be empty")) } else {
+    b0 = sym.byte_at(0) else #outOfBounds -> 0;
+    if !is_c_ident_start(b0) {
+      #err(#invalidSymbol("symbol must start with ASCII letter or underscore"))
+    } else {
+      bad = loop i {
+        initial .fail = false;
+        while i < n && !fail;
+        b = sym.byte_at(i) else #outOfBounds -> 0;
+        if !is_c_ident_continue(b) {
+          fail' = true;
+        };
+      }.fail;
+      if bad { #err(#invalidSymbol("symbol must contain only ASCII alphanumeric or underscore")) } else {
+        #ok
+      }
+    }
+  }
+}
+
+/// Checks target hardware FPU, `f64`, and SIMD capability predicates for [target].
+check_target_float_simd(target: TargetKind, float_kind: ApproxFloatKind, require_simd: bool) -> #ok
+  | #err(ApproxMathError) {
+  prof = target_capability_info(target);
+  if !prof.has_hw_fpu {
+    #err(#targetBlocker(target, "hw_fpu", "target lacks hardware FPU for float approximation lowering"))
+  } else if float_kind == #f64 && !prof.supports_f64 {
+    #err(#targetBlocker(target, "native_f64", "target lacks native f64 hardware support"))
+  } else if require_simd && prof.simd_lane_bits == 0 {
+    #err(#targetBlocker(target, "native_simd", "target has simd_lane_bits == 0 for vectorized approx math"))
+  } else { #ok }
+}
+
+/// Hashes one [ApproxMathOp] into [h0] matching `approx_math::plan::hash_op` bit-for-bit.
+local hash_op(h0: Hasher, op: ApproxMathOp) -> Hasher = match op {
+  #remezPoly(d) -> {
+    h1 = h0
+      .write_bytes(
+        [
+          1,
+          remez_func_tag(d.func),
+          float_kind_tag(d.float_kind),
+          if d.elide_range_reduction then 1 else 0,
+          d.degree,
+          poly_eval_scheme_tag(d.scheme),
+        ],
+      )
+      .write_u64(f64_to_bits(d.domain.lo))
+      .write_u64(f64_to_bits(d.domain.hi))
+      .write_u64(d.coeffs_bits.len);
+    loop i {
+      initial .h = h1;
+      while i < d.coeffs_bits.len;
+      h' = h.write_u64(d.coeffs_bits[i] else #outOfBounds -> 0);
+    }.h
+  },
+  #pwlLut(d) -> h0
+    .write_bytes([2, remez_func_tag(d.func), float_kind_tag(d.float_kind)])
+    .write_u64(f64_to_bits(d.domain.lo))
+    .write_u64(f64_to_bits(d.domain.hi))
+    .write_u64(d.table.segments),
+  #newtonRefine(d) -> {
+    stag, iters = match d.strategy { #refined(k) -> (1, k), #exactIeeeFallback -> (2, 0) };
+    h0.write_bytes([3, newton_func_tag(d.func), float_kind_tag(d.float_kind), stag, iters])
+  },
+  #bilinear(d) -> h0.write_bytes([4, bilinear_kind_tag(d.kind), if d.approx_opt_in then 1 else 0]),
+};
+
+/// Finalizes an [ApproxMathPlan] with its canonical framed BLAKE3 `plan_digest`.
+finish_plan(symbol: Utf8String, target: TargetKind, is_cryptosafe: bool, op: ApproxMathOp) -> ApproxMathPlan {
+  h0 = hasher_with_domain(approx_math_plan_domain())
+    .write_str(symbol)
+    .write_bytes([target_kind_tag(target), if is_cryptosafe then 1 else 0]);
+  h1 = hash_op(h0, op);
+  ApproxMathPlan(symbol:, target:, op:, is_cryptosafe:, plan_digest: h1.finish.bytes)
+}
+
+/// Computes conservative wide-domain `(abs_err, rel_err)` bounds for one polynomial [tier].
+local wide_domain_errors(
+  func: RemezFuncKind,
+  float_kind: ApproxFloatKind,
+  domain: ApproxDomain,
+  tier: PolyTier,
+) -> (f64, f64) {
+  u = float_kind_unit_roundoff(float_kind);
+  inf = 1.0 / 0.0;
+  alo = f64_abs(domain.lo);
+  ahi = f64_abs(domain.hi);
+  max_abs_x = if alo > ahi then alo else ahi;
+  match func {
+    #exp -> {
+      rel = tier.primary_rel_err + 16.0 * u;
+      abs_e = if domain.hi <= 700.0 then rel * ref_exp_f64(domain.hi) else inf;
+      (abs_e, rel)
+    },
+    #sin -> {
+      lim = if float_kind == #f64 then 1.0e5 else 1.0e3;
+      if max_abs_x > lim { (inf, inf) } else {
+        base = if tier.primary_abs_err > 1.2e-7 then tier.primary_abs_err else 1.2e-7;
+        (base + max_abs_x * 64.0 * u, inf)
+      }
+    },
+    #cos -> {
+      lim = if float_kind == #f64 then 1.0e5 else 1.0e3;
+      if max_abs_x > lim { (inf, inf) } else {
+        base = if tier.primary_abs_err > 1.2e-7 then tier.primary_abs_err else 1.2e-7;
+        (base + max_abs_x * 64.0 * u, inf)
+      }
+    },
+    #tanh -> (tier.primary_abs_err + 16.0 * u, tier.primary_rel_err + 16.0 * u),
+    #sigmoid -> {
+      abs_e = 2.0e-9 + 16.0 * u;
+      rel_ok = if float_kind == #f64 then domain.lo >= -700.0 else domain.lo >= -85.0;
+      (abs_e, if rel_ok then 2.0e-9 + 16.0 * u else inf)
+    },
+    #gelu -> (5.0e-4 + 16.0 * u, inf),
+  }
+}
+
+/// Converts a slice of `f64` coefficients into canonical IEEE 754 `u64` bit patterns.
+local coeffs_to_bits(cs: [f64]) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < cs.len;
+    out' = out.push(f64_to_bits(cs[i] else #outOfBounds -> 0.0));
+  }.out
+}
+
+/// Selects the minimum-degree vectorized Remez minimax polynomial plan satisfying `spec.budget`.
+select_remez_plan(symbol: Utf8String, spec: RemezSpec, target: TargetKind, is_cryptosafe: bool) -> #ok(
+  ApproxMathPlan,
+)
+  | #err(ApproxMathError) {
+  c1 = check_symbol(symbol);
+  c2 = approx_domain_new(spec.domain.lo, spec.domain.hi);
+  c3 = approx_budget_validate(spec.budget, spec.float_kind);
+  c4 = check_target_float_simd(target, spec.float_kind, true);
+  match c1 {
+    #err(e) -> #err(e),
+    #ok -> match c2 {
+      #err(e) -> #err(e),
+      #ok(_) -> if is_cryptosafe { #err(#cryptosafeApproxForbidden) } else {
+        match c3 {
+          #err(e) -> #err(e),
+          #ok -> match c4 { #err(e) -> #err(e), #ok -> select_remez_tier(symbol, spec, target) },
+        }
+      },
+    },
+  }
+}
+
+/// Scans polynomial tiers in ascending degree order to pick the first satisfying `spec.budget`.
+local select_remez_tier(symbol: Utf8String, spec: RemezSpec, target: TargetKind) -> #ok(ApproxMathPlan)
+  | #err(ApproxMathError) {
+  elide = remez_fits_primary_domain(spec.func, spec.domain);
+  u = float_kind_unit_roundoff(spec.float_kind);
+  tiers = poly_tiers(spec.func);
+  r = loop i {
+    initial .best = 1.0 / 0.0;
+    initial .hit: #none | #some(ApproxMathPlan) = #none;
+    while i < tiers.len && match hit { #none -> true, #some(_) -> false };
+    t = tiers[i]
+      else #outOfBounds -> PolyTier(degree: 0, coeffs: [], primary_abs_err: 1.0, primary_rel_err: 1.0);
+    abs_e, rel_e = if elide { (t.primary_abs_err + 16.0 * u, t.primary_rel_err + 16.0 * u) } else {
+      wide_domain_errors(spec.func, spec.float_kind, spec.domain, t)
+    };
+    metric = match spec.budget {
+      #abs(_) -> abs_e,
+      #rel(_) -> rel_e,
+      #both(_, _) -> if abs_e > rel_e then abs_e else rel_e,
+    };
+    if metric < best {
+      best' = metric;
+    };
+    if approx_budget_is_satisfied(spec.budget, abs_e, rel_e) {
+      op = #remezPoly(
+        RemezOpData(
+          func: spec.func,
+          float_kind: spec.float_kind,
+          domain: spec.domain,
+          elide_range_reduction: elide,
+          degree: t.degree,
+          coeffs_bits: coeffs_to_bits(t.coeffs),
+          scheme: spec.scheme,
+          proved_max_abs_err: abs_e,
+          proved_max_rel_err: rel_e,
+        ),
+      );
+      hit' = #some(finish_plan(symbol, target, false, op));
+    };
+  };
+  match r.hit { #some(p) -> #ok(p), #none -> #err(#errorExceedsBudget(r.best)) }
+}
+
+/// Selects the minimum Newton-Raphson refinement count (`0..=2`) or exact IEEE fallback.
+select_newton_plan(
+  symbol: Utf8String,
+  func: NewtonFuncKind,
+  float_kind: ApproxFloatKind,
+  budget: ApproxBudget,
+  target: TargetKind,
+  is_cryptosafe: bool,
+) -> #ok(ApproxMathPlan) | #err(ApproxMathError) {
+  match check_symbol(symbol) {
+    #err(e) -> #err(e),
+    #ok -> if is_cryptosafe { #err(#cryptosafeApproxForbidden) } else {
+      match approx_budget_validate(budget, float_kind) {
+        #err(e) -> #err(e),
+        #ok -> match check_target_float_simd(target, float_kind, true) {
+          #err(e) -> #err(e),
+          #ok -> match (approx_budget_rel_limit(budget), approx_budget_abs_limit(budget)) {
+            (rel_limit, #none) -> match rel_limit {
+              #none -> #err(#errorExceedsBudget(1.0 / 0.0)),
+              rl -> {
+                u = float_kind_unit_roundoff(float_kind);
+                b0, b1, b2 = match func {
+                  #rcp -> (1.05e-2 + 8.0 * u, 1.05e-4 + 8.0 * u, 1.10e-8 + 16.0 * u),
+                  _ -> (3.50e-2 + 8.0 * u, 1.80e-3 + 8.0 * u, 5.00e-6 + 16.0 * u),
+                };
+                strat, err_b = if b0 <= rl { (#refined(0), b0) } else if b1 <= rl {
+                  (#refined(1), b1)
+                } else if b2 <= rl { (#refined(2), b2) } else { (#exactIeeeFallback, u) };
+                op = #newtonRefine(
+                  NewtonOpData(func:, float_kind:, strategy: strat, proved_max_rel_err: err_b),
+                );
+                #ok(finish_plan(symbol, target, false, op))
+              },
+            },
+            _ -> #err(#errorExceedsBudget(1.0 / 0.0)),
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Validates and constructs an [ApproxMathPlan] for a native bilinear multiplication kernel.
+plan_bilinear_kernel(
+  symbol: Utf8String,
+  kind: BilinearKernelKind,
+  target: TargetKind,
+  approx_opt_in: bool,
+  is_cryptosafe: bool,
+) -> #ok(ApproxMathPlan) | #err(ApproxMathError) {
+  match check_symbol(symbol) {
+    #err(e) -> #err(e),
+    #ok -> match bilinear_float_kind(kind) {
+      #none -> #ok(
+        finish_plan(symbol, target, is_cryptosafe, #bilinear(BilinearOpData(kind:, approx_opt_in:))),
+      ),
+      fk -> if is_cryptosafe { #err(#cryptosafeApproxForbidden) } else if !approx_opt_in {
+        #err(#strictFloatBilinearForbidden(kind))
+      } else {
+        match check_target_float_simd(target, fk, false) {
+          #err(e) -> #err(e),
+          #ok -> #ok(finish_plan(symbol, target, false, #bilinear(BilinearOpData(kind:, approx_opt_in:)))),
+        }
+      },
+    },
+  }
+}

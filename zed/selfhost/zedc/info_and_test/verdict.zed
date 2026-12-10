@@ -1,0 +1,297 @@
+//! Content-addressed α-invariant test verdict keys and checksummed pass records for `zedc test` / `zedc doc`.
+//!
+//! Mirrors: crates/zedc/src/info_and_test/verdict.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import zedc.commands.{zedc_version};
+
+import zedc.core.json_writer.{jw_begin_arr, jw_end_arr, jw_finish, jw_new, jw_str_val};
+
+import zedc.lsp_json_lex.{json_as_arr, json_as_str};
+
+import zedc.lsp_json_parse.{parse_json};
+
+import zir.hash.{alpha_hash_funcs, alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+/// Cache control options shared by `zedc test` and `zedc doc`.
+///
+/// Mirrors `CacheOptions`.
+///
+/// ## Fields
+/// - [no_cache]: Re-execute pure cases and refresh saved verdicts when `true`.
+/// - [cache_dir]: Optional override directory path.
+struct CacheOptions { no_cache: bool, cache_dir: Utf8String | #none }
+
+/// Returns default [CacheOptions] (`no_cache = false`, `cache_dir = #none`).
+///
+/// ## Returns
+/// Default [CacheOptions].
+cache_options_default() -> CacheOptions = CacheOptions(no_cache: false, cache_dir: #none);
+
+/// In-memory model of the persistent content-addressed verdict cache.
+///
+/// Mirrors `verdict::Cache`.
+///
+/// ## Fields
+/// - [records]: Map from 64-character key hex to serialized JSON verdict record.
+/// - [bypass]: When `true`, reads always miss.
+struct VerdictCache { records: Map(Utf8String, Utf8String), bypass: bool }
+
+/// Creates an empty [VerdictCache] honoring [opts].
+///
+/// ## Params
+/// - [opts]: Cache options.
+///
+/// ## Returns
+/// Empty [VerdictCache].
+verdict_cache_new(opts: CacheOptions) -> VerdictCache = VerdictCache(records: Map(), bypass: opts.no_cache);
+
+/// Computes the framed `Domain::Cert` BLAKE3 checksum for `(key_hex, actual, expected)`.
+///
+/// Mirrors `verdict::checksum_for` bit-for-bit.
+///
+/// ## Params
+/// - [key_hex]: 64-char hex verdict key.
+/// - [actual]: Recorded surface actual output.
+/// - [expected]: Recorded surface expected output.
+///
+/// ## Returns
+/// 64-char lowercase hex checksum.
+verdict_checksum_for(key_hex: Utf8String, actual: Utf8String, expected: Utf8String) -> Utf8String {
+  h0 = hasher_new(#cert).write_str(key_hex).write_str(actual).write_str(expected);
+  h0.finish.to_hex
+}
+
+/// Encodes a checksummed 4-tuple verdict record JSON array `[key, actual, expected, checksum]`.
+///
+/// Mirrors the payload written by `Cache::write`.
+///
+/// ## Params
+/// - [key_hex]: 64-char hex verdict key.
+/// - [actual]: Actual surface string.
+/// - [expected]: Expected surface string.
+///
+/// ## Returns
+/// Canonical JSON array string.
+verdict_encode_record(key_hex: Utf8String, actual: Utf8String, expected: Utf8String) -> Utf8String {
+  chk = verdict_checksum_for(key_hex, actual, expected);
+  w0 = jw_str_val(jw_begin_arr(jw_new()), key_hex);
+  w1 = jw_str_val(jw_str_val(jw_str_val(w0, actual), expected), chk);
+  jw_finish(jw_end_arr(w1))
+}
+
+/// Decodes and cryptographically verifies a JSON verdict record for [key_hex].
+///
+/// Mirrors `Cache::read` validation.
+///
+/// ## Params
+/// - [key_hex]: Expected 64-char hex verdict key.
+/// - [payload]: Serialized JSON record.
+///
+/// ## Returns
+/// `(actual, expected)` pair when key and BLAKE3 checksum match, else `#none`.
+verdict_decode_and_verify(key_hex: Utf8String, payload: Utf8String) -> (Utf8String, Utf8String) | #none {
+  match parse_json(payload) {
+    #err(_) -> #none,
+    #ok(doc) -> match json_as_arr(doc, doc.root) {
+      #none -> #none,
+      xs -> if xs.len != 4 { #none } else {
+        k0 = json_as_str(doc, xs[0] else #outOfBounds -> -1);
+        a0 = json_as_str(doc, xs[1] else #outOfBounds -> -1);
+        b0 = json_as_str(doc, xs[2] else #outOfBounds -> -1);
+        c0 = json_as_str(doc, xs[3] else #outOfBounds -> -1);
+        match k0 {
+          #none -> #none,
+          saved -> match a0 {
+            #none -> #none,
+            a -> match b0 {
+              #none -> #none,
+              b -> match c0 {
+                #none -> #none,
+                chk -> {
+                  ok = saved == key_hex && chk == verdict_checksum_for(key_hex, a, b);
+                  if ok then (a, b) else #none
+                },
+              },
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Reads and verifies a verdict entry for [key] from [cache].
+///
+/// Mirrors `Cache::read`.
+///
+/// ## Params
+/// - [cache]: Active verdict cache.
+/// - [key]: Content-addressed digest key.
+///
+/// ## Returns
+/// `(actual, expected)` on verified hit, else `#none`.
+verdict_cache_read(cache: VerdictCache, key: Digest) -> (Utf8String, Utf8String) | #none {
+  if cache.bypass { #none } else {
+    kh = key.to_hex;
+    match cache.records.get(kh) { #notFound -> #none, payload -> verdict_decode_and_verify(kh, payload) }
+  }
+}
+
+/// Inserts a checksummed verdict entry for [key] into [cache].
+///
+/// Mirrors `Cache::write`.
+///
+/// ## Params
+/// - [cache]: Active verdict cache.
+/// - [key]: Content-addressed digest key.
+/// - [actual]: Recorded actual output.
+/// - [expected]: Recorded expected output.
+///
+/// ## Returns
+/// Updated [VerdictCache].
+verdict_cache_write(
+  cache: VerdictCache,
+  key: Digest,
+  actual: Utf8String,
+  expected: Utf8String,
+) -> VerdictCache {
+  kh = key.to_hex;
+  payload = verdict_encode_record(kh, actual, expected);
+  cache with { records = cache.records.set(kh, payload) }
+}
+
+/// Per-unit α-invariant ZIR key table used to key pure test rows and property trials.
+///
+/// Mirrors `UnitKeys`.
+///
+/// ## Fields
+/// - [module_digest]: Domain-separated unit key digest.
+/// - [pure]: Map from `SymId.raw` to per-function α-ZIR [Digest] for pure functions only.
+struct UnitKeys { module_digest: Digest, pure: Map(int, Digest) }
+
+/// Builds a [UnitKeys] index directly from [mod_alpha], [mode], [stack_limit], and [pure_entries].
+///
+/// Mirrors `UnitKeys::new` digest framing bit-for-bit.
+///
+/// ## Params
+/// - [mod_alpha]: Module α-ZIR digest.
+/// - [mode]: Active syntax polarity.
+/// - [stack_limit]: Configured stack limit.
+/// - [pure_entries]: `(SymId, func_alpha_digest)` pairs for pure functions.
+///
+/// ## Returns
+/// Initialized [UnitKeys].
+unit_keys_build(
+  mod_alpha: Digest,
+  mode: SyntaxMode,
+  stack_limit: int,
+  pure_entries: [(SymId, Digest)],
+) -> UnitKeys {
+  h0 = hasher_new(#cert).write_str("zedc.verdict.v1").write_str(zedc_version());
+  h1 = h0.write_digest(mod_alpha).write_bool(mode == #dotAssign).write_u32(stack_limit);
+  pure_map = loop i {
+    initial .m: Map(int, Digest) = Map();
+    while i < pure_entries.len;
+    m' = match pure_entries[i] {
+      #outOfBounds -> m,
+      pair -> {
+        (sym, dig) = pair;
+        m.set(sym.raw, dig)
+      },
+    };
+  }.m;
+  UnitKeys(module_digest: h1.finish, pure: pure_map)
+}
+
+/// Builds a [UnitKeys] index directly from a ZIR [module] and pure `(SymId, FuncId)` mappings.
+///
+/// ## Params
+/// - [m]: Elaborated ZIR module.
+/// - [it]: Symbol interner.
+/// - [mode]: Syntax mode.
+/// - [stack_limit]: Stack limit.
+/// - [pure_funcs]: Pure `(SymId, FuncId)` pairs.
+///
+/// ## Returns
+/// `#ok(UnitKeys)` or `#err(reason)`.
+unit_keys_from_zir(
+  m: ZirModule,
+  it: StringInterner,
+  mode: SyntaxMode,
+  stack_limit: int,
+  pure_funcs: [(SymId, int)],
+) -> #ok(UnitKeys) | #err(Utf8String) {
+  match alpha_hash_module(m, it) {
+    #err(_) -> #err("failed to hash test module ZIR"),
+    mod_dig -> match alpha_hash_funcs(m, it) {
+      #err(_) -> #err("failed to hash test functions"),
+      fhashes -> {
+        entries = loop i {
+          initial .acc: [(SymId, Digest)] = [];
+          while i < pure_funcs.len;
+          acc' = match pure_funcs[i] {
+            #outOfBounds -> acc,
+            pair -> {
+              (sym, fid) = pair;
+              match fhashes.get(fid) { #notFound -> acc, dig -> acc.push((sym, dig)) }
+            },
+          };
+        }.acc;
+        #ok(unit_keys_build(mod_dig, mode, stack_limit, entries))
+      },
+    },
+  }
+}
+
+/// Computes the deterministic verdict cache digest for `(tag, names, salt)`, returning `#none` if any
+/// referenced symbol is impure (not present in `keys.pure`).
+///
+/// Mirrors `UnitKeys::key` bit-for-bit.
+///
+/// ## Params
+/// - [keys]: Prebuilt [UnitKeys].
+/// - [tag]: Case tag (`"row"`, `"property"`, `"fence"`).
+/// - [names]: Referenced pure function symbols.
+/// - [salt]: Additional `u64` salt words (e.g. `[seed, trials]`).
+///
+/// ## Returns
+/// 32-byte [Digest], or `#none` when uncacheable.
+unit_keys_compute(keys: UnitKeys, tag: Utf8String, names: [SymId], salt: [int]) -> Digest | #none {
+  h0 = hasher_new(#cert).write_digest(keys.module_digest).write_str(tag);
+  s1 = loop i {
+    initial .h = h0;
+    initial .ok = true;
+    while i < names.len && ok;
+    match names[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      sym -> match keys.pure.get(sym.raw) {
+        #notFound -> {
+          ok' = false;
+        },
+        dig -> {
+          h' = h.write_digest(dig);
+        },
+      },
+    };
+  };
+  if !s1.ok { #none } else {
+    h_end = loop j {
+      initial .h = s1.h;
+      while j < salt.len;
+      h' = h.write_u64(salt[j] else #outOfBounds -> 0);
+    }.h;
+    h_end.finish
+  }
+}

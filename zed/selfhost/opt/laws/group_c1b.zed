@@ -1,0 +1,309 @@
+//! Group C1b algebraic laws (Law 14: `GenUnfoldingPeel`, Law 15: `GenKeyOnlySplit`).
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_c1b.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed directly over
+//! live `ZirModule`. Generator peel helpers live in `opt.laws.group_c1b_peel` and the shared fold-branch
+//! matcher lives in `opt.laws.group_c1b_fold`.
+//!
+//! ## Invariants
+//! - Law 14 peels only inclusive, init-carrying, closure-step `#prefixScan`s whose step lambda has arity
+//!   `(2, 1)` and cannot fail; a `#rangeMake` peel carries a Farkas witness for `lo <= lo < hi_excl`.
+//! - Law 15 strips only a pure-total, collision-free `val_fn` from a same-region `#reindex` under `*Len`.
+
+import opt.laws.clone.{node_span};
+
+import opt.laws.group_b2.{b2_const_i64, b2_is_concrete_non_atom_type};
+
+import opt.laws.group_c1b_peel.{PeelOut, peel_fail, peel_literal_seq, peel_range_make};
+
+import opt.laws.guards.{
+  debug_filter_allows,
+  is_pure_total_lambda_val,
+  lambda_arity,
+  lambda_body_of,
+  region_cannot_fail,
+  value_non_atom_pure,
+};
+
+import opt.laws.index.{
+  ModuleIndex,
+  RegionNodePair,
+  collect_prim_nodes_raw,
+  idx_const_of,
+  idx_is_single_use,
+  idx_producer,
+  idx_remap_of,
+};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_visit,
+  batch_downgrade_unique,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{batch_emit_apply_indirect, batch_emit_const, batch_emit_prim};
+
+import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.remap.{ZirReindexMeta};
+
+/// `#prefixScan` flag: an explicit initial accumulator is present (`SCAN_FLAG_HAS_INIT`).
+local scan_flag_has_init() -> int = 16;
+
+/// `#prefixScan` direction/strategy bits (`SCAN_DIR_STRATEGY_MASK = 0x0F`).
+local scan_dir_strategy_mask() -> int = 15;
+
+/// `#prefixScan` packed fast-op bits (`SCAN_FAST_OP_MASK = 0x1F << 5`).
+local scan_fast_op_mask() -> int = 992;
+
+/// `#prefixScan` flag: the accumulator may carry failure atoms (`SCAN_FLAG_ALLOW_ATOM_ACC`).
+local scan_flag_allow_atom_acc() -> int = 1024;
+
+/// Law 14 (`GenUnfoldingPeel`): peels the first element of a `#rangeMake` or literal sequence feeding an
+/// inclusive `#prefixScan`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_gen_unfolding_peel(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes_raw(m, #prefixScan);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if can_v {
+      (m2, b2) = try_peel_gen_one(cur_m, idx, config, b1, p.region, p.node);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Returns `true` iff [flags] select a plain inclusive, init-carrying closure scan.
+local peel_flags_ok(flags: int) -> bool = bitAnd(flags, scan_dir_strategy_mask()) == 0
+  && bitAnd(flags, scan_flag_has_init()) != 0
+  && bitAnd(flags, scan_fast_op_mask()) == 0
+  && bitAnd(flags, scan_flag_allow_atom_acc()) == 0;
+
+/// Returns `true` iff [sv] is a `(2, 1)`-arity lambda whose body cannot fail.
+local step_lambda_ok(m: ZirModule, idx: ModuleIndex, sv: int) -> bool {
+  arity_ok = match lambda_arity(m, idx, sv) { #some((2, 1)) -> true, _ -> false };
+  body = lambda_body_of(m, idx, sv);
+  arity_ok && body >= 0 && region_cannot_fail(idx, body)
+}
+
+/// Matches the Law 14 `#prefixScan` shape and returns `(flags, coll_nid)` (`coll_nid == -1` on mismatch).
+local match_peel(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  inputs: [int],
+  outputs: [int],
+  inner_ok: bool,
+  sp: Span,
+) -> (int, int) = match b2_const_i64(m, idx, get_int(inputs, 1, -1)) {
+  #none -> (0, -1),
+  #some(flags) -> {
+    init_v = get_int(inputs, 3, -1);
+    init_const = !(idx_const_of(idx, m, init_v) is #none);
+    shape = inputs.len == 4
+      && outputs.len == 1
+      && inner_ok
+      && peel_flags_ok(flags)
+      && init_const
+      && value_non_atom_pure(m, idx, init_v)
+      && step_lambda_ok(m, idx, get_int(inputs, 2, -1));
+    cid = if shape then idx_producer(idx, get_int(inputs, 0, -1)) else -1;
+    ok = cid >= 0
+      && !batch_is_dead(batch, cid)
+      && debug_filter_allows(#genUnfoldingPeel, [node_span(m, cid), sp], config);
+    (flags, if ok then cid else -1)
+  },
+};
+
+/// Attempts Law 14 on one `#prefixScan` node [nid] in region [rid] (`try_peel_gen_one`).
+local try_peel_gen_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  nid: int,
+) -> (ZirModule, RewriteBatch) {
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  sp = node_span(m, nid);
+  out0 = get_int(outputs, 0, -1);
+  out_fact = edge_fact_of(m, out0);
+  match out_fact.ty {
+    #array(inner_ty) -> {
+      inner_ok = b2_is_concrete_non_atom_type(inner_ty);
+      (flags, coll_nid) = match_peel(m, idx, config, batch, inputs, outputs, inner_ok, sp);
+      if coll_nid < 0 || coll_nid >= m.nodes.len { (m, batch) } else {
+        cnd = m.nodes[coll_nid] else #outOfBounds -> default_node();
+        peeled = match cnd.kind {
+          #prim(#rangeMake(inc)) -> peel_range_make(m, idx, batch, rid, nid, coll_nid, inc, sp),
+          #prim(#arrayMake) -> peel_literal_seq(m, idx, batch, rid, nid, coll_nid, #arrayMake, sp),
+          #prim(#seqMake) -> peel_literal_seq(m, idx, batch, rid, nid, coll_nid, #seqMake, sp),
+          _ -> peel_fail(m, batch),
+        };
+        if !peeled.ok { (m, batch) } else {
+          elem_fact = edge_fact_typed(inner_ty);
+          emit_peeled_scan(peeled, nid, coll_nid, inputs, out0, flags, rid, elem_fact, out_fact, sp)
+        }
+      }
+    },
+    _ -> (m, batch),
+  }
+}
+
+/// Emits `SeqConcat(SeqMake([step(init, x0)]), PrefixScan(rest, flags, step, step(init, x0)))`.
+local emit_peeled_scan(
+  p: PeelOut,
+  nid: int,
+  coll_nid: int,
+  inputs: [int],
+  out_v: int,
+  flags: int,
+  rid: int,
+  elem_fact: EdgeFact,
+  out_fact: EdgeFact,
+  sp: Span,
+) -> (ZirModule, RewriteBatch) {
+  step_v = batch_resolve(p.b, get_int(inputs, 2, -1));
+  init_v = batch_resolve(p.b, get_int(inputs, 3, -1));
+  m0 = batch_downgrade_unique(p.m, step_v);
+  (m1, b1, _, init1) = batch_emit_apply_indirect(m0, p.b, rid, nid, [step_v, init_v, p.first], elem_fact, sp);
+  (m2, b2, _, head) = batch_emit_prim(m1, b1, rid, nid, #seqMake, [init1], out_fact, sp);
+  (m3, b3, _, flags_v) = batch_emit_const(m2, b2, rid, nid, #int(flags), edge_fact_typed(#int), sp);
+  tail_in = [p.rest, flags_v, step_v, init1];
+  (m4, b4, _, tail) = batch_emit_prim(m3, b3, rid, nid, #prefixScan, tail_in, out_fact, sp);
+  (m5, b5, _, joined) = batch_emit_prim(m4, b4, rid, nid, #seqConcat, [head, tail], out_fact, sp);
+  b6 = batch_add_matched(batch_mark_dead(batch_substitute(b5, out_v, joined), nid), coll_nid);
+  (m5, batch_record_fire(b6, nid, #genUnfoldingPeel, #controlRewrite(nid, #some(coll_nid)), p.linear))
+}
+
+/// Law 15 (`GenKeyOnlySplit`): strips an unused pure-total `val_fn` from `#reindex` under `*Len`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_gen_key_only_split(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  ops: [PrimOp] = [#arrayLen, #mapLen, #setLen, #rangeLen];
+  outer = loop oi {
+    initial .m_o = m;
+    initial .b_o = batch;
+    while oi < ops.len;
+    op = ops[oi] else #outOfBounds -> #arrayLen;
+    cands = collect_prim_nodes_raw(m_o, op);
+    res = loop i {
+      initial .cur_m = m_o;
+      initial .cur_b = b_o;
+      while i < cands.len;
+      p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+      (b1, can_v) = batch_can_visit(cur_b, p.node);
+      if can_v {
+        (m2, b2) = try_key_only_one(cur_m, idx, config, b1, p.region, p.node, op);
+        cur_m' = m2;
+        cur_b' = b2;
+      } else {
+        cur_b' = b1;
+      };
+    };
+    m_o' = res.cur_m;
+    b_o' = res.cur_b;
+  };
+  (outer.m_o, outer.b_o)
+}
+
+/// Attempts Law 15 on one `*Len` node [nid] in region [rid] (`try_key_only_one`).
+local try_key_only_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  nid: int,
+  len_op: PrimOp,
+) -> (ZirModule, RewriteBatch) {
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  in0 = get_int(inputs, 0, -1);
+  rn = if inputs.len == 1 && outputs.len == 1 then idx_producer(idx, in0) else -1;
+  if rn < 0 || rn >= m.nodes.len || batch_is_dead(batch, rn) { (m, batch) } else {
+    r_node = m.nodes[rn] else #outOfBounds -> default_node();
+    is_reidx = match r_node.kind { #prim(#reindex) -> true, _ -> false };
+    match idx_remap_of(idx, m, rn) {
+      #none -> (m, batch),
+      #some(r_info) -> match r_info.op {
+        #reindex(meta) -> {
+          r_in = node_inputs_arr(m, rn);
+          sp_n = node_span(m, nid);
+          sp_r = node_span(m, rn);
+          ok = meta.has_val_fn
+            && r_node.region == rid
+            && is_reidx
+            && !r_info.may_collide
+            && r_in.len == 3
+            && is_pure_total_lambda_val(m, idx, get_int(r_in, 2, -1))
+            && debug_filter_allows(#genKeyOnlySplit, [sp_r, sp_n], config);
+          if !ok { (m, batch) } else {
+            r_fact = edge_fact_of(m, in0);
+            ko_in = [batch_resolve(batch, get_int(r_in, 0, -1)), batch_resolve(batch, get_int(r_in, 1, -1))];
+            (m1, b1, ko_nid, ko_val) = batch_emit_prim(m, batch, rid, nid, #reindex, ko_in, r_fact, sp_r);
+            ko_meta = ZirReindexMeta(move_kind: meta.move_kind, has_val_fn: false);
+            m2 = m1 with { remaps = m1.remaps.push(r_info with { node = ko_nid, op = #reindex(ko_meta) }) };
+            out0 = get_int(outputs, 0, -1);
+            out_fact = edge_fact_of(m2, out0);
+            (m3, b2, _, new_len) = batch_emit_prim(m2, b1, rid, nid, len_op, [ko_val], out_fact, sp_n);
+            b3 = batch_add_matched(batch_mark_dead(batch_substitute(b2, out0, new_len), nid), rn);
+            b4 = if idx_is_single_use(idx, in0) then batch_mark_dead(b3, rn) else b3;
+            (m3, batch_record_fire(b4, nid, #genKeyOnlySplit, #fuse(nid, rn), #none))
+          }
+        },
+        _ -> (m, batch),
+      },
+    }
+  }
+}

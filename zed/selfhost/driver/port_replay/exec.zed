@@ -1,0 +1,285 @@
+//! Per-step wave recording, strict offline replay, and post-boundary live continuation step executors.
+//!
+//! Mirrors: crates/zed-driver/src/port_replay/exec.rs (`R5-01a/test-doubles`, `design/03-06 §6.10`).
+
+import driver.s2_core.text.{bytes_list_eq};
+
+import driver.s2_core.types.{DriverError};
+
+import hash.hasher.{hasher_with_domain};
+
+import resolve.deps.text.{int_to_str};
+
+import zir.arr.{get_int};
+
+/// Canonical wave stamp `(wave_epoch, arrival_seq)` ordering deterministic wave boundaries.
+///
+/// ## Fields
+/// - [wave_epoch]: Monotonic wave epoch counter.
+/// - [arrival_seq]: Arrival sequence number within epoch.
+struct ReplayWaveStamp { wave_epoch: int, arrival_seq: int }
+
+/// Compares two [ReplayWaveStamp]s lexicographically (`-1`, `0`, `1`).
+///
+/// ## Params
+/// - [a]: Left stamp.
+/// - [b]: Right stamp.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+wave_stamp_cmp(a: ReplayWaveStamp, b: ReplayWaveStamp) -> int {
+  if a.wave_epoch < b.wave_epoch { -1 } else if a.wave_epoch > b.wave_epoch { 1 } else if a.arrival_seq
+    < b.arrival_seq { -1 } else if a.arrival_seq > b.arrival_seq { 1 } else { 0 }
+}
+
+/// One deterministic port interaction step executed inside a wave batch (`WaveScriptStep`).
+///
+/// ## Variants
+/// - [#wsStdout([int])]: Write bytes to `stdout`.
+/// - [#wsStderr([int])]: Write bytes to `stderr`.
+/// - [#wsFileRead(Utf8String)]: Read regular file at path.
+/// - [#wsFileWrite(Utf8String, [int])]: Write regular file at path.
+/// - [#wsClock]: Read virtual deterministic clock.
+/// - [#wsRandom([int], int)]: Draw deterministic bytes for `(keypath, len)`.
+/// - [#wsPolicyCheck(Utf8String, Utf8String, int)]: `(kind, target, outcome_code)`.
+type WaveScriptStep = #wsStdout([int])
+  | #wsStderr([int])
+  | #wsFileRead(Utf8String)
+  | #wsFileWrite(Utf8String, [int])
+  | #wsClock
+  | #wsRandom([int], int)
+  | #wsPolicyCheck(Utf8String, Utf8String, int);
+
+/// Single wave-log event recorded during `record_waves` and verified during `replay_waves`.
+///
+/// ## Variants
+/// - [#weBoundary(ReplayWaveStamp, int)]: Wave boundary marker `(stamp, input_digest)`.
+/// - [#weStdout([int])]: Recorded stdout bytes.
+/// - [#weStderr([int])]: Recorded stderr bytes.
+/// - [#weFileRead(Utf8String, [int], bool)]: `(path, bytes, found)`.
+/// - [#weFileWrite(Utf8String, [int])]: `(path, bytes)`.
+/// - [#weClock(int)]: Recorded monotonic clock timestamp.
+/// - [#weRandom([int], int, [int])]: `(keypath, draw_index, bytes)`.
+/// - [#wePolicy(Utf8String, Utf8String, int, int)]: `(kind, target, clock_ns, outcome_code)`.
+type WaveLogEvent = #weBoundary(ReplayWaveStamp, int)
+  | #weStdout([int])
+  | #weStderr([int])
+  | #weFileRead(Utf8String, [int], bool)
+  | #weFileWrite(Utf8String, [int])
+  | #weClock(int)
+  | #weRandom([int], int, [int])
+  | #wePolicy(Utf8String, Utf8String, int, int);
+
+/// Deterministic observable output captured for one executed or replayed wave (`WaveOutcome`).
+///
+/// ## Fields
+/// - [stamp]: Wave boundary stamp.
+/// - [stdout]: Concatenated `stdout` bytes.
+/// - [stderr]: Concatenated `stderr` bytes.
+/// - [read_bytes]: Payloads returned by file reads.
+/// - [clock_ns]: Monotonic clock timestamps observed.
+/// - [random_draws]: Deterministic random byte draws observed.
+/// - [policy_outcomes]: Policy outcome codes observed.
+/// - [failure_atoms]: Failure atom IDs observed by handled faults.
+struct WaveOutcome {
+  stamp: ReplayWaveStamp,
+  stdout: [int],
+  stderr: [int],
+  read_bytes: [[int]],
+  clock_ns: [int],
+  random_draws: [[int]],
+  policy_outcomes: [int],
+  failure_atoms: [int],
+}
+
+/// Creates an empty [WaveOutcome] anchored at [stamp].
+///
+/// ## Params
+/// - [stamp]: Wave boundary stamp.
+///
+/// ## Returns
+/// Empty [WaveOutcome].
+wave_outcome_new(stamp: ReplayWaveStamp) -> WaveOutcome = WaveOutcome(
+  stamp:,
+  stdout: [],
+  stderr: [],
+  read_bytes: [],
+  clock_ns: [],
+  random_draws: [],
+  policy_outcomes: [],
+  failure_atoms: [],
+);
+
+/// Pure deterministic mock port host state backing `record_waves` and live `Continue` handoff.
+///
+/// ## Fields
+/// - [files]: Virtual file contents keyed by normalized path.
+/// - [clock_ns]: Current virtual monotonic clock in nanoseconds.
+/// - [clock_step_ns]: Increment applied on each clock read.
+/// - [seed]: Deterministic PRNG seed.
+/// - [draw_counters]: Per-keypath draw counter string key -> count.
+struct MockHostState {
+  files: Map(Utf8String, [int]),
+  clock_ns: int,
+  clock_step_ns: int,
+  seed: int,
+  draw_counters: Map(Utf8String, int),
+}
+
+/// Creates a deterministic [MockHostState] with initial clock [clock_ns], step [step_ns], and [seed].
+///
+/// ## Params
+/// - [clock_ns]: Starting monotonic clock.
+/// - [step_ns]: Step per clock read.
+/// - [seed]: Deterministic seed.
+///
+/// ## Returns
+/// Fresh [MockHostState].
+mock_host_new(clock_ns: int, step_ns: int, seed: int) -> MockHostState = MockHostState(
+  files: Map(),
+  clock_ns:,
+  clock_step_ns: step_ns,
+  seed:,
+  draw_counters: Map(),
+);
+
+/// Computes deterministic keypath draw key string `"k0.k1..."`.
+local keypath_key(kp: [int]) -> Utf8String = loop i {
+  initial .acc = "";
+  while i < kp.len;
+  p = int_to_str(get_int(kp, i, 0));
+  acc' = if i == 0 then p else acc ++ "." ++ p;
+}.acc;
+
+/// Derives [len] deterministic bytes from `(seed, keypath, draw_index)` via framed BLAKE3.
+local draw_deterministic_bytes(seed: int, kp: [int], draw_idx: int, len: int) -> [int] {
+  h0 = hasher_with_domain("zed.port_replay.random.v1").write_u64(seed).write_u64(draw_idx).write_u64(kp.len);
+  h1 = loop i {
+    initial .cur = h0;
+    while i < kp.len;
+    cur' = cur.write_u64(get_int(kp, i, 0));
+  }.cur;
+  dig = h1.finish.as_bytes;
+  loop i {
+    initial .out: [int] = [];
+    while i < len;
+    out' = out.push(get_int(dig, i mod 32, 0));
+  }.out
+}
+
+/// Executes one [WaveScriptStep] on [host], appending to [log] and updating [out].
+///
+/// ## Params
+/// - [host]: Mock host state.
+/// - [log]: Accumulated wave log events.
+/// - [step]: Step to execute.
+/// - [out]: Current wave outcome.
+///
+/// ## Returns
+/// `(MockHostState, [WaveLogEvent], WaveOutcome)`.
+execute_recorded_step(host: MockHostState, log: [WaveLogEvent], step: WaveScriptStep, out: WaveOutcome) -> (
+  MockHostState,
+  [WaveLogEvent],
+  WaveOutcome,
+) = match step {
+  #wsStdout(bs) -> (host, log.push(#weStdout(bs)), out with { stdout = out.stdout.concat(bs) }),
+  #wsStderr(bs) -> (host, log.push(#weStderr(bs)), out with { stderr = out.stderr.concat(bs) }),
+  #wsFileRead(path) -> match host.files.get(path) {
+    #notFound -> (
+      host,
+      log.push(#weFileRead(path, [], false)),
+      out with { failure_atoms = out.failure_atoms.push(1) },
+    ),
+    data -> (
+      host,
+      log.push(#weFileRead(path, data, true)),
+      out with { read_bytes = out.read_bytes.push(data) },
+    ),
+  },
+  #wsFileWrite(path, bs) -> (
+    host with { files = host.files.set(path, bs) },
+    log.push(#weFileWrite(path, bs)),
+    out,
+  ),
+  #wsClock -> {
+    now = host.clock_ns;
+    (
+      host with { clock_ns = now + host.clock_step_ns },
+      log.push(#weClock(now)),
+      out with { clock_ns = out.clock_ns.push(now) },
+    )
+  },
+  #wsRandom(kp, len) -> {
+    kk = keypath_key(kp);
+    idx = host.draw_counters.get(kk) else #notFound -> 0;
+    bs = draw_deterministic_bytes(host.seed, kp, idx, len);
+    h1 = host with { draw_counters = host.draw_counters.set(kk, idx + 1) };
+    (h1, log.push(#weRandom(kp, idx, bs)), out with { random_draws = out.random_draws.push(bs) })
+  },
+  #wsPolicyCheck(kind, target, code) -> (
+    host,
+    log.push(#wePolicy(kind, target, host.clock_ns, code)),
+    out with { policy_outcomes = out.policy_outcomes.push(code) },
+  ),
+};
+
+/// Replays one [WaveScriptStep] against `log[cursor]`, failing closed on any divergence.
+///
+/// ## Params
+/// - [log]: Recorded wave event stream.
+/// - [cursor]: Current index into [log].
+/// - [step]: Expected step.
+/// - [out]: Current wave outcome.
+///
+/// ## Returns
+/// `#ok((next_cursor, WaveOutcome))` or `#err(DriverError)`.
+execute_replayed_step(log: [WaveLogEvent], cursor: int, step: WaveScriptStep, out: WaveOutcome) -> #ok(
+  (int, WaveOutcome),
+)
+  | #err(DriverError) = match log[cursor] {
+  #outOfBounds -> #err(#errPort("replay log ended prematurely at cursor " ++ int_to_str(cursor))),
+  ev -> match step {
+    #wsStdout(bs) -> match ev {
+      #weStdout(rec_bs) -> if bytes_list_eq(bs, rec_bs) {
+        #ok((cursor + 1, out with { stdout = out.stdout.concat(bs) }))
+      } else { #err(#errPort("stdout mismatch at cursor " ++ int_to_str(cursor))) },
+      _ -> #err(#errPort("expected stdout event at cursor " ++ int_to_str(cursor))),
+    },
+    #wsStderr(bs) -> match ev {
+      #weStderr(rec_bs) -> if bytes_list_eq(bs, rec_bs) {
+        #ok((cursor + 1, out with { stderr = out.stderr.concat(bs) }))
+      } else { #err(#errPort("stderr mismatch at cursor " ++ int_to_str(cursor))) },
+      _ -> #err(#errPort("expected stderr event at cursor " ++ int_to_str(cursor))),
+    },
+    #wsFileRead(path) -> match ev {
+      #weFileRead(rp, data, found) -> if rp != path {
+        #err(#errPort("file_read path mismatch at cursor " ++ int_to_str(cursor)))
+      } else if found { #ok((cursor + 1, out with { read_bytes = out.read_bytes.push(data) })) } else {
+        #ok((cursor + 1, out with { failure_atoms = out.failure_atoms.push(1) }))
+      },
+      _ -> #err(#errPort("expected file_read event at cursor " ++ int_to_str(cursor))),
+    },
+    #wsFileWrite(path, bs) -> match ev {
+      #weFileWrite(rp, rbs) -> if rp == path && bytes_list_eq(bs, rbs) { #ok((cursor + 1, out)) } else {
+        #err(#errPort("file_write mismatch at cursor " ++ int_to_str(cursor)))
+      },
+      _ -> #err(#errPort("expected file_write event at cursor " ++ int_to_str(cursor))),
+    },
+    #wsClock -> match ev {
+      #weClock(ts) -> #ok((cursor + 1, out with { clock_ns = out.clock_ns.push(ts) })),
+      _ -> #err(#errPort("expected clock event at cursor " ++ int_to_str(cursor))),
+    },
+    #wsRandom(_, len) -> match ev {
+      #weRandom(_, _, bs) -> if bs.len == len {
+        #ok((cursor + 1, out with { random_draws = out.random_draws.push(bs) }))
+      } else { #err(#errPort("random length mismatch at cursor " ++ int_to_str(cursor))) },
+      _ -> #err(#errPort("expected random event at cursor " ++ int_to_str(cursor))),
+    },
+    #wsPolicyCheck(kind, target, _) -> match ev {
+      #wePolicy(rk, rt, _, code) -> if rk == kind && rt == target {
+        #ok((cursor + 1, out with { policy_outcomes = out.policy_outcomes.push(code) }))
+      } else { #err(#errPort("policy mismatch at cursor " ++ int_to_str(cursor))) },
+      _ -> #err(#errPort("expected policy event at cursor " ++ int_to_str(cursor))),
+    },
+  },
+};

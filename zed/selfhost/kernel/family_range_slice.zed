@@ -1,0 +1,222 @@
+//! `O(log n)` key-range binary-search slicing over finite `IntRange` families
+//! (`zed/selfhost/kernel/family_range_slice.zed`).
+//!
+//! Extracted from `crates/zed-kernel/src/family_discard.rs` (`as_range_val`, `slice_range_by_key`,
+//! `bsearch_range_part`) to keep every module under 500 LOC.
+
+import kernel.diff_eq.{KeySliceBounds};
+
+import kernel.error.{OptVal};
+
+import kernel.eval_fuel.{apply_closure_with_fuel};
+
+import kernel.eval_hooks.{EvalBreakOutcomeRes, EvalHooks, call_materialize_value_with_mode};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_cmp_keys, session_make_pvec};
+
+import kernel.eval_types.{EvalBreak, EvalOutcome};
+
+import kernel.family.{family_get};
+
+import kernel.value_ord.{value_has_lazy};
+
+import kernel.value_types.{IntRange, ValId, val_get, val_is_atom};
+
+import num.error.{ord_is_eq, ord_is_lt};
+
+import num.int.{Int, int_add, int_cmp, int_from_zed, int_one, int_sub};
+
+import num.int.ops.{int_div_floor_nonzero};
+
+/// Monomorphic optional [IntRange].
+struct OptRange { valid: bool, range: IntRange }
+
+/// Extracts an [IntRange] from `Value::Range` or `Lazy(Range)` (`as_range_val`).
+as_range_val(s: EvalSession, coll: ValId) -> OptRange = match val_get(s.store.vals, coll) {
+  #range(r) -> OptRange(valid: true, range: r),
+  #lazy(fid) -> match family_get(s.families, fid).node {
+    #range(r) -> OptRange(valid: true, range: r),
+    _ -> OptRange(valid: false, range: IntRange(start: int_from_zed(0), end: #none, inclusive: false)),
+  },
+  _ -> OptRange(valid: false, range: IntRange(start: int_from_zed(0), end: #none, inclusive: false)),
+};
+
+/// Builds a `PVec` of integers `[start ..< hi_excl)` (`make_int_range_pvec`).
+local make_int_range_pvec(s: EvalSession, start: Int, hi_excl: Int) -> (EvalSession, ValId) {
+  st = loop {
+    initial .cur_s = s;
+    initial .cur = start;
+    initial .out: [ValId] = [];
+    while ord_is_lt(int_cmp(cur, hi_excl));
+    (s1, iv) = session_alloc_val(cur_s, #int(cur));
+    cur_s' = s1;
+    out' = out.push(iv);
+    cur' = int_add(cur, int_one());
+  };
+  session_make_pvec(st.cur_s, st.out)
+}
+
+/// Range binary-search partition predicate mode (`RangeBoundPred`).
+type RangePredKind = #ascLo(lo: ValId)
+  | #ascHi(hi: ValId, inc: bool)
+  | #descHi(hi: ValId, inc: bool)
+  | #descLo(lo: ValId);
+
+/// Evaluates [pred] against [key] under [s].
+local test_range_pred(s: EvalSession, pred: RangePredKind, key: ValId) -> bool = match pred {
+  #ascLo(lo) -> ord_is_lt(session_cmp_keys(s, key, lo)),
+  #ascHi(hi, inc) -> {
+    o = session_cmp_keys(s, key, hi);
+    if ord_is_lt(o) then true else if ord_is_eq(o) then inc else false
+  },
+  #descHi(hi, inc) -> {
+    o = session_cmp_keys(s, key, hi);
+    if ord_is_lt(o) then false else if ord_is_eq(o) then !inc else true
+  },
+  #descLo(lo) -> !ord_is_lt(session_cmp_keys(s, key, lo)),
+};
+
+/// Result of one binary-search partition over an integer interval.
+type RangePartRes = #pos(s: EvalSession, idx: Int)
+  | #early(s: EvalSession, out: EvalOutcome)
+  | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Evaluates a single midpoint probe inside [bsearch_range_part].
+local probe_range_mid(
+  s: EvalSession,
+  h: EvalHooks,
+  elem: ValId,
+  key_fn: OptVal,
+  two_arg: bool,
+  pred: RangePredKind,
+) -> #goRight(s: EvalSession)
+  | #goLeft(s: EvalSession)
+  | #early(s: EvalSession, out: EvalOutcome)
+  | #brk(s: EvalSession, brk: EvalBreak) = if !key_fn.valid {
+  if test_range_pred(s, pred, elem) then #goRight(s) else #goLeft(s)
+} else {
+  args = if two_arg then [elem, elem] else [elem];
+  match apply_closure_with_fuel(s, h, key_fn.val, args) {
+    #err(e) -> #brk(s, #err(e)),
+    #ok(s2, #undefinedDep(fid, dk)) -> #early(s2, #undefinedDep(fid, dk)),
+    #ok(s2, #value(kv)) -> if val_is_atom(s2.store.vals, kv) { #early(s2, #value(kv)) } else {
+      nres = if value_has_lazy(s2.store.vals, kv) { call_materialize_value_with_mode(s2, h, kv, true) } else {
+        #ok(s2, kv)
+      };
+      match nres {
+        #brk(s3, b) -> #brk(s3, b),
+        #ok(s3, nk) -> if test_range_pred(s3, pred, nk) then #goRight(s3) else #goLeft(s3),
+      }
+    },
+  }
+};
+
+/// Binary-searches `[start, end_excl)` using optional [key_fn] and [pred] (`bsearch_range_part`).
+local bsearch_range_part(
+  s: EvalSession,
+  h: EvalHooks,
+  start: Int,
+  end_excl: Int,
+  key_fn: OptVal,
+  two_arg: bool,
+  pred: RangePredKind,
+) -> RangePartRes {
+  two = int_from_zed(2);
+  st = loop {
+    initial .cur_s = s;
+    initial .lo = start;
+    initial hi = end_excl;
+    initial .stop = 0;
+    initial .early_out: EvalOutcome = #value(ValId(raw: 0));
+    initial .brk_v: EvalBreak = #err(#outOfFuel);
+    while ord_is_lt(int_cmp(lo, hi)) && stop == 0;
+    half = int_div_floor_nonzero(int_sub(hi, lo), two);
+    mid = int_add(lo, half);
+    (s1, elem) = session_alloc_val(cur_s, #int(mid));
+    match probe_range_mid(s1, h, elem, key_fn, two_arg, pred) {
+      #goRight(s2) -> {
+        cur_s' = s2;
+        lo' = int_add(mid, int_one());
+      },
+      #goLeft(s2) -> {
+        cur_s' = s2;
+        hi' = mid;
+      },
+      #early(s2, out) -> {
+        cur_s' = s2;
+        stop' = 1;
+        early_out' = out;
+      },
+      #brk(s2, b) -> {
+        cur_s' = s2;
+        stop' = 2;
+        brk_v' = b;
+      },
+    };
+  };
+  if st.stop == 2 { #brk(st.cur_s, st.brk_v) } else if st.stop == 1 { #early(st.cur_s, st.early_out) } else {
+    #pos(st.cur_s, st.lo)
+  }
+}
+
+/// Evaluates `SeqSliceByKey` over a finite [IntRange] in `O(log n)` (`slice_range_by_key`).
+slice_range_by_key(
+  s: EvalSession,
+  h: EvalHooks,
+  rng: IntRange,
+  bounds: KeySliceBounds,
+  key_fn: OptVal,
+) -> EvalBreakOutcomeRes = match rng.end {
+  #none -> #brk(s, #err(#unboundedFamily("sliceByKey"))),
+  r_end -> {
+    r_end_excl = if rng.inclusive then int_add(r_end, int_one()) else r_end;
+    if !ord_is_lt(int_cmp(rng.start, r_end_excl)) {
+      (s1, empty_v) = session_make_pvec(s, []);
+      #ok(s1, #value(empty_v))
+    } else {
+      two_arg = key_fn.valid
+        && match val_get(s.store.vals, key_fn.val) { #closure(c) -> c.params.len == 2, _ -> false };
+      p1: RangePartRes = if !bounds.is_desc {
+        bsearch_range_part(s, h, rng.start, r_end_excl, key_fn, two_arg, #ascLo(bounds.lo))
+      } else if !bounds.hi.valid { #pos(s, rng.start) } else {
+        bsearch_range_part(
+          s,
+          h,
+          rng.start,
+          r_end_excl,
+          key_fn,
+          two_arg,
+          #descHi(bounds.hi.val, bounds.inclusive_hi),
+        )
+      };
+      match p1 {
+        #brk(s1, b) -> #brk(s1, b),
+        #early(s1, o) -> #ok(s1, o),
+        #pos(s1, lo_pos) -> {
+          p2: RangePartRes = if !bounds.is_desc {
+            if !bounds.hi.valid { #pos(s1, r_end_excl) } else {
+              bsearch_range_part(
+                s1,
+                h,
+                rng.start,
+                r_end_excl,
+                key_fn,
+                two_arg,
+                #ascHi(bounds.hi.val, bounds.inclusive_hi),
+              )
+            }
+          } else { bsearch_range_part(s1, h, rng.start, r_end_excl, key_fn, two_arg, #descLo(bounds.lo)) };
+          match p2 {
+            #brk(s2, b) -> #brk(s2, b),
+            #early(s2, o) -> #ok(s2, o),
+            #pos(s2, hi_raw) -> {
+              hi_pos = if ord_is_lt(int_cmp(hi_raw, lo_pos)) then lo_pos else hi_raw;
+              (s3, pv) = make_int_range_pvec(s2, lo_pos, hi_pos);
+              #ok(s3, #value(pv))
+            },
+          }
+        },
+      }
+    }
+  },
+};

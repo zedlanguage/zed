@@ -1,0 +1,347 @@
+//! Constant and scalar primitive operation SSA lowering (`R1-08a` + `proof-opts`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_prim.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  box_to_word_ir,
+  convert_repr_ir,
+  func_val_map_get,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  unbox_from_word_ir,
+};
+
+import codegen.s3_core.error.{CodegenError, codegen_backend_err};
+
+import codegen.s3_core.opt_plan.{ConstScalar, NodeOptInfo};
+
+import codegen.ssa_coll.{
+  emit_array_get,
+  emit_array_slice,
+  emit_atom_is,
+  emit_atom_wrap,
+  emit_is_any_atom,
+  emit_record_op,
+  emit_tuple_get,
+  emit_word_seq_alloc,
+};
+
+import codegen.ssa_restitute_ops.{has_dismantle_take};
+
+import intern.interner.{sym_id};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.ir.{ZirModule, zir_const_val};
+
+import zir.ir_ids.{ConstId, NodeId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.rc_model.{ModuleRcPlan};
+
+/// Encodes a scalar/boxed [PrimOp] into its compact C-ABI opcode (`1..=24`), fail-closed on others.
+///
+/// Matches Rust `zed_codegen::ssa_prim::prim_opcode` 1-to-1.
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// `#ok(code)` (`1..=24`) or `#err(CodegenError)`.
+prim_opcode(op: PrimOp) -> #ok(int) | #err(CodegenError) = match op {
+  #add -> #ok(1),
+  #sub -> #ok(2),
+  #mul -> #ok(3),
+  #div -> #ok(4),
+  #mod -> #ok(5),
+  #neg -> #ok(6),
+  #abs -> #ok(7),
+  #pow -> #ok(8),
+  #eq -> #ok(9),
+  #ne -> #ok(10),
+  #lt -> #ok(11),
+  #le -> #ok(12),
+  #gt -> #ok(13),
+  #ge -> #ok(14),
+  #and -> #ok(15),
+  #or -> #ok(16),
+  #not -> #ok(17),
+  #xor -> #ok(18),
+  #bitAnd -> #ok(19),
+  #bitOr -> #ok(20),
+  #bitXor -> #ok(21),
+  #bitNot -> #ok(22),
+  #shl -> #ok(23),
+  #shr -> #ok(24),
+  _ -> #err(codegen_backend_err("primitive op has no scalar C-ABI opcode")),
+};
+
+/// Emits a folded compile-time [ConstScalar] into [f] with representation [repr].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [cs]: Folded scalar constant.
+/// - [repr]: Target [ValRepr].
+///
+/// ## Returns
+/// Pair `(updated_func, ssa_val)`.
+emit_const_scalar(f: IrFunc, cs: ConstScalar, repr: ValRepr) -> (IrFunc, SsaVal) {
+  raw = match cs {
+    #unit -> (f, #unit),
+    #bool(b) -> {
+      p = ir_iconst(f, #i8, if b then 1 else 0);
+      (f1, r) = p;
+      (f1, #boolReg(r))
+    },
+    #int(n) -> {
+      p = ir_iconst(f, #i64, n);
+      (f1, r) = p;
+      (f1, #i64Reg(r))
+    },
+    #f32Bits(bits) -> {
+      p = ir_emit1(f, "f32const", #f32, [], bits, "");
+      (f1, r) = p;
+      (f1, #f32Reg(r))
+    },
+    #f64Bits(bits) -> {
+      p = ir_emit1(f, "f64const", #f64, [], bits, "");
+      (f1, r) = p;
+      (f1, #f64Reg(r))
+    },
+  };
+  (f_raw, sv) = raw;
+  convert_repr_ir(f_raw, sv, repr)
+}
+
+/// Lowers one ZIR constant pool entry [cid] into [f] with representation [repr].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [zir]: ZIR module.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [cid]: Constant pool ID.
+/// - [repr]: Target [ValRepr].
+///
+/// ## Returns
+/// `#ok((updated_func, ssa_val))` or `#err(CodegenError)`.
+emit_const(f: IrFunc, zir: ZirModule, ctx_reg: int, atoms_reg: int, cid: ConstId, repr: ValRepr) -> #ok(
+  (IrFunc, SsaVal),
+)
+  | #err(CodegenError) {
+  match zir_const_val(zir, cid) {
+    #none -> #err(codegen_backend_err("missing constant pool entry")),
+    #some(cv) -> match cv {
+      #unit -> #ok(convert_repr_ir(f, #unit, repr)),
+      #bool(b) -> #ok(emit_const_scalar(f, #bool(b), repr)),
+      #int(n) -> if int_fits_i64(n) { #ok(emit_const_scalar(f, #int(n), repr)) } else {
+        pc = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], n, "zed_jit_const_bigint", 2);
+        (f1, rs) = pc;
+        #ok(unbox_from_word_ir(f1, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, repr))
+      },
+      #f64(cf) -> #ok(emit_const_scalar(f, #f64Bits(cf.bits), repr)),
+      #f32(cf) -> #ok(emit_const_scalar(f, #f32Bits(cf.bits), repr)),
+      #atom(sym) -> {
+        p = ir_iconst(f, #i64, sym.raw);
+        (f1, r) = p;
+        #ok(convert_repr_ir(f1, #atomReg(r), repr))
+      },
+      #str(_) -> {
+        pc = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], cid, "zed_jit_const_str", 2);
+        (f1, rs) = pc;
+        #ok(unbox_from_word_ir(f1, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, repr))
+      },
+      #bytes(_) -> {
+        pc = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], cid, "zed_jit_const_bytes", 2);
+        (f1, rs) = pc;
+        #ok(unbox_from_word_ir(f1, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, repr))
+      },
+      #rat(_) -> {
+        pc = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], cid, "zed_jit_const_rat", 2);
+        (f1, rs) = pc;
+        #ok(unbox_from_word_ir(f1, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, repr))
+      },
+    },
+  }
+}
+
+/// Emits unboxed signed `i64` arithmetic/comparison when overflow/div-by-zero checks are proved safe.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [op]: Scalar [PrimOp].
+/// - [a_reg]: Left `i64` register.
+/// - [b_reg]: Right `i64` register.
+/// - [nopt]: Proof optimization info.
+/// - [out_repr]: Target representation.
+///
+/// ## Returns
+/// `#some((updated_func, ssa_val))` on unboxed fast path, else `#none`.
+local try_unboxed_i64_bin(
+  f: IrFunc,
+  op: PrimOp,
+  a_reg: int,
+  b_reg: int,
+  nopt: NodeOptInfo,
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) = match op {
+  (#add | #sub | #mul) -> if nopt.elide_overflow {
+    mnem = match op { #add -> "iadd", #sub -> "isub", #mul -> "imul" };
+    (f1, r) = ir_emit1(f, mnem, #i64, [a_reg, b_reg], 0, "");
+    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+  } else { #none },
+  (#div | #mod) -> if nopt.elide_div_zero {
+    sym = match op { #div -> "zed_jit_i64_div_euclid", #mod -> "zed_jit_i64_rem_pos" };
+    (f1, r) = ir_emit1(f, "call", #i64, [a_reg, b_reg], 0, sym);
+    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+  } else { #none },
+  (#eq | #ne | #lt | #le | #gt | #ge) -> {
+    cc = match op { #eq -> "eq", #ne -> "ne", #lt -> "slt", #le -> "sle", #gt -> "sgt", #ge -> "sge" };
+    (f1, b) = ir_emit1(f, "icmp", #i8, [a_reg, b_reg], 0, cc);
+    #some(convert_repr_ir(f1, #boolReg(b), out_repr))
+  },
+  (#bitAnd | #bitOr | #bitXor) -> {
+    mnem = match op { #bitAnd -> "band", #bitOr -> "bor", #bitXor -> "bxor" };
+    (f1, r) = ir_emit1(f, mnem, #i64, [a_reg, b_reg], 0, "");
+    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+  },
+  _ -> #none,
+};
+
+/// Lowers a boxed or unboxed scalar [PrimOp] with C-ABI opcode [code].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Context register.
+/// - [atoms_reg]: Atom table register.
+/// - [op]: Primitive op.
+/// - [code]: Scalar opcode (`1..=24`).
+/// - [inputs]: Node inputs.
+/// - [nopt]: Proof optimization info.
+/// - [out_repr]: Target representation.
+///
+/// ## Returns
+/// `#ok((updated_func, result_ssa_val))`.
+local emit_scalar_opcode(
+  f: IrFunc,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  op: PrimOp,
+  code: int,
+  inputs: [ValueId],
+  nopt: NodeOptInfo,
+  out_repr: ValRepr,
+) -> #ok((IrFunc, SsaVal)) {
+  if inputs.len == 2 {
+    sv0 = match func_val_map_get(vmap, inputs[0] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+    sv1 = match func_val_map_get(vmap, inputs[1] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+    fast = match sv0 {
+      #i64Reg(a) -> match sv1 { #i64Reg(b) -> try_unboxed_i64_bin(f, op, a, b, nopt, out_repr), _ -> #none },
+      _ -> #none,
+    };
+    match fast {
+      #some(res) -> #ok(res),
+      #none -> {
+        p1 = box_to_word_ir(f, sv0);
+        (f1, w0) = p1;
+        (t0, p0) = w0;
+        p2 = box_to_word_ir(f1, sv1);
+        (f2, w1) = p2;
+        (t1, p1_r) = w1;
+        pop = ir_iconst(f2, #i32, code);
+        (f3, op_r) = pop;
+        pc = ir_emit_inst(
+          f3,
+          "call",
+          #i64,
+          [ctx_reg, op_r, atoms_reg, t0, p0, t1, p1_r],
+          0,
+          "zed_jit_prim_binary",
+          2,
+        );
+        (f4, rs) = pc;
+        #ok(unbox_from_word_ir(f4, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr))
+      },
+    }
+  } else {
+    sv0 = if inputs.len > 0 {
+      match func_val_map_get(vmap, inputs[0] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit }
+    } else { #unit };
+    p1 = box_to_word_ir(f, sv0);
+    (f1, w0) = p1;
+    (t0, p0) = w0;
+    pop = ir_iconst(f1, #i32, code);
+    (f2, op_r) = pop;
+    pc = ir_emit_inst(f2, "call", #i64, [ctx_reg, op_r, atoms_reg, t0, p0], 0, "zed_jit_prim_unary", 2);
+    (f3, rs) = pc;
+    #ok(unbox_from_word_ir(f3, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr))
+  }
+}
+
+/// Lowers one ZIR `NodeKind::Prim(op)` node into SSA IR (fast paths + runtime C-ABI dispatch).
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [rc]: Verified Perceus RC plan.
+/// - [vmap]: SSA value map.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [nid]: Node ID.
+/// - [op]: Primitive operation.
+/// - [inputs]: Node input `ValueId`s.
+/// - [nopt]: Proof optimization info.
+/// - [out_repr]: Target return representation.
+///
+/// ## Returns
+/// `#ok((updated_func, result_ssa_val))` or `#err(CodegenError)`.
+emit_prim(
+  f: IrFunc,
+  rc: ModuleRcPlan,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  nid: NodeId,
+  op: PrimOp,
+  inputs: [ValueId],
+  nopt: NodeOptInfo,
+  out_repr: ValRepr,
+) -> #ok((IrFunc, SsaVal)) | #err(CodegenError) {
+  reuse_id = match nopt.reuse_from { #some(v) -> v, #none -> -1 };
+  dismantle = has_dismantle_take(rc, nid);
+  match op {
+    #tupleMake -> #ok(emit_word_seq_alloc(f, vmap, ctx_reg, atoms_reg, inputs, reuse_id, true)),
+    #arrayMake -> #ok(emit_word_seq_alloc(f, vmap, ctx_reg, atoms_reg, inputs, reuse_id, false)),
+    #tupleGet(idx) -> #ok(emit_tuple_get(f, vmap, ctx_reg, atoms_reg, inputs, idx, out_repr, dismantle)),
+    #arrayGet -> #ok(emit_array_get(f, vmap, ctx_reg, atoms_reg, inputs, out_repr, nopt.elide_bounds)),
+    #arraySlice -> #ok(emit_array_slice(f, vmap, ctx_reg, atoms_reg, inputs, out_repr)),
+    #atomWrap(tag) -> #ok(emit_atom_wrap(f, vmap, ctx_reg, atoms_reg, tag, inputs, reuse_id)),
+    #atomIs(tag) -> #ok(emit_atom_is(f, vmap, ctx_reg, inputs, tag, out_repr)),
+    #isAnyAtom -> #ok(emit_is_any_atom(f, vmap, ctx_reg, inputs, out_repr)),
+    #recordMake -> #ok(
+      emit_record_op(f, vmap, ctx_reg, atoms_reg, "zed_jit_record_make_owned", inputs, sym_id(0), out_repr),
+    ),
+    #recordGet(sym) -> {
+      sn = if dismantle then "zed_jit_record_take_owned" else "zed_jit_record_get_owned";
+      #ok(emit_record_op(f, vmap, ctx_reg, atoms_reg, sn, inputs, sym, out_repr))
+    },
+    #recordWith(sym) -> #ok(
+      emit_record_op(f, vmap, ctx_reg, atoms_reg, "zed_jit_record_with_owned", inputs, sym, out_repr),
+    ),
+    _ -> match prim_opcode(op) {
+      #err(_) -> {
+        pc = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], nid, "zed_jit_prim_ext", 2);
+        (f1, rs) = pc;
+        #ok(unbox_from_word_ir(f1, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr))
+      },
+      #ok(code) -> emit_scalar_opcode(f, vmap, ctx_reg, atoms_reg, op, code, inputs, nopt, out_repr),
+    },
+  }
+}

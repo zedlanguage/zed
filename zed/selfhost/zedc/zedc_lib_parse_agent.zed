@@ -1,0 +1,327 @@
+//! Linear `O(n)` subcommand flag parsers for agent subcommands (`skills`, `view`, `query`, `edit`, `dev`).
+//!
+//! Mirrors: crates/zedc/src/lib.rs (agent subcommand flag parsing).
+
+import zedc.agent_commands.{
+  DevArgs,
+  EditArgs,
+  QueryArgs,
+  SkillsAction,
+  SkillsArgs,
+  ViewArgs,
+  default_around_radius,
+};
+
+import zedc.core.text.{parse_uint_dec};
+
+import zedc.zedc_lib_parse_tools.{cli_need_val, parse_file_json_dot};
+
+import zedc.zedc_lib_types.{Command};
+
+/// Parses `zedc skills [list | get <topic> [--section <s>]] [--json]`.
+local parse_skills_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .json = false;
+    initial .sub: Utf8String | #none = #none;
+    initial .topic: Utf8String | #none = #none;
+    initial .sec: Utf8String | #none = #none;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if tok == "--section" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> {
+          sec' = v;
+          i' = i + 2;
+        },
+      };
+    } else {
+      match sub {
+        #none -> {
+          sub' = tok;
+        },
+        _ -> {
+          topic' = tok;
+        },
+      };
+      i' = i + 1;
+    };
+  };
+  match st.err {
+    #none -> {
+      act: SkillsAction | #none = match st.sub {
+        #none -> #none,
+        s -> if s == "list" { #skillsList } else if s == "get" {
+          match st.topic { #none -> #none, t -> #skillsGet(t, st.sec) }
+        } else { #none },
+      };
+      #ok(#skills(SkillsArgs(json: st.json, action: act)))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Parses `zedc view` flags.
+local parse_view_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .file: Utf8String | #none = #none;
+    initial .outline = false;
+    initial .decl: Utf8String | #none = #none;
+    initial .around: Utf8String | #none = #none;
+    initial .radius = default_around_radius();
+    initial .handles = false;
+    initial .json = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--outline" {
+      outline' = true;
+      i' = i + 1;
+    } else if tok == "--handles" {
+      handles' = true;
+      i' = i + 1;
+    } else if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if tok == "--decl" || tok == "--around" || tok == "--radius" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> {
+          if tok == "--decl" {
+            decl' = v;
+            i' = i + 2;
+          } else if tok == "--around" {
+            around' = v;
+            i' = i + 2;
+          } else {
+            match parse_uint_dec(v) {
+              #none -> {
+                err' = "invalid `--radius`";
+              },
+              r -> {
+                radius' = r;
+                i' = i + 2;
+              },
+            };
+          };
+        },
+      };
+    } else {
+      file' = tok;
+      i' = i + 1;
+    };
+  };
+  match st.err {
+    #none -> match st.file {
+      #none -> #err("`zedc view` requires `<FILE>`"),
+      f -> {
+        va = ViewArgs(
+          file: f,
+          outline: st.outline,
+          decl: st.decl,
+          around: st.around,
+          radius: st.radius,
+          handles: st.handles,
+          json: st.json,
+        );
+        #ok(#view(va))
+      },
+    },
+    e -> #err(e),
+  }
+}
+
+/// Parses `zedc query` flags.
+local parse_query_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .file: Utf8String | #none = #none;
+    initial .refs: Utf8String | #none = #none;
+    initial .calls: Utf8String | #none = #none;
+    initial .port: Utf8String | #none = #none;
+    initial .handle: Utf8String | #none = #none;
+    initial .json = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if tok == "--refs" || tok == "--calls" || tok == "--uses-port" || tok == "--handle" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> {
+          if tok == "--refs" {
+            refs' = v;
+          } else if tok == "--calls" {
+            calls' = v;
+          } else if tok == "--uses-port" {
+            port' = v;
+          } else {
+            handle' = v;
+          };
+          i' = i + 2;
+        },
+      };
+    } else {
+      file' = tok;
+      i' = i + 1;
+    };
+  };
+  match st.err {
+    #none -> match st.file {
+      #none -> #err("`zedc query` requires `<FILE>`"),
+      f -> #ok(
+        #query(
+          QueryArgs(
+            file: f,
+            refs: st.refs,
+            calls: st.calls,
+            uses_port: st.port,
+            handle: st.handle,
+            json: st.json,
+          ),
+        ),
+      ),
+    },
+    e -> #err(e),
+  }
+}
+
+/// Mutable-by-value state while scanning `zedc edit` tokens.
+local struct EditScan {
+  file: Utf8String | #none,
+  ehash: Utf8String | #none,
+  rdecl: Utf8String | #none,
+  body: Utf8String | #none,
+  bfile: Utf8String | #none,
+  ren: (Utf8String, Utf8String) | #none,
+  addp: (Utf8String, Utf8String) | #none,
+  def: Utf8String | #none,
+  dry: bool,
+  force: bool,
+  json: bool,
+}
+
+/// Applies one token at [i] to [s] during `zedc edit` parsing.
+local step_edit_tok(s: EditScan, args: [Utf8String], i: int) -> #ok((EditScan, int)) | #err(Utf8String) {
+  tok = args[i] else #outOfBounds -> "";
+  if tok == "--dry-run" { #ok((s with { dry = true }, i + 1)) } else if tok == "--force" {
+    #ok((s with { force = true }, i + 1))
+  } else if tok == "--json" { #ok((s with { json = true }, i + 1)) } else if tok == "--rename"
+    || tok == "--add-param" {
+    if i + 2 >= args.len { #err("missing arguments for `" ++ tok ++ "`") } else {
+      pair = (args[i + 1] else #outOfBounds -> "", args[i + 2] else #outOfBounds -> "");
+      next = if tok == "--rename" then s with { ren = pair } else s with { addp = pair };
+      #ok((next, i + 3))
+    }
+  } else if tok == "--expect-hash"
+    || tok == "--replace-decl"
+    || tok == "--body"
+    || tok == "--body-file"
+    || tok == "--default" {
+    match cli_need_val(args, i + 1, tok) {
+      #err(e) -> #err(e),
+      #ok(v) -> if tok == "--expect-hash" { #ok((s with { ehash = v }, i + 2)) } else if tok
+        == "--replace-decl" { #ok((s with { rdecl = v }, i + 2)) } else if tok == "--body" {
+        #ok((s with { body = v }, i + 2))
+      } else if tok == "--body-file" { #ok((s with { bfile = v }, i + 2)) } else {
+        #ok((s with { def = v }, i + 2))
+      },
+    }
+  } else { #ok((s with { file = tok }, i + 1)) }
+}
+
+/// Parses `zedc edit` flags.
+local parse_edit_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
+  init = EditScan(
+    file: #none,
+    ehash: #none,
+    rdecl: #none,
+    body: #none,
+    bfile: #none,
+    ren: #none,
+    addp: #none,
+    def: #none,
+    dry: false,
+    force: false,
+    json: false,
+  );
+  st = loop {
+    initial i = 0;
+    initial .cur = init;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    match step_edit_tok(cur, args, i) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(pair) -> {
+        (c2, i2) = pair;
+        cur' = c2;
+        i' = i2;
+      },
+    };
+  };
+  match st.err {
+    #none -> match st.cur.file {
+      #none -> #err("`zedc edit` requires `<FILE>`"),
+      f -> match st.cur.ehash {
+        #none -> #err("`zedc edit` requires `--expect-hash <blake3>`"),
+        h -> #ok(
+          #edit(
+            EditArgs(
+              file: f,
+              expect_hash: h,
+              replace_decl: st.cur.rdecl,
+              body: st.cur.body,
+              body_file: st.cur.bfile,
+              rename: st.cur.ren,
+              add_param: st.cur.addp,
+              default_expr: st.cur.def,
+              dry_run: st.cur.dry,
+              force: st.cur.force,
+              json: st.cur.json,
+            ),
+          ),
+        ),
+      },
+    },
+    e -> #err(e),
+  }
+}
+
+/// Dispatches parsing for agent subcommands (`skills`, `view`, `query`, `edit`, `dev`).
+///
+/// ## Params
+/// - [name]: Subcommand token.
+/// - [rest]: Remaining subcommand arguments.
+///
+/// ## Returns
+/// `#ok(Command)` or `#err(reason)`.
+parse_agent_subcommand(name: Utf8String, rest: [Utf8String]) -> #ok(Command) | #err(Utf8String) = match name {
+  "skills" -> parse_skills_cmd(rest),
+  "view" -> parse_view_cmd(rest),
+  "query" -> parse_query_cmd(rest),
+  "edit" -> parse_edit_cmd(rest),
+  "dev" -> match parse_file_json_dot(rest, "dev") {
+    #err(e) -> #err(e),
+    #ok(t) -> {
+      (f, j, _d) = t;
+      #ok(#dev(DevArgs(file: f, json: j)))
+    },
+  },
+  _ -> #err("unknown agent subcommand `" ++ name ++ "`"),
+};

@@ -1,0 +1,178 @@
+//! Strictly iterative $O(V + E)$ Tarjan strongly-connected-component decomposition for intrusive integer
+//! adjacency graphs.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/acyclicity.rs.
+//!
+//! Companion submodule to `opt.egraph.acyclicity` (mirroring `compute_sccs` in
+//! `crates/zed-opt/src/egraph/acyclicity.rs`) keeping every file `<= 500` LOC and every function `<= 80` LOC.
+//!
+//! Invariants: every vertex receives exactly one SCC id in `0..scc_count`; SCC ids follow Tarjan completion
+//! order; the DFS uses an explicit call stack, never recursion. Complexity: $O(V + E)$ time and $O(V)$ extra
+//! space.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import zir.arr.{get_int};
+
+/// Mutable DFS state threaded across iterative Tarjan SCC exploration.
+///
+/// ## Fields
+/// - [index]: DFS discovery timestamp per vertex (`-1` if unvisited).
+/// - [lowlink]: lowest reachable discovery timestamp per vertex.
+/// - [on_stack]: membership flags for [t_stack].
+/// - [scc_id]: assigned dense SCC identifier per vertex (`-1` until popped).
+/// - [t_stack]: Tarjan SCC vertex stack buffer.
+/// - [t_top]: logical height of [t_stack].
+/// - [c_nodes]: explicit call stack vertex buffer.
+/// - [c_edges]: explicit call stack next-edge cursor buffer.
+/// - [c_top]: logical height of the explicit call stack.
+/// - [next_idx]: next discovery timestamp counter.
+/// - [scc_cnt]: number of completed SCCs emitted so far.
+struct TarjanSccState {
+  index: [int],
+  lowlink: [int],
+  on_stack: [bool],
+  scc_id: [int],
+  t_stack: [int],
+  t_top: int,
+  c_nodes: [int],
+  c_edges: [int],
+  c_top: int,
+  next_idx: int,
+  scc_cnt: int,
+}
+
+/// Pushes [val] onto an $O(1)$-amortized stack buffer `(buf, top)`.
+///
+/// ## Params
+/// - [buf]: stack backing array.
+/// - [top]: logical stack height.
+/// - [val]: value to push.
+///
+/// ## Returns
+/// Tuple `(updated_buf, top + 1)`.
+local st_push(buf: [int], top: int, val: int) -> ([int], int) {
+  if top < buf.len then (set_int(buf, top, val), top + 1) else (buf.push(val), top + 1)
+}
+
+/// Discovers vertex [v] and pushes it onto both the Tarjan and explicit call stacks.
+///
+/// ## Params
+/// - [st]: active [TarjanSccState].
+/// - [head]: head edge index per vertex (`-1` if none).
+/// - [v]: vertex id to discover.
+///
+/// ## Returns
+/// Updated [TarjanSccState].
+local discover_vertex(st: TarjanSccState, head: [int], v: int) -> TarjanSccState {
+  idx = st.next_idx;
+  (ts2, tt2) = st_push(st.t_stack, st.t_top, v);
+  (cn2, ct2) = st_push(st.c_nodes, st.c_top, v);
+  (ce2, _) = st_push(st.c_edges, st.c_top, get_int(head, v, -1));
+  st with {
+    index = set_int(st.index, v, idx),
+    lowlink = set_int(st.lowlink, v, idx),
+    on_stack = set_bool(st.on_stack, v, true),
+    t_stack = ts2,
+    t_top = tt2,
+    c_nodes = cn2,
+    c_edges = ce2,
+    c_top = ct2,
+    next_idx = idx + 1,
+  }
+}
+
+/// Finishes vertex [u] on call-stack exit, propagating `lowlink` and popping its SCC if root.
+///
+/// ## Params
+/// - [st]: active [TarjanSccState].
+/// - [u]: vertex finishing exploration.
+/// - [new_top]: popped call-stack height (`st.c_top - 1`).
+///
+/// ## Returns
+/// Updated [TarjanSccState].
+local finish_vertex(st: TarjanSccState, u: int, new_top: int) -> TarjanSccState {
+  // Propagate child's `lowlink` up to its DFS parent frame when present.
+  ll1 = if new_top > 0 {
+    p = get_int(st.c_nodes, new_top - 1, 0);
+    lp = get_int(st.lowlink, p, 0);
+    lu = get_int(st.lowlink, u, 0);
+    if lu < lp then set_int(st.lowlink, p, lu) else st.lowlink
+  } else { st.lowlink };
+  st1 = st with { c_top = new_top, lowlink = ll1 };
+  // If `u` is an SCC root (`lowlink[u] == index[u]`), pop its entire component.
+  if get_int(ll1, u, 0) == get_int(st1.index, u, -1) {
+    popped = loop {
+      initial .tt = st1.t_top;
+      initial .on = st1.on_stack;
+      initial .sid = st1.scc_id;
+      initial done = false;
+      while tt > 0 && !done;
+      w = get_int(st1.t_stack, tt - 1, 0);
+      tt' = tt - 1;
+      on' = set_bool(on, w, false);
+      sid' = set_int(sid, w, st1.scc_cnt);
+      if w == u {
+        done' = true;
+      };
+    };
+    st1 with { t_top = popped.tt, on_stack = popped.on, scc_id = popped.sid, scc_cnt = st1.scc_cnt + 1 }
+  } else { st1 }
+}
+
+/// Runs strictly iterative Tarjan SCC decomposition over an intrusive adjacency graph.
+///
+/// ## Params
+/// - [n]: total vertex count (`0..n`).
+/// - [head]: head outgoing edge index per vertex (`-1` if none).
+/// - [to]: target vertex id per edge.
+/// - [next]: next outgoing edge index per edge (`-1` at end).
+///
+/// ## Returns
+/// Tuple `(scc_id_per_vertex, scc_count)`.
+tarjan_scc_int_graph(n: int, head: [int], to: [int], next: [int]) -> ([int], int) {
+  init_st = TarjanSccState(
+    index: fill_ints(n, -1),
+    lowlink: fill_ints(n, -1),
+    on_stack: fill_bools(n, false),
+    scc_id: fill_ints(n, -1),
+    t_stack: [],
+    t_top: 0,
+    c_nodes: [],
+    c_edges: [],
+    c_top: 0,
+    next_idx: 0,
+    scc_cnt: 0,
+  );
+  // Visit every unvisited start vertex iteratively.
+  done = loop start {
+    initial .st = init_st;
+    while start < n;
+    if get_int(st.index, start, -1) == -1 {
+      st' = loop {
+        initial .s = discover_vertex(st, head, start);
+        while s.c_top > 0;
+        ti = s.c_top - 1;
+        u = get_int(s.c_nodes, ti, 0);
+        e_idx = get_int(s.c_edges, ti, -1);
+        if e_idx != -1 {
+          ce_n = set_int(s.c_edges, ti, get_int(next, e_idx, -1));
+          v = get_int(to, e_idx, 0);
+          s1 = s with { c_edges = ce_n };
+          if get_int(s1.index, v, -1) == -1 {
+            s' = discover_vertex(s1, head, v);
+          } else if s1.on_stack[v] else #outOfBounds -> false {
+            lu = get_int(s1.lowlink, u, 0);
+            iv = get_int(s1.index, v, 0);
+            s' = if iv < lu then s1 with { lowlink = set_int(s1.lowlink, u, iv) } else s1;
+          } else {
+            s' = s1;
+          };
+        } else {
+          s' = finish_vertex(s, u, ti);
+        };
+      }.s;
+    };
+  }.st;
+  (done.scc_id, done.scc_cnt)
+}

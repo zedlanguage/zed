@@ -1,0 +1,392 @@
+//! Exhaustive wildcard-free `TargetProfile` and `TargetHooks` capability types and hashing helpers.
+//!
+//! Mirrors: crates/zed-codegen/src/strategy/targets.rs
+
+import codegen.strategy.spec_policy.{
+  SpeculationPolicy,
+  SpeculativeRejectReason,
+  SpeculativeSelectCandidate,
+  evaluate_speculative_select_fields,
+  validate_speculation_fields,
+};
+
+import hash.hasher.{Hasher};
+
+/// Calibrated minimum parallel fork-quantum threshold in microseconds (`>= 30`).
+MIN_TAU_FORK_US = 30;
+
+/// Maximum spec-admissible materialized collection size exponent (`2^48`).
+MAX_COLLECTION_LOG2 = 48;
+
+/// Compilation backend path targeted by a lowering plan.
+///
+/// ## Variants
+/// - [#cranelift]: Cranelift SSA JIT/AOT backend (`1`).
+/// - [#mlirLlvm]: MLIR dialect lowering into LLVM (`2`).
+/// - [#wami]: Structured RVSDG direct WebAssembly emitter (`3`).
+/// - [#pureZed]: Pure-Zed self-hosted SSA + linear-scan backend (`4`).
+type BackendKind = #cranelift | #mlirLlvm | #wami | #pureZed;
+
+/// Returns the canonical discriminant tag (`1..=4`) for [b].
+///
+/// ## Params
+/// - [b]: Backend kind.
+///
+/// ## Returns
+/// Tag byte in `1..=4`.
+backend_kind_tag(b: BackendKind) -> int = match b {
+  #cranelift -> 1,
+  #mlirLlvm -> 2,
+  #wami -> 3,
+  #pureZed -> 4,
+};
+
+/// Exhaustive 12-variant compilation target architecture enum.
+///
+/// ## Variants
+/// - [#x86_64Avx2]..[#gpuMetal]: All 12 targets in Rust declaration order (`1..=12`).
+type TargetKind = #x86_64Avx2
+  | #x86_64Avx512
+  | #arm64Neon
+  | #arm64Sve
+  | #wasmSimd128
+  | #wasmScalar
+  | #mcuCortexM
+  | #mcuRv32im
+  | #hdlVerilog
+  | #gpuCuda
+  | #gpuRocm
+  | #gpuMetal;
+
+/// Returns the complete ordered 12-element list of all [TargetKind] variants.
+///
+/// ## Returns
+/// All 12 [TargetKind] variants.
+all_targets() -> [TargetKind] = [
+  #x86_64Avx2,
+  #x86_64Avx512,
+  #arm64Neon,
+  #arm64Sve,
+  #wasmSimd128,
+  #wasmScalar,
+  #mcuCortexM,
+  #mcuRv32im,
+  #hdlVerilog,
+  #gpuCuda,
+  #gpuRocm,
+  #gpuMetal,
+];
+
+/// Returns the canonical discriminant tag (`1..=12`) for [t].
+///
+/// ## Params
+/// - [t]: Target kind.
+///
+/// ## Returns
+/// Tag byte in `1..=12`.
+target_kind_tag(t: TargetKind) -> int = match t {
+  #x86_64Avx2 -> 1,
+  #x86_64Avx512 -> 2,
+  #arm64Neon -> 3,
+  #arm64Sve -> 4,
+  #wasmSimd128 -> 5,
+  #wasmScalar -> 6,
+  #mcuCortexM -> 7,
+  #mcuRv32im -> 8,
+  #hdlVerilog -> 9,
+  #gpuCuda -> 10,
+  #gpuRocm -> 11,
+  #gpuMetal -> 12,
+};
+
+/// Target concurrency and runtime scheduling model.
+///
+/// ## Variants
+/// - [#heartbeatWorkStealing]: Multicore heartbeat work-stealing (`1`).
+/// - [#serialCooperative]: Deterministic single-threaded cooperative (`2`).
+/// - [#gpuPipelineBarrier]: Asynchronous GPU `PipelineBackend` (`3`).
+/// - [#staticClockedPipeline]: Statically scheduled hardware SDF pipeline (`4`).
+type SchedulerModel = #heartbeatWorkStealing
+  | #serialCooperative
+  | #gpuPipelineBarrier
+  | #staticClockedPipeline;
+
+/// Returns `true` when [s] admits parallel fork emission.
+///
+/// ## Params
+/// - [s]: Scheduler model.
+///
+/// ## Returns
+/// `true` for heartbeat work-stealing or GPU pipeline barrier.
+scheduler_allows_parallel_fork(s: SchedulerModel) -> bool = match s {
+  #heartbeatWorkStealing -> true,
+  #gpuPipelineBarrier -> true,
+  #serialCooperative -> false,
+  #staticClockedPipeline -> false,
+};
+
+/// Returns the canonical discriminant tag (`1..=4`) for [s].
+///
+/// ## Params
+/// - [s]: Scheduler model.
+///
+/// ## Returns
+/// Tag byte in `1..=4`.
+scheduler_model_tag(s: SchedulerModel) -> int = match s {
+  #heartbeatWorkStealing -> 1,
+  #serialCooperative -> 2,
+  #gpuPipelineBarrier -> 3,
+  #staticClockedPipeline -> 4,
+};
+
+/// Hardware data-independent timing mechanism for `@cryptosafe`.
+///
+/// ## Variants
+/// - [#intelDoit]: x86-64 Intel DOIT (`1`).
+/// - [#armDit]: AArch64 `PSTATE.DIT` (`2`).
+/// - [#riscvZkt]: RISC-V `Zkt` (`3`).
+/// - [#softwareBranchless]: Software branchless bitwise masking (`4`).
+/// - [#hardwareClockedIso]: Fixed-latency clocked hardware datapath (`5`).
+type DitSupport = #intelDoit | #armDit | #riscvZkt | #softwareBranchless | #hardwareClockedIso;
+
+/// Returns the canonical discriminant tag (`1..=5`) for [d].
+///
+/// ## Params
+/// - [d]: DIT support mode.
+///
+/// ## Returns
+/// Tag byte in `1..=5`.
+dit_support_tag(d: DitSupport) -> int = match d {
+  #intelDoit -> 1,
+  #armDit -> 2,
+  #riscvZkt -> 3,
+  #softwareBranchless -> 4,
+  #hardwareClockedIso -> 5,
+};
+
+/// Sub-DAG coarsening and fork-point admission policy.
+///
+/// ## Variants
+/// - [#heartbeatDynamic]: `(min_fork_us, max_unfold_k)`.
+/// - [#gpuOccupancySwitch]: `(min_fork_us, warp_width)`.
+/// - [#serialInlineOnly]: Strict inline sequential execution.
+/// - [#staticClockedSdf]: Statically sized SDF hardware FIFOs.
+type CoarsenPolicy = #heartbeatDynamic(int, int)
+  | #gpuOccupancySwitch(int, int)
+  | #serialInlineOnly
+  | #staticClockedSdf;
+
+/// Native FP8 hardware support classification.
+///
+/// ## Variants
+/// - [#none]: No FP8 hardware instructions (`0`).
+/// - [#emulated]: Verified emulation (`1`).
+/// - [#e4m3E5m2]: NVIDIA Hopper/Blackwell FP8 (`2`).
+/// - [#cdna3Fnuz]: AMD CDNA3 FP8 FNUZ (`3`).
+type Fp8Support = #none | #emulated | #e4m3E5m2 | #cdna3Fnuz;
+
+/// Returns the canonical discriminant tag (`0..=3`) for [f].
+///
+/// ## Params
+/// - [f]: FP8 support level.
+///
+/// ## Returns
+/// Tag byte in `0..=3`.
+fp8_support_tag(f: Fp8Support) -> int = match f {
+  #none -> 0,
+  #emulated -> 1,
+  #e4m3E5m2 -> 2,
+  #cdna3Fnuz -> 3,
+};
+
+/// Explicit lowering disposition for a numeric carrier.
+///
+/// ## Variants
+/// - [#native]: Direct hardware ISA lowering.
+/// - [#verifiedEmulation]: Verified emulation (Ozaki II, CORDIC, LUT).
+/// - [#targetBlocker]: Hard fail-closed compile-time refusal with reason.
+type LowerSupport = #native | #verifiedEmulation | #targetBlocker(Utf8String);
+
+/// Exhaustive 6-variant numeric carrier audited by [TargetHooks].
+///
+/// ## Variants
+/// - [#i64], [#f64], [#f32], [#fp8], [#fixedPoint], [#quantI4]: All 6 numeric carriers.
+type NumericCarrier = #i64 | #f64 | #f32 | #fp8 | #fixedPoint | #quantI4;
+
+/// Returns all 6 numeric carriers in canonical Rust declaration order.
+///
+/// ## Returns
+/// 6-element `[NumericCarrier]`.
+all_carriers() -> [NumericCarrier] = [#i64, #f64, #f32, #fp8, #fixedPoint, #quantI4];
+
+/// Exhaustive wildcard-free per-carrier lowering hooks.
+///
+/// ## Fields
+/// - [i64_ops]: Disposition for `i64`.
+/// - [f64_ops]: Disposition for `f64`.
+/// - [f32_ops]: Disposition for `f32`.
+/// - [fp8_ops]: Disposition for `fp8`.
+/// - [fixed_point_ops]: Disposition for `Fixed(m, n)`.
+/// - [quant_i4_ops]: Disposition for `Quant(i4)`.
+struct TargetHooks {
+  i64_ops: LowerSupport,
+  f64_ops: LowerSupport,
+  f32_ops: LowerSupport,
+  fp8_ops: LowerSupport,
+  fixed_point_ops: LowerSupport,
+  quant_i4_ops: LowerSupport,
+}
+
+/// Returns the [LowerSupport] entry in [hooks] for [carrier] in `O(1)`.
+///
+/// ## Params
+/// - [hooks]: Per-carrier target hooks.
+/// - [carrier]: Numeric carrier to query.
+///
+/// ## Returns
+/// Matching [LowerSupport].
+target_hooks_support_for(hooks: TargetHooks, carrier: NumericCarrier) -> LowerSupport = match carrier {
+  #i64 -> hooks.i64_ops,
+  #f64 -> hooks.f64_ops,
+  #f32 -> hooks.f32_ops,
+  #fp8 -> hooks.fp8_ops,
+  #fixedPoint -> hooks.fixed_point_ops,
+  #quantI4 -> hooks.quant_i4_ops,
+};
+
+/// Algebraic and I/O complexity-floor policy (`design/05-03 §4`).
+///
+/// ## Fields
+/// - [max_collection_log2]: Spec collection size bound exponent (`48`).
+/// - [semiring_kerr_cubic_floor]: Respects Kerr's cubic semiring floor.
+/// - [strict_ieee_matmul_cubic_default]: Keeps strict IEEE matmul cubic by default.
+/// - [hong_kung_cache_tiling_primary]: Prioritizes Hong-Kung cache tiling.
+/// - [forbid_tensor_rank_search]: Forbids compile-time NP-hard tensor-rank search.
+/// - [forbid_border_rank_degeneration]: Forbids border-rank degenerations.
+/// - [forbid_galactic_crossover_above_bound]: Forbids crossovers above `2^48`.
+struct ComplexityFloorPolicy {
+  max_collection_log2: int,
+  semiring_kerr_cubic_floor: bool,
+  strict_ieee_matmul_cubic_default: bool,
+  hong_kung_cache_tiling_primary: bool,
+  forbid_tensor_rank_search: bool,
+  forbid_border_rank_degeneration: bool,
+  forbid_galactic_crossover_above_bound: bool,
+}
+
+/// Returns the normative [ComplexityFloorPolicy] enforced across all targets.
+///
+/// ## Returns
+/// Canonical [ComplexityFloorPolicy].
+canonical_complexity_floor() -> ComplexityFloorPolicy = ComplexityFloorPolicy(
+  max_collection_log2: MAX_COLLECTION_LOG2,
+  semiring_kerr_cubic_floor: true,
+  strict_ieee_matmul_cubic_default: true,
+  hong_kung_cache_tiling_primary: true,
+  forbid_tensor_rank_search: true,
+  forbid_border_rank_degeneration: true,
+  forbid_galactic_crossover_above_bound: true,
+);
+
+/// Complete hardware capability and policy manifest for one [TargetKind].
+///
+/// ## Fields
+/// - [kind]: Target architecture identifier.
+/// - [name]: Canonical stable target name.
+/// - [primary_backend]: Default codegen backend.
+/// - [simd_lane_bits]: Native SIMD width in bits (`0` for scalar/MCU/HDL).
+/// - [has_evl_predication]: Hardware EVL lane predication flag.
+/// - [has_hw_fpu]: Hardware floating-point unit flag.
+/// - [supports_f64]: Native IEEE `f64` hardware support flag.
+/// - [flushes_subnormals]: Subnormal flush-to-zero hazard flag.
+/// - [has_vnni_sdot]: Quantized integer dot-product ISA flag.
+/// - [has_pshufb_tbl]: SIMD byte-shuffle LUT ISA flag.
+/// - [fp8_support]: Hardware FP8 support level.
+/// - [has_cdna3_fp8_fnuz]: AMD CDNA3 FP8 FNUZ semantics flag.
+/// - [has_generic_addrspace]: Flat generic address space flag.
+/// - [has_hw_swizzle_addr]: Direct GF(2) XOR swizzle addressing flag.
+/// - [dit_support]: Constant-time timing mechanism.
+/// - [scheduler]: Concurrency scheduling model.
+/// - [tau_fork_us]: Calibrated minimum parallel fork quantum in microseconds.
+/// - [coarsen]: Sub-DAG coarsening policy.
+/// - [speculation]: Speculative-branch admission policy.
+/// - [complexity_floor]: Algebraic complexity-floor policy.
+/// - [hooks]: Exhaustive per-carrier lowering hooks.
+struct TargetProfile {
+  kind: TargetKind,
+  name: Utf8String,
+  primary_backend: BackendKind,
+  simd_lane_bits: int,
+  has_evl_predication: bool,
+  has_hw_fpu: bool,
+  supports_f64: bool,
+  flushes_subnormals: bool,
+  has_vnni_sdot: bool,
+  has_pshufb_tbl: bool,
+  fp8_support: Fp8Support,
+  has_cdna3_fp8_fnuz: bool,
+  has_generic_addrspace: bool,
+  has_hw_swizzle_addr: bool,
+  dit_support: DitSupport,
+  scheduler: SchedulerModel,
+  tau_fork_us: int,
+  coarsen: CoarsenPolicy,
+  speculation: SpeculationPolicy,
+  complexity_floor: ComplexityFloorPolicy,
+  hooks: TargetHooks,
+}
+
+/// Validates `profile.speculation` against `profile.scheduler` and `profile.tau_fork_us`.
+///
+/// ## Params
+/// - [profile]: Target capability profile.
+///
+/// ## Returns
+/// `#ok` or `#err(reason)`.
+validate_speculation_policy(profile: TargetProfile) -> #ok | #err(Utf8String) {
+  is_hb = match profile.scheduler { #heartbeatWorkStealing -> true, _ -> false };
+  validate_speculation_fields(profile.speculation, is_hb, profile.tau_fork_us)
+}
+
+/// Evaluates `SpeculativeSelect` admission for [cand] on [profile].
+///
+/// ## Params
+/// - [profile]: Target capability profile.
+/// - [cand]: Candidate branch site.
+///
+/// ## Returns
+/// `#ok` or `#err(SpeculativeRejectReason)`.
+evaluate_speculative_select(profile: TargetProfile, cand: SpeculativeSelectCandidate) -> #ok
+  | #err(SpeculativeRejectReason) {
+  is_hb = match profile.scheduler { #heartbeatWorkStealing -> true, _ -> false };
+  evaluate_speculative_select_fields(profile.speculation, is_hb, profile.tau_fork_us, cand)
+}
+
+/// Folds a [CoarsenPolicy] into [h] matching Rust `hash_coarsen`.
+///
+/// ## Params
+/// - [h]: Active framed [Hasher].
+/// - [policy]: Coarsening policy.
+///
+/// ## Returns
+/// Updated [Hasher].
+hash_coarsen(h: Hasher, policy: CoarsenPolicy) -> Hasher = match policy {
+  #heartbeatDynamic(min_us, max_k) -> h.write_tag(1).write_u32(min_us).write_u32(max_k),
+  #gpuOccupancySwitch(min_us, warp_w) -> h.write_tag(2).write_u32(min_us).write_u32(warp_w),
+  #serialInlineOnly -> h.write_tag(3),
+  #staticClockedSdf -> h.write_tag(4),
+};
+
+/// Folds a [LowerSupport] value into [h] matching Rust `hash_support`.
+///
+/// ## Params
+/// - [h]: Active framed [Hasher].
+/// - [support]: Lowering support disposition.
+///
+/// ## Returns
+/// Updated [Hasher].
+hash_support(h: Hasher, support: LowerSupport) -> Hasher = match support {
+  #native -> h.write_tag(1),
+  #verifiedEmulation -> h.write_tag(2),
+  #targetBlocker(msg) -> h.write_tag(3).write_str(msg),
+};

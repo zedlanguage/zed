@@ -1,0 +1,313 @@
+//! ZIR primitive, carrier, and identity mapping helpers backing `opt.fold_plan_zir`.
+//!
+//! Mirrors: crates/zed-opt/src/fold_plan_zir_map.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed. Provides
+//! bidirectional mapping between ZIR `PrimOp`/`ZirType`/`ConstVal` and canonical
+//! `MonoidOp`/`FoldCarrier`/`FoldIdentity`, sequential loop policy selection, and canonical identity constant
+//! emission into a `ModuleBuilder`.
+//!
+//! ## Invariants
+//! - [const_matches_identity] checks exact bit patterns for IEEE `-0.0` (`0x8000_0000_0000_0000` in `f64`,
+//!   `0x8000_0000` in `f32`) and `1.0`, matching `CanonF64`/`CanonF32` bit-for-bit.
+//! - [emit_identity_const] rejects out-of-bounds region IDs fail-closed with `#invalidZir`.
+
+import num.float.{canon_f64_from_bits, canon_f64_to_bits};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
+
+import num.rat.{rat_eq, rat_one, rat_zero};
+
+import opt.fold_plan.{Determinism, FoldCarrier, FoldIdentity, FoldPolicy, MonoidOp, MonoidSpec, auto_policy};
+
+import opt.lib.{OptError};
+
+import span.types.{Span};
+
+import zir.builder.{ModuleBuilder};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+
+import zir.error_show.{zir_error_show};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ir.{Node, ValueDef, ZirModule, zir_const_val};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, PrimOp, id_span_empty};
+
+/// Output of [emit_identity_const] carrying the updated `ModuleBuilder` and optional emitted `ValueId`.
+///
+/// ## Fields
+/// - [builder]: Updated `ModuleBuilder`.
+/// - [has_value]: `true` when an identity node was emitted (`false` for `#noIdentity`/mismatch).
+/// - [value_id]: Emitted `ValueId` when [has_value] is `true`, otherwise `-1`.
+struct EmitIdentityOut { builder: ModuleBuilder, has_value: bool, value_id: ValueId }
+
+/// Intermediate pair of constant payload and static ZIR type for [identity_const_val].
+///
+/// ## Fields
+/// - [has_const]: `true` when `(identity, carrier)` has a constant literal representation.
+/// - [val]: Canonical `ConstVal` literal.
+/// - [ty]: Canonical `ZirType`.
+local struct IdentityConstPair { has_const: bool, val: ConstVal, ty: ZirType }
+
+/// Fallback `Node` returned on unreachable bounds guards.
+local empty_node() -> Node = Node(
+  region: -1,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Maps a ZIR `PrimOp` to its `MonoidOp` combiner, or `#noMonoidOp` for non-monoid ops.
+///
+/// ## Params
+/// - [op]: Candidate ZIR `PrimOp`.
+///
+/// ## Returns
+/// Matching `MonoidOp` or `#noMonoidOp`.
+monoid_op_of(op: PrimOp) -> MonoidOp | #noMonoidOp = match op {
+  #add -> #add,
+  #mul -> #mul,
+  #and -> #and,
+  #or -> #or,
+  #bitAnd -> #bitAnd,
+  #bitOr -> #bitOr,
+  #bitXor -> #bitXor,
+  #arrayConcat -> #concat,
+  #bytesConcat -> #concat,
+  _ -> #noMonoidOp,
+};
+
+/// Inverse mapping from `(op, carrier)` back to its ZIR `PrimOp` when a direct primitive exists.
+///
+/// Returns `#noPrimOp` for `#min`, `#max`, string `#concat`, or unsupported pairs.
+///
+/// ## Params
+/// - [op]: Classified `MonoidOp`.
+/// - [carrier]: Classified `FoldCarrier`.
+///
+/// ## Returns
+/// Direct ZIR `PrimOp` or `#noPrimOp`.
+prim_op_of(op: MonoidOp, carrier: FoldCarrier) -> PrimOp | #noPrimOp = match op {
+  #add -> match carrier { #int -> #add, #rat -> #add, #f64 -> #add, #f32 -> #add, _ -> #noPrimOp },
+  #mul -> match carrier { #int -> #mul, #rat -> #mul, #f64 -> #mul, #f32 -> #mul, _ -> #noPrimOp },
+  #and -> if carrier == #bool then #and else #noPrimOp,
+  #or -> if carrier == #bool then #or else #noPrimOp,
+  #bitAnd -> if carrier == #int then #bitAnd else #noPrimOp,
+  #bitOr -> if carrier == #int then #bitOr else #noPrimOp,
+  #bitXor -> if carrier == #int then #bitXor else #noPrimOp,
+  #concat -> match carrier { #array -> #arrayConcat, #bytes -> #bytesConcat, _ -> #noPrimOp },
+  _ -> #noPrimOp,
+};
+
+/// Maps a static `ZirType` to a `FoldCarrier`, or `#noCarrier` for union/unknown/other types.
+///
+/// ## Params
+/// - [ty]: Static ZIR edge type.
+///
+/// ## Returns
+/// Concrete `FoldCarrier` or `#noCarrier`.
+carrier_of(ty: ZirType) -> FoldCarrier | #noCarrier = match ty {
+  #int -> #int,
+  #rat -> #rat,
+  #bool -> #bool,
+  #f64 -> #f64,
+  #f32 -> #f32,
+  #str -> #str,
+  #bytes -> #bytes,
+  #array(_) -> #array,
+  _ -> #noCarrier,
+};
+
+/// Selects a semantics-preserving `FoldPolicy` for a reduction recovered from a sequential loop.
+///
+/// Exact associative combiners defer to `auto_policy`; commutative IEEE combiners reassociate only under
+/// `#nondeterministic`; all other loops preserve `#leftToRight`.
+///
+/// ## Params
+/// - [spec]: Classified `MonoidSpec`.
+/// - [determinism]: Active `Determinism` contract.
+///
+/// ## Returns
+/// Semantics-preserving `FoldPolicy`.
+loop_policy(spec: MonoidSpec, determinism: Determinism) -> FoldPolicy {
+  p = spec.props;
+  if p.associative && p.exact { auto_policy(spec, determinism) } else if p.commutative
+    && determinism == #nondeterministic { #unorderedAssociative } else { #leftToRight }
+}
+
+/// Returns `true` iff [val] equals the exact monoid identity element described by [id].
+///
+/// ## Params
+/// - [val]: Pooled ZIR `ConstVal`.
+/// - [id]: Expected `FoldIdentity`.
+///
+/// ## Returns
+/// `true` on exact structural/bit identity match, `false` otherwise.
+const_matches_identity(val: ConstVal, id: FoldIdentity) -> bool {
+  // Exact IEEE-754 bit patterns: f64 -0.0 / 1.0 and f32 -0.0 / 1.0.
+  f64_neg_zero_bits = shl(1, 63);
+  f64_one_bits = 4607182418800017408;
+  f32_neg_zero_bits = 2147483648;
+  f32_one_bits = 1065353216;
+  match id {
+    #intZero -> match val { #int(i) -> i == 0, _ -> false },
+    #intOne -> match val { #int(i) -> i == 1, _ -> false },
+    #intMinusOne -> match val { #int(i) -> i == -1, _ -> false },
+    #ratZero -> match val { #rat(r) -> rat_eq(r, rat_zero()), _ -> false },
+    #ratOne -> match val { #rat(r) -> rat_eq(r, rat_one()), _ -> false },
+    #boolTrue -> match val { #bool(b) -> b, _ -> false },
+    #boolFalse -> match val { #bool(b) -> !b, _ -> false },
+    #floatNegZero -> match val {
+      #f64(f) -> canon_f64_to_bits(f) == f64_neg_zero_bits,
+      #f32(f) -> canon_f32_to_bits(f) == f32_neg_zero_bits,
+      _ -> false,
+    },
+    #floatOne -> match val {
+      #f64(f) -> canon_f64_to_bits(f) == f64_one_bits,
+      #f32(f) -> canon_f32_to_bits(f) == f32_one_bits,
+      _ -> false,
+    },
+    #emptyStr -> match val { #str(s) -> s.byte_len() == 0, _ -> false },
+    #emptyBytes -> match val { #bytes(bs) -> bs.len == 0, _ -> false },
+    _ -> false,
+  }
+}
+
+/// Resolves `(identity, carrier)` into its constant literal and static type if expressible as a ZIR `Const`
+/// node (`identity_const_val`).
+///
+/// ## Params
+/// - [identity]: Monoid `FoldIdentity`.
+/// - [carrier]: Element `FoldCarrier`.
+///
+/// ## Returns
+/// [IdentityConstPair] with `has_const = true` on match, else `has_const = false`.
+local identity_const_val(identity: FoldIdentity, carrier: FoldCarrier) -> IdentityConstPair {
+  none_pair = IdentityConstPair(has_const: false, val: #unit, ty: #unknown);
+  // Canonical bit patterns for IEEE -0.0 and 1.0 in binary64 and binary32.
+  f64_nz = shl(1, 63);
+  f64_one = 4607182418800017408;
+  f32_nz = 2147483648;
+  f32_one = 1065353216;
+  match identity {
+    #intZero -> if carrier == #int then IdentityConstPair(
+      has_const: true,
+      val: #int(0),
+      ty: #int,
+    ) else none_pair,
+    #intOne -> if carrier == #int then IdentityConstPair(
+      has_const: true,
+      val: #int(1),
+      ty: #int,
+    ) else none_pair,
+    #intMinusOne -> if carrier == #int { IdentityConstPair(has_const: true, val: #int(-1), ty: #int) } else {
+      none_pair
+    },
+    #ratZero -> if carrier == #rat {
+      IdentityConstPair(has_const: true, val: #rat(rat_zero()), ty: #rat)
+    } else { none_pair },
+    #ratOne -> if carrier == #rat {
+      IdentityConstPair(has_const: true, val: #rat(rat_one()), ty: #rat)
+    } else { none_pair },
+    #boolTrue -> if carrier == #bool {
+      IdentityConstPair(has_const: true, val: #bool(true), ty: #bool)
+    } else { none_pair },
+    #boolFalse -> if carrier == #bool {
+      IdentityConstPair(has_const: true, val: #bool(false), ty: #bool)
+    } else { none_pair },
+    #floatNegZero -> match carrier {
+      #f64 -> IdentityConstPair(has_const: true, val: #f64(canon_f64_from_bits(f64_nz)), ty: #f64),
+      #f32 -> IdentityConstPair(has_const: true, val: #f32(canon_f32_from_bits(f32_nz)), ty: #f32),
+      _ -> none_pair,
+    },
+    #floatOne -> match carrier {
+      #f64 -> IdentityConstPair(has_const: true, val: #f64(canon_f64_from_bits(f64_one)), ty: #f64),
+      #f32 -> IdentityConstPair(has_const: true, val: #f32(canon_f32_from_bits(f32_one)), ty: #f32),
+      _ -> none_pair,
+    },
+    #emptyStr -> if carrier == #str { IdentityConstPair(has_const: true, val: #str(""), ty: #str) } else {
+      none_pair
+    },
+    #emptyBytes -> if carrier == #bytes {
+      IdentityConstPair(has_const: true, val: #bytes([]), ty: #bytes)
+    } else { none_pair },
+    _ -> none_pair,
+  }
+}
+
+/// Emits the canonical ZIR identity value for `(identity, carrier)` into [region] of [b].
+///
+/// Returns `has_value = false` for `#noIdentity` or mismatched carrier pairs, and `#invalidZir` if [region]
+/// is out of bounds.
+///
+/// ## Params
+/// - [b]: Target `ModuleBuilder`.
+/// - [region]: Enclosing `RegionId`.
+/// - [identity]: Monoid `FoldIdentity`.
+/// - [carrier]: Element `FoldCarrier`.
+/// - [span]: Source `Span` attached to the emitted node.
+///
+/// ## Returns
+/// [EmitIdentityOut] or `OptError`.
+emit_identity_const(
+  b: ModuleBuilder,
+  region: RegionId,
+  identity: FoldIdentity,
+  carrier: FoldCarrier,
+  span: Span,
+) -> EmitIdentityOut | OptError = if identity == #emptyArray && carrier == #array {
+  // Empty arrays are materialized via a 0-input `#arrayMake` primitive node.
+  match builder_emit_prim(b, region, #arrayMake, [], edge_fact_typed(#array(#unknown)), span) {
+    #err(e) -> #invalidZir(zir_error_show(e)),
+    (b1, _nid, vid) -> EmitIdentityOut(builder: b1, has_value: true, value_id: vid),
+  }
+} else {
+  pair = identity_const_val(identity, carrier);
+  if !pair.has_const { EmitIdentityOut(builder: b, has_value: false, value_id: -1) } else {
+    match builder_emit_const(b, region, pair.val, edge_fact_typed(pair.ty), span) {
+      #err(e) -> #invalidZir(zir_error_show(e)),
+      (b1, _nid, vid) -> EmitIdentityOut(builder: b1, has_value: true, value_id: vid),
+    }
+  }
+};
+
+/// Returns the producing `NodeId` of [value] in [m], or `-1` for region parameters / invalid IDs.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [value]: Target `ValueId`.
+///
+/// ## Returns
+/// Producing `NodeId` or `-1`.
+zir_value_producer(m: ZirModule, value: ValueId) -> int {
+  def_val = ValueDef(region: -1, origin: #regionParam(-1, -1), name: #none);
+  vdef = m.values[value] else #outOfBounds -> def_val;
+  match vdef.origin { #nodeOutput(nid, _) -> nid, #regionParam(_, _) -> -1 }
+}
+
+/// Returns `true` iff [init] is produced by a constant or empty `ArrayMake` matching [id].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [init]: Initial loop-carried `ValueId`.
+/// - [id]: Monoid `FoldIdentity` to check against.
+///
+/// ## Returns
+/// `true` when [init] provably evaluates to [id].
+zir_init_is_identity(m: ZirModule, init: ValueId, id: FoldIdentity) -> bool {
+  nid = zir_value_producer(m, init);
+  if nid < 0 || nid >= m.nodes.len { false } else {
+    nd = m.nodes[nid] else #outOfBounds -> empty_node();
+    match nd.kind {
+      #constVal(cid) -> match zir_const_val(m, cid) {
+        #none -> false,
+        #some(cval) -> const_matches_identity(cval, id),
+      },
+      #prim(op) -> match op { #arrayMake -> id == #emptyArray && nd.inputs.len == 0, _ -> false },
+      _ -> false,
+    }
+  }
+}

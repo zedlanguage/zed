@@ -1,0 +1,385 @@
+//! Iterative cursor advancement and streaming `Map`/`Discard` provenance hooks
+//! (`zed/selfhost/kernel/family_stream_step.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/family_stream_step.rs` 1-to-1 with `O(1)` indexed concrete/reindex cursor
+//! steps and `O(1)` OS stack space.
+
+import intern.interner.{SymId};
+
+import kernel.error.{OptVal, opt_val_none, opt_val_some};
+
+import kernel.eval_hooks.{
+  EvalBreakCursorItemRes,
+  EvalBreakOptValRes,
+  EvalBreakValRes,
+  EvalHooks,
+  call_demand_lookup,
+  call_ensure_gen_frame,
+};
+
+import kernel.eval_prov.{session_record_discard_prov, session_record_entry_prov_from};
+
+import kernel.eval_state.{EvalSession, session_alloc_val};
+
+import kernel.eval_types.{EvalBreak};
+
+import kernel.family.{CursorId, CursorNode, StreamCursor, family_get, opt_family_id_some};
+
+import kernel.family_discard.{eval_discard_entry, eval_entry_body};
+
+import kernel.family_trie.{val_cache_key};
+
+import kernel.fix_tx.{session_cache_discard_entry, session_cache_map_entry, session_in_fix_discovery};
+
+import kernel.keypath.{keypath_from_value};
+
+import kernel.value_types.{FamilyEntry, FamilyId, RecordEntry, ValId, int_range_nth};
+
+import num.int.{int_from_zed};
+
+/// Explicit heap work frame for iterative cursor stepping (`family_stream_step.rs::StepFrame`).
+type StepFrame = #advance(cid: CursorId)
+  | #finishFam(fam_id: FamilyId)
+  | #finishMap(map_id: FamilyId)
+  | #finishDiscard(disc_id: FamilyId, source: CursorId)
+  | #finishTake(cid: CursorId)
+  | #finishDropSkip(cur_id: CursorId, source: CursorId, left: int)
+  | #finishSliceSkip(cur_id: CursorId, source: CursorId, left: int)
+  | #finishSliceYield(cid: CursorId)
+  | #finishActiveFix(fix_id: FamilyId);
+
+/// Optional yielded `(key, val)` pair passed between cursor work frames.
+struct OptEntry { has: bool, key: ValId, val: ValId }
+
+/// Constructs an absent [OptEntry].
+local opt_entry_none() -> OptEntry = OptEntry(has: false, key: ValId(raw: 0), val: ValId(raw: 0));
+
+/// Constructs a present [OptEntry].
+local opt_entry_some(key: ValId, val: ValId) -> OptEntry = OptEntry(has: true, key:, val:);
+
+/// Result of stepping one `#advance(cid)` frame.
+type AdvanceRes = #ready(s: EvalSession, cur: StreamCursor, item: OptEntry, stack: [StepFrame])
+  | #push(s: EvalSession, cur: StreamCursor, stack: [StepFrame])
+  | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Result of stepping one `#finish*` frame.
+type FinishRes = #ok(s: EvalSession, cur: StreamCursor, item: OptEntry, stack: [StepFrame])
+  | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Replaces node [cid] inside [cursor].
+local cursor_set(cursor: StreamCursor, cid: CursorId, node: CursorNode) -> StreamCursor = cursor with {
+  nodes = cursor.nodes.set(cid.raw, node) else #outOfBounds -> cursor.nodes,
+};
+
+/// Evaluates and caches one streaming `Map` cursor entry (`eval_map_cursor_entry`).
+local eval_map_cursor_entry(
+  s: EvalSession,
+  h: EvalHooks,
+  map_id: FamilyId,
+  key: ValId,
+  src_val: ValId,
+) -> EvalBreakValRes {
+  nd = family_get(s.families, map_id);
+  if !nd.valid { #brk(s, #err(#typeMismatch(#at))) } else {
+    match nd.node {
+      #map(source, kv, vv, nv, _, cache) -> {
+        ks = val_cache_key(s.store.vals, key);
+        if ks in cache { #ok(s, cache.get(ks) else #notFound -> ValId(raw: 0)) } else {
+          b0 = [RecordEntry(key: kv, val: key)];
+          binds = if vv.valid then b0.push(RecordEntry(key: vv.sym, val: src_val)) else b0;
+          match eval_entry_body(s, h, #reindex, map_id, key, binds, nv) {
+            #brk(s1, b) -> #brk(s1, b),
+            #ok(s1, val) -> {
+              s2 = if s1.provenance.active && !session_in_fix_discovery(s1) {
+                kp = keypath_from_value(s1.store.vals, key);
+                session_record_entry_prov_from(s1, nv, opt_family_id_some(source), kp, [kp], #mapEntry, val)
+              } else { s1 };
+              #ok(session_cache_map_entry(s2, map_id, key, val), val)
+            },
+          }
+        }
+      },
+      _ -> #brk(s, #err(#typeMismatch(#at))),
+    }
+  }
+}
+
+/// Evaluates and caches one streaming `Discard` cursor entry (`eval_discard_cursor_entry`).
+local eval_discard_cursor_entry(
+  s: EvalSession,
+  h: EvalHooks,
+  disc_id: FamilyId,
+  key: ValId,
+  src_val: ValId,
+) -> EvalBreakOptValRes {
+  nd = family_get(s.families, disc_id);
+  if !nd.valid { #brk(s, #err(#typeMismatch(#at))) } else {
+    match nd.node {
+      #discard(source, kv, vv, pred, mode, _, decided) -> {
+        ks = val_cache_key(s.store.vals, key);
+        if ks in decided {
+          dec = decided.get(ks) else #notFound -> #drop;
+          match dec {
+            #drop -> #ok(s, opt_val_none()),
+            #keep(v) -> #ok(s, opt_val_some(v)),
+            #boundary(v) -> #ok(s, opt_val_some(v)),
+          }
+        } else {
+          match eval_discard_entry(s, h, disc_id, key, src_val, kv, vv, pred, mode) {
+            #brk(s1, b) -> #brk(s1, b),
+            #ok(s1, dec) -> {
+              out = match dec {
+                #drop -> opt_val_none(),
+                #keep(v) -> opt_val_some(v),
+                #boundary(v) -> opt_val_some(v),
+              };
+              s2 = if s1.provenance.active && !session_in_fix_discovery(s1) && out.valid {
+                session_record_discard_prov(s1, opt_family_id_some(source), pred, key, out.val, false)
+              } else { s1 };
+              #ok(session_cache_discard_entry(s2, disc_id, key, dec), out)
+            },
+          }
+        }
+      },
+      _ -> #brk(s, #err(#typeMismatch(#at))),
+    }
+  }
+}
+
+/// Advances wrapper cursor nodes (`step_cursor_advance_wrap`).
+local step_cursor_advance_wrap(
+  s: EvalSession,
+  cursor: StreamCursor,
+  cid: CursorId,
+  node: CursorNode,
+  stack: [StepFrame],
+) -> AdvanceRes = match node {
+  #fam(fam_id, domain) -> #push(s, cursor, stack.push(#finishFam(fam_id)).push(#advance(domain))),
+  #map(map_id, source) -> #push(s, cursor, stack.push(#finishMap(map_id)).push(#advance(source))),
+  #discard(disc_id, source) -> #push(
+    s,
+    cursor,
+    stack.push(#finishDiscard(disc_id, source)).push(#advance(source)),
+  ),
+  #take(source, remaining) -> if remaining <= 0 { #ready(s, cursor, opt_entry_none(), stack) } else {
+    #push(s, cursor, stack.push(#finishTake(cid)).push(#advance(source)))
+  },
+  #drop(source, skipped, skip) -> if skipped || skip <= 0 {
+    c1 = cursor_set(cursor, cid, #drop(source, true, skip));
+    #push(s, c1, stack.push(#advance(source)))
+  } else { #push(s, cursor, stack.push(#finishDropSkip(cid, source, skip)).push(#advance(source))) },
+  #slice(source, started, start, remaining) -> if remaining <= 0 {
+    #ready(s, cursor, opt_entry_none(), stack)
+  } else if started || start <= 0 {
+    c1 = cursor_set(cursor, cid, #slice(source, true, start, remaining));
+    #push(s, c1, stack.push(#finishSliceYield(cid)).push(#advance(source)))
+  } else { #push(s, cursor, stack.push(#finishSliceSkip(cid, source, start)).push(#advance(source))) },
+  #activeFix(fix_id, domain) -> #push(s, cursor, stack.push(#finishActiveFix(fix_id)).push(#advance(domain))),
+  _ -> #ready(s, cursor, opt_entry_none(), stack),
+};
+
+/// Advances one cursor node (`step_cursor_advance`).
+local step_cursor_advance(
+  s: EvalSession,
+  h: EvalHooks,
+  cursor: StreamCursor,
+  cid: CursorId,
+  stack: [StepFrame],
+) -> AdvanceRes = if cid.raw < 0 || cid.raw >= cursor.nodes.len {
+  #ready(s, cursor, opt_entry_none(), stack)
+} else {
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  empty_fe: [FamilyEntry] = [];
+  nd = cursor.nodes[cid.raw] else #outOfBounds -> #ownedMap(empty_fe, 0);
+  match nd {
+    #concrete(fid, pos) -> match family_get(s.families, fid).node {
+      #concrete(entries, _) -> if pos >= entries.len { #ready(s, cursor, opt_entry_none(), stack) } else {
+        e = entries[pos] else #outOfBounds -> df;
+        #ready(s, cursor_set(cursor, cid, #concrete(fid, pos + 1)), opt_entry_some(e.key, e.val), stack)
+      },
+      _ -> #ready(s, cursor, opt_entry_none(), stack),
+    },
+    #reindexCached(fid, pos) -> match family_get(s.families, fid).node {
+      #reindex(_, _, _, _, _, _, _, mat) -> if !mat.valid || pos >= mat.entries.len {
+        #ready(s, cursor, opt_entry_none(), stack)
+      } else {
+        e = mat.entries[pos] else #outOfBounds -> df;
+        #ready(s, cursor_set(cursor, cid, #reindexCached(fid, pos + 1)), opt_entry_some(e.key, e.val), stack)
+      },
+      _ -> #ready(s, cursor, opt_entry_none(), stack),
+    },
+    #ownedMap(entries, pos) -> if pos >= entries.len { #ready(s, cursor, opt_entry_none(), stack) } else {
+      e = entries[pos] else #outOfBounds -> df;
+      #ready(s, cursor_set(cursor, cid, #ownedMap(entries, pos + 1)), opt_entry_some(e.key, e.val), stack)
+    },
+    #range(rng, offset) -> match int_range_nth(rng, offset) {
+      #none -> #ready(s, cursor, opt_entry_none(), stack),
+      iv -> {
+        (s1, kv) = session_alloc_val(s, #int(iv));
+        #ready(s1, cursor_set(cursor, cid, #range(rng, offset + 1)), opt_entry_some(kv, kv), stack)
+      },
+    },
+    #gen(gen_id, next_idx) -> match call_ensure_gen_frame(s, h, gen_id, next_idx) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, ov) -> if !ov.valid { #ready(s1, cursor, opt_entry_none(), stack) } else {
+        (s2, gk) = session_alloc_val(s1, #int(int_from_zed(next_idx - 1)));
+        #ready(s2, cursor_set(cursor, cid, #gen(gen_id, next_idx + 1)), opt_entry_some(gk, ov.val), stack)
+      },
+    },
+    other -> step_cursor_advance_wrap(s, cursor, cid, other, stack),
+  }
+};
+
+/// Finishes `Take`/`Drop`/`Slice` window frames (`step_cursor_finish_window`).
+local step_cursor_finish_window(
+  s: EvalSession,
+  cursor: StreamCursor,
+  frame: StepFrame,
+  yielded: OptEntry,
+  stack: [StepFrame],
+) -> FinishRes = match frame {
+  #finishTake(cid) -> if !yielded.has { #ok(s, cursor, opt_entry_none(), stack) } else {
+    c1 = match cursor.nodes[cid.raw] else #outOfBounds -> #ownedMap([], 0) {
+      #take(src, rem) -> cursor_set(cursor, cid, #take(src, if rem > 0 then rem - 1 else 0)),
+      _ -> cursor,
+    };
+    #ok(s, c1, yielded, stack)
+  },
+  #finishSliceYield(cid) -> if !yielded.has { #ok(s, cursor, opt_entry_none(), stack) } else {
+    c1 = match cursor.nodes[cid.raw] else #outOfBounds -> #ownedMap([], 0) {
+      #slice(src, st, start, rem) -> cursor_set(
+        cursor,
+        cid,
+        #slice(src, st, start, if rem > 0 then rem - 1 else 0),
+      ),
+      _ -> cursor,
+    };
+    #ok(s, c1, yielded, stack)
+  },
+  #finishDropSkip(cid, source, left) -> {
+    nd = cursor.nodes[cid.raw] else #outOfBounds -> #ownedMap([], 0);
+    if !yielded.has {
+      c1 = match nd { #drop(src, _, sk) -> cursor_set(cursor, cid, #drop(src, true, sk)), _ -> cursor };
+      #ok(s, c1, opt_entry_none(), stack)
+    } else if left > 1 {
+      #ok(
+        s,
+        cursor,
+        opt_entry_none(),
+        stack.push(#finishDropSkip(cid, source, left - 1)).push(#advance(source)),
+      )
+    } else {
+      c1 = match nd { #drop(src, _, sk) -> cursor_set(cursor, cid, #drop(src, true, sk)), _ -> cursor };
+      #ok(s, c1, opt_entry_none(), stack.push(#advance(source)))
+    }
+  },
+  #finishSliceSkip(cid, source, left) -> {
+    nd = cursor.nodes[cid.raw] else #outOfBounds -> #ownedMap([], 0);
+    if !yielded.has {
+      c1 = match nd {
+        #slice(src, _, st, rem) -> cursor_set(cursor, cid, #slice(src, true, st, rem)),
+        _ -> cursor,
+      };
+      #ok(s, c1, opt_entry_none(), stack)
+    } else if left > 1 {
+      #ok(
+        s,
+        cursor,
+        opt_entry_none(),
+        stack.push(#finishSliceSkip(cid, source, left - 1)).push(#advance(source)),
+      )
+    } else {
+      c1 = match nd {
+        #slice(src, _, st, rem) -> cursor_set(cursor, cid, #slice(src, true, st, rem)),
+        _ -> cursor,
+      };
+      #ok(s, c1, opt_entry_none(), stack.push(#finishSliceYield(cid)).push(#advance(source)))
+    }
+  },
+  _ -> #ok(s, cursor, yielded, stack),
+};
+
+/// Finishes `Fam`/`Map`/`Discard`/`ActiveFix` or delegates window frames (`step_cursor_finish`).
+local step_cursor_finish(
+  s: EvalSession,
+  h: EvalHooks,
+  cursor: StreamCursor,
+  frame: StepFrame,
+  yielded: OptEntry,
+  stack: [StepFrame],
+) -> FinishRes = match frame {
+  #advance(_) -> #ok(s, cursor, yielded, stack),
+  #finishFam(fam_id) -> if !yielded.has { #ok(s, cursor, opt_entry_none(), stack) } else {
+    match call_demand_lookup(s, h, fam_id, yielded.key) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, v) -> #ok(s1, cursor, opt_entry_some(yielded.key, v), stack),
+    }
+  },
+  #finishMap(map_id) -> if !yielded.has { #ok(s, cursor, opt_entry_none(), stack) } else {
+    match eval_map_cursor_entry(s, h, map_id, yielded.key, yielded.val) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, v) -> #ok(s1, cursor, opt_entry_some(yielded.key, v), stack),
+    }
+  },
+  #finishDiscard(disc_id, source) -> if !yielded.has { #ok(s, cursor, opt_entry_none(), stack) } else {
+    match eval_discard_cursor_entry(s, h, disc_id, yielded.key, yielded.val) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, ov) -> if ov.valid { #ok(s1, cursor, opt_entry_some(yielded.key, ov.val), stack) } else {
+        #ok(s1, cursor, opt_entry_none(), stack.push(#finishDiscard(disc_id, source)).push(#advance(source)))
+      },
+    }
+  },
+  #finishActiveFix(fix_id) -> if !yielded.has { #ok(s, cursor, opt_entry_none(), stack) } else {
+    match call_demand_lookup(s, h, fix_id, yielded.key) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, v) -> #ok(s1, cursor, opt_entry_some(yielded.key, v), stack),
+    }
+  },
+  other -> step_cursor_finish_window(s, cursor, other, yielded, stack),
+};
+
+/// Loop state for [next_cursor_item].
+local struct CursorStepSt {
+  s: EvalSession,
+  cur: StreamCursor,
+  stack: [StepFrame],
+  yielded: OptEntry,
+  has_brk: bool,
+  brk_v: EvalBreak,
+}
+
+/// Steps [next_cursor_item] once.
+local step_next_cursor(st: CursorStepSt, h: EvalHooks) -> CursorStepSt {
+  empty_f: [StepFrame] = [];
+  (rest, fr) = st.stack.pop() else #empty -> (empty_f, #advance(st.cur.root));
+  match fr {
+    #advance(cid) -> match step_cursor_advance(st.s, h, st.cur, cid, rest) {
+      #ready(s1, ca, it1, sta) -> st with { s = s1, cur = ca, stack = sta, yielded = it1 },
+      #push(s1, ca, sta) -> st with { s = s1, cur = ca, stack = sta },
+      #brk(s1, b) -> st with { s = s1, has_brk = true, brk_v = b },
+    },
+    other -> match step_cursor_finish(st.s, h, st.cur, other, st.yielded, rest) {
+      #ok(s1, ca, it1, sta) -> st with { s = s1, cur = ca, stack = sta, yielded = it1 },
+      #brk(s1, b) -> st with { s = s1, has_brk = true, brk_v = b },
+    },
+  }
+}
+
+/// Advances [cursor] iteratively to yield its next canonical `(key, val)` entry (`next_cursor_item`).
+next_cursor_item(s: EvalSession, h: EvalHooks, cursor: StreamCursor) -> EvalBreakCursorItemRes {
+  st = loop {
+    initial .cur = CursorStepSt(
+      s:,
+      cur: cursor,
+      stack: [#advance(cursor.root)],
+      yielded: opt_entry_none(),
+      has_brk: false,
+      brk_v: #err(#outOfFuel),
+    );
+    while cur.stack.len > 0 && !cur.has_brk;
+    cur' = step_next_cursor(cur, h);
+  }.cur;
+  if st.has_brk { #brk(st.s, st.brk_v) } else {
+    #ok(st.s, st.cur, st.yielded.has, st.yielded.key, st.yielded.val)
+  }
+}

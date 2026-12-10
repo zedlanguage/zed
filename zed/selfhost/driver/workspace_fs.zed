@@ -1,0 +1,317 @@
+//! Pure-Zed unit path mapping, identifier scanning, and non-overlapping text edit helpers.
+//!
+//! Mirrors: crates/zed-driver/src/workspace_fs.rs 1-to-1 in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.s2_core.text.{str_find_substr_from, str_rfind_byte};
+
+import hash.hasher.{hasher_new};
+
+import resolve.deps.sort.{sort_dedup_strs};
+
+import resolve.deps.text.{
+  is_ascii_alnum,
+  str_byte,
+  str_join,
+  str_slice_bytes,
+  str_split_byte,
+  str_strip_prefix,
+  str_strip_suffix,
+};
+
+import resolve.manifest_model.{is_valid_zed_name};
+
+import zir.arr.{get_str};
+
+/// One byte-span text replacement `(start, end, replacement)`.
+///
+/// ## Fields
+/// - [start]: Inclusive starting byte offset.
+/// - [end]: Exclusive ending byte offset.
+/// - [replacement]: Replacement UTF-8 text.
+struct TextSpanEdit { start: int, end: int, replacement: Utf8String }
+
+/// Returns `true` iff [b] is an ASCII identifier byte (`[A-Za-z0-9_]`).
+local is_ident_byte(b: int) -> bool = is_ascii_alnum(b) || b == 95;
+
+/// Finds the first standalone whole-identifier occurrence of [ident] in [slice], or `#none`.
+///
+/// Mirrors `crates/zed-driver/src/workspace_fs.rs::find_ident_offset` byte-for-byte.
+///
+/// ## Params
+/// - [slice]: Source substring to scan.
+/// - [ident]: Exact identifier spelling.
+///
+/// ## Returns
+/// `#some(offset)` or `#none`.
+find_ident_offset(slice: Utf8String, ident: Utf8String) -> #none | #some(int) {
+  if ident.byte_len == 0 { #none } else {
+    hit = loop {
+      initial off = 0;
+      initial .found = -1;
+      while off < slice.byte_len && found < 0;
+      pos = str_find_substr_from(slice, off, ident);
+      if pos < 0 {
+        off' = slice.byte_len;
+      } else {
+        before_ok = pos == 0 || !is_ident_byte(str_byte(slice, pos - 1));
+        after_pos = pos + ident.byte_len;
+        after_ok = after_pos >= slice.byte_len || !is_ident_byte(str_byte(slice, after_pos));
+        if before_ok && after_ok {
+          found' = pos;
+        } else {
+          off' = pos + 1;
+        };
+      };
+    }.found;
+    if hit < 0 then #none else #some(hit)
+  }
+}
+
+/// Appends a bounds-validated [TextSpanEdit] to [edits] when `0 <= start <= end <= source.byte_len`.
+///
+/// ## Params
+/// - [source]: Source text.
+/// - [start]: Inclusive byte start.
+/// - [end]: Exclusive byte end.
+/// - [replacement]: Replacement text.
+/// - [edits]: Current edit list.
+///
+/// ## Returns
+/// Updated edit list.
+push_valid_edit(
+  source: Utf8String,
+  start: int,
+  end: int,
+  replacement: Utf8String,
+  edits: [TextSpanEdit],
+) -> [TextSpanEdit] = if start >= 0 && start <= end && end <= source.byte_len {
+  edits.push(TextSpanEdit(start:, end:, replacement:))
+} else { edits };
+
+/// Compares two [TextSpanEdit]s by `(start asc, end desc)` matching Rust `apply_non_overlapping_edits`.
+local edit_le_non_overlap(a: TextSpanEdit, b: TextSpanEdit) -> bool = a.start < b.start
+  || a.start == b.start && a.end >= b.end;
+
+/// Bottom-up iterative `O(n log n)` merge sort for [TextSpanEdit] ordered by `(start asc, end desc)`.
+local sort_edits_non_overlap(xs: [TextSpanEdit]) -> [TextSpanEdit] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [TextSpanEdit] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        merged = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .m: [TextSpanEdit] = [];
+          while i < mid || j < hi;
+          if i < mid
+            && (j >= hi
+              || edit_le_non_overlap(
+                cur[i] else #outOfBounds -> TextSpanEdit(start: 0, end: 0, replacement: ""),
+                cur[j] else #outOfBounds -> TextSpanEdit(start: 0, end: 0, replacement: ""),
+              )) {
+            m' = m.push(cur[i] else #outOfBounds -> TextSpanEdit(start: 0, end: 0, replacement: ""));
+            i' = i + 1;
+          } else {
+            m' = m.push(cur[j] else #outOfBounds -> TextSpanEdit(start: 0, end: 0, replacement: ""));
+            j' = j + 1;
+          };
+        }.m;
+        out' = out.concat(merged);
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Applies non-overlapping [edits] to [source] in `O(n log n)` (longest-span-first at equal starts).
+///
+/// Mirrors `crates/zed-driver/src/workspace_fs.rs::apply_non_overlapping_edits` byte-for-byte.
+///
+/// ## Params
+/// - [source]: Original UTF-8 source text.
+/// - [edits]: Candidate byte-span edits.
+///
+/// ## Returns
+/// Rewritten UTF-8 source string.
+apply_non_overlapping_edits(source: Utf8String, edits: [TextSpanEdit]) -> Utf8String {
+  if edits.len == 0 { source } else {
+    sorted = sort_edits_non_overlap(edits);
+    st = loop i {
+      initial .cursor = 0;
+      initial .out = "";
+      while i < sorted.len;
+      (nc, no) = match sorted[i] {
+        #outOfBounds -> (cursor, out),
+        ed -> if ed.start < cursor { (cursor, out) } else {
+          (ed.end, out ++ str_slice_bytes(source, cursor, ed.start) ++ ed.replacement)
+        },
+      };
+      cursor' = nc;
+      out' = no;
+    };
+    st.out ++ str_slice_bytes(source, st.cursor, source.byte_len)
+  }
+}
+
+/// Computes the filesystem path `<root>/<seg0>/<seg1>.zed` for a dotted unit path.
+///
+/// Mirrors `crates/zed-driver/src/workspace_fs.rs::resolve_unit_file`.
+///
+/// ## Params
+/// - [root]: Slash-normalized package root path.
+/// - [segs]: Non-empty unit path segments.
+///
+/// ## Returns
+/// Joined filesystem path ending with `.zed`.
+resolve_unit_file(root: Utf8String, segs: [Utf8String]) -> Utf8String {
+  clean_root = match str_strip_suffix(root, "/") { #none -> root, r -> r };
+  if segs.len == 0 { clean_root } else {
+    rel = loop i {
+      initial .acc = "";
+      while i < segs.len;
+      s = get_str(segs, i, "");
+      part = if i + 1 == segs.len then s ++ ".zed" else s;
+      acc' = if i == 0 then part else acc ++ "/" ++ part;
+    }.acc;
+    if clean_root.byte_len == 0 then rel else clean_root ++ "/" ++ rel
+  }
+}
+
+/// Maps a `.zed` file path under [root] to its validated dotted unit path segments.
+///
+/// Mirrors `crates/zed-driver/src/workspace_fs.rs::unit_path_from_file`.
+///
+/// ## Params
+/// - [root]: Package root path.
+/// - [file]: File path inside [root].
+///
+/// ## Returns
+/// `#ok([Utf8String])` or `#err(Utf8String)`.
+unit_path_from_file(root: Utf8String, file: Utf8String) -> #ok([Utf8String]) | #err(Utf8String) {
+  clean_root = match str_strip_suffix(root, "/") { #none -> root, r -> r };
+  prefix = if clean_root.byte_len == 0 then "" else clean_root ++ "/";
+  rel_opt = if prefix.byte_len == 0 then file else str_strip_prefix(file, prefix);
+  match rel_opt {
+    #none -> #err("`" ++ file ++ "` is outside package root `" ++ root ++ "`"),
+    rel -> if rel.byte_len == 0 { #err("empty unit path for `" ++ file ++ "`") } else {
+      comps = str_split_byte(rel, 47);
+      st = loop i {
+        initial .segs: [Utf8String] = [];
+        initial .err: Utf8String | #none = #none;
+        while i < comps.len && match err { #none -> true, _ -> false };
+        part = get_str(comps, i, "");
+        name = if i + 1 == comps.len { match str_strip_suffix(part, ".zed") { #none -> part, s -> s } } else {
+          part
+        };
+        if !is_valid_zed_name(name) {
+          err' = "invalid unit path segment `" ++ name ++ "` in `" ++ file ++ "`";
+        } else {
+          segs' = segs.push(name);
+        };
+      };
+      match st.err { #none -> #ok(st.segs), e -> #err(e) }
+    },
+  }
+}
+
+/// Walks upward along slash-separated ancestors of [start] to locate the nearest root in [manifest_dirs].
+///
+/// Mirrors `crates/zed-driver/src/workspace_fs.rs::discover_package_root` purely over a directory set.
+///
+/// ## Params
+/// - [start]: Starting file or directory path.
+/// - [is_dir]: `true` when [start] is a directory.
+/// - [manifest_dirs]: Set of directory paths containing `zed.manifest`.
+///
+/// ## Returns
+/// Nearest package root path, or `#none`.
+discover_package_root_virtual(start: Utf8String, is_dir: bool, manifest_dirs: Set(Utf8String)) -> Utf8String
+  | #none {
+  init_dir = if is_dir { match str_strip_suffix(start, "/") { #none -> start, r -> r } } else {
+    idx = str_rfind_byte(start, 47);
+    if idx < 0 then "" else if idx == 0 then "/" else str_slice_bytes(start, 0, idx)
+  };
+  loop {
+    initial cur = init_dir;
+    initial .hit: Utf8String | #none = #none;
+    initial done = false;
+    while !done && match hit { #none -> true, _ -> false };
+    if manifest_dirs.contains(cur) {
+      hit' = cur;
+    } else if cur.byte_len == 0 || cur == "/" {
+      done' = true;
+    } else {
+      idx = str_rfind_byte(cur, 47);
+      cur' = if idx < 0 then "" else if idx == 0 then "/" else str_slice_bytes(cur, 0, idx);
+    };
+  }.hit
+}
+
+/// Computes the deterministic advisory lockfile name (`zedc-lock-<32hex>.lock`) for canonical [path_key].
+///
+/// Mirrors `crates/zed-driver/src/workspace_fs.rs::acquire_path_lock` key derivation.
+///
+/// ## Params
+/// - [path_key]: Canonicalized path key.
+///
+/// ## Returns
+/// Lockfile basename string.
+compute_path_lock_name(path_key: Utf8String) -> Utf8String {
+  hex = hasher_new(#source).write_str("zedc_path_lock_v1").write_str(path_key).finish.to_hex;
+  "zedc-lock-" ++ str_slice_bytes(hex, 0, 32) ++ ".lock"
+}
+
+/// Returns sorted deduplicated lock keys for multi-file edit lock ordering (`acquire_sorted_path_locks`).
+///
+/// ## Params
+/// - [paths]: Target file paths.
+///
+/// ## Returns
+/// Sorted unique lock keys.
+sort_path_lock_keys(paths: [Utf8String]) -> [Utf8String] = sort_dedup_strs(paths);
+
+/// Computes fallback entry unit path segments when [abs_entry] sits outside or inside [package_root].
+///
+/// ## Params
+/// - [package_root]: Optional discovered package root.
+/// - [abs_entry]: Canonicalized entry file path.
+///
+/// ## Returns
+/// Entry unit path segments.
+compute_entry_unit_path(
+  package_root: Utf8String | #none,
+  abs_entry: Utf8String,
+) -> [Utf8String] = match package_root {
+  #none -> [file_stem_or_main(abs_entry)],
+  root -> match unit_path_from_file(root, abs_entry) {
+    #ok(segs) -> segs,
+    #err(_) -> [file_stem_or_main(abs_entry)],
+  },
+};
+
+/// Extracts the filename stem of [path] (without `.zed`), defaulting to `"main"`.
+local file_stem_or_main(path: Utf8String) -> Utf8String {
+  idx = str_rfind_byte(path, 47);
+  base = if idx < 0 then path else str_slice_bytes(path, idx + 1, path.byte_len);
+  stem = match str_strip_suffix(base, ".zed") { #none -> base, s -> s };
+  if stem.byte_len == 0 then "main" else stem
+}
+
+/// Joins unit path segments with `'.'` into canonical dotted form.
+///
+/// ## Params
+/// - [segs]: Unit path segments.
+///
+/// ## Returns
+/// Dotted unit path string.
+join_unit_path(segs: [Utf8String]) -> Utf8String = str_join(segs, ".");

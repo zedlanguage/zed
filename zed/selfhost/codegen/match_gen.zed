@@ -1,0 +1,235 @@
+//! Switch `br_table`, balanced binary-split dispatch, `.rodata` LUT integration, and CLIF dump.
+//!
+//! Mirrors: crates/zed-codegen/src/match_gen.rs
+
+import codegen.match_gen.interval_set.{emit_test_interval_set_ssa, is_interval_set_unit_const};
+
+import codegen.match_gen.lut.{max_lut_span, min_lut_cases, prepare_lut, sort_cases};
+
+import codegen.match_gen.lut_emit.{emit_prepared_lut};
+
+import codegen.match_plan.{SwitchArm, SwitchPlan, collect_switch_chain};
+
+import codegen.match_plan.range.{SwitchAnalysisCtx};
+
+import codegen.proof_opts.{ModuleOptPlan, count_value_uses};
+
+import codegen.s2_core.abi.{SsaVal, ValRepr};
+
+import codegen.s2_core.bits.{int_str, str_join};
+
+import codegen.s2_core.clif.{
+  ClifFunc,
+  ClifModule,
+  clif_emit,
+  clif_fresh_blk,
+  clif_fresh_val,
+  clif_func_new,
+  clif_module_add_func,
+  clif_module_new,
+  clif_render_module,
+};
+
+import zir.ir.{Node, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_region};
+
+/// Summary of one recognized RVSDG `Gamma` switch decision chain.
+struct SwitchPlanSummary { arm_count: int, key_count: int }
+
+/// Decides whether sorted `(key, block_id)` [slice] warrants an `O(1)` dense `br_table`.
+should_use_br_table(slice: [(int, int)]) -> #none | #some((int, int)) {
+  if slice.len < min_lut_cases() { #none } else {
+    lo = (slice[0] else #outOfBounds -> (0, 0))[0];
+    hi = (slice[slice.len - 1] else #outOfBounds -> (0, 0))[0];
+    span = hi - lo + 1;
+    if span <= max_lut_span() && (slice.len * 4 >= span || span <= 16) { #some((lo, span)) } else { #none }
+  }
+}
+
+/// Emits a dense `br_table` jump-table dispatch for sorted [slice] into [f].
+emit_br_table(
+  f: ClifFunc,
+  key_reg: Utf8String,
+  slice: [(int, int)],
+  lo: int,
+  span: int,
+  default_blk: Utf8String,
+) -> ClifFunc {
+  (f1, delta) = if lo == 0 { (f, key_reg) } else {
+    (fa, bv) = clif_fresh_val(f);
+    (fb, dv) = clif_fresh_val(fa);
+    fc = clif_emit(fb, "  " ++ bv ++ " = iconst.i64 " ++ int_str(lo));
+    (clif_emit(fc, "  " ++ dv ++ " = isub " ++ key_reg ++ ", " ++ bv), dv)
+  };
+  (f2, span_v) = clif_fresh_val(f1);
+  (f3, in_rng) = clif_fresh_val(f2);
+  (f4, tbl_blk) = clif_fresh_blk(f3);
+  (f5, idx32) = clif_fresh_val(f4);
+  g1 = clif_emit(f5, "  " ++ span_v ++ " = iconst.i64 " ++ int_str(span));
+  g2 = clif_emit(g1, "  " ++ in_rng ++ " = icmp ult " ++ delta ++ ", " ++ span_v);
+  g3 = clif_emit(g2, "  brif " ++ in_rng ++ ", " ++ tbl_blk ++ ", " ++ default_blk);
+  g4 = clif_emit(g3, tbl_blk ++ ":");
+  g5 = clif_emit(g4, "  " ++ idx32 ++ " = ireduce.i32 " ++ delta);
+  tbl_s = loop i {
+    initial .out: [Utf8String] = [];
+    while i < slice.len;
+    (k, blk_id) = slice[i] else #outOfBounds -> (0, 0);
+    out' = out.push(int_str(k - lo) ++ ":block" ++ int_str(blk_id));
+  }.out;
+  clif_emit(g5, "  br_table " ++ idx32 ++ ", " ++ default_blk ++ ", [" ++ str_join(tbl_s, ", ") ++ "]")
+}
+
+/// Emits iterative `O(1)` `br_table` / `O(log K)` balanced binary-split dispatch over sorted [cases].
+emit_switch_dispatch(
+  f: ClifFunc,
+  key_reg: Utf8String,
+  cases: [(int, int)],
+  default_blk: Utf8String,
+) -> ClifFunc {
+  empty_s: [(Utf8String, int, int)] = [];
+  loop {
+    initial stk: [(Utf8String, int, int)] = [("", 0, cases.len)];
+    initial .cur_f = f;
+    while stk.len > 0;
+    (rest, item) = stk.pop() else #empty -> (empty_s, ("", 0, 0));
+    (blk_name, start, end) = item;
+    f0 = if blk_name == "" then cur_f else clif_emit(cur_f, blk_name ++ ":");
+    slice = cases.slice(start, end);
+    if slice.len == 0 {
+      cur_f' = clif_emit(f0, "  jump " ++ default_blk);
+      stk' = rest;
+    } else if slice.len == 1 {
+      (k, target) = slice[0] else #outOfBounds -> (0, 0);
+      (f1, kv) = clif_fresh_val(f0);
+      (f2, eq) = clif_fresh_val(f1);
+      f3 = clif_emit(f2, "  " ++ kv ++ " = iconst.i64 " ++ int_str(k));
+      f4 = clif_emit(f3, "  " ++ eq ++ " = icmp eq " ++ key_reg ++ ", " ++ kv);
+      cur_f' = clif_emit(f4, "  brif " ++ eq ++ ", block" ++ int_str(target) ++ ", " ++ default_blk);
+      stk' = rest;
+    } else if slice.len == 2 {
+      (k0, t0) = slice[0] else #outOfBounds -> (0, 0);
+      (f1, nb) = clif_fresh_blk(f0);
+      (f2, kv) = clif_fresh_val(f1);
+      (f3, eq) = clif_fresh_val(f2);
+      f4 = clif_emit(f3, "  " ++ kv ++ " = iconst.i64 " ++ int_str(k0));
+      f5 = clif_emit(f4, "  " ++ eq ++ " = icmp eq " ++ key_reg ++ ", " ++ kv);
+      cur_f' = clif_emit(f5, "  brif " ++ eq ++ ", block" ++ int_str(t0) ++ ", " ++ nb);
+      stk' = rest.push((nb, start + 1, end));
+    } else {
+      match should_use_br_table(slice) {
+        #some(ls) -> {
+          (lo, span) = ls;
+          cur_f' = emit_br_table(f0, key_reg, slice, lo, span, default_blk);
+          stk' = rest;
+        },
+        #none -> {
+          mid = start + slice.len div 2;
+          piv_k = (cases[mid] else #outOfBounds -> (0, 0))[0];
+          (f1, lt_b) = clif_fresh_blk(f0);
+          (f2, ge_b) = clif_fresh_blk(f1);
+          (f3, pv) = clif_fresh_val(f2);
+          (f4, lt) = clif_fresh_val(f3);
+          f5 = clif_emit(f4, "  " ++ pv ++ " = iconst.i64 " ++ int_str(piv_k));
+          f6 = clif_emit(f5, "  " ++ lt ++ " = icmp slt " ++ key_reg ++ ", " ++ pv);
+          cur_f' = clif_emit(f6, "  brif " ++ lt ++ ", " ++ lt_b ++ ", " ++ ge_b);
+          stk' = rest.push((ge_b, mid, end)).push((lt_b, start, mid));
+        },
+      };
+    };
+  }.cur_f
+}
+
+/// Runs `collect_switch_chain` across every root `Gamma` node in [zir].
+analyze_module_switch_plans(zir: ZirModule, rc: ModuleRcPlan, opt: ModuleOptPlan) -> [SwitchPlanSummary] {
+  val_uses = count_value_uses(zir);
+  val_map = loop i {
+    initial .vm: [SsaVal] = [];
+    while i < zir.values.len;
+    vm' = vm.push(#wordVal(0, 0));
+  }.vm;
+  ctx = SwitchAnalysisCtx(zir:, rc:, opt:, val_uses:, val_map:);
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_arm: SwitchArm = SwitchArm(keys: [], then_rid: 0, prefix_rc: [], suffix_rc: []);
+  loop fi {
+    initial .out: [SwitchPlanSummary] = [];
+    while fi < zir.funcs.len;
+    body = match zir.funcs[fi] { #outOfBounds -> -1, f -> f.body };
+    out' = match rc_plan_region(rc, body) {
+      #none -> out,
+      #some(rplan) -> loop ni {
+        initial .acc = out;
+        while ni < rplan.node_order.len;
+        nid = rplan.node_order[ni] else #outOfBounds -> -1;
+        nd = zir.nodes[nid] else #outOfBounds -> def_nd;
+        acc' = match nd.kind {
+          #gamma(branches) -> {
+            brs: [int] = match zir_region_pool_slice(zir, branches) { #none -> [], #some(xs) -> xs };
+            ins: [int] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+            outs: [int] = match zir_node_outputs(zir, nid) { #none -> [], #some(xs) -> xs };
+            if brs.len == 2 && ins.len == 1 {
+              sel = ins[0] else #outOfBounds -> -1;
+              e0 = brs[0] else #outOfBounds -> -1;
+              t0 = brs[1] else #outOfBounds -> -1;
+              match collect_switch_chain(ctx, sel, e0, t0, outs.len) {
+                #none -> acc,
+                #some(plan) -> {
+                  kcnt = loop ai {
+                    initial .c = 0;
+                    while ai < plan.arms.len;
+                    c' = c + (plan.arms[ai] else #outOfBounds -> def_arm).keys.len;
+                  }.c;
+                  acc.push(SwitchPlanSummary(arm_count: plan.arms.len, key_count: kcnt))
+                },
+              }
+            } else { acc }
+          },
+          _ -> acc,
+        };
+      }.acc,
+    };
+  }.out
+}
+
+/// Lowers a [SwitchPlan] to either a `.rodata` LUT or `br_table`/binary-split CLIF dump.
+dump_switch_plan_clif(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  plan: SwitchPlan,
+  out_reprs: [ValRepr],
+) -> Utf8String {
+  m0 = clif_module_new("zed_switch_dump");
+  f0 = clif_emit(clif_func_new("switch_dispatch", ["i64"], ["i64"]), "block0(v0: i64):");
+  (m1, f1) = match prepare_lut(zir, rc, opt, plan, out_reprs) {
+    #some(prep) -> {
+      r = out_reprs[0] else #outOfBounds -> #boxedWord;
+      (ma, fa, rv) = emit_prepared_lut(m0, f0, "v0", prep, r);
+      (ma, clif_emit(fa, "  return " ++ rv))
+    },
+    #none -> {
+      def_arm: SwitchArm = SwitchArm(keys: [], then_rid: 0, prefix_rc: [], suffix_rc: []);
+      raw = loop ai {
+        initial .cs: [(int, int)] = [];
+        while ai < plan.arms.len;
+        arm = plan.arms[ai] else #outOfBounds -> def_arm;
+        cs' = loop ki {
+          initial .acc = cs;
+          while ki < arm.keys.len;
+          acc' = acc.push((arm.keys[ki] else #outOfBounds -> 0, ai + 10));
+        }.acc;
+      }.cs;
+      sorted = sort_cases(raw);
+      (m0, emit_switch_dispatch(f0, "v0", sorted, "block_default"))
+    },
+  };
+  _ = is_interval_set_unit_const(zir, [], #none);
+  clif_render_module(clif_module_add_func(m1, f1))
+}

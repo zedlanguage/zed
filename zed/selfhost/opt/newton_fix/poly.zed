@@ -1,0 +1,390 @@
+//! Flat-arena multivariate polynomial equation system IR, configuration, report, builders, and fail-closed
+//! validation.
+//!
+//! Mirrors: crates/zed-opt/src/newton_fix/poly.rs (IR, config/report/error types, and builders)
+//! (`R7-02a/cost-extract`, `[Newton]`) in pure `SyntaxMode::DotAssign` Zed. Strictly iterative evaluation and
+//! $O(d)$ symbolic Jacobian differentiation live in `opt.newton_fix.poly_ops` so every file stays strictly
+//! `<= 500` LOC.
+//!
+//! ## Invariants
+//! - [poly_term_new] canonically sorts variable factors ascending by `PolyVar.id`.
+//! - [poly_system_validate] checks every variable reference across every equation and fails closed with
+//!   `#invalidVar(var, num_vars)` on the first out-of-range ID.
+
+import opt.newton_fix.semiring.{SemiVal, SemiringKind};
+
+import zir.arr.{get_int, sort_ints};
+
+/// Compact handle identifying a variable `x_i` in a [PolySystem] (`zed_opt::newton_fix::PolyVar`).
+///
+/// ## Fields
+/// - [id]: Zero-based variable index matching Rust `PolyVar(u32)`.
+struct PolyVar { id: int }
+
+/// Constructs a [PolyVar] from a raw 32-bit unsigned index (`PolyVar::from_u32`).
+///
+/// ## Params
+/// - [raw]: Zero-based variable identifier.
+///
+/// ## Returns
+/// `PolyVar(id: raw)`.
+poly_var_from_u32(raw: int) -> PolyVar = PolyVar(id: raw);
+
+/// Extracts the raw zero-based index of [v] (`PolyVar::to_u32`).
+///
+/// ## Params
+/// - [v]: Variable handle.
+///
+/// ## Returns
+/// `v.id`.
+poly_var_to_u32(v: PolyVar) -> int = v.id;
+
+/// Formats a non-negative integer [n] into a decimal UTF-8 string iteratively.
+///
+/// ## Params
+/// - [n]: Non-negative integer to format.
+///
+/// ## Returns
+/// Base-10 ASCII representation (e.g. `"0"`, `"42"`).
+local format_nonneg_int(n: int) -> Utf8String {
+  digits: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+  if n <= 0 { "0" } else {
+    // Peel least-significant decimal digits iteratively and prepend each character.
+    loop {
+      initial cur = n;
+      initial .out = "";
+      while cur > 0;
+      d = cur mod 10;
+      ch = digits[d] else #outOfBounds -> "0";
+      out' = ch ++ out;
+      cur' = cur div 10;
+    }.out
+  }
+}
+
+/// Formats [v] identically to Rust `Display for PolyVar` (`"x<id>"`).
+///
+/// ## Params
+/// - [v]: Variable handle.
+///
+/// ## Returns
+/// Canonical string such as `"x3"`.
+poly_var_display(v: PolyVar) -> Utf8String = "x" ++ format_nonneg_int(v.id);
+
+/// Configuration caps for Newtonian and Kleene semiring fixpoint solvers (`NewtonConfig`).
+///
+/// ## Fields
+/// - [max_rounds]: Maximum Newton/Kleene rounds permitted per SCC (`>= 1`).
+/// - [max_scc_dim]: Maximum SCC dimension permitted for $O(c^3)$ Kleene closure (`>= 1`).
+struct NewtonConfig { max_rounds: int, max_scc_dim: int }
+
+/// Returns the default solver configuration (`max_rounds = 128`, `max_scc_dim = 64`).
+///
+/// ## Returns
+/// Default [NewtonConfig].
+newton_config_default() -> NewtonConfig = NewtonConfig(max_rounds: 128, max_scc_dim: 64);
+
+/// Summary metrics emitted by `solve_newton` and `solve_kleene_naive` (`NewtonReport`).
+///
+/// ## Fields
+/// - [rounds]: Maximum iteration rounds executed on any SCC.
+/// - [scc_count]: Number of Tarjan SCCs in the dependency graph.
+/// - [max_scc_dim]: Largest SCC dimension encountered across the system.
+/// - [converged]: `true` iff every SCC reached an exact fixpoint within `max_rounds`.
+struct NewtonReport { rounds: int, scc_count: int, max_scc_dim: int, converged: bool }
+
+/// Returns the zeroed default [NewtonReport].
+///
+/// ## Returns
+/// `NewtonReport(rounds: 0, scc_count: 0, max_scc_dim: 0, converged: false)`.
+newton_report_default() -> NewtonReport = NewtonReport(
+  rounds: 0,
+  scc_count: 0,
+  max_scc_dim: 0,
+  converged: false,
+);
+
+/// Fail-closed validation and resource errors for semiring fixpoint solvers (`NewtonError`).
+///
+/// ## Variants
+/// - [#overflow]: A finite signed tropical weight exceeded the exact working range.
+/// - [#invalidConfig]: Solver configuration contained a zero or negative cap (`field`).
+/// - [#invalidVar]: Equation referenced an out-of-bounds `(var, num_vars)`.
+/// - [#sccDimExceeded]: Dependency SCC dimension `(dim, limit)` exceeded `max_scc_dim`.
+/// - [#matrixDimMismatch]: Flat matrix slice length `(dim, len)` did not equal `dim * dim`.
+type NewtonError = #overflow
+  | #invalidConfig(Utf8String)
+  | #invalidVar(PolyVar, int)
+  | #sccDimExceeded(int, int)
+  | #matrixDimMismatch(int, int);
+
+/// Formats [err] into the exact diagnostic message matching Rust `thiserror::Error`.
+///
+/// ## Params
+/// - [err]: Solver [NewtonError].
+///
+/// ## Returns
+/// Human-readable diagnostic string.
+newton_error_message(err: NewtonError) -> Utf8String = match err {
+  #overflow -> "signed tropical weight overflow",
+  #invalidConfig(field) -> "newton solver config `" ++ field ++ "` must be at least 1",
+  #invalidVar(var, num_vars) -> "invalid polynomial variable "
+    ++ poly_var_display(var)
+    ++ " (num_vars: "
+    ++ format_nonneg_int(num_vars)
+    ++ ")",
+  #sccDimExceeded(dim, limit) -> "SCC dimension "
+    ++ format_nonneg_int(dim)
+    ++ " exceeds configured max_scc_dim "
+    ++ format_nonneg_int(limit),
+  #matrixDimMismatch(dim, len) -> "matrix slice length "
+    ++ format_nonneg_int(len)
+    ++ " does not match "
+    ++ format_nonneg_int(dim)
+    ++ "x"
+    ++ format_nonneg_int(dim),
+};
+
+/// Validates that every numeric cap in [cfg] is strictly positive (`>= 1`).
+///
+/// ## Params
+/// - [cfg]: Candidate [NewtonConfig].
+///
+/// ## Returns
+/// `#ok` when valid, or `#invalidConfig(field)` otherwise.
+newton_config_validate(cfg: NewtonConfig) -> #ok | NewtonError = if cfg.max_rounds <= 0 {
+  #invalidConfig("max_rounds")
+} else if cfg.max_scc_dim <= 0 { #invalidConfig("max_scc_dim") } else { #ok };
+
+/// Combined output returned by `solve_newton` and `solve_kleene_naive`.
+///
+/// ## Fields
+/// - [values]: Computed fixpoint vector indexed by `PolyVar.id`.
+/// - [report]: Diagnostic [NewtonReport] summarizing rounds, SCCs, and convergence.
+struct NewtonSolveOut { values: [SemiVal], report: NewtonReport }
+
+/// Flat CSR partition of vertices into reverse-topological Tarjan SCCs.
+///
+/// ## Fields
+/// - [offsets]: Length `comp_count + 1`; SCC `cid` owns `members[offsets[cid]..offsets[cid+1]]`.
+/// - [members]: Packed vertex indices sorted ascending within each SCC.
+/// - [comp_count]: Total number of strongly connected components.
+struct SccPartition { offsets: [int], members: [int], comp_count: int }
+
+/// Single monomial term `coeff ⊗ x_{v_0} ⊗ ... ⊗ x_{v_{d-1}}` (`PolyTerm<S>`).
+///
+/// ## Fields
+/// - [coeff]: Leading semiring coefficient.
+/// - [vars]: Variable factors (sorted canonically by [poly_term_new], empty for constants).
+struct PolyTerm { coeff: SemiVal, vars: [PolyVar] }
+
+/// Sentinel empty [PolyTerm] used for typed out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Constant zero-boolean [PolyTerm].
+empty_poly_term() -> PolyTerm = PolyTerm(coeff: #boolSemi(false), vars: []);
+
+/// Constructs a constant monomial term (`coeff`) with zero variable factors.
+///
+/// ## Params
+/// - [coeff]: Leading semiring coefficient.
+///
+/// ## Returns
+/// Constant [PolyTerm].
+poly_term_constant(coeff: SemiVal) -> PolyTerm = PolyTerm(coeff:, vars: []);
+
+/// Constructs a monomial term `coeff ⊗ ∏ vars`, canonically sorting [vars] ascending.
+///
+/// ## Params
+/// - [coeff]: Leading semiring coefficient.
+/// - [vars]: Unsorted variable factor list.
+///
+/// ## Returns
+/// Canonical [PolyTerm] with [vars] sorted by `PolyVar.id`.
+poly_term_new(coeff: SemiVal, vars: [PolyVar]) -> PolyTerm {
+  // Extract raw IDs, sort via O(d log d) merge sort, and rebuild PolyVar handles.
+  raw = loop i {
+    initial .out: [int] = [];
+    while i < vars.len;
+    pv = vars[i] else #outOfBounds -> PolyVar(id: 0);
+    out' = out.push(pv.id);
+  }.out;
+  sorted = sort_ints(raw);
+  canon_vars = loop i {
+    initial .out: [PolyVar] = [];
+    while i < sorted.len;
+    out' = out.push(PolyVar(id: get_int(sorted, i, 0)));
+  }.out;
+  PolyTerm(coeff:, vars: canon_vars)
+}
+
+/// Constructs a [PolyTerm] preserving caller-supplied [vars] order verbatim.
+///
+/// Matches Rust direct struct literal construction `PolyTerm { coeff, vars }` used when testing solver
+/// robustness on unsorted variable multisets.
+///
+/// ## Params
+/// - [coeff]: Leading semiring coefficient.
+/// - [vars]: Raw variable factor list without sorting.
+///
+/// ## Returns
+/// Unsorted [PolyTerm].
+poly_term_raw(coeff: SemiVal, vars: [PolyVar]) -> PolyTerm = PolyTerm(coeff:, vars:);
+
+/// Multivariate polynomial expression `⊕_{t in terms} t` (`PolyExpr<S>`).
+///
+/// ## Fields
+/// - [terms]: Monomial terms summed by semiring `⊕`.
+struct PolyExpr { terms: [PolyTerm] }
+
+/// Creates an empty (`0`) polynomial expression.
+///
+/// ## Returns
+/// `PolyExpr(terms: [])`.
+poly_expr_new() -> PolyExpr = PolyExpr(terms: []);
+
+/// Appends monomial [term] to [expr] and returns the updated expression.
+///
+/// ## Params
+/// - [expr]: Base polynomial expression.
+/// - [term]: Monomial term to append.
+///
+/// ## Returns
+/// Updated [PolyExpr] containing [term].
+poly_expr_with_term(expr: PolyExpr, term: PolyTerm) -> PolyExpr = PolyExpr(terms: expr.terms.push(term));
+
+/// Flat-arena polynomial equation system `x_i = F_i(x_0, ..., x_{n-1})` (`PolySystem<S>`).
+///
+/// ## Fields
+/// - [kind]: Governing `SemiringKind` for every coefficient and evaluation.
+/// - [equations]: Equation list indexed by `PolyVar.id`.
+struct PolySystem { kind: SemiringKind, equations: [PolyExpr] }
+
+/// Output of [poly_system_add_equation] carrying the updated system and fresh [PolyVar].
+///
+/// ## Fields
+/// - [sys]: Updated [PolySystem].
+/// - [var]: Newly allocated [PolyVar] handle.
+struct AddEquationOut { sys: PolySystem, var: PolyVar }
+
+/// Creates an empty equation system over semiring [kind].
+///
+/// ## Params
+/// - [kind]: Governing `SemiringKind`.
+///
+/// ## Returns
+/// Empty [PolySystem] with zero variables.
+poly_system_new(kind: SemiringKind) -> PolySystem = PolySystem(kind:, equations: []);
+
+/// Creates a system with [n] initially zero equations (`x_i = 0`) over [kind].
+///
+/// ## Params
+/// - [kind]: Governing `SemiringKind`.
+/// - [n]: Number of variables to allocate.
+///
+/// ## Returns
+/// [PolySystem] with `max(0, n)` empty equations.
+poly_system_with_vars(kind: SemiringKind, n: int) -> PolySystem {
+  eqs = loop i {
+    initial .out: [PolyExpr] = [];
+    while i < n;
+    out' = out.push(poly_expr_new());
+  }.out;
+  PolySystem(kind:, equations: eqs)
+}
+
+/// Appends equation [expr] for a fresh variable and returns the updated system and handle.
+///
+/// ## Params
+/// - [sys]: Current [PolySystem].
+/// - [expr]: Right-hand-side [PolyExpr] for the new variable.
+///
+/// ## Returns
+/// [AddEquationOut] containing the updated system and allocated [PolyVar].
+poly_system_add_equation(sys: PolySystem, expr: PolyExpr) -> AddEquationOut {
+  id = sys.equations.len;
+  next = PolySystem(kind: sys.kind, equations: sys.equations.push(expr));
+  AddEquationOut(sys: next, var: PolyVar(id:))
+}
+
+/// Appends monomial [term] to variable [var]'s equation, failing closed if out of bounds.
+///
+/// ## Params
+/// - [sys]: Current [PolySystem].
+/// - [var]: Target equation variable handle.
+/// - [term]: Monomial term to append.
+///
+/// ## Returns
+/// Updated [PolySystem], or `#invalidVar(var, num_vars)` when [var] is out of range.
+poly_system_push_term(sys: PolySystem, var: PolyVar, term: PolyTerm) -> PolySystem | NewtonError {
+  n = sys.equations.len;
+  if var.id < 0 || var.id >= n { #invalidVar(var, n) } else {
+    old_eq = sys.equations[var.id] else #outOfBounds -> poly_expr_new();
+    new_eq = poly_expr_with_term(old_eq, term);
+    // Typed empty fallback preserves Perceus RC=1 linear array ownership.
+    empty_eqs: [PolyExpr] = [];
+    new_eqs = sys.equations.set(var.id, new_eq) else #outOfBounds -> empty_eqs;
+    PolySystem(kind: sys.kind, equations: new_eqs)
+  }
+}
+
+/// Returns the number of variables/equations in [sys].
+///
+/// ## Params
+/// - [sys]: Target [PolySystem].
+///
+/// ## Returns
+/// `sys.equations.len`.
+poly_system_num_vars(sys: PolySystem) -> int = sys.equations.len;
+
+/// Returns all equations in [sys] indexed by `PolyVar.id`.
+///
+/// ## Params
+/// - [sys]: Target [PolySystem].
+///
+/// ## Returns
+/// Equation array `[PolyExpr]`.
+poly_system_equations(sys: PolySystem) -> [PolyExpr] = sys.equations;
+
+/// Validates that every [PolyVar] referenced in every term lies in `0..<num_vars`.
+///
+/// ## Params
+/// - [sys]: Equation system to validate.
+///
+/// ## Returns
+/// `#ok` when well-formed, or `#invalidVar(var, num_vars)` on the first bad reference.
+poly_system_validate(sys: PolySystem) -> #ok | NewtonError {
+  num_vars = sys.equations.len;
+  // Scan equations, terms, and variable factors in deterministic index order.
+  bad = loop eq_i {
+    initial .found = false;
+    initial .bad_id = 0;
+    while eq_i < num_vars && !found;
+    eq = sys.equations[eq_i] else #outOfBounds -> poly_expr_new();
+    term_scan = loop t_i {
+      initial .t_found = false;
+      initial .t_bad = 0;
+      while t_i < eq.terms.len && !t_found;
+      term = eq.terms[t_i] else #outOfBounds -> empty_poly_term();
+      var_scan = loop v_i {
+        initial .v_found = false;
+        initial .v_bad = 0;
+        while v_i < term.vars.len && !v_found;
+        pv = term.vars[v_i] else #outOfBounds -> PolyVar(id: 0);
+        if pv.id < 0 || pv.id >= num_vars {
+          v_found' = true;
+          v_bad' = pv.id;
+        };
+      };
+      if var_scan.v_found {
+        t_found' = true;
+        t_bad' = var_scan.v_bad;
+      };
+    };
+    if term_scan.t_found {
+      found' = true;
+      bad_id' = term_scan.t_bad;
+    };
+  };
+  if bad.found then #invalidVar(PolyVar(id: bad.bad_id), num_vars) else #ok
+}

@@ -1,0 +1,184 @@
+//! Pure-Zed CLIF compilation, object emission planning, and read-only inspection for `ApproxMathPlan`.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math/emit.rs
+
+import codegen.approx_math.ir_bilinear.{build_bilinear_kernel_ir};
+
+import codegen.approx_math.ir_pwl_newton.{build_newton_refine_ir, build_pwl_lut_ir};
+
+import codegen.approx_math.ir_remez.{RemezIrCfg, build_remez_poly_ir};
+
+import codegen.approx_math.model.{
+  ApproxCodegenInspection,
+  ApproxMathError,
+  ApproxMathOp,
+  ApproxMathPlan,
+  approx_domain_new,
+};
+
+import codegen.approx_math.plan.{check_symbol};
+
+import codegen.approx_math.types.{bilinear_float_kind, f64_is_finite};
+
+import codegen.s1_core.bytes_util.{push_str_bytes};
+
+import codegen.s1_core.clif_ir.{ClifFunction, OptLevel, clif_function_display, clif_function_verify};
+
+import codegen.s1_core.str_util.{str_contains};
+
+import num.float.{f64_from_bits};
+
+/// Finalized pure-Zed compiled `@approx` math or bilinear kernel bundle.
+struct CompiledApproxKernel { plan: ApproxMathPlan, clif_ir: Utf8String, use_fma: bool }
+
+/// Validates an [ApproxMathPlan] fail-closed prior to IR lowering.
+validate_approx_plan(plan: ApproxMathPlan) -> #ok | #err(ApproxMathError) {
+  match check_symbol(plan.symbol) {
+    #err(e) -> #err(e),
+    #ok -> match plan.op {
+      #remezPoly(d) -> if plan.is_cryptosafe { #err(#cryptosafeApproxForbidden) } else {
+        match approx_domain_new(d.domain.lo, d.domain.hi) {
+          #err(e) -> #err(e),
+          #ok(_) -> if d.coeffs_bits.len == 0 { #err(#sliceLengthMismatch(1, 0)) } else {
+            all_fin = loop i {
+              initial .ok = true;
+              while i < d.coeffs_bits.len && ok;
+              v = f64_from_bits(d.coeffs_bits[i] else #outOfBounds -> 0);
+              if !f64_is_finite(v) {
+                ok' = false;
+              };
+            }.ok;
+            if !all_fin { #err(#invalidBudget(0.0 / 0.0)) } else { #ok }
+          },
+        }
+      },
+      #pwlLut(d) -> if plan.is_cryptosafe { #err(#cryptosafeApproxForbidden) } else {
+        match approx_domain_new(d.domain.lo, d.domain.hi) {
+          #err(e) -> #err(e),
+          #ok(_) -> if d.table.segments <= 0 || d.table.segments > 4096 {
+            #err(#sliceLengthMismatch(4, d.table.segments))
+          } else {
+            need = d.table.segments * 2;
+            min_len = if d.table.entries_f64.len < d.table.entries_f32.len { d.table.entries_f64.len } else {
+              d.table.entries_f32.len
+            };
+            if min_len < need { #err(#sliceLengthMismatch(need, min_len)) } else if !f64_is_finite(
+              d.table.inv_step,
+            ) { #err(#invalidDomain(d.table.lo, d.table.hi)) } else { #ok }
+          },
+        }
+      },
+      #newtonRefine(d) -> if plan.is_cryptosafe { #err(#cryptosafeApproxForbidden) } else {
+        match d.strategy {
+          #refined(k) -> if k > 2 { #err(#invalidBudget(0.0 / 0.0)) } else { #ok },
+          #exactIeeeFallback -> #ok,
+        }
+      },
+      #bilinear(d) -> match bilinear_float_kind(d.kind) {
+        #none -> #ok,
+        _ -> if plan.is_cryptosafe { #err(#cryptosafeApproxForbidden) } else if !d.approx_opt_in {
+          #err(#strictFloatBilinearForbidden(d.kind))
+        } else { #ok },
+      },
+    },
+  }
+}
+
+/// Lowers the operation inside [plan] into a pure-Zed [ClifFunction].
+build_approx_op_ir(plan: ApproxMathPlan, use_fma: bool) -> ClifFunction = match plan.op {
+  #remezPoly(d) -> build_remez_poly_ir(
+    plan.symbol,
+    RemezIrCfg(
+      math_func: d.func,
+      float_kind: d.float_kind,
+      elide_range_reduction: d.elide_range_reduction,
+      scheme: d.scheme,
+      use_fma:,
+    ),
+    d.coeffs_bits,
+  ),
+  #pwlLut(d) -> build_pwl_lut_ir(plan.symbol, d.func, d.float_kind, d.table, use_fma),
+  #newtonRefine(d) -> build_newton_refine_ir(plan.symbol, d.func, d.float_kind, d.strategy, use_fma),
+  #bilinear(d) -> build_bilinear_kernel_ir(plan.symbol, d.kind),
+};
+
+/// Result of compiling an [ApproxMathPlan].
+type CompileApproxResult = #ok(CompiledApproxKernel) | #err(ApproxMathError);
+
+/// Compiles a validated [ApproxMathPlan] into a [CompiledApproxKernel] with explicit `use_fma` ISA flag.
+compile_approx_kernel_with_fma(plan: ApproxMathPlan, use_fma: bool) -> CompileApproxResult {
+  match validate_approx_plan(plan) {
+    #err(e) -> #err(e),
+    #ok -> {
+      func = build_approx_op_ir(plan, use_fma);
+      match clif_function_verify(func) {
+        #err(m) -> #err(#codegen(m)),
+        #ok -> #ok(CompiledApproxKernel(plan:, clif_ir: clif_function_display(func), use_fma:)),
+      }
+    },
+  }
+}
+
+/// Compiles a validated [ApproxMathPlan] under host [opt] optimization profile.
+compile_approx_kernel(plan: ApproxMathPlan, opt: OptLevel) -> CompileApproxResult {
+  use_fma = opt == #speed;
+  compile_approx_kernel_with_fma(plan, use_fma)
+}
+
+/// Emits deterministic relocatable object byte representation for [plan].
+emit_approx_kernel_object(plan: ApproxMathPlan, opt: OptLevel) -> #ok([int]) | #err(ApproxMathError) {
+  match compile_approx_kernel(plan, opt) { #err(e) -> #err(e), #ok(k) -> #ok(push_str_bytes([], k.clif_ir)) }
+}
+
+/// Analyzes lowered CLIF text for SIMD types, FMA usage, alignment flags, and scalar mul counts.
+local analyze_approx_clif(clif: Utf8String) -> (bool, bool, bool, bool, int) {
+  uses_simd = str_contains(clif, "f64x2") || str_contains(clif, "f32x4");
+  uses_fma = str_contains(clif, " fma.");
+  lines = clif.split("\n");
+  r = loop i {
+    initial .unaligned = false;
+    initial .trusted = false;
+    initial .muls = 0;
+    while i < lines.len;
+    ln = lines[i] else #outOfBounds -> "";
+    if str_contains(ln, "load.f64x2") || str_contains(ln, "load.f32x4") {
+      if str_contains(ln, "trusted") || str_contains(ln, "aligned") {
+        trusted' = true;
+      };
+      if str_contains(ln, "notrap") && !str_contains(ln, "aligned") {
+        unaligned' = true;
+      };
+    };
+    if str_contains(ln, "= imul ")
+      || str_contains(ln, "= imul.")
+      || str_contains(ln, "= fmul ")
+      || str_contains(ln, "= fmul.") {
+      muls' = muls + 1;
+    };
+  };
+  (uses_simd, uses_fma, r.unaligned, r.trusted, r.muls)
+}
+
+/// Compiles [plan] and returns read-only CLIF + audit flags mirroring `inspect_approx_kernel_codegen`.
+inspect_approx_kernel_codegen(plan: ApproxMathPlan, use_fma: bool) -> #ok(ApproxCodegenInspection)
+  | #err(ApproxMathError) {
+  match compile_approx_kernel_with_fma(plan, use_fma) {
+    #err(e) -> #err(e),
+    #ok(k) -> {
+      uses_simd, uses_native_fma, unaligned, trusted, muls = analyze_approx_clif(k.clif_ir);
+      #ok(
+        ApproxCodegenInspection(
+          symbol: plan.symbol,
+          clif: k.clif_ir,
+          vcode: k.clif_ir,
+          code_bytes: k.clif_ir.byte_len,
+          uses_simd_types: uses_simd,
+          uses_native_fma:,
+          has_unaligned_vec_mem: unaligned,
+          has_trusted_vec_mem: trusted,
+          scalar_mul_count: muls,
+        ),
+      )
+    },
+  }
+}

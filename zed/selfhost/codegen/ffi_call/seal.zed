@@ -1,0 +1,282 @@
+//! Sealed Object Boundary local-binding symbol allowlist auditor and digest generator.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call/seal.rs
+
+import codegen.ffi_call.error.{FfiCallError};
+
+import codegen.ffi_call.seal_paths.{audit_rpath_list};
+
+import codegen.s1_core.str_util.{sort_dedup_strs, str_contains, str_starts_with};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+/// Framed BLAKE3 domain tag for [compute_sealed_boundary_digest].
+sealed_boundary_hash_domain() -> Utf8String = "zed.codegen.ffi_call.sealed_boundary.v1";
+
+/// Runtime symbol prefixes that MUST be localized to `STB_LOCAL` before linking foreign code.
+runtime_owned_prefixes() -> [Utf8String] = ["zed_rt_", "zed_aot_", "__zed_rt_"];
+
+/// Compiler symbol substrings forbidden in standalone executables and sealed objects.
+compiler_symbol_denylist() -> [Utf8String] = [
+  "cranelift",
+  "zed_kernel",
+  "zed_check",
+  "zed_zir",
+  "zed_syntax",
+  "zed_types",
+  "zed_stage",
+  "zed_opt",
+  "zed_verify",
+  "zed_domains",
+  "zed_resolve",
+  "zed_parser",
+  "zed_codegen",
+  "gimli5write",
+  "gimli::write",
+];
+
+/// ELF symbol binding class (`STB_LOCAL`, `STB_GLOBAL`, `STB_WEAK`, or other).
+type SymbolBinding = #localBind | #globalBind | #weakBind | #otherBind(int);
+
+/// Stable discriminant tag (`1..=4`) for [SymbolBinding].
+symbol_binding_tag(b: SymbolBinding) -> int = match b {
+  #localBind -> 1,
+  #globalBind -> 2,
+  #weakBind -> 3,
+  #otherBind(_) -> 4,
+};
+
+/// ELF symbol visibility class (`STV_DEFAULT`, `STV_INTERNAL`, `STV_HIDDEN`, `STV_PROTECTED`).
+type SymbolVisibility = #defaultVis | #internalVis | #hiddenVis | #protectedVis;
+
+/// Stable discriminant tag (`0..=3`) for [SymbolVisibility].
+symbol_visibility_tag(v: SymbolVisibility) -> int = match v {
+  #defaultVis -> 0,
+  #internalVis -> 1,
+  #hiddenVis -> 2,
+  #protectedVis -> 3,
+};
+
+/// Format-neutral symbol table record audited by [audit_sealed_object_symbols].
+struct ObjectSymbolRecord {
+  name: Utf8String,
+  binding: SymbolBinding,
+  visibility: SymbolVisibility,
+  is_defined: bool,
+}
+
+/// Exact Sealed Object Boundary allowlist policy (`design/05-04 §1.4(2)`).
+struct SealedBoundaryPolicy {
+  allowed_exports: [Utf8String],
+  allowed_foreign_imports: [Utf8String],
+  fixed_os_abi_imports: [Utf8String],
+  allowed_weak_os_symbols: [Utf8String],
+  require_all_exports: bool,
+}
+
+/// Creates a [SealedBoundaryPolicy] pre-populated with minimal fixed C/POSIX OS ABI imports.
+sealed_policy_with_standard_os_abi(
+  exports: [Utf8String],
+  foreign_imports: [Utf8String],
+) -> SealedBoundaryPolicy = SealedBoundaryPolicy(
+  allowed_exports: exports,
+  allowed_foreign_imports: foreign_imports,
+  fixed_os_abi_imports: [
+    "abort",
+    "calloc",
+    "free",
+    "malloc",
+    "memcmp",
+    "memcpy",
+    "memmove",
+    "memset",
+    "realloc",
+    "strlen",
+  ],
+  allowed_weak_os_symbols: [],
+  require_all_exports: true,
+);
+
+/// Certified summary emitted when an object passes Sealed Object Boundary auditing.
+struct SealedBoundaryReport {
+  verified_exports: [Utf8String],
+  verified_imports: [Utf8String],
+  localized_internal_count: int,
+  digest: Digest,
+}
+
+/// Returns `true` iff [name] carries a runtime-owned prefix (`zed_rt_`, `zed_aot_`, `__zed_rt_`).
+local is_runtime_owned_symbol(name: Utf8String) -> bool {
+  prefs = runtime_owned_prefixes();
+  loop i {
+    initial .hit = false;
+    while i < prefs.len && !hit;
+    if str_starts_with(name, prefs[i] else #outOfBounds -> "") {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Checks that [name] contains no disallowed compiler crate substring (case-insensitive).
+local check_no_compiler_symbol(name: Utf8String) -> #ok | #err(FfiCallError) {
+  low = name.lower;
+  deny = compiler_symbol_denylist();
+  bad = loop i {
+    initial .hit = false;
+    while i < deny.len && !hit;
+    if str_contains(low, deny[i] else #outOfBounds -> "") {
+      hit' = true;
+    };
+  }.hit;
+  if bad { #err(#compilerSymbolLeak(name)) } else { #ok }
+}
+
+/// Builds a lookup set map from a string slice.
+local str_set_from(xs: [Utf8String]) -> Map(Utf8String, bool) {
+  loop i {
+    initial .m: Map(Utf8String, bool) = Map();
+    while i < xs.len;
+    m' = m.set(xs[i] else #outOfBounds -> "", true);
+  }.m
+}
+
+/// Computes a deterministic framed BLAKE3 digest of a verified sealed boundary report.
+compute_sealed_boundary_digest(
+  exports: [Utf8String],
+  imports: [Utf8String],
+  localized_internal_count: int,
+) -> Digest {
+  h0 = hasher_new(#module).write_str(sealed_boundary_hash_domain()).write_u64(exports.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < exports.len;
+    h' = h.write_str(exports[i] else #outOfBounds -> "");
+  }.h;
+  h2 = h1.write_u64(imports.len);
+  h3 = loop i {
+    initial .h = h2;
+    while i < imports.len;
+    h' = h.write_str(imports[i] else #outOfBounds -> "");
+  }.h;
+  h3.write_u64(localized_internal_count).finish
+}
+
+/// Checks one symbol record against the Sealed Object Boundary policy.
+local classify_one_symbol(
+  sym: ObjectSymbolRecord,
+  allow_exp: Map(Utf8String, bool),
+  allow_imp: Map(Utf8String, bool),
+  allow_weak: Map(Utf8String, bool),
+) -> #localSym | #exportSym | #importSym | #err(FfiCallError) {
+  match check_no_compiler_symbol(sym.name) {
+    #err(e) -> #err(e),
+    #ok -> match sym.binding {
+      #localBind -> #localSym,
+      #weakBind -> if is_runtime_owned_symbol(sym.name) {
+        #err(#unlocalizedRuntimeSymbol(sym.name))
+      } else if sym.is_defined || !allow_weak.contains(sym.name) {
+        #err(#weakSymbolOverride(sym.name))
+      } else { #importSym },
+      #otherBind(_) -> #err(#weakSymbolOverride(sym.name)),
+      #globalBind -> if sym.is_defined {
+        if is_runtime_owned_symbol(sym.name) {
+          #err(#unlocalizedRuntimeSymbol(sym.name))
+        } else if !allow_exp.contains(sym.name) {
+          if sym.visibility == #hiddenVis || sym.visibility == #internalVis {
+            #err(#insufficientLocalization(sym.name))
+          } else { #err(#unexpectedGlobalExport(sym.name)) }
+        } else { #exportSym }
+      } else if is_runtime_owned_symbol(sym.name) {
+        #err(#unlocalizedRuntimeSymbol(sym.name))
+      } else if !allow_imp.contains(sym.name) { #err(#undeclaredImportSymbol(sym.name)) } else { #importSym },
+    },
+  }
+}
+
+/// Audits [symbols] against [policy] under Sealed Object Boundary rules.
+audit_sealed_object_symbols(symbols: [ObjectSymbolRecord], policy: SealedBoundaryPolicy) -> #ok(
+  SealedBoundaryReport,
+)
+  | #err(FfiCallError) {
+  allow_exp = str_set_from(policy.allowed_exports);
+  allow_imp0 = str_set_from(policy.allowed_foreign_imports);
+  allow_imp = loop i {
+    initial .m = allow_imp0;
+    while i < policy.fixed_os_abi_imports.len;
+    m' = m.set(policy.fixed_os_abi_imports[i] else #outOfBounds -> "", true);
+  }.m;
+  allow_weak = str_set_from(policy.allowed_weak_os_symbols);
+  def_rec = ObjectSymbolRecord(name: "", binding: #localBind, visibility: #defaultVis, is_defined: false);
+  r = loop i {
+    initial .exps: [Utf8String] = [];
+    initial .exp_map: Map(Utf8String, bool) = Map();
+    initial .imps: [Utf8String] = [];
+    initial .loc_cnt = 0;
+    initial .err: #none | #some(FfiCallError) = #none;
+    while i < symbols.len && match err { #none -> true, #some(_) -> false };
+    sym = symbols[i] else #outOfBounds -> def_rec;
+    match classify_one_symbol(sym, allow_exp, allow_imp, allow_weak) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #localSym -> {
+        loc_cnt' = loc_cnt + 1;
+      },
+      #exportSym -> {
+        exps' = exps.push(sym.name);
+        exp_map' = exp_map.set(sym.name, true);
+      },
+      #importSym -> {
+        imps' = imps.push(sym.name);
+      },
+    };
+  };
+  match r.err {
+    #some(e) -> #err(e),
+    #none -> {
+      miss = if policy.require_all_exports {
+        loop i {
+          initial .m: #none | #some(Utf8String) = #none;
+          while i < policy.allowed_exports.len && match m { #none -> true, #some(_) -> false };
+          req = policy.allowed_exports[i] else #outOfBounds -> "";
+          if !r.exp_map.contains(req) {
+            m' = #some(req);
+          };
+        }.m
+      } else { #none };
+      match miss {
+        #some(sym) -> #err(#missingRequiredExport(sym)),
+        #none -> {
+          vexps = sort_dedup_strs(r.exps);
+          vimps = sort_dedup_strs(r.imps);
+          dig = compute_sealed_boundary_digest(vexps, vimps, r.loc_cnt);
+          #ok(
+            SealedBoundaryReport(
+              verified_exports: vexps,
+              verified_imports: vimps,
+              localized_internal_count: r.loc_cnt,
+              digest: dig,
+            ),
+          )
+        },
+      }
+    },
+  }
+}
+
+/// Audits extracted symbols and `DT_RPATH`/`DT_RUNPATH` entries against [policy].
+audit_sealed_object_with_rpaths(
+  symbols: [ObjectSymbolRecord],
+  rpaths: [Utf8String],
+  policy: SealedBoundaryPolicy,
+) -> #ok(SealedBoundaryReport) | #err(FfiCallError) {
+  rp_err = loop i {
+    initial .err: #none | #some(FfiCallError) = #none;
+    while i < rpaths.len && match err { #none -> true, #some(_) -> false };
+    rp = rpaths[i] else #outOfBounds -> "";
+    err' = match audit_rpath_list(rp, rp) { #err(e) -> #some(e), #ok -> err };
+  }.err;
+  match rp_err { #some(e) -> #err(e), #none -> audit_sealed_object_symbols(symbols, policy) }
+}

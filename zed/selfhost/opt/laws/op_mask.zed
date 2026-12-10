@@ -1,0 +1,493 @@
+//! Operation presence bitmasks, child-region traversal, `Join3` flags, and iterative type/value helpers.
+//!
+//! Mirrors: crates/zed-opt/src/laws/purity_cache.rs (and stateless type/equality helpers from `guards.rs` and
+//! `linear.rs`) in pure `SyntaxMode::DotAssign` Zed directly over live `zir.*` types.
+
+import ds.id.{ints_eq};
+
+import intern.interner.{SymId};
+
+import num.rat.{rat_eq};
+
+import span.types.{BytePos, FileId, Span};
+
+import zir.facts.{EdgeFact, ZirRecordField, ZirType, edge_fact_unknown};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, PrimOp};
+
+import zir.keypath.{KeyPath, ValueKeyPath, origin_synthetic};
+
+import zir.remap.{NodeRemapInfo};
+
+// --- Operation Presence Bitmask Constants (`purity_cache::op_mask`) ---
+
+/// Bitmask bit for `#reindex` (`1 << 0`).
+op_mask_reindex() -> int = 1;
+
+/// Bitmask bit for `#discard` (`1 << 1`).
+op_mask_discard() -> int = 2;
+
+/// Bitmask bit for `#group` (`1 << 2`).
+op_mask_group() -> int = 4;
+
+/// Bitmask bit for `#prefixScan` (`1 << 3`).
+op_mask_prefix_scan() -> int = 8;
+
+/// Bitmask bit for `#theta` (`1 << 4`).
+op_mask_theta() -> int = 16;
+
+/// Bitmask bit for `#gamma` (`1 << 5`).
+op_mask_gamma() -> int = 32;
+
+/// Bitmask bit for `#elseHandle` (`1 << 6`).
+op_mask_else_handle() -> int = 64;
+
+/// Bitmask bit for `#portCall` (`1 << 7`).
+op_mask_port_call() -> int = 128;
+
+/// Bitmask bit for collection lookup primitives (`1 << 8`).
+op_mask_lookup() -> int = 256;
+
+/// Bitmask bit for collection length primitives (`1 << 9`).
+op_mask_coll_len() -> int = 512;
+
+/// Bitmask bit for disjoint-union primitives (`1 << 10`).
+op_mask_union() -> int = 1024;
+
+/// Bitmask bit for join primitives (`1 << 11`).
+op_mask_join() -> int = 2048;
+
+/// Bitmask bit for `#seqSort` (`1 << 12`).
+op_mask_seq_sort() -> int = 4096;
+
+/// Bitmask bit for failure-atom literals/wrappers (`1 << 13`).
+op_mask_atom() -> int = 8192;
+
+/// Maps a live `PrimOp` to its `op_mask_*` bit (`0` when unindexed).
+///
+/// ## Params
+/// - [op]: Target `PrimOp`.
+///
+/// ## Returns
+/// Single bitmask flag or `0`.
+local classify_prim_mask(op: PrimOp) -> int = match op {
+  #reindex -> op_mask_reindex(),
+  #discard -> op_mask_discard(),
+  #group -> op_mask_group(),
+  #prefixScan -> op_mask_prefix_scan(),
+  #mapGet -> op_mask_lookup(),
+  #arrayGet -> op_mask_lookup(),
+  #rangeGet -> op_mask_lookup(),
+  #arrayLen -> op_mask_coll_len(),
+  #mapLen -> op_mask_coll_len(),
+  #setLen -> op_mask_coll_len(),
+  #rangeLen -> op_mask_coll_len(),
+  #arrayConcat -> op_mask_union(),
+  #seqConcat -> op_mask_union(),
+  #setUnion -> op_mask_union(),
+  #join3 -> op_mask_join(),
+  #joinDiff -> op_mask_join(),
+  #joinNWay -> op_mask_join(),
+  #seqSort -> op_mask_seq_sort(),
+  #atomWrap(_) -> op_mask_atom(),
+  _ -> 0,
+};
+
+/// Classifies a single `NodeKind` [kind] inside [m] into its `op_mask` bitfield.
+///
+/// Mirrors `crates/zed-opt/src/laws/purity_cache.rs::classify_node_mask`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [kind]: Node's `NodeKind`.
+///
+/// ## Returns
+/// Bitmask with zero or one `op_mask_*` bit set.
+classify_node_mask(m: ZirModule, kind: NodeKind) -> int = match kind {
+  #constVal(cid) -> if cid >= 0 && cid < m.consts.len {
+    match m.consts[cid] else #outOfBounds -> #unit { #atom(_) -> op_mask_atom(), _ -> 0 }
+  } else { 0 },
+  #theta(_) -> op_mask_theta(),
+  #gamma(_) -> op_mask_gamma(),
+  #elseHandle(_, _, _) -> op_mask_else_handle(),
+  #portCall(_, _) -> op_mask_port_call(),
+  #prim(op) -> classify_prim_mask(op),
+  _ -> 0,
+};
+
+// --- Module Pool Accessors & Fallbacks ---
+
+/// Returns a synthetic zero-width `Span(0, 0, 0)` mirroring `clone::EMPTY_SPAN`.
+///
+/// ## Returns
+/// Synthetic empty `Span`.
+empty_span() -> Span = Span(file: FileId(raw: 0), start: BytePos(raw: 0), end: BytePos(raw: 0));
+
+/// Returns `true` iff [sp] has zero byte width (`start == end`).
+///
+/// ## Params
+/// - [sp]: Source `Span`.
+///
+/// ## Returns
+/// `true` when `sp.start.raw == sp.end.raw`.
+span_is_empty(sp: Span) -> bool = sp.start.raw == sp.end.raw;
+
+/// Returns a sentinel fallback `ElseArm` for typed `#outOfBounds` guards.
+///
+/// ## Returns
+/// Sentinel `ElseArm` with `handler = -1`.
+default_else_arm() -> ElseArm = ElseArm(atom: SymId(raw: 0), handler: -1);
+
+/// Returns a sentinel fallback `NodeRemapInfo` for typed `#outOfBounds` guards.
+///
+/// ## Returns
+/// Sentinel `NodeRemapInfo` with `node = -1`.
+default_remap_info() -> NodeRemapInfo = NodeRemapInfo(
+  node: -1,
+  op: #group,
+  cert: #none,
+  lineage: #root,
+  empty_level_policy: #preserveEmpty,
+  may_collide: false,
+);
+
+/// Returns a sentinel fallback `ValueKeyPath` for typed `#outOfBounds` guards.
+///
+/// ## Returns
+/// Sentinel `ValueKeyPath` with `value = -1`.
+default_keypath() -> ValueKeyPath = ValueKeyPath(
+  value: -1,
+  source: #none,
+  transform: #root,
+  keypath: KeyPath(steps: []),
+  origin: origin_synthetic(),
+);
+
+/// Returns the input `ValueId` array of node [nid], or `[]` when out of bounds.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Input `ValueId` slice.
+node_inputs_arr(m: ZirModule, nid: int) -> [int] = match zir_node_inputs(m, nid) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Returns the output `ValueId` array of node [nid], or `[]` when out of bounds.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Output `ValueId` slice.
+node_outputs_arr(m: ZirModule, nid: int) -> [int] = match zir_node_outputs(m, nid) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Returns the branch `RegionId` slice of pool span [sp], or `[]` when out of bounds.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [sp]: Pool `IdSpan` into `m.region_pool`.
+///
+/// ## Returns
+/// Child `RegionId` slice.
+region_slice_arr(m: ZirModule, sp: IdSpan) -> [int] = match zir_region_pool_slice(m, sp) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Returns the `ElseArm` slice of pool span [sp], or `[]` when out of bounds.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [sp]: Pool `IdSpan` into `m.else_arm_pool`.
+///
+/// ## Returns
+/// Handler `ElseArm` slice.
+else_arms_arr(m: ZirModule, sp: IdSpan) -> [ElseArm] = match zir_else_arms(m, sp) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Returns the `EdgeFact` attached to [vid] in [m], or `edge_fact_unknown()` if absent.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Attached `EdgeFact`.
+edge_fact_of(m: ZirModule, vid: int) -> EdgeFact = match zir_edge_fact(m, vid) {
+  #none -> edge_fact_unknown(),
+  #some(ef) -> ef,
+};
+
+/// Collects every direct child `RegionId` owned by node [nid] in [m].
+///
+/// Covers all structured RVSDG nodes: `#lambda`, `#theta`, `#gamma`, `#parBool`, `#parFork`, `#dagSchedule`,
+/// and `#elseHandle` (body, every arm handler, and optional default handler).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Ordered array of direct child `RegionId`s.
+node_child_regions(m: ZirModule, nid: int) -> [int] = if nid < 0 || nid >= m.nodes.len { [] } else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind {
+    #lambda(body, _, _) -> [body],
+    #theta(body) -> [body],
+    #gamma(brs) -> region_slice_arr(m, brs),
+    #parBool(_, _, brs) -> region_slice_arr(m, brs),
+    #parFork(_, _, _, brs) -> region_slice_arr(m, brs),
+    #dagSchedule(_, chunks, _) -> region_slice_arr(m, chunks),
+    #elseHandle(body, arms_sp, def_arm) -> {
+      arms = else_arms_arr(m, arms_sp);
+      with_arms = loop i {
+        initial .out = [body];
+        while i < arms.len;
+        arm = arms[i] else #outOfBounds -> default_else_arm();
+        out' = out.push(arm.handler);
+      }.out;
+      match def_arm { #some(d) -> with_arms.push(d), #none -> with_arms }
+    },
+    _ -> [],
+  }
+};
+
+// --- Join3 Flag Decoder (`linear::Join3Flags`) ---
+
+/// `Join3` region policy: drop unmatched entries (`0`).
+policy_drop() -> int = 0;
+
+/// `Join3` region policy: keep unmatched entries (`1`).
+policy_keep() -> int = 1;
+
+/// `Join3` region policy: fail with assertion atom when non-empty (`2`).
+policy_assert_empty() -> int = 2;
+
+/// Decoded `Join3` flag bits matching `zed-check` / `zed-codegen`.
+///
+/// ## Fields
+/// - [lp]: Left-only region policy (`0..=2`).
+/// - [bp]: Both-present region policy (`0..=2`).
+/// - [rp]: Right-only region policy (`0..=2`).
+/// - [la]: Left action mode (`0..=3`).
+/// - [ra]: Right action mode (`0..=3`).
+/// - [has_handlers]: `true` when custom handler closures are attached (`bit 10`).
+/// - [left_semi]: `true` for left-semi join mode (`bit 11`).
+struct Join3Flags { lp: int, bp: int, rp: int, la: int, ra: int, has_handlers: bool, left_semi: bool }
+
+/// Decodes `Join3` packed flags from a 64-bit constant integer [raw].
+///
+/// ## Params
+/// - [raw]: Packed flag integer.
+///
+/// ## Returns
+/// Decoded [Join3Flags].
+decode_join3_flags(raw: int) -> Join3Flags = Join3Flags(
+  lp: bitAnd(raw, 3),
+  bp: bitAnd(shr(raw, 2), 3),
+  rp: bitAnd(shr(raw, 4), 3),
+  la: bitAnd(shr(raw, 6), 3),
+  ra: bitAnd(shr(raw, 8), 3),
+  has_handlers: bitAnd(raw, 1024) != 0,
+  left_semi: bitAnd(raw, 2048) != 0,
+);
+
+// --- Iterative Type Predicates & Structural Equality ---
+
+/// Pushes all `ZirType` elements of [elems] onto [stack].
+local push_types(stack: [ZirType], elems: [ZirType]) -> [ZirType] = loop i {
+  initial .s = stack;
+  while i < elems.len;
+  s' = s.push(elems[i] else #outOfBounds -> #unit);
+}.s;
+
+/// Iteratively returns `true` iff [ty] contains or is an IEEE float (`#f64`/`#f32`).
+///
+/// ## Params
+/// - [ty]: Candidate `ZirType`.
+///
+/// ## Returns
+/// `true` iff any reachable component type is `#f64` or `#f32`.
+is_float_type_impl(ty: ZirType) -> bool = loop {
+  initial stack = [ty];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  match stack.pop() {
+    #empty -> {
+      stack' = [];
+    },
+    (rest, cur) -> {
+      is_fl = match cur { #f64 -> true, #f32 -> true, _ -> false };
+      found' = is_fl;
+      stack' = match cur {
+        #array(inner) -> rest.push(inner),
+        #set(inner) -> rest.push(inner),
+        #range(inner) -> rest.push(inner),
+        #map(k, v) -> rest.push(k).push(v),
+        #tuple(elems) -> push_types(rest, elems),
+        #union(elems) -> push_types(rest, elems),
+        #record(fields) -> loop i {
+          initial .s = rest;
+          while i < fields.len;
+          rf = fields[i] else #outOfBounds -> ZirRecordField(field: SymId(raw: 0), ty: #unit);
+          s' = s.push(rf.ty);
+        }.s,
+        _ -> rest,
+      };
+    },
+  };
+}.found;
+
+/// Iteratively returns `true` iff [ty] may hold a bare or payloaded failure atom.
+///
+/// ## Params
+/// - [ty]: Candidate `ZirType`.
+///
+/// ## Returns
+/// `true` iff [ty] is `#unknown`, `#atomAny`, `#atomSym(_)`, or a `#union` admitting one.
+type_admits_atom_impl(ty: ZirType) -> bool = loop {
+  initial stack = [ty];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  match stack.pop() {
+    #empty -> {
+      stack' = [];
+    },
+    (rest, cur) -> {
+      found' = match cur { #unknown -> true, #atomAny -> true, #atomSym(_) -> true, _ -> false };
+      stack' = match cur { #union(arms) -> push_types(rest, arms), _ -> rest };
+    },
+  };
+}.found;
+
+/// Pushes matching `(xs[i], ys[i])` pairs onto [stack] when lengths agree.
+local push_type_pairs(stack: [(ZirType, ZirType)], xs: [ZirType], ys: [ZirType]) -> (
+  bool,
+  [(ZirType, ZirType)],
+) = if xs.len != ys.len { (false, stack) } else {
+  out = loop i {
+    initial .s = stack;
+    while i < xs.len;
+    a = xs[i] else #outOfBounds -> #unit;
+    b = ys[i] else #outOfBounds -> #unit;
+    s' = s.push((a, b));
+  }.s;
+  (true, out)
+};
+
+/// Pushes matching record field type pairs onto [stack] when names and lengths agree.
+local push_record_pairs(stack: [(ZirType, ZirType)], fs1: [ZirRecordField], fs2: [ZirRecordField]) -> (
+  bool,
+  [(ZirType, ZirType)],
+) = if fs1.len != fs2.len { (false, stack) } else {
+  res = loop i {
+    initial .ok = true;
+    initial .s = stack;
+    while i < fs1.len && ok;
+    f1 = fs1[i] else #outOfBounds -> ZirRecordField(field: SymId(raw: 0), ty: #unit);
+    f2 = fs2[i] else #outOfBounds -> ZirRecordField(field: SymId(raw: 0), ty: #unit);
+    if f1.field.raw != f2.field.raw {
+      ok' = false;
+    } else {
+      s' = s.push((f1.ty, f2.ty));
+    };
+  };
+  (res.ok, res.s)
+};
+
+/// Checks one structural step of [zir_type_eq] for `(a, b)`, pushing child pairs onto [rest].
+local step_zir_type_eq(a: ZirType, b: ZirType, rest: [(ZirType, ZirType)]) -> (
+  bool,
+  [(ZirType, ZirType)],
+) = match (a, b) {
+  (#unknown, #unknown) -> (true, rest),
+  (#unit, #unit) -> (true, rest),
+  (#bool, #bool) -> (true, rest),
+  (#int, #int) -> (true, rest),
+  (#rat, #rat) -> (true, rest),
+  (#f64, #f64) -> (true, rest),
+  (#f32, #f32) -> (true, rest),
+  (#str, #str) -> (true, rest),
+  (#bytes, #bytes) -> (true, rest),
+  (#atomAny, #atomAny) -> (true, rest),
+  (#atomSym(s1), #atomSym(s2)) -> (s1.raw == s2.raw, rest),
+  (#state(s1), #state(s2)) -> (s1.raw == s2.raw, rest),
+  (#array(t1), #array(t2)) -> (true, rest.push((t1, t2))),
+  (#set(t1), #set(t2)) -> (true, rest.push((t1, t2))),
+  (#range(t1), #range(t2)) -> (true, rest.push((t1, t2))),
+  (#map(k1, v1), #map(k2, v2)) -> (true, rest.push((k1, k2)).push((v1, v2))),
+  (#tuple(xs1), #tuple(xs2)) -> push_type_pairs(rest, xs1, xs2),
+  (#union(xs1), #union(xs2)) -> push_type_pairs(rest, xs1, xs2),
+  (#record(fs1), #record(fs2)) -> push_record_pairs(rest, fs1, fs2),
+  (#func(p1, r1), #func(p2, r2)) -> {
+    (ok_p, s1) = push_type_pairs(rest, p1, p2);
+    if !ok_p then (false, rest) else push_type_pairs(s1, r1, r2)
+  },
+  _ -> (false, rest),
+};
+
+/// Iteratively tests exact structural equality between two `ZirType` values.
+///
+/// ## Params
+/// - [a]: Left `ZirType`.
+/// - [b]: Right `ZirType`.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are structurally identical.
+zir_type_eq(a: ZirType, b: ZirType) -> bool = loop {
+  initial stack = [(a, b)];
+  initial .eq = true;
+  while stack.len > 0 && eq;
+  match stack.pop() {
+    #empty -> {
+      stack' = [];
+    },
+    (rest, pair) -> {
+      (t1, t2) = pair;
+      (ok, next_stk) = step_zir_type_eq(t1, t2, rest);
+      eq' = ok;
+      stack' = next_stk;
+    },
+  };
+}.eq;
+
+/// Tests exact structural equality between two `ConstVal` literals.
+///
+/// ## Params
+/// - [a]: Left `ConstVal`.
+/// - [b]: Right `ConstVal`.
+///
+/// ## Returns
+/// `true` iff both constants have the same variant and identical payload bits/values.
+const_val_eq(a: ConstVal, b: ConstVal) -> bool = match a {
+  #unit -> match b { #unit -> true, _ -> false },
+  #bool(x) -> match b { #bool(y) -> x == y, _ -> false },
+  #int(x) -> match b { #int(y) -> x == y, _ -> false },
+  #rat(x) -> match b { #rat(y) -> rat_eq(x, y), _ -> false },
+  #f64(x) -> match b { #f64(y) -> x.bits == y.bits, _ -> false },
+  #f32(x) -> match b { #f32(y) -> x.bits == y.bits, _ -> false },
+  #str(x) -> match b { #str(y) -> x == y, _ -> false },
+  #bytes(x) -> match b { #bytes(y) -> ints_eq(x, y), _ -> false },
+  #atom(x) -> match b { #atom(y) -> x.raw == y.raw, _ -> false },
+};

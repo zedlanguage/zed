@@ -1,0 +1,378 @@
+//! Untagged C `union` and foreign tagged-union layout helpers for `c_abi.layout`.
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi/layout_union.rs
+
+import codegen.c_abi.error.{CLayoutError};
+
+import codegen.c_abi.layout_struct.{validate_attr};
+
+import codegen.c_abi.prim.{c_prim_is_signed_int};
+
+import codegen.c_abi.target.{
+  TargetAbiSpec,
+  align_up_checked,
+  checked_add_u64,
+  is_valid_alignment,
+  target_int_prim_bits,
+  target_prim_layout,
+};
+
+import codegen.c_abi.types.{
+  CFieldDef,
+  CTaggedUnionDef,
+  CTaggedVariant,
+  CTypeId,
+  CUnionDef,
+  FieldLayout,
+  HfaSummary,
+  PaddingGap,
+  TypeLayout,
+  check_int_fits_bits,
+};
+
+/// Accumulator state for untagged C `union` layout computation.
+struct UnionAcc {
+  max_size: int,
+  max_align: int,
+  fields_out: [FieldLayout],
+  has_unaligned: bool,
+  union_hfa: #none | #some(HfaSummary),
+  hfa_ok: bool,
+}
+
+/// Merges HFA summaries across untagged union alternatives.
+local merge_union_hfa(acc: #none | #some(HfaSummary), nxt: #none | #some(HfaSummary), ok: bool) -> (
+  #none | #some(HfaSummary),
+  bool,
+) {
+  if !ok { (acc, false) } else {
+    match nxt {
+      #none -> (acc, false),
+      #some(h) -> match acc {
+        #none -> (#some(h), true),
+        #some(cur) -> if cur.base == h.base {
+          cnt = if cur.count > h.count then cur.count else h.count;
+          (#some(HfaSummary(base: cur.base, count: cnt)), true)
+        } else { (acc, false) },
+      },
+    }
+  }
+}
+
+/// Validates and places one untagged union member at offset `0`.
+local place_union_field(def: CUnionDef, field: CFieldDef, flay: TypeLayout, acc: UnionAcc) -> #ok(UnionAcc)
+  | #err(CLayoutError) {
+  bf_err = match field.bit_width {
+    #some(_) -> #some(#invalidBitField(field.name, "bit-fields are not supported inside untagged unions")),
+    #none -> #none,
+  };
+  off_err = match field.explicit_offset {
+    #some(req) -> if req != 0 then #some(#explicitOffsetOverlap(field.name, req, 0)) else #none,
+    #none -> #none,
+  };
+  ea_err = match field.explicit_align {
+    #some(a) -> if !is_valid_alignment(a) {
+      #some(#invalidAlignment(def.name ++ "." ++ field.name, a))
+    } else { #none },
+    #none -> #none,
+  };
+  match bf_err {
+    #some(e) -> #err(e),
+    #none -> match off_err {
+      #some(e) -> #err(e),
+      #none -> match ea_err {
+        #some(e) -> #err(e),
+        #none -> {
+          ea = match field.explicit_align { #some(a) -> a, #none -> 1 };
+          nat_align = if flay.align > ea then flay.align else ea;
+          eff_align = match def.attr.pack {
+            #some(p) -> if nat_align < p then nat_align else p,
+            #none -> nat_align,
+          };
+          max_a = if acc.max_align > eff_align then acc.max_align else eff_align;
+          max_s = if acc.max_size > flay.size then acc.max_size else flay.size;
+          unaligned = acc.has_unaligned || flay.has_unaligned_field || eff_align < nat_align;
+          uhfa, hok = merge_union_hfa(acc.union_hfa, flay.hfa, acc.hfa_ok);
+          fl = FieldLayout(
+            name: field.name,
+            ty: field.ty,
+            offset: 0,
+            size: flay.size,
+            align: eff_align,
+            bit_field: #none,
+            endian: field.endian,
+          );
+          #ok(
+            UnionAcc(
+              max_size: max_s,
+              max_align: max_a,
+              fields_out: acc.fields_out.push(fl),
+              has_unaligned: unaligned,
+              union_hfa: uhfa,
+              hfa_ok: hok,
+            ),
+          )
+        },
+      },
+    },
+  }
+}
+
+/// Computes the exact C11/C++11 layout of untagged `union` [def].
+compute_union_layout(solved: Map(CTypeId, TypeLayout), def: CUnionDef) -> #ok(TypeLayout)
+  | #err(CLayoutError) {
+  match validate_attr(def.attr, def.name) {
+    #err(e) -> #err(e),
+    #ok -> if def.fields.len == 0 { #err(#emptyUnion(def.name)) } else {
+      init_acc = UnionAcc(
+        max_size: 0,
+        max_align: 1,
+        fields_out: [],
+        has_unaligned: false,
+        union_hfa: #none,
+        hfa_ok: true,
+      );
+      r = loop i {
+        initial .acc = init_acc;
+        initial seen: Map(Utf8String, bool) = Map();
+        initial .err: #none | #some(CLayoutError) = #none;
+        while i < def.fields.len && match err { #none -> true, #some(_) -> false };
+        field = def.fields[i]
+          else #outOfBounds -> CFieldDef(
+            name: "",
+            ty: -1,
+            explicit_offset: #none,
+            explicit_align: #none,
+            bit_width: #none,
+            endian: #native,
+          );
+        if seen.contains(field.name) {
+          err' = #some(#duplicateMember(def.name, field.name));
+        } else {
+          seen' = seen.set(field.name, true);
+          match solved.get(field.ty) {
+            #notFound -> {
+              err' = #some(#unknownTypeId(field.ty));
+            },
+            flay -> match place_union_field(def, field, flay, acc) {
+              #err(e) -> {
+                err' = #some(e);
+              },
+              #ok(next_acc) -> {
+                acc' = next_acc;
+              },
+            },
+          };
+        };
+      };
+      match r.err {
+        #some(e) -> #err(e),
+        #none -> {
+          min_a = match def.attr.min_align { #some(a) -> a, #none -> 1 };
+          final_align = if r.acc.max_align > min_a then r.acc.max_align else min_a;
+          match align_up_checked(r.acc.max_size, final_align) {
+            #none -> #err(#sizeOverflow(def.name)),
+            total_size -> {
+              trailing = total_size - r.acc.max_size;
+              hfa = if r.acc.hfa_ok && trailing == 0 && !r.acc.has_unaligned { r.acc.union_hfa } else {
+                #none
+              };
+              #ok(
+                TypeLayout(
+                  size: total_size,
+                  align: final_align,
+                  trailing_padding: trailing,
+                  padding_gaps: [],
+                  fields: r.acc.fields_out,
+                  tag_size: #none,
+                  payload_offset: #none,
+                  is_zero_sized: total_size == 0,
+                  has_unaligned_field: r.acc.has_unaligned,
+                  hfa:,
+                ),
+              )
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Aggregated payload metrics for [compute_tagged_union_layout].
+struct TaggedSummary {
+  tag_size: int,
+  tag_align: int,
+  payload_size: int,
+  payload_align: int,
+  has_payload: bool,
+  has_unaligned: bool,
+}
+
+/// Validates variants and aggregates payload size/alignment for [def].
+local collect_tagged_variants(
+  def: CTaggedUnionDef,
+  solved: Map(CTypeId, TypeLayout),
+  bits: int,
+  init: TaggedSummary,
+) -> #ok(TaggedSummary) | #err(CLayoutError) {
+  signed = c_prim_is_signed_int(def.tag_repr);
+  r = loop i {
+    initial .sum = init;
+    initial seen_names: Map(Utf8String, bool) = Map();
+    initial seen_tags: Map(int, bool) = Map();
+    initial .err: #none | #some(CLayoutError) = #none;
+    while i < def.variants.len && match err { #none -> true, #some(_) -> false };
+    v = def.variants[i] else #outOfBounds -> CTaggedVariant(name: "", tag: 0, payload: #none);
+    if seen_names.contains(v.name) {
+      err' = #some(#duplicateMember(def.name, v.name));
+    } else if seen_tags.contains(v.tag) {
+      err' = #some(#duplicateDiscriminant(def.name, v.tag));
+    } else if !check_int_fits_bits(v.tag, bits, signed) {
+      err' = #some(#enumValueOutOfRange(def.name, v.name, v.tag));
+    } else {
+      seen_names' = seen_names.set(v.name, true);
+      seen_tags' = seen_tags.set(v.tag, true);
+      n_err, n_sum = match v.payload {
+        #none -> (err, sum),
+        #some(pid) -> match solved.get(pid) {
+          #notFound -> (#some(#unknownTypeId(pid)), sum),
+          play -> {
+            eff_a = match def.attr.pack {
+              #some(p) -> if play.align < p then play.align else p,
+              #none -> play.align,
+            };
+            unaligned = sum.has_unaligned || play.has_unaligned_field || eff_a < play.align;
+            ps = if play.size > sum.payload_size then play.size else sum.payload_size;
+            pa = if eff_a > sum.payload_align then eff_a else sum.payload_align;
+            (
+              err,
+              sum with {
+                payload_size = ps,
+                payload_align = pa,
+                has_payload = true,
+                has_unaligned = unaligned,
+              },
+            )
+          },
+        },
+      };
+      err' = n_err;
+      sum' = n_sum;
+    };
+  };
+  match r.err { #some(e) -> #err(e), #none -> #ok(r.sum) }
+}
+
+/// Computes the exact layout of foreign tagged union [def].
+compute_tagged_union_layout(
+  spec: TargetAbiSpec,
+  solved: Map(CTypeId, TypeLayout),
+  def: CTaggedUnionDef,
+) -> #ok(TypeLayout) | #err(CLayoutError) {
+  match validate_attr(def.attr, def.name) {
+    #err(e) -> #err(e),
+    #ok -> if def.variants.len == 0 { #err(#emptyUnion(def.name)) } else {
+      match target_int_prim_bits(spec, def.tag_repr) {
+        #none -> #err(#invalidEnumRepr(def.name, def.tag_repr)),
+        bits -> match target_prim_layout(spec, def.tag_repr) {
+          #none -> #err(#invalidEnumRepr(def.name, def.tag_repr)),
+          (tag_size, tag_nat_align) -> {
+            tag_align = match def.attr.pack {
+              #some(p) -> if tag_nat_align < p then tag_nat_align else p,
+              #none -> tag_nat_align,
+            };
+            init = TaggedSummary(
+              tag_size:,
+              tag_align:,
+              payload_size: 0,
+              payload_align: 1,
+              has_payload: false,
+              has_unaligned: tag_align < tag_nat_align,
+            );
+            match collect_tagged_variants(def, solved, bits, init) {
+              #err(e) -> #err(e),
+              #ok(sum) -> finalize_tagged_union(def, solved, sum),
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Finalizes padding, payload union offset, and total size for [def].
+local finalize_tagged_union(
+  def: CTaggedUnionDef,
+  solved: Map(CTypeId, TypeLayout),
+  sum: TaggedSummary,
+) -> #ok(TypeLayout) | #err(CLayoutError) {
+  body_res = if !sum.has_payload { #ok(([], [], #none, sum.tag_size)) } else {
+    match align_up_checked(sum.tag_size, sum.payload_align) {
+      #none -> #err(#sizeOverflow(def.name)),
+      p_off -> {
+        gaps = if p_off > sum.tag_size {
+          [PaddingGap(offset: sum.tag_size, size: p_off - sum.tag_size)]
+        } else { [] };
+        fr = loop i {
+          initial .fs: [FieldLayout] = [];
+          initial .err: #none | #some(CLayoutError) = #none;
+          while i < def.variants.len && match err { #none -> true, #some(_) -> false };
+          v = def.variants[i] else #outOfBounds -> CTaggedVariant(name: "", tag: 0, payload: #none);
+          n_err, n_fs = match v.payload {
+            #none -> (err, fs),
+            #some(pid) -> match solved.get(pid) {
+              #notFound -> (#some(#unknownTypeId(pid)), fs),
+              play -> {
+                fl = FieldLayout(
+                  name: v.name,
+                  ty: pid,
+                  offset: p_off,
+                  size: play.size,
+                  align: sum.payload_align,
+                  bit_field: #none,
+                  endian: #native,
+                );
+                (err, fs.push(fl))
+              },
+            },
+          };
+          err' = n_err;
+          fs' = n_fs;
+        };
+        match fr.err {
+          #some(e) -> #err(e),
+          #none -> match checked_add_u64(p_off, sum.payload_size) {
+            #none -> #err(#sizeOverflow(def.name)),
+            end -> #ok((gaps, fr.fs, #some(p_off), end)),
+          },
+        }
+      },
+    }
+  };
+  match body_res {
+    #err(e) -> #err(e),
+    #ok((gaps, fs, p_off_opt, raw_end)) -> {
+      a1 = if sum.tag_align > sum.payload_align then sum.tag_align else sum.payload_align;
+      min_a = match def.attr.min_align { #some(a) -> a, #none -> 1 };
+      final_align = if a1 > min_a then a1 else min_a;
+      match align_up_checked(raw_end, final_align) {
+        #none -> #err(#sizeOverflow(def.name)),
+        total_size -> #ok(
+          TypeLayout(
+            size: total_size,
+            align: final_align,
+            trailing_padding: total_size - raw_end,
+            padding_gaps: gaps,
+            fields: fs,
+            tag_size: #some(sum.tag_size),
+            payload_offset: p_off_opt,
+            is_zero_sized: false,
+            has_unaligned_field: sum.has_unaligned,
+            hfa: #none,
+          ),
+        ),
+      }
+    },
+  }
+}

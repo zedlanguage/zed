@@ -1,0 +1,114 @@
+//! Scheduled MLIR register-transfer program builder from validated `ZirModule`.
+//!
+//! Mirrors: crates/zed-codegen/src/mlir/graph.rs
+
+import codegen.mlir.control.{mlir_lower_region};
+
+import codegen.mlir.primitive.{
+  MlirFunction,
+  MlirLowerError,
+  MlirProgram,
+  mlir_builder_new,
+  mlir_declare,
+  mlir_prim_supported,
+};
+
+import zir.ir.{Node, Region, ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.rc_insert.{plan_module_rc};
+
+/// Checks that every node in [z] belongs to the MLIR-lowerable subset.
+local check_mlir_supported_nodes(z: ZirModule) -> #ok | #err(MlirLowerError) {
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  st = loop id {
+    initial .bad = false;
+    initial .bad_id: NodeId = 0;
+    initial .bad_k: NodeKind = #returnNode;
+    while id < z.nodes.len && !bad;
+    nd = z.nodes[id] else #outOfBounds -> def_nd;
+    unsup = match nd.kind {
+      #portCall(_, _) -> true,
+      #lambda(_, _, _) -> true,
+      #dagSchedule(_, _, _) -> true,
+      #apply(tgt) -> match tgt { #indirect -> true, #direct(_) -> false },
+      #prim(p) -> !mlir_prim_supported(p),
+      _ -> false,
+    };
+    if unsup {
+      bad' = true;
+      bad_id' = id;
+      bad_k' = nd.kind;
+    };
+  };
+  if st.bad then #err(#unsupported(st.bad_id, st.bad_k)) else #ok
+}
+
+/// Builds a scheduled [MlirProgram] from [z] matching `mlir::graph::program` 1-to-1.
+mlir_build_program(z: ZirModule, debug: bool) -> #ok(MlirProgram) | #err(MlirLowerError) {
+  match z.entry {
+    #none -> #err(#invalid("missing entry function")),
+    #some(entry) -> match check_mlir_supported_nodes(z) {
+      #err(e) -> #err(e),
+      #ok -> if z.cryptosafe_funcs.len > 0 { #err(#invalid("cryptosafe lowering unavailable")) } else {
+        match plan_module_rc(z) {
+          #err(_) -> #err(#graph("rc planning failed")),
+          #ok(plan) -> {
+            init_out = loop i {
+              initial .rs: [RegionId] = [];
+              while i < z.funcs.len;
+              body = match z.funcs[i] { #outOfBounds -> 0, f -> f.body };
+              rs' = rs.push(body);
+            }.rs;
+            def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+            st = loop {
+              initial .outlined = init_out;
+              initial .funcs: [MlirFunction] = [];
+              initial .failed = false;
+              initial .err: MlirLowerError = #invalid("");
+              while funcs.len < outlined.len && !failed;
+              body = outlined[funcs.len] else #outOfBounds -> 0;
+              reg = z.regions[body] else #outOfBounds -> def_reg;
+              b0 = mlir_builder_new(outlined, debug);
+              (b1, params) = mlir_declare(b0, reg.params);
+              match mlir_lower_region(z, plan, b1, body, 0) {
+                #err(e) -> {
+                  failed' = true;
+                  err' = e;
+                },
+                #ok(res) -> {
+                  (b2, rvals) = res;
+                  if rvals.len != 1 {
+                    failed' = true;
+                    err' = #invalid("expected one function result");
+                  } else {
+                    v0 = rvals[0] else #outOfBounds -> 0;
+                    ops_fin = b2.ops.push(#ret(v0));
+                    fn_def = MlirFunction(params:, slots: b2.slots, ops: ops_fin);
+                    outlined' = b2.outlined;
+                    funcs' = funcs.push(fn_def);
+                  };
+                },
+              };
+            };
+            if st.failed { #err(st.err) } else {
+              def_fn: MlirFunction = MlirFunction(params: [], slots: 0, ops: []);
+              entry_fn = st.funcs[entry] else #outOfBounds -> def_fn;
+              if entry_fn.params.len > 0 { #err(#invalid("entry requires main()")) } else {
+                #ok(MlirProgram(functions: st.funcs, entry:))
+              }
+            }
+          },
+        }
+      },
+    },
+  }
+}

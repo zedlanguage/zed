@@ -1,0 +1,145 @@
+//! Strictly `O(|caller|)` `TrmcStageFuse` pair matcher for same-caller batch discovery in `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_batch.rs (`match_trmc_stage_at`); the batch driver
+//! `opt.rec_fuse_batch.collect_trmc_stages` calls it once per candidate stage-2 call.
+//!
+//! ## Invariants
+//! - A pair is accepted only when the stage-1 output feeds stage 2 exactly once and every intervening node
+//!   passes the caller-order check.
+//! - Never fuses two `#mayFailPure` stages (preserving exact short-circuit failure-atom order).
+
+import intern.interner.{sym_id_eq};
+
+import opt.rec_fuse.analyze_core.{
+  AnalyzeIdx,
+  TrmcStageCand,
+  empty_opt_stage2,
+  empty_opt_trmc,
+  opt_effect_eq,
+  opt_stage2_none,
+  opt_trmc_none,
+};
+
+import opt.rec_fuse.order.{OptCallerOrder, intervening_order_ok};
+
+import opt.rec_fuse.zir_ops.{rf_empty_node, rf_empty_val_def, rf_node_inputs};
+
+import opt.rec_fuse_analyze_effects.{is_strictly_forced_in_region};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+/// Optional `TrmcStageCand` wrapper.
+///
+/// ## Fields
+/// - [has]: `true` when [val] holds a matched candidate.
+/// - [val]: Matched `TrmcStageCand`, or the sentinel when [has] is `false`.
+struct OptTrmcStage { has: bool, val: TrmcStageCand }
+
+/// Sentinel `TrmcStageCand`.
+///
+/// ## Returns
+/// Sentinel `TrmcStageCand` with every ID set to `-1`.
+local empty_trmc_stage() -> TrmcStageCand = TrmcStageCand(
+  caller_func: -1,
+  caller_region: -1,
+  stage1_func: -1,
+  stage2_func: -1,
+  stage1_call: -1,
+  stage2_call: -1,
+  mid_val: -1,
+  stage1: empty_opt_trmc(),
+  stage2: empty_opt_stage2(),
+);
+
+/// Attempts to match a `TrmcStageFuse` pair rooted at [s2_call].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Incremental `AnalyzeIdx`.
+/// - [order]: Caller region topological schedule.
+/// - [co]: Precomputed `OptCallerOrder`.
+/// - [caller_func]: Enclosing caller `FuncId`.
+/// - [caller_region]: Enclosing caller `RegionId`.
+/// - [s2_call]: Candidate stage-2 call `NodeId`.
+///
+/// ## Returns
+/// Record with updated `.co` and `.cand` ([OptTrmcStage]).
+match_trmc_stage_at(
+  m: ZirModule,
+  idx: AnalyzeIdx,
+  order: [NodeId],
+  co: OptCallerOrder,
+  caller_func: FuncId,
+  caller_region: RegionId,
+  s2_call: NodeId,
+) -> { co: OptCallerOrder, cand: OptTrmcStage } {
+  none = OptTrmcStage(has: false, val: empty_trmc_stage());
+  cnd = m.nodes[s2_call] else #outOfBounds -> rf_empty_node();
+  s2_fid = match cnd.kind { #apply(#direct(f)) -> f, _ -> -1 };
+  s2_opt = if s2_fid >= 0 { idx.stage2s[s2_fid] else #outOfBounds -> opt_stage2_none() } else {
+    opt_stage2_none()
+  };
+  if !s2_opt.has {
+    .co = co;
+    .cand = none;
+  } else {
+    s2 = s2_opt.val;
+    mid_val = get_int(rf_node_inputs(m, s2_call), 0, -1);
+    vd = m.values[mid_val] else #outOfBounds -> rf_empty_val_def();
+    st1_call = match vd.origin { #nodeOutput(n, oi) -> if oi == 0 then n else -1, _ -> -1 };
+    if st1_call < 0 {
+      .co = co;
+      .cand = none;
+    } else {
+      pnd = m.nodes[st1_call] else #outOfBounds -> rf_empty_node();
+      st1_fid = match pnd.kind { #apply(#direct(f)) -> f, _ -> -1 };
+      st1_opt = if st1_fid >= 0 { idx.trmcs[st1_fid] else #outOfBounds -> opt_trmc_none() } else {
+        opt_trmc_none()
+      };
+      if !st1_opt.has {
+        .co = co;
+        .cand = none;
+      } else {
+        s1 = st1_opt.val;
+        ctor_ins = rf_node_inputs(m, s2.trmc.ctor_node);
+        s2_new_hd = get_int(ctor_ins, 0, -1);
+        pre_ok = get_int(idx.use_counts, mid_val, 0) == 1
+          && pnd.region == caller_region
+          && sym_id_eq(s1.nil_tag, s2.trmc.nil_tag)
+          && !(opt_effect_eq(s1.effect, #mayFailPure) && opt_effect_eq(s2.trmc.effect, #mayFailPure))
+          && (opt_effect_eq(s1.effect, #totalPure)
+            || is_strictly_forced_in_region(m, idx.region_orders, s2.trmc.rec_br, s2.hd_val, s2_new_hd));
+        if !pre_ok {
+          .co = co;
+          .cand = none;
+        } else {
+          chk = intervening_order_ok(co, m, idx.func_impure, order, st1_call, s2_call, s1.effect);
+          if chk.ok {
+            .co = chk.co;
+            .cand = OptTrmcStage(
+              has: true,
+              val: TrmcStageCand(
+                caller_func:,
+                caller_region:,
+                stage1_func: st1_fid,
+                stage2_func: s2_fid,
+                stage1_call: st1_call,
+                stage2_call: s2_call,
+                mid_val:,
+                stage1: s1,
+                stage2: s2,
+              ),
+            );
+          } else {
+            .co = chk.co;
+            .cand = none;
+          }
+        }
+      }
+    }
+  }
+}

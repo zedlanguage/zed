@@ -1,0 +1,388 @@
+//! Shared Shard 2 pure-Zed driver boundary types: port capabilities, build/opt configs, and error unions.
+//!
+//! Pure compiler module (`PortCaps = []`) consumed by the `zed/selfhost/driver/` Shard 2 port.
+
+import resolve.deps.sort.{sort_dedup_strs};
+
+import resolve.deps.text.{str_join};
+
+import zir.arr.{get_str};
+
+/// Default runtime call-frame recursion depth limit (`4096`).
+///
+/// ## Returns
+/// Default stack limit `4096`.
+default_stack_limit() -> int = 4096;
+
+/// Maximum permitted byte size for stripped standalone AOT executables (`1_000_000`).
+///
+/// ## Returns
+/// Byte budget `1000000`.
+max_standalone_aot_bytes() -> int = 1000000;
+
+/// Network endpoint grant entry mirroring `zed_rt::port_net::NetGrant`.
+///
+/// ## Fields
+/// - [host]: Canonical host display string (e.g. `"Exact(\"127.0.0.1\")"`).
+/// - [port_start]: Inclusive starting TCP/UDP port (`0..=65535`).
+/// - [port_end]: Inclusive ending TCP/UDP port (`0..=65535`).
+struct NetGrant { host: Utf8String, port_start: int, port_end: int }
+
+/// Process spawn grant entry mirroring `zed_rt::ProcSpawnGrant`.
+///
+/// ## Fields
+/// - [executable]: Allowed canonical executable name or path.
+/// - [allowed_env]: Sorted allowed environment variable names.
+struct ProcSpawnGrant { executable: Utf8String, allowed_env: [Utf8String] }
+
+/// Explicit runtime port capability set mirroring all 11 fields of `zed_rt::PortCaps`.
+///
+/// ## Fields
+/// - [stdin]: Permits reading from standard input.
+/// - [stdout]: Permits writing to standard output.
+/// - [stderr]: Permits writing to standard error.
+/// - [clock]: Permits reading wall and monotonic clocks.
+/// - [log]: Permits emitting structured diagnostic log entries.
+/// - [read_paths]: Sorted canonical readable filesystem path prefixes.
+/// - [write_paths]: Sorted canonical writable filesystem path prefixes.
+/// - [net_connect]: Sorted allowed outbound network grants.
+/// - [net_listen]: Sorted allowed inbound network listen grants.
+/// - [proc_spawn]: Sorted allowed direct child process spawn grants.
+/// - [env_vars]: Sorted allowed environment variable names.
+struct PortCaps {
+  stdin: bool,
+  stdout: bool,
+  stderr: bool,
+  clock: bool,
+  log: bool,
+  read_paths: [Utf8String],
+  write_paths: [Utf8String],
+  net_connect: [NetGrant],
+  net_listen: [NetGrant],
+  proc_spawn: [ProcSpawnGrant],
+  env_vars: [Utf8String],
+}
+
+/// Constructs an empty deny-all [PortCaps] value (`PortCaps::deny_all()`).
+///
+/// ## Returns
+/// Deny-all [PortCaps].
+port_caps_deny_all() -> PortCaps = PortCaps(
+  stdin: false,
+  stdout: false,
+  stderr: false,
+  clock: false,
+  log: false,
+  read_paths: [],
+  write_paths: [],
+  net_connect: [],
+  net_listen: [],
+  proc_spawn: [],
+  env_vars: [],
+);
+
+/// Returns `true` iff [caps] grants zero external port capabilities.
+///
+/// ## Params
+/// - [caps]: Capability set to inspect.
+///
+/// ## Returns
+/// `true` when all flags are false and all grant lists are empty.
+port_caps_is_deny_all(caps: PortCaps) -> bool = !caps.stdin
+  && !caps.stdout
+  && !caps.stderr
+  && !caps.clock
+  && !caps.log
+  && caps.read_paths.len == 0
+  && caps.write_paths.len == 0
+  && caps.net_connect.len == 0
+  && caps.net_listen.len == 0
+  && caps.proc_spawn.len == 0
+  && caps.env_vars.len == 0;
+
+/// Returns `true` iff every string in [sub] is present in [sup].
+///
+/// ## Params
+/// - [sub]: Candidate subset array.
+/// - [sup]: Superset array.
+///
+/// ## Returns
+/// `true` when `sub <= sup`.
+str_list_is_subset(sub: [Utf8String], sup: [Utf8String]) -> bool {
+  sup_set = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < sup.len;
+    s' = s.insert(get_str(sup, i, ""));
+  }.s;
+  loop i {
+    initial .ok = true;
+    while i < sub.len && ok;
+    if !sup_set.contains(get_str(sub, i, "")) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Encodes a [NetGrant] as a canonical comparison key string.
+///
+/// ## Params
+/// - [g]: Network grant.
+///
+/// ## Returns
+/// Canonical composite key.
+local net_grant_key(g: NetGrant) -> Utf8String = g.host
+  ++ "|"
+  ++ diag_int_fast(g.port_start)
+  ++ "|"
+  ++ diag_int_fast(g.port_end);
+
+/// Formats a non-negative integer for internal set keys.
+///
+/// ## Params
+/// - [n]: Integer value.
+///
+/// ## Returns
+/// Base-10 decimal text.
+local diag_int_fast(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  mag = if neg then -n else n;
+  digits = loop {
+    initial rem = mag;
+    initial .acc = "";
+    while rem > 0;
+    d = rem mod 10;
+    cp = if d >= 0 && d <= 9 then 48 + d else 48;
+    acc' = from_codepoint(cp) ++ acc;
+    rem' = rem div 10;
+  }.acc;
+  if neg then "-" ++ digits else digits
+};
+
+/// Returns `true` iff every [NetGrant] in [sub] appears in [sup].
+///
+/// ## Params
+/// - [sub]: Required network grants.
+/// - [sup]: Granted network grants.
+///
+/// ## Returns
+/// `true` when `sub <= sup`.
+local net_grants_subset(sub: [NetGrant], sup: [NetGrant]) -> bool {
+  sup_set = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < sup.len;
+    g = sup[i] else #outOfBounds -> NetGrant(host: "", port_start: 0, port_end: 0);
+    s' = s.insert(net_grant_key(g));
+  }.s;
+  loop i {
+    initial .ok = true;
+    while i < sub.len && ok;
+    g = sub[i] else #outOfBounds -> NetGrant(host: "", port_start: 0, port_end: 0);
+    if !sup_set.contains(net_grant_key(g)) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Encodes a [ProcSpawnGrant] as a canonical comparison key.
+///
+/// ## Params
+/// - [g]: Process spawn grant.
+///
+/// ## Returns
+/// Canonical key string.
+local proc_grant_key(g: ProcSpawnGrant) -> Utf8String = g.executable
+  ++ "|"
+  ++ str_join(sort_dedup_strs(g.allowed_env), ",");
+
+/// Returns `true` iff every [ProcSpawnGrant] in [sub] appears in [sup].
+///
+/// ## Params
+/// - [sub]: Required spawn grants.
+/// - [sup]: Granted spawn grants.
+///
+/// ## Returns
+/// `true` when `sub <= sup`.
+local proc_grants_subset(sub: [ProcSpawnGrant], sup: [ProcSpawnGrant]) -> bool {
+  sup_set = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < sup.len;
+    g = sup[i] else #outOfBounds -> ProcSpawnGrant(executable: "", allowed_env: []);
+    s' = s.insert(proc_grant_key(g));
+  }.s;
+  loop i {
+    initial .ok = true;
+    while i < sub.len && ok;
+    g = sub[i] else #outOfBounds -> ProcSpawnGrant(executable: "", allowed_env: []);
+    if !sup_set.contains(proc_grant_key(g)) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Returns `true` iff [granted] contains every capability requested by [required].
+///
+/// ## Params
+/// - [granted]: Available capability grants.
+/// - [required]: Requested capability grants.
+///
+/// ## Returns
+/// `true` when `required <= granted` across all 11 [PortCaps] fields.
+port_caps_contains(granted: PortCaps, required: PortCaps) -> bool {
+  flags_ok = (!required.stdin || granted.stdin)
+    && (!required.stdout || granted.stdout)
+    && (!required.stderr || granted.stderr)
+    && (!required.clock || granted.clock)
+    && (!required.log || granted.log);
+  flags_ok
+    && str_list_is_subset(required.read_paths, granted.read_paths)
+    && str_list_is_subset(required.write_paths, granted.write_paths)
+    && net_grants_subset(required.net_connect, granted.net_connect)
+    && net_grants_subset(required.net_listen, granted.net_listen)
+    && proc_grants_subset(required.proc_spawn, granted.proc_spawn)
+    && str_list_is_subset(required.env_vars, granted.env_vars)
+}
+
+/// Cranelift backend optimization tier (`zed_codegen::OptLevel`).
+///
+/// ## Variants
+/// - [#optFast]: Fast compile time.
+/// - [#optSpeed]: Speed-optimized code generation.
+type OptLevel = #optFast | #optSpeed;
+
+/// Compiler inspection output kind (`zed_codegen::EmitKind`).
+///
+/// ## Variants
+/// - [#emitClif]: Cranelift IR text.
+/// - [#emitVCode]: Native target disassembly text.
+type EmitKind = #emitClif | #emitVCode;
+
+/// Returns canonical lowercase label for [kind].
+///
+/// ## Params
+/// - [kind]: Emit kind.
+///
+/// ## Returns
+/// `"clif"` or `"vcode"`.
+emit_kind_as_str(kind: EmitKind) -> Utf8String = match kind { #emitClif -> "clif", #emitVCode -> "vcode" };
+
+/// Output mode for standalone AOT executables (`zed_codegen::AotOutputMode`).
+///
+/// ## Variants
+/// - [#aotSilent]: Suppress automatic return-value printing.
+/// - [#aotPrintResult]: Print canonical return value to stdout.
+type AotOutputMode = #aotSilent | #aotPrintResult;
+
+/// Surface syntax polarity (`zed_syntax::SyntaxMode`).
+///
+/// ## Variants
+/// - [#syntaxLegacy]: Legacy block binding syntax.
+/// - [#syntaxDotAssign]: Default-local, dot-exposed block syntax.
+type SyntaxMode = #syntaxLegacy | #syntaxDotAssign;
+
+/// Diagnostic output format (`zed_driver::DiagFormat`).
+///
+/// ## Variants
+/// - [#diagPlain]: Plain ASCII text diagnostics.
+/// - [#diagAnsi]: ANSI-colored diagnostics.
+/// - [#diagJson]: RFC 8259 JSON diagnostics.
+type DiagFormat = #diagPlain | #diagAnsi | #diagJson;
+
+/// Proof-driven optimization counters (`zed_codegen::OptStats`).
+///
+/// ## Fields
+/// - [unboxed_scalars]: Unboxed scalar value count.
+/// - [elided_bounds_checks]: Elided array bounds check count.
+/// - [reuse_sites]: Perceus in-place reuse site count.
+/// - [contified_lambdas]: Contified local tail-called lambda count.
+/// - [tail_calls_lowered]: Self-tail-calls lowered to loop jumps.
+struct OptStats {
+  unboxed_scalars: int,
+  elided_bounds_checks: int,
+  reuse_sites: int,
+  contified_lambdas: int,
+  tail_calls_lowered: int,
+}
+
+/// Returns zeroed [OptStats].
+///
+/// ## Returns
+/// Zeroed counters.
+opt_stats_zero() -> OptStats = OptStats(
+  unboxed_scalars: 0,
+  elided_bounds_checks: 0,
+  reuse_sites: 0,
+  contified_lambdas: 0,
+  tail_calls_lowered: 0,
+);
+
+/// Staging work and memory limits (`zed_stage::StageLimits`).
+///
+/// ## Fields
+/// - [work_limit]: Maximum partial-evaluation work steps.
+/// - [mem_limit_bytes]: Maximum memory budget in bytes.
+struct StageLimits { work_limit: int, mem_limit_bytes: int }
+
+/// Returns default [StageLimits] (`W = 100_000_000`, `M = 64 MiB`).
+///
+/// ## Returns
+/// Default staging limits.
+stage_limits_default() -> StageLimits = StageLimits(work_limit: 100000000, mem_limit_bytes: 67108864);
+
+/// Aggregated pure driver error union mirroring `zed_driver::DriverError`.
+///
+/// ## Variants
+/// - [#errSyntax(Utf8String)]: Lexical or syntax failure.
+/// - [#errStage(Utf8String)]: Interleaved staging failure.
+/// - [#errOpt(Utf8String)]: Optimizer pass failure.
+/// - [#errVerify(Utf8String)]: Certificate verification failure.
+/// - [#errCodegen(Utf8String)]: Codegen or linking failure.
+/// - [#errKernel(Utf8String)]: Reference kernel failure.
+/// - [#errPort(Utf8String)]: Port or replay failure.
+/// - [#errRuntime(Utf8String)]: Runtime or codec failure.
+/// - [#errIo(Utf8String)]: Virtual filesystem or path failure.
+/// - [#errCompileFailed(int, Utf8String)]: Compilation failed with `(error_count, rendered)`.
+/// - [#errMissingEntry]: Compiled module lacked an entry function.
+/// - [#errHeapLeak(int)]: Perceus RC heap leak with `live_objects` count.
+/// - [#errOracleMismatch]: Differential mismatch `(stage, expected, actual)`.
+type DriverError = #errSyntax(Utf8String)
+  | #errStage(Utf8String)
+  | #errOpt(Utf8String)
+  | #errVerify(Utf8String)
+  | #errCodegen(Utf8String)
+  | #errKernel(Utf8String)
+  | #errPort(Utf8String)
+  | #errRuntime(Utf8String)
+  | #errIo(Utf8String)
+  | #errCompileFailed(int, Utf8String)
+  | #errMissingEntry
+  | #errHeapLeak(int)
+  | #errOracleMismatch(Utf8String, Utf8String, Utf8String);
+
+/// Formats [err] as a deterministic human-readable message.
+///
+/// ## Params
+/// - [err]: Driver error value.
+///
+/// ## Returns
+/// Formatted error message string.
+driver_error_display(err: DriverError) -> Utf8String = match err {
+  #errSyntax(m) -> "syntax error: " ++ m,
+  #errStage(m) -> "staging error: " ++ m,
+  #errOpt(m) -> "optimization error: " ++ m,
+  #errVerify(m) -> "certificate verification failed: " ++ m,
+  #errCodegen(m) -> "codegen error: " ++ m,
+  #errKernel(m) -> "kernel error: " ++ m,
+  #errPort(m) -> "port/replay error: " ++ m,
+  #errRuntime(m) -> "runtime error: " ++ m,
+  #errIo(m) -> "I/O error: " ++ m,
+  #errCompileFailed(n, r) -> "compilation failed with " ++ diag_int_fast(n) ++ " error(s):\n" ++ r,
+  #errMissingEntry -> "compiled module has no entry function",
+  #errHeapLeak(n) -> "runtime RC heap leak detected (" ++ diag_int_fast(n) ++ " live object(s))",
+  #errOracleMismatch(st, exp, act) -> "differential oracle mismatch at "
+    ++ st
+    ++ ": expected `"
+    ++ exp
+    ++ "`, got `"
+    ++ act
+    ++ "`",
+};

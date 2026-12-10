@@ -1,0 +1,455 @@
+//! Region-level fuse-safety and direct impurity guards backing `opt.fuse.guards`.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/guards.rs (`region_is_fuse_safe`, `node_is_fuse_safe`,
+//! `apply_is_fuse_safe`, `prim_is_fuse_safe`, `fuse_region_cannot_fail`, `fuse_lambda_cannot_fail`,
+//! `is_node_directly_impure`) directly over live `opt.laws.index.ModuleIndex` and `zir.ir.ZirModule`.
+//!
+//! ## Invariants
+//! - [region_is_fuse_safe] uses $O(1)$ memoized `region_plain_fuse_safe` lookups for every non-dirty child
+//!   region.
+//! - Whitelisted `ElseHandle` outputs must STILL never admit unhandled failure atoms.
+
+import opt.fuse.ir_util.{
+  collect_child_regions,
+  gamma_brs,
+  has_edge_fact,
+  node_ins,
+  node_outs,
+  read_edge_fact,
+};
+
+import opt.laws.guards.{
+  is_pure_total_node,
+  lambda_body_of,
+  proved_nonzero_int,
+  static_failure_atom,
+  type_admits_atom,
+};
+
+import opt.laws.index.{ModuleIndex, idx_remap_of};
+
+import zir.arr.{contains_int, get_bool, get_int};
+
+import zir.hash.util.{default_func_def, default_node, default_region};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{ApplyTarget, PrimOp};
+
+/// $O(1)$ lookup of precomputed `fuse_region_cannot_fail` for region [root].
+///
+/// ## Params
+/// - [idx]: Structural `ModuleIndex`.
+/// - [root]: Target `RegionId`.
+///
+/// ## Returns
+/// `true` iff [root] cannot fail.
+fuse_region_cannot_fail(idx: ModuleIndex, root: int) -> bool = get_bool(
+  idx.purity.fuse_region_cannot_fail,
+  root,
+  false,
+);
+
+/// Returns `true` iff closure value [val] is a lambda whose body cannot fail.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `true` when [val] is a non-failing lambda.
+local fuse_lambda_cannot_fail(m: ZirModule, idx: ModuleIndex, val: int) -> bool {
+  b = lambda_body_of(m, idx, val);
+  b >= 0 && fuse_region_cannot_fail(idx, b)
+}
+
+/// Checks whether an `#apply` node [nid] targeting [target] is fuse-safe.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [nid]: Apply `NodeId`.
+/// - [target]: `ApplyTarget`.
+///
+/// ## Returns
+/// `true` iff callee body cannot fail.
+local apply_is_fuse_safe(
+  m: ZirModule,
+  idx: ModuleIndex,
+  nid: int,
+  target: ApplyTarget,
+) -> bool = match target {
+  #direct(fid) -> if fid >= 0 && fid < m.funcs.len {
+    fb = (m.funcs[fid] else #outOfBounds -> default_func_def()).body;
+    fuse_region_cannot_fail(idx, fb)
+  } else { false },
+  #indirect -> {
+    ins = node_ins(m, nid);
+    ins.len > 0 && fuse_lambda_cannot_fail(m, idx, get_int(ins, 0, -1))
+  },
+};
+
+/// Checks remap collision-freedom and non-failing lambdas for `Reindex`/`Group`/`Discard`/`Classes`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [nid]: Morphism `NodeId`.
+/// - [ins]: Input `ValueId`s.
+///
+/// ## Returns
+/// `true` iff `!info.may_collide` and all closure args cannot fail.
+local prim_remap_fuse_safe(m: ZirModule, idx: ModuleIndex, nid: int, ins: [int]) -> bool = match idx_remap_of(
+  idx,
+  m,
+  nid,
+) {
+  #none -> false,
+  #some(info) -> if info.may_collide { false } else {
+    loop {
+      initial i = 1;
+      initial .ok = true;
+      while i < ins.len && ok;
+      if !fuse_lambda_cannot_fail(m, idx, get_int(ins, i, -1)) {
+        ok' = false;
+      };
+      i' = i + 1;
+    }.ok
+  },
+};
+
+/// Checks whether a primitive node [nid] with [op] is fuse-safe (non-whitelisted path).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [nid]: Primitive `NodeId`.
+/// - [op]: `PrimOp`.
+///
+/// ## Returns
+/// `true` iff pure, collision-free, and total.
+local prim_is_fuse_safe(m: ZirModule, idx: ModuleIndex, nid: int, op: PrimOp) -> bool {
+  ins = node_ins(m, nid);
+  match op {
+    #reindex -> prim_remap_fuse_safe(m, idx, nid, ins),
+    #group -> prim_remap_fuse_safe(m, idx, nid, ins),
+    #discard -> prim_remap_fuse_safe(m, idx, nid, ins),
+    #classes -> prim_remap_fuse_safe(m, idx, nid, ins),
+    #seqSort -> ins.len <= 2 || fuse_lambda_cannot_fail(m, idx, get_int(ins, 2, -1)),
+    _ -> if is_pure_total_node(m, idx, nid) { true } else {
+      match op {
+        #div -> ins.len >= 2 && proved_nonzero_int(m, idx, get_int(ins, 1, -1)),
+        #mod -> ins.len >= 2 && proved_nonzero_int(m, idx, get_int(ins, 1, -1)),
+        _ -> false,
+      }
+    },
+  }
+}
+
+/// Appends every integer in [items] onto [stack].
+///
+/// ## Params
+/// - [stack]: Base array.
+/// - [items]: Elements to push.
+///
+/// ## Returns
+/// Extended array.
+local push_ints(stack: [int], items: [int]) -> [int] = loop i {
+  initial .s = stack;
+  while i < items.len;
+  s' = s.push(get_int(items, i, -1));
+}.s;
+
+/// Returns `true` iff every output of [nid] has a pure edge fact and, unless [is_special], admits no atom.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [nid]: Candidate `NodeId`.
+/// - [is_special]: `true` when [nid] is a whitelisted structural primitive.
+///
+/// ## Returns
+/// `true` when all outputs are fuse-safe.
+local node_outputs_fuse_safe(m: ZirModule, idx: ModuleIndex, nid: int, is_special: bool) -> bool {
+  outs = node_outs(m, nid);
+  loop i {
+    initial .ok = true;
+    while i < outs.len && ok;
+    ov = get_int(outs, i, -1);
+    if !has_edge_fact(m, ov) {
+      ok' = false;
+    } else {
+      ef = read_edge_fact(m, ov);
+      is_p = ef.purity is #pure;
+      // A static failure atom or an atom-admitting type would escape the fused loop.
+      if !is_p || !is_special && (!(static_failure_atom(m, idx, ov) is #none) || type_admits_atom(ef.ty)) {
+        ok' = false;
+      };
+    };
+  }.ok
+}
+
+/// Classifies node [nid] by kind once its outputs are known to be fuse-safe.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [nid]: Candidate `NodeId`.
+/// - [is_special]: `true` when [nid] is a whitelisted structural primitive.
+/// - [is_allowed_else]: `true` when [nid] is a whitelisted `ElseHandle`.
+/// - [allow_inner_theta]: Allowed inner `ThetaBody` `RegionId` (`-1` if none).
+/// - [child_stack]: Active region traversal stack.
+///
+/// ## Returns
+/// Record with `.ok` and updated `.stack`.
+local node_kind_fuse_safe(
+  m: ZirModule,
+  idx: ModuleIndex,
+  nid: int,
+  is_special: bool,
+  is_allowed_else: bool,
+  allow_inner_theta: int,
+  child_stack: [int],
+) -> { ok: bool, stack: [int] } {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind {
+    #returnNode -> {
+      .ok = true;
+      .stack = child_stack;
+    },
+    #constVal(_) -> {
+      .ok = true;
+      .stack = child_stack;
+    },
+    #loadParam(_) -> {
+      .ok = true;
+      .stack = child_stack;
+    },
+    #portCall(_, _) -> {
+      .ok = false;
+      .stack = child_stack;
+    },
+    #lambda(body, _, _) -> {
+      .ok = true;
+      .stack = child_stack.push(body);
+    },
+    #theta(body) -> if allow_inner_theta >= 0 && allow_inner_theta == body {
+      .ok = true;
+      .stack = child_stack.push(body);
+    } else {
+      .ok = false;
+      .stack = child_stack;
+    },
+    #gamma(brs) -> {
+      .ok = true;
+      .stack = push_ints(child_stack, gamma_brs(m, brs));
+    },
+    #parBool(_, _, brs) -> {
+      .ok = true;
+      .stack = push_ints(child_stack, gamma_brs(m, brs));
+    },
+    #parFork(_, _, _, brs) -> {
+      .ok = true;
+      .stack = push_ints(child_stack, gamma_brs(m, brs));
+    },
+    #dagSchedule(_, chs, _) -> {
+      .ok = true;
+      .stack = push_ints(child_stack, gamma_brs(m, chs));
+    },
+    #elseHandle(_, _, _) -> if is_allowed_else {
+      .ok = true;
+      .stack = collect_child_regions(m, nid, child_stack);
+    } else {
+      .ok = false;
+      .stack = child_stack;
+    },
+    #apply(tgt) -> {
+      .ok = apply_is_fuse_safe(m, idx, nid, tgt);
+      .stack = child_stack;
+    },
+    #prim(op) -> {
+      .ok = is_special || prim_is_fuse_safe(m, idx, nid, op);
+      .stack = child_stack;
+    },
+  }
+}
+
+/// Rejection record for [node_is_fuse_safe]: `.ok = false` with [stack] unchanged.
+///
+/// ## Params
+/// - [stack]: Active region traversal stack.
+///
+/// ## Returns
+/// Record with `.ok = false` and `.stack = stack`.
+local fuse_reject(stack: [int]) -> { ok: bool, stack: [int] } {
+  .ok = false;
+  .stack = stack;
+}
+
+/// Evaluates whether node [nid] is fuse-safe and returns any child regions to inspect next.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [nid]: Candidate `NodeId`.
+/// - [allowed_special_prims]: Whitelisted structural primitive `NodeId`s.
+/// - [allowed_else_handles]: Whitelisted `ElseHandle` `NodeId`s.
+/// - [allow_inner_theta]: Allowed inner `ThetaBody` `RegionId` (`-1` if none).
+/// - [child_stack]: Active region traversal stack.
+///
+/// ## Returns
+/// Record with `.ok` and updated `.stack`.
+local node_is_fuse_safe(
+  m: ZirModule,
+  idx: ModuleIndex,
+  nid: int,
+  allowed_special_prims: [int],
+  allowed_else_handles: [int],
+  allow_inner_theta: int,
+  child_stack: [int],
+) -> { ok: bool, stack: [int] } {
+  is_special = contains_int(allowed_special_prims, nid);
+  if nid < 0 || nid >= m.nodes.len || !node_outputs_fuse_safe(m, idx, nid, is_special) {
+    fuse_reject(child_stack)
+  } else {
+    is_allowed_else = contains_int(allowed_else_handles, nid);
+    node_kind_fuse_safe(m, idx, nid, is_special, is_allowed_else, allow_inner_theta, child_stack)
+  }
+}
+
+/// Marks [start_rid] and all ancestors up to [root] in [dirty] map.
+///
+/// ## Params
+/// - [idx]: Structural `ModuleIndex` carrying `region_parent`.
+/// - [root]: Root boundary `RegionId`.
+/// - [start_rid]: Starting descendant `RegionId`.
+/// - [dirty]: Active dirty-region set map.
+///
+/// ## Returns
+/// Updated dirty-region map.
+local mark_ancestors_dirty(idx: ModuleIndex, root: int, start_rid: int, dirty: Map(int, bool)) -> Map(
+  int,
+  bool,
+) = loop {
+  initial rid = start_rid;
+  initial .dm = dirty;
+  initial done = false;
+  while !done && rid >= 0;
+  if dm.contains(rid) {
+    done' = true;
+  } else {
+    dm' = dm.set(rid, true);
+    if rid == root {
+      done' = true;
+    } else {
+      rid' = get_int(idx.region_parent, rid, -1);
+    };
+  };
+}.dm;
+
+/// Returns `true` iff [root] (and all nested regions) is pure, port-free, and failure-safe for Weld fusion,
+/// using $O(1)$ memoized lookups on non-dirty subtrees.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [root]: Root `RegionId`.
+/// - [allowed_special_prims]: Whitelisted primitive `NodeId`s.
+/// - [allowed_else_handles]: Whitelisted `ElseHandle` `NodeId`s.
+/// - [allow_inner_theta]: Whitelisted inner `ThetaBody` `RegionId`, or `-1` for none.
+///
+/// ## Returns
+/// `true` iff [root] is fuse-safe.
+region_is_fuse_safe(
+  m: ZirModule,
+  idx: ModuleIndex,
+  root: int,
+  allowed_special_prims: [int],
+  allowed_else_handles: [int],
+  allow_inner_theta: int,
+) -> bool = if allowed_special_prims.len == 0 && allowed_else_handles.len == 0 && allow_inner_theta < 0 {
+  get_bool(idx.purity.region_plain_fuse_safe, root, false)
+} else {
+  d1 = loop i {
+    initial .dm: Map(int, bool) = Map();
+    while i < allowed_special_prims.len;
+    nid = get_int(allowed_special_prims, i, -1);
+    if nid >= 0 && nid < m.nodes.len {
+      r = (m.nodes[nid] else #outOfBounds -> default_node()).region;
+      dm' = mark_ancestors_dirty(idx, root, r, dm);
+    };
+  }.dm;
+  d2 = loop i {
+    initial .dm = d1;
+    while i < allowed_else_handles.len;
+    nid = get_int(allowed_else_handles, i, -1);
+    if nid >= 0 && nid < m.nodes.len {
+      r = (m.nodes[nid] else #outOfBounds -> default_node()).region;
+      dm' = mark_ancestors_dirty(idx, root, r, dm);
+    };
+  }.dm;
+  dirty = if allow_inner_theta >= 0 { mark_ancestors_dirty(idx, root, allow_inner_theta, d2) } else { d2 };
+  empty_is: [int] = [];
+  loop {
+    initial stack: [int] = [root];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, rid) = stack.pop() else #empty -> (empty_is, -1);
+    if !dirty.contains(rid) {
+      if !get_bool(idx.purity.region_plain_fuse_safe, rid, false) {
+        ok' = false;
+      };
+      stack' = rest;
+    } else if rid < 0 || rid >= m.regions.len {
+      ok' = false;
+      stack' = rest;
+    } else {
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      step = loop ni {
+        initial .st = rest;
+        initial .good = true;
+        while ni < reg.nodes.len && good;
+        nid = get_int(reg.nodes, ni, -1);
+        chk = node_is_fuse_safe(
+          m,
+          idx,
+          nid,
+          allowed_special_prims,
+          allowed_else_handles,
+          allow_inner_theta,
+          st,
+        );
+        good' = chk.ok;
+        st' = chk.stack;
+      };
+      ok' = step.good;
+      stack' = step.st;
+    };
+  }.ok
+};
+
+/// Returns `true` iff [nid] itself (without recursing into children) is a `PortCall` or has any non-`#pure`
+/// output edge (`is_node_directly_impure`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `true` if directly impure or out of bounds.
+is_node_directly_impure(m: ZirModule, nid: int) -> bool = if nid < 0 || nid >= m.nodes.len { true } else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  is_port = match nd.kind { #portCall(_, _) -> true, _ -> false };
+  if is_port { true } else {
+    outs = node_outs(m, nid);
+    loop i {
+      initial .imp = false;
+      while i < outs.len && !imp;
+      ov = get_int(outs, i, -1);
+      if has_edge_fact(m, ov) && !(read_edge_fact(m, ov).purity is #pure) {
+        imp' = true;
+      };
+    }.imp
+  }
+};

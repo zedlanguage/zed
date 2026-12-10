@@ -1,0 +1,365 @@
+//! Vertical producer-consumer Weld builder fusion and deforestation across all 5 `BuilderKind`s.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/emit_vertical.rs 1-to-1 on top of `opt.fuse.emit_vertical_chain` and
+//! `opt.fuse.emit_vertical_high`. Runs one $O(V + E)$ vertical sweep targeting a single `BuilderKind`,
+//! dispatching counted `Theta` consumers directly and High-ZIR consumers via `try_fuse_high_consumer`.
+//!
+//! ## Invariants
+//! - Consumers are visited in reverse region order (`loops.rev()`, then `high_nodes.rev()`) so maximal
+//!   end-to-end producer chains collapse before inner sub-chains.
+//! - Each fused producer/consumer node is marked both dead in `RewriteBatch` and claimed in the per-sweep
+//!   bitset so no node participates in two overlapping fusions in one sweep.
+//! - `fusion_budget` is checked right before committing a compatible consumer so zero-budget sweeps set
+//!   `budget_hit` ONLY when a real vertical fusion opportunity exists.
+
+import ds.id.{fill_bools};
+
+import opt.fuse.analyze_types.{
+  CountedLoop,
+  ModuleFuseView,
+  empty_counted_loop,
+  empty_high_node,
+  high_op_consumer_builder_kind,
+  loop_role_builder_kind,
+  loop_role_fold_plans,
+  loop_role_is_order_independent,
+  loop_role_preserves_unique_reuse,
+};
+
+import opt.fuse.emit_common.{close_guarded_theta, open_guarded_theta};
+
+import opt.fuse.emit_source.{emit_source_elem, emit_source_setup, source_kind_of};
+
+import opt.fuse.emit_stages.{emit_pipeline_body};
+
+import opt.fuse.emit_vertical_chain.{
+  ProducerChain,
+  collect_producer_chain,
+  is_claimed,
+  loop_len_and_guard_exclusive,
+  mark_claimed,
+};
+
+import opt.fuse.emit_vertical_high.{FuseTryOut, empty_pending_fusion, try_fuse_high_consumer};
+
+import opt.fuse.guards.{fusion_budget};
+
+import opt.fuse.types.{FuseConfig, PendingFusion};
+
+import opt.laws.clone.{node_span};
+
+import opt.laws.index.{ModuleIndex};
+
+import opt.laws.index_batch.{RewriteBatch, batch_is_dead, batch_mark_dead, batch_resolve, batch_substitute};
+
+import verify.cert.{BuilderKind};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+/// Output returned by [run_vertical_fusion_sweep].
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch` (including decremented budget and `budget_hit`).
+/// - [pending]: All `PendingFusion` records emitted during this sweep.
+struct VerticalSweepOut { module: ZirModule, batch: RewriteBatch, pending: [PendingFusion] }
+
+/// Returns `true` iff [consumer] can soundly consume elements produced by [chain].
+///
+/// Enforces index preservation, empty-input guarding, order-independence for reordered keys, and root source
+/// classification (`Map` roots forbid `uses_idx_in_body`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [consumer]: Candidate consumer `CountedLoop`.
+/// - [chain]: Upstream `ProducerChain`.
+/// - [config]: Active `FuseConfig`.
+///
+/// ## Returns
+/// `true` when vertically fusing [consumer] with [chain] is semantically sound.
+local consumer_compatible_with_chain(
+  m: ZirModule,
+  batch: RewriteBatch,
+  consumer: CountedLoop,
+  chain: ProducerChain,
+  config: FuseConfig,
+) -> bool = if !chain.index_preserving && consumer.uses_idx_in_body { false } else if !consumer.is_guarded
+  && chain.may_shrink_to_empty { false } else if !chain.order_preserving
+  && !loop_role_is_order_independent(consumer.role, consumer.acc_params.len, config) { false } else {
+  rk = source_kind_of(m, batch_resolve(batch, chain.root_src));
+  rk.ok && !(rk.kind == #srcMap && consumer.uses_idx_in_body)
+};
+
+/// Adjusts the first accumulator `EdgeFact` alias class for Perceus unique-reuse safety.
+///
+/// ## Params
+/// - [consumer]: Target consumer `CountedLoop`.
+///
+/// ## Returns
+/// Adjusted accumulator `EdgeFact` slice.
+local adjust_consumer_acc_facts(consumer: CountedLoop) -> [EdgeFact] {
+  preserves = loop_role_preserves_unique_reuse(consumer.role);
+  is_merger = match consumer.role { #roleMerger(_) -> true, _ -> false };
+  loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < consumer.acc_facts.len;
+    f = consumer.acc_facts[i] else #outOfBounds -> edge_fact_unknown();
+    f1 = if i == 0 {
+      if preserves { f with { alias = #unique } } else if f.alias is #unique && !is_merger {
+        f with { alias = #shared }
+      } else { f }
+    } else { f };
+    fs' = fs.push(f1);
+  }.fs
+}
+
+/// Records substitutions, tombstones, claimed marks, and builds `PendingFusion` for a fused `Theta`.
+///
+/// ## Params
+/// - [m]: Updated `ZirModule`.
+/// - [consumer]: Fused consumer `CountedLoop`.
+/// - [chain]: Deforested `ProducerChain`.
+/// - [theta_nid]: Newly emitted `Theta` `NodeId`.
+/// - [fused_outs]: Emitted outer `Gamma` output `ValueId`s.
+/// - [claimed]: Per-node claimed bitset.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Populated `FuseTryOut` with `ok = true`.
+local finalize_theta_fusion(
+  m: ZirModule,
+  consumer: CountedLoop,
+  chain: ProducerChain,
+  theta_nid: int,
+  fused_outs: [int],
+  claimed: [bool],
+  batch: RewriteBatch,
+) -> FuseTryOut {
+  b1 = loop i {
+    initial .b = batch;
+    while i < consumer.out_vals.len && i < fused_outs.len;
+    b' = batch_substitute(b, get_int(consumer.out_vals, i, -1), get_int(fused_outs, i, -1));
+  }.b;
+  b2 = batch_mark_dead(b1, consumer.outer_node);
+  cl1 = mark_claimed(claimed, consumer.outer_node);
+  fin = loop i {
+    initial .b = b2;
+    initial .c = cl1;
+    initial .pids: [int] = [];
+    while i < chain.producer_nodes.len;
+    pn = get_int(chain.producer_nodes, i, -1);
+    b' = batch_mark_dead(b, pn);
+    c' = mark_claimed(c, pn);
+    pids' = pids.push(pn);
+  };
+  pf = PendingFusion(
+    builder: loop_role_builder_kind(consumer.role),
+    direction: #vertical,
+    producers: fin.pids,
+    consumers: [consumer.outer_node],
+    pre_compact_theta: theta_nid,
+    deforested_intermediates: fin.pids,
+    has_layout_bijection: chain.layout.has_bijection,
+    is_affine_layout: chain.layout.is_affine,
+    linear_stride_eligible: chain.layout.linear_stride_eligible,
+    preserves_unique_reuse: loop_role_preserves_unique_reuse(consumer.role),
+    fold_plans: loop_role_fold_plans(consumer.role),
+  );
+  FuseTryOut(ok: true, module: m, batch: fin.b, claimed: fin.c, pending: pf)
+}
+
+/// Attempts to vertically fuse counted `Theta` [consumer] with its upstream producer chain.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [consumer]: Target consumer `CountedLoop`.
+/// - [config]: Active `FuseConfig`.
+/// - [claimed]: Per-node claimed bitset.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// `FuseTryOut` with `ok = true` and a `PendingFusion` on success.
+local try_fuse_theta_consumer(
+  m: ZirModule,
+  idx: ModuleIndex,
+  view: ModuleFuseView,
+  consumer: CountedLoop,
+  config: FuseConfig,
+  claimed: [bool],
+  batch: RewriteBatch,
+) -> FuseTryOut {
+  miss = FuseTryOut(ok: false, module: m, batch:, claimed:, pending: empty_pending_fusion());
+  if !loop_len_and_guard_exclusive(idx, consumer) { miss } else {
+    ch = collect_producer_chain(
+      m,
+      idx,
+      view,
+      consumer.region,
+      consumer.src,
+      consumer.src_internal_uses,
+      claimed,
+      batch,
+    );
+    if !ch.ok || !consumer_compatible_with_chain(m, batch, consumer, ch.chain, config) { miss } else {
+      (b_bud, has_bud) = fusion_budget(batch);
+      if !has_bud {
+        FuseTryOut(ok: false, module: m, batch: b_bud, claimed:, pending: empty_pending_fusion())
+      } else {
+        anchor = consumer.outer_node;
+        span = node_span(m, anchor);
+        setup = emit_source_setup(m, b_bud, consumer.region, anchor, ch.chain.root_src, span);
+        if !setup.ok {
+          FuseTryOut(
+            ok: false,
+            module: setup.module,
+            batch: setup.batch,
+            claimed:,
+            pending: empty_pending_fusion(),
+          )
+        } else {
+          acc_facts = adjust_consumer_acc_facts(consumer);
+          hdr = open_guarded_theta(
+            setup.module,
+            setup.batch,
+            consumer.region,
+            anchor,
+            setup.iter,
+            consumer.acc_inits,
+            acc_facts,
+            span,
+          );
+          el = emit_source_elem(hdr.module, hdr.batch, hdr.theta_body, setup.iter, hdr.idx_param, span);
+          body = emit_pipeline_body(
+            el.module,
+            el.batch,
+            idx,
+            hdr.theta_body,
+            hdr.idx_param,
+            el.key_val,
+            el.elem_val,
+            hdr.acc_params,
+            acc_facts,
+            ch.chain.stages,
+            #termThetaLoop(consumer),
+            span,
+          );
+          closed = close_guarded_theta(body.module, body.batch, hdr, body.next_accs, span);
+          finalize_theta_fusion(
+            closed.module,
+            consumer,
+            ch.chain,
+            closed.theta_nid,
+            closed.gamma_outs,
+            claimed,
+            closed.batch,
+          )
+        }
+      }
+    }
+  }
+}
+
+/// Sweeps counted `Theta` consumers in reverse order for [target_builder].
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [target_builder]: Builder kind targeted in this sweep.
+/// - [config]: Active `FuseConfig`.
+/// - [claimed]: Per-node claimed bitset.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Record with updated `.module`, `.batch`, `.claimed`, and `.pending`.
+local sweep_theta_consumers(
+  m: ZirModule,
+  idx: ModuleIndex,
+  view: ModuleFuseView,
+  target_builder: BuilderKind,
+  config: FuseConfig,
+  claimed: [bool],
+  batch: RewriteBatch,
+) -> { module: ZirModule, batch: RewriteBatch, claimed: [bool], pending: [PendingFusion] } {
+  res = loop i {
+    initial .cm = m;
+    initial .cb = batch;
+    initial .cl = claimed;
+    initial .out: [PendingFusion] = [];
+    while i < view.loops.len;
+    cl_item = view.loops[view.loops.len - 1 - i] else #outOfBounds -> empty_counted_loop();
+    eligible = loop_role_builder_kind(cl_item.role) == target_builder
+      && !batch_is_dead(cb, cl_item.outer_node)
+      && !is_claimed(cl, cl_item.outer_node);
+    if eligible {
+      tr = try_fuse_theta_consumer(cm, idx, view, cl_item, config, cl, cb);
+      if tr.ok {
+        rem = if tr.batch.remaining_budget > 0 then tr.batch.remaining_budget - 1 else 0;
+        cm' = tr.module;
+        cb' = tr.batch with { remaining_budget = rem };
+        cl' = tr.claimed;
+        out' = out.push(tr.pending);
+      } else {
+        cb' = tr.batch;
+      };
+    };
+  };
+  .module = res.cm;
+  .batch = res.cb;
+  .claimed = res.cl;
+  .pending = res.out;
+}
+
+/// Runs one $O(V + E)$ vertical fusion sweep targeting [target_builder].
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [target_builder]: Target `BuilderKind` for this sweep.
+/// - [config]: Active `FuseConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// [VerticalSweepOut] with updated module/batch and emitted `PendingFusion`s.
+run_vertical_fusion_sweep(
+  m: ZirModule,
+  idx: ModuleIndex,
+  view: ModuleFuseView,
+  target_builder: BuilderKind,
+  config: FuseConfig,
+  batch: RewriteBatch,
+) -> VerticalSweepOut {
+  s1 = sweep_theta_consumers(m, idx, view, target_builder, config, fill_bools(m.nodes.len, false), batch);
+  s2 = loop i {
+    initial .cm = s1.module;
+    initial .cb = s1.batch;
+    initial .cl = s1.claimed;
+    initial .out = s1.pending;
+    while i < view.high_nodes.len;
+    hn = view.high_nodes[view.high_nodes.len - 1 - i] else #outOfBounds -> empty_high_node();
+    eligible = high_op_consumer_builder_kind(hn.op) == target_builder
+      && !batch_is_dead(cb, hn.node)
+      && !is_claimed(cl, hn.node);
+    if eligible {
+      tr = try_fuse_high_consumer(cm, idx, view, hn, cl, cb);
+      if tr.ok {
+        rem = if tr.batch.remaining_budget > 0 then tr.batch.remaining_budget - 1 else 0;
+        cm' = tr.module;
+        cb' = tr.batch with { remaining_budget = rem };
+        cl' = tr.claimed;
+        out' = out.push(tr.pending);
+      } else {
+        cb' = tr.batch;
+      };
+    };
+  };
+  VerticalSweepOut(module: s2.cm, batch: s2.cb, pending: s2.out)
+}

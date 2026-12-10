@@ -1,0 +1,191 @@
+//! Package pinning workflow (`zedc pin` / `--check` / `--repin`) updating `zed.pins` and inline `@hash`.
+//!
+//! Mirrors: crates/zed-driver/src/pin_workflow.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import diag.model.{DiagDoc};
+
+import driver.pin_ops.{PinReport, UnitPinMeta, splice_inline_hash_pins};
+
+import driver.s2_core.types.{DriverError};
+
+import hash.digest.{Digest};
+
+import resolve.pins.{pin_file_format_canonical, pin_file_upsert_many};
+
+import resolve.pins_model.{PinEntry, PinFile, PinKind, PinMismatch};
+
+import zir.arr.{get_str};
+
+/// Result of planning a pure workspace pin update (`pin_workspace_plan`).
+///
+/// ## Fields
+/// - [report]: Computed [PinReport].
+/// - [rewritten_units]: Map `unit_dotted -> rewritten_source` for changed inline `@hash` files.
+/// - [canonical_pins_text]: Canonical `zed.pins` text to write if `report.pins_file_changed`.
+struct PinWorkflowPlan {
+  report: PinReport,
+  rewritten_units: Map(Utf8String, Utf8String),
+  canonical_pins_text: Utf8String,
+}
+
+/// Checks whether any non-pin error diagnostic blocks `zedc pin` (`check_blocking_workspace_errors`).
+///
+/// ## Params
+/// - [diags]: Workspace diagnostic list.
+///
+/// ## Returns
+/// `#ok` when zero blocking errors exist, or `#err(#errCompileFailed(count, summary))`.
+check_blocking_pin_errors(diags: [DiagDoc]) -> #ok | #err(DriverError) {
+  blocking = loop i {
+    initial .cnt = 0;
+    initial .msg = "";
+    while i < diags.len;
+    (nc, nm) = match diags[i] {
+      #outOfBounds -> (cnt, msg),
+      d -> {
+        is_err = match d.severity { #error -> true, _ -> false };
+        c = d.code.raw;
+        is_pin = c == "E_PIN_MISMATCH" || c == "E_PIN_BYTES_MISMATCH" || c == "E_PIN_MISSING";
+        if is_err && !is_pin {
+          line = c ++ ": " ++ d.headline;
+          (cnt + 1, if cnt == 0 then line else msg ++ "\n" ++ line)
+        } else { (cnt, msg) }
+      },
+    };
+    cnt' = nc;
+    msg' = nm;
+  };
+  if blocking.cnt == 0 then #ok else #err(#errCompileFailed(blocking.cnt, blocking.msg))
+}
+
+/// Refreshes [pin_file] entries against active [units], optional [active_prelude], and [dep_byte_hashes].
+///
+/// Mirrors `crates/zed-driver/src/pin_workflow.rs::refresh_pin_entries` 1-to-1, pruning stale unit/prelude/
+/// dependency entries while preserving `#pinFile` and `#pinUnknown` entries verbatim.
+///
+/// ## Params
+/// - [pin_file]: Existing parsed [PinFile].
+/// - [units]: Active loaded unit pin metadata.
+/// - [active_prelude]: Optional active prelude dotted path.
+/// - [dep_byte_hashes]: Computed dependency byte-tree digests.
+///
+/// ## Returns
+/// Updated canonical [PinFile].
+refresh_pin_entries(
+  pin_file: PinFile,
+  units: [UnitPinMeta],
+  active_prelude: Utf8String | #none,
+  dep_byte_hashes: Map(Utf8String, Digest),
+) -> PinFile {
+  u_st = loop i {
+    initial .active: Set(Utf8String) = Set();
+    initial .updates: [(PinKind, Utf8String, Digest)] = [];
+    while i < units.len;
+    (na, nu) = match units[i] {
+      #outOfBounds -> (active, updates),
+      u -> if u.is_prelude { (active, updates.push((#pinPrelude, u.dotted, u.export_address))) } else {
+        (active.insert(u.dotted), updates.push((#pinUnit, u.dotted, u.export_address)))
+      },
+    };
+    active' = na;
+    updates' = nu;
+  };
+  dks = dep_byte_hashes.keys();
+  all_updates = loop i {
+    initial .ups = u_st.updates;
+    while i < dks.len;
+    dk = get_str(dks, i, "");
+    ups' = match dep_byte_hashes.get(dk) { #notFound -> ups, d -> ups.push((#pinBytes, dk, d)) };
+  }.ups;
+  prel_name = match active_prelude { #none -> "", s -> s };
+  has_prel = match active_prelude { #none -> false, _ -> true };
+  kept = loop i {
+    initial .out: [PinEntry] = [];
+    while i < pin_file.entries.len;
+    out' = match pin_file.entries[i] {
+      #outOfBounds -> out,
+      e -> {
+        keep = match e.kind {
+          #pinPrelude -> has_prel && e.key == prel_name,
+          #pinUnit -> u_st.active.contains(e.key),
+          #pinBytes -> dep_byte_hashes.contains(e.key),
+          #pinFile -> true,
+          #pinUnknown(_) -> true,
+        };
+        if keep then out.push(e) else out
+      },
+    };
+  }.out;
+  pin_file_upsert_many(PinFile(entries: kept), all_updates)
+}
+
+/// Executes the pure workspace pinning workflow (`--check`, default, or `--repin`).
+///
+/// ## Params
+/// - [pins_path]: Lockfile path string (`"<root>/zed.pins"`).
+/// - [existing_pins]: Existing parsed [PinFile].
+/// - [old_pins_text]: Existing raw `zed.pins` text, or `#none` when absent.
+/// - [units]: Active loaded unit pin metadata.
+/// - [active_prelude]: Optional active prelude dotted name.
+/// - [dep_byte_hashes]: Dependency byte-tree digests.
+/// - [existing_mismatches]: Pre-check mismatches discovered during loading.
+/// - [check_only]: `--check` mode (no writes).
+/// - [repin]: `--repin` mode (accept new digests).
+///
+/// ## Returns
+/// [PinWorkflowPlan] detailing rewritten inline files and canonical `zed.pins` output.
+plan_pin_workspace(
+  pins_path: Utf8String,
+  existing_pins: PinFile,
+  old_pins_text: Utf8String | #none,
+  units: [UnitPinMeta],
+  active_prelude: Utf8String | #none,
+  dep_byte_hashes: Map(Utf8String, Digest),
+  existing_mismatches: [PinMismatch],
+  check_only: bool,
+  repin: bool,
+) -> PinWorkflowPlan {
+  if check_only || !repin && existing_mismatches.len > 0 {
+    rep = PinReport(
+      pins_path:,
+      entries: existing_pins.entries,
+      updated_files: [],
+      pins_file_changed: false,
+      mismatches: existing_mismatches,
+    );
+    PinWorkflowPlan(report: rep, rewritten_units: Map(), canonical_pins_text: "")
+  } else {
+    target_hashes = loop i {
+      initial .m: Map(Utf8String, Digest) = Map();
+      while i < units.len;
+      m' = match units[i] { #outOfBounds -> m, u -> m.set(u.dotted, u.export_address) };
+    }.m;
+    rw = loop i {
+      initial .upd: [Utf8String] = [];
+      initial .files: Map(Utf8String, Utf8String) = Map();
+      while i < units.len;
+      (nu, nf) = match units[i] {
+        #outOfBounds -> (upd, files),
+        u -> {
+          (next_src, cnt) = splice_inline_hash_pins(u.source, u.imports, target_hashes, repin);
+          if cnt > 0 && next_src != u.source { (upd.push(u.dotted), files.set(u.dotted, next_src)) } else {
+            (upd, files)
+          }
+        },
+      };
+      upd' = nu;
+      files' = nf;
+    };
+    next_pf = refresh_pin_entries(existing_pins, units, active_prelude, dep_byte_hashes);
+    canon = pin_file_format_canonical(next_pf);
+    changed = match old_pins_text { #none -> true, prev -> prev != canon };
+    rep = PinReport(
+      pins_path:,
+      entries: next_pf.entries,
+      updated_files: rw.upd,
+      pins_file_changed: changed,
+      mismatches: [],
+    );
+    PinWorkflowPlan(report: rep, rewritten_units: rw.files, canonical_pins_text: canon)
+  }
+}

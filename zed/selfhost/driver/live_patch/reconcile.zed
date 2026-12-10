@@ -1,0 +1,347 @@
+//! Provenance-coned, leak-free live value, record, closure, and retained-handle store (`ReconcileState`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/reconcile.rs (`design/05-08 §3`).
+
+import driver.live_patch.code_table.{LiveCodeTable, code_table_resolve_callable};
+
+import driver.live_patch.digest.{compute_word_digest};
+
+import driver.live_patch.migrate.{LiveRecordValue, MigrateOutcome, SchemaMigratePlan, apply_record_migration};
+
+import driver.live_patch.types.{
+  FnSlotId,
+  HandleId,
+  LiveHeapState,
+  LivePatchError,
+  LivePatchReport,
+  LiveWord,
+  ValId,
+  live_heap_release,
+  live_heap_retain,
+};
+
+import hash.digest.{Digest, digest_eq};
+
+import resolve.deps.sort.{sort_dedup_ints};
+
+import zir.arr.{get_int};
+
+/// Provenance-coned classification assigned to each live runtime value.
+type ValuePartition = #vpClean | #vpVerify | #vpMigrate | #vpStaleOrphan;
+
+/// Cached memo / reactive value cell backed by a Perceus-tracked [LiveWord].
+struct MemoCell {
+  val_id: ValId,
+  producer: FnSlotId,
+  producer_alpha: Digest,
+  args_digest: Digest,
+  value: LiveWord,
+  val_digest: Digest,
+  dependents: [ValId],
+  partition: ValuePartition,
+}
+
+/// Live closure referencing a logical [FnSlotId] and owned capture words.
+struct LiveClosure {
+  id: int,
+  fn_slot: FnSlotId,
+  sig_hash: Digest,
+  capture_layout_hash: Digest,
+  env_words: [LiveWord],
+  active: bool,
+}
+
+/// Tracked external linear handle (`RetainedHandle`, `design/05-08 §3.2(3)`).
+struct RetainedHandleEntry {
+  handle_id: HandleId,
+  owner_slot: FnSlotId,
+  descriptor_digest: Digest,
+  diffable: bool,
+  active: bool,
+}
+
+/// Indexed provenance-coned value, record, closure, and handle store.
+struct LiveValueStore {
+  cells: Map(int, MemoCell),
+  by_producer: Map(int, [ValId]),
+  records: Map(int, LiveRecordValue),
+  closures: Map(int, LiveClosure),
+  closures_by_slot: Map(int, [int]),
+  handles: Map(int, RetainedHandleEntry),
+  handles_by_slot: Map(int, [HandleId]),
+  next_val_id: int,
+  next_closure_id: int,
+}
+
+/// Creates an empty [LiveValueStore].
+live_value_store_new() -> LiveValueStore = LiveValueStore(
+  cells: Map(),
+  by_producer: Map(),
+  records: Map(),
+  closures: Map(),
+  closures_by_slot: Map(),
+  handles: Map(),
+  handles_by_slot: Map(),
+  next_val_id: 0,
+  next_closure_id: 0,
+);
+
+/// Counts active retained handles in [store].
+value_store_active_handles(store: LiveValueStore) -> int {
+  hks = store.handles.keys();
+  loop i {
+    initial .cnt = 0;
+    while i < hks.len;
+    hid = get_int(hks, i, -1);
+    cnt' = match store.handles.get(hid) { #notFound -> cnt, h -> if h.active then cnt + 1 else cnt };
+  }.cnt
+}
+
+/// Inserts a cached memo cell produced by [producer], retaining [value] in [heap].
+value_store_insert_cell(
+  store: LiveValueStore,
+  heap: LiveHeapState,
+  producer: FnSlotId,
+  producer_alpha: Digest,
+  args_digest: Digest,
+  value: LiveWord,
+) -> (LiveValueStore, LiveHeapState, ValId) {
+  val_id = store.next_val_id;
+  val_digest = compute_word_digest(value);
+  cell = MemoCell(
+    val_id:,
+    producer:,
+    producer_alpha:,
+    args_digest:,
+    value:,
+    val_digest:,
+    dependents: [],
+    partition: #vpClean,
+  );
+  prev_ids: [ValId] = store.by_producer.get(producer) else #notFound -> [];
+  next_store = store with {
+    cells = store.cells.set(val_id, cell),
+    by_producer = store.by_producer.set(producer, prev_ids.push(val_id)),
+    next_val_id = val_id + 1,
+  };
+  (next_store, live_heap_retain(heap, value), val_id)
+}
+
+/// Links [dependent] as a downstream consumer of [upstream].
+value_store_add_cell_dep(
+  store: LiveValueStore,
+  upstream: ValId,
+  dependent: ValId,
+) -> LiveValueStore = match store.cells.get(upstream) {
+  #notFound -> store,
+  c -> store with { cells = store.cells.set(upstream, c with { dependents = c.dependents.push(dependent) }) },
+};
+
+/// Registers a live structural [record] value in [store].
+value_store_insert_record(store: LiveValueStore, record: LiveRecordValue) -> (LiveValueStore, ValId) {
+  id = store.next_val_id;
+  (store with { records = store.records.set(id, record), next_val_id = id + 1 }, id)
+}
+
+/// Registers a live closure owning [env_words] in [store] and retains its captures in [heap].
+value_store_insert_closure(
+  store: LiveValueStore,
+  heap: LiveHeapState,
+  fn_slot: FnSlotId,
+  sig_hash: Digest,
+  capture_layout_hash: Digest,
+  env_words: [LiveWord],
+) -> (LiveValueStore, LiveHeapState, int) {
+  cid = store.next_closure_id;
+  h1 = loop i {
+    initial .h = heap;
+    while i < env_words.len;
+    h' = match env_words[i] { #outOfBounds -> h, w -> live_heap_retain(h, w) };
+  }.h;
+  prev_ids: [int] = store.closures_by_slot.get(fn_slot) else #notFound -> [];
+  cl = LiveClosure(id: cid, fn_slot:, sig_hash:, capture_layout_hash:, env_words:, active: true);
+  next_store = store with {
+    closures = store.closures.set(cid, cl),
+    closures_by_slot = store.closures_by_slot.set(fn_slot, prev_ids.push(cid)),
+    next_closure_id = cid + 1,
+  };
+  (next_store, h1, cid)
+}
+
+/// Registers an active external [RetainedHandleEntry] in [store].
+value_store_insert_handle(store: LiveValueStore, entry: RetainedHandleEntry) -> LiveValueStore {
+  existed = store.handles.contains(entry.handle_id);
+  next_by_slot = if existed { store.handles_by_slot } else {
+    prev: [HandleId] = store.handles_by_slot.get(entry.owner_slot) else #notFound -> [];
+    store.handles_by_slot.set(entry.owner_slot, prev.push(entry.handle_id))
+  };
+  store with { handles = store.handles.set(entry.handle_id, entry), handles_by_slot = next_by_slot }
+}
+
+/// Appends unseen downstream dependent cell IDs onto the reconciliation BFS queue.
+local enqueue_cell_deps(queue: [ValId], seen: Set(int), deps: [ValId]) = loop i {
+  initial .q = queue;
+  initial .seen = seen;
+  while i < deps.len;
+  dep = get_int(deps, i, -1);
+  if !seen.contains(dep) {
+    seen' = seen.insert(dep);
+    q' = q.push(dep);
+  };
+};
+
+/// Reconciles a single dirty memo cell [cell], updating [store], [heap], [report], and BFS queue.
+local reconcile_one_cell(
+  store: LiveValueStore,
+  heap: LiveHeapState,
+  code: LiveCodeTable,
+  cell: MemoCell,
+  removed_slots: Set(int),
+  reeval_words: Map(int, LiveWord),
+  report: LivePatchReport,
+  queue: [ValId],
+  queued: Set(int),
+) -> (LiveValueStore, LiveHeapState, LivePatchReport, [ValId], Set(int), LivePatchError | #none) {
+  vid = cell.val_id;
+  alive_alpha = if removed_slots.contains(cell.producer) { #none } else {
+    match code_table_resolve_callable(code, cell.producer) {
+      #err(_) -> #none,
+      #ok(sr) -> #some(sr.alpha_hash),
+    }
+  };
+  match alive_alpha {
+    #none -> match live_heap_release(heap, cell.value) {
+      #err(e) -> (store, heap, report, queue, queued, e),
+      #ok(h2) -> {
+        enq = enqueue_cell_deps(queue, queued, cell.dependents);
+        r2 = report with { values_dropped_perceus = report.values_dropped_perceus + 1 };
+        (store with { cells = store.cells.remove(vid) }, h2, r2, enq.q, enq.seen, #none)
+      },
+    },
+    #some(next_alpha) -> {
+      new_w = reeval_words.get(vid) else #notFound -> cell.value;
+      new_dig = compute_word_digest(new_w);
+      if digest_eq(new_dig, cell.val_digest) {
+        next_cell = cell with { partition = #vpClean, producer_alpha = next_alpha };
+        r2 = report with { values_early_cutoff = report.values_early_cutoff + 1 };
+        (store with { cells = store.cells.set(vid, next_cell) }, heap, r2, queue, queued, #none)
+      } else {
+        h_ret = live_heap_retain(heap, new_w);
+        match live_heap_release(h_ret, cell.value) {
+          #err(e) -> (store, heap, report, queue, queued, e),
+          #ok(h2) -> {
+            next_cell = cell with {
+              value = new_w,
+              val_digest = new_dig,
+              partition = #vpVerify,
+              producer_alpha = next_alpha,
+            };
+            enq = enqueue_cell_deps(queue, queued, cell.dependents);
+            r2 = report with {
+              values_migrated = report.values_migrated + 1,
+              values_dropped_perceus = report.values_dropped_perceus + 1,
+            };
+            s2 = store with { cells = store.cells.set(vid, next_cell) };
+            (s2, h2, r2, enq.q, enq.seen, #none)
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Seeds the dirty-cone BFS queue from all cells produced by [all_slots].
+local seed_dirty_cells(store: LiveValueStore, all_slots: [int]) = loop i {
+  initial .q: [ValId] = [];
+  initial .seen: Set(int) = Set();
+  while i < all_slots.len;
+  ids: [ValId] = store.by_producer.get(get_int(all_slots, i, -1)) else #notFound -> [];
+  enq = enqueue_cell_deps(q, seen, ids);
+  q' = enq.q;
+  seen' = enq.seen;
+};
+
+/// Reconciles cached memo cells in `O(|dirty_cone|)` without scanning clean cells.
+value_store_reconcile_cells(
+  store: LiveValueStore,
+  heap: LiveHeapState,
+  code: LiveCodeTable,
+  changed_slots: Set(int),
+  removed_slots: Set(int),
+  reeval_words: Map(int, LiveWord),
+  report: LivePatchReport,
+) -> #ok((LiveValueStore, LiveHeapState, LivePatchReport)) | #err(LivePatchError) {
+  total_before = store.cells.len;
+  all_slots = sort_dedup_ints(for s in changed_slots.union(removed_slots) { s });
+  seed = seed_dirty_cells(store, all_slots);
+  st = loop {
+    initial .cur_s = store;
+    initial .cur_h = heap;
+    initial .cur_r = report;
+    initial .queue = seed.q;
+    initial .queued = seed.seen;
+    initial head = 0;
+    initial .touched = 0;
+    initial .err: LivePatchError | #none = #none;
+    while head < queue.len && match err { #none -> true, _ -> false };
+    vid = get_int(queue, head, -1);
+    head' = head + 1;
+    (ns, nh, nr, nq, nqd, ntc, nerr) = match cur_s.cells.get(vid) {
+      #notFound -> (cur_s, cur_h, cur_r, queue, queued, touched, err),
+      cell -> {
+        (s2, h2, r2, q2, qd2, e2) = reconcile_one_cell(
+          cur_s,
+          cur_h,
+          code,
+          cell,
+          removed_slots,
+          reeval_words,
+          cur_r,
+          queue,
+          queued,
+        );
+        (s2, h2, r2, q2, qd2, touched + 1, e2)
+      },
+    };
+    cur_s' = ns;
+    cur_h' = nh;
+    cur_r' = nr;
+    queue' = nq;
+    queued' = nqd;
+    touched' = ntc;
+    err' = nerr;
+  };
+  match st.err {
+    #none -> {
+      rem_list = sort_dedup_ints(for s in removed_slots { s });
+      s_clean = loop i {
+        initial .bp = st.cur_s.by_producer;
+        while i < rem_list.len;
+        bp' = bp.remove(get_int(rem_list, i, -1));
+      }.bp;
+      reused = if total_before > st.touched then total_before - st.touched else 0;
+      fin_rep = st.cur_r with { values_reused_o1 = st.cur_r.values_reused_o1 + reused };
+      #ok((st.cur_s with { by_producer = s_clean }, st.cur_h, fin_rep))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Migrates structural record [val_id] in [store] via [plan].
+value_store_migrate_record(
+  store: LiveValueStore,
+  heap: LiveHeapState,
+  val_id: ValId,
+  plan: SchemaMigratePlan,
+  report: LivePatchReport,
+) -> #ok((LiveValueStore, LiveHeapState, LivePatchReport, MigrateOutcome))
+  | #err(LivePatchError) = match store.records.get(val_id) {
+  #notFound -> #err(#lpIncompatibleMigration("<record>", "unknown record id")),
+  rec -> match apply_record_migration(heap, rec, plan, report) {
+    #err(e) -> #err(e),
+    #ok(quad) -> {
+      (h2, next_rec, next_rep, outcome) = quad;
+      #ok((store with { records = store.records.set(val_id, next_rec) }, h2, next_rep, outcome))
+    },
+  },
+};

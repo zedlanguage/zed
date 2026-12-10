@@ -1,0 +1,223 @@
+//! $O(V + E)$ DBSP push-pull stream fusion driver over `StreamPlan` ([optimize_stream_plan]).
+//!
+//! Mirrors: crates/zed-opt/src/stream_fuse.rs 1-to-1: shared indexed `Arrangement` CSE, one-sided unindexed
+//! `StreamJoin` / `StreamSemijoin` lowering, remap-conservation static `distinct` elision, and push-pull
+//! `map` / `where` / `fold` fusion, in that fixed order. The driver emits a canonical `StreamFuseCert`
+//! (`KIND_STREAM_FUSE_CERT = 5`) that `verify_stream_fuse_cert` checks independently.
+//!
+//! ## Invariants
+//! - The input plan is validated before any phase runs; an invalid plan yields `#invalidPlan`.
+//! - Each phase adds `max(0, before_len - after_len)` to `stages_eliminated` (Rust `saturating_sub`).
+//! - With `StreamFuseConfig.self_verify_cert` set, a certificate that fails verification yields
+//!   `#certVerificationFailed` instead of a result.
+
+import hash.digest.{Digest};
+
+import opt.stream_fuse_cert.{StreamFuseCertBuilder, cert_builder_finish, cert_builder_new};
+
+import opt.stream_fuse_cse.{run_arrangement_cse};
+
+import opt.stream_fuse_lower.{run_distinct_elision, run_one_sided_join_lowering};
+
+import opt.stream_fuse_lower_fuse.{run_push_pull_fusion};
+
+import verify.stream_fuse_check_replay.{verify_stream_fuse_cert};
+
+import verify.stream_fuse_check_types.{StreamFuseCert, StreamFuseCheckError};
+
+import zir.stream_ir.{StreamIrError, StreamPlan};
+
+import zir.stream_ir_hash.{compute_stream_plan_digest};
+
+import zir.stream_ir_validate.{validate_stream_plan};
+
+/// Pass toggles controlling [optimize_stream_plan] (`StreamFuseConfig`).
+///
+/// ## Fields
+/// - [enable_arrangement_cse]: Phase 1, deduplicate alpha-equivalent indexed `Arrangement`s.
+/// - [enable_one_sided_join]: Phase 2, lower ephemeral-left joins against indexed arrangements.
+/// - [enable_distinct_elision]: Phase 3, elide `Distinct` stages preserved by witnesses.
+/// - [enable_push_pull_fuse]: Phase 4, fuse push-pull chains without intermediate batches.
+/// - [self_verify_cert]: Run `verify_stream_fuse_cert` immediately before returning.
+struct StreamFuseConfig {
+  enable_arrangement_cse: bool,
+  enable_one_sided_join: bool,
+  enable_distinct_elision: bool,
+  enable_push_pull_fuse: bool,
+  self_verify_cert: bool,
+}
+
+/// Returns the configuration with all four passes and self-verification on (`StreamFuseConfig::all`, also
+/// `Default`).
+///
+/// ## Returns
+/// All-enabled [StreamFuseConfig].
+stream_fuse_config_all() -> StreamFuseConfig = StreamFuseConfig(
+  enable_arrangement_cse: true,
+  enable_one_sided_join: true,
+  enable_distinct_elision: true,
+  enable_push_pull_fuse: true,
+  self_verify_cert: true,
+);
+
+/// Rewrite counters reported by [optimize_stream_plan] (`StreamFuseStats`).
+///
+/// ## Fields
+/// - [arrangements_shared]: Duplicate indexed `Arrangement`s merged onto a canonical one.
+/// - [one_sided_joins_lowered]: Joins and semijoins lowered to one-sided unindexed probes.
+/// - [distincts_elided]: Redundant `Distinct` stages elided via injectivity witnesses.
+/// - [chains_fused]: Push-pull chains collapsed into `FusedPushPull` stages.
+/// - [stages_eliminated]: Total intermediate stages removed across all four phases.
+struct StreamFuseStats {
+  arrangements_shared: int,
+  one_sided_joins_lowered: int,
+  distincts_elided: int,
+  chains_fused: int,
+  stages_eliminated: int,
+}
+
+/// Returns zeroed [StreamFuseStats] (`StreamFuseStats::default`).
+///
+/// ## Returns
+/// All-zero counters.
+stream_fuse_stats_default() -> StreamFuseStats = StreamFuseStats(
+  arrangements_shared: 0,
+  one_sided_joins_lowered: 0,
+  distincts_elided: 0,
+  chains_fused: 0,
+  stages_eliminated: 0,
+);
+
+/// Errors returned by [optimize_stream_plan] (`StreamFuseError`).
+///
+/// ## Variants
+/// - [#invalidPlan]: The input `StreamPlan` failed structural validation.
+/// - [#certVerificationFailed]: The emitted `StreamFuseCert` failed independent verification.
+type StreamFuseError = #invalidPlan(StreamIrError) | #certVerificationFailed(StreamFuseCheckError);
+
+/// Certified output of [optimize_stream_plan] (`StreamFuseResult`).
+///
+/// ## Fields
+/// - [optimized]: Optimized `StreamPlan`, semantically equivalent to the input.
+/// - [cert]: Independently checkable `StreamFuseCert`.
+/// - [stats]: Pass rewrite counters.
+struct StreamFuseResult { optimized: StreamPlan, cert: StreamFuseCert, stats: StreamFuseStats }
+
+/// Running state threaded through the four phases.
+///
+/// ## Fields
+/// - [cur]: Current plan.
+/// - [cb]: Certificate builder.
+/// - [stats]: Running counters.
+struct PhaseState { cur: StreamPlan, cb: StreamFuseCertBuilder, stats: StreamFuseStats }
+
+/// Returns the number of stages a phase removed (Rust `saturating_sub`).
+///
+/// ## Params
+/// - [before]: Plan entering the phase.
+/// - [after]: Plan leaving the phase.
+///
+/// ## Returns
+/// `max(0, before.stages.len - after.stages.len)`.
+local stages_removed(before: StreamPlan, after: StreamPlan) -> int = max(
+  0,
+  before.stages.len - after.stages.len,
+);
+
+/// Runs the enabled phases in fixed order on [st].
+///
+/// ## Params
+/// - [st]: Initial [PhaseState].
+/// - [config]: Active [StreamFuseConfig].
+///
+/// ## Returns
+/// [PhaseState] after all enabled phases.
+local run_phases(st: PhaseState, config: StreamFuseConfig) -> PhaseState {
+  // Phase 1: shared indexed `Arrangement` CSE.
+  s1 = if config.enable_arrangement_cse {
+    out = run_arrangement_cse(st.cur, st.cb);
+    removed = stages_removed(st.cur, out.plan);
+    PhaseState(
+      cur: out.plan,
+      cb: out.cert,
+      stats: st.stats with {
+        arrangements_shared = out.shared,
+        stages_eliminated = st.stats.stages_eliminated + removed,
+      },
+    )
+  } else { st };
+  // Phase 2: one-sided unindexed join and semijoin lowering.
+  s2 = if config.enable_one_sided_join {
+    out = run_one_sided_join_lowering(s1.cur, s1.cb);
+    removed = stages_removed(s1.cur, out.plan);
+    PhaseState(
+      cur: out.plan,
+      cb: out.cert,
+      stats: s1.stats with {
+        one_sided_joins_lowered = out.count,
+        stages_eliminated = s1.stats.stages_eliminated + removed,
+      },
+    )
+  } else { s1 };
+  // Phase 3: remap-conservation static `distinct` elision.
+  s3 = if config.enable_distinct_elision {
+    out = run_distinct_elision(s2.cur, s2.cb);
+    removed = stages_removed(s2.cur, out.plan);
+    PhaseState(
+      cur: out.plan,
+      cb: out.cert,
+      stats: s2.stats with {
+        distincts_elided = out.count,
+        stages_eliminated = s2.stats.stages_eliminated + removed,
+      },
+    )
+  } else { s2 };
+  // Phase 4: push-pull `map` / `where` / `fold` fusion.
+  if config.enable_push_pull_fuse {
+    out = run_push_pull_fusion(s3.cur, s3.cb);
+    removed = stages_removed(s3.cur, out.plan);
+    PhaseState(
+      cur: out.plan,
+      cb: out.cert,
+      stats: s3.stats with {
+        chains_fused = out.count,
+        stages_eliminated = s3.stats.stages_eliminated + removed,
+      },
+    )
+  } else { s3 }
+}
+
+/// Wraps [res] as an [optimize_stream_plan] result after the optional self-verification.
+///
+/// ## Params
+/// - [before]: Input plan.
+/// - [res]: Candidate [StreamFuseResult].
+///
+/// ## Returns
+/// [res], or `#certVerificationFailed(err)` when `verify_stream_fuse_cert` rejects it.
+local self_verify(before: StreamPlan, res: StreamFuseResult) -> StreamFuseResult
+  | StreamFuseError = match verify_stream_fuse_cert(before, res.optimized, res.cert) {
+  #ok(_) -> res,
+  #err(e) -> #certVerificationFailed(e),
+};
+
+/// Runs the four-phase $O(V + E)$ stream fusion optimizer on [plan] (`optimize_stream_plan`).
+///
+/// ## Params
+/// - [plan]: Input `StreamPlan`.
+/// - [config]: Active [StreamFuseConfig].
+///
+/// ## Returns
+/// [StreamFuseResult], or [StreamFuseError].
+optimize_stream_plan(plan: StreamPlan, config: StreamFuseConfig) -> StreamFuseResult
+  | StreamFuseError = match validate_stream_plan(plan) {
+  #ok -> {
+    before_digest: Digest = compute_stream_plan_digest(plan);
+    st0 = PhaseState(cur: plan, cb: cert_builder_new(before_digest), stats: stream_fuse_stats_default());
+    fin = run_phases(st0, config);
+    cert = cert_builder_finish(fin.cb, compute_stream_plan_digest(fin.cur));
+    res = StreamFuseResult(optimized: fin.cur, cert:, stats: fin.stats);
+    if config.self_verify_cert then self_verify(plan, res) else res
+  },
+  #err(err) -> #invalidPlan(err),
+};

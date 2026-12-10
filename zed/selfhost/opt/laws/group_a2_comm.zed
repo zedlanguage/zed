@@ -1,0 +1,264 @@
+//! Law 5 (`DiscardReindexCommutation`) and key-only predicate composition for `group_a2.zed`.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_a2.rs (`apply_discard_reindex_commutation`,
+//! `try_commute_discard_reindex`, `emit_commuted_discard_reindex`, `emit_composed_key_only_pred`) in pure
+//! `SyntaxMode::DotAssign` Zed.
+
+import opt.laws.clone.{is_key_only_binary_pred, node_span, set_region_results};
+
+import opt.laws.group_a1.{collect_prim_nodes};
+
+import opt.laws.group_a3.{emit_composed_unary_lambda};
+
+import opt.laws.guards.{
+  debug_filter_allows,
+  is_bool_selector_lambda,
+  is_pure_total_lambda_val,
+  lambda_arity,
+  lambda_body_of,
+  region_cannot_fail,
+};
+
+import opt.laws.index.{ModuleIndex, RegionNodePair, idx_is_single_use, idx_producer, idx_remap_of};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_visit,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{
+  batch_create_region,
+  batch_emit_apply_indirect,
+  batch_emit_lambda,
+  batch_emit_prim,
+};
+
+import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Emits a 2-arg composed key-only predicate `λ(k, v). pred_fn(key_fn(k), v)`.
+local emit_composed_key_only_pred(
+  m: ZirModule,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  key_fn: int,
+  pred_fn: int,
+  span: Span,
+) -> (ZirModule, RewriteBatch, int) {
+  k_cap = batch_resolve(batch, key_fn);
+  p_cap = batch_resolve(batch, pred_fn);
+  k_fact = edge_fact_of(m, k_cap);
+  p_fact = edge_fact_of(m, p_cap);
+  bool_fact = edge_fact_typed(#bool);
+  (m1, b1, body, params) = batch_create_region(
+    m,
+    batch,
+    #lambda,
+    [edge_fact_unknown(), edge_fact_unknown(), k_fact, p_fact],
+  );
+  (m2, b2, _, rk) = batch_emit_apply_indirect(
+    m1,
+    b1,
+    body,
+    -1,
+    [get_int(params, 2, -1), get_int(params, 0, -1)],
+    edge_fact_unknown(),
+    span,
+  );
+  (m3, b3, _, res) = batch_emit_apply_indirect(
+    m2,
+    b2,
+    body,
+    -1,
+    [get_int(params, 3, -1), rk, get_int(params, 1, -1)],
+    bool_fact,
+    span,
+  );
+  m4 = set_region_results(m3, body, [res]);
+  (m5, b4, _, lam_v) = batch_emit_lambda(
+    m4,
+    b3,
+    rid,
+    anchor,
+    body,
+    [k_cap, p_cap],
+    [#unknown, #unknown],
+    [#bool],
+    span,
+  );
+  (m5, b4, lam_v)
+}
+
+/// Emits commuted `Reindex(Discard(f, new_pred), r [, v'])` and updates remap metadata.
+local emit_commuted_discard_reindex(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  n_disc: int,
+  n_reidx: int,
+  d_in: [int],
+  d_out: int,
+  r_in: [int],
+  d_info: NodeRemapInfo,
+  r_info: NodeRemapInfo,
+  key_only_2: bool,
+  sp_d: Span,
+  sp_r: Span,
+) -> (ZirModule, RewriteBatch) {
+  f_val = batch_resolve(batch, get_int(r_in, 0, -1));
+  r_key_fn = get_int(r_in, 1, -1);
+  d_pred = get_int(d_in, 1, -1);
+  (m1, b1, new_pred) = if key_only_2 {
+    emit_composed_key_only_pred(m, batch, rid, n_disc, r_key_fn, d_pred, sp_d)
+  } else if r_in.len >= 3 {
+    emit_composed_unary_lambda(m, batch, rid, n_disc, get_int(r_in, 2, -1), d_pred, sp_d)
+  } else { (m, batch, batch_resolve(batch, d_pred)) };
+  f_fact = edge_fact_of(m1, f_val);
+  (m2, b2, new_d_nid, new_d_out) = batch_emit_prim(
+    m1,
+    b1,
+    rid,
+    n_disc,
+    #discard,
+    [f_val, new_pred],
+    f_fact,
+    sp_d,
+  );
+  m3 = m2 with { remaps = m2.remaps.push(d_info with { node = new_d_nid }) };
+  base_r_in = [new_d_out, batch_resolve(b2, r_key_fn)];
+  new_r_in = if r_in.len >= 3 { base_r_in.push(batch_resolve(b2, get_int(r_in, 2, -1))) } else { base_r_in };
+  out_fact = edge_fact_of(m3, d_out);
+  (m4, b3, new_r_nid, new_r_out) = batch_emit_prim(m3, b2, rid, n_disc, #reindex, new_r_in, out_fact, sp_r);
+  m5 = m4 with { remaps = m4.remaps.push(r_info with { node = new_r_nid }) };
+  b4 = batch_add_matched(batch_mark_dead(batch_substitute(b3, d_out, new_r_out), n_disc), n_reidx);
+  b5 = if idx_is_single_use(idx, get_int(d_in, 0, -1)) { batch_mark_dead(b4, n_reidx) } else { b4 };
+  b6 = batch_record_fire(b5, n_disc, #discardReindexCommutation, #distribute(n_disc, n_reidx), #none);
+  (m5, b6)
+}
+
+/// Validates and applies Law 5 (`DiscardReindexCommutation`) on one `#discard` node [n_disc].
+local try_commute_discard_reindex(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  n_disc: int,
+) -> (ZirModule, RewriteBatch) {
+  d_in = node_inputs_arr(m, n_disc);
+  d_out = node_outputs_arr(m, n_disc);
+  if d_in.len != 2 || d_out.len != 1 || !is_bool_selector_lambda(m, idx, get_int(d_in, 1, -1)) {
+    (m, batch)
+  } else {
+    n_reidx = idx_producer(idx, get_int(d_in, 0, -1));
+    match (idx_remap_of(idx, m, n_reidx), idx_remap_of(idx, m, n_disc)) {
+      (#some(r_info), #some(d_info)) -> if n_reidx < 0
+        || n_reidx >= m.nodes.len
+        || batch_is_dead(batch, n_reidx) { (m, batch) } else {
+        r_nd = m.nodes[n_reidx] else #outOfBounds -> default_node();
+        r_in = node_inputs_arr(m, n_reidx);
+        d_pred = get_int(d_in, 1, -1);
+        key_only_2 = match lambda_arity(m, idx, d_pred) {
+          #some((2, 1)) -> is_key_only_binary_pred(m, idx, d_pred),
+          _ -> false,
+        };
+        val_only_1 = match lambda_arity(m, idx, d_pred) { #some((1, 1)) -> true, _ -> false };
+        val_fn_safe = if r_in.len >= 3 {
+          vf = get_int(r_in, 2, -1);
+          ar_ok = match lambda_arity(m, idx, vf) { #some((1, 1)) -> true, _ -> false };
+          vb = lambda_body_of(m, idx, vf);
+          ar_ok && vb >= 0 && region_cannot_fail(idx, vb)
+        } else { true };
+        r_key_fn = get_int(r_in, 1, -1);
+        rk_ok = match lambda_arity(m, idx, r_key_fn) { #some((1, 1)) -> true, _ -> false };
+        is_r = match r_nd.kind { #prim(#reindex) -> true, _ -> false };
+        sp_d = node_span(m, n_disc);
+        sp_r = node_span(m, n_reidx);
+        eligible = r_nd.region == rid
+          && is_r
+          && !r_info.may_collide
+          && !d_info.may_collide
+          && r_in.len >= 2
+          && (key_only_2 || val_only_1)
+          && is_pure_total_lambda_val(m, idx, r_key_fn)
+          && rk_ok
+          && val_fn_safe
+          && debug_filter_allows(#discardReindexCommutation, [sp_r, sp_d], config);
+        if eligible {
+          emit_commuted_discard_reindex(
+            m,
+            idx,
+            batch,
+            rid,
+            n_disc,
+            n_reidx,
+            d_in,
+            get_int(d_out, 0, -1),
+            r_in,
+            d_info,
+            r_info,
+            key_only_2,
+            sp_d,
+            sp_r,
+          )
+        } else { (m, batch) }
+      },
+      _ -> (m, batch),
+    }
+  }
+}
+
+/// Implementation of Law 5 (`DiscardReindexCommutation`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_discard_reindex_commutation_impl(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+) -> (ZirModule, RewriteBatch) {
+  cands = collect_prim_nodes(m, #discard);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if can_v {
+      (m2, b2) = try_commute_discard_reindex(cur_m, idx, config, b1, p.region, p.node);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}

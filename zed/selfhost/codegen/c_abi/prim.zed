@@ -1,0 +1,98 @@
+//! C11/C++11 primitive scalar types and predicates.
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi/prim.rs
+
+/// C11/C++11 primitive scalar types.
+type CPrim = #void
+  | #bool
+  | #i8
+  | #u8
+  | #i16
+  | #u16
+  | #i32
+  | #u32
+  | #i64
+  | #u64
+  | #i128
+  | #u128
+  | #cLong
+  | #cULong
+  | #sizeT
+  | #sSizeT
+  | #ptrDiffT
+  | #f32
+  | #f64
+  | #longDouble;
+
+/// Returns the canonical C11 type spelling for [p].
+c_prim_name(p: CPrim) -> Utf8String = match p {
+  #void -> "void",
+  #bool -> "_Bool",
+  #i8 -> "int8_t",
+  #u8 -> "uint8_t",
+  #i16 -> "int16_t",
+  #u16 -> "uint16_t",
+  #i32 -> "int32_t",
+  #u32 -> "uint32_t",
+  #i64 -> "int64_t",
+  #u64 -> "uint64_t",
+  #i128 -> "__int128",
+  #u128 -> "unsigned __int128",
+  #cLong -> "long",
+  #cULong -> "unsigned long",
+  #sizeT -> "size_t",
+  #sSizeT -> "intptr_t",
+  #ptrDiffT -> "ptrdiff_t",
+  #f32 -> "float",
+  #f64 -> "double",
+  #longDouble -> "long double",
+};
+
+/// Returns `true` iff [p] is an integer primitive (including `#bool`).
+c_prim_is_integer(p: CPrim) -> bool = match p {
+  #void -> false,
+  #f32 -> false,
+  #f64 -> false,
+  #longDouble -> false,
+  _ -> true,
+};
+
+/// Returns `true` iff [p] is a signed integer primitive.
+c_prim_is_signed_int(p: CPrim) -> bool = match p {
+  #i8 -> true,
+  #i16 -> true,
+  #i32 -> true,
+  #i64 -> true,
+  #i128 -> true,
+  #cLong -> true,
+  #sSizeT -> true,
+  #ptrDiffT -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [p] is a floating-point primitive.
+c_prim_is_float(p: CPrim) -> bool = match p { #f32 -> true, #f64 -> true, #longDouble -> true, _ -> false };
+
+/// Stable integer discriminant (`0..=19`) for canonical BLAKE3 digests.
+c_prim_tag(p: CPrim) -> int = match p {
+  #void -> 0,
+  #bool -> 1,
+  #i8 -> 2,
+  #u8 -> 3,
+  #i16 -> 4,
+  #u16 -> 5,
+  #i32 -> 6,
+  #u32 -> 7,
+  #i64 -> 8,
+  #u64 -> 9,
+  #i128 -> 10,
+  #u128 -> 11,
+  #cLong -> 12,
+  #cULong -> 13,
+  #sizeT -> 14,
+  #sSizeT -> 15,
+  #ptrDiffT -> 16,
+  #f32 -> 17,
+  #f64 -> 18,
+  #longDouble -> 19,
+};

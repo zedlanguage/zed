@@ -1,0 +1,236 @@
+//! Certified `O(V + E)` RVSDG formulation-convergence pass (`opt.converge`).
+//!
+//! Mirrors: crates/zed-opt/src/converge.rs in pure `SyntaxMode::DotAssign` Zed directly over live `zir.*`,
+//! `hash.*`, `intern.interner`, and `opt.laws.*`, unifying tail-recursive, `loop { until }`, break-guarded
+//! `loop`, counted `par.len`-bounded `loop`, and indexed ancestor family spellings into canonical `#theta` /
+//! `#gamma`+`#theta` ZIR with self-contained BLAKE3 `ConvergeCert` certificates.
+//!
+//! ## Invariants
+//! - [converge_module] rewrites only functions with a verified `FixpointMatch`, records one `ConvergeStep`
+//!   per rewrite in match order, and commits the result in a `#cert`-domain BLAKE3 certificate.
+//! - Strictly idempotent: running [converge_module] a second time performs zero rewrites and preserves the
+//!   exact `alpha_hash_module` digest.
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import opt.converge.analyze.{find_convergence_matches};
+
+import opt.converge.cert.{verify_converge_cert};
+
+import opt.converge.emit_ir.{apply_convergence_matches};
+
+import opt.converge.types.{
+  ConvergeCert,
+  ConvergeConfig,
+  ConvergeError,
+  ConvergeResult,
+  ConvergeStats,
+  ConvergeStep,
+  FixpointMatch,
+  compute_converge_cert_digest,
+  converge_config_debug,
+  converge_config_default,
+  converge_config_release,
+  converge_stats_zero,
+  fixpoint_match_none,
+};
+
+import opt.fuse.{optimize_module};
+
+import opt.fuse.types.{PipelineOptConfig, PipelineOptResult};
+
+import opt.rec_fuse.{RecFuseResult, optimize_rec_fuse};
+
+import opt.rec_fuse.types.{RecFuseConfig};
+
+import opt.reuse.{optimize_reuse};
+
+import opt.reuse_types.{ReuseOptConfig, ReuseOptResult};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.validate.{validate_module};
+
+/// Full R4 converged optimization output bundle mirroring `R4ConvergedResult`.
+///
+/// ## Fields
+/// - [module]: Final converged `ZirModule`.
+/// - [canonical_digest]: Canonical alpha-invariant `Digest` of [module].
+/// - [laws_and_fuse]: Stage 1 `PipelineOptResult`.
+/// - [rec_fuse]: Stage 2 `RecFuseResult`.
+/// - [reuse]: Stage 4 `ReuseOptResult`.
+/// - [converge]: Stage 3 `ConvergeResult`.
+struct R4ConvergedResult {
+  module: ZirModule,
+  canonical_digest: Digest,
+  laws_and_fuse: PipelineOptResult,
+  rec_fuse: RecFuseResult,
+  reuse: ReuseOptResult,
+  converge: ConvergeResult,
+}
+
+/// Tallies per-formulation counters and builds ordered `ConvergeStep` records for [matches].
+local build_stats_and_steps(matches: [FixpointMatch]) -> (ConvergeStats, [ConvergeStep]) {
+  res = loop i {
+    initial .st = converge_stats_zero();
+    initial .steps: [ConvergeStep] = [];
+    while i < matches.len;
+    m: FixpointMatch = matches[i] else #outOfBounds -> fixpoint_match_none();
+    st1 = st with { converged_funcs = st.converged_funcs + 1 };
+    st' = match m.kind {
+      #tailRecFixpoint -> st1 with { from_tail_rec = st1.from_tail_rec + 1 },
+      #loopUntilFixpoint -> st1 with { from_loop_until = st1.from_loop_until + 1 },
+      #loopBreakFixpoint -> st1 with { from_loop_break = st1.from_loop_break + 1 },
+      #boundedAncestorLoop -> st1 with { from_bounded_loop = st1.from_bounded_loop + 1 },
+      #boundedAncestorIndexed -> st1 with { from_bounded_indexed = st1.from_bounded_indexed + 1 },
+    };
+    steps' = steps.push(ConvergeStep(func_index: m.fid, step_callee: m.step_callee, kind: m.kind));
+  };
+  (res.st, res.steps)
+}
+
+/// Canonicalizes equivalent fixed-point walk formulations in [module] into canonical `#theta` ZIR.
+///
+/// Strictly idempotent: running a second pass on an already-converged module performs zero rewrites and
+/// preserves the exact `alpha_hash_module` digest.
+///
+/// Mirrors `converge_module` in `crates/zed-opt/src/converge.rs`.
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: `ConvergeConfig` (`opt_level` and `verify_after`).
+///
+/// ## Returns
+/// `ConvergeResult` containing the canonical module, BLAKE3 certificate, and statistics, or `ConvergeError`.
+converge_module(module: ZirModule, interner: StringInterner, config: ConvergeConfig) -> ConvergeResult
+  | ConvergeError = match validate_module(module) {
+  #err(e) -> #invalidZir(e),
+  #ok -> match alpha_hash_module(module, interner) {
+    #err(e) -> #invalidZir(e),
+    initial_hash -> {
+      matches = if config.opt_level is #fast { [] } else { find_convergence_matches(module, interner) };
+      if matches.len == 0 {
+        cert_digest = compute_converge_cert_digest(initial_hash, initial_hash, []);
+        cert = ConvergeCert(initial_hash:, final_addr: initial_hash, steps: [], cert_digest:);
+        ConvergeResult(module:, cert:, stats: converge_stats_zero())
+      } else {
+        (stats, steps) = build_stats_and_steps(matches);
+        out = apply_convergence_matches(module, matches);
+        match alpha_hash_module(out, interner) {
+          #err(e) -> #invalidZir(e),
+          final_addr -> {
+            cert_digest = compute_converge_cert_digest(initial_hash, final_addr, steps);
+            cert = ConvergeCert(initial_hash:, final_addr:, steps:, cert_digest:);
+            ver_res = if config.verify_after { verify_converge_cert(module, out, cert, interner) } else {
+              #ok
+            };
+            match ver_res { #ok -> ConvergeResult(module: out, cert:, stats:), err -> err }
+          },
+        }
+      }
+    },
+  },
+};
+
+/// Runs the full 4-stage R4 ZIR optimization pipeline (`optimize_module` -> `optimize_rec_fuse` ->
+/// [converge_module] -> `optimize_reuse`), matching `crates/zed-opt/src/converge.rs::optimize_r4_converged`.
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [opt_cfg]: Stage 1 `PipelineOptConfig`.
+/// - [rec_cfg]: Stage 2 `RecFuseConfig`.
+/// - [reuse_cfg]: Stage 4 `ReuseOptConfig`.
+/// - [conv_cfg]: Stage 3 `ConvergeConfig`.
+///
+/// ## Returns
+/// Populated [R4ConvergedResult] or `ConvergeError`.
+optimize_r4_converged(
+  module: ZirModule,
+  interner: StringInterner,
+  opt_cfg: PipelineOptConfig,
+  rec_cfg: RecFuseConfig,
+  reuse_cfg: ReuseOptConfig,
+  conv_cfg: ConvergeConfig,
+) -> R4ConvergedResult | ConvergeError = match optimize_module(module, interner, opt_cfg) {
+  #invalidZir(e) -> #opt(#invalidZir(e)),
+  #invalidCert(e) -> #opt(#invalidCert(e)),
+  laf -> match optimize_rec_fuse(laf.module, interner, rec_cfg) {
+    #invalidZir(_) -> #recFuse("invalidZir"),
+    #verifyFailed(_) -> #recFuse("verifyFailed"),
+    #parityMismatch(msg) -> #recFuse(msg),
+    rf -> match converge_module(rf.module, interner, conv_cfg) {
+      #invalidZir(e) -> #invalidZir(e),
+      #rcPlan(e) -> #rcPlan(e),
+      #certMismatch(r) -> #certMismatch(r),
+      #opt(e) -> #opt(e),
+      #recFuse(r) -> #recFuse(r),
+      #reuse(r) -> #reuse(r),
+      cv -> match optimize_reuse(cv.module, interner, reuse_cfg) {
+        #invalidZir(_) -> #reuse("invalidZir"),
+        #reuseLoop(_) -> #reuse("reuseLoop"),
+        #certMismatch(r) -> #reuse(r),
+        #parityMismatch(r) -> #reuse(r),
+        ru -> R4ConvergedResult(
+          module: ru.module,
+          canonical_digest: ru.cert.after_digest,
+          laws_and_fuse: laf,
+          rec_fuse: rf,
+          reuse: ru,
+          converge: cv,
+        ),
+      },
+    },
+  },
+};
+
+/// Facade alias returning the release `ConvergeConfig`.
+///
+/// ## Returns
+/// Release `ConvergeConfig`.
+cv_config_release() -> ConvergeConfig = converge_config_release();
+
+/// Facade alias returning the debug (`#fast`) `ConvergeConfig`.
+///
+/// ## Returns
+/// Debug `ConvergeConfig`.
+cv_config_debug() -> ConvergeConfig = converge_config_debug();
+
+/// Facade alias returning the default `ConvergeConfig`.
+///
+/// ## Returns
+/// Default release `ConvergeConfig`.
+cv_config_default() -> ConvergeConfig = converge_config_default();
+
+/// Facade alias computing the deterministic BLAKE3 commitment for a `ConvergeCert`.
+///
+/// ## Params
+/// - [initial_hash]: Pre-convergence alpha-digest.
+/// - [final_addr]: Post-convergence alpha-digest.
+/// - [steps]: Ordered `ConvergeStep` records.
+///
+/// ## Returns
+/// 32-byte `#cert`-domain `Digest`.
+cv_cert_digest(
+  initial_hash: Digest,
+  final_addr: Digest,
+  steps: [ConvergeStep],
+) -> Digest = compute_converge_cert_digest(initial_hash, final_addr, steps);
+
+/// Facade alias verifying a `ConvergeCert` against `([before], [after])`.
+///
+/// ## Params
+/// - [before]: Pre-convergence `ZirModule`.
+/// - [after]: Post-convergence `ZirModule`.
+/// - [cert]: `ConvergeCert`.
+/// - [interner]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// `#ok` on success, or `ConvergeError`.
+cv_verify_cert(before: ZirModule, after: ZirModule, cert: ConvergeCert, interner: StringInterner) -> #ok
+  | ConvergeError = verify_converge_cert(before, after, cert, interner);

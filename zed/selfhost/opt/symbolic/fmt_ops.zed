@@ -1,0 +1,238 @@
+//! Canonical decimal formatting and exact IEEE 754 scalar arithmetic helpers for symbolic expressions.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/arena_ops.rs (plus exact `CanonF64`/`CanonF32` arithmetic helpers
+//! backing `deriv.rs` and `simplify_rules.rs` directly via live `num.*` packages).
+//!
+//! Invariants: integer, rational, `CanonF64`, and `CanonF32` formatting delegates directly to live
+//! `num.error.int_dec_str`, `num.rat.rat_to_string`, and `num.float.display` (Steele-White/Dragon4), matching
+//! Rust `Display` character-for-character; `CanonF32` arithmetic uses single-step exact RNE rounding via
+//! `num.rat.float_conv` for all finite nonzero results and exact IEEE special-value sign rules otherwise.
+//! Complexity: $O(1)$ bit/float checks; exact `CanonF32` arithmetic is bounded by 276-bit rationals.
+
+import num.error.{NumError, int_dec_str};
+
+import num.float.{
+  CANON_F32_NAN_BITS,
+  CanonF64,
+  F32_ABS_MASK,
+  F32_POS_INF_BITS,
+  F32_SIGN_MASK,
+  F64_ABS_MASK,
+  F64_SIGN_MASK,
+  canon_f64_from_bits,
+  canon_f64_get,
+  canon_f64_is_nan,
+  canon_f64_new,
+};
+
+import num.float.display.{canon_f32_to_string, canon_f64_to_string};
+
+import num.float32.{CanonF32, canon_f32_from_bits, canon_f32_is_finite, canon_f32_is_nan, canon_f32_to_f64};
+
+import num.rat.{Rat, rat_add, rat_div, rat_mul, rat_sub, rat_to_string, rat_zero};
+
+import num.rat.float_conv.{rat_from_f32_bits, rat_to_f32_rne_bits};
+
+/// Formats an arbitrary-precision signed integer [n] in canonical base-10 notation.
+///
+/// ## Params
+/// - [n]: signed exact integer.
+///
+/// ## Returns
+/// Decimal string with no leading `+` and `"0"` for zero.
+int_to_str(n: int) -> Utf8String = int_dec_str(n);
+
+/// Formats a canonical `Rat` [r] matching Rust `zed_num::Rat::Display` (`5r` or `1/2r`).
+///
+/// ## Params
+/// - [r]: canonical rational value.
+///
+/// ## Returns
+/// String `"{num}r"` for integers or `"{num}/{den}r"` for non-integers.
+rat_to_str(r: Rat) -> Utf8String = rat_to_string(r);
+
+/// Formats a `CanonF64` [f] using exact shortest round-trip IEEE 754 `Display`.
+///
+/// ## Params
+/// - [f]: canonical `CanonF64` value.
+///
+/// ## Returns
+/// Decimal string (`"NaN"`, `"inf"`, `"-inf"`, `"-0"`, `"0"`, or shortest finite decimal).
+cf64_to_str(f: CanonF64) -> Utf8String = canon_f64_to_string(f);
+
+/// Formats a `CanonF32` [f] using exact shortest round-trip IEEE 754 `Display`.
+///
+/// ## Params
+/// - [f]: canonical `CanonF32` value.
+///
+/// ## Returns
+/// Decimal string (`"NaN"`, `"inf"`, `"-inf"`, `"-0"`, `"0"`, or shortest finite decimal).
+cf32_to_str(f: CanonF32) -> Utf8String = canon_f32_to_string(f);
+
+/// Raw 64-bit IEEE 754 bit pattern for `+1.0_f64` (`0x3ff0_0000_0000_0000`).
+f64_one_bits() -> int = 4607182418800017408;
+
+/// Raw 32-bit IEEE 754 bit pattern for `+1.0_f32` (`0x3f80_0000`).
+f32_one_bits() -> int = 1065353216;
+
+/// Returns `true` iff [f] is `+0.0` or `-0.0` in IEEE 754 binary64.
+///
+/// ## Params
+/// - [f]: canonical `CanonF64`.
+///
+/// ## Returns
+/// `true` iff magnitude bits are zero.
+cf64_is_zero(f: CanonF64) -> bool = bitAnd(f.bits, F64_ABS_MASK) == 0;
+
+/// Returns `true` iff [f] is `+0.0` or `-0.0` in IEEE 754 binary32.
+///
+/// ## Params
+/// - [f]: canonical `CanonF32`.
+///
+/// ## Returns
+/// `true` iff magnitude bits are zero.
+cf32_is_zero(f: CanonF32) -> bool = bitAnd(f.bits, F32_ABS_MASK) == 0;
+
+/// Exact IEEE 754 unary negation of [f] with canonical NaN preservation.
+///
+/// ## Params
+/// - [f]: canonical `CanonF64`.
+///
+/// ## Returns
+/// Canonical `-f`.
+cf64_neg(f: CanonF64) -> CanonF64 = if canon_f64_is_nan(f) then f else canon_f64_from_bits(
+  bitXor(f.bits, F64_SIGN_MASK),
+);
+
+/// Exact IEEE 754 binary64 addition `a + b`.
+///
+/// ## Params
+/// - [a]: left `CanonF64`.
+/// - [b]: right `CanonF64`.
+///
+/// ## Returns
+/// Canonical `CanonF64` sum.
+cf64_add(a: CanonF64, b: CanonF64) -> CanonF64 = canon_f64_new(canon_f64_get(a) + canon_f64_get(b));
+
+/// Exact IEEE 754 binary64 subtraction `a - b`.
+///
+/// ## Params
+/// - [a]: left `CanonF64`.
+/// - [b]: right `CanonF64`.
+///
+/// ## Returns
+/// Canonical `CanonF64` difference.
+cf64_sub(a: CanonF64, b: CanonF64) -> CanonF64 = canon_f64_new(canon_f64_get(a) - canon_f64_get(b));
+
+/// Exact IEEE 754 binary64 multiplication `a * b`.
+///
+/// ## Params
+/// - [a]: left `CanonF64`.
+/// - [b]: right `CanonF64`.
+///
+/// ## Returns
+/// Canonical `CanonF64` product.
+cf64_mul(a: CanonF64, b: CanonF64) -> CanonF64 = canon_f64_new(canon_f64_get(a) * canon_f64_get(b));
+
+/// Exact IEEE 754 binary64 division `a / b`.
+///
+/// ## Params
+/// - [a]: dividend `CanonF64`.
+/// - [b]: divisor `CanonF64`.
+///
+/// ## Returns
+/// Canonical `CanonF64` quotient.
+cf64_div(a: CanonF64, b: CanonF64) -> CanonF64 = canon_f64_new(canon_f64_get(a) / canon_f64_get(b));
+
+/// Exact IEEE 754 binary32 unary negation of [f] with canonical NaN preservation.
+///
+/// ## Params
+/// - [f]: canonical `CanonF32`.
+///
+/// ## Returns
+/// Canonical `-f`.
+cf32_neg(f: CanonF32) -> CanonF32 = if canon_f32_is_nan(f) then f else canon_f32_from_bits(
+  bitXor(f.bits, F32_SIGN_MASK),
+);
+
+/// Maps a non-finite or zero `f64` special result [v] to its bit-exact `CanonF32`.
+local cf32_special_from_f64(v: f64) -> CanonF32 {
+  if v != v { CanonF32(bits: CANON_F32_NAN_BITS) } else if v == 1.0 / 0.0 {
+    CanonF32(bits: F32_POS_INF_BITS)
+  } else if v == -1.0 / 0.0 { CanonF32(bits: bitOr(F32_SIGN_MASK, F32_POS_INF_BITS)) } else if v == 0.0 {
+    if 1.0 / v < 0.0 then CanonF32(bits: F32_SIGN_MASK) else CanonF32(bits: 0)
+  } else { CanonF32(bits: 0) }
+}
+
+/// Unwraps a `Rat | NumError` value [res], returning `rat_zero()` on any error variant.
+local rat_or_zero(res: Rat | NumError) -> Rat = match res {
+  #divByZero -> rat_zero(),
+  #nonPositiveModulus -> rat_zero(),
+  #negativeExponent -> rat_zero(),
+  #negativeRoot -> rat_zero(),
+  #nonPositiveDegree -> rat_zero(),
+  #exponentOverflow(_) -> rat_zero(),
+  #modulusOverflow(_) -> rat_zero(),
+  #invalidFloat -> rat_zero(),
+  r -> r,
+};
+
+/// Evaluates an exact single-step RNE IEEE 754 binary32 op (`0=add, 1=sub, 2=mul, 3=div`).
+local cf32_bin(op: int, a: CanonF32, b: CanonF32) -> CanonF32 {
+  fa = canon_f32_to_f64(a);
+  fb = canon_f32_to_f64(b);
+  r64 = if op == 0 { fa + fb } else if op == 1 { fa - fb } else if op == 2 { fa * fb } else { fa / fb };
+  if !canon_f32_is_finite(a)
+    || !canon_f32_is_finite(b)
+    || r64 != r64
+    || r64 == 0.0
+    || r64 == 1.0 / 0.0
+    || r64 == -1.0 / 0.0 { cf32_special_from_f64(r64) } else {
+    ra = rat_or_zero(rat_from_f32_bits(a.bits));
+    rb = rat_or_zero(rat_from_f32_bits(b.bits));
+    exact = if op == 0 { rat_add(ra, rb) } else if op == 1 { rat_sub(ra, rb) } else if op == 2 {
+      rat_mul(ra, rb)
+    } else { rat_or_zero(rat_div(ra, rb)) };
+    canon_f32_from_bits(rat_to_f32_rne_bits(exact))
+  }
+}
+
+/// Exact single-step RNE IEEE 754 binary32 addition `a + b`.
+///
+/// ## Params
+/// - [a]: left `CanonF32`.
+/// - [b]: right `CanonF32`.
+///
+/// ## Returns
+/// Canonical `CanonF32` sum.
+cf32_add(a: CanonF32, b: CanonF32) -> CanonF32 = cf32_bin(0, a, b);
+
+/// Exact single-step RNE IEEE 754 binary32 subtraction `a - b`.
+///
+/// ## Params
+/// - [a]: left `CanonF32`.
+/// - [b]: right `CanonF32`.
+///
+/// ## Returns
+/// Canonical `CanonF32` difference.
+cf32_sub(a: CanonF32, b: CanonF32) -> CanonF32 = cf32_bin(1, a, b);
+
+/// Exact single-step RNE IEEE 754 binary32 multiplication `a * b`.
+///
+/// ## Params
+/// - [a]: left `CanonF32`.
+/// - [b]: right `CanonF32`.
+///
+/// ## Returns
+/// Canonical `CanonF32` product.
+cf32_mul(a: CanonF32, b: CanonF32) -> CanonF32 = cf32_bin(2, a, b);
+
+/// Exact single-step RNE IEEE 754 binary32 division `a / b`.
+///
+/// ## Params
+/// - [a]: dividend `CanonF32`.
+/// - [b]: divisor `CanonF32`.
+///
+/// ## Returns
+/// Canonical `CanonF32` quotient.
+cf32_div(a: CanonF32, b: CanonF32) -> CanonF32 = cf32_bin(3, a, b);

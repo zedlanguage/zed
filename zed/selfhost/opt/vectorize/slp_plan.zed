@@ -1,0 +1,324 @@
+//! Strictly iterative $O(V + E)$ bottom-up Superword-Level Parallelism (SLP) pack planner.
+//!
+//! Mirrors: crates/zed-opt/src/vectorize/slp_plan.rs (`design/05-03 §6.4`): groups straight-line isomorphic
+//! pure scalar operations (`f64`/`f32`/`i64`) sharing identical `(region, topo_depth, SlpPackOp)` in
+//! ascending `NodeId` order into `2`/`4`/`8`-lane SIMD packs with deterministic canonical tie-breaking and a
+//! framed BLAKE3 digest matching Rust `zed-opt` bit-for-bit.
+//!
+//! ## Invariants
+//! - Zero intra-pack data dependencies (enforced by Kahn `topo_depth` grouping).
+//! - Fails closed on invalid ZIR, non-affine swizzles, impure ops, `@cryptosafe` floats, and scalar-only
+//!   targets.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import opt.vectorize.slp_plan_core.{
+  SlpPack,
+  SlpPackOp,
+  SlpPackPlan,
+  classify_slp_op,
+  compute_region_topo_depths,
+  inputs_match_elem_type,
+  slp_pack_op_elem,
+  slp_pack_op_from_tag,
+  slp_pack_op_tag,
+};
+
+import opt.vectorize.types.{
+  SimdTargetSpec,
+  VecError,
+  simd_elem_is_float,
+  simd_isa_tag,
+  simd_target_lanes_for,
+  slp_plan_domain,
+};
+
+import zir.arr.{get_int, sort_dedup_ints, sort_ints};
+
+import zir.error_show.{zir_error_show};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
+
+import zir.ir_ops.{PrimOp, id_span_empty};
+
+import zir.remap.{NodeRemapInfo, zir_cert_is_affine};
+
+import zir.validate.{validate_module};
+
+/// Mutable accumulator threaded across SLP region buckets.
+///
+/// ## Fields
+/// - [packs]: Emitted `SlpPack` vector in canonical order.
+/// - [packed_nodes]: Total scalar nodes packed into SIMD lanes.
+/// - [skipped_nodes]: Total candidate scalar nodes left unpacked.
+struct SlpAcc { packs: [SlpPack], packed_nodes: int, skipped_nodes: int }
+
+/// Sentinel `Node` used for safe out-of-bounds arena reads.
+local slp_empty_node() -> Node = Node(
+  region: -1,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Sentinel `Region` used for safe out-of-bounds arena reads.
+local slp_empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Sentinel `NodeRemapInfo` used for safe out-of-bounds remap table reads.
+local slp_empty_remap() -> NodeRemapInfo = NodeRemapInfo(
+  node: -1,
+  op: #group,
+  cert: #none,
+  lineage: #root,
+  empty_level_policy: #preserveEmpty,
+  may_collide: false,
+);
+
+/// Packs sorted candidate `NodeId`s for one `(rid, depth, op)` bucket into `8`/`4`/`2`-lane packs.
+///
+/// ## Params
+/// - [rid]: Owning `RegionId`.
+/// - [depth]: Kahn topological level inside [rid].
+/// - [op]: Shared `SlpPackOp`.
+/// - [max_lanes]: Native SIMD lane width for `slp_pack_op_elem(op)`.
+/// - [sorted_nids]: Candidate `NodeId`s in strictly ascending order.
+/// - [nid_to_out]: Lookup map from `NodeId` to its single output `ValueId`.
+/// - [acc]: Incoming [SlpAcc] state.
+///
+/// ## Returns
+/// Updated [SlpAcc] with emitted packs and leftover skipped count.
+local emit_packs_for_bucket(
+  rid: int,
+  depth: int,
+  op: SlpPackOp,
+  max_lanes: int,
+  sorted_nids: [int],
+  nid_to_out: Map(int, int),
+  acc: SlpAcc,
+) -> SlpAcc {
+  total = sorted_nids.len;
+  // Greedily slice largest supported power-of-two width (`8`, `4`, `2`) fitting `max_lanes`.
+  step = loop {
+    initial pos = 0;
+    initial .packs = acc.packs;
+    initial .packed = acc.packed_nodes;
+    while total - pos >= 2;
+    rem = total - pos;
+    width = if max_lanes >= 8 && rem >= 8 { 8 } else if max_lanes >= 4 && rem >= 4 { 4 } else { 2 };
+    slice_out = loop j {
+      initial .ns: [int] = [];
+      initial .os: [int] = [];
+      while j < width;
+      nid = get_int(sorted_nids, pos + j, -1);
+      vid = nid_to_out[nid] else #notFound -> -1;
+      ns' = ns.push(nid);
+      os' = os.push(vid);
+    };
+    packs' = packs.push(
+      SlpPack(region: rid, topo_depth: depth, op:, lanes: width, nodes: slice_out.ns, outputs: slice_out.os),
+    );
+    packed' = packed + width;
+    pos' = pos + width;
+  };
+  leftover = total - (step.packed - acc.packed_nodes);
+  SlpAcc(packs: step.packs, packed_nodes: step.packed, skipped_nodes: acc.skipped_nodes + leftover)
+}
+
+/// Scans region [rid], groups eligible isomorphic nodes by `(depth, op)`, and emits packs.
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [target]: Target `SimdTargetSpec`.
+/// - [is_cryptosafe]: Whether `@cryptosafe` float restrictions apply.
+/// - [non_affine]: Set of `NodeId`s guarded by non-affine GF(2) XOR swizzles.
+/// - [acc]: Incoming [SlpAcc] accumulator.
+///
+/// ## Returns
+/// Updated [SlpAcc] after packing [rid].
+local pack_single_region(
+  module: ZirModule,
+  rid: int,
+  target: SimdTargetSpec,
+  is_cryptosafe: bool,
+  non_affine: Map(int, bool),
+  acc: SlpAcc,
+) -> SlpAcc {
+  reg = module.regions[rid] else #outOfBounds -> slp_empty_region();
+  depths = compute_region_topo_depths(module, rid, reg.nodes);
+  // Bucket key encodes `(depth, op_tag)` as `depth * 16 + op_tag` (since `op_tag in 1..=12`).
+  scanned = loop i {
+    initial .buckets: Map(int, [int]) = Map();
+    initial .nid_to_out: Map(int, int) = Map();
+    initial .keys: [int] = [];
+    initial .skipped = acc.skipped_nodes;
+    while i < reg.nodes.len;
+    nid = get_int(reg.nodes, i, -1);
+    depth = get_int(depths, i, 0);
+    nd = module.nodes[nid] else #outOfBounds -> slp_empty_node();
+    outs = match zir_node_outputs(module, nid) { #some(xs) -> xs, #none -> [] };
+    prim_opt: { has: bool, op: PrimOp } = match nd.kind {
+      #prim(p) -> {
+        .has = true;
+        .op = p;
+      },
+      _ -> {
+        .has = false;
+        .op = #add;
+      },
+    };
+    if prim_opt.has && outs.len == 1 {
+      out_vid = get_int(outs, 0, -1);
+      if out_vid >= 0 && out_vid < module.edge_facts.len {
+        fact = match zir_edge_fact(module, out_vid) { #some(f) -> f, #none -> edge_fact_unknown() };
+        cls = classify_slp_op(prim_opt.op, fact.ty);
+        if cls.has && inputs_match_elem_type(module, nid, prim_opt.op, fact) {
+          elem = slp_pack_op_elem(cls.op);
+          is_impure = match fact.purity { #impure -> true, _ -> false };
+          is_f64 = match elem { #f64 -> true, _ -> false };
+          guarded = (non_affine[nid] else #notFound -> false)
+            || is_impure
+            || (is_cryptosafe || target.is_cryptosafe_target) && simd_elem_is_float(elem)
+            || is_f64 && !target.supports_f64
+            || simd_target_lanes_for(target, elem) < 2;
+          if guarded {
+            skipped' = skipped + 1;
+          } else {
+            key = depth * 16 + slp_pack_op_tag(cls.op);
+            empty_ns: [int] = [];
+            prev = buckets[key] else #notFound -> empty_ns;
+            if prev.len == 0 {
+              keys' = keys.push(key);
+            };
+            buckets' = buckets.set(key, prev.push(nid));
+            nid_to_out' = nid_to_out.set(nid, out_vid);
+          };
+        };
+      };
+    };
+  };
+  // Sort keys canonically by `(depth, op_tag)` and items within each bucket by ascending `NodeId`.
+  sorted_keys = sort_dedup_ints(scanned.keys);
+  acc0 = SlpAcc(packs: acc.packs, packed_nodes: acc.packed_nodes, skipped_nodes: scanned.skipped);
+  loop i {
+    initial .cur = acc0;
+    while i < sorted_keys.len;
+    key = get_int(sorted_keys, i, 0);
+    depth = key div 16;
+    op = slp_pack_op_from_tag(key mod 16);
+    empty_ns: [int] = [];
+    raw_nids = scanned.buckets[key] else #notFound -> empty_ns;
+    sorted_nids = sort_ints(raw_nids);
+    max_lanes = simd_target_lanes_for(target, slp_pack_op_elem(op));
+    cur' = emit_packs_for_bucket(rid, depth, op, max_lanes, sorted_nids, scanned.nid_to_out, cur);
+  }.cur
+}
+
+/// Computes the canonical framed BLAKE3 digest for an `SlpPackPlan` (`SLP_PLAN_DOMAIN`).
+///
+/// ## Params
+/// - [target]: Target `SimdTargetSpec`.
+/// - [is_cryptosafe]: Whether `@cryptosafe` mode was active.
+/// - [acc]: Final [SlpAcc] containing emitted packs and skipped count.
+///
+/// ## Returns
+/// 32-byte `Digest` matching Rust `plan_module_slp_packs` byte-for-byte.
+local compute_slp_plan_digest(target: SimdTargetSpec, is_cryptosafe: bool, acc: SlpAcc) -> Digest {
+  cs_byte = if is_cryptosafe then 1 else 0;
+  h1 = hasher_with_domain(slp_plan_domain())
+    .write_bytes([simd_isa_tag(target.isa), cs_byte])
+    .write_u32(target.vector_bits)
+    .write_u64(acc.packs.len);
+  empty_pack = SlpPack(region: 0, topo_depth: 0, op: #addF64, lanes: 0, nodes: [], outputs: []);
+  h2 = loop i {
+    initial .h = h1;
+    while i < acc.packs.len;
+    p = acc.packs[i] else #outOfBounds -> empty_pack;
+    hp = h.write_u32(p.region).write_u32(p.topo_depth).write_bytes([slp_pack_op_tag(p.op), p.lanes]);
+    h' = loop j {
+      initial .hn = hp;
+      while j < p.nodes.len;
+      hn' = hn.write_u32(get_int(p.nodes, j, 0));
+    }.hn;
+  }.h;
+  h2.write_u64(acc.skipped_nodes).finish
+}
+
+/// Collects non-affine swizzle `NodeId`s from `module.remaps` plus explicit [extra_nodes].
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [extra_nodes]: Additional non-affine `NodeId` overrides.
+///
+/// ## Returns
+/// Set of non-affine swizzle `NodeId`s.
+local collect_non_affine_nodes(module: ZirModule, extra_nodes: [int]) -> Map(int, bool) {
+  from_mod = loop i {
+    initial .mp: Map(int, bool) = Map();
+    while i < module.remaps.len;
+    r = module.remaps[i] else #outOfBounds -> slp_empty_remap();
+    is_non_affine = match r.cert { #some(c) -> !zir_cert_is_affine(c), #none -> false };
+    if is_non_affine {
+      mp' = mp.set(r.node, true);
+    };
+  }.mp;
+  loop i {
+    initial .mp = from_mod;
+    while i < extra_nodes.len;
+    mp' = mp.set(get_int(extra_nodes, i, -1), true);
+  }.mp
+}
+
+/// Strictly iterative $O(V + E)$ bottom-up SLP pack planner with explicit non-affine swizzle guards.
+///
+/// ## Params
+/// - [module]: Candidate `ZirModule`.
+/// - [non_affine_nodes]: Extra `NodeId` list carrying non-affine GF(2) XOR swizzle certificates.
+/// - [target]: Target `SimdTargetSpec`.
+/// - [is_cryptosafe]: Whether `@cryptosafe` float restrictions apply.
+///
+/// ## Returns
+/// Certified `SlpPackPlan` or `#invalidZir` on malformed ZIR.
+plan_module_slp_packs_with_guards(
+  module: ZirModule,
+  non_affine_nodes: [int],
+  target: SimdTargetSpec,
+  is_cryptosafe: bool,
+) -> SlpPackPlan | VecError = match validate_module(module) {
+  #err(ze) -> #invalidZir(zir_error_show(ze)),
+  #ok -> {
+    non_affine = collect_non_affine_nodes(module, non_affine_nodes);
+    acc = loop rid {
+      initial .cur = SlpAcc(packs: [], packed_nodes: 0, skipped_nodes: 0);
+      while rid < module.regions.len;
+      cur' = pack_single_region(module, rid, target, is_cryptosafe, non_affine, cur);
+    }.cur;
+    SlpPackPlan(
+      target:,
+      is_cryptosafe:,
+      packs: acc.packs,
+      packed_nodes: acc.packed_nodes,
+      skipped_nodes: acc.skipped_nodes,
+      plan_digest: compute_slp_plan_digest(target, is_cryptosafe, acc),
+    )
+  },
+};
+
+/// Strictly iterative $O(V + E)$ bottom-up SLP pack planner across every region in [module].
+///
+/// Mirrors `zed_opt::vectorize::plan_module_slp_packs`, collecting non-affine swizzles directly from
+/// `module.remaps`.
+///
+/// ## Params
+/// - [module]: Candidate `ZirModule`.
+/// - [target]: Target `SimdTargetSpec`.
+/// - [is_cryptosafe]: Whether `@cryptosafe` float restrictions apply.
+///
+/// ## Returns
+/// Certified `SlpPackPlan` or `VecError`.
+plan_module_slp_packs(module: ZirModule, target: SimdTargetSpec, is_cryptosafe: bool) -> SlpPackPlan
+  | VecError = plan_module_slp_packs_with_guards(module, [], target, is_cryptosafe);

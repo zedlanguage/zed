@@ -1,0 +1,477 @@
+//! Data model, calibrated target profiles, errors, and canonical BLAKE3 hashing for the `DdgEdgeRank` /
+//! `TraceOrderCert` antichain placement solver.
+//!
+//! Mirrors: crates/zed-opt/src/placement/model.rs (`design/05-05 §2, §3.1, §3.5`) in pure
+//! `SyntaxMode::DotAssign` Zed. Every target kind, profile constructor, device/strategy/reason discriminant
+//! tag, and framed BLAKE3 digest matches Rust bit-for-bit.
+//!
+//! ## Invariants
+//! - `hash_placement_plan` uses `hasher_with_domain("zed.opt.placement_plan.v1")` and encodes `unlock_digest`
+//!   via `write_bytes` identically to Rust.
+//! - [placement_profile_validate] enforces calibrated hardware bounds fail-closed (`cpu_workers` in
+//!   `1..=65536`).
+
+import hash.digest.{Digest};
+
+import opt.placement.input.{WorkOverride};
+
+/// Canonical BLAKE3 domain tag for `PlacementPlan.plan_digest`.
+///
+/// ## Returns
+/// `"zed.opt.placement_plan.v1"`.
+placement_plan_domain() -> Utf8String = "zed.opt.placement_plan.v1";
+
+/// Calibrated minimum parallel fork quantum in microseconds (`design/05-05 §3.5`).
+///
+/// ## Returns
+/// `30`.
+min_tau_fork_us() -> int = 30;
+
+/// Target hardware class governing parallel and GPU placement eligibility.
+///
+/// ## Variants
+/// - [#cpuMulticore]: Multicore native CPU (`x86_64` / `aarch64` / `riscv64`).
+/// - [#cpuSerial]: Single-core or serial CPU profile.
+/// - [#gpuCuda]: Hybrid host CPU + NVIDIA CUDA GPU (`f64` native).
+/// - [#gpuRocm]: Hybrid host CPU + AMD ROCm/CDNA GPU (`f64` native).
+/// - [#gpuMetal]: Hybrid host CPU + Apple Metal GPU (no native `f64`).
+/// - [#wasmCooperative]: Cooperative single-threaded WebAssembly (`#wasm`).
+/// - [#mcuPreallocated]: Preallocated bare-metal microcontroller (`#mcu`).
+/// - [#hdlClocked]: Statically scheduled clocked hardware datapath (`#hdl`).
+type PlacementTargetKind = #cpuMulticore
+  | #cpuSerial
+  | #gpuCuda
+  | #gpuRocm
+  | #gpuMetal
+  | #wasmCooperative
+  | #mcuPreallocated
+  | #hdlClocked;
+
+/// Returns `true` when [target] supports multi-worker parallel dispatch.
+///
+/// ## Params
+/// - [target]: [PlacementTargetKind].
+///
+/// ## Returns
+/// `true` for `#cpuMulticore`, `#gpuCuda`, `#gpuRocm`, and `#gpuMetal`.
+target_allows_parallel(target: PlacementTargetKind) -> bool = match target {
+  #cpuMulticore -> true,
+  #gpuCuda -> true,
+  #gpuRocm -> true,
+  #gpuMetal -> true,
+  _ -> false,
+};
+
+/// Returns `true` when [target] carries an attached GPU accelerator.
+///
+/// ## Params
+/// - [target]: [PlacementTargetKind].
+///
+/// ## Returns
+/// `true` for `#gpuCuda`, `#gpuRocm`, and `#gpuMetal`.
+target_supports_gpu(target: PlacementTargetKind) -> bool = match target {
+  #gpuCuda -> true,
+  #gpuRocm -> true,
+  #gpuMetal -> true,
+  _ -> false,
+};
+
+/// Stable discriminant tag (`1..=8`) for [target] used in framed BLAKE3 hashing.
+///
+/// ## Params
+/// - [target]: [PlacementTargetKind].
+///
+/// ## Returns
+/// Integer tag in `1..=8`.
+target_kind_tag(target: PlacementTargetKind) -> int = match target {
+  #cpuMulticore -> 1,
+  #cpuSerial -> 2,
+  #gpuCuda -> 3,
+  #gpuRocm -> 4,
+  #gpuMetal -> 5,
+  #wasmCooperative -> 6,
+  #mcuPreallocated -> 7,
+  #hdlClocked -> 8,
+};
+
+/// Calibrated target cost and capability profile for deterministic placement.
+///
+/// ## Fields
+/// - [target]: Target hardware environment.
+/// - [cpu_workers]: Available CPU worker lanes (`1..=65536`).
+/// - [gpu_enabled]: Whether GPU offload is enabled.
+/// - [gpu_launch_overhead_us]: Fixed GPU launch + host-sync overhead in microseconds.
+/// - [pcie_bandwidth_bytes_per_us]: Effective PCIe / device transfer throughput in bytes/us.
+/// - [gpu_speedup_x]: Conservative GPU throughput multiplier over one CPU worker (`>= 1`).
+/// - [tau_fork_us]: Calibrated minimum parallel work quantum (`>= 30` us on parallel targets).
+/// - [allow_f64_on_gpu]: Whether strict IEEE `f64` kernels may run natively on GPU.
+/// - [cryptosafe_lock_cpu]: Enforces `@cryptosafe` / `#secret` nodes stay pinned on serial CPU.
+struct PlacementProfile {
+  target: PlacementTargetKind,
+  cpu_workers: int,
+  gpu_enabled: bool,
+  gpu_launch_overhead_us: int,
+  pcie_bandwidth_bytes_per_us: int,
+  gpu_speedup_x: int,
+  tau_fork_us: int,
+  allow_f64_on_gpu: bool,
+  cryptosafe_lock_cpu: bool,
+}
+
+/// Calibrated multicore CPU profile without GPU offload.
+///
+/// ## Params
+/// - [cpu_workers]: Available CPU worker lanes.
+///
+/// ## Returns
+/// Configured multicore CPU [PlacementProfile].
+placement_profile_multicore_cpu(cpu_workers: int) -> PlacementProfile = PlacementProfile(
+  target: #cpuMulticore,
+  cpu_workers:,
+  gpu_enabled: false,
+  gpu_launch_overhead_us: 0,
+  pcie_bandwidth_bytes_per_us: 1,
+  gpu_speedup_x: 1,
+  tau_fork_us: min_tau_fork_us(),
+  allow_f64_on_gpu: false,
+  cryptosafe_lock_cpu: true,
+);
+
+/// Calibrated hybrid CPU + GPU profile (CUDA, ROCm, or Metal).
+///
+/// ## Params
+/// - [cpu_workers]: Available CPU worker lanes.
+/// - [target]: Target GPU [PlacementTargetKind].
+///
+/// ## Returns
+/// Configured hybrid [PlacementProfile].
+placement_profile_hybrid_cpu_gpu(cpu_workers: int, target: PlacementTargetKind) -> PlacementProfile {
+  allow_f64 = match target { #gpuCuda -> true, #gpuRocm -> true, _ -> false };
+  PlacementProfile(
+    target:,
+    cpu_workers:,
+    gpu_enabled: true,
+    gpu_launch_overhead_us: 80,
+    pcie_bandwidth_bytes_per_us: 16384,
+    gpu_speedup_x: 8,
+    tau_fork_us: min_tau_fork_us(),
+    allow_f64_on_gpu: allow_f64,
+    cryptosafe_lock_cpu: true,
+  )
+}
+
+/// Deterministic single-threaded WebAssembly cooperative profile.
+///
+/// ## Returns
+/// WebAssembly [PlacementProfile].
+placement_profile_wasm_cooperative() -> PlacementProfile = PlacementProfile(
+  target: #wasmCooperative,
+  cpu_workers: 1,
+  gpu_enabled: false,
+  gpu_launch_overhead_us: 0,
+  pcie_bandwidth_bytes_per_us: 1,
+  gpu_speedup_x: 1,
+  tau_fork_us: min_tau_fork_us(),
+  allow_f64_on_gpu: false,
+  cryptosafe_lock_cpu: true,
+);
+
+/// Preallocated bare-metal microcontroller profile (`#mcu`).
+///
+/// ## Returns
+/// MCU [PlacementProfile].
+placement_profile_mcu_preallocated() -> PlacementProfile = PlacementProfile(
+  target: #mcuPreallocated,
+  cpu_workers: 1,
+  gpu_enabled: false,
+  gpu_launch_overhead_us: 0,
+  pcie_bandwidth_bytes_per_us: 1,
+  gpu_speedup_x: 1,
+  tau_fork_us: min_tau_fork_us(),
+  allow_f64_on_gpu: false,
+  cryptosafe_lock_cpu: true,
+);
+
+/// Structural equality test between two [PlacementProfile] records.
+///
+/// ## Params
+/// - [a]: Left profile.
+/// - [b]: Right profile.
+///
+/// ## Returns
+/// `true` iff every field matches.
+placement_profile_eq(a: PlacementProfile, b: PlacementProfile) -> bool = target_kind_tag(a.target)
+  == target_kind_tag(b.target)
+  && a.cpu_workers == b.cpu_workers
+  && a.gpu_enabled == b.gpu_enabled
+  && a.gpu_launch_overhead_us == b.gpu_launch_overhead_us
+  && a.pcie_bandwidth_bytes_per_us == b.pcie_bandwidth_bytes_per_us
+  && a.gpu_speedup_x == b.gpu_speedup_x
+  && a.tau_fork_us == b.tau_fork_us
+  && a.allow_f64_on_gpu == b.allow_f64_on_gpu
+  && a.cryptosafe_lock_cpu == b.cryptosafe_lock_cpu;
+
+/// Physical execution device assigned to one ranked ZIR value.
+///
+/// ## Variants
+/// - [#cpuSerial]: Inline sequential execution on the primary CPU thread.
+/// - [#cpuWorker]: Deterministic HEFT/LPT worker `(lane)`.
+/// - [#gpuKernel]: Offloaded GPU stream `(stream, has_wavefront, wavefront_schedule_id)`.
+type DeviceAssignment = #cpuSerial | #cpuWorker(int) | #gpuKernel(int, bool, int);
+
+/// Stable discriminant tag (`1..=3`) for [dev] used in framed BLAKE3 hashing.
+///
+/// ## Params
+/// - [dev]: [DeviceAssignment].
+///
+/// ## Returns
+/// `1` for `#cpuSerial`, `2` for `#cpuWorker`, `3` for `#gpuKernel`.
+device_assignment_tag(dev: DeviceAssignment) -> int = match dev {
+  #cpuSerial -> 1,
+  #cpuWorker(_) -> 2,
+  #gpuKernel(_, _, _) -> 3,
+};
+
+/// Compiler-chosen execution strategy (`design/05-05 §2`).
+///
+/// ## Variants
+/// - [#staticHeftList]: Strategy 1 static HEFT list schedule.
+/// - [#heartbeatWorkStealing]: Strategy 2 heartbeat work-stealing.
+/// - [#canonicalTreeSimd]: Strategy 3 canonical-tree SIMD vectorization.
+/// - [#gpuSegmentedFlattening]: Strategy 4 GPU segmented flattening.
+/// - [#keypathPartition]: Strategy 6 keypath-partitioned parallel worker lane.
+/// - [#serialInline]: Inline sequential execution (zero fork / non-atomic RC).
+type ExecStrategy = #staticHeftList
+  | #heartbeatWorkStealing
+  | #canonicalTreeSimd
+  | #gpuSegmentedFlattening
+  | #keypathPartition
+  | #serialInline;
+
+/// Stable discriminant tag (`1..=6`) for [strat] used in framed BLAKE3 hashing.
+///
+/// ## Params
+/// - [strat]: [ExecStrategy].
+///
+/// ## Returns
+/// Integer tag in `1..=6`.
+exec_strategy_tag(strat: ExecStrategy) -> int = match strat {
+  #staticHeftList -> 1,
+  #heartbeatWorkStealing -> 2,
+  #canonicalTreeSimd -> 3,
+  #gpuSegmentedFlattening -> 4,
+  #keypathPartition -> 5,
+  #serialInline -> 6,
+};
+
+/// Explicit audit rationale explaining why a value received its placement.
+///
+/// ## Variants
+/// - [#antichainHeftParallel]: Placed across parallel CPU workers via antichain HEFT/LPT.
+/// - [#gpuCostCrossingMet]: Offloaded to GPU because speedup beat launch + PCIe transfer cost.
+/// - [#gpuHyperplaneWavefront]: Offloaded to GPU via certified Tier-3 `d`-D hyperplane wavefront.
+/// - [#belowForkQuantumInline]: Kept inline because work is below calibrated `tau_fork_us`.
+/// - [#gpuTransferExceedsGain]: Kept on CPU because GPU launch + transfer exceeded gain.
+/// - [#targetDisallowsParallel]: Kept on serial CPU because target forbids parallel fork.
+/// - [#cryptoSafePinnedCpu]: Kept on serial CPU because `@cryptosafe` / `#secret` forbids offload.
+/// - [#impurePortPinnedCpu]: Kept on serial CPU because impure port effects require order.
+/// - [#nonAffineBlockedGpu]: Blocked from GPU due to non-affine swizzle (`is_affine == false`).
+/// - [#float64DisallowedOnGpu]: Blocked from GPU because strict `f64` lacks native support.
+/// - [#singleTaskLevelSerial]: Kept inline because antichain has `< 2` nontrivial CPU tasks.
+type PlacementReason = #antichainHeftParallel
+  | #gpuCostCrossingMet
+  | #gpuHyperplaneWavefront
+  | #belowForkQuantumInline
+  | #gpuTransferExceedsGain
+  | #targetDisallowsParallel
+  | #cryptoSafePinnedCpu
+  | #impurePortPinnedCpu
+  | #nonAffineBlockedGpu
+  | #float64DisallowedOnGpu
+  | #singleTaskLevelSerial;
+
+/// Stable discriminant tag (`1..=11`) for [reason] used in framed BLAKE3 hashing.
+///
+/// ## Params
+/// - [reason]: [PlacementReason].
+///
+/// ## Returns
+/// Integer tag in `1..=11`.
+placement_reason_tag(reason: PlacementReason) -> int = match reason {
+  #antichainHeftParallel -> 1,
+  #gpuCostCrossingMet -> 2,
+  #gpuHyperplaneWavefront -> 3,
+  #belowForkQuantumInline -> 4,
+  #gpuTransferExceedsGain -> 5,
+  #targetDisallowsParallel -> 6,
+  #cryptoSafePinnedCpu -> 7,
+  #impurePortPinnedCpu -> 8,
+  #nonAffineBlockedGpu -> 9,
+  #float64DisallowedOnGpu -> 10,
+  #singleTaskLevelSerial -> 11,
+};
+
+/// Solver configuration pairing a calibrated [PlacementProfile] with optional overrides.
+///
+/// ## Fields
+/// - [profile]: Calibrated [PlacementProfile].
+/// - [secret_values]: Explicit SSA `ValueId`s carrying `#secret` / `@cryptosafe` taint.
+/// - [cryptosafe_mode]: Whole-module `@cryptosafe` mode pinning every ranked value to `#cpuSerial`.
+/// - [work_overrides]: Optional explicit `WorkOverride` map keyed by `ValueId`.
+struct PlacementConfig {
+  profile: PlacementProfile,
+  secret_values: [int],
+  cryptosafe_mode: bool,
+  work_overrides: Map(int, WorkOverride),
+}
+
+/// Creates a default [PlacementConfig] for [profile] with zero overrides.
+///
+/// ## Params
+/// - [profile]: Calibrated [PlacementProfile].
+///
+/// ## Returns
+/// Default [PlacementConfig].
+placement_config_new(profile: PlacementProfile) -> PlacementConfig = PlacementConfig(
+  profile:,
+  secret_values: [],
+  cryptosafe_mode: false,
+  work_overrides: Map(),
+);
+
+/// Per-value deterministic placement decision.
+///
+/// ## Fields
+/// - [value]: Ranked ZIR SSA `ValueId`.
+/// - [level]: Longest-path DDG antichain level (`0` for roots).
+/// - [upward_rank]: HEFT upward priority rank.
+/// - [work_us]: Modeled CPU work in microseconds.
+/// - [transfer_bytes]: Modeled payload transfer in bytes.
+/// - [device]: Assigned [DeviceAssignment].
+/// - [strategy]: Assigned [ExecStrategy].
+/// - [reason]: Exact [PlacementReason] rationale.
+struct NodePlacement {
+  value: int,
+  level: int,
+  upward_rank: int,
+  work_us: int,
+  transfer_bytes: int,
+  device: DeviceAssignment,
+  strategy: ExecStrategy,
+  reason: PlacementReason,
+}
+
+/// Summary of one exact DDG antichain level (pairwise independent values).
+///
+/// ## Fields
+/// - [level]: Zero-based longest-path level index.
+/// - [values]: Deterministically ordered `ValueId`s in this antichain.
+/// - [total_work_us]: Sum of CPU work across all values in this level.
+/// - [max_work_us]: Maximum single-value work in this level.
+/// - [parallel_width]: Number of values in this antichain (`values.len`).
+/// - [gpu_offloaded]: Count of values offloaded to GPU.
+/// - [cpu_parallel]: Count of values placed on parallel CPU worker lanes.
+struct AntichainLevel {
+  level: int,
+  values: [int],
+  total_work_us: int,
+  max_work_us: int,
+  parallel_width: int,
+  gpu_offloaded: int,
+  cpu_parallel: int,
+}
+
+/// Complete certified antichain placement plan with framed BLAKE3 digest.
+///
+/// ## Fields
+/// - [profile]: Calibrated [PlacementProfile] used to generate this plan.
+/// - [unlock_digest]: Upstream `DdgUnlockReport` 32-byte digest.
+/// - [levels]: Exact DDG antichain decomposition (`0..<levels.len`).
+/// - [placements]: Per-value [NodePlacement] list sorted by `(level, value)`.
+/// - [max_antichain_width]: Maximum antichain width across all levels.
+/// - [total_work_us]: Total sequential CPU work `W` in microseconds.
+/// - [critical_path_us]: Critical-path span `D` in microseconds.
+/// - [estimated_makespan_us]: Estimated schedule makespan in microseconds.
+/// - [brent_speedup_x100]: Fixed-point speedup `100 * W / makespan` (`100` = `1.00x`).
+/// - [gpu_offloaded_count]: Total values offloaded to GPU kernels.
+/// - [cpu_parallel_count]: Total values placed on parallel CPU worker lanes.
+/// - [cryptosafe_pinned_count]: Total values pinned to `#cpuSerial` by `@cryptosafe` / `#secret`.
+/// - [plan_digest]: Canonical framed BLAKE3 `Digest` over the complete plan.
+struct PlacementPlan {
+  profile: PlacementProfile,
+  unlock_digest: Digest,
+  levels: [AntichainLevel],
+  placements: [NodePlacement],
+  max_antichain_width: int,
+  total_work_us: int,
+  critical_path_us: int,
+  estimated_makespan_us: int,
+  brent_speedup_x100: int,
+  gpu_offloaded_count: int,
+  cpu_parallel_count: int,
+  cryptosafe_pinned_count: int,
+  plan_digest: Digest,
+}
+
+/// Fail-closed errors returned by placement planning and verification.
+///
+/// ## Variants
+/// - [#invalidProfile]: Profile parameters violated calibrated hardware bounds.
+/// - [#ddgUnlockErr]: Upstream DDG rank or `TraceOrderCert` verification failed.
+/// - [#invalidZir]: Underlying `ZirModule` failed structural validation.
+/// - [#unknownSecretValue]: Secret-value annotation referenced an OOB `ValueId`.
+/// - [#planInvariantViolation]: Independent post-solve verification failed.
+type PlacementError = #invalidProfile(Utf8String)
+  | #ddgUnlockErr(Utf8String)
+  | #invalidZir(Utf8String)
+  | #unknownSecretValue(int)
+  | #planInvariantViolation(Utf8String);
+
+/// Fail-closed validation of [profile] invariants before placement solving.
+///
+/// ## Params
+/// - [profile]: Candidate [PlacementProfile].
+///
+/// ## Returns
+/// `#ok` iff valid, otherwise `#invalidProfile(reason)`.
+placement_profile_validate(profile: PlacementProfile) -> #ok | PlacementError = if profile.cpu_workers < 1
+  || profile.cpu_workers > 65536 {
+  #invalidProfile("cpu_workers must be in 1..=65536")
+} else if target_allows_parallel(profile.target) && profile.tau_fork_us < min_tau_fork_us() {
+  #invalidProfile("tau_fork_us must be >= 30 us on parallel targets")
+} else if profile.gpu_enabled && !target_supports_gpu(profile.target) {
+  #invalidProfile("gpu_enabled requires a GPU target kind")
+} else if profile.gpu_enabled && profile.pcie_bandwidth_bytes_per_us <= 0 {
+  #invalidProfile("pcie_bandwidth_bytes_per_us must be >= 1 when GPU is enabled")
+} else if profile.gpu_enabled && profile.gpu_speedup_x <= 0 {
+  #invalidProfile("gpu_speedup_x must be >= 1 when GPU is enabled")
+} else { #ok };
+
+/// Sentinel [NodePlacement] for safe out-of-bounds reads.
+///
+/// ## Returns
+/// Default [NodePlacement] with negative `value`.
+empty_node_placement() -> NodePlacement = NodePlacement(
+  value: -1,
+  level: 0,
+  upward_rank: 0,
+  work_us: 0,
+  transfer_bytes: 0,
+  device: #cpuSerial,
+  strategy: #serialInline,
+  reason: #singleTaskLevelSerial,
+);
+
+/// Sentinel [AntichainLevel] with typed empty `values` array.
+///
+/// ## Returns
+/// Default empty [AntichainLevel].
+empty_antichain_level() -> AntichainLevel = AntichainLevel(
+  level: 0,
+  values: [],
+  total_work_us: 0,
+  max_work_us: 0,
+  parallel_width: 0,
+  gpu_offloaded: 0,
+  cpu_parallel: 0,
+);

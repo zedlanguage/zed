@@ -1,0 +1,209 @@
+//! Augmented CLI dispatcher composing interactive `repl`, cached `test`/`doc`, and `zedc_lib`.
+//!
+//! Mirrors: crates/zedc/src/repl/cli.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import zedc.commands.{default_stack_limit, normalize_top_level_format_args};
+
+import zedc.core.text.{parse_uint_dec};
+
+import zedc.info_and_test.property.{PropertyOptions, property_options_default};
+
+import zedc.info_and_test.verdict.{CacheOptions, cache_options_default};
+
+import zedc.repl.{ReplArgs};
+
+import zedc.zedc_lib.{command_wants_json, execute_cli_pure};
+
+import zedc.zedc_lib_parse.{parse_cli_args};
+
+import zedc.zedc_lib_parse_tools.{cli_need_val};
+
+import zedc.zedc_lib_types.{Cli};
+
+/// Routed CLI invocation produced by `repl.cli` augmentation.
+///
+/// ## Variants
+/// - `#routeRepl(ReplArgs)`: Interactive/batch `zedc repl` session.
+/// - `#routeTest(Cli, CacheOptions, PropertyOptions)`: `zedc test` with cache and property flags.
+/// - `#routeDoc(Cli, CacheOptions)`: `zedc doc` with verdict cache flags.
+/// - `#routeStandard(Cli)`: Standard target/subcommand execution.
+type CliRoute = #routeRepl(ReplArgs)
+  | #routeTest(Cli, CacheOptions, PropertyOptions)
+  | #routeDoc(Cli, CacheOptions)
+  | #routeStandard(Cli);
+
+/// Parses `zedc repl` subcommand flags (`--batch`, `--json`, `--dot-assign`, `--stack-limit`).
+local parse_repl_args(args: [Utf8String]) -> #ok(ReplArgs) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .batch = false;
+    initial .json = false;
+    initial .dot = false;
+    initial .sl = default_stack_limit();
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--batch" {
+      batch' = true;
+      i' = i + 1;
+    } else if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if tok == "--dot-assign" {
+      dot' = true;
+      i' = i + 1;
+    } else if tok == "--stack-limit" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> match parse_uint_dec(v) {
+          #none -> {
+            err' = "invalid `--stack-limit`";
+          },
+          n -> {
+            sl' = n;
+            i' = i + 2;
+          },
+        },
+      };
+    } else {
+      err' = "unknown `repl` flag `" ++ tok ++ "`";
+    };
+  };
+  match st.err {
+    #none -> #ok(ReplArgs(batch: st.batch, json: st.json, dot_assign: st.dot, stack_limit: st.sl)),
+    e -> #err(e),
+  }
+}
+
+/// Extracts augmented `CacheOptions` and `PropertyOptions` from a `test` or `doc` argument slice.
+local extract_cache_and_prop_opts(args: [Utf8String]) -> #ok((CacheOptions, PropertyOptions))
+  | #err(Utf8String) {
+  def_c = cache_options_default();
+  def_p = property_options_default();
+  st = loop {
+    initial i = 0;
+    initial .no_c = def_c.no_cache;
+    initial .cdir = def_c.cache_dir;
+    initial .seed = def_p.seed;
+    initial .trials = def_p.trials;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--no-cache" {
+      no_c' = true;
+      i' = i + 1;
+    } else if tok == "--cache-dir" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> {
+          cdir' = v;
+          i' = i + 2;
+        },
+      };
+    } else if tok == "--seed" || tok == "--trials" {
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> match parse_uint_dec(v) {
+          #none -> {
+            err' = "invalid integer for `" ++ tok ++ "`";
+          },
+          n -> {
+            if tok == "--seed" {
+              seed' = n;
+            } else {
+              trials' = n;
+            };
+            i' = i + 2;
+          },
+        },
+      };
+    } else {
+      i' = i + 1;
+    };
+  };
+  match st.err {
+    #none -> {
+      co = CacheOptions(no_cache: st.no_c, cache_dir: st.cdir);
+      po = PropertyOptions(seed: st.seed, trials: st.trials);
+      #ok((co, po))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Parses and routes `raw_argv` across `repl`, augmented `test`/`doc`, and standard `zedc` commands.
+///
+/// Mirrors `repl::cli::execute` routing logic 1-to-1.
+///
+/// ## Params
+/// - [raw_argv]: Command-line tokens (`["zedc", ...]`).
+///
+/// ## Returns
+/// `#ok((CliRoute, wants_json))` or `#err(reason)`.
+route_augmented_cli(raw_argv: [Utf8String]) -> #ok((CliRoute, bool)) | #err(Utf8String) {
+  argv = normalize_top_level_format_args(raw_argv);
+  if argv.len >= 2 && (argv[1] else #outOfBounds -> "") == "repl" {
+    rest = argv.slice(2, argv.len);
+    match parse_repl_args(rest) { #err(e) -> #err(e), #ok(opts) -> #ok((#routeRepl(opts), opts.json)) }
+  } else {
+    match parse_cli_args(argv) {
+      #err(e) -> #err(e),
+      #ok(cli) -> {
+        wants_json = command_wants_json(cli.command);
+        no_target = match cli.target { #none -> true, _ -> false } && !cli.wasi && !cli.standalone;
+        if no_target {
+          match cli.command {
+            #testCmd(_) -> match extract_cache_and_prop_opts(argv.slice(2, argv.len)) {
+              #err(e) -> #err(e),
+              #ok(pair) -> {
+                (cache, props) = pair;
+                #ok((#routeTest(cli, cache, props), wants_json))
+              },
+            },
+            #tooling(#toolDoc(_)) -> match extract_cache_and_prop_opts(argv.slice(2, argv.len)) {
+              #err(e) -> #err(e),
+              #ok(pair) -> {
+                (cache, _props) = pair;
+                #ok((#routeDoc(cli, cache), wants_json))
+              },
+            },
+            _ -> #ok((#routeStandard(cli), wants_json)),
+          }
+        } else { #ok((#routeStandard(cli), wants_json)) }
+      },
+    }
+  }
+}
+
+/// Dispatches `raw_argv` purely against virtual [files], returning `(#ok(out) | #err(msg), wants_json)`.
+///
+/// Mirrors `repl::cli::dispatch`.
+///
+/// ## Params
+/// - [raw_argv]: Command-line tokens.
+/// - [files]: Virtual file contents map.
+///
+/// ## Returns
+/// `(result, wants_json)` pair.
+dispatch_cli_pure(raw_argv: [Utf8String], files: Map(Utf8String, Utf8String)) -> (
+  #ok(Utf8String) | #err(Utf8String),
+  bool,
+) = match route_augmented_cli(raw_argv) {
+  #err(e) -> (#err(e), false),
+  #ok(pair) -> {
+    (route, wants_json) = pair;
+    res = match route {
+      #routeRepl(_) -> #ok(""),
+      #routeTest(cli, _c, _p) -> execute_cli_pure(cli, files),
+      #routeDoc(cli, _c) -> execute_cli_pure(cli, files),
+      #routeStandard(cli) -> execute_cli_pure(cli, files),
+    };
+    (res, wants_json)
+  },
+};

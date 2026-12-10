@@ -1,0 +1,336 @@
+//! Generation-buffer step, predicate, and array-slot helpers for `opt.converge.analyze_loop`.
+//!
+//! Mirrors: crates/zed-opt/src/converge/analyze_loop.rs (shared step helpers) in pure `SyntaxMode::DotAssign`
+//! Zed directly over live `zir.*`, shared by `analyze_loop` and `analyze_loop_break`.
+//!
+//! ## Invariants
+//! - Each helper returns `ok == false` or `-1` on the first mismatch.
+//! - Generation-buffer reads are recognized only at the slot index taken from the loop seed.
+
+import opt.converge.analyze_util.{
+  def_of,
+  find_pos,
+  map_call_args_to_slots,
+  match_atom_const,
+  match_int_const,
+  node_ins,
+  node_kind_opt,
+  node_outs,
+  peel_load_param,
+};
+
+import opt.converge.types.{ArgSlot, ModuleSummary};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{Region, ZirModule};
+
+/// Checks whether binary comparison node [nid] compares peeled [x] and [y] in either operand order.
+///
+/// Mirrors `cmp_pair` in `crates/zed-opt/src/converge/analyze_loop.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [nid]: Comparison `NodeId`.
+/// - [x]: First expected `ValueId`.
+/// - [y]: Second expected `ValueId`.
+///
+/// ## Returns
+/// `true` iff `[nid]` inputs match `(x, y)` or `(y, x)` after peeling `#loadParam`.
+cmp_pair(module: ZirModule, def_node: [int], nid: int, x: int, y: int) -> bool {
+  ins = node_ins(module, nid);
+  if ins.len != 2 { false } else {
+    a = peel_load_param(module, def_node, get_int(ins, 0, -1));
+    b = peel_load_param(module, def_node, get_int(ins, 1, -1));
+    a == x && b == y || a == y && b == x
+  }
+}
+
+/// Checks whether [cont_v] computes `old_cur != next_v` or `!(old_cur == next_v)`.
+///
+/// Mirrors `is_fixpoint_continue_pred` in `crates/zed-opt/src/converge/analyze_loop.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [cont_v]: `#theta` continue predicate `ValueId`.
+/// - [old_cur]: Pre-step state `ValueId`.
+/// - [next_v]: Post-step state `ValueId`.
+///
+/// ## Returns
+/// `true` iff [cont_v] continues strictly while `old_cur != next_v`.
+is_fixpoint_continue_pred(
+  module: ZirModule,
+  def_node: [int],
+  cont_v: int,
+  old_cur: int,
+  next_v: int,
+) -> bool {
+  nid = def_of(def_node, cont_v);
+  match node_kind_opt(module, nid) {
+    #some(#prim(#ne)) -> cmp_pair(module, def_node, nid, old_cur, next_v),
+    #some(#prim(#not)) -> {
+      ins = node_ins(module, nid);
+      if ins.len >= 1 {
+        inid = def_of(def_node, get_int(ins, 0, -1));
+        match node_kind_opt(module, inid) {
+          #some(#prim(#eq)) -> cmp_pair(module, def_node, inid, old_cur, next_v),
+          _ -> false,
+        }
+      } else { false }
+    },
+    _ -> false,
+  }
+}
+
+/// Extracts `(gen_buf_v, slot_idx)` from a loop-exposed record field or direct `#arrayGet(buf, idx)`.
+///
+/// Mirrors `extract_gen_var_result` in `crates/zed-opt/src/converge/analyze_loop.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [summary]: Precomputed `ModuleSummary`.
+/// - [res_vid]: Function exit `ValueId`.
+///
+/// ## Returns
+/// Tuple `(ok, gen_buf_v, slot_idx)`.
+extract_gen_var_result(module: ZirModule, summary: ModuleSummary, res_vid: int) -> (bool, int, int) {
+  cur0 = peel_load_param(module, summary.def_node, res_vid);
+  nid = def_of(summary.def_node, cur0);
+  ins = node_ins(module, nid);
+  cur = match node_kind_opt(module, nid) {
+    #some(#prim(#recordGet(field_sym))) -> if ins.len >= 1 {
+      rnid = def_of(summary.def_node, get_int(ins, 0, -1));
+      match node_kind_opt(module, rnid) {
+        #some(#prim(#recordMake)) -> {
+          rins = node_ins(module, rnid);
+          loop {
+            initial idx = 0;
+            initial .found_v = cur0;
+            initial done = false;
+            while idx + 1 < rins.len && !done;
+            (ok_a, sym) = match_atom_const(module, summary.def_node, get_int(rins, idx, -1));
+            if ok_a && sym == field_sym.raw {
+              found_v' = peel_load_param(module, summary.def_node, get_int(rins, idx + 1, -1));
+              done' = true;
+            } else {
+              idx' = idx + 2;
+            };
+          }.found_v
+        },
+        _ -> cur0,
+      }
+    } else { cur0 },
+    _ -> cur0,
+  };
+  get_nid = def_of(summary.def_node, cur);
+  gins = node_ins(module, get_nid);
+  match node_kind_opt(module, get_nid) {
+    #some(#prim(#arrayGet)) -> if gins.len == 2 {
+      (ok_i, slot_idx) = match_int_const(module, summary.def_node, get_int(gins, 1, -1));
+      if ok_i && slot_idx >= 0 {
+        (true, peel_load_param(module, summary.def_node, get_int(gins, 0, -1)), slot_idx)
+      } else { (false, -1, 0) }
+    } else { (false, -1, 0) },
+    _ -> (false, -1, 0),
+  }
+}
+
+/// Reads constant element [slot_idx] from an `#arrayMake` literal producing [arr_val].
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [arr_val]: Candidate `#arrayMake` `ValueId`.
+/// - [slot_idx]: Element index.
+///
+/// ## Returns
+/// Peeled element `ValueId`, or `-1` when not an `#arrayMake` of sufficient length.
+extract_array_elem_init(module: ZirModule, def_node: [int], arr_val: int, slot_idx: int) -> int {
+  nid = def_of(def_node, arr_val);
+  match node_kind_opt(module, nid) {
+    #some(#prim(#arrayMake)) -> {
+      ins = node_ins(module, nid);
+      if slot_idx >= 0 && slot_idx < ins.len {
+        peel_load_param(module, def_node, get_int(ins, slot_idx, -1))
+      } else { -1 }
+    },
+    _ -> -1,
+  }
+}
+
+/// Returns `true` iff [val] is `#arrayGet(arr_val, slot_idx)`.
+local is_array_get_slot(module: ZirModule, def_node: [int], val: int, arr_val: int, slot_idx: int) -> bool {
+  nid = def_of(def_node, val);
+  ins = node_ins(module, nid);
+  match node_kind_opt(module, nid) {
+    #some(#prim(#arrayGet)) -> if ins.len == 2 {
+      (ok_i, idx) = match_int_const(module, def_node, get_int(ins, 1, -1));
+      ok_i && idx == slot_idx && peel_load_param(module, def_node, get_int(ins, 0, -1)) == arr_val
+    } else { false },
+    _ -> false,
+  }
+}
+
+/// Extracts `(th_nid, tbody, gs_slot, cur_param_idx)` from a `#theta`-produced generation buffer.
+///
+/// Mirrors `extract_theta_from_gen_buf` in `crates/zed-opt/src/converge/analyze_loop.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [summary]: Precomputed `ModuleSummary`.
+/// - [fn_params]: Enclosing function parameter `ValueId`s.
+/// - [gen_buf_v]: Generation buffer `ValueId`.
+/// - [slot_idx]: State slot inside [gen_buf_v].
+///
+/// ## Returns
+/// Tuple `(ok, th_nid, tbody, gs_slot, cur_param_idx)`.
+extract_theta_from_gen_buf(
+  module: ZirModule,
+  summary: ModuleSummary,
+  fn_params: [int],
+  gen_buf_v: int,
+  slot_idx: int,
+) -> (bool, int, int, int, int) {
+  th_nid = def_of(summary.def_node, gen_buf_v);
+  match node_kind_opt(module, th_nid) {
+    #some(#theta(tbody)) -> {
+      gs_slot = find_pos(node_outs(module, th_nid), gen_buf_v);
+      th_ins = node_ins(module, th_nid);
+      if gs_slot < 0 || gs_slot >= th_ins.len { (false, -1, -1, 0, 0) } else {
+        init_gs = get_int(th_ins, gs_slot, -1);
+        cur_vid = extract_array_elem_init(module, summary.def_node, init_gs, slot_idx);
+        cur_idx = find_pos(fn_params, cur_vid);
+        if cur_vid < 0 || cur_idx < 0 { (false, -1, -1, 0, 0) } else {
+          (true, th_nid, tbody, gs_slot, cur_idx)
+        }
+      }
+    },
+    _ -> (false, -1, -1, 0, 0),
+  }
+}
+
+/// Verifies that [next_v] is a direct call to a pure non-recursive step helper reading `p_gs[slot_idx]`.
+///
+/// Mirrors `verify_step_apply_val` in `crates/zed-opt/src/converge/analyze_loop.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [summary]: Precomputed `ModuleSummary`.
+/// - [fid]: Enclosing `FuncId`.
+/// - [fn_params]: Enclosing function parameter `ValueId`s.
+/// - [p_gs]: `ThetaBody` generation-buffer parameter `ValueId`.
+/// - [slot_idx]: State slot index inside [p_gs].
+/// - [next_v]: Candidate next-state `ValueId`.
+///
+/// ## Returns
+/// Tuple `(ok, step_callee, slots, old_cur)`.
+verify_step_apply_val(
+  module: ZirModule,
+  summary: ModuleSummary,
+  fid: int,
+  fn_params: [int],
+  p_gs: int,
+  slot_idx: int,
+  next_v: int,
+) -> (bool, int, [ArgSlot], int) {
+  app_nid = def_of(summary.def_node, next_v);
+  match node_kind_opt(module, app_nid) {
+    #some(#apply(#direct(callee))) -> if callee == fid || !get_bool(summary.pure_nonrec, callee, false) {
+      (false, -1, [], -1)
+    } else {
+      raw_ins = node_ins(module, app_nid);
+      app_ins = loop i {
+        initial .out: [int] = [];
+        while i < raw_ins.len;
+        out' = out.push(peel_load_param(module, summary.def_node, get_int(raw_ins, i, -1)));
+      }.out;
+      old_cur = loop i {
+        initial .found_v = -1;
+        while i < app_ins.len && found_v < 0;
+        v = get_int(app_ins, i, -1);
+        if is_array_get_slot(module, summary.def_node, v, p_gs, slot_idx) {
+          found_v' = v;
+        };
+      }.found_v;
+      if old_cur < 0 { (false, -1, [], -1) } else {
+        (ok_m, slots) = map_call_args_to_slots(app_ins, fn_params, old_cur);
+        if ok_m then (true, callee, slots, old_cur) else (false, -1, [], -1)
+      }
+    },
+    _ -> (false, -1, [], -1),
+  }
+}
+
+/// Extracts the single-step update `p_gs[slot_idx] <- step(env..., old_cur)` inside a flat `ThetaBody`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [summary]: Precomputed `ModuleSummary`.
+/// - [fid]: Enclosing `FuncId`.
+/// - [fn_params]: Function parameters.
+/// - [tbody]: `ThetaBody` `RegionId`.
+/// - [gs_slot]: Generation-buffer slot in [tbody].
+/// - [slot_idx]: Element index inside generation buffer.
+///
+/// ## Returns
+/// Tuple `(ok, step_callee, slots, old_cur, next_v)`.
+extract_gen_theta_step(
+  module: ZirModule,
+  summary: ModuleSummary,
+  fid: int,
+  fn_params: [int],
+  tbody: int,
+  gs_slot: int,
+  slot_idx: int,
+) -> (bool, int, [ArgSlot], int, int) {
+  treg: Region = module.regions[tbody] else #outOfBounds -> default_region();
+  has_nested = loop i {
+    initial .nested = false;
+    while i < treg.nodes.len && !nested;
+    is_ctrl = match node_kind_opt(module, get_int(treg.nodes, i, -1)) {
+      #some(#gamma(_)) -> true,
+      #some(#theta(_)) -> true,
+      _ -> false,
+    };
+    if is_ctrl {
+      nested' = true;
+    };
+  }.nested;
+  if treg.params.len <= gs_slot || treg.results.len <= gs_slot + 1 || has_nested {
+    (false, -1, [], -1, -1)
+  } else {
+    p_gs = get_int(treg.params, gs_slot, -1);
+    set_nid = def_of(summary.def_node, get_int(treg.results, gs_slot + 1, -1));
+    sins = node_ins(module, set_nid);
+    next_v = match node_kind_opt(module, set_nid) {
+      #some(#prim(#arraySet)) -> if sins.len == 3 {
+        (ok_i, idx) = match_int_const(module, summary.def_node, get_int(sins, 1, -1));
+        if ok_i
+          && idx == slot_idx
+          && peel_load_param(module, summary.def_node, get_int(sins, 0, -1)) == p_gs {
+          peel_load_param(module, summary.def_node, get_int(sins, 2, -1))
+        } else { -1 }
+      } else { -1 },
+      #some(#prim(#arrayMake)) -> if slot_idx >= 0 && slot_idx < sins.len {
+        peel_load_param(module, summary.def_node, get_int(sins, slot_idx, -1))
+      } else { -1 },
+      _ -> -1,
+    };
+    if next_v < 0 { (false, -1, [], -1, -1) } else {
+      (ok_s, callee, slots, old_cur) = verify_step_apply_val(
+        module,
+        summary,
+        fid,
+        fn_params,
+        p_gs,
+        slot_idx,
+        next_v,
+      );
+      if ok_s then (true, callee, slots, old_cur, next_v) else (false, -1, [], -1, -1)
+    }
+  }
+}

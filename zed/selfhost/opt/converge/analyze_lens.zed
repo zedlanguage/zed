@@ -1,0 +1,398 @@
+//! Single-pass `O(V)` known-array-length dataflow analysis for `opt.converge.analyze_safety`.
+//!
+//! Mirrors: crates/zed-opt/src/converge/analyze_lens.rs in pure `SyntaxMode::DotAssign` Zed directly over
+//! live `zir.*` and built-in `Map(int, int)`, enforcing sound branch-minimum intersection on `#gamma` and
+//! inductive back-edge preservation on `#theta`.
+//!
+//! ## Invariants
+//! - Every recorded length is a proven lower bound (`len(v) >= k`).
+//! - `#gamma` outputs take the minimum over all branches (failing closed if any branch is unknown).
+//! - `#theta` slots preserve their bound only when every back-edge path inductively maintains it.
+
+import opt.converge.analyze_util.{
+  def_of,
+  find_pos,
+  match_int_const,
+  node_ins,
+  node_kind_opt,
+  node_outs,
+  peel_load_param,
+  push_all_child_regions,
+  region_nodes,
+  resolve_in_region,
+};
+
+import opt.laws.op_mask.{region_slice_arr};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{NodeKind};
+
+/// Worklist step for iterative region traversal (`is_finish == false` -> Region, `true` -> FinishGamma).
+///
+/// ## Fields
+/// - [is_finish]: `false` for `Region(rid, idx)`, `true` for `FinishGamma(nid)`.
+/// - [id]: `RegionId` or `#gamma` `NodeId`.
+/// - [idx]: Resume index inside region nodes (`0` for `FinishGamma`).
+struct LenStep { is_finish: bool, id: int, idx: int }
+
+/// Looks up the proven array length lower bound for [val] (peeling `#loadParam`), or `-1` if unknown.
+local lookup_len(module: ZirModule, def_node: [int], lens: Map(int, int), val: int) -> int {
+  p = peel_load_param(module, def_node, val);
+  lens.get(p) else #notFound -> -1
+}
+
+/// Returns `true` iff constant index [idx_val] is statically proven strictly below `known_lens[arr]`.
+///
+/// Mirrors `array_idx_in_bounds` in `crates/zed-opt/src/converge/analyze_lens.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [known_lens]: Proven length table from [collect_known_array_lens].
+/// - [arr_val]: Array `ValueId`.
+/// - [idx_val]: Index `ValueId`.
+///
+/// ## Returns
+/// `true` iff `0 <= idx < known_lens[arr]`.
+array_idx_in_bounds(
+  module: ZirModule,
+  def_node: [int],
+  known_lens: Map(int, int),
+  arr_val: int,
+  idx_val: int,
+) -> bool {
+  (ok_i, idx) = match_int_const(module, def_node, idx_val);
+  if !ok_i || idx < 0 { false } else {
+    len = lookup_len(module, def_node, known_lens, arr_val);
+    len >= 0 && idx < len
+  }
+}
+
+/// Work item for `theta_slot_preserves_len` tracing back-edge preservation across `#arraySet`/`#gamma`.
+///
+/// ## Fields
+/// - [raw]: Candidate `ValueId`.
+/// - [has_enc]: `true` when inside a `#gamma` branch.
+/// - [br]: Enclosing branch `RegionId`.
+/// - [gn]: Enclosing `#gamma` `NodeId`.
+struct SlotWork { raw: int, has_enc: bool, br: int, gn: int }
+
+/// Advances one producer node [dn] during `#theta` back-edge length-preservation checking.
+local step_theta_slot_node(
+  module: ZirModule,
+  def_node: [int],
+  item: SlotWork,
+  cur: int,
+  dn: int,
+  need_len: int,
+  w0: [SlotWork],
+) -> (bool, [SlotWork]) {
+  dins = node_ins(module, dn);
+  match node_kind_opt(module, dn) {
+    #some(#prim(#arrayMake)) -> (dins.len >= need_len, w0),
+    #some(#prim(#arraySet)) -> if dins.len == 3 {
+      (ok_i, idx) = match_int_const(module, def_node, get_int(dins, 1, -1));
+      if ok_i && idx >= 0 && idx < need_len {
+        (true, w0.push(SlotWork(raw: get_int(dins, 0, -1), has_enc: item.has_enc, br: item.br, gn: item.gn)))
+      } else { (false, w0) }
+    } else { (false, w0) },
+    #some(#gamma(branches)) -> {
+      brs = region_slice_arr(module, branches);
+      pos = find_pos(node_outs(module, dn), cur);
+      if brs.len == 0 || pos < 0 { (false, w0) } else {
+        pushed = loop j {
+          initial .w = w0;
+          initial .gok = true;
+          while j < brs.len && gok;
+          br = get_int(brs, j, -1);
+          breg: Region = module.regions[br] else #outOfBounds -> default_region();
+          if pos >= breg.results.len {
+            gok' = false;
+          } else {
+            rv = get_int(breg.results, pos, -1);
+            w' = w.push(SlotWork(raw: rv, has_enc: true, br:, gn: dn));
+          };
+        };
+        (pushed.gok, pushed.w)
+      }
+    },
+    _ -> (false, w0),
+  }
+}
+
+/// Proves that `#theta` back-edge [next_v] inductively preserves length `>= need_len` for [param_v].
+local theta_slot_preserves_len(
+  module: ZirModule,
+  def_node: [int],
+  lens: Map(int, int),
+  param_v: int,
+  next_v: int,
+  need_len: int,
+) -> bool {
+  empty_vis: Map(int, bool) = Map();
+  loop {
+    initial work: [SlotWork] = [SlotWork(raw: next_v, has_enc: false, br: -1, gn: -1)];
+    initial visited = empty_vis;
+    initial .ok = true;
+    while work.len > 0 && ok;
+    top = work.len - 1;
+    item: SlotWork = work[top] else #outOfBounds -> SlotWork(raw: -1, has_enc: false, br: -1, gn: -1);
+    w0 = work.slice(0, top);
+    cur = if item.has_enc {
+      gins = node_ins(module, item.gn);
+      fwd = if gins.len >= 1 then gins.slice(1, gins.len) else [];
+      resolve_in_region(module, def_node, item.br, item.raw, fwd)
+    } else { peel_load_param(module, def_node, item.raw) };
+    known = lens.get(cur) else #notFound -> -1;
+    if cur == param_v || known >= need_len || visited.contains(cur) {
+      work' = w0;
+    } else {
+      visited' = visited.set(cur, true);
+      dn = def_of(def_node, cur);
+      if dn < 0 {
+        ok' = false;
+      } else {
+        (step_ok, w1) = step_theta_slot_node(module, def_node, item, cur, dn, need_len, w0);
+        if step_ok {
+          work' = w1;
+        } else {
+          ok' = false;
+        };
+      };
+    };
+  }.ok
+}
+
+/// Propagates proven array lengths across a `#theta` node when back-edges preserve length.
+local propagate_theta_array_lens(
+  module: ZirModule,
+  def_node: [int],
+  body: int,
+  ins: [int],
+  outs: [int],
+  lens: Map(int, int),
+) -> Map(int, int) {
+  treg: Region = module.regions[body] else #outOfBounds -> default_region();
+  loop i {
+    initial .acc = lens;
+    while i < ins.len;
+    l = lookup_len(module, def_node, acc, get_int(ins, i, -1));
+    if l >= 0 && i < treg.params.len && i + 1 < treg.results.len {
+      p = get_int(treg.params, i, -1);
+      nv = get_int(treg.results, i + 1, -1);
+      if theta_slot_preserves_len(module, def_node, acc, p, nv, l) {
+        a1 = acc.set(p, l);
+        acc' = if i < outs.len then a1.set(get_int(outs, i, -1), l) else a1;
+      };
+    };
+  }.acc
+}
+
+/// Intersects proven array lengths across all branches of a `#gamma` node onto its outputs.
+local finish_gamma_array_lens(module: ZirModule, def_node: [int], nid: int, lens: Map(int, int)) -> Map(
+  int,
+  int,
+) = match node_kind_opt(module, nid) {
+  #some(#gamma(branches)) -> {
+    brs = region_slice_arr(module, branches);
+    outs = node_outs(module, nid);
+    loop j {
+      initial .acc = lens;
+      while j < outs.len;
+      go = get_int(outs, j, -1);
+      ml = loop bi {
+        initial .has = false;
+        initial .min_v = 0;
+        initial .ok = brs.len > 0;
+        while bi < brs.len && ok;
+        breg: Region = module.regions[get_int(brs, bi, -1)] else #outOfBounds -> default_region();
+        if j >= breg.results.len {
+          ok' = false;
+        } else {
+          bl = lookup_len(module, def_node, acc, get_int(breg.results, j, -1));
+          if bl < 0 {
+            ok' = false;
+          } else if !has || bl < min_v {
+            has' = true;
+            min_v' = bl;
+          };
+        };
+      };
+      if ml.ok && ml.has {
+        acc' = acc.set(go, ml.min_v);
+      };
+    }.acc
+  },
+  _ -> lens,
+};
+
+/// Propagates outer known array lengths into `#gamma` branch parameters and schedules branch traversal.
+local enter_gamma_array_lens(
+  module: ZirModule,
+  def_node: [int],
+  st_id: int,
+  next_idx: int,
+  nid: int,
+  ins: [int],
+  brs: [int],
+  lm: Map(int, int),
+  sk: [LenStep],
+) -> (Map(int, int), [LenStep]) {
+  fwd = if ins.len >= 1 then ins.slice(1, ins.len) else [];
+  lm1 = loop bi {
+    initial .m = lm;
+    while bi < brs.len;
+    breg: Region = module.regions[get_int(brs, bi, -1)] else #outOfBounds -> default_region();
+    lim = if fwd.len < breg.params.len then fwd.len else breg.params.len;
+    m' = loop fi {
+      initial .mi = m;
+      while fi < lim;
+      fl = lookup_len(module, def_node, mi, get_int(fwd, fi, -1));
+      if fl >= 0 {
+        mi' = mi.set(get_int(breg.params, fi, -1), fl);
+      };
+    }.mi;
+  }.m;
+  sk1 = sk
+    .push(LenStep(is_finish: false, id: st_id, idx: next_idx))
+    .push(LenStep(is_finish: true, id: nid, idx: 0));
+  sk2 = loop {
+    initial bi = brs.len - 1;
+    initial .sp = sk1;
+    while bi >= 0;
+    sp' = sp.push(LenStep(is_finish: false, id: get_int(brs, bi, -1), idx: 0));
+    bi' = bi - 1;
+  }.sp;
+  (lm1, sk2)
+}
+
+/// Pushes resume step for [rid] at [next_idx] followed by all child regions of [k] in reverse order.
+local push_else_handle_steps(
+  module: ZirModule,
+  rid: int,
+  next_idx: int,
+  k: NodeKind,
+  sk: [LenStep],
+) -> [LenStep] {
+  ch = push_all_child_regions(module, k, []);
+  sk1 = sk.push(LenStep(is_finish: false, id: rid, idx: next_idx));
+  loop {
+    initial ci = ch.len - 1;
+    initial .sp = sk1;
+    while ci >= 0;
+    sp' = sp.push(LenStep(is_finish: false, id: get_int(ch, ci, -1), idx: 0));
+    ci' = ci - 1;
+  }.sp
+}
+
+/// Scans nodes of region [rid] from [start_idx] until completion or nested child-region suspension.
+local step_region_array_lens(
+  module: ZirModule,
+  def_node: [int],
+  rid: int,
+  start_idx: int,
+  lens: Map(int, int),
+  s0: [LenStep],
+) -> (Map(int, int), [LenStep]) {
+  ns = region_nodes(module, rid);
+  step = loop {
+    initial i = start_idx;
+    initial .lm = lens;
+    initial .sk = s0;
+    initial paused = false;
+    while i < ns.len && !paused;
+    nid = get_int(ns, i, -1);
+    ins = node_ins(module, nid);
+    outs = node_outs(module, nid);
+    match node_kind_opt(module, nid) {
+      #some(#prim(#arrayMake)) -> {
+        if outs.len >= 1 {
+          lm' = lm.set(get_int(outs, 0, -1), ins.len);
+        };
+        i' = i + 1;
+      },
+      #some(#prim(#arraySet)) -> {
+        if ins.len == 3 && outs.len >= 1 {
+          l = lookup_len(module, def_node, lm, get_int(ins, 0, -1));
+          (ok_i, idx_v) = match_int_const(module, def_node, get_int(ins, 1, -1));
+          if l >= 0 && ok_i && idx_v >= 0 && idx_v < l {
+            lm' = lm.set(get_int(outs, 0, -1), l);
+          };
+        };
+        i' = i + 1;
+      },
+      #some(#gamma(branches)) -> {
+        (lm1, sk1) = enter_gamma_array_lens(
+          module,
+          def_node,
+          rid,
+          i + 1,
+          nid,
+          ins,
+          region_slice_arr(module, branches),
+          lm,
+          sk,
+        );
+        lm' = lm1;
+        sk' = sk1;
+        paused' = true;
+      },
+      #some(#theta(body)) -> {
+        lm' = propagate_theta_array_lens(module, def_node, body, ins, outs, lm);
+        sk' = sk
+          .push(LenStep(is_finish: false, id: rid, idx: i + 1))
+          .push(LenStep(is_finish: false, id: body, idx: 0));
+        paused' = true;
+      },
+      #some(k) -> match k {
+        #elseHandle(_, _, _) -> {
+          sk' = push_else_handle_steps(module, rid, i + 1, k, sk);
+          paused' = true;
+        },
+        _ -> {
+          i' = i + 1;
+        },
+      },
+      #none -> {
+        i' = i + 1;
+      },
+    };
+  };
+  (step.lm, step.sk)
+}
+
+/// Computes proven array length lower bounds (`len(v) >= k`) in [root] in strict `O(V)` time.
+///
+/// Mirrors `collect_known_array_lens` in `crates/zed-opt/src/converge/analyze_lens.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [root]: Root `RegionId`.
+///
+/// ## Returns
+/// `Map(int, int)` mapping `ValueId` to proven minimum array length.
+collect_known_array_lens(module: ZirModule, def_node: [int], root: int) -> Map(int, int) {
+  empty_lens: Map(int, int) = Map();
+  loop {
+    initial stack: [LenStep] = [LenStep(is_finish: false, id: root, idx: 0)];
+    initial .lens = empty_lens;
+    while stack.len > 0;
+    top = stack.len - 1;
+    st: LenStep = stack[top] else #outOfBounds -> LenStep(is_finish: false, id: -1, idx: 0);
+    s0 = stack.slice(0, top);
+    if st.is_finish {
+      lens' = finish_gamma_array_lens(module, def_node, st.id, lens);
+      stack' = s0;
+    } else {
+      (l1, s1) = step_region_array_lens(module, def_node, st.id, st.idx, lens, s0);
+      lens' = l1;
+      stack' = s1;
+    };
+  }.lens
+}

@@ -60,7 +60,7 @@ local demand_list_from_pairs(packed: [int], stride: int) -> DemandList {
     while i < sorted.len;
     p = get_int(sorted, i, 0);
     // `stride` is at least 1, so the zero-divisor arm never runs.
-    t = p / stride else #divByZero -> 0;
+    t = p div stride else #divByZero -> 0;
     c = p - t * stride;
     if ts.len == 0 || get_int(ts, ts.len - 1, -1) != t {
       ts' = ts.push(t);

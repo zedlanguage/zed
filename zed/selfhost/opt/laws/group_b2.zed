@@ -1,0 +1,361 @@
+//! Group B2 Law 10 (`MapReduceFusion`) and shared `b2_*` re-exports of fold/scan helpers.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_b2.rs (`L1-280`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed
+//! directly over live `ZirModule`. Law 11 (`DeadPruning`) lives in `opt.laws.group_b2_prune`.
+
+import opt.fold_plan.{FoldIdentity};
+
+import opt.laws.clone.{node_span, set_region_results};
+
+import opt.laws.group_a1.{collect_prim_nodes, is_identity_lambda};
+
+import opt.laws.group_b2_helpers.{
+  FastScanPrim,
+  ThetaNodeTriple,
+  b2_type_eq,
+  collect_theta_nodes,
+  const_i64,
+  fast_scan_prim,
+  init_is_identity_val,
+  is_callable_binary_fn,
+  is_collection_type,
+  is_concrete_non_atom_type,
+  is_fast_step_sentinel,
+  is_nonempty_array_cond,
+  prim_inputs,
+  static_empty_collection,
+};
+
+import opt.laws.group_b2_monoid.{ClassifiedMonoid, classify_prim_monoid, classify_scan_monoid};
+
+import opt.laws.guards.{
+  debug_filter_allows,
+  is_pure_total_lambda_val,
+  lambda_arity,
+  lambda_body_of,
+  region_cannot_fail,
+};
+
+import opt.laws.index.{ModuleIndex, RegionNodePair, idx_is_single_use, idx_producer, idx_remap_of};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_visit,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{
+  batch_create_region,
+  batch_emit_apply_indirect,
+  batch_emit_const,
+  batch_emit_lambda,
+  batch_emit_prim,
+};
+
+import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Packed `#prefixScan` strategy bitmask (`3 << 2 = 12`).
+local scan_strategy_mask() -> int = 12;
+
+/// Packed `#prefixScan` fast-op bitmask (`0x1F << 5 = 992`).
+local scan_fast_op_mask() -> int = 992;
+
+/// Checks all Law 10 (`MapReduceFusion`) eligibility guards for `#prefixScan(#reindex(...))`.
+///
+/// Mirrors `group_b2.rs::is_map_reduce_eligible`: requires an explicit identity key lambda (never trusting
+/// remap certificates alone) and a non-failing 1-arg value transform with a pure-total step lambda.
+local is_map_reduce_eligible(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  r_nid: int,
+  r_in: [int],
+  inputs: [int],
+  sp_r: Span,
+  sp_n: Span,
+) -> bool {
+  if batch_is_dead(batch, r_nid) || r_nid < 0 || r_nid >= m.nodes.len { false } else {
+    r_nd = m.nodes[r_nid] else #outOfBounds -> default_node();
+    remap_ok = match idx_remap_of(idx, m, r_nid) {
+      #some(info) -> !info.may_collide && r_in.len == 3 && is_identity_lambda(m, idx, get_int(r_in, 1, -1)),
+      #none -> false,
+    };
+    is_reidx = match r_nd.kind { #prim(#reindex) -> true, _ -> false };
+    if r_nd.region != rid || !is_reidx || !remap_ok { false } else {
+      val_fn = get_int(r_in, 2, -1);
+      v_arity_ok = match lambda_arity(m, idx, val_fn) { #some((1, 1)) -> true, _ -> false };
+      v_body = lambda_body_of(m, idx, val_fn);
+      v_arity_ok
+        && v_body >= 0
+        && region_cannot_fail(idx, v_body)
+        && is_pure_total_lambda_val(m, idx, get_int(inputs, 2, -1))
+        && debug_filter_allows(#mapReduceFusion, [sp_r, sp_n], config)
+    }
+  }
+}
+
+/// Emits the capture-explicit fused step lambda `λ(acc, x). step_fn(acc, val_fn(x))`.
+local emit_fused_step_lambda(
+  m: ZirModule,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  val_fn: int,
+  step_fn: int,
+  sp_r: Span,
+  sp_n: Span,
+) -> (ZirModule, RewriteBatch, int) {
+  v_cap = batch_resolve(batch, val_fn);
+  s_cap = batch_resolve(batch, step_fn);
+  v_fact = edge_fact_of(m, v_cap);
+  s_fact = edge_fact_of(m, s_cap);
+  // Lambda params are `[acc, x, v_cap_param, s_cap_param]`.
+  (m1, b1, body, params) = batch_create_region(
+    m,
+    batch,
+    #lambda,
+    [edge_fact_unknown(), edge_fact_unknown(), v_fact, s_fact],
+  );
+  p0 = get_int(params, 0, -1);
+  p1 = get_int(params, 1, -1);
+  p2 = get_int(params, 2, -1);
+  p3 = get_int(params, 3, -1);
+  (m2, b2, _, mapped) = batch_emit_apply_indirect(m1, b1, body, -1, [p2, p1], edge_fact_unknown(), sp_r);
+  (m3, b3, _, stepped) = batch_emit_apply_indirect(
+    m2,
+    b2,
+    body,
+    -1,
+    [p3, p0, mapped],
+    edge_fact_unknown(),
+    sp_n,
+  );
+  m4 = set_region_results(m3, body, [stepped]);
+  (m5, b4, _, lam_v) = batch_emit_lambda(
+    m4,
+    b3,
+    rid,
+    anchor,
+    body,
+    [v_cap, s_cap],
+    [#unknown, #unknown],
+    [#unknown],
+    sp_n,
+  );
+  (m5, b4, lam_v)
+}
+
+/// Emits the fused `#prefixScan` for Law 10 and records the rewrite.
+local emit_fused_prefix_scan(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  rid: int,
+  nid: int,
+  r_nid: int,
+  r_in: [int],
+  inputs: [int],
+  outputs: [int],
+  orig_flags: int,
+  fused_step: int,
+  sp_n: Span,
+) -> (ZirModule, RewriteBatch) {
+  in0 = get_int(inputs, 0, -1);
+  // Clear packed `fast_op` bits because the fused step is a general closure.
+  raw_flags = orig_flags - bitAnd(orig_flags, scan_fast_op_mask());
+  (m2, b2, _, flags_v) = batch_emit_const(m, batch, rid, nid, #int(raw_flags), edge_fact_typed(#int), sp_n);
+  base_args = [batch_resolve(b2, get_int(r_in, 0, -1)), flags_v, fused_step];
+  new_args = if inputs.len >= 4 { base_args.push(batch_resolve(b2, get_int(inputs, 3, -1))) } else {
+    base_args
+  };
+  out0 = get_int(outputs, 0, -1);
+  out_fact = edge_fact_of(m2, out0);
+  (m3, b3, _, fused_out) = batch_emit_prim(m2, b2, rid, nid, #prefixScan, new_args, out_fact, sp_n);
+  b4 = batch_add_matched(batch_mark_dead(batch_substitute(b3, out0, fused_out), nid), r_nid);
+  b5 = if idx_is_single_use(idx, in0) then batch_mark_dead(b4, r_nid) else b4;
+  b6 = batch_record_fire(b5, nid, #mapReduceFusion, #fuse(nid, r_nid), #none);
+  (m3, b6)
+}
+
+/// Attempts Law 10 map-reduce fusion on one candidate `#prefixScan` node [nid] in [rid].
+local try_map_reduce_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  nid: int,
+) -> (ZirModule, RewriteBatch) {
+  inputs = node_inputs_arr(m, nid);
+  outputs = node_outputs_arr(m, nid);
+  if inputs.len < 3 || outputs.len != 1 { (m, batch) } else {
+    in0 = get_int(inputs, 0, -1);
+    r_nid = idx_producer(idx, in0);
+    if r_nid < 0 { (m, batch) } else {
+      r_in = node_inputs_arr(m, r_nid);
+      sp_n = node_span(m, nid);
+      sp_r = node_span(m, r_nid);
+      if !is_map_reduce_eligible(m, idx, config, batch, rid, r_nid, r_in, inputs, sp_r, sp_n) {
+        (m, batch)
+      } else {
+        match const_i64(m, idx, get_int(inputs, 1, -1)) {
+          #none -> (m, batch),
+          #some(orig_flags) -> {
+            val_fn = get_int(r_in, 2, -1);
+            strat_ok = is_identity_lambda(m, idx, val_fn) || bitAnd(orig_flags, scan_strategy_mask()) == 0;
+            if !strat_ok { (m, batch) } else {
+              (m1, b1, fused_step) = emit_fused_step_lambda(
+                m,
+                batch,
+                rid,
+                nid,
+                val_fn,
+                get_int(inputs, 2, -1),
+                sp_r,
+                sp_n,
+              );
+              emit_fused_prefix_scan(
+                m1,
+                b1,
+                idx,
+                rid,
+                nid,
+                r_nid,
+                r_in,
+                inputs,
+                outputs,
+                orig_flags,
+                fused_step,
+                sp_n,
+              )
+            }
+          },
+        }
+      }
+    }
+  }
+}
+
+/// Law 10 (`MapReduceFusion`): `fold(reindex(f, id, g), ⊕, z) ≡ fold(f, λ(acc, x). acc ⊕ g(x), z)`.
+///
+/// Mirrors `group_b2.rs::apply_map_reduce_fusion`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_map_reduce_fusion(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes(m, #prefixScan);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if can_v {
+      (m2, b2) = try_map_reduce_one(cur_m, idx, config, b1, p.region, p.node);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+// --- Public Re-Exports of Shared Group B2 Helpers ---
+
+/// Re-exports `const_i64` from `opt.laws.group_b2_helpers`.
+b2_const_i64(m: ZirModule, idx: ModuleIndex, vid: int) -> #none | #some(int) = const_i64(m, idx, vid);
+
+/// Re-exports `is_collection_type` from `opt.laws.group_b2_helpers`.
+b2_is_collection_type(ty: ZirType) -> bool = is_collection_type(ty);
+
+/// Re-exports `is_concrete_non_atom_type` from `opt.laws.group_b2_helpers`.
+b2_is_concrete_non_atom_type(ty: ZirType) -> bool = is_concrete_non_atom_type(ty);
+
+/// Re-exports `fast_scan_prim` from `opt.laws.group_b2_helpers`.
+b2_fast_scan_prim(fast_op: int) -> FastScanPrim = fast_scan_prim(fast_op);
+
+/// Re-exports `is_fast_step_sentinel` from `opt.laws.group_b2_helpers`.
+b2_is_fast_step_sentinel(m: ZirModule, idx: ModuleIndex, step_fn: int) -> bool = is_fast_step_sentinel(
+  m,
+  idx,
+  step_fn,
+);
+
+/// Re-exports `is_callable_binary_fn` from `opt.laws.group_b2_helpers`.
+b2_is_callable_binary_fn(m: ZirModule, idx: ModuleIndex, step_fn: int) -> bool = is_callable_binary_fn(
+  m,
+  idx,
+  step_fn,
+);
+
+/// Re-exports `static_empty_collection` from `opt.laws.group_b2_helpers`.
+b2_static_empty_collection(m: ZirModule, idx: ModuleIndex, vid: int) -> #none
+  | #some(PrimOp) = static_empty_collection(m, idx, vid);
+
+/// Re-exports `collect_theta_nodes` from `opt.laws.group_b2_helpers`.
+b2_collect_theta_nodes(m: ZirModule) -> [ThetaNodeTriple] = collect_theta_nodes(m);
+
+/// Re-exports `classify_prim_monoid` from `opt.laws.group_b2_monoid`.
+b2_classify_prim_monoid(op: PrimOp, out_ty: ZirType) -> ClassifiedMonoid = classify_prim_monoid(op, out_ty);
+
+/// Re-exports `classify_scan_monoid` from `opt.laws.group_b2_monoid`.
+b2_classify_scan_monoid(
+  m: ZirModule,
+  idx: ModuleIndex,
+  step_fn: int,
+  flags: int,
+  out_ty: ZirType,
+) -> ClassifiedMonoid = classify_scan_monoid(m, idx, step_fn, flags, out_ty);
+
+/// Re-exports `prim_inputs` from `opt.laws.group_b2_helpers`.
+b2_prim_inputs(m: ZirModule, nid: int, op: PrimOp) -> (bool, [int]) = prim_inputs(m, nid, op);
+
+/// Re-exports `is_nonempty_array_cond` from `opt.laws.group_b2_helpers`.
+b2_is_nonempty_array_cond(
+  m: ZirModule,
+  idx: ModuleIndex,
+  cond: int,
+  src: int,
+) -> bool = is_nonempty_array_cond(m, idx, cond, src);
+
+/// Re-exports `init_is_identity_val` from `opt.laws.group_b2_helpers`.
+b2_init_is_identity_val(
+  m: ZirModule,
+  idx: ModuleIndex,
+  init_v: int,
+  id: FoldIdentity,
+) -> bool = init_is_identity_val(m, idx, init_v, id);
+
+/// Re-exports structural `ZirType` equality.
+b2_zir_type_eq(a: ZirType, b: ZirType) -> bool = b2_type_eq(a, b);

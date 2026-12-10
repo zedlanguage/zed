@@ -1,0 +1,296 @@
+//! Validated linear-algebra kernel operation plans connecting BLAS descriptors and tiling plans.
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/plan.rs
+
+import codegen.linalg.desc_la.{
+  BatchedMatDesc,
+  DenseMatDesc,
+  LinalgLowerError,
+  ScalarElemType,
+  StructuredKind,
+  TileConfig,
+  VecDesc,
+  batched_mat_validate,
+  check_same_elem,
+  dense_mat_validate,
+  tile_config_validate,
+  vec_desc_validate,
+};
+
+import codegen.linalg.tiling.{
+  LayoutAccessPlan,
+  SwizzleAddrMode,
+  layout_access_validate_for_lowering,
+  plan_layout_access,
+};
+
+import codegen.s2_core.bits.{fits_i64, int_str, str_is_ascii_ident};
+
+import zir.layout.core.{ZirLayout};
+
+/// Half-open byte span `[base_addr, base_addr + byte_len)` for aliasing validation.
+struct BufferSpan { base_addr: int, byte_len: int }
+
+/// Constructs a [BufferSpan].
+buffer_span_new(base_addr: int, byte_len: int) -> BufferSpan = BufferSpan(base_addr:, byte_len:);
+
+/// Returns `true` iff two non-empty byte ranges intersect.
+buffer_span_overlaps(a: BufferSpan, b: BufferSpan) -> #ok(bool) | #err(LinalgLowerError) {
+  if a.byte_len == 0 || b.byte_len == 0 { #ok(false) } else {
+    a_end = a.base_addr + a.byte_len;
+    b_end = b.base_addr + b.byte_len;
+    if !fits_i64(a_end) { #err(#dimensionOverflow("BufferSpan::self")) } else if !fits_i64(b_end) {
+      #err(#dimensionOverflow("BufferSpan::other"))
+    } else { #ok(a.base_addr < b_end && b.base_addr < a_end) }
+  }
+}
+
+/// Rejects any output buffer overlapping any input buffer (`O(inputs.len)`).
+check_non_aliasing_output(inputs: [BufferSpan], out: BufferSpan) -> #ok | #err(LinalgLowerError) {
+  def_s = BufferSpan(base_addr: 0, byte_len: 0);
+  st = loop i {
+    initial .failed = false;
+    initial .err: LinalgLowerError = #outputAliasing(0);
+    while i < inputs.len && !failed;
+    inp = inputs[i] else #outOfBounds -> def_s;
+    match buffer_span_overlaps(inp, out) {
+      #err(e) -> {
+        failed' = true;
+        err' = e;
+      },
+      #ok(ov) -> if ov {
+        failed' = true;
+        err' = #outputAliasing(i);
+      },
+    };
+  };
+  if st.failed then #err(st.err) else #ok
+}
+
+/// Validated operands and tile parameters for a 3-level cache-blocked tiled `GEMM`.
+struct TiledGemmPlan {
+  a: LayoutAccessPlan,
+  b: LayoutAccessPlan,
+  c: LayoutAccessPlan,
+  tile: TileConfig,
+  elem: ScalarElemType,
+}
+
+/// Lowerable native linear-algebra kernel operation.
+type LinalgKernelOp = #gemm(DenseMatDesc, DenseMatDesc, DenseMatDesc)
+  | #tiledGemm(TiledGemmPlan)
+  | #batchedGemm(BatchedMatDesc, BatchedMatDesc, BatchedMatDesc)
+  | #gemv(DenseMatDesc, VecDesc, VecDesc)
+  | #dot(VecDesc, VecDesc)
+  | #outer(VecDesc, VecDesc, DenseMatDesc)
+  | #structuredMatmul(StructuredKind, DenseMatDesc, DenseMatDesc, DenseMatDesc)
+  | #structuredMatvec(StructuredKind, DenseMatDesc, VecDesc, VecDesc)
+  | #swizzleAddrEval(LayoutAccessPlan);
+
+/// Validated kernel lowering plan pairing an exported C-ABI symbol with its op.
+struct LinalgKernelPlan { symbol: Utf8String, op: LinalgKernelOp }
+
+/// Validates GEMM dimensions, strides, and scalar carriers.
+local validate_gemm_dims(op: Utf8String, a: DenseMatDesc, b: DenseMatDesc, c: DenseMatDesc) -> #ok
+  | #err(LinalgLowerError) {
+  match dense_mat_validate(a) {
+    #err(e) -> #err(e),
+    #ok -> match dense_mat_validate(b) {
+      #err(e) -> #err(e),
+      #ok -> match dense_mat_validate(c) {
+        #err(e) -> #err(e),
+        #ok -> match check_same_elem(op, a.elem, b.elem) {
+          #err(e) -> #err(e),
+          #ok -> match check_same_elem(op, a.elem, c.elem) {
+            #err(e) -> #err(e),
+            #ok -> if a.cols != b.rows || c.rows != a.rows || c.cols != b.cols {
+              msg = "A="
+                ++ int_str(a.rows)
+                ++ "x"
+                ++ int_str(a.cols)
+                ++ ", B="
+                ++ int_str(b.rows)
+                ++ "x"
+                ++ int_str(b.cols)
+                ++ ", C="
+                ++ int_str(c.rows)
+                ++ "x"
+                ++ int_str(c.cols);
+              #err(#dimensionMismatch(op, msg))
+            } else { #ok },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Validates a 3-level tiled GEMM plan.
+local validate_tiled_gemm(spec: TiledGemmPlan) -> #ok | #err(LinalgLowerError) {
+  match layout_access_validate_for_lowering(spec.a) {
+    #err(e) -> #err(e),
+    #ok -> match layout_access_validate_for_lowering(spec.b) {
+      #err(e) -> #err(e),
+      #ok -> match layout_access_validate_for_lowering(spec.c) {
+        #err(e) -> #err(e),
+        #ok -> match tile_config_validate(spec.tile) {
+          #err(e) -> #err(e),
+          #ok -> if spec.a.cols != spec.b.rows || spec.c.rows != spec.a.rows || spec.c.cols != spec.b.cols {
+            #err(#dimensionMismatch("tiled_gemm", "tiled GEMM shape mismatch"))
+          } else if !fits_i64(spec.a.rows + spec.tile.bm)
+            || !fits_i64(spec.b.cols + spec.tile.bn)
+            || !fits_i64(spec.a.cols + spec.tile.bk) {
+            #err(#dimensionOverflow("tiled_gemm::tile_bound"))
+          } else { #ok },
+        },
+      },
+    },
+  }
+}
+
+/// Validates GEMV dimensions, strides, and scalar carriers.
+local validate_gemv_dims(op: Utf8String, a: DenseMatDesc, x: VecDesc, y: VecDesc) -> #ok
+  | #err(LinalgLowerError) {
+  match dense_mat_validate(a) {
+    #err(e) -> #err(e),
+    #ok -> match vec_desc_validate(x) {
+      #err(e) -> #err(e),
+      #ok -> match vec_desc_validate(y) {
+        #err(e) -> #err(e),
+        #ok -> match check_same_elem(op, a.elem, x.elem) {
+          #err(e) -> #err(e),
+          #ok -> match check_same_elem(op, a.elem, y.elem) {
+            #err(e) -> #err(e),
+            #ok -> if a.cols != x.len || a.rows != y.len {
+              msg = "A="
+                ++ int_str(a.rows)
+                ++ "x"
+                ++ int_str(a.cols)
+                ++ ", x="
+                ++ int_str(x.len)
+                ++ ", y="
+                ++ int_str(y.len);
+              #err(#dimensionMismatch(op, msg))
+            } else { #ok },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Validates a batched GEMM operation.
+local validate_batched_gemm(a: BatchedMatDesc, b: BatchedMatDesc, c: BatchedMatDesc) -> #ok
+  | #err(LinalgLowerError) {
+  match batched_mat_validate(a) {
+    #err(e) -> #err(e),
+    #ok -> match batched_mat_validate(b) {
+      #err(e) -> #err(e),
+      #ok -> match batched_mat_validate(c) {
+        #err(e) -> #err(e),
+        #ok -> if a.batch != b.batch || a.batch != c.batch {
+          #err(#dimensionMismatch("batched_gemm", "batch mismatch"))
+        } else { validate_gemm_dims("batched_gemm", a.mat, b.mat, c.mat) },
+      },
+    },
+  }
+}
+
+/// Validates a dot or outer product operation.
+local validate_vec_op(op: LinalgKernelOp) -> #ok | #err(LinalgLowerError) {
+  match op {
+    #dot(u, v) -> match vec_desc_validate(u) {
+      #err(e) -> #err(e),
+      #ok -> match vec_desc_validate(v) {
+        #err(e) -> #err(e),
+        #ok -> match check_same_elem("dot", u.elem, v.elem) {
+          #err(e) -> #err(e),
+          #ok -> if u.len != v.len then #err(#dimensionMismatch("dot", "len mismatch")) else #ok,
+        },
+      },
+    },
+    #outer(u, v, out) -> match dense_mat_validate(out) {
+      #err(e) -> #err(e),
+      #ok -> match vec_desc_validate(u) {
+        #err(e) -> #err(e),
+        #ok -> match vec_desc_validate(v) {
+          #err(e) -> #err(e),
+          #ok -> match check_same_elem("outer", out.elem, u.elem) {
+            #err(e) -> #err(e),
+            #ok -> match check_same_elem("outer", out.elem, v.elem) {
+              #err(e) -> #err(e),
+              #ok -> if out.rows != u.len || out.cols != v.len {
+                #err(#dimensionMismatch("outer", "outer shape mismatch"))
+              } else { #ok },
+            },
+          },
+        },
+      },
+    },
+    _ -> #ok,
+  }
+}
+
+/// Validates a [LinalgKernelOp] across all 9 kernel variants.
+validate_linalg_kernel_op(op: LinalgKernelOp) -> #ok | #err(LinalgLowerError) {
+  match op {
+    #gemm(a, b, c) -> validate_gemm_dims("gemm", a, b, c),
+    #tiledGemm(spec) -> validate_tiled_gemm(spec),
+    #batchedGemm(a, b, c) -> validate_batched_gemm(a, b, c),
+    #gemv(a, x, y) -> validate_gemv_dims("gemv", a, x, y),
+    #dot(_, _) -> validate_vec_op(op),
+    #outer(_, _, _) -> validate_vec_op(op),
+    #structuredMatmul(_, a, b, c) -> if a.rows != a.cols {
+      #err(#dimensionMismatch("structured_matmul", "structured operand A must be square"))
+    } else { validate_gemm_dims("structured_matmul", a, b, c) },
+    #structuredMatvec(_, a, x, y) -> if a.rows != a.cols {
+      #err(#dimensionMismatch("structured_matvec", "structured operand A must be square"))
+    } else { validate_gemv_dims("structured_matvec", a, x, y) },
+    #swizzleAddrEval(lay) -> layout_access_validate_for_lowering(lay),
+  }
+}
+
+/// Validates symbol name and every descriptor/dimension/tile/swizzle invariant on [plan].
+linalg_kernel_plan_validate(plan: LinalgKernelPlan) -> #ok | #err(LinalgLowerError) {
+  if !str_is_ascii_ident(plan.symbol) {
+    #err(#invalidSymbol("symbol must be non-empty ASCII identifier"))
+  } else { validate_linalg_kernel_op(plan.op) }
+}
+
+/// Constructs and validates a [LinalgKernelPlan].
+linalg_kernel_plan_new(symbol: Utf8String, op: LinalgKernelOp) -> #ok(LinalgKernelPlan)
+  | #err(LinalgLowerError) {
+  plan = LinalgKernelPlan(symbol:, op:);
+  match linalg_kernel_plan_validate(plan) { #err(e) -> #err(e), #ok -> #ok(plan) }
+}
+
+/// Plans a 3-level tiled `GEMM` kernel directly from `ZirLayout` descriptors.
+plan_tiled_matmul(
+  symbol: Utf8String,
+  a_layout: ZirLayout,
+  b_layout: ZirLayout,
+  c_layout: ZirLayout,
+  elem: ScalarElemType,
+  tile: TileConfig,
+  mode: SwizzleAddrMode,
+) -> #ok(LinalgKernelPlan) | #err(LinalgLowerError) {
+  match plan_layout_access(a_layout, mode) {
+    #err(e) -> #err(e),
+    #ok(a) -> match plan_layout_access(b_layout, mode) {
+      #err(e) -> #err(e),
+      #ok(b) -> match plan_layout_access(c_layout, mode) {
+        #err(e) -> #err(e),
+        #ok(c) -> linalg_kernel_plan_new(symbol, #tiledGemm(TiledGemmPlan(a:, b:, c:, tile:, elem:))),
+      },
+    },
+  }
+}
+
+/// Plans a standalone swizzle address evaluation kernel `(r, c) -> offset`.
+plan_swizzle_addr_eval(symbol: Utf8String, layout: ZirLayout, mode: SwizzleAddrMode) -> #ok(LinalgKernelPlan)
+  | #err(LinalgLowerError) {
+  match plan_layout_access(layout, mode) {
+    #err(e) -> #err(e),
+    #ok(lp) -> linalg_kernel_plan_new(symbol, #swizzleAddrEval(lp)),
+  }
+}

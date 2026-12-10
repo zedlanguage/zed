@@ -1,0 +1,373 @@
+//! Accumulator escape analysis, index-use detection, and `FoldPlan` extraction for counted loops.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/analyze_loop.rs (`acc_used_only_structurally`, `acc_used_only_at_sites`,
+//! `body_uses_idx_outside_skip`, `extract_theta_fold_plans`) directly over live `opt.laws.index.ModuleIndex`
+//! and `zir.ir.ZirModule`.
+//!
+//! ## Invariants
+//! - All region traversals run strictly iteratively over explicit region stacks.
+//! - [extract_theta_fold_plans] uses `opt.fold_plan` and `opt.fold_plan_zir` directly.
+
+import opt.fold_plan.{AccumulatorSide, FoldPlan, classify_monoid, fold_plan_from_spec, fold_plan_with_shape};
+
+import opt.fold_plan_zir.{carrier_of, const_matches_identity, loop_policy, monoid_op_of};
+
+import opt.fuse.ir_util.{
+  collect_child_regions,
+  const_val_at,
+  has_edge_fact,
+  node_ins,
+  node_outs,
+  read_edge_fact,
+  resolve_param_alias_direct,
+};
+
+import opt.fuse.types.{FuseConfig};
+
+import opt.laws.index.{ModuleIndex, idx_producer};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{ZirModule};
+
+/// Collects [param] plus all `LoadParam(param_idx)` output aliases inside region [rid].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [param]: Canonical region parameter `ValueId`.
+/// - [param_idx]: Parameter index (`0` for `idx_param`, `1` for `acc_param`).
+///
+/// ## Returns
+/// Alias list beginning with [param].
+local collect_param_aliases(m: ZirModule, rid: int, param: int, param_idx: int) -> [int] {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  loop i {
+    initial .al: [int] = [param];
+    while i < reg.nodes.len;
+    nid = get_int(reg.nodes, i, -1);
+    nd = m.nodes[nid] else #outOfBounds -> default_node();
+    hit = match nd.kind { #loadParam(k) -> k == param_idx, _ -> false };
+    outs = node_outs(m, nid);
+    if hit && outs.len > 0 {
+      al' = al.push(get_int(outs, 0, -1));
+    };
+  }.al
+}
+
+/// Extends accumulator alias set with parameters forwarded into `ElseHandle` [else_nid].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [else_nid]: Allowed `ElseHandle` `NodeId` (`-1` if none).
+/// - [al0]: Base alias list.
+///
+/// ## Returns
+/// Extended alias list including forwarded `ElseBody` params and `LoadParam` reads.
+local collect_else_forwarded_aliases(m: ZirModule, else_nid: int, al0: [int]) -> [int] = if else_nid < 0
+  || else_nid >= m.nodes.len { al0 } else {
+  end_nd = m.nodes[else_nid] else #outOfBounds -> default_node();
+  eb = match end_nd.kind { #elseHandle(b, _, _) -> b, _ -> -1 };
+  if eb < 0 || eb >= m.regions.len { al0 } else {
+    eb_reg = m.regions[eb] else #outOfBounds -> default_region();
+    eins = node_ins(m, else_nid);
+    loop pos {
+      initial .al = al0;
+      while pos < eins.len;
+      if contains_int(al, get_int(eins, pos, -1)) && pos < eb_reg.params.len {
+        fp = get_int(eb_reg.params, pos, -1);
+        al1 = al.push(fp);
+        al' = loop ei {
+          initial .a = al1;
+          while ei < eb_reg.nodes.len;
+          enid = get_int(eb_reg.nodes, ei, -1);
+          end2 = m.nodes[enid] else #outOfBounds -> default_node();
+          hit = match end2.kind { #loadParam(k) -> k == pos, _ -> false };
+          eouts = node_outs(m, enid);
+          if hit && eouts.len > 0 {
+            a' = a.push(get_int(eouts, 0, -1));
+          };
+        }.a;
+      };
+    }.al
+  }
+};
+
+/// Returns `true` iff any `ValueId` in [vals] is contained in [aliases].
+///
+/// ## Params
+/// - [vals]: Candidate value slice.
+/// - [aliases]: Alias set.
+///
+/// ## Returns
+/// `true` on overlap.
+local any_in_aliases(vals: [int], aliases: [int]) -> bool = loop i {
+  initial .hit = false;
+  while i < vals.len && !hit;
+  if contains_int(aliases, get_int(vals, i, -1)) {
+    hit' = true;
+  };
+}.hit;
+
+/// Iteratively verifies that [acc_param] (and `LoadParam(1)` aliases) is referenced ONLY at the allowed
+/// structural sites: `ins[0]` of [allowed_push], sole result of [allowed_skip_res_region], or `ins[1]` of
+/// [allowed_theta_init] (`-1` means absent for any optional site).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [root_body]: Loop body `RegionId`.
+/// - [acc_param]: Accumulator parameter `ValueId`.
+/// - [allowed_push]: Allowed `ArrayPush` `NodeId` or `-1`.
+/// - [allowed_skip_res_region]: Allowed skip-branch `RegionId` or `-1`.
+/// - [allowed_theta_init]: Allowed inner `Theta` `NodeId` or `-1`.
+///
+/// ## Returns
+/// `true` iff [acc_param] never escapes outside those structural sites.
+acc_used_only_structurally(
+  m: ZirModule,
+  root_body: int,
+  acc_param: int,
+  allowed_push: int,
+  allowed_skip_res_region: int,
+  allowed_theta_init: int,
+) -> bool {
+  aliases = collect_param_aliases(m, root_body, acc_param, 1);
+  empty_is: [int] = [];
+  loop {
+    initial stack: [int] = [root_body];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, rid) = stack.pop() else #empty -> (empty_is, -1);
+    if rid < 0 || rid >= m.regions.len {
+      ok' = false;
+      stack' = rest;
+    } else {
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      if any_in_aliases(reg.results, aliases) && (rid != allowed_skip_res_region || reg.results.len != 1) {
+        ok' = false;
+        stack' = rest;
+      } else {
+        step = loop ni {
+          initial .good = true;
+          initial .st = rest;
+          while ni < reg.nodes.len && good;
+          nid = get_int(reg.nodes, ni, -1);
+          nd = m.nodes[nid] else #outOfBounds -> default_node();
+          is_ret = nd.kind is #returnNode;
+          if !is_ret {
+            ins = node_ins(m, nid);
+            bad_in = loop slot {
+              initial .b = false;
+              while slot < ins.len && !b;
+              if contains_int(aliases, get_int(ins, slot, -1))
+                && !(nid == allowed_push && slot == 0 || nid == allowed_theta_init && slot == 1) {
+                b' = true;
+              };
+            }.b;
+            if bad_in {
+              good' = false;
+            } else {
+              st' = collect_child_regions(m, nid, st);
+            };
+          };
+        };
+        ok' = step.good;
+        stack' = step.st;
+      };
+    };
+  }.ok
+}
+
+/// Verifies [acc_param] (plus `LoadParam(1)` and optional `ElseHandle` forwarded aliases) is ONLY used at
+/// `slot == 0` of [allowed_slot0_nodes] or forwarded into [allowed_else_forward] (`-1` none).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [root_body]: Loop body `RegionId`.
+/// - [acc_param]: Accumulator parameter `ValueId`.
+/// - [allowed_slot0_nodes]: Allowed slot-0 consumer `NodeId`s.
+/// - [allowed_else_forward]: Allowed `ElseHandle` forwarding `NodeId` or `-1`.
+///
+/// ## Returns
+/// `true` iff [acc_param] never escapes outside the allowed sites.
+acc_used_only_at_sites(
+  m: ZirModule,
+  root_body: int,
+  acc_param: int,
+  allowed_slot0_nodes: [int],
+  allowed_else_forward: int,
+) -> bool {
+  al0 = collect_param_aliases(m, root_body, acc_param, 1);
+  aliases = collect_else_forwarded_aliases(m, allowed_else_forward, al0);
+  empty_is: [int] = [];
+  loop {
+    initial stack: [int] = [root_body];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, rid) = stack.pop() else #empty -> (empty_is, -1);
+    if rid < 0 || rid >= m.regions.len {
+      ok' = false;
+      stack' = rest;
+    } else {
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      if any_in_aliases(reg.results, aliases) {
+        ok' = false;
+        stack' = rest;
+      } else {
+        step = loop ni {
+          initial .good = true;
+          initial .st = rest;
+          while ni < reg.nodes.len && good;
+          nid = get_int(reg.nodes, ni, -1);
+          nd = m.nodes[nid] else #outOfBounds -> default_node();
+          is_ret = nd.kind is #returnNode;
+          if !is_ret {
+            ins = node_ins(m, nid);
+            bad_in = loop slot {
+              initial .b = false;
+              while slot < ins.len && !b;
+              if contains_int(aliases, get_int(ins, slot, -1))
+                && !(slot == 0 && contains_int(allowed_slot0_nodes, nid) || nid == allowed_else_forward) {
+                b' = true;
+              };
+            }.b;
+            if bad_in {
+              good' = false;
+            } else {
+              st' = collect_child_regions(m, nid, st);
+            };
+          };
+        };
+        ok' = step.good;
+        stack' = step.st;
+      };
+    };
+  }.ok
+}
+
+/// Returns `true` iff [idx_param] (or `LoadParam(0)` aliases) is used in [body] outside [skip_nodes].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [body]: Loop body `RegionId`.
+/// - [idx_param]: Induction parameter `ValueId`.
+/// - [skip_nodes]: Induction/element-load `NodeId`s to ignore in [body].
+///
+/// ## Returns
+/// `true` iff any non-skipped node or nested region result uses the induction index.
+body_uses_idx_outside_skip(m: ZirModule, body: int, idx_param: int, skip_nodes: [int]) -> bool {
+  load_vals = collect_param_aliases(m, body, idx_param, 0);
+  empty_is: [int] = [];
+  loop {
+    initial stack: [int] = [body];
+    initial .used = false;
+    while stack.len > 0 && !used;
+    (rest, rid) = stack.pop() else #empty -> (empty_is, -1);
+    if rid >= 0 && rid < m.regions.len {
+      reg = m.regions[rid] else #outOfBounds -> default_region();
+      if rid != body && any_in_aliases(reg.results, load_vals) {
+        used' = true;
+        stack' = rest;
+      } else {
+        step = loop ni {
+          initial .hit = false;
+          initial .st = rest;
+          while ni < reg.nodes.len && !hit;
+          nid = get_int(reg.nodes, ni, -1);
+          nd = m.nodes[nid] else #outOfBounds -> default_node();
+          is_ret = nd.kind is #returnNode;
+          if !(rid == body && contains_int(skip_nodes, nid) || is_ret) {
+            if any_in_aliases(node_ins(m, nid), load_vals) {
+              hit' = true;
+            } else {
+              st' = collect_child_regions(m, nid, st);
+            };
+          };
+        };
+        used' = step.hit;
+        stack' = step.st;
+      };
+    } else {
+      stack' = rest;
+    };
+  }.used
+}
+
+/// Extracts canonical `FoldPlan` descriptors for each accumulator slot of `Theta` [body] whose update is a
+/// recognized monoid combiner initialized to its exact identity.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [config]: Active `FuseConfig`.
+/// - [body]: `ThetaBody` `RegionId`.
+/// - [acc_params]: Accumulator body parameter `ValueId`s.
+/// - [acc_inits]: Initial accumulator `ValueId`s.
+/// - [acc_nexts]: Next-iteration accumulator `ValueId`s.
+///
+/// ## Returns
+/// List of recognized `FoldPlan` entries.
+extract_theta_fold_plans(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: FuseConfig,
+  body: int,
+  acc_params: [int],
+  acc_inits: [int],
+  acc_nexts: [int],
+) -> [FoldPlan] = if body < 0 || body >= m.regions.len { [] } else {
+  reg = m.regions[body] else #outOfBounds -> default_region();
+  n = min(acc_params.len, min(acc_inits.len, acc_nexts.len));
+  loop i {
+    initial .plans: [FoldPlan] = [];
+    while i < n;
+    param = get_int(acc_params, i, -1);
+    init = get_int(acc_inits, i, -1);
+    next = get_int(acc_nexts, i, -1);
+    prod = idx_producer(idx, next);
+    if prod >= 0 && prod < m.nodes.len && has_edge_fact(m, param) {
+      nd = m.nodes[prod] else #outOfBounds -> default_node();
+      ins = node_ins(m, prod);
+      plans' = match nd.kind {
+        #prim(prim) -> if ins.len != 2 { plans } else {
+          a = get_int(ins, 0, -1);
+          b = get_int(ins, 1, -1);
+          is_left = resolve_param_alias_direct(m, reg, a) == param && b != param;
+          is_right = resolve_param_alias_direct(m, reg, b) == param && a != param;
+          if !is_left && !is_right { plans } else {
+            side: AccumulatorSide = if is_left then #left else #right;
+            match carrier_of(read_edge_fact(m, param).ty) {
+              #noCarrier -> plans,
+              carrier -> match monoid_op_of(prim) {
+                #noMonoidOp -> plans,
+                op -> match classify_monoid(op, carrier) {
+                  #unsupportedCombiner(_, _) -> plans,
+                  #policyRejected(_, _, _, _) -> plans,
+                  #carrierMismatch(_, _) -> plans,
+                  spec -> {
+                    cid = get_int(idx.value_const, init, -1);
+                    matches_id = cid >= 0
+                      && cid < m.consts.len
+                      && const_matches_identity(const_val_at(m, cid), spec.identity);
+                    policy = loop_policy(spec, config.determinism);
+                    if !matches_id { plans } else {
+                      match fold_plan_from_spec(spec, #explicit(policy), config.determinism) {
+                        #unsupportedCombiner(_, _) -> plans,
+                        #policyRejected(_, _, _, _) -> plans,
+                        #carrierMismatch(_, _) -> plans,
+                        fp -> plans.push(fold_plan_with_shape(fp, side, true)),
+                      }
+                    }
+                  },
+                },
+              },
+            }
+          }
+        },
+        _ -> plans,
+      };
+    };
+  }.plans
+};

@@ -1,0 +1,353 @@
+//! Verified scalar ZIR loop-body IR types, structural validation, and BLAKE3 digests.
+//!
+//! Mirrors: crates/zed-codegen/src/loop_gen_body.rs
+
+import codegen.s2_core.error.{CodegenError};
+
+import codegen.s2_core.wavefront.{DpDep2D, SkewSchedule2D, StencilDep1D, StencilHalo1D, WavefrontError};
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import zir.frames_validate_err.{FramePlanError};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{RegionId};
+
+import zir.patch.{PatchTargetKind};
+
+import zir.patch_validate.error.{PatchPlanError};
+
+import zir.theta_validate.{ThetaError};
+
+/// Domain-separation version tag for `LoopGenPlan` BLAKE3 digests.
+loop_gen_hash_tag() -> Utf8String = "zed.codegen.loop_gen_plan.v1";
+
+/// Domain-separation tag for [LoopBodyProgram] BLAKE3 digests.
+loop_body_hash_tag() -> Utf8String = "zed.codegen.loop_gen_body.v1";
+
+/// Errors returned by loop classification, lowering, and execution.
+type LoopGenError = #thetaErr(ThetaError)
+  | #frameErr(FramePlanError)
+  | #patchErr(PatchPlanError)
+  | #wavefrontErr(WavefrontError)
+  | #codegenErr(CodegenError)
+  | #invalidSpec(Utf8String)
+  | #digestMismatch;
+
+/// Borrowed reference to a ZIR module and scalar loop-body region.
+struct ZirLoopBodyRef { module: ZirModule, region: RegionId }
+
+/// Optional failure trigger `(value_or_limit, atom_id)`.
+type OptFailTrigger = #none | #some((int, int));
+
+/// Dependence and lowering hint accompanying a validated ZIR loop bundle.
+type LoopDependenceSpec = #directRing(int)
+  | #stencil1D(int, [StencilDep1D], [int], int, OptFailTrigger)
+  | #wavefront2D(int, int, [DpDep2D], int, int)
+  | #parallelPatch(int, int, int, OptFailTrigger);
+
+/// Selected native execution lowering strategy for a ZIR generation loop.
+type LoopExecPlan = #directRingBuffer(int, int, int, int)
+  | #unswitched1DStencil(int, StencilHalo1D, [int], int, OptFailTrigger)
+  | #skewed2DWavefront(int, int, SkewSchedule2D)
+  | #parallelPatchUpdate(int, PatchTargetKind, int, int, OptFailTrigger);
+
+/// Loop-kernel family that a [LoopBodyProgram] is bound to.
+type LoopBodyKind = #directRing | #stencil1D | #wavefront2D | #parallelPatch;
+
+/// Expected ZIR region parameter count for [kind].
+loop_body_kind_expected_params(kind: LoopBodyKind) -> int = match kind {
+  #directRing -> 4,
+  #stencil1D -> 3,
+  #wavefront2D -> 7,
+  #parallelPatch -> 2,
+};
+
+/// Returns `true` iff [kind] supports early failure-atom exit.
+loop_body_kind_allows_fail(kind: LoopBodyKind) -> bool = match kind {
+  #stencil1D -> true,
+  #parallelPatch -> true,
+  _ -> false,
+};
+
+/// Maps a [LoopExecPlan] to its corresponding [LoopBodyKind].
+loop_body_kind_from_exec_plan(plan: LoopExecPlan) -> LoopBodyKind = match plan {
+  #directRingBuffer(_, _, _, _) -> #directRing,
+  #unswitched1DStencil(_, _, _, _, _) -> #stencil1D,
+  #skewed2DWavefront(_, _, _) -> #wavefront2D,
+  #parallelPatchUpdate(_, _, _, _, _) -> #parallelPatch,
+};
+
+/// Canonical tag byte (`1..=4`) for [kind].
+local loop_body_kind_tag(kind: LoopBodyKind) -> int = match kind {
+  #directRing -> 1,
+  #stencil1D -> 2,
+  #wavefront2D -> 3,
+  #parallelPatch -> 4,
+};
+
+/// Pure scalar unary opcode lowered from ZIR `PrimOp`.
+type BodyUnOp = #neg | #abs | #not | #bitNot;
+
+/// Pure scalar binary opcode lowered from ZIR `PrimOp`.
+type BodyBinOp = #add
+  | #sub
+  | #mul
+  | #div
+  | #mod
+  | #eq
+  | #ne
+  | #lt
+  | #le
+  | #gt
+  | #ge
+  | #and
+  | #or
+  | #xor
+  | #bitAnd
+  | #bitOr
+  | #bitXor
+  | #shl
+  | #shr;
+
+/// Single instruction in a flat verified [LoopBodyProgram] arena.
+type BodyInst = #param(int)
+  | #constInt(int)
+  | #constBool(bool)
+  | #un(BodyUnOp, int)
+  | #bin(BodyBinOp, int, int)
+  | #select(int, int, int)
+  | #guardFail(int, bool, int);
+
+/// Validated, content-addressed scalar loop body extracted from a ZIR region.
+struct LoopBodyProgram {
+  kind: LoopBodyKind,
+  param_count: int,
+  insts: [BodyInst],
+  result_slot: int,
+  has_guard_fail: bool,
+  module_alpha_digest: Digest,
+  digest: Digest,
+}
+
+/// Returns `true` iff `insts[rhs_slot]` is a constant divisor that can never fail for [op].
+is_safe_const_divisor(insts: [BodyInst], op: BodyBinOp, rhs_slot: int) -> bool {
+  if rhs_slot < 0 || rhs_slot >= insts.len { false } else {
+    inst = insts[rhs_slot] else #outOfBounds -> #constInt(0);
+    match inst {
+      #constInt(d) -> match op { #div -> d != 0 && d != -1, #mod -> d > 0, _ -> false },
+      _ -> false,
+    }
+  }
+}
+
+/// Validates instruction index bounds and strict topological operand references.
+loop_body_validate_structural(body: LoopBodyProgram) -> #ok | #err(LoopGenError) {
+  if body.result_slot < 0 || body.result_slot >= body.insts.len {
+    #err(#invalidSpec("loop body program result slot out of bounds"))
+  } else {
+    ok = loop idx {
+      initial .good = true;
+      while idx < body.insts.len && good;
+      inst = body.insts[idx] else #outOfBounds -> #constInt(0);
+      valid = match inst {
+        #param(p) -> p >= 0 && p < body.param_count,
+        #constInt(_) -> true,
+        #constBool(_) -> true,
+        #un(_, a) -> a >= 0 && a < idx,
+        #bin(_, a, b) -> a >= 0 && a < idx && b >= 0 && b < idx,
+        #select(c, t, e) -> c >= 0 && c < idx && t >= 0 && t < idx && e >= 0 && e < idx,
+        #guardFail(c, _, _) -> c >= 0 && c < idx,
+      };
+      if !valid {
+        good' = false;
+      };
+    }.good;
+    if ok then #ok else #err(#invalidSpec("loop body program contains out-of-bounds instruction operand"))
+  }
+}
+
+/// Validates structural invariants of [body] against [exec_plan] fail-closed.
+loop_body_validate_for_plan(body: LoopBodyProgram, exec_plan: LoopExecPlan) -> #ok | #err(LoopGenError) {
+  exp_k = loop_body_kind_from_exec_plan(exec_plan);
+  if body.kind != exp_k || body.param_count != loop_body_kind_expected_params(exp_k) {
+    #err(#invalidSpec("loop body program header does not match execution plan"))
+  } else {
+    match loop_body_validate_structural(body) {
+      #err(e) -> #err(e),
+      #ok -> {
+        allow_f = loop_body_kind_allows_fail(body.kind);
+        safe = loop i {
+          initial .ok = true;
+          while i < body.insts.len && ok;
+          inst = body.insts[i] else #outOfBounds -> #constInt(0);
+          s_ok = match inst {
+            #bin(op, _, b) -> match op {
+              #div -> allow_f || is_safe_const_divisor(body.insts, op, b),
+              #mod -> allow_f || is_safe_const_divisor(body.insts, op, b),
+              _ -> true,
+            },
+            #guardFail(_, _, _) -> allow_f,
+            _ -> true,
+          };
+          if !s_ok {
+            ok' = false;
+          };
+        }.ok;
+        if safe then #ok else #err(#invalidSpec("loop body program contains malformed or unsafe instruction"))
+      },
+    }
+  }
+}
+
+/// Returns `true` iff `body.digest` matches [compute_loop_body_digest].
+loop_body_verify_digest(body: LoopBodyProgram) -> bool {
+  exp = compute_loop_body_digest(
+    body.kind,
+    body.param_count,
+    body.insts,
+    body.result_slot,
+    body.has_guard_fail,
+    body.module_alpha_digest,
+  );
+  digest_eq(body.digest, exp)
+}
+
+/// Computes the deterministic framed `Domain::Zir` BLAKE3-256 digest of a [LoopBodyProgram].
+compute_loop_body_digest(
+  kind: LoopBodyKind,
+  param_count: int,
+  insts: [BodyInst],
+  result_slot: int,
+  has_guard_fail: bool,
+  module_alpha_digest: Digest,
+) -> Digest {
+  h0 = hasher_new(#zir)
+    .write_str(loop_body_hash_tag())
+    .write_u8(loop_body_kind_tag(kind))
+    .write_u32(param_count)
+    .write_u32(result_slot)
+    .write_bool(has_guard_fail)
+    .write_bytes(module_alpha_digest.as_bytes)
+    .write_u64(insts.len);
+  h_fin = loop i {
+    initial .h = h0;
+    while i < insts.len;
+    inst = insts[i] else #outOfBounds -> #constInt(0);
+    h' = hash_body_inst(h, inst);
+  }.h;
+  h_fin.finish
+}
+
+/// Feeds one [BodyInst] into [h] matching `loop_gen_body.rs::hash_body_inst` byte-for-byte.
+local hash_body_inst(h: Hasher, inst: BodyInst) -> Hasher {
+  match inst {
+    #param(i) -> h.write_u8(1).write_u32(i),
+    #constInt(v) -> h.write_u8(2).write_u64(v),
+    #constBool(b) -> h.write_u8(3).write_bool(b),
+    #un(op, a) -> h.write_u8(4).write_u8(un_op_tag(op)).write_u32(a),
+    #bin(op, a, b) -> h.write_u8(5).write_u8(bin_op_tag(op)).write_u32(a).write_u32(b),
+    #select(c, t, e) -> h.write_u8(6).write_u32(c).write_u32(t).write_u32(e),
+    #guardFail(c, fot, aid) -> h.write_u8(7).write_u32(c).write_bool(fot).write_u32(aid),
+  }
+}
+
+/// Tag byte (`1..=4`) for [BodyUnOp].
+local un_op_tag(op: BodyUnOp) -> int = match op { #neg -> 1, #abs -> 2, #not -> 3, #bitNot -> 4 };
+
+/// Tag byte (`1..=19`) for [BodyBinOp].
+local bin_op_tag(op: BodyBinOp) -> int = match op {
+  #add -> 1,
+  #sub -> 2,
+  #mul -> 3,
+  #div -> 4,
+  #mod -> 5,
+  #eq -> 6,
+  #ne -> 7,
+  #lt -> 8,
+  #le -> 9,
+  #gt -> 10,
+  #ge -> 11,
+  #and -> 12,
+  #or -> 13,
+  #xor -> 14,
+  #bitAnd -> 15,
+  #bitOr -> 16,
+  #bitXor -> 17,
+  #shl -> 18,
+  #shr -> 19,
+};
+
+/// Computes the deterministic framed `Domain::Zir` BLAKE3-256 digest of a `LoopGenPlan`.
+compute_loop_gen_digest(
+  exec_plan: LoopExecPlan,
+  theta_digest: Digest,
+  frame_digest: Digest,
+  patch_digest: #none | #some(Digest),
+) -> Digest {
+  compute_loop_gen_digest_with_body(exec_plan, theta_digest, frame_digest, patch_digest, #none)
+}
+
+/// Computes the BLAKE3-256 digest of a `LoopGenPlan` optionally bound to a body digest.
+compute_loop_gen_digest_with_body(
+  exec_plan: LoopExecPlan,
+  theta_digest: Digest,
+  frame_digest: Digest,
+  patch_digest: #none | #some(Digest),
+  body_digest: #none | #some(Digest),
+) -> Digest {
+  h0 = hasher_new(#zir)
+    .write_str(loop_gen_hash_tag())
+    .write_bytes(theta_digest.as_bytes)
+    .write_bytes(frame_digest.as_bytes);
+  h1 = match patch_digest {
+    #none -> h0.write_option(false, hn -> hn),
+    #some(d) -> h0.write_option(true, hh -> hh.write_bytes(d.as_bytes)),
+  };
+  h2 = hash_exec_plan(h1, exec_plan);
+  h3 = match body_digest { #none -> h2, #some(bd) -> h2.write_u8(1).write_bytes(bd.as_bytes) };
+  h3.finish
+}
+
+/// Feeds [exec_plan] into [h] matching `loop_gen_body.rs::hash_exec_plan` byte-for-byte.
+local hash_exec_plan(h: Hasher, exec_plan: LoopExecPlan) -> Hasher {
+  match exec_plan {
+    #directRingBuffer(vc, ml, sd, ps) -> {
+      h.write_u8(1).write_u64(vc).write_u32(ml).write_u32(sd).write_u32(ps)
+    },
+    #unswitched1DStencil(w, halo, ws, dv, ft) -> {
+      w0 = ws[0] else #outOfBounds -> 0;
+      w1 = ws[1] else #outOfBounds -> 0;
+      w2 = ws[2] else #outOfBounds -> 0;
+      ha = h
+        .write_u8(2)
+        .write_u64(w)
+        .write_u32(halo.max_lookback)
+        .write_u64(halo.left_halo)
+        .write_u64(halo.right_halo)
+        .write_u64(w0)
+        .write_u64(w1)
+        .write_u64(w2)
+        .write_u64(dv);
+      match ft {
+        #none -> ha.write_option(false, hn -> hn),
+        #some(p) -> ha.write_option(true, hh -> hh.write_u64(p[0]).write_u32(p[1])),
+      }
+    },
+    #skewed2DWavefront(rows, cols, sch) -> {
+      h1 = h.write_u8(3).write_u64(rows).write_u64(cols).write_u64(sch.a).write_u64(sch.b);
+      h1.write_u64(sch.min_wave_step).write_u64(sch.tile_rows).write_u64(sch.tile_cols)
+    },
+    #parallelPatchUpdate(len, tgt, sc, bi, fov) -> {
+      tt = match tgt { #map -> 1, #rankArray -> 2, #seq -> 3, #functionOverride -> 4 };
+      ha = h.write_u8(4).write_u64(len).write_u8(tt).write_u64(sc).write_u64(bi);
+      match fov {
+        #none -> ha.write_option(false, hn -> hn),
+        #some(p) -> ha.write_option(true, hh -> hh.write_u64(p[0]).write_u32(p[1])),
+      }
+    },
+  }
+}

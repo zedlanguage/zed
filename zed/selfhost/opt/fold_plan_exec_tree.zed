@@ -1,0 +1,362 @@
+//! Generic iterative canonical balanced-tree reducer and policy-directed [execute_plan] driver.
+//!
+//! Mirrors: crates/zed-opt/src/fold_plan_exec.rs (`CanonicalTreeReducer`, `reduce_canonical_tree`,
+//! `reduce_left_to_right`, `FoldExecError`, `canonical_tree_reverses`, and `execute_plan`), split cleanly
+//! from the dedicated `f64` executors in `opt.fold_plan_exec` so every file stays well below 500 LOC.
+//!
+//! ## Invariants
+//! - [CanonicalTreeReducer] maintains strictly descending power-of-two block heights in $O(\log n)$ space and
+//!   executes $O(n)$ combine operations across [canonical_tree_reducer_push] and
+//!   [canonical_tree_reducer_finish].
+//! - [canonical_tree_reverses] returns `true` iff `plan.side == #right && !plan.spec.props.commutative`.
+
+import num.int.{Int};
+
+import num.rat.{Rat};
+
+import opt.fold_plan.{FoldPlan, FoldPolicy};
+
+import zir.arr.{get_int};
+
+/// Dynamic carrier value covering every `FoldCarrier` for generic plan execution.
+///
+/// ## Variants
+/// - [#vInt]: Exact integer.
+/// - [#vBigInt]: Arbitrary-precision `Int`.
+/// - [#vRat]: Exact canonical `Rat`.
+/// - [#vBool]: Boolean.
+/// - [#vF64]: IEEE 754 binary64.
+/// - [#vF32]: IEEE 754 binary32.
+/// - [#vStr]: UTF-8 string.
+/// - [#vBytes]: Raw byte sequence.
+/// - [#vArray]: Homogeneous nested array of [FoldVal] elements.
+type FoldVal = #vInt(int)
+  | #vBigInt(Int)
+  | #vRat(Rat)
+  | #vBool(bool)
+  | #vF64(f64)
+  | #vF32(f32)
+  | #vStr(Utf8String)
+  | #vBytes([int])
+  | #vArray([FoldVal]);
+
+/// Optional [FoldVal] wrapper avoiding mixed `HeapRc | #none` signatures.
+///
+/// ## Fields
+/// - [has_val]: `true` when [val] is present.
+/// - [val]: Stored [FoldVal] when [has_val] is `true`.
+struct OptFoldVal { has_val: bool, val: FoldVal }
+
+/// Constructs an absent [OptFoldVal].
+///
+/// ## Returns
+/// Absent [OptFoldVal].
+opt_fold_val_none() -> OptFoldVal = OptFoldVal(has_val: false, val: #vInt(0));
+
+/// Constructs a present [OptFoldVal] wrapping [val].
+///
+/// ## Params
+/// - [val]: Payload [FoldVal].
+///
+/// ## Returns
+/// Present [OptFoldVal].
+opt_fold_val_some(val: FoldVal) -> OptFoldVal = OptFoldVal(has_val: true, val:);
+
+/// Errors produced by the generic [execute_plan] driver (`FoldExecError`).
+///
+/// ## Variants
+/// - [#combine]: The caller-supplied combiner returned an error message.
+/// - [#requiresF64Executor]: The policy requires the dedicated `f64` executor (`fold_f64`).
+type FoldExecError = #combine(Utf8String) | #requiresF64Executor(FoldPolicy);
+
+/// Generic iterative canonical balanced-tree reducer (`CanonicalTreeReducer`).
+///
+/// Uses parallel height and value stacks to avoid tuple-array boxing overhead.
+///
+/// ## Fields
+/// - [heights]: Strictly descending tree heights of active power-of-two blocks.
+/// - [values]: Parallel accumulated [FoldVal] for each active block.
+struct CanonicalTreeReducer { heights: [int], values: [FoldVal] }
+
+/// Returns `true` iff canonical-tree / unordered execution reverses leaf order and places `init` on the right
+/// (`AccumulatorSide::Right` with a non-commutative combiner).
+///
+/// ## Params
+/// - [plan]: Canonical `FoldPlan`.
+///
+/// ## Returns
+/// `true` iff leaf order must be reversed.
+canonical_tree_reverses(plan: FoldPlan) -> bool = plan.side == #right && !plan.spec.props.commutative;
+
+/// Creates an empty [CanonicalTreeReducer] (`CanonicalTreeReducer::new`).
+///
+/// ## Returns
+/// Empty [CanonicalTreeReducer].
+canonical_tree_reducer_new() -> CanonicalTreeReducer = CanonicalTreeReducer(heights: [], values: []);
+
+/// Returns `true` when zero elements have been pushed (`CanonicalTreeReducer::is_empty`).
+///
+/// ## Params
+/// - [tree]: Active [CanonicalTreeReducer].
+///
+/// ## Returns
+/// `true` iff `tree.values.len == 0`.
+canonical_tree_reducer_is_empty(tree: CanonicalTreeReducer) -> bool = tree.values.len == 0;
+
+/// Pushes [value] into [tree] in sequence order, merging equal-height blocks (`CanonicalTreeReducer::push`).
+///
+/// ## Params
+/// - [tree]: Current [CanonicalTreeReducer].
+/// - [value]: Next sequence element.
+/// - [combine]: Fallible binary combiner `(FoldVal, FoldVal) -> FoldVal | #combine(Utf8String)`.
+///
+/// ## Returns
+/// Updated [CanonicalTreeReducer] or `#combine(msg)` on combiner failure.
+canonical_tree_reducer_push(
+  tree: CanonicalTreeReducer,
+  value: FoldVal,
+  combine: (FoldVal, FoldVal) -> FoldVal | #combine(Utf8String),
+) -> CanonicalTreeReducer | #combine(Utf8String) {
+  empty_hs: [int] = [];
+  empty_vs: [FoldVal] = [];
+  // Pop and merge any top block whose height matches the current block height.
+  step = loop {
+    initial hs = tree.heights;
+    initial vs = tree.values;
+    initial height = 0;
+    initial cur = value;
+    initial has_err = false;
+    initial err_msg = "";
+    while !has_err && hs.len > 0 && get_int(hs, hs.len - 1, -1) == height;
+    (next_hs, _) = hs.pop() else #empty -> (empty_hs, 0);
+    (next_vs, left) = vs.pop() else #empty -> (empty_vs, #vInt(0));
+    match combine(left, cur) {
+      #combine(msg) -> {
+        has_err' = true;
+        err_msg' = msg;
+      },
+      merged -> {
+        hs' = next_hs;
+        vs' = next_vs;
+        cur' = merged;
+        height' = height + 1;
+      },
+    };
+    { hs:, vs:, height:, cur:, has_err:, err_msg: }
+  };
+  if step.has_err { #combine(step.err_msg) } else {
+    CanonicalTreeReducer(heights: step.hs.push(step.height), values: step.vs.push(step.cur))
+  }
+}
+
+/// Combines active power-of-two blocks of [tree] right to left without mutating [tree]
+/// (`CanonicalTreeReducer::current_prefix` / `finish`).
+///
+/// ## Params
+/// - [tree]: Active [CanonicalTreeReducer].
+/// - [combine]: Fallible binary combiner.
+///
+/// ## Returns
+/// Present [OptFoldVal] when non-empty, absent [OptFoldVal] when empty, or `#combine(msg)`.
+canonical_tree_reducer_current_prefix(
+  tree: CanonicalTreeReducer,
+  combine: (FoldVal, FoldVal) -> FoldVal | #combine(Utf8String),
+) -> OptFoldVal | #combine(Utf8String) {
+  n = tree.values.len;
+  if n == 0 { opt_fold_val_none() } else {
+    acc0 = tree.values[n - 1] else #outOfBounds -> #vInt(0);
+    // Combine remaining blocks right to left (smallest block upward).
+    res = loop i {
+      initial acc = acc0;
+      initial has_err = false;
+      initial err_msg = "";
+      while !has_err && i < n - 1;
+      idx = n - 2 - i;
+      left = tree.values[idx] else #outOfBounds -> #vInt(0);
+      match combine(left, acc) {
+        #combine(msg) -> {
+          has_err' = true;
+          err_msg' = msg;
+        },
+        merged -> {
+          acc' = merged;
+        },
+      };
+      { acc:, has_err:, err_msg: }
+    };
+    if res.has_err then #combine(res.err_msg) else opt_fold_val_some(res.acc)
+  }
+}
+
+/// Consumes [tree] and combines remaining power-of-two blocks right to left (`CanonicalTreeReducer::finish`).
+///
+/// ## Params
+/// - [tree]: Finalized [CanonicalTreeReducer].
+/// - [combine]: Fallible binary combiner.
+///
+/// ## Returns
+/// Present [OptFoldVal] when non-empty, absent [OptFoldVal] when empty, or `#combine(msg)`.
+canonical_tree_reducer_finish(
+  tree: CanonicalTreeReducer,
+  combine: (FoldVal, FoldVal) -> FoldVal | #combine(Utf8String),
+) -> OptFoldVal | #combine(Utf8String) = canonical_tree_reducer_current_prefix(tree, combine);
+
+/// Reduces [items] on the canonical balanced binary tree (`reduce_canonical_tree`).
+///
+/// ## Params
+/// - [items]: Input [FoldVal] slice.
+/// - [combine]: Fallible binary combiner.
+///
+/// ## Returns
+/// Reduced [OptFoldVal] (absent when [items] is empty) or `#combine(msg)`.
+reduce_canonical_tree(
+  items: [FoldVal],
+  combine: (FoldVal, FoldVal) -> FoldVal | #combine(Utf8String),
+) -> OptFoldVal | #combine(Utf8String) {
+  built = loop i {
+    initial tree = canonical_tree_reducer_new();
+    initial has_err = false;
+    initial err_msg = "";
+    while !has_err && i < items.len;
+    item = items[i] else #outOfBounds -> #vInt(0);
+    match canonical_tree_reducer_push(tree, item, combine) {
+      #combine(msg) -> {
+        has_err' = true;
+        err_msg' = msg;
+      },
+      next_t -> {
+        tree' = next_t;
+      },
+    };
+    { tree:, has_err:, err_msg: }
+  };
+  if built.has_err { #combine(built.err_msg) } else { canonical_tree_reducer_finish(built.tree, combine) }
+}
+
+/// Reduces [items] strictly left to right (`reduce_left_to_right`).
+///
+/// ## Params
+/// - [items]: Input [FoldVal] slice.
+/// - [combine]: Fallible binary combiner.
+///
+/// ## Returns
+/// Reduced [OptFoldVal] (absent when [items] is empty) or `#combine(msg)`.
+reduce_left_to_right(
+  items: [FoldVal],
+  combine: (FoldVal, FoldVal) -> FoldVal | #combine(Utf8String),
+) -> OptFoldVal | #combine(Utf8String) = if items.len == 0 { opt_fold_val_none() } else {
+  acc0 = items[0] else #outOfBounds -> #vInt(0);
+  res = loop i {
+    initial acc = acc0;
+    initial has_err = false;
+    initial err_msg = "";
+    while !has_err && i + 1 < items.len;
+    nxt = items[i + 1] else #outOfBounds -> #vInt(0);
+    match combine(acc, nxt) {
+      #combine(msg) -> {
+        has_err' = true;
+        err_msg' = msg;
+      },
+      merged -> {
+        acc' = merged;
+      },
+    };
+    { acc:, has_err:, err_msg: }
+  };
+  if res.has_err then #combine(res.err_msg) else opt_fold_val_some(res.acc)
+};
+
+/// Reverses a [FoldVal] array in $O(n)$ time for right-sided non-commutative tree folds.
+///
+/// ## Params
+/// - [items]: Input [FoldVal] array.
+///
+/// ## Returns
+/// Reversed [FoldVal] array.
+local reverse_fold_vals(items: [FoldVal]) -> [FoldVal] {
+  n = items.len;
+  loop i {
+    initial out: [FoldVal] = [];
+    while i < n;
+    v = items[n - 1 - i] else #outOfBounds -> #vInt(0);
+    out' = out.push(v);
+    out
+  }
+}
+
+/// Executes a plan sequentially left-to-right over [items] honoring [right] accumulator side.
+///
+/// ## Params
+/// - [items]: Input [FoldVal] array.
+/// - [init]: Optional initial accumulator [OptFoldVal].
+/// - [right]: `true` for `op(x, acc)`, `false` for `op(acc, x)`.
+/// - [combine]: Fallible binary combiner.
+///
+/// ## Returns
+/// Final [OptFoldVal] or [FoldExecError].
+local exec_left_to_right(
+  items: [FoldVal],
+  init: OptFoldVal,
+  right: bool,
+  combine: (FoldVal, FoldVal) -> FoldVal | #combine(Utf8String),
+) -> OptFoldVal | FoldExecError {
+  res = loop i {
+    initial acc = init;
+    initial has_err = false;
+    initial err_msg = "";
+    while !has_err && i < items.len;
+    x = items[i] else #outOfBounds -> #vInt(0);
+    if !acc.has_val {
+      acc' = opt_fold_val_some(x);
+    } else {
+      comb = if right then combine(x, acc.val) else combine(acc.val, x);
+      match comb {
+        #combine(msg) -> {
+          has_err' = true;
+          err_msg' = msg;
+        },
+        merged -> {
+          acc' = opt_fold_val_some(merged);
+        },
+      };
+    };
+    { acc:, has_err:, err_msg: }
+  };
+  if res.has_err then #combine(res.err_msg) else res.acc
+}
+
+/// Executes a plan over [items] with optional initial accumulator [init] (`execute_plan`).
+///
+/// Sequence semantics are `acc' = op(acc, x)` for `#left` and `acc' = op(x, acc)` for `#right`. Tree and
+/// unordered policies reassociate and apply [init] once at the matching end. Returns absent [OptFoldVal] for
+/// empty input without [init].
+///
+/// ## Params
+/// - [plan]: Validated `FoldPlan`.
+/// - [items]: Input [FoldVal] slice.
+/// - [init]: Optional initial accumulator [OptFoldVal].
+/// - [combine]: Fallible binary combiner.
+///
+/// ## Returns
+/// Final [OptFoldVal] or [FoldExecError].
+execute_plan(
+  plan: FoldPlan,
+  items: [FoldVal],
+  init: OptFoldVal,
+  combine: (FoldVal, FoldVal) -> FoldVal | #combine(Utf8String),
+) -> OptFoldVal | FoldExecError = match plan.policy {
+  #compensatedFloat -> #requiresF64Executor(plan.policy),
+  #exactAccumulator -> #requiresF64Executor(plan.policy),
+  #leftToRight -> exec_left_to_right(items, init, plan.side == #right, combine),
+  _ -> {
+    reverse = canonical_tree_reverses(plan);
+    ordered = if reverse then reverse_fold_vals(items) else items;
+    match reduce_canonical_tree(ordered, combine) {
+      #combine(msg) -> #combine(msg),
+      reduced -> if !init.has_val { reduced } else if !reduced.has_val { init } else {
+        comb = if reverse then combine(reduced.val, init.val) else combine(init.val, reduced.val);
+        match comb { #combine(msg) -> #combine(msg), merged -> opt_fold_val_some(merged) }
+      },
+    }
+  },
+};

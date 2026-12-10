@@ -1,0 +1,358 @@
+//! Whole-module $O(V + E)$ barrier and earliest-use summary for horizontal loop fusion.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/emit_horizontal.rs (`ModuleHorizSummary`, `HorizFrame`, `HorizDfs`,
+//! `find_root_regions`, `record_use`, `dfs_region_tree`, `no_barrier_between`) 1-to-1. One iterative
+//! depth-first walk over the region tree records, for every `ValueId`, the earliest top-level position in its
+//! defining region at which it is used, and marks every node impure when it, or any node nested inside its
+//! child regions, is directly impure.
+//!
+//! ## Invariants
+//! - The walk uses an explicit frame stack, so arbitrarily deep region nesting never recurses.
+//! - Per-region barrier prefix sums are built lazily on first query and cached afterward, exactly like the
+//!   Rust `Option<Vec<u32>>` slots filled by `get_or_insert_with`.
+//! - Missing positions use [no_use_pos], the Zed image of the Rust `usize::MAX` sentinel.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import opt.fuse.guards.{is_node_directly_impure};
+
+import opt.fuse.ir_util.{collect_child_regions, node_ins, value_def_region};
+
+import zir.arr.{get_bool, get_int, slice_ints};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{ZirModule};
+
+/// One pending action of the iterative region-tree walk (`HorizFrame`).
+///
+/// ## Variants
+/// - `#enterRegion(rid)`: Visit region `rid` once.
+/// - `#stepRegion(rid, pos)`: Process the node at position `pos` of region `rid`.
+/// - `#exitNode(rid, nid, child_start, child_len)`: Fold child-region impurity back into `nid`.
+type HorizFrame = #enterRegion(int) | #stepRegion(int, int) | #exitNode(int, int, int, int);
+
+/// Mutable state threaded through the region-tree walk (`HorizDfs`).
+///
+/// ## Fields
+/// - [visited]: Per-region visited flags.
+/// - [active_pos]: Per-region position of the node currently being walked, or [no_use_pos].
+/// - [earliest_use]: Per-value earliest top-level use position in its defining region.
+/// - [node_impure]: Per-node transitive impurity flags.
+/// - [region_impure]: Per-region transitive impurity flags.
+/// - [child_pool]: Child `RegionId`s of open [HorizFrame] `#exitNode` frames.
+/// - [stack]: Pending [HorizFrame] actions.
+struct HorizDfs {
+  visited: [bool],
+  active_pos: [int],
+  earliest_use: [int],
+  node_impure: [bool],
+  region_impure: [bool],
+  child_pool: [int],
+  stack: [HorizFrame],
+}
+
+/// Whole-module summary for $O(1)$ horizontal barrier and dominance queries (`ModuleHorizSummary`).
+///
+/// ## Fields
+/// - [earliest_use]: Per-value earliest top-level use position in its defining region.
+/// - [node_impure]: Per-node transitive impurity flags.
+/// - [has_prefix]: Per-region flag set once [barrier_prefixes] holds that region's prefix sums.
+/// - [barrier_prefixes]: Per-region impure-node prefix sums (valid only where [has_prefix]).
+struct ModuleHorizSummary {
+  earliest_use: [int],
+  node_impure: [bool],
+  has_prefix: [bool],
+  barrier_prefixes: [[int]],
+}
+
+/// Result of [horiz_barrier_prefix]: the prefix sums and the summary with its cache filled.
+///
+/// ## Fields
+/// - [summary]: Updated [ModuleHorizSummary].
+/// - [prefix]: Impure-node prefix sums of the queried region (`len = nodes.len + 1`).
+struct BarrierPrefixOut { summary: ModuleHorizSummary, prefix: [int] }
+
+/// Sentinel position meaning "no use" (the Rust `usize::MAX`).
+///
+/// ## Returns
+/// `18446744073709551615`.
+no_use_pos() -> int = 18446744073709551615;
+
+/// Returns every `RegionId` that is not the child region of any node (`find_root_regions`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [num_regions]: Region count of [m].
+///
+/// ## Returns
+/// Ascending root `RegionId`s.
+local find_root_regions(m: ZirModule, num_regions: int) -> [int] {
+  // Mark every region that some node owns as a child region.
+  has_parent = loop nid {
+    initial .hp = fill_bools(num_regions, false);
+    while nid < m.nodes.len;
+    children = collect_child_regions(m, nid, []);
+    hp' = loop ci {
+      initial .h = hp;
+      while ci < children.len;
+      crid = get_int(children, ci, -1);
+      // Rust `get_mut` ignores out-of-range child ids; `set_bool` does the same.
+      h' = set_bool(h, crid, true);
+    }.h;
+  }.hp;
+  // Keep the regions that no node owns, in ascending order.
+  loop i {
+    initial .roots: [int] = [];
+    while i < num_regions;
+    if !get_bool(has_parent, i, false) {
+      roots' = roots.push(i);
+    };
+  }.roots
+}
+
+/// Lowers the earliest-use slot of [iv] to the active position of its defining region (`record_use`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [active_pos]: Per-region active positions.
+/// - [earliest_use]: Per-value earliest-use positions.
+/// - [iv]: Used `ValueId`.
+///
+/// ## Returns
+/// Updated [earliest_use].
+local record_use(m: ZirModule, active_pos: [int], earliest_use: [int], iv: int) -> [int] {
+  // Rust `module.values.get(iv)` fails for out-of-range ids; `value_def_region` returns -1 then.
+  vr = value_def_region(m, iv);
+  if iv < 0 || iv >= m.values.len || vr < 0 { earliest_use } else {
+    p = get_int(active_pos, vr, no_use_pos());
+    if p < get_int(earliest_use, iv, no_use_pos()) then set_int(earliest_use, iv, p) else earliest_use
+  }
+}
+
+/// Records uses for every value in [vals] (the per-node input and per-region result loops).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [active_pos]: Per-region active positions.
+/// - [earliest_use]: Per-value earliest-use positions.
+/// - [vals]: Used `ValueId`s.
+///
+/// ## Returns
+/// Updated [earliest_use].
+local record_uses(m: ZirModule, active_pos: [int], earliest_use: [int], vals: [int]) -> [int] = loop i {
+  initial .eu = earliest_use;
+  while i < vals.len;
+  eu' = record_use(m, active_pos, eu, get_int(vals, i, -1));
+}.eu;
+
+/// Handles one `#stepRegion(rid, pos)` frame of the walk.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [dfs]: Current walk state (the frame is already popped).
+/// - [rid]: Walked `RegionId`.
+/// - [pos]: Position of the next node in [rid].
+///
+/// ## Returns
+/// Updated [HorizDfs].
+local step_region(m: ZirModule, dfs: HorizDfs, rid: int, pos: int) -> HorizDfs = if rid < 0
+  || rid >= m.regions.len {
+  // Rust `let Some(reg) = module.regions.get(rid) else { continue }`.
+  dfs
+} else {
+  reg = m.regions[rid] else #outOfBounds -> default_region();
+  if pos < reg.nodes.len {
+    nid = get_int(reg.nodes, pos, -1);
+    ap = set_int(dfs.active_pos, rid, pos);
+    eu = record_uses(m, ap, dfs.earliest_use, node_ins(m, nid));
+    direct = is_node_directly_impure(m, nid);
+    ni = set_bool(dfs.node_impure, nid, direct);
+    st1 = dfs.stack.push(#stepRegion(rid, pos + 1));
+    children = collect_child_regions(m, nid, []);
+    if children.len == 0 {
+      // A leaf node folds its direct impurity straight into the enclosing region.
+      ri = set_bool(dfs.region_impure, rid, get_bool(dfs.region_impure, rid, false) || direct);
+      dfs with { active_pos = ap, earliest_use = eu, node_impure = ni, region_impure = ri, stack = st1 }
+    } else {
+      // Park the children in the pool, then walk them before the matching `#exitNode`.
+      child_start = dfs.child_pool.len;
+      pool = loop ci {
+        initial .p = dfs.child_pool;
+        while ci < children.len;
+        p' = p.push(get_int(children, ci, -1));
+      }.p;
+      st2 = st1.push(#exitNode(rid, nid, child_start, children.len));
+      // Push in reverse so the first child region is walked first.
+      st3 = loop k {
+        initial .s = st2;
+        while k < children.len;
+        s' = s.push(#enterRegion(get_int(children, children.len - 1 - k, -1)));
+      }.s;
+      dfs with { active_pos = ap, earliest_use = eu, node_impure = ni, child_pool = pool, stack = st3 }
+    }
+  } else {
+    // Leaving the region: results are uses at "no position" of this region.
+    ap = set_int(dfs.active_pos, rid, no_use_pos());
+    dfs with { active_pos = ap, earliest_use = record_uses(m, ap, dfs.earliest_use, reg.results) }
+  }
+};
+
+/// Handles one `#exitNode(rid, nid, child_start, child_len)` frame of the walk.
+///
+/// ## Params
+/// - [dfs]: Current walk state (the frame is already popped).
+/// - [rid]: Enclosing `RegionId` of [nid].
+/// - [nid]: Structured `NodeId` whose children are now fully walked.
+/// - [child_start]: Start of [nid]'s children in `child_pool`.
+/// - [child_len]: Number of [nid]'s children.
+///
+/// ## Returns
+/// Updated [HorizDfs].
+local exit_node(dfs: HorizDfs, rid: int, nid: int, child_start: int, child_len: int) -> HorizDfs {
+  child_impure = loop k {
+    initial .any = false;
+    while k < child_len && !any;
+    crid = get_int(dfs.child_pool, child_start + k, -1);
+    any' = get_bool(dfs.region_impure, crid, false);
+  }.any;
+  impure = get_bool(dfs.node_impure, nid, false) || child_impure;
+  dfs with {
+    child_pool = slice_ints(dfs.child_pool, 0, child_start),
+    node_impure = set_bool(dfs.node_impure, nid, impure),
+    region_impure = set_bool(dfs.region_impure, rid, get_bool(dfs.region_impure, rid, false) || impure),
+  }
+}
+
+/// Walks the region tree rooted at [root] until the frame stack is empty (`dfs_region_tree`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [root]: Root `RegionId`.
+/// - [dfs0]: Walk state with an empty stack.
+///
+/// ## Returns
+/// Updated [HorizDfs] with an empty stack.
+local dfs_region_tree(m: ZirModule, root: int, dfs0: HorizDfs) -> HorizDfs {
+  no_frames: [HorizFrame] = [];
+  loop {
+    initial .dfs = dfs0 with { stack = dfs0.stack.push(#enterRegion(root)) };
+    while dfs.stack.len > 0;
+    (rest, frame) = dfs.stack.pop() else #empty -> (no_frames, #enterRegion(-1));
+    d1 = dfs with { stack = rest };
+    dfs' = match frame {
+      #enterRegion(rid) -> if rid >= 0 && !get_bool(d1.visited, rid, true) {
+        d1 with { visited = set_bool(d1.visited, rid, true), stack = rest.push(#stepRegion(rid, 0)) }
+      } else { d1 },
+      #stepRegion(rid, pos) -> step_region(m, d1, rid, pos),
+      #exitNode(rid, nid, cs, cl) -> exit_node(d1, rid, nid, cs, cl),
+    };
+  }.dfs
+}
+
+/// Builds the whole-module summary in $O(V + E)$ (`ModuleHorizSummary::build`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+///
+/// ## Returns
+/// [ModuleHorizSummary] with an empty barrier prefix cache.
+horiz_summary_build(m: ZirModule) -> ModuleHorizSummary {
+  num_regions = m.regions.len;
+  no_frames: [HorizFrame] = [];
+  no_ints: [int] = [];
+  dfs0 = HorizDfs(
+    visited: fill_bools(num_regions, false),
+    active_pos: fill_ints(num_regions, no_use_pos()),
+    earliest_use: fill_ints(m.values.len, no_use_pos()),
+    node_impure: fill_bools(m.nodes.len, false),
+    region_impure: fill_bools(num_regions, false),
+    child_pool: no_ints,
+    stack: no_frames,
+  );
+  roots = find_root_regions(m, num_regions);
+  done = loop i {
+    initial .dfs = dfs0;
+    while i < roots.len;
+    dfs' = dfs_region_tree(m, get_int(roots, i, -1), dfs);
+  }.dfs;
+  // One empty cache slot per region, mirroring `vec![None; num_regions]`.
+  cache = loop i {
+    initial .c: [[int]] = [];
+    while i < num_regions;
+    c' = c.push(no_ints);
+  }.c;
+  ModuleHorizSummary(
+    earliest_use: done.earliest_use,
+    node_impure: done.node_impure,
+    has_prefix: fill_bools(num_regions, false),
+    barrier_prefixes: cache,
+  )
+}
+
+/// Returns impure-node prefix sums for region [rid], filling the cache on first use.
+///
+/// Positions whose node id lies outside the summary count as impure (Rust `unwrap_or(true)`).
+///
+/// ## Params
+/// - [s]: Current [ModuleHorizSummary].
+/// - [m]: Owning `ZirModule`.
+/// - [rid]: Queried `RegionId`.
+///
+/// ## Returns
+/// [BarrierPrefixOut] with the prefix sums and the updated summary.
+horiz_barrier_prefix(s: ModuleHorizSummary, m: ZirModule, rid: int) -> BarrierPrefixOut {
+  no_ints: [int] = [];
+  if get_bool(s.has_prefix, rid, false) {
+    BarrierPrefixOut(summary: s, prefix: s.barrier_prefixes[rid] else #outOfBounds -> no_ints)
+  } else {
+    // Rust `regions.get(rid).map_or(&[][..], ...)`: a missing region has no nodes.
+    nodes = if rid >= 0 && rid < m.regions.len {
+      (m.regions[rid] else #outOfBounds -> default_region()).nodes
+    } else { no_ints };
+    // The running count cannot reach the Rust `u32` saturation point for real region sizes.
+    prefix = loop i {
+      initial .p: [int] = [0];
+      initial running = 0;
+      while i < nodes.len;
+      r1 = if get_bool(s.node_impure, get_int(nodes, i, -1), true) then running + 1 else running;
+      running' = r1;
+      p' = p.push(r1);
+    }.p;
+    // Regions outside the summary are not cached, like the Rust panic-free `get` path.
+    cached = if rid >= 0 && rid < s.has_prefix.len {
+      empty_prefixes: [[int]] = [];
+      prefixes = if rid < s.barrier_prefixes.len {
+        s.barrier_prefixes.set(rid, prefix) else #outOfBounds -> empty_prefixes
+      } else { s.barrier_prefixes };
+      s with { has_prefix = set_bool(s.has_prefix, rid, true), barrier_prefixes = prefixes }
+    } else { s };
+    BarrierPrefixOut(summary: cached, prefix:)
+  }
+}
+
+/// Returns the earliest top-level use position of [vid] in its defining region, in $O(1)$.
+///
+/// ## Params
+/// - [s]: Active [ModuleHorizSummary].
+/// - [vid]: Queried `ValueId`.
+///
+/// ## Returns
+/// Earliest use position, or [no_use_pos].
+horiz_earliest_use(s: ModuleHorizSummary, vid: int) -> int = get_int(s.earliest_use, vid, no_use_pos());
+
+/// Returns `true` iff no impure node lies strictly between [pos_a] and [pos_b] (`no_barrier_between`).
+///
+/// ## Params
+/// - [barrier_prefix]: Region prefix sums from [horiz_barrier_prefix].
+/// - [pos_a]: First top-level position.
+/// - [pos_b]: Second top-level position.
+///
+/// ## Returns
+/// `true` when the open interval between the positions holds no impure node.
+no_barrier_between(barrier_prefix: [int], pos_a: int, pos_b: int) -> bool {
+  lo = min(pos_a, pos_b);
+  hi = max(pos_a, pos_b);
+  // Out-of-range prefix reads count as 0, like the Rust `unwrap_or(0)`.
+  get_int(barrier_prefix, hi, 0) == get_int(barrier_prefix, lo + 1, 0)
+}

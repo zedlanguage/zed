@@ -1,0 +1,142 @@
+//! Verified reference-vs-optimized parity helpers for `opt.reuse` and Value-Hole TRMC.
+//!
+//! Mirrors: crates/zed-opt/src/reuse_parity.rs 1-to-1 (`design/05-01 §2.4.3`), importing the Value-Hole TRMC
+//! evaluators directly from `zir.reuse_loop_eval` and optimizer/verifier from `opt.reuse`.
+//!
+//! ## Invariants
+//! - [verify_value_hole_parity] proves bit-identical outputs, `O(1)` stack depth (`max_stack_depth == 1`),
+//!   zero leaks (`live_objects == 0`), exact `REFCOUNT_FRAME` sentinel verification, and zero steady-state
+//!   heap allocations on unique/frame loops.
+//! - [verify_reuse_module_invariants] runs `optimize_reuse` and independently verifies the emitted
+//!   certificate via `verify_reuse_opt_cert`.
+
+import ds.id.{ints_eq};
+
+import intern.interner.{StringInterner};
+
+import opt.reuse.{optimize_reuse, verify_reuse_opt_cert};
+
+import opt.reuse_types.{ReuseOptConfig, ReuseOptError, ReuseOptResult};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.reuse_loop_eval.{eval_trmc_reference, eval_trmc_value_hole};
+
+import zir.reuse_loop_eval_types.{ValueHoleEvalResult, ValueHoleEvalStats, ValueHoleNode, ValueHoleProgram};
+
+/// Structured before-vs-after execution and memory parity report (`ReuseParityReport`).
+///
+/// ## Fields
+/// - [ref_stats]: Unoptimized reference `ValueHoleEvalStats`.
+/// - [opt_stats]: Optimized Value-Hole TRMC `ValueHoleEvalStats`.
+/// - [input_len]: Number of input elements processed.
+/// - [aborted_with_atom]: `true` when execution exited via early failure atom abort.
+struct ReuseParityReport {
+  ref_stats: ValueHoleEvalStats,
+  opt_stats: ValueHoleEvalStats,
+  input_len: int,
+  aborted_with_atom: bool,
+}
+
+/// Constructs an arena-backed input constructor chain from [input] with initial reference count [rc].
+local build_input_chain(input: [int], rc: int) -> [ValueHoleNode] = loop i {
+  initial .cells: [ValueHoleNode] = [];
+  while i < input.len;
+  tail: #none | #some(int) = if i + 1 < input.len then #some(i + 1) else #none;
+  cells' = cells.push(ValueHoleNode(head: get_int(input, i, 0), tail:, rc:));
+}.cells;
+
+/// Checks exact equality of two Value-Hole evaluator outcomes (`#ok([int]) | #err(int)`).
+local outcomes_eq(a: #ok([int]) | #err(int), b: #ok([int]) | #err(int)) -> bool = match (a, b) {
+  (#err(x), #err(y)) -> x == y,
+  (#ok(xs), #ok(ys)) -> ints_eq(xs, ys),
+  _ -> false,
+};
+
+/// Checks all 7 parity, stack-depth, leak, sentinel, and allocation invariants (`check_value_hole_outcomes`).
+///
+/// Mirrors `reuse_parity::check_value_hole_outcomes` verbatim.
+///
+/// ## Params
+/// - [input_len]: Number of input elements processed.
+/// - [prog]: Evaluated `ValueHoleProgram`.
+/// - [ref_res]: Reference `ValueHoleEvalResult`.
+/// - [opt_res]: Optimized `ValueHoleEvalResult`.
+///
+/// ## Returns
+/// Verified [ReuseParityReport] or `#parityMismatch(reason)`.
+check_value_hole_outcomes(
+  input_len: int,
+  prog: ValueHoleProgram,
+  ref_res: ValueHoleEvalResult,
+  opt_res: ValueHoleEvalResult,
+) -> ReuseParityReport | ReuseOptError {
+  ref_is_ok = match ref_res.outcome { #ok(_) -> true, #err(_) -> false };
+  if !outcomes_eq(ref_res.outcome, opt_res.outcome) {
+    #parityMismatch("reference and Value-Hole TRMC outputs diverged")
+  } else if opt_res.stats.max_stack_depth != 1 {
+    #parityMismatch("Value-Hole TRMC did not execute in O(1) stack depth")
+  } else if ref_res.stats.live_objects != 0 || opt_res.stats.live_objects != 0 {
+    #parityMismatch("non-zero live_objects after teardown (memory leak)")
+  } else if !opt_res.stats.frame_sentinel_verified {
+    #parityMismatch("REFCOUNT_FRAME sentinel invariant check failed")
+  } else if prog.input_unique && opt_res.stats.heap_cell_allocs != 0 {
+    #parityMismatch("unique input reuse loop performed unexpected steady-state heap allocations")
+  } else if prog.frame_callable_step && opt_res.stats.closure_heap_allocs != 0 {
+    #parityMismatch("FrameCallable step closure performed unexpected heap allocation")
+  } else if opt_res.stats.heap_cell_allocs > ref_res.stats.heap_cell_allocs && ref_is_ok {
+    #parityMismatch("optimized path allocated more heap cells than reference path")
+  } else {
+    ReuseParityReport(
+      ref_stats: ref_res.stats,
+      opt_stats: opt_res.stats,
+      input_len:,
+      aborted_with_atom: !ref_is_ok,
+    )
+  }
+}
+
+/// Runs reference vs Value-Hole TRMC + unique reuse + `REFCOUNT_FRAME` parity (`verify_value_hole_parity`).
+///
+/// ## Params
+/// - [input]: Input element sequence.
+/// - [prog]: Target `ValueHoleProgram`.
+///
+/// ## Returns
+/// Certified [ReuseParityReport] or `ReuseOptError`.
+verify_value_hole_parity(input: [int], prog: ValueHoleProgram) -> ReuseParityReport | ReuseOptError {
+  ref_res = eval_trmc_reference(input, prog);
+  cells = build_input_chain(input, if prog.input_unique then 1 else 2);
+  head: #none | #some(int) = if input.len > 0 then #some(0) else #none;
+  (_cells_out, opt_res) = eval_trmc_value_hole(cells, head, prog);
+  check_value_hole_outcomes(input.len, prog, ref_res, opt_res)
+}
+
+/// Runs `optimize_reuse` and independently verifies its `ReuseOptCert` (`verify_reuse_module_invariants`).
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Active `ReuseOptConfig`.
+///
+/// ## Returns
+/// Verified `ReuseOptResult` or `ReuseOptError`.
+verify_reuse_module_invariants(
+  module: ZirModule,
+  interner: StringInterner,
+  config: ReuseOptConfig,
+) -> ReuseOptResult | ReuseOptError = match optimize_reuse(module, interner, config) {
+  #invalidZir(e) -> #invalidZir(e),
+  #reuseLoop(e) -> #reuseLoop(e),
+  #certMismatch(r) -> #certMismatch(r),
+  #parityMismatch(r) -> #parityMismatch(r),
+  res -> match verify_reuse_opt_cert(module, res.module, res.rc_plan, res.plan, res.cert, interner) {
+    #invalidZir(e) -> #invalidZir(e),
+    #reuseLoop(e) -> #reuseLoop(e),
+    #certMismatch(r) -> #certMismatch(r),
+    #parityMismatch(r) -> #parityMismatch(r),
+    _ -> res,
+  },
+};

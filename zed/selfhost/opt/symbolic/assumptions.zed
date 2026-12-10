@@ -1,0 +1,414 @@
+//! Indexed binder domain and failure-safety assumptions (`§9.1` Rules 2 & 4).
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/assumptions.rs in pure `SyntaxMode::DotAssign` Zed, carrying complete
+//! integer interval, modular congruence, finite-set, and bottom-domain semantics directly over live
+//! `zir.facts.DomainSummary` and `intern.interner.SymId`.
+//!
+//! Invariants: binder specs are indexed by binder slot (`var_idx`), and a lookup outside the table returns
+//! `#none` or `false`, never a default domain that proves something; the domain predicates return `true` only
+//! when the interval, congruence or finite set proves the property. Bottom proves no property. Complexity: an
+//! interval or congruence check and a binder lookup take constant time. Checking all members of a finite set
+//! takes linear time.
+
+import intern.interner.{SymId};
+
+import opt.symbolic.types.{carrier_int};
+
+import zir.arr.{get_int};
+
+import zir.facts.{
+  Congruence,
+  DomainSummary,
+  IntInterval,
+  OptDomainSummary,
+  congruence_is_valid,
+  domain_summary_bottom,
+  domain_summary_default,
+  domain_summary_from_interval,
+  int_interval_at_least,
+  int_interval_at_most,
+  int_interval_is_inverted,
+};
+
+// --- Complete Symbolic Domain Summary (`SymDomain`) ---
+
+/// Symbolic transformations consume the same integer refinements as live ZIR edges.
+///
+/// ## Invariants
+/// The alias retains the distinction between an absent finite set and the empty set.
+type SymDomain = DomainSummary;
+
+/// Returns an unconstrained empty [SymDomain].
+sym_domain_empty() -> SymDomain = domain_summary_default();
+
+/// Creates a [SymDomain] carrying only integer interval [iv].
+///
+/// ## Params
+/// - [iv]: integer interval bound (`IntInterval`).
+///
+/// ## Returns
+/// Populated [SymDomain].
+sym_domain_from_interval(iv: IntInterval) -> SymDomain = domain_summary_from_interval(iv);
+
+/// Creates a [SymDomain] carrying a modular congruence `x == rem (mod modulus)`.
+///
+/// ## Params
+/// - [rem]: canonical remainder.
+/// - [modulus]: non-negative modulus (`0` for singleton `{rem}`).
+///
+/// ## Returns
+/// Populated [SymDomain].
+sym_domain_from_congruence(rem: int, modulus: int) -> SymDomain = domain_summary_default() with {
+  congruence = Congruence(rem:, modulus:),
+};
+
+/// Creates a [SymDomain] carrying an explicit finite integer set [vals].
+///
+/// ## Params
+/// - [vals]: exact allowed integer values.
+///
+/// ## Returns
+/// Populated [SymDomain].
+sym_domain_from_finite_set(vals: [int]) -> SymDomain = domain_summary_default() with {
+  finite_set = #some(vals),
+};
+
+/// Creates an unreachable bottom [SymDomain] (`is_bottom == true`).
+sym_domain_bottom() -> SymDomain = domain_summary_bottom();
+
+/// Creates a lower-bounded integer interval `[lo..]`.
+///
+/// ## Params
+/// - [lo]: inclusive lower bound.
+///
+/// ## Returns
+/// Half-open `IntInterval`.
+iv_at_least(lo: int) -> IntInterval = int_interval_at_least(lo);
+
+/// Creates an upper-bounded integer interval `[..=hi]`.
+///
+/// ## Params
+/// - [hi]: inclusive upper bound.
+///
+/// ## Returns
+/// Half-open `IntInterval`.
+iv_at_most(hi: int) -> IntInterval = int_interval_at_most(hi);
+
+/// Returns `true` iff [iv] is inverted (`lo > hi`).
+///
+/// ## Params
+/// - [iv]: integer interval (`IntInterval`).
+///
+/// ## Returns
+/// `true` when interval is empty/inverted.
+iv_is_inverted(iv: IntInterval) -> bool = int_interval_is_inverted(iv);
+
+/// Returns `true` iff congruence `(rem, modulus)` satisfies its canonical invariants.
+///
+/// ## Params
+/// - [rem]: remainder value.
+/// - [modulus]: modulus value.
+///
+/// ## Returns
+/// `true` when `modulus == 0` or (`modulus > 0 && 0 <= rem < modulus`).
+cong_is_valid(rem: int, modulus: int) -> bool = congruence_is_valid(Congruence(rem:, modulus:));
+
+/// Converts a live `DomainSummary` [d] into a [SymDomain].
+///
+/// ## Params
+/// - [d]: ZIR `DomainSummary`.
+///
+/// ## Returns
+/// Equivalent [SymDomain].
+sym_domain_from_zir(d: DomainSummary) -> SymDomain = d;
+
+/// Projects a [SymDomain] [d] back into a live `DomainSummary`.
+///
+/// ## Params
+/// - [d]: symbolic [SymDomain].
+///
+/// ## Returns
+/// The same interval, congruence, exact set, and reachability information.
+sym_domain_to_zir(d: SymDomain) -> DomainSummary = d;
+
+// --- Domain Proof Predicates ---
+
+/// Checks whether non-inverted `IntInterval` [iv] excludes zero (`lo > 0 || hi < 0`).
+local interval_excludes_zero(iv: IntInterval) -> bool {
+  if int_interval_is_inverted(iv) { false } else {
+    pos = match iv.lo { #none -> false, #some(lo) -> lo > 0 };
+    neg = match iv.hi { #none -> false, #some(hi) -> hi < 0 };
+    pos || neg
+  }
+}
+
+/// Checks whether [dom] statically proves `x != 0`.
+///
+/// Mirrors Rust `domain_excludes_zero`: returns `false` on bottom domains, and `true` when an uninverted
+/// interval lies strictly above or below `0`, a valid congruence has nonzero remainder, or a non-empty finite
+/// set excludes `0`.
+///
+/// ## Params
+/// - [dom]: [SymDomain] to query.
+///
+/// ## Returns
+/// `true` iff `0` is statically excluded.
+domain_excludes_zero(dom: SymDomain) -> bool {
+  if dom.is_bottom { false } else {
+    iv_ok = match dom.interval { #none -> false, iv -> interval_excludes_zero(iv) };
+    cong_ok = match dom.congruence { #none -> false, c -> congruence_is_valid(c) && c.rem != 0 };
+    if iv_ok || cong_ok { true } else {
+      match dom.finite_set {
+        #none -> false,
+        #some(xs) -> if xs.len == 0 { false } else {
+          // Every element in the non-empty finite set must be nonzero.
+          loop i {
+            initial .all_nz = true;
+            while i < xs.len && all_nz;
+            if get_int(xs, i, 0) == 0 {
+              all_nz' = false;
+            };
+          }.all_nz
+        },
+      }
+    }
+  }
+}
+
+/// Checks whether every value admitted by [dom] satisfies `v >= threshold`.
+///
+/// ## Params
+/// - [dom]: [SymDomain] to inspect.
+/// - [threshold]: minimum required integer value (`0` for nonneg, `1` for positive).
+///
+/// ## Returns
+/// `true` iff [dom] is non-bottom and interval lower bound or non-empty finite set proves `>= threshold`.
+local domain_all_at_least(dom: SymDomain, threshold: int) -> bool {
+  if dom.is_bottom { false } else {
+    iv_ok = match dom.interval {
+      #none -> false,
+      iv -> if int_interval_is_inverted(iv) { false } else {
+        match iv.lo { #none -> false, #some(lo) -> lo >= threshold }
+      },
+    };
+    if iv_ok { true } else {
+      match dom.finite_set {
+        #none -> false,
+        #some(xs) -> if xs.len == 0 { false } else {
+          // Check that every element of the finite set satisfies `v >= threshold`.
+          loop i {
+            initial .ok = true;
+            while i < xs.len && ok;
+            if get_int(xs, i, threshold - 1) < threshold {
+              ok' = false;
+            };
+          }.ok
+        },
+      }
+    }
+  }
+}
+
+/// Checks whether [dom] statically proves `x >= 0`.
+///
+/// ## Params
+/// - [dom]: [SymDomain] to query.
+///
+/// ## Returns
+/// `true` iff all values in [dom] are proved non-negative.
+domain_proves_nonneg(dom: SymDomain) -> bool = domain_all_at_least(dom, 0);
+
+/// Checks whether [dom] statically proves `x > 0`.
+///
+/// ## Params
+/// - [dom]: [SymDomain] to query.
+///
+/// ## Returns
+/// `true` iff all values in [dom] are proved strictly positive.
+domain_proves_positive(dom: SymDomain) -> bool = domain_all_at_least(dom, 1);
+
+// --- Indexed Binder Specifications & Table (`BinderSpec`, `BinderAssumptions`) ---
+
+/// Static domain and failure metadata for one indexed binder (`§9.1` Rules 2 & 4).
+///
+/// ## Fields
+/// - [carrier]: scalar carrier tag (`0..=4`).
+/// - [domain]: optional [SymDomain] refinement (`OptDomainSummary`).
+/// - [may_fail]: `true` when evaluating this binder may yield a failure atom (`§9.2`).
+/// - [name_hint]: optional debug `SymId` hint (ignored by alpha-invariant hashing).
+struct BinderSpec { carrier: int, domain: OptDomainSummary, may_fail: bool, name_hint: #none | #some(SymId) }
+
+/// Constructs a pure [BinderSpec] with [carrier] and no extra domain refinement.
+///
+/// ## Params
+/// - [carrier]: scalar carrier tag (`0..=4`).
+///
+/// ## Returns
+/// Default pure [BinderSpec].
+binder_spec_new(carrier: int) -> BinderSpec = BinderSpec(
+  carrier:,
+  domain: #none,
+  may_fail: false,
+  name_hint: #none,
+);
+
+/// Returns a default empty [BinderSpec] for typed array-indexing fallbacks.
+binder_spec_empty() -> BinderSpec = binder_spec_new(carrier_int());
+
+/// Attaches [domain] refinement to [spec].
+///
+/// ## Params
+/// - [spec]: base [BinderSpec].
+/// - [domain]: [SymDomain] assumption.
+///
+/// ## Returns
+/// Updated [BinderSpec].
+binder_spec_with_domain(spec: BinderSpec, domain: SymDomain) -> BinderSpec = spec with { domain = domain };
+
+/// Marks whether [spec] may yield a failure atom.
+///
+/// ## Params
+/// - [spec]: base [BinderSpec].
+/// - [may_fail]: failure possibility flag.
+///
+/// ## Returns
+/// Updated [BinderSpec].
+binder_spec_with_may_fail(spec: BinderSpec, may_fail: bool) -> BinderSpec = spec with { may_fail = may_fail };
+
+/// Attaches a debug interned name hint [name_hint] to [spec] (ignored by hashing).
+///
+/// ## Params
+/// - [spec]: base [BinderSpec].
+/// - [name_hint]: interned `SymId`.
+///
+/// ## Returns
+/// Updated [BinderSpec].
+binder_spec_with_name_hint(spec: BinderSpec, name_hint: SymId) -> BinderSpec = spec with {
+  name_hint = #some(name_hint),
+};
+
+/// Indexed binder assumptions keyed by `var_idx` (`§9.1` Rule 2).
+///
+/// ## Fields
+/// - [binders]: dense array of [BinderSpec] records indexed by binder slot.
+struct BinderAssumptions { binders: [BinderSpec] }
+
+/// Creates an empty [BinderAssumptions] table.
+binder_assumptions_new() -> BinderAssumptions = BinderAssumptions(binders: []);
+
+/// Creates a [BinderAssumptions] table from indexed [binders].
+///
+/// ## Params
+/// - [binders]: array of [BinderSpec] entries.
+///
+/// ## Returns
+/// Populated [BinderAssumptions].
+binder_assumptions_from_specs(binders: [BinderSpec]) -> BinderAssumptions = BinderAssumptions(binders:);
+
+/// Appends [spec] to [a], returning `(updated_assumptions, var_idx)`.
+///
+/// ## Params
+/// - [a]: existing [BinderAssumptions].
+/// - [spec]: [BinderSpec] to append.
+///
+/// ## Returns
+/// Tuple `(updated_assumptions, assigned_index)`.
+binder_assumptions_push(a: BinderAssumptions, spec: BinderSpec) -> (BinderAssumptions, int) {
+  idx = a.binders.len;
+  (BinderAssumptions(binders: a.binders.push(spec)), idx)
+}
+
+/// Replaces the [BinderSpec] at slot [var_idx] when in bounds (mirrors Rust `get_mut`).
+///
+/// ## Params
+/// - [a]: owned [BinderAssumptions] table.
+/// - [var_idx]: zero-based binder index.
+/// - [spec]: replacement [BinderSpec].
+///
+/// ## Returns
+/// Updated [BinderAssumptions] (unchanged if [var_idx] is out of bounds).
+binder_assumptions_set(a: BinderAssumptions, var_idx: int, spec: BinderSpec) -> BinderAssumptions {
+  if var_idx >= 0 && var_idx < a.binders.len {
+    BinderAssumptions(binders: a.binders.set(var_idx, spec) else #outOfBounds -> [])
+  } else { a }
+}
+
+/// Returns all [BinderSpec] entries of [a].
+///
+/// ## Params
+/// - [a]: target [BinderAssumptions].
+///
+/// ## Returns
+/// Array of indexed [BinderSpec]s.
+binder_assumptions_specs(a: BinderAssumptions) -> [BinderSpec] = a.binders;
+
+/// Looks up the [BinderSpec] at index [var_idx], or `#none` when out of bounds.
+///
+/// ## Params
+/// - [a]: target [BinderAssumptions].
+/// - [var_idx]: zero-based binder index.
+///
+/// ## Returns
+/// Matching [BinderSpec] or `#none`.
+binder_assumptions_get(a: BinderAssumptions, var_idx: int) -> BinderSpec | #none {
+  if var_idx >= 0 && var_idx < a.binders.len {
+    a.binders[var_idx] else #outOfBounds -> binder_spec_empty()
+  } else { #none }
+}
+
+/// Returns `true` iff binder [var_idx]'s domain statically excludes `0`.
+///
+/// ## Params
+/// - [a]: target [BinderAssumptions].
+/// - [var_idx]: binder index.
+///
+/// ## Returns
+/// `true` when [var_idx] is in range and its domain proves `!= 0`.
+binder_assumptions_is_nonzero(a: BinderAssumptions, var_idx: int) -> bool {
+  match binder_assumptions_get(a, var_idx) {
+    #none -> false,
+    spec -> match spec.domain { #none -> false, dom -> domain_excludes_zero(dom) },
+  }
+}
+
+/// Returns `true` iff binder [var_idx]'s domain statically proves `>= 0`.
+///
+/// ## Params
+/// - [a]: target [BinderAssumptions].
+/// - [var_idx]: binder index.
+///
+/// ## Returns
+/// `true` when [var_idx] is in range and its domain proves `>= 0`.
+binder_assumptions_is_nonneg(a: BinderAssumptions, var_idx: int) -> bool {
+  match binder_assumptions_get(a, var_idx) {
+    #none -> false,
+    spec -> match spec.domain { #none -> false, dom -> domain_proves_nonneg(dom) },
+  }
+}
+
+/// Returns `true` iff binder [var_idx]'s domain statically proves `> 0`.
+///
+/// ## Params
+/// - [a]: target [BinderAssumptions].
+/// - [var_idx]: binder index.
+///
+/// ## Returns
+/// `true` when [var_idx] is in range and its domain proves `> 0`.
+binder_assumptions_is_positive(a: BinderAssumptions, var_idx: int) -> bool {
+  match binder_assumptions_get(a, var_idx) {
+    #none -> false,
+    spec -> match spec.domain { #none -> false, dom -> domain_proves_positive(dom) },
+  }
+}
+
+/// Returns `true` iff binder [var_idx] may yield a failure atom (`§9.2`).
+///
+/// ## Params
+/// - [a]: target [BinderAssumptions].
+/// - [var_idx]: binder index.
+///
+/// ## Returns
+/// `true` when [var_idx] is in range and marked `may_fail`.
+binder_assumptions_may_fail(a: BinderAssumptions, var_idx: int) -> bool {
+  match binder_assumptions_get(a, var_idx) { #none -> false, spec -> spec.may_fail }
+}

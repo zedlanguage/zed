@@ -1,0 +1,356 @@
+//! `Fix`, `Gen`, and `Port` evaluation steps and continuation frames
+//! (`zed/selfhost/kernel/eval_fix_gen.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/eval_fix_gen.rs` 1-to-1.
+
+import intern.interner.{SymId};
+
+import kernel.error.{OptVal, opt_val_none, opt_val_some};
+
+import kernel.eval_frames.{break_to_frame_result};
+
+import kernel.eval_hooks.{
+  EvalBreakFrameRes,
+  EvalHooks,
+  FrameStepRes,
+  StepTargetRes,
+  call_materialize_family_id,
+  call_start_lattice_fix,
+};
+
+import kernel.eval_prov.{session_record_entry_prov};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_current_keypath, session_with_va};
+
+import kernel.eval_types.{EvalBreak, Frame};
+
+import kernel.family.{
+  OptFamilyId,
+  family_alloc,
+  family_ensure_id,
+  family_is_family_value,
+  family_record_origin_keypath,
+  opt_family_id_none,
+  opt_family_id_some,
+  opt_gen_end_none,
+};
+
+import kernel.family_mat.{materialize_value};
+
+import kernel.family_trie.{val_cache_key};
+
+import kernel.fix_tx.{session_capture_free_vars, session_in_fix_discovery};
+
+import kernel.keypath.{keypath_from_steps};
+
+import kernel.lineage.{OptSym, opt_sym_none, opt_sym_some};
+
+import kernel.port.{
+  check_port_in_pure_regions,
+  check_port_push_in_pure_regions,
+  ports_lookup_with_interner,
+  ports_read_with_interner,
+};
+
+import kernel.port_tx.{ports_push};
+
+import kernel.term.{FixKind, GuardPos, PortOp, Term};
+
+import kernel.value_ord.{value_has_lazy};
+
+import kernel.value_types.{FamilyEntry, FamilyId, TermId, ValId, val_get, val_is_atom};
+
+/// Loop state for [materialize_current_keypath].
+local struct MatKpLoopSt { s: EvalSession, out: [ValId], has_brk: bool, brk_v: EvalBreak }
+
+/// Steps [materialize_current_keypath] once for component [item].
+local step_mat_kp(st: MatKpLoopSt, h: EvalHooks, item: ValId) -> MatKpLoopSt = if value_has_lazy(
+  st.s.store.vals,
+  item,
+) {
+  match materialize_value(st.s, h, item) {
+    #brk(s1, b) -> st with { s = s1, has_brk = true, brk_v = b },
+    #ok(s1, mv) -> st with { s = s1, out = st.out.push(mv) },
+  }
+} else { st with { out = st.out.push(item) } };
+
+/// Materializes all lazy components of `session_current_keypath(s)` (`materialize_current_keypath`).
+local materialize_current_keypath(s: EvalSession, h: EvalHooks) -> #ok(s: EvalSession, kp: [ValId])
+  | #brk(s: EvalSession, brk: EvalBreak) {
+  kp = session_current_keypath(s);
+  st = loop i {
+    initial .cur = MatKpLoopSt(s:, out: [], has_brk: false, brk_v: #err(#outOfFuel));
+    while i < kp.len && !cur.has_brk;
+    cur' = step_mat_kp(cur, h, kp[i] else #outOfBounds -> ValId(raw: 0));
+  }.cur;
+  if st.has_brk then #brk(st.s, st.brk_v) else #ok(st.s, st.out)
+}
+
+/// Materializes [val] if it contains any lazy handles (`materialize_if_lazy`).
+local materialize_if_lazy(s: EvalSession, h: EvalHooks, val: ValId) -> #ok(s: EvalSession, val: ValId)
+  | #brk(s: EvalSession, brk: EvalBreak) = if value_has_lazy(s.store.vals, val) {
+  materialize_value(s, h, val)
+} else { #ok(s, val) };
+
+/// Evaluates `Frame::PortRead` (`apply_port_read`).
+local apply_port_read(
+  s: EvalSession,
+  h: EvalHooks,
+  port: SymId,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match materialize_current_keypath(s, h) {
+  #brk(s1, b) -> #brk(s1, b, frames),
+  #ok(s1, kp) -> match ports_read_with_interner(s1.ports, s1.store.vals, port, kp, s1.interner) {
+    #err(e) -> #brk(s1, #err(e), frames),
+    #ok(va2, p2, v) -> #ok(session_with_va(s1, va2) with { ports = p2 }, #next(#apply(v)), frames),
+  },
+};
+
+/// Evaluates `Frame::PortLookupKey` (`apply_port_lookup_key`).
+local apply_port_lookup_key(
+  s: EvalSession,
+  h: EvalHooks,
+  port: SymId,
+  val: ValId,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match materialize_current_keypath(s, h) {
+  #brk(s1, b) -> #brk(s1, b, frames),
+  #ok(s1, kp) -> match materialize_if_lazy(s1, h, val) {
+    #brk(s2, b) -> #brk(s2, b, frames),
+    #ok(s2, key) -> match ports_lookup_with_interner(
+      s2.ports,
+      s2.store.vals,
+      port,
+      key,
+      kp,
+      s2.atoms,
+      s2.interner,
+    ) {
+      #err(e) -> #brk(s2, #err(e), frames),
+      #ok(va3, p3, v) -> #ok(session_with_va(s2, va3) with { ports = p3 }, #next(#apply(v)), frames),
+    },
+  },
+};
+
+/// Evaluates `Frame::PortPushVal` (`apply_port_push_val`).
+local apply_port_push_val(
+  s: EvalSession,
+  h: EvalHooks,
+  port: SymId,
+  key_opt: OptVal,
+  val: ValId,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match materialize_current_keypath(s, h) {
+  #brk(s1, b) -> #brk(s1, b, frames),
+  #ok(s1, kp) -> {
+    k_res = if key_opt.valid {
+      match materialize_if_lazy(s1, h, key_opt.val) {
+        #brk(s2, b) -> #brk(s2, b),
+        #ok(s2, mk) -> #ok(s2, opt_val_some(mk)),
+      }
+    } else { #ok(s1, opt_val_none()) };
+    match k_res {
+      #brk(s2, b) -> #brk(s2, b, frames),
+      #ok(s2, mk_opt) -> match ports_push(s2.ports, s2.store.vals, port, mk_opt, val, kp, s2.atoms) {
+        #err(e) -> #brk(s2, #err(e), frames),
+        #ok(va3, p3, ack) -> #ok(session_with_va(s2, va3) with { ports = p3 }, #next(#apply(ack)), frames),
+      },
+    }
+  },
+};
+
+/// Allocates a new lazy `DefinednessFix` node seeded from [init_val] (`create_definedness_fix`).
+local create_definedness_fix(
+  s: EvalSession,
+  h: EvalHooks,
+  self_var: SymId,
+  key_var: SymId,
+  init_val: ValId,
+  domain: OptFamilyId,
+  step: TermId,
+) -> #ok(s: EvalSession, fid: FamilyId) | #brk(s: EvalSession, brk: EvalBreak) {
+  seed_res = match val_get(s.store.vals, init_val) {
+    #family(entries) -> #ok(s, entries),
+    #lazy(id) -> if family_is_family_value(s.families, s.store.vals, init_val) {
+      call_materialize_family_id(s, h, id)
+    } else { #brk(s, #err(#typeMismatch(#at))) },
+    #range(r) -> {
+      (st1, fa1, rid) = family_alloc(s.store, s.families, #range(r));
+      call_materialize_family_id(s with { store = st1, families = fa1 }, h, rid)
+    },
+    _ -> #brk(s, #err(#typeMismatch(#at))),
+  };
+  match seed_res {
+    #brk(s1, b) -> #brk(s1, b),
+    #ok(s1, seed_map) -> {
+      (s2, captures) = session_capture_free_vars(s1, step, [self_var, key_var]);
+      df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+      defined = loop i {
+        initial .m: Map(Utf8String, ValId) = Map();
+        while i < seed_map.len;
+        e = seed_map[i] else #outOfBounds -> df;
+        m' = m.set(val_cache_key(s2.store.vals, e.key), e.val);
+      }.m;
+      (st3, fa3, fix_id) = family_alloc(
+        s2.store,
+        s2.families,
+        #definednessFix(self_var, key_var, domain, step, captures, defined, s2.config.fix_schedule),
+      );
+      fa4 = if s2.pure_stack.len > 0 {
+        family_record_origin_keypath(fa3, fix_id, session_current_keypath(s2))
+      } else { fa3 };
+      #ok(s2 with { store = st3, families = fa4 }, fix_id)
+    },
+  }
+}
+
+/// Evaluates `Frame::FixInit` (`apply_fix_init`).
+local apply_fix_init(
+  s: EvalSession,
+  h: EvalHooks,
+  val: ValId,
+  self_var: SymId,
+  step: TermId,
+  kind: FixKind,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match kind {
+  #lattice(join) -> #ok(s, #next(#eval(join)), frames.push(#fixAux(self_var, val, step, kind))),
+  #definedness(key_var, dom_opt) -> if val_is_atom(s.store.vals, val) {
+    #ok(s, #next(#apply(val)), frames)
+  } else {
+    match dom_opt {
+      #none -> match create_definedness_fix(s, h, self_var, key_var, val, opt_family_id_none(), step) {
+        #brk(s1, b) -> #brk(s1, b, frames),
+        #ok(s1, fid) -> {
+          (s2, lv) = session_alloc_val(s1, #lazy(fid));
+          #ok(s2, #next(#apply(lv)), frames)
+        },
+      },
+      dom_t -> #ok(s, #next(#eval(dom_t)), frames.push(#fixAux(self_var, val, step, kind))),
+    }
+  },
+};
+
+/// Evaluates `Frame::FixAux` (`apply_fix_aux`).
+local apply_fix_aux(
+  s: EvalSession,
+  h: EvalHooks,
+  val: ValId,
+  self_var: SymId,
+  init_val: ValId,
+  step: TermId,
+  kind: FixKind,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match kind {
+  #lattice(_) -> call_start_lattice_fix(s, h, self_var, init_val, step, val, frames),
+  #definedness(key_var, _) -> if val_is_atom(s.store.vals, val) { #ok(s, #next(#apply(val)), frames) } else {
+    (st1, fa1, dom_id) = family_ensure_id(s.store, s.families, val);
+    s1 = s with { store = st1, families = fa1 };
+    if !dom_id.valid { #brk(s1, #err(#typeMismatch(#at)), frames) } else {
+      match create_definedness_fix(s1, h, self_var, key_var, init_val, opt_family_id_some(dom_id.fid), step) {
+        #brk(s2, b) -> #brk(s2, b, frames),
+        #ok(s2, fid) -> {
+          (s3, lv) = session_alloc_val(s2, #lazy(fid));
+          #ok(s3, #next(#apply(lv)), frames)
+        },
+      }
+    }
+  },
+};
+
+/// Evaluates `Frame::GenInit`, allocating a lazy `Gen` family seeded at frame 0 (`apply_gen_init`).
+local apply_gen_init(
+  s: EvalSession,
+  val: ValId,
+  state_var: SymId,
+  step_var: OptSym,
+  step: TermId,
+  guard: TermId,
+  guard_pos: GuardPos,
+  frames: [Frame],
+) -> FrameStepRes {
+  b0 = [state_var];
+  bound = if step_var.valid then b0.push(step_var.sym) else b0;
+  (s1, caps1) = session_capture_free_vars(s, step, bound);
+  (s2, caps2) = session_capture_free_vars(s1, guard, bound);
+  ks2 = caps2.keys;
+  captures = loop i {
+    initial .m = caps1;
+    while i < ks2.len;
+    k = ks2[i] else #outOfBounds -> 0;
+    m' = m.set(k, caps2.get(k) else #notFound -> ValId(raw: 0));
+  }.m;
+  s3 = if s2.provenance.active {
+    session_record_entry_prov(s2, step, keypath_from_steps([#gen(-1)]), [], #genFrame, val)
+  } else { s2 };
+  (st4, fa4, fam_id) = family_alloc(
+    s3.store,
+    s3.families,
+    #gen(state_var, step_var, step, guard, guard_pos, captures, Map().set(0, val), 1, opt_gen_end_none()),
+  );
+  (s5, lv) = session_alloc_val(s3 with { store = st4, families = fa4 }, #lazy(fam_id));
+  #ok(s5, #next(#apply(lv)), frames)
+}
+
+/// Evaluates `Term::Port(op)` (`step_eval_port`).
+step_eval_port(s: EvalSession, op: PortOp, frames: [Frame]) -> StepTargetRes = match op {
+  #read(port) -> match check_port_in_pure_regions(s.pure_stack, port, false, s.ports) {
+    #err(e) -> #err(e),
+    #ok(_) -> {
+      (s1, uv) = session_alloc_val(s, #unit);
+      #ok(s1, #apply(uv), frames.push(#portRead(port)))
+    },
+  },
+  #lookup(port, key) -> match check_port_in_pure_regions(s.pure_stack, port, false, s.ports) {
+    #err(e) -> #err(e),
+    #ok(_) -> #ok(s, #eval(key), frames.push(#portLookupKey(port))),
+  },
+  #push(port, key_opt, value) -> {
+    has_k = match key_opt { #none -> false, _ -> true };
+    match check_port_push_in_pure_regions(s.pure_stack, port, has_k, s.ports) {
+      #err(e) -> #err(e),
+      #ok(_) -> match key_opt {
+        #none -> #ok(s, #eval(value), frames.push(#portPushVal(port, opt_val_none()))),
+        kt -> #ok(s, #eval(kt), frames.push(#portPushKey(port, value))),
+      },
+    }
+  },
+};
+
+/// Enters `Term::Fix`, `Term::Gen`, or `Term::Port` (`step_eval_fix_gen_port`).
+step_eval_fix_gen_port(s: EvalSession, term: Term, frames: [Frame]) -> StepTargetRes = match term {
+  #fix(sv, init, step, kind) -> #ok(s, #eval(init), frames.push(#fixInit(sv, step, kind))),
+  #gen(sv, stv, init, step, guard, gp) -> {
+    stv_opt = match stv { #none -> opt_sym_none(), sym -> opt_sym_some(sym) };
+    #ok(s, #eval(init), frames.push(#genInit(sv, stv_opt, step, guard, gp)))
+  },
+  #port(op) -> step_eval_port(s, op, frames),
+  _ -> #err(#notYetRunnable("term")),
+};
+
+/// Applies `Fix`, `Gen`, and `Port` continuation frames (`step_apply_fix_gen_frame`).
+step_apply_fix_gen_frame(
+  s: EvalSession,
+  h: EvalHooks,
+  frame: Frame,
+  val: ValId,
+  frames: [Frame],
+) -> FrameStepRes = match frame {
+  #fixInit(sv, step, kind) -> break_to_frame_result(apply_fix_init(s, h, val, sv, step, kind, frames)),
+  #fixAux(sv, init_val, step, kind) -> break_to_frame_result(
+    apply_fix_aux(s, h, val, sv, init_val, step, kind, frames),
+  ),
+  #genInit(sv, stv, step, guard, gp) -> apply_gen_init(s, val, sv, stv, step, guard, gp, frames),
+  #portRead(port) -> break_to_frame_result(apply_port_read(s, h, port, frames)),
+  #portLookupKey(port) -> if val_is_atom(s.store.vals, val) { #ok(s, #next(#apply(val)), frames) } else {
+    break_to_frame_result(apply_port_lookup_key(s, h, port, val, frames))
+  },
+  #portPushKey(port, value_term) -> if val_is_atom(s.store.vals, val) {
+    #ok(s, #next(#apply(val)), frames)
+  } else { #ok(s, #next(#eval(value_term)), frames.push(#portPushVal(port, opt_val_some(val)))) },
+  #portPushVal(port, key_opt) -> if session_in_fix_discovery(s) {
+    (s1, ok_v) = session_alloc_val(s, #atom(s.atoms.ok, []));
+    #ok(s1, #next(#apply(ok_v)), frames)
+  } else { break_to_frame_result(apply_port_push_val(s, h, port, key_opt, val, frames)) },
+  _ -> #err(#notYetRunnable("frame")),
+};

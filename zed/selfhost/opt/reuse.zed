@@ -1,0 +1,310 @@
+//! Whole-loop/recursive Perceus reuse, Value-Hole TRMC, and `REFCOUNT_FRAME` optimization pass.
+//!
+//! Mirrors: crates/zed-opt/src/reuse.rs (`design/05-01 §2.4, §2.4.1-§2.4.3`) 1-to-1 in pure
+//! `SyntaxMode::DotAssign` Zed directly over live `zir.reuse_loop_*`, `zir.rc_alias`, and
+//! `verify.reuse_check`.
+//!
+//! ## Invariants
+//! - [optimize_reuse] respects `--debug` (`#fast`), runs TRMC lowering (`lower_trmc_module`), plans
+//!   whole-loop reuse and escape summaries, optionally writes back `#unique` aliases with refreshed plan
+//!   digests, verifies fail-closed, and emits `ReuseOptCert`.
+//! - [verify_reuse_opt_cert] delegates to the tiny-TCB `verify.reuse_check.verify_reuse_opt_cert` transition
+//!   replay checker and maps errors into `ReuseOptError`.
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import num.error.{int_dec_str};
+
+import opt.reuse_types.{ReuseOptConfig, ReuseOptError, ReuseOptResult, ReuseOptStats};
+
+import verify.reuse_check;
+
+import verify.reuse_check.{ReuseAuditReport, ReuseOptCert};
+
+import zir.facts.{AliasClass, EdgeFact, edge_fact_unknown};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_alias.{apply_alias_facts};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.reuse_loop_codec.{compute_reuse_loop_digest, encode_reuse_loop_plan};
+
+import zir.reuse_loop_plan.{plan_reuse_loop_with_trmc};
+
+import zir.reuse_loop_trmc.{lower_trmc_module};
+
+import zir.reuse_loop_types.{FuncEscapeSummary, ReuseLoopPlan, TrmcLoweredFunc};
+
+import zir.reuse_loop_verify.{verify_reuse_loop_plan};
+
+import zir.validate.{validate_module};
+
+/// Returns the domain-separation tag for `ReuseOptCert` commitments (`REUSE_OPT_CERT_HASH_TAG`).
+///
+/// ## Returns
+/// `"zed.opt.reuse_cert.v1"`.
+reuse_opt_cert_tag() -> Utf8String = reuse_check.reuse_opt_cert_hash_tag();
+
+/// Computes the framed `#zir`-domain BLAKE3 commitment over `(before_digest, after_digest, plan_digest)`.
+///
+/// ## Params
+/// - [before_digest]: Alpha-invariant `Digest` of input `ZirModule`.
+/// - [after_digest]: Alpha-invariant `Digest` of optimized `ZirModule`.
+/// - [plan_digest]: Alpha-invariant `Digest` of `ReuseLoopPlan`.
+///
+/// ## Returns
+/// Framed BLAKE3-256 `Digest`.
+reuse_opt_cert_digest(
+  before_digest: Digest,
+  after_digest: Digest,
+  plan_digest: Digest,
+) -> Digest = reuse_check.compute_reuse_opt_cert_digest(before_digest, after_digest, plan_digest);
+
+/// Formats [stats] identically to Rust `impl fmt::Display for ReuseOptStats`.
+///
+/// ## Params
+/// - [stats]: Computed `ReuseOptStats`.
+///
+/// ## Returns
+/// Formatted summary string matching `crates/zed-opt/src/reuse.rs`.
+reuse_opt_stats_display(stats: ReuseOptStats) -> Utf8String = "trmc="
+  ++ int_dec_str(stats.trmc_lowered)
+  ++ ", reuses="
+  ++ int_dec_str(stats.total_reuses)
+  ++ " (loop="
+  ++ int_dec_str(stats.loop_reuses)
+  ++ ", rec="
+  ++ int_dec_str(stats.recursive_reuses)
+  ++ ", static_unique="
+  ++ int_dec_str(stats.static_unique_reuses)
+  ++ ", dyn="
+  ++ int_dec_str(stats.dynamic_reuses)
+  ++ ", dismantle="
+  ++ int_dec_str(stats.dismantle_composed_reuses)
+  ++ "), frame_callables="
+  ++ int_dec_str(stats.frame_callables)
+  ++ ", heap_closures="
+  ++ int_dec_str(stats.heap_closures)
+  ++ ", nonesc_bits="
+  ++ int_dec_str(stats.nonescaping_param_bits)
+  ++ ", steady_allocs_elim="
+  ++ int_dec_str(stats.steady_state_allocs_eliminated);
+
+/// Counts set bits across all 64 bits of [mask] (`u64::count_ones`).
+local popcount_64(mask: int) -> int = loop i {
+  initial .cnt = 0;
+  while i < 64;
+  if bitAnd(shr(mask, i), 1) != 0 {
+    cnt' = cnt + 1;
+  };
+}.cnt;
+
+/// Returns `true` iff two `AliasClass` values are structurally equal.
+local alias_class_eq(a: AliasClass, b: AliasClass) -> bool = match (a, b) {
+  (#unknown, #unknown) -> true,
+  (#unique, #unique) -> true,
+  (#shared, #shared) -> true,
+  (#borrowed, #borrowed) -> true,
+  (#region(ra), #region(rb)) -> ra == rb,
+  _ -> false,
+};
+
+/// Builds `ReuseOptStats` from [plan] and [unique_edges_written] (`reuse::build_opt_stats`).
+///
+/// ## Params
+/// - [plan]: Verified `ReuseLoopPlan`.
+/// - [unique_edges_written]: Count of `edge_facts` upgraded to `#unique`.
+///
+/// ## Returns
+/// Populated `ReuseOptStats`.
+build_opt_stats(plan: ReuseLoopPlan, unique_edges_written: int) -> ReuseOptStats {
+  def_es = FuncEscapeSummary(func: 0, param_count: 0, nonescaping_fn_params: 0);
+  nonesc_bits = loop i {
+    initial .sum = 0;
+    while i < plan.func_escapes.len;
+    s = plan.func_escapes[i] else #outOfBounds -> def_es;
+    sum' = sum + popcount_64(s.nonescaping_fn_params);
+  }.sum;
+  ReuseOptStats(
+    trmc_lowered: plan.stats.trmc_lowered_funcs,
+    total_reuses: plan.stats.total_reuse_sites,
+    loop_reuses: plan.stats.theta_loop_reuses,
+    recursive_reuses: plan.stats.recursive_func_reuses,
+    static_unique_reuses: plan.stats.static_unique_reuses,
+    dynamic_reuses: plan.stats.dynamic_rc_reuses,
+    dismantle_composed_reuses: plan.stats.dismantle_composed_reuses,
+    frame_callables: plan.stats.frame_callable_closures,
+    heap_closures: plan.stats.heap_rc_closures,
+    nonescaping_param_bits: nonesc_bits,
+    steady_state_allocs_eliminated: plan.stats.static_unique_reuses + plan.stats.frame_callable_closures,
+    unique_edges_written:,
+  )
+}
+
+/// Applies alias writeback from [rc_plan] onto [opt_module] and refreshes `plan.digest` when any alias
+/// changed.
+local maybe_writeback_aliases(
+  opt_module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  plan: ReuseLoopPlan,
+  interner: StringInterner,
+  enabled: bool,
+) -> (ZirModule, ReuseLoopPlan, int) | ReuseOptError = if !enabled { (opt_module, plan, 0) } else {
+  updated = apply_alias_facts(opt_module, rc_plan);
+  def_ef: EdgeFact = edge_fact_unknown();
+  diff = loop i {
+    initial .any_changed = false;
+    initial .unique_written = 0;
+    while i < updated.edge_facts.len && i < opt_module.edge_facts.len;
+    prev_ef = opt_module.edge_facts[i] else #outOfBounds -> def_ef;
+    next_ef = updated.edge_facts[i] else #outOfBounds -> def_ef;
+    if !alias_class_eq(prev_ef.alias, next_ef.alias) {
+      any_changed' = true;
+      if next_ef.alias is #unique {
+        unique_written' = unique_written + 1;
+      };
+    };
+  };
+  if !diff.any_changed { (updated, plan, diff.unique_written) } else {
+    match compute_reuse_loop_digest(plan, updated, interner) {
+      #err(e) -> #reuseLoop(e),
+      new_digest -> (updated, plan with { digest = new_digest }, diff.unique_written),
+    }
+  }
+};
+
+/// Finalizes verification, digest commitment, binary encoding, and `ReuseOptResult` packaging.
+local finalize_reuse_opt(
+  before_digest: Digest,
+  wb_mod: ZirModule,
+  wb_plan: ReuseLoopPlan,
+  rc_plan: ModuleRcPlan,
+  unique_written: int,
+  interner: StringInterner,
+  config: ReuseOptConfig,
+) -> ReuseOptResult | ReuseOptError {
+  ver_res = if config.verify_after { verify_reuse_loop_plan(wb_mod, rc_plan, wb_plan, interner) } else {
+    #ok
+  };
+  match ver_res {
+    #err(e) -> #reuseLoop(e),
+    #ok -> match alpha_hash_module(wb_mod, interner) {
+      #err(e) -> #invalidZir(e),
+      after_digest -> {
+        plan_bytes: #none | #some([int]) = if config.emit_binary_plan {
+          #some(encode_reuse_loop_plan(wb_plan))
+        } else { #none };
+        cert_digest = reuse_check.compute_reuse_opt_cert_digest(before_digest, after_digest, wb_plan.digest);
+        cert = ReuseOptCert(
+          before_digest:,
+          after_digest:,
+          plan_digest: wb_plan.digest,
+          plan_bytes:,
+          cert_digest:,
+        );
+        ReuseOptResult(
+          module: wb_mod,
+          plan: wb_plan,
+          rc_plan:,
+          stats: build_opt_stats(wb_plan, unique_written),
+          cert:,
+        )
+      },
+    },
+  }
+}
+
+/// Runs the `R4-02b/reuse-opt` pipeline over [module] (`reuse::optimize_reuse`).
+///
+/// Orchestrates TRMC lowering (`lower_trmc_module`), whole-loop and recursive Perceus reuse specialization
+/// (`plan_reuse_loop_with_trmc`), optional `AliasClass::Unique` writeback (`apply_alias_facts`), independent
+/// fail-closed plan verification (`verify_reuse_loop_plan`), and `ReuseOptCert` commitment.
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Active `ReuseOptConfig`.
+///
+/// ## Returns
+/// Certified `ReuseOptResult` on success, or `ReuseOptError`.
+optimize_reuse(module: ZirModule, interner: StringInterner, config: ReuseOptConfig) -> ReuseOptResult
+  | ReuseOptError = match validate_module(module) {
+  #err(e) -> #invalidZir(e),
+  #ok -> match alpha_hash_module(module, interner) {
+    #err(e) -> #invalidZir(e),
+    before_digest -> {
+      run_trmc = config.enable_trmc && !(config.opt_level is #fast);
+      trmc_res = if run_trmc { lower_trmc_module(module) } else {
+        empty_trmc: [TrmcLoweredFunc] = [];
+        (module, empty_trmc)
+      };
+      match trmc_res {
+        #err(e) -> #reuseLoop(e),
+        (opt_module, trmc_funcs) -> match plan_reuse_loop_with_trmc(opt_module, trmc_funcs, interner) {
+          #err(e) -> #reuseLoop(e),
+          (plan, rc_plan) -> match maybe_writeback_aliases(
+            opt_module,
+            rc_plan,
+            plan,
+            interner,
+            config.enable_unique_alias_writeback,
+          ) {
+            #invalidZir(e) -> #invalidZir(e),
+            #reuseLoop(e) -> #reuseLoop(e),
+            #certMismatch(r) -> #certMismatch(r),
+            #parityMismatch(r) -> #parityMismatch(r),
+            (wb_mod, wb_plan, uw) -> finalize_reuse_opt(
+              before_digest,
+              wb_mod,
+              wb_plan,
+              rc_plan,
+              uw,
+              interner,
+              config,
+            ),
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Independently verifies [cert] against `(before, after, rc_plan, plan)` via tiny-TCB `verify.reuse_check`.
+///
+/// ## Params
+/// - [before]: Original input `ZirModule`.
+/// - [after]: Optimized output `ZirModule`.
+/// - [rc_plan]: Associated `ModuleRcPlan`.
+/// - [plan]: Verified `ReuseLoopPlan`.
+/// - [cert]: Candidate `ReuseOptCert`.
+/// - [interner]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// `ReuseAuditReport` with `#proved` grade, or `ReuseOptError` on any discrepancy.
+verify_reuse_opt_cert(
+  before: ZirModule,
+  after: ZirModule,
+  rc_plan: ModuleRcPlan,
+  plan: ReuseLoopPlan,
+  cert: ReuseOptCert,
+  interner: StringInterner,
+) -> ReuseAuditReport | ReuseOptError = match reuse_check.verify_reuse_opt_cert(
+  before,
+  after,
+  rc_plan,
+  plan,
+  cert,
+  interner,
+) {
+  #ok(report) -> report,
+  #err(#invalidZir(e)) -> #invalidZir(e),
+  #err(#reuseLoop(e)) -> #reuseLoop(e),
+  #err(#certMismatch(reason)) -> #certMismatch(reason),
+  #err(#transitionMismatch(reason)) -> #certMismatch(reason),
+};

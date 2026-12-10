@@ -1,0 +1,292 @@
+//! Canonical symbolic expression algebra over ZIR (`R6-02b/sym-expr`, `§9.1–§9.2`).
+//!
+//! Mirrors: crates/zed-opt/src/symbolic.rs in pure `SyntaxMode::DotAssign` Zed, exposing unified entry points
+//! over hash-consed BLAKE3-addressed arenas (`arena`, `arena_ops`), indexed binder assumptions
+//! (`assumptions`), sparse graded-lex polynomials (`poly`, `poly_mono`, `poly_expand`), iterative
+//! DAG-memoized differentiation (`deriv`), domain-aware algebraic simplification (`simplify`,
+//! `simplify_rules`), Boolean/bit-word normal forms (`bool_nnf`, `bool_nf`, `bool_anf`), and bidirectional
+//! pure-ZIR lowering (`zir`, `zir_lower`).
+//!
+//! Invariants: every entry point forwards to exactly one submodule function with unchanged arguments, so the
+//! facade adds no behavior and its results equal the submodule results; every transformation returns either a
+//! result with a rewrite trace or a refusal, never a partial result. Complexity: the cost of the forwarded
+//! call; all forwarded traversals are iterative, so call-stack depth is $O(1)$ in the size of the expression
+//! DAG.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.ir.{ZirModule};
+
+import opt.symbolic.arena.{SymArena, sym_arena_new};
+
+import opt.symbolic.arena_ops.{domain_proves_nonzero, sym_format_expr};
+
+import opt.symbolic.arena_pred.{SymTransformOutcome};
+
+import opt.symbolic.assumptions.{
+  BinderAssumptions,
+  SymDomain,
+  domain_excludes_zero,
+  domain_proves_nonneg,
+  domain_proves_positive,
+};
+
+import opt.symbolic.bool_anf.{anf, collect};
+
+import opt.symbolic.bool_nf.{cnf, dnf};
+
+import opt.symbolic.bool_nnf.{nnf};
+
+import opt.symbolic.deriv.{derivative};
+
+import opt.symbolic.fmt_ops.{int_to_str};
+
+import opt.symbolic.poly_expand.{ExpandOutcome, expand};
+
+import opt.symbolic.simplify.{simplify};
+
+import opt.symbolic.types.{WorkBudget, max_exact_pow_bits, work_budget_default};
+
+import opt.symbolic.zir.{ZirLiftOutcome, from_zir_region};
+
+import opt.symbolic.zir_lower.{ZirLowerOutcome, to_zir_region};
+
+/// Formats a compact `SymId` handle as `"s{id}"` matching Rust `SymId::Display`.
+///
+/// ## Params
+/// - [id]: `SymId` handle.
+///
+/// ## Returns
+/// Formatted string `"s{id}"`.
+sym_id_format(id: int) -> Utf8String = "s" ++ int_to_str(id);
+
+/// Returns the default exact exponentiation bit-width cap (`DEFAULT_POW_MAX_BITS`).
+sym_max_exact_pow_bits() -> int = max_exact_pow_bits();
+
+/// Returns the default `WorkBudget` (`4096`).
+sym_default_budget() -> WorkBudget = work_budget_default();
+
+/// Creates a fresh empty hash-consed `SymArena`.
+sym_new_arena() -> SymArena = sym_arena_new();
+
+/// Formats [root] in [arena] in deterministic indexed syntax (`v0`, `v1`, ...).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+///
+/// ## Returns
+/// Formatted expression string.
+sym_format(arena: SymArena, root: int) -> Utf8String = sym_format_expr(arena, root);
+
+/// Checks whether [dom] statically proves `x != 0`.
+///
+/// ## Params
+/// - [dom]: `SymDomain` assumption.
+///
+/// ## Returns
+/// `true` iff `0` is excluded.
+sym_domain_excludes_zero(dom: SymDomain) -> bool = domain_excludes_zero(dom);
+
+/// Checks whether [dom] statically proves `x >= 0`.
+///
+/// ## Params
+/// - [dom]: `SymDomain` assumption.
+///
+/// ## Returns
+/// `true` iff all values in [dom] are non-negative.
+sym_domain_proves_nonneg(dom: SymDomain) -> bool = domain_proves_nonneg(dom);
+
+/// Checks whether [dom] statically proves `x > 0`.
+///
+/// ## Params
+/// - [dom]: `SymDomain` assumption.
+///
+/// ## Returns
+/// `true` iff all values in [dom] are strictly positive.
+sym_domain_proves_positive(dom: SymDomain) -> bool = domain_proves_positive(dom);
+
+/// Checks whether symbolic expression [root] is statically guaranteed non-zero under [assumptions].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+///
+/// ## Returns
+/// `true` iff [root] is proved non-zero.
+sym_expr_proves_nonzero(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+) -> bool = domain_proves_nonzero(arena, root, assumptions);
+
+/// Expands [root] into its canonical graded-lexicographic `Poly` and proof-carrying result.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [laws]: `AlgebraLaws` tag (`0=StrictIeee`, `1=Reals`).
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `ExpandOutcome`.
+sym_expand(arena: SymArena, root: int, laws: int, budget: WorkBudget) -> ExpandOutcome = expand(
+  arena,
+  root,
+  laws,
+  budget,
+);
+
+/// Computes the exact symbolic partial derivative $\partial(\text{root}) / \partial v_{\text{var\_idx}}$.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [var_idx]: indexed binder index.
+/// - [laws]: `AlgebraLaws` tag (`0=StrictIeee`, `1=Reals`).
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+sym_derivative(
+  arena: SymArena,
+  root: int,
+  var_idx: int,
+  laws: int,
+  budget: WorkBudget,
+) -> SymTransformOutcome = derivative(arena, root, var_idx, laws, budget);
+
+/// Simplifies [root] iteratively under [assumptions], [laws], and [budget].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [laws]: `AlgebraLaws` tag (`0=StrictIeee`, `1=Reals`).
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+sym_simplify(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  laws: int,
+  budget: WorkBudget,
+) -> SymTransformOutcome = simplify(arena, root, assumptions, laws, budget);
+
+/// Computes linear-time order-preserving De Morgan Negation Normal Form (`nnf`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+sym_nnf(arena: SymArena, root: int, budget: WorkBudget) -> SymTransformOutcome = nnf(arena, root, budget);
+
+/// Computes Disjunctive Normal Form (`dnf`) with failure-safety and budget guards.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+sym_dnf(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  budget: WorkBudget,
+) -> SymTransformOutcome = dnf(arena, root, assumptions, budget);
+
+/// Computes Conjunctive Normal Form (`cnf`) with failure-safety and budget guards.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+sym_cnf(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  budget: WorkBudget,
+) -> SymTransformOutcome = cnf(arena, root, assumptions, budget);
+
+/// Computes Zhegalkin / `BoolRing` Algebraic Normal Form (`anf`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+sym_anf(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  budget: WorkBudget,
+) -> SymTransformOutcome = anf(arena, root, assumptions, budget);
+
+/// Computes greedy common-literal factoring (`collect`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+sym_collect(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  budget: WorkBudget,
+) -> SymTransformOutcome = collect(arena, root, assumptions, budget);
+
+/// Lifts pure single-result ZIR [region] in [module] into [arena].
+///
+/// ## Params
+/// - [module]: source `ZirModule`.
+/// - [region]: target `RegionId`.
+/// - [arena]: destination `SymArena`.
+///
+/// ## Returns
+/// `ZirLiftOutcome`.
+sym_from_zir_region(module: ZirModule, region: int, arena: SymArena) -> ZirLiftOutcome = from_zir_region(
+  module,
+  region,
+  arena,
+);
+
+/// Lowers symbolic DAG [root] from [arena] back into a single-function `ZirModule`.
+///
+/// ## Params
+/// - [arena]: source `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [func_name]: interned function name `SymId`.
+/// - [span]: source `Span`.
+///
+/// ## Returns
+/// `ZirLowerOutcome`.
+sym_to_zir_region(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  func_name: SymId,
+  span: Span,
+) -> ZirLowerOutcome = to_zir_region(arena, root, assumptions, func_name, span);

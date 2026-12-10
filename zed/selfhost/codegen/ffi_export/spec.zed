@@ -1,0 +1,212 @@
+//! Declarative `@export("c")` / `@export("dlpack")` IR, plan structures, and fail-closed errors.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_export/spec.rs
+
+import codegen.c_abi.classify_targets.{CallAbiPlan};
+
+import codegen.c_abi.error.{CLayoutError};
+
+import codegen.c_abi.target.{AbiStandard, CAbiTarget};
+
+import codegen.c_abi.types.{CTypeId};
+
+import hash.digest.{Digest};
+
+/// Maximum tensor rank supported by `@export("dlpack")` descriptors (`32`).
+max_dlpack_rank() -> int = 32;
+
+/// DLPack v1.0 major protocol version (`1`).
+dlpack_major_version() -> int = 1;
+
+/// DLPack v1.0 minor protocol version (`0`).
+dlpack_minor_version() -> int = 0;
+
+/// Bitmask flag indicating a read-only DLPack buffer (`1`).
+dlpack_flag_read_only() -> int = 1;
+
+/// Bitmask flag indicating the producer copied the DLPack buffer (`2`).
+dlpack_flag_is_copied() -> int = 2;
+
+/// Bitmask flag indicating sub-byte elements are padded (`4`).
+dlpack_flag_subbyte_padded() -> int = 4;
+
+/// Contiguous FFI DAG arena header byte size (`64`).
+arena_header_bytes() -> int = 64;
+
+/// Contiguous FFI DAG arena node byte size (`24`).
+arena_node_bytes() -> int = 24;
+
+/// DLPack element type descriptor (`code`, `bits`, `lanes`).
+struct DlDataType { code: int, bits: int, lanes: int }
+
+/// Validates [dt] (`bits > 0 && bits mod 8 == 0 && lanes > 0`).
+dl_dtype_valid(dt: DlDataType) -> bool = dt.bits > 0 && dt.bits mod 8 == 0 && dt.lanes > 0;
+
+/// DLPack device descriptor (`device_type`, `device_id`).
+struct DlDevice { device_type: int, device_id: int }
+
+/// Default host CPU `DLDevice(1, 0)`.
+dl_device_cpu() -> DlDevice = DlDevice(device_type: 1, device_id: 0);
+
+/// Export ABI surface kind (`@export("c")` vs `@export("dlpack")`).
+type ExportKind = #cExport | #dlPackExport;
+
+/// Stable discriminant tag (`1` or `2`) for [ExportKind].
+export_kind_tag(k: ExportKind) -> int = match k { #cExport -> 1, #dlPackExport -> 2 };
+
+/// Entry-boundary validation and ownership contract for one exported C parameter.
+type ExportParamContract = #byValueScalarOrStruct
+  | #lentUtf8String
+  | #lentSlice
+  | #lentSet
+  | #lentMap
+  | #lentTaggedUnion([int])
+  | #heldTensorInput(bool, #none | #some(Utf8String), int);
+
+/// Metadata for zero-copy read-only DLPack v1.0 tensor return mode.
+struct DlPackReturnInfo {
+  dtype: DlDataType,
+  device: DlDevice,
+  rank: int,
+  read_only: bool,
+  held_by_param: #none | #some(Utf8String),
+}
+
+/// Return marshaling strategy for an exported function (`design/05-06 §§9.3, 9.5`).
+type ExportReturnMode = #directValue | #contiguousDagArena | #dlPackReadOnlyTensor(DlPackReturnInfo);
+
+/// Single formal parameter of an exported C function.
+struct ExportParam { name: Utf8String, c_ty: CTypeId, contract: ExportParamContract, has_default: bool }
+
+/// Creates a required plain-value [ExportParam].
+export_param_plain(name: Utf8String, c_ty: CTypeId) -> ExportParam = ExportParam(
+  name:,
+  c_ty:,
+  contract: #byValueScalarOrStruct,
+  has_default: false,
+);
+
+/// Complete specification of one `@export("c")` or `@export("dlpack")` function.
+struct ExportFnSpec {
+  c_symbol: Utf8String,
+  zed_name: Utf8String,
+  kind: ExportKind,
+  params: [ExportParam],
+  ret_c_ty: CTypeId,
+  ret_mode: ExportReturnMode,
+  monomorph_args: [(Utf8String, Utf8String)],
+  failure_atoms: [Utf8String],
+}
+
+/// Complete package-level C library export specification (`zedc build --c-library`).
+struct ExportModuleSpec {
+  prefix: Utf8String,
+  version: Utf8String,
+  target: CAbiTarget,
+  standard: AbiStandard,
+  exported_types: [CTypeId],
+  functions: [ExportFnSpec],
+}
+
+/// Target floating-point control register save/restore sequence around `@export("c")` entrypoints.
+type FpIsolationPlan = #saveRestoreMxcsr
+  | #saveRestoreFpcr
+  | #saveRestoreFcsr
+  | #saveRestoreFpscr
+  | #wasmFixedIeee;
+
+/// Selects the exact normative FP environment isolation strategy for [target].
+fp_isolation_for_target(target: CAbiTarget) -> FpIsolationPlan = match target {
+  #sysVAmd64 -> #saveRestoreMxcsr,
+  #win64 -> #saveRestoreMxcsr,
+  #aarch64Aapcs64 -> #saveRestoreFpcr,
+  #rv32Im -> #saveRestoreFcsr,
+  #cortexM -> #saveRestoreFpscr,
+  #wasm32 -> #wasmFixedIeee,
+};
+
+/// Stable discriminant tag (`1..=5`) for [FpIsolationPlan].
+fp_isolation_tag(p: FpIsolationPlan) -> int = match p {
+  #saveRestoreMxcsr -> 1,
+  #saveRestoreFpcr -> 2,
+  #saveRestoreFcsr -> 3,
+  #saveRestoreFpscr -> 4,
+  #wasmFixedIeee -> 5,
+};
+
+/// Human-readable canonical name for [FpIsolationPlan] in JSON ABI dumps.
+fp_isolation_name(p: FpIsolationPlan) -> Utf8String = match p {
+  #saveRestoreMxcsr -> "mxcsr",
+  #saveRestoreFpcr -> "fpcr",
+  #saveRestoreFcsr -> "fcsr",
+  #saveRestoreFpscr -> "fpscr",
+  #wasmFixedIeee -> "wasm_fixed_ieee",
+};
+
+/// Entry-boundary check kind synthesized for one parameter of an exported C wrapper.
+type BoundaryCheckKind = #utf8AndTrailingNul
+  | #nonNullIfNonEmpty
+  | #nonNullAndAscendingKeys
+  | #nonNullPairAndAscendingKeys
+  | #validUnionTag([int])
+  | #dlPackTensorBoundary(bool, int);
+
+/// One concrete entry-boundary validation step returning `<fn>_result_invalidArgument` on failure.
+struct BoundaryCheckStep {
+  param_index: int,
+  param_name: Utf8String,
+  field_path: [Utf8String],
+  kind: BoundaryCheckKind,
+}
+
+/// Canonical entry in [TypeNamePlan] for one exported composite or enum type.
+struct TypeNameEntry { tid: CTypeId, canonical_name: Utf8String, abi_digest: Digest, size: int, align: int }
+
+/// Deterministic topological type declaration plan deduplicating exported C types.
+struct TypeNamePlan {
+  ordered_types: [TypeNameEntry],
+  opaque_names: [Utf8String],
+  name_by_tid: Map(CTypeId, Utf8String),
+}
+
+/// Complete lowered ABI & wrapper plan for one exported function.
+struct ExportedFnPlan {
+  spec: ExportFnSpec,
+  call_abi: CallAbiPlan,
+  call_digest: Digest,
+  boundary_checks: [BoundaryCheckStep],
+  fp_isolation: FpIsolationPlan,
+  opts_struct_name: #none | #some(Utf8String),
+  result_struct_name: Utf8String,
+  needs_arena_return: bool,
+  needs_dlpack: bool,
+}
+
+/// Complete deterministic export manifest for one `--c-library` build.
+struct ExportManifest {
+  prefix: Utf8String,
+  version: Utf8String,
+  target: CAbiTarget,
+  standard: AbiStandard,
+  abi_hash: Digest,
+  type_plan: TypeNamePlan,
+  functions: [ExportedFnPlan],
+  uses_arena: bool,
+  uses_dlpack: bool,
+}
+
+/// Fail-closed validation or planning error for `@export("c")` / `@export("dlpack")`.
+type FfiExportError = #invalidIdentifier(Utf8String, Utf8String)
+  | #invalidVersion(Utf8String)
+  | #duplicateExportSymbol(Utf8String)
+  | #duplicateParamName(Utf8String, Utf8String)
+  | #duplicateFailureAtom(Utf8String, Utf8String)
+  | #unknownHeldByHolder(Utf8String, Utf8String)
+  | #invalidAlignment(Utf8String, int)
+  | #dlPackMustBeReadOnly(Utf8String)
+  | #invalidDlPackSpec(Utf8String, Utf8String)
+  | #invalidUnionContract(Utf8String, Utf8String, Utf8String)
+  | #opaqueByValue(Utf8String, Utf8String)
+  | #invalidParamType(Utf8String, Utf8String, Utf8String)
+  | #duplicateTypeName(Utf8String)
+  | #cLayout(CLayoutError);

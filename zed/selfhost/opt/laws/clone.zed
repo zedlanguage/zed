@@ -1,0 +1,359 @@
+//! Iterative RVSDG region inliner, deep region-tree cloner, and key-only predicate checks.
+//!
+//! Mirrors: crates/zed-opt/src/laws/clone.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed, backing control-flow
+//! rewrites (Laws 8, 12, 13, 17, 18) and binary predicate analyses.
+
+import opt.laws.clone_ctx.{
+  CloneCtx,
+  clone_drain,
+  clone_node_span,
+  clone_set_region_results,
+  clone_single_node,
+  map_or_resolve,
+  queue_child_clone,
+};
+
+import opt.laws.index.{ModuleIndex, idx_producer};
+
+import opt.laws.index_batch.{RewriteBatch, batch_resolve};
+
+import opt.laws.op_mask.{empty_span, node_child_regions, node_inputs_arr, node_outputs_arr};
+
+import span.types.{Span};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, RegionKind, ZirModule};
+
+/// Returns the fallback empty `Span(file: 0, start: 0, end: 0)` matching `clone::EMPTY_SPAN`.
+///
+/// ## Returns
+/// Synthetic empty `Span`.
+clone_empty_span() -> Span = empty_span();
+
+/// Returns the source `Span` of [nid] in [m] (or [clone_empty_span] when out of bounds).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Node's source `Span`.
+node_span(m: ZirModule, nid: int) -> Span = clone_node_span(m, nid);
+
+/// Replaces the exit result list of region [rid] in [m] with [results].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [results]: Replacement exit `ValueId` list.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+set_region_results(m: ZirModule, rid: int, results: [int]) -> ZirModule = clone_set_region_results(
+  m,
+  rid,
+  results,
+);
+
+/// Iteratively clones a filtered subset of nodes from [src_region] into [dst_region], threading caller-owned
+/// [val_map] across chained child-region inlinings.
+///
+/// Mirrors `clone.rs::inline_region_filtered_with_map`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [src_region]: Source `RegionId`.
+/// - [dst_region]: Destination `RegionId`.
+/// - [anchor]: Insertion anchor `NodeId` (`-1` to append directly).
+/// - [arg_vals]: Argument `ValueId`s bound to `src_region.params` and `#loadParam`.
+/// - [extra_old]: Extra source `ValueId`s parallel to [extra_new].
+/// - [extra_new]: Extra replacement `ValueId`s parallel to [extra_old].
+/// - [skip_nodes]: `NodeId`s omitted from cloning.
+/// - [val_map]: Caller-owned `Map(int, int)` updated and returned.
+///
+/// ## Returns
+/// Triple `(updated_module, updated_batch, updated_val_map)`.
+inline_region_filtered_with_map(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  src_region: int,
+  dst_region: int,
+  anchor: int,
+  arg_vals: [int],
+  extra_old: [int],
+  extra_new: [int],
+  skip_nodes: [int],
+  val_map: Map(int, int),
+) -> (ZirModule, RewriteBatch, Map(int, int)) {
+  rm0: Map(int, int) = Map();
+  rmap = rm0.set(src_region, dst_region);
+  src_reg: Region = m.regions[src_region] else #outOfBounds -> default_region();
+  p_lim = if src_reg.params.len < arg_vals.len then src_reg.params.len else arg_vals.len;
+  vm1 = loop i {
+    initial .vm = val_map;
+    while i < p_lim;
+    vm' = vm.set(get_int(src_reg.params, i, -1), batch_resolve(batch, get_int(arg_vals, i, -1)));
+  }.vm;
+  e_lim = if extra_old.len < extra_new.len then extra_old.len else extra_new.len;
+  vm2 = loop i {
+    initial .vm = vm1;
+    while i < e_lim;
+    vm' = vm.set(get_int(extra_old, i, -1), batch_resolve(batch, get_int(extra_new, i, -1)));
+  }.vm;
+  ctx0 = CloneCtx(module: m, batch:, worklist: [], region_map: rmap);
+  after_nodes = loop ni {
+    initial .c = ctx0;
+    initial .vm = vm2;
+    while ni < src_reg.nodes.len;
+    src_nid = get_int(src_reg.nodes, ni, -1);
+    if !contains_int(skip_nodes, src_nid) {
+      src_node = c.module.nodes[src_nid] else #outOfBounds -> default_node();
+      lp_idx = match src_node.kind { #loadParam(slot) -> slot, _ -> -1 };
+      outs = node_outputs_arr(c.module, src_nid);
+      if lp_idx >= 0 && lp_idx < arg_vals.len && outs.len > 0 {
+        arg_v = get_int(arg_vals, lp_idx, -1);
+        vm' = vm.set(get_int(outs, 0, -1), batch_resolve(c.batch, arg_v));
+      } else {
+        (c_next, vm_next) = clone_single_node(c, idx, src_nid, dst_region, anchor, vm);
+        c' = c_next;
+        vm' = vm_next;
+      };
+    };
+  };
+  final_ctx = clone_drain(after_nodes.c, idx);
+  (final_ctx.module, final_ctx.batch, after_nodes.vm)
+}
+
+/// Iteratively clones all non-`#returnNode` nodes of [src_region] into [dst_region] before [anchor].
+///
+/// Mirrors `clone.rs::inline_region_into`, returning the mapped result `ValueId`s.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [src_region]: Source `RegionId`.
+/// - [dst_region]: Destination `RegionId`.
+/// - [anchor]: Insertion anchor `NodeId` (`-1` to append directly).
+/// - [arg_vals]: Argument `ValueId`s bound to `src_region.params`.
+///
+/// ## Returns
+/// Triple `(updated_module, updated_batch, mapped_results)`.
+inline_region_into(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  src_region: int,
+  dst_region: int,
+  anchor: int,
+  arg_vals: [int],
+) -> (ZirModule, RewriteBatch, [int]) {
+  empty_vm: Map(int, int) = Map();
+  (m1, b1, vm) = inline_region_filtered_with_map(
+    m,
+    batch,
+    idx,
+    src_region,
+    dst_region,
+    anchor,
+    arg_vals,
+    [],
+    [],
+    [],
+    empty_vm,
+  );
+  s_reg: Region = m1.regions[src_region] else #outOfBounds -> default_region();
+  mapped = loop i {
+    initial .out: [int] = [];
+    while i < s_reg.results.len;
+    out' = out.push(map_or_resolve(b1, vm, get_int(s_reg.results, i, -1)));
+  }.out;
+  (m1, b1, mapped)
+}
+
+/// Iteratively clones a filtered subset of [src_region] into [dst_region] and maps [query_vals].
+///
+/// Mirrors `clone.rs::inline_region_filtered`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [src_region]: Source `RegionId`.
+/// - [dst_region]: Destination `RegionId`.
+/// - [anchor]: Insertion anchor `NodeId` (`-1` to append directly).
+/// - [arg_vals]: Argument `ValueId`s bound to `src_region.params`.
+/// - [extra_old]: Extra source `ValueId`s.
+/// - [extra_new]: Extra replacement `ValueId`s.
+/// - [skip_nodes]: `NodeId`s to omit.
+/// - [query_vals]: Source `ValueId`s to project through the clone map.
+///
+/// ## Returns
+/// Triple `(updated_module, updated_batch, mapped_query_vals)`.
+inline_region_filtered(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  src_region: int,
+  dst_region: int,
+  anchor: int,
+  arg_vals: [int],
+  extra_old: [int],
+  extra_new: [int],
+  skip_nodes: [int],
+  query_vals: [int],
+) -> (ZirModule, RewriteBatch, [int]) {
+  empty_vm: Map(int, int) = Map();
+  (m1, b1, vm) = inline_region_filtered_with_map(
+    m,
+    batch,
+    idx,
+    src_region,
+    dst_region,
+    anchor,
+    arg_vals,
+    extra_old,
+    extra_new,
+    skip_nodes,
+    empty_vm,
+  );
+  mapped = loop i {
+    initial .out: [int] = [];
+    while i < query_vals.len;
+    out' = out.push(map_or_resolve(b1, vm, get_int(query_vals, i, -1)));
+  }.out;
+  (m1, b1, mapped)
+}
+
+/// Iteratively deep-clones [src_region] into a fresh region of [new_kind].
+///
+/// Mirrors `clone.rs::clone_region_tree`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [src_region]: Source `RegionId`.
+/// - [new_kind]: `RegionKind` for the cloned root region.
+/// - [outer_map]: Outer `ValueId -> ValueId` substitutions.
+///
+/// ## Returns
+/// Triple `(updated_module, updated_batch, new_region_id)`.
+clone_region_tree(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  src_region: int,
+  new_kind: RegionKind,
+  outer_map: Map(int, int),
+) -> (ZirModule, RewriteBatch, int) {
+  empty_rm: Map(int, int) = Map();
+  ctx0 = CloneCtx(module: m, batch:, worklist: [], region_map: empty_rm);
+  (ctx1, new_rid) = queue_child_clone(ctx0, src_region, new_kind, outer_map);
+  ctx2 = clone_drain(ctx1, idx);
+  (ctx2.module, ctx2.batch, new_rid)
+}
+
+/// Checks whether any value in [vs] is present in set [needles].
+local any_in_set(vs: [int], needles: Map(int, bool)) -> bool = loop i {
+  initial .hit = false;
+  while i < vs.len && !hit;
+  if needles.contains(get_int(vs, i, -1)) {
+    hit' = true;
+  };
+}.hit;
+
+/// Iteratively checks whether [root] or any nested child region references any value in [needles].
+///
+/// Covers all structured child regions (`#lambda`, `#theta`, `#gamma`, `#parBool`, `#parFork`,
+/// `#dagSchedule`, `#elseHandle`) in `O(|subtree|)` time.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [root]: Root `RegionId`.
+/// - [needles]: Needle set `Map(int, bool)` of `ValueId`s.
+///
+/// ## Returns
+/// `true` iff any value in [needles] is used as a node input or region result.
+region_tree_uses_any_set(m: ZirModule, root: int, needles: Map(int, bool)) -> bool = loop {
+  initial stack: [int] = [root];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  top = stack.len - 1;
+  rid = get_int(stack, top, -1);
+  rest = stack.slice(0, top);
+  if rid < 0 || rid >= m.regions.len {
+    stack' = rest;
+  } else {
+    reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+    if any_in_set(reg.results, needles) {
+      found' = true;
+      stack' = rest;
+    } else {
+      scan = loop ni {
+        initial .st = rest;
+        initial .hit = false;
+        while ni < reg.nodes.len && !hit;
+        nid = get_int(reg.nodes, ni, -1);
+        if any_in_set(node_inputs_arr(m, nid), needles) {
+          hit' = true;
+        } else {
+          kids = node_child_regions(m, nid);
+          st' = loop ki {
+            initial .s = st;
+            while ki < kids.len;
+            s' = s.push(get_int(kids, ki, -1));
+          }.s;
+        };
+      };
+      found' = scan.hit;
+      stack' = scan.st;
+    };
+  };
+}.found;
+
+/// Returns `true` iff [pred] is a 2-arg `(k, v) -> bool` lambda whose value parameter is unused.
+///
+/// Mirrors `compact_plans.rs::is_key_only_binary_pred`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [pred]: Candidate predicate closure `ValueId`.
+///
+/// ## Returns
+/// `true` iff `params[1]` is never referenced anywhere in the lambda body tree.
+is_key_only_binary_pred(m: ZirModule, idx: ModuleIndex, pred: int) -> bool {
+  prod = idx_producer(idx, pred);
+  if prod < 0 || prod >= m.nodes.len { false } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    match nd.kind {
+      #lambda(body, pc, rc) -> if pc != 2 || rc != 1 || body < 0 || body >= m.regions.len { false } else {
+        reg: Region = m.regions[body] else #outOfBounds -> default_region();
+        if reg.params.len < 2 || reg.results.len != 1 { false } else {
+          empty_ns: Map(int, bool) = Map();
+          needles = empty_ns.set(get_int(reg.params, 1, -1), true);
+          if region_tree_uses_any_set(m, body, needles) { false } else {
+            loop ni {
+              initial .ok = true;
+              while ni < reg.nodes.len && ok;
+              nid = get_int(reg.nodes, ni, -1);
+              rn = m.nodes[nid] else #outOfBounds -> default_node();
+              is_lp1 = match rn.kind { #loadParam(slot) -> slot == 1, _ -> false };
+              if is_lp1 {
+                ok' = false;
+              };
+            }.ok
+          }
+        }
+      },
+      _ -> false,
+    }
+  }
+}

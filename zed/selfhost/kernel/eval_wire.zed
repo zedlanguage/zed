@@ -1,0 +1,182 @@
+//! Complete 109-primitive wiring of the pure-Zed kernel evaluator and top-level `eval*` entrypoints
+//! (`zed/selfhost/kernel/eval_wire.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/lib.rs` (`eval`, `eval_with_ports`, `eval_with_interner`,
+//! `eval_with_ports_and_interner`, `eval_with_provenance`) 1-to-1.
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import kernel.error.{BuiltinAtoms, KernelError};
+
+import kernel.eval.{eval_session_eval_raw_with_hooks, eval_session_eval_with_hooks, eval_term_internal};
+
+import kernel.eval_fold_nested.{start_fold_closure};
+
+import kernel.eval_gen.{step_apply_generator_frame};
+
+import kernel.eval_hooks.{EvalHooks, EvalValRes};
+
+import kernel.eval_r3_bridge.{eval_prim_coll_r3};
+
+import kernel.eval_state.{
+  EvalSession,
+  eval_session_lineage,
+  eval_session_new,
+  eval_session_with_interner,
+  eval_session_with_provenance,
+};
+
+import kernel.eval_group_lattice.{start_lattice_fix};
+
+import kernel.eval_types.{EvalConfig, eval_config_default};
+
+import kernel.family_demand.{demand_lookup, family_contains_key};
+
+import kernel.family_fold.{eval_fold_prim};
+
+import kernel.family_reindex.{ensure_reindex_materialized};
+
+import kernel.family_mat.{materialize_family_id, materialize_value_with_mode};
+
+import kernel.family_prims.{eval_family_prim};
+
+import kernel.family_queries.{count_family_domain, last_family_value};
+
+import kernel.family_stream.{open_cursor};
+
+import kernel.family_stream_step.{next_cursor_item};
+
+import kernel.fix.{attempt_definedness_key, materialize_definedness_fix, resolve_definedness_key};
+
+import kernel.gen_eval.{ensure_gen_frame};
+
+import kernel.lineage.{LineageMap};
+
+import kernel.port.{MemoryPorts, memory_ports_new};
+
+import kernel.term.{TermArena};
+
+import kernel.value_types.{TermId, ValArena, ValId};
+
+/// Result of [kernel_eval_with_provenance], carrying the session, materialized value, and [LineageMap].
+type EvalProvRes = #ok(s: EvalSession, val: ValId, lineage: LineageMap) | #err(err: KernelError);
+
+/// Constructs the full 109-primitive [EvalHooks] record wiring all Half-1 and Half-2 kernel modules.
+eval_hooks_full() -> EvalHooks = EvalHooks(
+  eval_term_internal:,
+  demand_lookup:,
+  family_contains_key:,
+  open_cursor:,
+  next_cursor_item:,
+  materialize_family_id:,
+  materialize_value_with_mode:,
+  ensure_reindex_materialized:,
+  ensure_gen_frame:,
+  resolve_definedness_key:,
+  materialize_definedness_fix:,
+  attempt_definedness_key:,
+  eval_prim_coll_r3:,
+  eval_family_prim:,
+  count_family_domain:,
+  last_family_value:,
+  eval_fold_prim:,
+  start_fold_closure:,
+  start_lattice_fix:,
+  step_apply_generator_frame:,
+);
+
+/// Evaluates [root] under [s] with full 109-primitive hooks and materializes finite lazy values.
+eval_session_eval(s: EvalSession, root: TermId) -> EvalValRes = eval_session_eval_with_hooks(
+  s,
+  eval_hooks_full(),
+  root,
+);
+
+/// Evaluates [root] under [s] with full 109-primitive hooks without forcing top-level lazy families.
+eval_session_eval_raw(s: EvalSession, root: TermId) -> EvalValRes = eval_session_eval_raw_with_hooks(
+  s,
+  eval_hooks_full(),
+  root,
+);
+
+/// Evaluates [root] over [arena] with an empty [MemoryPorts] host and default [EvalConfig] (`lib.rs::eval`).
+kernel_eval(
+  arena: TermArena,
+  vals: ValArena,
+  root: TermId,
+  env: Map(int, ValId),
+  atoms: BuiltinAtoms,
+) -> EvalValRes = kernel_eval_with_ports(
+  arena,
+  vals,
+  root,
+  env,
+  memory_ports_new(),
+  atoms,
+  eval_config_default(),
+);
+
+/// Evaluates [root] over [arena] with explicit [ports] and [config] (`lib.rs::eval_with_ports`).
+kernel_eval_with_ports(
+  arena: TermArena,
+  vals: ValArena,
+  root: TermId,
+  env: Map(int, ValId),
+  ports: MemoryPorts,
+  atoms: BuiltinAtoms,
+  config: EvalConfig,
+) -> EvalValRes = eval_session_eval(eval_session_new(arena, vals, env, ports, atoms, config), root);
+
+/// Evaluates [root] over [arena] with canonical UTF-8 [interner] resolution (`lib.rs::eval_with_interner`).
+kernel_eval_with_interner(
+  arena: TermArena,
+  vals: ValArena,
+  root: TermId,
+  env: Map(int, ValId),
+  atoms: BuiltinAtoms,
+  interner: StringInterner,
+) -> EvalValRes = kernel_eval_with_ports_and_interner(
+  arena,
+  vals,
+  root,
+  env,
+  memory_ports_new(),
+  atoms,
+  eval_config_default(),
+  interner,
+);
+
+/// Evaluates [root] with explicit [ports], [config], and [interner] (`lib.rs::eval_with_ports_and_interner`).
+kernel_eval_with_ports_and_interner(
+  arena: TermArena,
+  vals: ValArena,
+  root: TermId,
+  env: Map(int, ValId),
+  ports: MemoryPorts,
+  atoms: BuiltinAtoms,
+  config: EvalConfig,
+  interner: StringInterner,
+) -> EvalValRes = eval_session_eval(
+  eval_session_with_interner(eval_session_new(arena, vals, env, ports, atoms, config), interner),
+  root,
+);
+
+/// Evaluates [root] with provenance tracking anchored at [root_addr] (`lib.rs::eval_with_provenance`).
+kernel_eval_with_provenance(
+  arena: TermArena,
+  vals: ValArena,
+  root: TermId,
+  env: Map(int, ValId),
+  ports: MemoryPorts,
+  atoms: BuiltinAtoms,
+  config: EvalConfig,
+  root_addr: Digest,
+) -> EvalProvRes {
+  s0 = eval_session_with_provenance(eval_session_new(arena, vals, env, ports, atoms, config), root_addr);
+  match eval_session_eval(s0, root) {
+    #err(e) -> #err(e),
+    #ok(s1, val) -> #ok(s1, val, eval_session_lineage(s1)),
+  }
+}

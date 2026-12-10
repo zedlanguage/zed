@@ -1,0 +1,427 @@
+//! Demand-driven lazy family arena, open-range support, cursor node definitions, and `O(1)` unboundedness
+//! tracking (`zed/selfhost/kernel/family.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/family.rs` 1-to-1 and synchronizes `FamilyId` slots directly with Half 1's
+//! `CollStore` (`PMap`, `PVec`, `PBytes`) so zero conversion or duplication occurs across the core/eval seam.
+
+import intern.interner.{SymId};
+
+import kernel.coll_store.{
+  CollStore,
+  LazyCollEntry,
+  coll_store_alloc_pbytes,
+  coll_store_alloc_pmap,
+  coll_store_alloc_pvec,
+};
+
+import kernel.error.{OptVal, opt_val_none};
+
+import kernel.family_ops.{is_contiguous_int_interval};
+
+import kernel.lineage.{OptSym};
+
+import kernel.lineage_hooks.{OptTermId};
+
+import kernel.pmap.{pmap_is_contiguous_int_interval};
+
+import kernel.term.{DiscardMode, GuardPos, ReindexWitness};
+
+import kernel.value_types.{
+  FamilyEntry,
+  FamilyId,
+  IntRange,
+  TermId,
+  ValArena,
+  ValId,
+  int_range_is_unbounded,
+  val_get,
+};
+
+/// Evaluation schedule for definedness `fix` regions (`fix.rs::FixSchedule`).
+type FixSchedule = #pull | #rounds | #chaotic(seed: int);
+
+/// Memoized decision for one key of a lazy `Discard` node (`family.rs::DiscardDecision`).
+type DiscardDecision = #drop | #keep(val: ValId) | #boundary(val: ValId);
+
+/// Termination state of a lazy `Gen` node (`family.rs::GenEnd`).
+type GenEnd = #stopped | #atom(val: ValId);
+
+/// Monomorphic optional [GenEnd].
+struct OptGenEnd { valid: bool, end: GenEnd }
+
+/// Constructs an absent [OptGenEnd].
+opt_gen_end_none() -> OptGenEnd = OptGenEnd(valid: false, end: #stopped);
+
+/// Constructs a present [OptGenEnd].
+opt_gen_end_some(end: GenEnd) -> OptGenEnd = OptGenEnd(valid: true, end:);
+
+/// Monomorphic optional materialized `[FamilyEntry]` map.
+struct OptFamMap { valid: bool, entries: [FamilyEntry] }
+
+/// Constructs an absent [OptFamMap].
+opt_fam_map_none() -> OptFamMap = OptFamMap(valid: false, entries: []);
+
+/// Constructs a present [OptFamMap].
+opt_fam_map_some(entries: [FamilyEntry]) -> OptFamMap = OptFamMap(valid: true, entries:);
+
+/// Monomorphic optional [FamilyId].
+struct OptFamilyId { valid: bool, fid: FamilyId }
+
+/// Constructs an absent [OptFamilyId].
+opt_family_id_none() -> OptFamilyId = OptFamilyId(valid: false, fid: FamilyId(raw: 0));
+
+/// Constructs a present [OptFamilyId].
+opt_family_id_some(fid: FamilyId) -> OptFamilyId = OptFamilyId(valid: true, fid:);
+
+/// Compact index handle into `StreamCursor.nodes` (`family_stream.rs::CursorId`).
+struct CursorId { raw: int }
+
+/// Iterative stream cursor node (`family_stream.rs::CursorNode`).
+type CursorNode = #concrete(fid: FamilyId, pos: int)
+  | #reindexCached(fid: FamilyId, pos: int)
+  | #ownedMap(entries: [FamilyEntry], pos: int)
+  | #range(range: IntRange, offset: int)
+  | #fam(fam_id: FamilyId, domain: CursorId)
+  | #map(map_id: FamilyId, source: CursorId)
+  | #discard(disc_id: FamilyId, source: CursorId)
+  | #take(source: CursorId, remaining: int)
+  | #drop(source: CursorId, skipped: bool, skip: int)
+  | #slice(source: CursorId, started: bool, start: int, remaining: int)
+  | #gen(gen_id: FamilyId, next_idx: int)
+  | #activeFix(fix_id: FamilyId, domain: CursorId);
+
+/// Flat-arena demand-driven stream cursor (`family_stream.rs::StreamCursor`).
+struct StreamCursor { nodes: [CursorNode], root: CursorId }
+
+/// Creates an empty [StreamCursor].
+stream_cursor_empty() -> StreamCursor = StreamCursor(nodes: [#ownedMap([], 0)], root: CursorId(raw: 0));
+
+/// Monomorphic optional [StreamCursor].
+struct OptCursor { valid: bool, cursor: StreamCursor }
+
+/// Constructs an absent [OptCursor].
+opt_cursor_none() -> OptCursor = OptCursor(valid: false, cursor: stream_cursor_empty());
+
+/// Constructs a present [OptCursor].
+opt_cursor_some(cursor: StreamCursor) -> OptCursor = OptCursor(valid: true, cursor:);
+
+/// Progressive cached rank-window state for sparse `Take`/`Slice` lookups (`family.rs::SliceScanCache`).
+struct SliceScanCache {
+  dom_id: FamilyId,
+  cursor: OptCursor,
+  skipped: int,
+  first_kept: OptVal,
+  last_seen: OptVal,
+  kept_count: int,
+  complete: bool,
+}
+
+/// Representation of a lazy or materialized family inside [FamilyArena] (`family.rs::LazyFamilyNode`).
+type LazyFamilyNode = #concrete(entries: [FamilyEntry], is_interval: bool)
+  | #range(range: IntRange)
+  | #fam(
+    domain: FamilyId,
+    key_var: SymId,
+    body: TermId,
+    captures: Map(int, ValId),
+    cache: Map(Utf8String, ValId),
+  )
+  | #map(
+    source: FamilyId,
+    key_var: SymId,
+    val_var: OptSym,
+    new_val: TermId,
+    captures: Map(int, ValId),
+    cache: Map(Utf8String, ValId),
+  )
+  | #reindex(
+    source: FamilyId,
+    key_var: SymId,
+    val_var: OptSym,
+    new_key: TermId,
+    new_val: OptTermId,
+    witness: ReindexWitness,
+    captures: Map(int, ValId),
+    materialized: OptFamMap,
+  )
+  | #discard(
+    source: FamilyId,
+    key_var: SymId,
+    val_var: SymId,
+    pred: TermId,
+    mode: DiscardMode,
+    captures: Map(int, ValId),
+    decided: Map(Utf8String, DiscardDecision),
+  )
+  | #take(source: FamilyId, limit: int)
+  | #drop(source: FamilyId, skip: int)
+  | #slice(source: FamilyId, start: int, end: int)
+  | #gen(
+    state_var: SymId,
+    step_var: OptSym,
+    step: TermId,
+    guard: TermId,
+    guard_pos: GuardPos,
+    captures: Map(int, ValId),
+    frames: Map(int, ValId),
+    frame_len: int,
+    finished: OptGenEnd,
+  )
+  | #definednessFix(
+    self_var: SymId,
+    key_var: SymId,
+    domain: OptFamilyId,
+    step: TermId,
+    captures: Map(int, ValId),
+    defined: Map(Utf8String, ValId),
+    schedule: FixSchedule,
+  )
+  | #pmap(root: int)
+  | #pvec(root: int)
+  | #pbytes(root: int);
+
+/// Flat owning arena of lazy family nodes synchronized 1-to-1 with `CollStore.handles`
+/// (`family.rs::FamilyArena`).
+struct FamilyArena {
+  nodes: [LazyFamilyNode],
+  unbounded_flags: [bool],
+  drop_first_kept: Map(int, OptVal),
+  slice_scan_cache: Map(int, SliceScanCache),
+  origin_keypaths: Map(int, [ValId]),
+}
+
+/// Monomorphic optional [LazyFamilyNode].
+struct OptFamilyNode { valid: bool, node: LazyFamilyNode }
+
+/// Creates an empty [FamilyArena].
+family_arena_new() -> FamilyArena = FamilyArena(
+  nodes: [],
+  unbounded_flags: [],
+  drop_first_kept: Map(),
+  slice_scan_cache: Map(),
+  origin_keypaths: Map(),
+);
+
+/// Returns `true` if [fid] is known to be unbounded in `O(1)` (`FamilyArena::is_unbounded`).
+family_is_unbounded(fa: FamilyArena, fid: FamilyId) -> bool = if fid.raw >= 0
+  && fid.raw < fa.unbounded_flags.len { fa.unbounded_flags[fid.raw] else #outOfBounds -> false } else {
+  false
+};
+
+/// Computes the unboundedness flag of a newly allocated [LazyFamilyNode].
+local node_is_unbounded(fa: FamilyArena, node: LazyFamilyNode) -> bool = match node {
+  #concrete(_, _) -> false,
+  #pmap(_) -> false,
+  #pvec(_) -> false,
+  #pbytes(_) -> false,
+  #take(_, _) -> false,
+  #slice(_, _, _) -> false,
+  #gen(_, _, _, _, _, _, _, _, _) -> false,
+  #range(r) -> int_range_is_unbounded(r),
+  #fam(domain, _, _, _, _) -> family_is_unbounded(fa, domain),
+  #map(source, _, _, _, _, _) -> family_is_unbounded(fa, source),
+  #reindex(source, _, _, _, _, _, _, _) -> family_is_unbounded(fa, source),
+  #discard(source, _, _, _, _, _, _) -> family_is_unbounded(fa, source),
+  #drop(source, _) -> family_is_unbounded(fa, source),
+  #definednessFix(_, _, domain, _, _, _, _) -> if domain.valid { family_is_unbounded(fa, domain.fid) } else {
+    true
+  },
+};
+
+/// Synchronizes [fa] forward to absorb any `PMap`/`PVec`/`PBytes` handles newly appended to [store].
+family_sync_store(fa: FamilyArena, store: CollStore) -> FamilyArena = if fa.nodes.len >= store.handles.len {
+  fa
+} else {
+  st = loop {
+    initial idx = fa.nodes.len;
+    initial .ns = fa.nodes;
+    initial .ubs = fa.unbounded_flags;
+    while idx < store.handles.len;
+    ent = store.handles[idx] else #outOfBounds -> #other(0);
+    nd: LazyFamilyNode = match ent {
+      #pmap(r) -> #pmap(r),
+      #pvec(r) -> #pvec(r),
+      #pbytes(r) -> #pbytes(r),
+      #other(_) -> #concrete([], false),
+    };
+    ns' = ns.push(nd);
+    ubs' = ubs.push(false);
+    idx' = idx + 1;
+  };
+  fa with { nodes = st.ns, unbounded_flags = st.ubs }
+};
+
+/// Allocates [node] in both [store] and [fa] at the exact same [FamilyId] index (`FamilyArena::alloc`).
+family_alloc(store: CollStore, fa: FamilyArena, node: LazyFamilyNode) -> (CollStore, FamilyArena, FamilyId) {
+  fa0 = family_sync_store(fa, store);
+  ub = node_is_unbounded(fa0, node);
+  (store1, fid) = match node {
+    #pmap(r) -> coll_store_alloc_pmap(store, r),
+    #pvec(r) -> coll_store_alloc_pvec(store, r),
+    #pbytes(r) -> coll_store_alloc_pbytes(store, r),
+    _ -> {
+      id = FamilyId(raw: store.handles.len);
+      s1 = CollStore(
+        vals: store.vals,
+        pmaps: store.pmaps,
+        pvecs: store.pvecs,
+        pbytes: store.pbytes,
+        handles: store.handles.push(#other(0)),
+      );
+      (s1, id)
+    },
+  };
+  fa1 = fa0 with { nodes = fa0.nodes.push(node), unbounded_flags = fa0.unbounded_flags.push(ub) };
+  (store1, fa1, fid)
+}
+
+/// Looks up the [LazyFamilyNode] at [fid].
+family_get(fa: FamilyArena, fid: FamilyId) -> OptFamilyNode = if fid.raw >= 0 && fid.raw < fa.nodes.len {
+  OptFamilyNode(valid: true, node: fa.nodes[fid.raw] else #outOfBounds -> #concrete([], false))
+} else { OptFamilyNode(valid: false, node: #concrete([], false)) };
+
+/// Replaces the [LazyFamilyNode] at [fid] in [fa].
+family_set(fa: FamilyArena, fid: FamilyId, node: LazyFamilyNode) -> FamilyArena = if fid.raw >= 0
+  && fid.raw < fa.nodes.len {
+  fa with { nodes = fa.nodes.set(fid.raw, node) else #outOfBounds -> fa.nodes }
+} else { fa };
+
+/// Returns `true` when [vid] is a genuine family/range/lazy-family (excluding `PVec` and `PBytes`).
+family_is_family_value(fa: FamilyArena, va: ValArena, vid: ValId) -> bool = match val_get(va, vid) {
+  #family(_) -> true,
+  #range(_) -> true,
+  #lazy(fid) -> {
+    nd = family_get(fa, fid);
+    if !nd.valid { false } else { match nd.node { #pvec(_) -> false, #pbytes(_) -> false, _ -> true } }
+  },
+  _ -> false,
+};
+
+/// Wraps a `Family`, `Range`, or lazy family [vid] into a [FamilyId] (`FamilyArena::ensure_family_id`).
+family_ensure_id(store: CollStore, fa: FamilyArena, vid: ValId) -> (
+  CollStore,
+  FamilyArena,
+  OptFamilyId,
+) = match val_get(store.vals, vid) {
+  #lazy(fid) -> {
+    fa0 = family_sync_store(fa, store);
+    nd = family_get(fa0, fid);
+    ok = nd.valid && match nd.node { #pvec(_) -> false, #pbytes(_) -> false, _ -> true };
+    if ok then (store, fa0, opt_family_id_some(fid)) else (store, fa0, opt_family_id_none())
+  },
+  #range(r) -> {
+    (s1, fa1, fid) = family_alloc(store, fa, #range(r));
+    (s1, fa1, opt_family_id_some(fid))
+  },
+  #family(entries) -> {
+    is_iv = is_contiguous_int_interval(store.vals, entries);
+    (s1, fa1, fid) = family_alloc(store, fa, #concrete(entries, is_iv));
+    (s1, fa1, opt_family_id_some(fid))
+  },
+  _ -> (store, fa, opt_family_id_none()),
+};
+
+/// Returns `true` if misses on [fid] should report `#outOfBounds` rather than `#notFound`
+/// (`FamilyArena::is_interval_domain`).
+family_is_interval_domain(store: CollStore, fa: FamilyArena, fid: FamilyId) -> bool {
+  st = loop {
+    initial cur = fid;
+    initial steps = 0;
+    initial done = false;
+    initial .res = false;
+    while !done && steps <= fa.nodes.len;
+    nd = family_get(fa, cur);
+    if !nd.valid {
+      done' = true;
+      res' = false;
+    } else {
+      match nd.node {
+        #concrete(_, is_iv) -> {
+          done' = true;
+          res' = is_iv;
+        },
+        #pmap(root) -> {
+          done' = true;
+          res' = pmap_is_contiguous_int_interval(store.pmaps, store.vals, root);
+        },
+        #range(_) -> {
+          done' = true;
+          res' = true;
+        },
+        #gen(_, _, _, _, _, _, _, _, _) -> {
+          done' = true;
+          res' = true;
+        },
+        #fam(domain, _, _, _, _) -> {
+          cur' = domain;
+        },
+        #map(source, _, _, _, _, _) -> {
+          cur' = source;
+        },
+        #definednessFix(_, _, domain, _, _, _, _) -> if domain.valid {
+          cur' = domain.fid;
+        } else {
+          done' = true;
+          res' = false;
+        },
+        #take(source, limit) -> if limit == 0 {
+          done' = true;
+          res' = false;
+        } else {
+          cur' = source;
+        },
+        #slice(source, start, end) -> if end <= start {
+          done' = true;
+          res' = false;
+        } else {
+          cur' = source;
+        },
+        _ -> {
+          done' = true;
+          res' = false;
+        },
+      };
+    };
+    steps' = steps + 1;
+  };
+  st.res
+}
+
+/// Monomorphic optional capture map lookup result.
+struct OptCapMap { valid: bool, caps: Map(int, ValId) }
+
+/// Returns the captured lexical environment of [fid] without cloning (`FamilyArena::captures_of`).
+family_captures_of(fa: FamilyArena, fid: FamilyId) -> OptCapMap {
+  nd = family_get(fa, fid);
+  if !nd.valid { OptCapMap(valid: false, caps: Map()) } else {
+    match nd.node {
+      #fam(_, _, _, caps, _) -> OptCapMap(valid: true, caps:),
+      #map(_, _, _, _, caps, _) -> OptCapMap(valid: true, caps:),
+      #reindex(_, _, _, _, _, _, caps, _) -> OptCapMap(valid: true, caps:),
+      #discard(_, _, _, _, _, caps, _) -> OptCapMap(valid: true, caps:),
+      #gen(_, _, _, _, _, caps, _, _, _) -> OptCapMap(valid: true, caps:),
+      #definednessFix(_, _, _, _, caps, _, _) -> OptCapMap(valid: true, caps:),
+      _ -> OptCapMap(valid: false, caps: Map()),
+    }
+  }
+}
+
+/// Records the producer's enclosing keypath captured at lazy family creation (`record_origin_keypath`).
+family_record_origin_keypath(fa: FamilyArena, fid: FamilyId, kp: [ValId]) -> FamilyArena = if kp.len == 0 {
+  fa
+} else { fa with { origin_keypaths = fa.origin_keypaths.set(fid.raw, kp) } };
+
+/// Looks up the recorded origin keypath for [fid], defaulting to `[]`.
+family_origin_keypath(fa: FamilyArena, fid: FamilyId) -> [ValId] {
+  empty_v: [ValId] = [];
+  fa.origin_keypaths.get(fid.raw) else #notFound -> empty_v
+}
+
+/// Returns `OptVal` cached for a `Drop` node, along with whether it was cached.
+struct OptDropCache { hit: bool, first_kept: OptVal }
+
+/// Looks up the cached first-kept key for a `Drop` node.
+family_get_drop_first_kept(fa: FamilyArena, fid: FamilyId) -> OptDropCache = if fid.raw
+  in fa.drop_first_kept {
+  OptDropCache(hit: true, first_kept: fa.drop_first_kept.get(fid.raw) else #notFound -> opt_val_none())
+} else { OptDropCache(hit: false, first_kept: opt_val_none()) };

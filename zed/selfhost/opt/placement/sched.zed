@@ -1,0 +1,488 @@
+//! Antichain level scheduler and GPU cost-crossing evaluator for `opt.placement`.
+//!
+//! Mirrors: crates/zed-opt/src/placement/solver.rs (`evaluate_gpu_candidate`, `classify_node_prelim`,
+//! `resolve_node_device`, and `schedule_antichain_level`) in pure `SyntaxMode::DotAssign` Zed, pairing with
+//! `opt.placement.sched_ds`.
+//!
+//! ## Invariants
+//! - Enforces `@cryptosafe`/`#secret` and impure-port CPU pinning before GPU/parallel dispatch.
+//! - Applies calibrated `tau_fork_us`, `f64`, non-affine, and `ParBool` GPU guards fail-closed.
+
+import opt.placement.input.{empty_value_ddg_rank, sat_add_u64};
+
+import opt.placement.metrics.{NodeMetrics, UnlockSets, type_uses_f64, value_par_bool_code};
+
+import opt.placement.model.{
+  AntichainLevel,
+  DeviceAssignment,
+  ExecStrategy,
+  NodePlacement,
+  PlacementProfile,
+  PlacementReason,
+  empty_node_placement,
+  target_allows_parallel,
+};
+
+import opt.placement.sched_ds.{
+  LaneHeap,
+  lane_heap_assign,
+  lane_heap_init,
+  sort_bucket,
+  sort_placements_by_value,
+};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ddg_rank.{DdgEdgeRank};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+/// Result of evaluating GPU offload eligibility for one SSA value.
+///
+/// ## Variants
+/// - [#gpuOffload]: `(has_wavefront, wavefront_id, gpu_time_us)`.
+/// - [#stayCpu]: `(has_reason, reason)`.
+type GpuEval = #gpuOffload(bool, int, int) | #stayCpu(bool, PlacementReason);
+
+/// Preliminary fixed assignment for a node prior to antichain parallel CPU lane dispatch.
+///
+/// ## Fields
+/// - [is_fixed]: `true` when already assigned (GPU, serial pinned, or below fork quantum).
+/// - [device]: Fixed `DeviceAssignment`.
+/// - [strategy]: Fixed `ExecStrategy`.
+/// - [reason]: Fixed `PlacementReason`.
+/// - [time_us]: Modeled execution duration in microseconds.
+struct FixedAssign {
+  is_fixed: bool,
+  device: DeviceAssignment,
+  strategy: ExecStrategy,
+  reason: PlacementReason,
+  time_us: int,
+}
+
+/// Preliminary classification output carrying updated round-robin `gpu_stream` counter.
+///
+/// ## Fields
+/// - [assign]: [FixedAssign] result.
+/// - [gpu_stream]: Updated round-robin GPU stream counter.
+struct PrelimOut { assign: FixedAssign, gpu_stream: int }
+
+/// Running tallies accumulated while scheduling one antichain level.
+///
+/// ## Fields
+/// - [serial_end]: Cumulative serial CPU work time in this level.
+/// - [par_end]: Maximum parallel CPU worker finish time.
+/// - [gpu_end]: Maximum GPU kernel time in this level.
+/// - [total_work]: Sum of sequential CPU work across all values in this level.
+/// - [max_work]: Maximum single-value CPU work in this level.
+/// - [gpu_count]: Count of GPU-offloaded values.
+/// - [cpu_par_count]: Count of parallel CPU worker values.
+/// - [secret_count]: Count of `@cryptosafe`/`#secret` pinned values.
+struct LevelTallies {
+  serial_end: int,
+  par_end: int,
+  gpu_end: int,
+  total_work: int,
+  max_work: int,
+  gpu_count: int,
+  cpu_par_count: int,
+  secret_count: int,
+}
+
+/// Complete output of scheduling one exact DDG antichain level.
+///
+/// ## Fields
+/// - [level_summary]: `AntichainLevel` summary.
+/// - [placements]: Sorted `NodePlacement` entries for this level.
+/// - [level_makespan_us]: `max(serial_end, par_end, gpu_end)`.
+/// - [gpu_count]: GPU-offloaded count.
+/// - [cpu_par_count]: Parallel CPU count.
+/// - [secret_count]: Secret-pinned count.
+struct LevelScheduleOut {
+  level_summary: AntichainLevel,
+  placements: [NodePlacement],
+  level_makespan_us: int,
+  gpu_count: int,
+  cpu_par_count: int,
+  secret_count: int,
+}
+
+/// Ceiling division $\lceil a / b \rceil$ for non-negative [a] and positive [b].
+///
+/// ## Params
+/// - [a]: Non-negative dividend.
+/// - [b]: Strictly positive divisor.
+///
+/// ## Returns
+/// Exact ceiling quotient without intermediate overflow.
+local div_ceil_nonneg(a: int, b: int) -> int = if a <= 0 || b <= 0 then 0 else (a - 1) div b + 1;
+
+/// Returns `true` iff SSA value [val] is produced by a node present in [non_affine_nodes].
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [val]: Target `ValueId`.
+/// - [non_affine_nodes]: Non-affine remap `NodeId` set.
+///
+/// ## Returns
+/// `true` when produced by a non-affine node.
+value_is_non_affine(module: ZirModule, val: int, non_affine_nodes: Map(int, bool)) -> bool = if val < 0
+  || val >= module.values.len { false } else {
+  match module.values[val] {
+    #outOfBounds -> false,
+    vdef -> match vdef.origin { #nodeOutput(nid, _) -> non_affine_nodes.contains(nid), _ -> false },
+  }
+};
+
+/// Evaluates whether SSA value [val] passes all GPU capability, safety, and cost-crossing checks.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [val]: Target `ValueId`.
+/// - [work_us]: Modeled CPU work in microseconds.
+/// - [transfer_bytes]: Modeled payload transfer size in bytes.
+/// - [profile]: Calibrated `PlacementProfile`.
+/// - [sets]: Indexed `UnlockSets`.
+///
+/// ## Returns
+/// `#gpuOffload(...)` or `#stayCpu(...)`.
+local evaluate_gpu_candidate(
+  module: ZirModule,
+  val: int,
+  work_us: int,
+  transfer_bytes: int,
+  profile: PlacementProfile,
+  sets: UnlockSets,
+) -> GpuEval {
+  if !profile.gpu_enabled || value_par_bool_code(module, val) >= 0 {
+    #stayCpu(false, #singleTaskLevelSerial)
+  } else if value_is_non_affine(module, val, sets.non_affine_nodes) {
+    #stayCpu(true, #nonAffineBlockedGpu)
+  } else {
+    has_wf = sets.hyperplane_by_val.contains(val);
+    wf_id = if has_wf { sets.hyperplane_by_val[val] else #notFound -> 0 } else { 0 };
+    if !has_wf && !sets.vectorizable.contains(val) { #stayCpu(false, #singleTaskLevelSerial) } else {
+      uses_f64 = match zir_edge_fact(module, val) { #none -> false, #some(fact) -> type_uses_f64(fact.ty) };
+      if uses_f64 && !profile.allow_f64_on_gpu { #stayCpu(true, #float64DisallowedOnGpu) } else if work_us
+        < profile.tau_fork_us { #stayCpu(true, #belowForkQuantumInline) } else {
+        transfer_us = div_ceil_nonneg(transfer_bytes, profile.pcie_bandwidth_bytes_per_us);
+        compute_us = div_ceil_nonneg(work_us, profile.gpu_speedup_x);
+        gpu_total_us = sat_add_u64(sat_add_u64(profile.gpu_launch_overhead_us, transfer_us), compute_us);
+        if gpu_total_us < work_us { #gpuOffload(has_wf, wf_id, gpu_total_us) } else {
+          #stayCpu(true, #gpuTransferExceedsGain)
+        }
+      }
+    }
+  }
+}
+
+/// Converts a `#stayCpu` result into either a parallel-CPU candidate or fixed serial/SIMD assignment.
+///
+/// ## Params
+/// - [val]: Target `ValueId`.
+/// - [w]: Modeled CPU work in microseconds.
+/// - [has_r]: `true` when [opt_r] supplies a specific GPU rejection reason.
+/// - [opt_r]: Optional rejection `PlacementReason`.
+/// - [profile]: Calibrated `PlacementProfile`.
+/// - [sets]: Indexed `UnlockSets`.
+///
+/// ## Returns
+/// [FixedAssign] (`is_fixed = false` when eligible for parallel CPU workers).
+local classify_stay_cpu(
+  val: int,
+  w: int,
+  has_r: bool,
+  opt_r: PlacementReason,
+  profile: PlacementProfile,
+  sets: UnlockSets,
+) -> FixedAssign = if w >= profile.tau_fork_us
+  && target_allows_parallel(profile.target)
+  && profile.cpu_workers > 1 {
+  FixedAssign(
+    is_fixed: false,
+    device: #cpuSerial,
+    strategy: #serialInline,
+    reason: #singleTaskLevelSerial,
+    time_us: w,
+  )
+} else {
+  rsn: PlacementReason = if has_r { opt_r } else if !target_allows_parallel(profile.target)
+    || profile.cpu_workers <= 1 { #targetDisallowsParallel } else { #belowForkQuantumInline };
+  is_non_aff = match rsn { #nonAffineBlockedGpu -> true, _ -> false };
+  strat: ExecStrategy = if sets.vectorizable.contains(val) && !is_non_aff { #canonicalTreeSimd } else {
+    #serialInline
+  };
+  FixedAssign(is_fixed: true, device: #cpuSerial, strategy: strat, reason: rsn, time_us: w)
+};
+
+/// Preliminary classification of rank index [idx] into fixed assignment or parallel-CPU candidate.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [idx]: Rank index into `module.ddg_ranks`.
+/// - [metrics]: Precomputed `NodeMetrics`.
+/// - [sets]: Indexed `UnlockSets`.
+/// - [profile]: Calibrated `PlacementProfile`.
+/// - [gpu_stream]: Current round-robin GPU stream counter.
+///
+/// ## Returns
+/// [PrelimOut] with [FixedAssign] (`is_fixed = false` for parallel-CPU candidates).
+local classify_node_prelim(
+  module: ZirModule,
+  idx: int,
+  metrics: NodeMetrics,
+  sets: UnlockSets,
+  profile: PlacementProfile,
+  gpu_stream: int,
+) -> PrelimOut {
+  r = module.ddg_ranks[idx] else #outOfBounds -> empty_value_ddg_rank();
+  w = get_int(metrics.work_us, idx, 1);
+  b = get_int(metrics.transfer_bytes, idx, 8);
+  is_impure = match zir_edge_fact(module, r.value) {
+    #none -> false,
+    #some(fact) -> match fact.purity { #impure -> true, _ -> false },
+  };
+  if get_bool(metrics.secret, idx, false) && profile.cryptosafe_lock_cpu {
+    PrelimOut(
+      assign: FixedAssign(
+        is_fixed: true,
+        device: #cpuSerial,
+        strategy: #serialInline,
+        reason: #cryptoSafePinnedCpu,
+        time_us: w,
+      ),
+      gpu_stream:,
+    )
+  } else if is_impure {
+    PrelimOut(
+      assign: FixedAssign(
+        is_fixed: true,
+        device: #cpuSerial,
+        strategy: #serialInline,
+        reason: #impurePortPinnedCpu,
+        time_us: w,
+      ),
+      gpu_stream:,
+    )
+  } else {
+    match evaluate_gpu_candidate(module, r.value, w, b, profile, sets) {
+      #gpuOffload(has_wf, wf_id, gpu_time_us) -> {
+        stream = gpu_stream mod 4;
+        rsn: PlacementReason = if has_wf then #gpuHyperplaneWavefront else #gpuCostCrossingMet;
+        PrelimOut(
+          assign: FixedAssign(
+            is_fixed: true,
+            device: #gpuKernel(stream, has_wf, wf_id),
+            strategy: #gpuSegmentedFlattening,
+            reason: rsn,
+            time_us: gpu_time_us,
+          ),
+          gpu_stream: gpu_stream + 1,
+        )
+      },
+      #stayCpu(has_r, opt_r) -> PrelimOut(
+        assign: classify_stay_cpu(r.value, w, has_r, opt_r, profile, sets),
+        gpu_stream:,
+      ),
+    }
+  }
+}
+
+/// Resolves the final `(device, strategy, reason)` for one node and updates [heap] and [tallies].
+///
+/// ## Params
+/// - [edge_rank]: `DdgEdgeRank` of the ranked entry.
+/// - [work_us]: Modeled CPU work in microseconds.
+/// - [fixed]: Preliminary [FixedAssign].
+/// - [use_cpu_parallel]: `true` when at least 2 nontrivial CPU tasks share this antichain.
+/// - [heap]: Current `LaneHeap`.
+/// - [tallies]: Current [LevelTallies].
+///
+/// ## Returns
+/// Record carrying `.device`, `.strategy`, `.reason`, `.heap`, and `.tallies`.
+local resolve_node_device(
+  edge_rank: DdgEdgeRank,
+  work_us: int,
+  fixed: FixedAssign,
+  use_cpu_parallel: bool,
+  heap: LaneHeap,
+  tallies: LevelTallies,
+) -> {
+  device: DeviceAssignment,
+  strategy: ExecStrategy,
+  reason: PlacementReason,
+  heap: LaneHeap,
+  tallies: LevelTallies,
+} {
+  if fixed.is_fixed {
+    is_gpu = match fixed.device { #gpuKernel(_, _, _) -> true, _ -> false };
+    is_sec = match fixed.reason { #cryptoSafePinnedCpu -> true, _ -> false };
+    t2 = if is_gpu {
+      tallies with { gpu_count = tallies.gpu_count + 1, gpu_end = max(tallies.gpu_end, fixed.time_us) }
+    } else {
+      tallies with {
+        secret_count = tallies.secret_count + (if is_sec then 1 else 0),
+        serial_end = sat_add_u64(tallies.serial_end, fixed.time_us),
+      }
+    };
+    .device = fixed.device;
+    .strategy = fixed.strategy;
+    .reason = fixed.reason;
+    .heap = heap;
+    .tallies = t2;
+  } else if use_cpu_parallel {
+    assigned = lane_heap_assign(heap, work_us);
+    strat: ExecStrategy = match edge_rank {
+      #tier1Static -> #staticHeftList,
+      #tier2DisjointWrite(_) -> #keypathPartition,
+      _ -> #heartbeatWorkStealing,
+    };
+    t2 = tallies with {
+      par_end = max(tallies.par_end, assigned.finish),
+      cpu_par_count = tallies.cpu_par_count + 1,
+    };
+    .device = #cpuWorker(assigned.lane);
+    .strategy = strat;
+    .reason = #antichainHeftParallel;
+    .heap = assigned.heap;
+    .tallies = t2;
+  } else {
+    t2 = tallies with { serial_end = sat_add_u64(tallies.serial_end, work_us) };
+    .device = #cpuSerial;
+    .strategy = #serialInline;
+    .reason = #singleTaskLevelSerial;
+    .heap = heap;
+    .tallies = t2;
+  }
+}
+
+/// Returns zero-initialized [LevelTallies].
+///
+/// ## Returns
+/// Zeroed [LevelTallies].
+local zero_level_tallies() -> LevelTallies = LevelTallies(
+  serial_end: 0,
+  par_end: 0,
+  gpu_end: 0,
+  total_work: 0,
+  max_work: 0,
+  gpu_count: 0,
+  cpu_par_count: 0,
+  secret_count: 0,
+);
+
+/// Runs the preliminary device classification over one sorted antichain level.
+///
+/// GPU stream numbers are handed out in bucket order; nodes that are not fixed to a device count toward the
+/// CPU task total that decides whether the level runs in parallel.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [sorted_b]: Rank indices of the level in scheduling order.
+/// - [metrics]: Precomputed `NodeMetrics`.
+/// - [sets]: Indexed `UnlockSets`.
+/// - [profile]: Calibrated `PlacementProfile`.
+///
+/// ## Returns
+/// Record with per-node `.assigns` and the number `.cpu_nt` of unfixed nodes.
+local classify_level_prelim(
+  module: ZirModule,
+  sorted_b: [int],
+  metrics: NodeMetrics,
+  sets: UnlockSets,
+  profile: PlacementProfile,
+) -> { assigns: [FixedAssign], cpu_nt: int } = loop i {
+  initial .assigns: [FixedAssign] = [];
+  initial .cpu_nt = 0;
+  initial gstream = 0;
+  while i < sorted_b.len;
+  po = classify_node_prelim(module, get_int(sorted_b, i, 0), metrics, sets, profile, gstream);
+  assigns' = assigns.push(po.assign);
+  gstream' = po.gpu_stream;
+  if !po.assign.is_fixed {
+    cpu_nt' = cpu_nt + 1;
+  };
+};
+
+/// Schedules one exact DDG antichain level [level] over rank-index [bucket].
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [level]: Zero-based antichain level index.
+/// - [bucket]: Rank indices belonging to [level].
+/// - [metrics]: Precomputed `NodeMetrics`.
+/// - [sets]: Indexed `UnlockSets`.
+/// - [profile]: Calibrated `PlacementProfile`.
+///
+/// ## Returns
+/// [LevelScheduleOut] carrying summary, sorted placements, makespan, and counts.
+schedule_antichain_level(
+  module: ZirModule,
+  level: int,
+  bucket: [int],
+  metrics: NodeMetrics,
+  sets: UnlockSets,
+  profile: PlacementProfile,
+) -> LevelScheduleOut {
+  sorted_b = sort_bucket(module, metrics, bucket);
+  pre = classify_level_prelim(module, sorted_b, metrics, sets, profile);
+  use_par = pre.cpu_nt >= 2;
+  heap0 = if use_par then lane_heap_init(profile.cpu_workers) else LaneHeap(ready: [], lane: []);
+  def_fix = FixedAssign(
+    is_fixed: false,
+    device: #cpuSerial,
+    strategy: #serialInline,
+    reason: #singleTaskLevelSerial,
+    time_us: 0,
+  );
+  run = loop i {
+    initial heap = heap0;
+    initial .tallies = zero_level_tallies();
+    initial .ps: [NodePlacement] = [];
+    while i < sorted_b.len;
+    idx = get_int(sorted_b, i, 0);
+    r = module.ddg_ranks[idx] else #outOfBounds -> empty_value_ddg_rank();
+    w = get_int(metrics.work_us, idx, 1);
+    t1 = tallies with {
+      total_work = sat_add_u64(tallies.total_work, w),
+      max_work = max(tallies.max_work, w),
+    };
+    res = resolve_node_device(r.edge_rank, w, pre.assigns[i] else #outOfBounds -> def_fix, use_par, heap, t1);
+    heap' = res.heap;
+    tallies' = res.tallies;
+    ps' = ps.push(
+      NodePlacement(
+        value: r.value,
+        level:,
+        upward_rank: get_int(metrics.upward_rank, idx, 0),
+        work_us: w,
+        transfer_bytes: get_int(metrics.transfer_bytes, idx, 8),
+        device: res.device,
+        strategy: res.strategy,
+        reason: res.reason,
+      ),
+    );
+  };
+  sorted_ps = sort_placements_by_value(run.ps);
+  vals = loop i {
+    initial .out: [int] = [];
+    while i < sorted_ps.len;
+    out' = out.push((sorted_ps[i] else #outOfBounds -> empty_node_placement()).value);
+  }.out;
+  LevelScheduleOut(
+    level_summary: AntichainLevel(
+      level:,
+      values: vals,
+      total_work_us: run.tallies.total_work,
+      max_work_us: run.tallies.max_work,
+      parallel_width: sorted_ps.len,
+      gpu_offloaded: run.tallies.gpu_count,
+      cpu_parallel: run.tallies.cpu_par_count,
+    ),
+    placements: sorted_ps,
+    level_makespan_us: max(max(run.tallies.serial_end, run.tallies.par_end), run.tallies.gpu_end),
+    gpu_count: run.tallies.gpu_count,
+    cpu_par_count: run.tallies.cpu_par_count,
+    secret_count: run.tallies.secret_count,
+  )
+}

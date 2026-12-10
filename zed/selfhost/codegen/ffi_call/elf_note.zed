@@ -1,0 +1,181 @@
+//! ELF `.note.zed.native` read-only 56-byte section codec and dynamic tag record extractor.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call/elf_note.rs
+
+import codegen.c_abi.target.{Endianness};
+
+import codegen.ffi_call.error.{FfiCallError};
+
+import codegen.s1_core.bytes_util.{
+  bytes_eq,
+  push_bytes,
+  push_u16_le,
+  push_u32_le,
+  push_u8,
+  read_u16_le,
+  read_u32_le,
+};
+
+import codegen.s1_core.str_util.{fmt_hex_u32, fmt_int};
+
+import hash.digest.{Digest, digest_from_bytes};
+
+/// Canonical ELF read-only note section name (`.note.zed.native`).
+native_note_section() -> Utf8String = ".note.zed.native";
+
+/// Standard ELF note owner bytes (`"ZED\0"` = `[90, 69, 68, 0]`).
+native_note_owner() -> [int] = [90, 69, 68, 0];
+
+/// Standard ELF `n_type` identifier for Zed native-bundle closure digests (`0x5A45_4401`).
+native_note_type() -> int = 1514488833;
+
+/// Payload magic prefix inside `.note.zed.native` (`"ZNAT"` = `[90, 78, 65, 84]`).
+native_note_magic() -> [int] = [90, 78, 65, 84];
+
+/// Current wire format version of `.note.zed.native` (`1`).
+native_note_version() -> int = 1;
+
+/// Flag bit indicating `--strict` transitive pin verification was enforced (`0x0001`).
+native_note_flag_strict() -> int = 1;
+
+/// Decoded payload carried inside an ELF `.note.zed.native` section (`56` bytes total).
+struct NativeNotePayload { version: int, flags: int, closure_digest: Digest }
+
+/// Constructs a v1 [NativeNotePayload] carrying [closure_digest] and strictness flag.
+native_note_payload_new(closure_digest: Digest, strict: bool) -> NativeNotePayload = NativeNotePayload(
+  version: native_note_version(),
+  flags: if strict then native_note_flag_strict() else 0,
+  closure_digest:,
+);
+
+/// Returns `true` iff `native_note_flag_strict()` is set on [p].
+native_note_is_strict(p: NativeNotePayload) -> bool = bitAnd(p.flags, native_note_flag_strict()) != 0;
+
+/// Appends 16-bit integer [v] in [endian] byte order.
+local write_u16_end(out: [int], v: int, endian: Endianness) -> [int] = match endian {
+  #little -> push_u16_le(out, v),
+  #big -> push_u8(push_u8(out, bitAnd(shr(bitAnd(v, 65535), 8), 255)), bitAnd(v, 255)),
+};
+
+/// Appends 32-bit integer [v] in [endian] byte order.
+local write_u32_end(out: [int], v: int, endian: Endianness) -> [int] = match endian {
+  #little -> push_u32_le(out, v),
+  #big -> {
+    u = bitAnd(v, 4294967295);
+    b0 = bitAnd(shr(u, 24), 255);
+    b1 = bitAnd(shr(u, 16), 255);
+    b2 = bitAnd(shr(u, 8), 255);
+    b3 = bitAnd(u, 255);
+    out.push(b0).push(b1).push(b2).push(b3)
+  },
+};
+
+/// Reads 16-bit integer at [off] in [endian] byte order.
+local read_u16_end(bs: [int], off: int, endian: Endianness) -> int = match endian {
+  #little -> read_u16_le(bs, off) else #outOfBounds -> 0,
+  #big -> {
+    b0 = bitAnd(bs[off] else #outOfBounds -> 0, 255);
+    b1 = bitAnd(bs[off + 1] else #outOfBounds -> 0, 255);
+    b0 * 256 + b1
+  },
+};
+
+/// Reads 32-bit integer at [off] in [endian] byte order.
+local read_u32_end(bs: [int], off: int, endian: Endianness) -> int = match endian {
+  #little -> read_u32_le(bs, off) else #outOfBounds -> 0,
+  #big -> {
+    b0 = bitAnd(bs[off] else #outOfBounds -> 0, 255);
+    b1 = bitAnd(bs[off + 1] else #outOfBounds -> 0, 255);
+    b2 = bitAnd(bs[off + 2] else #outOfBounds -> 0, 255);
+    b3 = bitAnd(bs[off + 3] else #outOfBounds -> 0, 255);
+    b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+  },
+};
+
+/// Slices `bs[start..end]` as a fresh byte list.
+local slice_bytes(bs: [int], start: int, end: int) -> [int] {
+  len = if end > start then end - start else 0;
+  loop i {
+    initial .out: [int] = [];
+    while i < len;
+    out' = out.push(bitAnd(bs[start + i] else #outOfBounds -> 0, 255));
+  }.out
+}
+
+/// Encodes [payload] into a standard 4-byte aligned 56-byte ELF `SHT_NOTE` record.
+encode_native_note(payload: NativeNotePayload, endian: Endianness) -> [int] {
+  b0 = write_u32_end([], 4, endian);
+  b1 = write_u32_end(b0, 40, endian);
+  b2 = write_u32_end(b1, native_note_type(), endian);
+  b3 = push_bytes(b2, native_note_owner());
+  b4 = push_bytes(b3, native_note_magic());
+  b5 = write_u16_end(b4, payload.version, endian);
+  b6 = write_u16_end(b5, payload.flags, endian);
+  push_bytes(b6, payload.closure_digest.bytes)
+}
+
+/// Decodes and validates a standard 56-byte ELF `.note.zed.native` record.
+decode_native_note(bytes: [int], endian: Endianness) -> #ok(NativeNotePayload) | #err(FfiCallError) {
+  if bytes.len != 56 { #err(#invalidNativeNote("expected 56 bytes, got " ++ fmt_int(bytes.len))) } else {
+    namesz = read_u32_end(bytes, 0, endian);
+    descsz = read_u32_end(bytes, 4, endian);
+    ntype = read_u32_end(bytes, 8, endian);
+    owner = slice_bytes(bytes, 12, 16);
+    magic = slice_bytes(bytes, 16, 20);
+    ver = read_u16_end(bytes, 20, endian);
+    flags = read_u16_end(bytes, 22, endian);
+    if namesz != 4 { #err(#invalidNativeNote("unexpected n_namesz " ++ fmt_int(namesz))) } else if descsz
+      != 40 { #err(#invalidNativeNote("unexpected n_descsz " ++ fmt_int(descsz))) } else if ntype
+      != native_note_type() {
+      #err(#invalidNativeNote("unexpected n_type " ++ fmt_hex_u32(ntype)))
+    } else if !bytes_eq(owner, native_note_owner()) {
+      #err(#invalidNativeNote("unexpected ELF note owner (expected `ZED\\0`)"))
+    } else if !bytes_eq(magic, native_note_magic()) {
+      #err(#invalidNativeNote("invalid `.note.zed.native` magic prefix"))
+    } else if ver != native_note_version() {
+      #err(#invalidNativeNote("unsupported `.note.zed.native` version " ++ fmt_int(ver)))
+    } else if bitAnd(flags, 65534) != 0 {
+      #err(#invalidNativeNote("unknown reserved `.note.zed.native` flags"))
+    } else {
+      dig = digest_from_bytes(slice_bytes(bytes, 24, 56));
+      #ok(NativeNotePayload(version: ver, flags:, closure_digest: dig))
+    }
+  }
+}
+
+/// Descriptor for an audited ELF `.note.zed.native` section header (`SHT_NOTE = 7`, `SHF_ALLOC = 2`).
+struct ElfNoteSectionDesc { name: Utf8String, sh_type: int, sh_flags: int, endian: Endianness, data: [int] }
+
+/// Builds a read-only `SHF_ALLOC` `SHT_NOTE` section descriptor carrying [payload].
+build_native_note_section(payload: NativeNotePayload, endian: Endianness) -> ElfNoteSectionDesc {
+  ElfNoteSectionDesc(
+    name: native_note_section(),
+    sh_type: 7,
+    sh_flags: 2,
+    endian:,
+    data: encode_native_note(payload, endian),
+  )
+}
+
+/// Verifies ELF section header flags (`SHT_NOTE`, `SHF_ALLOC`, zero `WRITE`/`EXEC`) and digest equality.
+verify_native_note_section(sec: ElfNoteSectionDesc, expected_digest: Digest) -> #ok(NativeNotePayload)
+  | #err(FfiCallError) {
+  if sec.name != native_note_section() {
+    #err(#invalidNativeNote("missing `.note.zed.native` section"))
+  } else if sec.sh_type != 7 {
+    #err(#invalidNativeNote("`.note.zed.native` must have sh_type SHT_NOTE"))
+  } else if bitAnd(sec.sh_flags, 2) == 0 {
+    #err(#invalidNativeNote("`.note.zed.native` must be allocated (SHF_ALLOC required)"))
+  } else if bitAnd(sec.sh_flags, 1) != 0 {
+    #err(#invalidNativeNote("`.note.zed.native` must be read-only (SHF_WRITE forbidden)"))
+  } else if bitAnd(sec.sh_flags, 4) != 0 {
+    #err(#invalidNativeNote("`.note.zed.native` must be non-executable (SHF_EXECINSTR forbidden)"))
+  } else {
+    match decode_native_note(sec.data, sec.endian) {
+      #err(e) -> #err(e),
+      #ok(payload) -> if !bytes_eq(payload.closure_digest.bytes, expected_digest.bytes) {
+        #err(#invalidNativeNote("closure digest mismatch"))
+      } else { #ok(payload) },
+    }
+  }
+}

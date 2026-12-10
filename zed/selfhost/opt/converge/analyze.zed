@@ -1,0 +1,290 @@
+//! Module summary (`O(V + E)`), Tarjan SCC purity analysis, and 5-way convergence pattern analysis.
+//!
+//! Mirrors: crates/zed-opt/src/converge/analyze.rs in pure `SyntaxMode::DotAssign` Zed directly over live
+//! `ds.graph`, `ds.scc`, `intern.interner`, and `zir.*`, computing `ModuleSummary` over the RVSDG call graph
+//! and dispatching all 5 structural matchers.
+//!
+//! ## Invariants
+//! - A function is marked `pure_nonrec` iff it resides in a non-recursive SCC, its body is locally pure and
+//!   total under active `#elseHandle` guards, and every direct callee is also `pure_nonrec`.
+//! - Matches are emitted in ascending `FuncId` order after passing type and side-node safety checks.
+
+import ds.graph.{
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.id.{NodeId, fill_bools, fill_ints, node_id, set_bool, set_int};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{StringInterner, SymId, interner_get};
+
+import opt.converge.analyze_indexed.{match_bounded_ancestor_indexed};
+
+import opt.converge.analyze_loop.{match_bounded_ancestor_loop, match_loop_until_fixpoint};
+
+import opt.converge.analyze_loop_break.{match_loop_break_fixpoint};
+
+import opt.converge.analyze_parent.{verify_parent_lookup_func};
+
+import opt.converge.analyze_parent_env.{else_handle_guard_mask};
+
+import opt.converge.analyze_safety.{
+  is_already_canonical,
+  region_is_converge_safe_for_kind,
+  verify_match_types,
+};
+
+import opt.converge.analyze_tail.{match_tail_rec_fixpoint};
+
+import opt.converge.analyze_util.{is_pure_total_prim, node_kind_opt, region_nodes};
+
+import opt.converge.types.{FixpointMatch, ModuleSummary};
+
+import opt.laws.op_mask.{default_else_arm, else_arms_arr, region_slice_arr};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.hash.util.{default_func_def, default_value_def};
+
+import zir.ir.{FuncDef, ValueDef, ZirModule};
+
+import zir.ir_ops.{ConstVal, ElseArm};
+
+/// Unwraps an optional `SymId | #none` lookup into its raw integer ID or `-1`.
+local sym_opt_raw(s: SymId | #none) -> int = match s { #none -> -1, sym -> sym.raw };
+
+/// Builds the dense `ValueId -> NodeId` producer table (`-1` for region parameters).
+local build_def_node(module: ZirModule) -> [int] = loop i {
+  initial .out = fill_ints(module.values.len, -1);
+  while i < module.values.len;
+  vd: ValueDef = module.values[i] else #outOfBounds -> default_value_def();
+  out' = match vd.origin { #nodeOutput(nid, _) -> set_int(out, i, nid), #regionParam(_, _) -> out };
+}.out;
+
+/// Classifies one node [nid] for local purity, guard propagation, and direct call edges.
+local scan_summary_node(
+  module: ZirModule,
+  nid: int,
+  n_funcs: int,
+  gmask: int,
+  oob_sym: int,
+  not_found_sym: int,
+  sr: [int],
+  sm: [int],
+  ok: bool,
+  es: [int],
+) -> ([int], [int], bool, [int]) = match node_kind_opt(module, nid) {
+  #none -> (sr, sm, ok, es),
+  #some(#apply(#direct(callee))) -> if callee >= 0 && callee < n_funcs {
+    (sr, sm, ok, es.push(callee))
+  } else { (sr, sm, false, es) },
+  #some(#gamma(branches)) -> {
+    brs = region_slice_arr(module, branches);
+    pushed = loop j {
+      initial .pr = sr;
+      initial .pm = sm;
+      while j < brs.len;
+      pr' = pr.push(get_int(brs, j, -1));
+      pm' = pm.push(gmask);
+    };
+    (pushed.pr, pushed.pm, ok, es)
+  },
+  #some(#elseHandle(body, arms_span, default_arm)) -> {
+    added = else_handle_guard_mask(module, arms_span, default_arm, oob_sym, not_found_sym);
+    sr1 = sr.push(body);
+    sm1 = sm.push(bitOr(gmask, added));
+    arms = else_arms_arr(module, arms_span);
+    pushed = loop j {
+      initial .pr = sr1;
+      initial .pm = sm1;
+      while j < arms.len;
+      arm: ElseArm = arms[j] else #outOfBounds -> default_else_arm();
+      pr' = pr.push(arm.handler);
+      pm' = pm.push(gmask);
+    };
+    match default_arm {
+      #some(dr) -> (pushed.pr.push(dr), pushed.pm.push(gmask), ok, es),
+      #none -> (pushed.pr, pushed.pm, ok, es),
+    }
+  },
+  #some(#returnNode) -> (sr, sm, ok, es),
+  #some(#loadParam(_)) -> (sr, sm, ok, es),
+  #some(#constVal(cid)) -> {
+    cv: ConstVal = module.consts[cid] else #outOfBounds -> #unit;
+    allowed = match cv { #int(_) -> true, #bool(_) -> true, #unit -> true, #str(_) -> true, _ -> false };
+    (sr, sm, ok && allowed, es)
+  },
+  #some(#prim(op)) -> (sr, sm, ok && is_pure_total_prim(op, gmask), es),
+  _ -> (sr, sm, false, es),
+};
+
+/// Scans the function whose body is [fbody] to check local purity and collect direct call-graph edges.
+local scan_func_purity_and_calls(
+  module: ZirModule,
+  fbody: int,
+  n_funcs: int,
+  oob_sym: int,
+  not_found_sym: int,
+) -> (bool, [int]) {
+  res = loop {
+    initial stk_r: [int] = [fbody];
+    initial stk_m: [int] = [0];
+    initial .lok = true;
+    initial .edges: [int] = [];
+    while stk_r.len > 0;
+    top = stk_r.len - 1;
+    rid = get_int(stk_r, top, -1);
+    gmask = get_int(stk_m, top, 0);
+    ns = region_nodes(module, rid);
+    step = loop i {
+      initial .sr = stk_r.slice(0, top);
+      initial .sm = stk_m.slice(0, top);
+      initial .ok = lok;
+      initial .es = edges;
+      while i < ns.len;
+      (nsr, nsm, nok, nes) = scan_summary_node(
+        module,
+        get_int(ns, i, -1),
+        n_funcs,
+        gmask,
+        oob_sym,
+        not_found_sym,
+        sr,
+        sm,
+        ok,
+        es,
+      );
+      sr' = nsr;
+      sm' = nsm;
+      ok' = nok;
+      es' = nes;
+    };
+    stk_r' = step.sr;
+    stk_m' = step.sm;
+    lok' = step.ok;
+    edges' = step.es;
+  };
+  (res.lok, res.edges)
+}
+
+/// Computes `pure_nonrec[u]` across all `n` functions via live `ds.scc.tarjan_scc` (reverse topo order).
+local compute_pure_nonrec_scc(n: int, local_ok: [bool], adj: [[int]]) -> [bool] {
+  gb = loop fid {
+    initial .b = digraph_builder_with_nodes(n);
+    while fid < n;
+    es: [int] = adj[fid] else #outOfBounds -> [];
+    b' = loop j {
+      initial .cur = b;
+      while j < es.len;
+      cur' = digraph_builder_add_edge(cur, node_id(fid), node_id(get_int(es, j, 0)));
+    }.cur;
+  }.b;
+  graph = digraph_builder_build(gb);
+  sccs = tarjan_scc(graph);
+  loop ci {
+    initial .pr = fill_bools(n, false);
+    while ci < sccs.components.len;
+    comp: [NodeId] = sccs.components[ci] else #outOfBounds -> [];
+    if comp.len == 1 {
+      u_node = comp[0] else #outOfBounds -> node_id(0);
+      u = u_node.raw;
+      succs = digraph_successors(graph, u_node);
+      chk = loop si {
+        initial .has_self = false;
+        initial .all_pure = true;
+        while si < succs.len && !has_self && all_pure;
+        c = (succs[si] else #outOfBounds -> node_id(-1)).raw;
+        if c == u {
+          has_self' = true;
+        } else if !get_bool(pr, c, false) {
+          all_pure' = false;
+        };
+      };
+      if !chk.has_self && chk.all_pure && get_bool(local_ok, u, false) {
+        pr' = set_bool(pr, u, true);
+      };
+    };
+  }.pr
+}
+
+/// Builds the module-wide `O(V + E)` `ModuleSummary` for [module].
+///
+/// Mirrors `ModuleSummary::build` in `crates/zed-opt/src/converge/analyze.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// Populated `ModuleSummary`.
+build_module_summary(module: ZirModule, interner: StringInterner) -> ModuleSummary {
+  oob_sym = sym_opt_raw(interner_get(interner, "outOfBounds"));
+  not_found_sym = sym_opt_raw(interner_get(interner, "notFound"));
+  def_node = build_def_node(module);
+  n = module.funcs.len;
+  scanned = loop fid {
+    initial .lok = fill_bools(n, true);
+    initial .adj: [[int]] = [];
+    while fid < n;
+    fdef: FuncDef = module.funcs[fid] else #outOfBounds -> default_func_def();
+    (ok_f, edges) = scan_func_purity_and_calls(module, fdef.body, n, oob_sym, not_found_sym);
+    lok' = set_bool(lok, fid, ok_f);
+    adj' = adj.push(edges);
+  };
+  pure_nonrec = compute_pure_nonrec_scc(n, scanned.lok, scanned.adj);
+  parents = loop fid {
+    initial .ps = fill_ints(n, -1);
+    initial .ns = fill_ints(n, -1);
+    while fid < n;
+    if get_bool(pure_nonrec, fid, false) {
+      (ok_p, par_idx, node_idx) = verify_parent_lookup_func(module, def_node, fid, oob_sym, not_found_sym);
+      if ok_p {
+        ps' = set_int(ps, fid, par_idx);
+        ns' = set_int(ns, fid, node_idx);
+      };
+    };
+  };
+  ModuleSummary(
+    def_node:,
+    pure_nonrec:,
+    parent_par_slot: parents.ps,
+    parent_node_slot: parents.ns,
+    oob_sym:,
+    not_found_sym:,
+  )
+}
+
+/// Finds all verified convergence candidates in [module] in a single `O(V + E)` pass.
+///
+/// Mirrors `find_convergence_matches` in `crates/zed-opt/src/converge/analyze.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// Ordered list of verified `FixpointMatch` records.
+find_convergence_matches(module: ZirModule, interner: StringInterner) -> [FixpointMatch] {
+  summary = build_module_summary(module, interner);
+  loop fid {
+    initial .matches: [FixpointMatch] = [];
+    while fid < module.funcs.len;
+    fdef: FuncDef = module.funcs[fid] else #outOfBounds -> default_func_def();
+    if !is_already_canonical(module, summary, fdef.body) {
+      m1 = match_tail_rec_fixpoint(module, summary, fid, fdef.body);
+      m2 = if m1.found then m1 else match_loop_until_fixpoint(module, summary, fid, fdef.body);
+      m3 = if m2.found then m2 else match_loop_break_fixpoint(module, summary, fid, fdef.body);
+      m4 = if m3.found then m3 else match_bounded_ancestor_loop(module, summary, fid, fdef.body);
+      m = if m4.found then m4 else match_bounded_ancestor_indexed(module, summary, fid, fdef.body);
+      if m.found
+        && verify_match_types(module, fdef.body, m)
+        && region_is_converge_safe_for_kind(module, summary, fdef.body, m) {
+        matches' = matches.push(m);
+      };
+    };
+  }.matches
+}

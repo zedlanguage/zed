@@ -1,0 +1,210 @@
+//! Pure-Zed differential probes exercising `quant_simd`, `par_fork`, `obj_emit`, `lld_link`, and `rt_*`.
+//!
+//! Reaches all 13 `quant_simd`, 5 `par_fork`, `obj_emit*`, `lld_link`, and `rt_*` modules.
+
+import codegen.lld_link.{build_link_args, link_config_new, plan_link_executable};
+
+import codegen.obj_emit.{
+  ElfSectionDesc,
+  aot_config_default,
+  check_standalone_elf_summary,
+  compiler_symbol_denylist,
+  emit_module_object_plan,
+};
+
+import codegen.obj_emit_main.{encode_grant_table};
+
+import codegen.par_fork.{
+  declare_par_fork_thunks,
+  define_par_fork_thunks,
+  validate_module_par_fork_policy,
+  validate_speculative_select_for_target,
+};
+
+import codegen.quant_simd.emit_qs.{compile_quant_kernel_jit, inspect_quant_kernel_codegen};
+
+import codegen.quant_simd.exec.{
+  exec_fixed_i16,
+  exec_i1_xnor_dot,
+  exec_i8_dot_su,
+  exec_lut_matvec,
+  exec_t1_58_dot,
+};
+
+import codegen.quant_simd.plan.{quant_kernel_plan_new};
+
+import codegen.quant_simd.reference.{eval_lut_matvec_ref, round_shift_ties_to_even_i32};
+
+import codegen.quant_simd.reference_pack.{
+  build_lut_matvec_tables,
+  pack_i1_bits,
+  pack_lut_matvec_weights,
+  pack_t1_58_base3,
+};
+
+import codegen.quant_simd.types.{fixed_q1_15};
+
+import codegen.rt_archive.{
+  ArchiveSourceFile,
+  RuntimeArchive,
+  archive_output_path,
+  compute_archive_key_from_inputs,
+};
+
+import codegen.rt_arith.{decode_rat_blob, encode_rat_blob, rt_i64_div_euclid, rt_prim_binary};
+
+import codegen.rt_atoms.{decode_atom_payload, encode_atom_payload, rt_translate_port_word};
+
+import codegen.rt_atoms_hole.{rt_write_hole_slot};
+
+import codegen.rt_cast_str.{rt_cast_to_int, rt_cast_to_str, rt_str_lower, rt_str_trim};
+
+import codegen.rt_cli.{AotCliSpec, aot_cli_spec_to_le_bytes, decode_grant_table, scalar_port_caps};
+
+import codegen.rt_cmp.{format_word_canonical, word_surface_eq};
+
+import codegen.s2_core.abi.{atom_table_default};
+
+import codegen.s2_core.clif.{clif_module_new, sim_alloc, sim_dec_rc, sim_heap_new};
+
+import codegen.s2_core.port_caps.{port_caps_allow_env, port_caps_allow_read, port_caps_deny_all};
+
+import codegen.s2_core.target.{target_profile};
+
+import num.int.{int_from_zed};
+
+import num.rat.{rat_new};
+
+import rt.word.{word_atom, word_int, word_unit};
+
+import zir.builder.{builder_finish, builder_new};
+
+import zir.par_fork.{ParForkPlan, work_quantum_constant};
+
+/// Probes `quant_simd` packing, T-MAC matvec, `Fixed(1, 15)` ties-to-even, and TargetBlocker guards.
+probe_quant_simd_all() -> int {
+  i1_dot = match pack_i1_bits([1, -1, 1, 1, -1, -1, 1, 1]) {
+    #err(_) -> -99,
+    #ok(pa) -> match pack_i1_bits([1, 1, 1, -1, -1, 1, 1, 1]) {
+      #err(_) -> -99,
+      #ok(pb) -> match quant_kernel_plan_new("k_i1", #x8664Avx2, #binaryI1XnorDot, true, true) {
+        #err(_) -> -99,
+        #ok(plan) -> match compile_quant_kernel_jit(plan, #speed) {
+          #err(_) -> -99,
+          #ok(k) -> match exec_i1_xnor_dot(k, pa, pb, 8) { #ok(v) -> v, #err(_) -> -99 },
+        },
+      },
+    },
+  };
+  b3_dot = match pack_t1_58_base3([1, -1, 0, 1, -1, 1]) {
+    #err(_) -> -99,
+    #ok(pw) -> {
+      op_b3 = #ternaryT158LutDot(#base3FivePerByte);
+      match quant_kernel_plan_new("k_b3", #x8664Avx2, op_b3, false, true) {
+        #err(_) -> -99,
+        #ok(plan) -> match compile_quant_kernel_jit(plan, #speed) {
+          #err(_) -> -99,
+          #ok(k) -> match exec_t1_58_dot(k, pw, [10, 20, 30, 40, 50, 60]) { #ok(v) -> v, #err(_) -> -99 },
+        },
+      }
+    },
+  };
+  mv_ok = match pack_lut_matvec_weights(#i4, 2, 2, [2, -1, 3, 4]) {
+    #err(_) -> 0,
+    #ok(pw) -> {
+      acts = [5, 6];
+      luts = build_lut_matvec_tables(#i4, acts);
+      ref_out: [int] = match eval_lut_matvec_ref(#i4, 2, 2, pw, acts, [0, 0]) { #ok(r) -> r, #err(_) -> [] };
+      match quant_kernel_plan_new("k_mv", #x8664Avx2, #quantLutMatvec(#i4), true, true) {
+        #err(_) -> 0,
+        #ok(plan) -> match compile_quant_kernel_jit(plan, #speed) {
+          #err(_) -> 0,
+          #ok(k) -> match exec_lut_matvec(k, 2, 2, pw, luts, [0, 0]) {
+            #ok(res) -> if (res[0] else #outOfBounds -> -1) == (ref_out[0] else #outOfBounds -> -2)
+              && (res[1] else #outOfBounds -> -1) == (ref_out[1] else #outOfBounds -> -2) then 1 else 0,
+            #err(_) -> 0,
+          },
+        },
+      }
+    },
+  };
+  blk_ok = match quant_kernel_plan_new("k_mcu", #mcuCortexM, #binaryI1XnorDot, false, true) {
+    #err(#targetBlocker(_, _, _)) -> 1,
+    _ -> 0,
+  };
+  tte = round_shift_ties_to_even_i32(6, 2);
+  i1_dot + b3_dot + mv_ok + blk_ok + tte
+}
+
+/// Probes `par_fork` policy, `obj_emit`/`lld_link`/`rt_archive`, and `rt_*` word/hole/cast/cli shims.
+probe_par_fork_obj_and_rt() -> int {
+  wq = work_quantum_constant(40, 50, 0);
+  p_ok = validate_speculative_select_for_target(
+    target_profile(#x8664Avx2),
+    ParForkPlan(
+      node: 0,
+      branch_quanta: [wq, wq, wq],
+      guard: #none,
+      spec_mem_headroom_pct: 20,
+      cryptosafe: false,
+    ),
+    3,
+    2,
+    false,
+  );
+  pf_score = if !p_ok.downgrade_to_sequential then 1 else 0;
+  h0 = sim_heap_new();
+  at = atom_table_default();
+  (h1, cell) = sim_alloc(h0, #tuple([word_unit(), word_int(42)]));
+  (h2, r_fill) = rt_write_hole_slot(h1, at, cell, word_int(0), word_int(99));
+  (h3, r_self) = rt_write_hole_slot(h2, at, cell, word_int(0), cell);
+  wu = word_unit();
+  wtm = word_atom(at.type_mismatch);
+  hole_ok = if r_fill.tag == wu.tag
+    && r_fill.payload == wu.payload
+    && r_self.tag == wtm.tag
+    && r_self.payload == wtm.payload then 1 else 0;
+  h4 = sim_dec_rc(h3, cell);
+  (h5, s_w) = sim_alloc(h4, #rope("  AbC  "));
+  (h6, s_tr) = rt_str_trim(h5, at, s_w);
+  (h7, s_lo) = rt_str_lower(h6, at, s_tr);
+  canon = format_word_canonical(h7, s_lo);
+  str_ok = if canon == "str:\"abc\"" then 1 else 0;
+  h8 = sim_dec_rc(sim_dec_rc(sim_dec_rc(h7, s_lo), s_tr), s_w);
+  leak_ok = if h8.live_count == 0 then 1 else 0;
+  caps0 = scalar_port_caps(3);
+  caps1 = match port_caps_allow_read(caps0, "data") { #ok(c) -> c, #err(_) -> caps0 };
+  caps2 = match port_caps_allow_env(caps1, "LANG") { #ok(c) -> c, #err(_) -> caps1 };
+  grant_ok = match encode_grant_table(caps2) {
+    #ok(bs) -> match decode_grant_table(caps0, bs) { #some(_) -> 1, #none -> 0 },
+    #err(_) -> 0,
+  };
+  elf_ok = match check_standalone_elf_summary(
+    [ElfSectionDesc(name: ".text", kind: "text", size: 4096)],
+    ["main", "zed_aot_run_scalar"],
+    65536,
+    compiler_symbol_denylist(),
+    #some(1048576),
+  ) {
+    #ok(_) -> 1,
+    #err(_) -> 0,
+  };
+  link_args = build_link_args(link_config_new("out_bin"), "a.o", "libzed_aot_rt.a");
+  sf = ArchiveSourceFile(rel_path: "a.rs", bytes: [1]);
+  key = compute_archive_key_from_inputs(".", [114], [sf], [], []);
+  _ = archive_output_path("cache", key);
+  spec = AotCliSpec(
+    entry_arity: 1,
+    param0_owned: 0,
+    args_sym: 1,
+    env_sym: 2,
+    stderr_sym: 3,
+    stdin_sym: 4,
+    stdout_sym: 5,
+    reserved: 0,
+  );
+  _ = aot_cli_spec_to_le_bytes(spec);
+  _ = rt_i64_div_euclid(-7, 3);
+  _ = define_par_fork_thunks(clif_module_new("pf"), declare_par_fork_thunks(builder_finish(builder_new())));
+  pf_score + hole_ok + str_ok + leak_ok + grant_ok + elf_ok + (if link_args.len > 0 then 1 else 0)
+}

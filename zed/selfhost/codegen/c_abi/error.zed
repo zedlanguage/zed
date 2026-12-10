@@ -1,0 +1,77 @@
+//! Fail-closed layout and ABI error definitions for `c_abi`.
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi/error.rs
+
+import codegen.c_abi.prim.{CPrim, c_prim_name};
+
+import codegen.c_abi.target.{CAbiTarget, c_abi_target_name};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+/// Fail-closed layout or ABI error returned by the C ABI solver.
+type CLayoutError = #unknownTypeId(int)
+  | #cycleDetected(int, Utf8String)
+  | #opaqueByValue(Utf8String)
+  | #voidValue(Utf8String)
+  | #unsupportedPrimitive(CAbiTarget, CPrim)
+  | #invalidAlignment(Utf8String, int)
+  | #invalidPack(Utf8String, int)
+  | #sizeOverflow(Utf8String)
+  | #offsetOverflow(Utf8String)
+  | #explicitOffsetOverlap(Utf8String, int, int)
+  | #explicitOffsetMisaligned(Utf8String, int, int)
+  | #invalidBitField(Utf8String, Utf8String)
+  | #zeroLengthArray(Utf8String)
+  | #emptyUnion(Utf8String)
+  | #invalidEnumRepr(Utf8String, CPrim)
+  | #enumValueOutOfRange(Utf8String, Utf8String, int)
+  | #duplicateMember(Utf8String, Utf8String)
+  | #duplicateDiscriminant(Utf8String, int);
+
+/// Renders a [CLayoutError] into its canonical human-readable diagnostic string.
+c_layout_error_show(err: CLayoutError) -> Utf8String = match err {
+  #unknownTypeId(id) -> "unknown C type id `ct" ++ fmt_int(id) ++ "`",
+  #cycleDetected(id, name) -> "cyclic C value type `" ++ name ++ "` (ct" ++ fmt_int(id) ++ ")",
+  #opaqueByValue(name) -> "opaque foreign struct `" ++ name ++ "` cannot be laid out by value",
+  #voidValue(ctx) -> "`void` has no value representation in `" ++ ctx ++ "`",
+  #unsupportedPrimitive(t, p) -> "primitive `"
+    ++ c_prim_name(p)
+    ++ "` is not supported on target `"
+    ++ c_abi_target_name(t)
+    ++ "`",
+  #invalidAlignment(ctx, a) -> "invalid alignment `" ++ fmt_int(a) ++ "` in `" ++ ctx ++ "`",
+  #invalidPack(ctx, p) -> "invalid pack value `" ++ fmt_int(p) ++ "` in `" ++ ctx ++ "`",
+  #sizeOverflow(ctx) -> "C layout byte size overflow in `" ++ ctx ++ "`",
+  #offsetOverflow(f) -> "C layout offset overflow at field `" ++ f ++ "`",
+  #explicitOffsetOverlap(f, req, min_o) -> "field `"
+    ++ f
+    ++ "` explicit offset `"
+    ++ fmt_int(req)
+    ++ "` overlaps `"
+    ++ fmt_int(min_o)
+    ++ "`",
+  #explicitOffsetMisaligned(f, off, req_a) -> "field `"
+    ++ f
+    ++ "` explicit offset `"
+    ++ fmt_int(off)
+    ++ "` misaligned for `"
+    ++ fmt_int(req_a)
+    ++ "`",
+  #invalidBitField(f, reason) -> "invalid bit-field `" ++ f ++ "`: " ++ reason,
+  #zeroLengthArray(ctx) -> "zero-length C array is not permitted in `" ++ ctx ++ "`",
+  #emptyUnion(name) -> "C union `" ++ name ++ "` must declare at least one member",
+  #invalidEnumRepr(name, p) -> "enum `" ++ name ++ "` invalid integer repr `" ++ c_prim_name(p) ++ "`",
+  #enumValueOutOfRange(en, v, val) -> "discriminant `"
+    ++ v
+    ++ " = "
+    ++ fmt_int(val)
+    ++ "` out of range for `"
+    ++ en
+    ++ "`",
+  #duplicateMember(owner, m) -> "duplicate member `" ++ m ++ "` in `" ++ owner ++ "`",
+  #duplicateDiscriminant(owner, tag) -> "duplicate discriminant tag `"
+    ++ fmt_int(tag)
+    ++ "` in `"
+    ++ owner
+    ++ "`",
+};

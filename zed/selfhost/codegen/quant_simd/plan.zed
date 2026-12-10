@@ -1,0 +1,129 @@
+//! Content-addressed, target-validated `QuantKernelPlan` and read-only inspection summary.
+//!
+//! Mirrors: crates/zed-codegen/src/quant_simd/plan.rs
+
+import codegen.quant_simd.types.{
+  QuantKernelOp,
+  QuantLowerError,
+  fixed_bin_op_tag,
+  fixed_format_validate,
+  fixed_overflow_tag,
+  int8_dot_mode_tag,
+  lut_format_tag,
+  quant_kernel_plan_domain,
+  quant_op_requires_hw_vnni_sdot,
+  quant_op_requires_pshufb_tbl,
+  ternary_pack_tag,
+};
+
+import codegen.s2_core.bits.{is_ascii_ident_char, is_ascii_ident_start};
+
+import codegen.s2_core.target.{TargetKind, target_kind_tag, target_profile};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+/// Content-addressed, target-validated native Cranelift quantized SIMD lowering plan.
+struct QuantKernelPlan {
+  symbol: Utf8String,
+  target: TargetKind,
+  op: QuantKernelOp,
+  is_cryptosafe: bool,
+  is_affine_layout: bool,
+  plan_digest: Digest,
+}
+
+/// Compiler-side read-only CLIF + native `vcode` inspection report for a [QuantKernelPlan].
+struct QuantCodegenInspection {
+  symbol: Utf8String,
+  clif: Utf8String,
+  vcode: Utf8String,
+  code_bytes: int,
+  uses_simd_types: bool,
+  uses_swizzle_lut: bool,
+  uses_popcnt: bool,
+  has_fpu_op: bool,
+  has_hw_div_op: bool,
+  has_vnni_or_sdot_vcode: bool,
+}
+
+/// Validates C-ABI kernel symbol identifier syntax (`[A-Za-z_][A-Za-z0-9_]*`).
+local check_symbol(sym: Utf8String) -> #ok | #err(QuantLowerError) {
+  if sym.byte_len == 0 { #err(#invalidSymbol("symbol must not be empty")) } else if !is_ascii_ident_start(
+    sym.byte_at(0) else #outOfBounds -> 0,
+  ) { #err(#invalidSymbol("symbol must start with ASCII letter or underscore")) } else {
+    ok = loop i {
+      initial .good = true;
+      while i < sym.byte_len && good;
+      if !is_ascii_ident_char(sym.byte_at(i) else #outOfBounds -> 0) {
+        good' = false;
+      };
+    }.good;
+    if ok then #ok else #err(#invalidSymbol("symbol must contain only ASCII alphanumeric or underscore"))
+  }
+}
+
+/// Feeds [op] into [h] matching `quant_simd/plan.rs::hash_quant_op` byte-for-byte.
+local hash_quant_op(h: Hasher, op: QuantKernelOp) -> Hasher {
+  match op {
+    #binaryI1XnorDot -> h.write_u8(1),
+    #ternaryT158LutDot(pack) -> h.write_bytes([2, ternary_pack_tag(pack)]),
+    #quantLutDot(fmt) -> h.write_bytes([3, lut_format_tag(fmt)]),
+    #quantLutMatvec(fmt) -> h.write_bytes([4, lut_format_tag(fmt)]),
+    #int8WideDot(mode, req) -> h.write_bytes([5, int8_dot_mode_tag(mode), if req then 1 else 0]),
+    #fixedSimdBinOp(fmt, bin, ovf) -> h.write_bytes(
+      [6, fmt.int_bits, fmt.frac_bits, fixed_bin_op_tag(bin), fixed_overflow_tag(ovf)],
+    ),
+  }
+}
+
+/// Re-validates symbol, affineness guard, `FixedFormat`, and target capabilities fail-closed.
+quant_kernel_plan_validate(plan: QuantKernelPlan) -> #ok | #err(QuantLowerError) {
+  match check_symbol(plan.symbol) {
+    #err(e) -> #err(e),
+    #ok -> if !plan.is_affine_layout { #err(#nonAffineSwizzleBlocked) } else {
+      fmt_chk: #ok | #err(QuantLowerError) = match plan.op {
+        #fixedSimdBinOp(fmt, _, _) -> fixed_format_validate(fmt),
+        _ -> #ok,
+      };
+      match fmt_chk {
+        #err(e) -> #err(e),
+        #ok -> {
+          prof = target_profile(plan.target);
+          if quant_op_requires_pshufb_tbl(plan.op) && !prof.has_pshufb_tbl {
+            #err(#targetBlocker(plan.target, "pshufb_tbl", "target lacks SIMD byte-shuffle LUT instructions"))
+          } else if prof.simd_lane_bits < 128 {
+            #err(#targetBlocker(plan.target, "native_simd_128", "target has simd_lane_bits < 128"))
+          } else if quant_op_requires_hw_vnni_sdot(plan.op) && !prof.has_vnni_sdot {
+            #err(
+              #targetBlocker(
+                plan.target,
+                "vnni_sdot",
+                "target lacks native VNNI/SDOT hardware dot-product instructions",
+              ),
+            )
+          } else { #ok }
+        },
+      }
+    },
+  }
+}
+
+/// Constructs and validates a [QuantKernelPlan] with bit-exact BLAKE3 `plan_digest`.
+quant_kernel_plan_new(
+  symbol: Utf8String,
+  target: TargetKind,
+  op: QuantKernelOp,
+  is_cryptosafe: bool,
+  is_affine_layout: bool,
+) -> #ok(QuantKernelPlan) | #err(QuantLowerError) {
+  h0 = hasher_with_domain(quant_kernel_plan_domain())
+    .write_str(symbol)
+    .write_bytes(
+      [target_kind_tag(target), if is_cryptosafe then 1 else 0, if is_affine_layout then 1 else 0],
+    );
+  dig = hash_quant_op(h0, op).finish;
+  plan = QuantKernelPlan(symbol:, target:, op:, is_cryptosafe:, is_affine_layout:, plan_digest: dig);
+  match quant_kernel_plan_validate(plan) { #err(e) -> #err(e), #ok -> #ok(plan) }
+}

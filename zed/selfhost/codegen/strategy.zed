@@ -1,0 +1,133 @@
+//! Unified public facade for the MLIR/Cranelift lowering catalog, target manifest, and plan validator.
+//!
+//! Mirrors: crates/zed-codegen/src/strategy.rs
+
+import codegen.strategy.catalog.{
+  LoweringPassId,
+  all_zir_constructs,
+  cranelift_default_pipeline,
+  mlir_default_pipeline,
+};
+
+import codegen.strategy.catalog_data.{catalog_digest, construct_lowering, pass_descriptor};
+
+import codegen.strategy.profiles.{
+  manifest_digest,
+  supports_fpu,
+  supports_par_fork,
+  supports_speculative_select,
+  target_profile,
+};
+
+import codegen.strategy.pure_zed.{
+  ValidatedPureZedPlan,
+  all_pure_zed_passes,
+  pure_zed_cryptosafe_pipeline,
+  pure_zed_default_pipeline,
+  pure_zed_pass_descriptor,
+  validate_pure_zed_custom_plan,
+  validate_pure_zed_plan,
+};
+
+import codegen.strategy.spec_policy.{SpeculativeRejectReason, SpeculativeSelectCandidate};
+
+import codegen.strategy.targets.{
+  LowerSupport,
+  NumericCarrier,
+  TargetKind,
+  TargetProfile,
+  all_targets,
+  evaluate_speculative_select,
+  validate_speculation_policy,
+};
+
+import codegen.strategy.validate.{
+  StrategyValidationError,
+  ValidatedLoweringPlan,
+  validate_carrier_on_target,
+  validate_lowering_plan,
+  validate_pass_on_target,
+};
+
+import hash.digest.{Digest};
+
+/// Computes the canonical 32-byte BLAKE3 manifest digest across all 12 targets.
+///
+/// ## Returns
+/// 32-byte BLAKE3 [Digest].
+strategy_manifest_digest() -> Digest = manifest_digest();
+
+/// Computes the canonical 32-byte BLAKE3 catalog digest across all 12 ZIR constructs.
+///
+/// ## Returns
+/// 32-byte BLAKE3 [Digest].
+strategy_catalog_digest() -> Digest = catalog_digest();
+
+/// Validates a lowering plan against [target] and [is_cryptosafe].
+///
+/// ## Params
+/// - [target]: Target architecture kind.
+/// - [passes]: Ordered pass sequence.
+/// - [is_cryptosafe]: Whether `@cryptosafe` rules apply.
+///
+/// ## Returns
+/// `#ok(ValidatedLoweringPlan)` or `#err(StrategyValidationError)`.
+strategy_validate_lowering(target: TargetKind, passes: [LoweringPassId], is_cryptosafe: bool) -> #ok(
+  ValidatedLoweringPlan,
+)
+  | #err(StrategyValidationError) = validate_lowering_plan(target_profile(target), passes, is_cryptosafe);
+
+/// Validates the canonical pure-Zed pipeline for [target] and [is_cryptosafe].
+///
+/// ## Params
+/// - [target]: Target architecture kind.
+/// - [is_cryptosafe]: Whether `@cryptosafe` rules apply.
+///
+/// ## Returns
+/// `#ok(ValidatedPureZedPlan)` or `#err(StrategyValidationError)`.
+strategy_validate_pure_zed(target: TargetKind, is_cryptosafe: bool) -> #ok(ValidatedPureZedPlan)
+  | #err(StrategyValidationError) = validate_pure_zed_plan(target, is_cryptosafe);
+
+/// Checks carrier admissibility on [target] in `O(1)`.
+///
+/// ## Params
+/// - [target]: Target architecture kind.
+/// - [carrier]: Numeric carrier.
+///
+/// ## Returns
+/// `#ok(LowerSupport)` or `#err(StrategyValidationError)`.
+strategy_validate_carrier(target: TargetKind, carrier: NumericCarrier) -> #ok(LowerSupport)
+  | #err(StrategyValidationError) = validate_carrier_on_target(target_profile(target), carrier);
+
+/// Evaluates `SpeculativeSelect` admissibility on [target] for [cand].
+///
+/// ## Params
+/// - [target]: Target architecture kind.
+/// - [cand]: Candidate site metadata.
+///
+/// ## Returns
+/// `#ok` or `#err(SpeculativeRejectReason)`.
+strategy_eval_speculation(target: TargetKind, cand: SpeculativeSelectCandidate) -> #ok
+  | #err(SpeculativeRejectReason) = evaluate_speculative_select(target_profile(target), cand);
+
+/// Summarizes the static strategy registry counts `(targets, constructs, pure_zed_passes)`.
+///
+/// ## Returns
+/// Triple `(12, 12, 8)` after exercising default pipelines and policy checks.
+strategy_registry_summary() -> (int, int, int) {
+  p = target_profile(#x86_64Avx2);
+  _ok_spec = validate_speculation_policy(p);
+  _d = pass_descriptor(#clifPreopt);
+  _e = construct_lowering(#fam);
+  _pd = pure_zed_pass_descriptor(#rvsdgLegalize);
+  _fpu = supports_fpu(#x86_64Avx2);
+  _pf = supports_par_fork(#x86_64Avx2, 30);
+  _sp = supports_speculative_select(#x86_64Avx2, 30, 30);
+  _cdef = cranelift_default_pipeline();
+  _mdef = mlir_default_pipeline();
+  _pzdef = pure_zed_default_pipeline();
+  _pzct = pure_zed_cryptosafe_pipeline();
+  _vp = validate_pass_on_target(p, #none, 0, #clifPreopt, false);
+  _vc = validate_pure_zed_custom_plan(p, _pzdef, false);
+  (all_targets().len, all_zir_constructs().len, all_pure_zed_passes().len)
+}

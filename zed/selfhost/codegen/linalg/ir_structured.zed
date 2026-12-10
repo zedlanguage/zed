@@ -1,0 +1,76 @@
+//! Cranelift SSA IR builders for structured matrix fast paths (`Diagonal`, `UpperTriangular`, etc.).
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/ir_structured.rs
+
+import codegen.linalg.desc_la.{DenseMatDesc, StructuredKind, VecDesc};
+
+import codegen.linalg.swizzle_ir.{
+  emit_affine_2d_offset,
+  emit_typed_load,
+  emit_typed_mul,
+  emit_typed_mul_add,
+  emit_typed_store,
+  emit_typed_zero,
+  init_i64_sig,
+};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_val};
+
+/// Formats [kind] for CLIF fast-path annotations.
+local structured_tag(kind: StructuredKind) -> Utf8String = match kind {
+  #diagonal -> "diagonal",
+  #upperTriangular -> "upper_triangular",
+  #lowerTriangular -> "lower_triangular",
+  #symmetric -> "symmetric",
+};
+
+/// Emits `(a_ptr, b_ptr, c_ptr) -> 0` CLIF SSA IR for structured matrix multiplication.
+build_structured_matmul_ir(
+  symbol: Utf8String,
+  kind: StructuredKind,
+  a: DenseMatDesc,
+  b_d: DenseMatDesc,
+  c: DenseMatDesc,
+) -> ClifFunc {
+  f0 = clif_emit(init_i64_sig(symbol, 3), "block0(v0: i64, v1: i64, v2: i64):");
+  f1 = clif_emit(f0, "  ; structured_matmul=" ++ structured_tag(kind) ++ " m=" ++ int_str(a.rows));
+  (f2, a_off) = emit_affine_2d_offset(f1, "v0", "v1", a.row_stride, a.col_stride);
+  (f3, b_off) = emit_affine_2d_offset(f2, "v1", "v2", b_d.row_stride, b_d.col_stride);
+  (f4, av) = emit_typed_load(f3, a.elem, "v0", a_off);
+  (f5, bv) = emit_typed_load(f4, a.elem, "v1", b_off);
+  (f6, val) = if kind == #diagonal { emit_typed_mul(f5, a.elem, av, bv) } else {
+    (fa, z) = emit_typed_zero(f5, a.elem);
+    emit_typed_mul_add(fa, a.elem, z, av, bv)
+  };
+  (f7, c_off) = emit_affine_2d_offset(f6, "v0", "v2", c.row_stride, c.col_stride);
+  f8 = emit_typed_store(f7, a.elem, "v2", c_off, val);
+  (f9, ret0) = clif_fresh_val(f8);
+  f10 = clif_emit(f9, "  " ++ ret0 ++ " = iconst.i64 0");
+  clif_emit(f10, "  return " ++ ret0)
+}
+
+/// Emits `(a_ptr, x_ptr, y_ptr) -> 0` CLIF SSA IR for structured matrix-vector product.
+build_structured_matvec_ir(
+  symbol: Utf8String,
+  kind: StructuredKind,
+  a: DenseMatDesc,
+  x: VecDesc,
+  y: VecDesc,
+) -> ClifFunc {
+  f0 = clif_emit(init_i64_sig(symbol, 3), "block0(v0: i64, v1: i64, v2: i64):");
+  f1 = clif_emit(f0, "  ; structured_matvec=" ++ structured_tag(kind) ++ " m=" ++ int_str(a.rows));
+  (f2, a_off) = emit_affine_2d_offset(f1, "v0", "v1", a.row_stride, a.col_stride);
+  (f3, av) = emit_typed_load(f2, a.elem, "v0", a_off);
+  (f4, xv) = emit_typed_load(f3, a.elem, "v1", "v1");
+  (f5, val) = if kind == #diagonal { emit_typed_mul(f4, a.elem, av, xv) } else {
+    (fa, z) = emit_typed_zero(f4, a.elem);
+    emit_typed_mul_add(fa, a.elem, z, av, xv)
+  };
+  f6 = emit_typed_store(f5, a.elem, "v2", "v0", val);
+  (f7, ret0) = clif_fresh_val(f6);
+  f8 = clif_emit(f7, "  ; x_stride=" ++ int_str(x.stride) ++ " y_stride=" ++ int_str(y.stride));
+  f9 = clif_emit(f8, "  " ++ ret0 ++ " = iconst.i64 0");
+  clif_emit(f9, "  return " ++ ret0)
+}

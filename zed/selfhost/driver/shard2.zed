@@ -1,0 +1,164 @@
+//! Shard 2 pure-Zed umbrella entry unifying all 63 mirrored `zed/selfhost/driver/` Shard 2 modules.
+//!
+//! Pure compiler package (`PortCaps = []`) covering `live_patch.*`, `middle_end`, `oracle*`, `pin_*`,
+//! `pipeline`, `port_replay*`, `prelude*`, `proof_discharge*`, `remarks`, `replay_host`, `rpc_split*`,
+//! `rt_compile_jit*`, `skills`, `test_runner`, `unit_link*`, `value_codec*`, and `workspace_*`.
+
+import driver.live_patch.{live_patch_self_check};
+
+import driver.middle_end.{compile_config_default, middle_end_report_new};
+
+import driver.oracle.{oracle_config_default, sanitize_oracle_tag};
+
+import driver.oracle.errs_norm.{normalize_any_canon, normalize_errs_set_canonical};
+
+import driver.oracle.fuel_bridge.{fuel_limits_new};
+
+import driver.oracle.tree_shake_bridge.{build_func_remap_from_reach};
+
+import driver.oracle.wire_norm.{normalize_canonical_typed};
+
+import driver.oracle_cli.{classify_cli_exit};
+
+import driver.oracle_opt.{ensure_proved_grade, r3_opt_oracle_config_default};
+
+import driver.oracle_port.{verify_port_replay_outputs};
+
+import driver.pin_ops.{find_hash_literal_span};
+
+import driver.pin_workflow.{check_blocking_pin_errors};
+
+import driver.pipeline.{build_config_new, check_zero_leaks, run_config_default};
+
+import driver.port_replay.{classify_continue_tier};
+
+import driver.port_replay.exec.{ReplayWaveStamp, mock_host_new, wave_stamp_cmp};
+
+import driver.prelude.{embedded_prelude_exports};
+
+import driver.prelude_scan.{might_reference_embedded_prelude};
+
+import driver.proof_discharge.{proof_discharge_smoke};
+
+import driver.proof_discharge.callsites.{relational_admission_new};
+
+import driver.proof_discharge.linear_ast.{lin_ast_alloc, lin_ast_arena_new};
+
+import driver.proof_discharge.solver.{split_linear_goals};
+
+import driver.remarks.{remark_filter_as_str};
+
+import driver.replay_host.{port_recorder_new};
+
+import driver.rpc_split.{rpc_split_self_check};
+
+import driver.rt_compile_jit.{rt_jit_engine_new};
+
+import driver.rt_compile_jit.invoke.{host_default_target};
+
+import driver.rt_compile_jit.surface.{parse_and_admit_compile_expr};
+
+import driver.s2_core.types.{port_caps_deny_all};
+
+import driver.skills.{active_ring, find_skill_topic};
+
+import driver.test_runner.{format_test_args};
+
+import driver.unit_link.{overload_registry_is_empty};
+
+import driver.unit_link.frontier.{compute_import_frontiers};
+
+import driver.unit_link.interp.{format_zed_str_lit};
+
+import driver.unit_link_map.{demangle_linker_text, linked_span_map_new};
+
+import driver.unit_link_shims.{overload_shim_registry_new};
+
+import driver.unit_link_ufcs.{build_mangle_table};
+
+import driver.value_codec.{format_val_canonical};
+
+import driver.value_codec_typed.{write_bytes_surface};
+
+import driver.workspace_atomic.{virtual_fs_new};
+
+import driver.workspace_diags.{reserved_ident_prefix};
+
+import driver.workspace_ext.{canonicalize_import_segs};
+
+import driver.workspace_fs.{find_ident_offset};
+
+import driver.workspace_loader.{package_config_default};
+
+import kernel.value_types.{val_arena_new, val_i64};
+
+import types.arena_intern.{arena_new};
+
+/// Runs a compact end-to-end smoke check verifying every Shard 2 subsystem links and evaluates cleanly.
+///
+/// ## Returns
+/// `1` when all checks succeed, `0` otherwise.
+driver_shard2_smoke() -> int {
+  lp_ok = live_patch_self_check() == 1;
+  rpc_ok = rpc_split_self_check() == 1;
+  pd_ok = proof_discharge_smoke() == 1;
+  me_ok = compile_config_default().use_prelude && middle_end_report_new(#meRelease, 4).nodes_before == 4;
+  (exit_c, supp) = classify_cli_exit(#cliRetInt(0), true);
+  orc_ok = sanitize_oracle_tag("a/b") == "a_b"
+    && normalize_any_canon("set:{int:1}") == "map:{int:1=>int:1}"
+    && normalize_errs_set_canonical("atom:9(map:{atom:1=>atom:1})", 9) == "atom:9(set:{atom:1})"
+    && normalize_canonical_typed("int:5", #none, arena_new(), 9) == "int:5"
+    && fuel_limits_new().limits.len == 0
+    && build_func_remap_from_reach([true, false]).funcs_removed == 1
+    && exit_c == 0
+    && supp
+    && match ensure_proved_grade(#proved) { #ok -> true, _ -> false }
+    && match verify_port_replay_outputs("int:1", "int:1", "a", "a", "", "") { #ok -> true, _ -> false }
+    && oracle_config_default().strip_aot
+    && r3_opt_oracle_config_default().strict_replay;
+  wf_ok = match find_hash_literal_span("import a @hash(\"ab\");", 0) { #some(_) -> true, #none -> false }
+    && match check_blocking_pin_errors([]) { #ok -> true, _ -> false }
+    && match check_zero_leaks(0) { #ok(0) -> true, _ -> false }
+    && build_config_new("out").strip
+    && run_config_default().use_residual
+    && match classify_continue_tier(1, 1, 2, 2) { #ctExactReuse -> true, _ -> false }
+    && wave_stamp_cmp(
+      ReplayWaveStamp(wave_epoch: 1, arrival_seq: 0),
+      ReplayWaveStamp(wave_epoch: 2, arrival_seq: 0),
+    )
+      == -1
+    && mock_host_new(0, 10, 1).clock_step_ns == 10
+    && port_recorder_new(port_caps_deny_all(), 0).events.len == 0
+    && embedded_prelude_exports().len > 0
+    && might_reference_embedded_prelude("x = abs_diff(1, 2);")
+    && remark_filter_as_str(#rfAll) == "all"
+    && relational_admission_new().admitted_spans.len == 0
+    && lin_ast_arena_new().nodes.len == 0
+    && active_ring() == "R3"
+    && match find_skill_topic("core") { #none -> false, _ -> true }
+    && format_test_args(["1", "2"], 2) == "1, 2"
+    && rt_jit_engine_new(4).max_entries == 4
+    && host_default_target().arch == "x86_64"
+    && match parse_and_admit_compile_expr("compile(f, 1)", true, true, 1024, Set().insert("f")) {
+      #ok(_) -> true,
+      #err(_) -> false,
+    };
+  (va1, vid) = val_i64(val_arena_new(), 7);
+  (la0, g0) = lin_ast_alloc(lin_ast_arena_new(), #leBool(true));
+  (_la, goals) = split_linear_goals(la0, g0);
+  (_mt, _ov) = build_mangle_table(0, []);
+  ul_ok = overload_registry_is_empty(overload_shim_registry_new())
+    && compute_import_frontiers(2, [0, 1], [[], [0]], 2).batches.len == 2
+    && format_zed_str_lit("a\n") == "\"a\\n\""
+    && demangle_linker_text("__zed_u1_pub_foo") == "foo"
+    && linked_span_map_new().segments.len == 0
+    && format_val_canonical(va1, vid) == "int:7"
+    && write_bytes_surface([1, 2]) == "Bytes(1, 2)"
+    && virtual_fs_new().next_seq == 0
+    && reserved_ident_prefix() == "__zed_"
+    && canonicalize_import_segs(["main"], ["libzed", "core", "a"]).len == 4
+    && match find_ident_offset("a foo b", "foo") { #some(2) -> true, _ -> false }
+    && package_config_default().link_workers == 1
+    && goals.len == 1;
+  if lp_ok && rpc_ok && pd_ok && me_ok && orc_ok && wf_ok && ul_ok then 1 else 0
+}

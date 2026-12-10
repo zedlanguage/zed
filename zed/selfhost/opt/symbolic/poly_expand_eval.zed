@@ -1,0 +1,425 @@
+//! Chain flattening, memo table, and per-node evaluators for polynomial DAG expansion.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/poly_expand.rs.
+//!
+//! Companion module to `opt.symbolic.poly_expand` implementing `count_uses`, `collect_linear_chain`,
+//! `combine_chain`, `eval_leaf_poly`, `eval_div_poly`, and `eval_non_add_poly` so every `.zed` file stays
+//! strictly `<= 500` LOC.
+//!
+//! Invariants: a linear `Add`/`Sub`/`Neg` chain is flattened only through nodes used once, so a shared
+//! subterm is expanded once and reused; division succeeds only when the divisor is a nonzero constant,
+//! otherwise the node is refused as `NonPolynomialExpr` or `DivisionByZero`; use counting refuses once it
+//! exceeds `max(256, 8 * budget.limit)` nodes. Complexity: $O(|V| + |E|)$ for use counting; $O(k)$ map
+//! updates for a chain of $k$ items.
+
+import ds.id.{set_int};
+
+import num.error.{NumError};
+
+import num.float.{CanonF64, canon_f64_get};
+
+import num.int.{int_from_zed, int_to_zed};
+
+import num.rat.{Rat, rat_from_int, rat_is_integer, rat_mul, rat_neg, rat_recip};
+
+import num.rat.float_conv.{rat_from_f32_bits, rat_from_f64};
+
+import opt.symbolic.arena.{SymArena, sym_arena_carrier, sym_arena_get};
+
+import opt.symbolic.arena_node.{
+  SymNode,
+  sn_add,
+  sn_const_f32,
+  sn_const_f64,
+  sn_const_int,
+  sn_const_rat,
+  sn_div,
+  sn_mul,
+  sn_neg,
+  sn_pow,
+  sn_sub,
+  sn_var,
+  sym_node_children,
+};
+
+import opt.symbolic.poly.{poly_as_constant, poly_mul, poly_neg, poly_pow};
+
+import opt.symbolic.poly_map.{PolyTerm, mrmap_add_checked, mrmap_new, poly_term_empty};
+
+import opt.symbolic.poly_mono.{u32_max};
+
+import opt.symbolic.poly_ops.{
+  Poly,
+  PolyOutcome,
+  check_same_carrier,
+  finish_poly_map,
+  poly_constant,
+  poly_empty,
+  poly_var,
+  poly_zero,
+};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  WorkBudget,
+  carrier_f32,
+  carrier_f64,
+  carrier_int,
+  carrier_is_numeric,
+  carrier_rat,
+  laws_reals,
+  ref_budget_exceeded,
+  ref_division_by_zero,
+  ref_invalid_sym_id,
+  ref_non_polynomial_expr,
+  refusal_is_err,
+  refusal_ok,
+};
+
+import zir.arr.{get_int};
+
+/// Signed item `(neg, sym_id)` collected from a single-use `Add`/`Sub`/`Neg` chain.
+///
+/// ## Fields
+/// - [neg]: `true` when this addend is negated.
+/// - [id]: leaf `SymId` of the linear chain.
+struct ChainItem { neg: bool, id: int }
+
+/// Returns a default [ChainItem] for typed array-indexing fallbacks.
+chain_item_empty() -> ChainItem = ChainItem(neg: false, id: 0);
+
+/// Memo table mapping evaluated `SymId`s to canonical `Poly` values in $O(1)$ lookup time.
+///
+/// ## Fields
+/// - [idx]: `Map(int, int)` from `SymId` to dense index in [polys].
+/// - [polys]: dense array of evaluated `Poly` values.
+struct PolyMemo { idx: Map(int, int), polys: [Poly] }
+
+/// Creates an empty [PolyMemo].
+pmemo_new() -> PolyMemo = PolyMemo(idx: Map(), polys: []);
+
+/// Inserts `(id -> p)` into [m].
+///
+/// ## Params
+/// - [m]: active [PolyMemo].
+/// - [id]: `SymId` key.
+/// - [p]: evaluated `Poly`.
+///
+/// ## Returns
+/// Updated [PolyMemo].
+pmemo_insert(m: PolyMemo, id: int, p: Poly) -> PolyMemo {
+  slot = m.polys.len;
+  PolyMemo(idx: m.idx.set(id, slot), polys: m.polys.push(p))
+}
+
+/// Looks up `Poly` for [id] in [m], returning `#none` if absent.
+///
+/// ## Params
+/// - [m]: active [PolyMemo].
+/// - [id]: `SymId` key.
+///
+/// ## Returns
+/// Cached `Poly` or `#none`.
+pmemo_get(m: PolyMemo, id: int) -> Poly | #none {
+  slot = m.idx.get(id) else #notFound -> -1;
+  if slot >= 0 { m.polys[slot] else #outOfBounds -> poly_empty() } else { #none }
+}
+
+/// Pushes [val] onto an $O(1)$ cursor-indexed integer stack `(stk, sp)`.
+local istk_push(stk: [int], sp: int, val: int) -> ([int], int) {
+  if sp < stk.len { (set_int(stk, sp, val), sp + 1) } else { (stk.push(val), sp + 1) }
+}
+
+/// Pushes [v] onto an $O(1)$ cursor-indexed [ChainItem] stack `(stk, sp)`.
+local cstk_push(stk: [ChainItem], sp: int, v: ChainItem) -> ([ChainItem], int) {
+  if sp < stk.len { (stk.set(sp, v) else #outOfBounds -> [], sp + 1) } else { (stk.push(v), sp + 1) }
+}
+
+/// Counts incoming uses per reachable node in [root] with pre-allocation node cap check.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(use_count_map, refusal)`.
+count_uses(arena: SymArena, root: int, budget: WorkBudget) -> (Map(int, int), SymRefusal) {
+  cap_raw = budget.limit * 8;
+  node_cap = if cap_raw > 256 then cap_raw else 256;
+  res = loop {
+    initial stk = [root];
+    initial sp = 1;
+    initial .uses: Map(int, int) = Map();
+    initial .err = refusal_ok();
+    while sp > 0 && !refusal_is_err(err);
+    sp1 = sp - 1;
+    cur = get_int(stk, sp1, 0);
+    cnt = (uses.get(cur) else #notFound -> 0) + 1;
+    uses1 = uses.set(cur, cnt);
+    uses' = uses1;
+    if cnt > 1 {
+      sp' = sp1;
+    } else if uses1.len > node_cap {
+      err' = ref_budget_exceeded("expand", uses1.len, budget.limit);
+      sp' = sp1;
+    } else {
+      match sym_arena_get(arena, cur) {
+        #none -> {
+          err' = ref_invalid_sym_id(cur);
+          sp' = sp1;
+        },
+        nd -> {
+          ch = sym_node_children(nd);
+          pushed = loop i {
+            initial .s = stk;
+            initial .p = sp1;
+            while i < ch.len;
+            (s1, p1) = istk_push(s, p, get_int(ch, i, 0));
+            s' = s1;
+            p' = p1;
+          };
+          stk' = pushed.s;
+          sp' = pushed.p;
+        },
+      };
+    };
+  };
+  (res.uses, res.err)
+}
+
+/// Flattens a single-use `Add`/`Sub`/`Neg` chain rooted at [root] into signed [ChainItem]s.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: chain root `SymId`.
+/// - [uses]: incoming use-count map.
+///
+/// ## Returns
+/// Signed [ChainItem] list preserving exact algebraic signs.
+collect_linear_chain(arena: SymArena, root: int, uses: Map(int, int)) -> [ChainItem] {
+  loop {
+    initial stk = [ChainItem(neg: false, id: root)];
+    initial sp = 1;
+    initial .items: [ChainItem] = [];
+    while sp > 0;
+    sp1 = sp - 1;
+    top = stk[sp1] else #outOfBounds -> chain_item_empty();
+    single = top.id == root || (uses.get(top.id) else #notFound -> 0) <= 1;
+    if single {
+      match sym_arena_get(arena, top.id) {
+        #none -> {
+          items' = items.push(top);
+          sp' = sp1;
+        },
+        nd -> if nd.tag == sn_add() {
+          (s1, p1) = cstk_push(stk, sp1, ChainItem(neg: top.neg, id: nd.rhs));
+          (s2, p2) = cstk_push(s1, p1, ChainItem(neg: top.neg, id: nd.lhs));
+          stk' = s2;
+          sp' = p2;
+        } else if nd.tag == sn_sub() {
+          (s1, p1) = cstk_push(stk, sp1, ChainItem(neg: !top.neg, id: nd.rhs));
+          (s2, p2) = cstk_push(s1, p1, ChainItem(neg: top.neg, id: nd.lhs));
+          stk' = s2;
+          sp' = p2;
+        } else if nd.tag == sn_neg() {
+          (s1, p1) = cstk_push(stk, sp1, ChainItem(neg: !top.neg, id: nd.lhs));
+          stk' = s1;
+          sp' = p1;
+        } else {
+          items' = items.push(top);
+          sp' = sp1;
+        },
+      };
+    } else {
+      items' = items.push(top);
+      sp' = sp1;
+    };
+  }.items
+}
+
+/// Converts a float-to-rational outcome [res] into a constant `PolyOutcome` or `NonPolynomialExpr`.
+local float_rat_to_poly(res: Rat | NumError, carrier: int, id: int) -> PolyOutcome = match res {
+  #divByZero -> PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id)),
+  #nonPositiveModulus -> PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id)),
+  #negativeExponent -> PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id)),
+  #negativeRoot -> PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id)),
+  #nonPositiveDegree -> PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id)),
+  #exponentOverflow(_) -> PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id)),
+  #modulusOverflow(_) -> PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id)),
+  #invalidFloat -> PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id)),
+  r -> PolyOutcome(poly: poly_constant(carrier, r), refusal: refusal_ok()),
+};
+
+/// Evaluates a leaf node [id] into its canonical `Poly` under [laws].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: leaf `SymId`.
+/// - [laws]: `AlgebraLaws` tag.
+///
+/// ## Returns
+/// `PolyOutcome`.
+eval_leaf_poly(arena: SymArena, id: int, laws: int) -> PolyOutcome {
+  match sym_arena_get(arena, id) {
+    #none -> PolyOutcome(poly: poly_empty(), refusal: ref_invalid_sym_id(id)),
+    nd -> if nd.tag == sn_var() && carrier_is_numeric(nd.var_carrier) {
+      PolyOutcome(poly: poly_var(nd.var_carrier, nd.var_idx), refusal: refusal_ok())
+    } else if nd.tag == sn_const_int() {
+      PolyOutcome(
+        poly: poly_constant(carrier_int(), rat_from_int(int_from_zed(nd.int_val))),
+        refusal: refusal_ok(),
+      )
+    } else if nd.tag == sn_const_rat() {
+      PolyOutcome(poly: poly_constant(carrier_rat(), nd.rat_val), refusal: refusal_ok())
+    } else if nd.tag == sn_const_f64() && laws == laws_reals() {
+      float_rat_to_poly(rat_from_f64(canon_f64_get(CanonF64(bits: nd.int_val))), carrier_f64(), id)
+    } else if nd.tag == sn_const_f32() && laws == laws_reals() {
+      float_rat_to_poly(rat_from_f32_bits(nd.int_val), carrier_f32(), id)
+    } else { PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id)) },
+  }
+}
+
+/// Combines all evaluated [items] of a flattened linear chain into one `Poly`.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: chain root `SymId`.
+/// - [items]: signed [ChainItem] list.
+/// - [memo]: evaluated [PolyMemo].
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `PolyOutcome`.
+combine_chain(
+  arena: SymArena,
+  id: int,
+  items: [ChainItem],
+  memo: PolyMemo,
+  budget: WorkBudget,
+) -> PolyOutcome {
+  carrier = sym_arena_carrier(arena, id) else #none -> carrier_int();
+  res = loop i {
+    initial .mp = mrmap_new();
+    initial .err = refusal_ok();
+    while i < items.len && !refusal_is_err(err);
+    it = items[i] else #outOfBounds -> chain_item_empty();
+    match pmemo_get(memo, it.id) {
+      #none -> {
+        err' = ref_invalid_sym_id(it.id);
+      },
+      p -> {
+        ce = check_same_carrier(carrier, p.carrier);
+        if refusal_is_err(ce) {
+          err' = ce;
+        } else {
+          inner = loop j {
+            initial .m2 = mp;
+            initial .e2 = refusal_ok();
+            while j < p.terms.len && !refusal_is_err(e2);
+            tm = p.terms[j] else #outOfBounds -> poly_term_empty();
+            c = if it.neg then rat_neg(tm.coeff) else tm.coeff;
+            (m3, over) = mrmap_add_checked(m2, tm.mono, c, budget.limit);
+            if over {
+              e2' = ref_budget_exceeded("expand", m2.entries.len + 1, budget.limit);
+            } else {
+              m2' = m3;
+            };
+          };
+          mp' = inner.m2;
+          err' = inner.e2;
+        };
+      },
+    };
+  };
+  if refusal_is_err(res.err) { PolyOutcome(poly: poly_zero(carrier), refusal: res.err) } else {
+    PolyOutcome(poly: finish_poly_map(carrier, res.mp), refusal: refusal_ok())
+  }
+}
+
+/// Scales polynomial [pa] by reciprocal [inv], enforcing exact integer divisibility on `Int` carrier.
+local scale_poly_by_inv(id: int, pa: Poly, inv: Rat) -> PolyOutcome {
+  res = loop i {
+    initial .out: [PolyTerm] = [];
+    initial .err = refusal_ok();
+    while i < pa.terms.len && !refusal_is_err(err);
+    tm = pa.terms[i] else #outOfBounds -> poly_term_empty();
+    q = rat_mul(tm.coeff, inv);
+    if pa.carrier == carrier_int() && !rat_is_integer(q) {
+      err' = ref_non_polynomial_expr(id);
+    } else {
+      out' = out.push(PolyTerm(mono: tm.mono, coeff: q));
+    };
+  };
+  if refusal_is_err(res.err) { PolyOutcome(poly: poly_zero(pa.carrier), refusal: res.err) } else {
+    PolyOutcome(poly: Poly(carrier: pa.carrier, terms: res.out), refusal: refusal_ok())
+  }
+}
+
+/// Evaluates division `pa / pb` when `pb` is a nonzero constant dividing all terms cleanly.
+///
+/// ## Params
+/// - [id]: division node `SymId`.
+/// - [pa]: dividend `Poly`.
+/// - [pb]: divisor `Poly`.
+///
+/// ## Returns
+/// `PolyOutcome`.
+local eval_div_poly(id: int, pa: Poly, pb: Poly) -> PolyOutcome {
+  ce = check_same_carrier(pa.carrier, pb.carrier);
+  if refusal_is_err(ce) { PolyOutcome(poly: poly_zero(pa.carrier), refusal: ce) } else {
+    match poly_as_constant(pb) {
+      #none -> PolyOutcome(poly: poly_zero(pa.carrier), refusal: ref_non_polynomial_expr(id)),
+      denom -> match rat_recip(denom) {
+        #divByZero -> PolyOutcome(poly: poly_zero(pa.carrier), refusal: ref_division_by_zero()),
+        #nonPositiveModulus -> PolyOutcome(poly: poly_zero(pa.carrier), refusal: ref_division_by_zero()),
+        #negativeExponent -> PolyOutcome(poly: poly_zero(pa.carrier), refusal: ref_division_by_zero()),
+        #negativeRoot -> PolyOutcome(poly: poly_zero(pa.carrier), refusal: ref_division_by_zero()),
+        #nonPositiveDegree -> PolyOutcome(poly: poly_zero(pa.carrier), refusal: ref_division_by_zero()),
+        #exponentOverflow(_) -> PolyOutcome(poly: poly_zero(pa.carrier), refusal: ref_division_by_zero()),
+        #modulusOverflow(_) -> PolyOutcome(poly: poly_zero(pa.carrier), refusal: ref_division_by_zero()),
+        #invalidFloat -> PolyOutcome(poly: poly_zero(pa.carrier), refusal: ref_division_by_zero()),
+        inv -> scale_poly_by_inv(id, pa, inv),
+      },
+    }
+  }
+}
+
+/// Evaluates a `Neg`, `Mul`, `Div`, or `Pow` node using already-memoized child polynomials.
+///
+/// ## Params
+/// - [id]: node `SymId`.
+/// - [nd]: `SymNode` descriptor.
+/// - [memo]: populated [PolyMemo].
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `PolyOutcome`.
+eval_non_add_poly(id: int, nd: SymNode, memo: PolyMemo, budget: WorkBudget) -> PolyOutcome {
+  if nd.tag == sn_neg() {
+    match pmemo_get(memo, nd.lhs) {
+      #none -> PolyOutcome(poly: poly_empty(), refusal: ref_invalid_sym_id(id)),
+      pa -> PolyOutcome(poly: poly_neg(pa), refusal: refusal_ok()),
+    }
+  } else if nd.tag == sn_mul() || nd.tag == sn_div() || nd.tag == sn_pow() {
+    match pmemo_get(memo, nd.lhs) {
+      #none -> PolyOutcome(poly: poly_empty(), refusal: ref_invalid_sym_id(id)),
+      pa -> match pmemo_get(memo, nd.rhs) {
+        #none -> PolyOutcome(poly: poly_empty(), refusal: ref_invalid_sym_id(id)),
+        pb -> if nd.tag == sn_mul() { poly_mul(pa, pb, budget) } else if nd.tag == sn_div() {
+          eval_div_poly(id, pa, pb)
+        } else {
+          match poly_as_constant(pb) {
+            #none -> PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id)),
+            er -> if rat_is_integer(er) {
+              en = int_to_zed(er.num);
+              if en >= 0 && en <= u32_max() { poly_pow(pa, en, budget) } else {
+                PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id))
+              }
+            } else { PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id)) },
+          }
+        },
+      },
+    }
+  } else { PolyOutcome(poly: poly_empty(), refusal: ref_non_polynomial_expr(id)) }
+}

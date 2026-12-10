@@ -1,0 +1,471 @@
+//! Iterative DAG-memoized symbolic differentiation (`derivative`, `§9.1`).
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/deriv.rs in pure `SyntaxMode::DotAssign` Zed, differentiating pure
+//! numeric DAGs in $O(|\text{DAG}|)$ time via sum, difference, product, quotient, power, and elementary
+//! transcendental (`exp`, `log`, `sin`, `cos`) chain rules.
+//!
+//! Invariants: nodes are differentiated in postorder, so each child derivative is in the memo before its
+//! parent is visited, and each node is differentiated once; constant folding of zero terms is applied only
+//! for exact carriers or under `Reals` laws, and a step that uses real-number laws marks the result
+//! `FloatRealLaws`; a non-numeric carrier is refused with `CarrierMismatch`; the postorder walk refuses once
+//! it exceeds `max(256, 8 * budget.limit)` nodes. Complexity: $O(|\text{DAG}|)$ rule applications, each
+//! adding $O(1)$ interned nodes.
+
+import hash.digest.{digest_zero};
+
+import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_len, fast_set_new};
+
+import opt.symbolic.arena.{
+  SymArena,
+  sym_arena_carrier,
+  sym_arena_digest,
+  sym_arena_get,
+  sym_cos,
+  sym_div,
+  sym_log,
+  sym_mul,
+  sym_neg,
+  sym_one_of,
+  sym_pow,
+  sym_sin,
+  sym_sub,
+  sym_zero_of,
+};
+
+import opt.symbolic.arena_node.{
+  SymNode,
+  sn_add,
+  sn_const_f32,
+  sn_const_f64,
+  sn_const_int,
+  sn_const_rat,
+  sn_cos,
+  sn_div,
+  sn_exp,
+  sn_log,
+  sn_mul,
+  sn_neg,
+  sn_pow,
+  sn_sin,
+  sn_sub,
+  sn_var,
+  sym_node_children,
+};
+
+import opt.symbolic.arena_pred.{
+  SymTransformOutcome,
+  is_one_const,
+  is_zero_const,
+  sym_outcome_err,
+  sym_outcome_ok,
+};
+
+import opt.symbolic.deriv_ops.{
+  decrement_const,
+  lift_const_to_carrier,
+  make_add,
+  make_mul,
+  make_neg,
+  make_sub,
+};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  SymRewriteStep,
+  SymRewriteTrace,
+  SymTransformResult,
+  WorkBudget,
+  carrier_int,
+  carrier_is_exact_numeric,
+  carrier_is_float,
+  carrier_is_numeric,
+  carrier_rat,
+  laws_reals,
+  ref_budget_exceeded,
+  ref_carrier_mismatch,
+  ref_invalid_sym_id,
+  ref_non_polynomial_expr,
+  refusal_is_err,
+  refusal_ok,
+  rule_deriv_const,
+  rule_deriv_cos,
+  rule_deriv_diff,
+  rule_deriv_exp,
+  rule_deriv_log,
+  rule_deriv_neg,
+  rule_deriv_power,
+  rule_deriv_product,
+  rule_deriv_quotient,
+  rule_deriv_sin,
+  rule_deriv_sum,
+  rule_deriv_var,
+  sem_exact,
+  sem_float_real_laws,
+  sem_join,
+};
+
+import zir.arr.{get_int};
+
+/// Stack entry for iterative postorder DAG traversal.
+///
+/// ## Fields
+/// - [id]: `SymId` to visit or emit.
+/// - [ready]: `true` when children have already been pushed.
+struct PostFrame { id: int, ready: bool }
+
+/// Returns a default [PostFrame] for typed array-indexing fallbacks.
+local post_frame_empty() -> PostFrame = PostFrame(id: 0, ready: false);
+
+/// Pushes [v] onto an $O(1)$ cursor-indexed [PostFrame] stack `(stk, sp)`.
+local pstk_push(stk: [PostFrame], sp: int, v: PostFrame) -> ([PostFrame], int) {
+  if sp < stk.len { (stk.set(sp, v) else #outOfBounds -> [], sp + 1) } else { (stk.push(v), sp + 1) }
+}
+
+/// Collects reachable DAG nodes rooted at [root] in strict postorder with budget enforcement.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(postorder_ids, refusal)`.
+local collect_postorder(arena: SymArena, root: int, budget: WorkBudget) -> ([int], SymRefusal) {
+  cap_raw = budget.limit * 8;
+  node_cap = if cap_raw > 256 then cap_raw else 256;
+  res = loop {
+    initial state = fast_set_new();
+    initial stk = [PostFrame(id: root, ready: false)];
+    initial sp = 1;
+    initial .order: [int] = [];
+    initial .err = refusal_ok();
+    while sp > 0 && !refusal_is_err(err);
+    sp1 = sp - 1;
+    top = stk[sp1] else #outOfBounds -> post_frame_empty();
+    if top.ready {
+      order' = order.push(top.id);
+      sp' = sp1;
+    } else if fast_set_contains(state, top.id) {
+      sp' = sp1;
+    } else {
+      st1 = fast_set_insert(state, top.id);
+      state' = st1;
+      n_seen = fast_set_len(st1);
+      if n_seen > node_cap {
+        err' = ref_budget_exceeded("derivative", n_seen, budget.limit);
+        sp' = sp1;
+      } else {
+        match sym_arena_get(arena, top.id) {
+          #none -> {
+            err' = ref_invalid_sym_id(top.id);
+            sp' = sp1;
+          },
+          nd -> {
+            ch = sym_node_children(nd);
+            (s1, p1) = pstk_push(stk, sp1, PostFrame(id: top.id, ready: true));
+            pushed = loop {
+              initial k = ch.len - 1;
+              initial .s = s1;
+              initial .p = p1;
+              while k >= 0;
+              (s2, p2) = pstk_push(s, p, PostFrame(id: get_int(ch, k, 0), ready: false));
+              s' = s2;
+              p' = p2;
+              k' = k - 1;
+            };
+            stk' = pushed.s;
+            sp' = pushed.p;
+          },
+        };
+      };
+    };
+  };
+  (res.order, res.err)
+}
+
+/// Differentiates binary arithmetic nodes (`Add`, `Sub`, `Mul`, `Div`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [tag]: node tag (`sn_add`, `sn_sub`, `sn_mul`, `sn_div`).
+/// - [u]: left operand `SymId`.
+/// - [v]: right operand `SymId`.
+/// - [carrier]: scalar carrier tag.
+/// - [deriv_of]: memoized derivatives map.
+/// - [fold_zeros]: whether zero folding is active.
+///
+/// ## Returns
+/// Tuple `(updated_arena, deriv_id, rule_tag, used_reals)`.
+local diff_binary(
+  arena: SymArena,
+  tag: int,
+  u: int,
+  v: int,
+  carrier: int,
+  deriv_of: Map(int, int),
+  fold_zeros: bool,
+) -> (SymArena, int, int, bool) {
+  reals_flag = carrier_is_float(carrier) && fold_zeros;
+  du = deriv_of.get(u) else #notFound -> u;
+  dv = deriv_of.get(v) else #notFound -> v;
+  if tag == sn_add() {
+    (a1, out, used) = make_add(arena, du, dv, fold_zeros);
+    (a1, out, rule_deriv_sum(), reals_flag && used)
+  } else if tag == sn_sub() {
+    (a1, out, used) = make_sub(arena, carrier, du, dv, fold_zeros);
+    (a1, out, rule_deriv_diff(), reals_flag && used)
+  } else if tag == sn_mul() {
+    (a1, t1, u1) = make_mul(arena, carrier, du, v, fold_zeros);
+    (a2, t2, u2) = make_mul(a1, carrier, u, dv, fold_zeros);
+    (a3, out, u3) = make_add(a2, t1, t2, fold_zeros);
+    (a3, out, rule_deriv_product(), reals_flag && (u1 || u2 || u3))
+  } else {
+    (a1, t1, u1) = make_mul(arena, carrier, du, v, fold_zeros);
+    (a2, t2, u2) = make_mul(a1, carrier, u, dv, fold_zeros);
+    (a3, num, u3) = make_sub(a2, carrier, t1, t2, fold_zeros);
+    (a4, den) = sym_mul(a3, v, v);
+    (a5, out) = if fold_zeros && is_zero_const(a4, num) { sym_zero_of(a4, carrier) } else {
+      sym_div(a4, num, den)
+    };
+    (a5, out, rule_deriv_quotient(), reals_flag && (u1 || u2 || u3))
+  }
+}
+
+/// Differentiates elementary transcendental nodes (`Exp`, `Log`, `Sin`, `Cos`).
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: current node `SymId`.
+/// - [tag]: node tag (`sn_exp`, `sn_log`, `sn_sin`, `sn_cos`).
+/// - [u]: inner argument `SymId`.
+/// - [carrier]: scalar carrier tag.
+/// - [deriv_of]: memoized derivatives map.
+/// - [fold_zeros]: whether zero folding is active.
+///
+/// ## Returns
+/// Tuple `(updated_arena, deriv_id, rule_tag, used_reals)`.
+local diff_elem_fn(
+  arena: SymArena,
+  id: int,
+  tag: int,
+  u: int,
+  carrier: int,
+  deriv_of: Map(int, int),
+  fold_zeros: bool,
+) -> (SymArena, int, int, bool) {
+  reals_flag = carrier_is_float(carrier) && fold_zeros;
+  du = deriv_of.get(u) else #notFound -> u;
+  if tag == sn_exp() {
+    (a1, out, used) = make_mul(arena, carrier, id, du, fold_zeros);
+    (a1, out, rule_deriv_exp(), reals_flag && used)
+  } else if tag == sn_log() {
+    if fold_zeros && is_zero_const(arena, du) {
+      (a1, z) = sym_zero_of(arena, carrier);
+      (a1, z, rule_deriv_log(), reals_flag)
+    } else {
+      (a1, out) = sym_div(arena, du, u);
+      (a1, out, rule_deriv_log(), false)
+    }
+  } else if tag == sn_sin() {
+    (a1, c) = sym_cos(arena, u);
+    (a2, out, used) = make_mul(a1, carrier, c, du, fold_zeros);
+    (a2, out, rule_deriv_sin(), reals_flag && used)
+  } else {
+    (a1, s) = sym_sin(arena, u);
+    (a2, ns) = sym_neg(a1, s);
+    (a3, out, used) = make_mul(a2, carrier, ns, du, fold_zeros);
+    (a3, out, rule_deriv_cos(), reals_flag && used)
+  }
+}
+
+/// Differentiates power node `u ^ v` using constant-exponent or general exponential power rule.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [pow_id]: `SymId` of `u ^ v`.
+/// - [u]: base `SymId`.
+/// - [v]: exponent `SymId`.
+/// - [carrier]: scalar carrier tag.
+/// - [deriv_of]: memoized derivatives map.
+/// - [fold_zeros]: whether zero folding is active.
+///
+/// ## Returns
+/// Tuple `(updated_arena, deriv_id, rule_tag, used_reals)`.
+local diff_pow(
+  arena: SymArena,
+  pow_id: int,
+  u: int,
+  v: int,
+  carrier: int,
+  deriv_of: Map(int, int),
+  fold_zeros: bool,
+) -> (SymArena, int, int, bool) {
+  reals_flag = carrier_is_float(carrier) && fold_zeros;
+  du = deriv_of.get(u) else #notFound -> u;
+  dv = deriv_of.get(v) else #notFound -> v;
+  if is_zero_const(arena, dv) {
+    (a1, km1, has_dec) = decrement_const(arena, v);
+    if has_dec {
+      if is_zero_const(a1, v) {
+        (a2, z) = sym_zero_of(a1, carrier);
+        (a2, z, rule_deriv_power(), false)
+      } else {
+        (a2, u_pow) = if is_zero_const(a1, km1) { sym_one_of(a1, carrier) } else if is_one_const(a1, km1) {
+          (a1, u)
+        } else { sym_pow(a1, u, km1) };
+        (a3, v_coeff) = lift_const_to_carrier(a2, v, carrier);
+        (a4, ku, f1) = make_mul(a3, carrier, v_coeff, u_pow, fold_zeros);
+        (a5, out, f2) = make_mul(a4, carrier, ku, du, fold_zeros);
+        (a5, out, rule_deriv_power(), reals_flag && (f1 || f2))
+      }
+    } else {
+      vc = sym_arena_carrier(arena, v) else #none -> carrier;
+      (a2, one_v) = sym_one_of(arena, vc);
+      (a3, vm1) = sym_sub(a2, v, one_v);
+      (a4, u_pow) = sym_pow(a3, u, vm1);
+      (a5, ku, f1) = make_mul(a4, carrier, u_pow, v, fold_zeros);
+      (a6, out, f2) = make_mul(a5, carrier, ku, du, fold_zeros);
+      (a6, out, rule_deriv_power(), reals_flag && (f1 || f2))
+    }
+  } else {
+    (a1, log_u) = sym_log(arena, u);
+    (a2, t1, f1) = make_mul(a1, carrier, dv, log_u, fold_zeros);
+    (a3, v_du, f2) = make_mul(a2, carrier, v, du, fold_zeros);
+    (a4, t2) = sym_div(a3, v_du, u);
+    (a5, sum, f3) = make_add(a4, t1, t2, fold_zeros);
+    (a6, out, f4) = make_mul(a5, carrier, pow_id, sum, fold_zeros);
+    (a6, out, rule_deriv_power(), reals_flag && (f1 || f2 || f3 || f4))
+  }
+}
+
+/// Dispatches symbolic differentiation for one postorder node [nd].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [id]: node `SymId`.
+/// - [nd]: `SymNode` descriptor.
+/// - [carrier]: scalar carrier tag.
+/// - [var_idx]: differentiation binder index.
+/// - [deriv_of]: memoized derivatives map.
+/// - [fold_zeros]: whether zero folding is active.
+///
+/// ## Returns
+/// Tuple `(updated_arena, deriv_id, rule_tag, used_reals, refusal)`.
+local diff_node(
+  arena: SymArena,
+  id: int,
+  nd: SymNode,
+  carrier: int,
+  var_idx: int,
+  deriv_of: Map(int, int),
+  fold_zeros: bool,
+) -> (SymArena, int, int, bool, SymRefusal) {
+  reals_flag = carrier_is_float(carrier) && fold_zeros;
+  t = nd.tag;
+  if t == sn_const_int() || t == sn_const_rat() || t == sn_const_f64() || t == sn_const_f32() {
+    (a1, z) = sym_zero_of(arena, carrier);
+    (a1, z, rule_deriv_const(), false, refusal_ok())
+  } else if t == sn_var() {
+    (a1, d) = if nd.var_idx == var_idx then sym_one_of(arena, carrier) else sym_zero_of(arena, carrier);
+    (a1, d, rule_deriv_var(), false, refusal_ok())
+  } else if t == sn_neg() {
+    du = deriv_of.get(nd.lhs) else #notFound -> nd.lhs;
+    (a1, out, used) = make_neg(arena, carrier, du, fold_zeros);
+    (a1, out, rule_deriv_neg(), reals_flag && used, refusal_ok())
+  } else if t == sn_add() || t == sn_sub() || t == sn_mul() || t == sn_div() {
+    (a1, out, r, ur) = diff_binary(arena, t, nd.lhs, nd.rhs, carrier, deriv_of, fold_zeros);
+    (a1, out, r, ur, refusal_ok())
+  } else if t == sn_pow() {
+    match sym_arena_carrier(arena, nd.rhs) {
+      #none -> (arena, 0, 0, false, ref_invalid_sym_id(nd.rhs)),
+      exp_c -> {
+        exp_is_int_const = match sym_arena_get(arena, nd.rhs) {
+          #none -> false,
+          en -> en.tag == sn_const_int(),
+        };
+        if exp_c != carrier && !exp_is_int_const {
+          (arena, 0, 0, false, ref_carrier_mismatch(carrier, exp_c))
+        } else {
+          (a1, out, r, ur) = diff_pow(arena, id, nd.lhs, nd.rhs, carrier, deriv_of, fold_zeros);
+          (a1, out, r, ur, refusal_ok())
+        }
+      },
+    }
+  } else if t == sn_exp() || t == sn_log() || t == sn_sin() || t == sn_cos() {
+    (a1, out, r, ur) = diff_elem_fn(arena, id, t, nd.lhs, carrier, deriv_of, fold_zeros);
+    (a1, out, r, ur, refusal_ok())
+  } else { (arena, 0, 0, false, ref_non_polynomial_expr(id)) }
+}
+
+/// Computes the exact symbolic partial derivative $\partial(\text{root}) / \partial v_{\text{var\_idx}}$.
+///
+/// Mirrors Rust `deriv::derivative` iteratively in $O(|\text{DAG}|)$ time with full proof trace.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId` to differentiate.
+/// - [var_idx]: zero-based binder index.
+/// - [laws]: `AlgebraLaws` tag (`0=StrictIeee`, `1=Reals`).
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+derivative(arena: SymArena, root: int, var_idx: int, laws: int, budget: WorkBudget) -> SymTransformOutcome {
+  match sym_arena_digest(arena, root) {
+    #none -> sym_outcome_err(arena, ref_invalid_sym_id(root)),
+    init_d -> {
+      (order, ord_err) = collect_postorder(arena, root, budget);
+      if refusal_is_err(ord_err) { sym_outcome_err(arena, ord_err) } else {
+        res = loop i {
+          initial .ar = arena;
+          initial .deriv_of: Map(int, int) = Map();
+          initial .steps: [SymRewriteStep] = [];
+          initial .sem = sem_exact();
+          initial .err = refusal_ok();
+          while i < order.len && !refusal_is_err(err);
+          id = get_int(order, i, 0);
+          match sym_arena_get(ar, id) {
+            #none -> {
+              err' = ref_invalid_sym_id(id);
+            },
+            nd -> {
+              c = sym_arena_carrier(ar, id) else #none -> carrier_int();
+              if !carrier_is_numeric(c) {
+                err' = ref_carrier_mismatch(carrier_rat(), c);
+              } else {
+                fz = carrier_is_exact_numeric(c) || laws == laws_reals();
+                (a1, d_id, rule, used_reals, derr) = diff_node(ar, id, nd, c, var_idx, deriv_of, fz);
+                if refusal_is_err(derr) {
+                  ar' = a1;
+                  err' = derr;
+                } else {
+                  step_sem = if used_reals then sem_float_real_laws() else sem_exact();
+                  bef = sym_arena_digest(a1, id) else #none -> digest_zero();
+                  aft = sym_arena_digest(a1, d_id) else #none -> digest_zero();
+                  ar' = a1;
+                  sem' = sem_join(sem, step_sem);
+                  step = SymRewriteStep(rule:, before: bef, after: aft, semantic_change: step_sem);
+                  steps' = steps.push(step);
+                  deriv_of' = deriv_of.set(id, d_id);
+                };
+              };
+            },
+          };
+        };
+        if refusal_is_err(res.err) { sym_outcome_err(res.ar, res.err) } else if !res.deriv_of.contains(root) {
+          sym_outcome_err(res.ar, ref_invalid_sym_id(root))
+        } else {
+          expr = res.deriv_of.get(root) else #notFound -> root;
+          final_d = sym_arena_digest(res.ar, expr) else #none -> digest_zero();
+          tr = SymRewriteTrace(
+            initial_digest: init_d,
+            final_digest: final_d,
+            semantic_change: res.sem,
+            steps: res.steps,
+          );
+          sym_outcome_ok(res.ar, SymTransformResult(expr:, trace: tr))
+        }
+      }
+    },
+  }
+}

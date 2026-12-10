@@ -1,0 +1,266 @@
+//! Multi-level (`depth > 1`) nested closure-fold trampoline (`zed/selfhost/kernel/eval_fold_nested.zed`).
+//!
+//! Extracted from `crates/zed-kernel/src/eval_fold_trampoline.rs` to keep every module under 500 LOC and
+//! every function under 80 LOC.
+
+import kernel.error.{OptVal, opt_val_none, opt_val_some};
+
+import kernel.eval_fold_trampoline.{start_fold_flat_closure};
+
+import kernel.eval_hooks.{EvalBreakFrameRes, EvalHooks, call_materialize_family_id};
+
+import kernel.eval_prov.{session_pop_prov_step, session_push_prov_step, session_unwind_nested_prov};
+
+import kernel.eval_state.{EvalSession, session_with_va};
+
+import kernel.eval_types.{EvalBreak, FoldNestedFrame, FoldNestedState, Frame};
+
+import kernel.family.{family_ensure_id};
+
+import kernel.family_fold.{extract_nested_child_map, ordered_map_entries};
+
+import kernel.lineage_hooks.{OptTermId};
+
+import kernel.term.{FoldPolicy};
+
+import kernel.value_coll_sort.{val_family_new};
+
+import kernel.value_types.{FamilyEntry, ValId};
+
+/// Launches one leaf fold inside a multi-level nested closure fold (`start_fold_nested_leaf`).
+local start_fold_nested_leaf(
+  s: EvalSession,
+  h: EvalHooks,
+  st: FoldNestedState,
+  k: ValId,
+  v: ValId,
+  cur_depth: int,
+  frames: [Frame],
+) -> EvalBreakFrameRes {
+  (st1, fa1, cid) = family_ensure_id(s.store, s.families, v);
+  s1 = s with { store = st1, families = fa1 };
+  if !cid.valid {
+    s2 = session_unwind_nested_prov(s1, st.pushed_steps);
+    #brk(s2, #err(#invalidDepth(st.target_depth, cur_depth)), frames)
+  } else {
+    s2 = if s1.provenance.active then session_push_prov_step(s1, #key(k)) else s1;
+    p2 = if s1.provenance.active then st.pushed_steps + 1 else st.pushed_steps;
+    empty_f: [FoldNestedFrame] = [];
+    empty_fe: [FamilyEntry] = [];
+    d_fr = FoldNestedFrame(entries: empty_fe, pos: 0, depth: 1, out: empty_fe, cur_key: opt_val_none());
+    (rest, top) = st.stack.pop() else #empty -> (empty_f, d_fr);
+    st2 = st with { stack = rest.push(top with { cur_key = opt_val_some(k) }), pushed_steps = p2 };
+    start_fold_flat_closure(
+      s2,
+      h,
+      st2.fold_tid,
+      cid.fid,
+      st2.func,
+      st2.consumes_atoms,
+      st2.identity,
+      st2.policy,
+      frames.push(#foldNested(st2)),
+    )
+  }
+}
+
+/// Step outcome for one iteration of [drive_fold_nested_trampoline].
+type NestedStep = #cont(s: EvalSession, st: FoldNestedState)
+  | #done(s: EvalSession, val: ValId)
+  | #leaf(s: EvalSession, st: FoldNestedState, k: ValId, v: ValId, depth: int)
+  | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Completes an exhausted nested fold frame and bubbles its family into its parent
+/// (`finish_nested_top_frame`).
+local finish_nested_top_frame(
+  cs: EvalSession,
+  st: FoldNestedState,
+  rest: [FoldNestedFrame],
+  top: FoldNestedFrame,
+  d_fr: FoldNestedFrame,
+) -> NestedStep {
+  empty_f: [FoldNestedFrame] = [];
+  (va1, fv) = val_family_new(cs.store.vals, top.out);
+  s1 = session_with_va(cs, va1);
+  if rest.len == 0 { #done(s1, fv) } else {
+    s2 = if st.pushed_steps > 0 then session_pop_prov_step(s1) else s1;
+    p2 = if st.pushed_steps > 0 then st.pushed_steps - 1 else 0;
+    (rest2, par) = rest.pop() else #empty -> (empty_f, d_fr);
+    p_out = if par.cur_key.valid { par.out.push(FamilyEntry(key: par.cur_key.val, val: fv)) } else {
+      par.out
+    };
+    st1 = st with {
+      stack = rest2.push(par with { cur_key = opt_val_none(), out = p_out }),
+      pushed_steps = p2,
+    };
+    #cont(s2, st1)
+  }
+}
+
+/// Advances one entry or frame completion in the nested closure fold stack (`step_nested_frame`).
+local step_nested_frame(
+  cs: EvalSession,
+  h: EvalHooks,
+  st: FoldNestedState,
+  d_fr: FoldNestedFrame,
+  df: FamilyEntry,
+) -> NestedStep = if st.stack.len == 0 {
+  (va1, fv) = val_family_new(cs.store.vals, []);
+  #done(session_with_va(cs, va1), fv)
+} else {
+  empty_f: [FoldNestedFrame] = [];
+  (rest, top) = st.stack.pop() else #empty -> (empty_f, d_fr);
+  if top.pos >= top.entries.len { finish_nested_top_frame(cs, st, rest, top, d_fr) } else {
+    e = top.entries[top.pos] else #outOfBounds -> df;
+    top1 = top with { pos = top.pos + 1 };
+    if top.depth + 1 == st.target_depth {
+      #leaf(cs, st with { stack = rest.push(top1) }, e.key, e.val, top.depth)
+    } else {
+      match extract_nested_child_map(cs, h, e.val, st.target_depth, top.depth) {
+        #brk(s1, b) -> #brk(session_unwind_nested_prov(s1, st.pushed_steps), b),
+        #ok(s1, child_map) -> {
+          s2 = if s1.provenance.active then session_push_prov_step(s1, #key(e.key)) else s1;
+          p2 = if s1.provenance.active then st.pushed_steps + 1 else st.pushed_steps;
+          cfr = FoldNestedFrame(
+            entries: ordered_map_entries(s2, child_map),
+            pos: 0,
+            depth: top.depth + 1,
+            out: [],
+            cur_key: opt_val_none(),
+          );
+          st1 = st with {
+            stack = rest.push(top1 with { cur_key = opt_val_some(e.key) }).push(cfr),
+            pushed_steps = p2,
+          };
+          #cont(s2, st1)
+        },
+      }
+    }
+  }
+};
+
+/// Loop state for [drive_fold_nested_trampoline].
+local struct NestedTrampSt {
+  s: EvalSession,
+  st: FoldNestedState,
+  mode: int,
+  out_v: ValId,
+  leaf_k: ValId,
+  leaf_v: ValId,
+  leaf_depth: int,
+  brk_v: EvalBreak,
+}
+
+/// Steps [drive_fold_nested_trampoline] once.
+local step_nested_tramp(lp: NestedTrampSt, h: EvalHooks) -> NestedTrampSt {
+  empty_fe: [FamilyEntry] = [];
+  d_fr = FoldNestedFrame(entries: empty_fe, pos: 0, depth: 1, out: empty_fe, cur_key: opt_val_none());
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  match step_nested_frame(lp.s, h, lp.st, d_fr, df) {
+    #cont(s1, sta) -> lp with { s = s1, st = sta },
+    #done(s1, fv) -> lp with { s = s1, mode = 1, out_v = fv },
+    #leaf(s1, sta, k, v, dep) -> lp with {
+      s = s1,
+      st = sta,
+      mode = 2,
+      leaf_k = k,
+      leaf_v = v,
+      leaf_depth = dep,
+    },
+    #brk(s1, b) -> lp with { s = s1, mode = 3, brk_v = b },
+  }
+}
+
+/// Drives the multi-level nested closure fold stack iteratively (`drive_fold_nested_trampoline`).
+local drive_fold_nested_trampoline(
+  s: EvalSession,
+  h: EvalHooks,
+  st0: FoldNestedState,
+  frames: [Frame],
+) -> EvalBreakFrameRes {
+  lp = loop {
+    initial .cur = NestedTrampSt(
+      s:,
+      st: st0,
+      mode: 0,
+      out_v: ValId(raw: 0),
+      leaf_k: ValId(raw: 0),
+      leaf_v: ValId(raw: 0),
+      leaf_depth: 1,
+      brk_v: #err(#outOfFuel),
+    );
+    while cur.mode == 0;
+    cur' = step_nested_tramp(cur, h);
+  }.cur;
+  if lp.mode == 3 { #brk(lp.s, lp.brk_v, frames) } else if lp.mode == 1 {
+    #ok(lp.s, #next(#apply(lp.out_v)), frames)
+  } else { start_fold_nested_leaf(lp.s, h, lp.st, lp.leaf_k, lp.leaf_v, lp.leaf_depth, frames) }
+}
+
+/// Resumes a multi-level nested closure fold after one leaf fold completes (`step_fold_nested`).
+step_fold_nested(
+  s: EvalSession,
+  h: EvalHooks,
+  st: FoldNestedState,
+  folded: ValId,
+  frames: [Frame],
+) -> EvalBreakFrameRes {
+  s1 = if st.pushed_steps > 0 then session_pop_prov_step(s) else s;
+  p1 = if st.pushed_steps > 0 then st.pushed_steps - 1 else 0;
+  empty_f: [FoldNestedFrame] = [];
+  empty_fe: [FamilyEntry] = [];
+  d_fr = FoldNestedFrame(entries: empty_fe, pos: 0, depth: 1, out: empty_fe, cur_key: opt_val_none());
+  st1 = if st.stack.len > 0 {
+    (rest, top) = st.stack.pop() else #empty -> (empty_f, d_fr);
+    t_out = if top.cur_key.valid { top.out.push(FamilyEntry(key: top.cur_key.val, val: folded)) } else {
+      top.out
+    };
+    st with { stack = rest.push(top with { cur_key = opt_val_none(), out = t_out }), pushed_steps = p1 }
+  } else { st with { pushed_steps = p1 } };
+  drive_fold_nested_trampoline(s1, h, st1, frames)
+}
+
+/// Starts a closure-based `Term::Fold` on the flat trampoline (`start_fold_closure`).
+start_fold_closure(
+  s: EvalSession,
+  h: EvalHooks,
+  fold_tid: OptTermId,
+  source: ValId,
+  func: ValId,
+  consumes_atoms: bool,
+  identity: OptVal,
+  depth: int,
+  policy: FoldPolicy,
+  frames: [Frame],
+) -> EvalBreakFrameRes = if depth <= 0 { #brk(s, #err(#invalidDepth(depth, 0)), frames) } else {
+  (st1, fa1, fid) = family_ensure_id(s.store, s.families, source);
+  s1 = s with { store = st1, families = fa1 };
+  if !fid.valid { #brk(s1, #err(#typeMismatch(#add)), frames) } else if depth == 1 {
+    start_fold_flat_closure(s1, h, fold_tid, fid.fid, func, consumes_atoms, identity, policy, frames)
+  } else {
+    match call_materialize_family_id(s1, h, fid.fid) {
+      #brk(s2, b) -> #brk(s2, b, frames),
+      #ok(s2, outer) -> {
+        st = FoldNestedState(
+          stack: [
+            FoldNestedFrame(
+              entries: ordered_map_entries(s2, outer),
+              pos: 0,
+              depth: 1,
+              out: [],
+              cur_key: opt_val_none(),
+            ),
+          ],
+          pushed_steps: 0,
+          fold_tid:,
+          func:,
+          consumes_atoms:,
+          identity:,
+          target_depth: depth,
+          policy:,
+        );
+        drive_fold_nested_trampoline(s2, h, st, frames)
+      },
+    }
+  }
+};

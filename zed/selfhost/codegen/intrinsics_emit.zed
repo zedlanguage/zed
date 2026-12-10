@@ -1,0 +1,220 @@
+//! SSA lowering rules for `@intrinsic("<id>")` native instructions and `TargetHasIntrinsic`.
+//!
+//! Mirrors: crates/zed-codegen/src/intrinsics_emit.rs
+
+import codegen.abi_map.{ValRepr};
+
+import codegen.intrinsics.{X86IsaFlags, active_tier_for_func, effective_intrinsic_lowering, func_tier_index};
+
+import codegen.intrinsics_emit.dispatch.{
+  TierDispatcherPlan,
+  compute_live_top_funcs,
+  emit_tier_dispatcher_clif,
+  plan_tier_dispatcher,
+};
+
+import codegen.s1_core.clif_ir.{ClifFunction, ClifInst};
+
+import rt.word_atoms.{tag_f64, tag_int, u64_max};
+
+import zir.arr.{contains_int};
+
+import zir.intrinsics.{
+  IntrinsicId,
+  cpu_feat_avx,
+  cpu_feat_avx2,
+  cpu_feat_avx512f,
+  cpu_feat_bmi1,
+  cpu_feat_bmi2,
+  cpu_feat_fma,
+  cpu_feat_lzcnt,
+  cpu_feat_popcnt,
+  cpu_feat_sse41,
+  cpu_feat_sse42,
+};
+
+import zir.intrinsics_tiers.{IntrinsicTag, TargetArch, target_arch_host};
+
+import zir.intrinsics_tiers_mask.{required_feature_mask};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Scalar intrinsic operation classification mirroring `intrinsics_emit::ScalarOp`.
+type ScalarIntrinsicOp = #bitPopcnt
+  | #bitClz
+  | #bitCtz
+  | #bitBswap
+  | #bitBitrev
+  | #bitRotl
+  | #bitRotr
+  | #mathSqrt
+  | #mathAbs
+  | #mathFloor
+  | #mathCeil
+  | #mathTrunc
+  | #mathRoundEven
+  | #mathCopysign
+  | #mathMinIeee
+  | #mathMaxIeee
+  | #mathFma;
+
+/// Maps an [IntrinsicId] to its scalar Cranelift instruction op, or `#none` if non-scalar.
+scalar_op_from_id(id: IntrinsicId) -> ScalarIntrinsicOp | #none = match id {
+  #bitPopcount -> #bitPopcnt,
+  #bitClz -> #bitClz,
+  #bitCtz -> #bitCtz,
+  #bitBswap -> #bitBswap,
+  #bitBitreverse -> #bitBitrev,
+  #bitRotl -> #bitRotl,
+  #bitRotr -> #bitRotr,
+  #mathSqrt -> #mathSqrt,
+  #mathAbs -> #mathAbs,
+  #mathFloor -> #mathFloor,
+  #mathCeil -> #mathCeil,
+  #mathTrunc -> #mathTrunc,
+  #mathRoundEven -> #mathRoundEven,
+  #mathCopysign -> #mathCopysign,
+  #mathMinIeee -> #mathMinIeee,
+  #mathMaxIeee -> #mathMaxIeee,
+  #mathFma -> #mathFma,
+  _ -> #none,
+};
+
+/// Returns `true` iff [op] operates on IEEE `f64` operands.
+scalar_op_is_math(op: ScalarIntrinsicOp) -> bool = match op {
+  #mathSqrt -> true,
+  #mathAbs -> true,
+  #mathFloor -> true,
+  #mathCeil -> true,
+  #mathTrunc -> true,
+  #mathRoundEven -> true,
+  #mathCopysign -> true,
+  #mathMinIeee -> true,
+  #mathMaxIeee -> true,
+  #mathFma -> true,
+  _ -> false,
+};
+
+/// Returns the formal operand arity (`1`, `2`, or `3`) of [op].
+scalar_op_arity(op: ScalarIntrinsicOp) -> int = match op {
+  #bitRotl -> 2,
+  #bitRotr -> 2,
+  #mathCopysign -> 2,
+  #mathMinIeee -> 2,
+  #mathMaxIeee -> 2,
+  #mathFma -> 3,
+  _ -> 1,
+};
+
+/// Returns the unboxed SSA [ValRepr] expected for operands of [op].
+scalar_op_unboxed_repr(op: ScalarIntrinsicOp) -> ValRepr = if scalar_op_is_math(op) { #unboxedF64 } else {
+  #unboxedI64
+};
+
+/// Returns the runtime `Word` tag discriminant guarding boxed operands of [op].
+scalar_op_word_tag(op: ScalarIntrinsicOp) -> int = if scalar_op_is_math(op) { tag_f64() } else { tag_int() };
+
+/// Returns the canonical Cranelift CLIF instruction mnemonic for [op].
+scalar_op_clif_opcode(op: ScalarIntrinsicOp) -> Utf8String = match op {
+  #bitPopcnt -> "popcnt",
+  #bitClz -> "clz",
+  #bitCtz -> "ctz",
+  #bitBswap -> "bswap",
+  #bitBitrev -> "bitrev",
+  #bitRotl -> "rotl",
+  #bitRotr -> "rotr",
+  #mathSqrt -> "sqrt",
+  #mathAbs -> "fabs",
+  #mathFloor -> "floor",
+  #mathCeil -> "ceil",
+  #mathTrunc -> "trunc",
+  #mathRoundEven -> "nearest",
+  #mathCopysign -> "fcopysign",
+  #mathMinIeee -> "fmin",
+  #mathMaxIeee -> "fmax",
+  #mathFma -> "fma",
+};
+
+/// Checks whether [flags] supports every x86-64 capability bit present in [req_mask].
+isa_supports_req_mask(flags: X86IsaFlags, req_mask: int) -> bool {
+  ok1 = (bitAnd(req_mask, cpu_feat_sse41()) == 0 || flags.has_sse41)
+    && (bitAnd(req_mask, cpu_feat_sse42()) == 0 || flags.has_sse42)
+    && (bitAnd(req_mask, cpu_feat_popcnt()) == 0 || flags.has_popcnt)
+    && (bitAnd(req_mask, cpu_feat_lzcnt()) == 0 || flags.has_lzcnt)
+    && (bitAnd(req_mask, cpu_feat_bmi1()) == 0 || flags.has_bmi1);
+  ok2 = (bitAnd(req_mask, cpu_feat_bmi2()) == 0 || flags.has_bmi2)
+    && (bitAnd(req_mask, cpu_feat_avx()) == 0 || flags.has_avx)
+    && (bitAnd(req_mask, cpu_feat_avx2()) == 0 || flags.has_avx2)
+    && (bitAnd(req_mask, cpu_feat_fma()) == 0 || flags.has_fma)
+    && (bitAnd(req_mask, cpu_feat_avx512f()) == 0 || flags.has_avx512f);
+  ok1 && ok2
+}
+
+/// Looks up the `@intrinsic` ID bound to [fid] in [zir], or `#none`.
+zir_intrinsic_of(zir: ZirModule, fid: FuncId) -> IntrinsicId | #none {
+  r = loop i {
+    initial .hit: #none | #some(IntrinsicId) = #none;
+    while i < zir.intrinsics.len && match hit { #none -> true, #some(_) -> false };
+    t = zir.intrinsics[i] else #outOfBounds -> IntrinsicTag(func: -1, id: #bitPopcount);
+    if t.func == fid {
+      hit' = #some(t.id);
+    };
+  }.hit;
+  match r { #none -> #none, #some(id) -> id }
+}
+
+/// Returns `true` iff [caller_fid] inside [zir] can lower [id] directly into a native instruction.
+caller_can_lower_natively(
+  zir: ZirModule,
+  base_flags: X86IsaFlags,
+  caller_fid: FuncId,
+  host_mask: int,
+  id: IntrinsicId,
+) -> bool {
+  tier = active_tier_for_func(zir, caller_fid, host_mask);
+  in_cs = contains_int(zir.cryptosafe_funcs, caller_fid);
+  match effective_intrinsic_lowering(tier.arch, tier, id, in_cs) {
+    #fallbackToZedBody -> false,
+    #nativeInst(info) -> if info.req_mask == 0 { true } else {
+      tidx = func_tier_index(zir, caller_fid);
+      if tidx > 0 && tidx < zir.cpu_tiers.len { bitAnd(tier.req_mask, info.req_mask) == info.req_mask } else {
+        isa_supports_req_mask(base_flags, info.req_mask)
+      }
+    },
+  }
+}
+
+/// Plans CLIF instruction sequence for `PrimOp::TargetHasIntrinsic(id)` on [arch].
+plan_target_has_intrinsic_clif(arch: TargetArch, id: IntrinsicId) -> [ClifInst] {
+  req = required_feature_mask(arch, id);
+  if req == 0 || req == u64_max() {
+    [ClifInst(results: [0], opcode: "iconst.i8", operands: [if req == 0 then "1" else "0"])]
+  } else {
+    [
+      ClifInst(results: [0], opcode: "call", operands: ["zed_rt_cpu_features_mask()"]),
+      ClifInst(results: [1], opcode: "iconst.i64", operands: ["req"]),
+      ClifInst(results: [2], opcode: "band", operands: ["v0", "v1"]),
+      ClifInst(results: [3], opcode: "icmp eq", operands: ["v2", "v1"]),
+    ]
+  }
+}
+
+/// Plans native instruction emission and tier-dispatcher CLIF for a module function.
+intrinsics_emit_summary(zir: ZirModule, fid: FuncId, base_flags: X86IsaFlags, host_mask: int) -> (
+  bool,
+  TierDispatcherPlan | #none,
+  ClifFunction | #none,
+  [bool],
+) {
+  can_pop = caller_can_lower_natively(zir, base_flags, fid, host_mask, #bitPopcount);
+  dplan = plan_tier_dispatcher(zir, fid);
+  dclif = match dplan { #none -> #none, p -> emit_tier_dispatcher_clif("dispatch", p) };
+  om = for i in 0..<zir.funcs.len {
+    match zir_intrinsic_of(zir, i) { #none -> false, _ -> zir.cpu_tiers.len > 0 }
+  };
+  live = compute_live_top_funcs(zir, om);
+  _ = match target_arch_host() { #x86_64 -> 0, #aarch64 -> 1, #armSoftfp -> 2, #wasm32 -> 3, #riscv64 -> 4 };
+  (can_pop, dplan, dclif, live)
+}

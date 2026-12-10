@@ -1,0 +1,121 @@
+//! Native 128-bit SIMD piecewise-linear (PWL) LUT and Newton-Raphson `Rcp`/`Rsqrt`/`Sqrt` IR builders.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math/ir_pwl_newton.rs
+
+import codegen.approx_math.ir_common.{build_unary_simd_loop_clif, elementary_specials_tag};
+
+import codegen.approx_math.model.{PwlTable};
+
+import codegen.approx_math.types.{
+  ApproxFloatKind,
+  NewtonFuncKind,
+  NewtonStrategy,
+  RemezFuncKind,
+  f64_floor,
+  f64_fma,
+  f64_sqrt,
+};
+
+import codegen.s1_core.clif_ir.{ClifFunction, ClifInst};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import num.float.{int_to_f64_exact};
+
+/// Evaluates one scalar value [x] through [table] via clamped coordinate mapping and linear interpolation.
+eval_pwl_scalar(table: PwlTable, x: f64) -> f64 {
+  if x != x { x } else {
+    t_raw = (x - table.lo) * table.inv_step;
+    max_t = int_to_f64_exact(table.segments);
+    t0 = if t_raw < 0.0 then 0.0 else t_raw;
+    t = if t0 > max_t then max_t else t0;
+    fl = f64_floor(t);
+    max_idx = table.segments - 1;
+    idx = loop {
+      initial .k = 0;
+      while k < max_idx && int_to_f64_exact(k + 1) <= fl;
+      k' = k + 1;
+    }.k;
+    frac = t - int_to_f64_exact(idx);
+    y0 = table.entries_f64[idx * 2] else #outOfBounds -> 0.0;
+    dy = table.entries_f64[idx * 2 + 1] else #outOfBounds -> 0.0;
+    f64_fma(dy, frac, y0)
+  }
+}
+
+/// Evaluates Newton-Raphson refined `Rcp`, `Rsqrt`, or `Sqrt` for scalar [x].
+eval_newton_scalar(func: NewtonFuncKind, strategy: NewtonStrategy, x: f64) -> f64 {
+  match strategy {
+    #exactIeeeFallback -> match func { #rcp -> 1.0 / x, #rsqrt -> 1.0 / f64_sqrt(x), #sqrt -> f64_sqrt(x) },
+    #refined(iters) -> match func {
+      #rcp -> {
+        y0 = 1.0 / x;
+        loop i {
+          initial .y = y0;
+          while i < iters;
+          y' = y * f64_fma(-x, y, 2.0);
+        }.y
+      },
+      #rsqrt -> {
+        y0 = 1.0 / f64_sqrt(x);
+        hx = 0.5 * x;
+        loop i {
+          initial .y = y0;
+          while i < iters;
+          y' = y * f64_fma(-hx, y * y, 1.5);
+        }.y
+      },
+      #sqrt -> {
+        y0 = 1.0 / f64_sqrt(x);
+        hx = 0.5 * x;
+        ry = loop i {
+          initial .y = y0;
+          while i < iters;
+          y' = y * f64_fma(-hx, y * y, 1.5);
+        }.y;
+        x * ry
+      },
+    },
+  }
+}
+
+/// Lowers a validated `PwlLut` op into a 128-bit SIMD [ClifFunction].
+build_pwl_lut_ir(
+  symbol: Utf8String,
+  math_func: RemezFuncKind,
+  float_kind: ApproxFloatKind,
+  table: PwlTable,
+  use_fma: bool,
+) -> ClifFunction {
+  fma_op = if use_fma then "fma.f64x2" else "fmul.f64x2";
+  insts = [
+    ClifInst(results: [20], opcode: "pwl.coord", operands: ["v11", fmt_int(table.segments)]),
+    ClifInst(results: [21], opcode: "pwl.gather", operands: ["v1", "v20"]),
+    ClifInst(results: [22], opcode: fma_op, operands: ["v21", "v20", "v21"]),
+    ClifInst(results: [12], opcode: elementary_specials_tag(math_func), operands: ["v11", "v22"]),
+  ];
+  build_unary_simd_loop_clif(symbol, float_kind, use_fma, insts)
+}
+
+/// Lowers a validated `NewtonRefine` op into a 128-bit SIMD [ClifFunction].
+build_newton_refine_ir(
+  symbol: Utf8String,
+  newton_func: NewtonFuncKind,
+  float_kind: ApproxFloatKind,
+  strategy: NewtonStrategy,
+  use_fma: bool,
+) -> ClifFunction {
+  fn_tag = match newton_func { #rcp -> "newton.rcp", #rsqrt -> "newton.rsqrt", #sqrt -> "newton.sqrt" };
+  insts = match strategy {
+    #exactIeeeFallback -> [ClifInst(results: [12], opcode: fn_tag ++ ".exact", operands: ["v11"])],
+    #refined(iters) -> {
+      seed = [ClifInst(results: [20], opcode: fn_tag ++ ".seed", operands: ["v11"])];
+      loop i {
+        initial .acc = seed;
+        while i < iters;
+        acc' = acc.push(ClifInst(results: [21 + i], opcode: fn_tag ++ ".step", operands: ["v11", "v20"]));
+      }.acc
+    },
+  };
+  build_unary_simd_loop_clif(symbol, float_kind, use_fma, insts)
+}

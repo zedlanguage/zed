@@ -1,0 +1,318 @@
+//! Group D1 algebraic laws (Laws 19–20): `EmptySingletonFam` and `DiscardFamFusion`.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_d1.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed, simplifying
+//! empty/singleton lengths, lookups, and concat/union identities (Law 19) and delegating static literal
+//! family discard fusion (Law 20) to `opt.laws.group_d1_fam`.
+
+import opt.laws.clone.{node_span};
+
+import opt.laws.group_a1.{collect_prim_nodes};
+
+import opt.laws.group_b2_helpers.{static_empty_collection};
+
+import opt.laws.group_d1_fam.{apply_discard_fam_fusion_impl};
+
+import opt.laws.guards.{debug_filter_allows, static_failure_atom, value_non_atom_pure};
+
+import opt.laws.index.{ModuleIndex, RegionNodePair, idx_const_i64, idx_const_of, idx_producer, prim_op_eq};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_can_visit,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{batch_emit_const};
+
+import opt.laws.op_mask.{const_val_eq, edge_fact_of, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Re-exports `static_empty_collection` for Group D1b join equivalence helpers.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [vid]: Candidate collection `ValueId`.
+///
+/// ## Returns
+/// `#some(PrimOp)` when statically empty, else `#none`.
+d1_static_empty_collection(m: ZirModule, idx: ModuleIndex, vid: int) -> #none
+  | #some(PrimOp) = static_empty_collection(m, idx, vid);
+
+/// Returns `true` iff two SSA key values [a] and [b] are identical or equal constants.
+local same_key_value(m: ZirModule, idx: ModuleIndex, a: int, b: int) -> bool = a == b
+  || match (idx_const_of(idx, m, a), idx_const_of(idx, m, b)) {
+    (#some(ca), #some(cb)) -> const_val_eq(ca, cb),
+    _ -> false,
+  };
+
+/// Returns `true` iff [vid] is atom-free and carries the expected carrier type for [op].
+local surviving_coll_ok(
+  m: ZirModule,
+  idx: ModuleIndex,
+  op: PrimOp,
+  vid: int,
+) -> bool = if !(static_failure_atom(m, idx, vid) is #none) || vid < 0 || vid >= m.edge_facts.len {
+  false
+} else {
+  ty = edge_fact_of(m, vid).ty;
+  if op is #arrayConcat || op is #seqConcat { match ty { #array(_) -> true, _ -> false } } else {
+    match ty { #set(_) -> true, _ -> false }
+  }
+};
+
+/// Simplifies `∅ ++ x ≡ x` and `x ++ ∅ ≡ x` for `#arrayConcat`, `#seqConcat`, and `#setUnion`.
+local simplify_empty_binary_coll(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  op: PrimOp,
+  lhs: int,
+  rhs: int,
+) -> (bool, int) {
+  expected: PrimOp = match op { #arrayConcat -> #arrayMake, #seqConcat -> #seqMake, _ -> #setMake };
+  lhs_empty = match static_empty_collection(m, idx, lhs) {
+    #some(p) -> prim_op_eq(p, expected),
+    #none -> false,
+  };
+  rhs_empty = match static_empty_collection(m, idx, rhs) {
+    #some(p) -> prim_op_eq(p, expected),
+    #none -> false,
+  };
+  if lhs_empty && surviving_coll_ok(m, idx, op, rhs) { (true, batch_resolve(batch, rhs)) } else if rhs_empty
+    && surviving_coll_ok(m, idx, op, lhs) { (true, batch_resolve(batch, lhs)) } else { (false, -1) }
+}
+
+/// Simplifies `len` of an empty or singleton literal `#arrayMake`/`#setMake`/`#mapMake`.
+local simplify_small_len(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  op: PrimOp,
+  coll: int,
+  span: Span,
+) -> (ZirModule, RewriteBatch, bool, int) {
+  prod = idx_producer(idx, coll);
+  if prod < 0 || prod >= m.nodes.len { (m, batch, false, -1) } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    p_in = node_inputs_arr(m, prod);
+    count = match nd.kind {
+      #prim(#arrayMake) -> if op is #arrayLen && p_in.len <= 1 then p_in.len else -1,
+      #prim(#setMake) -> if op is #setLen && p_in.len <= 1 then p_in.len else -1,
+      #prim(#mapMake) -> if op is #mapLen && p_in.len <= 2 && p_in.len mod 2 == 0 { p_in.len div 2 } else {
+        -1
+      },
+      _ -> -1,
+    };
+    if count < 0 { (m, batch, false, -1) } else {
+      pure_ok = loop i {
+        initial .ok = true;
+        while i < p_in.len && ok;
+        if !value_non_atom_pure(m, idx, get_int(p_in, i, -1)) {
+          ok' = false;
+        };
+      }.ok;
+      if !pure_ok { (m, batch, false, -1) } else {
+        int_f = edge_fact_typed(#int);
+        (m1, b1, _, cv_vid) = batch_emit_const(m, batch, rid, anchor, #int(count), int_f, span);
+        (m1, b1, true, cv_vid)
+      }
+    }
+  }
+}
+
+/// Simplifies `#mapGet` on an empty (`#notFound`) or singleton literal `#mapMake`.
+local simplify_small_map_get(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  map_val: int,
+  key: int,
+  span: Span,
+) -> (ZirModule, RewriteBatch, bool, int) {
+  prod = idx_producer(idx, map_val);
+  if prod < 0 || prod >= m.nodes.len { (m, batch, false, -1) } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    is_mm = match nd.kind { #prim(#mapMake) -> true, _ -> false };
+    if !is_mm { (m, batch, false, -1) } else {
+      pairs = node_inputs_arr(m, prod);
+      if pairs.len == 0 {
+        match config.not_found_atom {
+          #some(sym) -> if value_non_atom_pure(m, idx, key) {
+            (m1, b1, _, nf_vid) = batch_emit_const(
+              m,
+              batch,
+              rid,
+              anchor,
+              #atom(sym),
+              edge_fact_typed(#atomSym(sym)),
+              span,
+            );
+            (m1, b1, true, nf_vid)
+          } else { (m, batch, false, -1) },
+          #none -> (m, batch, false, -1),
+        }
+      } else if pairs.len == 2
+        && value_non_atom_pure(m, idx, key)
+        && value_non_atom_pure(m, idx, get_int(pairs, 0, -1))
+        && same_key_value(m, idx, get_int(pairs, 0, -1), key) {
+        (m, batch, true, batch_resolve(batch, get_int(pairs, 1, -1)))
+      } else { (m, batch, false, -1) }
+    }
+  }
+}
+
+/// Dispatches Law 19 empty/singleton simplifications across len, concat/union, and lookup ops.
+local simplify_empty_singleton(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  op: PrimOp,
+  inputs: [int],
+  span: Span,
+) -> (ZirModule, RewriteBatch, bool, int) = match op {
+  #arrayLen -> if inputs.len == 1 {
+    simplify_small_len(m, idx, batch, rid, anchor, op, get_int(inputs, 0, -1), span)
+  } else { (m, batch, false, -1) },
+  #mapLen -> if inputs.len == 1 {
+    simplify_small_len(m, idx, batch, rid, anchor, op, get_int(inputs, 0, -1), span)
+  } else { (m, batch, false, -1) },
+  #setLen -> if inputs.len == 1 {
+    simplify_small_len(m, idx, batch, rid, anchor, op, get_int(inputs, 0, -1), span)
+  } else { (m, batch, false, -1) },
+  #arrayConcat -> if inputs.len == 2 {
+    (ok, rv) = simplify_empty_binary_coll(m, idx, batch, op, get_int(inputs, 0, -1), get_int(inputs, 1, -1));
+    (m, batch, ok, rv)
+  } else { (m, batch, false, -1) },
+  #seqConcat -> if inputs.len == 2 {
+    (ok, rv) = simplify_empty_binary_coll(m, idx, batch, op, get_int(inputs, 0, -1), get_int(inputs, 1, -1));
+    (m, batch, ok, rv)
+  } else { (m, batch, false, -1) },
+  #setUnion -> if inputs.len == 2 {
+    (ok, rv) = simplify_empty_binary_coll(m, idx, batch, op, get_int(inputs, 0, -1), get_int(inputs, 1, -1));
+    (m, batch, ok, rv)
+  } else { (m, batch, false, -1) },
+  #mapGet -> if inputs.len == 2 {
+    simplify_small_map_get(
+      m,
+      idx,
+      config,
+      batch,
+      rid,
+      anchor,
+      get_int(inputs, 0, -1),
+      get_int(inputs, 1, -1),
+      span,
+    )
+  } else { (m, batch, false, -1) },
+  #arrayGet -> if inputs.len != 2 { (m, batch, false, -1) } else {
+    prod = idx_producer(idx, get_int(inputs, 0, -1));
+    if prod < 0 || prod >= m.nodes.len { (m, batch, false, -1) } else {
+      nd = m.nodes[prod] else #outOfBounds -> default_node();
+      is_am = match nd.kind { #prim(#arrayMake) -> true, _ -> false };
+      elems = node_inputs_arr(m, prod);
+      is_zero = match idx_const_i64(idx, m, get_int(inputs, 1, -1)) { #some(0) -> true, _ -> false };
+      if is_am && elems.len == 1 && is_zero {
+        (m, batch, true, batch_resolve(batch, get_int(elems, 0, -1)))
+      } else { (m, batch, false, -1) }
+    }
+  },
+  _ -> (m, batch, false, -1),
+};
+
+/// Law 19 (`EmptySingletonFam`): empty/singleton family length, lookup, and concat/union laws.
+///
+/// Mirrors `group_d1.rs::apply_empty_singleton_fam`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_empty_singleton_fam(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  ops: [PrimOp] = [#arrayLen, #mapLen, #setLen, #arrayConcat, #seqConcat, #setUnion, #mapGet, #arrayGet];
+  res = loop oi {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while oi < ops.len;
+    op = ops[oi] else #outOfBounds -> #arrayLen;
+    cands = collect_prim_nodes(cur_m, op);
+    inner = loop ci {
+      initial .im = cur_m;
+      initial .ib = cur_b;
+      while ci < cands.len;
+      p = cands[ci] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+      (b1, can_v) = batch_can_visit(ib, p.node);
+      if !can_v {
+        ib' = b1;
+      } else {
+        ins = node_inputs_arr(im, p.node);
+        outs = node_outputs_arr(im, p.node);
+        sp = node_span(im, p.node);
+        if outs.len == 1 && debug_filter_allows(#emptySingletonFam, [sp], config) {
+          (m2, b2, ok, repl) = simplify_empty_singleton(im, idx, config, b1, p.region, p.node, op, ins, sp);
+          if ok {
+            b3 = batch_mark_dead(batch_substitute(b2, get_int(outs, 0, -1), repl), p.node);
+            im' = m2;
+            ib' = batch_record_fire(b3, p.node, #emptySingletonFam, #substitute(p.node, repl), #none);
+          } else {
+            im' = m2;
+            ib' = b2;
+          };
+        } else {
+          ib' = b1;
+        };
+      };
+    };
+    cur_m' = inner.im;
+    cur_b' = inner.ib;
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Law 20 (`DiscardFamFusion`): `discard(fam(D, g), p) ≡ fam({k ∈ D | p(k)}, g)`.
+///
+/// Mirrors `group_d1.rs::apply_discard_fam_fusion`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_discard_fam_fusion(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) = apply_discard_fam_fusion_impl(m, idx, config, batch);

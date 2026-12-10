@@ -1,0 +1,367 @@
+//! Deterministic definedness partial-map fixpoint evaluation under `Pull`, `Rounds`, and `Chaotic` schedules
+//! with transactional port & cache rollback (`zed/selfhost/kernel/fix.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/fix.rs` 1-to-1 (`Rounds`/`Chaotic` runners split to `kernel.fix_schedules`
+//! and waiter graph/heap split to `kernel.fix_waiter`).
+
+import kernel.eval_hooks.{
+  EvalBreakAttemptRes,
+  EvalBreakMapRes,
+  EvalBreakValRes,
+  EvalHooks,
+  call_eval_term_internal,
+  call_family_contains_key,
+  call_materialize_family_id,
+};
+
+import kernel.eval_state.{
+  EvalSession,
+  session_alloc_val,
+  session_consume_fuel,
+  session_miss_atom_for,
+  session_pop_pure_ctx,
+  session_push_pure_ctx,
+  session_sort_keys,
+};
+
+import kernel.eval_types.{
+  ActiveFixEntry,
+  DefinednessSpec,
+  EvalBreak,
+  FixDiscovery,
+  OptFixDiscovery,
+  OptFixTrace,
+};
+
+import kernel.family.{family_get, family_is_unbounded, family_origin_keypath, opt_family_id_some};
+
+import kernel.family_trie.{val_cache_key};
+
+import kernel.fix_attempt.{session_finish_attempt_result, session_lookup_active_fix_value};
+
+import kernel.fix_bounded.{finalize_definedness_cone};
+
+import kernel.fix_schedules.{ConeRunRes, run_definedness_chaotic, run_definedness_rounds};
+
+import kernel.fix_tx.{
+  session_fix_pending_atom,
+  session_in_fix_discovery,
+  session_insert_defined_entry,
+  session_is_fix_active,
+  session_lookup_defined_entry,
+  session_rollback_cache_journal,
+  value_contains_fix_pending,
+};
+
+import kernel.fix_waiter.{CommittedPortBatch};
+
+import kernel.port_tx.{ports_begin_tx};
+
+import kernel.value_coll_sort.{sort_dedup_family};
+
+import kernel.value_ord_traits.{val_eq};
+
+import kernel.value_types.{FamilyEntry, FamilyId, ValId};
+
+/// Stack item for iterative `Pull` schedule DFS (`fix.rs::PullStep`).
+type PullStep = #tryKey(key: ValId) | #retryKey(key: ValId);
+
+/// Unpacked definedness-`fix` spec lookup result.
+type ReadSpecRes = #ok(spec: DefinednessSpec) | #err;
+
+/// Reads the immutable [DefinednessSpec] of [fix_id] (`read_definedness_spec`).
+local read_definedness_spec(s: EvalSession, fix_id: FamilyId) -> ReadSpecRes {
+  nd = family_get(s.families, fix_id);
+  if !nd.valid { #err } else {
+    match nd.node {
+      #definednessFix(sv, kv, dom, step, _, _, sched) -> #ok(
+        DefinednessSpec(self_var: sv, key_var: kv, domain: dom, step:, schedule: sched),
+      ),
+      _ -> #err,
+    }
+  }
+}
+
+/// Evaluates one candidate key [key] of [fix_id] inside a rollback-capable port + cache transaction
+/// (`attempt_definedness_key`).
+attempt_definedness_key(
+  s: EvalSession,
+  h: EvalHooks,
+  fix_id: FamilyId,
+  spec: DefinednessSpec,
+  key: ValId,
+) -> EvalBreakAttemptRes = match session_consume_fuel(s) {
+  #err(e) -> #brk(s, #err(e)),
+  #ok(s0) -> {
+    s_tr = if s0.fix_trace.active {
+      s0 with { fix_trace = OptFixTrace(active: true, trace: s0.fix_trace.trace.push(key)) }
+    } else { s0 };
+    (p1, tx_mark) = ports_begin_tx(s_tr.ports);
+    journal_mark = s_tr.cache_journal.len;
+    saved_opc = s_tr.outer_pending_count;
+    prev_disc = s_tr.fix_discovery;
+    (s_lv, fix_val) = session_alloc_val(s_tr with { ports = p1 }, #lazy(fix_id));
+    local_env = Map().set(spec.self_var.raw, fix_val).set(spec.key_var.raw, key);
+    saved_env = s_lv.env;
+    kp = family_origin_keypath(s_lv.families, fix_id).push(key);
+    s_pre = session_push_pure_ctx(
+      s_lv with {
+        tx_journal_depth = s_lv.tx_journal_depth + 1,
+        fix_discovery = OptFixDiscovery(active: true, disc: FixDiscovery(fix_id:, deps: [], seen: Map())),
+        env = local_env,
+        active_cap_fids = s_lv.active_cap_fids.push(opt_family_id_some(fix_id)),
+        active_fixes = s_lv.active_fixes.push(ActiveFixEntry(fix_id:, key:)),
+      },
+      #fix,
+      kp,
+      true,
+    );
+    ev_res = call_eval_term_internal(s_pre, h, spec.step);
+    (s_after, out_res) = match ev_res { #ok(sa, out) -> (sa, #ok(sa, out)), #err(e) -> (s_pre, #err(e)) };
+    af1 = if s_after.active_fixes.len > 0 {
+      s_after.active_fixes.slice(0, s_after.active_fixes.len - 1)
+    } else { s_after.active_fixes };
+    s_pop = session_pop_pure_ctx(s_after with { active_fixes = af1 });
+    ac1 = if s_pop.active_cap_fids.len > 0 {
+      s_pop.active_cap_fids.slice(0, s_pop.active_cap_fids.len - 1)
+    } else { s_pop.active_cap_fids };
+    deps = if s_pop.fix_discovery.active then s_pop.fix_discovery.disc.deps else [];
+    d1 = if s_pop.tx_journal_depth > 0 then s_pop.tx_journal_depth - 1 else 0;
+    s_restored = s_pop with {
+      active_cap_fids = ac1,
+      env = saved_env,
+      fix_discovery = prev_disc,
+      outer_pending_count = saved_opc,
+      tx_journal_depth = d1,
+    };
+    res_fin = match out_res { #ok(_, o) -> #ok(s_restored, o), #err(e) -> #err(e) };
+    session_finish_attempt_result(s_restored, fix_id, tx_mark, journal_mark, deps, res_fin)
+  },
+};
+
+/// Collects sorted cycle keys from a `gray` map on cycle detection in `Pull` schedule.
+local gray_cycle_keys(s: EvalSession, gray: Map(Utf8String, ValId), cur: ValId) -> [ValId] {
+  g1 = gray.set(val_cache_key(s.store.vals, cur), cur);
+  ks = g1.keys;
+  raw = loop i {
+    initial .out: [ValId] = [];
+    while i < ks.len;
+    out' = out.push(g1.get(ks[i] else #outOfBounds -> "") else #notFound -> ValId(raw: 0));
+  }.out;
+  session_sort_keys(s, raw)
+}
+
+/// Checks deferred dependencies against `gray` for cycles and returns undefined dependencies.
+local check_pull_deps(
+  s: EvalSession,
+  fix_id: FamilyId,
+  cur: ValId,
+  deps: [ValId],
+  gray: Map(Utf8String, ValId),
+) -> (bool, [ValId]) {
+  chk = loop i {
+    initial .undef: [ValId] = [];
+    initial .cycled = false;
+    while i < deps.len && !cycled;
+    d = deps[i] else #outOfBounds -> ValId(raw: 0);
+    dks = val_cache_key(s.store.vals, d);
+    if val_eq(s.store.vals, d, cur) || dks in gray {
+      cycled' = true;
+    } else if !session_lookup_defined_entry(s, fix_id, d).valid {
+      undef' = undef.push(d);
+    };
+  };
+  (chk.cycled, chk.undef)
+}
+
+/// Loop state for [run_definedness_pull].
+local struct PullLoopSt {
+  s: EvalSession,
+  batches: [CommittedPortBatch],
+  stack: [PullStep],
+  gray: Map(Utf8String, ValId),
+  has_brk: bool,
+  brk_v: EvalBreak,
+}
+
+/// Steps [run_definedness_pull] once.
+local step_fix_pull(
+  st: PullLoopSt,
+  h: EvalHooks,
+  fix_id: FamilyId,
+  spec: DefinednessSpec,
+  target: ValId,
+) -> PullLoopSt {
+  empty_p: [PullStep] = [];
+  gray = st.gray;
+  (rest, step) = st.stack.pop() else #empty -> (empty_p, #tryKey(target));
+  match step {
+    #retryKey(cur) -> st with {
+      stack = rest.push(#tryKey(cur)),
+      gray = gray.remove(val_cache_key(st.s.store.vals, cur)),
+    },
+    #tryKey(cur) -> if session_lookup_defined_entry(st.s, fix_id, cur).valid {
+      st with { stack = rest }
+    } else {
+      match attempt_definedness_key(st.s, h, fix_id, spec, cur) {
+        #brk(s1, b) -> st with { s = s1, stack = rest, has_brk = true, brk_v = b },
+        #ok(s1, #defined(val, pushes)) -> {
+          s2 = session_insert_defined_entry(s1, fix_id, cur, val);
+          bs2 = if pushes.len > 0 || s1.provenance.active {
+            st.batches.push(CommittedPortBatch(key: cur, pushes:))
+          } else { st.batches };
+          st with { s = s2, batches = bs2, stack = rest }
+        },
+        #ok(s1, #deferred(deps)) -> {
+          (cycled, undef) = check_pull_deps(s1, fix_id, cur, deps, gray);
+          if cycled {
+            st with {
+              s = s1,
+              stack = rest,
+              has_brk = true,
+              brk_v = #err(#undefinedCycle(gray_cycle_keys(s1, gray, cur))),
+            }
+          } else {
+            gr2 = gray.set(val_cache_key(s1.store.vals, cur), cur);
+            st2 = loop i {
+              initial .acc = rest.push(#retryKey(cur));
+              while i < undef.len;
+              d = undef[undef.len - 1 - i] else #outOfBounds -> ValId(raw: 0);
+              acc' = acc.push(#tryKey(d));
+            }.acc;
+            st with { s = s1, stack = st2, gray = gr2 }
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Evaluates the demanded cone under `FixSchedule::Pull` (`run_definedness_pull`).
+local run_definedness_pull(
+  s: EvalSession,
+  h: EvalHooks,
+  fix_id: FamilyId,
+  spec: DefinednessSpec,
+  target: ValId,
+) -> ConeRunRes {
+  st = loop {
+    initial .cur = PullLoopSt(
+      s:,
+      batches: [],
+      stack: [#tryKey(target)],
+      gray: Map(),
+      has_brk: false,
+      brk_v: #err(#outOfFuel),
+    );
+    while cur.stack.len > 0 && !cur.has_brk;
+    cur' = step_fix_pull(cur, h, fix_id, spec, target);
+  }.cur;
+  if st.has_brk then #brk(st.s, st.brk_v) else #ok(st.s, st.batches)
+}
+
+/// Resolves [target_key] in a definedness `fix` family (`resolve_definedness_key`).
+resolve_definedness_key(
+  s: EvalSession,
+  h: EvalHooks,
+  fix_id: FamilyId,
+  target_key: ValId,
+) -> EvalBreakValRes = if session_in_fix_discovery(s)
+  && value_contains_fix_pending(s.store.vals, target_key) {
+  (s1, pa) = session_fix_pending_atom(s);
+  #ok(s1, pa)
+} else {
+  hit = session_lookup_defined_entry(s, fix_id, target_key);
+  if hit.valid { #ok(s, hit.val) } else if session_is_fix_active(s, fix_id) {
+    session_lookup_active_fix_value(s, h, fix_id, target_key)
+  } else {
+    match read_definedness_spec(s, fix_id) {
+      #err -> #brk(s, #err(#notYetRunnable("fix"))),
+      #ok(spec) -> {
+        dom_res = if spec.domain.valid { call_family_contains_key(s, h, spec.domain.fid, target_key) } else {
+          #ok(s, true)
+        };
+        match dom_res {
+          #brk(s1, b) -> #brk(s1, b),
+          #ok(s1, in_dom) -> if !in_dom {
+            (s2, miss) = session_miss_atom_for(s1, spec.domain.fid);
+            #ok(s2, miss)
+          } else {
+            cone_mark = s1.cache_journal.len;
+            s2 = s1 with { tx_journal_depth = s1.tx_journal_depth + 1 };
+            run_res = match spec.schedule {
+              #pull -> run_definedness_pull(s2, h, fix_id, spec, target_key),
+              #rounds -> run_definedness_rounds(s2, h, fix_id, spec, target_key),
+              #chaotic(seed) -> run_definedness_chaotic(s2, h, fix_id, spec, target_key, seed),
+            };
+            match run_res {
+              #brk(s3, b) -> {
+                s4 = session_rollback_cache_journal(s3, cone_mark);
+                d1 = if s4.tx_journal_depth > 0 then s4.tx_journal_depth - 1 else 0;
+                #brk(s4 with { tx_journal_depth = d1 }, b)
+              },
+              #ok(s3, batches) -> match finalize_definedness_cone(
+                s3,
+                h,
+                fix_id,
+                spec,
+                target_key,
+                cone_mark,
+                batches,
+              ) {
+                #brk(s4, b) -> #brk(s4, b),
+                #ok(s4) -> {
+                  fin = session_lookup_defined_entry(s4, fix_id, target_key);
+                  if fin.valid then #ok(s4, fin.val) else #brk(s4, #err(#undefinedCycle([target_key])))
+                },
+              },
+            }
+          },
+        }
+      },
+    }
+  }
+};
+
+/// Loop state for [materialize_definedness_fix].
+local struct MatFixLoopSt { s: EvalSession, out: [FamilyEntry], has_brk: bool, brk_v: EvalBreak }
+
+/// Steps [materialize_definedness_fix] once for key [k].
+local step_mat_fix(
+  st: MatFixLoopSt,
+  h: EvalHooks,
+  fix_id: FamilyId,
+  k: ValId,
+) -> MatFixLoopSt = match resolve_definedness_key(st.s, h, fix_id, k) {
+  #brk(s2, b) -> st with { s = s2, has_brk = true, brk_v = b },
+  #ok(s2, v) -> st with { s = s2, out = st.out.push(FamilyEntry(key: k, val: v)) },
+};
+
+/// Materializes a finite definedness `fix` family by resolving every key in its domain
+/// (`materialize_definedness_fix`).
+materialize_definedness_fix(s: EvalSession, h: EvalHooks, fix_id: FamilyId) -> EvalBreakMapRes {
+  nd = family_get(s.families, fix_id);
+  if !nd.valid { #brk(s, #err(#notYetRunnable("fix"))) } else {
+    match nd.node {
+      #definednessFix(_, _, dom, _, _, _, _) -> if !dom.valid || family_is_unbounded(s.families, dom.fid) {
+        #brk(s, #err(#unboundedFamily("fix")))
+      } else {
+        match call_materialize_family_id(s, h, dom.fid) {
+          #brk(s1, b) -> #brk(s1, b),
+          #ok(s1, dom_map) -> {
+            df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+            st = loop i {
+              initial .cur = MatFixLoopSt(s: s1, out: [], has_brk: false, brk_v: #err(#outOfFuel));
+              while i < dom_map.len && !cur.has_brk;
+              cur' = step_mat_fix(cur, h, fix_id, (dom_map[i] else #outOfBounds -> df).key);
+            }.cur;
+            if st.has_brk { #brk(st.s, st.brk_v) } else {
+              #ok(st.s, sort_dedup_family(st.s.store.vals, st.out))
+            }
+          },
+        }
+      },
+      _ -> #brk(s, #err(#notYetRunnable("fix"))),
+    }
+  }
+}

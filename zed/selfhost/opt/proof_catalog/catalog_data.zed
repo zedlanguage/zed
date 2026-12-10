@@ -1,0 +1,306 @@
+//! Static 18-entry proof-unlock descriptor definitions for `proof_catalog`.
+//!
+//! Mirrors: crates/zed-opt/src/proof_catalog/catalog.rs character-for-character over live
+//! `opt.strategy.types` so `proof_catalog_digest` produces bit-for-bit identical 32-byte BLAKE3 digests
+//! against Rust `zed_opt::proof_catalog_digest`.
+//!
+//! Invariants: each entry is a constant built from literals only, with the same field values and text as the
+//! Rust constant of the same `OptimizationUnlockId`; exhaustive dispatch covers all 18 variants with zero
+//! wildcards. Complexity: $O(1)$ per entry construction.
+
+import opt.proof_catalog.types.{OptimizationUnlockId, ProofUnlockEntry, StaticProofSource};
+
+/// Supporting proof list for affine vectorization / hyperplane tiling.
+local sup_affine() -> [StaticProofSource] = [#injectivityWitness, #perceusAliasUnique];
+
+/// Descriptor for `#aliasFreeVectorization`.
+local u_alias_free_vec() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #aliasFreeVectorization,
+  name: "alias_free_vectorization",
+  primary_proof: #ddgEdgeRankAndTraceOrder,
+  supporting_proofs: sup_affine(),
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  linked_classical_passes: [#loopVectorize, #slpVectorizer],
+  requires_affine_layout: true,
+  cryptosafe_admissible: true,
+  summary: "Tier-1/2 acyclic DDG + immutable heap + is_affine==true enable EVL SIMD vectorization",
+);
+
+/// Descriptor for `#hyperplaneWavefrontTiling`.
+local u_hyperplane_tiling() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #hyperplaneWavefrontTiling,
+  name: "hyperplane_wavefront_tiling",
+  primary_proof: #ddgEdgeRankAndTraceOrder,
+  supporting_proofs: sup_affine(),
+  classical_cost: #exponentialWorstCase,
+  zed_cost: #oNLogN,
+  linked_classical_passes: [#polyhedralPollyGraphite],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "Verified TraceOrderCert normal.dep>=1 schedules lock-free d-D hyperplane wavefronts",
+);
+
+/// Descriptor for `#zeroCheckBoundedLookback`.
+local u_bounded_lookback() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #zeroCheckBoundedLookback,
+  name: "zero_check_bounded_lookback",
+  primary_proof: #ddgEdgeRankAndTraceOrder,
+  supporting_proofs: [#edgeFactDomain],
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  linked_classical_passes: [#indVarSimplifyScev],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "StaticallyProved SliceLastK/DynamicLookback inside FixedRing elides runtime OOB checks",
+);
+
+/// Descriptor for `#nicheUnboxingI64`.
+local u_niche_i64() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #nicheUnboxingI64,
+  name: "niche_unboxing_i64",
+  primary_proof: #edgeFactDomain,
+  supporting_proofs: [#carrierMask],
+  classical_cost: #oNLogN,
+  zed_cost: #o1,
+  linked_classical_passes: [#mem2RegSroa],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "int[0..=i64::MAX] | #a_1..#a_k unboxes into single I64 register using negative sentinels",
+);
+
+/// Descriptor for `#nicheUnboxingPtr`.
+local u_niche_ptr() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #nicheUnboxingPtr,
+  name: "niche_unboxing_ptr",
+  primary_proof: #carrierMask,
+  supporting_proofs: [],
+  classical_cost: #oN2,
+  zed_cost: #o1,
+  linked_classical_passes: [#argPromotion, #gccIpaSra],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "HeapRc | #a_1..#a_k (k<=7) packs 0 and low-tag bits 0b001..0b111 with zero RC on sentinels",
+);
+
+/// Descriptor for `#nicheUnboxingF64`.
+local u_niche_f64() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #nicheUnboxingF64,
+  name: "niche_unboxing_f64",
+  primary_proof: #edgeFactDomain,
+  supporting_proofs: [#carrierMask],
+  classical_cost: #oNLogN,
+  zed_cost: #o1,
+  linked_classical_passes: [#mem2RegSroa],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "f64[nonNaN] | #atom encodes #atom in canonical quiet NaN bits inside a single F64 register",
+);
+
+/// Descriptor for `#unboxedSingletonWrapper`.
+local u_unboxed_singleton() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #unboxedSingletonWrapper,
+  name: "unboxed_singleton_wrapper",
+  primary_proof: #carrierMask,
+  supporting_proofs: [#rvsdgStructure],
+  classical_cost: #oN2,
+  zed_cost: #o1,
+  linked_classical_passes: [#mem2RegSroa, #argPromotion, #gccIpaSra],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "Sole-constructor #tag(T) erases tag and heap wrapper completely for zero-cost nominal types",
+);
+
+/// Descriptor for `#fastDivInvariantHoist`.
+local u_fast_div() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #fastDivInvariantHoist,
+  name: "fast_div_invariant_hoist",
+  primary_proof: #edgeFactDomain,
+  supporting_proofs: [#rvsdgStructure],
+  classical_cost: #oNLogN,
+  zed_cost: #oN,
+  linked_classical_passes: [#strengthReductionFastDiv],
+  requires_affine_layout: true,
+  cryptosafe_admissible: true,
+  summary: "Loop-invariant d: int[1..] hoists exact (magic, shift) mul-hi replacing hardware idiv",
+);
+
+/// Descriptor for `#boundsCheckElisionOrSingleBranch`.
+local u_bounds_check() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #boundsCheckElisionOrSingleBranch,
+  name: "bounds_check_elision_or_single_branch",
+  primary_proof: #edgeFactDomain,
+  supporting_proofs: [#rvsdgStructure],
+  classical_cost: #exponentialWorstCase,
+  zed_cost: #oN,
+  linked_classical_passes: [#boundsCheckElim, #loopUnswitch],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "0<=i<len + 3-region boundary unswitch elides checks; dynamic indices use UInt(i)<UInt(len)",
+);
+
+/// Descriptor for `#trapElisionDivOverflowNan`.
+local u_trap_elision() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #trapElisionDivOverflowNan,
+  name: "trap_elision_div_overflow_nan",
+  primary_proof: #edgeFactDomain,
+  supporting_proofs: [],
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  linked_classical_passes: [#correlatedValuePropVrp, #sccpIpsccp],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "Domain intervals/congruences elide #divByZero, #intOverflow, and unreachable match arms",
+);
+
+/// Descriptor for `#perceusInPlaceReuse`.
+local u_perceus_reuse() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #perceusInPlaceReuse,
+  name: "perceus_in_place_reuse",
+  primary_proof: #perceusAliasUnique,
+  supporting_proofs: [],
+  classical_cost: #oN3,
+  zed_cost: #oN,
+  linked_classical_passes: [
+    #aliasAnalysisAndersenSteensgaard,
+    #deadStoreElim,
+    #escapeAnalysisStackAlloc,
+    #memCpyOpt,
+  ],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "O(V+E) Perceus AliasClass::Unique, TryReuse, DismantleTake, and REFCOUNT_FRAME replace AA/DSE",
+);
+
+/// Descriptor for `#bijectiveSwizzleFusion`.
+local u_swizzle_fusion() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #bijectiveSwizzleFusion,
+  name: "bijective_swizzle_fusion",
+  primary_proof: #injectivityWitness,
+  supporting_proofs: [#rvsdgStructure],
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  linked_classical_passes: [#loopFusionDeforest, #loopUnroll],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "Bijective ZirLayout remaps fuse pi^-1 into consumers while is_affine guards stride-stepping",
+);
+
+/// Descriptor for `#pureSpeculativeHoist`.
+local u_pure_hoist() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #pureSpeculativeHoist,
+  name: "pure_speculative_hoist",
+  primary_proof: #purityAndLinearState,
+  supporting_proofs: [#rvsdgStructure],
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  linked_classical_passes: [#functionAttrs, #licm, #speculativeExecution],
+  requires_affine_layout: false,
+  cryptosafe_admissible: false,
+  summary: "Explicit Purity + linear State + absence of failure atoms certify exact trap-free hoisting",
+);
+
+/// Descriptor for `#structuralRvsdgControl`.
+local u_structural_rvsdg() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #structuralRvsdgControl,
+  name: "structural_rvsdg_control",
+  primary_proof: #rvsdgStructure,
+  supporting_proofs: [],
+  classical_cost: #oN2,
+  zed_cost: #o1,
+  linked_classical_passes: [#cfgSimplify, #loopSimplifyLcssa, #jumpThreading, #dceAdce],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "Structured Gamma/Theta regions + demand cones eliminate CFG cleanup, LCSSA, and threading",
+);
+
+/// Descriptor for `#calmBarrierElimination`.
+local u_calm_barrier() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #calmBarrierElimination,
+  name: "calm_barrier_elimination",
+  primary_proof: #ddgEdgeRankAndTraceOrder,
+  supporting_proofs: [#terminationAndFuel],
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  linked_classical_passes: [#loopIdiomRecognize],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "CALM monotonicity + TraceOrderCert execute monotone parallel cones without sync barriers",
+);
+
+/// Descriptor for `#eGraphAcFlattening`.
+local u_egraph_ac() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #eGraphAcFlattening,
+  name: "egraph_ac_flattening",
+  primary_proof: #rvsdgStructure,
+  supporting_proofs: [#cryptosafeBarrier],
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  linked_classical_passes: [#instCombineMatchPd, #reassociate, #gvnPre],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "O(m log m) sorted AC multisets + hashconsing + float-taint barrier supersede InstCombine/GVN",
+);
+
+/// Descriptor for `#defunctionalizeAndTrmc`.
+local u_defunc_trmc() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #defunctionalizeAndTrmc,
+  name: "defunctionalize_and_trmc",
+  primary_proof: #terminationAndFuel,
+  supporting_proofs: [#rvsdgStructure],
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  linked_classical_passes: [#tailCallElimContify, #devirtualizeDefunc, #inliner],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "Finite closure-family Gamma dispatch + Value-Hole TRMC + "
+    ++ "contification eliminate indirect frames",
+);
+
+/// Descriptor for `#cryptosafeBranchlessGuard`.
+local u_cryptosafe_ct() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #cryptosafeBranchlessGuard,
+  name: "cryptosafe_branchless_guard",
+  primary_proof: #cryptosafeBarrier,
+  supporting_proofs: [],
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  linked_classical_passes: [
+    #ifConversion,
+    #instructionSelect,
+    #registerAlloc,
+    #peepholeMachineSink,
+    #gccRtlCombine,
+  ],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "@cryptosafe enforces branchless CtSelect and prohibits secret-indexed lookup rewrites",
+);
+
+/// Exhaustive wildcard-free $O(1)$ lookup returning the `ProofUnlockEntry` for [id].
+///
+/// ## Params
+/// - [id]: Target `OptimizationUnlockId`.
+///
+/// ## Returns
+/// Matching `ProofUnlockEntry` descriptor.
+unlock_entry_data(id: OptimizationUnlockId) -> ProofUnlockEntry = match id {
+  #aliasFreeVectorization -> u_alias_free_vec(),
+  #hyperplaneWavefrontTiling -> u_hyperplane_tiling(),
+  #zeroCheckBoundedLookback -> u_bounded_lookback(),
+  #nicheUnboxingI64 -> u_niche_i64(),
+  #nicheUnboxingPtr -> u_niche_ptr(),
+  #nicheUnboxingF64 -> u_niche_f64(),
+  #unboxedSingletonWrapper -> u_unboxed_singleton(),
+  #fastDivInvariantHoist -> u_fast_div(),
+  #boundsCheckElisionOrSingleBranch -> u_bounds_check(),
+  #trapElisionDivOverflowNan -> u_trap_elision(),
+  #perceusInPlaceReuse -> u_perceus_reuse(),
+  #bijectiveSwizzleFusion -> u_swizzle_fusion(),
+  #pureSpeculativeHoist -> u_pure_hoist(),
+  #structuralRvsdgControl -> u_structural_rvsdg(),
+  #calmBarrierElimination -> u_calm_barrier(),
+  #eGraphAcFlattening -> u_egraph_ac(),
+  #defunctionalizeAndTrmc -> u_defunc_trmc(),
+  #cryptosafeBranchlessGuard -> u_cryptosafe_ct(),
+};

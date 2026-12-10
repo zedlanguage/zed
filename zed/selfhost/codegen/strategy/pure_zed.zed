@@ -1,0 +1,295 @@
+//! Compact `R9` Pure-Zed self-hosted backend lowering pipeline and fail-closed target validator.
+//!
+//! Mirrors: crates/zed-codegen/src/strategy/pure_zed.rs
+
+import codegen.strategy.catalog.{ComplexityClass, LoweringPhase, lowering_phase_rank};
+
+import codegen.strategy.profiles.{target_profile};
+
+import codegen.strategy.targets.{
+  DitSupport,
+  TargetKind,
+  TargetProfile,
+  dit_support_tag,
+  target_kind_tag,
+  validate_speculation_policy,
+};
+
+import codegen.strategy.validate.{StrategyValidationError};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+/// Canonical BLAKE3 domain tag for [ValidatedPureZedPlan] digests.
+PURE_ZED_PLAN_DOMAIN = "zed.codegen.pure_zed_plan.v1";
+
+/// Exhaustive 8-variant pass identifier for Zed's compact self-hosted `R9` backend.
+///
+/// ## Variants
+/// - [#rvsdgLegalize]..[#directObjectEmit]: All 8 pure-Zed passes (`1..=8`).
+type PureZedPassId = #rvsdgLegalize
+  | #proofTrivializedLower
+  | #compactSsaOpt
+  | #tileAndSwizzleAddr
+  | #cryptosafeDitGuard
+  | #tableDrivenISel
+  | #linearScanRegAlloc
+  | #directObjectEmit;
+
+/// Returns all 8 [PureZedPassId] variants in canonical declaration order.
+///
+/// ## Returns
+/// 8-element `[PureZedPassId]`.
+all_pure_zed_passes() -> [PureZedPassId] = [
+  #rvsdgLegalize,
+  #proofTrivializedLower,
+  #compactSsaOpt,
+  #tileAndSwizzleAddr,
+  #cryptosafeDitGuard,
+  #tableDrivenISel,
+  #linearScanRegAlloc,
+  #directObjectEmit,
+];
+
+/// Returns the stable discriminant byte (`1..=8`) for [id].
+///
+/// ## Params
+/// - [id]: Pure-Zed pass identifier.
+///
+/// ## Returns
+/// Tag in `1..=8`.
+pure_zed_pass_tag(id: PureZedPassId) -> int = match id {
+  #rvsdgLegalize -> 1,
+  #proofTrivializedLower -> 2,
+  #compactSsaOpt -> 3,
+  #tileAndSwizzleAddr -> 4,
+  #cryptosafeDitGuard -> 5,
+  #tableDrivenISel -> 6,
+  #linearScanRegAlloc -> 7,
+  #directObjectEmit -> 8,
+};
+
+/// Complete survey descriptor for one [PureZedPassId].
+///
+/// ## Fields
+/// - [id]: Pass identifier.
+/// - [name]: Canonical stable pass name.
+/// - [phase]: Ordered lowering phase (`0..=6`).
+/// - [complexity]: Compile-time complexity class.
+/// - [requires_fpu]: Hardware FPU requirement flag.
+/// - [secret_safe]: `@cryptosafe` admissibility flag.
+struct PureZedPassDescriptor {
+  id: PureZedPassId,
+  name: Utf8String,
+  phase: LoweringPhase,
+  complexity: ComplexityClass,
+  requires_fpu: bool,
+  secret_safe: bool,
+}
+
+/// Exhaustive wildcard-free `O(1)` descriptor lookup for [id].
+///
+/// ## Params
+/// - [id]: Pure-Zed pass identifier.
+///
+/// ## Returns
+/// Complete [PureZedPassDescriptor].
+pure_zed_pass_descriptor(id: PureZedPassId) -> PureZedPassDescriptor = match id {
+  #rvsdgLegalize -> PureZedPassDescriptor(
+    id:,
+    name: "pure_zed.rvsdg_legalize",
+    phase: #midZirLegalize,
+    complexity: #oN,
+    requires_fpu: false,
+    secret_safe: true,
+  ),
+  #proofTrivializedLower -> PureZedPassDescriptor(
+    id:,
+    name: "pure_zed.proof_trivialized_lower",
+    phase: #dialectConvert,
+    complexity: #oN,
+    requires_fpu: false,
+    secret_safe: true,
+  ),
+  #compactSsaOpt -> PureZedPassDescriptor(
+    id:,
+    name: "pure_zed.compact_ssa_opt",
+    phase: #midEndOpt,
+    complexity: #oN,
+    requires_fpu: false,
+    secret_safe: true,
+  ),
+  #tileAndSwizzleAddr -> PureZedPassDescriptor(
+    id:,
+    name: "pure_zed.tile_and_swizzle_addr",
+    phase: #tileAndVectorize,
+    complexity: #oNLogN,
+    requires_fpu: false,
+    secret_safe: true,
+  ),
+  #cryptosafeDitGuard -> PureZedPassDescriptor(
+    id:,
+    name: "pure_zed.cryptosafe_dit_guard",
+    phase: #tileAndVectorize,
+    complexity: #oN,
+    requires_fpu: false,
+    secret_safe: true,
+  ),
+  #tableDrivenISel -> PureZedPassDescriptor(
+    id:,
+    name: "pure_zed.table_driven_isel",
+    phase: #instructionSelect,
+    complexity: #oN,
+    requires_fpu: false,
+    secret_safe: true,
+  ),
+  #linearScanRegAlloc -> PureZedPassDescriptor(
+    id:,
+    name: "pure_zed.linear_scan_regalloc",
+    phase: #registerAllocate,
+    complexity: #oNLogN,
+    requires_fpu: false,
+    secret_safe: true,
+  ),
+  #directObjectEmit -> PureZedPassDescriptor(
+    id:,
+    name: "pure_zed.direct_object_emit",
+    phase: #frameAbiEmit,
+    complexity: #oN,
+    requires_fpu: false,
+    secret_safe: true,
+  ),
+};
+
+/// Returns the compact 7-pass default pure-Zed `R9` backend pipeline.
+///
+/// ## Returns
+/// 7-element `[PureZedPassId]`.
+pure_zed_default_pipeline() -> [PureZedPassId] = [
+  #rvsdgLegalize,
+  #proofTrivializedLower,
+  #compactSsaOpt,
+  #tileAndSwizzleAddr,
+  #tableDrivenISel,
+  #linearScanRegAlloc,
+  #directObjectEmit,
+];
+
+/// Returns the `@cryptosafe` 8-pass pure-Zed `R9` backend pipeline with DIT guard.
+///
+/// ## Returns
+/// 8-element `[PureZedPassId]`.
+pure_zed_cryptosafe_pipeline() -> [PureZedPassId] = [
+  #rvsdgLegalize,
+  #proofTrivializedLower,
+  #compactSsaOpt,
+  #tileAndSwizzleAddr,
+  #cryptosafeDitGuard,
+  #tableDrivenISel,
+  #linearScanRegAlloc,
+  #directObjectEmit,
+];
+
+/// Content-addressed certified pure-Zed `R9` lowering plan.
+///
+/// ## Fields
+/// - [target]: Target architecture.
+/// - [is_cryptosafe]: Whether `@cryptosafe` enforcement is active.
+/// - [dit_support]: Target constant-time timing mechanism.
+/// - [phases_mask]: Bitmask of [LoweringPhase]s present.
+/// - [plan_digest]: Canonical 32-byte BLAKE3 [Digest].
+/// - [passes]: Certified pass sequence.
+struct ValidatedPureZedPlan {
+  target: TargetKind,
+  is_cryptosafe: bool,
+  dit_support: DitSupport,
+  phases_mask: int,
+  plan_digest: Digest,
+  passes: [PureZedPassId],
+}
+
+/// Validates a custom pure-Zed `R9` pass schedule against [profile] in `O(N)`.
+///
+/// Matches Rust `zed_codegen::strategy::validate_pure_zed_custom_plan` byte-for-byte.
+///
+/// ## Params
+/// - [profile]: Target capability profile.
+/// - [passes]: Candidate pure-Zed pass sequence.
+/// - [is_cryptosafe]: Whether `@cryptosafe` rules apply.
+///
+/// ## Returns
+/// `#ok(ValidatedPureZedPlan)` or `#err(StrategyValidationError)`.
+validate_pure_zed_custom_plan(profile: TargetProfile, passes: [PureZedPassId], is_cryptosafe: bool) -> #ok(
+  ValidatedPureZedPlan,
+)
+  | #err(StrategyValidationError) {
+  match validate_speculation_policy(profile) {
+    #err(reason) -> #err(#invalidSpeculationPolicy(profile.kind, reason)),
+    #ok -> if passes.len == 0 { #err(#emptyPipeline) } else {
+      h0 = hasher_with_domain(PURE_ZED_PLAN_DOMAIN).write_bytes(
+        [target_kind_tag(profile.kind), if is_cryptosafe then 1 else 0, dit_support_tag(profile.dit_support)],
+      );
+      res = loop i {
+        initial .h = h0;
+        initial .mask = 0;
+        initial .prev: #none | #some(LoweringPhase) = #none;
+        initial .has_ct = false;
+        initial .err: #none | #some(StrategyValidationError) = #none;
+        while i < passes.len && match err { #none -> true, #some(_) -> false };
+        pass = passes[i] else #outOfBounds -> #rvsdgLegalize;
+        pdesc = pure_zed_pass_descriptor(pass);
+        pr = lowering_phase_rank(pdesc.phase);
+        bad_order = match prev { #none -> false, #some(pp) -> pr < lowering_phase_rank(pp) };
+        if bad_order {
+          pp_val = match prev { #none -> pdesc.phase, #some(pp) -> pp };
+          err' = #some(#illegalPureZedPhaseOrder(i, pp_val, pdesc.phase));
+        } else {
+          if pass == #cryptosafeDitGuard {
+            has_ct' = true;
+          };
+          mask' = bitOr(mask, shl(1, pr));
+          h' = h.write_bytes([pure_zed_pass_tag(pass), pr]).write_str(pdesc.name);
+          prev' = #some(pdesc.phase);
+        };
+      };
+      match res.err {
+        #some(e) -> #err(e),
+        #none -> {
+          last_pass = passes[passes.len - 1] else #outOfBounds -> #rvsdgLegalize;
+          if is_cryptosafe && !res.has_ct {
+            #err(#missingPureZedCryptosafeGuard(profile.kind))
+          } else if last_pass != #directObjectEmit {
+            #err(#missingPureZedDirectObjectEmit(profile.kind))
+          } else {
+            #ok(
+              ValidatedPureZedPlan(
+                target: profile.kind,
+                is_cryptosafe:,
+                dit_support: profile.dit_support,
+                phases_mask: res.mask,
+                plan_digest: res.h.finish,
+                passes:,
+              ),
+            )
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Validates the canonical pure-Zed `R9` backend pipeline for [target] in `O(N)`.
+///
+/// ## Params
+/// - [target]: Target architecture kind.
+/// - [is_cryptosafe]: Whether `@cryptosafe` enforcement is active.
+///
+/// ## Returns
+/// `#ok(ValidatedPureZedPlan)` or `#err(StrategyValidationError)`.
+validate_pure_zed_plan(target: TargetKind, is_cryptosafe: bool) -> #ok(ValidatedPureZedPlan)
+  | #err(StrategyValidationError) {
+  profile = target_profile(target);
+  passes = if is_cryptosafe then pure_zed_cryptosafe_pipeline() else pure_zed_default_pipeline();
+  validate_pure_zed_custom_plan(profile, passes, is_cryptosafe)
+}

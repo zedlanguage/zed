@@ -1,0 +1,319 @@
+//! Deterministic backoff equality-saturation scheduler (`BackoffScheduler`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/scheduler.rs in pure `SyntaxMode::DotAssign` Zed. Executes read-only
+//! e-matching -> guarded RHS instantiation -> constant folding -> n-ary AC reduction -> deferred `rebuild`
+//! waves with per-rule exponential match-cap backoff, `@cryptosafe` secret/wipe protection, strict IEEE float
+//! isolation, and optional static weak term-acyclicity admission.
+//!
+//! Invariants: each iteration matches against a read-only index before any write; resource-limit errors
+//! become stop reasons instead of failures; the result is deterministic for equal inputs. Complexity: at most
+//! `max_iterations` iterations, each bounded by `max_vm_steps` per rule plus one rebuild.
+
+import opt.egraph.acyclicity.{adm_err_is_ok, check_weak_term_acyclicity};
+
+import opt.egraph.analysis.{EClassData, eclass_data_empty, mr_explicit};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.ematch_vm_ops.{EGraphIndex, EmatchHit, egraph_index_build, ematch_hit_empty};
+
+import opt.egraph.fold.{FoldPassResult, apply_const_folds};
+
+import opt.egraph.fold_ac.{apply_nary_ac_reductions};
+
+import opt.egraph.fold_ops.{
+  SaturationError,
+  SaturationReport,
+  SchedulerConfig,
+  TaintState,
+  map_limit_stop,
+  sat_err_admission,
+  sat_err_egraph,
+  sat_err_ematch,
+  sat_err_is_ok,
+  sat_err_ok,
+  saturation_report_zero,
+  scheduler_config_default,
+  scheduler_config_validate,
+  stop_iter_limit,
+  stop_merge_limit,
+  stop_saturated,
+  stop_vm_step_limit,
+  taint_apply_merge_flip_seeds,
+  taint_build,
+  taint_collect_merge_flip_seeds,
+};
+
+import opt.egraph.node_limits.{eg_err_is_ok};
+
+import opt.egraph.pat.{EmatchError, em_err_is_ok, em_err_ok};
+
+import opt.egraph.pat_ops.{epat_instantiate};
+
+import opt.egraph.rebuild.{eg_rebuild, eg_union};
+
+import opt.egraph.rules.{EGraphRewriteRule};
+
+import ds.union_find.{uf_find_immutable};
+
+import opt.egraph.scheduler_ops.{
+  CompiledRule,
+  MatchBatch,
+  check_rule_hit_guards,
+  compile_rules,
+  compiled_rule_empty,
+  fast_forward_banned,
+  match_batch_empty,
+  match_iteration,
+  unban_if_all_banned,
+};
+
+/// Deterministic backoff-based equality-saturation scheduler.
+///
+/// ## Fields
+/// - [config]: validated `SchedulerConfig`.
+struct BackoffScheduler { config: SchedulerConfig }
+
+/// Output of [backoff_saturate].
+///
+/// ## Fields
+/// - [eg]: saturated (or budget-stopped) `EGraph`.
+/// - [report]: `SaturationReport` metrics and termination reason.
+/// - [err]: `SaturationError` (`tag == 0` on success).
+struct SaturationResult { eg: EGraph, report: SaturationReport, err: SaturationError }
+
+/// Creates a validated [BackoffScheduler] from [config].
+///
+/// ## Params
+/// - [config]: desired `SchedulerConfig`.
+///
+/// ## Returns
+/// Tuple `(scheduler, err)` with `err.tag == 0` when valid.
+backoff_scheduler_new(config: SchedulerConfig) -> (BackoffScheduler, EmatchError) {
+  verr = scheduler_config_validate(config);
+  if !em_err_is_ok(verr) { (BackoffScheduler(config: scheduler_config_default()), verr) } else {
+    (BackoffScheduler(config:), em_err_ok())
+  }
+}
+
+/// Applies one guarded rule hit [hit] onto [eg], updating taint and report counters.
+///
+/// ## Params
+/// - [config]: active `SchedulerConfig`.
+/// - [eg]: active `EGraph`.
+/// - [taint]: active `TaintState`.
+/// - [cr]: matched `CompiledRule`.
+/// - [hit]: matched `EmatchHit`.
+/// - [report]: active `SaturationReport`.
+///
+/// ## Returns
+/// Tuple `(updated_eg, updated_taint, updated_report, merged_new, err)`.
+local apply_rule_hit(
+  config: SchedulerConfig,
+  eg: EGraph,
+  taint: TaintState,
+  cr: CompiledRule,
+  hit: EmatchHit,
+  report: SaturationReport,
+) -> (EGraph, TaintState, SaturationReport, bool, SaturationError) {
+  root = uf_find_immutable(eg.uf, hit.root);
+  (allowed, ret_wipe, ret_float) = check_rule_hit_guards(eg, taint, cr, root, hit.subst, config.active_flags);
+  if !allowed {
+    (eg, taint, report with { skipped_by_guard = report.skipped_by_guard + 1 }, false, sat_err_ok())
+  } else {
+    ins = epat_instantiate(cr.rule.rhs, eg, hit.subst, cr.program.var_slots);
+    if !eg_err_is_ok(ins.err) {
+      (sr, se) = map_limit_stop(ins.err);
+      rep2 = if sat_err_is_ok(se) then report with { stop_reason = sr } else report;
+      (ins.eg, taint, rep2, false, se)
+    } else {
+      rhs_cid = ins.id;
+      rdata: EClassData = ins.eg.classes[rhs_cid] else #outOfBounds -> eclass_data_empty();
+      rhs_float = cr.rhs_has_float || ret_float || rdata.const_val.tag == 3 || rdata.const_val.tag == 4;
+      rhs_wipe = cr.rhs_has_wipe || ret_wipe || rdata.has_wipe;
+      seeds = taint_collect_merge_flip_seeds(taint, ins.eg, root, rhs_cid, rhs_float, rhs_wipe);
+      u = eg_union(ins.eg, root, rhs_cid, mr_explicit(cr.rule.id, cr.rule.safety));
+      if !eg_err_is_ok(u.err) {
+        if u.err.tag == 8 {
+          rep2 = report with { skipped_by_guard = report.skipped_by_guard + 1 };
+          (u.eg, taint, rep2, false, sat_err_ok())
+        } else { (u.eg, taint, report, false, sat_err_egraph(u.err)) }
+      } else if u.merged {
+        t2 = taint_apply_merge_flip_seeds(taint, u.eg, u.leader, seeds);
+        tm = report.total_merges + 1;
+        sr2 = if tm >= config.max_total_merges then stop_merge_limit() else 0;
+        rep2 = report with { total_merges = tm, rule_merges = report.rule_merges + 1, stop_reason = sr2 };
+        (u.eg, t2, rep2, true, sat_err_ok())
+      } else { (u.eg, taint, report, false, sat_err_ok()) }
+    }
+  }
+}
+
+/// Applies all matched rule batches, exact constant folding, and n-ary AC reductions for one wave.
+///
+/// ## Params
+/// - [config]: active `SchedulerConfig`.
+/// - [eg]: active `EGraph`.
+/// - [index]: canonical `EGraphIndex`.
+/// - [taint]: active `TaintState`.
+/// - [compiled]: active `CompiledRule` array.
+/// - [batches]: matched `MatchBatch`es from `match_iteration`.
+/// - [report]: active `SaturationReport`.
+///
+/// ## Returns
+/// Tuple `(updated_eg, updated_report, iter_merges, err)`.
+local apply_iteration(
+  config: SchedulerConfig,
+  eg: EGraph,
+  index: EGraphIndex,
+  taint: TaintState,
+  compiled: [CompiledRule],
+  batches: [MatchBatch],
+  report: SaturationReport,
+) -> (EGraph, SaturationReport, int, SaturationError) {
+  rb = loop bi {
+    initial .g = eg;
+    initial .ts = taint;
+    initial .rep = report;
+    initial .merges = 0;
+    initial .err = sat_err_ok();
+    while bi < batches.len && rep.stop_reason == 0 && sat_err_is_ok(err);
+    batch = batches[bi] else #outOfBounds -> match_batch_empty();
+    cr = compiled[batch.rule_idx] else #outOfBounds -> compiled_rule_empty();
+    inner = loop hi {
+      initial .g2 = g;
+      initial .t2 = ts;
+      initial .r2 = rep;
+      initial .m2 = merges;
+      initial .e2 = sat_err_ok();
+      while hi < batch.hits.len && r2.stop_reason == 0 && sat_err_is_ok(e2);
+      hit = batch.hits[hi] else #outOfBounds -> ematch_hit_empty();
+      (g3, t3, r3, merged, e3) = apply_rule_hit(config, g2, t2, cr, hit, r2);
+      g2' = g3;
+      t2' = t3;
+      r2' = r3;
+      e2' = e3;
+      if merged {
+        m2' = m2 + 1;
+      };
+    };
+    g' = inner.g2;
+    ts' = inner.t2;
+    rep' = inner.r2;
+    merges' = inner.m2;
+    err' = inner.e2;
+  };
+  if !sat_err_is_ok(rb.err) || rb.rep.stop_reason != 0 { (rb.g, rb.rep, rb.merges, rb.err) } else {
+    cf = if config.enable_const_fold { apply_const_folds(rb.g, index, rb.ts, config, rb.rep) } else {
+      FoldPassResult(eg: rb.g, taint: rb.ts, report: rb.rep, merges: 0, err: sat_err_ok())
+    };
+    m1 = rb.merges + cf.merges;
+    if !sat_err_is_ok(cf.err) || cf.report.stop_reason != 0 {
+      (cf.eg, cf.report, m1, cf.err)
+    } else if config.enable_ac_reduce {
+      ac = apply_nary_ac_reductions(cf.eg, index, cf.taint, config, cf.report);
+      (ac.eg, ac.report, m1 + ac.merges, ac.err)
+    } else { (cf.eg, cf.report, m1, sat_err_ok()) }
+  }
+}
+
+/// Executes one full saturation iteration (`unban -> index -> match -> apply -> rebuild`).
+///
+/// ## Params
+/// - [cfg]: active `SchedulerConfig`.
+/// - [eg]: clean `EGraph`.
+/// - [comp]: active `CompiledRule` list.
+/// - [rep]: running `SaturationReport`.
+///
+/// ## Returns
+/// Tuple `(updated_eg, updated_comp, updated_report, err)`.
+local run_sat_iteration(cfg: SchedulerConfig, eg: EGraph, comp: [CompiledRule], rep: SaturationReport) -> (
+  EGraph,
+  [CompiledRule],
+  SaturationReport,
+  SaturationError,
+) {
+  c1 = unban_if_all_banned(comp);
+  rep1 = rep with { iterations = rep.iterations + 1 };
+  index = egraph_index_build(eg);
+  taint = taint_build(eg);
+  (c2, batches, vm_lim, rep2) = match_iteration(cfg, index, c1, rep1);
+  (g2, rep3, imerges, aerr) = apply_iteration(cfg, eg, index, taint, c2, batches, rep2);
+  if !sat_err_is_ok(aerr) { (g2, c2, rep3, aerr) } else if rep3.stop_reason != 0 {
+    rb_end = eg_rebuild(g2);
+    (rb_end.eg, c2, rep3, sat_err_ok())
+  } else {
+    rb = eg_rebuild(g2);
+    if !eg_err_is_ok(rb.err) {
+      (sr, se) = map_limit_stop(rb.err);
+      if !sat_err_is_ok(se) { (rb.eg, c2, rep3, se) } else {
+        (rb.eg, c2, rep3 with { stop_reason = sr }, sat_err_ok())
+      }
+    } else if imerges == 0 && rb.stats.congruence_merges == 0 {
+      (c3, had_banned) = fast_forward_banned(c2);
+      if !had_banned {
+        sr = if vm_lim then stop_vm_step_limit() else stop_saturated();
+        (rb.eg, c3, rep3 with { stop_reason = sr }, sat_err_ok())
+      } else { (rb.eg, c3, rep3, sat_err_ok()) }
+    } else { (rb.eg, c2, rep3, sat_err_ok()) }
+  }
+}
+
+/// Runs deterministic backoff equality saturation on [eg] under [rules].
+///
+/// ## Params
+/// - [sched]: validated [BackoffScheduler].
+/// - [eg]: target `EGraph`.
+/// - [rules]: algebraic and/or custom rewrite rules.
+///
+/// ## Returns
+/// [SaturationResult] containing updated `EGraph`, `SaturationReport`, and error status.
+backoff_saturate(sched: BackoffScheduler, eg: EGraph, rules: [EGraphRewriteRule]) -> SaturationResult {
+  cfg = sched.config;
+  adm = if cfg.check_acyclicity then check_weak_term_acyclicity(rules).err else sat_err_ok().adm_err;
+  if !adm_err_is_ok(adm) {
+    SaturationResult(eg:, report: saturation_report_zero(), err: sat_err_admission(adm))
+  } else {
+    (comp0, cerr) = compile_rules(rules, cfg);
+    if !em_err_is_ok(cerr) {
+      SaturationResult(eg:, report: saturation_report_zero(), err: sat_err_ematch(cerr))
+    } else {
+      // Rebuild dirty input graphs before starting the saturation loop.
+      (eg0, pre_stop, pre_err) = if !eg.clean {
+        rb = eg_rebuild(eg);
+        if !eg_err_is_ok(rb.err) {
+          (sr, se) = map_limit_stop(rb.err);
+          (rb.eg, sr, se)
+        } else { (rb.eg, 0, sat_err_ok()) }
+      } else { (eg, 0, sat_err_ok()) };
+      if !sat_err_is_ok(pre_err) {
+        SaturationResult(eg: eg0, report: saturation_report_zero(), err: pre_err)
+      } else if pre_stop != 0 {
+        rep0 = saturation_report_zero() with { stop_reason = pre_stop };
+        SaturationResult(eg: eg0, report: rep0, err: sat_err_ok())
+      } else {
+        run = loop it {
+          initial .g = eg0;
+          initial .comp = comp0;
+          initial .rep = saturation_report_zero();
+          initial .err = sat_err_ok();
+          while it < cfg.max_iterations && rep.stop_reason == 0 && sat_err_is_ok(err);
+          (g2, c2, r2, e2) = run_sat_iteration(cfg, g, comp, rep);
+          g' = g2;
+          comp' = c2;
+          rep' = r2;
+          err' = e2;
+        };
+        if !sat_err_is_ok(run.err) {
+          SaturationResult(eg: run.g, report: run.rep, err: run.err)
+        } else if run.rep.stop_reason == 0 {
+          SaturationResult(
+            eg: run.g,
+            report: run.rep with { stop_reason = stop_iter_limit() },
+            err: sat_err_ok(),
+          )
+        } else { SaturationResult(eg: run.g, report: run.rep, err: sat_err_ok()) }
+      }
+    }
+  }
+}

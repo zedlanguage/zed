@@ -1,0 +1,288 @@
+//! Static `OptStageDescriptor` definitions (`0..8`), exhaustive $O(1)$ stage lookup, and all 4 canonical mode
+//! optimization pipelines.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/opt_plan_data.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed (with
+//! descriptors `8..16` in `opt.strategy.opt_plan_data_ext`).
+//!
+//! ## Invariants
+//! - Every `@cryptosafe`-safe optimization stage links ONLY classical passes that are themselves
+//!   `@cryptosafe`-safe (checked by [verify_cryptosafe_stage_pass_invariant]).
+
+import opt.strategy.catalog.{pass_entry};
+
+import opt.strategy.opt_plan_data_ext.{
+  s_boundary_unswitch_tiling,
+  s_evl_simd_and_quant_lower,
+  s_fast_div_invariant_hoist,
+  s_par_fork_and_dag_schedule_plan,
+  s_pure_zed_ssa_linear_scan_prep,
+  s_speculative_select_plan,
+  s_trap_and_bounds_elision,
+  s_zed_verify_cert_emit,
+};
+
+import opt.strategy.opt_plan_types.{OptStageDescriptor, OptStageId, OptStrategyMode, all_opt_stages};
+
+/// Returns the descriptor for `Tier1LinearCanonicalizer`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#tier1LinearCanonicalizer`.
+local s_tier1() -> OptStageDescriptor = OptStageDescriptor(
+  id: #tier1LinearCanonicalizer,
+  phase: #tier1Canonicalize,
+  name: "tier1_linear_canonicalizer",
+  complexity: #oN,
+  debug_safe: true,
+  cryptosafe_safe: true,
+  requires_stages: [],
+  linked_classical_passes: [#sccpIpsccp, #dceAdce],
+  linked_proof_unlocks: [#structuralRvsdgControl],
+);
+
+/// Returns the descriptor for `WeldBuilderFusion`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#weldBuilderFusion`.
+local s_weld() -> OptStageDescriptor = OptStageDescriptor(
+  id: #weldBuilderFusion,
+  phase: #fusionAndDeforest,
+  name: "weld_builder_fusion",
+  complexity: #oN,
+  debug_safe: false,
+  cryptosafe_safe: true,
+  requires_stages: [#tier1LinearCanonicalizer],
+  linked_classical_passes: [#loopFusionDeforest, #memCpyOpt],
+  linked_proof_unlocks: [#perceusInPlaceReuse],
+);
+
+/// Returns the descriptor for `BijectiveLayoutDeforest`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#bijectiveLayoutDeforest`.
+local s_deforest() -> OptStageDescriptor = OptStageDescriptor(
+  id: #bijectiveLayoutDeforest,
+  phase: #fusionAndDeforest,
+  name: "bijective_layout_deforest",
+  complexity: #oN,
+  debug_safe: false,
+  cryptosafe_safe: true,
+  requires_stages: [#tier1LinearCanonicalizer],
+  linked_classical_passes: [#loopFusionDeforest],
+  linked_proof_unlocks: [#bijectiveSwizzleFusion],
+);
+
+/// Returns the descriptor for `Tier2AcEGraphSaturation`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#tier2AcEGraphSaturation`.
+local s_egraph() -> OptStageDescriptor = OptStageDescriptor(
+  id: #tier2AcEGraphSaturation,
+  phase: #tier2EGraph,
+  name: "tier2_ac_egraph_saturation",
+  complexity: #oNLogN,
+  debug_safe: false,
+  cryptosafe_safe: true,
+  requires_stages: [#tier1LinearCanonicalizer],
+  linked_classical_passes: [#instCombineMatchPd, #reassociate, #gvnPre],
+  linked_proof_unlocks: [#eGraphAcFlattening],
+);
+
+/// Returns the descriptor for `CostGuidedDagExtract`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#costGuidedDagExtract`.
+local s_extract() -> OptStageDescriptor = OptStageDescriptor(
+  id: #costGuidedDagExtract,
+  phase: #tier2EGraph,
+  name: "cost_guided_dag_extract",
+  complexity: #oNLogN,
+  debug_safe: false,
+  cryptosafe_safe: true,
+  requires_stages: [#tier2AcEGraphSaturation],
+  linked_classical_passes: [#gvnPre],
+  linked_proof_unlocks: [#eGraphAcFlattening],
+);
+
+/// Returns the descriptor for `NewtonSemiringFixpoint`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#newtonSemiringFixpoint`.
+local s_newton() -> OptStageDescriptor = OptStageDescriptor(
+  id: #newtonSemiringFixpoint,
+  phase: #tier2EGraph,
+  name: "newton_semiring_fixpoint",
+  complexity: #oNLogN,
+  debug_safe: false,
+  cryptosafe_safe: false,
+  requires_stages: [#tier1LinearCanonicalizer],
+  linked_classical_passes: [#loopIdiomRecognize],
+  linked_proof_unlocks: [#calmBarrierElimination],
+);
+
+/// Returns the descriptor for `SafeNicheUnboxing`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#safeNicheUnboxing`.
+local s_niche() -> OptStageDescriptor = OptStageDescriptor(
+  id: #safeNicheUnboxing,
+  phase: #proofDrivenUnlocks,
+  name: "safe_niche_unboxing",
+  complexity: #oN,
+  debug_safe: true,
+  cryptosafe_safe: true,
+  requires_stages: [#tier1LinearCanonicalizer],
+  linked_classical_passes: [#mem2RegSroa, #argPromotion],
+  linked_proof_unlocks: [#nicheUnboxingI64, #nicheUnboxingPtr, #nicheUnboxingF64, #unboxedSingletonWrapper],
+);
+
+/// Returns the descriptor for `DdgHyperplaneAndLookback`.
+///
+/// ## Returns
+/// `OptStageDescriptor` for `#ddgHyperplaneAndLookback`.
+local s_ddg() -> OptStageDescriptor = OptStageDescriptor(
+  id: #ddgHyperplaneAndLookback,
+  phase: #proofDrivenUnlocks,
+  name: "ddg_hyperplane_and_lookback",
+  complexity: #oNLogN,
+  debug_safe: false,
+  cryptosafe_safe: true,
+  requires_stages: [#tier1LinearCanonicalizer],
+  linked_classical_passes: [#polyhedralPollyGraphite, #indVarSimplifyScev],
+  linked_proof_unlocks: [#hyperplaneWavefrontTiling, #zeroCheckBoundedLookback],
+);
+
+/// Exhaustive wildcard-free $O(1)$ lookup returning the `OptStageDescriptor` for [id].
+///
+/// ## Params
+/// - [id]: Target `OptStageId`.
+///
+/// ## Returns
+/// Complete `OptStageDescriptor` for [id].
+opt_stage_descriptor(id: OptStageId) -> OptStageDescriptor = match id {
+  #tier1LinearCanonicalizer -> s_tier1(),
+  #weldBuilderFusion -> s_weld(),
+  #bijectiveLayoutDeforest -> s_deforest(),
+  #tier2AcEGraphSaturation -> s_egraph(),
+  #costGuidedDagExtract -> s_extract(),
+  #newtonSemiringFixpoint -> s_newton(),
+  #safeNicheUnboxing -> s_niche(),
+  #ddgHyperplaneAndLookback -> s_ddg(),
+  #trapAndBoundsElision -> s_trap_and_bounds_elision(),
+  #evlSimdAndQuantLower -> s_evl_simd_and_quant_lower(),
+  #fastDivInvariantHoist -> s_fast_div_invariant_hoist(),
+  #boundaryUnswitchTiling -> s_boundary_unswitch_tiling(),
+  #parForkAndDagSchedulePlan -> s_par_fork_and_dag_schedule_plan(),
+  #speculativeSelectPlan -> s_speculative_select_plan(),
+  #pureZedSsaLinearScanPrep -> s_pure_zed_ssa_linear_scan_prep(),
+  #zedVerifyCertEmit -> s_zed_verify_cert_emit(),
+};
+
+/// Returns the canonical 15-stage `R7` E-Graph / full speed optimization pipeline.
+///
+/// ## Returns
+/// Ordered array of 15 `OptStageId` stages.
+r7_egraph_speed_pipeline() -> [OptStageId] = [
+  #tier1LinearCanonicalizer,
+  #weldBuilderFusion,
+  #bijectiveLayoutDeforest,
+  #tier2AcEGraphSaturation,
+  #costGuidedDagExtract,
+  #newtonSemiringFixpoint,
+  #safeNicheUnboxing,
+  #ddgHyperplaneAndLookback,
+  #trapAndBoundsElision,
+  #evlSimdAndQuantLower,
+  #fastDivInvariantHoist,
+  #boundaryUnswitchTiling,
+  #parForkAndDagSchedulePlan,
+  #speculativeSelectPlan,
+  #zedVerifyCertEmit,
+];
+
+/// Returns the canonical 9-stage `R9` compact pure-Zed self-hosted backend optimization pipeline.
+///
+/// ## Returns
+/// Ordered array of 9 `OptStageId` stages.
+r9_pure_zed_pipeline() -> [OptStageId] = [
+  #tier1LinearCanonicalizer,
+  #weldBuilderFusion,
+  #safeNicheUnboxing,
+  #trapAndBoundsElision,
+  #fastDivInvariantHoist,
+  #boundaryUnswitchTiling,
+  #parForkAndDagSchedulePlan,
+  #pureZedSsaLinearScanPrep,
+  #zedVerifyCertEmit,
+];
+
+/// Returns the canonical 4-stage `--debug` location-preserving optimization pipeline.
+///
+/// ## Returns
+/// Ordered array of 4 `OptStageId` stages.
+zed_debug_opt_pipeline() -> [OptStageId] = [
+  #tier1LinearCanonicalizer,
+  #safeNicheUnboxing,
+  #trapAndBoundsElision,
+  #zedVerifyCertEmit,
+];
+
+/// Returns the canonical 10-stage `@cryptosafe` constant-time optimization pipeline.
+///
+/// ## Returns
+/// Ordered array of 10 `OptStageId` stages.
+zed_cryptosafe_opt_pipeline() -> [OptStageId] = [
+  #tier1LinearCanonicalizer,
+  #weldBuilderFusion,
+  #tier2AcEGraphSaturation,
+  #costGuidedDagExtract,
+  #safeNicheUnboxing,
+  #trapAndBoundsElision,
+  #evlSimdAndQuantLower,
+  #fastDivInvariantHoist,
+  #pureZedSsaLinearScanPrep,
+  #zedVerifyCertEmit,
+];
+
+/// Exhaustive wildcard-free $O(1)$ lookup returning the canonical stage slice for [mode].
+///
+/// ## Params
+/// - [mode]: Target `OptStrategyMode`.
+///
+/// ## Returns
+/// Canonical `[OptStageId]` pipeline for [mode].
+opt_pipeline_for_mode(mode: OptStrategyMode) -> [OptStageId] = match mode {
+  #r7EGraphSpeed -> r7_egraph_speed_pipeline(),
+  #r9PureZedBackend -> r9_pure_zed_pipeline(),
+  #debug -> zed_debug_opt_pipeline(),
+  #cryptosafe -> zed_cryptosafe_opt_pipeline(),
+};
+
+/// Verifies the soundness invariant that every `@cryptosafe`-safe optimization stage links ONLY classical
+/// passes that are themselves `@cryptosafe`-safe.
+///
+/// Mirrors the compile-time assertion block in `crates/zed-opt/src/strategy/opt_plan_data.rs`.
+///
+/// ## Returns
+/// `true` iff every `@cryptosafe`-safe stage satisfies the linked-pass soundness invariant.
+verify_cryptosafe_stage_pass_invariant() -> bool {
+  stages = all_opt_stages();
+  loop i {
+    initial .ok = true;
+    while i < stages.len && ok;
+    st = opt_stage_descriptor(stages[i] else #outOfBounds -> #tier1LinearCanonicalizer);
+    if st.cryptosafe_safe {
+      // Every linked classical pass must also be marked cryptosafe-safe.
+      sub_ok = loop j {
+        initial .all_safe = true;
+        while j < st.linked_classical_passes.len && all_safe;
+        cp = st.linked_classical_passes[j] else #outOfBounds -> #mem2RegSroa;
+        if !pass_entry(cp).cryptosafe_safe {
+          all_safe' = false;
+        };
+      }.all_safe;
+      if !sub_ok {
+        ok' = false;
+      };
+    };
+  }.ok
+}

@@ -1,0 +1,396 @@
+//! Auto-split RPC planner composing cut verification, store pins, wire-schema digest pinning, and codegen.
+//!
+//! Mirrors: crates/zed-driver/src/rpc_split/plan.rs (`R7-03b/rpc-split`) in pure `DotAssign` Zed.
+
+import driver.rpc_split.codegen.{emit_split_artifacts};
+
+import driver.rpc_split.types.{
+  CompiledRouteCodec,
+  RpcCutEdge,
+  RpcCutPlanSummary,
+  RpcGraphNode,
+  RpcRouteBinding,
+  RpcSplitError,
+  RpcSplitPlan,
+  RpcSplitRequest,
+  RpcStorePin,
+  RpcWireCodecMode,
+  RpcWireSchemaDigest,
+  dom_rpc_split_plan,
+  dom_rpc_wire_schema,
+  rpc_wire_codec_mode_tag,
+};
+
+import driver.rpc_split.validate.{
+  cut_edge_key,
+  validate_capabilities_and_stores,
+  validate_request_basics,
+  validate_single_route,
+  verify_all_cut_edges_bound,
+  verify_store_pins_on_server,
+};
+
+import driver.s2_core.types.{stage_limits_default};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+import zir.arr.{get_str};
+
+/// Computes the route-specific BLAKE3 [RpcWireSchemaDigest] matching Rust `compute_route_wire_digest`.
+///
+/// ## Params
+/// - [handshake_digest]: Underlying cut handshake digest.
+/// - [grammar_combined_digest]: Staged grammar combined digest.
+/// - [route]: Route binding.
+/// - [wire_mode]: Bijective wire codec mode.
+///
+/// ## Returns
+/// Route-specific [RpcWireSchemaDigest].
+compute_route_wire_digest(
+  handshake_digest: Digest,
+  grammar_combined_digest: Digest,
+  route: RpcRouteBinding,
+  wire_mode: RpcWireCodecMode,
+) -> RpcWireSchemaDigest {
+  d = hasher_with_domain(dom_rpc_wire_schema())
+    .write_tag(1)
+    .write_bytes(handshake_digest.as_bytes)
+    .write_bytes(grammar_combined_digest.as_bytes)
+    .write_tag(rpc_wire_codec_mode_tag(wire_mode))
+    .write_str(route.route_id)
+    .write_str(route.request_keypath)
+    .write_str(route.response_keypath)
+    .write_str(route.request_rule)
+    .write_str(route.response_rule)
+    .write_str(route.required_server_cap)
+    .write_u64(route.max_payload_bytes).finish;
+  RpcWireSchemaDigest(digest: d)
+}
+
+/// Computes the global BLAKE3 [RpcWireSchemaDigest] matching Rust `compute_global_wire_digest`.
+///
+/// ## Params
+/// - [handshake_digest]: Cut handshake digest.
+/// - [grammar_combined_digest]: Staged grammar combined digest.
+/// - [routes]: Sorted compiled routes.
+/// - [store_pins]: Sorted server store pins.
+///
+/// ## Returns
+/// Global [RpcWireSchemaDigest].
+compute_global_wire_digest(
+  handshake_digest: Digest,
+  grammar_combined_digest: Digest,
+  routes: [CompiledRouteCodec],
+  store_pins: [RpcStorePin],
+) -> RpcWireSchemaDigest {
+  h0 = hasher_with_domain(dom_rpc_wire_schema())
+    .write_tag(2)
+    .write_bytes(handshake_digest.as_bytes)
+    .write_bytes(grammar_combined_digest.as_bytes)
+    .write_u64(routes.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < routes.len;
+    h' = match routes[i] {
+      #outOfBounds -> h,
+      r -> h.write_str(r.route_id).write_bytes(r.wire_schema_digest.digest.as_bytes),
+    };
+  }.h;
+  h2 = h1.write_u64(store_pins.len);
+  h3 = loop i {
+    initial .h = h2;
+    while i < store_pins.len;
+    h' = match store_pins[i] {
+      #outOfBounds -> h,
+      p -> h.write_str(p.table_name).write_u64(p.schema_version).write_u64(p.schema_fingerprint),
+    };
+  }.h;
+  RpcWireSchemaDigest(digest: h3.finish)
+}
+
+/// Computes the complete split-plan BLAKE3 digest matching Rust `compute_split_digest`.
+///
+/// ## Params
+/// - [service_name]: Logical service identifier.
+/// - [cut_plan_digest]: Certified cut-plan digest.
+/// - [wire_schema_digest]: Global wire schema digest.
+/// - [client_art_digest]: Client stub artifact digest.
+/// - [server_art_digest]: Server dispatch artifact digest.
+///
+/// ## Returns
+/// 256-bit split-plan [Digest].
+compute_split_digest(
+  service_name: Utf8String,
+  cut_plan_digest: Digest,
+  wire_schema_digest: RpcWireSchemaDigest,
+  client_art_digest: Digest,
+  server_art_digest: Digest,
+) -> Digest = hasher_with_domain(dom_rpc_split_plan())
+  .write_str(service_name)
+  .write_bytes(cut_plan_digest.as_bytes)
+  .write_bytes(wire_schema_digest.digest.as_bytes)
+  .write_bytes(client_art_digest.as_bytes)
+  .write_bytes(server_art_digest.as_bytes).finish;
+
+/// Sorts [routes] lexicographically by `route_id` in `O(n log n)`.
+local sort_routes(routes: [RpcRouteBinding]) -> [RpcRouteBinding] {
+  n = routes.len;
+  if n <= 1 { routes } else {
+    dummy = RpcRouteBinding(
+      route_id: "",
+      request_keypath: "",
+      response_keypath: "",
+      request_rule: "",
+      response_rule: "",
+      required_server_cap: "",
+      max_payload_bytes: 1,
+    );
+    loop {
+      initial .cur = routes;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [RpcRouteBinding] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        merged = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .m: [RpcRouteBinding] = [];
+          while i < mid || j < hi;
+          ra = cur[i] else #outOfBounds -> dummy;
+          rb = cur[j] else #outOfBounds -> dummy;
+          if i < mid && (j >= hi || ra.route_id <= rb.route_id) {
+            m' = m.push(ra);
+            i' = i + 1;
+          } else {
+            m' = m.push(rb);
+            j' = j + 1;
+          };
+        }.m;
+        out' = out.concat(merged);
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Validates all sorted routes in [req] and builds compiled route codecs.
+local compile_route_codecs(req: RpcSplitRequest, server_caps: [Utf8String]) -> #ok([CompiledRouteCodec])
+  | #err(RpcSplitError) {
+  cut_keys = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < req.cut_plan.cut_edges.len;
+    s' = match req.cut_plan.cut_edges[i] {
+      #outOfBounds -> s,
+      ce -> s.insert(cut_edge_key(ce.direction, ce.keypath)),
+    };
+  }.s;
+  srv_cap_set = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < server_caps.len;
+    s' = s.insert(get_str(server_caps, i, ""));
+  }.s;
+  sorted_routes = sort_routes(req.routes);
+  st = loop i {
+    initial seen_r: Set(Utf8String) = Set();
+    initial seen_id: Set(Utf8String) = Set();
+    initial .bound: Set(Utf8String) = Set();
+    initial .codecs: [CompiledRouteCodec] = [];
+    initial .err: RpcSplitError | #none = #none;
+    while i < sorted_routes.len && match err { #none -> true, _ -> false };
+    (nsr, nsi, nb, nc, ne) = match sorted_routes[i] {
+      #outOfBounds -> (seen_r, seen_id, bound, codecs, err),
+      r -> match validate_single_route(r, seen_r, seen_id, cut_keys, bound, req.defined_rules, srv_cap_set) {
+        #err(e) -> (seen_r, seen_id, bound, codecs, e),
+        #ok(t3) -> {
+          (sr2, si2, b2) = t3;
+          rdig = compute_route_wire_digest(
+            req.cut_plan.handshake_digest,
+            req.grammar_combined_digest,
+            r,
+            req.wire_mode,
+          );
+          codec = CompiledRouteCodec(
+            route_id: r.route_id,
+            request_keypath: r.request_keypath,
+            response_keypath: r.response_keypath,
+            request_rule: r.request_rule,
+            response_rule: r.response_rule,
+            wire_mode: req.wire_mode,
+            wire_schema_digest: rdig,
+            required_server_cap: r.required_server_cap,
+            max_payload_bytes: r.max_payload_bytes,
+            taint_on_server_entry: #rpcUntrusted,
+          );
+          (sr2, si2, b2, codecs.push(codec), err)
+        },
+      },
+    };
+    seen_r' = nsr;
+    seen_id' = nsi;
+    bound' = nb;
+    codecs' = nc;
+    err' = ne;
+  };
+  match st.err {
+    #none -> match verify_all_cut_edges_bound(req.cut_plan, st.bound) {
+      #err(e) -> #err(e),
+      #ok -> #ok(st.codecs),
+    },
+    e -> #err(e),
+  }
+}
+
+/// Executes end-to-end pure auto-split client/server RPC planning (`build_rpc_split_plan`).
+build_rpc_split_plan(req: RpcSplitRequest) -> #ok(RpcSplitPlan)
+  | #err(RpcSplitError) = match validate_request_basics(req) {
+  #err(e) -> #err(e),
+  #ok -> match validate_capabilities_and_stores(req) {
+    #err(e) -> #err(e),
+    #ok(boundary) -> match verify_store_pins_on_server(boundary.store_pins, req.cut_plan) {
+      #err(e) -> #err(e),
+      #ok -> match compile_route_codecs(req, boundary.server_caps) {
+        #err(e) -> #err(e),
+        #ok(codecs) -> {
+          global_dig = compute_global_wire_digest(
+            req.cut_plan.handshake_digest,
+            req.grammar_combined_digest,
+            codecs,
+            boundary.store_pins,
+          );
+          (c_stub, s_disp) = emit_split_artifacts(
+            req.service_name,
+            codecs,
+            global_dig,
+            req.cut_plan.handshake_digest,
+            boundary.client_caps,
+            boundary.server_caps,
+            boundary.store_pins,
+          );
+          ridx = loop i {
+            initial .m: Map(Utf8String, int) = Map();
+            while i < codecs.len;
+            m' = match codecs[i] { #outOfBounds -> m, c -> m.set(c.route_id, i) };
+          }.m;
+          sdig = compute_split_digest(
+            req.service_name,
+            req.cut_plan.plan_digest,
+            global_dig,
+            c_stub.artifact_digest,
+            s_disp.artifact_digest,
+          );
+          #ok(
+            RpcSplitPlan(
+              service_name: req.service_name,
+              cut_plan: req.cut_plan,
+              wire_schema_digest: global_dig,
+              routes: codecs,
+              route_index: ridx,
+              client_stub: c_stub,
+              server_dispatch: s_disp,
+              split_digest: sdig,
+            ),
+          )
+        },
+      },
+    },
+  },
+};
+
+/// Constructs the 5-node Corpus `#30` client/server dependency graph.
+local corpus_30_graph_nodes() -> [RpcGraphNode] = [
+  RpcGraphNode(
+    id: 0,
+    name: "main.stdin",
+    authority: #pinClientOnly,
+    secret: false,
+    capability_bearing: false,
+  ),
+  RpcGraphNode(
+    id: 1,
+    name: "main.parseText",
+    authority: #pinFlexible,
+    secret: false,
+    capability_bearing: false,
+  ),
+  RpcGraphNode(
+    id: 2,
+    name: "server.answer",
+    authority: #pinFlexible,
+    secret: false,
+    capability_bearing: false,
+  ),
+  RpcGraphNode(
+    id: 3,
+    name: "server.prices_store",
+    authority: #pinServerOnly,
+    secret: false,
+    capability_bearing: true,
+  ),
+  RpcGraphNode(
+    id: 4,
+    name: "main.stdout",
+    authority: #pinClientOnly,
+    secret: false,
+    capability_bearing: false,
+  ),
+];
+
+/// Builds the canonical Corpus `#30` (`corpus_30_client_server`) auto-split RPC plan pinning `prices` to
+/// `#sideServer` and `main.stdin`/`main.stdout` to `#sideClient`.
+build_corpus_30_split_plan(
+  prices_fp: int,
+  handshake_digest: Digest,
+  plan_digest: Digest,
+  grammar_combined_digest: Digest,
+) -> #ok(RpcSplitPlan) | #err(RpcSplitError) {
+  cut = RpcCutPlanSummary(
+    sides: [#sideClient, #sideClient, #sideServer, #sideServer, #sideClient],
+    cut_edges: [
+      RpcCutEdge(direction: #dirClientToServer, keypath: "api.Request", wire_cost: 8),
+      RpcCutEdge(direction: #dirServerToClient, keypath: "api.Response", wire_cost: 8),
+    ],
+    handshake_digest:,
+    plan_digest:,
+  );
+  pin = RpcStorePin(
+    node_id: 3,
+    table_name: "prices",
+    schema_version: 1,
+    schema_fingerprint: prices_fp,
+    read_write: true,
+    capability_name: "store:prices",
+  );
+  rules = Set().insert("Request").insert("Response").insert("Get").insert("Buy");
+  req = RpcSplitRequest(
+    service_name: "corpus_30_client_server",
+    nodes: corpus_30_graph_nodes(),
+    cut_plan: cut,
+    store_pins: [pin],
+    client_capabilities: ["port:stdin", "port:stdout"],
+    server_capabilities: ["store:prices"],
+    wire_mode: #rpcTextGrammar,
+    grammar_combined_digest:,
+    defined_rules: rules,
+    routes: [
+      RpcRouteBinding(
+        route_id: "api.answer",
+        request_keypath: "api.Request",
+        response_keypath: "api.Response",
+        request_rule: "Request",
+        response_rule: "Response",
+        required_server_cap: "store:prices",
+        max_payload_bytes: 4096,
+      ),
+    ],
+    stage_limits: stage_limits_default(),
+  );
+  build_rpc_split_plan(req)
+}

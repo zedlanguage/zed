@@ -1,0 +1,68 @@
+//! Umbrella entry for native dense, tiled/swizzled, and structured linear-algebra lowering.
+//!
+//! Mirrors: crates/zed-codegen/src/linalg.rs
+
+import codegen.linalg.desc_la.{
+  BatchedMatDesc,
+  DenseMatDesc,
+  LinalgLowerError,
+  ScalarElemType,
+  StructuredKind,
+  TileConfig,
+  VecDesc,
+  dense_mat_row_major,
+  tile_config_default,
+  vec_desc_contiguous,
+};
+
+import codegen.linalg.emit_la.{
+  CompiledLinalgKernel,
+  compile_linalg_kernel_jit,
+  dump_linalg_kernel_clif,
+  emit_linalg_bundle_object,
+  emit_linalg_kernel_object,
+};
+
+import codegen.linalg.plan.{
+  BufferSpan,
+  LinalgKernelOp,
+  LinalgKernelPlan,
+  check_non_aliasing_output,
+  linalg_kernel_plan_new,
+  plan_swizzle_addr_eval,
+  plan_tiled_matmul,
+};
+
+import codegen.linalg.reference.{
+  eval_batched_gemm_f64_ref,
+  eval_dot_f64_ref,
+  eval_gemm_f32_ref,
+  eval_gemm_f64_ref,
+  eval_gemm_i64_ref,
+  eval_gemv_f64_ref,
+  eval_layout_gemm_f64_ref,
+  eval_outer_f64_ref,
+  eval_structured_matmul_f64_ref,
+  eval_structured_matvec_f64_ref,
+};
+
+import codegen.linalg.tiling.{
+  LayoutAccessPlan,
+  SwizzleAddrMode,
+  build_blocked_tiled_layout,
+  check_tile_and_stride_zero_alloc,
+  plan_layout_access,
+  validate_stride_step_eligible,
+  verify_tiled_layout_partition,
+};
+
+/// Smoke-checks dense GEMM planning, CLIF dump, and reference evaluation end-to-end.
+linalg_module_smoke() -> #ok(Utf8String) | #err(LinalgLowerError) {
+  a = dense_mat_row_major(2, 2, #f64);
+  b = dense_mat_row_major(2, 2, #f64);
+  c = dense_mat_row_major(2, 2, #f64);
+  match linalg_kernel_plan_new("gemm_2x2", #gemm(a, b, c)) {
+    #err(e) -> #err(e),
+    #ok(plan) -> dump_linalg_kernel_clif(plan),
+  }
+}

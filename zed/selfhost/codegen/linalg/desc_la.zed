@@ -1,0 +1,223 @@
+//! BLAS-compatible strided matrix/vector descriptors, tile configs, and `O(1)` validation.
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/desc.rs
+
+import codegen.s2_core.bits.{fits_i64, int_str};
+
+import codegen.s2_core.error.{CodegenError};
+
+import zir.layout.error.{LayoutError};
+
+/// Scalar element carrier supported by native linalg kernels.
+type ScalarElemType = #f64 | #f32 | #i64;
+
+/// Element storage width in bytes (`8` for `f64`/`i64`, `4` for `f32`).
+scalar_elem_byte_size(elem: ScalarElemType) -> int = match elem { #f64 -> 8, #f32 -> 4, #i64 -> 8 };
+
+/// Base-2 logarithm of `scalar_elem_byte_size` (`3` or `2`).
+scalar_elem_log2_bytes(elem: ScalarElemType) -> int = match elem { #f64 -> 3, #f32 -> 2, #i64 -> 3 };
+
+/// Matching CLIF SSA type name for [elem].
+scalar_elem_clif_type(elem: ScalarElemType) -> Utf8String = match elem {
+  #f64 -> "f64",
+  #f32 -> "f32",
+  #i64 -> "i64",
+};
+
+/// Canonical Zed carrier name for [elem].
+scalar_elem_as_str(elem: ScalarElemType) -> Utf8String = scalar_elem_clif_type(elem);
+
+/// Deterministic errors emitted during linalg descriptor validation, swizzle certification, or lowering.
+type LinalgLowerError = #negativeStride(Utf8String, int)
+  | #dimensionOverflow(Utf8String)
+  | #nonInjectiveStride(Utf8String, Utf8String)
+  | #outputAliasing(int)
+  | #carrierMismatch(Utf8String, Utf8String, Utf8String)
+  | #dimensionMismatch(Utf8String, Utf8String)
+  | #invalidTileConfig(int, int, int, Utf8String)
+  | #nonAffineSwizzleStrideStep(int)
+  | #layoutErr(LayoutError)
+  | #unsupportedLayout(Utf8String)
+  | #invalidSymbol(Utf8String)
+  | #codegenErr(CodegenError);
+
+/// Cache-blocking tile dimensions `(bm, bn, bk)` for 3-level tiled GEMM.
+struct TileConfig { bm: int, bn: int, bk: int }
+
+/// Default balanced L1 cache tile (`32 x 32 x 32`).
+tile_config_default() -> TileConfig = TileConfig(bm: 32, bn: 32, bk: 32);
+
+/// Validates non-zero tile sizes fitting within signed 64-bit bounds.
+tile_config_validate(tc: TileConfig) -> #ok | #err(LinalgLowerError) {
+  if tc.bm <= 0 || tc.bn <= 0 || tc.bk <= 0 {
+    #err(#invalidTileConfig(tc.bm, tc.bn, tc.bk, "tile dimensions bm, bn, bk must all be >= 1"))
+  } else if !fits_i64(tc.bm) || !fits_i64(tc.bn) || !fits_i64(tc.bk) {
+    #err(#invalidTileConfig(tc.bm, tc.bn, tc.bk, "tile dimension exceeds i64::MAX"))
+  } else { #ok }
+}
+
+/// Matrix structure specialized into dedicated fast-path loops.
+type StructuredKind = #diagonal | #upperTriangular | #lowerTriangular | #symmetric;
+
+/// BLAS-compatible strided 2D dense matrix descriptor (`A[r, c] = base[r*row_stride + c*col_stride]`).
+struct DenseMatDesc { rows: int, cols: int, row_stride: int, col_stride: int, elem: ScalarElemType }
+
+/// Contiguous row-major (`C`-order) matrix descriptor.
+dense_mat_row_major(rows: int, cols: int, elem: ScalarElemType) -> DenseMatDesc {
+  DenseMatDesc(rows:, cols:, row_stride: cols, col_stride: 1, elem:)
+}
+
+/// Contiguous column-major (`Fortran`/BLAS-order) matrix descriptor.
+dense_mat_col_major(rows: int, cols: int, elem: ScalarElemType) -> DenseMatDesc {
+  DenseMatDesc(rows:, cols:, row_stride: 1, col_stride: rows, elem:)
+}
+
+/// General strided 2D matrix descriptor.
+dense_mat_strided(
+  rows: int,
+  cols: int,
+  row_stride: int,
+  col_stride: int,
+  elem: ScalarElemType,
+) -> DenseMatDesc {
+  DenseMatDesc(rows:, cols:, row_stride:, col_stride:, elem:)
+}
+
+/// Checks non-negative 2D strides.
+local validate_nonneg_strides(context: Utf8String, rs: int, cs: int) -> #ok((int, int))
+  | #err(LinalgLowerError) {
+  if rs < 0 { #err(#negativeStride(context, rs)) } else if cs < 0 {
+    #err(#negativeStride(context, cs))
+  } else { #ok((rs, cs)) }
+}
+
+/// Checks exact 2D radix-span injectivity for non-empty `(rows, cols)` and `(rs, cs)`.
+validate_2d_injectivity(context: Utf8String, rows: int, cols: int, rs: int, cs: int) -> #ok
+  | #err(LinalgLowerError) {
+  if rows == 0 || cols == 0 { #ok } else if rows > 1 && rs == 0 {
+    #err(#nonInjectiveStride(context, "rows > 1 with zero row_stride"))
+  } else if cols > 1 && cs == 0 {
+    #err(#nonInjectiveStride(context, "cols > 1 with zero col_stride"))
+  } else if rows > 1 && cols > 1 {
+    s_lo = if rs <= cs then rows else cols;
+    d_lo = if rs <= cs then rs else cs;
+    d_hi = if rs <= cs then cs else rs;
+    span_lo = (s_lo - 1) * d_lo + 1;
+    if !fits_i64(span_lo) { #err(#dimensionOverflow(context)) } else if d_hi < span_lo {
+      #err(
+        #nonInjectiveStride(
+          context,
+          "major stride " ++ int_str(d_hi) ++ " overlaps minor span " ++ int_str(span_lo),
+        ),
+      )
+    } else { #ok }
+  } else { #ok }
+}
+
+/// Minimum element buffer length covering all valid `(r, c)` coordinates (`0` if empty).
+dense_mat_required_elems(d: DenseMatDesc) -> #ok(int) | #err(LinalgLowerError) {
+  match validate_nonneg_strides("DenseMatDesc", d.row_stride, d.col_stride) {
+    #err(e) -> #err(e),
+    #ok((rs, cs)) -> if d.rows == 0 || d.cols == 0 { #ok(0) } else {
+      elems = (d.rows - 1) * rs + (d.cols - 1) * cs + 1;
+      if !fits_i64(elems) then #err(#dimensionOverflow("DenseMatDesc::required_elems")) else #ok(elems)
+    },
+  }
+}
+
+/// Minimum buffer length in bytes (`<= i64::MAX`).
+dense_mat_required_bytes(d: DenseMatDesc) -> #ok(int) | #err(LinalgLowerError) {
+  match dense_mat_required_elems(d) {
+    #err(e) -> #err(e),
+    #ok(elems) -> {
+      bytes = elems * scalar_elem_byte_size(d.elem);
+      if !fits_i64(bytes) then #err(#dimensionOverflow("DenseMatDesc::required_bytes")) else #ok(bytes)
+    },
+  }
+}
+
+/// `O(1)` validation of non-negative strides, byte span, and radix-span injectivity.
+dense_mat_validate(d: DenseMatDesc) -> #ok | #err(LinalgLowerError) {
+  match validate_nonneg_strides("DenseMatDesc", d.row_stride, d.col_stride) {
+    #err(e) -> #err(e),
+    #ok((rs, cs)) -> if d.rows < 0 || !fits_i64(d.rows) {
+      #err(#dimensionOverflow("DenseMatDesc::rows"))
+    } else if d.cols < 0 || !fits_i64(d.cols) { #err(#dimensionOverflow("DenseMatDesc::cols")) } else {
+      match validate_2d_injectivity("DenseMatDesc", d.rows, d.cols, rs, cs) {
+        #err(e) -> #err(e),
+        #ok -> match dense_mat_required_bytes(d) { #err(e) -> #err(e), #ok(_) -> #ok },
+      }
+    },
+  }
+}
+
+/// Batched 3D matrix descriptor `[B, M, N]` with explicit batch stride in elements.
+struct BatchedMatDesc { batch: int, batch_stride: int, mat: DenseMatDesc }
+
+/// Validates per-slice matrix, non-negative batch stride, injectivity, and total byte span.
+batched_mat_validate(bd: BatchedMatDesc) -> #ok | #err(LinalgLowerError) {
+  match dense_mat_validate(bd.mat) {
+    #err(e) -> #err(e),
+    #ok -> if bd.batch_stride < 0 {
+      #err(#negativeStride("BatchedMatDesc::batch_stride", bd.batch_stride))
+    } else if bd.batch < 0 || !fits_i64(bd.batch) { #err(#dimensionOverflow("BatchedMatDesc::batch")) } else {
+      match dense_mat_required_elems(bd.mat) {
+        #err(e) -> #err(e),
+        #ok(slice_elems) -> if bd.batch == 0 || slice_elems == 0 { #ok } else if bd.batch > 1
+          && bd.batch_stride < slice_elems {
+          msg = "batch_stride " ++ int_str(bd.batch_stride) ++ " < slice span " ++ int_str(slice_elems);
+          #err(#nonInjectiveStride("BatchedMatDesc", msg))
+        } else {
+          total_elems = (bd.batch - 1) * bd.batch_stride + slice_elems;
+          total_bytes = total_elems * scalar_elem_byte_size(bd.mat.elem);
+          if !fits_i64(total_bytes) { #err(#dimensionOverflow("BatchedMatDesc::total_bytes")) } else { #ok }
+        },
+      }
+    },
+  }
+}
+
+/// Contiguous batched descriptor (`batch_stride = mat.required_elems()`).
+batched_mat_contiguous(batch: int, mat: DenseMatDesc) -> #ok(BatchedMatDesc) | #err(LinalgLowerError) {
+  match dense_mat_validate(mat) {
+    #err(e) -> #err(e),
+    #ok -> match dense_mat_required_elems(mat) {
+      #err(e) -> #err(e),
+      #ok(slice_elems) -> {
+        bd = BatchedMatDesc(batch:, batch_stride: slice_elems, mat:);
+        match batched_mat_validate(bd) { #err(e) -> #err(e), #ok -> #ok(bd) }
+      },
+    },
+  }
+}
+
+/// Strided 1D vector descriptor (`v[i] = base[i * stride]`).
+struct VecDesc { len: int, stride: int, elem: ScalarElemType }
+
+/// Contiguous unit-stride vector descriptor.
+vec_desc_contiguous(len: int, elem: ScalarElemType) -> VecDesc = VecDesc(len:, stride: 1, elem:);
+
+/// General strided vector descriptor.
+vec_desc_strided(len: int, stride: int, elem: ScalarElemType) -> VecDesc = VecDesc(len:, stride:, elem:);
+
+/// Minimum element buffer length for [v] (`0` when empty).
+vec_desc_required_elems(v: VecDesc) -> #ok(int) | #err(LinalgLowerError) {
+  if v.stride < 0 { #err(#negativeStride("VecDesc::stride", v.stride)) } else if v.len == 0 { #ok(0) } else {
+    elems = (v.len - 1) * v.stride + 1;
+    bytes = elems * scalar_elem_byte_size(v.elem);
+    if !fits_i64(bytes) then #err(#dimensionOverflow("VecDesc::required_bytes")) else #ok(elems)
+  }
+}
+
+/// `O(1)` validation of non-negative stride, injectivity, and byte span.
+vec_desc_validate(v: VecDesc) -> #ok | #err(LinalgLowerError) {
+  if v.stride < 0 { #err(#negativeStride("VecDesc::stride", v.stride)) } else if v.len < 0
+    || !fits_i64(v.len) { #err(#dimensionOverflow("VecDesc::len")) } else if v.len > 1 && v.stride == 0 {
+    #err(#nonInjectiveStride("VecDesc", "len > 1 with zero stride"))
+  } else { match vec_desc_required_elems(v) { #err(e) -> #err(e), #ok(_) -> #ok } }
+}
+
+/// Checks that two scalar element types match.
+check_same_elem(op: Utf8String, lhs: ScalarElemType, rhs: ScalarElemType) -> #ok | #err(LinalgLowerError) {
+  if lhs == rhs then #ok else #err(#carrierMismatch(op, scalar_elem_as_str(lhs), scalar_elem_as_str(rhs)))
+}

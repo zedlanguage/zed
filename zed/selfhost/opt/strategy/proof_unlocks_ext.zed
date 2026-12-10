@@ -1,0 +1,173 @@
+//! Static proof-unlock descriptors (`9..18`) split cleanly from `opt.strategy.proof_unlocks`.
+//!
+//! Mirrors: crates/zed-opt/src/proof_catalog/catalog.rs (`9..18`) verbatim so every file stays well under 500
+//! LOC while producing a bit-identical `proof_catalog_digest`.
+//!
+//! ## Invariants
+//! - Every descriptor field and summary string matches Rust `proof_catalog::catalog` byte-for-byte.
+
+import opt.strategy.proof_unlocks_types.{ProofUnlockEntry};
+
+/// Returns the descriptor for `TrapElisionDivOverflowNan`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#trapElisionDivOverflowNan`.
+u_trap_elision_div_overflow_nan() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #trapElisionDivOverflowNan,
+  name: "trap_elision_div_overflow_nan",
+  primary_proof: #edgeFactDomain,
+  supporting_proofs: [],
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  linked_classical_passes: [#correlatedValuePropVrp, #sccpIpsccp],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "Domain intervals/congruences elide #divByZero, #intOverflow, and unreachable match arms",
+);
+
+/// Returns the descriptor for `PerceusInPlaceReuse`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#perceusInPlaceReuse`.
+u_perceus_in_place_reuse() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #perceusInPlaceReuse,
+  name: "perceus_in_place_reuse",
+  primary_proof: #perceusAliasUnique,
+  supporting_proofs: [],
+  classical_cost: #oN3,
+  zed_cost: #oN,
+  linked_classical_passes: [
+    #aliasAnalysisAndersenSteensgaard,
+    #deadStoreElim,
+    #escapeAnalysisStackAlloc,
+    #memCpyOpt,
+  ],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "O(V+E) Perceus AliasClass::Unique, TryReuse, DismantleTake, and REFCOUNT_FRAME replace AA/DSE",
+);
+
+/// Returns the descriptor for `BijectiveSwizzleFusion`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#bijectiveSwizzleFusion`.
+u_bijective_swizzle_fusion() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #bijectiveSwizzleFusion,
+  name: "bijective_swizzle_fusion",
+  primary_proof: #injectivityWitness,
+  supporting_proofs: [#rvsdgStructure],
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  linked_classical_passes: [#loopFusionDeforest, #loopUnroll],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "Bijective ZirLayout remaps fuse pi^-1 into consumers while is_affine guards stride-stepping",
+);
+
+/// Returns the descriptor for `PureSpeculativeHoist`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#pureSpeculativeHoist`.
+u_pure_speculative_hoist() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #pureSpeculativeHoist,
+  name: "pure_speculative_hoist",
+  primary_proof: #purityAndLinearState,
+  supporting_proofs: [#rvsdgStructure],
+  classical_cost: #oN2,
+  zed_cost: #oN,
+  linked_classical_passes: [#functionAttrs, #licm, #speculativeExecution],
+  requires_affine_layout: false,
+  cryptosafe_admissible: false,
+  summary: "Explicit Purity + linear State + absence of failure atoms certify exact trap-free hoisting",
+);
+
+/// Returns the descriptor for `StructuralRvsdgControl`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#structuralRvsdgControl`.
+u_structural_rvsdg_control() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #structuralRvsdgControl,
+  name: "structural_rvsdg_control",
+  primary_proof: #rvsdgStructure,
+  supporting_proofs: [],
+  classical_cost: #oN2,
+  zed_cost: #o1,
+  linked_classical_passes: [#cfgSimplify, #loopSimplifyLcssa, #jumpThreading, #dceAdce],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "Structured Gamma/Theta regions + demand cones eliminate CFG cleanup, LCSSA, and threading",
+);
+
+/// Returns the descriptor for `CalmBarrierElimination`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#calmBarrierElimination`.
+u_calm_barrier_elimination() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #calmBarrierElimination,
+  name: "calm_barrier_elimination",
+  primary_proof: #ddgEdgeRankAndTraceOrder,
+  supporting_proofs: [#terminationAndFuel],
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  linked_classical_passes: [#loopIdiomRecognize],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "CALM monotonicity + TraceOrderCert execute monotone parallel cones without sync barriers",
+);
+
+/// Returns the descriptor for `EGraphAcFlattening`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#eGraphAcFlattening`.
+u_egraph_ac_flattening() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #eGraphAcFlattening,
+  name: "egraph_ac_flattening",
+  primary_proof: #rvsdgStructure,
+  supporting_proofs: [#cryptosafeBarrier],
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  linked_classical_passes: [#instCombineMatchPd, #reassociate, #gvnPre],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "O(m log m) sorted AC multisets + hashconsing + float-taint barrier supersede InstCombine/GVN",
+);
+
+/// Returns the descriptor for `DefunctionalizeAndTrmc`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#defunctionalizeAndTrmc`.
+u_defunctionalize_and_trmc() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #defunctionalizeAndTrmc,
+  name: "defunctionalize_and_trmc",
+  primary_proof: #terminationAndFuel,
+  supporting_proofs: [#rvsdgStructure],
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  linked_classical_passes: [#tailCallElimContify, #devirtualizeDefunc, #inliner],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "Finite closure-family Gamma dispatch + Value-Hole TRMC + contification eliminate indirect frames",
+);
+
+/// Returns the descriptor for `CryptosafeBranchlessGuard`.
+///
+/// ## Returns
+/// `ProofUnlockEntry` for `#cryptosafeBranchlessGuard`.
+u_cryptosafe_branchless_guard() -> ProofUnlockEntry = ProofUnlockEntry(
+  id: #cryptosafeBranchlessGuard,
+  name: "cryptosafe_branchless_guard",
+  primary_proof: #cryptosafeBarrier,
+  supporting_proofs: [],
+  classical_cost: #oN2,
+  zed_cost: #oNLogN,
+  linked_classical_passes: [
+    #ifConversion,
+    #instructionSelect,
+    #registerAlloc,
+    #peepholeMachineSink,
+    #gccRtlCombine,
+  ],
+  requires_affine_layout: false,
+  cryptosafe_admissible: true,
+  summary: "@cryptosafe enforces branchless CtSelect and prohibits secret-indexed lookup rewrites",
+);

@@ -1,0 +1,231 @@
+//! Hole-parameter loop-back provenance verifier backing `codegen.trmc_validate.flow`.
+//!
+//! Mirrors: crates/zed-codegen/src/trmc_validate/flow.rs
+
+import codegen.s3_core.error.{CodegenError, codegen_backend_err};
+
+import codegen.s3_core.zir_nav.{s3_branches, s3_node_at, s3_node_outs, s3_region_at, s3_vdef_at};
+
+import zir.ir.{Region, ZirModule, zir_const_val};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{ConstVal};
+
+/// Returns `ConstVal` produced by [vid] when it comes from a `#constVal` node.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [vid]: Value ID.
+///
+/// ## Returns
+/// `#some(ConstVal)` or `#none`.
+trmc_const_val_of(zir: ZirModule, vid: ValueId) -> #none | #some(ConstVal) {
+  if vid < 0 || vid >= zir.values.len { #none } else {
+    match s3_vdef_at(zir, vid).origin {
+      #nodeOutput(nid, idx) -> if idx != 0 || nid < 0 || nid >= zir.nodes.len { #none } else {
+        match s3_node_at(zir, nid).kind { #constVal(cid) -> zir_const_val(zir, cid), _ -> #none }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Returns `true` iff [vid] is defined by a `#unit` constant node.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [vid]: Value ID.
+///
+/// ## Returns
+/// `true` when [vid] is `#unit`.
+trmc_is_unit_const(zir: ZirModule, vid: ValueId) -> bool = match trmc_const_val_of(zir, vid) {
+  #some(#unit) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [vid] is defined by a `#bool(false)` constant node.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [vid]: Value ID.
+///
+/// ## Returns
+/// `true` when [vid] is constant `false`.
+local is_false_const(zir: ZirModule, vid: ValueId) -> bool = match trmc_const_val_of(zir, vid) {
+  #some(#bool(b)) -> !b,
+  _ -> false,
+};
+
+/// Checks whether [val] comes from a `Gamma` whose output 0 equals [cont].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [val]: Candidate value ID.
+/// - [cont]: Optional enclosing continuation boolean value ID.
+///
+/// ## Returns
+/// `true` when [val] shares its `Gamma` with [cont].
+local matches_own_gamma_cont(zir: ZirModule, val: ValueId, cont: #none | #some(ValueId)) -> bool {
+  match cont {
+    #none -> false,
+    #some(cv) -> if val < 0 || val >= zir.values.len { false } else {
+      match s3_vdef_at(zir, val).origin {
+        #nodeOutput(nid, _) -> if nid < 0 || nid >= zir.nodes.len { false } else {
+          is_g = match s3_node_at(zir, nid).kind { #gamma(_) -> true, _ -> false };
+          outs = s3_node_outs(zir, nid);
+          is_g && outs.len > 0 && (outs[0] else #outOfBounds -> -1) == cv
+        },
+        _ -> false,
+      }
+    },
+  }
+}
+
+/// Traces one non-seed loop-back value [val] backwards through `LoadParam` or `Gamma`.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [val]: Value ID to trace.
+/// - [cont]: Optional continuation guard value.
+/// - [work]: Worklist to append predecessor pairs onto.
+/// - [msg]: Failure diagnostic string.
+///
+/// ## Returns
+/// Pair `(updated_work, optional_error)`.
+local trace_hole_origin(
+  zir: ZirModule,
+  val: ValueId,
+  cont: #none | #some(ValueId),
+  work: [(ValueId, #none | #some(ValueId))],
+  msg: Utf8String,
+) -> ([(ValueId, #none | #some(ValueId))], #none | #some(CodegenError)) {
+  if val < 0 || val >= zir.values.len { (work, #some(codegen_backend_err(msg))) } else {
+    match s3_vdef_at(zir, val).origin {
+      #nodeOutput(nid, index) -> if nid < 0 || nid >= zir.nodes.len {
+        (work, #some(codegen_backend_err(msg)))
+      } else {
+        nd = s3_node_at(zir, nid);
+        match nd.kind {
+          #loadParam(pidx) -> {
+            reg = s3_region_at(zir, nd.region);
+            if pidx >= 0 && pidx < reg.params.len {
+              (work.push((reg.params[pidx] else #outOfBounds -> 0, cont)), #none)
+            } else { (work, #some(codegen_backend_err(msg))) }
+          },
+          #gamma(brs) -> {
+            g_outs = s3_node_outs(zir, nid);
+            tracks = match cont {
+              #some(cv) -> g_outs.len > 0 && (g_outs[0] else #outOfBounds -> -1) == cv,
+              #none -> false,
+            };
+            list = s3_branches(zir, brs);
+            st = loop i {
+              initial .wk = work;
+              initial .er: #none | #some(CodegenError) = #none;
+              while i < list.len && match er { #none -> true, #some(_) -> false };
+              breg = s3_region_at(zir, list[i] else #outOfBounds -> -1);
+              b0 = breg.results[0] else #outOfBounds -> 0;
+              skip_ex = tracks && breg.results.len > 0 && is_false_const(zir, b0);
+              if !skip_ex {
+                if index >= 0 && index < breg.results.len {
+                  rv = breg.results[index] else #outOfBounds -> 0;
+                  nc: #none | #some(ValueId) = if tracks && breg.results.len > 0 then #some(b0) else #none;
+                  wk' = wk.push((rv, nc));
+                } else {
+                  er' = #some(codegen_backend_err(msg));
+                };
+              };
+            };
+            (st.wk, st.er)
+          },
+          _ -> (work, #some(codegen_backend_err(msg))),
+        }
+      },
+      _ -> (work, #some(codegen_backend_err(msg))),
+    }
+  }
+}
+
+/// Verifies every continuing loop-back value of a hole param traces to a hole param, Unit, or [box_nid].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [tb_reg]: `Theta` body region.
+/// - [hole_params]: `Unit`-initialized hole parameter indices.
+/// - [box_nid]: The single `BoxAllocZeroed` node ID.
+/// - [gamma_param_in]: Map from `Gamma` branch param to forwarded input.
+///
+/// ## Returns
+/// `#ok` or `#err(CodegenError)`.
+validate_hole_param_loopbacks(
+  zir: ZirModule,
+  tb_reg: Region,
+  hole_params: [int],
+  box_nid: NodeId,
+  gamma_param_in: Map(int, int),
+) -> #ok | #err(CodegenError) {
+  msg = "TRMC hole parameter loop-back must trace only to a hole parameter, Unit, or BoxAllocZeroed";
+  hole_vids = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < hole_params.len;
+    p = hole_params[i] else #outOfBounds -> -1;
+    if p >= 0 && p < tb_reg.params.len {
+      m' = m.set(tb_reg.params[p] else #outOfBounds -> -1, true);
+    };
+  }.m;
+  box_list = s3_node_outs(zir, box_nid);
+  box_outs = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < box_list.len;
+    m' = m.set(box_list[i] else #outOfBounds -> -1, true);
+  }.m;
+  root_cont: #none | #some(ValueId) = if tb_reg.results.len > 0 {
+    #some(tb_reg.results[0] else #outOfBounds -> 0)
+  } else { #none };
+  init_work = loop i {
+    initial .w: [(ValueId, #none | #some(ValueId))] = [];
+    while i < hole_params.len;
+    p = hole_params[i] else #outOfBounds -> -1;
+    if 1 + p >= 0 && 1 + p < tb_reg.results.len {
+      w' = w.push((tb_reg.results[1 + p] else #outOfBounds -> 0, root_cont));
+    };
+  }.w;
+  res = loop {
+    initial work = init_work;
+    initial vis: Map(int, bool) = Map();
+    initial .err: #none | #some(CodegenError) = #none;
+    while work.len > 0 && match err { #none -> true, #some(_) -> false };
+    match work.pop() {
+      #empty -> {
+        work' = [];
+      },
+      (rest, item) -> {
+        (val, cont) = item;
+        tc = matches_own_gamma_cont(zir, val, cont);
+        k_cur = val * 2 + (if tc then 1 else 0);
+        if tc && vis.contains(val * 2) || vis.contains(k_cur) {
+          work' = rest;
+        } else {
+          vis' = vis.set(k_cur, true);
+          if trmc_is_unit_const(zir, val) || hole_vids.contains(val) || box_outs.contains(val) {
+            work' = rest;
+          } else {
+            match gamma_param_in.get(val) {
+              #notFound -> {
+                p = trace_hole_origin(zir, val, cont, rest, msg);
+                (nw, oerr) = p;
+                work' = nw;
+                err' = oerr;
+              },
+              fwd -> {
+                work' = rest.push((fwd, #none));
+              },
+            };
+          };
+        };
+      },
+    };
+  };
+  match res.err { #some(e) -> #err(e), #none -> #ok }
+}

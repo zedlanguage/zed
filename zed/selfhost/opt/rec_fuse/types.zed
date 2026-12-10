@@ -1,0 +1,110 @@
+//! Core configuration, statistics, and error types for `rec_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse.rs (`RecFuseConfig`, `RecFuseStats`, `RecFuseError`). Certificate and
+//! witness types live directly in `verify.rec_fuse_check_types`, and `ValueHoleNode` lives in
+//! `zir.reuse_loop_eval_types`.
+//!
+//! ## Invariants
+//! - [rec_fuse_config_release] enables all 3 fusion classes with `U64_MAX` budget and independent TCB
+//!   verification.
+//! - [rec_fuse_config_debug] uses `#fast` and disables fusion while emitting a verified zero-step
+//!   certificate.
+
+import num.int.convert.{U64_MAX};
+
+import opt.laws.types.{OptLevel};
+
+import verify.rec_fuse_check_types.{RecFuseCheckError};
+
+import zir.error.{ZirError};
+
+/// Typed errors returned by `optimize_rec_fuse` and chain parity checks (`zed_opt::RecFuseError`).
+///
+/// ## Variants
+/// - [#invalidZir]: Structural `ZirError` from input validation or lowering.
+/// - [#verifyFailed]: Independent `RecFuseCheckError` from `verify_rec_fuse_cert`.
+/// - [#parityMismatch]: Value-Hole or deforestation stream execution parity mismatch.
+type RecFuseError = #invalidZir(ZirError) | #verifyFailed(RecFuseCheckError) | #parityMismatch(Utf8String);
+
+/// Configuration for `optimize_rec_fuse` (`zed_opt::RecFuseConfig`).
+///
+/// ## Fields
+/// - [opt_level]: Optimization level (`#fast` disables fusion by default).
+/// - [enable_deforest]: Enables `#recDeforest`.
+/// - [enable_trmc_stage_fuse]: Enables `#trmcStageFuse`.
+/// - [enable_container_fuse]: Enables `#recContainerFuse`.
+/// - [allow_affine_stride]: Allows linear stride metadata on affine layout bijections.
+/// - [max_fusions]: Explicit budget on fusion steps applied in one invocation.
+/// - [verify_after]: Runs independent `verify_rec_fuse_cert` before returning.
+/// - [emit_binary_cert]: Embeds canonical binary certificate bytes.
+struct RecFuseConfig {
+  opt_level: OptLevel,
+  enable_deforest: bool,
+  enable_trmc_stage_fuse: bool,
+  enable_container_fuse: bool,
+  allow_affine_stride: bool,
+  max_fusions: int,
+  verify_after: bool,
+  emit_binary_cert: bool,
+}
+
+/// Release configuration enabling all 3 fusion classes and TCB verification with unbounded budget.
+///
+/// ## Returns
+/// Release [RecFuseConfig].
+rec_fuse_config_release() -> RecFuseConfig = RecFuseConfig(
+  opt_level: #release,
+  enable_deforest: true,
+  enable_trmc_stage_fuse: true,
+  enable_container_fuse: true,
+  allow_affine_stride: true,
+  max_fusions: U64_MAX,
+  verify_after: true,
+  emit_binary_cert: true,
+);
+
+/// Debug configuration disabling fusion while emitting a verified zero-step certificate.
+///
+/// ## Returns
+/// Debug [RecFuseConfig].
+rec_fuse_config_debug() -> RecFuseConfig = RecFuseConfig(
+  opt_level: #fast,
+  enable_deforest: false,
+  enable_trmc_stage_fuse: false,
+  enable_container_fuse: false,
+  allow_affine_stride: false,
+  max_fusions: 0,
+  verify_after: true,
+  emit_binary_cert: false,
+);
+
+/// Summary statistics emitted by `optimize_rec_fuse` (`zed_opt::RecFuseStats`).
+///
+/// ## Fields
+/// - [steps_applied]: Total certified fusion steps applied.
+/// - [deforest_fusions]: Count of `#recDeforest` steps applied.
+/// - [trmc_stage_fusions]: Count of `#trmcStageFuse` steps applied.
+/// - [container_stage_fusions]: Count of `#recContainerFuse` steps applied.
+/// - [deforested_allocs]: Total eliminated intermediate heap allocation sites.
+/// - [budget_exhausted]: `true` iff `max_fusions` halted further rewriting.
+struct RecFuseStats {
+  steps_applied: int,
+  deforest_fusions: int,
+  trmc_stage_fusions: int,
+  container_stage_fusions: int,
+  deforested_allocs: int,
+  budget_exhausted: bool,
+}
+
+/// Returns zero-initialized [RecFuseStats].
+///
+/// ## Returns
+/// Empty [RecFuseStats].
+rec_fuse_stats_empty() -> RecFuseStats = RecFuseStats(
+  steps_applied: 0,
+  deforest_fusions: 0,
+  trmc_stage_fusions: 0,
+  container_stage_fusions: 0,
+  deforested_allocs: 0,
+  budget_exhausted: false,
+);

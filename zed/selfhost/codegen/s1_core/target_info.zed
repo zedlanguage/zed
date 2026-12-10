@@ -1,0 +1,65 @@
+//! Exhaustive 12-variant target capability descriptors shared across `codegen` Shard 1.
+
+/// Exhaustive 12-variant target architecture descriptor matching `zed_codegen::strategy::TargetKind`.
+type TargetKind = #x86_64Avx2
+  | #x86_64Avx512
+  | #arm64Neon
+  | #arm64Sve
+  | #wasmSimd128
+  | #wasmScalar
+  | #mcuCortexM
+  | #mcuRv32im
+  | #hdlVerilog
+  | #gpuCuda
+  | #gpuRocm
+  | #gpuMetal;
+
+/// Stable integer discriminant (`1..=12`) for framed BLAKE3 hashing of [TargetKind].
+target_kind_tag(k: TargetKind) -> int = match k {
+  #x86_64Avx2 -> 1,
+  #x86_64Avx512 -> 2,
+  #arm64Neon -> 3,
+  #arm64Sve -> 4,
+  #wasmSimd128 -> 5,
+  #wasmScalar -> 6,
+  #mcuCortexM -> 7,
+  #mcuRv32im -> 8,
+  #hdlVerilog -> 9,
+  #gpuCuda -> 10,
+  #gpuRocm -> 11,
+  #gpuMetal -> 12,
+};
+
+/// Hardware capability summary fields queried by Shard 1 planners.
+struct TargetCapabilityInfo {
+  kind: TargetKind,
+  name: Utf8String,
+  has_hw_fpu: bool,
+  supports_f64: bool,
+  simd_lane_bits: int,
+}
+
+/// Helper constructing a [TargetCapabilityInfo] entry.
+local tcap(
+  kind: TargetKind,
+  name: Utf8String,
+  has_hw_fpu: bool,
+  supports_f64: bool,
+  simd_lane_bits: int,
+) -> TargetCapabilityInfo = TargetCapabilityInfo(kind:, name:, has_hw_fpu:, supports_f64:, simd_lane_bits:);
+
+/// Returns the exhaustive, wildcard-free [TargetCapabilityInfo] for [kind] in `O(1)`.
+target_capability_info(kind: TargetKind) -> TargetCapabilityInfo = match kind {
+  #x86_64Avx2 -> tcap(kind, "x86_64-avx2", true, true, 256),
+  #x86_64Avx512 -> tcap(kind, "x86_64-avx512", true, true, 512),
+  #arm64Neon -> tcap(kind, "aarch64-neon", true, true, 128),
+  #arm64Sve -> tcap(kind, "aarch64-sve", true, true, 256),
+  #wasmSimd128 -> tcap(kind, "wasm32-simd128", true, true, 128),
+  #wasmScalar -> tcap(kind, "wasm32-scalar", true, true, 0),
+  #mcuCortexM -> tcap(kind, "mcu-cortex-m", false, false, 0),
+  #mcuRv32im -> tcap(kind, "mcu-rv32im", false, false, 0),
+  #hdlVerilog -> tcap(kind, "hdl-systemverilog", false, false, 0),
+  #gpuCuda -> tcap(kind, "gpu-cuda-ptx", true, true, 1024),
+  #gpuRocm -> tcap(kind, "gpu-rocm-cdna", true, true, 2048),
+  #gpuMetal -> tcap(kind, "gpu-metal-msl", true, false, 1024),
+};

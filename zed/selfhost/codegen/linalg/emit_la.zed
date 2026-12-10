@@ -1,0 +1,122 @@
+//! Linalg CLIF IR emission, bundle symbol deduplication, and object/JIT plan drivers.
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/emit.rs
+
+import codegen.linalg.desc_la.{LinalgLowerError, vec_desc_contiguous};
+
+import codegen.linalg.ir_dense.{
+  build_batched_gemm_ir,
+  build_dot_ir,
+  build_gemm_ir,
+  build_gemv_ir,
+  build_outer_ir,
+};
+
+import codegen.linalg.ir_structured.{build_structured_matmul_ir, build_structured_matvec_ir};
+
+import codegen.linalg.ir_tiled.{build_tiled_gemm_ir};
+
+import codegen.linalg.plan.{LinalgKernelOp, LinalgKernelPlan, linalg_kernel_plan_validate};
+
+import codegen.linalg.swizzle_ir.{build_swizzle_addr_eval_ir};
+
+import codegen.s2_core.clif.{
+  ClifFunc,
+  ClifModule,
+  clif_module_add_func,
+  clif_module_new,
+  clif_render_func,
+  clif_render_module,
+};
+
+import codegen.s2_core.error.{OptLevel};
+
+/// Compiled linalg kernel plan paired with its lowered CLIF SSA IR and optimization tier.
+struct CompiledLinalgKernel { plan: LinalgKernelPlan, opt: OptLevel, clif_text: Utf8String }
+
+/// Returns the C-ABI parameter count for [op] (`2` for `SwizzleAddrEval`, `3` otherwise).
+linalg_param_count_for_op(op: LinalgKernelOp) -> int = match op { #swizzleAddrEval(_) -> 2, _ -> 3 };
+
+/// Builds the [ClifFunc] implementing [plan].
+build_linalg_op_ir(plan: LinalgKernelPlan) -> ClifFunc {
+  sym = plan.symbol;
+  match plan.op {
+    #gemm(a, b, c) -> build_gemm_ir(sym, a, b, c),
+    #tiledGemm(spec) -> build_tiled_gemm_ir(sym, spec.a, spec.b, spec.c, spec.tile, spec.elem),
+    #batchedGemm(a, b, c) -> build_batched_gemm_ir(sym, a, b, c),
+    #gemv(a, x, y) -> build_gemv_ir(sym, a, x, y),
+    #dot(u, v) -> build_dot_ir(sym, u, v),
+    #outer(u, v, out) -> build_outer_ir(sym, u, v, out),
+    #structuredMatmul(kind, a, b, c) -> build_structured_matmul_ir(sym, kind, a, b, c),
+    #structuredMatvec(kind, a, x, y) -> build_structured_matvec_ir(sym, kind, a, x, y),
+    #swizzleAddrEval(lay) -> build_swizzle_addr_eval_ir(sym, lay),
+  }
+}
+
+/// Validates and lowers [plan] into [module], returning the updated [ClifModule].
+lower_linalg_plan_into_module(module: ClifModule, plan: LinalgKernelPlan) -> #ok(ClifModule)
+  | #err(LinalgLowerError) {
+  match linalg_kernel_plan_validate(plan) {
+    #err(e) -> #err(e),
+    #ok -> #ok(clif_module_add_func(module, build_linalg_op_ir(plan))),
+  }
+}
+
+/// Validates and compiles [plan] into a [CompiledLinalgKernel].
+compile_linalg_kernel_jit(plan: LinalgKernelPlan, opt: OptLevel) -> #ok(CompiledLinalgKernel)
+  | #err(LinalgLowerError) {
+  match linalg_kernel_plan_validate(plan) {
+    #err(e) -> #err(e),
+    #ok -> #ok(CompiledLinalgKernel(plan:, opt:, clif_text: clif_render_func(build_linalg_op_ir(plan)))),
+  }
+}
+
+/// Lowers a single validated [plan] into a standalone [ClifModule].
+emit_linalg_kernel_object(plan: LinalgKernelPlan, opt: OptLevel) -> #ok(ClifModule) | #err(LinalgLowerError) {
+  emit_linalg_bundle_object([plan], opt)
+}
+
+/// Validates and lowers a non-empty bundle of linalg plans, rejecting duplicate symbol names.
+emit_linalg_bundle_object(plans: [LinalgKernelPlan], opt: OptLevel) -> #ok(ClifModule)
+  | #err(LinalgLowerError) {
+  _ = match opt { #fast -> 0, #speed -> 1 };
+  if plans.len == 0 { #err(#invalidSymbol("kernel bundle must contain at least one plan")) } else {
+    v0 = vec_desc_contiguous(0, #f64);
+    def_p = LinalgKernelPlan(symbol: "", op: #dot(v0, v0));
+    st = loop i {
+      initial seen: Utf8String ->? bool = Map();
+      initial .mod_acc = clif_module_new("zed_linalg_bundle");
+      initial .failed = false;
+      initial .err: LinalgLowerError = #invalidSymbol("");
+      while i < plans.len && !failed;
+      p = plans[i] else #outOfBounds -> def_p;
+      if seen.contains(p.symbol) {
+        failed' = true;
+        err' = #invalidSymbol("duplicate kernel symbol " ++ p.symbol ++ " in bundle");
+      } else {
+        seen' = seen.set(p.symbol, true);
+        match lower_linalg_plan_into_module(mod_acc, p) {
+          #err(e) -> {
+            failed' = true;
+            err' = e;
+          },
+          #ok(m2) -> {
+            mod_acc' = m2;
+          },
+        };
+      };
+    };
+    if st.failed then #err(st.err) else #ok(st.mod_acc)
+  }
+}
+
+/// Formats the exact CLIF SSA IR text emitted for [plan].
+dump_linalg_kernel_clif(plan: LinalgKernelPlan) -> #ok(Utf8String) | #err(LinalgLowerError) {
+  match linalg_kernel_plan_validate(plan) {
+    #err(e) -> #err(e),
+    #ok -> {
+      m = clif_module_add_func(clif_module_new(plan.symbol), build_linalg_op_ir(plan));
+      #ok(clif_render_module(m))
+    },
+  }
+}

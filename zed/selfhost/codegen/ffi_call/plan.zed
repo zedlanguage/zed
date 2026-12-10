@@ -1,0 +1,277 @@
+//! `@foreign` import call-lowering planner and marshaling validation atop `c_abi.classify`.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call/plan.rs
+
+import codegen.c_abi.classify.{classify_call_abi};
+
+import codegen.c_abi.emit_cg.{compute_call_abi_digest};
+
+import codegen.c_abi.layout.{LayoutCache};
+
+import codegen.c_abi.target.{is_valid_alignment};
+
+import codegen.c_abi.types.{CTypeArena, c_type_arena_get};
+
+import codegen.ffi_call.error.{FfiCallError};
+
+import codegen.ffi_call.plan_digest.{compute_foreign_call_digest};
+
+import codegen.ffi_call.plan_types.{
+  CallEpilogueOp,
+  CallPrologueOp,
+  ForeignCallLoweringPlan,
+  ForeignImportDecl,
+  ForeignParamMarshaling,
+  ForeignReturnMarshaling,
+  FpControlReg,
+  OwnedHandleReturn,
+  fp_control_reg_for_target,
+  param_marshaling_involves_handle,
+  return_marshaling_involves_handle,
+};
+
+import codegen.s1_core.str_util.{is_ascii_alnum, is_c_ident_start};
+
+import hash.digest.{digest_zero};
+
+import zir.arr.{sort_dedup_ints};
+
+/// Validates a C identifier (optionally allowing `-` and `.` for library/thread tags).
+is_valid_c_ident(raw: Utf8String, allow_hyphen: bool) -> bool {
+  n = raw.byte_len;
+  if n == 0 { false } else {
+    b0 = raw.byte_at(0) else #outOfBounds -> 0;
+    if !is_c_ident_start(b0) { false } else {
+      loop i {
+        initial .ok = true;
+        while i < n && ok;
+        b = raw.byte_at(i) else #outOfBounds -> 0;
+        good = is_ascii_alnum(b) || b == 95 || allow_hyphen && (b == 45 || b == 46);
+        if !good {
+          ok' = false;
+        };
+      }.ok
+    }
+  }
+}
+
+/// Validates one parameter marshaling specification at [idx].
+local validate_param_marshaling(
+  symbol: Utf8String,
+  idx: int,
+  param_count: int,
+  pm: ForeignParamMarshaling,
+) -> #ok | #err(FfiCallError) = match pm {
+  #borrowedPtr(al, _) -> if !is_valid_alignment(al) then #err(#invalidAlignment(symbol, al)) else #ok,
+  #heldByParam(hidx, al) -> if hidx < 0 || hidx >= param_count || hidx == idx {
+    #err(#invalidParamRef(symbol, hidx, param_count))
+  } else if !is_valid_alignment(al) { #err(#invalidAlignment(symbol, al)) } else { #ok },
+  #transferArena(an) -> if !is_valid_c_ident(an, true) { #err(#invalidIdentifier("arena_name", an)) } else {
+    #ok
+  },
+  _ -> #ok,
+};
+
+/// Validates an owned-handle return policy (mutual exclusion between `release` and `mustConsume`).
+local validate_owned_handle_return(symbol: Utf8String, param_count: int, oh: OwnedHandleReturn) -> #ok
+  | #err(FfiCallError) {
+  has_rel = match oh.release_fn { #some(_) -> true, #none -> false };
+  has_mc = oh.must_consume_by.len > 0;
+  has_ab = match oh.on_abort { #some(_) -> true, #none -> false };
+  if !is_valid_alignment(oh.required_align) {
+    #err(#invalidAlignment(symbol, oh.required_align))
+  } else if has_rel && has_mc {
+    #err(#invalidOwnedHandlePolicy(symbol, "`release` and `mustConsume` are mutually exclusive"))
+  } else if !has_rel && !has_mc {
+    #err(#invalidOwnedHandlePolicy(symbol, "owned handle must specify `release(...)` or `mustConsume(by:)`"))
+  } else if has_rel && has_ab {
+    #err(#invalidOwnedHandlePolicy(symbol, "`onAbort(...)` requires `mustConsume(by: [...])`"))
+  } else {
+    rel_err = match oh.release_fn {
+      #some(rf) -> if !is_valid_c_ident(rf, false) { #some(#invalidIdentifier("release_fn", rf)) } else {
+        #none
+      },
+      #none -> #none,
+    };
+    ab_err = match oh.on_abort {
+      #some(ab) -> if !is_valid_c_ident(ab, false) then #some(#invalidIdentifier("on_abort", ab)) else #none,
+      #none -> #none,
+    };
+    match rel_err {
+      #some(e) -> #err(e),
+      #none -> match ab_err {
+        #some(e) -> #err(e),
+        #none -> {
+          mc_err = loop i {
+            initial seen: Map(Utf8String, bool) = Map();
+            initial .err: #none | #some(FfiCallError) = #none;
+            while i < oh.must_consume_by.len && match err { #none -> true, #some(_) -> false };
+            c = oh.must_consume_by[i] else #outOfBounds -> "";
+            if !is_valid_c_ident(c, false) {
+              err' = #some(#invalidIdentifier("must_consume_by", c));
+            } else if seen.contains(c) {
+              err' = #some(#duplicateMustConsumeConsumer(symbol, c));
+            } else {
+              seen' = seen.set(c, true);
+            };
+          }.err;
+          match mc_err {
+            #some(e) -> #err(e),
+            #none -> {
+              k_err = loop i {
+                initial .err: #none | #some(FfiCallError) = #none;
+                while i < oh.keeps_param_indices.len && match err { #none -> true, #some(_) -> false };
+                ki = oh.keeps_param_indices[i] else #outOfBounds -> -1;
+                if ki < 0 || ki >= param_count {
+                  err' = #some(#invalidParamRef(symbol, ki, param_count));
+                };
+              }.err;
+              match k_err { #some(e) -> #err(e), #none -> #ok }
+            },
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Validates return marshaling descriptor against [param_count].
+local validate_return_marshaling(symbol: Utf8String, param_count: int, rm: ForeignReturnMarshaling) -> #ok
+  | #err(FfiCallError) = match rm {
+  #plainValue -> #ok,
+  #ownedHandle(oh) -> validate_owned_handle_return(symbol, param_count, oh),
+  #fallibleStatus(_, atom) -> if !is_valid_c_ident(atom, false) {
+    #err(#invalidIdentifier("failure_atom", atom))
+  } else { #ok },
+  #handedBackFromArg(idx) -> if idx < 0 || idx >= param_count {
+    #err(#invalidParamRef(symbol, idx, param_count))
+  } else { #ok },
+};
+
+/// Validates all identifiers, arities, handle-marshaling refs, and mandatory `#lost` rules.
+local validate_import_decl(arena: CTypeArena, decl: ForeignImportDecl) -> #ok | #err(FfiCallError) {
+  tag_err = match decl.execution {
+    #dedicatedThread(t) -> if !is_valid_c_ident(t, true) { #some(#invalidIdentifier("thread_tag", t)) } else {
+      #none
+    },
+    _ -> #none,
+  };
+  pcount = decl.sig.params.len;
+  if !is_valid_c_ident(decl.library, true) {
+    #err(#invalidIdentifier("library", decl.library))
+  } else if !is_valid_c_ident(decl.symbol, false) {
+    #err(#invalidIdentifier("symbol", decl.symbol))
+  } else if match tag_err { #some(_) -> true, #none -> false } {
+    match tag_err { #some(e) -> #err(e), #none -> #ok }
+  } else if decl.param_marshaling.len != pcount {
+    #err(#paramMarshalingArityMismatch(decl.symbol, pcount, decl.param_marshaling.len))
+  } else {
+    has_cb = loop i {
+      initial .hit = false;
+      while i < pcount && !hit;
+      pid = decl.sig.params[i] else #outOfBounds -> -1;
+      hit' = match c_type_arena_get(arena, pid) { #fnPtr(_) -> true, _ -> hit };
+    }.hit;
+    pr = loop i {
+      initial .crosses = return_marshaling_involves_handle(decl.return_marshaling) || has_cb;
+      initial .err: #none | #some(FfiCallError) = #none;
+      while i < pcount && match err { #none -> true, #some(_) -> false };
+      pm = decl.param_marshaling[i] else #outOfBounds -> #byValue;
+      if param_marshaling_involves_handle(pm) {
+        crosses' = true;
+      };
+      err' = match validate_param_marshaling(decl.symbol, i, pcount, pm) { #err(e) -> #some(e), #ok -> err };
+    };
+    match pr.err {
+      #some(e) -> #err(e),
+      #none -> match validate_return_marshaling(decl.symbol, pcount, decl.return_marshaling) {
+        #err(e) -> #err(e),
+        #ok -> if decl.execution == #isolatedChild && !decl.includes_lost_atom {
+          #err(#missingLostAtom(decl.symbol, "isolated child-process calls must include `#lost`"))
+        } else if pr.crosses && !decl.includes_lost_atom {
+          #err(#missingLostAtom(decl.symbol, "handle-crossing foreign signatures must include `#lost`"))
+        } else { #ok },
+      },
+    }
+  }
+}
+
+/// Builds ordered prologue and epilogue ops for all parameters and return marshaling.
+local build_call_ops(decl: ForeignImportDecl, fp_opt: #none | #some(FpControlReg)) -> (
+  [CallPrologueOp],
+  [CallEpilogueOp],
+) {
+  ep0: [CallEpilogueOp] = match fp_opt { #some(r) -> [#restoreZedFpEnv(r)], #none -> [] };
+  ep1 = if decl.includes_lost_atom then ep0.push(#propagateLostAtom) else ep0;
+  pr = loop idx {
+    initial .pro: [CallPrologueOp] = [];
+    initial .epi = ep1;
+    while idx < decl.param_marshaling.len;
+    pm = decl.param_marshaling[idx] else #outOfBounds -> #byValue;
+    n_pro, n_epi = match pm {
+      #borrowedPtr(al, nul) -> (pro.push(#checkPtrAligned(idx, al, nul)), epi),
+      #consumesHandle(uopt, mc) -> (
+        pro.push(#validateLiveHandle(idx, mc)),
+        epi.push(#commitConsumeHandle(idx, uopt, mc)),
+      ),
+      #heldByParam(hidx, al) -> (pro.push(#pinHeldBuffer(idx, hidx, al)), epi),
+      #dropsHeld -> (pro.push(#validateLiveHandle(idx, false)), epi.push(#dropHeldForHolder(idx))),
+      #transferArena(an) -> (pro.push(#transferToForeignArena(idx, an)), epi),
+      _ -> (pro, epi),
+    };
+    pro' = n_pro;
+    epi' = n_epi;
+  };
+  pro_fin = match fp_opt { #some(r) -> pr.pro.push(#saveZedFpEnv(r)), #none -> pr.pro };
+  epi_fin = match decl.return_marshaling {
+    #plainValue -> pr.epi,
+    #ownedHandle(oh) -> pr.epi.push(
+      #registerReturnedHandle(oh with { keeps_param_indices = sort_dedup_ints(oh.keeps_param_indices) }),
+    ),
+    #fallibleStatus(codes, atom) -> pr.epi.push(#mapFallibleReturnStatus(codes, atom)),
+    #handedBackFromArg(idx) -> pr.epi.push(#handBackHeldBuffer(idx)),
+  };
+  (pro_fin, epi_fin)
+}
+
+/// Lowers and validates a `@foreign` import declaration into a deterministic [ForeignCallLoweringPlan].
+lower_foreign_call(arena: CTypeArena, cache: LayoutCache, decl: ForeignImportDecl) -> #ok(
+  (LayoutCache, ForeignCallLoweringPlan),
+)
+  | #err(FfiCallError) {
+  match validate_import_decl(arena, decl) {
+    #err(e) -> #err(e),
+    #ok -> match classify_call_abi(arena, cache, decl.sig) {
+      #err(ce) -> #err(#cAbi(ce)),
+      #ok((c1, abi)) -> match compute_call_abi_digest(arena, c1, decl.sig.ret, abi) {
+        #err(ce2) -> #err(#cAbi(ce2)),
+        #ok(abi_digest) -> {
+          dispatch = match decl.execution {
+            #callerThread -> #directNativeCall,
+            #dedicatedThread(t) -> #dedicatedThreadDispatch(t),
+            #mainThread -> #mainThreadDispatch,
+            #isolatedChild -> #isolatedChildRpc,
+          };
+          fp_reg = fp_control_reg_for_target(abi.target);
+          fp_opt = if fp_reg != #canonicalNone then #some(fp_reg) else #none;
+          prologue, epilogue = build_call_ops(decl, fp_opt);
+          base = ForeignCallLoweringPlan(
+            library: decl.library,
+            symbol: decl.symbol,
+            abi:,
+            abi_digest:,
+            dispatch:,
+            commutes_all: decl.commutes_all,
+            includes_lost_atom: decl.includes_lost_atom,
+            fp_isolation_reg: fp_opt,
+            prologue:,
+            epilogue:,
+            plan_digest: digest_zero(),
+          );
+          plan = base with { plan_digest = compute_foreign_call_digest(decl, base) };
+          #ok((c1, plan))
+        },
+      },
+    },
+  }
+}

@@ -1,0 +1,455 @@
+//! Strictly iterative MLIR lowering for `Gamma`, `Theta`, `ElseHandle`, `ParFork`, and regions.
+//!
+//! Mirrors: crates/zed-codegen/src/mlir/control.rs
+
+import codegen.mlir.primitive.{
+  MlirArg,
+  MlirBuilder,
+  MlirLowerError,
+  mlir_assign,
+  mlir_declare,
+  mlir_eval,
+  mlir_label,
+  mlir_lower_primitive,
+  mlir_regs,
+  mlir_scratch,
+};
+
+import codegen.s2_core.bits.{fits_i64, i64_wrap};
+
+import intern.interner.{sym_id};
+
+import num.float.{canon_f64_to_bits};
+
+import num.float32.{canon_f32_to_bits};
+
+import zir.ir.{
+  Node,
+  Region,
+  ZirModule,
+  zir_const_val,
+  zir_else_arms,
+  zir_intrinsic_of,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.ir_ops.{ConstVal, ElseArm, ForkMode, IdSpan, NodeKind};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_region};
+
+/// Encodes a ZIR [ConstVal] literal into a tagged 2-word [MlirArg].
+mlir_literal(c: ConstVal) -> #ok(MlirArg) | #err(MlirLowerError) {
+  match c {
+    #int(i) -> if fits_i64(i) then #ok(#word(0, i)) else #err(#invalid("integer exceeds i64")),
+    #bool(b) -> #ok(#word(1, if b then 1 else 0)),
+    #f64(f) -> #ok(#word(2, i64_wrap(canon_f64_to_bits(f)))),
+    #f32(f) -> #ok(#word(3, canon_f32_to_bits(f))),
+    #atom(a) -> #ok(#word(4, a.raw)),
+    #unit -> #ok(#word(5, 0)),
+    _ -> #err(#invalid("unsupported literal carrier")),
+  }
+}
+
+/// Lowers a `ParFork(JoinMode::All)` node by outlining branch regions onto `b.outlined`.
+mlir_lower_par_fork(
+  z: ZirModule,
+  b: MlirBuilder,
+  fmode: ForkMode,
+  branches: IdSpan,
+  a: [int],
+  o: [int],
+) -> #ok(MlirBuilder) | #err(MlirLowerError) {
+  rs: [RegionId] = match zir_region_pool_slice(z, branches) { #none -> [], #some(xs) -> xs };
+  st = loop i {
+    initial .cur = b;
+    initial .fids: [int] = [];
+    while i < rs.len;
+    r = rs[i] else #outOfBounds -> 0;
+    fids' = fids.push(cur.outlined.len);
+    cur' = cur with { outlined = cur.outlined.push(r) };
+  };
+  (b1, guard, fargs) = match fmode {
+    #always -> (st.cur, #none, a),
+    #guarded -> (st.cur, #some(a[0] else #outOfBounds -> 0), a.slice(1, a.len)),
+    #inline -> {
+      (ba, g) = mlir_scratch(st.cur);
+      bb = ba with { ops = ba.ops.push(#copy(g, #word(1, 0))) };
+      (bb, #some(g), a)
+    },
+  };
+  (b2, tup) = mlir_scratch(b1);
+  b3 = b2 with { ops = b2.ops.push(#fork(tup, st.fids, fargs, guard)) };
+  b4 = loop i {
+    initial .cur = b3;
+    while i < o.len;
+    out_r = o[i] else #outOfBounds -> 0;
+    cur' = mlir_eval(cur, out_r, "get", [#reg(tup), #word(0, i)]);
+  }.cur;
+  #ok(b4)
+}
+
+/// Explicit stack task driving zero-recursion lowering of arbitrary nested regions.
+local type LowerTask = #enterRegion(RegionId, int, [int], bool)
+  | #regionStep(RegionId, [NodeId], int, int)
+  | #gammaArms(int, [RegionId], int, [int], [int], int, int, int)
+  | #gammaAfterArm([int], int, #none | #some(int))
+  | #thetaAfter(int, int, [int])
+  | #elseAfterBody(IdSpan, #none | #some(RegionId), [int], [int], int)
+  | #elseArms([ElseArm], int, #none | #some(RegionId), int, [int], [int], int, int, int)
+  | #elseAfterArm([int], int, int)
+  | #elseAfterDef([int], int)
+  | #emitLabel(int)
+  | #emitJump(int);
+
+/// Threaded state across the iterative region-lowering machine.
+local struct LowerMachine {
+  b: MlirBuilder,
+  stk: [LowerTask],
+  last_vals: [int],
+  failed: bool,
+  err: MlirLowerError,
+}
+
+/// Strictly iterative region tree lowerer (`depth <= 192`, zero native recursion).
+mlir_lower_region(
+  z: ZirModule,
+  plan: ModuleRcPlan,
+  b: MlirBuilder,
+  root_rid: RegionId,
+  start_depth: int,
+) -> #ok((MlirBuilder, [int])) | #err(MlirLowerError) {
+  empty_t: [LowerTask] = [];
+  init_m: LowerMachine = LowerMachine(
+    b:,
+    stk: [#enterRegion(root_rid, start_depth, [], false)],
+    last_vals: [],
+    failed: false,
+    err: #invalid(""),
+  );
+  fin = loop {
+    initial .m = init_m;
+    while m.stk.len > 0 && !m.failed;
+    (rest, task) = m.stk.pop() else #empty -> (empty_t, #emitLabel(0));
+    m' = step_task(z, plan, m with { stk = rest }, task);
+  }.m;
+  if fin.failed then #err(fin.err) else #ok((fin.b, fin.last_vals))
+}
+
+/// Fails [m] with error [e].
+local fail_m(m: LowerMachine, e: MlirLowerError) -> LowerMachine {
+  m with { failed = true, err = e }
+}
+
+/// Executes one [LowerTask] step on [m].
+local step_task(z: ZirModule, plan: ModuleRcPlan, m: LowerMachine, task: LowerTask) -> LowerMachine {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  match task {
+    #enterRegion(rid, depth, bind_args, do_bind) -> if depth > 192 {
+      fail_m(m, #invalid("region nesting limit"))
+    } else {
+      match rc_plan_region(plan, rid) {
+        #none -> fail_m(m, #invalid("missing schedule")),
+        #some(rplan) -> {
+          reg = z.regions[rid] else #outOfBounds -> def_reg;
+          b1 = if do_bind {
+            (ba, ps) = mlir_declare(m.b, reg.params);
+            mlir_assign(ba, ps, bind_args)
+          } else { m.b };
+          m with { b = b1, stk = m.stk.push(#regionStep(rid, rplan.node_order, 0, depth)) }
+        },
+      }
+    },
+    #regionStep(rid, order, idx, depth) -> step_region_node(z, m, rid, order, idx, depth),
+    #gammaArms(a0, regs, idx, fwd, outs, end_l, test_r, depth) -> step_gamma_arm(
+      m,
+      a0,
+      regs,
+      idx,
+      fwd,
+      outs,
+      end_l,
+      test_r,
+      depth,
+    ),
+    #gammaAfterArm(outs, end_l, next_l) -> {
+      b1 = mlir_assign(m.b, outs, m.last_vals);
+      b2 = b1 with { ops = b1.ops.push(#jump(end_l)) };
+      b3 = match next_l { #some(nl) -> b2 with { ops = b2.ops.push(#label(nl)) }, #none -> b2 };
+      m with { b = b3 }
+    },
+    #thetaAfter(start_l, end_l, outs) -> {
+      b1 = mlir_assign(m.b, outs, m.last_vals.slice(1, m.last_vals.len));
+      c0 = m.last_vals[0] else #outOfBounds -> 0;
+      m with { b = b1 with { ops = b1.ops.push(#branch(c0, start_l, end_l)).push(#label(end_l)) } }
+    },
+    #elseAfterBody(arms, def_a, a, outs, depth) -> step_else_after_body(z, m, arms, def_a, a, outs, depth),
+    #elseArms(list, idx, def_a, fail_r, args, outs, end_l, test_r, depth) -> step_else_arms(
+      m,
+      list,
+      idx,
+      def_a,
+      fail_r,
+      args,
+      outs,
+      end_l,
+      test_r,
+      depth,
+    ),
+    #elseAfterArm(outs, end_l, no_l) -> {
+      b1 = mlir_assign(m.b, outs, m.last_vals);
+      m with { b = b1 with { ops = b1.ops.push(#jump(end_l)).push(#label(no_l)) } }
+    },
+    #elseAfterDef(outs, end_l) -> {
+      b1 = mlir_assign(m.b, outs, m.last_vals);
+      m with { b = b1 with { ops = b1.ops.push(#jump(end_l)).push(#label(end_l)) } }
+    },
+    #emitLabel(l) -> m with { b = m.b with { ops = m.b.ops.push(#label(l)) } },
+    #emitJump(l) -> m with { b = m.b with { ops = m.b.ops.push(#jump(l)) } },
+  }
+}
+
+/// Lowers node `order[idx]` of region [rid] or completes the region's results.
+local step_region_node(
+  z: ZirModule,
+  m: LowerMachine,
+  rid: RegionId,
+  order: [NodeId],
+  idx: int,
+  depth: int,
+) -> LowerMachine {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  reg = z.regions[rid] else #outOfBounds -> def_reg;
+  if idx >= order.len {
+    match mlir_regs(m.b, reg.results) { #err(e) -> fail_m(m, e), #ok(res) -> m with { last_vals = res } }
+  } else {
+    nid = order[idx] else #outOfBounds -> -1;
+    m_cont = m with { stk = m.stk.push(#regionStep(rid, order, idx + 1, depth)) };
+    def_nd = Node(
+      region: 0,
+      kind: #returnNode,
+      inputs: IdSpan(start: 0, len: 0),
+      outputs: IdSpan(start: 0, len: 0),
+    );
+    nd = z.nodes[nid] else #outOfBounds -> def_nd;
+    match zir_node_inputs(z, nid) {
+      #none -> fail_m(m_cont, #invalid("invalid operands")),
+      #some(ins) -> match zir_node_outputs(z, nid) {
+        #none -> fail_m(m_cont, #invalid("invalid results")),
+        #some(outs) -> match mlir_regs(m_cont.b, ins) {
+          #err(e) -> fail_m(m_cont, e),
+          #ok(a) -> {
+            (b1, o) = mlir_declare(m_cont.b, outs);
+            is_apply = match nd.kind { #apply(_) -> true, _ -> false };
+            if is_apply && o.len != 1 { fail_m(m_cont, #invalid("expected one call result")) } else {
+              dispatch_node(z, m_cont with { b = b1 }, reg, nid, nd.kind, a, o, depth)
+            }
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Dispatches one RVSDG node onto `m.b` and `m.stk`.
+local dispatch_node(
+  z: ZirModule,
+  m: LowerMachine,
+  reg: Region,
+  nid: NodeId,
+  k: NodeKind,
+  a: [int],
+  o: [int],
+  depth: int,
+) -> LowerMachine {
+  o0 = o[0] else #outOfBounds -> 0;
+  match k {
+    #returnNode -> m,
+    #constVal(cid) -> match zir_const_val(z, cid) {
+      #none -> fail_m(m, #invalid("missing const")),
+      #some(cv) -> match mlir_literal(cv) {
+        #err(e) -> fail_m(m, e),
+        #ok(lit) -> {
+          b1 = m.b with { ops = m.b.ops.push(#copy(o0, lit)) };
+          b2 = if b1.debug then b1 with { ops = b1.ops.push(#trace(o0, nid)) } else b1;
+          m with { b = b2 }
+        },
+      },
+    },
+    #loadParam(pidx) -> {
+      pv = reg.params[pidx] else #outOfBounds -> -1;
+      match mlir_regs(m.b, [pv]) {
+        #err(e) -> fail_m(m, e),
+        #ok(pr) -> {
+          p0 = pr[0] else #outOfBounds -> 0;
+          m with { b = m.b with { ops = m.b.ops.push(#copy(o0, #reg(p0))) } }
+        },
+      }
+    },
+    #apply(tgt) -> match tgt {
+      #direct(fid) -> {
+        is_sqrt = match zir_intrinsic_of(z, fid) { #some(iid) -> iid == #mathSqrt, #none -> false };
+        if is_sqrt {
+          if a.len != 1 { fail_m(m, #invalid("invalid sqrt signature")) } else {
+            b1 = mlir_eval(m.b, o0, "sqrt", [#reg(a[0] else #outOfBounds -> 0)]);
+            b2 = if b1.debug then b1 with { ops = b1.ops.push(#trace(o0, nid)) } else b1;
+            m with { b = b2 }
+          }
+        } else { m with { b = m.b with { ops = m.b.ops.push(#call(o0, fid, a)) } } }
+      },
+      #indirect -> fail_m(m, #unsupported(nid, k)),
+    },
+    #prim(p) -> match mlir_lower_primitive(m.b, nid, p, a, o0) {
+      #err(e) -> fail_m(m, e),
+      #ok(b1) -> {
+        b2 = if b1.debug then b1 with { ops = b1.ops.push(#trace(o0, nid)) } else b1;
+        m with { b = b2 }
+      },
+    },
+    other -> dispatch_control(z, m, other, nid, a, o, depth + 1),
+  }
+}
+
+/// Pushes structured control lowering tasks for `Gamma`, `Theta`, `ElseHandle`, and `ParFork`.
+local dispatch_control(
+  z: ZirModule,
+  m: LowerMachine,
+  k: NodeKind,
+  nid: NodeId,
+  a: [int],
+  o: [int],
+  depth: int,
+) -> LowerMachine {
+  match k {
+    #gamma(branches) -> {
+      regs: [RegionId] = match zir_region_pool_slice(z, branches) { #none -> [], #some(xs) -> xs };
+      a0 = a[0] else #outOfBounds -> 0;
+      (b1, end_l) = mlir_label(m.b);
+      (b2, atom_l) = mlir_label(b1);
+      (b3, sel_l) = mlir_label(b2);
+      (b4, test_r) = mlir_scratch(b3);
+      b5 = mlir_eval(b4, test_r, "isatom", [#reg(a0)]);
+      b6 = b5 with { ops = b5.ops.push(#branch(test_r, atom_l, sel_l)).push(#label(atom_l)) };
+      b7 = loop i {
+        initial .cur = b6;
+        while i < o.len;
+        cur' = cur with { ops = cur.ops.push(#copy(o[i] else #outOfBounds -> 0, #reg(a0))) };
+      }.cur;
+      b8 = b7 with { ops = b7.ops.push(#jump(end_l)).push(#label(sel_l)) };
+      fwd = a.slice(1, a.len);
+      stk1 = m.stk.push(#emitLabel(end_l)).push(#gammaArms(a0, regs, 0, fwd, o, end_l, test_r, depth));
+      m with { b = b8, stk = stk1 }
+    },
+    #theta(body) -> {
+      (b1, start_l) = mlir_label(m.b);
+      (b2, end_l) = mlir_label(b1);
+      b3 = mlir_assign(b2, o, a);
+      b4 = b3 with { ops = b3.ops.push(#jump(start_l)).push(#label(start_l)) };
+      stk1 = m.stk.push(#thetaAfter(start_l, end_l, o)).push(#enterRegion(body, depth, o, true));
+      m with { b = b4, stk = stk1 }
+    },
+    #elseHandle(body, arms, def_a) -> {
+      stk1 = m.stk.push(#elseAfterBody(arms, def_a, a, o, depth)).push(#enterRegion(body, depth, a, true));
+      m with { stk = stk1 }
+    },
+    #parFork(jmode, fmode, _, branches) -> if jmode == #all {
+      match mlir_lower_par_fork(z, m.b, fmode, branches, a, o) {
+        #err(e) -> fail_m(m, e),
+        #ok(b1) -> m with { b = b1 },
+      }
+    } else { fail_m(m, #unsupported(nid, k)) },
+    _ -> fail_m(m, #unsupported(nid, k)),
+  }
+}
+
+/// Steps one `Gamma` arm onto `m.stk`.
+local step_gamma_arm(
+  m: LowerMachine,
+  a0: int,
+  regs: [RegionId],
+  idx: int,
+  fwd: [int],
+  outs: [int],
+  end_l: int,
+  test_r: int,
+  depth: int,
+) -> LowerMachine {
+  if idx >= regs.len { m } else {
+    r = regs[idx] else #outOfBounds -> 0;
+    (b1, next_l) = mlir_label(m.b);
+    has_more = idx + 1 < regs.len;
+    b2 = if has_more {
+      (ba, arm_l) = mlir_label(b1);
+      bb = mlir_eval(ba, test_r, "indexis", [#reg(a0), #word(0, idx)]);
+      bb with { ops = bb.ops.push(#branch(test_r, arm_l, next_l)).push(#label(arm_l)) }
+    } else { b1 };
+    nl_opt: #none | #some(int) = if has_more then #some(next_l) else #none;
+    s1 = if has_more { m.stk.push(#gammaArms(a0, regs, idx + 1, fwd, outs, end_l, test_r, depth)) } else {
+      m.stk
+    };
+    s2 = s1.push(#gammaAfterArm(outs, end_l, nl_opt)).push(#enterRegion(r, depth, fwd, true));
+    m with { b = b2, stk = s2 }
+  }
+}
+
+/// Completes the body of an `ElseHandle` and schedules its handler arms.
+local step_else_after_body(
+  z: ZirModule,
+  m: LowerMachine,
+  arms: IdSpan,
+  def_a: #none | #some(RegionId),
+  a: [int],
+  outs: [int],
+  depth: int,
+) -> LowerMachine {
+  b1 = mlir_assign(m.b, outs, m.last_vals);
+  if m.last_vals.len == 0 { fail_m(m with { b = b1 }, #invalid("empty else body")) } else {
+    fail_r = m.last_vals[0] else #outOfBounds -> 0;
+    args = [fail_r].concat(a);
+    (b2, end_l) = mlir_label(b1);
+    (b3, test_r) = mlir_scratch(b2);
+    list: [ElseArm] = match zir_else_arms(z, arms) { #none -> [], #some(xs) -> xs };
+    stk1 = m.stk.push(#elseArms(list, 0, def_a, fail_r, args, outs, end_l, test_r, depth));
+    m with { b = b3, stk = stk1 }
+  }
+}
+
+/// Steps one `ElseHandle` arm or finishes with the optional default handler.
+local step_else_arms(
+  m: LowerMachine,
+  list: [ElseArm],
+  idx: int,
+  def_a: #none | #some(RegionId),
+  fail_r: int,
+  args: [int],
+  outs: [int],
+  end_l: int,
+  test_r: int,
+  depth: int,
+) -> LowerMachine {
+  if idx < list.len {
+    def_arm = ElseArm(atom: sym_id(0), handler: 0);
+    arm = list[idx] else #outOfBounds -> def_arm;
+    (b1, yes_l) = mlir_label(m.b);
+    (b2, no_l) = mlir_label(b1);
+    b3 = mlir_eval(b2, test_r, "atomis", [#reg(fail_r), #word(4, arm.atom.raw)]);
+    b4 = b3 with { ops = b3.ops.push(#branch(test_r, yes_l, no_l)).push(#label(yes_l)) };
+    s1 = m.stk.push(#elseArms(list, idx + 1, def_a, fail_r, args, outs, end_l, test_r, depth));
+    s2 = s1.push(#elseAfterArm(outs, end_l, no_l)).push(#enterRegion(arm.handler, depth, args, true));
+    m with { b = b4, stk = s2 }
+  } else {
+    match def_a {
+      #none -> m with { b = m.b with { ops = m.b.ops.push(#jump(end_l)).push(#label(end_l)) } },
+      #some(dr) -> {
+        (b1, yes_l) = mlir_label(m.b);
+        b2 = mlir_eval(b1, test_r, "isatom", [#reg(fail_r)]);
+        b3 = b2 with { ops = b2.ops.push(#branch(test_r, yes_l, end_l)).push(#label(yes_l)) };
+        s1 = m.stk.push(#elseAfterDef(outs, end_l)).push(#enterRegion(dr, depth, args, true));
+        m with { b = b3, stk = s1 }
+      },
+    }
+  }
+}

@@ -1,0 +1,294 @@
+//! Law 3 (`FamReindexFusion`) matcher and affine `MapMake`/`Lambda` fusers for `group_a1.zed`.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_a1.rs (`apply_fam_reindex_fusion`, `match_fam_reindex`,
+//! `fuse_map_make_affine`, `fuse_lambda_affine`) in pure `SyntaxMode::DotAssign` Zed.
+
+import opt.laws.clone.{node_span, set_region_results};
+
+import opt.laws.guards.{debug_filter_allows, is_float_type, is_pure_total_lambda_val};
+
+import opt.laws.index.{
+  ModuleIndex,
+  RegionNodePair,
+  collect_prim_nodes_raw,
+  idx_const_of,
+  idx_is_single_use,
+  idx_producer,
+  idx_remap_of,
+};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_visit,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{
+  batch_create_region,
+  batch_emit_apply_indirect,
+  batch_emit_const,
+  batch_emit_lambda,
+  batch_emit_prim,
+};
+
+import opt.laws.op_mask.{edge_fact_of, empty_span, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Returns `true` iff [info] is a collision-free plain key-only `#reindex` (`has_val_fn == false`).
+local is_plain_reindex(info: NodeRemapInfo) -> bool = !info.may_collide
+  && match info.op { #reindex(meta) -> !meta.has_val_fn, _ -> false };
+
+/// Matched bijective monotone-int-affine `reindex(fam, r)` pattern for Law 3.
+///
+/// ## Fields
+/// - [matched]: `true` when all side conditions hold.
+/// - [slope]: Affine integer slope.
+/// - [offset]: Affine integer offset.
+/// - [fam_val]: Input `fam` `ValueId`.
+/// - [out_v]: Output `ValueId` of the `#reindex` node.
+/// - [fam_nid]: Producing `NodeId` of [fam_val].
+/// - [out_fact]: Output `EdgeFact` of the `#reindex` node.
+/// - [sp_r]: Source `Span` of the `#reindex` node.
+struct FamReindexMatch {
+  matched: bool,
+  slope: int,
+  offset: int,
+  fam_val: int,
+  out_v: int,
+  fam_nid: int,
+  out_fact: EdgeFact,
+  sp_r: Span,
+}
+
+/// Returns an unmatched [FamReindexMatch].
+local fam_reindex_none() -> FamReindexMatch = FamReindexMatch(
+  matched: false,
+  slope: 0,
+  offset: 0,
+  fam_val: -1,
+  out_v: -1,
+  fam_nid: -1,
+  out_fact: edge_fact_unknown(),
+  sp_r: empty_span(),
+);
+
+/// Matches a bijective `#monotoneIntAffine` `#reindex` over a non-float `fam` producer.
+local match_fam_reindex(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  nid: int,
+) -> FamReindexMatch {
+  ins = node_inputs_arr(m, nid);
+  outs = node_outputs_arr(m, nid);
+  match idx_remap_of(idx, m, nid) {
+    #none -> fam_reindex_none(),
+    #some(info) -> match info.cert {
+      #none -> fam_reindex_none(),
+      #some(cert) -> match cert.detail {
+        #monotoneIntAffine(slope, offset) -> if !is_plain_reindex(info)
+          || !(cert.invertibility is #bijective)
+          || ins.len != 2
+          || outs.len != 1
+          || !is_pure_total_lambda_val(m, idx, get_int(ins, 1, -1)) { fam_reindex_none() } else {
+          fam_val = get_int(ins, 0, -1);
+          out_v = get_int(outs, 0, -1);
+          fam_nid = idx_producer(idx, fam_val);
+          sp_r = node_span(m, nid);
+          out_fact = edge_fact_of(m, out_v);
+          if fam_nid >= 0
+            && !batch_is_dead(batch, fam_nid)
+            && !is_float_type(out_fact.ty)
+            && debug_filter_allows(#famReindexFusion, [node_span(m, fam_nid), sp_r], config) {
+            FamReindexMatch(matched: true, slope:, offset:, fam_val:, out_v:, fam_nid:, out_fact:, sp_r:)
+          } else { fam_reindex_none() }
+        },
+        _ -> fam_reindex_none(),
+      },
+    },
+  }
+}
+
+/// Fuses bijective affine `#reindex` directly into a constant-key `#mapMake` producer.
+local fuse_map_make_affine(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  mt: FamReindexMatch,
+) -> (ZirModule, RewriteBatch, bool, int) {
+  fam_in = node_inputs_arr(m, mt.fam_nid);
+  if fam_in.len mod 2 != 0 { (m, batch, false, -1) } else {
+    pair_cnt = fam_in.len div 2;
+    mapped = loop pi {
+      initial .ok = true;
+      initial .ks: [int] = [];
+      initial .vs: [int] = [];
+      while pi < pair_cnt && ok;
+      k_vid = get_int(fam_in, pi * 2, -1);
+      v_vid = get_int(fam_in, pi * 2 + 1, -1);
+      match idx_const_of(idx, m, k_vid) {
+        #some(#int(kv)) -> {
+          ks' = ks.push(mt.slope * kv + mt.offset);
+          vs' = vs.push(batch_resolve(batch, v_vid));
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+    if !mapped.ok { (m, batch, false, -1) } else {
+      int_fact = edge_fact_typed(#int);
+      emitted = loop pi {
+        initial .cur_m = m;
+        initial .cur_b = batch;
+        initial .pairs: [int] = [];
+        while pi < mapped.ks.len;
+        (m1, b1, _, k_val) = batch_emit_const(
+          cur_m,
+          cur_b,
+          rid,
+          anchor,
+          #int(get_int(mapped.ks, pi, 0)),
+          int_fact,
+          mt.sp_r,
+        );
+        cur_m' = m1;
+        cur_b' = b1;
+        pairs' = pairs.push(k_val).push(get_int(mapped.vs, pi, -1));
+      };
+      (m2, b2, _, new_map) = batch_emit_prim(
+        emitted.cur_m,
+        emitted.cur_b,
+        rid,
+        anchor,
+        #mapMake,
+        emitted.pairs,
+        mt.out_fact,
+        mt.sp_r,
+      );
+      (m2, b2, true, new_map)
+    }
+  }
+}
+
+/// Fuses unit-slope (`slope == ±1`) affine `#reindex` into a pure-total `#lambda` family `g ∘ r⁻¹`.
+local fuse_lambda_affine(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  mt: FamReindexMatch,
+) -> (ZirModule, RewriteBatch, bool, int) = if !is_pure_total_lambda_val(m, idx, mt.fam_val)
+  || mt.slope != 1 && mt.slope != -1 { (m, batch, false, -1) } else {
+  cap_fam = batch_resolve(batch, mt.fam_val);
+  fam_fact = edge_fact_of(m, cap_fam);
+  int_fact = edge_fact_typed(#int);
+  (m1, b1, body, params) = batch_create_region(m, batch, #lambda, [int_fact, fam_fact]);
+  (m2, b2, _, off_v) = batch_emit_const(m1, b1, body, -1, #int(mt.offset), int_fact, mt.sp_r);
+  (m3, b3, _, shifted) = batch_emit_prim(
+    m2,
+    b2,
+    body,
+    -1,
+    #sub,
+    [get_int(params, 0, -1), off_v],
+    int_fact,
+    mt.sp_r,
+  );
+  (m4, b4, inv_k) = if mt.slope == -1 {
+    (m_n, b_n, _, neg_v) = batch_emit_prim(m3, b3, body, -1, #neg, [shifted], int_fact, mt.sp_r);
+    (m_n, b_n, neg_v)
+  } else { (m3, b3, shifted) };
+  (m5, b5, _, res) = batch_emit_apply_indirect(
+    m4,
+    b4,
+    body,
+    -1,
+    [get_int(params, 1, -1), inv_k],
+    edge_fact_unknown(),
+    mt.sp_r,
+  );
+  m6 = set_region_results(m5, body, [res]);
+  (m7, b6, _, lam_v) = batch_emit_lambda(m6, b5, rid, anchor, body, [cap_fam], [#int], [#unknown], mt.sp_r);
+  (m7, b6, true, lam_v)
+};
+
+/// Implementation of Law 3 (`FamReindexFusion`): `reindex(fam(D, g), r) ≡ fam(r(D), g ∘ r⁻¹)`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_fam_reindex_fusion_impl(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes_raw(m, #reindex);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if !can_v {
+      cur_b' = b1;
+    } else {
+      mt = match_fam_reindex(cur_m, idx, config, b1, p.node);
+      if !mt.matched {
+        cur_b' = b1;
+      } else {
+        fk = (cur_m.nodes[mt.fam_nid] else #outOfBounds -> default_node()).kind;
+        (m2, b2, fused_ok, new_val, consume_fam) = match fk {
+          #prim(#mapMake) -> {
+            (l_m, b_m, ok_m, v_m) = fuse_map_make_affine(cur_m, idx, b1, p.region, p.node, mt);
+            (l_m, b_m, ok_m, v_m, true)
+          },
+          #lambda(_, _, _) -> {
+            (l_l, b_l, ok_l, v_l) = fuse_lambda_affine(cur_m, idx, b1, p.region, p.node, mt);
+            (l_l, b_l, ok_l, v_l, false)
+          },
+          _ -> (cur_m, b1, false, -1, false),
+        };
+        if fused_ok {
+          b2a = batch_mark_dead(batch_substitute(b2, mt.out_v, new_val), p.node);
+          b3 = batch_add_matched(b2a, mt.fam_nid);
+          b4 = if consume_fam && idx_is_single_use(idx, mt.fam_val) { batch_mark_dead(b3, mt.fam_nid) } else {
+            b3
+          };
+          cur_m' = m2;
+          cur_b' = batch_record_fire(b4, p.node, #famReindexFusion, #fuse(p.node, mt.fam_nid), #none);
+        } else {
+          cur_m' = m2;
+          cur_b' = b2;
+        };
+      };
+    };
+  };
+  (res.cur_m, res.cur_b)
+}

@@ -1,0 +1,298 @@
+//! High-ZIR morphism and scan combinator analyzer (`Reindex`, `Discard`, `Group`, `PrefixScan`).
+//!
+//! Mirrors: crates/zed-opt/src/fuse/analyze_high.rs 1-to-1, backing `opt.fuse.analyze`.
+//!
+//! ## Invariants
+//! - Rejects `top_down: true` recursive prefix-closed `Discard` nodes; only flat element-wise
+//!   `#discard(false)` lowers to a flat filter stage.
+//! - `PrefixScan` requires `#array(_)` output facts, sound sequentialization via
+//!   `prefix_scan_sound_to_sequentialize`, a pure non-failing binary `step_fn`, and pure non-atom `init`.
+
+import opt.fuse.analyze_types.{HighNode, empty_high_node};
+
+import opt.fuse.guards.{const_i64_val, fuse_region_cannot_fail, prefix_scan_sound_to_sequentialize};
+
+import opt.fuse.ir_util.{has_edge_fact, node_ins, node_outs, read_edge_fact};
+
+import opt.fuse.types.{FuseConfig};
+
+import opt.laws.guards.{is_pure_total_lambda_val, lambda_arity, lambda_body_of, value_non_atom_pure};
+
+import opt.laws.index.{ModuleIndex, idx_remap_of};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{node_remap_is_fusible_logical_op};
+
+/// Output returned by [try_analyze_high_node].
+///
+/// ## Fields
+/// - [ok]: `true` when [node] holds a recognized fusible `HighNode`.
+/// - [node]: Analyzed `HighNode` when [ok] is `true`.
+struct HighNodeOut { ok: bool, node: HighNode }
+
+/// Checks whether closure value [lam] is a pure-total non-failing lambda of exact arity [expected].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [lam]: Candidate closure `ValueId`.
+/// - [expected]: Expected parameter count (`1` or `2`).
+///
+/// ## Returns
+/// `true` iff `(param_count, result_count) == (expected, 1)`, pure total, and cannot fail.
+local lambda_pure_non_failing(
+  m: ZirModule,
+  idx: ModuleIndex,
+  lam: int,
+  expected: int,
+) -> bool = match lambda_arity(m, idx, lam) {
+  #none -> false,
+  #some((pc, rc)) -> {
+    body = lambda_body_of(m, idx, lam);
+    pc == expected
+      && rc == 1
+      && is_pure_total_lambda_val(m, idx, lam)
+      && body >= 0
+      && fuse_region_cannot_fail(idx, body)
+  },
+};
+
+/// Analyzes a `PrimOp::Reindex` candidate node [nid].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Candidate `NodeId`.
+/// - [ins]: Input `ValueId` list.
+/// - [out_val]: Single output `ValueId`.
+/// - [out_fact]: Output `EdgeFact`.
+///
+/// ## Returns
+/// [HighNodeOut] with `ok = true` on fusible `Reindex`.
+local analyze_high_reindex(
+  m: ZirModule,
+  idx: ModuleIndex,
+  rid: int,
+  nid: int,
+  ins: [int],
+  out_val: int,
+  out_fact: EdgeFact,
+) -> HighNodeOut {
+  miss = HighNodeOut(ok: false, node: empty_high_node());
+  match idx_remap_of(idx, m, nid) {
+    #none -> miss,
+    #some(info) -> if !node_remap_is_fusible_logical_op(info) || ins.len < 2 || ins.len > 3 { miss } else {
+      key_fn = get_int(ins, 1, -1);
+      val_fn = if ins.len >= 3 then get_int(ins, 2, -1) else -1;
+      key_ok = lambda_pure_non_failing(m, idx, key_fn, 1);
+      val_ok = val_fn < 0 || lambda_pure_non_failing(m, idx, val_fn, 1);
+      if !key_ok || !val_ok { miss } else {
+        hn = HighNode(
+          region: rid,
+          node: nid,
+          out_val:,
+          out_fact:,
+          op: #highReindex(get_int(ins, 0, -1), key_fn, val_fn, info),
+        );
+        HighNodeOut(ok: true, node: hn)
+      }
+    },
+  }
+}
+
+/// Analyzes a flat `PrimOp::Discard` (`top_down == false`) candidate node [nid].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Candidate `NodeId`.
+/// - [ins]: Input `ValueId` list.
+/// - [out_val]: Single output `ValueId`.
+/// - [out_fact]: Output `EdgeFact`.
+///
+/// ## Returns
+/// [HighNodeOut] with `ok = true` on fusible flat `Discard`.
+local analyze_high_discard(
+  m: ZirModule,
+  idx: ModuleIndex,
+  rid: int,
+  nid: int,
+  ins: [int],
+  out_val: int,
+  out_fact: EdgeFact,
+) -> HighNodeOut {
+  miss = HighNodeOut(ok: false, node: empty_high_node());
+  match idx_remap_of(idx, m, nid) {
+    #none -> miss,
+    #some(info) -> {
+      is_flat = node_remap_is_fusible_logical_op(info)
+        && match info.op { #discard(top_down) -> !top_down, _ -> false };
+      if !is_flat || ins.len != 2 { miss } else {
+        pred_fn = get_int(ins, 1, -1);
+        match lambda_arity(m, idx, pred_fn) {
+          #none -> miss,
+          #some((pc, rc)) -> {
+            body = lambda_body_of(m, idx, pred_fn);
+            body_is_bool = if body >= 0 && body < m.regions.len {
+              reg = m.regions[body] else #outOfBounds -> default_region();
+              r0 = get_int(reg.results, 0, -1);
+              reg.results.len > 0 && has_edge_fact(m, r0) && read_edge_fact(m, r0).ty is #bool
+            } else { false };
+            if rc != 1
+              || !(pc == 1 || pc == 2)
+              || !lambda_pure_non_failing(m, idx, pred_fn, pc)
+              || !body_is_bool { miss } else {
+              hn = HighNode(
+                region: rid,
+                node: nid,
+                out_val:,
+                out_fact:,
+                op: #highDiscard(get_int(ins, 0, -1), pred_fn, pc),
+              );
+              HighNodeOut(ok: true, node: hn)
+            }
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Analyzes a `PrimOp::Group` candidate node [nid].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Candidate `NodeId`.
+/// - [ins]: Input `ValueId` list.
+/// - [out_val]: Single output `ValueId`.
+/// - [out_fact]: Output `EdgeFact`.
+///
+/// ## Returns
+/// [HighNodeOut] with `ok = true` on fusible `Group`.
+local analyze_high_group(
+  m: ZirModule,
+  idx: ModuleIndex,
+  rid: int,
+  nid: int,
+  ins: [int],
+  out_val: int,
+  out_fact: EdgeFact,
+) -> HighNodeOut {
+  miss = HighNodeOut(ok: false, node: empty_high_node());
+  match idx_remap_of(idx, m, nid) {
+    #none -> miss,
+    #some(info) -> if !node_remap_is_fusible_logical_op(info) || ins.len != 2 { miss } else {
+      key_fn = get_int(ins, 1, -1);
+      match lambda_arity(m, idx, key_fn) {
+        #none -> miss,
+        #some((pc, rc)) -> if rc != 1
+          || !(pc == 1 || pc == 2)
+          || !lambda_pure_non_failing(m, idx, key_fn, pc) { miss } else {
+          hn = HighNode(
+            region: rid,
+            node: nid,
+            out_val:,
+            out_fact:,
+            op: #highGroup(get_int(ins, 0, -1), key_fn, pc),
+          );
+          HighNodeOut(ok: true, node: hn)
+        },
+      }
+    },
+  }
+}
+
+/// Analyzes a `PrimOp::PrefixScan` candidate node [nid].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [config]: Active `FuseConfig`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Candidate `NodeId`.
+/// - [ins]: Input `ValueId` list.
+/// - [out_val]: Single output `ValueId`.
+/// - [out_fact]: Output `EdgeFact`.
+///
+/// ## Returns
+/// [HighNodeOut] with `ok = true` on fusible sequentializable `PrefixScan`.
+local analyze_high_scan(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: FuseConfig,
+  rid: int,
+  nid: int,
+  ins: [int],
+  out_val: int,
+  out_fact: EdgeFact,
+) -> HighNodeOut {
+  miss = HighNodeOut(ok: false, node: empty_high_node());
+  is_arr_out = match out_fact.ty { #array(_) -> true, _ -> false };
+  if ins.len != 4
+    || !is_arr_out
+    || !prefix_scan_sound_to_sequentialize(m, idx, nid, config)
+    || !lambda_pure_non_failing(m, idx, get_int(ins, 2, -1), 2)
+    || !value_non_atom_pure(m, idx, get_int(ins, 3, -1)) { miss } else {
+    match const_i64_val(m, idx, get_int(ins, 1, -1)) {
+      #none -> miss,
+      #some(flags) -> {
+        hn = HighNode(
+          region: rid,
+          node: nid,
+          out_val:,
+          out_fact:,
+          op: #highPrefixScan(
+            get_int(ins, 0, -1),
+            get_int(ins, 2, -1),
+            get_int(ins, 3, -1),
+            bitAnd(flags, 3) == 1,
+          ),
+        );
+        HighNodeOut(ok: true, node: hn)
+      },
+    }
+  }
+}
+
+/// Attempts to recognize node [nid] in [rid] as a fusible High-ZIR morphism or scan combinator.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [config]: Active `FuseConfig`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// [HighNodeOut] with `ok = true` iff [nid] is a fusible `Reindex`, `Discard`, `Group`, or `PrefixScan`.
+try_analyze_high_node(m: ZirModule, idx: ModuleIndex, config: FuseConfig, rid: int, nid: int) -> HighNodeOut {
+  miss = HighNodeOut(ok: false, node: empty_high_node());
+  outs = node_outs(m, nid);
+  if nid < 0 || nid >= m.nodes.len || outs.len != 1 { miss } else {
+    nd = m.nodes[nid] else #outOfBounds -> default_node();
+    ins = node_ins(m, nid);
+    out_val = get_int(outs, 0, -1);
+    out_fact = read_edge_fact(m, out_val);
+    match nd.kind {
+      #prim(op) -> match op {
+        #reindex -> analyze_high_reindex(m, idx, rid, nid, ins, out_val, out_fact),
+        #discard -> analyze_high_discard(m, idx, rid, nid, ins, out_val, out_fact),
+        #group -> analyze_high_group(m, idx, rid, nid, ins, out_val, out_fact),
+        #prefixScan -> analyze_high_scan(m, idx, config, rid, nid, ins, out_val, out_fact),
+        _ -> miss,
+      },
+      _ -> miss,
+    }
+  }
+}

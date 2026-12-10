@@ -1,0 +1,457 @@
+//! Core SLP operation taxonomy, Kahn topological depth analysis, and exact `i64` overflow checks.
+//!
+//! Mirrors: crates/zed-opt/src/vectorize/slp_plan.rs (core types and per-node eligibility logic,
+//! `design/05-03 §6.4`), split from `opt.vectorize.slp_plan` so every file stays strictly under 500 LOC.
+//!
+//! ## Invariants
+//! - [compute_region_topo_depths] computes longest intra-region DAG path depth in strictly iterative
+//!   $O(V + E)$ time via Kahn BFS, independent of `reg.nodes` order.
+//! - [int_op_proved_no_i64_overflow] uses exact arbitrary-precision `int` interval arithmetic so wrapping
+//!   SIMD `i64` ops never alter exact `int` semantics.
+
+import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+
+import ds.id.{fill_ints, node_id, set_int};
+
+import hash.digest.{Digest};
+
+import num.int.{I64_MAX, I64_MIN};
+
+import opt.vectorize.types.{SimdElemKind, SimdTargetSpec};
+
+import zir.arr.{get_int};
+
+import zir.facts.{DomainSummary, EdgeFact, ZirType};
+
+import zir.ir.{ValueDef, ZirModule, zir_edge_fact, zir_node_inputs};
+
+import zir.ir_ops.{PrimOp};
+
+/// Isomorphic scalar primitive operation eligible for SLP lane packing (`SlpPackOp`).
+///
+/// ## Variants
+/// - [#addF64], [#subF64], [#mulF64]: IEEE `f64` binary arithmetic.
+/// - [#addF32], [#subF32], [#mulF32]: IEEE `f32` binary arithmetic.
+/// - [#addI64], [#subI64], [#mulI64]: Overflow-proved signed `i64` binary arithmetic.
+/// - [#bitAndI64], [#bitOrI64], [#bitXorI64]: Bitwise `i64` binary operations.
+type SlpPackOp = #addF64
+  | #subF64
+  | #mulF64
+  | #addF32
+  | #subF32
+  | #mulF32
+  | #addI64
+  | #subI64
+  | #mulI64
+  | #bitAndI64
+  | #bitOrI64
+  | #bitXorI64;
+
+/// Optional [SlpPackOp] wrapper avoiding bare `#none` union ambiguity.
+///
+/// ## Fields
+/// - [has]: `true` when [op] is a valid SLP pack opcode.
+/// - [op]: Classified [SlpPackOp] when [has] is `true`.
+struct OptSlpOp { has: bool, op: SlpPackOp }
+
+/// Returns the `SimdElemKind` element carrier of [op].
+///
+/// ## Params
+/// - [op]: Candidate [SlpPackOp].
+///
+/// ## Returns
+/// `#f64`, `#f32`, or `#i64`.
+slp_pack_op_elem(op: SlpPackOp) -> SimdElemKind = match op {
+  #addF64 -> #f64,
+  #subF64 -> #f64,
+  #mulF64 -> #f64,
+  #addF32 -> #f32,
+  #subF32 -> #f32,
+  #mulF32 -> #f32,
+  #addI64 -> #i64,
+  #subI64 -> #i64,
+  #mulI64 -> #i64,
+  #bitAndI64 -> #i64,
+  #bitOrI64 -> #i64,
+  #bitXorI64 -> #i64,
+};
+
+/// Returns the stable canonical byte tag (`1..=12`) of [op] for BLAKE3 digests.
+///
+/// ## Params
+/// - [op]: Candidate [SlpPackOp].
+///
+/// ## Returns
+/// Byte discriminant matching `SlpPackOp::tag`.
+slp_pack_op_tag(op: SlpPackOp) -> int = match op {
+  #addF64 -> 1,
+  #subF64 -> 2,
+  #mulF64 -> 3,
+  #addF32 -> 4,
+  #subF32 -> 5,
+  #mulF32 -> 6,
+  #addI64 -> 7,
+  #subI64 -> 8,
+  #mulI64 -> 9,
+  #bitAndI64 -> 10,
+  #bitOrI64 -> 11,
+  #bitXorI64 -> 12,
+};
+
+/// Decodes a canonical tag (`1..=12`) back into its [SlpPackOp].
+///
+/// ## Params
+/// - [tag]: Integer discriminant in `1..=12`.
+///
+/// ## Returns
+/// Matching [SlpPackOp] (defaults to `#addF64` outside `1..=12`).
+slp_pack_op_from_tag(tag: int) -> SlpPackOp = match tag {
+  1 -> #addF64,
+  2 -> #subF64,
+  3 -> #mulF64,
+  4 -> #addF32,
+  5 -> #subF32,
+  6 -> #mulF32,
+  7 -> #addI64,
+  8 -> #subI64,
+  9 -> #mulI64,
+  10 -> #bitAndI64,
+  11 -> #bitOrI64,
+  12 -> #bitXorI64,
+  _ -> #addF64,
+};
+
+/// One packed group of `lanes` (`2`, `4`, or `8`) dependency-free isomorphic ops (`SlpPack`).
+///
+/// ## Fields
+/// - [region]: Region owning all packed scalar nodes.
+/// - [topo_depth]: Topological level inside [region] (guarantees zero intra-pack edges).
+/// - [op]: Shared isomorphic [SlpPackOp].
+/// - [lanes]: Exact SIMD lane width (`2`, `4`, or `8`).
+/// - [nodes]: Packed RVSDG `NodeId`s in canonical ascending order.
+/// - [outputs]: Output `ValueId`s corresponding 1-to-1 with [nodes].
+struct SlpPack { region: int, topo_depth: int, op: SlpPackOp, lanes: int, nodes: [int], outputs: [int] }
+
+/// Complete $O(V + E)$ SLP packing plan for a `ZirModule` (`SlpPackPlan`).
+///
+/// ## Fields
+/// - [target]: Target `SimdTargetSpec`.
+/// - [is_cryptosafe]: Whether `@cryptosafe` float restrictions were enforced.
+/// - [packs]: Emitted SIMD packs in deterministic `(region, topo_depth, op, NodeId)` order.
+/// - [packed_nodes]: Total scalar nodes packed into SIMD vector ops.
+/// - [skipped_nodes]: Total candidate nodes left scalar.
+/// - [plan_digest]: Canonical framed BLAKE3 `Digest` over the full SLP plan.
+struct SlpPackPlan {
+  target: SimdTargetSpec,
+  is_cryptosafe: bool,
+  packs: [SlpPack],
+  packed_nodes: int,
+  skipped_nodes: int,
+  plan_digest: Digest,
+}
+
+/// Classifies `(op, ty)` into an [OptSlpOp] if eligible for SLP lane packing.
+///
+/// ## Params
+/// - [op]: RVSDG primitive opcode.
+/// - [ty]: Output static `ZirType`.
+///
+/// ## Returns
+/// Populated [OptSlpOp] when `(op, ty)` matches one of the 12 SLP operations.
+classify_slp_op(op: PrimOp, ty: ZirType) -> OptSlpOp = match ty {
+  #f64 -> match op {
+    #add -> OptSlpOp(has: true, op: #addF64),
+    #sub -> OptSlpOp(has: true, op: #subF64),
+    #mul -> OptSlpOp(has: true, op: #mulF64),
+    _ -> OptSlpOp(has: false, op: #addF64),
+  },
+  #f32 -> match op {
+    #add -> OptSlpOp(has: true, op: #addF32),
+    #sub -> OptSlpOp(has: true, op: #subF32),
+    #mul -> OptSlpOp(has: true, op: #mulF32),
+    _ -> OptSlpOp(has: false, op: #addF64),
+  },
+  #int -> match op {
+    #add -> OptSlpOp(has: true, op: #addI64),
+    #sub -> OptSlpOp(has: true, op: #subI64),
+    #mul -> OptSlpOp(has: true, op: #mulI64),
+    #bitAnd -> OptSlpOp(has: true, op: #bitAndI64),
+    #bitOr -> OptSlpOp(has: true, op: #bitOrI64),
+    #bitXor -> OptSlpOp(has: true, op: #bitXorI64),
+    _ -> OptSlpOp(has: false, op: #addF64),
+  },
+  _ -> OptSlpOp(has: false, op: #addF64),
+};
+
+/// Builds the intra-region CSR data-dependence graph and per-vertex in-degree table.
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [nodes]: Ordered `NodeId` slice owned by [rid].
+///
+/// ## Returns
+/// Pair `(csr_graph, indegree_array)`.
+local build_region_dep_graph(module: ZirModule, rid: int, nodes: [int]) -> (DiGraph, [int]) {
+  k = nodes.len;
+  local_idx = loop i {
+    initial .mp: Map(int, int) = Map();
+    while i < k;
+    mp' = mp.set(get_int(nodes, i, -1), i);
+  }.mp;
+  def_vd = ValueDef(region: -1, origin: #regionParam(-1, -1), name: #none);
+  built = loop dst {
+    initial .gb = digraph_builder_with_nodes(k);
+    initial .indeg = fill_ints(k, 0);
+    while dst < k;
+    nid = get_int(nodes, dst, -1);
+    ins = match zir_node_inputs(module, nid) { #some(xs) -> xs, #none -> [] };
+    inner = loop j {
+      initial .cg = gb;
+      initial .ci = indeg;
+      while j < ins.len;
+      iv = get_int(ins, j, -1);
+      if iv >= 0 && iv < module.values.len {
+        vdef = module.values[iv] else #outOfBounds -> def_vd;
+        if vdef.region == rid {
+          src_nid = match vdef.origin { #nodeOutput(sn, _) -> sn, #regionParam(_, _) -> -1 };
+          if src_nid >= 0 {
+            src = local_idx[src_nid] else #notFound -> -1;
+            if src >= 0 && src != dst {
+              cg' = digraph_builder_add_edge(cg, node_id(src), node_id(dst));
+              ci' = set_int(ci, dst, get_int(ci, dst, 0) + 1);
+            };
+          };
+        };
+      };
+    };
+    gb' = inner.cg;
+    indeg' = inner.ci;
+  };
+  (digraph_builder_build(built.gb), built.indeg)
+}
+
+/// Strictly iterative $O(V + E)$ Kahn topological depth computation over intra-region edges.
+///
+/// Depth is independent of `nodes` storage order: every source node has depth `0`, and every dependent node
+/// has `depth(v) = max(depth(u) + 1)` over intra-region producers `u`.
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [nodes]: Ordered `NodeId` slice owned by [rid].
+///
+/// ## Returns
+/// Parallel `[int]` depth array of length `nodes.len`.
+compute_region_topo_depths(module: ZirModule, rid: int, nodes: [int]) -> [int] {
+  k = nodes.len;
+  (csr, indeg0) = build_region_dep_graph(module, rid, nodes);
+  q0 = loop i {
+    initial .q: [int] = [];
+    while i < k;
+    if get_int(indeg0, i, 0) == 0 {
+      q' = q.push(i);
+    };
+  }.q;
+  loop {
+    initial head = 0;
+    initial queue = q0;
+    initial indeg = indeg0;
+    initial .depths = fill_ints(k, 0);
+    while head < queue.len;
+    u = get_int(queue, head, 0);
+    next_d = get_int(depths, u, 0) + 1;
+    start = get_int(csr.offsets, u, 0);
+    end = get_int(csr.offsets, u + 1, 0);
+    step = loop {
+      initial e = start;
+      initial .dq = queue;
+      initial .di = indeg;
+      initial .dd = depths;
+      while e < end;
+      v = (csr.targets[e] else #outOfBounds -> node_id(0)).raw;
+      if next_d > get_int(dd, v, 0) {
+        dd' = set_int(dd, v, next_d);
+      };
+      nd_in = get_int(di, v, 0) - 1;
+      di' = set_int(di, v, nd_in);
+      if nd_in == 0 {
+        dq' = dq.push(v);
+      };
+      e' = e + 1;
+    };
+    head' = head + 1;
+    queue' = step.dq;
+    indeg' = step.di;
+    depths' = step.dd;
+  }.depths
+}
+
+/// Returns `true` iff [v] lies within signed 64-bit bounds `[I64_MIN..=I64_MAX]`.
+///
+/// ## Params
+/// - [v]: Exact integer value to check.
+///
+/// ## Returns
+/// `true` when `I64_MIN <= v <= I64_MAX`.
+local in_i64_range(v: int) -> bool = v >= I64_MIN && v <= I64_MAX;
+
+/// Optional proved exact `i64` interval bounds `[lo..=hi]`.
+///
+/// ## Fields
+/// - [has]: `true` when [lo] and [hi] are proved within `[I64_MIN..=I64_MAX]`.
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+struct ExactI64Bounds { has: bool, lo: int, hi: int }
+
+/// Absent [ExactI64Bounds] sentinel.
+local no_i64_bounds() -> ExactI64Bounds = ExactI64Bounds(has: false, lo: 0, hi: 0);
+
+/// Extracts proved exact `i64` bounds `[lo..=hi]` from a `DomainSummary` (`slp_plan::exact_i64_bounds`).
+///
+/// Checks closed integer intervals first, then singleton congruences (`modulus == 0`), then finite sets,
+/// requiring all endpoints within `[I64_MIN..=I64_MAX]`.
+///
+/// ## Params
+/// - [dom]: Attached `DomainSummary`.
+///
+/// ## Returns
+/// [ExactI64Bounds] carrying `.has`, `.lo`, and `.hi`.
+exact_i64_bounds(dom: DomainSummary) -> ExactI64Bounds = if dom.is_bottom { no_i64_bounds() } else {
+  iv_res = match dom.interval {
+    #none -> no_i64_bounds(),
+    iv -> match iv.lo {
+      #some(lo) -> match iv.hi {
+        #some(hi) -> if lo <= hi && in_i64_range(lo) && in_i64_range(hi) {
+          ExactI64Bounds(has: true, lo:, hi:)
+        } else { no_i64_bounds() },
+        #none -> no_i64_bounds(),
+      },
+      #none -> no_i64_bounds(),
+    },
+  };
+  if iv_res.has { iv_res } else {
+    cong_res = match dom.congruence {
+      #none -> no_i64_bounds(),
+      c -> if c.modulus == 0 && in_i64_range(c.rem) { ExactI64Bounds(has: true, lo: c.rem, hi: c.rem) } else {
+        no_i64_bounds()
+      },
+    };
+    if cong_res.has { cong_res } else {
+      match dom.finite_set {
+        #some(vals) -> if vals.len == 0 { no_i64_bounds() } else {
+          v0 = get_int(vals, 0, 0);
+          mm = loop i {
+            initial .lo = v0;
+            initial .hi = v0;
+            while i < vals.len;
+            v = get_int(vals, i, 0);
+            if v < lo {
+              lo' = v;
+            };
+            if v > hi {
+              hi' = v;
+            };
+          };
+          if in_i64_range(mm.lo) && in_i64_range(mm.hi) {
+            ExactI64Bounds(has: true, lo: mm.lo, hi: mm.hi)
+          } else { no_i64_bounds() }
+        },
+        #none -> no_i64_bounds(),
+      }
+    }
+  }
+};
+
+/// Extracts exact `i64` bounds from an optional `EdgeFact` domain on value [vid].
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// [ExactI64Bounds].
+local value_i64_bounds(module: ZirModule, vid: int) -> ExactI64Bounds = match zir_edge_fact(module, vid) {
+  #some(f) -> match f.domain { #none -> no_i64_bounds(), dom -> exact_i64_bounds(dom) },
+  #none -> no_i64_bounds(),
+};
+
+/// Proves whether integer binary [op] at node [nid] cannot overflow signed 64-bit lanes.
+///
+/// Verifies both operands and the output carry exact `i64` bounds and checks exact interval arithmetic for
+/// `#add`, `#sub`, `#mul`, and bitwise ops.
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [nid]: Candidate `NodeId`.
+/// - [op]: Binary `PrimOp`.
+/// - [out_fact]: Output `EdgeFact`.
+///
+/// ## Returns
+/// `true` iff lowering to wrapping 64-bit SIMD lanes is proved overflow-free.
+int_op_proved_no_i64_overflow(module: ZirModule, nid: int, op: PrimOp, out_fact: EdgeFact) -> bool {
+  out_ok = match out_fact.domain { #none -> false, dom -> exact_i64_bounds(dom).has };
+  if !out_ok { false } else {
+    ins = match zir_node_inputs(module, nid) { #some(xs) -> xs, #none -> [] };
+    if ins.len != 2 { false } else {
+      ba = value_i64_bounds(module, get_int(ins, 0, -1));
+      bb = value_i64_bounds(module, get_int(ins, 1, -1));
+      if !ba.has || !bb.has { false } else {
+        match op {
+          #add -> in_i64_range(ba.lo + bb.lo) && in_i64_range(ba.hi + bb.hi),
+          #sub -> in_i64_range(ba.lo - bb.hi) && in_i64_range(ba.hi - bb.lo),
+          #mul -> in_i64_range(ba.lo * bb.lo)
+            && in_i64_range(ba.lo * bb.hi)
+            && in_i64_range(ba.hi * bb.lo)
+            && in_i64_range(ba.hi * bb.hi),
+          #bitAnd -> true,
+          #bitOr -> true,
+          #bitXor -> true,
+          _ -> false,
+        }
+      }
+    }
+  }
+}
+
+/// Checks whether scalar carrier types [a] and [b] are identically `#f64`, `#f32`, or `#int`.
+///
+/// ## Params
+/// - [a]: First static `ZirType`.
+/// - [b]: Second static `ZirType`.
+///
+/// ## Returns
+/// `true` iff both match the exact same SLP scalar type.
+local same_slp_scalar_ty(a: ZirType, b: ZirType) -> bool = match a {
+  #f64 -> match b { #f64 -> true, _ -> false },
+  #f32 -> match b { #f32 -> true, _ -> false },
+  #int -> match b { #int -> true, _ -> false },
+  _ -> false,
+};
+
+/// Checks binary input arity, matching scalar operand types, and `i64` overflow proofs.
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [nid]: Candidate `NodeId`.
+/// - [op]: Binary `PrimOp`.
+/// - [out_fact]: Output `EdgeFact`.
+///
+/// ## Returns
+/// `true` iff all input type and overflow obligations are satisfied.
+inputs_match_elem_type(module: ZirModule, nid: int, op: PrimOp, out_fact: EdgeFact) -> bool {
+  ins = match zir_node_inputs(module, nid) { #some(xs) -> xs, #none -> [] };
+  if ins.len != 2 { false } else {
+    ok0 = match zir_edge_fact(module, get_int(ins, 0, -1)) {
+      #some(f) -> same_slp_scalar_ty(f.ty, out_fact.ty),
+      #none -> false,
+    };
+    ok1 = match zir_edge_fact(module, get_int(ins, 1, -1)) {
+      #some(f) -> same_slp_scalar_ty(f.ty, out_fact.ty),
+      #none -> false,
+    };
+    if !ok0 || !ok1 { false } else {
+      match out_fact.ty { #int -> int_op_proved_no_i64_overflow(module, nid, op, out_fact), _ -> true }
+    }
+  }
+}

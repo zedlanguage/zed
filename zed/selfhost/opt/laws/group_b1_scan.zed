@@ -1,0 +1,294 @@
+//! Singleton `#prefixScan` step simplifier for Law 8 (`SingletonFold`) and array-fold loop-branch emitter for
+//! Law 9 (`FoldDisjointUnion`).
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_b1_scan.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed directly over
+//! live `ZirModule`. `FoldEmitCtx` is declared here so `group_b1_union` and `group_b1` stay acyclic.
+
+import opt.laws.clone.{set_region_results};
+
+import opt.laws.group_b2.{
+  b2_classify_scan_monoid,
+  b2_init_is_identity_val,
+  b2_is_concrete_non_atom_type,
+  b2_zir_type_eq,
+};
+
+import opt.laws.group_b2_helpers.{fast_scan_prim, is_callable_binary_fn, is_fast_step_sentinel};
+
+import opt.laws.guards.{is_float_type, lambda_body_of, region_cannot_fail};
+
+import opt.laws.index.{ModuleIndex};
+
+import opt.laws.index_batch.{RewriteBatch, batch_resolve};
+
+import opt.laws.index_emit.{
+  batch_create_region,
+  batch_emit_apply_indirect,
+  batch_emit_const,
+  batch_emit_node,
+  batch_emit_prim,
+};
+
+import opt.laws.op_mask.{edge_fact_of};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// `#prefixScan` flag value selecting an exclusive scan (`SCAN_FLAG_EXCLUSIVE`).
+local scan_flag_exclusive() -> int = 1;
+
+/// Shared emission context for Law 9 array folds (`FoldEmitCtx`).
+///
+/// ## Fields
+/// - [rid]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId` for deferred insertion.
+/// - [comb_prim]: Combiner `PrimOp`.
+/// - [arr_fact]: `Array(T)` source `EdgeFact`.
+/// - [res_fact]: `T` result `EdgeFact`.
+/// - [sp]: Emission `Span`.
+struct FoldEmitCtx {
+  rid: int,
+  anchor: int,
+  comb_prim: PrimOp,
+  arr_fact: EdgeFact,
+  res_fact: EdgeFact,
+  sp: Span,
+}
+
+/// Result of a singleton step simplification.
+///
+/// ## Fields
+/// - [m]: Updated `ZirModule`.
+/// - [b]: Updated `RewriteBatch`.
+/// - [ok]: `true` when a replacement value was produced.
+/// - [val]: Replacement `ValueId` (`-1` when `ok == false`).
+struct StepOut { m: ZirModule, b: RewriteBatch, ok: bool, val: int }
+
+/// Returns `true` iff value [v] has a recorded edge fact in [m].
+local has_fact(m: ZirModule, v: int) -> bool = v >= 0 && v < m.edge_facts.len;
+
+/// Computes the step-result fact for a singleton scan (`singleton_step_fact`).
+///
+/// ## Params
+/// - [out_fact]: Scan output `EdgeFact` (`#array(inner)`).
+/// - [elem_fact]: Singleton element `EdgeFact`.
+///
+/// ## Returns
+/// Pair `(found, step_fact)`.
+singleton_step_fact(out_fact: EdgeFact, elem_fact: EdgeFact) -> (bool, EdgeFact) {
+  if !b2_is_concrete_non_atom_type(elem_fact.ty) { (false, elem_fact) } else {
+    match out_fact.ty {
+      #array(inner) -> if b2_is_concrete_non_atom_type(inner) {
+        if b2_zir_type_eq(elem_fact.ty, inner) then (true, elem_fact) else (true, edge_fact_typed(inner))
+      } else if inner is #unknown { (true, elem_fact) } else { (false, elem_fact) },
+      _ -> (false, elem_fact),
+    }
+  }
+}
+
+/// Fast-op singleton scan: validates carriers and emits the exact primitive (`simplify_fast_step`).
+local simplify_fast_step(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  step_fn: int,
+  init_v: int,
+  flags: int,
+  x: int,
+  elem_ty: ZirType,
+  step_fact: EdgeFact,
+  forbid_float: bool,
+  span: Span,
+) -> StepOut {
+  fp = fast_scan_prim(bitAnd(shr(flags, 5), 31));
+  carriers_ok = fp.found
+    && is_fast_step_sentinel(m, idx, step_fn)
+    && b2_zir_type_eq(step_fact.ty, fp.carrier)
+    && b2_zir_type_eq(elem_ty, fp.carrier);
+  none = StepOut(m:, b: batch, ok: false, val: -1);
+  if !carriers_ok { none } else if init_v < 0 { StepOut(m:, b: batch, ok: true, val: x) } else {
+    init_fact = edge_fact_of(m, init_v);
+    init_ok = has_fact(m, init_v) && b2_zir_type_eq(init_fact.ty, fp.carrier);
+    if !init_ok { none } else if bitAnd(flags, 3) == scan_flag_exclusive() {
+      StepOut(m:, b: batch, ok: true, val: batch_resolve(batch, init_v))
+    } else {
+      spec = b2_classify_scan_monoid(m, idx, step_fn, flags, step_fact.ty);
+      is_id = fp.is_exact
+        && !forbid_float
+        && spec.found
+        && spec.exact
+        && b2_init_is_identity_val(m, idx, init_v, spec.identity);
+      if is_id { StepOut(m:, b: batch, ok: true, val: x) } else {
+        ins = [batch_resolve(batch, init_v), x];
+        (m1, b1, _, v) = batch_emit_prim(m, batch, rid, anchor, fp.prim_op, ins, step_fact, span);
+        StepOut(m: m1, b: b1, ok: true, val: v)
+      }
+    }
+  }
+}
+
+/// Returns `true` iff the step closure [step_fn] cannot yield a failure atom.
+local step_cannot_yield_atom(m: ZirModule, idx: ModuleIndex, step_fn: int) -> bool {
+  body = lambda_body_of(m, idx, step_fn);
+  if body >= 0 { region_cannot_fail(idx, body) } else if !has_fact(m, step_fn) { false } else {
+    match edge_fact_of(m, step_fn).ty {
+      #func(_, rs) -> rs.len == 1 && b2_is_concrete_non_atom_type(rs[0] else #outOfBounds -> #unknown),
+      _ -> false,
+    }
+  }
+}
+
+/// Closure singleton scan: validates the callable step and exact identity (`simplify_closure_step`).
+local simplify_closure_step(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  step_fn: int,
+  init_v: int,
+  flags: int,
+  x: int,
+  step_fact: EdgeFact,
+  forbid_float: bool,
+  span: Span,
+) -> StepOut {
+  none = StepOut(m:, b: batch, ok: false, val: -1);
+  if !is_callable_binary_fn(m, idx, step_fn) { none } else if init_v < 0 {
+    StepOut(m:, b: batch, ok: true, val: x)
+  } else if bitAnd(flags, 3) == scan_flag_exclusive() {
+    init_ok = has_fact(m, init_v) && b2_is_concrete_non_atom_type(edge_fact_of(m, init_v).ty);
+    body = lambda_body_of(m, idx, step_fn);
+    step_no_fail = body >= 0 && region_cannot_fail(idx, body);
+    if step_no_fail && init_ok { StepOut(m:, b: batch, ok: true, val: batch_resolve(batch, init_v)) } else {
+      none
+    }
+  } else if !step_cannot_yield_atom(m, idx, step_fn) { none } else {
+    spec = b2_classify_scan_monoid(m, idx, step_fn, flags, step_fact.ty);
+    is_id = !forbid_float
+      && !is_float_type(step_fact.ty)
+      && spec.found
+      && spec.exact
+      && b2_init_is_identity_val(m, idx, init_v, spec.identity);
+    if is_id { StepOut(m:, b: batch, ok: true, val: x) } else {
+      call = [batch_resolve(batch, step_fn), batch_resolve(batch, init_v), x];
+      (m1, b1, _, v) = batch_emit_apply_indirect(m, batch, rid, anchor, call, step_fact, span);
+      StepOut(m: m1, b: b1, ok: true, val: v)
+    }
+  }
+}
+
+/// Simplifies `scan([x], step, init?)` to one step value (`simplify_singleton_step`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId`.
+/// - [inputs]: Scan inputs `[xs, flags, step, init?]`.
+/// - [flags]: Decoded scan flags.
+/// - [x]: Resolved singleton element.
+/// - [elem_ty]: Element `ZirType`.
+/// - [step_fact]: Step-result `EdgeFact`.
+/// - [forbid_float]: `true` when the scan output is float-bearing.
+/// - [span]: Emission `Span`.
+///
+/// ## Returns
+/// [StepOut] with the replacement value.
+simplify_singleton_step(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  rid: int,
+  anchor: int,
+  inputs: [int],
+  flags: int,
+  x: int,
+  elem_ty: ZirType,
+  step_fact: EdgeFact,
+  forbid_float: bool,
+  span: Span,
+) -> StepOut {
+  step_fn = get_int(inputs, 2, -1);
+  init_v = if inputs.len > 3 then get_int(inputs, 3, -1) else -1;
+  fast_op = bitAnd(shr(flags, 5), 31);
+  if fast_op != 0 {
+    simplify_fast_step(
+      m,
+      idx,
+      batch,
+      rid,
+      anchor,
+      step_fn,
+      init_v,
+      flags,
+      x,
+      elem_ty,
+      step_fact,
+      forbid_float,
+      span,
+    )
+  } else {
+    simplify_closure_step(
+      m,
+      idx,
+      batch,
+      rid,
+      anchor,
+      step_fn,
+      init_v,
+      flags,
+      x,
+      step_fact,
+      forbid_float,
+      span,
+    )
+  }
+}
+
+/// Emits the non-empty loop branch `|s, z| Theta(0, z) { acc ⊕ s[i] }` (`emit_fold_loop_branch`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [b]: Active `RewriteBatch`.
+/// - [ctx]: Shared [FoldEmitCtx].
+/// - [int_f]: `Int` `EdgeFact`.
+/// - [bool_f]: `Bool` `EdgeFact`.
+///
+/// ## Returns
+/// Triple `(m, batch, branch_region_id)`.
+emit_fold_loop_branch(m: ZirModule, b: RewriteBatch, ctx: FoldEmitCtx, int_f: EdgeFact, bool_f: EdgeFact) -> (
+  ZirModule,
+  RewriteBatch,
+  int,
+) {
+  sp = ctx.sp;
+  (m1, b1, br_loop, pl) = batch_create_region(m, b, #gammaBranch, [ctx.arr_fact, ctx.res_fact]);
+  pl0 = get_int(pl, 0, -1);
+  (m2, b2, _, l_len) = batch_emit_prim(m1, b1, br_loop, -1, #arrayLen, [pl0], int_f, sp);
+  (m3, b3, _, l_0) = batch_emit_const(m2, b2, br_loop, -1, #int(0), int_f, sp);
+  (m4, b4, tbody, tp) = batch_create_region(m3, b3, #thetaBody, [int_f, ctx.res_fact]);
+  tp0 = get_int(tp, 0, -1);
+  // Loop body: `elem = s[i]; acc1 = acc ⊕ elem; i1 = i + 1; cont = i1 < len`.
+  (m5, b5, _, elem) = batch_emit_prim(m4, b4, tbody, -1, #arrayGet, [pl0, tp0], ctx.res_fact, sp);
+  acc_in = [get_int(tp, 1, -1), elem];
+  (m6, b6, _, acc1) = batch_emit_prim(m5, b5, tbody, -1, ctx.comb_prim, acc_in, ctx.res_fact, sp);
+  (m7, b7, _, c1) = batch_emit_const(m6, b6, tbody, -1, #int(1), int_f, sp);
+  (m8, b8, _, i1) = batch_emit_prim(m7, b7, tbody, -1, #add, [tp0, c1], int_f, sp);
+  (m9, b9, _, tcont) = batch_emit_prim(m8, b8, tbody, -1, #lt, [i1, l_len], bool_f, sp);
+  m10 = set_region_results(m9, tbody, [tcont, i1, acc1]);
+  th_in = [l_0, get_int(pl, 1, -1)];
+  th_facts = [int_f, ctx.res_fact];
+  (m11, b10, _, outs) = batch_emit_node(m10, b9, br_loop, -1, #theta(tbody), th_in, th_facts, sp);
+  (set_region_results(m11, br_loop, [get_int(outs, 1, -1)]), b10, br_loop)
+}

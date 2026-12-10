@@ -1,0 +1,428 @@
+//! Strictly iterative chronological (`< edge_id`) witness reconstruction for `Congruence` and `Explicit` rule
+//! proof edges (`R7-02a/egraph-cert`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/witness.rs (`EdgePlan`, `CongruencePlan`, `collect_subpaths`,
+//! `plan_edge_witness`, `plan_congruence_edge`, `align_ac_children_below`, `same_enode_head`) in pure
+//! `SyntaxMode::DotAssign` Zed. The rule-pattern search lives in `opt.egraph.cert.witness_rule` and
+//! `opt.egraph.cert.witness_rule_search`.
+//!
+//! The Rust `EdgePlan` enum becomes a record with a `kind` discriminant and one payload field per variant;
+//! sub-path lists are flat interleaved `[int]` arrays `[u0, v0, u1, v1, ...]` of raw node pairs.
+//!
+//! Invariants: every sub-path in a plan uses only edges with ids smaller than the planned edge, so proving
+//! terminates; an AC congruence is planned only when a full bijection between the operand lists exists.
+//! Complexity: $O(a^2 \cdot q)$ worst case for AC alignment of $a$ operands with reachability query cost $q$,
+//! and $O(a)$ for the other cases.
+
+import opt.egraph.cert.convert.{ac_to_cert};
+
+import opt.egraph.cert.lca.{ProofTreeIndex, pti_path_max_edge_below};
+
+import opt.egraph.cert.types.{CertEmitError, ce_err_egraph, ce_err_ok, ce_err_witness_not_found};
+
+import opt.egraph.cert.witness_ac.{AcCanonPlan, ac_collect_subpaths, ac_plan_empty, plan_ac_canon_edge};
+
+import opt.egraph.cert.witness_fold.{
+  FoldPlan,
+  class_rep,
+  fold_collect_subpaths,
+  fold_plan_empty,
+  plan_fold_edge,
+};
+
+import opt.egraph.cert.witness_rule.{RulePlan, plan_rule_edge, rule_collect_subpaths, rule_plan_empty};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.core_ops.{eg_raw_node};
+
+import opt.egraph.node.{ENode};
+
+import opt.egraph.node_limits.{eg_err_is_ok};
+
+import opt.egraph.proof_log.{ProofEdge};
+
+import opt.egraph.rules.{EGraphRewriteRule};
+
+import ds.id.{set_int};
+
+import ds.union_find.{uf_find_immutable};
+
+import zir.arr.{get_int};
+
+/// `EdgePlan::Congruence` kind (`1`).
+edge_plan_congruence() -> int = 1;
+
+/// `EdgePlan::Rule` kind (`2`).
+edge_plan_rule() -> int = 2;
+
+/// `EdgePlan::Fold` kind (`3`).
+edge_plan_fold() -> int = 3;
+
+/// `EdgePlan::AcCanon` kind (`4`).
+edge_plan_ac_canon() -> int = 4;
+
+/// Congruence witness plan: child representative pairs and an optional AC reordering.
+///
+/// ## Fields
+/// - [child_pairs]: interleaved `(rep(lhs_child_k), rep(rhs_child_matched_k))` pairs in `lhs` child order.
+/// - [ac_reordered]: `true` when `AcMulti` operands needed a permutation before matching `edge.rhs`.
+/// - [ac_op]: `CertAcOp` tag of the reordered operator (meaningful when [ac_reordered]).
+struct CongruencePlan { child_pairs: [int], ac_reordered: bool, ac_op: int }
+
+/// Declarative, strictly acyclic (`sub_edge < edge.id`) witness plan for one proof edge.
+///
+/// ## Fields
+/// - [kind]: variant (`1=Congruence, 2=Rule, 3=Fold, 4=AcCanon`).
+/// - [cong]: `Congruence` payload.
+/// - [rule]: `Rule` payload.
+/// - [fold]: `Fold` payload.
+/// - [ac]: `AcCanon` payload.
+struct EdgePlan { kind: int, cong: CongruencePlan, rule: RulePlan, fold: FoldPlan, ac: AcCanonPlan }
+
+/// Returns an empty [CongruencePlan].
+///
+/// ## Returns
+/// Plan with no child pairs and no reordering.
+congruence_plan_empty() -> CongruencePlan = CongruencePlan(child_pairs: [], ac_reordered: false, ac_op: 0);
+
+/// Returns an [EdgePlan] of kind `0` with every payload empty.
+///
+/// ## Returns
+/// Sentinel plan returned alongside an error.
+edge_plan_empty() -> EdgePlan = EdgePlan(
+  kind: 0,
+  cong: congruence_plan_empty(),
+  rule: rule_plan_empty(),
+  fold: fold_plan_empty(),
+  ac: ac_plan_empty(),
+);
+
+/// Appends every `(src, dst)` node sub-path strictly `< edge.id` required by [p] to [out].
+///
+/// ## Params
+/// - [p]: edge plan.
+/// - [eg]: read-only `EGraph`.
+/// - [edge]: proof edge being explained.
+/// - [out]: interleaved sub-path list.
+///
+/// ## Returns
+/// Extended sub-path list.
+edge_plan_collect_subpaths(p: EdgePlan, eg: EGraph, edge: ProofEdge, out: [int]) -> [int] {
+  if p.kind == edge_plan_congruence() {
+    // Only child pairs whose representatives differ need a sub-path.
+    pairs = p.cong.child_pairs;
+    loop k {
+      initial .acc = out;
+      while 2 * k + 1 < pairs.len;
+      u = get_int(pairs, 2 * k, 0);
+      v = get_int(pairs, 2 * k + 1, 0);
+      if u != v {
+        acc' = acc.push(u).push(v);
+      };
+    }.acc
+  } else if p.kind == edge_plan_rule() { rule_collect_subpaths(p.rule, eg, edge, out) } else if p.kind
+    == edge_plan_fold() { fold_collect_subpaths(p.fold, eg, edge, out) } else if p.kind
+    == edge_plan_ac_canon() { ac_collect_subpaths(p.ac, eg, edge, out) } else { out }
+}
+
+/// Reconstructs the chronological witness plan for [edge], dispatching on its merge reason.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [edge]: proof edge to explain.
+/// - [rules]: rule catalog.
+/// - [rule_map]: rule id → index into [rules].
+///
+/// ## Returns
+/// Tuple `(plan, err)`.
+///
+/// ## Fails
+/// - `EGraph(..)` when an edge endpoint is not a valid raw node.
+/// - `UnknownRuleId { rule_id }` for an `Explicit` edge with an unknown rule.
+/// - `WitnessNotFound { edge_id }` when no chronological witness exists.
+plan_edge_witness(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  edge: ProofEdge,
+  rules: [EGraphRewriteRule],
+  rule_map: int ->? int,
+) -> (EdgePlan, CertEmitError) {
+  r = edge.reason;
+  base = edge_plan_empty();
+  // `MergeReason` tags: `1=Explicit, 2=Congruence, 3=AcCanonicalize, 4=ConstantFold`.
+  if r.tag == 2 {
+    (cp, err) = plan_congruence_edge(eg, lca, edge);
+    (base with { kind = edge_plan_congruence(), cong = cp }, err)
+  } else if r.tag == 1 {
+    (rp, err) = plan_rule_edge(eg, lca, edge, r.rule_id, r.safety, rules, rule_map);
+    (base with { kind = edge_plan_rule(), rule = rp }, err)
+  } else if r.tag == 4 {
+    (fp, err) = plan_fold_edge(eg, lca, edge, r.safety);
+    (base with { kind = edge_plan_fold(), fold = fp }, err)
+  } else {
+    (ap, err) = plan_ac_canon_edge(eg, lca, edge);
+    (base with { kind = edge_plan_ac_canon(), ac = ap }, err)
+  }
+}
+
+/// Plans a congruence witness: child-wise sub-paths, permuting `AcMulti` operands when needed.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [edge]: `Congruence` proof edge.
+///
+/// ## Returns
+/// Tuple `(plan, err)`.
+///
+/// ## Fails
+/// - `EGraph(..)` when `edge.lhs` or `edge.rhs` is not a valid raw node.
+/// - `WitnessNotFound { edge_id }` when heads differ or some child pair is not equal below `edge.id`.
+local plan_congruence_edge(eg: EGraph, lca: ProofTreeIndex, edge: ProofEdge) -> (
+  CongruencePlan,
+  CertEmitError,
+) {
+  limit = edge.id;
+  not_found = ce_err_witness_not_found(limit);
+  (ln, l_err) = eg_raw_node(eg, edge.lhs);
+  (rn, r_err) = eg_raw_node(eg, edge.rhs);
+  // Rust's `?` reports the first invalid endpoint, `lhs` before `rhs`.
+  if !eg_err_is_ok(l_err) { (congruence_plan_empty(), ce_err_egraph(l_err)) } else if !eg_err_is_ok(r_err) {
+    (congruence_plan_empty(), ce_err_egraph(r_err))
+  } else if ln.tag == 9 && rn.tag == 9 {
+    plan_ac_congruence(eg, lca, ln, rn, limit)
+  } else if !same_enode_head(ln, rn) { (congruence_plan_empty(), not_found) } else {
+    lc = class_reps_of(eg, ln.children);
+    rc = class_reps_of(eg, rn.children);
+    // Zip the child lists; every pair must already be equal below `limit`.
+    res = loop k {
+      initial .ok = true;
+      initial .pairs: [int] = [];
+      while ok && k < lc.len && k < rc.len;
+      u = get_int(lc, k, 0);
+      v = get_int(rc, k, 0);
+      if pti_path_max_edge_below(lca, u, v, limit) {
+        pairs' = pairs.push(u).push(v);
+      } else {
+        ok' = false;
+      };
+    };
+    if res.ok { (congruence_plan_empty() with { child_pairs = res.pairs }, ce_err_ok()) } else {
+      (congruence_plan_empty(), not_found)
+    }
+  }
+}
+
+/// Plans the `AcMulti`/`AcMulti` congruence case through [align_ac_children_below].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [ln]: raw `lhs` node (`AcMulti`).
+/// - [rn]: raw `rhs` node (`AcMulti`).
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Tuple `(plan, err)`.
+///
+/// ## Fails
+/// `WitnessNotFound { edge_id }` when operators or arities differ, or no bijection exists below [limit].
+local plan_ac_congruence(eg: EGraph, lca: ProofTreeIndex, ln: ENode, rn: ENode, limit: int) -> (
+  CongruencePlan,
+  CertEmitError,
+) {
+  la = ln.children;
+  ra = rn.children;
+  (found, perm) = if ln.op != rn.op || la.len != ra.len { (false, []) } else {
+    align_ac_children_below(eg, lca, la, ra, limit)
+  };
+  if !found { (congruence_plan_empty(), ce_err_witness_not_found(limit)) } else {
+    // Pair each lhs child with its matched rhs child; note any non-identity position.
+    res = loop i {
+      initial .pairs: [int] = [];
+      initial .reordered = false;
+      while i < la.len && i < perm.len;
+      pi = get_int(perm, i, 0);
+      pairs' = pairs.push(class_rep(eg, get_int(la, i, 0))).push(class_rep(eg, get_int(ra, pi, 0)));
+      if pi != i {
+        reordered' = true;
+      };
+    };
+    plan = CongruencePlan(
+      child_pairs: res.pairs,
+      ac_reordered: res.reordered,
+      ac_op: if res.reordered then ac_to_cert(ln.op) else 0,
+    );
+    (plan, ce_err_ok())
+  }
+}
+
+/// Maps child `EClassId`s to their representative raw nodes.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [kids]: child `EClassId`s.
+///
+/// ## Returns
+/// Representative raw node per child, in order.
+local class_reps_of(eg: EGraph, kids: [int]) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < kids.len;
+    out' = out.push(class_rep(eg, get_int(kids, i, 0)));
+  }.out
+}
+
+/// Computes a bijection `perm[i] = j` such that `rep(la[i])` and `rep(ra[j])` are equal using only edges
+/// `< limit`.
+///
+/// The identity permutation is tried first; otherwise right children are bucketed by union-find leader and
+/// each left child takes the first reachable entry of its bucket, removed with Rust's `swap_remove`.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [la]: left child `EClassId`s.
+/// - [ra]: right child `EClassId`s.
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Tuple `(found, perm)`.
+align_ac_children_below(eg: EGraph, lca: ProofTreeIndex, la: [int], ra: [int], limit: int) -> (bool, [int]) {
+  m = la.len;
+  identity = loop i {
+    initial .ok = true;
+    initial .perm: [int] = [];
+    while ok && i < m;
+    u = class_rep(eg, get_int(la, i, 0));
+    v = class_rep(eg, get_int(ra, i, 0));
+    if pti_path_max_edge_below(lca, u, v, limit) {
+      perm' = perm.push(i);
+    } else {
+      ok' = false;
+    };
+  };
+  if m != ra.len { (false, []) } else if identity.ok { (true, identity.perm) } else {
+    align_ac_bucketed(eg, lca, la, ra, limit)
+  }
+}
+
+/// Bucketed fallback of [align_ac_children_below].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [la]: left child `EClassId`s.
+/// - [ra]: right child `EClassId`s (same length as [la]).
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Tuple `(found, perm)`.
+local align_ac_bucketed(eg: EGraph, lca: ProofTreeIndex, la: [int], ra: [int], limit: int) -> (bool, [int]) {
+  // Buckets in first-seen leader order; each bucket lists right positions in ascending order.
+  bk = loop j {
+    initial .leaders: [int] = [];
+    initial .buckets: [[int]] = [];
+    while j < ra.len;
+    leader = uf_find_immutable(eg.uf, get_int(ra, j, 0));
+    b = bucket_index(leaders, leader);
+    if b < 0 {
+      leaders' = leaders.push(leader);
+      buckets' = buckets.push([j]);
+    } else {
+      cur: [int] = buckets[b] else #outOfBounds -> [];
+      buckets' = buckets.set(b, cur.push(j)) else #outOfBounds -> [];
+    };
+  };
+  res = loop i {
+    initial .ok = true;
+    initial .buckets = bk.buckets;
+    initial .perm: [int] = [];
+    while ok && i < la.len;
+    lc = get_int(la, i, 0);
+    b = bucket_index(bk.leaders, uf_find_immutable(eg.uf, lc));
+    bucket: [int] = buckets[b] else #outOfBounds -> [];
+    pos = first_reachable_in_bucket(eg, lca, class_rep(eg, lc), ra, bucket, limit);
+    if b < 0 || pos < 0 {
+      ok' = false;
+    } else {
+      // `swap_remove(pos)`: the last entry moves into `pos`.
+      last = bucket.len - 1;
+      moved = set_int(bucket, pos, get_int(bucket, last, 0)).slice(0, last);
+      buckets' = buckets.set(b, moved) else #outOfBounds -> [];
+      perm' = perm.push(get_int(bucket, pos, 0));
+    };
+  };
+  if res.ok { (true, res.perm) } else { (false, []) }
+}
+
+/// Returns the position of [leader] in [leaders], or `-1`.
+///
+/// ## Params
+/// - [leaders]: bucket leaders in first-seen order.
+/// - [leader]: union-find leader to find.
+///
+/// ## Returns
+/// Bucket index, or `-1`.
+local bucket_index(leaders: [int], leader: int) -> int {
+  loop i {
+    initial .hit = -1;
+    while hit < 0 && i < leaders.len;
+    if get_int(leaders, i, -1) == leader {
+      hit' = i;
+    };
+  }.hit
+}
+
+/// Returns the first position in [bucket] whose right child is reachable from [l_rep] below [limit].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [lca]: proof-tree index.
+/// - [l_rep]: left representative raw node.
+/// - [ra]: right child `EClassId`s.
+/// - [bucket]: candidate positions into [ra].
+/// - [limit]: exclusive proof-edge id bound.
+///
+/// ## Returns
+/// Position in [bucket], or `-1`.
+local first_reachable_in_bucket(
+  eg: EGraph,
+  lca: ProofTreeIndex,
+  l_rep: int,
+  ra: [int],
+  bucket: [int],
+  limit: int,
+) -> int {
+  loop k {
+    initial .hit = -1;
+    while hit < 0 && k < bucket.len;
+    r_rep = class_rep(eg, get_int(ra, get_int(bucket, k, 0), 0));
+    if pti_path_max_edge_below(lca, l_rep, r_rep, limit) {
+      hit' = k;
+    };
+  }.hit
+}
+
+/// Returns `true` when [a] and [b] share an operator head with matching arity (compound nodes only).
+///
+/// ## Params
+/// - [a]: first node.
+/// - [b]: second node.
+///
+/// ## Returns
+/// Whether the heads agree (`Unary`/`Binary` op, `AcMulti` op and length, any `CtSelect` pair, `Op` tag and
+/// length); constants and variables never agree.
+same_enode_head(a: ENode, b: ENode) -> bool {
+  same_op = a.op == b.op;
+  same_len = a.children.len == b.children.len;
+  // Tags: `7=Unary, 8=Binary, 9=AcMulti, 10=CtSelect, 11=Op`.
+  a.tag == b.tag
+    && (a.tag == 7 && same_op
+      || a.tag == 8 && same_op
+      || a.tag == 9 && same_op && same_len
+      || a.tag == 10
+      || a.tag == 11 && same_op && same_len)
+}

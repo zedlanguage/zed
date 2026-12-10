@@ -1,0 +1,320 @@
+//! Runtime shims for `Bytes` buffers/slices and lazy `Range(int)` operations.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_coll_seq.rs
+
+import codegen.rt_coll.{clamp_slice_words, or_rt_err, propagate_borrowed_atoms, rt_err_atom};
+
+import codegen.rt_owned.{int_to_word_with_atom, user_atom_id_of, word_bool, word_to_int};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.bytes.{heap_alloc_bytes, heap_bytes_slice_from_ptr};
+
+import rt.heap.{heap_alloc_raw, heap_header};
+
+import rt.heap_coll.{range_flag_inclusive, range_flag_open};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_word_from_ptr, rc_header_new};
+
+import rt.heap_tags.{obj_tag_bytes_buf, obj_tag_bytes_slice, obj_tag_range};
+
+import rt.range.{exact_finite_len, heap_alloc_range, heap_range_body};
+
+import rt.word.{Word, word_atom, word_int, word_unit};
+
+/// Allocates a `Bytes` buffer from integer words (each must lie in `0..=255`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [items]: Byte element words.
+///
+/// ## Returns
+/// Pair `(updated_heap, bytes_or_atom_word)`.
+zed_jit_bytes_make_owned(heap: RtHeap, at: AtomTable, items: [Word]) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, items) {
+    #some(p) -> p,
+    #none -> {
+      st = loop i {
+        initial .bs: [int] = [];
+        initial .err = 0;
+        while i < items.len && err == 0;
+        match word_to_int(heap, items[i] else #outOfBounds -> word_unit()) {
+          #none -> {
+            err' = at.type_mismatch;
+          },
+          #some(v) -> if v < 0 || v > 255 {
+            err' = at.int_overflow;
+          } else {
+            bs' = bs.push(v);
+          },
+        };
+      };
+      if st.err != 0 { (heap, word_atom(st.err)) } else { or_rt_err(heap, at, heap_alloc_bytes(heap, st.bs)) }
+    },
+  }
+}
+
+/// Checks whether [w] is a `BytesBuf` or `BytesSlice` and returns its raw bytes.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [w]: Candidate bytes word.
+///
+/// ## Returns
+/// `#some(bytes)` or `#none`.
+local read_bytes_word(heap: RtHeap, w: Word) -> #none | #some([int]) = match heap_header(heap, w) {
+  #rtErr(_) -> #none,
+  hdr -> if hdr.tag == obj_tag_bytes_buf() || hdr.tag == obj_tag_bytes_slice() {
+    match heap_ptr_of(w) { #rtErr(_) -> #none, addr -> #some(heap_bytes_slice_from_ptr(heap, addr)) }
+  } else { #none },
+};
+
+/// Reads byte `bs[idx]` returning an integer word (`0..=255`) or `#outOfBounds`.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [at]: Built-in [AtomTable].
+/// - [bs_w]: Bytes word.
+/// - [idx_w]: Index word.
+///
+/// ## Returns
+/// Byte integer word or failure atom word.
+zed_jit_bytes_get(heap: RtHeap, at: AtomTable, bs_w: Word, idx_w: Word) -> Word {
+  match user_atom_id_of(heap, bs_w) {
+    #some(_) -> bs_w,
+    #none -> match user_atom_id_of(heap, idx_w) {
+      #some(_) -> idx_w,
+      #none -> match read_bytes_word(heap, bs_w) {
+        #none -> word_atom(at.type_mismatch),
+        #some(bs) -> match word_to_int(heap, idx_w) {
+          #none -> word_atom(at.type_mismatch),
+          #some(idx) -> if idx < 0 || idx >= bs.len { word_atom(at.out_of_bounds) } else {
+            word_int(bs[idx] else #outOfBounds -> 0)
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Slices `bs[start..end]` with clamped bounds.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [bs_w]: Bytes word.
+/// - [start_w]: Start index word.
+/// - [end_w]: End index word.
+///
+/// ## Returns
+/// Pair `(updated_heap, sliced_bytes_or_atom)`.
+zed_jit_bytes_slice_owned(heap: RtHeap, at: AtomTable, bs_w: Word, start_w: Word, end_w: Word) -> (
+  RtHeap,
+  Word,
+) {
+  match propagate_borrowed_atoms(heap, at, [bs_w, start_w, end_w]) {
+    #some(p) -> p,
+    #none -> match read_bytes_word(heap, bs_w) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(bs) -> match clamp_slice_words(heap, start_w, end_w, bs.len) {
+        #none -> (heap, word_atom(at.type_mismatch)),
+        #some(bounds) -> {
+          (lo, hi) = bounds;
+          sub = loop i {
+            initial .out: [int] = [];
+            while i < hi - lo;
+            out' = out.push(bs[lo + i] else #outOfBounds -> 0);
+          }.out;
+          or_rt_err(heap, at, heap_alloc_bytes(heap, sub))
+        },
+      },
+    },
+  }
+}
+
+/// Concatenates two `Bytes` words [a] and [b].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [a]: Left bytes word.
+/// - [b]: Right bytes word.
+///
+/// ## Returns
+/// Pair `(updated_heap, combined_bytes_or_atom)`.
+zed_jit_bytes_concat_owned(heap: RtHeap, at: AtomTable, a: Word, b: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [a, b]) {
+    #some(p) -> p,
+    #none -> match read_bytes_word(heap, a) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(ba) -> match read_bytes_word(heap, b) {
+        #none -> (heap, word_atom(at.type_mismatch)),
+        #some(bb) -> {
+          both = loop i {
+            initial .out = ba;
+            while i < bb.len;
+            out' = out.push(bb[i] else #outOfBounds -> 0);
+          }.out;
+          or_rt_err(heap, at, heap_alloc_bytes(heap, both))
+        },
+      },
+    },
+  }
+}
+
+/// Allocates a finite `Range(start..end)` or `Range(start..=end)` with unit step `1`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [start_w]: Start integer word.
+/// - [end_w]: End integer word.
+/// - [inclusive]: `true` for `..=`, `false` for `..<`.
+///
+/// ## Returns
+/// Pair `(updated_heap, range_or_atom_word)`.
+zed_jit_range_make_owned(heap: RtHeap, at: AtomTable, start_w: Word, end_w: Word, inclusive: bool) -> (
+  RtHeap,
+  Word,
+) {
+  match propagate_borrowed_atoms(heap, at, [start_w, end_w]) {
+    #some(p) -> p,
+    #none -> match word_to_int(heap, start_w) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(lo) -> match word_to_int(heap, end_w) {
+        #none -> (heap, word_atom(at.type_mismatch)),
+        #some(hi) -> or_rt_err(heap, at, heap_alloc_range(heap, lo, hi, 1, inclusive)),
+      },
+    },
+  }
+}
+
+/// Allocates an open-ended `Range(start..)` with unit step `1`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [start_w]: Start integer word.
+///
+/// ## Returns
+/// Pair `(updated_heap, open_range_or_atom_word)`.
+zed_jit_range_make_open_owned(heap: RtHeap, at: AtomTable, start_w: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [start_w]) {
+    #some(p) -> p,
+    #none -> match word_to_int(heap, start_w) {
+      #none -> (heap, word_atom(at.type_mismatch)),
+      #some(lo) -> {
+        hdr = rc_header_new(obj_tag_range(), 0, 0, 0, 0, 0);
+        match heap_alloc_raw(heap, hdr, [], [], [lo, 0, 1, range_flag_open()]) {
+          #rtErr(e) -> (heap, rt_err_atom(at, e)),
+          (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+        }
+      },
+    },
+  }
+}
+
+/// Reads the `idx`-th element of a finite or open `Range` [range_w].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [range_w]: Range word.
+/// - [idx_w]: Zero-based index word.
+///
+/// ## Returns
+/// Pair `(updated_heap, element_or_atom_word)`.
+zed_jit_range_get(heap: RtHeap, at: AtomTable, range_w: Word, idx_w: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [range_w, idx_w]) {
+    #some(p) -> p,
+    #none -> match heap_range_body(heap, range_w) {
+      #rtErr(e) -> (heap, rt_err_atom(at, e)),
+      rb -> match word_to_int(heap, idx_w) {
+        #none -> (heap, word_atom(at.type_mismatch)),
+        #some(idx) -> {
+          flen = exact_finite_len(rb);
+          if idx < 0 || flen >= 0 && idx >= flen { (heap, word_atom(at.out_of_bounds)) } else {
+            int_to_word_with_atom(heap, rb.start + idx * rb.step, at.alloc_failed)
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Tests whether integer [x_w] belongs to `Range` [range_w].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [at]: Built-in [AtomTable].
+/// - [range_w]: Range word.
+/// - [x_w]: Candidate integer word.
+///
+/// ## Returns
+/// Boolean word or failure atom word.
+zed_jit_range_contains(heap: RtHeap, at: AtomTable, range_w: Word, x_w: Word) -> Word {
+  match user_atom_id_of(heap, range_w) {
+    #some(_) -> range_w,
+    #none -> match user_atom_id_of(heap, x_w) {
+      #some(_) -> x_w,
+      #none -> match heap_range_body(heap, range_w) {
+        #rtErr(e) -> rt_err_atom(at, e),
+        rb -> match word_to_int(heap, x_w) {
+          #none -> word_atom(at.type_mismatch),
+          #some(x) -> {
+            is_open = bitAnd(rb.flags, range_flag_open()) != 0;
+            is_inc = bitAnd(rb.flags, range_flag_inclusive()) != 0;
+            in_b = if rb.step > 0 {
+              x >= rb.start && (is_open || (if is_inc then x <= rb.end else x < rb.end))
+            } else if rb.step < 0 {
+              x <= rb.start && (is_open || (if is_inc then x >= rb.end else x > rb.end))
+            } else { false };
+            if !in_b { word_bool(false) } else {
+              abs_s = if rb.step < 0 then -rb.step else rb.step;
+              diff = if rb.step > 0 then x - rb.start else rb.start - x;
+              word_bool(if abs_s > 0 then diff mod abs_s == 0 else false)
+            }
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Slices finite `Range` [range_w] over `[start_w..end_w)` in `O(1)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [range_w]: Range word.
+/// - [start_w]: Start index word.
+/// - [end_w]: Exclusive end index word.
+///
+/// ## Returns
+/// Pair `(updated_heap, sliced_range_or_atom)`.
+zed_jit_range_slice_owned(heap: RtHeap, at: AtomTable, range_w: Word, start_w: Word, end_w: Word) -> (
+  RtHeap,
+  Word,
+) {
+  match propagate_borrowed_atoms(heap, at, [range_w, start_w, end_w]) {
+    #some(p) -> p,
+    #none -> match heap_range_body(heap, range_w) {
+      #rtErr(e) -> (heap, rt_err_atom(at, e)),
+      rb -> {
+        flen = exact_finite_len(rb);
+        if flen < 0 { (heap, word_atom(at.invalid)) } else {
+          match clamp_slice_words(heap, start_w, end_w, flen) {
+            #none -> (heap, word_atom(at.type_mismatch)),
+            #some(bounds) -> {
+              (lo, hi) = bounds;
+              new_start = rb.start + lo * rb.step;
+              new_end = rb.start + hi * rb.step;
+              or_rt_err(heap, at, heap_alloc_range(heap, new_start, new_end, rb.step, false))
+            },
+          }
+        }
+      },
+    },
+  }
+}

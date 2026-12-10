@@ -1,0 +1,145 @@
+//! Pure-Zed runtime shim for `SeqSliceByKey` (sorted-key range slicing on `PMap`/`PSet`/`PamSeq`).
+//!
+//! Mirrors: crates/zed-codegen/src/rt_join_seq_slice.rs
+
+import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms};
+
+import codegen.rt_join_seq.{cmp_words_canon, conv_err_word, extract_sorted_kv_res};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.heap.{heap_header};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{obj_tag_pmap, obj_tag_pset};
+
+import rt.pmap.{heap_alloc_pmap};
+
+import rt.pset.{heap_alloc_pset};
+
+import rt.heap_pam_seq.{heap_alloc_pam_seq};
+
+import rt.word.{Word, word_unit};
+
+import rt.word_atoms.{Ord};
+
+/// Binary-searches the first index in sorted [pairs] satisfying lower bound [lo] (`inclusive`).
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [pairs]: Canonically sorted `(key, val)` pairs.
+/// - [lo]: Lower bound key word.
+/// - [inclusive]: `true` for `k >= lo`, `false` for `k > lo`.
+///
+/// ## Returns
+/// First matching index in `0..=pairs.len`.
+local lower_bound_kv(heap: RtHeap, pairs: [(Word, Word)], lo: Word, inclusive: bool) -> int {
+  loop {
+    initial .l = 0;
+    initial r = pairs.len;
+    while l < r;
+    mid = l + (r - l) div 2;
+    ep = pairs[mid] else #outOfBounds -> (word_unit(), word_unit());
+    o: Ord = cmp_words_canon(heap, ep[0], lo);
+    before = if inclusive then o == #lt else o == #lt || o == #eq;
+    if before {
+      l' = mid + 1;
+    } else {
+      r' = mid;
+    };
+  }.l
+}
+
+/// Binary-searches the exclusive upper index in sorted [pairs] satisfying upper bound [hi].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [pairs]: Canonically sorted `(key, val)` pairs.
+/// - [hi]: Upper bound key word.
+/// - [inclusive]: `true` for `k <= hi`, `false` for `k < hi`.
+///
+/// ## Returns
+/// First index strictly past the upper bound in `0..=pairs.len`.
+local upper_bound_kv(heap: RtHeap, pairs: [(Word, Word)], hi: Word, inclusive: bool) -> int {
+  loop {
+    initial .l = 0;
+    initial r = pairs.len;
+    while l < r;
+    mid = l + (r - l) div 2;
+    ep = pairs[mid] else #outOfBounds -> (word_unit(), word_unit());
+    o: Ord = cmp_words_canon(heap, ep[0], hi);
+    inside = if inclusive then o == #lt || o == #eq else o == #lt;
+    if inside {
+      l' = mid + 1;
+    } else {
+      r' = mid;
+    };
+  }.l
+}
+
+/// Slices ordered collection [coll] by key interval `(lo_key, hi_key)` in `O(log n + k)` time.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [coll]: Target `PMap`, `PSet`, or sequence word.
+/// - [lo_key]: Lower key bound word (ignored when `!has_lo`).
+/// - [hi_key]: Upper key bound word (ignored when `!has_hi`).
+/// - [has_lo]: `true` when lower bound is active.
+/// - [lo_inc]: `true` when lower bound is inclusive.
+/// - [has_hi]: `true` when upper bound is active.
+/// - [hi_inc]: `true` when upper bound is inclusive.
+///
+/// ## Returns
+/// Pair `(updated_heap, sliced_collection_or_atom)`.
+zed_jit_seq_slice_by_key_owned(
+  heap: RtHeap,
+  at: AtomTable,
+  coll: Word,
+  lo_key: Word,
+  hi_key: Word,
+  has_lo: bool,
+  lo_inc: bool,
+  has_hi: bool,
+  hi_inc: bool,
+) -> (RtHeap, Word) {
+  chk: [Word] = [coll];
+  c1 = if has_lo then chk.push(lo_key) else chk;
+  c2 = if has_hi then c1.push(hi_key) else c1;
+  match propagate_borrowed_atoms(heap, at, c2) {
+    #some(p) -> p,
+    #none -> match extract_sorted_kv_res(heap, coll) {
+      #err(e) -> (heap, conv_err_word(at, e)),
+      #ok(pairs) -> {
+        lo = if has_lo then lower_bound_kv(heap, pairs, lo_key, lo_inc) else 0;
+        hi = if has_hi then upper_bound_kv(heap, pairs, hi_key, hi_inc) else pairs.len;
+        cnt = if hi > lo then hi - lo else 0;
+        sub = loop i {
+          initial .out: [(Word, Word)] = [];
+          while i < cnt;
+          out' = out.push(pairs[lo + i] else #outOfBounds -> (word_unit(), word_unit()));
+        }.out;
+        tag = match heap_header(heap, coll) { #rtErr(_) -> 0, hdr -> hdr.tag };
+        if tag == obj_tag_pmap() { or_rt_err(heap, at, heap_alloc_pmap(heap, sub)) } else if tag
+          == obj_tag_pset() {
+          ks = loop i {
+            initial .out: [Word] = [];
+            while i < sub.len;
+            ep = sub[i] else #outOfBounds -> (word_unit(), word_unit());
+            out' = out.push(ep[0]);
+          }.out;
+          or_rt_err(heap, at, heap_alloc_pset(heap, ks))
+        } else {
+          vs = loop i {
+            initial .out: [Word] = [];
+            while i < sub.len;
+            ep = sub[i] else #outOfBounds -> (word_unit(), word_unit());
+            out' = out.push(ep[1]);
+          }.out;
+          or_rt_err(heap, at, heap_alloc_pam_seq(heap, vs))
+        }
+      },
+    },
+  }
+}

@@ -1,0 +1,99 @@
+//! Saturating unsigned integer helpers and convenience AD configuration wrappers for `opt.ad_opt`.
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt.rs (shared arithmetic and configuration helpers forwarding directly
+//! onto live `zir.ad_jvp` and `zir.ad_vjp` types).
+//!
+//! ## Invariants
+//! - All saturating integer helpers clamp cleanly at `u64::MAX` (`18446744073709551615`).
+//! - All AD config wrappers delegate directly to `zir.ad_jvp.shared` and `zir.ad_vjp.types`.
+
+import intern.interner.{SymId};
+
+import zir.ad_jvp.shared.{JvpMathCatalog, JvpMathOp, jvp_math_catalog_new, jvp_math_catalog_register};
+
+import zir.ad_vjp.types.{VjpConfig, vjp_config_reals, vjp_config_strict_ieee};
+
+/// Maximum unsigned 64-bit integer value (`2^64 - 1`).
+///
+/// ## Returns
+/// `18446744073709551615`.
+u64_max_val() -> int = 18446744073709551615;
+
+/// Non-negative saturating 64-bit unsigned addition matching Rust `usize::saturating_add`.
+///
+/// ## Params
+/// - [a]: Left non-negative operand.
+/// - [b]: Right non-negative operand.
+///
+/// ## Returns
+/// `min(max(a, 0) + max(b, 0), u64::MAX)`.
+sat_add_u64(a: int, b: int) -> int {
+  la = if a < 0 then 0 else a;
+  lb = if b < 0 then 0 else b;
+  s = la + lb;
+  if s > u64_max_val() then u64_max_val() else s
+}
+
+/// Non-negative saturating 64-bit unsigned multiplication matching Rust `usize::saturating_mul`.
+///
+/// ## Params
+/// - [a]: Left non-negative operand.
+/// - [b]: Right non-negative operand.
+///
+/// ## Returns
+/// `min(max(a, 0) * max(b, 0), u64::MAX)`.
+sat_mul_u64(a: int, b: int) -> int {
+  la = if a < 0 then 0 else a;
+  lb = if b < 0 then 0 else b;
+  p = la * lb;
+  if p > u64_max_val() then u64_max_val() else p
+}
+
+/// Non-negative saturating subtraction (`max(0, a - b)`).
+///
+/// ## Params
+/// - [a]: Minuend.
+/// - [b]: Subtrahend.
+///
+/// ## Returns
+/// `a - b` when `a > b`, otherwise `0`.
+sat_sub_nonneg(a: int, b: int) -> int = if a > b then a - b else 0;
+
+/// Creates an empty live `JvpMathCatalog`.
+///
+/// ## Returns
+/// Empty `JvpMathCatalog`.
+ad_math_catalog_new() -> JvpMathCatalog = jvp_math_catalog_new();
+
+/// Registers [func_id] as implementing elementary [op] in [cat].
+///
+/// ## Params
+/// - [cat]: Current `JvpMathCatalog`.
+/// - [op]: Elementary `JvpMathOp`.
+/// - [func_id]: Target top-level `FuncId`.
+///
+/// ## Returns
+/// Updated `JvpMathCatalog`.
+ad_math_catalog_register(
+  cat: JvpMathCatalog,
+  op: JvpMathOp,
+  func_id: int,
+) -> JvpMathCatalog = jvp_math_catalog_register(cat, op, func_id);
+
+/// Default strict-IEEE `VjpConfig` emitting `#notDifferentiable` at kinks.
+///
+/// ## Params
+/// - [not_diff_sym]: Interned `SymId` for `#notDifferentiable`.
+///
+/// ## Returns
+/// Strict-IEEE `VjpConfig` with `#linearTape` and `64 KiB` budget.
+ad_vjp_config_strict_ieee(not_diff_sym: SymId) -> VjpConfig = vjp_config_strict_ieee(not_diff_sym);
+
+/// Opt-in `#reals` `VjpConfig` emitting `#notDifferentiable` at kinks.
+///
+/// ## Params
+/// - [not_diff_sym]: Interned `SymId` for `#notDifferentiable`.
+///
+/// ## Returns
+/// `#reals` `VjpConfig` with `#linearTape` and `64 KiB` budget.
+ad_vjp_config_reals(not_diff_sym: SymId) -> VjpConfig = vjp_config_reals(not_diff_sym);

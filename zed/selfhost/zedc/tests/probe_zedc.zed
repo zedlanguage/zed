@@ -1,0 +1,338 @@
+//! Pure-Zed self-hosting verification probes transitively reaching 100% of `zed/selfhost/zedc/`.
+//!
+//! Mirrors: crates/zedc/src/lib.rs (end-to-end pure-Zed probe suite).
+
+import diag.text_util.{diag_int_dec};
+
+import domains.congruence.{cong_top};
+
+import domains.interval.{iv_closed};
+
+import domains.product.{IntDomain};
+
+import hash.digest.{digest_zero};
+
+import hash.hasher.{hasher_hash_str};
+
+import intern.interner.{interner_new, sym_id};
+
+import num.rat.{rat_one, rat_zero};
+
+import span.types.{file_id_new};
+
+import syntax.parser.{parse_module_with_mode};
+
+import verify.fptaylor.interval_base.{RatInterval};
+
+import verify.proof_kernel.{kernel_law_context_new};
+
+import zedc.abi_and_proof.{AbiArgs, AbiDumpArgs, cmd_abi_pure};
+
+import zedc.abi_and_proof.artifact.{default_proof_path, proof_schema};
+
+import zedc.abi_and_proof.bundle.{proof_cache_key_for, subjects_new};
+
+import zedc.abi_and_proof.cost.{CheckCostFacets, CheckMemoryContract, CheckedCostFn, checked_fn_to_cert};
+
+import zedc.abi_and_proof.goals.{Goal, goal_witness_bytes, lower_contract_goals};
+
+import zedc.abi_and_proof.numeric.{
+  ApproxSpec,
+  LoweredNode,
+  LoweredNumericDag,
+  lowered_to_fptaylor,
+  spec_to_budget,
+};
+
+import zedc.agent_commands.{parse_param_spec, render_skills_list_pure};
+
+import zedc.commands.{format_json_error_payload, normalize_top_level_format_args};
+
+import zedc.cover_and_ports.{audit_zir_ports, render_ports_json};
+
+import zedc.cover_and_ports.probes.{owners_of};
+
+import zedc.cover_and_ports.runtime.{collect_failure_exits, count_gamma_nodes, render_cover_report};
+
+import zedc.diff_commands.{compute_semantic_diff, render_diff_json};
+
+import zedc.doc_commands.{collect_public_doc_items, render_doc_json};
+
+import zedc.gpu_commands.{admit_karatsuba_cert, is_mlir, target_id, zir_has_float_ops};
+
+import zedc.info_and_test.{collect_mutation_sites, target_triple_for};
+
+import zedc.info_and_test.harness.{plan_test_harness};
+
+import zedc.info_and_test.property.{PropertyOptions, integer_samples_new, run_property_trials};
+
+import zedc.info_and_test.runner.{case_selected, tally_suite_report};
+
+import zedc.info_and_test.verdict.{
+  cache_options_default,
+  unit_keys_build,
+  unit_keys_compute,
+  verdict_cache_new,
+  verdict_cache_read,
+  verdict_cache_write,
+  verdict_checksum_for,
+};
+
+import zedc.inspect_commands.{ExplainArgs, TargetsArgs, cmd_explain_pure, cmd_targets_pure};
+
+import zedc.lsp_commands.{lsp_handle_message, lsp_reflow_comment, lsp_serve_transcript, lsp_server_new};
+
+import zedc.lsp_json.{full_doc_end_position, read_lsp_frame_at, write_lsp_frame_str};
+
+import zedc.merge_driver.{merge_three_way_sources, render_merge_json};
+
+import zedc.pkg_commands.{format_check_summary, parse_remark_filter, resolve_build_target};
+
+import zedc.protocol_commands.{extract_json_id, handle_kernel_msg, handle_mcp_request};
+
+import zedc.repl.{ReplArgs, repl_run_transcript};
+
+import zedc.repl.cli.{route_augmented_cli};
+
+import zedc.repl.native.{check_heap_zero, is_runtime_failure_name};
+
+import zedc.repl.session.{ReplQueryEntry, repl_session_new};
+
+import zedc.rewrite_commands.{equiv_status_label, render_rewrite_json};
+
+import zedc.zedc_entry.{zedc_entry_smoke};
+
+import zedc.zedc_lib.{command_wants_json, run_cli_pure};
+
+import zedc.zedc_lib_parse.{parse_cli_args};
+
+import zedc.zedc_lib_types.{lookup_subcommand_kind};
+
+import zedc.zedc_main.{zedc_main_run};
+
+import zir.ir.{zir_module_new};
+
+/// Exercises CLI parsing, format normalization, `zedc_main`, `explain`, `targets`, `pkg`, and `rewrite`.
+///
+/// ## Returns
+/// Deterministic pipe-delimited summary string.
+probe_cli_and_dispatch() -> Utf8String {
+  norm = normalize_top_level_format_args(["zedc", "--check", "--format=app.zed"]);
+  ok_norm = norm.len == 4 && (norm[1] else #outOfBounds -> "") == "fmt";
+  ok_cmd = match parse_cli_args(["zedc", "check", "app.zed", "--format", "json"]) {
+    #ok(cli) -> command_wants_json(cli.command),
+    #err(_) -> false,
+  };
+  ok_route = match route_augmented_cli(["zedc", "repl", "--batch", "--json"]) {
+    #ok(pair) -> {
+      (rt, j) = pair;
+      j && match rt { #routeRepl(_) -> true, _ -> false }
+    },
+    #err(_) -> false,
+  };
+  ok_explain = match cmd_explain_pure(ExplainArgs(rule_id: "E_TYPE_MISMATCH", json: true)) {
+    #ok(s) -> s.byte_len > 10,
+    #err(_) -> false,
+  };
+  ok_tgt = match cmd_targets_pure(TargetsArgs(check: "cpu", backend: #none, json: true)) {
+    #ok(s) -> s.byte_len > 10,
+    #err(_) -> false,
+  };
+  ok_sub = match lookup_subcommand_kind("merge-driver") { #cmdMergeDriver -> true, _ -> false };
+  err_j = format_json_error_payload("boom");
+  main_r = zedc_main_run(["zedc", "skills", "--json"], Map());
+  smoke = zedc_entry_smoke();
+  ok_pkg = match parse_remark_filter("opt") { #ok(#remOpt) -> true, _ -> false };
+  ok_bt = match resolve_build_target(true, #none) { #ok("c-library") -> true, _ -> false };
+  lbl = equiv_status_label(#alphaIdentical);
+  rw = render_rewrite_json("a.zed", 1, true, false, #none, "x = 1;");
+  flags = if ok_norm && ok_cmd && ok_route && ok_explain && ok_tgt && ok_sub && ok_pkg && ok_bt {
+    "ok"
+  } else { "bad" };
+  flags
+    ++ "|"
+    ++ diag_int_dec(err_j.byte_len)
+    ++ "|"
+    ++ diag_int_dec(main_r.exit_code)
+    ++ "|"
+    ++ diag_int_dec(smoke.byte_len)
+    ++ "|"
+    ++ lbl
+    ++ "|"
+    ++ diag_int_dec(rw.byte_len)
+    ++ "|"
+    ++ format_check_summary("a.zed", 1, 1)
+}
+
+/// Exercises `lsp_json`, `lsp_commands`, `merge_driver`, `diff_commands`, `doc_commands`, and `protocol`.
+///
+/// ## Returns
+/// Deterministic pipe-delimited summary string.
+probe_lsp_merge_diff_protocol() -> Utf8String {
+  init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}";
+  framed = write_lsp_frame_str(init_req);
+  frame_ok = match read_lsp_frame_at(framed, 0) {
+    #ok(pair) -> {
+      (body, _) = pair;
+      body == init_req
+    },
+    _ -> false,
+  };
+  (resp_frames, clean) = lsp_serve_transcript(framed, 110, #dotAssign, true);
+  srv = lsp_server_new(110, #dotAssign);
+  (_, init_r) = lsp_handle_message(srv, init_req);
+  reflow_none = match lsp_reflow_comment("main() -> int = 1;\n", 0, 2, 110) { #none -> true, _ -> false };
+  (el, ec) = full_doc_end_position("a\nb");
+  base = "f(x: int) -> int = x + 1;\n";
+  ours = "f(x: int) -> int = x + 1;\ng(x: int) -> int = x * 2;\n";
+  theirs = "f(x: int) -> int = x + 1;\nh(x: int) -> int = x + 3;\n";
+  m_cnt = match merge_three_way_sources(base, ours, theirs, #dotAssign) {
+    #ok(res) -> if res.conflicts == 0 {
+      mj_ok = match render_merge_json("out.zed", res) { #ok(_) -> true, #err(_) -> false };
+      if mj_ok then res.merged_decls else -3
+    } else { -1 },
+    #err(_) -> -2,
+  };
+  d_cnt = match compute_semantic_diff(base, ours, #dotAssign) {
+    #ok(chs) -> {
+      _ = render_diff_json("a.zed", "b.zed", chs, true);
+      chs.len
+    },
+    #err(_) -> -1,
+  };
+  doc_items = collect_public_doc_items("m", "/// Doc\nf(x: int) -> int = x;\n", #dotAssign, false);
+  _ = render_doc_json("a.zed", 1, doc_items, #none, #none);
+  mcp_r = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}", Map());
+  id_ok = match extract_json_id(mcp_r) { #idNum(_) -> true, #idStr(_) -> true };
+  k_r = handle_kernel_msg("{\"msg_type\":\"kernel_info_request\"}", 0, _c -> #ok("1"));
+  has_init = match init_r { #none -> false, _ -> true };
+  ok_all = frame_ok && clean && reflow_none && el == 1 && ec == 1 && has_init && id_ok;
+  (if ok_all then "ok" else "bad")
+    ++ "|"
+    ++ diag_int_dec(m_cnt)
+    ++ "|"
+    ++ diag_int_dec(d_cnt)
+    ++ "|"
+    ++ diag_int_dec(doc_items.len)
+    ++ "|"
+    ++ diag_int_dec(resp_frames.byte_len)
+    ++ "|"
+    ++ diag_int_dec(k_r.payload.byte_len)
+}
+
+/// Exercises `info_and_test`, `repl`, and `agent` subsystems.
+///
+/// ## Returns
+/// Deterministic pipe-delimited summary string.
+probe_test_and_repl() -> Utf8String {
+  src = "f(x: int) -> int = x + 1 test { 1 -> 2, 3 -> 4 }\n";
+  (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+  plan = plan_test_harness(parsed.arena, parsed.top_decls, it, src, #dotAssign);
+  sites = collect_mutation_sites(src);
+  iv0 = iv_closed(#finite(v: -10), #finite(v: 10));
+  dom = IntDomain(interval: iv0, congruence: cong_top(), finite: #none);
+  pred = (xs: [int]) -> (xs[0] else #outOfBounds -> 0) < 5;
+  prop_ok = match integer_samples_new(dom) {
+    #err(_) -> false,
+    #ok(sp) -> match run_property_trials("p", [sp], PropertyOptions(seed: 1, trials: 20), pred) {
+      #ok(po) -> !po.passed,
+      #err(_) -> false,
+    },
+  };
+  uk = unit_keys_build(hasher_hash_str(#zir, "m"), #dotAssign, 4096, [(sym_id(0), digest_zero())]);
+  vk = unit_keys_compute(uk, "row", [sym_id(0)], []);
+  vc_ok = match vk {
+    #none -> false,
+    k -> {
+      c1 = verdict_cache_write(verdict_cache_new(cache_options_default()), k, "2", "2");
+      match verdict_cache_read(c1, k) { #none -> false, _ -> true }
+    },
+  };
+  _ = verdict_checksum_for("k", "a", "b");
+  _ = case_selected("f[0]", "f", #none);
+  _ = tally_suite_report([]);
+  repl_args = ReplArgs(batch: true, json: true, dot_assign: true, stack_limit: 64);
+  (_, rout, _) = repl_run_transcript(
+    repl_args,
+    false,
+    ":help\n1 + 2\n:q\n",
+    Map(),
+    _s -> #ok(1),
+    (_src, _e) -> #ok(ReplQueryEntry(value_text: "3", type_text: "int")),
+  );
+  _ = repl_session_new(#dotAssign, 64);
+  param_ok = match parse_param_spec("x:int") { #ok(_) -> true, #err(_) -> false };
+  _ = render_skills_list_pure(false);
+  heap_ok = match check_heap_zero(0) { #ok -> true, #err(_) -> false };
+  _ = is_runtime_failure_name("divByZero");
+  ok = prop_ok && vc_ok && param_ok && heap_ok;
+  (if ok then "ok" else "bad")
+    ++ "|"
+    ++ diag_int_dec(plan.cases.len)
+    ++ "|"
+    ++ diag_int_dec(sites.len)
+    ++ "|"
+    ++ target_triple_for("x86_64", "linux")
+    ++ "|"
+    ++ diag_int_dec(rout.byte_len)
+}
+
+/// Exercises `abi_and_proof`, `cover_and_ports`, `gpu_commands`, and `zedc_lib`.
+///
+/// ## Returns
+/// Deterministic pipe-delimited summary string.
+probe_abi_cover_gpu() -> Utf8String {
+  src = "add(a: int, b: int) -> int = a + b;\n";
+  (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+  dump_args = AbiDumpArgs(file: "math.zed", prefix: #none, header: false, json: true, dot_assign: true);
+  abi_ok = match cmd_abi_pure(AbiArgs(action: #abiDump(dump_args)), src) {
+    #ok(j) -> j.byte_len > 20,
+    #err(_) -> false,
+  };
+  _ = default_proof_path("dir/app.zed");
+  _ = proof_schema();
+  _ = proof_cache_key_for(digest_zero());
+  _ = subjects_new();
+  mc = CheckMemoryContract(noalloc: true, preallocated_bytes: #none, fused: true, stack_bytes_limit: #none);
+  cf = CheckedCostFn(
+    subject_digest: digest_zero(),
+    facets: CheckCostFacets(
+      work_lb: #sum([]),
+      cost_with_multipliers: #sum([]),
+      depth_with_multipliers: #sum([]),
+      alloc_bytes_ub: #sum([]),
+      stack_bytes_ub: 0,
+      fused: true,
+      preallocated_bytes: #none,
+    ),
+    work_claim: #none,
+    depth_claim: #none,
+    super_linearithmic_reason: #none,
+    memory_contract: mc,
+  );
+  _ = checked_fn_to_cert(cf, false);
+  iv = RatInterval(lo: rat_zero(), hi: rat_one());
+  _ = lowered_to_fptaylor(LoweredNumericDag(nodes: [LoweredNode(op: #loInput(0, iv), carrier: #ncF64)]));
+  b_ok = match spec_to_budget(ApproxSpec(abs_err: #some(rat_one()), rel_err: #none)) {
+    #ok(_) -> true,
+    #err(_) -> false,
+  };
+  g_ok = match lower_contract_goals(parsed.arena, it, [], [], 0) { #ok(_) -> false, #err(_) -> true };
+  tr = #val(#bool(true));
+  g0 = Goal(proposition: tr, premises: [], conclusion: tr, vars: [], bools: [], cached_term: #ptNone);
+  w_ok = match goal_witness_bytes(g0, kernel_law_context_new()) { #ok(bs) -> bs.len > 0, #err(_) -> false };
+  zm = zir_module_new();
+  _ = audit_zir_ports(zm, it);
+  _ = render_ports_json("a.zed", []);
+  _ = owners_of(parsed.arena, parsed.top_decls, it, src.byte_len);
+  _ = collect_failure_exits(zm, it);
+  _ = count_gamma_nodes(zm);
+  _ = render_cover_report("a.zed", [], [], 0, true);
+  kara_ok = match admit_karatsuba_cert() { #ok(bs) -> bs.len > 0, #err(_) -> false };
+  _ = zir_has_float_ops(zm);
+  tid_ok = match target_id("gpu") { #none -> false, _ -> true };
+  _ = is_mlir("mlir-llvm");
+  cli_r = run_cli_pure(["zedc", "info"], Map());
+  all_ok = abi_ok && kara_ok && b_ok && g_ok && w_ok && tid_ok;
+  (if all_ok then "ok" else "bad") ++ "|" ++ diag_int_dec(cli_r.exit_code)
+}

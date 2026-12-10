@@ -1,0 +1,193 @@
+//! Ergonomic pattern builder (`EPatBuilder`) for the flat-arena pattern AST.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/pat.rs (`EPatBuilder`) in pure `SyntaxMode::DotAssign` Zed. Split from
+//! `opt.egraph.pat`, which keeps `EPat`, `EPatNode`, and `EmatchError`, so each file stays under 500 lines.
+//!
+//! Invariants: each builder call appends exactly one node and returns its index, so the returned `PatId`s are
+//! dense and increasing; the validating `epb_finish` lives in `opt.egraph.pat_ops`. Complexity: each call is
+//! $O(1)$ apart from copying the operand list.
+
+import opt.egraph.pat.{
+  EPat,
+  EPatNode,
+  epat_node_ac_multi,
+  epat_node_binary,
+  epat_node_const_bool,
+  epat_node_const_f32,
+  epat_node_const_f64,
+  epat_node_const_int,
+  epat_node_const_rat,
+  epat_node_ct_select,
+  epat_node_op,
+  epat_node_unary,
+  epat_node_var,
+};
+
+import num.float.{CanonF64};
+
+import num.float32.{CanonF32};
+
+import num.rat.{Rat};
+
+// --- Ergonomic Builder (`EPatBuilder`) ---
+
+/// Ergonomic builder for constructing flat-arena `EPat` values.
+///
+/// ## Fields
+/// - [nodes]: accumulated `EPatNode` arena.
+struct EPatBuilder { nodes: [EPatNode] }
+
+/// Creates an empty [EPatBuilder].
+epb_new() -> EPatBuilder = EPatBuilder(nodes: []);
+
+/// Pushes [node] into [b], returning `(updated_builder, pat_id)`.
+///
+/// ## Params
+/// - [b]: active [EPatBuilder].
+/// - [node]: `EPatNode` to append.
+///
+/// ## Returns
+/// Tuple `(updated_builder, new_pat_id)`.
+local epb_push(b: EPatBuilder, node: EPatNode) -> (EPatBuilder, int) {
+  id = b.nodes.len;
+  (EPatBuilder(nodes: b.nodes.push(node)), id)
+}
+
+/// Appends pattern variable `?v{idx}` to [b].
+///
+/// ## Params
+/// - [b]: active [EPatBuilder].
+/// - [idx]: `PatVar` index.
+///
+/// ## Returns
+/// Tuple `(updated_builder, pat_id)`.
+epb_var(b: EPatBuilder, idx: int) -> (EPatBuilder, int) = epb_push(b, epat_node_var(idx));
+
+/// Appends an exact integer constant node to [b].
+///
+/// ## Params
+/// - [b]: active [EPatBuilder].
+/// - [v]: exact integer value.
+///
+/// ## Returns
+/// Tuple `(updated_builder, pat_id)`.
+epb_const_int(b: EPatBuilder, v: int) -> (EPatBuilder, int) = epb_push(b, epat_node_const_int(v));
+
+/// Appends an exact rational constant node to [b].
+///
+/// ## Params
+/// - [b]: active [EPatBuilder].
+/// - [r]: canonical `Rat` value.
+///
+/// ## Returns
+/// Tuple `(updated_builder, pat_id)`.
+epb_const_rat(b: EPatBuilder, r: Rat) -> (EPatBuilder, int) = epb_push(b, epat_node_const_rat(r));
+
+/// Appends a canonical `f64` constant node to [b].
+///
+/// ## Params
+/// - [b]: active [EPatBuilder].
+/// - [f]: canonical `CanonF64`.
+///
+/// ## Returns
+/// Tuple `(updated_builder, pat_id)`.
+epb_const_f64(b: EPatBuilder, f: CanonF64) -> (EPatBuilder, int) = epb_push(b, epat_node_const_f64(f));
+
+/// Appends a canonical `f32` constant node to [b].
+///
+/// ## Params
+/// - [b]: active [EPatBuilder].
+/// - [f]: canonical `CanonF32`.
+///
+/// ## Returns
+/// Tuple `(updated_builder, pat_id)`.
+epb_const_f32(b: EPatBuilder, f: CanonF32) -> (EPatBuilder, int) = epb_push(b, epat_node_const_f32(f));
+
+/// Appends a Boolean constant node to [b].
+///
+/// ## Params
+/// - [b]: active [EPatBuilder].
+/// - [v]: boolean literal.
+///
+/// ## Returns
+/// Tuple `(updated_builder, pat_id)`.
+epb_const_bool(b: EPatBuilder, v: bool) -> (EPatBuilder, int) = epb_push(b, epat_node_const_bool(v));
+
+/// Appends a unary operator node to [b].
+///
+/// ## Params
+/// - [b]: active [EPatBuilder].
+/// - [op]: `EUnaryOp` tag.
+/// - [arg]: operand `PatId`.
+///
+/// ## Returns
+/// Tuple `(updated_builder, pat_id)`.
+epb_unary(b: EPatBuilder, op: int, arg: int) -> (EPatBuilder, int) = epb_push(b, epat_node_unary(op, arg));
+
+/// Appends a non-AC binary operator node to [b].
+///
+/// ## Params
+/// - [b]: active [EPatBuilder].
+/// - [op]: `EBinOp` tag.
+/// - [lhs]: left child `PatId`.
+/// - [rhs]: right child `PatId`.
+///
+/// ## Returns
+/// Tuple `(updated_builder, pat_id)`.
+epb_binary(b: EPatBuilder, op: int, lhs: int, rhs: int) -> (EPatBuilder, int) = epb_push(
+  b,
+  epat_node_binary(op, lhs, rhs),
+);
+
+/// Appends an AC multiset node to [b].
+///
+/// ## Params
+/// - [b]: active [EPatBuilder].
+/// - [op]: `EAcOp` tag.
+/// - [args]: child `PatId` array.
+///
+/// ## Returns
+/// Tuple `(updated_builder, pat_id)`.
+epb_ac_multi(b: EPatBuilder, op: int, args: [int]) -> (EPatBuilder, int) = epb_push(
+  b,
+  epat_node_ac_multi(op, args),
+);
+
+/// Appends a `CtSelect` node to [b].
+///
+/// ## Params
+/// - [b]: active [EPatBuilder].
+/// - [cond]: condition `PatId`.
+/// - [then_val]: true-branch `PatId`.
+/// - [else_val]: false-branch `PatId`.
+///
+/// ## Returns
+/// Tuple `(updated_builder, pat_id)`.
+epb_ct_select(b: EPatBuilder, cond: int, then_val: int, else_val: int) -> (EPatBuilder, int) = epb_push(
+  b,
+  epat_node_ct_select(cond, then_val, else_val),
+);
+
+/// Appends an extensible tagged `Op` node to [b].
+///
+/// ## Params
+/// - [b]: active [EPatBuilder].
+/// - [op_tag]: operator discriminant.
+/// - [args]: child `PatId` array.
+///
+/// ## Returns
+/// Tuple `(updated_builder, pat_id)`.
+epb_op(b: EPatBuilder, op_tag: int, args: [int]) -> (EPatBuilder, int) = epb_push(
+  b,
+  epat_node_op(op_tag, args),
+);
+
+/// Finalizes an already-valid `EPat` rooted at [root] without re-validating.
+///
+/// ## Params
+/// - [b]: populated [EPatBuilder].
+/// - [root]: root `PatId`.
+///
+/// ## Returns
+/// Constructed `EPat`.
+epb_finish_valid(b: EPatBuilder, root: int) -> EPat = EPat(nodes: b.nodes, root:);

@@ -1,0 +1,278 @@
+//! Canonical power-product `Monomial` ordered in descending graded lexicographic order.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/poly_mono.rs (`§9.1` Rule 4) in pure `SyntaxMode::DotAssign` Zed with
+//! $O(|a| + |b|)$ merge multiplication, checked `u32` exponent overflow guards, descending grlex comparison,
+//! and fast structural hashing.
+//!
+//! Invariants: monomial factors are sorted by strictly ascending variable index with exponents of at least 1,
+//! and `total_degree` equals the sum of the exponents; checked multiplication and powers return `#overflow`
+//! when an exponent would exceed `u32::MAX`, and `mono_mul` saturates per-variable exponents instead while
+//! keeping `total_degree` consistent with the merged factor list. Complexity: $O(|a| + |b|)$ for
+//! multiplication and comparison; $O(|m|)$ for powers and hashing.
+
+/// Maximum 32-bit unsigned variable exponent (`u32::MAX = 4294967295`).
+u32_max() -> int = 4294967295;
+
+/// Maximum 64-bit unsigned total degree (`u64::MAX = 2^64 - 1`).
+u64_max() -> int = shl(1, 64) - 1;
+
+/// Single `(var_index, exponent)` power factor inside a [Monomial].
+///
+/// ## Fields
+/// - [var_idx]: zero-based indexed binder slot.
+/// - [exp]: strictly positive integer exponent (`1 <= exp <= u32::MAX`).
+struct MonoFactor { var_idx: int, exp: int }
+
+/// Returns a default [MonoFactor] for typed array-indexing fallbacks.
+mono_factor_empty() -> MonoFactor = MonoFactor(var_idx: 0, exp: 0);
+
+/// Canonical power-product monomial $v_{i_0}^{e_0} \cdots v_{i_k}^{e_k}$.
+///
+/// ## Invariants
+/// - [factors] is strictly ascending by `var_idx` with every `exp >= 1`.
+/// - [total_degree] equals the exact sum of exponents (clamped at `u64_max()`).
+///
+/// ## Fields
+/// - [factors]: canonical strictly ascending power factors.
+/// - [total_degree]: sum of all exponents.
+struct Monomial { factors: [MonoFactor], total_degree: int }
+
+/// Returns the constant monomial `1` (degree `0`).
+mono_one() -> Monomial = Monomial(factors: [], total_degree: 0);
+
+/// Constructs a single-variable monomial $v_{\text{var}}^1$.
+///
+/// ## Params
+/// - [var_idx]: zero-based indexed binder slot.
+///
+/// ## Returns
+/// Degree-1 [Monomial].
+mono_var(var_idx: int) -> Monomial = Monomial(factors: [MonoFactor(var_idx:, exp: 1)], total_degree: 1);
+
+/// Returns the canonical [MonoFactor] array of [m].
+///
+/// ## Params
+/// - [m]: target [Monomial].
+///
+/// ## Returns
+/// Array of `(var_idx, exp)` factors.
+mono_factors(m: Monomial) -> [MonoFactor] = m.factors;
+
+/// Returns the total degree of [m].
+///
+/// ## Params
+/// - [m]: target [Monomial].
+///
+/// ## Returns
+/// Sum of all variable exponents.
+mono_total_degree(m: Monomial) -> int = m.total_degree;
+
+/// Returns `true` iff [m] is the constant monomial `1`.
+///
+/// ## Params
+/// - [m]: target [Monomial].
+///
+/// ## Returns
+/// `m.total_degree == 0`.
+mono_is_one(m: Monomial) -> bool = m.total_degree == 0;
+
+/// Tests exact structural equality of two canonical [Monomial]s [a] and [b].
+///
+/// ## Params
+/// - [a]: first monomial.
+/// - [b]: second monomial.
+///
+/// ## Returns
+/// `true` iff both total degrees and factor sequences match identically.
+mono_eq(a: Monomial, b: Monomial) -> bool {
+  if a.total_degree != b.total_degree || a.factors.len != b.factors.len { false } else {
+    // Compare sorted factor lists element by element.
+    loop i {
+      initial .eq = true;
+      while i < a.factors.len && eq;
+      fa = a.factors[i] else #outOfBounds -> mono_factor_empty();
+      fb = b.factors[i] else #outOfBounds -> mono_factor_empty();
+      if fa.var_idx != fb.var_idx || fa.exp != fb.exp {
+        eq' = false;
+      };
+    }.eq
+  }
+}
+
+/// Computes a fast deterministic 64-bit hash key for [m] (for polynomial hash maps).
+///
+/// ## Params
+/// - [m]: canonical [Monomial].
+///
+/// ## Returns
+/// Deterministic non-negative integer hash code.
+mono_hash(m: Monomial) -> int {
+  mask64 = u64_max();
+  loop i {
+    initial .h = bitAnd(m.total_degree * 2654435761 + m.factors.len * 40503, mask64);
+    while i < m.factors.len;
+    f = m.factors[i] else #outOfBounds -> mono_factor_empty();
+    h1 = bitXor(h, f.var_idx * 2246822519 + f.exp * 3266489917);
+    h' = bitAnd(bitXor(h1, shr(h1, 17)) * 668265263, mask64);
+  }.h
+}
+
+/// Appends the tail slice `src[start..]` onto [dst].
+///
+/// ## Params
+/// - [dst]: destination factor array.
+/// - [src]: source factor array.
+/// - [start]: starting index in [src].
+///
+/// ## Returns
+/// Extended factor array.
+local push_factor_tail(dst: [MonoFactor], src: [MonoFactor], start: int) -> [MonoFactor] {
+  loop {
+    initial idx = start;
+    initial .out = dst;
+    while idx < src.len;
+    f = src[idx] else #outOfBounds -> mono_factor_empty();
+    out' = out.push(f);
+    idx' = idx + 1;
+  }.out
+}
+
+/// Sums factor exponents across [factors], clamping at `u64_max()`.
+local sum_factor_degrees(factors: [MonoFactor]) -> int {
+  dmax = u64_max();
+  loop i {
+    initial .deg = 0;
+    while i < factors.len;
+    f = factors[i] else #outOfBounds -> mono_factor_empty();
+    d1 = deg + f.exp;
+    deg' = if d1 > dmax then dmax else d1;
+  }.deg
+}
+
+/// Merges two [Monomial]s with checked (`!saturate`) or saturating (`saturate`) `u32` addition.
+local mono_merge(a: Monomial, b: Monomial, saturate: bool) -> Monomial | #overflow {
+  if mono_is_one(a) { b } else if mono_is_one(b) { a } else {
+    umax = u32_max();
+    // Two-pointer sorted merge over strictly ascending `var_idx` factor arrays.
+    merged = loop {
+      initial .i = 0;
+      initial .j = 0;
+      initial .out: [MonoFactor] = [];
+      initial .ovf = false;
+      while i < a.factors.len && j < b.factors.len && !ovf;
+      fa = a.factors[i] else #outOfBounds -> mono_factor_empty();
+      fb = b.factors[j] else #outOfBounds -> mono_factor_empty();
+      if fa.var_idx < fb.var_idx {
+        out' = out.push(fa);
+        i' = i + 1;
+      } else if fa.var_idx > fb.var_idx {
+        out' = out.push(fb);
+        j' = j + 1;
+      } else {
+        sum_e = fa.exp + fb.exp;
+        if sum_e > umax && !saturate {
+          ovf' = true;
+        } else {
+          capped = if sum_e > umax then umax else sum_e;
+          out' = out.push(MonoFactor(var_idx: fa.var_idx, exp: capped));
+          i' = i + 1;
+          j' = j + 1;
+        };
+      };
+    };
+    if merged.ovf { #overflow } else {
+      tail1 = push_factor_tail(merged.out, a.factors, merged.i);
+      tail2 = push_factor_tail(tail1, b.factors, merged.j);
+      Monomial(factors: tail2, total_degree: sum_factor_degrees(tail2))
+    }
+  }
+}
+
+/// Multiplies two [Monomial]s in $O(|a| + |b|)$ time, returning `#overflow` on `u32` exponent overflow.
+///
+/// ## Params
+/// - [a]: left monomial.
+/// - [b]: right monomial.
+///
+/// ## Returns
+/// Product [Monomial] or `#overflow`.
+mono_checked_mul(a: Monomial, b: Monomial) -> Monomial | #overflow = mono_merge(a, b, false);
+
+/// Multiplies two [Monomial]s in $O(|a| + |b|)$ time, saturating per-variable exponents on `u32` overflow.
+///
+/// Mirrors Rust `Monomial::mul` verbatim for differential parity.
+///
+/// ## Params
+/// - [a]: left monomial.
+/// - [b]: right monomial.
+///
+/// ## Returns
+/// Product [Monomial].
+mono_mul(a: Monomial, b: Monomial) -> Monomial = mono_merge(a, b, true) else #overflow -> mono_one();
+
+/// Raises [m] to non-negative exponent [exp], returning `#overflow` if any factor exceeds `u32::MAX`.
+///
+/// ## Params
+/// - [m]: base [Monomial].
+/// - [exp]: non-negative integer exponent (`exp >= 0`).
+///
+/// ## Returns
+/// Powered [Monomial] or `#overflow`.
+mono_checked_pow(m: Monomial, exp: int) -> Monomial | #overflow {
+  if exp == 0 || mono_is_one(m) { mono_one() } else {
+    umax = u32_max();
+    dmax = u64_max();
+    // Scale every factor exponent by `exp` and accumulate saturated `total_degree`.
+    res = loop i {
+      initial .out: [MonoFactor] = [];
+      initial .deg = 0;
+      initial .ovf = false;
+      while i < m.factors.len && !ovf;
+      f = m.factors[i] else #outOfBounds -> mono_factor_empty();
+      ne = f.exp * exp;
+      if ne > umax {
+        ovf' = true;
+      } else {
+        out' = out.push(MonoFactor(var_idx: f.var_idx, exp: ne));
+        d1 = deg + ne;
+        deg' = if d1 > dmax then dmax else d1;
+      };
+    };
+    if res.ovf { #overflow } else { Monomial(factors: res.out, total_degree: res.deg) }
+  }
+}
+
+/// Compares [a] and [b] in descending graded lexicographic order (`-1`, `0`, `1`).
+///
+/// Higher total degree comes first (`-1`); ties break by smallest indexed variable slot
+/// ($v_0 > v_1 > v_2 > \dots$) with higher exponent coming first.
+///
+/// ## Params
+/// - [a]: left monomial.
+/// - [b]: right monomial.
+///
+/// ## Returns
+/// `-1` if `a` precedes `b`, `0` if equal, `1` if `a` follows `b`.
+mono_cmp_grlex_desc(a: Monomial, b: Monomial) -> int {
+  // Primary key: descending total degree.
+  if b.total_degree < a.total_degree { -1 } else if b.total_degree > a.total_degree { 1 } else {
+    // Secondary key: lexicographic scan preferring smaller `var_idx` and larger exponent.
+    lim = if a.factors.len < b.factors.len then a.factors.len else b.factors.len;
+    ord = loop i {
+      initial .res = 0;
+      while i < lim && res == 0;
+      fa = a.factors[i] else #outOfBounds -> mono_factor_empty();
+      fb = b.factors[i] else #outOfBounds -> mono_factor_empty();
+      if fa.var_idx < fb.var_idx {
+        res' = -1;
+      } else if fa.var_idx > fb.var_idx {
+        res' = 1;
+      } else if fa.exp != fb.exp {
+        res' = if fb.exp < fa.exp then -1 else 1;
+      };
+    }.res;
+    if ord != 0 { ord } else if b.factors.len < a.factors.len { -1 } else if b.factors.len > a.factors.len {
+      1
+    } else { 0 }
+  }
+}

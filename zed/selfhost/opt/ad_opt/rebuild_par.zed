@@ -1,0 +1,297 @@
+//! `ParBool`, `ParFork`, and `DagSchedule` reconstruction helpers for `opt.ad_opt.rebuild`.
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt/rebuild_par.rs 1-to-1, preserving all child branch/chunk regions and
+//! attached `ParForkPlan` / `DagSchedulePlan` metadata verbatim.
+//!
+//! ## Invariants
+//! - Every branch/chunk region allocated via [alloc_branch_regions] is enqueued onto the iterative `worklist`
+//!   in deterministic forward order.
+//! - Missing `schedule_idx` on `#dagSchedule` returns cleanly without out-of-bounds failures.
+
+import opt.ad_opt.builder.{AdBuilder, CopyJob, CopyNodeOut, ad_builder_latch_err, alloc_child_region};
+
+import span.types.{Span};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.builder_emit.{builder_emit_dag_schedule, builder_emit_par_bool, builder_emit_par_fork};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_dag_schedule_plan, zir_par_fork_plan_for, zir_region_pool_slice};
+
+import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind};
+
+import zir.par_fork.{DagChunkMeta, DagScheduleEmitSpec, ParForkEmitSpec, WorkQuantum, work_quantum_zero};
+
+/// Sentinel `DagChunkMeta` for safe out-of-bounds reads.
+///
+/// ## Returns
+/// Default `DagChunkMeta`.
+local empty_dag_chunk() -> DagChunkMeta = DagChunkMeta(
+  region: 0,
+  quantum: work_quantum_zero(),
+  heft_rank: 0,
+  lpt_rank: 0,
+  heft_lane: 0,
+  input_sources: [],
+  result_count: 0,
+);
+
+/// Splits an optional `#guarded` leading guard `ValueId` from [mapped_in].
+///
+/// ## Params
+/// - [fork_mode]: Active `ForkMode`.
+/// - [mapped_in]: Remapped node input `ValueId`s.
+///
+/// ## Returns
+/// Record with `.guard` (`#none | #some(int)`) and `.forwarded` (`[int]`).
+local split_fork_guard(fork_mode: ForkMode, mapped_in: [int]) -> {
+  guard: #none | #some(int),
+  forwarded: [int],
+} = match fork_mode {
+  #guarded -> if mapped_in.len > 0 {
+    {
+      .guard = #some(get_int(mapped_in, 0, 0));
+      .forwarded = slice_ints(mapped_in, 1, mapped_in.len);
+    }
+  } else {
+    {
+      .guard = #none;
+      .forwarded = [];
+    }
+  },
+  _ -> {
+    .guard = #none;
+    .forwarded = mapped_in;
+  },
+};
+
+/// Allocates destination regions for every original branch/chunk in [brs] and enqueues `CopyJob`s.
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [b]: Current `AdBuilder`.
+/// - [brs]: Original branch/chunk `RegionId`s.
+/// - [worklist]: Pending `CopyJob` worklist.
+///
+/// ## Returns
+/// Record with updated `.builder`, `.dst_regions`, and `.worklist`.
+alloc_branch_regions(src: ZirModule, b: AdBuilder, brs: [int], worklist: [CopyJob]) -> {
+  builder: AdBuilder,
+  dst_regions: [int],
+  worklist: [CopyJob],
+} {
+  res = loop i {
+    initial .cur_b = b;
+    initial .out_rs: [int] = [];
+    initial .wl = worklist;
+    while i < brs.len;
+    br = get_int(brs, i, -1);
+    ac = alloc_child_region(src, cur_b, br, wl);
+    cur_b' = ac.builder;
+    out_rs' = out_rs.push(ac.dst_rid);
+    wl' = ac.worklist;
+  };
+  .builder = res.cur_b;
+  .dst_regions = res.out_rs;
+  .worklist = res.wl;
+}
+
+/// Rebuilds a `#parFork` node and its attached `ParForkPlan` into [b] (`emit_copied_par_fork`).
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [b]: Current `AdBuilder`.
+/// - [dst_rid]: Destination enclosing `RegionId`.
+/// - [orig_nid]: Original `NodeId` for looking up attached `ParForkPlan`.
+/// - [join_mode]: Parallel `JoinMode`.
+/// - [fork_mode]: Work-quantum `ForkMode`.
+/// - [spec_mask]: Speculative arm bitmask.
+/// - [branches]: Pool `IdSpan` of branch regions.
+/// - [mapped_in]: Remapped input `ValueId`s (guard at index 0 when `#guarded`).
+/// - [out_facts]: Output `EdgeFact`s.
+/// - [sp]: Node source `Span`.
+/// - [worklist]: Pending `CopyJob` worklist.
+///
+/// ## Returns
+/// `CopyNodeOut` with updated builder, outputs, and worklist.
+local emit_copied_par_fork(
+  src: ZirModule,
+  b: AdBuilder,
+  dst_rid: int,
+  orig_nid: int,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_mask: int,
+  branches: IdSpan,
+  mapped_in: [int],
+  out_facts: [EdgeFact],
+  sp: Span,
+  worklist: [CopyJob],
+) -> CopyNodeOut {
+  orig_brs: [int] = match zir_region_pool_slice(src, branches) { #none -> [], #some(xs) -> xs };
+  al = alloc_branch_regions(src, b, orig_brs, worklist);
+  split = split_fork_guard(fork_mode, mapped_in);
+  empty_q: [WorkQuantum] = [];
+  plan_meta = match zir_par_fork_plan_for(src, orig_nid) {
+    #none -> {
+      .quanta = empty_q;
+      .headroom = 0;
+      .crypto = false;
+    },
+    #some(p) -> {
+      .quanta = p.branch_quanta;
+      .headroom = p.spec_mem_headroom_pct;
+      .crypto = p.cryptosafe;
+    },
+  };
+  spec = ParForkEmitSpec(
+    join_mode:,
+    fork_mode:,
+    spec_arm_mask: spec_mask,
+    guard: split.guard,
+    forwarded_inputs: split.forwarded,
+    branches: al.dst_regions,
+    branch_quanta: plan_meta.quanta,
+    out_facts:,
+    spec_mem_headroom_pct: plan_meta.headroom,
+    cryptosafe: plan_meta.crypto,
+  );
+  match builder_emit_par_fork(al.builder.inner, dst_rid, spec, sp) {
+    #err(e) -> CopyNodeOut(builder: ad_builder_latch_err(al.builder, e), outs: [], worklist: al.worklist),
+    (inner, _, outs) -> CopyNodeOut(builder: al.builder with { inner = inner }, outs:, worklist: al.worklist),
+  }
+}
+
+/// Rebuilds a `#dagSchedule` node and its attached `DagSchedulePlan` (`emit_copied_dag_schedule`).
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [b]: Current `AdBuilder`.
+/// - [dst_rid]: Destination enclosing `RegionId`.
+/// - [fork_mode]: Work-quantum `ForkMode`.
+/// - [chunks]: Pool `IdSpan` of chunk regions.
+/// - [schedule_idx]: Index into `src.dag_schedules`.
+/// - [mapped_in]: Remapped input `ValueId`s.
+/// - [out_facts]: Output `EdgeFact`s.
+/// - [sp]: Node source `Span`.
+/// - [worklist]: Pending `CopyJob` worklist.
+///
+/// ## Returns
+/// `CopyNodeOut` with updated builder, outputs, and worklist.
+local emit_copied_dag_schedule(
+  src: ZirModule,
+  b: AdBuilder,
+  dst_rid: int,
+  fork_mode: ForkMode,
+  chunks: IdSpan,
+  schedule_idx: int,
+  mapped_in: [int],
+  out_facts: [EdgeFact],
+  sp: Span,
+  worklist: [CopyJob],
+) -> CopyNodeOut {
+  orig_chunks: [int] = match zir_region_pool_slice(src, chunks) { #none -> [], #some(xs) -> xs };
+  al = alloc_branch_regions(src, b, orig_chunks, worklist);
+  match zir_dag_schedule_plan(src, schedule_idx) {
+    #none -> CopyNodeOut(builder: al.builder, outs: [], worklist: al.worklist),
+    #some(plan) -> {
+      split = split_fork_guard(fork_mode, mapped_in);
+      lim = min(plan.chunks.len, al.dst_regions.len);
+      new_chunks = loop i {
+        initial .cs: [DagChunkMeta] = [];
+        while i < lim;
+        cm = plan.chunks[i] else #outOfBounds -> empty_dag_chunk();
+        dst_r = get_int(al.dst_regions, i, 0);
+        cs' = cs.push(cm with { region = dst_r });
+      }.cs;
+      spec = DagScheduleEmitSpec(
+        fork_mode:,
+        guard: split.guard,
+        outer_inputs: split.forwarded,
+        chunks: new_chunks,
+        edges: plan.edges,
+        output_sources: plan.output_sources,
+        out_facts:,
+      );
+      match builder_emit_dag_schedule(al.builder.inner, dst_rid, spec, sp) {
+        #err(e) -> CopyNodeOut(builder: ad_builder_latch_err(al.builder, e), outs: [], worklist: al.worklist),
+        (inner, _, outs) -> CopyNodeOut(
+          builder: al.builder with { inner = inner },
+          outs:,
+          worklist: al.worklist,
+        ),
+      }
+    },
+  }
+}
+
+/// Dispatches `#parBool`, `#parFork`, and `#dagSchedule` reconstruction (`emit_copied_par_or_dag`).
+///
+/// ## Params
+/// - [src]: Source `ZirModule`.
+/// - [b]: Current `AdBuilder`.
+/// - [dst_rid]: Destination enclosing `RegionId`.
+/// - [orig_nid]: Original `NodeId`.
+/// - [kind]: Structural `NodeKind`.
+/// - [mapped_in]: Remapped input `ValueId`s.
+/// - [out_facts]: Output `EdgeFact`s.
+/// - [sp]: Node source `Span`.
+/// - [worklist]: Pending `CopyJob` worklist.
+///
+/// ## Returns
+/// `CopyNodeOut` with updated builder, outputs, and worklist.
+emit_copied_par_or_dag(
+  src: ZirModule,
+  b: AdBuilder,
+  dst_rid: int,
+  orig_nid: int,
+  kind: NodeKind,
+  mapped_in: [int],
+  out_facts: [EdgeFact],
+  sp: Span,
+  worklist: [CopyJob],
+) -> CopyNodeOut = match kind {
+  #parBool(op, full_scan, branches) -> {
+    orig_brs: [int] = match zir_region_pool_slice(src, branches) { #none -> [], #some(xs) -> xs };
+    al = alloc_branch_regions(src, b, orig_brs, worklist);
+    first = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+    inn = al.builder.inner;
+    match builder_emit_par_bool(inn, dst_rid, op, full_scan, mapped_in, al.dst_regions, first, sp) {
+      #err(e) -> CopyNodeOut(builder: ad_builder_latch_err(al.builder, e), outs: [0], worklist: al.worklist),
+      (inner, _, out_v) -> CopyNodeOut(
+        builder: al.builder with { inner = inner },
+        outs: [out_v],
+        worklist: al.worklist,
+      ),
+    }
+  },
+  #parFork(join_mode, fork_mode, spec_mask, branches) -> emit_copied_par_fork(
+    src,
+    b,
+    dst_rid,
+    orig_nid,
+    join_mode,
+    fork_mode,
+    spec_mask,
+    branches,
+    mapped_in,
+    out_facts,
+    sp,
+    worklist,
+  ),
+  #dagSchedule(fork_mode, chunks, schedule_idx) -> emit_copied_dag_schedule(
+    src,
+    b,
+    dst_rid,
+    fork_mode,
+    chunks,
+    schedule_idx,
+    mapped_in,
+    out_facts,
+    sp,
+    worklist,
+  ),
+  _ -> CopyNodeOut(builder: b, outs: [], worklist:),
+};

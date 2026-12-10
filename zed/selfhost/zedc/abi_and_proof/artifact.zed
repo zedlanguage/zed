@@ -1,0 +1,367 @@
+//! Source-bound `zed.proof` artifact generation, cold-cache replay, and inspection rendering.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/artifact.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.text_util.{diag_int_dec};
+
+import hash.hasher.{hasher_hash_str};
+
+import intern.interner.{StringInterner};
+
+import verify.proof_replay.{replay_decode_text, replay_encode_text};
+
+import verify.trace_order.{verify_trace_order_cert};
+
+import verify.trace_order_types.{TraceOrderCert};
+
+import zedc.abi_and_proof.bundle.{Subjects, subjects_issue, subjects_replay};
+
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_obj,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+import zedc.core.text.{path_join, path_parent, str_slice_bytes_safe};
+
+import zedc.lsp_json_lex.{json_as_str, json_get, json_is_obj};
+
+import zedc.lsp_json_parse.{parse_json};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+/// Canonical proof file schema version matching `PROOF_SCHEMA = "zed.proof.v2"`.
+///
+/// ## Returns
+/// `"zed.proof.v2"`.
+proof_schema() -> Utf8String = "zed.proof.v2";
+
+/// Serialized `zed.proof` JSON envelope.
+///
+/// Mirrors `ProofFile`.
+///
+/// ## Fields
+/// - [schema]: Must equal `"zed.proof.v2"`.
+/// - [source_blake3]: Hex BLAKE3 digest of the entry source text.
+/// - [zir_blake3]: Hex alpha-invariant BLAKE3 digest of the residual ZIR module.
+/// - [bundle]: Canonical `zed.proof v1` text payload.
+struct ProofFile { schema: Utf8String, source_blake3: Utf8String, zir_blake3: Utf8String, bundle: Utf8String }
+
+/// Summary metrics extracted from a verified residual ZIR module.
+///
+/// Mirrors `ProofSummary`.
+///
+/// ## Fields
+/// - [source_blake3]: Source digest hex.
+/// - [zir_blake3]: Alpha-ZIR digest hex.
+/// - [trace_order_verified]: `true` when `TraceOrderCert` replayed at `#checked` or `#proved`.
+/// - [trace_sites]: Sum of verified Tier 1-3 and stream plan sites.
+/// - [func_count]: Number of residual ZIR functions.
+struct ProofSummary {
+  source_blake3: Utf8String,
+  zir_blake3: Utf8String,
+  trace_order_verified: bool,
+  trace_sites: int,
+  func_count: int,
+}
+
+/// Computes the default sibling `zed.proof` path for entry [file].
+///
+/// Mirrors `default_proof_path`.
+///
+/// ## Params
+/// - [file]: Source `.zed` file path.
+///
+/// ## Returns
+/// Sibling `zed.proof` path (`"./zed.proof"` when [file] has no parent directory).
+default_proof_path(file: Utf8String) -> Utf8String {
+  dir = path_parent(file);
+  if dir == "" then "zed.proof" else path_join(dir, "zed.proof")
+}
+
+/// Hashes source text [source] under `Domain::Source` returning 64-char lowercase hex.
+///
+/// ## Params
+/// - [source]: Entry source text.
+///
+/// ## Returns
+/// 64-character lowercase hex digest.
+hash_source_hex_str(source: Utf8String) -> Utf8String = hasher_hash_str(#source, source).to_hex;
+
+/// Builds a [ProofSummary] directly from residual [module], [cert], [it], and [source_blake3].
+///
+/// Mirrors `artifact::summary`.
+///
+/// ## Params
+/// - [module]: Residual ZIR module.
+/// - [cert]: Module trace-order certificate.
+/// - [it]: Symbol interner.
+/// - [source_blake3]: Source BLAKE3 hex digest.
+///
+/// ## Returns
+/// `#ok(ProofSummary)` or `#err(reason)`.
+summarize_zir_proof(
+  module: ZirModule,
+  cert: TraceOrderCert,
+  it: StringInterner,
+  source_blake3: Utf8String,
+) -> #ok(ProofSummary) | #err(Utf8String) {
+  match alpha_hash_module(module, it) {
+    #err(_) -> #err("failed to hash residual ZIR"),
+    zdig -> match verify_trace_order_cert(module, cert, it) {
+      #err(_) -> #err("trace-order certificate verification failed"),
+      #ok(rep) -> {
+        sites = rep.tier1_count + rep.tier2_count + rep.tier3_count + rep.verified_stream_plans;
+        verified = match rep.grade { #checked -> true, #proved -> true, _ -> false };
+        #ok(
+          ProofSummary(
+            source_blake3:,
+            zir_blake3: zdig.to_hex,
+            trace_order_verified: verified,
+            trace_sites: sites,
+            func_count: module.funcs.len,
+          ),
+        )
+      },
+    },
+  }
+}
+
+/// Appends the shared summary fields onto JSON writer [w].
+local write_proof_summary_fields(w: JsonWriter, s: ProofSummary) -> JsonWriter {
+  w0 = jw_field_str(jw_field_str(w, "source_blake3", s.source_blake3), "zir_blake3", s.zir_blake3);
+  w0a = jw_field_bool(w0, "trace_order_verified", s.trace_order_verified);
+  w1 = jw_field_int(w0a, "trace_sites", s.trace_sites);
+  jw_field_int(w1, "functions", s.func_count)
+}
+
+/// Renders JSON output for `zedc proof update` or `zedc proof check`.
+///
+/// Mirrors `render_proof_json`.
+///
+/// ## Params
+/// - [file]: Source file path label.
+/// - [s]: Computed [ProofSummary].
+/// - [action]: `"update"` or `"check"`.
+///
+/// ## Returns
+/// Deterministic `zed.proof.v2` JSON payload.
+render_proof_json(file: Utf8String, s: ProofSummary, action: Utf8String) -> Utf8String {
+  w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", proof_schema());
+  w1 = jw_field_str(jw_field_str(w0, "action", action), "file", file);
+  jw_finish(jw_end_obj(write_proof_summary_fields(w1, s)))
+}
+
+/// Renders plain or JSON output for `zedc proof inspect`.
+///
+/// Mirrors `inspect_proof_artifact` formatting.
+///
+/// ## Params
+/// - [file]: Source file label.
+/// - [proof_path]: Expected `zed.proof` path.
+/// - [s]: Computed [ProofSummary].
+/// - [on_disk]: `true` when [proof_path] exists on disk.
+/// - [json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// Rendered inspect summary string.
+render_proof_inspect(
+  file: Utf8String,
+  proof_path: Utf8String,
+  s: ProofSummary,
+  on_disk: bool,
+  json: bool,
+) -> Utf8String {
+  if json {
+    w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", proof_schema());
+    w1 = jw_field_bool(jw_field_str(w0, "file", file), "proof_file_present", on_disk);
+    jw_finish(jw_end_obj(write_proof_summary_fields(w1, s)))
+  } else {
+    pres = if on_disk then "true" else "false";
+    ver = if s.trace_order_verified then "true" else "false";
+    "proof inspect: "
+      ++ file
+      ++ "\n  proof_file: "
+      ++ proof_path
+      ++ " (present="
+      ++ pres
+      ++ ")\n  zir_blake3: "
+      ++ s.zir_blake3
+      ++ "\n  trace_order: verified="
+      ++ ver
+      ++ " sites="
+      ++ diag_int_dec(s.trace_sites)
+      ++ " functions="
+      ++ diag_int_dec(s.func_count)
+  }
+}
+
+/// Encodes a [ProofFile] into its canonical JSON representation.
+///
+/// ## Params
+/// - [pf]: Proof file envelope.
+///
+/// ## Returns
+/// RFC-8259 JSON string.
+encode_proof_file_json(pf: ProofFile) -> Utf8String {
+  w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", pf.schema);
+  w1 = jw_field_str(jw_field_str(w0, "source_blake3", pf.source_blake3), "zir_blake3", pf.zir_blake3);
+  jw_finish(jw_end_obj(jw_field_str(w1, "bundle", pf.bundle)))
+}
+
+/// Decodes a [ProofFile] from JSON text, failing closed on missing or invalid fields.
+///
+/// ## Params
+/// - [raw]: JSON text read from `zed.proof`.
+///
+/// ## Returns
+/// `#ok(ProofFile)` or `#err(reason)`.
+decode_proof_file_json(raw: Utf8String) -> #ok(ProofFile) | #err(Utf8String) {
+  match parse_json(raw) {
+    #err(_) -> #err("invalid proof artifact"),
+    #ok(doc) -> if !json_is_obj(doc, doc.root) { #err("invalid proof artifact") } else {
+      schema = match json_get(doc, doc.root, "schema") { #none -> #none, id -> json_as_str(doc, id) };
+      src_h = match json_get(doc, doc.root, "source_blake3") { #none -> #none, id -> json_as_str(doc, id) };
+      zir_h = match json_get(doc, doc.root, "zir_blake3") { #none -> #none, id -> json_as_str(doc, id) };
+      bun = match json_get(doc, doc.root, "bundle") { #none -> #none, id -> json_as_str(doc, id) };
+      match schema {
+        #none -> #err("invalid proof artifact"),
+        sc -> match src_h {
+          #none -> #err("invalid proof artifact"),
+          sh -> match zir_h {
+            #none -> #err("invalid proof artifact"),
+            zh -> match bun {
+              #none -> #err("invalid proof artifact"),
+              b -> #ok(ProofFile(schema: sc, source_blake3: sh, zir_blake3: zh, bundle: b)),
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Pure update helper: issues and self-replays a [ProofFile], returning `(json_file_bytes, cli_output)`.
+///
+/// Mirrors `update_proof_artifact`.
+///
+/// ## Params
+/// - [file]: Entry file label.
+/// - [proof_path]: Output `zed.proof` path label.
+/// - [module]: Residual ZIR module.
+/// - [trace_cert]: Module trace-order certificate.
+/// - [it]: Symbol interner.
+/// - [subjects]: Collected verification subjects.
+/// - [source_blake3]: Source digest hex.
+/// - [json]: Emit JSON output when `true`.
+///
+/// ## Returns
+/// `#ok((proof_file_json, cli_output))` or `#err(reason)`.
+update_proof_artifact_pure(
+  file: Utf8String,
+  proof_path: Utf8String,
+  module: ZirModule,
+  trace_cert: TraceOrderCert,
+  it: StringInterner,
+  subjects: Subjects,
+  source_blake3: Utf8String,
+  json: bool,
+) -> #ok((Utf8String, Utf8String)) | #err(Utf8String) {
+  match summarize_zir_proof(module, trace_cert, it, source_blake3) {
+    #err(e) -> #err(e),
+    #ok(sum) -> match subjects_issue(subjects, trace_cert) {
+      #err(e) -> #err(e),
+      #ok(bundle) -> match subjects_replay(subjects, module, it, bundle) {
+        #err(e) -> #err(e),
+        #ok -> {
+          pf = ProofFile(
+            schema: proof_schema(),
+            source_blake3: sum.source_blake3,
+            zir_blake3: sum.zir_blake3,
+            bundle: replay_encode_text(bundle),
+          );
+          file_json = encode_proof_file_json(pf);
+          out = if json { render_proof_json(file, sum, "update") } else {
+            short_z = str_slice_bytes_safe(sum.zir_blake3, 0, 16);
+            ver = if sum.trace_order_verified then "true" else "false";
+            "updated "
+              ++ proof_path
+              ++ " (zir="
+              ++ short_z
+              ++ ", trace_order="
+              ++ ver
+              ++ ", sites="
+              ++ diag_int_dec(sum.trace_sites)
+              ++ ")"
+          };
+          #ok((file_json, out))
+        },
+      },
+    },
+  }
+}
+
+/// Pure cold-cache replay helper verifying [recorded_json] against live `(module, trace_cert, subjects)`.
+///
+/// Mirrors `verify_proof_artifact`.
+///
+/// ## Params
+/// - [file]: Source file label.
+/// - [recorded_json]: Contents of `zed.proof`.
+/// - [module]: Residual ZIR module.
+/// - [trace_cert]: Module trace-order certificate.
+/// - [it]: Symbol interner.
+/// - [subjects]: Collected verification subjects.
+/// - [source_blake3]: Live source digest hex.
+/// - [json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// `#ok(cli_output)` or `#err(reason)`.
+verify_proof_artifact_pure(
+  file: Utf8String,
+  recorded_json: Utf8String,
+  module: ZirModule,
+  trace_cert: TraceOrderCert,
+  it: StringInterner,
+  subjects: Subjects,
+  source_blake3: Utf8String,
+  json: bool,
+) -> #ok(Utf8String) | #err(Utf8String) {
+  match summarize_zir_proof(module, trace_cert, it, source_blake3) {
+    #err(e) -> #err(e),
+    #ok(sum) -> match decode_proof_file_json(recorded_json) {
+      #err(e) -> #err(e),
+      #ok(art) -> if art.schema != proof_schema() {
+        #err("unsupported proof schema")
+      } else if art.source_blake3 != sum.source_blake3 {
+        #err("proof source digest mismatch")
+      } else if art.zir_blake3 != sum.zir_blake3 { #err("proof ZIR digest mismatch") } else {
+        match replay_decode_text(art.bundle) {
+          #err(_) -> #err("invalid proof bundle"),
+          #ok(bundle) -> match subjects_replay(subjects, module, it, bundle) {
+            #err(e) -> #err(e),
+            #ok -> if json { #ok(render_proof_json(file, sum, "check")) } else {
+              short_z = str_slice_bytes_safe(sum.zir_blake3, 0, 16);
+              #ok(
+                "proof check OK: "
+                  ++ file
+                  ++ " (zir="
+                  ++ short_z
+                  ++ ", trace_sites="
+                  ++ diag_int_dec(sum.trace_sites)
+                  ++ ")",
+              )
+            },
+          },
+        }
+      },
+    },
+  }
+}

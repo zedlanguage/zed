@@ -1,0 +1,428 @@
+//! Strictly $O(V + E)$ horizontal multi-consumer Weld loop fusion over shared producers.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/emit_horizontal.rs 1-to-1 on top of `opt.fuse.emit_horizontal_summary`
+//! and `opt.fuse.emit_horizontal_group`. Collapses `k >= 2` independent pure counted loops that read the same
+//! source collection in the same region (for example `(sum(xs), max(xs), count(xs))`) into one single-pass
+//! guarded `Theta` that carries all accumulators in lockstep.
+//!
+//! ## Invariants
+//! - Candidate loops are grouped by `(region, src)` in ascending key order and, inside a group, by ascending
+//!   `pos_in_region` with ties kept in loop order.
+//! - A candidate joins the open cluster only when no impure node lies between it and the cluster head and its
+//!   position precedes every use of an earlier cluster output.
+//! - Each sweep emits only clusters whose resolved builder equals the target `BuilderKind`, so every emitted
+//!   `FusionCert.builder` is exact.
+
+import opt.fold_plan.{FoldPlan};
+
+import opt.fuse.analyze_types.{ModuleFuseView, loop_role_fold_plans, loop_role_preserves_unique_reuse};
+
+import opt.fuse.emit_common.{close_guarded_theta, open_guarded_theta};
+
+import opt.fuse.emit_horizontal_group.{
+  group_loops,
+  loop_at,
+  partition_independent_clusters,
+  pick_horizontal_builder,
+};
+
+import opt.fuse.emit_horizontal_summary.{horiz_summary_build};
+
+import opt.fuse.emit_source.{emit_source_elem, emit_source_setup};
+
+import opt.fuse.types.{FuseConfig, PendingFusion};
+
+import opt.laws.clone.{inline_region_filtered, node_span};
+
+import opt.laws.index.{ModuleIndex};
+
+import opt.laws.index_batch.{RewriteBatch, batch_has_budget, batch_mark_dead, batch_substitute};
+
+import verify.cert.{BuilderKind};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+/// Output returned by [run_horizontal_fusion_sweep].
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch` (including decremented budget and `budget_hit`).
+/// - [pending]: All `PendingFusion` records emitted during this sweep.
+struct HorizontalSweepOut { module: ZirModule, batch: RewriteBatch, pending: [PendingFusion] }
+
+/// Concatenated accumulator slots of one cluster (the Rust `ClusterSlots` tuple).
+///
+/// ## Fields
+/// - [init_accs]: Initial accumulator `ValueId`s of every member loop, in cluster order.
+/// - [acc_facts]: Matching accumulator `EdgeFact`s after the unique-reuse adjustment.
+/// - [slot_lo]: Per-member inclusive start of its slot range.
+/// - [slot_hi]: Per-member exclusive end of its slot range.
+/// - [fold_plans]: Concatenated `FoldPlan`s of every member role.
+/// - [preserves_unique]: `true` iff every member role preserves unique reuse.
+struct ClusterSlots {
+  init_accs: [int],
+  acc_facts: [EdgeFact],
+  slot_lo: [int],
+  slot_hi: [int],
+  fold_plans: [FoldPlan],
+  preserves_unique: bool,
+}
+
+/// Result of [emit_horizontal_cluster].
+///
+/// ## Fields
+/// - [ok]: `false` when the shared source could not be set up (Rust `None`).
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [pending]: Emitted `PendingFusion` (meaningful only when [ok]).
+struct HorizEmitOut { ok: bool, module: ZirModule, batch: RewriteBatch, pending: PendingFusion }
+
+/// Concatenates the accumulator slots of every member loop of [cluster] (`collect_cluster_slots`).
+///
+/// Slot 0 of a member drops from `Unique` to `Shared` when its role neither preserves unique reuse nor is a
+/// `Merger`.
+///
+/// ## Params
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [cluster]: Member loop indices.
+///
+/// ## Returns
+/// The [ClusterSlots] of [cluster].
+local collect_cluster_slots(view: ModuleFuseView, cluster: [int]) -> ClusterSlots {
+  no_plans: [FoldPlan] = [];
+  no_ints: [int] = [];
+  no_facts: [EdgeFact] = [];
+  loop ci {
+    initial .acc = ClusterSlots(
+      init_accs: no_ints,
+      acc_facts: no_facts,
+      slot_lo: no_ints,
+      slot_hi: no_ints,
+      fold_plans: no_plans,
+      preserves_unique: true,
+    );
+    while ci < cluster.len;
+    cl = loop_at(view, get_int(cluster, ci, -1));
+    start = acc.init_accs.len;
+    inits = acc.init_accs ++ cl.acc_inits;
+    u_pres = loop_role_preserves_unique_reuse(cl.role);
+    is_merger = match cl.role { #roleMerger(_) -> true, _ -> false };
+    facts = loop k {
+      initial .fs = acc.acc_facts;
+      while k < cl.acc_facts.len;
+      f = cl.acc_facts[k] else #outOfBounds -> edge_fact_unknown();
+      downgrade = k == 0 && !u_pres && !is_merger && f.alias is #unique;
+      fs' = fs.push(if downgrade then f with { alias = #shared } else f);
+    }.fs;
+    acc' = ClusterSlots(
+      init_accs: inits,
+      acc_facts: facts,
+      slot_lo: acc.slot_lo.push(start),
+      slot_hi: acc.slot_hi.push(inits.len),
+      fold_plans: acc.fold_plans ++ loop_role_fold_plans(cl.role),
+      preserves_unique: acc.preserves_unique && u_pres,
+    );
+  }.acc
+}
+
+/// Substitutes member outputs with fused outputs and tombstones every member loop.
+///
+/// The first member is the recorded producer and the rest are consumers (`finalize_horizontal_dead`).
+///
+/// ## Params
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [cluster]: Member loop indices.
+/// - [slots]: Cluster [ClusterSlots].
+/// - [fused_outs]: Outer `Gamma` outputs of the fused `Theta`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Record with the updated `.batch`, `.producers`, and `.consumers` `NodeId`s.
+local finalize_horizontal_dead(
+  view: ModuleFuseView,
+  cluster: [int],
+  slots: ClusterSlots,
+  fused_outs: [int],
+  batch: RewriteBatch,
+) -> { batch: RewriteBatch, producers: [int], consumers: [int] } {
+  res = loop pos_in_c {
+    initial .b = batch;
+    initial .prods: [int] = [];
+    initial .cons: [int] = [];
+    while pos_in_c < cluster.len;
+    cl = loop_at(view, get_int(cluster, pos_in_c, -1));
+    outs = slice_ints(fused_outs, get_int(slots.slot_lo, pos_in_c, 0), get_int(slots.slot_hi, pos_in_c, 0));
+    // `zip` stops at the shorter of `out_vals` and the slot range.
+    b1 = loop k {
+      initial .bb = b;
+      while k < cl.out_vals.len && k < outs.len;
+      bb' = batch_substitute(bb, get_int(cl.out_vals, k, -1), get_int(outs, k, -1));
+    }.bb;
+    b' = batch_mark_dead(b1, cl.outer_node);
+    if pos_in_c == 0 {
+      prods' = prods.push(cl.outer_node);
+    } else {
+      cons' = cons.push(cl.outer_node);
+    };
+  };
+  .batch = res.b;
+  .producers = res.prods;
+  .consumers = res.cons;
+}
+
+/// Inlines every member loop body into the fused `Theta` body, in cluster order.
+///
+/// Each member receives `[idx_param] ++ acc_params[lo..hi]` and maps its own element value to the shared
+/// current element.
+///
+/// ## Params
+/// - [m]: Current `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [cluster]: Member loop indices.
+/// - [slots]: Cluster [ClusterSlots].
+/// - [body]: Fused `Theta` body `RegionId`.
+/// - [idx_param]: Fused loop index parameter.
+/// - [acc_params]: Fused accumulator parameters.
+/// - [cur_elem]: Shared current element `ValueId`.
+///
+/// ## Returns
+/// Record with the updated `.module`, `.batch`, and the `.next_accs` values.
+local inline_cluster_bodies(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  view: ModuleFuseView,
+  cluster: [int],
+  slots: ClusterSlots,
+  body: int,
+  idx_param: int,
+  acc_params: [int],
+  cur_elem: int,
+) -> { module: ZirModule, batch: RewriteBatch, next_accs: [int] } {
+  res = loop ci {
+    initial .cm = m;
+    initial .cb = batch;
+    initial .next: [int] = [];
+    while ci < cluster.len;
+    cl = loop_at(view, get_int(cluster, ci, -1));
+    lo = get_int(slots.slot_lo, ci, 0);
+    hi = get_int(slots.slot_hi, ci, 0);
+    args = [idx_param] ++ slice_ints(acc_params, lo, hi);
+    (m1, b1, res_vals) = inline_region_filtered(
+      cm,
+      cb,
+      idx,
+      cl.theta_body,
+      body,
+      -1,
+      args,
+      [cl.elem_val],
+      [cur_elem],
+      cl.skip_nodes,
+      cl.acc_nexts,
+    );
+    cm' = m1;
+    cb' = b1;
+    next' = next ++ res_vals;
+  };
+  .module = res.cm;
+  .batch = res.cb;
+  .next_accs = res.next;
+}
+
+/// Emits one fused single-pass guarded `Theta` for [cluster] (`emit_horizontal_cluster`).
+///
+/// ## Params
+/// - [m]: Current `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [rid]: Shared `RegionId`.
+/// - [src]: Shared source `ValueId`.
+/// - [builder]: Resolved cluster `BuilderKind`.
+/// - [cluster]: Member loop indices.
+///
+/// ## Returns
+/// [HorizEmitOut]; `ok = false` mirrors the Rust `None` (empty cluster or unsupported source).
+local emit_horizontal_cluster(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  view: ModuleFuseView,
+  rid: int,
+  src: int,
+  builder: BuilderKind,
+  cluster: [int],
+) -> HorizEmitOut {
+  no_ints: [int] = [];
+  no_plans: [FoldPlan] = [];
+  miss_pf = PendingFusion(
+    builder:,
+    direction: #horizontal,
+    producers: no_ints,
+    consumers: no_ints,
+    pre_compact_theta: -1,
+    deforested_intermediates: no_ints,
+    has_layout_bijection: false,
+    is_affine_layout: true,
+    linear_stride_eligible: true,
+    preserves_unique_reuse: false,
+    fold_plans: no_plans,
+  );
+  if cluster.len == 0 { HorizEmitOut(ok: false, module: m, batch:, pending: miss_pf) } else {
+    // The last member is the insertion anchor, so every member input is already defined there.
+    anchor = loop_at(view, get_int(cluster, cluster.len - 1, -1)).outer_node;
+    span = node_span(m, anchor);
+    setup = emit_source_setup(m, batch, rid, anchor, src, span);
+    if !setup.ok {
+      HorizEmitOut(ok: false, module: setup.module, batch: setup.batch, pending: miss_pf)
+    } else {
+      slots = collect_cluster_slots(view, cluster);
+      hdr = open_guarded_theta(
+        setup.module,
+        setup.batch,
+        rid,
+        anchor,
+        setup.iter,
+        slots.init_accs,
+        slots.acc_facts,
+        span,
+      );
+      el = emit_source_elem(hdr.module, hdr.batch, hdr.theta_body, setup.iter, hdr.idx_param, span);
+      body = inline_cluster_bodies(
+        el.module,
+        el.batch,
+        idx,
+        view,
+        cluster,
+        slots,
+        hdr.theta_body,
+        hdr.idx_param,
+        hdr.acc_params,
+        el.elem_val,
+      );
+      closed = close_guarded_theta(body.module, body.batch, hdr, body.next_accs, span);
+      fin = finalize_horizontal_dead(view, cluster, slots, closed.gamma_outs, closed.batch);
+      pf = miss_pf with {
+        producers = fin.producers,
+        consumers = fin.consumers,
+        pre_compact_theta = closed.theta_nid,
+        preserves_unique_reuse = slots.preserves_unique,
+        fold_plans = slots.fold_plans,
+      };
+      HorizEmitOut(ok: true, module: closed.module, batch: fin.batch, pending: pf)
+    }
+  }
+}
+
+/// Emits every [target_builder] cluster of one `(region, src)` group until the budget runs out.
+///
+/// ## Params
+/// - [m]: Current `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [rid]: Shared `RegionId`.
+/// - [src]: Shared source `ValueId`.
+/// - [target_builder]: Builder kind targeted in this sweep.
+/// - [clusters]: Independent clusters of the group.
+///
+/// ## Returns
+/// [HorizontalSweepOut] holding only this group's emitted `PendingFusion`s.
+local sweep_group_clusters(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  view: ModuleFuseView,
+  rid: int,
+  src: int,
+  target_builder: BuilderKind,
+  clusters: [[int]],
+) -> HorizontalSweepOut {
+  no_ints: [int] = [];
+  res = loop ci {
+    initial .cm = m;
+    initial .cb = batch;
+    initial .out: [PendingFusion] = [];
+    initial stop = false;
+    while ci < clusters.len && !stop;
+    cluster = clusters[ci] else #outOfBounds -> no_ints;
+    if pick_horizontal_builder(view, cluster) == target_builder {
+      if !batch_has_budget(cb) {
+        // Rust `break`: stop this group only; later groups re-check the budget.
+        cb' = cb with { budget_hit = true };
+        stop' = true;
+      } else {
+        e = emit_horizontal_cluster(cm, cb, idx, view, rid, src, target_builder, cluster);
+        cm' = e.module;
+        if e.ok {
+          // `saturating_sub(1)` on the remaining budget.
+          cb' = e.batch with { remaining_budget = max(0, e.batch.remaining_budget - 1) };
+          out' = out.push(e.pending);
+        } else {
+          cb' = e.batch;
+        };
+      };
+    };
+  };
+  HorizontalSweepOut(module: res.cm, batch: res.cb, pending: res.out)
+}
+
+/// Runs one $O(V + E)$ horizontal fusion sweep emitting only [target_builder] clusters.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [view]: Analysis `ModuleFuseView`.
+/// - [target_builder]: Target `BuilderKind` for this sweep.
+/// - [config]: Active `FuseConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// [HorizontalSweepOut] with updated module/batch and emitted `PendingFusion`s.
+run_horizontal_fusion_sweep(
+  m: ZirModule,
+  idx: ModuleIndex,
+  view: ModuleFuseView,
+  target_builder: BuilderKind,
+  config: FuseConfig,
+  batch: RewriteBatch,
+) -> HorizontalSweepOut {
+  groups = group_loops(m, view, config, batch);
+  no_ints: [int] = [];
+  any_pair = loop gi {
+    initial .found = false;
+    while gi < groups.len && !found;
+    found' = (groups[gi] else #outOfBounds -> no_ints).len >= 2;
+  }.found;
+  no_pending: [PendingFusion] = [];
+  if !any_pair {
+    // Rust returns before building the summary when no group can fuse.
+    HorizontalSweepOut(module: m, batch:, pending: no_pending)
+  } else {
+    res = loop gi {
+      initial .cm = m;
+      initial .cb = batch;
+      initial .summary = horiz_summary_build(m);
+      initial .out = no_pending;
+      while gi < groups.len;
+      g = groups[gi] else #outOfBounds -> no_ints;
+      if g.len >= 2 {
+        head = loop_at(view, get_int(g, 0, -1));
+        part = partition_independent_clusters(summary, cm, head.region, view, g);
+        sw = sweep_group_clusters(cm, cb, idx, view, head.region, head.src, target_builder, part.clusters);
+        cm' = sw.module;
+        cb' = sw.batch;
+        summary' = part.summary;
+        out' = out ++ sw.pending;
+      };
+    };
+    HorizontalSweepOut(module: res.cm, batch: res.cb, pending: res.out)
+  }
+}

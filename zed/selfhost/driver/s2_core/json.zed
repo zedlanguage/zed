@@ -1,0 +1,162 @@
+//! Pure-Zed deterministic RFC 8259 JSON object/array writer shared by Shard 2 report renderers.
+//!
+//! Pure compiler module (`PortCaps = []`) built atop `diag.text_util.{diag_int_dec, json_quote_str}`.
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+
+/// Immutable JSON builder state tracking accumulated output and comma separation.
+///
+/// ## Fields
+/// - [buf]: Rendered JSON prefix.
+/// - [need_comma]: `true` when the next element/field requires a leading `,`.
+struct JsonWriter { buf: Utf8String, need_comma: bool }
+
+/// Creates an empty [JsonWriter].
+///
+/// ## Returns
+/// Empty [JsonWriter].
+json_writer_new() -> JsonWriter = JsonWriter(buf: "", need_comma: false);
+
+/// Inserts a leading comma when [w] expects one.
+///
+/// ## Params
+/// - [w]: Current writer.
+///
+/// ## Returns
+/// Writer with comma emitted if needed.
+local json_sep(w: JsonWriter) -> JsonWriter = if w.need_comma {
+  JsonWriter(buf: w.buf ++ ",", need_comma: false)
+} else { w };
+
+/// Opens a JSON object `{`.
+///
+/// ## Params
+/// - [w]: Current writer.
+///
+/// ## Returns
+/// Updated writer.
+json_begin_obj(w: JsonWriter) -> JsonWriter {
+  w1 = json_sep(w);
+  JsonWriter(buf: w1.buf ++ "{", need_comma: false)
+}
+
+/// Closes a JSON object `}`.
+///
+/// ## Params
+/// - [w]: Current writer.
+///
+/// ## Returns
+/// Updated writer.
+json_end_obj(w: JsonWriter) -> JsonWriter = JsonWriter(buf: w.buf ++ "}", need_comma: true);
+
+/// Opens a JSON array `[`.
+///
+/// ## Params
+/// - [w]: Current writer.
+///
+/// ## Returns
+/// Updated writer.
+json_begin_arr(w: JsonWriter) -> JsonWriter {
+  w1 = json_sep(w);
+  JsonWriter(buf: w1.buf ++ "[", need_comma: false)
+}
+
+/// Closes a JSON array `]`.
+///
+/// ## Params
+/// - [w]: Current writer.
+///
+/// ## Returns
+/// Updated writer.
+json_end_arr(w: JsonWriter) -> JsonWriter = JsonWriter(buf: w.buf ++ "]", need_comma: true);
+
+/// Appends a quoted JSON string value to an array.
+///
+/// ## Params
+/// - [w]: Current writer.
+/// - [val]: Raw UTF-8 string.
+///
+/// ## Returns
+/// Updated writer.
+json_str_val(w: JsonWriter, val: Utf8String) -> JsonWriter {
+  w1 = json_sep(w);
+  JsonWriter(buf: w1.buf ++ json_quote_str(val), need_comma: true)
+}
+
+/// Appends a `"key": "val"` field to the active JSON object.
+///
+/// ## Params
+/// - [w]: Current writer.
+/// - [key]: Field name.
+/// - [val]: String value.
+///
+/// ## Returns
+/// Updated writer.
+json_field_str(w: JsonWriter, key: Utf8String, val: Utf8String) -> JsonWriter {
+  w1 = json_sep(w);
+  JsonWriter(buf: w1.buf ++ json_quote_str(key) ++ ":" ++ json_quote_str(val), need_comma: true)
+}
+
+/// Appends a `"key": <val|null>` optional string field to the active JSON object.
+///
+/// ## Params
+/// - [w]: Current writer.
+/// - [key]: Field name.
+/// - [val]: Optional string value.
+///
+/// ## Returns
+/// Updated writer.
+json_field_opt_str(w: JsonWriter, key: Utf8String, val: Utf8String | #none) -> JsonWriter {
+  w1 = json_sep(w);
+  rendered = match val { #none -> "null", s -> json_quote_str(s) };
+  JsonWriter(buf: w1.buf ++ json_quote_str(key) ++ ":" ++ rendered, need_comma: true)
+}
+
+/// Appends a `"key": <int>` field to the active JSON object.
+///
+/// ## Params
+/// - [w]: Current writer.
+/// - [key]: Field name.
+/// - [val]: Integer value.
+///
+/// ## Returns
+/// Updated writer.
+json_field_int(w: JsonWriter, key: Utf8String, val: int) -> JsonWriter {
+  w1 = json_sep(w);
+  JsonWriter(buf: w1.buf ++ json_quote_str(key) ++ ":" ++ diag_int_dec(val), need_comma: true)
+}
+
+/// Opens a named array field `"key":[`.
+///
+/// ## Params
+/// - [w]: Current writer.
+/// - [key]: Field name.
+///
+/// ## Returns
+/// Updated writer.
+json_begin_field_arr(w: JsonWriter, key: Utf8String) -> JsonWriter {
+  w1 = json_sep(w);
+  JsonWriter(buf: w1.buf ++ json_quote_str(key) ++ ":[", need_comma: false)
+}
+
+/// Opens a named object field `"key":{`.
+///
+/// ## Params
+/// - [w]: Current writer.
+/// - [key]: Field name.
+///
+/// ## Returns
+/// Updated writer.
+json_begin_field_obj(w: JsonWriter, key: Utf8String) -> JsonWriter {
+  w1 = json_sep(w);
+  JsonWriter(buf: w1.buf ++ json_quote_str(key) ++ ":{", need_comma: false)
+}
+
+/// Finalizes and returns the rendered JSON text.
+///
+/// ## Params
+/// - [w]: Completed writer.
+///
+/// ## Returns
+/// Canonical RFC 8259 JSON string.
+json_finish(w: JsonWriter) -> Utf8String = w.buf;

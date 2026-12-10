@@ -1,0 +1,417 @@
+//! Total parent-lookup helper verification in `O(V + E)` time for `opt.converge`.
+//!
+//! Mirrors: crates/zed-opt/src/converge/analyze_parent.rs in pure `SyntaxMode::DotAssign` Zed directly over
+//! live `zir.*`, verifying that a pure non-recursive step helper `up(par, cur)` returns either `cur` itself
+//! or a guarded `par[cur]` lookup whose fallback returns `cur`.
+//!
+//! ## Invariants
+//! - Every path from the function result must yield `cur` or a lookup guarded by the matching failure atom,
+//!   with at least one guarded lookup; the path walk fails closed on its 129th visit.
+
+import opt.converge.analyze_parent_env.{ChildEnvFrame, else_handle_guard_mask, resolve_env_chain};
+
+import opt.converge.analyze_util.{
+  def_of,
+  find_pos,
+  guard_not_found,
+  guard_oob,
+  is_pure_total_prim,
+  node_ins,
+  node_kind_opt,
+  region_nodes,
+  single_result,
+};
+
+import opt.laws.op_mask.{default_else_arm, edge_fact_of, else_arms_arr, region_slice_arr};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_func_def, default_region};
+
+import zir.ir.{FuncDef, Region, ZirModule};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, OptRegionId};
+
+/// Verifies every node inside [root] is pure and total under active `#elseHandle` guards.
+local parent_helper_body_is_pure_total(
+  module: ZirModule,
+  root: int,
+  oob_sym: int,
+  not_found_sym: int,
+) -> bool = loop {
+  initial stk_r: [int] = [root];
+  initial stk_m: [int] = [0];
+  initial .ok = true;
+  while stk_r.len > 0 && ok;
+  top = stk_r.len - 1;
+  rid = get_int(stk_r, top, -1);
+  gmask = get_int(stk_m, top, 0);
+  sr0 = stk_r.slice(0, top);
+  sm0 = stk_m.slice(0, top);
+  ns = region_nodes(module, rid);
+  step = loop i {
+    initial .sr = sr0;
+    initial .sm = sm0;
+    initial .rok = true;
+    while i < ns.len && rok;
+    (next_sr, next_sm, next_rok) = match node_kind_opt(module, get_int(ns, i, -1)) {
+      #none -> (sr, sm, rok),
+      #some(#returnNode) -> (sr, sm, rok),
+      #some(#loadParam(_)) -> (sr, sm, rok),
+      #some(#constVal(cid)) -> {
+        cv: ConstVal = module.consts[cid] else #outOfBounds -> #unit;
+        allowed = match cv { #int(_) -> true, #bool(_) -> true, #unit -> true, _ -> false };
+        (sr, sm, allowed)
+      },
+      #some(#prim(op)) -> (sr, sm, is_pure_total_prim(op, gmask)),
+      #some(#gamma(branches)) -> {
+        brs = region_slice_arr(module, branches);
+        pushed = loop j {
+          initial .pr = sr;
+          initial .pm = sm;
+          while j < brs.len;
+          pr' = pr.push(get_int(brs, j, -1));
+          pm' = pm.push(gmask);
+        };
+        (pushed.pr, pushed.pm, rok)
+      },
+      #some(#elseHandle(body, arms_span, default_arm)) -> {
+        added = else_handle_guard_mask(module, arms_span, default_arm, oob_sym, not_found_sym);
+        sr1 = sr.push(body);
+        sm1 = sm.push(bitOr(gmask, added));
+        arms = else_arms_arr(module, arms_span);
+        pushed = loop j {
+          initial .pr = sr1;
+          initial .pm = sm1;
+          while j < arms.len;
+          arm: ElseArm = arms[j] else #outOfBounds -> default_else_arm();
+          pr' = pr.push(arm.handler);
+          pm' = pm.push(gmask);
+        };
+        match default_arm {
+          #some(dr) -> (pushed.pr.push(dr), pushed.pm.push(gmask), rok),
+          #none -> (pushed.pr, pushed.pm, rok),
+        }
+      },
+      _ -> (sr, sm, false),
+    };
+    sr' = next_sr;
+    sm' = next_sm;
+    rok' = next_rok;
+  };
+  stk_r' = step.sr;
+  stk_m' = step.sm;
+  ok' = step.rok;
+}.ok;
+
+/// Work item for iterative lookup-pair extraction and verification.
+///
+/// ## Fields
+/// - [vid]: Current result `ValueId`.
+/// - [gmask]: Active guard bitmask.
+/// - [env]: Enclosing `ChildEnvFrame` chain.
+struct LookupWorkItem { vid: int, gmask: int, env: [ChildEnvFrame] }
+
+/// Finds the first `(par_vid, node_vid)` pair accessed by `#arrayGet`/`#mapGet` from [root_vid].
+local extract_first_lookup_pair(module: ZirModule, def_node: [int], root_vid: int) -> (bool, int, int) {
+  res = loop {
+    initial work: [LookupWorkItem] = [LookupWorkItem(vid: root_vid, gmask: 0, env: [])];
+    initial visited = 0;
+    initial .found = false;
+    initial .par_v = -1;
+    initial .node_v = -1;
+    while work.len > 0 && !found && visited < 128;
+    top = work.len - 1;
+    item: LookupWorkItem = work[top] else #outOfBounds -> LookupWorkItem(vid: -1, gmask: 0, env: []);
+    w0 = work.slice(0, top);
+    visited' = visited + 1;
+    v = resolve_env_chain(module, def_node, item.vid, item.env);
+    nid = def_of(def_node, v);
+    if nid < 0 {
+      work' = w0;
+    } else {
+      ins = node_ins(module, nid);
+      match node_kind_opt(module, nid) {
+        #some(#prim(#arrayGet)) -> if ins.len == 2 {
+          found' = true;
+          par_v' = resolve_env_chain(module, def_node, get_int(ins, 0, -1), item.env);
+          node_v' = resolve_env_chain(module, def_node, get_int(ins, 1, -1), item.env);
+          work' = w0;
+        } else {
+          work' = w0;
+        },
+        #some(#prim(#mapGet)) -> if ins.len == 2 {
+          found' = true;
+          par_v' = resolve_env_chain(module, def_node, get_int(ins, 0, -1), item.env);
+          node_v' = resolve_env_chain(module, def_node, get_int(ins, 1, -1), item.env);
+          work' = w0;
+        } else {
+          work' = w0;
+        },
+        #some(#elseHandle(body, _, _)) -> {
+          r0 = single_result(module, body);
+          if r0 >= 0 {
+            env2 = item.env.push(ChildEnvFrame(rid: body, fwd: ins, skip_first: false));
+            work' = w0.push(LookupWorkItem(vid: r0, gmask: 0, env: env2));
+          } else {
+            work' = w0;
+          };
+        },
+        #some(#gamma(branches)) -> if ins.len >= 1 {
+          fwd = ins.slice(1, ins.len);
+          brs = region_slice_arr(module, branches);
+          work' = loop j {
+            initial .w = w0;
+            while j < brs.len;
+            br = get_int(brs, j, -1);
+            r0 = single_result(module, br);
+            if r0 >= 0 {
+              env2 = item.env.push(ChildEnvFrame(rid: br, fwd:, skip_first: false));
+              w' = w.push(LookupWorkItem(vid: r0, gmask: 0, env: env2));
+            };
+          }.w;
+        } else {
+          work' = w0;
+        },
+        _ -> {
+          work' = w0;
+        },
+      };
+    };
+  };
+  (res.found, res.par_v, res.node_v)
+}
+
+/// Fixed inputs of the parent-lookup path walk.
+///
+/// ## Fields
+/// - [par_vid]: Parent container parameter `ValueId`.
+/// - [node_vid]: Node index parameter `ValueId`.
+/// - [oob_sym]: Raw `SymId` for `"outOfBounds"`.
+/// - [not_found_sym]: Raw `SymId` for `"notFound"`.
+/// - [par_is_array]: `true` when [par_vid] has `#array(_)` type.
+/// - [par_is_map]: `true` when [par_vid] has `#map(_, _)` type.
+/// - [node_is_int]: `true` when [node_vid] has `#int` type.
+struct LookupCtx {
+  par_vid: int,
+  node_vid: int,
+  oob_sym: int,
+  not_found_sym: int,
+  par_is_array: bool,
+  par_is_map: bool,
+  node_is_int: bool,
+}
+
+/// Returns `true` iff node [k] is `par[node]` guarded by the matching failure atom.
+local is_guarded_lookup(
+  module: ZirModule,
+  def_node: [int],
+  ctx: LookupCtx,
+  item: LookupWorkItem,
+  k: NodeKind,
+  ins: [int],
+) -> bool {
+  op_ok = match k {
+    #prim(#arrayGet) -> bitAnd(item.gmask, guard_oob()) != 0 && ctx.par_is_array,
+    #prim(#mapGet) -> bitAnd(item.gmask, guard_not_found()) != 0 && ctx.par_is_map,
+    _ -> false,
+  };
+  op_ok
+    && ctx.node_is_int
+    && ins.len == 2
+    && resolve_env_chain(module, def_node, get_int(ins, 0, -1), item.env) == ctx.par_vid
+    && resolve_env_chain(module, def_node, get_int(ins, 1, -1), item.env) == ctx.node_vid
+}
+
+/// Pushes the body, handler, and default paths of an `#elseHandle`.
+local push_else_paths(
+  module: ZirModule,
+  ctx: LookupCtx,
+  item: LookupWorkItem,
+  body: int,
+  arms_span: IdSpan,
+  default_arm: OptRegionId,
+  ins: [int],
+  work: [LookupWorkItem],
+) -> (bool, [LookupWorkItem]) {
+  added = else_handle_guard_mask(module, arms_span, default_arm, ctx.oob_sym, ctx.not_found_sym);
+  br_res = single_result(module, body);
+  if added == 0 || br_res < 0 { (false, work) } else {
+    body_env = item.env.push(ChildEnvFrame(rid: body, fwd: ins, skip_first: false));
+    w1 = work.push(LookupWorkItem(vid: br_res, gmask: bitOr(item.gmask, added), env: body_env));
+    arms = else_arms_arr(module, arms_span);
+    pushed = loop j {
+      initial .w = w1;
+      initial .aok = true;
+      while j < arms.len && aok;
+      arm: ElseArm = arms[j] else #outOfBounds -> default_else_arm();
+      hr = single_result(module, arm.handler);
+      if hr < 0 {
+        aok' = false;
+      } else {
+        h_env = item.env.push(ChildEnvFrame(rid: arm.handler, fwd: ins, skip_first: true));
+        w' = w.push(LookupWorkItem(vid: hr, gmask: item.gmask, env: h_env));
+      };
+    };
+    if !pushed.aok { (false, work) } else {
+      match default_arm {
+        #none -> (true, pushed.w),
+        #some(dr_rid) -> {
+          dr = single_result(module, dr_rid);
+          if dr < 0 { (false, work) } else {
+            d_env = item.env.push(ChildEnvFrame(rid: dr_rid, fwd: ins, skip_first: true));
+            (true, pushed.w.push(LookupWorkItem(vid: dr, gmask: item.gmask, env: d_env)))
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Pushes every branch result of a `#gamma`.
+local push_gamma_paths(
+  module: ZirModule,
+  item: LookupWorkItem,
+  branches: IdSpan,
+  ins: [int],
+  work: [LookupWorkItem],
+) -> (bool, [LookupWorkItem]) {
+  brs = region_slice_arr(module, branches);
+  fwd = ins.slice(1, ins.len);
+  pushed = loop j {
+    initial .w = work;
+    initial .gok = brs.len > 0 && ins.len > 0;
+    while j < brs.len && gok;
+    br = get_int(brs, j, -1);
+    r0 = single_result(module, br);
+    if r0 < 0 {
+      gok' = false;
+    } else {
+      w' = w.push(
+        LookupWorkItem(
+          vid: r0,
+          gmask: item.gmask,
+          env: item.env.push(ChildEnvFrame(rid: br, fwd:, skip_first: false)),
+        ),
+      );
+    };
+  };
+  (pushed.gok, pushed.w)
+}
+
+/// Checks every path from [root_vid] produces either [node_vid] or a guarded `par[node]` lookup.
+local is_parent_lookup_val(
+  module: ZirModule,
+  def_node: [int],
+  root_vid: int,
+  par_vid: int,
+  node_vid: int,
+  oob_sym: int,
+  not_found_sym: int,
+) -> bool {
+  par_is_array = par_vid >= 0
+    && par_vid < module.edge_facts.len
+    && match edge_fact_of(module, par_vid).ty { #array(_) -> true, _ -> false };
+  par_is_map = par_vid >= 0
+    && par_vid < module.edge_facts.len
+    && match edge_fact_of(module, par_vid).ty { #map(_, _) -> true, _ -> false };
+  node_is_int = node_vid >= 0
+    && node_vid < module.edge_facts.len
+    && edge_fact_of(module, node_vid).ty is #int;
+  ctx = LookupCtx(par_vid:, node_vid:, oob_sym:, not_found_sym:, par_is_array:, par_is_map:, node_is_int:);
+  res = loop {
+    initial work: [LookupWorkItem] = [LookupWorkItem(vid: root_vid, gmask: 0, env: [])];
+    initial visited = 0;
+    initial .ok = true;
+    initial .saw_lookup = false;
+    while work.len > 0 && ok;
+    top = work.len - 1;
+    item: LookupWorkItem = work[top] else #outOfBounds -> LookupWorkItem(vid: -1, gmask: 0, env: []);
+    w0 = work.slice(0, top);
+    visited' = visited + 1;
+    v = resolve_env_chain(module, def_node, item.vid, item.env);
+    if v == node_vid {
+      work' = w0;
+    } else if visited >= 128 {
+      ok' = false;
+    } else {
+      nid = def_of(def_node, v);
+      match node_kind_opt(module, nid) {
+        #none -> {
+          ok' = false;
+        },
+        #some(k) -> {
+          ins = node_ins(module, nid);
+          if is_guarded_lookup(module, def_node, ctx, item, k, ins) {
+            saw_lookup' = true;
+            work' = w0;
+          } else {
+            (step_ok, w2) = match k {
+              #elseHandle(body, arms_span, default_arm) -> push_else_paths(
+                module,
+                ctx,
+                item,
+                body,
+                arms_span,
+                default_arm,
+                ins,
+                w0,
+              ),
+              #gamma(branches) -> if ins.len >= 1 { push_gamma_paths(module, item, branches, ins, w0) } else {
+                (false, w0)
+              },
+              _ -> (false, w0),
+            };
+            if step_ok {
+              work' = w2;
+            } else {
+              ok' = false;
+            };
+          };
+        },
+      };
+    };
+  };
+  res.ok && res.saw_lookup
+}
+
+/// Verifies whether pure non-recursive function [fid] is a sound total parent-step helper.
+///
+/// Mirrors `verify_parent_lookup_func` in `crates/zed-opt/src/converge/analyze_parent.rs`.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [fid]: Candidate `FuncId`.
+/// - [oob_sym]: Raw `SymId` for `"outOfBounds"`.
+/// - [not_found_sym]: Raw `SymId` for `"notFound"`.
+///
+/// ## Returns
+/// Tuple `(ok, par_idx, node_idx)` (`ok == false` when not a valid parent lookup helper).
+verify_parent_lookup_func(module: ZirModule, def_node: [int], fid: int, oob_sym: int, not_found_sym: int) -> (
+  bool,
+  int,
+  int,
+) = if fid < 0 || fid >= module.funcs.len { (false, -1, -1) } else {
+  fdef: FuncDef = module.funcs[fid] else #outOfBounds -> default_func_def();
+  reg: Region = module.regions[fdef.body] else #outOfBounds -> default_region();
+  if reg.results.len != 1 || reg.params.len < 2 { (false, -1, -1) } else if !parent_helper_body_is_pure_total(
+    module,
+    fdef.body,
+    oob_sym,
+    not_found_sym,
+  ) { (false, -1, -1) } else {
+    ret_v = get_int(reg.results, 0, -1);
+    (found, par_vid, node_vid) = extract_first_lookup_pair(module, def_node, ret_v);
+    if !found { (false, -1, -1) } else {
+      par_idx = find_pos(reg.params, par_vid);
+      node_idx = find_pos(reg.params, node_vid);
+      if par_idx >= 0
+        && node_idx >= 0
+        && par_idx != node_idx
+        && is_parent_lookup_val(module, def_node, ret_v, par_vid, node_vid, oob_sym, not_found_sym) {
+        (true, par_idx, node_idx)
+      } else { (false, -1, -1) }
+    }
+  }
+};

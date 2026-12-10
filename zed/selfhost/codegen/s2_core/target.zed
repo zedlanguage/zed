@@ -1,0 +1,249 @@
+//! Exhaustive 12-variant `TargetKind`, `TargetProfile`, and `SpeculativeSelect` admission policy.
+//!
+//! Pure boundary definitions (`PortCaps = []`) matching `crates/zed-codegen/src/strategy/`.
+
+/// Calibrated minimum parallel fork-quantum threshold in microseconds (`30`).
+min_tau_fork_us() -> int = 30;
+
+/// Default speculative heap headroom percentage (`25`).
+default_spec_mem_headroom_pct() -> int = 25;
+
+/// Hard maximum speculative heap headroom percentage (`50`).
+max_spec_mem_headroom_pct() -> int = 50;
+
+/// Default maximum speculative branch arm count (`2`).
+default_max_spec_arms() -> int = 2;
+
+/// Compilation backend path.
+type BackendKind = #cranelift | #mlirLlvm | #wami | #pureZed;
+
+/// Exhaustive 12-variant compilation target architecture enum.
+type TargetKind = #x8664Avx2
+  | #x8664Avx512
+  | #arm64Neon
+  | #arm64Sve
+  | #wasmSimd128
+  | #wasmScalar
+  | #mcuCortexM
+  | #mcuRv32im
+  | #hdlVerilog
+  | #gpuCuda
+  | #gpuRocm
+  | #gpuMetal;
+
+/// Returns all 12 [TargetKind] variants in canonical declaration order.
+all_targets() -> [TargetKind] {
+  [
+    #x8664Avx2,
+    #x8664Avx512,
+    #arm64Neon,
+    #arm64Sve,
+    #wasmSimd128,
+    #wasmScalar,
+    #mcuCortexM,
+    #mcuRv32im,
+    #hdlVerilog,
+    #gpuCuda,
+    #gpuRocm,
+    #gpuMetal,
+  ]
+}
+
+/// Stable BLAKE3 discriminant tag (`1..=12`) for [kind].
+target_kind_tag(kind: TargetKind) -> int = match kind {
+  #x8664Avx2 -> 1,
+  #x8664Avx512 -> 2,
+  #arm64Neon -> 3,
+  #arm64Sve -> 4,
+  #wasmSimd128 -> 5,
+  #wasmScalar -> 6,
+  #mcuCortexM -> 7,
+  #mcuRv32im -> 8,
+  #hdlVerilog -> 9,
+  #gpuCuda -> 10,
+  #gpuRocm -> 11,
+  #gpuMetal -> 12,
+};
+
+/// Target concurrency and scheduling model.
+type SchedulerModel = #heartbeatWorkStealing
+  | #serialCooperative
+  | #gpuPipelineBarrier
+  | #staticClockedPipeline;
+
+/// Target speculative-branch (`JoinMode::SpeculativeSelect`) admission policy.
+struct SpeculationPolicy {
+  tau_spec_cond_us: int,
+  tau_spec_arm_us: int,
+  spec_mem_headroom_pct: int,
+  max_spec_arms: int,
+  speculation_supported: bool,
+}
+
+/// Canonical multicore CPU speculation policy.
+spec_multicore_cpu() -> SpeculationPolicy {
+  SpeculationPolicy(
+    tau_spec_cond_us: 30,
+    tau_spec_arm_us: 30,
+    spec_mem_headroom_pct: 25,
+    max_spec_arms: 2,
+    speculation_supported: true,
+  )
+}
+
+/// Disabled speculation policy for non-work-stealing targets.
+spec_disabled() -> SpeculationPolicy {
+  SpeculationPolicy(
+    tau_spec_cond_us: 0,
+    tau_spec_arm_us: 0,
+    spec_mem_headroom_pct: 0,
+    max_spec_arms: 0,
+    speculation_supported: false,
+  )
+}
+
+/// Hardware capability profile for one [TargetKind].
+struct TargetProfile {
+  kind: TargetKind,
+  name: Utf8String,
+  primary_backend: BackendKind,
+  simd_lane_bits: int,
+  has_hw_fpu: bool,
+  supports_f64: bool,
+  has_vnni_sdot: bool,
+  has_pshufb_tbl: bool,
+  scheduler: SchedulerModel,
+  tau_fork_us: int,
+  speculation: SpeculationPolicy,
+}
+
+/// Compact hardware-capability tuple `(fpu, f64, vnni, pshufb)` for profile constructors.
+local struct CapFlags { fpu: bool, f64_ok: bool, vnni: bool, pshufb: bool }
+
+/// Builds a [TargetProfile] record from compact inputs.
+local mk_prof(
+  kind: TargetKind,
+  name: Utf8String,
+  be: BackendKind,
+  bits: int,
+  f: CapFlags,
+  sched: SchedulerModel,
+  tau: int,
+  spec: SpeculationPolicy,
+) -> TargetProfile {
+  TargetProfile(
+    kind:,
+    name:,
+    primary_backend: be,
+    simd_lane_bits: bits,
+    has_hw_fpu: f.fpu,
+    supports_f64: f.f64_ok,
+    has_vnni_sdot: f.vnni,
+    has_pshufb_tbl: f.pshufb,
+    scheduler: sched,
+    tau_fork_us: tau,
+    speculation: spec,
+  )
+}
+
+/// Returns the exhaustive, wildcard-free [TargetProfile] for [kind] in `O(1)`.
+target_profile(kind: TargetKind) -> TargetProfile {
+  cpu = spec_multicore_cpu();
+  off = spec_disabled();
+  c_no_vnni = CapFlags(fpu: true, f64_ok: true, vnni: false, pshufb: true);
+  c_full = CapFlags(fpu: true, f64_ok: true, vnni: true, pshufb: true);
+  c_scalar = CapFlags(fpu: true, f64_ok: true, vnni: false, pshufb: false);
+  match kind {
+    #x8664Avx2 -> mk_prof(kind, "x86_64-avx2", #cranelift, 256, c_no_vnni, #heartbeatWorkStealing, 30, cpu),
+    #x8664Avx512 -> mk_prof(kind, "x86_64-avx512", #mlirLlvm, 512, c_full, #heartbeatWorkStealing, 30, cpu),
+    #arm64Neon -> mk_prof(kind, "aarch64-neon", #cranelift, 128, c_full, #heartbeatWorkStealing, 30, cpu),
+    #arm64Sve -> mk_prof(kind, "aarch64-sve", #mlirLlvm, 256, c_full, #heartbeatWorkStealing, 30, cpu),
+    #wasmSimd128 -> mk_prof(kind, "wasm32-simd128", #wami, 128, c_no_vnni, #serialCooperative, 60, off),
+    #wasmScalar -> mk_prof(kind, "wasm32-scalar", #wami, 0, c_scalar, #serialCooperative, 60, off),
+    other -> target_profile_embedded_gpu(other, off, c_full),
+  }
+}
+
+/// Helper returning profiles for MCU, HDL, and GPU targets.
+local target_profile_embedded_gpu(
+  kind: TargetKind,
+  off: SpeculationPolicy,
+  c_full: CapFlags,
+) -> TargetProfile {
+  c_nofpu = CapFlags(fpu: false, f64_ok: false, vnni: false, pshufb: false);
+  c_metal = CapFlags(fpu: true, f64_ok: false, vnni: false, pshufb: true);
+  match kind {
+    #mcuCortexM -> mk_prof(kind, "mcu-cortex-m", #pureZed, 0, c_nofpu, #serialCooperative, 100, off),
+    #mcuRv32im -> mk_prof(kind, "mcu-rv32im", #pureZed, 0, c_nofpu, #serialCooperative, 100, off),
+    #hdlVerilog -> mk_prof(kind, "hdl-systemverilog", #pureZed, 0, c_nofpu, #staticClockedPipeline, 100, off),
+    #gpuCuda -> mk_prof(kind, "gpu-cuda-ptx", #mlirLlvm, 1024, c_full, #gpuPipelineBarrier, 50, off),
+    #gpuRocm -> mk_prof(kind, "gpu-rocm-cdna", #mlirLlvm, 2048, c_full, #gpuPipelineBarrier, 50, off),
+    _ -> mk_prof(#gpuMetal, "gpu-metal-msl", #mlirLlvm, 1024, c_metal, #gpuPipelineBarrier, 50, off),
+  }
+}
+
+/// Candidate site evaluated for `JoinMode::SpeculativeSelect` admission.
+struct SpeculativeSelectCandidate {
+  is_cryptosafe_or_secret: bool,
+  has_external_side_effect: bool,
+  guard_independent_trap_free: bool,
+  disabled_by_flag: bool,
+  cond_est_us: int,
+  arm_est_us: int,
+  arm_count: int,
+  mem_headroom_pct_needed: int,
+}
+
+/// Fail-closed rejection reason for `SpeculativeSelect`.
+type SpeculativeRejectReason = #disabledOrUnsupportedTarget
+  | #forbiddenUnderCryptosafe
+  | #impureExternalEffect
+  | #guardDependentTrapHazard
+  | #conditionBelowQuantum
+  | #armBelowQuantum
+  | #armCountOutOfRange
+  | #memoryHeadroomExceeded;
+
+/// Validates `profile.speculation` invariants in `O(1)`.
+validate_speculation_policy(profile: TargetProfile) -> #ok | #err(Utf8String) {
+  s = profile.speculation;
+  if s.speculation_supported {
+    min_tau = if profile.tau_fork_us < 30 then 30 else profile.tau_fork_us;
+    if profile.scheduler != #heartbeatWorkStealing {
+      #err("speculation requires HeartbeatWorkStealing scheduler")
+    } else if s.tau_spec_cond_us < min_tau {
+      #err("tau_spec_cond_us must be >= tau_fork_us and >= 30 us")
+    } else if s.tau_spec_arm_us < min_tau {
+      #err("tau_spec_arm_us must be >= tau_fork_us and >= 30 us")
+    } else if s.spec_mem_headroom_pct <= 0 || s.spec_mem_headroom_pct > 50 {
+      #err("spec_mem_headroom_pct must lie in 1..=50 when speculation is enabled")
+    } else if s.max_spec_arms < 2 { #err("max_spec_arms must be >= 2 when speculation is enabled") } else {
+      #ok
+    }
+  } else {
+    any_nz = s.tau_spec_cond_us != 0
+      || s.tau_spec_arm_us != 0
+      || s.spec_mem_headroom_pct != 0
+      || s.max_spec_arms != 0;
+    if any_nz then #err("disabled speculation policy must zero all thresholds") else #ok
+  }
+}
+
+/// Zero-allocation `O(1)` four-condition `JoinMode::SpeculativeSelect` admission check.
+evaluate_speculative_select(profile: TargetProfile, cand: SpeculativeSelectCandidate) -> #ok
+  | #err(SpeculativeRejectReason) {
+  pol_ok = match validate_speculation_policy(profile) { #ok -> true, #err(_) -> false };
+  sp = profile.speculation;
+  if cand.is_cryptosafe_or_secret { #err(#forbiddenUnderCryptosafe) } else if cand.disabled_by_flag
+    || !sp.speculation_supported
+    || !pol_ok { #err(#disabledOrUnsupportedTarget) } else if cand.has_external_side_effect {
+    #err(#impureExternalEffect)
+  } else if !cand.guard_independent_trap_free { #err(#guardDependentTrapHazard) } else if cand.cond_est_us
+    < sp.tau_spec_cond_us { #err(#conditionBelowQuantum) } else if cand.arm_est_us < sp.tau_spec_arm_us {
+    #err(#armBelowQuantum)
+  } else if cand.arm_count < 2 || cand.arm_count > sp.max_spec_arms {
+    #err(#armCountOutOfRange)
+  } else if cand.mem_headroom_pct_needed > sp.spec_mem_headroom_pct { #err(#memoryHeadroomExceeded) } else {
+    #ok
+  }
+}

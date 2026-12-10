@@ -1,0 +1,260 @@
+//! Core evaluator configuration, continuation frames, fuel/fixpoint tables, and trampoline state records
+//! (`zed/selfhost/kernel/eval_types.zed`).
+//!
+//! Mirrors the core enums and structs of
+//! `crates/zed-kernel/src/{eval,eval_frames,eval_fuel, eval_trampoline,eval_fold_trampoline,fix,fix_tx}.rs`
+//! cleanly below `kernel.eval_state`.
+
+import intern.interner.{SymId};
+
+import kernel.error.{KernelError, OptVal};
+
+import kernel.family.{FixSchedule, OptFamilyId, OptGenEnd, StreamCursor};
+
+import kernel.lineage.{OptSym};
+
+import kernel.lineage_hooks.{OptTermId, ProvenanceTracker};
+
+import kernel.port.{BufferedPush};
+
+import kernel.term.{
+  DiscardMode,
+  FixKind,
+  FoldOp,
+  FoldPolicy,
+  GuardPos,
+  ParBoolOp,
+  ParForkJoinMode,
+  ReindexWitness,
+};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{FamilyEntry, FamilyId, TermId, ValId};
+
+/// Configuration for a kernel evaluation session (`eval.rs::EvalConfig`).
+struct EvalConfig { has_fuel: bool, fuel: int, fix_schedule: FixSchedule }
+
+/// Creates the default [EvalConfig] (unlimited fuel, `#pull` fixpoint schedule).
+eval_config_default() -> EvalConfig = EvalConfig(has_fuel: false, fuel: 0, fix_schedule: #pull);
+
+/// Internal evaluation outcome distinguishing values from definedness-`fix` suspensions (`EvalOutcome`).
+type EvalOutcome = #value(val: ValId) | #undefinedDep(fix_id: FamilyId, key: ValId);
+
+/// Internal control-flow break propagated through family demand, cursors, materialization, folds, `gen`, and
+/// `fix` (`eval_frames.rs::EvalBreak`).
+type EvalBreak = #err(err: KernelError) | #undefinedDep(fix_id: FamilyId, key: ValId) | #genAtom(val: ValId);
+
+/// Per-function `@fuel(n)` SCC metadata (`eval_fuel.rs::FuncFuelEntry`).
+struct FuncFuelEntry { scc_id: int, limit: int, exhaust_atom: SymId }
+
+/// Per-function and per-loop `@fuel(n)` runtime budget table (`eval_fuel.rs::FuncFuelTable`).
+struct FuncFuelTable {
+  fn_bodies: Map(int, FuncFuelEntry),
+  loop_step_bodies: Map(int, int),
+  gen_terms: Map(int, int),
+}
+
+/// Creates an empty [FuncFuelTable].
+func_fuel_table_new() -> FuncFuelTable = FuncFuelTable(
+  fn_bodies: Map(),
+  loop_step_bodies: Map(),
+  gen_terms: Map(),
+);
+
+/// Returns `true` when [table] carries no `@fuel(n)` entries.
+func_fuel_table_is_empty(table: FuncFuelTable) -> bool = table.fn_bodies.keys.len == 0
+  && table.loop_step_bodies.keys.len == 0
+  && table.gen_terms.keys.len == 0;
+
+/// Active `@fuel(n)` SCC frame (`eval_fuel.rs::ActiveFuelScope`).
+struct ActiveFuelScope { scc_id: int, rem: int, tripped: bool, exhaust_atom: SymId }
+
+/// Active per-session `@fuel(n)` runtime stack (`eval_fuel.rs::FuncFuelState`).
+struct FuncFuelState {
+  table: FuncFuelTable,
+  scopes: [ActiveFuelScope],
+  scope_idx: Map(int, int),
+  has_current_scc: bool,
+  current_scc: int,
+}
+
+/// Creates a fresh [FuncFuelState] for [table].
+func_fuel_state_new(table: FuncFuelTable) -> FuncFuelState = FuncFuelState(
+  table:,
+  scopes: [],
+  scope_idx: Map(),
+  has_current_scc: false,
+  current_scc: 0,
+);
+
+/// Monomorphic optional [FuncFuelState].
+struct OptFuncFuel { active: bool, state: FuncFuelState }
+
+/// Fuel scope / call boundary marker on the evaluation stack (`eval_frames.rs::FuelBoundary`).
+type FuelBoundary = #exitScope(scc_id: int, has_prev: bool, prev_scc: int)
+  | #exitReentry(scc_id: int, has_prev: bool, prev_scc: int)
+  | #afterCall(caller_scc: int);
+
+/// Active definedness-`fix` stack entry `(fix_id, key)`.
+struct ActiveFixEntry { fix_id: FamilyId, key: ValId }
+
+/// Active multi-dependency collector during one definedness `fix` attempt (`fix_tx.rs::FixDiscovery`).
+struct FixDiscovery { fix_id: FamilyId, deps: [ValId], seen: Map(Utf8String, bool) }
+
+/// Monomorphic optional [FixDiscovery].
+struct OptFixDiscovery { active: bool, disc: FixDiscovery }
+
+/// Creates an absent [OptFixDiscovery].
+opt_fix_disc_none() -> OptFixDiscovery = OptFixDiscovery(
+  active: false,
+  disc: FixDiscovery(fix_id: FamilyId(raw: 0), deps: [], seen: Map()),
+);
+
+/// Monomorphic optional definedness-`fix` key attempt trace (`with_fix_trace`).
+struct OptFixTrace { active: bool, trace: [ValId] }
+
+/// Monomorphic optional [ProvenanceTracker].
+struct OptProvenance { active: bool, tracker: ProvenanceTracker }
+
+/// Undo record for speculative `fix` cache and `gen` mutations (`fix_tx.rs::CacheUndo`).
+type CacheUndo = #famInsert(fid: FamilyId, key: Utf8String)
+  | #mapInsert(fid: FamilyId, key: Utf8String)
+  | #discardInsert(fid: FamilyId, key: Utf8String)
+  | #reindexMaterialized(fid: FamilyId)
+  | #dropFirstKept(fid: FamilyId)
+  | #fixDefinedInsert(fid: FamilyId, key: Utf8String)
+  | #genTruncate(fid: FamilyId, prev_frames: int, prev_finished: OptGenEnd);
+
+/// Unpacked immutable specification of a definedness `fix` node (`fix.rs::DefinednessSpec`).
+struct DefinednessSpec {
+  self_var: SymId,
+  key_var: SymId,
+  domain: OptFamilyId,
+  step: TermId,
+  schedule: FixSchedule,
+}
+
+/// Outcome of one transactional definedness-`fix` attempt (`fix_tx.rs::AttemptResult`).
+type AttemptResult = #defined(val: ValId, pushes: [BufferedPush]) | #deferred(deps: [ValId]);
+
+/// Evaluated fold operator (`eval.rs::FoldOpEval`).
+type FoldOpEval = #prim(prim: Prim) | #closure(func: ValId, consumes_atoms: bool);
+
+/// Cursor-based higher-order predicate mode (`eval_trampoline.rs::CursorPredMode`).
+type CursorPredMode = #find | #any | #all;
+
+/// Trampoline state for `Find`, `Any`, and `All` (`eval_trampoline.rs::CursorPredState`).
+struct CursorPredState { mode: CursorPredMode, cursor: StreamCursor, pred: ValId, cur_val: ValId }
+
+/// Trampoline state for `Prim::Group` (`eval_trampoline.rs::GroupStepState`) with `O(1)` flat bucket lists.
+struct GroupStepState {
+  entries: [FamilyEntry],
+  pos: int,
+  key_fn: ValId,
+  two_arg: bool,
+  cur_k: ValId,
+  cur_v: ValId,
+  bucket_keys: [ValId],
+  bucket_head: [int],
+  bucket_tail: [int],
+  bucket_by_ks: Map(Utf8String, int),
+  item_entry: [FamilyEntry],
+  item_next: [int],
+}
+
+/// Trampoline state for monotone lattice `fix` (`eval_trampoline.rs::LatticeFixState`).
+struct LatticeFixState { self_var: SymId, current: ValId, step: TermId, join: ValId }
+
+/// Phase for balanced-tree flat closure fold (`eval_fold_trampoline.rs::FoldTreePhase`).
+type FoldTreePhase = #push(height: int) | #finish(tag: int);
+
+/// Power-of-two block `(height, val)` in flat closure tree fold.
+struct FoldTreeBlock { height: int, val: ValId }
+
+/// Mode for flat closure fold (`eval_fold_trampoline.rs::FoldFlatMode`).
+type FoldFlatMode = #seq(values: [ValId], pos: int)
+  | #tree(blocks: [FoldTreeBlock], values: [ValId], pos: int, phase: FoldTreePhase);
+
+/// Trampoline state for flat (`depth == 1`) closure fold (`eval_fold_trampoline.rs::FoldFlatState`).
+struct FoldFlatState {
+  mode: FoldFlatMode,
+  func: ValId,
+  fold_tid: OptTermId,
+  fid: FamilyId,
+  folded_keys: [ValId],
+}
+
+/// Frame for iterative multi-level nested `Fold` (`family_fold.rs::FoldNestedFrame`).
+struct FoldNestedFrame { entries: [FamilyEntry], pos: int, depth: int, out: [FamilyEntry], cur_key: OptVal }
+
+/// Trampoline state for multi-level (`depth > 1`) closure fold (`eval_fold_trampoline.rs::FoldNestedState`).
+struct FoldNestedState {
+  stack: [FoldNestedFrame],
+  pushed_steps: int,
+  fold_tid: OptTermId,
+  func: ValId,
+  consumes_atoms: bool,
+  identity: OptVal,
+  target_depth: int,
+  policy: FoldPolicy,
+}
+
+/// Next step of the core trampoline loop (`eval.rs::StepTarget`).
+type StepTarget = #eval(tid: TermId) | #apply(val: ValId);
+
+/// Result of stepping one continuation frame (`eval.rs::FrameResult`).
+type FrameResult = #next(target: StepTarget) | #suspend(outcome: EvalOutcome);
+
+/// Explicit heap continuation frame for the iterative stack-machine evaluator (`eval_frames.rs::Frame`).
+type Frame = #restoreBind(name: SymId, prev: OptVal)
+  | #restoreEnv(saved: Map(int, ValId))
+  | #fuelBoundary(boundary: FuelBoundary)
+  | #exitLoopScope(step_body: TermId)
+  | #popPureCtx(tag: int)
+  | #letValue(name: SymId, body: TermId)
+  | #ifCond(then_br: TermId, else_br: TermId)
+  | #parBool(op: ParBoolOp, full_scan: bool, tid: TermId, next_idx: int, acc_bool: bool, first_atom: OptVal)
+  | #parFork(join_mode: ParForkJoinMode, tid: TermId, next_idx: int, results: [ValId])
+  | #dagSchedule(tid: TermId, cur_idx: int, bind: SymId)
+  | #elseExpr(tid: TermId)
+  | #matchScrutinee(tid: TermId)
+  | #fieldAccess(field: SymId)
+  | #varIndex(prim: Prim, var: SymId)
+  | #rangeStart(end: OptTermId, inclusive: bool)
+  | #rangeEnd(start: ValId, inclusive: bool)
+  | #seqEval(tid: TermId, callee: OptVal, done: [ValId], next_idx: int)
+  | #appCallee(tid: TermId)
+  | #refineWait(orig: ValId)
+  | #cursorPred(st: CursorPredState)
+  | #groupStep(st: GroupStepState)
+  | #foldFlat(st: FoldFlatState)
+  | #foldNested(st: FoldNestedState)
+  | #latticeStep(st: LatticeFixState)
+  | #latticeJoin(st: LatticeFixState)
+  | #famDomain(key_var: SymId, body: TermId)
+  | #reindexSource(
+    key_var: SymId,
+    val_var: OptSym,
+    new_key: TermId,
+    new_val: OptTermId,
+    witness: ReindexWitness,
+  )
+  | #discardSource(key_var: SymId, val_var: SymId, pred: TermId, mode: DiscardMode)
+  | #foldSource(fold_tid: TermId, op: FoldOp, identity: OptTermId, depth: int, policy: FoldPolicy)
+  | #foldOpVal(
+    fold_tid: TermId,
+    source: ValId,
+    consumes_atoms: bool,
+    identity: OptTermId,
+    depth: int,
+    policy: FoldPolicy,
+  )
+  | #foldIdentity(fold_tid: TermId, source: ValId, op_kind: FoldOpEval, depth: int, policy: FoldPolicy)
+  | #fixInit(self_var: SymId, step: TermId, kind: FixKind)
+  | #fixAux(self_var: SymId, init_val: ValId, step: TermId, kind: FixKind)
+  | #genInit(state_var: SymId, step_var: OptSym, step: TermId, guard: TermId, guard_pos: GuardPos)
+  | #portRead(port: SymId)
+  | #portLookupKey(port: SymId)
+  | #portPushKey(port: SymId, value_term: TermId)
+  | #portPushVal(port: SymId, key: OptVal);

@@ -1,0 +1,391 @@
+//! Weld builder role classifiers (`Appender`, `Merger`, `DictMerger`, `GroupMerger`, `VecMerger`).
+//!
+//! Mirrors: crates/zed-opt/src/fuse/analyze_roles.rs 1-to-1 on top of `opt.fuse.analyze_roles_app`, backing
+//! `opt.fuse.analyze`.
+//!
+//! ## Invariants
+//! - `VecMerger` NEVER forges `AliasClass::Unique` from collection type alone; it requires exclusive
+//!   consumption AND either a fresh `ArrayMake`/`MapMake` or explicit `#unique` alias.
+//! - `DictMerger` and `GroupMerger` require a `#notFound`-guarded `MapGet` inside `ElseHandle`.
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+
+import opt.fuse.analyze_loop.{acc_used_only_at_sites, extract_theta_fold_plans, resolve_param_alias};
+
+import opt.fuse.analyze_roles_app.{AppMatchOut, match_appender_shape};
+
+import opt.fuse.analyze_types.{LoopRole};
+
+import opt.fuse.guards.{value_exclusively_consumed};
+
+import opt.fuse.ir_util.{else_arms_slice, has_edge_fact, node_ins, read_edge_fact};
+
+import opt.fuse.types.{FuseConfig};
+
+import opt.laws.index.{ModuleIndex, idx_producer};
+
+import zir.arr.{get_int};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Node, Region, ZirModule};
+
+import zir.ir_ops.{ElseArm};
+
+/// Classified Weld builder role plus whitelisted structural nodes for fuse-safety checking.
+///
+/// ## Fields
+/// - [role]: Classified `LoopRole`.
+/// - [allowed_prims]: Whitelisted primitive `NodeId`s (e.g. guarded `MapGet`, `ArraySet`).
+/// - [allowed_else]: Whitelisted `ElseHandle` `NodeId`s.
+/// - [allow_inner_theta]: Whitelisted inner `ThetaBody` `RegionId`, or `-1` if none.
+struct ClassifiedRole { role: LoopRole, allowed_prims: [int], allowed_else: [int], allow_inner_theta: int }
+
+/// Returns `true` iff [init] carries explicit `AliasClass::Unique` in [m].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [init]: Initial accumulator `ValueId`.
+///
+/// ## Returns
+/// `true` when `edge_fact(init).alias == #unique`.
+local init_has_unique_alias(m: ZirModule, init: int) -> bool = has_edge_fact(m, init)
+  && read_edge_fact(m, init).alias is #unique;
+
+/// Returns `true` iff [v] is produced by a zero-input `PrimOp::ArrayMake`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `true` for empty `ArrayMake`.
+local is_empty_array_make(m: ZirModule, idx: ModuleIndex, v: int) -> bool {
+  p = idx_producer(idx, v);
+  p >= 0
+    && p < m.nodes.len
+    && node_ins(m, p).len == 0
+    && match (m.nodes[p] else #outOfBounds -> default_node()).kind { #prim(#arrayMake) -> true, _ -> false }
+}
+
+/// Returns `true` iff [v] is produced by a zero-input `PrimOp::MapMake`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// `true` for empty `MapMake`.
+local is_empty_map_make(m: ZirModule, idx: ModuleIndex, v: int) -> bool {
+  p = idx_producer(idx, v);
+  p >= 0
+    && p < m.nodes.len
+    && node_ins(m, p).len == 0
+    && match (m.nodes[p] else #outOfBounds -> default_node()).kind { #prim(#mapMake) -> true, _ -> false }
+}
+
+/// Searches [reg] for a `#notFound`-guarded `ElseHandle` wrapping a `MapGet` over [acc_param].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [interner]: Symbol `StringInterner` to match `"notFound"`.
+/// - [reg]: Enclosing `ThetaBody` `Region`.
+/// - [acc_param]: Map accumulator `ValueId`.
+///
+/// ## Returns
+/// Record with `.ok`, `.else_nid`, and `.get_nid`.
+local find_guarded_map_get(
+  m: ZirModule,
+  idx: ModuleIndex,
+  interner: StringInterner,
+  reg: Region,
+  acc_param: int,
+) -> { ok: bool, else_nid: int, get_nid: int } {
+  def_arm = ElseArm(atom: sym_id(0), handler: -1);
+  res = loop i {
+    initial .found = false;
+    initial .en = -1;
+    initial .gn = -1;
+    while i < reg.nodes.len && !found;
+    nid = get_int(reg.nodes, i, -1);
+    nd = m.nodes[nid] else #outOfBounds -> default_node();
+    eh_info = match nd.kind {
+      #elseHandle(eb, arms, def_arm_r) -> {
+        arm_list = else_arms_slice(m, arms);
+        has_def = match def_arm_r { #some(_) -> true, #none -> false };
+        has_nf = has_def
+          || loop ai {
+            initial .hit = false;
+            while ai < arm_list.len && !hit;
+            a = arm_list[ai] else #outOfBounds -> def_arm;
+            if interner_resolve_or_empty(interner, a.atom) == "notFound" {
+              hit' = true;
+            };
+          }.hit;
+        .is_eh = has_nf && eb >= 0 && eb < m.regions.len;
+        .eb = eb;
+      },
+      _ -> {
+        .is_eh = false;
+        .eb = -1;
+      },
+    };
+    if eh_info.is_eh {
+      else_ins = node_ins(m, nid);
+      eb_reg = m.regions[eh_info.eb] else #outOfBounds -> default_region();
+      // Locate forwarded `acc_param` slot in `ElseBody` parameters if present.
+      fwd_acc = loop pos {
+        initial .fp = -1;
+        while pos < else_ins.len && fp < 0;
+        if get_int(else_ins, pos, -1) == acc_param && pos < eb_reg.params.len {
+          fp' = get_int(eb_reg.params, pos, -1);
+        };
+      }.fp;
+      hit_get = loop ei {
+        initial .g = -1;
+        while ei < eb_reg.nodes.len && g < 0;
+        enid = get_int(eb_reg.nodes, ei, -1);
+        end_nd = m.nodes[enid] else #outOfBounds -> default_node();
+        is_mg = match end_nd.kind { #prim(#mapGet) -> true, _ -> false };
+        if is_mg {
+          ins = node_ins(m, enid);
+          if ins.len == 2 {
+            m_arg = resolve_param_alias(m, idx, eb_reg, get_int(ins, 0, -1));
+            if m_arg == acc_param || fwd_acc >= 0 && m_arg == fwd_acc {
+              g' = enid;
+            };
+          };
+        };
+      }.g;
+      if hit_get >= 0 {
+        found' = true;
+        en' = nid;
+        gn' = hit_get;
+      };
+    };
+  };
+  .ok = res.found;
+  .else_nid = res.en;
+  .get_nid = res.gn;
+}
+
+/// Matches a `DictMerger` or `GroupMerger` update (`MapSet(acc, k, v)` + guarded `MapGet`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [body]: `ThetaBody` `RegionId`.
+/// - [reg]: `ThetaBody` `Region`.
+/// - [set_nid]: Producer `NodeId` of `acc_nexts[0]`.
+/// - [snode]: Producer `Node`.
+/// - [acc_param]: Accumulator parameter `ValueId`.
+///
+/// ## Returns
+/// Record with `.ok`, `.is_group`, `.else_nid`, and `.get_nid`.
+local match_map_merger_role(
+  m: ZirModule,
+  idx: ModuleIndex,
+  interner: StringInterner,
+  body: int,
+  reg: Region,
+  set_nid: int,
+  snode: Node,
+  acc_param: int,
+) -> { ok: bool, is_group: bool, else_nid: int, get_nid: int } {
+  is_mset = match snode.kind { #prim(#mapSet) -> true, _ -> false };
+  set_ins = node_ins(m, set_nid);
+  if !is_mset || set_ins.len != 3 || resolve_param_alias(m, idx, reg, get_int(set_ins, 0, -1)) != acc_param {
+    .ok = false;
+    .is_group = false;
+    .else_nid = -1;
+    .get_nid = -1;
+  } else {
+    mg = find_guarded_map_get(m, idx, interner, reg, acc_param);
+    if !mg.ok || !acc_used_only_at_sites(m, body, acc_param, [set_nid, mg.get_nid], mg.else_nid) {
+      .ok = false;
+      .is_group = false;
+      .else_nid = -1;
+      .get_nid = -1;
+    } else {
+      val_p = idx_producer(idx, get_int(set_ins, 2, -1));
+      is_grp = val_p >= 0
+        && val_p < m.nodes.len
+        && match (m.nodes[val_p] else #outOfBounds -> default_node()).kind {
+          #prim(#arrayPush) -> true,
+          _ -> false,
+        };
+      .ok = true;
+      .is_group = is_grp;
+      .else_nid = mg.else_nid;
+      .get_nid = mg.get_nid;
+    }
+  }
+}
+
+/// Matches a `VecMerger` in-place `ArraySet`/`MapSet` update role.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [body]: `ThetaBody` `RegionId`.
+/// - [reg]: `ThetaBody` `Region`.
+/// - [upd_nid]: Producer `NodeId` of `acc_nexts[0]`.
+/// - [unode]: Producer `Node`.
+/// - [acc_param]: Accumulator parameter `ValueId`.
+/// - [acc_init]: Initial accumulator `ValueId`.
+/// - [exclusive_init]: `true` when `acc_init` is exclusively consumed by this loop.
+///
+/// ## Returns
+/// Record with `.ok`, `.preserves_unique`, and `.special`.
+local match_vec_merger_role(
+  m: ZirModule,
+  idx: ModuleIndex,
+  body: int,
+  reg: Region,
+  upd_nid: int,
+  unode: Node,
+  acc_param: int,
+  acc_init: int,
+  exclusive_init: bool,
+) -> { ok: bool, preserves_unique: bool, special: [int] } {
+  upd_ins = node_ins(m, upd_nid);
+  if upd_ins.len != 3 || resolve_param_alias(m, idx, reg, get_int(upd_ins, 0, -1)) != acc_param {
+    .ok = false;
+    .preserves_unique = false;
+    .special = [];
+  } else {
+    // NEVER forge `AliasClass::Unique`: require exclusive ownership AND fresh alloc or `#unique`.
+    ip = idx_producer(idx, acc_init);
+    fresh_coll = ip >= 0
+      && ip < m.nodes.len
+      && match (m.nodes[ip] else #outOfBounds -> default_node()).kind {
+        #prim(#arrayMake) -> true,
+        #prim(#mapMake) -> true,
+        _ -> false,
+      };
+    unique = exclusive_init && (fresh_coll || init_has_unique_alias(m, acc_init));
+    kind_tag = match unode.kind { #prim(#arraySet) -> 1, #prim(#mapSet) -> 2, _ -> 0 };
+    if kind_tag == 0 {
+      .ok = false;
+      .preserves_unique = false;
+      .special = [];
+    } else {
+      special = if kind_tag == 1 {
+        loop i {
+          initial .sp: [int] = [upd_nid];
+          while i < reg.nodes.len;
+          nid = get_int(reg.nodes, i, -1);
+          nd = m.nodes[nid] else #outOfBounds -> default_node();
+          is_aget = match nd.kind { #prim(#arrayGet) -> true, _ -> false };
+          if is_aget && node_ins(m, nid).len > 0 && get_int(node_ins(m, nid), 0, -1) == acc_param {
+            sp' = sp.push(nid);
+          };
+        }.sp
+      } else { [upd_nid] };
+      if !acc_used_only_at_sites(m, body, acc_param, special, -1) {
+        .ok = false;
+        .preserves_unique = false;
+        .special = [];
+      } else {
+        .ok = true;
+        .preserves_unique = unique;
+        .special = special;
+      }
+    }
+  }
+}
+
+/// Returns an unmatched map-merger classification record.
+///
+/// ## Returns
+/// Default miss record with `ok = false`.
+local map_merger_miss() -> { ok: bool, is_group: bool, else_nid: int, get_nid: int } {
+  .ok = false;
+  .is_group = false;
+  .else_nid = -1;
+  .get_nid = -1;
+}
+
+/// Classifies the Weld builder role of a counted `Theta` loop (`classify_loop_role`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [interner]: Symbol `StringInterner`.
+/// - [config]: Active `FuseConfig`.
+/// - [body]: `ThetaBody` `RegionId`.
+/// - [is_guarded]: `true` when wrapped by empty-guard `Gamma`.
+/// - [acc_params]: Loop-carried accumulator parameter `ValueId`s.
+/// - [acc_inits]: Loop-carried accumulator initial `ValueId`s.
+/// - [acc_nexts]: Loop-carried accumulator next `ValueId`s.
+///
+/// ## Returns
+/// [ClassifiedRole] describing the matched builder role and fuse-safety whitelist.
+classify_loop_role(
+  m: ZirModule,
+  idx: ModuleIndex,
+  interner: StringInterner,
+  config: FuseConfig,
+  body: int,
+  is_guarded: bool,
+  acc_params: [int],
+  acc_inits: [int],
+  acc_nexts: [int],
+) -> ClassifiedRole {
+  init_uses = if is_guarded then 2 else 1;
+  prod = if acc_nexts.len == 1 then idx_producer(idx, get_int(acc_nexts, 0, -1)) else -1;
+  single_ok = acc_params.len == 1
+    && body >= 0
+    && body < m.regions.len
+    && prod >= 0
+    && prod < m.nodes.len
+    && (m.nodes[prod] else #outOfBounds -> default_node()).region == body;
+  if single_ok {
+    reg = m.regions[body] else #outOfBounds -> default_region();
+    node = m.nodes[prod] else #outOfBounds -> default_node();
+    param = get_int(acc_params, 0, -1);
+    init = get_int(acc_inits, 0, -1);
+    exclusive_init = value_exclusively_consumed(idx, init, init_uses);
+    app = if is_empty_array_make(m, idx, init) {
+      match_appender_shape(m, idx, body, reg, prod, node, param)
+    } else { AppMatchOut(ok: false, shape: #mapShape(-1, -1), special: [], inner_theta: -1) };
+    if app.ok {
+      ClassifiedRole(
+        role: #roleAppender(app.shape, exclusive_init),
+        allowed_prims: app.special,
+        allowed_else: [],
+        allow_inner_theta: app.inner_theta,
+      )
+    } else {
+      mm = if is_empty_map_make(m, idx, init) {
+        match_map_merger_role(m, idx, interner, body, reg, prod, node, param)
+      } else { map_merger_miss() };
+      if mm.ok {
+        role: LoopRole = if mm.is_group { #roleGroupMerger(exclusive_init) } else {
+          #roleDictMerger(exclusive_init)
+        };
+        ClassifiedRole(role:, allowed_prims: [mm.get_nid], allowed_else: [mm.else_nid], allow_inner_theta: -1)
+      } else {
+        vm = match_vec_merger_role(m, idx, body, reg, prod, node, param, init, exclusive_init);
+        if vm.ok {
+          ClassifiedRole(
+            role: #roleVecMerger(vm.preserves_unique),
+            allowed_prims: vm.special,
+            allowed_else: [],
+            allow_inner_theta: -1,
+          )
+        } else {
+          fps = extract_theta_fold_plans(m, idx, config, body, acc_params, acc_inits, acc_nexts);
+          ClassifiedRole(role: #roleMerger(fps), allowed_prims: [], allowed_else: [], allow_inner_theta: -1)
+        }
+      }
+    }
+  } else {
+    fps = extract_theta_fold_plans(m, idx, config, body, acc_params, acc_inits, acc_nexts);
+    ClassifiedRole(role: #roleMerger(fps), allowed_prims: [], allowed_else: [], allow_inner_theta: -1)
+  }
+}

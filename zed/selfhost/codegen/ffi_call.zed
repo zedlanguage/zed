@@ -1,0 +1,151 @@
+//! `@foreign` call lowering, Sealed Object Boundary auditing, native lockfiles, and variants umbrella.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call.rs
+
+import codegen.c_abi.layout.{LayoutCache};
+
+import codegen.c_abi.target.{Endianness};
+
+import codegen.c_abi.types.{CTypeArena};
+
+import codegen.ffi_call.elf_note.{
+  NativeNotePayload,
+  build_native_note_section,
+  decode_native_note,
+  encode_native_note,
+  native_note_is_strict,
+  native_note_payload_new,
+  verify_native_note_section,
+};
+
+import codegen.ffi_call.error.{FfiCallError, ffi_call_error_show};
+
+import codegen.ffi_call.native_lock.{
+  NativeAuditMode,
+  NativeClosureReport,
+  NativeLibraryArtifact,
+  audit_dt_needed_closure,
+  format_native_bundle_lock,
+  parse_native_bundle_lock,
+};
+
+import codegen.ffi_call.plan.{lower_foreign_call};
+
+import codegen.ffi_call.plan_digest.{
+  ForeignCallPlanCache,
+  foreign_call_cache_insert,
+  foreign_call_cache_lookup,
+  foreign_call_cache_new,
+};
+
+import codegen.ffi_call.plan_types.{ForeignCallLoweringPlan, ForeignImportDecl};
+
+import codegen.ffi_call.seal.{
+  ObjectSymbolRecord,
+  SealedBoundaryPolicy,
+  SealedBoundaryReport,
+  audit_sealed_object_with_rpaths,
+};
+
+import codegen.ffi_call.seal_paths.{audit_link_plan_paths};
+
+import codegen.ffi_call.variants.{
+  VariantExportSig,
+  compute_variant_manifest_digest,
+  format_variants_spec,
+  parse_variants_spec,
+  variant_table_lookup,
+  verify_variant_interface_parity,
+};
+
+import hash.digest.{Digest};
+
+/// Lowers [decl], caches it, and verifies cache round-trip lookup.
+ffi_call_lower_and_cache(arena: CTypeArena, cache: LayoutCache, decl: ForeignImportDecl) -> #ok(
+  (ForeignCallLoweringPlan, ForeignCallPlanCache),
+)
+  | #err(FfiCallError) {
+  match lower_foreign_call(arena, cache, decl) {
+    #err(e) -> #err(e),
+    #ok((_, plan)) -> match foreign_call_cache_insert(foreign_call_cache_new(), plan) {
+      #err(e2) -> #err(e2),
+      #ok((pc, _)) -> match foreign_call_cache_lookup(pc, decl.library, decl.symbol) {
+        #none -> #err(#invalidIdentifier("cache", decl.symbol)),
+        got -> #ok((got, pc)),
+      },
+    },
+  }
+}
+
+/// Audits `zed.pins` lockfile + transitive `DT_NEEDED` closure and round-trips `.note.zed.native`.
+ffi_call_audit_closure_and_note(
+  target: Utf8String,
+  pins_text: Utf8String,
+  roots: [Utf8String],
+  artifacts: Map(Utf8String, NativeLibraryArtifact),
+  mode: NativeAuditMode,
+  endian: Endianness,
+) -> #ok((NativeClosureReport, NativeNotePayload, Utf8String)) | #err(FfiCallError) {
+  match parse_native_bundle_lock(pins_text) {
+    #err(e) -> #err(e),
+    #ok(lock) -> match audit_dt_needed_closure(target, roots, artifacts, lock, mode, true) {
+      #err(e2) -> #err(e2),
+      #ok(rep) -> {
+        p = native_note_payload_new(rep.closure_digest, mode == #strictMode);
+        raw = encode_native_note(p, endian);
+        sec = build_native_note_section(p, endian);
+        match decode_native_note(raw, endian) {
+          #err(e3) -> #err(e3),
+          #ok(dec) -> match verify_native_note_section(sec, rep.closure_digest) {
+            #err(e4) -> #err(e4),
+            #ok(ver) -> {
+              _ = native_note_is_strict(dec);
+              #ok((rep, ver, format_native_bundle_lock(lock)))
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Runs combined Sealed Object Boundary symbol, rpath, and linker-arg path auditing.
+ffi_call_audit_sealed_link(
+  symbols: [ObjectSymbolRecord],
+  rpaths: [Utf8String],
+  link_args: [Utf8String],
+  policy: SealedBoundaryPolicy,
+) -> #ok(SealedBoundaryReport) | #err(Utf8String) {
+  match audit_link_plan_paths(link_args) {
+    #err(e) -> #err(ffi_call_error_show(e)),
+    #ok -> match audit_sealed_object_with_rpaths(symbols, rpaths, policy) {
+      #err(e2) -> #err(ffi_call_error_show(e2)),
+      #ok(rep) -> #ok(rep),
+    },
+  }
+}
+
+/// Parses `variants`, resolves [target], verifies interface parity, and computes combined lock digest.
+ffi_call_verify_variant(
+  spec_raw: Utf8String,
+  target: Utf8String,
+  req_exports: [VariantExportSig],
+  var_exports: [VariantExportSig],
+  root_bytes: [int],
+  var_bytes: [int],
+) -> #ok((Utf8String, Utf8String, Digest)) | #err(FfiCallError) {
+  match parse_variants_spec(spec_raw) {
+    #err(e) -> #err(e),
+    #ok(tbl) -> match variant_table_lookup(tbl, target) {
+      #none -> #err(#unknownTargetVariant(target)),
+      rel_dir -> match verify_variant_interface_parity(rel_dir, req_exports, var_exports) {
+        #err(e2) -> #err(e2),
+        #ok -> {
+          fmt_spec = format_variants_spec(tbl);
+          dig = compute_variant_manifest_digest(target, root_bytes, var_bytes);
+          #ok((rel_dir, fmt_spec, dig))
+        },
+      },
+    },
+  }
+}

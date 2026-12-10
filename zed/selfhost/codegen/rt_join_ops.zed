@@ -1,0 +1,292 @@
+//! Pure-Zed runtime shims for three-region relational joins (`Join3`) and structural `JoinDiff`.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_join_ops.rs
+
+import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms};
+
+import codegen.rt_join_seq.{cmp_words_canon, conv_err_word, extract_sorted_kv_res};
+
+import codegen.rt_owned.{encode_atom_payload_owned, word_surface_eq};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.heap.{heap_current_live_bytes, heap_release_live};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.objects.{heap_alloc_tuple};
+
+import rt.pam_types.{PamBudget};
+
+import rt.pmap.{heap_alloc_pmap};
+
+import rt.word.{Word, word_atom, word_unit};
+
+import rt.word_atoms.{Ord};
+
+/// Region policy for one Venn region (`leftOnly`, `both`, `rightOnly`) of a `Join3` operation.
+///
+/// ## Variants
+/// - [#drop]: Omit keys falling in this region (`0`).
+/// - [#keep]: Keep original value (`1`).
+/// - [#assertEmpty]: Fail closed with `#assertEmpty` if any key lands here (`2`).
+/// - [#wrapSide]: Tag value with `#left(v)` or `#right(v)` (`3`).
+type JoinRegionPolicy = #drop | #keep | #assertEmpty | #wrapSide;
+
+/// Derives a [PamBudget] mirroring the remaining live-byte ceiling of [heap], if configured.
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+///
+/// ## Returns
+/// `#some(PamBudget)` when `heap.has_max_live_bytes`, else `#none`.
+pam_budget_from_heap(heap: RtHeap) -> #none | #some(PamBudget) {
+  if !heap.has_max_live_bytes { #none } else {
+    live = heap_current_live_bytes(heap);
+    rem = if heap.max_live_bytes >= live then heap.max_live_bytes - live else 0;
+    #some(PamBudget(account_id: 0, unattached_reuses: 0, has_limit: true, max_live_bytes: rem))
+  }
+}
+
+/// Releases temporary words allocated during a join pass.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [tmps]: Temporary words to release.
+///
+/// ## Returns
+/// Updated [RtHeap].
+local release_tmps(heap: RtHeap, tmps: [Word]) -> RtHeap {
+  loop k {
+    initial .ch = heap;
+    while k < tmps.len;
+    ch' = heap_release_live(ch, tmps[k] else #outOfBounds -> word_unit());
+  }.ch
+}
+
+/// Applies one single-sided region policy (`p_left` or `p_right`) to pair `(k, v)`.
+///
+/// ## Params
+/// - [h]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [policy]: Region policy.
+/// - [wrap_tag]: Atom tag for `#wrapSide` (`at.left` or `at.right`).
+/// - [pair]: Key-value pair `(k, v)`.
+/// - [out]: Accumulated output pairs.
+/// - [tmps]: Temporary allocated words.
+///
+/// ## Returns
+/// `(updated_heap, out, tmps, optional_failure)`.
+local apply_side_policy(
+  h: RtHeap,
+  at: AtomTable,
+  policy: JoinRegionPolicy,
+  wrap_tag: int,
+  pair: (Word, Word),
+  out: [(Word, Word)],
+  tmps: [Word],
+) -> (RtHeap, [(Word, Word)], [Word], #none | #some(Word)) = match policy {
+  #drop -> (h, out, tmps, #none),
+  #assertEmpty -> (h, out, tmps, #some(word_atom(at.assert_empty))),
+  #keep -> (h, out.push(pair), tmps, #none),
+  #wrapSide -> match encode_atom_payload_owned(h, wrap_tag, [pair[1]]) {
+    #rtErr(_) -> (h, out, tmps, #some(word_atom(at.alloc_failed))),
+    (h1, wv) -> (h1, out.push((pair[0], wv)), tmps.push(wv), #none),
+  },
+};
+
+/// Runs a sorted two-way merge three-region join (`Join3`) over [left] and [right] in `O(m + n)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [left]: Left collection word.
+/// - [right]: Right collection word.
+/// - [p_left]: Policy for keys only in [left].
+/// - [p_both]: Policy for keys present in both (`#keep` pairs `(lv, rv)`).
+/// - [p_right]: Policy for keys only in [right].
+///
+/// ## Returns
+/// Pair `(updated_heap, result_pmap_or_atom)`.
+zed_jit_join3_owned(
+  heap: RtHeap,
+  at: AtomTable,
+  left: Word,
+  right: Word,
+  p_left: JoinRegionPolicy,
+  p_both: JoinRegionPolicy,
+  p_right: JoinRegionPolicy,
+) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [left, right]) {
+    #some(p) -> p,
+    #none -> match extract_sorted_kv_res(heap, left) {
+      #err(e) -> (heap, conv_err_word(at, e)),
+      #ok(ls) -> match extract_sorted_kv_res(heap, right) {
+        #err(e) -> (heap, conv_err_word(at, e)),
+        #ok(rs) -> {
+          st = loop {
+            initial .h = heap;
+            initial .out: [(Word, Word)] = [];
+            initial .tmps: [Word] = [];
+            initial i = 0;
+            initial j = 0;
+            initial .fail: #none | #some(Word) = #none;
+            while (i < ls.len || j < rs.len) && match fail { #none -> true, #some(_) -> false };
+            side = if i >= ls.len { 1 } else if j >= rs.len { -1 } else {
+              lk = (ls[i] else #outOfBounds -> (word_unit(), word_unit()))[0];
+              rk = (rs[j] else #outOfBounds -> (word_unit(), word_unit()))[0];
+              o: Ord = cmp_words_canon(h, lk, rk);
+              match o { #lt -> -1, #eq -> 0, #gt -> 1 }
+            };
+            if side < 0 {
+              lp = ls[i] else #outOfBounds -> (word_unit(), word_unit());
+              i' = i + 1;
+              r = apply_side_policy(h, at, p_left, at.left, lp, out, tmps);
+              (nh, no, nt, nf) = r;
+              h' = nh;
+              out' = no;
+              tmps' = nt;
+              fail' = nf;
+            } else if side > 0 {
+              rp = rs[j] else #outOfBounds -> (word_unit(), word_unit());
+              j' = j + 1;
+              r = apply_side_policy(h, at, p_right, at.right, rp, out, tmps);
+              (nh, no, nt, nf) = r;
+              h' = nh;
+              out' = no;
+              tmps' = nt;
+              fail' = nf;
+            } else {
+              lp = ls[i] else #outOfBounds -> (word_unit(), word_unit());
+              rp = rs[j] else #outOfBounds -> (word_unit(), word_unit());
+              i' = i + 1;
+              j' = j + 1;
+              (h2, out2, tmps2, fail2) = match p_both {
+                #drop -> (h, out, tmps, fail),
+                #assertEmpty -> (h, out, tmps, #some(word_atom(at.assert_empty))),
+                _ -> match heap_alloc_tuple(h, [lp[1], rp[1]]) {
+                  #rtErr(_) -> (h, out, tmps, #some(word_atom(at.alloc_failed))),
+                  (h1, tup) -> (h1, out.push((lp[0], tup)), tmps.push(tup), fail),
+                },
+              };
+              h' = h2;
+              out' = out2;
+              tmps' = tmps2;
+              fail' = fail2;
+            };
+          };
+          match st.fail {
+            #some(fw) -> (release_tmps(st.h, st.tmps), fw),
+            #none -> {
+              res = or_rt_err(st.h, at, heap_alloc_pmap(st.h, st.out));
+              (h_fin, out_m) = res;
+              (release_tmps(h_fin, st.tmps), out_m)
+            },
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Encodes a diff entry `(key -> #tag(vals))` and appends it to [out] and [tmps].
+///
+/// ## Params
+/// - [h]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [key]: Map key word.
+/// - [tag]: Atom tag (`removed`, `added`, or `changed`).
+/// - [vals]: Payload words.
+/// - [out]: Accumulated output `(k, v)` pairs.
+/// - [tmps]: Allocated temporary handles for cleanup.
+///
+/// ## Returns
+/// Quad `(next_heap, next_out, next_tmps, opt_fail)`.
+local push_diff_entry(
+  h: RtHeap,
+  at: AtomTable,
+  key: Word,
+  tag: int,
+  vals: [Word],
+  out: [(Word, Word)],
+  tmps: [Word],
+) -> (RtHeap, [(Word, Word)], [Word], #none | #some(Word)) {
+  match encode_atom_payload_owned(h, tag, vals) {
+    #rtErr(_) -> (h, out, tmps, #some(word_atom(at.alloc_failed))),
+    (h1, wv) -> (h1, out.push((key, wv)), tmps.push(wv), #none),
+  }
+}
+
+/// Computes structural key-value diff between [left] and [right] (`#removed`, `#changed`, `#added`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [at]: Built-in [AtomTable].
+/// - [left]: Baseline collection word.
+/// - [right]: Updated collection word.
+///
+/// ## Returns
+/// Pair `(updated_heap, diff_pmap_or_atom)`.
+zed_jit_join_diff_owned(heap: RtHeap, at: AtomTable, left: Word, right: Word) -> (RtHeap, Word) {
+  match propagate_borrowed_atoms(heap, at, [left, right]) {
+    #some(p) -> p,
+    #none -> match extract_sorted_kv_res(heap, left) {
+      #err(e) -> (heap, conv_err_word(at, e)),
+      #ok(ls) -> match extract_sorted_kv_res(heap, right) {
+        #err(e) -> (heap, conv_err_word(at, e)),
+        #ok(rs) -> {
+          st = loop {
+            initial .h = heap;
+            initial .out: [(Word, Word)] = [];
+            initial .tmps: [Word] = [];
+            initial i = 0;
+            initial j = 0;
+            initial .fail: #none | #some(Word) = #none;
+            while (i < ls.len || j < rs.len) && match fail { #none -> true, #some(_) -> false };
+            side = if i >= ls.len { 1 } else if j >= rs.len { -1 } else {
+              lk = (ls[i] else #outOfBounds -> (word_unit(), word_unit()))[0];
+              rk = (rs[j] else #outOfBounds -> (word_unit(), word_unit()))[0];
+              match cmp_words_canon(h, lk, rk) { #lt -> -1, #eq -> 0, #gt -> 1 }
+            };
+            if side < 0 {
+              lp = ls[i] else #outOfBounds -> (word_unit(), word_unit());
+              i' = i + 1;
+              (h2, out2, t2, f2) = push_diff_entry(h, at, lp[0], at.removed, [lp[1]], out, tmps);
+              h' = h2;
+              out' = out2;
+              tmps' = t2;
+              fail' = f2;
+            } else if side > 0 {
+              rp = rs[j] else #outOfBounds -> (word_unit(), word_unit());
+              j' = j + 1;
+              (h2, out2, t2, f2) = push_diff_entry(h, at, rp[0], at.added, [rp[1]], out, tmps);
+              h' = h2;
+              out' = out2;
+              tmps' = t2;
+              fail' = f2;
+            } else {
+              lp = ls[i] else #outOfBounds -> (word_unit(), word_unit());
+              rp = rs[j] else #outOfBounds -> (word_unit(), word_unit());
+              i' = i + 1;
+              j' = j + 1;
+              if !word_surface_eq(h, lp[1], rp[1]) {
+                (h2, out2, t2, f2) = push_diff_entry(h, at, lp[0], at.changed, [lp[1], rp[1]], out, tmps);
+                h' = h2;
+                out' = out2;
+                tmps' = t2;
+                fail' = f2;
+              };
+            };
+          };
+          match st.fail {
+            #some(fw) -> (release_tmps(st.h, st.tmps), fw),
+            #none -> {
+              (h_fin, out_m) = or_rt_err(st.h, at, heap_alloc_pmap(st.h, st.out));
+              (release_tmps(h_fin, st.tmps), out_m)
+            },
+          }
+        },
+      },
+    },
+  }
+}

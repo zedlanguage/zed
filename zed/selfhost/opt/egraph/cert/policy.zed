@@ -1,0 +1,219 @@
+//! Live `CertJustification`, `CertStep`, and `EGraphCert` constructors for certificate emission.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert.rs (`verify.egraph_verify.policy` bridge) in pure
+//! `SyntaxMode::DotAssign` Zed, constructing real `verify.egraph_verify.types.EGraphCert` values directly
+//! replayable by `verify.egraph_verify.replay.verify_egraph_cert`.
+//!
+//! Invariants: `egraph_cert_build` stamps `cert_digest` via live `egraph_cert_with_computed_digest`; the
+//! empty sentinels are used only as array fallbacks and error returns. Complexity: $O(1)$ per constructor;
+//! $O(n)$ in the certificate size for digest computation.
+
+import hash.digest.{digest_zero};
+
+import opt.egraph.cert.term.{cert_sort_of_tag};
+
+import verify.egraph_verify.codec.{egraph_cert_with_computed_digest};
+
+import verify.egraph_verify.term.{CertNode};
+
+import verify.egraph_verify.types.{
+  CertJustification,
+  CertLawFlags,
+  CertRewriteSafety,
+  CertRuleGuard,
+  CertStep,
+  EGraphCert,
+  JustConstFold,
+  JustRule,
+  OptTraceWitness,
+  TraceOrderPreservationWitness,
+  VarSortEntry,
+  VersionPreservationEntry,
+  flag_valid_mask,
+  law_flags_exact_default,
+  safety_from_tag,
+};
+
+import zir.arr.{get_int};
+
+import zir.ddg_rank.{VersionRank};
+
+// --- Safety & Guard Converters ---
+
+/// Converts an integer rewrite-safety tag (`0..=2`) to live `CertRewriteSafety`.
+///
+/// ## Params
+/// - [tag]: safety tag (`0=SecretSafe`, `1=PublicOnly`, `2=EliminatesWipe`).
+///
+/// ## Returns
+/// Matching `CertRewriteSafety`.
+cert_safety_of_tag(tag: int) -> CertRewriteSafety = match safety_from_tag(tag) {
+  #none -> #crsSecretSafe,
+  #some(s) -> s,
+};
+
+/// Converts an integer rule-guard tag (`0..=3`) to live `CertRuleGuard`.
+///
+/// ## Params
+/// - [tag]: guard tag (`0=Always`, `1=NonFloatClass`, `2=FloatClassOnly`, `3=NoWipeInMatched`).
+///
+/// ## Returns
+/// Matching `CertRuleGuard`.
+cert_guard_of_tag(tag: int) -> CertRuleGuard = if tag == 0 { #crgAlways } else if tag == 1 {
+  #crgNonFloatClass
+} else if tag == 2 { #crgFloatClassOnly } else { #crgNoWipeInMatched };
+
+// --- Live `CertJustification`, `CertStep`, and `EGraphCert` Constructors ---
+
+/// Constructs live `CertJustification::Reflexivity`.
+cj_refl() -> CertJustification = #cjReflexivity;
+
+/// Constructs live `CertJustification::Rule`.
+///
+/// ## Params
+/// - [rule_id]: stable rule identifier.
+/// - [forward]: direction flag (`true` for `lhs -> rhs`).
+/// - [safety]: `CertRewriteSafety` tag (`0..=2`).
+///
+/// ## Returns
+/// Live `CertJustification`.
+cj_rule(rule_id: int, forward: bool, safety: int) -> CertJustification = #cjRule(
+  JustRule(rule_id:, forward:, safety: cert_safety_of_tag(safety)),
+);
+
+/// Constructs live `CertJustification::ConstantFold`.
+///
+/// ## Params
+/// - [forward]: direction flag (`true` for `lhs -> rhs`).
+/// - [safety]: `CertRewriteSafety` tag (`0..=2`).
+///
+/// ## Returns
+/// Live `CertJustification`.
+cj_const_fold(forward: bool, safety: int) -> CertJustification = #cjConstantFold(
+  JustConstFold(forward:, safety: cert_safety_of_tag(safety)),
+);
+
+/// Constructs live `CertJustification::AcCanonicalize`.
+///
+/// ## Params
+/// - [forward]: direction flag (`true` for `lhs -> rhs`).
+///
+/// ## Returns
+/// Live `CertJustification`.
+cj_ac_canon(forward: bool) -> CertJustification = #cjAcCanonicalize(forward);
+
+/// Constructs live `CertJustification::Congruence`.
+///
+/// ## Params
+/// - [child_proofs]: earlier step indices or `self_equal_step()` per child.
+///
+/// ## Returns
+/// Live `CertJustification`.
+cj_congruence(child_proofs: [int]) -> CertJustification = #cjCongruence(child_proofs);
+
+/// Constructs live `CertJustification::Chain`.
+///
+/// ## Params
+/// - [step_ids]: strictly earlier step indices forming a transitive equality chain.
+///
+/// ## Returns
+/// Live `CertJustification`.
+cj_chain(step_ids: [int]) -> CertJustification = #cjChain(step_ids);
+
+/// Returns an empty sentinel `CertStep` for typed array-indexing fallbacks.
+cert_step_empty() -> CertStep = CertStep(lhs: 0, rhs: 0, justification: #cjReflexivity);
+
+/// Returns an empty sentinel `VersionPreservationEntry` for typed array-indexing fallbacks.
+vpe_empty() -> VersionPreservationEntry = VersionPreservationEntry(
+  after_value: 0,
+  before_value: 0,
+  expected_rank: VersionRank(epoch: 0, step: 0),
+);
+
+/// Returns an empty sentinel `TraceOrderPreservationWitness`.
+trace_witness_empty() -> TraceOrderPreservationWitness = TraceOrderPreservationWitness(
+  before_module_alpha_hash: digest_zero(),
+  before_trace_cert_digest: digest_zero(),
+  after_module_alpha_hash: digest_zero(),
+  after_trace_cert_digest: digest_zero(),
+  preserved_versions: [],
+);
+
+/// Returns an empty sentinel `EGraphCert` for error returns.
+egraph_cert_empty() -> EGraphCert = EGraphCert(
+  terms: [],
+  initial_root: 0,
+  final_root: 0,
+  secret_vars: [],
+  secret_roots: [],
+  active_flags: law_flags_exact_default(),
+  steps: [],
+  trace_preservation: #none,
+  var_sorts: [],
+  cert_digest: digest_zero(),
+);
+
+/// Zips parallel `(var_sort_ids, var_sort_vals)` into live `VarSortEntry` records.
+///
+/// ## Params
+/// - [ids]: strictly ascending variable indices.
+/// - [vals]: parallel `CertSort` wire tags (`1..=6`).
+///
+/// ## Returns
+/// Array of live `VarSortEntry` records.
+local zip_var_sorts(ids: [int], vals: [int]) -> [VarSortEntry] {
+  n = if ids.len < vals.len then ids.len else vals.len;
+  loop i {
+    initial .out: [VarSortEntry] = [];
+    while i < n;
+    vid = get_int(ids, i, 0);
+    sv = get_int(vals, i, 6);
+    out' = out.push(VarSortEntry(var_id: vid, sort: cert_sort_of_tag(sv)));
+  }.out
+}
+
+/// Constructs a live `EGraphCert` and stamps its canonical BLAKE3-256 `cert_digest`.
+///
+/// ## Params
+/// - [terms]: post-ordered `CertNode` arena.
+/// - [initial_root]: initial root `CertTermId`.
+/// - [final_root]: final root `CertTermId`.
+/// - [secret_vars]: strictly ascending secret `Var` indices.
+/// - [secret_roots]: strictly ascending explicit secret root `CertTermId`s.
+/// - [active_flags]: active `CertLawFlags` bitmask.
+/// - [steps]: ordered `CertStep` proof sequence.
+/// - [has_trace]: `true` when [trace_preservation] is attached.
+/// - [trace_preservation]: optional `TraceOrderPreservationWitness`.
+/// - [var_sort_ids]: strictly ascending variable indices.
+/// - [var_sort_vals]: parallel `CertSort` tags.
+///
+/// ## Returns
+/// Live digest-stamped `EGraphCert` directly replayable by `verify_egraph_cert`.
+egraph_cert_build(
+  terms: [CertNode],
+  initial_root: int,
+  final_root: int,
+  secret_vars: [int],
+  secret_roots: [int],
+  active_flags: int,
+  steps: [CertStep],
+  has_trace: bool,
+  trace_preservation: TraceOrderPreservationWitness,
+  var_sort_ids: [int],
+  var_sort_vals: [int],
+) -> EGraphCert {
+  tw: OptTraceWitness = if has_trace then #some(trace_preservation) else #none;
+  raw = EGraphCert(
+    terms:,
+    initial_root:,
+    final_root:,
+    secret_vars:,
+    secret_roots:,
+    active_flags: CertLawFlags(bits: bitAnd(active_flags, flag_valid_mask())),
+    steps:,
+    trace_preservation: tw,
+    var_sorts: zip_var_sorts(var_sort_ids, var_sort_vals),
+    cert_digest: digest_zero(),
+  );
+  egraph_cert_with_computed_digest(raw)
+}

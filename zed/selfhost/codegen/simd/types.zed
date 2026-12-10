@@ -1,0 +1,350 @@
+//! Exhaustive target-checked SIMD descriptors, exact Euclidean `FastDivParams`, and validation errors.
+//!
+//! Mirrors: crates/zed-codegen/src/simd/types.rs
+
+import codegen.s3_core.error.{CodegenError};
+
+import codegen.strategy.targets.{TargetKind};
+
+import rt.word_atoms.{i64_to_u64_bits, mask_u64, u64_bits_to_i64, u64_max};
+
+/// Canonical BLAKE3 domain tag for `SimdKernelPlan.plan_digest`.
+SIMD_KERNEL_PLAN_DOMAIN = "zed.codegen.simd_kernel_plan.v1";
+
+/// Native SIMD scalar element type lowered to 128-bit SIMD vectors (`F64X2`, `F32X4`, `I64X2`, `I32X4`).
+///
+/// ## Variants
+/// - [#f64]: IEEE-754 binary64 float (`64` bits, `2` lanes, tag `1`).
+/// - [#f32]: IEEE-754 binary32 float (`32` bits, `4` lanes, tag `2`).
+/// - [#i64]: Signed 64-bit integer (`64` bits, `2` lanes, tag `3`).
+/// - [#i32]: Signed 32-bit integer (`32` bits, `4` lanes, tag `4`).
+type SimdElem = #f64 | #f32 | #i64 | #i32;
+
+/// Returns bit width of one scalar element (`32` or `64`).
+///
+/// ## Params
+/// - [e]: SIMD element type.
+///
+/// ## Returns
+/// `64` for `#f64`/`#i64`, `32` for `#f32`/`#i32`.
+simd_elem_bit_width(e: SimdElem) -> int = match e { #f64 -> 64, #i64 -> 64, #f32 -> 32, #i32 -> 32 };
+
+/// Returns byte size of one scalar element (`4` or `8`).
+///
+/// ## Params
+/// - [e]: SIMD element type.
+///
+/// ## Returns
+/// `8` or `4`.
+simd_elem_byte_size(e: SimdElem) -> int = simd_elem_bit_width(e) div 8;
+
+/// Returns lane count per 128-bit SIMD vector (`2` or `4`).
+///
+/// ## Params
+/// - [e]: SIMD element type.
+///
+/// ## Returns
+/// `2` or `4`.
+simd_elem_lanes_128(e: SimdElem) -> int = match e { #f64 -> 2, #i64 -> 2, #f32 -> 4, #i32 -> 4 };
+
+/// Returns `true` for floating-point element carriers (`#f64`, `#f32`).
+///
+/// ## Params
+/// - [e]: SIMD element type.
+///
+/// ## Returns
+/// `true` iff floating-point.
+simd_elem_is_float(e: SimdElem) -> bool = match e {
+  #f64 -> true,
+  #f32 -> true,
+  #i64 -> false,
+  #i32 -> false,
+};
+
+/// Returns canonical byte discriminant (`1..=4`) for [e].
+///
+/// ## Params
+/// - [e]: SIMD element type.
+///
+/// ## Returns
+/// Tag in `1..=4`.
+simd_elem_tag(e: SimdElem) -> int = match e { #f64 -> 1, #f32 -> 2, #i64 -> 3, #i32 -> 4 };
+
+/// Tail-handling strategy encoded on a [SimdKernelOp].
+///
+/// ## Variants
+/// - [#evlPredicated]: EVL lane-predicated tail (`1`).
+/// - [#maskedLoop]: Lane-masked vector tail (`2`).
+/// - [#scalarEpilogue]: Scalar remainder epilogue (`3`).
+type SimdTailMode = #evlPredicated | #maskedLoop | #scalarEpilogue;
+
+/// Returns canonical byte discriminant (`1..=3`) for [t].
+///
+/// ## Params
+/// - [t]: Tail mode.
+///
+/// ## Returns
+/// Tag in `1..=3`.
+simd_tail_mode_tag(t: SimdTailMode) -> int = match t {
+  #evlPredicated -> 1,
+  #maskedLoop -> 2,
+  #scalarEpilogue -> 3,
+};
+
+/// Binary elementwise vector operation for straight-line SLP packed kernels.
+///
+/// ## Variants
+/// - [#add]: Elementwise addition (`1`).
+/// - [#sub]: Elementwise subtraction (`2`).
+/// - [#mul]: Elementwise multiplication (`3`).
+type SimdVecBinOp = #add | #sub | #mul;
+
+/// Returns canonical byte discriminant (`1..=3`) for [op].
+///
+/// ## Params
+/// - [op]: Binary vector op.
+///
+/// ## Returns
+/// Tag in `1..=3`.
+simd_vec_bin_op_tag(op: SimdVecBinOp) -> int = match op { #add -> 1, #sub -> 2, #mul -> 3 };
+
+/// Exact hoisted Euclidean `FastDiv` multiply-shift parameters for positive divisor `1 <= d <= i64::MAX`.
+///
+/// ## Fields
+/// - [divisor]: Proved positive divisor (`>= 1`).
+/// - [is_power_of_two]: `true` iff `divisor == 1 << pow2_shift`.
+/// - [pow2_shift]: Exact shift (`0..=62`) when power of two, else `0`.
+/// - [magic_mul]: Granlund-Montgomery unsigned `u64` ceiling multiplier (`m_full - 2^64`).
+/// - [post_shift]: Post-multiply right shift (`l - 1` in `1..=62`).
+/// - [bias_quot]: Precomputed unsigned bias quotient `floor(2^63 / divisor)`.
+/// - [bias_rem]: Precomputed unsigned bias remainder `2^63 mod divisor`.
+struct FastDivParams {
+  divisor: int,
+  is_power_of_two: bool,
+  pow2_shift: int,
+  magic_mul: int,
+  post_shift: int,
+  bias_quot: int,
+  bias_rem: int,
+}
+
+/// Fail-closed lowering, validation, target-blocker, or runtime bounds error for SIMD kernels.
+///
+/// ## Variants
+/// - [#invalidSymbol]..[#codegen]: All 10 variants of `SimdLowerError`.
+type SimdLowerError = #invalidSymbol(Utf8String)
+  | #targetBlocker(TargetKind, Utf8String, Utf8String)
+  | #nonAffineSwizzleBlocked
+  | #cryptosafeFloatForbidden(SimdElem)
+  | #nonPositiveFastDivisor(int)
+  | #invalidFastDivParams(int)
+  | #invalidSlpLanes(SimdElem, int)
+  | #executionMismatch(Utf8String)
+  | #outOfBounds(int, int)
+  | #codegen(CodegenError);
+
+/// Counts trailing zero bits of positive integer [d] (`0..=62`).
+///
+/// ## Params
+/// - [d]: Positive integer.
+///
+/// ## Returns
+/// Trailing zero bit count.
+local ctz_pos(d: int) -> int {
+  loop k {
+    initial .tz = 0;
+    initial done = false;
+    while k < 63 && !done;
+    if bitAnd(shr(d, k), 1) == 0 {
+      tz' = tz + 1;
+    } else {
+      done' = true;
+    };
+  }.tz
+}
+
+/// Counts minimum bit width `64 - leading_zeros(x)` of non-negative 64-bit integer [x].
+///
+/// ## Params
+/// - [x]: Non-negative integer.
+///
+/// ## Returns
+/// Bit length in `0..=64`.
+local bit_len_u64(x: int) -> int {
+  loop k {
+    initial .w = 0;
+    initial cur = x;
+    while k < 64 && cur > 0;
+    w' = w + 1;
+    cur' = shr(cur, 1);
+  }.w
+}
+
+/// Computes exact Euclidean multiply-shift [FastDivParams] for `divisor >= 1`.
+///
+/// Matches Rust `FastDivParams::compute` bit-for-bit across all positive signed 64-bit divisors.
+///
+/// ## Params
+/// - [divisor]: Positive signed 64-bit divisor (`>= 1`).
+///
+/// ## Returns
+/// `#ok(FastDivParams)` or `#err(#nonPositiveFastDivisor(divisor))`.
+fast_div_params_compute(divisor: int) -> #ok(FastDivParams) | #err(SimdLowerError) {
+  if divisor <= 0 { #err(#nonPositiveFastDivisor(divisor)) } else {
+    bias = shl(1, 63);
+    bias_quot = bias div divisor;
+    bias_rem = bias - bias_quot * divisor;
+    is_pow2 = bitAnd(divisor, divisor - 1) == 0;
+    if is_pow2 {
+      #ok(
+        FastDivParams(
+          divisor:,
+          is_power_of_two: true,
+          pow2_shift: ctz_pos(divisor),
+          magic_mul: 0,
+          post_shift: 0,
+          bias_quot:,
+          bias_rem:,
+        ),
+      )
+    } else {
+      l = bit_len_u64(divisor - 1);
+      sh = if l >= 0 then 64 + l else 64;
+      m_full = shl(1, sh) div divisor + 1;
+      magic_mul = mask_u64(m_full - shl(1, 64));
+      post_shift = l - 1;
+      #ok(
+        FastDivParams(
+          divisor:,
+          is_power_of_two: false,
+          pow2_shift: 0,
+          magic_mul:,
+          post_shift:,
+          bias_quot:,
+          bias_rem:,
+        ),
+      )
+    }
+  }
+}
+
+/// Re-verifies that every field of [p] matches `fast_div_params_compute(p.divisor)`.
+///
+/// ## Params
+/// - [p]: Parameters to validate.
+///
+/// ## Returns
+/// `#ok` or `#err(SimdLowerError)`.
+fast_div_params_validate(p: FastDivParams) -> #ok | #err(SimdLowerError) {
+  match fast_div_params_compute(p.divisor) {
+    #err(e) -> #err(e),
+    #ok(exp) -> {
+      ok = p.is_power_of_two == exp.is_power_of_two
+        && p.pow2_shift == exp.pow2_shift
+        && p.magic_mul == exp.magic_mul
+        && p.post_shift == exp.post_shift
+        && p.bias_quot == exp.bias_quot
+        && p.bias_rem == exp.bias_rem;
+      if ok then #ok else #err(#invalidFastDivParams(p.divisor))
+    },
+  }
+}
+
+/// Reference zero-division evaluator bit-identical to `(a.div_euclid(d), a.rem_euclid(d))`.
+///
+/// ## Params
+/// - [p]: Validated [FastDivParams].
+/// - [dividend]: Signed 64-bit dividend.
+///
+/// ## Returns
+/// Pair `(quotient, remainder)`.
+fast_div_params_eval_ref(p: FastDivParams, dividend: int) -> (int, int) {
+  if p.is_power_of_two {
+    q = dividend div p.divisor else #divByZero -> 0;
+    r = dividend - q * p.divisor;
+    (q, r)
+  } else {
+    d = p.divisor;
+    u = bitXor(i64_to_u64_bits(dividend), shl(1, 63));
+    t = mask_u64(shr(u * p.magic_mul, 64));
+    raw_ps = p.post_shift;
+    ps = if raw_ps >= 0 then raw_ps else 0;
+    q_u = shr(shr(u - t, 1) + t, ps);
+    r_u = mask_u64(u - mask_u64(q_u * d));
+    borrow = if r_u < p.bias_rem then 1 else 0;
+    q = u64_bits_to_i64(mask_u64(q_u - p.bias_quot - borrow));
+    r_raw = if r_u < p.bias_rem { mask_u64(r_u - p.bias_rem + d) } else { mask_u64(r_u - p.bias_rem) };
+    (q, u64_bits_to_i64(r_raw))
+  }
+}
+
+/// Exhaustive set of 8 native SIMD and transform kernels lowered by `codegen.simd`.
+///
+/// ## Variants
+/// - [#mapAffine]: `(elem, scale_bits, bias_bits, tail)`.
+/// - [#axpy]: `(elem, tail)`.
+/// - [#stencil1D3Pt]: `(elem, w_left_bits, w_center_bits, w_right_bits, tail)`.
+/// - [#canonicalTreeReduceSum]: `(elem)`.
+/// - [#slpPackedBinOp]: `(elem, op, lanes)`.
+/// - [#maskedEvlCopyScale]: `(elem, scale_bits)`.
+/// - [#fastDivLoop]: `(params)`.
+/// - [#unsignedBoundsRead]: `(elem_is_i64)`.
+type SimdKernelOp = #mapAffine(SimdElem, int, int, SimdTailMode)
+  | #axpy(SimdElem, SimdTailMode)
+  | #stencil1D3Pt(SimdElem, int, int, int, SimdTailMode)
+  | #canonicalTreeReduceSum(SimdElem)
+  | #slpPackedBinOp(SimdElem, SimdVecBinOp, int)
+  | #maskedEvlCopyScale(SimdElem, int)
+  | #fastDivLoop(FastDivParams)
+  | #unsignedBoundsRead(bool);
+
+/// Returns the element carrier when [op] operates on a typed SIMD lane carrier.
+///
+/// ## Params
+/// - [op]: Kernel operation.
+///
+/// ## Returns
+/// `#some(SimdElem)` or `#none`.
+simd_kernel_op_elem(op: SimdKernelOp) -> #none | #some(SimdElem) = match op {
+  #mapAffine(e, _, _, _) -> #some(e),
+  #axpy(e, _) -> #some(e),
+  #stencil1D3Pt(e, _, _, _, _) -> #some(e),
+  #canonicalTreeReduceSum(e) -> #some(e),
+  #slpPackedBinOp(e, _, _) -> #some(e),
+  #maskedEvlCopyScale(e, _) -> #some(e),
+  #fastDivLoop(_) -> #none,
+  #unsignedBoundsRead(_) -> #none,
+};
+
+/// Returns the requested [SimdTailMode] of [op] if applicable.
+///
+/// ## Params
+/// - [op]: Kernel operation.
+///
+/// ## Returns
+/// `#some(SimdTailMode)` or `#none`.
+simd_kernel_op_tail_mode(op: SimdKernelOp) -> #none | #some(SimdTailMode) = match op {
+  #mapAffine(_, _, _, t) -> #some(t),
+  #axpy(_, t) -> #some(t),
+  #stencil1D3Pt(_, _, _, _, t) -> #some(t),
+  #maskedEvlCopyScale(_, _) -> #some(#maskedLoop),
+  _ -> #none,
+};
+
+/// Returns `true` when [op] requires native SIMD vector registers.
+///
+/// ## Params
+/// - [op]: Kernel operation.
+///
+/// ## Returns
+/// `true` iff [simd_kernel_op_elem] is `#some`.
+simd_kernel_op_requires_simd(op: SimdKernelOp) -> bool = match simd_kernel_op_elem(op) {
+  #some(_) -> true,
+  #none -> false,
+};
+
+/// Returns `u64` max bitmask helper for sibling SIMD modules.
+///
+/// ## Returns
+/// `2^64 - 1`.
+simd_u64_mask() -> int = u64_max();

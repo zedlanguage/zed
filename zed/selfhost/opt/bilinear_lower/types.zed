@@ -1,0 +1,339 @@
+//! Core types, carrier compatibility, complexity-floor policies, and fail-closed errors for
+//! `BilinearCert`-verified bilinear lowering (`R7-02b/approx-math`).
+//!
+//! Mirrors: crates/zed-opt/src/bilinear_lower/types.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Compile-time tensor-rank search and border-rank degenerations are refused fail-closed.
+//! - Strassen–Winograd crossover dimension must satisfy $2 \le n \le 2^{48}$.
+//! - Strict IEEE 754 float carriers never admit silent bilinear rewrites.
+
+import hash.digest.{Digest};
+
+import num.rat.{Rat};
+
+import opt.bilinear_lower.num_ext.{int_coprime_u64};
+
+import verify.bilinear.types.{BilinearError, BilinearReport, RingScope};
+
+import verify.fptaylor.{ErrorBudget, FpFormat, FpTaylorCert, FpTaylorError, OptRat, RatInterval};
+
+/// BLAKE3 domain tag for canonical exact-ring bilinear lowering decisions.
+///
+/// ## Returns
+/// `"zed.opt.bilinear_lower.v1"`.
+bilinear_lower_domain() -> Utf8String = "zed.opt.bilinear_lower.v1";
+
+/// BLAKE3 domain tag for `@approx` + `FPTaylor`-certified float Strassen bundles.
+///
+/// ## Returns
+/// `"zed.opt.float_strassen.v1"`.
+float_strassen_domain() -> Utf8String = "zed.opt.float_strassen.v1";
+
+/// Normative maximum materialized collection size in Zed ($2^{48}$); crossovers above this threshold are
+/// galactic and statically refused (`design/05-03`).
+///
+/// ## Returns
+/// `281474976710656` ($2^{48}$).
+max_zed_collection_len() -> int = shl(1, 48);
+
+/// Checked-in finite bilinear reduction schemes admitted by `zed-opt`.
+///
+/// ## Variants
+/// - [#gaussComplex3Mul]: Gauss complex multiplication (`2x2 -> 2`, $R = 3$, $D = 1$).
+/// - [#deGrooteQuat8Mul]: de Groote / Howell–Lafon quaternion multiplication (`4x4 -> 4`, $R = 8$, $D = 2$).
+/// - [#karatsuba2Limb]: Karatsuba degree-1 polynomial multiplication (`2x2 -> 3`, $R = 3$, $D = 1$).
+/// - [#toomCook3Way]: Toom–Cook 3-way degree-2 polynomial multiplication (`3x3 -> 5`, $R = 5$, $D = 6$).
+/// - [#strassenWinograd2x2]: Strassen–Winograd 2x2 block matmul (`4x4 -> 4`, $R = 7$, $D = 1$).
+type BilinearSchemeKind = #gaussComplex3Mul
+  | #deGrooteQuat8Mul
+  | #karatsuba2Limb
+  | #toomCook3Way
+  | #strassenWinograd2x2;
+
+/// Returns the complete ordered array of all 5 checked-in [BilinearSchemeKind] schemes.
+///
+/// ## Returns
+/// 5-element array matching `BilinearSchemeKind::ALL`.
+bilinear_scheme_kind_all() -> [BilinearSchemeKind] = [
+  #gaussComplex3Mul,
+  #deGrooteQuat8Mul,
+  #karatsuba2Limb,
+  #toomCook3Way,
+  #strassenWinograd2x2,
+];
+
+/// Returns the canonical tag byte (`1..=5`) for BLAKE3 domain hashing of [scheme].
+///
+/// ## Params
+/// - [scheme]: Checked-in [BilinearSchemeKind].
+///
+/// ## Returns
+/// Canonical byte tag matching `BilinearSchemeKind::tag`.
+bilinear_scheme_kind_tag(scheme: BilinearSchemeKind) -> int = match scheme {
+  #gaussComplex3Mul -> 1,
+  #deGrooteQuat8Mul -> 2,
+  #karatsuba2Limb -> 3,
+  #toomCook3Way -> 4,
+  #strassenWinograd2x2 -> 5,
+};
+
+/// Returns the expected bilinear rank $R$ (scalar/block multiplication count) for [scheme].
+///
+/// ## Params
+/// - [scheme]: Checked-in [BilinearSchemeKind].
+///
+/// ## Returns
+/// Exact rank $R \in \{3, 5, 7, 8\}$.
+bilinear_scheme_kind_expected_rank(scheme: BilinearSchemeKind) -> int = match scheme {
+  #gaussComplex3Mul -> 3,
+  #karatsuba2Limb -> 3,
+  #toomCook3Way -> 5,
+  #strassenWinograd2x2 -> 7,
+  #deGrooteQuat8Mul -> 8,
+};
+
+/// Returns the expected exact denominator $D$ for [scheme] ($D = 1$ is ring-universal).
+///
+/// ## Params
+/// - [scheme]: Checked-in [BilinearSchemeKind].
+///
+/// ## Returns
+/// Exact scale denominator $D \in \{1, 2, 6\}$.
+bilinear_scheme_kind_expected_scale_denom(scheme: BilinearSchemeKind) -> int = match scheme {
+  #gaussComplex3Mul -> 1,
+  #karatsuba2Limb -> 1,
+  #strassenWinograd2x2 -> 1,
+  #deGrooteQuat8Mul -> 2,
+  #toomCook3Way -> 6,
+};
+
+/// Specification for explicit `@approx(...)` float Strassen–Winograd lowering verified via `FPTaylor`.
+///
+/// ## Fields
+/// - [format]: IEEE float rounding format (`#fmtF32` or `#fmtF64`).
+/// - [budget]: User-declared `@approx` error budget (must satisfy $\ge u$).
+/// - [a_domain]: Bounded static domain enclosure for every entry of matrix `A`.
+/// - [b_domain]: Bounded static domain enclosure for every entry of matrix `B`.
+struct FloatStrassenSpec {
+  format: FpFormat,
+  budget: ErrorBudget,
+  a_domain: RatInterval,
+  b_domain: RatInterval,
+}
+
+/// Target numeric carrier governing whether exact-ring or `@approx` bilinear lowering is mathematically
+/// sound.
+///
+/// ## Variants
+/// - [#exactInt]: Arbitrary-precision exact integers `int` (char 0; exact division by $D > 0$).
+/// - [#exactRat]: Exact rationals `rat` (field of char 0; every $D > 0$ invertible).
+/// - [#modRing]: Modular integer ring $\mathbb{Z} / m\mathbb{Z}$ ($m \ge 2$ and $\gcd(m, D) = 1$).
+/// - [#generalCommRing]: Abstract commutative ring (only $D = 1$ admitted).
+/// - [#strictIeeeF64]: Strict IEEE 754 `f64` (forbids silent bilinear rewrites).
+/// - [#strictIeeeF32]: Strict IEEE 754 `f32` (forbids silent bilinear rewrites).
+/// - [#approxFloat]: Explicit `@approx(...)` IEEE float opt-in carrying [FloatStrassenSpec].
+type AlgebraicCarrier = #exactInt
+  | #exactRat
+  | #modRing(int)
+  | #generalCommRing
+  | #strictIeeeF64
+  | #strictIeeeF32
+  | #approxFloat(FloatStrassenSpec);
+
+/// Returns `true` iff exact [carrier] admits an exact bilinear identity with positive denominator/scale
+/// [required_scale].
+///
+/// Mirrors `AlgebraicCarrier::supports_exact_scale` faithfully, rejecting non-positive scales, `modulus < 2`,
+/// non-`u64` scales in `#modRing`, and float carriers.
+///
+/// ## Params
+/// - [carrier]: Target [AlgebraicCarrier].
+/// - [required_scale]: Required positive scale $D \ge 1$.
+///
+/// ## Returns
+/// `true` iff exact division or inversion by [required_scale] holds in [carrier].
+carrier_supports_exact_scale(carrier: AlgebraicCarrier, required_scale: int) -> bool = if required_scale
+  <= 0 { false } else {
+  match carrier {
+    #exactInt -> true,
+    #exactRat -> true,
+    #generalCommRing -> required_scale == 1,
+    #modRing(modulus) -> int_coprime_u64(modulus, required_scale),
+    #strictIeeeF64 -> false,
+    #strictIeeeF32 -> false,
+    #approxFloat(_) -> false,
+  }
+};
+
+/// Returns the canonical tag byte (`1..=7`) for BLAKE3 domain hashing of [carrier].
+///
+/// ## Params
+/// - [carrier]: Target [AlgebraicCarrier].
+///
+/// ## Returns
+/// Canonical byte tag matching `AlgebraicCarrier::tag`.
+algebraic_carrier_tag(carrier: AlgebraicCarrier) -> int = match carrier {
+  #exactInt -> 1,
+  #exactRat -> 2,
+  #modRing(_) -> 3,
+  #generalCommRing -> 4,
+  #strictIeeeF64 -> 5,
+  #strictIeeeF32 -> 6,
+  #approxFloat(_) -> 7,
+};
+
+/// Complexity-floor and crossover policy governing bilinear lowering admission.
+///
+/// ## Fields
+/// - [strassen_crossover_n]: Explicit `@equivalent` crossover dimension ($2 \le n \le 2^{48}$).
+/// - [is_cryptosafe]: Whether `@cryptosafe` restrictions forbid `@approx` float shortcuts.
+/// - [allow_tensor_rank_search]: Must remain `false` (compile-time tensor-rank search forbidden).
+/// - [allow_border_rank]: Must remain `false` (border-rank $\varepsilon \to 0$ degenerations forbidden).
+struct BilinearLoweringPolicy {
+  strassen_crossover_n: int,
+  is_cryptosafe: bool,
+  allow_tensor_rank_search: bool,
+  allow_border_rank: bool,
+}
+
+/// Constructs the normative [BilinearLoweringPolicy] with strict complexity floors enabled.
+///
+/// ## Params
+/// - [strassen_crossover_n]: Explicit `@equivalent` Strassen crossover dimension.
+/// - [is_cryptosafe]: Whether `@cryptosafe` restrictions apply.
+///
+/// ## Returns
+/// Populated [BilinearLoweringPolicy] matching `BilinearLoweringPolicy::standard`.
+bilinear_policy_standard(
+  strassen_crossover_n: int,
+  is_cryptosafe: bool,
+) -> BilinearLoweringPolicy = BilinearLoweringPolicy(
+  strassen_crossover_n:,
+  is_cryptosafe:,
+  allow_tensor_rank_search: false,
+  allow_border_rank: false,
+);
+
+/// Reason a matrix multiplication remained schoolbook rather than rewriting to Strassen.
+///
+/// ## Variants
+/// - [#belowEquivalentCrossover]: Problem dimension `problem_size < strassen_crossover_n`.
+type SchoolbookReason = #belowEquivalentCrossover;
+
+/// Verified `FPTaylor` certificate bundle proving `@approx` float Strassen–Winograd meets the declared error
+/// budget across all 4 output entries `c0..c3`.
+///
+/// ## Fields
+/// - [format]: Verified float format (`#fmtF32` or `#fmtF64`).
+/// - [bilinear_cert_digest]: Underlying `BilinearCert` canonical digest.
+/// - [entry_certs]: Four independently replayed `FpTaylorCert`s for `c0..c3`.
+/// - [max_abs_error]: Worst-case proved absolute rounding error across `c0..c3`.
+/// - [max_rel_error]: Worst-case proved relative rounding error (when $0 \notin C_{ij}$ for all 4).
+/// - [bundle_digest]: Framed BLAKE3 digest binding the bilinear cert, all 4 `fptaylor_cert_digest`s, and
+///   error bounds.
+struct FloatStrassenCertBundle {
+  format: FpFormat,
+  bilinear_cert_digest: Digest,
+  entry_certs: [FpTaylorCert],
+  max_abs_error: Rat,
+  max_rel_error: OptRat,
+  bundle_digest: Digest,
+}
+
+/// Optional [FloatStrassenCertBundle] avoiding bare `#none` mixed with heap structs.
+///
+/// ## Variants
+/// - [#noFloatBundle]: Exact-ring lowering carrying no `FPTaylor` float bundle.
+/// - [#someFloatBundle]: `@approx` float Strassen lowering carrying its verified bundle.
+type OptFloatStrassenBundle = #noFloatBundle | #someFloatBundle(FloatStrassenCertBundle);
+
+/// Payload for a certified rewrite to a checked-in `BilinearCert` scheme.
+///
+/// ## Fields
+/// - [scheme]: Selected [BilinearSchemeKind].
+/// - [cert_digest]: Canonical `Domain::Cert` BLAKE3 digest from `verify_bilinear_cert`.
+/// - [rank_count]: Verified bilinear rank $R$.
+/// - [scale_denom]: Verified positive exact scale/denominator $D$.
+/// - [ring_scope]: Algebraic `RingScope` returned by verification.
+/// - [float_bundle]: Present iff lowered for `@approx` IEEE float with `FPTaylor` proof bundle.
+/// - [decision_digest]: Canonical BLAKE3 digest over the full lowering decision.
+struct LowerToSchemeData {
+  scheme: BilinearSchemeKind,
+  cert_digest: Digest,
+  rank_count: int,
+  scale_denom: int,
+  ring_scope: RingScope,
+  float_bundle: OptFloatStrassenBundle,
+  decision_digest: Digest,
+}
+
+/// Payload for staying on schoolbook $O(n^3)$ multiplication below `@equivalent` crossover.
+///
+/// ## Fields
+/// - [reason]: Exact [SchoolbookReason] schoolbook was kept.
+/// - [problem_size]: Matrix dimension $n$.
+/// - [crossover_n]: Configured `@equivalent` crossover threshold.
+/// - [decision_digest]: Canonical BLAKE3 digest over the decision.
+struct KeepSchoolbookData {
+  reason: SchoolbookReason,
+  problem_size: int,
+  crossover_n: int,
+  decision_digest: Digest,
+}
+
+/// Certified bilinear lowering decision returned by `verify_and_lower_bilinear`.
+///
+/// ## Variants
+/// - [#lowerToScheme]: Certified rewrite to a checked-in `BilinearCert` scheme.
+/// - [#keepSchoolbook]: Stayed on schoolbook multiplication below `@equivalent` crossover.
+type BilinearLoweringDecision = #lowerToScheme(LowerToSchemeData) | #keepSchoolbook(KeepSchoolbookData);
+
+/// Verified audit report returned by `verify_custom_bilinear_cert` (`verify.bilinear.types.BilinearReport`).
+type BilinearCertReport = BilinearReport;
+
+/// Fail-closed validation and verification errors for bilinear lowering.
+///
+/// Mirrors every variant of `zed_opt::bilinear_lower::BilinearLowerError` 1-to-1.
+///
+/// ## Variants
+/// - [#certVerification]: Independent `verify_bilinear_cert` replay rejected the certificate.
+/// - [#fpTaylorVerification]: Independent `FPTaylor` verifier rejected float Strassen.
+/// - [#ringIncompatibility]: Exact scheme requires scale $D$ unsupported by target carrier.
+/// - [#strictFloatForbidden]: Strict IEEE float forbids silent bilinear rewrites by default.
+/// - [#approxFloatUnsupportedScheme]: `@approx` float lowering only supports Strassen–Winograd.
+/// - [#unsupportedFloatFormat]: `@approx` float Strassen requires `#fmtF32` or `#fmtF64`.
+/// - [#budgetBelowUnitRoundoff]: `@approx` budget is below carrier unit roundoff $u$.
+/// - [#cryptosafeApproxForbidden]: `@cryptosafe` forbids approximate float bilinear shortcuts.
+/// - [#complexityFloorViolation]: Policy violated Zed's hard complexity floors.
+/// - [#invalidProblemSize]: Problem size outside `2..=2^48` or input vector length mismatch.
+type BilinearLowerError = #certVerification(BilinearError)
+  | #fpTaylorVerification(FpTaylorError)
+  | #ringIncompatibility(BilinearSchemeKind, int)
+  | #strictFloatForbidden(BilinearSchemeKind)
+  | #approxFloatUnsupportedScheme(BilinearSchemeKind)
+  | #unsupportedFloatFormat(FpFormat)
+  | #budgetBelowUnitRoundoff(FpFormat)
+  | #cryptosafeApproxForbidden
+  | #complexityFloorViolation(Utf8String)
+  | #invalidProblemSize(int);
+
+/// Validates all complexity-floor invariants of [policy] fail-closed.
+///
+/// Mirrors `BilinearLoweringPolicy::validate` in exact check order and error strings.
+///
+/// ## Params
+/// - [policy]: Candidate [BilinearLoweringPolicy].
+///
+/// ## Returns
+/// `#ok` when valid, or `#complexityFloorViolation(reason)` on any policy breach.
+bilinear_policy_validate(policy: BilinearLoweringPolicy) -> #ok
+  | BilinearLowerError = if policy.allow_tensor_rank_search {
+  #complexityFloorViolation("compile-time tensor-rank search is forbidden (NP-hard)")
+} else if policy.allow_border_rank {
+  #complexityFloorViolation("border-rank (eps -> 0) degenerations are numerically unstable and forbidden")
+} else if policy.strassen_crossover_n < 2 {
+  #complexityFloorViolation("Strassen crossover dimension must be >= 2")
+} else if policy.strassen_crossover_n > max_zed_collection_len() {
+  #complexityFloorViolation("galactic crossover exceeding 2^48 collection limit is forbidden")
+} else { #ok };

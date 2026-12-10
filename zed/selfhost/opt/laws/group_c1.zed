@@ -1,0 +1,285 @@
+//! Law 12 (`FixUnfolding`): peel one iteration off a `#theta` whose inputs include a constant.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_c1.rs (`apply_fix_unfolding`, `try_unfold_theta_one`,
+//! `downgrade_outer_unique_refs`, `emit_unfold_gamma`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed. Law 13
+//! (`FixFusion`) lives in `opt.laws.group_c1_fuse`.
+//!
+//! ## Invariants
+//! - `Theta(x) { body }` becomes `let (c, x1) = body(x); Gamma(c, x1) { done: x1; cont: Theta(x1) }`.
+//! - Only small (`max_unfold_nodes`), pure, total bodies outside `#gammaBranch` regions are unfolded, and
+//!   never one-shot loops whose continuation is `#bool(false)` (handled by Law 8).
+//! - Every outer value referenced inside the body is downgraded from `#unique` before duplication.
+
+import opt.laws.clone.{clone_region_tree, inline_region_into, node_span, set_region_results};
+
+import opt.laws.group_b2_helpers.{ThetaNodeTriple, collect_theta_nodes};
+
+import opt.laws.guards.{debug_filter_allows, is_pure_total_region};
+
+import opt.laws.index.{ModuleIndex, idx_const_of};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_can_visit,
+  batch_downgrade_unique,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{batch_create_region, batch_emit_node};
+
+import opt.laws.op_mask.{
+  default_else_arm,
+  edge_fact_of,
+  else_arms_arr,
+  node_inputs_arr,
+  node_outputs_arr,
+  region_slice_arr,
+};
+
+import opt.laws.types.{LawConfig};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact};
+
+import zir.hash.util.{default_node, default_region, default_value_def};
+
+import zir.ir.{Region, ValueDef, ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+/// Applies Law 12 (`FixUnfolding`) to every visitable `#theta` (`apply_fix_unfolding`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_fix_unfolding(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_theta_nodes(m);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    t = cands[i] else #outOfBounds -> ThetaNodeTriple(region: -1, node: -1, body: -1);
+    (b1, can_v) = batch_can_visit(cur_b, t.node);
+    if can_v {
+      (m2, b2) = try_unfold_theta_one(cur_m, idx, config, b1, t);
+      cur_m' = m2;
+      cur_b' = b2;
+    } else {
+      cur_b' = b1;
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Returns `true` iff any value in [vs] has a constant producer.
+local any_const_input(m: ZirModule, idx: ModuleIndex, vs: [int]) -> bool = loop i {
+  initial .hit = false;
+  while i < vs.len && !hit;
+  if !(idx_const_of(idx, m, get_int(vs, i, -1)) is #none) {
+    hit' = true;
+  };
+}.hit;
+
+/// Returns `true` iff the `#theta` [t] is eligible for Law 12 unfolding.
+local unfold_eligible(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  t: ThetaNodeTriple,
+  inputs: [int],
+  sp: Span,
+) -> bool {
+  outer: Region = m.regions[t.region] else #outOfBounds -> default_region();
+  body: Region = m.regions[t.body] else #outOfBounds -> default_region();
+  outer_ok = t.region >= 0 && t.region < m.regions.len && !(outer.kind is #gammaBranch);
+  one_shot = body.results.len > 0
+    && match idx_const_of(idx, m, get_int(body.results, 0, -1)) { #some(#bool(b)) -> !b, _ -> false };
+  body_ok = t.body >= 0
+    && t.body < m.regions.len
+    && body.nodes.len <= config.max_unfold_nodes
+    && is_pure_total_region(idx, t.body)
+    && !one_shot;
+  outer_ok
+    && body_ok
+    && inputs.len > 0
+    && any_const_input(m, idx, inputs)
+    && debug_filter_allows(#fixUnfolding, [sp], config)
+}
+
+/// Attempts Law 12 on one `#theta` triple [t] (`try_unfold_theta_one`).
+local try_unfold_theta_one(
+  m: ZirModule,
+  idx: ModuleIndex,
+  config: LawConfig,
+  batch: RewriteBatch,
+  t: ThetaNodeTriple,
+) -> (ZirModule, RewriteBatch) {
+  inputs = node_inputs_arr(m, t.node);
+  outputs = node_outputs_arr(m, t.node);
+  sp = node_span(m, t.node);
+  if !unfold_eligible(m, idx, config, t, inputs, sp) { (m, batch) } else {
+    m1 = downgrade_outer_unique_refs(m, batch, t.body);
+    (m2, b2, inlined) = inline_region_into(m1, batch, idx, t.body, t.region, t.node, inputs);
+    if inlined.len != outputs.len + 1 { (m2, b2) } else {
+      next1 = inlined.slice(1, inlined.len);
+      cont1 = get_int(inlined, 0, -1);
+      (m3, b3, g_outs) = emit_unfold_gamma(m2, idx, b2, t, cont1, next1, outputs, sp);
+      subst = loop k {
+        initial .cur = b3;
+        while k < outputs.len && k < g_outs.len;
+        cur' = batch_substitute(cur, get_int(outputs, k, -1), get_int(g_outs, k, -1));
+      }.cur;
+      b4 = batch_mark_dead(subst, t.node);
+      (m3, batch_record_fire(b4, t.node, #fixUnfolding, #controlRewrite(t.node, #none), #none))
+    }
+  }
+}
+
+/// Returns the child regions walked by [downgrade_outer_unique_refs] for node [nid].
+local unfold_child_regions(m: ZirModule, nid: int) -> [int] = if nid < 0 || nid >= m.nodes.len { [] } else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind {
+    #lambda(body, _, _) -> [body],
+    #theta(body) -> [body],
+    #gamma(brs) -> region_slice_arr(m, brs),
+    #elseHandle(body, arms_sp, def_arm) -> {
+      arms = else_arms_arr(m, arms_sp);
+      with_arms = loop i {
+        initial .out = [body];
+        while i < arms.len;
+        arm = arms[i] else #outOfBounds -> default_else_arm();
+        out' = out.push(arm.handler);
+      }.out;
+      match def_arm { #some(d) -> with_arms.push(d), #none -> with_arms }
+    },
+    _ -> [],
+  }
+};
+
+/// Result of the region walk in [downgrade_outer_unique_refs].
+///
+/// ## Fields
+/// - [inner]: Set of visited `RegionId`s.
+/// - [referenced]: Every value read as a node input or region result in visit order.
+struct InnerWalk { inner: Map(int, bool), referenced: [int] }
+
+/// Walks the region tree under [root] with an explicit LIFO stack.
+local walk_inner_regions(m: ZirModule, root: int) -> InnerWalk {
+  empty_inner: Map(int, bool) = Map();
+  w = loop {
+    initial stack: [int] = [root];
+    initial .inner = empty_inner;
+    initial .refs: [int] = [];
+    while stack.len > 0;
+    rid = get_int(stack, stack.len - 1, -1);
+    rest = stack.slice(0, stack.len - 1);
+    if inner.contains(rid) {
+      stack' = rest;
+    } else if rid < 0 || rid >= m.regions.len {
+      inner' = inner.set(rid, true);
+      stack' = rest;
+    } else {
+      reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+      inner' = inner.set(rid, true);
+      scan = loop ni {
+        initial .st = rest;
+        initial .rf = refs.concat(reg.results);
+        while ni < reg.nodes.len;
+        nid = get_int(reg.nodes, ni, -1);
+        rf' = rf.concat(node_inputs_arr(m, nid));
+        st' = st.concat(unfold_child_regions(m, nid));
+      };
+      refs' = scan.rf;
+      stack' = scan.st;
+    };
+  };
+  InnerWalk(inner: w.inner, referenced: w.refs)
+}
+
+/// Downgrades `#unique` ownership of every outer value read inside [root] (`downgrade_outer_unique_refs`).
+local downgrade_outer_unique_refs(m: ZirModule, batch: RewriteBatch, root: int) -> ZirModule {
+  w = walk_inner_regions(m, root);
+  loop i {
+    initial .cur = m;
+    while i < w.referenced.len;
+    rv = batch_resolve(batch, get_int(w.referenced, i, -1));
+    if rv >= 0 && rv < cur.values.len {
+      vd: ValueDef = cur.values[rv] else #outOfBounds -> default_value_def();
+      if !w.inner.contains(vd.region) {
+        cur' = batch_downgrade_unique(cur, rv);
+      };
+    };
+  }.cur
+}
+
+/// Emits `Gamma(cont1, next1...) { done: next1; cont: Theta(clone(body)) }` (`emit_unfold_gamma`).
+local emit_unfold_gamma(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  t: ThetaNodeTriple,
+  cont1: int,
+  next1: [int],
+  outputs: [int],
+  span: Span,
+) -> (ZirModule, RewriteBatch, [int]) {
+  next_facts = facts_of(m, next1);
+  out_facts = facts_of(m, outputs);
+  (m1, b1, br_done, done_params) = batch_create_region(m, batch, #gammaBranch, next_facts);
+  m2 = set_region_results(m1, br_done, done_params);
+  (m3, b3, br_cont, cont_params) = batch_create_region(m2, b1, #gammaBranch, next_facts);
+  empty_vm: Map(int, int) = Map();
+  (m4, b4, cloned_body) = clone_region_tree(m3, b3, idx, t.body, #thetaBody, empty_vm);
+  (m5, b5, _, res_outs) = batch_emit_node(
+    m4,
+    b4,
+    br_cont,
+    -1,
+    #theta(cloned_body),
+    cont_params,
+    out_facts,
+    span,
+  );
+  m6 = set_region_results(m5, br_cont, res_outs);
+  br_start = m6.region_pool.len;
+  m7 = m6 with { region_pool = m6.region_pool.push(br_done).push(br_cont) };
+  (m8, b8, _, g_outs) = batch_emit_node(
+    m7,
+    b5,
+    t.region,
+    t.node,
+    #gamma(IdSpan(start: br_start, len: 2)),
+    [cont1].concat(next1),
+    out_facts,
+    span,
+  );
+  (m8, b8, g_outs)
+}
+
+/// Returns the `EdgeFact` array for [vs], defaulting missing facts to `edge_fact_unknown()`.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [vs]: `ValueId` list.
+///
+/// ## Returns
+/// One `EdgeFact` per value.
+facts_of(m: ZirModule, vs: [int]) -> [EdgeFact] = loop i {
+  initial .out: [EdgeFact] = [];
+  while i < vs.len;
+  out' = out.push(edge_fact_of(m, get_int(vs, i, -1)));
+}.out;

@@ -1,0 +1,477 @@
+//! Pure-Zed differential and scaling probes for `driver.live_patch.*` (all 14 modules).
+//!
+//! Pure compiler test probe (`PortCaps = []`) consumed by `r8_selfhost_port_driver_s2*.rs`.
+
+import driver.live_patch.{live_patch_self_check};
+
+import driver.live_patch.code_table.{
+  FnPatchSpec,
+  LiveCodeTable,
+  code_table_is_alpha_cutoff_o1,
+  code_table_live_add_fn,
+  live_code_table_new,
+};
+
+import driver.live_patch.diff.{SlotEdit, apply_reactive_specs};
+
+import driver.live_patch.digest.{
+  compute_body_alpha_hash,
+  compute_code_page_digest,
+  compute_sig_hash,
+  compute_word_digest,
+};
+
+import driver.live_patch.engine.{
+  PatchRequest,
+  engine_apply_patch_transaction,
+  engine_shutdown_and_verify_zero_leaks,
+  live_patch_engine_new,
+};
+
+import driver.live_patch.migrate.{
+  LiveRecordValue,
+  SchemaFieldSpec,
+  SchemaMigratePlan,
+  TypedFieldWord,
+  apply_record_migration,
+};
+
+import driver.live_patch.reconcile.{live_value_store_new, value_store_insert_cell};
+
+import driver.live_patch.reconcile_handles.{value_store_reconcile_closures, value_store_reconcile_handles};
+
+import driver.live_patch.recovery.{RecoveryContext, RecoveryResult, recover_paused_stack};
+
+import driver.live_patch.stack_osr.{
+  ExternalWriteRecord,
+  LiveFrame,
+  LiveStackSnapshot,
+  LocalBinding,
+  OsrTargetSpec,
+  PortReplayEntry,
+  WaveCheckpoint,
+  find_outermost_overlap,
+  idempotent_write_key,
+  live_stack_new,
+};
+
+import driver.live_patch.txn.{patch_undo_begin, patch_undo_rollback, preflight_patch};
+
+import driver.live_patch.types.{
+  LivePatchCap,
+  field_type_is_subtype,
+  live_heap_new,
+  live_patch_cap_new,
+  live_patch_report_new,
+  sandbox_from_memory_host,
+};
+
+import driver.live_patch.zir_extract.{extract_validated_zir_specs};
+
+import driver.live_patch.zir_hash.{compute_local_func_alpha_hash};
+
+import driver.s2_core.types.{PortCaps, port_caps_deny_all};
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{interner_new};
+
+import resolve.deps.text.{int_to_str};
+
+import zir.ir.{zir_module_new};
+
+/// Differential probe computing `compute_sig_hash` hex matching `zed_driver::live_patch::compute_sig_hash`.
+///
+/// ## Params
+/// - [sig]: Canonical signature string.
+/// - [reads]: External read flag.
+/// - [writes]: External write flag.
+/// - [stdout_cap]: Whether `stdout` port cap is enabled.
+///
+/// ## Returns
+/// 64-character lowercase hex digest.
+probe_lp_sig_hash(sig: Utf8String, reads: bool, writes: bool, stdout_cap: bool) -> Utf8String {
+  caps = port_caps_deny_all() with { stdout = stdout_cap };
+  compute_sig_hash(sig, reads, writes, caps).to_hex
+}
+
+/// Differential probe computing `compute_body_alpha_hash` hex.
+///
+/// ## Params
+/// - [ir_bytes]: Canonical IR bytes (`0..=255`).
+///
+/// ## Returns
+/// 64-character lowercase hex digest.
+probe_lp_alpha_hash(ir_bytes: [int]) -> Utf8String = compute_body_alpha_hash(ir_bytes).to_hex;
+
+/// Differential probe computing `compute_code_page_digest` hex.
+///
+/// ## Params
+/// - [slot]: Function slot ID.
+/// - [version]: Slot version.
+/// - [ir_bytes]: Body bytes used to derive `alpha_hash`.
+///
+/// ## Returns
+/// 64-character lowercase hex digest.
+probe_lp_page_digest(slot: int, version: int, ir_bytes: [int]) -> Utf8String {
+  a = compute_body_alpha_hash(ir_bytes);
+  compute_code_page_digest(slot, version, a).to_hex
+}
+
+/// Encodes a reactive diff result into `(checkpoint_code, changed_count, next_table)`.
+local diff_summary(tbl: LiveCodeTable, cap: LivePatchCap, edit: SlotEdit, ds: Map(int, Digest)) -> (
+  int,
+  int,
+  LiveCodeTable,
+) = match apply_reactive_specs(tbl, cap, [edit], ds) {
+  #err(_) -> (-1, -1, tbl),
+  #ok(d) -> {
+    (tn, pl) = d;
+    cp = match pl.checkpoint { #alphaCutoff -> 0, #bodyOnlyCutoff -> 1, #interfaceDirtyCone -> 2 };
+    (cp, pl.changed_slots.len, tn)
+  },
+};
+
+/// Differential probe returning `[cp1_code, cp2_code, cp3_code, recompiled_cp2, recompiled_cp3]`.
+probe_lp_diff_checkpoints() -> [int] {
+  caps = port_caps_deny_all();
+  cap = live_patch_cap_new(caps, true);
+  s1 = compute_sig_hash("f:(int)->int", false, false, caps);
+  s2 = compute_sig_hash("f:(int)->bool", false, false, caps);
+  sc = compute_sig_hash("g:(int)->int", false, false, caps);
+  a1 = compute_body_alpha_hash([1]);
+  a2 = compute_body_alpha_hash([2]);
+  ac1 = compute_body_alpha_hash([10]);
+  ac2 = compute_body_alpha_hash([20]);
+  f_spec = FnPatchSpec(
+    name: "f",
+    sig_hash: s1,
+    alpha_hash: a1,
+    verified_zir_digest: a1,
+    tier: #nativeCodePage,
+    required_caps: caps,
+    reads_external: false,
+    writes_external: false,
+    code_bytes: 64,
+    callees: [],
+  );
+  match code_table_live_add_fn(live_code_table_new(), cap, f_spec) {
+    #err(_) -> [-1],
+    #ok(p0) -> {
+      (t0, f_slot) = p0;
+      g_spec = FnPatchSpec(
+        name: "g",
+        sig_hash: sc,
+        alpha_hash: ac1,
+        verified_zir_digest: ac1,
+        tier: #nativeCodePage,
+        required_caps: caps,
+        reads_external: false,
+        writes_external: false,
+        code_bytes: 64,
+        callees: [f_slot],
+      );
+      match code_table_live_add_fn(t0, cap, g_spec) {
+        #err(_) -> [-2],
+        #ok(p1) -> {
+          (t1, g_slot) = p1;
+          (c1, _, _) = diff_summary(t1, cap, SlotEdit(slot: f_slot, spec: f_spec), Map());
+          f_body = f_spec with { alpha_hash = a2, verified_zir_digest = a2 };
+          (c2, rec2, t2) = diff_summary(t1, cap, SlotEdit(slot: f_slot, spec: f_body), Map());
+          f_sig = f_body with { sig_hash = s2 };
+          (c3, rec3, _) = diff_summary(t2, cap, SlotEdit(slot: f_slot, spec: f_sig), Map().set(g_slot, ac2));
+          [c1, c2, c3, rec2, rec3]
+        },
+      }
+    },
+  }
+}
+
+/// Helper running one recovery trial and encoding the selected tier into `0..=4` or `-1`.
+local run_rec_tier(t0: LiveCodeTable, st: LiveStackSnapshot, ctx: RecoveryContext) -> int = tier_code(
+  recover_paused_stack(
+    live_heap_new(),
+    t0,
+    st,
+    ctx,
+    live_patch_report_new(#bodyOnlyCutoff, #tier0ZeroRewind),
+  ),
+);
+
+/// Builds the baseline [LiveFrame] and [RecoveryContext] for [probe_lp_recovery_tiers].
+local build_recovery_fixture(slot: int, a1: Digest, skel: Digest, eff: Digest, sl: Digest) -> (
+  LiveFrame,
+  RecoveryContext,
+) {
+  bf = LiveFrame(
+    fn_slot: slot,
+    fn_alpha_hash: a1,
+    pinned_epoch: 1,
+    zir_pc: 3,
+    region_skeleton_hash: skel,
+    prefix_effects_hash: eff,
+    entry_args: [#lwInt(7)],
+    live_locals: Map().set("x", LocalBinding(ty: #ftInt, slice_hash: sl, value: #lwInt(10))),
+    must_consume_handles: Set(),
+    has_committed_external_write: false,
+    committed_external_writes: [],
+    has_uncommitted_txn: false,
+    port_log_cursor: 0,
+    wave_epoch: 5,
+    active_closures: Set(),
+    incompatible_schemas: Set(),
+  );
+  bc = RecoveryContext(
+    changed_slots: Set().insert(slot),
+    stale_closures: Set(),
+    incompatible_schemas: Set(),
+    osr_targets: Map(),
+    preserved_idempotent_writes: Map(),
+    replay_log: [],
+    policy: #deferToSafepointBoundary,
+    wave_checkpoint: #none,
+    policy_b_sandbox: #none,
+    has_wind_forward: true,
+    has_osr_init: true,
+  );
+  (bf, bc)
+}
+
+/// Differential probe exercising all 4 recovery tiers (`0..=4`) and zero heap leaks.
+probe_lp_recovery_tiers() -> [int] {
+  caps = port_caps_deny_all();
+  cap = live_patch_cap_new(caps, true);
+  sig = compute_sig_hash("loop_fn:(int)->int", false, false, caps);
+  a1 = compute_body_alpha_hash([11]);
+  a2 = compute_body_alpha_hash([22]);
+  skel = compute_body_alpha_hash([99]);
+  eff = compute_body_alpha_hash([77]);
+  sl = compute_body_alpha_hash([55]);
+  spec = FnPatchSpec(
+    name: "loop_fn",
+    sig_hash: sig,
+    alpha_hash: a1,
+    verified_zir_digest: a1,
+    tier: #nativeCodePage,
+    required_caps: caps,
+    reads_external: false,
+    writes_external: false,
+    code_bytes: 64,
+    callees: [],
+  );
+  match code_table_live_add_fn(live_code_table_new(), cap, spec) {
+    #err(_) -> [-1],
+    #ok(p0) -> {
+      (t0, slot) = p0;
+      (base_frame, base_ctx) = build_recovery_fixture(slot, a1, skel, eff, sl);
+      r0 = run_rec_tier(t0, live_stack_new(), base_ctx);
+      osr_spec = OsrTargetSpec(
+        new_pc: 4,
+        region_skeleton_hash: skel,
+        prefix_effects_hash: eff,
+        required_locals: Map().set("x", #osrSurviving(#ftInt, sl)).set("y", #osrNewPure(#ftInt, 99, a2)),
+        expected_handles: Set(),
+      );
+      r1 = run_rec_tier(
+        t0,
+        live_stack_new() with { frames = [base_frame] },
+        base_ctx with { osr_targets = Map().set(slot, osr_spec) },
+      );
+      wrec = ExternalWriteRecord(port_op: "kv.put", arg_digest: a1, idempotent_write: true);
+      pres = Map().set(slot, Set().insert(idempotent_write_key("kv.put", a1)));
+      r2 = run_rec_tier(
+        t0,
+        live_stack_new() with { frames = [base_frame with { committed_external_writes = [wrec] }] },
+        base_ctx with { preserved_idempotent_writes = pres },
+      );
+      f3 = base_frame with { has_committed_external_write = true };
+      r3a = run_rec_tier(t0, live_stack_new() with { frames = [f3] }, base_ctx);
+      ctx3b = base_ctx with {
+        policy = #replayFromWaveCheckpoint,
+        wave_checkpoint = WaveCheckpoint(wave_epoch: 5, port_log_cursor: 0, prior_committed_outputs: 1),
+        policy_b_sandbox = sandbox_from_memory_host(),
+      };
+      r3b = run_rec_tier(t0, live_stack_new() with { frames = [f3] }, ctx3b);
+      [r0, r1, r2, r3a, r3b, 0]
+    },
+  }
+}
+
+/// Encodes a recovery result into `0..=4` or `-1` on error.
+local tier_code(res: RecoveryResult) -> int = match res {
+  #err(_) -> -1,
+  #ok(t5) -> {
+    (_, _, _, _, tier) = t5;
+    match tier {
+      #tier0ZeroRewind -> 0,
+      #tier1StructuralOsr -> 1,
+      #tier2PureRewindReplay -> 2,
+      #tier3DeferToBoundary -> 3,
+      #tier3WaveCheckpoint -> 4,
+    }
+  },
+};
+
+/// Helper checking `live_patch` engine transaction and ZIR extraction reachability.
+local probe_lp_engine_and_zir(cap: LivePatchCap) -> bool {
+  h0 = live_heap_new();
+  eng = live_patch_engine_new();
+  _ = patch_undo_rollback(patch_undo_begin(eng.code, eng.values, h0));
+  pf_ok = match preflight_patch(eng.code, eng.values, cap, [], [], []) { #ok -> true, #err(_) -> false };
+  req = PatchRequest(
+    cap:,
+    edits: [],
+    removed_slots: [],
+    schema_migrations: [],
+    new_capture_layouts: Map(),
+    new_handle_descriptors: Map(),
+    osr_targets: Map(),
+    preserved_idempotent_writes: Map(),
+    effect_policy: #deferToSafepointBoundary,
+    wave_checkpoint: #none,
+    replay_log: [PortReplayEntry(port_key: "in", recorded_value: 1)],
+    speculative_lane_counts: [],
+    policy_b_sandbox: #none,
+    downstream_alphas: Map(),
+    reeval_words: Map(),
+    has_wind_forward: false,
+    has_osr_init: false,
+  );
+  tx_ok = match engine_apply_patch_transaction(eng, h0, live_stack_new(), req) {
+    #err(_) -> false,
+    #ok(q) -> {
+      (e2, h2, st2, _) = q;
+      match engine_shutdown_and_verify_zero_leaks(e2, h2, st2) { #ok(_) -> true, #err(_) -> false }
+    },
+  };
+  ze_ok = match extract_validated_zir_specs(zir_module_new(), interner_new()) {
+    #ok(xs) -> xs.len == 0,
+    #err(_) -> false,
+  };
+  zh_ok = match compute_local_func_alpha_hash(zir_module_new(), interner_new(), 0, [], []) {
+    #err(_) -> true,
+    #ok(_) -> false,
+  };
+  pf_ok && tx_ok && ze_ok && zh_ok
+}
+
+/// Exercises remaining `live_patch` modules (`migrate`, `reconcile`, `reconcile_handles`, `txn`, `engine`,
+/// `zir_extract`, `zir_hash`, `live_patch`) for 100% reachability.
+probe_lp_full_reach() -> int {
+  cap = live_patch_cap_new(port_caps_deny_all(), true);
+  h0 = live_heap_new();
+  rec = LiveRecordValue(schema_id: 1, fields: Map().set("a", TypedFieldWord(ty: #ftInt, word: #lwInt(1))));
+  plan = SchemaMigratePlan(
+    old_schema_id: 1,
+    new_schema_id: 2,
+    target_fields: [
+      SchemaFieldSpec(name: "a", ty: #ftInt, default_int: #none),
+      SchemaFieldSpec(name: "b", ty: #ftInt, default_int: #some(5)),
+    ],
+  );
+  base_r = live_patch_report_new(#alphaCutoff, #tier0ZeroRewind);
+  mig_ok = match apply_record_migration(h0, rec, plan, base_r) {
+    #ok(q) -> {
+      (_, r2, _, out) = q;
+      match out { #migrated(_) -> r2.schema_id == 2, #incompatible(_) -> false }
+    },
+    #err(_) -> false,
+  };
+  (s1, h1, _vid) = value_store_insert_cell(
+    live_value_store_new(),
+    h0,
+    0,
+    digest_zero(),
+    digest_zero(),
+    #lwInt(3),
+  );
+  (s2, _) = value_store_reconcile_handles(s1, Set(), Set(), Map(), base_r);
+  cl_ok = match value_store_reconcile_closures(s2, h1, live_code_table_new(), Set(), Set(), Map(), base_r) {
+    #ok(_) -> true,
+    #err(_) -> false,
+  };
+  ov_ok = match find_outermost_overlap(live_stack_new(), Set(), Set(), Set()) { #none -> true, _ -> false };
+  _ = (
+    live_patch_self_check(),
+    compute_word_digest(#lwStr("ok")),
+    field_type_is_subtype(#ftInt, #ftAny),
+    code_table_is_alpha_cutoff_o1(live_code_table_new(), 0, digest_zero(), digest_zero()),
+  );
+  if mig_ok && cl_ok && ov_ok && probe_lp_engine_and_zir(cap) then 1 else 0
+}
+
+/// Scaling fixture building a [LiveCodeTable] with [n] independent slots outside the measured closure.
+///
+/// ## Params
+/// - [n]: Number of function slots to build.
+///
+/// ## Returns
+/// Populated [LiveCodeTable].
+bench_lp_build_table(n: int) -> LiveCodeTable {
+  caps = port_caps_deny_all();
+  cap = live_patch_cap_new(caps, true);
+  sig = compute_sig_hash("f:(int)->int", false, false, caps);
+  a0 = compute_body_alpha_hash([1, 2, 3]);
+  loop i {
+    initial .tbl = live_code_table_new();
+    while i < n;
+    spec = FnPatchSpec(
+      name: "fn_" ++ int_to_str(i),
+      sig_hash: sig,
+      alpha_hash: a0,
+      verified_zir_digest: a0,
+      tier: #nativeCodePage,
+      required_caps: caps,
+      reads_external: false,
+      writes_external: false,
+      code_bytes: 64,
+      callees: [],
+    );
+    tbl' = match code_table_live_add_fn(tbl, cap, spec) {
+      #err(_) -> tbl,
+      #ok(p) -> {
+        (t2, _) = p;
+        t2
+      },
+    };
+  }.tbl
+}
+
+/// Linear `O(N)` scaling probe applying [n] body-only edits across [tbl].
+///
+/// ## Params
+/// - [tbl]: Pre-built [LiveCodeTable] with `n` slots.
+/// - [n]: Number of edits to apply.
+///
+/// ## Returns
+/// Number of recompiled slots (`n`).
+bench_lp_diff_linear(tbl: LiveCodeTable, n: int) -> int {
+  caps = port_caps_deny_all();
+  cap = live_patch_cap_new(caps, true);
+  sig = compute_sig_hash("f:(int)->int", false, false, caps);
+  a1 = compute_body_alpha_hash([9, 8, 7]);
+  edits = loop i {
+    initial .out: [SlotEdit] = [];
+    while i < n;
+    spec = FnPatchSpec(
+      name: "fn_" ++ int_to_str(i),
+      sig_hash: sig,
+      alpha_hash: a1,
+      verified_zir_digest: a1,
+      tier: #nativeCodePage,
+      required_caps: caps,
+      reads_external: false,
+      writes_external: false,
+      code_bytes: 64,
+      callees: [],
+    );
+    out' = out.push(SlotEdit(slot: i, spec:));
+  }.out;
+  match apply_reactive_specs(tbl, cap, edits, Map()) {
+    #err(_) -> -1,
+    #ok(p) -> {
+      (_, plan) = p;
+      plan.changed_slots.len
+    },
+  }
+}

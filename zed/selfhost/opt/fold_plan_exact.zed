@@ -1,0 +1,398 @@
+//! Exact associative IEEE 754 `f64` superaccumulator ([ExactF64Accumulator]).
+//!
+//! Mirrors: crates/zed-opt/src/fold_plan_exact.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed. Every finite
+//! `f64` is an integer multiple of $2^{-1074}$; the accumulator keeps the running sum as an exact 2176-bit
+//! two's-complement integer (all finite exponents plus 78 bits of carry headroom), represented internally as
+//! 68 unsigned 32-bit limbs (`0..=0xFFFF_FFFF`) so every limb sum stays strictly non-negative without 64-bit
+//! overflow. A single nearest-even rounding produces the final `f64`, tracking `-0.0` vs `+0.0`, `±inf`, and
+//! canonical quiet NaN associatively bit-for-bit identically to Rust.
+//!
+//! ## Invariants
+//! - `limbs.len == 68` (`68 * 32 = 2176` bits, identical modulo $2^{2176}$ to Rust's `[u64; 34]`).
+//! - Every limb satisfies `0 <= limbs[i] <= 4294967295`.
+//! - [exact_f64_combine] is strictly associative and commutative across all IEEE-754 inputs.
+
+import ds.id.{fill_ints, set_int};
+
+import num.float.{CANON_F64_NAN_BITS, f64_from_bits, f64_to_bits};
+
+import zir.arr.{get_int};
+
+/// Special-value classification of an [ExactF64Accumulator] (`Class`).
+///
+/// ## Variants
+/// - [#empty]: Additive identity (zero elements accumulated; rounds to `-0.0`).
+/// - [#finite]: Finite two's-complement superaccumulator sum.
+/// - [#posInf]: Positive infinity (`+inf`).
+/// - [#negInf]: Negative infinity (`-inf`).
+/// - [#nan]: Canonical quiet `NaN`.
+type ExactF64Class = #empty | #finite | #posInf | #negInf | #nan;
+
+/// Exact associative and commutative `f64` summation state (`ExactF64Accumulator`).
+///
+/// ## Fields
+/// - [limbs]: 68 little-endian unsigned 32-bit two's-complement limbs (2176 bits total).
+/// - [class]: [ExactF64Class] discriminating identity, finite, infinite, and `NaN` states.
+/// - [saw_pos_zero_or_nonzero]: `true` when `+0.0` or any nonzero finite value was accumulated.
+struct ExactF64Accumulator { limbs: [int], class: ExactF64Class, saw_pos_zero_or_nonzero: bool }
+
+/// Returns `true` iff IEEE binary64 [x] is `NaN`.
+///
+/// ## Params
+/// - [x]: IEEE `f64` value.
+///
+/// ## Returns
+/// `true` when `x != x`.
+local f64_is_nan(x: f64) -> bool = x != x;
+
+/// Returns `true` iff IEEE binary64 [x] is `+inf` or `-inf`.
+///
+/// ## Params
+/// - [x]: IEEE `f64` value.
+///
+/// ## Returns
+/// `true` when [x] is infinite.
+local f64_is_inf(x: f64) -> bool = x == 1.0 / 0.0 || x == -1.0 / 0.0;
+
+/// Returns `true` iff IEEE binary64 [x] is finite (neither `NaN` nor infinite).
+///
+/// ## Params
+/// - [x]: IEEE `f64` value.
+///
+/// ## Returns
+/// `true` when [x] is finite.
+local f64_is_finite(x: f64) -> bool = !f64_is_nan(x) && !f64_is_inf(x);
+
+/// Number of 32-bit unsigned limbs (`68 * 32 = 2176` bits, matching Rust's `34 * 64`).
+///
+/// ## Returns
+/// `68`.
+local exact_limb_count() -> int = 68;
+
+/// Bitmask `0xFFFF_FFFF` (`2^32 - 1`) for one unsigned 32-bit limb.
+///
+/// ## Returns
+/// `4294967295`.
+local exact_limb_mask() -> int = 4294967295;
+
+/// Base $2^{32}$ (`4294967296`) for 32-bit limb borrow arithmetic.
+///
+/// ## Returns
+/// `4294967296`.
+local exact_limb_base() -> int = 4294967296;
+
+/// Fraction bitmask `0x000F_FFFF_FFFF_FFFF` (`2^52 - 1`) for IEEE binary64 mantissas.
+///
+/// ## Returns
+/// `4503599627370495`.
+local exact_frac_mask() -> int = 4503599627370495;
+
+/// Constructs a zero-limb [ExactF64Accumulator] tagged with [class].
+///
+/// ## Params
+/// - [class]: Special [ExactF64Class].
+///
+/// ## Returns
+/// Zero-limb [ExactF64Accumulator].
+local exact_f64_special(class: ExactF64Class) -> ExactF64Accumulator = ExactF64Accumulator(
+  limbs: fill_ints(exact_limb_count(), 0),
+  class:,
+  saw_pos_zero_or_nonzero: false,
+);
+
+/// Returns the additive identity [ExactF64Accumulator] (rounds to `-0.0`).
+///
+/// ## Returns
+/// Empty identity [ExactF64Accumulator].
+exact_f64_identity() -> ExactF64Accumulator = exact_f64_special(#empty);
+
+/// Adds or subtracts `mant * 2^shift` into the 68-limb two's-complement array [limbs].
+///
+/// ## Params
+/// - [limbs]: 68-element 32-bit unsigned limb array.
+/// - [mant]: 53-bit non-negative significand (`0 <= mant < 2^53`).
+/// - [shift]: Non-negative bit shift (`0 <= shift <= 2045`).
+/// - [neg]: `true` to subtract, `false` to add.
+///
+/// ## Returns
+/// Updated 68-element limb array modulo $2^{2176}$.
+local add_shifted(limbs: [int], mant: int, shift: int, neg: bool) -> [int] {
+  mask32 = exact_limb_mask();
+  base32 = exact_limb_base();
+  n = exact_limb_count();
+  word = shift div 32;
+  bit = shift mod 32;
+  // Split 53-bit `mant` into `(m0, m1)` and shift by `bit in 0..=31` without overflowing i64.
+  m0 = bitAnd(mant, mask32);
+  m1 = shr(mant, 32);
+  v0 = shl(m0, bit);
+  p0 = bitAnd(v0, mask32);
+  v1 = shl(m1, bit) + shr(v0, 32);
+  p1 = bitAnd(v1, mask32);
+  p2 = shr(v1, 32);
+  loop {
+    initial idx = word;
+    initial pending = 0;
+    initial ls = limbs;
+    initial done = false;
+    while idx < n && !done;
+    chunk = if idx == word { p0 } else if idx == word + 1 { p1 } else if idx == word + 2 { p2 } else { 0 };
+    part = pending + chunk;
+    cur = get_int(ls, idx, 0);
+    // Propagate unsigned carry (add) or borrow (sub) modulo 2^32 per limb.
+    (next_limb, next_pend) = if neg {
+      if cur >= part { (cur - part, 0) } else { (base32 + cur - part, 1) }
+    } else {
+      sum = cur + part;
+      (bitAnd(sum, mask32), shr(sum, 32))
+    };
+    ls' = set_int(ls, idx, next_limb);
+    pending' = next_pend;
+    if next_pend == 0 && idx >= word + 2 {
+      done' = true;
+    };
+    idx' = idx + 1;
+    ls
+  }
+}
+
+/// Decodes finite [value] and accumulates it into finite [acc] in place.
+///
+/// ## Params
+/// - [acc]: Finite [ExactF64Accumulator].
+/// - [value]: Finite IEEE `f64` addend.
+///
+/// ## Returns
+/// Updated finite [ExactF64Accumulator].
+local push_finite(acc: ExactF64Accumulator, value: f64) -> ExactF64Accumulator {
+  bits = f64_to_bits(value);
+  neg = bitAnd(shr(bits, 63), 1) != 0;
+  exp = bitAnd(shr(bits, 52), 2047);
+  frac = bitAnd(bits, exact_frac_mask());
+  if exp == 0 && frac == 0 {
+    // `+0.0` flips the sign-of-zero tracker; `-0.0` is the true additive identity.
+    if !neg then acc with { saw_pos_zero_or_nonzero = true } else acc
+  } else {
+    (mant, shift) = if exp == 0 { (frac, 0) } else { (bitOr(shl(1, 52), frac), exp - 1) };
+    next_limbs = add_shifted(acc.limbs, mant, shift, neg);
+    acc with { limbs = next_limbs, saw_pos_zero_or_nonzero = true }
+  }
+}
+
+/// Constructs an [ExactF64Accumulator] holding the exact value [value] (`from_f64`).
+///
+/// ## Params
+/// - [value]: IEEE binary64 value.
+///
+/// ## Returns
+/// [ExactF64Accumulator] representing [value].
+exact_f64_from_f64(value: f64) -> ExactF64Accumulator = if f64_is_nan(value) {
+  exact_f64_special(#nan)
+} else if f64_is_inf(value) { exact_f64_special(if value > 0.0 then #posInf else #negInf) } else {
+  push_finite(exact_f64_special(#finite), value)
+};
+
+/// Combines two [ExactF64Accumulator] states associatively and commutatively (`combine`).
+///
+/// ## Params
+/// - [a]: Left accumulator.
+/// - [b]: Right accumulator.
+///
+/// ## Returns
+/// Exact sum [ExactF64Accumulator].
+exact_f64_combine(a: ExactF64Accumulator, b: ExactF64Accumulator) -> ExactF64Accumulator = if a.class
+  == #empty { b } else if b.class == #empty { a } else if a.class == #nan || b.class == #nan {
+  exact_f64_special(#nan)
+} else if a.class == #posInf && b.class == #negInf || a.class == #negInf && b.class == #posInf {
+  exact_f64_special(#nan)
+} else if a.class == #posInf || b.class == #posInf { exact_f64_special(#posInf) } else if a.class == #negInf
+  || b.class == #negInf { exact_f64_special(#negInf) } else {
+  mask32 = exact_limb_mask();
+  n = exact_limb_count();
+  limbs = loop i {
+    initial carry = 0;
+    initial out: [int] = [];
+    while i < n;
+    sum = get_int(a.limbs, i, 0) + get_int(b.limbs, i, 0) + carry;
+    out' = out.push(bitAnd(sum, mask32));
+    carry' = shr(sum, 32);
+    out
+  };
+  ExactF64Accumulator(
+    limbs:,
+    class: #finite,
+    saw_pos_zero_or_nonzero: a.saw_pos_zero_or_nonzero || b.saw_pos_zero_or_nonzero,
+  )
+};
+
+/// Accumulates [value] into [acc] without reallocating limbs on the finite fast path (`push`).
+///
+/// ## Params
+/// - [acc]: Current [ExactF64Accumulator].
+/// - [value]: IEEE `f64` value to add.
+///
+/// ## Returns
+/// Updated [ExactF64Accumulator].
+exact_f64_push(acc: ExactF64Accumulator, value: f64) -> ExactF64Accumulator = if acc.class == #empty {
+  exact_f64_from_f64(value)
+} else if acc.class == #finite && f64_is_finite(value) { push_finite(acc, value) } else {
+  exact_f64_combine(acc, exact_f64_from_f64(value))
+};
+
+/// Computes the two's-complement negation of 68-limb array [limbs] modulo $2^{2176}$.
+///
+/// ## Params
+/// - [limbs]: 68-element 32-bit unsigned limb array.
+///
+/// ## Returns
+/// Negated 68-element limb array.
+local negate_limbs(limbs: [int]) -> [int] {
+  mask32 = exact_limb_mask();
+  n = exact_limb_count();
+  loop i {
+    initial carry = 1;
+    initial out: [int] = [];
+    while i < n;
+    sum = mask32 - get_int(limbs, i, 0) + carry;
+    out' = out.push(bitAnd(sum, mask32));
+    carry' = shr(sum, 32);
+    out
+  }
+}
+
+/// Returns `true` iff bit [idx] (`0 <= idx < 2176`) of [mag] is set.
+///
+/// ## Params
+/// - [mag]: Positive 68-limb magnitude array.
+/// - [idx]: Bit index (`>= 0`).
+///
+/// ## Returns
+/// `true` when bit [idx] is `1`.
+local bit_at(mag: [int], idx: int) -> bool = bitAnd(shr(get_int(mag, idx div 32, 0), idx mod 32), 1) != 0;
+
+/// Returns `true` iff any bit strictly below index [idx] in [mag] is nonzero.
+///
+/// ## Params
+/// - [mag]: Positive 68-limb magnitude array.
+/// - [idx]: Exclusive upper bit index (`>= 0`).
+///
+/// ## Returns
+/// `true` when the sticky tail below [idx] is nonzero.
+local any_below(mag: [int], idx: int) -> bool {
+  w = idx div 32;
+  b = idx mod 32;
+  in_word = b > 0 && bitAnd(get_int(mag, w, 0), shl(1, b) - 1) != 0;
+  if in_word { true } else {
+    loop i {
+      initial found = false;
+      while i < w && !found;
+      if get_int(mag, i, 0) != 0 {
+        found' = true;
+      };
+      found
+    }
+  }
+}
+
+/// Returns the zero-based position (`0..=31`) of the highest set bit in nonzero 32-bit [word].
+///
+/// ## Params
+/// - [word]: Positive integer in `1..=0xFFFF_FFFF`.
+///
+/// ## Returns
+/// Highest set bit index in `0..=31`.
+local highest_bit_32(word: int) -> int = loop {
+  initial v = word;
+  initial pos = 0;
+  while v > 1;
+  v' = shr(v, 1);
+  pos' = pos + 1;
+  pos
+};
+
+/// Extracts the 53-bit significand starting at bit index [lsb] from positive magnitude [mag].
+///
+/// ## Params
+/// - [mag]: Positive 68-limb magnitude array.
+/// - [lsb]: Starting bit index (`>= 0`).
+///
+/// ## Returns
+/// Exact 53-bit integer in `[2^52, 2^53 - 1]`.
+local extract_sig_53(mag: [int], lsb: int) -> int {
+  w = lsb div 32;
+  b = lsb mod 32;
+  m0 = get_int(mag, w, 0);
+  m1 = get_int(mag, w + 1, 0);
+  m2 = get_int(mag, w + 2, 0);
+  lo_bits = 32 - b;
+  part0 = shr(m0, b);
+  take1 = min(32, 53 - lo_bits);
+  m1_masked = bitAnd(m1, shl(1, take1) - 1);
+  part1 = shl(m1_masked, lo_bits);
+  part2 = if lo_bits + 32 < 53 {
+    rem2 = 53 - lo_bits - 32;
+    shl(bitAnd(m2, shl(1, rem2) - 1), lo_bits + 32)
+  } else { 0 };
+  part0 + part1 + part2
+}
+
+/// Rounds the exact 2176-bit two's-complement sum [limbs] once to nearest-even `f64`.
+///
+/// ## Params
+/// - [limbs]: 68-limb signed two's-complement sum.
+/// - [pos_zero]: `true` when exact zero should round to `+0.0`, `false` for `-0.0`.
+///
+/// ## Returns
+/// Nearest-even rounded IEEE `f64`.
+local round_to_f64(limbs: [int], pos_zero: bool) -> f64 {
+  n = exact_limb_count();
+  neg = bitAnd(shr(get_int(limbs, n - 1, 0), 31), 1) != 0;
+  mag = if neg then negate_limbs(limbs) else limbs;
+  // Locate the highest nonzero 32-bit limb.
+  top = loop i {
+    initial found = -1;
+    while i < n && found < 0;
+    idx = n - 1 - i;
+    if get_int(mag, idx, 0) != 0 {
+      found' = idx;
+    };
+    found
+  };
+  if top < 0 { if pos_zero then 0.0 else -0.0 } else {
+    sign = if neg then shl(1, 63) else 0;
+    msb = top * 32 + highest_bit_32(get_int(mag, top, 0));
+    if msb < 52 {
+      // Subnormal: the integer value is exactly the 52-bit fraction field.
+      sub_frac = get_int(mag, 0, 0) + shl(get_int(mag, 1, 0), 32);
+      f64_from_bits(bitOr(sign, sub_frac))
+    } else {
+      lsb = msb - 52;
+      sig0 = extract_sig_53(mag, lsb);
+      exp0 = lsb + 1;
+      // IEEE 754 round-to-nearest-even using guard bit (`lsb - 1`) and sticky tail.
+      round_up = lsb > 0 && bit_at(mag, lsb - 1) && (any_below(mag, lsb - 1) || bitAnd(sig0, 1) != 0);
+      (sig, biased_exp) = if round_up {
+        s1 = sig0 + 1;
+        if s1 == shl(1, 53) then (shr(s1, 1), exp0 + 1) else (s1, exp0)
+      } else { (sig0, exp0) };
+      if biased_exp >= 2047 { if neg then -1.0 / 0.0 else 1.0 / 0.0 } else {
+        f64_from_bits(bitOr(sign, bitOr(shl(biased_exp, 52), bitAnd(sig, exact_frac_mask()))))
+      }
+    }
+  }
+}
+
+/// Rounds [acc] once to the nearest-even IEEE `f64` (`to_f64`).
+///
+/// ## Params
+/// - [acc]: Finalized [ExactF64Accumulator].
+///
+/// ## Returns
+/// Exact nearest-even rounded `f64` (canonicalizing quiet `NaN`).
+exact_f64_to_f64(acc: ExactF64Accumulator) -> f64 = match acc.class {
+  #empty -> -0.0,
+  #posInf -> 1.0 / 0.0,
+  #negInf -> -1.0 / 0.0,
+  #nan -> f64_from_bits(CANON_F64_NAN_BITS),
+  #finite -> round_to_f64(acc.limbs, acc.saw_pos_zero_or_nonzero),
+};

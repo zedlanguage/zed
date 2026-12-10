@@ -1,0 +1,69 @@
+//! Standalone native ELF executable link argument and metadata planning via LLVM LLD.
+//!
+//! Mirrors: crates/zed-codegen/src/lld_link.rs
+
+import codegen.obj_emit.{AotObject};
+
+import codegen.rt_archive.{RuntimeArchive, RuntimeArchiveConfig, runtime_archive_config_default};
+
+import codegen.s2_core.bits.{str_starts_with};
+
+import codegen.s2_core.error.{LinkerKind};
+
+/// Configuration for `plan_link_executable`.
+struct LinkConfig { output_path: Utf8String, strip: bool, linker: LinkerKind, archive: RuntimeArchiveConfig }
+
+/// Creates a default stripped LLD [LinkConfig] targeting [output_path].
+link_config_new(output_path: Utf8String) -> LinkConfig {
+  LinkConfig(output_path:, strip: true, linker: #lld, archive: runtime_archive_config_default())
+}
+
+/// Metadata for a planned/linked standalone native ELF executable.
+struct LinkedBinary {
+  path: Utf8String,
+  size_bytes: int,
+  linker_used: LinkerKind,
+  stripped: bool,
+  archive_cache_hit: bool,
+}
+
+/// Complete pure-Zed linker driver invocation plan (zero ambient OS execution).
+struct LinkInvocationPlan { driver: Utf8String, args: [Utf8String], binary: LinkedBinary }
+
+/// Prefixes relative paths starting with `"-"` by `"./"` so `cc` never parses them as flags.
+safe_cc_path(path: Utf8String) -> Utf8String {
+  if str_starts_with(path, "-") then "./" ++ path else path
+}
+
+/// Builds the exact ordered `cc` linker argument vector matching `lld_link.rs::build_link_args`.
+build_link_args(cfg: LinkConfig, tmp_obj: Utf8String, archive_path: Utf8String) -> [Utf8String] {
+  a0: [Utf8String] = match cfg.linker { #lld -> ["-fuse-ld=lld", "-Wl,--icf=safe"], #systemDriver -> [] };
+  a1 = a0.push("-Wl,--gc-sections").push("-Wl,--as-needed");
+  a2 = if cfg.strip then a1.push("-Wl,--strip-all") else a1;
+  a2
+    .push(safe_cc_path(tmp_obj))
+    .push(safe_cc_path(archive_path))
+    .push("-lpthread")
+    .push("-ldl")
+    .push("-lm")
+    .push("-o")
+    .push(safe_cc_path(cfg.output_path))
+}
+
+/// Builds a pure-Zed [LinkInvocationPlan] pairing [obj], [cfg], and [archive].
+plan_link_executable(
+  obj: AotObject,
+  cfg: LinkConfig,
+  tmp_obj: Utf8String,
+  archive: RuntimeArchive,
+) -> LinkInvocationPlan {
+  args = build_link_args(cfg, tmp_obj, archive.archive_path);
+  bin = LinkedBinary(
+    path: cfg.output_path,
+    size_bytes: obj.clif_text.byte_len,
+    linker_used: cfg.linker,
+    stripped: cfg.strip,
+    archive_cache_hit: archive.cached_hit,
+  );
+  LinkInvocationPlan(driver: "cc", args:, binary: bin)
+}

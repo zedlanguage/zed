@@ -1,0 +1,142 @@
+//! Permanent R3-optimized differential verification oracle lane configuration, grade audit, and parity.
+//!
+//! Mirrors: crates/zed-driver/src/oracle_opt.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.oracle.{OracleConfig, assert_parity, oracle_config_default};
+
+import driver.s2_core.types.{DriverError};
+
+import driver.value_codec_typed.{values_bit_identical};
+
+import kernel.value_types.{ValArena, ValId};
+
+import resolve.deps.text.{int_to_str};
+
+import verify.grade.{Grade};
+
+/// Configuration for R3-optimized differential oracle verification (`zed_driver::R3OptOracleConfig`).
+///
+/// ## Fields
+/// - [oracle]: Base JIT/AOT execution and AOT hygiene configuration.
+/// - [min_steps_applied]: Minimum number of verified optimization steps required (`0` allows no-op).
+/// - [strict_replay]: Uses strict combined certificate replay when `true`.
+struct R3OptOracleConfig { oracle: OracleConfig, min_steps_applied: int, strict_replay: bool }
+
+/// Returns default [R3OptOracleConfig].
+///
+/// ## Returns
+/// Default strict [R3OptOracleConfig].
+r3_opt_oracle_config_default() -> R3OptOracleConfig = R3OptOracleConfig(
+  oracle: oracle_config_default(),
+  min_steps_applied: 0,
+  strict_replay: true,
+);
+
+/// Verified parity report returned by the R3-optimized differential oracle (`zed_driver::R3OptOracleReport`).
+///
+/// ## Fields
+/// - [kernel_canonical]: Canonical value produced by unoptimized `zed-kernel`.
+/// - [pre_opt_jit_canonical]: Canonical value produced by unoptimized Post-PE JIT.
+/// - [post_opt_jit_canonical]: Canonical value produced by optimized JIT.
+/// - [post_opt_aot_canonical]: Canonical value printed by executed optimized AOT ELF.
+/// - [post_opt_aot_size_bytes]: Linked optimized AOT executable byte size (`< 1 MB` when stripped).
+/// - [steps_applied]: Total verified rewrite + fusion certificate steps applied.
+/// - [law_steps]: Independently replayed algebraic 28-law steps.
+/// - [fusion_steps]: Independently audited Weld fusion steps.
+/// - [verify_grade]: Evidence [Grade] returned by `verify` (`#proved`).
+/// - [max_check_executions]: Maximum per-node checker execution count (`<= 1`).
+struct R3OptOracleReport {
+  kernel_canonical: Utf8String,
+  pre_opt_jit_canonical: Utf8String,
+  post_opt_jit_canonical: Utf8String,
+  post_opt_aot_canonical: Utf8String,
+  post_opt_aot_size_bytes: int,
+  steps_applied: int,
+  law_steps: int,
+  fusion_steps: int,
+  verify_grade: Grade,
+  max_check_executions: int,
+}
+
+/// Requires `grade == #proved`, failing closed on weaker or mismatched grades (`ensure_proved_grade`).
+///
+/// ## Params
+/// - [grade]: Evidence [Grade].
+///
+/// ## Returns
+/// `#ok` or `#err(DriverError)`.
+ensure_proved_grade(grade: Grade) -> #ok | #err(DriverError) = match grade {
+  #proved -> #ok,
+  #assumed -> #err(#errOracleMismatch("r3-opt verify grade", "Proved", "Assumed")),
+  #checked -> #err(#errOracleMismatch("r3-opt verify grade", "Proved", "Checked")),
+  #axiom -> #err(#errOracleMismatch("r3-opt verify grade", "Proved", "Axiom")),
+};
+
+/// Enforces that [steps_applied] meets [min_steps_applied].
+///
+/// ## Params
+/// - [steps_applied]: Observed verified optimization steps.
+/// - [min_steps_applied]: Configured lower bound.
+///
+/// ## Returns
+/// `#ok` or `#err(DriverError)`.
+check_r3_opt_min_steps(steps_applied: int, min_steps_applied: int) -> #ok | #err(DriverError) {
+  if steps_applied < min_steps_applied {
+    #err(
+      #errOracleMismatch(
+        "r3-opt min_steps_applied",
+        ">= " ++ int_to_str(min_steps_applied),
+        int_to_str(steps_applied),
+      ),
+    )
+  } else { #ok }
+}
+
+/// Verifies all R3-optimized 4-way parity invariants (`verify_r3_opt_outcomes`).
+///
+/// ## Params
+/// - [max_check]: Maximum per-node checker execution count (`<= 1`).
+/// - [va]: Owning [ValArena].
+/// - [kernel_val]: Unoptimized kernel [ValId].
+/// - [post_opt_kernel]: Decoded post-opt JIT [ValId].
+/// - [pre_opt_jit]: Pre-opt JIT canonical string.
+/// - [post_opt_jit]: Post-opt JIT canonical string.
+/// - [post_opt_aot]: Post-opt AOT canonical string.
+/// - [kernel_canonical]: Unoptimized kernel canonical string.
+/// - [exact_wire_tags]: `true` when container wire tags are exact.
+///
+/// ## Returns
+/// `#ok` or `#err(DriverError)`.
+verify_r3_opt_outcomes(
+  max_check: int,
+  va: ValArena,
+  kernel_val: ValId,
+  post_opt_kernel: ValId,
+  pre_opt_jit: Utf8String,
+  post_opt_jit: Utf8String,
+  post_opt_aot: Utf8String,
+  kernel_canonical: Utf8String,
+  exact_wire_tags: bool,
+) -> #ok | #err(DriverError) {
+  if max_check > 1 {
+    #err(
+      #errOracleMismatch(
+        "r3-opt zero-duplication",
+        "max_check_executions <= 1",
+        "max_check_executions == " ++ int_to_str(max_check),
+      ),
+    )
+  } else {
+    match assert_parity("r3-opt pre-opt vs post-opt JIT", pre_opt_jit, post_opt_jit) {
+      #err(e) -> #err(e),
+      #ok -> match assert_parity("r3-opt post-opt AOT vs JIT", post_opt_jit, post_opt_aot) {
+        #err(e) -> #err(e),
+        #ok -> if !values_bit_identical(va, kernel_val, post_opt_kernel) {
+          #err(#errOracleMismatch("r3-opt JIT vs unoptimized kernel", "bit-identical", "diverged"))
+        } else if exact_wire_tags {
+          assert_parity("r3-opt unoptimized kernel vs post-opt JIT canonical", kernel_canonical, post_opt_jit)
+        } else { #ok },
+      },
+    }
+  }
+}

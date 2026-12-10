@@ -1,0 +1,386 @@
+//! Core data types, BLAKE3 schema digests, capability/store pins, and errors for auto-split RPC compilation.
+//!
+//! Mirrors: crates/zed-driver/src/rpc_split/types.rs (`R7-03b/rpc-split`) in pure `DotAssign` Zed.
+
+import driver.s2_core.types.{StageLimits};
+
+import hash.digest.{Digest, digest_eq, digest_from_bytes, digest_zero};
+
+/// Canonical BLAKE3 domain tag for wire schema digests (`"zed.driver.rpc_wire_schema.v1"`).
+///
+/// ## Returns
+/// Domain separation string.
+dom_rpc_wire_schema() -> Utf8String = "zed.driver.rpc_wire_schema.v1";
+
+/// Canonical BLAKE3 domain tag for complete split plan digests (`"zed.driver.rpc_split_plan.v1"`).
+///
+/// ## Returns
+/// Domain separation string.
+dom_rpc_split_plan() -> Utf8String = "zed.driver.rpc_split_plan.v1";
+
+/// Canonical BLAKE3 domain tag for framed wire integrity checksums (`"zed.driver.rpc_wire_frame.v1"`).
+///
+/// ## Returns
+/// Domain separation string.
+dom_rpc_frame_wire() -> Utf8String = "zed.driver.rpc_wire_frame.v1";
+
+/// Canonical BLAKE3 domain tag for generated split artifacts (`"zed.driver.rpc_split_artifact.v1"`).
+///
+/// ## Returns
+/// Domain separation string.
+dom_rpc_artifact() -> Utf8String = "zed.driver.rpc_split_artifact.v1";
+
+/// Canonical 32-byte BLAKE3 digest pinning an auto-split RPC wire protocol schema (`RpcWireSchemaDigest`).
+///
+/// ## Fields
+/// - [digest]: Underlying 256-bit [Digest].
+struct RpcWireSchemaDigest { digest: Digest }
+
+/// Constructs an [RpcWireSchemaDigest] from 32 raw bytes (`0..=255`).
+///
+/// ## Params
+/// - [bs]: 32-byte array.
+///
+/// ## Returns
+/// [RpcWireSchemaDigest].
+rpc_wire_digest_from_bytes(bs: [int]) -> RpcWireSchemaDigest = RpcWireSchemaDigest(
+  digest: digest_from_bytes(bs),
+);
+
+/// Returns all-zero [RpcWireSchemaDigest].
+///
+/// ## Returns
+/// Zeroed [RpcWireSchemaDigest].
+rpc_wire_digest_zero() -> RpcWireSchemaDigest = RpcWireSchemaDigest(digest: digest_zero());
+
+/// Formats [d] as canonical 64-char lowercase hex.
+///
+/// ## Params
+/// - [d]: Schema digest.
+///
+/// ## Returns
+/// 64-character lowercase hex string.
+rpc_wire_digest_hex(d: RpcWireSchemaDigest) -> Utf8String = d.digest.to_hex;
+
+/// Returns `true` iff two [RpcWireSchemaDigest]s are byte-identical.
+///
+/// ## Params
+/// - [a]: Left digest.
+/// - [b]: Right digest.
+///
+/// ## Returns
+/// `true` iff equal.
+rpc_wire_digest_eq(a: RpcWireSchemaDigest, b: RpcWireSchemaDigest) -> bool = digest_eq(a.digest, b.digest);
+
+/// Taint status attached to decoded payloads crossing the RPC server boundary (`RpcTaintLabel`).
+///
+/// ## Variants
+/// - [#rpcClean]: Trusted internal or explicitly sanitized payload (`#clean`).
+/// - [#rpcUntrusted]: Untrusted client-supplied wire payload (`#untrusted`).
+type RpcTaintLabel = #rpcClean | #rpcUntrusted;
+
+/// Bijective wire encoding mode synthesized for an RPC boundary route (`RpcWireCodecMode`).
+///
+/// ## Variants
+/// - [#rpcTextGrammar]: Canonical text `struct T grammar { ... }` codec (tag `1`).
+/// - [#rpcBinaryGrammar]: Canonical binary `struct T grammar { ... }` wire codec (tag `2`).
+type RpcWireCodecMode = #rpcTextGrammar | #rpcBinaryGrammar;
+
+/// Returns the stable discriminant byte (`1` or `2`) for framed BLAKE3 hashing.
+///
+/// ## Params
+/// - [mode]: Wire codec mode.
+///
+/// ## Returns
+/// `1` (`#rpcTextGrammar`) or `2` (`#rpcBinaryGrammar`).
+rpc_wire_codec_mode_tag(mode: RpcWireCodecMode) -> int = match mode {
+  #rpcTextGrammar -> 1,
+  #rpcBinaryGrammar -> 2,
+};
+
+/// Authority pin of a node inside an RPC partition graph (`zed_opt::rpc_cut::AuthorityPin`).
+///
+/// ## Variants
+/// - [#pinClientOnly]: Pinned strictly to Client side.
+/// - [#pinServerOnly]: Pinned strictly to Server side.
+/// - [#pinFlexible]: Free to be placed on either side by Dinic min-cut.
+type AuthorityPin = #pinClientOnly | #pinServerOnly | #pinFlexible;
+
+/// Partition placement assigned by the cut solver (`zed_opt::rpc_cut::RpcSide`).
+///
+/// ## Variants
+/// - [#sideClient]: Placed on Client partition.
+/// - [#sideServer]: Placed on Server partition.
+type RpcSide = #sideClient | #sideServer;
+
+/// Cut-crossing edge direction (`zed_opt::rpc_cut::CutDirection`).
+///
+/// ## Variants
+/// - [#dirClientToServer]: Client -> Server request edge.
+/// - [#dirServerToClient]: Server -> Client response edge.
+type CutDirection = #dirClientToServer | #dirServerToClient;
+
+/// Node inside an RPC partition graph.
+///
+/// ## Fields
+/// - [id]: Zero-based node ID.
+/// - [name]: Logical node name.
+/// - [authority]: [AuthorityPin].
+/// - [secret]: `true` when carrying `#secret` data.
+/// - [capability_bearing]: `true` when holding a server/client capability.
+struct RpcGraphNode {
+  id: int,
+  name: Utf8String,
+  authority: AuthorityPin,
+  secret: bool,
+  capability_bearing: bool,
+}
+
+/// Cut edge crossing the certified Client/Server partition.
+///
+/// ## Fields
+/// - [direction]: [CutDirection].
+/// - [keypath]: Canonical keypath label.
+/// - [wire_cost]: Estimated per-call wire cost in bytes.
+struct RpcCutEdge { direction: CutDirection, keypath: Utf8String, wire_cost: int }
+
+/// Certified partition cut plan summary mirroring `zed_opt::rpc_cut::RpcCutPlan`.
+///
+/// ## Fields
+/// - [sides]: Per-node [RpcSide] placement indexed by node ID.
+/// - [cut_edges]: Crossing [RpcCutEdge]s.
+/// - [handshake_digest]: 32-byte `#contractMismatch` handshake digest.
+/// - [plan_digest]: 32-byte certified cut-plan digest.
+struct RpcCutPlanSummary {
+  sides: [RpcSide],
+  cut_edges: [RpcCutEdge],
+  handshake_digest: Digest,
+  plan_digest: Digest,
+}
+
+/// Server-pinned persistent `store(...)` table descriptor (`RpcStorePin`).
+///
+/// ## Fields
+/// - [node_id]: Graph node ID (must be `#pinServerOnly` and `capability_bearing`).
+/// - [table_name]: Canonical table/schema name.
+/// - [schema_version]: Pinned schema version (`>= 1`).
+/// - [schema_fingerprint]: Canonical 64-bit schema fingerprint.
+/// - [read_write]: `true` for read-write access, `false` for read-only.
+/// - [capability_name]: Required server-side capability token (e.g. `"store:prices"`).
+struct RpcStorePin {
+  node_id: int,
+  table_name: Utf8String,
+  schema_version: int,
+  schema_fingerprint: int,
+  read_write: bool,
+  capability_name: Utf8String,
+}
+
+/// Declarative binding tying a cut-crossing RPC route to its wire grammar rules (`RpcRouteBinding`).
+///
+/// ## Fields
+/// - [route_id]: Unique canonical route identifier (e.g. `"api.answer"`).
+/// - [request_keypath]: Cut-edge keypath crossing from Client to Server.
+/// - [response_keypath]: Cut-edge keypath crossing from Server to Client.
+/// - [request_rule]: Grammar rule name for requests.
+/// - [response_rule]: Grammar rule name for responses.
+/// - [required_server_cap]: Required server-side capability.
+/// - [max_payload_bytes]: Maximum wire payload length in bytes (`>= 1`).
+struct RpcRouteBinding {
+  route_id: Utf8String,
+  request_keypath: Utf8String,
+  response_keypath: Utf8String,
+  request_rule: Utf8String,
+  response_rule: Utf8String,
+  required_server_cap: Utf8String,
+  max_payload_bytes: int,
+}
+
+/// Complete specification driving pure auto-split RPC planning (`RpcSplitRequest`).
+///
+/// ## Fields
+/// - [service_name]: Logical service identifier.
+/// - [nodes]: RPC dependency graph nodes.
+/// - [cut_plan]: Certified [RpcCutPlanSummary].
+/// - [store_pins]: Server-pinned `store(...)` tables.
+/// - [client_capabilities]: Capabilities permitted on the client side.
+/// - [server_capabilities]: Capabilities granted on the server side.
+/// - [wire_mode]: Bijective grammar wire mode.
+/// - [grammar_combined_digest]: Staged grammar combined BLAKE3 [Digest].
+/// - [defined_rules]: Set of grammar rule names defined in the staged grammar.
+/// - [routes]: Cut-crossing RPC routes.
+/// - [stage_limits]: Compile-time staging work/memory limits.
+struct RpcSplitRequest {
+  service_name: Utf8String,
+  nodes: [RpcGraphNode],
+  cut_plan: RpcCutPlanSummary,
+  store_pins: [RpcStorePin],
+  client_capabilities: [Utf8String],
+  server_capabilities: [Utf8String],
+  wire_mode: RpcWireCodecMode,
+  grammar_combined_digest: Digest,
+  defined_rules: Set(Utf8String),
+  routes: [RpcRouteBinding],
+  stage_limits: StageLimits,
+}
+
+/// Compiled and digest-pinned wire codec entry for one cut-crossing RPC route (`CompiledRouteCodec`).
+///
+/// ## Fields
+/// - [route_id]: Unique canonical route identifier.
+/// - [request_keypath]: Client-to-Server request keypath.
+/// - [response_keypath]: Server-to-Client response keypath.
+/// - [request_rule]: Request grammar rule name.
+/// - [response_rule]: Response grammar rule name.
+/// - [wire_mode]: [RpcWireCodecMode].
+/// - [wire_schema_digest]: Route-specific BLAKE3 [RpcWireSchemaDigest].
+/// - [required_server_cap]: Required server capability checked on dispatch.
+/// - [max_payload_bytes]: Maximum accepted wire payload size in bytes.
+/// - [taint_on_server_entry]: Taint label attached on server entry (`#rpcUntrusted`).
+struct CompiledRouteCodec {
+  route_id: Utf8String,
+  request_keypath: Utf8String,
+  response_keypath: Utf8String,
+  request_rule: Utf8String,
+  response_rule: Utf8String,
+  wire_mode: RpcWireCodecMode,
+  wire_schema_digest: RpcWireSchemaDigest,
+  required_server_cap: Utf8String,
+  max_payload_bytes: int,
+  taint_on_server_entry: RpcTaintLabel,
+}
+
+/// Deterministic generated client-side RPC stub artifact (`ClientStubArtifact`).
+///
+/// ## Fields
+/// - [service_name]: Logical service identifier.
+/// - [route_ids]: Sorted route identifiers exposed to the client.
+/// - [client_capabilities]: Client-side capabilities.
+/// - [wire_schema_digest]: Global pinned [RpcWireSchemaDigest].
+/// - [handshake_digest]: Underlying cut handshake [Digest].
+/// - [zed_source]: Generated deterministic client stub Zed source.
+/// - [artifact_digest]: Canonical BLAKE3 [Digest] of this client artifact.
+struct ClientStubArtifact {
+  service_name: Utf8String,
+  route_ids: [Utf8String],
+  client_capabilities: [Utf8String],
+  wire_schema_digest: RpcWireSchemaDigest,
+  handshake_digest: Digest,
+  zed_source: Utf8String,
+  artifact_digest: Digest,
+}
+
+/// Deterministic generated server-side RPC dispatcher artifact (`ServerDispatchArtifact`).
+///
+/// ## Fields
+/// - [service_name]: Logical service identifier.
+/// - [route_ids]: Sorted route identifiers handled by the server.
+/// - [server_capabilities]: Server-side capabilities granted to handlers.
+/// - [store_pins]: Server-pinned `store(...)` tables.
+/// - [wire_schema_digest]: Global pinned [RpcWireSchemaDigest].
+/// - [handshake_digest]: Underlying cut handshake [Digest].
+/// - [taint_boundary_enforced]: `true` when every inbound payload enters as `#rpcUntrusted`.
+/// - [zed_source]: Generated deterministic server dispatcher Zed source.
+/// - [artifact_digest]: Canonical BLAKE3 [Digest] of this server artifact.
+struct ServerDispatchArtifact {
+  service_name: Utf8String,
+  route_ids: [Utf8String],
+  server_capabilities: [Utf8String],
+  store_pins: [RpcStorePin],
+  wire_schema_digest: RpcWireSchemaDigest,
+  handshake_digest: Digest,
+  taint_boundary_enforced: bool,
+  zed_source: Utf8String,
+  artifact_digest: Digest,
+}
+
+/// Complete certified auto-split client/server RPC plan (`RpcSplitPlan`).
+///
+/// ## Fields
+/// - [service_name]: Logical service identifier.
+/// - [cut_plan]: Certified [RpcCutPlanSummary].
+/// - [wire_schema_digest]: Global pinned [RpcWireSchemaDigest].
+/// - [routes]: Canonically sorted per-route [CompiledRouteCodec]s.
+/// - [route_index]: `O(1)` lookup map `route_id -> index`.
+/// - [client_stub]: Generated [ClientStubArtifact].
+/// - [server_dispatch]: Generated [ServerDispatchArtifact].
+/// - [split_digest]: Canonical framed BLAKE3 [Digest] over the complete split plan.
+struct RpcSplitPlan {
+  service_name: Utf8String,
+  cut_plan: RpcCutPlanSummary,
+  wire_schema_digest: RpcWireSchemaDigest,
+  routes: [CompiledRouteCodec],
+  route_index: Map(Utf8String, int),
+  client_stub: ClientStubArtifact,
+  server_dispatch: ServerDispatchArtifact,
+  split_digest: Digest,
+}
+
+/// Fail-closed error taxonomy for auto-split RPC compilation and transport (`RpcSplitError`).
+///
+/// ## Variants
+/// - [#rpcStoreSchema(Utf8String)]: Pinned `store(...)` schema validation failure.
+/// - [#rpcSchemaMismatch(RpcWireSchemaDigest, RpcWireSchemaDigest)]: `(expected, actual)` digest mismatch.
+/// - [#rpcWireDecode(Utf8String, Utf8String)]: `(route, detail)` wire payload decode or size violation.
+/// - [#rpcCapabilityDenied(Utf8String, Utf8String)]: `(boundary, detail)` capability violation.
+/// - [#rpcUntrustedPayload]: `(route, field, detail)` sanitizer rejection.
+/// - [#rpcUnknownRoute(Utf8String)]: Undeclared route identifier.
+/// - [#rpcFrameMalformed(Utf8String)]: Truncated, malformed, or checksum-tampered wire frame.
+/// - [#rpcReplayDetected(int, int)]: `(expected_gt, actual)` replayed or zero monotonic nonce.
+/// - [#rpcInvalidSpec(Utf8String)]: Invalid auto-split request specification.
+type RpcSplitError = #rpcStoreSchema(Utf8String)
+  | #rpcSchemaMismatch(RpcWireSchemaDigest, RpcWireSchemaDigest)
+  | #rpcWireDecode(Utf8String, Utf8String)
+  | #rpcCapabilityDenied(Utf8String, Utf8String)
+  | #rpcUntrustedPayload(Utf8String, Utf8String, Utf8String)
+  | #rpcUnknownRoute(Utf8String)
+  | #rpcFrameMalformed(Utf8String)
+  | #rpcReplayDetected(int, int)
+  | #rpcInvalidSpec(Utf8String);
+
+/// Looks up compiled route metadata by [route_id] in `O(1)` time.
+///
+/// ## Params
+/// - [plan]: Certified [RpcSplitPlan].
+/// - [route_id]: Target route identifier.
+///
+/// ## Returns
+/// Matching [CompiledRouteCodec] or `#none`.
+rpc_plan_lookup_route(plan: RpcSplitPlan, route_id: Utf8String) -> CompiledRouteCodec
+  | #none = match plan.route_index.get(route_id) {
+  #notFound -> #none,
+  idx -> match plan.routes[idx] { #outOfBounds -> #none, r -> r },
+};
+
+/// Verifies a peer's global [peer_digest] in `O(1)`, failing closed with `#rpcSchemaMismatch`.
+///
+/// ## Params
+/// - [plan]: Certified [RpcSplitPlan].
+/// - [peer_digest]: Digest received from remote peer.
+///
+/// ## Returns
+/// `#ok` or `#err(RpcSplitError)`.
+rpc_plan_verify_wire_schema(plan: RpcSplitPlan, peer_digest: RpcWireSchemaDigest) -> #ok
+  | #err(RpcSplitError) = if rpc_wire_digest_eq(plan.wire_schema_digest, peer_digest) { #ok } else {
+  #err(#rpcSchemaMismatch(plan.wire_schema_digest, peer_digest))
+};
+
+/// Looks up [route_id] and verifies its route-specific [peer_digest] in `O(1)`.
+///
+/// ## Params
+/// - [plan]: Certified [RpcSplitPlan].
+/// - [route_id]: Target route identifier.
+/// - [peer_digest]: Route digest received from remote peer.
+///
+/// ## Returns
+/// `#ok(CompiledRouteCodec)` or `#err(RpcSplitError)`.
+rpc_plan_verify_route_digest(
+  plan: RpcSplitPlan,
+  route_id: Utf8String,
+  peer_digest: RpcWireSchemaDigest,
+) -> #ok(CompiledRouteCodec) | #err(RpcSplitError) = match rpc_plan_lookup_route(plan, route_id) {
+  #none -> #err(#rpcUnknownRoute(route_id)),
+  route -> if rpc_wire_digest_eq(route.wire_schema_digest, peer_digest) { #ok(route) } else {
+    #err(#rpcSchemaMismatch(route.wire_schema_digest, peer_digest))
+  },
+};

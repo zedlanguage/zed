@@ -1,0 +1,354 @@
+//! Indexed ancestor loop body and `k == 0` branch verifiers for `opt.converge.analyze_indexed`.
+//!
+//! Mirrors: crates/zed-opt/src/converge/analyze_indexed.rs (`ThetaBody` verification helpers) in pure
+//! `SyntaxMode::DotAssign` Zed directly over live `zir.*`.
+//!
+//! ## Invariants
+//! - Every verifier returns `ok == false` on the first shape mismatch.
+//! - `#mapGet` reads are accepted only bare or guarded by `#notFound`.
+
+import opt.converge.analyze_parent_env.{resolve_child_val};
+
+import opt.converge.analyze_util.{
+  def_of,
+  map_call_args_to_slots,
+  match_container_len,
+  match_int_const,
+  node_ins,
+  node_kind_opt,
+  peel_load_param,
+  resolve_in_region,
+  single_result,
+};
+
+import opt.converge.types.{ArgSlot, ModuleSummary};
+
+import opt.laws.op_mask.{default_else_arm, else_arms_arr, region_slice_arr};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.hash.util.{default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{ElseArm};
+
+/// Unpacked `#mapGet` lookup (either bare or guarded by `#elseHandle(#notFound)`).
+///
+/// ## Fields
+/// - [ok]: `true` when [map_val] and [key_val] matched.
+/// - [map_val]: Target map `ValueId`.
+/// - [key_val]: Lookup key `ValueId`.
+/// - [has_fb]: `true` when wrapped by an `#elseHandle` fallback.
+/// - [fb_val]: Resolved fallback `ValueId` when [has_fb].
+/// - [raw_nid]: Bare `#mapGet` `NodeId` when `!has_fb`, or `-1`.
+struct MapGetInfo { ok: bool, map_val: int, key_val: int, has_fb: bool, fb_val: int, raw_nid: int }
+
+/// Returns an empty failed [MapGetInfo].
+local map_get_none() -> MapGetInfo = MapGetInfo(
+  ok: false,
+  map_val: -1,
+  key_val: -1,
+  has_fb: false,
+  fb_val: -1,
+  raw_nid: -1,
+);
+
+/// Unpacks a bare `#mapGet(m, k)` or `#elseHandle(#mapGet(m, k), #notFound -> fb)` at [val].
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [def_node]: Producer table.
+/// - [not_found_sym]: Raw `SymId` for `"notFound"` (`-1` when absent).
+/// - [val]: Candidate `ValueId`.
+///
+/// ## Returns
+/// Populated [MapGetInfo].
+extract_map_get(module: ZirModule, def_node: [int], not_found_sym: int, val: int) -> MapGetInfo {
+  nid = def_of(def_node, val);
+  match node_kind_opt(module, nid) {
+    #some(#prim(#mapGet)) -> {
+      gins = node_ins(module, nid);
+      if gins.len == 2 {
+        MapGetInfo(
+          ok: true,
+          map_val: peel_load_param(module, def_node, get_int(gins, 0, -1)),
+          key_val: peel_load_param(module, def_node, get_int(gins, 1, -1)),
+          has_fb: false,
+          fb_val: -1,
+          raw_nid: nid,
+        )
+      } else { map_get_none() }
+    },
+    #some(#elseHandle(body, arms_span, default_arm)) -> {
+      ins = node_ins(module, nid);
+      arms = else_arms_arr(module, arms_span);
+      arm_h = loop i {
+        initial .h = -1;
+        while i < arms.len && h < 0;
+        arm: ElseArm = arms[i] else #outOfBounds -> default_else_arm();
+        if not_found_sym >= 0 && arm.atom.raw == not_found_sym {
+          h' = arm.handler;
+        };
+      }.h;
+      handler = if arm_h >= 0 { arm_h } else { match default_arm { #some(dr) -> dr, #none -> -1 } };
+      br = single_result(module, body);
+      hr = if handler >= 0 then single_result(module, handler) else -1;
+      if br < 0 || hr < 0 { map_get_none() } else {
+        get_nid = def_of(def_node, peel_load_param(module, def_node, br));
+        gins = node_ins(module, get_nid);
+        match node_kind_opt(module, get_nid) {
+          #some(#prim(#mapGet)) -> if gins.len == 2 {
+            MapGetInfo(
+              ok: true,
+              map_val: resolve_child_val(module, def_node, body, get_int(gins, 0, -1), ins, false),
+              key_val: resolve_child_val(module, def_node, body, get_int(gins, 1, -1), ins, false),
+              has_fb: true,
+              fb_val: resolve_child_val(module, def_node, handler, hr, ins, true),
+              raw_nid: -1,
+            )
+          } else { map_get_none() },
+          _ -> map_get_none(),
+        }
+      }
+    },
+    _ -> map_get_none(),
+  }
+}
+
+/// Checks whether [val] computes `p_k - 1`.
+local is_sub_const_one(module: ZirModule, def_node: [int], val: int, p_k: int) -> bool {
+  nid = def_of(def_node, val);
+  ins = node_ins(module, nid);
+  match node_kind_opt(module, nid) {
+    #some(#prim(#sub)) -> if ins.len == 2 {
+      (ok_i, iv) = match_int_const(module, def_node, get_int(ins, 1, -1));
+      ok_i && iv == 1 && peel_load_param(module, def_node, get_int(ins, 0, -1)) == p_k
+    } else { false },
+    _ -> false,
+  }
+}
+
+/// Checks whether [next_k_v] is `p_k + 1` and [cont_v] is `next_k_v <= len(bound_par_vid)`.
+local is_add_one_and_le(
+  module: ZirModule,
+  def_node: [int],
+  p_k: int,
+  next_k_v: int,
+  cont_v: int,
+  bound_par_vid: int,
+) -> bool {
+  nk_nid = def_of(def_node, next_k_v);
+  nki = node_ins(module, nk_nid);
+  add_ok = match node_kind_opt(module, nk_nid) {
+    #some(#prim(#add)) -> if nki.len == 2 {
+      (ok1, v1) = match_int_const(module, def_node, get_int(nki, 1, -1));
+      peel_load_param(module, def_node, get_int(nki, 0, -1)) == p_k && ok1 && v1 == 1
+    } else { false },
+    _ -> false,
+  };
+  if !add_ok { false } else {
+    c_nid = def_of(def_node, cont_v);
+    ci = node_ins(module, c_nid);
+    match node_kind_opt(module, c_nid) {
+      #some(#prim(#le)) -> if ci.len == 2
+        && peel_load_param(module, def_node, get_int(ci, 0, -1)) == next_k_v {
+        match match_container_len(module, def_node, get_int(ci, 1, -1)) {
+          #some((pv, _)) -> pv == bound_par_vid,
+          #none -> false,
+        }
+      } else { false },
+      _ -> false,
+    }
+  }
+}
+
+/// Verifies `step(env..., anc[k - 1])` inside an indexed ancestor loop step region.
+local verify_indexed_step_apply(
+  module: ZirModule,
+  summary: ModuleSummary,
+  fid: int,
+  fn_params: [int],
+  rid: int,
+  fwd: [int],
+  res_v: int,
+  p_k: int,
+  p_map: int,
+  cur_idx: int,
+  bound_idx: int,
+) -> (bool, int, [ArgSlot], int) {
+  app_nid = def_of(summary.def_node, peel_load_param(module, summary.def_node, res_v));
+  match node_kind_opt(module, app_nid) {
+    #some(#apply(#direct(callee))) -> {
+      par_slot = get_int(summary.parent_par_slot, callee, -1);
+      if callee == fid || !get_bool(summary.pure_nonrec, callee, false) || par_slot < 0 {
+        (false, -1, [], -1)
+      } else {
+        raw_ins = node_ins(module, app_nid);
+        resolved = loop i {
+          initial .out: [int] = [];
+          while i < raw_ins.len;
+          out' = out.push(resolve_in_region(module, summary.def_node, rid, get_int(raw_ins, i, -1), fwd));
+        }.out;
+        cur_p = get_int(fn_params, cur_idx, -1);
+        found = loop i {
+          initial .ok = false;
+          initial .prev_v = -1;
+          initial .raw_n = -1;
+          while i < resolved.len && !ok;
+          ra = get_int(resolved, i, -1);
+          mg = extract_map_get(module, summary.def_node, summary.not_found_sym, ra);
+          if mg.ok
+            && mg.map_val == p_map
+            && (!mg.has_fb || mg.fb_val == cur_p)
+            && is_sub_const_one(module, summary.def_node, mg.key_val, p_k) {
+            ok' = true;
+            prev_v' = ra;
+            raw_n' = mg.raw_nid;
+          };
+        };
+        if !found.ok { (false, -1, [], -1) } else {
+          (ok_m, slots) = map_call_args_to_slots(resolved, fn_params, found.prev_v);
+          par_ok = if ok_m && par_slot < slots.len {
+            sl: ArgSlot = slots[par_slot] else #outOfBounds -> #curState;
+            match sl { #outerParam(pidx) -> pidx == bound_idx, #curState -> false }
+          } else { false };
+          if par_ok then (true, callee, slots, found.raw_n) else (false, -1, [], -1)
+        }
+      }
+    },
+    _ -> (false, -1, [], -1),
+  }
+}
+
+/// Verifies the `if k == 0 { v } else { step(par, anc[k - 1]) }` `#gamma` used when `start_k == 0`.
+local verify_k_eq_zero_gamma(
+  module: ZirModule,
+  summary: ModuleSummary,
+  fid: int,
+  fn_params: [int],
+  rhs_v: int,
+  p_k: int,
+  p_map: int,
+  cur_idx: int,
+  bound_idx: int,
+) -> (bool, int, [ArgSlot], int) {
+  rhs_nid = def_of(summary.def_node, rhs_v);
+  match node_kind_opt(module, rhs_nid) {
+    #some(#gamma(branches)) -> {
+      g_ins = node_ins(module, rhs_nid);
+      brs = region_slice_arr(module, branches);
+      if brs.len != 2 || g_ins.len == 0 { (false, -1, [], -1) } else {
+        eq_nid = def_of(summary.def_node, get_int(g_ins, 0, -1));
+        eins = node_ins(module, eq_nid);
+        eq_kind = match node_kind_opt(module, eq_nid) {
+          #some(#prim(#eq)) -> 1,
+          #some(#prim(#ne)) -> 2,
+          _ -> 0,
+        };
+        if eq_kind == 0 || eins.len != 2 { (false, -1, [], -1) } else {
+          is_eq = eq_kind == 1;
+          ea = peel_load_param(module, summary.def_node, get_int(eins, 0, -1));
+          eb = peel_load_param(module, summary.def_node, get_int(eins, 1, -1));
+          (oka, va) = match_int_const(module, summary.def_node, ea);
+          (okb, vb) = match_int_const(module, summary.def_node, eb);
+          cmp_k0 = ea == p_k && okb && vb == 0 || eb == p_k && oka && va == 0;
+          base_br = if is_eq then get_int(brs, 1, -1) else get_int(brs, 0, -1);
+          step_br = if is_eq then get_int(brs, 0, -1) else get_int(brs, 1, -1);
+          g_fwd = g_ins.slice(1, g_ins.len);
+          r0 = single_result(module, base_br);
+          step_res = single_result(module, step_br);
+          base_ok = cmp_k0
+            && r0 >= 0
+            && resolve_in_region(module, summary.def_node, base_br, r0, g_fwd)
+              == get_int(fn_params, cur_idx, -1);
+          if !base_ok || step_res < 0 { (false, -1, [], -1) } else {
+            verify_indexed_step_apply(
+              module,
+              summary,
+              fid,
+              fn_params,
+              step_br,
+              g_fwd,
+              step_res,
+              p_k,
+              p_map,
+              cur_idx,
+              bound_idx,
+            )
+          }
+        }
+      }
+    },
+    _ -> (false, -1, [], -1),
+  }
+}
+
+/// Verifies the `ThetaBody` of a bounded indexed ancestor loop (`start_k == 0` or `1`).
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [summary]: Precomputed `ModuleSummary`.
+/// - [fid]: Enclosing `FuncId`.
+/// - [fn_params]: Function parameters.
+/// - [tbody]: `ThetaBody` `RegionId`.
+/// - [start_k]: Loop start index (`0` or `1`).
+/// - [bound_par_vid]: Bounding container `ValueId`.
+/// - [cur_idx]: Initial state parameter index.
+/// - [bound_idx]: Bounding container parameter index.
+///
+/// ## Returns
+/// Tuple `(ok, step_callee, slots, allowed_map_get)`.
+verify_indexed_theta_body(
+  module: ZirModule,
+  summary: ModuleSummary,
+  fid: int,
+  fn_params: [int],
+  tbody: int,
+  start_k: int,
+  bound_par_vid: int,
+  cur_idx: int,
+  bound_idx: int,
+) -> (bool, int, [ArgSlot], int) {
+  treg: Region = module.regions[tbody] else #outOfBounds -> default_region();
+  if treg.params.len != 2 || treg.results.len != 3 { (false, -1, [], -1) } else {
+    p_k = get_int(treg.params, 0, -1);
+    p_map = get_int(treg.params, 1, -1);
+    hdr_ok = is_add_one_and_le(
+      module,
+      summary.def_node,
+      p_k,
+      get_int(treg.results, 1, -1),
+      get_int(treg.results, 0, -1),
+      bound_par_vid,
+    );
+    set_nid = def_of(summary.def_node, get_int(treg.results, 2, -1));
+    sins = node_ins(module, set_nid);
+    set_ok = match node_kind_opt(module, set_nid) {
+      #some(#prim(#mapSet)) -> sins.len == 3
+        && peel_load_param(module, summary.def_node, get_int(sins, 0, -1)) == p_map
+        && peel_load_param(module, summary.def_node, get_int(sins, 1, -1)) == p_k,
+      _ -> false,
+    };
+    if !hdr_ok || !set_ok { (false, -1, [], -1) } else {
+      rhs_v = peel_load_param(module, summary.def_node, get_int(sins, 2, -1));
+      if start_k == 1 {
+        verify_indexed_step_apply(
+          module,
+          summary,
+          fid,
+          fn_params,
+          tbody,
+          [],
+          rhs_v,
+          p_k,
+          p_map,
+          cur_idx,
+          bound_idx,
+        )
+      } else {
+        verify_k_eq_zero_gamma(module, summary, fid, fn_params, rhs_v, p_k, p_map, cur_idx, bound_idx)
+      }
+    }
+  }
+}

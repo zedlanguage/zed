@@ -1,0 +1,192 @@
+//! Cross-unit workspace linking for `Expr::StringInterp` (`design/02-01 §6.4`).
+//!
+//! Mirrors: crates/zed-driver/src/unit_link/interp.rs byte-for-byte in pure `DotAssign` Zed.
+
+import diag.text_util.{utf8_decode_at};
+
+import driver.workspace_fs.{TextSpanEdit, push_valid_edit};
+
+import resolve.deps.sort.{sort_dedup_strs};
+
+import resolve.deps.text.{str_byte, str_slice_bytes};
+
+import zir.arr.{get_str};
+
+/// Accumulated extra `Utf8String` identity and `Never` shims required by cross-unit interpolated strings.
+///
+/// ## Fields
+/// - [lines]: Unique shim declaration lines.
+struct InterpShimLines { lines: [Utf8String] }
+
+/// Creates an empty [InterpShimLines].
+///
+/// ## Returns
+/// Empty [InterpShimLines].
+interp_shim_lines_new() -> InterpShimLines = InterpShimLines(lines: []);
+
+/// Records `fn_name(__zed_s: Utf8String) -> Utf8String = __zed_s;` identity overload shim.
+///
+/// ## Params
+/// - [s]: Accumulator.
+/// - [fn_name]: Mangled `Utf8String` conversion function name.
+///
+/// ## Returns
+/// Updated [InterpShimLines].
+interp_shims_record_identity(s: InterpShimLines, fn_name: Utf8String) -> InterpShimLines = InterpShimLines(
+  lines: s.lines.push(fn_name ++ "(__zed_s: Utf8String) -> Utf8String = __zed_s;"),
+);
+
+/// Records unshadowable `#__zed_bot & !#__zed_bot` `Never` overload shim for [fn_name].
+///
+/// ## Params
+/// - [s]: Accumulator.
+/// - [fn_name]: Mangled `Utf8String` conversion function name.
+///
+/// ## Returns
+/// Updated [InterpShimLines].
+interp_shims_record_never(s: InterpShimLines, fn_name: Utf8String) -> InterpShimLines = InterpShimLines(
+  lines: s.lines.push(
+    fn_name ++ "(__zed_n: #__zed_bot & !#__zed_bot) -> #__zed_bot & !#__zed_bot = __zed_n;",
+  ),
+);
+
+/// Renders sorted deduplicated shim lines terminated by a trailing newline (`InterpShimLines::render`).
+///
+/// ## Params
+/// - [s]: Accumulator.
+///
+/// ## Returns
+/// Rendered Zed shim declarations.
+interp_shims_render(s: InterpShimLines) -> Utf8String {
+  sorted = sort_dedup_strs(s.lines);
+  if sorted.len == 0 { "" } else {
+    body = loop i {
+      initial .out = "";
+      while i < sorted.len;
+      out' = out ++ "\n" ++ get_str(sorted, i, "");
+    }.out;
+    body ++ "\n"
+  }
+}
+
+/// Formats lowercase hex without leading zeros for `\u{...}` escapes.
+local int_to_hex_lower_compact(n: int) -> Utf8String = if n <= 0 { "0" } else {
+  loop {
+    initial rem = n;
+    initial .acc = "";
+    while rem > 0;
+    d = bitAnd(rem, 15);
+    cp = if d >= 0 && d <= 9 then 48 + d else if d >= 10 && d <= 15 then 87 + d else 48;
+    acc' = from_codepoint(cp) ++ acc;
+    rem' = shr(rem, 4);
+  }.acc
+};
+
+/// Formats [text] as an escaped Zed double-quoted string literal (`format_zed_str_lit`).
+///
+/// Mirrors `crates/zed-driver/src/unit_link/interp.rs::format_zed_str_lit` byte-for-byte.
+///
+/// ## Params
+/// - [text]: Raw UTF-8 literal content.
+///
+/// ## Returns
+/// Quoted escaped Zed string literal.
+format_zed_str_lit(text: Utf8String) -> Utf8String {
+  body = loop {
+    initial pos = 0;
+    initial .out = "";
+    while pos < text.byte_len;
+    dc = utf8_decode_at(text, pos);
+    cp = dc.cp;
+    piece = if cp == 10 { "\\n" } else if cp == 13 { "\\r" } else if cp == 9 { "\\t" } else if cp == 0 {
+      "\\0"
+    } else if cp == 92 { "\\\\" } else if cp == 34 { "\\\"" } else if cp == 36 { "\\$" } else if cp < 32
+      || cp >= 127 { "\\u{" ++ int_to_hex_lower_compact(cp) ++ "}" } else {
+      str_slice_bytes(text, pos, pos + dc.width)
+    };
+    out' = out ++ piece;
+    pos' = pos + dc.width;
+  }.out;
+  "\"" ++ body ++ "\""
+}
+
+/// One segment of a parsed `Expr::StringInterp` (`Literal` text or `Hole` byte span).
+///
+/// ## Variants
+/// - [#spLit(Utf8String)]: Static literal text part.
+/// - [#spHole(int, int)]: Interpolation hole expression span `(start, end)`.
+type InterpPartSpec = #spLit(Utf8String) | #spHole(int, int);
+
+/// Emits strictly non-overlapping edits between `${hole}` spans converting `StringInterp` into explicit
+/// `target(hole)` concatenation (`emit_inter_hole_edits`).
+///
+/// ## Params
+/// - [source]: Owning unit source text.
+/// - [parts]: Ordered [InterpPartSpec] pieces.
+/// - [expr_start]: Inclusive byte start of the `StringInterp` literal.
+/// - [expr_end]: Exclusive byte end of the `StringInterp` literal.
+/// - [target]: Mangled `Utf8String` conversion target function name.
+/// - [edits]: Existing edit buffer.
+///
+/// ## Returns
+/// Updated edit buffer.
+emit_inter_hole_edits(
+  source: Utf8String,
+  parts: [InterpPartSpec],
+  expr_start: int,
+  expr_end: int,
+  target: Utf8String,
+  edits: [TextSpanEdit],
+) -> [TextSpanEdit] {
+  st = loop i {
+    initial .pending = "";
+    initial .cur_pos = expr_start;
+    initial .hole_idx = 0;
+    initial .eds = edits;
+    while i < parts.len;
+    (np, ncp, nhi, neds) = match parts[i] {
+      #outOfBounds -> (pending, cur_pos, hole_idx, eds),
+      #spLit(txt) -> (pending ++ txt, cur_pos, hole_idx, eds),
+      #spHole(hs, he) -> {
+        lit_part = if pending.byte_len > 0 { format_zed_str_lit(pending) ++ " ++ " } else if hole_idx == 0 {
+          "\"\" ++ "
+        } else { "" };
+        open = if hole_idx == 0 then "(" else ") ++ ";
+        e1 = push_valid_edit(source, cur_pos, hs, open ++ lit_part ++ target ++ "(", eds);
+        ("", he, hole_idx + 1, e1)
+      },
+    };
+    pending' = np;
+    cur_pos' = ncp;
+    hole_idx' = nhi;
+    eds' = neds;
+  };
+  suffix = if st.pending.byte_len == 0 { "))" } else { ") ++ " ++ format_zed_str_lit(st.pending) ++ ")" };
+  push_valid_edit(source, st.cur_pos, expr_end, suffix, st.eds)
+}
+
+/// Produces import-erasure edits replacing top-level imports with `""` and block imports with `"_ = ();"`.
+///
+/// ## Params
+/// - [source]: Unit source text.
+/// - [import_spans]: `(start, end, is_top_level)` tuples.
+/// - [edits]: Existing edit buffer.
+///
+/// ## Returns
+/// Updated edit buffer.
+collect_import_erasure_edits(
+  source: Utf8String,
+  import_spans: [(int, int, bool)],
+  edits: [TextSpanEdit],
+) -> [TextSpanEdit] = loop i {
+  initial .eds = edits;
+  while i < import_spans.len;
+  eds' = match import_spans[i] {
+    #outOfBounds -> eds,
+    t -> {
+      (s, e, is_top) = t;
+      repl = if is_top then "" else "_ = ();";
+      push_valid_edit(source, s, e, repl, eds)
+    },
+  };
+}.eds;

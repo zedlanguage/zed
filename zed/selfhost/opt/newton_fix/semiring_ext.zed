@@ -1,0 +1,438 @@
+//! Concrete `TropicalI64`, `MinMaxBottleneck`, `TropicalWeighted`, `BitsetSemiring`, and exact `Trop128`
+//! scalar semiring implementations.
+//!
+//! Mirrors: crates/zed-opt/src/newton_fix/semiring.rs (concrete built-in semirings) and
+//! `crates/zed-opt/src/newton_fix/tropical_exact.rs` (scalar `Trop128` ops) in pure `SyntaxMode::DotAssign`
+//! Zed.
+//!
+//! ## Invariants
+//! - [TropicalI64] propagates sticky `#overflow` poison whenever signed 64-bit bounds `[I64_MIN, I64_MAX]`
+//!   are exceeded, matching live Rust `TropicalI64::Overflow`.
+//! - [MinMaxBottleneck] and [BitsetSemiring] operate over exact 64-bit unsigned values
+//!   (`u64::MAX == u64_max_bits() == 18446744073709551615`).
+//! - Exact `Trop128` enforces `[-2^127, 2^127 - 1]` checked addition via `i128_checked_add` with sticky
+//!   `#trop128Overflow` poison.
+
+import num.int.{I64_MAX, I64_MIN};
+
+import opt.newton_fix.semiring.{
+  OptSignedI128,
+  SemiOrdering,
+  SemiVal,
+  SignedI128Val,
+  i128_checked_add,
+  u64_cmp_ord,
+  u64_max,
+  u64_max_bits,
+  u64_min,
+  u64_pair_cmp_ord,
+  u64_sat_add,
+};
+
+/// Signed extended tropical min-plus semiring `(i64 ∪ {-∞, overflow, +∞}, min, +, +∞, 0)`.
+///
+/// ## Variants
+/// - [#ti64NegInf]: Unbounded negative-cycle limit (`-∞`).
+/// - [#ti64Fin]: Finite signed 64-bit weight.
+/// - [#overflow]: Finite path weight outside `[I64_MIN, I64_MAX]` (sticky poison).
+/// - [#ti64Inf]: Additive identity (`+∞`).
+type TropicalI64 = #ti64NegInf | #ti64Fin(int) | #overflow | #ti64Inf;
+
+/// Additive identity (`+∞`) for [TropicalI64].
+///
+/// ## Returns
+/// `#ti64Inf`.
+tropical_i64_zero() -> TropicalI64 = #ti64Inf;
+
+/// Multiplicative identity (`0`) for [TropicalI64].
+///
+/// ## Returns
+/// `#ti64Fin(0)`.
+tropical_i64_one() -> TropicalI64 = #ti64Fin(0);
+
+/// Semiring addition (`min`) for [TropicalI64].
+///
+/// ## Params
+/// - [a]: Left weight.
+/// - [b]: Right weight.
+///
+/// ## Returns
+/// Smaller extended weight (`#overflow` dominates, then `-∞`, and `+∞` is identity).
+tropical_i64_add(a: TropicalI64, b: TropicalI64) -> TropicalI64 = match (a, b) {
+  (#overflow, _) -> #overflow,
+  (_, #overflow) -> #overflow,
+  (#ti64NegInf, _) -> #ti64NegInf,
+  (_, #ti64NegInf) -> #ti64NegInf,
+  (#ti64Inf, y) -> y,
+  (x, #ti64Inf) -> x,
+  (#ti64Fin(x), #ti64Fin(y)) -> #ti64Fin(min(x, y)),
+};
+
+/// Semiring multiplication (`+` with `+∞` annihilator and checked `i64` overflow poison) for [TropicalI64].
+///
+/// ## Params
+/// - [a]: Left weight.
+/// - [b]: Right weight.
+///
+/// ## Returns
+/// Exact sum in `[I64_MIN, I64_MAX]`, `#overflow` on out-of-range sum or poison, or `#ti64Inf` on `+∞`.
+tropical_i64_mul(a: TropicalI64, b: TropicalI64) -> TropicalI64 = match (a, b) {
+  (#ti64Inf, _) -> #ti64Inf,
+  (_, #ti64Inf) -> #ti64Inf,
+  (#overflow, _) -> #overflow,
+  (_, #overflow) -> #overflow,
+  (#ti64NegInf, _) -> #ti64NegInf,
+  (_, #ti64NegInf) -> #ti64NegInf,
+  (#ti64Fin(x), #ti64Fin(y)) -> {
+    sum = x + y;
+    if sum < I64_MIN || sum > I64_MAX then #overflow else #ti64Fin(sum)
+  },
+};
+
+/// Kleene star closure for [TropicalI64] (`#overflow => #overflow`, `w < 0` or `-∞ => -∞`, else `0`).
+///
+/// ## Params
+/// - [a]: Input weight.
+///
+/// ## Returns
+/// `#overflow` for poison, `#ti64NegInf` for negative weights, `#ti64Fin(0)` otherwise.
+tropical_i64_star(a: TropicalI64) -> TropicalI64 = match a {
+  #overflow -> #overflow,
+  #ti64NegInf -> #ti64NegInf,
+  #ti64Fin(w) -> if w < 0 then #ti64NegInf else #ti64Fin(0),
+  #ti64Inf -> #ti64Fin(0),
+};
+
+/// Decodes [TropicalI64] into exact `OptSignedI128` matching `TropicalI64::tropical_signed_i128`.
+///
+/// ## Params
+/// - [a]: Signed tropical value.
+///
+/// ## Returns
+/// `#hasSignedTrop(#signedNegInf)` for `-∞`, `#hasSignedTrop(#signedFin(w))` for finite, or `#noSignedTrop`
+/// for `+∞` or `#overflow`.
+tropical_i64_to_signed_i128(a: TropicalI64) -> OptSignedI128 = match a {
+  #ti64NegInf -> #hasSignedTrop(#signedNegInf),
+  #ti64Fin(w) -> #hasSignedTrop(#signedFin(w)),
+  #overflow -> #noSignedTrop,
+  #ti64Inf -> #noSignedTrop,
+};
+
+/// Encodes exact `SignedI128Val` into [TropicalI64] matching `from_tropical_signed_i128`.
+///
+/// Maps values outside `[I64_MIN, I64_MAX]` to sticky `#overflow`.
+///
+/// ## Params
+/// - [v]: Exact 128-bit signed payload (`#signedNegInf` or `#signedFin(w)`).
+///
+/// ## Returns
+/// Encoded [TropicalI64].
+tropical_i64_from_signed_i128(v: SignedI128Val) -> TropicalI64 = match v {
+  #signedNegInf -> #ti64NegInf,
+  #signedFin(w) -> if w >= I64_MIN && w <= I64_MAX then #ti64Fin(w) else #overflow,
+};
+
+/// Converts [TropicalI64] to unified `SemiVal`.
+///
+/// ## Params
+/// - [v]: Concrete [TropicalI64].
+///
+/// ## Returns
+/// Corresponding `#tropI64*` `SemiVal`.
+tropical_i64_to_semi(v: TropicalI64) -> SemiVal = match v {
+  #ti64NegInf -> #tropI64NegInf,
+  #ti64Fin(w) -> #tropI64Fin(w),
+  #overflow -> #tropI64Overflow,
+  #ti64Inf -> #tropI64Inf,
+};
+
+/// Widest-path / bottleneck capacity semiring `(u64, max, min, 0, u64::MAX)`.
+///
+/// ## Fields
+/// - [cap]: Unsigned 64-bit capacity (`0` = `0`, `u64_max_bits()` = `u64::MAX`).
+struct MinMaxBottleneck { cap: int }
+
+/// Additive identity (`0`) for [MinMaxBottleneck].
+///
+/// ## Returns
+/// `MinMaxBottleneck(cap: 0)`.
+min_max_zero() -> MinMaxBottleneck = MinMaxBottleneck(cap: 0);
+
+/// Multiplicative identity (`u64::MAX`) for [MinMaxBottleneck].
+///
+/// ## Returns
+/// `MinMaxBottleneck(cap: u64_max_bits())`.
+min_max_one() -> MinMaxBottleneck = MinMaxBottleneck(cap: u64_max_bits());
+
+/// Semiring addition (`max`) for [MinMaxBottleneck].
+///
+/// ## Params
+/// - [a]: Left capacity.
+/// - [b]: Right capacity.
+///
+/// ## Returns
+/// Larger unsigned 64-bit capacity.
+min_max_add(a: MinMaxBottleneck, b: MinMaxBottleneck) -> MinMaxBottleneck = MinMaxBottleneck(
+  cap: u64_max(a.cap, b.cap),
+);
+
+/// Semiring multiplication (`min`) for [MinMaxBottleneck].
+///
+/// ## Params
+/// - [a]: Left capacity.
+/// - [b]: Right capacity.
+///
+/// ## Returns
+/// Smaller unsigned 64-bit capacity.
+min_max_mul(a: MinMaxBottleneck, b: MinMaxBottleneck) -> MinMaxBottleneck = MinMaxBottleneck(
+  cap: u64_min(a.cap, b.cap),
+);
+
+/// Kleene star closure (`u64::MAX`) for [MinMaxBottleneck].
+///
+/// ## Params
+/// - [_a]: Input capacity (unused; `a* = 1`).
+///
+/// ## Returns
+/// `MinMaxBottleneck(cap: u64_max_bits())`.
+min_max_star(_a: MinMaxBottleneck) -> MinMaxBottleneck = MinMaxBottleneck(cap: u64_max_bits());
+
+/// Selective-superior priority comparison for [MinMaxBottleneck] (higher capacity is better).
+///
+/// ## Params
+/// - [a]: Left capacity.
+/// - [b]: Right capacity.
+///
+/// ## Returns
+/// `SemiOrdering` matching Rust `other.0.cmp(&self.0)`.
+min_max_cmp_better(a: MinMaxBottleneck, b: MinMaxBottleneck) -> SemiOrdering = u64_cmp_ord(b.cap, a.cap);
+
+/// Converts [MinMaxBottleneck] to unified `SemiVal`.
+///
+/// ## Params
+/// - [v]: Concrete [MinMaxBottleneck].
+///
+/// ## Returns
+/// `#minMax(v.cap)`.
+min_max_to_semi(v: MinMaxBottleneck) -> SemiVal = #minMax(v.cap);
+
+/// Lexicographic weighted tropical semiring `((cost, weight) ∪ {+∞}, min, +, +∞, (0, 0))`.
+///
+/// ## Variants
+/// - [#twFin]: Finite lexicographic `(primary_cost, secondary_weight)` (`u64` words).
+/// - [#twInf]: Additive identity (`+∞`).
+type TropicalWeighted = #twFin(int, int) | #twInf;
+
+/// Additive identity (`+∞`) for [TropicalWeighted].
+///
+/// ## Returns
+/// `#twInf`.
+tropical_weighted_zero() -> TropicalWeighted = #twInf;
+
+/// Multiplicative identity (`(0, 0)`) for [TropicalWeighted].
+///
+/// ## Returns
+/// `#twFin(0, 0)`.
+tropical_weighted_one() -> TropicalWeighted = #twFin(0, 0);
+
+/// Semiring addition (lexicographic `min`) for [TropicalWeighted].
+///
+/// ## Params
+/// - [a]: Left weighted cost.
+/// - [b]: Right weighted cost.
+///
+/// ## Returns
+/// Lexicographically smaller pair (`+∞` is identity).
+tropical_weighted_add(a: TropicalWeighted, b: TropicalWeighted) -> TropicalWeighted = match (a, b) {
+  (#twInf, y) -> y,
+  (x, #twInf) -> x,
+  (#twFin(c1, w1), #twFin(c2, w2)) -> match u64_pair_cmp_ord(c1, w1, c2, w2) {
+    #ordGt -> #twFin(c2, w2),
+    _ -> #twFin(c1, w1),
+  },
+};
+
+/// Semiring multiplication (checked `u64` primary-cost addition, saturating secondary weight) for
+/// [TropicalWeighted].
+///
+/// ## Params
+/// - [a]: Left weighted cost.
+/// - [b]: Right weighted cost.
+///
+/// ## Returns
+/// `#twFin(c1 + c2, u64_sat_add(w1, w2))` when `c1 + c2 <= u64::MAX`, else `#twInf`.
+tropical_weighted_mul(a: TropicalWeighted, b: TropicalWeighted) -> TropicalWeighted = match (a, b) {
+  (#twFin(c1, w1), #twFin(c2, w2)) -> {
+    m = u64_max_bits();
+    cost = bitAnd(c1, m) + bitAnd(c2, m);
+    if cost > m then #twInf else #twFin(cost, u64_sat_add(w1, w2))
+  },
+  _ -> #twInf,
+};
+
+/// Kleene star closure (`(0, 0)`) for [TropicalWeighted].
+///
+/// ## Params
+/// - [_a]: Input weighted cost.
+///
+/// ## Returns
+/// `#twFin(0, 0)`.
+tropical_weighted_star(_a: TropicalWeighted) -> TropicalWeighted = #twFin(0, 0);
+
+/// Selective-superior priority comparison for [TropicalWeighted].
+///
+/// ## Params
+/// - [a]: Left weighted cost.
+/// - [b]: Right weighted cost.
+///
+/// ## Returns
+/// Lexicographic `SemiOrdering` with finite values strictly better (`#ordLt`) than `+∞`.
+tropical_weighted_cmp_better(a: TropicalWeighted, b: TropicalWeighted) -> SemiOrdering = match (a, b) {
+  (#twFin(c1, w1), #twFin(c2, w2)) -> u64_pair_cmp_ord(c1, w1, c2, w2),
+  (#twFin(_, _), #twInf) -> #ordLt,
+  (#twInf, #twFin(_, _)) -> #ordGt,
+  (#twInf, #twInf) -> #ordEq,
+};
+
+/// Converts [TropicalWeighted] to unified `SemiVal`.
+///
+/// ## Params
+/// - [v]: Concrete [TropicalWeighted].
+///
+/// ## Returns
+/// Corresponding `#tropWFin` or `#tropWInf` `SemiVal`.
+tropical_weighted_to_semi(v: TropicalWeighted) -> SemiVal = match v {
+  #twFin(c, w) -> #tropWFin(c, w),
+  #twInf -> #tropWInf,
+};
+
+/// Non-selective 64-lane provenance/capability bitset semiring `(u64, |, &, 0, u64::MAX)`.
+///
+/// ## Fields
+/// - [bits]: 64-bit bitmask stored as a raw 64-bit word.
+struct BitsetSemiring { bits: int }
+
+/// Additive identity (`0`) for [BitsetSemiring].
+///
+/// ## Returns
+/// `BitsetSemiring(bits: 0)`.
+bitset_semi_zero() -> BitsetSemiring = BitsetSemiring(bits: 0);
+
+/// Multiplicative identity (`u64::MAX`) for [BitsetSemiring].
+///
+/// ## Returns
+/// `BitsetSemiring(bits: u64_max_bits())`.
+bitset_semi_one() -> BitsetSemiring = BitsetSemiring(bits: u64_max_bits());
+
+/// Semiring addition (`|`) for [BitsetSemiring].
+///
+/// ## Params
+/// - [a]: Left bitset.
+/// - [b]: Right bitset.
+///
+/// ## Returns
+/// Bitwise OR of [a] and [b] masked to 64 unsigned bits.
+bitset_semi_add(a: BitsetSemiring, b: BitsetSemiring) -> BitsetSemiring = BitsetSemiring(
+  bits: bitAnd(bitOr(a.bits, b.bits), u64_max_bits()),
+);
+
+/// Semiring multiplication (`&`) for [BitsetSemiring].
+///
+/// ## Params
+/// - [a]: Left bitset.
+/// - [b]: Right bitset.
+///
+/// ## Returns
+/// Bitwise AND of [a] and [b] masked to 64 unsigned bits.
+bitset_semi_mul(a: BitsetSemiring, b: BitsetSemiring) -> BitsetSemiring = BitsetSemiring(
+  bits: bitAnd(bitAnd(a.bits, b.bits), u64_max_bits()),
+);
+
+/// Kleene star closure (`u64::MAX`) for [BitsetSemiring].
+///
+/// ## Params
+/// - [_a]: Input bitset.
+///
+/// ## Returns
+/// `BitsetSemiring(bits: u64_max_bits())`.
+bitset_semi_star(_a: BitsetSemiring) -> BitsetSemiring = BitsetSemiring(bits: u64_max_bits());
+
+/// Converts [BitsetSemiring] to unified `SemiVal`.
+///
+/// ## Params
+/// - [v]: Concrete [BitsetSemiring].
+///
+/// ## Returns
+/// `#bitset(v.bits)`.
+bitset_semi_to_semi(v: BitsetSemiring) -> SemiVal = #bitset(v.bits);
+
+/// Exact 128-bit signed tropical addition (`min`) over `#trop128*` `SemiVal` variants.
+///
+/// ## Params
+/// - [a]: Left `Trop128` value.
+/// - [b]: Right `Trop128` value.
+///
+/// ## Returns
+/// Minimum exact 128-bit extended weight (`#trop128Overflow` dominates, then `-∞`, and `+∞` is identity).
+trop128_semi_add(a: SemiVal, b: SemiVal) -> SemiVal = match (a, b) {
+  (#trop128Overflow, _) -> #trop128Overflow,
+  (_, #trop128Overflow) -> #trop128Overflow,
+  (#trop128NegInf, _) -> #trop128NegInf,
+  (_, #trop128NegInf) -> #trop128NegInf,
+  (#trop128Inf, y) -> y,
+  (x, #trop128Inf) -> x,
+  (#trop128Fin(x), #trop128Fin(y)) -> #trop128Fin(min(x, y)),
+  _ -> #trop128Inf,
+};
+
+/// Exact 128-bit signed tropical multiplication (`+`) matching `Trop128::mul` bit-for-bit.
+///
+/// ## Params
+/// - [a]: Left `Trop128` value.
+/// - [b]: Right `Trop128` value.
+///
+/// ## Returns
+/// Exact `Trop128` product as `SemiVal` (`#trop128Inf` annihilates, then `#trop128Overflow` poisons).
+trop128_semi_mul(a: SemiVal, b: SemiVal) -> SemiVal = match (a, b) {
+  (#trop128Inf, _) -> #trop128Inf,
+  (_, #trop128Inf) -> #trop128Inf,
+  (#trop128Overflow, _) -> #trop128Overflow,
+  (_, #trop128Overflow) -> #trop128Overflow,
+  (#trop128NegInf, _) -> #trop128NegInf,
+  (_, #trop128NegInf) -> #trop128NegInf,
+  (#trop128Fin(x), #trop128Fin(y)) -> match i128_checked_add(x, y) {
+    #overflow -> #trop128Overflow,
+    sum -> #trop128Fin(sum),
+  },
+  _ -> #trop128Inf,
+};
+
+/// Exact 128-bit signed tropical Kleene star (`#trop128Overflow` sticky, `w < 0 => -∞`, else `0`).
+///
+/// ## Params
+/// - [a]: Input `Trop128` value.
+///
+/// ## Returns
+/// `#trop128Overflow` for poison, `#trop128NegInf` for negative weights or `-∞`, `#trop128Fin(0)` otherwise.
+trop128_semi_star(a: SemiVal) -> SemiVal = match a {
+  #trop128Overflow -> #trop128Overflow,
+  #trop128NegInf -> #trop128NegInf,
+  #trop128Fin(w) -> if w < 0 then #trop128NegInf else #trop128Fin(0),
+  _ -> #trop128Fin(0),
+};
+
+/// Tests structural equality of two `#trop128*` `SemiVal` values.
+///
+/// ## Params
+/// - [a]: Left `Trop128` value.
+/// - [b]: Right `Trop128` value.
+///
+/// ## Returns
+/// `true` iff both represent the same extended 128-bit weight.
+trop128_semi_eq(a: SemiVal, b: SemiVal) -> bool = match (a, b) {
+  (#trop128Overflow, #trop128Overflow) -> true,
+  (#trop128NegInf, #trop128NegInf) -> true,
+  (#trop128Inf, #trop128Inf) -> true,
+  (#trop128Fin(x), #trop128Fin(y)) -> x == y,
+  _ -> false,
+};

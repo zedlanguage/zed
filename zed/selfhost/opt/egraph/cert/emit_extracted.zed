@@ -1,0 +1,465 @@
+//! Strictly bottom-up DAG-shared proof bridging from an initial e-class to a cost-extracted `ExtractedDag`
+//! (`R7-02a/egraph-cert`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/emit_extracted.rs in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! Extracted nodes are visited in post-order, so every child's term id, class representative, and
+//! representative-to-extracted proof is ready when its parent is processed. Each node costs one class scan
+//! ($O(|class|)$ canonical node comparisons) plus its memoized path explanations; AC children are aligned in
+//! $O(a^2)$ for arity $a$.
+//!
+//! Invariants: extracted nodes are processed in post-order, so each child's term id and bridge proof exist
+//! before its parent's; an extracted DAG that is cyclic or not in post-order is rejected with
+//! `MalformedExtractedDag`. Complexity: $O(n \cdot c)$ for $n$ extracted nodes and class size $c$ in the node
+//! lookup, plus the cost of the emitted proofs.
+
+import opt.egraph.cert.convert.{cert_node_with_children};
+
+import opt.egraph.cert.emit_core.{
+  CertEmitter,
+  em_chain_steps,
+  em_ensure_final_endpoint,
+  em_intern,
+  em_push_step,
+  em_step_into,
+  em_term_of,
+};
+
+import opt.egraph.cert.emit_edges.{em_node_path_ensuring};
+
+import opt.egraph.cert.policy.{cj_ac_canon, cj_congruence};
+
+import opt.egraph.cert.types.{
+  CertEmitError,
+  ce_err_egraph,
+  ce_err_extracted_node_not_found,
+  ce_err_is_ok,
+  ce_err_malformed_extracted_dag,
+  ce_err_not_equivalent,
+  ce_err_ok,
+};
+
+import opt.egraph.cert.witness_fold.{class_rep};
+
+import opt.egraph.analysis.{eclass_data_empty};
+
+import opt.egraph.core.{EGraph, eg_find_imm};
+
+import opt.egraph.core_ops.{eg_node, eg_raw_node};
+
+import opt.egraph.extract.model.{ex_err_is_ok};
+
+import opt.egraph.extract.model_dag.{ExtractedDag, ExtractedNode, extracted_node_empty};
+
+import opt.egraph.extract.verify.{extracted_dag_is_postorder, verify_extracted_dag_acyclic};
+
+import opt.egraph.node.{ENode};
+
+import opt.egraph.node_limits.{eg_err_is_ok};
+
+import opt.egraph.node_ops.{enode_canonicalize_imm, enode_eq};
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import ds.union_find.{uf_find_immutable};
+
+import verify.egraph_verify.term.{self_equal_step};
+
+import zir.arr.{get_int};
+
+/// Per-extracted-node bridging state (`ExtractedState`).
+///
+/// ## Fields
+/// - [tids]: interned `CertTermId` per extracted node.
+/// - [rep_nodes]: creator representative raw node of each node's source class.
+/// - [rep_proofs]: step proving `rep_nodes[i] -> tids[i]` (`-1` when the terms coincide).
+struct ExtState { tids: [int], rep_nodes: [int], rep_proofs: [int] }
+
+/// Emits a strictly bottom-up proof connecting [initial_root_class]'s creator term to `extracted.root`
+/// (`emit_extracted_proof`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: clean read-only `EGraph`.
+/// - [initial_root_class]: `EClassId` of the pre-optimization root.
+/// - [extracted]: post-order extracted DAG.
+///
+/// ## Returns
+/// Tuple `(em, initial_term_id, extracted_root_term_id, err)`.
+///
+/// ## Fails
+/// - `MalformedExtractedDag` when [extracted] is cyclic or not in post-order.
+/// - `EGraph` for an out-of-range class id; `NotEquivalent` when the roots are in different classes.
+/// - `ExtractedNodeNotFound`, path, intern, or step-limit errors while bridging nodes.
+emit_extracted_proof(em: CertEmitter, eg: EGraph, initial_root_class: int, extracted: ExtractedDag) -> (
+  CertEmitter,
+  int,
+  int,
+  CertEmitError,
+) {
+  malformed = !ex_err_is_ok(verify_extracted_dag_acyclic(extracted))
+    || !extracted_dag_is_postorder(extracted);
+  root_idx = extracted.root;
+  (init_canon, f_err1) = eg_find_imm(eg, initial_root_class);
+  (ext_root_canon, f_err2) = eg_find_imm(eg, get_int(extracted.source_classes, root_idx, -1));
+  if malformed { (em, 0, 0, ce_err_malformed_extracted_dag()) } else if !eg_err_is_ok(f_err1) {
+    (em, 0, 0, ce_err_egraph(f_err1))
+  } else if !eg_err_is_ok(f_err2) { (em, 0, 0, ce_err_egraph(f_err2)) } else if init_canon != ext_root_canon {
+    (em, 0, 0, ce_err_not_equivalent())
+  } else {
+    n = extracted.nodes.len;
+    // Bridge every extracted node bottom-up; post-order guarantees children come first.
+    res = loop i {
+      initial .e = em;
+      initial .err = ce_err_ok();
+      initial .st = ExtState(tids: fill_ints(n, 0), rep_nodes: fill_ints(n, 0), rep_proofs: fill_ints(n, -1));
+      while ce_err_is_ok(err) && i < n;
+      (e1, st1, n_err) = bridge_extracted_node(e, eg, extracted, i, st);
+      e' = e1;
+      st' = st1;
+      err' = n_err;
+    };
+    if !ce_err_is_ok(res.err) { (res.e, 0, 0, res.err) } else {
+      finish_extracted_root(res.e, eg, initial_root_class, root_idx, res.st)
+    }
+  }
+}
+
+/// Chains the initial creator term to the extracted root and checks the endpoint.
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [initial_root_class]: `EClassId` of the pre-optimization root.
+/// - [root_idx]: extracted root index.
+/// - [st]: completed per-node state.
+///
+/// ## Returns
+/// Tuple `(em, initial_term_id, extracted_root_term_id, err)`.
+local finish_extracted_root(
+  em: CertEmitter,
+  eg: EGraph,
+  initial_root_class: int,
+  root_idx: int,
+  st: ExtState,
+) -> (CertEmitter, int, int, CertEmitError) {
+  init_node = class_rep(eg, initial_root_class);
+  (em1, init_tid, e1) = em_term_of(em, eg, init_node);
+  fin_tid = get_int(st.tids, root_idx, 0);
+  // Initial creator term -> extracted root's class representative -> extracted root term.
+  (em2, s1, e2) = if ce_err_is_ok(e1) then em_node_path_ensuring(
+    em1,
+    eg,
+    init_node,
+    get_int(st.rep_nodes, root_idx, 0),
+  ) else (em1, -1, e1);
+  rp = get_int(st.rep_proofs, root_idx, -1);
+  chain0: [int] = if s1 >= 0 then [s1] else [];
+  chain = if rp >= 0 then chain0.push(rp) else chain0;
+  (em3, root_step, e3) = if ce_err_is_ok(e2) then em_chain_steps(em2, init_tid, fin_tid, chain) else (
+    em2,
+    -1,
+    e2,
+  );
+  (em4, e4) = if ce_err_is_ok(e3) then em_ensure_final_endpoint(em3, init_tid, fin_tid, root_step) else (
+    em3,
+    e3,
+  );
+  (em4, init_tid, fin_tid, e4)
+}
+
+/// Interns extracted node [i], locates its e-graph counterpart, and proves its class representative equal to
+/// it.
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [extracted]: extracted DAG.
+/// - [i]: extracted node index.
+/// - [st]: per-node state with every child of [i] filled.
+///
+/// ## Returns
+/// Tuple `(em, st, err)` with entry [i] of every state array filled.
+local bridge_extracted_node(em: CertEmitter, eg: EGraph, extracted: ExtractedDag, i: int, st: ExtState) -> (
+  CertEmitter,
+  ExtState,
+  CertEmitError,
+) {
+  (src_cls, f_err) = eg_find_imm(eg, get_int(extracted.source_classes, i, -1));
+  ext_node = extracted.nodes[i] else #outOfBounds -> extracted_node_empty();
+  if !eg_err_is_ok(f_err) { (em, st, ce_err_egraph(f_err)) } else {
+    (em1, ext_tid, e1) = em_intern(
+      em,
+      cert_node_with_children(
+        extracted_as_enode(ext_node, ext_node.children),
+        mapped_tids(ext_node, st.tids),
+      ),
+    );
+    st1 = st with { tids = set_int(st.tids, i, ext_tid) };
+    chosen = locate_extracted_enode(eg, src_cls, ext_node, extracted.source_classes);
+    if !ce_err_is_ok(e1) { (em1, st1, e1) } else if chosen < 0 {
+      (em1, st1, ce_err_extracted_node_not_found(i, src_cls))
+    } else {
+      (em2, chosen_to_ext, e2) = prove_chosen_to_extracted(em1, eg, chosen, ext_node, ext_tid, st1);
+      cls_rep = class_rep(eg, src_cls);
+      st2 = st1 with { rep_nodes = set_int(st1.rep_nodes, i, cls_rep) };
+      (em3, rep_tid, e3) = if ce_err_is_ok(e2) then em_term_of(em2, eg, cls_rep) else (em2, 0, e2);
+      (em4, s1, e4) = if ce_err_is_ok(e3) then em_node_path_ensuring(em3, eg, cls_rep, chosen) else (
+        em3,
+        -1,
+        e3,
+      );
+      chain0: [int] = if s1 >= 0 then [s1] else [];
+      chain = if chosen_to_ext >= 0 then chain0.push(chosen_to_ext) else chain0;
+      (em5, rp, e5) = if ce_err_is_ok(e4) then em_chain_steps(em4, rep_tid, ext_tid, chain) else (
+        em4,
+        -1,
+        e4,
+      );
+      (em5, st2 with { rep_proofs = set_int(st2.rep_proofs, i, rp) }, e5)
+    }
+  }
+}
+
+/// Reinterprets an extracted node as an `ENode` with the given children (the encodings coincide).
+///
+/// ## Params
+/// - [x]: extracted node.
+/// - [children]: replacement child ids.
+///
+/// ## Returns
+/// `ENode` with [x]'s tag and payload.
+local extracted_as_enode(x: ExtractedNode, children: [int]) -> ENode = ENode(
+  tag: x.tag,
+  op: x.op,
+  i_val: x.i_val,
+  r_val: x.r_val,
+  b_val: x.b_val,
+  children:,
+);
+
+/// Maps each child of [x] to its interned term id (`extracted_to_cert` operand lookup).
+///
+/// ## Params
+/// - [x]: extracted node.
+/// - [tids]: term id per extracted node.
+///
+/// ## Returns
+/// Child term ids in child order.
+local mapped_tids(x: ExtractedNode, tids: [int]) -> [int] = loop k {
+  initial .out: [int] = [];
+  while k < x.children.len;
+  out' = out.push(get_int(tids, get_int(x.children, k, 0), 0));
+}.out;
+
+/// Finds the first node of class [src_cls] whose canonical form equals [ext_node] with children resolved to
+/// their canonical classes (`locate_extracted_enode`).
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [src_cls]: canonical source class.
+/// - [ext_node]: extracted node.
+/// - [source_classes]: source class per extracted node.
+///
+/// ## Returns
+/// Matching `ENodeId`, or `-1` when none matches.
+local locate_extracted_enode(
+  eg: EGraph,
+  src_cls: int,
+  ext_node: ExtractedNode,
+  source_classes: [int],
+) -> int {
+  resolved = loop k {
+    initial .out: [int] = [];
+    while k < ext_node.children.len;
+    out' = out.push(uf_find_immutable(eg.uf, get_int(source_classes, get_int(ext_node.children, k, 0), 0)));
+  }.out;
+  target = enode_canonicalize_imm(extracted_as_enode(ext_node, resolved), eg.uf);
+  members = (eg.classes[src_cls] else #outOfBounds -> eclass_data_empty()).nodes;
+  // Linear scan in class order; the first canonical match wins, as Rust's `find` does.
+  loop k {
+    initial .found = -1;
+    while found < 0 && k < members.len;
+    nid = get_int(members, k, 0);
+    (cn, n_err) = eg_node(eg, nid);
+    if eg_err_is_ok(n_err) && enode_eq(cn, target) {
+      found' = nid;
+    };
+  }.found
+}
+
+/// Proves the chosen e-graph node's term equal to the extracted node's term (`prove_chosen_to_extracted`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [chosen]: located raw node.
+/// - [ext_node]: extracted node.
+/// - [ext_tid]: extracted node's term id.
+/// - [st]: per-node state.
+///
+/// ## Returns
+/// Tuple `(em, step_id, err)`; `-1` when the terms already coincide.
+local prove_chosen_to_extracted(
+  em: CertEmitter,
+  eg: EGraph,
+  chosen: int,
+  ext_node: ExtractedNode,
+  ext_tid: int,
+  st: ExtState,
+) -> (CertEmitter, int, CertEmitError) {
+  (em1, chosen_tid, e1) = em_term_of(em, eg, chosen);
+  (raw, _raw_err) = eg_raw_node(eg, chosen);
+  if !ce_err_is_ok(e1) { (em1, -1, e1) } else if chosen_tid == ext_tid { (em1, -1, e1) } else if raw.tag
+    == 9 { prove_ac_chosen_to_extracted(em1, eg, chosen_tid, raw, ext_node.children, ext_tid, st) } else {
+    // Zip raw child representatives with extracted children (shorter length wins).
+    n = if raw.children.len < ext_node.children.len then raw.children.len else ext_node.children.len;
+    res = loop k {
+      initial .e = em1;
+      initial .err = ce_err_ok();
+      initial .proofs: [int] = [];
+      while ce_err_is_ok(err) && k < n;
+      raw_rep = class_rep(eg, get_int(raw.children, k, 0));
+      (e2, cp, c_err) = bridge_child_to_extracted(e, eg, raw_rep, get_int(ext_node.children, k, 0), st);
+      e' = e2;
+      err' = c_err;
+      proofs' = proofs.push(cp);
+    };
+    if ce_err_is_ok(res.err) then em_push_step(res.e, chosen_tid, ext_tid, cj_congruence(res.proofs)) else (
+      res.e,
+      -1,
+      res.err,
+    )
+  }
+}
+
+/// Proves an AC chosen node equal to its extracted node through an aligned `AcMulti` middle term
+/// (`prove_ac_chosen_to_extracted`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [chosen_tid]: chosen node's term id.
+/// - [raw]: chosen raw `AcMulti` node.
+/// - [ext_children]: extracted child indices.
+/// - [ext_tid]: extracted node's term id.
+/// - [st]: per-node state.
+///
+/// ## Returns
+/// Tuple `(em, step_id, err)`.
+///
+/// ## Fails
+/// `NotEquivalent` when an AC operand has no matching extracted child.
+local prove_ac_chosen_to_extracted(
+  em: CertEmitter,
+  eg: EGraph,
+  chosen_tid: int,
+  raw: ENode,
+  ext_children: [int],
+  ext_tid: int,
+  st: ExtState,
+) -> (CertEmitter, int, CertEmitError) {
+  (pair_reps, pair_ecs, a_err) = align_ac_extracted_pairs(eg, raw.children, ext_children, st.rep_nodes);
+  res = loop k {
+    initial .e = em;
+    initial .err = a_err;
+    initial .aligned: [int] = [];
+    initial .proofs: [int] = [];
+    while ce_err_is_ok(err) && k < pair_ecs.len;
+    ec = get_int(pair_ecs, k, 0);
+    aligned' = aligned.push(get_int(st.tids, ec, 0));
+    (e1, cp, c_err) = bridge_child_to_extracted(e, eg, get_int(pair_reps, k, 0), ec, st);
+    e' = e1;
+    err' = c_err;
+    proofs' = proofs.push(cp);
+  };
+  if !ce_err_is_ok(res.err) { (res.e, -1, res.err) } else {
+    (em1, mid_tid, e1) = em_intern(res.e, cert_node_with_children(raw, res.aligned));
+    (em2, c1, e2) = em_step_into(em1, chosen_tid, mid_tid, cj_congruence(res.proofs), [], e1);
+    (em3, c2, e3) = em_step_into(em2, mid_tid, ext_tid, cj_ac_canon(true), c1, e2);
+    if ce_err_is_ok(e3) then em_chain_steps(em3, chosen_tid, ext_tid, c2) else (em3, -1, e3)
+  }
+}
+
+/// Pairs every AC operand class with the first unused extracted child in the same canonical class
+/// (`align_ac_extracted_pairs`).
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [raw_args]: AC operand classes.
+/// - [ext_children]: extracted child indices.
+/// - [rep_nodes]: class representative per extracted node.
+///
+/// ## Returns
+/// Tuple `(raw_reps, ext_indices, err)` of parallel pair arrays.
+///
+/// ## Fails
+/// `NotEquivalent` when an operand has no unused matching extracted child.
+local align_ac_extracted_pairs(eg: EGraph, raw_args: [int], ext_children: [int], rep_nodes: [int]) -> (
+  [int],
+  [int],
+  CertEmitError,
+) {
+  res = loop k {
+    initial .used = fill_bools(ext_children.len, false);
+    initial .reps: [int] = [];
+    initial .ecs: [int] = [];
+    initial .err = ce_err_ok();
+    while ce_err_is_ok(err) && k < raw_args.len;
+    rc = get_int(raw_args, k, 0);
+    r_leader = uf_find_immutable(eg.uf, rc);
+    // First unused extracted child whose representative lies in the operand's class.
+    pos = loop j {
+      initial .hit = -1;
+      while hit < 0 && j < ext_children.len;
+      ec = get_int(ext_children, j, 0);
+      free = !(used[j] else #outOfBounds -> true);
+      if free && uf_find_immutable(eg.uf, get_int(eg.node_class, get_int(rep_nodes, ec, 0), 0)) == r_leader {
+        hit' = j;
+      };
+    }.hit;
+    if pos < 0 {
+      err' = ce_err_not_equivalent();
+    } else {
+      used' = set_bool(used, pos, true);
+      reps' = reps.push(class_rep(eg, rc));
+      ecs' = ecs.push(get_int(ext_children, pos, 0));
+    };
+  };
+  (res.reps, res.ecs, res.err)
+}
+
+/// Proves an operand representative equal to an extracted child's term (`bridge_child_to_extracted`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [raw_rep]: operand class representative.
+/// - [ec]: extracted child index.
+/// - [st]: per-node state.
+///
+/// ## Returns
+/// Tuple `(em, step_id, err)`; `SELF_EQUAL_STEP` when no step is needed.
+local bridge_child_to_extracted(em: CertEmitter, eg: EGraph, raw_rep: int, ec: int, st: ExtState) -> (
+  CertEmitter,
+  int,
+  CertEmitError,
+) {
+  (em1, raw_rep_tid, e1) = em_term_of(em, eg, raw_rep);
+  (em2, s1, e2) = if ce_err_is_ok(e1) then em_node_path_ensuring(
+    em1,
+    eg,
+    raw_rep,
+    get_int(st.rep_nodes, ec, 0),
+  ) else (em1, -1, e1);
+  p = get_int(st.rep_proofs, ec, -1);
+  sub0: [int] = if s1 >= 0 then [s1] else [];
+  sub = if p >= 0 then sub0.push(p) else sub0;
+  (em3, cs, e3) = if ce_err_is_ok(e2) then em_chain_steps(
+    em2,
+    raw_rep_tid,
+    get_int(st.tids, ec, 0),
+    sub,
+  ) else (em2, -1, e2);
+  (em3, if cs >= 0 then cs else self_equal_step(), e3)
+}

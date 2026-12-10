@@ -1,0 +1,429 @@
+//! RVSDG `ZirModule` region-to-SSA CFG translator orchestrating all Shard 3 SSA lowering passes.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_lower.rs
+
+import codegen.s3_core.abi.{AtomTable, ConstBlobPool, SsaVal, ValRepr, const_blob_pool_new};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  func_val_map_clear,
+  func_val_map_get,
+  func_val_map_new,
+  ir_append_entry_params,
+  ir_create_block,
+  ir_emit0,
+  ir_func_new,
+  ir_iconst,
+  ir_module_define_func,
+  ir_module_new,
+  ir_seal_block,
+  ir_switch_to_block,
+};
+
+import codegen.s3_core.error.{CodegenError};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.s3_core.zir_nav.{s3_region_at};
+
+import codegen.ssa_ctrl.{bind_region_params};
+
+import codegen.ssa_entry.{
+  FuncDebugInfo,
+  FuncMeta,
+  declare_top_funcs,
+  define_entry_wrapper,
+  emit_rc_ops,
+  emit_stack_guard_prologue,
+  func_specialized_sig,
+};
+
+import codegen.ssa_lower_ext.{
+  LowerExtState,
+  enter_lambda_frame_scope,
+  exit_lambda_frame_scope,
+  lower_ext_clear_func,
+  lower_ext_state_build,
+};
+
+import codegen.ssa_lower_fuel.ledger.{
+  fuel_rc_ledger_enter_region,
+  fuel_rc_ledger_new,
+  fuel_rc_ledger_pop_scope,
+};
+
+import codegen.ssa_lower_fuel.scc.{FuelLimits};
+
+import codegen.ssa_lower_node.{lower_single_node, unpack_entry_vals};
+
+import codegen.ssa_lower_par_bool.{ParBoolLowerState, declare_par_bool_thunks};
+
+import codegen.ssa_restitute.{declare_restitute_funcs};
+
+import codegen.ssa_restitute_ops.{emit_region_refills};
+
+import codegen.ssa_share.{ShareLowerIndex, emit_region_exit_promotions, share_lower_index_build};
+
+import codegen.tail_call.{analyze_func_tail_calls, func_tail_plan_count, func_tail_plan_is_empty};
+
+import codegen.tail_call_scan.{region_has_non_tail_calls};
+
+import codegen.tail_lower.{
+  TailLoopState,
+  emit_tail_borrowed_exit_drops,
+  enter_tail_loop_header,
+  jump_with_results,
+  seal_tail_loop_header,
+};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+
+import num.error.{int_dec_str};
+
+import span.types.{span_synthetic};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_region};
+
+import zir.share.{SharePlan, ShareRoots, ShareStats};
+
+/// Output handles and telemetry returned by [lower_module].
+///
+/// ## Fields
+/// - [ir_module]: Lowered pure-Zed SSA [IrModule].
+/// - [funcs]: Declared top-level [FuncMeta] list.
+/// - [blobs]: Constant byte pool.
+/// - [debug_funcs]: DWARF5 debug function metadata records.
+/// - [tail_calls_lowered]: Count of self-recursive tail calls lowered.
+/// - [frame_callables_lowered]: Count of stack `FrameCallable`s lowered.
+/// - [loop_gen_thetas_lowered]: Count of scalar `Theta` loops lowered.
+/// - [has_lambdas]: `true` when any `Lambda` node was lowered.
+/// - [has_indirect_apply]: `true` when any indirect `Apply` was lowered.
+/// - [share_plan]: Verified [SharePlan].
+/// - [share_stats]: Summary [ShareStats].
+struct LoweredModule {
+  ir_module: IrModule,
+  funcs: [FuncMeta],
+  blobs: ConstBlobPool,
+  debug_funcs: [FuncDebugInfo],
+  tail_calls_lowered: int,
+  frame_callables_lowered: int,
+  loop_gen_thetas_lowered: int,
+  has_lambdas: bool,
+  has_indirect_apply: bool,
+  share_plan: SharePlan,
+  share_stats: ShareStats,
+}
+
+/// Collects [ValRepr]s for a slice of `ValueId`s from [opt].
+///
+/// ## Params
+/// - [opt]: Optimization plan.
+/// - [vids]: Value IDs.
+///
+/// ## Returns
+/// Matching `[ValRepr]` list.
+local collect_reprs(opt: ModuleOptPlan, vids: [int]) -> [ValRepr] {
+  loop i {
+    initial .acc: [ValRepr] = [];
+    while i < vids.len;
+    acc' = acc.push(module_opt_plan_repr(opt, vids[i] else #outOfBounds -> 0));
+  }.acc
+}
+
+/// Lowers the scheduled node list of [body] iteratively.
+///
+/// ## Returns
+/// `#ok((f, vmap, ext, led, has_lam, has_ind))` or `#err(CodegenError)`.
+local lower_body_nodes(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  share: ShareLowerIndex,
+  atoms: AtomTable,
+  pb: ParBoolLowerState,
+  body: int,
+  f8: IrFunc,
+  vm0: FuncValMap,
+  ext1: LowerExtState,
+  ctx_reg: int,
+  atoms_reg: int,
+) -> #ok((IrFunc, FuncValMap, LowerExtState, bool, bool)) | #err(CodegenError) {
+  reg = s3_region_at(zir, body);
+  led0 = fuel_rc_ledger_enter_region(fuel_rc_ledger_new(false), zir, rc, body);
+  order = match rc_plan_region(rc, body) { #some(rp) -> rp.node_order, #none -> reg.nodes };
+  st = loop i {
+    initial .cur_f = f8;
+    initial .cur_vm = vm0;
+    initial .cur_ext = ext1;
+    initial .cur_led = led0;
+    initial .hl = false;
+    initial .hi = false;
+    initial .err: #none | #some(CodegenError) = #none;
+    while i < order.len && match err { #none -> true, #some(_) -> false };
+    nid = order[i] else #outOfBounds -> -1;
+    match lower_single_node(
+      zir,
+      rc,
+      opt,
+      share,
+      atoms,
+      pb,
+      body,
+      nid,
+      ctx_reg,
+      atoms_reg,
+      cur_f,
+      cur_vm,
+      cur_ext,
+      cur_led,
+    ) {
+      #err(e) -> {
+        err' = #some(e);
+      },
+      #ok(res) -> {
+        (nf, nvm, nex, nled, l1, i1) = res;
+        cur_f' = nf;
+        cur_vm' = nvm;
+        cur_ext' = nex;
+        cur_led' = nled;
+        if l1 {
+          hl' = true;
+        };
+        if i1 {
+          hi' = true;
+        };
+      },
+    };
+  };
+  match st.err {
+    #some(e) -> #err(e),
+    #none -> {
+      _lpop = fuel_rc_ledger_pop_scope(st.cur_led);
+      #ok((st.cur_f, st.cur_vm, st.cur_ext, st.hl, st.hi))
+    },
+  }
+}
+
+/// Lowers all scheduled nodes in [meta.body] and emits function epilogue + entry wrapper.
+///
+/// ## Returns
+/// `#ok((updated_module, updated_ext, tail_cnt, has_lam, has_ind))` or `#err(CodegenError)`.
+local finish_top_func_ir(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  share: ShareLowerIndex,
+  atoms: AtomTable,
+  pb: ParBoolLowerState,
+  meta: FuncMeta,
+  m: IrModule,
+  f8: IrFunc,
+  vm0: FuncValMap,
+  ext1: LowerExtState,
+  opt_tls: #none | #some(TailLoopState),
+  active_ps: [SsaVal],
+  r_reprs: [ValRepr],
+  ctx_reg: int,
+  atoms_reg: int,
+  needs_sg: bool,
+  tail_cnt: int,
+) -> #ok((IrModule, LowerExtState, int, bool, bool)) | #err(CodegenError) {
+  match lower_body_nodes(zir, rc, opt, share, atoms, pb, meta.body, f8, vm0, ext1, ctx_reg, atoms_reg) {
+    #err(e) -> #err(e),
+    #ok(st) -> {
+      (bf, bvm, bext, bhl, bhi) = st;
+      reg = s3_region_at(zir, meta.body);
+      f9 = emit_region_exit_promotions(bf, share, bvm, ctx_reg, meta.body);
+      exit_ops = match rc_plan_region(rc, meta.body) { #some(rp) -> rp.exit_ops, #none -> [] };
+      f10 = emit_rc_ops(f9, zir, rc, share, bvm, ctx_reg, meta.body, exit_ops, -1);
+      ex_p = exit_lambda_frame_scope(f10, bext, ctx_reg);
+      (f11, ext2) = ex_p;
+      f12 = match opt_tls {
+        #some(tls) -> seal_tail_loop_header(
+          emit_tail_borrowed_exit_drops(f11, tls, active_ps, ctx_reg, "zed_rt_dec_rc"),
+          tls,
+        ),
+        #none -> f11,
+      };
+      f13 = if needs_sg then ir_emit0(f12, "call", #i64, [ctx_reg], 0, "zed_rt_stack_leave") else f12;
+      ret_svs = loop i {
+        initial .acc: [SsaVal] = [];
+        while i < reg.results.len;
+        rv = reg.results[i] else #outOfBounds -> -1;
+        acc' = acc.push(match func_val_map_get(bvm, rv) { #some(sv) -> sv, #none -> #unit });
+      }.acc;
+      f14 = jump_with_results(f13, 0, ret_svs, r_reprs);
+      m1 = ir_module_define_func(m, meta.clif_id, f14);
+      #ok((define_entry_wrapper(m1, zir, opt, meta), ext2, tail_cnt, bhl, bhi))
+    },
+  }
+}
+
+/// Lowers one top-level ZIR function [meta] into an [IrFunc] inside [m].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [rc]: Verified RC plan.
+/// - [opt]: Optimization plan.
+/// - [share]: Verified share index.
+/// - [atoms]: Built-in atom table.
+/// - [pb]: ParBool state.
+/// - [meta]: Function metadata.
+/// - [m]: Target [IrModule].
+/// - [ext]: Extension state.
+///
+/// ## Returns
+/// `#ok((updated_module, updated_ext, tail_cnt, has_lam, has_ind))` or `#err(CodegenError)`.
+local define_top_func_ir(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  share: ShareLowerIndex,
+  atoms: AtomTable,
+  pb: ParBoolLowerState,
+  meta: FuncMeta,
+  m: IrModule,
+  ext: LowerExtState,
+) -> #ok((IrModule, LowerExtState, int, bool, bool)) | #err(CodegenError) {
+  reg = s3_region_at(zir, meta.body);
+  r_reprs = collect_reprs(opt, reg.results);
+  p_reprs = collect_reprs(opt, reg.params);
+  f0 = ir_func_new("zed_fn_" ++ int_dec_str(meta.zir_id), func_specialized_sig(zir, opt, meta.body));
+  b0 = ir_create_block(f0);
+  (f1, entry) = b0;
+  ep = ir_append_entry_params(f1, entry);
+  (f2, raw_ps) = ep;
+  f3 = ir_seal_block(ir_switch_to_block(f2, entry), entry);
+  ctx_reg = raw_ps[0] else #outOfBounds -> 0;
+  pa = ir_iconst(f3, #i64, 0);
+  (f4, atoms_reg) = pa;
+  tail_plan = analyze_func_tail_calls(zir, rc, opt, meta.zir_id, meta.body);
+  needs_sg = region_has_non_tail_calls(zir, #some(opt), meta.body, tail_plan);
+  f5 = if needs_sg then emit_stack_guard_prologue(f4, ctx_reg, r_reprs) else f4;
+  init_vals = unpack_entry_vals(raw_ps, p_reprs);
+  t_init = if !func_tail_plan_is_empty(tail_plan) {
+    t = enter_tail_loop_header(f5, meta.body, init_vals, p_reprs, tail_plan);
+    (fa, tls, hvs) = t;
+    (fa, #some(tls), hvs)
+  } else { (f5, #none, init_vals) };
+  (f6, opt_tls, active_ps) = t_init;
+  bp = bind_region_params(f6, zir, opt, func_val_map_clear(func_val_map_new()), meta.body, active_ps);
+  (f7, vm0) = bp;
+  f8 = emit_region_refills(f7, rc, vm0, ctx_reg, meta.body);
+  ext1 = enter_lambda_frame_scope(lower_ext_clear_func(ext));
+  finish_top_func_ir(
+    zir,
+    rc,
+    opt,
+    share,
+    atoms,
+    pb,
+    meta,
+    m,
+    f8,
+    vm0,
+    ext1,
+    opt_tls,
+    active_ps,
+    r_reprs,
+    ctx_reg,
+    atoms_reg,
+    needs_sg,
+    func_tail_plan_count(tail_plan),
+  )
+}
+
+/// Lowers an entire verified [ZirModule] into a pure-Zed [LoweredModule].
+///
+/// ## Params
+/// - [zir]: Validated ZIR module.
+/// - [rc]: Verified Perceus RC plan.
+/// - [opt]: Proof optimization plan.
+/// - [atoms]: Built-in failure atom table.
+/// - [names]: Optional symbol interner for debug names.
+/// - [share_roots]: Optional explicit share roots.
+/// - [fuel_limits]: Optional `@fuel(n)` budgets.
+///
+/// ## Returns
+/// `#ok(LoweredModule)` or `#err(CodegenError)`.
+lower_module(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  atoms: AtomTable,
+  names: #none | #some(StringInterner),
+  share_roots: #none | #some(ShareRoots),
+  fuel_limits: #none | #some(FuelLimits),
+) -> #ok(LoweredModule) | #err(CodegenError) {
+  def_meta = FuncMeta(zir_id: 0, name: sym_id(0), body: 0, span: span_synthetic(), clif_id: 0, wrapper_id: 0);
+  match share_lower_index_build(zir, share_roots, true) {
+    #err(e) -> #err(e),
+    #ok(share) -> match declare_restitute_funcs(zir, rc, opt, ir_module_new()) {
+      #err(e) -> #err(e),
+      #ok(rp) -> {
+        (m1, rest_funcs) = rp;
+        p_pb = declare_par_bool_thunks(zir, opt, m1);
+        (m2, pb) = p_pb;
+        p_ext = lower_ext_state_build(zir, opt, rest_funcs, fuel_limits, m2);
+        (m3, ext0) = p_ext;
+        p_fn = declare_top_funcs(zir, opt, m3);
+        (m4, funcs) = p_fn;
+        res = loop i {
+          initial .mc = m4;
+          initial .ex = ext0;
+          initial .tc = 0;
+          initial .hl = false;
+          initial .hi = false;
+          initial .dbg: [FuncDebugInfo] = [];
+          initial .err: #none | #some(CodegenError) = #none;
+          while i < funcs.len && match err { #none -> true, #some(_) -> false };
+          meta = funcs[i] else #outOfBounds -> def_meta;
+          match define_top_func_ir(zir, rc, opt, share, atoms, pb, meta, mc, ex) {
+            #err(e) -> {
+              err' = #some(e);
+            },
+            #ok(t) -> {
+              (m_next, ex_next, t_cnt, l1, i1) = t;
+              mc' = m_next;
+              ex' = ex_next;
+              tc' = tc + t_cnt;
+              if l1 {
+                hl' = true;
+              };
+              if i1 {
+                hi' = true;
+              };
+              fname = match names {
+                #some(it) -> interner_resolve_or_empty(it, meta.name),
+                #none -> "zed_fn_" ++ int_dec_str(meta.zir_id),
+              };
+              dbg' = dbg.push(FuncDebugInfo(name: fname, clif_id: meta.clif_id, span: meta.span));
+            },
+          };
+        };
+        match res.err {
+          #some(e) -> #err(e),
+          #none -> #ok(
+            LoweredModule(
+              ir_module: res.mc,
+              funcs:,
+              blobs: const_blob_pool_new(),
+              debug_funcs: res.dbg,
+              tail_calls_lowered: res.tc,
+              frame_callables_lowered: res.ex.frame_index.lowered_count,
+              loop_gen_thetas_lowered: 0,
+              has_lambdas: res.hl,
+              has_indirect_apply: res.hi,
+              share_plan: share.plan,
+              share_stats: share.stats,
+            ),
+          ),
+        }
+      },
+    },
+  }
+}

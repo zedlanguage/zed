@@ -1,0 +1,245 @@
+//! Rewrite batch accumulator for algebraic law sweeps (`RewriteBatch`).
+//!
+//! Mirrors: crates/zed-opt/src/laws/index.rs (`RewriteBatch` state, substitution, tombstoning, and
+//! witness-recording methods) in pure `SyntaxMode::DotAssign` Zed directly over live `ZirModule` and
+//! `verify.cert` / `verify.linear` types.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import opt.laws.op_mask.{edge_fact_of};
+
+import opt.laws.types.{LawWitness, LawWitnessDetail};
+
+import verify.cert.{AlgebraLawId, LinearWitness, OptLinearWitness, linear_witness_default};
+
+import verify.linear.{LinearProblem, linear_problem_eq};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.ir.{ZirModule};
+
+/// Deferred node insertion entry placing [new_nid] immediately before [anchor] in [region].
+///
+/// ## Fields
+/// - [region]: Owning `RegionId`.
+/// - [anchor]: Existing `NodeId` before which [new_nid] is spliced.
+/// - [new_nid]: Newly emitted helper `NodeId`.
+struct InsertBefore { region: int, anchor: int, new_nid: int }
+
+/// Accumulated edits produced during a single `O(V + E)` law sweep.
+///
+/// ## Fields
+/// - [subst]: `ValueId -> replacement ValueId` (`-1` when unmapped).
+/// - [dead_nodes]: `NodeId -> tombstone bool`.
+/// - [insert_before]: Ordered deferred [InsertBefore] splices.
+/// - [matched]: Original `NodeId`s matched by this sweep (`< orig_node_count`).
+/// - [witnesses]: Ordered `LawWitness` records emitted during this sweep.
+/// - [side_witnesses]: Deduplicated `LinearWitness` side-condition proofs.
+/// - [remaining_budget]: Remaining rewrite budget.
+/// - [budget_hit]: `true` when `remaining_budget` reached zero on a visit attempt.
+/// - [orig_node_count]: Pre-sweep `m.nodes.len`.
+struct RewriteBatch {
+  subst: [int],
+  dead_nodes: [bool],
+  insert_before: [InsertBefore],
+  matched: [int],
+  witnesses: [LawWitness],
+  side_witnesses: [LinearWitness],
+  remaining_budget: int,
+  budget_hit: bool,
+  orig_node_count: int,
+}
+
+/// Creates a fresh [RewriteBatch] sized for [m] with rewrite budget [remaining_budget].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [remaining_budget]: Remaining law-application budget.
+///
+/// ## Returns
+/// Initialized [RewriteBatch].
+batch_new(m: ZirModule, remaining_budget: int) -> RewriteBatch = RewriteBatch(
+  subst: fill_ints(m.values.len, -1),
+  dead_nodes: fill_bools(m.nodes.len, false),
+  insert_before: [],
+  matched: [],
+  witnesses: [],
+  side_witnesses: [],
+  remaining_budget:,
+  budget_hit: false,
+  orig_node_count: m.nodes.len,
+);
+
+/// Accepts any linear witness; distinct obligations are batched into `side_witnesses`.
+///
+/// ## Params
+/// - [b]: Active [RewriteBatch].
+/// - [lw]: Candidate `LinearWitness`.
+///
+/// ## Returns
+/// Always `true`.
+batch_can_accept_linear(b: RewriteBatch, lw: LinearWitness) -> bool = b.orig_node_count >= 0
+  && lw.cert.steps.len >= 0;
+
+/// Returns `true` iff [b] still has rewrite budget (`remaining_budget > 0`).
+///
+/// ## Params
+/// - [b]: Active [RewriteBatch].
+///
+/// ## Returns
+/// `b.remaining_budget > 0`.
+batch_has_budget(b: RewriteBatch) -> bool = b.remaining_budget > 0;
+
+/// Returns `true` iff [nid] is marked dead in [b].
+///
+/// ## Params
+/// - [b]: Active [RewriteBatch].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Tombstone boolean.
+batch_is_dead(b: RewriteBatch, nid: int) -> bool = get_bool(b.dead_nodes, nid, false);
+
+/// Checks whether [nid] may be visited under budget, updating `budget_hit` when exhausted.
+///
+/// ## Params
+/// - [b]: Active [RewriteBatch].
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// Pair `(updated_batch, can_visit)`.
+batch_can_visit(b: RewriteBatch, nid: int) -> (RewriteBatch, bool) = if b.remaining_budget == 0 {
+  (b with { budget_hit = true }, false)
+} else { (b, !batch_is_dead(b, nid)) };
+
+/// Marks [nid] as dead in [b].
+///
+/// ## Params
+/// - [b]: Active [RewriteBatch].
+/// - [nid]: `NodeId` to tombstone.
+///
+/// ## Returns
+/// Updated [RewriteBatch].
+batch_mark_dead(b: RewriteBatch, nid: int) -> RewriteBatch = b with {
+  dead_nodes = set_bool(b.dead_nodes, nid, true),
+};
+
+/// Downgrades `EdgeFact.alias` of [vid] from `#unique` to `#shared`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [vid]: `ValueId` whose alias may now be shared.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+batch_downgrade_unique(m: ZirModule, vid: int) -> ZirModule = if vid >= 0 && vid < m.edge_facts.len {
+  ef = edge_fact_of(m, vid);
+  if ef.alias is #unique {
+    facts2 = m.edge_facts.set(vid, ef with { alias = #shared }) else #outOfBounds -> [];
+    m with { edge_facts = facts2 }
+  } else { m }
+} else { m };
+
+/// Records value substitution `old_vid -> new_vid` in [b] (no-op when equal).
+///
+/// ## Params
+/// - [b]: Active [RewriteBatch].
+/// - [old_vid]: Replaced `ValueId`.
+/// - [new_vid]: Replacement `ValueId`.
+///
+/// ## Returns
+/// Updated [RewriteBatch].
+batch_substitute(b: RewriteBatch, old_vid: int, new_vid: int) -> RewriteBatch = if old_vid != new_vid
+  && old_vid >= 0
+  && old_vid < b.subst.len { b with { subst = set_int(b.subst, old_vid, new_vid) } } else { b };
+
+/// Follows substitution chains in [b] from [vid] to a fixed point (cycle-safe).
+///
+/// ## Params
+/// - [b]: Active [RewriteBatch].
+/// - [vid]: Starting `ValueId`.
+///
+/// ## Returns
+/// Resolved target `ValueId`.
+batch_resolve(b: RewriteBatch, vid: int) -> int {
+  lim = b.subst.len;
+  loop {
+    initial .cur = vid;
+    initial hops = 0;
+    initial done = false;
+    while !done;
+    nxt = get_int(b.subst, cur, -1);
+    if nxt < 0 || nxt == cur || hops > lim {
+      done' = true;
+    } else {
+      cur' = nxt;
+      hops' = hops + 1;
+    };
+  }.cur
+}
+
+/// Checks whether [prob] already appears in [sides].
+local side_problem_seen(sides: [LinearWitness], prob: LinearProblem) -> bool = loop i {
+  initial .hit = false;
+  while i < sides.len && !hit;
+  sw = sides[i] else #outOfBounds -> linear_witness_default();
+  if linear_problem_eq(sw.problem, prob) {
+    hit' = true;
+  };
+}.hit;
+
+/// Records one fired law application in [b], decrementing budget and deduplicating side proofs.
+///
+/// ## Params
+/// - [b]: Active [RewriteBatch].
+/// - [nid]: Root matched `NodeId`.
+/// - [law_id]: Applied `AlgebraLawId`.
+/// - [detail]: Structural `LawWitnessDetail`.
+/// - [linear]: Optional `OptLinearWitness`.
+///
+/// ## Returns
+/// Updated [RewriteBatch].
+batch_record_fire(
+  b: RewriteBatch,
+  nid: int,
+  law_id: AlgebraLawId,
+  detail: LawWitnessDetail,
+  linear: OptLinearWitness,
+) -> RewriteBatch {
+  rem2 = if b.remaining_budget > 0 then b.remaining_budget - 1 else 0;
+  m2 = if nid >= 0 && nid < b.orig_node_count then b.matched.push(nid) else b.matched;
+  sides2 = match linear {
+    #none -> b.side_witnesses,
+    #some(lw) -> if !side_problem_seen(b.side_witnesses, lw.problem) { b.side_witnesses.push(lw) } else {
+      b.side_witnesses
+    },
+  };
+  w = LawWitness(law_id:, detail:, linear:);
+  b with { remaining_budget = rem2, matched = m2, side_witnesses = sides2, witnesses = b.witnesses.push(w) }
+}
+
+/// Records an auxiliary matched original `NodeId` [nid] in [b].
+///
+/// ## Params
+/// - [b]: Active [RewriteBatch].
+/// - [nid]: Matched `NodeId`.
+///
+/// ## Returns
+/// Updated [RewriteBatch].
+batch_add_matched(b: RewriteBatch, nid: int) -> RewriteBatch = if nid >= 0 && nid < b.orig_node_count {
+  b with { matched = b.matched.push(nid) }
+} else { b };
+
+/// Schedules [new_nid] for deferred insertion before [anchor] in [region].
+///
+/// ## Params
+/// - [b]: Active [RewriteBatch].
+/// - [region]: Enclosing `RegionId`.
+/// - [anchor]: Anchor `NodeId`.
+/// - [new_nid]: Newly emitted `NodeId`.
+///
+/// ## Returns
+/// Updated [RewriteBatch].
+batch_insert_before(b: RewriteBatch, region: int, anchor: int, new_nid: int) -> RewriteBatch = b with {
+  insert_before = b.insert_before.push(InsertBefore(region:, anchor:, new_nid:)),
+};

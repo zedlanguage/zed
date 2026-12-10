@@ -1,0 +1,102 @@
+//! Dual-Strategy Lowering planner, safe niche unboxing codecs, and verified CLIF SSA emitters.
+//!
+//! Mirrors: crates/zed-codegen/src/abi_dual.rs
+
+import codegen.abi_dual.clif.{ClifDualArtifact, emit_dual_strategy_clif, emit_niche_boundary_clif};
+
+import codegen.abi_dual.codec.{TaggedWord, decode_niche_word, encode_niche_word, niche_raw_skips_rc};
+
+import codegen.abi_dual.model.{
+  AbiDualError,
+  BuildProfile,
+  DualLoweringConfig,
+  DualLoweringPlan,
+  DualNicheContext,
+  DualNichePlan,
+  LayoutWitnessTable,
+  LoweringStrategy,
+  SealedResultRow,
+  build_profile_strategy,
+  dual_lowering_config_new,
+  dual_niche_context_default,
+};
+
+import codegen.abi_dual.niche.{classify_dual_niche, compute_layout_witness, seal_result_row};
+
+import codegen.abi_dual.plan.{plan_module_dual_lowering, verify_dual_lowering_plan, verify_one_repr_per_type};
+
+import zir.facts.{OptDomainSummary, ZirType};
+
+import zir.ir.{ZirModule};
+
+/// Combined Dual-Strategy plan and CLIF emission bundle.
+type DualEmitBundle = #ok((LayoutWitnessTable, SealedResultRow, ClifDualArtifact, ClifDualArtifact))
+  | #err(AbiDualError);
+
+/// Result of round-tripping a tagged word through niche encoding and decoding.
+type DualRoundtripResult = #ok((int, TaggedWord, bool)) | #err(AbiDualError);
+
+/// Result of verifying paired speed and fast Dual-Strategy plans.
+type DualPairResult = #ok((DualLoweringPlan, DualLoweringPlan)) | #err(AbiDualError);
+
+/// Classifies, seals, plans, and emits verified Dual-Strategy CLIF for a single `(ty, domain)` pair.
+abi_dual_plan_and_emit(
+  func_name: Utf8String,
+  profile: BuildProfile,
+  ty: ZirType,
+  domain: OptDomainSummary,
+  ctx: DualNicheContext,
+) -> DualEmitBundle {
+  witness = compute_layout_witness(ty, domain);
+  row = seal_result_row(ty, domain, ctx);
+  strat = build_profile_strategy(profile);
+  match emit_niche_boundary_clif(func_name ++ "_boundary", row.niche_plan) {
+    #err(e) -> #err(e),
+    #ok(b_art) -> match emit_dual_strategy_clif(func_name, strat, witness, row) {
+      #err(e2) -> #err(e2),
+      #ok(d_art) -> #ok((witness, row, b_art, d_art)),
+    },
+  }
+}
+
+/// Round-trips [word] through `encode_niche_word` and `decode_niche_word` under [plan].
+abi_dual_roundtrip_word(plan: DualNichePlan, word: TaggedWord) -> DualRoundtripResult {
+  match encode_niche_word(plan, word) {
+    #err(e) -> #err(e),
+    #ok(raw) -> match decode_niche_word(plan, raw) {
+      #err(e2) -> #err(e2),
+      #ok(decoded) -> #ok((raw, decoded, niche_raw_skips_rc(plan, raw))),
+    },
+  }
+}
+
+/// Plans both speed and fast profiles for [module] and verifies One Representation Per Type.
+abi_dual_verify_module_pair(module: ZirModule) -> DualPairResult {
+  cfg_speed = dual_lowering_config_new(#speed);
+  cfg_fast = dual_lowering_config_new(#fast);
+  match plan_module_dual_lowering(module, cfg_speed) {
+    #err(e) -> #err(e),
+    #ok(sp) -> match plan_module_dual_lowering(module, cfg_fast) {
+      #err(e2) -> #err(e2),
+      #ok(fp) -> match verify_dual_lowering_plan(module, sp, cfg_speed) {
+        #err(e3) -> #err(e3),
+        #ok -> match verify_dual_lowering_plan(module, fp, cfg_fast) {
+          #err(e4) -> #err(e4),
+          #ok -> match verify_one_repr_per_type(sp, fp) { #err(e5) -> #err(e5), #ok -> #ok((sp, fp)) },
+        },
+      },
+    },
+  }
+}
+
+/// Convenience helper classifying [ty] with default `#internalSsa` context.
+abi_dual_classify_default(ty: ZirType, domain: OptDomainSummary) -> DualNichePlan = classify_dual_niche(
+  ty,
+  domain,
+  dual_niche_context_default(),
+);
+
+/// Returns the active [LoweringStrategy] for [config].
+abi_dual_config_strategy(config: DualLoweringConfig) -> LoweringStrategy = build_profile_strategy(
+  config.profile,
+);

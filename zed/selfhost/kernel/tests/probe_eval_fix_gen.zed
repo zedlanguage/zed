@@ -1,0 +1,189 @@
+//! Differential probes for monotone `Lattice` fix, `DefinednessFix` (`Pull`, `Rounds`, `Chaotic`),
+//! `UndefinedCycle`, bounded-capacity port replay, and `Gen` (`Before`/`After`)
+//! (`zed/selfhost/kernel/tests/probe_eval_fix_gen.zed`).
+
+import intern.interner.{SymId};
+
+import kernel.eval_state.{eval_session_new, eval_session_with_fix_trace};
+
+import kernel.eval_types.{EvalConfig, eval_config_default};
+
+import kernel.eval_wire.{eval_session_eval, kernel_eval, kernel_eval_with_ports};
+
+import kernel.family.{FixSchedule};
+
+import kernel.port.{memory_ports_new, ports_add_output, ports_output_entries};
+
+import kernel.term.{GuardPos};
+
+import kernel.tests.probe_eval_util.{
+  EvalCtx,
+  ctx_atom_lit,
+  ctx_int,
+  ctx_new,
+  ctx_sym,
+  ctx_term,
+  encode_eval_res,
+};
+
+import kernel.value_types.{TermId, val_family_raw};
+
+/// Builds a monotone `Lattice` fixpoint ascending `0 -> 1 -> ... -> n` via `min(x + 1, n)` and `max` join.
+local build_lattice_fix(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
+  (c1, sx) = ctx_sym(c0, "x");
+  (c2, sa) = ctx_sym(c1, "a");
+  (c3, sb) = ctx_sym(c2, "b");
+  (c4, t_0) = ctx_int(c3, 0);
+  (c5, t_1) = ctx_int(c4, 1);
+  (c6, t_n) = ctx_int(c5, n);
+  (c7, t_vx) = ctx_term(c6, #var(sx));
+  (c8, t_va) = ctx_term(c7, #var(sa));
+  (c9, t_vb) = ctx_term(c8, #var(sb));
+  (c10, t_xp1) = ctx_term(c9, #prim(#add, [t_vx, t_1]));
+  (c11, t_step) = ctx_term(c10, #prim(#min, [t_xp1, t_n]));
+  (c12, t_jbody) = ctx_term(c11, #prim(#max, [t_va, t_vb]));
+  (c13, t_join) = ctx_term(c12, #lambda([sa, sb], t_jbody));
+  ctx_term(c13, #fix(sx, t_0, t_step, #lattice(t_join)))
+}
+
+/// Builds a `DefinednessFix` Fibonacci/reverse-order dependency DAG over `0..n`.
+local build_definedness_dag(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
+  (c1, sf) = ctx_sym(c0, "f");
+  (c2, sk) = ctx_sym(c1, "k");
+  (c3, t_0) = ctx_int(c2, 0);
+  (c4, t_1) = ctx_int(c3, 1);
+  (c5, t_2) = ctx_int(c4, 2);
+  (c6, t_n) = ctx_int(c5, n);
+  (c7, t_dom) = ctx_term(c6, #range(t_0, t_n, false));
+  (c8, t_vf) = ctx_term(c7, #var(sf));
+  (c9, t_vk) = ctx_term(c8, #var(sk));
+  (c10, t_lt2) = ctx_term(c9, #prim(#lt, [t_vk, t_2]));
+  (c11, t_km1) = ctx_term(c10, #prim(#sub, [t_vk, t_1]));
+  (c12, t_km2) = ctx_term(c11, #prim(#sub, [t_vk, t_2]));
+  (c13, t_f1) = ctx_term(c12, #prim(#at, [t_vf, t_km1]));
+  (c14, t_f2) = ctx_term(c13, #prim(#at, [t_vf, t_km2]));
+  (c15, t_sum) = ctx_term(c14, #prim(#add, [t_f1, t_f2]));
+  (c16, t_step) = ctx_term(c15, #ifExpr(t_lt2, t_1, t_sum));
+  (va_e, v_ef) = val_family_raw(c16.va, []);
+  (c17, t_ef) = ctx_term(c16 with { va = va_e }, #lit(v_ef));
+  ctx_term(c17, #fix(sf, t_ef, t_step, #definedness(sk, t_dom)))
+}
+
+/// Builds a 2-key mutual `DefinednessFix` cycle (`f[0] = f[1]`, `f[1] = f[0]`) triggering `#undefinedCycle`.
+local build_definedness_cycle(c0: EvalCtx) -> (EvalCtx, TermId) {
+  (c1, sf) = ctx_sym(c0, "f");
+  (c2, sk) = ctx_sym(c1, "k");
+  (c3, t_0) = ctx_int(c2, 0);
+  (c4, t_1) = ctx_int(c3, 1);
+  (c5, t_2) = ctx_int(c4, 2);
+  (c6, t_dom) = ctx_term(c5, #range(t_0, t_2, false));
+  (c7, t_vf) = ctx_term(c6, #var(sf));
+  (c8, t_vk) = ctx_term(c7, #var(sk));
+  (c9, t_other) = ctx_term(c8, #prim(#sub, [t_1, t_vk]));
+  (c10, t_step) = ctx_term(c9, #prim(#at, [t_vf, t_other]));
+  (va_e, v_ef) = val_family_raw(c10.va, []);
+  (c11, t_ef) = ctx_term(c10 with { va = va_e }, #lit(v_ef));
+  ctx_term(c11, #fix(sf, t_ef, t_step, #definedness(sk, t_dom)))
+}
+
+/// Builds a reverse-dependent `DefinednessFix` pushing to a bounded-capacity port (`fix_bounded`).
+local build_bounded_port_fix(c0: EvalCtx, n: int, cap: int) -> (EvalCtx, TermId, KernelPortsPair) {
+  (c1, sf) = ctx_sym(c0, "f");
+  (c2, sk) = ctx_sym(c1, "k");
+  (c3, sp) = ctx_sym(c2, "out_cap");
+  (c4, sa) = ctx_sym(c3, "ack");
+  (c5, t_0) = ctx_int(c4, 0);
+  (c6, t_1) = ctx_int(c5, 1);
+  (c7, t_n) = ctx_int(c6, n);
+  (c8, t_nm1) = ctx_int(c7, n - 1);
+  (c9, t_dom) = ctx_term(c8, #range(t_0, t_n, false));
+  (c10, t_vf) = ctx_term(c9, #var(sf));
+  (c11, t_vk) = ctx_term(c10, #var(sk));
+  (c12, t_is_last) = ctx_term(c11, #prim(#eq, [t_vk, t_nm1]));
+  (c13, t_kp1) = ctx_term(c12, #prim(#add, [t_vk, t_1]));
+  (c14, t_next) = ctx_term(c13, #prim(#at, [t_vf, t_kp1]));
+  (c15, t_val) = ctx_term(c14, #ifExpr(t_is_last, t_1, t_next));
+  (c16, t_push) = ctx_term(c15, #port(#push(sp, t_vk, t_val)));
+  (c17, t_step) = ctx_term(c16, #letBind(sa, t_push, t_val));
+  (va_e, v_ef) = val_family_raw(c17.va, []);
+  (c18, t_ef) = ctx_term(c17 with { va = va_e }, #lit(v_ef));
+  (c19, t_fix) = ctx_term(c18, #fix(sf, t_ef, t_step, #definedness(sk, t_dom)));
+  (c19, t_fix, KernelPortsPair(port: sp, cap:))
+}
+
+/// Carrier pairing a bounded port symbol and capacity limit for [build_bounded_port_fix].
+struct KernelPortsPair { port: SymId, cap: int }
+
+/// Probes `Lattice` fix, `DefinednessFix` under `Pull`/`Rounds`/`Chaotic`, `UndefinedCycle`, and
+/// bounded-capacity port canonical replay (`probe_eval_fix_all`).
+probe_eval_fix_all(n: int, sched_id: int) -> [int] {
+  sched: FixSchedule = if sched_id == 0 { #pull } else if sched_id == 1 { #rounds } else { #chaotic(42) };
+  cfg = EvalConfig(has_fuel: false, fuel: 0, fix_schedule: sched);
+  (c1, t_lat) = build_lattice_fix(ctx_new(), n);
+  r_lat = encode_eval_res(kernel_eval(c1.ta, c1.va, t_lat, Map(), c1.atoms));
+  (c2, t_dag) = build_definedness_dag(ctx_new(), n);
+  s_tr = eval_session_with_fix_trace(
+    eval_session_new(c2.ta, c2.va, Map(), memory_ports_new(), c2.atoms, cfg),
+  );
+  r_dag = encode_eval_res(eval_session_eval(s_tr, t_dag));
+  (c3, t_cyc) = build_definedness_cycle(ctx_new());
+  r_cyc = encode_eval_res(
+    kernel_eval_with_ports(c3.ta, c3.va, t_cyc, Map(), memory_ports_new(), c3.atoms, cfg),
+  );
+  (c4, t_bnd, pp) = build_bounded_port_fix(ctx_new(), n, 2);
+  p0 = ports_add_output(memory_ports_new(), pp.port, #all, true, pp.cap);
+  r_bnd: [int] = match kernel_eval_with_ports(c4.ta, c4.va, t_bnd, Map(), p0, c4.atoms, cfg) {
+    #err(_) -> [-1],
+    #ok(sb, vb) -> encode_eval_res(#ok(sb, vb)).push(ports_output_entries(sb.ports, pp.port).len),
+  };
+  r_lat.concat(r_dag).concat(r_cyc).concat(r_bnd)
+}
+
+/// Builds a `Gen` term under guard position [pos] stepping `s' = s + step + 1` (`while s < n` for `#before`,
+/// `until s >= n` for `#after`).
+local build_gen_term(c0: EvalCtx, n: int, pos: GuardPos, with_step_var: bool) -> (EvalCtx, TermId) {
+  (c1, ss) = ctx_sym(c0, "st");
+  (c2, si) = ctx_sym(c1, "step");
+  (c3, t_0) = ctx_int(c2, 0);
+  (c4, t_1) = ctx_int(c3, 1);
+  (c5, t_n) = ctx_int(c4, n);
+  (c6, t_vs) = ctx_term(c5, #var(ss));
+  (c7, t_vi) = ctx_term(c6, #var(si));
+  (c8, t_s1) = ctx_term(c7, #prim(#add, [t_vs, t_1]));
+  (c9, t_step) = if with_step_var { ctx_term(c8, #prim(#add, [t_s1, t_vi])) } else { (c8, t_s1) };
+  (c10, t_guard) = match pos {
+    #before -> ctx_term(c9, #prim(#lt, [t_vs, t_n])),
+    #after -> ctx_term(c9, #prim(#ge, [t_vs, t_n])),
+  };
+  sv_opt = if with_step_var then si else #none;
+  ctx_term(c10, #gen(ss, sv_opt, t_0, t_step, t_guard, pos))
+}
+
+/// Probes `Gen` with `Before` and `After` guards, optional `step_var`, failure-atom guard termination, and
+/// on-demand `At`/`Take`/`Slice`/`Count`/`Last` (`probe_eval_gen_ops`).
+probe_eval_gen_ops(n: int) -> [int] {
+  (c1, t_gb) = build_gen_term(ctx_new(), n, #before, true);
+  (c2, t_ga) = build_gen_term(c1, n, #after, false);
+  (c3, t_1) = ctx_int(c2, 1);
+  (c4, t_3) = ctx_int(c3, 3);
+  (c5, t_at) = ctx_term(c4, #prim(#at, [t_gb, t_1]));
+  (c6, t_tk) = ctx_term(c5, #prim(#take, [t_gb, t_3]));
+  (c7, t_sl) = ctx_term(c6, #prim(#slice, [t_gb, t_1, t_3]));
+  (c8, t_cnt) = ctx_term(c7, #prim(#count, [t_gb]));
+  (c9, t_lst) = ctx_term(c8, #prim(#last, [t_gb]));
+  (c10, t_all) = ctx_term(c9, #tuple([t_gb, t_ga, t_at, t_tk, t_sl, t_cnt, t_lst]));
+  r_gen = encode_eval_res(kernel_eval(c10.ta, c10.va, t_all, Map(), c10.atoms));
+  (c11, ss) = ctx_sym(ctx_new(), "s");
+  (c12, t_z) = ctx_int(c11, 0);
+  (c13, t_one) = ctx_int(c12, 1);
+  (c14, t_two) = ctx_int(c13, 2);
+  (c15, t_stop) = ctx_atom_lit(c14, c14.atoms.empty);
+  (c16, t_vs) = ctx_term(c15, #var(ss));
+  (c17, t_lt2) = ctx_term(c16, #prim(#lt, [t_vs, t_two]));
+  (c18, t_sp1) = ctx_term(c17, #prim(#add, [t_vs, t_one]));
+  (c19, t_true) = ctx_term(c18, #prim(#eq, [t_z, t_z]));
+  (c20, t_gcond) = ctx_term(c19, #ifExpr(t_lt2, t_true, t_stop));
+  (c21, t_gatom) = ctx_term(c20, #gen(ss, #none, t_z, t_sp1, t_gcond, #before));
+  r_atom = encode_eval_res(kernel_eval(c21.ta, c21.va, t_gatom, Map(), c21.atoms));
+  r_gen.concat(r_atom)
+}

@@ -1,0 +1,324 @@
+//! Pure-Zed runtime shims for failure-atom payloads, records, closures, strings, and bytes.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_atoms.rs
+
+import codegen.s2_core.abi.{
+  AtomTable,
+  builtin_alloc_failed,
+  builtin_arity_mismatch,
+  builtin_div_by_zero,
+  builtin_int_overflow,
+  builtin_invalid_limit,
+  builtin_invalid_utf8,
+  builtin_io_error,
+  builtin_not_found,
+  builtin_out_of_bounds,
+  builtin_permission_denied,
+  builtin_replay_mismatch,
+  builtin_stack_overflow,
+  builtin_timeout,
+  builtin_type_mismatch,
+  internal_bytes_tag,
+  internal_multi_payload_tag,
+  internal_rat_tag,
+  par_bool_cancelled_atom,
+};
+
+import codegen.s2_core.clif.{
+  SimField,
+  SimHeap,
+  sim_alloc,
+  sim_dec_rc,
+  sim_get_slot,
+  sim_inc_rc,
+  sim_replace_obj,
+};
+
+import rt.word.{Word, word_as_atom, word_atom};
+
+import rt.word_atoms.{tag_atom};
+
+/// Returns `#some(atom_id)` when [w] is a bare or payload-bearing user/failure atom.
+user_atom_id_of(h: SimHeap, w: Word) -> #none | #some(int) {
+  match word_as_atom(w) {
+    #none -> match sim_get_slot(h, w) {
+      #none -> #none,
+      #some(sl) -> match sl.obj {
+        #atomPayload(id, _) -> if id == internal_rat_tag()
+          || id == internal_bytes_tag()
+          || id == internal_multi_payload_tag() { #none } else { #some(id) },
+        _ -> #none,
+      },
+    },
+    id -> if id == par_bool_cancelled_atom() then #none else #some(id),
+  }
+}
+
+/// Encodes an atom with `0`, `1`, or `>= 2` payload words preserving multi-element arity.
+encode_atom_payload(h: SimHeap, atom_id: int, items: [Word]) -> (SimHeap, Word) {
+  if items.len == 0 { (h, word_atom(atom_id)) } else if items.len == 1 {
+    p0 = items[0] else #outOfBounds -> Word(tag: 0, payload: 0);
+    h1 = sim_inc_rc(h, p0);
+    sim_alloc(h1, #atomPayload(atom_id, p0))
+  } else {
+    h1 = loop i {
+      initial .cur = h;
+      while i < items.len;
+      cur' = sim_inc_rc(cur, items[i] else #outOfBounds -> Word(tag: 0, payload: 0));
+    }.cur;
+    (h2, tup) = sim_alloc(h1, #tuple(items));
+    (h3, marker) = sim_alloc(h2, #atomPayload(internal_multi_payload_tag(), tup));
+    sim_alloc(h3, #atomPayload(atom_id, marker))
+  }
+}
+
+/// Decodes a bare, single-payload, or multi-payload user atom into `(atom_id, payloads)`.
+decode_atom_payload(h: SimHeap, w: Word) -> #none | #some((int, [Word])) {
+  match word_as_atom(w) {
+    #none -> match user_atom_id_of(h, w) {
+      #none -> #none,
+      #some(id) -> match sim_get_slot(h, w) {
+        #none -> #none,
+        #some(sl) -> match sl.obj {
+          #atomPayload(_, pay) -> match sim_get_slot(h, pay) {
+            #some(msl) -> match msl.obj {
+              #atomPayload(mid, inner) -> if mid == internal_multi_payload_tag() {
+                match sim_get_slot(h, inner) {
+                  #some(tsl) -> match tsl.obj { #tuple(xs) -> #some((id, xs)), _ -> #some((id, [pay])) },
+                  #none -> #some((id, [pay])),
+                }
+              } else { #some((id, [pay])) },
+              _ -> #some((id, [pay])),
+            },
+            #none -> #some((id, [pay])),
+          },
+          _ -> #none,
+        },
+      },
+    },
+    id -> if id == par_bool_cancelled_atom() then #none else #some((id, [])),
+  }
+}
+
+/// Extracts the bare tag atom from a bare or payload-bearing atom.
+rt_atom_tag(h: SimHeap, at: AtomTable, w: Word) -> Word {
+  match user_atom_id_of(h, w) { #some(id) -> word_atom(id), #none -> word_atom(at.type_mismatch) }
+}
+
+/// Extracts and retains the payload of an `AtomPayload` word.
+rt_atom_payload(h: SimHeap, at: AtomTable, w: Word) -> (SimHeap, Word) {
+  match user_atom_id_of(h, w) {
+    #none -> (h, word_atom(at.type_mismatch)),
+    #some(_) -> match sim_get_slot(h, w) {
+      #none -> (h, word_atom(at.type_mismatch)),
+      #some(sl) -> match sl.obj {
+        #atomPayload(_, pay) -> {
+          target = match sim_get_slot(h, pay) {
+            #some(msl) -> match msl.obj {
+              #atomPayload(mid, inner) -> if mid == internal_multi_payload_tag() then inner else pay,
+              _ -> pay,
+            },
+            #none -> pay,
+          };
+          (sim_inc_rc(h, target), target)
+        },
+        _ -> (h, word_atom(at.type_mismatch)),
+      },
+    },
+  }
+}
+
+/// Returns `true` iff [w] is a bare or payload atom carrying [atom_id].
+rt_atom_is(h: SimHeap, w: Word, atom_id: int) -> bool {
+  match user_atom_id_of(h, w) { #some(id) -> id == atom_id, #none -> false }
+}
+
+/// Returns `atom_id` when [w] is a user/failure atom, or `-1` otherwise.
+rt_user_atom_id(h: SimHeap, w: Word) -> int {
+  match user_atom_id_of(h, w) { #some(id) -> id, #none -> -1 }
+}
+
+/// Translates `zed_rt::builtin_atom::*` IDs into the module's shifted [AtomTable].
+rt_translate_port_word(at: AtomTable, w: Word) -> Word {
+  if w.tag != tag_atom() { w } else {
+    id = w.payload;
+    mapped = if id == builtin_div_by_zero() then at.div_by_zero else if id
+      == builtin_int_overflow() then at.int_overflow else if id
+      == builtin_out_of_bounds() then at.out_of_bounds else if id
+      == builtin_not_found() then at.not_found else if id
+      == builtin_stack_overflow() then at.stack_overflow else if id
+      == builtin_type_mismatch() then at.type_mismatch else if id
+      == builtin_alloc_failed() then at.alloc_failed else if id
+      == builtin_invalid_utf8() then at.invalid_utf8 else if id
+      == builtin_arity_mismatch() then at.arity_mismatch else if id
+      == builtin_timeout() then at.timeout else if id
+      == builtin_permission_denied() then at.permission_denied else if id
+      == builtin_io_error() then at.io_error else if id
+      == builtin_replay_mismatch() then at.replay_mismatch else if id
+      == builtin_invalid_limit() then at.invalid_limit else id;
+    word_atom(mapped)
+  }
+}
+
+/// Allocates a UTF-8 string rope on [h].
+rt_const_str(h: SimHeap, text: Utf8String) -> (SimHeap, Word) = sim_alloc(h, #rope(text));
+
+/// Allocates a raw `Bytes` buffer on [h].
+rt_const_bytes(h: SimHeap, bytes: [int]) -> (SimHeap, Word) = sim_alloc(h, #bytes(bytes));
+
+/// Allocates a closure on [h], retaining captured words.
+rt_closure_new(h: SimHeap, fn_ptr: int, arity: int, caps: [Word]) -> (SimHeap, Word) {
+  h1 = loop i {
+    initial .cur = h;
+    while i < caps.len;
+    cur' = sim_inc_rc(cur, caps[i] else #outOfBounds -> Word(tag: 0, payload: 0));
+  }.cur;
+  sim_alloc(h1, #closure(fn_ptr, arity, caps))
+}
+
+/// Allocates a sorted-field immutable record on [h].
+rt_record_make(h: SimHeap, fields: [SimField]) -> (SimHeap, Word) {
+  def_f = SimField(key: 0, value: Word(tag: 0, payload: 0));
+  sorted = sort_fields(fields);
+  h1 = loop i {
+    initial .cur = h;
+    while i < sorted.len;
+    cur' = sim_inc_rc(cur, (sorted[i] else #outOfBounds -> def_f).value);
+  }.cur;
+  sim_alloc(h1, #record(sorted))
+}
+
+/// Projects record field [field_id] in `O(log F)`, bubbling failure atoms unchanged.
+rt_record_get(h: SimHeap, at: AtomTable, w: Word, field_id: int) -> (SimHeap, Word) {
+  match user_atom_id_of(h, w) {
+    #some(_) -> (sim_inc_rc(h, w), w),
+    #none -> match sim_get_slot(h, w) {
+      #none -> (h, word_atom(at.type_mismatch)),
+      #some(sl) -> match sl.obj {
+        #record(fs) -> match bsearch_field(fs, field_id) {
+          #none -> (h, word_atom(at.type_mismatch)),
+          #some(val) -> (sim_inc_rc(h, val), val),
+        },
+        _ -> (h, word_atom(at.type_mismatch)),
+      },
+    },
+  }
+}
+
+/// Functional record update (`base with { field_id = val }`), reusing uniquely owned slots in place.
+rt_record_with(h: SimHeap, at: AtomTable, base: Word, field_id: int, val: Word) -> (SimHeap, Word) {
+  match user_atom_id_of(h, base) {
+    #some(_) -> (sim_dec_rc(h, val), base),
+    #none -> match sim_get_slot(h, base) {
+      #none -> (sim_dec_rc(sim_dec_rc(h, base), val), word_atom(at.type_mismatch)),
+      #some(sl) -> match sl.obj {
+        #record(fs) -> {
+          def_f = SimField(key: 0, value: Word(tag: 0, payload: 0));
+          upd = loop i {
+            initial .found = false;
+            initial .old_v = Word(tag: 0, payload: 0);
+            initial .out: [SimField] = [];
+            while i < fs.len;
+            f = fs[i] else #outOfBounds -> def_f;
+            if f.key == field_id {
+              found' = true;
+              old_v' = f.value;
+              out' = out.push(SimField(key: field_id, value: val));
+            } else {
+              out' = out.push(f);
+            };
+          };
+          if !upd.found { (sim_dec_rc(sim_dec_rc(h, base), val), word_atom(at.type_mismatch)) } else if sl.rc
+            == 1
+            && !sl.atomic {
+            h1 = sim_dec_rc(h, upd.old_v);
+            (sim_replace_obj(h1, base, #record(upd.out)), base)
+          } else {
+            (h1, rec) = rt_record_make(h, upd.out);
+            (sim_dec_rc(sim_dec_rc(h1, base), val), rec)
+          }
+        },
+        _ -> (sim_dec_rc(sim_dec_rc(h, base), val), word_atom(at.type_mismatch)),
+      },
+    },
+  }
+}
+
+/// Binary-searches sorted record fields [fs] for [field_id] in `O(log F)`.
+local bsearch_field(fs: [SimField], field_id: int) -> #none | #some(Word) {
+  def_f = SimField(key: 0, value: Word(tag: 0, payload: 0));
+  st = loop {
+    initial lo = 0;
+    initial hi = fs.len;
+    initial .found = false;
+    initial .val = Word(tag: 0, payload: 0);
+    while lo < hi && !found;
+    mid = lo + (hi - lo) div 2;
+    f = fs[mid] else #outOfBounds -> def_f;
+    if f.key == field_id {
+      found' = true;
+      val' = f.value;
+    } else if f.key < field_id {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  };
+  if st.found then #some(st.val) else #none
+}
+
+/// Sorts record fields ascending by `key` via iterative bottom-up merge sort (`O(F log F)`).
+local sort_fields(xs: [SimField]) -> [SimField] {
+  if xs.len <= 1 { xs } else {
+    loop {
+      initial run = 1;
+      initial .cur = xs;
+      while run < cur.len;
+      cur' = merge_field_pass(cur, run);
+      run' = run * 2;
+    }.cur
+  }
+}
+
+/// One merge-sort pass over [SimField] runs.
+local merge_field_pass(xs: [SimField], run: int) -> [SimField] {
+  n = xs.len;
+  loop {
+    initial pos = 0;
+    initial .out: [SimField] = [];
+    while pos < n;
+    mid = if pos + run < n then pos + run else n;
+    hi = if pos + 2 * run < n then pos + 2 * run else n;
+    out' = out.concat(merge_field_two(xs, pos, mid, hi));
+    pos' = hi;
+  }.out
+}
+
+/// Merges two sorted [SimField] slices.
+local merge_field_two(xs: [SimField], lo: int, mid: int, hi: int) -> [SimField] {
+  def_f = SimField(key: 0, value: Word(tag: 0, payload: 0));
+  total = hi - lo;
+  loop step {
+    initial ia = lo;
+    initial ib = mid;
+    initial .out: [SimField] = [];
+    while step < total;
+    if ia < mid && ib < hi {
+      fa = xs[ia] else #outOfBounds -> def_f;
+      fb = xs[ib] else #outOfBounds -> def_f;
+      if fa.key <= fb.key {
+        ia' = ia + 1;
+        out' = out.push(fa);
+      } else {
+        ib' = ib + 1;
+        out' = out.push(fb);
+      };
+    } else if ia < mid {
+      out' = out.push(xs[ia] else #outOfBounds -> def_f);
+      ia' = ia + 1;
+    } else {
+      out' = out.push(xs[ib] else #outOfBounds -> def_f);
+      ib' = ib + 1;
+    };
+  }.out
+}

@@ -1,0 +1,459 @@
+//! Per-path type-directed canonical wire normalization for 4-way differential oracle parity.
+//!
+//! Mirrors: crates/zed-driver/src/oracle/wire_norm.rs (`R7-A02` + `R7-O-N1`) in a single iterative `O(n)`
+//! pass over `types.arena_node.TypeArena`.
+
+import driver.oracle.errs_norm.{normalize_any_canon, normalize_errs_set_canonical};
+
+import driver.s2_core.text.{parse_dec_uint, str_starts_with_at};
+
+import driver.value_codec_typed.{
+  classify_family_type,
+  classify_seq_type,
+  lookup_atom_payload_ty,
+  lookup_record_field_ty,
+  type_contains_any,
+};
+
+import resolve.deps.text.{is_ascii_digit, str_byte, str_slice_bytes};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Container normalization stack frame for [normalize_canonical_typed].
+local type NormFrame = #nfTuple([TypeId | #none], int, int)
+  | #nfUniform(TypeId | #none, int)
+  | #nfMap(TypeId | #none, TypeId | #none)
+  | #nfRecord(TypeId | #none);
+
+/// Pre-scan stack frame computing exact element counts for every `(` and `[`.
+local type ScanFrame = #sfSeq(int, int, bool) | #sfOther;
+
+/// Marks the innermost sequence scan frame as non-empty.
+local mark_non_empty(stack: [ScanFrame]) -> [ScanFrame] = match stack.pop() {
+  #empty -> stack,
+  pair -> {
+    (rest, top) = pair;
+    match top { #sfSeq(op, cm, _) -> rest.push(#sfSeq(op, cm, true)), #sfOther -> stack }
+  },
+};
+
+/// Computes `open_pos -> arity` for every `(` and `[` in [canon] in a single `O(n)` scan.
+///
+/// ## Params
+/// - [canon]: Canonical wire string.
+///
+/// ## Returns
+/// Map from opening delimiter byte index to comma-delimited element count.
+compute_seq_arities(canon: Utf8String) -> Map(int, int) {
+  n = canon.byte_len;
+  loop i {
+    initial .arities: Map(int, int) = Map();
+    initial stack: [ScanFrame] = [];
+    initial in_str = false;
+    initial esc = false;
+    while i < n;
+    b = str_byte(canon, i);
+    if in_str {
+      in_str' = esc || b != 34;
+      esc' = !esc && b == 92;
+    } else if b == 34 {
+      stack' = mark_non_empty(stack);
+      in_str' = true;
+    } else if b == 40 || b == 91 {
+      stack' = mark_non_empty(stack).push(#sfSeq(i, 0, false));
+    } else if b == 123 {
+      stack' = mark_non_empty(stack).push(#sfOther);
+    } else if b == 44 {
+      stack' = match stack.pop() {
+        #empty -> stack,
+        pair -> {
+          (rest, top) = pair;
+          match top { #sfSeq(op, cm, _) -> rest.push(#sfSeq(op, cm + 1, true)), #sfOther -> stack }
+        },
+      };
+    } else if b == 41 || b == 93 || b == 125 {
+      if stack.len > 0 {
+        empty_sf: [ScanFrame] = [];
+        (rest, top) = stack.pop() else #empty -> (empty_sf, #sfOther);
+        stack' = rest;
+        arities' = match top {
+          #sfSeq(op, cm, ne) -> arities.set(op, if ne then cm + 1 else 0),
+          #sfOther -> arities,
+        };
+      };
+    } else {
+      stack' = mark_non_empty(stack);
+    };
+  }.arities
+}
+
+/// Parses an `"atom:<digits>("` opening prefix at [start], returning `#some((atom_id, open_end))` or `#none`.
+local parse_atom_open(canon: Utf8String, start: int) -> #none | #some((int, int)) {
+  if !str_starts_with_at(canon, start, "atom:") { #none } else {
+    dstart = start + 5;
+    dend = loop {
+      initial .i = dstart;
+      while i < canon.byte_len && is_ascii_digit(str_byte(canon, i));
+      i' = i + 1;
+    }.i;
+    if dend == dstart || str_byte(canon, dend) != 40 { #none } else {
+      match parse_dec_uint(str_slice_bytes(canon, dstart, dend)) {
+        #none -> #none,
+        #some(id) -> #some((id, dend + 1)),
+      }
+    }
+  }
+}
+
+/// Scans forward from [start] to the end of the current canonical value (respecting quotes and nesting).
+local scan_value_end(canon: Utf8String, start: int) -> int {
+  n = canon.byte_len;
+  loop {
+    initial .i = start;
+    initial depth = 0;
+    initial in_str = false;
+    initial esc = false;
+    initial done = false;
+    while i < n && !done;
+    b = str_byte(canon, i);
+    if in_str {
+      in_str' = esc || b != 34;
+      esc' = !esc && b == 92;
+      i' = i + 1;
+    } else if b == 34 {
+      in_str' = true;
+      i' = i + 1;
+    } else if b == 40 || b == 91 || b == 123 {
+      depth' = depth + 1;
+      i' = i + 1;
+    } else if b == 41 || b == 93 || b == 125 {
+      if depth == 0 {
+        done' = true;
+      } else {
+        depth' = depth - 1;
+        i' = i + 1;
+      };
+    } else if depth == 0 && (b == 44 || b == 61 && str_byte(canon, i + 1) == 62) {
+      done' = true;
+    } else {
+      i' = i + 1;
+    };
+  }.i
+}
+
+/// Applies full ambiguous normalization (`normalize_errs_set_canonical` + `normalize_any_canon`) to [slice].
+local normalize_ambiguous_slice(slice: Utf8String, errs_id: int) -> Utf8String = normalize_any_canon(
+  normalize_errs_set_canonical(slice, errs_id),
+);
+
+/// Mutable stepper state threaded through [normalize_canonical_typed].
+local struct NormState { pos: int, cur_ty: TypeId | #none, frames: [NormFrame], out: Utf8String }
+
+/// Consumes a `<sym_id>=` record field key and returns `(updated_state, field_ty)`.
+local consume_record_key(
+  st: NormState,
+  canon: Utf8String,
+  arena: TypeArena,
+  rec_ty: TypeId | #none,
+) -> NormState {
+  start = st.pos;
+  dend = loop {
+    initial .i = start;
+    while i < canon.byte_len && is_ascii_digit(str_byte(canon, i));
+    i' = i + 1;
+  }.i;
+  sym_opt = parse_dec_uint(str_slice_bytes(canon, start, dend));
+  end_pos = if str_byte(canon, dend) == 61 then dend + 1 else dend;
+  fty = match rec_ty {
+    #none -> #none,
+    rt -> match sym_opt { #none -> #none, #some(sid) -> lookup_record_field_ty(arena, rt, sid) },
+  };
+  st with { pos = end_pos, cur_ty = fty, out = st.out ++ str_slice_bytes(canon, start, end_pos) }
+}
+
+/// Emits an ambiguous sub-value slice normalized verbatim and returns `(state, false)`.
+local emit_ambig(st: NormState, canon: Utf8String, errs_id: int) -> (NormState, bool) {
+  end = scan_value_end(canon, st.pos);
+  norm = normalize_ambiguous_slice(str_slice_bytes(canon, st.pos, end), errs_id);
+  (st with { pos = end, out = st.out ++ norm }, false)
+}
+
+/// Enters a `tuple:(` or `array:[` container.
+local enter_seq(st: NormState, canon: Utf8String, arena: TypeArena, arities: Map(int, int), errs_id: int) -> (
+  NormState,
+  bool,
+) {
+  is_arr = str_starts_with_at(canon, st.pos, "array:[");
+  close = if is_arr then 93 else 41;
+  exact_len = match arities.get(st.pos + 6) { #notFound -> #none, n -> #some(n) };
+  match classify_seq_type(st.cur_ty, exact_len, arena) {
+    #seqAmbiguous -> emit_ambig(st, canon, errs_id),
+    #seqArray(elem_ty) -> {
+      o1 = st.out ++ str_slice_bytes(canon, st.pos, st.pos + 7);
+      p1 = st.pos + 7;
+      if str_byte(canon, p1) == close {
+        (st with { pos = p1 + 1, out = o1 ++ str_slice_bytes(canon, p1, p1 + 1) }, false)
+      } else {
+        next_s = st with {
+          pos = p1,
+          cur_ty = elem_ty,
+          frames = st.frames.push(#nfUniform(elem_ty, close)),
+          out = o1,
+        };
+        (next_s, true)
+      }
+    },
+    #seqTuple(elems) -> {
+      o1 = st.out ++ str_slice_bytes(canon, st.pos, st.pos + 7);
+      p1 = st.pos + 7;
+      if str_byte(canon, p1) == close {
+        (st with { pos = p1 + 1, out = o1 ++ str_slice_bytes(canon, p1, p1 + 1) }, false)
+      } else {
+        first_ty = elems[0] else #outOfBounds -> #none;
+        (
+          st with {
+            pos = p1,
+            cur_ty = first_ty,
+            frames = st.frames.push(#nfTuple(elems, 0, close)),
+            out = o1,
+          },
+          true,
+        )
+      }
+    },
+  }
+}
+
+/// Enters a `set:{` or `map:{` container.
+local enter_family(st: NormState, canon: Utf8String, arena: TypeArena, errs_id: int) -> (NormState, bool) {
+  is_set = str_starts_with_at(canon, st.pos, "set:{");
+  match classify_family_type(st.cur_ty, arena) {
+    #famAmbiguous -> emit_ambig(st, canon, errs_id),
+    #famSet(elem_ty) -> push_family_open(st, canon, is_set, elem_ty, elem_ty),
+    #famMap(k_ty, v_ty) -> push_family_open(st, canon, is_set, k_ty, v_ty),
+  }
+}
+
+/// Shared opening helper for `set:{` and `map:{`.
+local push_family_open(
+  st: NormState,
+  canon: Utf8String,
+  is_set: bool,
+  k_ty: TypeId | #none,
+  v_ty: TypeId | #none,
+) -> (NormState, bool) {
+  o1 = st.out ++ str_slice_bytes(canon, st.pos, st.pos + 5);
+  p1 = st.pos + 5;
+  if str_byte(canon, p1) == 125 { (st with { pos = p1 + 1, out = o1 ++ "}" }, false) } else {
+    frame = if is_set then #nfUniform(k_ty, 125) else #nfMap(k_ty, v_ty);
+    (st with { pos = p1, cur_ty = k_ty, frames = st.frames.push(frame), out = o1 }, true)
+  }
+}
+
+/// Enters an `atom:<id>(` payload container.
+local enter_atom(
+  st: NormState,
+  canon: Utf8String,
+  arena: TypeArena,
+  arities: Map(int, int),
+  atom_id: int,
+  open_end: int,
+) -> (NormState, bool) {
+  o1 = st.out ++ str_slice_bytes(canon, st.pos, open_end);
+  if str_byte(canon, open_end) == 41 { (st with { pos = open_end + 1, out = o1 ++ ")" }, false) } else {
+    pty = match st.cur_ty { #none -> #none, t -> lookup_atom_payload_ty(arena, t, atom_id) };
+    arity = arities.get(open_end - 1) else #notFound -> 1;
+    if arity >= 2 {
+      match classify_seq_type(pty, #some(arity), arena) {
+        #seqTuple(elems) -> {
+          first_ty = elems[0] else #outOfBounds -> #none;
+          (
+            st with {
+              pos = open_end,
+              cur_ty = first_ty,
+              frames = st.frames.push(#nfTuple(elems, 0, 41)),
+              out = o1,
+            },
+            true,
+          )
+        },
+        _ -> {
+          next_s = st with {
+            pos = open_end,
+            cur_ty = #none,
+            frames = st.frames.push(#nfUniform(#none, 41)),
+            out = o1,
+          };
+          (next_s, true)
+        },
+      }
+    } else {
+      (st with { pos = open_end, cur_ty = pty, frames = st.frames.push(#nfUniform(pty, 41)), out = o1 }, true)
+    }
+  }
+}
+
+/// Steps one value at `st.pos` and returns `(next_state, entered_container)`.
+local step_value(
+  st: NormState,
+  canon: Utf8String,
+  arena: TypeArena,
+  arities: Map(int, int),
+  errs_id: int,
+) -> (NormState, bool) {
+  if type_contains_any(st.cur_ty, arena) { emit_ambig(st, canon, errs_id) } else if str_starts_with_at(
+    canon,
+    st.pos,
+    "tuple:(",
+  )
+    || str_starts_with_at(canon, st.pos, "array:[") {
+    enter_seq(st, canon, arena, arities, errs_id)
+  } else if str_starts_with_at(canon, st.pos, "set:{") || str_starts_with_at(canon, st.pos, "map:{") {
+    enter_family(st, canon, arena, errs_id)
+  } else if str_starts_with_at(canon, st.pos, "record:{") {
+    o1 = st.out ++ "record:{";
+    p1 = st.pos + 8;
+    if str_byte(canon, p1) == 125 { (st with { pos = p1 + 1, out = o1 ++ "}" }, false) } else {
+      rec_ty = st.cur_ty;
+      s1 = st with { pos = p1, frames = st.frames.push(#nfRecord(rec_ty)), out = o1 };
+      (consume_record_key(s1, canon, arena, rec_ty), true)
+    }
+  } else {
+    match parse_atom_open(canon, st.pos) {
+      #some(pair) -> {
+        (aid, oend) = pair;
+        enter_atom(st, canon, arena, arities, aid, oend)
+      },
+      #none -> {
+        end = scan_value_end(canon, st.pos);
+        (st with { pos = end, out = st.out ++ str_slice_bytes(canon, st.pos, end) }, false)
+      },
+    }
+  }
+}
+
+/// Flushes the remaining unparsed tail of [canon] into [cur].
+local flush_norm_tail(cur: NormState, rest: [NormFrame], canon: Utf8String) -> (NormState, bool, bool) {
+  tail = str_slice_bytes(canon, cur.pos, canon.byte_len);
+  (cur with { pos = canon.byte_len, frames = rest, out = cur.out ++ tail }, false, true)
+}
+
+/// Steps one delimiter transition for popped frame [top].
+local step_frame_delim(
+  cur: NormState,
+  rest: [NormFrame],
+  top: NormFrame,
+  nb: int,
+  canon: Utf8String,
+  arena: TypeArena,
+) -> (NormState, bool, bool) = match top {
+  #nfTuple(elems, idx, close) -> if nb == 44 {
+    nidx = idx + 1;
+    nty = elems[nidx] else #outOfBounds -> #none;
+    s1 = cur with {
+      pos = cur.pos + 1,
+      cur_ty = nty,
+      frames = rest.push(#nfTuple(elems, nidx, close)),
+      out = cur.out ++ ",",
+    };
+    (s1, true, true)
+  } else if nb == close {
+    ch = str_slice_bytes(canon, cur.pos, cur.pos + 1);
+    (cur with { pos = cur.pos + 1, frames = rest, out = cur.out ++ ch }, false, false)
+  } else { flush_norm_tail(cur, rest, canon) },
+  #nfUniform(ety, close) -> if nb == 44 {
+    s1 = cur with {
+      pos = cur.pos + 1,
+      cur_ty = ety,
+      frames = rest.push(#nfUniform(ety, close)),
+      out = cur.out ++ ",",
+    };
+    (s1, true, true)
+  } else if nb == close {
+    ch = str_slice_bytes(canon, cur.pos, cur.pos + 1);
+    (cur with { pos = cur.pos + 1, frames = rest, out = cur.out ++ ch }, false, false)
+  } else { flush_norm_tail(cur, rest, canon) },
+  #nfMap(kty, vty) -> if nb == 61 && str_byte(canon, cur.pos + 1) == 62 {
+    s1 = cur with {
+      pos = cur.pos + 2,
+      cur_ty = vty,
+      frames = rest.push(#nfMap(kty, vty)),
+      out = cur.out ++ "=>",
+    };
+    (s1, true, true)
+  } else if nb == 44 {
+    s1 = cur with {
+      pos = cur.pos + 1,
+      cur_ty = kty,
+      frames = rest.push(#nfMap(kty, vty)),
+      out = cur.out ++ ",",
+    };
+    (s1, true, true)
+  } else if nb == 125 {
+    (cur with { pos = cur.pos + 1, frames = rest, out = cur.out ++ "}" }, false, false)
+  } else { flush_norm_tail(cur, rest, canon) },
+  #nfRecord(rty) -> if nb == 44 {
+    s1 = cur with { pos = cur.pos + 1, frames = rest.push(#nfRecord(rty)), out = cur.out ++ "," };
+    (consume_record_key(s1, canon, arena, rty), true, true)
+  } else if nb == 125 {
+    (cur with { pos = cur.pos + 1, frames = rest, out = cur.out ++ "}" }, false, false)
+  } else { flush_norm_tail(cur, rest, canon) },
+};
+
+/// Advances across delimiters `,` / `=>` / `)` / `]` / `}` after finishing a value.
+local advance_after_value(st: NormState, canon: Utf8String, arena: TypeArena) -> (NormState, bool) {
+  res = loop {
+    initial .cur = st;
+    initial .cont = false;
+    initial done = false;
+    while cur.frames.len > 0 && !done;
+    empty_nf: [NormFrame] = [];
+    (rest, top) = cur.frames.pop() else #empty -> (empty_nf, #nfUniform(#none, 41));
+    nb = str_byte(canon, cur.pos);
+    (nc, ncont, ndone) = step_frame_delim(cur, rest, top, nb, canon, arena);
+    cur' = nc;
+    cont' = ncont;
+    done' = ndone;
+  };
+  if res.cont { (res.cur, true) } else if res.cur.pos < canon.byte_len {
+    tail = str_slice_bytes(canon, res.cur.pos, canon.byte_len);
+    (res.cur with { pos = canon.byte_len, out = res.cur.out ++ tail }, false)
+  } else { (res.cur, false) }
+}
+
+/// Normalizes ONLY sub-values of [canon] whose static position in [ret_ty] is ambiguous (`Any` or mixed
+/// `Array|Tuple` / `Set|Map`), leaving all exact sibling subtrees verbatim in `O(n)`.
+///
+/// ## Params
+/// - [canon]: Canonical wire value string.
+/// - [ret_ty]: Optional return [TypeId].
+/// - [arena]: Owning [TypeArena].
+/// - [errs_id]: Builtin `#errs` atom ID.
+///
+/// ## Returns
+/// Type-directed normalized canonical wire string matching Rust `normalize_canonical_typed`.
+normalize_canonical_typed(
+  canon: Utf8String,
+  ret_ty: TypeId | #none,
+  arena: TypeArena,
+  errs_id: int,
+) -> Utf8String {
+  if type_contains_any(ret_ty, arena) { normalize_ambiguous_slice(canon, errs_id) } else {
+    arities = compute_seq_arities(canon);
+    loop {
+      initial .st = NormState(pos: 0, cur_ty: ret_ty, frames: [], out: "");
+      initial done = false;
+      while st.pos < canon.byte_len && !done;
+      (s1, entered) = step_value(st, canon, arena, arities, errs_id);
+      if entered {
+        st' = s1;
+      } else {
+        (s2, cont) = advance_after_value(s1, canon, arena);
+        st' = s2;
+        if !cont {
+          done' = true;
+        };
+      };
+    }.st.out
+  }
+}

@@ -1,0 +1,265 @@
+//! Exhaustive strategy mode, optimization phase, stage identifier, descriptor, error, and certified plan
+//! types for `opt.strategy.opt_plan`.
+//!
+//! Mirrors: crates/zed-opt/src/strategy/opt_plan.rs (type definitions) in a leaf module so
+//! `opt.strategy.opt_plan_data` and `opt.strategy.opt_plan` remain strictly acyclic.
+//!
+//! ## Invariants
+//! - All 16 [OptStageId] variants map densely to `0..=15` via [opt_stage_index].
+//! - All 4 [OptStrategyMode] tags (`1..=4`) and 7 [OptPhase] tags (`0..=6`) match Rust verbatim.
+
+import hash.digest.{Digest};
+
+import opt.strategy.complexity_floor.{ComplexityFloorError};
+
+import opt.strategy.proof_unlocks_types.{OptimizationUnlockId};
+
+import opt.strategy.types.{ClassicalPassId, PassComplexity};
+
+/// Exhaustive compilation optimization strategy modes.
+///
+/// ## Variants
+/// - [#r7EGraphSpeed]: `R7` E-Graph / full speed pipeline with post-fusion parallel/spec planning.
+/// - [#r9PureZedBackend]: `R9` compact pure-Zed self-hosted backend pipeline.
+/// - [#debug]: `--debug` location-preserving pipeline.
+/// - [#cryptosafe]: `@cryptosafe` constant-time pipeline (branchless `ctselect`, zero secret fork/spec).
+type OptStrategyMode = #r7EGraphSpeed | #r9PureZedBackend | #debug | #cryptosafe;
+
+/// Returns the exhaustive ordered list of all 4 [OptStrategyMode] variants.
+///
+/// ## Returns
+/// Array of length `4` matching `OptStrategyMode::ALL`.
+all_opt_strategy_modes() -> [OptStrategyMode] = [#r7EGraphSpeed, #r9PureZedBackend, #debug, #cryptosafe];
+
+/// Returns the canonical byte tag (`1..=4`) for [mode] used in BLAKE3 digests.
+///
+/// ## Params
+/// - [mode]: Target [OptStrategyMode].
+///
+/// ## Returns
+/// Integer tag in `1..=4`.
+opt_strategy_mode_tag(mode: OptStrategyMode) -> int[1..=4] = match mode {
+  #r7EGraphSpeed -> 1,
+  #r9PureZedBackend -> 2,
+  #debug -> 3,
+  #cryptosafe -> 4,
+};
+
+/// Compares two [OptStrategyMode] values for equality.
+///
+/// ## Params
+/// - [a]: First mode.
+/// - [b]: Second mode.
+///
+/// ## Returns
+/// `true` iff both modes select the same variant.
+opt_strategy_mode_eq(a: OptStrategyMode, b: OptStrategyMode) -> bool = opt_strategy_mode_tag(a)
+  == opt_strategy_mode_tag(b);
+
+/// Strictly ordered per-phase optimization stages (`0..=6`).
+///
+/// ## Variants
+/// - [#tier1Canonicalize]: Tier-1 acyclic linear canonicalizer ($O(V + E)$).
+/// - [#fusionAndDeforest]: Weld loop/builder fusion and bijective layout deforestation.
+/// - [#tier2EGraph]: Tier-2 bounded flattened-AC e-graph saturation, DAG extraction, Newton fixpoints.
+/// - [#proofDrivenUnlocks]: Niche unboxing, DDG hyperplane/lookback, and trap/bounds elision.
+/// - [#simdQuantApprox]: EVL predicated-tail SIMD, quantization, FastDiv hoist, 3-region unswitching.
+/// - [#parallelAndSpecPlan]: Post-fusion operand `ParFork`, `DagSchedule`, and `SpeculativeSelect`.
+/// - [#verifyAndEmit]: Self-hosted SSA prep and mandatory `zed-verify` certificate emission.
+type OptPhase = #tier1Canonicalize
+  | #fusionAndDeforest
+  | #tier2EGraph
+  | #proofDrivenUnlocks
+  | #simdQuantApprox
+  | #parallelAndSpecPlan
+  | #verifyAndEmit;
+
+/// Returns the canonical byte tag (`0..=6`) for [phase].
+///
+/// ## Params
+/// - [phase]: Target [OptPhase].
+///
+/// ## Returns
+/// Integer ordinal in `0..=6`.
+opt_phase_tag(phase: OptPhase) -> int[0..=6] = match phase {
+  #tier1Canonicalize -> 0,
+  #fusionAndDeforest -> 1,
+  #tier2EGraph -> 2,
+  #proofDrivenUnlocks -> 3,
+  #simdQuantApprox -> 4,
+  #parallelAndSpecPlan -> 5,
+  #verifyAndEmit -> 6,
+};
+
+/// Exhaustive 16 concrete optimization stages in Zed's optimal per-phase plan.
+///
+/// ## Variants
+/// - [#tier1LinearCanonicalizer]: Tier-1 $O(V + E)$ constant folding and projection cleanup.
+/// - [#weldBuilderFusion]: Weld parallel builder loop fusion.
+/// - [#bijectiveLayoutDeforest]: Zero-materialization deforestation and bijective layout fusion.
+/// - [#tier2AcEGraphSaturation]: Tier-2 bounded flattened-AC e-graph equality saturation.
+/// - [#costGuidedDagExtract]: Knuth-Dijkstra acyclic + DAG-sharing e-graph extraction.
+/// - [#newtonSemiringFixpoint]: Tarjan-SCC Newtonian semiring fixpoint acceleration.
+/// - [#safeNicheUnboxing]: Compiler-derived `NichedI64`/`NichedPtr`/`NichedF64`/singleton unboxing.
+/// - [#ddgHyperplaneAndLookback]: `DdgEdgeRank` hyperplane wavefront tiling and bounded lookbacks.
+/// - [#trapAndBoundsElision]: Domain `#divByZero`/`#intOverflow`/bounds elision.
+/// - [#evlSimdAndQuantLower]: EVL predicated-tail SIMD, `Quant(i4)`/`Fixed(m,n)`/`@approx` lowering.
+/// - [#fastDivInvariantHoist]: Loop-invariant positive `FastDiv` magic-multiplier hoisting.
+/// - [#boundaryUnswitchTiling]: 3-region boundary-unswitched loop tiling.
+/// - [#parForkAndDagSchedulePlan]: Static `ParFork` splitting and coarsened `DagSchedule` planning.
+/// - [#speculativeSelectPlan]: Four-condition `JoinMode::SpeculativeSelect` planning.
+/// - [#pureZedSsaLinearScanPrep]: Pure-Zed `R9` compact SSA + linear-scan regalloc preparation.
+/// - [#zedVerifyCertEmit]: Mandatory witness-carrying `RewriteCertificate` emission.
+type OptStageId = #tier1LinearCanonicalizer
+  | #weldBuilderFusion
+  | #bijectiveLayoutDeforest
+  | #tier2AcEGraphSaturation
+  | #costGuidedDagExtract
+  | #newtonSemiringFixpoint
+  | #safeNicheUnboxing
+  | #ddgHyperplaneAndLookback
+  | #trapAndBoundsElision
+  | #evlSimdAndQuantLower
+  | #fastDivInvariantHoist
+  | #boundaryUnswitchTiling
+  | #parForkAndDagSchedulePlan
+  | #speculativeSelectPlan
+  | #pureZedSsaLinearScanPrep
+  | #zedVerifyCertEmit;
+
+/// Returns the total number of concrete [OptStageId] stages (`16`).
+///
+/// ## Returns
+/// `16`.
+opt_stage_count() -> int = 16;
+
+/// Returns the exhaustive ordered list of all 16 [OptStageId] stages.
+///
+/// ## Returns
+/// Array of length `16` matching `ALL_OPT_STAGES`.
+all_opt_stages() -> [OptStageId] = [
+  #tier1LinearCanonicalizer,
+  #weldBuilderFusion,
+  #bijectiveLayoutDeforest,
+  #tier2AcEGraphSaturation,
+  #costGuidedDagExtract,
+  #newtonSemiringFixpoint,
+  #safeNicheUnboxing,
+  #ddgHyperplaneAndLookback,
+  #trapAndBoundsElision,
+  #evlSimdAndQuantLower,
+  #fastDivInvariantHoist,
+  #boundaryUnswitchTiling,
+  #parForkAndDagSchedulePlan,
+  #speculativeSelectPlan,
+  #pureZedSsaLinearScanPrep,
+  #zedVerifyCertEmit,
+];
+
+/// Returns the dense zero-based index (`0..=15`) of [id].
+///
+/// ## Params
+/// - [id]: Target [OptStageId].
+///
+/// ## Returns
+/// Dense integer index in `0..=15`.
+opt_stage_index(id: OptStageId) -> int[0..=15] = match id {
+  #tier1LinearCanonicalizer -> 0,
+  #weldBuilderFusion -> 1,
+  #bijectiveLayoutDeforest -> 2,
+  #tier2AcEGraphSaturation -> 3,
+  #costGuidedDagExtract -> 4,
+  #newtonSemiringFixpoint -> 5,
+  #safeNicheUnboxing -> 6,
+  #ddgHyperplaneAndLookback -> 7,
+  #trapAndBoundsElision -> 8,
+  #evlSimdAndQuantLower -> 9,
+  #fastDivInvariantHoist -> 10,
+  #boundaryUnswitchTiling -> 11,
+  #parForkAndDagSchedulePlan -> 12,
+  #speculativeSelectPlan -> 13,
+  #pureZedSsaLinearScanPrep -> 14,
+  #zedVerifyCertEmit -> 15,
+};
+
+/// Returns the single-bit mask `1 << opt_stage_index(id)` for $O(1)$ stage set tracking.
+///
+/// ## Params
+/// - [id]: Target [OptStageId].
+///
+/// ## Returns
+/// Positive integer bitmask.
+opt_stage_bit(id: OptStageId) -> int = shl(1, opt_stage_index(id));
+
+/// Compares two [OptStageId] values for equality.
+///
+/// ## Params
+/// - [a]: First stage identifier.
+/// - [b]: Second stage identifier.
+///
+/// ## Returns
+/// `true` iff both identify the same stage.
+opt_stage_eq(a: OptStageId, b: OptStageId) -> bool = opt_stage_index(a) == opt_stage_index(b);
+
+/// Complete executable metadata for one [OptStageId] linking classical survey passes and static proof
+/// unlocks.
+///
+/// ## Fields
+/// - [id]: Stage identifier.
+/// - [phase]: Ordered optimization phase (`0..=6`).
+/// - [name]: Stable canonical stage name.
+/// - [complexity]: Compile-time complexity ceiling (`<= #oNLogN`).
+/// - [debug_safe]: Admissible under `--debug` 3-condition source-location preservation filter.
+/// - [cryptosafe_safe]: Admissible inside `@cryptosafe` secret-bearing regions.
+/// - [requires_stages]: Prerequisite stages that must execute earlier.
+/// - [linked_classical_passes]: Classical passes superseded by this stage.
+/// - [linked_proof_unlocks]: Static-proof unlocks exploited by this stage.
+struct OptStageDescriptor {
+  id: OptStageId,
+  phase: OptPhase,
+  name: Utf8String,
+  complexity: PassComplexity,
+  debug_safe: bool,
+  cryptosafe_safe: bool,
+  requires_stages: [OptStageId],
+  linked_classical_passes: [ClassicalPassId],
+  linked_proof_unlocks: [OptimizationUnlockId],
+}
+
+/// Fail-closed validation error returned by `validate_opt_strategy_plan`.
+///
+/// ## Variants
+/// - [#emptyPlan]: Strategy plan contained zero optimization stages.
+/// - [#debugUnsafeStage]: `(index, stage)` disallowed under `--debug`.
+/// - [#cryptosafeUnsafeStage]: `(index, stage)` forbidden inside `@cryptosafe` regions.
+/// - [#illegalOptPhaseOrder]: `(index, prev, next)` moved backwards in [OptPhase].
+/// - [#missingRequiredStage]: `(index, stage, missing)` lacked an earlier prerequisite stage.
+/// - [#missingFinalVerifyCertEmit]: Final stage was not `#zedVerifyCertEmit`.
+/// - [#missingPureZedPrep]: `#r9PureZedBackend` plan omitted `#pureZedSsaLinearScanPrep`.
+/// - [#complexityFloorViolation]: Algebraic or I/O `ComplexityFloorError`.
+type OptStrategyError = #emptyPlan
+  | #debugUnsafeStage(int, OptStageId)
+  | #cryptosafeUnsafeStage(int, OptStageId)
+  | #illegalOptPhaseOrder(int, OptStageId, OptStageId)
+  | #missingRequiredStage(int, OptStageId, OptStageId)
+  | #missingFinalVerifyCertEmit
+  | #missingPureZedPrep
+  | #complexityFloorViolation(ComplexityFloorError);
+
+/// Content-addressed certified optimization strategy plan.
+///
+/// ## Fields
+/// - [mode]: [OptStrategyMode] under which the plan was certified.
+/// - [stages]: Certified stage sequence in exact execution order.
+/// - [phases_mask]: Bitmask of [OptPhase] ordinals covered by [stages].
+/// - [max_complexity]: Highest compile-time complexity across all stages (`<= #oNLogN`).
+/// - [verified_proposals]: Number of verified algebraic/I/O complexity-floor proposals.
+/// - [plan_digest]: Canonical BLAKE3 `Digest` over mode, stages, and verified proposals.
+struct ValidatedOptStrategyPlan {
+  mode: OptStrategyMode,
+  stages: [OptStageId],
+  phases_mask: int,
+  max_complexity: PassComplexity,
+  verified_proposals: int,
+  plan_digest: Digest,
+}

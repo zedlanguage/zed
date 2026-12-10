@@ -1,0 +1,73 @@
+//! Umbrella entry for native 128-bit CPU SIMD quantized integer/sub-byte and `Fixed(m, n)` kernels.
+//!
+//! Mirrors: crates/zed-codegen/src/quant_simd.rs
+
+import codegen.quant_simd.emit_qs.{
+  CompiledQuantKernel,
+  compile_quant_kernel_jit,
+  emit_quant_kernel_object,
+  inspect_quant_kernel_codegen,
+  lower_quant_plan_into_module,
+};
+
+import codegen.quant_simd.exec.{
+  exec_fixed_i16,
+  exec_fixed_i32,
+  exec_i1_xnor_dot,
+  exec_i8_dot_ss,
+  exec_i8_dot_su,
+  exec_i8_dot_uu,
+  exec_lut_matvec,
+  exec_lut_quant_dot,
+  exec_t1_58_dot,
+};
+
+import codegen.quant_simd.plan.{QuantCodegenInspection, QuantKernelPlan, quant_kernel_plan_new};
+
+import codegen.quant_simd.reference.{
+  eval_fixed_i16_ref,
+  eval_fixed_i32_ref,
+  eval_i1_xnor_dot_ref,
+  eval_i8_dot_ss_ref,
+  eval_i8_dot_su_ref,
+  eval_i8_dot_uu_ref,
+  eval_lut_matvec_ref,
+  eval_lut_quant_dot_ref,
+  eval_t1_58_dot_ref,
+  round_shift_ties_to_even_i32,
+  round_shift_ties_to_even_i64,
+};
+
+import codegen.quant_simd.reference_pack.{
+  build_lut_matvec_tables,
+  fill_lut_matvec_tables,
+  pack_i1_bits,
+  pack_lut_matvec_weights,
+  pack_lut_quant_1d,
+  pack_t1_58_base3,
+  pack_t1_58_two_bit,
+};
+
+import codegen.quant_simd.types.{
+  FixedBinOp,
+  FixedFormat,
+  FixedOverflowMode,
+  FixedStorage,
+  Int8DotMode,
+  LutQuantFormat,
+  QuantKernelOp,
+  QuantLowerError,
+  TernaryPack,
+  fixed_q1_15,
+};
+
+/// Smoke-checks `quant_simd` planning, packing, inspection, and reference/exec parity.
+quant_simd_module_smoke() -> #ok(bool) | #err(QuantLowerError) {
+  match quant_kernel_plan_new("q_i1_dot", #x8664Avx2, #binaryI1XnorDot, true, true) {
+    #err(e) -> #err(e),
+    #ok(plan) -> match inspect_quant_kernel_codegen(plan, #speed) {
+      #err(e) -> #err(e),
+      #ok(rep) -> #ok(rep.uses_simd_types && rep.uses_popcnt && !rep.has_fpu_op && !rep.has_hw_div_op),
+    },
+  }
+}

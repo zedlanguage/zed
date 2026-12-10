@@ -1,0 +1,348 @@
+//! Family-generator frame dispatch (`Fam`, `Reindex`, `Discard`, and `Fold`)
+//! (`zed/selfhost/kernel/eval_gen.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/eval_gen.rs` 1-to-1.
+
+import intern.interner.{SymId};
+
+import kernel.analysis_ports.{has_eager_port_push_with_captures};
+
+import kernel.error.{OptVal, opt_val_none, opt_val_some};
+
+import kernel.eval_fix_gen.{step_apply_fix_gen_frame, step_eval_fix_gen_port};
+
+import kernel.eval_frames.{break_to_frame_result};
+
+import kernel.eval_hooks.{
+  EvalBreakFrameRes,
+  EvalHooks,
+  FrameStepRes,
+  StepTargetRes,
+  call_eval_fold_prim,
+  call_materialize_family_id,
+  call_start_fold_closure,
+};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_current_keypath, session_with_va};
+
+import kernel.eval_types.{FoldOpEval, Frame};
+
+import kernel.family.{
+  LazyFamilyNode,
+  family_alloc,
+  family_ensure_id,
+  family_is_unbounded,
+  family_record_origin_keypath,
+  opt_fam_map_none,
+};
+
+import kernel.fix_tx.{session_capture_free_vars};
+
+import kernel.lineage.{OptSym, opt_sym_none, opt_sym_some};
+
+import kernel.lineage_hooks.{OptTermId, opt_term_id_none, opt_term_id_some};
+
+import kernel.term.{DiscardMode, FoldOp, FoldPolicy, ReindexWitness, Term, term_get};
+
+import kernel.value_coll_sort.{sort_dedup_records};
+
+import kernel.value_types.{RecordEntry, TermId, ValId, val_family_raw, val_is_atom};
+
+/// Converts a capture `Map(int, ValId)` to canonical sorted `[RecordEntry]` for eager port-push analysis.
+local caps_to_records(m: Map(int, ValId)) -> [RecordEntry] {
+  ks = m.keys;
+  raw = loop i {
+    initial .out: [RecordEntry] = [];
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> 0;
+    v = m.get(k) else #notFound -> ValId(raw: 0);
+    out' = out.push(RecordEntry(key: SymId(raw: k), val: v));
+  }.out;
+  sort_dedup_records(raw)
+}
+
+/// Evaluates `Frame::FamDomain` (`apply_fam_domain`).
+local apply_fam_domain(
+  s: EvalSession,
+  h: EvalHooks,
+  val: ValId,
+  key_var: SymId,
+  body: TermId,
+  frames: [Frame],
+) -> EvalBreakFrameRes = if val_is_atom(s.store.vals, val) { #ok(s, #next(#apply(val)), frames) } else {
+  (st1, fa1, dom_id) = family_ensure_id(s.store, s.families, val);
+  s1 = s with { store = st1, families = fa1 };
+  if !dom_id.valid { #brk(s1, #err(#typeMismatch(#at)), frames) } else {
+    (s2, captures) = session_capture_free_vars(s1, body, [key_var]);
+    eager = !family_is_unbounded(s2.families, dom_id.fid)
+      && has_eager_port_push_with_captures(
+        s2.store.vals,
+        s2.arena,
+        body,
+        s2.ports,
+        caps_to_records(captures),
+      );
+    (st3, fa3, fam_id) = family_alloc(
+      s2.store,
+      s2.families,
+      #fam(dom_id.fid, key_var, body, captures, Map()),
+    );
+    fa4 = if s2.pure_stack.len > 0 {
+      family_record_origin_keypath(fa3, fam_id, session_current_keypath(s2))
+    } else { fa3 };
+    s3 = s2 with { store = st3, families = fa4 };
+    if eager {
+      match call_materialize_family_id(s3, h, fam_id) {
+        #brk(s4, b) -> #brk(s4, b, frames),
+        #ok(s4, forced) -> {
+          (va5, fv) = val_family_raw(s4.store.vals, forced);
+          #ok(session_with_va(s4, va5), #next(#apply(fv)), frames)
+        },
+      }
+    } else {
+      (s4, lv) = session_alloc_val(s3, #lazy(fam_id));
+      #ok(s4, #next(#apply(lv)), frames)
+    }
+  }
+};
+
+/// Allocates a `Map` or `Reindex` node and eagerly materializes it when [eager] is `true`.
+local finish_reindex_alloc(
+  s: EvalSession,
+  h: EvalHooks,
+  node: LazyFamilyNode,
+  eager: bool,
+  frames: [Frame],
+) -> EvalBreakFrameRes {
+  (st1, fa1, fam_id) = family_alloc(s.store, s.families, node);
+  fa2 = if s.pure_stack.len > 0 {
+    family_record_origin_keypath(fa1, fam_id, session_current_keypath(s))
+  } else { fa1 };
+  s1 = s with { store = st1, families = fa2 };
+  if eager {
+    match call_materialize_family_id(s1, h, fam_id) {
+      #brk(s2, b) -> #brk(s2, b, frames),
+      #ok(s2, forced) -> {
+        (va3, fv) = val_family_raw(s2.store.vals, forced);
+        #ok(session_with_va(s2, va3), #next(#apply(fv)), frames)
+      },
+    }
+  } else {
+    (s2, lv) = session_alloc_val(s1, #lazy(fam_id));
+    #ok(s2, #next(#apply(lv)), frames)
+  }
+}
+
+/// Evaluates `Frame::ReindexSource` (`apply_reindex_source`).
+local apply_reindex_source(
+  s: EvalSession,
+  h: EvalHooks,
+  val: ValId,
+  key_var: SymId,
+  val_var: OptSym,
+  new_key: TermId,
+  new_val: OptTermId,
+  witness: ReindexWitness,
+  frames: [Frame],
+) -> EvalBreakFrameRes = if val_is_atom(s.store.vals, val) { #ok(s, #next(#apply(val)), frames) } else {
+  (st1, fa1, src_id) = family_ensure_id(s.store, s.families, val);
+  s1 = s with { store = st1, families = fa1 };
+  if !src_id.valid { #brk(s1, #err(#typeMismatch(#at)), frames) } else {
+    is_id_key = match term_get(s1.arena, new_key) { #var(sym) -> sym.raw == key_var.raw, _ -> false };
+    b0 = [key_var];
+    bound = if val_var.valid then b0.push(val_var.sym) else b0;
+    if is_id_key {
+      if !new_val.valid {
+        (s2, lv) = session_alloc_val(s1, #lazy(src_id.fid));
+        #ok(s2, #next(#apply(lv)), frames)
+      } else {
+        (s2, caps) = session_capture_free_vars(s1, new_val.tid, bound);
+        eager = !family_is_unbounded(s2.families, src_id.fid)
+          && has_eager_port_push_with_captures(
+            s2.store.vals,
+            s2.arena,
+            new_val.tid,
+            s2.ports,
+            caps_to_records(caps),
+          );
+        finish_reindex_alloc(
+          s2,
+          h,
+          #map(src_id.fid, key_var, val_var, new_val.tid, caps, Map()),
+          eager,
+          frames,
+        )
+      }
+    } else {
+      (s2, caps1) = session_capture_free_vars(s1, new_key, bound);
+      (s3, caps) = if new_val.valid {
+        (sa, c2) = session_capture_free_vars(s2, new_val.tid, bound);
+        ks2 = c2.keys;
+        merged = loop i {
+          initial .m = caps1;
+          while i < ks2.len;
+          k = ks2[i] else #outOfBounds -> 0;
+          m' = m.set(k, c2.get(k) else #notFound -> ValId(raw: 0));
+        }.m;
+        (sa, merged)
+      } else { (s2, caps1) };
+      crecs = caps_to_records(caps);
+      eager = !family_is_unbounded(s3.families, src_id.fid)
+        && (has_eager_port_push_with_captures(s3.store.vals, s3.arena, new_key, s3.ports, crecs)
+          || new_val.valid
+            && has_eager_port_push_with_captures(s3.store.vals, s3.arena, new_val.tid, s3.ports, crecs));
+      finish_reindex_alloc(
+        s3,
+        h,
+        #reindex(src_id.fid, key_var, val_var, new_key, new_val, witness, caps, opt_fam_map_none()),
+        eager,
+        frames,
+      )
+    }
+  }
+};
+
+/// Evaluates `Frame::DiscardSource` (`apply_discard_source`).
+local apply_discard_source(
+  s: EvalSession,
+  h: EvalHooks,
+  val: ValId,
+  key_var: SymId,
+  val_var: SymId,
+  pred: TermId,
+  mode: DiscardMode,
+  frames: [Frame],
+) -> EvalBreakFrameRes = if val_is_atom(s.store.vals, val) { #ok(s, #next(#apply(val)), frames) } else {
+  (st1, fa1, src_id) = family_ensure_id(s.store, s.families, val);
+  s1 = s with { store = st1, families = fa1 };
+  if !src_id.valid { #brk(s1, #err(#typeMismatch(#at)), frames) } else {
+    (s2, caps) = session_capture_free_vars(s1, pred, [key_var, val_var]);
+    eager = !family_is_unbounded(s2.families, src_id.fid)
+      && has_eager_port_push_with_captures(s2.store.vals, s2.arena, pred, s2.ports, caps_to_records(caps));
+    finish_reindex_alloc(
+      s2,
+      h,
+      #discard(src_id.fid, key_var, val_var, pred, mode, caps, Map()),
+      eager,
+      frames,
+    )
+  }
+};
+
+/// Dispatches `Term::Fold` into primitive or closure fold evaluation (`run_fold_eval`).
+local run_fold_eval(
+  s: EvalSession,
+  h: EvalHooks,
+  fold_tid: OptTermId,
+  source: ValId,
+  op_kind: FoldOpEval,
+  identity: OptVal,
+  depth: int,
+  policy: FoldPolicy,
+  frames: [Frame],
+) -> EvalBreakFrameRes = match op_kind {
+  #prim(prim) -> match call_eval_fold_prim(s, h, fold_tid, source, prim, identity, depth, policy) {
+    #brk(s1, b) -> #brk(s1, b, frames),
+    #ok(s1, res) -> #ok(s1, #next(#apply(res)), frames),
+  },
+  #closure(func, consumes_atoms) -> call_start_fold_closure(
+    s,
+    h,
+    fold_tid,
+    source,
+    func,
+    consumes_atoms,
+    identity,
+    depth,
+    policy,
+    frames,
+  ),
+};
+
+/// Evaluates an optional `Fold` identity term before calling [run_fold_eval] (`apply_fold_with_op`).
+local apply_fold_with_op(
+  s: EvalSession,
+  h: EvalHooks,
+  fold_tid: TermId,
+  source: ValId,
+  op_kind: FoldOpEval,
+  identity: OptTermId,
+  depth: int,
+  policy: FoldPolicy,
+  frames: [Frame],
+) -> EvalBreakFrameRes = if identity.valid {
+  #ok(s, #next(#eval(identity.tid)), frames.push(#foldIdentity(fold_tid, source, op_kind, depth, policy)))
+} else {
+  run_fold_eval(s, h, opt_term_id_some(fold_tid), source, op_kind, opt_val_none(), depth, policy, frames)
+};
+
+/// Evaluates `Frame::FoldSource` (`apply_fold_source`).
+local apply_fold_source(
+  s: EvalSession,
+  h: EvalHooks,
+  fold_tid: TermId,
+  val: ValId,
+  op: FoldOp,
+  identity: OptTermId,
+  depth: int,
+  policy: FoldPolicy,
+  frames: [Frame],
+) -> EvalBreakFrameRes = if val_is_atom(s.store.vals, val) { #ok(s, #next(#apply(val)), frames) } else {
+  match op {
+    #prim(prim) -> apply_fold_with_op(s, h, fold_tid, val, #prim(prim), identity, depth, policy, frames),
+    #func(func, consumes_atoms) -> #ok(
+      s,
+      #next(#eval(func)),
+      frames.push(#foldOpVal(fold_tid, val, consumes_atoms, identity, depth, policy)),
+    ),
+  }
+};
+
+/// Enters `Term::Fam`, `Term::Reindex`, `Term::Discard`, `Term::Fold`, or `Fix`/`Gen`/`Port`
+/// (`step_eval_generator`).
+step_eval_generator(s: EvalSession, tid: TermId, term: Term, frames: [Frame]) -> StepTargetRes = match term {
+  #fam(domain, kv, body) -> #ok(s, #eval(domain), frames.push(#famDomain(kv, body))),
+  #reindex(source, kv, vv, nk, nv, wit) -> {
+    vv_opt = match vv { #none -> opt_sym_none(), sym -> opt_sym_some(sym) };
+    nv_opt = match nv { #none -> opt_term_id_none(), t -> opt_term_id_some(t) };
+    #ok(s, #eval(source), frames.push(#reindexSource(kv, vv_opt, nk, nv_opt, wit)))
+  },
+  #discard(source, kv, vv, pred, mode) -> #ok(
+    s,
+    #eval(source),
+    frames.push(#discardSource(kv, vv, pred, mode)),
+  ),
+  #fold(source, op, opt_id, depth, policy) -> {
+    id_opt = match opt_id { #none -> opt_term_id_none(), t -> opt_term_id_some(t) };
+    #ok(s, #eval(source), frames.push(#foldSource(tid, op, id_opt, depth, policy)))
+  },
+  other -> step_eval_fix_gen_port(s, other, frames),
+};
+
+/// Applies `Fam`, `Reindex`, `Discard`, `Fold`, and `Fix`/`Gen`/`Port` continuation frames
+/// (`step_apply_generator_frame`).
+step_apply_generator_frame(
+  s: EvalSession,
+  h: EvalHooks,
+  frame: Frame,
+  val: ValId,
+  frames: [Frame],
+) -> FrameStepRes = match frame {
+  #famDomain(kv, body) -> break_to_frame_result(apply_fam_domain(s, h, val, kv, body, frames)),
+  #reindexSource(kv, vv, nk, nv, wit) -> break_to_frame_result(
+    apply_reindex_source(s, h, val, kv, vv, nk, nv, wit, frames),
+  ),
+  #discardSource(kv, vv, pred, mode) -> break_to_frame_result(
+    apply_discard_source(s, h, val, kv, vv, pred, mode, frames),
+  ),
+  #foldSource(ftid, op, id_opt, depth, policy) -> break_to_frame_result(
+    apply_fold_source(s, h, ftid, val, op, id_opt, depth, policy, frames),
+  ),
+  #foldOpVal(ftid, src, ca, id_opt, depth, policy) -> break_to_frame_result(
+    apply_fold_with_op(s, h, ftid, src, #closure(val, ca), id_opt, depth, policy, frames),
+  ),
+  #foldIdentity(ftid, src, op_k, depth, policy) -> break_to_frame_result(
+    run_fold_eval(s, h, opt_term_id_some(ftid), src, op_k, opt_val_some(val), depth, policy, frames),
+  ),
+  other -> step_apply_fix_gen_frame(s, h, other, val, frames),
+};

@@ -1,0 +1,284 @@
+//! Iterative indirect-slot-local alpha-invariant BLAKE3 ZIR hasher (`design/05-08 §2.2`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/zir_hash.rs 1-to-1 over live `zir.ir.ZirModule`.
+
+import driver.live_patch.types.{LivePatchError};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import span.types.{u32_max};
+
+import zir.arr.{get_int, get_str};
+
+import zir.hash_facts.{hash_prim_op, hash_region_kind};
+
+import zir.hash_facts_core.{hash_const, hash_type};
+
+import zir.ir.{
+  Region,
+  ZirModule,
+  zir_const_val,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{RegionId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, PortOp};
+
+/// Returns the wire discriminant byte for a ZIR `PortOp`.
+local port_op_tag(op: PortOp) -> int = match op { #read -> 0, #push -> 1, #sync -> 2 };
+
+/// Hashes a region-pool span length and pushes child regions in reverse onto [work].
+local push_region_pool(h: Hasher, zir_mod: ZirModule, sp: IdSpan, work: [RegionId]) -> (Hasher, [RegionId]) {
+  children: [RegionId] = match zir_region_pool_slice(zir_mod, sp) { #none -> [], #some(rs) -> rs };
+  h1 = h.write_u64(children.len);
+  next_work = loop i {
+    initial .w = work;
+    while i < children.len;
+    w' = w.push(get_int(children, children.len - 1 - i, 0));
+  }.w;
+  (h1, next_work)
+}
+
+/// Hashes a single ZIR [NodeKind] under indirect-slot-local alpha-invariant rules.
+local hash_local_node_kind(
+  h: Hasher,
+  zir_mod: ZirModule,
+  interner: StringInterner,
+  kind: NodeKind,
+  func_names: [Utf8String],
+  func_sig_hashes: [Digest],
+  work: [RegionId],
+) -> #ok((Hasher, [RegionId])) | #err(LivePatchError) = match kind {
+  #constVal(cid) -> match zir_const_val(zir_mod, cid) {
+    #none -> #err(#lpInvalidZir("const", "missing constant in local alpha hash")),
+    #some(c) -> #ok((h.write_variant(0, hh -> hash_const(hh, c, interner)), work)),
+  },
+  #prim(op) -> #ok((h.write_variant(1, hh -> hash_prim_op(hh, op, interner)), work)),
+  #apply(target) -> match target {
+    #direct(fid) -> {
+      cname = get_str(func_names, fid, "<unknown>");
+      csig = if fid >= 0 && fid < func_sig_hashes.len {
+        func_sig_hashes[fid] else #outOfBounds -> digest_zero()
+      } else { digest_zero() };
+      #ok((h.write_variant(2, hh -> hh.write_str(cname).write_digest(csig)), work))
+    },
+    #indirect -> #ok((h.write_tag(3), work)),
+  },
+  #loadParam(index) -> #ok((h.write_variant(4, hh -> hh.write_u32(index)), work)),
+  #returnNode -> #ok((h.write_tag(5), work)),
+  #lambda(body, param_count, result_count) -> {
+    h1 = h.write_variant(6, hh -> hh.write_u32(param_count).write_u32(result_count));
+    #ok((h1, work.push(body)))
+  },
+  #theta(body) -> #ok((h.write_tag(7), work.push(body))),
+  #gamma(branches) -> #ok(push_region_pool(h.write_tag(8), zir_mod, branches, work)),
+  #parBool(op, full_scan, branches) -> {
+    op_tag = match op { #and -> 0, #or -> 1 };
+    h1 = h.write_variant(9, hh -> hh.write_u8(op_tag).write_bool(full_scan));
+    #ok(push_region_pool(h1, zir_mod, branches, work))
+  },
+  #parFork(join_mode, fork_mode, spec_mask, branches) -> {
+    jm = match join_mode { #all -> 0, #cancelOnFalse -> 1, #cancelOnTrue -> 2, #speculativeSelect -> 3 };
+    fm = match fork_mode { #always -> 0, #guarded -> 1, #inline -> 2 };
+    h1 = h.write_variant(10, hh -> hh.write_u8(jm).write_u8(fm).write_u32(spec_mask));
+    #ok(push_region_pool(h1, zir_mod, branches, work))
+  },
+  #dagSchedule(fork_mode, chunks, schedule_idx) -> {
+    fm = match fork_mode { #always -> 0, #guarded -> 1, #inline -> 2 };
+    h1 = h.write_variant(11, hh -> hh.write_u8(fm).write_u32(schedule_idx));
+    #ok(push_region_pool(h1, zir_mod, chunks, work))
+  },
+  #elseHandle(body, arms, default_arm) -> {
+    arms_slice: [ElseArm] = match zir_else_arms(zir_mod, arms) { #none -> [], #some(as_) -> as_ };
+    st = loop i {
+      initial .cur_h = h.write_tag(12).write_u64(arms_slice.len);
+      initial .cur_w = work.push(body);
+      while i < arms_slice.len;
+      (nh, nw) = match arms_slice[i] {
+        #outOfBounds -> (cur_h, cur_w),
+        arm -> (cur_h.write_str(interner_resolve_or_empty(interner, arm.atom)), cur_w.push(arm.handler)),
+      };
+      cur_h' = nh;
+      cur_w' = nw;
+    };
+    match default_arm {
+      #none -> #ok((st.cur_h, st.cur_w)),
+      #some(d) -> #ok((st.cur_h.write_bool(true), st.cur_w.push(d))),
+    }
+  },
+  #portCall(port, op) -> {
+    h1 = h.write_variant(
+      13,
+      hh -> hh.write_str(interner_resolve_or_empty(interner, port)).write_u8(port_op_tag(op)),
+    );
+    #ok((h1, work))
+  },
+};
+
+/// Hashes input and output value ranks and output types for node [nid].
+local hash_node_io(
+  h: Hasher,
+  zir_mod: ZirModule,
+  interner: StringInterner,
+  nid: int,
+  ranks: Map(int, int),
+  next_rank: int,
+) -> (Hasher, Map(int, int), int) {
+  ins: [int] = match zir_node_inputs(zir_mod, nid) { #none -> [], #some(vs) -> vs };
+  h1 = loop i {
+    initial .cur = h.write_u64(ins.len);
+    while i < ins.len;
+    iv = get_int(ins, i, -1);
+    cur' = cur.write_u32(ranks.get(iv) else #notFound -> u32_max());
+  }.cur;
+  outs: [int] = match zir_node_outputs(zir_mod, nid) { #none -> [], #some(vs) -> vs };
+  st = loop i {
+    initial .cur_h = h1.write_u64(outs.len);
+    initial .cur_r = ranks;
+    initial .nr = next_rank;
+    while i < outs.len;
+    ov = get_int(outs, i, -1);
+    h_rk = cur_h.write_u32(nr);
+    h_ty = if ov >= 0 && ov < zir_mod.edge_facts.len {
+      match zir_mod.edge_facts[ov] { #outOfBounds -> h_rk, fact -> hash_type(h_rk, fact.ty, interner) }
+    } else { h_rk };
+    cur_h' = h_ty;
+    cur_r' = cur_r.set(ov, nr);
+    nr' = nr + 1;
+  };
+  (st.cur_h, st.cur_r, st.nr)
+}
+
+/// Hashes all parameters, nodes, and results of one [Region], pushing nested child regions onto [work].
+local hash_one_region(
+  h: Hasher,
+  zir_mod: ZirModule,
+  interner: StringInterner,
+  reg: Region,
+  func_names: [Utf8String],
+  func_sig_hashes: [Digest],
+  ranks: Map(int, int),
+  next_rank: int,
+  work: [RegionId],
+) -> #ok((Hasher, Map(int, int), int, [RegionId])) | #err(LivePatchError) {
+  pst = loop pi {
+    initial .ph = hash_region_kind(h, reg.kind).write_u64(reg.params.len);
+    initial .pr = ranks;
+    initial .pnr = next_rank;
+    while pi < reg.params.len;
+    pv = get_int(reg.params, pi, -1);
+    ph1 = ph.write_u32(pnr);
+    ph2 = if pv >= 0 && pv < zir_mod.edge_facts.len {
+      match zir_mod.edge_facts[pv] { #outOfBounds -> ph1, fact -> hash_type(ph1, fact.ty, interner) }
+    } else { ph1 };
+    ph' = ph2;
+    pr' = pr.set(pv, pnr);
+    pnr' = pnr + 1;
+  };
+  nst = loop ni {
+    initial .nh = pst.ph.write_u64(reg.nodes.len);
+    initial .nr = pst.pr;
+    initial .nnr = pst.pnr;
+    initial .nw = work;
+    initial .nerr: LivePatchError | #none = #none;
+    while ni < reg.nodes.len && match nerr { #none -> true, _ -> false };
+    nid = get_int(reg.nodes, ni, -1);
+    (h_n, r_n, nr_n, w_n, e_n) = match zir_mod.nodes[nid] {
+      #outOfBounds -> (nh, nr, nnr, nw, #lpInvalidZir("node", "missing node in local alpha hash")),
+      node -> match hash_local_node_kind(nh, zir_mod, interner, node.kind, func_names, func_sig_hashes, nw) {
+        #err(e) -> (nh, nr, nnr, nw, e),
+        #ok(pair) -> {
+          (hk, w1) = pair;
+          (hio, r1, nr1) = hash_node_io(hk, zir_mod, interner, nid, nr, nnr);
+          (hio, r1, nr1, w1, nerr)
+        },
+      },
+    };
+    nh' = h_n;
+    nr' = r_n;
+    nnr' = nr_n;
+    nw' = w_n;
+    nerr' = e_n;
+  };
+  match nst.nerr {
+    #none -> {
+      h_res = loop ri {
+        initial .rh = nst.nh.write_u64(reg.results.len);
+        while ri < reg.results.len;
+        rv = get_int(reg.results, ri, -1);
+        rh' = rh.write_u32(nst.nr.get(rv) else #notFound -> u32_max());
+      }.rh;
+      #ok((h_res, nst.nr, nst.nnr, nst.nw))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Computes an iterative, alpha-invariant, indirect-slot-local BLAKE3 digest for one ZIR function body.
+///
+/// ## Params
+/// - [zir_mod]: Enclosing [ZirModule].
+/// - [interner]: Symbol interner.
+/// - [body]: Function entry [RegionId].
+/// - [func_names]: Resolved function names indexed by `FuncId`.
+/// - [func_sig_hashes]: Precomputed function signature hashes indexed by `FuncId`.
+///
+/// ## Returns
+/// `#ok(Digest)` or `#err(LivePatchError)`.
+compute_local_func_alpha_hash(
+  zir_mod: ZirModule,
+  interner: StringInterner,
+  body: RegionId,
+  func_names: [Utf8String],
+  func_sig_hashes: [Digest],
+) -> #ok(Digest) | #err(LivePatchError) {
+  st = loop {
+    initial .h = hasher_with_domain("zed.live_patch.local_alpha.v1");
+    initial ranks: Map(int, int) = Map();
+    initial next_rank = 0;
+    initial work: [RegionId] = [body];
+    initial .err: LivePatchError | #none = #none;
+    while work.len > 0 && match err { #none -> true, _ -> false };
+    (rest, rid) = work.pop() else #empty -> ([], -1);
+    (nh, nr, nnr, nw, ne) = match zir_mod.regions[rid] {
+      #outOfBounds -> (
+        h,
+        ranks,
+        next_rank,
+        rest,
+        #lpInvalidZir("region", "missing region in local alpha hash"),
+      ),
+      reg -> match hash_one_region(
+        h,
+        zir_mod,
+        interner,
+        reg,
+        func_names,
+        func_sig_hashes,
+        ranks,
+        next_rank,
+        rest,
+      ) {
+        #err(e) -> (h, ranks, next_rank, rest, e),
+        #ok(q) -> {
+          (h2, r2, nr2, w2) = q;
+          (h2, r2, nr2, w2, err)
+        },
+      },
+    };
+    h' = nh;
+    ranks' = nr;
+    next_rank' = nnr;
+    work' = nw;
+    err' = ne;
+  };
+  match st.err { #none -> #ok(st.h.finish), e -> #err(e) }
+}

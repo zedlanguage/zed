@@ -1,0 +1,37 @@
+//! Focused `< 1 MB` 4-way (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`) probe for
+//! `family_ops` (`zed/selfhost/kernel/tests/probe_eval_aot_fam.zed`).
+
+import kernel.family_ops.{disjoint_union_maps, is_contiguous_int_interval};
+
+import kernel.value_types.{FamilyEntry, ValId, val_arena_new, val_get, val_i64};
+
+import num.int.convert.{int_to_i64};
+
+/// Probes `family_ops` (`is_contiguous_int_interval`, `disjoint_union_maps`) including collision rejection
+/// under 4-way `< 1 MB` AOT parity (`probe_fw_family_ops`).
+probe_fw_family_ops(n: int) -> [int] {
+  (va0, k0) = val_i64(val_arena_new(), 0);
+  (va1, k1) = val_i64(va0, 1);
+  (va2, k2) = val_i64(va1, 2);
+  (va3, v10) = val_i64(va2, n * 10);
+  (va4, v20) = val_i64(va3, n * 20);
+  (va5, v30) = val_i64(va4, n * 30);
+  lhs = [FamilyEntry(key: k0, val: v10), FamilyEntry(key: k1, val: v20)];
+  rhs = [FamilyEntry(key: k2, val: v30)];
+  contig = if is_contiguous_int_interval(va5, lhs) then 1 else 0;
+  (va6, merged_len, sum_vals) = match disjoint_union_maps(va5, lhs, rhs) {
+    #err(_) -> (va5, -1, -1),
+    #ok(va_m, es) -> {
+      df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+      s = loop i {
+        initial .acc = 0;
+        while i < es.len;
+        v = (es[i] else #outOfBounds -> df).val;
+        acc' = acc + match val_get(va_m, v) { #int(x) -> int_to_i64(x) else #none -> 0, _ -> 0 };
+      }.acc;
+      (va_m, es.len, s)
+    },
+  };
+  coll = match disjoint_union_maps(va6, lhs, lhs) { #err(#keyCollision(_)) -> 1, _ -> 0 };
+  [contig, merged_len, sum_vals, coll]
+}

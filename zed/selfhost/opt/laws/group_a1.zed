@@ -1,0 +1,328 @@
+//! Group A1 algebraic laws (Laws 1–3): `IdentityReindex`, `ReindexFusion`, `FamReindexFusion`.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_a1.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed, enforcing remap
+//! collision freedom, proven-`Map` representation preservation on Law 1 (`reindex_identity_preserves_repr`),
+//! bijective/injective certificate composition, IEEE-754 float guards, and `--debug` span preservation.
+
+import intern.interner.{StringInterner};
+
+import opt.laws.clone.{node_span};
+
+import opt.laws.group_a1_fam.{apply_fam_reindex_fusion_impl};
+
+import opt.laws.group_a3.{emit_composed_unary_lambda};
+
+import opt.laws.guards.{
+  debug_filter_allows,
+  is_pure_total_lambda_val,
+  is_pure_total_region,
+  reindex_identity_preserves_repr,
+};
+
+import opt.laws.index.{
+  ModuleIndex,
+  RegionNodePair,
+  collect_prim_nodes_raw,
+  idx_is_single_use,
+  idx_producer,
+  idx_remap_of,
+};
+
+import opt.laws.index_batch.{
+  RewriteBatch,
+  batch_add_matched,
+  batch_can_visit,
+  batch_is_dead,
+  batch_mark_dead,
+  batch_record_fire,
+  batch_resolve,
+  batch_substitute,
+};
+
+import opt.laws.index_emit.{batch_emit_prim};
+
+import opt.laws.linear.{compose_certs};
+
+import opt.laws.op_mask.{default_remap_info, edge_fact_of, node_inputs_arr, node_outputs_arr};
+
+import opt.laws.types.{LawConfig};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.remap.{NodeRemapInfo};
+
+/// Collects all `(region, node)` pairs whose node kind is `#prim(op)`.
+///
+/// Mirrors `group_a1.rs::collect_prim_nodes`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [op]: Target `PrimOp`.
+///
+/// ## Returns
+/// Ordered `RegionNodePair` list across all regions.
+collect_prim_nodes(m: ZirModule, op: PrimOp) -> [RegionNodePair] = collect_prim_nodes_raw(m, op);
+
+/// Returns `true` iff [val] is a pure-total 1-arg identity lambda `λx. x`.
+///
+/// Mirrors `group_a1.rs::is_identity_lambda`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [val]: Candidate closure `ValueId`.
+///
+/// ## Returns
+/// `true` iff [val] is a pure 1-param, 1-result identity lambda.
+is_identity_lambda(m: ZirModule, idx: ModuleIndex, val: int) -> bool {
+  prod = idx_producer(idx, val);
+  if prod < 0 || prod >= m.nodes.len { false } else {
+    nd = m.nodes[prod] else #outOfBounds -> default_node();
+    match nd.kind {
+      #lambda(body, pc, rc) -> if pc != 1 || rc != 1 || body < 0 || body >= m.regions.len { false } else {
+        reg: Region = m.regions[body] else #outOfBounds -> default_region();
+        reg.params.len > 0
+          && reg.results.len == 1
+          && get_int(reg.results, 0, -1) == get_int(reg.params, 0, -2)
+          && is_pure_total_region(idx, body)
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Returns `true` iff [info] is a collision-free plain key-only `#reindex` (`has_val_fn == false`).
+local is_plain_reindex(info: NodeRemapInfo) -> bool = !info.may_collide
+  && match info.op { #reindex(meta) -> !meta.has_val_fn, _ -> false };
+
+/// Law 1 (`IdentityReindex`): `reindex(f, id) ≡ f`.
+///
+/// Mirrors `group_a1.rs::apply_identity_reindex`, requiring `is_identity_lambda` and
+/// `reindex_identity_preserves_repr`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_identity_reindex(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) {
+  cands = collect_prim_nodes(m, #reindex);
+  b_final = loop i {
+    initial .cur_b = batch;
+    while i < cands.len;
+    nid = (cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1)).node;
+    (b1, can_v) = batch_can_visit(cur_b, nid);
+    if !can_v {
+      cur_b' = b1;
+    } else {
+      ins = node_inputs_arr(m, nid);
+      outs = node_outputs_arr(m, nid);
+      ok = match idx_remap_of(idx, m, nid) {
+        #some(info) -> is_plain_reindex(info)
+          && ins.len == 2
+          && outs.len == 1
+          && is_identity_lambda(m, idx, get_int(ins, 1, -1))
+          && reindex_identity_preserves_repr(m, idx, get_int(ins, 0, -1), get_int(outs, 0, -1)),
+        #none -> false,
+      };
+      if ok && debug_filter_allows(#identityReindex, [node_span(m, nid)], config) {
+        repl = batch_resolve(b1, get_int(ins, 0, -1));
+        b2 = batch_mark_dead(batch_substitute(b1, get_int(outs, 0, -1), repl), nid);
+        cur_b' = batch_record_fire(b2, nid, #identityReindex, #substitute(nid, repl), #none);
+      } else {
+        cur_b' = b1;
+      };
+    };
+  }.cur_b;
+  (m, b_final)
+}
+
+/// Matched `reindex(reindex(f, r1), r2)` chain for Law 2 (`ReindexFusion`).
+///
+/// ## Fields
+/// - [matched]: `true` when pattern and purity guards match.
+/// - [n1]: Inner `#reindex` `NodeId`.
+/// - [inner_val]: Output `ValueId` of [n1].
+/// - [f_val]: Original source collection `ValueId`.
+/// - [r1]: Inner key-map lambda `ValueId`.
+/// - [r2]: Outer key-map lambda `ValueId`.
+/// - [info1]: Remap metadata of [n1].
+/// - [info2]: Remap metadata of outer `n2`.
+/// - [out_fact]: Output `EdgeFact` of outer `n2`.
+/// - [out_v]: Output `ValueId` of outer `n2`.
+struct ReindexChain {
+  matched: bool,
+  n1: int,
+  inner_val: int,
+  f_val: int,
+  r1: int,
+  r2: int,
+  info1: NodeRemapInfo,
+  info2: NodeRemapInfo,
+  out_fact: EdgeFact,
+  out_v: int,
+}
+
+/// Returns an unmatched [ReindexChain].
+local reindex_chain_none() -> ReindexChain = ReindexChain(
+  matched: false,
+  n1: -1,
+  inner_val: -1,
+  f_val: -1,
+  r1: -1,
+  r2: -1,
+  info1: default_remap_info(),
+  info2: default_remap_info(),
+  out_fact: edge_fact_unknown(),
+  out_v: -1,
+);
+
+/// Matches a same-region plain `#reindex` chain rooted at outer node [n2].
+local match_reindex_chain(
+  m: ZirModule,
+  idx: ModuleIndex,
+  rid: int,
+  n2: int,
+  batch: RewriteBatch,
+) -> ReindexChain {
+  in2 = node_inputs_arr(m, n2);
+  out2 = node_outputs_arr(m, n2);
+  match idx_remap_of(idx, m, n2) {
+    #none -> reindex_chain_none(),
+    #some(info2) -> if !is_plain_reindex(info2) || in2.len != 2 || out2.len != 1 {
+      reindex_chain_none()
+    } else {
+      inner_v = get_int(in2, 0, -1);
+      n1 = idx_producer(idx, inner_v);
+      match idx_remap_of(idx, m, n1) {
+        #none -> reindex_chain_none(),
+        #some(info1) -> if n1 < 0 || n1 >= m.nodes.len || batch_is_dead(batch, n1) {
+          reindex_chain_none()
+        } else {
+          nd1 = m.nodes[n1] else #outOfBounds -> default_node();
+          in1 = node_inputs_arr(m, n1);
+          r1 = get_int(in1, 1, -1);
+          r2 = get_int(in2, 1, -1);
+          is_r1 = match nd1.kind { #prim(#reindex) -> true, _ -> false };
+          ok = nd1.region == rid
+            && is_r1
+            && is_plain_reindex(info1)
+            && in1.len == 2
+            && is_pure_total_lambda_val(m, idx, r1)
+            && is_pure_total_lambda_val(m, idx, r2);
+          if ok {
+            out_v = get_int(out2, 0, -1);
+            ReindexChain(
+              matched: true,
+              n1:,
+              inner_val: inner_v,
+              f_val: get_int(in1, 0, -1),
+              r1:,
+              r2:,
+              info1:,
+              info2:,
+              out_fact: edge_fact_of(m, out_v),
+              out_v:,
+            )
+          } else { reindex_chain_none() }
+        },
+      }
+    },
+  }
+}
+
+/// Law 2 (`ReindexFusion`): `reindex(reindex(f, r1), r2) ≡ reindex(f, r2 ∘ r1)`.
+///
+/// Mirrors `group_a1.rs::apply_reindex_fusion`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [it]: `StringInterner` for `compose_certs` BLAKE3 hashing.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_reindex_fusion(
+  m: ZirModule,
+  idx: ModuleIndex,
+  it: StringInterner,
+  config: LawConfig,
+  batch: RewriteBatch,
+) -> (ZirModule, RewriteBatch) {
+  cands = collect_prim_nodes(m, #reindex);
+  res = loop i {
+    initial .cur_m = m;
+    initial .cur_b = batch;
+    while i < cands.len;
+    p = cands[i] else #outOfBounds -> RegionNodePair(region: -1, node: -1);
+    (b1, can_v) = batch_can_visit(cur_b, p.node);
+    if !can_v {
+      cur_b' = b1;
+    } else {
+      mt = match_reindex_chain(cur_m, idx, p.region, p.node, b1);
+      sp2 = node_span(cur_m, p.node);
+      if mt.matched && debug_filter_allows(#reindexFusion, [node_span(cur_m, mt.n1), sp2], config) {
+        match compose_certs(mt.info1.cert, mt.info2.cert, it) {
+          #none -> {
+            cur_b' = b1;
+          },
+          #some(cert) -> {
+            (m1, b2, r_comp) = emit_composed_unary_lambda(cur_m, b1, p.region, p.node, mt.r1, mt.r2, sp2);
+            (m2, b3, fused_nid, fused_out) = batch_emit_prim(
+              m1,
+              b2,
+              p.region,
+              p.node,
+              #reindex,
+              [batch_resolve(b2, mt.f_val), r_comp],
+              mt.out_fact,
+              sp2,
+            );
+            rm_fused = mt.info2 with { node = fused_nid, cert = #some(cert), may_collide = false };
+            m3 = m2 with { remaps = m2.remaps.push(rm_fused) };
+            b4 = batch_add_matched(batch_mark_dead(batch_substitute(b3, mt.out_v, fused_out), p.node), mt.n1);
+            b5 = if idx_is_single_use(idx, mt.inner_val) then batch_mark_dead(b4, mt.n1) else b4;
+            cur_m' = m3;
+            cur_b' = batch_record_fire(b5, p.node, #reindexFusion, #fuse(p.node, mt.n1), #none);
+          },
+        };
+      } else {
+        cur_b' = b1;
+      };
+    };
+  };
+  (res.cur_m, res.cur_b)
+}
+
+/// Law 3 (`FamReindexFusion`): `reindex(fam(D, g), r) ≡ fam(r(D), g ∘ r⁻¹)`.
+///
+/// Mirrors `group_a1.rs::apply_fam_reindex_fusion`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [config]: Active `LawConfig`.
+/// - [batch]: Active `RewriteBatch`.
+///
+/// ## Returns
+/// Updated `(ZirModule, RewriteBatch)`.
+apply_fam_reindex_fusion(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
+  ZirModule,
+  RewriteBatch,
+) = apply_fam_reindex_fusion_impl(m, idx, config, batch);

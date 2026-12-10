@@ -1,0 +1,324 @@
+//! Fail-closed `BilinearCert` exact-ring lowering and `@approx` + `FPTaylor`-checked floating-point
+//! Strassen–Winograd verifier (`R7-02b/approx-math`).
+//!
+//! Mirrors: crates/zed-opt/src/bilinear_lower/lower.rs (5 public entrypoints:
+//! `build_strassen_winograd_entry_dag`, `verify_float_strassen_fptaylor`,
+//! `verify_float_strassen_fptaylor_for_size`, `verify_custom_bilinear_cert`, `verify_and_lower_bilinear`) on
+//! top of `opt.bilinear_lower.lower_helpers`.
+//!
+//! ## Invariants
+//! - Strict IEEE 754 `f64`/`f32` never silently lower to Strassen or fast bilinear schemes.
+//! - Problem sizes outside `2..=2^48` fail closed with `#invalidProblemSize`.
+//! - `@cryptosafe` and sub-unit-roundoff budgets fail closed even below crossover.
+//! - Every `bundle_digest` and `decision_digest` matches Rust byte-for-byte.
+
+import hash.digest.{digest_zero};
+
+import opt.bilinear_lower.lower_helpers.{
+  CustomCertRes,
+  FloatBundleRes,
+  assemble_float_bundle,
+  build_strassen_dag_impl,
+  certify_strassen_entry,
+  digest_lower_decision,
+  digest_schoolbook_decision,
+  validate_approx_budget_ge_unit,
+  validate_carrier_precheck,
+};
+
+import opt.bilinear_lower.templates.{checked_in_template_cert, verify_bilinear_cert_full};
+
+import opt.bilinear_lower.templates_data.{strassen_winograd_2x2_cert};
+
+import opt.bilinear_lower.types.{
+  AlgebraicCarrier,
+  BilinearCertReport,
+  BilinearLowerError,
+  BilinearLoweringDecision,
+  BilinearLoweringPolicy,
+  BilinearSchemeKind,
+  FloatStrassenCertBundle,
+  FloatStrassenSpec,
+  KeepSchoolbookData,
+  LowerToSchemeData,
+  OptFloatStrassenBundle,
+  bilinear_policy_validate,
+  bilinear_scheme_kind_expected_rank,
+  carrier_supports_exact_scale,
+  max_zed_collection_len,
+};
+
+import verify.bilinear.types.{BilinearCert};
+
+import verify.fptaylor.{FpFormat, FpTaylorDag, RatInterval};
+
+/// Constructs the exact topologically ordered `FpTaylorDag` for output entry [entry_idx] (`0..4`:
+/// `c00, c01, c10, c11`) of 2x2 Strassen–Winograd matrix multiplication in [format] over bounded intervals
+/// [a_dom] and [b_dom].
+///
+/// Mirrors `build_strassen_winograd_entry_dag`.
+///
+/// ## Params
+/// - [entry_idx]: Output entry index (`0`, `1`, `2`, or `3`).
+/// - [format]: IEEE rounding format (`#fmtF32` or `#fmtF64`).
+/// - [a_dom]: Bounded rational domain enclosure for matrix `A`.
+/// - [b_dom]: Bounded rational domain enclosure for matrix `B`.
+///
+/// ## Returns
+/// Topologically ordered `FpTaylorDag`.
+build_strassen_winograd_entry_dag(
+  entry_idx: int,
+  format: FpFormat,
+  a_dom: RatInterval,
+  b_dom: RatInterval,
+) -> FpTaylorDag = build_strassen_dag_impl(entry_idx, format, a_dom, b_dom);
+
+/// Internal tagged-result worker for [verify_float_strassen_fptaylor_for_size].
+///
+/// ## Params
+/// - [spec]: `@approx` float Strassen specification.
+/// - [problem_size]: Matrix dimension $n \in 2..=2^{48}$.
+/// - [policy]: Active `BilinearLoweringPolicy`.
+///
+/// ## Returns
+/// `FloatBundleRes` carrying `FloatStrassenCertBundle` or `BilinearLowerError`.
+local verify_float_strassen_res(
+  spec: FloatStrassenSpec,
+  problem_size: int,
+  policy: BilinearLoweringPolicy,
+) -> FloatBundleRes = match bilinear_policy_validate(policy) {
+  #ok -> if problem_size < 2 || problem_size > max_zed_collection_len() {
+    #errBundle(#invalidProblemSize(problem_size))
+  } else if policy.is_cryptosafe { #errBundle(#cryptosafeApproxForbidden) } else {
+    match validate_approx_budget_ge_unit(spec.format, spec.budget) {
+      #ok -> match verify_bilinear_cert_full(strassen_winograd_2x2_cert()) {
+        #certVerification(err) -> #errBundle(#certVerification(err)),
+        brep -> match certify_strassen_entry(0, spec) {
+          #okEntry(e0) -> match certify_strassen_entry(1, spec) {
+            #okEntry(e1) -> match certify_strassen_entry(2, spec) {
+              #okEntry(e2) -> match certify_strassen_entry(3, spec) {
+                #okEntry(e3) -> assemble_float_bundle(
+                  spec,
+                  problem_size,
+                  policy,
+                  brep.cert_digest,
+                  e0,
+                  e1,
+                  e2,
+                  e3,
+                ),
+                #errEntry(e) -> #errBundle(e),
+              },
+              #errEntry(e) -> #errBundle(e),
+            },
+            #errEntry(e) -> #errBundle(e),
+          },
+          #errEntry(e) -> #errBundle(e),
+        },
+      },
+      e -> #errBundle(e),
+    }
+  },
+  e -> #errBundle(e),
+};
+
+/// Independently verifies `@approx` float Strassen–Winograd for an arbitrary `problem_size x problem_size`
+/// matrix multiplication (`2 <= problem_size <= 2^48`) by replaying the `BilinearCert` + 4 `2x2` `FPTaylor`
+/// DAG proofs and certifying the exact rational multi-level recursive Winograd error bound against
+/// `spec.budget`.
+///
+/// Mirrors `verify_float_strassen_fptaylor_for_size` 1-to-1.
+///
+/// ## Params
+/// - [spec]: `@approx` float Strassen specification.
+/// - [problem_size]: Matrix dimension $n \in 2..=2^{48}$.
+/// - [policy]: Active `BilinearLoweringPolicy`.
+///
+/// ## Returns
+/// Verified `FloatStrassenCertBundle` or `BilinearLowerError`.
+verify_float_strassen_fptaylor_for_size(
+  spec: FloatStrassenSpec,
+  problem_size: int,
+  policy: BilinearLoweringPolicy,
+) -> FloatStrassenCertBundle | BilinearLowerError = match verify_float_strassen_res(
+  spec,
+  problem_size,
+  policy,
+) {
+  #okBundle(b) -> b,
+  #errBundle(e) -> e,
+};
+
+/// Independently verifies `@approx` float Strassen–Winograd for a single `2x2` scalar tile
+/// (`problem_size = 2`) by replaying both the exact `BilinearCert` and 4 `FPTaylor` DAG proofs.
+///
+/// Mirrors `verify_float_strassen_fptaylor`.
+///
+/// ## Params
+/// - [spec]: `@approx` float Strassen specification.
+/// - [policy]: Active `BilinearLoweringPolicy`.
+///
+/// ## Returns
+/// Verified `FloatStrassenCertBundle` or `BilinearLowerError`.
+verify_float_strassen_fptaylor(
+  spec: FloatStrassenSpec,
+  policy: BilinearLoweringPolicy,
+) -> FloatStrassenCertBundle | BilinearLowerError = verify_float_strassen_fptaylor_for_size(spec, 2, policy);
+
+/// Internal tagged-result worker for [verify_custom_bilinear_cert].
+///
+/// ## Params
+/// - [cert]: Caller-supplied `BilinearCert`.
+/// - [scheme]: Associated `BilinearSchemeKind` for diagnostics.
+/// - [carrier]: Target `AlgebraicCarrier` (must be an exact ring carrier).
+/// - [policy]: Active `BilinearLoweringPolicy`.
+///
+/// ## Returns
+/// `CustomCertRes` carrying `BilinearCertReport` or `BilinearLowerError`.
+local verify_custom_cert_res(
+  cert: BilinearCert,
+  scheme: BilinearSchemeKind,
+  carrier: AlgebraicCarrier,
+  policy: BilinearLoweringPolicy,
+) -> CustomCertRes = match bilinear_policy_validate(policy) {
+  #ok -> match verify_bilinear_cert_full(cert) {
+    #certVerification(err) -> #errCustomRep(#certVerification(err)),
+    rep -> match carrier {
+      #strictIeeeF64 -> #errCustomRep(#strictFloatForbidden(scheme)),
+      #strictIeeeF32 -> #errCustomRep(#strictFloatForbidden(scheme)),
+      #approxFloat(_) -> #errCustomRep(#approxFloatUnsupportedScheme(scheme)),
+      _ -> {
+        req_scale = match rep.ring_scope { #allCommutativeRings -> 1, #requiresInvertibleScale(d) -> d };
+        if !carrier_supports_exact_scale(carrier, req_scale) {
+          #errCustomRep(#ringIncompatibility(scheme, req_scale))
+        } else { #okCustomRep(rep) }
+      },
+    },
+  },
+  e -> #errCustomRep(e),
+};
+
+/// Verifies an arbitrary caller-supplied `BilinearCert` through `verify_bilinear_cert` and checks exact
+/// carrier ring compatibility.
+///
+/// Mirrors `verify_custom_bilinear_cert` 1-to-1.
+///
+/// ## Params
+/// - [cert]: Caller-supplied `BilinearCert`.
+/// - [scheme]: Associated `BilinearSchemeKind` for diagnostics.
+/// - [carrier]: Target `AlgebraicCarrier` (must be an exact ring carrier).
+/// - [policy]: Active `BilinearLoweringPolicy`.
+///
+/// ## Returns
+/// Verified `BilinearCertReport` or `BilinearLowerError`.
+verify_custom_bilinear_cert(
+  cert: BilinearCert,
+  scheme: BilinearSchemeKind,
+  carrier: AlgebraicCarrier,
+  policy: BilinearLoweringPolicy,
+) -> BilinearCertReport | BilinearLowerError = match verify_custom_cert_res(cert, scheme, carrier, policy) {
+  #okCustomRep(r) -> r,
+  #errCustomRep(e) -> e,
+};
+
+/// Completes certified `#lowerToScheme` dispatch for either `@approx` float Strassen or exact-ring
+/// `BilinearCert` carriers after policy, size, carrier pre-checks, and crossover dispatch.
+///
+/// ## Params
+/// - [scheme]: Checked-in `BilinearSchemeKind`.
+/// - [carrier]: Target `AlgebraicCarrier`.
+/// - [problem_size]: Problem dimension $n \in 2..=2^{48}$.
+/// - [policy]: Active `BilinearLoweringPolicy`.
+///
+/// ## Returns
+/// Certified `#lowerToScheme` `BilinearLoweringDecision` or `BilinearLowerError`.
+local lower_after_crossover(
+  scheme: BilinearSchemeKind,
+  carrier: AlgebraicCarrier,
+  problem_size: int,
+  policy: BilinearLoweringPolicy,
+) -> BilinearLoweringDecision | BilinearLowerError = match carrier {
+  #approxFloat(spec) -> match verify_float_strassen_res(spec, problem_size, policy) {
+    #okBundle(bundle) -> {
+      cert_digest = bundle.bilinear_cert_digest;
+      dd = digest_lower_decision(scheme, carrier, problem_size, cert_digest, true, bundle.bundle_digest);
+      fb: OptFloatStrassenBundle = #someFloatBundle(bundle);
+      #lowerToScheme(
+        LowerToSchemeData(
+          scheme:,
+          cert_digest:,
+          rank_count: bilinear_scheme_kind_expected_rank(scheme),
+          scale_denom: 1,
+          ring_scope: #allCommutativeRings,
+          float_bundle: fb,
+          decision_digest: dd,
+        ),
+      )
+    },
+    #errBundle(e) -> e,
+  },
+  _ -> {
+    cert = checked_in_template_cert(scheme);
+    match verify_custom_cert_res(cert, scheme, carrier, policy) {
+      #okCustomRep(rep) -> {
+        dd = digest_lower_decision(scheme, carrier, problem_size, rep.cert_digest, false, digest_zero());
+        fb: OptFloatStrassenBundle = #noFloatBundle;
+        #lowerToScheme(
+          LowerToSchemeData(
+            scheme:,
+            cert_digest: rep.cert_digest,
+            rank_count: rep.rank_count,
+            scale_denom: cert.scale,
+            ring_scope: rep.ring_scope,
+            float_bundle: fb,
+            decision_digest: dd,
+          ),
+        )
+      },
+      #errCustomRep(e) -> e,
+    }
+  },
+};
+
+/// Independently replays the checked-in `BilinearCert` for [scheme], enforces complexity floors, ring scope,
+/// `@equivalent` Strassen crossover, strict IEEE float protection, and (for `@approx` float Strassen)
+/// `FPTaylor` error-bound verification.
+///
+/// Mirrors `verify_and_lower_bilinear` 1-to-1.
+///
+/// ## Params
+/// - [scheme]: Checked-in `BilinearSchemeKind`.
+/// - [carrier]: Target `AlgebraicCarrier`.
+/// - [problem_size]: Problem dimension $n \in 2..=2^{48}$.
+/// - [policy]: Active `BilinearLoweringPolicy`.
+///
+/// ## Returns
+/// Certified `BilinearLoweringDecision` or fail-closed `BilinearLowerError`.
+verify_and_lower_bilinear(
+  scheme: BilinearSchemeKind,
+  carrier: AlgebraicCarrier,
+  problem_size: int,
+  policy: BilinearLoweringPolicy,
+) -> BilinearLoweringDecision | BilinearLowerError = match bilinear_policy_validate(policy) {
+  #ok -> if problem_size < 2 || problem_size > max_zed_collection_len() {
+    #invalidProblemSize(problem_size)
+  } else {
+    match validate_carrier_precheck(scheme, carrier, policy) {
+      #ok -> {
+        is_strassen = match scheme { #strassenWinograd2x2 -> true, _ -> false };
+        if is_strassen && problem_size < policy.strassen_crossover_n {
+          #keepSchoolbook(
+            KeepSchoolbookData(
+              reason: #belowEquivalentCrossover,
+              problem_size:,
+              crossover_n: policy.strassen_crossover_n,
+              decision_digest: digest_schoolbook_decision(problem_size, policy.strassen_crossover_n),
+            ),
+          )
+        } else { lower_after_crossover(scheme, carrier, problem_size, policy) }
+      },
+      e -> e,
+    }
+  },
+  e -> e,
+};

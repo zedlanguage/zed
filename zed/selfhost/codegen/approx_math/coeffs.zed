@@ -1,0 +1,162 @@
+//! Verified zero-preserving Remez/Chebyshev minimax polynomial coefficient tables.
+//!
+//! Mirrors: crates/zed-codegen/src/approx_math/coeffs.rs
+
+import codegen.approx_math.types.{RemezFuncKind};
+
+/// One verified polynomial approximation tier for a `RemezFuncKind`.
+struct PolyTier { degree: int, coeffs: [f64], primary_abs_err: f64, primary_rel_err: f64 }
+
+/// Verified minimax polynomial tiers for `exp(x)` on `[-ln(2)/2, ln(2)/2]`.
+exp_tiers() -> [PolyTier] = [
+  PolyTier(
+    degree: 3,
+    coeffs: [1.0, 1.0, 0.5025073742656447, 0.16716785478802104],
+    primary_abs_err: 3.3e-4,
+    primary_rel_err: 4.2e-4,
+  ),
+  PolyTier(
+    degree: 5,
+    coeffs: [1.0, 1.0, 0.4999974899002753, 0.16666630825187229, 0.04183380407840046, 0.00835720014840717],
+    primary_abs_err: 3.3e-7,
+    primary_rel_err: 4.2e-7,
+  ),
+  PolyTier(
+    degree: 7,
+    coeffs: [
+      1.0,
+      1.0,
+      0.500000001345768,
+      0.16666666681612868,
+      0.04166646500612173,
+      0.00833331093478125,
+      0.00139336410281885,
+      0.0001989098067283,
+    ],
+    primary_abs_err: 2.0e-10,
+    primary_rel_err: 2.5e-10,
+  ),
+];
+
+/// Verified minimax polynomial tiers for `sin(x)` on `[-pi/4, pi/4]`.
+sin_tiers() -> [PolyTier] = [
+  PolyTier(
+    degree: 3,
+    coeffs: [0.0, 1.0, 0.0, -0.16411525078163994],
+    primary_abs_err: 1.25e-3,
+    primary_rel_err: 1.75e-3,
+  ),
+  PolyTier(
+    degree: 5,
+    coeffs: [0.0, 1.0, 0.0, -0.16665731001278444, 0.0, 0.008211855507309556],
+    primary_abs_err: 4.6e-6,
+    primary_rel_err: 6.5e-6,
+  ),
+  PolyTier(
+    degree: 7,
+    coeffs: [0.0, 1.0, 0.0, -0.16666664662314287, 0.0, 0.00833274827062528, 0.0, -0.00019587890879920283],
+    primary_abs_err: 1.1e-8,
+    primary_rel_err: 1.5e-8,
+  ),
+];
+
+/// Verified minimax polynomial tiers for `cos(x)` on `[-pi/4, pi/4]`.
+cos_tiers() -> [PolyTier] = [
+  PolyTier(
+    degree: 2,
+    coeffs: [1.0, 0.0, -0.4872803469654878],
+    primary_abs_err: 7.8e-3,
+    primary_rel_err: 1.1e-2,
+  ),
+  PolyTier(
+    degree: 4,
+    coeffs: [1.0, 0.0, -0.49993466354631566, 0.0, 0.04081813932685637],
+    primary_abs_err: 4.1e-5,
+    primary_rel_err: 5.8e-5,
+  ),
+  PolyTier(
+    degree: 6,
+    coeffs: [1.0, 0.0, -0.49999981994532733, 0.0, 0.0416614105739322, 0.0, -0.001366116696357939],
+    primary_abs_err: 1.2e-7,
+    primary_rel_err: 1.7e-7,
+  ),
+];
+
+/// Verified minimax polynomial tiers for `tanh(x)` on `[-1, 1]`.
+tanh_tiers() -> [PolyTier] = [
+  PolyTier(
+    degree: 3,
+    coeffs: [0.0, 1.0, 0.0, -0.2778856568389048],
+    primary_abs_err: 4.0e-2,
+    primary_rel_err: 5.3e-2,
+  ),
+  PolyTier(
+    degree: 5,
+    coeffs: [0.0, 1.0, 0.0, -0.3286017198429053, 0.0, 0.09356313615436984],
+    primary_abs_err: 3.4e-3,
+    primary_rel_err: 4.5e-3,
+  ),
+  PolyTier(
+    degree: 7,
+    coeffs: [0.0, 1.0, 0.0, -0.3329318836623438, 0.0, 0.12594454176120254, 0.0, -0.03170417622864916],
+    primary_abs_err: 2.9e-4,
+    primary_rel_err: 3.8e-4,
+  ),
+];
+
+/// Verified minimax polynomial tiers for `sigmoid(x)` on `[-1, 1]`.
+sigmoid_tiers() -> [PolyTier] = [
+  PolyTier(
+    degree: 3,
+    coeffs: [0.5, 0.2497637858106751, 0.0, -0.018919719990663712],
+    primary_abs_err: 2.2e-4,
+    primary_rel_err: 8.2e-4,
+  ),
+  PolyTier(
+    degree: 5,
+    coeffs: [0.5, 0.24999430978874426, 0.0, -0.020730333082462932, 0.0, 0.001799768718858007],
+    primary_abs_err: 5.3e-6,
+    primary_rel_err: 2.0e-5,
+  ),
+  PolyTier(
+    degree: 7,
+    coeffs: [
+      0.5,
+      0.24999986275677183,
+      0.0,
+      -0.02082892764463691,
+      0.0,
+      0.002060928035252491,
+      0.0,
+      -0.000173409134504175,
+    ],
+    primary_abs_err: 1.3e-7,
+    primary_rel_err: 4.8e-7,
+  ),
+];
+
+/// Verified minimax polynomial tiers for `gelu(x)` on `[-1, 1]`.
+gelu_tiers() -> [PolyTier] = [
+  PolyTier(
+    degree: 4,
+    coeffs: [0.0, 0.5, 0.3978322109310914, 0.0, -0.05747486388625406],
+    primary_abs_err: 1.0e-3,
+    primary_rel_err: 6.3e-3,
+  ),
+  PolyTier(
+    degree: 6,
+    coeffs: [0.0, 0.5, 0.3989101230570412, 0.0, -0.06590835023333662, 0.0, 0.00837218107200706],
+    primary_abs_err: 3.0e-5,
+    primary_rel_err: 1.9e-4,
+  ),
+];
+
+/// Returns all verified polynomial tiers for [func].
+poly_tiers(func: RemezFuncKind) -> [PolyTier] = match func {
+  #exp -> exp_tiers(),
+  #sin -> sin_tiers(),
+  #cos -> cos_tiers(),
+  #tanh -> tanh_tiers(),
+  #sigmoid -> sigmoid_tiers(),
+  #gelu -> gelu_tiers(),
+};

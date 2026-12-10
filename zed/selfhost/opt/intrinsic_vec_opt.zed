@@ -1,0 +1,135 @@
+//! Optional plan carriers and result splitting for the tier vectorization planner.
+//!
+//! Mirrors: crates/zed-opt/src/intrinsic_vec.rs (`Option<LoopVecPlan>` and `Option<SlpPackPlan>` carriers
+//! used by `TierVectorPlan`, and result splitters for `plan | VecError`), split out of `opt.intrinsic_vec` to
+//! keep each file strictly under 500 LOC.
+//!
+//! ## Invariants
+//! - An absent carrier holds a scalar-only plan with zero digests and is never read when `has = false`.
+//! - A split result with `has_err = false` carries the caller's plan unchanged.
+
+import hash.digest.{digest_zero};
+
+import opt.vectorize.slp_plan_core.{SlpPackPlan};
+
+import opt.vectorize.types.{LoopVecPlan, VecError, simd_target_scalar_only};
+
+/// Optional `LoopVecPlan` carrier avoiding `#none` + HeapRc union ambiguity.
+///
+/// ## Fields
+/// - [has]: `true` when [plan] is populated (non-scalar target).
+/// - [plan]: Computed `LoopVecPlan` when [has] is `true`.
+struct OptLoopVecPlan { has: bool, plan: LoopVecPlan }
+
+/// Optional `SlpPackPlan` carrier avoiding `#none` + HeapRc union ambiguity.
+///
+/// ## Fields
+/// - [has]: `true` when [plan] is populated (non-scalar target).
+/// - [plan]: Computed `SlpPackPlan` when [has] is `true`.
+struct OptSlpPackPlan { has: bool, plan: SlpPackPlan }
+
+/// Returns an absent sentinel [OptLoopVecPlan].
+///
+/// ## Returns
+/// [OptLoopVecPlan] with `has = false`.
+opt_loop_plan_none() -> OptLoopVecPlan = OptLoopVecPlan(
+  has: false,
+  plan: LoopVecPlan(
+    target: simd_target_scalar_only(),
+    elem: #i64,
+    is_cryptosafe: false,
+    ddg_report_digest: digest_zero(),
+    vectorized_loops: [],
+    rejected_loops: [],
+    non_affine_swizzle_guards: 0,
+    plan_digest: digest_zero(),
+  ),
+);
+
+/// Returns an absent sentinel [OptSlpPackPlan].
+///
+/// ## Returns
+/// [OptSlpPackPlan] with `has = false`.
+opt_slp_plan_none() -> OptSlpPackPlan = OptSlpPackPlan(
+  has: false,
+  plan: SlpPackPlan(
+    target: simd_target_scalar_only(),
+    is_cryptosafe: false,
+    packs: [],
+    packed_nodes: 0,
+    skipped_nodes: 0,
+    plan_digest: digest_zero(),
+  ),
+);
+
+/// Wraps a `VecError` into the error record shape returned by [split_loop_res].
+local loop_res_err(e: VecError) -> { has_err: bool, err: VecError, val: LoopVecPlan } {
+  .has_err = true;
+  .err = e;
+  .val = opt_loop_plan_none().plan;
+}
+
+/// Wraps a `LoopVecPlan` into the success record shape returned by [split_loop_res].
+local loop_res_ok(lp: LoopVecPlan) -> { has_err: bool, err: VecError, val: LoopVecPlan } {
+  .has_err = false;
+  .err = #nonAffineSwizzleBlocked;
+  .val = lp;
+}
+
+/// Wraps a `VecError` into the error record shape returned by [split_slp_res].
+local slp_res_err(e: VecError) -> { has_err: bool, err: VecError, val: SlpPackPlan } {
+  .has_err = true;
+  .err = e;
+  .val = opt_slp_plan_none().plan;
+}
+
+/// Wraps an `SlpPackPlan` into the success record shape returned by [split_slp_res].
+local slp_res_ok(sp: SlpPackPlan) -> { has_err: bool, err: VecError, val: SlpPackPlan } {
+  .has_err = false;
+  .err = #nonAffineSwizzleBlocked;
+  .val = sp;
+}
+
+/// Splits a `LoopVecPlan | VecError` outcome into explicit error/ok fields.
+///
+/// ## Params
+/// - [res]: Result from `plan_module_loop_vectorization`.
+///
+/// ## Returns
+/// Record with `.has_err`, `.err`, and `.val`.
+split_loop_res(res: LoopVecPlan | VecError) -> { has_err: bool, err: VecError, val: LoopVecPlan } {
+  match res {
+    #nonPositiveFastDivisor(d) -> loop_res_err(#nonPositiveFastDivisor(d)),
+    #invalidVectorWidth(vf) -> loop_res_err(#invalidVectorWidth(vf)),
+    #nonAffineSwizzleBlocked -> loop_res_err(#nonAffineSwizzleBlocked),
+    #scalarTargetUnsupported(isa) -> loop_res_err(#scalarTargetUnsupported(isa)),
+    #unsupportedF64Target(isa) -> loop_res_err(#unsupportedF64Target(isa)),
+    #cryptosafeFloatForbidden(el) -> loop_res_err(#cryptosafeFloatForbidden(el)),
+    #insufficientVectorRegisters(isa) -> loop_res_err(#insufficientVectorRegisters(isa)),
+    #ddgUnlock(m) -> loop_res_err(#ddgUnlock(m)),
+    #invalidZir(m) -> loop_res_err(#invalidZir(m)),
+    #missingEntity(n, v) -> loop_res_err(#missingEntity(n, v)),
+    lp -> loop_res_ok(lp),
+  }
+}
+
+/// Splits an `SlpPackPlan | VecError` outcome into explicit error/ok fields.
+///
+/// ## Params
+/// - [res]: Result from `plan_module_slp_packs`.
+///
+/// ## Returns
+/// Record with `.has_err`, `.err`, and `.val`.
+split_slp_res(res: SlpPackPlan | VecError) -> { has_err: bool, err: VecError, val: SlpPackPlan } = match res {
+  #nonPositiveFastDivisor(d) -> slp_res_err(#nonPositiveFastDivisor(d)),
+  #invalidVectorWidth(vf) -> slp_res_err(#invalidVectorWidth(vf)),
+  #nonAffineSwizzleBlocked -> slp_res_err(#nonAffineSwizzleBlocked),
+  #scalarTargetUnsupported(isa) -> slp_res_err(#scalarTargetUnsupported(isa)),
+  #unsupportedF64Target(isa) -> slp_res_err(#unsupportedF64Target(isa)),
+  #cryptosafeFloatForbidden(el) -> slp_res_err(#cryptosafeFloatForbidden(el)),
+  #insufficientVectorRegisters(isa) -> slp_res_err(#insufficientVectorRegisters(isa)),
+  #ddgUnlock(m) -> slp_res_err(#ddgUnlock(m)),
+  #invalidZir(m) -> slp_res_err(#invalidZir(m)),
+  #missingEntity(n, v) -> slp_res_err(#missingEntity(n, v)),
+  sp -> slp_res_ok(sp),
+};

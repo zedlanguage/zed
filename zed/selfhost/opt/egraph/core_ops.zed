@@ -1,0 +1,362 @@
+//! Extended inspection, lookup, and proof-explanation queries for `EGraph`.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/core.rs (extended query methods) in pure `SyntaxMode::DotAssign` Zed so
+//! `opt.egraph.core` and `opt.egraph.core_ops` both stay strictly under `500` LOC with zero skipped methods.
+//!
+//! Invariants: queries return the same answers as the Rust methods and never change class membership; the
+//! `_imm` and node-reading queries do not mutate the e-graph, and the others only compress union-find paths;
+//! proof edges are returned in insertion order. Complexity: $O(\alpha(n))$ per class lookup, $O(k)$ for a
+//! class with $k$ nodes, and $O(\text{path\_len})$ per explanation.
+
+import opt.egraph.analysis.{ConstLattice, EClassData, cl_unknown, eclass_data_empty};
+
+import opt.egraph.core.{EGraph, EgBoolResult, EgIdResult, EgOptIdResult, eg_find, eg_find_imm};
+
+import opt.egraph.core_map.{enmap_get, enmap_len};
+
+import opt.egraph.node.{ENode, enode_empty};
+
+import opt.egraph.node_limits.{EGraphError, EGraphLimits, eg_err_invalid_node, eg_err_is_ok, eg_err_ok};
+
+import opt.egraph.node_ops.{enode_canonicalize, enode_canonicalize_imm, enode_validate_children};
+
+import opt.egraph.proof_log.{ProofEdge, ProofStep, pf_edge, pf_edges, pf_explain_path};
+
+import ds.union_find.{uf_find};
+
+import zir.arr.{get_int};
+
+// --- Query Result Wrappers ---
+
+/// Result of querying a class's `ConstLattice` value with path compression.
+///
+/// ## Fields
+/// - [eg]: updated `EGraph`.
+/// - [val]: class `ConstLattice` value (`Unknown` on error).
+/// - [err]: `EGraphError` (`tag == 0` on success).
+struct EgConstResult { eg: EGraph, val: ConstLattice, err: EGraphError }
+
+/// Result of querying a class's member `ENodeId` list with path compression.
+///
+/// ## Fields
+/// - [eg]: updated `EGraph`.
+/// - [nodes]: member `ENodeId` array (`[]` on error).
+/// - [err]: `EGraphError` (`tag == 0` on success).
+struct EgNodesResult { eg: EGraph, nodes: [int], err: EGraphError }
+
+/// Result of extracting a proof-forest explanation path between two nodes or classes.
+///
+/// ## Fields
+/// - [eg]: updated `EGraph`.
+/// - [found]: `true` iff the queried entities are equivalent and a path was extracted.
+/// - [steps]: oriented `ProofStep` path (`[]` when absent or identical).
+/// - [err]: `EGraphError` (`tag == 0` on success).
+struct EgExplainResult { eg: EGraph, found: bool, steps: [ProofStep], err: EGraphError }
+
+// --- Read-Only Counters & Accessors ---
+
+/// Returns the active resource limits of [eg].
+///
+/// ## Params
+/// - [eg]: target `EGraph`.
+///
+/// ## Returns
+/// Configured `EGraphLimits`.
+eg_limits(eg: EGraph) -> EGraphLimits = eg.limits;
+
+/// Returns the total number of distinct e-nodes interned in [eg].
+///
+/// ## Params
+/// - [eg]: target `EGraph`.
+///
+/// ## Returns
+/// Total interned `ENode` count.
+eg_num_nodes(eg: EGraph) -> int = eg.raw_nodes.len;
+
+/// Returns the number of currently live canonical equivalence classes in [eg].
+///
+/// ## Params
+/// - [eg]: target `EGraph`.
+///
+/// ## Returns
+/// Live e-class count.
+eg_num_classes(eg: EGraph) -> int = eg.num_live_classes;
+
+/// Returns the total number of e-class slots allocated in [eg].
+///
+/// ## Params
+/// - [eg]: target `EGraph`.
+///
+/// ## Returns
+/// Total allocated e-class slot count.
+eg_total_classes(eg: EGraph) -> int = eg.classes.len;
+
+/// Returns the number of canonical entries currently indexed in `eg.hashcons`.
+///
+/// ## Params
+/// - [eg]: target `EGraph`.
+///
+/// ## Returns
+/// Hashcons table live entry count.
+eg_hashcons_len(eg: EGraph) -> int = enmap_len(eg.hashcons);
+
+/// Returns `true` when congruence invariants of [eg] are up to date (`pending` empty).
+///
+/// ## Params
+/// - [eg]: target `EGraph`.
+///
+/// ## Returns
+/// Cleanliness flag.
+eg_is_clean(eg: EGraph) -> bool = eg.clean;
+
+// --- Equivalence, Lookup, Secret & Class Queries ---
+
+/// Returns `true` when [a] and [b] currently belong to the same e-class.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [a]: first `EClassId`.
+/// - [b]: second `EClassId`.
+///
+/// ## Returns
+/// `EgBoolResult` reporting equivalence.
+eg_equiv(eg: EGraph, a: int, b: int) -> EgBoolResult {
+  fa = eg_find(eg, a);
+  if !eg_err_is_ok(fa.err) { EgBoolResult(eg: fa.eg, flag: false, err: fa.err) } else {
+    fb = eg_find(fa.eg, b);
+    if !eg_err_is_ok(fb.err) { EgBoolResult(eg: fb.eg, flag: false, err: fb.err) } else {
+      EgBoolResult(eg: fb.eg, flag: fa.id == fb.id, err: eg_err_ok())
+    }
+  }
+}
+
+/// Looks up the canonical `EClassId` for [node] without inserting into the arena.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [node]: candidate `ENode`.
+///
+/// ## Returns
+/// `EgOptIdResult` with `found = true` iff [node] is currently interned.
+eg_lookup(eg: EGraph, node: ENode) -> EgOptIdResult {
+  verr = enode_validate_children(node, eg.classes.len);
+  if !eg_err_is_ok(verr) { EgOptIdResult(eg:, found: false, id: 0, err: verr) } else {
+    (uf1, canon) = enode_canonicalize(node, eg.uf);
+    eg1 = eg with { uf = uf1 };
+    hit = enmap_get(eg1.hashcons, canon);
+    if hit.found {
+      (u2, root) = uf_find(eg1.uf, hit.val_a);
+      EgOptIdResult(eg: eg1 with { uf = u2 }, found: true, id: root, err: eg_err_ok())
+    } else { EgOptIdResult(eg: eg1, found: false, id: 0, err: eg_err_ok()) }
+  }
+}
+
+/// Returns `true` when [id]'s canonical e-class carries the `@cryptosafe` secret bit.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [id]: target `EClassId`.
+///
+/// ## Returns
+/// `EgBoolResult` with secret bit.
+eg_is_secret(eg: EGraph, id: int) -> EgBoolResult {
+  f = eg_find(eg, id);
+  if !eg_err_is_ok(f.err) { EgBoolResult(eg: f.eg, flag: false, err: f.err) } else {
+    data: EClassData = f.eg.classes[f.id] else #outOfBounds -> eclass_data_empty();
+    EgBoolResult(eg: f.eg, flag: data.secret, err: eg_err_ok())
+  }
+}
+
+/// Non-mutating query for whether [id]'s canonical e-class carries the `@cryptosafe` secret bit.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [id]: target `EClassId`.
+///
+/// ## Returns
+/// Tuple `(is_secret, err)`.
+eg_is_secret_imm(eg: EGraph, id: int) -> (bool, EGraphError) {
+  (root, err) = eg_find_imm(eg, id);
+  if !eg_err_is_ok(err) { (false, err) } else {
+    data: EClassData = eg.classes[root] else #outOfBounds -> eclass_data_empty();
+    (data.secret, eg_err_ok())
+  }
+}
+
+/// Returns `true` when [id]'s canonical e-class contains a `Wipe` barrier node.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [id]: target `EClassId`.
+///
+/// ## Returns
+/// `EgBoolResult` with wipe-barrier flag.
+eg_class_has_wipe(eg: EGraph, id: int) -> EgBoolResult {
+  f = eg_find(eg, id);
+  if !eg_err_is_ok(f.err) { EgBoolResult(eg: f.eg, flag: false, err: f.err) } else {
+    data: EClassData = f.eg.classes[f.id] else #outOfBounds -> eclass_data_empty();
+    EgBoolResult(eg: f.eg, flag: data.has_wipe, err: eg_err_ok())
+  }
+}
+
+/// Returns the monotone `ConstLattice` value of [id]'s canonical e-class.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [id]: target `EClassId`.
+///
+/// ## Returns
+/// [EgConstResult] with the class's `ConstLattice`.
+eg_class_const(eg: EGraph, id: int) -> EgConstResult {
+  f = eg_find(eg, id);
+  if !eg_err_is_ok(f.err) { EgConstResult(eg: f.eg, val: cl_unknown(), err: f.err) } else {
+    data: EClassData = f.eg.classes[f.id] else #outOfBounds -> eclass_data_empty();
+    EgConstResult(eg: f.eg, val: data.const_val, err: eg_err_ok())
+  }
+}
+
+/// Returns all `ENodeId`s currently belonging to [id]'s canonical e-class.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [id]: target `EClassId`.
+///
+/// ## Returns
+/// [EgNodesResult] with the class's member node handles.
+eg_class_nodes(eg: EGraph, id: int) -> EgNodesResult {
+  f = eg_find(eg, id);
+  if !eg_err_is_ok(f.err) { EgNodesResult(eg: f.eg, nodes: [], err: f.err) } else {
+    data: EClassData = f.eg.classes[f.id] else #outOfBounds -> eclass_data_empty();
+    EgNodesResult(eg: f.eg, nodes: data.nodes, err: eg_err_ok())
+  }
+}
+
+/// Returns the canonical representative `ENodeId` of [id]'s class.
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [id]: target `EClassId`.
+///
+/// ## Returns
+/// `EgIdResult` containing `rep_node`.
+eg_class_rep_node(eg: EGraph, id: int) -> EgIdResult {
+  f = eg_find(eg, id);
+  if !eg_err_is_ok(f.err) { EgIdResult(eg: f.eg, id: 0, err: f.err) } else {
+    data: EClassData = f.eg.classes[f.id] else #outOfBounds -> eclass_data_empty();
+    EgIdResult(eg: f.eg, id: data.rep_node, err: eg_err_ok())
+  }
+}
+
+// --- Node Queries & Proof Explanation ---
+
+/// Returns the up-to-date canonicalized `ENode` for [id] without mutating [eg].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [id]: target `ENodeId`.
+///
+/// ## Returns
+/// Tuple `(canonical_node, err)`.
+eg_node(eg: EGraph, id: int) -> (ENode, EGraphError) {
+  if id < 0 || id >= eg.raw_nodes.len { (enode_empty(), eg_err_invalid_node(id, eg.raw_nodes.len)) } else {
+    raw = eg.raw_nodes[id] else #outOfBounds -> enode_empty();
+    (enode_canonicalize_imm(raw, eg.uf), eg_err_ok())
+  }
+}
+
+/// Returns the immutable insertion-time `ENode` for [id] (used for proof replay).
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [id]: target `ENodeId`.
+///
+/// ## Returns
+/// Tuple `(raw_node, err)`.
+eg_raw_node(eg: EGraph, id: int) -> (ENode, EGraphError) {
+  if id < 0 || id >= eg.raw_nodes.len { (enode_empty(), eg_err_invalid_node(id, eg.raw_nodes.len)) } else {
+    (eg.raw_nodes[id] else #outOfBounds -> enode_empty(), eg_err_ok())
+  }
+}
+
+/// Resolves the canonical `EClassId` currently containing e-node [id].
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [id]: target `ENodeId`.
+///
+/// ## Returns
+/// `EgIdResult` with the canonical containing class.
+eg_node_class(eg: EGraph, id: int) -> EgIdResult {
+  if id < 0 || id >= eg.node_class.len {
+    EgIdResult(eg:, id: 0, err: eg_err_invalid_node(id, eg.node_class.len))
+  } else {
+    raw_cid = get_int(eg.node_class, id, 0);
+    (u1, root) = uf_find(eg.uf, raw_cid);
+    EgIdResult(eg: eg with { uf = u1 }, id: root, err: eg_err_ok())
+  }
+}
+
+/// Returns all recorded proof-forest merge edges in insertion order.
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+///
+/// ## Returns
+/// Chronological `ProofEdge` array.
+eg_proof_edges(eg: EGraph) -> [ProofEdge] = pf_edges(eg.proof_log);
+
+/// Returns a specific recorded `ProofEdge` by index [id].
+///
+/// ## Params
+/// - [eg]: read-only `EGraph`.
+/// - [id]: `ProofEdgeId` index.
+///
+/// ## Returns
+/// Tuple `(found, edge)`.
+eg_proof_edge(eg: EGraph, id: int) -> (bool, ProofEdge) = pf_edge(eg.proof_log, id);
+
+/// Extracts the unique proof-forest path connecting e-nodes [a] and [b].
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [a]: source `ENodeId`.
+/// - [b]: destination `ENodeId`.
+///
+/// ## Returns
+/// [EgExplainResult] with `found = true` iff [a] and [b] are equivalent.
+eg_explain_nodes(eg: EGraph, a: int, b: int) -> EgExplainResult {
+  ca = eg_node_class(eg, a);
+  if !eg_err_is_ok(ca.err) { EgExplainResult(eg: ca.eg, found: false, steps: [], err: ca.err) } else {
+    cb = eg_node_class(ca.eg, b);
+    if !eg_err_is_ok(cb.err) {
+      EgExplainResult(eg: cb.eg, found: false, steps: [], err: cb.err)
+    } else if ca.id != cb.id { EgExplainResult(eg: cb.eg, found: false, steps: [], err: eg_err_ok()) } else {
+      (ok, path) = pf_explain_path(cb.eg.proof_log, a, b);
+      EgExplainResult(eg: cb.eg, found: ok, steps: path, err: eg_err_ok())
+    }
+  }
+}
+
+/// Extracts the proof-forest path connecting the creator representative nodes of classes [a] and [b].
+///
+/// ## Params
+/// - [eg]: active `EGraph`.
+/// - [a]: source `EClassId`.
+/// - [b]: destination `EClassId`.
+///
+/// ## Returns
+/// [EgExplainResult] with `found = true` iff [a] and [b] are equivalent.
+eg_explain_classes(eg: EGraph, a: int, b: int) -> EgExplainResult {
+  fa = eg_find(eg, a);
+  if !eg_err_is_ok(fa.err) { EgExplainResult(eg: fa.eg, found: false, steps: [], err: fa.err) } else {
+    fb = eg_find(fa.eg, b);
+    if !eg_err_is_ok(fb.err) {
+      EgExplainResult(eg: fb.eg, found: false, steps: [], err: fb.err)
+    } else if fa.id != fb.id { EgExplainResult(eg: fb.eg, found: false, steps: [], err: eg_err_ok()) } else {
+      da: EClassData = fb.eg.classes[a] else #outOfBounds -> eclass_data_empty();
+      db: EClassData = fb.eg.classes[b] else #outOfBounds -> eclass_data_empty();
+      (ok, path) = pf_explain_path(fb.eg.proof_log, da.rep_node, db.rep_node);
+      EgExplainResult(eg: fb.eg, found: ok, steps: path, err: eg_err_ok())
+    }
+  }
+}

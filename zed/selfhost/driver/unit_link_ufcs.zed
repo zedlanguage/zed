@@ -1,0 +1,325 @@
+//! Multi-unit symbol mangling, draft assembly, and type-directed zero-argument UFCS disambiguation.
+//!
+//! Mirrors: crates/zed-driver/src/unit_link_ufcs.rs (`R2-04`) in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.prelude_scan.{prelude_mangle_prefix};
+
+import driver.unit_link_map.{
+  AppliedRun,
+  LinkedSpanMap,
+  apply_edits_tracked,
+  linked_span_map_new,
+  record_unit_segments,
+};
+
+import driver.workspace_fs.{TextSpanEdit};
+
+import resolve.deps.sort.{binary_search_str_contains};
+
+import resolve.deps.text.{int_to_str, str_byte, str_slice_bytes, str_strip_prefix, str_trim};
+
+import resolve.prelude_names.{embedded_prelude_export_names, embedded_prelude_struct_names};
+
+import span.types.{FileId};
+
+import zir.arr.{get_int};
+
+import zir.facts.{ZirType};
+
+/// Kind tag of a top-level definition fed into [build_mangle_table].
+///
+/// ## Variants
+/// - [#mdkValue]: Value binding.
+/// - [#mdkFunc]: Plain function.
+/// - [#mdkType]: Non-struct type alias.
+/// - [#mdkStruct]: Struct declaration.
+/// - [#mdkMethod]: Type method declaration.
+/// - [#mdkPreludeFunc]: Embedded prelude function.
+/// - [#mdkPreludeType]: Embedded prelude type/struct.
+type MangleDefKind = #mdkValue
+  | #mdkFunc
+  | #mdkType
+  | #mdkStruct
+  | #mdkMethod
+  | #mdkPreludeFunc
+  | #mdkPreludeType;
+
+/// Summary of one definition considered by [build_mangle_table].
+///
+/// ## Fields
+/// - [def_id]: Definition integer ID.
+/// - [unit_id]: Owning unit integer ID.
+/// - [name]: Surface identifier string.
+/// - [kind]: [MangleDefKind].
+/// - [is_top]: `true` for top-level declarations.
+/// - [is_public]: `true` for exported declarations (`false` for `local`).
+struct MangleDefInfo {
+  def_id: int,
+  unit_id: int,
+  name: Utf8String,
+  kind: MangleDefKind,
+  is_top: bool,
+  is_public: bool,
+}
+
+/// Collects entry-unit namespaces and all already-used names before pass 2 mangling.
+local scan_mangle_pass1(entry_unit: int, defs: [MangleDefInfo]) = loop i {
+  initial .vals: Set(Utf8String) = Set();
+  initial .tys: Set(Utf8String) = Set();
+  initial .used_fast: Set(Utf8String) = Set();
+  initial .used_ov: Set(Utf8String) = Set();
+  while i < defs.len;
+  (nv, nt, nuf, nuo) = match defs[i] {
+    #outOfBounds -> (vals, tys, used_fast, used_ov),
+    d -> {
+      uf1 = used_fast.insert(d.name);
+      uo1 = match str_strip_prefix(d.name, "__zed_") { #none -> used_ov, _ -> used_ov.insert(d.name) };
+      if d.is_top && d.unit_id == entry_unit {
+        match d.kind {
+          #mdkValue -> (vals.insert(d.name), tys, uf1, uo1),
+          #mdkFunc -> (vals.insert(d.name), tys, uf1, uo1),
+          #mdkType -> (vals, tys.insert(d.name), uf1, uo1),
+          #mdkStruct -> (vals, tys.insert(d.name), uf1, uo1),
+          _ -> (vals, tys, uf1, uo1),
+        }
+      } else { (vals, tys, uf1, uo1) }
+    },
+  };
+  vals' = nv;
+  tys' = nt;
+  used_fast' = nuf;
+  used_ov' = nuo;
+};
+
+/// Builds `def_id -> mangled_name` for non-entry units with disjoint `pub_`/`loc_` tags and salt collision
+/// avoidance, plus shadowed embedded prelude `__zed_prel_*` entries (`build_mangle_table`).
+build_mangle_table(entry_unit: int, defs: [MangleDefInfo]) -> (Map(int, Utf8String), Set(Utf8String)) {
+  pre_exports = embedded_prelude_export_names();
+  pre_structs = embedded_prelude_struct_names();
+  pass1 = scan_mangle_pass1(entry_unit, defs);
+  pass2 = loop i {
+    initial .tbl: Map(int, Utf8String) = Map();
+    initial .group_m: Map(Utf8String, Utf8String) = Map();
+    initial .used = pass1.used_fast;
+    while i < defs.len;
+    (ntbl, ngm, nused) = match defs[i] {
+      #outOfBounds -> (tbl, group_m, used),
+      d -> {
+        is_pub_m = d.is_public && match d.kind { #mdkMethod -> true, _ -> false };
+        if !d.is_top || d.unit_id == entry_unit || is_pub_m { (tbl, group_m, used) } else {
+          match d.kind {
+            #mdkPreludeFunc -> if pass1.vals.contains(d.name)
+              && binary_search_str_contains(pre_exports, d.name) {
+              m = prelude_mangle_prefix() ++ d.name;
+              (tbl.set(d.def_id, m), group_m, used.insert(m))
+            } else { (tbl, group_m, used) },
+            #mdkPreludeType -> {
+              shadowed = pass1.tys.contains(d.name)
+                || binary_search_str_contains(pre_structs, d.name) && pass1.vals.contains(d.name);
+              if shadowed && binary_search_str_contains(pre_exports, d.name) {
+                m = prelude_mangle_prefix() ++ d.name;
+                (tbl.set(d.def_id, m), group_m, used.insert(m))
+              } else { (tbl, group_m, used) }
+            },
+            _ -> {
+              vis = if d.is_public then "pub_" else "loc_";
+              gk = int_to_str(d.unit_id) ++ "|" ++ vis ++ "|" ++ d.name;
+              match group_m.get(gk) {
+                #notFound -> {
+                  base = "__zed_u" ++ int_to_str(d.unit_id) ++ "_" ++ vis;
+                  picked = loop {
+                    initial salt = 0;
+                    initial .cand = base ++ d.name;
+                    initial done = false;
+                    while !done;
+                    c = if salt == 0 { base ++ d.name } else {
+                      base ++ "s" ++ int_to_str(salt) ++ "_" ++ d.name
+                    };
+                    if !used.contains(c) {
+                      cand' = c;
+                      done' = true;
+                    } else {
+                      salt' = salt + 1;
+                    };
+                  }.cand;
+                  (tbl.set(d.def_id, picked), group_m.set(gk, picked), used.insert(picked))
+                },
+                existing -> (tbl.set(d.def_id, existing), group_m, used),
+              }
+            },
+          }
+        }
+      },
+    };
+    tbl' = ntbl;
+    group_m' = ngm;
+    used' = nused;
+  };
+  (pass2.tbl, pass1.used_ov)
+}
+
+/// Returns `true` iff every non-atom branch of [root] is a `#record` guaranteeing [field_sym].
+///
+/// Mirrors `crates/zed-driver/src/unit_link_ufcs.rs::zir_type_has_field` 1-to-1 iteratively.
+///
+/// ## Params
+/// - [root]: Receiver [ZirType].
+/// - [field_sym]: Interned field `SymId.raw`.
+///
+/// ## Returns
+/// `true` iff receiver guarantees field access (not zero-arg UFCS).
+zir_type_has_field(root: ZirType, field_sym: int) -> bool {
+  st = loop {
+    initial stack: [ZirType] = [root];
+    initial .saw_non_atom = false;
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    empty_zt: [ZirType] = [];
+    (rest, ty) = stack.pop() else #empty -> (empty_zt, #unknown);
+    (ns, sna, nok) = match ty {
+      #atomSym(_) -> (rest, saw_non_atom, true),
+      #atomAny -> (rest, saw_non_atom, true),
+      #union(members) -> (rest.concat(members), saw_non_atom, true),
+      #record(fields) -> {
+        has_f = loop i {
+          initial .hit = false;
+          while i < fields.len && !hit;
+          hit' = match fields[i] { #outOfBounds -> hit, f -> f.field.raw == field_sym };
+        }.hit;
+        if has_f then (rest, true, true) else (rest, saw_non_atom, false)
+      },
+      _ -> (rest, saw_non_atom, false),
+    };
+    stack' = ns;
+    saw_non_atom' = sna;
+    ok' = nok;
+  };
+  st.ok && st.saw_non_atom
+}
+
+/// Queued field-vs-UFCS disambiguation site inside one unit draft (`FieldUfcsCandidate`).
+///
+/// ## Fields
+/// - [unit_idx]: Index into unit drafts array.
+/// - [expr_end]: Exclusive byte end of `receiver.field`.
+/// - [ident_start]: Inclusive byte start of `field`.
+/// - [ident_end]: Exclusive byte end of `field`.
+/// - [orig]: Original unmangled member name.
+/// - [target]: Mangled UFCS target name if rewritten as UFCS.
+struct FieldUfcsCandidate {
+  unit_idx: int,
+  expr_end: int,
+  ident_start: int,
+  ident_end: int,
+  orig: Utf8String,
+  target: Utf8String,
+}
+
+/// One unit source paired with its base edits prior to draft assembly (`UnitDraftSpec`).
+///
+/// ## Fields
+/// - [unit_id]: Unit integer ID.
+/// - [file_id]: Source [FileId].
+/// - [source]: Original unit source text.
+/// - [base_edits]: Non-UFCS edits collected for this unit.
+struct UnitDraftSpec { unit_id: int, file_id: FileId, source: Utf8String, base_edits: [TextSpanEdit] }
+
+/// Counts leading ASCII whitespace bytes in [s].
+local leading_ws_len(s: Utf8String) -> int = loop i {
+  initial .c = 0;
+  while i < s.byte_len;
+  b = str_byte(s, i);
+  if b == 32 || b == 9 || b == 10 || b == 13 {
+    c' = c + 1;
+  } else {
+    break;
+  };
+}.c;
+
+/// Groups candidate indices by owning `unit_idx`.
+local group_cands_by_unit(candidates: [FieldUfcsCandidate]) -> Map(int, [int]) = loop ci {
+  initial .m: Map(int, [int]) = Map();
+  while ci < candidates.len;
+  m' = match candidates[ci] {
+    #outOfBounds -> m,
+    c -> {
+      prev: [int] = m.get(c.unit_idx) else #notFound -> [];
+      m.set(c.unit_idx, prev.push(ci))
+    },
+  };
+}.m;
+
+/// Assembles all rewritten unit drafts + [shim_code] into one canonical linked source module while tracking
+/// exact origin segments in [LinkedSpanMap] and mapped endpoints (`assemble_draft_mapped`).
+assemble_draft_mapped(
+  units: [UnitDraftSpec],
+  candidates: [FieldUfcsCandidate],
+  is_ufcs: [bool],
+  shim_code: Utf8String,
+) -> (Utf8String, [int], LinkedSpanMap, Map(int, (Utf8String, [AppliedRun]))) {
+  by_unit = group_cands_by_unit(candidates);
+  init_ends = loop _i {
+    initial .o: [int] = [];
+    while o.len < candidates.len;
+    o' = o.push(0);
+  }.o;
+  st = loop uidx {
+    initial .out = "";
+    initial .ends = init_ends;
+    initial .smap = linked_span_map_new();
+    initial .rws: Map(int, (Utf8String, [AppliedRun])) = Map();
+    while uidx < units.len;
+    (nout, nends, nsmap, nrws) = match units[uidx] {
+      #outOfBounds -> (out, ends, smap, rws),
+      spec -> {
+        ucands: [int] = by_unit.get(uidx) else #notFound -> [];
+        ed_st = loop j {
+          initial .eds = spec.base_edits;
+          initial .probes: [int] = [];
+          while j < ucands.len;
+          ci = get_int(ucands, j, -1);
+          (ne, np) = match candidates[ci] {
+            #outOfBounds -> (eds, probes),
+            c -> {
+              use_u = is_ufcs[ci] else #outOfBounds -> false;
+              e1 = if use_u {
+                eds.push(TextSpanEdit(start: c.ident_start, end: c.ident_end, replacement: c.target))
+              } else { eds };
+              (e1, probes.push(c.expr_end))
+            },
+          };
+          eds' = ne;
+          probes' = np;
+        };
+        (rewritten, unit_mapped, runs) = apply_edits_tracked(spec.source, ed_st.eds, ed_st.probes);
+        leading = leading_ws_len(rewritten);
+        trimmed = str_trim(rewritten);
+        rws1 = rws.set(spec.unit_id, (rewritten, runs));
+        if trimmed.byte_len == 0 { (out, ends, smap, rws1) } else {
+          o1 = if out.byte_len == 0 then out else out ++ "\n\n";
+          base = o1.byte_len;
+          o2 = o1 ++ trimmed;
+          sm1 = record_unit_segments(runs, spec.file_id, leading, trimmed.byte_len, base, smap);
+          ends1 = loop j {
+            initial .es = ends;
+            while j < ucands.len;
+            ci = get_int(ucands, j, -1);
+            p = get_int(unit_mapped, j, 0);
+            mapped_p = base + (if p > leading then p - leading else 0);
+            es' = if ci >= 0 && ci < es.len { es.set(ci, mapped_p) else #outOfBounds -> [] } else { es };
+          }.es;
+          (o2, ends1, sm1, rws1)
+        }
+      },
+    };
+    out' = nout;
+    ends' = nends;
+    smap' = nsmap;
+    rws' = nrws;
+  };
+  trimmed_shim = str_trim(shim_code);
+  fin = if trimmed_shim.byte_len == 0 { st.out ++ "\n" } else if st.out.byte_len == 0 {
+    trimmed_shim ++ "\n"
+  } else { st.out ++ "\n\n" ++ trimmed_shim ++ "\n" };
+  (fin, st.ends, st.smap, st.rws)
+}

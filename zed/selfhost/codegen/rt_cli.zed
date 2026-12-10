@@ -1,0 +1,265 @@
+//! Standalone AOT/JIT `AotCliSpec`, grant-table decoder, `MainArgs` marshaling, and exit protocol.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_cli.rs
+
+import codegen.rt_atoms.{rt_record_make, user_atom_id_of};
+
+import codegen.rt_cmp.{format_word_canonical};
+
+import codegen.s2_core.bits.{push_u32_le, u32_max};
+
+import codegen.s2_core.clif.{SimField, SimHeap, sim_alloc, sim_dec_rc};
+
+import codegen.s2_core.port_caps.{
+  PortCaps,
+  ProcGrant,
+  port_caps_allow_env,
+  port_caps_allow_proc_spawn,
+  port_caps_allow_read,
+  port_caps_allow_write,
+  port_caps_deny_all,
+  proc_grant_allow_env,
+  proc_grant_new,
+};
+
+import rt.word.{Word, word_as_int, word_is_unit};
+
+/// Compact 32-byte `.rodata` descriptor emitted for `main(m: MainArgs)`.
+struct AotCliSpec {
+  entry_arity: int,
+  param0_owned: int,
+  args_sym: int,
+  env_sym: int,
+  stderr_sym: int,
+  stdin_sym: int,
+  stdout_sym: int,
+  reserved: int,
+}
+
+/// Serializes [spec] into deterministic 32-byte little-endian `.rodata` representation.
+aot_cli_spec_to_le_bytes(spec: AotCliSpec) -> [int] {
+  fields = [
+    spec.entry_arity,
+    spec.param0_owned,
+    spec.args_sym,
+    spec.env_sym,
+    spec.stderr_sym,
+    spec.stdin_sym,
+    spec.stdout_sym,
+    spec.reserved,
+  ];
+  loop i {
+    initial .out: [int] = [];
+    while i < fields.len;
+    out' = push_u32_le(out, fields[i] else #outOfBounds -> 0);
+  }.out
+}
+
+/// Decodes scalar port capability bitmask (`stdin=1, stdout=2, stderr=4, clock=8, log=16`).
+scalar_port_caps(bits: int) -> PortCaps {
+  base = port_caps_deny_all();
+  base with {
+    stdin = bitAnd(bits, 1) != 0,
+    stdout = bitAnd(bits, 2) != 0,
+    stderr = bitAnd(bits, 4) != 0,
+    clock = bitAnd(bits, 8) != 0,
+    log = bitAnd(bits, 16) != 0,
+  }
+}
+
+/// Reads the next NUL-terminated UTF-8 string starting at [pos] in [bytes].
+local next_grant_string(bytes: [int], pos: int) -> #none | #some((Utf8String, int)) {
+  nul = loop i {
+    initial .hit = -1;
+    while pos + i < bytes.len && hit < 0;
+    if (bytes[pos + i] else #outOfBounds -> -1) == 0 {
+      hit' = pos + i;
+    };
+  }.hit;
+  if nul < 0 { #none } else {
+    st = loop i {
+      initial .s = "";
+      initial .ok = true;
+      while pos + i < nul && ok;
+      b = bytes[pos + i] else #outOfBounds -> -1;
+      if b < 0 || b > 127 {
+        ok' = false;
+      } else {
+        s' = s ++ from_codepoint(b);
+      };
+    };
+    if st.ok then #some((st.s, nul + 1)) else #none
+  }
+}
+
+/// Restores file, environment, and subprocess grants from tagged NUL-terminated bytes.
+decode_grant_table(base: PortCaps, bytes: [int]) -> #none | #some(PortCaps) {
+  st = loop {
+    initial pos = 0;
+    initial .caps = base;
+    initial .ok = true;
+    while pos < bytes.len && ok;
+    tag = bytes[pos] else #outOfBounds -> 0;
+    match next_grant_string(bytes, pos + 1) {
+      #none -> {
+        ok' = false;
+      },
+      #some(p) -> {
+        (val, pos1) = p;
+        if tag == 114 {
+          match port_caps_allow_read(caps, val) {
+            #err(_) -> {
+              ok' = false;
+            },
+            #ok(c2) -> {
+              caps' = c2;
+              pos' = pos1;
+            },
+          };
+        } else if tag == 119 {
+          match port_caps_allow_write(caps, val) {
+            #err(_) -> {
+              ok' = false;
+            },
+            #ok(c2) -> {
+              caps' = c2;
+              pos' = pos1;
+            },
+          };
+        } else if tag == 101 {
+          match port_caps_allow_env(caps, val) {
+            #err(_) -> {
+              ok' = false;
+            },
+            #ok(c2) -> {
+              caps' = c2;
+              pos' = pos1;
+            },
+          };
+        } else if tag == 112 {
+          match decode_proc_grant(bytes, pos1, val) {
+            #none -> {
+              ok' = false;
+            },
+            #some(pr) -> {
+              (grant, pos2) = pr;
+              caps' = port_caps_allow_proc_spawn(caps, grant);
+              pos' = pos2;
+            },
+          };
+        } else {
+          ok' = false;
+        };
+      },
+    };
+  };
+  if st.ok then #some(st.caps) else #none
+}
+
+/// Decodes a `p<exe>\0<env0>\0...\0` subprocess grant record.
+local decode_proc_grant(bytes: [int], pos0: int, exe: Utf8String) -> #none | #some((ProcGrant, int)) {
+  match proc_grant_new(exe) {
+    #err(_) -> #none,
+    #ok(g0) -> {
+      st = loop {
+        initial .pos = pos0;
+        initial .g = g0;
+        initial .ok = true;
+        initial done = false;
+        while !done && ok;
+        match next_grant_string(bytes, pos) {
+          #none -> {
+            ok' = false;
+          },
+          #some(p) -> {
+            (nm, p2) = p;
+            pos' = p2;
+            if nm == "" {
+              done' = true;
+            } else {
+              match proc_grant_allow_env(g, nm) {
+                #err(_) -> {
+                  ok' = false;
+                },
+                #ok(g2) -> {
+                  g' = g2;
+                },
+              };
+            };
+          },
+        };
+      };
+      if st.ok then #some((st.g, st.pos)) else #none
+    },
+  }
+}
+
+/// Allocates a persistent `[Utf8String]` `PVec` on [h] from UTF-8 argument strings.
+build_argv_array_sim(h: SimHeap, args: [Utf8String]) -> (SimHeap, Word) {
+  st = loop i {
+    initial .cur = h;
+    initial .ws: [Word] = [];
+    while i < args.len;
+    (h1, w) = sim_alloc(cur, #rope(args[i] else #outOfBounds -> ""));
+    cur' = h1;
+    ws' = ws.push(w);
+  };
+  sim_alloc(st.cur, #pvec(st.ws))
+}
+
+/// Appends a [SimField] with `(key, value)` onto [fs].
+local push_sim_field(fs: [SimField], key: int, value: Word) -> [SimField] = fs.push(SimField(key:, value:));
+
+/// Builds a `MainArgs` record on [h] populated according to [spec] and [args].
+build_main_args_record_sim(h: SimHeap, spec: AotCliSpec, args: [Utf8String]) -> (SimHeap, Word) {
+  absent = u32_max();
+  empty_fs: [SimField] = [];
+  (h1, fs1) = if spec.args_sym != absent {
+    (ha, arr) = build_argv_array_sim(h, args);
+    (ha, push_sim_field(empty_fs, spec.args_sym, arr))
+  } else { (h, empty_fs) };
+  (h2, fs2) = if spec.env_sym != absent {
+    (hb, mp) = sim_alloc(h1, #pmap([]));
+    (hb, push_sim_field(fs1, spec.env_sym, mp))
+  } else { (h1, fs1) };
+  ports = [spec.stderr_sym, spec.stdin_sym, spec.stdout_sym];
+  st = loop i {
+    initial .cur = h2;
+    initial .fs = fs2;
+    while i < ports.len;
+    sym = ports[i] else #outOfBounds -> absent;
+    if sym != absent {
+      (hc, emp) = sim_alloc(cur, #pvec([]));
+      cur' = hc;
+      fs' = push_sim_field(fs, sym, emp);
+    };
+  };
+  (h_rec, rec) = rt_record_make(st.cur, st.fs);
+  def_f = SimField(key: 0, value: Word(tag: 0, payload: 0));
+  h_fin = loop i {
+    initial .cur = h_rec;
+    while i < st.fs.len;
+    cur' = sim_dec_rc(cur, (st.fs[i] else #outOfBounds -> def_f).value);
+  }.cur;
+  (h_fin, rec)
+}
+
+/// Computes the deterministic process exit code and optional printed output for [ret].
+finish_aot_exit_code(h: SimHeap, ret: Word, output_mode: int, cli_entry: bool) -> (SimHeap, int, Utf8String) {
+  is_atom = match user_atom_id_of(h, ret) { #some(_) -> true, #none -> false };
+  (code, printed) = if cli_entry {
+    if word_is_unit(ret) { (0, "") } else {
+      match word_as_int(ret) {
+        #none -> if is_atom { (1, "") } else if output_mode == 1 {
+          (0, format_word_canonical(h, ret) ++ "\n")
+        } else { (0, "") },
+        n -> (n, ""),
+      }
+    }
+  } else if output_mode == 1 { (0, format_word_canonical(h, ret) ++ "\n") } else if output_mode == 2 {
+    match word_as_int(ret) { #none -> (if is_atom then 1 else 0, ""), n -> (n, "") }
+  } else { (0, "") };
+  h_after = sim_dec_rc(h, ret);
+  final_code = if h_after.live_count != 0 then 2 else code;
+  (h_after, final_code, printed)
+}

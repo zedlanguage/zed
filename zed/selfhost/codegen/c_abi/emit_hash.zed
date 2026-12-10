@@ -1,0 +1,273 @@
+//! Iterative cycle-safe `O(V + E)` BLAKE3 type-tree hasher for `c_abi.emit_cg`.
+//!
+//! Mirrors: crates/zed-codegen/src/c_abi/emit.rs
+
+import codegen.c_abi.error.{CLayoutError};
+
+import codegen.c_abi.layout.{LayoutCache, layout_cache_get};
+
+import codegen.c_abi.prim.{c_prim_tag};
+
+import codegen.c_abi.target.{field_endian_tag};
+
+import codegen.c_abi.types.{
+  CEnumVariant,
+  CFieldDef,
+  CTaggedVariant,
+  CType,
+  CTypeArena,
+  CTypeId,
+  FieldLayout,
+  LayoutAttr,
+  PaddingGap,
+  TypeLayout,
+  c_field_new,
+  c_type_arena_get,
+  hfa_base_tag,
+};
+
+import hash.hasher.{Hasher};
+
+/// Default empty [FieldLayout] for unreachable bounds fallback.
+local empty_fl() -> FieldLayout = FieldLayout(
+  name: "",
+  ty: 0,
+  offset: 0,
+  size: 0,
+  align: 1,
+  bit_field: #none,
+  endian: #native,
+);
+
+/// Hashes an optional integer using framed `write_option` + `write_u32`.
+hash_opt_u32(h: Hasher, opt: #none | #some(int)) -> Hasher = match opt {
+  #none -> h.write_option(false, x -> x),
+  #some(v) -> h.write_option(true, x -> x.write_u32(v)),
+};
+
+/// Hashes an optional integer using framed `write_option` + `write_u64`.
+hash_opt_u64(h: Hasher, opt: #none | #some(int)) -> Hasher = match opt {
+  #none -> h.write_option(false, x -> x),
+  #some(v) -> h.write_option(true, x -> x.write_u64(v)),
+};
+
+/// Hashes an optional integer using framed `write_option` + `write_u8`.
+hash_opt_u8(h: Hasher, opt: #none | #some(int)) -> Hasher = match opt {
+  #none -> h.write_option(false, x -> x),
+  #some(v) -> h.write_option(true, x -> x.write_u8(v)),
+};
+
+/// Hashes a [LayoutAttr] into [h].
+local hash_layout_attr(h: Hasher, attr: LayoutAttr) -> Hasher = hash_opt_u32(
+  hash_opt_u32(h, attr.pack),
+  attr.min_align,
+);
+
+/// Hashes a [TypeLayout] header into [h] matching `c_abi::emit::hash_layout_header` bit-for-bit.
+local hash_layout_header(h0: Hasher, lay: TypeLayout) -> Hasher {
+  h1 = h0
+    .write_u64(lay.size)
+    .write_u64(lay.align)
+    .write_u64(lay.trailing_padding)
+    .write_bool(lay.is_zero_sized)
+    .write_bool(lay.has_unaligned_field);
+  h2 = match lay.hfa {
+    #none -> h1.write_option(false, x -> x),
+    #some(hfa) -> h1.write_option(true, x -> x.write_u8(hfa_base_tag(hfa.base)).write_u8(hfa.count)),
+  };
+  h3 = h2.write_slice(
+    lay.padding_gaps.len,
+    (hc, i) -> {
+      g = lay.padding_gaps[i] else #outOfBounds -> PaddingGap(offset: 0, size: 0);
+      hc.write_u64(g.offset).write_u64(g.size)
+    },
+  );
+  h3.write_slice(
+    lay.fields.len,
+    (hc, i) -> {
+      f = lay.fields[i] else #outOfBounds -> empty_fl();
+      hf = hc
+        .write_str(f.name)
+        .write_u64(f.offset)
+        .write_u64(f.size)
+        .write_u64(f.align)
+        .write_u8(field_endian_tag(f.endian));
+      match f.bit_field {
+        #none -> hf.write_option(false, x -> x),
+        #some(bf) -> hf.write_option(
+          true,
+          x -> x.write_u8(bf.bit_offset).write_u8(bf.bit_width).write_u64(bf.storage_unit_bytes),
+        ),
+      }
+    },
+  )
+}
+
+/// Hashes struct/union member definitions and pushes child types onto [stack0].
+local hash_member_defs(
+  h0: Hasher,
+  defs: [CFieldDef],
+  lay_opt: TypeLayout | #none,
+  behind_ptr: bool,
+  stack0: [(CTypeId, bool)],
+) -> (Hasher, [(CTypeId, bool)]) {
+  h1 = loop i {
+    initial .h = h0.write_u64(defs.len);
+    while i < defs.len;
+    f = defs[i] else #outOfBounds -> c_field_new("", 0);
+    hf = h.write_str(f.name).write_u8(field_endian_tag(f.endian));
+    h' = hash_opt_u8(hash_opt_u32(hash_opt_u64(hf, f.explicit_offset), f.explicit_align), f.bit_width);
+  }.h;
+  s1 = match lay_opt {
+    #none -> loop i {
+      initial .s = stack0;
+      while i < defs.len;
+      f = defs[defs.len - 1 - i] else #outOfBounds -> c_field_new("", 0);
+      s' = s.push((f.ty, true));
+    }.s,
+    lay -> loop i {
+      initial .s = stack0;
+      while i < lay.fields.len;
+      f = lay.fields[lay.fields.len - 1 - i] else #outOfBounds -> empty_fl();
+      s' = s.push((f.ty, behind_ptr));
+    }.s,
+  };
+  (h1, s1)
+}
+
+/// Hashes one [CType] node and updates the iterative DFS stack.
+local hash_type_node(
+  h0: Hasher,
+  ty: CType,
+  lay_opt: TypeLayout | #none,
+  behind_ptr: bool,
+  stack0: [(CTypeId, bool)],
+) -> #ok((Hasher, [(CTypeId, bool)])) | #err(CLayoutError) = match ty {
+  #prim(p) -> #ok((h0.write_tag(1).write_u8(c_prim_tag(p)), stack0)),
+  #pointer(pi) -> #ok(
+    (h0.write_tag(2).write_bool(pi.is_const).write_bool(pi.nullable), stack0.push((pi.pointee, true))),
+  ),
+  #fnPtr(sig) -> {
+    h1 = h0.write_tag(3).write_bool(sig.variadic).write_u64(sig.params.len);
+    s1 = loop i {
+      initial .s = stack0;
+      while i < sig.params.len;
+      p = sig.params[sig.params.len - 1 - i] else #outOfBounds -> -1;
+      s' = s.push((p, true));
+    }.s;
+    #ok((h1, s1.push((sig.ret, true))))
+  },
+  #array(a) -> #ok((h0.write_tag(4).write_u64(a.len), stack0.push((a.elem, behind_ptr)))),
+  #cEnum(def) -> {
+    h1 = h0.write_tag(5).write_str(def.name).write_u8(c_prim_tag(def.repr)).write_u64(def.variants.len);
+    h2 = loop i {
+      initial .h = h1;
+      while i < def.variants.len;
+      v = def.variants[i] else #outOfBounds -> CEnumVariant(name: "", value: 0);
+      h' = h.write_str(v.name).write_i128(v.value);
+    }.h;
+    #ok((h2, stack0))
+  },
+  #cStruct(def) -> {
+    h1 = hash_layout_attr(h0.write_tag(6).write_str(def.name), def.attr);
+    #ok(hash_member_defs(h1, def.fields, lay_opt, behind_ptr, stack0))
+  },
+  #cUnion(def) -> {
+    h1 = hash_layout_attr(h0.write_tag(7).write_str(def.name), def.attr);
+    #ok(hash_member_defs(h1, def.fields, lay_opt, behind_ptr, stack0))
+  },
+  #taggedUnion(def) -> {
+    h1 = hash_layout_attr(h0.write_tag(8).write_str(def.name), def.attr)
+      .write_u8(c_prim_tag(def.tag_repr))
+      .write_u64(def.variants.len);
+    h2 = loop i {
+      initial .h = h1;
+      while i < def.variants.len;
+      v = def.variants[i] else #outOfBounds -> CTaggedVariant(name: "", tag: 0, payload: #none);
+      has_p = match v.payload { #some(_) -> true, #none -> false };
+      h' = h.write_str(v.name).write_i128(v.tag).write_bool(has_p);
+    }.h;
+    s1 = match lay_opt {
+      #none -> loop i {
+        initial .s = stack0;
+        while i < def.variants.len;
+        v = def.variants[def.variants.len - 1 - i]
+          else #outOfBounds -> CTaggedVariant(name: "", tag: 0, payload: #none);
+        s' = match v.payload { #some(pid) -> s.push((pid, true)), #none -> s };
+      }.s,
+      lay -> loop i {
+        initial .s = stack0;
+        while i < lay.fields.len;
+        f = lay.fields[lay.fields.len - 1 - i] else #outOfBounds -> empty_fl();
+        s' = s.push((f.ty, behind_ptr));
+      }.s,
+    };
+    #ok((h2, s1))
+  },
+  #opaque(name) -> #err(#opaqueByValue(name)),
+};
+
+/// Strictly iterative cycle-safe `O(V + E)` BLAKE3 type-tree hasher.
+hash_type_tree_iter(h0: Hasher, arena: CTypeArena, cache: LayoutCache, root: CTypeId) -> #ok(Hasher)
+  | #err(CLayoutError) {
+  empty_stk: [(CTypeId, bool)] = [];
+  r = loop {
+    initial .h = h0;
+    initial visited: Map(CTypeId, int) = Map();
+    initial vis_count = 0;
+    initial stack: [(CTypeId, bool)] = [(root, false)];
+    initial .err: #none | #some(CLayoutError) = #none;
+    while stack.len > 0 && match err { #none -> true, #some(_) -> false };
+    rest, item = stack.pop() else #empty -> (empty_stk, (-1, false));
+    tid, behind_ptr = item;
+    match visited.get(tid) {
+      #notFound -> {
+        ord = vis_count;
+        visited' = visited.set(tid, ord);
+        vis_count' = vis_count + 1;
+        h1 = h.write_tag(254).write_u32(ord);
+        match c_type_arena_get(arena, tid) {
+          #none -> {
+            err' = #some(#unknownTypeId(tid));
+            stack' = rest;
+          },
+          ty -> if behind_ptr && match ty { #prim(#void) -> true, _ -> false } {
+            h' = h1.write_tag(10);
+            stack' = rest;
+          } else if behind_ptr && match ty { #opaque(_) -> true, _ -> false } {
+            oname = match ty { #opaque(nm) -> nm, _ -> "" };
+            h' = h1.write_tag(9).write_str(oname);
+            stack' = rest;
+          } else {
+            lay_opt = layout_cache_get(cache, tid);
+            no_lay = match lay_opt { #none -> true, _ -> false };
+            if no_lay && !behind_ptr {
+              err' = #some(#unknownTypeId(tid));
+              stack' = rest;
+            } else {
+              h2 = match lay_opt {
+                #none -> h1.write_option(false, x -> x),
+                lay -> h1.write_option(true, x -> hash_layout_header(x, lay)),
+              };
+              match hash_type_node(h2, ty, lay_opt, behind_ptr, rest) {
+                #err(e) -> {
+                  err' = #some(e);
+                  stack' = rest;
+                },
+                #ok((h3, s3)) -> {
+                  h' = h3;
+                  stack' = s3;
+                },
+              };
+            };
+          },
+        };
+      },
+      back_id -> {
+        h' = h.write_tag(255).write_u32(back_id);
+        stack' = rest;
+      },
+    };
+  };
+  match r.err { #some(e) -> #err(e), #none -> #ok(r.h) }
+}

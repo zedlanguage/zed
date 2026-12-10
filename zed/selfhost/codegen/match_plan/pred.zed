@@ -1,0 +1,320 @@
+//! Switch predicate-tree (`Or`, `Eq`, `AtomIs`, range `And`, `RangeContains`) analyzer.
+//!
+//! Mirrors: crates/zed-codegen/src/match_plan.rs
+
+import codegen.match_plan.range.{
+  ScrutineeSource,
+  SwitchAnalysisCtx,
+  SwitchKind,
+  analyze_interval_set_pred,
+  analyze_range_pred,
+  const_i64_in_region,
+  def_node_of,
+  max_switch_expanded_keys,
+  resolve_scrutinee,
+  scrutinee_source_eq,
+  unwrap_close_guard,
+};
+
+import zir.ir.{Node, ValueDef, ZirModule, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+/// Matched predicate structure for one arm of a decision chain.
+struct PredMatch {
+  scrut: ScrutineeSource,
+  kind: SwitchKind,
+  keys: [int],
+  pred_nodes: int ->? bool,
+  pred_node_count: int,
+}
+
+/// Sentinel empty [Node] for bounds-checked arena reads.
+local dummy_node() -> Node {
+  Node(region: 0, kind: #returnNode, inputs: IdSpan(start: 0, len: 0), outputs: IdSpan(start: 0, len: 0))
+}
+
+/// Merges [lkeys] into `(seen, keys)` enforcing `max_switch_expanded_keys()`.
+local merge_leaf_keys(seen0: int ->? bool, keys0: [int], lkeys: [int]) = loop i {
+  initial .seen = seen0;
+  initial .out = keys0;
+  initial .ok = true;
+  while i < lkeys.len && ok;
+  k = lkeys[i] else #outOfBounds -> 0;
+  if !seen.contains(k) {
+    if out.len >= max_switch_expanded_keys() {
+      ok' = false;
+    } else {
+      seen' = seen.set(k, true);
+      out' = out.push(k);
+    };
+  };
+};
+
+/// Inserts [lnodes] into node set `(set_m, cnt)`.
+local add_node_set(set0: int ->? bool, cnt0: int, lnodes: [NodeId]) = loop i {
+  initial .set_m = set0;
+  initial .cnt = cnt0;
+  while i < lnodes.len;
+  nid = lnodes[i] else #outOfBounds -> -1;
+  if !set_m.contains(nid) {
+    set_m' = set_m.set(nid, true);
+    cnt' = cnt + 1;
+  };
+};
+
+/// Threaded state across the iterative predicate-tree walker.
+local struct PredWalk {
+  work: [ValueId],
+  vis: int ->? bool,
+  pnodes: int ->? bool,
+  pcount: int,
+  seen_k: int ->? bool,
+  keys: [int],
+  has_exp: bool,
+  exp_scrut: ScrutineeSource,
+  exp_kind: SwitchKind,
+  failed: bool,
+}
+
+/// Processes one popped value [v] during [analyze_switch_pred].
+local step_pred_walk(
+  ctx: SwitchAnalysisCtx,
+  region: RegionId,
+  is_root: bool,
+  w: PredWalk,
+  v: ValueId,
+) -> PredWalk {
+  zir = ctx.zir;
+  def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+  if w.vis.contains(v) { w } else {
+    w1 = w with { vis = w.vis.set(v, true) };
+    val = zir.values[v] else #outOfBounds -> def_v;
+    nid_opt = if val.region == region then def_node_of(val) else #none;
+    match nid_opt {
+      #none -> w1 with { failed = true },
+      #some(nid) -> {
+        nd = zir.nodes[nid] else #outOfBounds -> dummy_node();
+        ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+        is_or = match nd.kind { #prim(op) -> match op { #or -> ins.len == 2, _ -> false }, _ -> false };
+        if is_or {
+          ns = add_node_set(w1.pnodes, w1.pcount, [nid]);
+          wk2 = w1.work.push(ins[1] else #outOfBounds -> -1).push(ins[0] else #outOfBounds -> -1);
+          w1 with { work = wk2, pnodes = ns.set_m, pcount = ns.cnt }
+        } else {
+          match analyze_leaf_pred(ctx, region, nid, nd.kind, ins, is_root) {
+            #none -> w1 with { failed = true },
+            #some(leaf) -> {
+              (scrut, sk, lkeys, lnodes) = leaf;
+              if w1.has_exp && (!scrutinee_source_eq(w1.exp_scrut, scrut) || w1.exp_kind != sk) {
+                w1 with { failed = true }
+              } else {
+                ks = merge_leaf_keys(w1.seen_k, w1.keys, lkeys);
+                if !ks.ok { w1 with { failed = true } } else {
+                  ns = add_node_set(w1.pnodes, w1.pcount, lnodes);
+                  w1 with {
+                    has_exp = true,
+                    exp_scrut = scrut,
+                    exp_kind = sk,
+                    seen_k = ks.seen,
+                    keys = ks.out,
+                    pnodes = ns.set_m,
+                    pcount = ns.cnt,
+                  }
+                }
+              }
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Analyzes a boolean predicate tree (`Or` of leaf equality/atom/range/interval-set checks).
+analyze_switch_pred(ctx: SwitchAnalysisCtx, region: RegionId, root_pred: ValueId, is_root: bool) -> #none
+  | #some(PredMatch) {
+  empty_b: int ->? bool = Map();
+  empty_v: [ValueId] = [];
+  w0: PredWalk = PredWalk(
+    work: [root_pred],
+    vis: empty_b,
+    pnodes: empty_b,
+    pcount: 0,
+    seen_k: empty_b,
+    keys: [],
+    has_exp: false,
+    exp_scrut: #value(0),
+    exp_kind: #intSwitch,
+    failed: false,
+  );
+  fin = loop {
+    initial .w = w0;
+    while w.work.len > 0 && !w.failed;
+    (rest, v) = w.work.pop() else #empty -> (empty_v, -1);
+    w' = step_pred_walk(ctx, region, is_root, w with { work = rest }, v);
+  }.w;
+  if fin.failed || !fin.has_exp { #none } else {
+    #some(
+      PredMatch(
+        scrut: fin.exp_scrut,
+        kind: fin.exp_kind,
+        keys: fin.keys,
+        pred_nodes: fin.pnodes,
+        pred_node_count: fin.pcount,
+      ),
+    )
+  }
+}
+
+/// Peels any enclosing unconditional `CloseGuard` `Gamma` wrappers off a leaf predicate.
+local unwrap_leaf_guards(
+  ctx: SwitchAnalysisCtx,
+  region: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  inputs: [ValueId],
+) {
+  zir = ctx.zir;
+  def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+  st = loop {
+    initial .cur_k = kind;
+    initial .cur_ins = inputs;
+    initial .nodes: [NodeId] = [nid];
+    initial .ok = true;
+    initial keep = true;
+    while keep && ok;
+    match cur_k {
+      #gamma(branches) -> if cur_ins.len == 1 {
+        match unwrap_close_guard(ctx, branches, cur_ins[0] else #outOfBounds -> -1) {
+          #none -> {
+            ok' = false;
+          },
+          #some(tag_p) -> {
+            val = zir.values[tag_p] else #outOfBounds -> def_v;
+            match if val.region == region then def_node_of(val) else #none {
+              #none -> {
+                ok' = false;
+              },
+              #some(nn) -> {
+                nd = zir.nodes[nn] else #outOfBounds -> dummy_node();
+                cur_k' = nd.kind;
+                next_ins: [ValueId] = match zir_node_inputs(zir, nn) { #none -> [], #some(xs) -> xs };
+                cur_ins' = next_ins;
+                nodes' = nodes.push(nn);
+              },
+            };
+          },
+        };
+      } else {
+        keep' = false;
+      },
+      _ -> {
+        keep' = false;
+      },
+    };
+  };
+  .cur_k = st.cur_k;
+  .cur_ins = st.cur_ins;
+  .nodes = st.nodes;
+  .ok = st.ok;
+}
+
+/// Analyzes one leaf predicate (`AtomIs`, `Eq`, range `And`, or `RangeContains`).
+local analyze_leaf_pred(
+  ctx: SwitchAnalysisCtx,
+  region: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  inputs: [ValueId],
+  is_root: bool,
+) -> #none | #some((ScrutineeSource, SwitchKind, [int], [NodeId])) {
+  zir = ctx.zir;
+  uw = unwrap_leaf_guards(ctx, region, nid, kind, inputs);
+  if !uw.ok { #none } else {
+    match uw.cur_k {
+      #prim(op) -> match op {
+        #atomIs(sym) -> if uw.cur_ins.len == 1 {
+          i0 = uw.cur_ins[0] else #outOfBounds -> -1;
+          match resolve_scrutinee(zir, region, i0, is_root, uw.nodes) {
+            #none -> #none,
+            #some(r) -> {
+              (scrut, n2) = r;
+              #some((scrut, #atomSwitch, [sym.raw], n2))
+            },
+          }
+        } else { #none },
+        #eq -> if uw.cur_ins.len == 2 { analyze_eq_leaf(zir, region, uw.cur_ins, is_root, uw.nodes) } else {
+          #none
+        },
+        #and -> if uw.cur_ins.len == 2 {
+          i0 = uw.cur_ins[0] else #outOfBounds -> -1;
+          i1 = uw.cur_ins[1] else #outOfBounds -> -1;
+          match analyze_range_pred(ctx, region, i0, i1, is_root, uw.nodes) {
+            #none -> #none,
+            #some(r) -> {
+              (scrut, ks, n2) = r;
+              #some((scrut, #intSwitch, ks, n2))
+            },
+          }
+        } else { #none },
+        #rangeContains -> if uw.cur_ins.len == 2 {
+          i0 = uw.cur_ins[0] else #outOfBounds -> -1;
+          i1 = uw.cur_ins[1] else #outOfBounds -> -1;
+          match analyze_interval_set_pred(ctx, region, i0, i1, is_root, uw.nodes) {
+            #none -> #none,
+            #some(r) -> {
+              (scrut, ks, n2) = r;
+              #some((scrut, #intSwitch, ks, n2))
+            },
+          }
+        } else { #none },
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Analyzes an integer equality leaf predicate `Eq(scrut, const)` or `Eq(const, scrut)`.
+local analyze_eq_leaf(
+  zir: ZirModule,
+  region: RegionId,
+  ins: [ValueId],
+  is_root: bool,
+  nodes: [NodeId],
+) -> #none | #some((ScrutineeSource, SwitchKind, [int], [NodeId])) {
+  i0 = ins[0] else #outOfBounds -> -1;
+  i1 = ins[1] else #outOfBounds -> -1;
+  c1 = const_i64_in_region(zir, region, i1);
+  c0 = const_i64_in_region(zir, region, i0);
+  picked: #none | #some((ValueId, #none | #some(NodeId), int)) = match c1 {
+    #some(p) -> {
+      (cn, k) = p;
+      #some((i0, cn, k))
+    },
+    #none -> match c0 {
+      #some(p) -> {
+        (cn, k) = p;
+        #some((i1, cn, k))
+      },
+      #none -> #none,
+    },
+  };
+  match picked {
+    #none -> #none,
+    #some(pk) -> {
+      (sv, cn, k) = pk;
+      n1 = match cn { #some(c) -> nodes.push(c), #none -> nodes };
+      match resolve_scrutinee(zir, region, sv, is_root, n1) {
+        #none -> #none,
+        #some(r) -> {
+          (scrut, n2) = r;
+          #some((scrut, #intSwitch, [k], n2))
+        },
+      }
+    },
+  }
+}

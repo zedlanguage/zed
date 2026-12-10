@@ -1,0 +1,343 @@
+//! Terminal consumer builder emitters (`ThetaLoop`, `PrefixScan`, `HighGroup`, `HighAppender`).
+//!
+//! Mirrors: crates/zed-opt/src/fuse/emit_terminal.rs 1-to-1. Invoked at the innermost active region of
+//! `opt.fuse.emit_stages.emit_pipeline_body` to advance loop-carried accumulators for one element arriving
+//! from an arbitrary chain of fused producer stages.
+//!
+//! ## Invariants
+//! - Every emitter threads `(ZirModule, RewriteBatch)` linearly with `RC=1`.
+//! - `HighGroup` uses an `ElseHandle` default arm (`MapMake`) so missing buckets initialize lazily without
+//!   altering existing bucket entries.
+
+import opt.fuse.analyze_types.{CountedLoop};
+
+import opt.fuse.emit_common.{eval_lambda_in_region};
+
+import opt.laws.clone.{inline_region_filtered, set_region_results};
+
+import opt.laws.index.{ModuleIndex};
+
+import opt.laws.index_batch.{RewriteBatch};
+
+import opt.laws.index_emit.{batch_create_region, batch_emit_node, batch_emit_prim};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{IdSpan};
+
+/// Payload for `#termPrefixScan` terminal builder emission (`ScanTerminalSpec`).
+///
+/// ## Fields
+/// - [step_fn]: Associative scan step closure `ValueId`.
+/// - [exclusive]: `true` for exclusive prefix scan, `false` for inclusive scan.
+/// - [acc_fact]: Running accumulator `EdgeFact`.
+/// - [arr_fact]: Output prefix array `EdgeFact`.
+struct ScanTerminalSpec { step_fn: int, exclusive: bool, acc_fact: EdgeFact, arr_fact: EdgeFact }
+
+/// Payload for `#termHighGroup` terminal builder emission (`GroupTerminalSpec`).
+///
+/// ## Fields
+/// - [key_fn]: Grouping key selector closure `ValueId`.
+/// - [key_arity]: Closure arity (`1` for `(val)` or `2` for `(key, val)`).
+/// - [key_fact]: Static group key `EdgeFact`.
+/// - [bucket_fact]: Inner bucket `Map(K1, V)` `EdgeFact`.
+/// - [map_fact]: Outer grouped `Map(K2, Map(K1, V))` `EdgeFact`.
+struct GroupTerminalSpec {
+  key_fn: int,
+  key_arity: int,
+  key_fact: EdgeFact,
+  bucket_fact: EdgeFact,
+  map_fact: EdgeFact,
+}
+
+/// Terminal consumer builder step executed at the leaf of a fused stage pipeline (`TerminalBuilder`).
+///
+/// ## Variants
+/// - [#termThetaLoop]: Counted consumer `CountedLoop` body inlined with skipped induction nodes.
+/// - [#termPrefixScan]: Sequentialized inclusive or exclusive prefix scan ([ScanTerminalSpec]).
+/// - [#termHighGroup]: Grouped map-of-maps accumulator ([GroupTerminalSpec]).
+/// - [#termHighAppender]: Direct `MapSet` (`is_map_out = true`) or `ArrayPush` (`false`) builder.
+type TerminalBuilder = #termThetaLoop(CountedLoop)
+  | #termPrefixScan(ScanTerminalSpec)
+  | #termHighGroup(GroupTerminalSpec)
+  | #termHighAppender(bool, EdgeFact);
+
+/// Output returned by [emit_terminal_step] and its specialized helpers.
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [next_accs]: Updated accumulator `ValueId`s yielded by this iteration.
+struct TerminalStepOut { module: ZirModule, batch: RewriteBatch, next_accs: [int] }
+
+/// Output returned by [emit_lookup_or_empty_bucket].
+///
+/// ## Fields
+/// - [module]: Updated `ZirModule`.
+/// - [batch]: Updated `RewriteBatch`.
+/// - [bucket]: Bucket `ValueId` looked up from `cur_map` or newly created via `MapMake`.
+local struct BucketLookupOut { module: ZirModule, batch: RewriteBatch, bucket: int }
+
+/// Emits an inclusive or exclusive `PrefixScan` terminal step updating `(running_acc, out_arr)`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [region]: Destination leaf `RegionId`.
+/// - [cur_elem]: Active stream element `ValueId`.
+/// - [cur_accs]: Current `[running_acc, out_arr]` `ValueId`s.
+/// - [spec]: Scan [ScanTerminalSpec].
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [TerminalStepOut] carrying `[next_a, next_arr]`.
+local emit_scan_terminal(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  region: int,
+  cur_elem: int,
+  cur_accs: [int],
+  spec: ScanTerminalSpec,
+  span: Span,
+) -> TerminalStepOut {
+  acc0 = get_int(cur_accs, 0, -1);
+  arr0 = get_int(cur_accs, 1, -1);
+  if spec.exclusive {
+    // Exclusive scan pushes the pre-step accumulator before evaluating `step_fn(acc, elem)`.
+    (m1, b1, _, pushed_v) = batch_emit_prim(
+      m,
+      batch,
+      region,
+      -1,
+      #arrayPush,
+      [arr0, acc0],
+      spec.arr_fact,
+      span,
+    );
+    step = eval_lambda_in_region(m1, b1, idx, region, spec.step_fn, [acc0, cur_elem], spec.acc_fact, span);
+    TerminalStepOut(module: step.module, batch: step.batch, next_accs: [step.val, pushed_v])
+  } else {
+    // Inclusive scan evaluates `step_fn(acc, elem)` first and pushes the updated accumulator.
+    step = eval_lambda_in_region(m, batch, idx, region, spec.step_fn, [acc0, cur_elem], spec.acc_fact, span);
+    (m1, b1, _, pushed_v) = batch_emit_prim(
+      step.module,
+      step.batch,
+      region,
+      -1,
+      #arrayPush,
+      [arr0, step.val],
+      spec.arr_fact,
+      span,
+    );
+    TerminalStepOut(module: m1, batch: b1, next_accs: [step.val, pushed_v])
+  }
+}
+
+/// Emits `MapGet(cur_map, gk)` wrapped in an `ElseHandle` defaulting to `MapMake()`.
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [region]: Destination `RegionId`.
+/// - [cur_map]: Outer grouped map `ValueId`.
+/// - [gk]: Computed group key `ValueId`.
+/// - [bucket_fact]: Static bucket `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [BucketLookupOut] with updated module/batch and resolved `.bucket` `ValueId`.
+local emit_lookup_or_empty_bucket(
+  m: ZirModule,
+  batch: RewriteBatch,
+  region: int,
+  cur_map: int,
+  gk: int,
+  bucket_fact: EdgeFact,
+  span: Span,
+) -> BucketLookupOut {
+  // Body region performs the fallible `MapGet(cur_map, gk)` lookup.
+  (m1, b1, eb_rid, _) = batch_create_region(m, batch, #elseBody, []);
+  (m2, b2, _, got_v) = batch_emit_prim(m1, b1, eb_rid, -1, #mapGet, [cur_map, gk], edge_fact_unknown(), span);
+  m3 = set_region_results(m2, eb_rid, [got_v]);
+  // Default handler catches `#notFound` and allocates a fresh empty bucket map.
+  (m4, b4, dh_rid, _) = batch_create_region(m3, b2, #elseHandler, [edge_fact_unknown()]);
+  (m5, b5, _, empty_b) = batch_emit_prim(m4, b4, dh_rid, -1, #mapMake, [], bucket_fact, span);
+  m6 = set_region_results(m5, dh_rid, [empty_b]);
+  (m7, b7, _, eh_outs) = batch_emit_node(
+    m6,
+    b5,
+    region,
+    -1,
+    #elseHandle(eb_rid, IdSpan(start: 0, len: 0), #some(dh_rid)),
+    [],
+    [bucket_fact],
+    span,
+  );
+  BucketLookupOut(module: m7, batch: b7, bucket: get_int(eh_outs, 0, -1))
+}
+
+/// Emits one `HighGroup` bucket-update step (`MapGet` + `ElseHandle` + `MapSet` + `MapSet`).
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [region]: Destination leaf `RegionId`.
+/// - [cur_key]: Logical element key `ValueId`.
+/// - [cur_elem]: Active element `ValueId`.
+/// - [cur_map]: Current outer grouped map `ValueId`.
+/// - [spec]: Grouping [GroupTerminalSpec].
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [TerminalStepOut] carrying `[next_map]`.
+local emit_group_terminal(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  region: int,
+  cur_key: int,
+  cur_elem: int,
+  cur_map: int,
+  spec: GroupTerminalSpec,
+  span: Span,
+) -> TerminalStepOut {
+  kargs = if spec.key_arity == 2 then [cur_key, cur_elem] else [cur_elem];
+  gk = eval_lambda_in_region(m, batch, idx, region, spec.key_fn, kargs, spec.key_fact, span);
+  lu = emit_lookup_or_empty_bucket(gk.module, gk.batch, region, cur_map, gk.val, spec.bucket_fact, span);
+  (m1, b1, _, nb_v) = batch_emit_prim(
+    lu.module,
+    lu.batch,
+    region,
+    -1,
+    #mapSet,
+    [lu.bucket, cur_key, cur_elem],
+    spec.bucket_fact,
+    span,
+  );
+  (m2, b2, _, nm_v) = batch_emit_prim(
+    m1,
+    b1,
+    region,
+    -1,
+    #mapSet,
+    [cur_map, gk.val, nb_v],
+    spec.map_fact,
+    span,
+  );
+  TerminalStepOut(module: m2, batch: b2, next_accs: [nm_v])
+}
+
+/// Emits a `HighAppender` terminal step (`MapSet` for maps, `ArrayPush` for dense arrays).
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [region]: Destination leaf `RegionId`.
+/// - [cur_key]: Logical key `ValueId`.
+/// - [cur_elem]: Active element `ValueId`.
+/// - [cur_acc]: Current collection accumulator `ValueId`.
+/// - [is_map_out]: `true` to emit `#mapSet`, `false` to emit `#arrayPush`.
+/// - [out_fact]: Output collection `EdgeFact`.
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [TerminalStepOut] carrying `[next_acc]`.
+local emit_high_app_terminal(
+  m: ZirModule,
+  batch: RewriteBatch,
+  region: int,
+  cur_key: int,
+  cur_elem: int,
+  cur_acc: int,
+  is_map_out: bool,
+  out_fact: EdgeFact,
+  span: Span,
+) -> TerminalStepOut {
+  (m1, b1, _, next_v) = if is_map_out {
+    batch_emit_prim(m, batch, region, -1, #mapSet, [cur_acc, cur_key, cur_elem], out_fact, span)
+  } else { batch_emit_prim(m, batch, region, -1, #arrayPush, [cur_acc, cur_elem], out_fact, span) };
+  TerminalStepOut(module: m1, batch: b1, next_accs: [next_v])
+}
+
+/// Dispatches [terminal] to emit one consumer accumulator update inside [region].
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [idx]: Structural `ModuleIndex`.
+/// - [region]: Innermost active stage `RegionId`.
+/// - [cur_idx]: Ordinal loop index `ValueId`.
+/// - [cur_key]: Logical collection key `ValueId`.
+/// - [cur_elem]: Current stream element `ValueId`.
+/// - [cur_accs]: Current loop-carried accumulator `ValueId`s.
+/// - [terminal]: Consumer [TerminalBuilder].
+/// - [span]: Source `Span`.
+///
+/// ## Returns
+/// [TerminalStepOut] with updated module/batch and next accumulator `ValueId`s.
+emit_terminal_step(
+  m: ZirModule,
+  batch: RewriteBatch,
+  idx: ModuleIndex,
+  region: int,
+  cur_idx: int,
+  cur_key: int,
+  cur_elem: int,
+  cur_accs: [int],
+  terminal: TerminalBuilder,
+  span: Span,
+) -> TerminalStepOut = match terminal {
+  #termThetaLoop(cl) -> {
+    args = loop i {
+      initial .xs: [int] = [cur_idx];
+      while i < cur_accs.len;
+      xs' = xs.push(get_int(cur_accs, i, -1));
+    }.xs;
+    (m1, b1, next_accs) = inline_region_filtered(
+      m,
+      batch,
+      idx,
+      cl.theta_body,
+      region,
+      -1,
+      args,
+      [cl.elem_val],
+      [cur_elem],
+      cl.skip_nodes,
+      cl.acc_nexts,
+    );
+    TerminalStepOut(module: m1, batch: b1, next_accs:)
+  },
+  #termPrefixScan(spec) -> emit_scan_terminal(m, batch, idx, region, cur_elem, cur_accs, spec, span),
+  #termHighGroup(spec) -> emit_group_terminal(
+    m,
+    batch,
+    idx,
+    region,
+    cur_key,
+    cur_elem,
+    get_int(cur_accs, 0, -1),
+    spec,
+    span,
+  ),
+  #termHighAppender(is_map_out, out_fact) -> emit_high_app_terminal(
+    m,
+    batch,
+    region,
+    cur_key,
+    cur_elem,
+    get_int(cur_accs, 0, -1),
+    is_map_out,
+    out_fact,
+    span,
+  ),
+};

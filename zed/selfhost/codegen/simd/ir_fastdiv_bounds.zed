@@ -1,0 +1,207 @@
+//! Pure-Zed SSA IR emitters for SLP packed ops, division-free `FastDivLoop`, and unsigned bounds checks.
+//!
+//! Mirrors: crates/zed-codegen/src/simd/ir_fastdiv_bounds.rs
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  ir_append_block_param,
+  ir_append_entry_params,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_func_new,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+};
+
+import codegen.simd.ir_vec.{simd_kernel_sig, simd_vec_type};
+
+import codegen.simd.types.{
+  FastDivParams,
+  SimdElem,
+  SimdVecBinOp,
+  simd_elem_byte_size,
+  simd_elem_is_float,
+  simd_elem_lanes_128,
+};
+
+/// Builds a straight-line SLP packed binary vector kernel (`2`, `4`, or `8` lanes).
+///
+/// ## Params
+/// - [sym]: Kernel symbol name.
+/// - [elem]: Element carrier.
+/// - [op]: Binary op (`#add`, `#sub`, `#mul`).
+/// - [lanes]: Total packed lanes.
+///
+/// ## Returns
+/// Lowered [IrFunc].
+build_slp_packed_ir(sym: Utf8String, elem: SimdElem, op: SimdVecBinOp, lanes: int) -> IrFunc {
+  vty = simd_vec_type(elem);
+  lanes_per = simd_elem_lanes_128(elem);
+  chunks = lanes div lanes_per else #divByZero -> 1;
+  stride = lanes_per * simd_elem_byte_size(elem);
+  mnem = if simd_elem_is_float(elem) { match op { #add -> "fadd", #sub -> "fsub", #mul -> "fmul" } } else {
+    match op { #add -> "iadd", #sub -> "isub", #mul -> "imul" }
+  };
+  f0 = ir_func_new(sym, simd_kernel_sig());
+  b0 = ir_create_block(f0);
+  (f1, entry) = b0;
+  ep = ir_append_entry_params(f1, entry);
+  (f2, ps) = ep;
+  f3 = ir_seal_block(ir_switch_to_block(f2, entry), entry);
+  lhs_p = ps[0] else #outOfBounds -> 0;
+  rhs_p = ps[1] else #outOfBounds -> 0;
+  out_p = ps[2] else #outOfBounds -> 0;
+  f4 = loop c {
+    initial .cur = f3;
+    while c < chunks;
+    off = c * stride;
+    p1 = ir_emit1(cur, "load", vty, [lhs_p], off, "");
+    (fc1, vl) = p1;
+    p2 = ir_emit1(fc1, "load", vty, [rhs_p], off, "");
+    (fc2, vr) = p2;
+    p3 = ir_emit1(fc2, mnem, vty, [vl, vr], 0, "");
+    (fc3, vo) = p3;
+    cur' = ir_emit0(fc3, "store", vty, [vo, out_p], off, "");
+  }.cur;
+  pz = ir_iconst(f4, #i64, 0);
+  (f5, zero) = pz;
+  ir_emit0(f5, "return", #i64, [zero], 0, "")
+}
+
+/// Emits one Euclidean multiply-shift division step mirroring Rust `emit_fastdiv_step`.
+///
+/// ## Params
+/// - [f]: Active [IrFunc] at the loop body block.
+/// - [a_val]: Loaded `i64` dividend register.
+/// - [params]: Validated [FastDivParams].
+/// - [div_r]: Hoisted divisor register.
+/// - [magic_r]: Hoisted multiply-high magic register.
+/// - [q0_r]: Hoisted `bias_quot` register.
+/// - [r0_r]: Hoisted `bias_rem` register.
+/// - [sign_r]: Hoisted `i64::MIN` sign-bit register.
+///
+/// ## Returns
+/// Triple `(updated_func, q_reg, r_reg)`.
+local emit_fastdiv_step(
+  f: IrFunc,
+  a_val: int,
+  params: FastDivParams,
+  div_r: int,
+  magic_r: int,
+  q0_r: int,
+  r0_r: int,
+  sign_r: int,
+) -> (IrFunc, int, int) {
+  if params.is_power_of_two {
+    (fa1, qv) = ir_emit1(f, "sshr_imm", #i64, [a_val], params.pow2_shift, "");
+    (fa2, rv) = ir_emit1(fa1, "band_imm", #i64, [a_val], params.divisor - 1, "");
+    (fa2, qv, rv)
+  } else {
+    (f1, uv) = ir_emit1(f, "bxor", #i64, [a_val, sign_r], 0, "");
+    (f2, tv) = ir_emit1(f1, "umulhi", #i64, [uv, magic_r], 0, "");
+    (f3, diff) = ir_emit1(f2, "isub", #i64, [uv, tv], 0, "");
+    (f4, half) = ir_emit1(f3, "ushr_imm", #i64, [diff], 1, "");
+    (f5, sum) = ir_emit1(f4, "iadd", #i64, [half, tv], 0, "");
+    (f6, q_u) = ir_emit1(f5, "ushr_imm", #i64, [sum], params.post_shift, "");
+    (f7, qd) = ir_emit1(f6, "imul", #i64, [q_u, div_r], 0, "");
+    (f8, r_u) = ir_emit1(f7, "isub", #i64, [uv, qd], 0, "");
+    (f9, need_borrow) = ir_emit1(f8, "icmp ult", #i8, [r_u, r0_r], 0, "ult");
+    (f10, q_base) = ir_emit1(f9, "isub", #i64, [q_u, q0_r], 0, "");
+    (f11, q_m1) = ir_emit1(f10, "iadd_imm", #i64, [q_base], -1, "");
+    (f12, qv) = ir_emit1(f11, "select_spectre_guard", #i64, [need_borrow, q_m1, q_base], 0, "");
+    (f13, r_raw) = ir_emit1(f12, "isub", #i64, [r_u, r0_r], 0, "");
+    (f14, r_adj) = ir_emit1(f13, "iadd", #i64, [r_raw, div_r], 0, "");
+    (f15, rv) = ir_emit1(f14, "select_spectre_guard", #i64, [need_borrow, r_adj, r_raw], 0, "");
+    (f15, qv, rv)
+  }
+}
+
+/// Builds a division-free loop-invariant hoisted Euclidean `FastDivLoop` IR function.
+///
+/// Emits ZERO `sdiv`/`udiv`/`srem`/`urem` instructions (strictly `umulhi`, shifts, adds, subs).
+///
+/// ## Params
+/// - [sym]: Kernel symbol name.
+/// - [params]: Validated [FastDivParams].
+///
+/// ## Returns
+/// Lowered [IrFunc].
+build_fastdiv_loop_ir(sym: Utf8String, params: FastDivParams) -> IrFunc {
+  f0 = ir_func_new(sym, simd_kernel_sig());
+  (f1, entry) = ir_create_block(f0);
+  (f2, ps) = ir_append_entry_params(f1, entry);
+  f3 = ir_seal_block(ir_switch_to_block(f2, entry), entry);
+  in_p = ps[0] else #outOfBounds -> 0;
+  q_p = ps[2] else #outOfBounds -> 0;
+  r_p = ps[3] else #outOfBounds -> 0;
+  len_r = ps[4] else #outOfBounds -> 0;
+  (f4, zero) = ir_iconst(f3, #i64, 0);
+  (f5, magic_r) = ir_iconst(f4, #i64, params.magic_mul);
+  (f6, div_r) = ir_iconst(f5, #i64, params.divisor);
+  (f6a, q0_r) = ir_iconst(f6, #i64, params.bias_quot);
+  (f6b, r0_r) = ir_iconst(f6a, #i64, params.bias_rem);
+  (f6c, sign_r) = ir_iconst(f6b, #i64, shl(1, 63));
+  (f7, hdr) = ir_create_block(f6c);
+  (f8, iv) = ir_append_block_param(f7, hdr, #i64);
+  (f9, body) = ir_create_block(f8);
+  (f10, done) = ir_create_block(f9);
+  f11 = ir_emit0(f10, "jump", #i64, [zero], hdr, "");
+  f12 = ir_switch_to_block(f11, hdr);
+  (f13, cont) = ir_emit1(f12, "icmp", #i8, [iv, len_r], 0, "slt");
+  f14 = ir_emit0(f13, "brif", #i8, [cont], body, "done");
+  f15 = ir_seal_block(ir_switch_to_block(f14, body), body);
+  (f16, off) = ir_emit1(f15, "ishl_imm", #i64, [iv], 3, "");
+  (f17, a_val) = ir_emit1(f16, "load", #i64, [in_p, off], 0, "");
+  (f_step, qv, rv) = emit_fastdiv_step(f17, a_val, params, div_r, magic_r, q0_r, r0_r, sign_r);
+  f_st = ir_emit0(f_step, "store", #i64, [qv, q_p, off], 0, "");
+  f_res = ir_emit0(f_st, "store", #i64, [rv, r_p, off], 0, "");
+  (f18, nx) = ir_emit1(f_res, "iadd_imm", #i64, [iv], 1, "");
+  f19 = ir_seal_block(ir_emit0(f18, "jump", #i64, [nx], hdr, ""), hdr);
+  f20 = ir_seal_block(ir_switch_to_block(f19, done), done);
+  ir_emit0(f20, "return", #i64, [zero], 0, "")
+}
+
+/// Builds a single-branch unsigned bounds-checked read (`icmp ult idx, len`).
+///
+/// ## Params
+/// - [sym]: Kernel symbol name.
+/// - [elem_is_i64]: `true` for 64-bit elements, `false` for 32-bit elements.
+///
+/// ## Returns
+/// Lowered [IrFunc].
+build_unsigned_bounds_read_ir(sym: Utf8String, elem_is_i64: bool) -> IrFunc {
+  f0 = ir_func_new(sym, simd_kernel_sig());
+  b0 = ir_create_block(f0);
+  (f1, entry) = b0;
+  ep = ir_append_entry_params(f1, entry);
+  (f2, ps) = ep;
+  f3 = ir_seal_block(ir_switch_to_block(f2, entry), entry);
+  ptr = ps[0] else #outOfBounds -> 0;
+  out_p = ps[2] else #outOfBounds -> 0;
+  len_r = ps[4] else #outOfBounds -> 0;
+  idx_r = ps[5] else #outOfBounds -> 0;
+  p_ok = ir_emit1(f3, "icmp ult", #i8, [idx_r, len_r], 0, "ult");
+  (f4, in_bounds) = p_ok;
+  bi = ir_create_block(f4);
+  (f5, ok_blk) = bi;
+  bo = ir_create_block(f5);
+  (f6, oob_blk) = bo;
+  f7 = ir_emit0(f6, "brif", #i8, [in_bounds], ok_blk, "oob");
+  f8 = ir_seal_block(ir_switch_to_block(f7, ok_blk), ok_blk);
+  shift = if elem_is_i64 then 3 else 2;
+  ty = if elem_is_i64 then #i64 else #i32;
+  p_off = ir_emit1(f8, "ishl_imm", #i64, [idx_r], shift, "");
+  (f9, off) = p_off;
+  p_ld = ir_emit1(f9, "load", ty, [ptr, off], 0, "");
+  (f10, val) = p_ld;
+  f11 = ir_emit0(f10, "store", ty, [val, out_p], 0, "");
+  p_one = ir_iconst(f11, #i64, 1);
+  (f12, one) = p_one;
+  f13 = ir_emit0(f12, "return", #i64, [one], 0, "");
+  f14 = ir_seal_block(ir_switch_to_block(f13, oob_blk), oob_blk);
+  p_z = ir_iconst(f14, #i64, 0);
+  (f15, zero) = p_z;
+  ir_emit0(f15, "return", #i64, [zero], 0, "")
+}

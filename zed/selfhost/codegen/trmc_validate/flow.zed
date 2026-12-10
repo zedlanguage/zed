@@ -1,0 +1,446 @@
+//! Single-pass `O(V + E)` value-flow taint BFS backing `codegen.trmc_validate`.
+//!
+//! Mirrors: crates/zed-codegen/src/trmc_validate/flow.rs
+
+import codegen.s3_core.error.{CodegenError};
+
+import codegen.s3_core.zir_nav.{
+  s3_branches,
+  s3_else_arms,
+  s3_node_at,
+  s3_node_ins,
+  s3_node_outs,
+  s3_region_at,
+};
+
+import codegen.trmc_validate.flow_loopback.{
+  trmc_const_val_of,
+  trmc_is_unit_const,
+  validate_hole_param_loopbacks,
+};
+
+import intern.interner.{sym_id};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, NodeKind};
+
+/// Directed value-flow adjacency graph inside one `Theta` body.
+///
+/// ## Fields
+/// - [edges]: Map from source `ValueId` to outgoing destination `ValueId` list.
+/// - [gamma_param_in]: Map from `Gamma` branch parameter `ValueId` to forwarded input `ValueId`.
+struct ThetaFlowGraph { edges: Map(int, [int]), gamma_param_in: Map(int, int) }
+
+/// Re-exports constant lookup helper [trmc_const_val_of].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [vid]: Value ID.
+///
+/// ## Returns
+/// `#some(ConstVal)` or `#none`.
+flow_const_val_of(zir: ZirModule, vid: ValueId) -> #none | #some(ConstVal) = trmc_const_val_of(zir, vid);
+
+/// Re-exports unit-constant predicate [trmc_is_unit_const].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [vid]: Value ID.
+///
+/// ## Returns
+/// `true` when [vid] is `#unit`.
+flow_is_unit_const(zir: ZirModule, vid: ValueId) -> bool = trmc_is_unit_const(zir, vid);
+
+/// Appends edge `src -> dst` into adjacency map [edges].
+///
+/// ## Params
+/// - [edges]: Adjacency map.
+/// - [src]: Source value ID.
+/// - [dst]: Destination value ID.
+///
+/// ## Returns
+/// Updated adjacency map.
+local add_edge(edges: Map(int, [int]), src: int, dst: int) -> Map(int, [int]) {
+  empty_i: [int] = [];
+  cur = edges.get(src) else #notFound -> empty_i;
+  edges.set(src, cur.push(dst))
+}
+
+/// Wires pairwise edges `srcs[src_off + i] -> dsts[dst_off + i]`.
+///
+/// ## Params
+/// - [edges]: Adjacency map.
+/// - [srcs]: Source slice.
+/// - [dsts]: Destination slice.
+/// - [src_off]: Starting offset in [srcs].
+/// - [dst_off]: Starting offset in [dsts].
+///
+/// ## Returns
+/// Updated adjacency map.
+local wire_zip(edges: Map(int, [int]), srcs: [int], dsts: [int], src_off: int, dst_off: int) -> Map(
+  int,
+  [int],
+) {
+  sn = if srcs.len > src_off then srcs.len - src_off else 0;
+  dn = if dsts.len > dst_off then dsts.len - dst_off else 0;
+  n = if sn < dn then sn else dn;
+  loop i {
+    initial .em = edges;
+    while i < n;
+    s = srcs[src_off + i] else #outOfBounds -> 0;
+    d = dsts[dst_off + i] else #outOfBounds -> 0;
+    em' = add_edge(em, s, d);
+  }.em
+}
+
+/// Wires all inputs to all outputs in [edges].
+///
+/// ## Params
+/// - [edges]: Adjacency map.
+/// - [ins]: Input values.
+/// - [outs]: Output values.
+///
+/// ## Returns
+/// Updated adjacency map.
+local wire_all(edges: Map(int, [int]), ins: [int], outs: [int]) -> Map(int, [int]) {
+  empty_i: [int] = [];
+  loop i {
+    initial .em = edges;
+    while i < ins.len;
+    iv = ins[i] else #outOfBounds -> 0;
+    cur = em.get(iv) else #notFound -> empty_i;
+    merged = loop j {
+      initial .acc = cur;
+      while j < outs.len;
+      acc' = acc.push(outs[j] else #outOfBounds -> 0);
+    }.acc;
+    em' = em.set(iv, merged);
+  }.em
+}
+
+/// Wires child region [cr] inputs/results into [edges] and pushes [cr] onto [work].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [cr]: Child region ID.
+/// - [ins]: Input value slice.
+/// - [outs]: Output value slice.
+/// - [edges]: Adjacency map.
+/// - [work]: Region worklist.
+///
+/// ## Returns
+/// Pair `(updated_edges, updated_work)`.
+local wire_child(
+  zir: ZirModule,
+  cr: RegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+  edges: Map(int, [int]),
+  work: [RegionId],
+) -> (Map(int, [int]), [RegionId]) {
+  creg = s3_region_at(zir, cr);
+  e1 = wire_zip(edges, ins, creg.params, 0, 0);
+  e2 = wire_zip(e1, creg.results, outs, 0, 0);
+  (e2, work.push(cr))
+}
+
+/// Wires an `ElseHandle` handler region [hr] into [edges].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [hr]: Handler region ID.
+/// - [body_res]: Guarded body results.
+/// - [ins]: Enclosing inputs.
+/// - [outs]: Enclosing outputs.
+/// - [edges]: Adjacency map.
+/// - [work]: Region worklist.
+///
+/// ## Returns
+/// Pair `(updated_edges, updated_work)`.
+local wire_else_handler(
+  zir: ZirModule,
+  hr: RegionId,
+  body_res: [ValueId],
+  ins: [ValueId],
+  outs: [ValueId],
+  edges: Map(int, [int]),
+  work: [RegionId],
+) -> (Map(int, [int]), [RegionId]) {
+  p1 = wire_child(zir, hr, [], outs, edges, work);
+  (e1, w1) = p1;
+  hreg = s3_region_at(zir, hr);
+  if hreg.params.len == 0 { (e1, w1) } else {
+    err_p = hreg.params[0] else #outOfBounds -> 0;
+    e2 = loop i {
+      initial .em = e1;
+      while i < body_res.len;
+      em' = add_edge(em, body_res[i] else #outOfBounds -> 0, err_p);
+    }.em;
+    (wire_zip(e2, ins, hreg.params, 0, 1), w1)
+  }
+}
+
+/// Wires all `Gamma` branches of one node into [flow] and [work].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [list]: Branch region IDs.
+/// - [ins]: `Gamma` inputs.
+/// - [outs]: `Gamma` outputs.
+/// - [flow]: Flow graph state.
+/// - [work]: Region worklist.
+///
+/// ## Returns
+/// Pair `(updated_flow, updated_work)`.
+local wire_gammas(
+  zir: ZirModule,
+  list: [RegionId],
+  ins: [ValueId],
+  outs: [ValueId],
+  flow: ThetaFlowGraph,
+  work: [RegionId],
+) -> (ThetaFlowGraph, [RegionId]) {
+  st = loop i {
+    initial .em = flow.edges;
+    initial .gp = flow.gamma_param_in;
+    initial .wk = work;
+    while i < list.len;
+    br = list[i] else #outOfBounds -> -1;
+    breg = s3_region_at(zir, br);
+    em1 = wire_zip(em, ins, breg.params, 1, 0);
+    fwd_n = if ins.len > 1 then ins.len - 1 else 0;
+    pn = if breg.params.len < fwd_n then breg.params.len else fwd_n;
+    gp' = loop k {
+      initial .g = gp;
+      while k < pn;
+      g' = g.set(breg.params[k] else #outOfBounds -> 0, ins[1 + k] else #outOfBounds -> 0);
+    }.g;
+    em' = wire_zip(em1, breg.results, outs, 0, 0);
+    wk' = wk.push(br);
+  };
+  (ThetaFlowGraph(edges: st.em, gamma_param_in: st.gp), st.wk)
+}
+
+/// Adds value-flow edges for one node [nid] inside a region with [params].
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [params]: Enclosing region parameters.
+/// - [nid]: Node ID.
+/// - [kind]: Node kind.
+/// - [flow]: Current flow graph.
+/// - [work]: Region worklist.
+///
+/// ## Returns
+/// Pair `(updated_flow, updated_work)`.
+local add_node_edges(
+  zir: ZirModule,
+  params: [ValueId],
+  nid: NodeId,
+  kind: NodeKind,
+  flow: ThetaFlowGraph,
+  work: [RegionId],
+) -> (ThetaFlowGraph, [RegionId]) {
+  ins = s3_node_ins(zir, nid);
+  outs = s3_node_outs(zir, nid);
+  match kind {
+    #loadParam(idx) -> if idx >= 0 && idx < params.len && outs.len > 0 {
+      pv = params[idx] else #outOfBounds -> 0;
+      ov = outs[0] else #outOfBounds -> 0;
+      (flow with { edges = add_edge(flow.edges, pv, ov) }, work)
+    } else { (flow, work) },
+    #gamma(brs) -> wire_gammas(zir, s3_branches(zir, brs), ins, outs, flow, work),
+    #elseHandle(body, arms, def_arm) -> {
+      p1 = wire_child(zir, body, ins, outs, flow.edges, work);
+      (e1, w1) = p1;
+      bres = s3_region_at(zir, body).results;
+      alist = s3_else_arms(zir, arms);
+      st = loop i {
+        initial .em = e1;
+        initial .wk = w1;
+        while i < alist.len;
+        arm = alist[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+        p = wire_else_handler(zir, arm.handler, bres, ins, outs, em, wk);
+        (ne, nw) = p;
+        em' = ne;
+        wk' = nw;
+      };
+      p2 = match def_arm {
+        #some(dr) -> wire_else_handler(zir, dr, bres, ins, outs, st.em, st.wk),
+        #none -> (st.em, st.wk),
+      };
+      (ef, wf) = p2;
+      (flow with { edges = ef }, wf)
+    },
+    #theta(body) -> {
+      breg = s3_region_at(zir, body);
+      e1 = wire_zip(flow.edges, ins, breg.params, 0, 0);
+      e2 = wire_zip(e1, breg.results, breg.params, 1, 0);
+      e3 = wire_zip(e2, breg.results, outs, 1, 0);
+      (flow with { edges = e3 }, work.push(body))
+    },
+    #lambda(body, _, _) -> {
+      p = wire_child(zir, body, [], outs, wire_all(flow.edges, ins, outs), work);
+      (e2, w2) = p;
+      (flow with { edges = e2 }, w2)
+    },
+    _ -> (flow with { edges = wire_all(flow.edges, ins, outs) }, work),
+  }
+}
+
+/// Builds the complete [ThetaFlowGraph] for [theta_body] iteratively in `O(V + E)`.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [theta_body]: Root `Theta` body region ID.
+///
+/// ## Returns
+/// Populated [ThetaFlowGraph].
+local build_theta_flow_graph(zir: ZirModule, theta_body: RegionId) -> ThetaFlowGraph {
+  loop {
+    initial .flow = ThetaFlowGraph(edges: Map(), gamma_param_in: Map());
+    initial work: [RegionId] = [theta_body];
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        work' = [];
+      },
+      (rest, rid) -> {
+        reg = s3_region_at(zir, rid);
+        st = loop i {
+          initial .fl = flow;
+          initial .wk = rest;
+          while i < reg.nodes.len;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          if nid >= 0 && nid < zir.nodes.len {
+            p = add_node_edges(zir, reg.params, nid, s3_node_at(zir, nid).kind, fl, wk);
+            (nf, nw) = p;
+            fl' = nf;
+            wk' = nw;
+          };
+        };
+        flow' = st.fl;
+        work' = st.wk;
+      },
+    };
+  }.flow
+}
+
+/// Enqueues unvisited neighbors from [list] into `(vis, q)`.
+///
+/// ## Params
+/// - [vis]: Visited set.
+/// - [q]: BFS queue.
+/// - [list]: Neighbor IDs.
+///
+/// ## Returns
+/// Pair `(updated_vis, updated_q)`.
+local enqueue_list(vis: Map(int, bool), q: [int], list: [int]) -> (Map(int, bool), [int]) {
+  r = loop i {
+    initial .vm = vis;
+    initial .qm = q;
+    while i < list.len;
+    dst = list[i] else #outOfBounds -> 0;
+    if !vm.contains(dst) {
+      vm' = vm.set(dst, true);
+      qm' = qm.push(dst);
+    };
+  };
+  (r.vm, r.qm)
+}
+
+/// Runs iterative BFS taint reachability over [edges] (plus optional [back_edges]) from [seeds].
+///
+/// ## Params
+/// - [edges]: Forward value-flow adjacency map.
+/// - [back_edges]: Optional loop-back edges.
+/// - [use_back]: `true` when [back_edges] should be traversed.
+/// - [seeds]: Initial tainted `ValueId` list.
+///
+/// ## Returns
+/// Membership map of all reachable tainted `ValueId`s.
+local bfs_taint(edges: Map(int, [int]), back_edges: Map(int, [int]), use_back: bool, seeds: [ValueId]) -> Map(
+  int,
+  bool,
+) {
+  init = enqueue_list(Map(), [], seeds);
+  (v0, q0) = init;
+  loop {
+    initial .vis = v0;
+    initial q = q0;
+    initial head = 0;
+    while head < q.len;
+    v = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    p1 = enqueue_list(vis, q, edges.get(v) else #notFound -> []);
+    (v1, q1) = p1;
+    if use_back {
+      p2 = enqueue_list(v1, q1, back_edges.get(v) else #notFound -> []);
+      (v2, q2) = p2;
+      vis' = v2;
+      q' = q2;
+    } else {
+      vis' = v1;
+      q' = q1;
+    };
+  }.vis
+}
+
+/// Computes all `ValueId`s in [theta_body] dependent on any `Theta` carried hole-cell param in `O(V + E)`.
+///
+/// ## Params
+/// - [zir]: ZIR module.
+/// - [theta_body]: `Theta` body region ID.
+/// - [tb_reg]: `Theta` body [Region].
+/// - [hole_params]: `Unit`-initialized hole parameter indices.
+/// - [box_nid]: The single `BoxAllocZeroed` node ID.
+///
+/// ## Returns
+/// `#ok(tainted_value_set)` or `#err(CodegenError)`.
+analyze_theta_carried_cells(
+  zir: ZirModule,
+  theta_body: RegionId,
+  tb_reg: Region,
+  hole_params: [int],
+  box_nid: NodeId,
+) -> #ok(Map(int, bool)) | #err(CodegenError) {
+  flow = build_theta_flow_graph(zir, theta_body);
+  match validate_hole_param_loopbacks(zir, tb_reg, hole_params, box_nid, flow.gamma_param_in) {
+    #err(e) -> #err(e),
+    #ok -> {
+      back_edges = wire_zip(Map(), tb_reg.results, tb_reg.params, 1, 0);
+      box_outs = s3_node_outs(zir, box_nid);
+      s0 = loop i {
+        initial .sd: [ValueId] = [];
+        while i < hole_params.len;
+        p = hole_params[i] else #outOfBounds -> -1;
+        if p >= 0 && p < tb_reg.params.len {
+          sd' = sd.push(tb_reg.params[p] else #outOfBounds -> 0);
+        };
+      }.sd;
+      seeds = loop i {
+        initial .sd = s0;
+        while i < box_outs.len;
+        sd' = sd.push(box_outs[i] else #outOfBounds -> 0);
+      }.sd;
+      reach = bfs_taint(flow.edges, back_edges, true, seeds);
+      hp_set = loop i {
+        initial .m: Map(int, bool) = Map();
+        while i < hole_params.len;
+        m' = m.set(hole_params[i] else #outOfBounds -> -1, true);
+      }.m;
+      carried = loop p {
+        initial .cs: [ValueId] = [];
+        while p < tb_reg.params.len;
+        pv = tb_reg.params[p] else #outOfBounds -> 0;
+        if hp_set.contains(p) || reach.contains(pv) {
+          cs' = cs.push(pv);
+        };
+      }.cs;
+      #ok(bfs_taint(flow.edges, back_edges, false, carried))
+    },
+  }
+}

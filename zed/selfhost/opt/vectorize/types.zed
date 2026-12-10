@@ -1,0 +1,401 @@
+//! Core SIMD target descriptors, element carriers, tail modes, and error types.
+//!
+//! Mirrors: crates/zed-opt/src/vectorize/types.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed
+//! (`design/05-03 §6.4`, `design/05-04 §5`).
+//!
+//! ## Invariants
+//! - Every integer discriminant tag (`simd_isa_tag`, `simd_elem_tag`, `tail_mode_tag`,
+//!   `loop_vec_reject_reason_tag`) matches Rust `zed-opt` byte-for-byte for BLAKE3 digests.
+//! - [simd_target_lanes_for] always returns a strictly positive lane count (`>= 1`).
+//! - [int_to_i128_le_bytes] encodes signed 128-bit integers in exact little-endian two's-complement form
+//!   matching `i128::to_le_bytes()`.
+
+import hash.digest.{Digest};
+
+/// Canonical BLAKE3 domain tag for [LoopVecPlan] digests (`VECTORIZE_PLAN_DOMAIN`).
+///
+/// ## Returns
+/// `"zed.opt.vectorize_loop_plan.v1"`.
+vectorize_plan_domain() -> Utf8String = "zed.opt.vectorize_loop_plan.v1";
+
+/// Canonical BLAKE3 domain tag for `SlpPackPlan` digests (`SLP_PLAN_DOMAIN`).
+///
+/// ## Returns
+/// `"zed.opt.slp_pack_plan.v1"`.
+slp_plan_domain() -> Utf8String = "zed.opt.slp_pack_plan.v1";
+
+/// Canonical BLAKE3 domain tag for `RegisterTilePlan` digests (`REGISTER_TILE_DOMAIN`).
+///
+/// ## Returns
+/// `"zed.opt.register_tile_plan.v1"`.
+register_tile_domain() -> Utf8String = "zed.opt.register_tile_plan.v1";
+
+/// Exhaustive target SIMD ISA classification (`zed_opt::vectorize::SimdIsaKind`).
+///
+/// ## Variants
+/// - [#avx2_256]: x86-64 AVX2 (`256`-bit, 16 YMM regs, no EVL predication).
+/// - [#avx512Evl512]: x86-64 AVX-512 (`512`-bit, 32 ZMM regs, native opmask EVL).
+/// - [#neon128]: AArch64 NEON (`128`-bit, 32 V regs, no EVL predication).
+/// - [#sveEvl]: AArch64 SVE (`256`-bit nominal, 32 Z regs, native EVL predicates).
+/// - [#wasmSimd128]: WebAssembly SIMD128 (`128`-bit virtual vector regs).
+/// - [#scalarOnly]: Scalar-only target (`vector_bits == 0`; vectorization disabled).
+type SimdIsaKind = #avx2_256 | #avx512Evl512 | #neon128 | #sveEvl | #wasmSimd128 | #scalarOnly;
+
+/// Returns the exhaustive ordered list of all 6 target [SimdIsaKind] profiles.
+///
+/// ## Returns
+/// Six-element array matching `SimdIsaKind::ALL`.
+simd_isa_all() -> [SimdIsaKind] = [#avx2_256, #avx512Evl512, #neon128, #sveEvl, #wasmSimd128, #scalarOnly];
+
+/// Returns the stable canonical byte tag (`1..=6`) of [isa] for BLAKE3 digests.
+///
+/// ## Params
+/// - [isa]: Target [SimdIsaKind].
+///
+/// ## Returns
+/// Byte discriminant matching `SimdIsaKind::tag`.
+simd_isa_tag(isa: SimdIsaKind) -> int = match isa {
+  #avx2_256 -> 1,
+  #avx512Evl512 -> 2,
+  #neon128 -> 3,
+  #sveEvl -> 4,
+  #wasmSimd128 -> 5,
+  #scalarOnly -> 6,
+};
+
+/// Vectorizable scalar element carrier supported by loop and SLP planners (`SimdElemKind`).
+///
+/// ## Variants
+/// - [#f64]: Strict IEEE-754 binary64 float (`64`-bit).
+/// - [#f32]: Strict IEEE-754 binary32 float (`32`-bit).
+/// - [#i64]: Unboxed signed 64-bit integer (`64`-bit).
+/// - [#i32]: Unboxed signed 32-bit integer (`32`-bit).
+type SimdElemKind = #f64 | #f32 | #i64 | #i32;
+
+/// Returns the exhaustive ordered list of all 4 supported [SimdElemKind] carriers.
+///
+/// ## Returns
+/// Four-element array matching `SimdElemKind::ALL`.
+simd_elem_all() -> [SimdElemKind] = [#f64, #f32, #i64, #i32];
+
+/// Returns the width of one [elem] lane in bits (`32` or `64`).
+///
+/// ## Params
+/// - [elem]: Element carrier [SimdElemKind].
+///
+/// ## Returns
+/// Bit width (`64` for `#f64`/`#i64`, `32` for `#f32`/`#i32`).
+simd_elem_bit_width(elem: SimdElemKind) -> int = match elem {
+  #f64 -> 64,
+  #i64 -> 64,
+  #f32 -> 32,
+  #i32 -> 32,
+};
+
+/// Returns the width of one [elem] lane in bytes (`4` or `8`).
+///
+/// ## Params
+/// - [elem]: Element carrier [SimdElemKind].
+///
+/// ## Returns
+/// Byte width (`bit_width div 8`).
+simd_elem_byte_width(elem: SimdElemKind) -> int = simd_elem_bit_width(elem) div 8;
+
+/// Returns `true` iff [elem] is an IEEE floating-point carrier (`#f64` or `#f32`).
+///
+/// ## Params
+/// - [elem]: Element carrier [SimdElemKind].
+///
+/// ## Returns
+/// `true` for `#f64` and `#f32`, `false` for integers.
+simd_elem_is_float(elem: SimdElemKind) -> bool = match elem {
+  #f64 -> true,
+  #f32 -> true,
+  #i64 -> false,
+  #i32 -> false,
+};
+
+/// Returns the stable canonical byte tag (`1..=4`) of [elem] for BLAKE3 digests.
+///
+/// ## Params
+/// - [elem]: Element carrier [SimdElemKind].
+///
+/// ## Returns
+/// Byte discriminant matching `SimdElemKind::tag`.
+simd_elem_tag(elem: SimdElemKind) -> int = match elem { #f64 -> 1, #f32 -> 2, #i64 -> 3, #i32 -> 4 };
+
+/// Vector tail-handling strategy selected for non-multiple trip counts (`TailMode`).
+///
+/// ## Variants
+/// - [#evlPredicated]: Single Effective Vector Length (EVL) lane-predicated tail iteration.
+/// - [#maskedLoop]: Lane-masked vector tail (`bitselect` / masked blend).
+/// - [#scalarEpilogue]: Clean scalar remainder epilogue (`len mod vf < vf`).
+type TailMode = #evlPredicated | #maskedLoop | #scalarEpilogue;
+
+/// Returns the stable canonical byte tag (`1..=3`) of [mode] for BLAKE3 digests.
+///
+/// ## Params
+/// - [mode]: Tail-handling [TailMode].
+///
+/// ## Returns
+/// Byte discriminant matching `TailMode::tag`.
+tail_mode_tag(mode: TailMode) -> int = match mode {
+  #evlPredicated -> 1,
+  #maskedLoop -> 2,
+  #scalarEpilogue -> 3,
+};
+
+/// Target SIMD hardware specification governing lane count, tail mode, and register tiling.
+///
+/// ## Fields
+/// - [isa]: Target [SimdIsaKind] profile.
+/// - [vector_bits]: Native vector register width in bits (`0` for scalar-only).
+/// - [has_evl_predication]: `true` when hardware EVL predication is available.
+/// - [vector_regs]: Architectural vector register count (`0` for scalar-only).
+/// - [supports_f64]: `true` when native IEEE `f64` hardware arithmetic exists.
+/// - [is_cryptosafe_target]: `true` when target enforces `@cryptosafe` float prohibitions.
+struct SimdTargetSpec {
+  isa: SimdIsaKind,
+  vector_bits: int,
+  has_evl_predication: bool,
+  vector_regs: int,
+  supports_f64: bool,
+  is_cryptosafe_target: bool,
+}
+
+/// Constructs the canonical x86-64 AVX2 (`256`-bit, 16 YMM regs) [SimdTargetSpec].
+///
+/// ## Returns
+/// AVX2 [SimdTargetSpec].
+simd_target_avx2() -> SimdTargetSpec = SimdTargetSpec(
+  isa: #avx2_256,
+  vector_bits: 256,
+  has_evl_predication: false,
+  vector_regs: 16,
+  supports_f64: true,
+  is_cryptosafe_target: false,
+);
+
+/// Constructs the canonical x86-64 AVX-512 (`512`-bit, 32 ZMM regs, EVL) [SimdTargetSpec].
+///
+/// ## Returns
+/// AVX-512 EVL [SimdTargetSpec].
+simd_target_avx512_evl() -> SimdTargetSpec = SimdTargetSpec(
+  isa: #avx512Evl512,
+  vector_bits: 512,
+  has_evl_predication: true,
+  vector_regs: 32,
+  supports_f64: true,
+  is_cryptosafe_target: false,
+);
+
+/// Constructs the canonical AArch64 NEON (`128`-bit, 32 V regs) [SimdTargetSpec].
+///
+/// ## Returns
+/// NEON [SimdTargetSpec].
+simd_target_neon() -> SimdTargetSpec = SimdTargetSpec(
+  isa: #neon128,
+  vector_bits: 128,
+  has_evl_predication: false,
+  vector_regs: 32,
+  supports_f64: true,
+  is_cryptosafe_target: false,
+);
+
+/// Constructs the canonical AArch64 SVE (`256`-bit nominal, 32 Z regs, EVL) [SimdTargetSpec].
+///
+/// ## Returns
+/// SVE EVL [SimdTargetSpec].
+simd_target_sve_evl() -> SimdTargetSpec = SimdTargetSpec(
+  isa: #sveEvl,
+  vector_bits: 256,
+  has_evl_predication: true,
+  vector_regs: 32,
+  supports_f64: true,
+  is_cryptosafe_target: false,
+);
+
+/// Constructs the canonical WebAssembly SIMD128 (`128`-bit, 16 regs) [SimdTargetSpec].
+///
+/// ## Returns
+/// Wasm SIMD128 [SimdTargetSpec].
+simd_target_wasm_simd128() -> SimdTargetSpec = SimdTargetSpec(
+  isa: #wasmSimd128,
+  vector_bits: 128,
+  has_evl_predication: false,
+  vector_regs: 16,
+  supports_f64: true,
+  is_cryptosafe_target: false,
+);
+
+/// Constructs the canonical scalar-only [SimdTargetSpec] (`vector_bits == 0`).
+///
+/// ## Returns
+/// Scalar-only [SimdTargetSpec].
+simd_target_scalar_only() -> SimdTargetSpec = SimdTargetSpec(
+  isa: #scalarOnly,
+  vector_bits: 0,
+  has_evl_predication: false,
+  vector_regs: 0,
+  supports_f64: false,
+  is_cryptosafe_target: false,
+);
+
+/// Returns the native lane count (`>= 1`) for [elem] on [spec] (`1` when scalar).
+///
+/// ## Params
+/// - [spec]: Target hardware [SimdTargetSpec].
+/// - [elem]: Requested element carrier.
+///
+/// ## Returns
+/// Positive lane count `max(1, spec.vector_bits div bit_width(elem))`.
+simd_target_lanes_for(spec: SimdTargetSpec, elem: SimdElemKind) -> int {
+  bw = simd_elem_bit_width(elem);
+  lanes = if bw > 0 then spec.vector_bits div bw else 0;
+  if lanes <= 0 then 1 else lanes
+}
+
+/// Returns the preferred [TailMode] for [spec].
+///
+/// Selects `#evlPredicated` when hardware EVL predication exists, `#maskedLoop` on WebAssembly SIMD128, and
+/// `#scalarEpilogue` otherwise.
+///
+/// ## Params
+/// - [spec]: Target hardware [SimdTargetSpec].
+///
+/// ## Returns
+/// Preferred [TailMode].
+simd_target_preferred_tail_mode(spec: SimdTargetSpec) -> TailMode = if spec.has_evl_predication
+  && spec.vector_bits > 0 { #evlPredicated } else {
+  is_wasm = match spec.isa { #wasmSimd128 -> true, _ -> false };
+  if is_wasm && spec.vector_bits > 0 then #maskedLoop else #scalarEpilogue
+};
+
+/// Fail-closed validation error returned by vectorization and transform planners (`VecError`).
+///
+/// ## Variants
+/// - [#nonPositiveFastDivisor]: `FastDiv` divisor was `<= 0`.
+/// - [#invalidVectorWidth]: Vector factor `vf` was `<= 0`.
+/// - [#nonAffineSwizzleBlocked]: Non-affine GF(2) XOR swizzle blocked linear vectorization.
+/// - [#scalarTargetUnsupported]: Target lacks native SIMD vectorization (`vector_bits == 0`).
+/// - [#unsupportedF64Target]: Target lacks native hardware `f64` support.
+/// - [#cryptosafeFloatForbidden]: `@cryptosafe` forbids floating-point SIMD element.
+/// - [#insufficientVectorRegisters]: Target has zero vector registers for tiling.
+/// - [#ddgUnlock]: Underlying DDG / `TraceOrderCert` unlock certification failed.
+/// - [#invalidZir]: Invalid or structurally malformed ZIR module.
+/// - [#missingEntity]: Referenced `(node_id, value_id)` (`-1` if absent) missing from module.
+type VecError = #nonPositiveFastDivisor(int)
+  | #invalidVectorWidth(int)
+  | #nonAffineSwizzleBlocked
+  | #scalarTargetUnsupported(SimdIsaKind)
+  | #unsupportedF64Target(SimdIsaKind)
+  | #cryptosafeFloatForbidden(SimdElemKind)
+  | #insufficientVectorRegisters(SimdIsaKind)
+  | #ddgUnlock(Utf8String)
+  | #invalidZir(Utf8String)
+  | #missingEntity(int, int);
+
+/// Reason a candidate `Theta` loop was kept scalar fail-closed (`LoopVecRejectReason`).
+///
+/// ## Variants
+/// - [#nonAffineSwizzleGuard]: Non-affine GF(2) XOR swizzle (`is_affine == false`).
+/// - [#impureLoopBody]: Loop body or nested child region contains impure port/effect ops.
+/// - [#unprovenDependenceOrAlias]: Missing complete alias-free / hyperplane certification.
+/// - [#unsupportedControlOp]: Unsupported control op (`PortCall`/`Apply`/`ElseHandle`/`Lambda`).
+type LoopVecRejectReason = #nonAffineSwizzleGuard
+  | #impureLoopBody
+  | #unprovenDependenceOrAlias
+  | #unsupportedControlOp;
+
+/// Returns the stable canonical byte tag (`1..=4`) of [reason] for BLAKE3 digests.
+///
+/// ## Params
+/// - [reason]: Rejection reason [LoopVecRejectReason].
+///
+/// ## Returns
+/// Byte discriminant matching `LoopVecRejectReason::tag`.
+loop_vec_reject_reason_tag(reason: LoopVecRejectReason) -> int = match reason {
+  #nonAffineSwizzleGuard -> 1,
+  #impureLoopBody -> 2,
+  #unprovenDependenceOrAlias -> 3,
+  #unsupportedControlOp -> 4,
+};
+
+/// Certification basis justifying vectorization of a `Theta` loop (`VecProofBasis`).
+///
+/// ## Variants
+/// - [#aliasFreeDdg]: Certified alias-free acyclic DDG / grounded disjoint-write `ValueId`.
+/// - [#hyperplaneWavefront]: Certified Tier-3 hyperplane `(schedule_id, min_wave_step >= 1)`.
+type VecProofBasis = #aliasFreeDdg(int) | #hyperplaneWavefront(int, int);
+
+/// One certified vectorizable RVSDG `Theta` loop entry (`VectorizedLoopEntry`).
+///
+/// ## Fields
+/// - [theta_node]: Enclosing `Theta` `NodeId`.
+/// - [body_region]: Body `RegionId` of the `Theta` loop.
+/// - [vector_factor]: Selected vector factor (`vf >= 2`).
+/// - [elem]: Element carrier [SimdElemKind].
+/// - [tail_mode]: Selected [TailMode].
+/// - [canonical_tree_order_required]: `true` iff strict IEEE canonical tree order is mandatory.
+/// - [body_arith_ops]: Count of arithmetic `PrimOp`s inside the loop body subtree.
+/// - [proof_basis]: [VecProofBasis] authorizing vectorization.
+struct VectorizedLoopEntry {
+  theta_node: int,
+  body_region: int,
+  vector_factor: int,
+  elem: SimdElemKind,
+  tail_mode: TailMode,
+  canonical_tree_order_required: bool,
+  body_arith_ops: int,
+  proof_basis: VecProofBasis,
+}
+
+/// Record of a `Theta` loop kept scalar fail-closed (`RejectedLoopEntry`).
+///
+/// ## Fields
+/// - [theta_node]: Rejected `Theta` `NodeId`.
+/// - [body_region]: Body `RegionId` of the rejected `Theta` loop.
+/// - [reason]: Exact [LoopVecRejectReason].
+struct RejectedLoopEntry { theta_node: int, body_region: int, reason: LoopVecRejectReason }
+
+/// Complete $O(V + E)$ loop-vectorization plan for a `ZirModule` (`LoopVecPlan`).
+///
+/// ## Fields
+/// - [target]: Target [SimdTargetSpec].
+/// - [elem]: Requested element carrier [SimdElemKind].
+/// - [is_cryptosafe]: Whether `@cryptosafe` rules were enforced.
+/// - [ddg_report_digest]: 32-byte `Digest` of the underlying DDG unlock report.
+/// - [vectorized_loops]: Certified vectorizable loops in deterministic traversal order.
+/// - [rejected_loops]: Loops held back fail-closed with explicit reasons.
+/// - [non_affine_swizzle_guards]: Count of non-affine swizzle guards observed.
+/// - [plan_digest]: Canonical framed BLAKE3 `Digest` over the full plan.
+struct LoopVecPlan {
+  target: SimdTargetSpec,
+  elem: SimdElemKind,
+  is_cryptosafe: bool,
+  ddg_report_digest: Digest,
+  vectorized_loops: [VectorizedLoopEntry],
+  rejected_loops: [RejectedLoopEntry],
+  non_affine_swizzle_guards: int,
+  plan_digest: Digest,
+}
+
+/// Encodes signed exact integer [v] into 16 little-endian two's-complement bytes (`i128::to_le_bytes`).
+///
+/// ## Params
+/// - [v]: Exact signed integer fitting in signed 128-bit range.
+///
+/// ## Returns
+/// 16-byte array matching Rust `i128::to_le_bytes()`.
+int_to_i128_le_bytes(v: int) -> [int] {
+  two_pow_128 = shl(1, 128);
+  u128_mask = two_pow_128 - 1;
+  norm = if v < 0 then bitAnd(v + two_pow_128, u128_mask) else bitAnd(v, u128_mask);
+  loop b {
+    initial cur = norm;
+    initial .out: [int] = [];
+    while b < 16;
+    out' = out.push(bitAnd(cur, 0xFF));
+    cur' = shr(cur, 8);
+  }.out
+}

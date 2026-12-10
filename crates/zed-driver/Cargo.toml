@@ -30,6 +30,7 @@ zed-zir.workspace = true
 [dev-dependencies]
 zed-benchkit.workspace = true
 zed-ds.workspace = true
+zedc = { path = "../zedc" }
 
 [lints]
 workspace = true

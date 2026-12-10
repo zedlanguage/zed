@@ -1,0 +1,240 @@
+//! Saturating cost arithmetic, the additive `DefaultCostModel`, and structured extraction errors.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/extract/model.rs (cost model, `ExtractConfig`, `ExtractError`) in pure
+//! `SyntaxMode::DotAssign` Zed (`R7-02a/cost-extract`). The extracted DAG arena lives in
+//! `opt.egraph.extract.model_dag`; acyclicity checking and canonical tie-breaking live in
+//! `opt.egraph.extract.verify`.
+//!
+//! Invariants: every cost is a `u64` value that saturates at `cost_u64_max()` and never wraps. Complexity:
+//! `cost_model_node_cost` is $O(k)$ in the child count; everything else is $O(1)$.
+
+import opt.egraph.node.{ENode, enode_is_wipe};
+
+import zir.arr.{get_int};
+
+// --- Saturating `u64` Cost Arithmetic ---
+
+/// Maximum representable 64-bit unsigned extraction cost (`2^64 - 1`).
+cost_u64_max() -> int = 18446744073709551615;
+
+/// Computes saturating 64-bit unsigned addition `min(a + b, u64::MAX)`.
+///
+/// ## Params
+/// - [a]: left non-negative cost.
+/// - [b]: right non-negative cost.
+///
+/// ## Returns
+/// Saturated cost in `0..=u64::MAX`.
+cost_sat_add(a: int, b: int) -> int {
+  lim = cost_u64_max();
+  s = a + b;
+  if s > lim then lim else if s < 0 then 0 else s
+}
+
+/// Computes saturating 64-bit unsigned multiplication `min(a * b, u64::MAX)`.
+///
+/// ## Params
+/// - [a]: left non-negative cost.
+/// - [b]: right non-negative cost.
+///
+/// ## Returns
+/// Saturated cost in `0..=u64::MAX`.
+cost_sat_mul(a: int, b: int) -> int {
+  lim = cost_u64_max();
+  p = a * b;
+  if p > lim then lim else if p < 0 then 0 else p
+}
+
+// --- Extraction Configuration & Structured Errors ---
+
+/// Resource and refinement settings for e-graph extraction.
+///
+/// ## Fields
+/// - [max_nodes]: maximum extracted DAG nodes permitted before failing closed.
+/// - [dag_refine_passes]: number of bottom-up DAG-sharing refinement passes in `extract_dag_aware`.
+struct ExtractConfig { max_nodes: int, dag_refine_passes: int }
+
+/// Returns the default [ExtractConfig] (`max_nodes = 100000`, `dag_refine_passes = 4`).
+extract_config_default() -> ExtractConfig = ExtractConfig(max_nodes: 100000, dag_refine_passes: 4);
+
+/// Structured fail-closed errors returned by extraction and DAG verification.
+///
+/// Tag encoding: `0=Ok`, `1=DirtyEGraph`, `2=InvalidRootClass`, `3=InvalidConfig`, `4=EmptyClass`,
+/// `5=NoAcyclicRepresentative`, `6=NodeLimitExceeded`, `7=CyclicExtractedDag`.
+///
+/// ## Fields
+/// - [tag]: error discriminant (`0` means success).
+/// - [field]: invalid configuration field name (`tag == 3`).
+/// - [id]: offending class id or extracted node id (`tag == 2, 4, 5, 7`).
+/// - [count]: arena class count or configured limit (`tag == 2, 6`).
+struct ExtractError { tag: int, field: Utf8String, id: int, count: int }
+
+/// Constructs a no-error sentinel [ExtractError] (`tag == 0`).
+ex_err_ok() -> ExtractError = ExtractError(tag: 0, field: "", id: 0, count: 0);
+
+/// Returns `true` iff [err] represents success (`err.tag == 0`).
+///
+/// ## Params
+/// - [err]: [ExtractError] to inspect.
+///
+/// ## Returns
+/// `true` on success.
+ex_err_is_ok(err: ExtractError) -> bool = err.tag == 0;
+
+/// Constructs `ExtractError::DirtyEGraph` (`tag == 1`).
+ex_err_dirty() -> ExtractError = ExtractError(tag: 1, field: "", id: 0, count: 0);
+
+/// Constructs `ExtractError::InvalidRootClass` (`tag == 2`).
+///
+/// ## Params
+/// - [id]: out-of-bounds root `EClassId`.
+/// - [class_count]: allocated class count in the arena.
+///
+/// ## Returns
+/// Error value with `tag == 2`.
+ex_err_invalid_root(id: int, class_count: int) -> ExtractError = ExtractError(
+  tag: 2,
+  field: "",
+  id:,
+  count: class_count,
+);
+
+/// Constructs `ExtractError::InvalidConfig` (`tag == 3`).
+///
+/// ## Params
+/// - [field]: zero-valued configuration field name.
+///
+/// ## Returns
+/// Error value with `tag == 3`.
+ex_err_invalid_config(field: Utf8String) -> ExtractError = ExtractError(tag: 3, field:, id: 0, count: 0);
+
+/// Constructs `ExtractError::EmptyClass` (`tag == 4`).
+///
+/// ## Params
+/// - [cls]: empty canonical `EClassId`.
+///
+/// ## Returns
+/// Error value with `tag == 4`.
+ex_err_empty_class(cls: int) -> ExtractError = ExtractError(tag: 4, field: "", id: cls, count: 0);
+
+/// Constructs `ExtractError::NoAcyclicRepresentative` (`tag == 5`).
+///
+/// ## Params
+/// - [root]: unextractable canonical root `EClassId`.
+///
+/// ## Returns
+/// Error value with `tag == 5`.
+ex_err_no_acyclic(root: int) -> ExtractError = ExtractError(tag: 5, field: "", id: root, count: 0);
+
+/// Constructs `ExtractError::NodeLimitExceeded` (`tag == 6`).
+///
+/// ## Params
+/// - [limit]: configured maximum extracted node count.
+///
+/// ## Returns
+/// Error value with `tag == 6`.
+ex_err_node_limit(limit: int) -> ExtractError = ExtractError(tag: 6, field: "", id: 0, count: limit);
+
+/// Constructs `ExtractError::CyclicExtractedDag` (`tag == 7`).
+///
+/// ## Params
+/// - [node]: extracted node handle where a cycle or invalid child reference was detected.
+///
+/// ## Returns
+/// Error value with `tag == 7`.
+ex_err_cyclic_dag(node: int) -> ExtractError = ExtractError(tag: 7, field: "", id: node, count: 0);
+
+/// Validates that resource caps in [cfg] are strictly positive.
+///
+/// ## Params
+/// - [cfg]: extraction configuration to validate.
+///
+/// ## Returns
+/// `ex_err_ok()` when valid, otherwise `InvalidConfig("max_nodes")`.
+extract_config_validate(cfg: ExtractConfig) -> ExtractError {
+  if cfg.max_nodes <= 0 { ex_err_invalid_config("max_nodes") } else { ex_err_ok() }
+}
+
+// --- Additive Target Cost Model (`DefaultCostModel`) ---
+
+/// Configurable additive target cost model weighing ops, constants, AC arity, and `Wipe`.
+///
+/// Satisfies superiority ($\text{node\_cost}(n, c) \ge c_i$ for all children $i$) via saturating 64-bit
+/// unsigned addition so costs never wrap.
+///
+/// ## Fields
+/// - [const_cost]: cost of a literal constant node (`ConstInt`..`ConstBool`).
+/// - [var_cost]: cost of an opaque variable leaf (`Var`).
+/// - [unary_cost]: cost of a standard unary operator (`Neg`/`Not`/`Abs`/etc.).
+/// - [wipe_cost]: cost of a `@cryptosafe` `Wipe` barrier node.
+/// - [binary_cost]: cost of a non-AC binary operator (`Sub`/`Div`/`Pow`/etc.).
+/// - [ac_base_cost]: base cost of an associative-commutative `AcMulti` operator.
+/// - [ac_per_arg_cost]: marginal cost per operand of an `AcMulti` operator.
+/// - [ct_select_cost]: cost of a branch-free `CtSelect` operator.
+/// - [op_base_cost]: base cost of an extensible tagged `Op` node.
+/// - [op_per_arg_cost]: marginal cost per operand of an extensible tagged `Op` node.
+struct DefaultCostModel {
+  const_cost: int,
+  var_cost: int,
+  unary_cost: int,
+  wipe_cost: int,
+  binary_cost: int,
+  ac_base_cost: int,
+  ac_per_arg_cost: int,
+  ct_select_cost: int,
+  op_base_cost: int,
+  op_per_arg_cost: int,
+}
+
+/// Returns the default [DefaultCostModel] matching `DefaultCostModel::default()`.
+default_cost_model() -> DefaultCostModel = DefaultCostModel(
+  const_cost: 1,
+  var_cost: 1,
+  unary_cost: 2,
+  wipe_cost: 2,
+  binary_cost: 3,
+  ac_base_cost: 2,
+  ac_per_arg_cost: 1,
+  ct_select_cost: 3,
+  op_base_cost: 3,
+  op_per_arg_cost: 1,
+);
+
+/// Computes the intrinsic local cost of materializing `ENode` [node] under [m] (excluding children).
+///
+/// ## Params
+/// - [m]: active [DefaultCostModel].
+/// - [node]: candidate `ENode`.
+///
+/// ## Returns
+/// Saturated non-negative local operator cost.
+cost_model_op_cost(m: DefaultCostModel, node: ENode) -> int {
+  if node.tag >= 1 && node.tag <= 5 { m.const_cost } else if node.tag == 6 { m.var_cost } else if node.tag
+    == 7 { if enode_is_wipe(node) then m.wipe_cost else m.unary_cost } else if node.tag == 8 {
+    m.binary_cost
+  } else if node.tag == 9 {
+    cost_sat_add(m.ac_base_cost, cost_sat_mul(m.ac_per_arg_cost, node.children.len))
+  } else if node.tag == 10 { m.ct_select_cost } else {
+    cost_sat_add(m.op_base_cost, cost_sat_mul(m.op_per_arg_cost, node.children.len))
+  }
+}
+
+/// Computes total tree cost of [node] given settled child costs [child_costs] under [m].
+///
+/// ## Params
+/// - [m]: active [DefaultCostModel].
+/// - [node]: candidate `ENode`.
+/// - [child_costs]: settled optimal costs for each child occurrence of [node].
+///
+/// ## Returns
+/// Saturated additive tree cost `op_cost(node) + sum(child_costs)`.
+cost_model_node_cost(m: DefaultCostModel, node: ENode, child_costs: [int]) -> int {
+  base = cost_model_op_cost(m, node);
+  // Sum settled child costs with saturating `u64` addition.
+  loop i {
+    initial .total = base;
+    while i < child_costs.len;
+    c = get_int(child_costs, i, 0);
+    total' = cost_sat_add(total, c);
+  }.total
+}

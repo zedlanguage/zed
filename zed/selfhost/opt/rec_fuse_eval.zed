@@ -1,0 +1,434 @@
+//! Iterative Value-Hole TRMC stage-fusion and deforestation stream parity evaluator.
+//!
+//! Mirrors: crates/zed-opt/src/rec_fuse_eval.rs (`R4-02b/rec-fuse`, `design/05-01 §2.4.3`,
+//! `design/05-03 §4.3`). Compares reference multi-pass execution against single-pass fused `O(1)`-stack
+//! execution, verifying bit-identical outputs, `max_stack_depth == 1`, zero intermediate heap allocations,
+//! `live_objects == 0`, and strict short-circuit failure-atom ordering.
+//!
+//! ## Invariants
+//! - All stage/fold step helpers live in `opt.rec_fuse.eval_core`.
+//! - Mid-chain failures release all allocated cells via [drop_chain] so `live_objects == 0`.
+
+import ds.id.{ints_eq};
+
+import opt.rec_fuse.eval_core.{
+  RecFuseChainSpec,
+  RecFuseEvalResult,
+  RecFuseEvalStats,
+  RecFuseFoldOp,
+  RecFuseHeadOutcome,
+  RecFuseOutcome,
+  RecFuseParityReport,
+  RecFuseScalarOutcome,
+  RecFuseStageOp,
+  StepVal,
+  empty_hole_node,
+  eval_fold,
+  eval_stage,
+  eval_stats_init,
+  push_hole_node,
+  set_hole_node,
+};
+
+import opt.rec_fuse.types.{RecFuseError};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.reuse_loop_eval_types.{ValueHoleNode};
+
+/// Unpacks [sv] into a flat `(tag, val)` record (`0 = skip, 1 = keep, 2 = fail`).
+///
+/// ## Params
+/// - [sv]: Element `StepVal`.
+///
+/// ## Returns
+/// Record with `.tag` and `.val`.
+local unpack_step(sv: StepVal) -> { tag: int, val: int } = match sv {
+  #skip -> {
+    .tag = 0;
+    .val = 0;
+  },
+  #keep(v) -> {
+    .tag = 1;
+    .val = v;
+  },
+  #fail(a) -> {
+    .tag = 2;
+    .val = a;
+  },
+};
+
+/// Runs pass 2 of reference multi-pass execution over materialized intermediate list [mid].
+///
+/// ## Params
+/// - [mid]: Materialized stage-1 output elements.
+/// - [spec]: Workload `RecFuseChainSpec`.
+/// - [st1]: Statistics accumulated during pass 1.
+///
+/// ## Returns
+/// Complete `RecFuseEvalResult`.
+local eval_reference_pass2(
+  mid: [int],
+  spec: RecFuseChainSpec,
+  st1: RecFuseEvalStats,
+) -> RecFuseEvalResult = match spec {
+  #deforestMapFold(_, fold_op, init_acc) -> {
+    p2 = loop i {
+      initial .acc = init_acc;
+      initial .s2_calls = 0;
+      initial .failed = false;
+      initial .fail_atom = 0;
+      while i < mid.len && !failed;
+      s2_calls' = s2_calls + 1;
+      match eval_fold(fold_op, acc, get_int(mid, i, 0)) {
+        #scalarOk(nxt) -> {
+          acc' = nxt;
+        },
+        #scalarErr(atom) -> {
+          failed' = true;
+          fail_atom' = atom;
+        },
+      };
+    };
+    st2 = st1 with { stage2_invocations = p2.s2_calls };
+    if p2.failed { RecFuseEvalResult(outcome: #evalErr(p2.fail_atom), stats: st2) } else {
+      RecFuseEvalResult(outcome: #evalOk([p2.acc]), stats: st2)
+    }
+  },
+  #trmcTwoStage(_, stage2, _) -> {
+    p2 = loop idx {
+      initial .out: [int] = [];
+      initial .max_d = st1.max_stack_depth;
+      initial .s2_calls = 0;
+      initial .failed = false;
+      initial .fail_atom = 0;
+      while idx < mid.len && !failed;
+      max_d' = max(max_d, idx + 2);
+      s2_calls' = s2_calls + 1;
+      s2 = unpack_step(eval_stage(stage2, get_int(mid, idx, 0)));
+      if s2.tag == 1 {
+        out' = out.push(s2.val);
+      } else if s2.tag == 2 {
+        failed' = true;
+        fail_atom' = s2.val;
+      };
+    };
+    st2 = st1 with {
+      output_cell_allocs = p2.out.len,
+      stage2_invocations = p2.s2_calls,
+      max_stack_depth = p2.max_d,
+    };
+    if p2.failed { RecFuseEvalResult(outcome: #evalErr(p2.fail_atom), stats: st2) } else {
+      RecFuseEvalResult(outcome: #evalOk(p2.out), stats: st2)
+    }
+  },
+};
+
+/// Evaluates [spec] using unoptimized multi-pass reference semantics.
+///
+/// Materializes all intermediate cells between stages and tracks linear logical stack depth.
+///
+/// ## Params
+/// - [input]: Input element sequence.
+/// - [spec]: Workload `RecFuseChainSpec`.
+///
+/// ## Returns
+/// `RecFuseEvalResult` with reference outcome and statistics.
+eval_rec_fuse_reference(input: [int], spec: RecFuseChainSpec) -> RecFuseEvalResult {
+  stage1 = match spec { #deforestMapFold(s1, _, _) -> s1, #trmcTwoStage(s1, _, _) -> s1 };
+  // Pass 1: materialize stage-1 intermediate list with linear stack growth.
+  p1 = loop idx {
+    initial .mid: [int] = [];
+    initial .max_d = 1;
+    initial .failed = false;
+    initial .fail_atom = 0;
+    while idx < input.len && !failed;
+    max_d' = max(max_d, idx + 2);
+    s1 = unpack_step(eval_stage(stage1, get_int(input, idx, 0)));
+    if s1.tag == 1 {
+      mid' = mid.push(s1.val);
+    } else if s1.tag == 2 {
+      failed' = true;
+      fail_atom' = s1.val;
+    };
+  };
+  st1 = eval_stats_init() with { intermediate_cell_allocs = p1.mid.len, max_stack_depth = p1.max_d };
+  if p1.failed { RecFuseEvalResult(outcome: #evalErr(p1.fail_atom), stats: st1) } else {
+    eval_reference_pass2(p1.mid, spec, st1)
+  }
+}
+
+/// Zero-allocation single-pass deforested stream fold (`eval_rec_fuse_deforest_in_place`).
+///
+/// ## Params
+/// - [input]: Input element sequence.
+/// - [stage1]: Producer map/filter stage.
+/// - [fold_op]: Consumer fold combiner.
+/// - [init_acc]: Initial scalar accumulator.
+///
+/// ## Returns
+/// Record with `.outcome` (`RecFuseScalarOutcome`) and `.stats` (`RecFuseEvalStats`).
+eval_rec_fuse_deforest_in_place(
+  input: [int],
+  stage1: RecFuseStageOp,
+  fold_op: RecFuseFoldOp,
+  init_acc: int,
+) -> { outcome: RecFuseScalarOutcome, stats: RecFuseEvalStats } {
+  res = loop i {
+    initial .acc = init_acc;
+    initial .s2_calls = 0;
+    initial .failed = false;
+    initial .fail_atom = 0;
+    while i < input.len && !failed;
+    s1 = unpack_step(eval_stage(stage1, get_int(input, i, 0)));
+    if s1.tag == 1 {
+      s2_calls' = s2_calls + 1;
+      match eval_fold(fold_op, acc, s1.val) {
+        #scalarOk(nxt) -> {
+          acc' = nxt;
+        },
+        #scalarErr(atom) -> {
+          failed' = true;
+          fail_atom' = atom;
+        },
+      };
+    } else if s1.tag == 2 {
+      failed' = true;
+      fail_atom' = s1.val;
+    };
+  };
+  .outcome = if res.failed then #scalarErr(res.fail_atom) else #scalarOk(res.acc);
+  .stats = eval_stats_init() with { stage2_invocations = res.s2_calls };
+}
+
+/// Releases every cell reachable from [head] on mid-chain abort (`drop_chain`).
+///
+/// ## Params
+/// - [arena]: Owned `ValueHoleNode` arena.
+/// - [head]: Optional head index of partially built output chain.
+/// - [live_allocs]: Current live heap object count.
+///
+/// ## Returns
+/// Record with updated `.arena` and `.live_allocs`.
+local drop_chain(arena: [ValueHoleNode], head: OptInt, live_allocs: int) -> {
+  arena: [ValueHoleNode],
+  live_allocs: int,
+} {
+  res = loop {
+    initial .ar = arena;
+    initial cur: OptInt = head;
+    initial .live = live_allocs;
+    while !(cur is #none);
+    idx = match cur { #some(i) -> i, #none -> -1 };
+    nd = ar[idx] else #outOfBounds -> empty_hole_node();
+    ar' = set_hole_node(ar, idx, ValueHoleNode(head: nd.head, tail: #none, rc: 0));
+    live' = max(0, live - 1);
+    cur' = nd.tail;
+  };
+  .arena = res.ar;
+  .live_allocs = res.live;
+}
+
+/// Links newly emitted cell [z] into [arena] at [hole_owner], reusing [idx] when unique.
+///
+/// ## Params
+/// - [arena]: Owned `ValueHoleNode` arena.
+/// - [idx]: Source cell index.
+/// - [src_rc]: Source cell reference count.
+/// - [z]: Emitted stage-2 output payload.
+/// - [input_unique]: Whether unique in-place reuse is permitted.
+/// - [out_head]: Current output list head.
+/// - [hole_owner]: Current tail-hole owner cell.
+///
+/// ## Returns
+/// Record carrying updated `.arena`, `.out_head`, `.hole_owner`, and `.reused`.
+local trmc_emit_cell(
+  arena: [ValueHoleNode],
+  idx: int,
+  src_rc: int,
+  z: int,
+  input_unique: bool,
+  out_head: OptInt,
+  hole_owner: OptInt,
+) -> { arena: [ValueHoleNode], out_head: OptInt, hole_owner: OptInt, reused: bool } {
+  reused = input_unique && src_rc == 1;
+  cell_idx = if reused then idx else arena.len;
+  ar1 = if reused { set_hole_node(arena, idx, ValueHoleNode(head: z, tail: #none, rc: src_rc)) } else {
+    push_hole_node(arena, ValueHoleNode(head: z, tail: #none, rc: 1))
+  };
+  // Backpatch the previous cell's tail hole pointer or initialize list head.
+  match hole_owner {
+    #some(ho) -> {
+      prev = ar1[ho] else #outOfBounds -> empty_hole_node();
+      ar2 = set_hole_node(ar1, ho, ValueHoleNode(head: prev.head, tail: #some(cell_idx), rc: prev.rc));
+      .arena = ar2;
+      .out_head = out_head;
+      .hole_owner = #some(cell_idx);
+      .reused = reused;
+    },
+    #none -> {
+      .arena = ar1;
+      .out_head = #some(cell_idx);
+      .hole_owner = #some(cell_idx);
+      .reused = reused;
+    },
+  }
+}
+
+/// Zero-allocation in-place Value-Hole TRMC two-stage fused loop (`eval_rec_fuse_trmc_in_place`).
+///
+/// Reuses uniquely owned (`rc == 1`) cells in place when [input_unique] is `true`, and unwinds any partially
+/// constructed output chain with `live_objects == 0` upon early failure abort.
+///
+/// ## Params
+/// - [arena]: Pre-built `ValueHoleNode` arena.
+/// - [head]: Optional index of input list head.
+/// - [stage1]: First TRMC stage op.
+/// - [stage2]: Second TRMC stage op.
+/// - [input_unique]: `true` when input cells are uniquely owned (`rc == 1`).
+///
+/// ## Returns
+/// Record with updated `.arena`, `.outcome` (`RecFuseHeadOutcome`), and `.stats`.
+eval_rec_fuse_trmc_in_place(
+  arena: [ValueHoleNode],
+  head: OptInt,
+  stage1: RecFuseStageOp,
+  stage2: RecFuseStageOp,
+  input_unique: bool,
+) -> { arena: [ValueHoleNode], outcome: RecFuseHeadOutcome, stats: RecFuseEvalStats } {
+  res = loop {
+    initial .ar = arena;
+    initial cur: OptInt = head;
+    initial .out_head: OptInt = #none;
+    initial hole_owner: OptInt = #none;
+    initial .live = 0;
+    initial .out_allocs = 0;
+    initial .reuses = 0;
+    initial .s2_calls = 0;
+    initial .failed = false;
+    initial .fail_atom = 0;
+    while !(cur is #none) && !failed;
+    idx = match cur { #some(i) -> i, #none -> -1 };
+    nd = ar[idx] else #outOfBounds -> empty_hole_node();
+    cur' = nd.tail;
+    s1 = unpack_step(eval_stage(stage1, nd.head));
+    if s1.tag == 2 {
+      dropped = drop_chain(ar, out_head, live);
+      ar' = dropped.arena;
+      live' = dropped.live_allocs;
+      failed' = true;
+      fail_atom' = s1.val;
+    } else if s1.tag == 1 {
+      s2_calls' = s2_calls + 1;
+      s2 = unpack_step(eval_stage(stage2, s1.val));
+      if s2.tag == 2 {
+        dropped = drop_chain(ar, out_head, live);
+        ar' = dropped.arena;
+        live' = dropped.live_allocs;
+        failed' = true;
+        fail_atom' = s2.val;
+      } else if s2.tag == 1 {
+        st = trmc_emit_cell(ar, idx, nd.rc, s2.val, input_unique, out_head, hole_owner);
+        ar' = st.arena;
+        out_head' = st.out_head;
+        hole_owner' = st.hole_owner;
+        if st.reused {
+          reuses' = reuses + 1;
+        } else {
+          out_allocs' = out_allocs + 1;
+          live' = live + 1;
+        };
+      };
+    };
+  };
+  final_live = if res.failed then res.live else 0;
+  .arena = res.ar;
+  .outcome = if res.failed then #headErr(res.fail_atom) else #headOk(res.out_head);
+  .stats = RecFuseEvalStats(
+    intermediate_cell_allocs: 0,
+    output_cell_allocs: res.out_allocs,
+    in_place_reuses: res.reuses,
+    stage2_invocations: res.s2_calls,
+    max_stack_depth: 1,
+    live_objects: final_live,
+  );
+}
+
+/// Evaluates [spec] using single-pass fused `O(1)`-stack semantics (`eval_rec_fuse_fused`).
+///
+/// ## Params
+/// - [input]: Input element sequence.
+/// - [spec]: Workload `RecFuseChainSpec`.
+///
+/// ## Returns
+/// `RecFuseEvalResult` with fused outcome and statistics.
+eval_rec_fuse_fused(input: [int], spec: RecFuseChainSpec) -> RecFuseEvalResult = match spec {
+  #deforestMapFold(stage1, fold_op, init_acc) -> {
+    r = eval_rec_fuse_deforest_in_place(input, stage1, fold_op, init_acc);
+    out: RecFuseOutcome = match r.outcome { #scalarOk(v) -> #evalOk([v]), #scalarErr(a) -> #evalErr(a) };
+    RecFuseEvalResult(outcome: out, stats: r.stats)
+  },
+  #trmcTwoStage(stage1, stage2, input_unique) -> {
+    rc = if input_unique then 1 else 2;
+    arena0 = loop i {
+      initial .a: [ValueHoleNode] = [];
+      while i < input.len;
+      tl: OptInt = if i + 1 < input.len then #some(i + 1) else #none;
+      a' = push_hole_node(a, ValueHoleNode(head: get_int(input, i, 0), tail: tl, rc:));
+    }.a;
+    hd: OptInt = if input.len > 0 then #some(0) else #none;
+    r = eval_rec_fuse_trmc_in_place(arena0, hd, stage1, stage2, input_unique);
+    out: RecFuseOutcome = match r.outcome {
+      #headErr(a) -> #evalErr(a),
+      #headOk(start) -> {
+        xs = loop {
+          initial cur: OptInt = start;
+          initial .acc: [int] = [];
+          while !(cur is #none);
+          ci = match cur { #some(i) -> i, #none -> -1 };
+          nd = r.arena[ci] else #outOfBounds -> empty_hole_node();
+          acc' = acc.push(nd.head);
+          cur' = nd.tail;
+        }.acc;
+        #evalOk(xs)
+      },
+    };
+    RecFuseEvalResult(outcome: out, stats: r.stats)
+  },
+};
+
+/// Compares two `RecFuseOutcome` values for bit-for-bit equality.
+///
+/// ## Params
+/// - [a]: Reference outcome.
+/// - [b]: Fused outcome.
+///
+/// ## Returns
+/// `true` iff both succeeded with identical arrays or failed with the same atom ID.
+local outcomes_eq(a: RecFuseOutcome, b: RecFuseOutcome) -> bool = match a {
+  #evalOk(xa) -> match b { #evalOk(xb) -> ints_eq(xa, xb), _ -> false },
+  #evalErr(ea) -> match b { #evalErr(eb) -> ea == eb, _ -> false },
+};
+
+/// Checks bit-identical execution parity, `O(1)` stack depth, zero intermediate allocations, zero leaks, and
+/// unique in-place reuse (`verify_rec_fuse_chain_parity`).
+///
+/// ## Params
+/// - [input]: Input element sequence.
+/// - [spec]: Workload `RecFuseChainSpec`.
+///
+/// ## Returns
+/// `RecFuseParityReport` on verified parity, or `#parityMismatch(reason)` on divergence.
+verify_rec_fuse_chain_parity(input: [int], spec: RecFuseChainSpec) -> RecFuseParityReport | RecFuseError {
+  reference = eval_rec_fuse_reference(input, spec);
+  fused = eval_rec_fuse_fused(input, spec);
+  is_unique_trmc = match spec { #trmcTwoStage(_, _, u) -> u, _ -> false };
+  unique_in_place_ok = !is_unique_trmc || fused.stats.output_cell_allocs == 0;
+  if !outcomes_eq(reference.outcome, fused.outcome)
+    || fused.stats.max_stack_depth != 1
+    || fused.stats.intermediate_cell_allocs != 0
+    || fused.stats.live_objects != 0
+    || !unique_in_place_ok {
+    #parityMismatch("fused chain diverged from reference parity, O(1) stack, or 0-alloc/0-leak invariants")
+  } else { RecFuseParityReport(input_len: input.len, reference: reference.stats, fused: fused.stats) }
+}

@@ -1,0 +1,353 @@
+//! ZIR validation, alpha-invariant signature hashing, and static callee/external-effect extraction.
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/zir_extract.rs (`design/05-08 §2.2`).
+
+import driver.live_patch.code_table.{FnPatchSpec};
+
+import driver.live_patch.digest.{compute_sig_hash};
+
+import driver.live_patch.types.{LivePatchError};
+
+import driver.live_patch.zir_hash.{compute_local_func_alpha_hash};
+
+import driver.s2_core.types.{PortCaps, port_caps_deny_all};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{Hasher, hasher_with_domain};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import resolve.deps.sort.{sort_dedup_strs};
+
+import zir.arr.{get_int, get_str};
+
+import zir.hash_facts_core.{hash_type};
+
+import zir.ir.{Region, ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{RegionId};
+
+import zir.ir_ops.{ElseArm, NodeKind};
+
+/// Extracted per-function patch specification paired with direct callee names.
+///
+/// ## Fields
+/// - [spec]: Candidate [FnPatchSpec].
+/// - [callee_names]: Sorted unique direct callee names.
+struct ExtractedFnSpec { spec: FnPatchSpec, callee_names: [Utf8String] }
+
+/// Hashes a value list's static ZIR types into [h].
+local hash_value_type_list(h: Hasher, vals: [int], zir_mod: ZirModule, interner: StringInterner) -> Hasher {
+  h0 = h.write_u64(vals.len);
+  loop i {
+    initial .cur = h0;
+    while i < vals.len;
+    vid = get_int(vals, i, -1);
+    if vid >= 0 && vid < zir_mod.edge_facts.len {
+      cur' = match zir_mod.edge_facts[vid] { #outOfBounds -> cur, fact -> hash_type(cur, fact.ty, interner) };
+    };
+  }.cur
+}
+
+/// Computes canonical ZIR signature hash over function name, param/result types, effects, and [PortCaps].
+///
+/// ## Params
+/// - [name]: Function name.
+/// - [reg]: Entry [Region].
+/// - [zir_mod]: Enclosing [ZirModule].
+/// - [interner]: Symbol interner.
+/// - [reads_external]: Whether external port reads occur.
+/// - [writes_external]: Whether external port writes occur.
+/// - [caps]: Required [PortCaps].
+///
+/// ## Returns
+/// 256-bit signature [Digest].
+compute_zir_sig_hash(
+  name: Utf8String,
+  reg: Region,
+  zir_mod: ZirModule,
+  interner: StringInterner,
+  reads_external: bool,
+  writes_external: bool,
+  caps: PortCaps,
+) -> Digest {
+  sh0 = hasher_with_domain("zed.live_patch.zir_sig_types.v1").write_str(name);
+  sh1 = hash_value_type_list(sh0, reg.params, zir_mod, interner);
+  sh2 = hash_value_type_list(sh1, reg.results, zir_mod, interner);
+  canon_sig = name ++ ":" ++ sh2.finish.to_hex;
+  compute_sig_hash(canon_sig, reads_external, writes_external, caps)
+}
+
+/// Pushes child regions owned by [kind] onto [work].
+local push_child_regions(zir_mod: ZirModule, kind: NodeKind, work: [RegionId]) -> [RegionId] = match kind {
+  #lambda(body, _, _) -> work.push(body),
+  #theta(body) -> work.push(body),
+  #gamma(branches) -> match zir_region_pool_slice(zir_mod, branches) {
+    #none -> work,
+    #some(rs) -> work.concat(rs),
+  },
+  #parBool(_, _, branches) -> match zir_region_pool_slice(zir_mod, branches) {
+    #none -> work,
+    #some(rs) -> work.concat(rs),
+  },
+  #parFork(_, _, _, branches) -> match zir_region_pool_slice(zir_mod, branches) {
+    #none -> work,
+    #some(rs) -> work.concat(rs),
+  },
+  #dagSchedule(_, chunks, _) -> match zir_region_pool_slice(zir_mod, chunks) {
+    #none -> work,
+    #some(rs) -> work.concat(rs),
+  },
+  #elseHandle(body, arms, default_arm) -> {
+    arms_slice: [ElseArm] = match zir_else_arms(zir_mod, arms) { #none -> [], #some(as_) -> as_ };
+    w1 = loop i {
+      initial .acc = work.push(body);
+      while i < arms_slice.len;
+      acc' = match arms_slice[i] { #outOfBounds -> acc, arm -> acc.push(arm.handler) };
+    }.acc;
+    match default_arm { #none -> w1, #some(d) -> w1.push(d) }
+  },
+  _ -> work,
+};
+
+/// Effect and direct-callee scan summary for one function body.
+///
+/// ## Fields
+/// - [reads_external]: True if any `#read` or `#sync` port call exists.
+/// - [writes_external]: True if any `#push` or `#sync` port call exists.
+/// - [required_caps]: Inferred [PortCaps].
+/// - [callees]: Sorted unique direct callee names.
+struct FuncEffectScan {
+  reads_external: bool,
+  writes_external: bool,
+  required_caps: PortCaps,
+  callees: [Utf8String],
+}
+
+/// Maps a known standard port name into updated [PortCaps] or `#lpCapabilityDenied`.
+local enable_port_cap(caps: PortCaps, pname: Utf8String) -> #ok(PortCaps) | #err(LivePatchError) = if pname
+  == "stdin" { #ok(caps with { stdin = true }) } else if pname == "stdout" {
+  #ok(caps with { stdout = true })
+} else if pname == "stderr" { #ok(caps with { stderr = true }) } else if pname == "clock" {
+  #ok(caps with { clock = true })
+} else if pname == "log" { #ok(caps with { log = true }) } else {
+  #err(#lpCapabilityDenied("unmapped port `" ++ pname ++ "`"))
+};
+
+/// Scans one region's nodes for port effects, direct callees, and child regions.
+local scan_region_effects(
+  zir_mod: ZirModule,
+  nodes: [int],
+  func_names: [Utf8String],
+  interner: StringInterner,
+  reads: bool,
+  writes: bool,
+  caps: PortCaps,
+  callees: [Utf8String],
+  work: [RegionId],
+) -> (bool, bool, PortCaps, [Utf8String], [RegionId], LivePatchError | #none) {
+  nst = loop ni {
+    initial .nr = reads;
+    initial .nw = writes;
+    initial .nc = caps;
+    initial .ncal = callees;
+    initial .nwk = work;
+    initial .nerr: LivePatchError | #none = #none;
+    while ni < nodes.len && match nerr { #none -> true, _ -> false };
+    nid = get_int(nodes, ni, -1);
+    (r1, w1, c1, cal1, wk1, e1) = match zir_mod.nodes[nid] {
+      #outOfBounds -> (nr, nw, nc, ncal, nwk, nerr),
+      node -> match node.kind {
+        #apply(#direct(fid)) -> {
+          c_next = if fid >= 0 && fid < func_names.len { ncal.push(get_str(func_names, fid, "")) } else {
+            ncal
+          };
+          (nr, nw, nc, c_next, nwk, nerr)
+        },
+        #portCall(port, op) -> {
+          next_r = match op { #read -> true, #sync -> true, #push -> nr };
+          next_w = match op { #push -> true, #sync -> true, #read -> nw };
+          pname = interner_resolve_or_empty(interner, port);
+          match enable_port_cap(nc, pname) {
+            #err(e) -> (nr, nw, nc, ncal, nwk, e),
+            #ok(c2) -> (next_r, next_w, c2, ncal, nwk, nerr),
+          }
+        },
+        other -> (nr, nw, nc, ncal, push_child_regions(zir_mod, other, nwk), nerr),
+      },
+    };
+    nr' = r1;
+    nw' = w1;
+    nc' = c1;
+    ncal' = cal1;
+    nwk' = wk1;
+    nerr' = e1;
+  };
+  (nst.nr, nst.nw, nst.nc, nst.ncal, nst.nwk, nst.nerr)
+}
+
+/// Iteratively scans [body] for external port effects, required [PortCaps], and direct callees.
+///
+/// ## Params
+/// - [zir_mod]: Enclosing [ZirModule].
+/// - [body]: Entry [RegionId].
+/// - [func_names]: Resolved function names indexed by `FuncId`.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok(FuncEffectScan)` or `#err(LivePatchError)` on unmapped ports.
+scan_func_effects_and_callees(
+  zir_mod: ZirModule,
+  body: RegionId,
+  func_names: [Utf8String],
+  interner: StringInterner,
+) -> #ok(FuncEffectScan) | #err(LivePatchError) {
+  st = loop {
+    initial .reads = false;
+    initial .writes = false;
+    initial .caps = port_caps_deny_all();
+    initial .callees: [Utf8String] = [];
+    initial work: [RegionId] = [body];
+    initial .err: LivePatchError | #none = #none;
+    while work.len > 0 && match err { #none -> true, _ -> false };
+    (rest, rid) = work.pop() else #empty -> ([], -1);
+    (nr, nw, nc, ncal, nwk, ne) = match zir_mod.regions[rid] {
+      #outOfBounds -> (reads, writes, caps, callees, rest, err),
+      reg -> scan_region_effects(
+        zir_mod,
+        reg.nodes,
+        func_names,
+        interner,
+        reads,
+        writes,
+        caps,
+        callees,
+        rest,
+      ),
+    };
+    reads' = nr;
+    writes' = nw;
+    caps' = nc;
+    callees' = ncal;
+    work' = nwk;
+    err' = ne;
+  };
+  match st.err {
+    #none -> #ok(
+      FuncEffectScan(
+        reads_external: st.reads,
+        writes_external: st.writes,
+        required_caps: st.caps,
+        callees: sort_dedup_strs(st.callees),
+      ),
+    ),
+    e -> #err(e),
+  }
+}
+
+/// Extracts canonical per-function [ExtractedFnSpec] records from a validated [ZirModule].
+///
+/// ## Params
+/// - [zir_mod]: Validated [ZirModule].
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok([ExtractedFnSpec])` or `#err(LivePatchError)`.
+extract_validated_zir_specs(zir_mod: ZirModule, interner: StringInterner) -> #ok([ExtractedFnSpec])
+  | #err(LivePatchError) {
+  func_names = loop i {
+    initial .out: [Utf8String] = [];
+    while i < zir_mod.funcs.len;
+    name = match zir_mod.funcs[i] {
+      #outOfBounds -> "<anon>",
+      f -> interner_resolve_or_empty(interner, f.name),
+    };
+    out' = out.push(name);
+  }.out;
+  pass1 = loop i {
+    initial .sigs: [Digest] = [];
+    initial .scans: [FuncEffectScan] = [];
+    initial .err: LivePatchError | #none = #none;
+    while i < zir_mod.funcs.len && match err { #none -> true, _ -> false };
+    (next_sigs, next_scans, next_err) = match zir_mod.funcs[i] {
+      #outOfBounds -> (sigs, scans, err),
+      func -> match zir_mod.regions[func.body] {
+        #outOfBounds -> (sigs, scans, err),
+        reg -> match scan_func_effects_and_callees(zir_mod, func.body, func_names, interner) {
+          #err(e) -> (sigs, scans, e),
+          #ok(scan) -> {
+            sig = compute_zir_sig_hash(
+              get_str(func_names, i, "<anon>"),
+              reg,
+              zir_mod,
+              interner,
+              scan.reads_external,
+              scan.writes_external,
+              scan.required_caps,
+            );
+            (sigs.push(sig), scans.push(scan), err)
+          },
+        },
+      },
+    };
+    sigs' = next_sigs;
+    scans' = next_scans;
+    err' = next_err;
+  };
+  match pass1.err {
+    #none -> build_extracted_specs(zir_mod, interner, func_names, pass1.sigs, pass1.scans),
+    e -> #err(e),
+  }
+}
+
+/// Builds final [ExtractedFnSpec] array from precomputed signature digests and effect scans.
+local build_extracted_specs(
+  zir_mod: ZirModule,
+  interner: StringInterner,
+  func_names: [Utf8String],
+  sigs: [Digest],
+  scans: [FuncEffectScan],
+) -> #ok([ExtractedFnSpec]) | #err(LivePatchError) {
+  st = loop i {
+    initial .out: [ExtractedFnSpec] = [];
+    initial .err: LivePatchError | #none = #none;
+    while i < zir_mod.funcs.len && i < sigs.len && i < scans.len && match err { #none -> true, _ -> false };
+    (next_out, next_err) = match zir_mod.funcs[i] {
+      #outOfBounds -> (out, err),
+      func -> match compute_local_func_alpha_hash(zir_mod, interner, func.body, func_names, sigs) {
+        #err(e) -> (out, e),
+        #ok(alpha) -> {
+          sig = sigs[i] else #outOfBounds -> digest_zero();
+          scan = scans[i]
+            else #outOfBounds -> FuncEffectScan(
+              reads_external: false,
+              writes_external: false,
+              required_caps: port_caps_deny_all(),
+              callees: [],
+            );
+          nodes_len = match zir_mod.regions[func.body] { #outOfBounds -> 0, reg -> reg.nodes.len };
+          zdig = hasher_with_domain("zed.live_patch.verified_zir.v1")
+            .write_bytes(sig.as_bytes)
+            .write_bytes(alpha.as_bytes).finish;
+          spec = FnPatchSpec(
+            name: get_str(func_names, i, "<anon>"),
+            sig_hash: sig,
+            alpha_hash: alpha,
+            verified_zir_digest: zdig,
+            tier: #nativeCodePage,
+            required_caps: scan.required_caps,
+            reads_external: scan.reads_external,
+            writes_external: scan.writes_external,
+            code_bytes: nodes_len * 16 + 64,
+            callees: [],
+          );
+          (out.push(ExtractedFnSpec(spec:, callee_names: scan.callees)), err)
+        },
+      },
+    };
+    out' = next_out;
+    err' = next_err;
+  };
+  match st.err { #none -> #ok(st.out), e -> #err(e) }
+}

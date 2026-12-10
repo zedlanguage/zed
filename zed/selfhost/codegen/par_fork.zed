@@ -1,0 +1,367 @@
+//! Target-policy bridging, thunk declaration, and lowering for `ParFork` and `DagSchedule`.
+//!
+//! Mirrors: crates/zed-codegen/src/par_fork.rs
+
+import codegen.par_fork.dag.{define_one_dag_chunk_thunk, emit_dag_schedule};
+
+import codegen.par_fork.inline.{
+  DagChunkThunkMeta,
+  DagScheduleMeta,
+  ParForkLaneMeta,
+  ParForkLowerState,
+  ParForkMeta,
+  par_fork_lower_state_empty,
+};
+
+import codegen.par_fork.lower.{define_one_par_fork_thunk, emit_par_fork};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{ClifFunc, ClifModule, clif_emit};
+
+import codegen.s2_core.target.{
+  SpeculativeRejectReason,
+  SpeculativeSelectCandidate,
+  TargetKind,
+  TargetProfile,
+  evaluate_speculative_select,
+  target_profile,
+};
+
+import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.par_bool.{collect_branch_outer_captures};
+
+import zir.par_fork.{ParForkPlan};
+
+/// Target-checked speculative-select lowering verdict bridged to `SpeculationPolicy`.
+struct ParForkTargetDecision {
+  downgrade_to_sequential: bool,
+  reject_reason: #none | #some(SpeculativeRejectReason),
+}
+
+/// Collects every `DagSchedule` chunk result carrying untyped/atom/atom-union static types.
+collect_tainted_dag_results(zir: ZirModule, chunks: IdSpan) -> [ValueId] {
+  def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  chs: [RegionId] = match zir_region_pool_slice(zir, chunks) { #none -> [], #some(xs) -> xs };
+  loop ci {
+    initial .out: [ValueId] = [];
+    while ci < chs.len;
+    reg = zir.regions[chs[ci] else #outOfBounds -> -1] else #outOfBounds -> def_reg;
+    out' = loop ri {
+      initial .acc = out;
+      while ri < reg.results.len;
+      rv = reg.results[ri] else #outOfBounds -> -1;
+      tainted = match zir_edge_fact(zir, rv) {
+        #none -> true,
+        #some(ef) -> match ef.ty {
+          #unknown -> true,
+          #atomAny -> true,
+          #atomSym(_) -> true,
+          #union(arms) -> loop ai {
+            initial .hit = false;
+            while ai < arms.len && !hit;
+            t = arms[ai] else #outOfBounds -> #unknown;
+            is_a = match t { #atomAny -> true, #atomSym(_) -> true, _ -> false };
+            if is_a {
+              hit' = true;
+            };
+          }.hit,
+          _ -> false,
+        },
+      };
+      if tainted {
+        acc' = acc.push(rv);
+      };
+    }.acc;
+  }.out
+}
+
+/// Validates a `ParFork` (`SpeculativeSelect`) plan against `evaluate_speculative_select`.
+validate_speculative_select_for_target(
+  profile: TargetProfile,
+  plan: ParForkPlan,
+  spec_arm_mask: int,
+  arm_count: int,
+  no_speculate: bool,
+) -> ParForkTargetDecision {
+  cond_est_us = match plan.branch_quanta[0] { #outOfBounds -> 0, q -> q.work_ub_us };
+  arm_est_us = loop i {
+    initial .mx = 0;
+    while i + 1 < plan.branch_quanta.len;
+    bit_on = i < 32 && bitAnd(spec_arm_mask, shl(1, i)) != 0;
+    if bit_on {
+      w = match plan.branch_quanta[i + 1] { #outOfBounds -> 0, q -> q.work_ub_us };
+      if w > mx {
+        mx' = w;
+      };
+    };
+  }.mx;
+  cand = SpeculativeSelectCandidate(
+    is_cryptosafe_or_secret: plan.cryptosafe,
+    has_external_side_effect: false,
+    guard_independent_trap_free: true,
+    disabled_by_flag: no_speculate || spec_arm_mask == 0,
+    cond_est_us:,
+    arm_est_us:,
+    arm_count: if arm_count > 255 then 255 else arm_count,
+    mem_headroom_pct_needed: plan.spec_mem_headroom_pct,
+  );
+  match evaluate_speculative_select(profile, cand) {
+    #ok -> ParForkTargetDecision(downgrade_to_sequential: false, reject_reason: #none),
+    #err(reason) -> ParForkTargetDecision(downgrade_to_sequential: true, reject_reason: #some(reason)),
+  }
+}
+
+/// Audits every `ParFork` (`SpeculativeSelect`) node in [zir] against `target_profile(target)`.
+validate_module_par_fork_policy(zir: ZirModule, target: TargetKind, no_speculate: bool) -> [(
+  NodeId,
+  ParForkTargetDecision,
+)] {
+  profile = target_profile(target);
+  plan_idx = loop i {
+    initial .m: int ->? int = Map();
+    while i < zir.par_fork_plans.len;
+    nid = match zir.par_fork_plans[i] { #outOfBounds -> -1, p -> p.node };
+    if nid >= 0 {
+      m' = m.set(nid, i);
+    };
+  }.m;
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop nid {
+    initial .out: [(NodeId, ParForkTargetDecision)] = [];
+    while nid < zir.nodes.len;
+    nd = zir.nodes[nid] else #outOfBounds -> def_nd;
+    dec_opt: #none | #some(ParForkTargetDecision) = match nd.kind {
+      #parFork(jm, _, mask, branches) -> if jm == #speculativeSelect {
+        match plan_idx.get(nid) {
+          #notFound -> #none,
+          pi -> match zir.par_fork_plans[pi] {
+            #outOfBounds -> #none,
+            plan -> {
+              bc = match zir_region_pool_slice(zir, branches) { #none -> 0, #some(xs) -> xs.len };
+              ac = if bc > 0 then bc - 1 else 0;
+              #some(validate_speculative_select_for_target(profile, plan, mask, ac, no_speculate))
+            },
+          },
+        }
+      } else { #none },
+      _ -> #none,
+    };
+    out' = match dec_opt { #some(dec) -> out.push((nid, dec)), #none -> out };
+  }.out
+}
+
+/// Declares local thunks and capture environments for every parallel `ParFork`/`DagSchedule`.
+declare_par_fork_thunks(zir: ZirModule) -> ParForkLowerState {
+  hr_map = loop i {
+    initial .m: int ->? int = Map();
+    while i < zir.par_fork_plans.len;
+    m' = match zir.par_fork_plans[i] { #outOfBounds -> m, p -> m.set(p.node, p.spec_mem_headroom_pct) };
+  }.m;
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  loop nid {
+    initial .st = par_fork_lower_state_empty();
+    while nid < zir.nodes.len;
+    nd = zir.nodes[nid] else #outOfBounds -> def_nd;
+    st' = declare_one_par_node(zir, nid, nd.kind, hr_map, st);
+  }.st
+}
+
+/// Declares thunks for one node [nid] when parallel `ParFork` or `DagSchedule`.
+local declare_one_par_node(
+  zir: ZirModule,
+  nid: NodeId,
+  kind: NodeKind,
+  hr_map: int ->? int,
+  st: ParForkLowerState,
+) -> ParForkLowerState {
+  all_ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+  match kind {
+    #parFork(_, fmode, _, branches) -> if fmode == #inline { st } else {
+      fwd = if fmode == #guarded then all_ins.slice(1, all_ins.len) else all_ins;
+      brs: [RegionId] = match zir_region_pool_slice(zir, branches) { #none -> [], #some(xs) -> xs };
+      (env, lanes) = collect_lanes(zir, nid, fwd, brs);
+      idx = st.forks.len;
+      meta = ParForkMeta(
+        node: nid,
+        lanes:,
+        env_values: env,
+        fwd_len: fwd.len,
+        headroom_pct: hr_map.get(nid) else #notFound -> 25,
+      );
+      st with { forks = st.forks.push(meta), fork_by_node = st.fork_by_node.set(nid, idx) }
+    },
+    #dagSchedule(fmode, chunks, _) -> if fmode == #inline { st } else {
+      outer = if fmode == #guarded then all_ins.slice(1, all_ins.len) else all_ins;
+      chs: [RegionId] = match zir_region_pool_slice(zir, chunks) { #none -> [], #some(xs) -> xs };
+      (env, cmetas) = collect_chunks(zir, nid, outer, chs);
+      idx = st.dags.len;
+      meta = DagScheduleMeta(node: nid, chunks: cmetas, env_values: env);
+      st with { dags = st.dags.push(meta), dag_by_node = st.dag_by_node.set(nid, idx) }
+    },
+    _ -> st,
+  }
+}
+
+/// Collects deduplicated env slots and lane metas for a `ParFork` node.
+local collect_lanes(zir: ZirModule, nid: NodeId, fwd: [ValueId], brs: [RegionId]) -> (
+  [ValueId],
+  [ParForkLaneMeta],
+) {
+  s0 = loop i {
+    initial .m: int ->? int = Map();
+    while i < fwd.len;
+    v = fwd[i] else #outOfBounds -> -1;
+    if !m.contains(v) {
+      m' = m.set(v, i);
+    };
+  }.m;
+  st = loop li {
+    initial .env = fwd;
+    initial slot_of = s0;
+    initial .lanes: [ParForkLaneMeta] = [];
+    while li < brs.len;
+    br = brs[li] else #outOfBounds -> 0;
+    outer = collect_branch_outer_captures(zir, br);
+    bs = loop oi {
+      initial .e = env;
+      initial .sm = slot_of;
+      initial .ob: [(int, ValueId)] = [];
+      while oi < outer.len;
+      vid = outer[oi] else #outOfBounds -> -1;
+      (slot, e2, sm2) = match sm.get(vid) {
+        #notFound -> {
+          nxt = e.len;
+          (nxt, e.push(vid), sm.set(vid, nxt))
+        },
+        s -> (s, e, sm),
+      };
+      e' = e2;
+      sm' = sm2;
+      ob' = ob.push((slot, vid));
+    };
+    env' = bs.e;
+    slot_of' = bs.sm;
+    sym = "zed_par_fork_" ++ int_str(nid) ++ "_" ++ int_str(li);
+    lanes' = lanes.push(ParForkLaneMeta(branch: br, symbol: sym, outer_bindings: bs.ob));
+  };
+  (st.env, st.lanes)
+}
+
+/// Collects deduplicated env slots and chunk metas for a `DagSchedule` node.
+local collect_chunks(zir: ZirModule, nid: NodeId, outer_ins: [ValueId], chs: [RegionId]) -> (
+  [ValueId],
+  [DagChunkThunkMeta],
+) {
+  s0 = loop i {
+    initial .m: int ->? int = Map();
+    while i < outer_ins.len;
+    v = outer_ins[i] else #outOfBounds -> -1;
+    if !m.contains(v) {
+      m' = m.set(v, i);
+    };
+  }.m;
+  st = loop ci {
+    initial .env = outer_ins;
+    initial slot_of = s0;
+    initial .chunks: [DagChunkThunkMeta] = [];
+    while ci < chs.len;
+    ch = chs[ci] else #outOfBounds -> 0;
+    outer = collect_branch_outer_captures(zir, ch);
+    bs = loop oi {
+      initial .e = env;
+      initial .sm = slot_of;
+      initial .ob: [(int, ValueId)] = [];
+      while oi < outer.len;
+      vid = outer[oi] else #outOfBounds -> -1;
+      (slot, e2, sm2) = match sm.get(vid) {
+        #notFound -> {
+          nxt = e.len;
+          (nxt, e.push(vid), sm.set(vid, nxt))
+        },
+        s -> (s, e, sm),
+      };
+      e' = e2;
+      sm' = sm2;
+      ob' = ob.push((slot, vid));
+    };
+    env' = bs.e;
+    slot_of' = bs.sm;
+    sym = "zed_dag_chunk_" ++ int_str(nid) ++ "_" ++ int_str(ci);
+    chunks' = chunks.push(DagChunkThunkMeta(region: ch, symbol: sym, outer_bindings: bs.ob));
+  };
+  (st.env, st.chunks)
+}
+
+/// Defines every declared `ParFork` and `DagSchedule` thunk inside [m].
+define_par_fork_thunks(m: ClifModule, state: ParForkLowerState) -> ClifModule {
+  def_fm: ParForkMeta = ParForkMeta(node: -1, lanes: [], env_values: [], fwd_len: 0, headroom_pct: 25);
+  def_ln: ParForkLaneMeta = ParForkLaneMeta(branch: 0, symbol: "", outer_bindings: []);
+  m1 = loop fi {
+    initial .cur = m;
+    while fi < state.forks.len;
+    meta = state.forks[fi] else #outOfBounds -> def_fm;
+    cur' = loop li {
+      initial .c2 = cur;
+      while li < meta.lanes.len;
+      lane = meta.lanes[li] else #outOfBounds -> def_ln;
+      c2' = define_one_par_fork_thunk(c2, meta, li, lane);
+    }.c2;
+  }.cur;
+  def_dm: DagScheduleMeta = DagScheduleMeta(node: -1, chunks: [], env_values: []);
+  def_ch: DagChunkThunkMeta = DagChunkThunkMeta(region: 0, symbol: "", outer_bindings: []);
+  loop di {
+    initial .cur = m1;
+    while di < state.dags.len;
+    meta = state.dags[di] else #outOfBounds -> def_dm;
+    cur' = loop ci {
+      initial .c2 = cur;
+      while ci < meta.chunks.len;
+      ch = meta.chunks[ci] else #outOfBounds -> def_ch;
+      c2' = define_one_dag_chunk_thunk(c2, meta.node, ci, ch);
+    }.c2;
+  }.cur
+}
+
+/// Lowers `ParFork` or `DagSchedule` node [nid] into CLIF SSA on [f].
+emit_par_fork_or_dag(
+  zir: ZirModule,
+  state: ParForkLowerState,
+  f: ClifFunc,
+  nid: NodeId,
+  kind: NodeKind,
+  outputs: [ValueId],
+  has_active_fuel: bool,
+) -> ClifFunc {
+  match kind {
+    #parFork(jm, fm, mask, brs) -> emit_par_fork(
+      zir,
+      state,
+      f,
+      nid,
+      jm,
+      fm,
+      mask,
+      brs,
+      outputs,
+      has_active_fuel,
+    ),
+    #dagSchedule(fm, _, sidx) -> emit_dag_schedule(zir, state, f, nid, fm, sidx, outputs, has_active_fuel),
+    _ -> clif_emit(f, "  ; unexpected non-fork node"),
+  }
+}

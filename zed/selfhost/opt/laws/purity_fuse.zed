@@ -1,0 +1,177 @@
+//! Per-node plain producer-consumer fusion safety classifiers for `laws/purity_cache.zed`.
+//!
+//! Mirrors: crates/zed-opt/src/laws/purity_cache.rs (`node_plain_fuse_safe`, `prim_plain_fuse_safe`).
+//!
+//! ## Invariants
+//! - A node is plain-fuse-safe iff every output edge is `#pure`, has no static failure atom, and has a
+//!   non-atom-admitting type.
+//! - `#portCall`, `#theta`, and `#elseHandle` are never plain-fuse-safe.
+
+import opt.laws.op_mask.{
+  default_remap_info,
+  edge_fact_of,
+  node_inputs_arr,
+  node_outputs_arr,
+  region_slice_arr,
+  type_admits_atom_impl,
+};
+
+import opt.laws.purity_node.{
+  all_regions_true,
+  lambda_body_of_raw,
+  node_pure_total_with_table,
+  remap_closures_satisfy,
+  static_failure_atom_raw,
+};
+
+import verify.domain_fact_problems.{proved_nonzero_int_value};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.hash.util.{default_node};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Checks whether primitive [op] on [nid] is safe for plain producer-consumer fusion.
+local prim_plain_fuse_safe(
+  m: ZirModule,
+  value_producer: [int],
+  value_const: [int],
+  remap_by_node: [int],
+  nid: int,
+  op: PrimOp,
+  region_pure: [bool],
+  fuse_no_fail: [bool],
+) -> bool {
+  ins = node_inputs_arr(m, nid);
+  match op {
+    #reindex -> {
+      ridx = get_int(remap_by_node, nid, -1);
+      info = m.remaps[ridx] else #outOfBounds -> default_remap_info();
+      ridx >= 0
+        && ridx < m.remaps.len
+        && !info.may_collide
+        && remap_closures_satisfy(m, value_producer, ins, fuse_no_fail)
+    },
+    #group -> {
+      ridx = get_int(remap_by_node, nid, -1);
+      info = m.remaps[ridx] else #outOfBounds -> default_remap_info();
+      ridx >= 0
+        && ridx < m.remaps.len
+        && !info.may_collide
+        && remap_closures_satisfy(m, value_producer, ins, fuse_no_fail)
+    },
+    #discard -> {
+      ridx = get_int(remap_by_node, nid, -1);
+      info = m.remaps[ridx] else #outOfBounds -> default_remap_info();
+      ridx >= 0
+        && ridx < m.remaps.len
+        && !info.may_collide
+        && remap_closures_satisfy(m, value_producer, ins, fuse_no_fail)
+    },
+    #classes -> {
+      ridx = get_int(remap_by_node, nid, -1);
+      info = m.remaps[ridx] else #outOfBounds -> default_remap_info();
+      ridx >= 0
+        && ridx < m.remaps.len
+        && !info.may_collide
+        && remap_closures_satisfy(m, value_producer, ins, fuse_no_fail)
+    },
+    #seqSort -> ins.len <= 2
+      || {
+        b = lambda_body_of_raw(m, value_producer, get_int(ins, 2, -1));
+        b >= 0 && get_bool(fuse_no_fail, b, false)
+      },
+    _ -> if node_pure_total_with_table(m, value_producer, value_const, remap_by_node, nid, region_pure) {
+      true
+    } else if (op is #div || op is #mod) && ins.len >= 2 {
+      !(proved_nonzero_int_value(m, get_int(ins, 1, -1)) is #none)
+    } else { false },
+  }
+}
+
+/// Checks whether all output edges of [nid] are `#pure` and statically atom-free.
+local outputs_atom_free_pure(m: ZirModule, value_producer: [int], nid: int) -> bool {
+  outs = node_outputs_arr(m, nid);
+  loop i {
+    initial .ok = true;
+    while i < outs.len && ok;
+    ov = get_int(outs, i, -1);
+    if ov < 0 || ov >= m.edge_facts.len {
+      ok' = false;
+    } else {
+      ef = edge_fact_of(m, ov);
+      if !(ef.purity is #pure)
+        || !(static_failure_atom_raw(m, value_producer, ov) is #none)
+        || type_admits_atom_impl(ef.ty) {
+        ok' = false;
+      };
+    };
+  }.ok
+}
+
+/// Checks whether node [nid] is safe inside a plain-fusable loop body.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [value_producer]: Dense `ValueId -> NodeId` table.
+/// - [value_const]: Dense `ValueId -> ConstId` table.
+/// - [remap_by_node]: Dense `NodeId -> remap index` table.
+/// - [nid]: Target `NodeId`.
+/// - [region_pure]: Memoized `region_pure_total` table.
+/// - [fuse_no_fail]: Memoized `fuse_region_cannot_fail` table.
+/// - [func_no_fail]: Per-function `fuse_region_cannot_fail` table.
+/// - [plain_safe]: Memoized `region_plain_fuse_safe` table.
+///
+/// ## Returns
+/// `true` iff [nid] is plain-fuse-safe.
+node_plain_fuse_safe(
+  m: ZirModule,
+  value_producer: [int],
+  value_const: [int],
+  remap_by_node: [int],
+  nid: int,
+  region_pure: [bool],
+  fuse_no_fail: [bool],
+  func_no_fail: [bool],
+  plain_safe: [bool],
+) -> bool = if nid < 0 || nid >= m.nodes.len || !outputs_atom_free_pure(m, value_producer, nid) {
+  false
+} else {
+  nd = m.nodes[nid] else #outOfBounds -> default_node();
+  match nd.kind {
+    #returnNode -> true,
+    #constVal(_) -> true,
+    #loadParam(_) -> true,
+    #portCall(_, _) -> false,
+    #theta(_) -> false,
+    #elseHandle(_, _, _) -> false,
+    #lambda(body, _, _) -> get_bool(plain_safe, body, false),
+    #gamma(brs) -> all_regions_true(region_slice_arr(m, brs), plain_safe),
+    #parBool(_, _, brs) -> all_regions_true(region_slice_arr(m, brs), plain_safe),
+    #parFork(_, _, _, brs) -> all_regions_true(region_slice_arr(m, brs), plain_safe),
+    #dagSchedule(_, chunks, _) -> all_regions_true(region_slice_arr(m, chunks), plain_safe),
+    #apply(target) -> match target {
+      #direct(fid) -> get_bool(func_no_fail, fid, false),
+      #indirect -> {
+        ins = node_inputs_arr(m, nid);
+        if ins.len == 0 { false } else {
+          b = lambda_body_of_raw(m, value_producer, get_int(ins, 0, -1));
+          b >= 0 && get_bool(fuse_no_fail, b, false)
+        }
+      },
+    },
+    #prim(op) -> prim_plain_fuse_safe(
+      m,
+      value_producer,
+      value_const,
+      remap_by_node,
+      nid,
+      op,
+      region_pure,
+      fuse_no_fail,
+    ),
+  }
+};

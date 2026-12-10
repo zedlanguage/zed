@@ -1,0 +1,238 @@
+//! Pure-Zed runtime shims for `Utf8String` codepoint, char, slice, byte, and UTF-8 validation ops.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_str.rs
+
+import codegen.rt_owned.{user_atom_id_of, word_to_int};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.bytes.{heap_alloc_bytes, heap_bytes_slice_from_ptr};
+
+import rt.heap.{heap_retain_live};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of};
+
+import rt.rope.{heap_alloc_rope_str, heap_rope_byte_len, heap_rope_char_len, heap_rope_to_utf8_bytes};
+
+import rt.rope_ops.{heap_rope_slice_chars};
+
+import rt.word.{Word, word_atom, word_int};
+
+import zir.bytes.{byte_list_to_str};
+
+/// Returns `true` iff [cp] is a valid Unicode scalar value (`0..=0xD7FF` or `0xE000..=0x10FFFF`).
+///
+/// ## Params
+/// - [cp]: Candidate integer codepoint.
+///
+/// ## Returns
+/// `true` for valid Unicode scalars.
+local is_unicode_scalar(cp: int) -> bool {
+  cp >= 0 && cp <= 55295 || cp >= 57344 && cp <= 1114111
+}
+
+/// Constructs a single-scalar `Utf8String` rope from integer codepoint [cp_w].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [atoms]: Built-in [AtomTable].
+/// - [cp_w]: Codepoint word.
+///
+/// ## Returns
+/// Pair `(updated_heap, rope_or_atom_word)`.
+zed_jit_str_from_codepoint_owned(heap: RtHeap, atoms: AtomTable, cp_w: Word) -> (RtHeap, Word) {
+  match user_atom_id_of(heap, cp_w) {
+    #some(_) -> (heap_retain_live(heap, cp_w), cp_w),
+    #none -> match word_to_int(heap, cp_w) {
+      #none -> (heap, word_atom(atoms.type_mismatch)),
+      #some(cp) -> if !is_unicode_scalar(cp) { (heap, word_atom(atoms.invalid)) } else {
+        s = if cp >= 0 && cp <= 55295 { from_codepoint(cp) } else if cp >= 57344 && cp <= 1114111 {
+          from_codepoint(cp)
+        } else { "" };
+        match heap_alloc_rope_str(heap, s) {
+          #rtErr(_) -> (heap, word_atom(atoms.alloc_failed)),
+          pair -> pair,
+        }
+      },
+    },
+  }
+}
+
+/// Returns the single-character `Utf8String` at scalar index [idx_w] in rope [s_w].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [atoms]: Built-in [AtomTable].
+/// - [s_w]: Rope word.
+/// - [idx_w]: Character index word.
+///
+/// ## Returns
+/// Pair `(updated_heap, single_char_rope_or_atom)`.
+zed_jit_str_char_at_owned(heap: RtHeap, atoms: AtomTable, s_w: Word, idx_w: Word) -> (RtHeap, Word) {
+  match user_atom_id_of(heap, s_w) {
+    #some(_) -> (heap_retain_live(heap, s_w), s_w),
+    #none -> match user_atom_id_of(heap, idx_w) {
+      #some(_) -> (heap_retain_live(heap, idx_w), idx_w),
+      #none -> match word_to_int(heap, idx_w) {
+        #none -> (heap, word_atom(atoms.type_mismatch)),
+        #some(idx) -> match heap_rope_char_len(heap, s_w) {
+          #rtErr(_) -> (heap, word_atom(atoms.type_mismatch)),
+          n -> if idx < 0 || idx >= n { (heap, word_atom(atoms.out_of_bounds)) } else {
+            match heap_rope_slice_chars(heap, s_w, idx, idx + 1) {
+              #rtErr(_) -> (heap, word_atom(atoms.out_of_bounds)),
+              pair -> pair,
+            }
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Slices rope [s_w] across scalar indices `[start..end)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [atoms]: Built-in [AtomTable].
+/// - [s_w]: Rope word.
+/// - [start_w]: Start scalar index word.
+/// - [end_w]: Exclusive end scalar index word.
+///
+/// ## Returns
+/// Pair `(updated_heap, sliced_rope_or_atom)`.
+zed_jit_str_slice_owned(heap: RtHeap, atoms: AtomTable, s_w: Word, start_w: Word, end_w: Word) -> (
+  RtHeap,
+  Word,
+) {
+  match word_to_int(heap, start_w) {
+    #none -> (heap, word_atom(atoms.type_mismatch)),
+    #some(lo) -> match word_to_int(heap, end_w) {
+      #none -> (heap, word_atom(atoms.type_mismatch)),
+      #some(hi) -> match heap_rope_char_len(heap, s_w) {
+        #rtErr(_) -> (heap, word_atom(atoms.type_mismatch)),
+        n -> if lo < 0 || hi < lo || hi > n { (heap, word_atom(atoms.out_of_bounds)) } else {
+          match heap_rope_slice_chars(heap, s_w, lo, hi) {
+            #rtErr(_) -> (heap, word_atom(atoms.out_of_bounds)),
+            pair -> pair,
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Reads the raw UTF-8 byte at offset [idx_w] in rope [s_w].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [atoms]: Built-in [AtomTable].
+/// - [s_w]: Rope word.
+/// - [idx_w]: Byte offset word.
+///
+/// ## Returns
+/// Byte integer word (`0..=255`) or failure atom word.
+zed_jit_str_byte_at(heap: RtHeap, atoms: AtomTable, s_w: Word, idx_w: Word) -> Word {
+  match user_atom_id_of(heap, s_w) {
+    #some(_) -> s_w,
+    #none -> match user_atom_id_of(heap, idx_w) {
+      #some(_) -> idx_w,
+      #none -> match word_to_int(heap, idx_w) {
+        #none -> word_atom(atoms.type_mismatch),
+        #some(idx) -> match heap_rope_to_utf8_bytes(heap, s_w) {
+          #rtErr(_) -> word_atom(atoms.type_mismatch),
+          bs -> if idx < 0 || idx >= bs.len { word_atom(atoms.out_of_bounds) } else {
+            word_int(bs[idx] else #outOfBounds -> 0)
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Returns the Unicode scalar count of rope [s_w].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [atoms]: Built-in [AtomTable].
+/// - [s_w]: Rope word.
+///
+/// ## Returns
+/// Character length word or failure atom word.
+zed_jit_str_len(heap: RtHeap, atoms: AtomTable, s_w: Word) -> Word {
+  match user_atom_id_of(heap, s_w) {
+    #some(_) -> s_w,
+    #none -> match heap_rope_char_len(heap, s_w) {
+      #rtErr(_) -> word_atom(atoms.type_mismatch),
+      n -> word_int(n),
+    },
+  }
+}
+
+/// Returns the UTF-8 byte length of rope [s_w].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [atoms]: Built-in [AtomTable].
+/// - [s_w]: Rope word.
+///
+/// ## Returns
+/// Byte length word or failure atom word.
+zed_jit_str_byte_len(heap: RtHeap, atoms: AtomTable, s_w: Word) -> Word {
+  match user_atom_id_of(heap, s_w) {
+    #some(_) -> s_w,
+    #none -> match heap_rope_byte_len(heap, s_w) {
+      #rtErr(_) -> word_atom(atoms.type_mismatch),
+      n -> word_int(n),
+    },
+  }
+}
+
+/// Converts rope [s_w] into an immutable `Bytes` buffer in [heap].
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [atoms]: Built-in [AtomTable].
+/// - [s_w]: Rope word.
+///
+/// ## Returns
+/// Pair `(updated_heap, bytes_or_atom_word)`.
+zed_jit_str_bytes_owned(heap: RtHeap, atoms: AtomTable, s_w: Word) -> (RtHeap, Word) {
+  match user_atom_id_of(heap, s_w) {
+    #some(_) -> (heap_retain_live(heap, s_w), s_w),
+    #none -> match heap_rope_to_utf8_bytes(heap, s_w) {
+      #rtErr(_) -> (heap, word_atom(atoms.type_mismatch)),
+      bs -> match heap_alloc_bytes(heap, bs) {
+        #rtErr(_) -> (heap, word_atom(atoms.alloc_failed)),
+        pair -> pair,
+      },
+    },
+  }
+}
+
+/// Strictly validates UTF-8 bytes [bs_w] and allocates a `Utf8String` rope (`#badEncoding` on invalid UTF-8).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [atoms]: Built-in [AtomTable].
+/// - [bs_w]: `Bytes` buffer or slice word.
+///
+/// ## Returns
+/// Pair `(updated_heap, rope_or_atom_word)`.
+zed_jit_str_from_bytes_owned(heap: RtHeap, atoms: AtomTable, bs_w: Word) -> (RtHeap, Word) {
+  match user_atom_id_of(heap, bs_w) {
+    #some(_) -> (heap_retain_live(heap, bs_w), bs_w),
+    #none -> match heap_ptr_of(bs_w) {
+      #rtErr(_) -> (heap, word_atom(atoms.type_mismatch)),
+      addr -> {
+        bs = heap_bytes_slice_from_ptr(heap, addr);
+        match byte_list_to_str(bs) {
+          #badEncoding -> (heap, word_atom(atoms.bad_encoding)),
+          txt -> match heap_alloc_rope_str(heap, txt) {
+            #rtErr(_) -> (heap, word_atom(atoms.alloc_failed)),
+            pair -> pair,
+          },
+        }
+      },
+    },
+  }
+}

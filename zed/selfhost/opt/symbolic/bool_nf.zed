@@ -1,0 +1,423 @@
+//! Disjunctive and Conjunctive Normal Forms (`dnf`, `cnf`) with pre-allocation budget refusal.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/bool_nf.rs (`§9.2`) in pure `SyntaxMode::DotAssign` Zed, refusing
+//! potentially failing operands (`MayFailOperand`) and pre-checking clause blowup before allocation
+//! (`BudgetExceeded`).
+//!
+//! Invariants: clause lists stay canonical (sorted, deduplicated, no complementary pair), so DNF and CNF of
+//! equal NNF inputs are equal lists; every concatenation and distribution predicts its output size and
+//! refuses with `BudgetExceeded` before allocating when the prediction exceeds `budget.limit`; operands that
+//! may fail are refused with `MayFailOperand`. Complexity: postorder evaluation visits each node once; a
+//! distribution step costs $O(|l| \cdot |r|)$ clause merges and is bounded by the budget.
+
+import hash.digest.{digest_zero};
+
+import opt.symbolic.arena.{SymArena, sym_and, sym_arena_digest, sym_arena_get, sym_not, sym_or};
+
+import opt.symbolic.arena_node.{SymNode, sn_and, sn_not, sn_or, sn_xor};
+
+import opt.symbolic.arena_ops.{sym_may_fail_expr};
+
+import opt.symbolic.arena_pred.{
+  SymTransformOutcome,
+  bool_const,
+  is_bool_false,
+  is_bool_true,
+  sym_outcome_err,
+  sym_outcome_ok,
+};
+
+import opt.symbolic.assumptions.{BinderAssumptions};
+
+import opt.symbolic.bool_clause.{
+  Clause,
+  ClauseList,
+  clause_empty,
+  clause_list_empty,
+  cset_insert,
+  cset_new,
+  lit_complement,
+  lit_empty,
+  lit_neg,
+  lit_pos,
+  merge_clause,
+  sort_clauses,
+};
+
+import opt.symbolic.bool_nnf.{
+  check_bool_carrier,
+  compute_nnf,
+  fold_assoc_bin,
+  make_bool_result,
+  postorder_bool,
+};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  WorkBudget,
+  ref_budget_exceeded,
+  ref_invalid_sym_id,
+  ref_may_fail_operand,
+  refusal_is_err,
+  refusal_ok,
+  rule_bool_cnf,
+  rule_bool_dnf,
+};
+
+import zir.arr.{get_int};
+
+/// Memo table mapping `SymId` to evaluated `ClauseList` in $O(1)$ lookup time.
+///
+/// ## Fields
+/// - [idx]: `Map(int, int)` from `SymId` to dense slot in [lists].
+/// - [lists]: dense array of `ClauseList`s.
+struct ClauseMemo { idx: Map(int, int), lists: [ClauseList] }
+
+/// Inserts `(id -> cl)` into [m].
+local cmemo_insert(m: ClauseMemo, id: int, cl: ClauseList) -> ClauseMemo {
+  slot = m.lists.len;
+  ClauseMemo(idx: m.idx.set(id, slot), lists: m.lists.push(cl))
+}
+
+/// Looks up the clause array for [id] in [m], returning `[]` when absent.
+local cmemo_get(m: ClauseMemo, id: int) -> [Clause] {
+  slot = m.idx.get(id) else #notFound -> -1;
+  if slot >= 0 { (m.lists[slot] else #outOfBounds -> clause_list_empty()).clauses } else { [] }
+}
+
+/// Concatenates and deduplicates clause lists [lhs] and [rhs] with pre-allocation budget guard.
+///
+/// ## Params
+/// - [lhs]: left clause array.
+/// - [rhs]: right clause array.
+/// - [op_name]: `"dnf"` or `"cnf"` for refusal reporting.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(sorted_clauses, refusal)`.
+local concat_clauses(lhs: [Clause], rhs: [Clause], op_name: Utf8String, budget: WorkBudget) -> (
+  [Clause],
+  SymRefusal,
+) {
+  predicted = lhs.len + rhs.len;
+  if predicted > budget.limit { ([], ref_budget_exceeded(op_name, predicted, budget.limit)) } else {
+    step1 = loop i {
+      initial .seen = cset_new();
+      initial .absorbed = false;
+      while i < lhs.len && !absorbed;
+      cl = lhs[i] else #outOfBounds -> clause_empty();
+      if cl.lits.len == 0 {
+        absorbed' = true;
+      } else {
+        (s1, _) = cset_insert(seen, cl);
+        seen' = s1;
+      };
+    };
+    if step1.absorbed { ([clause_empty()], refusal_ok()) } else {
+      step2 = loop j {
+        initial .seen = step1.seen;
+        initial .absorbed = false;
+        while j < rhs.len && !absorbed;
+        cl = rhs[j] else #outOfBounds -> clause_empty();
+        if cl.lits.len == 0 {
+          absorbed' = true;
+        } else {
+          (s1, _) = cset_insert(seen, cl);
+          seen' = s1;
+        };
+      };
+      if step2.absorbed { ([clause_empty()], refusal_ok()) } else {
+        (sort_clauses(step2.seen.items), refusal_ok())
+      }
+    }
+  }
+}
+
+/// Distributes [lhs] against [rhs] pairwise with complementary-clause elimination and budget guard.
+///
+/// ## Params
+/// - [lhs]: left clause array.
+/// - [rhs]: right clause array.
+/// - [op_name]: `"dnf"` or `"cnf"`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(sorted_clauses, refusal)`.
+local distribute_clauses(lhs: [Clause], rhs: [Clause], op_name: Utf8String, budget: WorkBudget) -> (
+  [Clause],
+  SymRefusal,
+) {
+  if lhs.len == 0 || rhs.len == 0 { ([], refusal_ok()) } else {
+    predicted = lhs.len * rhs.len;
+    if predicted > budget.limit { ([], ref_budget_exceeded(op_name, predicted, budget.limit)) } else {
+      res = loop i {
+        initial .seen = cset_new();
+        initial .absorbed = false;
+        while i < lhs.len && !absorbed;
+        ca = lhs[i] else #outOfBounds -> clause_empty();
+        inner = loop j {
+          initial .s = seen;
+          initial .abs = false;
+          while j < rhs.len && !abs;
+          cb = rhs[j] else #outOfBounds -> clause_empty();
+          (s_next, a_next) = match merge_clause(ca, cb) {
+            #complementary -> (s, false),
+            merged -> if merged.lits.len == 0 { (s, true) } else {
+              (s1, _) = cset_insert(s, merged);
+              (s1, false)
+            },
+          };
+          s' = s_next;
+          abs' = a_next;
+        };
+        seen' = inner.s;
+        absorbed' = inner.abs;
+      };
+      if res.absorbed { ([clause_empty()], refusal_ok()) } else {
+        (sort_clauses(res.seen.items), refusal_ok())
+      }
+    }
+  }
+}
+
+/// Logically negates a clause list via De Morgan distribution under [budget].
+///
+/// ## Params
+/// - [clauses]: source clause array.
+/// - [op_name]: `"dnf"` or `"cnf"`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(negated_clauses, refusal)`.
+local negate_clauses(clauses: [Clause], op_name: Utf8String, budget: WorkBudget) -> ([Clause], SymRefusal) {
+  res = loop i {
+    initial .acc = [clause_empty()];
+    initial .err = refusal_ok();
+    while i < clauses.len && !refusal_is_err(err);
+    cl = clauses[i] else #outOfBounds -> clause_empty();
+    single = loop j {
+      initial .out: [Clause] = [];
+      while j < cl.lits.len;
+      l = cl.lits[j] else #outOfBounds -> lit_empty();
+      out' = out.push(Clause(lits: [lit_complement(l)]));
+    }.out;
+    (acc1, e1) = distribute_clauses(acc, single, op_name, budget);
+    acc' = acc1;
+    err' = e1;
+  };
+  (res.acc, res.err)
+}
+
+/// Evaluates one NNF node [nd] into its DNF/CNF clause list.
+///
+/// ## Params
+/// - [nd]: current `SymNode`.
+/// - [memo]: populated [ClauseMemo].
+/// - [is_dnf]: `true` for DNF, `false` for CNF.
+/// - [op_name]: `"dnf"` or `"cnf"`.
+/// - [budget]: deterministic `WorkBudget`.
+/// - [id]: current `SymId`.
+///
+/// ## Returns
+/// Tuple `(clauses, refusal)`.
+local eval_clause_node(
+  nd: SymNode,
+  memo: ClauseMemo,
+  is_dnf: bool,
+  op_name: Utf8String,
+  budget: WorkBudget,
+  id: int,
+) -> ([Clause], SymRefusal) {
+  t = nd.tag;
+  if t == sn_not() { ([Clause(lits: [lit_neg(nd.lhs)])], refusal_ok()) } else if t == sn_and() {
+    la = cmemo_get(memo, nd.lhs);
+    lb = cmemo_get(memo, nd.rhs);
+    if is_dnf then distribute_clauses(la, lb, op_name, budget) else concat_clauses(la, lb, op_name, budget)
+  } else if t == sn_or() {
+    la = cmemo_get(memo, nd.lhs);
+    lb = cmemo_get(memo, nd.rhs);
+    if is_dnf then concat_clauses(la, lb, op_name, budget) else distribute_clauses(la, lb, op_name, budget)
+  } else if t == sn_xor() {
+    la = cmemo_get(memo, nd.lhs);
+    lb = cmemo_get(memo, nd.rhs);
+    (na, e1) = negate_clauses(la, op_name, budget);
+    if refusal_is_err(e1) { ([], e1) } else {
+      (nb, e2) = negate_clauses(lb, op_name, budget);
+      if refusal_is_err(e2) { ([], e2) } else {
+        (p1, e3) = if is_dnf { distribute_clauses(la, nb, op_name, budget) } else {
+          distribute_clauses(la, lb, op_name, budget)
+        };
+        if refusal_is_err(e3) { ([], e3) } else {
+          (p2, e4) = if is_dnf { distribute_clauses(na, lb, op_name, budget) } else {
+            distribute_clauses(na, nb, op_name, budget)
+          };
+          if refusal_is_err(e4) { ([], e4) } else { concat_clauses(p1, p2, op_name, budget) }
+        }
+      }
+    }
+  } else { ([Clause(lits: [lit_pos(id)])], refusal_ok()) }
+}
+
+/// Evaluates an NNF root into its canonical DNF or CNF clause list in postorder.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: NNF root `SymId`.
+/// - [carrier]: validated carrier (`Bool` or `Int`).
+/// - [is_dnf]: `true` for DNF, `false` for CNF.
+/// - [op_name]: `"dnf"` or `"cnf"`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// Tuple `(clauses, refusal)`.
+local eval_clauses(
+  arena: SymArena,
+  root: int,
+  carrier: int,
+  is_dnf: bool,
+  op_name: Utf8String,
+  budget: WorkBudget,
+) -> ([Clause], SymRefusal) {
+  (order, oerr) = postorder_bool(arena, root, op_name, budget);
+  if refusal_is_err(oerr) { ([], oerr) } else {
+    res = loop i {
+      initial .memo = ClauseMemo(idx: Map(), lists: []);
+      initial .err = refusal_ok();
+      while i < order.len && !refusal_is_err(err);
+      id = get_int(order, i, 0);
+      match sym_arena_get(arena, id) {
+        #none -> {
+          err' = ref_invalid_sym_id(id);
+        },
+        nd -> {
+          (cs, e1) = if is_bool_true(arena, carrier, id) {
+            (if is_dnf then [clause_empty()] else [], refusal_ok())
+          } else if is_bool_false(arena, carrier, id) {
+            (if is_dnf then [] else [clause_empty()], refusal_ok())
+          } else { eval_clause_node(nd, memo, is_dnf, op_name, budget, id) };
+          if refusal_is_err(e1) {
+            err' = e1;
+          } else {
+            memo' = cmemo_insert(memo, id, ClauseList(clauses: cs));
+          };
+        },
+      };
+    };
+    if refusal_is_err(res.err) { ([], res.err) } else {
+      slot = res.memo.idx.get(root) else #notFound -> -1;
+      if slot < 0 { ([], ref_invalid_sym_id(root)) } else {
+        ((res.memo.lists[slot] else #outOfBounds -> clause_list_empty()).clauses, refusal_ok())
+      }
+    }
+  }
+}
+
+/// Emits a canonical DNF or CNF clause list back into [arena].
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [carrier]: scalar carrier tag.
+/// - [clauses]: canonical sorted clause array.
+/// - [is_dnf]: `true` for DNF, `false` for CNF.
+///
+/// ## Returns
+/// `(updated_arena, root_sym_id)`.
+local emit_clause_nf(arena: SymArena, carrier: int, clauses: [Clause], is_dnf: bool) -> (SymArena, int) {
+  if clauses.len == 0 { bool_const(arena, carrier, !is_dnf) } else if clauses.len == 1
+    && (clauses[0] else #outOfBounds -> clause_empty()).lits.len == 0 {
+    bool_const(arena, carrier, is_dnf)
+  } else {
+    built_res = loop i {
+      initial .ar = arena;
+      initial .built: [int] = [];
+      while i < clauses.len;
+      cl = clauses[i] else #outOfBounds -> clause_empty();
+      if cl.lits.len > 0 {
+        term_res = loop j {
+          initial .a_in = ar;
+          initial .has_t = false;
+          initial .acc = 0;
+          while j < cl.lits.len;
+          lit = cl.lits[j] else #outOfBounds -> lit_empty();
+          (a1, lid) = if lit.negated then sym_not(a_in, lit.atom) else (a_in, lit.atom);
+          if !has_t {
+            a_in' = a1;
+            has_t' = true;
+            acc' = lid;
+          } else {
+            (a2, nxt) = if is_dnf then sym_and(a1, acc, lid) else sym_or(a1, acc, lid);
+            a_in' = a2;
+            acc' = nxt;
+          };
+        };
+        ar' = term_res.a_in;
+        if term_res.has_t {
+          built' = built.push(term_res.acc);
+        };
+      };
+    };
+    fold_assoc_bin(built_res.ar, built_res.built, is_dnf, carrier)
+  }
+}
+
+/// Shared driver for [dnf] (`is_dnf == true`) and [cnf] (`is_dnf == false`).
+local build_clause_nf(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  budget: WorkBudget,
+  is_dnf: bool,
+) -> SymTransformOutcome {
+  op_name = if is_dnf then "dnf" else "cnf";
+  (carrier, cerr) = check_bool_carrier(arena, root);
+  if refusal_is_err(cerr) { sym_outcome_err(arena, cerr) } else {
+    init_d = sym_arena_digest(arena, root) else #none -> digest_zero();
+    if sym_may_fail_expr(arena, root, assumptions) {
+      sym_outcome_err(arena, ref_may_fail_operand(op_name, root))
+    } else {
+      (a1, nnf_root, nerr) = compute_nnf(arena, root, carrier, budget);
+      if refusal_is_err(nerr) { sym_outcome_err(a1, nerr) } else {
+        (clauses, cl_err) = eval_clauses(a1, nnf_root, carrier, is_dnf, op_name, budget);
+        if refusal_is_err(cl_err) { sym_outcome_err(a1, cl_err) } else {
+          (a2, expr) = emit_clause_nf(a1, carrier, clauses, is_dnf);
+          rule = if is_dnf then rule_bool_dnf() else rule_bool_cnf();
+          sym_outcome_ok(a2, make_bool_result(a2, init_d, expr, rule))
+        }
+      }
+    }
+  }
+}
+
+/// Disjunctive Normal Form (`dnf`, OR of AND-clauses) with pre-allocation `WorkBudget` refusal.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+dnf(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  budget: WorkBudget,
+) -> SymTransformOutcome = build_clause_nf(arena, root, assumptions, budget, true);
+
+/// Conjunctive Normal Form (`cnf`, AND of OR-clauses) with pre-allocation `WorkBudget` refusal.
+///
+/// ## Params
+/// - [arena]: target `SymArena`.
+/// - [root]: root `SymId`.
+/// - [assumptions]: indexed `BinderAssumptions`.
+/// - [budget]: deterministic `WorkBudget`.
+///
+/// ## Returns
+/// `SymTransformOutcome`.
+cnf(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  budget: WorkBudget,
+) -> SymTransformOutcome = build_clause_nf(arena, root, assumptions, budget, false);

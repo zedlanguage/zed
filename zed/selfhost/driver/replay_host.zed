@@ -1,0 +1,188 @@
+//! Pure-Zed port host recording and replay verdict state machines (`DroppingRecorder`, `DroppingReplayer`).
+//!
+//! Mirrors: crates/zed-driver/src/replay_host.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.s2_core.text.{bytes_list_eq};
+
+import driver.s2_core.types.{PortCaps};
+
+import resolve.deps.text.{int_to_str};
+
+/// One recorded runtime port interaction event inside a deterministic replay stream.
+///
+/// ## Variants
+/// - [#reStdinLine(Utf8String | #none)]: Observed line (or EOF) read from `stdin`.
+/// - [#reStdout([int])]: Bytes written to `stdout`.
+/// - [#reStderr([int])]: Bytes written to `stderr`.
+/// - [#reFileRead(Utf8String, [int])]: `(path, payload)` read from a file.
+/// - [#reFileWrite(Utf8String, [int])]: `(path, payload)` written to a file.
+/// - [#reClock(int, int)]: `(wall_ns, monotonic_ns)` clock reading.
+type RecordedPortEvent = #reStdinLine(Utf8String | #none)
+  | #reStdout([int])
+  | #reStderr([int])
+  | #reFileRead(Utf8String, [int])
+  | #reFileWrite(Utf8String, [int])
+  | #reClock(int, int);
+
+/// Captured outcome emitted when a replay host finishes executing (`ReplayVerdict`).
+///
+/// ## Fields
+/// - [error]: First mid-run error or end-of-run `finish()` mismatch, or `#none`.
+/// - [stdout]: Verified `stdout` bytes reproduced during replay.
+/// - [stderr]: Verified `stderr` bytes reproduced during replay.
+/// - [events_consumed]: Number of replay events verified.
+struct ReplayVerdict { error: Utf8String | #none, stdout: [int], stderr: [int], events_consumed: int }
+
+/// Pure recording host accumulator capturing every port call into an ordered event log.
+///
+/// ## Fields
+/// - [caps]: Active [PortCaps].
+/// - [events]: Recorded [RecordedPortEvent] log.
+/// - [monotonic_ns]: Current virtual monotonic clock reading.
+struct PortRecorderState { caps: PortCaps, events: [RecordedPortEvent], monotonic_ns: int }
+
+/// Creates a new [PortRecorderState] with [caps] and initial monotonic clock [monotonic_ns].
+///
+/// ## Params
+/// - [caps]: Active [PortCaps].
+/// - [monotonic_ns]: Initial monotonic clock timestamp.
+///
+/// ## Returns
+/// Fresh [PortRecorderState].
+port_recorder_new(caps: PortCaps, monotonic_ns: int) -> PortRecorderState = PortRecorderState(
+  caps:,
+  events: [],
+  monotonic_ns:,
+);
+
+/// Appends one [RecordedPortEvent] to [rec] after checking capability grants.
+///
+/// ## Params
+/// - [rec]: Current recorder state.
+/// - [ev]: Observed port event.
+///
+/// ## Returns
+/// `#ok(PortRecorderState)` or `#err(Utf8String)` if capability denied.
+port_recorder_push(rec: PortRecorderState, ev: RecordedPortEvent) -> #ok(PortRecorderState)
+  | #err(Utf8String) = match ev {
+  #reStdinLine(_) -> if rec.caps.stdin { #ok(rec with { events = rec.events.push(ev) }) } else {
+    #err("stdin denied")
+  },
+  #reStdout(_) -> if rec.caps.stdout { #ok(rec with { events = rec.events.push(ev) }) } else {
+    #err("stdout denied")
+  },
+  #reStderr(_) -> if rec.caps.stderr { #ok(rec with { events = rec.events.push(ev) }) } else {
+    #err("stderr denied")
+  },
+  #reFileRead(_, _) -> #ok(rec with { events = rec.events.push(ev) }),
+  #reFileWrite(_, _) -> #ok(rec with { events = rec.events.push(ev) }),
+  #reClock(_, mono) -> if rec.caps.clock {
+    #ok(rec with { events = rec.events.push(ev), monotonic_ns = mono })
+  } else { #err("clock denied") },
+};
+
+/// Pure offline replay verifier state mirroring `DroppingReplayer`.
+///
+/// ## Fields
+/// - [caps]: Granted [PortCaps].
+/// - [events]: Recorded log to verify against.
+/// - [cursor]: Current event index.
+/// - [first_error]: First mid-run mismatch error captured, if any.
+/// - [stdout]: Reproduced `stdout` bytes.
+/// - [stderr]: Reproduced `stderr` bytes.
+struct PortReplayerState {
+  caps: PortCaps,
+  events: [RecordedPortEvent],
+  cursor: int,
+  first_error: Utf8String | #none,
+  stdout: [int],
+  stderr: [int],
+}
+
+/// Creates a new [PortReplayerState] positioned at event `0`.
+///
+/// ## Params
+/// - [caps]: Active [PortCaps].
+/// - [events]: Recorded log.
+///
+/// ## Returns
+/// Fresh [PortReplayerState].
+port_replayer_new(caps: PortCaps, events: [RecordedPortEvent]) -> PortReplayerState = PortReplayerState(
+  caps:,
+  events:,
+  cursor: 0,
+  first_error: #none,
+  stdout: [],
+  stderr: [],
+);
+
+/// Records [err_msg] as `first_error` if none has been captured yet.
+local record_first_err(
+  st: PortReplayerState,
+  err_msg: Utf8String,
+) -> PortReplayerState = match st.first_error { #none -> st with { first_error = err_msg }, _ -> st };
+
+/// Verifies one `stdout_write` call against the next event in [st].
+///
+/// ## Params
+/// - [st]: Current replayer state.
+/// - [bytes]: Observed stdout bytes.
+///
+/// ## Returns
+/// Updated [PortReplayerState].
+port_replayer_stdout(st: PortReplayerState, bytes: [int]) -> PortReplayerState = match st.events[st.cursor] {
+  #outOfBounds -> record_first_err(st, "replay EOF at stdout event " ++ int_to_str(st.cursor)),
+  #reStdout(exp) -> if bytes_list_eq(exp, bytes) {
+    st with { cursor = st.cursor + 1, stdout = st.stdout.concat(bytes) }
+  } else { record_first_err(st, "stdout byte mismatch at cursor " ++ int_to_str(st.cursor)) },
+  _ -> record_first_err(st, "expected stdout event at cursor " ++ int_to_str(st.cursor)),
+};
+
+/// Verifies one `stderr_write` call against the next event in [st].
+///
+/// ## Params
+/// - [st]: Current replayer state.
+/// - [bytes]: Observed stderr bytes.
+///
+/// ## Returns
+/// Updated [PortReplayerState].
+port_replayer_stderr(st: PortReplayerState, bytes: [int]) -> PortReplayerState = match st.events[st.cursor] {
+  #outOfBounds -> record_first_err(st, "replay EOF at stderr event " ++ int_to_str(st.cursor)),
+  #reStderr(exp) -> if bytes_list_eq(exp, bytes) {
+    st with { cursor = st.cursor + 1, stderr = st.stderr.concat(bytes) }
+  } else { record_first_err(st, "stderr byte mismatch at cursor " ++ int_to_str(st.cursor)) },
+  _ -> record_first_err(st, "expected stderr event at cursor " ++ int_to_str(st.cursor)),
+};
+
+/// Verifies one `clock_now` call against the next event in [st].
+///
+/// ## Params
+/// - [st]: Current replayer state.
+///
+/// ## Returns
+/// `(updated_state, (wall_ns, monotonic_ns) | #none)`.
+port_replayer_clock(st: PortReplayerState) -> (
+  PortReplayerState,
+  (int, int) | #none,
+) = match st.events[st.cursor] {
+  #outOfBounds -> (record_first_err(st, "replay EOF at clock event " ++ int_to_str(st.cursor)), #none),
+  #reClock(w, m) -> (st with { cursor = st.cursor + 1 }, (w, m)),
+  _ -> (record_first_err(st, "expected clock event at cursor " ++ int_to_str(st.cursor)), #none),
+};
+
+/// Finalizes [st] (`Drop` verdict): checks `first_error` or trailing unconsumed events.
+///
+/// ## Params
+/// - [st]: Final replayer state.
+///
+/// ## Returns
+/// [ReplayVerdict].
+port_replayer_finish(st: PortReplayerState) -> ReplayVerdict {
+  err = match st.first_error {
+    #none -> if st.cursor < st.events.len {
+      "unconsumed replay events remaining: " ++ int_to_str(st.events.len - st.cursor)
+    } else { #none },
+    e -> e,
+  };
+  ReplayVerdict(error: err, stdout: st.stdout, stderr: st.stderr, events_consumed: st.cursor)
+}

@@ -1,0 +1,309 @@
+//! `Congruence` and `Explicit` rule step materialization for the certificate emitter (`R7-02a/egraph-cert`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/cert/emit_steps.rs (`finish_congruence`, `finish_rule`,
+//! `prove_matched_pat`, `prove_matched_compound`) in pure `SyntaxMode::DotAssign` Zed; the fold and AC halves
+//! live in `opt.egraph.cert.emit_steps_ac`. Step ids use `-1` for Rust `None`, and the `SELF_EQUAL_STEP`
+//! sentinel marks child proofs that need no step.
+//!
+//! Rust's `finish_rule` materializes the bound variables while iterating an `FxHashMap`, so its term
+//! numbering follows hash-bucket order. This port materializes them in ascending variable id order, which is
+//! deterministic and yields the same set of terms and steps; only `CertTermId` numbering (and therefore the
+//! digest) may differ from Rust when a bound variable term is not yet materialized.
+//!
+//! Invariants: steps are pushed in the same order as Rust, so equal inputs give byte-equal certificates;
+//! bound variables are materialized in ascending variable id order; a step id of `-1` stands for Rust `None`.
+//! Complexity: $O(p + k)$ per plan for pattern size $p$ and $k$ emitted steps.
+
+import opt.egraph.cert.convert.{cert_node_with_children};
+
+import opt.egraph.cert.emit_core.{
+  CertEmitter,
+  em_cached_term,
+  em_chain_steps,
+  em_intern,
+  em_memo_into,
+  em_node_path_memo,
+  em_push_step,
+  em_step_into,
+  em_term_of,
+  orient_edge,
+};
+
+import opt.egraph.cert.policy.{cj_ac_canon, cj_congruence, cj_rule};
+
+import opt.egraph.cert.term.{cn_ac_multi};
+
+import opt.egraph.cert.types.{CertEmitError, ce_err_is_ok, ce_err_ok};
+
+import opt.egraph.cert.witness.{CongruencePlan};
+
+import opt.egraph.cert.witness_fold.{raw_child_reps};
+
+import opt.egraph.cert.witness_rule.{RulePlan, matched_pat_anchor};
+
+import opt.egraph.cert.witness_rule_search.{MatchedPat, matched_pat_empty, var_index};
+
+import opt.egraph.core.{EGraph};
+
+import opt.egraph.core_ops.{eg_raw_node};
+
+import opt.egraph.node.{ENode};
+
+import opt.egraph.proof_log.{ProofEdge};
+
+import ds.id.{fill_ints, set_int};
+
+import verify.egraph_verify.term.{self_equal_step};
+
+import zir.arr.{get_int};
+
+/// Materializes a congruence plan as one `Congruence` step, or a `Congruence` + `AcCanonicalize` chain
+/// through the reordered middle term (`finish_congruence`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [l_tid]: term id of `edge.lhs`.
+/// - [r_tid]: term id of `edge.rhs`.
+/// - [plan]: congruence plan.
+///
+/// ## Returns
+/// Tuple `(em, step_id, err)`; `step_id` is `-1` when the reordered chain collapses to nothing.
+///
+/// ## Fails
+/// Child path, intern, or step-limit errors from the emitter primitives.
+finish_congruence(em: CertEmitter, eg: EGraph, l_tid: int, r_tid: int, plan: CongruencePlan) -> (
+  CertEmitter,
+  int,
+  CertEmitError,
+) {
+  pairs = plan.child_pairs;
+  // Read the matched rhs child term first, then prove the child pair from memoized edges.
+  res = loop k {
+    initial .e = em;
+    initial .err = ce_err_ok();
+    initial .aligned: [int] = [];
+    initial .proofs: [int] = [];
+    while ce_err_is_ok(err) && 2 * k + 1 < pairs.len;
+    u = get_int(pairs, 2 * k, 0);
+    v = get_int(pairs, 2 * k + 1, 0);
+    aligned' = aligned.push(em_cached_term(e, v));
+    (e1, cp, e_err) = em_node_path_memo(e, eg, u, v);
+    e' = e1;
+    err' = e_err;
+    proofs' = proofs.push(if cp >= 0 then cp else self_equal_step());
+  };
+  if !ce_err_is_ok(res.err) { (res.e, -1, res.err) } else if plan.ac_reordered {
+    (em1, mid_tid, e1) = em_intern(res.e, cn_ac_multi(plan.ac_op, res.aligned));
+    (em2, c1, e2) = em_step_into(em1, l_tid, mid_tid, cj_congruence(res.proofs), [], e1);
+    (em3, c2, e3) = em_step_into(em2, mid_tid, r_tid, cj_ac_canon(true), c1, e2);
+    if ce_err_is_ok(e3) then em_chain_steps(em3, l_tid, r_tid, c2) else (em3, -1, e3)
+  } else { em_push_step(res.e, l_tid, r_tid, cj_congruence(res.proofs)) }
+}
+
+/// Materializes an explicit-rule plan: source path, left bridge, `Rule` step, right bridge, target path
+/// (`finish_rule`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [edge]: proof edge.
+/// - [l_tid]: term id of `edge.lhs`.
+/// - [r_tid]: term id of `edge.rhs`.
+/// - [plan]: rule plan.
+///
+/// ## Returns
+/// Tuple `(em, step_id, err)`.
+///
+/// ## Fails
+/// Path, intern, or step-limit errors from the emitter primitives.
+finish_rule(em: CertEmitter, eg: EGraph, edge: ProofEdge, l_tid: int, r_tid: int, plan: RulePlan) -> (
+  CertEmitter,
+  int,
+  CertEmitError,
+) {
+  (e_src, e_dst, src_tid, dst_tid) = orient_edge(edge, plan.forward, l_tid, r_tid);
+  (em0, var_tids, e0) = materialize_var_terms(em, eg, plan.var_ids, plan.var_nodes);
+  (em1, c1, e1) = em_memo_into(em0, eg, e_src, plan.l_anchor, [], e0);
+  (em2, lhs_pat_tid, l_bridge, e2) = prove_matched_pat(
+    em1,
+    eg,
+    plan.l_nodes,
+    plan.l_root,
+    plan,
+    var_tids,
+    e1,
+  );
+  c2 = if l_bridge >= 0 then c1.push(l_bridge) else c1;
+  (em3, rhs_pat_tid, r_bridge, e3) = prove_matched_pat(
+    em2,
+    eg,
+    plan.r_nodes,
+    plan.r_root,
+    plan,
+    var_tids,
+    e2,
+  );
+  just = cj_rule(plan.rule_id, true, plan.safety);
+  (em4, c3, e4) = em_step_into(em3, lhs_pat_tid, rhs_pat_tid, just, c2, e3);
+  c4 = if r_bridge >= 0 then c3.push(r_bridge) else c3;
+  (em5, c5, e5) = em_memo_into(em4, eg, plan.r_anchor, e_dst, c4, e4);
+  if ce_err_is_ok(e5) then em_chain_steps(em5, src_tid, dst_tid, c5) else (em5, -1, e5)
+}
+
+/// Materializes every bound variable's canonical node, in ascending variable id order.
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [var_ids]: bound variables in first-binding order.
+/// - [var_nodes]: canonical raw node per entry of [var_ids].
+///
+/// ## Returns
+/// Tuple `(em, var_tids, err)` with `var_tids` parallel to [var_ids].
+local materialize_var_terms(em: CertEmitter, eg: EGraph, var_ids: [int], var_nodes: [int]) -> (
+  CertEmitter,
+  [int],
+  CertEmitError,
+) {
+  // Each round picks the smallest variable id not yet materialized ($O(v^2)$ for $v$ bound variables).
+  res = loop round {
+    initial .e = em;
+    initial .err = ce_err_ok();
+    initial .tids = fill_ints(var_ids.len, -1);
+    while ce_err_is_ok(err) && round < var_ids.len;
+    pick = loop k {
+      initial .best = -1;
+      while k < var_ids.len;
+      fresh = get_int(tids, k, 0) < 0;
+      if fresh && (best < 0 || get_int(var_ids, k, 0) < get_int(var_ids, best, 0)) {
+        best' = k;
+      };
+    }.best;
+    (e1, tid, e_err) = em_term_of(e, eg, get_int(var_nodes, pick, 0));
+    e' = e1;
+    err' = e_err;
+    tids' = set_int(tids, pick, tid);
+  };
+  (res.e, res.tids, res.err)
+}
+
+/// Proves a matched pattern tree bottom-up, returning its root pattern term and bridge step
+/// (`prove_matched_pat`).
+///
+/// Parent slots precede child slots, so a reverse slot scan visits children first.
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [nodes]: matched pattern slots.
+/// - [root]: root slot.
+/// - [plan]: rule plan supplying the variable bindings.
+/// - [var_tids]: canonical term id per entry of `plan.var_ids`.
+/// - [err]: incoming error (`tag == 0` to proceed).
+///
+/// ## Returns
+/// Tuple `(em, root_tid, root_step, err)`; `root_step` is `-1` when the root needs no bridge.
+local prove_matched_pat(
+  em: CertEmitter,
+  eg: EGraph,
+  nodes: [MatchedPat],
+  root: int,
+  plan: RulePlan,
+  var_tids: [int],
+  err: CertEmitError,
+) -> (CertEmitter, int, int, CertEmitError) {
+  n = nodes.len;
+  res = loop k {
+    initial .e = em;
+    initial .er = err;
+    initial .tids = fill_ints(n, 0);
+    initial .proofs = fill_ints(n, -1);
+    while ce_err_is_ok(er) && k < n;
+    slot = n - 1 - k;
+    mp = nodes[slot] else #outOfBounds -> matched_pat_empty();
+    if mp.is_var {
+      // A variable occurrence takes its canonical binding's term and bridges to it.
+      vi = var_index(plan.var_ids, mp.var);
+      tids' = set_int(tids, slot, get_int(var_tids, vi, 0));
+      (e1, p, e_err) = em_node_path_memo(e, eg, mp.node, get_int(plan.var_nodes, vi, 0));
+      e' = e1;
+      er' = e_err;
+      proofs' = set_int(proofs, slot, p);
+    } else {
+      (e1, raw_tid, e_err) = em_term_of(e, eg, mp.node);
+      (raw, _raw_err) = eg_raw_node(eg, mp.node);
+      // A leaf pattern node is its own term; a compound one may need a congruence bridge.
+      (e2, pat_tid, step, e_err2) = if !ce_err_is_ok(e_err) || mp.child_raw.len == 0 {
+        (e1, raw_tid, -1, e_err)
+      } else { prove_matched_compound(e1, eg, raw, raw_tid, mp, nodes, tids, proofs) };
+      e' = e2;
+      er' = e_err2;
+      tids' = set_int(tids, slot, pat_tid);
+      proofs' = set_int(proofs, slot, step);
+    };
+  };
+  (res.e, get_int(res.tids, root, 0), get_int(res.proofs, root, -1), res.er)
+}
+
+/// Rebuilds a matched compound node over its matched children and proves the congruence bridge
+/// (`prove_matched_compound`).
+///
+/// ## Params
+/// - [em]: emitter.
+/// - [eg]: read-only `EGraph`.
+/// - [raw]: raw matched node.
+/// - [raw_tid]: term id of [raw].
+/// - [mp]: matched slot of [raw].
+/// - [nodes]: all matched slots.
+/// - [tids]: pattern term id per slot (children already filled).
+/// - [proofs]: bridge step per slot (`-1` for none).
+///
+/// ## Returns
+/// Tuple `(em, mid_tid, step, err)`; `step` is `-1` when the rebuilt term equals [raw_tid].
+local prove_matched_compound(
+  em: CertEmitter,
+  eg: EGraph,
+  raw: ENode,
+  raw_tid: int,
+  mp: MatchedPat,
+  nodes: [MatchedPat],
+  tids: [int],
+  proofs: [int],
+) -> (CertEmitter, int, int, CertEmitError) {
+  raw_reps = raw_child_reps(eg, mp.node);
+  // Child term ids and proofs are stored in raw child order.
+  res = loop j {
+    initial .e = em;
+    initial .err = ce_err_ok();
+    initial .o_tids = fill_ints(raw_reps.len, 0);
+    initial .o_proofs = fill_ints(raw_reps.len, self_equal_step());
+    while ce_err_is_ok(err) && j < mp.child_raw.len;
+    raw_idx = get_int(mp.child_raw, j, 0);
+    mc_slot = get_int(mp.child_slot, j, 0);
+    mc_tid = get_int(tids, mc_slot, 0);
+    raw_rep = get_int(raw_reps, raw_idx, 0);
+    mc = nodes[mc_slot] else #outOfBounds -> matched_pat_empty();
+    raw_rep_tid = em_cached_term(e, raw_rep);
+    // Bridge `raw_rep -> mc.node`, then the child's own pattern bridge.
+    (e1, sub, e_err) = em_memo_into(e, eg, raw_rep, matched_pat_anchor(mc), [], ce_err_ok());
+    p = get_int(proofs, mc_slot, -1);
+    sub2 = if p >= 0 then sub.push(p) else sub;
+    (e2, cs, e_err2) = if ce_err_is_ok(e_err) then em_chain_steps(e1, raw_rep_tid, mc_tid, sub2) else (
+      e1,
+      -1,
+      e_err,
+    );
+    e' = e2;
+    err' = e_err2;
+    o_tids' = set_int(o_tids, raw_idx, mc_tid);
+    o_proofs' = set_int(o_proofs, raw_idx, if cs >= 0 then cs else self_equal_step());
+  };
+  if !ce_err_is_ok(res.err) { (res.e, 0, -1, res.err) } else {
+    (em1, mid_tid, e1) = em_intern(res.e, cert_node_with_children(raw, res.o_tids));
+    if !ce_err_is_ok(e1) || raw_tid == mid_tid { (em1, mid_tid, -1, e1) } else {
+      (em2, sid, e2) = em_push_step(em1, raw_tid, mid_tid, cj_congruence(res.o_proofs));
+      (em2, mid_tid, sid, e2)
+    }
+  }
+}

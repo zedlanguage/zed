@@ -1,0 +1,482 @@
+//! Structured RVSDG control-node dataflow wiring (`Gamma`, `Theta`, `ParBool`, `ParFork`, `DagSchedule`,
+//! `ElseHandle`, `Lambda`, `LoadParam`, `Apply`) for `opt.rpc_cut.zir_bridge`.
+//!
+//! Mirrors: crates/zed-opt/src/rpc_cut/zir_bridge.rs (`wire_theta_edges`, `wire_else_handler`,
+//! `wire_par_bool_edges`, `wire_par_fork_or_dag_edges`, and `wire_node_dataflow`) in pure
+//! `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Preserves exact Rust edge wiring order and `@cryptosafe` full-scan secret propagation.
+
+import intern.interner.{sym_id};
+
+import opt.rpc_cut.model.{RpcGraph};
+
+import opt.rpc_cut.zir_bridge_wire.{
+  BridgeCtx,
+  empty_zir_region,
+  mark_values_secret,
+  push_zir_edge,
+  wire_all_pairs,
+  wire_inputs_to_region_params,
+  wire_region_results_all,
+  wire_region_results_pos,
+};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.ir.{FuncDef, Node, ZirModule, zir_dag_schedule_plan, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId, id_span_empty};
+
+import zir.par_bool.{collect_branch_outer_captures};
+
+import zir.par_fork.{DagChunkMeta, DagOutputSource, DagSchedulePlan, work_quantum_zero};
+
+/// Sentinel `FuncDef` for safe out-of-bounds reads.
+///
+/// ## Returns
+/// Default `FuncDef`.
+local empty_zir_func() -> FuncDef = FuncDef(
+  name: sym_id(0),
+  body: -1,
+  exported: false,
+  span: span_synthetic(),
+);
+
+/// Sentinel `DagChunkMeta` for safe out-of-bounds reads.
+///
+/// ## Returns
+/// Default `DagChunkMeta`.
+local empty_dag_chunk() -> DagChunkMeta = DagChunkMeta(
+  region: -1,
+  quantum: work_quantum_zero(),
+  heft_rank: 0,
+  lpt_rank: 0,
+  heft_lane: 0,
+  input_sources: [],
+  result_count: 0,
+);
+
+/// Returns region pool slice for [sp], or empty array when out of bounds.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [sp]: Pool `IdSpan`.
+///
+/// ## Returns
+/// Slice of `RegionId`s.
+local region_slice_or_empty(module: ZirModule, sp: IdSpan) -> [int] = match zir_region_pool_slice(
+  module,
+  sp,
+) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Wires a `Theta` loop's entry, back-edge, condition, and exit dataflow edges.
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: `BridgeCtx`.
+/// - [body]: Loop body `RegionId`.
+/// - [inputs]: Outer `Theta` inputs.
+/// - [outputs]: Outer `Theta` outputs.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+local wire_theta_edges(
+  graph: RpcGraph,
+  ctx: BridgeCtx,
+  body: int,
+  inputs: [int],
+  outputs: [int],
+) -> RpcGraph {
+  g1 = wire_inputs_to_region_params(graph, ctx, inputs, body, 0, false);
+  if body < 0 || body >= ctx.module.regions.len { g1 } else {
+    reg = ctx.module.regions[body] else #outOfBounds -> empty_zir_region();
+    g2 = if reg.results.len > 0 {
+      cond = get_int(reg.results, 0, -1);
+      loop j {
+        initial .g = g1;
+        while j < outputs.len;
+        g' = push_zir_edge(g, ctx, cond, get_int(outputs, j, -1), false);
+      }.g
+    } else { g1 };
+    loop i {
+      initial .g = g2;
+      while i + 1 < reg.results.len;
+      next_val = get_int(reg.results, i + 1, -1);
+      ga = if i < reg.params.len { push_zir_edge(g, ctx, next_val, get_int(reg.params, i, -1), false) } else {
+        g
+      };
+      g' = if i < outputs.len { push_zir_edge(ga, ctx, next_val, get_int(outputs, i, -1), false) } else {
+        ga
+      };
+    }.g
+  }
+}
+
+/// Wires one `#elseHandle` handler region's inputs, raised failure value, and results.
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: `BridgeCtx`.
+/// - [handler]: Handler `RegionId`.
+/// - [inputs]: Outer `#elseHandle` inputs.
+/// - [outputs]: Outer `#elseHandle` outputs.
+/// - [raised_fail]: Raised failure `ValueId` from the body (`-1` if absent).
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+local wire_else_handler(
+  graph: RpcGraph,
+  ctx: BridgeCtx,
+  handler: int,
+  inputs: [int],
+  outputs: [int],
+  raised_fail: int,
+) -> RpcGraph {
+  g1 = wire_inputs_to_region_params(graph, ctx, inputs, handler, 1, false);
+  g2 = if raised_fail >= 0 && handler >= 0 && handler < ctx.module.regions.len {
+    reg = ctx.module.regions[handler] else #outOfBounds -> empty_zir_region();
+    if reg.params.len > 0 { push_zir_edge(g1, ctx, raised_fail, get_int(reg.params, 0, -1), false) } else {
+      g1
+    }
+  } else { g1 };
+  wire_region_results_pos(g2, ctx, handler, outputs, false)
+}
+
+/// Wires `#parBool` (or `#parFork`/`#dagSchedule`) branch params, outer captures, and results.
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: `BridgeCtx`.
+/// - [full_scan]: `true` when constant-time secret-tainted execution applies.
+/// - [branches]: `IdSpan` into `module.region_pool`.
+/// - [inputs]: Forwarded inputs.
+/// - [outputs]: Node outputs.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+local wire_par_bool_edges(
+  graph: RpcGraph,
+  ctx: BridgeCtx,
+  full_scan: bool,
+  branches: IdSpan,
+  inputs: [int],
+  outputs: [int],
+) -> RpcGraph {
+  g0 = if full_scan then mark_values_secret(graph, outputs) else graph;
+  brs = region_slice_or_empty(ctx.module, branches);
+  loop bi {
+    initial .g = g0;
+    while bi < brs.len;
+    br = get_int(brs, bi, -1);
+    g1 = if full_scan && br >= 0 && br < ctx.module.regions.len {
+      reg = ctx.module.regions[br] else #outOfBounds -> empty_zir_region();
+      mark_values_secret(g, reg.params)
+    } else { g };
+    g2 = wire_inputs_to_region_params(g1, ctx, inputs, br, 0, full_scan);
+    caps = collect_branch_outer_captures(ctx.module, br);
+    g3 = loop ci {
+      initial .gc = g2;
+      while ci < caps.len;
+      cap = get_int(caps, ci, -1);
+      gc' = loop oi {
+        initial .go = gc;
+        while oi < outputs.len;
+        go' = push_zir_edge(go, ctx, cap, get_int(outputs, oi, -1), full_scan);
+      }.go;
+    }.gc;
+    g' = wire_region_results_all(g3, ctx, br, outputs, full_scan);
+  }.g
+}
+
+/// Resolves result slot [ridx] of chunk [cidx] inside [plan], or `-1` if out of bounds.
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [plan]: Attached `DagSchedulePlan`.
+/// - [cidx]: Chunk index.
+/// - [ridx]: Result index.
+///
+/// ## Returns
+/// `ValueId` or `-1`.
+local dag_chunk_result(module: ZirModule, plan: DagSchedulePlan, cidx: int, ridx: int) -> int = if cidx < 0
+  || cidx >= plan.chunks.len { -1 } else {
+  ch = plan.chunks[cidx] else #outOfBounds -> empty_dag_chunk();
+  if ch.region < 0 || ch.region >= module.regions.len { -1 } else {
+    reg = module.regions[ch.region] else #outOfBounds -> empty_zir_region();
+    get_int(reg.results, ridx, -1)
+  }
+};
+
+/// Wires chunk-to-chunk and chunk-to-output dependencies from [plan] into [graph].
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: `BridgeCtx`.
+/// - [plan]: Attached `DagSchedulePlan`.
+/// - [fwd]: Forwarded outer inputs (excluding runtime guard if any).
+/// - [outputs]: `#dagSchedule` outputs.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+local wire_dag_plan_chunks(
+  graph: RpcGraph,
+  ctx: BridgeCtx,
+  plan: DagSchedulePlan,
+  fwd: [int],
+  outputs: [int],
+) -> RpcGraph {
+  def_or = DagOutputSource(chunk_idx: -1, result_idx: -1);
+  g1 = loop ci {
+    initial .g = graph;
+    while ci < plan.chunks.len;
+    ch = plan.chunks[ci] else #outOfBounds -> empty_dag_chunk();
+    if ch.region >= 0 && ch.region < ctx.module.regions.len {
+      reg = ctx.module.regions[ch.region] else #outOfBounds -> empty_zir_region();
+      lim = min(ch.input_sources.len, reg.params.len);
+      g' = loop i {
+        initial .gc = g;
+        while i < lim;
+        src_spec = ch.input_sources[i] else #outOfBounds -> #outerInput(-1);
+        sv = match src_spec {
+          #outerInput(k) -> get_int(fwd, k, -1),
+          #chunkOutput(c2, r2) -> dag_chunk_result(ctx.module, plan, c2, r2),
+        };
+        if sv >= 0 {
+          gc' = push_zir_edge(gc, ctx, sv, get_int(reg.params, i, -1), false);
+        };
+      }.gc;
+    };
+  }.g;
+  lim_o = min(plan.output_sources.len, outputs.len);
+  loop oi {
+    initial .g = g1;
+    while oi < lim_o;
+    oref = plan.output_sources[oi] else #outOfBounds -> def_or;
+    rv = dag_chunk_result(ctx.module, plan, oref.chunk_idx, oref.result_idx);
+    if rv >= 0 {
+      g' = push_zir_edge(g, ctx, rv, get_int(outputs, oi, -1), false);
+    };
+  }.g
+}
+
+/// Wires `#parFork` or `#dagSchedule` guard edges, optional DAG plan edges, and branch edges.
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: `BridgeCtx`.
+/// - [nid]: Target `NodeId`.
+/// - [kind]: `#parFork` or `#dagSchedule` `NodeKind`.
+/// - [inputs]: Node inputs.
+/// - [outputs]: Node outputs.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+local wire_par_fork_or_dag_edges(
+  graph: RpcGraph,
+  ctx: BridgeCtx,
+  nid: int,
+  kind: NodeKind,
+  inputs: [int],
+  outputs: [int],
+) -> RpcGraph {
+  (guarded, branches, crypto, sched_idx) = match kind {
+    #parFork(_, fm, _, brs) -> {
+      is_g = match fm { #guarded -> true, _ -> false };
+      (is_g, brs, ctx.crypto_par_forks.contains(nid), -1)
+    },
+    #dagSchedule(fm, chunks, sidx) -> {
+      is_g = match fm { #guarded -> true, _ -> false };
+      (is_g, chunks, false, sidx)
+    },
+    _ -> (false, id_span_empty(), false, -2),
+  };
+  if sched_idx == -2 { graph } else {
+    fwd = if guarded && inputs.len > 0 {
+      loop i {
+        initial .out: [int] = [];
+        while i + 1 < inputs.len;
+        out' = out.push(get_int(inputs, i + 1, -1));
+      }.out
+    } else { inputs };
+    g1 = if guarded && inputs.len > 0 {
+      g_val = get_int(inputs, 0, -1);
+      loop oi {
+        initial .g = graph;
+        while oi < outputs.len;
+        g' = push_zir_edge(g, ctx, g_val, get_int(outputs, oi, -1), crypto);
+      }.g
+    } else { graph };
+    g2 = if sched_idx >= 0 {
+      match zir_dag_schedule_plan(ctx.module, sched_idx) {
+        #none -> g1,
+        #some(plan) -> wire_dag_plan_chunks(g1, ctx, plan, fwd, outputs),
+      }
+    } else { g1 };
+    wire_par_bool_edges(g2, ctx, crypto, branches, fwd, outputs)
+  }
+}
+
+/// Wires `#gamma` predicate, branch captures, and branch result edges.
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: `BridgeCtx`.
+/// - [branches]: Branch `IdSpan`.
+/// - [inputs]: Node inputs (`inputs[0]` is predicate).
+/// - [outputs]: Node outputs.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+local wire_gamma_edges(
+  graph: RpcGraph,
+  ctx: BridgeCtx,
+  branches: IdSpan,
+  inputs: [int],
+  outputs: [int],
+) -> RpcGraph = if inputs.len == 0 { graph } else {
+  pred = get_int(inputs, 0, -1);
+  caps = loop i {
+    initial .out: [int] = [];
+    while i + 1 < inputs.len;
+    out' = out.push(get_int(inputs, i + 1, -1));
+  }.out;
+  g1 = loop oi {
+    initial .g = graph;
+    while oi < outputs.len;
+    g' = push_zir_edge(g, ctx, pred, get_int(outputs, oi, -1), false);
+  }.g;
+  brs = region_slice_or_empty(ctx.module, branches);
+  loop bi {
+    initial .g = g1;
+    while bi < brs.len;
+    br = get_int(brs, bi, -1);
+    g' = wire_region_results_pos(
+      wire_inputs_to_region_params(g, ctx, caps, br, 0, false),
+      ctx,
+      br,
+      outputs,
+      false,
+    );
+  }.g
+};
+
+/// Wires an `#elseHandle` body region, all atom arms, and optional default arm.
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: `BridgeCtx`.
+/// - [body]: Body `RegionId`.
+/// - [arms]: Handler arms `IdSpan`.
+/// - [default_arm]: Optional default handler `OptRegionId`.
+/// - [inputs]: Node inputs.
+/// - [outputs]: Node outputs.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+local wire_else_handle_node(
+  graph: RpcGraph,
+  ctx: BridgeCtx,
+  body: int,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+  inputs: [int],
+  outputs: [int],
+) -> RpcGraph {
+  def_arm = ElseArm(atom: sym_id(0), handler: -1);
+  g1 = wire_region_results_pos(
+    wire_inputs_to_region_params(graph, ctx, inputs, body, 0, false),
+    ctx,
+    body,
+    outputs,
+    false,
+  );
+  raised = if body >= 0 && body < ctx.module.regions.len {
+    get_int((ctx.module.regions[body] else #outOfBounds -> empty_zir_region()).results, 0, -1)
+  } else { -1 };
+  arm_list: [ElseArm] = match zir_else_arms(ctx.module, arms) { #none -> [], #some(xs) -> xs };
+  g2 = loop ai {
+    initial .g = g1;
+    while ai < arm_list.len;
+    arm = arm_list[ai] else #outOfBounds -> def_arm;
+    g' = wire_else_handler(g, ctx, arm.handler, inputs, outputs, raised);
+  }.g;
+  match default_arm {
+    #none -> g2,
+    #some(def_reg) -> wire_else_handler(g2, ctx, def_reg, inputs, outputs, raised),
+  }
+}
+
+/// Wires dataflow edges for one ZIR [node] according to its structural `NodeKind`.
+///
+/// ## Params
+/// - [graph]: Target `RpcGraph`.
+/// - [ctx]: `BridgeCtx`.
+/// - [nid]: Node `NodeId`.
+/// - [node]: `Node` record.
+/// - [inputs]: Node input `ValueId`s.
+/// - [outputs]: Node output `ValueId`s.
+///
+/// ## Returns
+/// Updated `RpcGraph`.
+wire_node_dataflow(
+  graph: RpcGraph,
+  ctx: BridgeCtx,
+  nid: int,
+  node: Node,
+  inputs: [int],
+  outputs: [int],
+) -> RpcGraph = match node.kind {
+  #gamma(branches) -> wire_gamma_edges(graph, ctx, branches, inputs, outputs),
+  #parBool(_, full_scan, branches) -> wire_par_bool_edges(graph, ctx, full_scan, branches, inputs, outputs),
+  #parFork(_, _, _, _) -> wire_par_fork_or_dag_edges(graph, ctx, nid, node.kind, inputs, outputs),
+  #dagSchedule(_, _, _) -> wire_par_fork_or_dag_edges(graph, ctx, nid, node.kind, inputs, outputs),
+  #theta(body) -> wire_theta_edges(graph, ctx, body, inputs, outputs),
+  #lambda(body, param_count, _) -> wire_region_results_all(
+    wire_inputs_to_region_params(graph, ctx, inputs, body, param_count, false),
+    ctx,
+    body,
+    outputs,
+    false,
+  ),
+  #elseHandle(body, arms, default_arm) -> wire_else_handle_node(
+    graph,
+    ctx,
+    body,
+    arms,
+    default_arm,
+    inputs,
+    outputs,
+  ),
+  #loadParam(index) -> {
+    reg = ctx.module.regions[node.region] else #outOfBounds -> empty_zir_region();
+    pvid = get_int(reg.params, index, -1);
+    if pvid >= 0 {
+      loop oi {
+        initial .g = graph;
+        while oi < outputs.len;
+        g' = push_zir_edge(g, ctx, pvid, get_int(outputs, oi, -1), false);
+      }.g
+    } else { graph }
+  },
+  #apply(target) -> match target {
+    #direct(fid) -> if fid >= 0 && fid < ctx.module.funcs.len {
+      fdef = ctx.module.funcs[fid] else #outOfBounds -> empty_zir_func();
+      wire_region_results_pos(
+        wire_inputs_to_region_params(graph, ctx, inputs, fdef.body, 0, false),
+        ctx,
+        fdef.body,
+        outputs,
+        false,
+      )
+    } else { graph },
+    #indirect -> wire_all_pairs(graph, ctx, inputs, outputs),
+  },
+  _ -> wire_all_pairs(graph, ctx, inputs, outputs),
+};

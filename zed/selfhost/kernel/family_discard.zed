@@ -1,0 +1,392 @@
+//! Shallow and iterative top-down `discard` filtering, cached `Drop` offset lookups, and zero-clone
+//! entry-body evaluation (`zed/selfhost/kernel/family_discard.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/family_discard.rs` 1-to-1 (range slicing split to
+//! `kernel.family_range_slice`).
+
+import intern.interner.{SymId};
+
+import kernel.error.{OptVal, opt_val_none, opt_val_some};
+
+import kernel.eval_hooks.{
+  EvalBreakMapRes,
+  EvalBreakValRes,
+  EvalHooks,
+  call_ensure_gen_frame,
+  call_eval_term_internal,
+  call_materialize_family_id,
+  call_next_cursor_item,
+  call_open_cursor,
+};
+
+import kernel.eval_state.{
+  EvalSession,
+  session_alloc_val,
+  session_pop_pure_ctx,
+  session_push_pure_ctx,
+  session_with_va,
+};
+
+import kernel.eval_types.{EvalBreak};
+
+import kernel.family.{
+  DiscardDecision,
+  StreamCursor,
+  family_ensure_id,
+  family_get,
+  family_get_drop_first_kept,
+  family_origin_keypath,
+  opt_family_id_some,
+};
+
+import kernel.fix_tx.{session_cache_drop_first_kept};
+
+import kernel.term.{DiscardMode};
+
+import kernel.value_coll_sort.{val_family_new};
+
+import kernel.value_types.{
+  FamilyEntry,
+  FamilyId,
+  PureRegionKind,
+  RecordEntry,
+  TermId,
+  ValArena,
+  ValId,
+  val_atom,
+  val_get,
+};
+
+import num.int.convert.{int_to_i64};
+
+/// Break-propagating result carrying a [DiscardDecision].
+type EvalBreakDiscardRes = #ok(s: EvalSession, dec: DiscardDecision) | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Break-propagating result carrying a `Drop` `(source_fid, first_kept)` pair.
+type EvalBreakDropRes = #ok(s: EvalSession, source: FamilyId, first_kept: OptVal)
+  | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Translates a `Gen` key `k >= -1` into its 0-based frame index `k + 1`, or `-1` if invalid
+/// (`family_demand.rs::gen_key_to_frame_index`).
+gen_key_to_frame_index(va: ValArena, key: ValId) -> int = match val_get(va, key) {
+  #int(n) -> match int_to_i64(n) { #none -> -1, k -> if k < -1 then -1 else k + 1 },
+  _ -> -1,
+};
+
+/// Maps a cached [DiscardDecision] to a value or `#notFound` atom (`decision_to_value`).
+decision_to_value(va: ValArena, dec: DiscardDecision, not_found: SymId) -> (ValArena, ValId) = match dec {
+  #drop -> val_atom(va, not_found),
+  #keep(v) -> (va, v),
+  #boundary(v) -> (va, v),
+};
+
+/// Evaluates an entry body borrowing [cap_fid]'s arena-owned captures (`eval_entry_body`).
+eval_entry_body(
+  s: EvalSession,
+  h: EvalHooks,
+  kind: PureRegionKind,
+  cap_fid: FamilyId,
+  key: ValId,
+  binds: [RecordEntry],
+  body: TermId,
+) -> EvalBreakValRes {
+  dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+  entry_env = loop i {
+    initial .m: Map(int, ValId) = Map();
+    while i < binds.len;
+    b = binds[i] else #outOfBounds -> dr;
+    m' = m.set(b.key.raw, b.val);
+  }.m;
+  saved = s.env;
+  kp = family_origin_keypath(s.families, cap_fid).push(key);
+  s1 = session_push_pure_ctx(
+    s with { env = entry_env, active_cap_fids = s.active_cap_fids.push(opt_family_id_some(cap_fid)) },
+    kind,
+    kp,
+    true,
+  );
+  match call_eval_term_internal(s1, h, body) {
+    #err(e) -> {
+      s2 = session_pop_pure_ctx(s1);
+      ac = if s2.active_cap_fids.len > 0 { s2.active_cap_fids.slice(0, s2.active_cap_fids.len - 1) } else {
+        s2.active_cap_fids
+      };
+      #brk(s2 with { env = saved, active_cap_fids = ac }, #err(e))
+    },
+    #ok(s2, out) -> {
+      s3 = session_pop_pure_ctx(s2);
+      ac = if s3.active_cap_fids.len > 0 { s3.active_cap_fids.slice(0, s3.active_cap_fids.len - 1) } else {
+        s3.active_cap_fids
+      };
+      s4 = s3 with { env = saved, active_cap_fids = ac };
+      match out {
+        #value(v) -> #ok(s4, v),
+        #undefinedDep(fix_id, dep) -> #brk(s4, #undefinedDep(fix_id, dep)),
+      }
+    },
+  }
+}
+
+/// Frame for iterative top-down `discard` subtree filtering.
+struct DiscardSubFrame {
+  has_parent: bool,
+  parent_key: ValId,
+  entries: [FamilyEntry],
+  pos: int,
+  prefix: [ValId],
+  out: [FamilyEntry],
+}
+
+/// Step result for iterative `discard_top_down_subtree`.
+type DiscardSubStep = #cont(s: EvalSession, stack: [DiscardSubFrame])
+  | #done(s: EvalSession, out: [FamilyEntry])
+  | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Handles one entry inside [discard_top_down_subtree].
+local step_discard_sub_entry(
+  s: EvalSession,
+  h: EvalHooks,
+  cap_fid: FamilyId,
+  key_var: SymId,
+  val_var: SymId,
+  pred: TermId,
+  fr_next: DiscardSubFrame,
+  e: FamilyEntry,
+  rest: [DiscardSubFrame],
+) -> DiscardSubStep {
+  full_path = fr_next.prefix.push(e.key);
+  (s2, kp_v) = session_alloc_val(s, #tuple(full_path));
+  binds = [RecordEntry(key: key_var, val: kp_v), RecordEntry(key: val_var, val: e.val)];
+  match eval_entry_body(s2, h, #discard, cap_fid, kp_v, binds, pred) {
+    #brk(s3, b) -> #brk(s3, b),
+    #ok(s3, res) -> match val_get(s3.store.vals, res) {
+      #bool(false) -> #cont(s3, rest.push(fr_next)),
+      #atom(nm, _) -> {
+        kept_v = if nm.raw == s3.atoms.boundary.raw then e.key else res;
+        #cont(s3, rest.push(fr_next with { out = fr_next.out.push(FamilyEntry(key: e.key, val: kept_v)) }))
+      },
+      #bool(true) -> {
+        (st4, fa4, child_opt) = family_ensure_id(s3.store, s3.families, e.val);
+        s4 = s3 with { store = st4, families = fa4 };
+        if child_opt.valid {
+          match call_materialize_family_id(s4, h, child_opt.fid) {
+            #brk(s5, b) -> #brk(s5, b),
+            #ok(s5, ces) -> {
+              cfr = DiscardSubFrame(
+                has_parent: true,
+                parent_key: e.key,
+                entries: ces,
+                pos: 0,
+                prefix: full_path,
+                out: [],
+              );
+              #cont(s5, rest.push(fr_next).push(cfr))
+            },
+          }
+        } else { #cont(s4, rest.push(fr_next with { out = fr_next.out.push(e) })) }
+      },
+      _ -> #brk(s3, #err(#invalidSelector)),
+    },
+  }
+}
+
+/// Loop state for top-down [discard_top_down_subtree].
+local struct DiscardSubLoopSt {
+  s: EvalSession,
+  stack: [DiscardSubFrame],
+  done: bool,
+  result: [FamilyEntry],
+  has_brk: bool,
+  brk_v: EvalBreak,
+}
+
+/// Steps [discard_top_down_subtree] once.
+local step_discard_sub_loop(
+  st: DiscardSubLoopSt,
+  h: EvalHooks,
+  cap_fid: FamilyId,
+  key_var: SymId,
+  val_var: SymId,
+  pred: TermId,
+) -> DiscardSubLoopSt {
+  empty_p: [DiscardSubFrame] = [];
+  empty_fe: [FamilyEntry] = [];
+  empty_v: [ValId] = [];
+  d_fr = DiscardSubFrame(
+    has_parent: false,
+    parent_key: ValId(raw: 0),
+    entries: empty_fe,
+    pos: 0,
+    prefix: empty_v,
+    out: empty_fe,
+  );
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  (rest, fr) = st.stack.pop() else #empty -> (empty_p, d_fr);
+  if fr.pos >= fr.entries.len {
+    if fr.has_parent && rest.len > 0 {
+      (rest2, pfr) = rest.pop() else #empty -> (empty_p, d_fr);
+      (va2, fv) = val_family_new(st.s.store.vals, fr.out);
+      st with {
+        s = session_with_va(st.s, va2),
+        stack = rest2.push(pfr with { out = pfr.out.push(FamilyEntry(key: fr.parent_key, val: fv)) }),
+      }
+    } else { st with { stack = rest, done = true, result = fr.out } }
+  } else {
+    e = fr.entries[fr.pos] else #outOfBounds -> df;
+    fr_next = fr with { pos = fr.pos + 1 };
+    match step_discard_sub_entry(st.s, h, cap_fid, key_var, val_var, pred, fr_next, e, rest) {
+      #cont(s2, st2) -> st with { s = s2, stack = st2 },
+      #done(s2, out2) -> st with { s = s2, stack = rest, done = true, result = out2 },
+      #brk(s2, b) -> st with { s = s2, stack = rest, has_brk = true, brk_v = b },
+    }
+  }
+}
+
+/// Iteratively filters nested subtrees under `DiscardMode::TopDown` (`discard_top_down_subtree`).
+local discard_top_down_subtree(
+  s: EvalSession,
+  h: EvalHooks,
+  cap_fid: FamilyId,
+  prefix: [ValId],
+  sub_id: FamilyId,
+  key_var: SymId,
+  val_var: SymId,
+  pred: TermId,
+) -> EvalBreakMapRes = match call_materialize_family_id(s, h, sub_id) {
+  #brk(s1, b) -> #brk(s1, b),
+  #ok(s1, entries) -> {
+    root_fr = DiscardSubFrame(
+      has_parent: false,
+      parent_key: ValId(raw: 0),
+      entries:,
+      pos: 0,
+      prefix:,
+      out: [],
+    );
+    st = loop {
+      initial .cur = DiscardSubLoopSt(
+        s: s1,
+        stack: [root_fr],
+        done: false,
+        result: [],
+        has_brk: false,
+        brk_v: #err(#outOfFuel),
+      );
+      while !cur.done && !cur.has_brk && cur.stack.len > 0;
+      cur' = step_discard_sub_loop(cur, h, cap_fid, key_var, val_var, pred);
+    }.cur;
+    if st.has_brk then #brk(st.s, st.brk_v) else #ok(st.s, st.result)
+  },
+};
+
+/// Evaluates one `Discard` predicate decision for `(key, src_val)` (`eval_discard_entry`).
+eval_discard_entry(
+  s: EvalSession,
+  h: EvalHooks,
+  cap_fid: FamilyId,
+  key: ValId,
+  src_val: ValId,
+  key_var: SymId,
+  val_var: SymId,
+  pred: TermId,
+  mode: DiscardMode,
+) -> EvalBreakDiscardRes {
+  binds = [RecordEntry(key: key_var, val: key), RecordEntry(key: val_var, val: src_val)];
+  match eval_entry_body(s, h, #discard, cap_fid, key, binds, pred) {
+    #brk(s1, b) -> #brk(s1, b),
+    #ok(s1, res) -> match val_get(s1.store.vals, res) {
+      #bool(false) -> #ok(s1, #drop),
+      #atom(nm, _) -> if nm.raw == s1.atoms.boundary.raw then #ok(s1, #boundary(key)) else #ok(
+        s1,
+        #keep(res),
+      ),
+      #bool(true) -> if match mode { #topDown -> true, #shallow -> false } {
+        (st2, fa2, sub_opt) = family_ensure_id(s1.store, s1.families, src_val);
+        s2 = s1 with { store = st2, families = fa2 };
+        if sub_opt.valid {
+          match discard_top_down_subtree(s2, h, cap_fid, [key], sub_opt.fid, key_var, val_var, pred) {
+            #brk(s3, b) -> #brk(s3, b),
+            #ok(s3, filtered) -> {
+              (va4, fv) = val_family_new(s3.store.vals, filtered);
+              #ok(session_with_va(s3, va4), #keep(fv))
+            },
+          }
+        } else { #ok(s2, #keep(src_val)) }
+      } else { #ok(s1, #keep(src_val)) },
+      _ -> #brk(s1, #err(#invalidSelector)),
+    },
+  }
+}
+
+/// Loop state for skipping prefix entries in [drop_first_kept_key].
+local struct DropSkipSt { s: EvalSession, cur: StreamCursor, ended: bool, has_brk: bool, brk_v: EvalBreak }
+
+/// Advances [drop_first_kept_key] skip loop once.
+local step_drop_skip(st: DropSkipSt, h: EvalHooks) -> DropSkipSt = match call_next_cursor_item(
+  st.s,
+  h,
+  st.cur,
+) {
+  #brk(s2, b) -> st with { s = s2, has_brk = true, brk_v = b },
+  #ok(s2, c2, has_it, _, _) -> st with { s = s2, cur = c2, ended = !has_it },
+};
+
+/// Computes and caches the first kept key after skipping `skip` entries of a `Drop` node
+/// (`drop_first_kept_key`).
+drop_first_kept_key(s: EvalSession, h: EvalHooks, fid: FamilyId) -> EvalBreakDropRes {
+  nd = family_get(s.families, fid);
+  if !nd.valid { #ok(s, fid, opt_val_none()) } else {
+    match nd.node {
+      #drop(source, skip) -> {
+        cached = family_get_drop_first_kept(s.families, fid);
+        if cached.hit { #ok(s, source, cached.first_kept) } else {
+          match call_open_cursor(s, h, source) {
+            #brk(s1, b) -> #brk(s1, b),
+            #ok(s1, cur0) -> {
+              st = loop i {
+                initial .cur = DropSkipSt(
+                  s: s1,
+                  cur: cur0,
+                  ended: false,
+                  has_brk: false,
+                  brk_v: #err(#outOfFuel),
+                );
+                while i < skip && !cur.ended && !cur.has_brk;
+                cur' = step_drop_skip(cur, h);
+              }.cur;
+              if st.has_brk { #brk(st.s, st.brk_v) } else if st.ended {
+                #ok(session_cache_drop_first_kept(st.s, fid, opt_val_none()), source, opt_val_none())
+              } else {
+                match call_next_cursor_item(st.s, h, st.cur) {
+                  #brk(s3, b) -> #brk(s3, b),
+                  #ok(s3, _, has_it, k, _) -> {
+                    fk = if has_it then opt_val_some(k) else opt_val_none();
+                    #ok(session_cache_drop_first_kept(s3, fid, fk), source, fk)
+                  },
+                }
+              }
+            },
+          }
+        }
+      },
+      _ -> #ok(s, fid, opt_val_none()),
+    }
+  }
+}
+
+/// Evaluates a demand lookup on a `Gen` node (`gen_demand_lookup`).
+gen_demand_lookup(s: EvalSession, h: EvalHooks, fid: FamilyId, key: ValId) -> EvalBreakValRes {
+  idx = gen_key_to_frame_index(s.store.vals, key);
+  if idx < 0 {
+    (s1, oob) = session_alloc_val(s, #atom(s.atoms.out_of_bounds, []));
+    #ok(s1, oob)
+  } else {
+    match call_ensure_gen_frame(s, h, fid, idx) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, ov) -> if ov.valid { #ok(s1, ov.val) } else {
+        (s2, oob) = session_alloc_val(s1, #atom(s1.atoms.out_of_bounds, []));
+        #ok(s2, oob)
+      },
+    }
+  }
+}

@@ -1,0 +1,480 @@
+//! Flat-arena e-graph container reusing `UnionFind` (`R7-02a/egraph-core`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/core.rs in pure `SyntaxMode::DotAssign` Zed. Provides hashconsed e-node
+//! insertion (`eg_add`, `eg_add_secret`, `eg_add_ac_flattened`), $O(\alpha(n))$ `eg_find` / `eg_find_imm`,
+//! monotone `@cryptosafe` secret-bit propagation, and parent registration. Extended queries live in
+//! `opt.egraph.core_ops`, union/rebuild in `opt.egraph.rebuild`, and canonical BLAKE3 digests in
+//! `opt.egraph.hash`.
+//!
+//! Invariants: the hashcons maps each canonical `ENode` to exactly one class, so structurally equal nodes
+//! share an `EClassId`; the `@cryptosafe` secret bit only ever goes from false to true and spreads to every
+//! ancestor class; resource limits are validated before construction; out-of-range ids fail with
+//! `InvalidClassId`. Complexity: $O(\alpha(n))$ amortized per `eg_find`; $O(1)$ amortized per insertion plus
+//! $O(a)$ for arity $a$; $O(E_{\text{flipped}})$ per secret propagation.
+
+import opt.egraph.analysis.{
+  EClassData,
+  ParentRef,
+  eclass_data_empty,
+  eclass_data_singleton,
+  parent_ref_empty,
+};
+
+import opt.egraph.core_map.{ENodeMap, enmap_get, enmap_insert, enmap_new};
+
+import opt.egraph.node.{ENode};
+
+import ds.union_find.{UnionFind, uf_find, uf_find_immutable, uf_make_set, uf_new};
+
+import opt.egraph.node_limits.{
+  EGraphError,
+  EGraphLimits,
+  eg_err_ac_arity_limit,
+  eg_err_class_limit,
+  eg_err_invalid_class,
+  eg_err_is_ok,
+  eg_err_node_limit,
+  eg_err_ok,
+  eg_err_uf_capacity,
+  egraph_limits_default,
+};
+
+import opt.egraph.node_ops.{egraph_limits_validate, enode_canonicalize, enode_validate_children};
+
+import opt.egraph.proof_log.{ProofForest, pf_add_node, pf_new};
+
+import zir.arr.{get_int, sort_dedup_ints};
+
+// --- Core Arena Types & Result Wrappers ---
+
+/// Pending congruence merge pair discovered during deferred congruence closure.
+///
+/// ## Fields
+/// - [lhs_node]: witness `ENodeId` on the left side.
+/// - [rhs_node]: witness `ENodeId` on the right side.
+/// - [lhs_class]: left canonical `EClassId`.
+/// - [rhs_class]: right canonical `EClassId`.
+struct CongruencePair { lhs_node: int, rhs_node: int, lhs_class: int, rhs_class: int }
+
+/// Returns an empty sentinel [CongruencePair] for typed array-indexing fallbacks.
+cong_pair_empty() -> CongruencePair = CongruencePair(lhs_node: 0, rhs_node: 0, lhs_class: 0, rhs_class: 0);
+
+/// Flat-arena equality-saturation e-graph with deferred congruence closure.
+///
+/// ## Fields
+/// - [uf]: disjoint-set forest (`UnionFind`) mapping e-class handles to canonical leaders.
+/// - [limits]: active anti-OOM and bounded-work limits (`EGraphLimits`).
+/// - [raw_nodes]: insertion-time `ENode`s (immutable, used for proof replay).
+/// - [canon_nodes]: up-to-date canonicalized `ENode`s for hashcons maintenance.
+/// - [node_class]: originating `EClassId` for each interned `ENodeId`.
+/// - [classes]: per-e-class metadata (`EClassData`).
+/// - [hashcons]: open-addressed map from canonical `ENode` to `(EClassId, ENodeId)`.
+/// - [pending]: dirty e-class leaders awaiting deferred congruence repair.
+/// - [pending_merges]: congruence pairs queued during a `rebuild` wave.
+/// - [proof_log]: flat spanning-forest merge justification log (`ProofForest`).
+/// - [num_live_classes]: count of currently live canonical equivalence classes.
+/// - [clean]: `true` when congruence invariants are up to date (`pending` empty).
+struct EGraph {
+  uf: UnionFind,
+  limits: EGraphLimits,
+  raw_nodes: [ENode],
+  canon_nodes: [ENode],
+  node_class: [int],
+  classes: [EClassData],
+  hashcons: ENodeMap,
+  pending: [int],
+  pending_merges: [CongruencePair],
+  proof_log: ProofForest,
+  num_live_classes: int,
+  clean: bool,
+}
+
+/// Result of constructing an [EGraph] with validated limits.
+///
+/// ## Fields
+/// - [eg]: constructed [EGraph] (empty default on error).
+/// - [err]: `EGraphError` (`tag == 0` on success).
+struct EgCreateResult { eg: EGraph, err: EGraphError }
+
+/// Result of a mutating [EGraph] operation returning an `EClassId` or `ENodeId`.
+///
+/// ## Fields
+/// - [eg]: updated [EGraph].
+/// - [id]: returned handle (`0` on error).
+/// - [err]: `EGraphError` (`tag == 0` on success).
+struct EgIdResult { eg: EGraph, id: int, err: EGraphError }
+
+/// Result of a mutating [EGraph] operation returning a boolean flag.
+///
+/// ## Fields
+/// - [eg]: updated [EGraph].
+/// - [flag]: returned boolean (`false` on error).
+/// - [err]: `EGraphError` (`tag == 0` on success).
+struct EgBoolResult { eg: EGraph, flag: bool, err: EGraphError }
+
+/// Result of a mutating [EGraph] lookup returning an optional `EClassId`.
+///
+/// ## Fields
+/// - [eg]: updated [EGraph].
+/// - [found]: `true` iff a matching canonical entry existed.
+/// - [id]: matched canonical `EClassId` (`0` when absent).
+/// - [err]: `EGraphError` (`tag == 0` on success).
+struct EgOptIdResult { eg: EGraph, found: bool, id: int, err: EGraphError }
+
+/// Result of a mutating [EGraph] operation returning only an error status.
+///
+/// ## Fields
+/// - [eg]: updated [EGraph].
+/// - [err]: `EGraphError` (`tag == 0` on success).
+struct EgErrResult { eg: EGraph, err: EGraphError }
+
+// --- Linear-Ownership Helpers & Parent Registration ---
+
+/// Replaces element [idx] of `EClassData` array [cs] with [val] without `RC=2` fallback.
+///
+/// ## Params
+/// - [cs]: uniquely owned `EClassData` array.
+/// - [idx]: zero-based index.
+/// - [val]: replacement `EClassData`.
+///
+/// ## Returns
+/// Updated `EClassData` array.
+eg_classes_set(cs: [EClassData], idx: int, val: EClassData) -> [EClassData] {
+  if idx >= 0 && idx < cs.len { cs.set(idx, val) else #outOfBounds -> [] } else { cs }
+}
+
+/// Appends one `ParentRef` onto class [child_cid]'s `parents` array in [classes].
+///
+/// ## Params
+/// - [classes]: uniquely owned class metadata arena.
+/// - [child_cid]: child `EClassId` receiving the parent reference.
+/// - [pref]: `ParentRef` to append.
+///
+/// ## Returns
+/// Updated class metadata arena.
+local push_parent_ref(classes: [EClassData], child_cid: int, pref: ParentRef) -> [EClassData] {
+  data: EClassData = classes[child_cid] else #outOfBounds -> eclass_data_empty();
+  cs_vac = eg_classes_set(classes, child_cid, eclass_data_empty());
+  rep = data.rep_node;
+  sec = data.secret;
+  wipe = data.has_wipe;
+  cv = data.const_val;
+  ns = data.nodes;
+  ps = data.parents;
+  updated = EClassData(
+    rep_node: rep,
+    secret: sec,
+    has_wipe: wipe,
+    const_val: cv,
+    nodes: ns,
+    parents: ps.push(pref),
+  );
+  eg_classes_set(cs_vac, child_cid, updated)
+}
+
+/// Registers `(node_id, class_id)` in the parent list of every distinct child class of [node].
+///
+/// Deduplicates repeated child occurrences within [node] so each distinct child receives at most one
+/// `ParentRef` per newly interned e-node.
+///
+/// ## Params
+/// - [classes]: uniquely owned class metadata arena.
+/// - [node_id]: newly interned `ENodeId`.
+/// - [class_id]: owning `EClassId`.
+/// - [node]: canonicalized `ENode`.
+///
+/// ## Returns
+/// Updated class metadata arena.
+eg_register_parents(classes: [EClassData], node_id: int, class_id: int, node: ENode) -> [EClassData] {
+  n = node.children.len;
+  if n == 0 { classes } else {
+    pref = ParentRef(node: node_id, class_id:);
+    // Avoid sorting for unary/binary/AcMulti (already sorted); sort-dedup general `Op`.
+    uniq = if n == 1 { node.children } else if node.tag == 9 {
+      // `AcMulti` children are already sorted ascending; skip adjacent duplicates.
+      loop i {
+        initial .out: [int] = [];
+        while i < n;
+        c = get_int(node.children, i, 0);
+        prev = get_int(out, out.len - 1, -1);
+        if out.len == 0 || c != prev {
+          out' = out.push(c);
+        };
+      }.out
+    } else { sort_dedup_ints(node.children) };
+    loop i {
+      initial .cs = classes;
+      while i < uniq.len;
+      child = get_int(uniq, i, 0);
+      cs' = push_parent_ref(cs, child, pref);
+    }.cs
+  }
+}
+
+/// Propagates `@cryptosafe` secret taint upward through parent links in $O(E_{\text{flipped}})$ time.
+///
+/// ## Params
+/// - [eg]: active [EGraph] (consumed uniquely).
+/// - [worklist]: initial secret canonical e-class ids whose parents must be tainted.
+///
+/// ## Returns
+/// Updated [EGraph] with all transitive ancestor classes marked `secret = true`.
+eg_propagate_secret_worklist(eg: EGraph, worklist: [int]) -> EGraph {
+  // Strictly iterative FIFO traversal marking each newly tainted root once.
+  res = loop {
+    initial head = 0;
+    initial .wl = worklist;
+    initial .uf = eg.uf;
+    initial .cs = eg.classes;
+    while head < wl.len;
+    cur = get_int(wl, head, 0);
+    cur_data: EClassData = cs[cur] else #outOfBounds -> eclass_data_empty();
+    // Scan all parent references of `cur`, propagating to any non-secret root.
+    scan = loop j {
+      initial .u = uf;
+      initial .c2 = cs;
+      initial .w2 = wl;
+      while j < cur_data.parents.len;
+      pref = cur_data.parents[j] else #outOfBounds -> parent_ref_empty();
+      (u1, root) = uf_find(u, pref.class_id);
+      u' = u1;
+      p_data: EClassData = c2[root] else #outOfBounds -> eclass_data_empty();
+      if !p_data.secret {
+        c2' = eg_classes_set(c2, root, p_data with { secret = true });
+        w2' = w2.push(root);
+      };
+    };
+    uf' = scan.u;
+    cs' = scan.c2;
+    wl' = scan.w2;
+    head' = head + 1;
+  };
+  eg with { uf = res.uf, classes = res.cs }
+}
+
+// --- Constructors & Lookup / Find ---
+
+/// Creates an empty [EGraph] using `egraph_limits_default()`.
+eg_new() -> EGraph = EGraph(
+  uf: uf_new(),
+  limits: egraph_limits_default(),
+  raw_nodes: [],
+  canon_nodes: [],
+  node_class: [],
+  classes: [],
+  hashcons: enmap_new(0),
+  pending: [],
+  pending_merges: [],
+  proof_log: pf_new(),
+  num_live_classes: 0,
+  clean: true,
+);
+
+/// Creates an empty [EGraph] enforcing validated resource [limits].
+///
+/// ## Params
+/// - [limits]: configured `EGraphLimits`.
+///
+/// ## Returns
+/// [EgCreateResult] with `err.tag == 0` on success.
+eg_with_limits(limits: EGraphLimits) -> EgCreateResult = eg_with_capacity(0, limits);
+
+/// Creates an empty [EGraph] with pre-sized hashcons capacity [nodes] and validated [limits].
+///
+/// ## Params
+/// - [nodes]: capacity hint for hashcons table.
+/// - [limits]: configured `EGraphLimits`.
+///
+/// ## Returns
+/// [EgCreateResult] with `err.tag == 0` on success.
+eg_with_capacity(nodes: int, limits: EGraphLimits) -> EgCreateResult {
+  verr = egraph_limits_validate(limits);
+  if !eg_err_is_ok(verr) { EgCreateResult(eg: eg_new(), err: verr) } else {
+    eg = EGraph(
+      uf: uf_new(),
+      limits:,
+      raw_nodes: [],
+      canon_nodes: [],
+      node_class: [],
+      classes: [],
+      hashcons: enmap_new(nodes),
+      pending: [],
+      pending_merges: [],
+      proof_log: pf_new(),
+      num_live_classes: 0,
+      clean: true,
+    );
+    EgCreateResult(eg:, err: eg_err_ok())
+  }
+}
+
+/// Validates that [id] falls strictly inside `0..eg.classes.len`.
+///
+/// ## Params
+/// - [eg]: target [EGraph].
+/// - [id]: candidate `EClassId`.
+///
+/// ## Returns
+/// `eg_err_ok()` when in bounds, else `InvalidClassId`.
+eg_check_class_id(eg: EGraph, id: int) -> EGraphError {
+  if id < 0 || id >= eg.classes.len { eg_err_invalid_class(id, eg.classes.len) } else { eg_err_ok() }
+}
+
+/// Resolves [id] to its canonical e-class leader with iterative path halving in $O(\alpha(n))$ time.
+///
+/// ## Params
+/// - [eg]: active [EGraph].
+/// - [id]: e-class handle to resolve.
+///
+/// ## Returns
+/// [EgIdResult] with updated [EGraph] and canonical root id.
+eg_find(eg: EGraph, id: int) -> EgIdResult {
+  cerr = eg_check_class_id(eg, id);
+  if !eg_err_is_ok(cerr) { EgIdResult(eg:, id: 0, err: cerr) } else {
+    (u1, root) = uf_find(eg.uf, id);
+    EgIdResult(eg: eg with { uf = u1 }, id: root, err: eg_err_ok())
+  }
+}
+
+/// Resolves [id] to its canonical e-class leader without mutating path links.
+///
+/// ## Params
+/// - [eg]: read-only [EGraph].
+/// - [id]: e-class handle to resolve.
+///
+/// ## Returns
+/// Tuple `(root_id, err)`.
+eg_find_imm(eg: EGraph, id: int) -> (int, EGraphError) {
+  cerr = eg_check_class_id(eg, id);
+  if !eg_err_is_ok(cerr) { (0, cerr) } else { (uf_find_immutable(eg.uf, id), eg_err_ok()) }
+}
+
+// --- Secret Marking & Hashconsed Insertion ---
+
+/// Monotonically marks [id] and every transitive parent e-class as `@cryptosafe` secret.
+///
+/// ## Params
+/// - [eg]: active [EGraph].
+/// - [id]: e-class handle to mark secret.
+///
+/// ## Returns
+/// [EgErrResult] with updated [EGraph].
+eg_mark_secret(eg: EGraph, id: int) -> EgErrResult {
+  f = eg_find(eg, id);
+  if !eg_err_is_ok(f.err) { EgErrResult(eg: f.eg, err: f.err) } else {
+    root = f.id;
+    data: EClassData = f.eg.classes[root] else #outOfBounds -> eclass_data_empty();
+    if data.secret { EgErrResult(eg: f.eg, err: eg_err_ok()) } else {
+      cs2 = eg_classes_set(f.eg.classes, root, data with { secret = true });
+      eg2 = eg_propagate_secret_worklist(f.eg with { classes = cs2 }, [root]);
+      EgErrResult(eg: eg2, err: eg_err_ok())
+    }
+  }
+}
+
+/// Inserts a fresh canonical e-node [canon] with [secret] into [eg1] using strict `RC=1` field moves.
+local eg_add_new_class(eg1: EGraph, canon: ENode, secret: bool) -> EgIdResult {
+  uf0 = eg1.uf;
+  lim0 = eg1.limits;
+  raw0 = eg1.raw_nodes;
+  can0 = eg1.canon_nodes;
+  nc0 = eg1.node_class;
+  cs0 = eg1.classes;
+  hc0 = eg1.hashcons;
+  pend0 = eg1.pending;
+  pm0 = eg1.pending_merges;
+  pl0 = eg1.proof_log;
+  nlive0 = eg1.num_live_classes;
+  clean0 = eg1.clean;
+  match uf_make_set(uf0) {
+    #capacityOverflow(_) -> EgIdResult(eg: eg_new(), id: 0, err: eg_err_uf_capacity()),
+    #nodeOutOfBounds(_, _) -> EgIdResult(eg: eg_new(), id: 0, err: eg_err_uf_capacity()),
+    (uf2, class_id) -> {
+      node_id = raw0.len;
+      cs1 = cs0.push(eclass_data_singleton(node_id, canon, secret));
+      cs2 = eg_register_parents(cs1, node_id, class_id, canon);
+      hc2 = enmap_insert(hc0, canon, class_id, node_id);
+      eg2 = EGraph(
+        uf: uf2,
+        limits: lim0,
+        raw_nodes: raw0.push(canon),
+        canon_nodes: can0.push(canon),
+        node_class: nc0.push(class_id),
+        classes: cs2,
+        hashcons: hc2,
+        pending: pend0,
+        pending_merges: pm0,
+        proof_log: pf_add_node(pl0),
+        num_live_classes: nlive0 + 1,
+        clean: clean0,
+      );
+      EgIdResult(eg: eg2, id: class_id, err: eg_err_ok())
+    },
+  }
+}
+
+/// Interns [node] with optional forced `@cryptosafe` secret flag [force_secret].
+///
+/// ## Params
+/// - [eg]: active [EGraph].
+/// - [node]: structural `ENode` to intern.
+/// - [force_secret]: when `true`, marks the resulting e-class secret monotonically.
+///
+/// ## Returns
+/// [EgIdResult] containing the canonical `EClassId`.
+local eg_add_with_secret(eg: EGraph, node: ENode, force_secret: bool) -> EgIdResult {
+  verr = enode_validate_children(node, eg.classes.len);
+  if !eg_err_is_ok(verr) { EgIdResult(eg:, id: 0, err: verr) } else if node.tag == 9
+    && node.children.len > eg.limits.max_ac_arity {
+    EgIdResult(eg:, id: 0, err: eg_err_ac_arity_limit(node.children.len, eg.limits.max_ac_arity))
+  } else {
+    (uf1, canon) = enode_canonicalize(node, eg.uf);
+    eg1 = eg with { uf = uf1 };
+    hit = enmap_get(eg1.hashcons, canon);
+    if hit.found {
+      (u2, root) = uf_find(eg1.uf, hit.val_a);
+      eg2 = eg1 with { uf = u2 };
+      if force_secret {
+        ms = eg_mark_secret(eg2, root);
+        EgIdResult(eg: ms.eg, id: root, err: ms.err)
+      } else { EgIdResult(eg: eg2, id: root, err: eg_err_ok()) }
+    } else if eg1.raw_nodes.len >= eg1.limits.max_nodes {
+      EgIdResult(eg: eg1, id: 0, err: eg_err_node_limit(eg1.limits.max_nodes))
+    } else if eg1.classes.len >= eg1.limits.max_classes {
+      EgIdResult(eg: eg1, id: 0, err: eg_err_class_limit(eg1.limits.max_classes))
+    } else {
+      secret = loop i {
+        initial .sec = force_secret;
+        while i < canon.children.len && !sec;
+        cid = get_int(canon.children, i, 0);
+        cdata: EClassData = eg1.classes[cid] else #outOfBounds -> eclass_data_empty();
+        if cdata.secret {
+          sec' = true;
+        };
+      }.sec;
+      eg_add_new_class(eg1, canon, secret)
+    }
+  }
+}
+
+/// Interns [node] into [eg], returning its canonical `EClassId`.
+///
+/// If any child e-class is marked secret, the returned e-class inherits `secret = true`.
+///
+/// ## Params
+/// - [eg]: active [EGraph].
+/// - [node]: structural `ENode` to intern.
+///
+/// ## Returns
+/// [EgIdResult] containing the canonical `EClassId`.
+eg_add(eg: EGraph, node: ENode) -> EgIdResult = eg_add_with_secret(eg, node, false);
+
+/// Interns [node] and marks its e-class `@cryptosafe` secret (propagating monotonically).
+///
+/// ## Params
+/// - [eg]: active [EGraph].
+/// - [node]: structural `ENode` to intern.
+///
+/// ## Returns
+/// [EgIdResult] containing the secret canonical `EClassId`.
+eg_add_secret(eg: EGraph, node: ENode) -> EgIdResult = eg_add_with_secret(eg, node, true);

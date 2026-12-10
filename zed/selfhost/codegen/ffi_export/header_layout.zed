@@ -1,0 +1,263 @@
+//! Target-exact `_Static_assert` emitters for DLPack v1.0, wrapper structs, and JSON field dumps.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_export/header_layout.rs
+
+import codegen.c_abi.layout.{LayoutCache, layout_cache_get, solve_all_layouts};
+
+import codegen.c_abi.target.{AbiStandard, CAbiTarget, align_up_checked, checked_add_u64};
+
+import codegen.c_abi.types.{
+  CTypeArena,
+  FieldLayout,
+  TypeLayout,
+  c_arena_prim,
+  c_arena_ptr,
+  c_arena_struct,
+  c_field_new,
+  c_type_arena_get,
+  c_type_arena_new,
+  layout_attr_default,
+};
+
+import codegen.ffi_export.spec.{ExportManifest, ExportedFnPlan, FfiExportError, export_param_plain};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+/// Returns the static assertion keyword (`_Static_assert` for C11, `static_assert` for C++11).
+assert_keyword(std: AbiStandard) -> Utf8String = match std {
+  #c11 -> "_Static_assert",
+  #cpp11 -> "static_assert",
+};
+
+/// Emits target-exact `_Static_assert` size checks for `DLTensor` and `DLManagedTensorVersioned`.
+emit_dlpack_sizeof_asserts(target: CAbiTarget, std: AbiStandard) -> #ok(Utf8String) | #err(FfiExportError) {
+  a0, t_u8 = c_arena_prim(c_type_arena_new(), #u8);
+  a1, t_u16 = c_arena_prim(a0, #u16);
+  a2, t_i32 = c_arena_prim(a1, #i32);
+  a3, t_u32 = c_arena_prim(a2, #u32);
+  a4, t_i64 = c_arena_prim(a3, #i64);
+  a5, t_u64 = c_arena_prim(a4, #u64);
+  a6, t_void = c_arena_prim(a5, #void);
+  a7, t_vptr = c_arena_ptr(a6, t_void, false, true);
+  a8, t_i64p = c_arena_ptr(a7, t_i64, false, true);
+  a9, t_ver = c_arena_struct(
+    a8,
+    "DLPackVersion",
+    [c_field_new("major", t_u32), c_field_new("minor", t_u32)],
+    layout_attr_default(),
+  );
+  a10, t_dev = c_arena_struct(
+    a9,
+    "DLDevice",
+    [c_field_new("device_type", t_i32), c_field_new("device_id", t_i32)],
+    layout_attr_default(),
+  );
+  a11, t_dt = c_arena_struct(
+    a10,
+    "DLDataType",
+    [c_field_new("code", t_u8), c_field_new("bits", t_u8), c_field_new("lanes", t_u16)],
+    layout_attr_default(),
+  );
+  a12, t_ten = c_arena_struct(
+    a11,
+    "DLTensor",
+    [
+      c_field_new("data", t_vptr),
+      c_field_new("device", t_dev),
+      c_field_new("ndim", t_i32),
+      c_field_new("dtype", t_dt),
+      c_field_new("shape", t_i64p),
+      c_field_new("strides", t_i64p),
+      c_field_new("byte_offset", t_u64),
+    ],
+    layout_attr_default(),
+  );
+  a13, t_mng = c_arena_struct(
+    a12,
+    "DLManagedTensorVersioned",
+    [
+      c_field_new("version", t_ver),
+      c_field_new("manager_ctx", t_vptr),
+      c_field_new("deleter", t_vptr),
+      c_field_new("flags", t_u64),
+      c_field_new("dl_tensor", t_ten),
+    ],
+    layout_attr_default(),
+  );
+  match solve_all_layouts(a13, target, std) {
+    #err(ce) -> #err(#cLayout(ce)),
+    #ok(cache) -> {
+      akw = assert_keyword(std);
+      tsz = match layout_cache_get(cache, t_ten) { #none -> 0, l -> l.size };
+      msz = match layout_cache_get(cache, t_mng) { #none -> 0, l -> l.size };
+      l1 = akw ++ "(sizeof(DLTensor) == " ++ fmt_int(tsz) ++ ", \"DLTensor size\");\n";
+      l2 = akw
+        ++ "(sizeof(DLManagedTensorVersioned) == "
+        ++ fmt_int(msz)
+        ++ ", \"DLManagedTensorVersioned size\");\n";
+      #ok(l1 ++ l2)
+    },
+  }
+}
+
+/// Emits `_Static_assert` checks for a plain C struct given `(name, size, align)` field triples.
+emit_plain_struct_asserts(struct_name: Utf8String, fields: [(Utf8String, int, int)], std: AbiStandard) -> #ok(
+  Utf8String,
+)
+  | #err(FfiExportError) {
+  r = loop i {
+    initial .off = 0;
+    initial .max_a = 1;
+    initial .placed: [(Utf8String, int)] = [];
+    initial .ovf = false;
+    while i < fields.len && !ovf;
+    fnm, sz, al = fields[i] else #outOfBounds -> ("", 0, 1);
+    a = if al > 1 then al else 1;
+    if a > max_a {
+      max_a' = a;
+    };
+    match align_up_checked(off, a) {
+      #none -> {
+        ovf' = true;
+      },
+      aligned -> match checked_add_u64(aligned, sz) {
+        #none -> {
+          ovf' = true;
+        },
+        nxt -> {
+          placed' = placed.push((fnm, aligned));
+          off' = nxt;
+        },
+      },
+    };
+  };
+  if r.ovf { #err(#cLayout(#sizeOverflow(struct_name))) } else {
+    match align_up_checked(r.off, r.max_a) {
+      #none -> #err(#cLayout(#sizeOverflow(struct_name))),
+      tot_sz -> {
+        kw = assert_keyword(std);
+        alkw = match std { #c11 -> "_Alignof", #cpp11 -> "alignof" };
+        s1 = kw
+          ++ "(sizeof(struct "
+          ++ struct_name
+          ++ ") == "
+          ++ fmt_int(tot_sz)
+          ++ ", \"sizeof(struct "
+          ++ struct_name
+          ++ ") mismatch\");\n";
+        s2 = kw
+          ++ "("
+          ++ alkw
+          ++ "(struct "
+          ++ struct_name
+          ++ ") == "
+          ++ fmt_int(r.max_a)
+          ++ ", \"alignof(struct "
+          ++ struct_name
+          ++ ") mismatch\");\n";
+        rest = loop i {
+          initial .acc = "";
+          while i < r.placed.len;
+          fnm, foff = r.placed[i] else #outOfBounds -> ("", 0);
+          acc' = acc
+            ++ kw
+            ++ "(offsetof(struct "
+            ++ struct_name
+            ++ ", "
+            ++ fnm
+            ++ ") == "
+            ++ fmt_int(foff)
+            ++ ", \"offsetof(struct "
+            ++ struct_name
+            ++ ", "
+            ++ fnm
+            ++ ") mismatch\");\n";
+        }.acc;
+        #ok(s1 ++ s2 ++ rest)
+      },
+    }
+  }
+}
+
+/// Emits `_Static_assert` checks for `<fn>_opts` and `<fn>_result` in `O(params)`.
+emit_wrapper_struct_asserts(
+  arena: CTypeArena,
+  cache: LayoutCache,
+  manifest: ExportManifest,
+  plan: ExportedFnPlan,
+) -> #ok(Utf8String) | #err(FfiExportError) {
+  f = plan.spec;
+  ptr_sz = cache.spec.pointer_size;
+  ptr_al = cache.spec.pointer_align;
+  opts_res = match plan.opts_struct_name {
+    #none -> #ok(""),
+    #some(oname) -> {
+      or = loop i {
+        initial .fs: [(Utf8String, int, int)] = [];
+        initial .err: #none | #some(FfiExportError) = #none;
+        while i < f.params.len && match err { #none -> true, #some(_) -> false };
+        p = f.params[i] else #outOfBounds -> export_param_plain("", 0);
+        if p.has_default {
+          match layout_cache_get(cache, p.c_ty) {
+            #none -> {
+              err' = #some(#cLayout(#unknownTypeId(p.c_ty)));
+            },
+            lay -> {
+              fs' = fs.push(("has_" ++ p.name, 1, 1)).push((p.name, lay.size, lay.align));
+            },
+          };
+        };
+      };
+      match or.err {
+        #some(e) -> #err(e),
+        #none -> emit_plain_struct_asserts(oname, or.fs, manifest.standard),
+      }
+    },
+  };
+  match opts_res {
+    #err(e) -> #err(e),
+    #ok(opts_txt) -> {
+      rf0: [(Utf8String, int, int)] = [("tag", 4, 4), ("invalid_param_index", 4, 4)];
+      rf_res = match f.ret_mode {
+        #directValue -> if match c_type_arena_get(arena, f.ret_c_ty) { #prim(#void) -> true, _ -> false } {
+          #ok(rf0)
+        } else {
+          match layout_cache_get(cache, f.ret_c_ty) {
+            #none -> #err(#cLayout(#unknownTypeId(f.ret_c_ty))),
+            lay -> #ok(rf0.push(("value", lay.size, lay.align))),
+          }
+        },
+        #contiguousDagArena -> #ok(
+          rf0.push(("arena_root", ptr_sz, ptr_al)).push(("arena_bytes", ptr_sz, ptr_al)),
+        ),
+        #dlPackReadOnlyTensor(_) -> #ok(rf0.push(("tensor", ptr_sz, ptr_al))),
+      };
+      match rf_res {
+        #err(e) -> #err(e),
+        #ok(rfs) -> match emit_plain_struct_asserts(plan.result_struct_name, rfs, manifest.standard) {
+          #err(e2) -> #err(e2),
+          #ok(res_txt) -> #ok(opts_txt ++ res_txt),
+        },
+      }
+    },
+  }
+}
+
+/// Formats `"fields": [...]` JSON fragment for one exported type layout.
+format_json_fields(layout: TypeLayout, escape_fn: Utf8String -> Utf8String) -> Utf8String {
+  def_fl = FieldLayout(name: "", ty: 0, offset: 0, size: 0, align: 1, bit_field: #none, endian: #native);
+  inner = loop i {
+    initial .acc = "";
+    while i < layout.fields.len;
+    f = layout.fields[i] else #outOfBounds -> def_fl;
+    entry = "{\"name\": \""
+      ++ escape_fn(f.name)
+      ++ "\", \"offset\": "
+      ++ fmt_int(f.offset)
+      ++ ", \"size\": "
+      ++ fmt_int(f.size)
+      ++ "}";
+    acc' = if i == 0 then entry else acc ++ ", " ++ entry;
+  }.acc;
+  "[" ++ inner ++ "]"
+}

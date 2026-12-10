@@ -1,0 +1,174 @@
+//! Law 22 (`PredicatePushdown`) helpers: side-fact retyping and side-typed key-only predicate synthesis.
+//!
+//! Mirrors: crates/zed-opt/src/laws/group_d2.rs (`discard_side_fact`, `synth_key_only_pred`) 1-to-1 in pure
+//! `SyntaxMode::DotAssign` Zed directly over live `ZirModule` and `ZirType`.
+//!
+//! ## Invariants
+//! - An `#array(V)` or `#range(V)` side becomes `#map(#int, V)` after a `#discard`, and any `#unique` alias
+//!   on a side, a capture, or a cloned extra parameter becomes `#shared`.
+//! - A synthesized predicate clones the original body, keeping its key parameter type unless `#unknown`, and
+//!   typing its value parameter with the side value type.
+
+import opt.laws.clone.{clone_region_tree};
+
+import opt.laws.index.{ModuleIndex, idx_producer};
+
+import opt.laws.index_batch.{RewriteBatch, batch_resolve};
+
+import opt.laws.index_emit.{batch_emit_lambda};
+
+import opt.laws.op_mask.{edge_fact_of, node_inputs_arr};
+
+import span.types.{Span};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{id_span_in_bounds};
+
+/// Where a synthesized predicate lambda is emitted.
+///
+/// ## Fields
+/// - [rid]: Enclosing `RegionId`.
+/// - [anchor]: Insertion anchor `NodeId` (the `#discard`).
+/// - [span]: Source `Span` (the `#discard` span).
+struct SynthSite { rid: int, anchor: int, span: Span }
+
+/// Retypes an `#array`/`#range` side as `#map(#int, V)` and downgrades `#unique` aliasing to `#shared`.
+///
+/// Mirrors `group_d2.rs::discard_side_fact`.
+///
+/// ## Params
+/// - [fact]: Side `EdgeFact`.
+///
+/// ## Returns
+/// Adjusted `EdgeFact`.
+discard_side_fact(fact: EdgeFact) -> EdgeFact {
+  ty2 = match fact.ty { #array(v) -> #map(#int, v), #range(v) -> #map(#int, v), other -> other };
+  alias2 = if fact.alias is #unique then #shared else fact.alias;
+  fact with { ty = ty2, alias = alias2 }
+}
+
+/// Downgrades `#unique` alias of every in-range value in [vs] to `#shared`.
+local share_unique(m: ZirModule, vs: [int]) -> ZirModule {
+  facts = loop i {
+    initial .fs = m.edge_facts;
+    while i < vs.len;
+    v = get_int(vs, i, -1);
+    if v >= 0 && v < fs.len {
+      ef = fs[v] else #outOfBounds -> edge_fact_unknown();
+      if ef.alias is #unique {
+        fs' = fs.set(v, ef with { alias = #shared }) else #outOfBounds -> [];
+      };
+    };
+  }.fs;
+  m with { edge_facts = facts }
+}
+
+/// Synthesized predicate result.
+///
+/// ## Fields
+/// - [m]: Updated `ZirModule`.
+/// - [b]: Updated `RewriteBatch`.
+/// - [ok]: `true` when a lambda was emitted.
+/// - [val]: Emitted lambda `ValueId`.
+struct SynthOut { m: ZirModule, b: RewriteBatch, ok: bool, val: int }
+
+/// Splits a side collection `ZirType` into `(key_ty, val_ty)`.
+local side_key_value(side_ty: ZirType) -> (ZirType, ZirType) = match side_ty {
+  #map(k, v) -> (k, v),
+  #array(v) -> (#int, v),
+  #range(v) -> (#int, v),
+  #set(k) -> (k, #unit),
+  _ -> (#unknown, #unknown),
+};
+
+/// Clones the key-only predicate behind [pred] as a two-parameter lambda typed for one side.
+///
+/// Mirrors `group_d2.rs::synth_key_only_pred`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Precomputed `ModuleIndex`.
+/// - [batch]: Active `RewriteBatch`.
+/// - [site]: Emission [SynthSite].
+/// - [pred]: Original predicate `ValueId`.
+/// - [side_ty]: Side collection `ZirType`.
+///
+/// ## Returns
+/// [SynthOut].
+synth_key_only_pred(
+  m: ZirModule,
+  idx: ModuleIndex,
+  batch: RewriteBatch,
+  site: SynthSite,
+  pred: int,
+  side_ty: ZirType,
+) -> SynthOut {
+  p_nid = idx_producer(idx, pred);
+  if p_nid < 0 || p_nid >= m.nodes.len { SynthOut(m:, b: batch, ok: false, val: -1) } else {
+    pn = m.nodes[p_nid] else #outOfBounds -> default_node();
+    match pn.kind {
+      #lambda(body, _, _) -> if !id_span_in_bounds(pn.inputs, m.value_pool.len) {
+        SynthOut(m:, b: batch, ok: false, val: -1)
+      } else {
+        raw_caps = node_inputs_arr(m, p_nid);
+        p_caps = loop i {
+          initial .out: [int] = [];
+          while i < raw_caps.len;
+          out' = out.push(batch_resolve(batch, get_int(raw_caps, i, -1)));
+        }.out;
+        m1 = share_unique(m, p_caps);
+        (side_k, side_v) = side_key_value(side_ty);
+        empty_vm: Map(int, int) = Map();
+        (m3, b3, new_body) = clone_region_tree(m1, batch, idx, body, #lambda, empty_vm);
+        nb: Region = m3.regions[new_body] else #outOfBounds -> default_region();
+        params = nb.params;
+        if new_body < 0 || new_body >= m3.regions.len || params.len == 0 {
+          SynthOut(m: m3, b: b3, ok: false, val: -1)
+        } else { emit_side_lambda(m3, b3, site, new_body, p_caps, params, side_k, side_v) }
+      },
+      _ -> SynthOut(m:, b: batch, ok: false, val: -1),
+    }
+  }
+}
+
+/// Retypes cloned parameters and emits the side lambda (tail of `synth_key_only_pred`).
+local emit_side_lambda(
+  m: ZirModule,
+  b: RewriteBatch,
+  site: SynthSite,
+  new_body: int,
+  p_caps: [int],
+  params: [int],
+  side_k: ZirType,
+  side_v: ZirType,
+) -> SynthOut {
+  p0 = get_int(params, 0, -1);
+  k_ty = if p0 >= 0 && p0 < m.edge_facts.len {
+    t0 = edge_fact_of(m, p0).ty;
+    if t0 is #unknown then side_k else t0
+  } else { side_k };
+  v_param = get_int(params, 1, -1);
+  facts1 = if v_param >= 0 && v_param < m.edge_facts.len {
+    m.edge_facts.set(v_param, edge_fact_typed(side_v)) else #outOfBounds -> []
+  } else { m.edge_facts };
+  m2 = share_unique(m with { edge_facts = facts1 }, params.slice(2, params.len));
+  (m4, b4, _, lam) = batch_emit_lambda(
+    m2,
+    b,
+    site.rid,
+    site.anchor,
+    new_body,
+    p_caps,
+    [k_ty, side_v],
+    [#bool],
+    site.span,
+  );
+  SynthOut(m: m4, b: b4, ok: true, val: lam)
+}

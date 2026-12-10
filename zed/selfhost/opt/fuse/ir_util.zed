@@ -1,0 +1,188 @@
+//! Shared flat-arena RVSDG accessors and child-region traversal helpers for `opt.fuse.*`.
+//!
+//! Mirrors: crates/zed-opt/src/fuse/analyze_loop.rs (`node_ins`, `node_outs`, and `ZirModule` pool helpers)
+//! directly over live `zir.ir.ZirModule`, `opt.laws.op_mask`, and `opt.laws.clone`.
+//!
+//! ## Invariants
+//! - [collect_child_regions] visits ALL structured child regions including `Lambda`, `Theta`, `Gamma`,
+//!   `ParBool`, `ParFork`, `DagSchedule`, and `ElseHandle` (`body`, `arms`, `default_arm`).
+//! - Out-of-bounds pool accesses return empty arrays or typed default sentinels without panicking.
+
+import opt.laws.clone as laws_clone;
+
+import opt.laws.op_mask.{
+  edge_fact_of,
+  else_arms_arr,
+  node_child_regions,
+  node_inputs_arr,
+  node_outputs_arr,
+  region_slice_arr,
+};
+
+import span.types.{Span};
+
+import zir.arr.{concat_ints, get_int};
+
+import zir.facts.{EdgeFact};
+
+import zir.hash.util.{default_node, default_value_def};
+
+import zir.ir.{Region, ZirModule};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan};
+
+/// Reads the input `ValueId` list of node [nid] in [m], or `[]` if out of bounds.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Array of input `ValueId`s.
+node_ins(m: ZirModule, nid: int) -> [int] = node_inputs_arr(m, nid);
+
+/// Reads the output `ValueId` list of node [nid] in [m], or `[]` if out of bounds.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Array of output `ValueId`s.
+node_outs(m: ZirModule, nid: int) -> [int] = node_outputs_arr(m, nid);
+
+/// Reads the branch `RegionId` list of a `Gamma`, `ParBool`, `ParFork`, or `DagSchedule` span.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [branches]: Pool `IdSpan`.
+///
+/// ## Returns
+/// Array of branch `RegionId`s.
+gamma_brs(m: ZirModule, branches: IdSpan) -> [int] = region_slice_arr(m, branches);
+
+/// Reads the `ElseArm` list referenced by [arms] from `m.else_arm_pool`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [arms]: Pool `IdSpan`.
+///
+/// ## Returns
+/// Array of `ElseArm` records.
+else_arms_slice(m: ZirModule, arms: IdSpan) -> [ElseArm] = else_arms_arr(m, arms);
+
+/// Returns the source `Span` attached to node [nid], or empty synthetic span if out of bounds.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Node's source `Span`.
+node_span(m: ZirModule, nid: int) -> Span = laws_clone.node_span(m, nid);
+
+/// Returns the defining `RegionId` of value [vid] in [m], or `-1` if out of bounds.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Enclosing `RegionId` of [vid]'s definition, or `-1`.
+value_def_region(m: ZirModule, vid: int) -> int = if vid < 0 || vid >= m.values.len { -1 } else {
+  (m.values[vid] else #outOfBounds -> default_value_def()).region
+};
+
+/// Returns the producing `NodeId` of value [vid] in [m], or `-1` for region parameters / OOB.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Producer `NodeId` or `-1`.
+value_producer_direct(m: ZirModule, vid: int) -> int = if vid < 0 || vid >= m.values.len { -1 } else {
+  vd = m.values[vid] else #outOfBounds -> default_value_def();
+  match vd.origin { #nodeOutput(nid, _) -> nid, #regionParam(_, _) -> -1 }
+};
+
+/// Appends every direct child `RegionId` owned by structured node [nid] onto [out].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Candidate `NodeId`.
+/// - [out]: Accumulator list of `RegionId`s.
+///
+/// ## Returns
+/// Extended array of `RegionId`s.
+collect_child_regions(m: ZirModule, nid: int, out: [int]) -> [int] = concat_ints(
+  out,
+  node_child_regions(m, nid),
+);
+
+/// Sets the result `ValueId` list of region [rid] in [m] with linear `RC=1` update.
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [results]: Replacement result `ValueId` list.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+set_region_results(m: ZirModule, rid: int, results: [int]) -> ZirModule = laws_clone.set_region_results(
+  m,
+  rid,
+  results,
+);
+
+/// Reads the `ConstVal` at constant pool index [cid] in [m], returning `#unit` if out of bounds.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [cid]: Constant pool index.
+///
+/// ## Returns
+/// Constant `ConstVal` payload.
+const_val_at(m: ZirModule, cid: int) -> ConstVal = m.consts[cid] else #outOfBounds -> #unit;
+
+/// Resolves a `LoadParam` alias in region [reg] back to its canonical region parameter `ValueId`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [reg]: Enclosing `Region`.
+/// - [v]: Candidate `ValueId`.
+///
+/// ## Returns
+/// Region parameter `ValueId` when [v] is produced by `#loadParam(index)`, else [v].
+resolve_param_alias_direct(m: ZirModule, reg: Region, v: int) -> int {
+  p = value_producer_direct(m, v);
+  if p >= 0 && p < m.nodes.len {
+    nd = m.nodes[p] else #outOfBounds -> default_node();
+    match nd.kind {
+      #loadParam(index) -> if index >= 0 && index < reg.params.len { get_int(reg.params, index, v) } else {
+        v
+      },
+      _ -> v,
+    }
+  } else { v }
+}
+
+/// Returns `true` iff an `EdgeFact` exists for [vid] inside [m].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` when `0 <= vid < m.edge_facts.len`.
+has_edge_fact(m: ZirModule, vid: int) -> bool = vid >= 0 && vid < m.edge_facts.len;
+
+/// Reads `EdgeFact` for [vid], returning `edge_fact_unknown()` if out of bounds.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// Static `EdgeFact`.
+read_edge_fact(m: ZirModule, vid: int) -> EdgeFact = edge_fact_of(m, vid);

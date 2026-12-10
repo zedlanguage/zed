@@ -1,0 +1,140 @@
+//! Pure-Zed differential probes for `codegen.simd` (`FastDivParams`, `SimdKernelPlan`, reference, IR).
+
+import codegen.simd.{simd_compile, simd_facade_smoke, simd_fast_div, simd_inspect, simd_plan_create};
+
+import codegen.simd.exec.{exec_fastdiv_loop, exec_map_affine_int, exec_reduce_int, exec_unsigned_bounds_read};
+
+import codegen.simd.reference.{
+  eval_canonical_tree_reduce_ref_i64,
+  eval_map_affine_ref_i64,
+  eval_slp_ref_i64,
+  eval_stencil_1d_ref_i64,
+};
+
+import codegen.simd.types.{SimdKernelOp, fast_div_params_eval_ref};
+
+import num.error.{int_dec_str};
+
+/// Computes `FastDivParams` for [divisor] and evaluates `(q, r)` on [dividend].
+///
+/// ## Params
+/// - [divisor]: Positive divisor (`>= 1`).
+/// - [dividend]: Signed 64-bit dividend.
+///
+/// ## Returns
+/// `"<pow2>,<pow2_shift>,<magic_mul>,<post_shift>,<bias_quot>,<bias_rem>|<q>,<r>"` or `"err"`.
+probe_simd_fast_div(divisor: int, dividend: int) -> Utf8String {
+  match simd_fast_div(divisor) {
+    #err(_) -> "err",
+    #ok(p) -> {
+      qr = fast_div_params_eval_ref(p, dividend);
+      (q, r) = qr;
+      p2 = if p.is_power_of_two then "1" else "0";
+      p2
+        ++ ","
+        ++ int_dec_str(p.pow2_shift)
+        ++ ","
+        ++ int_dec_str(p.magic_mul)
+        ++ ","
+        ++ int_dec_str(p.post_shift)
+        ++ ","
+        ++ int_dec_str(p.bias_quot)
+        ++ ","
+        ++ int_dec_str(p.bias_rem)
+        ++ "|"
+        ++ int_dec_str(q)
+        ++ ","
+        ++ int_dec_str(r)
+    },
+  }
+}
+
+/// Builds, validates, and inspects a [SimdKernelPlan] for [kind_code] (`0..=4`), returning its digest.
+///
+/// ## Params
+/// - [kind_code]: `0` MapAffine, `1` FastDiv(7), `2` BoundsRead, `3` EVL blocked, `4` SLP i64x4.
+///
+/// ## Returns
+/// `"ok:<hex>:<uses_simd>:<has_div>:<has_ult>"` or `"err:<reason>"`.
+probe_simd_plan_digest(kind_code: int) -> Utf8String {
+  _ = simd_facade_smoke();
+  op: SimdKernelOp = match kind_code {
+    0 -> #mapAffine(#f64, 4611686018427387904, 4607182418800017408, #scalarEpilogue),
+    1 -> match simd_fast_div(7) { #ok(p) -> #fastDivLoop(p), #err(_) -> #unsignedBoundsRead(true) },
+    2 -> #unsignedBoundsRead(true),
+    3 -> #mapAffine(#f64, 4611686018427387904, 0, #evlPredicated),
+    _ -> #slpPackedBinOp(#i64, #add, 4),
+  };
+  sym = "k_" ++ int_dec_str(kind_code);
+  match simd_plan_create(sym, #x86_64Avx2, op, false, true) {
+    #err(#targetBlocker(_, feat, _)) -> "err:blocker:" ++ feat,
+    #err(_) -> "err:other",
+    #ok(plan) -> match simd_inspect(plan) {
+      #err(_) -> "err:inspect",
+      #ok(rep) -> "ok:"
+        ++ plan.plan_digest.to_hex
+        ++ ":"
+        ++ (if rep.uses_simd_types then "1" else "0")
+        ++ ":"
+        ++ (if rep.has_hw_div_op then "1" else "0")
+        ++ ":"
+        ++ (if rep.has_unsigned_bounds_cmp then "1" else "0"),
+    },
+  }
+}
+
+/// Exercises reference oracles and `CompiledSimdKernel` execution across `i64` inputs.
+///
+/// ## Params
+/// - [n]: Length of synthetic input vector (`>= 1`).
+///
+/// ## Returns
+/// Deterministic checksum matching Rust reference oracles.
+probe_simd_ref_and_exec(n: int) -> int {
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i - 3);
+  }.out;
+  aff = eval_map_affine_ref_i64(xs, 3, 5);
+  red = eval_canonical_tree_reduce_ref_i64(aff);
+  st = eval_stencil_1d_ref_i64(xs, 1, 2, 1);
+  slp = eval_slp_ref_i64(#add, [1, 2, 3, 4], [10, 20, 30, 40]);
+  k_aff = simd_plan_create("aff_k", #x86_64Avx2, #mapAffine(#i64, 3, 5, #scalarEpilogue), false, true);
+  k_red = simd_plan_create("red_k", #x86_64Avx2, #canonicalTreeReduceSum(#i64), false, true);
+  k_bnd = simd_plan_create("bnd_k", #x86_64Avx2, #unsignedBoundsRead(true), false, true);
+  exec_ok = match k_aff {
+    #err(_) -> false,
+    #ok(p1) -> match simd_compile(p1, #speed) {
+      #err(_) -> false,
+      #ok(c1) -> match exec_map_affine_int(c1, #i64, xs) { #ok(ys) -> ys == aff, #err(_) -> false },
+    },
+  };
+  red_ok = match k_red {
+    #err(_) -> false,
+    #ok(p2) -> match simd_compile(p2, #speed) {
+      #err(_) -> false,
+      #ok(c2) -> match exec_reduce_int(c2, #i64, aff) { #ok(v) -> v == red, #err(_) -> false },
+    },
+  };
+  bnd_ok = match k_bnd {
+    #err(_) -> false,
+    #ok(p3) -> match simd_compile(p3, #speed) {
+      #err(_) -> false,
+      #ok(c3) -> match exec_unsigned_bounds_read(c3, xs, -1) { #err(#outOfBounds(_, _)) -> true, _ -> false },
+    },
+  };
+  fd_ok = match simd_fast_div(7) {
+    #err(_) -> false,
+    #ok(fp) -> match simd_plan_create("fd_k", #x86_64Avx2, #fastDivLoop(fp), false, true) {
+      #err(_) -> false,
+      #ok(p4) -> match simd_compile(p4, #speed) {
+        #err(_) -> false,
+        #ok(c4) -> match exec_fastdiv_loop(c4, xs) { #ok(qr) -> qr[0].len == xs.len, #err(_) -> false },
+      },
+    },
+  };
+  if exec_ok && red_ok && bnd_ok && fd_ok {
+    red + (st[0] else #outOfBounds -> 0) + (slp[3] else #outOfBounds -> 0)
+  } else { -999999 }
+}

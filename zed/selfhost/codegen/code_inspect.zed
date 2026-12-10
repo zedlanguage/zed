@@ -1,0 +1,140 @@
+//! Compiler-side read-only per-function Cranelift IR (`clif`) and `vcode` inspection model.
+//!
+//! Mirrors: crates/zed-codegen/src/code_inspect.rs
+
+import codegen.s1_core.clif_ir.{
+  ClifBlock,
+  ClifFunction,
+  ClifInst,
+  CodegenError,
+  OptLevel,
+  clif_function_display,
+  clif_sig_sysv,
+};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty, sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.ir.{FuncDef, Region, ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Requested compiler inspection output tier (`clif` or `vcode`).
+type EmitKind = #clif | #vcode;
+
+/// Parses a CLI `--emit` flag (`"clif"` or `"vcode"`).
+emit_kind_parse(raw: Utf8String) -> #ok(EmitKind) | #err(CodegenError) {
+  if raw == "clif" { #ok(#clif) } else if raw == "vcode" { #ok(#vcode) } else {
+    #err(#backend("invalid --emit value `" ++ raw ++ "`: expected `clif` or `vcode`"))
+  }
+}
+
+/// Returns the canonical lowercase CLI/JSON identifier for [k].
+emit_kind_as_str(k: EmitKind) -> Utf8String = match k { #clif -> "clif", #vcode -> "vcode" };
+
+/// Configuration for [inspect_function_codegen] and [inspect_module_codegen].
+struct InspectConfig { opt_level: OptLevel, enable_proof_opts: bool, emit_kind: EmitKind }
+
+/// Default [InspectConfig] (`#speed`, proof opts enabled, `#vcode`).
+inspect_config_default() -> InspectConfig = InspectConfig(
+  opt_level: #speed,
+  enable_proof_opts: true,
+  emit_kind: #vcode,
+);
+
+/// Per-function optimization counters collected during inspection.
+struct OptStatsSummary {
+  elided_overflow_checks: int,
+  elided_tag_checks: int,
+  tail_calls_lowered: int,
+  contified_lambdas: int,
+}
+
+/// Zero-initialized [OptStatsSummary].
+opt_stats_zero() -> OptStatsSummary = OptStatsSummary(
+  elided_overflow_checks: 0,
+  elided_tag_checks: 0,
+  tail_calls_lowered: 0,
+  contified_lambdas: 0,
+);
+
+/// Deterministic compiler-side inspection output for one top-level function.
+struct FuncCodegenInfo {
+  name: Utf8String,
+  clif: Utf8String,
+  vcode: #none | #some(Utf8String),
+  code_bytes: int,
+  opt_stats: OptStatsSummary,
+}
+
+/// Synthesizes deterministic inspection CLIF and stats for one function [fid] in [zir].
+local build_func_inspect_info(
+  zir: ZirModule,
+  fid: FuncId,
+  names: #none | #some(StringInterner),
+  config: InspectConfig,
+) -> FuncCodegenInfo {
+  fdef = zir.funcs[fid]
+    else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+  resolved = match names {
+    #none -> "zed_fn_" ++ fmt_int(fid),
+    #some(it) -> {
+      s = interner_resolve_or_empty(it, fdef.name);
+      if s == "" then "zed_fn_" ++ fmt_int(fid) else s
+    },
+  };
+  reg = if fdef.body >= 0 && fdef.body < zir.regions.len {
+    zir.regions[fdef.body] else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: [])
+  } else { Region(kind: #function, params: [], nodes: [], results: []) };
+  ptypes = for _i in 0..<reg.params.len + 1 { #i64 };
+  sig = clif_sig_sysv(ptypes, [#i64, #i64]);
+  blk = ClifBlock(
+    id: 0,
+    params: ptypes,
+    insts: [
+      ClifInst(results: [10], opcode: "iconst.i64", operands: [fmt_int(reg.nodes.len)]),
+      ClifInst(results: [11], opcode: "iconst.i64", operands: ["0"]),
+      ClifInst(results: [], opcode: "return", operands: ["v10", "v11"]),
+    ],
+  );
+  clif = clif_function_display(ClifFunction(name: resolved, sig:, blocks: [blk]));
+  vcode = if config.emit_kind == #vcode then #some("; vcode " ++ resolved ++ "\nret\n") else #none;
+  FuncCodegenInfo(name: resolved, clif:, vcode:, code_bytes: clif.byte_len, opt_stats: opt_stats_zero())
+}
+
+/// Inspects all top-level functions in [zir] in deterministic `FuncId` order.
+inspect_module_codegen(
+  zir: ZirModule,
+  names: #none | #some(StringInterner),
+  config: InspectConfig,
+) -> [FuncCodegenInfo] {
+  loop fid {
+    initial .out: [FuncCodegenInfo] = [];
+    while fid < zir.funcs.len;
+    out' = out.push(build_func_inspect_info(zir, fid, names, config));
+  }.out
+}
+
+/// Inspects a single named top-level function [func_name] in [zir], failing with `#missingFunction`.
+inspect_function_codegen(
+  zir: ZirModule,
+  names: #none | #some(StringInterner),
+  func_name: SymId,
+  config: InspectConfig,
+) -> #ok(FuncCodegenInfo) | #err(CodegenError) {
+  hit = loop fid {
+    initial .found = -1;
+    while fid < zir.funcs.len && found < 0;
+    fdef = zir.funcs[fid]
+      else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+    if fdef.name.raw == func_name.raw {
+      found' = fid;
+    };
+  }.found;
+  if hit < 0 { #err(#missingFunction(func_name.raw)) } else {
+    #ok(build_func_inspect_info(zir, hit, names, config))
+  }
+}

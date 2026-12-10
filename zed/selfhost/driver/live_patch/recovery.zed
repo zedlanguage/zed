@@ -1,0 +1,412 @@
+//! Deterministic 4-tier stack wind-back / wind-forward recovery ladder (`design/05-08 §4.3`).
+//!
+//! Mirrors: crates/zed-driver/src/live_patch/recovery.rs (`design/05-08 §4.3`, `design/05-09 §4(3)`).
+
+import driver.live_patch.code_table.{LiveCodeTable, code_table_pin_epoch, code_table_resolve_callable};
+
+import driver.live_patch.stack_osr.{
+  LiveFrame,
+  LiveStackSnapshot,
+  OsrTargetSpec,
+  PortReplayEntry,
+  WaveCheckpoint,
+  apply_one_osr_frame,
+  check_osr_locals,
+  count_committed_writes,
+  find_outermost_overlap,
+  idempotent_write_key,
+  live_frame_release_all_words,
+  live_frame_release_locals_only,
+};
+
+import driver.live_patch.types.{
+  Epoch,
+  IrreversibleEffectPolicy,
+  LiveHeapState,
+  LivePatchError,
+  LivePatchReport,
+  RecoveryTier,
+  SandboxedReplayHost,
+};
+
+import hash.digest.{Digest, digest_eq};
+
+import resolve.deps.text.{int_to_str};
+
+/// Bundled read-only recovery inputs for [recover_paused_stack].
+struct RecoveryContext {
+  changed_slots: Set(int),
+  stale_closures: Set(int),
+  incompatible_schemas: Set(int),
+  osr_targets: Map(int, OsrTargetSpec),
+  preserved_idempotent_writes: Map(int, Set(Utf8String)),
+  replay_log: [PortReplayEntry],
+  policy: IrreversibleEffectPolicy,
+  wave_checkpoint: WaveCheckpoint | #none,
+  policy_b_sandbox: SandboxedReplayHost | #none,
+  has_wind_forward: bool,
+  has_osr_init: bool,
+}
+
+/// Matched Tier-1 OSR target bundle for one overlapping frame.
+local struct MatchedOsr { target: OsrTargetSpec, next_alpha: Digest, next_epoch: Epoch }
+
+/// Result alias for [recover_paused_stack].
+type RecoveryResult = #ok((LiveHeapState, LiveCodeTable, LiveStackSnapshot, LivePatchReport, RecoveryTier))
+  | #err(LivePatchError);
+
+/// Result alias for inner heap/stack/report recovery stages.
+local type StackStageRes = #ok((LiveHeapState, LiveStackSnapshot, LivePatchReport)) | #err(LivePatchError);
+
+/// Returns `true` iff two integer sets [a] and [b] contain identical elements.
+local int_sets_eq(a: Set(int), b: Set(int)) -> bool = a.len == b.len && a.diff(b).len == 0;
+
+/// Checks all 4 Tier-1 OSR preconditions across frames `k_star..frames.len`.
+local collect_tier1_osr_targets(
+  code: LiveCodeTable,
+  frames: [LiveFrame],
+  k_star: int,
+  ctx: RecoveryContext,
+) -> #none | #some([MatchedOsr]) {
+  st = loop {
+    initial i = k_star;
+    initial .ok = true;
+    initial .out: [MatchedOsr] = [];
+    while i < frames.len && ok;
+    (nok, nout) = match frames[i] {
+      #outOfBounds -> (false, out),
+      frame -> if frame.active_closures.inter(ctx.stale_closures).len > 0
+        || frame.incompatible_schemas.inter(ctx.incompatible_schemas).len > 0 { (false, out) } else {
+        match code_table_resolve_callable(code, frame.fn_slot) {
+          #err(_) -> (false, out),
+          #ok(sr) -> match ctx.osr_targets.get(frame.fn_slot) {
+            #notFound -> (false, out),
+            target -> if !digest_eq(frame.region_skeleton_hash, target.region_skeleton_hash)
+              || !digest_eq(frame.prefix_effects_hash, target.prefix_effects_hash)
+              || !int_sets_eq(frame.must_consume_handles, target.expected_handles)
+              || !check_osr_locals(frame, target, ctx.has_osr_init) { (false, out) } else {
+              (true, out.push(MatchedOsr(target:, next_alpha: sr.alpha_hash, next_epoch: sr.epoch)))
+            },
+          },
+        }
+      },
+    };
+    ok' = nok;
+    out' = nout;
+    i' = i + 1;
+  };
+  if st.ok then #some(st.out) else #none
+}
+
+/// Applies Tier-1 structural OSR migration in place to frames `k_star..frames.len`.
+local apply_tier1_osr(
+  heap: LiveHeapState,
+  stack: LiveStackSnapshot,
+  k_star: int,
+  targets: [MatchedOsr],
+  report: LivePatchReport,
+) -> StackStageRes {
+  prefix = loop i {
+    initial .out: [LiveFrame] = [];
+    while i < k_star;
+    out' = match stack.frames[i] { #outOfBounds -> out, f -> out.push(f) };
+  }.out;
+  st = loop idx {
+    initial .h = heap;
+    initial .fs = prefix;
+    initial .rep = report;
+    initial .err: LivePatchError | #none = #none;
+    while idx < targets.len && match err { #none -> true, _ -> false };
+    (nh, nfs, nrep, nerr) = match stack.frames[k_star + idx] {
+      #outOfBounds -> (h, fs, rep, err),
+      frame -> match targets[idx] {
+        #outOfBounds -> (h, fs, rep, err),
+        mo -> apply_one_osr_frame(h, fs, rep, err, frame, mo.target, mo.next_alpha, mo.next_epoch),
+      },
+    };
+    h' = nh;
+    fs' = nfs;
+    rep' = nrep;
+    err' = nerr;
+  };
+  match st.err {
+    #none -> #ok((st.h, stack with { frames = st.fs }, st.rep with { selected_tier = #tier1StructuralOsr })),
+    e -> #err(e),
+  }
+}
+
+/// Checks Tier-2 rewind-and-replay eligibility including `idempotentWrite` promotions (`design/05-09 §4(3)`).
+local classify_tier2_eligibility(
+  code: LiveCodeTable,
+  stack: LiveStackSnapshot,
+  k_star: int,
+  ctx: RecoveryContext,
+) -> #none | #some((int, Digest, Epoch)) = match stack.frames[k_star] {
+  #outOfBounds -> #none,
+  root_frame -> match code_table_resolve_callable(code, root_frame.fn_slot) {
+    #err(_) -> #none,
+    #ok(root_slot) -> if stack.port_log_cursor > ctx.replay_log.len
+      || root_frame.port_log_cursor > stack.port_log_cursor
+      || stack.port_log_cursor > root_frame.port_log_cursor && !ctx.has_wind_forward { #none } else {
+      st = loop {
+        initial i = k_star;
+        initial .ok = true;
+        initial .promoted = 0;
+        while i < stack.frames.len && ok;
+        (nok, nprom) = match stack.frames[i] {
+          #outOfBounds -> (false, promoted),
+          f -> if f.has_committed_external_write { (false, promoted) } else if f.committed_external_writes.len
+            == 0 { (true, promoted) } else {
+            match ctx.preserved_idempotent_writes.get(root_frame.fn_slot) {
+              #notFound -> (false, promoted),
+              pres -> {
+                all_idem = loop j {
+                  initial .good = true;
+                  while j < f.committed_external_writes.len && good;
+                  good' = match f.committed_external_writes[j] {
+                    #outOfBounds -> good,
+                    rec -> rec.idempotent_write
+                      && pres.contains(idempotent_write_key(rec.port_op, rec.arg_digest)),
+                  };
+                }.good;
+                if all_idem then (true, promoted + 1) else (false, promoted)
+              },
+            }
+          },
+        };
+        ok' = nok;
+        promoted' = nprom;
+        i' = i + 1;
+      };
+      if st.ok then #some((st.promoted, root_slot.alpha_hash, root_slot.epoch)) else #none
+    },
+  },
+};
+
+/// Unwinds tail frames `(k_star + 1)..len` releasing all words and rolling back uncommitted txns.
+local unwind_tail_frames(
+  heap: LiveHeapState,
+  stack: LiveStackSnapshot,
+  k_star: int,
+  report: LivePatchReport,
+) -> #ok((LiveHeapState, int, LivePatchReport)) | #err(LivePatchError) {
+  st = loop {
+    initial i = stack.frames.len - 1;
+    initial .h = heap;
+    initial .rb = stack.rolled_back_txns;
+    initial .rep = report;
+    initial .err: LivePatchError | #none = #none;
+    while i > k_star && match err { #none -> true, _ -> false };
+    (nh, nrb, nrep, nerr) = match stack.frames[i] {
+      #outOfBounds -> (h, rb, rep, err),
+      popped -> match live_frame_release_all_words(popped, h) {
+        #err(e) -> (h, rb, rep, e),
+        #ok(t) -> {
+          (_, h2, dropped) = t;
+          rb2 = if popped.has_uncommitted_txn then rb + 1 else rb;
+          r2 = rep with {
+            values_dropped_perceus = rep.values_dropped_perceus + dropped,
+            retained_handles_released = rep.retained_handles_released + popped.must_consume_handles.len,
+            frames_unwound = rep.frames_unwound + 1,
+          };
+          (h2, rb2, r2, err)
+        },
+      },
+    };
+    h' = nh;
+    rb' = nrb;
+    rep' = nrep;
+    err' = nerr;
+    i' = i - 1;
+  };
+  match st.err { #none -> #ok((st.h, st.rb, st.rep)), e -> #err(e) }
+}
+
+/// Unwinds frames `(k_star + 1)..len` and resets frame `k_star` for Tier-2 or Policy-B replay.
+local unwind_to_root(
+  heap: LiveHeapState,
+  stack: LiveStackSnapshot,
+  k_star: int,
+  rewind_cursor: int,
+  served: int,
+  next_alpha: Digest,
+  next_epoch: Epoch,
+  report: LivePatchReport,
+) -> StackStageRes = match unwind_tail_frames(heap, stack, k_star, report) {
+  #err(e) -> #err(e),
+  #ok(ts) -> {
+    (h1, rb1, rep1) = ts;
+    match stack.frames[k_star] {
+      #outOfBounds -> #err(#lpIntegrityViolation("k_star frame out of bounds")),
+      entry_f -> match live_frame_release_locals_only(entry_f, h1) {
+        #err(e) -> #err(e),
+        #ok(t) -> {
+          (f1, h2, dropped) = t;
+          rb2 = if f1.has_uncommitted_txn then rb1 + 1 else rb1;
+          reset_f = f1 with {
+            has_uncommitted_txn = false,
+            must_consume_handles = Set(),
+            active_closures = Set(),
+            incompatible_schemas = Set(),
+            has_committed_external_write = false,
+            committed_external_writes = [],
+            zir_pc = 0,
+            port_log_cursor = rewind_cursor,
+            fn_alpha_hash = next_alpha,
+            pinned_epoch = next_epoch,
+          };
+          kept = loop i {
+            initial .out: [LiveFrame] = [];
+            while i < k_star;
+            out' = match stack.frames[i] { #outOfBounds -> out, pf -> out.push(pf) };
+          }.out.push(reset_f);
+          next_stack = stack with {
+            frames = kept,
+            port_log_cursor = rewind_cursor + served,
+            rolled_back_txns = rb2,
+          };
+          rel_h = rep1.retained_handles_released + entry_f.must_consume_handles.len;
+          next_rep = rep1 with {
+            values_dropped_perceus = rep1.values_dropped_perceus + dropped,
+            retained_handles_released = rel_h,
+            frames_unwound = rep1.frames_unwound + 1,
+            port_replays_served = rep1.port_replays_served + served,
+          };
+          #ok((h2, next_stack, next_rep))
+        },
+      },
+    }
+  },
+};
+
+/// Applies Tier-3 Policy A: pins old epochs for in-flight frames and records deferred reclamation.
+local apply_tier3_policy_a_defer(
+  code: LiveCodeTable,
+  stack: LiveStackSnapshot,
+  k_star: int,
+  report: LivePatchReport,
+) -> (LiveCodeTable, LiveStackSnapshot, LivePatchReport) {
+  st = loop {
+    initial i = k_star;
+    initial .c = code;
+    initial .defs = stack.deferred_epochs;
+    while i < stack.frames.len;
+    (nc, ndefs) = match stack.frames[i] {
+      #outOfBounds -> (c, defs),
+      f -> (code_table_pin_epoch(c, f.pinned_epoch), defs.push((f.fn_slot, f.pinned_epoch))),
+    };
+    c' = nc;
+    defs' = ndefs;
+    i' = i + 1;
+  };
+  next_rep = report with { selected_tier = #tier3DeferToBoundary, duplicated_external_writes = 0 };
+  (st.c, stack with { deferred_epochs = st.defs }, next_rep)
+}
+
+/// Executes Tier-3 Policy B sandboxed wave-checkpoint rollback and replay.
+local apply_tier3_policy_b_checkpoint(
+  heap: LiveHeapState,
+  code: LiveCodeTable,
+  stack: LiveStackSnapshot,
+  k_star: int,
+  ctx: RecoveryContext,
+  report: LivePatchReport,
+) -> StackStageRes = match stack.frames[k_star] {
+  #outOfBounds -> #err(#lpIntegrityViolation("k_star frame out of bounds")),
+  root_f -> match code_table_resolve_callable(code, root_f.fn_slot) {
+    #err(e) -> #err(e),
+    #ok(sr) -> match ctx.wave_checkpoint {
+      #none -> #err(#lpNoWaveCheckpoint(root_f.wave_epoch)),
+      cp -> if cp.wave_epoch != root_f.wave_epoch {
+        #err(#lpNoWaveCheckpoint(root_f.wave_epoch))
+      } else if stack.port_log_cursor > ctx.replay_log.len {
+        msg = "port_log_cursor " ++ int_to_str(stack.port_log_cursor) ++ " exceeds replay_log length";
+        #err(#lpIntegrityViolation(msg))
+      } else if cp.port_log_cursor > stack.port_log_cursor {
+        #err(#lpIntegrityViolation("checkpoint port_log_cursor exceeds stack cursor"))
+      } else if count_committed_writes(stack.frames, k_star) < cp.prior_committed_outputs {
+        #err(#lpIntegrityViolation("committed external outputs below checkpoint prior_committed_outputs"))
+      } else if stack.port_log_cursor > cp.port_log_cursor && !ctx.has_wind_forward {
+        #err(#lpIntegrityViolation("wind_forward callback required to replay recorded port reads"))
+      } else {
+        served = stack.port_log_cursor - cp.port_log_cursor;
+        match unwind_to_root(
+          heap,
+          stack,
+          k_star,
+          cp.port_log_cursor,
+          served,
+          sr.alpha_hash,
+          sr.epoch,
+          report,
+        ) {
+          #err(e) -> #err(e),
+          #ok(t) -> {
+            (h2, s2, r2) = t;
+            #ok((h2, s2, r2 with { selected_tier = #tier3WaveCheckpoint, duplicated_external_writes = 0 }))
+          },
+        }
+      },
+    },
+  },
+};
+
+/// Executes Phase 3 deterministic 4-tier stack recovery over [stack] (`design/05-08 §4.3`).
+recover_paused_stack(
+  heap: LiveHeapState,
+  code: LiveCodeTable,
+  stack: LiveStackSnapshot,
+  ctx: RecoveryContext,
+  report: LivePatchReport,
+) -> RecoveryResult = match find_outermost_overlap(
+  stack,
+  ctx.changed_slots,
+  ctx.stale_closures,
+  ctx.incompatible_schemas,
+) {
+  #none -> #ok((heap, code, stack, report with { selected_tier = #tier0ZeroRewind }, #tier0ZeroRewind)),
+  #some(k_star) -> match collect_tier1_osr_targets(code, stack.frames, k_star, ctx) {
+    #some(targets) -> match apply_tier1_osr(heap, stack, k_star, targets, report) {
+      #err(e) -> #err(e),
+      #ok(t) -> {
+        (h2, s2, r2) = t;
+        #ok((h2, code, s2, r2, #tier1StructuralOsr))
+      },
+    },
+    #none -> match classify_tier2_eligibility(code, stack, k_star, ctx) {
+      #some(t2) -> {
+        (promoted, root_alpha, root_epoch) = t2;
+        rewind_cur = match stack.frames[k_star] { #outOfBounds -> 0, f -> f.port_log_cursor };
+        served = if stack.port_log_cursor > rewind_cur then stack.port_log_cursor - rewind_cur else 0;
+        rep1 = report with { idempotent_tier2_promotions = report.idempotent_tier2_promotions + promoted };
+        match unwind_to_root(heap, stack, k_star, rewind_cur, served, root_alpha, root_epoch, rep1) {
+          #err(e) -> #err(e),
+          #ok(t) -> {
+            (h2, s2, r2) = t;
+            r3 = r2 with { selected_tier = #tier2PureRewindReplay };
+            #ok((h2, code, s2, r3, #tier2PureRewindReplay))
+          },
+        }
+      },
+      #none -> match ctx.policy {
+        #deferToSafepointBoundary -> {
+          (c2, s2, r2) = apply_tier3_policy_a_defer(code, stack, k_star, report);
+          #ok((heap, c2, s2, r2, #tier3DeferToBoundary))
+        },
+        #replayFromWaveCheckpoint -> match ctx.policy_b_sandbox {
+          #none -> {
+            (c2, s2, r2) = apply_tier3_policy_a_defer(code, stack, k_star, report);
+            #ok((heap, c2, s2, r2, #tier3DeferToBoundary))
+          },
+          _ -> match apply_tier3_policy_b_checkpoint(heap, code, stack, k_star, ctx, report) {
+            #err(e) -> #err(e),
+            #ok(t) -> {
+              (h2, s2, r2) = t;
+              #ok((h2, code, s2, r2, #tier3WaveCheckpoint))
+            },
+          },
+        },
+      },
+    },
+  },
+};

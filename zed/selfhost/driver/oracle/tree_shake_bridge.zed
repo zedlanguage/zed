@@ -1,0 +1,133 @@
+//! Executable-root tree-shaking bridge for JIT and standalone AOT lowering (`design/05-04 §1.6`).
+//!
+//! Mirrors: crates/zed-driver/src/oracle/tree_shake_bridge.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.oracle.fuel_bridge.{FuelLimits, fuel_limits_is_empty, fuel_limits_remap};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.deps.sort.{sort_dedup_ints};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Summary of a tree-shake remap pass over a [ZirModule].
+///
+/// ## Fields
+/// - [funcs_removed]: Number of unreachable functions pruned.
+/// - [func_remap]: Map from old `FuncId` index to `#some(new_fid)` or `#none`.
+struct TreeShakeRemap { funcs_removed: int, func_remap: [#none | #some(int)] }
+
+/// Returns `true` iff [zir_mod] carries an executable entry function (`main` or `__entry`).
+///
+/// ## Params
+/// - [zir_mod]: Candidate [ZirModule].
+/// - [interner]: Optional symbol interner for name verification.
+///
+/// ## Returns
+/// `true` when [zir_mod] has an executable entry root.
+has_executable_entry(
+  zir_mod: ZirModule,
+  interner: #none | #some(StringInterner),
+) -> bool = match zir_mod.entry {
+  #none -> false,
+  #some(entry_fid) -> match interner {
+    #none -> entry_fid >= 0 && entry_fid < zir_mod.funcs.len,
+    #some(intr) -> match zir_mod.funcs[entry_fid] {
+      #outOfBounds -> false,
+      f -> match interner_resolve(intr, f.name) { #none -> false, nm -> nm == "main" || nm == "__entry" },
+    },
+  },
+};
+
+/// Builds sorted deduplicated executable reachability roots from `zir_mod.entry` plus [extra_exports].
+///
+/// ## Params
+/// - [zir_mod]: Target [ZirModule].
+/// - [extra_exports]: Additional `@export(...)` [FuncId] roots (non-empty for AOT).
+///
+/// ## Returns
+/// Sorted unique `[FuncId]` root list.
+executable_entry_roots(zir_mod: ZirModule, extra_exports: [FuncId]) -> [FuncId] {
+  base = match zir_mod.entry { #none -> extra_exports, #some(fid) -> extra_exports.push(fid) };
+  sort_dedup_ints(base)
+}
+
+/// Remaps [fuel] through an optional residual remap and optional executable tree-shake remap.
+///
+/// ## Params
+/// - [fuel]: Pre-shake [FuelLimits].
+/// - [use_residual]: `true` when targeting `ResidualZir`.
+/// - [res_remap]: Optional residual tree-shake remap.
+/// - [exec_remap]: Optional executable tree-shake remap.
+///
+/// ## Returns
+/// Remapped [FuelLimits].
+remap_unit_fuel_limits(
+  fuel: FuelLimits,
+  use_residual: bool,
+  res_remap: #none | #some(TreeShakeRemap),
+  exec_remap: #none | #some(TreeShakeRemap),
+) -> FuelLimits {
+  if fuel_limits_is_empty(fuel) { fuel } else {
+    after_res = if use_residual {
+      match res_remap {
+        #none -> fuel,
+        #some(rm) -> if rm.funcs_removed > 0 then fuel_limits_remap(fuel, rm.func_remap) else fuel,
+      }
+    } else { fuel };
+    match exec_remap { #none -> after_res, #some(em) -> fuel_limits_remap(after_res, em.func_remap) }
+  }
+}
+
+/// Computes a dense `[#none | #some(int)]` function remap from boolean reachability array [live].
+///
+/// ## Params
+/// - [live]: Per-`FuncId` reachability flags.
+///
+/// ## Returns
+/// [TreeShakeRemap] with compacted sequential `FuncId`s for live functions.
+build_func_remap_from_reach(live: [bool]) -> TreeShakeRemap {
+  st = loop i {
+    initial .next_id = 0;
+    initial .removed = 0;
+    initial .remap: [#none | #some(int)] = [];
+    while i < live.len;
+    keep = live[i] else #outOfBounds -> false;
+    if keep {
+      remap' = remap.push(#some(next_id));
+      next_id' = next_id + 1;
+    } else {
+      remap' = remap.push(#none);
+      removed' = removed + 1;
+    };
+  };
+  TreeShakeRemap(funcs_removed: st.removed, func_remap: st.remap)
+}
+
+/// Maps explicit export `FuncId`s through [res_remap] preserving order and deduplicating.
+///
+/// ## Params
+/// - [pre_fids]: Pre-PE `@export(...)` [FuncId]s.
+/// - [res_remap]: Optional residual tree-shake remap.
+///
+/// ## Returns
+/// Deduplicated surviving export `[FuncId]`s.
+map_explicit_export_fids(pre_fids: [FuncId], res_remap: TreeShakeRemap | #none) -> [FuncId] {
+  loop i {
+    initial .out: [FuncId] = [];
+    initial seen: Set(int) = Set();
+    while i < pre_fids.len;
+    pre = get_int(pre_fids, i, -1);
+    mapped = match res_remap { #none -> #some(pre), rm -> rm.func_remap[pre] else #outOfBounds -> #none };
+    (no, ns) = match mapped {
+      #none -> (out, seen),
+      #some(fid) -> if !seen.contains(fid) then (out.push(fid), seen.insert(fid)) else (out, seen),
+    };
+    out' = no;
+    seen' = ns;
+  }.out
+}

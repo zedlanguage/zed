@@ -1,0 +1,268 @@
+//! Unified 5-tier adaptive CLIF SSA lowering for canonical static integer interval-set tests.
+//!
+//! Mirrors: crates/zed-codegen/src/match_gen/interval_set.rs
+
+import codegen.match_plan.range.{is_cryptosafe_switch_scope};
+
+import codegen.s2_core.abi.{ValRepr};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{
+  ClifFunc,
+  ClifModule,
+  clif_emit,
+  clif_fresh_blk,
+  clif_fresh_val,
+  clif_module_add_rodata,
+};
+
+import zir.interval_set.{
+  IntervalLoweringPlan,
+  TestIntervalSetSpec,
+  is_interval_set_make_marker,
+  is_interval_set_spec_bytes,
+  test_interval_set_classify_strategy,
+  test_interval_set_with_negated,
+};
+
+import zir.interval_set_ops.{ZirInterval, zir_interval_is_universal};
+
+import zir.ir.{Node, ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{IdSpan};
+
+/// Returns `true` when a `Unit`-typed `ConstVal::Bytes` carries an inline interval-set spec or marker.
+is_interval_set_unit_const(zir: ZirModule, bytes: [int], out_vid: #none | #some(ValueId)) -> bool {
+  is_u = match out_vid {
+    #none -> false,
+    #some(v) -> match zir_edge_fact(zir, v) {
+      #some(f) -> match f.ty { #unit -> true, _ -> false },
+      #none -> false,
+    },
+  };
+  is_u && (is_interval_set_spec_bytes(bytes) || is_interval_set_make_marker(bytes))
+}
+
+/// Emits branchless linear range checks for `@cryptosafe` or small `K <= 4` interval sets.
+emit_linear_raw(f: ClifFunc, x_reg: Utf8String, ivs: [ZirInterval]) -> (ClifFunc, Utf8String) {
+  if ivs.len == 0 {
+    (f1, z) = clif_fresh_val(f);
+    (clif_emit(f1, "  " ++ z ++ " = iconst.i8 0"), z)
+  } else {
+    def_iv = ZirInterval(lo: 0, hi: 0);
+    st = loop i {
+      initial .cur_f = f;
+      initial .acc = "";
+      while i < ivs.len;
+      iv = ivs[i] else #outOfBounds -> def_iv;
+      (f1, hit) = if iv.lo == iv.hi {
+        (fa, kv) = clif_fresh_val(cur_f);
+        (fb, eq) = clif_fresh_val(fa);
+        fc = clif_emit(fb, "  " ++ kv ++ " = iconst.i64 " ++ int_str(iv.lo));
+        (clif_emit(fc, "  " ++ eq ++ " = icmp eq " ++ x_reg ++ ", " ++ kv), eq)
+      } else {
+        (fa, d) = if iv.lo == 0 { (cur_f, x_reg) } else {
+          (f0, lv) = clif_fresh_val(cur_f);
+          (f2, dv) = clif_fresh_val(f0);
+          f3 = clif_emit(f2, "  " ++ lv ++ " = iconst.i64 " ++ int_str(iv.lo));
+          (clif_emit(f3, "  " ++ dv ++ " = isub " ++ x_reg ++ ", " ++ lv), dv)
+        };
+        (fb, wv) = clif_fresh_val(fa);
+        (fc, cmp) = clif_fresh_val(fb);
+        fd = clif_emit(fc, "  " ++ wv ++ " = iconst.i64 " ++ int_str(iv.hi - iv.lo));
+        (clif_emit(fd, "  " ++ cmp ++ " = icmp ule " ++ d ++ ", " ++ wv), cmp)
+      };
+      if acc == "" {
+        cur_f' = f1;
+        acc' = hit;
+      } else {
+        (f2, merged) = clif_fresh_val(f1);
+        cur_f' = clif_emit(f2, "  " ++ merged ++ " = bor " ++ acc ++ ", " ++ hit);
+        acc' = merged;
+      };
+    };
+    (st.cur_f, st.acc)
+  }
+}
+
+/// Strictly branchless, cache-oblivious lowering for `@cryptosafe` / `#secret` values.
+emit_constant_time_raw(f: ClifFunc, x_reg: Utf8String, ivs: [ZirInterval]) -> (ClifFunc, Utf8String) {
+  def_iv = ZirInterval(lo: 0, hi: 0);
+  if ivs.len == 0 {
+    (f1, z) = clif_fresh_val(f);
+    (clif_emit(f1, "  " ++ z ++ " = iconst.i8 0"), z)
+  } else if ivs.len == 1 && zir_interval_is_universal(ivs[0] else #outOfBounds -> def_iv) {
+    (f1, o) = clif_fresh_val(f);
+    (clif_emit(f1, "  " ++ o ++ " = iconst.i8 1"), o)
+  } else { emit_linear_raw(f, x_reg, ivs) }
+}
+
+/// Tier 2 single-word 64-bit bitmask lowering (`u = x - base; u < 64 && ((mask >> (u & 63)) & 1)`).
+emit_bitmask64_raw(f: ClifFunc, x_reg: Utf8String, base: int, mask: int) -> (ClifFunc, Utf8String) {
+  (f1, u) = if base == 0 { (f, x_reg) } else {
+    (fa, bv) = clif_fresh_val(f);
+    (fb, uv) = clif_fresh_val(fa);
+    fc = clif_emit(fb, "  " ++ bv ++ " = iconst.i64 " ++ int_str(base));
+    (clif_emit(fc, "  " ++ uv ++ " = isub " ++ x_reg ++ ", " ++ bv), uv)
+  };
+  (f2, rng) = clif_fresh_val(f1);
+  (f3, sh) = clif_fresh_val(f2);
+  (f4, mv) = clif_fresh_val(f3);
+  (f5, shv) = clif_fresh_val(f4);
+  (f6, bit) = clif_fresh_val(f5);
+  (f7, b8) = clif_fresh_val(f6);
+  (f8, out) = clif_fresh_val(f7);
+  g1 = clif_emit(f8, "  " ++ rng ++ " = icmp_imm ult " ++ u ++ ", 64");
+  g2 = clif_emit(g1, "  " ++ sh ++ " = band_imm " ++ u ++ ", 63");
+  g3 = clif_emit(g2, "  " ++ mv ++ " = iconst.i64 " ++ int_str(mask));
+  g4 = clif_emit(g3, "  " ++ shv ++ " = ushr " ++ mv ++ ", " ++ sh);
+  g5 = clif_emit(g4, "  " ++ bit ++ " = band_imm " ++ shv ++ ", 1");
+  g6 = clif_emit(g5, "  " ++ b8 ++ " = ireduce.i8 " ++ bit);
+  (clif_emit(g6, "  " ++ out ++ " = band " ++ rng ++ ", " ++ b8), out)
+}
+
+/// Tier 4a `.rodata` compact bitset load lowering (`(LUT[u >> 3] >> (u & 7)) & 1`).
+emit_rodata_bitset_raw(m: ClifModule, f: ClifFunc, x_reg: Utf8String, base: int, span: int, bytes: [int]) -> (
+  ClifModule,
+  ClifFunc,
+  Utf8String,
+) {
+  ro_name = "zed_is_bitset_" ++ int_str(m.rodata.len);
+  m1 = clif_module_add_rodata(m, ro_name, 1, bytes);
+  (f1, u) = if base == 0 { (f, x_reg) } else {
+    (fa, bv) = clif_fresh_val(f);
+    (fb, uv) = clif_fresh_val(fa);
+    fc = clif_emit(fb, "  " ++ bv ++ " = iconst.i64 " ++ int_str(base));
+    (clif_emit(fc, "  " ++ uv ++ " = isub " ++ x_reg ++ ", " ++ bv), uv)
+  };
+  (f2, lp) = clif_fresh_val(f1);
+  (f3, bi) = clif_fresh_val(f2);
+  (f4, adr) = clif_fresh_val(f3);
+  (f5, raw) = clif_fresh_val(f4);
+  (f6, hit) = clif_fresh_val(f5);
+  g1 = clif_emit(f6, "  ; rodata_bitset span=" ++ int_str(span) ++ " sym=" ++ ro_name);
+  g2 = clif_emit(g1, "  " ++ lp ++ " = symbol_value.i64 %" ++ ro_name);
+  g3 = clif_emit(g2, "  " ++ bi ++ " = ushr_imm " ++ u ++ ", 3");
+  g4 = clif_emit(g3, "  " ++ adr ++ " = iadd " ++ lp ++ ", " ++ bi);
+  g5 = clif_emit(g4, "  " ++ raw ++ " = load.i8 readonly " ++ adr);
+  g6 = clif_emit(g5, "  " ++ hit ++ " = band_imm " ++ raw ++ ", 1");
+  (m1, g6, hit)
+}
+
+/// Tier 5 iterative `O(log K)` balanced binary search over sorted disjoint intervals.
+emit_binary_search_raw(f: ClifFunc, x_reg: Utf8String, ivs: [ZirInterval]) -> (ClifFunc, Utf8String) {
+  (f1, merge_blk) = clif_fresh_blk(f);
+  (f2, out_v) = clif_fresh_val(f1);
+  def_iv = ZirInterval(lo: 0, hi: 0);
+  empty_s: [(int, int)] = [];
+  st = loop {
+    initial stk: [(int, int)] = [(0, ivs.len)];
+    initial .cur_f = f2;
+    while stk.len > 0;
+    (rest, seg) = stk.pop() else #empty -> (empty_s, (0, 0));
+    (lo_i, hi_i) = seg;
+    len = hi_i - lo_i;
+    if len <= 2 {
+      (fa, hit) = emit_linear_raw(cur_f, x_reg, ivs.slice(lo_i, hi_i));
+      cur_f' = clif_emit(fa, "  jump " ++ merge_blk ++ "(" ++ hit ++ ")");
+      stk' = rest;
+    } else {
+      mid = lo_i + len div 2;
+      piv = ivs[mid] else #outOfBounds -> def_iv;
+      (fa, lb) = clif_fresh_blk(cur_f);
+      (fb, rb) = clif_fresh_blk(fa);
+      (fc, cmp) = clif_fresh_val(fb);
+      fd = clif_emit(fc, "  " ++ cmp ++ " = icmp_imm slt " ++ x_reg ++ ", " ++ int_str(piv.lo));
+      cur_f' = clif_emit(fd, "  brif " ++ cmp ++ ", " ++ lb ++ ", " ++ rb);
+      stk' = rest.push((mid + 1, hi_i)).push((lo_i, mid));
+    };
+  };
+  f3 = clif_emit(st.cur_f, merge_blk ++ "(" ++ out_v ++ ": i8):");
+  (f3, out_v)
+}
+
+/// Emits one leaf [IntervalLoweringPlan] (Tiers 1–5).
+local emit_leaf_plan(m: ClifModule, f: ClifFunc, x_reg: Utf8String, plan: IntervalLoweringPlan) -> (
+  ClifModule,
+  ClifFunc,
+  Utf8String,
+) {
+  match plan {
+    #trivial(b) -> {
+      (f1, v) = clif_fresh_val(f);
+      (m, clif_emit(f1, "  " ++ v ++ " = iconst.i8 " ++ (if b then "1" else "0")), v)
+    },
+    #bitmask64(base, mask, _) -> {
+      (f1, v) = emit_bitmask64_raw(f, x_reg, base, mask);
+      (m, f1, v)
+    },
+    #linear(ivs, _) -> {
+      (f1, v) = emit_linear_raw(f, x_reg, ivs);
+      (m, f1, v)
+    },
+    #rodataBitset(base, span, bytes, _) -> emit_rodata_bitset_raw(m, f, x_reg, base, span, bytes),
+    #binarySearch(ivs, _) -> {
+      (f1, v) = emit_binary_search_raw(f, x_reg, ivs);
+      (m, f1, v)
+    },
+    #densePrefixSplit(_, _, _, _) -> {
+      (f1, v) = clif_fresh_val(f);
+      (m, clif_emit(f1, "  " ++ v ++ " = iconst.i8 0"), v)
+    },
+  }
+}
+
+/// Lowers a canonical static [TestIntervalSetSpec] membership check on [x_reg] into CLIF SSA.
+emit_test_interval_set_ssa(
+  zir: ZirModule,
+  nid: NodeId,
+  m: ClifModule,
+  f: ClifFunc,
+  spec: TestIntervalSetSpec,
+  x_reg: Utf8String,
+  out_repr: ValRepr,
+) -> (ClifModule, ClifFunc, Utf8String) {
+  _ = match out_repr {
+    #boxedWord -> 0,
+    #unboxedUnit -> 1,
+    #unboxedBool -> 2,
+    #unboxedI64 -> 3,
+    #unboxedF32 -> 4,
+    #unboxedF64 -> 5,
+    #unboxedAtom -> 6,
+  };
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  reg_ct = if nid >= 0 && nid < zir.nodes.len {
+    is_cryptosafe_switch_scope(zir, (zir.nodes[nid] else #outOfBounds -> def_nd).region)
+  } else { false };
+  force_ct = spec.constant_time || reg_ct;
+  (m1, f1, raw_hit) = if force_ct {
+    (fa, v) = emit_constant_time_raw(f, x_reg, spec.intervals);
+    (m, fa, v)
+  } else {
+    plan = test_interval_set_classify_strategy(test_interval_set_with_negated(spec, false));
+    match plan {
+      #densePrefixSplit(pref, split_hi, tail, _) -> {
+        (fa, cmp) = clif_fresh_val(f);
+        fb = clif_emit(fa, "  " ++ cmp ++ " = icmp_imm sle " ++ x_reg ++ ", " ++ int_str(split_hi));
+        (m2, fc, ph) = emit_leaf_plan(m, fb, x_reg, pref);
+        (m3, fd, th) = emit_leaf_plan(m2, fc, x_reg, tail);
+        (fe, res) = clif_fresh_val(fd);
+        (m3, clif_emit(fe, "  " ++ res ++ " = select " ++ cmp ++ ", " ++ ph ++ ", " ++ th), res)
+      },
+      other -> emit_leaf_plan(m, f, x_reg, other),
+    }
+  };
+  if spec.negated {
+    (f2, neg) = clif_fresh_val(f1);
+    (m1, clif_emit(f2, "  " ++ neg ++ " = bxor_imm " ++ raw_hit ++ ", 1"), neg)
+  } else { (m1, f1, raw_hit) }
+}
