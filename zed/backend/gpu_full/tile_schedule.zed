@@ -1,0 +1,363 @@
+//! Multi-block GPU grid/block/shared-memory tile planner, warp-shuffle reducer, `wmma` `16x16x16` MMA
+//! descriptor builder, and occupancy cost model (`zed/backend/gpu_full/tile_schedule.zed`, `PortCaps = []`,
+//! `design/05-04 §4.3`).
+
+/// GPU architecture discriminant (`1=Ampere_SM86, 2=Hopper_SM90, 3=Blackwell_SM100, 4=Vulkan`).
+type TsArchId = int[1..=4];
+
+/// Hardware per-SM resource limits for GPU occupancy and shared-memory planning.
+struct TsArchSpec {
+  arch_id: TsArchId,
+  smem_limit_bytes: int[1..],
+  max_threads_per_sm: int[32..],
+  max_blocks_per_sm: int[1..],
+  regs_per_sm: int[1..],
+  warp_size: int[32..=32],
+  smem_banks: int[32..=32],
+}
+
+/// Multi-block tiled GEMM launch and double-buffered bank-conflict-free shared-memory plan.
+struct TsGemmSchedule {
+  arch_id: TsArchId,
+  grid_x: int,
+  grid_y: int,
+  grid_z: int,
+  block_x: int,
+  block_y: int,
+  tile_m: int,
+  tile_n: int,
+  tile_k: int,
+  stages: int,
+  pad_a: int,
+  pad_b: int,
+  smem_bytes: int,
+  bank_conflicts_a: int,
+  bank_conflicts_b: int,
+  k_tiles: int,
+}
+
+/// Warp-level 32-lane shuffle reduction schedule (`__shfl_down_sync` + cross-warp SMEM tree).
+struct TsWarpReducePlan {
+  warp_size: int,
+  shuffle_steps: int,
+  block_threads: int,
+  warps_per_block: int,
+  grid_blocks: int,
+  shared_scratch_bytes: int,
+  sync_barriers: int,
+}
+
+/// Tensor-core `wmma` `16x16x16` MMA warp-tile descriptor (`1=fp16->f32, 2=bf16->f32, 3=i8->i32`).
+struct TsWmmaTileDesc {
+  mma_m: int,
+  mma_n: int,
+  mma_k: int,
+  elem_mode: int[1..=3],
+  warps_m: int,
+  warps_n: int,
+  k_steps: int,
+  smem_bytes: int,
+  frag_a_elems: int,
+  frag_b_elems: int,
+  frag_c_elems: int,
+}
+
+/// Cost-model SM occupancy bound (`limiting_factor: 1=threads, 2=smem, 3=regs, 4=max_blocks`).
+struct TsOccupancyBound {
+  blocks_by_threads: int,
+  blocks_by_smem: int,
+  blocks_by_regs: int,
+  active_blocks_per_sm: int,
+  active_warps_per_sm: int,
+  max_warps_per_sm: int,
+  occupancy_pct: int,
+  limiting_factor: int[1..=4],
+  arith_intensity_x100: int,
+}
+
+/// Fail-closed tile planning, shared-memory, and occupancy errors.
+type TsError = #invalidTileShape | #smemLimitExceeded | #regLimitExceeded | #bankConflict | #invalidWmmaShape;
+
+/// Safe element lookup on `[int]`.
+local ts_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Perceus `RC=1` in-place element update on `[int]`.
+local ts_set_i(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Ceiling integer division `ceil(a / b)` for positive [a] and [b].
+local ts_ceil_div(a: int, b: int[1..]) -> int = (a + b - 1) div b;
+
+/// Returns minimum of [a] and [b].
+local ts_min(a: int, b: int) -> int = if a < b then a else b;
+
+/// Returns hardware per-SM limits for GPU architecture [arch].
+ts_arch_spec(arch: TsArchId) -> TsArchSpec = match arch {
+  1 -> TsArchSpec(
+    arch_id: 1,
+    smem_limit_bytes: 49152,
+    max_threads_per_sm: 1536,
+    max_blocks_per_sm: 16,
+    regs_per_sm: 65536,
+    warp_size: 32,
+    smem_banks: 32,
+  ),
+  2 -> TsArchSpec(
+    arch_id: 2,
+    smem_limit_bytes: 98304,
+    max_threads_per_sm: 2048,
+    max_blocks_per_sm: 32,
+    regs_per_sm: 65536,
+    warp_size: 32,
+    smem_banks: 32,
+  ),
+  3 -> TsArchSpec(
+    arch_id: 3,
+    smem_limit_bytes: 131072,
+    max_threads_per_sm: 2048,
+    max_blocks_per_sm: 32,
+    regs_per_sm: 65536,
+    warp_size: 32,
+    smem_banks: 32,
+  ),
+  4 -> TsArchSpec(
+    arch_id: 4,
+    smem_limit_bytes: 32768,
+    max_threads_per_sm: 1024,
+    max_blocks_per_sm: 16,
+    regs_per_sm: 32768,
+    warp_size: 32,
+    smem_banks: 32,
+  ),
+};
+
+/// Simulates worst-case 32-bank conflict degree for a warp reading column 0 across [rows] rows of a
+/// shared-memory tile with row stride `(cols + pad)` elements (`elem_bytes` per element).
+ts_smem_col_conflicts(rows: int, cols: int, pad: int, elem_bytes: int) -> int | #invalidTileShape {
+  if rows < 1
+    || cols < 1
+    || pad < 0
+    || elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8 { #invalidTileShape } else {
+    lanes = if rows < 32 then rows else 32;
+    stride_bytes = (cols + pad) * elem_bytes;
+    init_banks = loop i {
+      initial out: [int] = [];
+      while i < 32;
+      out' = out.push(0);
+      out
+    };
+    st = loop r {
+      initial .counts = init_banks;
+      initial .max_c = 1;
+      while r < lanes;
+      bank = r * stride_bytes div 4 mod 32;
+      nxt = ts_get_i(counts, bank, 0) + 1;
+      counts' = ts_set_i(counts, bank, nxt);
+      if nxt > max_c {
+        max_c' = nxt;
+      };
+    };
+    st.max_c
+  }
+}
+
+/// Computes minimal bank-conflict-free shared-memory row padding (`0..=8` elements) for `(rows, cols)`.
+ts_choose_bank_free_pad(rows: int, cols: int, elem_bytes: int) -> int {
+  st = loop p {
+    initial .best = 0;
+    initial .found = false;
+    while p <= 8 && !found;
+    c = ts_smem_col_conflicts(rows, cols, p, elem_bytes) else #invalidTileShape -> 32;
+    if c <= 1 {
+      best' = p;
+      found' = true;
+    };
+  };
+  if st.found then st.best else 1
+}
+
+/// Plans a multi-block tiled GEMM with optional double-buffering (`double_buf = true -> stages = 2`) and
+/// verified bank-conflict-free shared-memory padding; fails closed on SMEM or conflict violations.
+ts_plan_gemm_schedule(
+  arch: TsArchId,
+  mat_m: int,
+  mat_n: int,
+  mat_k: int,
+  batch_z: int,
+  tile_m: int,
+  tile_n: int,
+  tile_k: int,
+  elem_bytes: int,
+  double_buf: bool,
+  explicit_pad: int,
+) -> TsGemmSchedule | TsError {
+  spec = ts_arch_spec(arch);
+  if mat_m < 1
+    || mat_n < 1
+    || mat_k < 1
+    || batch_z < 1
+    || tile_m < 1
+    || tile_n < 1
+    || tile_k < 1
+    || tile_m * tile_n > 1024
+    || tile_m * tile_n mod spec.warp_size != 0
+    || elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8 { #invalidTileShape } else {
+    pad_a = if explicit_pad >= 0 then explicit_pad else ts_choose_bank_free_pad(tile_m, tile_k, elem_bytes);
+    pad_b = if explicit_pad >= 0 then explicit_pad else ts_choose_bank_free_pad(tile_k, tile_n, elem_bytes);
+    ca = ts_smem_col_conflicts(tile_m, tile_k, pad_a, elem_bytes) else #invalidTileShape -> 32;
+    cb = ts_smem_col_conflicts(tile_k, tile_n, pad_b, elem_bytes) else #invalidTileShape -> 32;
+    stages = if double_buf then 2 else 1;
+    smem_bytes = stages * (tile_m * (tile_k + pad_a) + tile_k * (tile_n + pad_b)) * elem_bytes;
+    if smem_bytes > spec.smem_limit_bytes { #smemLimitExceeded } else if ca > 1 || cb > 1 {
+      #bankConflict
+    } else {
+      TsGemmSchedule(
+        arch_id: arch,
+        grid_x: ts_ceil_div(mat_n, tile_n),
+        grid_y: ts_ceil_div(mat_m, tile_m),
+        grid_z: batch_z,
+        block_x: tile_n,
+        block_y: tile_m,
+        tile_m:,
+        tile_n:,
+        tile_k:,
+        stages:,
+        pad_a:,
+        pad_b:,
+        smem_bytes:,
+        bank_conflicts_a: ca,
+        bank_conflicts_b: cb,
+        k_tiles: ts_ceil_div(mat_k, tile_k),
+      )
+    }
+  }
+}
+
+/// Plans a multi-block 32-lane warp-shuffle (`__shfl_down_sync`) parallel reduction over [n_elems].
+ts_plan_warp_reduce(arch: TsArchId, n_elems: int, block_threads: int, elem_bytes: int) -> TsWarpReducePlan
+  | #invalidTileShape
+  | #smemLimitExceeded {
+  spec = ts_arch_spec(arch);
+  if n_elems < 1
+    || block_threads < 32
+    || block_threads > 1024
+    || block_threads mod 32 != 0
+    || elem_bytes != 4 && elem_bytes != 8 { #invalidTileShape } else {
+    warps = block_threads div 32;
+    scratch = warps * elem_bytes;
+    if scratch > spec.smem_limit_bytes { #smemLimitExceeded } else {
+      TsWarpReducePlan(
+        warp_size: 32,
+        shuffle_steps: 5,
+        block_threads:,
+        warps_per_block: warps,
+        grid_blocks: ts_ceil_div(n_elems, block_threads * 2),
+        shared_scratch_bytes: scratch,
+        sync_barriers: 1,
+      )
+    }
+  }
+}
+
+/// Plans a `wmma` tensor-core `16x16x16` MMA warp-tile descriptor over CTA `(tile_m, tile_n, tile_k)`.
+ts_plan_wmma_16x16x16(
+  arch: TsArchId,
+  tile_m: int,
+  tile_n: int,
+  tile_k: int,
+  elem_mode: int[1..=3],
+  double_buf: bool,
+) -> TsWmmaTileDesc | #invalidWmmaShape | #smemLimitExceeded {
+  spec = ts_arch_spec(arch);
+  if tile_m < 16
+    || tile_n < 16
+    || tile_k < 16
+    || tile_m mod 16 != 0
+    || tile_n mod 16 != 0
+    || tile_k mod 16 != 0 { #invalidWmmaShape } else {
+    ab_bytes = if elem_mode == 3 then 1 else 2;
+    stages = if double_buf then 2 else 1;
+    pad = if elem_mode == 3 then 16 else 8;
+    smem = stages * (tile_m * (tile_k + pad) + tile_k * (tile_n + pad)) * ab_bytes;
+    if smem > spec.smem_limit_bytes { #smemLimitExceeded } else {
+      TsWmmaTileDesc(
+        mma_m: 16,
+        mma_n: 16,
+        mma_k: 16,
+        elem_mode:,
+        warps_m: tile_m div 16,
+        warps_n: tile_n div 16,
+        k_steps: tile_k div 16,
+        smem_bytes: smem,
+        frag_a_elems: 256,
+        frag_b_elems: 256,
+        frag_c_elems: 256,
+      )
+    }
+  }
+}
+
+/// Computes exact hardware SM occupancy bounds and arithmetic intensity (`FLOPs/Byte * 100`) for [sched].
+ts_compute_occupancy(sched: TsGemmSchedule, regs_per_thread: int, elem_bytes: int) -> TsOccupancyBound
+  | #regLimitExceeded
+  | #invalidTileShape {
+  spec = ts_arch_spec(sched.arch_id);
+  threads = sched.block_x * sched.block_y;
+  if regs_per_thread < 1 || regs_per_thread > 255 || threads < 32 || elem_bytes < 1 {
+    #invalidTileShape
+  } else if regs_per_thread * threads > spec.regs_per_sm { #regLimitExceeded } else {
+    sb = sched.smem_bytes;
+    reg_blk = regs_per_thread * threads;
+    by_thr = spec.max_threads_per_sm div threads;
+    by_smem = if sb > 0 then spec.smem_limit_bytes div sb else spec.max_blocks_per_sm;
+    by_reg = if reg_blk > 0 then spec.regs_per_sm div reg_blk else 0;
+    act = ts_min(spec.max_blocks_per_sm, ts_min(by_thr, ts_min(by_smem, by_reg)));
+    lim = if act == by_smem && by_smem < by_thr && by_smem <= by_reg { 2 } else if act == by_reg
+      && by_reg < by_thr { 3 } else if act == by_thr && by_thr <= spec.max_blocks_per_sm { 1 } else { 4 };
+    max_warps = spec.max_threads_per_sm div spec.warp_size;
+    act_warps = act * (threads div spec.warp_size);
+    occ_pct = if max_warps > 0 then act_warps * 100 div max_warps else 0;
+    bytes_io = (sched.tile_m * sched.tile_k + sched.tile_k * sched.tile_n) * elem_bytes;
+    ai_x100 = if bytes_io > 0 then 2 * sched.tile_m * sched.tile_n * sched.tile_k * 100 div bytes_io else 0;
+    TsOccupancyBound(
+      blocks_by_threads: by_thr,
+      blocks_by_smem: by_smem,
+      blocks_by_regs: by_reg,
+      active_blocks_per_sm: act,
+      active_warps_per_sm: act_warps,
+      max_warps_per_sm: max_warps,
+      occupancy_pct: occ_pct,
+      limiting_factor: lim,
+      arith_intensity_x100: ai_x100,
+    )
+  }
+}
+
+/// Linear `O(n)` multi-block tile + WMMA + occupancy planning batch benchmark for PMU scaling.
+ts_bench_plan_batch_linear(n: int) -> int {
+  loop i {
+    initial acc = 0;
+    while i < n;
+    dim = 64 + i mod 4 * 32;
+    s = ts_plan_gemm_schedule(1, dim, dim, dim, 1, 16, 16, 16, 4, true, -1);
+    score = match s {
+      #invalidTileShape -> 0,
+      #smemLimitExceeded -> 0,
+      #regLimitExceeded -> 0,
+      #bankConflict -> 0,
+      #invalidWmmaShape -> 0,
+      sc -> {
+        occ = ts_compute_occupancy(sc, 32, 4);
+        ov = match occ {
+          #regLimitExceeded -> 0,
+          #invalidTileShape -> 0,
+          o -> o.occupancy_pct + o.active_blocks_per_sm,
+        };
+        sc.grid_x * sc.grid_y + sc.smem_bytes + ov
+      },
+    };
+    acc' = (acc + score) mod 1000000007;
+    acc
+  }
+}

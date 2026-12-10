@@ -1,0 +1,249 @@
+//! Cert-gated Ozaki II INT8 CRT `fp64` CUDA kernel emitter (`zed/backend/gpu_full/cuda_ozaki_emit.zed`,
+//! `PortCaps = []`, `design/04-05 §7`).
+//!
+//! Emits a multi-block `__shared__`-tiled INT8 CRT `fp64` matmul kernel with bit-exact 128-bit Garner
+//! mixed-radix reconstruction (`zed_ozaki2_crt_gemm_f64`), refusing emission fail-closed
+//! (`#unverifiedOzakiCert`) whenever the Ozaki II `BilinearCert` verification gate is false.
+
+/// Configuration record for cert-gated Ozaki II CRT `fp64` CUDA kernel emission.
+struct CuOzakiSpec {
+  tile_m: int,
+  tile_n: int,
+  tile_k: int,
+  pad_a: int,
+  pad_b: int,
+  cert_verified: bool,
+  moduli: [int],
+  garner_invs: [int],
+}
+
+/// Fail-closed Ozaki II CUDA emission validation errors.
+type CuOzakiError = #invalidTileSpec | #unverifiedOzakiCert | #invalidOzakiTable;
+
+/// Safe integer array lookup with explicit `#outOfBounds` default.
+local cu_oz_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Iterative exact decimal integer formatter using total `from_codepoint` (zero digit ladders).
+local cu_oz_int_str(n: int) -> Utf8String {
+  if n == 0 { "0" } else if n < 0 { "-" ++ cu_oz_int_str(0 - n) } else {
+    loop {
+      initial cur = n;
+      initial out: Utf8String = "";
+      while cur > 0;
+      d = cur mod 10;
+      ch = from_codepoint(if d >= 0 && d < 10 then 48 + d else 48);
+      cur' = cur div 10;
+      out' = ch ++ out;
+      out
+    }
+  }
+}
+
+/// Formats `[int]` list [xs] as a comma-separated C initializer body.
+local cu_oz_join_ints(xs: [int]) -> Utf8String = loop i {
+  initial out: Utf8String = "";
+  while i < xs.len;
+  sep = if i == 0 then "" else ", ";
+  out' = out ++ sep ++ cu_oz_int_str(cu_oz_get_i(xs, i, 0));
+  out
+};
+
+/// Validates [spec] for cert gate, moduli/Garner-inverse table bounds, and CTA tile dimensions.
+cu_oz_validate_spec(spec: CuOzakiSpec) -> int | CuOzakiError {
+  if !spec.cert_verified { #unverifiedOzakiCert } else if spec.moduli.len == 0
+    || spec.moduli.len > 16
+    || spec.moduli.len != spec.garner_invs.len { #invalidOzakiTable } else if spec.tile_m < 4
+    || spec.tile_m > 32
+    || spec.tile_n < 4
+    || spec.tile_n > 32
+    || spec.tile_k < 4
+    || spec.tile_k > 32
+    || spec.tile_m * spec.tile_n > 1024
+    || spec.pad_a < 0
+    || spec.pad_a > 8
+    || spec.pad_b < 0
+    || spec.pad_b > 8 { #invalidTileSpec } else { spec.moduli.len }
+}
+
+/// Emits portable device 128-bit unsigned arithmetic for bit-exact Ozaki II Garner CRT reconstruction.
+local cu_oz_emit_u128_helpers() -> Utf8String = "struct ZedU128 { uint64_t lo; uint64_t hi; };\n"
+  ++ "__device__ __forceinline__ ZedU128 z_u128_add(ZedU128 a, ZedU128 b) {\n"
+  ++ "  uint64_t lo = a.lo + b.lo;\n"
+  ++ "  return {lo, a.hi + b.hi + (lo < a.lo ? 1ULL : 0ULL)};\n"
+  ++ "}\n"
+  ++ "__device__ __forceinline__ ZedU128 z_u128_sub(ZedU128 a, ZedU128 b) {\n"
+  ++ "  uint64_t lo = a.lo - b.lo;\n"
+  ++ "  return {lo, a.hi - b.hi - (a.lo < b.lo ? 1ULL : 0ULL)};\n"
+  ++ "}\n"
+  ++ "__device__ __forceinline__ ZedU128 z_u128_mul_u32(ZedU128 a, uint32_t k) {\n"
+  ++ "  uint64_t p0 = (a.lo & 0xFFFFFFFFULL) * (uint64_t)k;\n"
+  ++ "  uint64_t p1 = (a.lo >> 32) * (uint64_t)k + (p0 >> 32);\n"
+  ++ "  return {(p0 & 0xFFFFFFFFULL) | (p1 << 32), a.hi * (uint64_t)k + (p1 >> 32)};\n"
+  ++ "}\n"
+  ++ "__device__ __forceinline__ uint32_t z_u128_mod_u32(ZedU128 a, uint32_t m) {\n"
+  ++ "  uint64_t m64 = (uint64_t)m;\n"
+  ++ "  uint64_t t32 = (1ULL << 32) % m64;\n"
+  ++ "  uint64_t r1 = ((a.hi % m64) * t32 + (a.lo >> 32)) % m64;\n"
+  ++ "  return (uint32_t)((r1 * t32 + (a.lo & 0xFFFFFFFFULL)) % m64);\n"
+  ++ "}\n"
+  ++ "__device__ __forceinline__ double z_u128_to_f64(ZedU128 a) {\n"
+  ++ "  if (a.hi == 0ULL) return (double)a.lo;\n"
+  ++ "  int s = 64 - __clzll((unsigned long long)a.hi);\n"
+  ++ "  uint64_t top = (s == 64) ? a.hi : ((a.hi << (64 - s)) | (a.lo >> s));\n"
+  ++ "  uint64_t rem = (s == 64) ? a.lo : (a.lo & ((1ULL << s) - 1ULL));\n"
+  ++ "  return ldexp((double)(top | (rem != 0ULL ? 1ULL : 0ULL)), s);\n"
+  ++ "}\n\n";
+
+/// Emits the per-modulus shared-memory INT8 tiled accumulation loop for `zed_ozaki2_crt_gemm_f64`.
+local cu_oz_emit_res_loop(
+  tm: Utf8String,
+  tn: Utf8String,
+  tk: Utf8String,
+  nmod: Utf8String,
+) -> Utf8String = "  int residues["
+  ++ nmod
+  ++ "];\n"
+  ++ "  for (int s = 0; s < "
+  ++ nmod
+  ++ "; ++s) {\n"
+  ++ "    int m = MODULI[s]; int half = m / 2; int acc = 0;\n"
+  ++ "    for (int t = 0; t < (K + "
+  ++ tk
+  ++ " - 1) / "
+  ++ tk
+  ++ "; ++t) {\n"
+  ++ "      for (int kk = tx; kk < "
+  ++ tk
+  ++ "; kk += "
+  ++ tn
+  ++ ") {\n"
+  ++ "        int ac = t * "
+  ++ tk
+  ++ " + kk;\n"
+  ++ "        int r = (row < M && ac < K) ? (int)(((A_int[row * K + ac] % m) + m) % m) : 0;\n"
+  ++ "        sA[ty][kk] = (int8_t)((r > half) ? (r - m) : r);\n"
+  ++ "      }\n"
+  ++ "      for (int kk = ty; kk < "
+  ++ tk
+  ++ "; kk += "
+  ++ tm
+  ++ ") {\n"
+  ++ "        int br = t * "
+  ++ tk
+  ++ " + kk;\n"
+  ++ "        int r = (br < K && col < N) ? (int)(((B_int[br * N + col] % m) + m) % m) : 0;\n"
+  ++ "        sB[kk][tx] = (int8_t)((r > half) ? (r - m) : r);\n"
+  ++ "      }\n"
+  ++ "      __syncthreads();\n"
+  ++ "      for (int k = 0; k < "
+  ++ tk
+  ++ "; ++k) { acc += (int)sA[ty][k] * (int)sB[k][tx]; }\n"
+  ++ "      __syncthreads();\n"
+  ++ "    }\n"
+  ++ "    residues[s] = ((acc % m) + m) % m;\n"
+  ++ "  }\n";
+
+/// Emits the 128-bit Garner mixed-radix CRT reconstruction epilogue for `zed_ozaki2_crt_gemm_f64`.
+local cu_oz_emit_garner_epilogue(nmod: Utf8String) -> Utf8String = "  if (row < M && col < N) {\n"
+  ++ "    ZedU128 x = {0ULL, 0ULL}; ZedU128 P = {1ULL, 0ULL};\n"
+  ++ "    for (int j = 0; j < "
+  ++ nmod
+  ++ "; ++j) {\n"
+  ++ "      uint32_t mj = (uint32_t)MODULI[j];\n"
+  ++ "      int diff = (residues[j] - (int)z_u128_mod_u32(x, mj)) % (int)mj;\n"
+  ++ "      if (diff < 0) diff += (int)mj;\n"
+  ++ "      uint32_t c = (uint32_t)(((int64_t)diff * (int64_t)GINVS[j]) % (int64_t)mj);\n"
+  ++ "      x = z_u128_add(x, z_u128_mul_u32(P, c));\n"
+  ++ "      P = z_u128_mul_u32(P, mj);\n"
+  ++ "    }\n"
+  ++ "    ZedU128 halfP = {(P.lo >> 1) | (P.hi << 63), P.hi >> 1};\n"
+  ++ "    bool neg = (x.hi > halfP.hi) || (x.hi == halfP.hi && x.lo > halfP.lo);\n"
+  ++ "    double mag = z_u128_to_f64(neg ? z_u128_sub(P, x) : x);\n"
+  ++ "    double val = ldexp(neg ? -mag : mag, -2 * frac_bits);\n"
+  ++ "    zed_record_nan(nan_rec, 4, row * N + col, val);\n"
+  ++ "    C_f64[row * N + col] = val;\n"
+  ++ "  }\n"
+  ++ "}\n\n";
+
+/// Cert-gated Ozaki II INT8 CRT `fp64` matmul kernel emitter (`#unverifiedOzakiCert` fail-closed).
+cu_oz_emit_crt_gemm_f64(spec: CuOzakiSpec) -> Utf8String | CuOzakiError {
+  match cu_oz_validate_spec(spec) {
+    #invalidTileSpec -> #invalidTileSpec,
+    #unverifiedOzakiCert -> #unverifiedOzakiCert,
+    #invalidOzakiTable -> #invalidOzakiTable,
+    n_mod -> {
+      tm = cu_oz_int_str(spec.tile_m);
+      tn = cu_oz_int_str(spec.tile_n);
+      tk = cu_oz_int_str(spec.tile_k);
+      sa = cu_oz_int_str(spec.tile_k + spec.pad_a);
+      sb = cu_oz_int_str(spec.tile_n + spec.pad_b);
+      nm = cu_oz_int_str(n_mod);
+      mods = cu_oz_join_ints(spec.moduli);
+      invs = cu_oz_join_ints(spec.garner_invs);
+      cu_oz_emit_u128_helpers()
+        ++ "extern \"C\" __global__ void zed_ozaki2_crt_gemm_f64(\n"
+        ++ "    const int64_t* __restrict__ A_int, const int64_t* __restrict__ B_int,\n"
+        ++ "    double* __restrict__ C_f64, int M, int N, int K, int frac_bits,\n"
+        ++ "    ZedNanOrigin* nan_rec) {\n"
+        ++ "  const int MODULI["
+        ++ nm
+        ++ "] = {"
+        ++ mods
+        ++ "};\n"
+        ++ "  const int GINVS["
+        ++ nm
+        ++ "] = {"
+        ++ invs
+        ++ "};\n"
+        ++ "  __shared__ int8_t sA["
+        ++ tm
+        ++ "]["
+        ++ sa
+        ++ "];\n"
+        ++ "  __shared__ int8_t sB["
+        ++ tk
+        ++ "]["
+        ++ sb
+        ++ "];\n"
+        ++ "  int ty = (int)threadIdx.y; int tx = (int)threadIdx.x;\n"
+        ++ "  int row = (int)blockIdx.y * "
+        ++ tm
+        ++ " + ty; int col = (int)blockIdx.x * "
+        ++ tn
+        ++ " + tx;\n"
+        ++ cu_oz_emit_res_loop(tm, tn, tk, nm)
+        ++ cu_oz_emit_garner_epilogue(nm)
+    },
+  }
+}
+
+/// Linear `O(n)` cert-gated Ozaki II CUDA kernel emission benchmark driver for PMU scaling.
+cu_oz_bench_emit_linear(n: int) -> int {
+  if n < 1 { 0 } else {
+    mods = [251, 241, 239, 233, 229, 227, 223, 211];
+    invs = [1, 217, 175, 160, 141, 108, 17, 13];
+    loop i {
+      initial acc = 0;
+      while i < n;
+      tm = if i mod 2 == 0 then 16 else 8;
+      spec = CuOzakiSpec(
+        tile_m: tm,
+        tile_n: tm,
+        tile_k: tm,
+        pad_a: 1,
+        pad_b: 1,
+        cert_verified: true,
+        moduli: mods,
+        garner_invs: invs,
+      );
+      b = match cu_oz_emit_crt_gemm_f64(spec) {
+        #invalidTileSpec -> 0,
+        #unverifiedOzakiCert -> 0,
+        #invalidOzakiTable -> 0,
+        s -> s.byte_len,
+      };
+      acc' = acc + b;
+      acc
+    }
+  }
+}

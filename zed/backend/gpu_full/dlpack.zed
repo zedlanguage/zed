@@ -1,0 +1,351 @@
+//! Canonical zero-copy DLPack v1.0 (`DLManagedTensor` / `DLTensor` / `DLDevice` / `DLDataType`) stride &
+//! contiguity validator and binary descriptor encoder (`zed/backend/gpu_full/dlpack.zed`, `PortCaps = []`,
+//! `design/05-04 §4.3`).
+
+/// DLPack device (`device_type`: `1=CPU, 2=CUDA, 3=CUDAHost, 7=Vulkan, 8=Metal, 10=ROCm, 13=Managed`).
+struct DlDevice { device_type: int, device_id: int }
+
+/// DLPack data type descriptor (`code: 0..=15`, `bits: 1..=128`, `lanes: 1..=64`).
+struct DlDataType { code: int, bits: int, lanes: int }
+
+/// Canonical `DLTensor` geometry descriptor with explicit strides and byte offset.
+struct DlTensor {
+  device: DlDevice,
+  ndim: int,
+  dtype: DlDataType,
+  shape: [int],
+  strides: [int],
+  byte_offset: int,
+}
+
+/// Validated `DLManagedTensorVersioned` v1.0 descriptor with contiguity and zero-copy flags.
+struct DlManagedTensor {
+  version_major: int,
+  version_minor: int,
+  flags: int,
+  tensor: DlTensor,
+  is_c_contiguous: bool,
+  is_f_contiguous: bool,
+  is_zero_copy: bool,
+  required_bytes: int,
+  total_elems: int,
+}
+
+/// Fail-closed DLPack validation and encoding errors.
+type DlError = #invalidDevice
+  | #invalidDtype
+  | #unsupportedDeviceDtype
+  | #invalidShape
+  | #invalidStride
+  | #bufferTooSmall
+  | #mutableBroadcastAlias
+  | #invalidDlPackHeader;
+
+/// Safe element lookup on `[int]`.
+local dlp_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Perceus `RC=1` in-place element update on `[int]`.
+local dlp_set_i(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Returns `true` when [dt] is a supported DLPack `DLDeviceType` discriminant.
+dlp_is_valid_device_type(dt: int) -> bool = dt is int[1..=3, 7, 8, 10, 13];
+
+/// Validates [dev] (`device_type` supported and `device_id >= 0`).
+dlp_validate_device(dev: DlDevice) -> int | #invalidDevice {
+  if dlp_is_valid_device_type(dev.device_type) && dev.device_id >= 0 then 1 else #invalidDevice
+}
+
+/// Pure scalar dtype + device compatibility validator (`0` = ok, `-1` = invalidDtype, `-2` = unsupported).
+local dlp_check_dtype_raw(dev_type: int, c: int, b: int, l: int) -> int {
+  valid_bits = if c == 0 || c == 1 { b is int[1, 2, 4, 8, 16, 32, 64, 128] } else if c == 2 {
+    b is int[16, 32, 64]
+  } else if c == 3 { b == 64 } else if c == 4 { b == 16 } else if c == 5 { b == 64 || b == 128 } else if c
+    == 6
+    || c >= 7 && c <= 12 { b == 8 } else if c == 13 { b == 4 } else if c == 14 || c == 15 { b == 6 } else {
+    false
+  };
+  if c < 0 || c > 15 || !valid_bits || l < 1 || l > 64 { -1 } else if dev_type == 8
+    && (c == 2 && b == 64 || c == 5 && b == 128) { -2 } else if (dev_type == 7 || dev_type == 8)
+    && (c == 0 || c == 1)
+    && b == 128 { -2 } else { 1 }
+}
+
+/// Validates [dtype] bit-width, lanes, and compatibility with target [dev].
+dlp_validate_dtype(dev: DlDevice, dtype: DlDataType) -> int | #invalidDtype | #unsupportedDeviceDtype {
+  r = dlp_check_dtype_raw(dev.device_type, dtype.code, dtype.bits, dtype.lanes);
+  if r == -1 then #invalidDtype else if r == -2 then #unsupportedDeviceDtype else 1
+}
+
+/// Computes canonical C row-major element strides for [shape] (`ndim <= 32`).
+dlp_c_strides(shape: [int]) -> [int] | #invalidShape {
+  n = shape.len;
+  if n > 32 { #invalidShape } else if n == 0 { [] } else {
+    init = loop i {
+      initial out: [int] = [];
+      while i < n;
+      out' = out.push(0);
+      out
+    };
+    st = loop k {
+      initial .cur = init;
+      initial .acc = 1;
+      initial .bad = false;
+      while k < n && !bad;
+      idx = n - 1 - k;
+      d = dlp_get_i(shape, idx, -1);
+      if d < 0 {
+        bad' = true;
+      } else {
+        cur' = dlp_set_i(cur, idx, acc);
+        acc' = acc * (if d == 0 then 1 else d);
+      };
+    };
+    if st.bad then #invalidShape else st.cur
+  }
+}
+
+/// Computes canonical Fortran column-major element strides for [shape] (`ndim <= 32`).
+dlp_f_strides(shape: [int]) -> [int] | #invalidShape {
+  n = shape.len;
+  if n > 32 { #invalidShape } else {
+    st = loop i {
+      initial .out: [int] = [];
+      initial .acc = 1;
+      initial .bad = false;
+      while i < n && !bad;
+      d = dlp_get_i(shape, i, -1);
+      if d < 0 {
+        bad' = true;
+      } else {
+        out' = out.push(acc);
+        acc' = acc * (if d == 0 then 1 else d);
+      };
+    };
+    if st.bad then #invalidShape else st.out
+  }
+}
+
+/// Returns `true` when `(shape, strides)` is C row-major contiguous (ignoring singleton axes).
+dlp_is_c_contiguous(shape: [int], strides: [int]) -> bool {
+  if shape.len != strides.len { false } else {
+    st = loop k {
+      initial .expected = 1;
+      initial .ok = true;
+      while k < shape.len && ok;
+      idx = shape.len - 1 - k;
+      d = dlp_get_i(shape, idx, -1);
+      s = dlp_get_i(strides, idx, -1);
+      if d == 0 {
+        ok' = true;
+      } else if d > 1 {
+        if s != expected {
+          ok' = false;
+        };
+        expected' = expected * d;
+      };
+    };
+    st.ok
+  }
+}
+
+/// Returns `true` when `(shape, strides)` is Fortran column-major contiguous (ignoring singletons).
+dlp_is_f_contiguous(shape: [int], strides: [int]) -> bool {
+  if shape.len != strides.len { false } else {
+    st = loop i {
+      initial .expected = 1;
+      initial .ok = true;
+      while i < shape.len && ok;
+      d = dlp_get_i(shape, i, -1);
+      s = dlp_get_i(strides, i, -1);
+      if d == 0 {
+        ok' = true;
+      } else if d > 1 {
+        if s != expected {
+          ok' = false;
+        };
+        expected' = expected * d;
+      };
+    };
+    st.ok
+  }
+}
+
+/// Returns `true` when any non-singleton axis has `stride == 0` (broadcast aliasing).
+dlp_has_broadcast_alias(shape: [int], strides: [int]) -> bool = loop i {
+  initial aliased = false;
+  while i < shape.len && !aliased;
+  if dlp_get_i(shape, i, 0) > 1 && dlp_get_i(strides, i, 1) == 0 {
+    aliased' = true;
+  };
+  aliased
+};
+
+/// Computes exact required backing buffer byte span and element count for `(dtype, shape, strides)`.
+dlp_span_and_elems(dtype: DlDataType, shape: [int], strides: [int], byte_offset: int) -> (int, int)
+  | #invalidShape
+  | #invalidStride {
+  n = shape.len;
+  if n > 32 || byte_offset < 0 { #invalidShape } else if strides.len != n { #invalidStride } else {
+    scan = loop i {
+      initial .elems = 1;
+      initial .max_idx = 0;
+      initial .has_zero = false;
+      initial .bad_shape = false;
+      initial .bad_stride = false;
+      while i < n && !bad_shape && !bad_stride;
+      d = dlp_get_i(shape, i, -1);
+      s = dlp_get_i(strides, i, -1);
+      if d < 0 {
+        bad_shape' = true;
+      } else if s < 0 {
+        bad_stride' = true;
+      } else if d == 0 {
+        has_zero' = true;
+        elems' = 0;
+      } else {
+        elems' = elems * d;
+        max_idx' = max_idx + (d - 1) * s;
+      };
+    };
+    if scan.bad_shape { #invalidShape } else if scan.bad_stride { #invalidStride } else if scan.has_zero {
+      (byte_offset, 0)
+    } else {
+      item_bits = dtype.bits * dtype.lanes;
+      span_elems = if n == 0 then 1 else scan.max_idx + 1;
+      payload_bytes = (span_elems * item_bits + 7) div 8;
+      (byte_offset + payload_bytes, scan.elems)
+    }
+  }
+}
+
+/// Validates and builds a canonical zero-copy [DlManagedTensor] (`strides == []` infers C-contiguous).
+dlp_build_managed(
+  device: DlDevice,
+  dtype: DlDataType,
+  shape: [int],
+  strides_in: [int],
+  byte_offset: int,
+  backing_bytes: int,
+  flags: int,
+) -> DlManagedTensor | DlError {
+  dev_ok = dlp_validate_device(device) else #invalidDevice -> -1;
+  if dev_ok < 0 { #invalidDevice } else {
+    dt_chk = dlp_validate_dtype(device, dtype) else #invalidDtype -> -1 else #unsupportedDeviceDtype -> -2;
+    if dt_chk == -1 { #invalidDtype } else if dt_chk == -2 { #unsupportedDeviceDtype } else if flags < 0
+      || backing_bytes < 0 { #invalidDlPackHeader } else {
+      strides = if strides_in.len == 0 { dlp_c_strides(shape) else #invalidShape -> [-1] } else {
+        strides_in
+      };
+      if strides.len == 1 && dlp_get_i(strides, 0, 0) == -1 { #invalidShape } else {
+        se = dlp_span_and_elems(dtype, shape, strides, byte_offset);
+        match se {
+          #invalidShape -> #invalidShape,
+          #invalidStride -> #invalidStride,
+          pair -> {
+            req = pair[0];
+            elems = pair[1];
+            read_only = bitAnd(flags, 1) == 1;
+            copied = bitAnd(flags, 2) == 2;
+            aliased = dlp_has_broadcast_alias(shape, strides);
+            if backing_bytes < req { #bufferTooSmall } else if aliased && !read_only {
+              #mutableBroadcastAlias
+            } else {
+              tensor = DlTensor(device:, ndim: shape.len, dtype:, shape:, strides:, byte_offset:);
+              DlManagedTensor(
+                version_major: 1,
+                version_minor: 0,
+                flags:,
+                tensor:,
+                is_c_contiguous: dlp_is_c_contiguous(shape, strides),
+                is_f_contiguous: dlp_is_f_contiguous(shape, strides),
+                is_zero_copy: !copied && (read_only || !aliased),
+                required_bytes: req,
+                total_elems: elems,
+              )
+            }
+          },
+        }
+      }
+    }
+  }
+}
+
+/// Encodes [mt] into canonical 64-bit DLPack v1.0 wire words (`11 + 2 * ndim` words).
+dlp_encode_managed_words(mt: DlManagedTensor) -> [int] {
+  t = mt.tensor;
+  hdr = [
+    mt.version_major,
+    mt.version_minor,
+    mt.flags,
+    t.device.device_type,
+    t.device.device_id,
+    t.dtype.code,
+    t.dtype.bits,
+    t.dtype.lanes,
+    t.ndim,
+    t.byte_offset,
+    mt.required_bytes,
+  ];
+  with_shape = loop i {
+    initial out = hdr;
+    while i < t.shape.len;
+    out' = out.push(dlp_get_i(t.shape, i, 0));
+    out
+  };
+  loop i {
+    initial out = with_shape;
+    while i < t.strides.len;
+    out' = out.push(dlp_get_i(t.strides, i, 0));
+    out
+  }
+}
+
+/// Decodes and re-verifies encoded DLPack wire [words] against [backing_bytes]; fails closed on tamper.
+dlp_verify_encoded_words(words: [int], backing_bytes: int) -> int | DlError {
+  if words.len < 11 { #invalidDlPackHeader } else {
+    vmaj = dlp_get_i(words, 0, -1);
+    vmin = dlp_get_i(words, 1, -1);
+    flags = dlp_get_i(words, 2, -1);
+    ndim = dlp_get_i(words, 8, -1);
+    rec_req = dlp_get_i(words, 10, -1);
+    if vmaj != 1 || vmin != 0 || ndim < 0 || ndim > 32 || words.len != 11 + 2 * ndim {
+      #invalidDlPackHeader
+    } else {
+      dev = DlDevice(device_type: dlp_get_i(words, 3, -1), device_id: dlp_get_i(words, 4, -1));
+      dtype = DlDataType(
+        code: dlp_get_i(words, 5, -1),
+        bits: dlp_get_i(words, 6, -1),
+        lanes: dlp_get_i(words, 7, -1),
+      );
+      shape = words.slice(11, 11 + ndim);
+      strides = words.slice(11 + ndim, 11 + 2 * ndim);
+      boff = dlp_get_i(words, 9, -1);
+      built = dlp_build_managed(dev, dtype, shape, strides, boff, backing_bytes, flags);
+      match built {
+        #invalidDevice -> #invalidDevice,
+        #invalidDtype -> #invalidDtype,
+        #unsupportedDeviceDtype -> #unsupportedDeviceDtype,
+        #invalidShape -> #invalidShape,
+        #invalidStride -> #invalidStride,
+        #bufferTooSmall -> #bufferTooSmall,
+        #mutableBroadcastAlias -> #mutableBroadcastAlias,
+        #invalidDlPackHeader -> #invalidDlPackHeader,
+        mt -> if mt.required_bytes != rec_req then #invalidDlPackHeader else mt.required_bytes,
+      }
+    }
+  }
+}
+
+/// Zero-allocation `O(1)` DLPack device + dtype descriptor lookup for PMU scaling (`ExpectZero`).
+dlp_lookup_descriptor_o1(n: int) -> int {
+  base = if n < 0 then -n else n;
+  slot = base mod 4;
+  dt = if slot == 0 then 1 else if slot == 1 then 2 else if slot == 2 then 7 else 10;
+  code = base mod 16;
+  bits = if code == 0 || code == 1 || code == 2 { 32 } else if code == 3 || code == 5 { 64 } else if code
+    == 4 { 16 } else if code == 13 { 4 } else if code == 14 || code == 15 { 6 } else { 8 };
+  ok = dlp_check_dtype_raw(dt, code, bits, 1);
+  dt * 100 + code * 10 + bits + (if ok > 0 then ok else 0)
+}

@@ -1,0 +1,352 @@
+//! Vulkan Compute GLSL 450 shader emitter for `glslc` -> SPIR-V -> `spirv-val`
+//! (`zed/backend/gpu_full/spirv_emit.zed`, `PortCaps = []`, `design/05-04 §4.3`).
+//!
+//! Emits validated multi-block compute shaders with explicit `local_size_x`/`local_size_y`,
+//! bank-conflict-free `shared` memory tiles, `barrier()` synchronization, `i4` quantized dequant, workgroup
+//! parallel tree reduction, and cert-gated Ozaki II CRT integer residue matmul.
+
+/// Configuration record for Vulkan compute GLSL 450 shader generation.
+struct SpvKernelSpec {
+  local_x: int,
+  local_y: int,
+  tile_k: int,
+  pad_smem: int,
+  reduce_local_x: int,
+  ozaki_cert_verified: bool,
+  ozaki_modulus: int,
+}
+
+/// Fail-closed Vulkan/SPIR-V shader emission validation errors.
+type SpvEmitError = #invalidWorkgroup | #smemLimitExceeded | #unverifiedOzakiCert | #invalidOzakiModulus;
+
+/// Iterative exact decimal integer formatter using total `from_codepoint` (zero digit ladders).
+local spv_int_str(n: int) -> Utf8String {
+  if n == 0 { "0" } else if n < 0 { "-" ++ spv_int_str(0 - n) } else {
+    loop {
+      initial cur = n;
+      initial out: Utf8String = "";
+      while cur > 0;
+      d = cur mod 10;
+      ch = from_codepoint(if d >= 0 && d < 10 then 48 + d else 48);
+      cur' = cur div 10;
+      out' = ch ++ out;
+      out
+    }
+  }
+}
+
+/// Returns `true` when [x] is a power of two in `32..=256`.
+local spv_is_valid_reduce_wg(x: int) -> bool = x is int[32, 64, 128, 256];
+
+/// Validates Vulkan compute workgroup sizes and guaranteed 32 KB `maxComputeSharedMemorySize`.
+spv_validate_spec(spec: SpvKernelSpec) -> int | SpvEmitError {
+  lx = spec.local_x;
+  ly = spec.local_y;
+  tk = spec.tile_k;
+  pd = spec.pad_smem;
+  rx = spec.reduce_local_x;
+  if lx < 4
+    || lx > 32
+    || ly < 4
+    || ly > 32
+    || tk < 4
+    || tk > 32
+    || lx * ly > 1024
+    || pd < 0
+    || pd > 8
+    || !spv_is_valid_reduce_wg(rx) { #invalidWorkgroup } else {
+    smem = (ly * (tk + pd) + tk * (lx + pd)) * 4;
+    if smem > 32768 then #smemLimitExceeded else smem
+  }
+}
+
+/// Emits shared GLSL 450 header, workgroup layout, and shared tile arrays for [elem_ty].
+local spv_gemm_hdr(spec: SpvKernelSpec, elem_ty: Utf8String, bindings: Utf8String) -> Utf8String {
+  lx = spv_int_str(spec.local_x);
+  ly = spv_int_str(spec.local_y);
+  tk = spv_int_str(spec.tile_k);
+  sa = spv_int_str(spec.tile_k + spec.pad_smem);
+  sb = spv_int_str(spec.local_x + spec.pad_smem);
+  "#version 450\n"
+    ++ "layout(local_size_x = "
+    ++ lx
+    ++ ", local_size_y = "
+    ++ ly
+    ++ ", local_size_z = 1) in;\n"
+    ++ bindings
+    ++ "layout(push_constant) uniform Dims { uint M; uint N; uint K; } dims;\n"
+    ++ "shared "
+    ++ elem_ty
+    ++ " tileA["
+    ++ ly
+    ++ "]["
+    ++ sa
+    ++ "];\n"
+    ++ "shared "
+    ++ elem_ty
+    ++ " tileB["
+    ++ tk
+    ++ "]["
+    ++ sb
+    ++ "];\n"
+}
+
+/// Emits common GLSL 450 GEMM coordinate prologue (`lx`, `ly`, `row`, `col`, `numTiles`).
+local spv_gemm_coords(
+  lx: Utf8String,
+  ly: Utf8String,
+  tk: Utf8String,
+) -> Utf8String = "  uint lx = gl_LocalInvocationID.x; uint ly = gl_LocalInvocationID.y;\n"
+  ++ "  uint row = gl_WorkGroupID.y * "
+  ++ ly
+  ++ "u + ly; uint col = gl_WorkGroupID.x * "
+  ++ lx
+  ++ "u + lx;\n"
+  ++ "  uint numTiles = (dims.K + "
+  ++ tk
+  ++ "u - 1u) / "
+  ++ tk
+  ++ "u;\n";
+
+/// Emits GLSL 450 floating-point tiled FMA inner loop and output write epilogue.
+local spv_gemm_fma_tail(tk: Utf8String) -> Utf8String = "    barrier();\n"
+  ++ "    for (uint k = 0u; k < "
+  ++ tk
+  ++ "u; ++k) { acc = fma(tileA[ly][k], tileB[k][lx], acc); }\n"
+  ++ "    barrier();\n"
+  ++ "  }\n"
+  ++ "  if (row < dims.M && col < dims.N) { C[row * dims.N + col] = acc; }\n"
+  ++ "}\n";
+
+/// Emits Vulkan GLSL 450 multi-block tiled `shared`-memory FP32 GEMM compute shader.
+spv_emit_tiled_gemm_glsl(spec: SpvKernelSpec) -> Utf8String | SpvEmitError {
+  match spv_validate_spec(spec) {
+    #invalidWorkgroup -> #invalidWorkgroup,
+    #smemLimitExceeded -> #smemLimitExceeded,
+    #unverifiedOzakiCert -> #unverifiedOzakiCert,
+    #invalidOzakiModulus -> #invalidOzakiModulus,
+    _smem -> {
+      lx = spv_int_str(spec.local_x);
+      ly = spv_int_str(spec.local_y);
+      tk = spv_int_str(spec.tile_k);
+      binds = "layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };\n"
+        ++ "layout(set = 0, binding = 1) readonly buffer BufB { float B[]; };\n"
+        ++ "layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };\n";
+      spv_gemm_hdr(spec, "float", binds)
+        ++ "void main() {\n"
+        ++ spv_gemm_coords(lx, ly, tk)
+        ++ "  float acc = 0.0;\n"
+        ++ "  for (uint t = 0u; t < numTiles; ++t) {\n"
+        ++ "    for (uint kk = lx; kk < "
+        ++ tk
+        ++ "u; kk += "
+        ++ lx
+        ++ "u) {\n"
+        ++ "      uint aCol = t * "
+        ++ tk
+        ++ "u + kk;\n"
+        ++ "      tileA[ly][kk] = (row < dims.M && aCol < dims.K) ? A[row * dims.K + aCol] : 0.0;\n"
+        ++ "    }\n"
+        ++ "    for (uint kk = ly; kk < "
+        ++ tk
+        ++ "u; kk += "
+        ++ ly
+        ++ "u) {\n"
+        ++ "      uint bRow = t * "
+        ++ tk
+        ++ "u + kk;\n"
+        ++ "      tileB[kk][lx] = (bRow < dims.K && col < dims.N) ? B[bRow * dims.N + col] : 0.0;\n"
+        ++ "    }\n"
+        ++ spv_gemm_fma_tail(tk)
+    },
+  }
+}
+
+/// Emits Vulkan GLSL 450 multi-block quantized `i4` packed-word dequant-GEMM compute shader.
+spv_emit_quant_i4_gemm_glsl(spec: SpvKernelSpec) -> Utf8String | SpvEmitError {
+  match spv_validate_spec(spec) {
+    #invalidWorkgroup -> #invalidWorkgroup,
+    #smemLimitExceeded -> #smemLimitExceeded,
+    #unverifiedOzakiCert -> #unverifiedOzakiCert,
+    #invalidOzakiModulus -> #invalidOzakiModulus,
+    _smem -> {
+      lx = spv_int_str(spec.local_x);
+      ly = spv_int_str(spec.local_y);
+      tk = spv_int_str(spec.tile_k);
+      binds = "layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };\n"
+        ++ "layout(set = 0, binding = 1) readonly buffer BufB { uint B_i4[]; };\n"
+        ++ "layout(set = 0, binding = 2) readonly buffer BufS { float scaleB[]; };\n"
+        ++ "layout(set = 0, binding = 3) writeonly buffer BufC { float C[]; };\n";
+      spv_gemm_hdr(spec, "float", binds)
+        ++ "float unpack_i4(uint w, uint idx) {\n"
+        ++ "  uint nib = (w >> (idx * 4u)) & 0xFu;\n"
+        ++ "  return float((nib >= 8u) ? (int(nib) - 16) : int(nib));\n"
+        ++ "}\n"
+        ++ "void main() {\n"
+        ++ spv_gemm_coords(lx, ly, tk)
+        ++ "  uint wordsPerRow = (dims.N + 7u) / 8u;\n"
+        ++ "  float sc = (col < dims.N) ? scaleB[col] : 0.0; float acc = 0.0;\n"
+        ++ "  for (uint t = 0u; t < numTiles; ++t) {\n"
+        ++ "    for (uint kk = lx; kk < "
+        ++ tk
+        ++ "u; kk += "
+        ++ lx
+        ++ "u) {\n"
+        ++ "      uint aCol = t * "
+        ++ tk
+        ++ "u + kk;\n"
+        ++ "      tileA[ly][kk] = (row < dims.M && aCol < dims.K) ? A[row * dims.K + aCol] : 0.0;\n"
+        ++ "    }\n"
+        ++ "    for (uint kk = ly; kk < "
+        ++ tk
+        ++ "u; kk += "
+        ++ ly
+        ++ "u) {\n"
+        ++ "      uint bRow = t * "
+        ++ tk
+        ++ "u + kk;\n"
+        ++ "      if (bRow < dims.K && col < dims.N) {\n"
+        ++ "        tileB[kk][lx] = unpack_i4(B_i4[bRow * wordsPerRow + (col >> 3u)], col & 7u) * sc;\n"
+        ++ "      } else { tileB[kk][lx] = 0.0; }\n"
+        ++ "    }\n"
+        ++ spv_gemm_fma_tail(tk)
+    },
+  }
+}
+
+/// Emits Vulkan GLSL 450 workgroup `shared`-memory parallel reduction shader with `barrier()`.
+spv_emit_workgroup_reduce_glsl(spec: SpvKernelSpec) -> Utf8String | SpvEmitError {
+  match spv_validate_spec(spec) {
+    #invalidWorkgroup -> #invalidWorkgroup,
+    #smemLimitExceeded -> #smemLimitExceeded,
+    #unverifiedOzakiCert -> #unverifiedOzakiCert,
+    #invalidOzakiModulus -> #invalidOzakiModulus,
+    _smem -> {
+      rx = spv_int_str(spec.reduce_local_x);
+      half = spv_int_str(spec.reduce_local_x div 2);
+      "#version 450\n"
+        ++ "layout(local_size_x = "
+        ++ rx
+        ++ ", local_size_y = 1, local_size_z = 1) in;\n"
+        ++ "layout(set = 0, binding = 0) readonly buffer InBuf { float src[]; };\n"
+        ++ "layout(set = 0, binding = 1) writeonly buffer OutBuf { float dst[]; };\n"
+        ++ "layout(push_constant) uniform Params { uint count; } params;\n"
+        ++ "shared float sdata["
+        ++ rx
+        ++ "];\n"
+        ++ "void main() {\n"
+        ++ "  uint lid = gl_LocalInvocationID.x;\n"
+        ++ "  uint gid = gl_WorkGroupID.x * "
+        ++ rx
+        ++ "u + lid;\n"
+        ++ "  sdata[lid] = (gid < params.count) ? src[gid] : 0.0;\n"
+        ++ "  barrier();\n"
+        ++ "  for (uint stride = "
+        ++ half
+        ++ "u; stride > 0u; stride >>= 1u) {\n"
+        ++ "    if (lid < stride) { sdata[lid] += sdata[lid + stride]; }\n"
+        ++ "    barrier();\n"
+        ++ "  }\n"
+        ++ "  if (lid == 0u) { dst[gl_WorkGroupID.x] = sdata[0]; }\n"
+        ++ "}\n"
+    },
+  }
+}
+
+/// Cert-gated Vulkan GLSL 450 Ozaki II integer CRT residue tiled GEMM shader (`#unverifiedOzakiCert`).
+spv_emit_ozaki_residue_gemm_glsl(spec: SpvKernelSpec) -> Utf8String | SpvEmitError {
+  if !spec.ozaki_cert_verified { #unverifiedOzakiCert } else if spec.ozaki_modulus < 2
+    || spec.ozaki_modulus > 251 { #invalidOzakiModulus } else {
+    match spv_validate_spec(spec) {
+      #invalidWorkgroup -> #invalidWorkgroup,
+      #smemLimitExceeded -> #smemLimitExceeded,
+      #unverifiedOzakiCert -> #unverifiedOzakiCert,
+      #invalidOzakiModulus -> #invalidOzakiModulus,
+      _smem -> {
+        lx = spv_int_str(spec.local_x);
+        ly = spv_int_str(spec.local_y);
+        tk = spv_int_str(spec.tile_k);
+        md = spv_int_str(spec.ozaki_modulus);
+        binds = "layout(set = 0, binding = 0) readonly buffer BufA { int A_res[]; };\n"
+          ++ "layout(set = 0, binding = 1) readonly buffer BufB { int B_res[]; };\n"
+          ++ "layout(set = 0, binding = 2) writeonly buffer BufC { int C_res[]; };\n";
+        spv_gemm_hdr(spec, "int", binds)
+          ++ "void main() {\n"
+          ++ spv_gemm_coords(lx, ly, tk)
+          ++ "  int acc = 0;\n"
+          ++ "  for (uint t = 0u; t < numTiles; ++t) {\n"
+          ++ "    for (uint kk = lx; kk < "
+          ++ tk
+          ++ "u; kk += "
+          ++ lx
+          ++ "u) {\n"
+          ++ "      uint aCol = t * "
+          ++ tk
+          ++ "u + kk;\n"
+          ++ "      tileA[ly][kk] = (row < dims.M && aCol < dims.K) ? A_res[row * dims.K + aCol] : 0;\n"
+          ++ "    }\n"
+          ++ "    for (uint kk = ly; kk < "
+          ++ tk
+          ++ "u; kk += "
+          ++ ly
+          ++ "u) {\n"
+          ++ "      uint bRow = t * "
+          ++ tk
+          ++ "u + kk;\n"
+          ++ "      tileB[kk][lx] = (bRow < dims.K && col < dims.N) ? B_res[bRow * dims.N + col] : 0;\n"
+          ++ "    }\n"
+          ++ "    barrier();\n"
+          ++ "    for (uint k = 0u; k < "
+          ++ tk
+          ++ "u; ++k) { acc += tileA[ly][k] * tileB[k][lx]; }\n"
+          ++ "    barrier();\n"
+          ++ "  }\n"
+          ++ "  if (row < dims.M && col < dims.N) {\n"
+          ++ "    int m = "
+          ++ md
+          ++ ";\n"
+          ++ "    int mag = (acc < 0) ? -acc : acc;\n"
+          ++ "    int rem = mag % m;\n"
+          ++ "    C_res[row * dims.N + col] = (acc < 0 && rem != 0) ? (m - rem) : rem;\n"
+          ++ "  }\n"
+          ++ "}\n"
+      },
+    }
+  }
+}
+
+/// Deterministic negative-control shader mutation guaranteed to be rejected by `glslc`/`spirv-val`.
+spv_emit_invalid_shader_mutation() -> Utf8String = "#version 450\n"
+  ++ "layout(local_size_x = 0, local_size_y = 0, local_size_z = 0) in;\n"
+  ++ "void main() {\n"
+  ++ "  shared_undeclared[gl_GlobalInvocationID.x] = 1.0;\n"
+  ++ "}\n";
+
+/// Linear `O(n)` Vulkan GLSL 450 multi-block shader emission batch driver for PMU `1x -> 8x` scaling.
+spv_bench_emit_batch_linear(n: int) -> int {
+  if n < 1 { 0 } else {
+    loop i {
+      initial acc = 0;
+      while i < n;
+      side = if i mod 2 == 0 then 16 else 8;
+      spec = SpvKernelSpec(
+        local_x: side,
+        local_y: side,
+        tile_k: side,
+        pad_smem: 1,
+        reduce_local_x: 128,
+        ozaki_cert_verified: true,
+        ozaki_modulus: 251,
+      );
+      b = match spv_emit_tiled_gemm_glsl(spec) {
+        #invalidWorkgroup -> 0,
+        #smemLimitExceeded -> 0,
+        #unverifiedOzakiCert -> 0,
+        #invalidOzakiModulus -> 0,
+        s -> s.byte_len,
+      };
+      acc' = acc + b;
+      acc
+    }
+  }
+}

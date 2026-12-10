@@ -1,0 +1,188 @@
+//! Ozaki II CRT arithmetic, mantissa-slice splitting, and compensated summation engine
+//! (`zed/backend/gpu_full/ozaki_emulate.zed`, `PortCaps = []`, `design/04-05 §7`).
+//!
+//! Performs exact Garner mixed-radix CRT reconstruction, INT8 and 2-limb Karatsuba FP8 residue dot products,
+//! Neumaier compensated `f64` summation, and cert-gated `f64` emulation.
+
+/// Safe integer array lookup with explicit `#outOfBounds` default.
+local oze_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Safe `f64` array lookup with explicit `#outOfBounds` default.
+local oze_get_f(xs: [f64], idx: int) -> f64 = xs[idx] else #outOfBounds -> 0.0;
+
+/// Iterative exact `2^exp` in `f64`.
+local oze_pow2_f64(exp: int) -> f64 = loop {
+  initial k = exp;
+  initial v = 1.0;
+  while k != 0;
+  dk = if k >= 16 then -16 else if k <= -16 then 16 else if k > 0 then -1 else 1;
+  fac = if k >= 16 then 65536.0 else if k <= -16 then 0.0000152587890625 else if k > 0 then 2.0 else 0.5;
+  k' = k + dk;
+  v' = v * fac;
+  v
+};
+
+/// Converts signed exact integer [n] to `f64` iteratively.
+local oze_int_to_f64(n: int) -> f64 {
+  neg = n < 0;
+  v = loop {
+    initial cur = if neg then -n else n;
+    initial p = 1.0;
+    initial acc = 0.0;
+    while cur > 0;
+    acc' = if cur mod 2 != 0 then acc + p else acc;
+    p' = p * 2.0;
+    cur' = cur div 2;
+    acc
+  };
+  if neg then -v else v
+}
+
+/// Centered signed residue in `(-m/2, m/2]` for modulus `m >= 2`.
+local oze_center_mod(x: int, m: int) -> int {
+  if m <= 1 { 0 } else {
+    r = (x mod m + m) mod m;
+    if r * 2 > m then r - m else r
+  }
+}
+
+/// Exact Garner mixed-radix CRT reconstruction into signed centered interval `(-P/2, P/2]`.
+oze_garner_reconstruct(moduli: [int], invs: [int], residues: [int]) -> int | #invalidTableShape {
+  if moduli.len < 1 || invs.len != moduli.len || residues.len != moduli.len { #invalidTableShape } else {
+    st = loop j {
+      initial .x = 0;
+      initial .p = 1;
+      initial .bad = false;
+      while j < moduli.len && !bad;
+      mj = oze_get_i(moduli, j, 0);
+      inv_j = oze_get_i(invs, j, 0);
+      rj = oze_get_i(residues, j, 0);
+      if mj < 2 {
+        bad' = true;
+      } else {
+        ok = if j == 0 then inv_j == 1 else p mod mj * inv_j mod mj == 1;
+        if !ok {
+          bad' = true;
+        } else {
+          cj = ((rj - x) mod mj + mj) mod mj * inv_j mod mj;
+          x' = x + cj * p;
+          p' = p * mj;
+        };
+      };
+    };
+    if st.bad then #invalidTableShape else if st.x * 2 > st.p then st.x - st.p else st.x
+  }
+}
+
+/// Bit-exact INT8 CRT dot product over verified [moduli] for 53-bit integer vectors [a] and [b].
+oze_dot_int8_crt(a: [int], b: [int], moduli: [int], invs: [int]) -> int | #invalidTableShape {
+  if a.len != b.len || a.len > 65536 || moduli.len < 1 || invs.len != moduli.len { #invalidTableShape } else {
+    res_v = loop s {
+      initial out: [int] = [];
+      while s < moduli.len;
+      ms = oze_get_i(moduli, s, 2);
+      ds = loop k {
+        initial acc = 0;
+        while k < a.len;
+        acc' = acc + oze_center_mod(oze_get_i(a, k, 0), ms) * oze_center_mod(oze_get_i(b, k, 0), ms);
+        acc
+      };
+      out' = out.push(ds);
+      out
+    };
+    oze_garner_reconstruct(moduli, invs, res_v)
+  }
+}
+
+/// Bit-exact 2-limb Karatsuba FP8 (`rank=3`, radix `16`) CRT dot product over verified [moduli].
+oze_dot_fp8_karatsuba_crt(a: [int], b: [int], moduli: [int], invs: [int]) -> int | #invalidTableShape {
+  if a.len != b.len || a.len > 32768 || moduli.len < 1 || invs.len != moduli.len { #invalidTableShape } else {
+    res_v = loop s {
+      initial out: [int] = [];
+      while s < moduli.len;
+      ms = oze_get_i(moduli, s, 2);
+      kacc = loop k {
+        initial .p0 = 0;
+        initial .p1 = 0;
+        initial .p2 = 0;
+        while k < a.len;
+        ra = oze_center_mod(oze_get_i(a, k, 0), ms);
+        rb = oze_center_mod(oze_get_i(b, k, 0), ms);
+        a0 = oze_center_mod(ra, 16);
+        a1 = (ra - a0) div 16;
+        b0 = oze_center_mod(rb, 16);
+        b1 = (rb - b0) div 16;
+        p0' = p0 + a0 * b0;
+        p1' = p1 + a1 * b1;
+        p2' = p2 + (a0 + a1) * (b0 + b1);
+      };
+      out' = out.push(kacc.p0 + 16 * (kacc.p2 - kacc.p0 - kacc.p1) + 256 * kacc.p1);
+      out
+    };
+    oze_garner_reconstruct(moduli, invs, res_v)
+  }
+}
+
+/// Neumaier compensated `f64` summation preserving low-order rounding residuals across terms.
+oze_neumaier_sum_f64(xs: [f64]) -> f64 {
+  st = loop i {
+    initial .sum = 0.0;
+    initial .comp = 0.0;
+    while i < xs.len;
+    x = oze_get_f(xs, i);
+    t = sum + x;
+    asum = if sum < 0.0 then -sum else sum;
+    ax = if x < 0.0 then -x else x;
+    comp' = comp + (if asum >= ax then sum - t + x else x - t + sum);
+    sum' = t;
+  };
+  st.sum + st.comp
+}
+
+/// Splits a finite `f64` vector [xs] into exact `2^frac_bits`-scaled integer mantissas.
+oze_split_f64_scaled(xs: [f64], frac_bits: int[0..=30]) -> [int] {
+  scale = oze_pow2_f64(frac_bits);
+  loop i {
+    initial out: [int] = [];
+    while i < xs.len;
+    v = oze_get_f(xs, i) * scale;
+    neg = v < 0.0;
+    av = if neg then -v else v;
+    q = loop {
+      initial lo = 0;
+      initial hi = shl(1, 50);
+      while lo < hi;
+      mid = (lo + hi + 1) div 2;
+      if oze_int_to_f64(mid) <= av {
+        lo' = mid;
+      } else {
+        hi' = mid - 1;
+      };
+      lo
+    };
+    rem = av - oze_int_to_f64(q);
+    rq = if rem > 0.5 || rem == 0.5 && q mod 2 == 1 then q + 1 else q;
+    out' = out.push(if neg then -rq else rq);
+    out
+  }
+}
+
+/// Cert-gated Ozaki II `f64` dot product (`use_karatsuba_fp8=false` INT8, `true` 2-limb FP8).
+oze_certified_fp64_dot(
+  a: [f64],
+  b: [f64],
+  moduli: [int],
+  invs: [int],
+  use_karatsuba_fp8: bool,
+  cert_verified: bool,
+  explicit_opt_in: bool,
+) -> f64 | #silentPrecisionDowngrade | #unverifiedOzakiCert | #invalidTableShape {
+  if !explicit_opt_in { #silentPrecisionDowngrade } else if !cert_verified { #unverifiedOzakiCert } else {
+    ma = oze_split_f64_scaled(a, 20);
+    mb = oze_split_f64_scaled(b, 20);
+    exact = if use_karatsuba_fp8 { oze_dot_fp8_karatsuba_crt(ma, mb, moduli, invs) } else {
+      oze_dot_int8_crt(ma, mb, moduli, invs)
+    };
+    match exact { #invalidTableShape -> #invalidTableShape, raw -> oze_int_to_f64(raw) * oze_pow2_f64(-40) }
+  }
+}

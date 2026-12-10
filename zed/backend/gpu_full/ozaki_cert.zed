@@ -1,0 +1,338 @@
+//! Ozaki II `l`-limb `BilinearCert` verifier and hardware SKU accumulator manifest
+//! (`zed/backend/gpu_full/ozaki_cert.zed`, `PortCaps = []`, `design/04-05 §7`).
+//!
+//! Verifies checked-in Ozaki II CRT moduli, Garner inverses, SKU accumulator caps (admitting INT8 on Ampere
+//! `sm_86`/Blackwell/Hopper/CDNA4/Metal; blocking FP8/FP6/FP4 on Hopper/Ampere/Metal), and exact bilinear
+//! multiplication tensors `sum_r U[i,r]*V[j,r]*W[k,r] == D * (i + j == k)`.
+
+/// Hardware SKU discriminant (`1=Blackwell, 2=Hopper, 3=Cdna4, 4=Metal, 5=Ampere_SM86, 6=Unverified`).
+type OzSkuId = int[1..=6];
+
+/// Ozaki II hardware alphabet discriminant (`1=INT8, 2=FP8_E4M3, 3=FP6_E2M3, 4=FP4_E2M1`).
+type OzAlphaId = int[1..=4];
+
+/// Certified Ozaki II CRT + `BilinearCert` verification receipt required for kernel emission.
+struct OzVerifiedCert {
+  local _seal: #ozVerifiedCert = #ozVerifiedCert,
+  sku_id: OzSkuId,
+  alphabet_id: OzAlphaId,
+  modulus_count: int,
+  limb_count: int,
+  bilinear_rank: int,
+  bilinear_scale: int,
+  accum_bits: int,
+  k_max: int,
+  retention_bits: int,
+  cert_digest: int,
+}
+
+/// Fail-closed Ozaki II policy, CRT, and `BilinearCert` verification errors.
+type OzError = #silentPrecisionDowngrade
+  | #cryptosafeViolation
+  | #targetBlocker
+  | #invalidTableShape
+  | #nonCoprimeModuli
+  | #insufficientLimbs
+  | #invalidGarnerInverse
+  | #invalidBilinearCert;
+
+/// Safe integer array lookup with explicit `#outOfBounds` default.
+local oz_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Iterative exact power of two `2^k` (`k >= 0`).
+local oz_pow2(k: int[0..]) -> int = loop i {
+  initial p = 1;
+  while i < k;
+  p' = p * 2;
+  p
+};
+
+/// Iterative Euclidean GCD for arbitrary signed integers [a0] and [b0].
+oz_gcd(a0: int, b0: int) -> int = loop {
+  initial a = if a0 < 0 then -a0 else a0;
+  initial b = if b0 < 0 then -b0 else b0;
+  while b > 0;
+  a' = b;
+  b' = if b > 0 then a mod b else 0;
+  a
+};
+
+/// Iterative extended Euclidean modular inverse `a0^{-1} mod m` (`-1` when not coprime).
+oz_mod_inv(a0: int, m: int) -> int {
+  if m <= 1 { -1 } else {
+    st = loop {
+      initial .r0 = m;
+      initial r1 = (a0 mod m + m) mod m;
+      initial .t0 = 0;
+      initial t1 = 1;
+      while r1 > 0;
+      q = if r1 > 0 then r0 div r1 else 0;
+      r0' = r1;
+      r1' = r0 - q * r1;
+      t0' = t1;
+      t1' = t0 - q * t1;
+    };
+    if st.r0 != 1 then -1 else (st.t0 mod m + m) mod m
+  }
+}
+
+/// Computes exact Garner mixed-radix inverse weights `(prod_{i<j} m_i)^{-1} mod m_j`.
+oz_garner_invs(moduli: [int]) -> [int] = loop j {
+  initial invs: [int] = [];
+  initial pref = 1;
+  while j < moduli.len;
+  mj = oz_get_i(moduli, j, 1);
+  invs' = invs.push(if j == 0 then 1 else oz_mod_inv(pref, mj));
+  pref' = pref * mj;
+  invs
+};
+
+/// Checked-in pairwise-coprime CRT moduli for Ozaki II alphabet [alpha].
+oz_moduli_for(alpha: OzAlphaId) -> [int] = if alpha == 4 {
+  [83, 81, 79, 73, 71, 67, 64, 61, 59, 53, 49, 47, 43, 41, 37, 31, 29, 25, 23, 19, 17, 13, 11]
+} else { [251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167] };
+
+/// Exactness cap `K_max` for built-in Ozaki II alphabet [alpha].
+oz_kmax_for(alpha: OzAlphaId) -> int = if alpha == 4 then 16384 else if alpha == 2 then 32768 else 65536;
+
+/// Number of limbs `dim_l` for built-in Ozaki II alphabet [alpha].
+oz_limbs_for(alpha: OzAlphaId) -> int = if alpha == 1 then 1 else if alpha == 2 then 2 else 3;
+
+/// Bilinear multiplication rank `R` for built-in Ozaki II alphabet [alpha].
+oz_rank_for(alpha: OzAlphaId) -> int = if alpha == 1 then 1 else if alpha == 2 then 3 else if alpha
+  == 3 then 5 else 6;
+
+/// Bilinear tensor scale denominator `D` (`6` for Toom-Cook 3-way, `1` otherwise).
+oz_scale_for(alpha: OzAlphaId) -> int = if alpha == 3 then 6 else 1;
+
+/// Row-major `dim_l x rank` left bilinear factor `U` matching `zed_verify::BilinearCert`.
+oz_u_for(alpha: OzAlphaId) -> [int] = match alpha {
+  1 -> [1],
+  2 -> [1, 0, 1, 0, 1, 1],
+  3 -> [1, 1, 1, 1, 0, 0, 1, -1, -2, 0, 0, 1, 1, 4, 1],
+  4 -> [1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1],
+};
+
+/// Row-major `dim_l x rank` right bilinear factor `V` (symmetric to [oz_u_for]).
+oz_v_for(alpha: OzAlphaId) -> [int] = oz_u_for(alpha);
+
+/// Row-major `(2 * dim_l - 1) x rank` recombination factor `W` matching `zed_verify::BilinearCert`.
+oz_w_for(alpha: OzAlphaId) -> [int] = match alpha {
+  1 -> [1],
+  2 -> [1, 0, 0, -1, -1, 1, 0, 1, 0],
+  3 -> [6, 0, 0, 0, 0, 3, 2, -6, 1, -12, -6, 3, 3, 0, -6, -3, 1, 3, -1, 12, 0, 0, 0, 0, 6],
+  4 -> [1, 0, 0, 0, 0, 0, -1, -1, 0, 1, 0, 0, -1, 1, -1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0],
+};
+
+/// Hardware SKU accumulator manifest (`31` INT8 incl. `sm_86`, `24` Blackwell/CDNA4 FP8/FP4).
+oz_sku_accum_bits(sku_id: int, alpha_id: int) -> int[24..=31] | #targetBlocker {
+  if sku_id < 1 || sku_id > 6 || alpha_id < 1 || alpha_id > 4 || alpha_id == 3 {
+    #targetBlocker
+  } else if alpha_id == 1 { if sku_id == 6 then #targetBlocker else 31 } else if sku_id == 1 || sku_id == 3 {
+    24
+  } else { #targetBlocker }
+}
+
+/// Fail-closed IEEE-exact default policy gate enforcing explicit opt-in and `@cryptosafe` exclusion.
+oz_check_policy(explicit_opt_in: bool, is_cryptosafe: bool) -> int
+  | #silentPrecisionDowngrade
+  | #cryptosafeViolation {
+  if !explicit_opt_in { #silentPrecisionDowngrade } else if is_cryptosafe { #cryptosafeViolation } else { 1 }
+}
+
+/// Verifies bilinear tensor identity `sum_r U[i,r]*V[j,r]*W[k,r] == scale * (i + j == k)`.
+oz_verify_bilinear_form(
+  dim_l: int,
+  rank: int,
+  scale: int,
+  u_flat: [int],
+  v_flat: [int],
+  w_flat: [int],
+) -> bool {
+  k_dim = 2 * dim_l - 1;
+  if dim_l < 1
+    || dim_l > 4
+    || rank < 1
+    || scale < 1
+    || u_flat.len != dim_l * rank
+    || v_flat.len != dim_l * rank
+    || w_flat.len != k_dim * rank { false } else {
+    loop i {
+      initial ok = true;
+      while i < dim_l && ok;
+      ok' = loop j {
+        initial ok_j = true;
+        while j < dim_l && ok_j;
+        ok_j' = loop k {
+          initial ok_k = true;
+          while k < k_dim && ok_k;
+          s = loop r {
+            initial acc = 0;
+            while r < rank;
+            uv = oz_get_i(u_flat, i * rank + r, 0) * oz_get_i(v_flat, j * rank + r, 0);
+            acc' = acc + uv * oz_get_i(w_flat, k * rank + r, 0);
+            acc
+          };
+          ok_k' = s == (if i + j == k then scale else 0);
+          ok_k
+        };
+        ok_j
+      };
+      ok
+    }
+  }
+}
+
+/// Computes worst-case intermediate operand growth across all rank columns of bilinear factor [fac].
+local oz_max_eval(dim_l: int, rank: int, fac: [int], max_limb: int) -> int = loop r {
+  initial best = 0;
+  while r < rank;
+  col_sum = loop i {
+    initial acc = 0;
+    while i < dim_l;
+    v = oz_get_i(fac, i * rank + r, 0);
+    acc' = acc + (if v < 0 then -v else v);
+    acc
+  };
+  ev = col_sum * max_limb;
+  best' = if ev > best then ev else best;
+  best
+};
+
+/// Checks pairwise coprimality, scale coprimality, ceiling `<= max_m`, and Garner inverses.
+local oz_check_moduli(moduli: [int], invs: [int], max_m: int, scale: int) -> (int, int) {
+  st = loop i {
+    initial .err = 0;
+    initial .prod = 1;
+    while i < moduli.len && err == 0;
+    mi = oz_get_i(moduli, i, 0);
+    inv_i = oz_get_i(invs, i, -1);
+    cp_prev = loop j {
+      initial cp = true;
+      while j < i && cp;
+      cp' = oz_gcd(mi, oz_get_i(moduli, j, 0)) == 1;
+      cp
+    };
+    scale_cp = mi >= 2 && oz_gcd(mi, scale) == 1;
+    inv_ok = if i == 0 { inv_i == 1 } else {
+      mi >= 2 && inv_i > 0 && inv_i < mi && prod mod mi * inv_i mod mi == 1
+    };
+    err' = if mi > max_m { 3 } else if mi < 2 || !cp_prev || !scale_cp { 1 } else if !inv_ok { 2 } else { 0 };
+    prod' = if mi >= 2 then prod * mi else prod;
+  };
+  (st.err, st.prod)
+}
+
+/// Checks moduli bounds, operand growth, and dynamic range; constructs [OzVerifiedCert].
+local oz_finalize_cert(
+  sku_id: OzSkuId,
+  alpha_id: OzAlphaId,
+  acc_bits: int[24..=31],
+  moduli: [int],
+  garner_invs: [int],
+  k_max: int,
+  retention_bits: int,
+  dim_l: int,
+  rank: int,
+  scale: int,
+  u_flat: [int],
+  v_flat: [int],
+) -> OzVerifiedCert | OzError {
+  max_limb = if alpha_id == 1 then 127 else if alpha_id == 2 then 8 else 2;
+  max_exact = if alpha_id == 1 then 127 else if alpha_id == 2 then 16 else 4;
+  me_u = oz_max_eval(dim_l, rank, u_flat, max_limb);
+  me_v = oz_max_eval(dim_l, rank, v_flat, max_limb);
+  if me_u > max_exact || me_v > max_exact || k_max * me_u * me_v > oz_pow2(acc_bits) - 1 {
+    #targetBlocker
+  } else {
+    chk = oz_check_moduli(moduli, garner_invs, if alpha_id == 4 then 83 else 251, scale);
+    if chk[0] == 3 { #invalidTableShape } else if chk[0] == 1 { #nonCoprimeModuli } else if chk[0] == 2 {
+      #invalidGarnerInverse
+    } else if retention_bits < 1 || chk[1] <= 2 * k_max * oz_pow2(2 * retention_bits) {
+      #insufficientLimbs
+    } else {
+      dig = (sku_id * 1009 + alpha_id * 131 + moduli.len * 37 + k_max + retention_bits * 7) mod 1000000007;
+      OzVerifiedCert(
+        sku_id:,
+        alphabet_id: alpha_id,
+        modulus_count: moduli.len,
+        limb_count: dim_l,
+        bilinear_rank: rank,
+        bilinear_scale: scale,
+        accum_bits: acc_bits,
+        k_max:,
+        retention_bits:,
+        cert_digest: dig + 1,
+      )
+    }
+  }
+}
+
+/// Fail-closed pre-emission verifier for Ozaki II CRT tables and `BilinearCert` decompositions.
+oz_verify_table_cert(
+  sku_id: int,
+  alpha_id: int,
+  moduli: [int],
+  garner_invs: [int],
+  k_max: int,
+  retention_bits: int,
+  dim_l: int,
+  rank: int,
+  scale: int,
+  u_flat: [int],
+  v_flat: [int],
+  w_flat: [int],
+) -> OzVerifiedCert | OzError {
+  if sku_id < 1 || sku_id > 6 || alpha_id < 1 || alpha_id > 4 { #targetBlocker } else {
+    match oz_sku_accum_bits(sku_id, alpha_id) {
+      #targetBlocker -> #targetBlocker,
+      acc_bits -> {
+        bad_shape = moduli.len < 1
+          || garner_invs.len != moduli.len
+          || k_max < 1
+          || retention_bits < 1
+          || scale < 1;
+        if bad_shape { #invalidTableShape } else if dim_l < oz_limbs_for(alpha_id) {
+          #insufficientLimbs
+        } else if !oz_verify_bilinear_form(dim_l, rank, scale, u_flat, v_flat, w_flat) {
+          #invalidBilinearCert
+        } else {
+          oz_finalize_cert(
+            sku_id,
+            alpha_id,
+            acc_bits,
+            moduli,
+            garner_invs,
+            k_max,
+            retention_bits,
+            dim_l,
+            rank,
+            scale,
+            u_flat,
+            v_flat,
+          )
+        }
+      },
+    }
+  }
+}
+
+/// Verifies the built-in Ozaki II table and `BilinearCert` for `(sku_id, alpha_id)`.
+oz_verify_builtin(sku_id: OzSkuId, alpha_id: OzAlphaId) -> OzVerifiedCert | OzError {
+  mods = oz_moduli_for(alpha_id);
+  invs = oz_garner_invs(mods);
+  oz_verify_table_cert(
+    sku_id,
+    alpha_id,
+    mods,
+    invs,
+    oz_kmax_for(alpha_id),
+    53,
+    oz_limbs_for(alpha_id),
+    oz_rank_for(alpha_id),
+    oz_scale_for(alpha_id),
+    oz_u_for(alpha_id),
+    oz_v_for(alpha_id),
+    oz_w_for(alpha_id),
+  )
+}

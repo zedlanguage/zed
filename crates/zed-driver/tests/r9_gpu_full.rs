@@ -1,0 +1,971 @@
+//! End-to-end verification of `R9-02b` (`zed/backend/gpu_full/`):
+//! 1. `CanonFmt(DotAssign)` 0-drift, `<= 500` LOC, `<= 110` cols, 0-warning check across all 9 modules.
+//! 2. 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`,
+//!    `0` compiler symbols, `0` RPATHs, `live_objects() == 0`) covering quantization (`i1`..`bf16`,
+//!    CDNA3 FNUZ, OCP `MXFP4`/`MXFP8`, max-ULP audit), Ozaki II `BilinearCert` + CRT emulation,
+//!    multi-block tile/WMMA/occupancy planning, DLPack v1.0, and CUDA/Vulkan shader emission.
+//! 3. Cross-verification of `ozaki_cert.zed` bilinear tensors against Rust `zed_verify::verify_bilinear_cert`.
+//! 4. Live `nvcc -arch=sm_86` compilation & execution on the host NVIDIA RTX 3050 GPU (`64x64` multi-block
+//!    `__shared__` tiled GEMM, quantized `i4` & `fp8` GEMM + `MXFP8` dequant, Ozaki II `BilinearCert`-gated
+//!    INT8 CRT `fp64` matmul, warp-shuffle reduction, dynamic NaN-origin capture, and DLPack checks).
+//! 5. Vulkan GLSL 450 -> `glslc` -> `spirv-val` validation, fail-closed invalid-shader/SPIR-V mutation
+//!    controls, and live Vulkan compute dispatch on the host RTX 3050 GPU.
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zed_codegen::ffi_call::{extract_elf_rpaths, extract_elf_symbol_records};
+use zed_codegen::{
+    AotConfig, AotOutputMode, COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, LinkConfig, OptLevel,
+    check_standalone_elf, emit_module_object, find_disallowed_symbols, link_executable,
+};
+use zed_driver::{
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
+    compile_source_with_mode, format_word_surface, inspect_elf64, verify_differential_with_mode,
+};
+use zed_num::Int;
+use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+use zed_span::FileId;
+use zed_syntax::{
+    SyntaxMode, check_modules_structurally_equal_with_mode, format_source_canonical_with_mode,
+    parse_module_with_mode,
+};
+use zed_verify::{
+    BilinearCert, FactorEntry, Grade, RingScope, TensorEntry, karatsuba_2limb_cert,
+    toom_cook_3way_cert, verify_bilinear_cert,
+};
+
+type TestRes = Result<(), Box<dyn Error>>;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const MODULE_PATHS: [&str; 9] = [
+    "zed/backend/gpu_full/quant_formats.zed",
+    "zed/backend/gpu_full/quant_microscale.zed",
+    "zed/backend/gpu_full/ozaki_cert.zed",
+    "zed/backend/gpu_full/ozaki_emulate.zed",
+    "zed/backend/gpu_full/tile_schedule.zed",
+    "zed/backend/gpu_full/dlpack.zed",
+    "zed/backend/gpu_full/cuda_emit.zed",
+    "zed/backend/gpu_full/cuda_ozaki_emit.zed",
+    "zed/backend/gpu_full/spirv_emit.zed",
+];
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "zed_r9_gpu_full_{tag}_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(fs::canonicalize(&dir)?))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn read_zed_file(rel: &str) -> Result<String, Box<dyn Error>> {
+    Ok(fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel),
+    )?)
+}
+
+fn read_all_modules_concat() -> Result<String, Box<dyn Error>> {
+    let mut combined = String::new();
+    for rel in MODULE_PATHS {
+        combined.push_str(&read_zed_file(rel)?);
+        combined.push('\n');
+    }
+    Ok(combined)
+}
+
+fn compile_dot_assign(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
+    assert!(
+        !unit.has_errors() && unit.diagnostics.as_slice().is_empty(),
+        "[{name}] zed-check diagnostics:\n{}",
+        unit.render_diagnostics(DiagFormat::Plain)
+    );
+    Ok(unit)
+}
+
+fn compile_jit(name: &str, src: &str) -> Result<(CompiledUnit, JitModule), Box<dyn Error>> {
+    let unit = compile_dot_assign(name, src)?;
+    let elab = unit.elaborated().ok_or("missing elaborated unit")?;
+    let jit = JitModule::compile(
+        &elab.module,
+        &elab.rc_plan,
+        JitConfig {
+            atoms: unit.atoms,
+            opt_level: OptLevel::Speed,
+            ..JitConfig::default()
+        },
+    )?;
+    Ok((unit, jit))
+}
+
+fn call_jit_surface(
+    unit: &CompiledUnit,
+    jit: &JitModule,
+    fn_name: &str,
+    args: &[i64],
+) -> Result<String, Box<dyn Error>> {
+    let sym = unit
+        .interner
+        .get(fn_name)
+        .ok_or_else(|| format!("missing `{fn_name}`"))?;
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let owned: Vec<OwnedWord> = args.iter().map(|&v| OwnedWord::int(v)).collect();
+    let refs: Vec<&OwnedWord> = owned.iter().collect();
+    let out = jit.call_by_name_owned(sym, &mut ctx, &refs)?;
+    let s = format_word_surface(&ctx, out.as_ref(&ctx.heap)?, &unit.interner);
+    ctx.heap.release(out)?;
+    assert_eq!(ctx.heap.live_objects(), 0, "[{fn_name}] heap leak");
+    Ok(s)
+}
+
+fn call_jit_raw_string(
+    unit: &CompiledUnit,
+    jit: &JitModule,
+    fn_name: &str,
+    args: &[i64],
+) -> Result<String, Box<dyn Error>> {
+    let sym = unit
+        .interner
+        .get(fn_name)
+        .ok_or_else(|| format!("missing `{fn_name}`"))?;
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let owned: Vec<OwnedWord> = args.iter().map(|&v| OwnedWord::int(v)).collect();
+    let refs: Vec<&OwnedWord> = owned.iter().collect();
+    let out = jit.call_by_name_owned(sym, &mut ctx, &refs)?;
+    let raw = ctx
+        .heap
+        .inspect_rope_to_string(out.as_ref(&ctx.heap)?)
+        .map_err(|e| format!("[{fn_name}] expected string: {e:?}"))?;
+    ctx.heap.release(out)?;
+    assert_eq!(ctx.heap.live_objects(), 0, "[{fn_name}] heap leak");
+    Ok(raw)
+}
+
+fn parse_surface_int_vec(rendered: &str) -> Result<Vec<i64>, Box<dyn Error>> {
+    let inner = rendered
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| format!("expected int list, got `{rendered}`"))?;
+    if inner.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    inner
+        .split(',')
+        .map(|tok| tok.trim().parse::<i64>().map_err(Into::into))
+        .collect()
+}
+
+fn flat_to_sparse_factors(rows: u32, rank: u32, flat: &[i64]) -> Vec<FactorEntry> {
+    let mut entries = Vec::new();
+    for r in 0..rank {
+        for idx in 0..rows {
+            let val = flat[(idx * rank + r) as usize];
+            if val != 0 {
+                entries.push(FactorEntry::new(r, idx, val));
+            }
+        }
+    }
+    entries
+}
+
+fn poly_mul_target(dim_l: u32) -> Vec<TensorEntry> {
+    let mut entries = Vec::new();
+    for i in 0..dim_l {
+        for j in 0..dim_l {
+            entries.push(TensorEntry::new(i, j, i + j, 1));
+        }
+    }
+    entries
+}
+
+fn verify_four_way_and_elf_audit(
+    tag: &str,
+    src: &str,
+    expected_canonical: &str,
+    expected_surface: &str,
+) -> TestRes {
+    let unit = compile_dot_assign(&format!("{tag}.zed"), src)?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
+    assert_eq!(rep.max_check_executions, 1, "[{tag}] duplicated check");
+    assert_eq!(rep.kernel_canonical, expected_canonical);
+    assert_eq!(rep.jit_pre_pe_canonical, expected_canonical);
+    assert_eq!(rep.jit_post_pe_canonical, expected_canonical);
+    assert_eq!(rep.aot_canonical, expected_canonical);
+    assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+
+    let residual = unit.residual().ok_or("missing residual ZIR")?;
+    let obj = emit_module_object(
+        &residual.residual_module,
+        &residual.residual_rc_plan,
+        None,
+        Some(&unit.interner),
+        &AotConfig {
+            atoms: unit.atoms,
+            opt_level: OptLevel::Speed,
+            output_mode: AotOutputMode::PrintResult,
+            emit_dwarf: false,
+            ..AotConfig::default()
+        },
+    )?;
+    assert!(!extract_elf_symbol_records(&obj.bytes)?.is_empty());
+    assert!(extract_elf_rpaths(&obj.bytes)?.is_empty());
+
+    let tmp = TempDirGuard::new(tag)?;
+    let exe_path = tmp.path().join(tag);
+    let mut link_cfg = LinkConfig::new(&exe_path);
+    link_cfg.strip = true;
+    let linked = link_executable(&obj, &link_cfg)?;
+    let elf_bytes = fs::read(&linked.path)?;
+    let summary = check_standalone_elf(
+        &elf_bytes,
+        COMPILER_SYMBOL_DENYLIST,
+        Some(MAX_STANDALONE_AOT_BYTES),
+    )?;
+    assert!(summary.total_bytes < MAX_STANDALONE_AOT_BYTES);
+    assert!(find_disallowed_symbols(&elf_bytes, COMPILER_SYMBOL_DENYLIST)?.is_empty());
+    let info = inspect_elf64(&elf_bytes)?;
+    for sym_name in info
+        .defined
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(info.undefined.iter().map(String::as_str))
+    {
+        for bad in COMPILER_SYMBOL_DENYLIST {
+            assert!(!sym_name.to_ascii_lowercase().contains(bad));
+        }
+    }
+    assert!(extract_elf_rpaths(&elf_bytes)?.is_empty());
+
+    let out = Command::new(&linked.path).output()?;
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout)?.trim(), expected_canonical);
+
+    let elab = unit.elaborated().ok_or("missing elaborated unit")?;
+    let jit = JitModule::compile(
+        &elab.module,
+        &elab.rc_plan,
+        JitConfig {
+            atoms: unit.atoms,
+            opt_level: OptLevel::Speed,
+            ..JitConfig::default()
+        },
+    )?;
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let res = jit.call_entry_owned(&mut ctx)?;
+    let surf = format_word_surface(&ctx, res.as_ref(&ctx.heap)?, &unit.interner);
+    ctx.heap.release(res)?;
+    assert_eq!(surf, expected_surface);
+    assert_eq!(ctx.heap.live_objects(), 0, "[{tag}] heap leak");
+    eprintln!(
+        "[r9_gpu_full] 4-way + ELF OK: {tag} ({} B < 1 MB, 0 compiler syms, live=0)",
+        summary.total_bytes
+    );
+    Ok(())
+}
+
+#[test]
+fn r9_gpu_full_all_modules_parse_format_loc_and_check_cleanly() -> TestRes {
+    let mut combined = String::new();
+    for (idx, rel) in MODULE_PATHS.iter().enumerate() {
+        let src = read_zed_file(rel)?;
+        let loc = src.lines().count();
+        assert!(loc <= 500, "{rel} exceeds 500 LOC ({loc})");
+        for (lno, line) in src.lines().enumerate() {
+            assert!(
+                line.chars().count() <= 110,
+                "{rel}:{} exceeds 110 cols",
+                lno + 1
+            );
+        }
+        let fid = FileId(idx as u32);
+        let mut i1 = zed_intern::Interner::new();
+        let p1 = parse_module_with_mode(fid, &src, &mut i1, SyntaxMode::DotAssign);
+        assert!(p1.errors.is_empty(), "[{rel}] parse: {:?}", p1.errors);
+        let f1 = format_source_canonical_with_mode(fid, &src, SyntaxMode::DotAssign)?;
+        let f2 = format_source_canonical_with_mode(fid, &f1.formatted, SyntaxMode::DotAssign)?;
+        assert_eq!(f1.formatted, f2.formatted, "[{rel}] not idempotent");
+        assert_eq!(f1.formatted, src, "[{rel}] not canonical DotAssign");
+        let mut i2 = zed_intern::Interner::new();
+        let p2 = parse_module_with_mode(fid, &f1.formatted, &mut i2, SyntaxMode::DotAssign);
+        check_modules_structurally_equal_with_mode(
+            &p1.arena,
+            &i1,
+            &p1.top_decls,
+            &p2.arena,
+            &i2,
+            &p2.top_decls,
+            SyntaxMode::DotAssign,
+        )?;
+        let _ = compile_dot_assign(rel, &src)?;
+        combined.push_str(&src);
+        combined.push('\n');
+    }
+    let _ = compile_dot_assign("gpu_full_combined.zed", &combined)?;
+    Ok(())
+}
+
+#[test]
+fn r9_gpu_full_ozaki_bilinear_cert_rust_cross_check() -> TestRes {
+    let src = read_zed_file("zed/backend/gpu_full/ozaki_cert.zed")?;
+    let (unit, jit) = compile_jit("ozaki_cert.zed", &src)?;
+    for alpha in 1_i64..=4 {
+        let dim_l = call_jit_surface(&unit, &jit, "oz_limbs_for", &[alpha])?.parse::<u32>()?;
+        let rank = call_jit_surface(&unit, &jit, "oz_rank_for", &[alpha])?.parse::<u32>()?;
+        let scale = call_jit_surface(&unit, &jit, "oz_scale_for", &[alpha])?.parse::<i64>()?;
+        let u_flat = parse_surface_int_vec(&call_jit_surface(&unit, &jit, "oz_u_for", &[alpha])?)?;
+        let v_flat = parse_surface_int_vec(&call_jit_surface(&unit, &jit, "oz_v_for", &[alpha])?)?;
+        let w_flat = parse_surface_int_vec(&call_jit_surface(&unit, &jit, "oz_w_for", &[alpha])?)?;
+        let cert = BilinearCert {
+            dim_a: dim_l,
+            dim_b: dim_l,
+            dim_c: 2 * dim_l - 1,
+            rank_count: rank,
+            scale: Int::from(scale),
+            target: poly_mul_target(dim_l),
+            u: flat_to_sparse_factors(dim_l, rank, &u_flat),
+            v: flat_to_sparse_factors(dim_l, rank, &v_flat),
+            w: flat_to_sparse_factors(2 * dim_l - 1, rank, &w_flat),
+        };
+        let report = verify_bilinear_cert(&cert)?;
+        assert_eq!(report.grade, Grade::Proved);
+        if scale == 1 {
+            assert_eq!(report.ring_scope, RingScope::AllCommutativeRings);
+        } else {
+            assert_eq!(
+                report.ring_scope,
+                RingScope::RequiresInvertibleScale(Int::from(scale))
+            );
+        }
+        if alpha == 2 {
+            assert_eq!(cert, karatsuba_2limb_cert());
+        } else if alpha == 3 {
+            assert_eq!(cert, toom_cook_3way_cert());
+        }
+        let mut tampered = cert;
+        tampered.w[0].value = Int::from(99);
+        assert!(verify_bilinear_cert(&tampered).is_err());
+    }
+    Ok(())
+}
+
+const FOUR_WAY_PIPELINE_MAIN: &str = r#"
+local unwrap_qf_i(r: int | QfError) -> int = match r {
+  #unknownFormat -> -99, #silentPrecisionDowngrade -> -99, #storageOnlyCarrier -> -99,
+  #cryptosafeViolation -> -99, #invalidCode -> -99, #fixedOverflow -> -99, #invalidPackInput -> -99,
+  v -> v,
+};
+
+main() -> int {
+  // 1. Quantization formats: i1 XNOR-popcnt, i2, i4, i8, Fixed/UFixed, fp4/fp6/fp8(FNUZ)/fp16/bf16.
+  w_a = unwrap_qf_i(qf_pack_i1([1, -1, 1, 1, -1, 1, -1, -1]));
+  w_b = unwrap_qf_i(qf_pack_i1([1, -1, -1, 1, -1, 1, 1, -1]));
+  dot_i1 = unwrap_qf_i(qf_i1_xnor_popcnt_dot(w_a, w_b, 8));
+  b_i2 = unwrap_qf_i(qf_pack_i2_byte(-2, -1, 0, 1));
+  u_i2: [int] = if b_i2 >= 0 && b_i2 <= 255 then qf_unpack_i2_byte(b_i2) else [];
+  b_i4 = unwrap_qf_i(qf_pack_i4_byte(-7, 6));
+  u_i4: [int] = if b_i4 >= 0 && b_i4 <= 255 then qf_unpack_i4_byte(b_i4) else [];
+  q_i8 = unwrap_qf_i(qf_quant_i8(1.5, 0.25));
+  fx_ok = unwrap_qf_i(qf_fixed_quantize(16384, 0, 1, 15));
+  fx_ovf = match qf_fixed_quantize(40000, 0, 1, 15) { #fixedOverflow -> true, _ -> false };
+  ufx_ok = unwrap_qf_i(qf_ufixed_quantize(512, 1, 8, 8));
+  fp4_v = match qf_float_decode(6, qf_float_encode(6, 3.5)) {
+    #unknownFormat -> 0.0, #silentPrecisionDowngrade -> 0.0, #storageOnlyCarrier -> 0.0,
+    #cryptosafeViolation -> 0.0, #invalidCode -> 0.0, #fixedOverflow -> 0.0, #invalidPackInput -> 0.0,
+    v -> v,
+  };
+  fp4_exact = match qf_float_decode(6, qf_float_encode(6, 3.0)) {
+    #unknownFormat -> 0.0, #silentPrecisionDowngrade -> 0.0, #storageOnlyCarrier -> 0.0,
+    #cryptosafeViolation -> 0.0, #invalidCode -> 0.0, #fixedOverflow -> 0.0, #invalidPackInput -> 0.0,
+    v -> v,
+  };
+  fp6_len = match qf_pack_fp6_quad(1, 17, 42, 63) {
+    #unknownFormat -> 0, #silentPrecisionDowngrade -> 0, #storageOnlyCarrier -> 0,
+    #cryptosafeViolation -> 0, #invalidCode -> 0, #fixedOverflow -> 0, #invalidPackInput -> 0,
+    bs -> bs.len,
+  };
+  no_alias = !qf_aliasing_compatible(9, 11) && qf_float_encode(9, 1.5) != qf_float_encode(11, 1.5);
+  pol_rej = match qf_check_policy(9, false, false, false) { #silentPrecisionDowngrade -> true, _ -> false }
+    && match qf_check_policy(6, true, false, true) { #storageOnlyCarrier -> true, _ -> false }
+    && match qf_check_policy(9, true, true, false) { #cryptosafeViolation -> true, _ -> false };
+  ok_qf = dot_i1 == 4 && (u_i2[0] else #outOfBounds -> 0) == -2
+    && (u_i4[0] else #outOfBounds -> 0) == -7 && (u_i4[1] else #outOfBounds -> 0) == 6
+    && q_i8 == 6 && fx_ok == 16384 && fx_ovf && ufx_ok == 256
+    && fp4_v == 4.0 && fp4_exact == 3.0 && fp6_len == 3 && no_alias && pol_rej;
+
+  // 2. Microscaling MXFP4/MXFP8 + ULP audit.
+  b32 = loop j { initial out: [f64] = []; while j < 32; out' = out.push(if j mod 2 == 0 then 1.5 else -0.75); out };
+  mx8 = qm_mxfp8_quantize_pack(b32) else #invalidBlock -> QmMxBlock(kind: 0, e8m0_scale: 0, packed_bytes: []);
+  dq8 = qm_mxfp8_unpack_dequant(mx8) else #invalidBlock -> [];
+  ulp_ok = match qm_verify_ulp_bounds(b32, dq8, 3, 1.0, true) {
+    #invalidBlock -> false, #invalidScale -> false, #invalidUlpBudget -> false,
+    #nonFiniteSample -> false, #ulpBoundExceeded -> false, #silentPrecisionDowngrade -> false,
+    a -> a.passed && a.sample_count == 32 && a.max_f64_ulps == 0,
+  };
+  ulp_rej = match qm_verify_ulp_bounds(b32, dq8, 3, 1.0, false) { #silentPrecisionDowngrade -> true, _ -> false };
+  ok_qm = mx8.packed_bytes.len == 32 && dq8.len == 32 && ulp_ok && ulp_rej;
+
+  // 3. Ozaki II cert (Ampere sm_86 SKU=5 INT8 admitted, FP8 blocked) + tamper rejection + CRT dot.
+  oz_ok = match oz_verify_builtin(5, 1) {
+    #silentPrecisionDowngrade -> false, #cryptosafeViolation -> false, #targetBlocker -> false,
+    #invalidTableShape -> false, #nonCoprimeModuli -> false, #insufficientLimbs -> false,
+    #invalidGarnerInverse -> false, #invalidBilinearCert -> false,
+    vc -> vc.accum_bits == 31 && vc.modulus_count == 16 && vc.cert_digest > 0,
+  };
+  oz_blk = match oz_verify_builtin(5, 2) { #targetBlocker -> true, _ -> false }
+    && match oz_verify_builtin(2, 2) { #targetBlocker -> true, _ -> false };
+  m16 = oz_moduli_for(1);
+  g16 = oz_garner_invs(m16);
+  oz_tamp = match oz_verify_table_cert(5, 1, m16.slice(0, 4), oz_garner_invs(m16.slice(0, 4)), 65536, 53, 1, 1, 1, [1], [1], [1]) {
+    #insufficientLimbs -> true, _ -> false,
+  };
+  dot_oz = oze_certified_fp64_dot([1.5, -2.25, 4.0], [2.0, 4.0, 0.5], m16, g16, false, true, true)
+    else #silentPrecisionDowngrade -> 0.0 else #unverifiedOzakiCert -> 0.0 else #invalidTableShape -> 0.0;
+  dot_rej = match oze_certified_fp64_dot([1.0], [1.0], m16, g16, false, false, true) {
+    #unverifiedOzakiCert -> true, _ -> false,
+  };
+  ok_oz = oz_ok && oz_blk && oz_tamp && dot_oz == -4.0 && dot_rej;
+
+  // 4. Multi-block tile schedule, WMMA, occupancy, DLPack, and cert-gated CUDA/SPIR-V emission.
+  sc_ok = match ts_plan_gemm_schedule(1, 64, 64, 64, 1, 16, 16, 16, 4, true, -1) {
+    #invalidTileShape -> false, #smemLimitExceeded -> false, #regLimitExceeded -> false,
+    #bankConflict -> false, #invalidWmmaShape -> false,
+    sc -> sc.grid_x == 4 && sc.grid_y == 4 && sc.stages == 2 && sc.bank_conflicts_a == 1,
+  };
+  wm_ok = match ts_plan_wmma_16x16x16(1, 64, 64, 32, 1, true) {
+    #invalidWmmaShape -> false, #smemLimitExceeded -> false, w -> w.mma_m == 16 && w.k_steps == 2,
+  };
+  dl_ok = match dlp_build_managed(DlDevice(device_type: 2, device_id: 0), DlDataType(code: 2, bits: 32, lanes: 1), [64, 64], [], 0, 16384, 0) {
+    #invalidDevice -> false, #invalidDtype -> false, #unsupportedDeviceDtype -> false,
+    #invalidShape -> false, #invalidStride -> false, #bufferTooSmall -> false,
+    #mutableBroadcastAlias -> false, #invalidDlPackHeader -> false,
+    mt -> {
+      words = dlp_encode_managed_words(mt);
+      ok_w = match dlp_verify_encoded_words(words, 16384) {
+        #invalidDevice -> false, #invalidDtype -> false, #unsupportedDeviceDtype -> false,
+        #invalidShape -> false, #invalidStride -> false, #bufferTooSmall -> false,
+        #mutableBroadcastAlias -> false, #invalidDlPackHeader -> false, v -> v > 0,
+      };
+      bad_w = words.set(0, 999) else #outOfBounds -> [];
+      rej_w = match dlp_verify_encoded_words(bad_w, 16384) { #invalidDlPackHeader -> true, _ -> false };
+      mt.is_c_contiguous && mt.is_zero_copy && ok_w && rej_w
+    },
+  };
+  cu_rej = match cu_oz_emit_crt_gemm_f64(CuOzakiSpec(tile_m: 16, tile_n: 16, tile_k: 16, pad_a: 1, pad_b: 1, cert_verified: false, moduli: m16, garner_invs: g16)) {
+    #unverifiedOzakiCert -> true, _ -> false,
+  };
+  spv_rej = match spv_emit_ozaki_residue_gemm_glsl(SpvKernelSpec(local_x: 16, local_y: 16, tile_k: 16, pad_smem: 1, reduce_local_x: 128, ozaki_cert_verified: false, ozaki_modulus: 251)) {
+    #unverifiedOzakiCert -> true, _ -> false,
+  };
+  if ok_qf && ok_qm && ok_oz && sc_ok && wm_ok && dl_ok && cu_rej && spv_rej then 1 else 0
+}
+"#;
+
+#[test]
+fn r9_gpu_full_four_way_parity_and_elf_audit() -> TestRes {
+    let src = format!("{}\n{FOUR_WAY_PIPELINE_MAIN}", read_all_modules_concat()?);
+    verify_four_way_and_elf_audit("r9_gpu_full_pipeline", &src, "int:1", "1")
+}
+
+const EMIT_DRIVER_ZED: &str = r#"
+emit_live_cuda_bundle(enable_nan: int) -> Utf8String {
+  m16 = oz_moduli_for(1);
+  g16 = oz_garner_invs(m16);
+  verified = match oz_verify_builtin(5, 1) {
+    #silentPrecisionDowngrade -> false, #cryptosafeViolation -> false, #targetBlocker -> false,
+    #invalidTableShape -> false, #nonCoprimeModuli -> false, #insufficientLimbs -> false,
+    #invalidGarnerInverse -> false, #invalidBilinearCert -> false, _vc -> true,
+  };
+  core_spec = CuKernelSpec(
+    tile_m: 16, tile_n: 16, tile_k: 16, pad_a: 1, pad_b: 1,
+    block_reduce_threads: 128, enable_nan_origin: enable_nan != 0,
+  );
+  oz_spec = CuOzakiSpec(
+    tile_m: 16, tile_n: 16, tile_k: 16, pad_a: 1, pad_b: 1,
+    cert_verified: verified, moduli: m16, garner_invs: g16,
+  );
+  core = cu_emit_core_module(core_spec) else #invalidTileSpec -> "" else #smemLimitExceeded -> "";
+  oz = cu_oz_emit_crt_gemm_f64(oz_spec)
+    else #invalidTileSpec -> "" else #unverifiedOzakiCert -> "" else #invalidOzakiTable -> "";
+  core ++ oz
+}
+
+emit_live_spv_shader(kind: int) -> Utf8String {
+  spec = SpvKernelSpec(
+    local_x: 16, local_y: 16, tile_k: 16, pad_smem: 1,
+    reduce_local_x: 128, ozaki_cert_verified: true, ozaki_modulus: 251,
+  );
+  res = if kind == 0 { spv_emit_tiled_gemm_glsl(spec) } else if kind == 1 {
+    spv_emit_quant_i4_gemm_glsl(spec)
+  } else if kind == 2 { spv_emit_workgroup_reduce_glsl(spec) } else if kind == 3 {
+    spv_emit_ozaki_residue_gemm_glsl(spec)
+  } else { spv_emit_invalid_shader_mutation() };
+  match res {
+    #invalidWorkgroup -> "", #smemLimitExceeded -> "",
+    #unverifiedOzakiCert -> "", #invalidOzakiModulus -> "", s -> s,
+  }
+}
+
+check_live_mxfp8_block0_scale(_unused: int) -> int {
+  vals = loop j {
+    initial out: [f64] = [];
+    while j < 32;
+    v = if j mod 4 == 0 then 3.0 else if j mod 4 == 1 then -2.5 else if j mod 4 == 2 then 1.5 else -0.5;
+    out' = out.push(v);
+    out
+  };
+  blk = qm_mxfp8_quantize_pack(vals) else #invalidBlock -> QmMxBlock(kind: 1, e8m0_scale: 127, packed_bytes: []);
+  deq = qm_mxfp8_unpack_dequant(blk) else #invalidBlock -> [];
+  if blk.packed_bytes.len == 32 && deq.len == 32 then blk.e8m0_scale else -1
+}
+"#;
+
+const CUDA_HOST_HARNESS: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <vector>
+#include <cmath>
+#define CK(c) do { cudaError_t e = (c); if (e != cudaSuccess) { fprintf(stderr, "CUDA %s:%d\n", cudaGetErrorString(e), __LINE__); return 2; } } while(0)
+
+static float host_fp8(uint8_t b) {
+  int e = (b >> 3) & 0xF, m = b & 0x7;
+  if (e == 0 && m == 0) return 0.0f;
+  float mag = (e == 0) ? ldexpf((float)m, -9) : ldexpf((float)(8 + m), e - 10);
+  return (b & 0x80u) ? -mag : mag;
+}
+
+int main() {
+  cudaDeviceProp prop{}; CK(cudaGetDeviceProperties(&prop, 0));
+  ZedNanOrigin* d_nan = nullptr; CK(cudaMalloc(&d_nan, sizeof(ZedNanOrigin)));
+
+  // (a) Multi-block 64x64x64 tiled FP32 GEMM across 4x4 = 16 blocks.
+  const int M = 64, N = 64, K = 64;
+  std::vector<float> hA(M * K), hB(K * N), hC(M * N, 0.0f);
+  for (int i = 0; i < M * K; ++i) hA[i] = ((i * 7 + 3) % 15 - 7) * 0.25f;
+  for (int i = 0; i < K * N; ++i) hB[i] = ((i * 11 + 5) % 13 - 6) * 0.5f;
+  float *dA, *dB, *dC;
+  CK(cudaMalloc(&dA, M * K * 4)); CK(cudaMalloc(&dB, K * N * 4)); CK(cudaMalloc(&dC, M * N * 4));
+  CK(cudaMemcpy(dA, hA.data(), M * K * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dB, hB.data(), K * N * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemset(d_nan, 0, sizeof(ZedNanOrigin)));
+  zed_tiled_gemm_f32<<<dim3(4, 4), dim3(16, 16)>>>(dA, dB, dC, M, N, K, d_nan);
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemcpy(hC.data(), dC, M * N * 4, cudaMemcpyDeviceToHost));
+  ZedNanOrigin h_nan{}; CK(cudaMemcpy(&h_nan, d_nan, sizeof(ZedNanOrigin), cudaMemcpyDeviceToHost));
+  for (int r = 0; r < M; ++r) for (int c = 0; c < N; ++c) {
+    float ref = 0.0f; for (int k = 0; k < K; ++k) ref = fmaf(hA[r * K + k], hB[k * N + c], ref);
+    if (hC[r * N + c] != ref) return 3;
+  }
+  if (h_nan.recorded != 0u) return 3;
+
+  // (b1) Quantized i4 packed-byte dequant-GEMM (64x64x64, 16 blocks).
+  int pcols = (N + 1) / 2;
+  std::vector<uint8_t> hBi4(K * pcols); std::vector<float> hSc(N);
+  for (int c = 0; c < N; ++c) hSc[c] = 0.125f * (float)((c % 4) + 1);
+  for (int k = 0; k < K; ++k) for (int pc = 0; pc < pcols; ++pc) {
+    int lo = ((k * 3 + pc * 5) % 15) - 7, hi = ((k * 7 + pc * 2 + 1) % 15) - 7;
+    hBi4[k * pcols + pc] = (uint8_t)((lo & 0xF) | ((hi & 0xF) << 4));
+  }
+  uint8_t* dBi4; float* dSc; CK(cudaMalloc(&dBi4, hBi4.size())); CK(cudaMalloc(&dSc, N * 4));
+  CK(cudaMemcpy(dBi4, hBi4.data(), hBi4.size(), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dSc, hSc.data(), N * 4, cudaMemcpyHostToDevice));
+  zed_quant_i4_gemm_f32<<<dim3(4, 4), dim3(16, 16)>>>(dA, dBi4, dSc, dC, M, N, K, d_nan);
+  CK(cudaDeviceSynchronize()); CK(cudaMemcpy(hC.data(), dC, M * N * 4, cudaMemcpyDeviceToHost));
+  for (int r = 0; r < M; ++r) for (int c = 0; c < N; ++c) {
+    float ref = 0.0f;
+    for (int k = 0; k < K; ++k) {
+      uint8_t pb = hBi4[k * pcols + (c >> 1)];
+      int nib = (c & 1) ? ((pb >> 4) & 0xF) : (pb & 0xF);
+      ref = fmaf(hA[r * K + k], (float)((nib >= 8) ? (nib - 16) : nib) * hSc[c], ref);
+    }
+    if (hC[r * N + c] != ref) return 4;
+  }
+
+  // (b2) Quantized FP8 E4M3FN GEMM + OCP MXFP8 block-32 E8M0 dequant.
+  const uint8_t lut[8] = {0x38, 0x3C, 0x40, 0x44, 0xB8, 0xBC, 0xC0, 0x30};
+  std::vector<uint8_t> hA8(M * K), hB8(K * N);
+  for (int i = 0; i < M * K; ++i) hA8[i] = lut[(i * 5 + 1) & 7];
+  for (int i = 0; i < K * N; ++i) hB8[i] = lut[(i * 3 + 2) & 7];
+  uint8_t *dA8, *dB8; CK(cudaMalloc(&dA8, hA8.size())); CK(cudaMalloc(&dB8, hB8.size()));
+  CK(cudaMemcpy(dA8, hA8.data(), hA8.size(), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dB8, hB8.data(), hB8.size(), cudaMemcpyHostToDevice));
+  zed_quant_fp8_gemm_f32<<<dim3(4, 4), dim3(16, 16)>>>(dA8, dB8, dC, M, N, K, d_nan);
+  CK(cudaDeviceSynchronize()); CK(cudaMemcpy(hC.data(), dC, M * N * 4, cudaMemcpyDeviceToHost));
+  for (int r = 0; r < M; ++r) for (int c = 0; c < N; ++c) {
+    float ref = 0.0f;
+    for (int k = 0; k < K; ++k) ref = fmaf(host_fp8(hA8[r * K + k]), host_fp8(hB8[k * N + c]), ref);
+    if (hC[r * N + c] != ref) return 5;
+  }
+  const int nblk = 8;
+  std::vector<uint8_t> hMxP(nblk * 32), hMxS(nblk); std::vector<float> hMxO(nblk * 32);
+  for (int b = 0; b < nblk; ++b) { hMxS[b] = (uint8_t)(124 + b); for (int j = 0; j < 32; ++j) hMxP[b * 32 + j] = lut[(b * 7 + j) & 7]; }
+  uint8_t *dMxP, *dMxS; float* dMxO;
+  CK(cudaMalloc(&dMxP, hMxP.size())); CK(cudaMalloc(&dMxS, nblk)); CK(cudaMalloc(&dMxO, hMxO.size() * 4));
+  CK(cudaMemcpy(dMxP, hMxP.data(), hMxP.size(), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dMxS, hMxS.data(), nblk, cudaMemcpyHostToDevice));
+  zed_mxfp8_dequant_f32<<<dim3(4), dim3(64)>>>(dMxP, dMxS, dMxO, nblk);
+  CK(cudaDeviceSynchronize()); CK(cudaMemcpy(hMxO.data(), dMxO, hMxO.size() * 4, cudaMemcpyDeviceToHost));
+  for (int i = 0; i < nblk * 32; ++i)
+    if (hMxO[i] != host_fp8(hMxP[i]) * ldexpf(1.0f, (int)hMxS[i >> 5] - 127)) return 6;
+
+  // (c) Ozaki II BilinearCert-verified INT8 CRT fp64 matmul (32x32x32 across 2x2 blocks).
+  const int OM = 32, ON = 32, OK = 32, FB = 20;
+  std::vector<int64_t> hOA(OM * OK), hOB(OK * ON); std::vector<double> hOC(OM * ON);
+  for (int i = 0; i < OM * OK; ++i) hOA[i] = (int64_t)((i * 197 + 13) % 4001 - 2000) * 1024LL + (i % 97);
+  for (int i = 0; i < OK * ON; ++i) hOB[i] = (int64_t)((i * 131 + 29) % 3001 - 1500) * 1024LL - (i % 89);
+  int64_t *dOA, *dOB; double* dOC;
+  CK(cudaMalloc(&dOA, hOA.size() * 8)); CK(cudaMalloc(&dOB, hOB.size() * 8)); CK(cudaMalloc(&dOC, hOC.size() * 8));
+  CK(cudaMemcpy(dOA, hOA.data(), hOA.size() * 8, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dOB, hOB.data(), hOB.size() * 8, cudaMemcpyHostToDevice));
+  zed_ozaki2_crt_gemm_f64<<<dim3(2, 2), dim3(16, 16)>>>(dOA, dOB, dOC, OM, ON, OK, FB, d_nan);
+  CK(cudaDeviceSynchronize()); CK(cudaMemcpy(hOC.data(), dOC, hOC.size() * 8, cudaMemcpyDeviceToHost));
+  for (int r = 0; r < OM; ++r) for (int c = 0; c < ON; ++c) {
+    __int128 acc = 0; for (int k = 0; k < OK; ++k) acc += (__int128)hOA[r * OK + k] * (__int128)hOB[k * ON + c];
+    if (hOC[r * ON + c] != ldexp((double)acc, -2 * FB)) return 7;
+  }
+
+  // (d) Multi-block 32-lane __shfl_down_sync warp reduction (2048 elems across 16 blocks).
+  const int RN = 2048, RBLK = 16;
+  std::vector<float> hRIn(RN), hROut(RBLK); float cpu_sum = 0.0f, gpu_sum = 0.0f;
+  for (int i = 0; i < RN; ++i) { hRIn[i] = (float)((i % 9) - 4) * 0.5f; cpu_sum += hRIn[i]; }
+  float *dRIn, *dROut; CK(cudaMalloc(&dRIn, RN * 4)); CK(cudaMalloc(&dROut, RBLK * 4));
+  CK(cudaMemcpy(dRIn, hRIn.data(), RN * 4, cudaMemcpyHostToDevice));
+  zed_warp_reduce_sum_f32<<<RBLK, 128>>>(dRIn, dROut, RN, d_nan);
+  CK(cudaDeviceSynchronize()); CK(cudaMemcpy(hROut.data(), dROut, RBLK * 4, cudaMemcpyDeviceToHost));
+  for (int b = 0; b < RBLK; ++b) gpu_sum += hROut[b];
+  if (gpu_sum != cpu_sum) return 8;
+
+  // (e) Dynamic NaN-origin capture on live RTX 3050 (inject NaN at row 17, col 3).
+  hA[17 * K + 3] = NAN;
+  CK(cudaMemcpy(dA, hA.data(), M * K * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemset(d_nan, 0, sizeof(ZedNanOrigin)));
+  zed_tiled_gemm_f32<<<dim3(4, 4), dim3(16, 16)>>>(dA, dB, dC, M, N, K, d_nan);
+  CK(cudaDeviceSynchronize()); CK(cudaMemcpy(&h_nan, d_nan, sizeof(ZedNanOrigin), cudaMemcpyDeviceToHost));
+  if (h_nan.recorded != 1u || h_nan.stage_id != 1 || (h_nan.elem_idx / N) != 17) return 9;
+
+  printf("CUDA_LIVE_OK gpu=%s sm=%d%d gemm_err=0 i4_err=0 fp8_err=0 mxfp8=ok ozaki2_err=0 warp_sum=%.1f nan_row=%d\n",
+         prop.name, prop.major, prop.minor, gpu_sum, h_nan.elem_idx / N);
+  return 0;
+}
+"#;
+
+#[test]
+fn r9_gpu_full_live_cuda_rtx3050_execution() -> TestRes {
+    let nvcc = Path::new("/opt/cuda-13.5/bin/nvcc");
+    assert!(nvcc.exists(), "expected nvcc at {}", nvcc.display());
+    let src = format!("{}\n{EMIT_DRIVER_ZED}", read_all_modules_concat()?);
+    let (unit, jit) = compile_jit("gpu_full_cuda_emit_driver.zed", &src)?;
+
+    let emitted_cu = call_jit_raw_string(&unit, &jit, "emit_live_cuda_bundle", &[1])?;
+    for sym in [
+        "zed_tiled_gemm_f32",
+        "zed_quant_i4_gemm_f32",
+        "zed_quant_fp8_gemm_f32",
+        "zed_mxfp8_dequant_f32",
+        "zed_ozaki2_crt_gemm_f64",
+        "zed_warp_reduce_sum_f32",
+        "atomicCAS(&rec->recorded",
+    ] {
+        assert!(emitted_cu.contains(sym), "missing `{sym}` in emitted CUDA");
+    }
+    let no_nan = call_jit_raw_string(&unit, &jit, "emit_live_cuda_bundle", &[0])?;
+    assert!(!no_nan.contains("atomicCAS"));
+
+    let mx_scale =
+        call_jit_surface(&unit, &jit, "check_live_mxfp8_block0_scale", &[0])?.parse::<i64>()?;
+    assert!((118..=132).contains(&mx_scale));
+
+    let tmp = TempDirGuard::new("cuda_live")?;
+    let cu_path = tmp.path().join("zed_gpu_full_live.cu");
+    let exe_path = tmp.path().join("zed_gpu_full_live");
+    fs::write(&cu_path, format!("{emitted_cu}\n{CUDA_HOST_HARNESS}"))?;
+
+    let comp = Command::new(nvcc)
+        .args(["-arch=sm_86", "-O2", "-o"])
+        .arg(&exe_path)
+        .arg(&cu_path)
+        .output()?;
+    assert!(
+        comp.status.success(),
+        "nvcc failed:\n{}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+
+    let run = Command::new(&exe_path).output()?;
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success(),
+        "CUDA run failed:\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        stdout.contains("CUDA_LIVE_OK")
+            && stdout.contains("sm=86")
+            && stdout.contains("nan_row=17")
+    );
+    eprintln!("[r9_gpu_full] {stdout}");
+    Ok(())
+}
+
+const VULKAN_COMPUTE_RUNNER_C: &str = r#"
+#include <vulkan/vulkan.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#define VKCK(x) do { VkResult r = (x); if (r != VK_SUCCESS) { fprintf(stderr, "VK %d:%d\n", (int)r, __LINE__); return 2; } } while(0)
+
+static uint32_t find_mem(VkPhysicalDevice pd, uint32_t bits, VkMemoryPropertyFlags props) {
+  VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+  for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
+    if ((bits & (1u << i)) && ((mp.memoryTypes[i].propertyFlags & props) == props)) return i;
+  return UINT32_MAX;
+}
+
+static int run_spv(VkDevice dev, VkPhysicalDevice pd, VkQueue q, uint32_t qf,
+                   const char* path, const void* a, const void* b, void* out, uint32_t dim) {
+  FILE* f = fopen(path, "rb"); if (!f) return 10;
+  fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+  uint32_t* code = (uint32_t*)malloc((size_t)sz);
+  if (fread(code, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(code); return 11; }
+  fclose(f);
+  VkShaderModule sm;
+  VkShaderModuleCreateInfo smci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, (size_t)sz, code};
+  VKCK(vkCreateShaderModule(dev, &smci, NULL, &sm)); free(code);
+  VkDeviceSize bytes = (VkDeviceSize)dim * dim * 4;
+  VkBuffer bufs[3]; VkDeviceMemory mems[3];
+  for (int i = 0; i < 3; ++i) {
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, bytes,
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL};
+    VKCK(vkCreateBuffer(dev, &bci, NULL, &bufs[i]));
+    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(dev, bufs[i], &mr);
+    uint32_t mt = find_mem(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, mt};
+    VKCK(vkAllocateMemory(dev, &mai, NULL, &mems[i]));
+    VKCK(vkBindBufferMemory(dev, bufs[i], mems[i], 0));
+  }
+  void* ptr = NULL;
+  VKCK(vkMapMemory(dev, mems[0], 0, bytes, 0, &ptr)); memcpy(ptr, a, (size_t)bytes); vkUnmapMemory(dev, mems[0]);
+  VKCK(vkMapMemory(dev, mems[1], 0, bytes, 0, &ptr)); memcpy(ptr, b, (size_t)bytes); vkUnmapMemory(dev, mems[1]);
+  VkDescriptorSetLayoutBinding bnd[3] = {
+    {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+    {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+    {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+  };
+  VkDescriptorSetLayoutCreateInfo dslci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 3, bnd};
+  VkDescriptorSetLayout dsl; VKCK(vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl));
+  VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
+  VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &dsl, 1, &pcr};
+  VkPipelineLayout pl; VKCK(vkCreatePipelineLayout(dev, &plci, NULL, &pl));
+  VkPipelineShaderStageCreateInfo stg = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
+    VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", NULL};
+  VkComputePipelineCreateInfo cpci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0, stg, pl, VK_NULL_HANDLE, 0};
+  VkPipeline pipe; VKCK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe));
+  VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3};
+  VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 1, &ps};
+  VkDescriptorPool dp; VKCK(vkCreateDescriptorPool(dev, &dpci, NULL, &dp));
+  VkDescriptorSetAllocateInfo dsai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, dp, 1, &dsl};
+  VkDescriptorSet ds; VKCK(vkAllocateDescriptorSets(dev, &dsai, &ds));
+  VkDescriptorBufferInfo dbis[3] = {{bufs[0], 0, bytes}, {bufs[1], 0, bytes}, {bufs[2], 0, bytes}};
+  VkWriteDescriptorSet ws[3];
+  for (int i = 0; i < 3; ++i)
+    ws[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds, (uint32_t)i, 0, 1,
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &dbis[i], NULL};
+  vkUpdateDescriptorSets(dev, 3, ws, 0, NULL);
+  VkCommandPoolCreateInfo cmdpci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, 0, qf};
+  VkCommandPool cp; VKCK(vkCreateCommandPool(dev, &cmdpci, NULL, &cp));
+  VkCommandBufferAllocateInfo cbai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+  VkCommandBuffer cb; VKCK(vkAllocateCommandBuffers(dev, &cbai, &cb));
+  VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL};
+  VKCK(vkBeginCommandBuffer(cb, &cbbi));
+  vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+  vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+  uint32_t dims[3] = {dim, dim, dim};
+  vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, dims);
+  vkCmdDispatch(cb, dim / 16, dim / 16, 1);
+  VKCK(vkEndCommandBuffer(cb));
+  VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb, 0, NULL};
+  VKCK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE)); VKCK(vkQueueWaitIdle(q));
+  VKCK(vkMapMemory(dev, mems[2], 0, bytes, 0, &ptr)); memcpy(out, ptr, (size_t)bytes); vkUnmapMemory(dev, mems[2]);
+  vkDestroyCommandPool(dev, cp, NULL); vkDestroyDescriptorPool(dev, dp, NULL);
+  vkDestroyPipeline(dev, pipe, NULL); vkDestroyPipelineLayout(dev, pl, NULL);
+  vkDestroyDescriptorSetLayout(dev, dsl, NULL); vkDestroyShaderModule(dev, sm, NULL);
+  for (int i = 0; i < 3; ++i) { vkDestroyBuffer(dev, bufs[i], NULL); vkFreeMemory(dev, mems[i], NULL); }
+  return 0;
+}
+
+int main(int argc, char** argv) {
+  if (argc < 3) return 1;
+  VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "zed_vk", 1, "zed", 1, VK_API_VERSION_1_1};
+  VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 0, NULL};
+  VkInstance inst; VKCK(vkCreateInstance(&ici, NULL, &inst));
+  uint32_t pcnt = 0; VKCK(vkEnumeratePhysicalDevices(inst, &pcnt, NULL));
+  if (pcnt == 0) return 12;
+  VkPhysicalDevice* pds = (VkPhysicalDevice*)malloc(pcnt * sizeof(VkPhysicalDevice));
+  VKCK(vkEnumeratePhysicalDevices(inst, &pcnt, pds));
+  VkPhysicalDevice chosen = pds[0]; VkPhysicalDeviceProperties props;
+  for (uint32_t i = 0; i < pcnt; ++i) {
+    vkGetPhysicalDeviceProperties(pds[i], &props);
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { chosen = pds[i]; break; }
+  }
+  vkGetPhysicalDeviceProperties(chosen, &props); free(pds);
+  uint32_t qcnt = 0; vkGetPhysicalDeviceQueueFamilyProperties(chosen, &qcnt, NULL);
+  VkQueueFamilyProperties* qps = (VkQueueFamilyProperties*)malloc(qcnt * sizeof(VkQueueFamilyProperties));
+  vkGetPhysicalDeviceQueueFamilyProperties(chosen, &qcnt, qps);
+  uint32_t qf = UINT32_MAX;
+  for (uint32_t i = 0; i < qcnt; ++i) if (qps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qf = i; break; }
+  free(qps);
+  float prio = 1.0f;
+  VkDeviceQueueCreateInfo dqci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qf, 1, &prio};
+  VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &dqci, 0, NULL, 0, NULL, NULL};
+  VkDevice dev; VKCK(vkCreateDevice(chosen, &dci, NULL, &dev));
+  VkQueue q; vkGetDeviceQueue(dev, qf, 0, &q);
+
+  const uint32_t D = 64;
+  float hA[4096], hB[4096], hC[4096];
+  for (uint32_t i = 0; i < 4096; ++i) {
+    hA[i] = (float)(((int)(i * 7 + 1) % 11) - 5) * 0.25f;
+    hB[i] = (float)(((int)(i * 5 + 3) % 9) - 4) * 0.5f;
+  }
+  if (run_spv(dev, chosen, q, qf, argv[1], hA, hB, hC, D) != 0) return 13;
+  for (uint32_t r = 0; r < D; ++r) for (uint32_t c = 0; c < D; ++c) {
+    float ref = 0.0f; for (uint32_t k = 0; k < D; ++k) ref = fmaf(hA[r * D + k], hB[k * D + c], ref);
+    if (hC[r * D + c] != ref) return 14;
+  }
+  int32_t iA[4096], iB[4096], iC[4096];
+  for (uint32_t i = 0; i < 4096; ++i) { iA[i] = ((int)(i * 13 + 7) % 251) - 125; iB[i] = ((int)(i * 17 + 5) % 251) - 125; }
+  if (run_spv(dev, chosen, q, qf, argv[2], iA, iB, iC, D) != 0) return 15;
+  for (uint32_t r = 0; r < D; ++r) for (uint32_t c = 0; c < D; ++c) {
+    int acc = 0; for (uint32_t k = 0; k < D; ++k) acc += iA[r * D + k] * iB[k * D + c];
+    if (iC[r * D + c] != ((acc % 251) + 251) % 251) return 16;
+  }
+  printf("VULKAN_LIVE_OK device=%s gemm64_err=0 ozaki251_err=0\n", props.deviceName);
+  vkDestroyDevice(dev, NULL); vkDestroyInstance(inst, NULL);
+  return 0;
+}
+"#;
+
+#[test]
+fn r9_gpu_full_vulkan_spirv_compile_validate_and_live_run() -> TestRes {
+    let src = format!("{}\n{EMIT_DRIVER_ZED}", read_all_modules_concat()?);
+    let (unit, jit) = compile_jit("gpu_full_spirv_emit_driver.zed", &src)?;
+    let tmp = TempDirGuard::new("vulkan_spirv")?;
+
+    let names = [
+        (0_i64, "tiled_gemm.comp"),
+        (1_i64, "quant_i4_gemm.comp"),
+        (2_i64, "workgroup_reduce.comp"),
+        (3_i64, "ozaki_res_gemm.comp"),
+    ];
+    let mut spv_paths = Vec::new();
+    for (kind, fname) in names {
+        let glsl = call_jit_raw_string(&unit, &jit, "emit_live_spv_shader", &[kind])?;
+        assert!(glsl.contains("#version 450") && glsl.contains("barrier()"));
+        let comp_path = tmp.path().join(fname);
+        let spv_path = tmp.path().join(format!("{fname}.spv"));
+        fs::write(&comp_path, &glsl)?;
+        let g = Command::new("glslc")
+            .args(["-fshader-stage=compute", "-o"])
+            .arg(&spv_path)
+            .arg(&comp_path)
+            .output()?;
+        assert!(
+            g.status.success(),
+            "glslc failed on {fname}: {}",
+            String::from_utf8_lossy(&g.stderr)
+        );
+        let bytes = fs::read(&spv_path)?;
+        assert!(bytes.len() >= 20 && bytes[0..4] == [0x03, 0x02, 0x23, 0x07]);
+        let v = Command::new("spirv-val").arg(&spv_path).output()?;
+        assert!(
+            v.status.success(),
+            "spirv-val failed on {fname}: {}",
+            String::from_utf8_lossy(&v.stderr)
+        );
+        spv_paths.push(spv_path);
+    }
+
+    // Fail-closed negative controls: invalid GLSL mutation + corrupted SPIR-V binary.
+    let bad_glsl = call_jit_raw_string(&unit, &jit, "emit_live_spv_shader", &[99])?;
+    let bad_path = tmp.path().join("invalid_mut.comp");
+    let bad_spv = tmp.path().join("invalid_mut.spv");
+    fs::write(&bad_path, &bad_glsl)?;
+    assert!(
+        !Command::new("glslc")
+            .args(["-fshader-stage=compute", "-o"])
+            .arg(&bad_spv)
+            .arg(&bad_path)
+            .output()?
+            .status
+            .success()
+    );
+
+    let mut corrupt = fs::read(&spv_paths[0])?;
+    corrupt[20] ^= 0xFF;
+    corrupt[21] ^= 0xFF;
+    let corrupt_path = tmp.path().join("corrupt.spv");
+    fs::write(&corrupt_path, &corrupt)?;
+    assert!(
+        !Command::new("spirv-val")
+            .arg(&corrupt_path)
+            .output()?
+            .status
+            .success()
+    );
+
+    if Path::new("/usr/include/vulkan/vulkan.h").exists() {
+        let vk_c = tmp.path().join("vk_runner.c");
+        let vk_exe = tmp.path().join("vk_runner");
+        fs::write(&vk_c, VULKAN_COMPUTE_RUNNER_C)?;
+        let cc = Command::new("cc")
+            .args(["-O2", "-o"])
+            .arg(&vk_exe)
+            .arg(&vk_c)
+            .args(["-lvulkan", "-lm"])
+            .output()?;
+        assert!(
+            cc.status.success(),
+            "cc failed: {}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let run = Command::new(&vk_exe)
+            .arg(&spv_paths[0])
+            .arg(&spv_paths[3])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success(),
+            "Vulkan compute failed:\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(stdout.contains("VULKAN_LIVE_OK"));
+        eprintln!("[r9_gpu_full] {stdout}");
+    }
+    Ok(())
+}

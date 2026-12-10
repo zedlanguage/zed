@@ -1,0 +1,429 @@
+//! Complete opt-in quantization, fixed-point, and low-precision floating-point carrier engine
+//! (`zed/backend/gpu_full/quant_formats.zed`, `PortCaps = []`, `design/04-05 §§5–6`).
+//!
+//! Covers `i1` (XNOR-popcnt), `i2`, `i4`, `i8`, `Fixed(m, n)`, `UFixed(m, n)`, `fp4` (E2M1), `fp6`
+//! (E2M3/E3M2), `fp8` (E4M3FN, E5M2, CDNA3 `#fp8_e4m3fnuz` & `#fp8_e5m2fnuz`), `fp16`, `bf16`, and `e8m0`
+//! scale exponents with exact deterministic pack/unpack and quantize/dequantize.
+
+/// Bounded carrier discriminant `0..=15` covering integer, fixed-point, minifloat, and scale types.
+type QfCarrierId = int[0..=15];
+
+/// Static metadata record describing one quantization carrier's layout and safety properties.
+struct QfCarrierInfo {
+  carrier_id: QfCarrierId,
+  bits: int[1..=64],
+  exp_bits: int[0..=8],
+  mant_bits: int[0..=10],
+  exp_bias: int[0..=127],
+  nan_mode: int[0..=3],
+  storage_only: bool,
+  is_cdna3_fnuz: bool,
+  cryptosafe_ok: bool,
+}
+
+/// Fail-closed policy and codec errors returned by `quant_formats` routines.
+type QfError = #unknownFormat
+  | #silentPrecisionDowngrade
+  | #storageOnlyCarrier
+  | #cryptosafeViolation
+  | #invalidCode
+  | #fixedOverflow
+  | #invalidPackInput;
+
+/// Returns total number of supported quantization carriers (`16`).
+qf_carrier_count() -> int = 16;
+
+/// Constructs one [QfCarrierInfo] row with computed `storage_only`, `is_cdna3_fnuz`, and `cryptosafe_ok`.
+local qf_mk_info(
+  id: QfCarrierId,
+  bits: int[1..=64],
+  exp_bits: int[0..=8],
+  mant_bits: int[0..=10],
+  exp_bias: int[0..=127],
+  nan_mode: int[0..=3],
+) -> QfCarrierInfo = QfCarrierInfo(
+  carrier_id: id,
+  bits:,
+  exp_bits:,
+  mant_bits:,
+  exp_bias:,
+  nan_mode:,
+  storage_only: id is int[0..=2, 6..=8, 15],
+  is_cdna3_fnuz: id == 11 || id == 12,
+  cryptosafe_ok: id == 4 || id == 5,
+);
+
+/// Single-source-of-truth metadata table for all 16 quantization carriers (`0..=15`).
+qf_carrier_info(id: QfCarrierId) -> QfCarrierInfo = match id {
+  0 -> qf_mk_info(0, 1, 0, 0, 0, 0),
+  1 -> qf_mk_info(1, 2, 0, 0, 0, 0),
+  2 -> qf_mk_info(2, 4, 0, 0, 0, 0),
+  3 -> qf_mk_info(3, 8, 0, 0, 0, 0),
+  4 -> qf_mk_info(4, 64, 0, 0, 0, 0),
+  5 -> qf_mk_info(5, 64, 0, 0, 0, 0),
+  6 -> qf_mk_info(6, 4, 2, 1, 1, 0),
+  7 -> qf_mk_info(7, 6, 2, 3, 1, 0),
+  8 -> qf_mk_info(8, 6, 3, 2, 3, 0),
+  9 -> qf_mk_info(9, 8, 4, 3, 7, 1),
+  10 -> qf_mk_info(10, 8, 5, 2, 15, 2),
+  11 -> qf_mk_info(11, 8, 4, 3, 8, 3),
+  12 -> qf_mk_info(12, 8, 5, 2, 16, 3),
+  13 -> qf_mk_info(13, 16, 5, 10, 15, 2),
+  14 -> qf_mk_info(14, 16, 8, 7, 127, 2),
+  15 -> qf_mk_info(15, 8, 8, 0, 127, 1),
+};
+
+/// Strict non-aliasing predicate: CDNA3 `#fp8_e4m3fnuz` never aliases `#fp8_e4m3fn`.
+qf_aliasing_compatible(a: QfCarrierId, b: QfCarrierId) -> bool = a == b;
+
+/// Fail-closed quantization policy gate enforcing explicit opt-in, `storageOnly`, and `@cryptosafe`.
+qf_check_policy(raw_id: int, explicit_opt_in: bool, is_cryptosafe: bool, direct_scalar_arith: bool) -> int
+  | QfError {
+  if raw_id < 0 || raw_id > 15 { #unknownFormat } else if !explicit_opt_in {
+    #silentPrecisionDowngrade
+  } else {
+    info = qf_carrier_info(raw_id);
+    if is_cryptosafe && !info.cryptosafe_ok { #cryptosafeViolation } else if direct_scalar_arith
+      && info.storage_only { #storageOnlyCarrier } else { 1 }
+  }
+}
+
+/// Zero-allocation `O(1)` format descriptor and policy lookup for PMU scaling (`ExpectZero`).
+qf_desc_lookup_o1(n: int) -> int {
+  id = (if n < 0 then -n else n) mod 16;
+  bits = match id { 0 -> 1, 1 -> 2, (2 | 6) -> 4, (7 | 8) -> 6, (13 | 14) -> 16, (4 | 5) -> 64, _ -> 8 };
+  bias = match id {
+    (0..=5) -> 0,
+    (6 | 7) -> 1,
+    8 -> 3,
+    9 -> 7,
+    11 -> 8,
+    (10 | 13) -> 15,
+    12 -> 16,
+    (14 | 15) -> 127,
+  };
+  bits + bias + (if id == 11 || id == 12 then 100 else 0) + 1
+}
+
+/// Safe element lookup on `[int]` with explicit `#outOfBounds` default.
+local qf_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Computes exact `2^exp` in `f64` iteratively via 16-step and 1-step power doubling/halving.
+local qf_pow2_f64(exp: int) -> f64 = loop {
+  initial k = exp;
+  initial v = 1.0;
+  while k != 0;
+  dk = if k >= 16 then -16 else if k <= -16 then 16 else if k > 0 then -1 else 1;
+  fac = if k >= 16 then 65536.0 else if k <= -16 then 0.0000152587890625 else if k > 0 then 2.0 else 0.5;
+  k' = k + dk;
+  v' = v * fac;
+  v
+};
+
+/// Converts signed exact integer [n] into `f64` via iterative binary expansion.
+local qf_int_to_f64(n: int) -> f64 {
+  neg = n < 0;
+  v = loop {
+    initial cur = if neg then -n else n;
+    initial p = 1.0;
+    initial acc = 0.0;
+    while cur > 0;
+    acc' = if cur mod 2 != 0 then acc + p else acc;
+    p' = p * 2.0;
+    cur' = cur div 2;
+    acc
+  };
+  if neg then -v else v
+}
+
+/// Returns `true` strictly for IEEE negative zero (`-0.0`).
+local qf_is_neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0;
+
+/// Rounds non-negative [u] in `[0, max_q]` to nearest integer with ties-to-even in `O(log max_q)`.
+local qf_round_ties_even(u: f64, max_q: int) -> int {
+  fl = loop {
+    initial lo = 0;
+    initial hi = max_q;
+    while lo < hi;
+    mid = (lo + hi + 1) div 2;
+    if qf_int_to_f64(mid) <= u {
+      lo' = mid;
+    } else {
+      hi' = mid - 1;
+    };
+    lo
+  };
+  frac = u - qf_int_to_f64(fl);
+  if frac > 0.5 || frac == 0.5 && fl mod 2 == 1 then fl + 1 else fl
+}
+
+/// Packs binary `i1` values (`<= 0` -> `-1`, `> 0` -> `+1`) into a packed bit-word (`1..=62` lanes).
+qf_pack_i1(vals: [int]) -> int | QfError {
+  if vals.len < 1 || vals.len > 62 { #invalidPackInput } else {
+    loop i {
+      initial word = 0;
+      while i < vals.len;
+      b = if qf_get_i(vals, i, 0) > 0 then 1 else 0;
+      word' = bitOr(word, shl(b, i));
+      word
+    }
+  }
+}
+
+/// Unpacks [width] (`1..=62`) binary `i1` weights (`-1` or `+1`) from packed bit-word [word].
+qf_unpack_i1(word: int, width: int) -> [int] | QfError {
+  if width < 1 || width > 62 { #invalidPackInput } else {
+    loop i {
+      initial out: [int] = [];
+      while i < width;
+      out' = out.push(if bitAnd(shr(word, i), 1) == 1 then 1 else -1);
+      out
+    }
+  }
+}
+
+/// Exact binary `i1` XNOR-popcnt dot product: `2 * popcount(XNOR(a_word, b_word)) - width`.
+qf_i1_xnor_popcnt_dot(a_word: int, b_word: int, width: int) -> int | QfError {
+  if width < 1 || width > 62 { #invalidPackInput } else {
+    mask = shl(1, width) - 1;
+    xnor_bits = bitAnd(bitXor(bitXor(a_word, b_word), mask), mask);
+    ones = loop i {
+      initial acc = 0;
+      while i < width;
+      acc' = acc + bitAnd(shr(xnor_bits, i), 1);
+      acc
+    };
+    2 * ones - width
+  }
+}
+
+/// Packs 4 signed `i2` values (`[-2, 1]`, biased `+2` into `0..=3`) into one byte (`0..=255`).
+qf_pack_i2_byte(v0: int, v1: int, v2: int, v3: int) -> int | QfError {
+  if v0 < -2 || v0 > 1 || v1 < -2 || v1 > 1 || v2 < -2 || v2 > 1 || v3 < -2 || v3 > 1 { #invalidCode } else {
+    v0 + 2 + shl(v1 + 2, 2) + shl(v2 + 2, 4) + shl(v3 + 2, 6)
+  }
+}
+
+/// Unpacks one byte (`0..=255`) into 4 signed `i2` values in `[-2, 1]`.
+qf_unpack_i2_byte(byte: int[0..=255]) -> [int] = [
+  bitAnd(byte, 3) - 2,
+  bitAnd(shr(byte, 2), 3) - 2,
+  bitAnd(shr(byte, 4), 3) - 2,
+  bitAnd(shr(byte, 6), 3) - 2,
+];
+
+/// Packs 2 signed `i4` values (`[-8, 7]`) into one byte (low nibble = [lo], high nibble = [hi]).
+qf_pack_i4_byte(lo: int, hi: int) -> int | QfError {
+  if lo < -8 || lo > 7 || hi < -8 || hi > 7 { #invalidCode } else { bitAnd(lo, 15) + shl(bitAnd(hi, 15), 4) }
+}
+
+/// Unpacks one byte (`0..=255`) into `[lo, hi]` signed `i4` values in `[-8, 7]`.
+qf_unpack_i4_byte(byte: int[0..=255]) -> [int] {
+  lo_u = bitAnd(byte, 15);
+  hi_u = bitAnd(shr(byte, 4), 15);
+  [if lo_u >= 8 then lo_u - 16 else lo_u, if hi_u >= 8 then hi_u - 16 else hi_u]
+}
+
+/// Quantizes `f64` [x] to symmetric signed `i8` (`[-127, 127]`) under positive [scale].
+qf_quant_i8(x: f64, scale: f64) -> int | QfError {
+  if x != x || !(scale > 0.0) || scale == 1.0 / 0.0 { #invalidCode } else {
+    neg = x < 0.0;
+    ax = (if neg then -x else x) / scale;
+    q = if ax >= 127.0 then 127 else qf_round_ties_even(ax, 127);
+    if neg then -q else q
+  }
+}
+
+/// Dequantizes signed `i8` [code] (`-128..=127`) back to `f64` using positive [scale].
+qf_dequant_i8(code: int, scale: f64) -> f64 | QfError {
+  if code < -128 || code > 127 || !(scale > 0.0) || scale == 1.0 / 0.0 { #invalidCode } else {
+    qf_int_to_f64(code) * scale
+  }
+}
+
+/// Unbiased ties-to-even right-shift of non-negative magnitude [mag] by [shift_r].
+local qf_rshift_ties_even(mag: int, shift_r: int[0..=62]) -> int {
+  if shift_r == 0 { mag } else {
+    den = shl(1, shift_r);
+    quot = if den > 0 then mag div den else 0;
+    rem = if den > 0 then mag mod den else 0;
+    half = den div 2;
+    if rem > half || rem == half && quot mod 2 == 1 then quot + 1 else quot
+  }
+}
+
+/// Quantizes `num / 2^shift_r` to signed `Fixed(int_bits, frac_bits)` with overflow check.
+qf_fixed_quantize(num: int, shift_r: int, int_bits: int, frac_bits: int) -> int | QfError {
+  if int_bits < 1 || frac_bits < 0 || int_bits + frac_bits > 62 || shift_r < 0 || shift_r > 62 {
+    #unknownFormat
+  } else {
+    half_lim = shl(1, int_bits + frac_bits - 1);
+    neg = num < 0;
+    r = qf_rshift_ties_even(if neg then -num else num, shift_r);
+    q = if neg then -r else r;
+    if q < -half_lim || q >= half_lim then #fixedOverflow else q
+  }
+}
+
+/// Quantizes `num / 2^shift_r` to unsigned `UFixed(int_bits, frac_bits)` with overflow check.
+qf_ufixed_quantize(num: int, shift_r: int, int_bits: int, frac_bits: int) -> int | QfError {
+  if int_bits < 0
+    || frac_bits < 0
+    || int_bits + frac_bits < 1
+    || int_bits + frac_bits > 62
+    || shift_r < 0
+    || shift_r > 62 { #unknownFormat } else if num < 0 { #fixedOverflow } else {
+    lim = shl(1, int_bits + frac_bits);
+    q = qf_rshift_ties_even(num, shift_r);
+    if q >= lim then #fixedOverflow else q
+  }
+}
+
+/// Dequantizes scaled `Fixed`/`UFixed` integer [raw] by `2^(-frac_bits)` to exact `f64`.
+qf_fixed_dequantize_f64(raw: int, frac_bits: int[0..=62]) -> f64 = qf_int_to_f64(raw)
+  * qf_pow2_f64(-frac_bits);
+
+/// Decodes raw unsigned bit-pattern [code] of `(exp_bits, mant_bits, bias, nan_mode)` float format.
+local qf_float_decode_raw(
+  code: int,
+  exp_bits: int[2..=8],
+  mant_bits: int[1..=10],
+  bias: int[1..=127],
+  nan_mode: int[0..=3],
+) -> f64 | QfError {
+  max_code = shl(1, 1 + exp_bits + mant_bits) - 1;
+  if code < 0 || code > max_code { #invalidCode } else {
+    sign_pos = exp_bits + mant_bits;
+    sign_bit = shr(code, sign_pos);
+    rem = bitAnd(code, shl(1, sign_pos) - 1);
+    mant_mod = shl(1, mant_bits);
+    exp_max = shl(1, exp_bits) - 1;
+    e = shr(rem, mant_bits);
+    m = bitAnd(rem, mant_mod - 1);
+    if nan_mode == 3 && sign_bit == 1 && rem == 0 { 0.0 / 0.0 } else if nan_mode == 2 && e == exp_max {
+      if m == 0 then if sign_bit == 1 then -1.0 / 0.0 else 1.0 / 0.0 else 0.0 / 0.0
+    } else if nan_mode == 1 && e == exp_max && m == mant_mod - 1 { 0.0 / 0.0 } else if e == 0 && m == 0 {
+      if nan_mode != 3 && sign_bit == 1 then -0.0 else 0.0
+    } else {
+      scale = qf_pow2_f64((if e == 0 then 1 - bias else e - bias) - mant_bits);
+      mag = qf_int_to_f64(if e == 0 then m else mant_mod + m) * scale;
+      if sign_bit == 1 then -mag else mag
+    }
+  }
+}
+
+/// Encodes positive magnitude [ax] into `(exp_bits, mant_bits, bias, nan_mode)` bit-pattern.
+local qf_float_encode_pos(
+  ax: f64,
+  sbit: int,
+  neg: bool,
+  exp_bits: int[2..=8],
+  mant_bits: int[1..=10],
+  bias: int[1..=127],
+  nan_mode: int[0..=3],
+) -> int {
+  sbit_one = shl(1, exp_bits + mant_bits);
+  mant_mod = shl(1, mant_bits);
+  exp_max = shl(1, exp_bits) - 1;
+  max_e = if nan_mode == 2 then exp_max - 1 else exp_max;
+  max_m = if nan_mode == 1 then mant_mod - 2 else mant_mod - 1;
+  max_fin = qf_int_to_f64(mant_mod + max_m) * qf_pow2_f64(max_e - bias - mant_bits);
+  if ax == 1.0 / 0.0 || ax > max_fin {
+    ovf = max_fin + qf_pow2_f64(max_e - bias - mant_bits - 1);
+    if nan_mode == 2 && (ax == 1.0 / 0.0 || ax >= ovf) { sbit + shl(exp_max, mant_bits) } else if nan_mode
+      == 3
+      && ax == 1.0 / 0.0 { sbit_one } else { sbit + shl(max_e, mant_bits) + max_m }
+  } else {
+    min_norm = qf_pow2_f64(1 - bias);
+    if ax < min_norm {
+      q = qf_round_ties_even(ax / qf_pow2_f64(1 - bias - mant_bits), mant_mod);
+      if q == 0 { if nan_mode != 3 && neg then sbit_one else 0 } else {
+        sbit + (if q >= mant_mod then mant_mod else q)
+      }
+    } else {
+      found = loop {
+        initial .e = 1;
+        initial .p = min_norm;
+        while e < max_e && p * 2.0 <= ax;
+        big = e + 16 <= max_e && p * 65536.0 <= ax;
+        e' = if big then e + 16 else e + 1;
+        p' = if big then p * 65536.0 else p * 2.0;
+      };
+      qm = qf_round_ties_even((ax / found.p - 1.0) * qf_int_to_f64(mant_mod), mant_mod);
+      fe = if qm >= mant_mod then found.e + 1 else found.e;
+      fm = if qm >= mant_mod then 0 else qm;
+      if fe > max_e || fe == max_e && fm > max_m {
+        if nan_mode == 2 { sbit + shl(exp_max, mant_bits) } else { sbit + shl(max_e, mant_bits) + max_m }
+      } else { sbit + shl(fe, mant_bits) + fm }
+    }
+  }
+}
+
+/// Encodes `f64` [x] to unsigned bit-pattern for `(exp_bits, mant_bits, bias, nan_mode)` with ties-to-even.
+local qf_float_encode_raw(
+  x: f64,
+  exp_bits: int[2..=8],
+  mant_bits: int[1..=10],
+  bias: int[1..=127],
+  nan_mode: int[0..=3],
+) -> int {
+  sbit_one = shl(1, exp_bits + mant_bits);
+  mant_mod = shl(1, mant_bits);
+  exp_max = shl(1, exp_bits) - 1;
+  if x != x {
+    if nan_mode == 3 { sbit_one } else if nan_mode == 0 { 0 } else if nan_mode == 1 {
+      shl(exp_max, mant_bits) + mant_mod - 1
+    } else { shl(exp_max, mant_bits) + shl(1, mant_bits - 1) }
+  } else if x == 0.0 { if nan_mode != 3 && qf_is_neg_zero(x) then sbit_one else 0 } else {
+    neg = x < 0.0;
+    qf_float_encode_pos(
+      if neg then -x else x,
+      if neg then sbit_one else 0,
+      neg,
+      exp_bits,
+      mant_bits,
+      bias,
+      nan_mode,
+    )
+  }
+}
+
+/// Encodes `f64` [x] to floating-point carrier [id] (`6..=14`: `fp4`..`bf16`).
+qf_float_encode(id: int[6..=14], x: f64) -> int = match id {
+  6 -> qf_float_encode_raw(x, 2, 1, 1, 0),
+  7 -> qf_float_encode_raw(x, 2, 3, 1, 0),
+  8 -> qf_float_encode_raw(x, 3, 2, 3, 0),
+  9 -> qf_float_encode_raw(x, 4, 3, 7, 1),
+  10 -> qf_float_encode_raw(x, 5, 2, 15, 2),
+  11 -> qf_float_encode_raw(x, 4, 3, 8, 3),
+  12 -> qf_float_encode_raw(x, 5, 2, 16, 3),
+  13 -> qf_float_encode_raw(x, 5, 10, 15, 2),
+  14 -> qf_float_encode_raw(x, 8, 7, 127, 2),
+};
+
+/// Decodes raw [code] for floating-point carrier [id] (`6..=14`: `fp4`..`bf16`) to exact `f64`.
+qf_float_decode(id: int[6..=14], code: int) -> f64 | QfError = match id {
+  6 -> qf_float_decode_raw(code, 2, 1, 1, 0),
+  7 -> qf_float_decode_raw(code, 2, 3, 1, 0),
+  8 -> qf_float_decode_raw(code, 3, 2, 3, 0),
+  9 -> qf_float_decode_raw(code, 4, 3, 7, 1),
+  10 -> qf_float_decode_raw(code, 5, 2, 15, 2),
+  11 -> qf_float_decode_raw(code, 4, 3, 8, 3),
+  12 -> qf_float_decode_raw(code, 5, 2, 16, 3),
+  13 -> qf_float_decode_raw(code, 5, 10, 15, 2),
+  14 -> qf_float_decode_raw(code, 8, 7, 127, 2),
+};
+
+/// Packs 4 6-bit `fp6` codes (`0..=63`) into 3 dense bytes (24 bits little-endian).
+qf_pack_fp6_quad(c0: int, c1: int, c2: int, c3: int) -> [int] | QfError {
+  if c0 < 0 || c0 > 63 || c1 < 0 || c1 > 63 || c2 < 0 || c2 > 63 || c3 < 0 || c3 > 63 { #invalidCode } else {
+    w = c0 + shl(c1, 6) + shl(c2, 12) + shl(c3, 18);
+    [bitAnd(w, 255), bitAnd(shr(w, 8), 255), bitAnd(shr(w, 16), 255)]
+  }
+}
+
+/// Unpacks 3 bytes (`0..=255`) into 4 6-bit `fp6` codes (`0..=63`).
+qf_unpack_fp6_quad(b0: int[0..=255], b1: int[0..=255], b2: int[0..=255]) -> [int] {
+  w = b0 + shl(b1, 8) + shl(b2, 16);
+  [bitAnd(w, 63), bitAnd(shr(w, 6), 63), bitAnd(shr(w, 12), 63), bitAnd(shr(w, 18), 63)]
+}
