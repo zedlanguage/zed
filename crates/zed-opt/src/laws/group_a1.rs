@@ -13,7 +13,6 @@ use super::clone::{node_span, set_region_results};
 use super::group_a3::emit_composed_unary_lambda;
 use super::guards::{
     debug_filter_allows, is_float_type, is_pure_total_lambda_val, is_pure_total_region,
-    reindex_identity_preserves_repr,
 };
 use super::index::{ModuleIndex, RewriteBatch};
 use super::linear::compose_certs;
@@ -453,5 +452,48 @@ fn fuse_lambda_affine(
                 span,
             )
             .1,
+    )
+}
+
+/// `PrimOp::Reindex` always yields a `PMap`; eliding `reindex(src, id)` is sound
+/// only when `src` is already a `Map` with matching key/value types and non-array/seq/set/range producer.
+fn reindex_identity_preserves_repr(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    src: ValueId,
+    out: ValueId,
+) -> bool {
+    let prod_kind = idx
+        .producer(src)
+        .and_then(|p| module.nodes.get(p))
+        .map(|n| n.kind);
+    matches!(
+        (module.edge_fact(src).map(|f| &f.ty), module.edge_fact(out).map(|f| &f.ty)),
+        (Some(ZirType::Map(k1, v1)), Some(ZirType::Map(k2, v2))) if k1 == k2 && v1 == v2
+    ) && !matches!(
+        prod_kind,
+        Some(NodeKind::Prim(
+            PrimOp::ArrayMake
+                | PrimOp::ArrayPush
+                | PrimOp::ArraySet
+                | PrimOp::ArrayConcat
+                | PrimOp::ArraySlice
+                | PrimOp::SeqMake
+                | PrimOp::SeqConcat
+                | PrimOp::SeqSlice
+                | PrimOp::SeqSliceByKey
+                | PrimOp::SeqSort
+                | PrimOp::SeqChunkBy
+                | PrimOp::SeqOrderedValues
+                | PrimOp::SetMake
+                | PrimOp::SetInsert
+                | PrimOp::SetRemove
+                | PrimOp::SetUnion
+                | PrimOp::SetInter
+                | PrimOp::SetDiff
+                | PrimOp::RangeMake { .. }
+                | PrimOp::RangeMakeOpen
+                | PrimOp::RangeSlice
+        ))
     )
 }

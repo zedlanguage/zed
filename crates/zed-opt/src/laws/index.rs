@@ -23,6 +23,7 @@ pub(crate) struct ModuleIndex {
     pub(crate) value_const: Vec<Option<ConstId>>,
     pub(crate) region_parent: Vec<Option<RegionId>>,
     pub(crate) op_mask: u64,
+    pub(crate) boundary_reqs: Vec<u8>,
     pub(crate) purity: PurityCache,
 }
 
@@ -76,6 +77,7 @@ impl ModuleIndex {
                 *slot = Some(idx);
             }
         }
+        let boundary_reqs = super::guards::build_boundary_repr_reqs(module);
         let mut out = Self {
             value_producer,
             use_counts,
@@ -84,6 +86,7 @@ impl ModuleIndex {
             value_const,
             region_parent,
             op_mask,
+            boundary_reqs,
             purity: PurityCache::empty(),
         };
         out.purity = PurityCache::build(module, &out);
@@ -119,6 +122,10 @@ impl ModuleIndex {
 
     pub(crate) fn is_single_use(&self, vid: ValueId) -> bool {
         self.use_counts.get(vid.index()).copied().unwrap_or(0) <= 1
+    }
+
+    pub(crate) fn boundary_reqs(&self, vid: ValueId) -> u8 {
+        self.boundary_reqs.get(vid.index()).copied().unwrap_or(0)
     }
 }
 

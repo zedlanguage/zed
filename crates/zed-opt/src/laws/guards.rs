@@ -9,7 +9,8 @@ use zed_num::Int;
 use zed_span::Span;
 use zed_verify::AlgebraLawId;
 use zed_zir::{
-    ApplyTarget, ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType,
+    ApplyTarget, ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin,
+    ValueRepr, ZirModule, ZirType,
 };
 
 use super::index::ModuleIndex;
@@ -258,55 +259,6 @@ fn apply_param_admits_atom(
     }
 }
 
-/// `PrimOp::Reindex` always produces a `Map` (`PMap`) representation at runtime.
-/// Eliding `reindex(src, k -> k)` is sound only when `src` is already proven
-/// to have `Map` representation with identical key and value types.
-pub(crate) fn reindex_identity_preserves_repr(
-    module: &ZirModule,
-    idx: &ModuleIndex,
-    src: ValueId,
-    out: ValueId,
-) -> bool {
-    let prod_kind = idx
-        .producer(src)
-        .and_then(|p| module.nodes.get(p))
-        .map(|n| n.kind);
-    match (
-        module.edge_fact(src).map(|f| &f.ty),
-        module.edge_fact(out).map(|f| &f.ty),
-    ) {
-        (Some(ZirType::Map(k1, v1)), Some(ZirType::Map(k2, v2))) if k1 == k2 && v1 == v2 => {
-            !matches!(
-                prod_kind,
-                Some(NodeKind::Prim(
-                    PrimOp::ArrayMake
-                        | PrimOp::ArrayPush
-                        | PrimOp::ArraySet
-                        | PrimOp::ArrayConcat
-                        | PrimOp::ArraySlice
-                        | PrimOp::SeqMake
-                        | PrimOp::SeqConcat
-                        | PrimOp::SeqSlice
-                        | PrimOp::SeqSliceByKey
-                        | PrimOp::SeqSort
-                        | PrimOp::SeqChunkBy
-                        | PrimOp::SeqOrderedValues
-                        | PrimOp::SetMake
-                        | PrimOp::SetInsert
-                        | PrimOp::SetRemove
-                        | PrimOp::SetUnion
-                        | PrimOp::SetInter
-                        | PrimOp::SetDiff
-                        | PrimOp::RangeMake { .. }
-                        | PrimOp::RangeMakeOpen
-                        | PrimOp::RangeSlice
-                ))
-            )
-        }
-        _ => false,
-    }
-}
-
 /// Implements the `--debug` location-preservation filter (`design/05-03 §8`).
 pub(crate) fn debug_filter_allows(law: AlgebraLawId, spans: &[Span], config: &LawConfig) -> bool {
     if config.opt_level != OptLevel::Fast {
@@ -337,4 +289,209 @@ pub(crate) fn debug_filter_allows(law: AlgebraLawId, spans: &[Span], config: &La
             true
         }
     }
+}
+
+const REQ_HEAP: u8 = 1;
+const REQ_UNBOXED: u8 = 2;
+
+#[inline]
+fn val_repr_of(module: &ZirModule, vid: ValueId) -> ValueRepr {
+    module
+        .edge_fact(vid)
+        .map_or(ValueRepr::Mixed, EdgeFact::value_repr)
+}
+
+#[inline]
+const fn req_bit(repr: ValueRepr) -> u8 {
+    match repr {
+        ValueRepr::HeapRc => REQ_HEAP,
+        ValueRepr::UnboxedScalar => REQ_UNBOXED,
+        ValueRepr::Mixed => 0,
+    }
+}
+
+fn record_constrained(
+    reqs: &mut [u8],
+    module: &ZirModule,
+    targets: &[ValueId],
+    partners: &[ValueId],
+) {
+    for (&t, &p) in targets.iter().zip(partners.iter()) {
+        if let Some(s) = reqs.get_mut(t.index()) {
+            *s |= req_bit(val_repr_of(module, p));
+        }
+    }
+}
+
+fn record_indirect_apply_reqs(
+    reqs: &mut [u8],
+    module: &ZirModule,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+) {
+    let Some((&callee, args)) = inputs.split_first() else {
+        return;
+    };
+    if let Some(ZirType::Function { params, .. }) = module.edge_fact(callee).map(|f| &f.ty) {
+        for (&v, ty) in args.iter().zip(params) {
+            if let Some(s) = reqs.get_mut(v.index()) {
+                *s |= req_bit(ty.value_repr(None));
+            }
+        }
+    }
+    if let Some(ValueOrigin::NodeOutput { node: lam_nid, .. }) =
+        module.values.get(callee).map(|v| v.origin)
+        && let Some(NodeKind::Lambda {
+            body, param_count, ..
+        }) = module.nodes.get(lam_nid).map(|n| n.kind)
+        && let Some(r) = module.regions.get(body)
+    {
+        record_constrained(
+            reqs,
+            module,
+            args,
+            r.params.get(..param_count as usize).unwrap_or(&[]),
+        );
+        record_constrained(reqs, module, &r.results, outputs);
+    }
+}
+
+fn record_region_io(
+    reqs: &mut [u8],
+    module: &ZirModule,
+    rid: RegionId,
+    param_skip: usize,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+) {
+    if let Some(r) = module.regions.get(rid) {
+        record_constrained(
+            reqs,
+            module,
+            inputs,
+            r.params.get(param_skip..).unwrap_or(&[]),
+        );
+        record_constrained(reqs, module, &r.results, outputs);
+    }
+}
+
+fn record_node_boundary_reqs(
+    reqs: &mut [u8],
+    module: &ZirModule,
+    kind: NodeKind,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+) {
+    match kind {
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(fid),
+        } => {
+            if let Some(f) = module.funcs.get(fid) {
+                record_region_io(reqs, module, f.body, 0, inputs, outputs);
+            }
+        }
+        NodeKind::Apply {
+            target: ApplyTarget::Indirect,
+        } => {
+            record_indirect_apply_reqs(reqs, module, inputs, outputs);
+        }
+        NodeKind::Lambda {
+            body, param_count, ..
+        } => {
+            record_region_io(reqs, module, body, param_count as usize, inputs, &[]);
+        }
+        NodeKind::Gamma { branches } => {
+            let fwd = inputs.get(1..).unwrap_or(&[]);
+            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                record_region_io(reqs, module, br, 0, fwd, outputs);
+            }
+        }
+        NodeKind::Theta { body } => {
+            if let Some(r) = module.regions.get(body) {
+                let carried = r.results.get(1..).unwrap_or(&[]);
+                record_constrained(reqs, module, inputs, &r.params);
+                record_constrained(reqs, module, carried, &r.params);
+                record_constrained(reqs, module, carried, outputs);
+            }
+        }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            record_region_io(reqs, module, body, 0, inputs, outputs);
+            let handlers = module
+                .else_arms(arms)
+                .unwrap_or(&[])
+                .iter()
+                .map(|a| a.handler)
+                .chain(default_arm);
+            for h_rid in handlers {
+                record_region_io(reqs, module, h_rid, 1, inputs, outputs);
+            }
+        }
+        NodeKind::ParBool { branches, .. } => {
+            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
+                record_region_io(reqs, module, br, 0, inputs, outputs);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Precomputes in `O(V + E)` the concrete boundary `ValueRepr` requirements
+/// (`REQ_HEAP` / `REQ_UNBOXED`) imposed on every [`ValueId`], preventing
+/// non-transitive `HeapRc ~ Mixed ~ UnboxedScalar` substitution mismatches.
+pub(crate) fn build_boundary_repr_reqs(module: &ZirModule) -> Vec<u8> {
+    let mut reqs = vec![0u8; module.values.len()];
+    for (_, reg) in module.regions.iter_enumerated() {
+        for &nid in &reg.nodes {
+            if let Some(node) = module.nodes.get(nid) {
+                let inputs = module.node_inputs(nid).unwrap_or(&[]);
+                let outputs = module.node_outputs(nid).unwrap_or(&[]);
+                record_node_boundary_reqs(&mut reqs, module, node.kind, inputs, outputs);
+            }
+        }
+    }
+    reqs
+}
+
+/// Returns `true` iff substituting `old_v` with `new_v` preserves all boundary
+/// `ValueRepr` compatibility invariants recorded in `idx`.
+#[inline]
+pub(crate) fn subst_preserves_boundary_repr(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    old_v: ValueId,
+    new_v: ValueId,
+) -> bool {
+    let reqs = idx.boundary_reqs(old_v);
+    match val_repr_of(module, new_v) {
+        ValueRepr::Mixed => true,
+        ValueRepr::UnboxedScalar => (reqs & REQ_HEAP) == 0,
+        ValueRepr::HeapRc => (reqs & REQ_UNBOXED) == 0,
+    }
+}
+
+/// Checks whether inlining region `rid` with argument slice `args` into `outputs`
+/// preserves every boundary `ValueRepr` invariant for `outputs`.
+pub(crate) fn region_inline_preserves_boundary_repr(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    rid: RegionId,
+    args: &[ValueId],
+    outputs: &[ValueId],
+) -> bool {
+    let Some(reg) = module.regions.get(rid) else {
+        return false;
+    };
+    outputs.iter().zip(reg.results.iter()).all(|(&ov, &rv)| {
+        let actual = match module.values.get(rv).map(|v| v.origin) {
+            Some(ValueOrigin::RegionParam { region, index }) if region == rid => {
+                args.get(index as usize).copied().unwrap_or(rv)
+            }
+            _ => rv,
+        };
+        subst_preserves_boundary_repr(module, idx, ov, actual)
+    })
 }

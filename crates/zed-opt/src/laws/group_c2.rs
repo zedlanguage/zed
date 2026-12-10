@@ -12,7 +12,8 @@ use zed_zir::{
 use super::clone::{clone_region_tree, inline_region_into, node_span, set_region_results};
 use super::guards::{
     debug_filter_allows, is_hard_bubbling_boundary, is_pure_total_node, is_pure_total_region,
-    region_cannot_fail, static_failure_atom, value_non_atom_pure,
+    region_cannot_fail, region_inline_preserves_boundary_repr, static_failure_atom,
+    subst_preserves_boundary_repr, value_non_atom_pure,
 };
 use super::index::{ModuleIndex, RewriteBatch};
 use super::{LawConfig, LawWitnessDetail};
@@ -61,6 +62,7 @@ pub(crate) fn apply_failure_bubbling(
             });
             if is_hard_bubbling_boundary(module, idx, nid, fail_idx)
                 || !siblings_safe
+                || !subst_preserves_boundary_repr(module, idx, outputs[0], fail_val)
                 || !debug_filter_allows(
                     AlgebraLawId::FailureBubbling,
                     &[node_span(module, nid)],
@@ -167,16 +169,26 @@ fn try_else_recovery_one(
             .map(|a| a.handler)
             .or(default_arm)
     {
-        let mut b_inlined = inline_region_into(batch, module, idx, body, rid, Some(nid), &inputs);
-        let mut h_args = Vec::with_capacity(inputs.len() + 1);
-        h_args.push(b_inlined.remove(0));
-        h_args.extend_from_slice(&inputs);
-        let h_res = inline_region_into(batch, module, idx, h_rid, rid, Some(nid), &h_args);
-        finish_else_elim(batch, nid, &outputs, &h_res);
-        return;
+        let mut h_check_args = Vec::with_capacity(inputs.len() + 1);
+        h_check_args.push(body_res[0]);
+        h_check_args.extend(inputs.iter().map(|&v| batch.resolve(v)));
+        if region_inline_preserves_boundary_repr(module, idx, h_rid, &h_check_args, &outputs) {
+            let mut b_inlined =
+                inline_region_into(batch, module, idx, body, rid, Some(nid), &inputs);
+            let mut h_args = Vec::with_capacity(inputs.len() + 1);
+            h_args.push(b_inlined.remove(0));
+            h_args.extend_from_slice(&inputs);
+            let h_res = inline_region_into(batch, module, idx, h_rid, rid, Some(nid), &h_args);
+            finish_else_elim(batch, nid, &outputs, &h_res);
+            return;
+        }
     }
 
-    if allowed && region_cannot_fail(module, idx, body) {
+    let resolved_inputs: Vec<ValueId> = inputs.iter().map(|&v| batch.resolve(v)).collect();
+    if allowed
+        && region_cannot_fail(module, idx, body)
+        && region_inline_preserves_boundary_repr(module, idx, body, &resolved_inputs, &outputs)
+    {
         let b_res = inline_region_into(batch, module, idx, body, rid, Some(nid), &inputs);
         finish_else_elim(batch, nid, &outputs, &b_res);
     }
@@ -245,12 +257,14 @@ fn apply_const_gamma_elim(
                 }
                 _ => None,
             });
-        let Some(chosen_rid) = chosen.filter(|_| {
-            debug_filter_allows(
-                AlgebraLawId::ConditionalCommuting,
-                &[node_span(module, nid)],
-                config,
-            )
+        let resolved_fwd: Vec<ValueId> = inputs[1..].iter().map(|&v| batch.resolve(v)).collect();
+        let Some(chosen_rid) = chosen.filter(|&cr| {
+            region_inline_preserves_boundary_repr(module, idx, cr, &resolved_fwd, &outputs)
+                && debug_filter_allows(
+                    AlgebraLawId::ConditionalCommuting,
+                    &[node_span(module, nid)],
+                    config,
+                )
         }) else {
             continue;
         };
