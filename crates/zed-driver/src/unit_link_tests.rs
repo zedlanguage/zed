@@ -9,6 +9,40 @@ use zed_resolve::{DefId, UnitId};
 use zed_span::Span;
 use zed_syntax::ast::BindTarget;
 
+#[expect(clippy::too_many_arguments, reason = "unit_link_tests compatibility")]
+fn collect_expr_edits(
+    s: &str,
+    a: &AstArena,
+    r: &UnitResolution,
+    c: &LinkCtx<'_>,
+    d: usize,
+    sh: &mut OverloadShimRegistry,
+    u: &mut std::collections::BTreeSet<String>,
+    ed: &mut Vec<(usize, usize, String)>,
+    fc: &mut Vec<crate::unit_link_ufcs::FieldUfcsCandidate>,
+) {
+    let mut ac = LinkAccum {
+        shims: std::mem::take(sh),
+        used_names: std::mem::take(u),
+        field_cands: std::mem::take(fc),
+        ..LinkAccum::default()
+    };
+    collect_expr_edits_cached(s, a, (r, c, &[]), d, &mut ac, ed);
+    (*sh, *u, *fc) = (ac.shims, ac.used_names, ac.field_cands);
+}
+
+fn collect_decl_edits(
+    unit: &LoadedUnit,
+    raw_id: DeclId,
+    is_entry: bool,
+    unit_res: &UnitResolution,
+    ctx: &LinkCtx<'_>,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let mut rc = MethodRecvCache::default();
+    collect_decl_edits_cached(unit, raw_id, is_entry, (unit_res, ctx), &mut rc, edits);
+}
+
 #[test]
 fn covers_unit_link_fallback_helpers() {
     let empty = CompiledWorkspace {
@@ -440,4 +474,84 @@ fn build_mangle_table_scales_on_heavily_overloaded_units() {
     let last_f = dep_res.decl_def(p_dep.top_decls[1023]).expect("last f");
     assert_eq!(mtable.get(&first_f), mtable.get(&last_f));
     assert_eq!(mtable.len(), 1024);
+}
+
+#[test]
+fn resolve_field_ufcs_rewrites_respects_legacy_and_dot_assign_modes() {
+    let base =
+        std::env::temp_dir().join(format!("zed-unit-link-ufcs-modes-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("ds")).expect("create ds dir");
+    fs::write(base.join("zed.manifest"), "version = \"0.1.0\";\n").expect("write manifest");
+
+    // Legacy mode: `local` inside block + imported unary `node_id` colliding with struct field `en.node_id`.
+    fs::write(
+        base.join("ds/id.zed"),
+        "node_id(x: int) -> int = x + 100;\n",
+    )
+    .expect("write legacy ds/id.zed");
+    let legacy_entry = base.join("main_legacy.zed");
+    fs::write(
+        &legacy_entry,
+        "import ds.id.{node_id};\n\
+         struct Entry { node_id: int }\n\
+         read_both(en: Entry, raw: int) -> int {\n\
+             local a = en.node_id;\n\
+             local b = raw.node_id;\n\
+             a + b\n\
+         }\n\
+         main() -> int = read_both(Entry(node_id: 7), 5);\n",
+    )
+    .expect("write main_legacy.zed");
+    let leg_cfg = PackageConfig {
+        syntax_mode: SyntaxMode::Legacy,
+        ..Default::default()
+    };
+    let leg_out = run_workspace_jit(&legacy_entry, leg_cfg, &RunConfig::default(), None)
+        .expect("legacy workspace must link and execute cleanly");
+    assert_eq!(leg_out.surface, "112");
+
+    // DotAssign mode: bare local bindings + dot-exposed block record `.sum` +
+    // imported unary `node_id` colliding with struct field `en.node_id`.
+    fs::write(
+        base.join("ds/id.zed"),
+        "node_id(x: int) -> int {\n\
+             shifted = x + 100;\n\
+             shifted\n\
+         }\n",
+    )
+    .expect("write dot-assign ds/id.zed");
+    let dot_entry = base.join("main_dot.zed");
+    fs::write(
+        &dot_entry,
+        "import ds.id.{node_id};\n\
+         struct Entry { node_id: int }\n\
+         read_both(en: Entry, raw: int) -> int {\n\
+             pair = { .field_v = en.node_id; .ufcs_v = raw.node_id; };\n\
+             total = pair.field_v + pair.ufcs_v;\n\
+             total\n\
+         }\n\
+         main() -> int = read_both(Entry(node_id: 7), 5);\n",
+    )
+    .expect("write main_dot.zed");
+    let dot_cfg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..Default::default()
+    };
+    let dot_out = run_workspace_jit(&dot_entry, dot_cfg, &RunConfig::default(), None)
+        .expect("dot-assign workspace must disambiguate en.node_id vs raw.node_id cleanly");
+    assert_eq!(dot_out.surface, "112");
+
+    // Also exercise direct `link_workspace_to_source(&ws)` preserving DotAssign mode!
+    let ws = crate::load_workspace_from_file(&dot_entry, &dot_cfg).expect("load dot ws");
+    let linked = link_workspace_to_source(&ws);
+    assert!(
+        linked.contains("en.node_id"),
+        "field read must stay en.node_id:\n{linked}"
+    );
+    assert!(
+        linked.contains("raw.__zed_u"),
+        "unary UFCS call must rewrite to mangled helper:\n{linked}"
+    );
+    let _ = fs::remove_dir_all(&base);
 }

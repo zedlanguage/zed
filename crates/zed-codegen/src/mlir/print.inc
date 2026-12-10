@@ -45,6 +45,53 @@ static bool render(W v, const W *items, int depth) {
         fputc(v.x == 6 ? ']' : v.x == 7 ? ')' : '}', stdout);
         break;
     }
+#ifdef ZED_NATIVE_HOST
+    case 9: {
+        const uint8_t *p = nullptr;
+        size_t n = 0;
+        if (!slice_view(v, &p, &n))
+            return false;
+        fputc('"', stdout);
+        for (size_t i = 0; i < n; i++) {
+            uint8_t c = p[i];
+            if (c == '\\')
+                fputs("\\\\", stdout);
+            else if (c == '"')
+                fputs("\\\"", stdout);
+            else if (c == '\n')
+                fputs("\\n", stdout);
+            else if (c == '\r')
+                fputs("\\r", stdout);
+            else if (c == '\t')
+                fputs("\\t", stdout);
+            else
+                fputc(int(c), stdout);
+        }
+        fputc('"', stdout);
+        break;
+    }
+    case 10: {
+        const uint8_t *p = nullptr;
+        size_t n = 0;
+        if (!slice_view(v, &p, &n))
+            return false;
+        fputs("Bytes[", stdout);
+        for (size_t i = 0; i < n; i++) {
+            if (i)
+                fputs(", ", stdout);
+            printf("%u", unsigned(p[i]));
+        }
+        fputc(']', stdout);
+        break;
+    }
+    case 11: {
+        printf("#%s(", atom_name(items[v.y + 1].y));
+        if (!render(items[v.y + 2], items, depth + 1))
+            return false;
+        fputc(')', stdout);
+        break;
+    }
+#endif
     default:
         return false;
     }

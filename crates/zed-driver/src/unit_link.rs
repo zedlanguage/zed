@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use zed_diag::DiagBag;
 use zed_resolve::{Resolution, UnitResolution};
 use zed_rt::RtPortHost;
+use zed_syntax::SyntaxMode;
 use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId};
 
 pub(crate) use self::interp::LinkAccum;
@@ -143,6 +144,12 @@ fn ws_uses_prelude(ws: &LoadedWorkspace) -> bool {
         .is_none()
 }
 
+fn ws_syntax_mode(ws: &LoadedWorkspace) -> SyntaxMode {
+    ws.units
+        .get(ws.entry_unit.index())
+        .map_or(SyntaxMode::Legacy, |u| u.parsed.arena.syntax_mode())
+}
+
 pub(crate) fn compile_workspace_with_overlays_opts(
     entry_file: &Path,
     config: PackageConfig,
@@ -174,8 +181,12 @@ pub(crate) fn compile_workspace_with_overlays_opts(
         return ok_ws(Some(ws), None, None, diags, None);
     }
     let mut parallel_units = 0;
-    let (linked, mut span_map) =
-        link_workspace_to_source_mapped(&ws, config.link_workers, &mut parallel_units);
+    let (linked, mut span_map) = link_workspace_to_source_mapped(
+        &ws,
+        config.link_workers,
+        config.syntax_mode,
+        &mut parallel_units,
+    );
     cfg.use_prelude = ws_uses_prelude(&ws);
     let mut unit = crate::compile_source_with_mode(&name, &linked, cfg, config.syntax_mode)?;
     unit.staged.staging.parallel_link_units = parallel_units;
@@ -208,12 +219,13 @@ pub fn build_workspace_aot(
 /// Rewrites all units in a verified [`LoadedWorkspace`] into a single canonical Zed module.
 #[must_use]
 pub fn link_workspace_to_source(ws: &LoadedWorkspace) -> String {
-    link_workspace_to_source_mapped(ws, 1, &mut 0).0
+    link_workspace_to_source_mapped(ws, 1, ws_syntax_mode(ws), &mut 0).0
 }
 
 fn link_workspace_to_source_mapped(
     ws: &LoadedWorkspace,
     workers: usize,
+    syntax_mode: SyntaxMode,
     parallel_units: &mut usize,
 ) -> (String, LinkedSpanMap) {
     let Some(resolved) = &ws.resolved else {
@@ -242,12 +254,11 @@ fn link_workspace_to_source_mapped(
     let mut drafts: Vec<UnitDraftSpec<'_>> = Vec::with_capacity(ws.compile_order.len());
     for &uid in &ws.compile_order {
         if let (Some(unit), Some(ures)) = (ws.units.get(uid.index()), resolved.units.get(uid)) {
-            let entry = uid == ws.entry_unit;
             let local = std::mem::take(&mut prepared[uid.index()]);
             let base_edits = collect_unit_edits(
                 ws,
                 unit,
-                entry,
+                uid == ws.entry_unit,
                 (ures, &ctx),
                 drafts.len(),
                 &mut accum,
@@ -270,7 +281,7 @@ fn link_workspace_to_source_mapped(
     }
     if !accum.field_cands.is_empty() {
         let (fc, sh, up) = (&accum.field_cands, &accum.shims, ws_uses_prelude(ws));
-        return resolve_field_ufcs_rewrites(ws, &ctx, &drafts, fc, sh, up);
+        return resolve_field_ufcs_rewrites(ws, &ctx, &drafts, fc, sh, (up, syntax_mode));
     }
     let (out, _, map) = assemble_draft_mapped(ws, &ctx, &drafts, &[], &[], &[], &accum.shims);
     (out, map)
@@ -296,29 +307,6 @@ fn collect_unit_edits(
     edits.extend(local.types);
     apply_erased_decl_spans(er, &mut edits);
     edits
-}
-
-#[cfg(test)]
-#[expect(clippy::too_many_arguments, reason = "unit_link_tests compatibility")]
-fn collect_expr_edits(
-    s: &str,
-    a: &AstArena,
-    r: &UnitResolution,
-    c: &LinkCtx<'_>,
-    d: usize,
-    sh: &mut OverloadShimRegistry,
-    u: &mut std::collections::BTreeSet<String>,
-    ed: &mut Vec<(usize, usize, String)>,
-    fc: &mut Vec<crate::unit_link_ufcs::FieldUfcsCandidate>,
-) {
-    let mut ac = LinkAccum {
-        shims: std::mem::take(sh),
-        used_names: std::mem::take(u),
-        field_cands: std::mem::take(fc),
-        ..LinkAccum::default()
-    };
-    collect_expr_edits_cached(s, a, (r, c, &[]), d, &mut ac, ed);
-    (*sh, *u, *fc) = (ac.shims, ac.used_names, ac.field_cands);
 }
 
 fn collect_expr_edits_cached(
@@ -418,19 +406,6 @@ fn collect_call_or_infix_edit(
     }
 }
 
-#[cfg(test)]
-fn collect_decl_edits(
-    unit: &LoadedUnit,
-    raw_id: DeclId,
-    is_entry: bool,
-    unit_res: &UnitResolution,
-    ctx: &LinkCtx<'_>,
-    edits: &mut Vec<(usize, usize, String)>,
-) {
-    let mut rc = MethodRecvCache::default();
-    collect_decl_edits_cached(unit, raw_id, is_entry, (unit_res, ctx), &mut rc, edits);
-}
-
 fn collect_decl_edits_cached(
     unit: &LoadedUnit,
     raw_id: DeclId,
@@ -450,12 +425,11 @@ fn collect_decl_edits_cached(
             name,
             ..
         }) => {
-            let (ids, flags, rcv) = ((inner, raw_id), (is_entry, *local), (*receiver, *name));
             collect_method_header_edit_cached(
                 unit,
-                ids,
-                flags,
-                rcv,
+                (inner, raw_id),
+                (is_entry, *local),
+                (*receiver, *name),
                 (unit_res, ctx),
                 recv_cache,
                 edits,

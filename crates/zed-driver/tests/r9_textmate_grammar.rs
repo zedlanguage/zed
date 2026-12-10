@@ -685,7 +685,7 @@ fn textmate_keyword_and_corpus_parity_with_zed_syntax() -> TestRes {
     );
 
     let mut pos_text = String::new();
-    for key in ["positional-keywords", "grammar-body"] {
+    for key in ["position-sensitive-keywords", "grammar-body"] {
         let rules = repo
             .get(key)
             .ok_or_else(|| format!("missing repository.{key}"))?
@@ -708,9 +708,42 @@ fn textmate_keyword_and_corpus_parity_with_zed_syntax() -> TestRes {
     ] {
         assert!(
             pos_text.contains(word),
-            "position-sensitive word `{word}` missing from positional/grammar rules"
+            "position-sensitive word `{word}` missing from position-sensitive/grammar rules"
         );
     }
+
+    let raw_tm = fs::read_to_string(root.join("editors/textmate/zed.tmLanguage.json"))
+        .map_err(|e| format!("read editors/textmate/zed.tmLanguage.json: {e}"))?;
+    assert!(
+        !raw_tm.contains("positional"),
+        "legacy `positional` reference must be retired from editors/textmate/zed.tmLanguage.json"
+    );
+
+    let vscode_path = root.join("zed/tooling/vscode_ext/syntaxes/zed.tmLanguage.json");
+    let raw_vs = fs::read_to_string(&vscode_path)
+        .map_err(|e| format!("read {}: {e}", vscode_path.display()))?;
+    assert!(
+        !raw_vs.contains("positional"),
+        "legacy `positional` reference must be retired from vscode_ext grammar"
+    );
+    let vs_grammar = load_json(&vscode_path)?;
+    assert_eq!(
+        vs_grammar.field("scopeName", "vs")?.as_str("scopeName")?,
+        "source.zed"
+    );
+    let tm_patterns = grammar.field("patterns", "tm")?.as_arr("tm.patterns")?;
+    let vs_patterns = vs_grammar.field("patterns", "vs")?.as_arr("vs.patterns")?;
+    assert_eq!(
+        format!("{tm_patterns:?}"),
+        format!("{vs_patterns:?}"),
+        "vscode_ext patterns out of sync with editors/textmate/zed.tmLanguage.json"
+    );
+    let vs_repo = vs_grammar.field("repository", "vs")?.as_obj("vs.repo")?;
+    assert_eq!(
+        format!("{repo:?}"),
+        format!("{vs_repo:?}"),
+        "vscode_ext repository out of sync with editors/textmate/zed.tmLanguage.json"
+    );
 
     verify_corpus_lex_and_node(&root)
 }

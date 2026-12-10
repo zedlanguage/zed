@@ -7,7 +7,7 @@ mod primitive;
 pub(crate) mod runtime;
 pub(crate) mod tools;
 use crate::AtomTable;
-use std::{fmt::Write as _, path::Path};
+use std::path::Path;
 use thiserror::Error;
 use zed_intern::Interner;
 use zed_zir::{NodeId, NodeKind, ZirModule};
@@ -33,7 +33,7 @@ pub enum MlirLowerError {
 }
 /// Emit MLIR containing all elaborated functions, region transfers and runtime calls.
 pub fn lower_mlir(z: &ZirModule, debug: bool) -> Result<String, MlirLowerError> {
-    Ok(emit::module(&graph::program(z, debug)?))
+    Ok(emit::module(&graph::program_host(z, debug)?))
 }
 /// Build an optimized, stripped native executable. Publish only after all verifiers succeed.
 pub fn compile_mlir(
@@ -43,19 +43,15 @@ pub fn compile_mlir(
     debug: bool,
     path: &Path,
 ) -> Result<(), MlirLowerError> {
-    let p = graph::program(z, debug)?;
+    let p = graph::program_host(z, debug)?;
     let tmp = tools::Scratch::for_output(path)?;
     tmp.write("module.mlir", &emit::module(&p))?;
     let mut rt = String::from(include_str!("mlir/native.inc"));
-    rt.push_str(&runtime::operations(atoms));
+    rt.push_str(&runtime::native_operations(atoms, &p.str_pool));
     rt.push_str("FN W z_trace(W a,W n){int empty=-1;if(nanword(a))first_nan.compare_exchange_strong(empty,int(n.y));return a;}\n");
     rt.push_str(&emit::forks(&p));
     rt.push_str(&runtime::host(z, names, debug));
-    let e = p.entry;
-    let _ = writeln!(
-        rt,
-        "FN W zir{e}();int main(){{W v=zir{e}();origin(first_nan.load());if(!render(v,heap,0))return 2;puts(\"\");return 0;}}"
-    );
+    rt.push_str(&runtime::native_entry(names, p.entry, p.cli_entry));
     tmp.write("runtime.cpp", &rt)?;
     tmp.tool(
         "mlir-opt",

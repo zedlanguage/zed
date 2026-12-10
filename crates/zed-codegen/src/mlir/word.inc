@@ -14,10 +14,18 @@ FN bool nanword(W a) {
     return (a.x == 2 && isnan(D64(a.y))) || (a.x == 3 && isnan(D32(a.y)));
 }
 FN W z_isatom(W a) {
+#ifdef ZED_NATIVE_HOST
+    return flag(a.x == 4 || a.x == 11);
+#else
     return flag(a.x == 4);
+#endif
 }
 FN W z_atomis(W a, W b) {
+#ifdef ZED_NATIVE_HOST
+    return flag((a.x == 4 && a.y == b.y) || (a.x == 11 && heap[int(a.y + 1)].y == b.y));
+#else
     return flag(a.x == 4 && a.y == b.y);
+#endif
 }
 FN W z_indexis(W a, W b) {
     return flag(a.y == b.y);
@@ -43,8 +51,13 @@ FN W z_get(W a, W i) {
 FN W z_store(W a, W i, W v) {
     if (a.x == 4)
         return a;
+#ifdef ZED_NATIVE_HOST
+    if ((a.x < 6 || (a.x > 8 && a.x != 11)) || i.y < 0 || i.y >= heap[int(a.y)].y)
+        return fault();
+#else
     if (a.x < 6 || a.x > 8 || i.y < 0 || i.y >= heap[int(a.y)].y)
         return fault();
+#endif
     heap[int(a.y + 1 + i.y)] = v;
     return a;
 }
@@ -112,8 +125,15 @@ FN W z_eq(W a, W b) {
     for (;;) {
         if (a.x != b.x)
             return flag(false);
+#ifdef ZED_NATIVE_HOST
+        if (a.x == 9 || a.x == 10) {
+            if (z_slice_cmp(a, b) != 0)
+                return flag(false);
+        } else if ((a.x >= 6 && a.x <= 8) || a.x == 11) {
+#else
         if (a.x >= 6) {
-            if (z_len(a).y != z_len(b).y)
+#endif
+            if (heap[int(a.y)].y != heap[int(b.y)].y)
                 return flag(false);
             if (depth == 64)
                 return fault();
@@ -124,7 +144,7 @@ FN W z_eq(W a, W b) {
         } else if (a.x == 2 ? D64(a.y) != D64(b.y) : a.x == 3 ? D32(a.y) != D32(b.y) : a.y != b.y) {
             return flag(false);
         }
-        while (depth > 0 && next[depth - 1] >= z_len(left[depth - 1]).y)
+        while (depth > 0 && next[depth - 1] >= heap[int(left[depth - 1].y)].y)
             depth--;
         if (depth == 0)
             return flag(true);
@@ -132,13 +152,13 @@ FN W z_eq(W a, W b) {
         int index = next[frame]++;
         W first = left[frame], second = right[frame];
         if (first.x == 8) {
-            W key = z_get(first, integer(index));
+            W key = heap[int(first.y + 1 + index)];
             next[frame]++;
-            a = z_get(first, integer(index + 1));
+            a = heap[int(first.y + 1 + index + 1)];
             bool found = false;
-            for (I j = 0; j < z_len(second).y; j += 2) {
-                if (z_get(second, integer(j)).y == key.y) {
-                    b = z_get(second, integer(j + 1));
+            for (I j = 0; j < heap[int(second.y)].y; j += 2) {
+                if (heap[int(second.y + 1 + j)].y == key.y) {
+                    b = heap[int(second.y + 1 + j + 1)];
                     found = true;
                     break;
                 }
@@ -146,8 +166,8 @@ FN W z_eq(W a, W b) {
             if (!found)
                 return flag(false);
         } else {
-            a = z_get(first, integer(index));
-            b = z_get(second, integer(index));
+            a = heap[int(first.y + 1 + index)];
+            b = heap[int(second.y + 1 + index)];
         }
     }
     return fault();

@@ -40,7 +40,10 @@
       "include": "#member-access"
     },
     {
-      "include": "#positional-keywords"
+      "include": "#units"
+    },
+    {
+      "include": "#position-sensitive-keywords"
     },
     {
       "include": "#keywords"
@@ -65,6 +68,9 @@
           "include": "#doc-comment"
         },
         {
+          "include": "#watch-probe"
+        },
+        {
           "include": "#line-comment"
         },
         {
@@ -75,6 +81,15 @@
     "doc-comment": {
       "name": "comment.line.documentation.zed",
       "match": "(///)(?!/).*$",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.comment.zed"
+        }
+      }
+    },
+    "watch-probe": {
+      "name": "comment.line.watch-probe.zed",
+      "match": "(//>).*$",
       "captures": {
         "1": {
           "name": "punctuation.definition.comment.zed"
@@ -355,6 +370,10 @@
     "atoms": {
       "patterns": [
         {
+          "name": "meta.attribute.semantic.zed",
+          "match": "#semantic(?![A-Za-z0-9_'])"
+        },
+        {
           "name": "constant.other.symbol.atom.wildcard.zed",
           "match": "(#)(_)(?![A-Za-z0-9_'])",
           "captures": {
@@ -592,7 +611,23 @@
         }
       ]
     },
-    "positional-keywords": {
+    "units": {
+      "patterns": [
+        {
+          "name": "meta.units.clause.zed",
+          "match": "\\b(with)\\s+(units)(?=\\s*\\()",
+          "captures": {
+            "1": {
+              "name": "keyword.other.zed"
+            },
+            "2": {
+              "name": "support.type.units.zed"
+            }
+          }
+        }
+      ]
+    },
+    "position-sensitive-keywords": {
       "patterns": [
         {
           "match": "\\b(with)\\s+(carryForward)\\b(?!')",

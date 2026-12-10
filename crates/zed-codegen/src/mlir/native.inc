@@ -1,10 +1,15 @@
 #include <atomic>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <pthread.h>
+#include <string>
+#include <vector>
 using std::isnan;
 using I = long long;
 using W = I __attribute__((ext_vector_type(2)));
@@ -20,7 +25,7 @@ template <class T, class U> static T bits(U v) {
 #define D32(v) bits<float>(unsigned(v))
 #define B64(v) bits<I>(v)
 #define B32(v) bits<unsigned>(v)
-static W heap[1048576];
+static W heap[16777216];
 static std::atomic<int> used(0), first_nan(-1);
 static W word(I tag, I n) {
     return W{tag, n};
@@ -31,7 +36,7 @@ static W word(I tag, I n) {
 }
 FN W z_alloc(W a) {
     int p = used.fetch_add(int(a.y) + 1);
-    if (a.y < 0 || p < 0 || a.y >= 1048576 - p)
+    if (a.y < 0 || p < 0 || a.y >= 16777216 - p)
         return fault();
     heap[p] = a;
     return word(a.x, p);

@@ -75,7 +75,7 @@ pub(crate) fn open(path: &Path, mode: SyntaxMode, map_locations: bool) -> Result
     })
 }
 
-fn build(
+pub(super) fn build(
     label: &str,
     source: &str,
     mode: SyntaxMode,

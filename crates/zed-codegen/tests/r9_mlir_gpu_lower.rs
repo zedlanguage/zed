@@ -282,7 +282,7 @@ fn carrier_operations_and_sqrt_provenance() -> Res {
 
 #[test]
 fn invalid_carriers_and_interfaces_are_rejected() -> Res {
-    let (mut z, _, _) = fork(ForkMode::Inline, 1)?;
+    let (mut z, names, atoms) = fork(ForkMode::Inline, 1)?;
     let original = z.clone();
     let entry = z.entry.ok_or("entry")?;
     z.cryptosafe_funcs.push(entry);
@@ -290,8 +290,16 @@ fn invalid_carriers_and_interfaces_are_rejected() -> Res {
     z = original.clone();
     z.node_spans.pop();
     assert!(lower_mlir(&z, false).is_err());
+    // GPU compute strictly rejects string literals while host MLIR accepts them.
+    {
+        let mut zg = original.clone();
+        let idx = zg.consts.iter_enumerated().next().ok_or("const")?.0;
+        *zg.consts.get_mut(idx).ok_or("const")? = ConstVal::Str("abc".into());
+        assert!(lower_gpu(&zg, &names, atoms, GpuTarget::Cuda, false, scheme).is_err());
+        assert!(lower_mlir(&zg, false).is_ok());
+    }
     for bad in [
-        ConstVal::Str("abc".into()),
+        ConstVal::Rat(zed_num::Rat::from_int(Int::from(1))),
         ConstVal::Int(Int::from(i128::MAX)),
     ] {
         let mut z = original.clone();
@@ -537,4 +545,293 @@ fn device_frame_limit_is_checked_before_source_emission() -> Res {
         "{err}"
     );
     Ok(())
+}
+
+#[test]
+fn utf8_strings_bytes_ranges_and_cli_ports_execute_in_mlir() -> Res {
+    use zed_num::{CanonF32, CanonF64};
+    use zed_zir::{IntrinsicId, ParamSpec, PortOp, PrimOp as P, ZirType as T};
+
+    let mut b = ModuleBuilder::new();
+    let mut names = Interner::new();
+    let atoms = AtomTable::from_interner(&mut names);
+    let sp = Span::synthetic();
+    let t_int = EdgeFact::typed(T::Int);
+    let t_str = EdgeFact::typed(T::Str);
+    let t_bytes = EdgeFact::typed(T::Bytes);
+    let t_bool = EdgeFact::typed(T::Bool);
+    let t_unit = EdgeFact::typed(T::Unit);
+
+    // Build a MainArgs entry exercising all bounded UTF-8 string, Bytes, Range,
+    // bitwise, cast, AtomWrap/Tag/Payload, TargetHasIntrinsic, and stdout push paths.
+    let s_args = names.intern("args");
+    let s_stdout = names.intern("stdout");
+    let s_tag = names.intern("wrap");
+    let ma_ty = EdgeFact::typed(T::Record(vec![(s_args, T::Array(Box::new(T::Str)))]));
+    let (fid, root, params) =
+        b.begin_function(names.intern("main"), &[ParamSpec::new(ma_ty)], true, sp)?;
+    b.set_entry(fid);
+    let m = params[0];
+    let c0 = b
+        .emit_const(root, ConstVal::Int(Int::from(0)), t_int.clone(), sp)?
+        .1;
+    let c1 = b
+        .emit_const(root, ConstVal::Int(Int::from(1)), t_int.clone(), sp)?
+        .1;
+    let c2 = b
+        .emit_const(root, ConstVal::Int(Int::from(2)), t_int.clone(), sp)?
+        .1;
+    let c3 = b
+        .emit_const(root, ConstVal::Int(Int::from(3)), t_int.clone(), sp)?
+        .1;
+    let c65 = b
+        .emit_const(root, ConstVal::Int(Int::from(65)), t_int.clone(), sp)?
+        .1;
+    let c_rocket = b
+        .emit_const(root, ConstVal::Int(Int::from(0x1F680)), t_int.clone(), sp)?
+        .1;
+    let c_bad_cp = b
+        .emit_const(root, ConstVal::Int(Int::from(0xD800)), t_int.clone(), sp)?
+        .1;
+    let s_hi = b
+        .emit_const(root, ConstVal::Str("  Ab,é🚀  ".into()), t_str.clone(), sp)?
+        .1;
+    let s_dup = b
+        .emit_const(root, ConstVal::Str("  Ab,é🚀  ".into()), t_str.clone(), sp)?
+        .1;
+    let s_comma = b
+        .emit_const(root, ConstVal::Str(",".into()), t_str.clone(), sp)?
+        .1;
+    let raw_bytes = b
+        .emit_const(root, ConstVal::Bytes(vec![65, 66]), t_bytes.clone(), sp)?
+        .1;
+    let f64_v = b
+        .emit_const(
+            root,
+            ConstVal::F64(CanonF64::new(3.75)),
+            EdgeFact::typed(T::F64),
+            sp,
+        )?
+        .1;
+    let f32_v = b
+        .emit_const(
+            root,
+            ConstVal::F32(CanonF32::new(1.5)),
+            EdgeFact::typed(T::F32),
+            sp,
+        )?
+        .1;
+
+    let cp_a = b
+        .emit_prim(root, P::StrFromCodepoint, &[c65], t_str.clone(), sp)?
+        .1;
+    let cp_r = b
+        .emit_prim(root, P::StrFromCodepoint, &[c_rocket], t_str.clone(), sp)?
+        .1;
+    let bad_cp = b
+        .emit_prim(root, P::StrFromCodepoint, &[c_bad_cp], t_str.clone(), sp)?
+        .1;
+    let bad_is_atom = b
+        .emit_prim(root, P::IsAnyAtom, &[bad_cp], t_bool.clone(), sp)?
+        .1;
+    let trimmed = b.emit_prim(root, P::StrTrim, &[s_hi], t_str.clone(), sp)?.1;
+    let _eq_dup = b
+        .emit_prim(root, P::Eq, &[s_hi, s_dup], t_bool.clone(), sp)?
+        .1;
+    let lowered = b
+        .emit_prim(root, P::StrLower, &[trimmed], t_str.clone(), sp)?
+        .1;
+    let uppered = b
+        .emit_prim(root, P::StrUpper, &[lowered], t_str.clone(), sp)?
+        .1;
+    let ch = b
+        .emit_prim(root, P::StrCharAt, &[uppered, c3], t_str.clone(), sp)?
+        .1;
+    let sl = b
+        .emit_prim(root, P::StrSlice, &[uppered, c0, c2], t_str.clone(), sp)?
+        .1;
+    let b0 = b
+        .emit_prim(root, P::StrByteAt, &[sl, c0], t_int.clone(), sp)?
+        .1;
+    let clen = b
+        .emit_prim(root, P::StrLen, &[trimmed], t_int.clone(), sp)?
+        .1;
+    let blen = b
+        .emit_prim(root, P::StrByteLen, &[trimmed], t_int.clone(), sp)?
+        .1;
+    let as_bytes = b
+        .emit_prim(root, P::StrBytes, &[sl], t_bytes.clone(), sp)?
+        .1;
+    let rt_str = b
+        .emit_prim(root, P::StrFromBytes, &[as_bytes], t_str.clone(), sp)?
+        .1;
+    let cps = b
+        .emit_prim(
+            root,
+            P::StrCodepoints,
+            &[sl],
+            EdgeFact::typed(T::Array(Box::new(T::Int))),
+            sp,
+        )?
+        .1;
+    let cps_sl = b
+        .emit_prim(
+            root,
+            P::ArraySlice,
+            &[cps, c0, c1],
+            EdgeFact::typed(T::Array(Box::new(T::Int))),
+            sp,
+        )?
+        .1;
+    let _cps_len = b
+        .emit_prim(root, P::ArrayLen, &[cps_sl], t_int.clone(), sp)?
+        .1;
+    let parts = b
+        .emit_prim(
+            root,
+            P::StrSplit,
+            &[trimmed, s_comma],
+            EdgeFact::typed(T::Array(Box::new(T::Str))),
+            sp,
+        )?
+        .1;
+    let p0 = b
+        .emit_prim(root, P::ArrayGet, &[parts, c0], t_str.clone(), sp)?
+        .1;
+
+    let bmk = b
+        .emit_prim(root, P::BytesMake, &[c65, b0], t_bytes.clone(), sp)?
+        .1;
+    let bcat = b
+        .emit_prim(root, P::BytesConcat, &[bmk, raw_bytes], t_bytes.clone(), sp)?
+        .1;
+    let bsl = b
+        .emit_prim(root, P::BytesSlice, &[bcat, c0, c2], t_bytes.clone(), sp)?
+        .1;
+    let _b_len = b.emit_prim(root, P::BytesLen, &[bsl], t_int.clone(), sp)?.1;
+    let _b_get = b
+        .emit_prim(root, P::BytesGet, &[bsl, c1], t_int.clone(), sp)?
+        .1;
+
+    let _ba = b
+        .emit_prim(root, P::BitAnd, &[c65, c3], t_int.clone(), sp)?
+        .1;
+    let _bo = b
+        .emit_prim(root, P::BitOr, &[c65, c2], t_int.clone(), sp)?
+        .1;
+    let _bx = b
+        .emit_prim(root, P::BitXor, &[c65, c1], t_int.clone(), sp)?
+        .1;
+    let _bn = b.emit_prim(root, P::BitNot, &[c0], t_int.clone(), sp)?.1;
+    let _bsl = b.emit_prim(root, P::Shl, &[c1, c3], t_int.clone(), sp)?.1;
+    let _bsr = b.emit_prim(root, P::Shr, &[c65, c1], t_int.clone(), sp)?.1;
+
+    let r_ex = b
+        .emit_prim(
+            root,
+            P::RangeMake { inclusive: false },
+            &[c0, c3],
+            t_int.clone(),
+            sp,
+        )?
+        .1;
+    let r_in = b
+        .emit_prim(
+            root,
+            P::RangeMake { inclusive: true },
+            &[c0, c2],
+            t_int.clone(),
+            sp,
+        )?
+        .1;
+    let r_op = b
+        .emit_prim(root, P::RangeMakeOpen, &[c1], t_int.clone(), sp)?
+        .1;
+    let _r_l = b
+        .emit_prim(root, P::RangeLen, &[r_ex], t_int.clone(), sp)?
+        .1;
+    let _r_g = b
+        .emit_prim(root, P::RangeGet, &[r_in, c1], t_int.clone(), sp)?
+        .1;
+    let _r_c = b
+        .emit_prim(root, P::RangeContains, &[r_op, c2], t_bool.clone(), sp)?
+        .1;
+    let _r_s = b
+        .emit_prim(root, P::RangeSlice, &[r_ex, c0, c2], t_int.clone(), sp)?
+        .1;
+
+    let ci = b
+        .emit_prim(root, P::CastToInt, &[f64_v], t_int.clone(), sp)?
+        .1;
+    let cs_i = b.emit_prim(root, P::CastToStr, &[ci], t_str.clone(), sp)?.1;
+    let cs_f32 = b
+        .emit_prim(root, P::CastF32ToStr, &[f32_v], t_str.clone(), sp)?
+        .1;
+    let cs_b = b
+        .emit_prim(root, P::CastToStr, &[bad_is_atom], t_str.clone(), sp)?
+        .1;
+    let _has_sq = b
+        .emit_prim(
+            root,
+            P::TargetHasIntrinsic(IntrinsicId::MathSqrt),
+            &[],
+            t_bool.clone(),
+            sp,
+        )?
+        .1;
+
+    let w1 = b
+        .emit_prim(root, P::AtomWrap(s_tag), &[clen], t_int.clone(), sp)?
+        .1;
+    let w2 = b
+        .emit_prim(root, P::AtomWrap(s_tag), &[clen, blen], t_int.clone(), sp)?
+        .1;
+    let _wt = b.emit_prim(root, P::AtomTag, &[w1], t_int.clone(), sp)?.1;
+    let _wp = b
+        .emit_prim(root, P::AtomPayload, &[w2], t_int.clone(), sp)?
+        .1;
+
+    let args_arr = b
+        .emit_prim(
+            root,
+            P::RecordGet(s_args),
+            &[m],
+            EdgeFact::typed(T::Array(Box::new(T::Str))),
+            sp,
+        )?
+        .1;
+    let arg1 = b
+        .emit_prim(root, P::ArrayGet, &[args_arr, c1], t_str.clone(), sp)?
+        .1;
+    let mut out = b
+        .emit_prim(root, P::Add, &[cp_a, cp_r], t_str.clone(), sp)?
+        .1;
+    for piece in [ch, rt_str, p0, cs_i, cs_f32, cs_b, arg1] {
+        out = b
+            .emit_prim(root, P::Add, &[out, piece], t_str.clone(), sp)?
+            .1;
+    }
+    let u0 = b.emit_const(root, ConstVal::Unit, t_unit.clone(), sp)?.1;
+    let _st = b.emit_port_call(
+        root,
+        s_stdout,
+        PortOp::Push,
+        &[u0, out],
+        &[EdgeFact::typed(T::State(s_stdout))],
+        sp,
+    )?;
+    b.set_region_results(root, &[u0])?;
+
+    let z = b.finish();
+    with_temporary_artifact(|path| {
+        compile_mlir(&z, &names, atoms, false, path)?;
+        let res = Command::new(path).arg("OK").output()?;
+        assert!(
+            res.status.success(),
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_eq!(String::from_utf8(res.stdout)?, "A🚀éABAb31.5trueOK");
+        Ok(())
+    })
 }

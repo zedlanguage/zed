@@ -5,15 +5,15 @@
 mod refine;
 
 use refine::{
-    AtomBits, UNTRACKED_BIT, compute_func_needs_stack_guard, compute_par_bool_inline,
-    else_body_uncaught_fact_mask, else_slot0_escape_mask, is_atom_union, is_static_bool,
-    is_static_gamma_selector, is_untyped_any, mark, mark_region_param, mark_slice,
+    AtomBits, UNTRACKED_BIT, compute_func_needs_stack_guard, compute_native_intrinsic_calls,
+    compute_par_bool_inline, else_body_uncaught_fact_mask, else_slot0_escape_mask, is_atom_union,
+    is_static_bool, is_static_gamma_selector, is_untyped_any, mark, mark_region_param, mark_slice,
     seed_lambda_taint,
 };
 use zed_ds::Id;
 use zed_zir::{
-    ApplyTarget, FuncId, IdSpan, ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId, ValueId,
-    ZirModule, ZirType,
+    ApplyTarget, ForkMode, FuncId, IdSpan, ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId,
+    ValueId, ZirModule, ZirType,
 };
 
 pub(crate) use crate::proof_fold::compute_region_has_calls;
@@ -52,6 +52,30 @@ struct SeedCtx<'a> {
     region_calls: &'a [bool],
     func_guarded: &'a [bool],
     par_bool_inline: &'a [bool],
+    native_intrinsic_calls: &'a [bool],
+}
+
+impl SeedCtx<'_> {
+    #[inline]
+    fn is_guarded(&self, fid: FuncId) -> bool {
+        self.func_guarded.get(fid.index()).copied().unwrap_or(true)
+    }
+
+    #[inline]
+    fn is_native_intrinsic(&self, nid: NodeId) -> bool {
+        self.native_intrinsic_calls
+            .get(nid.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn is_inline_par_bool(&self, nid: NodeId) -> bool {
+        self.par_bool_inline
+            .get(nid.index())
+            .copied()
+            .unwrap_or(false)
+    }
 }
 
 fn set_parent(parents: &mut [Option<RegionParent>], rid: RegionId, parent: RegionParent) {
@@ -206,23 +230,15 @@ fn seed_tainted_nodes(
     masks: &mut [u64],
     work: &mut Vec<ValueId>,
 ) {
-    let (region_calls, func_guarded) = (seeds.region_calls, seeds.func_guarded);
-    let is_inline = |n: NodeId| {
-        seeds
-            .par_bool_inline
-            .get(n.index())
-            .copied()
-            .unwrap_or(false)
-    };
     for (nid, node) in module.nodes.iter_enumerated() {
         let outs = module.node_outputs(nid).unwrap_or(&[]);
         match node.kind {
             NodeKind::Lambda {
                 body, param_count, ..
-            } => seed_lambda_taint(module, region_calls, (body, param_count), masks, work),
+            } => seed_lambda_taint(module, seeds.region_calls, (body, param_count), masks, work),
             NodeKind::ParBool {
                 full_scan: false, ..
-            } if !is_inline(nid) => mark_slice(outs, UNTRACKED_BIT, masks, work),
+            } if !seeds.is_inline_par_bool(nid) => mark_slice(outs, UNTRACKED_BIT, masks, work),
             NodeKind::Apply {
                 target: ApplyTarget::Indirect,
             }
@@ -235,7 +251,7 @@ fn seed_tainted_nodes(
             }
             NodeKind::Apply {
                 target: ApplyTarget::Direct(fid),
-            } if func_guarded.get(fid.index()).copied().unwrap_or(true) => {
+            } if seeds.is_guarded(fid) && !seeds.is_native_intrinsic(nid) => {
                 mark_slice(outs, UNTRACKED_BIT, masks, work);
             }
             NodeKind::ElseHandle {
@@ -265,15 +281,14 @@ fn seed_tainted_nodes(
                     mark_slice(outs, UNTRACKED_BIT, masks, work);
                 }
             }
-            NodeKind::Theta { body } => {
-                let cond_is_bool = module
+            NodeKind::Theta { body }
+                if !module
                     .regions
                     .get(body)
                     .and_then(|r| r.results.first())
-                    .is_some_and(|&c| is_static_bool(module, c));
-                if !cond_is_bool {
-                    mark_slice(outs, UNTRACKED_BIT, masks, work);
-                }
+                    .is_some_and(|&c| is_static_bool(module, c)) =>
+            {
+                mark_slice(outs, UNTRACKED_BIT, masks, work);
             }
             _ => {}
         }
@@ -283,6 +298,7 @@ fn seed_tainted_nodes(
 fn propagate_region_result(
     module: &ZirModule,
     graph: &ConsumerGraph,
+    seeds: &SeedCtx<'_>,
     atom_bits: &AtomBits,
     (rid, slot, bits): (RegionId, usize, u64),
     masks: &mut [u64],
@@ -291,7 +307,9 @@ fn propagate_region_result(
     match graph.region_parent.get(rid.index()).copied().flatten() {
         Some(RegionParent::Func(fid)) => {
             for &cnid in &graph.direct_calls[fid.index()] {
-                if let Some(&out) = module.node_outputs(cnid).and_then(|o| o.get(slot)) {
+                if !seeds.is_native_intrinsic(cnid)
+                    && let Some(&out) = module.node_outputs(cnid).and_then(|o| o.get(slot))
+                {
                     mark(out, bits, masks, work);
                 }
             }
@@ -336,6 +354,7 @@ fn propagate_region_result(
 
 fn propagate_node_consumer(
     module: &ZirModule,
+    seeds: &SeedCtx<'_>,
     (nid, input_slot, bits): (NodeId, u32, u64),
     masks: &mut [u64],
     work: &mut Vec<ValueId>,
@@ -368,7 +387,7 @@ fn propagate_node_consumer(
             let guarded = matches!(
                 node.kind,
                 NodeKind::ParFork {
-                    fork_mode: zed_zir::ForkMode::Guarded,
+                    fork_mode: ForkMode::Guarded,
                     ..
                 }
             );
@@ -402,6 +421,10 @@ fn propagate_node_consumer(
             if let Some(fdef) = module.funcs.get(callee_fid) {
                 mark_region_param(module, fdef.body, slot, bits, masks, work);
             }
+            if seeds.is_native_intrinsic(nid) {
+                let extra = u64::from(seeds.is_guarded(callee_fid)) * UNTRACKED_BIT;
+                mark_slice(outputs, bits | extra, masks, work);
+            }
         }
         _ => {}
     }
@@ -418,11 +441,13 @@ pub(crate) fn analyze_taint_and_calls(
     let region_has_calls = compute_region_has_calls(module, order);
     let func_guarded = compute_func_needs_stack_guard(module, rc_plan, &region_has_calls);
     let par_bool_inline = compute_par_bool_inline(module, order);
+    let native_intrinsic_calls = compute_native_intrinsic_calls(module);
     let graph = build_consumer_graph(module);
     let seeds = SeedCtx {
         region_calls: &region_has_calls,
         func_guarded: &func_guarded,
         par_bool_inline: &par_bool_inline,
+        native_intrinsic_calls: &native_intrinsic_calls,
     };
     let mut atom_bits = AtomBits::default();
     let mut masks = vec![0u64; module.values.len()];
@@ -436,6 +461,7 @@ pub(crate) fn analyze_taint_and_calls(
             propagate_region_result(
                 module,
                 &graph,
+                &seeds,
                 &atom_bits,
                 (rid, slot, bits),
                 &mut masks,
@@ -443,7 +469,7 @@ pub(crate) fn analyze_taint_and_calls(
             );
         }
         for &(nid, slot) in &graph.input_uses[vi] {
-            propagate_node_consumer(module, (nid, slot, bits), &mut masks, &mut work);
+            propagate_node_consumer(module, &seeds, (nid, slot, bits), &mut masks, &mut work);
         }
     }
     let forced_boxed = masks.into_iter().map(|m| m != 0).collect();

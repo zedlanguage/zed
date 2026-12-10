@@ -258,13 +258,16 @@ function assertAllNonWsScoped(tokens, label) {
 function verifyCoreConstructs() {
   const src = [
     "/// Doc comment",
+    "//> x + 1",
     "// Line comment",
     "//// Four-slash comment",
     "/* outer /* inner /* deep */ mid */ still_outer */ after_comment",
     's = "hi\\n\\r\\t\\\\\\"\\0\\$\\u{202E}\\q${x + { a: 1 }}";',
     'm = """\n  multi ${val}\n  """;',
     "nums = (0xFF_00, 0o755, 0b1010_0101, 1_000_000, 3r, 0.1r, 1.5e-2r, 1.0f64, 0.5f32, 2.0f16, 3.0bf16, 1e-5);",
-    "sym = (#ok, #_, @checked, @test);",
+    "sym = (#ok, #semantic, #_, @checked, @test);",
+    "dist: f64 with units(\"m\") = 1.0;",
+    "positional = 42;",
     "res = if cond then (e1) else e2;",
     "filt = for x in xs where x > 0 { .y = x; };",
     "loop { initial .acc: int = 0 with carryForward; .acc' = acc + 1; .val = pos'.x; .(a, b) = p; .{ k, v } = r; }",
@@ -282,6 +285,8 @@ function verifyCoreConstructs() {
   for (const [txt, sc, lbl] of [
     ["///", "punctuation.definition.comment.zed", "doc-punct"],
     [" Doc comment", "comment.line.documentation.zed", "doc"],
+    ["//>", "punctuation.definition.comment.zed", "watch-probe-punct"],
+    [" x + 1", "comment.line.watch-probe.zed", "watch-probe"],
     [" Line comment", "comment.line.double-slash.zed", "line"],
     ["// Four-slash comment", "comment.line.double-slash.zed", "four-slash"],
     [" still_outer ", "comment.block.zed", "nested-block"],
@@ -297,6 +302,9 @@ function verifyCoreConstructs() {
     ["1.0f64", "constant.numeric.float.zed", "f64"],
     ["3.0bf16", "constant.numeric.float.zed", "bf16"],
     ["ok", "constant.other.symbol.atom.zed", "atom"],
+    ["#semantic", "meta.attribute.semantic.zed", "semantic-atom"],
+    ["units", "support.type.units.zed", "units-clause"],
+    ["positional", "variable.other.zed", "retired-positional-ident"],
     ["checked", "entity.name.tag.annotation.zed", "annot"],
     ["then", "keyword.control.conditional.zed", "then"],
     ["where", "keyword.control.where.zed", "where"],
@@ -322,6 +330,8 @@ function verifyCoreConstructs() {
   }
   assertNotScope(tokens, "after_comment", "comment.block.zed", "after-block");
   assertNotScope(tokens, "// Four-slash comment", "comment.line.documentation.zed", "four-slash-not-doc");
+  assertNotScope(tokens, "positional", "keyword", "retired-positional-not-kw");
+  assertNotScope(tokens, "positional", "storage.modifier", "retired-positional-not-storage");
   const badNums = tokenize("bad = (0755, 1f64);").tokens;
   assertNotScope(badNums, "0755", "constant.numeric", "bad-octal");
   assertNotScope(badNums, "1f64", "constant.numeric", "bad-int-f64");

@@ -17,7 +17,7 @@ pub(crate) struct CacheOptions {
     pub no_cache: bool,
     /// Directory containing verified verdicts (overrides ZED_VERDICT_CACHE_DIR).
     #[arg(long)]
-    cache_dir: Option<PathBuf>,
+    pub(crate) cache_dir: Option<PathBuf>,
 }
 
 pub(crate) struct Cache {
@@ -68,6 +68,107 @@ impl Cache {
             &payload,
         )?)
     }
+
+    pub fn read_mutant(
+        &self,
+        key: Digest,
+        mem: &mut FastHashMap<Digest, MutantVerdict>,
+    ) -> Option<MutantVerdict> {
+        if self.bypass {
+            return None;
+        }
+        if let Some(&verdict) = mem.get(&key) {
+            return Some(verdict);
+        }
+        let (tag, _) = self.read(key)?;
+        let verdict = MutantVerdict::from_tag(&tag)?;
+        mem.insert(key, verdict);
+        Some(verdict)
+    }
+
+    pub fn write_mutant(
+        &self,
+        key: Digest,
+        verdict: MutantVerdict,
+        detail: &str,
+        mem: &mut FastHashMap<Digest, MutantVerdict>,
+    ) -> Result<()> {
+        self.write(key, verdict.as_tag(), detail)?;
+        mem.insert(key, verdict);
+        Ok(())
+    }
+}
+
+/// Persisted outcome of evaluating one boundary mutant against a pure test suite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MutantVerdict {
+    /// At least one selected test row or property failed on the mutant.
+    Killed,
+    /// All selected test rows and properties passed on the mutant.
+    Survived,
+    /// The mutant failed front-end checking or type-checking and was skipped.
+    Skipped,
+}
+
+impl MutantVerdict {
+    pub(crate) const fn as_tag(self) -> &'static str {
+        match self {
+            Self::Killed => "killed",
+            Self::Survived => "survived",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    pub(crate) fn from_tag(raw: &str) -> Option<Self> {
+        match raw {
+            "killed" => Some(Self::Killed),
+            "survived" => Some(Self::Survived),
+            "skipped" => Some(Self::Skipped),
+            _ => None,
+        }
+    }
+}
+
+/// Summary counters produced by cached mutation testing (`zedc test --mutate`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MutantSummary {
+    pub total: usize,
+    pub killed: usize,
+    pub survived: usize,
+    pub skipped: usize,
+    pub cached_hits: usize,
+    pub jit_compiles: usize,
+}
+
+impl MutantSummary {
+    pub(crate) fn record(&mut self, verdict: MutantVerdict) {
+        match verdict {
+            MutantVerdict::Killed => self.killed += 1,
+            MutantVerdict::Survived => self.survived += 1,
+            MutantVerdict::Skipped => self.skipped += 1,
+        }
+    }
+}
+
+/// Computes the domain-separated α-invariant cache key for one compiled mutant.
+pub(crate) fn mutant_verdict_key(
+    mutant_zir_alpha_hash: Digest,
+    test_suite_alpha_hash: Digest,
+    mode: SyntaxMode,
+    stack_limit: u32,
+    seed: u64,
+    trials: usize,
+) -> Digest {
+    let mut h = Hasher::new(Domain::Cert);
+    h.write_str("zedc.mutate.verdict.v1");
+    h.write_str(env!("CARGO_PKG_VERSION"));
+    h.write_digest(mutant_zir_alpha_hash);
+    h.write_digest(test_suite_alpha_hash);
+    h.write_bool(mode == SyntaxMode::DotAssign);
+    h.write_u32(stack_limit);
+    h.write_u64(seed);
+    h.write_u64(trials as u64);
+    h.finish()
 }
 
 fn checksum_for(key: &str, a: &str, b: &str) -> String {
@@ -117,6 +218,23 @@ impl UnitKeys {
         }
         for &n in salt {
             h.write_u64(n);
+        }
+        Some(h.finish())
+    }
+
+    /// Computes a deterministic α-invariant digest over the selected pure test
+    /// functions, returning `None` if any selected test is impure or missing.
+    pub fn suite_alpha_hash(&self, names: &[SymId]) -> Option<Digest> {
+        let mut digests = Vec::with_capacity(names.len());
+        for name in names {
+            digests.push(*self.pure.get(name)?);
+        }
+        digests.sort_unstable();
+        let mut h = Hasher::new(Domain::Cert);
+        h.write_str("zedc.mutate.suite.v1");
+        h.write_u64(digests.len() as u64);
+        for d in digests {
+            h.write_digest(d);
         }
         Some(h.finish())
     }

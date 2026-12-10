@@ -1,10 +1,11 @@
 //! Scheduled register transfers shared by the native and compute targets.
 #![forbid(unsafe_code)]
 use super::MlirLowerError as Error;
+use crate::tail_call::{FuncTailPlan, analyze_func_self_tail_calls_unopt};
 use std::collections::HashMap;
 use zed_zir::{
-    ApplyTarget, ConstVal, FuncId, ModuleRcPlan, NodeId, NodeKind as K, RegionId, ValueId,
-    ZirModule,
+    ApplyTarget, ConstVal, FuncId, ModuleRcPlan, NodeId, NodeKind as K, PortOp, RegionId, ValueId,
+    ZirModule, ZirType,
 };
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
@@ -38,29 +39,46 @@ pub(crate) struct Function {
 pub(crate) struct Program {
     pub functions: Vec<Function>,
     pub entry: usize,
+    pub str_pool: Vec<Vec<u8>>,
+    pub cli_entry: bool,
 }
 pub(super) struct Builder<'a, 'b> {
     pub z: &'a ZirModule,
     pub plan: &'a ModuleRcPlan,
     pub outlined: &'b mut Vec<RegionId>,
+    pub str_pool: &'b mut Vec<Vec<u8>>,
+    pub str_index: &'b mut HashMap<Vec<u8>, usize>,
     pub ops: Vec<Inst>,
     registers: HashMap<ValueId, Reg>,
     slots: usize,
     labels: usize,
     pub debug: bool,
+    pub host: bool,
+    tail: FuncTailPlan,
+    tail_loop: Option<(usize, Vec<Reg>)>,
 }
+/// Strict numerical/compute subset shared with GPU device lowering (`CUDA` / `SPIR-V`).
 pub(crate) fn program(z: &ZirModule, debug: bool) -> Result<Program> {
-    let entry = z.entry.ok_or(Error::Invalid("missing entry function"))?.0 as usize;
+    build_program(z, debug, false)
+}
+/// Full native CPU MLIR/LLVM subset including UTF-8 strings, `Bytes`, bitwise ops,
+/// `MainArgs`, `stdout`/`stderr` push ports, and self-tail-call loops.
+pub(crate) fn program_host(z: &ZirModule, debug: bool) -> Result<Program> {
+    build_program(z, debug, true)
+}
+fn validate_nodes(z: &ZirModule, host: bool) -> Result<()> {
     for (id, n) in z.nodes.iter_enumerated() {
-        if matches!(
-            n.kind,
-            K::PortCall { .. }
-                | K::Lambda { .. }
-                | K::DagSchedule { .. }
-                | K::Apply {
-                    target: ApplyTarget::Indirect
-                }
-        ) || matches!(n.kind,K::Prim(p) if !super::primitive::supported(p))
+        let port_bad = matches!(n.kind, K::PortCall { op, .. } if !host || op != PortOp::Push);
+        if port_bad
+            || matches!(
+                n.kind,
+                K::Lambda { .. }
+                    | K::DagSchedule { .. }
+                    | K::Apply {
+                        target: ApplyTarget::Indirect
+                    }
+            )
+            || matches!(n.kind, K::Prim(p) if !super::primitive::supported(p, host))
         {
             return Err(Error::Unsupported(id, n.kind));
         }
@@ -68,21 +86,46 @@ pub(crate) fn program(z: &ZirModule, debug: bool) -> Result<Program> {
     if !z.cryptosafe_funcs.is_empty() {
         return Err(Error::Invalid("cryptosafe lowering unavailable"));
     }
+    Ok(())
+}
+fn build_program(z: &ZirModule, debug: bool, host: bool) -> Result<Program> {
+    let entry = z.entry.ok_or(Error::Invalid("missing entry function"))?.0 as usize;
+    validate_nodes(z, host)?;
     let plan = zed_zir::plan_module_rc(z).map_err(|e| Error::Graph(e.to_string()))?;
     let mut outlined: Vec<_> = z.funcs.iter_enumerated().map(|(_, f)| f.body).collect();
+    let mut str_pool = Vec::new();
+    let mut str_index = HashMap::new();
     let mut functions = Vec::new();
+    let top_count = z.funcs.len();
     while let Some(&body) = outlined.get(functions.len()) {
+        let fidx = functions.len();
+        let tail = if host && fidx < top_count {
+            analyze_func_self_tail_calls_unopt(z, &plan, FuncId(fidx as u32), body)
+        } else {
+            FuncTailPlan::default()
+        };
         let mut b = Builder {
             z,
             plan: &plan,
             outlined: &mut outlined,
+            str_pool: &mut str_pool,
+            str_index: &mut str_index,
             ops: Vec::new(),
             registers: HashMap::new(),
             slots: 0,
             labels: 0,
             debug,
+            host,
+            tail,
+            tail_loop: None,
         };
         let params = b.declare(&z.regions.as_slice()[body.0 as usize].params);
+        if b.tail.has_self_tail() {
+            let lbl = b.label();
+            b.ops.push(Inst::Jump(lbl));
+            b.ops.push(Inst::Label(lbl));
+            b.tail_loop = Some((lbl, params.clone()));
+        }
         let result = b.region(body, 0)?;
         let [v] = result[..] else {
             return Err(Error::Invalid("expected one function result"));
@@ -94,10 +137,25 @@ pub(crate) fn program(z: &ZirModule, debug: bool) -> Result<Program> {
             slots: b.slots,
         });
     }
-    if !functions[entry].params.is_empty() {
-        return Err(Error::Invalid("entry requires main()"));
-    }
-    Ok(Program { functions, entry })
+    let entry_body = &z.regions.as_slice()[z.funcs.as_slice()[entry].body.0 as usize];
+    let cli_entry = match entry_body.params.as_slice() {
+        [] => false,
+        [p] if host
+            && matches!(
+                &z.edge_facts[p.0 as usize].ty,
+                ZirType::Record(_) | ZirType::Unknown
+            ) =>
+        {
+            true
+        }
+        _ => return Err(Error::Invalid("entry requires main()")),
+    };
+    Ok(Program {
+        functions,
+        entry,
+        str_pool,
+        cli_entry,
+    })
 }
 impl Builder<'_, '_> {
     pub fn label(&mut self) -> usize {
@@ -164,10 +222,10 @@ impl Builder<'_, '_> {
             }
             match n.kind {
                 K::Return => (),
-                K::Const(c) => self.ops.push(Inst::Copy(
-                    o[0],
-                    literal(&z.consts.as_slice()[c.0 as usize])?,
-                )),
+                K::Const(c) => {
+                    let arg = self.literal(&z.consts.as_slice()[c.0 as usize])?;
+                    self.ops.push(Inst::Copy(o[0], arg));
+                }
                 K::LoadParam { index } => self.ops.push(Inst::Copy(
                     o[0],
                     self.regs(&reg.params[index as usize..=index as usize])?[0].into(),
@@ -185,7 +243,18 @@ impl Builder<'_, '_> {
                 }
                 K::Apply {
                     target: ApplyTarget::Direct(FuncId(f)),
-                } => self.ops.push(Inst::Call(o[0], f as usize, a)),
+                } => self.emit_direct_call(id, f as usize, a, o[0]),
+                K::PortCall {
+                    port,
+                    op: PortOp::Push,
+                } if self.host => {
+                    let payload = *a.get(1).ok_or(Error::Invalid("missing port push value"))?;
+                    self.eval(
+                        o[0],
+                        "port_push",
+                        [Arg::Word(4, i64::from(port.0)), payload.into()],
+                    );
+                }
                 K::Prim(p) => self.primitive(id, p, &a, o[0])?,
                 k => self.control(k, id, &a, &o, depth + 1)?,
             }
@@ -195,21 +264,49 @@ impl Builder<'_, '_> {
         }
         self.regs(&reg.results)
     }
+    fn emit_direct_call(&mut self, id: NodeId, f: usize, a: Vec<Reg>, out: Reg) {
+        if self.tail.is_self_tail_apply(id)
+            && let Some((lbl, ref fparams)) = self.tail_loop
+        {
+            let fparams = fparams.clone();
+            let tmp: Vec<Reg> = (0..a.len()).map(|_| self.scratch()).collect();
+            self.assign(&tmp, &a);
+            self.assign(&fparams, &tmp);
+            self.ops.push(Inst::Jump(lbl));
+            let dead = self.label();
+            self.ops.push(Inst::Label(dead));
+        } else {
+            self.ops.push(Inst::Call(out, f, a));
+        }
+    }
     pub fn bind(&mut self, r: RegionId, a: &[Reg], d: usize) -> Result<Vec<Reg>> {
         let p = self.declare(&self.z.regions.as_slice()[r.0 as usize].params);
         self.assign(&p, a);
         self.region(r, d)
     }
-}
-fn literal(c: &ConstVal) -> Result<Arg> {
-    let (tag, bits) = match c {
-        ConstVal::Int(i) => (0, i.to_i64().ok_or(Error::Invalid("integer exceeds i64"))?),
-        ConstVal::Bool(b) => (1, i64::from(*b)),
-        ConstVal::F64(f) => (2, f.to_bits() as i64),
-        ConstVal::F32(f) => (3, i64::from(f.to_bits())),
-        ConstVal::Atom(a) => (4, i64::from(a.0)),
-        ConstVal::Unit => (5, 0),
-        _ => return Err(Error::Invalid("unsupported literal carrier")),
-    };
-    Ok(Arg::Word(tag, bits))
+    fn intern_bytes(&mut self, bytes: &[u8]) -> i64 {
+        let idx = if let Some(&existing) = self.str_index.get(bytes) {
+            existing
+        } else {
+            let next = self.str_pool.len();
+            self.str_pool.push(bytes.to_vec());
+            self.str_index.insert(bytes.to_vec(), next);
+            next
+        };
+        -(idx as i64) - 1
+    }
+    fn literal(&mut self, c: &ConstVal) -> Result<Arg> {
+        let (tag, bits) = match c {
+            ConstVal::Int(i) => (0, i.to_i64().ok_or(Error::Invalid("integer exceeds i64"))?),
+            ConstVal::Bool(b) => (1, i64::from(*b)),
+            ConstVal::F64(f) => (2, f.to_bits() as i64),
+            ConstVal::F32(f) => (3, i64::from(f.to_bits())),
+            ConstVal::Atom(a) => (4, i64::from(a.0)),
+            ConstVal::Unit => (5, 0),
+            ConstVal::Str(s) if self.host => (9, self.intern_bytes(s.as_bytes())),
+            ConstVal::Bytes(bs) if self.host => (10, self.intern_bytes(bs)),
+            _ => return Err(Error::Invalid("unsupported literal carrier")),
+        };
+        Ok(Arg::Word(tag, bits))
+    }
 }

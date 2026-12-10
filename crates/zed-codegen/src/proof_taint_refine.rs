@@ -20,9 +20,13 @@ use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_zir::{
-    EdgeFact, IdSpan, ModuleRcPlan, NodeId, NodeKind, Purity, RegionId, ValueId, ZirModule, ZirType,
+    ApplyTarget, EdgeFact, FuncId, IdSpan, IntrinsicId, ModuleRcPlan, NodeId, NodeKind, Purity,
+    RegionId, ValueId, ZirModule, ZirType,
 };
 
+use crate::intrinsics::{
+    TargetIntrinsicLowering, active_tier_for_func, effective_intrinsic_lowering, func_tier_index,
+};
 use crate::proof_fold::domain_fits_signed_i64;
 use crate::ssa_restitute::collect_needed_restitute_funcs;
 use crate::tail_call::tail_borrow::TailBorrowPlan;
@@ -100,6 +104,124 @@ pub(super) fn compute_func_needs_stack_guard(
         guarded[fid.index()] = region_has_non_tail_calls_unopt(module, fdef.body, &tail_plan);
     }
     guarded
+}
+
+const fn scalar_intrinsic_spec(id: IntrinsicId) -> Option<(usize, bool)> {
+    match id {
+        IntrinsicId::BitPopcount
+        | IntrinsicId::BitClz
+        | IntrinsicId::BitCtz
+        | IntrinsicId::BitBswap
+        | IntrinsicId::BitBitreverse => Some((1, false)),
+        IntrinsicId::BitRotl | IntrinsicId::BitRotr => Some((2, false)),
+        IntrinsicId::MathSqrt
+        | IntrinsicId::MathAbs
+        | IntrinsicId::MathFloor
+        | IntrinsicId::MathCeil
+        | IntrinsicId::MathTrunc
+        | IntrinsicId::MathRoundEven => Some((1, true)),
+        IntrinsicId::MathCopysign | IntrinsicId::MathMinIeee | IntrinsicId::MathMaxIeee => {
+            Some((2, true))
+        }
+        IntrinsicId::MathFma => Some((3, true)),
+        _ => None,
+    }
+}
+
+fn compute_region_direct_func_owner(module: &ZirModule) -> Vec<Option<FuncId>> {
+    let mut owners = vec![None; module.regions.len()];
+    let mut stack = Vec::new();
+    let mut tmp = Vec::new();
+    for (fid, fdef) in module.funcs.iter_enumerated() {
+        stack.push((fdef.body, fid));
+    }
+    while let Some((rid, fid)) = stack.pop() {
+        if let Some(slot) = owners.get_mut(rid.index()) {
+            *slot = Some(fid);
+        }
+        if let Some(reg) = module.regions.get(rid) {
+            for &nid in &reg.nodes {
+                if let Some(node) = module.nodes.get(nid) {
+                    tmp.clear();
+                    crate::ssa_lower_frame::push_child_regions(module, node.kind, &mut tmp);
+                    for &child in &tmp {
+                        stack.push((child, fid));
+                    }
+                }
+            }
+        }
+    }
+    owners
+}
+
+fn fact_matches_scalar_intrinsic(fact: Option<&EdgeFact>, is_math: bool) -> bool {
+    let Some(f) = fact.filter(|f| !f.needs_rc()) else {
+        return false;
+    };
+    if is_math {
+        f.ty == ZirType::F64
+    } else {
+        f.ty == ZirType::Int && f.domain.as_ref().is_some_and(domain_fits_signed_i64)
+    }
+}
+
+fn caller_lowers_intrinsic_natively(
+    module: &ZirModule,
+    caller_fid: FuncId,
+    id: IntrinsicId,
+) -> bool {
+    let tier = active_tier_for_func(module, caller_fid);
+    let in_cs = module.is_cryptosafe_func(caller_fid);
+    match effective_intrinsic_lowering(tier.arch, &tier, id, in_cs) {
+        TargetIntrinsicLowering::NativeInst { req_mask, .. } => {
+            func_tier_index(module, caller_fid) > 0
+                || (zed_rt::host_cpu_feature_mask() & req_mask) == req_mask
+        }
+        TargetIntrinsicLowering::FallbackToZedBody => false,
+    }
+}
+
+/// Returns, per `NodeId`, whether a direct `Apply` lowers straight-line to a
+/// hardware scalar `@intrinsic` instruction (zero software fallback recursion,
+/// zero `#stackOverflow` risk, respecting `@cryptosafe` DOIT/DIT/`Zkt` gating).
+pub(super) fn compute_native_intrinsic_calls(module: &ZirModule) -> Vec<bool> {
+    let mut exempt = vec![false; module.nodes.len()];
+    if module.intrinsics.is_empty() {
+        return exempt;
+    }
+    let owners = compute_region_direct_func_owner(module);
+    for (nid, node) in module.nodes.iter_enumerated() {
+        let NodeKind::Apply {
+            target: ApplyTarget::Direct(callee_fid),
+        } = node.kind
+        else {
+            continue;
+        };
+        let Some(id) = module.intrinsic_of(callee_fid) else {
+            continue;
+        };
+        let Some((arity, is_math)) = scalar_intrinsic_spec(id) else {
+            continue;
+        };
+        let Some(caller_fid) = owners.get(node.region.index()).copied().flatten() else {
+            continue;
+        };
+        if !caller_lowers_intrinsic_natively(module, caller_fid, id) {
+            continue;
+        }
+        let ins = module.node_inputs(nid).unwrap_or(&[]);
+        let outs = module.node_outputs(nid).unwrap_or(&[]);
+        if ins.len() == arity
+            && outs.len() == 1
+            && ins
+                .iter()
+                .all(|&v| fact_matches_scalar_intrinsic(module.edge_fact(v), is_math))
+            && fact_matches_scalar_intrinsic(module.edge_fact(outs[0]), is_math)
+        {
+            exempt[nid.index()] = true;
+        }
+    }
+    exempt
 }
 
 pub(super) fn is_untyped_any(module: &ZirModule, vid: ValueId) -> bool {

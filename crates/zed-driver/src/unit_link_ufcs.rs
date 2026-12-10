@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use zed_check::{check_module_source, lower_type_to_edge_fact};
+use zed_check::{CheckConfig, check_module_source_with_config, lower_type_to_edge_fact};
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{
@@ -11,10 +11,11 @@ use zed_resolve::{
     Resolution, ResolvedWorkspace, UnitId, Visibility, is_embedded_prelude_unary_func,
 };
 use zed_span::FileId;
+use zed_syntax::SyntaxMode;
 use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId};
 use zed_zir::ZirType;
 
-use crate::prelude::{PRELUDE_MANGLE_PREFIX, prepare_source_with_prelude};
+use crate::prelude::{PRELUDE_MANGLE_PREFIX, prepare_source_with_mode};
 use crate::unit_link_map::{LinkedSpanMap, apply_edits_tracked, record_unit_segments};
 use crate::unit_link_shims::OverloadShimRegistry;
 use crate::workspace_fs::find_ident_offset;
@@ -342,27 +343,36 @@ pub(crate) struct UnitDraftSpec<'a> {
     pub(crate) base_edits: Vec<(usize, usize, String)>,
 }
 
-/// Disambiguates [`FieldUfcsCandidate`] sites to exact monotone fixed-point.
+/// Disambiguates [`FieldUfcsCandidate`] sites to exact monotone fixed-point
+/// under the workspace's active [`SyntaxMode`].
 pub(crate) fn resolve_field_ufcs_rewrites(
     ws: &LoadedWorkspace,
     ctx: &LinkCtx<'_>,
     units: &[UnitDraftSpec<'_>],
     candidates: &[FieldUfcsCandidate],
     shims: &OverloadShimRegistry,
-    use_embedded_prelude: bool,
+    (use_embedded_prelude, syntax_mode): (bool, SyntaxMode),
 ) -> (String, LinkedSpanMap) {
     let (mut by_unit, mut is_ufcs) = (vec![Vec::new(); units.len()], vec![true; candidates.len()]);
     for (ci, c) in candidates.iter().enumerate() {
         by_unit[c.unit_idx].push(ci);
     }
+    let check_cfg = match syntax_mode {
+        SyntaxMode::Legacy => CheckConfig::UNIFORM_BLOCKS,
+        SyntaxMode::DotAssign => CheckConfig::DOT_ASSIGN,
+    };
     let mut seen_states = BTreeSet::from([is_ufcs.clone()]);
     loop {
         let (draft, cand_ends, span_map) =
             assemble_draft_mapped(ws, ctx, units, &by_unit, candidates, &is_ufcs, shims);
-        let prep = prepare_source_with_prelude(&draft, use_embedded_prelude);
+        let prep = prepare_source_with_mode(&draft, use_embedded_prelude, syntax_mode);
         let mut interner = Interner::new();
-        let (parsed, _, typed) =
-            check_module_source(FileId(0), prep.source.as_ref(), &mut interner);
+        let (parsed, _, typed) = check_module_source_with_config(
+            FileId(0),
+            prep.source.as_ref(),
+            &mut interner,
+            check_cfg,
+        );
         let (mut field_recv_by_end, count) = (
             FastHashMap::default(),
             u32::try_from(parsed.arena.expr_count()).unwrap_or(u32::MAX),
