@@ -8,7 +8,7 @@ use zed_num::{DEFAULT_CRT_MAX_BITS, Int};
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::arena_repr::{clip_int_domain_ge, nonneg_int_domain};
-use crate::empty::EmptyGoal;
+use crate::empty::{EmptyGoal, pop_answer};
 use crate::empty_fast::{FnParamLen, classify_fn_param_len};
 use crate::error::TypeRefusal;
 use crate::int_set::int_diff_is_empty;
@@ -34,7 +34,7 @@ pub(crate) fn step_array_partition(
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
     if let Some(cand_len) = st.pending_len.take() {
-        if vals.pop().unwrap_or(false) {
+        if pop_answer(vals)? {
             st.covered_lens.push(cand_len);
         } else {
             st.partial_neg_count += 1;

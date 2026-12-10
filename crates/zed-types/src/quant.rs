@@ -81,13 +81,13 @@ pub enum QuantTypeError {
         /// Provided group/block size.
         size: u32,
     },
-    /// OCP MX v1.0 requires `block: 32`, `type: #e8m0`, and an MX-compatible element format.
+    /// OCP MX v1.0 requires `block: 32`, `scaleType: #e8m0`, and an MX-compatible element format.
     #[error("invalid OCP MX specification: {detail}")]
     InvalidMxSpec {
         /// Specific violated MX constraint.
         detail: String,
     },
-    /// NVFP4 requires `elem: #fp4_e2m1`, `block: 16`, `type: #fp8_e4m3`, and `outer: f32`.
+    /// NVFP4 requires `elem: #fp4_e2m1`, `block: 16`, `scaleType: #fp8_e4m3`, and `outer: f32`.
     #[error("invalid NVFP4 specification: {detail}")]
     InvalidNvFp4Spec {
         /// Specific violated NVFP4 constraint.

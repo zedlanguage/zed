@@ -11,15 +11,76 @@ use crate::coll_rules::{LookupOutcome, MissAtomKind};
 use crate::dnf::{IntSet, normalize_dnf};
 use crate::subtype::{is_disjoint, is_equiv, is_subtype};
 
+enum LookupStep {
+    Enter(TypeId),
+    Emit(LookupOutcome),
+    FinishUnion(Box<[TypeId]>),
+    FinishInter(usize),
+}
+
 /// Classifies an indexing operation `recv_ty[key_ty]` according to Zed's
 /// lookup miss-atom law (total on `L`, compile error disjoint from `U`,
 /// `#outOfBounds` on contiguous integer intervals/arrays/bytes/ranges,
-/// `#notFound` on general maps and sets).
+/// `#notFound` on general maps and sets), strictly iteratively with zero
+/// native call-stack recursion.
 pub fn classify_lookup(arena: &mut TypeArena, recv_ty: TypeId, key_ty: TypeId) -> LookupOutcome {
+    let mut work = vec![LookupStep::Enter(recv_ty)];
+    let mut results: Vec<LookupOutcome> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            LookupStep::Emit(outcome) => results.push(outcome),
+            LookupStep::Enter(id) => step_enter_lookup(arena, id, key_ty, &mut work, &mut results),
+            LookupStep::FinishUnion(arms) => {
+                let start = results.len().saturating_sub(arms.len());
+                let sub: Vec<LookupOutcome> = results.drain(start..).collect();
+                results.push(combine_union_outcomes(arena, &arms, &sub));
+            }
+            LookupStep::FinishInter(count) => {
+                let start = results.len().saturating_sub(count);
+                let sub: Vec<LookupOutcome> = results.drain(start..).collect();
+                results.push(combine_inter_outcomes(arena, &sub));
+            }
+        }
+    }
+    results.pop().unwrap_or(LookupOutcome::InvalidReceiver)
+}
+
+fn step_enter_lookup(
+    arena: &mut TypeArena,
+    recv_ty: TypeId,
+    key_ty: TypeId,
+    work: &mut Vec<LookupStep>,
+    results: &mut Vec<LookupOutcome>,
+) {
     let recv_ty = crate::mu::unfold_head(arena, recv_ty).unwrap_or(recv_ty);
     let Some(node) = arena.get(recv_ty).cloned() else {
-        return LookupOutcome::InvalidReceiver;
+        results.push(LookupOutcome::InvalidReceiver);
+        return;
     };
+    match node {
+        TypeNode::Union(arms) => {
+            if arms.is_empty() {
+                results.push(LookupOutcome::InvalidReceiver);
+                return;
+            }
+            work.push(LookupStep::FinishUnion(arms.clone()));
+            for &arm in arms.iter().rev() {
+                work.push(LookupStep::Enter(arm));
+            }
+        }
+        TypeNode::Inter(arms) => schedule_inter_lookup(arena, &arms, key_ty, work, results),
+        TypeNode::Diff(lhs, rhs) => {
+            if let Some((elem, len)) = narrow_array_with_negations(arena, lhs, &[rhs]) {
+                results.push(classify_array_lookup(arena, elem, len.as_ref(), key_ty));
+            } else {
+                work.push(LookupStep::Enter(lhs));
+            }
+        }
+        other => results.push(classify_leaf_lookup(arena, other, key_ty)),
+    }
+}
+
+fn classify_leaf_lookup(arena: &mut TypeArena, node: TypeNode, key_ty: TypeId) -> LookupOutcome {
     match node {
         TypeNode::Array { elem, len } => classify_array_lookup(arena, elem, len.as_ref(), key_ty),
         TypeNode::Bytes => classify_bytes_lookup(arena, key_ty),
@@ -58,9 +119,6 @@ pub fn classify_lookup(arena: &mut TypeArena, recv_ty: TypeId, key_ty: TypeId) -
             }
         }
         TypeNode::Record(rec) => classify_record_lookup(arena, &rec, key_ty),
-        TypeNode::Union(arms) => classify_union_lookup(arena, &arms, key_ty),
-        TypeNode::Inter(arms) => classify_inter_lookup(arena, &arms, key_ty),
-        TypeNode::Diff(lhs, rhs) => classify_diff_lookup(arena, lhs, rhs, key_ty),
         TypeNode::Any => LookupOutcome::Fallible {
             val: arena.any,
             miss: MissAtomKind::OutOfBounds,
@@ -105,16 +163,17 @@ fn classify_record_lookup(
     }
 }
 
-fn classify_union_lookup(arena: &mut TypeArena, arms: &[TypeId], key_ty: TypeId) -> LookupOutcome {
-    if arms.is_empty() {
-        return LookupOutcome::InvalidReceiver;
-    }
+fn combine_union_outcomes(
+    arena: &mut TypeArena,
+    arms: &[TypeId],
+    outcomes: &[LookupOutcome],
+) -> LookupOutcome {
     let mut vals = Vec::new();
     let mut all_total = true;
     let mut all_miss = true;
     let mut miss_kind: Option<MissAtomKind> = None;
-    for &arm in arms {
-        match classify_lookup(arena, arm, key_ty) {
+    for (&arm, &outcome) in arms.iter().zip(outcomes) {
+        match outcome {
             LookupOutcome::InvalidReceiver => return LookupOutcome::InvalidReceiver,
             LookupOutcome::Total(v) => {
                 vals.push(v);
@@ -146,7 +205,13 @@ fn classify_union_lookup(arena: &mut TypeArena, arms: &[TypeId], key_ty: TypeId)
     }
 }
 
-fn classify_inter_lookup(arena: &mut TypeArena, arms: &[TypeId], key_ty: TypeId) -> LookupOutcome {
+fn schedule_inter_lookup(
+    arena: &mut TypeArena,
+    arms: &[TypeId],
+    key_ty: TypeId,
+    work: &mut Vec<LookupStep>,
+    results: &mut Vec<LookupOutcome>,
+) {
     let mut neg_inners = Vec::new();
     let mut pos_arms = Vec::new();
     for &arm in arms {
@@ -156,18 +221,35 @@ fn classify_inter_lookup(arena: &mut TypeArena, arms: &[TypeId], key_ty: TypeId)
             pos_arms.push(arm);
         }
     }
+    if pos_arms.is_empty() {
+        results.push(LookupOutcome::InvalidReceiver);
+        return;
+    }
+    let mut steps = Vec::with_capacity(pos_arms.len());
+    for arm in pos_arms {
+        if !neg_inners.is_empty()
+            && let Some((elem, len)) = narrow_array_with_negations(arena, arm, &neg_inners)
+        {
+            steps.push(LookupStep::Emit(classify_array_lookup(
+                arena,
+                elem,
+                len.as_ref(),
+                key_ty,
+            )));
+        } else {
+            steps.push(LookupStep::Enter(arm));
+        }
+    }
+    work.push(LookupStep::FinishInter(steps.len()));
+    work.extend(steps.into_iter().rev());
+}
+
+fn combine_inter_outcomes(arena: &mut TypeArena, outcomes: &[LookupOutcome]) -> LookupOutcome {
     let mut vals = Vec::new();
     let mut any_valid = false;
     let mut any_total = false;
     let mut miss_kind: Option<MissAtomKind> = None;
-    for arm in pos_arms {
-        let outcome = if !neg_inners.is_empty()
-            && let Some(narrowed) = narrow_array_with_negations(arena, arm, &neg_inners)
-        {
-            classify_array_lookup(arena, narrowed.0, narrowed.1.as_ref(), key_ty)
-        } else {
-            classify_lookup(arena, arm, key_ty)
-        };
+    for &outcome in outcomes {
         match outcome {
             LookupOutcome::InvalidReceiver => {}
             LookupOutcome::AlwaysMiss => return LookupOutcome::AlwaysMiss,
@@ -195,18 +277,6 @@ fn classify_inter_lookup(arena: &mut TypeArena, arms: &[TypeId], key_ty: TypeId)
             miss: miss_kind.unwrap_or(MissAtomKind::NotFound),
         }
     }
-}
-
-fn classify_diff_lookup(
-    arena: &mut TypeArena,
-    lhs: TypeId,
-    rhs: TypeId,
-    key_ty: TypeId,
-) -> LookupOutcome {
-    if let Some((elem, len)) = narrow_array_with_negations(arena, lhs, &[rhs]) {
-        return classify_array_lookup(arena, elem, len.as_ref(), key_ty);
-    }
-    classify_lookup(arena, lhs, key_ty)
 }
 
 fn narrow_array_with_negations(

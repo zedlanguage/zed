@@ -272,7 +272,7 @@ fn validate_mx(
     }
     if scale_type != ScaleCarrier::E8M0 {
         return Err(QuantTypeError::InvalidMxSpec {
-            detail: format!("OCP MX v1.0 requires `type: #e8m0`, got {scale_type}"),
+            detail: format!("OCP MX v1.0 requires `scaleType: #e8m0`, got {scale_type}"),
         });
     }
     if !elem.is_ocp_mx_elem() {
@@ -301,7 +301,7 @@ fn validate_nvfp4(
     }
     if scale_type != ScaleCarrier::Fp8E4M3 {
         return Err(QuantTypeError::InvalidNvFp4Spec {
-            detail: format!("NVFP4 requires `type: #fp8_e4m3`, got {scale_type}"),
+            detail: format!("NVFP4 requires `scaleType: #fp8_e4m3`, got {scale_type}"),
         });
     }
     if outer_type != ScaleCarrier::F32 {
@@ -313,6 +313,9 @@ fn validate_nvfp4(
 }
 
 fn ceil_div_u64(n: u64, d: u64) -> Option<u64> {
+    if d == 0 {
+        return None;
+    }
     if n == 0 {
         Some(0)
     } else {

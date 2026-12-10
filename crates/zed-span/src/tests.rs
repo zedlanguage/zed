@@ -301,3 +301,27 @@ fn span_error_displays_clear_messages() {
     assert!(!crate::line_index::is_valid_source_len(u32::MAX as usize));
     assert_eq!(LineIndex::try_new("a\rb\r\nc").unwrap().line_count(), 3);
 }
+
+#[test]
+fn clamp_source_len_preserves_utf8_and_crlf_boundaries() {
+    use crate::line_index::clamp_source_len;
+
+    assert_eq!(clamp_source_len("abc", 10), 3);
+    assert_eq!(clamp_source_len("abc", 3), 3);
+    assert_eq!(clamp_source_len("abc", 2), 2);
+    assert_eq!(clamp_source_len("abc", 0), 0);
+
+    // Mid-UTF-8 scalar (2-byte `α` at 1..3, 4-byte `😀` at 3..7) snaps downward.
+    let utf8 = "aα😀b";
+    assert_eq!(clamp_source_len(utf8, 2), 1);
+    assert_eq!(clamp_source_len(utf8, 3), 3);
+    assert_eq!(clamp_source_len(utf8, 5), 3);
+    assert_eq!(clamp_source_len(utf8, 6), 3);
+    assert_eq!(clamp_source_len(utf8, 7), 7);
+
+    // Never splits a `\r\n` pair; bare `\r` at boundary is kept intact.
+    assert_eq!(clamp_source_len("a\r\nb", 2), 1);
+    assert_eq!(clamp_source_len("a\r\nb", 3), 3);
+    assert_eq!(clamp_source_len("\r\n", 1), 0);
+    assert_eq!(clamp_source_len("a\rb", 2), 2);
+}

@@ -57,8 +57,13 @@ impl FiniteLattice {
         narrow: Option<Vec<u16>>,
     ) -> Result<Self, FacetError> {
         let n = elem_names.len();
-        if n == 0 || n > usize::from(u16::MAX) {
+        if n == 0 {
             return Err(FacetError::EmptyLattice);
+        }
+        if n > usize::from(u16::MAX) {
+            return Err(bad_table(format!(
+                "finite lattice with {n} elements exceeds u16::MAX elements"
+            )));
         }
         let n_sq = n.saturating_mul(n);
         if usize::from(top) >= n {

@@ -31,11 +31,19 @@ pub(crate) struct LineEvent {
 }
 
 /// Resolves a label's half-open byte span against `file` into visual line/byte bounds.
+///
+/// Clamps manually constructed inverted spans (`end < start`) to `start` so
+/// labels are never silently dropped during line-event emission.
 pub(crate) fn resolve_label<'a>(label: &'a Label, file: &SourceFile) -> ResolvedLabel<'a> {
+    let clamped_end_pos = if label.span.end.0 < label.span.start.0 {
+        label.span.start
+    } else {
+        label.span.end
+    };
     let start = file.line_col(label.span.start);
-    let raw_end = file.line_col(label.span.end);
+    let raw_end = file.line_col(clamped_end_pos);
     let start_byte = label.span.start.as_usize().min(file.text().len());
-    let raw_end_byte = label.span.end.as_usize().min(file.text().len());
+    let raw_end_byte = clamped_end_pos.as_usize().min(file.text().len());
     // Half-open `[start, end)` ending right after `\n` (col 1 of next line) visually
     // terminates at the end of the previous line in O(1) via `line_byte_range`.
     let (end_line, end_byte) = if raw_end.line > start.line && raw_end.col == 1 {

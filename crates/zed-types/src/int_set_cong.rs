@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use zed_domains::{Bound, Congruence, DomainProduct, FiniteSet, IntDomain, Interval};
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::{DEFAULT_CRT_MAX_BITS, Int, Rat, floor_div};
 
 use crate::error::TypeRefusal;
@@ -225,6 +225,7 @@ fn check_strict_residual(
             ));
         }
     }
+    dedup_congruences(&mut full_effs);
     if partial.is_empty() {
         return uniform_segment_covered(iv, cong, &full_effs, neg_finite);
     }
@@ -307,6 +308,7 @@ impl SweepCtx<'_> {
         for &idx in active {
             effs.push(self.partial[idx].1.clone());
         }
+        dedup_congruences(&mut effs);
         if let Some(v) = red.interval.as_singleton() {
             return self.neg_finite.contains(v) || effs.iter().any(|c| c.contains(v));
         }
@@ -373,6 +375,14 @@ fn finite_only_progression_covered(
     }
     let hits = in_range.iter().filter(|x| cong.contains(x)).count() as u64;
     Int::from(hits) >= total
+}
+
+fn dedup_congruences(congs: &mut Vec<Congruence>) {
+    if congs.len() <= 1 {
+        return;
+    }
+    let mut seen: FastHashSet<Congruence> = FastHashSet::default();
+    congs.retain(|c| seen.insert(c.clone()));
 }
 
 fn bounded_union_bound_lt_total(

@@ -49,7 +49,14 @@ impl SymSet {
     }
 
     /// Inserts `id` into the set. Returns `true` if `id` was newly added.
+    ///
+    /// Ignores the reserved `SymId(u32::MAX)` overflow sentinel (returning `false`
+    /// without allocating) so overflow sentinels from [`crate::StringInterner::intern`]
+    /// cannot trigger a 512 MiB bitset resize.
     pub fn insert(&mut self, id: SymId) -> bool {
+        if id.0 == u32::MAX {
+            return false;
+        }
         let (word_idx, mask) = word_and_mask(id);
         if word_idx >= self.words.len() {
             self.words.resize(word_idx + 1, 0);
@@ -371,5 +378,16 @@ mod tests {
         assert!(multi.has_any_in_range(SymId(11), SymId(199)));
         assert!(multi.has_any_in_range(SymId(131), SymId(250)));
         assert!(!multi.has_any_in_range(SymId(131), SymId(249)));
+    }
+
+    #[test]
+    fn insert_rejects_u32_max_sentinel_without_allocating() {
+        let mut set = SymSet::new();
+        assert!(!set.insert(SymId(u32::MAX)));
+        assert!(set.is_empty());
+        assert!(!set.contains(SymId(u32::MAX)));
+        assert!(!set.remove(SymId(u32::MAX)));
+        assert!(set.insert(SymId(2)));
+        assert!(set.contains(SymId(2)));
     }
 }

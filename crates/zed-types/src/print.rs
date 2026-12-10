@@ -18,7 +18,7 @@ use crate::print_doc::{
     format_float_domain, format_int_domain, sorted_record_fields_for_print, wrap_if,
 };
 pub use crate::print_doc::{TyDoc, TypeDiffDoc};
-use crate::print_mu::{MuPrintCtx, choose_mu_binder_name, enter_mu_group, finish_mu_group};
+use crate::print_mu::{MuPrintCtx, enter_mu_group, finish_mu_group};
 use crate::print_sort::finish_assoc_op;
 use crate::subtype::is_subtype;
 
@@ -162,9 +162,7 @@ fn build_doc_iterative(arena: &TypeArena, interner: &Interner, root: TypeId) -> 
                 out.push((doc, PREC_DIFF));
             }
             BuildStep::FinishMu(binder) => {
-                if let Some(popped) = mu_ctx.binders.pop() {
-                    mu_ctx.active_binders.remove(&popped);
-                }
+                mu_ctx.pop_single_binder();
                 let (body_doc, _) = pop_doc(&mut out);
                 out.push((
                     TyDoc::Seq(vec![TyDoc::Text(format!("mu {binder}. ")), body_doc]),
@@ -307,14 +305,7 @@ fn enter_node(
             out.push((TyDoc::Text(text), PREC_ATOM));
         }
         TypeNode::Mu { name, body } => {
-            let chosen = choose_mu_binder_name(
-                interner,
-                *name,
-                mu_ctx.binders.len(),
-                &mu_ctx.active_binders,
-            );
-            mu_ctx.active_binders.insert(chosen.clone());
-            mu_ctx.binders.push(chosen.clone());
+            let chosen = mu_ctx.push_single_binder(interner, *name);
             work.push(BuildStep::FinishMu(chosen));
             work.push(BuildStep::Enter(*body));
         }

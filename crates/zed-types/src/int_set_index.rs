@@ -250,6 +250,9 @@ fn split_bounded_mod_map(
 }
 
 pub(crate) fn count_class_in_interval(lo: &Int, hi: &Int, m: &Int, r: &Int) -> Int {
+    if m.is_zero() {
+        return Int::from(u64::from(r >= lo && r <= hi));
+    }
     let offset = r.sub(lo).rem_positive(m).unwrap_or_default();
     let first = lo.add(&offset);
     if first > *hi {
@@ -330,6 +333,9 @@ pub(crate) fn divisor_chain_fresh_classes(
 pub(crate) fn combined_density_lt_one(base: &Congruence, effective: &[Congruence]) -> bool {
     let mut sum = Rat::zero();
     for c in effective {
+        if c.modulus.is_zero() {
+            continue;
+        }
         let Ok(step) = floor_div(&c.modulus, &base.modulus) else {
             return false;
         };
@@ -342,4 +348,40 @@ pub(crate) fn combined_density_lt_one(base: &Congruence, effective: &[Congruence
         }
     }
     sum < Rat::one()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_class_and_density_handle_singleton_zero_modulus() {
+        let lo = Int::from(10);
+        let hi = Int::from(20);
+        let zero = Int::zero();
+        assert_eq!(
+            count_class_in_interval(&lo, &hi, &zero, &Int::from(9)),
+            Int::zero()
+        );
+        assert_eq!(
+            count_class_in_interval(&lo, &hi, &zero, &Int::from(10)),
+            Int::one()
+        );
+        assert_eq!(
+            count_class_in_interval(&lo, &hi, &zero, &Int::from(15)),
+            Int::one()
+        );
+        assert_eq!(
+            count_class_in_interval(&lo, &hi, &zero, &Int::from(20)),
+            Int::one()
+        );
+        assert_eq!(
+            count_class_in_interval(&lo, &hi, &zero, &Int::from(21)),
+            Int::zero()
+        );
+
+        let base = Congruence::new(Int::from(2), Int::zero());
+        let eff = [Congruence::singleton(Int::from(4))];
+        assert!(combined_density_lt_one(&base, &eff));
+    }
 }

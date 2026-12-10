@@ -356,21 +356,45 @@ impl FacetArg {
 
 impl fmt::Display for FacetArg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unit => f.write_str("()"),
-            Self::Bool(b) => write!(f, "{b}"),
-            Self::Int(n) => write!(f, "{n}"),
-            Self::Atom(a) => write!(f, "#{a}"),
-            Self::Str(s) => write!(f, "\"{s}\""),
-            Self::LatticeElem(e) => write!(f, "e{e}"),
-            Self::List(xs) => {
-                let parts: Vec<String> = xs.iter().map(ToString::to_string).collect();
-                write!(f, "[{}]", parts.join(", "))
-            }
-            Self::Named(fs) => {
-                let parts: Vec<String> = fs.iter().map(|(k, v)| format!("{k}: {v}")).collect();
-                write!(f, "({})", parts.join(", "))
+        enum Step<'a> {
+            Arg(&'a FacetArg),
+            Str(&'static str),
+            Key(&'a str),
+        }
+        let mut stack = vec![Step::Arg(self)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Str(s) => f.write_str(s)?,
+                Step::Key(k) => write!(f, "{k}: ")?,
+                Step::Arg(Self::Unit) => f.write_str("()")?,
+                Step::Arg(Self::Bool(b)) => write!(f, "{b}")?,
+                Step::Arg(Self::Int(n)) => write!(f, "{n}")?,
+                Step::Arg(Self::Atom(a)) => write!(f, "#{a}")?,
+                Step::Arg(Self::Str(s)) => write!(f, "\"{s}\"")?,
+                Step::Arg(Self::LatticeElem(e)) => write!(f, "e{e}")?,
+                Step::Arg(Self::List(xs)) => {
+                    f.write_str("[")?;
+                    stack.push(Step::Str("]"));
+                    for (i, item) in xs.iter().enumerate().rev() {
+                        stack.push(Step::Arg(item));
+                        if i > 0 {
+                            stack.push(Step::Str(", "));
+                        }
+                    }
+                }
+                Step::Arg(Self::Named(fs)) => {
+                    f.write_str("(")?;
+                    stack.push(Step::Str(")"));
+                    for (i, (k, v)) in fs.iter().enumerate().rev() {
+                        stack.push(Step::Arg(v));
+                        stack.push(Step::Key(k));
+                        if i > 0 {
+                            stack.push(Step::Str(", "));
+                        }
+                    }
+                }
             }
         }
+        Ok(())
     }
 }

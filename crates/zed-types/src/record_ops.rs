@@ -116,7 +116,7 @@ pub fn record_with_fields(
         return Some(root);
     }
     let mut sorted: Vec<(SymId, TypeId)> = updates.to_vec();
-    sorted.sort_unstable_by_key(|(s, _)| *s);
+    sorted.sort_by_key(|(s, _)| *s);
     sorted.dedup_by_key(|(s, _)| *s);
 
     let mut work = vec![WithStep::Enter(root)];

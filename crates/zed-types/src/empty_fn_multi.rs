@@ -2,7 +2,7 @@
 //! subtracted by negative arrows.
 
 use crate::arena::{TypeArena, TypeId};
-use crate::empty::EmptyGoal;
+use crate::empty::{EmptyGoal, pop_answer};
 use crate::empty_fn::{
     empty_domain_ret_goal, fast_params_carrier_disjoint, params_all_disjoint_goal,
     params_covered_by_union, params_disjoint_goal, params_empty_goal, params_sub_goal,
@@ -146,7 +146,7 @@ fn step_pair_conflict(
         }
         return finish_pair_conflicts(state, stack, vals);
     }
-    if !vals.pop().unwrap_or(false) {
+    if !pop_answer(vals)? {
         state.phase = FnPhase::CheckPairConflict {
             i,
             j: j + 1,
@@ -195,7 +195,7 @@ fn step_all_ret_empty(
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    if !vals.pop().unwrap_or(false) {
+    if !pop_answer(vals)? {
         return start_neg_arrows(state, 0, stack, vals);
     }
     let all_overlap = params_all_overlap_goal(&state.pos_arrows);
@@ -210,7 +210,7 @@ fn step_all_dom_disjoint(
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    if vals.pop().unwrap_or(false) {
+    if pop_answer(vals)? {
         vals.push(true);
         return Ok(());
     }
@@ -263,7 +263,7 @@ fn step_neg_arrow(
             )
         }
         NegArrowStep::AwaitDomainEmpty => {
-            if vals.pop().unwrap_or(false) {
+            if pop_answer(vals)? {
                 let g = empty_domain_ret_goal(
                     &state.pos_arrows,
                     state.has_overlap,
@@ -275,7 +275,7 @@ fn step_neg_arrow(
             push_neg_step(state, neg_idx, NegArrowStep::AwaitDomainCover, cover, stack)
         }
         NegArrowStep::AwaitDomainCover => {
-            if !vals.pop().unwrap_or(false) {
+            if !pop_answer(vals)? {
                 return start_neg_arrows(state, neg_idx + 1, stack, vals);
             }
             let ov = params_overlap_goal(&state.neg_arrows[neg_idx].0, &state.pos_arrows[0].0);
@@ -300,7 +300,7 @@ fn step_neg_arrow(
             step_check_overlap(state, neg_idx, active, idx, stack, vals)
         }
         NegArrowStep::AwaitInterRet => {
-            if vals.pop().unwrap_or(false) {
+            if pop_answer(vals)? {
                 vals.push(true);
                 Ok(())
             } else {
@@ -334,7 +334,7 @@ fn step_find_active(
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    if vals.pop().unwrap_or(false) {
+    if pop_answer(vals)? {
         active.push(pos_idx);
     }
     let next = pos_idx + 1;
@@ -348,15 +348,13 @@ fn step_find_active(
             stack,
         );
     }
-    if active.is_empty() {
-        let g = empty_domain_ret_goal(
-            &state.pos_arrows,
-            state.has_overlap,
-            state.neg_arrows[neg_idx].1,
-        );
-        return push_neg_step(state, neg_idx, NegArrowStep::AwaitInterRet, g, stack);
-    }
-    let sub_ret = EmptyGoal::Subtype(state.pos_arrows[active[0]].1, state.neg_arrows[neg_idx].1);
+    let Some(&first_active) = active.first() else {
+        return start_neg_arrows(state, neg_idx + 1, stack, vals);
+    };
+    let sub_ret = EmptyGoal::Subtype(
+        state.pos_arrows[first_active].1,
+        state.neg_arrows[neg_idx].1,
+    );
     push_neg_step(
         state,
         neg_idx,
@@ -375,7 +373,7 @@ fn step_check_ret(
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    if vals.pop().unwrap_or(false) {
+    if pop_answer(vals)? {
         let next = idx + 1;
         if next < active.len() {
             let sub_ret = EmptyGoal::Subtype(
@@ -422,7 +420,7 @@ fn step_check_disjoint(
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    if !vals.pop().unwrap_or(false) {
+    if !pop_answer(vals)? {
         loop {
             if b + 1 < active.len() {
                 b += 1;
@@ -471,7 +469,7 @@ fn step_check_overlap(
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    if !vals.pop().unwrap_or(false) {
+    if !pop_answer(vals)? {
         return Err(TypeRefusal::overlapping_arrow_intersection(active.len()));
     }
     let next = idx + 1;

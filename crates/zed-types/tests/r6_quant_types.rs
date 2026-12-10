@@ -327,7 +327,7 @@ fn quant_spec_effective_bits_packed_bytes_prng_and_blake3_hashes() -> TestRes {
     assert!(
         nvfp4
             .to_string()
-            .contains("#nvfp4(block: 16, type: #fp8_e4m3, outer: f32)")
+            .contains("#nvfp4(block: 16, scaleType: #fp8_e4m3, outer: f32)")
     );
     assert!(nvfp4.to_string().contains("#stochastic(seed: <param>)"));
 
@@ -620,5 +620,45 @@ fn quant_spec_effective_bits_packed_bytes_prng_and_blake3_hashes() -> TestRes {
         .effective_bits_per_elem(),
         rat(1 + 16 + 1, 1)?
     );
+
+    // Direct struct-literal bypass hardening (ty-quant-intset F2, F3, F5).
+    for scale in [
+        QuantScale::Group {
+            size: 0,
+            scale_type: ScaleCarrier::F16,
+            zero_point: ZeroPointMode::Symmetric,
+        },
+        QuantScale::Mx {
+            block_size: 0,
+            scale_type: ScaleCarrier::E8M0,
+        },
+        QuantScale::NvFp4 {
+            block_size: 0,
+            scale_type: ScaleCarrier::Fp8E4M3,
+            outer_type: ScaleCarrier::F32,
+        },
+    ] {
+        let bad = QuantSpec {
+            elem: QuantElem::Fp4E2M1,
+            scale,
+            rounding: QuantRounding::NearestEven,
+        };
+        assert_eq!(bad.packed_storage_bytes(1), None);
+        assert_eq!(bad.packed_storage_bytes(0), None);
+    }
+    let zero_signed = FixedSpec {
+        int_bits: 0,
+        frac_bits: 0,
+        signed: true,
+    };
+    assert_eq!(zero_signed.total_bits(), 0);
+    assert_eq!(zero_signed.min_raw(), Int::zero());
+    assert_eq!(zero_signed.max_raw(), Int::zero());
+    let wide_bypass = FixedSpec {
+        int_bits: u16::MAX,
+        frac_bits: 1,
+        signed: false,
+    };
+    assert_eq!(wide_bypass.total_bits(), u16::MAX);
     Ok(())
 }

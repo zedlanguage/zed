@@ -129,6 +129,9 @@ pub fn lookup_rule(code: &str) -> Option<&'static RuleExplain> {
     if let Ok(idx) = ALL_RULES.binary_search_by_key(&trimmed, |r| r.code) {
         return ALL_RULES.get(idx);
     }
+    if !trimmed.bytes().any(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
     let upper = trimmed.to_ascii_uppercase();
     let key = upper.as_str();
     ALL_RULES

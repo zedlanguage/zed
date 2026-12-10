@@ -316,3 +316,28 @@ fn unicode_combining_width_caret_alignment() {
         "escaped control must advance caret by emitted ASCII length (10):\n{plain2}"
     );
 }
+
+#[test]
+fn inverted_multiline_span_renders_at_start_instead_of_dropping_label() {
+    let mut sources = SourceMap::new();
+    let src = "alpha\nbeta\ngamma\n";
+    let file = sources.add_file_raw("inv.zed", src).unwrap();
+    // Bypass `Span::new` with a manually constructed cross-line inverted span.
+    let inverted = Span {
+        file,
+        start: BytePos(11), // line 3 ("gamma")
+        end: BytePos(2),    // line 1 ("alpha")
+    };
+    let doc = DiagDoc::error("E_INV", inverted, "inverted span")
+        .with_primary_label(inverted, "kept label");
+    let plain = render_plain(&doc, &sources);
+    assert!(
+        plain.contains(" 3 | gamma\n"),
+        "inverted span must still render its start line:\n{plain}"
+    );
+    assert!(
+        plain.contains("^ kept label"),
+        "inverted span must not silently drop its label message:\n{plain}"
+    );
+    assert!(zed_diag::lookup_rule("E_DOES_NOT_EXIST").is_none());
+}

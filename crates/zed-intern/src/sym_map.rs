@@ -58,7 +58,14 @@ impl<V> SymMap<V> {
     }
 
     /// Inserts `(id, value)` and returns any previous value at `id`.
+    ///
+    /// Ignores the reserved `SymId(u32::MAX)` overflow sentinel (returning `None`
+    /// without allocating) so overflow sentinels from [`crate::StringInterner::intern`]
+    /// cannot trigger multi-GiB slot growth.
     pub fn insert(&mut self, id: SymId, value: V) -> Option<V> {
+        if id.0 == u32::MAX {
+            return None;
+        }
         let idx = id.index();
         if idx >= self.slots.len() {
             self.slots.resize_with(idx + 1, || None);
@@ -101,6 +108,7 @@ impl<V> SymMap<V> {
     /// Returns a mutable reference to `id`'s value, inserting `f()` if absent.
     ///
     /// Unwind-safe: `self.len` is incremented only after `f()` returns normally.
+    /// Callers must pass valid interned [`SymId`] handles (never the `SymId(u32::MAX)` sentinel).
     pub fn get_or_insert_with(&mut self, id: SymId, f: impl FnOnce() -> V) -> &mut V {
         let idx = id.index();
         if idx >= self.slots.len() {
@@ -400,5 +408,15 @@ mod tests {
         high.insert(SymId(50_000), 20u32);
         assert_ne!(compact, high);
         assert_ne!(high, compact);
+    }
+
+    #[test]
+    fn insert_rejects_u32_max_sentinel_without_allocating() {
+        let mut map: SymMap<u32> = SymMap::new();
+        assert_eq!(map.insert(SymId(u32::MAX), 1), None);
+        assert!(map.is_empty());
+        assert_eq!(map.get(SymId(u32::MAX)), None);
+        assert_eq!(map.insert(SymId(3), 9), None);
+        assert_eq!(map.get(SymId(3)), Some(&9));
     }
 }

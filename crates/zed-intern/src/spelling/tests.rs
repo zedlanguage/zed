@@ -415,3 +415,49 @@ fn capacity_budget_seen_spill_and_top_matches_heap_work_at_boundaries() {
         .collect();
     assert_eq!(best, vec!["v_a", "v_b", "v_c", "v_d", "v_e"]);
 }
+
+#[test]
+fn ordered_buckets_tightens_min_and_max_sym_on_every_removal() {
+    use std::collections::BTreeSet;
+
+    let mut interner = StringInterner::new();
+    let mut syms = Vec::new();
+    // Mix text order vs SymId order to trigger AVL rotations and 0/1/2-child removals.
+    let names = [
+        "m_00", "a_01", "z_02", "f_03", "q_04", "b_05", "y_06", "k_07", "d_08", "w_09", "c_10",
+        "x_11", "h_12", "r_13", "e_14", "t_15",
+    ];
+    for name in names {
+        syms.push(interner.intern(name));
+    }
+    let key = SpellingKey::folded(4, 0x1234_5678);
+    let mut buckets = OrderedBuckets::default();
+    let mut live = BTreeSet::new();
+
+    for &sym in &syms {
+        buckets.insert(&interner, key, sym);
+        live.insert(sym);
+        let head = buckets.head(key).unwrap();
+        assert_eq!(head.count as usize, live.len());
+        assert_eq!(head.min_sym, *live.iter().next().unwrap());
+        assert_eq!(head.max_sym, *live.iter().next_back().unwrap());
+    }
+
+    // Remove boundaries alternately (min, max, interior, root) until empty.
+    let removal_order = [
+        syms[0], syms[15], syms[1], syms[14], syms[7], syms[13], syms[2], syms[12], syms[3],
+        syms[11], syms[4], syms[10], syms[5], syms[9], syms[6], syms[8],
+    ];
+    for sym in removal_order {
+        buckets.remove(&interner, key, sym);
+        live.remove(&sym);
+        if live.is_empty() {
+            assert!(buckets.head(key).is_none());
+        } else {
+            let head = buckets.head(key).unwrap();
+            assert_eq!(head.count as usize, live.len());
+            assert_eq!(head.min_sym, *live.iter().next().unwrap());
+            assert_eq!(head.max_sym, *live.iter().next_back().unwrap());
+        }
+    }
+}

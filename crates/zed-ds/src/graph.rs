@@ -13,6 +13,11 @@ use std::collections::BinaryHeap;
 
 use crate::{DsError, NodeId};
 
+/// Maximum addressable vertex count in a CSR [`DiGraph`] (`u32::MAX - 1`,
+/// giving valid vertex IDs `0..u32::MAX - 1` so `offsets.len() == node_count + 1`
+/// and 1-based DFS numbering fit in `u32` with `u32::MAX` reserved as sentinel).
+const MAX_DIGRAPH_NODES: usize = (u32::MAX - 1) as usize;
+
 /// Builder producing an immutable flat CSR [`DiGraph`].
 #[derive(Clone, Debug, Default)]
 pub struct DiGraphBuilder {
@@ -46,24 +51,26 @@ impl DiGraphBuilder {
         self
     }
 
-    /// Adds a fresh vertex and returns its [`NodeId`], reserving `u32::MAX` as sentinel.
+    /// Adds a fresh vertex and returns its [`NodeId`], enforcing the
+    /// `u32::MAX - 1` vertex limit consistent with [`Self::build`].
     pub fn add_node(&mut self) -> Result<NodeId, DsError> {
-        let raw = checked_digraph_node_id(self.node_count)?;
+        let raw = checked_digraph_add_node(self.node_count)?;
         self.node_count += 1;
         Ok(NodeId(raw))
     }
 
     /// Appends a directed edge `from -> to`, growing `node_count` if needed.
     ///
-    /// Ignores edges referencing the reserved `u32::MAX` sentinel handle; prefer
+    /// Ignores edges referencing endpoints at or above `u32::MAX - 1` (which
+    /// would exceed [`DiGraph`]'s `u32::MAX - 1` vertex limit); prefer
     /// [`Self::try_add_edge`] for strict bounds validation.
     pub fn add_edge(&mut self, from: NodeId, to: NodeId) {
-        if from.0 == u32::MAX || to.0 == u32::MAX {
-            return;
-        }
         let Some(need) = from.index().max(to.index()).checked_add(1) else {
             return;
         };
+        if need > MAX_DIGRAPH_NODES {
+            return;
+        }
         if need > self.node_count {
             self.node_count = need;
         }
@@ -155,7 +162,7 @@ impl DiGraph {
     /// Prefer [`Self::try_from_edges`] when out-of-bounds edges must be rejected.
     #[must_use]
     pub fn from_edges(node_count: usize, edges: &[(NodeId, NodeId)]) -> Self {
-        let safe_nodes = node_count.min((u32::MAX - 1) as usize);
+        let safe_nodes = node_count.min(MAX_DIGRAPH_NODES);
         let mut offsets = vec![0u32; safe_nodes + 1];
         for &(from, to) in edges {
             if from.index() < safe_nodes && to.index() < safe_nodes {
@@ -319,18 +326,18 @@ fn extract_cycle_witness(g: &DiGraph, indeg: &[u32]) -> Vec<NodeId> {
     cycle
 }
 
-fn checked_digraph_node_id(node_count: usize) -> Result<u32, DsError> {
-    let raw =
-        u32::try_from(node_count).map_err(|_| DsError::CapacityOverflow { what: "digraph" })?;
-    if raw == u32::MAX {
+fn checked_digraph_add_node(node_count: usize) -> Result<u32, DsError> {
+    if node_count >= MAX_DIGRAPH_NODES {
         return Err(DsError::CapacityOverflow { what: "digraph" });
     }
-    Ok(raw)
+    u32::try_from(node_count).map_err(|_| DsError::CapacityOverflow { what: "digraph" })
 }
 
 fn checked_digraph_capacity(node_count: usize, edge_count: usize) -> Result<(), DsError> {
-    let _ = checked_digraph_node_id(node_count)?;
-    if node_count.checked_add(1).is_none() || u32::try_from(edge_count).is_err() {
+    if node_count > MAX_DIGRAPH_NODES
+        || node_count.checked_add(1).is_none()
+        || u32::try_from(edge_count).is_err()
+    {
         return Err(DsError::CapacityOverflow { what: "digraph" });
     }
     Ok(())
@@ -352,11 +359,21 @@ mod tests {
             Err(DsError::CapacityOverflow { what: "digraph" })
         );
         assert_eq!(
+            checked_digraph_add_node((u32::MAX - 2) as usize),
+            Ok(u32::MAX - 2)
+        );
+        assert_eq!(
+            checked_digraph_add_node((u32::MAX - 1) as usize),
+            Err(DsError::CapacityOverflow { what: "digraph" })
+        );
+        assert_eq!(
             DiGraph::try_from_edges(usize::MAX, &[]),
             Err(DsError::CapacityOverflow { what: "digraph" })
         );
         let mut b = DiGraphBuilder::new();
         b.add_edge(NodeId(0), NodeId(u32::MAX));
+        b.add_edge(NodeId(0), NodeId(u32::MAX - 1));
+        b.add_edge(NodeId(u32::MAX - 1), NodeId(0));
         assert_eq!(b.build().node_count(), 0);
     }
 }

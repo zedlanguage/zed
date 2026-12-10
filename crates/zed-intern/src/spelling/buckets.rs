@@ -81,6 +81,8 @@ impl SpellingKey {
 #[derive(Clone, Copy, Debug)]
 struct AvlNode {
     sym: SymId,
+    sub_min: SymId,
+    sub_max: SymId,
     left: u32,
     right: u32,
     height: u8,
@@ -177,16 +179,13 @@ impl OrderedBuckets {
         let h = hash_key(key);
         if let Some(entry) = self.buckets.find(h, |e| e.key == key).copied() {
             let (new_root, inserted) = self.avl_insert(interner, entry.root, sym);
+            let root_node = self.nodes[new_root as usize];
             if let Some(slot) = self.buckets.find_mut(h, |e| e.key == key) {
                 slot.root = new_root;
                 if inserted {
                     slot.count = slot.count.saturating_add(1);
-                    if sym < slot.min_sym {
-                        slot.min_sym = sym;
-                    }
-                    if sym > slot.max_sym {
-                        slot.max_sym = sym;
-                    }
+                    slot.min_sym = root_node.sub_min;
+                    slot.max_sym = root_node.sub_max;
                 }
             }
         } else if let Some(idx) = self.alloc_node(sym) {
@@ -218,41 +217,44 @@ impl OrderedBuckets {
             if new_root == NONE {
                 let _ = occupied.remove();
             } else {
+                let root_node = self.nodes[new_root as usize];
                 let slot = occupied.get_mut();
                 slot.root = new_root;
                 slot.count = slot.count.saturating_sub(1);
+                slot.min_sym = root_node.sub_min;
+                slot.max_sym = root_node.sub_max;
             }
         }
     }
 
     fn alloc_node(&mut self, sym: SymId) -> Option<u32> {
+        let fresh = AvlNode {
+            sym,
+            sub_min: sym,
+            sub_max: sym,
+            left: NONE,
+            right: NONE,
+            height: 1,
+        };
         if self.free_head != NONE {
             let idx = self.free_head;
             self.free_head = self.nodes[idx as usize].left;
             self.free_count -= 1;
-            self.nodes[idx as usize] = AvlNode {
-                sym,
-                left: NONE,
-                right: NONE,
-                height: 1,
-            };
+            self.nodes[idx as usize] = fresh;
             return Some(idx);
         }
         let idx = u32::try_from(self.nodes.len())
             .ok()
             .filter(|&i| i != NONE)?;
-        self.nodes.push(AvlNode {
-            sym,
-            left: NONE,
-            right: NONE,
-            height: 1,
-        });
+        self.nodes.push(fresh);
         Some(idx)
     }
 
     fn free_node(&mut self, idx: u32) {
         self.nodes[idx as usize] = AvlNode {
             sym: SymId(NONE),
+            sub_min: SymId(NONE),
+            sub_max: SymId(NONE),
             left: self.free_head,
             right: NONE,
             height: 0,
@@ -367,11 +369,29 @@ impl OrderedBuckets {
     }
 
     #[inline]
-    fn update_height(&mut self, idx: u32) {
+    fn update_meta(&mut self, idx: u32) {
         let node = self.nodes[idx as usize];
-        let hl = self.height(node.left);
-        let hr = self.height(node.right);
-        self.nodes[idx as usize].height = (hl.max(hr) + 1) as u8;
+        let (mut min_s, mut max_s) = (node.sym, node.sym);
+        let hl = if node.left == NONE {
+            0
+        } else {
+            let l = self.nodes[node.left as usize];
+            min_s = min_s.min(l.sub_min);
+            max_s = max_s.max(l.sub_max);
+            l.height as i8
+        };
+        let hr = if node.right == NONE {
+            0
+        } else {
+            let r = self.nodes[node.right as usize];
+            min_s = min_s.min(r.sub_min);
+            max_s = max_s.max(r.sub_max);
+            r.height as i8
+        };
+        let slot = &mut self.nodes[idx as usize];
+        slot.height = (hl.max(hr) + 1) as u8;
+        slot.sub_min = min_s;
+        slot.sub_max = max_s;
     }
 
     fn rotate_left(&mut self, x: u32) -> u32 {
@@ -379,8 +399,8 @@ impl OrderedBuckets {
         let t2 = self.nodes[y as usize].left;
         self.nodes[y as usize].left = x;
         self.nodes[x as usize].right = t2;
-        self.update_height(x);
-        self.update_height(y);
+        self.update_meta(x);
+        self.update_meta(y);
         y
     }
 
@@ -389,13 +409,13 @@ impl OrderedBuckets {
         let t2 = self.nodes[x as usize].right;
         self.nodes[x as usize].right = y;
         self.nodes[y as usize].left = t2;
-        self.update_height(y);
-        self.update_height(x);
+        self.update_meta(y);
+        self.update_meta(x);
         x
     }
 
     fn rebalance(&mut self, idx: u32) -> u32 {
-        self.update_height(idx);
+        self.update_meta(idx);
         let node = self.nodes[idx as usize];
         let bf = self.height(node.left) - self.height(node.right);
         if bf > 1 {

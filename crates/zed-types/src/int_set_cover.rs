@@ -27,8 +27,7 @@ pub(crate) fn covers_all_sorted_indexed(
         return bounded_sweep_covers_all(uncovered, bounded_entries);
     }
 
-    // Step 1: Collapse any small-LCM prefix of `unbounded_by_mod` into a single
-    // O(1)-lookup bitset table, independent of `span_width`.
+    // Step 1: Collapse any small-LCM prefix into an O(1) bitset table.
     let budget = 4096usize.max(4 * (uncovered.len() + unbounded_by_mod.len()));
     let (rem_after_lcm, next_mod_idx) = apply_small_lcm_prefix(uncovered, unbounded_by_mod, budget);
     if rem_after_lcm.is_empty() {
@@ -38,10 +37,7 @@ pub(crate) fn covers_all_sorted_indexed(
     if tail_mods.is_empty() {
         return bounded_sweep_covers_all(&rem_after_lcm, bounded_entries);
     }
-
-    // Step 2: If remaining uncovered elements form an arithmetic progression
-    // `x_k = x_0 + k * d`, step over matching indices `k` via `egcd(d, m)` in
-    // `O(1 + P / (m / gcd(d, m)))` regardless of how wide `d` or `span_width` is.
+    // Step 2: Arithmetic-progression `egcd(d, m)` stepping in `O(1 + P / (m / g))`.
     if let Some(step) = detect_arithmetic_progression(&rem_after_lcm) {
         let after_ap = filter_ap_by_moduli(&rem_after_lcm, &step, tail_mods);
         if after_ap.is_empty() {
@@ -49,10 +45,7 @@ pub(crate) fn covers_all_sorted_indexed(
         }
         return bounded_sweep_covers_all(&after_ap, bounded_entries);
     }
-
-    // Step 3: General non-AP remaining elements: probe endpoints first when
-    // bounded is empty to exit `O(G)` on uncovered wide spans, then run
-    // span-adaptive residue/element filtering.
+    // Step 3: Non-AP elements: probe endpoints first, then filter.
     if bounded_entries.is_empty()
         && rem_after_lcm.len() > 4
         && tail_mods.len() > 4
@@ -199,6 +192,9 @@ fn try_filter_ap_i128(
     alive: &mut [bool],
     alive_count: &mut usize,
 ) -> bool {
+    if m_i <= 0 || d_i <= 0 || residues.iter().any(|r| r.to_i64().is_none()) {
+        return false;
+    }
     let n = alive.len();
     let (g, s) = egcd_i128(d_i, m_i);
     let idx_step_i = m_i / g;
@@ -208,7 +204,10 @@ fn try_filter_ap_i128(
     }
     let idx_step = usize::try_from(idx_step_i).unwrap_or(usize::MAX);
     for r in residues {
-        let r_i = i128::from(r.to_i64().unwrap_or(0));
+        let Some(r_raw) = r.to_i64() else {
+            return false;
+        };
+        let r_i = i128::from(r_raw);
         let diff = r_i - x0_i;
         if diff.rem_euclid(g) != 0 {
             continue;
@@ -241,9 +240,23 @@ fn filter_ap_bigint_mod(
     alive: &mut [bool],
     alive_count: &mut usize,
 ) {
+    if m.is_zero() {
+        for r in residues {
+            if let Ok(idx) = sorted.binary_search_by(|x| (*x).cmp(r))
+                && alive[idx]
+            {
+                alive[idx] = false;
+                *alive_count -= 1;
+            }
+        }
+        return;
+    }
     let n = sorted.len();
     let (g, s, _) = egcd(step, m);
-    let idx_step_int = floor_div(m, &g).unwrap_or_else(|_| Int::one());
+    let idx_step_int = match floor_div(m, &g) {
+        Ok(v) => v,
+        Err(_) => Int::one(),
+    };
     let steps_per_res = floor_div(n_int, &idx_step_int)
         .unwrap_or_default()
         .add(&Int::one());
@@ -308,6 +321,12 @@ fn filter_general_by_moduli<'a>(
     for (m, residues) in moduli {
         if rem.is_empty() {
             return Vec::new();
+        }
+        if m.is_zero() {
+            for r in residues {
+                rem.remove(r);
+            }
+            continue;
         }
         let steps_per_res = floor_div(&span_width, m)
             .unwrap_or_default()
@@ -378,18 +397,17 @@ pub(crate) fn bounded_sweep_covers_all(
             if *hi >= xb {
                 break;
             }
-            if let Some(Reverse((_, expired_idx))) = end_heap.pop() {
-                let entry = &entries[expired_idx];
-                if let Some(res_map) = active_by_mod.get_mut(&entry.cong.modulus) {
-                    if let Some(cnt) = res_map.get_mut(&entry.cong.residue) {
-                        *cnt -= 1;
-                        if *cnt == 0 {
-                            res_map.remove(&entry.cong.residue);
-                        }
-                    }
-                    if res_map.is_empty() {
-                        active_by_mod.remove(&entry.cong.modulus);
-                    }
+            if let Some(Reverse((_, expired_idx))) = end_heap.pop()
+                && let Some(entry) = entries.get(expired_idx)
+                && let Some(res_map) = active_by_mod.get_mut(&entry.cong.modulus)
+                && let Some(cnt) = res_map.get_mut(&entry.cong.residue)
+            {
+                *cnt -= 1;
+                if *cnt == 0 {
+                    res_map.remove(&entry.cong.residue);
+                }
+                if res_map.is_empty() {
+                    active_by_mod.remove(&entry.cong.modulus);
                 }
             }
         }
@@ -415,32 +433,64 @@ fn int_to_usize_exact(n: &Int) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use zed_domains::{Congruence, IntDomain, Interval};
-    use zed_num::Int;
-
-    use super::bounded_sweep_covers_all;
+    use super::{Bound, bounded_sweep_covers_all};
     use crate::int_set::IntSpan;
     use crate::int_set_index::{NegCongIndex, SpanCongEntry};
+    use zed_domains::{Congruence, IntDomain};
+    use zed_num::Int;
 
     #[test]
     fn bounded_sweep_and_index_handle_singleton_zero_modulus() {
-        let Some(span) = IntSpan::from_interval(&Interval::from_i64(0, 10)) else {
-            return;
+        let span = IntSpan {
+            lo: Bound::Finite(Int::zero()),
+            hi: Bound::Finite(Int::from(10)),
         };
         let entries = vec![SpanCongEntry {
             span,
             cong: Congruence::singleton(Int::from(5)),
         }];
-        let five = Int::from(5);
-        let six = Int::from(6);
-        assert!(bounded_sweep_covers_all(&[&five], &entries));
-        assert!(!bounded_sweep_covers_all(&[&five, &six], &entries));
-
+        let (five, six, twelve) = (Int::from(5), Int::from(6), Int::from(12));
+        assert!(
+            bounded_sweep_covers_all(&[], &entries) && bounded_sweep_covers_all(&[&five], &entries)
+        );
+        assert!(
+            !bounded_sweep_covers_all(&[&five, &six], &entries)
+                && !bounded_sweep_covers_all(&[&five, &twelve], &entries)
+        );
         let dom = IntDomain::singleton(Int::from(5));
         let idx = NegCongIndex::build(&[&dom]);
-        assert!(idx.contains_elem(&five));
-        assert!(!idx.contains_elem(&six));
-        assert!(idx.covers_all_sorted(&[&five]));
-        assert!(!idx.covers_all_sorted(&[&five, &six]));
+        assert!(idx.contains_elem(&five) && !idx.contains_elem(&six));
+        assert!(idx.covers_all_sorted(&[&five]) && !idx.covers_all_sorted(&[&five, &six]));
+    }
+
+    #[test]
+    fn ap_and_general_filters_handle_zero_modulus_and_bigint_residues() {
+        use zed_hash::FastHashSet;
+        let mut big_res = FastHashSet::default();
+        big_res.insert(Int::pow2(80));
+        let (mut alive, mut cnt) = ([true, true, true], 3);
+        assert!(!super::try_filter_ap_i128(
+            1, 0, 0, &big_res, &mut alive, &mut cnt
+        ));
+        assert!(!super::try_filter_ap_i128(
+            1, 0, 10, &big_res, &mut alive, &mut cnt
+        ));
+        assert_eq!(cnt, 3);
+        let pts = [Int::from(0), Int::from(2), Int::from(4)];
+        let refs: Vec<&Int> = pts.iter().collect();
+        let mut zero_res = FastHashSet::default();
+        zero_res.insert(Int::from(2));
+        assert_eq!(
+            super::filter_ap_by_moduli(&refs, &Int::from(2), &[(Int::zero(), zero_res.clone())]),
+            vec![&pts[0], &pts[2]]
+        );
+        assert_eq!(
+            super::apply_small_lcm_prefix(&refs, &[(Int::pow2(70), zero_res.clone())], 4096).1,
+            0
+        );
+        assert_eq!(
+            super::filter_general_by_moduli(&refs, &[(Int::zero(), zero_res)]),
+            vec![&pts[0], &pts[2]]
+        );
     }
 }

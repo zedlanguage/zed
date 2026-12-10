@@ -102,14 +102,14 @@ impl ZeroPointMode {
 pub enum QuantScale {
     /// No external scale (scalar FP8/INT8 or standalone `#e8m0` scale carrier).
     None,
-    /// Single tensor-wide scale (`#perTensor(type: T)`).
+    /// Single tensor-wide scale (`#perTensor(scaleType: T)`).
     PerTensor {
         /// Scale carrier type.
         scale_type: ScaleCarrier,
         /// Zero-point mode.
         zero_point: ZeroPointMode,
     },
-    /// Per-channel scale along `axis` (`#perChannel(axis: k, type: T)`).
+    /// Per-channel scale along `axis` (`#perChannel(axis: k, scaleType: T)`).
     PerChannel {
         /// Quantized channel axis index.
         axis: u16,
@@ -118,7 +118,7 @@ pub enum QuantScale {
         /// Zero-point mode.
         zero_point: ZeroPointMode,
     },
-    /// Group-wise scale over `size` contiguous elements (`#group(size: k, type: T, zeroPoint: ...)`).
+    /// Group-wise scale over `size` contiguous elements (`#group(size: k, scaleType: T, zeroPoint: ...)`).
     Group {
         /// Contiguous elements per scale group (`>= 1`).
         size: u32,
@@ -127,14 +127,14 @@ pub enum QuantScale {
         /// Zero-point mode.
         zero_point: ZeroPointMode,
     },
-    /// OCP MX v1.0 microscaling (`#mx(block: 32, type: #e8m0)`).
+    /// OCP MX v1.0 microscaling (`#mx(block: 32, scaleType: #e8m0)`).
     Mx {
         /// Block size (normatively `32` for OCP MX v1.0).
         block_size: u32,
         /// Block scale carrier (normatively `#e8m0`).
         scale_type: ScaleCarrier,
     },
-    /// NVFP4 two-level microscaling (`#nvfp4(block: 16, type: #fp8_e4m3, outer: f32)`).
+    /// NVFP4 two-level microscaling (`#nvfp4(block: 16, scaleType: #fp8_e4m3, outer: f32)`).
     NvFp4 {
         /// Inner block size (normatively `16`).
         block_size: u32,
@@ -204,7 +204,7 @@ impl fmt::Display for QuantScale {
                 zero_point,
             } => write!(
                 f,
-                "#perTensor(type: {scale_type}, zeroPoint: {})",
+                "#perTensor(scaleType: {scale_type}, zeroPoint: {})",
                 zero_point.as_str()
             ),
             Self::PerChannel {
@@ -213,7 +213,7 @@ impl fmt::Display for QuantScale {
                 zero_point,
             } => write!(
                 f,
-                "#perChannel(axis: {axis}, type: {scale_type}, zeroPoint: {})",
+                "#perChannel(axis: {axis}, scaleType: {scale_type}, zeroPoint: {})",
                 zero_point.as_str()
             ),
             Self::Group {
@@ -222,20 +222,20 @@ impl fmt::Display for QuantScale {
                 zero_point,
             } => write!(
                 f,
-                "#group(size: {size}, type: {scale_type}, zeroPoint: {})",
+                "#group(size: {size}, scaleType: {scale_type}, zeroPoint: {})",
                 zero_point.as_str()
             ),
             Self::Mx {
                 block_size,
                 scale_type,
-            } => write!(f, "#mx(block: {block_size}, type: {scale_type})"),
+            } => write!(f, "#mx(block: {block_size}, scaleType: {scale_type})"),
             Self::NvFp4 {
                 block_size,
                 scale_type,
                 outer_type,
             } => write!(
                 f,
-                "#nvfp4(block: {block_size}, type: {scale_type}, outer: {outer_type})"
+                "#nvfp4(block: {block_size}, scaleType: {scale_type}, outer: {outer_type})"
             ),
         }
     }

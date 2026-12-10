@@ -16,32 +16,51 @@ pub(crate) struct MuPrintCtx {
     suffix_undo: Vec<Vec<(String, Option<usize>)>>,
 }
 
-/// Chooses a deterministic, non-shadowing binder name from an optional symbol hint.
-pub(crate) fn choose_mu_binder_name(
-    interner: &Interner,
-    hint: Option<SymId>,
-    depth: usize,
-    active: &FastHashSet<String>,
-) -> String {
-    let base = hint
-        .and_then(|sym| interner.resolve(sym))
-        .map_or_else(|| format!("X{depth}"), str::to_owned);
-    if !active.contains(&base) {
-        return base;
+impl MuPrintCtx {
+    /// Pushes one non-shadowing binder for a singleton `TypeNode::Mu` in
+    /// amortized `O(1)` time (avoiding `O(N^2)` suffix probing across deeply
+    /// nested `Mu`s sharing the same display hint).
+    pub(crate) fn push_single_binder(
+        &mut self,
+        interner: &Interner,
+        hint: Option<SymId>,
+    ) -> String {
+        let depth = self.binders.len();
+        let mut undo = Vec::new();
+        let chosen = choose_mu_binder_name_indexed(interner, hint, depth, self, &mut undo);
+        self.active_binders.insert(chosen.clone());
+        self.binders.push(chosen.clone());
+        self.suffix_undo.push(undo);
+        chosen
     }
-    let mut suffix = 1usize;
-    loop {
-        let cand = format!("{base}_{suffix}");
-        if !active.contains(&cand) {
-            return cand;
+
+    /// Pops one singleton `TypeNode::Mu` binder and restores suffix-counter state.
+    pub(crate) fn pop_single_binder(&mut self) {
+        if let Some(popped) = self.binders.pop() {
+            self.active_binders.remove(&popped);
         }
-        suffix += 1;
+        self.restore_suffix_undo();
+    }
+
+    fn restore_suffix_undo(&mut self) {
+        if let Some(frame) = self.suffix_undo.pop() {
+            for (base, prev) in frame.into_iter().rev() {
+                match prev {
+                    Some(v) => {
+                        self.next_suffix.insert(base, v);
+                    }
+                    None => {
+                        self.next_suffix.remove(&base);
+                    }
+                }
+            }
+        }
     }
 }
 
-/// Amortized `O(1)` variant of [`choose_mu_binder_name`] for mutual-SCC groups:
-/// tracks the next free suffix per repeated base name in `ctx.next_suffix` and
-/// records undo entries so `finish_mu_group` restores sibling scope state exactly.
+/// Amortized `O(1)` non-shadowing binder name chooser: tracks the next free
+/// suffix per repeated base name in `ctx.next_suffix` and records undo entries
+/// so sibling scopes restore counter state exactly.
 fn choose_mu_binder_name_indexed(
     interner: &Interner,
     hint: Option<SymId>,
@@ -124,21 +143,13 @@ pub(crate) fn finish_mu_group(
             ctx.active_binders.remove(&popped);
         }
     }
-    if let Some(frame) = ctx.suffix_undo.pop() {
-        for (base, prev) in frame.into_iter().rev() {
-            match prev {
-                Some(v) => {
-                    ctx.next_suffix.insert(base, v);
-                }
-                None => {
-                    ctx.next_suffix.remove(&base);
-                }
-            }
-        }
-    }
+    ctx.restore_suffix_undo();
     let start = out.len().saturating_sub(m);
-    let mut docs: Vec<TyDoc> = out.drain(start..).map(|(d, _)| d).collect();
-    let entry_doc = docs.remove(0);
+    let mut docs = out.drain(start..).map(|(d, _)| d);
+    let entry_doc = match docs.next() {
+        Some(doc) => doc,
+        None => TyDoc::Text("<invalid-type>".to_owned()),
+    };
     let peer_parts: Vec<TyDoc> = peer_names
         .into_iter()
         .zip(docs)

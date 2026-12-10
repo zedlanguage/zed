@@ -118,10 +118,10 @@ impl FixedSpec {
         Self::new(int_bits, frac_bits, false)
     }
 
-    /// Total bit width `m + n`.
+    /// Total bit width `m + n` (saturating on manually constructed specs bypassing [`Self::new`]).
     #[must_use]
     pub const fn total_bits(self) -> u16 {
-        self.int_bits + self.frac_bits
+        self.int_bits.saturating_add(self.frac_bits)
     }
 
     /// Minimal power-of-two hardware integer storage container holding `m + n` bits.
@@ -146,7 +146,10 @@ impl FixedSpec {
     #[must_use]
     pub fn min_raw(self) -> Int {
         if self.signed {
-            Int::pow2(self.total_bits() - 1).neg()
+            match self.total_bits().checked_sub(1) {
+                Some(exp) => Int::pow2(exp).neg(),
+                None => Int::zero(),
+            }
         } else {
             Int::zero()
         }
@@ -156,7 +159,10 @@ impl FixedSpec {
     #[must_use]
     pub fn max_raw(self) -> Int {
         if self.signed {
-            Int::pow2(self.total_bits() - 1).sub(&Int::one())
+            match self.total_bits().checked_sub(1) {
+                Some(exp) => Int::pow2(exp).sub(&Int::one()),
+                None => Int::zero(),
+            }
         } else {
             Int::pow2(self.total_bits()).sub(&Int::one())
         }

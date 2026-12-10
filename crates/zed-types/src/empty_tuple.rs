@@ -7,7 +7,7 @@ use zed_hash::{FastHashMap, FastHashSet};
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::carrier::CarrierMask;
-use crate::empty::EmptyGoal;
+use crate::empty::{EmptyGoal, pop_answer};
 use crate::error::TypeRefusal;
 
 /// Narrowed positive tuple coordinate `(⋂ pos) \ (⋃ neg)` held without mutating
@@ -197,7 +197,7 @@ pub(crate) fn step_tuple_work(
             advance_classify(arena, state, ctx, stack, vals)
         }
         TuplePhase::ClassifyAwaitCover(mut ctx) => {
-            let covers = vals.pop().unwrap_or(false);
+            let covers = pop_answer(vals)?;
             if covers {
                 ctx.coord_idx += 1;
                 return advance_classify(arena, state, ctx, stack, vals);
@@ -213,7 +213,7 @@ pub(crate) fn step_tuple_work(
             Ok(())
         }
         TuplePhase::ClassifyAwaitDisjoint(mut ctx) => {
-            let disjoint = vals.pop().unwrap_or(false);
+            let disjoint = pop_answer(vals)?;
             if disjoint {
                 ctx.box_idx += 1;
                 ctx.coord_idx = 0;
@@ -253,7 +253,7 @@ fn step_check_coord_empty(
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    if vals.pop().unwrap_or(false) {
+    if pop_answer(vals)? {
         vals.push(true);
         return Ok(());
     }
@@ -280,7 +280,7 @@ fn step_check_projection(
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    if !vals.pop().unwrap_or(false) {
+    if !pop_answer(vals)? {
         vals.push(false);
         return Ok(());
     }

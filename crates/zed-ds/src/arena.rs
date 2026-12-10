@@ -220,7 +220,14 @@ impl<I: Id, V> DenseMap<I, V> {
     }
 
     /// Inserts `value` at `id`, returning the previously stored value if any.
+    ///
+    /// Ignores the reserved `u32::MAX` overflow sentinel (returning `None`
+    /// without allocating) so sentinel IDs from [`Arena::push`] cannot trigger
+    /// multi-GiB backing-table growth.
     pub fn insert(&mut self, id: I, value: V) -> Option<V> {
+        if id.to_u32() == u32::MAX {
+            return None;
+        }
         let idx = id.index();
         if idx >= self.slots.len() {
             self.slots.resize_with(idx + 1, || None);
@@ -263,6 +270,7 @@ impl<I: Id, V> DenseMap<I, V> {
     /// Returns a mutable reference to the value at `id`, inserting `f()` if absent.
     ///
     /// Unwind-safe: `self.len` is incremented only after `f()` returns normally.
+    /// Callers must pass valid arena handles (never the `u32::MAX` overflow sentinel).
     pub fn get_or_insert_with(&mut self, id: I, f: impl FnOnce() -> V) -> &mut V {
         let idx = id.index();
         if idx >= self.slots.len() {
@@ -326,5 +334,16 @@ mod tests {
             checked_arena_next_id(u32::MAX as usize),
             Err(DsError::CapacityOverflow { what: "arena" })
         );
+    }
+
+    #[test]
+    fn dense_map_insert_rejects_u32_max_sentinel_without_allocating() {
+        let mut map: DenseMap<u32, i32> = DenseMap::new();
+        assert_eq!(map.insert(u32::MAX, 42), None);
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.get(u32::MAX), None);
+        assert_eq!(map.insert(0, 7), None);
+        assert_eq!(map.get(0), Some(&7));
     }
 }

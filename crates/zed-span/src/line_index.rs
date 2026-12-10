@@ -21,6 +21,21 @@ use crate::{BytePos, LineCol, SpanError};
 /// numbers (`<= len + 1`) fit in `u32` without saturating or aliasing.
 pub(crate) const MAX_SOURCE_LEN: usize = (u32::MAX - 1) as usize;
 
+/// Snaps `source.len()` down to at most `max_len` without splitting a UTF-8
+/// scalar or a `\r\n` line-ending pair.
+#[inline]
+pub(crate) fn clamp_source_len(source: &str, max_len: usize) -> usize {
+    if source.len() <= max_len {
+        return source.len();
+    }
+    let mut len = floor_char_boundary(source, max_len);
+    let bytes = source.as_bytes();
+    if len > 0 && bytes[len - 1] == b'\r' && bytes.get(len) == Some(&b'\n') {
+        len -= 1;
+    }
+    len
+}
+
 /// Returns `true` when `len` fits within the non-aliasing `u32` source length contract.
 #[inline]
 pub(crate) const fn is_valid_source_len(len: usize) -> bool {
@@ -133,7 +148,7 @@ impl LineIndex {
     /// untrusted input sizes exceeding `u32::MAX - 1` bytes.
     #[must_use]
     pub fn new(source: &str) -> Self {
-        let clamped_len = source.len().min(MAX_SOURCE_LEN);
+        let clamped_len = clamp_source_len(source, MAX_SOURCE_LEN);
         let text_len = u32::try_from(clamped_len).unwrap_or(u32::MAX - 1);
         let num_blocks = ((text_len >> BLOCK_SHIFT) as usize) + 1;
         let mut line_starts = vec![0u32];
@@ -315,7 +330,7 @@ impl LineIndex {
             .line_starts
             .get(idx + 1)
             .and_then(|&n| usize::try_from(n).ok())
-            .unwrap_or(source.len());
+            .unwrap_or_else(|| (self.text_len as usize).min(source.len()));
         let slice = source.get(start..raw_end)?;
         let no_lf = slice.strip_suffix('\n').unwrap_or(slice);
         let trimmed = no_lf.strip_suffix('\r').unwrap_or(no_lf);
